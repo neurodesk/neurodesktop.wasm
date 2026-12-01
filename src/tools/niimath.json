@@ -1,0 +1,58 @@
+{
+  "name": "niimath",
+  "description": "Math for NIfTI images, inspired by fslmaths. Operations run left to right on the input image.",
+  "tool-version": "latest arm64 build",
+  "schema-version": "0.5",
+  "command-line": "niimath [INPUT] [OPERATIONS] [OUTPUT] [ODT]",
+  "container-image": { "type": "neurodesk", "image": "niimath" },
+  "inputs": [
+    {
+      "id": "input",
+      "name": "Input image",
+      "type": "File",
+      "value-key": "[INPUT]",
+      "accept": [".nii", ".nii.gz"]
+    },
+    {
+      "id": "operations",
+      "name": "Operations",
+      "description": "niimath operations in order, as on the command line.",
+      "type": "String",
+      "value-key": "[OPERATIONS]",
+      "default-value": "-s 2"
+    },
+    {
+      "id": "output",
+      "name": "Output file name",
+      "type": "String",
+      "value-key": "[OUTPUT]",
+      "default-value": "output.nii.gz"
+    },
+    {
+      "id": "odt",
+      "name": "Output datatype",
+      "type": "String",
+      "value-key": "[ODT]",
+      "command-line-flag": "-odt",
+      "optional": true,
+      "value-choices": ["char", "short", "int", "float", "double", "input"]
+    }
+  ],
+  "output-files": [
+    { "id": "result", "name": "Result", "path-template": "[OUTPUT]" }
+  ],
+  "custom": {
+    "neurodesk": {
+      "presets": {
+        "operations": [
+          { "label": "Smooth (σ 2 mm)", "value": "-s 2" },
+          { "label": "Otsu brain mask", "value": "-s 1 -otsu" },
+          { "label": "Threshold > 50 %", "value": "-thrP 50 -bin" },
+          { "label": "Edges (Sobel)", "value": "-sobel" },
+          { "label": "Dilate mask", "value": "-otsu -dilM -dilM" },
+          { "label": "Robust 0–1 range", "value": "-inm 1" }
+        ]
+      }
+    }
+  }
+}
