@@ -16,10 +16,13 @@ import { createKernel, type KernelHandle, type WorkerKernel } from "unkernel/web
 import { Cvmfs } from "./cvmfs/filesystem.ts";
 import { masterKey, mirrors, mountPath, repository } from "./repository.ts";
 
+import { addViewSwitcher } from "./views.ts";
 import "./style.css";
 
 const cacheManager = setupCacheManager(repository);
 const activity = transferIndicator();
+const topbar = document.querySelector<HTMLElement>(".topbar")!;
+addViewSwitcher(topbar, "desktop", topbar.querySelector(".controls"));
 const desktop = document.querySelector<HTMLElement>("#desktop")!;
 const overlay = document.querySelector<HTMLElement>("#boot")!;
 const status = document.querySelector<HTMLElement>("#status")!;

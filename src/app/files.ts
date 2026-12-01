@@ -1,0 +1,158 @@
+import type { Fs, FsAttr, MemoryFs } from "unkernel";
+
+export interface Entry {
+  name: string;
+  path: string;
+  dir: boolean;
+  size?: number;
+  /** A folder from this computer, mounted at the workspace root. */
+  mounted?: boolean;
+}
+
+const READ = { read: true, write: false, truncate: false, append: false };
+
+/**
+ * The /data workspace as the page sees it. Mounted folders are read through
+ * their own file system, since the workspace only holds their mount points.
+ * Paths are relative to /data, without a leading slash.
+ */
+export class Workspace {
+  readonly memory: MemoryFs;
+  readonly folders = new Map<string, Fs>();
+
+  constructor(memory: MemoryFs) {
+    this.memory = memory;
+  }
+
+  private source(path: string): [Fs, string] {
+    const [top, ...rest] = path.split("/");
+    const folder = this.folders.get(top);
+    return folder ? [folder, `/${rest.join("/")}`] : [this.memory, `/${path}`];
+  }
+
+  async list(path: string): Promise<Entry[]> {
+    const [fs, inner] = this.source(path);
+    const entries: Entry[] = [];
+    for (const entry of await fs.readdir(inner)) {
+      if (entry.name === "." || entry.name === "..") continue;
+      const child = path ? `${path}/${entry.name}` : entry.name;
+      const mounted = !path && this.folders.has(entry.name);
+      const dir = mounted || entry.type === "dir";
+      let size: number | undefined;
+      if (!dir) {
+        try {
+          size = (await fs.getattr(`${inner === "/" ? "" : inner}/${entry.name}`)).size;
+        } catch {}
+      }
+      entries.push({ name: entry.name, path: child, dir, size, mounted });
+    }
+    return entries.sort((a, b) => Number(b.dir) - Number(a.dir) || a.name.localeCompare(b.name));
+  }
+
+  async read(path: string): Promise<Uint8Array> {
+    const [fs, inner] = this.source(path);
+    const size = (await fs.getattr(inner)).size ?? 0;
+    const file = await fs.open(inner, READ);
+    try {
+      return await file.read(0, size);
+    } finally {
+      await file.close?.();
+    }
+  }
+
+  async remove(path: string): Promise<void> {
+    if (this.folders.has(path)) throw new Error("Mounted folders stay until the page is reloaded");
+    const [fs, inner] = this.source(path);
+    if (fs === this.memory) {
+      this.memory.rm(inner, { recursive: true });
+      return;
+    }
+    if ((await fs.getattr(inner)).type === "dir") {
+      for (const entry of await this.list(path)) await this.remove(entry.path);
+      await fs.remove?.(inner, true);
+    } else {
+      await fs.remove?.(inner, false);
+    }
+  }
+
+  /** Creates or replaces a file. */
+  async write(path: string, bytes: Uint8Array): Promise<void> {
+    const [fs, inner] = this.source(path);
+    if (fs === this.memory) {
+      this.memory.writeFile(inner, bytes);
+      return;
+    }
+    if (!fs.create) throw new Error("This folder is read-only");
+    const file = await fs.create(inner, 0o644);
+    try {
+      if (bytes.length) await file.write?.(0, bytes);
+    } finally {
+      await file.close?.();
+    }
+  }
+
+  async rename(from: string, to: string): Promise<void> {
+    if (this.folders.has(from)) throw new Error("Mounted folders cannot be renamed");
+    const [source, inner] = this.source(from);
+    const [target, innerTarget] = this.source(to);
+    if (source !== target) throw new Error("Move files between mounted folders and the workspace in the terminal");
+    if (await this.exists(to)) throw new Error(`/data/${to} already exists`);
+    if (source === this.memory) this.memory.move(inner, innerTarget);
+    else if (source.rename) await source.rename(inner, innerTarget);
+    else throw new Error("This folder cannot rename files");
+  }
+
+  /** `name` in `dir`, or with -1, -2… before the extension if that exists. */
+  async unique(dir: string, name: string): Promise<string> {
+    const dot = name.indexOf(".");
+    const [stem, extension] = dot > 0 ? [name.slice(0, dot), name.slice(dot)] : [name, ""];
+    for (let i = 0; ; i++) {
+      const candidate = `${dir ? `${dir}/` : ""}${stem}${i ? `-${i}` : ""}${extension}`;
+      if (!await this.exists(candidate)) return candidate;
+    }
+  }
+
+  async stat(path: string): Promise<FsAttr> {
+    const [fs, inner] = this.source(path);
+    return await fs.getattr(inner);
+  }
+
+  async exists(path: string): Promise<boolean> {
+    const [fs, inner] = this.source(path);
+    try {
+      await fs.getattr(inner);
+      return true;
+    } catch {
+      // MemoryFs throws synchronously, so this must not be a promise chain.
+      return false;
+    }
+  }
+
+  async mkdir(path: string): Promise<void> {
+    const [fs, inner] = this.source(path);
+    if (fs === this.memory) this.memory.mkdirp(inner);
+    else await fs.mkdir?.(inner, 0o755);
+  }
+
+  /** Files under `path` (a few levels deep) whose names match `pattern`. */
+  async find(pattern: RegExp, path = "", depth = 0, found: string[] = []): Promise<string[]> {
+    for (const entry of await this.list(path).catch(() => [])) {
+      if (entry.dir && depth < 3) await this.find(pattern, entry.path, depth + 1, found);
+      else if (!entry.dir && pattern.test(entry.name)) found.push(entry.path);
+    }
+    return found;
+  }
+}
+
+export function formatSize(bytes: number | undefined): string {
+  if (bytes === undefined) return "";
+  if (bytes < 1024) return `${bytes} B`;
+  const units = ["KB", "MB", "GB"];
+  let value = bytes / 1024;
+  let unit = 0;
+  while (value >= 1024 && unit < units.length - 1) {
+    value /= 1024;
+    unit++;
+  }
+  return `${value.toFixed(value < 10 ? 1 : 0)} ${units[unit]}`;
+}

@@ -1,0 +1,31 @@
+diff --git a/node_modules/@codingame/monaco-vscode-view-common-service-override/service-override/viewCommon/vs/workbench/contrib/webview/browser/pre/service-worker.js b/node_modules/@codingame/monaco-vscode-view-common-service-override/service-override/viewCommon/vs/workbench/contrib/webview/browser/pre/service-worker.js
+index 355b88e..85be1ba 100644
+--- a/node_modules/@codingame/monaco-vscode-view-common-service-override/service-override/viewCommon/vs/workbench/contrib/webview/browser/pre/service-worker.js
++++ b/node_modules/@codingame/monaco-vscode-view-common-service-override/service-override/viewCommon/vs/workbench/contrib/webview/browser/pre/service-worker.js
+@@ -393,6 +393,26 @@ sw.addEventListener('fetch', (event) => {
+ 	if (requestUrl.origin !== sw.origin && requestUrl.host.match(/^(localhost|127.0.0.1|0.0.0.0):(\d+)$/)) {
+ 		return event.respondWith(processLocalhostRequest(event, requestUrl));
+ 	}
++
++	// Neurodesk: static hosts (GitHub Pages) cannot send the cross-origin
++	// isolation headers VS Code's server adds for ?vscode-coi=, so add them
++	// here, or fake.html is blocked inside an isolated page.
++	const coi = requestUrl.origin === sw.origin && event.request.method === 'GET' && requestUrl.searchParams.get('vscode-coi');
++	if (coi === '1' || coi === '2' || coi === '3') {
++		return event.respondWith(fetch(event.request).then(response => {
++			if (response.type === 'opaqueredirect' || response.status === 0) {
++				return response;
++			}
++			const coiHeaders = new Headers(response.headers);
++			if (coi !== '2') {
++				coiHeaders.set('Cross-Origin-Opener-Policy', 'same-origin');
++			}
++			if (coi !== '1') {
++				coiHeaders.set('Cross-Origin-Embedder-Policy', 'require-corp');
++			}
++			return new Response(response.body, { status: response.status, statusText: response.statusText, headers: coiHeaders });
++		}));
++	}
+ });
+ 
+ sw.addEventListener('install', (event) => {

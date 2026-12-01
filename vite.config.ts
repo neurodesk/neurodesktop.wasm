@@ -1,12 +1,57 @@
+import { readFile } from "node:fs/promises";
 import { readFileSync } from "node:fs";
-import { gzipSync } from "node:zlib";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { gzipSync } from "node:zlib";
 import { defineConfig } from "vite";
 
 export default defineConfig(({ command }) => ({
   base: "./",
-  build: { target: "esnext" },
+  build: {
+    target: "esnext",
+    rollupOptions: { input: ["index.html", "containers.html", "niimath.html", "vscode.html"] },
+  },
+  worker: { format: "es" },
   plugins: [{
+    // The VS Code workbench (vscode.html) imports its stylesheets as strings and injects them itself.
+    name: "vscode-css-as-string",
+    enforce: "pre",
+    async resolveId(source, importer, options) {
+      if (!source.endsWith(".css")) return undefined;
+      const resolved = await this.resolve(source, importer, options);
+      if (resolved && /node_modules\/(@codingame\/monaco-vscode|vscode|monaco-editor)[^?]*\.css$/.test(resolved.id)) {
+        return { ...resolved, id: `${resolved.id}?inline` };
+      }
+      return undefined;
+    },
+  }, {
+    // Webview frames (pre/index.html, pre/fake.html) must reach the browser as
+    // they are: the dev server's injected client reloads them and breaks the
+    // webview. Add the isolation headers VS Code's own server sends for
+    // ?vscode-coi=, as the webview's service worker does on static hosts.
+    name: "vscode-webview-frames",
+    apply: "serve",
+    configureServer(server) {
+      server.middlewares.use(async (req, res, next) => {
+        const url = new URL(req.url ?? "/", "http://localhost");
+        const at = url.pathname.indexOf("/node_modules/");
+        if (at < 0 || !/\/webview\/browser\/pre\/[\w-]+\.html$/.test(url.pathname)) return next();
+        const path = decodeURIComponent(url.pathname.slice(at));
+        if (path.includes("..")) return next();
+        try {
+          const html = await readFile(join(server.config.root, path));
+          const coi = url.searchParams.get("vscode-coi");
+          if (coi === "1" || coi === "3") res.setHeader("Cross-Origin-Opener-Policy", "same-origin");
+          if (coi === "2" || coi === "3") res.setHeader("Cross-Origin-Embedder-Policy", "require-corp");
+          res.setHeader("Content-Type", "text/html; charset=utf-8");
+          res.setHeader("Cache-Control", "no-cache");
+          res.end(html);
+        } catch {
+          next();
+        }
+      });
+    },
+  }, {
     name: "compressed-desktop-kernel",
     resolveId(id) { if (id === "virtual:desktop-kernel") return "\0desktop-kernel"; },
     load(id) {
@@ -17,4 +62,13 @@ export default defineConfig(({ command }) => ({
       return `export default import.meta.ROLLUP_FILE_URL_${asset}`;
     },
   }],
+  optimizeDeps: {
+    // Pre-bundle the workbench's entry points, or the dev server serves thousands of modules.
+    include: [
+      "@codingame/monaco-vscode-api",
+      "@codingame/monaco-vscode-api/extensions",
+      "@codingame/monaco-vscode-api/monaco",
+      "vscode/localExtensionHost",
+    ],
+  },
 }));
