@@ -30,6 +30,8 @@ class ContainerShell extends SimpleTerminalProcess {
   private readonly build: string | undefined;
   private pty: Pty | undefined;
   private size: [number, number];
+  /** Input that arrived before the shell started, such as text an extension sends. */
+  private pending = "";
   private closed = false;
 
   constructor(id: number, host: TerminalHost, build: string | undefined, cols: number, rows: number) {
@@ -40,6 +42,8 @@ class ContainerShell extends SimpleTerminalProcess {
     this.build = build;
     this.size = [cols, rows];
     this.onProcessExit = this.exit.event;
+    // The terminal asks for the working directory to label links; shells start in /data.
+    this.refreshProperty = (async () => "/data") as unknown as typeof this.refreshProperty;
   }
 
   async start(): Promise<ITerminalLaunchError | undefined> {
@@ -60,6 +64,8 @@ class ContainerShell extends SimpleTerminalProcess {
         return;
       }
       this.pty = pty;
+      if (this.pending) void pty.write(this.pending);
+      this.pending = "";
       const decoder = new TextDecoder();
       await pty.output.pipeTo(new WritableStream({
         write: (bytes) => {
@@ -76,7 +82,8 @@ class ContainerShell extends SimpleTerminalProcess {
   }
 
   input(data: string): void {
-    void this.pty?.write(data);
+    if (this.pty) void this.pty.write(data);
+    else this.pending += data;
   }
 
   resize(cols: number, rows: number): void {
