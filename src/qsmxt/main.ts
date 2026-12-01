@@ -513,6 +513,7 @@ const shell = new Shell(terminal, vfs, {
       vfs,
       host,
       output: (_fd, data) => terminal.write(data),
+      size: () => [terminal.cols, terminal.rows],
     });
     void process.exited.then(() => {
       void explorer.refresh();

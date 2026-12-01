@@ -27,6 +27,8 @@ export interface ProcessOptions {
   vfs: Vfs;
   host: HostCalls;
   output(fd: number, data: Uint8Array): void;
+  /** The terminal's columns and rows now. */
+  size(): [number, number];
 }
 
 interface OpenFile {
@@ -481,6 +483,10 @@ export class WasiProcess {
       // Paths become absolute; options stay as they are.
       const resolved = words.map((w, i) => (i === words.length - 1 || words[i - 1] === "-o" ? resolvePath(this.options.cwd, w) : w));
       return await this.options.host.dcm2niix(resolved, resolvePath(this.options.cwd, this.string(log, logLen)));
+    },
+    "qsmxt.terminal_size": () => {
+      const [cols, rows] = this.options.size();
+      return ((cols & 0xffff) << 16) | (rows & 0xffff);
     },
     "qsmxt.open_file": (path: number, len: number) => {
       this.options.host.openFile(resolvePath(this.options.cwd, this.string(path, len)));
