@@ -38,10 +38,10 @@ out=$(printf '%%s\\n' "$plan" | sed -n 1p); url=$(printf '%%s\\n' "$plan" | sed 
 if [ "$out" = "-" ]; then exec %(nd)s fetch "$url"; fi
 %(nd)s fetch "$url" > "$out.part" && mv "$out.part" "$out"
 """ % {"nd": _ND})
-# The page sends a tar archive of the dataset's files (names may climb to the dataset root, hence -P).
+# The page sends a tar archive of the dataset's files (names may climb to the dataset root, hence -P; -m skips mtimes a fraction of a second ahead of the guest clock).
 _write(_FRONT + "/datalad", """#!/bin/sh
 status=$(mktemp)
-{ %(nd)s datalad "$@"; echo $? > "$status"; } | tar -xPf -
+{ %(nd)s datalad "$@"; echo $? > "$status"; } | tar -xPmf -
 unpacked=$?
 code=$(cat "$status"); rm -f "$status"
 if [ "${code:-1}" -eq 0 ] && [ "$unpacked" -ne 0 ]; then code=$unpacked; fi
