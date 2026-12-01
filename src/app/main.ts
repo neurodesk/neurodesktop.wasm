@@ -316,7 +316,7 @@ async function launchApp(build: string, label: string, command: string): Promise
   view?.status(runtime.display?.running ? `Starting ${label}…` : "Starting the X server…");
   try {
     const started = runtime.launch(build, command);
-    void runtime.display?.start().then(() => view?.status(`Starting ${label}… The first start downloads it from CVMFS, which can take a few minutes.`), () => {});
+    void runtime.display?.start().then(() => view?.status(`Starting ${label}… The first start downloads it from CVMFS (see the counter at the top): large apps such as FSLeyes take 10 minutes or more.`), () => {});
     const { exited } = await started;
     void exited.then((result) => {
       view?.status("");

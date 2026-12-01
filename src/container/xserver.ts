@@ -15,9 +15,14 @@ export const X_ENV: Readonly<Record<string, string>> = Object.freeze({
   QT_X11_NO_MITSHM: "1",
 });
 
-/** Lines for the container set-up script that bind the X socket and cookie into "$root". */
+/**
+ * Lines for the container set-up script that bind the X socket and cookie
+ * into "$root", and /sys, where Mesa's loader finds which driver the GPU
+ * (/dev/dri) needs; without it, apps render on the CPU.
+ */
 export const X_BINDS = `
-  mkdir -p "$root/tmp/.X11-unix" "$root/tmp/.neurodesk-x"
+  mkdir -p "$root/sys" "$root/tmp/.X11-unix" "$root/tmp/.neurodesk-x"
+  mount --rbind /sys "$root/sys"
   mount --bind ${X_SHARE}/X11-unix "$root/tmp/.X11-unix"
   mount --bind ${X_SHARE}/auth "$root/tmp/.neurodesk-x"
 `;
