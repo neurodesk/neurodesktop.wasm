@@ -1,5 +1,8 @@
 import assert from "node:assert/strict";
 import { RemoteArchive } from "../src/archives/image.ts";
+import { ContainerDownloads } from "../src/container-downloads.ts";
+import type { KernelHandle } from "unkernel/web";
+import type { Cvmfs } from "../src/cvmfs/filesystem.ts";
 import { ArchiveSource, WINDOW } from "../src/archives/source.ts";
 
 // Exercise the path used when the browser's durable range cache is unavailable.
@@ -38,3 +41,44 @@ validator = '"changed"';
 await assert.rejects(archive.read(4 * WINDOW, 1), /changed/);
 await assert.rejects(new Response(archive.streamFrom(2 * WINDOW + 1, signal)).arrayBuffer(), /different image/);
 console.log("Verified coalesced archive reads, sparse save/resume and mirror version checks.");
+
+// A rejected CORS request to the primary key can hide its 404 while the
+// same bucket serves the dated object under its alternate prefix.
+const nativeFetch = globalThis.fetch, now = Date.now;
+const urls: string[] = [];
+const build = "workshopdemo_arm64_1.0.0_20261013";
+let readable = false;
+try {
+  globalThis.fetch = async input => {
+    const url = String(input);
+    urls.push(url);
+    if (!readable || !url.includes("/temporary-builds-new/")) throw new TypeError("Failed to fetch");
+    return new Response("ok", { status: 206 });
+  };
+  const downloads = new ContainerDownloads();
+  await downloads.connect({ exec: async () => ({ exitCode: 0 }) } as unknown as KernelHandle, {} as Cvmfs);
+  await Promise.all([downloads.resolve(build), downloads.resolve(build)]);
+  assert.equal(urls.length, 4, "Concurrent image lookups share both mirror probes");
+  assert.equal(downloads.status(build).mode, "auto");
+  await downloads.resolve(build);
+  assert.equal(urls.length, 4, "CVMFS fallback must not probe on every lookup");
+  Date.now = () => now() + 300_001;
+  await downloads.resolve(build);
+  assert.equal(urls.length, 8, "An open desktop must retry the mirrors after cooldown");
+  await downloads.start(build, "cvmfs", "Nectar");
+  Date.now = () => now() + 600_002;
+  await downloads.resolve(build);
+  assert.equal(urls.length, 8, "An explicit choice of CVMFS must be respected");
+
+  readable = true;
+  const mirror = new ArchiveSource(build, "Nectar");
+  assert.equal((await mirror.fetch("bytes=0-1", signal)).response.status, 206);
+  assert.deepEqual(urls.slice(8), [mirror.key, mirror.key.replace(build, "temporary-builds-new/" + build)]);
+  await mirror.fetch("bytes=2-3", signal);
+  assert.equal(urls.length, 11);
+  assert.equal(urls[10], urls[9], "Subsequent ranges use the resolved object URL");
+} finally {
+  globalThis.fetch = nativeFetch;
+  Date.now = now;
+}
+console.log("Verified automatic mirror retry, CORS-hidden missing keys and manual CVMFS selection.");

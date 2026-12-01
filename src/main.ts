@@ -203,7 +203,7 @@ async function boot(): Promise<void> {
         const catalog = await createApplicationCatalog(vm, filesystem);
         await vm.mount("/run/neurodesk-availability", availabilityFiles(catalog.builds, id => {
           document.dispatchEvent(new CustomEvent("neurodesk-unavailable", { detail: id }));
-        }), { readOnly: true });
+        }, cacheManager.resolveImage), { readOnly: true, timeout: 180_000 });
         cacheManager.desktopReady(catalog);
       }
       catch (error) {

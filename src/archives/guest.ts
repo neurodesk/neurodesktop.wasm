@@ -10,7 +10,8 @@ export class GuestArchives {
   private readonly files = new Map<string, { source: Archive }>();
   private readonly mounted = new Map<string, string>();
   private ready?: Promise<void>;
-  constructor(private readonly vm: KernelHandle) {}
+  private readonly vm: KernelHandle;
+  constructor(vm: KernelHandle) { this.vm = vm; }
   private fs(): Fs {
     const get = (path: string) => {
       const slot = this.files.get(path);

@@ -59,7 +59,7 @@ function describe(status: DownloadStatus): string {
   if (status.state === "error") return status.error;
   if (status.mode === "local") return "Using the saved archive.";
   if (status.mode === "stream") return "Streaming the compressed archive on demand.";
-  return status.mode === "auto" ? "The next launch streams compressed archive ranges. CVMFS is the fallback." : status.error || "Using CVMFS on demand.";
+  return status.error || (status.mode === "auto" ? "The next launch streams compressed archive ranges. CVMFS is the fallback." : "Using CVMFS on demand.");
 }
 
 /** Applications dialog, top-bar entry point and non-modal container notices. */

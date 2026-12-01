@@ -8,7 +8,7 @@ let loading: Promise<void> | undefined;
 
 // This optional file is published with the static images. No runtime API or signed URLs.
 export function loadArchiveIndex(): Promise<void> {
-  const configured = import.meta.env.VITE_SIMG_INDEX;
+  const configured = import.meta.env?.VITE_SIMG_INDEX;
   if (!configured) return Promise.resolve();
   return loading ??= (async () => {
     indexUrl = new URL(configured, document.baseURI);
@@ -38,7 +38,7 @@ export class ArchiveSource {
       if (!this.manifest) throw new Error("This build is unavailable on the static mirror.");
       this.key = new URL(name, indexUrl).href;
     } else {
-      const preview = import.meta.env.VITE_SIMG_PROXY;
+      const preview = import.meta.env?.VITE_SIMG_PROXY;
       this.key = preview ? new URL(preview + mirror + "/" + name, location.origin).href : archiveHosts[mirror] + name;
       if (!preview) this.alternate = archiveHosts[mirror] + "temporary-builds-new/" + name;
     }
@@ -46,10 +46,16 @@ export class ArchiveSource {
   async fetch(range: string | undefined, signal: AbortSignal) {
     const init: RequestInit = { credentials: "omit", cache: "no-store", headers: range ? { Range: range } : {}, signal };
     let url = this.resolved ?? this.key;
-    let response = await fetch(url, init);
-    if (!this.resolved && this.alternate && [403, 404].includes(response.status)) {
-      await response.body?.cancel();
-      url = this.alternate;
+    let response: Response | undefined;
+    try { response = await fetch(url, init); }
+    catch (error) {
+      // A missing object's 403/404 can omit CORS headers even when the
+      // existing object in temporary-builds-new is readable.
+      if (!(error instanceof TypeError) || signal.aborted || this.resolved || !this.alternate) throw error;
+    }
+    if (!response || (!this.resolved && this.alternate && [403, 404].includes(response.status))) {
+      await response?.body?.cancel();
+      url = this.alternate!;
       response = await fetch(url, init);
     }
     if (response.ok) this.resolved = url;

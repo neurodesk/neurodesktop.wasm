@@ -20,7 +20,8 @@ export class ArchiveStorage {
     const root = await navigator.storage.getDirectory();
     return new ArchiveStorage(await root.getDirectoryHandle("neurodesk-archives-v1", { create: true }) as Dir);
   }
-  constructor(private readonly root: Dir) {}
+  private readonly root: Dir;
+  constructor(root: Dir) { this.root = root; }
   builds() { return this.root.keys(); }
   async info(build: string) {
     const dir = await this.root.getDirectoryHandle(build);

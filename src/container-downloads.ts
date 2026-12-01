@@ -8,6 +8,7 @@ import { activeImage } from "./archives/overlay.ts";
 import { ArchiveSource, hasIndexedArchive, loadArchiveIndex } from "./archives/source.ts";
 import type { Mirror } from "./archives/mirrors.ts";
 type Mode = "auto" | "CVMFS" | "stream" | "local";
+const archiveRetryMs = 5 * 60_000;
 export type DownloadState = "idle" | "planning" | "downloading" | "cancelling" | "complete" | "cancelled" | "error";
 export interface DownloadStatus {
   build: string; state: DownloadState; done: number; total: number; error: string;
@@ -23,6 +24,7 @@ export class ContainerDownloads {
   private readonly listeners = new Set<(status: DownloadStatus) => void>();
 
   private readonly opening = new Map<string, Promise<string>>();
+  private readonly retryAfter = new Map<string, number>();
   private readonly preferred = new Map<string, Mirror>();
   prefer(build: string, mirror: Mirror) { this.preferred.set(build, mirror); }
 
@@ -39,14 +41,17 @@ export class ContainerDownloads {
     const guest = this.guest;
     if (!guest) throw new Error("Archive mount unavailable.");
     await guest.prepare(build);
-    if (this.status(build).mode === "auto" && !this.running(build)) {
+    if (this.status(build).mode === "auto" && !this.running(build) && Date.now() >= (this.retryAfter.get(build) ?? 0)) {
       await loadArchiveIndex().catch(() => {});
       const first = this.preferred.get(build) ?? (hasIndexedArchive(build) ? "Indexed" : "Nectar");
       for (const mirror of new Set<Mirror>([first, "Nectar", "S3"])) {
         await this.start(build, "stream", mirror, undefined, true);
         if (this.remote.has(build)) break;
       }
-      if (!this.remote.has(build)) this.set(build, { state: "idle", mode: "CVMFS", error: "Archive unavailable. Using CVMFS." });
+      if (!this.remote.has(build)) {
+        this.retryAfter.set(build, Date.now() + archiveRetryMs);
+        this.set(build, { state: "idle", error: "Using CVMFS. Archive streaming will be checked again on a later access." });
+      } else this.retryAfter.delete(build);
     }
     return activeImage(build);
   }
@@ -118,7 +123,7 @@ export class ContainerDownloads {
         job.signal.throwIfAborted();
         await guest.use(build, source);
         this.remote.set(build, source);
-        final = { state: "complete", mode: "stream", mirror, total: source.size };
+        final = { state: "complete", mode: "stream", mirror, total: source.size, error: "" };
       } else {
         if (!storage) throw new Error("Browser storage is unavailable for saving an archive.");
         if (file && file.name !== build + ".simg") throw new Error(`Select ${build}.simg for this build.`);

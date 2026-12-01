@@ -76,14 +76,16 @@ export async function createApplicationCatalog(vm: KernelHandle, fs: Cvmfs): Pro
   };
 }
 
-// Informational LXDE menu entries read one byte here to show the HTML dialog.
+// Native launchers open a build entry before Apptainer starts. Foreign menu
+// entries open theirs to show the HTML dialog.
 // Listing the menu or checking a file's attributes never opens a dialog.
-export function availabilityFiles(builds: ApplicationBuild[], notify: (id: string) => void): import("unkernel/web").Fs {
-  const foreign = new Set(builds.filter(b => b.architecture === "x86_64").map(b => b.id));
+export function availabilityFiles(builds: ApplicationBuild[], notify: (id: string) => void, prepareNative: (id: string) => Promise<string>): import("unkernel/web").Fs {
+  const byId = new Map(builds.map(build => [build.id, build]));
   function resolve(path: string) {
     const id = path.slice(1);
-    if (!foreign.has(id)) throw Object.assign(new Error("Unknown x86_64 build"), { code: "ENOENT" });
-    return id;
+    const build = byId.get(id);
+    if (!build) throw Object.assign(new Error("Unknown build"), { code: "ENOENT" });
+    return build;
   }
   return {
     getattr: async path => {
@@ -91,10 +93,11 @@ export function availabilityFiles(builds: ApplicationBuild[], notify: (id: strin
       resolve(path);
       return { type: "file", mode: 0o444, size: 1 };
     },
-    readdir: async () => [...foreign].map(name => ({ name, type: "file" })),
+    readdir: async () => [...byId.keys()].map(name => ({ name, type: "file" })),
     open: async path => {
-      const id = resolve(path);
-      notify(id);
+      const build = resolve(path);
+      if (build.architecture === "arm64") await prepareNative(build.id);
+      else notify(build.id);
       return { read: async (offset, length) => offset === 0 && length > 0 ? Uint8Array.of(10) : new Uint8Array() };
     },
   };
