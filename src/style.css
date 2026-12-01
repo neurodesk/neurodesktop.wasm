@@ -311,6 +311,7 @@ main { position: relative; min-height: 0; background: #000; }
 }
 
 /* Boot overlay */
+#boot:has(#desktop-progress:not([hidden])) #boot-progress { display: none; }
 #boot {
   position: absolute;
   inset: 0;
@@ -326,7 +327,7 @@ main { position: relative; min-height: 0; background: #000; }
 #status { max-width: 38rem; margin: 0; color: var(--muted); overflow-wrap: anywhere; }
 #boot:has(#retry:not([hidden])) #status { color: var(--text); }
 
-#boot-progress {
+:is(#boot-progress, #desktop-progress) {
   appearance: none;
   width: min(20rem, 75vw);
   height: 4px;
@@ -337,9 +338,9 @@ main { position: relative; min-height: 0; background: #000; }
   accent-color: var(--accent);
   overflow: hidden;
 }
-#boot-progress::-webkit-progress-bar { background: var(--slate); }
-#boot-progress::-webkit-progress-value { background: var(--accent); transition: width .3s ease; }
-#boot-progress::-moz-progress-bar { background: var(--accent); }
+:is(#boot-progress, #desktop-progress)::-webkit-progress-bar { background: var(--slate); }
+:is(#boot-progress, #desktop-progress)::-webkit-progress-value { background: var(--accent); transition: width .3s ease; }
+:is(#boot-progress, #desktop-progress)::-moz-progress-bar { background: var(--accent); }
 
 #retry { border-color: var(--accent); background: var(--accent); font-weight: 700; }
 #retry:hover { background: #2a5fe0; border-color: #2a5fe0; }
@@ -363,7 +364,7 @@ main { position: relative; min-height: 0; background: #000; }
 }
 
 @media (forced-colors: active) {
-  #boot-progress { border: 1px solid CanvasText; }
+  :is(#boot-progress, #desktop-progress) { border: 1px solid CanvasText; }
   .transfer-dot { forced-color-adjust: none; background: GrayText; }
   #transfers[data-active="true"] .transfer-dot { background: Highlight; }
 }
@@ -698,3 +699,5 @@ button.link:hover { background: transparent; color: var(--text); }
   .arch[data-arch="x86_64"] { border-style: dashed; }
   .apps-foreign { border-left-color: CanvasText; }
 }
+
+#desktop-transfer { font-size: .8rem; font-variant-numeric: tabular-nums; }

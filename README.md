@@ -20,6 +20,8 @@ Home, `/data`, `/mnt`, and `/neurodesktop-storage` are visible to container appl
 
 Run `npm run build` after building the image to create `dist/`. Serve the directory on HTTPS with `.wasm` served as `application/wasm` and HTTP byte ranges enabled for `images/neurodesktop.erofs`.
 
+The build records the compressed disk blocks used by a real LXDE boot and puts them in a single file in first-read order. The startup bar shows bytes received and the total size of that stream. The service worker can reuse it on subsequent visits when browser storage permits. Other disk blocks are fetched on demand. The build also packages the application menu for the signed CVMFS revision it observed. If the live revision changes, the guest regenerates the menu from CVMFS.
+
 ## GitHub Pages
 
 The Pages workflow builds the arm64 guest and the site on pushes to `main`. It publishes the contents of `dist/`, including the guest image, as a GitHub Pages artifact. The image is generated in CI and stays out of Git. Set the Pages source to **GitHub Actions** when using this workflow in another repository.
@@ -43,6 +45,7 @@ For a tailnet preview while bucket CORS is being configured, run `node scripts/p
 The driver implements the SHA-1 catalog format used by Neurodesk, including nested catalogs, symlinks, and chunked files. The guest uses Neurocommand’s published menu renderer, categories, visibility flags, terminal settings, icons, and supported MIME associations. Lmod exposes the signed arm64 modulefiles by category and adds compatibility entries for historical builds and short tool names. The current Unkernel build has Linux kernel module loading disabled. LXDE and Lmod use the drivers built into the kernel.
 
 ```sh
+npm run smoke:desktop-stream
 npm run smoke:cvmfs
 npm run smoke:cache
 npm run smoke:archive

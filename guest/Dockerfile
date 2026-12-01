@@ -41,11 +41,11 @@ RUN apptainer version && test -x /usr/lib/xorg/Xorg && test ! -e /usr/bin/Xtiger
 FROM ${DEBIAN} AS pack
 RUN apt-get update && apt-get install -y --no-install-recommends erofs-utils
 COPY --from=desktop / /rootfs/
-RUN rm -f /rootfs/etc/machine-id /rootfs/var/lib/dbus/machine-id \
+RUN rm -f /rootfs/etc/machine-id /rootfs/var/lib/dbus/machine-id /rootfs/var/cache/debconf/*-old /rootfs/var/log/dpkg.log /rootfs/var/log/alternatives.log /rootfs/var/log/apt/* \
     && (cd /rootfs && find . -type f ! -name kw-image -print0 | LC_ALL=C sort -z | xargs -0 sha256sum | sha256sum | cut -c1-32) \
       | sed 's/^/neurodesktop-/' >/rootfs/usr/lib/kw-image \
     && mkdir /output \
-    && mkfs.erofs -d0 -L kwroot -z zstd,level=6 -C131072 -Efragments -T 0 /output/neurodesktop.erofs /rootfs
+    && mkfs.erofs -d0 -L kwroot -z lzma,level=4 -C262144 -Eztailpacking -T 0 /output/neurodesktop.erofs /rootfs
 
 FROM scratch AS image
 COPY --from=pack /output/neurodesktop.erofs /

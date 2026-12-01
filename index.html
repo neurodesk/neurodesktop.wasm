@@ -149,6 +149,8 @@
         <img class="boot-mark" src="/brand/neurodesk.svg" alt="" width="96" height="96">
         <p id="status">Starting Neurodesktop…</p>
         <progress id="boot-progress" value="0" max="8" aria-labelledby="status"></progress>
+        <label id="desktop-transfer" aria-live="off" for="desktop-progress" hidden></label>
+        <progress id="desktop-progress" hidden></progress>
         <button id="retry" hidden type="button">Restart desktop</button>
       </section>
       <section id="notices" aria-label="Notifications" aria-live="polite"></section>
