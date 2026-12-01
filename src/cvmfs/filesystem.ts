@@ -4,7 +4,7 @@ import type { Database, SqlJsStatic, SqlValue } from "sql.js";
 import type { Fs, FsAttr, FsDirEntry, FsFile, FsFileType, FsOpenFlags } from "unkernel";
 import { verifiedSnapshot, type Snapshot } from "./manifest.ts";
 import { parallel, type DiskCache } from "./cache.ts";
-import { type CacheObject, checkedHash, MAX_OBJECT_BYTES, objectKey, ObjectStore } from "./objects.ts";
+import { checkedHash, MAX_OBJECT_BYTES, ObjectStore } from "./objects.ts";
 
 const NESTED_MOUNT = 2;
 const NESTED_ROOT = 32;
@@ -107,12 +107,6 @@ function fileChunks(db: Database, path: string, node: Entry): Chunk[] {
 }
 
 export const arm64Build = /^[a-z0-9][a-z0-9_.+-]*_(?:arm64_[a-z0-9][a-z0-9.+-]*|[a-z0-9][a-z0-9.+-]*_arm64)_\d{8}$/i;
-export interface ContainerPlan {
-  build: string;
-  files: number;
-  bytes: number;
-  objects: Map<string, CacheObject>;
-}
 
 export interface CvmfsOptions {
   repository: string;
@@ -334,64 +328,6 @@ export class Cvmfs implements Fs {
       previousEnd = end;
       return result;
     } };
-  }
-
-  async planContainer(build: string, signal: AbortSignal): Promise<ContainerPlan> {
-    if (!arm64Build.test(build)) throw new Error("Select a published arm64 build.");
-    const base = `/containers/${build}`;
-    const image = await this.getattr(`${base}/${build}.simg`);
-    if (image.type !== "dir" && image.type !== "file") throw fsError("EOPNOTSUPP", base);
-    const plan: ContainerPlan = { build, files: 0, bytes: 0, objects: new Map() };
-    const add = (path: string, hash: string, suffix: CacheObject["suffix"], compression: number) => {
-      plan.objects.set(objectKey(hash, suffix, compression), { path, hash, suffix, compression });
-    };
-    const addCatalog = (hash: string, root: string) => add(`Catalog · ${root || "/"}`, hash, "C", 0);
-    addCatalog(this.snapshot.rootCatalog, "");
-    const parent = await this.lookup("/containers");
-    addCatalog(parent.hash, parent.root);
-    const folder = await this.lookup(base);
-    const dirs = [{ path: base, hash: folder.hash, root: folder.root }];
-    let visited = 0;
-    while (dirs.length) {
-      signal.throwIfAborted();
-      const { path, hash, root } = dirs.pop()!;
-      addCatalog(hash, root);
-      await this.catalog(hash, root, db => {
-        for (const row of rows(db, `SELECT ${ENTRY_COLUMNS} FROM catalog WHERE ${PARENT_EQ}
-          AND (flags & ?) = 0 AND name <> ''`, [...pathKey(path), NESTED_ROOT | HIDDEN])) {
-          const node = entry(row);
-          const child = `${path}/${node.name}`;
-          if (node.flags & BIND_MOUNT) throw fsError("EOPNOTSUPP", child);
-          if (fileType(node.mode) === "dir") {
-            if (node.flags & NESTED_MOUNT) {
-              const nested = rows(db, "SELECT sha1 FROM nested_catalogs WHERE path = ?", [child])[0]?.[0];
-              dirs.push({ path: child, root: child, hash: checkedHash(String(nested)) });
-            } else dirs.push({ path: child, root, hash });
-          } else if (fileType(node.mode) === "file") {
-            for (const chunk of fileChunks(db, child, node)) {
-              add(child, chunk.hash, node.flags & CHUNKED ? "P" : "", (node.flags >> 11) & 7);
-            }
-            plan.files++;
-            plan.bytes += node.size;
-          }
-          // Symlinks and special entries are represented in the signed catalogs.
-        }
-      });
-      if (++visited % 64 === 0) await new Promise(resolve => setTimeout(resolve, 0));
-    }
-    return plan;
-  }
-
-  async downloadContainer(plan: ContainerPlan, signal: AbortSignal, update: (done: number) => void) {
-    if (!this.store.disk) throw new Error("Browser storage is unavailable.");
-    const existing = new Set(await this.store.disk.keys());
-    const missing = Array.from(plan.objects).filter(([key]) => !existing.has(key));
-    let done = plan.objects.size - missing.length;
-    update(done);
-    await parallel(missing, async ([, { path, hash, suffix, compression }]) => {
-      await this.store.get(path, hash, suffix, compression, true);
-      update(++done);
-    }, signal);
   }
 
   close(): void {

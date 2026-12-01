@@ -28,15 +28,24 @@ The Pages workflow builds the arm64 guest and the site on pushes to `main`. It p
 
 The TypeScript client verifies the Neurodesk repository whitelist, publisher certificate, signed manifest, and content hashes. It pins one signed revision per mount and reads SQLite catalogs and file objects lazily over HTTPS. Multi-chunk reads fetch up to six overlapping chunks concurrently. Sequential small reads can warm the next chunk near a boundary. Unkernel mounts the filesystem read-only at `/cvmfs/neurodesk.ardc.edu.au` using 9P over vsock. Browser fetches use the Brisbane and Perth mirrors directly.
 
-Open **Applications** in the browser's top bar to search tools and select a dated arm64 build. **Open shell** starts that build in a guest terminal. Published launchers open through LXDE, including graphical applications. The command list comes from the selected build's Neurocommand inventory. **Download container** saves the full build to this browser while the guest keeps running. The first on-demand image read that needs the mirror also offers to download the rest. Cancelling keeps completed objects for resume.
+**Applications** shows the dated arm64 and x86_64 builds from the mounted revision. Tools with both architectures default to arm64. The command list comes from Neurocommand. **Open shell** and graphical launchers start inside the guest. Choosing an x86_64 build in Applications or LXDE opens a browser dialog linking to the [Neurodesk Play guide](https://neurodesk.org/getting-started/hosted/play/) and [local installation guide](https://neurodesk.org/getting-started/app/neurodeskapp/).
 
-**CVMFS → Manage cache** lists locally saved objects, including their paths, compressed sizes and content IDs. Downloads populate the same IndexedDB store as guest Apptainer reads. The cache is scoped to the site and browser profile and subject to the browser’s storage quota and eviction policy. Each new mount still verifies signed repository metadata online.
+### Container archives
+
+On first access to an arm64 image, the browser tries the matching dated `.simg` from Nectar and S3. It fetches compressed 4 MiB ranges on demand, shares concurrent reads and keeps fetched ranges in browser storage. The six most recently used ranges per image also stay in memory. The guest mounts the SquashFS partition read-only. Apptainer accesses that directory through its published CVMFS path. Catalogs, modulefiles, launchers and commands still come from signed CVMFS. If neither archive can be opened, the original CVMFS directory supplies the files.
+
+**Save full archive** in Applications or in the streaming notification saves the compressed image in this browser’s origin-private file system. A save reuses cached ranges and requests the gaps. Cancelling preserves a resumable prefix when the mirror provides a stable validator. Saved images are available at the next boot. You can also choose a mirror, import the exact dated file, or switch a build to CVMFS. **CVMFS → Manage cache** lists the individually cached CVMFS objects in IndexedDB. Both stores are subject to the browser's origin quota. A new session still verifies the signed CVMFS catalog online.
+
+Production works with static object storage. The bucket must permit the site origin to make GET and HEAD requests with a Range header, return HTTP 206 for byte ranges, and expose Content-Range, Content-Length and ETag to the browser. The default mirrors use HTTPS and a stable ETag to keep ranges from different object versions apart. To publish an additional static mirror with SHA-256 verification, place the archives in one directory, run `node scripts/index-archives.mjs <directory>`, and set `VITE_SIMG_INDEX` to the resulting index.json URL at build time.
+
+For a tailnet preview while bucket CORS is being configured, run `node scripts/preview-archives.mjs 4198`, expose it on the existing preview with `tailscale serve --bg --https=8443 --set-path=/__neurodesk_archives http://127.0.0.1:4198`, and build the preview with `VITE_SIMG_PROXY=/__neurodesk_archives/ npm run build`. The proxy listens only on loopback and accepts archive reads from the two configured mirrors. The production build contacts the mirrors directly.
 
 The driver implements the SHA-1 catalog format used by Neurodesk, including nested catalogs, symlinks, and chunked files. The guest uses Neurocommand’s published menu renderer, categories, visibility flags, terminal settings, icons, and supported MIME associations. Lmod exposes the signed arm64 modulefiles by category and adds compatibility entries for historical builds and short tool names. The current Unkernel build has Linux kernel module loading disabled. LXDE and Lmod use the drivers built into the kernel.
 
 ```sh
 npm run smoke:cvmfs
 npm run smoke:cache
+npm run smoke:archive
 npm run smoke:guest
 npm run smoke:menu
 ```

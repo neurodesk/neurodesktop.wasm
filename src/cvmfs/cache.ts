@@ -33,7 +33,6 @@ export class DiskCache {
   }
 
   read(key: string) { return this.db.get("bodies", key); }
-  keys() { return this.db.getAllKeys("entries"); }
   async page(prefix: string, after?: EntryCursor) {
     const tx = this.db.transaction("entries");
     const index = tx.store.index("byPath");

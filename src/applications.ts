@@ -6,6 +6,7 @@ export interface ApplicationBuild {
   name: string;
   version: string;
   date: string;
+  architecture: "arm64" | "x86_64";
   launchers: { label: string; id: string }[];
 }
 
@@ -39,10 +40,12 @@ export async function createApplicationCatalog(vm: KernelHandle, fs: Cvmfs): Pro
   const manifest = await vm.exec("/bin/cat", [installed + "/applications.json"], { user: "user" });
   if (manifest.exitCode !== 0) throw new Error(manifest.stderr || "The guest application list is unavailable.");
   const builds: ApplicationBuild[] = JSON.parse(manifest.stdout);
+  // Older guest images published only native builds and omitted architecture.
+  for (const build of builds) build.architecture ??= arm64Build.test(build.id) ? "arm64" : "x86_64";
   const byId = new Map(builds.map(build => [build.id, build]));
   function resolve(id: string) {
     const build = byId.get(id);
-    if (!build || !arm64Build.test(id)) throw new Error("Unknown arm64 build.");
+    if (!build || build.architecture !== "arm64" || !arm64Build.test(id)) throw new Error("Unknown arm64 build.");
     return build;
   }
   return {
@@ -69,6 +72,30 @@ export async function createApplicationCatalog(vm: KernelHandle, fs: Cvmfs): Pro
         user: "user", env: { DISPLAY: ":0", XAUTHORITY: runtimeDir + "/Xauthority", XDG_RUNTIME_DIR: runtimeDir },
       });
       if (result.exitCode !== 0) throw new Error(result.stderr.trim() || "The desktop could not launch this application.");
+    },
+  };
+}
+
+// Informational LXDE menu entries read one byte here to show the HTML dialog.
+// Listing the menu or checking a file's attributes never opens a dialog.
+export function availabilityFiles(builds: ApplicationBuild[], notify: (id: string) => void): import("unkernel/web").Fs {
+  const foreign = new Set(builds.filter(b => b.architecture === "x86_64").map(b => b.id));
+  function resolve(path: string) {
+    const id = path.slice(1);
+    if (!foreign.has(id)) throw Object.assign(new Error("Unknown x86_64 build"), { code: "ENOENT" });
+    return id;
+  }
+  return {
+    getattr: async path => {
+      if (path === "/") return { type: "dir", mode: 0o555 };
+      resolve(path);
+      return { type: "file", mode: 0o444, size: 1 };
+    },
+    readdir: async () => [...foreign].map(name => ({ name, type: "file" })),
+    open: async path => {
+      const id = resolve(path);
+      notify(id);
+      return { read: async (offset, length) => offset === 0 && length > 0 ? Uint8Array.of(10) : new Uint8Array() };
     },
   };
 }

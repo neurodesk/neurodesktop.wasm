@@ -87,8 +87,17 @@
           <div class="apps-field">
             <label for="apps-build">Build</label>
             <select id="apps-build"></select>
-            <code id="apps-build-id"></code>
+            <p class="apps-build-meta"><span id="apps-build-arch" class="arch"></span> <code id="apps-build-id"></code></p>
           </div>
+          <div id="apps-foreign" class="apps-foreign" hidden>
+            <p><strong>x86_64 build.</strong> This is not available in neurodesktop.wasm. Please use Neurodesk Play or a local installation instead.</p>
+            <ul class="apps-guides">
+              <li><a href="https://neurodesk.org/getting-started/hosted/play/" target="_blank" rel="noopener">Neurodesk Play guide<span class="visually-hidden"> (opens in a new tab)</span></a></li>
+              <li><a href="https://neurodesk.org/getting-started/app/neurodeskapp/" target="_blank" rel="noopener">Local installation guide<span class="visually-hidden"> (opens in a new tab)</span></a></li>
+            </ul>
+            <button id="apps-foreign-native" type="button" class="primary" hidden></button>
+          </div>
+          <div id="apps-native">
           <h4 id="apps-launchers-heading">Open in desktop</h4>
           <ul id="apps-launchers" aria-labelledby="apps-launchers-heading"></ul>
           <div class="apps-open-row">
@@ -98,17 +107,40 @@
           <h4 id="apps-commands-heading">Commands</h4>
           <p id="apps-commands-status" class="muted" role="status"></p>
           <ul id="apps-commands" aria-labelledby="apps-commands-heading"></ul>
-          <h4>Local copy</h4>
+          <h4 id="apps-source-heading" tabindex="-1">Container source</h4>
           <div class="apps-download">
+            <label for="apps-mirror">Archive mirror</label>
+            <select id="apps-mirror"><option>Nectar</option><option>S3</option></select>
             <p id="apps-download-status" role="status"></p>
             <p id="apps-download-summary" class="muted"></p>
             <progress id="apps-progress" hidden aria-label="Container download"></progress>
             <div class="apps-download-actions">
-              <button id="apps-download" type="button">Download container</button>
+              <button id="apps-stream" type="button">Stream archive</button>
+              <button id="apps-download" type="button">Save full archive</button>
+              <button id="apps-cvmfs" type="button" hidden>Use CVMFS</button>
               <button id="apps-cancel" type="button" hidden>Cancel</button>
             </div>
+            <details id="apps-import"><summary>Use a downloaded .simg</summary>
+              <p><a id="apps-mirror-link" target="_blank" rel="noopener noreferrer">Download from mirror</a>, then select the file.</p>
+              <input id="apps-archive-file" type="file" accept=".simg" aria-label="Select this build’s .simg archive">
+            </details>
+          </div>
           </div>
         </section>
+      </div>
+    </dialog>
+    <dialog id="apps-x86" aria-labelledby="apps-x86-heading" aria-describedby="apps-x86-message">
+      <p class="arch" data-arch="x86_64">x86_64</p>
+      <h2 id="apps-x86-heading">Not available in the browser</h2>
+      <p id="apps-x86-build" class="muted"></p>
+      <p id="apps-x86-message">This is not available in neurodesktop.wasm. Please use Neurodesk Play or a local installation instead.</p>
+      <ul class="apps-guides">
+        <li><a href="https://neurodesk.org/getting-started/hosted/play/" target="_blank" rel="noopener">Neurodesk Play setup guide<span class="visually-hidden"> (opens in a new tab)</span></a></li>
+        <li><a href="https://neurodesk.org/getting-started/app/neurodeskapp/" target="_blank" rel="noopener">Local installation guide<span class="visually-hidden"> (opens in a new tab)</span></a></li>
+      </ul>
+      <div class="apps-x86-actions">
+        <button id="apps-x86-native" type="button" hidden></button>
+        <button id="apps-x86-back" type="button" class="primary" autofocus>← Back to applications</button>
       </div>
     </dialog>
     <main id="workspace">

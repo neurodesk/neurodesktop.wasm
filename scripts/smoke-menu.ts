@@ -33,7 +33,10 @@ try {
   const menu = await vm.exec("/usr/local/libexec/neurodesk-menu", [], { user: "user", signal });
   assert.equal(menu.exitCode, 0, menu.stderr);
   const catalog = await createApplicationCatalog(vm, fs);
-  assert.deepEqual(new Set(catalog.builds.map(b => b.name + "_arm64/" + b.version)), versions);
+  assert.deepEqual(new Set(catalog.builds.filter(b => b.architecture === "arm64").map(b => b.name + "_arm64/" + b.version)), versions);
+  const unavailable = catalog.builds.find(b => b.architecture === "x86_64")!;
+  assert(unavailable);
+  await assert.rejects(catalog.launch(unavailable.id), /arm64/);
   assert((await catalog.commands(niftyReg)).includes("reg_aladin"));
   assert.equal(loading.size, 0, "Catalog setup and reading commands must not trigger a download offer");
   const available = await vm.exec("/bin/bash", ["-ic", "ml -t av 2>&1"], { user: "user", signal });
@@ -56,9 +59,14 @@ try {
       sleep 0.25
     done
     test -n "$output" || { echo "LXPanel is missing the Neurodesk menu" >&2; exit 1; }
-    for launcher in "$HOME"/.local/share/neurodesk-arm64/applications/*.desktop; do
-      grep -Fxq -- "-\${launcher##*/}" "$output" || { echo "Missing entry: $launcher" >&2; exit 1; }
-    done
+    python3 - "$output" <<'PYTHON'
+from pathlib import Path
+import sys
+published = set(Path(sys.argv[1]).read_text().splitlines())
+missing = [p.name for p in (Path.home() / ".local/share/neurodesk-arm64/applications").glob("*.desktop")
+           if "-" + p.name not in published]
+assert not missing, missing
+PYTHON
     grep -Fi 'All Applications' "$output"
     grep -Fi 'Electrophysiology' "$output"
     ! grep -Fi -- 'workshopdemo_arm64-1_0_0.desktop' "$output"
@@ -125,7 +133,7 @@ print(f"GTK decoded all {len(icons)} distinct Neurodesk menu icons")
   assert.equal(gui.exitCode, 0, gui.stderr);
   console.log(gui.stdout.trim());
   assert(loading.has(sigviewer.id), "GUI launch must detect demand reads inside the selected build");
-  const shell = catalog.builds.find(build => build.name === "workshopdemo")!;
+  const shell = catalog.builds.find(build => build.name === "workshopdemo" && build.architecture === "arm64")!;
   await catalog.launch(shell.id);
   const terminalApp = await vm.exec("/bin/bash", ["-c", `
     for ((i=0; i<120; i++)); do

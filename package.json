@@ -10,6 +10,7 @@
     "smoke:guest": "node scripts/smoke-guest.ts",
     "smoke:menu": "node scripts/smoke-menu.ts",
     "postinstall": "patch-package",
+    "smoke:archive": "node scripts/smoke-archive.ts",
     "smoke:cache": "node scripts/smoke-cache.ts"
   },
   "type": "module",

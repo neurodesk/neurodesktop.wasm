@@ -75,7 +75,6 @@ async function decodeObject(bytes: Uint8Array<ArrayBuffer>, hash: string, compre
 }
 
 export type ObjectSuffix = "" | "C" | "P";
-export interface CacheObject { path: string; hash: string; suffix: ObjectSuffix; compression: number }
 export function objectKey(hash: string, suffix: ObjectSuffix, compression: number) {
   return `${hash}${suffix}:${compression}`;
 }

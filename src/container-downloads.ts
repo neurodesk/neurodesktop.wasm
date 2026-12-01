@@ -1,137 +1,150 @@
-import type { DiskCache } from "./cvmfs/cache.ts";
-import type { ContainerPlan, Cvmfs } from "./cvmfs/filesystem.ts";
+import type { KernelHandle } from "unkernel/web";
+import { arm64Build, type Cvmfs } from "./cvmfs/filesystem.ts";
+import { GuestArchives } from "./archives/guest.ts";
+import { fileArchive, RemoteArchive } from "./archives/image.ts";
+import { ArchiveStorage } from "./archives/storage.ts";
 
+import { activeImage } from "./archives/overlay.ts";
+import { ArchiveSource, hasIndexedArchive, loadArchiveIndex } from "./archives/source.ts";
+import type { Mirror } from "./archives/mirrors.ts";
+type Mode = "auto" | "CVMFS" | "stream" | "local";
 export type DownloadState = "idle" | "planning" | "downloading" | "cancelling" | "complete" | "cancelled" | "error";
-
 export interface DownloadStatus {
-  build: string;
-  state: DownloadState;
-  /** Objects already saved in browser storage. */
-  done: number;
-  /** Objects in the container plan, once the signed catalogs have been read. */
-  total: number;
-  files: number;
-  bytes: number;
-  error: string;
+  build: string; state: DownloadState; done: number; total: number; error: string;
+  mode: Mode; saved: boolean; mirror?: Mirror;
 }
 
-const UPDATE_INTERVAL_MS = 180;
-
-/**
- * Inspect the selected build and run user-requested downloads. Keep the
- * selected plan and interrupted downloads so resuming skips the catalog walk.
- */
 export class ContainerDownloads {
-  private fs: Cvmfs | undefined;
-  private unavailable = "Connecting to the signed repository…";
-  private readonly plans = new Map<string, ContainerPlan>();
-  private inspection?: AbortController;
-  private selection?: ContainerPlan;
+  private guest?: GuestArchives;
+  private readonly storage = ArchiveStorage.open().catch(() => undefined);
+  private readonly remote = new Map<string, RemoteArchive>();
   private readonly tasks = new Map<string, AbortController>();
   private readonly statuses = new Map<string, DownloadStatus>();
   private readonly listeners = new Set<(status: DownloadStatus) => void>();
 
-  constructor(private readonly storage: Promise<DiskCache | undefined>, private readonly storageError: () => string) {}
+  private readonly opening = new Map<string, Promise<string>>();
+  private readonly preferred = new Map<string, Mirror>();
+  prefer(build: string, mirror: Mirror) { this.preferred.set(build, mirror); }
 
-  connect(fs: Cvmfs) { this.fs = fs; }
-  disconnect() { this.fs = undefined; this.unavailable = "CVMFS is unavailable in this session."; }
-
-  /** Why downloads cannot start yet, or an empty string. */
-  async blocked(): Promise<string> {
-    if (!(await this.storage)) return this.storageError() || "Browser storage is unavailable.";
-    return this.fs ? "" : this.unavailable;
+  resolve(build: string): Promise<string> {
+    let pending = this.opening.get(build);
+    if (!pending) {
+      pending = this.resolveImage(build).finally(() => this.opening.delete(build));
+      this.opening.set(build, pending);
+    }
+    return pending;
   }
 
-  subscribe(listener: (status: DownloadStatus) => void) {
-    this.listeners.add(listener);
-    return () => this.listeners.delete(listener);
+  private async resolveImage(build: string) {
+    const guest = this.guest;
+    if (!guest) throw new Error("Archive mount unavailable.");
+    await guest.prepare(build);
+    if (this.status(build).mode === "auto" && !this.running(build)) {
+      await loadArchiveIndex().catch(() => {});
+      const first = this.preferred.get(build) ?? (hasIndexedArchive(build) ? "Indexed" : "Nectar");
+      for (const mirror of new Set<Mirror>([first, "Nectar", "S3"])) {
+        await this.start(build, "stream", mirror, undefined, true);
+        if (this.remote.has(build)) break;
+      }
+      if (!this.remote.has(build)) this.set(build, { state: "idle", mode: "CVMFS", error: "Archive unavailable. Using CVMFS." });
+    }
+    return activeImage(build);
   }
 
+  async connect(vm: KernelHandle, fs: Cvmfs) {
+    this.guest = new GuestArchives(vm);
+    const storage = await this.storage;
+    if (!storage) return;
+    for await (const build of storage.builds()) {
+      if (!arm64Build.test(build)) continue;
+      try {
+        const info = await storage.info(build);
+        if (!info) continue;
+        if (!info.state.complete) {
+          this.set(build, { state: "cancelled", done: info.file.size, total: info.state.size });
+          continue;
+        }
+        this.set(build, { saved: true, total: info.file.size });
+        if (!info.state.enabled) this.set(build, { mode: "CVMFS" });
+        if (info.state.enabled) {
+          await fs.getattr(`/containers/${build}/${build}.simg`);
+          await this.guest.use(build, fileArchive(info.file));
+          this.set(build, { state: "complete", mode: "local", done: info.file.size });
+        }
+      } catch (error) { this.set(build, { state: "error", error: String(error) }); }
+    }
+  }
+  disconnect() { this.guest = undefined; }
+  async blocked() { return this.guest ? "" : "The Neurodesk repository is unavailable."; }
+  subscribe(listener: (status: DownloadStatus) => void) { this.listeners.add(listener); }
   status(build: string): DownloadStatus {
-    return this.statuses.get(build) ?? { build, state: "idle", done: 0, total: 0, files: 0, bytes: 0, error: "" };
+    return this.statuses.get(build) ?? { build, state: "idle", done: 0, total: 0, mode: "auto", error: "", saved: false };
   }
-
-  get active(): string[] { return Array.from(this.tasks.keys()); }
+  get active() { return [...this.tasks.keys()]; }
   running(build: string) { return this.tasks.has(build); }
-
   private set(build: string, change: Partial<DownloadStatus>) {
     const status = { ...this.status(build), ...change };
     this.statuses.set(build, status);
-    for (const listener of this.listeners) listener(status);
+    for (const fn of this.listeners) fn(status);
   }
 
-  stopInspecting() {
-    this.inspection?.abort();
-    this.inspection = undefined;
-  }
-
-  async inspect(build: string) {
-    this.stopInspecting();
-    if (this.status(build).state !== "idle" || !this.fs) return;
-    const controller = this.inspection = new AbortController();
-    const { signal } = controller;
-    try {
-      const disk = await this.storage;
-      if (!disk || signal.aborted) return;
-      const plan = this.selection?.build === build ? this.selection : await this.fs.planContainer(build, signal);
-      const stored = new Set(await disk.keys());
-      if (signal.aborted || this.status(build).state !== "idle") return;
-      this.selection = plan;
-      let done = 0;
-      for (const key of plan.objects.keys()) if (stored.has(key)) done++;
-      this.set(build, { done, total: plan.objects.size, files: plan.files, bytes: plan.bytes,
-        state: done === plan.objects.size ? "complete" : "idle" });
-    } catch {
-      // Launching and downloading remain available when inspection is interrupted.
-      // A user-initiated download reports any catalog or storage error itself.
+  async start(build: string, action: "stream" | "save" | "cvmfs", mirror: Mirror, file?: File, automatic = false) {
+    const guest = this.guest;
+    if (!guest || this.tasks.has(build) || !arm64Build.test(build)) return;
+    if (action === "save" && !file && !this.status(build).saved && this.status(build).mode === "auto") {
+      // Selecting Save before launch also reuses ranges from earlier sessions,
+      // and keeps demand reads on the archive while the full save is in flight.
+      this.prefer(build, mirror);
+      try { await this.resolve(build); }
+      catch (error) { this.set(build, { state: "error", error: String(error) }); return; }
+      if (this.tasks.has(build)) return;
     }
-  }
-
-  /** Start or resume a download. Concurrent requests for one build share a task. */
-  async start(build: string): Promise<void> {
-    if (this.tasks.has(build)) return;
-    this.stopInspecting();
-    const controller = new AbortController();
-    this.tasks.set(build, controller);
-    const { signal } = controller;
+    const job = new AbortController();
+    this.tasks.set(build, job);
+    const previous = this.status(build);
+    let final: Partial<DownloadStatus>;
     try {
-      this.set(build, { state: "planning", error: "" });
-      const reason = await this.blocked();
-      const fs = this.fs;
-      if (reason || !fs) throw new Error(reason);
-      let plan = this.plans.get(build) ?? (this.selection?.build === build ? this.selection : undefined);
-      if (!plan) {
-        plan = await fs.planContainer(build, signal);
+      if (!automatic) this.set(build, { state: "planning", error: "" });
+      const storage = await this.storage;
+      const chosen = new ArchiveSource(build, mirror);
+      if (action === "cvmfs") {
+        await guest.release(build);
+        this.remote.delete(build);
+        this.set(build, { mode: "CVMFS" });
+        if (previous.saved) await storage?.enable(build, false);
+        final = { state: "idle", mode: "CVMFS" };
+      } else if (action === "stream") {
+        const source = await RemoteArchive.open(chosen, job.signal);
+        job.signal.throwIfAborted();
+        await guest.use(build, source);
+        this.remote.set(build, source);
+        final = { state: "complete", mode: "stream", mirror, total: source.size };
+      } else {
+        if (!storage) throw new Error("Browser storage is unavailable for saving an archive.");
+        if (file && file.name !== build + ".simg") throw new Error(`Select ${build}.simg for this build.`);
+        const source = this.remote.get(build);
+        if (file && source) throw new Error("Switch to CVMFS before importing a different file.");
+        let last = -Infinity;
+        const saved = await storage.save(build, source?.source ?? chosen, job.signal, (done, total) => {
+          if (done < total && performance.now() - last < 180) return;
+          last = performance.now();
+          this.set(build, { state: "downloading", done, total });
+        }, file, source);
+        this.set(build, { saved: true });
+        if (source) {
+          guest.localize(build, fileArchive(saved));
+          void source.ranges.clear().catch(() => {});
+        } else await guest.use(build, fileArchive(saved));
+        this.remote.delete(build);
+        await storage.enable(build, true);
+        final = { state: "complete", mode: "local", total: saved.size, done: saved.size };
       }
-      this.plans.set(build, plan);
-      signal.throwIfAborted();
-      const total = plan.objects.size;
-      this.set(build, { state: "downloading", total, files: plan.files, bytes: plan.bytes });
-      let last = -Infinity;
-      await fs.downloadContainer(plan, signal, done => {
-        if (signal.aborted) return;
-        const now = performance.now();
-        if (done < total && now - last < UPDATE_INTERVAL_MS) {
-          this.statuses.get(build)!.done = done;
-          return;
-        }
-        last = now;
-        this.set(build, { done });
-      });
-      this.plans.delete(build);
-      this.tasks.delete(build);
-      this.set(build, { state: "complete", done: total });
     } catch (error) {
-      this.tasks.delete(build);
-      if (signal.aborted) this.set(build, { state: "cancelled" });
-      else this.set(build, { state: "error", error: error instanceof Error ? error.message : String(error) });
-    }
+      final = job.signal.aborted ? { state: "cancelled" } : { state: "error", error: error instanceof TypeError && /fetch/i.test(error.message)
+        ? "The browser could not read this mirror. Download the .simg from a mirror and choose the file below."
+        : (error as Error).message || String(error) };
+    } finally { this.tasks.delete(build); }
+    if (!automatic || final.state !== "error") this.set(build, final);
   }
-
-  cancel(build: string) {
-    const task = this.tasks.get(build);
-    if (!task || task.signal.aborted) return;
-    task.abort();
-    this.set(build, { state: "cancelling" });
-  }
+  cancel(build: string) { this.tasks.get(build)?.abort(); }
 }

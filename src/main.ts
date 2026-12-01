@@ -1,5 +1,6 @@
+import { archiveOverlay, rawRoot } from "./archives/overlay.ts";
 import { setupCacheManager } from "./cache-manager.ts";
-import { createApplicationCatalog } from "./applications.ts";
+import { availabilityFiles, createApplicationCatalog } from "./applications.ts";
 import { transferIndicator } from "./transfers.ts";
 import { attachDesktop, desktopSize } from "./display.ts";
 import { bootProgress } from "./boot-progress.ts";
@@ -48,9 +49,10 @@ async function mountRepository(vm: KernelHandle): Promise<Cvmfs | undefined> {
     fs = await Cvmfs.open({ repository, mirrors, masterKey, sqlite, activity, disk: await cacheManager.storage,
       onContainerLoading: build => cacheManager.containerLoading(build) });
     progress.finish("repository");
-    await vm.mount(mountPath, fs, { readOnly: true, timeout: 180_000 });
+    await vm.mount(rawRoot, fs, { readOnly: true, timeout: 180_000 });
+    await vm.mount(mountPath, archiveOverlay(fs, cacheManager.resolveImage), { readOnly: true, timeout: 180_000 });
     progress.finish("mount");
-    cacheManager.connected(fs);
+    await cacheManager.connected(vm, fs);
     repoStatus.textContent = "Loading Neurodesk applications…";
   } catch (error) {
     progress.finish("repository", "mount", "catalog");
@@ -158,15 +160,21 @@ async function boot(): Promise<void> {
     progress.finish("desktop");
     if (failed) return;
     enableFolderSharing(vm, appendLog);
-    overlay.hidden = true;
-    canvas.focus();
     if (filesystem) {
-      try { cacheManager.desktopReady(await createApplicationCatalog(vm, filesystem)); }
+      try {
+        const catalog = await createApplicationCatalog(vm, filesystem);
+        await vm.mount("/run/neurodesk-availability", availabilityFiles(catalog.builds, id => {
+          document.dispatchEvent(new CustomEvent("neurodesk-unavailable", { detail: id }));
+        }), { readOnly: true });
+        cacheManager.desktopReady(catalog);
+      }
       catch (error) {
         cacheManager.disconnected();
         appendLog(`\nApplication library unavailable: ${errorText(error)}\n`);
       }
     } else cacheManager.disconnected();
+    overlay.hidden = true;
+    canvas.focus();
   } catch (error) {
     fail(bootDeadline.signal.reason ?? error);
   } finally {

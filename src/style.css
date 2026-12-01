@@ -635,3 +635,66 @@ button.link:hover { background: transparent; color: var(--text); }
   .notice { border-left-width: 3px; }
   .app-item[aria-current="true"] { outline: 2px solid Highlight; }
 }
+
+#apps-mirror { justify-self: start; padding: .3rem .45rem; }
+#apps-import summary { width: fit-content; cursor: pointer; }
+#apps-import p { margin: .5rem 0; }
+#apps-import a { color: var(--text); text-decoration: underline; }
+#apps-archive-file { max-width: 100%; }
+
+/* Architecture annotations and x86_64 builds */
+.arch {
+  display: inline-block;
+  padding: 0 .4rem;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  color: var(--muted);
+  font: 600 .7rem/1.45 IBMPlexMono, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+  white-space: nowrap;
+}
+.arch[data-arch="x86_64"] { border-color: #8a6d3b; color: #f0c674; }
+.app-arches { display: flex; flex-wrap: wrap; gap: .25rem; margin-top: .15rem; }
+.app-item[data-arch="x86_64"] .app-name { color: var(--muted); }
+.apps-build-meta { display: flex; flex-wrap: wrap; align-items: center; gap: .4rem; margin: 0; }
+.apps-foreign {
+  display: grid;
+  gap: .6rem;
+  max-width: 34rem;
+  margin-top: 1rem;
+  padding: .75rem .85rem;
+  border: 1px solid var(--line);
+  border-left: 3px solid #f0c674;
+  border-radius: 6px;
+  font-size: .9rem;
+}
+.apps-foreign p { margin: 0; }
+.apps-foreign button { justify-self: start; }
+.apps-guides { display: grid; gap: .35rem; margin: 0; padding: 0; list-style: none; }
+.apps-guides a { color: var(--focus); text-underline-offset: 2px; }
+.apps-guides a:hover { color: var(--text); }
+.apps-guides a::after { content: "↗"; margin-left: .25em; }
+
+#apps-x86 {
+  width: min(28rem, calc(100vw - 2rem));
+  padding: 1.25rem;
+  color: var(--text);
+  background: var(--ink);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  box-shadow: 0 16px 48px rgb(0 0 0 / .6);
+}
+#apps-x86::backdrop { background: rgb(0 0 0 / .4); }
+#apps-x86 > p { margin: 0 0 .75rem; }
+#apps-x86 > .arch { margin-bottom: .6rem; }
+#apps-x86 h2 { margin: 0 0 .35rem; font-size: 1.15rem; }
+#apps-x86-build { font-size: .8rem; overflow-wrap: anywhere; }
+#apps-x86 .apps-guides { margin-bottom: 1.25rem; }
+#apps-x86 .apps-guides a { display: inline-flex; align-items: center; min-height: 2rem; }
+.apps-x86-actions { display: flex; flex-wrap: wrap-reverse; justify-content: flex-end; gap: .5rem; }
+@media (max-width: 44rem) {
+  .apps-x86-actions button { flex: 1 1 100%; justify-content: center; min-height: 2.75rem; }
+}
+@media (forced-colors: active) {
+  .arch[data-arch="x86_64"] { border-style: dashed; }
+  .apps-foreign { border-left-color: CanvasText; }
+}

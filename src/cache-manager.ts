@@ -1,3 +1,4 @@
+import type { KernelHandle } from "unkernel/web";
 import type { ApplicationCatalog } from "./applications.ts";
 import { setupApplicationLibrary } from "./application-library.ts";
 import { ContainerDownloads } from "./container-downloads.ts";
@@ -17,7 +18,7 @@ export function setupCacheManager(repository: string) {
     diskError = `Browser storage is unavailable: ${String(error)}`;
     return undefined;
   });
-  const downloads = new ContainerDownloads(storage, () => diskError);
+  const downloads = new ContainerDownloads();
   const prefix = element<HTMLInputElement>("filter");
   const pages: (EntryCursor | undefined)[] = [undefined];
   let lastKey: EntryCursor | undefined;
@@ -69,7 +70,8 @@ export function setupCacheManager(repository: string) {
   element("refresh").addEventListener("click", () => { pages.length = 1; void showEntries(); });
   return {
     storage,
-    connected(filesystem: Cvmfs) { downloads.connect(filesystem); library.refreshDownloads(); },
+    resolveImage: (build: string) => downloads.resolve(build),
+    async connected(vm: KernelHandle, filesystem: Cvmfs) { await downloads.connect(vm, filesystem); library.refreshDownloads(); },
     disconnected() {
       downloads.disconnect();
       library.unavailable("CVMFS is unavailable, so Neurodesk applications cannot be listed in this session.");
