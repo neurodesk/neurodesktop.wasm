@@ -8,12 +8,14 @@
     "check": "tsc --noEmit",
     "smoke:cvmfs": "node scripts/smoke-cvmfs.ts",
     "smoke:guest": "node scripts/smoke-guest.ts",
-    "smoke:menu": "node scripts/smoke-menu.ts"
+    "smoke:menu": "node scripts/smoke-menu.ts",
+    "postinstall": "patch-package"
   },
   "type": "module",
   "dependencies": {
     "@noble/hashes": "2.4.0",
     "node-forge": "1.4.4",
+    "patch-package": "8.0.1",
     "sql.js": "1.17.0",
     "unkernel": "0.3.0-261130-3ef745b"
   },

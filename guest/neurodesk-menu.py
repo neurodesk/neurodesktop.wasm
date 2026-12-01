@@ -1,10 +1,13 @@
 #!/usr/bin/python3
 """Install the arm64 view of this session's signed Neurocommand publication."""
+from concurrent.futures import ThreadPoolExecutor
+import ctypes
 import fcntl
 import json
 import os
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 from collections import defaultdict
@@ -96,9 +99,18 @@ def install(stage):
     ET.SubElement(root, "Name").text = "Neurodesk"
     ET.SubElement(root, "DirectoryDir").text = str(DATA / "directories")
     ET.SubElement(root, "AppDir").text = str(DATA / "applications")
-    for directory in ("directories", "applications", "bin"):
+    for directory in ("directories", "applications", "icons", "bin"):
         (stage / directory).mkdir()
-    (stage / "icons").symlink_to(COMMAND / "icons")
+    icon_sources = {icon.name: icon for icon in (COMMAND / "icons").glob("*.png")}
+    used_icons = {}
+
+    def icon_path(*names):
+        candidates = tuple(dict.fromkeys(name for name in (*names, "neurodesk.png") if name in icon_sources))
+        if not candidates:
+            raise RuntimeError("Neurocommand is missing its default menu icon")
+        used_icons[candidates[0]] = candidates
+        return DATA / "icons" / candidates[0]
+
     groups = {}
 
     def directory(node, key, label, icon):
@@ -107,7 +119,7 @@ def install(stage):
         (stage / "directories" / filename).write_text(
             f"[Desktop Entry]\nType=Directory\nName={label}\nIcon={icon}\n")
 
-    directory(root, "neurodesk", "Neurodesk", COMMAND / "icons/aedapt.png")
+    directory(root, "neurodesk", "Neurodesk", icon_path("aedapt.png"))
 
     def group(category, tool):
         key = (category, tool)
@@ -118,15 +130,16 @@ def install(stage):
             ET.SubElement(node, "Name").text = name
             slug = name.lower().replace(" ", "-")
             directory(node, ("tool-" if tool else "category-") + slug, name if tool else name.title(),
-                      "applications-science")
+                      icon_path(name.lower().split()[0] + ".png"))
             groups[key] = node
         return groups[key]
 
     def add(app, script, categories, tool):
         menu.write_app_sh(replace(app, installdir=stage, launcher_command=script))
         desktop = menu.render_app_menu(app)
-        if not (stage / "icons" / app.icon_path.name).is_file():
-            desktop = desktop.replace(str(app.icon_path), str(COMMAND / "icons/neurodesk.png"))
+        name = app.icon_path.stem
+        icon = icon_path(name + ".png", name.removesuffix("_arm64") + ".png", tool + ".png")
+        desktop = desktop.replace(f"Icon={app.icon_path}\n", f"Icon={icon}\n")
         (stage / "applications" / app.desktop_path.name).write_text(desktop)
         for category in dict.fromkeys(categories):
             node = group(category, tool)
@@ -180,6 +193,31 @@ def install(stage):
         app = menu.NeurodeskApp("lxde", DATA, f"{bundle.module.name} {bundle.module.version}", category=bundle.module.name)
         add(app, published_shell(bundle.module.name, bundle.module.version),
             ["all applications", *bundle.categories], bundle.module.name)
+    # LXPanel loads icons synchronously. Keep each referenced icon local
+    # before publishing the menu so opening a submenu needs no network I/O.
+    pixbuf = ctypes.CDLL("libgdk_pixbuf-2.0.so.0")
+    pixbuf.gdk_pixbuf_new_from_file.restype = ctypes.c_void_p
+    pixbuf.gdk_pixbuf_get_width.argtypes = [ctypes.c_void_p]
+    pixbuf.gdk_pixbuf_get_height.argtypes = [ctypes.c_void_p]
+    unref = ctypes.CDLL("libgobject-2.0.so.0").g_object_unref
+    unref.argtypes = [ctypes.c_void_p]
+
+    def copy_icon(item):
+        name, candidates = item
+        destination = stage / "icons" / name
+        for candidate in candidates:
+            shutil.copyfile(icon_sources[candidate], destination)
+            # Some published arm64 PNGs are single-pixel placeholders.
+            image = pixbuf.gdk_pixbuf_new_from_file(bytes(destination), None)
+            if image:
+                visible = min(pixbuf.gdk_pixbuf_get_width(image), pixbuf.gdk_pixbuf_get_height(image)) > 1
+                unref(image)
+                if visible:
+                    return
+        raise RuntimeError(f"No usable published menu icon for {name}")
+
+    with ThreadPoolExecutor(max_workers=6) as workers:
+        list(workers.map(copy_icon, sorted(used_icons.items())))
     print(f"{len(builds)} arm64 tool versions from {sum(map(len, builds.values()))} builds", flush=True)
     return ET.tostring(tree, encoding="utf-8", xml_declaration=True)
 
@@ -202,7 +240,19 @@ def main():
         pending.unlink(missing_ok=True)
         pending.symlink_to(DATA / "applications.menu")
         pending.replace(MERGE)
-    subprocess.run(["lxpanelctl", "restart"], env={**os.environ, "DISPLAY": ":0",
+    # An already-running LXPanel reuses menu-cached's pre-publication tree
+    # across a restart. Drop only its LXDE cache when installing late.
+    invalidated = False
+    for cache in (Path.home() / ".cache/menus").glob("*"):
+        if cache.is_file():
+            with cache.open("rb") as contents:
+                contents.readline()
+                if contents.readline().strip() == b"lxde-applications.menu+hidden":
+                    cache.unlink(missing_ok=True)
+                    invalidated = True
+    if invalidated:
+        subprocess.run(["pkill", "-u", str(os.getuid()), "-x", "menu-cached"], check=False)
+        subprocess.run(["lxpanelctl", "restart"], env={**os.environ, "DISPLAY": ":0",
                    "XAUTHORITY": f"/run/user/{os.getuid()}/Xauthority"}, check=False)
 
 

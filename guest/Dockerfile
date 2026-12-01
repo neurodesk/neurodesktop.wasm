@@ -24,8 +24,12 @@ RUN --mount=from=apptainer,source=/,target=/tmp/packages \
     && printf '%s\n' neurodesktop >/usr/lib/kw-distro \
     && printf '%s\n' '. /usr/local/lib/neurodesktop-profile' >>/home/user/.bashrc \
     && chown 1000:1000 /home/user/.bashrc \
+    && sed -i '/^\[Session\]$/a polkit/command=' /etc/xdg/lxsession/LXDE/desktop.conf \
+    && sed -i 's|^wallpaper=.*|wallpaper=/usr/share/lxde/wallpapers/desktop_wallpaper.png|' /etc/xdg/pcmanfm/LXDE/pcmanfm.conf \
     && for helper in lxpolkit light-locker; do printf '[Desktop Entry]\nType=Application\nHidden=true\n' >"/etc/xdg/autostart/$helper.desktop"; done
 
+# Upstream Neurodesktop wallpaper, drawn inside the guest by PCManFM.
+COPY background.png /usr/share/lxde/wallpapers/desktop_wallpaper.png
 COPY --chmod=0755 kw-init /usr/local/sbin/kw-init
 COPY --chmod=0755 session /usr/local/bin/neurodesktop-session
 COPY container-env /usr/local/lib/neurodesktop-container-env

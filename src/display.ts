@@ -8,6 +8,8 @@ export function desktopSize(element: HTMLElement) {
 
 export function attachDesktop(vm: WorkerKernel, canvas: HTMLCanvasElement, signal: AbortSignal) {
   const ctx = canvas.getContext("2d", { alpha: false })!;
+  const gpu = vm.gl?.gpu;
+  if (gpu) gpu.batchScanout = true;
   const input = vm.evdev!;
   const host = canvas.parentElement!;
   let frameId = 0;
@@ -22,7 +24,7 @@ export function attachDesktop(vm: WorkerKernel, canvas: HTMLCanvasElement, signa
         canvas.width = mode.width;
         canvas.height = mode.height;
       }
-      const gpuFrame = vm.gl?.gpu?.drawFrame(ctx, changed);
+      const gpuFrame = gpu?.drawFrame(ctx, changed);
       if (gpuFrame == null) {
         if (changed || vm.frameSeq !== lastFrame) {
           if (!pixels || changed) pixels = ctx.createImageData(mode.width, mode.height);

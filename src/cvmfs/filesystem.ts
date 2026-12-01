@@ -1,3 +1,4 @@
+import type { CvmfsActivity } from "./activity.ts";
 import { md5 } from "@noble/hashes/legacy.js";
 import type { Database, SqlJsStatic, SqlValue } from "sql.js";
 import type { Fs, FsAttr, FsDirEntry, FsFile, FsFileType, FsOpenFlags } from "unkernel";
@@ -89,6 +90,7 @@ export interface CvmfsOptions {
   masterKey: string;
   sqlite: SqlJsStatic;
   fetch?: typeof fetch;
+  activity?: CvmfsActivity;
 }
 
 /** Read-only CVMFS revision served through Unkernel's host filesystem interface. */
@@ -123,8 +125,8 @@ export class Cvmfs implements Fs {
     for (const mirror of mirrors) {
       let filesystem: Cvmfs | undefined;
       try {
-        const snapshot = await verifiedSnapshot(mirror, options.repository, options.masterKey, fetcher);
-        const store = new ObjectStore([mirror, ...mirrors.filter((url) => url !== mirror)], fetcher);
+        const snapshot = await verifiedSnapshot(mirror, options.repository, options.masterKey, fetcher, options.activity);
+        const store = new ObjectStore([mirror, ...mirrors.filter((url) => url !== mirror)], fetcher, options.activity);
         filesystem = new Cvmfs(snapshot, options.sqlite, store);
         const root = await filesystem.getattr("/");
         if (root.type !== "dir") throw new Error("CVMFS root is not a directory");
@@ -141,7 +143,7 @@ export class Cvmfs implements Fs {
     if (this.closed) throw fsError("ESTALE", root || "/");
     let catalog = this.catalogs.get(hash);
     if (!catalog) {
-      const bytes = await this.store.get(hash, "C");
+      const bytes = await this.store.get(`Catalog · ${root || "/"}`, hash, "C");
       if (this.closed) throw fsError("ESTALE", root || "/");
       catalog = this.catalogs.get(hash);
       if (!catalog) {
@@ -285,7 +287,7 @@ export class Cvmfs implements Fs {
         const start = Math.max(offset, chunk.offset);
         const stop = Math.min(end, chunk.offset + chunk.size);
         if (start >= stop) continue;
-        const bytes = await this.store.get(chunk.hash, chunked ? "P" : "", compression);
+        const bytes = await this.store.get(path, chunk.hash, chunked ? "P" : "", compression);
         if (bytes.length !== chunk.size) throw fsError("EIO", path);
         result.set(bytes.subarray(start - chunk.offset, stop - chunk.offset), start - offset);
       }

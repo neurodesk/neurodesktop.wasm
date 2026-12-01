@@ -16,6 +16,10 @@ install -d -o user -g user /neurodesktop-storage /neurodesktop-storage/container
 chown user:user /data
 ln -sfn /neurodesktop-storage /home/user/neurodesktop-storage
 
+# evdev guesses TOUCHSCREEN for the SDK's absolute mouse. GTK uses the
+# XInput type and device name to distinguish a mouse from direct touch.
+sed -i -e 's/Identifier "kwinput tablet"/Identifier "kwinput absolute mouse"/' -e '/Identifier "kwinput absolute mouse"/a\    Option "TypeName" "MOUSE"' /etc/X11/xorg.conf.d/20-kw-input.conf
+
 serve() { /usr/bin/kwbox tty serve & bridge=$!; }
 desktop() { /usr/local/bin/neurodesktop-session & session=$!; }
 serve

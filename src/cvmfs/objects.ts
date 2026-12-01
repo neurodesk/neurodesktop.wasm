@@ -1,3 +1,4 @@
+import { type CvmfsActivity, trackDownload } from "./activity.ts";
 import { sha1 } from "@noble/hashes/legacy.js";
 import { bytesToHex } from "@noble/hashes/utils.js";
 
@@ -10,7 +11,7 @@ export function checkedHash(hash: string): string {
   return hash;
 }
 
-export async function readBytes(stream: ReadableStream<Uint8Array>, limit: number): Promise<Uint8Array<ArrayBuffer>> {
+export async function readBytes(stream: ReadableStream<Uint8Array>, limit: number, receive?: (count: number) => void): Promise<Uint8Array<ArrayBuffer>> {
   const reader = stream.getReader();
   const chunks: Uint8Array[] = [];
   let size = 0;
@@ -18,6 +19,7 @@ export async function readBytes(stream: ReadableStream<Uint8Array>, limit: numbe
     for (;;) {
       const { done, value } = await reader.read();
       if (done) break;
+      receive?.(value.length);
       size += value.length;
       if (size > limit) throw new Error(`CVMFS object exceeds ${limit} bytes`);
       chunks.push(value);
@@ -37,7 +39,7 @@ export async function readBytes(stream: ReadableStream<Uint8Array>, limit: numbe
   return bytes;
 }
 
-export async function fetchBytes(url: string, fetcher: typeof fetch, limit: number, cache: RequestCache, signal?: AbortSignal): Promise<Uint8Array<ArrayBuffer>> {
+export async function fetchBytes(url: string, fetcher: typeof fetch, limit: number, cache: RequestCache, signal?: AbortSignal, receive?: (count: number) => void): Promise<Uint8Array<ArrayBuffer>> {
   const timeout = AbortSignal.timeout(REQUEST_TIMEOUT_MS);
   const response = await fetcher(url, {
     cache,
@@ -49,14 +51,14 @@ export async function fetchBytes(url: string, fetcher: typeof fetch, limit: numb
     await response.body?.cancel();
     throw new Error(`CVMFS GET ${url} returned HTTP ${response.status}`);
   }
-  return readBytes(response.body, limit);
+  return readBytes(response.body, limit, receive);
 }
 
-export async function fetchObject(base: string, fetcher: typeof fetch, hash: string, suffix: "" | "C" | "P" | "X", compression = 0, signal?: AbortSignal): Promise<Uint8Array<ArrayBuffer>> {
+export async function fetchObject(base: string, fetcher: typeof fetch, hash: string, suffix: "" | "C" | "P" | "X", compression = 0, signal?: AbortSignal, receive?: (count: number) => void): Promise<Uint8Array<ArrayBuffer>> {
   if (compression !== 0 && compression !== 1) throw new Error(`Unsupported CVMFS compression ${compression}`);
   checkedHash(hash);
   const url = `${base}/data/${hash.slice(0, 2)}/${hash.slice(2)}${suffix}`;
-  const bytes = await fetchBytes(url, fetcher, MAX_OBJECT_BYTES, "force-cache", signal);
+  const bytes = await fetchBytes(url, fetcher, MAX_OBJECT_BYTES, "force-cache", signal, receive);
   // On secure origins the browser can hash large catalog and file objects
   // off the UI thread while the desktop continues to present frames.
   const digest = globalThis.crypto?.subtle
@@ -75,12 +77,15 @@ export class ObjectStore {
   private readonly pending = new Map<string, Promise<Uint8Array<ArrayBuffer>>>();
   private bytes = 0;
 
-  constructor(mirrors: string[], fetcher: typeof fetch) {
+  private readonly activity?: CvmfsActivity;
+
+  constructor(mirrors: string[], fetcher: typeof fetch, activity?: CvmfsActivity) {
+    this.activity = activity;
     this.mirrors = mirrors;
     this.fetcher = fetcher;
   }
 
-  get(hash: string, suffix: "" | "C" | "P", compression = 0): Promise<Uint8Array<ArrayBuffer>> {
+  get(path: string, hash: string, suffix: "" | "C" | "P", compression = 0): Promise<Uint8Array<ArrayBuffer>> {
     this.abort.signal.throwIfAborted();
     const key = `${hash}${suffix}:${compression}`;
     const cached = this.cache.get(key);
@@ -91,7 +96,7 @@ export class ObjectStore {
     }
     const pending = this.pending.get(key);
     if (pending) return pending;
-    const load = this.load(hash, suffix, compression).then((bytes) => {
+    const load = this.load(path, hash, suffix, compression).then((bytes) => {
       this.abort.signal.throwIfAborted();
       this.cache.set(key, bytes);
       this.bytes += bytes.length;
@@ -106,11 +111,12 @@ export class ObjectStore {
     return load;
   }
 
-  private async load(hash: string, suffix: "" | "C" | "P", compression: number) {
+  private async load(path: string, hash: string, suffix: "" | "C" | "P", compression: number) {
     const errors: unknown[] = [];
     for (const mirror of this.mirrors) {
       try {
-        return await fetchObject(mirror, this.fetcher, hash, suffix, compression, this.abort.signal);
+        return await trackDownload(this.activity, path, receive =>
+          fetchObject(mirror, this.fetcher, hash, suffix, compression, this.abort.signal, receive));
       } catch (error) {
         this.abort.signal.throwIfAborted();
         errors.push(error);

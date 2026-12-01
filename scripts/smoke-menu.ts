@@ -19,6 +19,15 @@ try {
   }
   assert(versions.size > 0);
   await vm.mount(mountPath, fs, { readOnly: true });
+  // Exercise installation after LXPanel has cached the stock desktop menu.
+  const panel = await vm.exec("/bin/bash", ["-c", `
+    for ((i = 0; i < 120; i++)); do
+      grep -lFxq 'lxde-applications.menu+hidden' "$HOME"/.cache/menus/* 2>/dev/null && exit 0
+      sleep 0.25
+    done
+    exit 1
+  `], { user: "user", signal });
+  assert.equal(panel.exitCode, 0, "LXPanel did not create its menu cache");
   const menu = await vm.exec("/usr/local/libexec/neurodesk-menu", [], { user: "user", signal });
   assert.equal(menu.exitCode, 0, menu.stderr);
   const available = await vm.exec("/bin/bash", ["-ic", "ml -t av 2>&1"], { user: "user", signal });
@@ -30,9 +39,17 @@ try {
     ml bidstools/2026.10
     ml is-loaded bidscoin_arm64/4.6.2
     ml unload bidstools/2026.10
-    output=$(mktemp)
-    trap 'rm -f "$output"' EXIT
-    XDG_MENU_PREFIX=lxde- /usr/lib/menu-cache/menu-cache-gen -i applications.menu -o "$output"
+    output=""
+    for ((i = 0; i < 120; i++)); do
+      for candidate in "$HOME"/.cache/menus/*; do
+        if grep -Fxq 'lxde-applications.menu+hidden' "$candidate" 2>/dev/null && grep -Fxq '+Neurodesk' "$candidate"; then
+          output="$candidate"
+          break 2
+        fi
+      done
+      sleep 0.25
+    done
+    test -n "$output" || { echo "LXPanel is missing the Neurodesk menu" >&2; exit 1; }
     for launcher in "$HOME"/.local/share/neurodesk-arm64/applications/*.desktop; do
       grep -Fxq -- "-\${launcher##*/}" "$output" || { echo "Missing entry: $launcher" >&2; exit 1; }
     done
@@ -41,6 +58,32 @@ try {
     ! grep -Fi -- 'workshopdemo_arm64-1_0_0.desktop' "$output"
   `], { user: "user", signal });
   assert.equal(cache.exitCode, 0, cache.stderr);
+  const icons = await vm.exec("/usr/bin/python3", ["-c", `
+import configparser
+import ctypes as C
+from pathlib import Path
+root = Path.home() / ".local/share/neurodesk-arm64"
+icons = set()
+for entry in [*root.glob("applications/*.desktop"), *root.glob("directories/*.directory")]:
+    config = configparser.RawConfigParser()
+    config.read(entry)
+    icon = Path(config["Desktop Entry"]["Icon"])
+    assert icon.parent == root / "icons", (entry, icon)
+    if entry.name.startswith("sigviewergui-sigviewer_arm64-"):
+        assert icon.name.startswith("sigviewerGUI-sigviewer"), (entry, icon)
+    icons.add(icon)
+pixbuf = C.CDLL("libgdk_pixbuf-2.0.so.0").gdk_pixbuf_new_from_file_at_scale
+pixbuf.restype = C.c_void_p
+unref = C.CDLL("libgobject-2.0.so.0").g_object_unref
+unref.argtypes = [C.c_void_p]
+for icon in icons:
+    image = pixbuf(bytes(icon), 24, 24, 1, None)
+    assert image, f"GTK cannot decode {icon}"
+    unref(image)
+print(f"GTK decoded all {len(icons)} distinct Neurodesk menu icons")
+  `], { user: "user", signal });
+  assert.equal(icons.exitCode, 0, icons.stderr);
+  console.log(icons.stdout.trim());
   console.log(menu.stdout.trim());
 
   const host = await vm.spawn("/bin/bash", ["-i", "/home/user/.local/share/neurodesk-arm64/bin/niftyreg_arm64-2_1_2.sh"], { user: "user", signal });

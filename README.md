@@ -1,6 +1,6 @@
 # Neurodesktop Web
 
-A static Neurodesktop prototype that boots an arm64 Debian guest into LXDE. Xorg drives Unkernel’s virtio-gpu display, and the browser sends keyboard and pointer events through evdev. Mesa renders GL through WebGL2. On browsers with WebGPU, the guest also has a Vulkan device. The page and guest image can both be served by static hosting.
+A static Neurodesktop prototype that boots an arm64 Debian guest into LXDE. Xorg drives Unkernel’s virtio-gpu display, and the browser sends keyboard and pointer events through evdev. Mesa renders GL through WebGL2. The browser batches guest scanout flushes and presents the latest image once per animation frame. The patch for the pinned Unkernel renderer is applied by npm during installation. On browsers with WebGPU, the guest also has a Vulkan device. The page and guest image can both be served by static hosting.
 
 ## Run locally
 
@@ -12,7 +12,7 @@ sh guest/build.sh
 npm run dev
 ```
 
-Open the URL printed by Vite. The boot bar tracks kernel download, Linux startup, the signed catalog, and the LXDE panel. The browser draws the pointer immediately and fits a guest display of up to 1440 × 900 into the available space. The header shows the allocated RAM, online vCPUs and signed CVMFS revision. The guest requests 4096 MiB at boot and tries progressively smaller allocations if the browser rejects it. By default desktops use up to four vCPUs and touch devices and Firefox use up to two. Use `?cpus=2` to request a specific count. Multiple vCPUs need a secure, cross-origin isolated context. A service worker sets the isolation headers on static hosts such as Pages and reloads the page once. Browsers without shared-memory support use one vCPU.
+Open the URL printed by Vite. The boot bar tracks kernel download, Linux startup, the signed catalog, and the LXDE panel. The browser draws the pointer immediately and fits a guest display of up to 1440 × 900 into the available space. Open Session in the top bar to see the allocated RAM, online vCPUs, signed CVMFS revision and guest log. The CVMFS control shows the active file. Hover for the response-body rate and request counts, or open it for the last 100 loaded paths. In-memory object hits and shared in-flight reads generate no additional requests. The browser HTTP cache can also serve a fetch. The guest requests 4096 MiB at boot and tries progressively smaller allocations if the browser rejects it. By default desktops use up to four vCPUs and touch devices and Firefox use up to two. Use `?cpus=2` to request a specific count. Multiple vCPUs need a secure, cross-origin isolated context. A service worker sets the isolation headers on static hosts such as Pages and reloads the page once. Browsers without shared-memory support use one vCPU.
 
 Open **Neurodesk → All Applications** or browse by discipline. For example, **Neurodesk → Electrophysiology → sigviewer** includes the SigViewer GUI. The regular tool entry opens a guest shell with its module loaded, where commands can be combined with those from other modules. Historical builds have a separate submenu. In LXTerminal use `ml av`, `ml help niftyreg_arm64`, or `ml niftyreg`. The transparent command wrappers use Apptainer inside the guest.
 
@@ -36,4 +36,4 @@ npm run smoke:guest
 npm run smoke:menu
 ```
 
-The CVMFS smoke test uses the live Neurodesk repository. The guest smoke test checks Xorg scanout and input, four online CPUs, and NiftyReg identity resampling through Apptainer. The menu smoke test compares Lmod’s version list with the signed inventory, checks the LXDE menu cache, loads a tool bundle, and launches the SigViewer desktop entry to verify its X11 window.
+The CVMFS smoke test uses the live Neurodesk repository. The guest smoke test checks Xorg scanout and input, four online CPUs, and NiftyReg identity resampling through Apptainer. The menu smoke test compares Lmod’s version list with the signed inventory, checks the running LXPanel menu cache, decodes its Neurodesk icons with GTK, loads a tool bundle, and launches the SigViewer desktop entry to verify its X11 window.

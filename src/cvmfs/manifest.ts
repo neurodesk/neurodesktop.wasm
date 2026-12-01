@@ -1,3 +1,4 @@
+import { type CvmfsActivity, trackDownload } from "./activity.ts";
 import { sha1 } from "@noble/hashes/legacy.js";
 import { bytesToHex } from "@noble/hashes/utils.js";
 import forge from "node-forge";
@@ -32,10 +33,10 @@ export interface Snapshot {
   readonly revision: number;
 }
 
-export async function verifiedSnapshot(base: string, repository: string, masterKey: string, fetcher: typeof fetch): Promise<Snapshot> {
+export async function verifiedSnapshot(base: string, repository: string, masterKey: string, fetcher: typeof fetch, activity?: CvmfsActivity): Promise<Snapshot> {
   const [manifestBytes, whitelistBytes] = await Promise.all([
-    fetchBytes(`${base}/.cvmfspublished`, fetcher, 64 * 1024, "no-cache"),
-    fetchBytes(`${base}/.cvmfswhitelist`, fetcher, 64 * 1024, "no-cache"),
+    trackDownload(activity, "/.cvmfspublished", receive => fetchBytes(`${base}/.cvmfspublished`, fetcher, 64 * 1024, "no-cache", undefined, receive)),
+    trackDownload(activity, "/.cvmfswhitelist", receive => fetchBytes(`${base}/.cvmfswhitelist`, fetcher, 64 * 1024, "no-cache", undefined, receive)),
   ]);
   const whitelist = signedLetter(whitelistBytes);
   const key = forge.pki.publicKeyFromPem(masterKey) as forge.pki.rsa.PublicKey;
@@ -62,7 +63,8 @@ export async function verifiedSnapshot(base: string, repository: string, masterK
     throw new Error("Invalid CVMFS repository manifest");
   }
   const certificateHash = checkedHash(fields.get("X") ?? "");
-  const certificateBytes = await fetchObject(base, fetcher, certificateHash, "X");
+  const certificateBytes = await trackDownload(activity, "Publisher certificate", receive =>
+    fetchObject(base, fetcher, certificateHash, "X", 0, undefined, receive));
   const pem = ascii.decode(certificateBytes);
   const der = forge.pem.decode(pem)[0];
   if (!der || der.type !== "CERTIFICATE" || fingerprints.some((entry) => entry === "Vpkcs7" || entry === "Wcachain")) {

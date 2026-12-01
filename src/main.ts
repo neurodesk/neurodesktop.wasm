@@ -1,3 +1,4 @@
+import { transferIndicator } from "./transfers.ts";
 import { attachDesktop, desktopSize } from "./display.ts";
 import { bootProgress } from "./boot-progress.ts";
 import { prepareCpus } from "./cpus.ts";
@@ -11,6 +12,7 @@ import { masterKey, mirrors, mountPath, repository } from "./repository.ts";
 
 import "./style.css";
 
+const activity = transferIndicator();
 const desktop = document.querySelector<HTMLElement>("#desktop")!;
 const overlay = document.querySelector<HTMLElement>("#boot")!;
 const status = document.querySelector<HTMLElement>("#status")!;
@@ -40,7 +42,7 @@ async function mountRepository(vm: KernelHandle): Promise<void> {
   let fs: Cvmfs | undefined;
   try {
     const sqlite = await initSqlJs({ locateFile: () => sqliteWasm });
-    fs = await Cvmfs.open({ repository, mirrors, masterKey, sqlite });
+    fs = await Cvmfs.open({ repository, mirrors, masterKey, sqlite, activity });
     progress.finish("repository");
     await vm.mount(mountPath, fs, { readOnly: true, timeout: 180_000 });
     progress.finish("mount");
@@ -98,6 +100,7 @@ async function boot(): Promise<void> {
     progress.finish("workers");
     vm = await createKernel({
       cpus,
+      cmdline: "console=hvc0 rdinit=/init neurodesktop.catalog=wait",
       kernel: kernelWasm,
       distro: { kind: "http", url: image, readOnly: true, chunkSize: 1024 * 1024 },
       onProgress: progress.kernel,
@@ -133,13 +136,19 @@ async function boot(): Promise<void> {
       user: "root", signal: session.signal,
     }).then(result => { if (result.exitCode) appendLog(result.stderr); }).catch(error => appendLog(errorText(error)));
     progress.finish("kernel", "vm", "guest");
-    const [panel] = await Promise.all([
-      vm.exec("/bin/bash", ["-c", "for ((i=0;i<360;i++)); do xwininfo -root -tree 2>/dev/null | grep -q '\"lxpanel\"' && exit 0; sleep 0.5; done; cat /tmp/neurodesktop-Xorg.log >&2; exit 1"], {
-        user: "user", env: { DISPLAY: ":0", XAUTHORITY: "/run/user/1000/Xauthority" }, signal: AbortSignal.timeout(200_000),
-      }).then(result => { if (!result.exitCode) progress.finish("desktop"); return result; }),
-      mountRepository(vm),
-    ]);
+    await mountRepository(vm);
+    const panel = await vm.exec("/bin/bash", ["-c", `
+      set -e
+      touch /run/user/1000/catalog-finished
+      for ((i = 0; i < 360; i++)); do
+        xwininfo -name panel 2>/dev/null | grep -q 'Map State: IsViewable' && exit 0
+        sleep 0.5
+      done
+      cat /tmp/neurodesktop-Xorg.log >&2
+      exit 1
+    `], { user: "user", env: { DISPLAY: ":0", XAUTHORITY: "/run/user/1000/Xauthority" }, signal: AbortSignal.timeout(200_000) });
     if (panel.exitCode) throw new Error("LXDE failed to start. " + panel.stderr);
+    progress.finish("desktop");
     if (failed) return;
     enableFolderSharing(vm, appendLog);
     overlay.hidden = true;
