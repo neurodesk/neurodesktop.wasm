@@ -401,3 +401,19 @@ dialog.ask p { margin: 0 0 16px; }
 .ports { display: flex; gap: 4px; margin-left: auto; margin-right: 8px; }
 .ports .port { padding: 1px 8px; border-radius: 999px; font: 11px var(--mono); color: var(--ok); }
 .toast button { margin-left: 10px; padding: 2px 10px; background: var(--accent); border-color: var(--accent); color: #0b1220; font-weight: 600; }
+
+/* Display tab: the X screen of graphical apps. */
+.display-host { position: relative; min-height: 0; display: grid; place-items: center; overflow: hidden; container-type: size; background: #000; }
+.display-screen {
+  max-width: 100cqw;
+  max-height: 100cqh;
+  width: min(100cqw, calc(100cqh * var(--screen-aspect, 1.6)));
+  height: auto;
+  cursor: default;
+  touch-action: none;
+  outline: none;
+}
+#tool-apps { margin: 10px 0; }
+#tool-apps .chips { margin-bottom: 6px; }
+#tool-apps .launch { border-color: var(--accent); }
+#app-args { width: 100%; font-size: 12px; }
