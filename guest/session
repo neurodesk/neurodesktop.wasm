@@ -10,7 +10,7 @@ cookie=$(tr -d - </proc/sys/kernel/random/uuid)
 runuser -u user -- xauth -f "$XAUTHORITY" add "$DISPLAY" MIT-MAGIC-COOKIE-1 "$cookie"
 
 export LIBGL_KOPPER_DISABLE=1
-/usr/lib/xorg/Xorg "$DISPLAY" -config kw-kms.conf -nolisten tcp -noreset -auth "$XAUTHORITY" >/tmp/neurodesktop-Xorg.log 2>&1 &
+/usr/lib/xorg/Xorg "$DISPLAY" -config kw-kms.conf -nolisten tcp -nocursor -noreset -auth "$XAUTHORITY" >/tmp/neurodesktop-Xorg.log 2>&1 &
 server=$!
 trap 'kill "$server" 2>/dev/null || true' EXIT
 for ((i = 0; i < 600; i++)); do

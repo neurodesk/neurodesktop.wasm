@@ -19,6 +19,7 @@
       <div id="desktop"><canvas id="screen" tabindex="0" aria-label="Neurodesktop LXDE session"></canvas></div>
       <section id="boot" aria-live="polite">
         <p id="status">Starting Neurodesktop…</p>
+        <progress id="boot-progress" value="0" max="8" aria-labelledby="status"></progress>
         <button id="retry" hidden type="button">Restart desktop</button>
       </section>
     </main>

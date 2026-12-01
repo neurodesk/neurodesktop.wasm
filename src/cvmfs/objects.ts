@@ -57,7 +57,11 @@ export async function fetchObject(base: string, fetcher: typeof fetch, hash: str
   checkedHash(hash);
   const url = `${base}/data/${hash.slice(0, 2)}/${hash.slice(2)}${suffix}`;
   const bytes = await fetchBytes(url, fetcher, MAX_OBJECT_BYTES, "force-cache", signal);
-  if (bytesToHex(sha1(bytes)) !== hash) throw new Error(`CVMFS object failed hash verification: ${url}`);
+  // On secure origins the browser can hash large catalog and file objects
+  // off the UI thread while the desktop continues to present frames.
+  const digest = globalThis.crypto?.subtle
+    ? new Uint8Array(await crypto.subtle.digest("SHA-1", bytes)) : sha1(bytes);
+  if (bytesToHex(digest) !== hash) throw new Error(`CVMFS object failed hash verification: ${url}`);
   if (compression === 1) return bytes;
   const compressed = new Blob([bytes]).stream();
   return readBytes(compressed.pipeThrough(new DecompressionStream("deflate")), MAX_OBJECT_BYTES);

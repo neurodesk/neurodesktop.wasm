@@ -1,10 +1,11 @@
 import { attachDesktop, desktopSize } from "./display.ts";
+import { bootProgress } from "./boot-progress.ts";
 import { prepareCpus } from "./cpus.ts";
 import { enableFolderSharing } from "./sharing.ts";
 import initSqlJs from "sql.js";
 import sqliteWasm from "sql.js/dist/sql-wasm.wasm?url";
 import kernelWasm from "unkernel/unkernel.wasm?url";
-import { createKernel, type KernelHandle } from "unkernel/web";
+import { createKernel, type KernelHandle, type WorkerKernel } from "unkernel/web";
 import { Cvmfs } from "./cvmfs/filesystem.ts";
 import { masterKey, mirrors, mountPath, repository } from "./repository.ts";
 
@@ -18,9 +19,18 @@ const retry = document.querySelector<HTMLButtonElement>("#retry")!;
 const log = document.querySelector<HTMLElement>("#log")!;
 const image = new URL(`${import.meta.env.BASE_URL}images/neurodesktop.erofs`, document.baseURI).href;
 
+const progressBar = document.querySelector<HTMLProgressElement>("#boot-progress")!;
+const progress = bootProgress(progressBar, status);
+const diagnostics = document.querySelector<HTMLDetailsElement>("#diagnostics")!;
+let transcript = "";
+let logFrame = 0;
 function appendLog(message: string): void {
-  log.textContent = ((log.textContent ?? "") + message).slice(-20_000);
+  transcript = (transcript + message).slice(-20_000);
+  if (diagnostics.open && !logFrame) {
+    logFrame = requestAnimationFrame(() => { log.textContent = transcript; logFrame = 0; });
+  }
 }
+diagnostics.addEventListener("toggle", () => { if (diagnostics.open) log.textContent = transcript; });
 
 function errorText(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
@@ -31,9 +41,12 @@ async function mountRepository(vm: KernelHandle): Promise<void> {
   try {
     const sqlite = await initSqlJs({ locateFile: () => sqliteWasm });
     fs = await Cvmfs.open({ repository, mirrors, masterKey, sqlite });
-    await vm.mount(mountPath, fs, { readOnly: true, timeout: 60_000 });
+    progress.finish("repository");
+    await vm.mount(mountPath, fs, { readOnly: true, timeout: 180_000 });
+    progress.finish("mount");
     repoStatus.textContent = "Loading Neurodesk applications…";
   } catch (error) {
+    progress.finish("repository", "mount", "catalog");
     fs?.close();
     repoStatus.textContent = "CVMFS unavailable";
     appendLog(`\n${errorText(error)}\n`);
@@ -51,6 +64,8 @@ async function mountRepository(vm: KernelHandle): Promise<void> {
   } catch (error) {
     repoStatus.textContent = "Application catalog unavailable";
     appendLog(`\n${errorText(error)}\n`);
+  } finally {
+    progress.finish("catalog");
   }
 }
 
@@ -59,7 +74,7 @@ const memoryFallbackMiB = Object.freeze([
 ]);
 
 async function boot(): Promise<void> {
-  let vm: KernelHandle | undefined;
+  let vm: WorkerKernel | undefined;
   let failed = false;
   const session = new AbortController();
   const bootDeadline = new AbortController();
@@ -70,6 +85,7 @@ async function boot(): Promise<void> {
     void vm?.stop();
     status.textContent = errorText(error);
     appendLog(`\n${errorText(error)}\n`);
+    progressBar.hidden = true;
     overlay.hidden = false;
     retry.hidden = false;
   };
@@ -79,16 +95,18 @@ async function boot(): Promise<void> {
   try {
     const cpus = await prepareCpus(appendLog);
     if (!cpus) return;
+    progress.finish("workers");
     vm = await createKernel({
       cpus,
       kernel: kernelWasm,
-      distro: image,
+      distro: { kind: "http", url: image, readOnly: true, chunkSize: 1024 * 1024 },
+      onProgress: progress.kernel,
       worker: true,
       memoryMiB: 4096,
       memoryFallbackMiB: [...memoryFallbackMiB],
       display: desktopSize(desktop),
       gpu: true,
-      gl: typeof WebGL2RenderingContext !== "undefined",
+      gl: typeof WebGL2RenderingContext !== "undefined" ? { forwarder: false } : false,
       vk: "gpu" in navigator,
       signal: bootDeadline.signal,
       log: (message) => appendLog(`${message}\n`),
@@ -105,11 +123,20 @@ async function boot(): Promise<void> {
     document.querySelector("#memory")!.textContent = `${vm.memoryMiB} MiB RAM · ${online} vCPU${online === 1 ? "" : "s"}`;
     const canvas = document.querySelector<HTMLCanvasElement>("#screen")!;
     attachDesktop(vm, canvas, session.signal);
-    status.textContent = "Starting LXDE and loading the Neurodesk catalog…";
+    // The filesystem is range-read on demand. A cold CDN boot can take
+    // longer to reach the first guest command than the SDK's default 30 s.
+    const ready = await vm.exec("/bin/true", [], { user: "user", timeout: 180_000, signal: session.signal });
+    if (ready.exitCode) throw new Error("Guest services failed to start.");
+    // Start the optional virpipe socket after the command service is available.
+    // The native KMS desktop already uses the virtio-gpu render node.
+    if (vm.gl) void vm.exec("/usr/bin/kwbox", ["vtest", "bridge", "--link", "vsock:2:1019", "--daemon"], {
+      user: "root", signal: session.signal,
+    }).then(result => { if (result.exitCode) appendLog(result.stderr); }).catch(error => appendLog(errorText(error)));
+    progress.finish("kernel", "vm", "guest");
     const [panel] = await Promise.all([
-      vm.exec("/bin/bash", ["-c", "for ((i=0;i<240;i++)); do pgrep -x lxpanel >/dev/null && exit 0; sleep 0.5; done; cat /tmp/neurodesktop-Xorg.log >&2; exit 1"], {
-        user: "root", signal: AbortSignal.timeout(150_000),
-      }),
+      vm.exec("/bin/bash", ["-c", "for ((i=0;i<360;i++)); do xwininfo -root -tree 2>/dev/null | grep -q '\"lxpanel\"' && exit 0; sleep 0.5; done; cat /tmp/neurodesktop-Xorg.log >&2; exit 1"], {
+        user: "user", env: { DISPLAY: ":0", XAUTHORITY: "/run/user/1000/Xauthority" }, signal: AbortSignal.timeout(200_000),
+      }).then(result => { if (!result.exitCode) progress.finish("desktop"); return result; }),
       mountRepository(vm),
     ]);
     if (panel.exitCode) throw new Error("LXDE failed to start. " + panel.stderr);

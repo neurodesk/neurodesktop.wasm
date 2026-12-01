@@ -33,13 +33,20 @@ try {
     output=$(mktemp)
     trap 'rm -f "$output"' EXIT
     XDG_MENU_PREFIX=lxde- /usr/lib/menu-cache/menu-cache-gen -i applications.menu -o "$output"
-    while read -r name; do grep -Fxq -- "-$name" "$output"; done < <(ls "$HOME/.local/share/neurodesk-arm64/applications")
+    for launcher in "$HOME"/.local/share/neurodesk-arm64/applications/*.desktop; do
+      grep -Fxq -- "-\${launcher##*/}" "$output" || { echo "Missing entry: $launcher" >&2; exit 1; }
+    done
     grep -Fi 'All Applications' "$output"
     grep -Fi 'Electrophysiology' "$output"
     ! grep -Fi -- 'workshopdemo_arm64-1_0_0.desktop' "$output"
   `], { user: "user", signal });
   assert.equal(cache.exitCode, 0, cache.stderr);
   console.log(menu.stdout.trim());
+
+  const host = await vm.spawn("/bin/bash", ["-i", "/home/user/.local/share/neurodesk-arm64/bin/niftyreg_arm64-2_1_2.sh"], { user: "user", signal });
+  const hostOutput = new Response(host.output).text();
+  await host.write('ml is-loaded niftyreg_arm64/2.1.2 && test -z "$APPTAINER_CONTAINER" && command -v reg_jacobian && ml amide_arm64/1.0.6 && printf "HOST_%s_OK\\n" SHELL\nexit\n');
+  assert((await hostOutput).includes("HOST_SHELL_OK"), "The normal menu shell could not combine two native modules");
 
   const terminal = await vm.spawn("/usr/local/libexec/neurodesk-container", ["shell", niftyReg], {
     user: "user", signal,

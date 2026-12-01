@@ -66,10 +66,12 @@ button:focus-visible, summary:focus-visible { outline: 2px solid #aff5e6; outlin
 #screen {
   max-width: 100cqw;
   max-height: 100cqh;
-  width: auto;
+  width: min(100cqw, calc(100cqh * var(--screen-aspect, 1.6)));
   height: auto;
-  cursor: none;
+  cursor: default;
   touch-action: none;
   outline: none;
 }
 body { height: 100dvh; }
+
+#boot-progress { width: min(19rem, 75vw); height: .65rem; accent-color: #8dd4c5; }
