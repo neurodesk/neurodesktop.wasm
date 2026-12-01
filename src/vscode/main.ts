@@ -13,6 +13,7 @@ import { WorkspaceProvider } from "./files.ts";
 import { manifest } from "./manifest.ts";
 import { registerNiivueEditor } from "./niivue.ts";
 import { registerNotebooks } from "./notebook.ts";
+import { registerPorts } from "./ports.ts";
 import { ContainerTerminals } from "./terminal.ts";
 import { startWorkbench } from "./workbench.ts";
 
@@ -169,3 +170,4 @@ vscode.commands.registerCommand("neurodesk.addExample", async () => {
 registerContainers(runtime, catalogue, defaultBuild);
 registerNiivueEditor();
 registerNotebooks(runtime, catalogue);
+registerPorts(runtime);
