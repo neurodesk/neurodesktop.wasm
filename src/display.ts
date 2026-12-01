@@ -6,7 +6,12 @@ export function desktopSize(element: HTMLElement) {
     height: Math.max(480, Math.round(element.clientHeight * scale)) };
 }
 
-export function attachDesktop(vm: WorkerKernel, canvas: HTMLCanvasElement, signal: AbortSignal) {
+export interface DesktopOptions {
+  /** After the display changed size, tells the guest's X server. Default: xrandr in the desktop guest. */
+  resized?: (signal: AbortSignal) => Promise<void>;
+}
+
+export function attachDesktop(vm: WorkerKernel, canvas: HTMLCanvasElement, signal: AbortSignal, options: DesktopOptions = {}) {
   const ctx = canvas.getContext("2d", { alpha: false })!;
   const gpu = vm.gl?.gpu;
   if (gpu) gpu.batchScanout = true;
@@ -43,10 +48,13 @@ export function attachDesktop(vm: WorkerKernel, canvas: HTMLCanvasElement, signa
   const resize = new ResizeObserver(() => {
     clearTimeout(resizeTimer);
     resizeTimer = window.setTimeout(async () => {
+      // A hidden host (another tab in front) keeps the current size.
+      if (!host.clientWidth || !host.clientHeight) return;
       const size = desktopSize(host);
       if (size.width === vm.display?.mode?.width && size.height === vm.display.mode.height) return;
       vm.updateDisplaySize(size);
       // This guest has no udev daemon to tell Xorg about the KMS hotplug.
+      if (options.resized) return options.resized(signal);
       await vm.exec("/bin/sh", ["-c", "xrandr >/dev/null && xrandr --output Virtual-1 --auto"], {
         user: "user", env: { DISPLAY: ":0", XAUTHORITY: "/run/user/1000/Xauthority" }, signal,
       }).catch(() => {});
