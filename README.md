@@ -1,6 +1,6 @@
 # Neurodesktop Web
 
-A static Neurodesktop prototype that boots an arm64 Debian guest into LXDE. Unkernel runs in a browser worker. TigerVNC runs on the guest's loopback interface, and noVNC draws the desktop using Unkernel's vsock connection. The page and guest image can both be served by static hosting.
+A static Neurodesktop prototype that boots an arm64 Debian guest into LXDE. Xorg drives Unkernel’s virtio-gpu display, and the browser sends keyboard and pointer events through evdev. Mesa renders GL through WebGL2. On browsers with WebGPU, the guest also has a Vulkan device. The page and guest image can both be served by static hosting.
 
 ## Run locally
 
@@ -12,9 +12,11 @@ sh guest/build.sh
 npm run dev
 ```
 
-Open the local URL printed by Vite. The desktop starts automatically, and the header reports the mounted CVMFS revision. Open the LXDE applications menu and choose **Neurodesk (arm64)**. The menu groups published build dates by tool. Each build has a container shell, and compatible published graphical commands appear alongside it. For example, select **S–Z → sigviewer → sigviewer · 0.6.4 (2026-10-24)**.
+Open the URL printed by Vite. The header shows the allocated RAM, online vCPUs and signed CVMFS revision. The guest requests 4096 MiB at boot and tries progressively smaller allocations if the browser rejects it. By default desktops use up to four vCPUs and touch devices and Firefox use up to two. Use `?cpus=2` to request a specific count. Multiple vCPUs need a secure, cross-origin isolated context. A service worker sets the isolation headers on static hosts such as Pages and reloads the page once. Browsers without shared-memory support use one vCPU.
 
-Container launches read the expanded filesystem from CVMFS and provide read/write access to the guest home and `/data`. Lmod still exposes NiftyReg in LXTerminal with `module load niftyreg`. Guest changes are session-local.
+Open **Neurodesk → All Applications** or browse by discipline. For example, **Neurodesk → Electrophysiology → sigviewer** includes the SigViewer GUI. The regular tool entry opens a guest shell with its module loaded, where commands can be combined with those from other modules. Historical builds have a separate submenu. In LXTerminal use `ml av`, `ml help niftyreg_arm64`, or `ml niftyreg`. The transparent command wrappers use Apptainer inside the guest.
+
+Home, `/data`, `/mnt`, and `/neurodesktop-storage` are visible to container applications. In browsers with a directory picker, choose **Share folder** to give this session read/write access to a local folder at `/mnt/host`. Edits there are saved to the selected folder. Other guest changes last for the session.
 
 Run `npm run build` after building the image to create `dist/`. Serve the directory on HTTPS with `.wasm` served as `application/wasm` and HTTP byte ranges enabled for `images/neurodesktop.erofs`.
 
@@ -26,7 +28,7 @@ The Pages workflow builds the arm64 guest and the site on pushes to `main`. It p
 
 The TypeScript client verifies the Neurodesk repository whitelist, publisher certificate, signed manifest, and content hashes. It pins one signed revision per mount and reads SQLite catalogs and file objects lazily over HTTPS. Reads of chunked files fetch only the overlapping chunks. Unkernel mounts the filesystem read-only at `/cvmfs/neurodesk.ardc.edu.au` using 9P over vsock. Browser fetches use the Brisbane and Perth mirrors directly.
 
-The driver implements the SHA-1 catalog format used by Neurodesk, including nested catalogs, symlinks, and chunked files. The desktop menu is generated from the mounted `containers` catalog, including legacy arm64 build names. GUI commands come from the signed `neurocommand/neurodesk/apps.json` metadata. The shell, GUI, and NiftyReg launchers all use Apptainer 1.5.5 inside the guest with unprivileged user namespaces. The current Unkernel build has Linux kernel module loading disabled. LXDE and Lmod use the drivers built into the kernel.
+The driver implements the SHA-1 catalog format used by Neurodesk, including nested catalogs, symlinks, and chunked files. The guest uses Neurocommand’s published menu renderer, categories, visibility flags, terminal settings, icons, and supported MIME associations. Lmod exposes the signed arm64 modulefiles by category and adds compatibility entries for historical builds and short tool names. The current Unkernel build has Linux kernel module loading disabled. LXDE and Lmod use the drivers built into the kernel.
 
 ```sh
 npm run smoke:cvmfs
@@ -34,4 +36,4 @@ npm run smoke:guest
 npm run smoke:menu
 ```
 
-The CVMFS smoke test uses the live Neurodesk repository. The guest smoke test checks the RFB listener and LXDE panel, then loads NiftyReg and verifies that identity resampling preserves every voxel in a small NIfTI volume. The menu smoke test checks every listed build against the signed catalog and checks that SigViewer opens an X11 window.
+The CVMFS smoke test uses the live Neurodesk repository. The guest smoke test checks Xorg scanout and input, four online CPUs, and NiftyReg identity resampling through Apptainer. The menu smoke test compares Lmod’s version list with the signed inventory, checks the LXDE menu cache, loads a tool bundle, and launches the SigViewer desktop entry to verify its X11 window.

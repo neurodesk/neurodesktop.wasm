@@ -12,8 +12,12 @@ dbus-daemon --system --fork
 install -d -m 0700 -o 1000 -g 1000 /run/user/1000
 install -d -m 1777 /tmp/.X11-unix
 
+install -d -o user -g user /neurodesktop-storage /neurodesktop-storage/containers/modules /mnt/host
+chown user:user /data
+ln -sfn /neurodesktop-storage /home/user/neurodesktop-storage
+
 serve() { /usr/bin/kwbox tty serve & bridge=$!; }
-desktop() { runuser -u user -- /usr/local/bin/neurodesktop-session & session=$!; }
+desktop() { /usr/local/bin/neurodesktop-session & session=$!; }
 serve
 desktop
 

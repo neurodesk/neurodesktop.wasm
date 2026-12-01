@@ -1,5 +1,6 @@
 #!/usr/bin/python3
-
+"""Install the arm64 view of this session's signed Neurocommand publication."""
+import fcntl
 import json
 import os
 import re
@@ -7,131 +8,202 @@ import shlex
 import subprocess
 import sys
 from collections import defaultdict
+from dataclasses import replace
 from pathlib import Path
-from xml.etree import ElementTree as xml
+from tempfile import TemporaryDirectory
+from xml.etree import ElementTree as ET
 
-
-REPOSITORY = Path("/cvmfs/neurodesk.ardc.edu.au")
-LAUNCHER = "/usr/local/libexec/neurodesk-container"
-TOOL = r"(?P<tool>[A-Za-z0-9][A-Za-z0-9_.+-]*)"
-VERSION = r"(?P<version>[A-Za-z0-9.+-]+)"
-DATE = r"(?P<date>[0-9]{8})"
-ARM64_BUILD = re.compile(rf"{TOOL}_arm64_{VERSION}_{DATE}")
-LEGACY_ARM64_BUILD = re.compile(rf"{TOOL}_{VERSION}_arm64_{DATE}")
-SAFE_COMMAND = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.+-]*")
-SAFE_ARGUMENT = re.compile(r"[A-Za-z0-9_./+:-]+")
+REPO = Path("/cvmfs/neurodesk.ardc.edu.au")
+COMMAND = REPO / "neurocommand/neurodesk"
+DATA = Path.home() / ".local/share/neurodesk-arm64"
+MERGE = Path.home() / ".config/menus/applications-merged/neurodesk-arm64.menu"
+FIELD = r"[A-Za-z0-9][A-Za-z0-9.+-]*"
+TOOL = r"([A-Za-z0-9][A-Za-z0-9_.+-]*)"
+BUILDS = [re.compile(rf"{TOOL}_arm64_({FIELD})_(\d{{8}})"),
+          re.compile(rf"{TOOL}_({FIELD})_arm64_(\d{{8}})")]
 
 
 def inventory():
-    tools = defaultdict(list)
-    with os.scandir(REPOSITORY / "containers") as entries:
-        for entry in entries:
-            match = ARM64_BUILD.fullmatch(entry.name) or LEGACY_ARM64_BUILD.fullmatch(entry.name)
+    builds = defaultdict(dict)
+    for entry in os.scandir(REPO / "containers"):
+        for pattern in BUILDS:
+            match = pattern.fullmatch(entry.name)
             if match and entry.is_dir(follow_symlinks=False):
-                tools[match["tool"]].append((match["date"], match["version"], entry.name))
-    if not tools:
-        raise RuntimeError("No arm64 build directories found on the mounted CVMFS repository")
-    return tools
+                tool, version, date = match.groups()
+                builds[tool, version][date] = entry.name
+                break
+    if not builds:
+        raise RuntimeError("No arm64 containers in the mounted repository")
+    return builds
 
 
-def gui_commands():
-    commands = defaultdict(list)
-    try:
-        with (REPOSITORY / "neurocommand/neurodesk/apps.json").open() as source:
-            metadata = json.load(source)
-    except (OSError, ValueError) as error:
-        print(f"Could not read the published GUI entries: {error}", file=sys.stderr)
-        return commands
+def install(stage):
+    # Use the renderer and metadata from the same signed revision as the images.
+    sys.path.insert(0, str(COMMAND))
+    import build_menu as menu
+    from artifact_renderer import load_bundles, render_bundle
 
-    for package, record in metadata.items():
+    builds = inventory()
+    catalog = json.loads((COMMAND / "apps.json").read_text())
+    # fetch_and_run adds <repository>/containers/modules when present. Give it
+    # only the native images so its child shells retain the arm64 MODULEPATH.
+    native_images = stage / "repository/containers"
+    native_images.mkdir(parents=True)
+    for dates in builds.values():
+        for build in dates.values():
+            (native_images / build).symlink_to(REPO / "containers" / build)
+    module_root = stage / "catalog"
+    published = set()
+    for category in sorted((REPO / "neurodesk-modules").iterdir()):
+        for tool in category.glob("*_arm64"):
+            for source in tool.glob("*.lua"):
+                identity = (tool.name.removesuffix("_arm64"), source.stem)
+                if identity not in builds:
+                    continue
+                destination = module_root / category.name / tool.name
+                destination.mkdir(parents=True, exist_ok=True)
+                (destination / source.name).symlink_to(source)
+                published.add(identity)
+
+    for tool, version in builds.keys() - published:
+        dates = builds[tool, version]
+        build = dates[max(dates)]
+        # Older images already publish transparent command wrappers beside the
+        # sandbox, but some lack a modulefile under their normalized arm64 name.
+        destination = module_root / "historical" / (tool + "_arm64")
+        destination.mkdir(parents=True, exist_ok=True)
+        image_variable = "NEURODESK_IMAGE_" + f"{tool}_arm64/{version}".encode().hex().upper()
+        (destination / (version + ".lua")).write_text(
+            f'-- neurodesk-image {build}.simg\nwhatis("{build}.simg")\n'
+            f'prepend_path("PATH", "{REPO}/containers/{build}")\n'
+            f'setenv("{image_variable}", "{REPO}/containers/{build}/{build}.simg")\n')
+
+    # Preserve both upstream's arm64 names and the short names used in tutorials.
+    manifest = COMMAND / "bundles.json"
+    bundles = load_bundles(manifest, catalog) if manifest.exists() else ()
+    bundle_names = {bundle.module.name for bundle in bundles}
+    aliases = []
+    for tool, version in sorted(builds):
+        aliases.append(f'module_alias("{tool}/{version}", "{tool}_arm64/{version}")')
+    for tool in sorted({tool for tool, version in builds}):
+        if tool not in bundle_names:
+            aliases.append(f'module_alias("{tool}", "{tool}_arm64")')
+    (stage / "aliases.lua").write_text("\n".join(aliases) + "\n")
+
+    tree = ET.Element("Menu")
+    ET.SubElement(tree, "Name").text = "Applications"
+    root = ET.SubElement(tree, "Menu")
+    ET.SubElement(root, "Name").text = "Neurodesk"
+    ET.SubElement(root, "DirectoryDir").text = str(DATA / "directories")
+    ET.SubElement(root, "AppDir").text = str(DATA / "applications")
+    for directory in ("directories", "applications", "bin"):
+        (stage / directory).mkdir()
+    (stage / "icons").symlink_to(COMMAND / "icons")
+    groups = {}
+
+    def directory(node, key, label, icon):
+        filename = key + ".directory"
+        ET.SubElement(node, "Directory").text = filename
+        (stage / "directories" / filename).write_text(
+            f"[Desktop Entry]\nType=Directory\nName={label}\nIcon={icon}\n")
+
+    directory(root, "neurodesk", "Neurodesk", COMMAND / "icons/aedapt.png")
+
+    def group(category, tool):
+        key = (category, tool)
+        if key not in groups:
+            parent = root if not tool else group(category, None)
+            name = tool or category
+            node = ET.SubElement(parent, "Menu")
+            ET.SubElement(node, "Name").text = name
+            slug = name.lower().replace(" ", "-")
+            directory(node, ("tool-" if tool else "category-") + slug, name if tool else name.title(),
+                      "applications-science")
+            groups[key] = node
+        return groups[key]
+
+    def add(app, script, categories, tool):
+        menu.write_app_sh(replace(app, installdir=stage, launcher_command=script))
+        desktop = menu.render_app_menu(app)
+        if not (stage / "icons" / app.icon_path.name).is_file():
+            desktop = desktop.replace(str(app.icon_path), str(COMMAND / "icons/neurodesk.png"))
+        (stage / "applications" / app.desktop_path.name).write_text(desktop)
+        for category in dict.fromkeys(categories):
+            node = group(category, tool)
+            include = node.find("Include")
+            if include is None:
+                include = ET.SubElement(node, "Include")
+            ET.SubElement(include, "Filename").text = app.desktop_path.name
+
+    def published_shell(name, version):
+        return shlex.join(["exec", "env", f"NEURODESK_CVMFS_ROOT={DATA}/repository",
+                           "bash", str(COMMAND / "fetch_and_run.sh"), name, version]) + ' "$@"'
+
+    launcher = "/usr/local/libexec/neurodesk-container"
+    listed = set()
+    for package, record in catalog.items():
         if not package.endswith("_arm64"):
             continue
-        for entry, app in record.get("apps", {}).items():
-            name, sep, version = entry.rpartition(f"-{package} ")
-            if not sep or not app.get("exec") or app.get("apptainer_args"):
+        tool = package.removesuffix("_arm64")
+        for name, spec in record.get("apps", {}).items():
+            app = menu.NeurodeskApp("lxde", DATA, name, category=tool, **menu.app_menu_data(spec))
+            build = builds.get((tool, app.container_version), {}).get(app.version)
+            if not build:
                 continue
-            try:
-                args = shlex.split(app["exec"])
-            except ValueError:
+            listed.add(build)
+            if not menu.shown_in_menu(package, record, spec):
                 continue
-            if not args or not SAFE_COMMAND.fullmatch(args[0]) or not all(SAFE_ARGUMENT.fullmatch(arg) for arg in args[1:]):
+            action = "exec" if app.command and app.terminal else "gui" if app.command else "shell"
+            options = ["--apptainer-options", *app.apptainer_args, "--"] if app.apptainer_args else []
+            args = [launcher, action, build, *options, *shlex.split(app.command)]
+            script = 'exec ' + shlex.join(args) + ' "$@"' if app.command else published_shell(package, app.container_version)
+            add(app, script, ["all applications", *record.get("categories", [])], tool)
+
+    for (tool, version), dates in builds.items():
+        for date, build in dates.items():
+            if build in listed or catalog.get(tool + "_arm64", {}).get("show_in_menu") is False:
                 continue
-            label = name.removesuffix("GUI").strip()
-            commands[package.removesuffix("_arm64"), version].append((label, args))
-    return commands
+            app = menu.NeurodeskApp("lxde", DATA, f"{tool}_arm64 {version} ({date})", category=tool)
+            add(app, shlex.join(["exec", launcher, "shell", build]), ["other published builds"], tool)
 
-
-def desktop_value(text):
-    return text.replace("\\", "\\\\").replace("\n", "\\n").replace("\r", "\\r").replace("\t", "\\t")
-
-
-def element(parent, tag, text=None):
-    child = xml.SubElement(parent, tag)
-    child.text = text
-    return child
-
-
-def submenu(parent, key, label, directories):
-    menu = element(parent, "Menu")
-    element(menu, "Name", key)
-    directory = f"{key}.directory"
-    (directories / directory).write_text(f"[Desktop Entry]\nType=Directory\nName={desktop_value(label)}\nIcon=applications-science\n", encoding="utf-8")
-    element(menu, "Directory", directory)
-    return menu
-
-
-def launcher(include, launchers, entry_id, name, args, terminal):
-    filename = f"{entry_id}.desktop"
-    text = (
-        f"[Desktop Entry]\nType=Application\nName={desktop_value(name)}\n"
-        f"Exec={LAUNCHER} {' '.join(args)}\nTerminal={'true' if terminal else 'false'}\n"
-        f"Icon={'utilities-terminal' if terminal else 'applications-science'}\n"
-    )
-    (launchers / filename).write_text(text, encoding="utf-8")
-    element(include, "Filename", filename)
+    for bundle in bundles:
+        if not all((dep.name, dep.version) in builds for dep in bundle.dependencies):
+            continue
+        native = replace(bundle, dependencies=tuple(replace(dep, name=dep.name + "_arm64") for dep in bundle.dependencies))
+        path = module_root / "bundles" / bundle.module.name
+        path.mkdir(parents=True, exist_ok=True)
+        # The upstream bundle adds the unfiltered (multi-architecture) module tree.
+        # All native dependencies are already present in our category paths.
+        module = render_bundle(native, format="lua").splitlines(keepends=True)
+        (path / (bundle.module.version + ".lua")).write_bytes(b"".join(
+            line for line in module if not line.startswith(b'append_path("MODULEPATH",')))
+        app = menu.NeurodeskApp("lxde", DATA, f"{bundle.module.name} {bundle.module.version}", category=bundle.module.name)
+        add(app, published_shell(bundle.module.name, bundle.module.version),
+            ["all applications", *bundle.categories], bundle.module.name)
+    print(f"{len(builds)} arm64 tool versions from {sum(map(len, builds.values()))} builds", flush=True)
+    return ET.tostring(tree, encoding="utf-8", xml_declaration=True)
 
 
 def main():
-    tools = inventory()
-    graphical = gui_commands()
-    home = Path.home()
-    data = Path(os.environ.get("XDG_DATA_HOME") or home / ".local/share") / "neurodesk-arm64"
-    conf = Path(os.environ.get("XDG_CONFIG_HOME") or home / ".config") / "menus/applications-merged"
-    launchers = data / "launchers"
-    directories = data / "directories"
-    for directory in (launchers, directories, conf):
-        directory.mkdir(parents=True, exist_ok=True)
-
-    tree = xml.Element("Menu")
-    element(tree, "Name", "Applications")
-    menu = submenu(tree, "neurodesk-arm64", "Neurodesk (arm64)", directories)
-    element(menu, "AppDir", str(launchers))
-    element(menu, "DirectoryDir", str(directories))
-
-    sorted_tools = sorted(tools.items(), key=lambda item: item[0].lower())
-    for start, end in ("09", "af", "gl", "mr", "sz"):
-        group_tools = [(tool, builds) for tool, builds in sorted_tools if start <= tool[0].lower() <= end]
-        if not group_tools:
-            continue
-        group = submenu(menu, f"neurodesk-{start}-{end}", f"{start.upper()}–{end.upper()}", directories)
-        for tool, builds in group_tools:
-            tool_menu = submenu(group, f"neurodesk-tool-{tool}", tool, directories)
-            include = element(tool_menu, "Include")
-            for date, version, build in sorted(builds, reverse=True):
-                label = f"{version} ({date[:4]}-{date[4:6]}-{date[6:]})"
-                launcher(include, launchers, f"{build}-shell", f"Shell · {label}", ["shell", build], True)
-                for i, (name, args) in enumerate(graphical[tool, version]):
-                    launcher(include, launchers, f"{build}-gui-{i}", f"{name} · {label}", ["gui", build, *args], False)
-
-    target = conf / "neurodesk-arm64.menu"
-    staged = target.with_suffix(".tmp")
-    staged.write_bytes(xml.tostring(tree, encoding="utf-8", xml_declaration=True))
-    staged.replace(target)
-
-    authority = Path("/run/user") / str(os.getuid()) / "Xauthority"
-    if authority.exists():
-        subprocess.run(["lxpanelctl", "restart"], env={**os.environ, "DISPLAY": ":0", "XAUTHORITY": str(authority)}, check=False)
-    print(f"{sum(map(len, tools.values()))} arm64 builds across {len(tools)} tools")
+    DATA.parent.mkdir(parents=True, exist_ok=True)
+    MERGE.parent.mkdir(parents=True, exist_ok=True)
+    with (DATA.parent / ".neurodesk-menu.lock").open("w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if not DATA.exists():
+            with TemporaryDirectory(dir=DATA.parent) as temp:
+                stage = Path(temp) / "ready"
+                stage.mkdir()
+                (stage / "applications.menu").write_bytes(install(stage))
+                subprocess.run(["update-desktop-database", str(stage / "applications")], check=True)
+                stage.rename(DATA)
+        if MERGE.is_symlink():
+            return
+        pending = MERGE.with_suffix(".tmp")
+        pending.unlink(missing_ok=True)
+        pending.symlink_to(DATA / "applications.menu")
+        pending.replace(MERGE)
+    subprocess.run(["lxpanelctl", "restart"], env={**os.environ, "DISPLAY": ":0",
+                   "XAUTHORITY": f"/run/user/{os.getuid()}/Xauthority"}, check=False)
 
 
 if __name__ == "__main__":

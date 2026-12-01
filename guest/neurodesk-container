@@ -10,18 +10,21 @@ if [[ ! $build =~ ^[A-Za-z0-9][A-Za-z0-9_.+-]*_arm64_[A-Za-z0-9.+-]+_[0-9]{8}$ &
   exit 2
 fi
 
+. /usr/local/lib/neurodesktop-container-env
+options=()
+if [[ ${1:-} == --apptainer-options ]]; then
+  shift
+  while [[ $# -gt 0 && $1 != -- ]]; do options+=("$1"); shift; done
+  shift
+fi
+
 run_container() {
-  local operation=$1 image="/cvmfs/neurodesk.ardc.edu.au/containers/$build/$build.simg" working_dir
+  local operation=$1 image="/cvmfs/neurodesk.ardc.edu.au/containers/$build/$build.simg"
   shift
   if [[ ! -e $image ]]; then
     echo "The container $build is unavailable on the mounted CVMFS revision." >&2
     return 1
   fi
-  case $PWD in
-    "$HOME"|"$HOME"/*|/data|/data/*) working_dir=$PWD ;;
-    *) working_dir=$HOME ;;
-  esac
-
   local display=()
   if [[ -n ${DISPLAY:-} && -n ${XAUTHORITY:-} && -r $XAUTHORITY ]]; then
     display=(--bind /tmp/.X11-unix:/tmp/.X11-unix:ro
@@ -29,8 +32,8 @@ run_container() {
       --env "DISPLAY=$DISPLAY" --env "XAUTHORITY=$XAUTHORITY" --env QT_X11_NO_MITSHM=1)
   fi
 
-  /usr/bin/apptainer "$operation" --userns --cleanenv --bind /data \
-    --cwd "$working_dir" "${display[@]}" "$image" "$@"
+  /usr/bin/apptainer "$operation" --userns --cleanenv "${options[@]}" \
+    --cwd "$PWD" "${display[@]}" "$image" "$@"
 }
 
 case $mode in

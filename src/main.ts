@@ -1,11 +1,13 @@
-import RFB from "@novnc/novnc";
+import { attachDesktop, desktopSize } from "./display.ts";
+import { prepareCpus } from "./cpus.ts";
+import { enableFolderSharing } from "./sharing.ts";
 import initSqlJs from "sql.js";
 import sqliteWasm from "sql.js/dist/sql-wasm.wasm?url";
 import kernelWasm from "unkernel/unkernel.wasm?url";
 import { createKernel, type KernelHandle } from "unkernel/web";
 import { Cvmfs } from "./cvmfs/filesystem.ts";
 import { masterKey, mirrors, mountPath, repository } from "./repository.ts";
-import { connectDesktop, VncChannel } from "./vnc.ts";
+
 import "./style.css";
 
 const desktop = document.querySelector<HTMLElement>("#desktop")!;
@@ -30,7 +32,7 @@ async function mountRepository(vm: KernelHandle): Promise<void> {
     const sqlite = await initSqlJs({ locateFile: () => sqliteWasm });
     fs = await Cvmfs.open({ repository, mirrors, masterKey, sqlite });
     await vm.mount(mountPath, fs, { readOnly: true, timeout: 60_000 });
-    repoStatus.textContent = `CVMFS · revision ${fs.snapshot.revision}`;
+    repoStatus.textContent = "Loading Neurodesk applications…";
   } catch (error) {
     fs?.close();
     repoStatus.textContent = "CVMFS unavailable";
@@ -40,29 +42,31 @@ async function mountRepository(vm: KernelHandle): Promise<void> {
   try {
     const menu = await vm.exec("/usr/local/libexec/neurodesk-menu", [], {
       user: "user",
-      signal: AbortSignal.timeout(60_000),
+      signal: AbortSignal.timeout(180_000),
     });
     if (menu.stdout) appendLog(`\n${menu.stdout}`);
     if (menu.stderr) appendLog(`\n${menu.stderr}`);
     if (menu.exitCode !== 0) throw new Error(`Neurodesk menu setup exited with code ${menu.exitCode}`);
+    repoStatus.textContent = `CVMFS · revision ${fs.snapshot.revision}`;
   } catch (error) {
+    repoStatus.textContent = "Application catalog unavailable";
     appendLog(`\n${errorText(error)}\n`);
   }
 }
 
+const memoryFallbackMiB = Object.freeze([
+  3072, 2560, 2048, 1792, 1536, 1280, 1024, 768, 512, 384, 256, 192, 128, 96, 64,
+]);
+
 async function boot(): Promise<void> {
   let vm: KernelHandle | undefined;
-  let channel: VncChannel | undefined;
-  let rfb: RFB | undefined;
   let failed = false;
+  const session = new AbortController();
   const bootDeadline = new AbortController();
-  const connectionDeadline = new AbortController();
   const fail = (error: unknown) => {
     if (failed) return;
     failed = true;
-    connectionDeadline.abort();
-    rfb?.disconnect();
-    channel?.close();
+    session.abort();
     void vm?.stop();
     status.textContent = errorText(error);
     appendLog(`\n${errorText(error)}\n`);
@@ -73,11 +77,19 @@ async function boot(): Promise<void> {
   retry.addEventListener("click", () => location.reload(), { once: true });
   const bootTimeout = setTimeout(() => bootDeadline.abort(new Error("Unkernel did not boot in time.")), 120_000);
   try {
+    const cpus = await prepareCpus(appendLog);
+    if (!cpus) return;
     vm = await createKernel({
+      cpus,
       kernel: kernelWasm,
       distro: image,
       worker: true,
-      memoryMiB: 1024,
+      memoryMiB: 4096,
+      memoryFallbackMiB: [...memoryFallbackMiB],
+      display: desktopSize(desktop),
+      gpu: true,
+      gl: typeof WebGL2RenderingContext !== "undefined",
+      vk: "gpu" in navigator,
       signal: bootDeadline.signal,
       log: (message) => appendLog(`${message}\n`),
     });
@@ -88,26 +100,23 @@ async function boot(): Promise<void> {
       close: () => appendLog(decoder.decode()),
     })).catch((error) => appendLog(`\n${errorText(error)}\n`));
 
-    status.textContent = "Starting the LXDE session…";
-    void mountRepository(vm);
-    const timeout = setTimeout(() => connectionDeadline.abort(new Error("The LXDE session did not start in time.")), 90_000);
-    try {
-      const socket = await connectDesktop(vm, connectionDeadline.signal);
-      channel = new VncChannel(socket);
-      rfb = new RFB(desktop, channel, { shared: true });
-      rfb.scaleViewport = true;
-      rfb.resizeSession = true;
-      rfb.addEventListener("connect", () => {
-        clearTimeout(timeout);
-        overlay.hidden = true;
-      }, { once: true });
-      rfb.addEventListener("disconnect", () => fail(new Error("The desktop connection closed.")), { once: true });
-      connectionDeadline.signal.addEventListener("abort", () => fail(connectionDeadline.signal.reason), { once: true });
-      void channel.receive().finally(() => clearTimeout(timeout));
-    } catch (error) {
-      clearTimeout(timeout);
-      throw connectionDeadline.signal.reason ?? error;
-    }
+    clearTimeout(bootTimeout);
+    const online = (await vm.stats()).cpus;
+    document.querySelector("#memory")!.textContent = `${vm.memoryMiB} MiB RAM · ${online} vCPU${online === 1 ? "" : "s"}`;
+    const canvas = document.querySelector<HTMLCanvasElement>("#screen")!;
+    attachDesktop(vm, canvas, session.signal);
+    status.textContent = "Starting LXDE and loading the Neurodesk catalog…";
+    const [panel] = await Promise.all([
+      vm.exec("/bin/bash", ["-c", "for ((i=0;i<240;i++)); do pgrep -x lxpanel >/dev/null && exit 0; sleep 0.5; done; cat /tmp/neurodesktop-Xorg.log >&2; exit 1"], {
+        user: "root", signal: AbortSignal.timeout(150_000),
+      }),
+      mountRepository(vm),
+    ]);
+    if (panel.exitCode) throw new Error("LXDE failed to start. " + panel.stderr);
+    if (failed) return;
+    enableFolderSharing(vm, appendLog);
+    overlay.hidden = true;
+    canvas.focus();
   } catch (error) {
     fail(bootDeadline.signal.reason ?? error);
   } finally {

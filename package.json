@@ -13,7 +13,6 @@
   "type": "module",
   "dependencies": {
     "@noble/hashes": "2.4.0",
-    "@novnc/novnc": "1.7.0",
     "node-forge": "1.4.4",
     "sql.js": "1.17.0",
     "unkernel": "0.3.0-261130-3ef745b"

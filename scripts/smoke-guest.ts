@@ -3,29 +3,29 @@ import initSqlJs from "sql.js";
 import { createKernel } from "unkernel/node";
 import { Cvmfs } from "../src/cvmfs/filesystem.ts";
 import { masterKey, mirrors, mountPath, repository } from "../src/repository.ts";
-import { connectDesktop } from "../src/vnc.ts";
 
-const signal = AbortSignal.timeout(120_000);
+const signal = AbortSignal.timeout(240_000);
 const image = process.argv[2] ?? "public/images/neurodesktop.erofs";
-const vm = await createKernel({ distro: image, memoryMiB: 1024, worker: true, signal });
+const vm = await createKernel({ distro: image, gpu: true, cpus: 4, display: { width: 1024, height: 768 }, memoryMiB: 4096, worker: true, signal });
 const decoder = new TextDecoder();
 let bootLog = "";
 void vm.output.pipeTo(new WritableStream({
   write(bytes) { bootLog = (bootLog + decoder.decode(bytes, { stream: true })).slice(-16_000); },
 })).catch(() => {});
 try {
-  await using socket = await connectDesktop(vm, signal);
-  const reader = socket.readable.getReader();
-  const { value } = await reader.read();
-  reader.releaseLock();
-  assert.match(new TextDecoder().decode(value), /^RFB \d{3}\.\d{3}/);
-  console.log("The guest X server answered over vsock.");
-
   const filesystem = await Cvmfs.open({ repository, mirrors, masterKey, sqlite: await initSqlJs() });
   await vm.mount(mountPath, filesystem, { readOnly: true });
+  const catalog = await vm.exec("/usr/local/libexec/neurodesk-menu", [], { user: "user", signal });
+  assert.equal(catalog.exitCode, 0, catalog.stderr);
   const command = (args: string[], user = "user") => vm.exec("/bin/bash", ["-c", ...args], { user, signal });
   const display = await command(["for ((i=0; i<60; i++)); do pgrep -x lxpanel >/dev/null && exit 0; sleep 0.5; done; exit 1"]);
   assert.equal(display.exitCode, 0, display.stderr);
+  assert(vm.display?.mode, "Xorg did not enable the virtio-gpu scanout");
+  assert(vm.evdev?.tabletOpen && vm.evdev.keyboardOpen, "Xorg did not open the input devices");
+  const cpus = await command(["getconf _NPROCESSORS_ONLN"]);
+  assert.equal(cpus.stdout.trim(), "4");
+  const vnc = await command(["command -v Xtigervnc || pgrep -x Xtigervnc"]);
+  assert.equal(vnc.exitCode, 1);
   const uname = await command(["uname -m"]);
   assert.equal(uname.stdout.trim(), "aarch64");
   const runtime = await vm.exec("/usr/bin/apptainer", ["version"], { user: "user", signal });
@@ -53,7 +53,7 @@ try {
 
   const resample = await vm.exec("/bin/bash", ["-c", `
     set -e
-    cd "$HOME"
+    cd /neurodesktop-storage
     cat > input.nii
     source /usr/local/lib/neurodesktop-profile
     module load niftyreg

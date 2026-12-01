@@ -13,30 +13,26 @@ RUN --mount=from=apptainer,source=/,target=/tmp/packages \
     test "$(dpkg --print-architecture)" = arm64 \
     && apt-get update \
     && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-      bash dbus-daemon dbus-x11 fonts-dejavu-core fuse-overlayfs libseccomp2 lmod lxde-common lxpanel \
-      lxsession lxterminal openbox-lxde-session pcmanfm python3 squashfuse tigervnc-standalone-server x11-utils xauth \
+      bash dbus-daemon dbus-x11 desktop-file-utils libglib2.0-bin fonts-dejavu-core fuse-overlayfs libseccomp2 lmod lxde-common lxpanel \
+      lxsession lxterminal openbox-lxde-session pcmanfm python3 squashfuse xserver-xorg-core xserver-xorg-input-evdev x11-xserver-utils libegl-mesa0 libgl1-mesa-dri libglx-mesa0 libvulkan1 mesa-utils vulkan-tools x11-utils xauth \
       /tmp/packages/apptainer.deb /tmp/packages/libfuse3-3.deb \
     && rm -rf /var/lib/apt/lists/* \
     && useradd --create-home --shell /bin/bash --uid 1000 user \
-    && mkdir -p /usr/local/libexec /opt/neurodesk/modules/niftyreg \
-      /opt/neurodesk/niftyreg/bin /cvmfs/neurodesk.ardc.edu.au \
+    && mkdir -p /usr/local/libexec /etc/xdg/autostart /cvmfs/neurodesk.ardc.edu.au \
     && printf '%s\n' neurodesktop >/etc/hostname \
     && printf '%s\n' '127.0.0.1 localhost neurodesktop' '::1 localhost' >/etc/hosts.neurodesktop \
     && printf '%s\n' neurodesktop >/usr/lib/kw-distro \
     && printf '%s\n' '. /usr/local/lib/neurodesktop-profile' >>/home/user/.bashrc \
-    && chown 1000:1000 /home/user/.bashrc
+    && chown 1000:1000 /home/user/.bashrc \
+    && for helper in lxpolkit light-locker; do printf '[Desktop Entry]\nType=Application\nHidden=true\n' >"/etc/xdg/autostart/$helper.desktop"; done
 
 COPY --chmod=0755 kw-init /usr/local/sbin/kw-init
 COPY --chmod=0755 session /usr/local/bin/neurodesktop-session
-COPY --chmod=0755 neurodesk-tool /usr/local/libexec/neurodesk-tool
+COPY container-env /usr/local/lib/neurodesktop-container-env
 COPY --chmod=0755 neurodesk-container /usr/local/libexec/neurodesk-container
 COPY --chmod=0755 neurodesk-menu.py /usr/local/libexec/neurodesk-menu
 COPY profile /usr/local/lib/neurodesktop-profile
-COPY niftyreg.lua /opt/neurodesk/modules/niftyreg/2.1.2.lua
-RUN for tool in reg_aladin reg_f3d reg_resample reg_tools reg_transform; do \
-      ln -s /usr/local/libexec/neurodesk-tool "/opt/neurodesk/niftyreg/bin/$tool"; \
-    done \
-    && apptainer version
+RUN apptainer version && test -x /usr/lib/xorg/Xorg && test ! -e /usr/bin/Xtigervnc
 
 FROM ${DEBIAN} AS pack
 RUN apt-get update && apt-get install -y --no-install-recommends erofs-utils

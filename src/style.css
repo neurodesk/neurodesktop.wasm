@@ -61,3 +61,15 @@ button {
 }
 
 button:focus-visible, summary:focus-visible { outline: 2px solid #aff5e6; outline-offset: .2rem; }
+
+#desktop { display: grid; place-items: center; overflow: hidden; container-type: size; }
+#screen {
+  max-width: 100cqw;
+  max-height: 100cqh;
+  width: auto;
+  height: auto;
+  cursor: none;
+  touch-action: none;
+  outline: none;
+}
+body { height: 100dvh; }
