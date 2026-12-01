@@ -4,6 +4,7 @@ import { availabilityFiles, createApplicationCatalog } from "./applications.ts";
 import { transferIndicator } from "./transfers.ts";
 import { desktopImage } from "./desktop-image.ts";
 import { restoreApplicationMenu, type MenuBundle } from "./menu-bundle.ts";
+import { setupTouchMenu } from "./touch-menu.ts";
 import { enableTouchControls } from "./touch-controls.ts";
 import { attachDesktop, desktopSize } from "./display.ts";
 import { bootProgress } from "./boot-progress.ts";
@@ -178,6 +179,8 @@ async function boot(): Promise<void> {
     }).then(result => { if (result.exitCode) appendLog(result.stderr); }).catch(error => appendLog(errorText(error)));
     progress.finish("kernel", "vm", "guest");
     const filesystem = await mountRepository(vm, image.menu);
+    const touch = matchMedia("(pointer: coarse)").matches;
+    const openTouchMenu = touch ? await setupTouchMenu(vm, session.signal) : undefined;
     const panel = await vm.exec("/bin/bash", ["-c", `
       set -e
       if [[ "$2" == touch ]]; then
@@ -190,8 +193,25 @@ async function boot(): Promise<void> {
             /etc/xdg/openbox/LXDE/rc.xml > "$HOME/.config/openbox/lxde-rc.xml"
         fi
         if [[ ! -e "$paneldir/panel" ]]; then
-          sed -e 's/^    height=26$/    height=44/' -e '/^    height=44$/a\\    iconsize=36' \
-            /etc/xdg/lxpanel/LXDE/panels/panel > "$paneldir/panel"
+          mkdir -p "$HOME/.local/share/applications"
+          launcher="$HOME/.local/share/applications/neurodesk-touch-menu.desktop"
+          printf '%s\n' '[Desktop Entry]' 'Type=Application' 'Name=Desktop menu' 'NoDisplay=true' 'Categories=System;' \
+            'Icon=/usr/share/lxde/images/lxde-icon.png' 'Exec=/usr/bin/cat /run/neurodesk-touch/menu' > "$launcher"
+          awk '
+            /^    type = menu$/ {
+              print "    type = launchbar"
+              print "    Config {"
+              print "        Button {"
+              print "            id=menu://applications/System/neurodesk-touch-menu.desktop"
+              print "        }"
+              print "    }"
+              replacing = 1
+            }
+            /^}/ { replacing = 0 }
+            replacing { next }
+            /^    height=26$/ { print "    height=44"; print "    iconsize=36"; next }
+            { print }
+          ' /etc/xdg/lxpanel/LXDE/panels/panel > "$paneldir/panel"
         fi
         printf '%s\n' 'menu menuitem { min-height: 44px; }' >> "$HOME/.config/gtk-3.0/gtk.css"
       fi
@@ -211,13 +231,13 @@ async function boot(): Promise<void> {
       done
       cat /tmp/neurodesktop-Xorg.log >&2
       exit 1
-    `, "wait-panel", filesystem ? "catalog" : "offline", matchMedia("(pointer: coarse)").matches ? "touch" : "mouse"],
+    `, "wait-panel", filesystem ? "catalog" : "offline", touch ? "touch" : "mouse"],
     { user: "user", env: { DISPLAY: ":0", XAUTHORITY: "/run/user/1000/Xauthority" }, signal: AbortSignal.timeout(200_000) });
     if (panel.exitCode) throw new Error("LXDE failed to start. " + panel.stderr);
     if (panel.stderr) appendLog(panel.stderr);
     progress.finish("desktop");
     if (failed) return;
-    enableTouchControls(vm, canvas, session.signal, appendLog);
+    enableTouchControls(vm, canvas, session.signal, appendLog, openTouchMenu);
     enableFolderSharing(vm, appendLog);
     if (filesystem) {
       try {

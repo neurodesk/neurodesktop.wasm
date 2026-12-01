@@ -2,7 +2,7 @@ import type { KernelHandle } from "unkernel/web";
 
 // Mobile IMEs commit text (sometimes a whole word) without DOM key codes.
 // Send commits to the focused X11 client; keep terminal shortcuts as keys.
-export function enableTouchControls(vm: KernelHandle, canvas: HTMLCanvasElement, signal: AbortSignal, log: (message: string) => void) {
+export function enableTouchControls(vm: KernelHandle, canvas: HTMLCanvasElement, signal: AbortSignal, log: (message: string) => void, openMenu?: () => void) {
   const menu = document.querySelector<HTMLButtonElement>("#guest-menu")!;
   const keyboard = document.querySelector<HTMLButtonElement>("#guest-keyboard")!;
   const tools = document.querySelector<HTMLElement>("#keyboard-tools")!;
@@ -164,7 +164,8 @@ export function enableTouchControls(vm: KernelHandle, canvas: HTMLCanvasElement,
   menu.addEventListener("click", () => {
     close();
     canvas.focus();
-    enqueue(() => run("/usr/bin/lxpanelctl", ["menu"]));
+    if (openMenu) openMenu();
+    else enqueue(() => run("/usr/bin/lxpanelctl", ["menu"]));
   }, options);
   window.visualViewport?.addEventListener("resize", fitViewport, options);
   field.addEventListener("compositionstart", () => { composing = true; }, options);

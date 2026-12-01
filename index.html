@@ -69,6 +69,15 @@
         <div class="cache-pagination"><button id="cache-prev" type="button">Previous</button><button id="cache-next" type="button">Next</button></div>
       </section>
     </dialog>
+    <dialog id="touch-menu" aria-labelledby="touch-menu-title">
+      <header>
+        <button type="button" id="touch-menu-back" aria-label="Back to parent menu" hidden>←</button>
+        <h2 id="touch-menu-title" tabindex="-1">Desktop menu</h2>
+        <button type="button" id="touch-menu-close" aria-label="Close desktop menu" autofocus>Close</button>
+      </header>
+      <nav id="touch-menu-list" aria-labelledby="touch-menu-title"></nav>
+      <p id="touch-menu-status" role="status" hidden></p>
+    </dialog>
     <dialog id="apps" aria-labelledby="apps-heading" data-view="list">
       <header>
         <h2 id="apps-heading">Applications</h2>

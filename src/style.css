@@ -738,3 +738,24 @@ body[data-compact-keyboard] .topbar { display: none; }
 @media (any-pointer: coarse) {
   #apps-search, #apps-build, #apps-mirror, #cache-filter { font-size: max(16px, 1rem); }
 }
+
+/* The phone launcher has one native scroll surface, independent of X11 input. */
+#touch-menu {
+  position: fixed; inset: auto env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left); margin: 0 auto;
+  width: min(28rem, calc(100% - env(safe-area-inset-left) - env(safe-area-inset-right)));
+  max-width: none; max-height: min(36rem, calc(100dvh - env(safe-area-inset-top) - env(safe-area-inset-bottom) - .5rem));
+  padding: 0; overflow: hidden; border: 1px solid var(--line); border-radius: .75rem .75rem 0 0;
+  background: var(--ink); color: var(--text);
+}
+#touch-menu[open] { display: flex; flex-direction: column; }
+#touch-menu::backdrop { background: rgb(0 0 0 / .45); }
+#touch-menu header { flex: none; display: flex; align-items: center; gap: .5rem; padding: .25rem .5rem; border-bottom: 1px solid var(--line); }
+#touch-menu h2 { flex: 1; margin: 0; padding-inline: .35rem; font-size: 1rem; overflow-wrap: anywhere; }
+#touch-menu button { min-height: 44px; }
+#touch-menu-back { min-width: 44px; justify-content: center; font-size: 1.2rem; }
+#touch-menu-list { overflow-y: auto; overscroll-behavior: contain; touch-action: pan-y pinch-zoom; padding: .25rem .5rem; }
+#touch-menu-list:empty { display: none; }
+#touch-menu-list button { display: flex; align-items: center; gap: .75rem; width: 100%; padding: .5rem; border: 0; text-align: left; overflow-wrap: anywhere; }
+#touch-menu-list img { width: 1.5rem; height: 1.5rem; flex: none; object-fit: contain; }
+#touch-menu-list button[data-folder]::after { content: "›"; margin-left: auto; padding-left: .5rem; color: var(--muted); font-size: 1.25rem; }
+#touch-menu-status { margin: .75rem 1rem; font-size: .9rem; }

@@ -36,6 +36,21 @@ async function publishedCommands(fs: Cvmfs, build: string) {
   return [];
 }
 
+export async function launchDesktopEntry(vm: KernelHandle, entry: string) {
+  // GUI children can outlive gio. Keep their inherited descriptors out of
+  // the VM command channel, and return gio's startup errors to the library.
+  const result = await vm.exec("/bin/sh", ["-ec", `
+    export DBUS_SESSION_BUS_ADDRESS="$(cat "$XDG_RUNTIME_DIR/desktop-bus")"
+    output=$(mktemp)
+    trap 'rm -f "$output"' EXIT
+    cd "$HOME"
+    /usr/bin/gio launch "$1" </dev/null >"$output" 2>&1 || { cat "$output" >&2; exit 1; }
+  `, "neurodesk-launch", entry], {
+    user: "user", env: { DISPLAY: ":0", XAUTHORITY: runtimeDir + "/Xauthority", XDG_RUNTIME_DIR: runtimeDir },
+  });
+  if (result.exitCode !== 0) throw new Error(result.stderr.trim() || "The desktop could not launch this application.");
+}
+
 export async function createApplicationCatalog(vm: KernelHandle, fs: Cvmfs): Promise<ApplicationCatalog> {
   const manifest = await vm.exec("/bin/cat", [installed + "/applications.json"], { user: "user" });
   if (manifest.exitCode !== 0) throw new Error(manifest.stderr || "The guest application list is unavailable.");
@@ -60,18 +75,7 @@ export async function createApplicationCatalog(vm: KernelHandle, fs: Cvmfs): Pro
         }
         entry = `${installed}/applications/${launcherId}`;
       }
-      // GUI children can outlive gio. Keep their inherited descriptors out of
-      // the VM command channel, and return gio's startup errors to the library.
-      const result = await vm.exec("/bin/sh", ["-ec", `
-        export DBUS_SESSION_BUS_ADDRESS="$(cat "$XDG_RUNTIME_DIR/desktop-bus")"
-        output=$(mktemp)
-        trap 'rm -f "$output"' EXIT
-        cd "$HOME"
-        /usr/bin/gio launch "$1" </dev/null >"$output" 2>&1 || { cat "$output" >&2; exit 1; }
-      `, "neurodesk-launch", entry], {
-        user: "user", env: { DISPLAY: ":0", XAUTHORITY: runtimeDir + "/Xauthority", XDG_RUNTIME_DIR: runtimeDir },
-      });
-      if (result.exitCode !== 0) throw new Error(result.stderr.trim() || "The desktop could not launch this application.");
+      await launchDesktopEntry(vm, entry);
     },
   };
 }
