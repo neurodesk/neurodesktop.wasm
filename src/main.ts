@@ -189,8 +189,10 @@ async function boot(): Promise<void> {
         # Maximized normal terminals follow Openbox's work area on RandR changes.
         # Auxiliary windows such as terminal preferences keep their default size.
         if [[ ! -e "$HOME/.config/openbox/lxde-rc.xml" ]]; then
-          sed '/<\\/applications>/i\\    <application class="Lxterminal" type="normal"><maximized>yes</maximized></application>' \
-            /etc/xdg/openbox/LXDE/rc.xml > "$HOME/.config/openbox/lxde-rc.xml"
+          # GIO opens Terminal=true launchers under the Debian alternatives name.
+          sed -e '/<\\/applications>/i\\    <application class="Lxterminal" type="normal"><maximized>yes</maximized></application>' \
+              -e '/<\\/applications>/i\\    <application class="X-terminal-emulator" type="normal"><maximized>yes</maximized></application>' \
+              /etc/xdg/openbox/LXDE/rc.xml > "$HOME/.config/openbox/lxde-rc.xml"
         fi
         if [[ ! -e "$paneldir/panel" ]]; then
           mkdir -p "$HOME/.local/share/applications"
