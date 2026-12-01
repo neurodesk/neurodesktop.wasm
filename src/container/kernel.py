@@ -25,6 +25,9 @@ import traceback
 import warnings
 
 os.environ.setdefault("MPLBACKEND", "Agg")
+# Keep IPython's profile and Matplotlib's font cache out of the /data workspace.
+os.environ.setdefault("IPYTHONDIR", "/tmp/.ipython")
+os.environ.setdefault("MPLCONFIGDIR", "/tmp/.matplotlib")
 # plt.show() with Agg only warns; the figures are sent after the cell.
 warnings.filterwarnings("ignore", message=".*non-interactive.*")
 
