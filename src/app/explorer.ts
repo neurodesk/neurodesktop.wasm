@@ -135,9 +135,23 @@ export class Explorer {
   }
 
   private emptyHint(): HTMLElement {
-    const hint = document.createElement("p");
+    const hint = document.createElement("div");
     hint.className = "empty";
-    hint.textContent = "No files yet. Upload, drop or create one.";
+    const title = document.createElement("p");
+    title.textContent = "Your workspace is empty";
+    const detail = document.createElement("p");
+    detail.className = "muted";
+    detail.textContent = "Files here are at /data in every container. Drop files anywhere in this panel, or:";
+    const actions = document.createElement("div");
+    actions.className = "empty-actions";
+    for (const [label, target] of [["Upload files", "#upload"], ["Add an example image", "#example"], ["New notebook", "#new-notebook"]]) {
+      const action = document.createElement("button");
+      action.type = "button";
+      action.textContent = label;
+      action.addEventListener("click", () => document.querySelector<HTMLButtonElement>(target)?.click());
+      actions.append(action);
+    }
+    hint.append(title, detail, actions);
     return hint;
   }
 
