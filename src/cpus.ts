@@ -1,6 +1,11 @@
 import { webCpuBlocker } from "unkernel/web";
 
-export async function prepareCpus(log: (message: string) => void): Promise<number | undefined> {
+/**
+ * The vCPU count to boot with, after making the page cross-origin isolated
+ * (which shared Wasm memory needs) through `isolationWorker`. Resolves to
+ * undefined when the page is about to reload under that worker.
+ */
+export async function prepareCpus(log: (message: string) => void, isolationWorker = "isolation.js"): Promise<number | undefined> {
   const threads = navigator.hardwareConcurrency || 1;
   const mobile = matchMedia("(pointer: coarse)").matches || /Firefox\//.test(navigator.userAgent);
   const suggested = Math.min(mobile ? 2 : 4, Math.max(2, Math.floor(threads / 2)));
@@ -9,7 +14,7 @@ export async function prepareCpus(log: (message: string) => void): Promise<numbe
   if (cpus === 1) return 1;
   if (!crossOriginIsolated && "serviceWorker" in navigator && !navigator.serviceWorker.controller) {
     try {
-      await navigator.serviceWorker.register(new URL("isolation.js", document.baseURI), { scope: "./" });
+      await navigator.serviceWorker.register(new URL(isolationWorker, document.baseURI), { scope: "./" });
       await navigator.serviceWorker.ready;
       if (!navigator.serviceWorker.controller) {
         await new Promise<void>(resolve => {

@@ -10,6 +10,21 @@ const PREFIX = new URL("guest/", self.registration.scope).pathname;
 const GUEST = /^(\d{1,5})(\/.*)?$/;
 const DROP = new Set(["content-encoding", "content-length", "transfer-encoding", "connection", "keep-alive"]);
 
+// GitHub Pages cannot send cross-origin isolation headers, which the
+// kernel's CPU workers need to share memory. Add them to this app's pages
+// and workers, as public/isolation.js does for the desktop.
+function isolated(response) {
+  if (response.type === "opaqueredirect" || response.status === 0) return response;
+  const headers = new Headers(response.headers);
+  headers.set("Cross-Origin-Opener-Policy", "same-origin");
+  headers.set("Cross-Origin-Embedder-Policy", "require-corp");
+  return new Response(response.body, { status: response.status, statusText: response.statusText, headers });
+}
+
+function needsIsolation(request) {
+  return request.mode === "navigate" || request.destination === "worker" || request.destination === "sharedworker";
+}
+
 self.addEventListener("install", () => self.skipWaiting());
 self.addEventListener("activate", (event) => event.waitUntil(self.clients.claim()));
 
@@ -38,11 +53,13 @@ async function forward(request, port, path) {
       status: 502, headers: { "content-type": "text/plain; charset=utf-8" },
     });
   }
-  return new Response(result.status === 204 || result.status === 304 ? null : result.body, {
+  const response = new Response(result.status === 204 || result.status === 304 ? null : result.body, {
     status: result.status,
     statusText: result.statusText,
     headers: result.headers.filter(([name]) => !DROP.has(name.toLowerCase())),
   });
+  // A guest page in an isolated parent must be isolated too.
+  return needsIsolation(request) ? isolated(response) : response;
 }
 
 self.addEventListener("fetch", (event) => {
@@ -52,7 +69,13 @@ self.addEventListener("fetch", (event) => {
     event.respondWith(forward(event.request, direct.port, direct.path));
     return;
   }
-  if (url.origin !== self.location.origin || !event.clientId) return;
+  if (url.origin !== self.location.origin) return;
+  if (needsIsolation(event.request)) {
+    if (event.request.cache === "only-if-cached" && event.request.mode !== "same-origin") return;
+    event.respondWith(fetch(event.request).then(isolated));
+    return;
+  }
+  if (!event.clientId) return;
   // A root-relative request from a guest page goes to that page's server.
   event.respondWith((async () => {
     const client = await self.clients.get(event.clientId);

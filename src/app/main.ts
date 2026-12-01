@@ -3,13 +3,13 @@ import { Terminal } from "@xterm/xterm";
 import "@xterm/xterm/css/xterm.css";
 import initSqlJs from "sql.js";
 import sqliteWasm from "sql.js/dist/sql-wasm.wasm?url";
-import kernelWasm from "unkernel/unkernel.wasm?url";
-import { createKernel, MemoryFs, type Pty } from "unkernel/web";
+import { MemoryFs, type Pty } from "unkernel/web";
 import { FolderFs } from "../container/folder.ts";
 import { ContainerRuntime, type Build } from "../container/runtime.ts";
 import { Explorer } from "./explorer.ts";
 import { formatSize, Workspace } from "./files.ts";
 import { toolForm, toolForms, type ToolForm } from "./form.ts";
+import { bootContainerKernel } from "../container/boot.ts";
 import { PythonKernel } from "../container/kernel.ts";
 import { countingFetch, type TrafficStats } from "../container/traffic.ts";
 import { notebookView } from "./notebook.ts";
@@ -628,8 +628,7 @@ async function start(): Promise<void> {
       sqlite,
       fetch: countingFetch(showTraffic),
       workspace: workspace.memory,
-      boot: (mounts) => createKernel({ kernel: kernelWasm, worker: true, memoryMiB: 1024, mounts,
-        log: (message) => appendLog(`${message}\n`) }),
+      boot: (mounts) => bootContainerKernel({ mounts, log: (message) => appendLog(`${message}\n`) }),
     });
     [catalogue] = await Promise.all([runtime.tools(), loadApps()]);
     $("#tool-count").textContent = `· ${catalogue.size} tools`;
