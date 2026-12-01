@@ -10,6 +10,7 @@ import { Explorer } from "./explorer.ts";
 import { formatSize, Workspace } from "./files.ts";
 import { toolForm, toolForms, type ToolForm } from "./form.ts";
 import { bootContainerKernel } from "../container/boot.ts";
+import { guestPath, guestUrl, serveGuest } from "../container/guest.ts";
 import { PythonKernel } from "../container/kernel.ts";
 import { countingFetch, type TrafficStats } from "../container/traffic.ts";
 import { notebookView } from "./notebook.ts";
@@ -198,7 +199,6 @@ async function openFile(path: string, mode?: "edit" | "view", focus = false): Pr
 
 // Web servers in the guest, shown through the service worker in guest-sw.js.
 
-const guestBase = new URL("guest/", location.href.replace(/[^/]*$/, ""));
 
 function openWeb(port: number, path = "/"): void {
   const key = `port:${port}`;
@@ -213,15 +213,14 @@ function openWeb(port: number, path = "/"): void {
   frame.className = "view-frame web-frame";
   const go = (target: string) => {
     const relative = target.replace(/^\/+/, "");
-    frame.src = new URL(`${port}/${relative}`, guestBase).href;
+    frame.src = guestUrl(port, relative);
     address.value = `localhost:${port}/${relative}`;
   };
   // Follow links clicked inside the page.
   frame.addEventListener("load", () => {
     try {
-      const inner = frame.contentWindow!.location;
-      const prefix = new URL(`${port}/`, guestBase).pathname;
-      if (inner.pathname.startsWith(prefix)) address.value = `localhost:${port}/${inner.pathname.slice(prefix.length)}${inner.search}`;
+      const path = guestPath(port, frame.contentWindow!.location.href);
+      if (path) address.value = `localhost:${port}${path}`;
     } catch {}
   });
   address.addEventListener("keydown", (event) => {
@@ -256,30 +255,7 @@ function openWeb(port: number, path = "/"): void {
 }
 
 async function startGuestProxy(): Promise<void> {
-  if (!("serviceWorker" in navigator)) return;
-  navigator.serviceWorker.addEventListener("message", async (event) => {
-    const request = event.data;
-    if (request?.type !== "guest-fetch") return;
-    const reply = event.ports[0];
-    try {
-      if (!runtime) throw new Error("The container runtime has not started yet.");
-      const response = await runtime.fetchGuest(request.port, request.path, {
-        method: request.method,
-        headers: [...request.headers, ["accept-encoding", "identity"]],
-        body: request.body,
-      });
-      const body = await response.arrayBuffer();
-      reply.postMessage({ status: response.status, statusText: response.statusText, headers: [...response.headers], body }, [body]);
-    } catch (error) {
-      reply.postMessage({ error: errorText(error) });
-    }
-  });
-  navigator.serviceWorker.startMessages();
-  try {
-    await navigator.serviceWorker.register(new URL("guest-sw.js", guestBase.href.replace(/guest\/$/, "")), { scope: "./" });
-  } catch (error) {
-    appendLog(`Web tabs are unavailable: ${errorText(error)}\n`);
-  }
+  if (!await serveGuest(() => runtime)) appendLog("Web tabs are unavailable: this browser has no usable service worker.\n");
 }
 
 const knownPorts = new Set<number>();
@@ -401,8 +377,6 @@ mountButton.addEventListener("click", async () => {
     if (!(error instanceof DOMException && error.name === "AbortError")) toast(`Mount failed: ${errorText(error)}`);
   }
 });
-// Lets automated tests mount an origin-private folder without a picker.
-(window as unknown as Record<string, unknown>).neurodeskMount = mountHandle;
 
 const explorerPanel = $("#explorer");
 explorerPanel.addEventListener("dragover", (event) => { event.preventDefault(); explorerPanel.classList.add("over"); });

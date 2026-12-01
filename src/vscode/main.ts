@@ -141,8 +141,6 @@ async function mountHandle(handle: FileSystemDirectoryHandle): Promise<string> {
   files.changed(name);
   return name;
 }
-// Lets automated tests mount an origin-private folder without a picker.
-(window as unknown as Record<string, unknown>).neurodeskMount = mountHandle;
 
 vscode.commands.registerCommand("neurodesk.mountFolder", async () => {
   if (!picker) {

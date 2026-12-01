@@ -20,6 +20,15 @@ Home, `/data`, `/mnt`, and `/neurodesktop-storage` are visible to container appl
 
 Run `npm run build` after building the image to create `dist/`. Serve the directory on HTTPS with `.wasm` served as `application/wasm` and HTTP byte ranges enabled for `images/neurodesktop.erofs`.
 
+## Containers without the desktop
+
+`containers.html` and `vscode.html` run Neurodesk containers without the desktop or the guest image. They boot Unkernel's built-in base system, mount CVMFS with the same client, and run a container by changing root into its expanded image on CVMFS. A memory layer over the image makes it writable, like `apptainer --writable-tmpfs`. Inside, the container sees `/proc`, `/dev`, a private `/tmp`, and `/data`, a workspace shared with the page and with every other container. Commands run through the image's `/.singularity.d/actions/exec`, so they get the same environment as `apptainer exec`. The pages use the same vCPU and memory settings as the desktop.
+
+- `containers.html` lists every arm64 tool on CVMFS and opens a terminal in the chosen build. Its file explorer, tabs and editor work on `/data`. NiiVue opens volumes and meshes, CodeMirror edits text with syntax highlighting, and other tabs show Markdown, CSV, PDF and images. Jupyter notebooks run in any container with Python, through a small kernel (`src/container/kernel.py`) that uses the container's own `python3`. Tools with a Boutiques-style descriptor in `src/tools/` also get a form. Use `?container=fsl` to open a tool directly.
+- `vscode.html` puts the same runtime behind a VS Code workbench (`@codingame/monaco-vscode-api`). It opens `/data` as the folder and offers container terminals, a Neurodesk containers view, notebooks, and NiiVue as the default editor for NIfTI.
+
+Both pages can mount a local folder at `/data/<name>` (Chrome or Edge). A web server started inside a container, such as `qsmbly start`, opens in a tab through `guest-sw.js`, which forwards each request to the guest. The same worker sets the cross-origin isolation headers. Files in `/data` last only as long as the tab, unless they are in a mounted folder. User programs run on Unkernel's emulated arm64 CPU, so heavy numerical work is slower than native, and the first use of a tool downloads its files from CVMFS.
+
 ## GitHub Pages
 
 The Pages workflow builds the arm64 guest and the site on pushes to `main`. It publishes the contents of `dist/`, including the guest image, as a GitHub Pages artifact. The image is generated in CI and stays out of Git. Set the Pages source to **GitHub Actions** when using this workflow in another repository.

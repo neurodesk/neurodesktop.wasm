@@ -1,48 +1,15 @@
 import * as vscode from "vscode";
+import { guestUrl, serveGuest } from "../container/guest.ts";
 import type { ContainerRuntime } from "../container/runtime.ts";
 
-/** Where guest-sw.js serves the guest's web servers: guest/<port>/<path>. */
-const guestBase = new URL("guest/", location.href.replace(/[^/]*$/, ""));
 const POLL_MS = 3000;
-
-function errorText(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
-}
-
-/** Answers the service worker's requests for guest servers with this page's runtime. */
-async function startGuestProxy(runtime: Promise<ContainerRuntime>): Promise<boolean> {
-  if (!("serviceWorker" in navigator)) return false;
-  navigator.serviceWorker.addEventListener("message", async (event) => {
-    const request = event.data;
-    if (request?.type !== "guest-fetch") return;
-    const reply = event.ports[0];
-    try {
-      const response = await (await runtime).fetchGuest(request.port, request.path, {
-        method: request.method,
-        headers: [...request.headers, ["accept-encoding", "identity"]],
-        body: request.body,
-      });
-      const body = await response.arrayBuffer();
-      reply.postMessage({ status: response.status, statusText: response.statusText, headers: [...response.headers], body }, [body]);
-    } catch (error) {
-      reply.postMessage({ error: errorText(error) });
-    }
-  });
-  navigator.serviceWorker.startMessages();
-  try {
-    await navigator.serviceWorker.register(new URL("guest-sw.js", guestBase.href.replace(/guest\/$/, "")), { scope: "./" });
-    return true;
-  } catch {
-    return false;
-  }
-}
 
 /**
  * Watches the guest for listening TCP ports and offers to open each new one
  * in a browser tab, served through guest-sw.js. A status bar item lists them.
  */
 export function registerPorts(runtime: Promise<ContainerRuntime>): void {
-  const proxy = startGuestProxy(runtime);
+  const proxy = serveGuest(() => runtime);
   const known = new Set<number>();
   let ports: number[] = [];
 
@@ -55,7 +22,7 @@ export function registerPorts(runtime: Promise<ContainerRuntime>): void {
       void vscode.window.showErrorMessage("This browser cannot show servers from the containers (no service worker; private windows often block them).");
       return;
     }
-    const url = new URL(`${port}/`, guestBase).href;
+    const url = guestUrl(port);
     // A click a moment ago still counts as user activation, so this is not blocked as a pop-up.
     if (!window.open(url, "_blank")) await vscode.env.openExternal(vscode.Uri.parse(url));
   };
