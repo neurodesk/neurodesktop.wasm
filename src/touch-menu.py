@@ -1,4 +1,4 @@
-"""Read one folder of the LXPanel menu already generated in the guest."""
+"""Read a searchable snapshot of the LXPanel menu already generated in the guest."""
 import base64
 import ctypes as C
 import json
@@ -17,6 +17,11 @@ def read_menu():
         with cache.open() as source:
             if source.readline().strip() != "1.2" or source.readline().strip() != "lxde-applications.menu+hidden":
                 continue
+            stat = cache.stat()
+            revision = f"{cache.name}:{stat.st_ino}:{stat.st_mtime_ns}:{stat.st_size}"
+            if sys.argv[1:] == [revision]:
+                print(json.dumps({"revision": revision}))
+                sys.exit(0)
             lines = iter(source.read().splitlines())
         break
     else:
@@ -49,17 +54,12 @@ def read_menu():
             raise ValueError("Unexpected LXPanel menu record")
         return None
 
-    return item(next(lines))["children"]
+    return revision, item(next(lines))["children"]
 
 
-entries = read_menu()
-for part in sys.argv[1:]:
-    entries = next(row["children"] for row in entries if row.get("folder") == part)
-if not sys.argv[1:]:
-    entries.extend([{"label": "Run…", "icon": "system-run", "run": True},
-                    {"label": "Log out…", "icon": "system-log-out", "entry": "/usr/share/applications/lxde-logout.desktop"}])
-for row in entries:
-    row.pop("children", None)
+revision, entries = read_menu()
+entries.extend([{"label": "Run…", "icon": "system-run", "run": True},
+                {"label": "Log out…", "icon": "system-log-out", "entry": "/usr/share/applications/lxde-logout.desktop"}])
 
 
 def bind(lib, name, result, *args):
@@ -92,7 +92,13 @@ def load_icon(key):
             icons[key] = f"data:{mime};base64," + base64.b64encode(file.read_bytes()).decode()
 
 
-for row in entries:
-    load_icon(row["icon"].encode())
+def collect(rows):
+    for row in rows:
+        load_icon(row["icon"].encode())
+        if "children" in row:
+            collect(row["children"])
 
-print(json.dumps({"entries": entries, "icons": {key.decode(): data for key, data in icons.items()}}))
+
+collect(entries)
+print(json.dumps({"revision": revision, "entries": entries, "icons": {key.decode(): data for key, data in icons.items()}},
+                 separators=(",", ":")))

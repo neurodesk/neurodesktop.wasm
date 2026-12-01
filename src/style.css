@@ -451,7 +451,7 @@ button.link:hover { background: transparent; color: var(--text); }
   padding: .75rem;
   border-right: 1px solid var(--slate);
 }
-#apps-search {
+#apps-search, #apps-filter {
   width: 100%;
   padding: .5rem .65rem;
   font: inherit;
@@ -736,14 +736,14 @@ body[data-compact-keyboard] .topbar { display: none; }
 }
 
 @media (any-pointer: coarse) {
-  #apps-search, #apps-build, #apps-mirror, #cache-filter { font-size: max(16px, 1rem); }
+  #apps-search, #apps-filter, #apps-build, #apps-mirror, #cache-filter { font-size: max(16px, 1rem); }
 }
 
 /* The phone launcher has one native scroll surface, independent of X11 input. */
 #touch-menu {
-  position: fixed; inset: auto env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left); margin: 0 auto;
+  position: fixed; inset: auto env(safe-area-inset-right) max(var(--menu-covered, 0px), env(safe-area-inset-bottom)) env(safe-area-inset-left); margin: 0 auto;
   width: min(28rem, calc(100% - env(safe-area-inset-left) - env(safe-area-inset-right)));
-  max-width: none; max-height: min(36rem, calc(100dvh - env(safe-area-inset-top) - env(safe-area-inset-bottom) - .5rem));
+  max-width: none; max-height: min(36rem, calc(var(--menu-height, 100dvh) - env(safe-area-inset-top) - env(safe-area-inset-bottom) - .5rem));
   padding: 0; overflow: hidden; border: 1px solid var(--line); border-radius: .75rem .75rem 0 0;
   background: var(--ink); color: var(--text);
 }
@@ -759,3 +759,9 @@ body[data-compact-keyboard] .topbar { display: none; }
 #touch-menu-list img { width: 1.5rem; height: 1.5rem; flex: none; object-fit: contain; }
 #touch-menu-list button[data-folder]::after { content: "›"; margin-left: auto; padding-left: .5rem; color: var(--muted); font-size: 1.25rem; }
 #touch-menu-status { margin: .75rem 1rem; font-size: .9rem; }
+.touch-menu-filters { display: flex; flex: none; gap: .4rem; padding: .25rem .5rem; }
+.touch-menu-filters input, .touch-menu-filters select {
+  min-width: 0; min-height: 44px; padding: .3rem .5rem; font: inherit; font-size: 16px;
+  color: var(--text); background: var(--ink); border: 1px solid var(--line); border-radius: .35rem;
+}
+.touch-menu-filters input { flex: 1; }

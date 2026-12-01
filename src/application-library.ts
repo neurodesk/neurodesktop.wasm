@@ -68,6 +68,7 @@ export function setupApplicationLibrary(downloads: ContainerDownloads, openCache
   const opener = $<HTMLButtonElement>("apps-open");
   const dialog = $<HTMLDialogElement>("apps");
   const search = $<HTMLInputElement>("apps-search");
+  const filter = $<HTMLSelectElement>("apps-filter");
   const list = $<HTMLUListElement>("apps-list");
   const count = $("apps-count");
   const placeholder = $("apps-placeholder");
@@ -109,14 +110,20 @@ export function setupApplicationLibrary(downloads: ContainerDownloads, openCache
     if (!catalog) {
       list.replaceChildren();
       count.textContent = unavailable || "Applications appear here shortly after the desktop starts.";
-      search.disabled = true;
+      search.disabled = filter.disabled = true;
       return;
     }
-    search.disabled = false;
+    search.disabled = filter.disabled = false;
     const terms = search.value.toLowerCase().split(/\s+/).filter(Boolean);
-    const matches = applications.filter(app => terms.every(term => app.search.includes(term)));
+    const matches = applications.filter(app => {
+      if (!terms.every(term => app.search.includes(term))) return false;
+      if (filter.value === "saved") return app.builds.some(build => downloads.status(build.id).saved);
+      if (filter.value === "native") return runsHere(app.builds[0]);
+      if (filter.value === "foreign") return !runsHere(app.builds[0]);
+      return true;
+    });
     const foreignOnly = applications.filter(app => !runsHere(app.builds[0])).length;
-    count.textContent = terms.length
+    count.textContent = terms.length || filter.value
       ? `${number.format(matches.length)} of ${number.format(applications.length)} applications`
       : `${number.format(applications.length)} applications · ${number.format(builds.size)} builds`
         + (foreignOnly ? ` · ${number.format(foreignOnly)} x86_64 only` : "");
@@ -136,7 +143,7 @@ export function setupApplicationLibrary(downloads: ContainerDownloads, openCache
       button.dataset.arch = native ? (mixed ? "mixed" : "arm64") : "x86_64";
       if (app === selected) button.setAttribute("aria-current", "true");
       button.addEventListener("click", () => {
-        select(app, native);
+        select(app, native, filter.value === "saved" ? app.builds.find(build => downloads.status(build.id).saved)?.id : undefined);
         if (!native) showUnavailable(latest, button);
       });
       return element("li", {}, button);
@@ -473,6 +480,7 @@ export function setupApplicationLibrary(downloads: ContainerDownloads, openCache
         ],
       });
     } else renderDownloadNotice(status, status.state === "planning");
+    if (dialog.open && filter.value === "saved" && status.state === "complete") renderList();
     if (currentBuild()?.id === status.build) void renderDownload();
     updateOpener();
   });
@@ -483,7 +491,7 @@ export function setupApplicationLibrary(downloads: ContainerDownloads, openCache
     const build = builds.get((event as CustomEvent<string>).detail);
     const app = build && applications.find(item => item.name === build.name);
     if (!build || runsHere(build) || !app) return;
-    search.value = "";
+    search.value = filter.value = "";
     renderList();
     select(app, false, build.id);
     if (!dialog.open) dialog.showModal();
@@ -503,6 +511,7 @@ export function setupApplicationLibrary(downloads: ContainerDownloads, openCache
   $("apps-cache").addEventListener("click", () => { dialog.close(); openCache(); });
   dialog.addEventListener("click", event => { if (event.target === dialog) dialog.close(); });
   search.addEventListener("input", renderList);
+  filter.addEventListener("change", renderList);
   search.addEventListener("keydown", event => {
     if (event.key === "ArrowDown") { event.preventDefault(); list.querySelector<HTMLElement>(".app-item")?.focus(); }
     if (event.key === "Enter") {

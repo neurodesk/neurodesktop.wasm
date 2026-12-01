@@ -75,6 +75,12 @@
         <h2 id="touch-menu-title" tabindex="-1">Desktop menu</h2>
         <button type="button" id="touch-menu-close" aria-label="Close desktop menu" autofocus>Close</button>
       </header>
+      <div class="touch-menu-filters">
+        <input id="touch-menu-search" type="search" aria-label="Search all desktop applications" placeholder="Search applications" autocomplete="off" enterkeyhint="search">
+        <select id="touch-menu-arch" aria-label="Filter by architecture">
+          <option value="">All builds</option><option value="arm64">arm64</option><option value="x86_64">x86_64</option>
+        </select>
+      </div>
       <nav id="touch-menu-list" aria-labelledby="touch-menu-title"></nav>
       <p id="touch-menu-status" role="status" hidden></p>
     </dialog>
@@ -87,6 +93,10 @@
         <div class="apps-browse">
           <label for="apps-search" class="visually-hidden">Search applications</label>
           <input id="apps-search" type="search" placeholder="Search applications, versions or builds" autocomplete="off" spellcheck="false" disabled>
+          <select id="apps-filter" aria-label="Filter applications" disabled>
+            <option value="">All applications</option><option value="native">Runs here (arm64)</option>
+            <option value="saved">Saved locally</option><option value="foreign">x86_64 only</option>
+          </select>
           <p id="apps-count" role="status"></p>
           <ul id="apps-list" aria-label="Applications"></ul>
           <button id="apps-cache" type="button" class="link">Manage cached objects</button>
