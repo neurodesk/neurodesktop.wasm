@@ -1,10 +1,10 @@
 import { ExtensionHostKind, registerExtension } from "@codingame/monaco-vscode-api/extensions";
 import initSqlJs from "sql.js";
 import sqliteWasm from "sql.js/dist/sql-wasm.wasm?url";
-import kernelWasm from "unkernel/unkernel.wasm?url";
-import { createKernel, MemoryFs } from "unkernel/web";
+import { MemoryFs } from "unkernel/web";
 import * as vscode from "vscode";
 import { formatSize, Workspace } from "../app/files.ts";
+import { bootContainerKernel } from "../container/boot.ts";
 import { FolderFs } from "../container/folder.ts";
 import { ContainerRuntime } from "../container/runtime.ts";
 import { countingFetch, type TrafficStats } from "../container/traffic.ts";
@@ -37,8 +37,7 @@ const runtime = (async () => {
     sqlite,
     fetch: countingFetch((stats) => reportTraffic(stats)),
     workspace: workspace.memory,
-    boot: (mounts) => createKernel({ kernel: kernelWasm, worker: true, memoryMiB: 1024, mounts,
-      log: (message) => { log.push(message); } }),
+    boot: (mounts) => bootContainerKernel({ mounts, log: (message) => { log.push(message); } }),
   });
 })();
 

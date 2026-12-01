@@ -1,3 +1,5 @@
+import { readFile } from "node:fs/promises";
+import { join } from "node:path";
 import { defineConfig } from "vite";
 
 export default defineConfig({
@@ -18,6 +20,33 @@ export default defineConfig({
         return { ...resolved, id: `${resolved.id}?inline` };
       }
       return undefined;
+    },
+  }, {
+    // Webview frames (pre/index.html, pre/fake.html) must reach the browser as
+    // they are: the dev server's injected client reloads them and breaks the
+    // webview. Add the isolation headers VS Code's own server sends for
+    // ?vscode-coi=, as the webview's service worker does on static hosts.
+    name: "vscode-webview-frames",
+    apply: "serve",
+    configureServer(server) {
+      server.middlewares.use(async (req, res, next) => {
+        const url = new URL(req.url ?? "/", "http://localhost");
+        const at = url.pathname.indexOf("/node_modules/");
+        if (at < 0 || !/\/webview\/browser\/pre\/[\w-]+\.html$/.test(url.pathname)) return next();
+        const path = decodeURIComponent(url.pathname.slice(at));
+        if (path.includes("..")) return next();
+        try {
+          const html = await readFile(join(server.config.root, path));
+          const coi = url.searchParams.get("vscode-coi");
+          if (coi === "1" || coi === "3") res.setHeader("Cross-Origin-Opener-Policy", "same-origin");
+          if (coi === "2" || coi === "3") res.setHeader("Cross-Origin-Embedder-Policy", "require-corp");
+          res.setHeader("Content-Type", "text/html; charset=utf-8");
+          res.setHeader("Cache-Control", "no-cache");
+          res.end(html);
+        } catch {
+          next();
+        }
+      });
     },
   }],
   optimizeDeps: {
