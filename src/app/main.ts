@@ -253,6 +253,46 @@ function openWeb(port: number, path = "/"): void {
   activate(key);
 }
 
+/** Shows a build's README, rendered as Markdown, in a tab. */
+async function openReadme(build: string): Promise<void> {
+  const bytes = await runtime?.readme(build);
+  if (!bytes) {
+    toast(`${build} has no README on CVMFS.`, "info");
+    return;
+  }
+  const key = `readme:${build}`;
+  const view = viewFor("README.md", bytes);
+  const panel = document.createElement("div");
+  panel.className = "panel";
+  const bar = document.createElement("div");
+  bar.className = "panel-bar";
+  const where = document.createElement("code");
+  where.textContent = `/cvmfs/neurodesk.ardc.edu.au/containers/${build}/README.md`;
+  bar.append(where);
+  panel.append(bar, view.element);
+  const existing = tabs.get(key);
+  if (existing) {
+    existing.view.dispose?.();
+    existing.panel.replaceWith(panel);
+    existing.panel = panel;
+    existing.view = view;
+  } else {
+    const tab = document.createElement("div");
+    tab.className = "tab";
+    tab.role = "tab";
+    const label = button(`${build.split("_")[0]} README`, `README of ${build}`, () => activate(key));
+    label.className = "tab-label";
+    const close = button("×", "Close", () => closeTab(key));
+    close.className = "tab-close";
+    tab.append(label, close);
+    tabBar.append(tab);
+    tabPanels.append(panel);
+    tabs.set(key, { path: key, tab, panel, view });
+  }
+  activate(key);
+}
+$("#readme").addEventListener("click", () => selectedBuild && void openReadme(selectedBuild));
+
 async function startGuestProxy(): Promise<void> {
   if (!await serveGuest(() => runtime)) appendLog("Web tabs are unavailable: this browser has no usable service worker.\n");
 }

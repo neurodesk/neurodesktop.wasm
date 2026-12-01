@@ -118,6 +118,18 @@ export class ContainerRuntime {
     }
   }
 
+  /** A build's README (Markdown from its recipe), beside the image or inside it. */
+  async readme(build: string): Promise<Uint8Array | undefined> {
+    for (const path of [`/containers/${build}/README.md`, `/containers/${build}/${build}.simg/README.md`]) {
+      try {
+        const size = (await this.cvmfs.getattr(path)).size ?? 0;
+        const file = await this.cvmfs.open(path, { read: true, write: false, truncate: false, append: false });
+        return await file.read(0, Math.min(size, 1 << 20));
+      } catch {}
+    }
+    return undefined;
+  }
+
   /** Mounts a host file system at /data/`name` in every container. */
   async mountFolder(name: string, fs: Fs): Promise<void> {
     if (!/^[^/\0]+$/.test(name) || name === "." || name === "..") throw new Error(`Invalid folder name: ${name}`);
