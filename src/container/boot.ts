@@ -1,5 +1,5 @@
 import kernelWasm from "unkernel/unkernel.wasm?url";
-import { createKernel, type Fs, type KernelHandle } from "unkernel/web";
+import { createKernel, type CommandsOption, type Fs, type KernelHandle } from "unkernel/web";
 import { prepareCpus } from "../cpus.ts";
 
 // Neurodesktop's sizes: ask for 4 GiB, then step down until the browser agrees.
@@ -9,7 +9,7 @@ const MEMORY_FALLBACK_MIB = [3072, 2560, 2048, 1792, 1536, 1280, 1024, 768, 512]
 export interface BootOptions {
   mounts: Record<string, Fs>;
   log: (message: string) => void;
-  /** The page's service worker, which must also add cross-origin isolation headers. */
+  /** The page's service worker, which must add cross-origin isolation headers. Default isolation.js. */
   serviceWorker?: string;
   /**
    * The initial size of a display for graphical apps, with a virtio-gpu on
@@ -18,6 +18,10 @@ export interface BootOptions {
    * renderer downloads on the first GL or Vulkan use.
    */
   display?: { width: number; height: number };
+  /** Programs the guest can run on the page (unkernel host commands). */
+  commands?: CommandsOption;
+  /** A fixed vCPU count, which skips the service worker and `?cpus=N`. */
+  cpus?: number;
 }
 
 /**
@@ -27,7 +31,7 @@ export interface BootOptions {
  * may never resolve. `?cpus=N` overrides the vCPU count.
  */
 export async function bootContainerKernel(options: BootOptions): Promise<KernelHandle> {
-  const cpus = await prepareCpus(options.log, options.serviceWorker ?? "guest-sw.js");
+  const cpus = options.cpus ?? await prepareCpus(options.log, options.serviceWorker);
   if (cpus === undefined) return new Promise<never>(() => {});
   options.log(`Booting with ${cpus} vCPU${cpus === 1 ? "" : "s"}\n`);
   return createKernel({
@@ -44,5 +48,6 @@ export async function bootContainerKernel(options: BootOptions): Promise<KernelH
       gl: typeof WebGL2RenderingContext !== "undefined" ? { forwarder: false } : false,
       vk: "gpu" in navigator,
     }),
+    commands: options.commands,
   });
 }

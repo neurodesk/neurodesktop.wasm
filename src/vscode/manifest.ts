@@ -18,6 +18,7 @@ export const manifest: IExtensionManifest = {
       { command: "neurodesk.typeCommand", title: "Type in terminal", category: "Neurodesk" },
       { command: "neurodesk.newNotebook", title: "New Jupyter notebook", category: "Neurodesk", icon: "$(notebook)" },
       { command: "neurodesk.selectNotebookContainer", title: "Run notebook in container…", category: "Neurodesk", icon: "$(package)" },
+      { command: "neurodesk.openPort", title: "Open a server running in the containers…", category: "Neurodesk", icon: "$(radio-tower)" },
       { command: "neurodesk.restartKernel", title: "Restart notebook kernel", category: "Neurodesk", icon: "$(debug-restart)" },
     ],
     notebooks: [{
@@ -43,7 +44,7 @@ export const manifest: IExtensionManifest = {
       ],
       "notebook/toolbar": [
         { command: "neurodesk.selectNotebookContainer", when: "notebookType == neurodesk-jupyter", group: "navigation/execute@10" },
-        { command: "neurodesk.restartKernel", when: "notebookType == neurodesk-jupyter", group: "navigation/execute@11" },
+      { command: "neurodesk.restartKernel", when: "notebookType == neurodesk-jupyter", group: "navigation/execute@11" },
       ],
       "view/item/context": [
         { command: "neurodesk.openTerminal", when: "view == neurodesk.containers && viewItem =~ /^(tool|build)$/", group: "inline" },

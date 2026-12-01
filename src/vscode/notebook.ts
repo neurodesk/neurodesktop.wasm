@@ -277,7 +277,14 @@ export function registerNotebooks(runtime: Promise<ContainerRuntime>, catalogue:
   const kernels = new Kernels(runtime);
   void catalogue.then(({ tools }) => {
     const builds = tools.get(DEFAULT_TOOL);
-    if (builds) kernels.controller(builds[0]);
+    if (!builds) return;
+    // Preferred, so new notebooks run in fsl without asking for a kernel first.
+    const controller = kernels.controller(builds[0]);
+    const prefer = (notebook: vscode.NotebookDocument) => {
+      if (notebook.notebookType === NOTEBOOK_TYPE) controller.updateNotebookAffinity(notebook, vscode.NotebookControllerAffinity.Preferred);
+    };
+    vscode.workspace.notebookDocuments.forEach(prefer);
+    vscode.workspace.onDidOpenNotebookDocument(prefer);
   }, () => {});
 
   vscode.commands.registerCommand("neurodesk.selectNotebookContainer", async () => {

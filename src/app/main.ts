@@ -1,19 +1,19 @@
-import { FitAddon } from "@xterm/addon-fit";
-import { Terminal } from "@xterm/xterm";
 import "@xterm/xterm/css/xterm.css";
 import initSqlJs from "sql.js";
 import sqliteWasm from "sql.js/dist/sql-wasm.wasm?url";
-import { MemoryFs, type Pty, type WorkerKernel } from "unkernel/web";
+import { MemoryFs, type WorkerKernel } from "unkernel/web";
 import { FolderFs } from "../container/folder.ts";
 import { ContainerRuntime, type Build } from "../container/runtime.ts";
 import { Explorer } from "./explorer.ts";
 import { formatSize, Workspace } from "./files.ts";
 import { toolForm, toolForms, type ToolForm } from "./form.ts";
 import { bootContainerKernel } from "../container/boot.ts";
+import { guestPath, guestUrl, serveGuest } from "../container/guest.ts";
 import { PythonKernel } from "../container/kernel.ts";
 import { countingFetch, type TrafficStats } from "../container/traffic.ts";
 import { notebookView } from "./notebook.ts";
 import { displayView, type DisplayView } from "./display.ts";
+import { ShellTerminal } from "./terminal.ts";
 import { ask, toast } from "./ui.ts";
 import { editable, editor, viewFor, type View } from "./viewers.ts";
 import "./style.css";
@@ -197,9 +197,8 @@ async function openFile(path: string, mode?: "edit" | "view", focus = false): Pr
   if (focus) view.focus?.();
 }
 
-// Web servers in the guest, shown through the service worker in guest-sw.js.
+// Web servers in the guest, shown through the service worker (public/guest-proxy.js).
 
-const guestBase = new URL("guest/", location.href.replace(/[^/]*$/, ""));
 
 function openWeb(port: number, path = "/"): void {
   const key = `port:${port}`;
@@ -214,15 +213,14 @@ function openWeb(port: number, path = "/"): void {
   frame.className = "view-frame web-frame";
   const go = (target: string) => {
     const relative = target.replace(/^\/+/, "");
-    frame.src = new URL(`${port}/${relative}`, guestBase).href;
+    frame.src = guestUrl(port, relative);
     address.value = `localhost:${port}/${relative}`;
   };
   // Follow links clicked inside the page.
   frame.addEventListener("load", () => {
     try {
-      const inner = frame.contentWindow!.location;
-      const prefix = new URL(`${port}/`, guestBase).pathname;
-      if (inner.pathname.startsWith(prefix)) address.value = `localhost:${port}/${inner.pathname.slice(prefix.length)}${inner.search}`;
+      const path = guestPath(port, frame.contentWindow!.location.href);
+      if (path) address.value = `localhost:${port}${path}`;
     } catch {}
   });
   address.addEventListener("keydown", (event) => {
@@ -332,31 +330,48 @@ async function launchApp(build: string, label: string, command: string): Promise
   }
 }
 
-async function startGuestProxy(): Promise<void> {
-  if (!("serviceWorker" in navigator)) return;
-  navigator.serviceWorker.addEventListener("message", async (event) => {
-    const request = event.data;
-    if (request?.type !== "guest-fetch") return;
-    const reply = event.ports[0];
-    try {
-      if (!runtime) throw new Error("The container runtime has not started yet.");
-      const response = await runtime.fetchGuest(request.port, request.path, {
-        method: request.method,
-        headers: [...request.headers, ["accept-encoding", "identity"]],
-        body: request.body,
-      });
-      const body = await response.arrayBuffer();
-      reply.postMessage({ status: response.status, statusText: response.statusText, headers: [...response.headers], body }, [body]);
-    } catch (error) {
-      reply.postMessage({ error: errorText(error) });
-    }
-  });
-  navigator.serviceWorker.startMessages();
-  try {
-    await navigator.serviceWorker.register(new URL("guest-sw.js", guestBase.href.replace(/guest\/$/, "")), { scope: "./" });
-  } catch (error) {
-    appendLog(`Web tabs are unavailable: ${errorText(error)}\n`);
+/** Shows a build's README, rendered as Markdown, in a tab. */
+async function openReadme(build: string): Promise<void> {
+  const bytes = await runtime?.readme(build);
+  if (!bytes) {
+    toast(`${build} has no README on CVMFS.`, "info");
+    return;
   }
+  const key = `readme:${build}`;
+  const view = viewFor("README.md", bytes);
+  const panel = document.createElement("div");
+  panel.className = "panel";
+  const bar = document.createElement("div");
+  bar.className = "panel-bar";
+  const where = document.createElement("code");
+  where.textContent = `/cvmfs/neurodesk.ardc.edu.au/containers/${build}/README.md`;
+  bar.append(where);
+  panel.append(bar, view.element);
+  const existing = tabs.get(key);
+  if (existing) {
+    existing.view.dispose?.();
+    existing.panel.replaceWith(panel);
+    existing.panel = panel;
+    existing.view = view;
+  } else {
+    const tab = document.createElement("div");
+    tab.className = "tab";
+    tab.role = "tab";
+    const label = button(`${build.split("_")[0]} README`, `README of ${build}`, () => activate(key));
+    label.className = "tab-label";
+    const close = button("×", "Close", () => closeTab(key));
+    close.className = "tab-close";
+    tab.append(label, close);
+    tabBar.append(tab);
+    tabPanels.append(panel);
+    tabs.set(key, { path: key, tab, panel, view });
+  }
+  activate(key);
+}
+$("#readme").addEventListener("click", () => selectedBuild && void openReadme(selectedBuild));
+
+async function startGuestProxy(): Promise<void> {
+  if (!await serveGuest(() => runtime)) appendLog("Web tabs are unavailable: this browser has no usable service worker.\n");
 }
 
 const knownPorts = new Set<number>();
@@ -478,8 +493,6 @@ mountButton.addEventListener("click", async () => {
     if (!(error instanceof DOMException && error.name === "AbortError")) toast(`Mount failed: ${errorText(error)}`);
   }
 });
-// Lets automated tests mount an origin-private folder without a picker.
-(window as unknown as Record<string, unknown>).neurodeskMount = mountHandle;
 
 const explorerPanel = $("#explorer");
 explorerPanel.addEventListener("dragover", (event) => { event.preventDefault(); explorerPanel.classList.add("over"); });
@@ -492,65 +505,24 @@ explorerPanel.addEventListener("drop", (event) => {
 
 // Terminal inside the selected container.
 
-const terminal = new Terminal({
-  fontFamily: "ui-monospace, SFMono-Regular, Menlo, monospace",
-  fontSize: 13,
-  cursorBlink: true,
-  theme: { background: "#0d0f13" },
+const shellTerminal = new ShellTerminal($("#terminal"), {
+  // Pick up files the shell writes into mounted folders.
+  onOutput: () => refreshSoon(800),
 });
-const fit = new FitAddon();
-terminal.loadAddon(fit);
-terminal.open($("#terminal"));
-fit.fit();
-new ResizeObserver(() => fit.fit()).observe($("#terminal"));
-terminal.writeln("\x1b[2mThe terminal opens once the container runtime has started.\x1b[0m");
+shellTerminal.terminal.writeln("\x1b[2mThe terminal opens once the container runtime has started.\x1b[0m");
 
-let pty: Pty | undefined;
-let shellGeneration = 0;
 let shellBuild: string | undefined;
-terminal.onData((data) => {
-  if (pty) void pty.write(data);
-  else if (data === "\r" && runtime && selectedBuild) void startShell(selectedBuild);
-});
-terminal.onResize(({ cols, rows }) => pty?.resize(cols, rows));
 
 function typeInTerminal(text: string): void {
-  terminal.focus();
-  if (pty) void pty.write(text);
+  shellTerminal.type(text);
 }
 
 async function startShell(build: string): Promise<void> {
   if (!runtime) return;
-  const generation = ++shellGeneration;
-  const previous = pty;
-  pty = undefined;
-  previous?.kill("HUP");
+  const current = runtime;
   shellBuild = build;
   $("#terminal-build").textContent = build;
-  terminal.reset();
-  terminal.writeln(`\x1b[2mStarting a shell in ${build}. Your files are in /data.\x1b[0m`);
-  try {
-    const shell = await runtime.shell(build, terminal.cols, terminal.rows);
-    if (generation !== shellGeneration) {
-      shell.kill("HUP");
-      return;
-    }
-    pty = shell;
-    const decoder = new TextDecoder();
-    await shell.output.pipeTo(new WritableStream({
-      write: (bytes) => {
-        terminal.write(decoder.decode(bytes, { stream: true }));
-        // Pick up files the shell writes into mounted folders.
-        refreshSoon(800);
-      },
-    }));
-  } catch (error) {
-    if (generation === shellGeneration) terminal.writeln(`\r\n\x1b[31m${errorText(error)}\x1b[0m`);
-  }
-  if (generation === shellGeneration) {
-    pty = undefined;
-    terminal.writeln("\r\n\x1b[2m[shell exited · press Enter for a new one]\x1b[0m");
-  }
+  await shellTerminal.start(build, (cols, rows) => current.shell(build, cols, rows));
 }
 $("#restart").addEventListener("click", () => selectedBuild && void startShell(selectedBuild));
 $("#show-display").addEventListener("click", () => void startDisplay());

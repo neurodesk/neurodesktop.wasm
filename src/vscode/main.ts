@@ -1,10 +1,10 @@
 import { ExtensionHostKind, registerExtension } from "@codingame/monaco-vscode-api/extensions";
 import initSqlJs from "sql.js";
 import sqliteWasm from "sql.js/dist/sql-wasm.wasm?url";
-import kernelWasm from "unkernel/unkernel.wasm?url";
-import { createKernel, MemoryFs } from "unkernel/web";
+import { MemoryFs } from "unkernel/web";
 import * as vscode from "vscode";
 import { formatSize, Workspace } from "../app/files.ts";
+import { bootContainerKernel } from "../container/boot.ts";
 import { FolderFs } from "../container/folder.ts";
 import { ContainerRuntime } from "../container/runtime.ts";
 import { countingFetch, type TrafficStats } from "../container/traffic.ts";
@@ -13,6 +13,7 @@ import { WorkspaceProvider } from "./files.ts";
 import { manifest } from "./manifest.ts";
 import { registerNiivueEditor } from "./niivue.ts";
 import { registerNotebooks } from "./notebook.ts";
+import { registerPorts } from "./ports.ts";
 import { ContainerTerminals } from "./terminal.ts";
 import { startWorkbench } from "./workbench.ts";
 
@@ -37,8 +38,7 @@ const runtime = (async () => {
     sqlite,
     fetch: countingFetch((stats) => reportTraffic(stats)),
     workspace: workspace.memory,
-    boot: (mounts) => createKernel({ kernel: kernelWasm, worker: true, memoryMiB: 1024, mounts,
-      log: (message) => { log.push(message); } }),
+    boot: (mounts) => bootContainerKernel({ mounts, log: (message) => { log.push(message); } }),
   });
 })();
 
@@ -141,8 +141,6 @@ async function mountHandle(handle: FileSystemDirectoryHandle): Promise<string> {
   files.changed(name);
   return name;
 }
-// Lets automated tests mount an origin-private folder without a picker.
-(window as unknown as Record<string, unknown>).neurodeskMount = mountHandle;
 
 vscode.commands.registerCommand("neurodesk.mountFolder", async () => {
   if (!picker) {
@@ -170,3 +168,4 @@ vscode.commands.registerCommand("neurodesk.addExample", async () => {
 registerContainers(runtime, catalogue, defaultBuild);
 registerNiivueEditor();
 registerNotebooks(runtime, catalogue);
+registerPorts(runtime);

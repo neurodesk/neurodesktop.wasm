@@ -15,6 +15,13 @@ function textStream(): TransformStream<Uint8Array, string> {
 
 export type KernelState = "starting" | "idle" | "busy" | "dead";
 
+export interface KernelOptions {
+  /** The interpreter to try first, such as a conda environment's python. */
+  python?: string;
+  /** Python run in the kernel before it is ready, to add site-specific modules or magics. */
+  prelude?: string;
+}
+
 interface Pending {
   id: number;
   code: string;
@@ -30,6 +37,8 @@ export class PythonKernel {
   readonly build: string;
   state: KernelState = "starting";
   python = "";
+  /** Whether cells run through IPython (the container has it). */
+  ipython = false;
   private process: Subprocess | undefined;
   private queue: Pending[] = [];
   private running: Pending | undefined;
@@ -40,11 +49,11 @@ export class PythonKernel {
     this.build = build;
   }
 
-  static async start(runtime: ContainerRuntime, build: string): Promise<PythonKernel> {
+  static async start(runtime: ContainerRuntime, build: string, options: KernelOptions = {}): Promise<PythonKernel> {
     const kernel = new PythonKernel(build);
     const process = await runtime.process(build, ["/bin/sh", "-c",
-      'cd /data; for p in python3 python; do if command -v "$p" >/dev/null; then exec "$p" -u -c "$1"; fi; done; ' +
-      'echo "This container has no Python." >&2; exit 127', "sh", script]);
+      'cd /data; for p in "$2" python3 python; do if [ -n "$p" ] && command -v "$p" >/dev/null; then exec "$p" -u -c "$1" "$3"; fi; done; ' +
+      'echo "This container has no Python." >&2; exit 127', "sh", script, options.python ?? "", options.prelude ?? ""]);
     kernel.process = process;
     let stderr = "";
     void process.stderr.pipeThrough(textStream()).pipeTo(new WritableStream({
@@ -60,7 +69,7 @@ export class PythonKernel {
             const line = buffer.slice(0, newline);
             buffer = buffer.slice(newline + 1);
             if (!line.trim()) continue;
-            let message: KernelMessage & { id: number | null; python?: string };
+            let message: KernelMessage & { id: number | null; python?: string; ipython?: boolean };
             try {
               message = JSON.parse(line);
             } catch {
@@ -68,6 +77,7 @@ export class PythonKernel {
             }
             if ((message as { type: string }).type === "ready") {
               kernel.python = message.python ?? "";
+              kernel.ipython = message.ipython ?? false;
               kernel.setState("idle");
               resolve();
             } else {
