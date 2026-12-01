@@ -15,11 +15,13 @@ import { notebookView } from "./notebook.ts";
 import { ShellTerminal } from "./terminal.ts";
 import { ask, toast } from "./ui.ts";
 import { editable, editor, viewFor, type View } from "./viewers.ts";
+import { addViewSwitcher } from "../views.ts";
 import "./style.css";
 
 const EXAMPLE = "https://niivue.github.io/niivue-demo-images/mni152.nii.gz";
 
 const $ = <T extends HTMLElement>(selector: string) => document.querySelector<T>(selector)!;
+addViewSwitcher($("header"), "containers", $(".header-status"));
 const runtimeStatus = $("#runtime");
 const log = $("#log");
 
