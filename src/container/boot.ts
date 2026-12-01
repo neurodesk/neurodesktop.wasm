@@ -11,6 +11,13 @@ export interface BootOptions {
   log: (message: string) => void;
   /** The page's service worker, which must also add cross-origin isolation headers. */
   serviceWorker?: string;
+  /**
+   * The initial size of a display for graphical apps, with a virtio-gpu on
+   * the page's WebGL2 (and Vulkan on WebGPU) where the browser has them.
+   * The devices cost nothing until a guest program opens them; the GPU
+   * renderer downloads on the first GL or Vulkan use.
+   */
+  display?: { width: number; height: number };
 }
 
 /**
@@ -31,5 +38,11 @@ export async function bootContainerKernel(options: BootOptions): Promise<KernelH
     memoryFallbackMiB: [...MEMORY_FALLBACK_MIB],
     mounts: options.mounts,
     log: options.log,
+    ...(options.display && {
+      display: options.display,
+      gpu: true,
+      gl: typeof WebGL2RenderingContext !== "undefined" ? { forwarder: false } : false,
+      vk: "gpu" in navigator,
+    }),
   });
 }
