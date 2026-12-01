@@ -5,8 +5,19 @@ export interface PageConfig {
   /** The interpreter to use in that container, when python3 on its PATH is not the right one. */
   python?: string;
   data?: DataManifest;
-  /** Cells that do not run here: sha256 of the trimmed source, and why. */
-  static?: { sha256: string; reason: string }[];
+  /** Cells that do not run here: sha256 of the trimmed source, why, and their saved outputs. */
+  static?: { sha256: string; reason: string; outputs?: SavedOutput[] }[];
+}
+
+/** A notebook output as nbformat stores it. */
+export interface SavedOutput {
+  output_type: "stream" | "display_data" | "execute_result" | "error";
+  name?: "stdout" | "stderr";
+  text?: string | string[];
+  data?: Record<string, string | string[] | object>;
+  ename?: string;
+  evalue?: string;
+  traceback?: string[];
 }
 
 export interface DataManifest {

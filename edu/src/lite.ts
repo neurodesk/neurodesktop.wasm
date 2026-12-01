@@ -4,6 +4,7 @@ import { BaseKernel, IKernelSpecs, type IKernel } from "@jupyterlite/kernel";
 import { JupyterLiteServer, type JupyterLiteServerPlugin } from "@jupyterlite/server";
 import type { KernelMessage as CellMessage } from "../../src/container/kernel.ts";
 import { NIIVUE_MIME, niivueOutput, type ViewerSpec } from "./niivue.ts";
+import type { SavedOutput } from "./config.ts";
 import { getKernel, restartKernel, settings, workspace } from "./session.ts";
 
 type Bundle = Record<string, string>;
@@ -70,6 +71,7 @@ class NeurodeskKernel extends BaseKernel {
     const fixed = page.static?.find((cell) => cell.sha256 === hash);
     if (fixed) {
       this.stream({ name: "stderr", text: `This cell does not run in the browser: ${fixed.reason}\n` });
+      this.replay(fixed.outputs ?? [], count);
       return { status: "ok", execution_count: count, user_expressions: {} };
     }
     let python;
@@ -95,6 +97,19 @@ class NeurodeskKernel extends BaseKernel {
       return { status: "error", execution_count: count, ename: "Aborted", evalue: "The kernel stopped", traceback: [] };
     }
     return { status: "error", execution_count: count, ename: failure?.ename ?? "Error", evalue: failure?.evalue ?? "", traceback: failure?.traceback ?? [] };
+  }
+
+  /** Shows a cell's saved outputs again. */
+  private replay(outputs: SavedOutput[], count: number): void {
+    const text = (value: string | string[] | undefined) => (Array.isArray(value) ? value.join("") : value ?? "");
+    const bundle = (data: SavedOutput["data"]) => Object.fromEntries(Object.entries(data ?? {})
+      .map(([mime, value]) => [mime, typeof value === "string" || Array.isArray(value) ? text(value) : value])) as Bundle;
+    for (const output of outputs) {
+      if (output.output_type === "stream") this.stream({ name: output.name ?? "stdout", text: text(output.text) });
+      else if (output.output_type === "display_data") this.displayData({ data: bundle(output.data), metadata: {} });
+      else if (output.output_type === "execute_result") this.publishExecuteResult({ data: bundle(output.data), metadata: {}, execution_count: count });
+      else if (output.output_type === "error") this.stream({ name: "stderr", text: `${output.traceback?.join("\n") || `${output.ename}: ${output.evalue}`}\n` });
+    }
   }
 
   async completeRequest(content: KernelMessage.ICompleteRequestMsg["content"]): Promise<KernelMessage.ICompleteReplyMsg["content"]> {
