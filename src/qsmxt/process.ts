@@ -7,7 +7,7 @@
  * the page's `Vfs` and wasm memory.
  */
 import { CTL, CTL_BYTES, ERRNO, FILETYPE, STDIN_BYTES, STDIN_CAPACITY, type FromWorker, type ThreadInit } from "./abi.ts";
-import { newDir, newFile, reserve, resolvePath, VfsError, type DirNode, type VNode, type Vfs } from "./vfs.ts";
+import { newDir, newFile, reserve, resolvePath, VfsError, type VNode, type Vfs } from "./vfs.ts";
 
 export interface HostCalls {
   /** GET `url` into the file at `path`; the HTTP status, or why it failed. */
@@ -217,12 +217,6 @@ export class WasiProcess {
     v.setBigUint64(out + 40, time, true);
     v.setBigUint64(out + 48, time, true);
     v.setBigUint64(out + 56, time, true);
-  }
-
-  private file(fd: number): OpenFile {
-    const file = this.fds.get(fd);
-    if (!file) throw Object.assign(new Error("bad fd"), { errno: ERRNO.BADF });
-    return file;
   }
 
   private readonly calls = {
@@ -495,4 +489,3 @@ export class WasiProcess {
   };
 }
 
-export type { DirNode };

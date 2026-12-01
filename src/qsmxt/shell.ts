@@ -72,6 +72,8 @@ export class Shell {
   private running: Running | undefined;
   private runningArgs: string[] = [];
   private lastInterrupt = 0;
+  /** A built-in command that takes a while (fetching the example data). */
+  private working = false;
 
   constructor(private readonly term: Terminal, private readonly vfs: Vfs, private readonly host: ShellHost) {
     term.onData((data) => this.input(data));
@@ -81,7 +83,7 @@ export class Shell {
   }
 
   get busy(): boolean {
-    return this.running !== undefined;
+    return this.running !== undefined || this.working;
   }
 
   private isTui(): boolean {
@@ -115,7 +117,7 @@ export class Shell {
 
   /** Runs `line` as if it were typed, when nothing is running. */
   execute(line: string): void {
-    if (this.running) return;
+    if (this.busy) return;
     this.line = line;
     this.cursor = line.length;
     this.redraw();
@@ -128,6 +130,7 @@ export class Shell {
   }
 
   private input(data: string): void {
+    if (this.working) return;
     if (this.running) {
       // Ctrl+C stops a command-line program; the TUI reads it as a key, and a second Ctrl+C
       // within a second stops it too.
@@ -333,7 +336,12 @@ export class Shell {
         case "example":
           if (rest.length) return this.launch(args);
           this.print(`${DIM}Fetching the example dataset into /data/qsm-example…${RESET}`);
-          await this.host.example();
+          this.working = true;
+          try {
+            await this.host.example();
+          } finally {
+            this.working = false;
+          }
           this.print("Done: /data/qsm-example is a BIDS dataset (one subject, 5 echoes).");
           this.print(`Try:  ${BOLD}qsmxt run /data/qsm-example /data/qsm-example-out${RESET}   or   ${BOLD}qsmxt tui${RESET}`);
           break;
@@ -398,13 +406,13 @@ Not in the browser: qsmxt slurm and qsmxt update.`);
     this.runningArgs = args;
     this.host.busy(true, args);
     void running.exited.then((code) => {
-      this.running = undefined;
-      this.runningArgs = [];
       // Leave whatever screen and modes the program set.
       const screen = this.term.buffer.active.type === "alternate" ? "\x1b[?1049l" : "";
       this.term.write(`${screen}\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?25h\x1b[0m`, () => {
         if (this.term.buffer.active.cursorX > 0) this.term.write("\r\n");
         if (code !== 0) this.print(`${DIM}[exit ${code}]${RESET}`);
+        this.running = undefined;
+        this.runningArgs = [];
         this.host.busy(false, args);
         this.showPrompt();
       });
