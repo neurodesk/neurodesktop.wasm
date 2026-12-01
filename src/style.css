@@ -52,17 +52,6 @@ body {
   border-bottom: 1px solid var(--slate);
 }
 
-.brand {
-  display: inline-flex;
-  align-items: center;
-  gap: .5rem;
-  min-width: 0;
-  color: var(--text);
-  text-decoration: none;
-  border-radius: 4px;
-}
-.brand img { display: block; width: clamp(4.4rem, 18vw, 9.6rem); max-width: 100%; height: auto; }
-
 .controls { display: flex; align-items: center; gap: .5rem; min-width: 0; }
 
 button, summary {
@@ -147,7 +136,6 @@ summary::-webkit-details-marker { display: none; }
    and panel anchor to the top bar's right edge and can never leave the
    viewport, however far left the summary sits. */
 .topbar { --edge: max(.75rem, env(safe-area-inset-right)); }
-.brand { flex: none; }
 .controls { flex: 0 1 auto; }
 
 #transfers {
@@ -463,7 +451,7 @@ button.link:hover { background: transparent; color: var(--text); }
   padding: .75rem;
   border-right: 1px solid var(--slate);
 }
-#apps-search {
+#apps-search, #apps-filter {
   width: 100%;
   padding: .5rem .65rem;
   font: inherit;
@@ -574,7 +562,10 @@ button.link:hover { background: transparent; color: var(--text); }
 .apps-download-actions { display: flex; flex-wrap: wrap; gap: .5rem; }
 
 @media (max-width: 44rem) {
-  #apps { width: 100vw; height: 100dvh; border: 0; border-radius: 0; }
+  #apps {
+    width: 100%; height: 100dvh; border: 0; border-radius: 0;
+    padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);
+  }
   .apps-layout { grid-template-columns: minmax(0, 1fr); }
   .apps-browse { border-right: 0; }
   #apps[data-view="list"] #apps-detail,
@@ -716,16 +707,15 @@ body[data-compact-keyboard] .topbar { display: none; }
 #keyboard-tools button { flex: 1 1 44px; max-width: 3.5rem; min-width: 0; min-height: 44px; padding-inline: clamp(.3rem, 1.5vw, .9rem); justify-content: center; }
 #guest-input { position: fixed; top: env(safe-area-inset-top); left: env(safe-area-inset-left); font-size: 16px; }
 #guest-ctrl[aria-pressed="true"], #guest-keyboard[aria-expanded="true"] { border-color: var(--accent); background: var(--slate); }
-@media (any-pointer: coarse) {
+@media (pointer: coarse) {
   .touch-control { display: inline-flex; }
   .touch-control:disabled { opacity: .45; }
   .topbar button, .topbar summary { min-height: 44px; }
   #desktop { inset: 0 env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left); }
   body:has(#keyboard-tools:not([hidden])) #desktop { bottom: 0; }
 }
-@media (any-pointer: coarse) and (max-width: 44rem) {
+@media (pointer: coarse) and (max-width: 44rem) {
   .topbar { gap: .25rem; padding-inline: max(.25rem, env(safe-area-inset-left)) max(.25rem, env(safe-area-inset-right)); }
-  .brand { flex: 0 1 6rem; }
   .controls { flex: 0 0 auto; gap: .1rem; }
   .controls > button, .controls > details > summary { min-width: 44px; padding-inline: .3rem; justify-content: center; }
   .controls .summary-label, #share span { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
@@ -734,3 +724,44 @@ body[data-compact-keyboard] .topbar { display: none; }
   #transfer-current { display: none; }
   #transfers[open] #transfer-current { display: block; position: absolute; top: 100%; right: var(--edge); max-width: 80vw; z-index: 3; background: var(--ink); }
 }
+
+@media (max-width: 30rem) {
+  body { grid-template-columns: minmax(0, 1fr); }
+  #diagnostics #share { align-self: flex-start; min-height: 44px; }
+  #diagnostics #share span { position: static; width: auto; height: auto; clip-path: none; }
+}
+
+@media (max-width: 22rem) {
+  #transfers > summary { flex-direction: column; gap: 2px; padding-inline: 3px; font-size: .65rem; }
+}
+
+@media (pointer: coarse) {
+  #apps-search, #apps-filter, #apps-build, #apps-mirror, #cache-filter { font-size: max(16px, 1rem); }
+}
+
+/* The phone launcher has one native scroll surface, independent of X11 input. */
+#touch-menu {
+  position: fixed; inset: auto env(safe-area-inset-right) max(var(--menu-covered, 0px), env(safe-area-inset-bottom)) env(safe-area-inset-left); margin: 0 auto;
+  width: min(28rem, calc(100% - env(safe-area-inset-left) - env(safe-area-inset-right)));
+  max-width: none; max-height: min(36rem, calc(var(--menu-height, 100dvh) - env(safe-area-inset-top) - env(safe-area-inset-bottom) - .5rem));
+  padding: 0; overflow: hidden; border: 1px solid var(--line); border-radius: .75rem .75rem 0 0;
+  background: var(--ink); color: var(--text);
+}
+#touch-menu[open] { display: flex; flex-direction: column; }
+#touch-menu::backdrop { background: rgb(0 0 0 / .45); }
+#touch-menu header { flex: none; display: flex; align-items: center; gap: .5rem; padding: .25rem .5rem; border-bottom: 1px solid var(--line); }
+#touch-menu h2 { flex: 1; margin: 0; padding-inline: .35rem; font-size: 1rem; overflow-wrap: anywhere; }
+#touch-menu button { min-height: 44px; }
+#touch-menu-back { min-width: 44px; justify-content: center; font-size: 1.2rem; }
+#touch-menu-list { overflow-y: auto; overscroll-behavior: contain; touch-action: pan-y pinch-zoom; padding: .25rem .5rem; }
+#touch-menu-list:empty { display: none; }
+#touch-menu-list button { display: flex; align-items: center; gap: .75rem; width: 100%; padding: .5rem; border: 0; text-align: left; overflow-wrap: anywhere; }
+#touch-menu-list img { width: 1.5rem; height: 1.5rem; flex: none; object-fit: contain; }
+#touch-menu-list button[data-folder]::after { content: "›"; margin-left: auto; padding-left: .5rem; color: var(--muted); font-size: 1.25rem; }
+#touch-menu-status { margin: .75rem 1rem; font-size: .9rem; }
+.touch-menu-filters { display: flex; flex: none; gap: .4rem; padding: .25rem .5rem; }
+.touch-menu-filters input, .touch-menu-filters select {
+  min-width: 0; min-height: 44px; padding: .3rem .5rem; font: inherit; font-size: 16px;
+  color: var(--text); background: var(--ink); border: 1px solid var(--line); border-radius: .35rem;
+}
+.touch-menu-filters input { flex: 1; }

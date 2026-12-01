@@ -9,35 +9,84 @@ export type ViewId = (typeof VIEWS)[number]["id"];
 
 /** The URL of `view`'s page, next to the current one. */
 export function viewUrl(view: (typeof VIEWS)[number]): string {
-  return new URL(view.page, location.href.replace(/[^/]*$/, "")).href;
+  return new URL(view.page, location.href).href;
 }
 
 const STYLE = `
-.view-switcher { display: inline-flex; gap: 2px; padding: 2px; border-radius: 8px; background: rgb(127 127 127 / 0.14); font: 500 12px/1 system-ui, -apple-system, "Segoe UI", sans-serif; }
-.view-switcher a { padding: 5px 10px; border-radius: 6px; color: inherit; text-decoration: none; opacity: 0.75; white-space: nowrap; }
-.view-switcher a:hover { opacity: 1; background: rgb(127 127 127 / 0.16); }
-.view-switcher a[aria-current="page"] { opacity: 1; background: rgb(127 127 127 / 0.3); }
+.view-switcher { position: relative; min-width: 44px; flex: 0 1 auto; }
+.view-switcher summary {
+  display: flex; align-items: center; justify-content: flex-start; gap: 5px;
+  min-width: 44px; min-height: 44px; padding: 0 3px; border: 0; border-radius: 4px;
+  background: transparent; cursor: pointer; list-style: none;
+}
+.view-switcher summary::-webkit-details-marker { display: none; }
+.view-switcher summary::after { content: ""; width: 5px; height: 5px; flex: none; border: solid currentColor; border-width: 0 1.5px 1.5px 0; transform: translateY(-1px) rotate(45deg); }
+.view-switcher img { display: block; width: clamp(58px, 18vw, 154px); height: auto; }
+.view-switcher .view-links {
+  position: absolute; z-index: 15; inset: calc(100% + 2px) auto auto 0;
+  display: grid; padding: 4px; width: 12rem; border: 1px solid #50535a; border-radius: 6px;
+  background: #181b20; color: #f4f4f4; box-shadow: 0 6px 20px rgb(0 0 0 / .4);
+}
+.view-links a { display: flex; align-items: center; justify-content: space-between; min-height: 44px; padding: 0 12px; border-radius: 3px; color: inherit; text-decoration: none; font: 500 14px system-ui, sans-serif; }
+.view-links a:is(:hover,:focus-visible) { background: #31353d; }
+.view-links a[aria-current="page"]::after { content: "✓"; color: #94bc61; }
+.view-links a:last-child { border-top: 1px solid #42444a; }
 `;
 
-/** Adds the switcher between interfaces to `parent`, marking `current`. Each view starts its own session. */
-export function addViewSwitcher(parent: HTMLElement, current: ViewId, before: Node | null = null): HTMLElement {
+/** Adds the shared logo and interface navigation to the top bar. */
+export function addViewSwitcher(parent: HTMLElement, current: ViewId, before: Node | null = null): void {
   if (!document.getElementById("view-switcher-style")) {
     const style = document.createElement("style");
     style.id = "view-switcher-style";
     style.textContent = STYLE;
     document.head.append(style);
   }
+  const details = document.createElement("details");
+  details.className = "view-switcher";
+  details.name = "toolbar-panel";
+  const summary = document.createElement("summary");
+  summary.setAttribute("aria-label", "Neurodesk interfaces");
+  summary.title = "Choose a Neurodesk interface";
+  const logo = document.createElement("img");
+  logo.src = new URL("brand/neurodesk-wordmark.svg", location.href).href;
+  logo.alt = "Neurodesk";
+  logo.width = 154;
+  logo.height = 23;
+  summary.append(logo);
   const nav = document.createElement("nav");
-  nav.className = "view-switcher";
+  nav.className = "view-links";
   nav.setAttribute("aria-label", "Neurodesk interfaces");
   for (const view of VIEWS) {
     const link = document.createElement("a");
     link.href = viewUrl(view);
     link.textContent = view.label;
     link.title = `${view.title}. Opens a new session; files in /data stay with this one.`;
-    if (view.id === current) link.setAttribute("aria-current", "page");
+    if (view.id === current) {
+      link.setAttribute("aria-current", "page");
+      link.addEventListener("click", event => {
+        if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+        event.preventDefault();
+        details.open = false;
+        summary.focus();
+      });
+    }
     nav.append(link);
   }
-  parent.insertBefore(nav, before);
-  return nav;
+  const home = document.createElement("a");
+  home.href = "https://neurodesk.org/";
+  home.textContent = "Neurodesk.org ↗";
+  home.target = "_blank";
+  home.rel = "noopener";
+  nav.append(home);
+  details.append(summary, nav);
+  document.addEventListener("pointerdown", event => {
+    if (details.open && !details.contains(event.target as Node)) details.open = false;
+  });
+  details.addEventListener("focusout", event => {
+    if (event.relatedTarget && !details.contains(event.relatedTarget as Node)) details.open = false;
+  });
+  details.addEventListener("keydown", event => {
+    if (event.key === "Escape") { details.open = false; summary.focus(); }
+  });
+  parent.insertBefore(details, before);
 }

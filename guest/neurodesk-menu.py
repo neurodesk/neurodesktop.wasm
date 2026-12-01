@@ -173,9 +173,28 @@ def install(stage):
                 include = ET.SubElement(node, "Include")
             ET.SubElement(include, "Filename").text = filename
 
+    # The menu has already resolved this exact module from the signed catalog.
+    # Load it once in the interactive shell. Explicit invocations and missing
+    # modules retain Neurocommand's normal resolution and installation behavior.
+    (stage / "module-shell.bash").write_text(r'''if [[ -f $HOME/.bashrc ]]; then source "$HOME/.bashrc"; fi
+_neurodesk_upstream=/cvmfs/neurodesk.ardc.edu.au/neurocommand/neurodesk
+source "$_neurodesk_upstream/configparser.sh" "$_neurodesk_upstream/config.ini" >/dev/null
+export neurodesk_singularity_opts
+if ! MODULES_PAGER=cat LMOD_PAGER=cat PAGER=cat module load "$NEURODESK_MENU_MODULE"; then
+    exec bash "$_neurodesk_upstream/fetch_and_run.sh" "${NEURODESK_MENU_MODULE%/*}" "${NEURODESK_MENU_MODULE#*/}"
+fi
+MODULES_PAGER=cat LMOD_PAGER=cat PAGER=cat module help "$NEURODESK_MENU_MODULE" >&2
+PS1="[$NEURODESK_MENU_MODULE] ${PS1:-\w\$ }"
+unset NEURODESK_MENU_MODULE _neurodesk_upstream
+''')
+
     def published_shell(name, version):
-        return shlex.join(["exec", "env", f"NEURODESK_CVMFS_ROOT={DATA}/repository",
-                           "bash", str(COMMAND / "fetch_and_run.sh"), name, version]) + ' "$@"'
+        fallback = shlex.join(["exec", "bash", str(COMMAND / "fetch_and_run.sh"), name, version]) + ' "$@"'
+        fast = shlex.join(["exec", "env", f"NEURODESK_MENU_MODULE={name}/{version}",
+                           "bash", "--noprofile", "--rcfile", str(DATA / "module-shell.bash"), "-i"])
+        return (f"export NEURODESK_CVMFS_ROOT={shlex.quote(str(DATA / 'repository'))}\n"
+                f'if [[ $# == 0 && ${{NEURODESK_SHELL_MODE:-host}} == host && ${{CVMFS_DISABLE:-false}} == false ]]; then\n'
+                f"    {fast}\nfi\n{fallback}")
 
     launcher = "/usr/local/libexec/neurodesk-container"
     listed = set()
