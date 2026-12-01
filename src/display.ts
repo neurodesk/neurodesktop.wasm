@@ -1,9 +1,17 @@
 import { domButtonToLinux, domCodeToLinux, type WorkerKernel } from "unkernel/web";
 
 export function desktopSize(element: HTMLElement) {
-  const scale = Math.min(1, 1440 / element.clientWidth, 900 / element.clientHeight);
-  return { width: Math.max(640, Math.round(element.clientWidth * scale)),
-    height: Math.max(480, Math.round(element.clientHeight * scale)) };
+  const width = Math.max(1, element.clientWidth), height = Math.max(1, element.clientHeight);
+  const cap = Math.min(1440 / width, 900 / height);
+  if (matchMedia("(pointer: coarse)").matches) {
+    // Xorg needs at least 320x200. Scale both axes together when the keyboard
+    // leaves a shorter viewport so the canvas can still use its full width.
+    const density = document.body.hasAttribute("data-compact-keyboard") ? 1.25 : 1;
+    const scale = Math.min(cap, Math.max(density, 320 / width, 200 / height));
+    return { width: Math.max(320, Math.round(width * scale)), height: Math.max(200, Math.round(height * scale)) };
+  }
+  const scale = Math.min(1, cap);
+  return { width: Math.max(640, Math.round(width * scale)), height: Math.max(480, Math.round(height * scale)) };
 }
 
 export interface DesktopOptions {
@@ -61,46 +69,116 @@ export function attachDesktop(vm: WorkerKernel, canvas: HTMLCanvasElement, signa
     }, 200);
   });
   resize.observe(host);
-  function position(event: PointerEvent) {
+  type Point = { clientX: number; clientY: number };
+  function position(point: Point) {
     const bounds = canvas.getBoundingClientRect();
-    input.moveTo((event.clientX - bounds.left) / bounds.width, (event.clientY - bounds.top) / bounds.height);
+    input.moveTo((point.clientX - bounds.left) / bounds.width, (point.clientY - bounds.top) / bounds.height);
   }
   const keys = new Set<number>();
   const buttons = new Set<number>();
-  const release = () => {
-    for (const key of keys) input.key(key, false);
-    for (const button of buttons) input.tabletButton(button, false);
-    keys.clear();
-    buttons.clear();
-  };
+  function button(code: number | undefined, pressed: boolean) {
+    if (code === undefined || buttons.has(code) === pressed) return;
+    if (pressed) buttons.add(code); else buttons.delete(code);
+    input.tabletButton(code, pressed);
+  }
+  const leftButton = domButtonToLinux(0);
+  const fingers = new Map<number, Point>();
+  let touchStart: Point | undefined;
+  let scrollY = 0;
+  let scrolling = false;
   let motion = 0;
-  let latestPointer: PointerEvent | undefined;
+  let latestPointer: Point | undefined;
   function flushPointer() {
     cancelAnimationFrame(motion);
     motion = 0;
     if (latestPointer) position(latestPointer);
     latestPointer = undefined;
   }
+  const release = () => {
+    flushPointer();
+    for (const key of keys) input.key(key, false);
+    for (const code of buttons) button(code, false);
+    keys.clear();
+    fingers.clear();
+    touchStart = undefined;
+    scrolling = false;
+  };
+  function midpoint() {
+    const [a, b] = fingers.values();
+    return { clientX: (a.clientX + b.clientX) / 2, clientY: (a.clientY + b.clientY) / 2 };
+  }
+  canvas.addEventListener("pointerdown", event => {
+    event.preventDefault();
+    if (document.activeElement?.id !== "guest-input") canvas.focus();
+    canvas.setPointerCapture(event.pointerId);
+    flushPointer();
+    if (event.pointerType !== "touch") {
+      position(event);
+      button(domButtonToLinux(event.button), true);
+      return;
+    }
+    fingers.set(event.pointerId, event);
+    if (fingers.size === 1) {
+      // Wait for a drag or a completed tap before clicking. A second finger
+      // can then start a scroll without activating the item underneath it.
+      touchStart = event;
+    } else if (fingers.size === 2) {
+      button(leftButton, false);
+      scrolling = true;
+      const center = midpoint();
+      position(center);
+      scrollY = center.clientY;
+    }
+  }, { signal });
   canvas.addEventListener("pointermove", event => {
+    if (event.pointerType === "touch") {
+      if (!fingers.has(event.pointerId)) return;
+      fingers.set(event.pointerId, event);
+      if (scrolling) {
+        if (fingers.size === 2) {
+          const y = midpoint().clientY;
+          const steps = Math.trunc((y - scrollY) / 18);
+          if (steps) { input.tabletWheel(steps); scrollY += steps * 18; }
+        }
+        return;
+      }
+      if (touchStart) {
+        if (Math.hypot(event.clientX - touchStart.clientX, event.clientY - touchStart.clientY) < 6) return;
+        position(touchStart);
+        button(leftButton, true);
+        touchStart = undefined;
+      }
+    }
     latestPointer = event;
     if (!motion) motion = requestAnimationFrame(flushPointer);
   }, { signal });
-  canvas.addEventListener("pointerdown", event => {
-    event.preventDefault();
-    flushPointer();
-    canvas.focus();
-    canvas.setPointerCapture(event.pointerId);
-    position(event);
-    const button = domButtonToLinux(event.button);
-    if (button !== undefined) { buttons.add(button); input.tabletButton(button, true); }
-  }, { signal });
+  function endTouch(event: PointerEvent, cancelled: boolean) {
+    if (!fingers.delete(event.pointerId)) return;
+    if (!scrolling) {
+      flushPointer();
+      if (!cancelled) {
+        position(event);
+        if (touchStart) button(leftButton, true);
+      }
+      button(leftButton, false);
+    } else if (fingers.size === 2) {
+      scrollY = midpoint().clientY;
+    }
+    touchStart = undefined;
+    if (!fingers.size) scrolling = false;
+  }
   canvas.addEventListener("pointerup", event => {
+    if (event.pointerType === "touch") { endTouch(event, false); return; }
     flushPointer();
     position(event);
-    const button = domButtonToLinux(event.button);
-    if (button !== undefined) { buttons.delete(button); input.tabletButton(button, false); }
+    button(domButtonToLinux(event.button), false);
   }, { signal });
-  canvas.addEventListener("pointercancel", release, { signal });
+  canvas.addEventListener("pointercancel", event => {
+    if (event.pointerType === "touch") endTouch(event, true); else release();
+  }, { signal });
+  canvas.addEventListener("lostpointercapture", event => {
+    if (event.pointerType === "touch") endTouch(event, true);
+  }, { signal });
   canvas.addEventListener("wheel", event => {
     event.preventDefault();
     if (event.deltaY) input.tabletWheel(-Math.sign(event.deltaY));

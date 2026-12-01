@@ -1,8 +1,11 @@
 import { readFile } from "node:fs/promises";
+import { readFileSync } from "node:fs";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { gzipSync } from "node:zlib";
 import { defineConfig } from "vite";
 
-export default defineConfig({
+export default defineConfig(({ command }) => ({
   base: "./",
   build: {
     target: "esnext",
@@ -48,6 +51,16 @@ export default defineConfig({
         }
       });
     },
+  }, {
+    name: "compressed-desktop-kernel",
+    resolveId(id) { if (id === "virtual:desktop-kernel") return "\0desktop-kernel"; },
+    load(id) {
+      if (id !== "\0desktop-kernel") return;
+      if (command === "serve") return 'export { default } from "unkernel/unkernel.wasm?url"';
+      const bytes = readFileSync(fileURLToPath(import.meta.resolve("unkernel/unkernel.wasm")));
+      const asset = this.emitFile({ type: "asset", name: "unkernel.wasm.gz", source: gzipSync(bytes, { level: 9 }) });
+      return `export default import.meta.ROLLUP_FILE_URL_${asset}`;
+    },
   }],
   optimizeDeps: {
     // Pre-bundle the workbench's entry points, or the dev server serves thousands of modules.
@@ -58,4 +71,4 @@ export default defineConfig({
       "vscode/localExtensionHost",
     ],
   },
-});
+}));

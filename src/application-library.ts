@@ -1,0 +1,588 @@
+import type { ApplicationBuild, ApplicationCatalog } from "./applications.ts";
+import { arm64Build } from "./cvmfs/filesystem.ts";
+import { hasIndexedArchive, loadArchiveIndex } from "./archives/source.ts";
+import { archiveHosts, type Mirror } from "./archives/mirrors.ts";
+import type { ContainerDownloads, DownloadStatus } from "./container-downloads.ts";
+import { formatBytes } from "./transfers.ts";
+
+const number = new Intl.NumberFormat();
+const DISMISSED_KEY = "neurodesktop:container-offers-dismissed";
+const COMPLETE_NOTICE_MS = 8000;
+
+interface Application {
+  name: string;
+  /** Native arm64 builds newest first, then x86_64 builds newest first. */
+  builds: ApplicationBuild[];
+  search: string;
+}
+
+type Architecture = "arm64" | "x86_64";
+
+/** Inventory architecture. Builds without one are classified by their name and are never treated as runnable unless they are arm64 builds. */
+export function architectureOf(build: ApplicationBuild): Architecture {
+  const declared = (build as { architecture?: string }).architecture;
+  if (declared === "arm64" || declared === "x86_64") return declared;
+  return arm64Build.test(build.id) ? "arm64" : "x86_64";
+}
+const runsHere = (build: ApplicationBuild) => architectureOf(build) === "arm64";
+
+export function formatBuildDate(date: string): string {
+  const match = /^(\d{4})(\d{2})(\d{2})$/.exec(date);
+  return match ? `${match[1]}-${match[2]}-${match[3]}` : date;
+}
+
+function buildLabel(build: ApplicationBuild) {
+  return `${build.name} ${build.version}`;
+}
+
+function architectureTag(text: string, arch: Architecture) {
+  const tag = element("span", { className: "arch" }, text);
+  tag.dataset.arch = arch;
+  return tag;
+}
+
+function element<K extends keyof HTMLElementTagNameMap>(tag: K, props: Partial<HTMLElementTagNameMap[K]> = {}, ...children: (Node | string)[]) {
+  const node = Object.assign(document.createElement(tag), props);
+  node.append(...children);
+  return node;
+}
+
+function readDismissed(): Set<string> {
+  try { return new Set(JSON.parse(localStorage.getItem(DISMISSED_KEY) ?? "[]") as string[]); }
+  catch { return new Set(); }
+}
+
+function describe(status: DownloadStatus): string {
+  if (status.state === "planning") return "Preparing the archive source…";
+  if (status.state === "downloading") return `Saving ${formatBytes(status.done)} of ${formatBytes(status.total)}`;
+  if (status.state === "cancelled") return "Transfer stopped.";
+  if (status.state === "error") return status.error;
+  if (status.mode === "local") return "Using the saved archive.";
+  if (status.mode === "stream") return "Streaming the compressed archive on demand.";
+  return status.error || (status.mode === "auto" ? "The next launch streams compressed archive ranges. CVMFS is the fallback." : "Using CVMFS on demand.");
+}
+
+/** Applications dialog, top-bar entry point and non-modal container notices. */
+export function setupApplicationLibrary(downloads: ContainerDownloads, openCache: () => void) {
+  const $ = <T extends HTMLElement>(id: string) => document.querySelector<T>("#" + id)!;
+  const opener = $<HTMLButtonElement>("apps-open");
+  const dialog = $<HTMLDialogElement>("apps");
+  const search = $<HTMLInputElement>("apps-search");
+  const filter = $<HTMLSelectElement>("apps-filter");
+  const list = $<HTMLUListElement>("apps-list");
+  const count = $("apps-count");
+  const placeholder = $("apps-placeholder");
+  const detail = $("apps-detail");
+  const buildSelect = $<HTMLSelectElement>("apps-build");
+  const shell = $<HTMLButtonElement>("apps-shell");
+  const launchers = $<HTMLUListElement>("apps-launchers");
+  const commandsStatus = $("apps-commands-status");
+  const commands = $<HTMLUListElement>("apps-commands");
+  const downloadStatus = $("apps-download-status");
+  const downloadSummary = $("apps-download-summary");
+  const progress = $<HTMLProgressElement>("apps-progress");
+  const downloadButton = $<HTMLButtonElement>("apps-download");
+  const cancelButton = $<HTMLButtonElement>("apps-cancel");
+  const notices = $("notices");
+  const nativePanel = $("apps-native");
+  const foreignPanel = $("apps-foreign");
+  const foreignNative = $<HTMLButtonElement>("apps-foreign-native");
+  const x86 = $<HTMLDialogElement>("apps-x86");
+  const x86Native = $<HTMLButtonElement>("apps-x86-native");
+  let x86Return: (() => void) | undefined;
+
+  let catalog: ApplicationCatalog | undefined;
+  let applications: Application[] = [];
+  let builds = new Map<string, ApplicationBuild>();
+  let selected: Application | undefined;
+  let unavailable = "";
+  const commandCache = new Map<string, Promise<string[]>>();
+  const launching = new Set<string>();
+  const offered = new Set<string>();
+  const dismissed = readDismissed();
+
+  const currentBuild = () => selected?.builds.find(build => build.id === buildSelect.value) ?? selected?.builds[0];
+  const display = (id: string) => { const build = builds.get(id); return build ? buildLabel(build) : id; };
+
+  // ---- Catalog list --------------------------------------------------------
+
+  function renderList() {
+    if (!catalog) {
+      list.replaceChildren();
+      count.textContent = unavailable || "Applications appear here shortly after the desktop starts.";
+      search.disabled = filter.disabled = true;
+      return;
+    }
+    search.disabled = filter.disabled = false;
+    const terms = search.value.toLowerCase().split(/\s+/).filter(Boolean);
+    const matches = applications.filter(app => {
+      if (!terms.every(term => app.search.includes(term))) return false;
+      if (filter.value === "saved") return app.builds.some(build => downloads.status(build.id).saved);
+      if (filter.value === "native") return runsHere(app.builds[0]);
+      if (filter.value === "foreign") return !runsHere(app.builds[0]);
+      return true;
+    });
+    const foreignOnly = applications.filter(app => !runsHere(app.builds[0])).length;
+    count.textContent = terms.length || filter.value
+      ? `${number.format(matches.length)} of ${number.format(applications.length)} applications`
+      : `${number.format(applications.length)} applications · ${number.format(builds.size)} builds`
+        + (foreignOnly ? ` · ${number.format(foreignOnly)} x86_64 only` : "");
+    if (!matches.length) count.textContent = applications.length ? "No applications match your search." : "No applications are published for this machine.";
+    list.replaceChildren(...matches.map(app => {
+      const latest = app.builds[0];
+      const native = runsHere(latest);
+      const mixed = native && !runsHere(app.builds.at(-1)!);
+      const tags = element("span", { className: "app-arches" },
+        native ? architectureTag("arm64", "arm64") : architectureTag("x86_64 only", "x86_64"));
+      if (mixed) tags.append(" ", architectureTag("+ x86_64", "x86_64"));
+      const button = element("button", { type: "button", className: "app-item" },
+        element("span", { className: "app-name" }, app.name),
+        element("small", {}, `${latest.version} · ${formatBuildDate(latest.date)}${app.builds.length > 1 ? ` · ${app.builds.length} builds` : ""}`),
+        tags);
+      button.dataset.app = app.name;
+      button.dataset.arch = native ? (mixed ? "mixed" : "arm64") : "x86_64";
+      if (app === selected) button.setAttribute("aria-current", "true");
+      button.addEventListener("click", () => {
+        select(app, native, filter.value === "saved" ? app.builds.find(build => downloads.status(build.id).saved)?.id : undefined);
+        if (!native) showUnavailable(latest, button);
+      });
+      return element("li", {}, button);
+    }));
+  }
+
+  function select(app: Application, focusDetail = false, buildId?: string) {
+    selected = app;
+    for (const item of list.querySelectorAll<HTMLElement>(".app-item")) {
+      if (item.dataset.app === app.name) item.setAttribute("aria-current", "true");
+      else item.removeAttribute("aria-current");
+    }
+    $("apps-name").textContent = app.name;
+    const option = (build: ApplicationBuild, latest: boolean) => {
+      const arch = architectureOf(build);
+      const item = new Option(`${build.version} · ${formatBuildDate(build.date)} · ${arch === "arm64" ? "arm64" : "x86_64, not in browser"}${latest ? " (latest)" : ""}`, build.id);
+      item.dataset.arch = arch;
+      return item;
+    };
+    const native = app.builds.filter(runsHere), foreign = app.builds.filter(build => !runsHere(build));
+    if (native.length && foreign.length) {
+      const group = (label: string, list: ApplicationBuild[]) => {
+        const node = element("optgroup");
+        node.label = label;
+        node.append(...list.map((build, index) => option(build, index === 0)));
+        return node;
+      };
+      buildSelect.replaceChildren(group("arm64 · opens here", native), group("x86_64 · Neurodesk Play or local install", foreign));
+    } else buildSelect.replaceChildren(...app.builds.map((build, index) => option(build, index === 0)));
+    if (buildId) buildSelect.value = buildId;
+    buildSelect.disabled = app.builds.length < 2;
+    placeholder.hidden = true;
+    detail.hidden = false;
+    dialog.dataset.view = "detail";
+    renderBuild();
+
+    if (focusDetail) $("apps-name").focus();
+  }
+
+  function renderBuild() {
+    const build = currentBuild();
+    if (!build) return;
+    $("apps-build-id").textContent = build.id;
+    const arch = architectureOf(build);
+    const archTag = $("apps-build-arch");
+    archTag.dataset.arch = arch;
+    archTag.textContent = arch === "arm64" ? "arm64 · opens here" : "x86_64 · not available here";
+    detail.dataset.arch = arch;
+    nativePanel.hidden = arch !== "arm64";
+    foreignPanel.hidden = arch === "arm64";
+    if (arch !== "arm64") {
+      // Never look up commands, archive sources or launchers for a build this VM cannot run.
+      const alternative = selected?.builds.find(runsHere);
+      foreignNative.hidden = !alternative;
+      if (alternative) { foreignNative.textContent = `Use arm64 build ${alternative.version}`; foreignNative.dataset.build = alternative.id; }
+      return;
+    }
+    shell.disabled = launching.has(build.id);
+    shell.classList.toggle("primary", !build.launchers.length);
+    launchers.replaceChildren(...build.launchers.map(launcher => {
+      const button = element("button", { type: "button", className: "launch primary" }, `Open ${launcher.label}`);
+      button.dataset.launcher = launcher.id;
+      button.disabled = launching.has(build.id);
+      button.addEventListener("click", () => launch(build, launcher.id, launcher.label));
+      return element("li", {}, button);
+    }));
+    void renderCommands(build.id);
+    renderDownload();
+  }
+
+  async function renderCommands(id: string) {
+    if (!runsHere(builds.get(id) ?? currentBuild()!)) return;
+    let request = commandCache.get(id);
+    if (!request) {
+      request = catalog!.commands(id);
+      commandCache.set(id, request);
+      // Retry a failed lookup the next time this build is shown.
+      request.catch(() => commandCache.delete(id));
+    }
+    commands.replaceChildren();
+    commandsStatus.textContent = "Loading commands…";
+    commands.setAttribute("aria-busy", "true");
+    try {
+      const names = await request;
+      if (currentBuild()?.id !== id) return;
+      commands.replaceChildren(...names.map(name => element("li", {}, element("code", {}, name))));
+      commandsStatus.textContent = names.length
+        ? `${number.format(names.length)} commands available in this build's shell.`
+        : "This build does not list any commands.";
+    } catch (error) {
+      if (currentBuild()?.id === id) commandsStatus.textContent = `Commands unavailable: ${error instanceof Error ? error.message : String(error)}`;
+    } finally {
+      if (currentBuild()?.id === id) commands.removeAttribute("aria-busy");
+    }
+  }
+
+  const mirror = $<HTMLSelectElement>("apps-mirror");
+  let mirrorBuild = "";
+  void loadArchiveIndex().then(() => { mirrorBuild = ""; renderDownload(); }).catch(() => {});
+  const filePicker = $<HTMLInputElement>("apps-archive-file");
+  const streamButton = $<HTMLButtonElement>("apps-stream");
+  const cvmfsButton = $<HTMLButtonElement>("apps-cvmfs");
+
+  function renderDownload() {
+    const build = currentBuild();
+    if (!build || !runsHere(build)) return;
+    const status = downloads.status(build.id);
+    const busy = downloads.running(build.id);
+    if (mirrorBuild !== build.id) {
+      const previous = mirror.value;
+      mirror.querySelector('option[value="Indexed"]')?.remove();
+      if (hasIndexedArchive(build.id)) { mirror.add(new Option("Static archive mirror", "Indexed"), 0); mirror.value = "Indexed"; }
+      else mirror.value = previous === "S3" ? "S3" : "Nectar";
+      mirrorBuild = build.id;
+    }
+    if (status.mode === "stream" && status.mirror) mirror.value = status.mirror;
+    downloadStatus.textContent = describe(status);
+    downloadSummary.textContent = status.total ? `${formatBytes(status.total)} compressed` : "";
+    detail.dataset.download = status.state;
+    detail.dataset.source = status.mode;
+    mirror.disabled = busy || (status.mode === "local" || status.mode === "stream");
+    filePicker.disabled = busy || (status.mode === "local" || status.mode === "stream");
+    $<HTMLAnchorElement>("apps-mirror-link").href = archiveHosts[mirror.value === "S3" ? "S3" : "Nectar"] + encodeURIComponent(build.id) + ".simg";
+    $("apps-mirror-link").textContent = "Download from " + (mirror.value === "S3" ? "S3" : "Nectar");
+    streamButton.hidden = (status.mode === "local" || status.mode === "stream") || status.saved;
+    downloadButton.hidden = status.mode === "local";
+    downloadButton.textContent = status.saved ? "Use saved archive" : "Save full archive";
+    cvmfsButton.hidden = status.mode === "CVMFS";
+    streamButton.disabled = cvmfsButton.disabled = downloadButton.disabled = busy;
+    cancelButton.hidden = !busy;
+    progress.hidden = status.state !== "downloading";
+    if (status.total) { progress.max = status.total; progress.value = status.done; }
+    $("apps-import").hidden = (status.mode === "local" || status.mode === "stream") || status.saved;
+    if (status.state === "error" && !status.saved) ($<HTMLDetailsElement>("apps-import")).open = true;
+  }
+
+  function sourceSettings(build: string) {
+    const item = applications.find(app => app.builds.some(version => version.id === build));
+    if (!item || !runsHere(builds.get(build)!)) return;
+    if (!dialog.open) dialog.showModal();
+    select(item, false, build);
+    $("apps-source-heading").focus();
+  }
+
+  // ---- Launch ----------------------------------------------------------------
+
+  async function launch(build: ApplicationBuild, launcherId?: string, label?: string) {
+    if (!runsHere(build)) { showUnavailable(build, document.activeElement as HTMLElement | null); return; }
+    if (!catalog || launching.has(build.id)) return;
+    launching.add(build.id);
+    renderBuild();
+    dialog.close();
+    $("screen").focus();
+    const what = label ? `${label} (${buildLabel(build)})` : `${buildLabel(build)} shell`;
+    const notice = showNotice("launch", build.id, { title: `Opening ${what}…`, busy: true });
+    try {
+      await catalog.launch(build.id, launcherId);
+      notice.remove();
+    } catch (error) {
+      showNotice("launch", build.id, {
+        title: `Could not open ${what}`,
+        body: error instanceof Error ? error.message : String(error),
+        tone: "error",
+        actions: [{ label: "Dismiss", action: "dismiss", run: n => n.remove() }],
+      });
+    } finally {
+      launching.delete(build.id);
+      if (currentBuild()?.id === build.id) renderBuild();
+    }
+  }
+
+  // ---- x86_64 builds -------------------------------------------------------
+
+  function showUnavailable(build: ApplicationBuild, trigger: HTMLElement | null) {
+    $("apps-x86-build").textContent = `${buildLabel(build)} · ${formatBuildDate(build.date)} · x86_64 · ${build.id}`;
+    const alternative = applications.find(app => app.name === build.name)?.builds.find(runsHere);
+    x86Native.hidden = !alternative;
+    if (alternative) { x86Native.textContent = `Use arm64 build ${alternative.version}`; x86Native.dataset.build = alternative.id; }
+    x86Return = () => {
+      if (trigger?.isConnected && trigger.checkVisibility()) trigger.focus();
+      else $("apps-name").focus();
+    };
+    if (!x86.open) x86.showModal();
+    $("apps-x86-back").focus();
+  }
+
+  function useNative(id: string | undefined) {
+    if (!id || !selected?.builds.some(build => build.id === id)) return;
+    buildSelect.value = id;
+    renderBuild();
+    dialog.dataset.view = "detail";
+    buildSelect.focus();
+  }
+
+  function showList() {
+    dialog.dataset.view = "list";
+    (list.querySelector<HTMLElement>('[aria-current="true"]') ?? search).focus();
+  }
+
+  x86.addEventListener("close", () => { const after = x86Return; x86Return = undefined; after?.(); });
+  x86.addEventListener("click", event => { if (event.target === x86) x86.close(); });
+  $("apps-x86-back").addEventListener("click", () => { x86Return = showList; x86.close(); });
+  x86Native.addEventListener("click", () => { const id = x86Native.dataset.build; x86Return = () => useNative(id); x86.close(); });
+  foreignNative.addEventListener("click", () => useNative(foreignNative.dataset.build));
+
+  // ---- Notices -------------------------------------------------------------
+
+  interface NoticeAction { label: string; action: string; primary?: boolean; run: (notice: HTMLElement) => void }
+  interface NoticeContent {
+    title: string;
+    body?: string;
+    tone?: "error" | "success";
+    busy?: boolean;
+    progress?: DownloadStatus;
+    actions?: NoticeAction[];
+  }
+
+  function showNotice(kind: string, build: string, content: NoticeContent) {
+    let notice = Array.from(notices.children as HTMLCollectionOf<HTMLElement>)
+      .find(node => node.dataset.kind === kind && node.dataset.build === build);
+    const focused = notice?.contains(document.activeElement) ? (document.activeElement as HTMLElement).dataset.action : undefined;
+    if (!notice) {
+      notice = element("div", { className: "notice" });
+      notice.dataset.kind = kind;
+      notice.dataset.build = build;
+      notices.append(notice);
+    }
+    window.clearTimeout(Number(notice.dataset.timer));
+    if (content.tone) notice.dataset.tone = content.tone; else delete notice.dataset.tone;
+    notice.setAttribute("aria-busy", String(Boolean(content.busy)));
+    const children: Node[] = [element("p", { className: "notice-title" }, content.title)];
+    if (content.body) children.push(element("p", { className: "notice-body" }, content.body));
+    if (content.progress) {
+      const bar = element("progress", { className: "notice-progress" });
+      bar.setAttribute("aria-label", `Downloading ${display(build)}`);
+      if (content.progress.total) { bar.max = content.progress.total; bar.value = content.progress.done; }
+      children.push(bar);
+    }
+    if (content.actions?.length) {
+      children.push(element("div", { className: "notice-actions" }, ...content.actions.map(({ label, action, primary, run }) => {
+        const button = element("button", { type: "button" }, label);
+        button.dataset.action = action;
+        if (primary) button.className = "primary";
+        button.addEventListener("click", () => run(notice!));
+        return button;
+      })));
+    }
+    notice.replaceChildren(...children);
+    if (focused) notice.querySelector<HTMLElement>(`[data-action="${focused}"]`)?.focus();
+    return notice;
+  }
+
+  function findNotice(kind: string, build: string) {
+    return notices.querySelector<HTMLElement>(`.notice[data-kind="${kind}"][data-build="${CSS.escape(build)}"]`);
+  }
+
+  function dismissOffer(build: string, remember: boolean) {
+    findNotice("download", build)?.remove();
+    if (!remember) return;
+    dismissed.add(build);
+    try { localStorage.setItem(DISMISSED_KEY, JSON.stringify(Array.from(dismissed).slice(-200))); } catch { /* private mode */ }
+  }
+
+  /** Render the background download notice for a build, if it is visible. */
+  function renderDownloadNotice(status: DownloadStatus, create = false) {
+    const { build } = status;
+    const existing = findNotice("download", build);
+    if (!existing && !create) return;
+    if (existing?.dataset.hidden === "true" && status.state !== "error" && status.state !== "complete") return;
+    const name = display(build);
+    const hide: NoticeAction = { label: "Hide", action: "hide", run: n => { n.dataset.hidden = "true"; n.hidden = true; } };
+    const dismiss: NoticeAction = { label: "Dismiss", action: "dismiss", run: n => n.remove() };
+    let content: NoticeContent;
+    switch (status.state) {
+      case "planning":
+      case "downloading":
+      case "cancelling":
+        content = { title: name, body: describe(status), busy: true, progress: status, actions: [
+          { label: "Cancel", action: "cancel", run: () => downloads.cancel(build) }, hide] };
+        break;
+      case "complete":
+        content = { title: name, body: describe(status), tone: "success", actions: [dismiss] };
+        break;
+      case "cancelled":
+        content = { title: `Download of ${name} paused`, body: "Open container source to continue.", actions: [
+          { label: "Container source", action: "resume", primary: true, run: () => sourceSettings(build) }, dismiss] };
+        break;
+      case "error":
+        content = { title: `Could not change source for ${name}`, body: status.error, tone: "error", actions: [
+          { label: "Container source", action: "retry", primary: true, run: () => sourceSettings(build) }, dismiss] };
+        break;
+      default:
+        return;
+    }
+    const notice = showNotice("download", build, content);
+    notice.hidden = false;
+    delete notice.dataset.hidden;
+    if (status.state === "complete") {
+      notice.dataset.timer = String(window.setTimeout(() => {
+        if (!notice.matches(":hover, :focus-within")) notice.remove();
+      }, COMPLETE_NOTICE_MS));
+    }
+  }
+
+  function offer(build: string) {
+    if (offered.has(build) || dismissed.has(build)) return;
+    const status = downloads.status(build);
+    if (downloads.running(build) || status.state === "complete") return;
+    offered.add(build);
+    showNotice("download", build, {
+      title: `${display(build)} is loading on demand`,
+      body: "Use a compressed .simg archive to reduce individual file requests.",
+      actions: [
+        { label: "Switch source…", action: "source", primary: true, run: n => { n.remove(); sourceSettings(build); } },
+        { label: "Not now", action: "dismiss", run: () => dismissOffer(build, true) },
+      ],
+    });
+  }
+
+  function updateOpener() {
+    const active = downloads.active.length;
+    opener.dataset.downloading = String(active > 0);
+    $("apps-open-state").textContent = active ? ` (${active} download${active === 1 ? "" : "s"} running)` : "";
+  }
+
+  downloads.subscribe(status => {
+    if (status.mode === "stream" && status.state === "complete" && !offered.has(status.build) && !dismissed.has(status.build)) {
+      offered.add(status.build);
+      showNotice("download", status.build, {
+        title: `Streaming ${display(status.build)}`, body: "Only the needed archive ranges are fetched.",
+        actions: [
+          { label: "Save full archive", action: "download", primary: true, run: () => void downloads.start(status.build, "save", "Nectar") },
+          { label: "Not now", action: "dismiss", run: () => dismissOffer(status.build, true) },
+        ],
+      });
+    } else renderDownloadNotice(status, status.state === "planning");
+    if (dialog.open && filter.value === "saved" && status.state === "complete") renderList();
+    if (currentBuild()?.id === status.build) void renderDownload();
+    updateOpener();
+  });
+
+  // ---- Dialog wiring -------------------------------------------------------
+
+  document.addEventListener("neurodesk-unavailable", event => {
+    const build = builds.get((event as CustomEvent<string>).detail);
+    const app = build && applications.find(item => item.name === build.name);
+    if (!build || runsHere(build) || !app) return;
+    search.value = filter.value = "";
+    renderList();
+    select(app, false, build.id);
+    if (!dialog.open) dialog.showModal();
+    showUnavailable(build, buildSelect);
+  });
+
+  const touchInput = matchMedia("(pointer: coarse)");
+  opener.addEventListener("click", () => {
+    renderList();
+    if (selected) { renderBuild();  }
+    else { dialog.dataset.view = "list"; placeholder.hidden = false; detail.hidden = true; }
+    dialog.showModal();
+    if (!touchInput.matches && !search.disabled && dialog.dataset.view === "list") search.focus();
+  });
+  $("apps-close").addEventListener("click", () => dialog.close());
+  $("apps-back").addEventListener("click", showList);
+  $("apps-cache").addEventListener("click", () => { dialog.close(); openCache(); });
+  dialog.addEventListener("click", event => { if (event.target === dialog) dialog.close(); });
+  search.addEventListener("input", renderList);
+  filter.addEventListener("change", renderList);
+  search.addEventListener("keydown", event => {
+    if (event.key === "ArrowDown") { event.preventDefault(); list.querySelector<HTMLElement>(".app-item")?.focus(); }
+    if (event.key === "Enter") {
+      const first = list.querySelector<HTMLElement>(".app-item");
+      if (first) { event.preventDefault(); first.click(); }
+    }
+  });
+  list.addEventListener("keydown", event => {
+    if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
+    const items = Array.from(list.querySelectorAll<HTMLElement>(".app-item"));
+    const index = items.indexOf(document.activeElement as HTMLElement);
+    if (index < 0) return;
+    event.preventDefault();
+    if (event.key === "ArrowUp" && index === 0) search.focus();
+    else items[Math.min(items.length - 1, index + (event.key === "ArrowDown" ? 1 : -1))].focus();
+  });
+  buildSelect.addEventListener("change", () => {
+    renderBuild();
+    const build = currentBuild();
+    if (build && !runsHere(build)) showUnavailable(build, buildSelect);
+  });
+  shell.addEventListener("click", () => { const build = currentBuild(); if (build) void launch(build); });
+  mirror.addEventListener("change", () => { const b = currentBuild(); if (b) downloads.prefer(b.id, mirror.value as Mirror); renderDownload(); });
+  streamButton.addEventListener("click", () => { const b = currentBuild(); if (b) void downloads.start(b.id, "stream", mirror.value as Mirror); });
+  cvmfsButton.addEventListener("click", () => { const b = currentBuild(); if (b) void downloads.start(b.id, "cvmfs", mirror.value as Mirror); });
+  filePicker.addEventListener("change", () => {
+    const b = currentBuild(), file = filePicker.files?.[0];
+    filePicker.value = "";
+    if (b && file) void downloads.start(b.id, "save", mirror.value as Mirror, file);
+  });
+  downloadButton.addEventListener("click", () => {
+    const build = currentBuild();
+    if (!build) return;
+    void downloads.start(build.id, "save", mirror.value as Mirror);
+  });
+  cancelButton.addEventListener("click", () => { const build = currentBuild(); if (build) downloads.cancel(build.id); });
+
+  renderList();
+
+  return {
+    ready(next: ApplicationCatalog) {
+      catalog = next;
+      unavailable = "";
+      builds = new Map(next.builds.map(build => [build.id, build]));
+      const grouped = new Map<string, ApplicationBuild[]>();
+      for (const build of next.builds) grouped.set(build.name, [...grouped.get(build.name) ?? [], build]);
+      applications = Array.from(grouped, ([name, group]) => {
+        // Prefer native arm64 builds: the first build is the default selection.
+        group.sort((a, b) => Number(runsHere(b)) - Number(runsHere(a))
+          || b.date.localeCompare(a.date) || b.version.localeCompare(a.version, undefined, { numeric: true }));
+        const arches = new Set(group.map(architectureOf));
+        const search = [name, ...group.flatMap(build => [build.version, build.id, ...build.launchers.map(l => l.label)]),
+          ...(arches.has("arm64") ? ["arm64", "aarch64"] : []), ...(arches.has("x86_64") ? ["x86_64", "x86", "amd64", "x64"] : [])].join(" ").toLowerCase();
+        return { name, builds: group, search };
+      }).sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: "base", numeric: true }));
+      const previous = selected?.name;
+      selected = applications.find(app => app.name === previous);
+      opener.dataset.ready = "true";
+      if (dialog.open) {
+        renderList();
+        if (selected) select(selected);
+        else if (!touchInput.matches && !search.disabled && dialog.dataset.view !== "detail") search.focus();
+      }
+    },
+    unavailable(reason: string) {
+      unavailable = reason;
+      if (dialog.open) renderList();
+      if (selected && dialog.open) void renderDownload();
+    },
+    /** A cache-missed demand read inside a build's image: offer the rest, once. */
+    containerLoading(build: string) { void downloads.blocked().then(reason => { if (!reason) offer(build); }); },
+    refreshDownloads() { if (selected && dialog.open) void renderDownload(); },
+  };
+}

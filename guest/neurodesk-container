@@ -21,6 +21,11 @@ fi
 run_container() {
   local operation=$1 image="/cvmfs/neurodesk.ardc.edu.au/containers/$build/$build.simg"
   shift
+  # Linux may cache the CVMFS image symlink between launches. Ask the browser
+  # to resolve the source again so a previously unavailable mirror can recover.
+  if [[ -r /run/neurodesk-availability/$build ]]; then
+    cat "/run/neurodesk-availability/$build" >/dev/null
+  fi
   if [[ ! -e $image ]]; then
     echo "The container $build is unavailable on the mounted CVMFS revision." >&2
     return 1

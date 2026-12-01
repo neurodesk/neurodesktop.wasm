@@ -16,6 +16,7 @@ import { registerNotebooks } from "./notebook.ts";
 import { registerPorts } from "./ports.ts";
 import { ContainerTerminals } from "./terminal.ts";
 import { startWorkbench } from "./workbench.ts";
+import { VIEWS, viewUrl } from "../views.ts";
 
 const EXAMPLE = "https://niivue.github.io/niivue-demo-images/mni152.nii.gz";
 const DEFAULT_TOOL = "niimath";
@@ -83,7 +84,21 @@ function touchedSoon(): void {
 await startWorkbench(document.querySelector<HTMLElement>("#workbench")!, files, terminals);
 await registerExtension(manifest, ExtensionHostKind.LocalProcess, { system: true }).setAsDefaultApi();
 
-// Status bar: runtime state and CVMFS traffic.
+// Status bar: the other interfaces, runtime state and CVMFS traffic.
+
+const views = vscode.window.createStatusBarItem("neurodesk.views", vscode.StatusBarAlignment.Left, 101);
+views.name = "Neurodesk interfaces";
+views.text = "$(window) VS Code";
+views.tooltip = "Switch to the Neurodesk desktop or the containers page";
+views.command = "neurodesk.switchView";
+views.show();
+vscode.commands.registerCommand("neurodesk.switchView", async () => {
+  const picked = await vscode.window.showQuickPick(
+    VIEWS.filter((view) => view.id !== "vscode").map((view) => ({ label: view.label, detail: view.title, view })),
+    { title: "Open another Neurodesk interface (a new session; files in /data stay here)" },
+  );
+  if (picked) location.href = viewUrl(picked.view);
+});
 
 const status = vscode.window.createStatusBarItem("neurodesk.runtime", vscode.StatusBarAlignment.Left, 100);
 status.name = "Neurodesk runtime";

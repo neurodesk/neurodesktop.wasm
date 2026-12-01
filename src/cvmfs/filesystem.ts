@@ -3,6 +3,7 @@ import { md5 } from "@noble/hashes/legacy.js";
 import type { Database, SqlJsStatic, SqlValue } from "sql.js";
 import type { Fs, FsAttr, FsDirEntry, FsFile, FsFileType, FsOpenFlags } from "unkernel";
 import { verifiedSnapshot, type Snapshot } from "./manifest.ts";
+import { parallel, type DiskCache } from "./cache.ts";
 import { checkedHash, MAX_OBJECT_BYTES, ObjectStore } from "./objects.ts";
 
 const NESTED_MOUNT = 2;
@@ -82,6 +83,31 @@ interface ResolvedEntry { hash: string; root: string; node: Entry }
 
 interface Chunk { offset: number; size: number; hash: string }
 
+function fileChunks(db: Database, path: string, node: Entry): Chunk[] {
+  if (fileType(node.mode) !== "file" || node.flags & EXTERNAL || ((node.flags >> 8) & 7) !== 0) throw fsError("EOPNOTSUPP", path);
+  if (node.size < 0) throw fsError("EIO", path);
+  const chunked = (node.flags & CHUNKED) !== 0;
+  let chunks: Chunk[] = [];
+  if (chunked) {
+    chunks = rows(db,
+      `SELECT offset, size, lower(hex(hash)) FROM chunks WHERE ${PATH_EQ} ORDER BY offset`, pathKey(path)
+    ).map(([offset, size, hash]) => ({ offset: integer(offset), size: integer(size), hash: checkedHash(String(hash)) }));
+    let expectedOffset = 0;
+    for (const chunk of chunks) {
+      if (chunk.offset !== expectedOffset || chunk.size <= 0 || chunk.size > MAX_OBJECT_BYTES) throw fsError("EIO", path);
+      expectedOffset += chunk.size;
+    }
+    if (expectedOffset !== node.size) throw fsError("EIO", path);
+  } else if (node.size) {
+    checkedHash(node.hash);
+    if (node.size > MAX_OBJECT_BYTES) throw fsError("EFBIG", path);
+    chunks = [{ offset: 0, size: node.size, hash: node.hash }];
+  }
+  return chunks;
+}
+
+export const arm64Build = /^[a-z0-9][a-z0-9_.+-]*_(?:arm64_[a-z0-9][a-z0-9.+-]*|[a-z0-9][a-z0-9.+-]*_arm64)_\d{8}$/i;
+
 export interface CvmfsOptions {
   repository: string;
   /** Full HTTPS URLs to the repository root on each mirror. */
@@ -91,6 +117,8 @@ export interface CvmfsOptions {
   sqlite: SqlJsStatic;
   fetch?: typeof fetch;
   activity?: CvmfsActivity;
+  disk?: DiskCache;
+  onContainerLoading?: (build: string) => void;
 }
 
 /** Read-only CVMFS revision served through Unkernel's host filesystem interface. */
@@ -104,12 +132,24 @@ export class Cvmfs implements Fs {
   private readonly paths = new Map<string, ResolvedEntry>();
   private catalogBytes = 0;
   private closed = false;
+  private speculativeReads = 0;
+  private readonly notifiedBuilds = new Set<string>();
+  private readonly onContainerLoading?: (build: string) => void;
 
-  private constructor(snapshot: Snapshot, sqlite: SqlJsStatic, store: ObjectStore) {
+  private constructor(snapshot: Snapshot, sqlite: SqlJsStatic, store: ObjectStore, onContainerLoading?: (build: string) => void) {
     this.snapshot = snapshot;
     this.sqlite = sqlite;
     this.store = store;
+    this.onContainerLoading = onContainerLoading;
   }
+
+  private readonly onDemandMiss = (path: string) => {
+    if (!this.onContainerLoading || !path.startsWith("/containers/")) return;
+    const [, , build, image] = path.split("/", 4);
+    if (image !== build + ".simg" || this.notifiedBuilds.has(build) || !arm64Build.test(build)) return;
+    this.notifiedBuilds.add(build);
+    this.onContainerLoading(build);
+  };
 
   static async open(options: CvmfsOptions): Promise<Cvmfs> {
     const fetcher = options.fetch ?? globalThis.fetch.bind(globalThis);
@@ -126,8 +166,8 @@ export class Cvmfs implements Fs {
       let filesystem: Cvmfs | undefined;
       try {
         const snapshot = await verifiedSnapshot(mirror, options.repository, options.masterKey, fetcher, options.activity);
-        const store = new ObjectStore([mirror, ...mirrors.filter((url) => url !== mirror)], fetcher, options.activity);
-        filesystem = new Cvmfs(snapshot, options.sqlite, store);
+        const store = new ObjectStore([mirror, ...mirrors.filter((url) => url !== mirror)], fetcher, options.activity, options.disk);
+        filesystem = new Cvmfs(snapshot, options.sqlite, store, options.onContainerLoading);
         const root = await filesystem.getattr("/");
         if (root.type !== "dir") throw new Error("CVMFS root is not a directory");
         return filesystem;
@@ -254,26 +294,11 @@ export class Cvmfs implements Fs {
     const type = fileType(node.mode);
     if (type === "dir") throw fsError("EISDIR", path);
     if (type === "symlink") throw fsError("ELOOP", path);
-    if (!type || node.flags & EXTERNAL || ((node.flags >> 8) & 7) !== 0) throw fsError("EOPNOTSUPP", path);
-    if (node.size < 0) throw fsError("EIO", path);
     const compression = (node.flags >> 11) & 7;
     const chunked = (node.flags & CHUNKED) !== 0;
-    let chunks: Chunk[] = [];
-    if (chunked) {
-      chunks = await this.catalog(hash, root, (db) => rows(db,
-        `SELECT offset, size, lower(hex(hash)) FROM chunks WHERE ${PATH_EQ} ORDER BY offset`, pathKey(path)
-      ).map(([offset, size, hash]) => ({ offset: integer(offset), size: integer(size), hash: checkedHash(String(hash)) })));
-      let expectedOffset = 0;
-      for (const chunk of chunks) {
-        if (chunk.offset !== expectedOffset || chunk.size <= 0 || chunk.size > MAX_OBJECT_BYTES) throw fsError("EIO", path);
-        expectedOffset += chunk.size;
-      }
-      if (expectedOffset !== node.size) throw fsError("EIO", path);
-    } else if (node.size) {
-      checkedHash(node.hash);
-      if (node.size > MAX_OBJECT_BYTES) throw fsError("EFBIG", path);
-      chunks = [{ offset: 0, size: node.size, hash: node.hash }];
-    }
+    const chunks = await this.catalog(hash, root, db => fileChunks(db, path, node));
+    let previousEnd = -1;
+    let prefetched = -1;
     return { read: async (offset, length) => {
       if (this.closed) throw fsError("ESTALE", path);
       if (!Number.isSafeInteger(offset) || !Number.isSafeInteger(length) || offset < 0 || length < 0) throw fsError("EINVAL", path);
@@ -282,15 +307,25 @@ export class Cvmfs implements Fs {
       const result = new Uint8Array(count);
       if (!count) return result;
       const end = offset + count;
-      for (const chunk of chunks) {
-        if (chunk.offset >= end) break;
+      const first = chunks.findIndex(chunk => chunk.offset + chunk.size > offset);
+      let next = first;
+      while (next < chunks.length && chunks[next].offset < end) next++;
+      await parallel(chunks.slice(first, next), async chunk => {
         const start = Math.max(offset, chunk.offset);
         const stop = Math.min(end, chunk.offset + chunk.size);
-        if (start >= stop) continue;
-        const bytes = await this.store.get(path, chunk.hash, chunked ? "P" : "", compression);
+        const bytes = await this.store.get(path, chunk.hash, chunked ? "P" : "", compression, false, this.onDemandMiss);
         if (bytes.length !== chunk.size) throw fsError("EIO", path);
         result.set(bytes.subarray(start - chunk.offset, stop - chunk.offset), start - offset);
+      });
+      // Small sequential guest reads cannot themselves span a chunk boundary.
+      // Warm the next chunk as the reader approaches it, without prefetching seeks.
+      if (offset === previousEnd && next < chunks.length && next !== prefetched &&
+          chunks[next].offset - end <= 128 * 1024 && this.speculativeReads < 2) {
+        prefetched = next;
+        this.speculativeReads++;
+        void this.store.get(path, chunks[next].hash, "P", compression).catch(() => {}).finally(() => this.speculativeReads--);
       }
+      previousEnd = end;
       return result;
     } };
   }
