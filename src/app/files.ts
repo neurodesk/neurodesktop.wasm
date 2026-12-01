@@ -1,4 +1,4 @@
-import type { Fs, MemoryFs } from "unkernel";
+import type { Fs, FsAttr, MemoryFs } from "unkernel";
 
 export interface Entry {
   name: string;
@@ -110,6 +110,11 @@ export class Workspace {
       const candidate = `${dir ? `${dir}/` : ""}${stem}${i ? `-${i}` : ""}${extension}`;
       if (!await this.exists(candidate)) return candidate;
     }
+  }
+
+  async stat(path: string): Promise<FsAttr> {
+    const [fs, inner] = this.source(path);
+    return await fs.getattr(inner);
   }
 
   async exists(path: string): Promise<boolean> {
