@@ -1,4 +1,4 @@
-import { formatSize, type Entry, type Workspace } from "./files.ts";
+import { formatSize, type Entry, type WorkspaceFiles } from "./files.ts";
 import { EMPTY_NOTEBOOK } from "./notebook.ts";
 import { ask } from "./ui.ts";
 
@@ -9,6 +9,17 @@ export interface ExplorerActions {
   renamed(from: string, to: string): void;
   deleted(path: string): void;
   error(message: string): void;
+}
+
+/** How a page that is not the containers page shows the explorer. */
+export interface ExplorerOptions {
+  /** Offer "New notebook" (default true). */
+  notebooks?: boolean;
+  /** The empty workspace's hint, and its buttons (label and the selector of the button they press). */
+  emptyText?: string;
+  emptyActions?: [string, string][];
+  /** Where the workspace is, for paths shown and copied (default /data). */
+  location?: string;
 }
 
 const ICONS = {
@@ -48,8 +59,9 @@ function parentOf(path: string): string {
 /** A keyboard-driven file tree of the workspace, in the style of a code editor's explorer. */
 export class Explorer {
   readonly element: HTMLElement;
-  private readonly workspace: Workspace;
+  private readonly workspace: WorkspaceFiles;
   private readonly actions: ExplorerActions;
+  private readonly options: ExplorerOptions;
   private readonly expanded = new Set<string>();
   private readonly menu: HTMLElement;
   private selected: string | undefined;
@@ -59,10 +71,11 @@ export class Explorer {
   private rendering: Promise<void> | undefined;
   private renderAgain = false;
 
-  constructor(element: HTMLElement, workspace: Workspace, actions: ExplorerActions) {
+  constructor(element: HTMLElement, workspace: WorkspaceFiles, actions: ExplorerActions, options: ExplorerOptions = {}) {
     this.element = element;
     this.workspace = workspace;
     this.actions = actions;
+    this.options = options;
     element.tabIndex = 0;
     element.role = "tree";
     element.addEventListener("keydown", (event) => this.keydown(event));
@@ -80,6 +93,10 @@ export class Explorer {
     document.body.append(this.menu);
     document.addEventListener("pointerdown", (event) => { if (!this.menu.contains(event.target as Node)) this.menu.hidden = true; });
     document.addEventListener("keydown", (event) => { if (event.key === "Escape") this.menu.hidden = true; });
+  }
+
+  private get location(): string {
+    return this.options.location ?? "/data";
   }
 
   /** The directory new files go in: the selected folder, or the selected file's folder. */
@@ -141,10 +158,10 @@ export class Explorer {
     title.textContent = "Your workspace is empty";
     const detail = document.createElement("p");
     detail.className = "muted";
-    detail.textContent = "Files here are at /data in every container. Drop files anywhere in this panel, or:";
+    detail.textContent = this.options.emptyText ?? "Files here are at /data in every container. Drop files anywhere in this panel, or:";
     const actions = document.createElement("div");
     actions.className = "empty-actions";
-    for (const [label, target] of [["Upload files", "#upload"], ["Add an example image", "#example"], ["New notebook", "#new-notebook"]]) {
+    for (const [label, target] of this.options.emptyActions ?? [["Upload files", "#upload"], ["Add an example image", "#example"], ["New notebook", "#new-notebook"]]) {
       const action = document.createElement("button");
       action.type = "button";
       action.textContent = label;
@@ -185,7 +202,7 @@ export class Explorer {
       detail.className = "detail";
       detail.textContent = entry.mounted ? "mounted" : formatSize(entry.size);
       row.append(twisty, glyph, name, detail);
-      row.title = entry.mounted ? `/data/${entry.path} (folder on this computer)` : `/data/${entry.path}`;
+      row.title = entry.mounted ? `/data/${entry.path} (folder on this computer)` : `${this.location}/${entry.path}`;
       row.addEventListener("click", () => {
         this.element.focus({ preventScroll: true });
         this.select(entry.path);
@@ -265,7 +282,7 @@ export class Explorer {
   private showMenu(event: MouseEvent, entry: Entry | undefined): void {
     const items: [string, string, () => void][] = [
       ["New file", "", () => void this.create("file")],
-      ["New notebook", "", () => void this.create("notebook")],
+      ...(this.options.notebooks === false ? [] : [["New notebook", "", () => void this.create("notebook")] as [string, string, () => void]]),
       ["New folder", "", () => void this.create("folder")],
     ];
     if (entry) {
@@ -274,7 +291,7 @@ export class Explorer {
         items.push(["Download", "", () => void this.download(entry)]);
       }
       items.push(["Open terminal here", "", () => this.actions.terminalHere(entry.dir ? entry.path : parentOf(entry.path))]);
-      items.push(["Copy path", "", () => void navigator.clipboard?.writeText(`/data/${entry.path}`)]);
+      items.push(["Copy path", "", () => void navigator.clipboard?.writeText(`${this.location}/${entry.path}`)]);
       if (!entry.mounted) {
         items.push(["Rename", "F2", () => this.rename(entry.path)], ["Delete", "Del", () => void this.delete(entry)]);
       }

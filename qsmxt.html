@@ -1,0 +1,56 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>QSMxT</title>
+    <link rel="icon" href="brand/qsmxt.svg" type="image/svg+xml">
+  </head>
+  <body class="qsmxt">
+    <header>
+      <h1><img src="brand/qsmxt.svg" alt="" width="24" height="24"> QSMxT <span class="subtitle">in your browser</span></h1>
+      <span class="header-status">
+        <progress id="progress" hidden></progress>
+        <span id="runtime" role="status">Starting…</span>
+      </span>
+    </header>
+    <main>
+      <aside id="explorer">
+        <div class="pane-head">
+          <h2 title="QSMxT sees these files at /data">Files <span class="muted">/data</span></h2>
+          <div class="toolbar">
+            <button id="new-file" class="icon-button" type="button" title="New file" aria-label="New file"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M13 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V9z"/><path d="M13 3v6h6M12 12v6M9 15h6"/></svg></button>
+            <button id="new-folder" class="icon-button" type="button" title="New folder" aria-label="New folder"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/><path d="M12 10v6M9 13h6"/></svg></button>
+            <span class="toolbar-gap"></span>
+            <button id="upload" class="icon-button" type="button" title="Upload files" aria-label="Upload files"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 15V4M7.5 8.5 12 4l4.5 4.5"/><path d="M4 15v3a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-3"/></svg></button>
+            <button id="upload-folder" class="icon-button" type="button" title="Upload a folder (a DICOM or BIDS folder)" aria-label="Upload a folder"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/><path d="M12 16v-6M9.5 12.5 12 10l2.5 2.5"/></svg></button>
+            <button id="example" class="icon-button" type="button" title="Get example data: a 5-echo 3D GRE scan as a BIDS dataset (about 100 MB)" aria-label="Get example data"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3l1.8 4.7L18.5 9.5l-4.7 1.8L12 16l-1.8-4.7L5.5 9.5l4.7-1.8z"/><path d="M19 15l.7 1.8 1.8.7-1.8.7-.7 1.8-.7-1.8-1.8-.7 1.8-.7z"/></svg></button>
+            <button id="refresh" class="icon-button" type="button" title="Refresh" aria-label="Refresh"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 11a8 8 0 1 0-2.3 5.7"/><path d="M20 5v6h-6"/></svg></button>
+          </div>
+          <input id="upload-input" type="file" multiple hidden>
+          <input id="upload-folder-input" type="file" webkitdirectory multiple hidden>
+        </div>
+        <div id="tree" aria-label="Files"></div>
+        <p class="hint">Files are kept in this tab's memory only: download what you want to keep.</p>
+      </aside>
+      <section id="center">
+        <div id="tabs">
+          <div id="tab-bar" role="tablist"></div>
+          <div id="tab-panels"></div>
+        </div>
+        <div id="terminal-box">
+          <div class="section-head">
+            <h2>Terminal <span class="muted">qsmxt</span></h2>
+            <span class="icon-actions">
+              <button id="tui" type="button" title="Start the QSMxT TUI" disabled>TUI</button>
+              <button id="help" type="button" title="What this terminal runs">Help</button>
+              <button id="stop" type="button" title="Stop the running command" disabled>Stop</button>
+            </span>
+          </div>
+          <div id="terminal"></div>
+        </div>
+      </section>
+    </main>
+    <script type="module" src="/src/qsmxt/main.ts"></script>
+  </body>
+</html>

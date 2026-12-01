@@ -1,0 +1,15 @@
+/* qsmxt.html: the shared app styles (../app/style.css), with the terminal as the main pane. */
+
+body.qsmxt { grid-template-rows: auto 1fr; }
+body.qsmxt header h1 { display: flex; align-items: center; gap: 8px; }
+body.qsmxt main { grid-template-columns: minmax(220px, 290px) minmax(0, 1fr); }
+body.qsmxt #explorer .hint { flex: none; }
+body.qsmxt #center { grid-template-rows: 0 minmax(0, 1fr); }
+body.qsmxt.has-tabs #center { grid-template-rows: minmax(200px, 48%) minmax(220px, 1fr); }
+body.qsmxt #tabs { overflow: hidden; }
+body.qsmxt #terminal-box { border-top: 0; }
+body.qsmxt.has-tabs #terminal-box { border-top: 1px solid var(--line); }
+body.qsmxt #terminal { padding: 4px 0 0 6px; }
+#progress { width: 160px; height: 8px; accent-color: #9d6bff; }
+#runtime.busy { color: #f5c46b; }
+#stop:not(:disabled) { border-color: var(--bad); color: var(--bad); }

@@ -6,7 +6,7 @@ export default defineConfig({
   base: "./",
   build: {
     target: "esnext",
-    rollupOptions: { input: ["index.html", "containers.html", "niimath.html", "vscode.html"] },
+    rollupOptions: { input: ["index.html", "containers.html", "niimath.html", "vscode.html", "qsmxt.html"] },
   },
   worker: { format: "es" },
   plugins: [{
