@@ -95,7 +95,8 @@ export class ContainerRuntime {
 
   /** The environment of every container program. */
   private env(): Record<string, string> {
-    return { HOME: "/data", ...(this.display ? X_ENV : {}) };
+    if (!this.display) return { HOME: "/data" };
+    return { HOME: "/data", ...X_ENV, ...(this.display.appGpu ? {} : { LIBGL_ALWAYS_SOFTWARE: "1" }) };
   }
 
   static async start(options: RuntimeOptions): Promise<ContainerRuntime> {

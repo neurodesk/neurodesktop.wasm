@@ -135,6 +135,12 @@ export interface XServerOptions {
   images: string[];
   fetch?: typeof globalThis.fetch;
   log?: (message: string) => void;
+  /**
+   * Let container apps render on the GPU too. Off by default: the X server
+   * always does, but FSLeyes (Ubuntu 24.04's Mesa) on the virtio-gpu stopped
+   * the screen updating (2026-12-01), while older Mesa (mne's) ran fine.
+   */
+  appGpu?: boolean;
 }
 
 export interface XWindow { id: string; title: string }
@@ -156,6 +162,11 @@ export class XServer {
   /** The X chroot. */
   readonly root = `${X_SHARE}/root`;
   running = false;
+
+  /** Whether container apps may use the GPU (XServerOptions.appGpu). */
+  get appGpu(): boolean {
+    return this.options.appGpu ?? false;
+  }
 
   constructor(vm: KernelHandle, options: XServerOptions) {
     this.vm = vm;

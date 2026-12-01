@@ -720,7 +720,7 @@ async function start(): Promise<void> {
         log: (message) => appendLog(`${message}\n`),
         display: displayWanted ? displaySize() : undefined,
       }),
-      display: displayWanted ? { images: X_IMAGES, log: appendLog } : undefined,
+      display: displayWanted ? { images: X_IMAGES, log: appendLog, appGpu: new URLSearchParams(location.search).get("appgpu") === "1" } : undefined,
     });
     $<HTMLButtonElement>("#show-display").hidden = !runtime.display;
     [catalogue] = await Promise.all([runtime.tools(), loadApps()]);
