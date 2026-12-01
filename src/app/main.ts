@@ -10,6 +10,9 @@ import { ContainerRuntime, type Build } from "../container/runtime.ts";
 import { Explorer } from "./explorer.ts";
 import { formatSize, Workspace } from "./files.ts";
 import { toolForm, toolForms, type ToolForm } from "./form.ts";
+import { PythonKernel } from "../container/kernel.ts";
+import { notebookView } from "./notebook.ts";
+import { ask, toast } from "./ui.ts";
 import { editable, editor, viewFor, type View } from "./viewers.ts";
 import "./style.css";
 
@@ -64,11 +67,35 @@ function activate(path: string): void {
 function closeTab(path: string): void {
   const entry = tabs.get(path);
   if (!entry) return;
+  kernels.get(path)?.shutdown();
+  kernels.delete(path);
   entry.view.dispose?.();
   entry.tab.remove();
   entry.panel.remove();
   tabs.delete(path);
   if (activeTab === path) activate([...tabs.keys()].pop() ?? "");
+}
+
+// Notebook kernels, one per open notebook, in the container selected when they start.
+const kernels = new Map<string, PythonKernel>();
+const startingKernels = new Map<string, Promise<PythonKernel>>();
+
+async function notebookKernel(path: string, restart = false): Promise<PythonKernel> {
+  const existing = kernels.get(path);
+  if (existing && existing.state !== "dead" && !restart) return existing;
+  if (!restart && startingKernels.has(path)) return startingKernels.get(path)!;
+  existing?.shutdown();
+  kernels.delete(path);
+  if (!runtime || !selectedBuild) throw new Error("Wait for the container runtime to start");
+  const build = selectedBuild;
+  const starting = PythonKernel.start(runtime, build).then((kernel) => {
+    kernels.set(path, kernel);
+    return kernel;
+  }, (error) => {
+    throw new Error(`${errorText(error)} Pick a container with Python (fsl has numpy, nibabel and matplotlib) and press Restart.`);
+  }).finally(() => startingKernels.delete(path));
+  startingKernels.set(path, starting);
+  return starting;
 }
 
 /** Opens a file in a tab. Text opens in the editor unless `mode` asks for the rendered view. */
@@ -81,7 +108,8 @@ async function openFile(path: string, mode?: "edit" | "view", focus = false): Pr
     appendLog(`Could not open ${path}: ${errorText(error)}\n`);
     return;
   }
-  const canEdit = editable(name, bytes);
+  const isNotebook = /\.ipynb$/i.test(name);
+  const canEdit = !isNotebook && editable(name, bytes);
   const editing = canEdit && mode !== "view";
   const dirty = document.createElement("span");
   dirty.className = "dirty";
@@ -94,14 +122,28 @@ async function openFile(path: string, mode?: "edit" | "view", focus = false): Pr
       label?.classList.remove("unsaved");
       refreshSoon();
     } catch (error) {
-      alert(`Could not save /data/${path}: ${errorText(error)}`);
+      toast(`Could not save /data/${path}: ${errorText(error)}`);
     }
   };
-  const view = editing
-    ? editor(name, bytes, (contents) => void save(contents), (changed) => {
-      dirty.textContent = changed ? "● unsaved · Ctrl+S saves" : "";
-      label?.classList.toggle("unsaved", changed);
-    })
+  const markChanged = (changed: boolean) => {
+    dirty.textContent = changed ? "● unsaved · Ctrl+S saves" : "";
+    label?.classList.toggle("unsaved", changed);
+  };
+  let view: View & { save?: () => void };
+  if (isNotebook && mode !== "edit") {
+    try {
+      view = notebookView(bytes, {
+        kernel: (restart) => notebookKernel(path, restart),
+        kernelBuild: () => kernels.get(path)?.build ?? selectedBuild,
+        save,
+        changed: markChanged,
+      });
+    } catch (error) {
+      view = viewFor(name, bytes);
+      appendLog(`${errorText(error)}\n`);
+    }
+  } else view = editing
+    ? editor(name, bytes, (contents) => void save(contents), markChanged)
     : viewFor(name, bytes);
   const panel = document.createElement("div");
   panel.className = "panel";
@@ -114,8 +156,8 @@ async function openFile(path: string, mode?: "edit" | "view", focus = false): Pr
   download.href = URL.createObjectURL(new Blob([bytes.slice()]));
   download.download = name;
   bar.append(where, dirty);
-  if (editing) {
-    bar.append(button("Save", "Save (Ctrl+S)", () => (view as ReturnType<typeof editor>).save()));
+  if (editing || isNotebook) {
+    bar.append(button("Save", "Save (Ctrl+S)", () => view.save?.()));
     if (PREVIEW.test(name)) bar.append(button("Preview", "Show the rendered file", () => void openFile(path, "view")));
   } else if (canEdit) {
     bar.append(button("Edit", "Edit as text", () => void openFile(path, "edit", true)));
@@ -137,8 +179,9 @@ async function openFile(path: string, mode?: "edit" | "view", focus = false): Pr
     tab.role = "tab";
     label = button(name, `/data/${path}`, () => activate(path));
     label.className = "tab-label";
-    const close = button("×", "Close", () => {
-      if (label!.classList.contains("unsaved") && !confirm(`Close ${name} without saving?`)) return;
+    const close = button("×", "Close", async () => {
+      if (label!.classList.contains("unsaved") &&
+        !await ask(`${name} has unsaved changes.`, { confirm: "Close without saving", cancel: "Keep open", danger: true })) return;
       closeTab(path);
     });
     close.className = "tab-close";
@@ -170,7 +213,7 @@ const explorer = new Explorer($("#tree"), workspace, {
   deleted: (path) => {
     for (const open of [...tabs.keys()]) if (open === path || open.startsWith(`${path}/`)) closeTab(open);
   },
-  error: (message) => alert(message),
+  error: (message) => toast(message),
 });
 
 async function refresh(): Promise<void> {
@@ -192,7 +235,7 @@ async function addFiles(files: Iterable<File>): Promise<void> {
       await workspace.write(await workspace.unique(dir, file.name), new Uint8Array(await file.arrayBuffer()));
     }
   } catch (error) {
-    alert(`Upload failed: ${errorText(error)}`);
+    toast(`Upload failed: ${errorText(error)}`);
   }
   if (dir) explorer.expand(dir);
   await refresh();
@@ -205,8 +248,9 @@ uploadInput.addEventListener("change", () => {
 });
 $("#upload").addEventListener("click", () => uploadInput.click());
 $("#refresh").addEventListener("click", () => void refresh());
-$("#new-file").addEventListener("click", () => void explorer.create(false));
-$("#new-folder").addEventListener("click", () => void explorer.create(true));
+$("#new-file").addEventListener("click", () => void explorer.create("file"));
+$("#new-notebook").addEventListener("click", () => void explorer.create("notebook"));
+$("#new-folder").addEventListener("click", () => void explorer.create("folder"));
 $("#example").addEventListener("click", async (event) => {
   const trigger = event.currentTarget as HTMLButtonElement;
   trigger.disabled = true;
@@ -244,7 +288,7 @@ mountButton.addEventListener("click", async () => {
   try {
     await mountHandle(await picker!.call(window, { mode: "readwrite" }));
   } catch (error) {
-    if (!(error instanceof DOMException && error.name === "AbortError")) alert(`Mount failed: ${errorText(error)}`);
+    if (!(error instanceof DOMException && error.name === "AbortError")) toast(`Mount failed: ${errorText(error)}`);
   }
 });
 // Lets automated tests mount an origin-private folder without a picker.

@@ -1,5 +1,5 @@
 import type { SqlJsStatic } from "sql.js";
-import type { Fs, KernelHandle, MemoryFs, Pty } from "unkernel";
+import type { Fs, KernelHandle, MemoryFs, Pty, Subprocess } from "unkernel";
 import { Cvmfs } from "../cvmfs/filesystem.ts";
 import { masterKey, mirrors, mountPath, repository } from "../repository.ts";
 
@@ -170,6 +170,12 @@ export class ContainerRuntime {
     const changed = [...snapshot(this.workspace)].filter(([path, stamp]) => before.get(path) !== stamp).map(([path]) => path);
     return { exitCode: result.exitCode, stdout: result.stdout, stderr: result.stderr, changed,
       milliseconds: performance.now() - started };
+  }
+
+  /** A program in the container on pipes, for long-lived helpers such as a notebook kernel. */
+  async process(build: string, argv: string[]): Promise<Subprocess> {
+    const root = await this.root(build);
+    return this.vm.spawn("chroot", [root, "/.singularity.d/actions/exec", ...argv], { pty: false, env: { HOME: "/data" } });
   }
 
   /** An interactive shell inside the container, starting in /data. */

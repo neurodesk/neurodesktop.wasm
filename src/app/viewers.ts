@@ -2,7 +2,7 @@ import { Niivue } from "@niivue/niivue";
 import { indentWithTab } from "@codemirror/commands";
 import { LanguageDescription } from "@codemirror/language";
 import { languages } from "@codemirror/language-data";
-import { Compartment, EditorState } from "@codemirror/state";
+import { Compartment, EditorState, Prec } from "@codemirror/state";
 import { oneDark } from "@codemirror/theme-one-dark";
 import { EditorView, keymap } from "@codemirror/view";
 import { basicSetup } from "codemirror";
@@ -206,7 +206,7 @@ export function editor(name: string, bytes: Uint8Array, save: (bytes: Uint8Array
       extensions: [
         basicSetup,
         oneDark,
-        keymap.of([indentWithTab, { key: "Mod-s", run: doSave, preventDefault: true }]),
+        Prec.highest(keymap.of([indentWithTab, { key: "Mod-s", run: doSave, preventDefault: true }])),
         language.of([]),
         EditorView.updateListener.of((update) => {
           if (update.docChanged) changed(update.state.doc.toString() !== saved);

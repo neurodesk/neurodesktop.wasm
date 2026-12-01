@@ -1,4 +1,6 @@
 import { formatSize, type Entry, type Workspace } from "./files.ts";
+import { EMPTY_NOTEBOOK } from "./notebook.ts";
+import { ask } from "./ui.ts";
 
 export interface ExplorerActions {
   open(path: string, editing?: boolean): void;
@@ -19,6 +21,7 @@ const ICONS = {
   image: '<rect x="4" y="5" width="16" height="14" rx="1"/><circle cx="9" cy="10" r="1.5"/><path d="m20 16-5-5-8 8"/>',
   text: '<path d="M6 3h8l4 4v13a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1z"/><path d="M14 3v4h4M8.5 12h7M8.5 15.5h7"/>',
   code: '<path d="m9 8-4 4 4 4M15 8l4 4-4 4"/>',
+  notebook: '<rect x="5" y="3" width="14" height="18" rx="1.5"/><path d="M9 3v18M12 8h4M12 12h4"/>',
 };
 
 function icon(entry: Entry, open: boolean): [string, string] {
@@ -26,6 +29,7 @@ function icon(entry: Entry, open: boolean): [string, string] {
   if (entry.dir) return [open ? ICONS.folderOpen : ICONS.folder, "folder"];
   const name = entry.name.toLowerCase();
   if (/\.(nii(\.gz)?|mgz|mgh|nrrd|mha|mhd|mif|gii|trk|tck|trx|stl|obj|vtk)$/.test(name)) return [ICONS.brain, "nifti"];
+  if (/\.ipynb$/.test(name)) return [ICONS.notebook, "notebook"];
   if (/\.(csv|tsv)$/.test(name)) return [ICONS.table, "table"];
   if (/\.(png|jpe?g|gif|webp|svg|bmp|pdf)$/.test(name)) return [ICONS.image, "image"];
   if (/\.(sh|py|m|r|jl|js|ts|json|ya?ml|toml|lua|c|h|cpp|rs|html?)$/.test(name)) return [ICONS.code, "code"];
@@ -246,8 +250,9 @@ export class Explorer {
 
   private showMenu(event: MouseEvent, entry: Entry | undefined): void {
     const items: [string, string, () => void][] = [
-      ["New file", "", () => void this.create(false)],
-      ["New folder", "", () => void this.create(true)],
+      ["New file", "", () => void this.create("file")],
+      ["New notebook", "", () => void this.create("notebook")],
+      ["New folder", "", () => void this.create("folder")],
     ];
     if (entry) {
       if (!entry.dir) {
@@ -289,13 +294,13 @@ export class Explorer {
     setTimeout(() => URL.revokeObjectURL(link.href), 10_000);
   }
 
-  /** Creates an untitled file or folder in the selected folder and starts naming it. */
-  async create(folder: boolean): Promise<void> {
+  /** Creates an untitled file, notebook or folder in the selected folder and starts naming it. */
+  async create(kind: "file" | "notebook" | "folder"): Promise<void> {
     const dir = this.currentDir();
     try {
-      const path = await this.workspace.unique(dir, folder ? "new_folder" : "untitled.txt");
-      if (folder) await this.workspace.mkdir(path);
-      else await this.workspace.write(path, new Uint8Array());
+      const path = await this.workspace.unique(dir, { file: "untitled.txt", notebook: "untitled.ipynb", folder: "new_folder" }[kind]);
+      if (kind === "folder") await this.workspace.mkdir(path);
+      else await this.workspace.write(path, new TextEncoder().encode(kind === "notebook" ? EMPTY_NOTEBOOK : ""));
       if (dir) this.expand(dir);
       this.selected = path;
       await this.refresh();
@@ -360,7 +365,10 @@ export class Explorer {
 
   private async delete(entry: Entry): Promise<void> {
     if (entry.mounted) return;
-    if (!confirm(`Delete /data/${entry.path}${entry.dir ? " and everything in it" : ""}?`)) return;
+    if (!await ask(`Delete /data/${entry.path}${entry.dir ? " and everything in it" : ""}?`, { confirm: "Delete", danger: true })) {
+      this.element.focus({ preventScroll: true });
+      return;
+    }
     const rows = this.visibleRows();
     const index = rows.findIndex((row) => row.dataset.path === entry.path);
     try {
