@@ -1,9 +1,7 @@
-import { FitAddon } from "@xterm/addon-fit";
-import { Terminal } from "@xterm/xterm";
 import "@xterm/xterm/css/xterm.css";
 import initSqlJs from "sql.js";
 import sqliteWasm from "sql.js/dist/sql-wasm.wasm?url";
-import { MemoryFs, type Pty } from "unkernel/web";
+import { MemoryFs } from "unkernel/web";
 import { FolderFs } from "../container/folder.ts";
 import { ContainerRuntime, type Build } from "../container/runtime.ts";
 import { Explorer } from "./explorer.ts";
@@ -14,6 +12,7 @@ import { guestPath, guestUrl, serveGuest } from "../container/guest.ts";
 import { PythonKernel } from "../container/kernel.ts";
 import { countingFetch, type TrafficStats } from "../container/traffic.ts";
 import { notebookView } from "./notebook.ts";
+import { ShellTerminal } from "./terminal.ts";
 import { ask, toast } from "./ui.ts";
 import { editable, editor, viewFor, type View } from "./viewers.ts";
 import "./style.css";
@@ -389,65 +388,24 @@ explorerPanel.addEventListener("drop", (event) => {
 
 // Terminal inside the selected container.
 
-const terminal = new Terminal({
-  fontFamily: "ui-monospace, SFMono-Regular, Menlo, monospace",
-  fontSize: 13,
-  cursorBlink: true,
-  theme: { background: "#0d0f13" },
+const shellTerminal = new ShellTerminal($("#terminal"), {
+  // Pick up files the shell writes into mounted folders.
+  onOutput: () => refreshSoon(800),
 });
-const fit = new FitAddon();
-terminal.loadAddon(fit);
-terminal.open($("#terminal"));
-fit.fit();
-new ResizeObserver(() => fit.fit()).observe($("#terminal"));
-terminal.writeln("\x1b[2mThe terminal opens once the container runtime has started.\x1b[0m");
+shellTerminal.terminal.writeln("\x1b[2mThe terminal opens once the container runtime has started.\x1b[0m");
 
-let pty: Pty | undefined;
-let shellGeneration = 0;
 let shellBuild: string | undefined;
-terminal.onData((data) => {
-  if (pty) void pty.write(data);
-  else if (data === "\r" && runtime && selectedBuild) void startShell(selectedBuild);
-});
-terminal.onResize(({ cols, rows }) => pty?.resize(cols, rows));
 
 function typeInTerminal(text: string): void {
-  terminal.focus();
-  if (pty) void pty.write(text);
+  shellTerminal.type(text);
 }
 
 async function startShell(build: string): Promise<void> {
   if (!runtime) return;
-  const generation = ++shellGeneration;
-  const previous = pty;
-  pty = undefined;
-  previous?.kill("HUP");
+  const current = runtime;
   shellBuild = build;
   $("#terminal-build").textContent = build;
-  terminal.reset();
-  terminal.writeln(`\x1b[2mStarting a shell in ${build}. Your files are in /data.\x1b[0m`);
-  try {
-    const shell = await runtime.shell(build, terminal.cols, terminal.rows);
-    if (generation !== shellGeneration) {
-      shell.kill("HUP");
-      return;
-    }
-    pty = shell;
-    const decoder = new TextDecoder();
-    await shell.output.pipeTo(new WritableStream({
-      write: (bytes) => {
-        terminal.write(decoder.decode(bytes, { stream: true }));
-        // Pick up files the shell writes into mounted folders.
-        refreshSoon(800);
-      },
-    }));
-  } catch (error) {
-    if (generation === shellGeneration) terminal.writeln(`\r\n\x1b[31m${errorText(error)}\x1b[0m`);
-  }
-  if (generation === shellGeneration) {
-    pty = undefined;
-    terminal.writeln("\r\n\x1b[2m[shell exited · press Enter for a new one]\x1b[0m");
-  }
+  await shellTerminal.start(build, (cols, rows) => current.shell(build, cols, rows));
 }
 $("#restart").addEventListener("click", () => selectedBuild && void startShell(selectedBuild));
 

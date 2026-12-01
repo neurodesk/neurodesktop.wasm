@@ -150,6 +150,13 @@ export class ContainerRuntime {
           mount --rbind /dev "$root/dev"
           mount -t tmpfs tmpfs "$root/tmp"
           mount --rbind ${WORK} "$root/data"
+          # Host commands (createKernel commands) are links to kwbox in /run/kw/bin.
+          if [ -d /run/kw/bin ] && [ -e /usr/bin/kwbox ]; then
+            mkdir -p "$root/run/kw" "$root/usr/bin"
+            mount --rbind /run/kw "$root/run/kw"
+            [ -e "$root/usr/bin/kwbox" ] || : > "$root/usr/bin/kwbox"
+            mount --bind /usr/bin/kwbox "$root/usr/bin/kwbox"
+          fi
         `, "sh", image, path]);
         if (result.exitCode !== 0) throw new Error(result.stderr.trim() || `Could not prepare ${build} (exit ${result.exitCode})`);
         return `${path}/root`;
@@ -158,6 +165,16 @@ export class ContainerRuntime {
       this.prepared.set(build, root);
     }
     return root;
+  }
+
+  /** Prepares a build's root file system and returns its path in the base system. */
+  prepare(build: string): Promise<string> {
+    return this.root(build);
+  }
+
+  /** Runs a shell script in the base system, outside every container. */
+  system(script: string, args: string[] = [], signal?: AbortSignal): Promise<{ exitCode: number | null; stdout: string; stderr: string }> {
+    return this.vm.exec("/bin/sh", ["-ec", script, "sh", ...args], { signal });
   }
 
   /** Runs one command in /data and reports which workspace files it changed. */
@@ -195,14 +212,17 @@ export class ContainerRuntime {
     return this.vm.spawn("chroot", [root, "/.singularity.d/actions/exec", ...argv], { pty: false, env: { HOME: "/data" } });
   }
 
-  /** An interactive shell inside the container, starting in /data. */
-  async shell(build: string, cols: number, rows: number): Promise<Pty> {
+  /**
+   * An interactive shell inside the container, starting in /data. `setup`
+   * is shell code run first, after the image's environment (to extend PATH, say).
+   */
+  async shell(build: string, cols: number, rows: number, setup = ""): Promise<Pty> {
     const root = await this.root(build);
     const tool = build.split("_")[0];
     return this.vm.spawn("chroot", [root, "/.singularity.d/actions/exec", "/bin/sh", "-c",
       // The image's environment scripts set their own PS1, so set ours after them.
-      'cd /data; export PS1="$1"; if command -v bash >/dev/null; then exec bash --norc -i; else exec sh -i; fi',
-      "sh", `\\[\\e[36m\\]${tool}\\[\\e[0m\\]:\\w\\$ `], { cols, rows, env: { HOME: "/data" } });
+      'cd /data; eval "$2"; export PS1="$1"; if command -v bash >/dev/null; then exec bash --norc -i; else exec sh -i; fi',
+      "sh", `\\[\\e[36m\\]${tool}\\[\\e[0m\\]:\\w\\$ `, setup], { cols, rows, env: { HOME: "/data" } });
   }
 
   async stop(): Promise<void> {

@@ -9,6 +9,8 @@ export interface ExplorerActions {
   renamed(from: string, to: string): void;
   deleted(path: string): void;
   error(message: string): void;
+  /** Buttons for the empty workspace hint; the app's own upload, example and notebook buttons by default. */
+  emptyActions?: { label: string; run: () => void }[];
 }
 
 const ICONS = {
@@ -144,11 +146,13 @@ export class Explorer {
     detail.textContent = "Files here are at /data in every container. Drop files anywhere in this panel, or:";
     const actions = document.createElement("div");
     actions.className = "empty-actions";
-    for (const [label, target] of [["Upload files", "#upload"], ["Add an example image", "#example"], ["New notebook", "#new-notebook"]]) {
+    const buttons = this.actions.emptyActions ?? [["Upload files", "#upload"], ["Add an example image", "#example"], ["New notebook", "#new-notebook"]]
+      .map(([label, target]) => ({ label, run: () => document.querySelector<HTMLButtonElement>(target)?.click() }));
+    for (const { label, run } of buttons) {
       const action = document.createElement("button");
       action.type = "button";
       action.textContent = label;
-      action.addEventListener("click", () => document.querySelector<HTMLButtonElement>(target)?.click());
+      action.addEventListener("click", run);
       actions.append(action);
     }
     hint.append(title, detail, actions);

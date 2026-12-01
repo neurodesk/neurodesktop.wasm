@@ -1,0 +1,16 @@
+{
+  "name": "neurodesk-edu-runtime",
+  "private": true,
+  "type": "module",
+  "description": "Runs NeurodeskEDU notebook cells in the browser, in Neurodesk containers from CVMFS",
+  "scripts": {
+    "check": "tsc --noEmit -p .",
+    "build": "tsc --noEmit -p . && vite build && vite build --config vite.loader.config.ts && BUNDLE=page vite build --config vite.loader.config.ts"
+  },
+  "dependencies": {
+    "@jupyterlab/coreutils": "6.2.5",
+    "@jupyterlite/kernel": "0.4.5",
+    "@jupyterlite/server": "0.4.5",
+    "@jupyterlite/server-extension": "0.4.5"
+  }
+}
