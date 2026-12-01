@@ -7,6 +7,23 @@ ADD --checksum=sha256:ea0104bb5ae6ea904bd0760f809f2297acf2a76efe92333b61231d69b6
 ADD --checksum=sha256:6928a77e354bf66ddae04f070c5e5bd6f3d177b9189fc91d0b15e35500dd1dba \
     https://deb.debian.org/debian/pool/main/f/fuse3/libfuse3-3_3.14.0-4_arm64.deb /libfuse3-3.deb
 
+# Xorg and LXSession both load Mesa at startup. Build the virgl driver
+# from the distro's patched source without the LLVM-backed hardware drivers.
+FROM ${DEBIAN} AS desktop-mesa
+WORKDIR /build
+RUN sed -i 's/^Types: deb$/Types: deb deb-src/' /etc/apt/sources.list.d/debian.sources \
+    && apt-get update && apt-get install -y --no-install-recommends \
+      build-essential meson ninja-build pkgconf flex bison python3-mako python3-ply python3-yaml python3-packaging \
+      libdrm-dev libexpat1-dev libx11-dev libx11-xcb-dev libxxf86vm-dev libxfixes-dev libxext-dev \
+      libxcb-glx0-dev libxcb-dri2-0-dev libxcb-dri3-dev libxcb-present-dev libxcb-randr0-dev \
+      libxcb-shm0-dev libxcb-sync-dev libxshmfence-dev libxrandr-dev libzstd-dev zlib1g-dev libglvnd-dev \
+    && apt-get source mesa && cd mesa-*/ \
+    && meson setup build --buildtype=release --prefix=/usr/local/lib/neurodesktop/mesa --libdir=lib \
+      -Dplatforms=x11 -Dgallium-drivers=virgl,softpipe -Dvulkan-drivers= -Dllvm=disabled \
+      -Dglx=dri -Degl=enabled -Dglvnd=enabled -Dgallium-va=disabled -Dgallium-vdpau=disabled \
+    && meson install -C build --strip \
+    && rm -rf /usr/local/lib/neurodesktop/mesa/lib/pkgconfig
+
 FROM ${DEBIAN} AS desktop
 
 RUN --mount=from=apptainer,source=/,target=/tmp/packages \
@@ -28,6 +45,7 @@ RUN --mount=from=apptainer,source=/,target=/tmp/packages \
     && sed -i 's|^wallpaper=.*|wallpaper=/usr/share/lxde/wallpapers/desktop_wallpaper.png|' /etc/xdg/pcmanfm/LXDE/pcmanfm.conf \
     && for helper in lxpolkit light-locker; do printf '[Desktop Entry]\nType=Application\nHidden=true\n' >"/etc/xdg/autostart/$helper.desktop"; done
 
+COPY --from=desktop-mesa /usr/local/lib/neurodesktop/mesa/lib/ /usr/local/lib/neurodesktop/mesa/lib/
 # Upstream Neurodesktop wallpaper, drawn inside the guest by PCManFM.
 COPY background.png /usr/share/lxde/wallpapers/desktop_wallpaper.png
 COPY --chmod=0755 kw-init /usr/local/sbin/kw-init

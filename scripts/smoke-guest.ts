@@ -22,6 +22,16 @@ try {
   assert.equal(display.exitCode, 0, display.stderr);
   assert(vm.display?.mode, "Xorg did not enable the virtio-gpu scanout");
   assert(vm.evdev?.tabletOpen && vm.evdev.keyboardOpen, "Xorg did not open the input devices");
+  const graphics = await command([`
+    set -e
+    for name in Xorg lxsession; do
+      pid=$(pgrep -xo "$name")
+      awk '/libLLVM|libgallium/ {print $NF}' "/proc/$pid/maps" | sort -u
+    done
+  `], "root");
+  assert.equal(graphics.exitCode, 0, graphics.stderr);
+  assert.match(graphics.stdout, /\/usr\/local\/lib\/neurodesktop\/mesa\/lib\/libgallium-/);
+  assert.doesNotMatch(graphics.stdout, /libLLVM|\/usr\/lib\/aarch64-linux-gnu\/libgallium/);
   const cpus = await command(["getconf _NPROCESSORS_ONLN"]);
   assert.equal(cpus.stdout.trim(), "4");
   const vnc = await command(["command -v Xtigervnc || pgrep -x Xtigervnc"]);

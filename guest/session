@@ -9,8 +9,11 @@ runuser -u user -- touch "$XAUTHORITY"
 cookie=$(tr -d - </proc/sys/kernel/random/uuid)
 runuser -u user -- xauth -f "$XAUTHORITY" add "$DISPLAY" MIT-MAGIC-COOKIE-1 "$cookie"
 
+# Use virgl for the desktop without mapping Debian's multi-driver Mesa and
+# LLVM into Xorg and LXSession. Apptainer starts its apps with a clean env.
+desktop_libs="/usr/local/lib/neurodesktop/mesa/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 export LIBGL_KOPPER_DISABLE=1
-/usr/lib/xorg/Xorg "$DISPLAY" -config kw-kms.conf -nolisten tcp -nocursor -noreset -auth "$XAUTHORITY" >/tmp/neurodesktop-Xorg.log 2>&1 &
+LD_LIBRARY_PATH="$desktop_libs" /usr/lib/xorg/Xorg "$DISPLAY" -config kw-kms.conf -nolisten tcp -nocursor -noreset -auth "$XAUTHORITY" >/tmp/neurodesktop-Xorg.log 2>&1 &
 server=$!
 trap 'kill "$server" 2>/dev/null || true' EXIT
 for ((i = 0; i < 600; i++)); do
@@ -21,7 +24,7 @@ for ((i = 0; i < 600; i++)); do
       while [[ ! -e "$XDG_RUNTIME_DIR/catalog-finished" ]]; do sleep 0.2; done
     fi
     export XDG_DATA_DIRS="/home/user/.local/share/neurodesk-arm64:${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"
-    runuser -u user -- dbus-run-session -- /bin/sh -c '
+    runuser -u user -- env LD_LIBRARY_PATH="$desktop_libs" dbus-run-session -- /bin/sh -c '
       printf "%s\n" "$DBUS_SESSION_BUS_ADDRESS" > "$XDG_RUNTIME_DIR/desktop-bus"
       exec startlxde
     '

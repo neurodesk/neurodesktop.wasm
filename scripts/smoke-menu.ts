@@ -137,14 +137,14 @@ print(f"GTK decoded all {len(icons)} distinct Neurodesk menu icons")
   await catalog.launch(shell.id);
   const terminalApp = await vm.exec("/bin/bash", ["-c", `
     for ((i=0; i<120; i++)); do
-      if pgrep -f -- "^/usr/bin/apptainer shell .*/$1.simg" >/dev/null; then exit 0; fi
+      # Wait for a process inside the container. The launcher appears before its first image read.
       for env in /proc/[0-9]*/environ; do
         grep -zFqx -- "APPTAINER_CONTAINER=$2/containers/$1/$1.simg" "$env" 2>/dev/null && exit 0
       done
       sleep 0.5
     done
     ps -ef >&2; exit 1
-  `, "shell-check", shell.id, mountPath], { user: "user", signal });
+  `, "shell-check", shell.id, mountPath], { user: "root", signal });
   assert.equal(terminalApp.exitCode, 0, terminalApp.stderr);
   assert(loading.has(shell.id));
 } finally {
