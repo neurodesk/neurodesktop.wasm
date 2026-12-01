@@ -1,0 +1,68 @@
+diff --git a/node_modules/unkernel/dist/_chunks/core.mjs b/node_modules/unkernel/dist/_chunks/core.mjs
+index 97543fa..78ba41b 100644
+--- a/node_modules/unkernel/dist/_chunks/core.mjs
++++ b/node_modules/unkernel/dist/_chunks/core.mjs
+@@ -11011,6 +11011,9 @@ var GpuRenderer = class {
+ 	#scanout = null;
+ 	#bitmap = null;
+ 	#drawn = -1;
++	// A display using drawFrame once per animation frame can collapse scanout flushes.
++	batchScanout = false;
++	#pendingScanout = null;
+ 	#hold = 0;
+ 	#floor = 0;
+ 	#waits = [];
+@@ -11121,6 +11124,10 @@ var GpuRenderer = class {
+ 	drawFrame(ctx, force = false) {
+ 		const s = this.#scanout;
+ 		if (!s) return null;
++		if (this.#pendingScanout === s) {
++			this.#pendingScanout = null;
++			this.#present();
++		}
+ 		if (!this.#bitmap || !force && this.#drawn === s.seq) return false;
+ 		ctx.drawImage(this.#bitmap, 0, 0);
+ 		this.#drawn = s.seq;
+@@ -11294,7 +11301,13 @@ var GpuRenderer = class {
+ 				break;
+ 			}
+ 			case GPU_CMD.RESOURCE_FLUSH:
+-				if (this.#scanout?.resource === dv.getUint32(40, true)) this.#present();
++				if (this.#scanout?.resource === dv.getUint32(40, true)) {
++					if (this.batchScanout) {
++						// Retain the guest's GPU backpressure even when the tab is hidden.
++						this.#hold = c.gpu.fence();
++						this.#pendingScanout = this.#scanout;
++					} else this.#present();
++				}
+ 				break;
+ 			case GPU_CMD.TRANSFER_FROM_HOST_3D: {
+ 				const n = req.readLen ?? 0;
+@@ -11535,7 +11548,14 @@ var GpuRenderer = class {
+ 				...s,
+ 				seq: was?.seq ?? 0
+ 			};
++			if (this.batchScanout) {
++				this.#bitmap?.close();
++				this.#bitmap = null;
++				this.#drawn = -1;
++			}
+ 		}
++		// A reset, page flip, resize or resource release invalidates the old pending scanout.
++		this.#pendingScanout = null;
+ 		try {
+ 			this.onFrame?.();
+ 		} catch {}
+diff --git a/node_modules/unkernel/dist/_chunks/index.d.mts b/node_modules/unkernel/dist/_chunks/index.d.mts
+index 7409b9d..eee8c24 100644
+--- a/node_modules/unkernel/dist/_chunks/index.d.mts
++++ b/node_modules/unkernel/dist/_chunks/index.d.mts
+@@ -6980,6 +6980,8 @@ interface GpuScanout {
+  */
+ declare class GpuRenderer {
+   #private;
++  /** Materialize the latest flushed scanout when drawFrame is called by the display. */
++  batchScanout: boolean;
+   /** The capsets and the format table once the renderer is up (after start()); rejects if it cannot be. */
+   readonly init: Promise<GpuInit>;
+   stats: GpuRendererStats;

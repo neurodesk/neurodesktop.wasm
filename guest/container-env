@@ -1,0 +1,6 @@
+export NEURODESK_CONTAINER_RUNTIME=/usr/bin/apptainer
+export NEURODESKTOP_LOCAL_CONTAINERS=/neurodesktop-storage/containers
+export APPTAINER_USERNS=true
+export APPTAINER_HOME="${APPTAINER_HOME:-$HOME}"
+export APPTAINER_BINDPATH="${APPTAINER_BINDPATH:-/data,/mnt,/neurodesktop-storage,/tmp,/cvmfs,/usr/lib/kw/libvulkan_kw.so:/usr/lib/kw/libvulkan_kw.so:ro,/usr/share/vulkan/icd.d/kw_icd.json:/usr/share/vulkan/icd.d/kw_icd.json:ro}"
+export LIBGL_KOPPER_DISABLE=1

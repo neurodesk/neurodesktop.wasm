@@ -1,2 +1,15 @@
 . /usr/share/lmod/lmod/init/bash
-module use /opt/neurodesk/modules
+export LMOD_AVAIL_EXTENSIONS=${LMOD_AVAIL_EXTENSIONS:-no}
+catalog="$HOME/.local/share/neurodesk-arm64"
+export LMOD_MODULERCFILE="$catalog/aliases.lua"
+for dir in "$catalog"/catalog/* /neurodesktop-storage/containers/modules; do
+    if [ -d "$dir" ]; then
+        case ":${MODULEPATH:-}:" in
+            *":$dir:"*) ;;
+            *) MODULEPATH="$dir${MODULEPATH:+:$MODULEPATH}" ;;
+        esac
+    fi
+done
+export MODULEPATH
+unset dir catalog
+. /usr/local/lib/neurodesktop-container-env

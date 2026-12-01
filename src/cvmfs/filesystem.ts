@@ -1,3 +1,4 @@
+import type { CvmfsActivity } from "./activity.ts";
 import { md5 } from "@noble/hashes/legacy.js";
 import type { Database, SqlJsStatic, SqlValue } from "sql.js";
 import type { Fs, FsAttr, FsDirEntry, FsFile, FsFileType, FsOpenFlags } from "unkernel";
@@ -77,6 +78,8 @@ function rows(db: Database, query: string, params: SqlValue[] = []): SqlValue[][
 
 interface Catalog { db: Database; bytes: number }
 
+interface ResolvedEntry { hash: string; root: string; node: Entry }
+
 interface Chunk { offset: number; size: number; hash: string }
 
 export interface CvmfsOptions {
@@ -87,6 +90,7 @@ export interface CvmfsOptions {
   masterKey: string;
   sqlite: SqlJsStatic;
   fetch?: typeof fetch;
+  activity?: CvmfsActivity;
 }
 
 /** Read-only CVMFS revision served through Unkernel's host filesystem interface. */
@@ -95,6 +99,9 @@ export class Cvmfs implements Fs {
   private readonly sqlite: SqlJsStatic;
   private readonly store: ObjectStore;
   private readonly catalogs = new Map<string, Catalog>();
+  // The mount pins one signed revision, so a resolved path stays valid even
+  // if the underlying SQLite catalog is evicted and opened again.
+  private readonly paths = new Map<string, ResolvedEntry>();
   private catalogBytes = 0;
   private closed = false;
 
@@ -118,8 +125,8 @@ export class Cvmfs implements Fs {
     for (const mirror of mirrors) {
       let filesystem: Cvmfs | undefined;
       try {
-        const snapshot = await verifiedSnapshot(mirror, options.repository, options.masterKey, fetcher);
-        const store = new ObjectStore([mirror, ...mirrors.filter((url) => url !== mirror)], fetcher);
+        const snapshot = await verifiedSnapshot(mirror, options.repository, options.masterKey, fetcher, options.activity);
+        const store = new ObjectStore([mirror, ...mirrors.filter((url) => url !== mirror)], fetcher, options.activity);
         filesystem = new Cvmfs(snapshot, options.sqlite, store);
         const root = await filesystem.getattr("/");
         if (root.type !== "dir") throw new Error("CVMFS root is not a directory");
@@ -136,7 +143,7 @@ export class Cvmfs implements Fs {
     if (this.closed) throw fsError("ESTALE", root || "/");
     let catalog = this.catalogs.get(hash);
     if (!catalog) {
-      const bytes = await this.store.get(hash, "C");
+      const bytes = await this.store.get(`Catalog · ${root || "/"}`, hash, "C");
       if (this.closed) throw fsError("ESTALE", root || "/");
       catalog = this.catalogs.get(hash);
       if (!catalog) {
@@ -166,7 +173,15 @@ export class Cvmfs implements Fs {
     return query(catalog.db);
   }
 
-  private async lookup(path: string): Promise<{ hash: string; root: string; node: Entry }> {
+  private remember(path: string, entry: ResolvedEntry) {
+    this.paths.set(path, entry);
+    if (this.paths.size > 16_384) this.paths.delete(this.paths.keys().next().value!);
+  }
+
+  private async lookup(path: string): Promise<ResolvedEntry> {
+    if (this.closed) throw fsError("ESTALE", path);
+    const cached = this.paths.get(path);
+    if (cached) return cached;
     if (path !== "/" && (!path.startsWith("/") || path.slice(1).split("/").some((part) => !part || part === "." || part === ".." || part.includes("\0")))) {
       throw fsError("EINVAL", path);
     }
@@ -176,6 +191,13 @@ export class Cvmfs implements Fs {
     const parts = path === "/" ? [""] : path.slice(1).split("/");
     for (const [index, part] of parts.entries()) {
       prefix += `/${part}`;
+      const parent = this.paths.get(prefix);
+      if (parent) {
+        if (index === parts.length - 1) return parent;
+        if (fileType(parent.node.mode) !== "dir") throw fsError("ENOTDIR", prefix);
+        ({ hash, root } = parent);
+        continue;
+      }
       const { node, nested } = await this.catalog(hash, root, (db) => {
         const row = rows(db, `SELECT ${ENTRY_COLUMNS} FROM catalog WHERE ${PATH_EQ}`, pathKey(prefix))[0];
         if (!row) throw fsError("ENOENT", prefix);
@@ -188,14 +210,10 @@ export class Cvmfs implements Fs {
         if (typeof nested !== "string") throw new Error(`Missing CVMFS nested catalog for ${prefix}`);
         hash = checkedHash(nested);
         root = prefix;
-        if (index === parts.length - 1) {
-          // At a boundary the parent row carries the directory metadata, so
-          // stat need not fetch the child catalog before the first traversal.
-          return { hash, root, node };
-        }
-      } else if (index === parts.length - 1) {
-        return { hash, root, node };
       }
+      const resolved = { hash, root, node };
+      this.remember(prefix, resolved);
+      if (index === parts.length - 1) return resolved;
       if (fileType(node.mode) !== "dir") throw fsError("ENOTDIR", prefix);
     }
     throw fsError("ENOENT", path);
@@ -269,7 +287,7 @@ export class Cvmfs implements Fs {
         const start = Math.max(offset, chunk.offset);
         const stop = Math.min(end, chunk.offset + chunk.size);
         if (start >= stop) continue;
-        const bytes = await this.store.get(chunk.hash, chunked ? "P" : "", compression);
+        const bytes = await this.store.get(path, chunk.hash, chunked ? "P" : "", compression);
         if (bytes.length !== chunk.size) throw fsError("EIO", path);
         result.set(bytes.subarray(start - chunk.offset, stop - chunk.offset), start - offset);
       }
@@ -281,6 +299,7 @@ export class Cvmfs implements Fs {
     this.closed = true;
     for (const { db } of this.catalogs.values()) db.close();
     this.catalogs.clear();
+    this.paths.clear();
     this.catalogBytes = 0;
     this.store.close();
   }
