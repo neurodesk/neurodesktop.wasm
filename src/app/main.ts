@@ -89,6 +89,7 @@ async function openFile(path: string, mode?: "edit" | "view", focus = false): Pr
   const save = async (contents: Uint8Array) => {
     try {
       await workspace.write(path, contents);
+      where.textContent = `/data/${path} · ${formatSize(contents.length)}`;
       dirty.textContent = "";
       label?.classList.remove("unsaved");
       refreshSoon();
@@ -97,7 +98,7 @@ async function openFile(path: string, mode?: "edit" | "view", focus = false): Pr
     }
   };
   const view = editing
-    ? editor(bytes, (contents) => void save(contents), (changed) => {
+    ? editor(name, bytes, (contents) => void save(contents), (changed) => {
       dirty.textContent = changed ? "● unsaved · Ctrl+S saves" : "";
       label?.classList.toggle("unsaved", changed);
     })
@@ -114,8 +115,7 @@ async function openFile(path: string, mode?: "edit" | "view", focus = false): Pr
   download.download = name;
   bar.append(where, dirty);
   if (editing) {
-    bar.append(button("Save", "Save (Ctrl+S)", () => (view.element as HTMLTextAreaElement).dispatchEvent(
-      new KeyboardEvent("keydown", { key: "s", ctrlKey: true }))));
+    bar.append(button("Save", "Save (Ctrl+S)", () => (view as ReturnType<typeof editor>).save()));
     if (PREVIEW.test(name)) bar.append(button("Preview", "Show the rendered file", () => void openFile(path, "view")));
   } else if (canEdit) {
     bar.append(button("Edit", "Edit as text", () => void openFile(path, "edit", true)));
@@ -149,7 +149,7 @@ async function openFile(path: string, mode?: "edit" | "view", focus = false): Pr
     tabs.set(path, { path, tab, panel, view });
   }
   activate(path);
-  if (focus && editing) view.element.focus();
+  if (focus && editing) view.focus?.();
 }
 
 // Explorer.

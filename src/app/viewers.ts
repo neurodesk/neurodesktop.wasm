@@ -1,8 +1,16 @@
 import { Niivue } from "@niivue/niivue";
+import { indentWithTab } from "@codemirror/commands";
+import { LanguageDescription } from "@codemirror/language";
+import { languages } from "@codemirror/language-data";
+import { Compartment, EditorState } from "@codemirror/state";
+import { oneDark } from "@codemirror/theme-one-dark";
+import { EditorView, keymap } from "@codemirror/view";
+import { basicSetup } from "codemirror";
 import { marked } from "marked";
 
 export interface View {
   element: HTMLElement;
+  focus?: () => void;
   /** Called when the tab becomes visible. */
   shown?: () => void;
   dispose?: () => void;
@@ -176,25 +184,46 @@ export function editable(name: string, bytes: Uint8Array): boolean {
     (TEXT.test(name) || /\.html?$/i.test(name) || looksLikeText(bytes));
 }
 
-/** A plain text editor. `save` receives the new contents (Ctrl+S or ⌘S also saves). */
-export function editor(bytes: Uint8Array, save: (bytes: Uint8Array) => void, changed: (dirty: boolean) => void): View {
-  const element = document.createElement("textarea");
+/**
+ * A code editor with syntax highlighting chosen by file name. `save`
+ * receives the new contents (Ctrl+S or ⌘S).
+ */
+export function editor(name: string, bytes: Uint8Array, save: (bytes: Uint8Array) => void, changed: (dirty: boolean) => void): View & { save(): void } {
+  const element = document.createElement("div");
   element.className = "view-editor";
-  element.spellcheck = false;
-  element.value = new TextDecoder().decode(bytes);
-  let saved = element.value;
-  element.addEventListener("input", () => changed(element.value !== saved));
-  element.addEventListener("keydown", (event) => {
-    if (event.key === "Tab") {
-      event.preventDefault();
-      element.setRangeText("\t", element.selectionStart, element.selectionEnd, "end");
-      changed(element.value !== saved);
-    } else if (event.key === "s" && (event.ctrlKey || event.metaKey)) {
-      event.preventDefault();
-      saved = element.value;
-      save(new TextEncoder().encode(saved));
-      changed(false);
-    }
+  const language = new Compartment();
+  let saved = "";
+  const doSave = () => {
+    saved = view.state.doc.toString();
+    save(new TextEncoder().encode(saved));
+    changed(false);
+    return true;
+  };
+  const view = new EditorView({
+    parent: element,
+    state: EditorState.create({
+      doc: new TextDecoder().decode(bytes),
+      extensions: [
+        basicSetup,
+        oneDark,
+        keymap.of([indentWithTab, { key: "Mod-s", run: doSave, preventDefault: true }]),
+        language.of([]),
+        EditorView.updateListener.of((update) => {
+          if (update.docChanged) changed(update.state.doc.toString() !== saved);
+        }),
+      ],
+    }),
   });
-  return { element };
+  saved = view.state.doc.toString();
+  // Shell scripts without an extension are common in containers.
+  const description = LanguageDescription.matchFilename(languages, name) ??
+    (/^#!.*\b(ba|z|da)?sh\b/.test(saved) ? LanguageDescription.matchLanguageName(languages, "shell") : null);
+  void description?.load().then((support) => view.dispatch({ effects: language.reconfigure(support) }));
+  return {
+    element,
+    shown: () => view.requestMeasure(),
+    dispose: () => view.destroy(),
+    save: () => void doSave(),
+    focus: () => view.focus(),
+  } as View & { save(): void };
 }

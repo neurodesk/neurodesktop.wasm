@@ -276,16 +276,8 @@ summary { cursor: pointer; color: var(--muted); }
 }
 
 #containers > * { flex-shrink: 0; }
-.view-editor {
-  width: 100%;
-  height: 100%;
-  padding: 8px;
-  border: 0;
-  resize: none;
-  outline: none;
-  background: var(--bg);
-  color: var(--text);
-  font: 12px/1.5 var(--mono);
-  tab-size: 4;
-}
+.view-editor { min-height: 0; overflow: hidden; }
+.view-editor .cm-editor { height: 100%; font-size: 13px; }
+.view-editor .cm-editor.cm-focused { outline: none; }
+.view-editor .cm-scroller { font-family: var(--mono); }
 .panel-bar .dirty { color: #f5c46b; font-size: 12px; }
