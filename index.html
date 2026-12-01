@@ -17,6 +17,11 @@
         <span class="visually-hidden">(opens neurodesk.org in a new tab)</span>
       </a>
       <div class="controls">
+        <button id="apps-open" type="button" aria-haspopup="dialog" data-ready="false" data-downloading="false">
+          <svg aria-hidden="true" viewBox="0 0 16 16" width="16" height="16"><path d="M2 2h5v5H2V2Zm7 0h5v5H9V2ZM2 9h5v5H2V9Zm7 0h5v5H9V9Z" fill="currentColor"/></svg>
+          <span class="summary-label">Applications</span><span id="apps-open-state" class="visually-hidden"></span>
+          <span class="apps-dot" aria-hidden="true"></span>
+        </button>
         <button id="share" type="button" hidden>Share folder</button>
         <details id="transfers" name="toolbar-panel" data-active="false">
           <summary>
@@ -54,26 +59,57 @@
     </header>
     <dialog id="cache-manager" aria-labelledby="cache-heading">
       <header><h2 id="cache-heading">CVMFS cache</h2><button id="cache-close" type="button">Close</button></header>
-      <nav aria-label="Cache views">
-        <button id="cache-containers-tab" type="button" aria-pressed="true">Containers</button>
-        <button id="cache-entries-tab" type="button" aria-pressed="false">Cached objects</button>
-      </nav>
-      <section id="cache-containers">
-        <label for="cache-build">Arm64 container build</label>
-        <select id="cache-build" disabled><option value="">Loading builds…</option></select>
-        <p id="cache-description">Download the full Apptainer container to this browser for later sessions.</p>
-        <progress id="cache-progress" hidden aria-label="Container download"></progress>
-        <p id="cache-status" role="status"></p>
-        <button id="cache-download" type="button" disabled>Download container</button>
-        <button id="cache-cancel" type="button" hidden>Cancel</button>
-      </section>
-      <section id="cache-entries" hidden>
+      <section id="cache-entries">
         <label for="cache-filter">Filter by path prefix</label>
         <input id="cache-filter" type="search" placeholder="/containers/" autocomplete="off">
         <div class="cache-pagination"><span id="cache-count" role="status"></span><button id="cache-refresh" type="button">Refresh</button></div>
         <ul id="cache-list"></ul>
         <div class="cache-pagination"><button id="cache-prev" type="button">Previous</button><button id="cache-next" type="button">Next</button></div>
       </section>
+    </dialog>
+    <dialog id="apps" aria-labelledby="apps-heading" data-view="list">
+      <header>
+        <h2 id="apps-heading">Applications</h2>
+        <button id="apps-close" type="button">Close</button>
+      </header>
+      <div class="apps-layout">
+        <div class="apps-browse">
+          <label for="apps-search" class="visually-hidden">Search applications</label>
+          <input id="apps-search" type="search" placeholder="Search applications, versions or builds" autocomplete="off" spellcheck="false" disabled>
+          <p id="apps-count" role="status"></p>
+          <ul id="apps-list" aria-label="Applications"></ul>
+          <button id="apps-cache" type="button" class="link">Manage cached objects</button>
+        </div>
+        <p id="apps-placeholder">Choose an application to see its builds, launchers and commands.</p>
+        <section id="apps-detail" aria-labelledby="apps-name" hidden>
+          <button id="apps-back" type="button" class="link">← All applications</button>
+          <h3 id="apps-name" tabindex="-1"></h3>
+          <div class="apps-field">
+            <label for="apps-build">Build</label>
+            <select id="apps-build"></select>
+            <code id="apps-build-id"></code>
+          </div>
+          <h4 id="apps-launchers-heading">Open in desktop</h4>
+          <ul id="apps-launchers" aria-labelledby="apps-launchers-heading"></ul>
+          <div class="apps-open-row">
+            <button id="apps-shell" type="button" class="primary">Open shell</button>
+            <span class="muted">Apptainer shell in LXTerminal</span>
+          </div>
+          <h4 id="apps-commands-heading">Commands</h4>
+          <p id="apps-commands-status" class="muted" role="status"></p>
+          <ul id="apps-commands" aria-labelledby="apps-commands-heading"></ul>
+          <h4>Local copy</h4>
+          <div class="apps-download">
+            <p id="apps-download-status" role="status"></p>
+            <p id="apps-download-summary" class="muted"></p>
+            <progress id="apps-progress" hidden aria-label="Container download"></progress>
+            <div class="apps-download-actions">
+              <button id="apps-download" type="button">Download container</button>
+              <button id="apps-cancel" type="button" hidden>Cancel</button>
+            </div>
+          </div>
+        </section>
+      </div>
     </dialog>
     <main id="workspace">
       <div id="desktop"><canvas id="screen" tabindex="0" aria-label="Neurodesktop LXDE session"></canvas></div>
@@ -83,6 +119,7 @@
         <progress id="boot-progress" value="0" max="8" aria-labelledby="status"></progress>
         <button id="retry" hidden type="button">Restart desktop</button>
       </section>
+      <section id="notices" aria-label="Notifications" aria-live="polite"></section>
     </main>
     <script type="module" src="/src/main.ts"></script>
   </body>

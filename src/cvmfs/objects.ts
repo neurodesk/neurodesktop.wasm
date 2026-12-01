@@ -100,7 +100,7 @@ export class ObjectStore {
     this.fetcher = fetcher;
   }
 
-  async get(path: string, hash: string, suffix: ObjectSuffix, compression = 0, requireStored = false) {
+  async get(path: string, hash: string, suffix: ObjectSuffix, compression = 0, requireStored = false, onMiss?: (path: string) => void) {
     this.abort.signal.throwIfAborted();
     checkedHash(hash);
     if (compression !== 0 && compression !== 1) throw new Error(`Unsupported CVMFS compression ${compression}`);
@@ -113,7 +113,7 @@ export class ObjectStore {
     }
     let pending = this.pending.get(key);
     if (!pending) {
-      pending = this.load(path, hash, suffix, compression, key).then(loaded => {
+      pending = this.load(path, hash, suffix, compression, key, onMiss).then(loaded => {
         this.abort.signal.throwIfAborted();
         this.bytes -= this.cache.get(key)?.bytes.length ?? 0;
         this.cache.set(key, loaded);
@@ -132,7 +132,7 @@ export class ObjectStore {
     return loaded.bytes;
   }
 
-  private async load(path: string, hash: string, suffix: ObjectSuffix, compression: number, key: string): Promise<Loaded> {
+  private async load(path: string, hash: string, suffix: ObjectSuffix, compression: number, key: string, onMiss?: (path: string) => void): Promise<Loaded> {
     const disk = this.disk;
     if (disk) {
       try {
@@ -140,6 +140,7 @@ export class ObjectStore {
         if (local) return { bytes: await decodeObject(local, hash, compression), stored: true };
       } catch { /* Recover an unavailable or damaged local object from a mirror. */ }
     }
+    onMiss?.(path);
     const errors: unknown[] = [];
     for (const mirror of this.mirrors) {
       let body: Uint8Array<ArrayBuffer>;

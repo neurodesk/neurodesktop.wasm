@@ -1,0 +1,74 @@
+import type { KernelHandle } from "unkernel/web";
+import { arm64Build, type Cvmfs } from "./cvmfs/filesystem.ts";
+
+export interface ApplicationBuild {
+  id: string;
+  name: string;
+  version: string;
+  date: string;
+  launchers: { label: string; id: string }[];
+}
+
+export interface ApplicationCatalog {
+  builds: ApplicationBuild[];
+  commands(build: string): Promise<string[]>;
+  launch(build: string, launcherId?: string): Promise<void>;
+}
+
+const installed = "/home/user/.local/share/neurodesk-arm64";
+const runtimeDir = "/run/user/1000";
+
+async function publishedCommands(fs: Cvmfs, build: string) {
+  // commands.txt is Neurocommand's public list of transparent wrappers.
+  // Older builds may only publish the raw inventory.
+  for (const name of ["commands.txt", "commands_raw.txt"]) {
+    const path = `/containers/${build}/${name}`;
+    try {
+      const attr = await fs.getattr(path);
+      const file = await fs.open(path, { read: true, write: false, append: false, truncate: false });
+      const text = new TextDecoder().decode(await file.read(0, attr.size ?? 0));
+      return Array.from(new Set(text.split(/\r?\n/).map(line => line.trim()).filter(Boolean))).sort();
+    } catch (error) {
+      if ((error as { code?: string }).code !== "ENOENT") throw error;
+    }
+  }
+  return [];
+}
+
+export async function createApplicationCatalog(vm: KernelHandle, fs: Cvmfs): Promise<ApplicationCatalog> {
+  const manifest = await vm.exec("/bin/cat", [installed + "/applications.json"], { user: "user" });
+  if (manifest.exitCode !== 0) throw new Error(manifest.stderr || "The guest application list is unavailable.");
+  const builds: ApplicationBuild[] = JSON.parse(manifest.stdout);
+  const byId = new Map(builds.map(build => [build.id, build]));
+  function resolve(id: string) {
+    const build = byId.get(id);
+    if (!build || !arm64Build.test(id)) throw new Error("Unknown arm64 build.");
+    return build;
+  }
+  return {
+    builds,
+    commands(id) { return publishedCommands(fs, resolve(id).id); },
+    async launch(id, launcherId) {
+      const build = resolve(id);
+      let entry = `${installed}/shells/${id}.desktop`;
+      if (launcherId !== undefined) {
+        if (launcherId.includes("/") || !build.launchers.some(row => row.id === launcherId)) {
+          throw new Error("Unknown application launcher for this build.");
+        }
+        entry = `${installed}/applications/${launcherId}`;
+      }
+      // GUI children can outlive gio. Keep their inherited descriptors out of
+      // the VM command channel, and return gio's startup errors to the library.
+      const result = await vm.exec("/bin/sh", ["-ec", `
+        export DBUS_SESSION_BUS_ADDRESS="$(cat "$XDG_RUNTIME_DIR/desktop-bus")"
+        output=$(mktemp)
+        trap 'rm -f "$output"' EXIT
+        cd "$HOME"
+        /usr/bin/gio launch "$1" </dev/null >"$output" 2>&1 || { cat "$output" >&2; exit 1; }
+      `, "neurodesk-launch", entry], {
+        user: "user", env: { DISPLAY: ":0", XAUTHORITY: runtimeDir + "/Xauthority", XDG_RUNTIME_DIR: runtimeDir },
+      });
+      if (result.exitCode !== 0) throw new Error(result.stderr.trim() || "The desktop could not launch this application.");
+    },
+  };
+}

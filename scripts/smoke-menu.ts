@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import initSqlJs from "sql.js";
 import { createKernel } from "unkernel/node";
 import { Cvmfs } from "../src/cvmfs/filesystem.ts";
+import { createApplicationCatalog } from "../src/applications.ts";
 import { masterKey, mirrors, mountPath, niftyReg, repository } from "../src/repository.ts";
 
 const signal = AbortSignal.timeout(240_000);
@@ -11,7 +12,8 @@ const vm = await createKernel({
 void vm.output.pipeTo(new WritableStream({ write() {} })).catch(() => {});
 
 try {
-  const fs = await Cvmfs.open({ repository, mirrors, masterKey, sqlite: await initSqlJs() });
+  const loading = new Set<string>();
+  const fs = await Cvmfs.open({ repository, mirrors, masterKey, sqlite: await initSqlJs(), onContainerLoading: id => loading.add(id) });
   const versions = new Set<string>();
   for (const { name, type } of await fs.readdir("/containers")) {
     const parts = /^(.+)_arm64_([^_]+)_\d{8}$/.exec(name) ?? /^(.+)_([^_]+)_arm64_\d{8}$/.exec(name);
@@ -30,6 +32,10 @@ try {
   assert.equal(panel.exitCode, 0, "LXPanel did not create its menu cache");
   const menu = await vm.exec("/usr/local/libexec/neurodesk-menu", [], { user: "user", signal });
   assert.equal(menu.exitCode, 0, menu.stderr);
+  const catalog = await createApplicationCatalog(vm, fs);
+  assert.deepEqual(new Set(catalog.builds.map(b => b.name + "_arm64/" + b.version)), versions);
+  assert((await catalog.commands(niftyReg)).includes("reg_aladin"));
+  assert.equal(loading.size, 0, "Catalog setup and reading commands must not trigger a download offer");
   const available = await vm.exec("/bin/bash", ["-ic", "ml -t av 2>&1"], { user: "user", signal });
   assert.equal(available.exitCode, 0, available.stderr);
   const modules = new Set(available.stdout.split("\n").map(line => line.trim()).filter(line => /^[\w.+-]+_arm64\/[^\s(@]+$/.test(line)));
@@ -98,13 +104,11 @@ print(f"GTK decoded all {len(icons)} distinct Neurodesk menu icons")
   await terminal.write('printf "APPTAINER_PATH=%s\\n" "$APPTAINER_CONTAINER"\nexit\n');
   assert((await terminalOutput).includes(`APPTAINER_PATH=${mountPath}/containers/${niftyReg}/${niftyReg}.simg`));
 
+  const sigviewer = catalog.builds.find(build => build.launchers.some(row => row.id.startsWith("sigviewergui-")))!;
+  await catalog.launch(sigviewer.id, sigviewer.launchers.find(row => row.id.startsWith("sigviewergui-"))!.id);
   const gui = await vm.exec("/bin/bash", ["-c", `
     set -eu
     export DISPLAY=:0 XAUTHORITY=/run/user/1000/Xauthority
-    launcher=$(find "$HOME/.local/share/neurodesk-arm64/applications" -name 'sigviewergui-sigviewer_arm64-*.desktop' -print -quit)
-    test -n "$launcher"
-    # Run the published desktop entry, including its interactive shell environment.
-    gio launch "$launcher" </dev/null >/tmp/gui-launch.log 2>&1 || { cat /tmp/gui-launch.log >&2; exit 1; }
     for ((i = 0; i < 150; i++)); do
       for window in $(xprop -root _NET_CLIENT_LIST | grep -oE '0x[a-f0-9]+'); do
         info=$(xprop -id "$window" WM_CLASS _NET_WM_NAME)
@@ -120,6 +124,21 @@ print(f"GTK decoded all {len(icons)} distinct Neurodesk menu icons")
   `], { user: "user", signal });
   assert.equal(gui.exitCode, 0, gui.stderr);
   console.log(gui.stdout.trim());
+  assert(loading.has(sigviewer.id), "GUI launch must detect demand reads inside the selected build");
+  const shell = catalog.builds.find(build => build.name === "workshopdemo")!;
+  await catalog.launch(shell.id);
+  const terminalApp = await vm.exec("/bin/bash", ["-c", `
+    for ((i=0; i<120; i++)); do
+      if pgrep -f -- "^/usr/bin/apptainer shell .*/$1.simg" >/dev/null; then exit 0; fi
+      for env in /proc/[0-9]*/environ; do
+        grep -zFqx -- "APPTAINER_CONTAINER=$2/containers/$1/$1.simg" "$env" 2>/dev/null && exit 0
+      done
+      sleep 0.5
+    done
+    ps -ef >&2; exit 1
+  `, "shell-check", shell.id, mountPath], { user: "user", signal });
+  assert.equal(terminalApp.exitCode, 0, terminalApp.stderr);
+  assert(loading.has(shell.id));
 } finally {
   await vm.stop();
 }

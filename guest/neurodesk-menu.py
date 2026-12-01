@@ -47,6 +47,10 @@ def install(stage):
     from artifact_renderer import load_bundles, render_bundle
 
     builds = inventory()
+    library = {
+        build: {"id": build, "name": tool, "version": version, "date": date, "launchers": []}
+        for (tool, version), dates in sorted(builds.items()) for date, build in sorted(dates.items())
+    }
     catalog = json.loads((COMMAND / "apps.json").read_text())
     # fetch_and_run adds <repository>/containers/modules when present. Give it
     # only the native images so its child shells retain the arm64 MODULEPATH.
@@ -101,6 +105,14 @@ def install(stage):
     ET.SubElement(root, "AppDir").text = str(DATA / "applications")
     for directory in ("directories", "applications", "icons", "bin"):
         (stage / directory).mkdir()
+    # Use the same desktop launch mechanism for an exact dated build, including
+    # historical builds without a Neurocommand menu entry.
+    shells = stage / "shells"
+    shells.mkdir()
+    for build in library:
+        (shells / (build + ".desktop")).write_text(
+            f"[Desktop Entry]\nType=Application\nName={build}\nTerminal=true\n"
+            f"Exec=/usr/local/libexec/neurodesk-container shell {build}\n")
     icon_sources = {icon.name: icon for icon in (COMMAND / "icons").glob("*.png")}
     used_icons = {}
 
@@ -171,6 +183,8 @@ def install(stage):
             args = [launcher, action, build, *options, *shlex.split(app.command)]
             script = 'exec ' + shlex.join(args) + ' "$@"' if app.command else published_shell(package, app.container_version)
             add(app, script, ["all applications", *record.get("categories", [])], tool)
+            if app.command:
+                library[build]["launchers"].append({"id": app.desktop_path.name, "label": app.display_name})
 
     for (tool, version), dates in builds.items():
         for date, build in dates.items():
@@ -218,6 +232,7 @@ def install(stage):
 
     with ThreadPoolExecutor(max_workers=6) as workers:
         list(workers.map(copy_icon, sorted(used_icons.items())))
+    (stage / "applications.json").write_text(json.dumps(list(library.values()), separators=(",", ":")))
     print(f"{len(builds)} arm64 tool versions from {sum(map(len, builds.values()))} builds", flush=True)
     return ET.tostring(tree, encoding="utf-8", xml_declaration=True)
 

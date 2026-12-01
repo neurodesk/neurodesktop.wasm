@@ -15,12 +15,16 @@ const store = new ObjectStore(["https://mirror.invalid"], async () => {
   return new Response(compressed);
 }, undefined, disk);
 const file = "/containers/test/file";
-await Promise.all([store.get(file, hash, ""), store.get(file, hash, "")]);
+const missed: string[] = [];
+const onMiss = (path: string) => missed.push(path);
+await Promise.all([store.get(file, hash, "", 0, false, onMiss), store.get(file, hash, "", 0, false, onMiss)]);
 assert.equal(fetches, 1);
+assert.deepEqual(missed, [file]);
 store.close();
 
 const warm = new ObjectStore(["https://offline.invalid"], async () => { throw Error("Offline"); }, undefined, disk);
-assert.deepEqual(await warm.get(file, hash, "", 0, true), contents);
+assert.deepEqual(await warm.get(file, hash, "", 0, false, onMiss), contents);
+assert.deepEqual(missed, [file], "A durable hit must not offer a container download");
 const entry = (await disk.page("/containers/")).rows[0];
 assert.deepEqual(entry, { key: objectKey(hash, "", 0), path: file, bytes: compressed.length });
 assert.equal((await disk.page("/other")).count, 0);

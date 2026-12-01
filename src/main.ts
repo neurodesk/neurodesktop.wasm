@@ -1,4 +1,5 @@
 import { setupCacheManager } from "./cache-manager.ts";
+import { createApplicationCatalog } from "./applications.ts";
 import { transferIndicator } from "./transfers.ts";
 import { attachDesktop, desktopSize } from "./display.ts";
 import { bootProgress } from "./boot-progress.ts";
@@ -40,11 +41,12 @@ function errorText(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-async function mountRepository(vm: KernelHandle): Promise<void> {
+async function mountRepository(vm: KernelHandle): Promise<Cvmfs | undefined> {
   let fs: Cvmfs | undefined;
   try {
     const sqlite = await initSqlJs({ locateFile: () => sqliteWasm });
-    fs = await Cvmfs.open({ repository, mirrors, masterKey, sqlite, activity, disk: await cacheManager.storage });
+    fs = await Cvmfs.open({ repository, mirrors, masterKey, sqlite, activity, disk: await cacheManager.storage,
+      onContainerLoading: build => cacheManager.containerLoading(build) });
     progress.finish("repository");
     await vm.mount(mountPath, fs, { readOnly: true, timeout: 180_000 });
     progress.finish("mount");
@@ -67,6 +69,7 @@ async function mountRepository(vm: KernelHandle): Promise<void> {
     if (menu.stderr) appendLog(`\n${menu.stderr}`);
     if (menu.exitCode !== 0) throw new Error(`Neurodesk menu setup exited with code ${menu.exitCode}`);
     repoStatus.textContent = `CVMFS · revision ${fs.snapshot.revision}`;
+    return fs;
   } catch (error) {
     repoStatus.textContent = "Application catalog unavailable";
     appendLog(`\n${errorText(error)}\n`);
@@ -140,7 +143,7 @@ async function boot(): Promise<void> {
       user: "root", signal: session.signal,
     }).then(result => { if (result.exitCode) appendLog(result.stderr); }).catch(error => appendLog(errorText(error)));
     progress.finish("kernel", "vm", "guest");
-    await mountRepository(vm);
+    const filesystem = await mountRepository(vm);
     const panel = await vm.exec("/bin/bash", ["-c", `
       set -e
       touch /run/user/1000/catalog-finished
@@ -157,6 +160,13 @@ async function boot(): Promise<void> {
     enableFolderSharing(vm, appendLog);
     overlay.hidden = true;
     canvas.focus();
+    if (filesystem) {
+      try { cacheManager.desktopReady(await createApplicationCatalog(vm, filesystem)); }
+      catch (error) {
+        cacheManager.disconnected();
+        appendLog(`\nApplication library unavailable: ${errorText(error)}\n`);
+      }
+    } else cacheManager.disconnected();
   } catch (error) {
     fail(bootDeadline.signal.reason ?? error);
   } finally {

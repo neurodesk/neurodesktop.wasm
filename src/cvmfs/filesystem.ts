@@ -124,6 +124,7 @@ export interface CvmfsOptions {
   fetch?: typeof fetch;
   activity?: CvmfsActivity;
   disk?: DiskCache;
+  onContainerLoading?: (build: string) => void;
 }
 
 /** Read-only CVMFS revision served through Unkernel's host filesystem interface. */
@@ -138,12 +139,23 @@ export class Cvmfs implements Fs {
   private catalogBytes = 0;
   private closed = false;
   private speculativeReads = 0;
+  private readonly notifiedBuilds = new Set<string>();
+  private readonly onContainerLoading?: (build: string) => void;
 
-  private constructor(snapshot: Snapshot, sqlite: SqlJsStatic, store: ObjectStore) {
+  private constructor(snapshot: Snapshot, sqlite: SqlJsStatic, store: ObjectStore, onContainerLoading?: (build: string) => void) {
     this.snapshot = snapshot;
     this.sqlite = sqlite;
     this.store = store;
+    this.onContainerLoading = onContainerLoading;
   }
+
+  private readonly onDemandMiss = (path: string) => {
+    if (!this.onContainerLoading || !path.startsWith("/containers/")) return;
+    const [, , build, image] = path.split("/", 4);
+    if (image !== build + ".simg" || this.notifiedBuilds.has(build) || !arm64Build.test(build)) return;
+    this.notifiedBuilds.add(build);
+    this.onContainerLoading(build);
+  };
 
   static async open(options: CvmfsOptions): Promise<Cvmfs> {
     const fetcher = options.fetch ?? globalThis.fetch.bind(globalThis);
@@ -161,7 +173,7 @@ export class Cvmfs implements Fs {
       try {
         const snapshot = await verifiedSnapshot(mirror, options.repository, options.masterKey, fetcher, options.activity);
         const store = new ObjectStore([mirror, ...mirrors.filter((url) => url !== mirror)], fetcher, options.activity, options.disk);
-        filesystem = new Cvmfs(snapshot, options.sqlite, store);
+        filesystem = new Cvmfs(snapshot, options.sqlite, store, options.onContainerLoading);
         const root = await filesystem.getattr("/");
         if (root.type !== "dir") throw new Error("CVMFS root is not a directory");
         return filesystem;
@@ -307,7 +319,7 @@ export class Cvmfs implements Fs {
       await parallel(chunks.slice(first, next), async chunk => {
         const start = Math.max(offset, chunk.offset);
         const stop = Math.min(end, chunk.offset + chunk.size);
-        const bytes = await this.store.get(path, chunk.hash, chunked ? "P" : "", compression);
+        const bytes = await this.store.get(path, chunk.hash, chunked ? "P" : "", compression, false, this.onDemandMiss);
         if (bytes.length !== chunk.size) throw fsError("EIO", path);
         result.set(bytes.subarray(start - chunk.offset, stop - chunk.offset), start - offset);
       });
