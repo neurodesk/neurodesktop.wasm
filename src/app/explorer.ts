@@ -1,0 +1,376 @@
+import { formatSize, type Entry, type Workspace } from "./files.ts";
+
+export interface ExplorerActions {
+  open(path: string, editing?: boolean): void;
+  /** Opens the terminal in a workspace directory. */
+  terminalHere(dir: string): void;
+  renamed(from: string, to: string): void;
+  deleted(path: string): void;
+  error(message: string): void;
+}
+
+const ICONS = {
+  folder: '<path d="M3 6.5A1.5 1.5 0 0 1 4.5 5h4l1.5 2h7.5A1.5 1.5 0 0 1 19 8.5v8a1.5 1.5 0 0 1-1.5 1.5h-13A1.5 1.5 0 0 1 3 16.5z"/>',
+  folderOpen: '<path d="M3 6.5A1.5 1.5 0 0 1 4.5 5h4l1.5 2h7.5A1.5 1.5 0 0 1 19 8.5V10H7.2a1.5 1.5 0 0 0-1.4 1L3.6 17.5M3.6 17.5 6 11h15l-2.3 6.1a1.5 1.5 0 0 1-1.4.9H4.5a1 1 0 0 1-.9-.5"/>',
+  drive: '<rect x="3" y="6" width="18" height="12" rx="2"/><path d="M7 14h.01M11 14h6"/>',
+  file: '<path d="M6 3h8l4 4v13a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1z"/><path d="M14 3v4h4"/>',
+  brain: '<path d="M12 5a3 3 0 0 0-5.6 1.5A3 3 0 0 0 5 12a3 3 0 0 0 2 5 3 3 0 0 0 5 1.5V5zM12 5a3 3 0 0 1 5.6 1.5A3 3 0 0 1 19 12a3 3 0 0 1-2 5 3 3 0 0 1-5 1.5"/>',
+  table: '<rect x="4" y="5" width="16" height="14" rx="1"/><path d="M4 10h16M4 14.5h16M10 5v14"/>',
+  image: '<rect x="4" y="5" width="16" height="14" rx="1"/><circle cx="9" cy="10" r="1.5"/><path d="m20 16-5-5-8 8"/>',
+  text: '<path d="M6 3h8l4 4v13a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1z"/><path d="M14 3v4h4M8.5 12h7M8.5 15.5h7"/>',
+  code: '<path d="m9 8-4 4 4 4M15 8l4 4-4 4"/>',
+};
+
+function icon(entry: Entry, open: boolean): [string, string] {
+  if (entry.mounted) return [ICONS.drive, "mounted"];
+  if (entry.dir) return [open ? ICONS.folderOpen : ICONS.folder, "folder"];
+  const name = entry.name.toLowerCase();
+  if (/\.(nii(\.gz)?|mgz|mgh|nrrd|mha|mhd|mif|gii|trk|tck|trx|stl|obj|vtk)$/.test(name)) return [ICONS.brain, "nifti"];
+  if (/\.(csv|tsv)$/.test(name)) return [ICONS.table, "table"];
+  if (/\.(png|jpe?g|gif|webp|svg|bmp|pdf)$/.test(name)) return [ICONS.image, "image"];
+  if (/\.(sh|py|m|r|jl|js|ts|json|ya?ml|toml|lua|c|h|cpp|rs|html?)$/.test(name)) return [ICONS.code, "code"];
+  if (/\.(txt|md|markdown|log|bvec|bval|tex)$/.test(name)) return [ICONS.text, "text"];
+  return [ICONS.file, "file"];
+}
+
+function svg(paths: string): string {
+  return `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${paths}</svg>`;
+}
+
+function parentOf(path: string): string {
+  return path.split("/").slice(0, -1).join("/");
+}
+
+/** A keyboard-driven file tree of the workspace, in the style of a code editor's explorer. */
+export class Explorer {
+  readonly element: HTMLElement;
+  private readonly workspace: Workspace;
+  private readonly actions: ExplorerActions;
+  private readonly expanded = new Set<string>();
+  private readonly menu: HTMLElement;
+  private selected: string | undefined;
+  private highlighted: string | undefined;
+  private entries = new Map<string, Entry>();
+  private renaming: { path: string; isNew: boolean } | undefined;
+  private rendering: Promise<void> | undefined;
+  private renderAgain = false;
+
+  constructor(element: HTMLElement, workspace: Workspace, actions: ExplorerActions) {
+    this.element = element;
+    this.workspace = workspace;
+    this.actions = actions;
+    element.tabIndex = 0;
+    element.role = "tree";
+    element.addEventListener("keydown", (event) => this.keydown(event));
+    element.addEventListener("contextmenu", (event) => {
+      if (event.target === element) {
+        event.preventDefault();
+        this.select(undefined);
+        this.showMenu(event, undefined);
+      }
+    });
+    element.addEventListener("click", (event) => { if (event.target === element) this.select(undefined); });
+    this.menu = document.createElement("div");
+    this.menu.className = "context-menu";
+    this.menu.hidden = true;
+    document.body.append(this.menu);
+    document.addEventListener("pointerdown", (event) => { if (!this.menu.contains(event.target as Node)) this.menu.hidden = true; });
+    document.addEventListener("keydown", (event) => { if (event.key === "Escape") this.menu.hidden = true; });
+  }
+
+  /** The directory new files go in: the selected folder, or the selected file's folder. */
+  currentDir(): string {
+    if (!this.selected) return "";
+    return this.entries.get(this.selected)?.dir ? this.selected : parentOf(this.selected);
+  }
+
+  expand(path: string): void {
+    const parts = path.split("/");
+    for (let i = 1; i <= parts.length; i++) this.expanded.add(parts.slice(0, i).join("/"));
+  }
+
+  /** Marks the file shown in the active tab. */
+  highlight(path: string | undefined): void {
+    this.highlighted = path;
+    for (const row of this.element.querySelectorAll<HTMLElement>(".row")) row.classList.toggle("active", row.dataset.path === path);
+  }
+
+  select(path: string | undefined): void {
+    this.selected = path;
+    for (const row of this.element.querySelectorAll<HTMLElement>(".row")) {
+      const selected = row.dataset.path === path;
+      row.classList.toggle("selected", selected);
+      row.setAttribute("aria-selected", String(selected));
+      if (selected) row.scrollIntoView({ block: "nearest" });
+    }
+  }
+
+  /** Re-reads the workspace. Waits while a name is being edited. */
+  refresh(): Promise<void> {
+    if (this.renaming) return Promise.resolve();
+    if (this.rendering) {
+      this.renderAgain = true;
+      return this.rendering;
+    }
+    this.rendering = (async () => {
+      do {
+        this.renderAgain = false;
+        const entries = new Map<string, Entry>();
+        const list = document.createElement("ul");
+        list.role = "group";
+        await this.renderLevel(list, "", 0, entries);
+        if (this.renaming) return;
+        this.entries = entries;
+        this.element.replaceChildren(...(list.childNodes.length ? [list] : [this.emptyHint()]));
+        if (this.selected && !entries.has(this.selected)) this.selected = undefined;
+        this.select(this.selected);
+        this.highlight(this.highlighted);
+      } while (this.renderAgain);
+    })().finally(() => { this.rendering = undefined; });
+    return this.rendering;
+  }
+
+  private emptyHint(): HTMLElement {
+    const hint = document.createElement("p");
+    hint.className = "empty";
+    hint.textContent = "No files yet. Upload, drop or create one.";
+    return hint;
+  }
+
+  private async renderLevel(parent: HTMLElement, path: string, depth: number, entries: Map<string, Entry>): Promise<void> {
+    let children: Entry[] = [];
+    try {
+      children = await this.workspace.list(path);
+    } catch (error) {
+      this.actions.error(`Could not list /data/${path}: ${error instanceof Error ? error.message : error}`);
+    }
+    for (const entry of children) {
+      entries.set(entry.path, entry);
+      const open = entry.dir && this.expanded.has(entry.path);
+      const item = document.createElement("li");
+      const row = document.createElement("div");
+      row.className = "row";
+      row.role = "treeitem";
+      row.dataset.path = entry.path;
+      row.style.setProperty("--depth", String(depth));
+      if (entry.dir) row.setAttribute("aria-expanded", String(open));
+      const [paths, kind] = icon(entry, open);
+      const twisty = document.createElement("span");
+      twisty.className = `twisty${entry.dir ? (open ? " open" : " closed") : ""}`;
+      const glyph = document.createElement("span");
+      glyph.className = `icon ${kind}`;
+      glyph.innerHTML = svg(paths);
+      const name = document.createElement("span");
+      name.className = "name";
+      name.textContent = entry.name;
+      const detail = document.createElement("span");
+      detail.className = "detail";
+      detail.textContent = entry.mounted ? "mounted" : formatSize(entry.size);
+      row.append(twisty, glyph, name, detail);
+      row.title = entry.mounted ? `/data/${entry.path} (folder on this computer)` : `/data/${entry.path}`;
+      row.addEventListener("click", () => {
+        this.element.focus({ preventScroll: true });
+        this.select(entry.path);
+        if (entry.dir) this.toggle(entry.path);
+        else this.actions.open(entry.path);
+      });
+      row.addEventListener("dblclick", () => { if (!entry.dir) this.actions.open(entry.path, true); });
+      row.addEventListener("contextmenu", (event) => {
+        event.preventDefault();
+        this.select(entry.path);
+        this.showMenu(event, entry);
+      });
+      item.append(row);
+      parent.append(item);
+      if (open) {
+        const group = document.createElement("ul");
+        group.role = "group";
+        item.append(group);
+        await this.renderLevel(group, entry.path, depth + 1, entries);
+      }
+    }
+  }
+
+  private toggle(path: string, open = !this.expanded.has(path)): void {
+    if (open) this.expanded.add(path);
+    else this.expanded.delete(path);
+    void this.refresh();
+  }
+
+  private visibleRows(): HTMLElement[] {
+    return [...this.element.querySelectorAll<HTMLElement>(".row")];
+  }
+
+  private keydown(event: KeyboardEvent): void {
+    if (this.renaming || event.target !== this.element) return;
+    const rows = this.visibleRows();
+    const index = rows.findIndex((row) => row.dataset.path === this.selected);
+    const entry = this.selected ? this.entries.get(this.selected) : undefined;
+    const handled = () => event.preventDefault();
+    switch (event.key) {
+      case "ArrowDown":
+        handled();
+        this.select(rows[Math.min(rows.length - 1, index + 1)]?.dataset.path);
+        break;
+      case "ArrowUp":
+        handled();
+        this.select(rows[Math.max(0, index - 1)]?.dataset.path);
+        break;
+      case "ArrowRight":
+        handled();
+        if (entry?.dir && !this.expanded.has(entry.path)) this.toggle(entry.path, true);
+        else if (entry?.dir) this.select(rows[index + 1]?.dataset.path);
+        break;
+      case "ArrowLeft":
+        handled();
+        if (entry?.dir && this.expanded.has(entry.path)) this.toggle(entry.path, false);
+        else if (entry && parentOf(entry.path)) this.select(parentOf(entry.path));
+        break;
+      case "Enter":
+        handled();
+        if (entry?.dir) this.toggle(entry.path);
+        else if (entry) this.actions.open(entry.path);
+        break;
+      case "F2":
+        handled();
+        if (entry) this.rename(entry.path);
+        break;
+      case "Delete":
+      case "Backspace":
+        if (event.key === "Backspace" && !event.metaKey) break;
+        handled();
+        if (entry) void this.delete(entry);
+        break;
+    }
+  }
+
+  private showMenu(event: MouseEvent, entry: Entry | undefined): void {
+    const items: [string, string, () => void][] = [
+      ["New file", "", () => void this.create(false)],
+      ["New folder", "", () => void this.create(true)],
+    ];
+    if (entry) {
+      if (!entry.dir) {
+        items.unshift(["Open", "Enter", () => this.actions.open(entry.path)], ["Edit as text", "", () => this.actions.open(entry.path, true)]);
+        items.push(["Download", "", () => void this.download(entry)]);
+      }
+      items.push(["Open terminal here", "", () => this.actions.terminalHere(entry.dir ? entry.path : parentOf(entry.path))]);
+      items.push(["Copy path", "", () => void navigator.clipboard?.writeText(`/data/${entry.path}`)]);
+      if (!entry.mounted) {
+        items.push(["Rename", "F2", () => this.rename(entry.path)], ["Delete", "Del", () => void this.delete(entry)]);
+      }
+    }
+    this.menu.replaceChildren(...items.map(([label, key, run]) => {
+      const item = document.createElement("button");
+      item.type = "button";
+      const text = document.createElement("span");
+      text.textContent = label;
+      const shortcut = document.createElement("kbd");
+      shortcut.textContent = key;
+      item.append(text, shortcut);
+      item.addEventListener("click", () => {
+        this.menu.hidden = true;
+        run();
+      });
+      return item;
+    }));
+    this.menu.hidden = false;
+    const { innerWidth, innerHeight } = window;
+    const box = this.menu.getBoundingClientRect();
+    this.menu.style.left = `${Math.min(event.clientX, innerWidth - box.width - 4)}px`;
+    this.menu.style.top = `${Math.min(event.clientY, innerHeight - box.height - 4)}px`;
+  }
+
+  private async download(entry: Entry): Promise<void> {
+    const link = document.createElement("a");
+    link.href = URL.createObjectURL(new Blob([(await this.workspace.read(entry.path)).slice()]));
+    link.download = entry.name;
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(link.href), 10_000);
+  }
+
+  /** Creates an untitled file or folder in the selected folder and starts naming it. */
+  async create(folder: boolean): Promise<void> {
+    const dir = this.currentDir();
+    try {
+      const path = await this.workspace.unique(dir, folder ? "new_folder" : "untitled.txt");
+      if (folder) await this.workspace.mkdir(path);
+      else await this.workspace.write(path, new Uint8Array());
+      if (dir) this.expand(dir);
+      this.selected = path;
+      await this.refresh();
+      this.rename(path, true);
+    } catch (error) {
+      this.actions.error(error instanceof Error ? error.message : String(error));
+    }
+  }
+
+  /** Edits a name in place: Enter keeps it, Escape cancels. */
+  rename(path: string, isNew = false): void {
+    const row = this.element.querySelector<HTMLElement>(`.row[data-path="${CSS.escape(path)}"]`);
+    const entry = this.entries.get(path);
+    if (!row || !entry || entry.mounted) return;
+    this.renaming = { path, isNew };
+    const label = row.querySelector<HTMLElement>(".name")!;
+    const input = document.createElement("input");
+    input.className = "rename";
+    input.value = entry.name;
+    input.spellcheck = false;
+    label.replaceWith(input);
+    row.classList.add("editing");
+    input.focus();
+    const dot = entry.dir ? -1 : entry.name.indexOf(".");
+    input.setSelectionRange(0, dot > 0 ? dot : entry.name.length);
+    let done = false;
+    const finish = async (commit: boolean) => {
+      if (done) return;
+      done = true;
+      const name = input.value.trim();
+      this.renaming = undefined;
+      let target = path;
+      if (commit && name && name !== entry.name) {
+        if (name.includes("/") || name === "." || name === "..") {
+          this.actions.error("Names cannot contain /");
+        } else {
+          target = parentOf(path) ? `${parentOf(path)}/${name}` : name;
+          try {
+            await this.workspace.rename(path, target);
+            this.actions.renamed(path, target);
+          } catch (error) {
+            target = path;
+            this.actions.error(error instanceof Error ? error.message : String(error));
+          }
+        }
+      }
+      this.selected = target;
+      await this.refresh();
+      this.element.focus({ preventScroll: true });
+      if (isNew && !entry.dir) this.actions.open(target, true);
+    };
+    input.addEventListener("keydown", (event) => {
+      event.stopPropagation();
+      // Keep Enter from also reaching the editor that opens next.
+      if (event.key === "Enter" || event.key === "Escape") event.preventDefault();
+      if (event.key === "Enter") void finish(true);
+      else if (event.key === "Escape") void finish(false);
+    });
+    input.addEventListener("blur", () => void finish(true));
+    input.addEventListener("click", (event) => event.stopPropagation());
+  }
+
+  private async delete(entry: Entry): Promise<void> {
+    if (entry.mounted) return;
+    if (!confirm(`Delete /data/${entry.path}${entry.dir ? " and everything in it" : ""}?`)) return;
+    const rows = this.visibleRows();
+    const index = rows.findIndex((row) => row.dataset.path === entry.path);
+    try {
+      await this.workspace.remove(entry.path);
+      this.actions.deleted(entry.path);
+      this.selected = rows[index + 1]?.dataset.path ?? rows[index - 1]?.dataset.path;
+    } catch (error) {
+      this.actions.error(error instanceof Error ? error.message : String(error));
+    }
+    await this.refresh();
+    this.element.focus({ preventScroll: true });
+  }
+}

@@ -1,0 +1,73 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Neurodesk Containers</title>
+  </head>
+  <body>
+    <header>
+      <h1>Neurodesk <span class="subtitle">containers in your browser</span></h1>
+      <span id="runtime" role="status">Starting…</span>
+    </header>
+    <main>
+      <aside id="explorer">
+        <div class="section-head">
+          <h2>Files <code>/data</code></h2>
+          <div class="icon-actions">
+            <button id="new-file" type="button" title="New file">+ File</button>
+            <button id="new-folder" type="button" title="New folder">+ Folder</button>
+            <button id="refresh" type="button" title="Refresh">↻</button>
+          </div>
+        </div>
+        <div class="actions">
+          <button id="upload" type="button">Upload…</button>
+          <button id="mount" type="button" title="Mount a folder from this computer at /data/&lt;folder&gt;">Mount folder…</button>
+          <button id="example" type="button" title="Add the MNI152 template">Example</button>
+          <input id="upload-input" type="file" multiple hidden>
+        </div>
+        <div id="tree" aria-label="Workspace files"></div>
+        <p class="hint">Drop files here. Every container sees these files at <code>/data</code>.</p>
+      </aside>
+      <section id="center">
+        <div id="tabs">
+          <div id="tab-bar" role="tablist"></div>
+          <div id="tab-panels">
+            <p id="no-tabs">Open a file from the explorer to view it here.</p>
+          </div>
+        </div>
+        <div id="terminal-box">
+          <div class="section-head">
+            <h2>Terminal <span id="terminal-build" class="muted"></span></h2>
+            <button id="restart" type="button" disabled>Restart shell</button>
+          </div>
+          <div id="terminal"></div>
+        </div>
+      </section>
+      <aside id="containers">
+        <div class="section-head"><h2>Containers <span id="tool-count" class="muted"></span></h2></div>
+        <input id="search" type="search" placeholder="Search tools…" disabled>
+        <ul id="tool-list" aria-label="Neurodesk tools"></ul>
+        <section id="tool" hidden>
+          <div class="section-head"><h2 id="tool-name"></h2></div>
+          <select id="build" aria-label="Build"></select>
+          <p id="tool-description" class="muted"></p>
+          <div id="tool-form"></div>
+          <button id="run" type="button" hidden disabled>Run</button>
+          <pre id="console" hidden></pre>
+          <div id="tool-commands">
+            <h3>Commands <span class="muted">· click to type in the terminal</span></h3>
+            <div id="commands" class="chips"></div>
+          </div>
+        </section>
+      </aside>
+    </main>
+    <footer>
+      <details>
+        <summary>Kernel log</summary>
+        <pre id="log"></pre>
+      </details>
+    </footer>
+    <script type="module" src="/src/app/main.ts"></script>
+  </body>
+</html>

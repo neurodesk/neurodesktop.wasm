@@ -1,0 +1,474 @@
+import { FitAddon } from "@xterm/addon-fit";
+import { Terminal } from "@xterm/xterm";
+import "@xterm/xterm/css/xterm.css";
+import initSqlJs from "sql.js";
+import sqliteWasm from "sql.js/dist/sql-wasm.wasm?url";
+import kernelWasm from "unkernel/unkernel.wasm?url";
+import { createKernel, MemoryFs, type Pty } from "unkernel/web";
+import { FolderFs } from "../container/folder.ts";
+import { ContainerRuntime, type Build } from "../container/runtime.ts";
+import { Explorer } from "./explorer.ts";
+import { formatSize, Workspace } from "./files.ts";
+import { toolForm, toolForms, type ToolForm } from "./form.ts";
+import { editable, editor, viewFor, type View } from "./viewers.ts";
+import "./style.css";
+
+const EXAMPLE = "https://niivue.github.io/niivue-demo-images/mni152.nii.gz";
+
+const $ = <T extends HTMLElement>(selector: string) => document.querySelector<T>(selector)!;
+const runtimeStatus = $("#runtime");
+const log = $("#log");
+
+const workspace = new Workspace(new MemoryFs());
+let runtime: ContainerRuntime | undefined;
+
+function appendLog(message: string): void {
+  log.textContent = ((log.textContent ?? "") + message).slice(-20_000);
+}
+
+function errorText(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+function button(label: string, title: string, onClick: (event: MouseEvent) => void): HTMLButtonElement {
+  const element = document.createElement("button");
+  element.type = "button";
+  element.textContent = label;
+  element.title = title;
+  element.addEventListener("click", onClick);
+  return element;
+}
+
+// Tabs.
+
+interface Tab { path: string; tab: HTMLElement; panel: HTMLElement; view: View }
+const tabs = new Map<string, Tab>();
+let activeTab: string | undefined;
+const tabBar = $("#tab-bar");
+const tabPanels = $("#tab-panels");
+/** Text formats that also have a rendered view. */
+const PREVIEW = /\.(md|markdown|csv|tsv|html?|json)$/i;
+
+function activate(path: string): void {
+  activeTab = path || undefined;
+  for (const [key, entry] of tabs) {
+    const active = key === path;
+    entry.tab.setAttribute("aria-selected", String(active));
+    entry.panel.hidden = !active;
+    if (active) entry.view.shown?.();
+  }
+  $("#no-tabs").hidden = tabs.size > 0;
+  explorer.highlight(activeTab);
+}
+
+function closeTab(path: string): void {
+  const entry = tabs.get(path);
+  if (!entry) return;
+  entry.view.dispose?.();
+  entry.tab.remove();
+  entry.panel.remove();
+  tabs.delete(path);
+  if (activeTab === path) activate([...tabs.keys()].pop() ?? "");
+}
+
+/** Opens a file in a tab. Text opens in the editor unless `mode` asks for the rendered view. */
+async function openFile(path: string, mode?: "edit" | "view", focus = false): Promise<void> {
+  const name = path.split("/").pop()!;
+  let bytes: Uint8Array;
+  try {
+    bytes = await workspace.read(path);
+  } catch (error) {
+    appendLog(`Could not open ${path}: ${errorText(error)}\n`);
+    return;
+  }
+  const canEdit = editable(name, bytes);
+  const editing = canEdit && mode !== "view";
+  const dirty = document.createElement("span");
+  dirty.className = "dirty";
+  let label: HTMLButtonElement | undefined;
+  const save = async (contents: Uint8Array) => {
+    try {
+      await workspace.write(path, contents);
+      dirty.textContent = "";
+      label?.classList.remove("unsaved");
+      refreshSoon();
+    } catch (error) {
+      alert(`Could not save /data/${path}: ${errorText(error)}`);
+    }
+  };
+  const view = editing
+    ? editor(bytes, (contents) => void save(contents), (changed) => {
+      dirty.textContent = changed ? "● unsaved · Ctrl+S saves" : "";
+      label?.classList.toggle("unsaved", changed);
+    })
+    : viewFor(name, bytes);
+  const panel = document.createElement("div");
+  panel.className = "panel";
+  const bar = document.createElement("div");
+  bar.className = "panel-bar";
+  const where = document.createElement("code");
+  where.textContent = `/data/${path} · ${formatSize(bytes.length)}`;
+  const download = document.createElement("a");
+  download.textContent = "Download";
+  download.href = URL.createObjectURL(new Blob([bytes.slice()]));
+  download.download = name;
+  bar.append(where, dirty);
+  if (editing) {
+    bar.append(button("Save", "Save (Ctrl+S)", () => (view.element as HTMLTextAreaElement).dispatchEvent(
+      new KeyboardEvent("keydown", { key: "s", ctrlKey: true }))));
+    if (PREVIEW.test(name)) bar.append(button("Preview", "Show the rendered file", () => void openFile(path, "view")));
+  } else if (canEdit) {
+    bar.append(button("Edit", "Edit as text", () => void openFile(path, "edit", true)));
+  }
+  bar.append(button("Reload", "Read the file again", () => void openFile(path, editing ? "edit" : "view")), download);
+  panel.append(bar, view.element);
+
+  const existing = tabs.get(path);
+  if (existing) {
+    existing.view.dispose?.();
+    existing.panel.replaceWith(panel);
+    existing.panel = panel;
+    existing.view = view;
+    label = existing.tab.querySelector<HTMLButtonElement>(".tab-label")!;
+    label.classList.remove("unsaved");
+  } else {
+    const tab = document.createElement("div");
+    tab.className = "tab";
+    tab.role = "tab";
+    label = button(name, `/data/${path}`, () => activate(path));
+    label.className = "tab-label";
+    const close = button("×", "Close", () => {
+      if (label!.classList.contains("unsaved") && !confirm(`Close ${name} without saving?`)) return;
+      closeTab(path);
+    });
+    close.className = "tab-close";
+    tab.append(label, close);
+    tab.addEventListener("auxclick", (event) => { if (event.button === 1) close.click(); });
+    tabBar.append(tab);
+    tabPanels.append(panel);
+    tabs.set(path, { path, tab, panel, view });
+  }
+  activate(path);
+  if (focus && editing) view.element.focus();
+}
+
+// Explorer.
+
+const explorer = new Explorer($("#tree"), workspace, {
+  // Only a new file takes the focus, so the keyboard stays with the tree otherwise.
+  open: (path, editing) => void openFile(path, editing ? "edit" : undefined, editing),
+  terminalHere: (dir) => typeInTerminal(`cd '/data${dir ? `/${dir}` : ""}'\r`),
+  renamed: (from, to) => {
+    for (const path of [...tabs.keys()]) {
+      if (path === from || path.startsWith(`${from}/`)) {
+        const wasActive = activeTab === path;
+        closeTab(path);
+        if (wasActive) void openFile(to + path.slice(from.length));
+      }
+    }
+  },
+  deleted: (path) => {
+    for (const open of [...tabs.keys()]) if (open === path || open.startsWith(`${path}/`)) closeTab(open);
+  },
+  error: (message) => alert(message),
+});
+
+async function refresh(): Promise<void> {
+  await explorer.refresh();
+  form?.setFiles(await workspace.find(/./));
+}
+
+let refreshTimer: ReturnType<typeof setTimeout> | undefined;
+function refreshSoon(delay = 300): void {
+  clearTimeout(refreshTimer);
+  refreshTimer = setTimeout(() => void refresh(), delay);
+}
+workspace.memory.onChange(() => refreshSoon());
+
+async function addFiles(files: Iterable<File>): Promise<void> {
+  const dir = explorer.currentDir();
+  try {
+    for (const file of files) {
+      await workspace.write(await workspace.unique(dir, file.name), new Uint8Array(await file.arrayBuffer()));
+    }
+  } catch (error) {
+    alert(`Upload failed: ${errorText(error)}`);
+  }
+  if (dir) explorer.expand(dir);
+  await refresh();
+}
+
+const uploadInput = $<HTMLInputElement>("#upload-input");
+uploadInput.addEventListener("change", () => {
+  if (uploadInput.files) void addFiles(uploadInput.files);
+  uploadInput.value = "";
+});
+$("#upload").addEventListener("click", () => uploadInput.click());
+$("#refresh").addEventListener("click", () => void refresh());
+$("#new-file").addEventListener("click", () => void explorer.create(false));
+$("#new-folder").addEventListener("click", () => void explorer.create(true));
+$("#example").addEventListener("click", async (event) => {
+  const trigger = event.currentTarget as HTMLButtonElement;
+  trigger.disabled = true;
+  try {
+    const response = await fetch(EXAMPLE);
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    workspace.memory.writeFile("/mni152.nii.gz", new Uint8Array(await response.arrayBuffer()));
+    await refresh();
+    await openFile("mni152.nii.gz");
+  } catch (error) {
+    appendLog(`Example failed: ${errorText(error)}\n`);
+  } finally {
+    trigger.disabled = false;
+  }
+});
+
+const mountButton = $<HTMLButtonElement>("#mount");
+const picker = (window as unknown as { showDirectoryPicker?: (options: object) => Promise<FileSystemDirectoryHandle> }).showDirectoryPicker;
+if (!picker) {
+  mountButton.disabled = true;
+  mountButton.title = "This browser cannot share folders (try Chrome or Edge).";
+}
+async function mountHandle(handle: FileSystemDirectoryHandle): Promise<string> {
+  if (!runtime) throw new Error("Wait for the container runtime to start");
+  let name = handle.name.replace(/[^\w.+-]/g, "_") || "folder";
+  while (workspace.folders.has(name) || workspace.memory.exists(`/${name}`)) name += "_";
+  const fs = new FolderFs(handle);
+  await runtime.mountFolder(name, fs);
+  workspace.folders.set(name, fs);
+  explorer.expand(name);
+  await refresh();
+  return name;
+}
+mountButton.addEventListener("click", async () => {
+  try {
+    await mountHandle(await picker!.call(window, { mode: "readwrite" }));
+  } catch (error) {
+    if (!(error instanceof DOMException && error.name === "AbortError")) alert(`Mount failed: ${errorText(error)}`);
+  }
+});
+// Lets automated tests mount an origin-private folder without a picker.
+(window as unknown as Record<string, unknown>).neurodeskMount = mountHandle;
+
+const explorerPanel = $("#explorer");
+explorerPanel.addEventListener("dragover", (event) => { event.preventDefault(); explorerPanel.classList.add("over"); });
+explorerPanel.addEventListener("dragleave", () => explorerPanel.classList.remove("over"));
+explorerPanel.addEventListener("drop", (event) => {
+  event.preventDefault();
+  explorerPanel.classList.remove("over");
+  if (event.dataTransfer?.files.length) void addFiles(event.dataTransfer.files);
+});
+
+// Terminal inside the selected container.
+
+const terminal = new Terminal({
+  fontFamily: "ui-monospace, SFMono-Regular, Menlo, monospace",
+  fontSize: 13,
+  cursorBlink: true,
+  theme: { background: "#0d0f13" },
+});
+const fit = new FitAddon();
+terminal.loadAddon(fit);
+terminal.open($("#terminal"));
+fit.fit();
+new ResizeObserver(() => fit.fit()).observe($("#terminal"));
+terminal.writeln("\x1b[2mThe terminal opens once the container runtime has started.\x1b[0m");
+
+let pty: Pty | undefined;
+let shellGeneration = 0;
+let shellBuild: string | undefined;
+terminal.onData((data) => {
+  if (pty) void pty.write(data);
+  else if (data === "\r" && runtime && selectedBuild) void startShell(selectedBuild);
+});
+terminal.onResize(({ cols, rows }) => pty?.resize(cols, rows));
+
+function typeInTerminal(text: string): void {
+  terminal.focus();
+  if (pty) void pty.write(text);
+}
+
+async function startShell(build: string): Promise<void> {
+  if (!runtime) return;
+  const generation = ++shellGeneration;
+  const previous = pty;
+  pty = undefined;
+  previous?.kill("HUP");
+  shellBuild = build;
+  $("#terminal-build").textContent = build;
+  terminal.reset();
+  terminal.writeln(`\x1b[2mStarting a shell in ${build}. Your files are in /data.\x1b[0m`);
+  try {
+    const shell = await runtime.shell(build, terminal.cols, terminal.rows);
+    if (generation !== shellGeneration) {
+      shell.kill("HUP");
+      return;
+    }
+    pty = shell;
+    const decoder = new TextDecoder();
+    await shell.output.pipeTo(new WritableStream({
+      write: (bytes) => {
+        terminal.write(decoder.decode(bytes, { stream: true }));
+        // Pick up files the shell writes into mounted folders.
+        refreshSoon(800);
+      },
+    }));
+  } catch (error) {
+    if (generation === shellGeneration) terminal.writeln(`\r\n\x1b[31m${errorText(error)}\x1b[0m`);
+  }
+  if (generation === shellGeneration) {
+    pty = undefined;
+    terminal.writeln("\r\n\x1b[2m[shell exited · press Enter for a new one]\x1b[0m");
+  }
+}
+$("#restart").addEventListener("click", () => selectedBuild && void startShell(selectedBuild));
+
+// Container picker and tool panel.
+
+interface AppInfo { description?: string; categories?: string[]; citation?: string }
+let catalogue = new Map<string, Build[]>();
+let apps: Record<string, AppInfo> = {};
+let selectedTool: string | undefined;
+let selectedBuild: string | undefined;
+let form: ToolForm | undefined;
+let running = false;
+const toolList = $("#tool-list");
+const search = $<HTMLInputElement>("#search");
+const buildSelect = $<HTMLSelectElement>("#build");
+const runButton = $<HTMLButtonElement>("#run");
+const output = $("#console");
+
+function renderToolList(): void {
+  const query = search.value.trim().toLowerCase();
+  const items: HTMLElement[] = [];
+  for (const [tool, builds] of catalogue) {
+    const info = apps[`${tool}_arm64`];
+    const haystack = `${tool} ${info?.categories?.join(" ") ?? ""} ${info?.description ?? ""}`.toLowerCase();
+    if (query && !haystack.includes(query)) continue;
+    const item = document.createElement("li");
+    const pick = button("", info?.description?.slice(0, 200) ?? tool, () => void selectTool(tool));
+    pick.className = tool === selectedTool ? "current" : "";
+    const name = document.createElement("span");
+    name.textContent = tool;
+    const meta = document.createElement("span");
+    meta.className = "muted";
+    meta.textContent = `${toolForms.has(tool) ? "form · " : ""}${builds[0].version}`;
+    pick.append(name, meta);
+    item.append(pick);
+    items.push(item);
+  }
+  toolList.replaceChildren(...items);
+}
+search.addEventListener("input", renderToolList);
+
+async function selectTool(tool: string, build?: string): Promise<void> {
+  const builds = catalogue.get(tool);
+  if (!builds) return;
+  selectedTool = tool;
+  history.replaceState(null, "", `?container=${encodeURIComponent(tool)}`);
+  renderToolList();
+  $("#tool").hidden = false;
+  $("#tool-name").textContent = tool;
+  const info = apps[`${tool}_arm64`];
+  $("#tool-description").textContent = info?.description?.replace(/\s+/g, " ").slice(0, 600) ?? "";
+  buildSelect.replaceChildren(...builds.map((entry) => new Option(`${entry.version} · ${entry.date}`, entry.id)));
+  buildSelect.value = build && builds.some((entry) => entry.id === build) ? build : builds[0].id;
+  const descriptor = toolForms.get(tool);
+  form = descriptor ? toolForm(descriptor, updateRun) : undefined;
+  $("#tool-form").replaceChildren(...(form ? [form.element] : []));
+  runButton.hidden = !form;
+  output.hidden = true;
+  if (form) form.setFiles(await workspace.find(/./));
+  await selectBuild(buildSelect.value);
+}
+
+async function selectBuild(build: string): Promise<void> {
+  selectedBuild = build;
+  const commands = $("#commands");
+  commands.replaceChildren();
+  if (shellBuild !== build) void startShell(build);
+  const names = await runtime!.commands(build);
+  if (selectedBuild !== build) return;
+  $("#tool-commands").hidden = !names.length;
+  commands.replaceChildren(...names.slice(0, 400).map((name) => {
+    const chip = button(name, `Type ${name} in the terminal`, () => typeInTerminal(`${name} `));
+    return chip;
+  }));
+}
+buildSelect.addEventListener("change", () => void selectBuild(buildSelect.value));
+
+function updateRun(): void {
+  let valid = false;
+  try {
+    form?.argv();
+    valid = true;
+  } catch {}
+  runButton.disabled = !runtime || running || !valid;
+}
+
+runButton.addEventListener("click", async () => {
+  if (!runtime || !form || !selectedBuild || running) return;
+  running = true;
+  updateRun();
+  runButton.textContent = "Running…";
+  output.hidden = false;
+  try {
+    const argv = form.argv();
+    output.textContent = `$ ${argv.join(" ")}\n`;
+    const result = await runtime.run(selectedBuild, argv);
+    output.textContent += result.stdout + result.stderr;
+    output.textContent += `[exit ${result.exitCode} · ${(result.milliseconds / 1000).toFixed(1)} s]\n`;
+    await refresh();
+    for (const path of result.changed) await openFile(path);
+  } catch (error) {
+    output.textContent += `${errorText(error)}\n`;
+  } finally {
+    running = false;
+    runButton.textContent = "Run";
+    updateRun();
+  }
+});
+
+// Start-up.
+
+async function loadApps(): Promise<void> {
+  try {
+    const path = "/neurocommand/neurodesk/apps.json";
+    const size = (await runtime!.cvmfs.getattr(path)).size ?? 0;
+    const file = await runtime!.cvmfs.open(path, { read: true, write: false, truncate: false, append: false });
+    apps = JSON.parse(new TextDecoder().decode(await file.read(0, size)));
+  } catch (error) {
+    appendLog(`Could not read the Neurodesk app list: ${errorText(error)}\n`);
+  }
+}
+
+async function start(): Promise<void> {
+  const started = performance.now();
+  runtimeStatus.textContent = "Booting Linux and mounting CVMFS…";
+  try {
+    const sqlite = await initSqlJs({ locateFile: () => sqliteWasm });
+    runtime = await ContainerRuntime.start({
+      sqlite,
+      workspace: workspace.memory,
+      boot: (mounts) => createKernel({ kernel: kernelWasm, worker: true, memoryMiB: 1024, mounts,
+        log: (message) => appendLog(`${message}\n`) }),
+    });
+    [catalogue] = await Promise.all([runtime.tools(), loadApps()]);
+    $("#tool-count").textContent = `· ${catalogue.size} tools`;
+    search.disabled = false;
+    $<HTMLButtonElement>("#restart").disabled = false;
+    renderToolList();
+    runtimeStatus.textContent = `Ready · CVMFS revision ${runtime.cvmfs.snapshot.revision} · ${((performance.now() - started) / 1000).toFixed(1)} s`;
+    runtimeStatus.classList.add("ready");
+    const wanted = new URLSearchParams(location.search).get("container") ?? "niimath";
+    await selectTool(catalogue.has(wanted) ? wanted : catalogue.keys().next().value!);
+  } catch (error) {
+    runtimeStatus.textContent = `Failed: ${errorText(error)}`;
+    runtimeStatus.classList.add("failed");
+    appendLog(`\n${errorText(error)}\n`);
+  }
+}
+
+activate("");
+void refresh();
+void start();

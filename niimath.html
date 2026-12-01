@@ -2,63 +2,10 @@
 <html lang="en">
   <head>
     <meta charset="utf-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1">
     <title>niimath · Neurodesk</title>
+    <meta http-equiv="refresh" content="0; url=containers.html?container=niimath">
   </head>
   <body>
-    <header>
-      <h1>niimath <span class="subtitle">a Neurodesk container in your browser</span></h1>
-      <label class="build">
-        <span>Container</span>
-        <select id="build" disabled><option>Reading CVMFS…</option></select>
-      </label>
-      <span id="runtime" role="status">Starting…</span>
-    </header>
-    <main>
-      <aside>
-        <section id="workspace">
-          <div class="section-head">
-            <h2>Workspace <code>/data</code></h2>
-            <button id="refresh" type="button" title="Refresh">↻</button>
-          </div>
-          <div class="actions">
-            <button id="upload" type="button">Upload files…</button>
-            <button id="example" type="button">Add example</button>
-            <button id="mount" type="button" title="Mount a folder from this computer at /data/&lt;folder&gt;">Mount folder…</button>
-            <input id="upload-input" type="file" multiple hidden>
-          </div>
-          <ul id="tree" aria-label="Workspace files"></ul>
-          <p class="hint">Drop files here. The terminal and the tool see the same files.</p>
-        </section>
-        <form id="tool" autocomplete="off">
-          <div class="section-head"><h2>Run niimath</h2></div>
-          <p id="description"></p>
-          <div id="fields"></div>
-          <div class="command"><span>Command</span><code id="command"></code></div>
-          <button id="run" type="submit" disabled>Run</button>
-          <pre id="console" hidden></pre>
-        </form>
-      </aside>
-      <section id="right">
-        <div id="viewer">
-          <div id="viewing"><span id="viewing-name">No image open</span><a id="download" hidden>Download</a></div>
-          <div id="canvas-box"><canvas id="canvas"></canvas><p id="empty">Click a NIfTI file in the workspace to view it.</p></div>
-        </div>
-        <div id="terminal-box">
-          <div class="section-head">
-            <h2>Terminal <span id="terminal-build" class="muted"></span></h2>
-            <button id="restart" type="button" disabled>Restart shell</button>
-          </div>
-          <div id="terminal"></div>
-        </div>
-      </section>
-    </main>
-    <footer>
-      <details>
-        <summary>Kernel log</summary>
-        <pre id="log"></pre>
-      </details>
-    </footer>
-    <script type="module" src="/src/niimath/main.ts"></script>
+    <p>niimath now lives on the <a href="containers.html?container=niimath">Neurodesk containers page</a>.</p>
   </body>
 </html>

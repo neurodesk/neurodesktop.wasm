@@ -24,12 +24,31 @@ export interface RuntimeOptions {
   fetch?: typeof fetch;
 }
 
-/** Date-sorted arm64 builds of a Neurodesk tool, newest first. */
-export function arm64Builds(names: string[], tool: string): string[] {
-  const escaped = tool.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  const pattern = new RegExp(`^${escaped}_(arm64_[^_]+|[^_]+_arm64)_(\\d{8})$`);
-  return names.filter((name) => pattern.test(name))
-    .sort((a, b) => b.slice(-8).localeCompare(a.slice(-8)) || b.localeCompare(a));
+export interface Build {
+  /** The directory name under /containers. */
+  id: string;
+  tool: string;
+  version: string;
+  /** Build date, YYYY-MM-DD. */
+  date: string;
+}
+
+// Current builds are tool_arm64_version_date; older ones tool_version_arm64_date.
+const BUILD = /^([A-Za-z0-9][A-Za-z0-9_.+-]*)_(?:arm64_([A-Za-z0-9.+-]+)|([A-Za-z0-9.+-]+)_arm64)_(\d{8})$/;
+
+/** The arm64 builds among CVMFS container names, by tool, newest first. */
+export function arm64Builds(names: string[]): Map<string, Build[]> {
+  const tools = new Map<string, Build[]>();
+  for (const id of names) {
+    const match = BUILD.exec(id);
+    if (!match) continue;
+    const [, tool, version, legacyVersion, date] = match;
+    const builds = tools.get(tool) ?? [];
+    builds.push({ id, tool, version: version ?? legacyVersion, date: `${date.slice(0, 4)}-${date.slice(4, 6)}-${date.slice(6)}` });
+    tools.set(tool, builds);
+  }
+  for (const builds of tools.values()) builds.sort((a, b) => b.date.localeCompare(a.date) || b.id.localeCompare(a.id));
+  return new Map([...tools].sort(([a], [b]) => a.localeCompare(b, undefined, { sensitivity: "base" })));
 }
 
 function snapshot(workspace: MemoryFs, dir = "/", into = new Map<string, string>()): Map<string, string> {
@@ -81,9 +100,22 @@ export class ContainerRuntime {
     return new ContainerRuntime(vm, cvmfs, options.workspace);
   }
 
-  /** Published arm64 builds of `tool` on the mounted revision, newest first. */
-  async builds(tool: string): Promise<string[]> {
-    return arm64Builds((await this.cvmfs.readdir("/containers")).map((entry) => entry.name), tool);
+  /** Every arm64 build on the mounted revision, by tool, newest first. */
+  async tools(): Promise<Map<string, Build[]>> {
+    return arm64Builds((await this.cvmfs.readdir("/containers")).map((entry) => entry.name));
+  }
+
+  /** The command-line programs a build publishes (its commands.txt). */
+  async commands(build: string): Promise<string[]> {
+    const path = `/containers/${build}/commands.txt`;
+    try {
+      const size = (await this.cvmfs.getattr(path)).size ?? 0;
+      const file = await this.cvmfs.open(path, { read: true, write: false, truncate: false, append: false });
+      const text = new TextDecoder().decode(await file.read(0, Math.min(size, 1 << 20)));
+      return [...new Set(text.split(/\s+/).filter((name) => /^[A-Za-z0-9_][A-Za-z0-9_.+-]*$/.test(name)))].sort();
+    } catch {
+      return [];
+    }
   }
 
   /** Mounts a host file system at /data/`name` in every container. */
@@ -98,19 +130,29 @@ export class ContainerRuntime {
     if (!root) {
       root = (async () => {
         if (!/^[A-Za-z0-9][A-Za-z0-9_.+-]*$/.test(build)) throw new Error(`Invalid container build: ${build}`);
-        const path = `${mountPath}/containers/${build}/${build}.simg`;
-        // Mount points must already exist because the image is read-only.
+        const image = `${mountPath}/containers/${build}/${build}.simg`;
+        const path = `/run/containers/${build}`;
+        // A memory layer over the read-only image, like `apptainer --writable-tmpfs`,
+        // gives every image its mount points and lets programs write where they expect.
         const result = await this.vm.exec("/bin/sh", ["-ec", `
-          root=$1
-          test -x "$root/.singularity.d/actions/exec"
-          for dir in proc dev tmp data; do test -d "$root/$dir"; done
+          image=$1 state=$2
+          if [ ! -x "$image/.singularity.d/actions/exec" ]; then
+            echo "This build has no container image on the mounted CVMFS revision." >&2
+            exit 1
+          fi
+          mkdir -p "$state"
+          mount -t tmpfs tmpfs "$state"
+          mkdir "$state/upper" "$state/work" "$state/root"
+          mount -t overlay overlay -o "lowerdir=$image,upperdir=$state/upper,workdir=$state/work" "$state/root"
+          root=$state/root
+          mkdir -p "$root/proc" "$root/dev" "$root/tmp" "$root/data"
           mount -t proc proc "$root/proc"
           mount --rbind /dev "$root/dev"
           mount -t tmpfs tmpfs "$root/tmp"
           mount --rbind ${WORK} "$root/data"
-        `, "sh", path]);
-        if (result.exitCode !== 0) throw new Error(`Could not prepare ${build}: ${result.stderr || `exit ${result.exitCode}`}`);
-        return path;
+        `, "sh", image, path]);
+        if (result.exitCode !== 0) throw new Error(result.stderr.trim() || `Could not prepare ${build} (exit ${result.exitCode})`);
+        return `${path}/root`;
       })();
       root.catch(() => this.prepared.delete(build));
       this.prepared.set(build, root);
