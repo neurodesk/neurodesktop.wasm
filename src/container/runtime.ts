@@ -172,6 +172,23 @@ export class ContainerRuntime {
       milliseconds: performance.now() - started };
   }
 
+  /** Sends an HTTP request to a server listening on the guest's `port`. */
+  fetchGuest(port: number, path: string, init?: RequestInit): Promise<Response> {
+    return this.vm.fetch(`http://localhost:${port}${path}`, init);
+  }
+
+  /** TCP ports with a listening server in the guest (containers share its network). */
+  async listeningPorts(): Promise<number[]> {
+    const result = await this.vm.exec("cat", ["/proc/net/tcp", "/proc/net/tcp6"]);
+    const ports = new Set<number>();
+    for (const line of result.stdout.split("\n")) {
+      const fields = line.trim().split(/\s+/);
+      // local_address is ADDRESS:PORT in hex; state 0A is LISTEN.
+      if (fields[3] === "0A") ports.add(parseInt(fields[1].split(":").pop()!, 16));
+    }
+    return [...ports].sort((a, b) => a - b);
+  }
+
   /** A program in the container on pipes, for long-lived helpers such as a notebook kernel. */
   async process(build: string, argv: string[]): Promise<Subprocess> {
     const root = await this.root(build);

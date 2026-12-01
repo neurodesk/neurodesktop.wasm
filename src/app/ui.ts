@@ -3,7 +3,7 @@
 let toasts: HTMLElement | undefined;
 
 /** A short message in the corner that fades on its own. */
-export function toast(message: string, kind: "error" | "info" = "error"): void {
+export function toast(message: string, kind: "error" | "info" = "error", action?: { label: string; run: () => void }): void {
   if (!toasts) {
     toasts = document.createElement("div");
     toasts.className = "toasts";
@@ -14,8 +14,15 @@ export function toast(message: string, kind: "error" | "info" = "error"): void {
   item.className = `toast ${kind}`;
   item.textContent = message;
   item.addEventListener("click", () => item.remove());
+  if (action) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.textContent = action.label;
+    button.addEventListener("click", () => action.run());
+    item.append(button);
+  }
   toasts.append(item);
-  setTimeout(() => item.remove(), kind === "error" ? 8000 : 4000);
+  setTimeout(() => item.remove(), action ? 15000 : kind === "error" ? 8000 : 4000);
 }
 
 export interface ConfirmOptions {

@@ -131,7 +131,7 @@ async function openFile(path: string, mode?: "edit" | "view", focus = false): Pr
     label?.classList.toggle("unsaved", changed);
   };
   let view: View & { save?: () => void };
-  if (isNotebook && mode !== "edit") {
+  if (isNotebook) {
     try {
       view = notebookView(bytes, {
         kernel: (restart) => notebookKernel(path, restart),
@@ -193,7 +193,116 @@ async function openFile(path: string, mode?: "edit" | "view", focus = false): Pr
     tabs.set(path, { path, tab, panel, view });
   }
   activate(path);
-  if (focus && editing) view.focus?.();
+  if (focus) view.focus?.();
+}
+
+// Web servers in the guest, shown through the service worker in guest-sw.js.
+
+const guestBase = new URL("guest/", location.href.replace(/[^/]*$/, ""));
+
+function openWeb(port: number, path = "/"): void {
+  const key = `port:${port}`;
+  const panel = document.createElement("div");
+  panel.className = "panel";
+  const bar = document.createElement("div");
+  bar.className = "panel-bar web-bar";
+  const address = document.createElement("input");
+  address.className = "web-address";
+  address.spellcheck = false;
+  const frame = document.createElement("iframe");
+  frame.className = "view-frame web-frame";
+  const go = (target: string) => {
+    const relative = target.replace(/^\/+/, "");
+    frame.src = new URL(`${port}/${relative}`, guestBase).href;
+    address.value = `localhost:${port}/${relative}`;
+  };
+  // Follow links clicked inside the page.
+  frame.addEventListener("load", () => {
+    try {
+      const inner = frame.contentWindow!.location;
+      const prefix = new URL(`${port}/`, guestBase).pathname;
+      if (inner.pathname.startsWith(prefix)) address.value = `localhost:${port}/${inner.pathname.slice(prefix.length)}${inner.search}`;
+    } catch {}
+  });
+  address.addEventListener("keydown", (event) => {
+    if (event.key === "Enter") go(address.value.replace(/^(https?:\/\/)?[^/]*/, ""));
+  });
+  bar.append(
+    button("↻", "Reload", () => frame.contentWindow?.location.reload()),
+    address,
+    button("↗", "Open in a new browser tab (keep this page open)", () => window.open(frame.src, "_blank")),
+  );
+  panel.append(bar, frame);
+  go(path);
+
+  const existing = tabs.get(key);
+  if (existing) {
+    existing.panel.replaceWith(panel);
+    existing.panel = panel;
+  } else {
+    const tab = document.createElement("div");
+    tab.className = "tab";
+    tab.role = "tab";
+    const label = button(`⇄ localhost:${port}`, `Web server on port ${port} in the container`, () => activate(key));
+    label.className = "tab-label";
+    const close = button("×", "Close", () => closeTab(key));
+    close.className = "tab-close";
+    tab.append(label, close);
+    tabBar.append(tab);
+    tabPanels.append(panel);
+    tabs.set(key, { path: key, tab, panel, view: { element: frame } });
+  }
+  activate(key);
+}
+
+async function startGuestProxy(): Promise<void> {
+  if (!("serviceWorker" in navigator)) return;
+  navigator.serviceWorker.addEventListener("message", async (event) => {
+    const request = event.data;
+    if (request?.type !== "guest-fetch") return;
+    const reply = event.ports[0];
+    try {
+      if (!runtime) throw new Error("The container runtime has not started yet.");
+      const response = await runtime.fetchGuest(request.port, request.path, {
+        method: request.method,
+        headers: [...request.headers, ["accept-encoding", "identity"]],
+        body: request.body,
+      });
+      const body = await response.arrayBuffer();
+      reply.postMessage({ status: response.status, statusText: response.statusText, headers: [...response.headers], body }, [body]);
+    } catch (error) {
+      reply.postMessage({ error: errorText(error) });
+    }
+  });
+  navigator.serviceWorker.startMessages();
+  try {
+    await navigator.serviceWorker.register(new URL("guest-sw.js", guestBase.href.replace(/guest\/$/, "")), { scope: "./" });
+  } catch (error) {
+    appendLog(`Web tabs are unavailable: ${errorText(error)}\n`);
+  }
+}
+
+const knownPorts = new Set<number>();
+const portList = $("#ports");
+async function watchPorts(): Promise<void> {
+  if (!runtime || document.hidden) return;
+  let ports: number[];
+  try {
+    ports = await runtime.listeningPorts();
+  } catch {
+    return;
+  }
+  for (const port of ports) {
+    if (knownPorts.has(port)) continue;
+    knownPorts.add(port);
+    toast(`A server is listening on port ${port}.`, "info", { label: "Open", run: () => openWeb(port) });
+  }
+  for (const port of [...knownPorts]) if (!ports.includes(port)) knownPorts.delete(port);
+  portList.replaceChildren(...ports.map((port) => {
+    const chip = button(`⇄ ${port}`, `Open localhost:${port} in a tab`, () => openWeb(port));
+    chip.className = "port";
+    return chip;
+  }));
 }
 
 // Explorer.
@@ -529,6 +638,9 @@ async function start(): Promise<void> {
     renderToolList();
     runtimeStatus.textContent = `Ready · CVMFS revision ${runtime.cvmfs.snapshot.revision} · ${((performance.now() - started) / 1000).toFixed(1)} s`;
     runtimeStatus.classList.add("ready");
+    // Ports open at start-up belong to the base system, not to a container.
+    for (const port of await runtime.listeningPorts().catch(() => [])) knownPorts.add(port);
+    setInterval(() => void watchPorts(), 3000);
     const wanted = new URLSearchParams(location.search).get("container") ?? "niimath";
     await selectTool(catalogue.has(wanted) ? wanted : catalogue.keys().next().value!);
   } catch (error) {
@@ -539,5 +651,6 @@ async function start(): Promise<void> {
 }
 
 activate("");
+void startGuestProxy();
 void refresh();
 void start();

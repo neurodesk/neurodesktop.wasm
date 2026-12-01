@@ -501,6 +501,6 @@ export function notebookView(bytes: Uint8Array, host: NotebookHost): View & { sa
     element: notebook.element,
     save: () => void notebook.save(),
     dispose: () => notebook.destroy(),
-    focus: () => notebook.element.querySelector<HTMLElement>(".nb-cell")?.focus(),
+    focus: () => notebook.element.querySelector<HTMLElement>(".nb-cell .cm-content")?.focus(),
   };
 }
