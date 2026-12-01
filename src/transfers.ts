@@ -1,6 +1,6 @@
 import { CvmfsActivity } from "./cvmfs/activity.ts";
 
-function formatBytes(bytes: number): string {
+export function formatBytes(bytes: number): string {
   const units = ["B", "KiB", "MiB", "GiB"];
   let index = 0;
   while (bytes >= 1024 && index < units.length - 1) {
@@ -30,6 +30,8 @@ export function transferIndicator() {
     current.textContent = loading?.split("/").filter(Boolean).at(-1) ?? "idle";
     const speed = activity.rate();
     rate.textContent = `${formatBytes(speed)}/s`;
+    const frequency = activity.requestRate();
+    control.querySelector("#transfer-frequency")!.textContent = `${frequency.toFixed(1)} req/s`;
     requests.textContent = `${activity.active.size} active · ${activity.requests} requests`;
     if (control.open && shownVersion !== activity.historyVersion) {
       const rows = Array.from(activity.history).reverse().map(([path, bytes]) => {
@@ -44,7 +46,7 @@ export function transferIndicator() {
       list.replaceChildren(...rows);
       shownVersion = activity.historyVersion;
     }
-    if (speed) schedule();
+    if (speed || frequency) schedule();
   }
   control.addEventListener("toggle", render);
   return activity;

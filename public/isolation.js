@@ -1,3 +1,4 @@
+importScripts("./desktop-stream.js");
 importScripts("./guest-proxy.js");
 // GitHub Pages cannot set custom response headers. Isolate this app's own
 // responses so Unkernel can share Wasm memory between its CPU workers.

@@ -1,17 +1,24 @@
+import { archiveOverlay, rawRoot } from "./archives/overlay.ts";
+import { setupCacheManager } from "./cache-manager.ts";
+import { availabilityFiles, createApplicationCatalog } from "./applications.ts";
 import { transferIndicator } from "./transfers.ts";
+import { desktopImage } from "./desktop-image.ts";
+import { restoreApplicationMenu, type MenuBundle } from "./menu-bundle.ts";
+import { enableTouchControls } from "./touch-controls.ts";
 import { attachDesktop, desktopSize } from "./display.ts";
 import { bootProgress } from "./boot-progress.ts";
 import { prepareCpus } from "./cpus.ts";
 import { enableFolderSharing } from "./sharing.ts";
 import initSqlJs from "sql.js";
 import sqliteWasm from "sql.js/dist/sql-wasm.wasm?url";
-import kernelWasm from "unkernel/unkernel.wasm?url";
+import kernelWasm from "virtual:desktop-kernel";
 import { createKernel, type KernelHandle, type WorkerKernel } from "unkernel/web";
 import { Cvmfs } from "./cvmfs/filesystem.ts";
 import { masterKey, mirrors, mountPath, repository } from "./repository.ts";
 
 import "./style.css";
 
+const cacheManager = setupCacheManager(repository);
 const activity = transferIndicator();
 const desktop = document.querySelector<HTMLElement>("#desktop")!;
 const overlay = document.querySelector<HTMLElement>("#boot")!;
@@ -19,9 +26,10 @@ const status = document.querySelector<HTMLElement>("#status")!;
 const repoStatus = document.querySelector<HTMLElement>("#repository")!;
 const retry = document.querySelector<HTMLButtonElement>("#retry")!;
 const log = document.querySelector<HTMLElement>("#log")!;
-const image = new URL(`${import.meta.env.BASE_URL}images/neurodesktop.erofs`, document.baseURI).href;
 
 const progressBar = document.querySelector<HTMLProgressElement>("#boot-progress")!;
+const streamLabel = document.querySelector<HTMLElement>("#desktop-transfer")!;
+const streamBar = document.querySelector<HTMLProgressElement>("#desktop-progress")!;
 const progress = bootProgress(progressBar, status);
 const diagnostics = document.querySelector<HTMLDetailsElement>("#diagnostics")!;
 let transcript = "";
@@ -38,31 +46,38 @@ function errorText(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-async function mountRepository(vm: KernelHandle): Promise<void> {
+async function mountRepository(vm: KernelHandle, menuBundle?: MenuBundle): Promise<Cvmfs | undefined> {
   let fs: Cvmfs | undefined;
   try {
     const sqlite = await initSqlJs({ locateFile: () => sqliteWasm });
-    fs = await Cvmfs.open({ repository, mirrors, masterKey, sqlite, activity });
+    fs = await Cvmfs.open({ repository, mirrors, masterKey, sqlite, activity, disk: await cacheManager.storage,
+      onContainerLoading: build => cacheManager.containerLoading(build) });
     progress.finish("repository");
-    await vm.mount(mountPath, fs, { readOnly: true, timeout: 180_000 });
+    await vm.mount(rawRoot, fs, { readOnly: true, timeout: 180_000 });
+    await vm.mount(mountPath, archiveOverlay(fs, cacheManager.resolveImage), { readOnly: true, timeout: 180_000 });
     progress.finish("mount");
+    await cacheManager.connected(vm, fs);
     repoStatus.textContent = "Loading Neurodesk applications…";
   } catch (error) {
     progress.finish("repository", "mount", "catalog");
     fs?.close();
+    cacheManager.disconnected();
     repoStatus.textContent = "CVMFS unavailable";
     appendLog(`\n${errorText(error)}\n`);
     return;
   }
   try {
+    try { await restoreApplicationMenu(vm, fs.snapshot.rootCatalog, menuBundle); }
+    catch (error) { appendLog(`\nLoading menu from CVMFS: ${errorText(error)}\n`); }
     const menu = await vm.exec("/usr/local/libexec/neurodesk-menu", [], {
-      user: "user",
+      user: "user", timeout: 180_000,
       signal: AbortSignal.timeout(180_000),
     });
     if (menu.stdout) appendLog(`\n${menu.stdout}`);
     if (menu.stderr) appendLog(`\n${menu.stderr}`);
     if (menu.exitCode !== 0) throw new Error(`Neurodesk menu setup exited with code ${menu.exitCode}`);
     repoStatus.textContent = `CVMFS · revision ${fs.snapshot.revision}`;
+    return fs;
   } catch (error) {
     repoStatus.textContent = "Application catalog unavailable";
     appendLog(`\n${errorText(error)}\n`);
@@ -87,23 +102,33 @@ async function boot(): Promise<void> {
     void vm?.stop();
     status.textContent = errorText(error);
     appendLog(`\n${errorText(error)}\n`);
-    progressBar.hidden = true;
+    progressBar.hidden = streamLabel.hidden = streamBar.hidden = true;
     overlay.hidden = false;
     retry.hidden = false;
   };
 
   retry.addEventListener("click", () => location.reload(), { once: true });
-  const bootTimeout = setTimeout(() => bootDeadline.abort(new Error("Unkernel did not boot in time.")), 120_000);
+  // A slow radio may make steady progress for several minutes.
+  let bootTimeout: ReturnType<typeof setTimeout>;
+  let starting = true;
+  function bootActivity() {
+    if (!starting) return;
+    clearTimeout(bootTimeout);
+    bootTimeout = setTimeout(() => bootDeadline.abort(new Error("No startup progress for two minutes.")), 120_000);
+  }
+  bootActivity();
   try {
     const cpus = await prepareCpus(appendLog);
     if (!cpus) return;
     progress.finish("workers");
+    const image = await desktopImage(streamLabel, streamBar,
+      AbortSignal.any([session.signal, bootDeadline.signal]), bootActivity);
     vm = await createKernel({
       cpus,
       cmdline: "console=hvc0 rdinit=/init neurodesktop.catalog=wait",
       kernel: kernelWasm,
-      distro: { kind: "http", url: image, readOnly: true, chunkSize: 1024 * 1024 },
-      onProgress: progress.kernel,
+      distro: { kind: "http", url: image.url, readOnly: true, chunkSize: image.url.includes("&desktop=") ? 16384 : 262144 },
+      onProgress: event => { bootActivity(); progress.kernel(event); },
       worker: true,
       memoryMiB: 4096,
       memoryFallbackMiB: [...memoryFallbackMiB],
@@ -121,14 +146,15 @@ async function boot(): Promise<void> {
       close: () => appendLog(decoder.decode()),
     })).catch((error) => appendLog(`\n${errorText(error)}\n`));
 
-    clearTimeout(bootTimeout);
+    starting = false;
+    clearTimeout(bootTimeout!);
     const online = (await vm.stats()).cpus;
     document.querySelector("#memory")!.textContent = `${vm.memoryMiB} MiB RAM · ${online} vCPU${online === 1 ? "" : "s"}`;
     const canvas = document.querySelector<HTMLCanvasElement>("#screen")!;
     attachDesktop(vm, canvas, session.signal);
     // The filesystem is range-read on demand. A cold CDN boot can take
     // longer to reach the first guest command than the SDK's default 30 s.
-    const ready = await vm.exec("/bin/true", [], { user: "user", timeout: 180_000, signal: session.signal });
+    const ready = await vm.exec("/bin/true", [], { user: "user", timeout: 600_000, signal: session.signal });
     if (ready.exitCode) throw new Error("Guest services failed to start.");
     // Start the optional virpipe socket after the command service is available.
     // The native KMS desktop already uses the virtio-gpu render node.
@@ -136,27 +162,63 @@ async function boot(): Promise<void> {
       user: "root", signal: session.signal,
     }).then(result => { if (result.exitCode) appendLog(result.stderr); }).catch(error => appendLog(errorText(error)));
     progress.finish("kernel", "vm", "guest");
-    await mountRepository(vm);
+    const filesystem = await mountRepository(vm, image.menu);
     const panel = await vm.exec("/bin/bash", ["-c", `
       set -e
+      if [[ "$2" == touch ]]; then
+        paneldir="$HOME/.config/lxpanel/LXDE/panels"
+        mkdir -p "$paneldir" "$HOME/.config/gtk-3.0"
+        if [[ ! -e "$paneldir/panel" ]]; then
+          sed -e 's/^    height=26$/    height=52/' -e '/^    height=52$/a\\    iconsize=44' \
+            /etc/xdg/lxpanel/LXDE/panels/panel > "$paneldir/panel"
+        fi
+        printf '%s\n' 'menu menuitem { min-height: 44px; }' >> "$HOME/.config/gtk-3.0/gtk.css"
+      fi
       touch /run/user/1000/catalog-finished
       for ((i = 0; i < 360; i++)); do
-        xwininfo -name panel 2>/dev/null | grep -q 'Map State: IsViewable' && exit 0
+        if xwininfo -name panel 2>/dev/null | grep -q 'Map State: IsViewable'; then
+          if [[ "$1" == catalog ]]; then
+            for ((j = 0; j < 120; j++)); do
+              grep -Fqx '+Neurodesk' "$HOME"/.cache/menus/* 2>/dev/null && exit 0
+              sleep .25
+            done
+            echo "LXPanel is still indexing the application menu." >&2
+          fi
+          exit 0
+        fi
         sleep 0.5
       done
       cat /tmp/neurodesktop-Xorg.log >&2
       exit 1
-    `], { user: "user", env: { DISPLAY: ":0", XAUTHORITY: "/run/user/1000/Xauthority" }, signal: AbortSignal.timeout(200_000) });
+    `, "wait-panel", filesystem ? "catalog" : "offline", matchMedia("(pointer: coarse)").matches ? "touch" : "mouse"],
+    { user: "user", env: { DISPLAY: ":0", XAUTHORITY: "/run/user/1000/Xauthority" }, signal: AbortSignal.timeout(200_000) });
     if (panel.exitCode) throw new Error("LXDE failed to start. " + panel.stderr);
+    if (panel.stderr) appendLog(panel.stderr);
     progress.finish("desktop");
     if (failed) return;
+    enableTouchControls(vm, canvas, session.signal, appendLog);
     enableFolderSharing(vm, appendLog);
+    if (filesystem) {
+      try {
+        const catalog = await createApplicationCatalog(vm, filesystem);
+        await vm.mount("/run/neurodesk-availability", availabilityFiles(catalog.builds, id => {
+          document.dispatchEvent(new CustomEvent("neurodesk-unavailable", { detail: id }));
+        }, cacheManager.resolveImage), { readOnly: true, timeout: 180_000 });
+        cacheManager.desktopReady(catalog);
+      }
+      catch (error) {
+        cacheManager.disconnected();
+        appendLog(`\nApplication library unavailable: ${errorText(error)}\n`);
+      }
+    } else cacheManager.disconnected();
+    image.close();
     overlay.hidden = true;
     canvas.focus();
   } catch (error) {
     fail(bootDeadline.signal.reason ?? error);
   } finally {
-    clearTimeout(bootTimeout);
+    starting = false;
+    clearTimeout(bootTimeout!);
   }
 }
 

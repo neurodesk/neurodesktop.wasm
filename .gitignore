@@ -4,3 +4,7 @@
 /public/images/*.erofs
 /public/images/*.ext4
 /public/images/*.tmp
+
+/public/images/desktop-*.boot
+/public/images/desktop-boot.json
+/public/images/menu-*.tar.gz
