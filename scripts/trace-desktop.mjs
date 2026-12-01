@@ -20,7 +20,7 @@ export async function traceDesktop(image, size, blockSize, menu) {
   await new Promise((resolve, reject) => { server.once("error", reject); server.listen(0, "127.0.0.1", resolve); });
   let vm;
   try {
-    vm = await createKernel({ distro: { kind: "http", url: `http://127.0.0.1:${server.address().port}/desktop`,
+    vm = await createKernel({ cmdline: "console=hvc0 rdinit=/init neurodesktop.catalog=wait", distro: { kind: "http", url: `http://127.0.0.1:${server.address().port}/desktop`,
       readOnly: true, chunkSize: blockSize }, display: true, gpu: true, cpus: 2, memoryMiB: 1536, worker: true });
     async function run(program, args, input) {
       const r = await vm.exec(program, args, { user: "user", input, timeout: 150000, signal: AbortSignal.timeout(180000) });
@@ -34,9 +34,16 @@ export async function traceDesktop(image, size, blockSize, menu) {
       await run("/usr/bin/python3", ["-c", "import configparser, ctypes, json, pathlib, shutil, tempfile, xml.etree.ElementTree"]);
     }
     await run("/bin/bash", ["-ec", `
+      touch /run/user/1000/catalog-finished
       export DISPLAY=:0 XAUTHORITY=/run/user/1000/Xauthority
       until xwininfo -name panel 2>/dev/null | grep -q 'Map State: IsViewable'; do sleep .2; done
-    `]);
+      if [[ "$1" == catalog ]]; then
+        for ((i = 0; i < 120; i++)); do
+          grep -Fqx '+Neurodesk' "$HOME"/.cache/menus/* 2>/dev/null && break
+          sleep .25
+        done
+      fi
+    `, "trace-panel", menu ? "catalog" : "offline"]);
     return [...blocks];
   } finally {
     try { await vm?.stop(); }

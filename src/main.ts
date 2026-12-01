@@ -4,6 +4,7 @@ import { availabilityFiles, createApplicationCatalog } from "./applications.ts";
 import { transferIndicator } from "./transfers.ts";
 import { desktopImage } from "./desktop-image.ts";
 import { restoreApplicationMenu, type MenuBundle } from "./menu-bundle.ts";
+import { enableTouchControls } from "./touch-controls.ts";
 import { attachDesktop, desktopSize } from "./display.ts";
 import { bootProgress } from "./boot-progress.ts";
 import { prepareCpus } from "./cpus.ts";
@@ -124,7 +125,7 @@ async function boot(): Promise<void> {
       AbortSignal.any([session.signal, bootDeadline.signal]), bootActivity);
     vm = await createKernel({
       cpus,
-      cmdline: "console=hvc0 rdinit=/init",
+      cmdline: "console=hvc0 rdinit=/init neurodesktop.catalog=wait",
       kernel: kernelWasm,
       distro: { kind: "http", url: image.url, readOnly: true, chunkSize: image.url.includes("&desktop=") ? 16384 : 262144 },
       onProgress: event => { bootActivity(); progress.kernel(event); },
@@ -164,16 +165,38 @@ async function boot(): Promise<void> {
     const filesystem = await mountRepository(vm, image.menu);
     const panel = await vm.exec("/bin/bash", ["-c", `
       set -e
+      if [[ "$2" == touch ]]; then
+        paneldir="$HOME/.config/lxpanel/LXDE/panels"
+        mkdir -p "$paneldir" "$HOME/.config/gtk-3.0"
+        if [[ ! -e "$paneldir/panel" ]]; then
+          sed -e 's/^    height=26$/    height=52/' -e '/^    height=52$/a\\    iconsize=44' \
+            /etc/xdg/lxpanel/LXDE/panels/panel > "$paneldir/panel"
+        fi
+        printf '%s\n' 'menu menuitem { min-height: 44px; }' >> "$HOME/.config/gtk-3.0/gtk.css"
+      fi
+      touch /run/user/1000/catalog-finished
       for ((i = 0; i < 360; i++)); do
-        xwininfo -name panel 2>/dev/null | grep -q 'Map State: IsViewable' && exit 0
+        if xwininfo -name panel 2>/dev/null | grep -q 'Map State: IsViewable'; then
+          if [[ "$1" == catalog ]]; then
+            for ((j = 0; j < 120; j++)); do
+              grep -Fqx '+Neurodesk' "$HOME"/.cache/menus/* 2>/dev/null && exit 0
+              sleep .25
+            done
+            echo "LXPanel is still indexing the application menu." >&2
+          fi
+          exit 0
+        fi
         sleep 0.5
       done
       cat /tmp/neurodesktop-Xorg.log >&2
       exit 1
-    `], { user: "user", env: { DISPLAY: ":0", XAUTHORITY: "/run/user/1000/Xauthority" }, signal: AbortSignal.timeout(200_000) });
+    `, "wait-panel", filesystem ? "catalog" : "offline", matchMedia("(pointer: coarse)").matches ? "touch" : "mouse"],
+    { user: "user", env: { DISPLAY: ":0", XAUTHORITY: "/run/user/1000/Xauthority" }, signal: AbortSignal.timeout(200_000) });
     if (panel.exitCode) throw new Error("LXDE failed to start. " + panel.stderr);
+    if (panel.stderr) appendLog(panel.stderr);
     progress.finish("desktop");
     if (failed) return;
+    enableTouchControls(vm, canvas, session.signal, appendLog);
     enableFolderSharing(vm, appendLog);
     if (filesystem) {
       try {

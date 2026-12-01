@@ -30,8 +30,8 @@ RUN --mount=from=apptainer,source=/,target=/tmp/packages \
     test "$(dpkg --print-architecture)" = arm64 \
     && apt-get update \
     && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-      bash dbus-daemon dbus-x11 desktop-file-utils libglib2.0-bin fonts-dejavu-core fuse-overlayfs libseccomp2 lmod lxde-common lxpanel \
-      lxsession lxterminal openbox-lxde-session pcmanfm python3 squashfuse xserver-xorg-core xserver-xorg-input-evdev x11-xserver-utils libegl-mesa0 libgl1-mesa-dri libglx-mesa0 libvulkan1 mesa-utils vulkan-tools x11-utils xauth \
+      bash dbus-daemon dbus-x11 desktop-file-utils libglib2.0-bin fonts-dejavu-core fuse-overlayfs libseccomp2 lmod lxde-common lxde-icon-theme adwaita-icon-theme-legacy lxpanel \
+      lxsession lxterminal openbox-lxde-session pcmanfm python3 squashfuse xserver-xorg-core xserver-xorg-input-evdev x11-xserver-utils libegl-mesa0 libgl1-mesa-dri libglx-mesa0 libvulkan1 mesa-utils vulkan-tools x11-utils xauth xdotool \
       /tmp/packages/apptainer.deb /tmp/packages/libfuse3-3.deb \
     && rm -rf /var/lib/apt/lists/* \
     && useradd --create-home --shell /bin/bash --uid 1000 user \
@@ -43,6 +43,15 @@ RUN --mount=from=apptainer,source=/,target=/tmp/packages \
     && chown 1000:1000 /home/user/.bashrc \
     && sed -i '/^\[Session\]$/a polkit/command=' /etc/xdg/lxsession/LXDE/desktop.conf \
     && sed -i 's|^wallpaper=.*|wallpaper=/usr/share/lxde/wallpapers/desktop_wallpaper.png|' /etc/xdg/pcmanfm/LXDE/pcmanfm.conf \
+    && sed -i '/^Inherits=/s/$/,AdwaitaLegacy,Adwaita,hicolor/' /usr/share/icons/nuoveXT2/index.theme \
+    && sed -i -e 's/id=lxde-x-www-browser.desktop/id=lxterminal.desktop/' \
+      -e 's@id=\(pcmanfm\|lxterminal\)\.desktop@id=menu://applications/System/\1.desktop@' -e 's@id=lxde-logout.desktop@id=menu://applications/Other/lxde-logout.desktop@' \
+      -e '/Button1=iconify/i\        image=user-desktop' -e 's/image=gnome-logout/image=system-log-out/' \
+      /etc/xdg/lxpanel/LXDE/panels/panel \
+    && sed -i '/^\[Desktop Entry\]$/a Path=/home/user' /usr/share/applications/pcmanfm.desktop /usr/share/applications/lxterminal.desktop \
+    && sed -zi 's/    *Button {\n *id=lxde-screenlock\.desktop\n *}\n//g' /etc/xdg/lxpanel/LXDE/panels/panel \
+    && rm -f /usr/share/applications/lxde-x-www-browser.desktop /usr/share/applications/lxde-screenlock.desktop \
+    && sed -i 's/^Icon=gnome-logout$/Icon=system-log-out/' /usr/share/applications/lxde-logout.desktop \
     && for helper in lxpolkit light-locker; do printf '[Desktop Entry]\nType=Application\nHidden=true\n' >"/etc/xdg/autostart/$helper.desktop"; done
 
 COPY --from=desktop-mesa /usr/local/lib/neurodesktop/mesa/lib/ /usr/local/lib/neurodesktop/mesa/lib/

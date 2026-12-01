@@ -95,9 +95,49 @@ for icon in icons:
     assert image, f"GTK cannot decode {icon}"
     unref(image)
 print(f"GTK decoded all {len(icons)} distinct Neurodesk menu icons")
-  `], { user: "user", signal });
+
+gtk = C.CDLL("libgtk-3.so.0")
+gtk.gtk_init(None, None)
+gtk.gtk_icon_theme_get_default.restype = C.c_void_p
+theme = gtk.gtk_icon_theme_get_default()
+gtk.gtk_icon_theme_load_icon.argtypes = [C.c_void_p, C.c_char_p, C.c_int, C.c_int, C.c_void_p]
+gtk.gtk_icon_theme_load_icon.restype = C.c_void_p
+apps = Path("/usr/share/applications")
+panel = Path("/etc/xdg/lxpanel/LXDE/panels/panel").read_text()
+assert "lxde-x-www-browser" not in panel and not (apps / "lxde-x-www-browser.desktop").exists()
+assert "pcmanfm.desktop" in panel and "lxterminal.desktop" in panel
+names = {"system-log-out", "user-desktop", "user-home", "user-trash", "folder", "text-x-generic"}
+for entry in [*apps.glob("*.desktop"), *Path("/usr/share/desktop-directories").glob("*.directory")]:
+    config = configparser.RawConfigParser(strict=False)
+    config.read(entry)
+    app = config["Desktop Entry"]
+    if app.getboolean("NoDisplay", False) or app.getboolean("Hidden", False): continue
+    if app.get("OnlyShowIn") and "LXDE" not in app["OnlyShowIn"].split(";"): continue
+    names.add(app["Icon"])
+for name in names:
+    image = gtk.gtk_icon_theme_load_icon(theme, name.encode(), 24, 0, None)
+    assert image, f"LXDE cannot load stock icon {name}"
+    unref(image)
+print(f"LXDE loaded all {len(names)} stock panel and menu icon names")
+  `], { user: "user", env: { DISPLAY: ":0", XAUTHORITY: "/run/user/1000/Xauthority" }, signal });
   assert.equal(icons.exitCode, 0, icons.stderr);
   console.log(icons.stdout.trim());
+  const files = await vm.exec("/bin/bash", ["-ec", `
+    read -r width height < <(xdotool getdisplaygeometry)
+    xdotool mousemove 48 "$((height - 13))" click 1
+    for ((i = 0; i < 80; i++)); do
+      for id in $(xdotool search --onlyvisible --class pcmanfm); do
+        if xprop -id "$id" _NET_WM_WINDOW_TYPE | grep -q _NORMAL; then
+          xdotool windowclose "$id"
+          exit 0
+        fi
+      done
+      sleep .25
+    done
+    echo "The panel's file manager launcher did not open a file window" >&2
+    exit 1
+  `], { user: "user", env: { DISPLAY: ":0", XAUTHORITY: "/run/user/1000/Xauthority" }, signal });
+  assert.equal(files.exitCode, 0, files.stderr);
   console.log(menu.stdout.trim());
 
   const host = await vm.spawn("/bin/bash", ["-i", "/home/user/.local/share/neurodesk-arm64/bin/niftyreg_arm64-2_1_2.sh"], { user: "user", signal });
