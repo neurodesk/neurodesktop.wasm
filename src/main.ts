@@ -22,7 +22,21 @@ import "./style.css";
 const cacheManager = setupCacheManager(repository);
 const activity = transferIndicator();
 const topbar = document.querySelector<HTMLElement>(".topbar")!;
-addViewSwitcher(topbar, "desktop", topbar.querySelector(".controls"));
+const controls = topbar.querySelector<HTMLElement>(".controls")!;
+const switcher = addViewSwitcher(topbar, "desktop", controls);
+const brand = topbar.querySelector<HTMLElement>(".brand")!;
+const share = controls.querySelector<HTMLButtonElement>("#share")!;
+const sessionPanel = controls.querySelector<HTMLElement>("#diagnostics .panel")!;
+const narrowToolbar = matchMedia("(max-width: 30rem)");
+function arrangeToolbar() {
+  if (narrowToolbar.matches) sessionPanel.prepend(brand, share);
+  else {
+    switcher.before(brand);
+    controls.querySelector("#transfers")!.before(share);
+  }
+}
+narrowToolbar.addEventListener("change", arrangeToolbar);
+arrangeToolbar();
 const desktop = document.querySelector<HTMLElement>("#desktop")!;
 const overlay = document.querySelector<HTMLElement>("#boot")!;
 const status = document.querySelector<HTMLElement>("#status")!;
@@ -170,7 +184,13 @@ async function boot(): Promise<void> {
       set -e
       if [[ "$2" == touch ]]; then
         paneldir="$HOME/.config/lxpanel/LXDE/panels"
-        mkdir -p "$paneldir" "$HOME/.config/gtk-3.0"
+        mkdir -p "$paneldir" "$HOME/.config/gtk-3.0" "$HOME/.config/openbox"
+        # Maximized normal terminals follow Openbox's work area on RandR changes.
+        # Auxiliary windows such as terminal preferences keep their default size.
+        if [[ ! -e "$HOME/.config/openbox/lxde-rc.xml" ]]; then
+          sed '/<\\/applications>/i\\    <application class="Lxterminal" type="normal"><maximized>yes</maximized></application>' \
+            /etc/xdg/openbox/LXDE/rc.xml > "$HOME/.config/openbox/lxde-rc.xml"
+        fi
         if [[ ! -e "$paneldir/panel" ]]; then
           sed -e 's/^    height=26$/    height=44/' -e '/^    height=44$/a\\    iconsize=36' \
             /etc/xdg/lxpanel/LXDE/panels/panel > "$paneldir/panel"

@@ -268,7 +268,9 @@ summary { cursor: pointer; color: var(--muted); }
 
 @media (max-width: 1000px) {
   body { height: auto; }
-  main { grid-template-columns: 1fr; }
+  body, main, #center, #tabs, #terminal-box { grid-template-columns: minmax(0, 1fr); }
+  #terminal { overflow: hidden; }
+  #terminal-box .section-head { flex-wrap: wrap; overflow-wrap: anywhere; }
   #explorer, #containers { border: 0; border-bottom: 1px solid var(--line); }
   #tree { max-height: 260px; }
   #center { grid-template-rows: 420px 320px; }

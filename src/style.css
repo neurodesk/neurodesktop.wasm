@@ -734,3 +734,15 @@ body[data-compact-keyboard] .topbar { display: none; }
   #transfer-current { display: none; }
   #transfers[open] #transfer-current { display: block; position: absolute; top: 100%; right: var(--edge); max-width: 80vw; z-index: 3; background: var(--ink); }
 }
+
+@media (max-width: 30rem) {
+  body { grid-template-columns: minmax(0, 1fr); }
+  .topbar .view-switcher { flex: 1 1 6rem; max-width: 7rem; }
+  #diagnostics .brand { flex: none; align-self: flex-start; }
+  #diagnostics #share { align-self: flex-start; min-height: 44px; }
+  #diagnostics #share span { position: static; width: auto; height: auto; clip-path: none; }
+}
+
+@media (max-width: 22rem) {
+  #transfers > summary { flex-direction: column; gap: 2px; padding-inline: 3px; font-size: .65rem; }
+}

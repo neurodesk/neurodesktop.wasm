@@ -9,14 +9,20 @@ export type ViewId = (typeof VIEWS)[number]["id"];
 
 /** The URL of `view`'s page, next to the current one. */
 export function viewUrl(view: (typeof VIEWS)[number]): string {
-  return new URL(view.page, location.href.replace(/[^/]*$/, "")).href;
+  return new URL(view.page, location.href).href;
 }
 
 const STYLE = `
 .view-switcher { display: inline-flex; gap: 2px; padding: 2px; border-radius: 8px; background: rgb(127 127 127 / 0.14); font: 500 12px/1 system-ui, -apple-system, "Segoe UI", sans-serif; }
+.view-switcher select { display: none; }
 .view-switcher a { padding: 5px 10px; border-radius: 6px; color: inherit; text-decoration: none; opacity: 0.75; white-space: nowrap; }
 .view-switcher a:hover { opacity: 1; background: rgb(127 127 127 / 0.16); }
 .view-switcher a[aria-current="page"] { opacity: 1; background: rgb(127 127 127 / 0.3); }
+@media (max-width: 44rem) {
+  .view-switcher { padding: 0; min-width: 0; background: transparent; }
+  .view-switcher a { display: none; }
+  .view-switcher select { display: block; width: 100%; min-width: 0; min-height: 44px; border: 1px solid #555; border-radius: 5px; padding: 0 3px; color: inherit; background: var(--ink, #1a1d24); font: inherit; }
+}
 `;
 
 /** Adds the switcher between interfaces to `parent`, marking `current`. Each view starts its own session. */
@@ -30,6 +36,9 @@ export function addViewSwitcher(parent: HTMLElement, current: ViewId, before: No
   const nav = document.createElement("nav");
   nav.className = "view-switcher";
   nav.setAttribute("aria-label", "Neurodesk interfaces");
+  const picker = document.createElement("select");
+  const currentUrl = viewUrl(VIEWS.find(view => view.id === current)!);
+  picker.setAttribute("aria-label", "Neurodesk interface");
   for (const view of VIEWS) {
     const link = document.createElement("a");
     link.href = viewUrl(view);
@@ -37,7 +46,14 @@ export function addViewSwitcher(parent: HTMLElement, current: ViewId, before: No
     link.title = `${view.title}. Opens a new session; files in /data stay with this one.`;
     if (view.id === current) link.setAttribute("aria-current", "page");
     nav.append(link);
+    picker.add(new Option(view.label, link.href, view.id === current, view.id === current));
   }
+  picker.addEventListener("change", () => {
+    const target = picker.value;
+    picker.value = currentUrl;
+    location.assign(target);
+  });
+  nav.append(picker);
   parent.insertBefore(nav, before);
   return nav;
 }
