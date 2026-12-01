@@ -40,9 +40,6 @@ async function startGuestProxy(runtime: Promise<ContainerRuntime>): Promise<bool
 /**
  * Watches the guest for listening TCP ports and offers to open each new one
  * in a browser tab, served through guest-sw.js. A status bar item lists them.
- *
- * Tabs, not webviews: webviews live on another origin, where this origin's
- * service worker does not reach (storage partitioning).
  */
 export function registerPorts(runtime: Promise<ContainerRuntime>): void {
   const proxy = startGuestProxy(runtime);
