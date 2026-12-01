@@ -11,6 +11,7 @@ import { Explorer } from "./explorer.ts";
 import { formatSize, Workspace } from "./files.ts";
 import { toolForm, toolForms, type ToolForm } from "./form.ts";
 import { PythonKernel } from "../container/kernel.ts";
+import { countingFetch, type TrafficStats } from "../container/traffic.ts";
 import { notebookView } from "./notebook.ts";
 import { ask, toast } from "./ui.ts";
 import { editable, editor, viewFor, type View } from "./viewers.ts";
@@ -486,6 +487,29 @@ async function loadApps(): Promise<void> {
   }
 }
 
+const traffic = $("#traffic");
+let trafficFrame = 0;
+let quietTimer: ReturnType<typeof setTimeout> | undefined;
+function showTraffic(stats: TrafficStats): void {
+  cancelAnimationFrame(trafficFrame);
+  trafficFrame = requestAnimationFrame(() => {
+    traffic.hidden = false;
+    traffic.textContent = `CVMFS ⇣ ${stats.requests.toLocaleString()} objects · ${formatSize(stats.bytes)}`;
+    traffic.title = "Data fetched from the Neurodesk CVMFS mirror this session. The first use of a program downloads its files.";
+  });
+  // Stay "loading" across the short gaps between requests, so the state does not flicker.
+  if (stats.active > 0) {
+    clearTimeout(quietTimer);
+    quietTimer = undefined;
+    traffic.classList.add("active");
+  } else if (!quietTimer) {
+    quietTimer = setTimeout(() => {
+      quietTimer = undefined;
+      traffic.classList.remove("active");
+    }, 1500);
+  }
+}
+
 async function start(): Promise<void> {
   const started = performance.now();
   runtimeStatus.textContent = "Booting Linux and mounting CVMFS…";
@@ -493,6 +517,7 @@ async function start(): Promise<void> {
     const sqlite = await initSqlJs({ locateFile: () => sqliteWasm });
     runtime = await ContainerRuntime.start({
       sqlite,
+      fetch: countingFetch(showTraffic),
       workspace: workspace.memory,
       boot: (mounts) => createKernel({ kernel: kernelWasm, worker: true, memoryMiB: 1024, mounts,
         log: (message) => appendLog(`${message}\n`) }),

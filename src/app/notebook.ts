@@ -395,12 +395,15 @@ class Notebook {
       return;
     }
     const count = ++this.counter;
+    const started = performance.now();
+    const ticker = setInterval(() => cell.setPrompt(`[*] ${Math.round((performance.now() - started) / 1000)}s`), 1000);
     const status = await kernel.execute(cell.source, (message: KernelMessage) => {
       if (message.type === "stream") cell.addOutput({ output_type: "stream", name: message.name, text: message.text });
       else if (message.type === "display") cell.addOutput({ output_type: "display_data", data: message.data, metadata: {} });
       else if (message.type === "result") cell.addOutput({ output_type: "execute_result", data: message.data, metadata: {}, execution_count: count });
       else if (message.type === "error") cell.addOutput({ output_type: "error", ename: message.ename, evalue: message.evalue, traceback: message.traceback });
     });
+    clearInterval(ticker);
     cell.count = status === "aborted" ? cell.count : count;
     cell.setPrompt(`[${status === "aborted" ? " " : count}]`);
     this.markDirty();

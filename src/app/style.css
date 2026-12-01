@@ -294,7 +294,7 @@ summary { cursor: pointer; color: var(--muted); }
 .nb-cells { overflow: auto; padding: 12px 16px 40vh 8px; min-height: 0; }
 .nb-cell { display: grid; grid-template-columns: 52px minmax(0, 1fr) auto; gap: 6px; padding: 4px; border: 1px solid transparent; border-radius: 6px; outline: none; }
 .nb-cell:focus-within, .nb-cell:focus { border-color: #2f3d52; background: #141820; }
-.nb-prompt { padding-top: 6px; color: var(--muted); font: 12px var(--mono); text-align: right; }
+.nb-prompt { white-space: nowrap; padding-top: 6px; color: var(--muted); font: 12px var(--mono); text-align: right; }
 .nb-body { min-width: 0; }
 .nb-editor .cm-editor { border: 1px solid var(--line); border-radius: 4px; font-size: 13px; }
 .nb-editor .cm-editor.cm-focused { outline: none; border-color: var(--accent); }
@@ -340,3 +340,9 @@ dialog.ask p { margin: 0 0 16px; }
 .toasts { position: fixed; right: 16px; bottom: 16px; z-index: 20; display: flex; flex-direction: column; gap: 8px; max-width: 420px; }
 .toast { padding: 10px 14px; border: 1px solid var(--line); border-radius: 8px; background: var(--panel); box-shadow: 0 6px 20px rgb(0 0 0 / 0.4); font-size: 13px; cursor: pointer; }
 .toast.error { border-color: #7a3030; }
+
+.header-status { display: flex; align-items: center; gap: 14px; font-size: 13px; }
+#traffic { color: var(--muted); font-variant-numeric: tabular-nums; transition: color 0.4s; }
+#traffic::before { content: "● "; color: transparent; transition: color 0.4s; }
+#traffic.active { color: #e8c37a; }
+#traffic.active::before { color: #f5c46b; }
