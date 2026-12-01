@@ -238,7 +238,7 @@ export class ContainerRuntime {
     const [root] = await Promise.all([this.root(build), this.display.start()]);
     const started = performance.now();
     const exited = this.vm.exec("chroot", [root, "/.singularity.d/actions/exec", "/bin/sh", "-c",
-      `cd /data && exec ${command}`], { env: this.env() }).then((result) => ({
+      `cd /data && ${command}`], { env: this.env() }).then((result) => ({
       exitCode: result.exitCode, stdout: result.stdout, stderr: result.stderr, changed: [],
       milliseconds: performance.now() - started,
     }));

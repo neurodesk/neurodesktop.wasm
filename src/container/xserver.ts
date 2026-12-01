@@ -203,6 +203,9 @@ export class XServer {
       # As the desktop's init does: GTK tells a mouse from a touchscreen by the device's name and type.
       chroot $root sed -i -e 's/Identifier "kwinput tablet"/Identifier "kwinput absolute mouse"/' \
         -e '/Identifier "kwinput absolute mouse"/a\\    Option "TypeName" "MOUSE"' /etc/X11/xorg.conf.d/20-kw-input.conf
+      # unkernel's KMS configuration without page flips: a window covering the
+      # screen (a maximized splash) made Present flip, and the scanout froze.
+      chroot $root sed '/AccelMethod/a\\	Option "PageFlip" "false"' /etc/X11/kw-kms.conf >$root/etc/X11/neurodesk-kms.conf
       # One desktop, and app windows maximized to fill the Display tab.
       chroot $root sed -e 's|<number>4</number>|<number>1</number>|' \
         -e 's|<applications>|<applications><application type="normal"><maximized>yes</maximized></application>|' \
@@ -211,7 +214,7 @@ export class XServer {
       chroot $root xauth -q -f /run/Xauthority add :0 MIT-MAGIC-COOKIE-1 "$cookie"
       cp $root/run/Xauthority $share/auth/Xauthority
       chmod 644 $share/auth/Xauthority
-      chroot $root /usr/bin/env LIBGL_KOPPER_DISABLE=1 setsid /usr/lib/xorg/Xorg :0 -config kw-kms.conf \
+      chroot $root /usr/bin/env LIBGL_KOPPER_DISABLE=1 setsid /usr/lib/xorg/Xorg :0 -config neurodesk-kms.conf \
         -nolisten tcp -nocursor -noreset -auth /run/Xauthority </dev/null >$share/Xorg.log 2>&1 &
       export DISPLAY=:0 XAUTHORITY=/run/Xauthority
       i=0
