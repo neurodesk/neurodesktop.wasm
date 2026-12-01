@@ -73,6 +73,7 @@ export function enableTouchControls(vm: KernelHandle, canvas: HTMLCanvasElement,
     enqueue(() => sendKey(chord));
   }
   function text(value: string) {
+    if (value === " ") { key("space"); return; }
     if (ctrl.getAttribute("aria-pressed") === "true" && /^[a-zA-Z0-9]/.test(value)) {
       key(value[0].toLowerCase());
       value = value.slice(1);
@@ -86,18 +87,22 @@ export function enableTouchControls(vm: KernelHandle, canvas: HTMLCanvasElement,
     field.value = sentinel;
     field.setSelectionRange(1, 1);
   }
-  function flush() {
+  function flush(event?: InputEvent) {
     if (composing || tools.hidden) return;
-    if (!field.value) key("BackSpace");
-    else text(field.value.replace(/^\u200b/, ""));
+    const value = field.value.replace(/^\u200b/, "");
+    if (event?.inputType === "insertText" && (event.data === " " || event.data === "\u00a0") && (!value || value === event.data)) key("space");
+    else if (!field.value) key("BackSpace");
+    else text(value);
     resetField();
   }
 
   let keyboardRaised = false;
   function fitViewport() {
     const height = window.visualViewport?.height;
+    const covered = window.innerHeight - (height ?? window.innerHeight);
+    document.body.toggleAttribute("data-soft-keyboard", !tools.hidden && covered > 100);
+    document.body.toggleAttribute("data-compact-keyboard", !tools.hidden && !!height && height < 480);
     if (!tools.hidden && height) {
-      const covered = window.innerHeight - height;
       if (keyboardRaised && covered < 60 && window.visualViewport?.scale === 1) {
         close();
         canvas.focus({ preventScroll: true });
@@ -138,14 +143,21 @@ export function enableTouchControls(vm: KernelHandle, canvas: HTMLCanvasElement,
     // Some keyboards send the final input event after compositionend.
     setTimeout(() => { if (field.value !== sentinel) flush(); }, 0);
   }, options);
-  field.addEventListener("input", event => { if (!(event as InputEvent).isComposing) flush(); }, options);
+  field.addEventListener("input", event => { if (!(event as InputEvent).isComposing) flush(event as InputEvent); }, options);
   field.addEventListener("beforeinput", event => {
     if (event.isComposing || composing || !event.cancelable) return;
+    // Handle a soft-keyboard space at commit time. WebKit can represent it
+    // as a nonbreaking space; a shell needs an ordinary X11 space key.
+    if (event.inputType === "insertText" && (event.data === " " || event.data === "\u00a0")) {
+      event.preventDefault();
+      key("space");
+      return;
+    }
     const name = ({ deleteContentBackward: "BackSpace", deleteContentForward: "Delete",
       insertLineBreak: "Return", insertParagraph: "Return" } as Record<string, string>)[event.inputType];
     if (name) { event.preventDefault(); key(name); }
   }, options);
-  const special: Record<string, string> = { Enter: "Return", Backspace: "BackSpace", Tab: "Tab", Escape: "Escape",
+  const special: Record<string, string> = { " ": "space", Spacebar: "space", Enter: "Return", Backspace: "BackSpace", Tab: "Tab", Escape: "Escape",
     ArrowLeft: "Left", ArrowDown: "Down", ArrowUp: "Up", ArrowRight: "Right", Home: "Home", End: "End", Delete: "Delete" };
   field.addEventListener("keydown", event => {
     if (event.isComposing || composing || event.keyCode === 229) return;

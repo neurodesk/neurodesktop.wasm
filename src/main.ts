@@ -169,7 +169,7 @@ async function boot(): Promise<void> {
         paneldir="$HOME/.config/lxpanel/LXDE/panels"
         mkdir -p "$paneldir" "$HOME/.config/gtk-3.0"
         if [[ ! -e "$paneldir/panel" ]]; then
-          sed -e 's/^    height=26$/    height=52/' -e '/^    height=52$/a\\    iconsize=44' \
+          sed -e 's/^    height=26$/    height=44/' -e '/^    height=44$/a\\    iconsize=36' \
             /etc/xdg/lxpanel/LXDE/panels/panel > "$paneldir/panel"
         fi
         printf '%s\n' 'menu menuitem { min-height: 44px; }' >> "$HOME/.config/gtk-3.0/gtk.css"

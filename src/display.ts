@@ -1,10 +1,16 @@
 import { domButtonToLinux, domCodeToLinux, type WorkerKernel } from "unkernel/web";
 
 export function desktopSize(element: HTMLElement) {
-  const scale = Math.min(1, 1440 / element.clientWidth, 900 / element.clientHeight);
-  const touch = matchMedia("(pointer: coarse)").matches;
-  return { width: Math.max(touch ? 320 : 640, Math.round(element.clientWidth * scale)),
-    height: Math.max(touch ? 240 : 480, Math.round(element.clientHeight * scale)) };
+  const width = Math.max(1, element.clientWidth), height = Math.max(1, element.clientHeight);
+  const cap = Math.min(1440 / width, 900 / height);
+  if (matchMedia("(pointer: coarse)").matches) {
+    // Xorg needs at least 320x200. Scale both axes together when the keyboard
+    // leaves a shorter viewport so the canvas can still use its full width.
+    const scale = Math.min(cap, Math.max(1, 320 / width, 200 / height));
+    return { width: Math.max(320, Math.round(width * scale)), height: Math.max(200, Math.round(height * scale)) };
+  }
+  const scale = Math.min(1, cap);
+  return { width: Math.max(640, Math.round(width * scale)), height: Math.max(480, Math.round(height * scale)) };
 }
 
 export function attachDesktop(vm: WorkerKernel, canvas: HTMLCanvasElement, signal: AbortSignal) {

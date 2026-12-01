@@ -710,6 +710,9 @@ button.link:hover { background: transparent; color: var(--text); }
   padding: .15rem max(.25rem, env(safe-area-inset-right)) max(.15rem, env(safe-area-inset-bottom)) max(.25rem, env(safe-area-inset-left));
   background: var(--ink); border-top: 1px solid var(--line);
 }
+body[data-soft-keyboard] #keyboard-tools { padding-bottom: .15rem; }
+body[data-compact-keyboard] { grid-template-rows: minmax(0, 1fr) auto; }
+body[data-compact-keyboard] .topbar { display: none; }
 #keyboard-tools button { flex: 1 1 44px; max-width: 3.5rem; min-width: 0; min-height: 44px; padding-inline: clamp(.3rem, 1.5vw, .9rem); justify-content: center; }
 #guest-input { position: fixed; top: env(safe-area-inset-top); left: env(safe-area-inset-left); font-size: 16px; }
 #guest-ctrl[aria-pressed="true"], #guest-keyboard[aria-expanded="true"] { border-color: var(--accent); background: var(--slate); }
