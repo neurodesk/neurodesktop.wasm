@@ -24,11 +24,12 @@
             <span class="transfer-label">CVMFS</span>
             <span id="transfer-current">idle</span>
             <span class="transfer-stats">
-              <span class="transfer-stat"><span class="transfer-stat-label">Rate</span> <span id="transfer-rate">0 B/s</span></span>
+              <span class="transfer-stat"><span class="transfer-stat-label">Rate</span> <span><span id="transfer-rate">0 B/s</span> · <span id="transfer-frequency">0.0 req/s</span></span></span>
               <span class="transfer-stat"><span class="transfer-stat-label">Requests</span> <span id="transfer-requests">0 active · 0 requests</span></span>
             </span>
           </summary>
           <div class="panel">
+            <button id="cache-open" type="button">Manage cache</button>
             <h2 id="transfer-history-heading">Recent files <span class="transfer-hint">last 100 loaded</span></h2>
             <ol id="transfer-history" aria-labelledby="transfer-history-heading"></ol>
             <p class="transfer-empty">No CVMFS files fetched yet. Files appear here as applications read from <code>/cvmfs</code>.</p>
@@ -51,6 +52,29 @@
         </details>
       </div>
     </header>
+    <dialog id="cache-manager" aria-labelledby="cache-heading">
+      <header><h2 id="cache-heading">CVMFS cache</h2><button id="cache-close" type="button">Close</button></header>
+      <nav aria-label="Cache views">
+        <button id="cache-containers-tab" type="button" aria-pressed="true">Containers</button>
+        <button id="cache-entries-tab" type="button" aria-pressed="false">Cached objects</button>
+      </nav>
+      <section id="cache-containers">
+        <label for="cache-build">Arm64 container build</label>
+        <select id="cache-build" disabled><option value="">Loading builds…</option></select>
+        <p id="cache-description">Download the full Apptainer container to this browser for later sessions.</p>
+        <progress id="cache-progress" hidden aria-label="Container download"></progress>
+        <p id="cache-status" role="status"></p>
+        <button id="cache-download" type="button" disabled>Download container</button>
+        <button id="cache-cancel" type="button" hidden>Cancel</button>
+      </section>
+      <section id="cache-entries" hidden>
+        <label for="cache-filter">Filter by path prefix</label>
+        <input id="cache-filter" type="search" placeholder="/containers/" autocomplete="off">
+        <div class="cache-pagination"><span id="cache-count" role="status"></span><button id="cache-refresh" type="button">Refresh</button></div>
+        <ul id="cache-list"></ul>
+        <div class="cache-pagination"><button id="cache-prev" type="button">Previous</button><button id="cache-next" type="button">Next</button></div>
+      </section>
+    </dialog>
     <main id="workspace">
       <div id="desktop"><canvas id="screen" tabindex="0" aria-label="Neurodesktop LXDE session"></canvas></div>
       <section id="boot" aria-live="polite" aria-label="Desktop startup">

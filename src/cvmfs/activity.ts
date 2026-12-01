@@ -10,6 +10,7 @@ export class CvmfsActivity {
   readonly history = new Map<string, number>();
   requests = 0;
   historyVersion = 0;
+  private readonly starts = new Map<number, number>();
   private readonly buckets = new Map<number, number>();
 
   private readonly changed: () => void;
@@ -20,11 +21,14 @@ export class CvmfsActivity {
     this.now = now;
   }
 
-  rate(): number {
+  rate(): number { return this.windowRate(this.buckets); }
+  requestRate(): number { return this.windowRate(this.starts); }
+
+  private windowRate(samples: Map<number, number>): number {
     const oldest = Math.floor(this.now() / BUCKET_MS) - WINDOW_MS / BUCKET_MS + 1;
     let bytes = 0;
-    for (const [bucket, count] of this.buckets) {
-      if (bucket < oldest) this.buckets.delete(bucket);
+    for (const [bucket, count] of samples) {
+      if (bucket < oldest) samples.delete(bucket);
       else bytes += count;
     }
     return bytes * 1000 / WINDOW_MS;
@@ -34,6 +38,9 @@ export class CvmfsActivity {
     const request = { path };
     this.active.add(request);
     this.requests++;
+    const started = Math.floor(this.now() / BUCKET_MS);
+    this.requestRate();
+    this.starts.set(started, (this.starts.get(started) ?? 0) + 1);
     this.changed();
     let size = 0;
     try {

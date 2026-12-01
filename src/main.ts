@@ -1,3 +1,4 @@
+import { setupCacheManager } from "./cache-manager.ts";
 import { transferIndicator } from "./transfers.ts";
 import { attachDesktop, desktopSize } from "./display.ts";
 import { bootProgress } from "./boot-progress.ts";
@@ -12,6 +13,7 @@ import { masterKey, mirrors, mountPath, repository } from "./repository.ts";
 
 import "./style.css";
 
+const cacheManager = setupCacheManager(repository);
 const activity = transferIndicator();
 const desktop = document.querySelector<HTMLElement>("#desktop")!;
 const overlay = document.querySelector<HTMLElement>("#boot")!;
@@ -42,14 +44,16 @@ async function mountRepository(vm: KernelHandle): Promise<void> {
   let fs: Cvmfs | undefined;
   try {
     const sqlite = await initSqlJs({ locateFile: () => sqliteWasm });
-    fs = await Cvmfs.open({ repository, mirrors, masterKey, sqlite, activity });
+    fs = await Cvmfs.open({ repository, mirrors, masterKey, sqlite, activity, disk: await cacheManager.storage });
     progress.finish("repository");
     await vm.mount(mountPath, fs, { readOnly: true, timeout: 180_000 });
     progress.finish("mount");
+    cacheManager.connected(fs);
     repoStatus.textContent = "Loading Neurodesk applications…";
   } catch (error) {
     progress.finish("repository", "mount", "catalog");
     fs?.close();
+    cacheManager.disconnected();
     repoStatus.textContent = "CVMFS unavailable";
     appendLog(`\n${errorText(error)}\n`);
     return;

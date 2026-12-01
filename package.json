@@ -9,11 +9,13 @@
     "smoke:cvmfs": "node scripts/smoke-cvmfs.ts",
     "smoke:guest": "node scripts/smoke-guest.ts",
     "smoke:menu": "node scripts/smoke-menu.ts",
-    "postinstall": "patch-package"
+    "postinstall": "patch-package",
+    "smoke:cache": "node scripts/smoke-cache.ts"
   },
   "type": "module",
   "dependencies": {
     "@noble/hashes": "2.4.0",
+    "idb": "8.0.4",
     "node-forge": "1.4.4",
     "patch-package": "8.0.1",
     "sql.js": "1.17.0",
@@ -23,6 +25,7 @@
     "@types/node": "26.6.11",
     "@types/node-forge": "1.3.14",
     "@types/sql.js": "1.16.1",
+    "fake-indexeddb": "6.2.8",
     "typescript": "7.0.2",
     "vite": "8.4.0"
   },

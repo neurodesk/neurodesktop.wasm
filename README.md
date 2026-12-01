@@ -26,12 +26,15 @@ The Pages workflow builds the arm64 guest and the site on pushes to `main`. It p
 
 ## CVMFS
 
-The TypeScript client verifies the Neurodesk repository whitelist, publisher certificate, signed manifest, and content hashes. It pins one signed revision per mount and reads SQLite catalogs and file objects lazily over HTTPS. Reads of chunked files fetch only the overlapping chunks. Unkernel mounts the filesystem read-only at `/cvmfs/neurodesk.ardc.edu.au` using 9P over vsock. Browser fetches use the Brisbane and Perth mirrors directly.
+The TypeScript client verifies the Neurodesk repository whitelist, publisher certificate, signed manifest, and content hashes. It pins one signed revision per mount and reads SQLite catalogs and file objects lazily over HTTPS. Multi-chunk reads fetch up to six overlapping chunks concurrently. Sequential small reads can warm the next chunk near a boundary. Unkernel mounts the filesystem read-only at `/cvmfs/neurodesk.ardc.edu.au` using 9P over vsock. Browser fetches use the Brisbane and Perth mirrors directly.
+
+Open **CVMFS → Manage cache**. **Cached objects** lists every indexed object in this browser, with path-prefix filtering, stored size and content ID. **Containers** lists arm64 builds from the mounted revision. Select one to inspect its size and cache coverage, then download it. Cancelling keeps completed objects, and another download resumes from those objects. Downloads populate the same browser-local IndexedDB store used for normal guest Apptainer reads. The cache is scoped to the site and browser profile and subject to the browser’s storage quota and eviction policy. Each new mount still checks the signed repository metadata online.
 
 The driver implements the SHA-1 catalog format used by Neurodesk, including nested catalogs, symlinks, and chunked files. The guest uses Neurocommand’s published menu renderer, categories, visibility flags, terminal settings, icons, and supported MIME associations. Lmod exposes the signed arm64 modulefiles by category and adds compatibility entries for historical builds and short tool names. The current Unkernel build has Linux kernel module loading disabled. LXDE and Lmod use the drivers built into the kernel.
 
 ```sh
 npm run smoke:cvmfs
+npm run smoke:cache
 npm run smoke:guest
 npm run smoke:menu
 ```

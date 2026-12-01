@@ -367,3 +367,29 @@ main { position: relative; min-height: 0; background: #000; }
   .transfer-dot { forced-color-adjust: none; background: GrayText; }
   #transfers[data-active="true"] .transfer-dot { background: Highlight; }
 }
+
+#cache-open { align-self: flex-start; }
+#cache-manager {
+  width: min(43rem, calc(100vw - 1.5rem));
+  max-height: min(45rem, 90dvh);
+  padding: 1.25rem;
+  background: var(--ink);
+  color: var(--text);
+  border: 1px solid var(--line);
+  border-radius: 8px;
+}
+#cache-manager::backdrop { background: rgb(0 0 0 / .56); }
+#cache-manager header, .cache-pagination, #cache-manager nav { display: flex; gap: .65rem; align-items: center; }
+#cache-manager header, .cache-pagination { justify-content: space-between; }
+#cache-manager h2 { font-size: 1.2rem; margin: 0; }
+#cache-manager nav { margin: 1rem 0; padding-bottom: .8rem; border-bottom: 1px solid var(--line); }
+#cache-manager button[aria-pressed="true"] { background: var(--slate); border-color: var(--focus); }
+#cache-manager button:disabled, #cache-manager select:disabled { opacity: .55; cursor: default; }
+#cache-manager label { display: block; margin-bottom: .4rem; }
+#cache-filter { margin-bottom: .75rem; }
+#cache-build, #cache-filter { width: 100%; padding: .5rem; font: inherit; color: inherit; background: var(--slate); }
+#cache-description, #cache-status, #cache-count { color: var(--muted); font-size: .87rem; }
+#cache-progress { width: 100%; accent-color: var(--accent); }
+#cache-list { max-height: min(45vh, 22rem); overflow: auto; list-style: none; padding: 0; }
+#cache-list li { padding: .4rem 0; border-bottom: 1px solid var(--slate); overflow-wrap: anywhere; }
+#cache-list small { display: block; color: var(--muted); }
