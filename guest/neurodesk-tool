@@ -1,0 +1,15 @@
+#!/bin/bash
+set -eu
+
+tool=${0##*/}
+if [[ $tool == neurodesk-tool ]]; then
+  tool=${1:?Specify a NiftyReg command}
+  shift
+fi
+
+case $tool in
+  reg_aladin|reg_f3d|reg_resample|reg_tools|reg_transform) ;;
+  *) echo "Unsupported Neurodesktop command: $tool" >&2; exit 2 ;;
+esac
+
+exec /usr/local/libexec/neurodesk-container exec niftyreg_arm64_2.1.2_20261003 "/opt/niftyreg-2.1.2/bin/$tool" "$@"

@@ -1,0 +1,6 @@
+/node_modules/
+/dist/
+/unkernel/
+/public/images/*.erofs
+/public/images/*.ext4
+/public/images/*.tmp

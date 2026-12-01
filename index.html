@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Neurodesktop Web</title>
+  </head>
+  <body>
+    <header>
+      <h1>Neurodesktop</h1>
+      <div class="session-info">
+        <span class="architecture">Linux arm64</span>
+        <span id="repository" role="status">Connecting to CVMFS</span>
+      </div>
+    </header>
+    <main id="workspace">
+      <div id="desktop" aria-label="Neurodesktop LXDE session"></div>
+      <section id="boot" aria-live="polite">
+        <p id="status">Starting Neurodesktop…</p>
+        <button id="retry" hidden type="button">Restart desktop</button>
+      </section>
+    </main>
+    <footer>
+      <details id="diagnostics">
+        <summary>Session log</summary>
+        <pre id="log"></pre>
+      </details>
+    </footer>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

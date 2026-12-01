@@ -1,0 +1,56 @@
+#!/bin/bash
+set -eu
+
+mode=${1:?Expected shell, exec, or gui}
+build=${2:?Expected the arm64 container build ID}
+shift 2
+if [[ ! $build =~ ^[A-Za-z0-9][A-Za-z0-9_.+-]*_arm64_[A-Za-z0-9.+-]+_[0-9]{8}$ &&
+      ! $build =~ ^[A-Za-z0-9][A-Za-z0-9_.+-]*_[A-Za-z0-9.+-]+_arm64_[0-9]{8}$ ]]; then
+  echo "Invalid arm64 container build: $build" >&2
+  exit 2
+fi
+
+run_container() {
+  local operation=$1 image="/cvmfs/neurodesk.ardc.edu.au/containers/$build/$build.simg" working_dir
+  shift
+  if [[ ! -e $image ]]; then
+    echo "The container $build is unavailable on the mounted CVMFS revision." >&2
+    return 1
+  fi
+  case $PWD in
+    "$HOME"|"$HOME"/*|/data|/data/*) working_dir=$PWD ;;
+    *) working_dir=$HOME ;;
+  esac
+
+  local display=()
+  if [[ -n ${DISPLAY:-} && -n ${XAUTHORITY:-} && -r $XAUTHORITY ]]; then
+    display=(--bind /tmp/.X11-unix:/tmp/.X11-unix:ro
+      --bind "$XAUTHORITY:$XAUTHORITY:ro"
+      --env "DISPLAY=$DISPLAY" --env "XAUTHORITY=$XAUTHORITY" --env QT_X11_NO_MITSHM=1)
+  fi
+
+  /usr/bin/apptainer "$operation" --userns --cleanenv --bind /data \
+    --cwd "$working_dir" "${display[@]}" "$image" "$@"
+}
+
+case $mode in
+  exec)
+    run_container exec "${1:?Expected a container command}" "${@:2}"
+    ;;
+  shell)
+    printf 'Neurodesk container %s\n' "$build"
+    if ! run_container shell; then
+      read -r -p 'Press Enter to close this terminal. ' || true
+      exit 1
+    fi
+    ;;
+  gui)
+    output=$(mktemp)
+    trap 'rm -f -- "$output"' EXIT
+    if ! run_container exec "${1:?Expected a graphical command}" "${@:2}" >"$output" 2>&1; then
+      tail -30 "$output" | xmessage -center -file -
+      exit 1
+    fi
+    ;;
+  *) echo "Unsupported launch mode: $mode" >&2; exit 2 ;;
+esac

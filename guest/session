@@ -1,0 +1,34 @@
+#!/bin/bash
+set -eu
+
+export DISPLAY=:0
+export XDG_RUNTIME_DIR=/run/user/1000
+export XAUTHORITY="$XDG_RUNTIME_DIR/Xauthority"
+umask 077
+touch "$XAUTHORITY"
+cookie=$(tr -d - </proc/sys/kernel/random/uuid)
+xauth add "$DISPLAY" MIT-MAGIC-COOKIE-1 "$cookie"
+
+# This single-user guest has no logind session for these desktop helpers.
+config="${XDG_CONFIG_HOME:-$HOME/.config}"
+autostart="$config/autostart"
+mkdir -p "$autostart" "$config/menus/applications-merged"
+for helper in lxpolkit light-locker; do
+  printf '[Desktop Entry]\nType=Application\nHidden=true\n' >"$autostart/$helper.desktop"
+done
+
+# Only the browser's vsock connection reaches the guest loopback listener.
+Xtigervnc "$DISPLAY" -localhost -SecurityTypes None -rfbport 5900 \
+  -nolisten tcp -geometry 1280x800 -depth 24 -AlwaysShared -auth "$XAUTHORITY" &
+vnc=$!
+trap 'kill "$vnc" 2>/dev/null || true' EXIT
+for ((i = 0; i < 100; i++)); do
+  if xdpyinfo >/dev/null 2>&1; then
+    dbus-run-session -- startlxde
+    exit
+  fi
+  kill -0 "$vnc"
+  sleep 0.1
+done
+echo 'Neurodesktop X server did not become ready' >&2
+exit 1

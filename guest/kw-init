@@ -1,0 +1,40 @@
+#!/bin/bash
+set -eu
+
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+exec </dev/null >/dev/hvc0 2>&1
+cp /etc/hosts.neurodesktop /etc/hosts
+/usr/lib/kw/rc
+/usr/lib/kw/net background
+dbus-uuidgen --ensure=/etc/machine-id
+mkdir -p /run/dbus
+dbus-daemon --system --fork
+install -d -m 0700 -o 1000 -g 1000 /run/user/1000
+install -d -m 1777 /tmp/.X11-unix
+
+serve() { /usr/bin/kwbox tty serve & bridge=$!; }
+desktop() { runuser -u user -- /usr/local/bin/neurodesktop-session & session=$!; }
+serve
+desktop
+
+shutdown() {
+  trap '' TERM INT USR1 USR2
+  kill -TERM -1 || true
+  sleep 1
+  kill -KILL -1 || true
+  wait || true
+  /usr/lib/kw/shutdown
+  exec /run/kw-lower/bin/busybox "$1" -f
+}
+trap 'shutdown poweroff' TERM INT USR1
+trap 'shutdown reboot' USR2
+
+while true; do
+  stopped=
+  wait -n -p stopped "$bridge" "$session" || true
+  sleep 1
+  case ${stopped:-} in
+    "$bridge") serve ;;
+    "$session") desktop ;;
+  esac
+done

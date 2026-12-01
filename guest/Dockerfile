@@ -1,0 +1,51 @@
+ARG DEBIAN=docker.io/library/debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
+FROM scratch AS apptainer
+# Apptainer's non-setuid arm64 package for Ubuntu 24.04 and the FUSE ABI
+# it needs. Debian trixie provides the newer ABI for its own FUSE tools.
+ADD --checksum=sha256:ea0104bb5ae6ea904bd0760f809f2297acf2a76efe92333b61231d69b6b17146 \
+    https://ppa.launchpadcontent.net/apptainer/ppa/ubuntu/pool/main/a/apptainer/apptainer_1.5.5-1~noble_arm64.deb /apptainer.deb
+ADD --checksum=sha256:6928a77e354bf66ddae04f070c5e5bd6f3d177b9189fc91d0b15e35500dd1dba \
+    https://deb.debian.org/debian/pool/main/f/fuse3/libfuse3-3_3.14.0-4_arm64.deb /libfuse3-3.deb
+
+FROM ${DEBIAN} AS desktop
+
+RUN --mount=from=apptainer,source=/,target=/tmp/packages \
+    test "$(dpkg --print-architecture)" = arm64 \
+    && apt-get update \
+    && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+      bash dbus-daemon dbus-x11 fonts-dejavu-core fuse-overlayfs libseccomp2 lmod lxde-common lxpanel \
+      lxsession lxterminal openbox-lxde-session pcmanfm python3 squashfuse tigervnc-standalone-server x11-utils xauth \
+      /tmp/packages/apptainer.deb /tmp/packages/libfuse3-3.deb \
+    && rm -rf /var/lib/apt/lists/* \
+    && useradd --create-home --shell /bin/bash --uid 1000 user \
+    && mkdir -p /usr/local/libexec /opt/neurodesk/modules/niftyreg \
+      /opt/neurodesk/niftyreg/bin /cvmfs/neurodesk.ardc.edu.au \
+    && printf '%s\n' neurodesktop >/etc/hostname \
+    && printf '%s\n' '127.0.0.1 localhost neurodesktop' '::1 localhost' >/etc/hosts.neurodesktop \
+    && printf '%s\n' neurodesktop >/usr/lib/kw-distro \
+    && printf '%s\n' '. /usr/local/lib/neurodesktop-profile' >>/home/user/.bashrc \
+    && chown 1000:1000 /home/user/.bashrc
+
+COPY --chmod=0755 kw-init /usr/local/sbin/kw-init
+COPY --chmod=0755 session /usr/local/bin/neurodesktop-session
+COPY --chmod=0755 neurodesk-tool /usr/local/libexec/neurodesk-tool
+COPY --chmod=0755 neurodesk-container /usr/local/libexec/neurodesk-container
+COPY --chmod=0755 neurodesk-menu.py /usr/local/libexec/neurodesk-menu
+COPY profile /usr/local/lib/neurodesktop-profile
+COPY niftyreg.lua /opt/neurodesk/modules/niftyreg/2.1.2.lua
+RUN for tool in reg_aladin reg_f3d reg_resample reg_tools reg_transform; do \
+      ln -s /usr/local/libexec/neurodesk-tool "/opt/neurodesk/niftyreg/bin/$tool"; \
+    done \
+    && apptainer version
+
+FROM ${DEBIAN} AS pack
+RUN apt-get update && apt-get install -y --no-install-recommends erofs-utils
+COPY --from=desktop / /rootfs/
+RUN rm -f /rootfs/etc/machine-id /rootfs/var/lib/dbus/machine-id \
+    && (cd /rootfs && find . -type f ! -name kw-image -print0 | LC_ALL=C sort -z | xargs -0 sha256sum | sha256sum | cut -c1-32) \
+      | sed 's/^/neurodesktop-/' >/rootfs/usr/lib/kw-image \
+    && mkdir /output \
+    && mkfs.erofs -d0 -L kwroot -z zstd,level=6 -C131072 -Efragments -T 0 /output/neurodesktop.erofs /rootfs
+
+FROM scratch AS image
+COPY --from=pack /output/neurodesktop.erofs /
