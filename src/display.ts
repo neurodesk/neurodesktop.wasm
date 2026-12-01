@@ -2,8 +2,9 @@ import { domButtonToLinux, domCodeToLinux, type WorkerKernel } from "unkernel/we
 
 export function desktopSize(element: HTMLElement) {
   const scale = Math.min(1, 1440 / element.clientWidth, 900 / element.clientHeight);
-  return { width: Math.max(640, Math.round(element.clientWidth * scale)),
-    height: Math.max(480, Math.round(element.clientHeight * scale)) };
+  const touch = matchMedia("(pointer: coarse)").matches;
+  return { width: Math.max(touch ? 320 : 640, Math.round(element.clientWidth * scale)),
+    height: Math.max(touch ? 240 : 480, Math.round(element.clientHeight * scale)) };
 }
 
 export function attachDesktop(vm: WorkerKernel, canvas: HTMLCanvasElement, signal: AbortSignal) {
@@ -80,7 +81,7 @@ export function attachDesktop(vm: WorkerKernel, canvas: HTMLCanvasElement, signa
   canvas.addEventListener("pointerdown", event => {
     event.preventDefault();
     flushPointer();
-    canvas.focus();
+    if (document.activeElement?.id !== "guest-input") canvas.focus();
     canvas.setPointerCapture(event.pointerId);
     position(event);
     const button = domButtonToLinux(event.button);

@@ -26,8 +26,12 @@ BUILDS = [re.compile(rf"{TOOL}_arm64_({FIELD})_(\d{{8}})"),
           re.compile(rf"{TOOL}_({FIELD})_arm64_(\d{{8}})")]
 
 
+X86_BUILD = re.compile(rf"{TOOL}_({FIELD})_(\d{{8}})")
+
+
 def inventory():
     builds = defaultdict(dict)
+    x86 = defaultdict(dict)
     for entry in os.scandir(REPO / "containers"):
         for pattern in BUILDS:
             match = pattern.fullmatch(entry.name)
@@ -35,9 +39,14 @@ def inventory():
                 tool, version, date = match.groups()
                 builds[tool, version][date] = entry.name
                 break
+        else:
+            match = X86_BUILD.fullmatch(entry.name)
+            if match and entry.is_dir(follow_symlinks=False):
+                tool, version, date = match.groups()
+                x86[tool, version][date] = entry.name
     if not builds:
         raise RuntimeError("No arm64 containers in the mounted repository")
-    return builds
+    return builds, x86
 
 
 def install(stage):
@@ -46,7 +55,11 @@ def install(stage):
     import build_menu as menu
     from artifact_renderer import load_bundles, render_bundle
 
-    builds = inventory()
+    builds, x86 = inventory()
+    library = {
+        build: {"id": build, "name": tool, "version": version, "date": date, "architecture": "arm64", "launchers": []}
+        for (tool, version), dates in sorted(builds.items()) for date, build in sorted(dates.items())
+    }
     catalog = json.loads((COMMAND / "apps.json").read_text())
     # fetch_and_run adds <repository>/containers/modules when present. Give it
     # only the native images so its child shells retain the arm64 MODULEPATH.
@@ -101,6 +114,14 @@ def install(stage):
     ET.SubElement(root, "AppDir").text = str(DATA / "applications")
     for directory in ("directories", "applications", "icons", "bin"):
         (stage / directory).mkdir()
+    # Use the same desktop launch mechanism for an exact dated build, including
+    # historical builds without a Neurocommand menu entry.
+    shells = stage / "shells"
+    shells.mkdir()
+    for build in library:
+        (shells / (build + ".desktop")).write_text(
+            f"[Desktop Entry]\nType=Application\nName={build}\nTerminal=true\n"
+            f"Exec=/usr/local/libexec/neurodesk-container shell {build}\n")
     icon_sources = {icon.name: icon for icon in (COMMAND / "icons").glob("*.png")}
     used_icons = {}
 
@@ -121,16 +142,17 @@ def install(stage):
 
     directory(root, "neurodesk", "Neurodesk", icon_path("aedapt.png"))
 
-    def group(category, tool):
+    def group(category, tool, reuse_icons=False):
         key = (category, tool)
         if key not in groups:
-            parent = root if not tool else group(category, None)
+            parent = root if not tool else group(category, None, reuse_icons)
             name = tool or category
             node = ET.SubElement(parent, "Menu")
             ET.SubElement(node, "Name").text = name
             slug = name.lower().replace(" ", "-")
+            image = name.lower().split()[0] + ".png"
             directory(node, ("tool-" if tool else "category-") + slug, name if tool else name.title(),
-                      icon_path(name.lower().split()[0] + ".png"))
+                      icon_path(image if not reuse_icons or image in used_icons else "neurodesk.png"))
             groups[key] = node
         return groups[key]
 
@@ -141,12 +163,15 @@ def install(stage):
         icon = icon_path(name + ".png", name.removesuffix("_arm64") + ".png", tool + ".png")
         desktop = desktop.replace(f"Icon={app.icon_path}\n", f"Icon={icon}\n")
         (stage / "applications" / app.desktop_path.name).write_text(desktop)
+        include_app(app.desktop_path.name, categories, tool)
+
+    def include_app(filename, categories, tool, reuse_icons=False):
         for category in dict.fromkeys(categories):
-            node = group(category, tool)
+            node = group(category, tool, reuse_icons)
             include = node.find("Include")
             if include is None:
                 include = ET.SubElement(node, "Include")
-            ET.SubElement(include, "Filename").text = app.desktop_path.name
+            ET.SubElement(include, "Filename").text = filename
 
     def published_shell(name, version):
         return shlex.join(["exec", "env", f"NEURODESK_CVMFS_ROOT={DATA}/repository",
@@ -171,6 +196,8 @@ def install(stage):
             args = [launcher, action, build, *options, *shlex.split(app.command)]
             script = 'exec ' + shlex.join(args) + ' "$@"' if app.command else published_shell(package, app.container_version)
             add(app, script, ["all applications", *record.get("categories", [])], tool)
+            if app.command:
+                library[build]["launchers"].append({"id": app.desktop_path.name, "label": app.display_name})
 
     for (tool, version), dates in builds.items():
         for date, build in dates.items():
@@ -193,6 +220,22 @@ def install(stage):
         app = menu.NeurodeskApp("lxde", DATA, f"{bundle.module.name} {bundle.module.version}", category=bundle.module.name)
         add(app, published_shell(bundle.module.name, bundle.module.version),
             ["all applications", *bundle.categories], bundle.module.name)
+    # Neurocommand publishes x86_64 builds without an architecture suffix. Keep its versions discoverable without installing unusable modules.
+    for (tool, version), dates in sorted(x86.items()):
+        for date, build in sorted(dates.items()):
+            library[build] = {"id": build, "name": tool, "version": version, "date": date,
+                              "architecture": "x86_64", "launchers": []}
+        record = catalog.get(tool, {})
+        if record.get("show_in_menu") is False:
+            continue
+        latest = dates[max(dates)]
+        filename = f"x86-{latest}.desktop"
+        icon = icon_path(tool + ".png" if tool + ".png" in used_icons else "neurodesk.png")
+        (stage / "applications" / filename).write_text(
+            f"[Desktop Entry]\nType=Application\nName={tool} {version} (x86_64)\nIcon={icon}\n"
+            f"Exec=/usr/bin/cat /run/neurodesk-availability/{latest}\nTerminal=false\n")
+        include_app(filename, ["all applications", *record.get("categories", [])], tool, reuse_icons=True)
+
     # LXPanel loads icons synchronously. Keep each referenced icon local
     # before publishing the menu so opening a submenu needs no network I/O.
     pixbuf = ctypes.CDLL("libgdk_pixbuf-2.0.so.0")
@@ -218,6 +261,7 @@ def install(stage):
 
     with ThreadPoolExecutor(max_workers=6) as workers:
         list(workers.map(copy_icon, sorted(used_icons.items())))
+    (stage / "applications.json").write_text(json.dumps(list(library.values()), separators=(",", ":")))
     print(f"{len(builds)} arm64 tool versions from {sum(map(len, builds.values()))} builds", flush=True)
     return ET.tostring(tree, encoding="utf-8", xml_declaration=True)
 

@@ -133,11 +133,11 @@ export function enableFolderSharing(vm: KernelHandle, log: (message: string) => 
     try {
       const folder = await picker.call(window, { mode: "readwrite" });
       await vm.mount(path, sharedFolder(folder));
-      button.textContent = `${folder.name} at ${path}`;
+      button.querySelector("span")!.textContent = `${folder.name} at ${path}`;
       return;
     } catch (cause) {
       if (!(cause instanceof DOMException && cause.name === "AbortError")) {
-        button.textContent = "Retry folder sharing";
+        button.querySelector("span")!.textContent = "Retry folder sharing";
         log(`\nFolder sharing failed: ${cause}\n`);
       }
     }
