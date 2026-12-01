@@ -52,17 +52,6 @@ body {
   border-bottom: 1px solid var(--slate);
 }
 
-.brand {
-  display: inline-flex;
-  align-items: center;
-  gap: .5rem;
-  min-width: 0;
-  color: var(--text);
-  text-decoration: none;
-  border-radius: 4px;
-}
-.brand img { display: block; width: clamp(4.4rem, 18vw, 9.6rem); max-width: 100%; height: auto; }
-
 .controls { display: flex; align-items: center; gap: .5rem; min-width: 0; }
 
 button, summary {
@@ -147,7 +136,6 @@ summary::-webkit-details-marker { display: none; }
    and panel anchor to the top bar's right edge and can never leave the
    viewport, however far left the summary sits. */
 .topbar { --edge: max(.75rem, env(safe-area-inset-right)); }
-.brand { flex: none; }
 .controls { flex: 0 1 auto; }
 
 #transfers {
@@ -574,7 +562,10 @@ button.link:hover { background: transparent; color: var(--text); }
 .apps-download-actions { display: flex; flex-wrap: wrap; gap: .5rem; }
 
 @media (max-width: 44rem) {
-  #apps { width: 100vw; height: 100dvh; border: 0; border-radius: 0; }
+  #apps {
+    width: 100%; height: 100dvh; border: 0; border-radius: 0;
+    padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);
+  }
   .apps-layout { grid-template-columns: minmax(0, 1fr); }
   .apps-browse { border-right: 0; }
   #apps[data-view="list"] #apps-detail,
@@ -725,7 +716,6 @@ body[data-compact-keyboard] .topbar { display: none; }
 }
 @media (any-pointer: coarse) and (max-width: 44rem) {
   .topbar { gap: .25rem; padding-inline: max(.25rem, env(safe-area-inset-left)) max(.25rem, env(safe-area-inset-right)); }
-  .brand { flex: 0 1 6rem; }
   .controls { flex: 0 0 auto; gap: .1rem; }
   .controls > button, .controls > details > summary { min-width: 44px; padding-inline: .3rem; justify-content: center; }
   .controls .summary-label, #share span { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
@@ -737,12 +727,14 @@ body[data-compact-keyboard] .topbar { display: none; }
 
 @media (max-width: 30rem) {
   body { grid-template-columns: minmax(0, 1fr); }
-  .topbar .view-switcher { flex: 1 1 6rem; max-width: 7rem; }
-  #diagnostics .brand { flex: none; align-self: flex-start; }
   #diagnostics #share { align-self: flex-start; min-height: 44px; }
   #diagnostics #share span { position: static; width: auto; height: auto; clip-path: none; }
 }
 
 @media (max-width: 22rem) {
   #transfers > summary { flex-direction: column; gap: 2px; padding-inline: 3px; font-size: .65rem; }
+}
+
+@media (any-pointer: coarse) {
+  #apps-search, #apps-build, #apps-mirror, #cache-filter { font-size: max(16px, 1rem); }
 }

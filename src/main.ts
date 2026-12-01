@@ -23,15 +23,13 @@ const cacheManager = setupCacheManager(repository);
 const activity = transferIndicator();
 const topbar = document.querySelector<HTMLElement>(".topbar")!;
 const controls = topbar.querySelector<HTMLElement>(".controls")!;
-const switcher = addViewSwitcher(topbar, "desktop", controls);
-const brand = topbar.querySelector<HTMLElement>(".brand")!;
+addViewSwitcher(topbar, "desktop", controls);
 const share = controls.querySelector<HTMLButtonElement>("#share")!;
 const sessionPanel = controls.querySelector<HTMLElement>("#diagnostics .panel")!;
 const narrowToolbar = matchMedia("(max-width: 30rem)");
 function arrangeToolbar() {
-  if (narrowToolbar.matches) sessionPanel.prepend(brand, share);
+  if (narrowToolbar.matches) sessionPanel.prepend(share);
   else {
-    switcher.before(brand);
     controls.querySelector("#transfers")!.before(share);
   }
 }

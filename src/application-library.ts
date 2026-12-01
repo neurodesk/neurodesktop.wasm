@@ -490,12 +490,13 @@ export function setupApplicationLibrary(downloads: ContainerDownloads, openCache
     showUnavailable(build, buildSelect);
   });
 
+  const touchInput = matchMedia("(pointer: coarse)");
   opener.addEventListener("click", () => {
     renderList();
     if (selected) { renderBuild();  }
     else { dialog.dataset.view = "list"; placeholder.hidden = false; detail.hidden = true; }
     dialog.showModal();
-    if (!search.disabled && dialog.dataset.view === "list") search.focus();
+    if (!touchInput.matches && !search.disabled && dialog.dataset.view === "list") search.focus();
   });
   $("apps-close").addEventListener("click", () => dialog.close());
   $("apps-back").addEventListener("click", showList);
@@ -563,7 +564,7 @@ export function setupApplicationLibrary(downloads: ContainerDownloads, openCache
       if (dialog.open) {
         renderList();
         if (selected) select(selected);
-        else if (!search.disabled && dialog.dataset.view !== "detail") search.focus();
+        else if (!touchInput.matches && !search.disabled && dialog.dataset.view !== "detail") search.focus();
       }
     },
     unavailable(reason: string) {
