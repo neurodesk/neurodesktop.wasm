@@ -9,7 +9,7 @@ const MEMORY_FALLBACK_MIB = [3072, 2560, 2048, 1792, 1536, 1280, 1024, 768, 512]
 export interface BootOptions {
   mounts: Record<string, Fs>;
   log: (message: string) => void;
-  /** The page's service worker, which must also add cross-origin isolation headers. */
+  /** The page's service worker, which must add cross-origin isolation headers. Default isolation.js. */
   serviceWorker?: string;
   /** Programs the guest can run on the page (unkernel host commands). */
   commands?: CommandsOption;
@@ -24,7 +24,7 @@ export interface BootOptions {
  * may never resolve. `?cpus=N` overrides the vCPU count.
  */
 export async function bootContainerKernel(options: BootOptions): Promise<KernelHandle> {
-  const cpus = options.cpus ?? await prepareCpus(options.log, options.serviceWorker ?? "guest-sw.js");
+  const cpus = options.cpus ?? await prepareCpus(options.log, options.serviceWorker);
   if (cpus === undefined) return new Promise<never>(() => {});
   options.log(`Booting with ${cpus} vCPU${cpus === 1 ? "" : "s"}\n`);
   return createKernel({

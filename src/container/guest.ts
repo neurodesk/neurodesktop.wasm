@@ -1,13 +1,14 @@
 import type { ContainerRuntime } from "./runtime.ts";
 
 // Each page runs its own guest, so its guest URLs carry a session id:
-// guest/<session>/<port>/<path>. guest-sw.js asks every open page and only
+// guest/<session>/<port>/<path>. The service worker (isolation.js, with
+// guest-proxy.js) asks every open page and only
 // the page with that session answers, so two pages never serve each other's
 // ports.
 const session = crypto.randomUUID().replaceAll("-", "").slice(0, 12);
 const appBase = location.href.replace(/[^/]*$/, "");
 
-/** The URL of `path` on the guest's server at `port`, through guest-sw.js. */
+/** The URL of `path` on the guest's server at `port`, through the service worker. */
 export function guestUrl(port: number, path = "/"): string {
   return new URL(`guest/${session}/${port}/${path.replace(/^\/+/, "")}`, appBase).href;
 }
@@ -20,7 +21,7 @@ export function guestPath(port: number, url: string): string | undefined {
 }
 
 /**
- * Answers guest-sw.js's requests for this page's guest servers and registers
+ * Answers the service worker's requests for this page's guest servers and registers
  * the worker. Resolves to false when the browser has no usable service worker.
  */
 export async function serveGuest(runtime: () => ContainerRuntime | Promise<ContainerRuntime> | undefined): Promise<boolean> {
@@ -50,7 +51,7 @@ export async function serveGuest(runtime: () => ContainerRuntime | Promise<Conta
   });
   navigator.serviceWorker.startMessages();
   try {
-    await navigator.serviceWorker.register(new URL("guest-sw.js", appBase), { scope: "./" });
+    await navigator.serviceWorker.register(new URL("isolation.js", appBase), { scope: "./" });
     return true;
   } catch {
     return false;

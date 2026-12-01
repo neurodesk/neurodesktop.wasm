@@ -6,7 +6,7 @@ const POLL_MS = 3000;
 
 /**
  * Watches the guest for listening TCP ports and offers to open each new one
- * in a browser tab, served through guest-sw.js. A status bar item lists them.
+ * in a browser tab, served through the service worker. A status bar item lists them.
  */
 export function registerPorts(runtime: Promise<ContainerRuntime>): void {
   const proxy = serveGuest(() => runtime);

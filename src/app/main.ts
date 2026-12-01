@@ -196,7 +196,7 @@ async function openFile(path: string, mode?: "edit" | "view", focus = false): Pr
   if (focus) view.focus?.();
 }
 
-// Web servers in the guest, shown through the service worker in guest-sw.js.
+// Web servers in the guest, shown through the service worker (public/guest-proxy.js).
 
 
 function openWeb(port: number, path = "/"): void {
