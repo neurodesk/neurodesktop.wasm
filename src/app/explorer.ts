@@ -20,7 +20,21 @@ export interface ExplorerOptions {
   emptyActions?: [string, string][];
   /** Where the workspace is, for paths shown and copied (default /data). */
   location?: string;
+  /** A badge after an entry's name: what the page recognised it as. */
+  badge?(entry: Entry): Badge | undefined;
+  /** Actions on an entry, listed first in its context menu (a separator follows them). */
+  menu?(entry: Entry): MenuItem[];
 }
+
+export interface Badge {
+  text: string;
+  /** Shown on hover. */
+  title?: string;
+  tone?: "ok" | "warn" | "info" | "busy";
+}
+
+/** A context-menu entry: its label, its shortcut, and what it does. */
+export type MenuItem = [string, string, () => void];
 
 const ICONS = {
   folder: '<path d="M3 6.5A1.5 1.5 0 0 1 4.5 5h4l1.5 2h7.5A1.5 1.5 0 0 1 19 8.5v8a1.5 1.5 0 0 1-1.5 1.5h-13A1.5 1.5 0 0 1 3 16.5z"/>',
@@ -201,7 +215,16 @@ export class Explorer {
       const detail = document.createElement("span");
       detail.className = "detail";
       detail.textContent = entry.mounted ? "mounted" : formatSize(entry.size);
-      row.append(twisty, glyph, name, detail);
+      row.append(twisty, glyph, name);
+      const badge = this.options.badge?.(entry);
+      if (badge) {
+        const tag = document.createElement("span");
+        tag.className = `badge${badge.tone ? ` ${badge.tone}` : ""}`;
+        tag.textContent = badge.text;
+        if (badge.title) tag.title = badge.title;
+        row.append(tag);
+      }
+      row.append(detail);
       row.title = entry.mounted ? `/data/${entry.path} (folder on this computer)` : `${this.location}/${entry.path}`;
       row.addEventListener("click", () => {
         this.element.focus({ preventScroll: true });
@@ -296,7 +319,23 @@ export class Explorer {
         items.push(["Rename", "F2", () => this.rename(entry.path)], ["Delete", "Del", () => void this.delete(entry)]);
       }
     }
-    this.menu.replaceChildren(...items.map(([label, key, run]) => {
+    const extra = entry ? this.options.menu?.(entry) ?? [] : [];
+    const separator = document.createElement("hr");
+    this.menu.replaceChildren(...extra.map(([label, key, run]) => {
+      const item = document.createElement("button");
+      item.type = "button";
+      item.className = "recognised";
+      const text = document.createElement("span");
+      text.textContent = label;
+      const shortcut = document.createElement("kbd");
+      shortcut.textContent = key;
+      item.append(text, shortcut);
+      item.addEventListener("click", () => {
+        this.menu.hidden = true;
+        run();
+      });
+      return item;
+    }), ...(extra.length ? [separator] : []), ...items.map(([label, key, run]) => {
       const item = document.createElement("button");
       item.type = "button";
       const text = document.createElement("span");

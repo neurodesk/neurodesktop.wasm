@@ -1,0 +1,239 @@
+/**
+ * The page's guidance: badges on what the explorer recognised, context menus whose actions run
+ * real `qsmxt` commands in the terminal (so they can be seen and copied), and a banner that says
+ * in plain words what to do next. Every decision about the data is QSMxT's (see recognise.ts);
+ * the page only offers its commands.
+ */
+import type { Badge, MenuItem } from "../app/explorer.ts";
+import type { Entry } from "../app/files.ts";
+import { bidsSummary, dicomSummary, niftiRole, type Found, type Recogniser } from "./recognise.ts";
+import { chiMap, seconds, type RunState } from "./runview.ts";
+import type { Vfs } from "./vfs.ts";
+
+export interface GuideHost {
+  vfs: Vfs;
+  recogniser: Recogniser;
+  /** Runs `line` in the terminal; its exit code, or undefined when it did not run. */
+  command(line: string): Promise<number | undefined>;
+  openFile(path: string, edit?: boolean): void;
+  overlay(path: string): void;
+  metadata(path: string): void;
+  download(dir: string): void;
+  showRun(): void;
+}
+
+/** A word that the line shell reads back as itself. */
+export function quote(word: string): string {
+  return /^[\w./@=+:,-]+$/.test(word) ? word : `'${word.replace(/'/g, "'\\''")}'`;
+}
+
+/** QSM presets: a name, and the explicit flags they stand for. */
+export const PRESETS: [string, string[]][] = [
+  ["fast · RTS", ["--qsm-algorithm", "rts"]],
+  ["QSMxT defaults", []],
+  ["with R2* and SWI", ["--do-r2starmap", "--do-swi"]],
+];
+
+export function runQsm(dir: string, flags: string[]): string {
+  return ["qsmxt", "run", quote(dir), ...flags].join(" ");
+}
+
+function bidsTarget(vfs: Vfs, dicomDir: string): string {
+  let target = `${dicomDir}-bids`;
+  for (let i = 2; vfs.exists(target) && !vfs.exists(`${target}/dataset_description.json`); i++) target = `${dicomDir}-bids-${i}`;
+  return target;
+}
+
+function convert(dicomDir: string, target: string): string {
+  return ["qsmxt", "dicom-convert", quote(dicomDir), quote(target)].join(" ");
+}
+
+function name(path: string): string {
+  return path.replace(/^\/data\/?/, "") || "/data";
+}
+
+export class Guide {
+  readonly element: HTMLElement;
+  private run: RunState | undefined;
+  private running = false;
+  private dismissed = false;
+
+  constructor(private readonly host: GuideHost, element: HTMLElement) {
+    this.element = element;
+    host.recogniser.onUpdate(() => this.render());
+  }
+
+  private abs(entry: Entry): string {
+    return `/data/${entry.path}`;
+  }
+
+  badge(entry: Entry): Badge | undefined {
+    const abs = this.abs(entry);
+    if (!entry.dir) {
+      if (!/\.nii(\.gz)?$/i.test(entry.name)) return undefined;
+      const role = niftiRole(this.host.vfs, abs);
+      return role ? { text: role, tone: "info", title: `Looks like a ${role} image (from its name and sidecar)` } : undefined;
+    }
+    const found = this.host.recogniser.found.get(abs);
+    if (!found) return undefined;
+    if (found.kind === "results") return { text: "QSMxT results", tone: "ok", title: "Written by qsmxt run" };
+    if (found.status === "checking") return { text: found.kind === "bids" ? "BIDS · checking…" : "DICOM · reading…", tone: "busy", title: "QSMxT is looking at it" };
+    if (found.kind === "bids") {
+      if (found.status === "failed") return { text: `BIDS · ⚠ ${found.error ?? "not usable"}`, tone: "warn", title: found.report?.problems.join("\n") ?? found.error };
+      const r = found.report!;
+      return {
+        text: `BIDS · ${r.subjects.length} subject${r.subjects.length === 1 ? "" : "s"} · QSM-ready ✓`, tone: "ok",
+        title: [`qsmxt validate: ${bidsSummary(r)}`, ...r.runs.map((x) => `${x.key}: ${x.echoes} echoes, TE ${x.echo_times_s.map((t) => +(t * 1000).toFixed(2)).join("/")} ms, ${x.field_strength_t} T${x.magnitude ? "" : ", no magnitude"}`), ...r.problems.map((p) => `⚠ ${p}`)].join("\n"),
+      };
+    }
+    if (found.status === "failed") return { text: `DICOM · ⚠ ${found.error ?? "unreadable"}`, tone: "warn" };
+    const r = found.report!;
+    return {
+      text: `DICOM · ${dicomSummary(r)}`, tone: "ok",
+      title: [`qsmxt dicom-convert --dry-run: ${r.series.length} series`, ...r.series.map((s) => `${s.description} [${s.type}] ${s.echoes} echo(es) → ${s.bids_name ?? ""}`), ...r.warnings.map((w) => `⚠ ${w}`)].join("\n"),
+    };
+  }
+
+  menu(entry: Entry): MenuItem[] {
+    const abs = this.abs(entry);
+    const h = this.host;
+    if (!entry.dir) {
+      if (!/\.nii(\.gz)?$/i.test(entry.name)) return [];
+      return [
+        ["View", "", () => h.openFile(abs)],
+        ["Overlay on…", "", () => h.overlay(abs)],
+        ["Show metadata", "", () => h.metadata(abs)],
+      ];
+    }
+    const found = h.recogniser.found.get(abs);
+    if (!found) return [];
+    if (found.kind === "results") {
+      const items: MenuItem[] = [["Download results (zip)", "", () => h.download(abs)]];
+      if (h.vfs.exists(`${abs}/methods.md`)) items.unshift(["Methods text", "", () => h.openFile(`${abs}/methods.md`)]);
+      return items;
+    }
+    if (found.kind === "dicom") {
+      const target = bidsTarget(h.vfs, abs);
+      return [
+        ["Convert to BIDS", "", () => void h.command(convert(abs, target))],
+        ["Convert and run QSM (fast · RTS)", "", () => void this.convertAndRun(abs, target)],
+      ];
+    }
+    return [
+      ["Validate", "", () => void h.command(`qsmxt validate ${quote(abs)}`)],
+      ...PRESETS.map(([label, flags]): MenuItem => [`Run QSM (${label})`, "", () => void h.command(runQsm(abs, flags))]),
+      ["Open in TUI", "", () => void h.command(`qsmxt tui ${quote(abs)}`)],
+      ["Generate config", "", () => void this.init(abs)],
+    ];
+  }
+
+  private async convertAndRun(dicom: string, target: string): Promise<void> {
+    const code = await this.host.command(convert(dicom, target));
+    if (code !== 0) return;
+    await this.host.command(runQsm(target, PRESETS[0][1]));
+  }
+
+  private async init(dir: string): Promise<void> {
+    const path = `${dir}/pipeline_config.toml`;
+    const code = await this.host.command(`qsmxt init -o ${quote(path)}`);
+    if (code === 0) this.host.openFile(path, true);
+  }
+
+  /** From the run's events. */
+  runChanged(state: RunState): void {
+    this.run = state;
+    this.running = !state.finished;
+    this.dismissed = false;
+    this.render();
+  }
+
+  /** The banner: the one next step that fits what is in /data now. */
+  render(): void {
+    const e = this.element;
+    const parts: (string | [string, () => void])[] = [];
+    let tone = "info";
+    const found = [...this.host.recogniser.found.values()].sort((a, b) => b.changed - a.changed);
+    const run = this.run;
+    if (run && this.running) {
+      const step = [...run.steps].reverse().find((s) => s.seconds === undefined) ?? run.steps[run.steps.length - 1];
+      tone = "busy";
+      parts.push(`Running QSM on ${run.runs.join(", ")}${step ? `: ${step.label}…` : "…"}`, ["Show the run", () => this.host.showRun()]);
+    } else if (run?.finished && !this.dismissed) {
+      const f = run.finished;
+      tone = f.ok ? "ok" : "warn";
+      if (f.ok) {
+        parts.push(`Done in ${seconds(f.seconds)}:`);
+        const chi = chiMap(run);
+        if (chi) parts.push(["View χ map", () => this.host.showRun()]);
+        if (f.methods) parts.push(["Methods text", () => this.host.openFile(f.methods!)]);
+        parts.push(["Download results", () => this.host.download(run.outputDir)]);
+      } else {
+        parts.push(`QSM stopped: ${f.error ?? "see the terminal"}`, ["Show the run", () => this.host.showRun()]);
+      }
+    } else {
+      const next = this.nextStep(found);
+      if (next) {
+        tone = next.tone;
+        parts.push(...next.parts);
+      }
+    }
+    if (!parts.length) {
+      e.hidden = true;
+      return;
+    }
+    e.hidden = false;
+    e.className = `banner ${tone}`;
+    e.replaceChildren(...parts.map((p) => {
+      if (typeof p === "string") {
+        const span = document.createElement("span");
+        span.textContent = p;
+        return span;
+      }
+      const b = document.createElement("button");
+      b.type = "button";
+      b.textContent = p[0];
+      b.addEventListener("click", p[1]);
+      return b;
+    }));
+    if (run?.finished && !this.running) {
+      const close = document.createElement("button");
+      close.type = "button";
+      close.className = "banner-close";
+      close.textContent = "×";
+      close.title = "Dismiss";
+      close.addEventListener("click", () => { this.dismissed = true; this.render(); });
+      e.append(close);
+    }
+  }
+
+  private nextStep(found: Found[]): { tone: string; parts: (string | [string, () => void])[] } | undefined {
+    const h = this.host;
+    const results = new Set(found.filter((f) => f.kind === "results").map((f) => f.path.replace(/\/derivatives\/qsmxt$/, "")));
+    for (const f of found) {
+      if (f.kind === "bids") {
+        if (f.status === "checking") return { tone: "busy", parts: [`Checking ${name(f.path)} with qsmxt validate…`] };
+        if (f.status === "failed") return { tone: "warn", parts: [`${name(f.path)} is not ready for QSM: ${f.error ?? "see qsmxt validate"}`, ["Validate", () => void h.command(`qsmxt validate ${quote(f.path)}`)]] };
+        if (results.has(f.path)) continue;
+        return {
+          tone: "ok",
+          parts: [`BIDS ready: ${name(f.path)} (${bidsSummary(f.report)}). Run QSM?`,
+            ["Run QSM (fast · RTS)", () => void h.command(runQsm(f.path, PRESETS[0][1]))],
+            ["Choose settings in the TUI", () => void h.command(`qsmxt tui ${quote(f.path)}`)]],
+        };
+      }
+      if (f.kind === "dicom") {
+        if (f.status === "checking") return { tone: "busy", parts: [`Reading the DICOM files in ${name(f.path)}…`] };
+        if (f.status === "failed") return { tone: "warn", parts: [`${name(f.path)}: ${f.error ?? "no DICOM series QSMxT can use"}`] };
+        const target = bidsTarget(h.vfs, f.path);
+        if (h.recogniser.found.get(target)?.kind === "bids") continue;
+        return {
+          tone: "ok",
+          parts: [`Found a ${dicomSummary(f.report)} in ${name(f.path)}. Convert to BIDS?`,
+            ["Convert to BIDS", () => void h.command(convert(f.path, target))],
+            ["Convert and run QSM", () => void this.convertAndRun(f.path, target)]],
+        };
+      }
+    }
+    return undefined;
+  }
+}

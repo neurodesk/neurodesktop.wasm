@@ -16,6 +16,8 @@ export interface HostCalls {
   dcm2niix(args: string[], log: string): Promise<number>;
   /** Show the file at `path` in the page. */
   openFile(path: string): void;
+  /** One of `qsmxt run`'s events (a JSON object), as it happens. */
+  event?(json: string): void;
 }
 
 export interface ProcessOptions {
@@ -487,6 +489,10 @@ export class WasiProcess {
     "qsmxt.terminal_size": () => {
       const [cols, rows] = this.options.size();
       return ((cols & 0xffff) << 16) | (rows & 0xffff);
+    },
+    "qsmxt.event": (json: number, len: number) => {
+      this.options.host.event?.(this.string(json, len));
+      return 0;
     },
     "qsmxt.open_file": (path: number, len: number) => {
       this.options.host.openFile(resolvePath(this.options.cwd, this.string(path, len)));

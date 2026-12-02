@@ -74,6 +74,9 @@ export class Shell {
   private lastInterrupt = 0;
   /** A built-in command that takes a while (fetching the example data). */
   private working = false;
+  /** Waiting for the prompt to come back: `run`'s callers, and `idle`'s. */
+  private waiting: ((code: number) => void)[] = [];
+  private lastCode = 0;
 
   constructor(private readonly term: Terminal, private readonly vfs: Vfs, private readonly host: ShellHost) {
     term.onData((data) => this.input(data));
@@ -86,8 +89,32 @@ export class Shell {
     return this.running !== undefined || this.working;
   }
 
+  /** Whether the TUI is what is running. */
+  get tuiRunning(): boolean {
+    return this.running !== undefined && this.isTui();
+  }
+
+  /** What is running, as typed (without `qsmxt`). */
+  get current(): string {
+    return this.runningArgs.join(" ");
+  }
+
   private isTui(): boolean {
     return this.runningArgs[0] === "tui";
+  }
+
+  /** Resolves when the prompt is back (at once when nothing runs). */
+  idle(): Promise<void> {
+    if (!this.busy) return Promise.resolve();
+    return new Promise((resolve) => this.waiting.push(() => resolve()));
+  }
+
+  /** Runs `line` as if typed and resolves with its exit code once the prompt is back. */
+  run(line: string): Promise<number> {
+    if (this.busy) return Promise.reject(new Error("a command is running"));
+    const done = new Promise<number>((resolve) => this.waiting.push(resolve));
+    this.execute(line);
+    return done;
   }
 
   private prompt(): string {
@@ -102,6 +129,9 @@ export class Shell {
     this.line = "";
     this.cursor = 0;
     this.term.write(this.prompt());
+    const code = this.lastCode;
+    this.lastCode = 0;
+    for (const resolve of this.waiting.splice(0)) resolve(code);
   }
 
   private redraw(): void {
@@ -411,6 +441,7 @@ Not in the browser: qsmxt slurm and qsmxt update.`);
       this.term.write(`${screen}\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?25h\x1b[0m`, () => {
         if (this.term.buffer.active.cursorX > 0) this.term.write("\r\n");
         if (code !== 0) this.print(`${DIM}[exit ${code}]${RESET}`);
+        this.lastCode = code;
         this.running = undefined;
         this.runningArgs = [];
         this.host.busy(false, args);

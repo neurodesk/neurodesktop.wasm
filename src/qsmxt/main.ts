@@ -5,6 +5,7 @@
 import { FitAddon } from "@xterm/addon-fit";
 import { Terminal, type ILink } from "@xterm/xterm";
 import "@xterm/xterm/css/xterm.css";
+import { Gunzip, zipSync, type Zippable } from "fflate";
 import { Explorer } from "../app/explorer.ts";
 import { formatSize, type Entry } from "../app/files.ts";
 import { ask, toast } from "../app/ui.ts";
@@ -12,9 +13,13 @@ import { editable, editor, NIIVUE, viewFor, type View } from "../app/viewers.ts"
 import "../app/style.css";
 import "./style.css";
 import type { Dcm2niixRequest, Dcm2niixResult } from "./dcm2niix-worker.ts";
+import { Guide } from "./guide.ts";
 import { WasiProcess, type HostCalls } from "./process.ts";
+import { Recogniser, type QuietResult } from "./recognise.ts";
+import { RunView, type RunEvent } from "./runview.ts";
 import { Shell } from "./shell.ts";
 import { resolvePath, splitPath, Vfs, VfsError } from "./vfs.ts";
+import { layeredView, layerStyle } from "./volumes.ts";
 
 const $ = <T extends HTMLElement>(selector: string) => document.querySelector<T>(selector)!;
 const params = new URLSearchParams(location.search);
@@ -192,34 +197,55 @@ function openFile(path: string, edit = false): void {
     URL.revokeObjectURL(download.href);
   };
 
-  const existing = tabs.get(path);
+  label = placeTab(path, name, path, panel, view);
+  activate(path);
+  if (editing) view.focus?.();
+}
+
+/** Puts `panel` in the tab `key` (a file's path, or another key), replacing what it showed. */
+function placeTab(key: string, name: string, title: string, panel: HTMLElement, view: View): HTMLButtonElement {
+  const existing = tabs.get(key);
   if (existing) {
     existing.view.dispose?.();
     existing.panel.replaceWith(panel);
     existing.panel = panel;
     existing.view = view;
-    label = existing.tab.querySelector<HTMLButtonElement>(".tab-label")!;
+    const label = existing.tab.querySelector<HTMLButtonElement>(".tab-label")!;
     label.classList.remove("unsaved");
-  } else {
-    const tab = document.createElement("div");
-    tab.className = "tab";
-    tab.role = "tab";
-    label = button(name, path, () => activate(path));
-    label.className = "tab-label";
-    const close = button("×", "Close", async () => {
-      if (label!.classList.contains("unsaved") &&
-        !await ask(`${name} has unsaved changes.`, { confirm: "Close without saving", cancel: "Keep open", danger: true })) return;
-      closeTab(path);
-    });
-    close.className = "tab-close";
-    tab.append(label, close);
-    tab.addEventListener("auxclick", (event) => { if (event.button === 1) close.click(); });
-    tabBar.append(tab);
-    tabPanels.append(panel);
-    tabs.set(path, { path, tab, panel, view });
+    label.textContent = name;
+    return label;
   }
-  activate(path);
-  if (editing) view.focus?.();
+  const tab = document.createElement("div");
+  tab.className = "tab";
+  tab.role = "tab";
+  const label = button(name, title, () => activate(key));
+  label.className = "tab-label";
+  const close = button("×", "Close", async () => {
+    if (label.classList.contains("unsaved") &&
+      !await ask(`${name} has unsaved changes.`, { confirm: "Close without saving", cancel: "Keep open", danger: true })) return;
+    closeTab(key);
+  });
+  close.className = "tab-close";
+  tab.append(label, close);
+  tab.addEventListener("auxclick", (event) => { if (event.button === 1) close.click(); });
+  tabBar.append(tab);
+  tabPanels.append(panel);
+  tabs.set(key, { path: key, tab, panel, view });
+  return label;
+}
+
+/** Shows `view` in a tab that is not a file's (a run, an overlay, metadata). */
+function openView(key: string, name: string, view: View, note = ""): void {
+  const panel = document.createElement("div");
+  panel.className = "panel";
+  const bar = document.createElement("div");
+  bar.className = "panel-bar";
+  const where = document.createElement("code");
+  where.textContent = note || name;
+  bar.append(where);
+  panel.append(bar, view.element);
+  placeTab(key, name, note || name, panel, view);
+  activate(key);
 }
 
 // Explorer.
@@ -252,6 +278,8 @@ const explorer = new Explorer($("#tree"), workspace, {
   emptyText: "Drop files or folders here (NIfTI, BIDS or DICOM), or:",
   emptyActions: [["Upload files", "#upload"], ["Upload a folder", "#upload-folder"], ["Get example data", "#example"]],
   location: "/data",
+  badge: (entry) => guide.badge(entry),
+  menu: (entry) => guide.menu(entry),
 });
 
 let refreshTimer: ReturnType<typeof setTimeout> | undefined;
@@ -494,7 +522,202 @@ const host: HostCalls = {
   openFile(path) {
     openFile(path);
   },
+  event(json) {
+    followRun(json);
+  },
 };
+
+// Runs QSMxT itself is asked about out of sight (`validate --json`, `dicom-convert --dry-run
+// --json`), one at a time, without the terminal.
+const decoder = new TextDecoder();
+let quietQueue: Promise<unknown> = Promise.resolve();
+function quiet(args: string[]): Promise<QuietResult> {
+  const job = quietQueue.then(() => new Promise<QuietResult>((resolve) => {
+    if (!module) return resolve({ code: -1, stdout: "", stderr: "QSMxT is still loading" });
+    const out: Uint8Array[] = [];
+    const err: Uint8Array[] = [];
+    const process = new WasiProcess({
+      module,
+      args: ["qsmxt", ...args],
+      env: { ...environment(), TERM: "dumb", COLORTERM: "", NO_COLOR: "1", RAYON_NUM_THREADS: "2", PWD: "/data" },
+      cwd: "/data",
+      vfs,
+      host: { ...host, openFile: () => {}, event: () => {}, httpGet: async () => ({ error: "not in a background check" }) },
+      output: (fd, data) => (fd === 1 ? out : err).push(data.slice()),
+      size: () => [120, 40],
+    });
+    const text = (parts: Uint8Array[]) => parts.map((p) => decoder.decode(p, { stream: true })).join("") + decoder.decode();
+    void process.exited.then((code) => resolve({ code, stdout: text(out), stderr: text(err) }));
+  }));
+  quietQueue = job.catch(() => undefined);
+  return job;
+}
+
+const recogniser = new Recogniser(vfs, quiet);
+recogniser.onUpdate(() => refreshSoon(50));
+
+// A run, from its events: a tab that follows it, and the banner.
+let runView: RunView | undefined;
+let runCount = 0;
+let runEmitted = false;
+function followRun(json: string): void {
+  let event: RunEvent;
+  try {
+    event = JSON.parse(json) as RunEvent;
+  } catch {
+    return;
+  }
+  runEmitted = true;
+  if (event.event === "run_started") {
+    runView = new RunView({
+      vfs, openFile: (path) => openFile(path), download: (dir) => downloadZip(dir),
+      changed: (state) => guide.runChanged(state),
+    }, event);
+    runCount++;
+    openView("run:", `QSM run ${runCount}`, runView, `qsmxt run · ${event.output_dir}`);
+    guide.runChanged(runView.state);
+    return;
+  }
+  runView?.handle(event);
+  if (event.event === "run_finished") recogniser.recheck(String(runView?.state.bidsDir ?? ""));
+}
+
+/** Runs `line` in the terminal, as if typed; leaves the TUI first, if the user agrees. */
+async function command(line: string): Promise<number | undefined> {
+  if (!module) {
+    toast("QSMxT is still loading.", "info");
+    return undefined;
+  }
+  if (shell.busy) {
+    if (!shell.tuiRunning) {
+      toast(`Wait for "${shell.current}" to finish, or stop it.`, "info", { label: "Stop it", run: () => shell.stop() });
+      return undefined;
+    }
+    if (!await ask(`The TUI is open. Leave it (its unsaved settings are lost) and run this?\n\n${line}`, { confirm: "Leave the TUI and run" })) return undefined;
+    shell.stop();
+    await shell.idle();
+  }
+  terminal.focus();
+  return shell.run(line);
+}
+
+/** Every file under `dir`, as a zip download. */
+function downloadZip(dir: string): void {
+  const files: Zippable = {};
+  const base = dir.split("/").pop() || "results";
+  let count = 0;
+  for (const [path, node] of vfs.walk(dir)) {
+    files[`${base}/${path.slice(dir.length + 1)}`] = [node.data.slice(0, node.size), { level: /\.(gz|png|zip)$/i.test(path) ? 0 : 6 }];
+    count++;
+  }
+  if (!count) return toast(`Nothing in ${dir} yet.`, "info");
+  const zip = zipSync(files);
+  const link = document.createElement("a");
+  link.href = URL.createObjectURL(new Blob([zip.slice().buffer as ArrayBuffer], { type: "application/zip" }));
+  link.download = `${base === "qsmxt" ? `${dir.split("/").slice(-3, -2)[0] ?? "qsmxt"}-qsmxt-results` : base}.zip`;
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(link.href), 30_000);
+  toast(`Downloading ${count} files (${formatSize(zip.length)}) from ${dir}`, "info");
+}
+
+/** A NIfTI file's header, gunzipped as far as needed. */
+function niftiHeader(bytes: Uint8Array): DataView | undefined {
+  let raw = bytes;
+  if (bytes[0] === 0x1f && bytes[1] === 0x8b) {
+    const chunks: Uint8Array[] = [];
+    let got = 0;
+    const stream = new Gunzip((chunk) => { chunks.push(chunk); got += chunk.length; });
+    for (let at = 0; at < bytes.length && got < 540; at += 16384) stream.push(bytes.subarray(at, at + 16384));
+    raw = new Uint8Array(got);
+    let o = 0;
+    for (const c of chunks) { raw.set(c, o); o += c.length; }
+  }
+  return raw.length >= 348 ? new DataView(raw.buffer, raw.byteOffset, raw.length) : undefined;
+}
+
+const DATATYPES: Record<number, string> = { 2: "uint8", 4: "int16", 8: "int32", 16: "float32", 64: "float64", 256: "int8", 512: "uint16", 768: "uint32" };
+
+function showMetadata(path: string): void {
+  const lines: string[] = [path, ""];
+  try {
+    const h = niftiHeader(vfs.readFile(path));
+    if (h) {
+      const le = h.getInt32(0, true) === 348;
+      const i16 = (o: number) => h.getInt16(o, le);
+      const f32 = (o: number) => h.getFloat32(o, le);
+      const ndim = i16(40);
+      const dims = Array.from({ length: ndim }, (_, i) => i16(42 + 2 * i));
+      const pix = Array.from({ length: Math.min(ndim, 3) }, (_, i) => +f32(80 + 4 * i).toFixed(4));
+      const descrip = decoder.decode(new Uint8Array(h.buffer, h.byteOffset + 148, 80)).replace(/\0.*$/s, "");
+      lines.push("NIfTI header",
+        `  dimensions   ${dims.join(" × ")}`,
+        `  voxel size   ${pix.join(" × ")} mm`,
+        `  data type    ${DATATYPES[i16(70)] ?? i16(70)}`,
+        `  scaling      ${f32(112)} × value + ${f32(116)}`,
+        `  qform/sform  ${i16(252)} / ${i16(254)}`,
+        ...(descrip ? [`  description  ${descrip}`] : []), "");
+    }
+  } catch (error) {
+    lines.push(`Could not read the header: ${errorText(error)}`, "");
+  }
+  const sidecar = path.replace(/\.nii(\.gz)?$/i, ".json");
+  if (vfs.exists(sidecar)) {
+    try {
+      lines.push(`Sidecar ${sidecar}`, JSON.stringify(JSON.parse(decoder.decode(vfs.readFile(sidecar))), null, 2));
+    } catch {
+      lines.push(`Sidecar ${sidecar} (not valid JSON)`);
+    }
+  } else lines.push("No JSON sidecar beside it.");
+  const pre = document.createElement("pre");
+  pre.className = "view-text";
+  pre.textContent = lines.join("\n");
+  openView(`meta:${path}`, `${path.split("/").pop()} · metadata`, { element: pre }, `Metadata of ${path}`);
+}
+
+/** Picks one of `options` in a small dialog. */
+function choose(message: string, options: string[]): Promise<string | undefined> {
+  return new Promise((resolve) => {
+    const dialog = document.createElement("dialog");
+    dialog.className = "ask choose";
+    const text = document.createElement("p");
+    text.textContent = message;
+    const list = document.createElement("div");
+    list.className = "choose-list";
+    const finish = (answer?: string) => {
+      dialog.close();
+      dialog.remove();
+      resolve(answer);
+    };
+    for (const option of options) list.append(button(option.replace(/^\/data\//, ""), option, () => finish(option)));
+    const cancel = button("Cancel", "", () => finish());
+    dialog.append(text, list, cancel);
+    dialog.addEventListener("cancel", (event) => { event.preventDefault(); finish(); });
+    document.body.append(dialog);
+    dialog.showModal();
+  });
+}
+
+const niftiRoleOf = (path: string) => /mask/i.test(path) ? "mask" : /Chimap|chi/i.test(path) ? "chi" : undefined;
+
+async function overlay(path: string): Promise<void> {
+  const here = path.split("/").slice(0, -1).join("/");
+  const others = [...vfs.walk("/data")].map(([p]) => p).filter((p) => p !== path && /\.nii(\.gz)?$/i.test(p))
+    .sort((a, b) => Number(b.startsWith(here)) - Number(a.startsWith(here)) || a.localeCompare(b)).slice(0, 40);
+  if (!others.length) return toast("There is no other NIfTI file to overlay it on.", "info");
+  const base = await choose(`Overlay ${path.split("/").pop()} on:`, others);
+  if (!base) return;
+  const view = layeredView([
+    { name: base.split("/").pop()!, bytes: vfs.readFile(base).slice(), ...layerStyle(niftiRoleOf(base), false) },
+    { name: path.split("/").pop()!, bytes: vfs.readFile(path).slice(), ...layerStyle(niftiRoleOf(path) ?? "overlay", true) },
+  ]);
+  openView(`overlay:${path}:${base}`, `${path.split("/").pop()} on ${base.split("/").pop()}`, view, `${path} over ${base}`);
+}
+
+const guide = new Guide({
+  vfs, recogniser, command, openFile: (path, edit) => openFile(path, edit), overlay: (path) => void overlay(path),
+  metadata: showMetadata, download: downloadZip,
+  showRun: () => { if (tabs.has("run:")) activate("run:"); },
+}, $("#banner"));
 
 function newNifti(since: number): string[] {
   const found: string[] = [];
@@ -515,8 +738,11 @@ const shell = new Shell(terminal, vfs, {
       output: (_fd, data) => terminal.write(data),
       size: () => [terminal.cols, terminal.rows],
     });
+    runEmitted = false;
     void process.exited.then(() => {
       void explorer.refresh();
+      // A run's outputs are in its tab already.
+      if (runEmitted) return;
       const outputs = newNifti(process.started);
       if (!outputs.length) return;
       for (const path of outputs) {
@@ -533,7 +759,8 @@ const shell = new Shell(terminal, vfs, {
   example: fetchExample,
   busy(running, args) {
     stopButton.disabled = !running;
-    tuiButton.disabled = running;
+    // The TUI button stays on while the TUI runs, to bring it back to the keyboard.
+    tuiButton.disabled = running && !shell.tuiRunning;
     setStatus(running ? `Running qsmxt ${args?.join(" ") ?? ""}` : "Ready", running ? "busy" : "ready");
     if (!running) terminal.focus();
   },
@@ -543,7 +770,7 @@ const stopButton = $<HTMLButtonElement>("#stop");
 const tuiButton = $<HTMLButtonElement>("#tui");
 stopButton.addEventListener("click", () => shell.stop());
 tuiButton.addEventListener("click", () => {
-  shell.execute("qsmxt tui");
+  if (!shell.busy) shell.execute("qsmxt tui");
   terminal.focus();
 });
 $("#help").addEventListener("click", () => {
@@ -595,12 +822,13 @@ async function start(): Promise<void> {
   setStatus("Ready", "ready");
   terminal.writeln(`\x1b[2mLoaded in ${seconds} s. Type \x1b[0;1mhelp\x1b[0;2m for commands; the TUI starts now (press q to leave it).\x1b[0m\r\n`);
   await explorer.refresh();
+  recogniser.scan();
   terminal.focus();
   if (params.get("start") === "shell") shell.showPrompt();
   else shell.execute("qsmxt tui");
 }
 
 // For automated tests: the file system and the shell.
-Object.assign(window as unknown as Record<string, unknown>, { qsmxt: { vfs, shell, terminal, openFile, tabs, VfsError } });
+Object.assign(window as unknown as Record<string, unknown>, { qsmxt: { vfs, shell, terminal, openFile, tabs, VfsError, recogniser, guide, command, quiet, run: () => runView } });
 
 void start();
