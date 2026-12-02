@@ -55,7 +55,7 @@ let menu;
 try { menu = await packMenu(vm, root); }
 catch (error) { console.warn("Live menu will be built by the browser guest:", error.message); }
 finally { await vm.stop(); }
-const slots = await traceDesktop(raw, size, blockSize, menu && join(root, `menu-${menu.sha256}.tar.gz`));
+const slots = await traceDesktop(raw, size, blockSize);
 const file = await open(raw);
 const packHash = createHash("sha256");
 const temp = join(root, "desktop-" + process.pid + ".boot.tmp");

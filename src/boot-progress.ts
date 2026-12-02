@@ -5,10 +5,7 @@ const stages = {
   kernel: "Downloading the Linux kernel…",
   vm: "Starting Linux…",
   guest: "Opening the desktop image…",
-  repository: "Verifying the Neurodesk repository…",
-  mount: "Mounting CVMFS…",
-  catalog: "Preparing applications and modules…",
-  desktop: "Starting the LXDE panel…",
+  desktop: "Starting the desktop…",
 };
 
 export function bootProgress(bar: HTMLProgressElement, label: HTMLElement) {

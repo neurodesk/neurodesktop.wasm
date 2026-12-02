@@ -24,9 +24,15 @@ body {
   padding-top: env(safe-area-inset-top);
   margin: 0;
   display: grid;
-  grid-template-rows: var(--bar) minmax(0, 1fr) auto;
+  /* Desktop on top, browser toolbar along the bottom edge, then the touch
+     keyboard row (kept next to the on-screen keyboard when it is raised). */
+  grid-template-rows: minmax(0, 1fr) auto auto;
+  grid-template-areas: "workspace" "toolbar" "keys";
   overflow: hidden;
 }
+#workspace { grid-area: workspace; }
+.topbar { grid-area: toolbar; }
+#keyboard-tools { grid-area: keys; }
 
 .visually-hidden {
   position: absolute;
@@ -39,18 +45,23 @@ body {
 
 :focus-visible { outline: 2px solid var(--focus); outline-offset: 2px; }
 
-/* Top bar */
+/* Toolbar: historically the top bar (hence .topbar), now docked to the
+   bottom edge. It absorbs the bottom safe area unless the touch keyboard
+   row sits below it. */
 .topbar {
+  --toolbar-safe-bottom: env(safe-area-inset-bottom, 0px);
   position: relative;
   z-index: 10;
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: .75rem;
-  padding: 0 max(.75rem, env(safe-area-inset-right)) 0 max(.75rem, env(safe-area-inset-left));
+  min-height: calc(var(--bar) + var(--toolbar-safe-bottom));
+  padding: 0 max(.75rem, env(safe-area-inset-right)) var(--toolbar-safe-bottom) max(.75rem, env(safe-area-inset-left));
   background: var(--ink);
-  border-bottom: 1px solid var(--slate);
+  border-top: 1px solid var(--slate);
 }
+body:has(#keyboard-tools:not([hidden])) .topbar { --toolbar-safe-bottom: 0px; }
 
 .controls { display: flex; align-items: center; gap: .5rem; min-width: 0; }
 
@@ -87,10 +98,10 @@ summary::-webkit-details-marker { display: none; }
 
 .panel {
   position: absolute;
-  top: calc(100% + .5rem);
+  bottom: calc(100% + .5rem);
   right: 0;
   width: min(34rem, calc(100vw - 1.5rem));
-  max-height: calc(100dvh - var(--bar) - 1.5rem);
+  max-height: calc(var(--desktop-viewport, 100dvh) - var(--bar) - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px) - 1.5rem);
   display: flex;
   flex-direction: column;
   gap: .75rem;
@@ -133,7 +144,7 @@ summary::-webkit-details-marker { display: none; }
 }
 
 /* CVMFS transfer indicator. The details element stays static so the tooltip
-   and panel anchor to the top bar's right edge and can never leave the
+   and panel anchor to the toolbar's right edge (opening upward) and can never leave the
    viewport, however far left the summary sits. */
 .topbar { --edge: max(.75rem, env(safe-area-inset-right)); }
 .controls { flex: 0 1 auto; }
@@ -176,12 +187,12 @@ summary::-webkit-details-marker { display: none; }
   50% { box-shadow: 0 0 0 .25rem rgb(55 114 255 / 0); }
 }
 
-/* Live stats: a tooltip on hover/keyboard focus; the header of the open panel
-   (so touch users see the same single copy). */
+/* Live stats: a tooltip on hover/keyboard focus; the footer of the open panel,
+   next to the toolbar (so touch users see the same single copy). */
 .transfer-stats {
   position: absolute;
   z-index: 2;
-  top: calc(100% + .5rem);
+  bottom: calc(100% + .5rem);
   right: var(--edge);
   display: grid;
   gap: .15rem;
@@ -217,7 +228,7 @@ summary::-webkit-details-marker { display: none; }
 }
 
 #transfers[open] .transfer-stats {
-  top: calc(100% + .5rem + 1px);
+  bottom: calc(100% + .5rem + 1px);
   right: calc(var(--edge) + 1px);
   width: calc(var(--transfers-width) - 2px);
   max-width: none;
@@ -225,8 +236,8 @@ summary::-webkit-details-marker { display: none; }
   align-content: center;
   padding: .5rem 1rem;
   border: 0;
-  border-bottom: 1px solid var(--slate);
-  border-radius: 6px 6px 0 0;
+  border-top: 1px solid var(--slate);
+  border-radius: 0 0 6px 6px;
   box-shadow: none;
   opacity: 1;
   visibility: visible;
@@ -236,7 +247,7 @@ summary::-webkit-details-marker { display: none; }
 #transfers > .panel {
   right: var(--edge);
   width: var(--transfers-width);
-  padding-top: calc(var(--stats-height) + .75rem);
+  padding-bottom: calc(var(--stats-height) + .75rem);
   overflow: hidden;
 }
 .transfer-hint {
@@ -579,7 +590,7 @@ button.link:hover { background: transparent; color: var(--text); }
   position: absolute;
   z-index: 5;
   right: max(.75rem, env(safe-area-inset-right));
-  bottom: max(.75rem, env(safe-area-inset-bottom));
+  bottom: .75rem;
   display: flex;
   flex-direction: column;
   align-items: flex-end;
@@ -702,17 +713,16 @@ button.link:hover { background: transparent; color: var(--text); }
   background: var(--ink); border-top: 1px solid var(--line);
 }
 body[data-soft-keyboard] #keyboard-tools { padding-bottom: .15rem; }
-body[data-compact-keyboard] { grid-template-rows: minmax(0, 1fr) auto; }
 body[data-compact-keyboard] .topbar { display: none; }
 #keyboard-tools button { flex: 1 1 44px; max-width: 3.5rem; min-width: 0; min-height: 44px; padding-inline: clamp(.3rem, 1.5vw, .9rem); justify-content: center; }
 #guest-input { position: fixed; top: env(safe-area-inset-top); left: env(safe-area-inset-left); font-size: 16px; }
 #guest-ctrl[aria-pressed="true"], #guest-keyboard[aria-expanded="true"] { border-color: var(--accent); background: var(--slate); }
 @media (pointer: coarse) {
+  :root { --bar: 3.25rem; }
   .touch-control { display: inline-flex; }
   .touch-control:disabled { opacity: .45; }
   .topbar button, .topbar summary { min-height: 44px; }
-  #desktop { inset: 0 env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left); }
-  body:has(#keyboard-tools:not([hidden])) #desktop { bottom: 0; }
+  #desktop { inset: 0 env(safe-area-inset-right) 0 env(safe-area-inset-left); }
 }
 @media (pointer: coarse) and (max-width: 44rem) {
   .topbar { gap: .25rem; padding-inline: max(.25rem, env(safe-area-inset-left)) max(.25rem, env(safe-area-inset-right)); }
@@ -722,7 +732,14 @@ body[data-compact-keyboard] .topbar { display: none; }
   #share { display: inline-flex; }
   #share svg { display: block; }
   #transfer-current { display: none; }
-  #transfers[open] #transfer-current { display: block; position: absolute; top: 100%; right: var(--edge); max-width: 80vw; z-index: 3; background: var(--ink); }
+  /* The current file gets its own row in the open panel, just above the stats. */
+  #transfers[open] > .panel { padding-bottom: calc(var(--stats-height) + 2.5rem); }
+  #transfers[open] #transfer-current {
+    display: block; position: absolute; z-index: 3;
+    bottom: calc(100% + .5rem + 1px + var(--stats-height)); right: calc(var(--edge) + 1px);
+    width: calc(var(--transfers-width) - 2px); max-width: none;
+    padding: .45rem 1rem; border-top: 1px solid var(--slate); background: var(--ink);
+  }
 }
 
 @media (max-width: 30rem) {
@@ -739,29 +756,175 @@ body[data-compact-keyboard] .topbar { display: none; }
   #apps-search, #apps-filter, #apps-build, #apps-mirror, #cache-filter { font-size: max(16px, 1rem); }
 }
 
-/* The phone launcher has one native scroll surface, independent of X11 input. */
-#touch-menu {
-  position: fixed; inset: auto env(safe-area-inset-right) max(var(--menu-covered, 0px), env(safe-area-inset-bottom)) env(safe-area-inset-left); margin: 0 auto;
-  width: min(28rem, calc(100% - env(safe-area-inset-left) - env(safe-area-inset-right)));
-  max-width: none; max-height: min(36rem, calc(var(--menu-height, 100dvh) - env(safe-area-inset-top) - env(safe-area-inset-bottom) - .5rem));
-  padding: 0; overflow: hidden; border: 1px solid var(--line); border-radius: .75rem .75rem 0 0;
-  background: var(--ink); color: var(--text);
+/* Desktop launchers: Applications, Terminal, Files and (touch) Keyboard.
+   Openbox has no panel, so the browser toolbar is the session's launcher. */
+.launchers {
+  display: flex;
+  align-items: center;
+  gap: .25rem;
+  padding-right: .5rem;
+  margin-right: .1rem;
+  border-right: 1px solid var(--slate);
 }
-#touch-menu[open] { display: flex; flex-direction: column; }
-#touch-menu::backdrop { background: rgb(0 0 0 / .45); }
-#touch-menu header { flex: none; display: flex; align-items: center; gap: .5rem; padding: .25rem .5rem; border-bottom: 1px solid var(--line); }
-#touch-menu h2 { flex: 1; margin: 0; padding-inline: .35rem; font-size: 1rem; overflow-wrap: anywhere; }
-#touch-menu button { min-height: 44px; }
-#touch-menu-back { min-width: 44px; justify-content: center; font-size: 1.2rem; }
-#touch-menu-list { overflow-y: auto; overscroll-behavior: contain; touch-action: pan-y pinch-zoom; padding: .25rem .5rem; }
-#touch-menu-list:empty { display: none; }
-#touch-menu-list button { display: flex; align-items: center; gap: .75rem; width: 100%; padding: .5rem; border: 0; text-align: left; overflow-wrap: anywhere; }
-#touch-menu-list img { width: 1.5rem; height: 1.5rem; flex: none; object-fit: contain; }
-#touch-menu-list button[data-folder]::after { content: "›"; margin-left: auto; padding-left: .5rem; color: var(--muted); font-size: 1.25rem; }
-#touch-menu-status { margin: .75rem 1rem; font-size: .9rem; }
-.touch-menu-filters { display: flex; flex: none; gap: .4rem; padding: .25rem .5rem; }
-.touch-menu-filters input, .touch-menu-filters select {
-  min-width: 0; min-height: 44px; padding: .3rem .5rem; font: inherit; font-size: 16px;
-  color: var(--text); background: var(--ink); border: 1px solid var(--line); border-radius: .35rem;
+.launchers > button { flex: none; }
+.launcher svg, .touch-control svg { flex: none; }
+.launcher[aria-busy="true"] { border-color: var(--accent); cursor: progress; }
+.launcher[aria-busy="true"] svg { animation: launcher-busy 1s ease-in-out infinite alternate; }
+@keyframes launcher-busy { to { opacity: .45; } }
+
+/* Labels collapse to icons before the CVMFS indicator has to squeeze. */
+@media (max-width: 60rem) {
+  .launchers .summary-label { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+  .launchers > button { min-width: 2.25rem; padding-inline: .45rem; justify-content: center; }
 }
-.touch-menu-filters input { flex: 1; }
+@media (pointer: coarse) and (max-width: 44rem) {
+  .launchers { gap: .1rem; padding-right: .2rem; margin-right: 0; }
+  .launchers > button { min-width: 44px; padding-inline: .3rem; }
+}
+@media (max-width: 22rem) {
+  .launchers { border-right: 0; padding-right: 0; }
+}
+@media (pointer: coarse) and (max-width: 26rem) {
+  .topbar, .controls, .launchers { gap: 0; }
+  .topbar .view-switcher { flex: none; }
+  .topbar .view-switcher summary { justify-content: center; gap: 3px; }
+  .topbar .view-switcher img { width: 24px; height: 24px; content: url("/brand/neurodesk.svg"); }
+}
+
+/* Launch feedback: a quiet pill over the top of the desktop, never modal. */
+#guest-launch-status {
+  position: absolute;
+  z-index: 6;
+  top: .6rem;
+  left: 50%;
+  translate: -50% 0;
+  display: flex;
+  align-items: center;
+  gap: .5rem;
+  max-width: min(32rem, calc(100% - 1.5rem));
+  margin: 0;
+  padding: .35rem .8rem;
+  color: var(--text);
+  background: var(--ink);
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  box-shadow: 0 6px 18px rgb(0 0 0 / .45);
+  font-size: .8125rem;
+  line-height: 1.3;
+  overflow-wrap: anywhere;
+  pointer-events: none;
+  animation: notice-in .18s ease-out;
+}
+#guest-launch-status:empty { display: none; }
+#guest-launch-status::before {
+  content: "";
+  flex: none;
+  width: .5rem;
+  height: .5rem;
+  border-radius: 50%;
+  background: var(--accent);
+  animation: transfer-pulse 1.2s ease-in-out infinite;
+}
+#guest-launch-status[data-tone="error"] {
+  border-color: var(--danger);
+  border-radius: 6px;
+  pointer-events: auto;
+  user-select: text;
+}
+#guest-launch-status[data-tone="error"]::before { background: var(--danger); animation: none; }
+
+@media (prefers-reduced-motion: reduce) {
+  #guest-launch-status, #guest-launch-status::before, .launcher[aria-busy="true"] svg { animation: none !important; }
+}
+@media (forced-colors: active) {
+  #guest-launch-status::before { forced-color-adjust: none; background: Highlight; }
+  #guest-launch-status[data-tone="error"] { border-width: 2px; }
+  #guest-launch-status[data-tone="error"]::before { background: Mark; }
+}
+
+/* View switcher (styles injected by views.ts): open upward from the toolbar. */
+.topbar .view-switcher .view-links { inset: auto auto calc(100% + .5rem) 0; }
+.topbar .view-switcher summary::after { transform: translateY(2px) rotate(-135deg); }
+
+/* Ready state. main.ts sets body[data-desktop-ready] once the desktop can
+   take launches; the Applications entry point then reads as the primary
+   action. Disabled buttons keep their disabled look. */
+body[data-desktop-ready] #apps-open:not(:disabled) {
+  border-color: var(--accent);
+  background: rgb(55 114 255 / .14);
+}
+body[data-desktop-ready] #apps-open:not(:disabled):hover { background: rgb(55 114 255 / .26); }
+
+/* "Desktop ready" launcher card: non-modal, sits low over the empty desktop
+   and never blocks the toolbar. JS shows it (removes [hidden]) and forwards
+   each [data-desktop-launch] click to the toolbar button with that id. */
+#desktop-ready {
+  position: absolute;
+  z-index: 4;
+  left: 50%;
+  bottom: .75rem;
+  translate: -50% 0;
+  display: grid;
+  gap: .5rem;
+  width: min(22rem, calc(100% - 1.5rem));
+  padding: .75rem .85rem .85rem;
+  background: rgb(12 10 11 / .94);
+  border: 1px solid var(--line);
+  border-left: 3px solid #4fbf73;
+  border-radius: 6px;
+  box-shadow: 0 8px 24px rgb(0 0 0 / .5);
+  animation: notice-in .18s ease-out;
+}
+#desktop-ready h2 {
+  display: flex;
+  align-items: center;
+  gap: .5rem;
+  margin: 0;
+  font-size: .95rem;
+  font-weight: 600;
+  line-height: 1.3;
+}
+#desktop-ready h2::before {
+  content: "";
+  flex: none;
+  width: .5rem;
+  height: .5rem;
+  border-radius: 50%;
+  background: #4fbf73;
+}
+.desktop-ready-actions {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: .4rem;
+  margin-top: .15rem;
+}
+.desktop-ready-actions button {
+  flex-direction: column;
+  justify-content: center;
+  gap: .3rem;
+  min-width: 0;
+  min-height: 3.5rem;
+  padding: .45rem .3rem;
+  font-size: .8125rem;
+  text-align: center;
+}
+.desktop-ready-actions button span { max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.desktop-ready-actions svg { flex: none; }
+.desktop-ready-actions [data-desktop-launch="apps-open"] { border-color: var(--accent); }
+.desktop-ready-actions [data-desktop-launch="apps-open"]:hover:not(:disabled) { background: rgb(55 114 255 / .2); }
+body[data-compact-keyboard] #desktop-ready,
+body:has(dialog[open]) #desktop-ready { display: none; }
+
+@media (max-width: 22rem) {
+  #desktop-ready { padding: .6rem .65rem .7rem; }
+  .desktop-ready-actions { gap: .3rem; }
+  .desktop-ready-actions button { font-size: .75rem; padding-inline: .15rem; }
+}
+@media (prefers-reduced-motion: reduce) {
+  #desktop-ready { animation: none; }
+}
+@media (forced-colors: active) {
+  body[data-desktop-ready] #apps-open:not(:disabled) { border-color: Highlight; }
+  #desktop-ready { border-left-color: Highlight; }
+  #desktop-ready h2::before { forced-color-adjust: none; background: Highlight; }
+}

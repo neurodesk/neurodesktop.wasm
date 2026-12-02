@@ -1,12 +1,15 @@
 import assert from "node:assert/strict";
-import { RemoteArchive } from "../src/archives/image.ts";
+import { MIRROR_WINDOW, RemoteArchive } from "../src/archives/image.ts";
+import { bytesToHex } from "@noble/hashes/utils.js";
+import { sha256 } from "@noble/hashes/sha2.js";
 import { ContainerDownloads } from "../src/container-downloads.ts";
 import type { KernelHandle } from "unkernel/web";
 import type { Cvmfs } from "../src/cvmfs/filesystem.ts";
-import { ArchiveSource, WINDOW } from "../src/archives/source.ts";
+import { ArchiveSource, WINDOW as INDEXED_WINDOW } from "../src/archives/source.ts";
 
 // Exercise the path used when the browser's durable range cache is unavailable.
 Object.defineProperty(globalThis, "location", { value: new URL("https://preview.invalid/") });
+const WINDOW = MIRROR_WINDOW;
 const image = new Uint8Array(5 * WINDOW + 73);
 for (let i = 0; i < image.length; i++) image[i] = (i + Math.floor(i / WINDOW)) % 251;
 const requests: string[] = [];
@@ -41,6 +44,20 @@ validator = '"changed"';
 await assert.rejects(archive.read(4 * WINDOW, 1), /changed/);
 await assert.rejects(new Response(archive.streamFrom(2 * WINDOW + 1, signal)).arrayBuffer(), /different image/);
 console.log("Verified coalesced archive reads, sparse save/resume and mirror version checks.");
+
+const digest = bytesToHex(sha256(image));
+const manifest = { size: image.length, digest: "sha256:" + digest, blocks: [digest] };
+const indexedSource = {
+  ...source, manifest,
+  async fetch(range: string) { return { ...(await source.fetch(range, signal)), manifest }; },
+} as ArchiveSource;
+requests.length = 0;
+const indexed = await RemoteArchive.open(indexedSource, signal);
+assert.deepEqual(requests, [`bytes=0-${INDEXED_WINDOW - 1}`]);
+assert.deepEqual(await indexed.read(WINDOW, 20), image.slice(WINDOW, WINDOW + 20));
+manifest.blocks[0] = "0".repeat(digest.length);
+await assert.rejects(RemoteArchive.open(indexedSource, signal), /SHA-256 check/);
+console.log("Verified indexed archives still fetch and authenticate their published block size.");
 
 // A rejected CORS request to the primary key can hide its 404 while the
 // same bucket serves the dated object under its alternate prefix.

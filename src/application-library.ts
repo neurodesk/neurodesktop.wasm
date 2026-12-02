@@ -563,7 +563,8 @@ export function setupApplicationLibrary(downloads: ContainerDownloads, openCache
         group.sort((a, b) => Number(runsHere(b)) - Number(runsHere(a))
           || b.date.localeCompare(a.date) || b.version.localeCompare(a.version, undefined, { numeric: true }));
         const arches = new Set(group.map(architectureOf));
-        const search = [name, ...group.flatMap(build => [build.version, build.id, ...build.launchers.map(l => l.label)]),
+        const search = [name, ...group.flatMap(build => [build.version, build.id, ...(build.categories ?? []),
+          ...build.launchers.map(l => l.label)]),
           ...(arches.has("arm64") ? ["arm64", "aarch64"] : []), ...(arches.has("x86_64") ? ["x86_64", "x86", "amd64", "x64"] : [])].join(" ").toLowerCase();
         return { name, builds: group, search };
       }).sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: "base", numeric: true }));

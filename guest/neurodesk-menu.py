@@ -19,7 +19,6 @@ from xml.etree import ElementTree as ET
 REPO = Path("/cvmfs/neurodesk.ardc.edu.au")
 COMMAND = REPO / "neurocommand/neurodesk"
 DATA = Path.home() / ".local/share/neurodesk-arm64"
-MERGE = Path.home() / ".config/menus/applications-merged/neurodesk-arm64.menu"
 FIELD = r"[A-Za-z0-9][A-Za-z0-9.+-]*"
 TOOL = r"([A-Za-z0-9][A-Za-z0-9_.+-]*)"
 BUILDS = [re.compile(rf"{TOOL}_arm64_({FIELD})_(\d{{8}})"),
@@ -56,11 +55,12 @@ def install(stage):
     from artifact_renderer import load_bundles, render_bundle
 
     builds, x86 = inventory()
+    catalog = json.loads((COMMAND / "apps.json").read_text())
     library = {
-        build: {"id": build, "name": tool, "version": version, "date": date, "architecture": "arm64", "launchers": []}
+        build: {"id": build, "name": tool, "version": version, "date": date, "architecture": "arm64", "launchers": [],
+                "categories": catalog.get(tool + "_arm64", {}).get("categories", [])}
         for (tool, version), dates in sorted(builds.items()) for date, build in sorted(dates.items())
     }
-    catalog = json.loads((COMMAND / "apps.json").read_text())
     # fetch_and_run adds <repository>/containers/modules when present. Give it
     # only the native images so its child shells retain the arm64 MODULEPATH.
     native_images = stage / "repository/containers"
@@ -116,6 +116,9 @@ def install(stage):
         (stage / directory).mkdir()
     # Use the same desktop launch mechanism for an exact dated build, including
     # historical builds without a Neurocommand menu entry.
+    (stage / "terminal-launch.bash").write_text("""printf 'Starting Neurodesk application...\\n'
+exec "$@"
+""")
     shells = stage / "shells"
     shells.mkdir()
     for build in library:
@@ -159,6 +162,10 @@ def install(stage):
     def add(app, script, categories, tool):
         menu.write_app_sh(replace(app, installdir=stage, launcher_command=script))
         desktop = menu.render_app_menu(app)
+        if app.terminal:
+            # Report progress before the published Exec starts interactive Bash
+            # and reads shell startup files.
+            desktop = desktop.replace("\nExec=", f"\nExec=/bin/bash {DATA}/terminal-launch.bash ", 1)
         name = app.icon_path.stem
         icon = icon_path(name + ".png", name.removesuffix("_arm64") + ".png", tool + ".png")
         desktop = desktop.replace(f"Icon={app.icon_path}\n", f"Icon={icon}\n")
@@ -176,13 +183,17 @@ def install(stage):
     # The menu has already resolved this exact module from the signed catalog.
     # Load it once in the interactive shell. Explicit invocations and missing
     # modules retain Neurocommand's normal resolution and installation behavior.
-    (stage / "module-shell.bash").write_text(r'''if [[ -f $HOME/.bashrc ]]; then source "$HOME/.bashrc"; fi
+    (stage / "module-shell.bash").write_text(r'''printf 'Preparing the module shell...\n'
+if [[ -f $HOME/.bashrc ]]; then source "$HOME/.bashrc"; fi
 _neurodesk_upstream=/cvmfs/neurodesk.ardc.edu.au/neurocommand/neurodesk
 source "$_neurodesk_upstream/configparser.sh" "$_neurodesk_upstream/config.ini" >/dev/null
 export neurodesk_singularity_opts
+printf 'Loading %s...\n' "${NEURODESK_MENU_MODULE/_arm64\//\/}"
 if ! MODULES_PAGER=cat LMOD_PAGER=cat PAGER=cat module load "$NEURODESK_MENU_MODULE"; then
+    printf 'Trying the Neurocommand launcher...\n'
     exec bash "$_neurodesk_upstream/fetch_and_run.sh" "${NEURODESK_MENU_MODULE%/*}" "${NEURODESK_MENU_MODULE#*/}"
 fi
+printf 'Module loaded.\n'
 MODULES_PAGER=cat LMOD_PAGER=cat PAGER=cat module help "$NEURODESK_MENU_MODULE" >&2
 PS1="[$NEURODESK_MENU_MODULE] ${PS1:-\w\$ }"
 unset NEURODESK_MENU_MODULE _neurodesk_upstream
@@ -215,8 +226,7 @@ unset NEURODESK_MENU_MODULE _neurodesk_upstream
             args = [launcher, action, build, *options, *shlex.split(app.command)]
             script = 'exec ' + shlex.join(args) + ' "$@"' if app.command else published_shell(package, app.container_version)
             add(app, script, ["all applications", *record.get("categories", [])], tool)
-            if app.command:
-                library[build]["launchers"].append({"id": app.desktop_path.name, "label": app.display_name})
+            library[build]["launchers"].append({"id": app.desktop_path.name, "label": app.display_name})
 
     for (tool, version), dates in builds.items():
         for date, build in dates.items():
@@ -239,12 +249,24 @@ unset NEURODESK_MENU_MODULE _neurodesk_upstream
         app = menu.NeurodeskApp("lxde", DATA, f"{bundle.module.name} {bundle.module.version}", category=bundle.module.name)
         add(app, published_shell(bundle.module.name, bundle.module.version),
             ["all applications", *bundle.categories], bundle.module.name)
+
+    # Terminals can start before the catalog exists. Publish all modules at
+    # one stable MODULEPATH entry, preserving the old category precedence.
+    modulepath = stage / "modulepath"
+    modulepath.mkdir()
+    for category in sorted(module_root.iterdir(), reverse=True):
+        for source in category.glob("*/*.lua"):
+            destination = modulepath / source.parent.name / source.name
+            destination.parent.mkdir(exist_ok=True)
+            if not destination.is_symlink():
+                destination.symlink_to(Path("../..") / source.relative_to(stage))
+
     # Neurocommand publishes x86_64 builds without an architecture suffix. Keep its versions discoverable without installing unusable modules.
     for (tool, version), dates in sorted(x86.items()):
+        record = catalog.get(tool, {})
         for date, build in sorted(dates.items()):
             library[build] = {"id": build, "name": tool, "version": version, "date": date,
-                              "architecture": "x86_64", "launchers": []}
-        record = catalog.get(tool, {})
+                              "architecture": "x86_64", "launchers": [], "categories": record.get("categories", [])}
         if record.get("show_in_menu") is False:
             continue
         latest = dates[max(dates)]
@@ -255,8 +277,7 @@ unset NEURODESK_MENU_MODULE _neurodesk_upstream
             f"Exec=/usr/bin/cat /run/neurodesk-availability/{latest}\nTerminal=false\n")
         include_app(filename, ["all applications", *record.get("categories", [])], tool, reuse_icons=True)
 
-    # LXPanel loads icons synchronously. Keep each referenced icon local
-    # before publishing the menu so opening a submenu needs no network I/O.
+    # Keep all published desktop-entry icons local for XDG consumers.
     pixbuf = ctypes.CDLL("libgdk_pixbuf-2.0.so.0")
     pixbuf.gdk_pixbuf_new_from_file.restype = ctypes.c_void_p
     pixbuf.gdk_pixbuf_get_width.argtypes = [ctypes.c_void_p]
@@ -287,7 +308,6 @@ unset NEURODESK_MENU_MODULE _neurodesk_upstream
 
 def main():
     DATA.parent.mkdir(parents=True, exist_ok=True)
-    MERGE.parent.mkdir(parents=True, exist_ok=True)
     with (DATA.parent / ".neurodesk-menu.lock").open("w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         if not DATA.exists():
@@ -297,26 +317,6 @@ def main():
                 (stage / "applications.menu").write_bytes(install(stage))
                 subprocess.run(["update-desktop-database", str(stage / "applications")], check=True)
                 stage.rename(DATA)
-        if MERGE.is_symlink():
-            return
-        pending = MERGE.with_suffix(".tmp")
-        pending.unlink(missing_ok=True)
-        pending.symlink_to(DATA / "applications.menu")
-        pending.replace(MERGE)
-    # An already-running LXPanel reuses menu-cached's pre-publication tree
-    # across a restart. Drop only its LXDE cache when installing late.
-    invalidated = False
-    for cache in (Path.home() / ".cache/menus").glob("*"):
-        if cache.is_file():
-            with cache.open("rb") as contents:
-                contents.readline()
-                if contents.readline().strip() == b"lxde-applications.menu+hidden":
-                    cache.unlink(missing_ok=True)
-                    invalidated = True
-    if invalidated:
-        subprocess.run(["pkill", "-u", str(os.getuid()), "-x", "menu-cached"], check=False)
-        subprocess.run(["lxpanelctl", "restart"], env={**os.environ, "DISPLAY": ":0",
-                   "XAUTHORITY": f"/run/user/{os.getuid()}/Xauthority"}, check=False)
 
 
 if __name__ == "__main__":

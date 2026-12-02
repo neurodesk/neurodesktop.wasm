@@ -2,13 +2,11 @@
 export LMOD_AVAIL_EXTENSIONS=${LMOD_AVAIL_EXTENSIONS:-no}
 catalog="$HOME/.local/share/neurodesk-arm64"
 export LMOD_MODULERCFILE="$catalog/aliases.lua"
-for dir in "$catalog"/catalog/* /neurodesktop-storage/containers/modules; do
-    if [ -d "$dir" ]; then
-        case ":${MODULEPATH:-}:" in
-            *":$dir:"*) ;;
-            *) MODULEPATH="$dir${MODULEPATH:+:$MODULEPATH}" ;;
-        esac
-    fi
+for dir in "$catalog/modulepath" /neurodesktop-storage/containers/modules; do
+    case ":${MODULEPATH:-}:" in
+        *":$dir:"*) ;;
+        *) MODULEPATH="$dir${MODULEPATH:+:$MODULEPATH}" ;;
+    esac
 done
 export MODULEPATH
 unset dir catalog

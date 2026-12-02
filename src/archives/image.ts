@@ -8,6 +8,8 @@ export interface Archive {
   read(offset: number, length: number): Promise<Uint8Array<ArrayBuffer>>;
 }
 
+export const MIRROR_WINDOW = 512 * 1024;
+
 export function fileArchive(file: Blob): Archive {
   return { size: file.size, read: async (offset, length) => new Uint8Array(await file.slice(offset, offset + length).arrayBuffer()) };
 }
@@ -44,7 +46,7 @@ export async function systemPartition(image: Archive) {
   throw new Error("Missing or invalid arm64 SquashFS system partition.");
 }
 
-async function windowFrom(source: ArchiveSource, start: number, signal?: AbortSignal, length = WINDOW) {
+async function windowFrom(source: ArchiveSource, start: number, length: number, signal?: AbortSignal) {
   const deadline = AbortSignal.timeout(60_000);
   const { response: result, manifest } = await source.fetch(`bytes=${start}-${start + length - 1}`, signal ? AbortSignal.any([signal, deadline]) : deadline);
   const range = /^bytes (\d+)-(\d+)\/(\d+)$/.exec(result.headers.get("Content-Range") ?? "");
@@ -72,18 +74,25 @@ export class RemoteArchive implements Archive {
   readonly etag: string;
   readonly source: ArchiveSource;
   readonly ranges: ArchiveRanges;
+  private readonly windowSize: number;
 
-  private constructor(source: ArchiveSource, first: Awaited<ReturnType<typeof windowFrom>>) {
+  private constructor(source: ArchiveSource, first: Awaited<ReturnType<typeof windowFrom>>, windowSize: number) {
     this.source = source;
     this.size = first.size;
     this.etag = first.etag;
-    this.ranges = new ArchiveRanges(source.key, this.etag + "/" + this.size);
+    this.windowSize = windowSize;
+    // Different window sizes must not overwrite each other's saved ranges.
+    const layout = windowSize === WINDOW ? "" : "/" + windowSize;
+    this.ranges = new ArchiveRanges(source.key, this.etag + "/" + this.size + layout);
     this.windows.set(0, first.bytes);
   }
 
   static async open(source: ArchiveSource, signal: AbortSignal) {
-    const first = await windowFrom(source, 0, signal);
-    const archive = new RemoteArchive(source, first);
+    // Indexed archives are verified against their published 4 MiB hashes.
+    // Smaller windows cut overfetch for sparse reads from a direct mirror.
+    const windowSize = source.manifest ? WINDOW : MIRROR_WINDOW;
+    const first = await windowFrom(source, 0, windowSize, signal);
+    const archive = new RemoteArchive(source, first, windowSize);
     await archive.ranges.write(0, first.bytes);
     return archive;
   }
@@ -98,16 +107,16 @@ export class RemoteArchive implements Archive {
     let fetching = this.pending.get(start);
     if (!fetching) {
       fetching = (async () => {
-        const length = Math.min(WINDOW, this.size - start);
+        const length = Math.min(this.windowSize, this.size - start);
         let bytes = await this.ranges.read(start, length);
         if (!bytes) {
-          const result = await windowFrom(this.source, start);
+          const result = await windowFrom(this.source, start, this.windowSize);
           if (result.size !== this.size || result.etag !== this.etag) throw new Error("Archive changed on the mirror. Reopen the image.");
           bytes = result.bytes;
           await this.ranges.write(start, bytes);
         }
         this.windows.set(start, bytes);
-        if (this.windows.size > 6) this.windows.delete(this.windows.keys().next().value!);
+        if (this.windows.size * this.windowSize > 6 * WINDOW) this.windows.delete(this.windows.keys().next().value!);
         return bytes;
       })().finally(() => this.pending.delete(start));
       this.pending.set(start, fetching);
@@ -119,14 +128,14 @@ export class RemoteArchive implements Archive {
   // contiguous gap. Large images never need to fit in browser memory.
   streamFrom(offset: number, signal: AbortSignal): ReadableStream<Uint8Array> {
     const retained = new Map(this.windows);
-    const source = this.source, size = this.size, etag = this.etag, ranges = this.ranges;
+    const { source, size, etag, ranges, windowSize } = this;
     async function* remaining() {
       let position = offset;
-      const stored = (await ranges.offsets()).filter(n => Number.isSafeInteger(n) && n >= 0 && n < size && n % WINDOW === 0);
+      const stored = (await ranges.offsets()).filter(n => Number.isSafeInteger(n) && n >= 0 && n < size && n % windowSize === 0);
       const boundaries = new Set([...retained.keys(), ...stored, size]);
       for (const boundary of [...boundaries].sort((a, b) => a - b)) {
         signal.throwIfAborted();
-        const length = Math.min(WINDOW, size - boundary);
+        const length = Math.min(windowSize, size - boundary);
         if (boundary < size && boundary + length <= position) continue;
         const bytes = retained.get(boundary) ?? (length && await ranges.read(boundary, length));
         if (boundary !== size && !bytes) continue;
@@ -174,7 +183,7 @@ export class RemoteArchive implements Archive {
   async read(offset: number, length: number) {
     const result = new Uint8Array(Math.min(length, Math.max(0, this.size - offset)));
     for (let written = 0; written < result.length;) {
-      const position = offset + written, start = Math.floor(position / WINDOW) * WINDOW;
+      const position = offset + written, start = Math.floor(position / this.windowSize) * this.windowSize;
       const bytes = await this.window(start);
       const slice = bytes.subarray(position - start, position - start + result.length - written);
       result.set(slice, written);

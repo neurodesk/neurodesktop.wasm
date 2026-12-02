@@ -1,6 +1,6 @@
 /** The site's interfaces to Neurodesk, which share a runtime but not a session. */
 export const VIEWS = [
-  { id: "desktop", label: "Desktop", page: "index.html", title: "The full Neurodesktop: an LXDE desktop with every application" },
+  { id: "desktop", label: "Desktop", page: "index.html", title: "The Neurodesktop graphical session with applications, terminal and files" },
   { id: "containers", label: "Containers", page: "containers.html", title: "Run any Neurodesk container with a terminal, files, notebooks and viewers" },
   { id: "vscode", label: "VS Code", page: "vscode.html", title: "Neurodesk containers in a VS Code workbench" },
 ] as const;
