@@ -7,7 +7,7 @@
 import type { Badge, MenuItem } from "../app/explorer.ts";
 import type { Entry } from "../app/files.ts";
 import { bidsSummary, dicomSummary, looseNifti, niftiCounts, niftiOf, niftiRole, niftiTarget, subjectFolders, type Found, type Recogniser } from "./recognise.ts";
-import { chiMap, seconds, type RunState } from "./runview.ts";
+import { chiMap, runStatus, seconds, type RunState } from "./runview.ts";
 import type { TuiState } from "./tuilink.ts";
 import type { DirNode, Vfs } from "./vfs.ts";
 
@@ -213,7 +213,15 @@ export class Guide {
         { label: "Download results", run: () => h.download(f.path) },
       ];
       // How many of the dataset's runs have finished results here (each leaves a pipeline state).
-      const finished = [...h.vfs.walk(`${f.path}/workflow`)].filter(([p]) => p.endsWith("/.pipeline_state.json")).length;
+      // A run that stopped part-way leaves a state too, not "complete": it is not counted.
+      const finished = [...h.vfs.walk(`${f.path}/workflow`)].filter(([p, node]) => {
+        if (!p.endsWith("/.pipeline_state.json")) return false;
+        try {
+          return (JSON.parse(new TextDecoder().decode(node.data.subarray(0, node.size))) as { status?: string }).status === "complete";
+        } catch {
+          return false;
+        }
+      }).length;
       const dataset = h.recogniser.found.get(f.path.replace(/\/derivatives\/qsmxt$/, ""));
       const total = dataset?.kind === "bids" ? dataset.report?.runs.length : undefined;
       const detail = finished ? `${total && total > 1 ? `${finished} of ${total} runs` : `${finished} run${finished === 1 ? "" : "s"}`} written by qsmxt run` : "Written by qsmxt run";
@@ -307,7 +315,12 @@ export class Guide {
     } else if (run?.finished && !this.dismissed) {
       const f = run.finished;
       tone = f.ok ? "ok" : "warn";
-      if (f.ok) {
+      const done = run.runs.filter((r) => runStatus(run, r) === "done").length;
+      if (!f.ok && run.runs.length > 1 && done) {
+        // Some runs done, some failed: what there is, and where to see why.
+        parts.push(`${done} of ${run.runs.length} runs done, ${run.runs.length - done} failed (${seconds(f.seconds)}):`, ["Show the run", () => this.host.showRun()]);
+        parts.push(["Download results", () => this.host.download(run.outputDir)]);
+      } else if (f.ok) {
         parts.push(`Done in ${seconds(f.seconds)}:`);
         const chi = chiMap(run);
         if (chi) parts.push(["View χ map", () => this.host.showRun()]);

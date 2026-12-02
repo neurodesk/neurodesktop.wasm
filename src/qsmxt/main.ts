@@ -1163,7 +1163,8 @@ function zipFiles(paths: string[], root: string, folder: string, name: string, n
 
 /** One run's results: its outputs and its workflow records (the run view's "Download this run"). */
 function downloadRun(state: RunState, run: string): void {
-  const outputs = state.outputs.filter((o) => o.run === run).map((o) => o.path);
+  // Its published outputs (the intermediate images stay out, as in "Download all").
+  const outputs = state.outputs.filter((o) => o.run === run && o.published).map((o) => o.path);
   const workflow = outputs.map((p) => p.match(/^(.*\/workflow\/[^/]+(?:\/ses-[^/]+)?)\//)?.[1]).find(Boolean);
   const records = workflow ? [...vfs.walk(workflow)].map(([p]) => p).filter((p) => !/\.nii(\.gz)?$/i.test(p)) : [];
   if (!outputs.length) return toast(`${run} has no outputs yet.`, "info");

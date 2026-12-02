@@ -201,6 +201,7 @@ export class RunView implements View {
   /** The run (subject, session, acquisition) shown, when there are several. */
   private selected: string | undefined;
   private readonly picker = el("div", "run-picker");
+  private pickerStatuses = "";
   /** Under the timeline: what the selected output is (nothing when it has nothing to say). */
   private readonly details = el("div", "run-details");
   /** The output picked last (or shown by the run), which the details strip explains. */
@@ -395,6 +396,12 @@ export class RunView implements View {
         for (const step of s.steps) if (step.seconds === undefined) Object.assign(step, { failed: true, seconds: 0 });
         this.finish();
         break;
+    }
+    // The picker's marks follow each run's state (queued → running → done).
+    const statuses = s.runs.map((r) => runStatus(s, r)).join();
+    if (statuses !== this.pickerStatuses) {
+      this.pickerStatuses = statuses;
+      this.renderPicker();
     }
     this.renderSteps();
     this.host.changed(s);
@@ -644,7 +651,7 @@ export class RunView implements View {
       const details = el("details", "run-timings-box");
       const total = ran.reduce((n, x) => n + x.seconds!, 0);
       const cached = s.steps.filter((x) => x.cached && (!one || x.run === one)).length;
-      details.append(el("summary", "", `${one ? `${one.replace(/_/g, " · ")}: ` : ""}${ran.length} steps, ${seconds(total)}${cached ? ` (${cached} cached)` : ""}`), table);
+      details.append(el("summary", "", `${one ? `${one.replace(/_/g, " · ")}: ` : ""}${ran.length} step${ran.length === 1 ? "" : "s"}, ${seconds(total)}${cached ? ` (${cached} cached)` : ""}`), table);
       this.summary.append(details);
     }
     if (f.methods) {
