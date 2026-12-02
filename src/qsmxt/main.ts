@@ -9,7 +9,7 @@ import "@xterm/xterm/css/xterm.css";
 import { Gunzip, zipSync, type Zippable } from "fflate";
 import { Explorer } from "../app/explorer.ts";
 import { formatSize, type Entry } from "../app/files.ts";
-import { ask, toast } from "../app/ui.ts";
+import { ask, toast, toastChoice } from "../app/ui.ts";
 import { editable, editor, viewFor, type View } from "../app/viewers.ts";
 import "../app/style.css";
 import "./style.css";
@@ -17,12 +17,15 @@ import type { Dcm2niixRequest, Dcm2niixResult } from "./dcm2niix-worker.ts";
 import { BidsWizard } from "./bidswizard.ts";
 import { Dock, type PanelHandle, type PanelSpec } from "./dock.ts";
 import { Guide, PRESETS, quote, runQsm } from "./guide.ts";
+import { Jobs } from "./jobs.ts";
 import { WasiProcess, type HostCalls } from "./process.ts";
 import { Recogniser, type QuietResult } from "./recognise.ts";
 import { RunView, type RunEvent } from "./runview.ts";
 import { Shell } from "./shell.ts";
+import { chooseIn, type TuiMessage, type TuiState } from "./tuilink.ts";
 import { resolvePath, splitPath, Vfs, VfsError } from "./vfs.ts";
 import { layeredView, layerStyle } from "./volumes.ts";
+import { Welcome, welcomeOnStart } from "./welcome.ts";
 
 const $ = <T extends HTMLElement>(selector: string) => document.querySelector<T>(selector)!;
 const params = new URLSearchParams(location.search);
@@ -453,7 +456,8 @@ const terminal = new Terminal({
 });
 const fit = new FitAddon();
 terminal.loadAddon(fit);
-// The terminal is a dock panel that cannot be closed by accident (the Layout menu brings it back).
+// The main terminal is a dock panel; closing it while something runs there asks first, and the
+// Welcome tab, the Layout menu and the TUI button bring it back.
 // Every change of its size (a split dragged, the panel moved to another group) re-fits xterm,
 // and the resize reaches QSMxT: the TUI as a `CSI 8` report, the CLI through `terminal_size`.
 const terminalElement = $("#terminal");
@@ -463,8 +467,17 @@ function refit(): void {
   fit.fit();
 }
 dock.define({
-  id: "terminal", title: "Terminal", tooltip: "Terminal: the qsmxt CLI and TUI", closable: false, persistent: true,
+  id: "terminal", title: "Terminal", tooltip: "Terminal: the qsmxt CLI and TUI", persistent: true,
   view: { element: $("#terminal-box"), shown: refit, focus: () => terminal.focus() },
+  // Closing it while something runs there asks first (inline); an idle shell just closes.
+  confirmClose: async () => {
+    if (!shell.busy) return true;
+    const what = shell.tuiRunning ? "The TUI" : `"${shell.current || "A command"}"`;
+    const answer = await toastChoice(`${what} is still running in the terminal. Stop it and close the terminal?`, [{ label: "Stop and close", value: "stop" as const }]);
+    if (answer !== "stop") return false;
+    shell.stop();
+    return true;
+  },
 });
 dock.restore(() => dock.reopen("terminal"));
 terminal.open(terminalElement);
@@ -548,11 +561,17 @@ layoutButton.addEventListener("click", (event) => {
   };
   item(sidebar.hidden ? "Show the file sidebar" : "Hide the file sidebar", toggleSidebar);
   item(dock.has("terminal") ? "Go to the terminal" : "Show the terminal", () => dock.reopen("terminal"));
+  item(dock.has("welcome") ? "Go to the welcome" : "Show welcome", () => showWelcome());
+  item("New terminal", () => jobs.newShell());
   item("Reset layout", () => {
     sidebar.hidden = false;
     sidebar.width = 270;
     applySidebar();
     dock.reset();
+    // The default: the Welcome tab first, then the terminal with the TUI.
+    if (!dock.has("terminal")) dock.reopen("terminal");
+    if (!shell.busy && module) shell.execute("qsmxt tui");
+    showWelcome();
   });
   const box = layoutButton.getBoundingClientRect();
   menu.style.top = `${box.bottom + 4}px`;
@@ -571,15 +590,16 @@ layoutButton.addEventListener("click", (event) => {
 });
 
 
-// File paths printed in the terminal open on click.
+// File paths printed in a terminal open on click.
 const PATH = /(?:\/[\w.+@=-]+)+|[\w.+@=-]+(?:\/[\w.+@=-]+)*\.(?:nii(?:\.gz)?|json|svg|png|tsv|csv|txt|html|log|toml|md)\b/g;
-terminal.registerLinkProvider({
+function linkPaths(term: Terminal, cwd: () => string): void {
+ term.registerLinkProvider({
   provideLinks(y, callback) {
-    const line = terminal.buffer.active.getLine(y - 1)?.translateToString(true) ?? "";
+    const line = term.buffer.active.getLine(y - 1)?.translateToString(true) ?? "";
     const links: ILink[] = [];
     for (const match of line.matchAll(PATH)) {
       const text = match[0].replace(/[.,:;)]+$/, "");
-      const abs = resolvePath(shell.cwd, text);
+      const abs = resolvePath(cwd(), text);
       const node = vfs.lookup(abs);
       if (node?.kind !== "file") continue;
       const start = match.index! + 1;
@@ -592,7 +612,9 @@ terminal.registerLinkProvider({
     }
     callback(links.length ? links : undefined);
   },
-});
+ });
+}
+linkPaths(terminal, () => shell.cwd);
 
 let module: WebAssembly.Module | undefined;
 const encoder = new TextEncoder();
@@ -680,7 +702,7 @@ const host: HostCalls = {
     openFile(path);
   },
   event(json) {
-    followRun(json);
+    if (json.includes('"tui_')) followTui(json);
   },
 };
 
@@ -714,48 +736,117 @@ const recogniser = new Recogniser(vfs, quiet);
 recogniser.onUpdate(() => refreshSoon(50));
 
 // A run, from its events: a tab that follows it, and the banner.
+// Each process's run has its own follower, so runs in the main terminal and in job tabs keep apart.
 let runView: RunView | undefined;
 let runCount = 0;
-let runEmitted = false;
-function followRun(json: string): void {
-  let event: RunEvent;
+let lastRunPanel = "";
+function runFollower(): { event(json: string): void; readonly emitted: boolean } {
+  let view: RunView | undefined;
+  let emitted = false;
+  return {
+    get emitted() { return emitted; },
+    event(json: string): void {
+      if (json.includes('"tui_')) return followTui(json);
+      let event: RunEvent;
+      try {
+        event = JSON.parse(json) as RunEvent;
+      } catch {
+        return;
+      }
+      emitted = true;
+      if (event.event === "run_started") {
+        view = runView = new RunView({
+          vfs, openFile: (path, mode) => openFile(path, mode), download: (dir) => downloadZip(dir),
+          changed: (state) => guide.runChanged(state),
+        }, event);
+        lastRunPanel = `run:${++runCount}`;
+        openView(lastRunPanel, `QSM run ${runCount}`, view, `qsmxt run · ${event.output_dir}`);
+        guide.runChanged(view.state);
+        return;
+      }
+      view?.handle(event);
+      if (event.event === "run_finished") recogniser.recheck(String(view?.state.bidsDir ?? ""));
+    },
+  };
+}
+
+/** After a process ends: the explorer, and the NIfTI files it wrote when no run tab shows them. */
+function afterExit(process: WasiProcess, emitted: boolean): void {
+  void explorer.refresh();
+  if (emitted) return;
+  const outputs = newNifti(process.started);
+  if (!outputs.length) return;
+  for (const path of outputs) {
+    const rel = dataPath(path);
+    if (rel?.includes("/")) explorer.expand(rel.split("/").slice(0, -1).join("/"));
+  }
+  void explorer.refresh();
+  const show = outputs.filter((p) => !/_mask|mask\.nii/.test(p)).slice(-1)[0] ?? outputs[outputs.length - 1];
+  toast(`${outputs.length} NIfTI file${outputs.length === 1 ? "" : "s"} written`, "info", { label: `Open ${show.split("/").pop()}`, run: () => openFile(show) });
+}
+
+/** A qsmxt process on the page's file system. */
+function startProcess(args: string[], cwd: string, output: (fd: number, data: Uint8Array) => void, size: () => [number, number], event: (json: string) => void): WasiProcess {
+  if (!module) throw new Error("QSMxT is still loading");
+  return new WasiProcess({ module, args: ["qsmxt", ...args], env: { ...environment(), PWD: cwd }, cwd, vfs, host: { ...host, event }, output, size });
+}
+
+// Job tabs and extra shells (jobs.ts): the page's commands never take over the main terminal.
+const jobs = new Jobs({
+  dock, vfs, start: startProcess, follower: runFollower, exited: afterExit,
+  decorate: (term, cwd) => linkPaths(term, cwd), open: (path) => openFile(path), example: () => fetchExample(),
+});
+dock.newTerminal = (group) => jobs.newShell({ referenceGroup: group, direction: "within" });
+
+// The running TUI (tuilink.ts): what it has chosen, shown in the terminal's header and the banner.
+let tuiState: TuiState | undefined;
+const tuiStateElement = $("#tui-state");
+function showTuiState(state: TuiState | undefined): void {
+  tuiState = state;
+  tuiStateElement.hidden = !state;
+  if (state) {
+    const dir = state.input_mode === "bids" ? (state.bids_dir ? state.bids_dir.replace(/^\/data\//, "") : "no BIDS directory yet") : `${state.input_mode} input`;
+    tuiStateElement.textContent = `TUI: ${dir} · ${state.tab}`;
+    tuiStateElement.title = `The TUI has: input ${state.input_mode}, BIDS directory ${state.bids_dir || "(none)"}, output ${state.output_dir || "(beside it)"}${state.config_file ? `, config ${state.config_file}` : ""}`;
+  }
+  guide.tuiChanged(state);
+}
+function followTui(json: string): void {
+  let event: { event?: string };
   try {
-    event = JSON.parse(json) as RunEvent;
+    event = JSON.parse(json);
   } catch {
     return;
   }
-  runEmitted = true;
-  if (event.event === "run_started") {
-    runView = new RunView({
-      vfs, openFile: (path, mode) => openFile(path, mode), download: (dir) => downloadZip(dir),
-      changed: (state) => guide.runChanged(state),
-    }, event);
-    runCount++;
-    openView("run:", `QSM run ${runCount}`, runView, `qsmxt run · ${event.output_dir}`);
-    guide.runChanged(runView.state);
-    return;
-  }
-  runView?.handle(event);
-  if (event.event === "run_finished") recogniser.recheck(String(runView?.state.bidsDir ?? ""));
+  if (event.event === "tui_state") showTuiState(event as TuiState);
+  else if (event.event === "tui_run_started") showTuiState(undefined);
 }
 
-/** Runs `line` in the terminal, as if typed; leaves the TUI first, if the user agrees. */
+/** Hands the running TUI `message` and shows it; false when the TUI is not running. */
+function sendTui(message: TuiMessage): boolean {
+  if (!shell.sendToTui(message)) return false;
+  dock.reopen("terminal");
+  return true;
+}
+
+/** Settings for `dir` in the TUI: the running one takes them at once, else a new one starts on it. */
+function tui(dir: string): void {
+  if (sendTui(chooseIn(dir))) return;
+  const line = `qsmxt tui ${quote(dir)}`;
+  if (!module) return toast("QSMxT is still loading.", "info");
+  // The main terminal starts it; while that is busy with something else, a new shell tab does.
+  if (shell.busy) return jobs.newShell(undefined, line);
+  dock.reopen("terminal");
+  shell.execute(line);
+}
+
+/** Runs `line` (a qsmxt command) in a job tab of its own; its exit code, or undefined when it did not run. */
 async function command(line: string): Promise<number | undefined> {
   if (!module) {
     toast("QSMxT is still loading.", "info");
     return undefined;
   }
-  if (shell.busy) {
-    if (!shell.tuiRunning) {
-      toast(`Wait for "${shell.current}" to finish, or stop it.`, "info", { label: "Stop it", run: () => shell.stop() });
-      return undefined;
-    }
-    if (!await ask(`The TUI is open. Leave it (its unsaved settings are lost) and run this?\n\n${line}`, { confirm: "Leave the TUI and run" })) return undefined;
-    shell.stop();
-    await shell.idle();
-  }
-  dock.reopen("terminal");
-  return shell.run(line);
+  return jobs.run(line);
 }
 
 /** Every file under `dir`, as a zip download. */
@@ -879,8 +970,9 @@ async function overlay(path: string): Promise<void> {
 const guide = new Guide({
   vfs, recogniser, command, openFile: (path, mode) => openFile(path, mode), overlay: (path) => void overlay(path),
   metadata: showMetadata, download: downloadZip,
-  showRun: () => { if (dock.has("run:")) dock.focus("run:"); },
+  showRun: () => { if (dock.has(lastRunPanel)) dock.focus(lastRunPanel); },
   buildBids: (files, target) => openBidsBuilder(files, target),
+  tui,
 }, $("#banner"));
 
 // The BIDS builder: one tab, started again on each "Build BIDS from these…".
@@ -894,7 +986,7 @@ function openBidsBuilder(files: string[], target: string): void {
   bidsWizard = new BidsWizard({
     vfs, quiet, command,
     runQsm: (dir) => void command(runQsm(dir, PRESETS[0][1])),
-    tui: (dir) => void command(`qsmxt tui ${quote(dir)}`),
+    tui,
     reveal: (dir) => {
       const rel = dataPath(dir);
       if (rel) explorer.expand(rel);
@@ -913,32 +1005,9 @@ function newNifti(since: number): string[] {
 
 const shell = new Shell(terminal, vfs, {
   run(args, cwd) {
-    if (!module) throw new Error("QSMxT is still loading");
-    const process = new WasiProcess({
-      module,
-      args: ["qsmxt", ...args],
-      env: { ...environment(), PWD: cwd },
-      cwd,
-      vfs,
-      host,
-      output: (_fd, data) => terminal.write(data),
-      size: () => [terminal.cols, terminal.rows],
-    });
-    runEmitted = false;
-    void process.exited.then(() => {
-      void explorer.refresh();
-      // A run's outputs are in its tab already.
-      if (runEmitted) return;
-      const outputs = newNifti(process.started);
-      if (!outputs.length) return;
-      for (const path of outputs) {
-        const rel = dataPath(path);
-        if (rel?.includes("/")) explorer.expand(rel.split("/").slice(0, -1).join("/"));
-      }
-      void explorer.refresh();
-      const show = outputs.filter((p) => !/_mask|mask\.nii/.test(p)).slice(-1)[0] ?? outputs[outputs.length - 1];
-      toast(`${outputs.length} NIfTI file${outputs.length === 1 ? "" : "s"} written`, "info", { label: `Open ${show.split("/").pop()}`, run: () => openFile(show) });
-    });
+    const follower = runFollower();
+    const process = startProcess(args, cwd, (_fd, data) => terminal.write(data), () => [terminal.cols, terminal.rows], (json) => follower.event(json));
+    void process.exited.then(() => afterExit(process, follower.emitted));
     return process;
   },
   open: (path) => openFile(path),
@@ -948,6 +1017,7 @@ const shell = new Shell(terminal, vfs, {
     // The TUI button stays on while the TUI runs, to bring it back to the keyboard.
     tuiButton.disabled = running && !shell.tuiRunning;
     setStatus(running ? `Running qsmxt ${args?.join(" ") ?? ""}` : "Ready", running ? "busy" : "ready");
+    if (!running) showTuiState(undefined);
     if (!running && dock.api.getPanel("terminal")?.api.isVisible) terminal.focus();
   },
 });
@@ -955,10 +1025,38 @@ const shell = new Shell(terminal, vfs, {
 const stopButton = $<HTMLButtonElement>("#stop");
 const tuiButton = $<HTMLButtonElement>("#tui");
 stopButton.addEventListener("click", () => shell.stop());
-tuiButton.addEventListener("click", () => {
-  if (!shell.busy) shell.execute("qsmxt tui");
+tuiButton.addEventListener("click", () => openTui());
+
+// The Welcome tab (welcome.ts): first on each load, unless turned off; the Layout menu reopens it.
+function openTui(): void {
   dock.reopen("terminal");
+  if (!shell.busy && module) shell.execute("qsmxt tui");
+}
+// With every tab closed, the Welcome tab comes back.
+dock.api.onDidRemovePanel(() => queueMicrotask(() => { if (!dock.api.totalPanels) showWelcome(); }));
+/** The command line: the main terminal's prompt, or a new shell tab while it is busy. */
+function openShell(): void {
+  if (shell.busy) return jobs.newShell();
+  dock.reopen("terminal");
+}
+const welcome = new Welcome({
+  example: () => $<HTMLButtonElement>("#example").click(),
+  uploadFiles: () => uploadInput.click(),
+  uploadFolder: () => folderInput.click(),
+  openTui,
+  openShell,
+  found: () => [...recogniser.found.values()].sort((a, b) => b.changed - a.changed),
+  nextStep: () => guide.text,
 });
+recogniser.onUpdate(() => welcome.refresh());
+function showWelcome(activate = true): void {
+  dock.open({
+    id: "welcome", title: "Welcome", tooltip: "Welcome: how to start", element: welcome.element, activate, withTerminal: true,
+    position: dock.has("terminal") ? { referencePanel: "terminal", direction: "within" } : undefined, index: 0,
+  });
+  welcome.refresh();
+}
+
 $("#help").addEventListener("click", () => {
   if (!shell.busy) shell.execute("help");
   dock.reopen("terminal");
@@ -1009,12 +1107,13 @@ async function start(): Promise<void> {
   terminal.writeln(`\x1b[2mLoaded in ${seconds} s. Type \x1b[0;1mhelp\x1b[0;2m for commands; the TUI starts now (press q to leave it).\x1b[0m\r\n`);
   await explorer.refresh();
   recogniser.scan();
-  dock.reopen("terminal");
+  if (!dock.has("welcome")) dock.reopen("terminal");
   if (params.get("start") === "shell") shell.showPrompt();
   else shell.execute("qsmxt tui");
 }
 
 // For automated tests: the file system and the shell.
-Object.assign(window as unknown as Record<string, unknown>, { qsmxt: { vfs, shell, terminal, openFile, dock, openPanel, VfsError, recogniser, guide, command, quiet, run: () => runView, explorer, buildBids: openBidsBuilder, bidsWizard: () => bidsWizard } });
+Object.assign(window as unknown as Record<string, unknown>, { qsmxt: { vfs, shell, terminal, openFile, dock, openPanel, VfsError, recogniser, guide, command, quiet, run: () => runView, jobs, tui, tuiState: () => tuiState, sendTui, showWelcome, explorer, buildBids: openBidsBuilder, bidsWizard: () => bidsWizard } });
 
+if (welcomeOnStart()) showWelcome();
 void start();

@@ -371,7 +371,7 @@ export class BidsWizard implements View {
     }
   }
 
-  // Step 4: the command, run in the terminal.
+  // Step 4: the command, run in a job tab (jobs.ts).
 
   private command(): string {
     return ["qsmxt", "nifti-convert", quote(this.target), "--mapping", quote(this.mappingPath)].join(" ");
@@ -384,7 +384,7 @@ export class BidsWizard implements View {
     const echoes = new Set(files.map((f) => f.echo)).size;
     const issues = [...r.missing, ...r.problems];
     return el("div", { className: "bw-body" },
-      el("p", { textContent: `${files.length} images (${subjects} subject${subjects === 1 ? "" : "s"}, ${echoes} echo${echoes === 1 ? "" : "es"}, ${r.field_strength_t ?? "?"} T) go into ${rel(this.target)}. The mapping is saved as ${rel(this.mappingPath)}; this command writes the dataset, and runs in the terminal below:` }),
+      el("p", { textContent: `${files.length} images (${subjects} subject${subjects === 1 ? "" : "s"}, ${echoes} echo${echoes === 1 ? "" : "es"}, ${r.field_strength_t ?? "?"} T) go into ${rel(this.target)}. The mapping is saved as ${rel(this.mappingPath)}; this command writes the dataset, in a terminal tab of its own:` }),
       el("pre", { className: "bw-command", textContent: this.command() }),
       issueList("To fix first", issues, "bad"),
       el("div", { className: "bw-actions" }, btn("Back", () => this.go(2)), btn("Convert", () => void this.convert(), "primary bw-convert", issues.length ? "Fix the problems first" : "")));
@@ -393,12 +393,12 @@ export class BidsWizard implements View {
   private async convert(): Promise<void> {
     if (!this.report?.ready) return;
     this.writeMapping();
-    this.busy = "Converting in the terminal…";
+    this.busy = "Converting (see its tab)…";
     this.render();
     const code = await this.host.command(this.command());
     if (code !== 0) {
       this.busy = "";
-      this.error = code === undefined ? "The command did not start: see the message above the terminal." : `qsmxt nifti-convert stopped (exit code ${code}): see the terminal.`;
+      this.error = code === undefined ? "The command did not start: see its tab." : `qsmxt nifti-convert stopped (exit code ${code}): see its tab.`;
       return this.render();
     }
     this.busy = "Checking the dataset with qsmxt validate…";
@@ -410,7 +410,7 @@ export class BidsWizard implements View {
       this.validation = JSON.parse(result.stdout) as ValidateReport;
     } catch {
       this.validation = undefined;
-      this.error = "qsmxt validate did not report: see the terminal.";
+      this.error = "qsmxt validate did not report: see its tab.";
     }
     this.host.reveal(this.target);
     this.go(4);

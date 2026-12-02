@@ -74,6 +74,8 @@ export class WasiProcess {
   private readonly workers = new Map<number, Worker>();
   private readonly fds = new Map<number, OpenFile>();
   private nextFd = 4;
+  /** Messages for a running TUI, oldest first (tuilink.ts). */
+  private readonly commands: Uint8Array[] = [];
   private done = false;
   private readonly vfs: Vfs;
   private readonly options: ProcessOptions;
@@ -101,6 +103,11 @@ export class WasiProcess {
     for (let i = 0; i < n; i++) this.stdinData[(written + i) % STDIN_CAPACITY] = data[i];
     Atomics.add(this.stdinHead, 0, n);
     Atomics.notify(this.stdinHead, 0);
+  }
+
+  /** Queues a message (a JSON object) for the TUI, which takes it on its next pass (tuilink.ts). */
+  send(json: string): void {
+    this.commands.push(encoder.encode(json));
   }
 
   kill(code = 130): void {
@@ -493,6 +500,16 @@ export class WasiProcess {
     "qsmxt.event": (json: number, len: number) => {
       this.options.host.event?.(this.string(json, len));
       return 0;
+    },
+    // The next queued message: its length once written, 0 for none, minus its length when the
+    // buffer is too small (it stays queued for a call with a buffer that fits).
+    "qsmxt.page_command": (buf: number, cap: number) => {
+      const next = this.commands[0];
+      if (!next) return 0;
+      if (next.length > cap) return -next.length;
+      this.bytes().set(next, buf);
+      this.commands.shift();
+      return next.length;
     },
     "qsmxt.open_file": (path: number, len: number) => {
       this.options.host.openFile(resolvePath(this.options.cwd, this.string(path, len)));

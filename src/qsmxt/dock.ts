@@ -47,6 +47,8 @@ export interface PanelSpec {
   view?: View;
   /** Where a new panel goes; `within` adds it as a tab of that panel's (or group's) group. */
   position?: { referencePanel?: string; referenceGroup?: string; direction?: Direction };
+  /** With a `within` position: the tab's place in that group (0 = first). */
+  index?: number;
   /** False: the tab has no close button and the panel's menus offer no Close (the terminal). */
   closable?: boolean;
   /** Asked before the user closes the panel; false keeps it open (unsaved changes). */
@@ -59,6 +61,10 @@ export interface PanelSpec {
   activate?: boolean;
   /** A preview tab: italic, and replaced by the next preview opened in its group. */
   preview?: boolean;
+  /** For a preview: whether the next preview may replace it now (a running job may not). */
+  replaceable?: () => boolean;
+  /** Belongs with the terminals (a terminal, a job, the welcome): files do not open in its group. */
+  withTerminal?: boolean;
 }
 
 export interface PanelHandle {
@@ -100,6 +106,8 @@ export class Dock {
   /** The group files open in: the last active group that held something but the terminal. */
   private contentGroup: string | undefined;
   private lastViewer: string | undefined;
+  /** The "+" on every group's header: a new terminal in that group. */
+  newTerminal: ((groupId: string) => void) | undefined;
   private readonly activeListeners = new Set<(id: string | undefined) => void>();
   private saveTimer: ReturnType<typeof setTimeout> | undefined;
 
@@ -150,7 +158,7 @@ export class Dock {
       const old = this.api.getPanel(replaced)!;
       this.add({ ...spec, position: { referenceGroup: old.group.id, direction: "within" } }, old.group.panels.indexOf(old) + 1);
       this.close(replaced);
-    } else this.add(spec);
+    } else this.add(spec, spec.index);
     return this.handle(spec.id);
   }
 
@@ -201,7 +209,10 @@ export class Dock {
 
   /** The preview tab in `group`. */
   private previewIn(group: DockviewGroupPanel | undefined): string | undefined {
-    return group?.panels.find((panel) => this.entries.get(panel.id)?.preview)?.id;
+    return group?.panels.find((panel) => {
+      const entry = this.entries.get(panel.id);
+      return entry?.preview && (entry.spec.replaceable?.() ?? true);
+    })?.id;
   }
 
   /** Knows `spec` without opening it: a persistent panel, before `restore` lays it out. */
@@ -346,7 +357,7 @@ export class Dock {
   }
 
   private isContentGroup(group: DockviewGroupPanel): boolean {
-    return group.panels.length === 0 || group.panels.some((panel) => panel.id !== TERMINAL);
+    return group.panels.length === 0 || group.panels.some((panel) => panel.id !== TERMINAL && !this.entries.get(panel.id)?.spec.withTerminal);
   }
 
   /** The group a file opens in, if there is one. */
@@ -489,9 +500,15 @@ export class Dock {
     close.type = "button";
     close.className = "dock-action";
     close.textContent = "×";
-    close.title = "Close this group (the terminal stays: it moves to another group)";
+    close.title = "Close this group";
     close.addEventListener("click", () => void this.closeGroup(group));
-    element.append(maximise, close);
+    const add = document.createElement("button");
+    add.type = "button";
+    add.className = "dock-action";
+    add.textContent = "+";
+    add.title = "New terminal";
+    add.addEventListener("click", () => this.newTerminal?.(group.id));
+    element.append(add, maximise, close);
     const disposers: { dispose(): void }[] = [];
     return {
       element,

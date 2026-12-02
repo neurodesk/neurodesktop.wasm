@@ -9,6 +9,8 @@ import { formatSize } from "../app/files.ts";
 
 export interface Running {
   writeStdin(data: Uint8Array): void;
+  /** Queues a message for the program (the TUI's page link, tuilink.ts). */
+  send?(json: string): void;
   kill(): void;
   readonly exited: Promise<number>;
 }
@@ -92,6 +94,13 @@ export class Shell {
   /** Whether the TUI is what is running. */
   get tuiRunning(): boolean {
     return this.running !== undefined && this.isTui();
+  }
+
+  /** Hands the running TUI a message (tuilink.ts); false when no TUI is running. */
+  sendToTui(message: object): boolean {
+    if (!this.running?.send || !this.isTui()) return false;
+    this.running.send(JSON.stringify(message));
+    return true;
   }
 
   /** What is running, as typed (without `qsmxt`). */

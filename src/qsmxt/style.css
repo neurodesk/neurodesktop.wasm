@@ -168,3 +168,55 @@ dialog.choose .choose-list button { text-align: left; font: 12px var(--mono); }
 .bw-ok { color: var(--ok); font-weight: 600; }
 .bw-command { font-size: 12px; }
 .bw-pick { display: flex; align-items: center; gap: 6px; font: 12px var(--mono); }
+/* A toast that asks (toastChoice) */
+.toast.toast-choice { position: relative; cursor: default; padding-right: 28px; }
+.toast-choice p { margin: 0 0 8px; }
+.toast-buttons { display: flex; flex-wrap: wrap; gap: 6px; }
+.toast-choice .toast-buttons button { margin: 0; }
+.toast-choice .toast-buttons button + button { background: var(--raised); border-color: var(--line); color: var(--text); font-weight: 500; }
+.toast-choice .toast-close { position: absolute; top: 4px; right: 4px; margin: 0; padding: 0 6px; border: 0; background: none; color: var(--muted); font-weight: 400; }
+
+/* What the running TUI has chosen, in the terminal's header */
+#tui-state { margin-left: 10px; color: #cdb4ff; font-size: 11.5px; }
+#tui-state[hidden] { display: none; }
+
+/* The Welcome tab */
+.welcome { height: 100%; overflow: auto; background: var(--bg); }
+.welcome-inner { max-width: 880px; margin: 0 auto; padding: 22px 24px 28px; }
+.welcome-title { display: flex; align-items: center; gap: 10px; margin: 0 0 6px; font-size: 22px; }
+.welcome-title img { width: 30px; height: 30px; }
+.welcome-intro { margin: 0 0 18px; color: var(--muted); font-size: 14.5px; }
+.welcome-actions { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 10px; margin-bottom: 20px; }
+.welcome-action { display: flex; flex-direction: column; align-items: flex-start; gap: 4px; padding: 14px 16px; border: 1px solid var(--line); border-radius: 10px; background: var(--panel); color: var(--text); text-align: left; cursor: pointer; font: inherit; }
+button.welcome-action:hover, .welcome-upload:hover { border-color: #9d6bff; background: #1f1c2c; }
+.welcome-action strong { font-size: 15px; }
+.welcome-action span { color: var(--muted); font-size: 12.5px; }
+.welcome-action[data-action="example"] { border-color: #6b4fb0; background: #221c33; }
+.welcome-upload { cursor: default; }
+.welcome-upload .welcome-upload-buttons { display: flex; gap: 6px; margin-top: 4px; }
+.welcome-upload-buttons button { padding: 3px 12px; }
+.welcome h3 { margin: 0 0 6px; font-size: 12px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.05em; }
+.welcome-columns { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 18px; margin-bottom: 16px; }
+.welcome-steps, .welcome-tips { margin: 0; padding-left: 20px; font-size: 13px; line-height: 1.6; }
+.welcome-steps strong { color: #cdb4ff; font-weight: 600; }
+.welcome-recent { margin-bottom: 18px; padding: 10px 14px; border: 1px solid var(--line); border-radius: 10px; background: var(--panel); font-size: 13px; }
+.welcome-recent ul { margin: 0; padding-left: 20px; }
+.welcome-recent code { font: 12px var(--mono); }
+.welcome-next { margin: 6px 0 0; }
+.welcome-links, .welcome-note { margin: 6px 0; font-size: 13px; }
+.welcome-links a { color: var(--accent); }
+.welcome-note { color: var(--muted); }
+.welcome-skip { display: inline-flex; align-items: center; gap: 6px; margin-top: 10px; color: var(--muted); font-size: 12.5px; cursor: pointer; }
+
+/* Job tabs and extra shells (jobs.ts) */
+.job-view { display: grid; grid-template-rows: auto minmax(0, 1fr); height: 100%; background: #0d0f13; }
+.job-view:not(:has(.job-bar)) { grid-template-rows: minmax(0, 1fr); }
+.job-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 4px 8px; border-bottom: 1px solid var(--line); background: var(--panel); font-size: 12px; }
+.job-bar button { padding: 1px 9px; font-size: 12px; }
+.job-status { font-weight: 600; }
+.job-status.running, .job-status.queued { color: #f5c46b; }
+.job-status.ok { color: var(--ok); }
+.job-status.failed { color: var(--bad); }
+.job-status.stopped { color: var(--muted); }
+.job-command { flex: 1 1 200px; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); font: 11.5px var(--mono); }
+.job-screen { min-height: 0; padding: 4px 0 0 6px; overflow: hidden; }

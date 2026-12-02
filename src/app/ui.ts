@@ -25,6 +25,49 @@ export function toast(message: string, kind: "error" | "info" = "error", action?
   setTimeout(() => item.remove(), action ? 15000 : kind === "error" ? 8000 : 4000);
 }
 
+/**
+ * A toast that asks: its buttons, one per choice, and a close button. Resolves with the choice,
+ * or undefined when it is closed or times out. Inline, not a modal: the page stays usable.
+ */
+export function toastChoice<T extends string>(message: string, choices: { label: string; value: T }[], timeoutMs = 20000): Promise<T | undefined> {
+  if (!toasts) {
+    toasts = document.createElement("div");
+    toasts.className = "toasts";
+    toasts.setAttribute("aria-live", "polite");
+    document.body.append(toasts);
+  }
+  return new Promise((resolve) => {
+    const item = document.createElement("div");
+    item.className = "toast info toast-choice";
+    const text = document.createElement("p");
+    text.textContent = message;
+    const buttons = document.createElement("div");
+    buttons.className = "toast-buttons";
+    let timer = 0;
+    const finish = (answer: T | undefined) => {
+      clearTimeout(timer);
+      item.remove();
+      resolve(answer);
+    };
+    for (const { label, value } of choices) {
+      const b = document.createElement("button");
+      b.type = "button";
+      b.textContent = label;
+      b.addEventListener("click", () => finish(value));
+      buttons.append(b);
+    }
+    const close = document.createElement("button");
+    close.type = "button";
+    close.className = "toast-close";
+    close.textContent = "×";
+    close.title = "Dismiss";
+    close.addEventListener("click", () => finish(undefined));
+    item.append(close, text, buttons);
+    toasts!.append(item);
+    timer = window.setTimeout(() => finish(undefined), timeoutMs);
+  });
+}
+
 export interface ConfirmOptions {
   confirm?: string;
   cancel?: string;

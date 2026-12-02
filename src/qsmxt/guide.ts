@@ -8,13 +8,17 @@ import type { Badge, MenuItem } from "../app/explorer.ts";
 import type { Entry } from "../app/files.ts";
 import { bidsSummary, dicomSummary, looseNifti, niftiCounts, niftiRole, niftiTarget, type Found, type Recogniser } from "./recognise.ts";
 import { chiMap, seconds, type RunState } from "./runview.ts";
+import type { TuiState } from "./tuilink.ts";
 import type { DirNode, Vfs } from "./vfs.ts";
+
 
 export interface GuideHost {
   vfs: Vfs;
   recogniser: Recogniser;
-  /** Runs `line` in the terminal; its exit code, or undefined when it did not run. */
+  /** Runs `line` in a job tab of its own (jobs.ts); its exit code, or undefined when it did not run. */
   command(line: string): Promise<number | undefined>;
+  /** Chooses settings for `dir` in the TUI: the running one, or a new `qsmxt tui <dir>`. */
+  tui(dir: string): void;
   /** Opens a file: text in the editor, or (`"view"`) rendered. */
   openFile(path: string, mode?: boolean | "edit" | "view"): void;
   overlay(path: string): void;
@@ -41,6 +45,7 @@ export function runQsm(dir: string, flags: string[]): string {
   return ["qsmxt", "run", quote(dir), ...flags].join(" ");
 }
 
+
 function bidsTarget(vfs: Vfs, dicomDir: string): string {
   let target = `${dicomDir}-bids`;
   for (let i = 2; vfs.exists(target) && !vfs.exists(`${target}/dataset_description.json`); i++) target = `${dicomDir}-bids-${i}`;
@@ -58,6 +63,8 @@ function name(path: string): string {
 export class Guide {
   readonly element: HTMLElement;
   private run: RunState | undefined;
+  /** What the running TUI has chosen (tuilink.ts); undefined when no TUI runs. */
+  private tuiState: TuiState | undefined;
   private running = false;
   private dismissed = false;
 
@@ -134,7 +141,7 @@ export class Guide {
     return [
       ["Validate", "", () => void h.command(`qsmxt validate ${quote(abs)}`)],
       ...PRESETS.map(([label, flags]): MenuItem => [`Run QSM (${label})`, "", () => void h.command(runQsm(abs, flags))]),
-      ["Open in TUI", "", () => void h.command(`qsmxt tui ${quote(abs)}`)],
+      ["Open in TUI", "", () => h.tui(abs)],
       ["Generate config", "", () => void this.init(abs)],
     ];
   }
@@ -164,6 +171,18 @@ export class Guide {
     const path = `${dir}/pipeline_config.toml`;
     const code = await this.host.command(`qsmxt init -o ${quote(path)}`);
     if (code === 0) this.host.openFile(path, true);
+  }
+
+  /** From the TUI's `tui_state` events, and undefined when it stops. */
+  tuiChanged(state: TuiState | undefined): void {
+    this.tuiState = state;
+    this.render();
+  }
+
+  /** The banner's text now, without its buttons (the Welcome tab shows it). */
+  get text(): string {
+    if (this.element.hidden) return "";
+    return [...this.element.querySelectorAll("span")].map((s) => s.textContent).join(" ").trim();
   }
 
   /** From the run's events. */
@@ -241,11 +260,12 @@ export class Guide {
         if (f.status === "checking") return { tone: "busy", parts: [`Checking ${name(f.path)} with qsmxt validate…`] };
         if (f.status === "failed") return { tone: "warn", parts: [`${name(f.path)} is not ready for QSM: ${f.error ?? "see qsmxt validate"}`, ["Validate", () => void h.command(`qsmxt validate ${quote(f.path)}`)]] };
         if (results.has(f.path)) continue;
+        const inTui = this.tuiState?.bids_dir === f.path;
         return {
           tone: "ok",
           parts: [`BIDS ready: ${name(f.path)} (${bidsSummary(f.report)}). Run QSM?`,
             ["Run QSM (fast · RTS)", () => void h.command(runQsm(f.path, PRESETS[0][1]))],
-            ["Choose settings in the TUI", () => void h.command(`qsmxt tui ${quote(f.path)}`)]],
+            [inTui ? "Back to the TUI" : "Choose settings in the TUI", () => h.tui(f.path)]],
         };
       }
       if (f.kind === "nifti") {
