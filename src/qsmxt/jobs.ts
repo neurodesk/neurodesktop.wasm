@@ -295,7 +295,7 @@ class JobTab extends TermView {
       release();
       const memory = error instanceof RangeError || /memory/i.test(String(error));
       const why = memory
-        ? "the browser could not reserve memory for another QSMxT (each can use up to 4 GB). Close other terminals or jobs, then Re-run."
+        ? "the browser could not reserve memory for another QSMxT (each can use up to 4 GB, the Mask preview up to 2 GB). Close other terminals, jobs or the Mask preview, then Re-run."
         : String(error instanceof Error ? error.message : error);
       this.term.write(`\r\n\x1b[31m✗ Could not start: ${why}${RESET}\r\n`);
       this.show("failed", `✗ could not start`);
@@ -318,7 +318,7 @@ class JobTab extends TermView {
       this.show("ok", `✓ finished in ${seconds} s`);
     } else {
       const memory = /memory allocation of \d+ bytes failed|out of memory|Cannot allocate memory/i.test(this.tail);
-      const why = memory ? "ran out of memory (the browser gives each QSMxT at most 4 GB; try fewer runs at once or a smaller dataset)" : `exit ${code}`;
+      const why = memory ? "ran out of memory (each QSMxT has at most 4 GB, and all of them share the computer's memory with the TUI and the Mask preview; close the Mask preview, or try fewer runs at once)" : `exit ${code}`;
       this.term.write(`\r\n\x1b[31m✗ Failed: ${why}${RESET}\r\n`);
       this.show("failed", `✗ failed: ${why}`);
     }

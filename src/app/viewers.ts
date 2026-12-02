@@ -1,33 +1,11 @@
-import { MULTIPLANAR_TYPE, Niivue, SHOW_RENDER } from "@niivue/niivue";
+import type { Niivue } from "@niivue/niivue";
+import { blobUrl, NiivueView } from "./niivueview.ts";
 
 /**
  * Every NiiVue view's options: the three planes without the 3D render tile (little use for these
  * images), side by side in one row. A mesh still opens in the render view.
  */
-/**
- * Frees a NiiVue view's WebGL context at once rather than when the page is short of them (Chrome
- * keeps about 16, and drops the oldest, which may be a terminal's or another viewer's).
- */
-export function releaseNiivue(nv: Niivue, canvas: HTMLCanvasElement): void {
-  try {
-    nv.cleanup();
-  } catch {
-    // Not attached yet: nothing to clean up.
-  }
-  const gl = (nv as unknown as { gl?: WebGL2RenderingContext | null }).gl ?? null;
-  gl?.getExtension("WEBGL_lose_context")?.loseContext();
-  canvas.width = canvas.height = 1;
-}
-
-/** A file's bytes as a blob URL, copied once (into the blob), not twice. */
-export function blobUrl(bytes: Uint8Array, type?: string): string {
-  return URL.createObjectURL(new Blob([bytes as Uint8Array<ArrayBuffer>], type ? { type } : undefined));
-}
-
-export const NIIVUE_OPTIONS = {
-  backColor: [0.08, 0.09, 0.11, 1] as [number, number, number, number], show3Dcrosshair: true, dragAndDropEnabled: false,
-  multiplanarShowRender: SHOW_RENDER.NEVER, multiplanarLayout: MULTIPLANAR_TYPE.ROW,
-};
+export { blobUrl, NIIVUE_OPTIONS } from "./niivueview.ts";
 import { indentWithTab } from "@codemirror/commands";
 import { LanguageDescription } from "@codemirror/language";
 import { languages } from "@codemirror/language-data";
@@ -136,39 +114,28 @@ function table(source: string, separator: string): View {
 }
 
 function niivue(bytes: Uint8Array, name: string): View {
-  const element = document.createElement("div");
-  element.className = "view-niivue";
-  const canvas = document.createElement("canvas");
-  element.append(canvas);
-  const url = blobUrl(bytes);
-  const nv = new Niivue(NIIVUE_OPTIONS);
+  const view = new NiivueView();
   let loaded = false;
   return {
-    element,
-    niivue: nv,
+    element: view.element,
+    niivue: view.nv,
     shown: () => {
-      if (loaded) {
-        nv.resizeListener();
-        return;
-      }
+      view.shown();
+      if (loaded) return;
       loaded = true;
-      void (async () => {
-        await nv.attachToCanvas(canvas);
-        if (MESH.test(name)) {
+      if (MESH.test(name)) {
+        const url = blobUrl(bytes);
+        void view.whenReady(async (nv) => {
           nv.setSliceType(nv.sliceTypeRender);
-          await nv.loadMeshes([{ url, name }]);
-        } else {
-          nv.setSliceType(nv.sliceTypeMultiplanar);
-          await nv.loadVolumes([{ url, name, colormap: "gray" }]);
-        }
-      })().catch((error) => {
-        element.replaceChildren(pre(`NiiVue could not open ${name}: ${error instanceof Error ? error.message : error}`).element);
-      });
+          try {
+            await nv.loadMeshes([{ url, name }]);
+          } finally {
+            URL.revokeObjectURL(url);
+          }
+        });
+      } else void view.load([{ name, bytes }]);
     },
-    dispose: () => {
-      URL.revokeObjectURL(url);
-      releaseNiivue(nv, canvas);
-    },
+    dispose: () => view.dispose(),
   };
 }
 

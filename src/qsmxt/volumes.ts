@@ -2,17 +2,10 @@
  * NiiVue views of the page's NIfTI files that change after they open: a run's latest output, or
  * one volume over another ("Overlay on…").
  */
-import { Niivue } from "@niivue/niivue";
-import { blobUrl, NIIVUE_OPTIONS, releaseNiivue, type View } from "../app/viewers.ts";
+import { NiivueView, type VolumeLayer } from "../app/niivueview.ts";
+import type { View } from "../app/viewers.ts";
 
-export interface Layer {
-  name: string;
-  bytes: Uint8Array;
-  colormap?: string;
-  opacity?: number;
-  cal_min?: number;
-  cal_max?: number;
-}
+export type Layer = VolumeLayer;
 
 /** How a layer of this kind of output shows best. */
 export function layerStyle(kind: string | undefined, overlay: boolean): Partial<Layer> {
@@ -28,48 +21,24 @@ export interface LayeredView extends View {
 }
 
 export function layeredView(initial: Layer[] = []): LayeredView {
-  const element = document.createElement("div");
-  element.className = "view-niivue";
-  const canvas = document.createElement("canvas");
-  element.append(canvas);
-  const nv = new Niivue({ ...NIIVUE_OPTIONS, isColorbar: false });
-  let attached: Promise<void> | undefined;
-  let urls: string[] = [];
-  let pending = initial;
-  let loading = Promise.resolve();
-  const load = () => {
-    const layers = pending;
-    loading = loading.then(async () => {
-      if (!attached) return;
-      await attached;
-      const next = layers.map((layer) => blobUrl(layer.bytes));
-      await nv.loadVolumes(layers.map((layer, i) => ({
-        url: next[i], name: layer.name, colormap: layer.colormap ?? "gray", opacity: layer.opacity ?? 1,
-        ...(layer.cal_min !== undefined ? { cal_min: layer.cal_min, cal_max: layer.cal_max } : {}),
-      })));
-      for (const url of urls) URL.revokeObjectURL(url);
-      urls = next;
-    }).catch((error) => console.warn("NiiVue could not show the layers", error));
-  };
+  const view = new NiivueView("view-niivue", { isColorbar: false });
+  let pending: Layer[] | undefined = initial;
   return {
-    element,
-    niivue: nv,
+    element: view.element,
+    niivue: view.nv,
     shown: () => {
-      if (attached) {
-        nv.resizeListener();
-        return;
-      }
-      attached = nv.attachToCanvas(canvas).then(() => { nv.setSliceType(nv.sliceTypeMultiplanar); });
-      load();
+      view.shown();
+      // The first layers wait for the first show (a hidden canvas has no size).
+      if (pending) void view.load(pending);
+      pending = undefined;
     },
     set: (layers) => {
-      pending = layers;
-      load();
+      if (pending) pending = layers;
+      else void view.load(layers);
     },
     dispose: () => {
-      for (const url of urls) URL.revokeObjectURL(url);
-      pending = [];
-      releaseNiivue(nv, canvas);
+      pending = undefined;
+      view.dispose();
     },
   };
 }

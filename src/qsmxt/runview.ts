@@ -203,6 +203,8 @@ export class RunView implements View {
   /** The run (subject, session, acquisition) shown, when there are several. */
   private selected: string | undefined;
   private readonly picker = el("div", "run-picker");
+  /** The timeline's rows as last made, by step, with what they showed. */
+  private rows = new Map<string, { sig: string; item: HTMLElement }>();
   private pickerStatuses = "";
   /** Under the timeline: what the selected output is (nothing when it has nothing to say). */
   private readonly details = el("div", "run-details");
@@ -470,13 +472,32 @@ export class RunView implements View {
     const shown = new Set([this.base?.path, this.mask?.path].filter(Boolean));
     const used = new Set<Output>();
     const only = s.runs.length > 1 ? this.selected : undefined;
-    const items = s.steps.filter((step) => !only || step.run === only).map((step) => {
-      const outputs = s.outputs.filter((o) => o.step === step.step && o.run === step.run);
+    // Outputs by step, once (not a scan of every output per step).
+    const byStep = new Map<string, Output[]>();
+    for (const o of s.outputs) {
+      const key = `${o.run}|${o.step}`;
+      byStep.set(key, [...(byStep.get(key) ?? []), o]);
+    }
+    const kept = new Map<string, { sig: string; item: HTMLElement }>();
+    // A step's row is made again only when what it shows changed (its state, time, outputs, the
+    // output shown, an echo picked); otherwise the row already on the page is kept.
+    const item = (key: string, step: Step | undefined, outputs: Output[]) => {
+      const sig = JSON.stringify([step?.label, step?.seconds, step?.failed, step?.cached, outputs.map((o) => o.path),
+        outputs.filter((o) => shown.has(o.path)).map((o) => o.path), outputs.map((o) => this.echoes.get(`${o.step}:${o.label}`)),
+        this.selectedOutput && outputs.includes(this.selectedOutput)]);
+      const old = this.rows.get(key);
+      const made = old?.sig === sig ? old : { sig, item: this.stepItem(step, outputs, shown) };
+      kept.set(key, made);
+      return made.item;
+    };
+    const items = s.steps.filter((step) => !only || step.run === only).map((step, i) => {
+      const outputs = byStep.get(`${step.run}|${step.step}`) ?? [];
       outputs.forEach((o) => used.add(o));
-      return this.stepItem(step, outputs, shown);
+      return item(`${step.run}|${step.step}|${i}`, step, outputs);
     });
     const rest = s.outputs.filter((o) => !used.has(o) && (!only || o.run === only));
-    if (rest.length) items.push(this.stepItem(undefined, rest, shown));
+    if (rest.length) items.push(item(`rest|${only ?? ""}`, undefined, rest));
+    this.rows = kept;
     if (only && !items.length) {
       const status = runStatus(s, only);
       const waiting = el("li", "run-step queued");

@@ -874,6 +874,9 @@ function quiet(args: string[]): Promise<QuietResult> {
 }
 
 /** A long-running `qsmxt` out of sight, talked to line by line (the Mask preview's server). */
+/** The Mask preview's memory at most, in 64 KiB pages (2 GB). */
+const MASK_PREVIEW_PAGES = 32768;
+
 const spawnQuiet: Spawn = (args, line) => {
   if (!module) throw new Error("QSMxT is still loading");
   const pending = ["", ""];
@@ -882,6 +885,9 @@ const spawnQuiet: Spawn = (args, line) => {
     module,
     args: ["qsmxt", ...args],
     env: { ...environment(), TERM: "dumb", COLORTERM: "", NO_COLOR: "1", PWD: "/data" },
+    // The Mask preview runs beside the TUI and the jobs: 2 GB at most (masking needs far less
+    // than a run), leaving the browser room for them.
+    maxPages: MASK_PREVIEW_PAGES,
     cwd: "/data",
     vfs,
     host: { ...host, openFile: () => {}, event: () => {} },

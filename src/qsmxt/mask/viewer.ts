@@ -7,7 +7,7 @@
  */
 import { NVImage, Niivue } from "@niivue/niivue";
 import { gunzipSync } from "fflate";
-import { blobUrl, NIIVUE_OPTIONS, releaseNiivue } from "../../app/viewers.ts";
+import { blobUrl, NiivueView } from "../../app/niivueview.ts";
 
 /** A NIfTI-1 file's grid and voxel bytes (uint8 masks only). */
 export interface MaskVolume {
@@ -44,10 +44,9 @@ export type CompareView = "current" | "pinned" | "both" | "flicker";
 const LUT = { R: [0, 255, 79, 245], G: [0, 77, 209, 196], B: [0, 77, 232, 107], A: [0, 255, 255, 255], I: [0, 1, 2, 3] };
 
 export class MaskViewer {
-  readonly element = document.createElement("div");
-  readonly nv: Niivue;
-  private readonly canvas = document.createElement("canvas");
-  private attached: Promise<void> | undefined;
+  private readonly view = new NiivueView("view-niivue mask-viewer", { isColorbar: false }, (nv) => nv.setInterpolation(true));
+  readonly element = this.view.element;
+  readonly nv: Niivue = this.view.nv;
   private current: MaskVolume | undefined;
   private pinned: Uint8Array | undefined;
   private overlay: NVImage | undefined;
@@ -62,9 +61,6 @@ export class MaskViewer {
   onSlice: ((z: number) => void) | undefined;
 
   constructor() {
-    this.element.className = "view-niivue mask-viewer";
-    this.element.append(this.canvas);
-    this.nv = new Niivue({ ...NIIVUE_OPTIONS, isColorbar: false });
     this.nv.onLocationChange = (location: unknown) => {
       const vox = (location as { vox?: number[] }).vox;
       if (vox && this.onSlice) this.onSlice(vox[2]);
@@ -72,14 +68,7 @@ export class MaskViewer {
   }
 
   shown(): void {
-    if (this.attached) {
-      this.nv.resizeListener();
-      return;
-    }
-    this.attached = this.nv.attachToCanvas(this.canvas).then(() => {
-      this.nv.setSliceType(this.nv.sliceTypeMultiplanar);
-      this.nv.setInterpolation(true);
-    });
+    this.view.shown();
   }
 
   get hasPinned(): boolean {
@@ -91,9 +80,7 @@ export class MaskViewer {
     const current = readMask(mask);
     this.current = current;
     if (this.pinned && this.pinned.length !== current.data.length) this.pinned = undefined;
-    this.loading = this.loading.then(async () => {
-      this.shown();
-      await this.attached;
+    this.loading = this.view.whenReady(async () => {
       const urls = [blobUrl(image), blobUrl(current.file)];
       try {
         await this.nv.loadVolumes([
@@ -106,7 +93,7 @@ export class MaskViewer {
       this.overlay = this.nv.volumes[1];
       this.overlay.setColormapLabel(LUT);
       this.paint();
-    }).catch((error) => console.warn("NiiVue could not show the mask", error));
+    });
     return this.loading;
   }
 
@@ -230,7 +217,7 @@ export class MaskViewer {
 
   dispose(): void {
     clearInterval(this.flickerTimer);
-    releaseNiivue(this.nv, this.canvas);
+    this.view.dispose();
   }
 }
 
