@@ -5,14 +5,11 @@
  */
 import { FitAddon } from "@xterm/addon-fit";
 import { Terminal, type ILink } from "@xterm/xterm";
-import "@xterm/xterm/css/xterm.css";
 import { Gunzip, zipSync, type Zippable } from "fflate";
 import { Explorer } from "../app/explorer.ts";
 import { formatSize, type Entry } from "../app/files.ts";
 import { ask, toast, toastChoice } from "../app/ui.ts";
 import { editable, editor, viewFor, type View } from "../app/viewers.ts";
-import "../app/style.css";
-import "./style.css";
 import type { Dcm2niixRequest, Dcm2niixResult } from "./dcm2niix-worker.ts";
 import { BidsWizard } from "./bidswizard.ts";
 import { Dock, type PanelHandle, type PanelSpec } from "./dock.ts";
@@ -1347,5 +1344,7 @@ async function start(): Promise<void> {
 // For automated tests: the file system and the shell.
 Object.assign(window as unknown as Record<string, unknown>, { qsmxt: { vfs, shell, terminal, openFile, dock, openPanel, designMask, maskPreview: () => maskPreview, VfsError, recogniser, guide, command, quiet, run: () => runView, jobs, tui, tuiState: () => tuiState, sendTui, showWelcome, explorer, buildBids: openBidsBuilder, bidsWizard: () => bidsWizard } });
 
+// Set up: the app shows (qsmxt.html hides it until now, so no unstyled frame is painted).
+document.body.classList.add("ready");
 if (welcomeOnStart()) showWelcome();
 void start();
