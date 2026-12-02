@@ -11,6 +11,7 @@ export interface WelcomeHost {
   uploadFolder(): void;
   openTui(): void;
   openShell(): void;
+  designMask(): void;
   /** What QSMxT recognised in /data, newest first. */
   found(): Found[];
   /** The banner's next step, as text (empty when it has none). */
@@ -80,6 +81,7 @@ export class Welcome {
       upload,
       action("Open the TUI", "Choose every setting, then run", () => h.openTui(), "tui"),
       action("Open the command line", "Type qsmxt commands", () => h.openShell(), "shell"),
+      action("Design a mask", "See and tune the brain mask before QSM", () => h.designMask(), "mask"),
     );
 
     const steps = el("ol", "welcome-steps");
@@ -87,7 +89,7 @@ export class Welcome {
       ["Get data in", "the example, an upload, or files dragged onto the file list"],
       ["QSMxT recognises it", "DICOM, BIDS, or loose NIfTI, with a badge in the file list"],
       ["Convert if needed", "DICOM converts to BIDS in one click; loose NIfTI goes through Build BIDS, a guided builder"],
-      ["Run QSM", "a preset from the banner, or your own settings in the TUI"],
+      ["Run QSM", "a preset from the banner, your own settings in the TUI, or a mask from the mask designer"],
       ["See the results", "the χ map and the rest open in a NiiVue viewer"],
       ["Download", "the results as a zip, with the methods text"],
     ]) {
