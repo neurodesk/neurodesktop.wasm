@@ -6,7 +6,8 @@
  */
 import type { Badge, MenuItem } from "../app/explorer.ts";
 import type { Entry } from "../app/files.ts";
-import { bidsSummary, dicomSummary, looseNifti, niftiCounts, niftiOf, niftiRole, niftiTarget, subjectFolders, type Found, type Recogniser } from "./recognise.ts";
+import { bidsSummary, dicomSummary, looseNifti, niftiCounts, niftiOf, niftiTarget, subjectFolders, type Found, type Recogniser } from "./recognise.ts";
+import { niftiRole } from "./outputs.ts";
 import { chiMap, runStatus, seconds, type RunState } from "./runview.ts";
 import type { TuiState } from "./tuilink.ts";
 import type { DirNode, Vfs } from "./vfs.ts";

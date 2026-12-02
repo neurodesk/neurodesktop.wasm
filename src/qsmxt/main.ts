@@ -20,6 +20,7 @@ import { MaskPreview } from "./mask/preview.ts";
 import type { Spawn } from "./mask/server.ts";
 import { DataStore, storageUse } from "./persist.ts";
 import { Recogniser, type QuietResult } from "./recognise.ts";
+import { overlayKind } from "./outputs.ts";
 import { resultsFromDisk } from "./results.ts";
 import { RunView, type RunEvent, type RunState, type RunViewHost } from "./runview.ts";
 import { Shell } from "./shell.ts";
@@ -1255,7 +1256,6 @@ function choose(message: string, options: string[]): Promise<string | undefined>
   });
 }
 
-const niftiRoleOf = (path: string) => /mask/i.test(path) ? "mask" : /Chimap|chi/i.test(path) ? "chi" : undefined;
 
 async function overlay(path: string): Promise<void> {
   const here = path.split("/").slice(0, -1).join("/");
@@ -1265,8 +1265,8 @@ async function overlay(path: string): Promise<void> {
   const base = await choose(`Overlay ${path.split("/").pop()} on:`, others);
   if (!base) return;
   const view = layeredView([
-    { name: base.split("/").pop()!, bytes: vfs.readFile(base), ...layerStyle(niftiRoleOf(base), false) },
-    { name: path.split("/").pop()!, bytes: vfs.readFile(path), ...layerStyle(niftiRoleOf(path) ?? "overlay", true) },
+    { name: base.split("/").pop()!, bytes: vfs.readFile(base), ...layerStyle(overlayKind(base), false) },
+    { name: path.split("/").pop()!, bytes: vfs.readFile(path), ...layerStyle(overlayKind(path) ?? "overlay", true) },
   ]);
   openView(`overlay:${path}:${base}`, `${path.split("/").pop()} on ${base.split("/").pop()}`, view, `${path} over ${base}`);
 }

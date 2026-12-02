@@ -6,6 +6,7 @@
  * BIDS file names, as `qsmxt run` names them in its events.
  */
 import type { Output, RunState } from "./runview.ts";
+import { describe } from "./outputs.ts";
 import type { Vfs } from "./vfs.ts";
 
 interface PipelineState {
@@ -18,30 +19,6 @@ interface RunRecord {
   steps?: { id: string; label: string; state: string }[];
 }
 
-/** What an output file is, from its name: its kind, name and units (`qsmxt run`'s wording). */
-export function describe(path: string, step: string): { kind: string; label: string; units: string | null } {
-  const name = path.split("/").pop()!.replace(/\.nii(\.gz)?$/i, "");
-  const is = (re: RegExp) => re.test(name);
-  if (is(/_desc-unreferenced_Chimap$/)) return { kind: "chi", label: "Unreferenced susceptibility", units: "ppm" };
-  if (is(/_Chimap$/)) return { kind: "chi", label: "Susceptibility", units: "ppm" };
-  if (is(/_desc-qsm_mask$/)) return { kind: "mask", label: "Susceptibility support", units: null };
-  if (is(/_desc-field_mask$/)) return { kind: "mask", label: "Field mask", units: null };
-  if (is(/_bgmask$/)) return { kind: "mask", label: "Local field mask", units: null };
-  if (is(/_mask$/)) return { kind: "mask", label: step === "mask" ? "Brain mask" : "Mask", units: null };
-  if (is(/_desc-totalppm_fieldmap$/)) return { kind: "field", label: "Total field", units: "ppm" };
-  if (is(/_fieldmap$/)) return { kind: "field", label: "Total field", units: "Hz" };
-  if (is(/_localfield$/)) return { kind: "field", label: "Local field", units: "ppm" };
-  if (is(/_desc-total_magnitude$/)) return { kind: "magnitude", label: "Field map magnitude", units: null };
-  if (is(/_T2starw$/)) return { kind: "magnitude", label: "Combined magnitude", units: null };
-  if (is(/_part-phase/)) return { kind: "phase", label: "Phase", units: "rad" };
-  if (is(/_part-mag/)) return { kind: "magnitude", label: step === "inhomog" ? "Inhomogeneity-corrected magnitude" : "Magnitude", units: null };
-  if (is(/_R2starmap$/)) return { kind: "relaxometry", label: "R2* map", units: "Hz" };
-  if (is(/_T2starmap$/)) return { kind: "relaxometry", label: "T2* map", units: "s" };
-  if (is(/_swi$/i)) return { kind: "swi", label: "SWI", units: null };
-  if (is(/_dseg$/)) return { kind: "segmentation", label: "Segmentation", units: null };
-  const suffix = name.split("_").pop() ?? name;
-  return { kind: "other", label: suffix.replace(/^desc-/, ""), units: null };
-}
 
 function json<T>(vfs: Vfs, path: string): T | undefined {
   try {

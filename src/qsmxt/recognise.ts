@@ -241,34 +241,6 @@ export function bidsSummary(report: ValidateReport | undefined): string | undefi
   return `${n} subject${n === 1 ? "" : "s"}${sessions}${runs} · ${echoes}-echo GRE at ${field} T`;
 }
 
-/** A NIfTI file's role, from its name and its sidecar: "phase", "mask", "χ map"… */
-export function niftiRole(vfs: Vfs, path: string): string | undefined {
-  const name = path.split("/").pop()!.replace(/\.nii(\.gz)?$/i, "");
-  let role: string | undefined;
-  if (/Chimap|_chi\b|^chi|qsm$/i.test(name)) role = "χ map";
-  else if (/mask/i.test(name)) role = "mask";
-  else if (/R2starmap/i.test(name)) role = "R2* map";
-  else if (/T2starmap/i.test(name)) role = "T2* map";
-  else if (/R2primemap/i.test(name)) role = "R2′ map";
-  else if (/R2map/i.test(name)) role = "R2 map";
-  else if (/swi/i.test(name)) role = "SWI";
-  else if (/dseg|aseg|seg$/i.test(name)) role = "segmentation";
-  else if (/fieldmap|field|ppm|B0|tissue|localfield/i.test(name)) role = "field";
-  else if (/part-phase|_ph(ase)?\b|phase/i.test(name)) role = "phase";
-  else if (/part-mag|_mag\b|magnitude/i.test(name)) role = "magnitude";
-  const sidecar = vfs.lookup(path.replace(/\.nii(\.gz)?$/i, ".json"));
-  let echo = "";
-  if (sidecar?.kind === "file" && sidecar.size < 1 << 20) {
-    try {
-      const json = JSON.parse(new TextDecoder().decode(sidecar.data.subarray(0, sidecar.size))) as Record<string, unknown>;
-      const type = Array.isArray(json.ImageType) ? json.ImageType.map(String) : [];
-      if (!role && type.some((t) => t === "P" || t === "PHASE")) role = "phase";
-      if (!role && type.some((t) => t === "M" || t === "MAGNITUDE")) role = "magnitude";
-      if (typeof json.EchoTime === "number" && (role === "phase" || role === "magnitude")) echo = ` · TE ${+(json.EchoTime * 1000).toFixed(1)} ms`;
-    } catch {}
-  }
-  return role ? role + echo : undefined;
-}
 
 /** Where a folder of loose NIfTI images becomes a dataset: beside it, `<folder>-bids`. */
 export function niftiTarget(vfs: Vfs, dir: string): string {
