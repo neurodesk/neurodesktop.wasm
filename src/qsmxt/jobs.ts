@@ -11,7 +11,7 @@
  */
 import { FitAddon } from "@xterm/addon-fit";
 import { Terminal } from "@xterm/xterm";
-import { terminalOptions, whenFontReady } from "./termstyle.ts";
+import { fitWhole, terminalOptions, whenFontReady } from "./termstyle.ts";
 import { toast, toastChoice } from "../app/ui.ts";
 import type { View } from "../app/viewers.ts";
 import type { Dock, PanelSpec } from "./dock.ts";
@@ -193,7 +193,7 @@ abstract class TermView implements View {
 
   shown(): void {
     if (this.screen.offsetWidth < 40 || this.screen.offsetHeight < 20) return;
-    this.fit.fit();
+    fitWhole(this.term, this.fit);
   }
 
   focus(): void {

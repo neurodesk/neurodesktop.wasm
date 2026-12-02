@@ -24,7 +24,7 @@ import type { Spawn } from "./mask/server.ts";
 import { Recogniser, type QuietResult } from "./recognise.ts";
 import { RunView, type RunEvent } from "./runview.ts";
 import { Shell } from "./shell.ts";
-import { tokens, terminalOptions, useWebgl, whenFontReady } from "./termstyle.ts";
+import { fitWhole, tokens, terminalOptions, useWebgl, whenFontReady } from "./termstyle.ts";
 import { chooseIn, type TuiMask, type TuiMessage, type TuiState } from "./tuilink.ts";
 import { resolvePath, splitPath, Vfs, VfsError } from "./vfs.ts";
 import { layeredView, layerStyle } from "./volumes.ts";
@@ -498,7 +498,7 @@ const terminalElement = $("#terminal");
 function refit(): void {
   // A hidden panel measures 0 × 0: fitting it would shrink the TUI to 2 columns.
   if (terminalElement.offsetWidth < 40 || terminalElement.offsetHeight < 20) return;
-  fit.fit();
+  fitWhole(terminal, fit);
 }
 dock.define({
   id: "terminal", title: "Terminal", tooltip: "Terminal: the qsmxt CLI and TUI", persistent: true,
@@ -515,7 +515,7 @@ dock.define({
 });
 dock.restore(() => dock.reopen("terminal"));
 terminal.open(terminalElement);
-const webgl = useWebgl(terminal);
+const webgl = useWebgl(terminal, refit);
 terminalElement.dataset.renderer = webgl ? "webgl" : "dom";
 whenFontReady(terminal, refit);
 refit();

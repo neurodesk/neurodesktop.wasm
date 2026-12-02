@@ -111,7 +111,10 @@ body.qsmxt #dock { grid-row: 2; min-height: 0; min-width: 0; }
 body.qsmxt #terminal-box { height: 100%; border-top: 0; }
 body.qsmxt #terminal-box .section-head { padding: 3px 10px; font-size: 12px; }
 body.qsmxt #terminal-box { background: var(--bg); }
-body.qsmxt #terminal { min-height: 0; padding: 8px 6px 4px 12px; overflow: hidden; background: var(--bg); }
+/* The inner padding is xterm's own element's, which the fit subtracts (termstyle.ts): on the
+   container it would be counted as room for rows (box-sizing: border-box), cutting off the last. */
+body.qsmxt #terminal { min-height: 0; padding: 0; overflow: hidden; background: var(--bg); }
+body.qsmxt #terminal > .xterm, .job-screen > .xterm { height: 100%; padding: 8px 6px 4px 12px; }
 /* The pointer the TUI asks for over what is under the mouse (tui_cursor). */
 body.qsmxt #terminal[data-cursor="pointer"] .xterm-screen, body.qsmxt #terminal[data-cursor="pointer"] .xterm-screen canvas { cursor: pointer; }
 body.qsmxt #terminal[data-cursor="text"] .xterm-screen, body.qsmxt #terminal[data-cursor="text"] .xterm-screen canvas { cursor: text; }
@@ -313,4 +316,4 @@ dialog.choose .choose-list button { text-align: left; font: 12px var(--mono); }
 .job-status.failed { color: var(--bad); }
 .job-status.stopped { color: var(--muted); }
 .job-command { flex: 1 1 200px; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); font: 11.5px var(--mono); }
-.job-screen { min-height: 0; padding: 8px 6px 4px 12px; overflow: hidden; }
+.job-screen { min-height: 0; padding: 0; overflow: hidden; }

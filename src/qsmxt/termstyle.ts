@@ -5,6 +5,7 @@
  * pixel-perfect. Without WebGL (or when its context is lost) xterm.js keeps its DOM renderer.
  */
 import type { ITerminalOptions, ITheme, Terminal } from "@xterm/xterm";
+import type { FitAddon } from "@xterm/addon-fit";
 import { WebglAddon } from "@xterm/addon-webgl";
 
 /** The page's colour tokens (../app/style.css's custom properties, and the QSMxT purple). */
@@ -62,11 +63,16 @@ export function terminalOptions(): ITerminalOptions {
  * Draws `term` (opened already) with WebGL, falling back to the DOM renderer when WebGL is not
  * there or its context is lost. Returns whether WebGL is in use.
  */
-export function useWebgl(term: Terminal): boolean {
+export function useWebgl(term: Terminal, refit: () => void = () => {}): boolean {
   try {
     const webgl = new WebglAddon();
-    webgl.onContextLoss(() => webgl.dispose());
+    // Back to the DOM renderer, whose cells may measure differently: fit again.
+    webgl.onContextLoss(() => {
+      webgl.dispose();
+      refit();
+    });
     term.loadAddon(webgl);
+    refit();
     return true;
   } catch (error) {
     console.info("WebGL terminal renderer not available; using the DOM renderer", error);
@@ -80,4 +86,22 @@ export function whenFontReady(term: Terminal, refit: () => void): void {
     term.options.fontFamily = FONT;
     refit();
   }, () => {});
+  void document.fonts.ready.then(() => refit());
+}
+
+/**
+ * Fits `term` to whole rows of its container: the fit addon's size, then one row fewer while the
+ * rows would run past the room inside xterm's padding (so the last row is never cut off).
+ * The new size reaches QSMxT as every resize does (the TUI's CSI 8, the CLI's terminal_size).
+ */
+export function fitWhole(term: Terminal, fit: FitAddon): void {
+  fit.fit();
+  const element = term.element;
+  const container = element?.parentElement;
+  const cell = (term as unknown as { _core?: { _renderService?: { dimensions?: { css: { cell: { height: number } } } } } })._core?._renderService?.dimensions?.css.cell.height;
+  if (!element || !container || !cell) return;
+  const style = getComputedStyle(element);
+  const room = container.clientHeight - parseFloat(style.paddingTop) - parseFloat(style.paddingBottom);
+  const rows = Math.max(1, Math.floor(room / cell));
+  if (rows < term.rows) term.resize(term.cols, rows);
 }
