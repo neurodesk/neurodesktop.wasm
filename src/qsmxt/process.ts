@@ -103,6 +103,11 @@ export class WasiProcess {
     return !this.done;
   }
 
+  /** How much memory it has taken (a WebAssembly memory only grows, so its peak). */
+  get memoryBytes(): number {
+    return this.memory.buffer.byteLength;
+  }
+
   /** Bytes typed into the terminal. */
   writeStdin(data: Uint8Array): void {
     const written = Atomics.load(this.stdinHead, 0);

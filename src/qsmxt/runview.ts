@@ -66,6 +66,9 @@ export interface RunState {
   saved?: boolean;
   /** Each run's end (`run_done`), by run. */
   done?: Record<string, { ok: boolean; error?: string }>;
+  /** Each run's estimated peak memory (`run_started`), and what it took, by run. */
+  memory?: Record<string, number>;
+  peaks?: Record<string, number>;
 }
 
 /** Outputs a viewer shows as the run goes. */
@@ -216,6 +219,7 @@ export class RunView implements View {
     this.state = "event" in start ? {
       bidsDir: String(start.bids_dir ?? ""), outputDir: String(start.output_dir ?? ""),
       runs: (start.runs as string[]) ?? [], steps: [], outputs: [], warnings: [],
+      memory: (start.memory_bytes as Record<string, number> | undefined) ?? undefined,
     } : start;
     this.selected = this.state.runs[0];
     this.element.tabIndex = -1;
@@ -390,6 +394,10 @@ export class RunView implements View {
       case "error":
         s.warnings.push(String(event.message));
         break;
+      case "run_memory":
+        (s.peaks ??= {})[String(event.run)] = Number(event.peak_bytes);
+        if (s.finished) this.renderSummary();
+        break;
       case "run_done":
         (s.done ??= {})[String(event.run)] = { ok: Boolean(event.ok), error: event.error ? String(event.error) : undefined };
         for (const step of s.steps) if (step.run === event.run && step.seconds === undefined) Object.assign(step, { failed: !event.ok, seconds: 0 });
@@ -457,6 +465,13 @@ export class RunView implements View {
     if (this.maskLayer === undefined || !nv || !nv.volumes[this.maskLayer]) return;
     nv.setOpacity(this.maskLayer, this.maskControl.opacity);
     nv.updateGLVolume();
+  }
+
+  /** What a process that ran every run of this view took (a run not split into processes). */
+  recordPeak(bytes: number): void {
+    const s = this.state;
+    for (const run of s.runs) (s.peaks ??= {})[run] = Math.max(s.peaks[run] ?? 0, bytes);
+    if (s.finished) this.renderSummary();
   }
 
   /** Stops following: the user picked an output. */
@@ -635,6 +650,11 @@ export class RunView implements View {
       : s.runs.length > 1 ? `${done} of ${s.runs.length} runs done${failed ? ` · ${failed} failed` : ""} · ${seconds(f.seconds)}`
         : f.ok ? `Done in ${seconds(f.seconds)}` : "QSM failed";
     head.append(el("strong", "", verdict));
+    // The run shown's memory: estimated, and what it took (quietly).
+    const run = this.selected ?? s.runs[0];
+    const est = run ? s.memory?.[run] : undefined;
+    const peak = run ? s.peaks?.[run] : undefined;
+    if (est || peak) head.append(el("span", "run-memory", [est ? `est. ${(est / 1e9).toFixed(1)} GB` : "", peak ? `took ${(peak / 1e9).toFixed(1)} GB` : ""].filter(Boolean).join(" · ")));
     const actions = el("span", "run-summary-actions");
     const chi = chiMap(s, s.runs.length > 1 ? this.selected : undefined);
     const add = (label: string, run: () => void) => {

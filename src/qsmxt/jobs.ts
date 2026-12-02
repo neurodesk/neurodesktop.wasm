@@ -40,6 +40,23 @@ export interface JobsHost {
 
 const RESET = "\x1b[0m";
 
+/** What a process that ran out of memory prints. */
+const OUT_OF_MEMORY = /memory allocation of \d+ bytes failed|out of memory|Cannot allocate memory/i;
+
+/**
+ * A job of several qsmxt processes one after another in one tab (a run split into a process per
+ * run, then their aggregation): `next` gives the first command's words, then each next one from
+ * how the one before ended, until none; one follower sees every process's events.
+ */
+export interface JobScript {
+  next(previous?: { args: string[]; code: number; memory: number }): string[] | undefined;
+  follower: { event(json: string): void; readonly emitted: boolean };
+  /** After the last process (or a stop), with the last one's exit code. */
+  done?(code: number | undefined): void;
+  /** A process ran out of memory: its run's failure says so (the script goes on). */
+  outOfMemory?(args: string[]): void;
+}
+
 function newTerminal(): [Terminal, FitAddon] {
   const term = new Terminal(terminalOptions());
   const fit = new FitAddon();
@@ -146,11 +163,11 @@ export class Jobs {
   }
 
   /** Runs `line` (a qsmxt command line) in a job tab; its exit code, or undefined when it did not run. */
-  run(line: string): Promise<number | undefined> {
+  run(line: string, script?: JobScript, title?: string): Promise<number | undefined> {
     const args = words(line);
     if (args[0] === "qsmxt") args.shift();
     const id = `job:${++this.count}`;
-    const tab = new JobTab(this, id, jobTitle(args), line, args);
+    const tab = new JobTab(this, id, title ?? jobTitle(args), line, args, script);
     this.host.dock.open({
       id, title: tab.title, tooltip: line, view: tab, preview: true, withTerminal: true,
       replaceable: () => tab.replaceable, position: this.position(),
@@ -228,7 +245,7 @@ class JobTab extends TermView {
   private readonly rerunButton: HTMLButtonElement;
   private tail = "";
 
-  constructor(jobs: Jobs, id: string, title: string, private readonly line: string, private readonly args: string[]) {
+  constructor(jobs: Jobs, id: string, title: string, private readonly line: string, private readonly args: string[], private readonly script?: JobScript) {
     super(jobs, id, () => "/data");
     this.title = title;
     const bar = document.createElement("div");
@@ -286,27 +303,42 @@ class JobTab extends TermView {
       release();
       return undefined;
     }
-    const follower = this.jobs.host.follower();
+    const follower = this.script?.follower ?? this.jobs.host.follower();
     const started = performance.now();
-    let process: WasiProcess;
-    try {
-      process = this.jobs.host.start(this.args, "/data", (_fd, data) => this.output(data), () => [this.term.cols, this.term.rows], (json) => follower.event(json));
-    } catch (error) {
-      release();
-      const memory = error instanceof RangeError || /memory/i.test(String(error));
-      const why = memory
-        ? "the browser could not reserve memory for another QSMxT (each can use up to 4 GB, the Mask preview up to 2 GB). Close other terminals, jobs or the Mask preview, then Re-run."
-        : String(error instanceof Error ? error.message : error);
-      this.term.write(`\r\n\x1b[31m✗ Could not start: ${why}${RESET}\r\n`);
-      this.show("failed", `✗ could not start`);
-      return undefined;
+    // One process, or (a script) one after another, each told how the last one ended.
+    let args: string[] | undefined = this.script ? this.script.next() : this.args;
+    let code: number | undefined;
+    let step = 0;
+    while (args) {
+      if (this.script) this.term.write(`\r\n\x1b[2m$ qsmxt ${args.join(" ")}${RESET}\r\n`);
+      let process: WasiProcess;
+      try {
+        process = this.jobs.host.start(args, "/data", (_fd, data) => this.output(data), () => [this.term.cols, this.term.rows], (json) => follower.event(json));
+      } catch (error) {
+        release();
+        const memory = error instanceof RangeError || /memory/i.test(String(error));
+        const why = memory
+          ? "the browser could not reserve memory for another QSMxT (each can use up to 4 GB, the Mask preview up to 2 GB). Close other terminals, jobs or the Mask preview, then Re-run."
+          : String(error instanceof Error ? error.message : error);
+        this.term.write(`\r\n\x1b[31m✗ Could not start: ${why}${RESET}\r\n`);
+        this.show("failed", `✗ could not start`);
+        this.script?.done?.(undefined);
+        return undefined;
+      }
+      this.process = process;
+      step++;
+      this.show("running", this.script ? `Running… (${step})` : "Running…");
+      this.tail = "";
+      code = await process.exited;
+      this.process = undefined;
+      this.jobs.host.exited(process, follower.emitted);
+      if (code !== 0 && OUT_OF_MEMORY.test(this.tail)) this.script?.outOfMemory?.(args);
+      if (this.disposed || (this.state as JobState) === "stopped" || !this.script) break;
+      args = this.script.next({ args, code, memory: process.memoryBytes });
     }
-    this.process = process;
-    this.show("running", "Running…");
-    const code = await process.exited;
     release();
-    this.process = undefined;
-    this.jobs.host.exited(process, follower.emitted);
+    this.script?.done?.(code);
+    if (code === undefined) return undefined;
     if (this.disposed) return code;
     const seconds = Math.round((performance.now() - started) / 100) / 10;
     if ((this.state as JobState) === "stopped") {
@@ -317,7 +349,7 @@ class JobTab extends TermView {
       this.term.write(`\r\n\x1b[32m✓ Finished in ${seconds} s${RESET}\r\n`);
       this.show("ok", `✓ finished in ${seconds} s`);
     } else {
-      const memory = /memory allocation of \d+ bytes failed|out of memory|Cannot allocate memory/i.test(this.tail);
+      const memory = OUT_OF_MEMORY.test(this.tail);
       const why = memory ? "ran out of memory (each QSMxT has at most 4 GB, and all of them share the computer's memory with the TUI and the Mask preview; close the Mask preview, or try fewer runs at once)" : `exit ${code}`;
       this.term.write(`\r\n\x1b[31m✗ Failed: ${why}${RESET}\r\n`);
       this.show("failed", `✗ failed: ${why}`);

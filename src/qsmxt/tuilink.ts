@@ -42,6 +42,8 @@ export interface TuiMessage {
   section?: string;
   run?: boolean;
   viewer?: boolean | { live?: boolean; busy?: boolean; preview?: boolean };
+  /** The page runs what the TUI starts: the TUI sends tui_run_started with its args, and leaves. */
+  page_runs?: boolean;
   /** The page's colour tokens (termstyle.ts), each #rrggbb: the TUI is drawn in them. */
   theme?: import("./termstyle.ts").Tokens;
   mask_stats?: TuiMaskStats;

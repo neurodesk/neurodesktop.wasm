@@ -22,8 +22,9 @@ import { DataStore, storageUse } from "./persist.ts";
 import { Recogniser, type QuietResult } from "./recognise.ts";
 import { overlayKind } from "./outputs.ts";
 import { resultsFromDisk } from "./results.ts";
+import { gb, lineOf, MEMORY_WARN_BYTES, planOf, splitScript, splittable } from "./split.ts";
 import { RunView, type RunEvent, type RunState, type RunViewHost } from "./runview.ts";
-import { Shell } from "./shell.ts";
+import { Shell, words } from "./shell.ts";
 import { fitWhole, tokens, terminalOptions, useWebgl, whenFontReady } from "./termstyle.ts";
 import { chooseIn, type TuiMask, type TuiMessage, type TuiState } from "./tuilink.ts";
 import { resolvePath, splitPath, Vfs, VfsError } from "./vfs.ts";
@@ -1013,6 +1014,13 @@ function runFollower(): { event(json: string): void; readonly emitted: boolean }
 /** After a process ends: the explorer, and the NIfTI files it wrote when no run tab shows them. */
 function afterExit(process: WasiProcess, emitted: boolean): void {
   void explorer.refresh();
+  // A run in one process: what it took, beside its estimate (kept for calibrating the estimate).
+  if (emitted && runView && !runView.state.saved && runView.state.finished) {
+    const split = runView.state.peaks && Object.keys(runView.state.peaks).length > 0;
+    if (!split) runView.recordPeak(process.memoryBytes);
+    const record = ((window as unknown as { qsmxtPeaks?: unknown[] }).qsmxtPeaks ??= []);
+    record.push({ runs: runView.state.runs, estimate: runView.state.memory, peak: process.memoryBytes });
+  }
   if (emitted) return;
   const outputs = newNifti(process.started);
   if (!outputs.length) return;
@@ -1051,7 +1059,8 @@ function showTuiState(state: TuiState | undefined): void {
     // And its colours, so the TUI is drawn in the page's (termstyle.ts). Only what this TUI says it
     // takes is sent, so an older or newer qsmxt.wasm and the page still get on.
     const can = new Set(state.capabilities ?? ["set", "input_mode", "load_config", "flags", "set_mask", "tab", "run"]);
-    const hello: TuiMessage = Object.fromEntries(Object.entries({ ...pending, theme: tokens(), viewer: pending?.viewer ?? true })
+    // The page runs what the TUI starts (a process per run, each with its own memory).
+    const hello: TuiMessage = Object.fromEntries(Object.entries({ ...pending, theme: tokens(), page_runs: true, viewer: pending?.viewer ?? true })
       .filter(([key]) => can.has(key)));
     if (Object.keys(hello).length) shell.sendToTui(hello);
   } else if (!state && tuiLinked) {
@@ -1078,7 +1087,15 @@ function followTui(json: string): void {
   if (event.event === "tui_state") showTuiState(event as TuiState);
   else if (event.event === "tui_mask") followTuiMask(event as TuiMask);
   else if (event.event === "tui_cursor") terminalElement.dataset.cursor = (event as { cursor?: string }).cursor ?? "default";
-  else if (event.event === "tui_run_started") showTuiState(undefined);
+  else if (event.event === "tui_run_started") {
+    showTuiState(undefined);
+    // Handed over: the page runs it, the TUI has left.
+    const started = event as { in_page?: boolean; args?: string[] };
+    if (started.in_page && started.args?.length) {
+      const args = started.args[0] === "qsmxt" ? started.args.slice(1) : started.args;
+      void command(lineOf(args));
+    }
+  }
 }
 
 /** Hands the running TUI `message` and shows it; false when the TUI is not running. */
@@ -1105,12 +1122,38 @@ async function command(line: string): Promise<number | undefined> {
     toast("QSMxT is still loading.", "info");
     return undefined;
   }
-  const activity = writing(line.split(/\s+/).slice(1));
+  const args = words(line);
+  if (args[0] === "qsmxt") args.shift();
+  const activity = writing(args);
   try {
+    if (splittable(args)) return await runQsmJob(args, line);
     return await jobs.run(line);
   } finally {
     activity?.done();
   }
+}
+
+/**
+ * `qsmxt run`: planned first (each run's memory estimate), warned about when a run may not fit,
+ * and over several runs, a process per run with one run view (split.ts).
+ */
+async function runQsmJob(args: string[], line: string): Promise<number | undefined> {
+  setStatus("Planning the run…", "busy");
+  const plan = await planOf(args, quiet, vfs);
+  setStatus("Ready", "ready");
+  if (!plan) return jobs.run(line);
+  const heavy = plan.runs.filter((r) => r.memory_bytes > MEMORY_WARN_BYTES);
+  if (heavy.length) {
+    const what = heavy.length === 1 ? `${heavy[0].key.replace(/_/g, " · ")} is estimated to need ${gb(heavy[0].memory_bytes)}`
+      : `${heavy.length} runs are estimated to need up to ${gb(Math.max(...heavy.map((r) => r.memory_bytes)))}`;
+    const go = await askChoice(`${what}; the browser gives each QSMxT process at most 4 GB, so it may run out of memory.`,
+      [{ label: "Run anyway", value: "run" as const }], "Cancel");
+    if (go !== "run") return undefined;
+  }
+  // One run, or settings the split cannot carry (accepted recommendations): one process.
+  if (plan.runs.length < 2 || plan.accepts) return jobs.run(line);
+  const script = splitScript({ vfs, follower: runFollower }, plan, line);
+  return jobs.run(line, script, `QSM run: ${plan.runs.length} runs`);
 }
 
 /**
@@ -1511,6 +1554,74 @@ async function start(): Promise<void> {
   if (params.get("start") === "shell") shell.showPrompt();
   else shell.execute("qsmxt tui");
 }
+
+// A long run keeps going: the screen stays awake while something runs, leaving the page asks
+// first, and the tab's title says how far it has got ("▶ 2/3 · 45% · QSMxT", "✓ Done", "✗ Failed").
+const BASE_TITLE = document.title;
+let wakeLock: { release(): Promise<void> } | undefined;
+let wantAwake = false;
+async function keepAwake(on: boolean): Promise<void> {
+  wantAwake = on;
+  const wake = (navigator as unknown as { wakeLock?: { request(type: "screen"): Promise<{ release(): Promise<void>; addEventListener(t: string, f: () => void): void }> } }).wakeLock;
+  if (on && !wakeLock && wake && document.visibilityState === "visible") {
+    try {
+      const lock = await wake.request("screen");
+      wakeLock = lock;
+      lock.addEventListener("release", () => { if (wakeLock === lock) wakeLock = undefined; });
+    } catch {
+      // Not allowed now (a hidden tab, a battery saver): asked again when the tab shows.
+    }
+  } else if (!on && wakeLock) {
+    const lock = wakeLock;
+    wakeLock = undefined;
+    await lock.release().catch(() => {});
+  }
+}
+// A hidden tab loses its wake lock: it is asked for again when the tab shows.
+document.addEventListener("visibilitychange", () => { if (wantAwake) void keepAwake(true); });
+
+/** Whether a command (or a run) is going now: the main terminal's (not the idle TUI's) or a job's. */
+function somethingRuns(): boolean {
+  return jobs.busy || (shell.busy && !shell.tuiRunning);
+}
+
+window.addEventListener("beforeunload", (event) => {
+  if (!somethingRuns()) return;
+  // The browser shows its own "leave the page?" (no text of ours): only while something runs.
+  event.preventDefault();
+  event.returnValue = "";
+});
+
+let lastTitleState = "";
+function showProgressInTitle(): void {
+  const running = somethingRuns();
+  void keepAwake(running);
+  const view = runView;
+  const s = view?.state;
+  let title = BASE_TITLE;
+  if (s && !s.saved && !s.finished && running) {
+    // Runs done, and the running run's steps against a run's usual number (the first one done's).
+    const finishedRuns = s.runs.filter((r) => s.done?.[r]).length;
+    const perRun = Math.max(9, ...s.runs.filter((r) => s.done?.[r]).map((r) => s.steps.filter((x) => x.run === r).length));
+    const current = s.runs.find((r) => !s.done?.[r]) ?? s.runs[s.runs.length - 1];
+    const stepsDone = s.steps.filter((x) => x.run === current && x.seconds !== undefined).length;
+    const fraction = (finishedRuns + Math.min(1, stepsDone / perRun)) / Math.max(1, s.runs.length);
+    title = `▶ ${s.runs.length > 1 ? `${Math.min(s.runs.length, finishedRuns + 1)}/${s.runs.length} · ` : ""}${Math.round(100 * fraction)}% · ${BASE_TITLE}`;
+  } else if (s?.finished && !s.saved && lastTitleState.startsWith("▶")) {
+    title = `${s.finished.ok ? "✓ Done" : "✗ Failed"} · ${BASE_TITLE}`;
+  } else if (running) title = `▶ ${BASE_TITLE}`;
+  else if (/^[✓✗]/.test(lastTitleState)) title = lastTitleState;
+  lastTitleState = title;
+  if (document.title !== title) document.title = title;
+}
+setInterval(showProgressInTitle, 1500);
+// The finished mark stays until the tab is come back to (focused again), then goes.
+window.addEventListener("focus", () => setTimeout(() => {
+  if (/^[✓✗]/.test(lastTitleState)) {
+    lastTitleState = BASE_TITLE;
+    document.title = BASE_TITLE;
+  }
+}, 4000));
 
 // For automated tests: the file system and the shell.
 Object.assign(window as unknown as Record<string, unknown>, { qsmxt: { results: () => lastResults?.deref(), store, vfs, shell, terminal, openFile, dock, openPanel, designMask, maskPreview: () => maskPreview, VfsError, recogniser, guide, command, quiet, run: () => runView, jobs, tui, tuiState: () => tuiState, sendTui, showWelcome, explorer, buildBids: openBidsBuilder, bidsWizard: () => bidsWizard } });
