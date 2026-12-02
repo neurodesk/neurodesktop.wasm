@@ -22,7 +22,7 @@
  * The TUI's footer says what the page changed; unknown keys are ignored with a note there.
  *
  * The mask viewer (mask/preview.ts) has three more, not echoed in the footer: `viewer` (first:
- * true says the page has a viewer, which shows the TUI's `p`/`l` keys on its Masking section;
+ * true says the page has a viewer, which puts a Preview mask button on the TUI's Masking section;
  * { live, busy }), and, last, `mask_stats` (what a preview found, shown next to the mask settings)
  * and `mask_error` (shown in the TUI's footer).
  *
@@ -69,7 +69,7 @@ export interface TuiMask {
   focus: boolean;
   /** Live preview: preview every change. */
   live: boolean;
-  /** Bumped by the TUI's `p`: preview now. */
+  /** Bumped by the TUI's Preview mask button: preview now. */
   request: number;
   bids_dir: string;
   config_file: string;

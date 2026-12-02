@@ -823,16 +823,14 @@ function openMaskPreview(awaiting = false): MaskPreview {
   return preview;
 }
 
-/** The TUI's mask settings (`tui_mask`): the panel follows them, and opens when the TUI asks for a preview. */
+/** The TUI's mask settings (`tui_mask`): the panel follows them, and opens when the TUI's Preview mask button asks. */
 function followTuiMask(event: TuiMask): void {
   const before = lastTuiMask;
   lastTuiMask = event;
   if (maskPreview && dock.has(MASK_PANEL)) return maskPreview.follow(event);
   const asked = before ? event.request !== before.request : event.request > 0;
-  // Live preview (on by default) opens the panel when the TUI's Masking section is entered.
-  const entered = event.live && event.focus && !(before?.live && before?.focus && before?.bids_dir);
-  // Not without a dataset: that is a normal state, and there is nothing to show yet.
-  if (event.bids_dir && (asked || entered)) openMaskPreview();
+  // Only the button opens it (and not without a dataset, which is a normal state).
+  if (event.bids_dir && asked) openMaskPreview();
 }
 
 // Messages for a TUI that is starting: sent with the page's hello once it says what it has chosen.
@@ -840,7 +838,7 @@ let pendingTui: TuiMessage | undefined;
 let tuiLinked = false;
 
 /**
- * The TUI on its Masking section with live preview on, and the Mask preview beside it: the
+ * The TUI on its Masking section, and the Mask preview beside it, previewing: the
  * panel's "Edit mask settings" and a run's "tune this mask…". `config` (a run's pipeline_config.toml) is loaded into the TUI first; `run` is the run
  * previewed.
  */
@@ -848,7 +846,7 @@ function designMask(dir?: string, options: { config?: string; run?: string } = {
   if (!module) return toast("QSMxT is still loading.", "info");
   const message: TuiMessage = {
     ...(dir ? { set: { bids_dir: dir } } : {}), ...(options.config ? { load_config: options.config } : {}),
-    section: "masking", viewer: { live: true, preview: true },
+    section: "masking", viewer: { preview: true },
   };
   if (!shell.tuiRunning && shell.busy) return toast("The mask is edited in the TUI: finish or stop the running command first.", "info");
   dock.reopen("terminal");

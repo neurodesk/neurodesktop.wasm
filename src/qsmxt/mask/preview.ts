@@ -3,7 +3,7 @@
  * The TUI is where the mask is edited; this panel follows it (tuilink.ts). Each `tui_mask` event
  * carries the TUI's whole configuration; the panel previews it with `qsmxt mask preview` (kept
  * running, so the expensive bases such as BET or a DL mask are kept between previews) when the
- * TUI asks (its `p`), on every change while live preview is on (its `l`), or after a change made
+ * TUI asks (its Preview mask button), on every change while its Live box is ticked, or after a change made
  * here. What the preview found goes back to the TUI (`mask_stats`), which shows it next to the
  * settings; a failure goes to the TUI's footer (`mask_error`).
  *
@@ -27,7 +27,7 @@ export interface MaskPreviewHost {
   spawn: Spawn;
   /** Hands the running TUI a message; false when no TUI is running. */
   sendTui(message: TuiMessage): boolean;
-  /** Opens (or focuses) the TUI on its Masking section, with live preview on. */
+  /** Opens (or focuses) the TUI on its Masking section. */
   editInTui(bidsDir: string | undefined): void;
   /** The BIDS datasets ready in /data, to offer while the TUI has none. */
   datasets(): string[];
@@ -137,7 +137,7 @@ export class MaskPreview implements View {
     this.histogram = new HistogramChart((value, done) => this.dragThreshold(value, done));
     this.coverage = new CoverageChart((z) => this.viewer.goToSlice(z));
     this.viewer.onSlice = (z) => this.coverage.mark(z);
-    this.editButton = action("Edit mask settings", "The mask is edited in the TUI: open it on its Masking section, with live preview on", () => host.editInTui(this.state?.bids_dir || this.serverDir || undefined), "primary");
+    this.editButton = action("Edit mask settings", "The mask is edited in the TUI: open it on its Masking section", () => host.editInTui(this.state?.bids_dir || this.serverDir || undefined), "primary");
     this.useRecipe = action("Use the recipe", "Stop using the mask edited by hand: the TUI's recipe makes the mask again", () => this.tell({ flags: ["--use-custom-masks="] }));
     this.useRecipe.hidden = true;
     this.layout();
@@ -207,11 +207,10 @@ export class MaskPreview implements View {
     if (!event.bids_dir) return this.showNoData();
     if (this.element.dataset.state === "empty") this.resetPlaceholder();
     const changed = event.key !== this.previewedKey;
-    // Live preview follows the TUI only while its Masking section is open, so passing through
-    // other sections previews nothing.
-    const due = asked || this.wantNext || (event.live && event.focus && changed);
+    // While the panel is open, live preview (its Live box) follows every change.
+    const due = asked || this.wantNext || (event.live && changed);
     if (!due) {
-      if (changed && this.last) this.setStatus("The TUI's mask settings changed: press p in the TUI (or turn live preview on) to update", "");
+      if (changed && this.last) this.setStatus("The TUI's mask settings changed: press Preview mask in the TUI (or tick Live) to update", "");
       return;
     }
     // A run of live changes waits for a pause; a request goes at once. Either way the panel says
@@ -284,7 +283,7 @@ export class MaskPreview implements View {
     this.live.addEventListener("change", () => {
       if (!this.tell({ viewer: { live: this.live.checked } })) this.live.checked = !this.live.checked;
     });
-    liveLabel.title = "Preview every change of the TUI's mask settings (the TUI's l key)";
+    liveLabel.title = "Preview every change of the TUI's mask settings while this panel is open";
     liveLabel.append(this.live, " Live");
     this.runSelect.title = "The run whose mask is previewed";
     this.runSelect.hidden = true;
