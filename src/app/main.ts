@@ -10,6 +10,7 @@ import { toolForm, toolForms, type ToolForm } from "./form.ts";
 import { bootContainerKernel } from "../container/boot.ts";
 import { guestPath, guestUrl, serveGuest } from "../container/guest.ts";
 import { PythonKernel } from "../container/kernel.ts";
+import { ModuleSystem } from "../container/modules.ts";
 import { countingFetch, type TrafficStats } from "../container/traffic.ts";
 import { notebookView } from "./notebook.ts";
 import { displayView, type DisplayView } from "./display.ts";
@@ -514,6 +515,9 @@ const shellTerminal = new ShellTerminal($("#terminal"), {
 shellTerminal.terminal.writeln("\x1b[2mThe terminal opens once the container runtime has started.\x1b[0m");
 
 let shellBuild: string | undefined;
+/** The per-container shell (the default) or the Modules shell, outside the containers, with `module load`. */
+let shellMode: "container" | "modules" = "container";
+let modules: ModuleSystem | undefined;
 
 function typeInTerminal(text: string): void {
   shellTerminal.type(text);
@@ -526,7 +530,40 @@ async function startShell(build: string): Promise<void> {
   $("#terminal-build").textContent = build;
   await shellTerminal.start(build, (cols, rows) => current.shell(build, cols, rows));
 }
-$("#restart").addEventListener("click", () => selectedBuild && void startShell(selectedBuild));
+
+function startModulesShell(): Promise<void> {
+  if (!runtime) return Promise.resolve();
+  modules ??= new ModuleSystem(runtime, { files: workspace, info: (tool) => apps[`${tool}_arm64`] });
+  const system = modules;
+  shellBuild = undefined;
+  $("#terminal-build").textContent = "modules";
+  return shellTerminal.start("the base system, outside the containers", (cols, rows) => system.shell(cols, rows));
+}
+
+function setShellMode(mode: "container" | "modules"): void {
+  for (const toggle of document.querySelectorAll<HTMLButtonElement>("#shell-mode button")) {
+    toggle.setAttribute("aria-pressed", String(toggle.dataset.mode === mode));
+  }
+  if (mode === shellMode && shellTerminal.running) return;
+  shellMode = mode;
+  if (mode === "modules") void startModulesShell();
+  else if (selectedBuild) void startShell(selectedBuild);
+}
+for (const toggle of document.querySelectorAll<HTMLButtonElement>("#shell-mode button")) {
+  toggle.addEventListener("click", () => setShellMode(toggle.dataset.mode === "modules" ? "modules" : "container"));
+}
+$("#restart").addEventListener("click", () => {
+  if (shellMode === "modules") void startModulesShell();
+  else if (selectedBuild) void startShell(selectedBuild);
+});
+
+// Types `module load tool/version` for the selected build in the Modules shell.
+$("#load-module").addEventListener("click", () => {
+  const build = catalogue.get(selectedTool ?? "")?.find((entry) => entry.id === selectedBuild);
+  if (!runtime || !build) return;
+  if (shellMode !== "modules" || !shellTerminal.running) setShellMode("modules");
+  typeInTerminal(`module load ${build.tool}/${build.version}\r`);
+});
 $("#show-display").addEventListener("click", () => void startDisplay());
 
 /** The display's size at boot: the tab area, as the Display tab will show it. */
@@ -629,7 +666,7 @@ async function selectBuild(build: string): Promise<void> {
   renderGuiApps(build);
   const commands = $("#commands");
   commands.replaceChildren();
-  if (shellBuild !== build) void startShell(build);
+  if (shellMode === "container" && shellBuild !== build) void startShell(build);
   const names = await runtime!.commands(build);
   if (selectedBuild !== build) return;
   $("#tool-commands").hidden = !names.length;

@@ -401,6 +401,13 @@ dialog.ask p { margin: 0 0 16px; }
 }
 .web-frame { background: #fff; }
 .ports { display: flex; gap: 4px; margin-left: auto; margin-right: 8px; }
+.segmented { display: inline-flex; align-items: center; gap: 0; font-size: 12px; }
+.segmented .muted { margin-right: 6px; }
+#terminal-box .segmented button { border-radius: 0; margin-left: -1px; }
+#terminal-box .segmented button:first-of-type { border-radius: 6px 0 0 6px; }
+#terminal-box .segmented button:last-of-type { border-radius: 0 6px 6px 0; }
+.segmented button[aria-pressed="true"] { background: #22324a; border-color: var(--accent); color: var(--accent); position: relative; }
+.tool-actions { display: flex; gap: 6px; }
 .ports .port { padding: 1px 8px; border-radius: 999px; font: 11px var(--mono); color: var(--ok); }
 .toast button { margin-left: 10px; padding: 2px 10px; background: var(--accent); border-color: var(--accent); color: #0b1220; font-weight: 600; }
 

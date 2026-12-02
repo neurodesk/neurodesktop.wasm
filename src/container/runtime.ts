@@ -1,5 +1,5 @@
 import type { SqlJsStatic } from "sql.js";
-import type { Fs, KernelHandle, MemoryFs, Pty, Subprocess } from "unkernel";
+import type { Fs, HostCommand, KernelHandle, MemoryFs, Pty, Subprocess } from "unkernel";
 import { Cvmfs } from "../cvmfs/filesystem.ts";
 import { masterKey, mirrors, mountPath, repository } from "../repository.ts";
 import { X_BINDS, X_ENV, X_SHARE_SETUP, XServer, type XServerOptions } from "./xserver.ts";
@@ -210,6 +210,19 @@ export class ContainerRuntime {
   /** Runs a shell script in the base system, outside every container. */
   system(script: string, args: string[] = [], signal?: AbortSignal): Promise<{ exitCode: number | null; stdout: string; stderr: string }> {
     return this.vm.exec("/bin/sh", ["-ec", script, "sh", ...args], { signal });
+  }
+
+  /**
+   * An interactive program in the base system, outside every container, on
+   * a terminal. `script` is run by /bin/sh with `args`.
+   */
+  systemShell(cols: number, rows: number, script: string, args: string[] = [], env: Record<string, string> = {}): Promise<Pty> {
+    return this.vm.spawn("/bin/sh", ["-c", script, "sh", ...args], { cols, rows, env: { ...this.env(), ...env } });
+  }
+
+  /** Adds a guest program, `name`, that runs `handler` on the page (an unkernel host command). */
+  addCommand(name: string, handler: HostCommand): Promise<void> {
+    return this.vm.addCommand(name, handler);
   }
 
   /** Runs one command in /data and reports which workspace files it changed. */
