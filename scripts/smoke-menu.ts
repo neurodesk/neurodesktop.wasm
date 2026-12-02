@@ -3,6 +3,7 @@ import initSqlJs from "sql.js";
 import { createKernel } from "unkernel/node";
 import { Cvmfs } from "../src/cvmfs/filesystem.ts";
 import { createApplicationCatalog } from "../src/applications.ts";
+import { waitForDesktop } from "../src/desktop-session.ts";
 import { masterKey, mirrors, mountPath, niftyReg, repository } from "../src/repository.ts";
 
 const signal = AbortSignal.timeout(240_000);
@@ -12,6 +13,7 @@ const vm = await createKernel({
 void vm.output.pipeTo(new WritableStream({ write() {} })).catch(() => {});
 
 try {
+  await waitForDesktop(vm, signal);
   const loading = new Set<string>();
   const fs = await Cvmfs.open({ repository, mirrors, masterKey, sqlite: await initSqlJs(), onContainerLoading: id => loading.add(id) });
   const versions = new Set<string>();
@@ -21,15 +23,6 @@ try {
   }
   assert(versions.size > 0);
   await vm.mount(mountPath, fs, { readOnly: true });
-  // Exercise installation after LXPanel has cached the stock desktop menu.
-  const panel = await vm.exec("/bin/bash", ["-c", `
-    for ((i = 0; i < 120; i++)); do
-      grep -lFxq 'lxde-applications.menu+hidden' "$HOME"/.cache/menus/* 2>/dev/null && exit 0
-      sleep 0.25
-    done
-    exit 1
-  `], { user: "user", signal });
-  assert.equal(panel.exitCode, 0, "LXPanel did not create its menu cache");
   const menu = await vm.exec("/usr/local/libexec/neurodesk-menu", [], { user: "user", signal });
   assert.equal(menu.exitCode, 0, menu.stderr);
   const catalog = await createApplicationCatalog(vm, fs);
@@ -43,40 +36,24 @@ try {
   assert.equal(available.exitCode, 0, available.stderr);
   const modules = new Set(available.stdout.split("\n").map(line => line.trim()).filter(line => /^[\w.+-]+_arm64\/[^\s(@]+$/.test(line)));
   assert.deepEqual(modules, versions);
-  const cache = await vm.exec("/bin/bash", ["-ic", `
-    set -e
+  const bundle = await vm.exec("/bin/bash", ["-iec", `
     ml bidstools/2026.10
     ml is-loaded bidscoin_arm64/4.6.2
     ml unload bidstools/2026.10
-    output=""
-    for ((i = 0; i < 120; i++)); do
-      for candidate in "$HOME"/.cache/menus/*; do
-        if grep -Fxq 'lxde-applications.menu+hidden' "$candidate" 2>/dev/null && grep -Fxq '+Neurodesk' "$candidate"; then
-          output="$candidate"
-          break 2
-        fi
-      done
-      sleep 0.25
-    done
-    test -n "$output" || { echo "LXPanel is missing the Neurodesk menu" >&2; exit 1; }
-    python3 - "$output" <<'PYTHON'
-from pathlib import Path
-import sys
-published = set(Path(sys.argv[1]).read_text().splitlines())
-missing = [p.name for p in (Path.home() / ".local/share/neurodesk-arm64/applications").glob("*.desktop")
-           if "-" + p.name not in published]
-assert not missing, missing
-PYTHON
-    grep -Fi 'All Applications' "$output"
-    grep -Fi 'Electrophysiology' "$output"
-    ! grep -Fi -- 'workshopdemo_arm64-1_0_0.desktop' "$output"
   `], { user: "user", signal });
-  assert.equal(cache.exitCode, 0, cache.stderr);
+  assert.equal(bundle.exitCode, 0, bundle.stderr);
   const icons = await vm.exec("/usr/bin/python3", ["-c", `
 import configparser
 import ctypes as C
 from pathlib import Path
+from xml.etree import ElementTree
 root = Path.home() / ".local/share/neurodesk-arm64"
+menu = ElementTree.parse(root / "applications.menu")
+published = {item.text for item in menu.findall(".//Filename")}
+assert published == {p.name for p in (root / "applications").glob("*.desktop")}
+categories = {item.text for item in menu.findall(".//Menu/Name")}
+assert {"all applications", "electrophysiology"} <= {name.lower() for name in categories}
+assert "workshopdemo_arm64-1_0_0.desktop" not in published
 icons = set()
 for entry in [*root.glob("applications/*.desktop"), *root.glob("directories/*.directory")]:
     config = configparser.RawConfigParser()
@@ -95,62 +72,35 @@ for icon in icons:
     assert image, f"GTK cannot decode {icon}"
     unref(image)
 print(f"GTK decoded all {len(icons)} distinct Neurodesk menu icons")
-
-gtk = C.CDLL("libgtk-3.so.0")
-gtk.gtk_init(None, None)
-gtk.gtk_icon_theme_get_default.restype = C.c_void_p
-theme = gtk.gtk_icon_theme_get_default()
-gtk.gtk_icon_theme_load_icon.argtypes = [C.c_void_p, C.c_char_p, C.c_int, C.c_int, C.c_void_p]
-gtk.gtk_icon_theme_load_icon.restype = C.c_void_p
-apps = Path("/usr/share/applications")
-panel = Path("/etc/xdg/lxpanel/LXDE/panels/panel").read_text()
-assert "lxde-x-www-browser" not in panel and not (apps / "lxde-x-www-browser.desktop").exists()
-assert "pcmanfm.desktop" in panel and "lxterminal.desktop" in panel
-names = {"system-log-out", "user-desktop", "user-home", "user-trash", "folder", "text-x-generic"}
-for entry in [*apps.glob("*.desktop"), *Path("/usr/share/desktop-directories").glob("*.directory")]:
-    config = configparser.RawConfigParser(strict=False)
-    config.read(entry)
-    app = config["Desktop Entry"]
-    if app.getboolean("NoDisplay", False) or app.getboolean("Hidden", False): continue
-    if app.get("OnlyShowIn") and "LXDE" not in app["OnlyShowIn"].split(";"): continue
-    names.add(app["Icon"])
-for name in names:
-    image = gtk.gtk_icon_theme_load_icon(theme, name.encode(), 24, 0, None)
-    assert image, f"LXDE cannot load stock icon {name}"
-    unref(image)
-print(f"LXDE loaded all {len(names)} stock panel and menu icon names")
-  `], { user: "user", env: { DISPLAY: ":0", XAUTHORITY: "/run/user/1000/Xauthority" }, signal });
+  `], { user: "user", signal });
   assert.equal(icons.exitCode, 0, icons.stderr);
   console.log(icons.stdout.trim());
-  const files = await vm.exec("/bin/bash", ["-ec", `
-    read -r width height < <(xdotool getdisplaygeometry)
-    xdotool mousemove 48 "$((height - 13))" click 1
-    for ((i = 0; i < 80; i++)); do
-      for id in $(xdotool search --onlyvisible --class pcmanfm); do
-        if xprop -id "$id" _NET_WM_WINDOW_TYPE | grep -q _NORMAL; then
-          xdotool windowclose "$id"
-          exit 0
-        fi
-      done
-      sleep .25
-    done
-    echo "The panel's file manager launcher did not open a file window" >&2
-    exit 1
-  `], { user: "user", env: { DISPLAY: ":0", XAUTHORITY: "/run/user/1000/Xauthority" }, signal });
-  assert.equal(files.exitCode, 0, files.stderr);
   console.log(menu.stdout.trim());
 
-  const host = await vm.spawn("/bin/bash", ["-i", "/home/user/.local/share/neurodesk-arm64/bin/niftyreg_arm64-2_1_2.sh"], { user: "user", signal });
+  const installed = "/home/user/.local/share/neurodesk-arm64";
+  const hostEntry = await vm.exec("/usr/bin/sed", ["-n", "s/^Exec=//p", installed + "/applications/niftyreg_arm64-2_1_2.desktop"],
+    { user: "user", signal });
+  assert.equal(hostEntry.exitCode, 0, hostEntry.stderr);
+  const hostCommand = hostEntry.stdout.trim().split(" ");
+  assert.deepEqual(hostCommand.slice(0, 2), ["/bin/bash", installed + "/terminal-launch.bash"]);
+  const host = await vm.spawn(hostCommand[0], hostCommand.slice(1), { user: "user", signal });
   const hostOutput = new Response(host.output).text();
   await host.write('ml is-loaded niftyreg_arm64/2.1.2 && test -z "$APPTAINER_CONTAINER" && command -v reg_jacobian && ml amide_arm64/1.0.6 && printf "HOST_%s_OK\\n" SHELL\nexit\n');
-  assert((await hostOutput).includes("HOST_SHELL_OK"), "The normal menu shell could not combine two native modules");
+  const moduleOutput = await hostOutput;
+  assert.match(moduleOutput, /Starting Neurodesk application\.\.\.[\s\S]*Loading niftyreg\/2\.1\.2\.\.\.[\s\S]*Module loaded\./);
+  assert(moduleOutput.includes("HOST_SHELL_OK"), "The normal menu shell could not combine two native modules");
 
   const terminal = await vm.spawn("/usr/local/libexec/neurodesk-container", ["shell", niftyReg], {
     user: "user", signal,
   });
   const terminalOutput = new Response(terminal.output).text();
   await terminal.write('printf "APPTAINER_PATH=%s\\n" "$APPTAINER_CONTAINER"\nexit\n');
-  assert((await terminalOutput).includes(`APPTAINER_PATH=${mountPath}/containers/${niftyReg}/${niftyReg}.simg`));
+  const containerOutput = await terminalOutput;
+  assert.match(containerOutput, /Preparing the container image\.\.\.[\s\S]*Starting the Apptainer shell\.\.\./);
+  assert(containerOutput.includes(`APPTAINER_PATH=${mountPath}/containers/${niftyReg}/${niftyReg}.simg`));
+
+  assert(catalog.builds.some(build => build.launchers.some(row => row.id === "niftyreg_arm64-2_1_2.desktop")),
+    "Applications should include published module shell entries");
 
   const sigviewer = catalog.builds.find(build => build.launchers.some(row => row.id.startsWith("sigviewergui-")))!;
   await catalog.launch(sigviewer.id, sigviewer.launchers.find(row => row.id.startsWith("sigviewergui-"))!.id);

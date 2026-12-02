@@ -18,11 +18,16 @@ if [[ ${1:-} == --apptainer-options ]]; then
   shift
 fi
 
+progress() {
+  if [[ $mode != gui && -t 2 ]]; then printf '%s\n' "$1" >&2; fi
+}
+
 run_container() {
   local operation=$1 image="/cvmfs/neurodesk.ardc.edu.au/containers/$build/$build.simg"
   shift
   # Linux may cache the CVMFS image symlink between launches. Ask the browser
   # to resolve the source again so a previously unavailable mirror can recover.
+  progress 'Preparing the container image...'
   if [[ -r /run/neurodesk-availability/$build ]]; then
     cat "/run/neurodesk-availability/$build" >/dev/null
   fi
@@ -37,6 +42,11 @@ run_container() {
       --env "DISPLAY=$DISPLAY" --env "XAUTHORITY=$XAUTHORITY" --env QT_X11_NO_MITSHM=1)
   fi
 
+  if [[ $operation == shell ]]; then
+    progress 'Starting the Apptainer shell...'
+  else
+    progress "Starting $1 in Apptainer..."
+  fi
   /usr/bin/apptainer "$operation" --userns --cleanenv "${options[@]}" \
     --cwd "$PWD" "${display[@]}" "$image" "$@"
 }

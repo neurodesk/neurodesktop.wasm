@@ -4,7 +4,7 @@ import { availabilityFiles, createApplicationCatalog } from "./applications.ts";
 import { transferIndicator } from "./transfers.ts";
 import { desktopImage } from "./desktop-image.ts";
 import { restoreApplicationMenu, type MenuBundle } from "./menu-bundle.ts";
-import { setupTouchMenu } from "./touch-menu.ts";
+import { enableDesktopLaunchers, enableDesktopReadyLauncher, waitForDesktop } from "./desktop-session.ts";
 import { enableTouchControls } from "./touch-controls.ts";
 import { attachDesktop, desktopSize } from "./display.ts";
 import { bootProgress } from "./boot-progress.ts";
@@ -62,32 +62,34 @@ function errorText(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-async function mountRepository(vm: KernelHandle, menuBundle?: MenuBundle): Promise<Cvmfs | undefined> {
+async function mountRepository(vm: KernelHandle, signal: AbortSignal, menuBundle?: MenuBundle): Promise<Cvmfs | undefined> {
   let fs: Cvmfs | undefined;
   try {
     const sqlite = await initSqlJs({ locateFile: () => sqliteWasm });
     fs = await Cvmfs.open({ repository, mirrors, masterKey, sqlite, activity, disk: await cacheManager.storage,
       onContainerLoading: build => cacheManager.containerLoading(build) });
-    progress.finish("repository");
+    signal.throwIfAborted();
+    repoStatus.textContent = "Mounting CVMFS…";
     await vm.mount(rawRoot, fs, { readOnly: true, timeout: 180_000 });
     await vm.mount(mountPath, archiveOverlay(fs, cacheManager.resolveImage), { readOnly: true, timeout: 180_000 });
-    progress.finish("mount");
+    signal.throwIfAborted();
     await cacheManager.connected(vm, fs);
     repoStatus.textContent = "Loading Neurodesk applications…";
   } catch (error) {
-    progress.finish("repository", "mount", "catalog");
     fs?.close();
+    if (signal.aborted) return;
     cacheManager.disconnected();
     repoStatus.textContent = "CVMFS unavailable";
     appendLog(`\n${errorText(error)}\n`);
     return;
   }
   try {
-    try { await restoreApplicationMenu(vm, fs.snapshot.rootCatalog, menuBundle); }
+    try { await restoreApplicationMenu(vm, fs.snapshot.rootCatalog, menuBundle, signal); }
     catch (error) { appendLog(`\nLoading menu from CVMFS: ${errorText(error)}\n`); }
+    signal.throwIfAborted();
     const menu = await vm.exec("/usr/local/libexec/neurodesk-menu", [], {
       user: "user", timeout: 180_000,
-      signal: AbortSignal.timeout(180_000),
+      signal,
     });
     if (menu.stdout) appendLog(`\n${menu.stdout}`);
     if (menu.stderr) appendLog(`\n${menu.stderr}`);
@@ -95,10 +97,9 @@ async function mountRepository(vm: KernelHandle, menuBundle?: MenuBundle): Promi
     repoStatus.textContent = `CVMFS · revision ${fs.snapshot.revision}`;
     return fs;
   } catch (error) {
+    if (signal.aborted) return;
     repoStatus.textContent = "Application catalog unavailable";
     appendLog(`\n${errorText(error)}\n`);
-  } finally {
-    progress.finish("catalog");
   }
 }
 
@@ -139,9 +140,10 @@ async function boot(): Promise<void> {
     progress.finish("workers");
     const image = await desktopImage(streamLabel, streamBar,
       AbortSignal.any([session.signal, bootDeadline.signal]), bootActivity);
+    const touch = matchMedia("(pointer: coarse)").matches;
     vm = await createKernel({
       cpus,
-      cmdline: "console=hvc0 rdinit=/init neurodesktop.catalog=wait",
+      cmdline: "console=hvc0 rdinit=/init" + (touch ? " neurodesktop.touch=1" : ""),
       kernel: kernelWasm,
       distro: { kind: "http", url: image.url, readOnly: true, chunkSize: image.url.includes("&desktop=") ? 16384 : 262144 },
       onProgress: event => { bootActivity(); progress.kernel(event); },
@@ -178,85 +180,33 @@ async function boot(): Promise<void> {
       user: "root", signal: session.signal,
     }).then(result => { if (result.exitCode) appendLog(result.stderr); }).catch(error => appendLog(errorText(error)));
     progress.finish("kernel", "vm", "guest");
-    const filesystem = await mountRepository(vm, image.menu);
-    const touch = matchMedia("(pointer: coarse)").matches;
-    const openTouchMenu = touch ? await setupTouchMenu(vm, session.signal) : undefined;
-    const panel = await vm.exec("/bin/bash", ["-c", `
-      set -e
-      if [[ "$2" == touch ]]; then
-        paneldir="$HOME/.config/lxpanel/LXDE/panels"
-        mkdir -p "$paneldir" "$HOME/.config/gtk-3.0" "$HOME/.config/openbox"
-        # Maximized normal terminals follow Openbox's work area on RandR changes.
-        # Auxiliary windows such as terminal preferences keep their default size.
-        if [[ ! -e "$HOME/.config/openbox/lxde-rc.xml" ]]; then
-          # GIO opens Terminal=true launchers under the Debian alternatives name.
-          sed -e '/<\\/applications>/i\\    <application class="Lxterminal" type="normal"><maximized>yes</maximized></application>' \
-              -e '/<\\/applications>/i\\    <application class="X-terminal-emulator" type="normal"><maximized>yes</maximized></application>' \
-              /etc/xdg/openbox/LXDE/rc.xml > "$HOME/.config/openbox/lxde-rc.xml"
-        fi
-        if [[ ! -e "$paneldir/panel" ]]; then
-          mkdir -p "$HOME/.local/share/applications"
-          launcher="$HOME/.local/share/applications/neurodesk-touch-menu.desktop"
-          printf '%s\n' '[Desktop Entry]' 'Type=Application' 'Name=Desktop menu' 'NoDisplay=true' 'Categories=System;' \
-            'Icon=/usr/share/lxde/images/lxde-icon.png' 'Exec=/usr/bin/cat /run/neurodesk-touch/menu' > "$launcher"
-          awk '
-            /^    type = menu$/ {
-              print "    type = launchbar"
-              print "    Config {"
-              print "        Button {"
-              print "            id=menu://applications/System/neurodesk-touch-menu.desktop"
-              print "        }"
-              print "    }"
-              replacing = 1
-            }
-            /^}/ { replacing = 0 }
-            replacing { next }
-            /^    height=26$/ { print "    height=44"; print "    iconsize=36"; next }
-            { print }
-          ' /etc/xdg/lxpanel/LXDE/panels/panel > "$paneldir/panel"
-        fi
-        printf '%s\n' 'menu menuitem { min-height: 44px; }' >> "$HOME/.config/gtk-3.0/gtk.css"
-      fi
-      touch /run/user/1000/catalog-finished
-      for ((i = 0; i < 360; i++)); do
-        if xwininfo -name panel 2>/dev/null | grep -q 'Map State: IsViewable'; then
-          if [[ "$1" == catalog ]]; then
-            for ((j = 0; j < 120; j++)); do
-              grep -Fqx '+Neurodesk' "$HOME"/.cache/menus/* 2>/dev/null && exit 0
-              sleep .25
-            done
-            echo "LXPanel is still indexing the application menu." >&2
-          fi
-          exit 0
-        fi
-        sleep 0.5
-      done
-      cat /tmp/neurodesktop-Xorg.log >&2
-      exit 1
-    `, "wait-panel", filesystem ? "catalog" : "offline", touch ? "touch" : "mouse"],
-    { user: "user", env: { DISPLAY: ":0", XAUTHORITY: "/run/user/1000/Xauthority" }, signal: AbortSignal.timeout(200_000) });
-    if (panel.exitCode) throw new Error("LXDE failed to start. " + panel.stderr);
-    if (panel.stderr) appendLog(panel.stderr);
-    progress.finish("desktop");
+    await waitForDesktop(vm, session.signal);
     if (failed) return;
-    enableTouchControls(vm, canvas, session.signal, appendLog, openTouchMenu);
+    progress.finish("desktop");
+    enableDesktopLaunchers(vm, canvas, session.signal, appendLog);
+    enableTouchControls(vm, canvas, session.signal, appendLog);
     enableFolderSharing(vm, appendLog);
+    image.close();
+    overlay.hidden = true;
+    enableDesktopReadyLauncher(vm, canvas, session.signal, appendLog);
+    if (document.activeElement === document.body) canvas.focus({ preventScroll: true });
+    // Application discovery can finish after the desktop becomes interactive.
+    const filesystem = await mountRepository(vm, session.signal, image.menu);
+    if (session.signal.aborted) return;
     if (filesystem) {
       try {
         const catalog = await createApplicationCatalog(vm, filesystem);
         await vm.mount("/run/neurodesk-availability", availabilityFiles(catalog.builds, id => {
           document.dispatchEvent(new CustomEvent("neurodesk-unavailable", { detail: id }));
         }, cacheManager.resolveImage), { readOnly: true, timeout: 180_000 });
-        cacheManager.desktopReady(catalog);
+        if (!session.signal.aborted) cacheManager.desktopReady(catalog);
       }
       catch (error) {
+        if (session.signal.aborted) return;
         cacheManager.disconnected();
         appendLog(`\nApplication library unavailable: ${errorText(error)}\n`);
       }
     } else cacheManager.disconnected();
-    image.close();
-    overlay.hidden = true;
-    canvas.focus();
   } catch (error) {
     fail(bootDeadline.signal.reason ?? error);
   } finally {

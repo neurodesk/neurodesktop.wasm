@@ -2,8 +2,7 @@ import type { KernelHandle } from "unkernel/web";
 
 // Mobile IMEs commit text (sometimes a whole word) without DOM key codes.
 // Send commits to the focused X11 client; keep terminal shortcuts as keys.
-export function enableTouchControls(vm: KernelHandle, canvas: HTMLCanvasElement, signal: AbortSignal, log: (message: string) => void, openMenu?: () => void) {
-  const menu = document.querySelector<HTMLButtonElement>("#guest-menu")!;
+export function enableTouchControls(vm: KernelHandle, canvas: HTMLCanvasElement, signal: AbortSignal, log: (message: string) => void) {
   const keyboard = document.querySelector<HTMLButtonElement>("#guest-keyboard")!;
   const tools = document.querySelector<HTMLElement>("#keyboard-tools")!;
   const field = document.querySelector<HTMLTextAreaElement>("#guest-input")!;
@@ -97,41 +96,11 @@ export function enableTouchControls(vm: KernelHandle, canvas: HTMLCanvasElement,
   }
 
   let keyboardRaised = false;
-  let compact = false;
-  let hiddenPanel: { id: string; desktop?: string } | undefined;
-  async function fitPanel() {
-    if (compact && !hiddenPanel) {
-      const id = (await run("/bin/sh", ["-c",
-        'for id in $(xdotool search --onlyvisible --name "^panel$"); do ' +
-        'if xprop -id "$id" _NET_WM_WINDOW_TYPE | grep -qw _NET_WM_WINDOW_TYPE_DOCK; then echo "$id"; break; fi; done'])).trim();
-      if (id && compact) {
-        const property = await run("/usr/bin/xprop", ["-id", id, "_NET_WM_DESKTOP"]);
-        const desktop = property.match(/= (\d+)/)?.[1];
-        await run("/usr/bin/xdotool", ["windowunmap", "--sync", id]);
-        hiddenPanel = { id, desktop };
-      }
-    } else if (!compact && hiddenPanel) {
-      // Openbox treats a remapped dock as new and otherwise puts it on
-      // only the current workspace. Restore its original desktop membership.
-      const { id, desktop } = hiddenPanel;
-      try {
-        if (desktop) await run("/usr/bin/xprop", ["-id", id, "-f", "_NET_WM_DESKTOP", "32c", "-set", "_NET_WM_DESKTOP", desktop]);
-      } finally {
-        await run("/usr/bin/xdotool", ["windowmap", "--sync", id]);
-      }
-      hiddenPanel = undefined;
-    }
-  }
   function fitViewport() {
     const height = window.visualViewport?.height;
     const covered = window.innerHeight - (height ?? window.innerHeight);
     document.body.toggleAttribute("data-soft-keyboard", !tools.hidden && covered > 100);
-    const nextCompact = !tools.hidden && !!height && height < 480;
-    if (compact !== nextCompact) {
-      compact = nextCompact;
-      document.body.toggleAttribute("data-compact-keyboard", compact);
-      enqueue(fitPanel);
-    }
+    document.body.toggleAttribute("data-compact-keyboard", !tools.hidden && !!height && height < 480);
     if (!tools.hidden && height) {
       if (keyboardRaised && covered < 60 && window.visualViewport?.scale === 1) {
         close();
@@ -151,7 +120,7 @@ export function enableTouchControls(vm: KernelHandle, canvas: HTMLCanvasElement,
     composing = false;
     fitViewport();
   }
-  keyboard.disabled = menu.disabled = false;
+  keyboard.disabled = false;
   keyboard.addEventListener("click", () => {
     if (!tools.hidden) { close(); canvas.focus(); return; }
     tools.hidden = false;
@@ -160,12 +129,6 @@ export function enableTouchControls(vm: KernelHandle, canvas: HTMLCanvasElement,
     // iOS requires synchronous focus during the user's tap.
     field.focus({ preventScroll: true });
     fitViewport();
-  }, options);
-  menu.addEventListener("click", () => {
-    close();
-    canvas.focus();
-    if (openMenu) openMenu();
-    else enqueue(() => run("/usr/bin/lxpanelctl", ["menu"]));
   }, options);
   window.visualViewport?.addEventListener("resize", fitViewport, options);
   field.addEventListener("compositionstart", () => { composing = true; }, options);
@@ -211,5 +174,5 @@ export function enableTouchControls(vm: KernelHandle, canvas: HTMLCanvasElement,
   document.addEventListener("focusin", event => {
     if (!tools.hidden && !tools.contains(event.target as Node) && event.target !== keyboard) close();
   }, options);
-  signal.addEventListener("abort", () => { close(); keyboard.disabled = menu.disabled = true; }, { once: true });
+  signal.addEventListener("abort", () => { close(); keyboard.disabled = true; }, { once: true });
 }

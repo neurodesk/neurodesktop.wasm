@@ -1,11 +1,11 @@
 // Use the same HTTP disk as the browser. The SDK's read-ahead also needs to
 // hit the startup stream, otherwise a few uncached blocks cause extra GETs.
 import { createReadStream } from "node:fs";
-import { readFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { createKernel } from "unkernel/node";
+import { waitForDesktop } from "../src/desktop-session.ts";
 
-export async function traceDesktop(image, size, blockSize, menu) {
+export async function traceDesktop(image, size, blockSize) {
   const blocks = new Set();
   const server = createServer((req, res) => {
     const range = /^bytes=(\d+)-(\d+)$/.exec(req.headers.range ?? "");
@@ -20,30 +20,9 @@ export async function traceDesktop(image, size, blockSize, menu) {
   await new Promise((resolve, reject) => { server.once("error", reject); server.listen(0, "127.0.0.1", resolve); });
   let vm;
   try {
-    vm = await createKernel({ cmdline: "console=hvc0 rdinit=/init neurodesktop.catalog=wait", distro: { kind: "http", url: `http://127.0.0.1:${server.address().port}/desktop`,
+    vm = await createKernel({ cmdline: "console=hvc0 rdinit=/init", distro: { kind: "http", url: `http://127.0.0.1:${server.address().port}/desktop`,
       readOnly: true, chunkSize: blockSize }, display: true, gpu: true, cpus: 2, memoryMiB: 1536, worker: true });
-    async function run(program, args, input) {
-      const r = await vm.exec(program, args, { user: "user", input, timeout: 150000, signal: AbortSignal.timeout(180000) });
-      if (r.exitCode) throw Error(r.stderr || "Desktop trace command failed");
-    }
-    if (menu) {
-      await run("/bin/sh", ["-ec", 'mkdir -p "$HOME/.local/share"; tar -xzf - -C "$HOME/.local/share"'], await readFile(menu));
-      await run("/usr/local/libexec/neurodesk-menu", []);
-      await run("/bin/cat", ["/home/user/.local/share/neurodesk-arm64/applications.json"]);
-    } else {
-      await run("/usr/bin/python3", ["-c", "import configparser, ctypes, json, pathlib, shutil, tempfile, xml.etree.ElementTree"]);
-    }
-    await run("/bin/bash", ["-ec", `
-      touch /run/user/1000/catalog-finished
-      export DISPLAY=:0 XAUTHORITY=/run/user/1000/Xauthority
-      until xwininfo -name panel 2>/dev/null | grep -q 'Map State: IsViewable'; do sleep .2; done
-      if [[ "$1" == catalog ]]; then
-        for ((i = 0; i < 120; i++)); do
-          grep -Fqx '+Neurodesk' "$HOME"/.cache/menus/* 2>/dev/null && break
-          sleep .25
-        done
-      fi
-    `, "trace-panel", menu ? "catalog" : "offline"]);
+    await waitForDesktop(vm, AbortSignal.timeout(210_000));
     return [...blocks];
   } finally {
     try { await vm?.stop(); }

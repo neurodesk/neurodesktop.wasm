@@ -2,6 +2,7 @@
 set -eu
 
 export DISPLAY=:0
+export LANG=C.UTF-8
 export XDG_RUNTIME_DIR=/run/user/1000
 export XAUTHORITY="$XDG_RUNTIME_DIR/Xauthority"
 umask 077
@@ -9,8 +10,8 @@ runuser -u user -- touch "$XAUTHORITY"
 cookie=$(tr -d - </proc/sys/kernel/random/uuid)
 runuser -u user -- xauth -f "$XAUTHORITY" add "$DISPLAY" MIT-MAGIC-COOKIE-1 "$cookie"
 
-# Use virgl for the desktop without mapping Debian's multi-driver Mesa and
-# LLVM into Xorg and LXSession. Apptainer starts its apps with a clean env.
+# Use virgl for Xorg without mapping Debian's multi-driver Mesa and LLVM.
+# Apptainer starts its apps with a clean environment.
 desktop_libs="/usr/local/lib/neurodesktop/mesa/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 export LIBGL_KOPPER_DISABLE=1
 LD_LIBRARY_PATH="$desktop_libs" /usr/lib/xorg/Xorg "$DISPLAY" -config kw-kms.conf -nolisten tcp -nocursor -noreset -auth "$XAUTHORITY" >/tmp/neurodesktop-Xorg.log 2>&1 &
@@ -18,16 +19,20 @@ server=$!
 trap 'kill "$server" 2>/dev/null || true' EXIT
 for ((i = 0; i < 600; i++)); do
   if xdpyinfo >/dev/null 2>&1; then
-    # The browser prepares the signed catalog concurrently with Xorg. Start
-    # LXPanel once that attempt finishes, including when CVMFS is offline.
-    if grep -qw 'neurodesktop.catalog=wait' /proc/cmdline; then
-      while [[ ! -e "$XDG_RUNTIME_DIR/catalog-finished" ]]; do sleep 0.2; done
-    fi
     export XDG_DATA_DIRS="/home/user/.local/share/neurodesk-arm64:${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"
-    runuser -u user -- env LD_LIBRARY_PATH="$desktop_libs" dbus-run-session -- /bin/sh -c '
-      printf "%s\n" "$DBUS_SESSION_BUS_ADDRESS" > "$XDG_RUNTIME_DIR/desktop-bus"
-      exec startlxde
-    '
+    runuser -u user -- dbus-run-session -- /bin/sh -e <<'OPENBOX'
+printf '%s\n' "$DBUS_SESSION_BUS_ADDRESS" > "$XDG_RUNTIME_DIR/desktop-bus"
+xsetroot -solid '#171319'
+config=/etc/xdg/openbox/rc.xml
+if grep -qw 'neurodesktop.touch=1' /proc/cmdline; then
+  # Match both the direct terminal and GIO Terminal=true launchers.
+  config="$XDG_RUNTIME_DIR/openbox-touch.xml"
+  sed -e '/<\/applications>/i\    <application class="Lxterminal" type="normal"><maximized>yes</maximized></application>' \
+      -e '/<\/applications>/i\    <application class="X-terminal-emulator" type="normal"><maximized>yes</maximized></application>' \
+      /etc/xdg/openbox/rc.xml > "$config"
+fi
+exec openbox --sm-disable --config-file "$config"
+OPENBOX
     exit
   fi
   kill -0 "$server"
