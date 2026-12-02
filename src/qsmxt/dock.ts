@@ -373,6 +373,18 @@ export class Dock {
     return items;
   }
 
+  /** Closes a group's panels; a panel that cannot close (the terminal) moves to the next group. */
+  private async closeGroup(group: DockviewGroupPanel): Promise<void> {
+    for (const panel of [...group.panels]) await this.userClose(panel.id);
+    const kept = group.panels;
+    const other = this.api.groups.find((g) => g !== group);
+    if (!other) return;
+    if (kept.every((panel) => this.entries.get(panel.id)?.spec.closable === false)) {
+      for (const panel of kept) panel.api.moveTo({ group: other });
+    }
+    if (!group.panels.length && this.api.getGroup(group.id)) this.api.removeGroup(group);
+  }
+
   private headerActions(group: DockviewGroupPanel): IHeaderActionsRenderer {
     const element = document.createElement("div");
     element.className = "dock-actions";
@@ -389,7 +401,13 @@ export class Dock {
       else group.api.maximize();
       update();
     });
-    element.append(maximise);
+    const close = document.createElement("button");
+    close.type = "button";
+    close.className = "dock-action";
+    close.textContent = "×";
+    close.title = "Close this group (the terminal stays: it moves to another group)";
+    close.addEventListener("click", () => void this.closeGroup(group));
+    element.append(maximise, close);
     const disposers: { dispose(): void }[] = [];
     return {
       element,
