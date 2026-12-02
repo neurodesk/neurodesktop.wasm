@@ -59,6 +59,27 @@ export function recipeText(m: TuiMask): string {
   return text;
 }
 
+/** The slow mask methods, by op: what the badge says while one is computed for the first time. */
+const SLOW: Record<string, string> = {
+  "bet": "Computing the BET brain mask…",
+  "hd-bet": "Computing the HD-BET mask… the first time can take ~30 s",
+  "mindgrab": "Computing the MindGrab mask… the first time can take ~30 s",
+  "rs2-net": "Computing the RS2-Net mask… the first time can take ~30 s",
+};
+
+/** The first section's method in a few words: "Otsu threshold", "percentile 66.4", "HD-BET". */
+export function methodText(m: TuiMask): string {
+  const generator = m.mask?.[0]?.split(",")[1] ?? "";
+  const [op, method, value] = generator.split(":");
+  if (op === "threshold") {
+    if (!method || method === "otsu") return "Otsu threshold";
+    if (method === "percentile") return `percentile ${value ?? ""}`.trim();
+    if (method === "fixed") return `fixed threshold ${value ?? ""}`.trim();
+    return `${method} threshold`;
+  }
+  return { "bet": "BET", "hd-bet": "HD-BET", "mindgrab": "MindGrab", "rs2-net": "RS2-Net" }[op] ?? (op || "the recipe");
+}
+
 let sessions = 0;
 
 export class MaskPreview implements View {
@@ -69,6 +90,16 @@ export class MaskPreview implements View {
   private readonly histogram: HistogramChart;
   private readonly coverage: CoverageChart;
   private readonly headline = el("div", "mask-headline", "Mask preview");
+  /** Over the viewer: what is being computed (with a spinner and the seconds), or why it failed. */
+  private readonly badge = el("div", "mask-badge");
+  private readonly badgeText = el("span", "mask-badge-text");
+  /** In place of the viewer until there is an image. */
+  private readonly placeholder = el("div", "mask-placeholder");
+  private busySince = 0;
+  private busyWhat = "";
+  private busyTimer: ReturnType<typeof setInterval> | undefined;
+  /** The slow methods computed already in this session (their bases are kept by the server). */
+  private readonly computed = new Set<string>();
   private readonly status = el("div", "mask-status", "Waiting for the TUI's mask settings…");
   private readonly stats = el("div", "mask-stats");
   private readonly runSelect = el("select", "mask-run");
@@ -124,6 +155,7 @@ export class MaskPreview implements View {
 
   dispose(): void {
     clearTimeout(this.timer);
+    clearInterval(this.busyTimer);
     this.server?.close();
     this.viewer.dispose();
     try {
@@ -148,6 +180,8 @@ export class MaskPreview implements View {
   awaitRequest(request: number | undefined): void {
     this.holdUpTo = request ?? -1;
     clearTimeout(this.timer);
+    this.timerPending = false;
+    this.setBusy("Waiting for the TUI's mask settings…");
   }
 
   /** The TUI's mask settings changed (`tui_mask`): previews when it is due. */
@@ -166,17 +200,22 @@ export class MaskPreview implements View {
     const asked = event.request !== this.seenRequest;
     this.seenRequest = event.request;
     const changed = event.key !== this.previewedKey;
-    const due = asked || this.wantNext || (event.live && changed);
+    // Live preview follows the TUI only while its Masking section is open, so passing through
+    // other sections previews nothing.
+    const due = asked || this.wantNext || (event.live && event.focus && changed);
     if (!due) {
       if (changed && this.last) this.setStatus("The TUI's mask settings changed: press p in the TUI (or turn live preview on) to update", "");
       return;
     }
-    // A run of live changes waits for a pause; a request goes at once.
+    // A run of live changes waits for a pause; a request goes at once. Either way the panel says
+    // it is updating from now on, so the old mask is not taken for the new one.
+    this.setBusy(this.busyText(event));
     this.schedule(!before || asked ? 0 : 150);
   }
 
   /** The TUI has gone: the panel keeps the last preview and offers to open it again. */
   tuiGone(): void {
+    if (this.element.dataset.state === "updating" && !this.server) this.clearBusy();
     this.live.disabled = true;
     this.editButton.textContent = "Edit mask settings";
     this.setStatus("The TUI is closed. Edit mask settings opens it again on the Masking section.", "");
@@ -236,7 +275,15 @@ export class MaskPreview implements View {
 
     const charts = el("div", "mask-charts");
     charts.append(this.histogram.element, this.coverage.element);
-    this.element.append(head, tools, this.viewer.element, this.status, this.stats, charts);
+    const stage = el("div", "mask-stage");
+    this.badge.hidden = true;
+    this.badge.setAttribute("role", "status");
+    this.badge.setAttribute("aria-live", "polite");
+    this.badge.append(el("span", "mask-spinner"), this.badgeText);
+    this.placeholder.append(el("span", "mask-spinner"), el("span", "", "Waiting for the TUI's mask settings…"));
+    stage.append(this.viewer.element, this.placeholder, this.badge);
+    this.element.dataset.state = "idle";
+    this.element.append(head, tools, stage, this.status, this.stats, charts);
   }
 
   private compareTools(): HTMLElement[] {
@@ -286,8 +333,15 @@ export class MaskPreview implements View {
   /** Previews after `delay` ms of quiet (the server drops stale requests in any case). */
   private schedule(delay: number): void {
     clearTimeout(this.timer);
-    this.timer = setTimeout(() => void this.preview(), delay);
+    this.timerPending = true;
+    this.timer = setTimeout(() => {
+      this.timerPending = false;
+      void this.preview();
+    }, delay);
   }
+
+  /** A preview is scheduled and has not started. */
+  private timerPending = false;
 
   /** The preview server for `dir`, started (again) when the dataset changes. */
   private async serverFor(dir: string): Promise<MaskServer> {
@@ -300,6 +354,7 @@ export class MaskPreview implements View {
     this.ready = undefined;
     this.imageShown = false;
     this.last = undefined;
+    this.placeholder.hidden = false;
     this.setStatus(`Starting qsmxt mask preview on ${dir}…`, "busy");
     this.server = new MaskServer(this.host.spawn, [dir, "--work-dir", `${this.dir}/work`]);
     const ready = await this.server.ready;
@@ -315,8 +370,47 @@ export class MaskPreview implements View {
     return this.server;
   }
 
+  /** What the next preview of `m` computes, in words. */
+  private busyText(m: TuiMask): string {
+    if (!this.imageShown) return "Reading the run's echoes and building the mask… the first preview takes longest";
+    const ops = new Set((m.mask ?? []).map((s) => s.split(",")[1]?.split(":")[0] ?? ""));
+    for (const op of ops) if (SLOW[op] && !this.computed.has(op)) return SLOW[op];
+    return `Updating mask preview… (${methodText(m)})`;
+  }
+
+  /** The updating state: the overlay dimmed, the badge with a spinner (and the seconds past 2 s). */
+  private setBusy(what: string): void {
+    if (this.element.dataset.state !== "updating") this.busySince = performance.now();
+    this.busyWhat = what;
+    this.element.dataset.state = "updating";
+    this.element.classList.add("updating");
+    this.element.classList.remove("failed");
+    this.badge.hidden = false;
+    this.badge.className = "mask-badge";
+    this.renderBusy();
+    if (!this.busyTimer) this.busyTimer = setInterval(() => this.renderBusy(), 500);
+  }
+
+  private renderBusy(): void {
+    const seconds = (performance.now() - this.busySince) / 1000;
+    this.badgeText.textContent = seconds >= 2 ? `${this.busyWhat} · ${Math.floor(seconds)} s` : this.busyWhat;
+  }
+
+  /** Done: the badge goes, or shows `error`. */
+  private clearBusy(error?: string): void {
+    clearInterval(this.busyTimer);
+    this.busyTimer = undefined;
+    this.element.classList.remove("updating");
+    this.element.classList.toggle("failed", !!error);
+    this.element.dataset.state = error ? "error" : "idle";
+    this.badge.hidden = !error;
+    this.badge.className = error ? "mask-badge error" : "mask-badge";
+    if (error) this.badgeText.textContent = `⚠ ${error}`;
+  }
+
   private fail(text: string): void {
     this.setStatus(text, "failed");
+    this.clearBusy(text);
     this.host.sendTui({ mask_error: text });
   }
 
@@ -328,6 +422,7 @@ export class MaskPreview implements View {
     if (state.error) return this.fail(`the TUI's settings make no configuration: ${state.error}`);
     if (!state.bids_dir) return this.fail("choose a BIDS directory on the TUI's Input tab first");
     this.host.sendTui({ viewer: { busy: true } });
+    this.setBusy(this.busyText(state));
     let result: Preview;
     try {
       const server = await this.serverFor(state.bids_dir);
@@ -337,10 +432,15 @@ export class MaskPreview implements View {
         mask: this.maskPath, image: this.imageShown ? undefined : this.imagePath,
       });
     } catch (error) {
+      // A newer change replaced this one: still updating, for that one.
       if (error instanceof Superseded) return;
       return this.fail(errorText(error));
     }
     if (this.state?.bids_dir !== state.bids_dir) return;
+    for (const s of state.mask ?? []) {
+      const op = s.split(",")[1]?.split(":")[0] ?? "";
+      if (SLOW[op]) this.computed.add(op);
+    }
     this.last = result;
     const vfs = this.host.vfs;
     const mask = vfs.readFile(this.maskPath).slice();
@@ -363,6 +463,9 @@ export class MaskPreview implements View {
     this.coverage.set(result.stats.slices, result.stats.slice_voxels);
     this.setStatus(`${result.run} · ${inputLabel} · ${edited ? "the mask edited by hand" : "the TUI's recipe"} · ${result.seconds.toFixed(2)} s`, "");
     this.showStats(volume);
+    this.placeholder.hidden = this.imageShown;
+    // A newer change waiting (or debouncing) keeps the panel updating, without a flash between.
+    if (!this.timerPending && !this.server?.hasWaiting) this.clearBusy();
     this.host.sendTui({
       mask_stats: {
         voxels, volume_ml: volume, key: state.key ?? "", edited, threshold: edited ? null : result.threshold,

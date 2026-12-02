@@ -132,6 +132,33 @@ export class Dock {
     });
     this.api.onDidRemovePanel((panel) => this.removed(panel.id));
     this.api.onDidLayoutChange(() => this.saveSoon());
+    // Maximised: Esc (outside the terminals and editors, whose Esc is their own) and a double-click
+    // on the tab strip restore it; a double-click there also maximises.
+    document.addEventListener("keydown", (event) => {
+      if (event.key !== "Escape" || !this.api.hasMaximizedGroup()) return;
+      const target = event.target as HTMLElement | null;
+      if (target?.closest(".xterm, input, textarea, select, .cm-editor, [contenteditable]")) return;
+      this.api.exitMaximizedGroup();
+    });
+    root.addEventListener("dblclick", (event) => {
+      const target = event.target as HTMLElement;
+      if (!target.closest(".dv-tabs-and-actions-container") || target.closest("button, .dock-actions")) return;
+      const group = this.api.groups.find((g) => g.element.contains(target));
+      if (!group) return;
+      if (group.api.isMaximized()) group.api.exitMaximized();
+      else if (group.panels.length && this.api.groups.length > 1) group.api.maximize();
+    });
+  }
+
+  /** Closes the groups left empty when their last panel closed (unless it is the only one). */
+  private dropEmptyGroups(): void {
+    if (this.quiet) return;
+    for (const group of [...this.api.groups]) {
+      if (!group.panels.length && this.api.groups.length > 1) {
+        if (group.api.isMaximized()) group.api.exitMaximized();
+        this.api.removeGroup(group);
+      }
+    }
   }
 
   /** Opens (or replaces the content of) a panel. */
@@ -308,7 +335,12 @@ export class Dock {
         this.quiet = true;
         this.api.fromJSON(saved);
         this.quiet = false;
-        if (this.ids().length) return;
+        if (this.api.hasMaximizedGroup()) this.api.exitMaximizedGroup();
+        if (this.ids().length) {
+          // A layout saved before empty groups were left out: they go now.
+          this.dropEmptyGroups();
+          return;
+        }
       } catch (error) {
         console.warn("The saved layout could not be restored", error);
       } finally {
@@ -388,6 +420,7 @@ export class Dock {
     // A move between groups removes and re-adds the panel; only a panel that stays gone is closed.
     queueMicrotask(() => {
       if (this.quiet || this.has(id)) return;
+      this.dropEmptyGroups();
       const entry = this.entries.get(id);
       if (!entry) return;
       entry.view.dispose?.();
@@ -499,11 +532,24 @@ export class Dock {
     const maximise = document.createElement("button");
     maximise.type = "button";
     maximise.className = "dock-action";
+    // While maximised: a plain "Restore" button, and a hint of the other ways back.
+    const restore = document.createElement("button");
+    restore.type = "button";
+    restore.className = "dock-restore";
+    restore.textContent = "Restore";
+    restore.title = "Show every group again (Esc, or double-click the tab strip)";
+    restore.addEventListener("click", () => group.api.exitMaximized());
+    const hint = document.createElement("span");
+    hint.className = "dock-max-hint";
+    hint.textContent = "Maximised · Esc to restore";
     const update = () => {
       const max = group.api.isMaximized();
       maximise.innerHTML = max ? ICON.restore : ICON.maximise;
       maximise.title = max ? "Restore the layout" : "Maximise this group";
       maximise.setAttribute("aria-label", maximise.title);
+      // Nothing to maximise: an empty group, or the only one.
+      maximise.hidden = max || !group.panels.length || this.api.groups.length < 2;
+      restore.hidden = hint.hidden = !max;
     };
     maximise.addEventListener("click", () => {
       if (group.api.isMaximized()) group.api.exitMaximized();
@@ -524,12 +570,13 @@ export class Dock {
     add.title = "New terminal";
     add.setAttribute("aria-label", add.title);
     add.addEventListener("click", () => this.newTerminal?.(group.id));
-    element.append(add, maximise, close);
+    element.append(hint, restore, add, maximise, close);
     const disposers: { dispose(): void }[] = [];
     return {
       element,
       init: (params: IGroupHeaderProps) => {
         disposers.push(params.containerApi.onDidMaximizedGroupChange(() => update()));
+        disposers.push(params.containerApi.onDidLayoutChange(() => update()));
         update();
       },
       dispose: () => { for (const d of disposers) d.dispose(); },
@@ -550,22 +597,45 @@ export class Dock {
     this.saveTimer = setTimeout(() => this.save(), 300);
   }
 
-  /** Saves the layout with only the persistent panels in it; other groups are kept, empty. */
+  /**
+   * Saves the layout with only the persistent panels in it. The groups that would come back empty
+   * are left out (the others take their room), and it is never saved maximised.
+   */
   private save(): void {
     if (!this.api.totalPanels) return;
     try {
       const layout = this.api.toJSON();
       const keep = new Set(Object.keys(layout.panels).filter((id) => this.entries.get(id)?.spec.persistent));
       layout.panels = Object.fromEntries(Object.entries(layout.panels).filter(([id]) => keep.has(id)));
-      const prune = (node: SerializedDockview["grid"]["root"]): void => {
+      type Node = SerializedDockview["grid"]["root"];
+      // Whether `node` keeps anything once pruned.
+      const prune = (node: Node): boolean => {
         if (node.type === "leaf") {
           const group = node.data as { views: string[]; activeView?: string };
           group.views = group.views.filter((id) => keep.has(id));
           if (group.activeView && !keep.has(group.activeView)) group.activeView = group.views[0];
-        } else for (const child of node.data as SerializedDockview["grid"]["root"][]) prune(child);
+          return group.views.length > 0;
+        }
+        const children = (node.data as Node[]).filter(prune);
+        // The children left share the room the removed ones had.
+        const total = (node.data as Node[]).reduce((n, c) => n + (c.size ?? 0), 0);
+        const left = children.reduce((n, c) => n + (c.size ?? 0), 0);
+        if (left > 0 && total > left) for (const c of children) c.size = Math.round((c.size ?? 0) * total / left);
+        (node as { data: Node[] }).data = children;
+        return children.length > 0;
       };
-      prune(layout.grid.root);
       delete (layout.grid as { maximizedNode?: unknown }).maximizedNode;
+      if (!prune(layout.grid.root)) {
+        storage()?.removeItem(STORAGE_KEY);
+        return;
+      }
+      const groups = new Set<string>();
+      const collect = (node: Node): void => {
+        if (node.type === "leaf") groups.add((node.data as { id: string }).id);
+        else for (const c of node.data as Node[]) collect(c);
+      };
+      collect(layout.grid.root);
+      if (layout.activeGroup && !groups.has(layout.activeGroup)) layout.activeGroup = undefined;
       storage()?.setItem(STORAGE_KEY, JSON.stringify(layout));
     } catch {
       // No storage (a private window): the layout is not kept.

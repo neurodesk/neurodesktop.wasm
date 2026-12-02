@@ -124,6 +124,11 @@ export class MaskServer {
     });
   }
 
+  /** Whether a newer request is waiting for the one running. */
+  get hasWaiting(): boolean {
+    return !!this.waiting;
+  }
+
   /** The last lines QSMxT logged. */
   get recentLog(): string[] {
     return this.log.slice(-20);

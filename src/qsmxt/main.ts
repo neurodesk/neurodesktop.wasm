@@ -809,7 +809,9 @@ function followTuiMask(event: TuiMask): void {
   lastTuiMask = event;
   if (maskPreview && dock.has(MASK_PANEL)) return maskPreview.follow(event);
   const asked = before ? event.request !== before.request : event.request > 0;
-  if (asked || (event.live && !before?.live)) openMaskPreview();
+  // Live preview (on by default) opens the panel when the TUI's Masking section is entered.
+  const entered = event.live && event.focus && !(before?.live && before?.focus);
+  if (asked || entered) openMaskPreview();
 }
 
 // Messages for a TUI that is starting: sent with the page's hello once it says what it has chosen.
