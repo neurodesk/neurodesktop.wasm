@@ -140,6 +140,8 @@ export interface Pending {
   bytes: number;
   /** The writing is over; QSMxT has not looked at the result yet. */
   finished: boolean;
+  /** /data has been scanned since it finished (so a folder with nothing to recognise can go). */
+  scanned?: boolean;
   error?: string;
   retry?: () => void;
 }
@@ -293,7 +295,8 @@ export class Recogniser {
       this.words.delete(id);
       this.scopes.delete(id);
       if (!this.activities.delete(id)) return false;
-      this.afterActivity = true;
+      // The banner says the files are being looked at, unless the activity's own card does.
+      if (!this.pendings.has(id)) this.afterActivity = true;
       // It says it has finished writing its folder: no need to wait for a quiet moment there.
       if (scope !== undefined) {
         for (const written of [...this.writes.keys()]) if (written === scope || written.startsWith(`${scope}/`)) this.writes.delete(written);
@@ -362,7 +365,7 @@ export class Recogniser {
       if (!p.finished || p.error) continue;
       const f = this.found.get(p.path);
       const assessed = f && (f.kind === "results" || f.status === "done" || f.status === "failed");
-      if (assessed || (!f && !this.settlingFor(p.path) && !this.working && !this.queue.length)) this.pendings.delete(id);
+      if (assessed || (!f && p.scanned && !this.settlingFor(p.path) && !this.working && !this.queue.length)) this.pendings.delete(id);
     }
     return [...this.pendings.values()].reverse();
   }
@@ -372,10 +375,14 @@ export class Recogniser {
     return this.pending.find((p) => p.path === path && !p.finished);
   }
 
-  /** What is writing under /data now (the latest activity), or while files settle, a word for it. */
+  /**
+   * What is writing under /data now, for the banner: a command's activity (a download's or an
+   * upload's is its own card, on the Welcome tab and in the header), or while files settle, a word.
+   */
   get busy(): string | undefined {
-    const labels = [...this.activities.values()];
+    const labels = [...this.activities.entries()].filter(([id]) => !this.pendings.has(id)).map(([, label]) => label);
     if (labels.length) return labels[labels.length - 1];
+    if (this.pending.length) return undefined;
     if (this.afterActivity) return "Looking at the new files…";
     if ([...this.found.values()].some((f) => f.kind !== "results" && f.status === "arriving")) return "Waiting for the files to settle…";
     return undefined;
@@ -405,8 +412,15 @@ export class Recogniser {
     const root = this.vfs.lookup("/data");
     if (root?.kind !== "dir") return;
     const seen = new Set<string>();
+    // A folder being downloaded or uploaded is its activity's card until it is complete: nothing
+    // inside it is recognised on its own meanwhile (a dataset's half-written anat folder is not
+    // loose NIfTI). Files arriving at /data itself hold back only /data's own loose images.
+    const writing = [...this.pendings.values()].filter((p) => !p.finished).map((p) => p.path);
+    const inside = (path: string) => writing.some((w) => path === w || (w !== "/data" && path.startsWith(`${w}/`)));
+    const keepUnder = (path: string) => { for (const f of this.found.keys()) if (f === path || f.startsWith(`${path}/`)) seen.add(f); };
     // Loose NIfTI: images in a folder outside any BIDS dataset, DICOM folder or results.
     const loose = (dir: DirNode, path: string) => {
+      if (inside(path)) return keepUnder(path);
       const images = looseNifti(dir, path);
       if (!images.length) return;
       seen.add(path);
@@ -423,6 +437,10 @@ export class Recogniser {
       for (const [name, node] of dir.children) {
         if (node.kind !== "dir") continue;
         const child = `${path}/${name}`;
+        if (inside(child)) {
+          keepUnder(child);
+          continue;
+        }
         const description = node.children.get("dataset_description.json");
         if (/\/derivatives\/qsmxt$/.test(child)) {
           seen.add(child);
@@ -452,6 +470,7 @@ export class Recogniser {
       this.found.delete(path);
       this.signatures.delete(path);
     }
+    for (const p of this.pendings.values()) if (p.finished) p.scanned = true;
     const waiting = [...this.found.values()].some((f) => f.kind !== "results" && f.status === "arriving");
     if (!waiting) this.afterActivity = false;
     this.updated();

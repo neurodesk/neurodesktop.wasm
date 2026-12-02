@@ -25,6 +25,13 @@ body.qsmxt .header-status { display: flex; align-items: center; gap: 10px; }
 body.qsmxt.sidebar-hidden #sidebar-sash { background: var(--raised); }
 .layout-popup { position: fixed; }
 #progress { width: 160px; height: 8px; accent-color: #9d6bff; }
+.header-activity { display: inline-flex; align-items: center; gap: 8px; max-width: 340px; padding: 3px 10px; border: 1px solid var(--line); border-radius: 999px; background: var(--panel); color: var(--text); font-size: 12px; cursor: pointer; }
+.header-activity:hover { border-color: #6b56a8; }
+.header-activity[hidden] { display: none; }
+.header-activity-text { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.header-activity-bar { flex: none; width: 56px; height: 4px; border-radius: 2px; background: var(--raised); overflow: hidden; }
+.header-activity-bar > span { display: block; height: 100%; width: 0; background: #9d6bff; transition: width 0.25s; }
+@media (prefers-reduced-motion: reduce) { .header-activity-bar > span { transition: none; } }
 #runtime.busy { color: #f5c46b; }
 #stop:not(:disabled) { border-color: var(--bad); color: var(--bad); }
 

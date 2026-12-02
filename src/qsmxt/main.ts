@@ -450,7 +450,6 @@ async function fetchExample(): Promise<void> {
       const data = new Uint8Array(await response.arrayBuffer());
       vfs.writeFile(target, data);
       bytes += data.length;
-      showProgress(`Example data (${done} of ${files.length} files)`, done, files.length);
       activity.update(`Downloading example data… ${done}/${files.length} files`);
       activity.progress(done, files.length, bytes);
     }
@@ -1261,6 +1260,25 @@ const welcome = new Welcome({
   pending: () => recogniser.pending,
 });
 recogniser.onUpdate(() => welcome.refresh());
+recogniser.onUpdate(() => showActivity());
+// After the dock has settled which tabs show.
+dock.onActive(() => setTimeout(showActivity, 0));
+dock.api.onDidLayoutChange(() => setTimeout(showActivity, 0));
+
+// A download or upload in the header while the Welcome tab (where its card is) is not in view:
+// one compact item that goes there.
+const activityButton = $<HTMLButtonElement>("#activity");
+activityButton.addEventListener("click", () => showWelcome());
+function showActivity(): void {
+  const p = recogniser.pending.find((x) => !x.finished && !x.error);
+  const welcomeShown = !!dock.api.getPanel("welcome")?.api.isVisible;
+  activityButton.hidden = !p || welcomeShown;
+  if (!p || welcomeShown) return;
+  const name = p.path.replace(/^\/data\/?/, "") || "/data";
+  const counts = p.total ? ` · ${p.done} / ${p.total} files${p.bytes ? ` · ${(p.bytes / 1e6).toFixed(0)} MB` : ""}` : "";
+  (activityButton.querySelector(".header-activity-text") as HTMLElement).textContent = `${name}${counts}`;
+  (activityButton.querySelector(".header-activity-bar > span") as HTMLElement).style.width = p.total ? `${Math.round((100 * p.done) / p.total)}%` : "30%";
+}
 recogniser.onUpdate(() => maskPreview?.datasetsChanged());
 guide.onTuiChange(() => welcome.refresh());
 function showWelcome(activate = true): void {

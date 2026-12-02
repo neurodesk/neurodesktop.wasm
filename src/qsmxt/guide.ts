@@ -339,7 +339,10 @@ export class Guide {
   private nextStep(found: Found[]): { tone: string; parts: (string | [string, () => void])[] } | undefined {
     const h = this.host;
     const results = new Set(found.filter((f) => f.kind === "results").map((f) => f.path.replace(/\/derivatives\/qsmxt$/, "")));
+    // What a download's or upload's card is still showing has nothing to say here yet.
+    const carded = new Set(h.recogniser.pending.map((p) => p.path));
     for (const f of found) {
+      if (carded.has(f.path)) continue;
       if (f.kind === "bids") {
         if (f.status === "arriving") continue;
         if (f.status === "checking") return { tone: "busy", parts: [`Checking ${name(f.path)} with qsmxt validate…`] };
