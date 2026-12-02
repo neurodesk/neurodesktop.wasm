@@ -29,6 +29,10 @@ export interface MaskPreviewHost {
   sendTui(message: TuiMessage): boolean;
   /** Opens (or focuses) the TUI on its Masking section, with live preview on. */
   editInTui(bidsDir: string | undefined): void;
+  /** The BIDS datasets ready in /data, to offer while the TUI has none. */
+  datasets(): string[];
+  /** Fetches the example dataset. */
+  getExample(): void;
 }
 
 function el<K extends keyof HTMLElementTagNameMap>(tag: K, className = "", text = ""): HTMLElementTagNameMap[K] {
@@ -199,6 +203,9 @@ export class MaskPreview implements View {
     this.headline.title = [...(event.mask ?? []).map((s) => `--mask ${s}`), ...(event.refine ?? []).map((s) => `--mask-refine ${s}`)].join(" ");
     const asked = event.request !== this.seenRequest;
     this.seenRequest = event.request;
+    // No dataset yet is a normal state: a calm way to choose one, and no preview.
+    if (!event.bids_dir) return this.showNoData();
+    if (this.element.dataset.state === "empty") this.resetPlaceholder();
     const changed = event.key !== this.previewedKey;
     // Live preview follows the TUI only while its Masking section is open, so passing through
     // other sections previews nothing.
@@ -211,6 +218,43 @@ export class MaskPreview implements View {
     // it is updating from now on, so the old mask is not taken for the new one.
     this.setBusy(this.busyText(event));
     this.schedule(!before || asked ? 0 : 150);
+  }
+
+  /** The placeholder as it is while the first image loads. */
+  private resetPlaceholder(): void {
+    this.placeholder.className = "mask-placeholder";
+    this.placeholder.replaceChildren(el("span", "mask-spinner"), el("span", "", "Waiting for the TUI's mask settings…"));
+    if (this.element.dataset.state === "empty") this.element.dataset.state = "idle";
+  }
+
+  /**
+   * The TUI has no dataset: not an error. The viewer offers the datasets in /data (or the
+   * example), which set the TUI's BIDS directory; nothing is previewed until one is chosen.
+   */
+  showNoData(): void {
+    clearTimeout(this.timer);
+    this.timerPending = false;
+    this.clearBusy();
+    this.element.dataset.state = "empty";
+    this.setStatus("No dataset yet: the mask is previewed once the TUI has a BIDS directory.", "");
+    const box = el("div", "mask-empty");
+    box.append(el("p", "", "The mask preview needs a dataset. Choose one for the TUI:"));
+    const actions = el("div", "mask-empty-actions");
+    const datasets = this.host.datasets();
+    for (const dir of datasets) {
+      actions.append(action(`Use ${dir.replace(/^\/data\//, "")}`, `Set the TUI's BIDS directory to ${dir}`,
+        () => this.tell({ set: { bids_dir: dir }, section: "masking" }), datasets.length === 1 ? "primary" : ""));
+    }
+    if (!datasets.length) actions.append(action("Get the example data", "Download the example dataset (a 5-echo 3D GRE scan, about 100 MB)", () => this.host.getExample(), "primary"));
+    box.append(actions);
+    this.placeholder.className = "mask-placeholder empty";
+    this.placeholder.replaceChildren(box);
+    this.placeholder.hidden = false;
+  }
+
+  /** The datasets in /data changed: the choice offered while there is none is brought up to date. */
+  datasetsChanged(): void {
+    if (this.element.dataset.state === "empty") this.showNoData();
   }
 
   /** The TUI has gone: the panel keeps the last preview and offers to open it again. */
@@ -280,7 +324,7 @@ export class MaskPreview implements View {
     this.badge.setAttribute("role", "status");
     this.badge.setAttribute("aria-live", "polite");
     this.badge.append(el("span", "mask-spinner"), this.badgeText);
-    this.placeholder.append(el("span", "mask-spinner"), el("span", "", "Waiting for the TUI's mask settings…"));
+    this.resetPlaceholder();
     stage.append(this.viewer.element, this.placeholder, this.badge);
     this.element.dataset.state = "idle";
     this.element.append(head, tools, stage, this.status, this.stats, charts);
@@ -420,7 +464,7 @@ export class MaskPreview implements View {
     this.wantNext = false;
     this.previewedKey = state.key;
     if (state.error) return this.fail(`the TUI's settings make no configuration: ${state.error}`);
-    if (!state.bids_dir) return this.fail("choose a BIDS directory on the TUI's Input tab first");
+    if (!state.bids_dir) return this.showNoData();
     this.host.sendTui({ viewer: { busy: true } });
     this.setBusy(this.busyText(state));
     let result: Preview;

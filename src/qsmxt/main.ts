@@ -808,6 +808,8 @@ function openMaskPreview(awaiting = false): MaskPreview {
     // Quietly: a preview's messages must not take the keyboard from the TUI.
     sendTui: (message) => shell.sendToTui(message),
     editInTui: (dir) => designMask(dir),
+    datasets: () => guide.readyDatasets(),
+    getExample: () => $<HTMLButtonElement>("#example").click(),
   });
   const position = dock.hasContentGroup() ? undefined : { referencePanel: "terminal", direction: "right" as const };
   openPanel({
@@ -828,8 +830,9 @@ function followTuiMask(event: TuiMask): void {
   if (maskPreview && dock.has(MASK_PANEL)) return maskPreview.follow(event);
   const asked = before ? event.request !== before.request : event.request > 0;
   // Live preview (on by default) opens the panel when the TUI's Masking section is entered.
-  const entered = event.live && event.focus && !(before?.live && before?.focus);
-  if (asked || entered) openMaskPreview();
+  const entered = event.live && event.focus && !(before?.live && before?.focus && before?.bids_dir);
+  // Not without a dataset: that is a normal state, and there is nothing to show yet.
+  if (event.bids_dir && (asked || entered)) openMaskPreview();
 }
 
 // Messages for a TUI that is starting: sent with the page's hello once it says what it has chosen.
@@ -837,8 +840,8 @@ let pendingTui: TuiMessage | undefined;
 let tuiLinked = false;
 
 /**
- * "Design a mask…": the TUI on its Masking section with live preview on, and the Mask preview
- * beside it. `config` (a run's pipeline_config.toml) is loaded into the TUI first; `run` is the run
+ * The TUI on its Masking section with live preview on, and the Mask preview beside it: the
+ * panel's "Edit mask settings" and a run's "tune this mask…". `config` (a run's pipeline_config.toml) is loaded into the TUI first; `run` is the run
  * previewed.
  */
 function designMask(dir?: string, options: { config?: string; run?: string } = {}): void {
@@ -858,14 +861,6 @@ function designMask(dir?: string, options: { config?: string; run?: string } = {
   shell.execute(dir ? `qsmxt tui ${quote(dir)}` : "qsmxt tui");
 }
 
-/** Asks which recognised BIDS dataset to design a mask for (the TUI's own, when it has one), then designs it. */
-async function designMaskFromToolbar(): Promise<void> {
-  const datasets = guide.readyDatasets();
-  if (shell.tuiRunning && tuiState?.bids_dir) return designMask(undefined);
-  if (!datasets.length) return toast("Add a BIDS dataset first (Get example data gives one), then design its mask.", "info");
-  const dir = datasets.length === 1 ? datasets[0] : await choose("Design a mask for:", datasets);
-  if (dir) designMask(dir);
-}
 
 const recogniser = new Recogniser(vfs, quiet);
 recogniser.onUpdate(() => refreshSoon(50));
@@ -1146,9 +1141,7 @@ const guide = new Guide({
   showRun: () => { if (dock.has(lastRunPanel)) dock.focus(lastRunPanel); },
   buildBids: (files, target) => openBidsBuilder(files, target),
   tui,
-  designMask: (bidsDir, run) => designMask(bidsDir, { run }),
 }, $("#banner"));
-$("#mask-tool").addEventListener("click", () => void designMaskFromToolbar());
 
 // The BIDS builder: one tab, started again on each "Build BIDS from these…".
 let bidsWizard: BidsWizard | undefined;
@@ -1228,6 +1221,7 @@ const welcome = new Welcome({
   card: (found) => guide.card(found),
 });
 recogniser.onUpdate(() => welcome.refresh());
+recogniser.onUpdate(() => maskPreview?.datasetsChanged());
 guide.onTuiChange(() => welcome.refresh());
 function showWelcome(activate = true): void {
   dock.open({

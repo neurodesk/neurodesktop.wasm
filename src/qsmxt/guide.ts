@@ -27,8 +27,6 @@ export interface GuideHost {
   showRun(): void;
   /** Opens the BIDS builder on these NIfTI images, to write the dataset at `target`. */
   buildBids(files: string[], target: string): void;
-  /** Edits a BIDS dataset's mask in the TUI, with the Mask preview beside it (`run`: one of its runs, by key). */
-  designMask(bidsDir: string, run?: string): void;
 }
 
 /** A word that the line shell reads back as itself. */
@@ -146,7 +144,6 @@ export class Guide {
         ["Show metadata", "", () => h.metadata(abs)],
       ];
       const bids = this.bidsOf(abs);
-      if (bids && niftiRole(h.vfs, abs) === "magnitude") items.push(["Design a mask…", "", () => h.designMask(bids, runKey(abs))]);
       return items;
     }
     const found = h.recogniser.found.get(abs);
@@ -169,8 +166,7 @@ export class Guide {
     return [
       ["Validate", "", () => void h.command(`qsmxt validate ${quote(abs)}`)],
       ["Open in TUI", "", () => h.tui(abs)],
-      ["Run QSM", "", () => void h.command(runQsm(abs, []))],
-      ["Design a mask…", "", () => h.designMask(abs)],
+      ["Run QSMxT defaults", "", () => void h.command(runQsm(abs, []))],
       ["Generate config", "", () => void this.init(abs)],
     ];
   }
@@ -215,7 +211,7 @@ export class Guide {
         { label: "Validate", run: () => void h.command(`qsmxt validate ${quote(f.path)}`) },
       ];
       if (f.status === "failed") return { path, kind, detail: `⚠ ${f.error ?? "not ready for QSM"}`, tone: "warn", actions };
-      actions.splice(1, 0, { label: "Run QSM", run: () => void h.command(runQsm(f.path, [])) }, { label: "Design a mask", run: () => h.designMask(f.path) });
+      actions.splice(1, 0, { label: "Run QSMxT defaults", run: () => void h.command(runQsm(f.path, [])) });
       return { path, kind, detail: `${bidsSummary(f.report) ?? ""} · QSM-ready ✓`, tone: "ok", actions };
     }
     if (f.kind === "dicom") {
@@ -351,8 +347,7 @@ export class Guide {
           tone: "ok",
           parts: [`BIDS ready: ${name(f.path)} (${bidsSummary(f.report)}). Run QSM?`,
             [inTui ? "Back to the TUI" : "Open in TUI", () => h.tui(f.path)],
-            ["Run QSM (fast · RTS)", () => void h.command(runQsm(f.path, PRESETS[0][1]))],
-            ["Design a mask", () => h.designMask(f.path)]],
+            ["Run QSM (fast · RTS)", () => void h.command(runQsm(f.path, PRESETS[0][1]))]],
         };
       }
       if (f.kind === "nifti") {

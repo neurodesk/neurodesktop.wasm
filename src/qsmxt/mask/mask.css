@@ -31,6 +31,10 @@
 @keyframes mask-spin { to { transform: rotate(360deg); } }
 .mask-placeholder { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; gap: 10px; background: #0d0f13; color: var(--muted); font-size: 13px; }
 .mask-placeholder[hidden] { display: none; }
+.mask-placeholder.empty { padding: 20px; }
+.mask-empty { max-width: 420px; text-align: center; }
+.mask-empty p { margin: 0 0 12px; color: var(--muted); font-size: 13px; line-height: 1.5; }
+.mask-empty-actions { display: flex; flex-wrap: wrap; justify-content: center; gap: 8px; }
 /* Before the first image the badge sits in the middle, in place of the placeholder's own text. */
 .mask-preview.updating .mask-placeholder > * { display: none; }
 .mask-preview.updating .mask-placeholder:not([hidden]) ~ .mask-badge { top: 50%; transform: translate(-50%, -50%); }
