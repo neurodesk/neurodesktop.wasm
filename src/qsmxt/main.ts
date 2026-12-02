@@ -606,8 +606,14 @@ function downloadZip(dir: string): void {
   const files: Zippable = {};
   const base = dir.split("/").pop() || "results";
   let count = 0;
+  let skipped = 0;
   for (const [path, node] of vfs.walk(dir)) {
-    files[`${base}/${path.slice(dir.length + 1)}`] = [node.data.slice(0, node.size), { level: /\.(gz|png|zip)$/i.test(path) ? 0 : 6 }];
+    // The intermediate images (workflow/, hundreds of MB) stay out; their records and graphs go in.
+    if (/\/workflow\/.*\.nii(\.gz)?$/i.test(path)) {
+      skipped++;
+      continue;
+    }
+    files[`${base}/${path.slice(dir.length + 1)}`] = [node.data.subarray(0, node.size), { level: /\.(gz|png|zip|nii)$/i.test(path) || node.size > 8 << 20 ? 0 : 6 }];
     count++;
   }
   if (!count) return toast(`Nothing in ${dir} yet.`, "info");
@@ -617,7 +623,7 @@ function downloadZip(dir: string): void {
   link.download = `${base === "qsmxt" ? `${dir.split("/").slice(-3, -2)[0] ?? "qsmxt"}-qsmxt-results` : base}.zip`;
   link.click();
   setTimeout(() => URL.revokeObjectURL(link.href), 30_000);
-  toast(`Downloading ${count} files (${formatSize(zip.length)}) from ${dir}`, "info");
+  toast(`Downloading ${count} files (${formatSize(zip.length)}) from ${dir}${skipped ? `, without the ${skipped} intermediate images in workflow/` : ""}`, "info");
 }
 
 /** A NIfTI file's header, gunzipped as far as needed. */
