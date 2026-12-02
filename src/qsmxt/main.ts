@@ -337,7 +337,15 @@ async function addFiles(files: Iterable<[string, File]>): Promise<void> {
   let count = 0;
   let bytes = 0;
   const list = [...files];
-  const activity = recogniser.activity(`Uploading… 0/${list.length} files`, "Uploading…");
+  // A card and the folder from the start: a folder upload's top folder, else where files go.
+  const tops = new Set(list.map(([relative]) => relative.split("/")[0]).filter((_, i) => list[i][0].includes("/")));
+  const where = tops.size === 1 ? (dir ? `${dir}/${[...tops][0]}` : [...tops][0]) : dir;
+  const targetAbs = workspace.abs(where ?? "");
+  vfs.mkdirp(targetAbs);
+  const activity = recogniser.activity(`Uploading… 0/${list.length} files`, "Uploading…", { path: targetAbs, kind: "Upload" });
+  activity.progress(0, list.length, 0);
+  void explorer.refresh();
+  let failed = false;
   try {
     for (const [relative, file] of list) {
       const target = dir ? `${dir}/${relative}` : relative;
@@ -345,13 +353,14 @@ async function addFiles(files: Iterable<[string, File]>): Promise<void> {
       vfs.writeFile(workspace.abs(path), new Uint8Array(await file.arrayBuffer()));
       count++;
       bytes += file.size;
-      if (count % 10 === 0) activity.update(`Uploading… ${count}/${list.length} files`);
+      activity.progress(count, list.length, bytes);
       if (count % 50 === 0) setStatus(`Adding files… ${count}`, "busy");
     }
   } catch (error) {
-    toast(`Upload failed: ${errorText(error)}`);
+    failed = true;
+    activity.fail(`Upload stopped after ${count} of ${list.length} files: ${errorText(error)}`, () => void addFiles(list));
   } finally {
-    activity.done();
+    if (!failed) activity.done();
   }
   setStatus("Ready", "ready");
   if (count) toast(`Added ${count} file${count === 1 ? "" : "s"} (${formatSize(bytes)}) to /data${dir ? `/${dir}` : ""}`, "info");
@@ -419,26 +428,42 @@ async function fetchExample(): Promise<void> {
     for (const part of ["mag", "phase"]) for (const ext of ["nii.gz", "json"]) files.push(`sub-1_echo-${echo}_part-${part}_MEGRE.${ext}`);
   }
   let done = 0;
-  // The dataset is only looked at once it is complete (recognise.ts).
-  const activity = recogniser.activity(`Downloading example data… 0/${files.length} files`, "Downloading…");
+  let bytes = 0;
+  // The dataset is only looked at once it is complete (recognise.ts); its card and its folder
+  // show from the start, with the download's progress.
+  const activity = recogniser.activity(`Downloading example data… 0/${files.length} files`, "Downloading…", { path: EXAMPLE_DIR, kind: "BIDS dataset" });
+  activity.progress(0, files.length, 0);
+  vfs.mkdirp(EXAMPLE_DIR);
+  void explorer.refresh();
   try {
     for (const name of files) {
       const target = `${EXAMPLE_DIR}/sub-1/anat/${name}`;
       done++;
-      if (vfs.exists(target)) continue;
+      const existing = vfs.lookup(target);
+      if (existing?.kind === "file") {
+        bytes += existing.size;
+        activity.progress(done, files.length, bytes);
+        continue;
+      }
       const response = await fetch(`${EXAMPLE_BASE}/${name}`);
       if (!response.ok) throw new Error(`HTTP ${response.status} for ${name}`);
-      vfs.writeFile(target, new Uint8Array(await response.arrayBuffer()));
+      const data = new Uint8Array(await response.arrayBuffer());
+      vfs.writeFile(target, data);
+      bytes += data.length;
       showProgress(`Example data (${done} of ${files.length} files)`, done, files.length);
       activity.update(`Downloading example data… ${done}/${files.length} files`);
+      activity.progress(done, files.length, bytes);
     }
     vfs.writeFile(`${EXAMPLE_DIR}/dataset_description.json`, new TextEncoder().encode(JSON.stringify({
       Name: "QSMxT example (5-echo 3D GRE, Siemens Prisma Fit)", BIDSVersion: "1.10.0", DatasetType: "raw",
       SourceDatasets: [{ URL: "https://huggingface.co/datasets/qsmxt/qsm-example-data" }],
     }, null, 2)));
-  } finally {
-    activity.done();
+  } catch (error) {
+    // The card says why, with a Retry (files already here are kept and skipped).
+    activity.fail(`The download stopped: ${errorText(error)}`, () => $<HTMLButtonElement>("#example").click());
+    throw error;
   }
+  activity.done();
   hideProgress();
   setStatus("Ready", "ready");
   explorer.expand("qsm-example/sub-1/anat");
@@ -453,7 +478,8 @@ $("#example").addEventListener("click", async (event) => {
     toast("Example dataset in /data/qsm-example. Run it from the TUI, or: qsmxt run /data/qsm-example /data/qsm-example-out", "info");
   } catch (error) {
     hideProgress();
-    toast(`Example data failed: ${errorText(error)}`);
+    // The Welcome card shows it with a Retry; the toast is for when Welcome is not open.
+    if (!dock.has("welcome")) toast(`Example data failed: ${errorText(error)}`);
   } finally {
     trigger.disabled = false;
   }
@@ -744,14 +770,18 @@ const host: HostCalls = {
 const decoder = new TextDecoder();
 let quietQueue: Promise<unknown> = Promise.resolve();
 function quiet(args: string[]): Promise<QuietResult> {
+  const asked = performance.now();
   const job = quietQueue.then(() => new Promise<QuietResult>((resolve) => {
     if (!module) return resolve({ code: -1, stdout: "", stderr: "QSMxT is still loading" });
+    const started = performance.now();
     const out: Uint8Array[] = [];
     const err: Uint8Array[] = [];
     const process = new WasiProcess({
       module,
       args: ["qsmxt", ...args],
-      env: { ...environment(), TERM: "dumb", COLORTERM: "", NO_COLOR: "1", RAYON_NUM_THREADS: "2", PWD: "/data" },
+      // Short checks: one thread, and a small memory (1 GiB at most) rather than wasm32's 4 GiB.
+      env: { ...environment(), TERM: "dumb", COLORTERM: "", NO_COLOR: "1", RAYON_NUM_THREADS: "1", PWD: "/data" },
+      maxPages: 16384,
       cwd: "/data",
       vfs,
       host: { ...host, openFile: () => {}, event: () => {}, httpGet: async () => ({ error: "not in a background check" }) },
@@ -759,7 +789,15 @@ function quiet(args: string[]): Promise<QuietResult> {
       size: () => [120, 40],
     });
     const text = (parts: Uint8Array[]) => parts.map((p) => decoder.decode(p, { stream: true })).join("") + decoder.decode();
-    void process.exited.then((code) => resolve({ code, stdout: text(out), stderr: text(err) }));
+    const created = performance.now();
+    void process.exited.then((code) => {
+      const ended = performance.now();
+      // Where a background check's time goes (recognise.ts logs the rest): `qsmxtTimings` keeps them.
+      const timing = { args: args.join(" "), queued_ms: Math.round(started - asked), setup_ms: Math.round(created - started), run_ms: Math.round(ended - created) };
+      console.debug("qsmxt background check", timing);
+      ((window as unknown as { qsmxtTimings?: unknown[] }).qsmxtTimings ??= []).push(timing);
+      resolve({ code, stdout: text(out), stderr: text(err) });
+    });
   }));
   quietQueue = job.catch(() => undefined);
   return job;
@@ -1012,7 +1050,10 @@ async function command(line: string): Promise<number | undefined> {
 function writing(args: string[]): ReturnType<Recogniser["activity"]> | undefined {
   const [sub] = args;
   if (!sub || /^(tui|validate|help|--help|-h|--version|news|recommend)$/.test(sub)) return undefined;
-  return recogniser.activity(`qsmxt ${sub} is writing files…`, "Being written…");
+  // It holds back only the folder it writes: its last /data path that is not a file already
+  // (a conversion's or run's output); unknown, everything.
+  const out = args.slice(1).filter((a) => a.startsWith("/data") && vfs.lookup(a)?.kind !== "file").pop();
+  return recogniser.activity(`qsmxt ${sub} is writing files…`, "Being written…", undefined, out);
 }
 
 /** Every file under `dir`, as a zip download. */
@@ -1217,6 +1258,7 @@ const welcome = new Welcome({
   openShell,
   found: () => [...recogniser.found.values()].sort((a, b) => b.changed - a.changed),
   card: (found) => guide.card(found),
+  pending: () => recogniser.pending,
 });
 recogniser.onUpdate(() => welcome.refresh());
 recogniser.onUpdate(() => maskPreview?.datasetsChanged());

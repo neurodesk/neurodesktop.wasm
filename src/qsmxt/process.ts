@@ -31,6 +31,8 @@ export interface ProcessOptions {
   output(fd: number, data: Uint8Array): void;
   /** The terminal's columns and rows now. */
   size(): [number, number];
+  /** The most memory it may grow to, in 64 KiB pages (wasm32's 4 GiB when absent). */
+  maxPages?: number;
 }
 
 interface OpenFile {
@@ -57,15 +59,15 @@ function errno(error: unknown): number {
 }
 
 /** Memory for the wasm's imported shared memory: enough pages to start, wasm32's 4 GiB at most. */
-function sharedMemory(): WebAssembly.Memory {
-  return new WebAssembly.Memory({ initial: 256, maximum: 65536, shared: true });
+function sharedMemory(maxPages = 65536): WebAssembly.Memory {
+  return new WebAssembly.Memory({ initial: 256, maximum: maxPages, shared: true });
 }
 
 export class WasiProcess {
   readonly exited: Promise<number>;
   readonly started = Date.now();
   private resolveExit!: (code: number) => void;
-  private readonly memory = sharedMemory();
+  private readonly memory: WebAssembly.Memory;
   private readonly ctlBuffer = new SharedArrayBuffer(CTL_BYTES);
   private readonly ctl = new Int32Array(this.ctlBuffer);
   private readonly stdinBuffer = new SharedArrayBuffer(STDIN_BYTES);
@@ -82,6 +84,7 @@ export class WasiProcess {
 
   constructor(options: ProcessOptions) {
     this.options = options;
+    this.memory = sharedMemory(options.maxPages);
     this.vfs = options.vfs;
     this.exited = new Promise((resolve) => { this.resolveExit = resolve; });
     // One preopen, the root: wasi-libc strips "/" and "." alike from preopen names, so a second

@@ -105,6 +105,9 @@ export class Guide {
       return role ? { text: role, tone: "info", title: `Looks like a ${role} image (from its name and sidecar)` } : undefined;
     }
     const found = this.host.recogniser.found.get(abs);
+    // A folder being downloaded or uploaded, from its first moment.
+    const writing = this.host.recogniser.pendingAt(abs);
+    if (writing) return { text: this.host.recogniser.busyWord, tone: "busy", title: writing.label };
     if (!found) return undefined;
     if (found.kind !== "results" && found.status === "arriving") {
       return { text: this.host.recogniser.busyWord, tone: "busy", title: "Files are still being written here: QSMxT looks at them once they settle" };

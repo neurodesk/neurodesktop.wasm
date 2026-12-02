@@ -5,7 +5,7 @@
  * load unless the visitor turned that off; the Layout menu's "Show welcome" brings it back.
  */
 import type { DataCard } from "./guide.ts";
-import type { Found } from "./recognise.ts";
+import type { Found, Pending } from "./recognise.ts";
 
 export interface WelcomeHost {
   example(): void;
@@ -17,6 +17,8 @@ export interface WelcomeHost {
   found(): Found[];
   /** A recognised item's card: what it is and its actions (guide.ts). */
   card(found: Found): DataCard;
+  /** What is being written now (a download, an upload), shown as cards from the start. */
+  pending(): Pending[];
 }
 
 const SKIP_KEY = "qsmxt-welcome-skip";
@@ -179,16 +181,21 @@ export class Welcome {
 
   /** "Your data": what is in /data now, as cards with their actions. */
   refresh(): void {
-    const found = this.host.found().slice(0, 6);
-    if (!found.length) {
+    const pending = this.host.pending();
+    const writing = new Set(pending.map((p) => p.path));
+    const found = this.host.found().filter((f) => !writing.has(f.path)).slice(0, Math.max(0, 6 - pending.length));
+    const wasPending = this.wasPending;
+    this.wasPending = writing;
+    if (!found.length && !pending.length) {
       const empty = el("div", "welcome-empty");
       empty.append(icon("bids"), el("p", "", "Nothing here yet. Try the example, upload files, or drop a folder onto the file list: QSMxT recognises BIDS datasets, DICOM folders and loose NIfTI images."));
       this.data.replaceChildren(empty);
       return;
     }
-    this.data.replaceChildren(...found.map((f) => {
+    this.data.replaceChildren(...pending.map((p) => this.pendingCard(p)), ...found.map((f) => {
       const c = this.host.card(f);
-      const card = el("article", `welcome-card ${c.tone}`);
+      // A card that was being written settles in place, with a short fade.
+      const card = el("article", `welcome-card ${c.tone}${wasPending.has(f.path) ? " settled" : ""}`);
       card.dataset.path = f.path;
       const head = el("div", "welcome-card-head");
       const title = el("div", "welcome-card-title");
@@ -207,5 +214,47 @@ export class Welcome {
       }
       return card;
     }));
+  }
+
+  private wasPending = new Set<string>();
+
+  /** A download's or upload's card: its progress, or why it failed with a Retry. */
+  private pendingCard(p: Pending): HTMLElement {
+    const card = el("article", `welcome-card ${p.error ? "warn" : "busy"} pending`);
+    card.dataset.path = p.path;
+    const head = el("div", "welcome-card-head");
+    const title = el("div", "welcome-card-title");
+    title.append(el("strong", "", p.path.replace(/^\/data\/?/, "") || "/data"), el("span", "welcome-card-kind", p.kind));
+    head.append(icon(KIND_ICON[p.kind] ?? (p.kind === "Upload" ? "upload" : "bids"), "welcome-card-icon"), title);
+    card.append(head);
+    if (p.error) {
+      card.append(el("p", "welcome-card-detail", p.error));
+      if (p.retry) {
+        const actions = el("div", "welcome-card-actions");
+        const retry = el("button", "primary", "Retry");
+        retry.type = "button";
+        retry.addEventListener("click", () => p.retry?.());
+        actions.append(retry);
+        card.append(actions);
+      }
+      return card;
+    }
+    const mb = p.bytes ? ` · ${(p.bytes / 1e6).toFixed(0)} MB` : "";
+    const counts = p.total && !p.finished ? ` ${p.done} / ${p.total} files${mb}` : "";
+    const label = p.label.replace(/\s*\d+\s*\/\s*\d+ files$/, "");
+    card.append(el("p", "welcome-card-detail", `${label}${counts ? ` ·${counts}` : ""}`));
+    const bar = el("div", "welcome-progress");
+    const fill = el("span");
+    if (p.finished || !p.total) bar.classList.add("indeterminate");
+    else fill.style.width = `${Math.round((100 * p.done) / p.total)}%`;
+    bar.setAttribute("role", "progressbar");
+    if (p.total) {
+      bar.setAttribute("aria-valuemin", "0");
+      bar.setAttribute("aria-valuemax", String(p.total));
+      bar.setAttribute("aria-valuenow", String(p.done));
+    }
+    bar.append(fill);
+    card.append(bar);
+    return card;
   }
 }

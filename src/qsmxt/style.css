@@ -261,6 +261,13 @@ dialog.choose .choose-list button { text-align: left; font: 12px var(--mono); }
 .welcome-card-detail { margin: 6px 0 0 38px; color: #c3c8d1; font-size: 12.5px; line-height: 1.4; }
 .welcome-card.busy .welcome-card-detail { color: var(--muted); }
 .welcome-card.warn .welcome-card-detail { color: #f5c46b; }
+.welcome-progress { position: relative; height: 4px; margin: 10px 0 2px 38px; border-radius: 2px; background: var(--raised); overflow: hidden; }
+.welcome-progress span { display: block; height: 100%; width: 0; border-radius: 2px; background: #9d6bff; transition: width 0.25s ease; }
+.welcome-progress.indeterminate span { width: 35%; animation: welcome-slide 1.2s ease-in-out infinite; }
+@keyframes welcome-slide { from { transform: translateX(-100%); } to { transform: translateX(300%); } }
+.welcome-card.settled { animation: welcome-settle 0.35s ease-out; }
+@keyframes welcome-settle { from { opacity: 0.55; } to { opacity: 1; } }
+.welcome-card.pending.warn .welcome-card-detail { color: #f5c46b; }
 .welcome-card-actions { display: flex; flex-wrap: wrap; gap: 6px; margin: 10px 0 0 38px; }
 .welcome-card-actions button { padding: 4px 10px; border-radius: 6px; font-size: 12.5px; }
 .welcome-card-actions button.primary { border-color: #9d6bff; background: #2a2142; color: #ece3ff; }
@@ -287,10 +294,12 @@ dialog.choose .choose-list button { text-align: left; font: 12px var(--mono); }
   .welcome-tiles { grid-template-columns: 1fr; grid-auto-rows: auto; }
   .welcome-hero img { width: 32px; height: 32px; }
   .welcome-title { font-size: 19px; }
-  .welcome-card-detail, .welcome-card-actions { margin-left: 0; }
+  .welcome-card-detail, .welcome-card-actions, .welcome-progress { margin-left: 0; }
 }
 @media (prefers-reduced-motion: reduce) {
-  .welcome-tile { transition: none; }
+  .welcome-tile, .welcome-progress span { transition: none; }
+  .welcome-progress.indeterminate span { animation: none; width: 100%; opacity: 0.5; }
+  .welcome-card.settled { animation: none; }
 }
 
 /* Job tabs and extra shells (jobs.ts) */

@@ -115,7 +115,33 @@ export type Found =
 export interface Activity {
   /** What it is doing now, for the banner and badges ("Downloading example data… 3/20 files"). */
   update(label: string): void;
+  /** How far it has got: `done` of `total` files, `bytes` so far. */
+  progress(done: number, total: number, bytes?: number): void;
   done(): void;
+  /** It failed: its card says why and offers `retry`. */
+  fail(error: string, retry?: () => void): void;
+}
+
+/** Where an activity writes, so it is shown as a card from the start (the Welcome tab's "Your data"). */
+export interface Target {
+  path: string;
+  /** What the card calls it ("BIDS dataset", "Upload"). */
+  kind: string;
+}
+
+/** An activity with a target, as its card shows it, until what it wrote has been looked at. */
+export interface Pending {
+  id: number;
+  path: string;
+  kind: string;
+  label: string;
+  done: number;
+  total: number;
+  bytes: number;
+  /** The writing is over; QSMxT has not looked at the result yet. */
+  finished: boolean;
+  error?: string;
+  retry?: () => void;
 }
 
 /** How long /data must be free of writes before what changed is looked at. */
@@ -241,34 +267,109 @@ export class Recogniser {
     vfs.onChange((path) => {
       if (!path.startsWith("/data")) return;
       this.lastWrite = performance.now();
+      this.writes.set(path, this.lastWrite);
       this.soon(QUIET_MS);
     });
   }
 
   /**
    * Starts an activity that writes under /data: nothing changed is assessed until it is done.
-   * `word` is what a folder's badge says meanwhile ("Downloading…").
+   * `word` is what a folder's badge says meanwhile ("Downloading…"); with a `target`, it is a
+   * card from the start ([`pending`]) until QSMxT has looked at what it wrote.
    */
-  activity(label: string, word = "Files arriving…"): Activity {
+  activity(label: string, word = "Files arriving…", target?: Target, scope_?: string): Activity {
     const id = this.nextActivity++;
     this.activities.set(id, label);
     this.words.set(id, word);
+    // What it holds back: its target's folder, the folder a command writes, or (unknown) all.
+    this.scopes.set(id, target?.path ?? scope_);
+    if (target) {
+      for (const [other, p] of this.pendings) if (p.path === target.path) this.pendings.delete(other);
+      this.pendings.set(id, { id, path: target.path, kind: target.kind, label, done: 0, total: 0, bytes: 0, finished: false });
+    }
     this.updated();
+    const scope = target?.path ?? scope_;
+    const end = () => {
+      this.words.delete(id);
+      this.scopes.delete(id);
+      if (!this.activities.delete(id)) return false;
+      this.afterActivity = true;
+      // It says it has finished writing its folder: no need to wait for a quiet moment there.
+      if (scope !== undefined) {
+        for (const written of [...this.writes.keys()]) if (written === scope || written.startsWith(`${scope}/`)) this.writes.delete(written);
+      } else this.lastWrite = performance.now();
+      return true;
+    };
     return {
       update: (text) => {
         if (!this.activities.has(id)) return;
         this.activities.set(id, text);
+        const p = this.pendings.get(id);
+        if (p) p.label = text;
+        this.updated();
+      },
+      progress: (done, total, bytes) => {
+        const p = this.pendings.get(id);
+        if (!p) return;
+        Object.assign(p, { done, total, bytes: bytes ?? p.bytes });
         this.updated();
       },
       done: () => {
-        this.words.delete(id);
-        if (!this.activities.delete(id)) return;
-        this.lastWrite = performance.now();
-        this.afterActivity = true;
+        if (!end()) return;
+        const p = this.pendings.get(id);
+        if (p) Object.assign(p, { finished: true, label: "Looking at the files…" });
+        this.updated();
+        this.soon(scope !== undefined ? 30 : QUIET_MS);
+      },
+      fail: (error, retry) => {
+        end();
+        const p = this.pendings.get(id);
+        if (p) Object.assign(p, { error, retry, finished: true });
         this.updated();
         this.soon(QUIET_MS);
       },
     };
+  }
+
+  private pendings = new Map<number, Pending>();
+  /** Each activity's folder (undefined: it may write anywhere). */
+  private scopes = new Map<number, string | undefined>();
+  /** When each path under /data was last written. */
+  private writes = new Map<string, number>();
+
+  /**
+   * Whether files at `path` may still be arriving: an activity writing there (or anywhere), or a
+   * write in or above it in the last moments. Writes elsewhere do not hold it back.
+   */
+  private settlingFor(path: string): boolean {
+    const overlaps = (a: string, b: string) => a === b || a.startsWith(`${b}/`) || b.startsWith(`${a}/`);
+    for (const scope of this.scopes.values()) if (scope === undefined || overlaps(scope, path)) return true;
+    const now = performance.now();
+    for (const [written, at] of this.writes) {
+      if (now - at >= QUIET_MS) this.writes.delete(written);
+      else if (overlaps(written, path)) return true;
+    }
+    return false;
+  }
+
+  /**
+   * The activities' cards: each until QSMxT has looked at what it wrote (its folder is done or
+   * failed), or, when nothing there is recognised, until the writes have settled; a failed one
+   * until it is tried again.
+   */
+  get pending(): Pending[] {
+    for (const [id, p] of this.pendings) {
+      if (!p.finished || p.error) continue;
+      const f = this.found.get(p.path);
+      const assessed = f && (f.kind === "results" || f.status === "done" || f.status === "failed");
+      if (assessed || (!f && !this.settlingFor(p.path) && !this.working && !this.queue.length)) this.pendings.delete(id);
+    }
+    return [...this.pendings.values()].reverse();
+  }
+
+  /** The card of what is being written at `path`, if any. */
+  pendingAt(path: string): Pending | undefined {
+    return this.pending.find((p) => p.path === path && !p.finished);
   }
 
   /** What is writing under /data now (the latest activity), or while files settle, a word for it. */
@@ -285,10 +386,6 @@ export class Recogniser {
     return [...this.words.values()].pop() ?? "Files arriving…";
   }
 
-  /** Whether files may still be arriving: an activity, or a write too recent. */
-  private get settling(): boolean {
-    return this.activities.size > 0 || performance.now() - this.lastWrite < QUIET_MS;
-  }
 
   onUpdate(listener: () => void): void {
     this.listeners.push(listener);
@@ -350,31 +447,24 @@ export class Recogniser {
         visit(node, child, parentDicom, inBids);
       }
     };
-    const settling = this.settling;
-    this.holding = settling;
-    if (!settling) this.afterActivity = false;
     visit(root, "/data", false);
     for (const path of [...this.found.keys()]) if (!seen.has(path)) {
       this.found.delete(path);
       this.signatures.delete(path);
     }
+    const waiting = [...this.found.values()].some((f) => f.kind !== "results" && f.status === "arriving");
+    if (!waiting) this.afterActivity = false;
     this.updated();
-    if (settling) {
-      // Looked at again when the writes stop (an activity's end schedules it too).
-      if (!this.activities.size) this.soon(Math.max(100, QUIET_MS - (performance.now() - this.lastWrite)));
-      return;
-    }
+    // What still waits is looked at again when its writes stop (an activity's end schedules it too).
+    if (waiting) this.soon(Math.max(100, QUIET_MS - (performance.now() - this.lastWrite)));
     void this.work();
   }
-
-  /** Set during a scan while files may still be arriving: what changed waits. */
-  private holding = false;
 
   private track(path: string, kind: "bids" | "dicom" | "nifti", s: Summary): void {
     const signature = `${kind}:${s.files}:${s.bytes}:${s.newest}`;
     const before = this.found.get(path);
     if (this.signatures.get(path) === signature && before?.kind === kind) return;
-    if (this.holding) {
+    if (this.settlingFor(path)) {
       // Not assessed yet (no signature kept): files are still arriving.
       if (before?.kind !== kind || before.status !== "arriving") {
         this.found.set(path, kind === "bids"
@@ -401,14 +491,15 @@ export class Recogniser {
     this.working = true;
     try {
       for (let path = this.queue.shift(); path; path = this.queue.shift()) {
-        // Writes started again: what is left waits for them to settle (the next scan queues it).
-        if (this.settling) {
-          this.queue.unshift(path);
-          break;
+        // Writes started there again: it waits for them to settle (the next scan queues it).
+        if (this.settlingFor(path)) {
+          this.signatures.delete(path);
+          continue;
         }
         const found = this.found.get(path);
         if (!found || found.kind === "results") continue;
         const signature = this.signatures.get(path);
+        const t0 = performance.now();
         const result = found.kind === "bids"
           ? await this.quiet(["validate", path, "--json"])
           : found.kind === "nifti"
@@ -433,7 +524,11 @@ export class Recogniser {
           const why = result.stderr.trim().split("\n").pop() || `qsmxt exited with ${result.code}`;
           this.found.set(path, { ...found, status: "failed", error: why.replace(/\x1b\[[0-9;]*m/g, "") });
         }
+        const t1 = performance.now();
         this.updated();
+        const timing = { path, kind: found.kind, after_last_write_ms: Math.round(t0 - this.lastWrite), check_ms: Math.round(t1 - t0), ui_ms: Math.round(performance.now() - t1) };
+        console.debug("qsmxt recognised", timing);
+        ((globalThis as { qsmxtTimings?: unknown[] }).qsmxtTimings ??= []).push(timing);
       }
     } finally {
       this.working = false;
