@@ -20,6 +20,8 @@ export interface KernelOptions {
   python?: string;
   /** Python run in the kernel before it is ready, to add site-specific modules or magics. */
   prelude?: string;
+  /** Working directory relative to /data (e.g. a notebook's parent folder). */
+  cwd?: string;
 }
 
 interface Pending {
@@ -50,10 +52,17 @@ export class PythonKernel {
   }
 
   static async start(runtime: ContainerRuntime, build: string, options: KernelOptions = {}): Promise<PythonKernel> {
+    const rawCwd = (options.cwd ?? "").replace(/^\/+|\/+$/g, "");
+    const parts = rawCwd ? rawCwd.split("/") : [];
+    if (parts.some((part) => !part || part === "." || part === ".." || part.includes("\0"))) {
+      throw new Error(`Invalid working directory: ${options.cwd}`);
+    }
+    const targetDir = parts.length ? `/data/${parts.join("/")}` : "/data";
     const kernel = new PythonKernel(build);
     const process = await runtime.process(build, ["/bin/sh", "-c",
-      'cd /data; for p in "$2" python3 python; do if [ -n "$p" ] && command -v "$p" >/dev/null; then exec "$p" -u -c "$1" "$3"; fi; done; ' +
-      'echo "This container has no Python." >&2; exit 127', "sh", script, options.python ?? "", options.prelude ?? ""]);
+      'cd "$4" || { echo "Working directory not accessible: $4" >&2; exit 1; }; ' +
+      'for p in "$2" python3 python; do if [ -n "$p" ] && command -v "$p" >/dev/null; then exec "$p" -u -c "$1" "$3"; fi; done; ' +
+      'echo "This container has no Python." >&2; exit 127', "sh", script, options.python ?? "", options.prelude ?? "", targetDir]);
     kernel.process = process;
     let stderr = "";
     void process.stderr.pipeThrough(textStream()).pipeTo(new WritableStream({

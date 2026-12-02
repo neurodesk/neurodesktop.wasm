@@ -1,23 +1,22 @@
 import { webCpuBlocker } from "unkernel/web";
 
+const ISOLATION_RELOAD_KEY = "neurodesktop-isolation-reload";
+
 /**
- * The vCPU count to boot with, after making the page cross-origin isolated
- * (which shared Wasm memory needs) through `isolationWorker`. Resolves to
- * undefined when the page is about to reload under that worker.
+ * Ensures `isolationWorker` controls this page so it runs with cross-origin
+ * isolation (COOP/COEP). Returns `"reloading"` when triggering a one-time
+ * reload under the worker, `"isolated"` when `crossOriginIsolated` is true,
+ * or `"unisolated"` when isolation cannot be enabled.
  */
-export async function prepareCpus(log: (message: string) => void, isolationWorker = "isolation.js"): Promise<number | undefined> {
-  const threads = navigator.hardwareConcurrency || 1;
-  const mobile = matchMedia("(pointer: coarse)").matches || /Firefox\//.test(navigator.userAgent);
-  const suggested = Math.min(mobile ? 2 : 4, Math.max(2, Math.floor(threads / 2)));
-  const requested = Number(new URLSearchParams(location.search).get("cpus"));
-  const cpus = Math.min(16, threads, Number.isInteger(requested) && requested > 0 ? requested : suggested);
-  if (cpus === 1) return 1;
-  // Another script may register the worker first, so a controlled page can
-  // still be unisolated until it reloads. Reload once per tab and URL.
-  const reloaded = "neurodesktop-isolation-reload";
+export async function ensureIsolation(
+  log: (message: string) => void = () => {},
+  isolationWorker = "isolation.js",
+): Promise<"isolated" | "reloading" | "unisolated"> {
   if (crossOriginIsolated) {
-    try { sessionStorage.removeItem(reloaded); } catch {}
-  } else if ("serviceWorker" in navigator) {
+    try { sessionStorage.removeItem(ISOLATION_RELOAD_KEY); } catch {}
+    return "isolated";
+  }
+  if ("serviceWorker" in navigator) {
     try {
       if (!navigator.serviceWorker.controller) {
         await navigator.serviceWorker.register(new URL(isolationWorker, document.baseURI), { scope: "./" });
@@ -32,13 +31,29 @@ export async function prepareCpus(log: (message: string) => void, isolationWorke
           }, { once: true });
         });
       }
-      if (navigator.serviceWorker.controller && sessionStorage.getItem(reloaded) !== location.href) {
-        sessionStorage.setItem(reloaded, location.href);
+      if (navigator.serviceWorker.controller && sessionStorage.getItem(ISOLATION_RELOAD_KEY) !== location.href) {
+        sessionStorage.setItem(ISOLATION_RELOAD_KEY, location.href);
         location.reload();
-        return;
+        return "reloading";
       }
     } catch (cause) { log(`\nCPU worker isolation unavailable: ${cause}\n`); }
   }
+  return crossOriginIsolated ? "isolated" : "unisolated";
+}
+
+/**
+ * The vCPU count to boot with, after making the page cross-origin isolated
+ * (which shared Wasm memory needs) through `isolationWorker`. Resolves to
+ * undefined when the page is about to reload under that worker.
+ */
+export async function prepareCpus(log: (message: string) => void, isolationWorker = "isolation.js"): Promise<number | undefined> {
+  const threads = navigator.hardwareConcurrency || 1;
+  const mobile = matchMedia("(pointer: coarse)").matches || /Firefox\//.test(navigator.userAgent);
+  const suggested = Math.min(mobile ? 2 : 4, Math.max(2, Math.floor(threads / 2)));
+  const requested = Number(new URLSearchParams(location.search).get("cpus"));
+  const cpus = Math.min(16, threads, Number.isInteger(requested) && requested > 0 ? requested : suggested);
+  if (cpus === 1) return 1;
+  if (await ensureIsolation(log, isolationWorker) === "reloading") return;
   const blocker = webCpuBlocker({ worker: true });
   if (blocker) log(`\nUsing one vCPU: ${blocker}\n`);
   return blocker ? 1 : cpus;

@@ -138,6 +138,25 @@ export class FolderFs implements Fs {
     }
   }
 
+  /**
+   * Replaces a file through a single writable stream so a failed write aborts
+   * its swap file and leaves the existing file on disk intact.
+   */
+  async writeFile(path: string, bytes: Uint8Array): Promise<void> {
+    const [dir, name] = await this.parent(path);
+    let stream: FileSystemWritableFileStream | undefined;
+    try {
+      const handle = await dir.getFileHandle(name, { create: true });
+      stream = await handle.createWritable({ keepExistingData: false });
+      if (bytes.length) await stream.write(bytes.slice());
+      await stream.close();
+      stream = undefined;
+    } catch (error) {
+      if (stream) await stream.abort().catch(() => {});
+      translate(error, path);
+    }
+  }
+
   async mkdir(path: string, _mode: number): Promise<void> {
     const [dir, name] = await this.parent(path);
     try {
@@ -161,7 +180,54 @@ export class FolderFs implements Fs {
       move?: (parent: FileSystemDirectoryHandle, name: string) => Promise<void>;
     };
     const [dir, name] = await this.parent(to);
-    if (!handle.move) throw fsError("EXDEV", from);
+    if (!handle.move) {
+      // Refuse case-only renames in the copy+remove fallback: on case-insensitive
+      // disks (macOS/Windows) writing the target and removing the source deletes the file.
+      if (from.toLowerCase() === to.toLowerCase()) throw fsError("EXDEV", from);
+      // Refuse overwriting any existing destination (including case-insensitive matches).
+      try {
+        await this.handle(to);
+        throw fsError("EEXIST", to);
+      } catch (error) {
+        if ((error as { code?: string })?.code !== "ENOENT") throw error;
+      }
+      const [fromDir, fromName] = await this.parent(from);
+      // Browsers without FileSystemHandle.move can still safely rename ordinary files
+      // and empty directories (the latter is used by JupyterLite DriveFS mkdir).
+      if (handle.kind === "file") {
+        let written = false;
+        try {
+          const bytes = new Uint8Array(await (await (handle as FileSystemFileHandle).getFile()).arrayBuffer());
+          await this.writeFile(to, bytes);
+          written = true;
+          await fromDir.removeEntry(fromName);
+          return;
+        } catch (error) {
+          if (written) await dir.removeEntry(name).catch(() => {});
+          translate(error, to);
+        }
+      }
+      if (handle.kind === "directory") {
+        let empty = true;
+        for await (const _entry of (handle as FileSystemDirectoryHandle).values()) {
+          empty = false;
+          break;
+        }
+        if (empty) {
+          let created = false;
+          try {
+            await dir.getDirectoryHandle(name, { create: true });
+            created = true;
+            await fromDir.removeEntry(fromName);
+            return;
+          } catch (error) {
+            if (created) await dir.removeEntry(name).catch(() => {});
+            translate(error, to);
+          }
+        }
+      }
+      throw fsError("EXDEV", from);
+    }
     try {
       await handle.move(dir, name);
     } catch (error) {

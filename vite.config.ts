@@ -9,7 +9,7 @@ export default defineConfig(({ command }) => ({
   base: "./",
   build: {
     target: "esnext",
-    rollupOptions: { input: ["index.html", "containers.html", "niimath.html", "vscode.html"] },
+    rollupOptions: { input: ["index.html", "containers.html", "niimath.html", "vscode.html", "jupyter.html"] },
   },
   worker: { format: "es" },
   plugins: [{

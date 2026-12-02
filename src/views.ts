@@ -3,6 +3,7 @@ export const VIEWS = [
   { id: "desktop", label: "Desktop", page: "index.html", title: "The Neurodesktop graphical session with applications, terminal and files" },
   { id: "containers", label: "Containers", page: "containers.html", title: "Run any Neurodesk container with a terminal, files, notebooks and viewers" },
   { id: "vscode", label: "VS Code", page: "vscode.html", title: "Neurodesk containers in a VS Code workbench" },
+  { id: "jupyter", label: "JupyterLite", page: "jupyter.html", title: "Full JupyterLab in the browser with Pyodide and Neurodesk container kernels" },
 ] as const;
 
 export type ViewId = (typeof VIEWS)[number]["id"];

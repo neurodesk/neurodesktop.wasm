@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <link rel="icon" href="./brand/neurodesk.svg" type="image/svg+xml">
+    <title>Neurodesk JupyterLite</title>
+  </head>
+  <body>
+    <header>
+      <div class="header-left">
+        <h1>JupyterLite</h1>
+        <label class="container-picker" title="Container used for new Neurodesk Container (Python) kernel sessions">
+          <span class="muted">Container</span>
+          <select id="container-select" aria-label="Neurodesk container for new kernels"></select>
+        </label>
+        <button id="mount-folder" type="button" title="Mount a local folder at /data/&lt;folder&gt; (/drive/&lt;folder&gt; in Pyodide)">Mount folder</button>
+        <span class="workspace-note" title="Files live in /data (/drive in Pyodide) for this tab unless saved inside a mounted folder. For files over ~100 MB, prefer the Neurodesk Container kernel.">/data · session-only unless mounted</span>
+      </div>
+      <div class="header-right">
+        <span id="traffic" hidden></span>
+        <span id="runtime" role="status">Container runtime idle</span>
+        <button id="stop-vm" type="button" hidden title="Stop the in-browser Linux VM to reclaim memory (files in /data stay)">Stop VM</button>
+      </div>
+    </header>
+    <main id="stage">
+      <div id="loading" role="status">Preparing cross-origin isolation…</div>
+    </main>
+    <script type="module" src="/src/jupyter/main.ts"></script>
+  </body>
+</html>

@@ -1,10 +1,13 @@
 import type { Fs, FsAttr, MemoryFs } from "unkernel";
+import { FolderFs } from "../container/folder.ts";
 
 export interface Entry {
   name: string;
   path: string;
   dir: boolean;
+  symlink?: boolean;
   size?: number;
+  mtimeMs?: number;
   /** A folder from this computer, mounted at the workspace root. */
   mounted?: boolean;
 }
@@ -38,13 +41,17 @@ export class Workspace {
       const child = path ? `${path}/${entry.name}` : entry.name;
       const mounted = !path && this.folders.has(entry.name);
       const dir = mounted || entry.type === "dir";
+      const symlink = !dir && entry.type === "symlink";
       let size: number | undefined;
+      let mtimeMs: number | undefined;
       if (!dir) {
         try {
-          size = (await fs.getattr(`${inner === "/" ? "" : inner}/${entry.name}`)).size;
+          const attr = await fs.getattr(`${inner === "/" ? "" : inner}/${entry.name}`);
+          size = attr.size;
+          mtimeMs = attr.mtimeMs;
         } catch {}
       }
-      entries.push({ name: entry.name, path: child, dir, size, mounted });
+      entries.push({ name: entry.name, path: child, dir, symlink: symlink || undefined, size, mtimeMs, mounted });
     }
     return entries.sort((a, b) => Number(b.dir) - Number(a.dir) || a.name.localeCompare(b.name));
   }
@@ -82,6 +89,10 @@ export class Workspace {
       this.memory.writeFile(inner, bytes);
       return;
     }
+    if (fs instanceof FolderFs) {
+      await fs.writeFile(inner, bytes);
+      return;
+    }
     if (!fs.create) throw new Error("This folder is read-only");
     const file = await fs.create(inner, 0o644);
     try {
@@ -95,10 +106,28 @@ export class Workspace {
     if (this.folders.has(from)) throw new Error("Mounted folders cannot be renamed");
     const [source, inner] = this.source(from);
     const [target, innerTarget] = this.source(to);
-    if (source !== target) throw new Error("Move files between mounted folders and the workspace in the terminal");
-    if (await this.exists(to)) throw new Error(`/data/${to} already exists`);
-    if (source === this.memory) this.memory.move(inner, innerTarget);
-    else if (source.rename) await source.rename(inner, innerTarget);
+    if (source !== target) throw new Error("Cannot move directly between a mounted folder and /data; copy and delete instead");
+    if (source === this.memory) {
+      // Synchronous check + move (no await in between) so concurrent renames cannot overwrite.
+      if (this.memory.exists(innerTarget)) throw new Error(`/data/${to} already exists`);
+      this.memory.move(inner, innerTarget);
+      return;
+    }
+    // Mounted folders may be case-insensitive (macOS/Windows):
+    // - For non-case-only renames, reject if the destination exists (even differing in case).
+    // - For case-only renames, reject if an exact-case entry already exists.
+    const caseOnly = from !== to && from.toLowerCase() === to.toLowerCase();
+    if (!caseOnly && await this.exists(to)) {
+      throw new Error(`/data/${to} already exists`);
+    }
+    const slash = innerTarget.lastIndexOf("/");
+    const targetDir = slash > 0 ? innerTarget.slice(0, slash) : "/";
+    const targetName = innerTarget.slice(slash + 1);
+    const entries = await Promise.resolve().then(() => source.readdir(targetDir)).catch(() => []);
+    if (entries.some((entry) => entry.name === targetName)) {
+      throw new Error(`/data/${to} already exists`);
+    }
+    if (source.rename) await source.rename(inner, innerTarget);
     else throw new Error("This folder cannot rename files");
   }
 

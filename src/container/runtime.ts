@@ -84,10 +84,17 @@ export class ContainerRuntime {
   }
 
   static async start(options: RuntimeOptions): Promise<ContainerRuntime> {
-    const [vm, cvmfs] = await Promise.all([
+    const [vmRes, cvmfsRes] = await Promise.allSettled([
       options.boot({ [WORK]: options.workspace }),
       Cvmfs.open({ repository, mirrors, masterKey, sqlite: options.sqlite, fetch: options.fetch }),
     ]);
+    if (vmRes.status === "rejected" || cvmfsRes.status === "rejected") {
+      if (cvmfsRes.status === "fulfilled") cvmfsRes.value.close();
+      if (vmRes.status === "fulfilled") await vmRes.value.stop().catch(() => {});
+      throw vmRes.status === "rejected" ? vmRes.reason : (cvmfsRes as PromiseRejectedResult).reason;
+    }
+    const vm = vmRes.value;
+    const cvmfs = cvmfsRes.value;
     try {
       await vm.mount(mountPath, cvmfs, { readOnly: true, timeout: 60_000 });
       // Folders mounted under the workspace later reach every container's /data.

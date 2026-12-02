@@ -31,7 +31,7 @@ function isolatedGuest(response, request) {
 async function guestPages() {
   const windows = await self.clients.matchAll({ type: "window", includeUncontrolled: true });
   const scope = new URL(self.registration.scope).pathname;
-  return windows.filter((client) => !guestTarget(new URL(client.url)) && new URL(client.url).pathname.startsWith(scope));
+  return windows.filter((client) => client.frameType === "top-level" && !guestTarget(new URL(client.url)) && new URL(client.url).pathname.startsWith(scope));
 }
 
 // Asks each page in turn. A page with guests answers at once, "mine" or

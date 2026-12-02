@@ -8,3 +8,9 @@
 /public/images/desktop-*.boot
 /public/images/desktop-boot.json
 /public/images/menu-*.tar.gz
+/public/jupyter/
+/jupyter/node_modules/
+/jupyter/lib/
+/jupyter/labextension/
+/jupyter/.venv/
+/jupyter/.jupyterlite.doit.db

@@ -27,18 +27,36 @@ jobs:
         with:
           node-version: 24
           cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            jupyter/package-lock.json
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: jupyter/requirements.txt
       - run: npm ci
+      - name: Install JupyterLite build tools
+        run: |
+          npm --prefix jupyter ci
+          pip install -r jupyter/requirements.txt
       - name: Build the arm64 guest
         run: sh guest/build.sh
       - name: Build the static site
         run: |
           npm run build
           node --input-type=module <<'JS'
-          import { readFileSync, statSync } from "node:fs";
+          import { existsSync, readFileSync, statSync } from "node:fs";
           const { version, imageId, size } = JSON.parse(readFileSync("dist/images/desktop-boot.json", "utf8"));
           if (version !== 2 || !/^[0-9a-f]{64}$/.test(imageId) || size <= 0 ||
               statSync(`dist/images/neurodesktop-${imageId}.erofs`).size !== size) {
             throw new Error("Missing or invalid published desktop image");
+          }
+          if (!existsSync("dist/jupyter/lab/index.html")) {
+            throw new Error("Missing published JupyterLite Lab entry point");
+          }
+          for (const sw of ["dist/jupyter/service-worker.js", "dist/jupyter/build/service-worker.js"]) {
+            if (existsSync(sw)) throw new Error(`Unexpected JupyterLite service worker in dist: ${sw}`);
           }
           JS
       - uses: actions/configure-pages@v5
