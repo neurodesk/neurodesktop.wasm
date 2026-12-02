@@ -242,7 +242,8 @@ export class MaskDesigner implements View {
     (preset.firstChild as HTMLOptionElement).value = "";
     const { sections, combine, refinements } = ready.masking;
     this.editor = new RecipeEditor(ready.schema, { sections, combine, refinements }, {
-      changed: () => this.schedule(),
+      // A new recipe is previewed in place of the mask edited by hand (still kept, to use again).
+      changed: () => { this.useEdited = false; this.schedule(); },
       show: () => this.schedule(0),
     });
     this.recipeBox.replaceChildren(this.editor.element);
@@ -258,7 +259,6 @@ export class MaskDesigner implements View {
   private flags(): string[] {
     const flags: string[] = [];
     if (this.ready?.masking.inhomogeneity_correction && !this.correction.checked) flags.push("--no-inhomogeneity-correction");
-    if (this.useEdited && this.ready) flags.push("--use-custom-masks", this.ready.custom_mask_tool);
     return flags;
   }
 
@@ -285,13 +285,16 @@ export class MaskDesigner implements View {
       await this.viewer.setImage(vfs.readFile(this.imagePath).slice(), mask);
       this.imageShown = true;
     } else this.viewer.setMask(mask);
+    // The mask edited by hand replaces the recipe's in the run, so it is what is shown.
+    const edited = this.useEdited && vfs.exists(result.custom_mask);
+    if (edited) this.viewer.setMask(vfs.readFile(result.custom_mask).slice());
     if (result.histogram) this.lastHistogram = result.histogram;
     const inputLabel = this.ready?.schema.inputs.find((i) => i.value === result.input)?.label ?? result.input;
     this.histogram.set(result.histogram ?? undefined, result.threshold, inputLabel);
     this.coverage.set(result.stats.slices, result.stats.slice_voxels);
     const shown = this.editor.upto === "recipe" ? "the whole recipe" : `section ${this.editor.upto.section.index + 1}, up to step ${this.editor.upto.section.ops}`;
     this.status.className = "mask-status";
-    this.status.textContent = `${result.run} · ${inputLabel} · showing ${shown} · ${result.seconds.toFixed(2)} s`;
+    this.status.textContent = `${result.run} · ${inputLabel} · showing ${edited ? "the mask edited by hand" : shown} · ${result.seconds.toFixed(2)} s`;
     this.title(`Mask · ${result.run}`);
     this.showStats();
     this.showUse();
@@ -364,17 +367,23 @@ export class MaskDesigner implements View {
     this.schedule(0);
   }
 
+  /** The run command's words: QSMxT's, with the mask edited by hand when it is used. */
+  private words(p: Preview): string[] {
+    return this.useEdited ? [...p.args, "--use-custom-masks", p.custom_mask_tool] : [...p.args];
+  }
+
   /** "Use this mask": the command, and ways to run it or keep it. */
   private showUse(): void {
     const p = this.last;
     if (!p) return;
+    const line = this.words(p).map(quote).join(" ");
     const box = this.useBox;
-    const command = el("code", "mask-command", p.command);
+    const command = el("code", "mask-command", line);
     command.title = "The qsmxt run command that makes this mask (with QSMxT's defaults for everything else)";
     const copy = action("Copy", "Copy the command", () => {
-      void navigator.clipboard?.writeText(p.command).then(() => toast("Command copied", "info"), () => toast("Could not copy"));
+      void navigator.clipboard?.writeText(line).then(() => toast("Command copied", "info"), () => toast("Could not copy"));
     });
-    const run = action("Run QSMxT with this mask", "Run this command in the terminal", () => void this.host.command(p.command), "primary");
+    const run = action("Run QSMxT with this mask", "Run this command in the terminal", () => void this.host.command(line), "primary");
     const fast = action("Preview QSM (fast · RTS)", "A quick reconstruction of this run with this mask (RTS), in a scratch folder", () => void this.previewQsm(p));
     const config = action("Save as config", "Write the configuration with this mask as a TOML file for qsmxt run --config", () => void this.saveConfig());
     const edited = el("label", "mask-check");
@@ -395,7 +404,7 @@ export class MaskDesigner implements View {
 
   private async previewQsm(p: Preview): Promise<void> {
     const out = `/tmp/qsmxt-mask-qsm`;
-    const words = [...p.args];
+    const words = this.words(p);
     words.splice(3, 0, out);
     if (!words.includes("--qsm-algorithm")) words.push("--qsm-algorithm", "rts");
     words.push("--include", p.run);
@@ -407,7 +416,8 @@ export class MaskDesigner implements View {
     const path = `${this.target.bidsDir}/derivatives/qsmxt-mask/pipeline_config.toml`;
     try {
       await this.server.preview({
-        run: this.run, flags: this.flags(), masking: clone(this.editor.recipe), upto: this.editor.upto, config: path, mask: this.maskPath,
+        run: this.run, masking: clone(this.editor.recipe), upto: this.editor.upto, config: path, mask: this.maskPath,
+        flags: [...this.flags(), ...(this.useEdited ? ["--use-custom-masks", this.last.custom_mask_tool] : [])],
       });
       this.host.openFile(path);
       toast(`Saved. Run it with: qsmxt run ${quote(this.target.bidsDir)} --config ${quote(path)}`, "info");
