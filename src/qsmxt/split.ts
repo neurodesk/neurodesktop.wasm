@@ -29,9 +29,10 @@ export interface RunPlan {
 }
 
 /** Above this, a run is warned about before it starts (a process has 4 GB at most). */
-export const MEMORY_WARN_BYTES = 3.5e9;
+export const MEMORY_WARN_BYTES = 3.5 * 1024 ** 3;
 
-export const gb = (bytes: number) => `${(bytes / 1e9).toFixed(1)} GB`;
+/** Memory as QSMxT writes it (GB of 1024³ bytes), so the page and its log agree. */
+export const gb = (bytes: number) => `${(bytes / 1024 ** 3).toFixed(1)} GB`;
 
 /** Whether `args` (without `qsmxt`) are a `qsmxt run` that could be split. */
 export function splittable(args: string[]): boolean {

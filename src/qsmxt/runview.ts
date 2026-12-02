@@ -11,6 +11,7 @@ import type { View } from "../app/viewers.ts";
 import type { Vfs } from "./vfs.ts";
 import { layeredView, layerStyle, type Layer } from "./volumes.ts";
 import { Probe } from "./probe.ts";
+import { gb } from "./split.ts";
 
 export interface RunEvent {
   event: string;
@@ -680,7 +681,7 @@ export class RunView implements View {
     const run = this.selected ?? s.runs[0];
     const est = run ? s.memory?.[run] : undefined;
     const peak = run ? s.peaks?.[run] : undefined;
-    if (est || peak) head.append(el("span", "run-memory", [est ? `est. ${(est / 1e9).toFixed(1)} GB` : "", peak ? `took ${(peak / 1e9).toFixed(1)} GB` : ""].filter(Boolean).join(" · ")));
+    if (est || peak) head.append(el("span", "run-memory", [est ? `est. ${gb(est)}` : "", peak ? `took ${gb(peak)}` : ""].filter(Boolean).join(" · ")));
     const actions = el("span", "run-summary-actions");
     const chi = chiMap(s, s.runs.length > 1 ? this.selected : undefined);
     const add = (label: string, run: () => void) => {
