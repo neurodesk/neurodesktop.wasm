@@ -10,6 +10,7 @@ import { marked } from "marked";
 import type { View } from "../app/viewers.ts";
 import type { Vfs } from "./vfs.ts";
 import { layeredView, layerStyle, type Layer } from "./volumes.ts";
+import { Probe } from "./probe.ts";
 
 export interface RunEvent {
   event: string;
@@ -89,6 +90,8 @@ export interface RunViewHost {
   tuiSection?(section: string): void;
   /** A short note for the user. */
   note?(text: string): void;
+  /** Compares outputs side by side, starting from `current` (compare.ts). */
+  compare?(current: Output | undefined): void;
 }
 
 /**
@@ -199,6 +202,8 @@ export class RunView implements View {
   private readonly maskControl = new MaskControl("qsmxt-run-mask", { visible: true, opacity: 0.35 }, () => this.applyMask());
   /** The mask's layer in the viewer, when one is drawn over an image. */
   private maskLayer: number | undefined;
+  /** The value under the crosshair and the ROI's statistics. */
+  private readonly probe: Probe | undefined;
   private following = true;
   private base: Output | undefined;
   private mask: Output | undefined;
@@ -251,6 +256,21 @@ export class RunView implements View {
     const main = el("div", "run-main");
     this.maskControl.element.hidden = true;
     this.caption.append(this.captionText, this.maskControl.element);
+    if (this.viewer.niivue) {
+      this.probe = new Probe(this.viewer.niivue, {
+        units: () => this.base?.units ?? undefined,
+        quantity: () => (this.base?.kind === "chi" ? "χ" : undefined),
+        maskLayer: () => this.maskLayer,
+        showMask: () => {
+          const run = this.base?.run;
+          const mask = this.state.outputs.filter((o) => o.kind === "mask" && o.run === run && NIFTI.test(o.path)).pop();
+          if (!this.base || !mask) return false;
+          this.show(mask);
+          return true;
+        },
+      });
+      this.caption.append(this.probe.element);
+    }
     main.append(this.caption, this.viewer.element);
     const body = el("div", "run-body");
     body.append(main, side);
@@ -355,6 +375,11 @@ export class RunView implements View {
     return this.viewer.niivue;
   }
 
+  /** The output shown (or picked last). */
+  get current(): Output | undefined {
+    return this.base ?? this.selectedOutput;
+  }
+
   shown(): void {
     this.viewer.shown?.();
   }
@@ -363,6 +388,7 @@ export class RunView implements View {
 
   dispose(): void {
     document.removeEventListener("keydown", this.onKey);
+    this.probe?.dispose();
     this.viewer.dispose?.();
   }
 
@@ -664,6 +690,7 @@ export class RunView implements View {
       actions.append(b);
     };
     if (chi) add("View χ map", () => { const c = chiMap(s, this.selected) ?? chi; this.show(c); });
+    if (this.host.compare) add("Compare…", () => this.host.compare?.(this.current));
     if (s.outputDir) add(s.runs.length > 1 ? "Download all" : "Download results", () => this.host.download(s.outputDir));
     if (s.runs.length > 1 && this.host.downloadRun) add("Download this run", () => this.host.downloadRun?.(s, this.selected ?? s.runs[0]));
     head.append(actions);

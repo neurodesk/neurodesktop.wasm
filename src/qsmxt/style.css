@@ -15,6 +15,9 @@ body.qsmxt #explorer .hint { flex: none; }
 .store-hint { padding: 6px 12px 8px; border-top: 1px solid var(--line); line-height: 1.5; }
 .store-hint #store-use { color: #7c8390; }
 .store-hint #store-use:not(:empty)::before { content: "· "; }
+#linked-folders { display: inline-flex; flex-wrap: wrap; gap: 2px 10px; }
+#linked-folders:empty { display: none; }
+.store-hint .linked-folder.connected { color: #8fe3a5; text-decoration: none; }
 .store-hint .link { padding: 0; border: 0; background: none; color: #b79cff; font-size: 12px; text-decoration: underline; text-underline-offset: 2px; cursor: pointer; }
 body.qsmxt .header-status { display: flex; align-items: center; gap: 10px; }
 /* The shared narrow layout (../app/style.css) stacks another page's panes; this page keeps its
@@ -147,6 +150,16 @@ body.qsmxt #terminal[data-cursor="default"] .xterm-screen, body.qsmxt #terminal[
 .run-main .view-niivue { min-height: 260px; }
 .run-caption { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 14px; padding: 4px 10px; color: var(--muted); font-size: 12px; }
 .run-caption-text { flex: 1 1 260px; min-width: 0; }
+/* The value under the crosshair and the ROI (probe.ts). */
+.probe { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; flex-basis: 100%; color: var(--text); font-size: 12px; font-variant-numeric: tabular-nums; }
+.probe-value { min-width: 15ch; color: var(--text); }
+.probe-roi { display: inline-flex; align-items: center; gap: 8px; }
+.probe-shape, .probe-size { height: 22px; padding: 0 4px; border: 1px solid var(--line); border-radius: 4px; background: var(--raised); color: var(--text); font: inherit; }
+.probe-shape:focus-visible, .probe-size:focus-visible { outline: 2px solid #9d6bff; outline-offset: 1px; }
+.probe-size { width: 5ch; }
+.probe-size-label { display: inline-flex; align-items: center; gap: 4px; color: var(--muted); }
+.probe-size-label[hidden], .probe-result[hidden] { display: none; }
+.probe-result { color: #8fe3a5; }
 
 /* The mask control (maskcontrol.ts): a switch and an opacity slider in the page's style. */
 .mask-control { display: inline-flex; align-items: center; gap: 8px; color: var(--text); font-size: 12px; }
@@ -345,6 +358,7 @@ dialog.choose .choose-list button { text-align: left; font: 12px var(--mono); }
 .welcome-icon svg, .welcome-card-icon svg, .welcome-tip-icon svg, .welcome-empty svg { width: 19px; height: 19px; fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; }
 .welcome .welcome-folder { align-self: flex-start; margin-top: 2px; padding: 0; border: 0; background: none; color: #b79cff; font-size: 12.5px; text-decoration: underline; text-underline-offset: 2px; text-decoration-color: #b79cff66; cursor: pointer; }
 .welcome .welcome-folder:hover { color: #d7c6ff; }
+.welcome-tile-links { display: inline-flex; gap: 12px; }
 
 .welcome-data-list { display: flex; flex-direction: column; gap: 10px; }
 .welcome-card { padding: 12px 14px; border: 1px solid var(--line); border-left: 3px solid #3a4150; border-radius: 10px; background: var(--panel); }
@@ -414,3 +428,23 @@ dialog.choose .choose-list button { text-align: left; font: 12px var(--mono); }
 .job-status.stopped { color: var(--muted); }
 .job-command { flex: 1 1 200px; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); font: 11.5px var(--mono); }
 .job-screen { min-height: 0; padding: 0; overflow: hidden; }
+
+/* Compare (compare.ts): outputs side by side, linked. */
+.compare-view { display: flex; flex-direction: column; height: 100%; min-height: 0; }
+.compare-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 16px; padding: 6px 10px; border-bottom: 1px solid var(--line); color: var(--muted); font-size: 12px; }
+.compare-note { flex: 1 1 260px; }
+.compare-grid { flex: 1; min-height: 0; display: grid; grid-template-columns: repeat(var(--compare-columns, 2), minmax(0, 1fr)); grid-auto-rows: minmax(220px, 1fr); gap: 1px; background: var(--line); overflow: auto; }
+.compare-pane { display: flex; flex-direction: column; min-width: 0; min-height: 0; margin: 0; background: var(--panel); }
+.compare-caption { display: flex; flex-wrap: wrap; gap: 2px 8px; padding: 4px 8px; font-size: 12px; color: var(--text); }
+.compare-caption strong { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.compare-source { color: var(--muted); }
+.compare-niivue { flex: 1; min-height: 160px; }
+.compare-pane .probe { padding: 3px 8px 5px; flex-basis: auto; }
+@media (max-width: 700px) { .compare-grid { grid-template-columns: minmax(0, 1fr); } }
+.compare-choose { max-width: min(560px, calc(100vw - 32px)); }
+.compare-list { max-height: 50vh; overflow: auto; display: flex; flex-direction: column; gap: 8px; margin: 8px 0; }
+.compare-group { border: 1px solid var(--line); border-radius: 6px; padding: 4px 10px 8px; margin: 0; }
+.compare-group legend { color: var(--muted); font-size: 12px; padding: 0 4px; }
+.compare-item { display: flex; align-items: center; gap: 8px; padding: 3px 0; font-size: 13px; cursor: pointer; }
+.compare-item input { accent-color: #9d6bff; }
+.compare-count { margin-right: auto; color: var(--muted); font-size: 12px; align-self: center; }

@@ -23,7 +23,9 @@ import { Recogniser, type QuietResult } from "./recognise.ts";
 import { overlayKind } from "./outputs.ts";
 import { resultsFromDisk } from "./results.ts";
 import { gb, lineOf, MEMORY_WARN_BYTES, planOf, splitScript, splittable } from "./split.ts";
-import { RunView, type RunEvent, type RunState, type RunViewHost } from "./runview.ts";
+import { RunView, type Output, type RunEvent, type RunState, type RunViewHost } from "./runview.ts";
+import { LinkedFolders, linkingSupported } from "./linked.ts";
+import { CompareView, chooseOutputs, preselect, type Candidate } from "./compare.ts";
 import { Shell, words } from "./shell.ts";
 import { fitWhole, tokens, terminalOptions, useWebgl, whenFontReady } from "./termstyle.ts";
 import { chooseIn, type TuiMask, type TuiMessage, type TuiState } from "./tuilink.ts";
@@ -63,12 +65,19 @@ function hideProgress(): void {
 }
 
 // Cross-origin isolation, which shared wasm memory (threads) needs: a static host cannot set the
-// headers, so public/isolation.js adds them and the page reloads under it once.
+// headers, so a service worker adds them and the page reloads under it once. QSMxT's own worker
+// (public/qsmxt-sw.js, scope "./qsmxt": this page and qsmxt/) does what isolation.js does for the
+// site's other pages, and keeps the app for offline use (an installable app, qsmxt.webmanifest).
 async function isolate(): Promise<boolean> {
-  if (crossOriginIsolated) return true;
-  if (!("serviceWorker" in navigator)) return false;
+  if (!("serviceWorker" in navigator)) return crossOriginIsolated;
+  const register = () => navigator.serviceWorker.register(new URL("qsmxt-sw.js", document.baseURI), { scope: "./qsmxt" });
+  if (crossOriginIsolated) {
+    // Isolated already (the server's headers, or a worker): the app's worker for next time.
+    void register().catch((error) => console.warn("qsmxt: the offline service worker did not register", error));
+    return true;
+  }
   if (navigator.serviceWorker.controller && sessionStorage.getItem("qsmxt-isolation-reload")) return false;
-  await navigator.serviceWorker.register(new URL("isolation.js", document.baseURI), { scope: "./" });
+  await register();
   await navigator.serviceWorker.ready;
   sessionStorage.setItem("qsmxt-isolation-reload", "1");
   location.reload();
@@ -283,8 +292,28 @@ function filesMoved(from: string, to: string): void {
   }
 }
 
+/** The run and results views open now, by their tab's name (what Compare offers). */
+const openRunViews = new Map<RunView, string>();
+
+/** Compare: outputs of the open run and results views side by side (compare.ts). */
+async function compareOutputs(current: Output | undefined): Promise<void> {
+  const candidates: Candidate[] = [];
+  for (const [view, source] of openRunViews) {
+    for (const output of view.state.outputs) {
+      if (/\.nii(\.gz)?$/i.test(output.path) && vfs.exists(output.path)) candidates.push({ output, source });
+    }
+  }
+  if (candidates.length < 2) return toast("Nothing to compare yet: a run's outputs, or another run's results, are needed.", "info");
+  const picked = await chooseOutputs(candidates, preselect(candidates, current));
+  if (!picked) return;
+  compareCount++;
+  openView(`compare:${compareCount}`, `Compare ${compareCount}`, new CompareView(vfs, picked), picked.map((c) => c.output.path.split("/").pop()).join(" · "));
+}
+let compareCount = 0;
+
 /** Shows `view` in a panel that is not a file's (a run, an overlay, metadata). */
 function openView(key: string, name: string, view: View, note = ""): void {
+  if (view instanceof RunView) openRunViews.set(view, name);
   const panel = document.createElement("div");
   panel.className = "panel";
   const bar = document.createElement("div");
@@ -302,7 +331,10 @@ function openView(key: string, name: string, view: View, note = ""): void {
       shown: () => view.shown?.(),
       focus: () => view.focus?.(),
       get niivue() { return view.niivue; },
-      dispose: () => view.dispose?.(),
+      dispose: () => {
+        if (view instanceof RunView) openRunViews.delete(view);
+        view.dispose?.();
+      },
     },
   });
 }
@@ -318,6 +350,7 @@ function resultsHost(): Omit<RunViewHost, "changed"> {
     },
     tuiSection: (section) => tuiOn({ tab: "reconstruction", section }),
     note: (text) => toast(text, "info"),
+    compare: (current) => void compareOutputs(current),
   };
 }
 
@@ -1014,6 +1047,8 @@ function runFollower(): { event(json: string): void; readonly emitted: boolean }
 /** After a process ends: the explorer, and the NIfTI files it wrote when no run tab shows them. */
 function afterExit(process: WasiProcess, emitted: boolean): void {
   void explorer.refresh();
+  // A linked folder gets the results now, not after the usual wait.
+  void linked.flush();
   // A run in one process: what it took, beside its estimate (kept for calibrating the estimate).
   if (emitted && runView && !runView.state.saved && runView.state.finished) {
     const split = runView.state.peaks && Object.keys(runView.state.peaks).length > 0;
@@ -1391,12 +1426,69 @@ function openShell(): void {
   if (shell.busy) return jobs.newShell();
   dock.reopen("terminal");
 }
+// The TUI's settings as a file (pipeline_config.toml): out of the running TUI (save_config), and
+// into it (load_config), starting it when it is not running.
+const settingsInput = $<HTMLInputElement>("#settings-input");
+function importSettings(): void {
+  settingsInput.click();
+}
+settingsInput.addEventListener("change", () => {
+  const file = settingsInput.files?.[0];
+  settingsInput.value = "";
+  if (file) void importSettingsFile(file);
+});
+async function importSettingsFile(file: File): Promise<void> {
+  const path = `/tmp/qsmxt-settings/${file.name.replace(/[^\w.-]/g, "_")}`;
+  vfs.mkdirp("/tmp/qsmxt-settings");
+  vfs.writeFile(path, new Uint8Array(await file.arrayBuffer()));
+  tuiOn({ load_config: path });
+  toast(`Loading ${file.name} into the TUI…`, "info");
+}
+async function exportSettings(): Promise<void> {
+  const path = `/tmp/qsmxt-settings/export-${Date.now().toString(36)}.toml`;
+  vfs.mkdirp("/tmp/qsmxt-settings");
+  // The TUI's settings: the running TUI's, or a TUI started for it (with its saved settings).
+  const starting = !shell.tuiRunning;
+  tuiOn({ save_config: path });
+  // The TUI takes page messages every pass of its loop (about 0.1 s); starting takes longer.
+  for (let i = 0; i < (starting ? 300 : 30) && !vfs.exists(path); i++) await new Promise((r) => setTimeout(r, 100));
+  if (!vfs.exists(path)) return toast("The TUI did not write its settings: is it a version that can?", "info");
+  const link = document.createElement("a");
+  link.href = blobUrl(vfs.readFile(path), "application/toml");
+  link.download = "pipeline_config.toml";
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(link.href), 30000);
+  vfs.remove(path);
+}
+$("#tui-settings").addEventListener("click", (event) => {
+  event.stopPropagation();
+  document.querySelector(".layout-popup")?.remove();
+  const anchor = event.currentTarget as HTMLElement;
+  const menu = document.createElement("div");
+  menu.className = "context-menu layout-popup";
+  menu.role = "menu";
+  for (const [label, run] of [["Import settings…", importSettings], ["Export settings", () => void exportSettings()]] as const) {
+    const entry = button(label, "", () => { menu.remove(); run(); });
+    entry.role = "menuitem";
+    menu.append(entry);
+  }
+  const box = anchor.getBoundingClientRect();
+  menu.style.top = `${box.bottom + 4}px`;
+  menu.style.left = `${box.left}px`;
+  document.body.append(menu);
+  const dismiss = () => { menu.remove(); document.removeEventListener("click", dismiss); };
+  setTimeout(() => document.addEventListener("click", dismiss), 0);
+});
+
 const welcome = new Welcome({
   example: () => $<HTMLButtonElement>("#example").click(),
   uploadFiles: () => uploadInput.click(),
   uploadFolder: () => folderInput.click(),
+  linkFolder: linkingSupported() ? () => void linkFolder() : undefined,
   openTui,
   openShell,
+  importSettings,
+  exportSettings: () => void exportSettings(),
   found: () => [...recogniser.found.values()].sort((a, b) => b.changed - a.changed),
   card: (found) => guide.card(found),
   pending: () => recogniser.pending,
@@ -1466,12 +1558,56 @@ storeClear.addEventListener("click", async () => {
   if (!sure) return;
   // The tabs showing those files go too (their views would read files that are gone).
   for (const id of dock.ids()) if (id.startsWith("/data/") || id.startsWith("results:") || id.startsWith("run:") || id === MASK_PANEL) dock.close(id);
+  linked.disconnectAll();
   await store.clear();
   for (const [name] of vfs.list("/data")) vfs.remove(`/data/${name}`);
   await explorer.refresh();
   recogniser.scan();
   void showStoreUse();
   toast("Cleared the files stored in this browser.", "info");
+});
+
+// A folder on this computer to work in (linked.ts): read into /data/<folder>, changes written back.
+const linked = new LinkedFolders(vfs);
+linked.onNote = (text, kind) => toast(text, kind);
+const linkedBox = $("#linked-folders");
+linked.onChange = () => {
+  linkedBox.replaceChildren(...linked.list().map(({ name, connected }) => {
+    const b = document.createElement("button");
+    b.type = "button";
+    b.className = `link linked-folder${connected ? " connected" : ""}`;
+    b.textContent = connected ? `↔ ${name}` : `Reconnect ${name}`;
+    b.title = connected ? `/data/${name} is linked to ${name} on this computer: changes are written back to it. Click to write them now.`
+      : `Allow writing to ${name} on this computer again (files new there are read in, changes here are written back)`;
+    b.addEventListener("click", async () => {
+      if (connected) {
+        await linked.flush();
+        toast(`${name} on this computer is up to date.`, "info");
+      } else if (await linked.reconnect(name)) {
+        await explorer.refresh();
+        toast(`Reconnected ${name}.`, "info");
+      }
+    });
+    return b;
+  }));
+};
+async function linkFolder(): Promise<void> {
+  const name = await linked.pick();
+  if (!name) return;
+  await explorer.refresh();
+  recogniser.scan();
+  toast(`Working in ${name}: QSMxT sees it at /data/${name}, and writes results back to it.`, "info");
+}
+const linkButton = $<HTMLButtonElement>("#link-folder");
+linkButton.hidden = !linkingSupported();
+linkButton.addEventListener("click", () => void linkFolder());
+void storeOpened.then(() => linked.load()).then(() => {
+  const waiting = linked.list().filter((f) => !f.connected);
+  if (waiting.length === 1) {
+    const name = waiting[0].name;
+    toast(`${name} on this computer needs reconnecting before results are written back to it.`, "info",
+      { label: `Reconnect ${name}`, run: () => void linked.reconnect(name).then(() => explorer.refresh()) });
+  }
 });
 
 /** Reads /data back from the browser's storage, and resumes an example download cut short. */
@@ -1624,7 +1760,7 @@ window.addEventListener("focus", () => setTimeout(() => {
 }, 4000));
 
 // For automated tests: the file system and the shell.
-Object.assign(window as unknown as Record<string, unknown>, { qsmxt: { results: () => lastResults?.deref(), store, vfs, shell, terminal, openFile, dock, openPanel, designMask, maskPreview: () => maskPreview, VfsError, recogniser, guide, command, quiet, run: () => runView, jobs, tui, tuiState: () => tuiState, sendTui, showWelcome, explorer, buildBids: openBidsBuilder, bidsWizard: () => bidsWizard } });
+Object.assign(window as unknown as Record<string, unknown>, { qsmxt: { results: () => lastResults?.deref(), store, vfs, shell, terminal, openFile, dock, openPanel, designMask, maskPreview: () => maskPreview, VfsError, recogniser, guide, command, quiet, run: () => runView, jobs, tui, tuiState: () => tuiState, sendTui, showWelcome, explorer, buildBids: openBidsBuilder, bidsWizard: () => bidsWizard, linked, compareOutputs, exportSettings, importSettingsFile } });
 
 // Set up: the app shows (qsmxt.html hides it until now, so no unstyled frame is painted).
 document.body.classList.add("ready");

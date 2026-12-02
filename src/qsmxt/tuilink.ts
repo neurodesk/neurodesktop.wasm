@@ -12,6 +12,7 @@
  *       (null clears a field; setting bids_dir switches the input to BIDS)
  *   { "input_mode": "bids" | "nifti" | "dicom" | "example" }
  *   { "load_config": "/data/pipeline_config.toml" }          the file's settings onto the rows
+ *   { "save_config": "/tmp/settings.toml" }                   the rows' settings into the file
  *   { "flags": ["--qsm-algorithm", "rts", "--do-r2starmap"] } qsmxt run's flags onto the rows
  *   { "set_mask": "phase-quality,threshold:otsu,erode:1" }    or [sections], or
  *   { "set_mask": { "sections": [...], "combine": "or" | "and", "refine": ["erode:1"] } }
@@ -36,6 +37,7 @@ export interface TuiMessage {
   set?: { bids_dir?: string | null; output_dir?: string | null; config_file?: string | null };
   input_mode?: "bids" | "nifti" | "dicom" | "example";
   load_config?: string;
+  save_config?: string;
   flags?: string[];
   set_mask?: string | string[] | { sections?: string[]; combine?: "or" | "and"; refine?: string[] };
   tab?: "input" | "pipeline" | "reconstruction" | "execution" | "methods";

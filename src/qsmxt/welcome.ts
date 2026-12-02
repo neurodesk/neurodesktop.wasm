@@ -11,7 +11,13 @@ export interface WelcomeHost {
   example(): void;
   uploadFiles(): void;
   uploadFolder(): void;
+  /** Works in a folder on this computer (linked.ts), when the browser can. */
+  linkFolder?(): void;
   openTui(): void;
+  /** Loads a settings file (pipeline_config.toml) into the TUI. */
+  importSettings(): void;
+  /** Downloads the TUI's settings as pipeline_config.toml. */
+  exportSettings(): void;
   openShell(): void;
   /** What QSMxT recognised in /data, newest first. */
   found(): Found[];
@@ -118,6 +124,16 @@ export class Welcome {
       h.uploadFolder();
     });
     uploadText.append(folder);
+    if (h.linkFolder) {
+      const link = el("button", "welcome-folder", "or work in a folder on this computer");
+      link.type = "button";
+      link.title = "Its files are read in, and results are written back to it";
+      link.addEventListener("click", (event) => {
+        event.stopPropagation();
+        h.linkFolder?.();
+      });
+      uploadText.append(link);
+    }
     upload.append(icon("upload"), uploadText);
     upload.addEventListener("click", () => h.uploadFiles());
     upload.addEventListener("keydown", (event) => {
@@ -132,7 +148,7 @@ export class Welcome {
     tiles.append(
       tile("Try the example", "A 5-echo 3D GRE scan, about 100 MB", "example", () => h.example(), "example", true),
       upload,
-      tile("Open the TUI", "Choose every setting, then run", "tui", () => h.openTui(), "tui"),
+      this.tuiTile(),
       tile("Command line", "Type qsmxt commands", "shell", () => h.openShell(), "shell"),
     );
     start.append(el("h3", "", "Get started"), tiles);
@@ -177,6 +193,24 @@ export class Welcome {
     inner.append(hero, columns, tips, foot);
     this.element.append(inner);
     this.refresh();
+  }
+
+  /** The TUI's tile, with its settings file's import and export as quiet links inside it. */
+  private tuiTile(): HTMLElement {
+    const h = this.host;
+    const t = tile("Open the TUI", "Choose every setting, then run", "tui", () => h.openTui(), "tui");
+    const links = el("span", "welcome-tile-links");
+    for (const [label, run] of [["Import settings", () => h.importSettings()], ["Export settings", () => h.exportSettings()]] as const) {
+      const b = el("button", "welcome-folder", label);
+      b.type = "button";
+      b.addEventListener("click", (event) => {
+        event.stopPropagation();
+        run();
+      });
+      links.append(b);
+    }
+    t.querySelector(".welcome-tile-text")!.append(links);
+    return t;
   }
 
   /** "Your data": what is in /data now, as cards with their actions. */
