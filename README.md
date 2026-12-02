@@ -33,6 +33,25 @@ The build records the compressed disk blocks used by a real LXDE boot and puts t
 
 Both pages can mount a local folder at `/data/<name>` (Chrome or Edge). A web server started inside a container, such as `qsmbly start`, opens in a tab. The site's single service worker, `isolation.js`, imports `guest-proxy.js`, which forwards those requests to the page that runs the guest. The same worker sets the cross-origin isolation headers. Files in `/data` last only as long as the tab, unless they are in a mounted folder. User programs run on Unkernel's emulated arm64 CPU, so heavy numerical work is slower than native, and the first use of a tool downloads its files from CVMFS.
 
+### Modules shell
+
+The terminal on `containers.html` has two modes. **Container**, the default, is a shell inside the selected build. **Modules** is busybox `ash` in the base system, outside every container, starting in `/data`, with Lmod's `module` and `ml`:
+
+```sh
+module avail niimath          # every arm64 tool/version on CVMFS; D default, L loaded, W WebAssembly
+module spider fsl             # search; module spider fsl/6.0.7.24 lists its commands
+module load niimath fsl       # the newest builds; fsl/6.0.7.23 or fsl_6.0.7.23 pick a version
+module list                   # 1) niimath/1.0.20261016 (wasm)  2) fsl/6.0.7.24
+niimath mni152.nii.gz -s 1 s.nii.gz && fslstats s.nii.gz -M
+module unload fsl; module purge; ml   # ml alone lists, ml name loads, ml -name unloads
+```
+
+Loading a module prepares its container root once and puts a directory of wrappers on `PATH`, one for each command in the build's `commands.txt`, as transparent-singularity does. Each wrapper runs `chroot <root> /.singularity.d/actions/exec <command> "$@"` from the same directory, so arguments, exit status, stdin, stdout and stderr behave as for a local program, and pipes between tools work. `module` is a shell function that evals what the `_module` host command (`src/container/modules.ts`) prints. The loaded modules live in the shell's environment (`LOADEDMODULES`, `PATH`). A version with no arm64 build loads the nearest newer one, with a note. In the tool panel, "Load module" types `module load <tool>/<version>` for the selected build.
+
+Containers share only `/data`. Paths there are the same in every container, so pass files between tools through `/data`. Each container's `/tmp`, home and installed files are its own.
+
+Tools with an upstream-maintained WebAssembly build run on the page instead, in a Web Worker on the same `/data` files, when the loaded container has the same version: `niimath` from `@niivue/niimath` 1.4.20261114 (niimath v1.0.20261016) and `dcm2niix` from `@niivue/dcm2niix` 1.4.20261029 (dcm2niix v1.0.20261029). `module load` says which runner it uses, and `module list` marks these modules `(wasm)`. Whatever the WebAssembly build cannot do runs in the container: reading stdin, files outside `/data`, help and version output, and `dcm2niix -r` or `-g`. `NEURODESK_NO_WASM=1` always uses the container (`src/container/wasm.ts`).
+
 ## GitHub Pages
 
 The Pages workflow builds the arm64 guest and the site on pushes to `main`. It publishes the contents of `dist/`, including the guest image, as a GitHub Pages artifact. The image is generated in CI and stays out of Git. Set the Pages source to **GitHub Actions** when using this workflow in another repository.

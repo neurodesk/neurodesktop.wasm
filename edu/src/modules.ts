@@ -1,55 +1,13 @@
+import { KEEP, resolveModule, UNSET } from "../../src/container/modules.ts";
 import type { Build, ContainerRuntime } from "../../src/container/runtime.ts";
 
-/** Compares dotted versions numerically, part by part ("6.0.7.16" < "6.0.7.23"). */
-export function compareVersions(a: string, b: string): number {
-  const parts = (version: string) => version.replace(/^v/i, "").split(/[^0-9A-Za-z]+/).filter(Boolean);
-  const x = parts(a);
-  const y = parts(b);
-  for (let i = 0; i < Math.max(x.length, y.length); i++) {
-    const p = x[i] ?? "0";
-    const q = y[i] ?? "0";
-    const diff = /^\d+$/.test(p) && /^\d+$/.test(q) ? Number(p) - Number(q) : p.localeCompare(q);
-    if (diff) return Math.sign(diff);
-  }
-  return 0;
-}
-
-export interface Resolved {
-  build: Build;
-  /** Why this build differs from the one asked for, if it does. */
-  note?: string;
-}
-
-/** The arm64 build for `tool/version`: the same version, else the nearest newer one, else the newest. */
-export function resolveModule(name: string, tools: Map<string, Build[]>): Resolved {
-  const [tool, version] = name.split("/", 2);
-  const key = [...tools.keys()].find((candidate) => candidate.toLowerCase() === tool.toLowerCase());
-  const builds = key ? tools.get(key)! : [];
-  if (!builds.length) {
-    throw new Error(`${tool} has no arm64 build on Neurodesk yet, so it cannot run in the browser. It works in Neurodesk on a computer or in the cloud.`);
-  }
-  if (!version) return { build: builds[0] };
-  const exact = builds.find((build) => compareVersions(build.version, version) === 0);
-  if (exact) return { build: exact };
-  const newer = builds.filter((build) => compareVersions(build.version, version) > 0)
-    .sort((a, b) => compareVersions(a.version, b.version) || b.date.localeCompare(a.date));
-  const chosen = newer[0] ?? builds[0];
-  const available = [...new Set(builds.map((build) => build.version))].join(", ");
-  return {
-    build: chosen,
-    note: `Note: ${tool} ${version} has no arm64 build, so this page uses ${tool} ${chosen.version} (arm64 builds: ${available}). Results can differ slightly between versions.`,
-  };
-}
-
-// Programs a tool may list that would shadow the kernel's own.
-const KEEP = /^(python[0-9.]*|pip[0-9.]*|sh|bash|dash|env|conda|mamba|micromamba|jupyter.*|ipython[0-9]*|chroot|tar|curl|wget|datalad)$/;
+export { compareVersions, resolveModule, type Resolved } from "../../src/container/modules.ts";
 
 /** Wrapper scripts run a loaded tool's commands in that tool's container. */
 function wrapper(build: string): string {
   return `#!/bin/sh
 # Runs a command from ${build}, loaded with module.load, in its own container.
-exec env -u PYTHONPATH -u PYTHONHOME -u PYTHONSTARTUP -u LD_LIBRARY_PATH -u LD_PRELOAD -u CONDA_PREFIX \\
-  -u CONDA_DEFAULT_ENV -u CONDA_SHLVL -u CONDA_EXE -u CONDA_PYTHON_EXE -u VIRTUAL_ENV \\
+exec env ${UNSET.map((name) => `-u ${name}`).join(" ")} \\
   PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \\
   chroot /run/nd/containers/${build} /.singularity.d/actions/exec /bin/sh -c 'cd "$1" 2>/dev/null || cd /data; shift; exec "$@"' sh "$PWD" "\${0##*/}" "$@"
 `;
