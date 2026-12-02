@@ -101,7 +101,7 @@ export class Welcome {
     logo.alt = "";
     const heading = el("div");
     heading.append(el("h2", "welcome-title", "Welcome to QSMxT"),
-      el("p", "welcome-intro", "QSMxT runs entirely in your browser. Your files stay on your computer, in this tab's memory, until you download them."));
+      el("p", "welcome-intro", "QSMxT runs entirely in your browser. Your files stay on your computer, kept in this browser until you clear them."));
     hero.append(logo, heading);
 
     // Upload is one tile: the tile chooses files; a quiet link inside it chooses a folder.

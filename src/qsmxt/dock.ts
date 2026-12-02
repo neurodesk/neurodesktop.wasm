@@ -179,7 +179,7 @@ export class Dock {
       return this.handle(spec.id);
     }
     this.entries.set(spec.id, { spec, view, dirty: false, preview: !!spec.preview, tabs: existing?.tabs ?? new Set() });
-    const replaced = spec.preview ? this.previewIn(spec.position ? this.groupAt(spec.position) : this.contentTarget()) : undefined;
+    const replaced = spec.preview ? this.previewIn(spec.position ? this.groupAt(spec.position) : this.api.activeGroup ?? this.contentTarget()) : undefined;
     if (replaced) {
       // In the old preview's place: added after it, then the old one closes.
       const old = this.api.getPanel(replaced)!;
@@ -375,7 +375,7 @@ export class Dock {
   private add(spec: PanelSpec, index?: number): void {
     const found = spec.position ? this.position(spec.position) : this.defaultPosition(spec.id);
     const position = found && index !== undefined ? { ...found, index } : found;
-    const above = !spec.position && spec.id !== TERMINAL && !this.contentTarget();
+    const above = !spec.position && spec.id !== TERMINAL && !this.api.activeGroup && !this.contentTarget();
     this.api.addPanel({
       id: spec.id,
       component: "content",
@@ -409,6 +409,10 @@ export class Dock {
       const target = this.contentTarget();
       return target ? { referenceGroup: target, direction: "below" as const } : undefined;
     }
+    // A new tab goes where the user is: the active group (the Welcome tab's, after one of its
+    // buttons), else the group files open in; only with neither is a group split off.
+    const active = this.api.activeGroup;
+    if (active) return { referenceGroup: active, direction: "within" as const };
     const target = this.contentTarget();
     if (target) return { referenceGroup: target, direction: "within" as const };
     const terminal = this.api.getPanel(TERMINAL);

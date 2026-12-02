@@ -27,7 +27,7 @@ export interface Output {
   published: boolean;
 }
 
-interface Step {
+export interface Step {
   run: string;
   step: string;
   label: string;
@@ -44,6 +44,8 @@ export interface RunState {
   outputs: Output[];
   warnings: string[];
   finished?: { ok: boolean; error?: string; methods?: string; seconds: number };
+  /** Read back from a derivatives folder (results.ts) rather than followed as a run. */
+  saved?: boolean;
 }
 
 /** Outputs a viewer shows as the run goes. */
@@ -58,6 +60,43 @@ export interface RunViewHost {
   changed(state: RunState): void;
   /** Edits the run's mask in the TUI (its configuration loaded) with the Mask preview on the run. */
   tuneMask?(state: RunState, run: string): void;
+  /** Opens the TUI on a Reconstruction section (by its name in the TUI's sidebar). */
+  tuiSection?(section: string): void;
+  /** A short note for the user. */
+  note?(text: string): void;
+}
+
+/**
+ * What an output is, for the details strip under the timeline while it is selected: a sentence,
+ * and the TUI section whose settings shape it. Masks a later step makes from the brain mask say
+ * so; the brain mask itself is the Masking step's, which its Tune button edits.
+ */
+function explain(o: Output): [string, string | undefined] | undefined {
+  const by: Record<string, Record<string, [string, string | undefined]>> = {
+    mask: {
+      mask: ["The brain mask, made by the Masking settings (Tune edits them, with a live preview).", "Masking"],
+      unwrap: ["The brain mask, less the voxels whose phase could not be fitted reliably.", "Field map"],
+      bgremove: ["The brain mask, eroded by background-field removal.", "Background"],
+      invert: ["Where χ is computed: background-field removal's mask.", "Background"],
+      reference: ["Where χ is computed: background-field removal's mask.", "Background"],
+    },
+    phase: { scale_phase: ["Each echo's phase, scaled to radians.", undefined] },
+    magnitude: {
+      scale_phase: ["Each echo's magnitude, as acquired.", undefined],
+      inhomog: ["Each echo's magnitude, corrected for receive-coil inhomogeneity (used for masking).", "Masking"],
+      magnitude: ["The echoes' magnitudes combined (root sum of squares).", "Magnitude"],
+      unwrap: ["The magnitude the field map was fitted with.", "Field map"],
+    },
+    field: {
+      unwrap: [o.units === "Hz" ? "The total field (Hz): every echo's phase combined, unwrapped." : "The total field in ppm of the main field.", "Field map"],
+      bgremove: ["The local field: the total field less the background field from outside the brain mask.", "Background"],
+    },
+    chi: {
+      invert: ["Susceptibility from dipole inversion, before referencing.", "Inversion"],
+      reference: ["The susceptibility (χ) map, referenced: QSMxT's main result.", "Reference"],
+    },
+  };
+  return by[o.kind]?.[o.step ?? ""];
 }
 
 const NIFTI = /\.nii(\.gz)?$/i;
@@ -74,8 +113,8 @@ export function seconds(s: number): string {
 }
 
 /** The χ map among a run's outputs: the published one, else the last. */
-export function chiMap(state: RunState): Output | undefined {
-  const chis = state.outputs.filter((o) => o.kind === "chi" && NIFTI.test(o.path));
+export function chiMap(state: RunState, run?: string): Output | undefined {
+  const chis = state.outputs.filter((o) => o.kind === "chi" && NIFTI.test(o.path) && (!run || o.run === run));
   return chis.filter((o) => o.published).pop() ?? chis.pop();
 }
 
@@ -139,11 +178,34 @@ export class RunView implements View {
   private base: Output | undefined;
   private mask: Output | undefined;
 
-  constructor(private readonly host: RunViewHost, start: RunEvent) {
-    this.state = {
+  /** The run (subject, session, acquisition) shown, when there are several. */
+  private selected: string | undefined;
+  private readonly picker = el("div", "run-picker");
+  /** Under the timeline: what the selected output is (nothing when it has nothing to say). */
+  private readonly details = el("div", "run-details");
+  /** The output picked last (or shown by the run), which the details strip explains. */
+  private selectedOutput: Output | undefined;
+
+  /** A run as it happens (its `run_started` event), or results read back from disk (results.ts). */
+  constructor(private readonly host: RunViewHost, start: RunEvent | RunState) {
+    this.state = "event" in start ? {
       bidsDir: String(start.bids_dir ?? ""), outputDir: String(start.output_dir ?? ""),
       runs: (start.runs as string[]) ?? [], steps: [], outputs: [], warnings: [],
+    } : start;
+    this.selected = this.state.runs[0];
+    this.element.tabIndex = -1;
+    // [ and ]: the previous and next subject (run), while this view is in front and the keys are
+    // not typing somewhere (a row clicked is rebuilt, so focus may be back on the page itself).
+    this.onKey = (event: KeyboardEvent) => {
+      if (event.key !== "[" && event.key !== "]") return;
+      const active = document.activeElement;
+      const here = active === document.body || active === null || this.element.contains(active);
+      if (!here || !this.element.isConnected || !this.element.offsetParent) return;
+      if ((event.target as HTMLElement).closest?.("input, select, textarea, .xterm")) return;
+      event.preventDefault();
+      this.step(event.key === "]" ? 1 : -1);
     };
+    document.addEventListener("keydown", this.onKey);
     const side = el("div", "run-side");
     const head = el("div", "run-side-head");
     const follow = el("label", "run-follow");
@@ -153,7 +215,10 @@ export class RunView implements View {
     this.followBox.addEventListener("change", () => { this.following = this.followBox.checked; });
     follow.append(this.followBox, el("span", "switch"), el("span", "", "Follow the run"));
     head.append(el("h3", "", "Steps and outputs"), follow);
-    side.append(head, this.timeline);
+    if (this.state.saved) follow.hidden = true;
+    this.picker.hidden = true;
+    this.details.hidden = true;
+    side.append(head, this.picker, this.timeline, this.details);
     const main = el("div", "run-main");
     this.maskControl.element.hidden = true;
     this.caption.append(this.captionText, this.maskControl.element);
@@ -162,7 +227,87 @@ export class RunView implements View {
     body.append(main, side);
     this.summary.hidden = true;
     this.element.append(this.summary, body);
-    this.captionText.textContent = `Running QSM on ${this.state.runs.join(", ")}: the viewer shows each output as it is written.`;
+    this.captionText.textContent = this.state.saved ? "" : `Running QSM on ${this.state.runs.join(", ")}: the viewer shows each output as it is written.`;
+    this.renderPicker();
+    if (this.state.saved) {
+      this.renderSteps();
+      this.finish();
+    }
+  }
+
+  /** The subject (run) picker, when there are several: previous, a list (with a filter when long), next. */
+  private renderPicker(): void {
+    const runs = this.state.runs;
+    this.picker.hidden = runs.length < 2;
+    if (runs.length < 2) return;
+    const prev = el("button", "run-picker-step", "‹");
+    prev.type = "button";
+    prev.title = "Previous ( [ )";
+    prev.addEventListener("click", () => this.step(-1));
+    const next = el("button", "run-picker-step", "›");
+    next.type = "button";
+    next.title = "Next ( ] )";
+    next.addEventListener("click", () => this.step(1));
+    const select = el("select", "run-picker-select");
+    select.title = "The subject, session and acquisition shown";
+    const fill = (filter = "") => {
+      select.replaceChildren(...runs.filter((r) => r.toLowerCase().includes(filter.toLowerCase()) || r === this.selected).map((r) => {
+        const o = el("option", "", r.replace(/_/g, " · "));
+        o.value = r;
+        return o;
+      }));
+      select.value = this.selected ?? "";
+    };
+    fill();
+    select.addEventListener("change", () => this.select(select.value));
+    const row = el("div", "run-picker-row");
+    row.append(prev, select, next);
+    const children: HTMLElement[] = [row];
+    if (runs.length > 8) {
+      const filter = el("input", "run-picker-filter");
+      filter.type = "search";
+      filter.placeholder = `Filter ${runs.length} runs`;
+      filter.addEventListener("input", () => fill(filter.value));
+      children.push(filter);
+    }
+    this.picker.replaceChildren(...children);
+  }
+
+  private step(delta: number): void {
+    const runs = this.state.runs;
+    if (runs.length < 2) return;
+    const i = Math.max(0, runs.indexOf(this.selected ?? runs[0]));
+    this.select(runs[(i + delta + runs.length) % runs.length]);
+  }
+
+  /**
+   * Shows run `run`, with the same kind of output as before (the same step and name, and echo),
+   * and the same mask over it, so runs can be flicked through to compare.
+   */
+  private select(run: string): void {
+    if (run === this.selected) return;
+    const same = (o: Output | undefined) => o && this.state.outputs.find((x) => x.run === run && x.step === o.step && x.label === o.label
+      && echoOf(x.path) === echoOf(o.path) && x.units === o.units);
+    const base = same(this.base);
+    const mask = same(this.mask);
+    this.selected = run;
+    const select = this.picker.querySelector<HTMLSelectElement>(".run-picker-select");
+    if (select) select.value = run;
+    this.following = false;
+    this.followBox.checked = false;
+    const picked = this.selectedOutput;
+    this.base = base;
+    this.mask = mask;
+    const shown = base ?? mask ?? chiMap(this.state, run);
+    if (shown) this.show(shown);
+    // The mask over it too (showing a χ map alone clears it), and the same output's details.
+    if (base && mask) this.show(mask);
+    const again = same(picked);
+    if (again && again !== this.selectedOutput) {
+      this.selectedOutput = again;
+      this.renderSteps();
+    }
+    if (!shown) this.renderSteps();
   }
 
   get niivue(): View["niivue"] {
@@ -173,7 +318,10 @@ export class RunView implements View {
     this.viewer.shown?.();
   }
 
+  private readonly onKey: (event: KeyboardEvent) => void;
+
   dispose(): void {
+    document.removeEventListener("keydown", this.onKey);
     this.viewer.dispose?.();
   }
 
@@ -215,6 +363,15 @@ export class RunView implements View {
 
   /** Shows `output` in the viewer: a mask over the image below it, anything else on its own. */
   show(output: Output): void {
+    if (output.run !== this.selected && this.state.runs.length > 1) {
+      // Another run's output (following a run of several): its run is the one shown now.
+      if (this.base?.run !== output.run) this.base = undefined;
+      if (this.mask?.run !== output.run) this.mask = undefined;
+      this.selected = output.run;
+      const select = this.picker.querySelector<HTMLSelectElement>(".run-picker-select");
+      if (select) select.value = output.run;
+    }
+    this.selectedOutput = output;
     if (output.kind === "mask") this.mask = output;
     else {
       this.base = output;
@@ -263,14 +420,33 @@ export class RunView implements View {
     const s = this.state;
     const shown = new Set([this.base?.path, this.mask?.path].filter(Boolean));
     const used = new Set<Output>();
-    const items = s.steps.map((step) => {
+    const only = s.runs.length > 1 ? this.selected : undefined;
+    const items = s.steps.filter((step) => !only || step.run === only).map((step) => {
       const outputs = s.outputs.filter((o) => o.step === step.step && o.run === step.run);
       outputs.forEach((o) => used.add(o));
       return this.stepItem(step, outputs, shown);
     });
-    const rest = s.outputs.filter((o) => !used.has(o));
+    const rest = s.outputs.filter((o) => !used.has(o) && (!only || o.run === only));
     if (rest.length) items.push(this.stepItem(undefined, rest, shown));
     this.timeline.replaceChildren(...items);
+    this.renderDetails();
+  }
+
+  private renderDetails(): void {
+    const o = this.selectedOutput;
+    const about = o && explain(o);
+    this.details.hidden = !about;
+    if (!o || !about) return this.details.replaceChildren();
+    const [what, section] = about;
+    const text = el("p", "", what);
+    if (section && this.host.tuiSection) {
+      const go = el("button", "run-hint-link", section);
+      go.type = "button";
+      go.title = `Open the TUI on its ${section} section`;
+      go.addEventListener("click", () => this.host.tuiSection?.(section));
+      text.append(" Set in ", go, ".");
+    }
+    this.details.replaceChildren(el("strong", "", o.label), text);
   }
 
   private stepItem(step: Step | undefined, outputs: Output[], shown: Set<string | undefined>): HTMLElement {
@@ -330,7 +506,8 @@ export class RunView implements View {
       });
       row.append(chips);
     }
-    if (main.kind === "mask" && NIFTI.test(main.path) && this.host.tuneMask) {
+    // Tune: only the Masking step's own mask, which its settings make.
+    if (main.kind === "mask" && main.step === "mask" && NIFTI.test(main.path) && this.host.tuneMask) {
       const tune = el("button", "run-tune", "Tune");
       tune.type = "button";
       tune.title = "Load this run's settings into the TUI's Masking section and preview its mask beside it";
@@ -353,18 +530,24 @@ export class RunView implements View {
     const f = s.finished!;
     this.summary.hidden = false;
     const head = el("div", `run-summary-head ${f.ok ? "ok" : "failed"}`);
-    head.append(el("strong", "", f.ok ? `Done in ${seconds(f.seconds)}` : "QSM failed"));
+    const name = s.outputDir.replace(/^\/data\//, "");
+    head.append(el("strong", "", s.saved ? `Results · ${name}${s.runs.length > 1 ? ` · ${s.runs.length} runs` : ""}` : f.ok ? `Done in ${seconds(f.seconds)}` : "QSM failed"));
     const actions = el("span", "run-summary-actions");
-    const chi = chiMap(s);
+    const chi = chiMap(s, s.runs.length > 1 ? this.selected : undefined);
     const add = (label: string, run: () => void) => {
       const b = el("button", "", label);
       b.type = "button";
       b.addEventListener("click", run);
       actions.append(b);
     };
-    if (chi) add("View χ map", () => this.show(chi));
-    if (f.methods) add("Methods text", () => this.host.openFile(f.methods!, "view"));
-    if (s.outputDir) add("Download results", () => this.host.download(s.outputDir));
+    if (chi) add("View χ map", () => { const c = chiMap(s, this.selected) ?? chi; this.show(c); });
+    if (s.outputDir) add(s.runs.length > 1 ? "Download all" : "Download results", () => this.host.download(s.outputDir));
+    if (s.runs.length > 1) add("Download this run", () => {
+      // The run's subject folder (its published outputs and its workflow).
+      const published = s.outputs.find((o) => o.run === this.selected && o.published)?.path;
+      const subject = published?.match(/^(.*\/sub-[^/]+)\//)?.[1];
+      if (subject) this.host.download(subject);
+    });
     head.append(actions);
     this.summary.replaceChildren(head);
     if (!f.ok && f.error) this.summary.append(el("p", "run-error", f.error));
@@ -391,17 +574,30 @@ export class RunView implements View {
         const methods = el("details", "run-methods");
         const body = el("div", "markdown");
         body.innerHTML = DOMPurify.sanitize(marked.parse(text, { async: false }));
-        methods.append(el("summary", "", "Methods (written by QSMxT to methods.md)"), body);
+        const summary = el("summary", "", "Methods (written by QSMxT to methods.md)");
+        const copy = el("button", "run-copy", "Copy");
+        copy.type = "button";
+        copy.title = "Copy the methods text (Markdown, with its references)";
+        copy.addEventListener("click", (event) => {
+          event.preventDefault();
+          void navigator.clipboard?.writeText(text).then(() => this.host.note?.("Methods text copied"), () => this.host.note?.("Could not copy"));
+        });
+        summary.append(" ", copy);
+        methods.append(summary, body);
         this.summary.append(methods);
       } catch {}
     }
-    // The run lands on its χ map, at the top of the tab.
+    // The run lands on its χ map (the run shown's), at the top of the tab.
     if (chi) {
       this.following = true;
       this.followBox.checked = true;
-      this.show(chi);
+      this.show(chiMap(s, this.selected) ?? chi);
+      if (s.saved) {
+        this.following = false;
+        this.followBox.checked = false;
+      }
     }
     this.element.scrollTop = 0;
-    this.captionText.textContent = f.ok ? `Finished: ${this.captionText.textContent}` : this.captionText.textContent;
+    if (!s.saved) this.captionText.textContent = f.ok ? `Finished: ${this.captionText.textContent}` : this.captionText.textContent;
   }
 }

@@ -20,7 +20,8 @@ import { MaskPreview } from "./mask/preview.ts";
 import type { Spawn } from "./mask/server.ts";
 import { DataStore, storageUse } from "./persist.ts";
 import { Recogniser, type QuietResult } from "./recognise.ts";
-import { RunView, type RunEvent } from "./runview.ts";
+import { resultsFromDisk } from "./results.ts";
+import { RunView, type RunEvent, type RunViewHost } from "./runview.ts";
 import { Shell } from "./shell.ts";
 import { fitWhole, tokens, terminalOptions, useWebgl, whenFontReady } from "./termstyle.ts";
 import { chooseIn, type TuiMask, type TuiMessage, type TuiState } from "./tuilink.ts";
@@ -291,6 +292,41 @@ function openView(key: string, name: string, view: View, note = ""): void {
       dispose: () => view.dispose?.(),
     },
   });
+}
+
+/** What a run view needs of the page, live or read back from disk. */
+function resultsHost(): Omit<RunViewHost, "changed"> {
+  return {
+    vfs, openFile: (path, mode) => openFile(path, mode), download: (dir) => downloadZip(dir),
+    tuneMask: (state, run) => {
+      const config = `${state.outputDir}/pipeline_config.toml`;
+      designMask(state.bidsDir, { run, config: vfs.exists(config) ? config : undefined });
+    },
+    tuiSection: (section) => tuiOn({ tab: "reconstruction", section }),
+    note: (text) => toast(text, "info"),
+  };
+}
+
+/** A dataset's results as they are on disk (results.ts), in the run view: from Welcome and the file list. */
+function viewResults(deriv: string): void {
+  const state = resultsFromDisk(vfs, deriv);
+  if (!state) return toast(`No finished QSMxT runs in ${deriv.replace(/^\/data\//, "")} yet.`, "info");
+  const view = new RunView({ ...resultsHost(), changed: () => {} }, { ...state, saved: true });
+  const name = state.bidsDir.replace(/^\/data\//, "");
+  openView(`results:${deriv}`, `Results · ${name}`, view, deriv);
+  (window as unknown as { qsmxtResults?: RunView }).qsmxtResults = view;
+}
+
+/** The TUI with `message` (a section to open): the running one, or a new one started with it. */
+function tuiOn(message: TuiMessage): void {
+  dock.reopen("terminal");
+  if (shell.sendToTui(message)) {
+    terminal.focus();
+    return;
+  }
+  if (shell.busy) return toast("The TUI cannot start while a command runs in the terminal.", "info");
+  pendingTui = message;
+  shell.execute("qsmxt tui");
 }
 
 /** Opens a panel of another module's (e.g. a tool): see dock.ts for `PanelSpec`. */
@@ -925,14 +961,7 @@ function runFollower(): { event(json: string): void; readonly emitted: boolean }
       }
       emitted = true;
       if (event.event === "run_started") {
-        view = runView = new RunView({
-          vfs, openFile: (path, mode) => openFile(path, mode), download: (dir) => downloadZip(dir),
-          changed: (state) => guide.runChanged(state),
-          tuneMask: (state, run) => {
-            const config = `${state.outputDir}/pipeline_config.toml`;
-            designMask(state.bidsDir, { run, config: vfs.exists(config) ? config : undefined });
-          },
-        }, event);
+        view = runView = new RunView({ ...resultsHost(), changed: (state) => guide.runChanged(state) }, event);
         lastRunPanel = `run:${++runCount}`;
         openView(lastRunPanel, `QSM run ${runCount}`, view, `qsmxt run · ${event.output_dir}`);
         guide.runChanged(view.state);
@@ -1183,6 +1212,7 @@ const guide = new Guide({
   metadata: showMetadata, download: downloadZip,
   showRun: () => { if (dock.has(lastRunPanel)) dock.focus(lastRunPanel); },
   buildBids: (files, target) => openBidsBuilder(files, target),
+  viewResults: (deriv) => viewResults(deriv),
   tui,
 }, $("#banner"));
 

@@ -25,6 +25,8 @@ export interface GuideHost {
   metadata(path: string): void;
   download(dir: string): void;
   showRun(): void;
+  /** Opens the results view of a derivatives folder (`…/derivatives/qsmxt`). */
+  viewResults(deriv: string): void;
   /** Opens the BIDS builder on these NIfTI images, to write the dataset at `target`. */
   buildBids(files: string[], target: string): void;
 }
@@ -155,9 +157,7 @@ export class Guide {
     if (found?.kind === "nifti" || (!found && images.length && !inDataset)) return [["Build BIDS from these…", "", () => h.buildBids(images, niftiTarget(h.vfs, abs))]];
     if (!found) return [];
     if (found.kind === "results") {
-      const items: MenuItem[] = [["Download results (zip)", "", () => h.download(abs)]];
-      if (h.vfs.exists(`${abs}/methods.md`)) items.unshift(["Methods text", "", () => h.openFile(`${abs}/methods.md`, "view")]);
-      return items;
+      return [["View results", "", () => h.viewResults(abs)], ["Download results (zip)", "", () => h.download(abs)]];
     }
     if (found.kind === "dicom") {
       const target = bidsTarget(h.vfs, abs);
@@ -201,8 +201,10 @@ export class Guide {
     const h = this.host;
     const path = name(f.path);
     if (f.kind === "results") {
-      const actions: CardAction[] = [{ label: "Download results", run: () => h.download(f.path), primary: true }];
-      if (h.vfs.exists(`${f.path}/methods.md`)) actions.push({ label: "Methods text", run: () => h.openFile(`${f.path}/methods.md`, "view") });
+      const actions: CardAction[] = [
+        { label: "View results", run: () => h.viewResults(f.path), primary: true },
+        { label: "Download results", run: () => h.download(f.path) },
+      ];
       return { path, kind: "QSMxT results", detail: "Written by qsmxt run", tone: "ok", actions };
     }
     const kind = f.kind === "bids" ? "BIDS dataset" : f.kind === "dicom" ? "DICOM folder" : "Loose NIfTI";
