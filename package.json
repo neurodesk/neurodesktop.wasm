@@ -5,7 +5,7 @@
   "scripts": {
     "predev": "node scripts/pack-desktop.mjs public/images",
     "dev": "vite",
-    "build": "tsc --noEmit && vite build && node scripts/pack-desktop.mjs dist/images",
+    "build": "tsc --noEmit && vite build && node scripts/pack-desktop.mjs dist/images --publish",
     "check": "tsc --noEmit",
     "smoke:cvmfs": "node scripts/smoke-cvmfs.ts",
     "smoke:desktop-stream": "node scripts/smoke-desktop-stream.mjs",
