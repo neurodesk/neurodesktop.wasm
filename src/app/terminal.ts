@@ -25,6 +25,8 @@ export class ShellTerminal {
   private pty: Pty | undefined;
   private generation = 0;
   private restart: (() => void) | undefined;
+  private starting = false;
+  private pending: string[] = [];
 
   constructor(element: HTMLElement, options: ShellTerminalOptions = {}) {
     this.onOutput = options.onOutput;
@@ -51,10 +53,11 @@ export class ShellTerminal {
     return this.pty !== undefined;
   }
 
-  /** Types text into the shell, as if the user had. */
+  /** Types text into the shell, as if the user had; into the next shell while one is starting. */
   type(text: string): void {
     this.terminal.focus();
     if (this.pty) void this.pty.write(text);
+    else if (this.starting) this.pending.push(text);
   }
 
   /** Starts a shell from `open`, replacing the current one. */
@@ -64,6 +67,8 @@ export class ShellTerminal {
     this.pty = undefined;
     previous?.kill("HUP");
     this.restart = () => void this.start(label, open);
+    this.starting = true;
+    this.pending = [];
     this.terminal.reset();
     this.terminal.writeln(`\x1b[2mStarting a shell in ${label}. Your files are in /data.\x1b[0m`);
     try {
@@ -73,6 +78,8 @@ export class ShellTerminal {
         return;
       }
       this.pty = shell;
+      this.starting = false;
+      for (const text of this.pending.splice(0)) void shell.write(text);
       const decoder = new TextDecoder();
       await shell.output.pipeTo(new WritableStream({
         write: (bytes) => {
@@ -81,6 +88,7 @@ export class ShellTerminal {
         },
       }));
     } catch (error) {
+      if (generation === this.generation) this.starting = false;
       if (generation === this.generation) this.terminal.writeln(`\r\n\x1b[31m${errorText(error)}\x1b[0m`);
     }
     if (generation === this.generation) {

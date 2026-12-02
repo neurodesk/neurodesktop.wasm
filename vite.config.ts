@@ -63,6 +63,8 @@ export default defineConfig(({ command }) => ({
     },
   }],
   optimizeDeps: {
+    // Their workers and WebAssembly load through new URL(…, import.meta.url), which pre-bundling breaks.
+    exclude: ["@niivue/niimath", "@niivue/dcm2niix"],
     // Pre-bundle the workbench's entry points, or the dev server serves thousands of modules.
     include: [
       "@codingame/monaco-vscode-api",

@@ -42,6 +42,11 @@
           <div class="section-head">
             <h2>Terminal <span id="terminal-build" class="muted"></span></h2>
             <span id="ports" class="ports" title="Servers listening in the container"></span>
+            <span id="shell-mode" class="segmented" role="group" aria-label="Shell">
+              <span class="muted">Shell</span>
+              <button type="button" data-mode="container" aria-pressed="true" title="A shell inside the selected container">Container</button>
+              <button type="button" data-mode="modules" aria-pressed="false" title="A shell outside the containers, with module load to use several tools together">Modules</button>
+            </span>
             <button id="restart" type="button" disabled>Restart shell</button>
           </div>
           <div id="terminal"></div>
@@ -54,7 +59,10 @@
         <section id="tool" hidden>
           <div class="section-head">
             <h2 id="tool-name"></h2>
-            <button id="readme" type="button" title="Show this build's README">README</button>
+            <span class="tool-actions">
+              <button id="load-module" type="button" title="Load this build in the Modules shell">Load module</button>
+              <button id="readme" type="button" title="Show this build's README">README</button>
+            </span>
           </div>
           <select id="build" aria-label="Build"></select>
           <p id="tool-description" class="muted"></p>
