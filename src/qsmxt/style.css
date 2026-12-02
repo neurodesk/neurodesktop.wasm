@@ -1,5 +1,10 @@
 /* qsmxt.html: the shared app styles (../app/style.css), with the terminal as the main pane. */
 
+/* The terminals' font (termstyle.ts): JetBrains Mono 2.304 (latin, from @fontsource/jetbrains-mono
+   5.3.0), self-hosted with its licence, public/fonts/JetBrainsMono-OFL.txt (SIL OFL 1.1). */
+@font-face { font-family: "JetBrains Mono"; font-style: normal; font-weight: 400; font-display: block; src: url("/fonts/jetbrains-mono-400.woff2") format("woff2"); }
+@font-face { font-family: "JetBrains Mono"; font-style: normal; font-weight: 700; font-display: block; src: url("/fonts/jetbrains-mono-700.woff2") format("woff2"); }
+
 body.qsmxt { grid-template-rows: auto 1fr; }
 body.qsmxt header h1 { display: flex; align-items: center; gap: 8px; }
 body.qsmxt main { grid-template-columns: var(--sidebar-width, 270px) 5px minmax(0, 1fr); }
@@ -105,7 +110,12 @@ body.qsmxt #dock { grid-row: 2; min-height: 0; min-width: 0; }
 .dock-panel > .panel { position: absolute; inset: 0; }
 body.qsmxt #terminal-box { height: 100%; border-top: 0; }
 body.qsmxt #terminal-box .section-head { padding: 3px 10px; font-size: 12px; }
-body.qsmxt #terminal { min-height: 0; padding: 4px 0 0 6px; overflow: hidden; }
+body.qsmxt #terminal-box { background: var(--bg); }
+body.qsmxt #terminal { min-height: 0; padding: 8px 6px 4px 12px; overflow: hidden; background: var(--bg); }
+/* The pointer the TUI asks for over what is under the mouse (tui_cursor). */
+body.qsmxt #terminal[data-cursor="pointer"] .xterm-screen, body.qsmxt #terminal[data-cursor="pointer"] .xterm-screen canvas { cursor: pointer; }
+body.qsmxt #terminal[data-cursor="text"] .xterm-screen, body.qsmxt #terminal[data-cursor="text"] .xterm-screen canvas { cursor: text; }
+body.qsmxt #terminal[data-cursor="default"] .xterm-screen, body.qsmxt #terminal[data-cursor="default"] .xterm-screen canvas { cursor: default; }
 
 /* The next-step banner */
 .banner { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 7px 12px; border-bottom: 1px solid var(--line); background: #1a2233; font-size: 13px; }
@@ -284,7 +294,7 @@ dialog.choose .choose-list button { text-align: left; font: 12px var(--mono); }
 }
 
 /* Job tabs and extra shells (jobs.ts) */
-.job-view { display: grid; grid-template-rows: auto minmax(0, 1fr); height: 100%; background: #0d0f13; }
+.job-view { display: grid; grid-template-rows: auto minmax(0, 1fr); height: 100%; background: var(--bg); }
 .job-view:not(:has(.job-bar)) { grid-template-rows: minmax(0, 1fr); }
 .job-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 4px 8px; border-bottom: 1px solid var(--line); background: var(--panel); font-size: 12px; }
 .job-bar button { padding: 1px 9px; font-size: 12px; }
@@ -294,4 +304,4 @@ dialog.choose .choose-list button { text-align: left; font: 12px var(--mono); }
 .job-status.failed { color: var(--bad); }
 .job-status.stopped { color: var(--muted); }
 .job-command { flex: 1 1 200px; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--muted); font: 11.5px var(--mono); }
-.job-screen { min-height: 0; padding: 4px 0 0 6px; overflow: hidden; }
+.job-screen { min-height: 0; padding: 8px 6px 4px 12px; overflow: hidden; }

@@ -42,6 +42,8 @@ export interface TuiMessage {
   section?: string;
   run?: boolean;
   viewer?: boolean | { live?: boolean; busy?: boolean; preview?: boolean };
+  /** The page's colour tokens (termstyle.ts), each #rrggbb: the TUI is drawn in them. */
+  theme?: import("./termstyle.ts").Tokens;
   mask_stats?: TuiMaskStats;
   mask_error?: string;
 }
@@ -85,6 +87,8 @@ export interface TuiMask {
 
 export interface TuiState {
   event: "tui_state";
+  /** The messages this TUI takes (absent from TUIs before it was added). */
+  capabilities?: string[];
   tab: string;
   input_mode: string;
   bids_dir: string;

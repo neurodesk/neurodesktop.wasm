@@ -11,6 +11,7 @@
  */
 import { FitAddon } from "@xterm/addon-fit";
 import { Terminal } from "@xterm/xterm";
+import { terminalOptions, whenFontReady } from "./termstyle.ts";
 import { toast, toastChoice } from "../app/ui.ts";
 import type { View } from "../app/viewers.ts";
 import type { Dock, PanelSpec } from "./dock.ts";
@@ -40,15 +41,7 @@ export interface JobsHost {
 const RESET = "\x1b[0m";
 
 function newTerminal(): [Terminal, FitAddon] {
-  const term = new Terminal({
-    fontFamily: "ui-monospace, SFMono-Regular, Menlo, monospace",
-    fontSize: 13,
-    cursorBlink: true,
-    convertEol: true,
-    allowProposedApi: true,
-    scrollback: 5000,
-    theme: { background: "#0d0f13" },
-  });
+  const term = new Terminal(terminalOptions());
   const fit = new FitAddon();
   term.loadAddon(fit);
   return [term, fit];
@@ -192,6 +185,8 @@ abstract class TermView implements View {
     this.element.className = "job-view";
     this.screen.className = "job-screen";
     this.term.open(this.screen);
+    // The DOM renderer here: WebGL contexts are few, and the viewers need theirs.
+    whenFontReady(this.term, () => this.shown());
     jobs.host.decorate(this.term, cwd);
     new ResizeObserver(() => this.shown()).observe(this.screen);
   }

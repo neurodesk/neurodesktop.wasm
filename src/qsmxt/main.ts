@@ -24,6 +24,7 @@ import type { Spawn } from "./mask/server.ts";
 import { Recogniser, type QuietResult } from "./recognise.ts";
 import { RunView, type RunEvent } from "./runview.ts";
 import { Shell } from "./shell.ts";
+import { tokens, terminalOptions, useWebgl, whenFontReady } from "./termstyle.ts";
 import { chooseIn, type TuiMask, type TuiMessage, type TuiState } from "./tuilink.ts";
 import { resolvePath, splitPath, Vfs, VfsError } from "./vfs.ts";
 import { layeredView, layerStyle } from "./volumes.ts";
@@ -460,15 +461,7 @@ $("#example").addEventListener("click", async (event) => {
 
 // The terminal.
 
-const terminal = new Terminal({
-  fontFamily: "ui-monospace, SFMono-Regular, Menlo, monospace",
-  fontSize: 13,
-  cursorBlink: true,
-  convertEol: true,
-  allowProposedApi: true,
-  scrollback: 5000,
-  theme: { background: "#0d0f13" },
-});
+const terminal = new Terminal(terminalOptions());
 const fit = new FitAddon();
 terminal.loadAddon(fit);
 // The main terminal is a dock panel; closing it while something runs there asks first, and the
@@ -496,6 +489,9 @@ dock.define({
 });
 dock.restore(() => dock.reopen("terminal"));
 terminal.open(terminalElement);
+const webgl = useWebgl(terminal);
+terminalElement.dataset.renderer = webgl ? "webgl" : "dom";
+whenFontReady(terminal, refit);
 refit();
 new ResizeObserver(refit).observe(terminalElement);
 
@@ -607,23 +603,45 @@ layoutButton.addEventListener("click", (event) => {
 
 // File paths printed in a terminal open on click.
 const PATH = /(?:\/[\w.+@=-]+)+|[\w.+@=-]+(?:\/[\w.+@=-]+)*\.(?:nii(?:\.gz)?|json|svg|png|tsv|csv|txt|html|log|toml|md)\b/g;
+const URL_TEXT = /https?:\/\/[^\s"'<>│]+/g;
+/**
+ * Links in a terminal's text, the TUI's included: a file opens in the page (NiiVue, the editor),
+ * a folder under /data is shown in the file list, and a web address opens in a new browser tab.
+ */
 function linkPaths(term: Terminal, cwd: () => string): void {
  term.registerLinkProvider({
   provideLinks(y, callback) {
     const line = term.buffer.active.getLine(y - 1)?.translateToString(true) ?? "";
     const links: ILink[] = [];
-    for (const match of line.matchAll(PATH)) {
-      const text = match[0].replace(/[.,:;)]+$/, "");
-      const abs = resolvePath(cwd(), text);
-      const node = vfs.lookup(abs);
-      if (node?.kind !== "file") continue;
-      const start = match.index! + 1;
+    const add = (index: number, text: string, activate: () => void) => {
+      const start = index + 1;
       links.push({
         range: { start: { x: start, y }, end: { x: start + text.length - 1, y } },
         text,
         decorations: { pointerCursor: true, underline: true },
-        activate: () => openFile(abs),
+        activate: (event) => { event.preventDefault(); activate(); },
       });
+    };
+    const urls: [number, number][] = [];
+    for (const match of line.matchAll(URL_TEXT)) {
+      const text = match[0].replace(/[.,:;)\]]+$/, "");
+      urls.push([match.index!, match.index! + text.length]);
+      add(match.index!, text, () => window.open(text, "_blank", "noopener"));
+    }
+    for (const match of line.matchAll(PATH)) {
+      if (urls.some(([a, b]) => match.index! >= a && match.index! < b)) continue;
+      const text = match[0].replace(/[.,:;)]+$/, "");
+      const abs = resolvePath(cwd(), text);
+      const node = vfs.lookup(abs);
+      if (node?.kind === "file") add(match.index!, text, () => openFile(abs));
+      else if (node?.kind === "dir" && dataPath(abs) !== undefined) {
+        add(match.index!, text, () => {
+          const rel = dataPath(abs)!;
+          if (rel) explorer.expand(rel);
+          explorer.select(rel || undefined);
+          void explorer.refresh();
+        });
+      }
     }
     callback(links.length ? links : undefined);
   },
@@ -929,9 +947,15 @@ function showTuiState(state: TuiState | undefined): void {
     tuiLinked = true;
     const pending = pendingTui;
     pendingTui = undefined;
-    shell.sendToTui({ ...pending, viewer: pending?.viewer ?? true });
+    // And its colours, so the TUI is drawn in the page's (termstyle.ts). Only what this TUI says it
+    // takes is sent, so an older or newer qsmxt.wasm and the page still get on.
+    const can = new Set(state.capabilities ?? ["set", "input_mode", "load_config", "flags", "set_mask", "tab", "run"]);
+    const hello: TuiMessage = Object.fromEntries(Object.entries({ ...pending, theme: tokens(), viewer: pending?.viewer ?? true })
+      .filter(([key]) => can.has(key)));
+    if (Object.keys(hello).length) shell.sendToTui(hello);
   } else if (!state && tuiLinked) {
     tuiLinked = false;
+    delete terminalElement.dataset.cursor;
     lastTuiMask = undefined;
     maskPreview?.tuiGone();
   }
@@ -952,6 +976,7 @@ function followTui(json: string): void {
   }
   if (event.event === "tui_state") showTuiState(event as TuiState);
   else if (event.event === "tui_mask") followTuiMask(event as TuiMask);
+  else if (event.event === "tui_cursor") terminalElement.dataset.cursor = (event as { cursor?: string }).cursor ?? "default";
   else if (event.event === "tui_run_started") showTuiState(undefined);
 }
 
