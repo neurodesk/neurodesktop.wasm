@@ -20,6 +20,7 @@ import type { Vfs } from "../vfs.ts";
 import { CoverageChart, HistogramChart, short } from "./charts.ts";
 import { MaskServer, Superseded, type Histogram, type Preview, type Ready, type Spawn } from "./server.ts";
 import { MaskViewer, withVoxels, type CompareView } from "./viewer.ts";
+import { MaskControl } from "../maskcontrol.ts";
 import "./mask.css";
 
 export interface MaskPreviewHost {
@@ -306,15 +307,10 @@ export class MaskPreview implements View {
       this.viewer.outline = mode.value === "outline";
       this.viewer.setCompare(this.viewer.compare);
     });
-    const opacity = el("input", "mask-opacity");
-    opacity.type = "range";
-    opacity.min = "0";
-    opacity.max = "1";
-    opacity.step = "0.05";
-    opacity.value = String(this.viewer.opacity);
-    opacity.title = "Mask opacity";
-    opacity.addEventListener("input", () => this.viewer.setOpacity(Number(opacity.value)));
-    tools.append(mode, opacity, ...this.compareTools(), this.editTools());
+    // Show or hide the mask, and its opacity: the same control as the run view's.
+    const control = new MaskControl("qsmxt-preview-mask", { visible: true, opacity: this.viewer.opacity }, () => this.viewer.setOpacity(control.opacity));
+    this.viewer.setOpacity(control.opacity);
+    tools.append(mode, control.element, ...this.compareTools(), this.editTools());
 
     const charts = el("div", "mask-charts");
     charts.append(this.histogram.element, this.coverage.element);

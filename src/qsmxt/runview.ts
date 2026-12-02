@@ -4,6 +4,7 @@
  * written, shown in a NiiVue viewer that follows the run, and at the end a summary with the
  * methods text QSMxT wrote.
  */
+import { MaskControl } from "./maskcontrol.ts";
 import DOMPurify from "dompurify";
 import { marked } from "marked";
 import type { View } from "../app/viewers.ts";
@@ -87,6 +88,11 @@ export class RunView implements View {
   private readonly stepsList = el("ol", "run-steps");
   private readonly outputsList = el("ul", "run-outputs");
   private readonly caption = el("div", "run-caption");
+  private readonly captionText = el("span", "run-caption-text");
+  /** The mask over the image: shown or not, and how strongly; kept while outputs change. */
+  private readonly maskControl = new MaskControl("qsmxt-run-mask", { visible: true, opacity: 0.35 }, () => this.applyMask());
+  /** The mask's layer in the viewer, when one is drawn over an image. */
+  private maskLayer: number | undefined;
   private following = true;
   private base: Output | undefined;
   private mask: Output | undefined;
@@ -105,12 +111,14 @@ export class RunView implements View {
     follow.append(box, " Follow the run");
     side.append(el("h3", "", "Steps"), this.stepsList, el("h3", "", "Outputs"), follow, this.outputsList);
     const main = el("div", "run-main");
+    this.maskControl.element.hidden = true;
+    this.caption.append(this.captionText, this.maskControl.element);
     main.append(this.caption, this.viewer.element);
     const body = el("div", "run-body");
     body.append(main, side);
     this.summary.hidden = true;
     this.element.append(this.summary, body);
-    this.caption.textContent = `Running QSM on ${this.state.runs.join(", ")}: the viewer shows each output as it is written.`;
+    this.captionText.textContent = `Running QSM on ${this.state.runs.join(", ")}: the viewer shows each output as it is written.`;
   }
 
   get niivue(): View["niivue"] {
@@ -181,11 +189,22 @@ export class RunView implements View {
     const base = this.base && read(this.base, false);
     if (base) layers.push(base);
     const mask = this.mask && read(this.mask, !!base);
+    if (mask && base) mask.opacity = this.maskControl.opacity;
     if (mask) layers.push(mask);
     if (!layers.length) return;
+    this.maskLayer = mask && base ? layers.length - 1 : undefined;
+    this.maskControl.element.hidden = this.maskLayer === undefined;
     this.viewer.set(layers);
     const what = [this.base?.label, this.mask && this.base ? `${this.mask.label} (red)` : this.mask?.label].filter(Boolean).join(" with ");
-    this.caption.textContent = `${what}${this.base?.units ? ` · ${this.base.units}` : ""} · ${this.base?.run ?? this.mask?.run ?? ""}`;
+    this.captionText.textContent = `${what}${this.base?.units ? ` · ${this.base.units}` : ""} · ${this.base?.run ?? this.mask?.run ?? ""}`;
+  }
+
+  /** The mask control's setting on the mask drawn over the image. */
+  private applyMask(): void {
+    const nv = this.viewer.niivue;
+    if (this.maskLayer === undefined || !nv || !nv.volumes[this.maskLayer]) return;
+    nv.setOpacity(this.maskLayer, this.maskControl.opacity);
+    nv.updateGLVolume();
   }
 
   private addOutput(output: Output): void {
@@ -275,6 +294,6 @@ export class RunView implements View {
       } catch {}
     }
     if (chi && this.following) this.show(chi);
-    this.caption.textContent = f.ok ? `Finished: ${this.caption.textContent}` : this.caption.textContent;
+    this.captionText.textContent = f.ok ? `Finished: ${this.captionText.textContent}` : this.captionText.textContent;
   }
 }

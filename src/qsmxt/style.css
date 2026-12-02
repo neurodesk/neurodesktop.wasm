@@ -134,7 +134,26 @@ body.qsmxt #terminal[data-cursor="default"] .xterm-screen, body.qsmxt #terminal[
 .run-body { display: grid; grid-template-columns: minmax(0, 1fr) minmax(220px, 300px); min-height: 280px; }
 .run-main { display: grid; grid-template-rows: auto minmax(0, 1fr); min-height: 0; }
 .run-main .view-niivue { min-height: 260px; }
-.run-caption { padding: 4px 10px; color: var(--muted); font-size: 12px; }
+.run-caption { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 14px; padding: 4px 10px; color: var(--muted); font-size: 12px; }
+.run-caption-text { flex: 1 1 260px; min-width: 0; }
+
+/* The mask control (maskcontrol.ts): a switch and an opacity slider in the page's style. */
+.mask-control { display: inline-flex; align-items: center; gap: 8px; color: var(--text); font-size: 12px; }
+.mask-control[hidden] { display: none; }
+.mask-control-toggle { display: inline-flex; align-items: center; gap: 6px; cursor: pointer; user-select: none; }
+.mask-control-toggle input { position: absolute; opacity: 0; width: 1px; height: 1px; }
+.mask-control-switch { position: relative; width: 26px; height: 14px; border-radius: 7px; background: var(--raised); border: 1px solid var(--line); transition: background-color 0.15s; }
+.mask-control-switch::after { content: ""; position: absolute; top: 1px; left: 1px; width: 10px; height: 10px; border-radius: 50%; background: var(--muted); transition: transform 0.15s, background-color 0.15s; }
+.mask-control-toggle input:checked + .mask-control-switch { background: #5a2a2e; border-color: #ff6b6b; }
+.mask-control-toggle input:checked + .mask-control-switch::after { transform: translateX(12px); background: #ff8f8f; }
+.mask-control-toggle input:focus-visible + .mask-control-switch { outline: 2px solid #9d6bff; outline-offset: 2px; }
+.mask-control-slider { -webkit-appearance: none; appearance: none; width: 90px; height: 4px; border-radius: 2px; background: var(--raised); outline: none; }
+.mask-control-slider::-webkit-slider-thumb { -webkit-appearance: none; width: 12px; height: 12px; border-radius: 50%; background: #ff8f8f; border: 2px solid var(--bg); cursor: pointer; }
+.mask-control-slider::-moz-range-thumb { width: 10px; height: 10px; border-radius: 50%; background: #ff8f8f; border: 2px solid var(--bg); cursor: pointer; }
+.mask-control-slider:focus-visible { outline: 2px solid #9d6bff; outline-offset: 3px; }
+.mask-control.off .mask-control-slider, .mask-control.off .mask-control-value { opacity: 0.4; }
+.mask-control-value { min-width: 3ch; color: var(--muted); font-variant-numeric: tabular-nums; }
+@media (prefers-reduced-motion: reduce) { .mask-control-switch, .mask-control-switch::after { transition: none; } }
 .run-side { border-left: 1px solid var(--line); overflow: auto; padding: 0 10px 10px; font-size: 12px; }
 .run-side h3 { margin: 10px 0 4px; font-size: 12px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; }
 .run-steps, .run-outputs { margin: 0; padding-left: 18px; }
