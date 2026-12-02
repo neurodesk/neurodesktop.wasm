@@ -24,8 +24,13 @@ body.qsmxt #terminal { padding: 4px 0 0 6px; }
 .context-menu button.recognised span { color: #cdb4ff; }
 
 /* The next-step banner */
+/* Explicit rows: a hidden banner (display: none) must not shift the tabs and the terminal up a
+   row, which left the terminal 0 px tall (xterm then fits 1 row, and the TUI draws one line). */
 body.qsmxt #center { grid-template-rows: auto 0 minmax(0, 1fr); }
-body.qsmxt.has-tabs #center { grid-template-rows: auto minmax(200px, 55%) minmax(200px, 1fr); }
+body.qsmxt #banner { grid-row: 1; }
+body.qsmxt #tabs { grid-row: 2; }
+body.qsmxt #terminal-box { grid-row: 3; }
+body.qsmxt.has-tabs #center { grid-template-rows: auto minmax(200px, 48%) minmax(220px, 1fr); }
 .banner { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 7px 12px; border-bottom: 1px solid var(--line); background: #1a2233; font-size: 13px; }
 .banner[hidden] { display: none; }
 .banner.ok { background: #162a22; }
