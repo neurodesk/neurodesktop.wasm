@@ -102,6 +102,31 @@ export function looseNifti(dir: DirNode, path: string): string[] {
   return [...dir.children].filter(([name, node]) => node.kind === "file" && /\.nii(\.gz)?$/i.test(name)).map(([name]) => `${path}/${name}`).sort();
 }
 
+/**
+ * A folder of one subject per subfolder: no images of its own, two or more subfolders, each with
+ * NIfTI images and no folders of its own. Their images, together (nifti-convert takes the folder
+ * names as the subjects), or undefined when it is not such a folder.
+ */
+export function subjectFolders(dir: DirNode, path: string): string[] | undefined {
+  if (looseNifti(dir, path).length) return undefined;
+  const subdirs = [...dir.children].filter(([, n]) => n.kind === "dir") as [string, DirNode][];
+  if (subdirs.length < 2) return undefined;
+  const images: string[] = [];
+  for (const [name, sub] of subdirs) {
+    const own = looseNifti(sub, `${path}/${name}`);
+    if (!own.length || [...sub.children.values()].some((n) => n.kind === "dir")) return undefined;
+    images.push(...own);
+  }
+  return images.sort();
+}
+
+/** The loose NIfTI images a folder stands for: its own, or its subject subfolders' ([`subjectFolders`]). */
+export function niftiOf(vfs: Vfs, path: string): string[] {
+  const dir = vfs.lookup(path);
+  if (dir?.kind !== "dir") return [];
+  return subjectFolders(dir, path) ?? looseNifti(dir, path);
+}
+
 /** `arriving`: files are still being written there; it is looked at once they settle. */
 export type Status = "arriving" | "checking" | "done" | "failed";
 
@@ -438,9 +463,8 @@ export class Recogniser {
     const inside = (path: string) => writing.some((w) => path === w || (w !== "/data" && path.startsWith(`${w}/`)));
     const keepUnder = (path: string) => { for (const f of this.found.keys()) if (f === path || f.startsWith(`${path}/`)) seen.add(f); };
     // Loose NIfTI: images in a folder outside any BIDS dataset, DICOM folder or results.
-    const loose = (dir: DirNode, path: string) => {
+    const loose = (dir: DirNode, path: string, images = looseNifti(dir, path)) => {
       if (inside(path)) return keepUnder(path);
-      const images = looseNifti(dir, path);
       if (!images.length) return;
       seen.add(path);
       let newest = dir.mtime;
@@ -452,6 +476,9 @@ export class Recogniser {
       this.track(path, "nifti", { files: images.length, bytes, newest, dicom: 0 });
     };
     const visit = (dir: DirNode, path: string, parentDicom: boolean, inBids = false) => {
+      // One subject per subfolder: the folder is the candidate, not each subfolder.
+      const subjects = !inBids && !parentDicom && path !== "/data" ? subjectFolders(dir, path) : undefined;
+      if (subjects) return loose(dir, path, subjects);
       if (!inBids && !parentDicom) loose(dir, path);
       for (const [name, node] of dir.children) {
         if (node.kind !== "dir") continue;
@@ -543,7 +570,7 @@ export class Recogniser {
           result = found.kind === "bids"
             ? await this.quiet(["validate", path, "--json"])
             : found.kind === "nifti"
-              ? await this.quiet(["nifti-convert", ...looseNifti(this.vfs.lookup(path) as DirNode, path), niftiTarget(this.vfs, path), "--dry-run", "--json"])
+              ? await this.quiet(["nifti-convert", ...niftiOf(this.vfs, path), niftiTarget(this.vfs, path), "--dry-run", "--json"])
               : await this.quiet(["dicom-convert", path, `${path}-bids`, "--dry-run", "--json"]);
         } catch (error) {
           // The check itself failed (QSMxT could not start): the folder says so, and the rest go on.

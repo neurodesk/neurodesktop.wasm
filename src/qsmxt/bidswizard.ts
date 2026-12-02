@@ -216,14 +216,46 @@ export class BidsWizard implements View {
       el("thead", {}, el("tr", {}, ...["Image", "Part", "Subject", "Session", "Run", "Echo", "Echo time", `Becomes (in ${rel(this.target)})`, ""].map((h) => el("th", { textContent: h })))),
       el("tbody", {}, ...rows));
     const notMissing = r.problems;
+    // Several subjects whose images are all marked as one: each file's subject from its folder
+    // (when the images are in several) or its name's prefix (before the first _ or -).
+    const bySubject = this.subjectsFromNames();
+    const bulk = bySubject ? el("div", { className: "bw-row" },
+      btn(`Subjects from ${bySubject.from} (${bySubject.count})`, () => {
+        r.files.forEach((f, i) => {
+          const sub = bySubject.subjects[i];
+          if (!sub || f.sub === sub) return;
+          f.sub = sub;
+          (this.sources[i] ??= {}).sub = { from: "user", confidence: "high" };
+        });
+        this.recheck();
+      }, "", `Set each image's subject from its ${bySubject.from === "folders" ? "folder's name" : "file name's prefix"}`)) : "";
     return el("div", { className: "bw-body" },
       el("p", { textContent: "This is where QSMxT would put each image. Change anything that is wrong; QSMxT checks the mapping again after each change. Guesses marked ⚠ rest on little evidence." }),
+      bulk,
       el("div", { className: "bw-table-box" }, table),
       issueList("To fix", notMissing, "bad"),
       issueList("Check", r.ambiguous, "warn"),
       r.missing.length ? el("p", { className: "muted", textContent: `Still missing: ${r.missing.map((m) => m.what.replace("_", " ")).join(", ")}. The next step asks for it.` }) : "",
       el("div", { className: "bw-previews" }),
       el("div", { className: "bw-actions" }, btn("Back", () => this.go(0)), btn("Next: details", () => this.go(2), "primary")));
+  }
+
+  /**
+   * Each image's subject from its folder (when the images are in two or more) or its file name's
+   * prefix (when there are two or more), as BIDS labels; undefined when that gives one subject, or
+   * the mapping already has as many.
+   */
+  private subjectsFromNames(): { from: "folders" | "file names"; count: number; subjects: string[] } | undefined {
+    const files = this.report?.files ?? [];
+    const label = (s: string) => s.replace(/^sub-/i, "").replace(/[^A-Za-z0-9]/g, "");
+    const folders = files.map((f) => label(f.path.split("/").slice(-2, -1)[0] ?? ""));
+    const prefixes = files.map((f) => label(f.path.split("/").pop()!.split(/[_-]/)[0] ?? ""));
+    const have = new Set(files.map((f) => f.sub)).size;
+    for (const [from, subjects] of [["folders", folders], ["file names", prefixes]] as const) {
+      const count = new Set(subjects.filter(Boolean)).size;
+      if (count > 1 && count > have && subjects.every(Boolean)) return { from, count, subjects };
+    }
+    return undefined;
   }
 
   /** Writes the mapping as the user left it, and has QSMxT check it again (targets, problems). */

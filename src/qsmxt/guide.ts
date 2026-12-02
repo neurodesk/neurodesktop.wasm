@@ -6,7 +6,7 @@
  */
 import type { Badge, MenuItem } from "../app/explorer.ts";
 import type { Entry } from "../app/files.ts";
-import { bidsSummary, dicomSummary, looseNifti, niftiCounts, niftiRole, niftiTarget, type Found, type Recogniser } from "./recognise.ts";
+import { bidsSummary, dicomSummary, looseNifti, niftiCounts, niftiOf, niftiRole, niftiTarget, subjectFolders, type Found, type Recogniser } from "./recognise.ts";
 import { chiMap, seconds, type RunState } from "./runview.ts";
 import type { TuiState } from "./tuilink.ts";
 import type { DirNode, Vfs } from "./vfs.ts";
@@ -76,6 +76,13 @@ export interface DataCard {
   detail: string;
   tone: "ok" | "warn" | "busy" | "info";
   actions: CardAction[];
+}
+
+/** How many subject subfolders a loose-NIfTI folder has (0: its images are its own). */
+function subjectCount(vfs: Vfs, path: string): number {
+  const dir = vfs.lookup(path);
+  if (dir?.kind !== "dir" || !subjectFolders(dir, path)) return 0;
+  return [...dir.children.values()].filter((n) => n.kind === "dir").length;
 }
 
 function name(path: string): string {
@@ -234,7 +241,7 @@ export class Guide {
     }
     if (f.status === "failed") return { path, kind, detail: `⚠ ${f.error ?? "no phase images"}`, tone: "warn", actions: [] };
     return { path, kind, detail: niftiCounts(f.report).text, tone: "info",
-      actions: [{ label: "Build BIDS…", run: () => h.buildBids(looseNifti(h.vfs.lookup(f.path) as DirNode, f.path), niftiTarget(h.vfs, f.path)), primary: true }] };
+      actions: [{ label: subjectCount(h.vfs, f.path) ? `Build BIDS from all ${subjectCount(h.vfs, f.path)} subfolders…` : "Build BIDS…", run: () => h.buildBids(niftiOf(h.vfs, f.path), niftiTarget(h.vfs, f.path)), primary: true }] };
   }
 
   /** The BIDS datasets ready for QSM. */
@@ -377,7 +384,7 @@ export class Guide {
         return {
           tone: "info",
           parts: [`These look like unorganised NIfTI files (${c.text} in ${name(f.path)}). Turn them into a BIDS dataset?`,
-            ["Build BIDS…", () => h.buildBids(looseNifti(h.vfs.lookup(f.path) as DirNode, f.path), target)]],
+            [subjectCount(h.vfs, f.path) ? `Build BIDS from all ${subjectCount(h.vfs, f.path)} subfolders…` : "Build BIDS…", () => h.buildBids(niftiOf(h.vfs, f.path), target)]],
         };
       }
       if (f.kind === "dicom") {
