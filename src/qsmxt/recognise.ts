@@ -102,11 +102,24 @@ export function looseNifti(dir: DirNode, path: string): string[] {
   return [...dir.children].filter(([name, node]) => node.kind === "file" && /\.nii(\.gz)?$/i.test(name)).map(([name]) => `${path}/${name}`).sort();
 }
 
+/** `arriving`: files are still being written there; it is looked at once they settle. */
+export type Status = "arriving" | "checking" | "done" | "failed";
+
 export type Found =
-  | { kind: "bids"; path: string; status: "checking" | "done" | "failed"; report?: ValidateReport; error?: string; changed: number }
-  | { kind: "dicom"; path: string; status: "checking" | "done" | "failed"; report?: DicomReport; error?: string; changed: number; files: number }
+  | { kind: "bids"; path: string; status: Status; report?: ValidateReport; error?: string; changed: number }
+  | { kind: "dicom"; path: string; status: Status; report?: DicomReport; error?: string; changed: number; files: number }
   | { kind: "results"; path: string; changed: number }
-  | { kind: "nifti"; path: string; status: "checking" | "done" | "failed"; report?: NiftiReport; error?: string; changed: number; files: number };
+  | { kind: "nifti"; path: string; status: Status; report?: NiftiReport; error?: string; changed: number; files: number };
+
+/** Something writing under /data (a download, an upload, a command), until `done`. */
+export interface Activity {
+  /** What it is doing now, for the banner and badges ("Downloading example data… 3/20 files"). */
+  update(label: string): void;
+  done(): void;
+}
+
+/** How long /data must be free of writes before what changed is looked at. */
+const QUIET_MS = 1500;
 
 export interface QuietResult {
   code: number;
@@ -205,8 +218,10 @@ export function niftiTarget(vfs: Vfs, dir: string): string {
 }
 
 /**
- * Watches /data and keeps what each folder was recognised as. QSMxT is asked about a folder once
- * its files have stopped changing for a moment, one folder at a time.
+ * Watches /data and keeps what each folder was recognised as. QSMxT is asked about a folder only
+ * once nothing is writing there: no activity under way (a download, an upload, a command) and no
+ * write for a moment ([`QUIET_MS`]). Until then a folder that changed is `arriving`, so the
+ * banner and badges hold steady instead of flipping between states as files appear.
  */
 export class Recogniser {
   readonly found = new Map<string, Found>();
@@ -215,9 +230,64 @@ export class Recogniser {
   private working = false;
   private timer: ReturnType<typeof setTimeout> | undefined;
   private listeners: (() => void)[] = [];
+  private activities = new Map<number, string>();
+  private words = new Map<number, string>();
+  private nextActivity = 1;
+  private lastWrite = 0;
+  /** An activity ended and its files have not been looked at yet. */
+  private afterActivity = false;
 
   constructor(private readonly vfs: Vfs, private readonly quiet: Quiet) {
-    vfs.onChange((path) => { if (path.startsWith("/data")) this.soon(); });
+    vfs.onChange((path) => {
+      if (!path.startsWith("/data")) return;
+      this.lastWrite = performance.now();
+      this.soon(QUIET_MS);
+    });
+  }
+
+  /**
+   * Starts an activity that writes under /data: nothing changed is assessed until it is done.
+   * `word` is what a folder's badge says meanwhile ("Downloading…").
+   */
+  activity(label: string, word = "Files arriving…"): Activity {
+    const id = this.nextActivity++;
+    this.activities.set(id, label);
+    this.words.set(id, word);
+    this.updated();
+    return {
+      update: (text) => {
+        if (!this.activities.has(id)) return;
+        this.activities.set(id, text);
+        this.updated();
+      },
+      done: () => {
+        this.words.delete(id);
+        if (!this.activities.delete(id)) return;
+        this.lastWrite = performance.now();
+        this.afterActivity = true;
+        this.updated();
+        this.soon(QUIET_MS);
+      },
+    };
+  }
+
+  /** What is writing under /data now (the latest activity), or while files settle, a word for it. */
+  get busy(): string | undefined {
+    const labels = [...this.activities.values()];
+    if (labels.length) return labels[labels.length - 1];
+    if (this.afterActivity) return "Looking at the new files…";
+    if ([...this.found.values()].some((f) => f.kind !== "results" && f.status === "arriving")) return "Waiting for the files to settle…";
+    return undefined;
+  }
+
+  /** A folder's badge while its files arrive. */
+  get busyWord(): string {
+    return [...this.words.values()].pop() ?? "Files arriving…";
+  }
+
+  /** Whether files may still be arriving: an activity, or a write too recent. */
+  private get settling(): boolean {
+    return this.activities.size > 0 || performance.now() - this.lastWrite < QUIET_MS;
   }
 
   onUpdate(listener: () => void): void {
@@ -280,19 +350,39 @@ export class Recogniser {
         visit(node, child, parentDicom, inBids);
       }
     };
+    const settling = this.settling;
+    this.holding = settling;
+    if (!settling) this.afterActivity = false;
     visit(root, "/data", false);
     for (const path of [...this.found.keys()]) if (!seen.has(path)) {
       this.found.delete(path);
       this.signatures.delete(path);
     }
     this.updated();
+    if (settling) {
+      // Looked at again when the writes stop (an activity's end schedules it too).
+      if (!this.activities.size) this.soon(Math.max(100, QUIET_MS - (performance.now() - this.lastWrite)));
+      return;
+    }
     void this.work();
   }
+
+  /** Set during a scan while files may still be arriving: what changed waits. */
+  private holding = false;
 
   private track(path: string, kind: "bids" | "dicom" | "nifti", s: Summary): void {
     const signature = `${kind}:${s.files}:${s.bytes}:${s.newest}`;
     const before = this.found.get(path);
     if (this.signatures.get(path) === signature && before?.kind === kind) return;
+    if (this.holding) {
+      // Not assessed yet (no signature kept): files are still arriving.
+      if (before?.kind !== kind || before.status !== "arriving") {
+        this.found.set(path, kind === "bids"
+          ? { kind, path, status: "arriving", changed: s.newest }
+          : { kind, path, status: "arriving", changed: s.newest, files: kind === "dicom" ? s.dicom : s.files });
+      }
+      return;
+    }
     this.signatures.set(path, signature);
     this.found.set(path, kind === "bids"
       ? { kind, path, status: "checking", changed: s.newest }
@@ -311,6 +401,11 @@ export class Recogniser {
     this.working = true;
     try {
       for (let path = this.queue.shift(); path; path = this.queue.shift()) {
+        // Writes started again: what is left waits for them to settle (the next scan queues it).
+        if (this.settling) {
+          this.queue.unshift(path);
+          break;
+        }
         const found = this.found.get(path);
         if (!found || found.kind === "results") continue;
         const signature = this.signatures.get(path);

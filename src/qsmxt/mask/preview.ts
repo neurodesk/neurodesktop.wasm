@@ -1,0 +1,451 @@
+/**
+ * The Mask preview panel: NiiVue beside the TUI, showing the mask the TUI's Masking section holds.
+ * The TUI is where the mask is edited; this panel follows it (tuilink.ts). Each `tui_mask` event
+ * carries the TUI's whole configuration; the panel previews it with `qsmxt mask preview` (kept
+ * running, so the expensive bases such as BET or a DL mask are kept between previews) when the
+ * TUI asks (its `p`), on every change while live preview is on (its `l`), or after a change made
+ * here. What the preview found goes back to the TUI (`mask_stats`), which shows it next to the
+ * settings; a failure goes to the TUI's footer (`mask_error`).
+ *
+ * The panel keeps the visual tools a terminal cannot offer: filled or outlined mask and its
+ * opacity, the histogram whose threshold line can be dragged (the new value is set in the TUI,
+ * which stays the source of truth), the per-slice coverage (click to go to a slice), pin and
+ * compare (Dice, flicker), and painting a mask by hand, which the TUI is told to use
+ * (`--use-custom-masks`).
+ */
+import { toast } from "../../app/ui.ts";
+import type { View } from "../../app/viewers.ts";
+import type { TuiMask, TuiMessage } from "../tuilink.ts";
+import type { Vfs } from "../vfs.ts";
+import { CoverageChart, HistogramChart, short } from "./charts.ts";
+import { MaskServer, Superseded, type Histogram, type Preview, type Ready, type Spawn } from "./server.ts";
+import { MaskViewer, withVoxels, type CompareView } from "./viewer.ts";
+import "./mask.css";
+
+export interface MaskPreviewHost {
+  vfs: Vfs;
+  spawn: Spawn;
+  /** Hands the running TUI a message; false when no TUI is running. */
+  sendTui(message: TuiMessage): boolean;
+  /** Opens (or focuses) the TUI on its Masking section, with live preview on. */
+  editInTui(bidsDir: string | undefined): void;
+}
+
+function el<K extends keyof HTMLElementTagNameMap>(tag: K, className = "", text = ""): HTMLElementTagNameMap[K] {
+  const element = document.createElement(tag);
+  if (className) element.className = className;
+  if (text) element.textContent = text;
+  return element;
+}
+
+function action(label: string, title: string, run: () => void, className = ""): HTMLButtonElement {
+  const b = el("button", className, label);
+  b.type = "button";
+  b.title = title;
+  b.addEventListener("click", run);
+  return b;
+}
+
+function errorText(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+/** The recipe in a line: the sections (and how they combine), then the steps after combining. */
+export function recipeText(m: TuiMask): string {
+  const sections = m.mask ?? [];
+  if (!sections.length) return "no mask";
+  let text = sections.join(m.combine === "and" ? " ∩ " : " ∪ ");
+  if (m.refine?.length) text += ` → ${m.refine.join(", ")}`;
+  return text;
+}
+
+let sessions = 0;
+
+export class MaskPreview implements View {
+  readonly element = el("div", "mask-preview");
+  get niivue() { return this.viewer.nv; }
+  private readonly dir = `/tmp/qsmxt-mask/${++sessions}`;
+  private readonly viewer = new MaskViewer();
+  private readonly histogram: HistogramChart;
+  private readonly coverage: CoverageChart;
+  private readonly headline = el("div", "mask-headline", "Mask preview");
+  private readonly status = el("div", "mask-status", "Waiting for the TUI's mask settings…");
+  private readonly stats = el("div", "mask-stats");
+  private readonly runSelect = el("select", "mask-run");
+  private readonly live = el("input");
+  private readonly editButton: HTMLButtonElement;
+  private readonly useRecipe: HTMLButtonElement;
+  private server: MaskServer | undefined;
+  private serverDir = "";
+  private ready: Ready | undefined;
+  private state: TuiMask | undefined;
+  private last: Preview | undefined;
+  private lastHistogram: Histogram | undefined;
+  private timer: ReturnType<typeof setTimeout> | undefined;
+  private run: string | undefined;
+  private preferredRun: string | undefined;
+  private imageShown = false;
+  private seenRequest = -1;
+  /** Events up to this request are older than a message just sent to the TUI: they wait. */
+  private holdUpTo: number | undefined;
+  private previewedKey: string | undefined;
+  /** A change made here: preview once the TUI has it, live or not. */
+  private wantNext = false;
+  private dragSent = 0;
+  private pinnedLabel = "";
+  private pinnedStats: Preview["stats"] | undefined;
+  private shownVoxels = 0;
+  private shownEdited = false;
+
+  constructor(private readonly host: MaskPreviewHost) {
+    host.vfs.mkdirp(this.dir);
+    this.histogram = new HistogramChart((value, done) => this.dragThreshold(value, done));
+    this.coverage = new CoverageChart((z) => this.viewer.goToSlice(z));
+    this.viewer.onSlice = (z) => this.coverage.mark(z);
+    this.editButton = action("Edit mask settings", "The mask is edited in the TUI: open it on its Masking section, with live preview on", () => host.editInTui(this.state?.bids_dir || this.serverDir || undefined), "primary");
+    this.useRecipe = action("Use the recipe", "Stop using the mask edited by hand: the TUI's recipe makes the mask again", () => this.tell({ flags: ["--use-custom-masks="] }));
+    this.useRecipe.hidden = true;
+    this.layout();
+  }
+
+  private get maskPath(): string {
+    return `${this.dir}/mask.nii`;
+  }
+
+  private get imagePath(): string {
+    return `${this.dir}/image.nii`;
+  }
+
+  shown(): void {
+    this.viewer.shown();
+    this.histogram.draw();
+    this.coverage.draw();
+  }
+
+  dispose(): void {
+    clearTimeout(this.timer);
+    this.server?.close();
+    this.viewer.dispose();
+    try {
+      this.host.vfs.remove(this.dir);
+    } catch {}
+  }
+
+  /** Previews this run of the dataset (a run's key), when it has one. */
+  preferRun(run: string | undefined): void {
+    this.preferredRun = run;
+    if (run && this.ready?.runs.includes(run) && run !== this.run) {
+      this.run = this.runSelect.value = run;
+      this.imageShown = false;
+      this.schedule(0);
+    }
+  }
+
+  /**
+   * A message that asks the TUI for a preview (`viewer.preview`) has just gone: events from before
+   * it (`request` up to `request`) are not previewed, the one that answers it is.
+   */
+  awaitRequest(request: number | undefined): void {
+    this.holdUpTo = request ?? -1;
+    clearTimeout(this.timer);
+  }
+
+  /** The TUI's mask settings changed (`tui_mask`): previews when it is due. */
+  follow(event: TuiMask): void {
+    if (this.holdUpTo !== undefined) {
+      if (event.request <= this.holdUpTo) return;
+      this.holdUpTo = undefined;
+    }
+    const before = this.state;
+    this.state = event;
+    this.live.checked = event.live;
+    this.live.disabled = false;
+    this.editButton.textContent = event.focus ? "Mask settings are open in the TUI" : "Edit mask settings";
+    this.headline.textContent = `Mask: ${recipeText(event)}`;
+    this.headline.title = [...(event.mask ?? []).map((s) => `--mask ${s}`), ...(event.refine ?? []).map((s) => `--mask-refine ${s}`)].join(" ");
+    const asked = event.request !== this.seenRequest;
+    this.seenRequest = event.request;
+    const changed = event.key !== this.previewedKey;
+    const due = asked || this.wantNext || (event.live && changed);
+    if (!due) {
+      if (changed && this.last) this.setStatus("The TUI's mask settings changed: press p in the TUI (or turn live preview on) to update", "");
+      return;
+    }
+    // A run of live changes waits for a pause; a request goes at once.
+    this.schedule(!before || asked ? 0 : 150);
+  }
+
+  /** The TUI has gone: the panel keeps the last preview and offers to open it again. */
+  tuiGone(): void {
+    this.live.disabled = true;
+    this.editButton.textContent = "Edit mask settings";
+    this.setStatus("The TUI is closed. Edit mask settings opens it again on the Masking section.", "");
+  }
+
+  private tell(message: TuiMessage): boolean {
+    const sent = this.host.sendTui(message);
+    if (!sent) toast("The TUI is not running: Edit mask settings opens it.", "info");
+    return sent;
+  }
+
+  private setStatus(text: string, kind: "" | "busy" | "failed"): void {
+    this.status.className = `mask-status ${kind}`.trim();
+    this.status.textContent = text;
+  }
+
+  private layout(): void {
+    const head = el("div", "mask-head");
+    const liveLabel = el("label", "mask-check");
+    this.live.type = "checkbox";
+    this.live.disabled = true;
+    this.live.addEventListener("change", () => {
+      if (!this.tell({ viewer: { live: this.live.checked } })) this.live.checked = !this.live.checked;
+    });
+    liveLabel.title = "Preview every change of the TUI's mask settings (the TUI's l key)";
+    liveLabel.append(this.live, " Live");
+    this.runSelect.title = "The run whose mask is previewed";
+    this.runSelect.hidden = true;
+    this.runSelect.addEventListener("change", () => {
+      this.run = this.runSelect.value;
+      this.imageShown = false;
+      this.schedule(0);
+    });
+    head.append(this.headline, this.runSelect, liveLabel, this.editButton);
+
+    const tools = el("div", "mask-tools");
+    const mode = el("select");
+    mode.title = "Show the mask filled, or only its outline";
+    for (const [value, label] of [["fill", "Filled"], ["outline", "Outline"]]) {
+      const o = el("option", "", label);
+      o.value = value;
+      mode.append(o);
+    }
+    mode.addEventListener("change", () => {
+      this.viewer.outline = mode.value === "outline";
+      this.viewer.setCompare(this.viewer.compare);
+    });
+    const opacity = el("input", "mask-opacity");
+    opacity.type = "range";
+    opacity.min = "0";
+    opacity.max = "1";
+    opacity.step = "0.05";
+    opacity.value = String(this.viewer.opacity);
+    opacity.title = "Mask opacity";
+    opacity.addEventListener("input", () => this.viewer.setOpacity(Number(opacity.value)));
+    tools.append(mode, opacity, ...this.compareTools(), this.editTools());
+
+    const charts = el("div", "mask-charts");
+    charts.append(this.histogram.element, this.coverage.element);
+    this.element.append(head, tools, this.viewer.element, this.status, this.stats, charts);
+  }
+
+  private compareTools(): HTMLElement[] {
+    const compare = el("select", "mask-compare");
+    compare.title = "Compare with the pinned mask";
+    for (const [value, label] of [["current", "This mask"], ["pinned", "Pinned mask"], ["both", "Both (red: this only, cyan: pinned only, yellow: both)"], ["flicker", "Flicker between them"]]) {
+      const o = el("option", "", label);
+      o.value = value;
+      compare.append(o);
+    }
+    compare.disabled = true;
+    compare.addEventListener("change", () => this.viewer.setCompare(compare.value as CompareView));
+    const pin = action("Pin", "Keep this mask to compare the next ones with", () => {
+      const current = this.viewer.currentMask;
+      if (!current || !this.last) return;
+      if (this.viewer.hasPinned) {
+        this.viewer.pin(undefined);
+        this.pinnedStats = undefined;
+        pin.textContent = "Pin";
+        compare.disabled = true;
+        compare.value = "current";
+      } else {
+        this.viewer.pin(current.data);
+        this.pinnedStats = this.last.stats;
+        this.pinnedLabel = this.state ? recipeText(this.state) : "";
+        pin.textContent = "Unpin";
+        compare.disabled = false;
+        compare.value = "both";
+        this.viewer.setCompare("both");
+      }
+      this.showStats();
+    });
+    return [pin, compare];
+  }
+
+  private editTools(): HTMLElement {
+    const box = el("span", "mask-edit");
+    const paint = action("Paint", "Paint mask voxels by hand (draw on a slice)", () => void this.viewer.startEditing(1));
+    const erase = action("Erase", "Erase mask voxels by hand", () => void this.viewer.startEditing(0));
+    const undo = action("Undo", "Undo the last stroke", () => this.viewer.undoEdit());
+    const save = action("Save and use", "Save the edited mask and have the TUI use it (--use-custom-masks)", () => void this.saveEdits());
+    const cancel = action("Cancel", "Drop the edits", () => this.viewer.stopEditing());
+    box.append(paint, erase, undo, save, cancel, this.useRecipe);
+    return box;
+  }
+
+  /** Previews after `delay` ms of quiet (the server drops stale requests in any case). */
+  private schedule(delay: number): void {
+    clearTimeout(this.timer);
+    this.timer = setTimeout(() => void this.preview(), delay);
+  }
+
+  /** The preview server for `dir`, started (again) when the dataset changes. */
+  private async serverFor(dir: string): Promise<MaskServer> {
+    if (this.server && this.serverDir === dir) {
+      await this.server.ready;
+      return this.server;
+    }
+    this.server?.close();
+    this.serverDir = dir;
+    this.ready = undefined;
+    this.imageShown = false;
+    this.last = undefined;
+    this.setStatus(`Starting qsmxt mask preview on ${dir}…`, "busy");
+    this.server = new MaskServer(this.host.spawn, [dir, "--work-dir", `${this.dir}/work`]);
+    const ready = await this.server.ready;
+    this.ready = ready;
+    this.run = ready.runs.includes(this.preferredRun ?? "") ? this.preferredRun : ready.run;
+    this.runSelect.replaceChildren(...ready.runs.map((run) => {
+      const o = el("option", "", run);
+      o.value = run;
+      return o;
+    }));
+    this.runSelect.value = this.run!;
+    this.runSelect.hidden = ready.runs.length < 2;
+    return this.server;
+  }
+
+  private fail(text: string): void {
+    this.setStatus(text, "failed");
+    this.host.sendTui({ mask_error: text });
+  }
+
+  private async preview(): Promise<void> {
+    const state = this.state;
+    if (!state) return;
+    this.wantNext = false;
+    this.previewedKey = state.key;
+    if (state.error) return this.fail(`the TUI's settings make no configuration: ${state.error}`);
+    if (!state.bids_dir) return this.fail("choose a BIDS directory on the TUI's Input tab first");
+    this.host.sendTui({ viewer: { busy: true } });
+    let result: Preview;
+    try {
+      const server = await this.serverFor(state.bids_dir);
+      this.setStatus(this.last ? "Updating the mask…" : "Reading the run's echoes and building the mask (the first preview takes longest)…", "busy");
+      result = await server.preview({
+        run: this.run, settings: state.config, upto: "recipe",
+        mask: this.maskPath, image: this.imageShown ? undefined : this.imagePath,
+      });
+    } catch (error) {
+      if (error instanceof Superseded) return;
+      return this.fail(errorText(error));
+    }
+    if (this.state?.bids_dir !== state.bids_dir) return;
+    this.last = result;
+    const vfs = this.host.vfs;
+    const mask = vfs.readFile(this.maskPath).slice();
+    if (result.image_changed && vfs.exists(this.imagePath)) {
+      await this.viewer.setImage(vfs.readFile(this.imagePath).slice(), mask);
+      this.imageShown = true;
+    } else this.viewer.setMask(mask);
+    // The mask edited by hand replaces the recipe's in the run when the TUI says to use it.
+    const tool = state.config?.masking?.custom_mask_tool;
+    const edited = !!tool && (tool === "*" || tool === result.custom_mask_tool) && vfs.exists(result.custom_mask);
+    if (edited) this.viewer.setMask(vfs.readFile(result.custom_mask).slice());
+    this.useRecipe.hidden = !tool;
+    const voxels = edited ? (this.viewer.currentMask?.data.reduce((n, v) => n + (v ? 1 : 0), 0) ?? 0) : result.stats.voxels;
+    const volume = edited ? voxels * result.voxel_size_mm.reduce((a, b) => a * b, 1) / 1000 : result.stats.volume_ml;
+    this.shownVoxels = voxels;
+    this.shownEdited = edited;
+    if (result.histogram) this.lastHistogram = result.histogram;
+    const inputLabel = this.ready?.schema.inputs.find((i) => i.value === result.input)?.label ?? result.input;
+    this.histogram.set(result.histogram ?? undefined, result.threshold, inputLabel);
+    this.coverage.set(result.stats.slices, result.stats.slice_voxels);
+    this.setStatus(`${result.run} · ${inputLabel} · ${edited ? "the mask edited by hand" : "the TUI's recipe"} · ${result.seconds.toFixed(2)} s`, "");
+    this.showStats(volume);
+    this.host.sendTui({
+      mask_stats: {
+        voxels, volume_ml: volume, key: state.key ?? "", edited, threshold: edited ? null : result.threshold,
+        ...(edited ? {} : { pieces: result.stats.islands, holes: result.stats.holes }),
+      },
+    });
+  }
+
+  private showStats(volume?: number): void {
+    const p = this.last;
+    if (!p) return;
+    const s = p.stats;
+    const ml = volume ?? (this.shownEdited ? this.shownVoxels * p.voxel_size_mm.reduce((a, b) => a * b, 1) / 1000 : s.volume_ml);
+    const items: [string, string, string][] = [
+      ["Volume", `${ml.toFixed(1)} mL`, `${this.shownVoxels.toLocaleString()} voxels at ${p.voxel_size_mm.map((v) => +v.toFixed(2)).join(" × ")} mm`],
+    ];
+    if (!this.shownEdited) {
+      items.push(
+        ["Pieces", String(s.islands), s.islands > 1 ? `The largest holds ${(100 * s.largest_island / Math.max(1, s.voxels)).toFixed(1)} % of the mask: add Largest component to keep only it` : "One connected piece"],
+        ["Holes", String(s.holes), s.holes ? `${s.hole_voxels.toLocaleString()} voxels enclosed by the mask: Fill holes closes them` : "No enclosed holes"],
+      );
+      if (p.threshold !== null) items.push(["Threshold", short(p.threshold), "The threshold the first section's method used"]);
+    }
+    if (p.scanner_masked_removed) items.push(["No phase", p.scanner_masked_removed.toLocaleString(), "Voxels left out where the scanner wrote no phase"]);
+    const pinned = this.pinnedStats;
+    const current = this.viewer.currentMask?.data;
+    if (pinned && current) {
+      const b = this.viewer.pinnedMask;
+      let both = 0;
+      if (b) for (let i = 0; i < current.length; i++) if (current[i] && b[i]) both++;
+      const dice = (2 * both) / Math.max(1, this.shownVoxels + pinned.voxels);
+      items.push(["vs pinned", `Dice ${dice.toFixed(3)}`,
+        `Only in this mask: ${(this.shownVoxels - both).toLocaleString()} voxels; only in the pinned one: ${(pinned.voxels - both).toLocaleString()}. Pinned: ${this.pinnedLabel}`]);
+      this.coverage.set(s.slices, s.slice_voxels, pinned.slices);
+    }
+    this.stats.replaceChildren(...items.map(([label, value, help]) => {
+      const item = el("span", "mask-stat");
+      item.title = help;
+      item.append(el("span", "muted", label), el("strong", "", value));
+      return item;
+    }));
+  }
+
+  /** The threshold line dragged on the histogram: the first section's threshold, set in the TUI. */
+  private dragThreshold(value: number, done: boolean): void {
+    const sections = this.state?.mask;
+    if (!sections?.length) return;
+    const parts = sections[0].split(",");
+    const generator = parts[1] ?? "";
+    let next: string;
+    const percentiles = this.lastHistogram?.percentiles;
+    if (generator.startsWith("threshold:percentile") && percentiles) {
+      let i = percentiles.findIndex((v) => v >= value);
+      if (i < 0) i = percentiles.length - 1;
+      next = `threshold:percentile:${(i / 10).toFixed(1)}`;
+    } else if (generator.startsWith("threshold:fixed") || generator === "threshold" || generator.startsWith("threshold:otsu")) {
+      next = `threshold:fixed:${Number(value.toPrecision(4))}`;
+      if (done && !generator.startsWith("threshold:fixed")) toast("The first section now uses a fixed threshold (the value dragged) in place of Otsu's.", "info");
+    } else {
+      if (done) toast("The first section's method is not a threshold: choose a threshold in the TUI to set it here.", "info");
+      return;
+    }
+    // While dragging, at most a few changes a second; the last one always goes.
+    const now = performance.now();
+    if (!done && now - this.dragSent < 150) return;
+    this.dragSent = now;
+    parts[1] = next;
+    this.wantNext = true;
+    this.tell({ set_mask: { sections: [parts.join(","), ...sections.slice(1)] } });
+  }
+
+  private async saveEdits(): Promise<void> {
+    const drawn = await this.viewer.finishEditing();
+    const current = this.viewer.currentMask;
+    if (!drawn || !current || !this.last) return toast("Paint or erase first, then save.", "info");
+    const path = this.last.custom_mask;
+    this.host.vfs.mkdirp(path.split("/").slice(0, -1).join("/"));
+    const file = withVoxels(current.file, drawn);
+    this.host.vfs.writeFile(path, file);
+    this.viewer.setMask(file);
+    this.wantNext = true;
+    if (this.tell({ flags: ["--use-custom-masks", this.last.custom_mask_tool] })) {
+      toast(`Saved the edited mask to ${path}; the TUI now uses it (--use-custom-masks ${this.last.custom_mask_tool}).`, "info");
+    }
+  }
+}

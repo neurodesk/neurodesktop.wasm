@@ -27,7 +27,7 @@ export interface GuideHost {
   showRun(): void;
   /** Opens the BIDS builder on these NIfTI images, to write the dataset at `target`. */
   buildBids(files: string[], target: string): void;
-  /** Opens the mask designer on a BIDS dataset (`run`: one of its runs, by key). */
+  /** Edits a BIDS dataset's mask in the TUI, with the Mask preview beside it (`run`: one of its runs, by key). */
   designMask(bidsDir: string, run?: string): void;
 }
 
@@ -63,6 +63,21 @@ export function runKey(path: string): string {
   return path.split("/").pop()!.replace(/\.nii(\.gz)?$/i, "").replace(/_(echo|part)-[^_]+/g, "");
 }
 
+export interface CardAction {
+  label: string;
+  run: () => void;
+  primary?: boolean;
+}
+
+/** A recognised item as the Welcome tab shows it. */
+export interface DataCard {
+  path: string;
+  kind: string;
+  detail: string;
+  tone: "ok" | "warn" | "busy" | "info";
+  actions: CardAction[];
+}
+
 function name(path: string): string {
   return path.replace(/^\/data\/?/, "") || "/data";
 }
@@ -93,6 +108,9 @@ export class Guide {
     }
     const found = this.host.recogniser.found.get(abs);
     if (!found) return undefined;
+    if (found.kind !== "results" && found.status === "arriving") {
+      return { text: this.host.recogniser.busyWord, tone: "busy", title: "Files are still being written here: QSMxT looks at them once they settle" };
+    }
     if (found.kind === "nifti") {
       if (found.status === "checking") return { text: "NIfTI · looking…", tone: "busy", title: "QSMxT is looking at the images" };
       if (found.status === "failed") return undefined;
@@ -150,8 +168,8 @@ export class Guide {
     }
     return [
       ["Validate", "", () => void h.command(`qsmxt validate ${quote(abs)}`)],
-      ...PRESETS.map(([label, flags]): MenuItem => [`Run QSM (${label})`, "", () => void h.command(runQsm(abs, flags))]),
       ["Open in TUI", "", () => h.tui(abs)],
+      ["Run QSM", "", () => void h.command(runQsm(abs, []))],
       ["Design a mask…", "", () => h.designMask(abs)],
       ["Generate config", "", () => void this.init(abs)],
     ];
@@ -179,6 +197,37 @@ export class Guide {
       .sort((a, b) => b.path.length - a.path.length)[0]?.path;
   }
 
+  /** What a recognised item is, and what can be done with it: the Welcome tab's "Your data" cards. */
+  card(f: Found): DataCard {
+    const h = this.host;
+    const path = name(f.path);
+    if (f.kind === "results") {
+      const actions: CardAction[] = [{ label: "Download results", run: () => h.download(f.path), primary: true }];
+      if (h.vfs.exists(`${f.path}/methods.md`)) actions.push({ label: "Methods text", run: () => h.openFile(`${f.path}/methods.md`, "view") });
+      return { path, kind: "QSMxT results", detail: "Written by qsmxt run", tone: "ok", actions };
+    }
+    const kind = f.kind === "bids" ? "BIDS dataset" : f.kind === "dicom" ? "DICOM folder" : "Loose NIfTI";
+    if (f.status === "arriving") return { path, kind, detail: h.recogniser.busyWord, tone: "busy", actions: [] };
+    if (f.status === "checking") return { path, kind, detail: f.kind === "bids" ? "Checking with qsmxt validate…" : "QSMxT is looking at it…", tone: "busy", actions: [] };
+    if (f.kind === "bids") {
+      const actions: CardAction[] = [
+        { label: this.tuiState?.bids_dir === f.path ? "Back to the TUI" : "Open in TUI", run: () => h.tui(f.path), primary: true },
+        { label: "Validate", run: () => void h.command(`qsmxt validate ${quote(f.path)}`) },
+      ];
+      if (f.status === "failed") return { path, kind, detail: `⚠ ${f.error ?? "not ready for QSM"}`, tone: "warn", actions };
+      actions.splice(1, 0, { label: "Run QSM", run: () => void h.command(runQsm(f.path, [])) }, { label: "Design a mask", run: () => h.designMask(f.path) });
+      return { path, kind, detail: `${bidsSummary(f.report) ?? ""} · QSM-ready ✓`, tone: "ok", actions };
+    }
+    if (f.kind === "dicom") {
+      if (f.status === "failed") return { path, kind, detail: `⚠ ${f.error ?? "no DICOM series QSMxT can use"}`, tone: "warn", actions: [] };
+      return { path, kind, detail: `${f.files} files · ${dicomSummary(f.report) ?? "DICOM"}`, tone: "ok",
+        actions: [{ label: "Convert to BIDS", run: () => void h.command(convert(f.path, bidsTarget(h.vfs, f.path))), primary: true }] };
+    }
+    if (f.status === "failed") return { path, kind, detail: `⚠ ${f.error ?? "no phase images"}`, tone: "warn", actions: [] };
+    return { path, kind, detail: niftiCounts(f.report).text, tone: "info",
+      actions: [{ label: "Build BIDS…", run: () => h.buildBids(looseNifti(h.vfs.lookup(f.path) as DirNode, f.path), niftiTarget(h.vfs, f.path)), primary: true }] };
+  }
+
   /** The BIDS datasets ready for QSM. */
   readyDatasets(): string[] {
     return [...this.host.recogniser.found.values()].filter((f) => f.kind === "bids" && f.status === "done").map((f) => f.path);
@@ -198,8 +247,17 @@ export class Guide {
 
   /** From the TUI's `tui_state` events, and undefined when it stops. */
   tuiChanged(state: TuiState | undefined): void {
+    const before = this.tuiState?.bids_dir;
     this.tuiState = state;
     this.render();
+    if (state?.bids_dir !== before) for (const listener of this.tuiListeners) listener();
+  }
+
+  private tuiListeners: (() => void)[] = [];
+
+  /** Calls `listener` when the TUI's dataset changes (the Welcome cards' "Back to the TUI"). */
+  onTuiChange(listener: () => void): void {
+    this.tuiListeners.push(listener);
   }
 
   /** The banner's text now, without its buttons (the Welcome tab shows it). */
@@ -239,6 +297,10 @@ export class Guide {
       } else {
         parts.push(`QSM stopped: ${f.error ?? "see the terminal"}`, ["Show the run", () => this.host.showRun()]);
       }
+    } else if (this.host.recogniser.busy) {
+      // Files are arriving: one steady line until they settle, then the next step.
+      tone = "busy";
+      parts.push(this.host.recogniser.busy);
     } else {
       const next = this.nextStep(found);
       if (next) {
@@ -280,6 +342,7 @@ export class Guide {
     const results = new Set(found.filter((f) => f.kind === "results").map((f) => f.path.replace(/\/derivatives\/qsmxt$/, "")));
     for (const f of found) {
       if (f.kind === "bids") {
+        if (f.status === "arriving") continue;
         if (f.status === "checking") return { tone: "busy", parts: [`Checking ${name(f.path)} with qsmxt validate…`] };
         if (f.status === "failed") return { tone: "warn", parts: [`${name(f.path)} is not ready for QSM: ${f.error ?? "see qsmxt validate"}`, ["Validate", () => void h.command(`qsmxt validate ${quote(f.path)}`)]] };
         if (results.has(f.path)) continue;
@@ -287,8 +350,8 @@ export class Guide {
         return {
           tone: "ok",
           parts: [`BIDS ready: ${name(f.path)} (${bidsSummary(f.report)}). Run QSM?`,
+            [inTui ? "Back to the TUI" : "Open in TUI", () => h.tui(f.path)],
             ["Run QSM (fast · RTS)", () => void h.command(runQsm(f.path, PRESETS[0][1]))],
-            [inTui ? "Back to the TUI" : "Choose settings in the TUI", () => h.tui(f.path)],
             ["Design a mask", () => h.designMask(f.path)]],
         };
       }
@@ -304,6 +367,7 @@ export class Guide {
         };
       }
       if (f.kind === "dicom") {
+        if (f.status === "arriving") continue;
         if (f.status === "checking") return { tone: "busy", parts: [`Reading the DICOM files in ${name(f.path)}…`] };
         if (f.status === "failed") return { tone: "warn", parts: [`${name(f.path)}: ${f.error ?? "no DICOM series QSMxT can use"}`] };
         const target = bidsTarget(h.vfs, f.path);

@@ -16,13 +16,20 @@
  *   { "set_mask": "phase-quality,threshold:otsu,erode:1" }    or [sections], or
  *   { "set_mask": { "sections": [...], "combine": "or" | "and", "refine": ["erode:1"] } }
  *   { "tab": "input" | "pipeline" | "reconstruction" | "execution" | "methods" }
+ *   { "section": "masking" }                                  a Reconstruction section, focus on its rows
  *   { "run": true }                                           as the TUI's own Run (F5)
  *
  * The TUI's footer says what the page changed; unknown keys are ignored with a note there.
  *
+ * The mask viewer (mask/preview.ts) has three more, not echoed in the footer: `viewer` (first:
+ * true says the page has a viewer, which shows the TUI's `p`/`l` keys on its Masking section;
+ * { live, busy }), and, last, `mask_stats` (what a preview found, shown next to the mask settings)
+ * and `mask_error` (shown in the TUI's footer).
+ *
  * TUI → page: events through `qsmxt.event`, next to `qsmxt run`'s: `tui_state` (below) whenever
- * it changes and once at the start, and `tui_run_started` ({ bids_dir, output_dir, command }) when
- * the TUI hands over to its run.
+ * it changes and once at the start, `tui_run_started` ({ bids_dir, output_dir, command }) when
+ * the TUI hands over to its run, and, once the page has said it has a viewer, `tui_mask` (below)
+ * whenever the mask's settings, the Masking section's focus or the viewer's state change.
  */
 
 export interface TuiMessage {
@@ -32,7 +39,48 @@ export interface TuiMessage {
   flags?: string[];
   set_mask?: string | string[] | { sections?: string[]; combine?: "or" | "and"; refine?: string[] };
   tab?: "input" | "pipeline" | "reconstruction" | "execution" | "methods";
+  section?: string;
   run?: boolean;
+  viewer?: boolean | { live?: boolean; busy?: boolean; preview?: boolean };
+  mask_stats?: TuiMaskStats;
+  mask_error?: string;
+}
+
+/** What a preview found, as the TUI shows it next to the mask settings. */
+export interface TuiMaskStats {
+  voxels: number;
+  volume_ml: number;
+  /** Absent for a mask edited by hand. */
+  pieces?: number;
+  holes?: number;
+  /** The threshold the first section's method used (Otsu's computed value). */
+  threshold?: number | null;
+  /** The `key` of the `tui_mask` previewed. */
+  key: string;
+  edited?: boolean;
+}
+
+/** The TUI's mask settings and the viewer's state (`tui_mask`). */
+export interface TuiMask {
+  event: "tui_mask";
+  /** The Masking section is open. */
+  focus: boolean;
+  /** Live preview: preview every change. */
+  live: boolean;
+  /** Bumped by the TUI's `p`: preview now. */
+  request: number;
+  bids_dir: string;
+  config_file: string;
+  /** The recipe in `--mask`, `--mask-combine` and `--mask-refine`'s grammar. */
+  mask?: string[];
+  combine?: "or" | "and";
+  refine?: string[];
+  /** A fingerprint of the mask's settings and dataset. */
+  key?: string;
+  /** The whole configuration, which `qsmxt mask preview` takes as `settings`. */
+  config?: { masking?: { custom_mask_tool?: string | null; sections?: { generator?: { op?: string; method?: string } }[] } } & Record<string, unknown>;
+  /** Why the form builds no configuration. */
+  error?: string;
 }
 
 export interface TuiState {

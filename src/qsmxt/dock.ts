@@ -234,6 +234,11 @@ export class Dock {
     return !!this.api.getPanel(id);
   }
 
+  /** Whether there is a group files open in (one that is not the terminal's). */
+  hasContentGroup(): boolean {
+    return !!this.contentTarget();
+  }
+
   /** Shows the panel and gives it the keyboard. */
   focus(id: string): void {
     const panel = this.api.getPanel(id);
@@ -483,13 +488,22 @@ export class Dock {
   private headerActions(group: DockviewGroupPanel): IHeaderActionsRenderer {
     const element = document.createElement("div");
     element.className = "dock-actions";
+    // Icon buttons drawn like the file toolbar's.
+    const svg = (paths: string) => `<svg viewBox="0 0 24 24" aria-hidden="true">${paths}</svg>`;
+    const ICON = {
+      add: svg('<path d="M12 5v14M5 12h14"/>'),
+      maximise: svg('<path d="M14 4h6v6M10 20H4v-6M20 4l-6 6M4 20l6-6"/>'),
+      restore: svg('<path d="M20 10h-6V4M4 14h6v6M14 10l6-6M10 14l-6 6"/>'),
+      close: svg('<path d="M6 6l12 12M18 6 6 18"/>'),
+    };
     const maximise = document.createElement("button");
     maximise.type = "button";
     maximise.className = "dock-action";
     const update = () => {
       const max = group.api.isMaximized();
-      maximise.textContent = max ? "⤡" : "⤢";
+      maximise.innerHTML = max ? ICON.restore : ICON.maximise;
       maximise.title = max ? "Restore the layout" : "Maximise this group";
+      maximise.setAttribute("aria-label", maximise.title);
     };
     maximise.addEventListener("click", () => {
       if (group.api.isMaximized()) group.api.exitMaximized();
@@ -499,14 +513,16 @@ export class Dock {
     const close = document.createElement("button");
     close.type = "button";
     close.className = "dock-action";
-    close.textContent = "×";
+    close.innerHTML = ICON.close;
     close.title = "Close this group";
+    close.setAttribute("aria-label", close.title);
     close.addEventListener("click", () => void this.closeGroup(group));
     const add = document.createElement("button");
     add.type = "button";
     add.className = "dock-action";
-    add.textContent = "+";
+    add.innerHTML = ICON.add;
     add.title = "New terminal";
+    add.setAttribute("aria-label", add.title);
     add.addEventListener("click", () => this.newTerminal?.(group.id));
     element.append(add, maximise, close);
     const disposers: { dispose(): void }[] = [];

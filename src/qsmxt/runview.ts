@@ -55,7 +55,7 @@ export interface RunViewHost {
   download(dir: string): void;
   /** The run's state changed (for the banner). */
   changed(state: RunState): void;
-  /** Opens the mask designer on the run's dataset and run, from the run's configuration. */
+  /** Edits the run's mask in the TUI (its configuration loaded) with the Mask preview on the run. */
   tuneMask?(state: RunState, run: string): void;
 }
 
@@ -208,7 +208,7 @@ export class RunView implements View {
     if (output.kind === "mask" && NIFTI.test(output.path) && this.host.tuneMask) {
       const tune = el("button", "link muted", "tune this mask…");
       tune.type = "button";
-      tune.title = "Open the mask designer on this run, starting from this run's mask recipe";
+      tune.title = "Load this run's settings into the TUI's Masking section and preview its mask beside it";
       tune.addEventListener("click", () => this.host.tuneMask?.(this.state, output.run));
       item.append(" ", tune);
     }

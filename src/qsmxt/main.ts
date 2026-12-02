@@ -19,12 +19,12 @@ import { Dock, type PanelHandle, type PanelSpec } from "./dock.ts";
 import { Guide, PRESETS, quote, runQsm } from "./guide.ts";
 import { Jobs } from "./jobs.ts";
 import { WasiProcess, type HostCalls } from "./process.ts";
-import { MaskDesigner, type MaskTarget } from "./mask/designer.ts";
+import { MaskPreview } from "./mask/preview.ts";
 import type { Spawn } from "./mask/server.ts";
 import { Recogniser, type QuietResult } from "./recognise.ts";
 import { RunView, type RunEvent } from "./runview.ts";
 import { Shell } from "./shell.ts";
-import { chooseIn, type TuiMessage, type TuiState } from "./tuilink.ts";
+import { chooseIn, type TuiMask, type TuiMessage, type TuiState } from "./tuilink.ts";
 import { resolvePath, splitPath, Vfs, VfsError } from "./vfs.ts";
 import { layeredView, layerStyle } from "./volumes.ts";
 import { Welcome, welcomeOnStart } from "./welcome.ts";
@@ -335,17 +335,22 @@ async function addFiles(files: Iterable<[string, File]>): Promise<void> {
   const dir = explorer.currentDir();
   let count = 0;
   let bytes = 0;
+  const list = [...files];
+  const activity = recogniser.activity(`Uploading… 0/${list.length} files`, "Uploading…");
   try {
-    for (const [relative, file] of files) {
+    for (const [relative, file] of list) {
       const target = dir ? `${dir}/${relative}` : relative;
       const path = relative.includes("/") ? target : await workspace.unique(dir, relative);
       vfs.writeFile(workspace.abs(path), new Uint8Array(await file.arrayBuffer()));
       count++;
       bytes += file.size;
+      if (count % 10 === 0) activity.update(`Uploading… ${count}/${list.length} files`);
       if (count % 50 === 0) setStatus(`Adding files… ${count}`, "busy");
     }
   } catch (error) {
     toast(`Upload failed: ${errorText(error)}`);
+  } finally {
+    activity.done();
   }
   setStatus("Ready", "ready");
   if (count) toast(`Added ${count} file${count === 1 ? "" : "s"} (${formatSize(bytes)}) to /data${dir ? `/${dir}` : ""}`, "info");
@@ -413,18 +418,26 @@ async function fetchExample(): Promise<void> {
     for (const part of ["mag", "phase"]) for (const ext of ["nii.gz", "json"]) files.push(`sub-1_echo-${echo}_part-${part}_MEGRE.${ext}`);
   }
   let done = 0;
-  for (const name of files) {
-    const target = `${EXAMPLE_DIR}/sub-1/anat/${name}`;
-    if (vfs.exists(target)) continue;
-    const response = await fetch(`${EXAMPLE_BASE}/${name}`);
-    if (!response.ok) throw new Error(`HTTP ${response.status} for ${name}`);
-    vfs.writeFile(target, new Uint8Array(await response.arrayBuffer()));
-    showProgress(`Example data (${++done} of ${files.length} files)`, done, files.length);
+  // The dataset is only looked at once it is complete (recognise.ts).
+  const activity = recogniser.activity(`Downloading example data… 0/${files.length} files`, "Downloading…");
+  try {
+    for (const name of files) {
+      const target = `${EXAMPLE_DIR}/sub-1/anat/${name}`;
+      done++;
+      if (vfs.exists(target)) continue;
+      const response = await fetch(`${EXAMPLE_BASE}/${name}`);
+      if (!response.ok) throw new Error(`HTTP ${response.status} for ${name}`);
+      vfs.writeFile(target, new Uint8Array(await response.arrayBuffer()));
+      showProgress(`Example data (${done} of ${files.length} files)`, done, files.length);
+      activity.update(`Downloading example data… ${done}/${files.length} files`);
+    }
+    vfs.writeFile(`${EXAMPLE_DIR}/dataset_description.json`, new TextEncoder().encode(JSON.stringify({
+      Name: "QSMxT example (5-echo 3D GRE, Siemens Prisma Fit)", BIDSVersion: "1.10.0", DatasetType: "raw",
+      SourceDatasets: [{ URL: "https://huggingface.co/datasets/qsmxt/qsm-example-data" }],
+    }, null, 2)));
+  } finally {
+    activity.done();
   }
-  vfs.writeFile(`${EXAMPLE_DIR}/dataset_description.json`, new TextEncoder().encode(JSON.stringify({
-    Name: "QSMxT example (5-echo 3D GRE, Siemens Prisma Fit)", BIDSVersion: "1.10.0", DatasetType: "raw",
-    SourceDatasets: [{ URL: "https://huggingface.co/datasets/qsmxt/qsm-example-data" }],
-  }, null, 2)));
   hideProgress();
   setStatus("Ready", "ready");
   explorer.expand("qsm-example/sub-1/anat");
@@ -734,7 +747,7 @@ function quiet(args: string[]): Promise<QuietResult> {
   return job;
 }
 
-/** A long-running `qsmxt` out of sight, talked to line by line (the mask designer's preview). */
+/** A long-running `qsmxt` out of sight, talked to line by line (the Mask preview's server). */
 const spawnQuiet: Spawn = (args, line) => {
   if (!module) throw new Error("QSMxT is still loading");
   const pending = ["", ""];
@@ -757,23 +770,81 @@ const spawnQuiet: Spawn = (args, line) => {
   return { write: (text) => process.writeStdin(encoder.encode(text)), kill: () => process.kill(), exited: process.exited };
 };
 
-/** The mask designer on `target`, as a panel of its own (one per dataset and run). */
-function openMaskDesigner(target: MaskTarget): void {
-  if (!module) return toast("QSMxT is still loading.", "info");
-  const id = `mask:${target.bidsDir}`;
-  if (dock.has(id)) dock.close(id);
-  let handle: PanelHandle | undefined;
-  const designer = new MaskDesigner({ vfs, spawn: spawnQuiet, command, openFile: (path) => openFile(path), sendTui, tuiRunning: () => shell.tuiRunning }, target,
-    (title) => handle?.setTitle(title));
-  handle = openPanel({ id, title: "Mask", tooltip: `Mask designer · ${target.bidsDir}`, view: designer });
+// The mask is edited in the TUI; the Mask preview panel (mask/preview.ts) is its visual companion,
+// following the TUI's `tui_mask` events.
+const MASK_PANEL = "mask-preview";
+let maskPreview: MaskPreview | undefined;
+let lastTuiMask: TuiMask | undefined;
+
+/**
+ * The Mask preview panel, opened beside the terminal (or in the group files open in) when it is not
+ * open. `awaiting`: a preview was just asked of the TUI, so the panel waits for its answer.
+ */
+function openMaskPreview(awaiting = false): MaskPreview {
+  if (maskPreview && dock.has(MASK_PANEL)) {
+    if (awaiting) maskPreview.awaitRequest(lastTuiMask?.request);
+    return maskPreview;
+  }
+  const preview = maskPreview = new MaskPreview({
+    vfs, spawn: spawnQuiet,
+    // Quietly: a preview's messages must not take the keyboard from the TUI.
+    sendTui: (message) => shell.sendToTui(message),
+    editInTui: (dir) => designMask(dir),
+  });
+  const position = dock.hasContentGroup() ? undefined : { referencePanel: "terminal", direction: "right" as const };
+  openPanel({
+    id: MASK_PANEL, title: "Mask preview", tooltip: "Mask preview: the TUI's mask settings, shown as you edit them", view: preview, position,
+    onClose: () => { if (maskPreview === preview) maskPreview = undefined; },
+  });
+  if (awaiting) preview.awaitRequest(lastTuiMask?.request);
+  else if (lastTuiMask) preview.follow(lastTuiMask);
+  // The TUI keeps the keyboard: its keys edit the mask.
+  if (shell.tuiRunning) terminal.focus();
+  return preview;
 }
 
-/** Asks which recognised BIDS dataset to design a mask for, then opens the designer. */
+/** The TUI's mask settings (`tui_mask`): the panel follows them, and opens when the TUI asks for a preview. */
+function followTuiMask(event: TuiMask): void {
+  const before = lastTuiMask;
+  lastTuiMask = event;
+  if (maskPreview && dock.has(MASK_PANEL)) return maskPreview.follow(event);
+  const asked = before ? event.request !== before.request : event.request > 0;
+  if (asked || (event.live && !before?.live)) openMaskPreview();
+}
+
+// Messages for a TUI that is starting: sent with the page's hello once it says what it has chosen.
+let pendingTui: TuiMessage | undefined;
+let tuiLinked = false;
+
+/**
+ * "Design a mask…": the TUI on its Masking section with live preview on, and the Mask preview
+ * beside it. `config` (a run's pipeline_config.toml) is loaded into the TUI first; `run` is the run
+ * previewed.
+ */
+function designMask(dir?: string, options: { config?: string; run?: string } = {}): void {
+  if (!module) return toast("QSMxT is still loading.", "info");
+  const message: TuiMessage = {
+    ...(dir ? { set: { bids_dir: dir } } : {}), ...(options.config ? { load_config: options.config } : {}),
+    section: "masking", viewer: { live: true, preview: true },
+  };
+  if (!shell.tuiRunning && shell.busy) return toast("The mask is edited in the TUI: finish or stop the running command first.", "info");
+  dock.reopen("terminal");
+  openMaskPreview(true).preferRun(options.run);
+  if (shell.sendToTui(message)) {
+    terminal.focus();
+    return;
+  }
+  pendingTui = message;
+  shell.execute(dir ? `qsmxt tui ${quote(dir)}` : "qsmxt tui");
+}
+
+/** Asks which recognised BIDS dataset to design a mask for (the TUI's own, when it has one), then designs it. */
 async function designMaskFromToolbar(): Promise<void> {
   const datasets = guide.readyDatasets();
+  if (shell.tuiRunning && tuiState?.bids_dir) return designMask(undefined);
   if (!datasets.length) return toast("Add a BIDS dataset first (Get example data gives one), then design its mask.", "info");
   const dir = datasets.length === 1 ? datasets[0] : await choose("Design a mask for:", datasets);
-  if (dir) openMaskDesigner({ bidsDir: dir });
+  if (dir) designMask(dir);
 }
 
 const recogniser = new Recogniser(vfs, quiet);
@@ -804,7 +875,7 @@ function runFollower(): { event(json: string): void; readonly emitted: boolean }
           changed: (state) => guide.runChanged(state),
           tuneMask: (state, run) => {
             const config = `${state.outputDir}/pipeline_config.toml`;
-            openMaskDesigner({ bidsDir: state.bidsDir, run, config: vfs.exists(config) ? config : undefined });
+            designMask(state.bidsDir, { run, config: vfs.exists(config) ? config : undefined });
           },
         }, event);
         lastRunPanel = `run:${++runCount}`;
@@ -851,6 +922,17 @@ let tuiState: TuiState | undefined;
 const tuiStateElement = $("#tui-state");
 function showTuiState(state: TuiState | undefined): void {
   tuiState = state;
+  if (state && !tuiLinked) {
+    // The TUI is up: say the page has a mask viewer, with what was waiting for it.
+    tuiLinked = true;
+    const pending = pendingTui;
+    pendingTui = undefined;
+    shell.sendToTui({ ...pending, viewer: pending?.viewer ?? true });
+  } else if (!state && tuiLinked) {
+    tuiLinked = false;
+    lastTuiMask = undefined;
+    maskPreview?.tuiGone();
+  }
   tuiStateElement.hidden = !state;
   if (state) {
     const dir = state.input_mode === "bids" ? (state.bids_dir ? state.bids_dir.replace(/^\/data\//, "") : "no BIDS directory yet") : `${state.input_mode} input`;
@@ -867,6 +949,7 @@ function followTui(json: string): void {
     return;
   }
   if (event.event === "tui_state") showTuiState(event as TuiState);
+  else if (event.event === "tui_mask") followTuiMask(event as TuiMask);
   else if (event.event === "tui_run_started") showTuiState(undefined);
 }
 
@@ -894,7 +977,22 @@ async function command(line: string): Promise<number | undefined> {
     toast("QSMxT is still loading.", "info");
     return undefined;
   }
-  return jobs.run(line);
+  const activity = writing(line.split(/\s+/).slice(1));
+  try {
+    return await jobs.run(line);
+  } finally {
+    activity?.done();
+  }
+}
+
+/**
+ * The activity of a qsmxt command that writes files under /data (a conversion, a run): what it
+ * writes is looked at once it has finished. The TUI, help and checks write nothing.
+ */
+function writing(args: string[]): ReturnType<Recogniser["activity"]> | undefined {
+  const [sub] = args;
+  if (!sub || /^(tui|validate|help|--help|-h|--version|news|recommend)$/.test(sub)) return undefined;
+  return recogniser.activity(`qsmxt ${sub} is writing files…`, "Being written…");
 }
 
 /** Every file under `dir`, as a zip download. */
@@ -1021,7 +1119,7 @@ const guide = new Guide({
   showRun: () => { if (dock.has(lastRunPanel)) dock.focus(lastRunPanel); },
   buildBids: (files, target) => openBidsBuilder(files, target),
   tui,
-  designMask: (bidsDir, run) => openMaskDesigner({ bidsDir, run }),
+  designMask: (bidsDir, run) => designMask(bidsDir, { run }),
 }, $("#banner"));
 $("#mask-tool").addEventListener("click", () => void designMaskFromToolbar());
 
@@ -1057,7 +1155,11 @@ const shell = new Shell(terminal, vfs, {
   run(args, cwd) {
     const follower = runFollower();
     const process = startProcess(args, cwd, (_fd, data) => terminal.write(data), () => [terminal.cols, terminal.rows], (json) => follower.event(json));
-    void process.exited.then(() => afterExit(process, follower.emitted));
+    const activity = writing(args);
+    void process.exited.then(() => {
+      activity?.done();
+      afterExit(process, follower.emitted);
+    });
     return process;
   },
   open: (path) => openFile(path),
@@ -1095,11 +1197,11 @@ const welcome = new Welcome({
   uploadFolder: () => folderInput.click(),
   openTui,
   openShell,
-  designMask: () => void designMaskFromToolbar(),
   found: () => [...recogniser.found.values()].sort((a, b) => b.changed - a.changed),
-  nextStep: () => guide.text,
+  card: (found) => guide.card(found),
 });
 recogniser.onUpdate(() => welcome.refresh());
+guide.onTuiChange(() => welcome.refresh());
 function showWelcome(activate = true): void {
   dock.open({
     id: "welcome", title: "Welcome", tooltip: "Welcome: how to start", element: welcome.element, activate, withTerminal: true,
@@ -1164,7 +1266,7 @@ async function start(): Promise<void> {
 }
 
 // For automated tests: the file system and the shell.
-Object.assign(window as unknown as Record<string, unknown>, { qsmxt: { vfs, shell, terminal, openFile, dock, openPanel, openMaskDesigner, VfsError, recogniser, guide, command, quiet, run: () => runView, jobs, tui, tuiState: () => tuiState, sendTui, showWelcome, explorer, buildBids: openBidsBuilder, bidsWizard: () => bidsWizard } });
+Object.assign(window as unknown as Record<string, unknown>, { qsmxt: { vfs, shell, terminal, openFile, dock, openPanel, designMask, maskPreview: () => maskPreview, VfsError, recogniser, guide, command, quiet, run: () => runView, jobs, tui, tuiState: () => tuiState, sendTui, showWelcome, explorer, buildBids: openBidsBuilder, bidsWizard: () => bidsWizard } });
 
 if (welcomeOnStart()) showWelcome();
 void start();

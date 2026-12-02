@@ -1,8 +1,10 @@
 /**
- * The Welcome tab: what the page is, the ways to start, how the guided flow goes, and tips. It is
- * a dock panel (not kept in the saved layout) opened first on each load unless the visitor turned
- * that off; the Layout menu's "Show welcome" brings it back.
+ * The Welcome tab: a compact hero, the ways to start ("Get started"), what is in the workspace
+ * with what can be done with each item ("Your data", kept up to date as files arrive), and a
+ * footer of tips and links. It is a dock panel (not kept in the saved layout) opened first on each
+ * load unless the visitor turned that off; the Layout menu's "Show welcome" brings it back.
  */
+import type { DataCard } from "./guide.ts";
 import type { Found } from "./recognise.ts";
 
 export interface WelcomeHost {
@@ -11,11 +13,10 @@ export interface WelcomeHost {
   uploadFolder(): void;
   openTui(): void;
   openShell(): void;
-  designMask(): void;
   /** What QSMxT recognised in /data, newest first. */
   found(): Found[];
-  /** The banner's next step, as text (empty when it has none). */
-  nextStep(): string;
+  /** A recognised item's card: what it is and its actions (guide.ts). */
+  card(found: Found): DataCard;
 }
 
 const SKIP_KEY = "qsmxt-welcome-skip";
@@ -36,11 +37,40 @@ function el<K extends keyof HTMLElementTagNameMap>(tag: K, className?: string, t
   return e;
 }
 
-function action(title: string, detail: string, run: () => void, id: string): HTMLButtonElement {
-  const b = el("button", "welcome-action");
+// Icons drawn like the file toolbar's (24 × 24, stroked with the text colour).
+const ICONS: Record<string, string> = {
+  example: '<path d="M12 3l1.8 4.7L18.5 9.5l-4.7 1.8L12 16l-1.8-4.7L5.5 9.5l4.7-1.8z"/><path d="M19 15l.7 1.8 1.8.7-1.8.7-.7 1.8-.7-1.8-1.8-.7 1.8-.7z"/>',
+  upload: '<path d="M12 15V4M7.5 8.5 12 4l4.5 4.5"/><path d="M4 15v3a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-3"/>',
+  tui: '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M3 8h18M6.5 6h.01M9 6h.01"/><path d="M7 12h10M7 15.5h6"/>',
+  shell: '<path d="M5 8l5 4-5 4"/><path d="M12 17h7"/>',
+  mask: '<circle cx="12" cy="12" r="8"/><path d="M12 4a8 8 0 0 0 0 16z" fill="currentColor" stroke="none" opacity=".45"/><path d="M4 12h16"/>',
+  bids: '<path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/><path d="M9 13l2 2 4-4"/>',
+  dicom: '<rect x="4" y="3" width="16" height="18" rx="2"/><circle cx="12" cy="11" r="3.5"/><path d="M8 18h8"/>',
+  nifti: '<path d="M13 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V9z"/><path d="M13 3v6h6M9 14h6M9 17h4"/>',
+  results: '<path d="M4 19V5M4 19h16"/><path d="M8 15l3-4 3 2 4-6"/>',
+  click: '<path d="M9 3v4M3 9h4M5 5l2.5 2.5"/><path d="M11 11l9 3.5-3.8 1.7L14.5 20z"/>',
+  split: '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M12 4v16"/>',
+  eye: '<path d="M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/>',
+  layout: '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9 4v16M9 13h12"/>',
+};
+
+function icon(name: string, className = "welcome-icon"): HTMLSpanElement {
+  const span = el("span", className);
+  span.innerHTML = `<svg viewBox="0 0 24 24" aria-hidden="true">${ICONS[name] ?? ""}</svg>`;
+  return span;
+}
+
+function tileText(title: string, detail: string): HTMLSpanElement {
+  const text = el("span", "welcome-tile-text");
+  text.append(el("strong", "", title), el("span", "", detail));
+  return text;
+}
+
+function tile(title: string, detail: string, iconName: string, run: () => void, id: string, primary = false): HTMLButtonElement {
+  const b = el("button", `welcome-tile${primary ? " primary" : ""}`);
   b.type = "button";
   b.dataset.action = id;
-  b.append(el("strong", "", title), el("span", "", detail));
+  b.append(icon(iconName), tileText(title, detail));
   b.addEventListener("click", run);
   return b;
 }
@@ -53,66 +83,80 @@ function link(text: string, href: string): HTMLAnchorElement {
   return a;
 }
 
+const KIND_ICON: Record<string, string> = { "BIDS dataset": "bids", "DICOM folder": "dicom", "Loose NIfTI": "nifti", "QSMxT results": "results" };
+
 export class Welcome {
   readonly element = el("div", "welcome");
-  private readonly recent = el("section", "welcome-recent");
+  private readonly data = el("div", "welcome-data-list");
 
   constructor(private readonly host: WelcomeHost) {
     const h = host;
     const inner = el("div", "welcome-inner");
-    const intro = el("p", "welcome-intro",
-      "QSMxT runs entirely in your browser. Your files stay on your computer, in this tab's memory, until you download them.");
 
-    const upload = el("div", "welcome-action welcome-upload");
-    upload.append(el("strong", "", "Upload files or a folder"), el("span", "", "NIfTI, BIDS or DICOM"));
-    const pick = el("span", "welcome-upload-buttons");
-    for (const [label, run, id] of [["Files…", h.uploadFiles, "upload-files"], ["Folder…", h.uploadFolder, "upload-folder"]] as const) {
-      const b = el("button", "", label);
-      b.type = "button";
-      b.dataset.action = id;
-      b.addEventListener("click", () => run());
-      pick.append(b);
-    }
-    upload.append(pick);
+    const hero = el("div", "welcome-hero");
+    const logo = el("img");
+    logo.src = "brand/qsmxt.svg";
+    logo.alt = "";
+    const heading = el("div");
+    heading.append(el("h2", "welcome-title", "Welcome to QSMxT"),
+      el("p", "welcome-intro", "QSMxT runs entirely in your browser. Your files stay on your computer, in this tab's memory, until you download them."));
+    hero.append(logo, heading);
 
-    const actions = el("div", "welcome-actions");
-    actions.append(
-      action("Try the example dataset", "A 5-echo 3D GRE scan, about 100 MB", () => h.example(), "example"),
+    // Upload is one tile: the tile chooses files; a quiet link inside it chooses a folder.
+    const upload = el("div", "welcome-tile welcome-upload");
+    upload.dataset.action = "upload-files";
+    upload.tabIndex = 0;
+    upload.setAttribute("role", "button");
+    const uploadText = tileText("Upload your data", "NIfTI, BIDS or DICOM files");
+    const folder = el("button", "welcome-folder", "or choose a folder");
+    folder.type = "button";
+    folder.dataset.action = "upload-folder";
+    folder.addEventListener("click", (event) => {
+      event.stopPropagation();
+      h.uploadFolder();
+    });
+    uploadText.append(folder);
+    upload.append(icon("upload"), uploadText);
+    upload.addEventListener("click", () => h.uploadFiles());
+    upload.addEventListener("keydown", (event) => {
+      if (event.target === upload && (event.key === "Enter" || event.key === " ")) {
+        event.preventDefault();
+        h.uploadFiles();
+      }
+    });
+
+    const start = el("section", "welcome-start");
+    const tiles = el("div", "welcome-tiles");
+    tiles.append(
+      tile("Try the example", "A 5-echo 3D GRE scan, about 100 MB", "example", () => h.example(), "example", true),
       upload,
-      action("Open the TUI", "Choose every setting, then run", () => h.openTui(), "tui"),
-      action("Open the command line", "Type qsmxt commands", () => h.openShell(), "shell"),
-      action("Design a mask", "See and tune the brain mask before QSM", () => h.designMask(), "mask"),
+      tile("Open the TUI", "Choose every setting, then run", "tui", () => h.openTui(), "tui"),
+      tile("Command line", "Type qsmxt commands", "shell", () => h.openShell(), "shell"),
     );
+    start.append(el("h3", "", "Get started"), tiles);
 
-    const steps = el("ol", "welcome-steps");
-    for (const [title, text] of [
-      ["Get data in", "the example, an upload, or files dragged onto the file list"],
-      ["QSMxT recognises it", "DICOM, BIDS, or loose NIfTI, with a badge in the file list"],
-      ["Convert if needed", "DICOM converts to BIDS in one click; loose NIfTI goes through Build BIDS, a guided builder"],
-      ["Run QSM", "a preset from the banner, your own settings in the TUI, or a mask from the mask designer"],
-      ["See the results", "the χ map and the rest open in a NiiVue viewer"],
-      ["Download", "the results as a zip, with the methods text"],
-    ]) {
-      const li = el("li");
-      li.append(el("strong", "", title), document.createTextNode(`: ${text}`));
-      steps.append(li);
-    }
+    const data = el("section", "welcome-data");
+    data.append(el("h3", "", "Your data"), this.data);
+
+    const columns = el("div", "welcome-columns");
+    columns.append(start, data);
 
     const tips = el("ul", "welcome-tips");
-    for (const tip of [
-      "Right-click a file or folder for what QSMxT can do with it.",
-      "Drag a tab to split the panels any way you like.",
-      "A single click previews a file; a double click keeps its tab open.",
-      "Ctrl+S saves in the editors.",
-      "The Layout menu (top right) resets the layout, and shows this tab again.",
-    ]) tips.append(el("li", "", tip));
+    for (const [name, text] of [
+      ["click", "Right-click a file or folder for what QSMxT can do with it"],
+      ["split", "Drag a tab to split the panels"],
+      ["eye", "Click to preview a file, double-click to keep it open"],
+      ["layout", "The Layout menu resets the layout and shows this tab"],
+    ]) {
+      const li = el("li");
+      li.append(icon(name, "welcome-tip-icon"), document.createTextNode(text));
+      tips.append(li);
+    }
 
+    const foot = el("div", "welcome-foot");
     const links = el("p", "welcome-links");
     links.append(link("QSMxT documentation", "https://qsmxt.github.io/QSMxT/"), document.createTextNode(" · "),
-      link("qsmbly", "https://qsmbly.neurodesk.org/"), document.createTextNode(" (a simpler browser QSM app, if you want one result fast)"));
-
-    const note = el("p", "welcome-note", "Works best in Chrome or Edge, which can also mount a folder from your computer.");
-
+      link("qsmbly", "https://qsmbly.neurodesk.org/"), document.createTextNode(" (a simpler browser QSM app) · Works best in Chrome or Edge, which can also mount a folder from your computer."));
     const skip = el("label", "welcome-skip");
     const box = el("input");
     box.type = "checkbox";
@@ -125,44 +169,43 @@ export class Welcome {
         // Not kept: it shows again next time.
       }
     });
-    skip.append(box, document.createTextNode(" Don't show on start (the Layout menu still has it)"));
+    skip.append(box, document.createTextNode(" Don't show on start"));
+    foot.append(links, skip);
 
-    const head = el("h2", "welcome-title");
-    const logo = el("img");
-    logo.src = "brand/qsmxt.svg";
-    logo.alt = "";
-    head.append(logo, document.createTextNode("Welcome to QSMxT"));
-
-    const columns = el("div", "welcome-columns");
-    const how = el("section");
-    how.append(el("h3", "", "How it works"), steps);
-    const more = el("section");
-    more.append(el("h3", "", "Tips"), tips);
-    columns.append(how, more);
-
-    inner.append(head, intro, actions, this.recent, columns, links, note, skip);
+    inner.append(hero, columns, tips, foot);
     this.element.append(inner);
     this.refresh();
   }
 
-  /** Shows what is in /data now and the banner's next step. */
+  /** "Your data": what is in /data now, as cards with their actions. */
   refresh(): void {
-    const found = this.host.found().slice(0, 5);
-    const next = this.host.nextStep();
-    this.recent.hidden = !found.length && !next;
-    if (this.recent.hidden) return;
-    const list = el("ul");
-    for (const f of found) {
-      const what = f.kind === "results" ? "QSMxT results" : f.kind === "bids" ? "BIDS dataset" : "DICOM folder";
-      const status = f.kind === "results" ? "done" : f.status;
-      const state = status === "checking" ? " (checking…)" : status === "failed" ? " (not usable)" : "";
-      const li = el("li");
-      li.append(el("code", "", f.path.replace(/^\/data\/?/, "") || "/data"), document.createTextNode(` · ${what}${state}`));
-      list.append(li);
+    const found = this.host.found().slice(0, 6);
+    if (!found.length) {
+      const empty = el("div", "welcome-empty");
+      empty.append(icon("bids"), el("p", "", "Nothing here yet. Try the example, upload files, or drop a folder onto the file list: QSMxT recognises BIDS datasets, DICOM folders and loose NIfTI images."));
+      this.data.replaceChildren(empty);
+      return;
     }
-    const children: Node[] = [el("h3", "", "In your workspace")];
-    if (found.length) children.push(list);
-    if (next) children.push(el("p", "welcome-next", `Next: ${next} (the banner above has the buttons)`));
-    this.recent.replaceChildren(...children);
+    this.data.replaceChildren(...found.map((f) => {
+      const c = this.host.card(f);
+      const card = el("article", `welcome-card ${c.tone}`);
+      card.dataset.path = f.path;
+      const head = el("div", "welcome-card-head");
+      const title = el("div", "welcome-card-title");
+      title.append(el("strong", "", c.path), el("span", "welcome-card-kind", c.kind));
+      head.append(icon(KIND_ICON[c.kind] ?? "nifti", "welcome-card-icon"), title);
+      card.append(head, el("p", "welcome-card-detail", c.detail));
+      if (c.actions.length) {
+        const actions = el("div", "welcome-card-actions");
+        for (const a of c.actions) {
+          const b = el("button", a.primary ? "primary" : "", a.label);
+          b.type = "button";
+          b.addEventListener("click", a.run);
+          actions.append(b);
+        }
+        card.append(actions);
+      }
+      return card;
+    }));
   }
 }

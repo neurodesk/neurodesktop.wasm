@@ -5,14 +5,21 @@
  * Requests go one at a time, and while one runs only the newest waiting one is kept, so a
  * dragged slider never queues up stale masks.
  */
-import type { MaskRecipe, MaskSchema } from "./recipe.ts";
+
+/** QSMxT's mask schema (`qsmxt_engine::schema::mask_schema`): the part the page reads. */
+export interface MaskSchema {
+  inputs: { value: string; label: string; help: string }[];
+}
+
+/** A configuration's `[masking]`, as QSMxT writes it. */
+export type Masking = Record<string, unknown> & { inhomogeneity_correction: boolean };
 
 export interface Ready {
   event: "ready";
   runs: string[];
   run: string;
   schema: MaskSchema;
-  masking: MaskRecipe & { inhomogeneity_correction: boolean };
+  masking: Masking;
   command: string;
   custom_mask: string;
   custom_mask_tool: string;
@@ -45,8 +52,10 @@ export type Upto = "recipe" | { section: { index: number; ops: number } };
 
 export interface PreviewRequest {
   run?: string;
+  /** The whole configuration (the TUI's, from `tui_mask`), in place of the one the server started with. */
+  settings?: unknown;
   flags?: string[];
-  masking?: MaskRecipe;
+  masking?: unknown;
   upto?: Upto;
   mask?: string;
   image?: string;
@@ -65,7 +74,7 @@ export interface Preview {
   threshold: number | null;
   image_changed: boolean;
   histogram: Histogram | null;
-  masking: MaskRecipe & { inhomogeneity_correction: boolean };
+  masking: Masking;
   command: string;
   /** The command's words, unquoted. */
   args: string[];
