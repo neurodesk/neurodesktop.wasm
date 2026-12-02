@@ -44,10 +44,69 @@ export interface DicomReport {
   notes?: string[];
 }
 
+/** Where a guess in `qsmxt nifti-convert --dry-run --json` came from. */
+export interface Source {
+  from: string;
+  confidence: "high" | "medium" | "low";
+}
+
+export interface MappedFile {
+  path: string;
+  volume?: number;
+  role: "magnitude" | "phase" | "other";
+  sub: string;
+  ses: string | null;
+  acq: string | null;
+  run: string | null;
+  echo: number | null;
+  echo_time_ms: number | null;
+  field_strength_t: number | null;
+  b0_dir: number[] | null;
+  part: string | null;
+  target: string | null;
+  sidecar?: string;
+  dims?: number[];
+  value_range?: [number, number];
+  phase_units?: "radians" | "radians-positive" | "scaled";
+  sources: Record<string, Source>;
+}
+
+export interface Issue {
+  what: string;
+  message: string;
+  files: number[];
+}
+
+/** `qsmxt nifti-convert … --dry-run --json`: the mapping, and what is missing or uncertain. */
+export interface NiftiReport {
+  bids_dir: string;
+  field_strength_t: number | null;
+  b0_dir: number[] | null;
+  files: MappedFile[];
+  sources: Record<string, Source>;
+  ready: boolean;
+  missing: Issue[];
+  problems: Issue[];
+  ambiguous: Issue[];
+}
+
+/** "5 mag + 5 phase", from a proposal. */
+export function niftiCounts(report: NiftiReport | undefined): { mag: number; phase: number; text: string } {
+  const mag = report?.files.filter((f) => f.role === "magnitude").length ?? 0;
+  const phase = report?.files.filter((f) => f.role === "phase").length ?? 0;
+  return { mag, phase, text: `${mag} mag + ${phase} phase` };
+}
+
+/** The NIfTI images directly in `dir`. */
+export function looseNifti(dir: DirNode, path: string): string[] {
+  return [...dir.children].filter(([name, node]) => node.kind === "file" && /\.nii(\.gz)?$/i.test(name)).map(([name]) => `${path}/${name}`).sort();
+}
+
 export type Found =
   | { kind: "bids"; path: string; status: "checking" | "done" | "failed"; report?: ValidateReport; error?: string; changed: number }
   | { kind: "dicom"; path: string; status: "checking" | "done" | "failed"; report?: DicomReport; error?: string; changed: number; files: number }
-  | { kind: "results"; path: string; changed: number };
+  | { kind: "results"; path: string; changed: number }
+  | { kind: "nifti"; path: string; status: "checking" | "done" | "failed"; report?: NiftiReport; error?: string; changed: number; files: number };
 
 export interface QuietResult {
   code: number;
@@ -138,6 +197,13 @@ export function niftiRole(vfs: Vfs, path: string): string | undefined {
   return role ? role + echo : undefined;
 }
 
+/** Where a folder of loose NIfTI images becomes a dataset: beside it, `<folder>-bids`. */
+export function niftiTarget(vfs: Vfs, dir: string): string {
+  let target = dir === "/data" ? "/data/bids" : `${dir}-bids`;
+  for (let i = 2; vfs.exists(target) && !vfs.exists(`${target}/dataset_description.json`); i++) target = `${dir === "/data" ? "/data/bids" : `${dir}-bids`}-${i}`;
+  return target;
+}
+
 /**
  * Watches /data and keeps what each folder was recognised as. QSMxT is asked about a folder once
  * its files have stopped changing for a moment, one folder at a time.
@@ -172,7 +238,21 @@ export class Recogniser {
     const root = this.vfs.lookup("/data");
     if (root?.kind !== "dir") return;
     const seen = new Set<string>();
-    const visit = (dir: DirNode, path: string, parentDicom: boolean) => {
+    // Loose NIfTI: images in a folder outside any BIDS dataset, DICOM folder or results.
+    const loose = (dir: DirNode, path: string) => {
+      const images = looseNifti(dir, path);
+      if (!images.length) return;
+      seen.add(path);
+      let newest = dir.mtime;
+      let bytes = 0;
+      for (const p of images) {
+        const n = this.vfs.lookup(p);
+        if (n?.kind === "file") { newest = Math.max(newest, n.mtime); bytes += n.size; }
+      }
+      this.track(path, "nifti", { files: images.length, bytes, newest, dicom: 0 });
+    };
+    const visit = (dir: DirNode, path: string, parentDicom: boolean, inBids = false) => {
+      if (!inBids && !parentDicom) loose(dir, path);
       for (const [name, node] of dir.children) {
         if (node.kind !== "dir") continue;
         const child = `${path}/${name}`;
@@ -186,7 +266,7 @@ export class Recogniser {
         if (description?.kind === "file" && !child.includes("/derivatives/")) {
           seen.add(child);
           this.track(child, "bids", summarise(node, true));
-          visit(node, child, false);
+          visit(node, child, false, true);
           continue;
         }
         if (!parentDicom) {
@@ -197,7 +277,7 @@ export class Recogniser {
             continue;
           }
         }
-        visit(node, child, parentDicom);
+        visit(node, child, parentDicom, inBids);
       }
     };
     visit(root, "/data", false);
@@ -209,14 +289,14 @@ export class Recogniser {
     void this.work();
   }
 
-  private track(path: string, kind: "bids" | "dicom", s: Summary): void {
+  private track(path: string, kind: "bids" | "dicom" | "nifti", s: Summary): void {
     const signature = `${kind}:${s.files}:${s.bytes}:${s.newest}`;
     const before = this.found.get(path);
     if (this.signatures.get(path) === signature && before?.kind === kind) return;
     this.signatures.set(path, signature);
     this.found.set(path, kind === "bids"
       ? { kind, path, status: "checking", changed: s.newest }
-      : { kind, path, status: "checking", changed: s.newest, files: s.dicom });
+      : { kind, path, status: "checking", changed: s.newest, files: kind === "dicom" ? s.dicom : s.files });
     if (!this.queue.includes(path)) this.queue.push(path);
   }
 
@@ -236,12 +316,18 @@ export class Recogniser {
         const signature = this.signatures.get(path);
         const result = found.kind === "bids"
           ? await this.quiet(["validate", path, "--json"])
-          : await this.quiet(["dicom-convert", path, `${path}-bids`, "--dry-run", "--json"]);
+          : found.kind === "nifti"
+            ? await this.quiet(["nifti-convert", ...looseNifti(this.vfs.lookup(path) as DirNode, path), niftiTarget(this.vfs, path), "--dry-run", "--json"])
+            : await this.quiet(["dicom-convert", path, `${path}-bids`, "--dry-run", "--json"]);
         // Changed again while QSMxT looked: it is queued again.
         if (this.signatures.get(path) !== signature || this.found.get(path) !== found) continue;
         try {
           const report = JSON.parse(result.stdout);
-          if (found.kind === "bids") {
+          if (found.kind === "nifti") {
+            const r = report as NiftiReport;
+            const c = niftiCounts(r);
+            this.found.set(path, { ...found, status: c.phase ? "done" : "failed", report: r, error: c.phase ? undefined : "no phase images" });
+          } else if (found.kind === "bids") {
             const r = report as ValidateReport;
             this.found.set(path, { ...found, status: r.qsm_ready ? "done" : "failed", report: r, error: r.qsm_ready ? undefined : r.problems[0] });
           } else {

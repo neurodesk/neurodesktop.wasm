@@ -24,6 +24,8 @@ export interface ExplorerOptions {
   badge?(entry: Entry): Badge | undefined;
   /** Actions on an entry, listed first in its context menu (a separator follows them). */
   menu?(entry: Entry): MenuItem[];
+  /** Actions on several entries selected together (Ctrl- or Shift-click), for their context menu. */
+  menuMany?(entries: Entry[]): MenuItem[];
 }
 
 export interface Badge {
@@ -79,6 +81,8 @@ export class Explorer {
   private readonly expanded = new Set<string>();
   private readonly menu: HTMLElement;
   private selected: string | undefined;
+  /** Entries selected together with `selected` (Ctrl- or Shift-click); always includes it. */
+  private selection = new Set<string>();
   private highlighted: string | undefined;
   private entries = new Map<string, Entry>();
   private renaming: { path: string; isNew: boolean } | undefined;
@@ -113,6 +117,11 @@ export class Explorer {
     return this.options.location ?? "/data";
   }
 
+  /** The selected entries' paths: several after Ctrl- or Shift-click, else the one selected. */
+  selectedPaths(): string[] {
+    return this.selection.size ? [...this.selection] : this.selected ? [this.selected] : [];
+  }
+
   /** The directory new files go in: the selected folder, or the selected file's folder. */
   currentDir(): string {
     if (!this.selected) return "";
@@ -130,10 +139,25 @@ export class Explorer {
     for (const row of this.element.querySelectorAll<HTMLElement>(".row")) row.classList.toggle("active", row.dataset.path === path);
   }
 
-  select(path: string | undefined): void {
+  select(path: string | undefined, extend: "" | "toggle" | "range" | "keep" = ""): void {
+    if (extend === "range" && this.selected && path) {
+      const rows = this.visibleRows().map((row) => row.dataset.path!);
+      const [a, b] = [rows.indexOf(this.selected), rows.indexOf(path)].sort((x, y) => x - y);
+      if (a >= 0) for (const p of rows.slice(a, b + 1)) this.selection.add(p);
+      this.selection.add(this.selected);
+    } else if (extend === "toggle" && path) {
+      if (!this.selection.size && this.selected) this.selection.add(this.selected);
+      if (this.selection.has(path)) {
+        this.selection.delete(path);
+        path = [...this.selection].pop();
+      } else this.selection.add(path);
+    } else if (extend !== "keep") {
+      this.selection.clear();
+    }
+    if (this.selection.size === 1) this.selection.clear();
     this.selected = path;
     for (const row of this.element.querySelectorAll<HTMLElement>(".row")) {
-      const selected = row.dataset.path === path;
+      const selected = row.dataset.path === path || this.selection.has(row.dataset.path!);
       row.classList.toggle("selected", selected);
       row.setAttribute("aria-selected", String(selected));
       if (selected) row.scrollIntoView({ block: "nearest" });
@@ -158,7 +182,8 @@ export class Explorer {
         this.entries = entries;
         this.element.replaceChildren(...(list.childNodes.length ? [list] : [this.emptyHint()]));
         if (this.selected && !entries.has(this.selected)) this.selected = undefined;
-        this.select(this.selected);
+        for (const p of [...this.selection]) if (!entries.has(p)) this.selection.delete(p);
+        this.select(this.selected, "keep");
         this.highlight(this.highlighted);
       } while (this.renderAgain);
     })().finally(() => { this.rendering = undefined; });
@@ -226,8 +251,12 @@ export class Explorer {
       }
       row.append(detail);
       row.title = entry.mounted ? `/data/${entry.path} (folder on this computer)` : `${this.location}/${entry.path}`;
-      row.addEventListener("click", () => {
+      row.addEventListener("click", (event) => {
         this.element.focus({ preventScroll: true });
+        if (event.ctrlKey || event.metaKey || event.shiftKey) {
+          this.select(entry.path, event.shiftKey ? "range" : "toggle");
+          return;
+        }
         this.select(entry.path);
         if (entry.dir) this.toggle(entry.path);
         else this.actions.open(entry.path);
@@ -235,6 +264,10 @@ export class Explorer {
       row.addEventListener("dblclick", () => { if (!entry.dir) this.actions.open(entry.path, true); });
       row.addEventListener("contextmenu", (event) => {
         event.preventDefault();
+        if (this.selection.size > 1 && this.selection.has(entry.path)) {
+          this.showManyMenu(event, [...this.selection].map((p) => this.entries.get(p)).filter((e): e is Entry => !!e));
+          return;
+        }
         this.select(entry.path);
         this.showMenu(event, entry);
       });
@@ -302,6 +335,38 @@ export class Explorer {
     }
   }
 
+  /** The context menu of a multi-selection: the page's actions on them, and copying their paths. */
+  private showManyMenu(event: MouseEvent, entries: Entry[]): void {
+    const items: MenuItem[] = [
+      ...(this.options.menuMany?.(entries) ?? []),
+      [`Copy ${entries.length} paths`, "", () => void navigator.clipboard?.writeText(entries.map((e) => `${this.location}/${e.path}`).join("\n"))],
+    ];
+    this.menu.replaceChildren(...items.map(([label, key, run], i) => {
+      const item = document.createElement("button");
+      item.type = "button";
+      if (i < items.length - 1) item.className = "recognised";
+      const text = document.createElement("span");
+      text.textContent = label;
+      const shortcut = document.createElement("kbd");
+      shortcut.textContent = key;
+      item.append(text, shortcut);
+      item.addEventListener("click", () => {
+        this.menu.hidden = true;
+        run();
+      });
+      return item;
+    }));
+    this.placeMenu(event);
+  }
+
+  private placeMenu(event: MouseEvent): void {
+    this.menu.hidden = false;
+    const { innerWidth, innerHeight } = window;
+    const box = this.menu.getBoundingClientRect();
+    this.menu.style.left = `${Math.min(event.clientX, innerWidth - box.width - 4)}px`;
+    this.menu.style.top = `${Math.min(event.clientY, innerHeight - box.height - 4)}px`;
+  }
+
   private showMenu(event: MouseEvent, entry: Entry | undefined): void {
     const items: [string, string, () => void][] = [
       ["New file", "", () => void this.create("file")],
@@ -349,11 +414,7 @@ export class Explorer {
       });
       return item;
     }));
-    this.menu.hidden = false;
-    const { innerWidth, innerHeight } = window;
-    const box = this.menu.getBoundingClientRect();
-    this.menu.style.left = `${Math.min(event.clientX, innerWidth - box.width - 4)}px`;
-    this.menu.style.top = `${Math.min(event.clientY, innerHeight - box.height - 4)}px`;
+    this.placeMenu(event);
   }
 
   private async download(entry: Entry): Promise<void> {

@@ -13,7 +13,8 @@ import { editable, editor, NIIVUE, viewFor, type View } from "../app/viewers.ts"
 import "../app/style.css";
 import "./style.css";
 import type { Dcm2niixRequest, Dcm2niixResult } from "./dcm2niix-worker.ts";
-import { Guide } from "./guide.ts";
+import { BidsWizard } from "./bidswizard.ts";
+import { Guide, PRESETS, quote, runQsm } from "./guide.ts";
 import { WasiProcess, type HostCalls } from "./process.ts";
 import { Recogniser, type QuietResult } from "./recognise.ts";
 import { RunView, type RunEvent } from "./runview.ts";
@@ -280,6 +281,7 @@ const explorer = new Explorer($("#tree"), workspace, {
   location: "/data",
   badge: (entry) => guide.badge(entry),
   menu: (entry) => guide.menu(entry),
+  menuMany: (entries) => guide.menuMany(entries),
 });
 
 let refreshTimer: ReturnType<typeof setTimeout> | undefined;
@@ -723,7 +725,30 @@ const guide = new Guide({
   vfs, recogniser, command, openFile: (path, edit) => openFile(path, edit), overlay: (path) => void overlay(path),
   metadata: showMetadata, download: downloadZip,
   showRun: () => { if (tabs.has("run:")) activate("run:"); },
+  buildBids: (files, target) => openBidsBuilder(files, target),
 }, $("#banner"));
+
+// The BIDS builder: one tab, started again on each "Build BIDS from these…".
+let bidsWizard: BidsWizard | undefined;
+function openBidsBuilder(files: string[], target: string): void {
+  if (bidsWizard && tabs.has("bids:")) {
+    bidsWizard.restart(files, target);
+    activate("bids:");
+    return;
+  }
+  bidsWizard = new BidsWizard({
+    vfs, quiet, command,
+    runQsm: (dir) => void command(runQsm(dir, PRESETS[0][1])),
+    tui: (dir) => void command(`qsmxt tui ${quote(dir)}`),
+    reveal: (dir) => {
+      const rel = dataPath(dir);
+      if (rel) explorer.expand(rel);
+      void explorer.refresh();
+      recogniser.recheck(dir);
+    },
+  }, files, target);
+  openView("bids:", "Build BIDS", bidsWizard, "BIDS builder · qsmxt nifti-convert");
+}
 
 function newNifti(since: number): string[] {
   const found: string[] = [];
@@ -835,6 +860,6 @@ async function start(): Promise<void> {
 }
 
 // For automated tests: the file system and the shell.
-Object.assign(window as unknown as Record<string, unknown>, { qsmxt: { vfs, shell, terminal, openFile, tabs, VfsError, recogniser, guide, command, quiet, run: () => runView } });
+Object.assign(window as unknown as Record<string, unknown>, { qsmxt: { vfs, shell, terminal, openFile, tabs, VfsError, recogniser, guide, command, quiet, run: () => runView, explorer, buildBids: openBidsBuilder, bidsWizard: () => bidsWizard } });
 
 void start();

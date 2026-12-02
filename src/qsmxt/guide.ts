@@ -6,9 +6,9 @@
  */
 import type { Badge, MenuItem } from "../app/explorer.ts";
 import type { Entry } from "../app/files.ts";
-import { bidsSummary, dicomSummary, niftiRole, type Found, type Recogniser } from "./recognise.ts";
+import { bidsSummary, dicomSummary, looseNifti, niftiCounts, niftiRole, niftiTarget, type Found, type Recogniser } from "./recognise.ts";
 import { chiMap, seconds, type RunState } from "./runview.ts";
-import type { Vfs } from "./vfs.ts";
+import type { DirNode, Vfs } from "./vfs.ts";
 
 export interface GuideHost {
   vfs: Vfs;
@@ -20,6 +20,8 @@ export interface GuideHost {
   metadata(path: string): void;
   download(dir: string): void;
   showRun(): void;
+  /** Opens the BIDS builder on these NIfTI images, to write the dataset at `target`. */
+  buildBids(files: string[], target: string): void;
 }
 
 /** A word that the line shell reads back as itself. */
@@ -76,6 +78,12 @@ export class Guide {
     }
     const found = this.host.recogniser.found.get(abs);
     if (!found) return undefined;
+    if (found.kind === "nifti") {
+      if (found.status === "checking") return { text: "NIfTI · looking…", tone: "busy", title: "QSMxT is looking at the images" };
+      if (found.status === "failed") return undefined;
+      const c = niftiCounts(found.report);
+      return { text: `Loose NIfTI · ${c.text}?`, tone: "info", title: `Not a BIDS dataset. qsmxt nifti-convert --dry-run guesses ${c.text}; right-click → Build BIDS from these…` };
+    }
     if (found.kind === "results") return { text: "QSMxT results", tone: "ok", title: "Written by qsmxt run" };
     if (found.status === "checking") return { text: found.kind === "bids" ? "BIDS · checking…" : "DICOM · reading…", tone: "busy", title: "QSMxT is looking at it" };
     if (found.kind === "bids") {
@@ -106,6 +114,9 @@ export class Guide {
       ];
     }
     const found = h.recogniser.found.get(abs);
+    const images = h.vfs.lookup(abs)?.kind === "dir" ? looseNifti(h.vfs.lookup(abs) as DirNode, abs) : [];
+    const inDataset = [...h.recogniser.found.values()].some((f) => f.kind !== "nifti" && abs.startsWith(`${f.path}/`));
+    if (found?.kind === "nifti" || (!found && images.length && !inDataset)) return [["Build BIDS from these…", "", () => h.buildBids(images, niftiTarget(h.vfs, abs))]];
     if (!found) return [];
     if (found.kind === "results") {
       const items: MenuItem[] = [["Download results (zip)", "", () => h.download(abs)]];
@@ -125,6 +136,21 @@ export class Guide {
       ["Open in TUI", "", () => void h.command(`qsmxt tui ${quote(abs)}`)],
       ["Generate config", "", () => void this.init(abs)],
     ];
+  }
+
+  /** The context menu of several entries: NIfTI images (or folders of them) to build BIDS from. */
+  menuMany(entries: Entry[]): MenuItem[] {
+    const h = this.host;
+    const files = new Set<string>();
+    for (const entry of entries) {
+      const abs = this.abs(entry);
+      if (!entry.dir && /\.nii(\.gz)?$/i.test(entry.name)) files.add(abs);
+      else if (entry.dir) for (const [path] of h.vfs.walk(abs)) if (/\.nii(\.gz)?$/i.test(path) && !path.includes("/derivatives/")) files.add(path);
+    }
+    if (!files.size) return [];
+    const list = [...files].sort();
+    const parent = list[0].split("/").slice(0, -1).join("/");
+    return [[`Build BIDS from these ${list.length} images…`, "", () => h.buildBids(list, niftiTarget(h.vfs, parent))]];
   }
 
   private async convertAndRun(dicom: string, target: string): Promise<void> {
@@ -219,6 +245,17 @@ export class Guide {
           parts: [`BIDS ready: ${name(f.path)} (${bidsSummary(f.report)}). Run QSM?`,
             ["Run QSM (fast · RTS)", () => void h.command(runQsm(f.path, PRESETS[0][1]))],
             ["Choose settings in the TUI", () => void h.command(`qsmxt tui ${quote(f.path)}`)]],
+        };
+      }
+      if (f.kind === "nifti") {
+        if (f.status !== "done") continue;
+        const target = niftiTarget(h.vfs, f.path);
+        if (h.recogniser.found.get(target)?.kind === "bids") continue;
+        const c = niftiCounts(f.report);
+        return {
+          tone: "info",
+          parts: [`These look like unorganised NIfTI files (${c.text} in ${name(f.path)}). Turn them into a BIDS dataset?`,
+            ["Build BIDS…", () => h.buildBids(looseNifti(h.vfs.lookup(f.path) as DirNode, f.path), target)]],
         };
       }
       if (f.kind === "dicom") {
