@@ -36,6 +36,8 @@ export interface Step {
   cached?: boolean;
   /** It never finished: its run failed or stopped. */
   failed?: boolean;
+  /** What it is doing, while it runs ("Rescaling phase to radians"). */
+  what?: string;
 }
 
 /** Where one run of several stands. */
@@ -362,10 +364,11 @@ export class RunView implements View {
     const s = this.state;
     switch (event.event) {
       case "step_started":
-        s.steps.push({ run: String(event.run), step: String(event.step), label: String(event.what ?? event.step), started: event.time });
+        // Its name (the stage's, as the run record has it), and what it is doing, for a status line.
+        s.steps.push({ run: String(event.run), step: String(event.step), label: String(event.label ?? event.what ?? event.step), what: event.what ? String(event.what) : undefined, started: event.time });
         break;
       case "step_cached":
-        s.steps.push({ run: String(event.run), step: String(event.step), label: String(event.step), started: event.time, cached: true, seconds: 0 });
+        s.steps.push({ run: String(event.run), step: String(event.step), label: String(event.label ?? event.step), started: event.time, cached: true, seconds: 0 });
         break;
       case "step_finished": {
         const step = [...s.steps].reverse().find((x) => x.run === event.run && x.step === event.step && x.seconds === undefined);

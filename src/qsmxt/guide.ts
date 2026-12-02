@@ -311,7 +311,7 @@ export class Guide {
       // Which run of several, and its step: "run 2 of 3 (sub-2 · acq-x): Rescaling phase…".
       const at = step ? run.runs.indexOf(step.run) : -1;
       const which = run.runs.length > 1 && at >= 0 ? ` · run ${at + 1} of ${run.runs.length} (${step!.run.replace(/_/g, " · ")})` : run.runs.length === 1 ? ` · ${run.runs[0].replace(/_/g, " · ")}` : "";
-      parts.push(`Running QSM${which}${step ? `: ${step.label}…` : "…"}`, ["Show the run", () => this.host.showRun()]);
+      parts.push(`Running QSM${which}${step ? `: ${(step.seconds === undefined && step.what) || step.label}…` : "…"}`, ["Show the run", () => this.host.showRun()]);
     } else if (run?.finished && !this.dismissed) {
       const f = run.finished;
       tone = f.ok ? "ok" : "warn";
