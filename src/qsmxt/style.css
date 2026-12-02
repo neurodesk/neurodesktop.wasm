@@ -295,7 +295,9 @@ dialog.choose .choose-list button { text-align: left; font: 12px var(--mono); }
 .bw-preview { margin: 0; }
 .bw-preview figcaption { color: var(--muted); font-size: 12px; margin-bottom: 2px; }
 .bw-preview .view-niivue { height: 220px; border: 1px solid var(--line); border-radius: 6px; overflow: hidden; }
-.bw-tes { display: flex; flex-wrap: wrap; gap: 8px 16px; }
+.bw-tes-groups { display: flex; flex-direction: column; gap: 10px; }
+.bw-tes { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; }
+.bw-tes-label { flex-basis: 100%; font: 600 12px var(--mono); color: var(--muted); }
 .bw-tes label { display: flex; align-items: center; gap: 6px; }
 .bw-radio { display: flex; align-items: center; gap: 6px; }
 .bw-note { color: #cdb4ff; }

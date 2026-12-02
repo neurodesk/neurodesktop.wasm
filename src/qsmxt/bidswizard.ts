@@ -68,7 +68,8 @@ export class BidsWizard implements View {
   /** Bumped by restart: an answer for an earlier set of files is dropped. */
   private generation = 0;
   private previewEcho: number | undefined;
-  private details = { tes: new Map<number, string>(), field: "", b0: "" as "" | "custom", b0xyz: "0, 0, 1" };
+  /** Echo times typed or found, by acquisition (subject, session, run) and then by echo. */
+  private details = { tes: new Map<string, Map<number, string>>(), field: "", b0: "" as "" | "custom", b0xyz: "0, 0, 1" };
 
   constructor(private readonly host: WizardHost, files: string[], target: string) {
     this.files = files;
@@ -169,7 +170,11 @@ export class BidsWizard implements View {
     this.sources = this.report.files.map((f) => ({ ...f.sources }));
     const r = this.report;
     this.details.tes = new Map();
-    for (const f of r.files) if (f.role !== "other" && f.echo !== null && f.echo_time_ms !== null && !this.details.tes.has(f.echo)) this.details.tes.set(f.echo, ms(f.echo_time_ms));
+    for (const f of r.files) {
+      if (f.role === "other" || f.echo === null || f.echo_time_ms === null) continue;
+      const tes = this.tesOf(f);
+      if (!tes.has(f.echo)) tes.set(f.echo, ms(f.echo_time_ms));
+    }
     this.details.field = r.field_strength_t?.toString() ?? "";
     this.details.b0 = r.b0_dir ? "custom" : "";
     if (r.b0_dir) this.details.b0xyz = r.b0_dir.join(", ");
@@ -326,18 +331,65 @@ export class BidsWizard implements View {
 
   // Step 3: echo times, field strength and B0 direction.
 
+  /** The acquisition a file is of: subject, session and run (each echo time belongs to one). */
+  private static group(f: MappedFile): string {
+    return `${f.sub}|${f.ses ?? ""}|${f.run ?? ""}`;
+  }
+
+  /** The echo times of `f`'s acquisition (made empty when it has none yet). */
+  private tesOf(f: MappedFile): Map<number, string> {
+    const key = BidsWizard.group(f);
+    let tes = this.details.tes.get(key);
+    if (!tes) this.details.tes.set(key, (tes = new Map()));
+    return tes;
+  }
+
+  /** Each acquisition of the included files, with its echoes, in order. */
+  private acquisitions(): { key: string; label: string; echoes: number[] }[] {
+    const groups = new Map<string, Set<number>>();
+    for (const f of this.included()) {
+      if (f.echo === null) continue;
+      const key = BidsWizard.group(f);
+      if (!groups.has(key)) groups.set(key, new Set());
+      groups.get(key)!.add(f.echo);
+      this.tesOf(f);
+    }
+    return [...groups].sort(([a], [b]) => a.localeCompare(b)).map(([key, echoes]) => {
+      const [sub, ses, run] = key.split("|");
+      return { key, label: [`sub-${sub}`, ses && `ses-${ses}`, run && `run-${run}`].filter(Boolean).join(" · "), echoes: [...echoes].sort((a, b) => a - b) };
+    });
+  }
+
+  /** Whether every acquisition has the same echo times (then one set of fields stands for all). */
+  private sharedTes(): boolean {
+    const sets = this.acquisitions().map((a) => JSON.stringify(a.echoes.map((e) => this.details.tes.get(a.key)?.get(e) ?? "")));
+    return new Set(sets).size <= 1;
+  }
+
   private renderDetails(): HTMLElement {
     const r = this.report!;
     const files = this.included();
-    const echoes = [...new Set(files.map((f) => f.echo).filter((e): e is number => e !== null))].sort((a, b) => a - b);
     const noSidecar = files.filter((f) => !f.sidecar).length;
     const noTe = files.filter((f) => f.echo_time_ms === null).length;
-    const teBox = el("div", { className: "bw-tes" });
-    for (const echo of echoes) {
-      const input = el("input", { type: "number", step: "any", min: "0", value: this.details.tes.get(echo) ?? "", placeholder: "ms", className: "bw-short" });
-      input.dataset.echo = String(echo);
-      input.addEventListener("input", () => { this.details.tes.set(echo, input.value); this.validateDetails(); });
-      teBox.append(el("label", {}, el("span", { textContent: `Echo ${echo}` }), input, el("span", { className: "muted", textContent: "ms" })));
+    // One set of echo-time fields when every acquisition's are the same (typing sets them all),
+    // else one per acquisition.
+    const acquisitions = this.acquisitions();
+    const shared = this.sharedTes();
+    const teBox = el("div", { className: "bw-tes-groups" });
+    const groups = shared && acquisitions.length ? [{ ...acquisitions[0], label: "", keys: acquisitions.map((a) => a.key) }] : acquisitions.map((a) => ({ ...a, keys: [a.key] }));
+    for (const group of groups) {
+      const box = el("div", { className: "bw-tes" });
+      if (group.label) box.append(el("strong", { className: "bw-tes-label", textContent: group.label }));
+      for (const echo of group.echoes) {
+        const input = el("input", { type: "number", step: "any", min: "0", value: this.details.tes.get(group.key)?.get(echo) ?? "", placeholder: "ms", className: "bw-short" });
+        input.dataset.echo = String(echo);
+        input.addEventListener("input", () => {
+          for (const key of group.keys) this.details.tes.get(key)?.set(echo, input.value);
+          this.validateDetails();
+        });
+        box.append(el("label", {}, el("span", { textContent: `Echo ${echo}` }), input, el("span", { className: "muted", textContent: "ms" })));
+      }
+      teBox.append(box);
     }
     const field = el("input", { type: "number", step: "any", min: "0", value: this.details.field, placeholder: "T", className: "bw-short bw-field-strength" });
     field.addEventListener("input", () => { this.details.field = field.value; this.validateDetails(); });
@@ -374,12 +426,15 @@ export class BidsWizard implements View {
 
   /** The page's own check of what was typed, before QSMxT's: numbers, rising echo times. */
   private detailsProblem(): string {
-    const echoes = [...this.details.tes.entries()].filter(([e]) => this.included().some((f) => f.echo === e)).sort((a, b) => a[0] - b[0]);
-    const values = echoes.map(([, v]) => Number(v));
-    if (echoes.some(([, v]) => v.trim() === "")) return "Give an echo time for every echo.";
-    if (values.some((v) => !(v > 0 && v < 1000))) return "Echo times are in milliseconds, between 0 and 1000.";
-    if (values.some((v, i) => i && v <= values[i - 1])) return "Echo times must rise from echo to echo.";
-    if (values.length && values[0] > 0 && values[values.length - 1] < 0.2) return "These look like seconds: give the echo times in milliseconds.";
+    for (const a of this.acquisitions()) {
+      const where = this.acquisitions().length > 1 && !this.sharedTes() ? ` (${a.label})` : "";
+      const typed = a.echoes.map((e) => this.details.tes.get(a.key)?.get(e) ?? "");
+      const values = typed.map(Number);
+      if (typed.some((v) => v.trim() === "")) return `Give an echo time for every echo${where}.`;
+      if (values.some((v) => !(v > 0 && v < 1000))) return `Echo times are in milliseconds, between 0 and 1000${where}.`;
+      if (values.some((v, i) => i && v <= values[i - 1])) return `Echo times must rise from echo to echo${where}.`;
+      if (values.length && values[0] > 0 && values[values.length - 1] < 0.2) return `These look like seconds: give the echo times in milliseconds${where}.`;
+    }
     const b = Number(this.details.field);
     if (!(b > 0 && b <= 30)) return "Give the field strength in tesla (for example 3).";
     if (this.details.b0 === "custom" && this.b0() === undefined) return "Give the B0 direction as three numbers, x, y, z.";
@@ -403,7 +458,7 @@ export class BidsWizard implements View {
     const r = this.report!;
     r.files.forEach((f, i) => {
       if (f.role === "other" || f.echo === null) return;
-      const te = Number(this.details.tes.get(f.echo));
+      const te = Number(this.tesOf(f).get(f.echo));
       if (f.echo_time_ms !== te) this.sources[i].echo_time_ms = { from: "user", confidence: "high" };
       f.echo_time_ms = te;
       f.field_strength_t = null;
