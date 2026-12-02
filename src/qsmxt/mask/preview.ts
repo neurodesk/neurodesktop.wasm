@@ -113,6 +113,7 @@ export class MaskPreview implements View {
   private readonly useRecipe: HTMLButtonElement;
   private server: MaskServer | undefined;
   private serverDir = "";
+  private serverFilter = "";
   private ready: Ready | undefined;
   private state: TuiMask | undefined;
   private last: Preview | undefined;
@@ -131,6 +132,9 @@ export class MaskPreview implements View {
   private pinnedLabel = "";
   private pinnedStats: Preview["stats"] | undefined;
   private shownVoxels = 0;
+  /** Lets go of the pinned mask (set up with the compare tools). */
+  private unpin: () => void = () => {};
+  private readonly runFilter = el("input", "mask-run-filter");
   private shownEdited = false;
 
   constructor(private readonly host: MaskPreviewHost) {
@@ -291,9 +295,14 @@ export class MaskPreview implements View {
     this.runSelect.addEventListener("change", () => {
       this.run = this.runSelect.value;
       this.imageShown = false;
+      this.unpin();
       this.schedule(0);
     });
-    head.append(this.headline, this.runSelect, liveLabel, this.editButton);
+    this.runFilter.type = "search";
+    this.runFilter.placeholder = "Filter runs";
+    this.runFilter.hidden = true;
+    this.runFilter.addEventListener("input", () => this.fillRuns());
+    head.append(this.headline, this.runFilter, this.runSelect, liveLabel, this.editButton);
 
     const tools = el("div", "mask-tools");
     const mode = el("select");
@@ -335,19 +344,25 @@ export class MaskPreview implements View {
     }
     compare.disabled = true;
     compare.addEventListener("change", () => this.viewer.setCompare(compare.value as CompareView));
+    const unpin = () => {
+      this.viewer.pin(undefined);
+      this.pinnedStats = undefined;
+      pin.textContent = "Pin";
+      compare.disabled = true;
+      compare.value = "current";
+    };
+    // Another run's mask is on another grid (or another head): nothing to compare it with.
+    this.unpin = () => {
+      if (this.viewer.hasPinned) unpin();
+    };
     const pin = action("Pin", "Keep this mask to compare the next ones with", () => {
       const current = this.viewer.currentMask;
       if (!current || !this.last) return;
-      if (this.viewer.hasPinned) {
-        this.viewer.pin(undefined);
-        this.pinnedStats = undefined;
-        pin.textContent = "Pin";
-        compare.disabled = true;
-        compare.value = "current";
-      } else {
+      if (this.viewer.hasPinned) unpin();
+      else {
         this.viewer.pin(current.data);
         this.pinnedStats = this.last.stats;
-        this.pinnedLabel = this.state ? recipeText(this.state) : "";
+        this.pinnedLabel = `${this.state ? recipeText(this.state) : ""} · ${this.last.run}`;
         pin.textContent = "Unpin";
         compare.disabled = false;
         compare.value = "both";
@@ -382,12 +397,30 @@ export class MaskPreview implements View {
   /** A preview is scheduled and has not started. */
   private timerPending = false;
 
-  /** The preview server for `dir`, started (again) when the dataset changes. */
-  private async serverFor(dir: string): Promise<MaskServer> {
-    if (this.server && this.serverDir === dir) {
+  /** The run list, filtered by the filter box (shown when there are more than 8 runs). */
+  private fillRuns(): void {
+    const runs = this.ready?.runs ?? [];
+    const filter = this.runFilter.value.toLowerCase();
+    this.runSelect.replaceChildren(...runs.filter((r) => !filter || r.toLowerCase().includes(filter) || r === this.run).map((run) => {
+      const o = el("option", "", run);
+      o.value = run;
+      return o;
+    }));
+    this.runSelect.value = this.run ?? "";
+  }
+
+  /**
+   * The preview server for `dir` and the TUI's run selection (`include`/`exclude`), started
+   * (again) when either changes: it lists only the runs the TUI would run.
+   */
+  private async serverFor(dir: string, include?: string[] | null, exclude?: string[] | null): Promise<MaskServer> {
+    const filter = JSON.stringify([include ?? null, exclude ?? null]);
+    if (this.server && this.serverDir === dir && this.serverFilter === filter) {
       await this.server.ready;
       return this.server;
     }
+    this.serverFilter = filter;
+    this.unpin();
     this.server?.close();
     this.serverDir = dir;
     this.ready = undefined;
@@ -395,20 +428,17 @@ export class MaskPreview implements View {
     this.last = undefined;
     this.placeholder.hidden = false;
     this.setStatus(`Starting qsmxt mask preview on ${dir}…`, "busy");
-    this.server = new MaskServer(this.host.spawn, [dir, "--work-dir", `${this.dir}/work`]);
+    const selection = [...(include?.length ? ["--include", ...include] : []), ...(exclude?.length ? ["--exclude", ...exclude] : [])];
+    this.server = new MaskServer(this.host.spawn, [dir, "--work-dir", `${this.dir}/work`, ...selection]);
     const server = this.server;
     const ready = await server.ready;
     // Another dataset's preview started meanwhile: this one is superseded, not failed.
     if (this.server !== server || this.serverDir !== dir) throw new Superseded();
     this.ready = ready;
     this.run = ready.runs.includes(this.preferredRun ?? "") ? this.preferredRun : ready.run;
-    this.runSelect.replaceChildren(...ready.runs.map((run) => {
-      const o = el("option", "", run);
-      o.value = run;
-      return o;
-    }));
-    this.runSelect.value = this.run!;
+    this.fillRuns();
     this.runSelect.hidden = ready.runs.length < 2;
+    this.runFilter.hidden = ready.runs.length <= 8;
     return this.server;
   }
 
@@ -467,7 +497,7 @@ export class MaskPreview implements View {
     this.setBusy(this.busyText(state));
     let result: Preview;
     try {
-      const server = await this.serverFor(state.bids_dir);
+      const server = await this.serverFor(state.bids_dir, state.include, state.exclude);
       this.setStatus(this.last ? "Updating the mask…" : "Reading the run's echoes and building the mask (the first preview takes longest)…", "busy");
       result = await server.preview({
         run: this.run, settings: state.config, upto: "recipe",
@@ -510,6 +540,7 @@ export class MaskPreview implements View {
     if (!this.timerPending && !this.server?.hasWaiting) this.clearBusy();
     this.host.sendTui({
       mask_stats: {
+        run: result.run,
         voxels, volume_ml: volume, key: state.key ?? "", edited, threshold: edited ? null : result.threshold,
         ...(edited ? {} : { pieces: result.stats.islands, holes: result.stats.holes }),
       },
@@ -590,7 +621,8 @@ export class MaskPreview implements View {
     this.viewer.setMask(file);
     this.wantNext = true;
     if (this.tell({ flags: ["--use-custom-masks", this.last.custom_mask_tool] })) {
-      toast(`Saved the edited mask to ${path}; the TUI now uses it (--use-custom-masks ${this.last.custom_mask_tool}).`, "info");
+      const others = (this.ready?.runs.length ?? 1) > 1 ? "; the other runs use the recipe" : "";
+      toast(`Saved the edited mask for ${this.last.run} only${others}. The TUI now uses it (--use-custom-masks ${this.last.custom_mask_tool}).`, "info");
     }
   }
 }

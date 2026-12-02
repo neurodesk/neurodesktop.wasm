@@ -60,6 +60,8 @@ export interface TuiMaskStats {
   /** The `key` of the `tui_mask` previewed. */
   key: string;
   edited?: boolean;
+  /** The run the numbers are of. */
+  run?: string;
 }
 
 /** The TUI's mask settings and the viewer's state (`tui_mask`). */
@@ -73,6 +75,9 @@ export interface TuiMask {
   request: number;
   bids_dir: string;
   config_file: string;
+  /** The runs the TUI's selection includes, as `--include`/`--exclude` patterns (null: every run). */
+  include?: string[] | null;
+  exclude?: string[] | null;
   /** The recipe in `--mask`, `--mask-combine` and `--mask-refine`'s grammar. */
   mask?: string[];
   combine?: "or" | "and";

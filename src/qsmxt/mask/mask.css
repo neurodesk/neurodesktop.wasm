@@ -59,3 +59,4 @@
   .mask-charts { grid-template-columns: 1fr; }
   .mask-edit { margin-left: 0; }
 }
+.mask-run-filter { width: 120px; height: 24px; padding: 0 8px; border: 1px solid var(--line); border-radius: 5px; background: var(--bg); color: var(--text); font-size: 12px; }
