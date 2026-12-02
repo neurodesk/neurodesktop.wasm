@@ -18,6 +18,7 @@ import { Jobs } from "./jobs.ts";
 import { WasiProcess, type HostCalls } from "./process.ts";
 import { MaskPreview } from "./mask/preview.ts";
 import type { Spawn } from "./mask/server.ts";
+import { DataStore, storageUse } from "./persist.ts";
 import { Recogniser, type QuietResult } from "./recognise.ts";
 import { RunView, type RunEvent } from "./runview.ts";
 import { Shell } from "./shell.ts";
@@ -32,6 +33,8 @@ const params = new URLSearchParams(location.search);
 const WASM_URL = params.get("wasm") ?? new URL("qsmxt/qsmxt.wasm", document.baseURI).href;
 const EXAMPLE_BASE = "https://huggingface.co/datasets/qsmxt/qsm-example-data/resolve/main";
 const EXAMPLE_DIR = "/data/qsm-example";
+/** In the example's folder while it downloads ([`fetchExample`]). */
+const EXAMPLE_MARKER = ".downloading";
 const status = $("#runtime");
 
 function errorText(error: unknown): string {
@@ -426,11 +429,15 @@ async function fetchExample(): Promise<void> {
   }
   let done = 0;
   let bytes = 0;
+  // Until it is complete the dataset carries a marker: a reload part-way resumes the download
+  // (the files already here are kept) rather than leaving a dataset that only looks complete.
+  const marker = `${EXAMPLE_DIR}/${EXAMPLE_MARKER}`;
   // The dataset is only looked at once it is complete (recognise.ts); its card and its folder
   // show from the start, with the download's progress.
   const activity = recogniser.activity(`Downloading example data… 0/${files.length} files`, "Downloading…", { path: EXAMPLE_DIR, kind: "BIDS dataset" });
   activity.progress(0, files.length, 0);
   vfs.mkdirp(EXAMPLE_DIR);
+  vfs.writeFile(marker, new TextEncoder().encode("The example dataset is still downloading.\n"));
   void explorer.refresh();
   try {
     for (const name of files) {
@@ -454,6 +461,7 @@ async function fetchExample(): Promise<void> {
       Name: "QSMxT example (5-echo 3D GRE, Siemens Prisma Fit)", BIDSVersion: "1.10.0", DatasetType: "raw",
       SourceDatasets: [{ URL: "https://huggingface.co/datasets/qsmxt/qsm-example-data" }],
     }, null, 2)));
+    vfs.remove(marker);
   } catch (error) {
     // The card says why, with a Retry (files already here are kept and skipped).
     activity.fail(`The download stopped: ${errorText(error)}`, () => $<HTMLButtonElement>("#example").click());
@@ -1291,6 +1299,55 @@ $("#help").addEventListener("click", () => {
   dock.reopen("terminal");
 });
 
+// /data kept in the browser between visits (persist.ts): read back on load, stored as it changes.
+const store = new DataStore(vfs);
+const storeOpened = store.open().catch((error) => {
+  console.warn("qsmxt: the stored files could not be read", error);
+  return undefined;
+});
+const storeUse = $("#store-use");
+const storeClear = $<HTMLButtonElement>("#store-clear");
+async function showStoreUse(): Promise<void> {
+  storeUse.textContent = store.unavailable ? "" : (await storageUse()) ?? "";
+}
+store.onFlushed = () => void showStoreUse();
+storeClear.addEventListener("click", async () => {
+  const sure = await ask("Remove every file in /data, here and as stored in this browser? Anything you have not downloaded is lost.",
+    { confirm: "Clear stored files", danger: true });
+  if (!sure) return;
+  await store.clear();
+  for (const [name] of vfs.list("/data")) vfs.remove(`/data/${name}`);
+  await explorer.refresh();
+  recogniser.scan();
+  void showStoreUse();
+  toast("Cleared the files stored in this browser.", "info");
+});
+
+/** Reads /data back from the browser's storage, and resumes an example download cut short. */
+async function restoreData(): Promise<void> {
+  const restored = await storeOpened;
+  const note = $("#store-note");
+  if (store.unavailable === "other-tab") {
+    note.textContent = "QSMxT is open in another tab, which keeps the stored files: files here are kept in this tab's memory only.";
+    toast("QSMxT is open in another tab: this one works in memory only, and keeps nothing after it closes.", "info");
+    return;
+  }
+  if (store.unavailable) {
+    note.textContent = "Files are kept in this tab's memory only (this browser cannot store them): download what you want to keep.";
+    return;
+  }
+  storeClear.hidden = false;
+  // Kept unless the browser is short of space (Chromium grants this without asking).
+  void navigator.storage.persist?.().catch(() => false);
+  void showStoreUse();
+  if (restored) {
+    console.info(`qsmxt: restored ${restored.files} stored files (${formatSize(restored.bytes)}) in ${restored.ms} ms`);
+    (window as unknown as { qsmxtRestored?: unknown }).qsmxtRestored = restored;
+    recogniser.settledNow();
+  }
+  if (vfs.exists(`${EXAMPLE_DIR}/${EXAMPLE_MARKER}`)) $<HTMLButtonElement>("#example").click();
+}
+
 /** Fetches and compiles qsmxt.wasm, showing how much has arrived. */
 async function loadModule(): Promise<WebAssembly.Module> {
   const response = await fetch(WASM_URL);
@@ -1334,6 +1391,8 @@ async function start(): Promise<void> {
   (window as unknown as Record<string, unknown>).qsmxtLoadSeconds = Number(seconds);
   setStatus("Ready", "ready");
   terminal.writeln(`\x1b[2mLoaded in ${seconds} s. Type \x1b[0;1mhelp\x1b[0;2m for commands; the TUI starts now (press q to leave it).\x1b[0m\r\n`);
+  // /data as it was stored in this browser, before anything looks at it.
+  await restoreData();
   await explorer.refresh();
   recogniser.scan();
   if (!dock.has("welcome")) dock.reopen("terminal");
@@ -1342,7 +1401,7 @@ async function start(): Promise<void> {
 }
 
 // For automated tests: the file system and the shell.
-Object.assign(window as unknown as Record<string, unknown>, { qsmxt: { vfs, shell, terminal, openFile, dock, openPanel, designMask, maskPreview: () => maskPreview, VfsError, recogniser, guide, command, quiet, run: () => runView, jobs, tui, tuiState: () => tuiState, sendTui, showWelcome, explorer, buildBids: openBidsBuilder, bidsWizard: () => bidsWizard } });
+Object.assign(window as unknown as Record<string, unknown>, { qsmxt: { store, vfs, shell, terminal, openFile, dock, openPanel, designMask, maskPreview: () => maskPreview, VfsError, recogniser, guide, command, quiet, run: () => runView, jobs, tui, tuiState: () => tuiState, sendTui, showWelcome, explorer, buildBids: openBidsBuilder, bidsWizard: () => bidsWizard } });
 
 // Set up: the app shows (qsmxt.html hides it until now, so no unstyled frame is painted).
 document.body.classList.add("ready");

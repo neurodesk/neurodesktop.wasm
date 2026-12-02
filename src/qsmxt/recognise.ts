@@ -355,6 +355,12 @@ export class Recogniser {
     return false;
   }
 
+  /** Files put back all at once (the stored /data, at load): they need no quiet period. */
+  settledNow(): void {
+    this.writes.clear();
+    this.lastWrite = 0;
+  }
+
   /**
    * The activities' cards: each until QSMxT has looked at what it wrote (its folder is done or
    * failed), or, when nothing there is recognised, until the writes have settled; a failed one

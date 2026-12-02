@@ -12,6 +12,10 @@ body.qsmxt.sidebar-hidden main { grid-template-columns: 0 5px minmax(0, 1fr); }
 body.qsmxt.sidebar-hidden #explorer { display: none; }
 body.qsmxt #explorer { border-right: 0; }
 body.qsmxt #explorer .hint { flex: none; }
+.store-hint { padding: 6px 12px 8px; border-top: 1px solid var(--line); line-height: 1.5; }
+.store-hint #store-use { color: #7c8390; }
+.store-hint #store-use:not(:empty)::before { content: "· "; }
+.store-hint .link { padding: 0; border: 0; background: none; color: #b79cff; font-size: 12px; text-decoration: underline; text-underline-offset: 2px; cursor: pointer; }
 body.qsmxt .header-status { display: flex; align-items: center; gap: 10px; }
 /* The shared narrow layout (../app/style.css) stacks another page's panes; this page keeps its
    sidebar and dock at the window's height, the dock taking what the sidebar leaves. */
