@@ -405,9 +405,15 @@ mountButton.addEventListener("click", async () => {
 (window as unknown as Record<string, unknown>).neurodeskMount = mountHandle;
 
 const explorerPanel = $("#explorer");
-explorerPanel.addEventListener("dragover", (event) => { event.preventDefault(); explorerPanel.classList.add("over"); });
+// Files dragged in from the computer upload; drags within the tree move (explorer.ts).
+explorerPanel.addEventListener("dragover", (event) => {
+  if (!event.dataTransfer?.types.includes("Files")) return;
+  event.preventDefault();
+  explorerPanel.classList.add("over");
+});
 explorerPanel.addEventListener("dragleave", () => explorerPanel.classList.remove("over"));
 explorerPanel.addEventListener("drop", (event) => {
+  if (!event.dataTransfer?.types.includes("Files")) return;
   event.preventDefault();
   explorerPanel.classList.remove("over");
   if (event.dataTransfer?.files.length) void addFiles(event.dataTransfer.files);

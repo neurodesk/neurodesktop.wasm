@@ -13,7 +13,15 @@
  *     view: { element: myRoot, shown() {…}, dispose() {…} },  // optional hooks (see View)
  *     position: { referencePanel: "terminal", direction: "right" },  // optional
  *   });
- *   handle.close(); handle.setTitle("…"); handle.setDirty(true);
+ *   handle.close(); handle.setTitle("…"); handle.setDirty(true); handle.pin();
+ *
+ * Preview tabs (as in VS Code): `open({ …, preview: true })` opens a tab with an italic title that
+ * the next preview opened in the same group replaces (one preview tab per group). It becomes a
+ * normal tab with `dock.pin(id)` (or `handle.pin()`), on a double-click on its tab, when the user
+ * clicks another tab, or when it is opened again without `preview`. A file page pins its preview
+ * when the file is edited. Opening an id that is open already never turns it back into a preview.
+ * `dock.rename(from, to, title)` gives an open panel a new id and title and keeps its content
+ * (a file moved or renamed).
  *
  * Without a position a panel goes to the group files open in (the most recently active group
  * that is not the terminal's own), or a new group above the terminal when there is none.
@@ -49,6 +57,8 @@ export interface PanelSpec {
   persistent?: boolean;
   /** False: open without taking focus from the active panel. */
   activate?: boolean;
+  /** A preview tab: italic, and replaced by the next preview opened in its group. */
+  preview?: boolean;
 }
 
 export interface PanelHandle {
@@ -57,12 +67,15 @@ export interface PanelHandle {
   setTitle(title: string): void;
   setDirty(dirty: boolean): void;
   focus(): void;
+  /** Makes a preview tab a normal one. */
+  pin(): void;
 }
 
 interface Entry {
   spec: PanelSpec;
   view: View;
   dirty: boolean;
+  preview: boolean;
   /** The tab renderers of the panel (its header tab and its overflow-list tab). */
   tabs: Set<() => void>;
 }
@@ -123,21 +136,78 @@ export class Dock {
       existing.spec = spec;
       existing.view = view;
       existing.dirty = false;
+      existing.preview &&= !!spec.preview;
       (panel.view.content as ContentRenderer).show(view);
       panel.api.setTitle(spec.title);
       for (const update of existing.tabs) update();
       if (spec.activate !== false) panel.api.setActive();
       return this.handle(spec.id);
     }
-    this.entries.set(spec.id, { spec, view, dirty: false, tabs: existing?.tabs ?? new Set() });
-    this.add(spec);
+    this.entries.set(spec.id, { spec, view, dirty: false, preview: !!spec.preview, tabs: existing?.tabs ?? new Set() });
+    const replaced = spec.preview ? this.previewIn(spec.position ? this.groupAt(spec.position) : this.contentTarget()) : undefined;
+    if (replaced) {
+      // In the old preview's place: added after it, then the old one closes.
+      const old = this.api.getPanel(replaced)!;
+      this.add({ ...spec, position: { referenceGroup: old.group.id, direction: "within" } }, old.group.panels.indexOf(old) + 1);
+      this.close(replaced);
+    } else this.add(spec);
     return this.handle(spec.id);
+  }
+
+  /** Makes the preview tab `id` a normal tab. */
+  pin(id: string): void {
+    const entry = this.entries.get(id);
+    if (!entry?.preview) return;
+    entry.preview = false;
+    for (const update of entry.tabs) update();
+  }
+
+  isPreview(id: string): boolean {
+    return !!this.entries.get(id)?.preview && this.has(id);
+  }
+
+  /** Gives the open panel `from` the id `to` (and a new title), keeping its content and place. */
+  rename(from: string, to: string, title?: string, tooltip?: string): void {
+    const entry = this.entries.get(from);
+    const panel = this.api.getPanel(from);
+    if (!entry || !panel || from === to || this.has(to)) return;
+    const group = panel.group;
+    const index = group.panels.indexOf(panel);
+    const visible = panel.api.isVisible;
+    const active = this.api.activePanel === panel;
+    this.entries.delete(from);
+    entry.spec = { ...entry.spec, id: to, title: title ?? entry.spec.title, tooltip: tooltip ?? entry.spec.tooltip };
+    this.entries.set(to, entry);
+    if (this.lastViewer === from) this.lastViewer = to;
+    this.quiet = true;
+    try {
+      this.api.addPanel({
+        id: to, component: "content", tabComponent: "tab", title: entry.spec.title,
+        position: { referenceGroup: group, direction: "within", index }, inactive: !visible,
+      });
+      this.api.removePanel(panel);
+    } finally {
+      this.quiet = false;
+    }
+    if (active) this.api.getPanel(to)?.api.setActive();
+  }
+
+  /** The group a position names. */
+  private groupAt(p: NonNullable<PanelSpec["position"]>): DockviewGroupPanel | undefined {
+    if (p.direction && p.direction !== "within") return undefined;
+    if (p.referencePanel) return this.api.getPanel(p.referencePanel)?.group;
+    return p.referenceGroup ? this.api.groups.find((g) => g.id === p.referenceGroup) : undefined;
+  }
+
+  /** The preview tab in `group`. */
+  private previewIn(group: DockviewGroupPanel | undefined): string | undefined {
+    return group?.panels.find((panel) => this.entries.get(panel.id)?.preview)?.id;
   }
 
   /** Knows `spec` without opening it: a persistent panel, before `restore` lays it out. */
   define(spec: PanelSpec): void {
     const view: View = spec.view ?? { element: spec.element ?? spec.render?.() ?? document.createElement("div") };
-    this.entries.set(spec.id, { spec, view, dirty: false, tabs: this.entries.get(spec.id)?.tabs ?? new Set() });
+    this.entries.set(spec.id, { spec, view, dirty: false, preview: false, tabs: this.entries.get(spec.id)?.tabs ?? new Set() });
   }
 
   /** Opens a panel that `define` made known (or that was closed), where it goes by default. */
@@ -183,6 +253,7 @@ export class Dock {
         for (const update of entry.tabs) update();
       },
       focus: () => this.focus(id),
+      pin: () => this.pin(id),
     };
   }
 
@@ -253,8 +324,9 @@ export class Dock {
 
   // Internals.
 
-  private add(spec: PanelSpec): void {
-    const position = spec.position ? this.position(spec.position) : this.defaultPosition(spec.id);
+  private add(spec: PanelSpec, index?: number): void {
+    const found = spec.position ? this.position(spec.position) : this.defaultPosition(spec.id);
+    const position = found && index !== undefined ? { ...found, index } : found;
     const above = !spec.position && spec.id !== TERMINAL && !this.contentTarget();
     this.api.addPanel({
       id: spec.id,
@@ -338,11 +410,22 @@ export class Dock {
     });
     element.append(label, close);
     element.addEventListener("auxclick", (event) => { if (event.button === 1) void this.userClose(id); });
+    // A preview tab stays once the user double-clicks it, or clicks another tab.
+    element.addEventListener("dblclick", () => this.pin(id));
+    element.addEventListener("pointerdown", (event) => {
+      if (event.button !== 0) return;
+      const previous = this.api.activePanel?.id;
+      if (previous && previous !== id) this.pin(previous);
+      const group = this.api.getPanel(id)?.group;
+      for (const panel of group?.panels ?? []) if (panel.id !== id) this.pin(panel.id);
+    });
     let title = "";
     const update = () => {
       const entry = this.entries.get(id);
       label.textContent = title || entry?.spec.title || id;
       label.classList.toggle("unsaved", !!entry?.dirty);
+      label.classList.toggle("preview", !!entry?.preview);
+      label.title = entry?.preview ? "Preview: the next file you click replaces it (double-click to keep it)" : "";
       element.title = entry?.spec.tooltip ?? title;
       close.hidden = entry?.spec.closable === false;
     };
@@ -364,6 +447,7 @@ export class Dock {
     const closable = this.entries.get(panel.id)?.spec.closable !== false;
     const others = () => panel.group.panels.filter((p) => p.id !== panel.id);
     const items: ContextMenuItem[] = [
+      ...(this.isPreview(panel.id) ? [{ label: "Keep open (not a preview)", action: () => this.pin(panel.id) }] : []),
       ...(closable ? [{ label: "Close", action: () => void this.userClose(panel.id) }] : []),
       { label: "Close others in this group", action: () => { for (const p of others()) void this.userClose(p.id); } },
       "separator" as const,
