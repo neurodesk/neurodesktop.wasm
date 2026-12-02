@@ -238,6 +238,12 @@ button.link.muted { color: var(--muted); font-size: 11px; }
 .run-summary-head { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
 .run-summary-head.ok strong { color: var(--ok); }
 .run-summary-head.failed strong { color: var(--bad); }
+.run-summary-head.partial strong { color: #f5c46b; }
+.run-warnings { margin-top: 6px; color: #f5c46b; font-size: 12px; }
+.run-warnings p { margin: 2px 0 0 14px; }
+.run-step.failed .run-dot { background: var(--bad); }
+.run-step.failed .run-step-label { color: var(--bad); }
+.run-step.queued .run-step-label { color: var(--muted); font-style: italic; }
 .run-summary-actions { display: flex; gap: 6px; }
 .run-error { color: var(--bad); white-space: pre-wrap; }
 .run-timings { border-collapse: collapse; width: 100%; font-size: 12px; margin-top: 4px; }

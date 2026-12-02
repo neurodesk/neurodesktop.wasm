@@ -34,6 +34,22 @@ export interface Step {
   started: number;
   seconds?: number;
   cached?: boolean;
+  /** It never finished: its run failed or stopped. */
+  failed?: boolean;
+}
+
+/** Where one run of several stands. */
+export type RunStatus = "queued" | "running" | "done" | "failed";
+
+/** Where `run` stands in `state`: from its `run_done`, else from its steps. */
+export function runStatus(state: RunState, run: string): RunStatus {
+  const done = state.done?.[run];
+  if (done) return done.ok ? "done" : "failed";
+  const steps = state.steps.filter((s) => s.run === run);
+  if (!steps.length) return state.finished ? "failed" : "queued";
+  if (steps.some((s) => s.failed)) return "failed";
+  if (state.finished || state.saved) return "done";
+  return "running";
 }
 
 export interface RunState {
@@ -46,6 +62,8 @@ export interface RunState {
   finished?: { ok: boolean; error?: string; methods?: string; seconds: number };
   /** Read back from a derivatives folder (results.ts) rather than followed as a run. */
   saved?: boolean;
+  /** Each run's end (`run_done`), by run. */
+  done?: Record<string, { ok: boolean; error?: string }>;
 }
 
 /** Outputs a viewer shows as the run goes. */
@@ -253,8 +271,11 @@ export class RunView implements View {
     const select = el("select", "run-picker-select");
     select.title = "The subject, session and acquisition shown";
     const fill = (filter = "") => {
+      const mark: Record<RunStatus, string> = { done: "✓", running: "●", queued: "○", failed: "✗" };
       select.replaceChildren(...runs.filter((r) => r.toLowerCase().includes(filter.toLowerCase()) || r === this.selected).map((r) => {
-        const o = el("option", "", r.replace(/_/g, " · "));
+        const status = runStatus(this.state, r);
+        const o = el("option", "", `${this.state.saved && status === "done" ? "" : `${mark[status]} `}${r.replace(/_/g, " · ")}`);
+        o.title = status;
         o.value = r;
         return o;
       }));
@@ -300,8 +321,17 @@ export class RunView implements View {
     const picked = this.selectedOutput;
     this.base = base;
     this.mask = mask;
-    const shown = base ?? mask ?? chiMap(this.state, run);
+    const shown = base ?? mask ?? chiMap(this.state, run) ?? [...this.state.outputs].reverse().find((o) => o.run === run && NIFTI.test(o.path) && SHOWN.has(o.kind));
     if (shown) this.show(shown);
+    else {
+      // Nothing of this run yet: the viewer shows nothing rather than another run's image.
+      this.base = this.mask = this.selectedOutput = undefined;
+      this.maskLayer = undefined;
+      this.maskControl.element.hidden = true;
+      this.viewer.set([]);
+      this.captionText.textContent = `${run.replace(/_/g, " · ")}: ${runStatus(this.state, run) === "queued" ? "waiting to start" : "no outputs"}.`;
+    }
+    if (this.state.finished) this.renderSummary();
     // The mask over it too (showing a χ map alone clears it), and the same output's details.
     if (base && mask) this.show(mask);
     const again = same(picked);
@@ -354,8 +384,15 @@ export class RunView implements View {
       case "error":
         s.warnings.push(String(event.message));
         break;
+      case "run_done":
+        (s.done ??= {})[String(event.run)] = { ok: Boolean(event.ok), error: event.error ? String(event.error) : undefined };
+        for (const step of s.steps) if (step.run === event.run && step.seconds === undefined) Object.assign(step, { failed: !event.ok, seconds: 0 });
+        this.renderPicker();
+        break;
       case "run_finished":
         s.finished = { ok: Boolean(event.ok), error: event.error ? String(event.error) : undefined, methods: event.methods ? String(event.methods) : undefined, seconds: event.time };
+        // A step still under way did not finish: its run failed or was stopped.
+        for (const step of s.steps) if (step.seconds === undefined) Object.assign(step, { failed: true, seconds: 0 });
         this.finish();
         break;
     }
@@ -430,6 +467,14 @@ export class RunView implements View {
     });
     const rest = s.outputs.filter((o) => !used.has(o) && (!only || o.run === only));
     if (rest.length) items.push(this.stepItem(undefined, rest, shown));
+    if (only && !items.length) {
+      const status = runStatus(s, only);
+      const waiting = el("li", "run-step queued");
+      const head = el("div", "run-step-head");
+      head.append(el("span", "run-dot"), el("span", "run-step-label", status === "failed" ? "This run did not start" : "Waiting to start: the runs go one after another"));
+      waiting.append(head);
+      items.push(waiting);
+    }
     this.timeline.replaceChildren(...items);
     this.renderDetails();
   }
@@ -452,12 +497,12 @@ export class RunView implements View {
   }
 
   private stepItem(step: Step | undefined, outputs: Output[], shown: Set<string | undefined>): HTMLElement {
-    const state = !step ? "done" : step.seconds === undefined ? "running" : step.cached ? "cached" : "done";
+    const state = !step ? "done" : step.failed ? "failed" : step.seconds === undefined ? "running" : step.cached ? "cached" : "done";
     const item = el("li", `run-step ${state}`);
     const head = el("div", "run-step-head");
     const mark = el("span", state === "running" ? "run-spinner" : "run-dot");
     const label = el("span", "run-step-label", step?.label ?? "Other outputs");
-    const time = el("span", "run-step-time", !step ? "" : step.cached ? "cached" : step.seconds === undefined ? "" : seconds(step.seconds));
+    const time = el("span", "run-step-time", !step ? "" : step.failed ? "did not finish" : step.cached ? "cached" : step.seconds === undefined ? "" : seconds(step.seconds));
     head.append(mark, label, time);
     if (step && this.state.runs.length > 1) head.title = step.run;
     item.append(head);
@@ -529,11 +574,36 @@ export class RunView implements View {
 
   private finish(): void {
     const s = this.state;
+    this.renderSummary();
+    const chi = chiMap(s, s.runs.length > 1 ? this.selected : undefined);
+    // The run lands on its χ map (the run shown's), at the top of the tab.
+    if (chi) {
+      this.following = true;
+      this.followBox.checked = true;
+      this.show(chiMap(s, this.selected) ?? chi);
+      if (s.saved) {
+        this.following = false;
+        this.followBox.checked = false;
+      }
+    }
+    this.element.scrollTop = 0;
+    if (!s.saved) this.captionText.textContent = s.finished!.ok ? `Finished: ${this.captionText.textContent}` : this.captionText.textContent;
+  }
+
+  /** The card above: how it went, downloads, the run shown's timings, warnings and methods. */
+  private renderSummary(): void {
+    const s = this.state;
     const f = s.finished!;
     this.summary.hidden = false;
-    const head = el("div", `run-summary-head ${f.ok ? "ok" : "failed"}`);
+    const statuses = s.runs.map((r) => runStatus(s, r));
+    const failed = statuses.filter((x) => x === "failed").length;
+    const done = statuses.filter((x) => x === "done").length;
+    const head = el("div", `run-summary-head ${failed ? (done ? "partial" : "failed") : "ok"}`);
     const name = s.outputDir.replace(/^\/data\//, "");
-    head.append(el("strong", "", s.saved ? `Results · ${name}${s.runs.length > 1 ? ` · ${s.runs.length} runs` : ""}` : f.ok ? `Done in ${seconds(f.seconds)}` : "QSM failed"));
+    const verdict = s.saved ? `Results · ${name}${s.runs.length > 1 ? ` · ${s.runs.length} runs` : ""}`
+      : s.runs.length > 1 ? `${done} of ${s.runs.length} runs done${failed ? ` · ${failed} failed` : ""} · ${seconds(f.seconds)}`
+        : f.ok ? `Done in ${seconds(f.seconds)}` : "QSM failed";
+    head.append(el("strong", "", verdict));
     const actions = el("span", "run-summary-actions");
     const chi = chiMap(s, s.runs.length > 1 ? this.selected : undefined);
     const add = (label: string, run: () => void) => {
@@ -547,8 +617,18 @@ export class RunView implements View {
     if (s.runs.length > 1 && this.host.downloadRun) add("Download this run", () => this.host.downloadRun?.(s, this.selected ?? s.runs[0]));
     head.append(actions);
     this.summary.replaceChildren(head);
-    if (!f.ok && f.error) this.summary.append(el("p", "run-error", f.error));
-    const ran = s.steps.filter((x) => !x.cached && x.seconds !== undefined);
+    // Why each failed run failed (or the run as a whole, without per-run events).
+    const errors = s.runs.map((r) => [r, s.done?.[r]?.error] as const).filter(([, e]) => e);
+    for (const [r, e] of errors) this.summary.append(el("p", "run-error", `${r.replace(/_/g, " · ")}: ${e}`));
+    if (!errors.length && !f.ok && f.error) this.summary.append(el("p", "run-error", f.error));
+    if (s.warnings.length) {
+      const box = el("details", "run-warnings");
+      box.append(el("summary", "", `${s.warnings.length} warning${s.warnings.length === 1 ? "" : "s"}`), ...s.warnings.map((w) => el("p", "", w)));
+      this.summary.append(box);
+    }
+    // The timings of the run shown (of several), with its total.
+    const one = s.runs.length > 1 ? this.selected : undefined;
+    const ran = s.steps.filter((x) => !x.cached && x.seconds !== undefined && !x.failed && (!one || x.run === one));
     if (ran.length) {
       const table = el("table", "run-timings");
       const slowest = Math.max(...ran.map((x) => x.seconds!));
@@ -562,7 +642,9 @@ export class RunView implements View {
         row.insertCell().textContent = seconds(step.seconds!);
       }
       const details = el("details", "run-timings-box");
-      details.append(el("summary", "", `${ran.length} steps${s.steps.length > ran.length ? ` (${s.steps.length - ran.length} cached)` : ""}`), table);
+      const total = ran.reduce((n, x) => n + x.seconds!, 0);
+      const cached = s.steps.filter((x) => x.cached && (!one || x.run === one)).length;
+      details.append(el("summary", "", `${one ? `${one.replace(/_/g, " · ")}: ` : ""}${ran.length} steps, ${seconds(total)}${cached ? ` (${cached} cached)` : ""}`), table);
       this.summary.append(details);
     }
     if (f.methods) {
@@ -584,17 +666,5 @@ export class RunView implements View {
         this.summary.append(methods);
       } catch {}
     }
-    // The run lands on its χ map (the run shown's), at the top of the tab.
-    if (chi) {
-      this.following = true;
-      this.followBox.checked = true;
-      this.show(chiMap(s, this.selected) ?? chi);
-      if (s.saved) {
-        this.following = false;
-        this.followBox.checked = false;
-      }
-    }
-    this.element.scrollTop = 0;
-    if (!s.saved) this.captionText.textContent = f.ok ? `Finished: ${this.captionText.textContent}` : this.captionText.textContent;
   }
 }

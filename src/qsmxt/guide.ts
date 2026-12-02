@@ -205,7 +205,12 @@ export class Guide {
         { label: "View results", run: () => h.viewResults(f.path), primary: true },
         { label: "Download results", run: () => h.download(f.path) },
       ];
-      return { path, kind: "QSMxT results", detail: "Written by qsmxt run", tone: "ok", actions };
+      // How many of the dataset's runs have finished results here (each leaves a pipeline state).
+      const finished = [...h.vfs.walk(`${f.path}/workflow`)].filter(([p]) => p.endsWith("/.pipeline_state.json")).length;
+      const dataset = h.recogniser.found.get(f.path.replace(/\/derivatives\/qsmxt$/, ""));
+      const total = dataset?.kind === "bids" ? dataset.report?.runs.length : undefined;
+      const detail = finished ? `${total && total > 1 ? `${finished} of ${total} runs` : `${finished} run${finished === 1 ? "" : "s"}`} written by qsmxt run` : "Written by qsmxt run";
+      return { path, kind: "QSMxT results", detail, tone: "ok", actions };
     }
     const kind = f.kind === "bids" ? "BIDS dataset" : f.kind === "dicom" ? "DICOM folder" : "Loose NIfTI";
     if (f.status === "arriving") return { path, kind, detail: h.recogniser.busyWord, tone: "busy", actions: [] };
@@ -221,7 +226,10 @@ export class Guide {
     }
     if (f.kind === "dicom") {
       if (f.status === "failed") return { path, kind, detail: `⚠ ${f.error ?? "no DICOM series QSMxT can use"}`, tone: "warn", actions: [] };
-      return { path, kind, detail: `${f.files} files · ${dicomSummary(f.report) ?? "DICOM"}`, tone: "ok",
+      const patients = Math.max(0, ...(f.report?.series.map((x) => x.subjects) ?? [0]));
+      const series = f.report?.series.length ?? 0;
+      const counts = `${patients > 1 ? ` · ${patients} patients` : ""}${series > 1 ? ` · ${series} series` : ""}`;
+      return { path, kind, detail: `${f.files} files${counts} · ${dicomSummary(f.report) ?? "DICOM"}`, tone: "ok",
         actions: [{ label: "Convert to BIDS", run: () => void h.command(convert(f.path, bidsTarget(h.vfs, f.path))), primary: true }] };
     }
     if (f.status === "failed") return { path, kind, detail: `⚠ ${f.error ?? "no phase images"}`, tone: "warn", actions: [] };
@@ -285,7 +293,10 @@ export class Guide {
     if (run && this.running) {
       const step = [...run.steps].reverse().find((s) => s.seconds === undefined) ?? run.steps[run.steps.length - 1];
       tone = "busy";
-      parts.push(`Running QSM on ${run.runs.join(", ")}${step ? `: ${step.label}…` : "…"}`, ["Show the run", () => this.host.showRun()]);
+      // Which run of several, and its step: "run 2 of 3 (sub-2 · acq-x): Rescaling phase…".
+      const at = step ? run.runs.indexOf(step.run) : -1;
+      const which = run.runs.length > 1 && at >= 0 ? ` · run ${at + 1} of ${run.runs.length} (${step!.run.replace(/_/g, " · ")})` : run.runs.length === 1 ? ` · ${run.runs[0].replace(/_/g, " · ")}` : "";
+      parts.push(`Running QSM${which}${step ? `: ${step.label}…` : "…"}`, ["Show the run", () => this.host.showRun()]);
     } else if (run?.finished && !this.dismissed) {
       const f = run.finished;
       tone = f.ok ? "ok" : "warn";

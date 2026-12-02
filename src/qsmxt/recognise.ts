@@ -203,10 +203,17 @@ export function dicomSummary(report: DicomReport | undefined): string | undefine
 /** Plain words for a BIDS dataset: "1 subject · 5-echo GRE at 3 T". */
 export function bidsSummary(report: ValidateReport | undefined): string | undefined {
   if (!report?.runs.length) return undefined;
-  const run = report.runs[0];
   const n = report.subjects.length;
+  const sessions = report.sessions.length ? ` · ${report.sessions.length} session${report.sessions.length === 1 ? "" : "s"}` : "";
   const runs = report.runs.length > n ? ` · ${report.runs.length} runs` : "";
-  return `${n} subject${n === 1 ? "" : "s"}${runs} · ${run.echoes}-echo GRE at ${+run.field_strength_t.toFixed(1)} T`;
+  // Every run's echoes and field strength: one value, or the range when they differ.
+  const range = (values: number[], unit: (v: number) => string) => {
+    const [lo, hi] = [Math.min(...values), Math.max(...values)];
+    return lo === hi ? unit(lo) : `${unit(lo)}–${unit(hi)}`;
+  };
+  const echoes = range(report.runs.map((r) => r.echoes), (v) => String(v));
+  const field = range(report.runs.map((r) => +r.field_strength_t.toFixed(1)), (v) => String(v));
+  return `${n} subject${n === 1 ? "" : "s"}${sessions}${runs} · ${echoes}-echo GRE at ${field} T`;
 }
 
 /** A NIfTI file's role, from its name and its sidecar: "phase", "mask", "χ map"… */
