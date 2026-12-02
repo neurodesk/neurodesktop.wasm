@@ -79,14 +79,56 @@ export function chiMap(state: RunState): Output | undefined {
   return chis.filter((o) => o.published).pop() ?? chis.pop();
 }
 
+/** Outputs shown as one row: one file, or one per echo. */
+interface OutputGroup {
+  key: string;
+  label: string;
+  outputs: Output[];
+}
+
+/** The echo a file is of (`_echo-3_`), if any. */
+function echoOf(path: string): number | undefined {
+  const m = path.split("/").pop()!.match(/_echo-(\d+)/);
+  return m ? Number(m[1]) : undefined;
+}
+
+/**
+ * A step's outputs as rows: the files of one label that differ only by echo become one row; other
+ * files sharing a label are told apart (by units, then by the file's `desc-`), so no label shows
+ * twice.
+ */
+function groupOutputs(outputs: Output[]): OutputGroup[] {
+  const byLabel = new Map<string, Output[]>();
+  for (const o of outputs) byLabel.set(o.label, [...(byLabel.get(o.label) ?? []), o]);
+  const groups: OutputGroup[] = [];
+  for (const [label, list] of byLabel) {
+    const echoes = list.map((o) => echoOf(o.path));
+    if (list.length === 1 || echoes.every((e) => e !== undefined)) {
+      list.sort((a, b) => (echoOf(a.path) ?? 0) - (echoOf(b.path) ?? 0));
+      groups.push({ key: `${list[0].step}:${label}`, label, outputs: list });
+      continue;
+    }
+    const units = new Set(list.map((o) => o.units ?? ""));
+    for (const o of list) {
+      const desc = o.path.split("/").pop()!.match(/_desc-([A-Za-z0-9]+)/)?.[1];
+      const tell = units.size === list.length && o.units ? o.units : desc ?? o.path.split("/").pop()!.replace(/\.nii(\.gz)?$/, "");
+      groups.push({ key: `${o.step}:${o.path}`, label: `${label} (${tell})`, outputs: [o] });
+    }
+  }
+  return groups;
+}
+
 /** The panel of one run: summary card, live viewer, steps and outputs. */
 export class RunView implements View {
   readonly element = el("div", "run-view");
   readonly state: RunState;
   private readonly viewer = layeredView();
   private readonly summary = el("div", "run-summary");
-  private readonly stepsList = el("ol", "run-steps");
-  private readonly outputsList = el("ul", "run-outputs");
+  /** The steps as a timeline, each with the outputs it made under it. */
+  private readonly timeline = el("ol", "run-timeline");
+  private readonly followBox = el("input");
+  /** The echo picked in each group of per-echo outputs (by group key). */
+  private readonly echoes = new Map<string, number>();
   private readonly caption = el("div", "run-caption");
   private readonly captionText = el("span", "run-caption-text");
   /** The mask over the image: shown or not, and how strongly; kept while outputs change. */
@@ -103,13 +145,15 @@ export class RunView implements View {
       runs: (start.runs as string[]) ?? [], steps: [], outputs: [], warnings: [],
     };
     const side = el("div", "run-side");
+    const head = el("div", "run-side-head");
     const follow = el("label", "run-follow");
-    const box = el("input");
-    box.type = "checkbox";
-    box.checked = true;
-    box.addEventListener("change", () => { this.following = box.checked; });
-    follow.append(box, " Follow the run");
-    side.append(el("h3", "", "Steps"), this.stepsList, el("h3", "", "Outputs"), follow, this.outputsList);
+    follow.title = "Show each output as the run writes it";
+    this.followBox.type = "checkbox";
+    this.followBox.checked = true;
+    this.followBox.addEventListener("change", () => { this.following = this.followBox.checked; });
+    follow.append(this.followBox, el("span", "switch"), el("span", "", "Follow the run"));
+    head.append(el("h3", "", "Steps and outputs"), follow);
+    side.append(head, this.timeline);
     const main = el("div", "run-main");
     this.maskControl.element.hidden = true;
     this.caption.append(this.captionText, this.maskControl.element);
@@ -153,7 +197,6 @@ export class RunView implements View {
       case "output": {
         const output = event as unknown as Output;
         s.outputs.push(output);
-        this.addOutput(output);
         if (this.following && NIFTI.test(output.path) && SHOWN.has(output.kind)) this.show(output);
         break;
       }
@@ -197,6 +240,7 @@ export class RunView implements View {
     this.viewer.set(layers);
     const what = [this.base?.label, this.mask && this.base ? `${this.mask.label} (red)` : this.mask?.label].filter(Boolean).join(" with ");
     this.captionText.textContent = `${what}${this.base?.units ? ` · ${this.base.units}` : ""} · ${this.base?.run ?? this.mask?.run ?? ""}`;
+    this.renderSteps();
   }
 
   /** The mask control's setting on the mask drawn over the image. */
@@ -207,42 +251,101 @@ export class RunView implements View {
     nv.updateGLVolume();
   }
 
-  private addOutput(output: Output): void {
-    const item = el("li", output.published ? "published" : "");
-    const link = el("button", "link", output.label);
-    link.type = "button";
-    link.title = output.path;
-    link.addEventListener("click", () => {
-      if (NIFTI.test(output.path)) {
-        this.following = false;
-        (this.element.querySelector(".run-follow input") as HTMLInputElement).checked = false;
-        this.show(output);
-      } else this.host.openFile(output.path);
-    });
-    const open = el("button", "link muted", "open");
-    open.type = "button";
-    open.title = `Open ${output.path} in a tab`;
-    open.addEventListener("click", () => this.host.openFile(output.path));
-    item.append(link, " ", open);
-    if (output.kind === "mask" && NIFTI.test(output.path) && this.host.tuneMask) {
-      const tune = el("button", "link muted", "tune this mask…");
-      tune.type = "button";
-      tune.title = "Load this run's settings into the TUI's Masking section and preview its mask beside it";
-      tune.addEventListener("click", () => this.host.tuneMask?.(this.state, output.run));
-      item.append(" ", tune);
-    }
-    this.outputsList.append(item);
+  /** Stops following: the user picked an output. */
+  private pick(output: Output): void {
+    this.following = false;
+    this.followBox.checked = false;
+    this.show(output);
   }
 
+  /** The steps, each with the outputs it made (per-echo ones as one row with echo chips). */
   private renderSteps(): void {
-    this.stepsList.replaceChildren(...this.state.steps.map((step) => {
-      const item = el("li", step.seconds === undefined ? "running" : step.cached ? "cached" : "done");
-      const label = el("span", "", step.label);
-      const time = el("span", "time", step.cached ? "cached" : step.seconds === undefined ? "…" : seconds(step.seconds));
-      item.append(label, time);
-      if (this.state.runs.length > 1) item.title = step.run;
-      return item;
-    }));
+    const s = this.state;
+    const shown = new Set([this.base?.path, this.mask?.path].filter(Boolean));
+    const used = new Set<Output>();
+    const items = s.steps.map((step) => {
+      const outputs = s.outputs.filter((o) => o.step === step.step && o.run === step.run);
+      outputs.forEach((o) => used.add(o));
+      return this.stepItem(step, outputs, shown);
+    });
+    const rest = s.outputs.filter((o) => !used.has(o));
+    if (rest.length) items.push(this.stepItem(undefined, rest, shown));
+    this.timeline.replaceChildren(...items);
+  }
+
+  private stepItem(step: Step | undefined, outputs: Output[], shown: Set<string | undefined>): HTMLElement {
+    const state = !step ? "done" : step.seconds === undefined ? "running" : step.cached ? "cached" : "done";
+    const item = el("li", `run-step ${state}`);
+    const head = el("div", "run-step-head");
+    const mark = el("span", state === "running" ? "run-spinner" : "run-dot");
+    const label = el("span", "run-step-label", step?.label ?? "Other outputs");
+    const time = el("span", "run-step-time", !step ? "" : step.cached ? "cached" : step.seconds === undefined ? "" : seconds(step.seconds));
+    head.append(mark, label, time);
+    if (step && this.state.runs.length > 1) head.title = step.run;
+    item.append(head);
+    if (outputs.length) {
+      const list = el("ul", "run-step-outputs");
+      list.append(...groupOutputs(outputs).map((g) => this.outputRow(g, shown)));
+      item.append(list);
+    }
+    return item;
+  }
+
+  /** One output (or one per-echo group) as a row: icon, name, echo chips, badges, actions. */
+  private outputRow(group: OutputGroup, shown: Set<string | undefined>): HTMLElement {
+    const { outputs, label, key } = group;
+    const echoes = outputs.map((o) => echoOf(o.path));
+    const isEchoGroup = outputs.length > 1 && echoes.every((e) => e !== undefined);
+    const picked = isEchoGroup ? (this.echoes.get(key) ?? echoes[0]!) : undefined;
+    const current = outputs.find((o) => shown.has(o.path));
+    const main = isEchoGroup ? outputs[echoes.indexOf(picked!)] ?? outputs[0] : outputs[0];
+    const final = main.kind === "chi" && main.published;
+    const row = el("li", `run-output${current ? " current" : ""}${final ? " final" : ""}`);
+    row.dataset.kind = main.kind;
+    row.dataset.label = label;
+    const open = el("button", "run-output-main");
+    open.type = "button";
+    open.title = main.path;
+    const icon = el("span", "run-output-icon");
+    icon.innerHTML = main.kind === "mask"
+      ? '<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8"/><path d="M12 4a8 8 0 0 0 0 16z" fill="currentColor" stroke="none" opacity=".45"/></svg>'
+      : '<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="4" width="16" height="16" rx="3"/><path d="M4 12h16M12 4v16" opacity=".5"/></svg>';
+    open.append(icon, el("span", "run-output-label", isEchoGroup ? `${label} · ${outputs.length} echoes` : label));
+    if (final) open.append(el("span", "run-badge accent", "χ map"));
+    else if (main.published) open.append(el("span", "run-badge", "result"));
+    open.addEventListener("click", () => (NIFTI.test(main.path) ? this.pick(main) : this.host.openFile(main.path)));
+    row.append(open);
+    const tools = el("span", "run-output-tools");
+    if (isEchoGroup) {
+      const chips = el("span", "run-echoes");
+      outputs.forEach((o, i) => {
+        const chip = el("button", `run-echo${shown.has(o.path) ? " current" : ""}`, String(echoes[i]));
+        chip.type = "button";
+        chip.title = `Echo ${echoes[i]}`;
+        chip.addEventListener("click", () => {
+          this.echoes.set(key, echoes[i]!);
+          this.pick(o);
+        });
+        chips.append(chip);
+      });
+      row.append(chips);
+    }
+    if (main.kind === "mask" && NIFTI.test(main.path) && this.host.tuneMask) {
+      const tune = el("button", "run-tune", "Tune");
+      tune.type = "button";
+      tune.title = "Load this run's settings into the TUI's Masking section and preview its mask beside it";
+      tune.addEventListener("click", () => this.host.tuneMask?.(this.state, main.run));
+      tools.append(tune);
+    }
+    const tab = el("button", "run-open");
+    tab.type = "button";
+    tab.title = `Open ${main.path.split("/").pop()} in a tab of its own`;
+    tab.setAttribute("aria-label", tab.title);
+    tab.innerHTML = '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M14 4h6v6M20 4l-8 8"/><path d="M18 14v4a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4"/></svg>';
+    tab.addEventListener("click", () => this.host.openFile(main.path));
+    tools.append(tab);
+    row.append(tools);
+    return row;
   }
 
   private finish(): void {
@@ -286,14 +389,19 @@ export class RunView implements View {
       try {
         const text = new TextDecoder().decode(this.host.vfs.readFile(f.methods));
         const methods = el("details", "run-methods");
-        methods.open = true;
         const body = el("div", "markdown");
         body.innerHTML = DOMPurify.sanitize(marked.parse(text, { async: false }));
         methods.append(el("summary", "", "Methods (written by QSMxT to methods.md)"), body);
         this.summary.append(methods);
       } catch {}
     }
-    if (chi && this.following) this.show(chi);
+    // The run lands on its χ map, at the top of the tab.
+    if (chi) {
+      this.following = true;
+      this.followBox.checked = true;
+      this.show(chi);
+    }
+    this.element.scrollTop = 0;
     this.captionText.textContent = f.ok ? `Finished: ${this.captionText.textContent}` : this.captionText.textContent;
   }
 }

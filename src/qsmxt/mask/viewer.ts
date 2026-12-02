@@ -7,6 +7,7 @@
  */
 import { NVImage, Niivue } from "@niivue/niivue";
 import { gunzipSync } from "fflate";
+import { NIIVUE_OPTIONS } from "../../app/viewers.ts";
 
 /** A NIfTI-1 file's grid and voxel bytes (uint8 masks only). */
 export interface MaskVolume {
@@ -63,7 +64,7 @@ export class MaskViewer {
   constructor() {
     this.element.className = "view-niivue mask-viewer";
     this.element.append(this.canvas);
-    this.nv = new Niivue({ backColor: [0.08, 0.09, 0.11, 1], show3Dcrosshair: true, dragAndDropEnabled: false, isColorbar: false });
+    this.nv = new Niivue({ ...NIIVUE_OPTIONS, isColorbar: false });
     this.nv.onLocationChange = (location: unknown) => {
       const vox = (location as { vox?: number[] }).vox;
       if (vox && this.onSlice) this.onSlice(vox[2]);

@@ -3,7 +3,7 @@
  * one volume over another ("Overlay on…").
  */
 import { Niivue } from "@niivue/niivue";
-import type { View } from "../app/viewers.ts";
+import { NIIVUE_OPTIONS, type View } from "../app/viewers.ts";
 
 export interface Layer {
   name: string;
@@ -32,7 +32,7 @@ export function layeredView(initial: Layer[] = []): LayeredView {
   element.className = "view-niivue";
   const canvas = document.createElement("canvas");
   element.append(canvas);
-  const nv = new Niivue({ backColor: [0.08, 0.09, 0.11, 1], show3Dcrosshair: true, dragAndDropEnabled: false, isColorbar: false });
+  const nv = new Niivue({ ...NIIVUE_OPTIONS, isColorbar: false });
   let attached: Promise<void> | undefined;
   let urls: string[] = [];
   let pending = initial;

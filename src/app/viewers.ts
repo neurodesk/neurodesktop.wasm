@@ -1,4 +1,13 @@
-import { Niivue } from "@niivue/niivue";
+import { MULTIPLANAR_TYPE, Niivue, SHOW_RENDER } from "@niivue/niivue";
+
+/**
+ * Every NiiVue view's options: the three planes without the 3D render tile (little use for these
+ * images), laid out to fill the panel. A mesh still opens in the render view.
+ */
+export const NIIVUE_OPTIONS = {
+  backColor: [0.08, 0.09, 0.11, 1] as [number, number, number, number], show3Dcrosshair: true, dragAndDropEnabled: false,
+  multiplanarShowRender: SHOW_RENDER.NEVER, multiplanarLayout: MULTIPLANAR_TYPE.AUTO,
+};
 import { indentWithTab } from "@codemirror/commands";
 import { LanguageDescription } from "@codemirror/language";
 import { languages } from "@codemirror/language-data";
@@ -112,7 +121,7 @@ function niivue(bytes: Uint8Array, name: string): View {
   const canvas = document.createElement("canvas");
   element.append(canvas);
   const url = URL.createObjectURL(new Blob([bytes.slice()]));
-  const nv = new Niivue({ backColor: [0.08, 0.09, 0.11, 1], show3Dcrosshair: true, dragAndDropEnabled: false });
+  const nv = new Niivue(NIIVUE_OPTIONS);
   let loaded = false;
   return {
     element,
