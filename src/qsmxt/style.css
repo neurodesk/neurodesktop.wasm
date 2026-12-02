@@ -61,6 +61,7 @@ body.qsmxt #dock { grid-row: 2; min-height: 0; min-width: 0; }
 .dockview-theme-qsmxt .dv-tab { border-right: 1px solid var(--line); }
 .dock-tab { display: flex; align-items: center; gap: 2px; height: 100%; padding: 0 2px 0 10px; white-space: nowrap; }
 .dock-tab-label { overflow: hidden; text-overflow: ellipsis; max-width: 260px; }
+.dock-tab-label.preview { font-style: italic; }
 .dock-tab-label.unsaved::after { content: " ●"; color: #f5c46b; }
 .dock-tab-close { padding: 0 6px; border: 0; background: none; color: var(--muted); font-size: 15px; line-height: 20px; visibility: hidden; }
 .dv-tab:hover .dock-tab-close, .dv-active-tab .dock-tab-close { visibility: visible; }

@@ -137,12 +137,30 @@ dock.onActive((id) => {
 /** Formats shown rendered on Preview: the editor is the default view of every text file. */
 const PREVIEW = /\.(md|markdown|csv|tsv)$/i;
 
+/** The open file panels, by panel id (the file's path): how each follows its file's moves. */
+const fileTabs = new Map<string, { editing: boolean; canEdit: boolean; moved(to: string): void }>();
+
+interface OpenOptions {
+  /** A preview tab (a single click in the explorer): the next preview replaces it. */
+  preview?: boolean;
+  /** Read the file again into its open panel (Reload, Edit, Preview), instead of showing it. */
+  replace?: boolean;
+}
+
 /**
  * Opens the file at absolute `path` in a panel. Text opens in the editor (`"view"`: rendered or
- * read-only instead); other files in their viewer.
+ * read-only instead); other files in their viewer. A file that is open already is shown (and
+ * kept, if it was a preview), unless `replace` or a request to edit it asks for it again.
  */
-function openFile(path: string, mode: boolean | "edit" | "view" = false): void {
-  const name = path.split("/").pop()!;
+function openFile(path: string, mode: boolean | "edit" | "view" = false, options: OpenOptions = {}): void {
+  const open = fileTabs.get(path);
+  const wantsEditor = mode === true || mode === "edit";
+  if (open && dock.has(path) && !options.replace && !(wantsEditor && open.canEdit && !open.editing)) {
+    if (!options.preview) dock.pin(path);
+    dock.focus(path);
+    return;
+  }
+  let name = path.split("/").pop()!;
   let bytes: Uint8Array;
   try {
     bytes = vfs.readFile(path).slice();
@@ -152,24 +170,28 @@ function openFile(path: string, mode: boolean | "edit" | "view" = false): void {
   }
   const canEdit = editable(name, bytes);
   // Rendered by default: HTML reports. Everything else that is text opens in the editor.
-  const editing = canEdit && (mode === true || mode === "edit" || (mode === false && !/\.html?$/i.test(name)));
-  const handle = dock.handle(path);
+  const editing = canEdit && (wantsEditor || (mode === false && !/\.html?$/i.test(name)));
+  // The file's path now: a move in the explorer changes it (and the panel's id).
+  const file = { path };
   const dirty = document.createElement("span");
   dirty.className = "dirty";
   const where = document.createElement("code");
   where.textContent = `${path} · ${formatSize(bytes.length)}`;
   const view: View & { save?: () => void } = editing
     ? editor(name, bytes, (contents) => {
-      vfs.writeFile(path, contents.slice());
-      where.textContent = `${path} · ${formatSize(contents.length)}`;
+      vfs.writeFile(file.path, contents.slice());
+      where.textContent = `${file.path} · ${formatSize(contents.length)}`;
       dirty.textContent = "";
-      unsaved.delete(path);
-      handle.setDirty(false);
+      unsaved.delete(file.path);
+      dock.handle(file.path).setDirty(false);
     }, (changed) => {
       dirty.textContent = changed ? "● unsaved · Ctrl+S saves" : "";
-      if (changed) unsaved.add(path);
-      else unsaved.delete(path);
+      if (changed) unsaved.add(file.path);
+      else unsaved.delete(file.path);
+      const handle = dock.handle(file.path);
       handle.setDirty(changed);
+      // An edited preview stays.
+      if (changed) handle.pin();
     })
     : viewFor(name, bytes);
   unsaved.delete(path);
@@ -183,21 +205,37 @@ function openFile(path: string, mode: boolean | "edit" | "view" = false): void {
   download.download = name;
   /** Switches the panel between the editor and the rendered file, keeping unsaved edits only if asked. */
   const switchTo = async (next: "edit" | "view") => {
-    if (unsaved.has(path) && !await ask(`${name} has unsaved changes.`, { confirm: "Discard them", cancel: "Keep editing", danger: true })) return;
-    openFile(path, next);
+    if (unsaved.has(file.path) && !await ask(`${name} has unsaved changes.`, { confirm: "Discard them", cancel: "Keep editing", danger: true })) return;
+    openFile(file.path, next, { replace: true, preview: dock.isPreview(file.path) });
   };
   bar.append(where, dirty);
   if (editing) {
     bar.append(button("Save", "Save (Ctrl+S): QSMxT sees the change", () => view.save?.()));
     if (PREVIEW.test(name)) bar.append(button("Preview", "Show the saved file rendered", () => void switchTo("view")));
-  } else if (canEdit) bar.append(button("Edit", "Edit as text", () => openFile(path, "edit")));
+  } else if (canEdit) bar.append(button("Edit", "Edit as text", () => void switchTo("edit")));
   bar.append(button("Reload", "Read the file again", () => void switchTo(editing ? "edit" : "view")), download);
   panel.append(bar, view.element);
   const disposeView = view.dispose;
+  const record = {
+    editing,
+    canEdit,
+    moved(to: string) {
+      if (unsaved.delete(file.path)) unsaved.add(to);
+      fileTabs.delete(file.path);
+      fileTabs.set(to, record);
+      file.path = to;
+      name = to.split("/").pop()!;
+      const node = vfs.lookup(to);
+      where.textContent = `${to} · ${formatSize(node?.kind === "file" ? node.size : bytes.length)}`;
+      download.download = name;
+    },
+  };
+  fileTabs.set(path, record);
   dock.open({
     id: path,
     title: name,
     tooltip: path,
+    preview: options.preview,
     view: {
       element: panel,
       shown: () => view.shown?.(),
@@ -206,13 +244,24 @@ function openFile(path: string, mode: boolean | "edit" | "view" = false): void {
       dispose: () => {
         disposeView?.call(view);
         URL.revokeObjectURL(download.href);
-        unsaved.delete(path);
+        unsaved.delete(file.path);
+        if (fileTabs.get(file.path) === record) fileTabs.delete(file.path);
       },
     },
-    confirmClose: () => !unsaved.has(path) ||
+    confirmClose: () => !unsaved.has(file.path) ||
       ask(`${name} has unsaved changes.`, { confirm: "Close without saving", cancel: "Keep open", danger: true }),
   });
-  if (editing) view.focus?.();
+  if (editing && !options.preview) view.focus?.();
+}
+
+/** Panels of files under `from` (a moved or renamed file or folder) follow it to `to`. */
+function filesMoved(from: string, to: string): void {
+  for (const id of dock.ids()) {
+    if (id !== from && !id.startsWith(`${from}/`)) continue;
+    const next = to + id.slice(from.length);
+    fileTabs.get(id)?.moved(next);
+    dock.rename(id, next, next.split("/").pop(), next);
+  }
 }
 
 /** Shows `view` in a panel that is not a file's (a run, an overlay, metadata). */
@@ -247,21 +296,13 @@ function openPanel(spec: PanelSpec): PanelHandle {
 // Explorer.
 
 const explorer = new Explorer($("#tree"), workspace, {
-  open: (path, editing) => openFile(workspace.abs(path), editing),
+  open: (path, editing, preview) => openFile(workspace.abs(path), editing ? "edit" : false, { preview }),
   terminalHere: (dir) => {
     if (shell.busy) return toast("Wait for the running command to finish (or stop it).", "info");
     shell.execute(`cd '${workspace.abs(dir)}'`);
     dock.focus("terminal");
   },
-  renamed: (from, to) => {
-    for (const path of dock.ids()) {
-      const rel = dataPath(path);
-      if (rel !== undefined && (rel === from || rel.startsWith(`${from}/`))) {
-        dock.close(path);
-        openFile(workspace.abs(to + rel.slice(from.length)));
-      }
-    }
-  },
+  renamed: (from, to) => filesMoved(workspace.abs(from), workspace.abs(to)),
   deleted: (path) => {
     for (const open of dock.ids()) {
       const rel = dataPath(open);
@@ -345,9 +386,15 @@ $("#new-folder").addEventListener("click", () => void explorer.create("folder"))
 $("#new-file").addEventListener("click", () => void explorer.create("file"));
 
 const explorerPanel = $("#explorer");
-explorerPanel.addEventListener("dragover", (event) => { event.preventDefault(); explorerPanel.classList.add("over"); });
+// Files dragged in from the computer upload; drags within the tree move (explorer.ts).
+explorerPanel.addEventListener("dragover", (event) => {
+  if (!event.dataTransfer?.types.includes("Files")) return;
+  event.preventDefault();
+  explorerPanel.classList.add("over");
+});
 explorerPanel.addEventListener("dragleave", () => explorerPanel.classList.remove("over"));
 explorerPanel.addEventListener("drop", (event) => {
+  if (!event.dataTransfer?.types.includes("Files")) return;
   event.preventDefault();
   explorerPanel.classList.remove("over");
   const items = event.dataTransfer?.items;
