@@ -1,0 +1,60 @@
+/* The mask designer (mask/designer.ts) */
+
+.mask-designer { display: grid; grid-template-columns: minmax(260px, 340px) minmax(0, 1fr); height: 100%; min-height: 0; font-size: 12.5px; }
+.mask-side { border-right: 1px solid var(--line); overflow: auto; padding: 8px 10px 14px; display: flex; flex-direction: column; gap: 10px; }
+.mask-head { display: flex; flex-direction: column; gap: 6px; }
+.mask-dataset { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.mask-dataset strong { font-family: var(--mono); font-size: 12px; overflow: hidden; text-overflow: ellipsis; }
+.mask-check { display: inline-flex; align-items: center; gap: 5px; color: var(--text); }
+.mask-designer select, .mask-designer input[type="number"] { background: var(--raised); color: var(--text); border: 1px solid var(--line); border-radius: 4px; padding: 2px 4px; font: inherit; }
+.mask-designer button { padding: 3px 9px; font: inherit; }
+.mask-designer button.primary { border-color: #9d6bff; color: #e5d8ff; }
+
+.mask-recipe { display: flex; flex-direction: column; gap: 8px; }
+.mask-section { border: 1px solid var(--line); border-radius: 6px; padding: 6px 8px; background: var(--panel); }
+.mask-section-head { display: flex; align-items: center; gap: 8px; margin-bottom: 4px; }
+.mask-section-head select { flex: 1; min-width: 0; }
+.mask-row { display: flex; gap: 6px; align-items: center; }
+.mask-row select { flex: 1; min-width: 0; }
+.mask-steps { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 4px; }
+.mask-step { border-left: 3px solid #3a4150; padding: 3px 0 3px 7px; }
+.mask-step.shown { border-left-color: #9d6bff; background: #221d33; }
+.mask-step-head { display: flex; align-items: center; gap: 6px; }
+.mask-step-name { font-weight: 600; flex: 1; }
+.mask-method { flex: 1; min-width: 0; font-weight: 600; }
+.mask-step-tools { display: inline-flex; gap: 2px; margin-left: auto; }
+.mask-designer .mask-icon { border: 0; background: none; color: var(--muted); padding: 0 4px; cursor: pointer; line-height: 18px; }
+.mask-designer .mask-icon:hover:not(:disabled) { color: var(--text); }
+.mask-designer .mask-icon:disabled { opacity: 0.3; }
+.mask-params { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 3px 8px; align-items: center; margin-top: 4px; }
+.mask-params label { color: var(--muted); }
+.mask-param-value { display: flex; gap: 6px; align-items: center; }
+.mask-slider { flex: 1; min-width: 60px; accent-color: #9d6bff; }
+.mask-number { width: 72px; }
+.mask-add-step { width: 100%; color: var(--muted) !important; }
+
+.mask-use { border-top: 1px solid var(--line); padding-top: 8px; }
+.mask-use h3 { margin: 0 0 6px; font-size: 12px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; }
+.mask-command { display: block; padding: 6px 8px; border-radius: 4px; background: #0d0f13; font: 11.5px var(--mono); white-space: pre-wrap; word-break: break-all; user-select: all; }
+.mask-use-actions { display: flex; flex-wrap: wrap; gap: 6px; margin: 6px 0; }
+
+.mask-main { display: grid; grid-template-rows: auto minmax(200px, 1fr) auto auto auto; min-height: 0; min-width: 0; }
+.mask-tools { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 5px 8px; border-bottom: 1px solid var(--line); }
+.mask-opacity { width: 90px; accent-color: #ff4d4d; }
+.mask-compare { max-width: 220px; }
+.mask-edit { display: inline-flex; gap: 4px; margin-left: auto; }
+.mask-viewer { min-height: 200px; }
+.mask-status { padding: 3px 10px; color: var(--muted); font-size: 12px; border-top: 1px solid var(--line); }
+.mask-status.busy { color: #f5c46b; }
+.mask-status.failed { color: var(--bad); white-space: pre-wrap; }
+.mask-stats { display: flex; flex-wrap: wrap; gap: 4px 16px; padding: 4px 10px; }
+.mask-stat { display: inline-flex; gap: 6px; align-items: baseline; }
+.mask-charts { display: grid; grid-template-columns: minmax(0, 3fr) minmax(0, 2fr); gap: 10px; padding: 4px 10px 8px; }
+.mask-histogram canvas, .mask-coverage canvas { display: block; width: 100%; height: 72px; background: #0d0f13; border-radius: 4px; cursor: crosshair; touch-action: none; }
+.mask-caption { color: var(--muted); font-size: 11px; margin-top: 2px; }
+
+@media (max-width: 760px) {
+  .mask-designer { grid-template-columns: 1fr; grid-template-rows: auto minmax(420px, 1fr); }
+  .mask-side { border-right: 0; border-bottom: 1px solid var(--line); max-height: 45vh; }
+  .mask-charts { grid-template-columns: 1fr; }
+}

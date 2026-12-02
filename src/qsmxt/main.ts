@@ -17,6 +17,8 @@ import type { Dcm2niixRequest, Dcm2niixResult } from "./dcm2niix-worker.ts";
 import { Dock, type PanelHandle, type PanelSpec } from "./dock.ts";
 import { Guide } from "./guide.ts";
 import { WasiProcess, type HostCalls } from "./process.ts";
+import { MaskDesigner, type MaskTarget } from "./mask/designer.ts";
+import type { Spawn } from "./mask/server.ts";
 import { Recogniser, type QuietResult } from "./recognise.ts";
 import { RunView, type RunEvent } from "./runview.ts";
 import { Shell } from "./shell.ts";
@@ -661,6 +663,48 @@ function quiet(args: string[]): Promise<QuietResult> {
   return job;
 }
 
+/** A long-running `qsmxt` out of sight, talked to line by line (the mask designer's preview). */
+const spawnQuiet: Spawn = (args, line) => {
+  if (!module) throw new Error("QSMxT is still loading");
+  const pending = ["", ""];
+  const lineDecoder = [new TextDecoder(), new TextDecoder()];
+  const process = new WasiProcess({
+    module,
+    args: ["qsmxt", ...args],
+    env: { ...environment(), TERM: "dumb", COLORTERM: "", NO_COLOR: "1", PWD: "/data" },
+    cwd: "/data",
+    vfs,
+    host: { ...host, openFile: () => {}, event: () => {} },
+    output: (fd, data) => {
+      const i = fd === 1 ? 0 : 1;
+      const lines = (pending[i] + lineDecoder[i].decode(data, { stream: true })).split("\n");
+      pending[i] = lines.pop()!;
+      for (const text of lines) line(fd, text);
+    },
+    size: () => [120, 40],
+  });
+  return { write: (text) => process.writeStdin(encoder.encode(text)), kill: () => process.kill(), exited: process.exited };
+};
+
+/** The mask designer on `target`, as a panel of its own (one per dataset and run). */
+function openMaskDesigner(target: MaskTarget): void {
+  if (!module) return toast("QSMxT is still loading.", "info");
+  const id = `mask:${target.bidsDir}`;
+  if (dock.has(id)) dock.close(id);
+  let handle: PanelHandle | undefined;
+  const designer = new MaskDesigner({ vfs, spawn: spawnQuiet, command, openFile: (path) => openFile(path) }, target,
+    (title) => handle?.setTitle(title));
+  handle = openPanel({ id, title: "Mask", tooltip: `Mask designer · ${target.bidsDir}`, view: designer });
+}
+
+/** Asks which recognised BIDS dataset to design a mask for, then opens the designer. */
+async function designMaskFromToolbar(): Promise<void> {
+  const datasets = guide.readyDatasets();
+  if (!datasets.length) return toast("Add a BIDS dataset first (Get example data gives one), then design its mask.", "info");
+  const dir = datasets.length === 1 ? datasets[0] : await choose("Design a mask for:", datasets);
+  if (dir) openMaskDesigner({ bidsDir: dir });
+}
+
 const recogniser = new Recogniser(vfs, quiet);
 recogniser.onUpdate(() => refreshSoon(50));
 
@@ -680,6 +724,10 @@ function followRun(json: string): void {
     runView = new RunView({
       vfs, openFile: (path, mode) => openFile(path, mode), download: (dir) => downloadZip(dir),
       changed: (state) => guide.runChanged(state),
+      tuneMask: (state, run) => {
+        const config = `${state.outputDir}/pipeline_config.toml`;
+        openMaskDesigner({ bidsDir: state.bidsDir, run, config: vfs.exists(config) ? config : undefined });
+      },
     }, event);
     runCount++;
     openView("run:", `QSM run ${runCount}`, runView, `qsmxt run · ${event.output_dir}`);
@@ -831,7 +879,9 @@ const guide = new Guide({
   vfs, recogniser, command, openFile: (path, mode) => openFile(path, mode), overlay: (path) => void overlay(path),
   metadata: showMetadata, download: downloadZip,
   showRun: () => { if (dock.has("run:")) dock.focus("run:"); },
+  designMask: (bidsDir, run) => openMaskDesigner({ bidsDir, run }),
 }, $("#banner"));
+$("#mask-tool").addEventListener("click", () => void designMaskFromToolbar());
 
 function newNifti(since: number): string[] {
   const found: string[] = [];
@@ -943,6 +993,6 @@ async function start(): Promise<void> {
 }
 
 // For automated tests: the file system and the shell.
-Object.assign(window as unknown as Record<string, unknown>, { qsmxt: { vfs, shell, terminal, openFile, dock, openPanel, VfsError, recogniser, guide, command, quiet, run: () => runView } });
+Object.assign(window as unknown as Record<string, unknown>, { qsmxt: { vfs, shell, terminal, openFile, dock, openPanel, openMaskDesigner, VfsError, recogniser, guide, command, quiet, run: () => runView } });
 
 void start();

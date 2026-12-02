@@ -21,6 +21,8 @@ export interface GuideHost {
   metadata(path: string): void;
   download(dir: string): void;
   showRun(): void;
+  /** Opens the mask designer on a BIDS dataset (`run`: one of its runs, by key). */
+  designMask(bidsDir: string, run?: string): void;
 }
 
 /** A word that the line shell reads back as itself. */
@@ -47,6 +49,11 @@ function bidsTarget(vfs: Vfs, dicomDir: string): string {
 
 function convert(dicomDir: string, target: string): string {
   return ["qsmxt", "dicom-convert", quote(dicomDir), quote(target)].join(" ");
+}
+
+/** The run a BIDS image belongs to, as QSMxT names runs: its name without the echo and part. */
+export function runKey(path: string): string {
+  return path.split("/").pop()!.replace(/\.nii(\.gz)?$/i, "").replace(/_(echo|part)-[^_]+/g, "");
 }
 
 function name(path: string): string {
@@ -100,11 +107,14 @@ export class Guide {
     const h = this.host;
     if (!entry.dir) {
       if (!/\.nii(\.gz)?$/i.test(entry.name)) return [];
-      return [
+      const items: MenuItem[] = [
         ["View", "", () => h.openFile(abs)],
         ["Overlay on…", "", () => h.overlay(abs)],
         ["Show metadata", "", () => h.metadata(abs)],
       ];
+      const bids = this.bidsOf(abs);
+      if (bids && niftiRole(h.vfs, abs) === "magnitude") items.push(["Design a mask…", "", () => h.designMask(bids, runKey(abs))]);
+      return items;
     }
     const found = h.recogniser.found.get(abs);
     if (!found) return [];
@@ -124,8 +134,21 @@ export class Guide {
       ["Validate", "", () => void h.command(`qsmxt validate ${quote(abs)}`)],
       ...PRESETS.map(([label, flags]): MenuItem => [`Run QSM (${label})`, "", () => void h.command(runQsm(abs, flags))]),
       ["Open in TUI", "", () => void h.command(`qsmxt tui ${quote(abs)}`)],
+      ["Design a mask…", "", () => h.designMask(abs)],
       ["Generate config", "", () => void this.init(abs)],
     ];
+  }
+
+  /** The BIDS dataset QSMxT recognised that holds the file at `path`. */
+  bidsOf(path: string): string | undefined {
+    return [...this.host.recogniser.found.values()]
+      .filter((f) => f.kind === "bids" && f.status === "done" && path.startsWith(`${f.path}/`))
+      .sort((a, b) => b.path.length - a.path.length)[0]?.path;
+  }
+
+  /** The BIDS datasets ready for QSM. */
+  readyDatasets(): string[] {
+    return [...this.host.recogniser.found.values()].filter((f) => f.kind === "bids" && f.status === "done").map((f) => f.path);
   }
 
   private async convertAndRun(dicom: string, target: string): Promise<void> {
@@ -219,7 +242,8 @@ export class Guide {
           tone: "ok",
           parts: [`BIDS ready: ${name(f.path)} (${bidsSummary(f.report)}). Run QSM?`,
             ["Run QSM (fast · RTS)", () => void h.command(runQsm(f.path, PRESETS[0][1]))],
-            ["Choose settings in the TUI", () => void h.command(`qsmxt tui ${quote(f.path)}`)]],
+            ["Choose settings in the TUI", () => void h.command(`qsmxt tui ${quote(f.path)}`)],
+            ["Design a mask", () => h.designMask(f.path)]],
         };
       }
       if (f.kind === "dicom") {
