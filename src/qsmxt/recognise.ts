@@ -525,11 +525,17 @@ export class Recogniser {
         if (!found || found.kind === "results") continue;
         const signature = this.signatures.get(path);
         const t0 = performance.now();
-        const result = found.kind === "bids"
-          ? await this.quiet(["validate", path, "--json"])
-          : found.kind === "nifti"
-            ? await this.quiet(["nifti-convert", ...looseNifti(this.vfs.lookup(path) as DirNode, path), niftiTarget(this.vfs, path), "--dry-run", "--json"])
-            : await this.quiet(["dicom-convert", path, `${path}-bids`, "--dry-run", "--json"]);
+        let result: QuietResult;
+        try {
+          result = found.kind === "bids"
+            ? await this.quiet(["validate", path, "--json"])
+            : found.kind === "nifti"
+              ? await this.quiet(["nifti-convert", ...looseNifti(this.vfs.lookup(path) as DirNode, path), niftiTarget(this.vfs, path), "--dry-run", "--json"])
+              : await this.quiet(["dicom-convert", path, `${path}-bids`, "--dry-run", "--json"]);
+        } catch (error) {
+          // The check itself failed (QSMxT could not start): the folder says so, and the rest go on.
+          result = { code: -1, stdout: "", stderr: error instanceof Error ? error.message : String(error) };
+        }
         // Changed again while QSMxT looked: it is queued again.
         if (this.signatures.get(path) !== signature || this.found.get(path) !== found) continue;
         try {

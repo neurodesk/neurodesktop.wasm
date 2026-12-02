@@ -396,7 +396,10 @@ export class MaskPreview implements View {
     this.placeholder.hidden = false;
     this.setStatus(`Starting qsmxt mask preview on ${dir}…`, "busy");
     this.server = new MaskServer(this.host.spawn, [dir, "--work-dir", `${this.dir}/work`]);
-    const ready = await this.server.ready;
+    const server = this.server;
+    const ready = await server.ready;
+    // Another dataset's preview started meanwhile: this one is superseded, not failed.
+    if (this.server !== server || this.serverDir !== dir) throw new Superseded();
     this.ready = ready;
     this.run = ready.runs.includes(this.preferredRun ?? "") ? this.preferredRun : ready.run;
     this.runSelect.replaceChildren(...ready.runs.map((run) => {

@@ -163,6 +163,9 @@ export class Vfs {
   }
 
   rename(from: string, to: string): void {
+    // Into itself (`mv a a/b`) the folder would be cut off from the tree and lost.
+    const [a, b] = [resolvePath("/", from), resolvePath("/", to)];
+    if (b === a || b.startsWith(`${a}/`)) throw new VfsError("EINVAL", `${to}: cannot move ${from} into itself`);
     const [source, name] = this.parentOf(from);
     const node = source.children.get(name);
     if (!node) throw new VfsError("ENOENT", `${from}: no such file or directory`);

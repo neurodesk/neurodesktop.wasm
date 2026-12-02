@@ -209,20 +209,25 @@ export class DataStore {
   }
 
   /** Forgets every stored file (the page's /data is left as it is, to be stored again or not). */
+  /**
+   * Forgets every stored file. Nothing is stored meanwhile (a pending flush is cancelled and the
+   * one under way finishes first), and what is stored is listed before any of it is removed.
+   */
   async clear(): Promise<void> {
     if (!this.root) return;
-    await this.flushing;
-    for await (const [name] of (this.root as unknown as AsyncIterable<[string, FileSystemHandle]>)) {
-      await this.root.removeEntry(name, { recursive: true }).catch(() => {});
-    }
-    this.stored.clear();
-    this.storedDirs.clear();
-  }
-
-  /** Stops storing changes (after Clear, until the page is reloaded). */
-  stop(): void {
     clearTimeout(this.timer);
-    this.root = undefined;
+    this.dirtySince = undefined;
+    this.paused = true;
+    try {
+      await this.flushing;
+      const names: string[] = [];
+      for await (const [name] of (this.root as unknown as AsyncIterable<[string, FileSystemHandle]>)) names.push(name);
+      for (const name of names) await this.root.removeEntry(name, { recursive: true }).catch(() => {});
+      this.stored.clear();
+      this.storedDirs.clear();
+    } finally {
+      this.paused = false;
+    }
   }
 }
 

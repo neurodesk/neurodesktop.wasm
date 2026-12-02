@@ -7,7 +7,7 @@
  */
 import { NVImage, Niivue } from "@niivue/niivue";
 import { gunzipSync } from "fflate";
-import { NIIVUE_OPTIONS } from "../../app/viewers.ts";
+import { blobUrl, NIIVUE_OPTIONS, releaseNiivue } from "../../app/viewers.ts";
 
 /** A NIfTI-1 file's grid and voxel bytes (uint8 masks only). */
 export interface MaskVolume {
@@ -94,7 +94,7 @@ export class MaskViewer {
     this.loading = this.loading.then(async () => {
       this.shown();
       await this.attached;
-      const urls = [URL.createObjectURL(new Blob([image.slice()])), URL.createObjectURL(new Blob([current.file.slice()]))];
+      const urls = [blobUrl(image), blobUrl(current.file)];
       try {
         await this.nv.loadVolumes([
           { url: urls[0], name: "image.nii", colormap: "gray" },
@@ -185,7 +185,7 @@ export class MaskViewer {
   async startEditing(pen: 0 | 1): Promise<void> {
     if (!this.current) return;
     if (!this.editing) {
-      const url = URL.createObjectURL(new Blob([withVoxels(this.current.file, this.current.data).slice()]));
+      const url = blobUrl(withVoxels(this.current.file, this.current.data));
       try {
         const image = await NVImage.loadFromUrl({ url, name: "mask.nii" });
         this.nv.loadDrawing(image);
@@ -230,6 +230,7 @@ export class MaskViewer {
 
   dispose(): void {
     clearInterval(this.flickerTimer);
+    releaseNiivue(this.nv, this.canvas);
   }
 }
 

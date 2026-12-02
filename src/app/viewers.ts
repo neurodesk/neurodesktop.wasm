@@ -4,6 +4,26 @@ import { MULTIPLANAR_TYPE, Niivue, SHOW_RENDER } from "@niivue/niivue";
  * Every NiiVue view's options: the three planes without the 3D render tile (little use for these
  * images), side by side in one row. A mesh still opens in the render view.
  */
+/**
+ * Frees a NiiVue view's WebGL context at once rather than when the page is short of them (Chrome
+ * keeps about 16, and drops the oldest, which may be a terminal's or another viewer's).
+ */
+export function releaseNiivue(nv: Niivue, canvas: HTMLCanvasElement): void {
+  try {
+    nv.cleanup();
+  } catch {
+    // Not attached yet: nothing to clean up.
+  }
+  const gl = (nv as unknown as { gl?: WebGL2RenderingContext | null }).gl ?? null;
+  gl?.getExtension("WEBGL_lose_context")?.loseContext();
+  canvas.width = canvas.height = 1;
+}
+
+/** A file's bytes as a blob URL, copied once (into the blob), not twice. */
+export function blobUrl(bytes: Uint8Array, type?: string): string {
+  return URL.createObjectURL(new Blob([bytes as Uint8Array<ArrayBuffer>], type ? { type } : undefined));
+}
+
 export const NIIVUE_OPTIONS = {
   backColor: [0.08, 0.09, 0.11, 1] as [number, number, number, number], show3Dcrosshair: true, dragAndDropEnabled: false,
   multiplanarShowRender: SHOW_RENDER.NEVER, multiplanarLayout: MULTIPLANAR_TYPE.ROW,
@@ -120,7 +140,7 @@ function niivue(bytes: Uint8Array, name: string): View {
   element.className = "view-niivue";
   const canvas = document.createElement("canvas");
   element.append(canvas);
-  const url = URL.createObjectURL(new Blob([bytes.slice()]));
+  const url = blobUrl(bytes);
   const nv = new Niivue(NIIVUE_OPTIONS);
   let loaded = false;
   return {
@@ -145,7 +165,10 @@ function niivue(bytes: Uint8Array, name: string): View {
         element.replaceChildren(pre(`NiiVue could not open ${name}: ${error instanceof Error ? error.message : error}`).element);
       });
     },
-    dispose: () => URL.revokeObjectURL(url),
+    dispose: () => {
+      URL.revokeObjectURL(url);
+      releaseNiivue(nv, canvas);
+    },
   };
 }
 
@@ -162,7 +185,7 @@ function binary(bytes: Uint8Array, name: string): View {
 export function viewFor(name: string, bytes: Uint8Array): View {
   if (NIIVUE.test(name)) return niivue(bytes, name);
   if (IMAGE.test(name) || /\.pdf$/i.test(name)) {
-    const url = URL.createObjectURL(new Blob([bytes.slice()], { type: mime(name) }));
+    const url = blobUrl(bytes, mime(name));
     const element = document.createElement(/\.pdf$/i.test(name) ? "iframe" : "img") as HTMLImageElement | HTMLIFrameElement;
     element.className = element instanceof HTMLImageElement ? "view-image" : "view-frame";
     element.src = url;

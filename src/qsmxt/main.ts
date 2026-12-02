@@ -9,7 +9,7 @@ import { Gunzip, zipSync, type Zippable } from "fflate";
 import { Explorer } from "../app/explorer.ts";
 import { formatSize, type Entry } from "../app/files.ts";
 import { ask, toast, toastChoice } from "../app/ui.ts";
-import { editable, editor, viewFor, type View } from "../app/viewers.ts";
+import { blobUrl, editable, editor, viewFor, type View } from "../app/viewers.ts";
 import type { Dcm2niixRequest, Dcm2niixResult } from "./dcm2niix-worker.ts";
 import { BidsWizard } from "./bidswizard.ts";
 import { Dock, type PanelHandle, type PanelSpec } from "./dock.ts";
@@ -205,10 +205,20 @@ function openFile(path: string, mode: boolean | "edit" | "view" = false, options
   panel.className = "panel";
   const bar = document.createElement("div");
   bar.className = "panel-bar";
-  const download = document.createElement("a");
-  download.textContent = "Download";
-  download.href = URL.createObjectURL(new Blob([bytes.slice()]));
-  download.download = name;
+  // Download: the file as it is when clicked (after a Save too), not as it was opened.
+  const download = button("Download", "Download this file", () => {
+    let current: Uint8Array;
+    try {
+      current = vfs.readFile(file.path);
+    } catch (error) {
+      return toast(`Could not read ${file.path}: ${errorText(error)}`);
+    }
+    const link = document.createElement("a");
+    link.href = blobUrl(current);
+    link.download = name;
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(link.href), 30000);
+  });
   /** Switches the panel between the editor and the rendered file, keeping unsaved edits only if asked. */
   const switchTo = async (next: "edit" | "view") => {
     if (unsaved.has(file.path) && !await ask(`${name} has unsaved changes.`, { confirm: "Discard them", cancel: "Keep editing", danger: true })) return;
@@ -233,7 +243,6 @@ function openFile(path: string, mode: boolean | "edit" | "view" = false, options
       name = to.split("/").pop()!;
       const node = vfs.lookup(to);
       where.textContent = `${to} · ${formatSize(node?.kind === "file" ? node.size : bytes.length)}`;
-      download.download = name;
     },
   };
   fileTabs.set(path, record);
@@ -249,7 +258,6 @@ function openFile(path: string, mode: boolean | "edit" | "view" = false, options
       get niivue() { return view.niivue; },
       dispose: () => {
         disposeView?.call(view);
-        URL.revokeObjectURL(download.href);
         unsaved.delete(file.path);
         if (fileTabs.get(file.path) === record) fileTabs.delete(file.path);
       },
@@ -340,7 +348,7 @@ const explorer = new Explorer($("#tree"), workspace, {
   open: (path, editing, preview) => openFile(workspace.abs(path), editing ? "edit" : false, { preview }),
   terminalHere: (dir) => {
     if (shell.busy) return toast("Wait for the running command to finish (or stop it).", "info");
-    shell.execute(`cd '${workspace.abs(dir)}'`);
+    shell.execute(`cd ${quote(workspace.abs(dir))}`);
     dock.focus("terminal");
   },
   renamed: (from, to) => filesMoved(workspace.abs(from), workspace.abs(to)),
@@ -394,7 +402,7 @@ async function addFiles(files: Iterable<[string, File]>): Promise<void> {
     }
   } catch (error) {
     failed = true;
-    activity.fail(`Upload stopped after ${count} of ${list.length} files: ${errorText(error)}`, () => void addFiles(list));
+    activity.fail(`Upload stopped after ${count} of ${list.length} files: ${errorText(error)}`, () => void addFiles(list.slice(count)));
   } finally {
     if (!failed) activity.done();
   }
@@ -734,9 +742,9 @@ function environment(): Record<string, string> {
 }
 
 const host: HostCalls = {
-  async httpGet(url, path) {
+  async httpGet(url, path, signal) {
     try {
-      const response = await fetch(url);
+      const response = await fetch(url, { signal });
       if (!response.ok) return response.status;
       const total = Number(response.headers.get("content-length") ?? 0);
       const name = url.split("/").pop()?.split("?")[0] ?? url;
@@ -760,6 +768,8 @@ const host: HostCalls = {
         bytes.set(chunk, at);
         at += chunk.length;
       }
+      // Stopped meanwhile: nothing is written.
+      if (signal?.aborted) return { error: "stopped" };
       const parts = splitPath(path);
       vfs.mkdirp(`/${parts.slice(0, -1).join("/")}`);
       vfs.writeFile(path, bytes);
@@ -771,7 +781,7 @@ const host: HostCalls = {
       return { error: `${errorText(error)} (the site may not allow downloads from web pages)` };
     }
   },
-  async dcm2niix(args, log) {
+  async dcm2niix(args, log, signal) {
     // dcm2niix sees the input folder as /in and writes to /out.
     const input = args[args.length - 1];
     const outIndex = args.indexOf("-o");
@@ -784,14 +794,16 @@ const host: HostCalls = {
       const result = await new Promise<Dcm2niixResult>((resolve, reject) => {
         worker.onmessage = (event: MessageEvent<Dcm2niixResult>) => resolve(event.data);
         worker.onerror = (event) => reject(new Error(event.message));
+        signal?.addEventListener("abort", () => reject(new Error("stopped")), { once: true });
         worker.postMessage(request, files.map((f) => f.data.buffer as ArrayBuffer));
       });
+      if (signal?.aborted) return -1;
       vfs.mkdirp(output);
       for (const file of result.files) vfs.writeFile(`${output}/${file.name}`, file.data);
       vfs.writeFile(log, encoder.encode(result.log));
       return result.code;
     } catch (error) {
-      vfs.writeFile(log, encoder.encode(errorText(error)));
+      if (!signal?.aborted) vfs.writeFile(log, encoder.encode(errorText(error)));
       return -1;
     } finally {
       worker.terminate();
@@ -809,6 +821,9 @@ const host: HostCalls = {
 // --json`), one at a time, without the terminal.
 const decoder = new TextDecoder();
 let quietQueue: Promise<unknown> = Promise.resolve();
+/** How long a background check may take before it is stopped. */
+const QUIET_LIMIT_S = 60;
+
 function quiet(args: string[]): Promise<QuietResult> {
   const asked = performance.now();
   const job = quietQueue.then(() => new Promise<QuietResult>((resolve) => {
@@ -830,7 +845,13 @@ function quiet(args: string[]): Promise<QuietResult> {
     });
     const text = (parts: Uint8Array[]) => parts.map((p) => decoder.decode(p, { stream: true })).join("") + decoder.decode();
     const created = performance.now();
+    // A check that hangs would hold up every one after it (the recogniser, the BIDS builder).
+    const limit = setTimeout(() => {
+      err.push(encoder.encode(`\nqsmxt ${args[0]} took longer than ${QUIET_LIMIT_S} s and was stopped`));
+      process.kill(124);
+    }, QUIET_LIMIT_S * 1000);
     void process.exited.then((code) => {
+      clearTimeout(limit);
       const ended = performance.now();
       // Where a background check's time goes (recognise.ts logs the rest): `qsmxtTimings` keeps them.
       const timing = { args: args.join(" "), queued_ms: Math.round(started - asked), setup_ms: Math.round(created - started), run_ms: Math.round(ended - created) };
@@ -1201,8 +1222,8 @@ async function overlay(path: string): Promise<void> {
   const base = await choose(`Overlay ${path.split("/").pop()} on:`, others);
   if (!base) return;
   const view = layeredView([
-    { name: base.split("/").pop()!, bytes: vfs.readFile(base).slice(), ...layerStyle(niftiRoleOf(base), false) },
-    { name: path.split("/").pop()!, bytes: vfs.readFile(path).slice(), ...layerStyle(niftiRoleOf(path) ?? "overlay", true) },
+    { name: base.split("/").pop()!, bytes: vfs.readFile(base), ...layerStyle(niftiRoleOf(base), false) },
+    { name: path.split("/").pop()!, bytes: vfs.readFile(path), ...layerStyle(niftiRoleOf(path) ?? "overlay", true) },
   ]);
   openView(`overlay:${path}:${base}`, `${path.split("/").pop()} on ${base.split("/").pop()}`, view, `${path} over ${base}`);
 }
@@ -1342,9 +1363,13 @@ async function showStoreUse(): Promise<void> {
 }
 store.onFlushed = () => void showStoreUse();
 storeClear.addEventListener("click", async () => {
+  // Nothing may be writing /data meanwhile.
+  if (jobs.busy || (shell.busy && !shell.tuiRunning)) return toast("Wait for the running commands to finish (or stop them), then clear.", "info");
   const sure = await ask("Remove every file in /data, here and as stored in this browser? Anything you have not downloaded is lost.",
     { confirm: "Clear stored files", danger: true });
   if (!sure) return;
+  // The tabs showing those files go too (their views would read files that are gone).
+  for (const id of dock.ids()) if (id.startsWith("/data/") || id.startsWith("results:") || id.startsWith("run:") || id === MASK_PANEL) dock.close(id);
   await store.clear();
   for (const [name] of vfs.list("/data")) vfs.remove(`/data/${name}`);
   await explorer.refresh();

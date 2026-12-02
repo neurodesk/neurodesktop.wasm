@@ -3,7 +3,7 @@
  * one volume over another ("Overlay on…").
  */
 import { Niivue } from "@niivue/niivue";
-import { NIIVUE_OPTIONS, type View } from "../app/viewers.ts";
+import { blobUrl, NIIVUE_OPTIONS, releaseNiivue, type View } from "../app/viewers.ts";
 
 export interface Layer {
   name: string;
@@ -42,7 +42,7 @@ export function layeredView(initial: Layer[] = []): LayeredView {
     loading = loading.then(async () => {
       if (!attached) return;
       await attached;
-      const next = layers.map((layer) => URL.createObjectURL(new Blob([layer.bytes.slice()])));
+      const next = layers.map((layer) => blobUrl(layer.bytes));
       await nv.loadVolumes(layers.map((layer, i) => ({
         url: next[i], name: layer.name, colormap: layer.colormap ?? "gray", opacity: layer.opacity ?? 1,
         ...(layer.cal_min !== undefined ? { cal_min: layer.cal_min, cal_max: layer.cal_max } : {}),
@@ -68,6 +68,8 @@ export function layeredView(initial: Layer[] = []): LayeredView {
     },
     dispose: () => {
       for (const url of urls) URL.revokeObjectURL(url);
+      pending = [];
+      releaseNiivue(nv, canvas);
     },
   };
 }

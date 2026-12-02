@@ -10,10 +10,13 @@ import { CTL, CTL_BYTES, ERRNO, FILETYPE, STDIN_BYTES, STDIN_CAPACITY, type From
 import { newDir, newFile, reserve, resolvePath, VfsError, type VNode, type Vfs } from "./vfs.ts";
 
 export interface HostCalls {
-  /** GET `url` into the file at `path`; the HTTP status, or why it failed. */
-  httpGet(url: string, path: string): Promise<number | { error: string }>;
+  /**
+   * GET `url` into the file at `path`; the HTTP status, or why it failed. `signal` aborts when the
+   * process ends (Stop): nothing is written after that.
+   */
+  httpGet(url: string, path: string, signal?: AbortSignal): Promise<number | { error: string }>;
   /** Run dcm2niix with `args` (absolute paths), writing what it printed to `log`. Its exit code. */
-  dcm2niix(args: string[], log: string): Promise<number>;
+  dcm2niix(args: string[], log: string, signal?: AbortSignal): Promise<number>;
   /** Show the file at `path` in the page. */
   openFile(path: string): void;
   /** One of `qsmxt run`'s events (a JSON object), as it happens. */
@@ -79,6 +82,8 @@ export class WasiProcess {
   /** Messages for a running TUI, oldest first (tuilink.ts). */
   private readonly commands: Uint8Array[] = [];
   private done = false;
+  /** Aborted when the process ends: its host calls still under way stop, and write nothing. */
+  private readonly ended = new AbortController();
   private readonly vfs: Vfs;
   private readonly options: ProcessOptions;
 
@@ -120,6 +125,7 @@ export class WasiProcess {
   private finish(code: number): void {
     if (this.done) return;
     this.done = true;
+    this.ended.abort();
     for (const worker of this.workers.values()) worker.terminate();
     this.workers.clear();
     for (const file of this.fds.values()) if (file.written) this.vfs.changed(file.path);
@@ -484,7 +490,7 @@ export class WasiProcess {
     // The page's own imports (`qsmxt-browser-host`).
     "qsmxt.http_get": async (url: number, urlLen: number, path: number, pathLen: number, err: number, errCap: number) => {
       const target = resolvePath(this.options.cwd, this.string(path, pathLen));
-      const result = await this.options.host.httpGet(this.string(url, urlLen), target);
+      const result = await this.options.host.httpGet(this.string(url, urlLen), target, this.ended.signal);
       if (typeof result === "number") return result;
       const message = encoder.encode(result.error).subarray(0, errCap);
       this.bytes().set(message, err);
@@ -494,7 +500,7 @@ export class WasiProcess {
       const words = JSON.parse(this.string(args, argsLen)) as string[];
       // Paths become absolute; options stay as they are.
       const resolved = words.map((w, i) => (i === words.length - 1 || words[i - 1] === "-o" ? resolvePath(this.options.cwd, w) : w));
-      return await this.options.host.dcm2niix(resolved, resolvePath(this.options.cwd, this.string(log, logLen)));
+      return await this.options.host.dcm2niix(resolved, resolvePath(this.options.cwd, this.string(log, logLen)), this.ended.signal);
     },
     "qsmxt.terminal_size": () => {
       const [cols, rows] = this.options.size();

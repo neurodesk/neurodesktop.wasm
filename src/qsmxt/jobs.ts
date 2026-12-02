@@ -69,7 +69,8 @@ export function jobTitle(args: string[]): string {
 
 /** The page's terminals and jobs. */
 export class Jobs {
-  private readonly running = new Set<string>();
+  /** What holds each slot (a token per job: two jobs may share a label). */
+  private readonly running = new Map<symbol, string>();
   private readonly waiting: { label: string; go: () => void; cancelled: boolean }[] = [];
   private readonly listeners = new Set<() => void>();
   private count = 0;
@@ -80,7 +81,12 @@ export class Jobs {
 
   /** What is running now, by label (for a queued job's message). */
   get holders(): string[] {
-    return [...this.running];
+    return [...this.running.values()];
+  }
+
+  /** Whether a job runs or waits now. */
+  get busy(): boolean {
+    return this.running.size > 0 || this.waiting.some((w) => !w.cancelled);
   }
 
   /** Waits for a slot; `release` frees it. `onWait` is told what it waits for. */
@@ -88,12 +94,13 @@ export class Jobs {
     const item = { label, go: () => {}, cancelled: false };
     const ready = new Promise<() => void>((resolve) => {
       item.go = () => {
-        this.running.add(label);
+        const token = Symbol(label);
+        this.running.set(token, label);
         let freed = false;
         resolve(() => {
           if (freed) return;
           freed = true;
-          this.running.delete(label);
+          this.running.delete(token);
           this.next();
         });
       };
@@ -188,8 +195,10 @@ abstract class TermView implements View {
     // The DOM renderer here: WebGL contexts are few, and the viewers need theirs.
     whenFontReady(this.term, () => this.shown());
     jobs.host.decorate(this.term, cwd);
-    new ResizeObserver(() => this.shown()).observe(this.screen);
+    this.resize.observe(this.screen);
   }
+
+  private readonly resize = new ResizeObserver(() => this.shown());
 
   shown(): void {
     if (this.screen.offsetWidth < 40 || this.screen.offsetHeight < 20) return;
@@ -201,6 +210,7 @@ abstract class TermView implements View {
   }
 
   dispose(): void {
+    this.resize.disconnect();
     this.term.dispose();
   }
 }
@@ -297,6 +307,7 @@ class JobTab extends TermView {
     release();
     this.process = undefined;
     this.jobs.host.exited(process, follower.emitted);
+    if (this.disposed) return code;
     const seconds = Math.round((performance.now() - started) / 100) / 10;
     if ((this.state as JobState) === "stopped") {
       this.term.write(`\r\n\x1b[33m■ Stopped${RESET}\r\n`);
@@ -315,6 +326,7 @@ class JobTab extends TermView {
   }
 
   private output(data: Uint8Array): void {
+    if (this.disposed) return;
     this.term.write(data);
     this.tail = (this.tail + new TextDecoder().decode(data)).slice(-4096);
   }
@@ -341,9 +353,13 @@ class JobTab extends TermView {
   }
 
   dispose(): void {
+    this.disposed = true;
     if (this.state === "running" || this.state === "queued") this.stop();
     super.dispose();
   }
+
+  /** Its tab has closed: what the job does after that writes nowhere. */
+  private disposed = false;
 }
 
 /** A shell of its own ("New terminal"): its commands wait for a slot like jobs. */

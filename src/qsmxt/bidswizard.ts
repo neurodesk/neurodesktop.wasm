@@ -63,7 +63,10 @@ export class BidsWizard implements View {
   private busy = "";
   private error = "";
   private recheckTimer: ReturnType<typeof setTimeout> | undefined;
-  private previews: LayeredView[] = [];
+  /** The magnitude/phase previews, kept across renders (each holds a WebGL context), by file. */
+  private previews = new Map<string, LayeredView>();
+  /** Bumped by restart: an answer for an earlier set of files is dropped. */
+  private generation = 0;
   private previewEcho: number | undefined;
   private details = { tes: new Map<number, string>(), field: "", b0: "" as "" | "custom", b0xyz: "0, 0, 1" };
 
@@ -75,17 +78,28 @@ export class BidsWizard implements View {
 
   /** Starts again on other files (a new "Build BIDS from these…"). */
   restart(files: string[], target: string): void {
-    Object.assign(this, { files, target, step: 0, report: undefined, validation: undefined, error: "", sources: [] });
+    this.generation++;
+    this.clearPreviews();
+    Object.assign(this, { files, target, step: 0, report: undefined, validation: undefined, error: "", busy: "", sources: [] });
     this.details = { tes: new Map(), field: "", b0: "", b0xyz: "0, 0, 1" };
     this.render();
   }
 
   shown(): void {
-    for (const p of this.previews) p.shown?.();
+    for (const p of this.previews.values()) p.shown?.();
   }
 
   dispose(): void {
-    for (const p of this.previews) p.dispose?.();
+    this.generation++;
+    this.clearPreviews();
+  }
+
+  private clearPreviews(keep: string[] = []): void {
+    for (const [path, view] of this.previews) {
+      if (keep.includes(path)) continue;
+      view.dispose?.();
+      this.previews.delete(path);
+    }
   }
 
   private get mappingPath(): string {
@@ -102,8 +116,6 @@ export class BidsWizard implements View {
     const head = el("ol", { className: "bw-steps" }, ...STEPS.map((s, i) => el("li", { className: i === this.step ? "current" : i < this.step ? "done" : "", textContent: `${i + 1} ${s}` })));
     const body = [this.renderFiles, this.renderMapping, this.renderDetails, this.renderConvert, this.renderNext][this.step].call(this);
     const status = this.busy ? el("p", { className: "bw-busy", textContent: this.busy }) : this.error ? el("p", { className: "bw-error", textContent: this.error }) : "";
-    for (const p of this.previews) p.dispose?.();
-    this.previews = [];
     this.element.replaceChildren(head, status, body);
     if (this.step === 1) this.mountPreview();
   }
@@ -144,7 +156,9 @@ export class BidsWizard implements View {
     if (!this.target.startsWith("/data/")) return void (this.error = "Write the dataset somewhere in /data.", this.render());
     this.busy = "QSMxT is looking at the images…";
     this.render();
+    const generation = this.generation;
     const result = await this.host.quiet(["nifti-convert", ...this.files, this.target, "--dry-run", "--json"]);
+    if (generation !== this.generation) return;
     this.busy = "";
     try {
       this.report = JSON.parse(result.stdout) as NiftiReport;
@@ -230,7 +244,9 @@ export class BidsWizard implements View {
 
   private async recheckNow(): Promise<boolean> {
     this.writeMapping();
+    const generation = this.generation;
     const result = await this.host.quiet(["nifti-convert", this.target, "--mapping", this.mappingPath, "--dry-run", "--json"]);
+    if (generation !== this.generation) return false;
     try {
       const next = JSON.parse(result.stdout) as NiftiReport;
       // The proposal's own judgements (which files are uncertain) stay as they were.
@@ -256,19 +272,22 @@ export class BidsWizard implements View {
   private showPreview(f: MappedFile): void {
     const box = this.element.querySelector<HTMLElement>(".bw-previews");
     if (!box) return;
-    for (const p of this.previews) p.dispose?.();
-    this.previews = [];
     box.replaceChildren();
     const same = this.included().filter((g) => g.echo === f.echo && g.sub === f.sub && g.ses === f.ses && g.run === f.run);
     const pair = [same.find((g) => g.role === "magnitude"), same.find((g) => g.role === "phase")];
+    // Only this pair's views are kept (re-used as the page re-renders); the rest let go of theirs.
+    this.clearPreviews(pair.filter((g): g is MappedFile => !!g).map((g) => g.path));
     for (const [i, g] of pair.entries()) {
       const label = `${i ? "Phase" : "Magnitude"}${f.echo ? `, echo ${f.echo}` : ""}`;
       const cell = el("figure", { className: "bw-preview" }, el("figcaption", { textContent: g ? `${label}: ${g.path.split("/").pop()}` : `${label}: none` }));
       box.append(cell);
       if (!g) continue;
-      const view = layeredView([{ name: g.path.split("/").pop()!, bytes: this.host.vfs.readFile(g.path).slice(), colormap: "gray" }]);
+      let view = this.previews.get(g.path);
+      if (!view) {
+        view = layeredView([{ name: g.path.split("/").pop()!, bytes: this.host.vfs.readFile(g.path), colormap: "gray" }]);
+        this.previews.set(g.path, view);
+      }
       cell.append(view.element);
-      this.previews.push(view);
       view.shown?.();
     }
   }

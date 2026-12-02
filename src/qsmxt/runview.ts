@@ -381,7 +381,7 @@ export class RunView implements View {
     const read = (o: Output, overlay: boolean): Layer | undefined => {
       try {
         const bytes = this.host.vfs.readFile(o.path);
-        return { name: o.path.split("/").pop()!, bytes: bytes.slice(), ...layerStyle(o.kind, overlay) };
+        return { name: o.path.split("/").pop()!, bytes, ...layerStyle(o.kind, overlay) };
       } catch {
         return undefined;
       }
