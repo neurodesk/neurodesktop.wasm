@@ -95,7 +95,9 @@ export class Workspace {
     if (this.folders.has(from)) throw new Error("Mounted folders cannot be renamed");
     const [source, inner] = this.source(from);
     const [target, innerTarget] = this.source(to);
-    if (source !== target) throw new Error("Move files between mounted folders and the workspace in the terminal");
+    // Moves stay within one file system: a mounted folder is the user's own disk, and a copy
+    // across would be slow and only half done if it failed.
+    if (source !== target) throw new Error("Files cannot move between a folder on this computer and the workspace here: copy them in the terminal");
     if (await this.exists(to)) throw new Error(`/data/${to} already exists`);
     if (source === this.memory) this.memory.move(inner, innerTarget);
     else if (source.rename) await source.rename(inner, innerTarget);
@@ -145,7 +147,7 @@ export class Workspace {
 }
 
 /** What the explorer needs of a workspace. */
-export type WorkspaceFiles = Pick<Workspace, "list" | "read" | "write" | "remove" | "rename" | "unique" | "mkdir">;
+export type WorkspaceFiles = Pick<Workspace, "list" | "read" | "write" | "remove" | "rename" | "unique" | "mkdir" | "exists">;
 
 export function formatSize(bytes: number | undefined): string {
   if (bytes === undefined) return "";

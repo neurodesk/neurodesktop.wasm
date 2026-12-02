@@ -1,11 +1,19 @@
 import { formatSize, type Entry, type WorkspaceFiles } from "./files.ts";
 import { EMPTY_NOTEBOOK } from "./notebook.ts";
-import { ask } from "./ui.ts";
+import { ask, askChoice } from "./ui.ts";
+
+/** The type of an explorer drag's data: the dragged entry's workspace path. */
+const DRAG_TYPE = "application/x-workspace-path";
 
 export interface ExplorerActions {
-  open(path: string, editing?: boolean): void;
+  /**
+   * Opens a file. `editing`: as text (a double-click, "Edit as text"). `preview`: a single
+   * click, which a page may show in a tab the next single click reuses.
+   */
+  open(path: string, editing?: boolean, preview?: boolean): void;
   /** Opens the terminal in a workspace directory. */
   terminalHere(dir: string): void;
+  /** A file or folder was renamed or moved (dragged to another folder): tabs follow it. */
   renamed(from: string, to: string): void;
   deleted(path: string): void;
   error(message: string): void;
@@ -88,6 +96,10 @@ export class Explorer {
   private renaming: { path: string; isNew: boolean } | undefined;
   private rendering: Promise<void> | undefined;
   private renderAgain = false;
+  /** The entry being dragged within the tree. */
+  private dragging: string | undefined;
+  private dropTarget: string | undefined;
+  private expandTimer: ReturnType<typeof setTimeout> | undefined;
 
   constructor(element: HTMLElement, workspace: WorkspaceFiles, actions: ExplorerActions, options: ExplorerOptions = {}) {
     this.element = element;
@@ -105,6 +117,7 @@ export class Explorer {
       }
     });
     element.addEventListener("click", (event) => { if (event.target === element) this.select(undefined); });
+    this.listenForMoves();
     this.menu = document.createElement("div");
     this.menu.className = "context-menu";
     this.menu.hidden = true;
@@ -250,6 +263,7 @@ export class Explorer {
         row.append(tag);
       }
       row.append(detail);
+      row.draggable = !entry.mounted;
       row.title = entry.mounted ? `/data/${entry.path} (folder on this computer)` : `${this.location}/${entry.path}`;
       row.addEventListener("click", (event) => {
         this.element.focus({ preventScroll: true });
@@ -259,7 +273,7 @@ export class Explorer {
         }
         this.select(entry.path);
         if (entry.dir) this.toggle(entry.path);
-        else this.actions.open(entry.path);
+        else this.actions.open(entry.path, false, true);
       });
       row.addEventListener("dblclick", () => { if (!entry.dir) this.actions.open(entry.path, true); });
       row.addEventListener("contextmenu", (event) => {
@@ -280,6 +294,123 @@ export class Explorer {
         await this.renderLevel(group, entry.path, depth + 1, entries);
       }
     }
+  }
+
+  /**
+   * Moving by drag and drop: a dragged entry drops onto a folder (into it), onto a file (into its
+   * folder) or onto empty space (into the workspace root). Folders open while hovered. Drags
+   * from outside the page (files to upload) are left to the page.
+   */
+  private listenForMoves(): void {
+    const tree = this.element;
+    tree.addEventListener("dragstart", (event) => {
+      const row = (event.target as HTMLElement).closest<HTMLElement>(".row");
+      if (!row?.dataset.path || this.renaming) return;
+      this.dragging = row.dataset.path;
+      event.dataTransfer?.setData(DRAG_TYPE, row.dataset.path);
+      event.dataTransfer?.setData("text/plain", `${this.location}/${row.dataset.path}`);
+      if (event.dataTransfer) event.dataTransfer.effectAllowed = "move";
+      row.classList.add("dragging");
+    });
+    tree.addEventListener("dragover", (event) => {
+      if (!this.dragging || !event.dataTransfer?.types.includes(DRAG_TYPE)) return;
+      event.stopPropagation();
+      const target = this.targetOf(event);
+      this.showDropTarget(target !== undefined && this.canMove(this.dragging, target) ? target : undefined);
+      if (this.dropTarget === undefined) {
+        event.dataTransfer.dropEffect = "none";
+        return;
+      }
+      event.preventDefault();
+      event.dataTransfer.dropEffect = "move";
+    });
+    tree.addEventListener("dragleave", (event) => {
+      if (!this.dragging || tree.contains(event.relatedTarget as Node)) return;
+      this.showDropTarget(undefined);
+    });
+    tree.addEventListener("drop", (event) => {
+      if (!this.dragging || !event.dataTransfer?.types.includes(DRAG_TYPE)) return;
+      event.preventDefault();
+      event.stopPropagation();
+      const [from, to] = [this.dragging, this.dropTarget];
+      this.endDrag();
+      if (to !== undefined) void this.move(from, to);
+    });
+    // The dragged row may be re-rendered away (a folder opening) before its dragend.
+    document.addEventListener("dragend", () => this.endDrag());
+  }
+
+  /** The folder a drag over `event` would drop into ("" for the root), or undefined. */
+  private targetOf(event: DragEvent): string | undefined {
+    const row = (event.target as HTMLElement).closest<HTMLElement>(".row");
+    if (!row) return "";
+    const path = row.dataset.path!;
+    const entry = this.entries.get(path);
+    if (!entry) return undefined;
+    if (entry.dir) {
+      if (path !== this.dropTarget) {
+        clearTimeout(this.expandTimer);
+        if (!this.expanded.has(path)) this.expandTimer = setTimeout(() => this.toggle(path, true), 700);
+      }
+      return path;
+    }
+    return parentOf(path);
+  }
+
+  private canMove(from: string, dir: string): boolean {
+    return parentOf(from) !== dir && dir !== from && !dir.startsWith(`${from}/`);
+  }
+
+  private showDropTarget(target: string | undefined): void {
+    if (target !== this.dropTarget) clearTimeout(this.expandTimer);
+    this.dropTarget = target;
+    this.element.classList.toggle("drop-root", target === "");
+    for (const row of this.element.querySelectorAll<HTMLElement>(".row")) {
+      const path = row.dataset.path!;
+      row.classList.toggle("drop-target", !!target && (path === target || path.startsWith(`${target}/`)));
+    }
+  }
+
+  private endDrag(): void {
+    clearTimeout(this.expandTimer);
+    this.dragging = undefined;
+    this.showDropTarget(undefined);
+    for (const row of this.element.querySelectorAll(".row.dragging")) row.classList.remove("dragging");
+  }
+
+  /**
+   * Moves `from` into the folder `dir` ("" is the root). A name that is taken asks: replace it,
+   * keep both (the moved one renamed), or cancel. Moves into or out of a folder mounted from
+   * this computer are refused (a different file system): the workspace's rename says why.
+   */
+  async move(from: string, dir: string): Promise<void> {
+    if (!this.canMove(from, dir)) {
+      if (dir === from || dir.startsWith(`${from}/`)) this.actions.error("A folder cannot move into itself");
+      return;
+    }
+    const name = from.split("/").pop()!;
+    let to = dir ? `${dir}/${name}` : name;
+    try {
+      if (await this.workspace.exists(to)) {
+        const answer = await askChoice(`${this.location}/${to} already exists.`, [
+          { label: "Replace it", value: "replace", danger: true },
+          { label: "Keep both", value: "both" },
+        ]);
+        if (!answer) return;
+        if (answer === "replace") {
+          await this.workspace.remove(to);
+          this.actions.deleted(to);
+        } else to = await this.workspace.unique(dir, name);
+      }
+      await this.workspace.rename(from, to);
+      this.actions.renamed(from, to);
+      if (dir) this.expand(dir);
+      this.selected = to;
+    } catch (error) {
+      this.actions.error(error instanceof Error ? error.message : String(error));
+    }
+    await this.refresh();
+    this.element.focus({ preventScroll: true });
   }
 
   private toggle(path: string, open = !this.expanded.has(path)): void {

@@ -50,7 +50,8 @@ const SHOWN = new Set(["magnitude", "mask", "field", "chi", "phase", "relaxometr
 
 export interface RunViewHost {
   vfs: Vfs;
-  openFile(path: string): void;
+  /** Opens a file: text in the editor, or (`"view"`) rendered. */
+  openFile(path: string, mode?: "view"): void;
   download(dir: string): void;
   /** The run's state changed (for the banner). */
   changed(state: RunState): void;
@@ -108,6 +109,10 @@ export class RunView implements View {
     this.summary.hidden = true;
     this.element.append(this.summary, body);
     this.caption.textContent = `Running QSM on ${this.state.runs.join(", ")}: the viewer shows each output as it is written.`;
+  }
+
+  get niivue(): View["niivue"] {
+    return this.viewer.niivue;
   }
 
   shown(): void {
@@ -227,7 +232,7 @@ export class RunView implements View {
       actions.append(b);
     };
     if (chi) add("View χ map", () => this.show(chi));
-    if (f.methods) add("Methods text", () => this.host.openFile(f.methods!));
+    if (f.methods) add("Methods text", () => this.host.openFile(f.methods!, "view"));
     if (s.outputDir) add("Download results", () => this.host.download(s.outputDir));
     head.append(actions);
     this.summary.replaceChildren(head);

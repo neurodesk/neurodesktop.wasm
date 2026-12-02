@@ -14,6 +14,8 @@ export interface View {
   /** Called when the tab becomes visible. */
   shown?: () => void;
   dispose?: () => void;
+  /** The NiiVue instance, for a view that shows one. */
+  niivue?: Niivue;
 }
 
 const VOLUME = /\.(nii(\.gz)?|mgz|mgh|nrrd|nhdr|mha|mhd|head|mif(\.gz)?)$/i;
@@ -114,6 +116,7 @@ function niivue(bytes: Uint8Array, name: string): View {
   let loaded = false;
   return {
     element,
+    niivue: nv,
     shown: () => {
       if (loaded) {
         nv.resizeListener();

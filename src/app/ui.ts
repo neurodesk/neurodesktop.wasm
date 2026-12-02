@@ -63,3 +63,40 @@ export function ask(message: string, options: ConfirmOptions = {}): Promise<bool
     ok.focus();
   });
 }
+
+/** Asks a question with several answers in a small dialog; undefined when it is cancelled (Escape). */
+export function askChoice<T extends string>(message: string, choices: { label: string; value: T; danger?: boolean }[], cancel = "Cancel"): Promise<T | undefined> {
+  return new Promise((resolve) => {
+    const dialog = document.createElement("dialog");
+    dialog.className = "ask";
+    const text = document.createElement("p");
+    text.textContent = message;
+    const buttons = document.createElement("div");
+    buttons.className = "ask-buttons";
+    const finish = (answer: T | undefined) => {
+      dialog.close();
+      dialog.remove();
+      resolve(answer);
+    };
+    const no = document.createElement("button");
+    no.type = "button";
+    no.textContent = cancel;
+    no.addEventListener("click", () => finish(undefined));
+    buttons.append(no);
+    const made = choices.map(({ label, value, danger }, i) => {
+      const choice = document.createElement("button");
+      choice.type = "button";
+      choice.className = danger ? "danger" : i === choices.length - 1 ? "primary" : "";
+      choice.textContent = label;
+      choice.addEventListener("click", () => finish(value));
+      buttons.append(choice);
+      return choice;
+    });
+    dialog.append(text, buttons);
+    document.body.append(dialog);
+    dialog.addEventListener("cancel", (event) => { event.preventDefault(); finish(undefined); });
+    dialog.addEventListener("click", (event) => { if (event.target === dialog) finish(undefined); });
+    dialog.showModal();
+    made[made.length - 1]?.focus();
+  });
+}

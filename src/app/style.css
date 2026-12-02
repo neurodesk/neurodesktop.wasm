@@ -127,6 +127,9 @@ pre {
 #tree .row:hover { background: #20242d; }
 #tree .row.active { background: #1f2a3a; }
 #tree .row.selected { background: #263449; }
+#tree .row.dragging { opacity: 0.5; }
+#tree .row.drop-target { background: rgb(90 169 255 / 0.16); }
+#tree.drop-root { box-shadow: inset 0 0 0 1px var(--accent); background: rgb(90 169 255 / 0.06); }
 #tree:focus .row.selected { border-color: var(--accent); }
 /* Indent guides */
 #tree li li .row::before {
