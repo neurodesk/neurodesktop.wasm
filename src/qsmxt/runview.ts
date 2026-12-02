@@ -56,6 +56,8 @@ export interface RunViewHost {
   /** Opens a file: text in the editor, or (`"view"`) rendered. */
   openFile(path: string, mode?: "view"): void;
   download(dir: string): void;
+  /** Downloads one run's outputs and records (of several). */
+  downloadRun?(state: RunState, run: string): void;
   /** The run's state changed (for the banner). */
   changed(state: RunState): void;
   /** Edits the run's mask in the TUI (its configuration loaded) with the Mask preview on the run. */
@@ -542,12 +544,7 @@ export class RunView implements View {
     };
     if (chi) add("View χ map", () => { const c = chiMap(s, this.selected) ?? chi; this.show(c); });
     if (s.outputDir) add(s.runs.length > 1 ? "Download all" : "Download results", () => this.host.download(s.outputDir));
-    if (s.runs.length > 1) add("Download this run", () => {
-      // The run's subject folder (its published outputs and its workflow).
-      const published = s.outputs.find((o) => o.run === this.selected && o.published)?.path;
-      const subject = published?.match(/^(.*\/sub-[^/]+)\//)?.[1];
-      if (subject) this.host.download(subject);
-    });
+    if (s.runs.length > 1 && this.host.downloadRun) add("Download this run", () => this.host.downloadRun?.(s, this.selected ?? s.runs[0]));
     head.append(actions);
     this.summary.replaceChildren(head);
     if (!f.ok && f.error) this.summary.append(el("p", "run-error", f.error));

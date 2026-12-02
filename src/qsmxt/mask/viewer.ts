@@ -1,5 +1,5 @@
 /**
- * The mask designer's NiiVue view: the image a section thresholds, with the mask over it as a
+ * The Mask preview's NiiVue view: the image a section thresholds, with the mask over it as a
  * label layer whose voxels are replaced in place on every preview (no reload, so the view keeps
  * its slice and zoom). It can show the mask filled or as its outline, a pinned mask to compare
  * against (both, flicker, or where they differ), and lets the mask be painted and erased by hand

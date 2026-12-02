@@ -24,7 +24,10 @@ export interface Restored {
 }
 
 /** Why the store is not in use, when it is not. */
-export type Unavailable = "unsupported" | "other-tab";
+export type Unavailable = "unsupported" | "other-tab" | "skipped";
+
+/** Above this, the stored files are not read back without asking (they all go in memory). */
+const ASK_ABOVE_BYTES = 1.5e9;
 
 function opfsSupported(): boolean {
   return typeof navigator !== "undefined" && !!navigator.storage?.getDirectory
@@ -44,6 +47,13 @@ export class DataStore {
   unavailable: Unavailable | undefined;
   /** Called after each flush (the footer's usage). */
   onFlushed: (() => void) | undefined;
+  /** Called when storing fails (the quota reached, say), with why. */
+  onError: ((why: string) => void) | undefined;
+  /**
+   * Asked before reading back more than [`ASK_ABOVE_BYTES`]: "load" reads them, "clear" removes
+   * them, "skip" leaves them stored and this tab in memory only.
+   */
+  confirmLarge: ((bytes: number, files: number) => Promise<"load" | "clear" | "skip">) | undefined;
 
   constructor(private readonly vfs: Vfs) {}
 
@@ -71,6 +81,17 @@ export class DataStore {
     }
     const top = await navigator.storage.getDirectory();
     this.root = await top.getDirectoryHandle("data", { create: true });
+    // Everything stored goes into memory: a lot of it is read only when asked to.
+    const size = await this.measure(this.root);
+    if (size.bytes > ASK_ABOVE_BYTES && this.confirmLarge) {
+      const answer = await this.confirmLarge(size.bytes, size.files);
+      if (answer === "clear") await this.clear();
+      if (answer === "skip") {
+        this.root = undefined;
+        this.unavailable = "skipped";
+        return undefined;
+      }
+    }
     const started = performance.now();
     const restored = { files: 0, bytes: 0, ms: 0 };
     this.paused = true;
@@ -82,6 +103,22 @@ export class DataStore {
     this.vfs.onChange((path) => { if (path === ROOT || path.startsWith(`${ROOT}/`)) this.soon(); });
     restored.ms = Math.round(performance.now() - started);
     return restored.files ? restored : undefined;
+  }
+
+  /** How much is stored under `dir` (file sizes only: nothing is read). */
+  private async measure(dir: FileSystemDirectoryHandle): Promise<{ bytes: number; files: number }> {
+    const total = { bytes: 0, files: 0 };
+    for await (const [, handle] of (dir as unknown as AsyncIterable<[string, FileSystemHandle]>)) {
+      if (handle.kind === "directory") {
+        const inner = await this.measure(handle as FileSystemDirectoryHandle);
+        total.bytes += inner.bytes;
+        total.files += inner.files;
+      } else {
+        total.bytes += (await (handle as FileSystemFileHandle).getFile()).size;
+        total.files++;
+      }
+    }
+    return total;
   }
 
   /** Reads `dir` into the VFS at `path`, noting it as stored. */
@@ -130,7 +167,11 @@ export class DataStore {
     this.flushing = this.flushing.then(async () => {
       while (this.again) {
         this.again = false;
-        await this.sync().catch((error) => console.warn("qsmxt: storing /data failed", error));
+        await this.sync().catch((error) => {
+          console.warn("qsmxt: storing /data failed", error);
+          const quota = error instanceof DOMException && error.name === "QuotaExceededError";
+          this.onError?.(quota ? "the browser's storage for this page is full" : error instanceof Error ? error.message : String(error));
+        });
       }
       this.onFlushed?.();
     });

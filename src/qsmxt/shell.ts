@@ -396,8 +396,8 @@ export class Shell {
 
   private help(): void {
     this.print(`${BOLD}QSMxT in your browser${RESET}: the qsmxt command line and TUI, compiled to WebAssembly.
-Files live in memory at /data (the panel on the left); they are lost when the page is closed,
-so download results you want to keep.
+Files are at /data (the panel on the left), kept in this browser until you clear them there
+(Clear stored files); download results you want to keep elsewhere.
 
   ${BOLD}qsmxt tui${RESET}               the interactive pipeline builder (also just ${BOLD}tui${RESET})
   ${BOLD}qsmxt <command> …${RESET}       any qsmxt command, e.g. ${BOLD}qsmxt invert rts --help${RESET}

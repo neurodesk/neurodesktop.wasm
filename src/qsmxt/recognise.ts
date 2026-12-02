@@ -366,13 +366,18 @@ export class Recogniser {
    * failed), or, when nothing there is recognised, until the writes have settled; a failed one
    * until it is tried again.
    */
-  get pending(): Pending[] {
+  /** Lets go of the cards whose results have been looked at (called as things change, not by readers). */
+  private prunePending(): void {
     for (const [id, p] of this.pendings) {
       if (!p.finished || p.error) continue;
       const f = this.found.get(p.path);
       const assessed = f && (f.kind === "results" || f.status === "done" || f.status === "failed");
       if (assessed || (!f && p.scanned && !this.settlingFor(p.path) && !this.working && !this.queue.length)) this.pendings.delete(id);
     }
+  }
+
+  /** The activities' cards, newest first. */
+  get pending(): Pending[] {
     return [...this.pendings.values()].reverse();
   }
 
@@ -405,6 +410,7 @@ export class Recogniser {
   }
 
   private updated(): void {
+    this.prunePending();
     for (const listener of this.listeners) listener();
   }
 

@@ -5,10 +5,10 @@
  */
 import { FitAddon } from "@xterm/addon-fit";
 import { Terminal, type ILink } from "@xterm/xterm";
-import { Gunzip, zipSync, type Zippable } from "fflate";
+import { Gunzip, zip, type Zippable } from "fflate";
 import { Explorer } from "../app/explorer.ts";
 import { formatSize, type Entry } from "../app/files.ts";
-import { ask, toast, toastChoice } from "../app/ui.ts";
+import { ask, askChoice, toast, toastChoice } from "../app/ui.ts";
 import { blobUrl, editable, editor, viewFor, type View } from "../app/viewers.ts";
 import type { Dcm2niixRequest, Dcm2niixResult } from "./dcm2niix-worker.ts";
 import { BidsWizard } from "./bidswizard.ts";
@@ -21,7 +21,7 @@ import type { Spawn } from "./mask/server.ts";
 import { DataStore, storageUse } from "./persist.ts";
 import { Recogniser, type QuietResult } from "./recognise.ts";
 import { resultsFromDisk } from "./results.ts";
-import { RunView, type RunEvent, type RunViewHost } from "./runview.ts";
+import { RunView, type RunEvent, type RunState, type RunViewHost } from "./runview.ts";
 import { Shell } from "./shell.ts";
 import { fitWhole, tokens, terminalOptions, useWebgl, whenFontReady } from "./termstyle.ts";
 import { chooseIn, type TuiMask, type TuiMessage, type TuiState } from "./tuilink.ts";
@@ -184,7 +184,10 @@ function openFile(path: string, mode: boolean | "edit" | "view" = false, options
   const where = document.createElement("code");
   where.textContent = `${path} · ${formatSize(bytes.length)}`;
   const view: View & { save?: () => void } = editing
-    ? editor(name, bytes, (contents) => {
+    ? editor(name, bytes, async (contents) => {
+      // Moved or deleted outside this tab (by a command or the shell): saving would bring it back
+      // at the old place, so ask first.
+      if (!vfs.exists(file.path) && !await ask(`${file.path} was moved or deleted since it was opened. Save it there again?`, { confirm: "Save it there" })) return;
       vfs.writeFile(file.path, contents.slice());
       where.textContent = `${file.path} · ${formatSize(contents.length)}`;
       dirty.textContent = "";
@@ -306,6 +309,7 @@ function openView(key: string, name: string, view: View, note = ""): void {
 function resultsHost(): Omit<RunViewHost, "changed"> {
   return {
     vfs, openFile: (path, mode) => openFile(path, mode), download: (dir) => downloadZip(dir),
+    downloadRun: (state, run) => downloadRun(state, run),
     tuneMask: (state, run) => {
       const config = `${state.outputDir}/pipeline_config.toml`;
       designMask(state.bidsDir, { run, config: vfs.exists(config) ? config : undefined });
@@ -315,6 +319,9 @@ function resultsHost(): Omit<RunViewHost, "changed"> {
   };
 }
 
+/** The results view opened last, while it is open (for tests). */
+let lastResults: WeakRef<RunView> | undefined;
+
 /** A dataset's results as they are on disk (results.ts), in the run view: from Welcome and the file list. */
 function viewResults(deriv: string): void {
   const state = resultsFromDisk(vfs, deriv);
@@ -322,7 +329,7 @@ function viewResults(deriv: string): void {
   const view = new RunView({ ...resultsHost(), changed: () => {} }, { ...state, saved: true });
   const name = state.bidsDir.replace(/^\/data\//, "");
   openView(`results:${deriv}`, `Results · ${name}`, view, deriv);
-  (window as unknown as { qsmxtResults?: RunView }).qsmxtResults = view;
+  lastResults = new WeakRef(view);
 }
 
 /** The TUI with `message` (a section to open): the running one, or a new one started with it. */
@@ -856,7 +863,9 @@ function quiet(args: string[]): Promise<QuietResult> {
       // Where a background check's time goes (recognise.ts logs the rest): `qsmxtTimings` keeps them.
       const timing = { args: args.join(" "), queued_ms: Math.round(started - asked), setup_ms: Math.round(created - started), run_ms: Math.round(ended - created) };
       console.debug("qsmxt background check", timing);
-      ((window as unknown as { qsmxtTimings?: unknown[] }).qsmxtTimings ??= []).push(timing);
+      const timings = ((window as unknown as { qsmxtTimings?: unknown[] }).qsmxtTimings ??= []);
+      timings.push(timing);
+      if (timings.length > 50) timings.splice(0, timings.length - 50);
       resolve({ code, stdout: text(out), stderr: text(err) });
     });
   }));
@@ -1112,27 +1121,54 @@ function writing(args: string[]): ReturnType<Recogniser["activity"]> | undefined
 
 /** Every file under `dir`, as a zip download. */
 function downloadZip(dir: string): void {
-  const files: Zippable = {};
   const base = dir.split("/").pop() || "results";
-  let count = 0;
+  const paths: string[] = [];
   let skipped = 0;
-  for (const [path, node] of vfs.walk(dir)) {
+  for (const [path] of vfs.walk(dir)) {
     // The intermediate images (workflow/, hundreds of MB) stay out; their records and graphs go in.
     if (/\/workflow\/.*\.nii(\.gz)?$/i.test(path)) {
       skipped++;
       continue;
     }
-    files[`${base}/${path.slice(dir.length + 1)}`] = [node.data.subarray(0, node.size), { level: /\.(gz|png|zip|nii)$/i.test(path) || node.size > 8 << 20 ? 0 : 6 }];
-    count++;
+    paths.push(path);
   }
-  if (!count) return toast(`Nothing in ${dir} yet.`, "info");
-  const zip = zipSync(files);
-  const link = document.createElement("a");
-  link.href = URL.createObjectURL(new Blob([zip.slice().buffer as ArrayBuffer], { type: "application/zip" }));
-  link.download = `${base === "qsmxt" ? `${dir.split("/").slice(-3, -2)[0] ?? "qsmxt"}-qsmxt-results` : base}.zip`;
-  link.click();
-  setTimeout(() => URL.revokeObjectURL(link.href), 30_000);
-  toast(`Downloading ${count} files (${formatSize(zip.length)}) from ${dir}${skipped ? `, without the ${skipped} intermediate images in workflow/` : ""}`, "info");
+  const name = base === "qsmxt" ? `${dir.split("/").slice(-3, -2)[0] ?? "qsmxt"}-qsmxt-results` : base;
+  zipFiles(paths, dir, base, name, skipped ? `, without the ${skipped} intermediate images in workflow/` : "");
+}
+
+/**
+ * Zips `paths` (under `root`, in a folder `folder` in the zip) as `<name>.zip` and downloads it.
+ * Compressed off the main thread (fflate's workers), which serves QSMxT's file calls meanwhile.
+ */
+function zipFiles(paths: string[], root: string, folder: string, name: string, note = ""): void {
+  const files: Zippable = {};
+  for (const path of paths) {
+    const node = vfs.lookup(path);
+    if (node?.kind !== "file") continue;
+    files[`${folder}/${path.slice(root.length + 1)}`] = [node.data.subarray(0, node.size), { level: /\.(gz|png|zip|nii)$/i.test(path) || node.size > 8 << 20 ? 0 : 6 }];
+  }
+  const count = Object.keys(files).length;
+  if (!count) return toast(`Nothing to download in ${root} yet.`, "info");
+  toast(`Preparing ${count} files from ${root}${note}…`, "info");
+  zip(files, (error, data) => {
+    if (error) return toast(`Could not make the zip: ${error.message}`);
+    const link = document.createElement("a");
+    link.href = blobUrl(data, "application/zip");
+    link.download = `${name}.zip`;
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(link.href), 30_000);
+    toast(`Downloading ${name}.zip (${count} files, ${formatSize(data.length)})`, "info");
+  });
+}
+
+/** One run's results: its outputs and its workflow records (the run view's "Download this run"). */
+function downloadRun(state: RunState, run: string): void {
+  const outputs = state.outputs.filter((o) => o.run === run).map((o) => o.path);
+  const workflow = outputs.map((p) => p.match(/^(.*\/workflow\/[^/]+(?:\/ses-[^/]+)?)\//)?.[1]).find(Boolean);
+  const records = workflow ? [...vfs.walk(workflow)].map(([p]) => p).filter((p) => !/\.nii(\.gz)?$/i.test(p)) : [];
+  if (!outputs.length) return toast(`${run} has no outputs yet.`, "info");
+  const dataset = state.bidsDir.split("/").pop() || "qsmxt";
+  zipFiles([...new Set([...outputs, ...records])], state.outputDir, `${dataset}-${run}`, `${dataset}-${run}`);
 }
 
 /** A NIfTI file's header, gunzipped as far as needed. */
@@ -1352,6 +1388,16 @@ $("#help").addEventListener("click", () => {
 
 // /data kept in the browser between visits (persist.ts): read back on load, stored as it changes.
 const store = new DataStore(vfs);
+store.confirmLarge = async (bytes, files) => (await askChoice(
+  `This browser keeps ${files} files (${formatSize(bytes)}) from earlier visits. Loading them all takes that much memory in this tab.`,
+  [{ label: "Load them", value: "load" as const }, { label: "Clear them", value: "clear" as const, danger: true }],
+  "Not now")) ?? "skip";
+let storeErrorShown = false;
+store.onError = (why) => {
+  $("#store-note").textContent = `Files could not be stored in this browser (${why}): download what you want to keep.`;
+  if (!storeErrorShown) toast(`Storing files in this browser failed: ${why}. Download what you want to keep, or clear stored files.`);
+  storeErrorShown = true;
+};
 const storeOpened = store.open().catch((error) => {
   console.warn("qsmxt: the stored files could not be read", error);
   return undefined;
@@ -1385,6 +1431,10 @@ async function restoreData(): Promise<void> {
   if (store.unavailable === "other-tab") {
     note.textContent = "QSMxT is open in another tab, which keeps the stored files: files here are kept in this tab's memory only.";
     toast("QSMxT is open in another tab: this one works in memory only, and keeps nothing after it closes.", "info");
+    return;
+  }
+  if (store.unavailable === "skipped") {
+    note.textContent = "The files stored in this browser were not loaded: this tab keeps its files in memory only. Reload to load them.";
     return;
   }
   if (store.unavailable) {
@@ -1456,7 +1506,7 @@ async function start(): Promise<void> {
 }
 
 // For automated tests: the file system and the shell.
-Object.assign(window as unknown as Record<string, unknown>, { qsmxt: { store, vfs, shell, terminal, openFile, dock, openPanel, designMask, maskPreview: () => maskPreview, VfsError, recogniser, guide, command, quiet, run: () => runView, jobs, tui, tuiState: () => tuiState, sendTui, showWelcome, explorer, buildBids: openBidsBuilder, bidsWizard: () => bidsWizard } });
+Object.assign(window as unknown as Record<string, unknown>, { qsmxt: { results: () => lastResults?.deref(), store, vfs, shell, terminal, openFile, dock, openPanel, designMask, maskPreview: () => maskPreview, VfsError, recogniser, guide, command, quiet, run: () => runView, jobs, tui, tuiState: () => tuiState, sendTui, showWelcome, explorer, buildBids: openBidsBuilder, bidsWizard: () => bidsWizard } });
 
 // Set up: the app shows (qsmxt.html hides it until now, so no unstyled frame is painted).
 document.body.classList.add("ready");

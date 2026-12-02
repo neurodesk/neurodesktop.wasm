@@ -10,7 +10,6 @@
 .mask-run { max-width: 220px; }
 
 .mask-tools { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; padding: 5px 8px; border-bottom: 1px solid var(--line); }
-.mask-opacity { width: 90px; accent-color: #ff4d4d; }
 .mask-compare { max-width: 200px; }
 .mask-edit { display: inline-flex; flex-wrap: wrap; gap: 4px; margin-left: auto; }
 .mask-stage { position: relative; min-height: 200px; min-width: 0; overflow: hidden; }

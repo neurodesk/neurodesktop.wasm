@@ -1,5 +1,5 @@
 /**
- * The mask designer's two small charts, drawn from what QSMxT reports: the histogram of the
+ * The Mask preview's two small charts, drawn from what QSMxT reports: the histogram of the
  * image a section thresholds, with the threshold as a line that can be dragged, and how much of
  * each slice the mask covers, which moves the viewer to a slice when clicked.
  */

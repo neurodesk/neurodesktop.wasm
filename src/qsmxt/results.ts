@@ -59,7 +59,8 @@ export function resultsFromDisk(vfs: Vfs, deriv: string): RunState | undefined {
     const ps = json<PipelineState>(vfs, file);
     if (!ps?.completed_steps || !ps.run_key) continue;
     const dir = file.slice(0, file.lastIndexOf("/"));
-    const recordPath = [...vfs.walk(dir)].map(([p]) => p).find((p) => p.endsWith("_runrecord.json") && p.slice(0, p.lastIndexOf("/")) === dir);
+    const recordName = vfs.list(dir).map(([name]) => name).find((name) => name.endsWith("_runrecord.json"));
+    const recordPath = recordName ? `${dir}/${recordName}` : undefined;
     const record = recordPath ? json<RunRecord>(vfs, recordPath) : undefined;
     const run = ps.run_key;
     state.runs.push(run);
