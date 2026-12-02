@@ -1,7 +1,7 @@
 import "@xterm/xterm/css/xterm.css";
 import initSqlJs from "sql.js";
 import sqliteWasm from "sql.js/dist/sql-wasm.wasm?url";
-import { MemoryFs } from "unkernel/web";
+import { MemoryFs, type WorkerKernel } from "unkernel/web";
 import { FolderFs } from "../container/folder.ts";
 import { ContainerRuntime, type Build } from "../container/runtime.ts";
 import { Explorer } from "./explorer.ts";
@@ -13,6 +13,7 @@ import { PythonKernel } from "../container/kernel.ts";
 import { ModuleSystem } from "../container/modules.ts";
 import { countingFetch, type TrafficStats } from "../container/traffic.ts";
 import { notebookView } from "./notebook.ts";
+import { displayView, type DisplayView } from "./display.ts";
 import { ShellTerminal } from "./terminal.ts";
 import { ask, toast } from "./ui.ts";
 import { editable, editor, viewFor, type View } from "./viewers.ts";
@@ -256,6 +257,82 @@ function openWeb(port: number, path = "/"): void {
   activate(key);
 }
 
+// Graphical apps: the X screen in a Display tab.
+
+const DISPLAY_TAB = "display";
+/** Where to read the X server (the desktop's guest image): this deployment's copy, else the published one. */
+const X_IMAGES = [
+  new URL(`${import.meta.env.BASE_URL}images/neurodesktop.erofs`, document.baseURI).href,
+  "https://neurodesk.github.io/neurodesktop.wasm/images/neurodesktop.erofs",
+];
+const displayWanted = new URLSearchParams(location.search).get("gui") !== "0";
+let display: DisplayView | undefined;
+let knownWindows = new Set<string>();
+
+function openDisplay(): DisplayView | undefined {
+  const x = runtime?.display;
+  if (!runtime || !x) return undefined;
+  if (!display || !tabs.has(DISPLAY_TAB)) {
+    const view = displayView(runtime.kernel as WorkerKernel, x, (windows) => {
+      const fresh = windows.filter((window) => !knownWindows.has(window.id));
+      knownWindows = new Set(windows.map((window) => window.id));
+      if (fresh.length && activeTab !== DISPLAY_TAB) {
+        toast(`${fresh[0].title || "A window"} opened on the display.`, "info", { label: "Show", run: () => openDisplay() });
+      }
+    });
+    display = view;
+    const tab = document.createElement("div");
+    tab.className = "tab";
+    tab.role = "tab";
+    const label = button("▣ Display", "The X display of graphical apps (DISPLAY=:0 in every container)", () => activate(DISPLAY_TAB));
+    label.className = "tab-label";
+    const close = button("×", "Close (apps keep running)", () => closeTab(DISPLAY_TAB));
+    close.className = "tab-close";
+    tab.append(label, close);
+    tabBar.append(tab);
+    tabPanels.append(view.element);
+    tabs.set(DISPLAY_TAB, { path: DISPLAY_TAB, tab, panel: view.element, view });
+  }
+  activate(DISPLAY_TAB);
+  return display;
+}
+
+async function startDisplay(): Promise<void> {
+  const view = openDisplay();
+  if (!view || !runtime?.display) return;
+  if (runtime.display.running) return;
+  view.status("Starting the X server…");
+  try {
+    await runtime.display.start();
+    view.status("");
+  } catch (error) {
+    view.status(`The X server failed: ${errorText(error)}`);
+    appendLog(`${errorText(error)}\n`);
+  }
+}
+
+async function launchApp(build: string, label: string, command: string): Promise<void> {
+  if (!runtime) return;
+  const view = openDisplay();
+  view?.status(runtime.display?.running ? `Starting ${label}…` : "Starting the X server…");
+  try {
+    const started = runtime.launch(build, command);
+    void runtime.display?.start().then(() => view?.status(`Starting ${label}… The first start downloads it from CVMFS (see the counter at the top): large apps such as FSLeyes take 10 minutes or more.`), () => {});
+    const { exited } = await started;
+    void exited.then((result) => {
+      view?.status("");
+      if (result.exitCode !== 0) {
+        const detail = (result.stderr || result.stdout).trim().split("\n").slice(-6).join("\n");
+        toast(`${label} exited with code ${result.exitCode}.${detail ? ` ${detail}` : ""}`);
+        appendLog(`$ ${command}\n${result.stdout}${result.stderr}[exit ${result.exitCode}]\n`);
+      }
+    }, (error) => toast(`${label}: ${errorText(error)}`));
+  } catch (error) {
+    view?.status(`Could not start ${label}: ${errorText(error)}`);
+    toast(`Could not start ${label}: ${errorText(error)}`);
+  }
+}
+
 /** Shows a build's README, rendered as Markdown, in a tab. */
 async function openReadme(build: string): Promise<void> {
   const bytes = await runtime?.readme(build);
@@ -487,10 +564,19 @@ $("#load-module").addEventListener("click", () => {
   if (shellMode !== "modules" || !shellTerminal.running) setShellMode("modules");
   typeInTerminal(`module load ${build.tool}/${build.version}\r`);
 });
+$("#show-display").addEventListener("click", () => void startDisplay());
+
+/** The display's size at boot: the tab area, as the Display tab will show it. */
+function displaySize(): { width: number; height: number } {
+  const area = tabPanels.getBoundingClientRect();
+  const scale = Math.min(1, 1440 / Math.max(1, area.width), 900 / Math.max(1, area.height));
+  return { width: Math.max(640, Math.round(area.width * scale)), height: Math.max(480, Math.round(area.height * scale)) };
+}
 
 // Container picker and tool panel.
 
-interface AppInfo { description?: string; categories?: string[]; citation?: string }
+interface AppEntry { version: string; exec: string; apptainer_args?: string[] }
+interface AppInfo { description?: string; categories?: string[]; citation?: string; apps?: Record<string, AppEntry> }
 let catalogue = new Map<string, Build[]>();
 let apps: Record<string, AppInfo> = {};
 let selectedTool: string | undefined;
@@ -547,8 +633,37 @@ async function selectTool(tool: string, build?: string): Promise<void> {
   await selectBuild(buildSelect.value);
 }
 
+/** The graphical apps apps.json lists for `build`, as [label, exec]. */
+function guiApps(tool: string, build: string): [string, string][] {
+  const found: [string, string][] = [];
+  for (const [name, entry] of Object.entries(apps[`${tool}_arm64`]?.apps ?? {})) {
+    if (!entry.exec) continue;
+    // "fsleyesGUI-fsl_arm64 6.0.7.24" with the build date in `version`.
+    const match = /^(.*)-[^ ]*_arm64 (\S+)$/.exec(name);
+    if (!match) continue;
+    const [, label, version] = match;
+    if (build !== `${tool}_arm64_${version}_${entry.version}` && build !== `${tool}_${version}_arm64_${entry.version}`) continue;
+    found.push([label.replace(/\s*GUI$/, "") || entry.exec, entry.exec]);
+  }
+  return found;
+}
+
+function renderGuiApps(build: string): void {
+  const list = selectedTool ? guiApps(selectedTool, build) : [];
+  $("#tool-apps").hidden = !list.length || !runtime?.display;
+  $("#apps").replaceChildren(...list.map(([label, exec]) => {
+    const chip = button(`▶ ${label}`, `Run ${exec} in /data on the Display tab`, () => {
+      const args = $<HTMLInputElement>("#app-args").value.trim();
+      void launchApp(build, label, args ? `${exec} ${args}` : exec);
+    });
+    chip.className = "launch";
+    return chip;
+  }));
+}
+
 async function selectBuild(build: string): Promise<void> {
   selectedBuild = build;
+  renderGuiApps(build);
   const commands = $("#commands");
   commands.replaceChildren();
   if (shellMode === "container" && shellBuild !== build) void startShell(build);
@@ -639,8 +754,14 @@ async function start(): Promise<void> {
       sqlite,
       fetch: countingFetch(showTraffic),
       workspace: workspace.memory,
-      boot: (mounts) => bootContainerKernel({ mounts, log: (message) => appendLog(`${message}\n`) }),
+      boot: (mounts) => bootContainerKernel({
+        mounts,
+        log: (message) => appendLog(`${message}\n`),
+        display: displayWanted ? displaySize() : undefined,
+      }),
+      display: displayWanted ? { images: X_IMAGES, log: appendLog, appGpu: new URLSearchParams(location.search).get("appgpu") === "1" } : undefined,
     });
+    $<HTMLButtonElement>("#show-display").hidden = !runtime.display;
     [catalogue] = await Promise.all([runtime.tools(), loadApps()]);
     $("#tool-count").textContent = `· ${catalogue.size} tools`;
     search.disabled = false;

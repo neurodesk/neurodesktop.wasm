@@ -2,6 +2,7 @@ import type { SqlJsStatic } from "sql.js";
 import type { Fs, HostCommand, KernelHandle, MemoryFs, Pty, Subprocess } from "unkernel";
 import { Cvmfs } from "../cvmfs/filesystem.ts";
 import { masterKey, mirrors, mountPath, repository } from "../repository.ts";
+import { X_BINDS, X_ENV, X_SHARE_SETUP, XServer, type XServerOptions } from "./xserver.ts";
 
 /** Guest directory holding the workspace; every container sees it at /data. */
 const WORK = "/work";
@@ -22,6 +23,8 @@ export interface RuntimeOptions {
   /** The shared workspace, mounted at /data in every container. */
   workspace: MemoryFs;
   fetch?: typeof fetch;
+  /** The kernel has a display: graphical apps get an X server on it (see XServer). */
+  display?: XServerOptions;
 }
 
 export interface Build {
@@ -73,13 +76,27 @@ function snapshot(workspace: MemoryFs, dir = "/", into = new Map<string, string>
 export class ContainerRuntime {
   readonly cvmfs: Cvmfs;
   readonly workspace: MemoryFs;
+  /** The X server for graphical apps, when the kernel has a display. It starts on first use. */
+  readonly display: XServer | undefined;
   private readonly vm: KernelHandle;
   private readonly prepared = new Map<string, Promise<string>>();
 
-  private constructor(vm: KernelHandle, cvmfs: Cvmfs, workspace: MemoryFs) {
+  private constructor(vm: KernelHandle, cvmfs: Cvmfs, workspace: MemoryFs, display: XServer | undefined) {
     this.vm = vm;
     this.cvmfs = cvmfs;
     this.workspace = workspace;
+    this.display = display;
+  }
+
+  /** The kernel, for the page's display and input. */
+  get kernel(): KernelHandle {
+    return this.vm;
+  }
+
+  /** The environment of every container program. */
+  private env(): Record<string, string> {
+    if (!this.display) return { HOME: "/data" };
+    return { HOME: "/data", ...X_ENV, ...(this.display.appGpu ? {} : { LIBGL_ALWAYS_SOFTWARE: "1" }) };
   }
 
   static async start(options: RuntimeOptions): Promise<ContainerRuntime> {
@@ -92,12 +109,17 @@ export class ContainerRuntime {
       // Folders mounted under the workspace later reach every container's /data.
       const shared = await vm.exec("mount", ["--make-rshared", WORK]);
       if (shared.exitCode !== 0) throw new Error(`Could not share the workspace: ${shared.stderr}`);
+      if (options.display) {
+        const x = await vm.exec("/bin/sh", ["-ec", X_SHARE_SETUP]);
+        if (x.exitCode !== 0) throw new Error(`Could not prepare the display: ${x.stderr}`);
+      }
     } catch (error) {
       cvmfs.close();
       await vm.stop();
       throw error;
     }
-    return new ContainerRuntime(vm, cvmfs, options.workspace);
+    const display = options.display ? new XServer(vm, options.display) : undefined;
+    return new ContainerRuntime(vm, cvmfs, options.workspace, display);
   }
 
   /** Every arm64 build on the mounted revision, by tool, newest first. */
@@ -169,6 +191,7 @@ export class ContainerRuntime {
             [ -e "$root/usr/bin/kwbox" ] || : > "$root/usr/bin/kwbox"
             mount --bind /usr/bin/kwbox "$root/usr/bin/kwbox"
           fi
+          ${this.display ? X_BINDS : ""}
         `, "sh", image, path]);
         if (result.exitCode !== 0) throw new Error(result.stderr.trim() || `Could not prepare ${build} (exit ${result.exitCode})`);
         return `${path}/root`;
@@ -194,7 +217,7 @@ export class ContainerRuntime {
    * a terminal. `script` is run by /bin/sh with `args`.
    */
   systemShell(cols: number, rows: number, script: string, args: string[] = [], env: Record<string, string> = {}): Promise<Pty> {
-    return this.vm.spawn("/bin/sh", ["-c", script, "sh", ...args], { cols, rows, env });
+    return this.vm.spawn("/bin/sh", ["-c", script, "sh", ...args], { cols, rows, env: { ...this.env(), ...env } });
   }
 
   /** Adds a guest program, `name`, that runs `handler` on the page (an unkernel host command). */
@@ -208,7 +231,7 @@ export class ContainerRuntime {
     const before = snapshot(this.workspace);
     const started = performance.now();
     const result = await this.vm.exec("chroot", [root, "/.singularity.d/actions/exec", "/bin/sh", "-c",
-      'cd /data && exec "$@"', "sh", ...argv], { signal, env: { HOME: "/data" } });
+      'cd /data && exec "$@"', "sh", ...argv], { signal, env: this.env() });
     const changed = [...snapshot(this.workspace)].filter(([path, stamp]) => before.get(path) !== stamp).map(([path]) => path);
     return { exitCode: result.exitCode, stdout: result.stdout, stderr: result.stderr, changed,
       milliseconds: performance.now() - started };
@@ -234,7 +257,7 @@ export class ContainerRuntime {
   /** A program in the container on pipes, for long-lived helpers such as a notebook kernel. */
   async process(build: string, argv: string[]): Promise<Subprocess> {
     const root = await this.root(build);
-    return this.vm.spawn("chroot", [root, "/.singularity.d/actions/exec", ...argv], { pty: false, env: { HOME: "/data" } });
+    return this.vm.spawn("chroot", [root, "/.singularity.d/actions/exec", ...argv], { pty: false, env: this.env() });
   }
 
   /**
@@ -247,7 +270,25 @@ export class ContainerRuntime {
     return this.vm.spawn("chroot", [root, "/.singularity.d/actions/exec", "/bin/sh", "-c",
       // The image's environment scripts set their own PS1, so set ours after them.
       'cd /data; eval "$2"; export PS1="$1"; if command -v bash >/dev/null; then exec bash --norc -i; else exec sh -i; fi',
-      "sh", `\\[\\e[36m\\]${tool}\\[\\e[0m\\]:\\w\\$ `, setup], { cols, rows, env: { HOME: "/data" } });
+      "sh", `\\[\\e[36m\\]${tool}\\[\\e[0m\\]:\\w\\$ `, setup], { cols, rows, env: this.env() });
+  }
+
+  /**
+   * Starts a graphical app in the container, in /data, on the X server
+   * (started first if needed). `command` is a shell command line, such as
+   * an apps.json `exec` entry with arguments. Resolves once it is running;
+   * `exited` settles when it ends.
+   */
+  async launch(build: string, command: string): Promise<{ exited: Promise<RunResult> }> {
+    if (!this.display) throw new Error("This runtime has no display.");
+    const [root] = await Promise.all([this.root(build), this.display.start()]);
+    const started = performance.now();
+    const exited = this.vm.exec("chroot", [root, "/.singularity.d/actions/exec", "/bin/sh", "-c",
+      `cd /data && ${command}`], { env: this.env() }).then((result) => ({
+      exitCode: result.exitCode, stdout: result.stdout, stderr: result.stderr, changed: [],
+      milliseconds: performance.now() - started,
+    }));
+    return { exited };
   }
 
   async stop(): Promise<void> {
