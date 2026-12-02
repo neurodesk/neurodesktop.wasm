@@ -76,7 +76,7 @@
     "node-forge": "1.4.4",
     "patch-package": "8.0.1",
     "sql.js": "1.17.0",
-    "unkernel": "0.3.0-261130-3ef745b",
+    "unkernel": "https://github.com/Vbitz/unkernel/releases/download/neurodesk-sdk-654d4ee/unkernel-0.3.0-neurodesk-range.654d4ee.tgz",
     "vscode": "npm:@codingame/monaco-vscode-extension-api@39.0.4"
   },
   "devDependencies": {

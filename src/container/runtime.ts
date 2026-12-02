@@ -2,6 +2,7 @@ import type { SqlJsStatic } from "sql.js";
 import type { Fs, HostCommand, KernelHandle, MemoryFs, Pty, Subprocess } from "unkernel";
 import { Cvmfs } from "../cvmfs/filesystem.ts";
 import { masterKey, mirrors, mountPath, repository } from "../repository.ts";
+import { installNiimathGzip, mountNiimathGzip, niimathBuild } from "./niimath-gzip.ts";
 
 /** Guest directory holding the workspace; every container sees it at /data. */
 const WORK = "/work";
@@ -144,6 +145,7 @@ export class ContainerRuntime {
         if (!/^[A-Za-z0-9][A-Za-z0-9_.+-]*$/.test(build)) throw new Error(`Invalid container build: ${build}`);
         const image = `${mountPath}/containers/${build}/${build}.simg`;
         const path = `/run/containers/${build}`;
+        const hostGzip = build === niimathBuild && await installNiimathGzip(this.vm, "chroot");
         // A memory layer over the read-only image, like `apptainer --writable-tmpfs`,
         // gives every image its mount points and lets programs write where they expect.
         const result = await this.vm.exec("/bin/sh", ["-ec", `
@@ -162,6 +164,7 @@ export class ContainerRuntime {
           mount --rbind /dev "$root/dev"
           mount -t tmpfs tmpfs "$root/tmp"
           mount --rbind ${WORK} "$root/data"
+          ${hostGzip ? mountNiimathGzip : ""}
           # Host commands (createKernel commands) are links to kwbox in /run/kw/bin.
           if [ -d /run/kw/bin ] && [ -e /usr/bin/kwbox ]; then
             mkdir -p "$root/run/kw" "$root/usr/bin"

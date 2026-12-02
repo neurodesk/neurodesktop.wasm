@@ -33,6 +33,10 @@ The build records the compressed disk blocks used by an Openbox boot and puts th
 
 Both pages can mount a local folder at `/data/<name>` (Chrome or Edge). A web server started inside a container, such as `qsmbly start`, opens in a tab. The site's single service worker, `isolation.js`, imports `guest-proxy.js`, which forwards those requests to the page that runs the guest. The same worker sets the cross-origin isolation headers. Files in `/data` last only as long as the tab, unless they are in a mounted folder. User programs run on Unkernel's emulated arm64 CPU, so heavy numerical work is slower than native, and the first use of a tool downloads its files from CVMFS.
 
+The desktop and container pages use the Unkernel SDK from the Vbitz fork, pinned by release URL and checksum in the npm lockfile. This build includes the ARM64 floating-point JIT changes from Ashley Stewart’s prototype and the subsequent niimath optimisations. [SDK release](https://github.com/Vbitz/unkernel/releases/tag/neurodesk-sdk-654d4ee) · [SDK source at the packaged revision](https://github.com/Vbitz/unkernel/tree/654d4ee27a8e40b8d9021ef6047c7c1ebbc48c8b) · [Upstream pull request](https://github.com/pithings/unkernel/pull/151)
+
+The arm64 niimath 1.0.20261016 build can stream its default `.nii.gz` output through the browser’s gzip compressor in both the desktop and the container pages. niimath still processes the image in the guest. Set `NIIMATH_GZ_LEVEL=6` inside the container to reproduce its built-in gzip output, or set another level from 1 to 9.
+
 ### Modules shell
 
 The terminal on `containers.html` has two modes. **Container**, the default, is a shell inside the selected build. **Modules** is busybox `ash` in the base system, outside every container, starting in `/data`, with Lmod's `module` and `ml`:

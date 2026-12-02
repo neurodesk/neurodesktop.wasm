@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import initSqlJs from "sql.js";
 import { createKernel } from "unkernel/node";
 import { Cvmfs } from "../src/cvmfs/filesystem.ts";
+import { installNiimathGzip, niimathBuild } from "../src/container/niimath-gzip.ts";
 import { launchDesktopEntry, waitForDesktop } from "../src/desktop-session.ts";
 import { masterKey, mirrors, mountPath, repository } from "../src/repository.ts";
 
@@ -64,6 +65,14 @@ try {
   const shellReady = await command(["until test -f /run/user/1000/early-shell-ready; do sleep .2; done"]);
   assert.equal(shellReady.exitCode, 0, shellReady.stderr);
   const filesystem = await Cvmfs.open({ repository, mirrors, masterKey, sqlite: await initSqlJs() });
+  assert(await installNiimathGzip(vm, "apptainer"));
+  const compressor = vm.commands.get("neurodesk-gzip")!;
+  let compressed = 0;
+  await vm.addCommand("neurodesk-gzip", async ctx => {
+    const result = await compressor(ctx);
+    compressed++;
+    return result;
+  });
   await vm.mount(mountPath, filesystem, { readOnly: true });
   const catalog = await vm.exec("/usr/local/libexec/neurodesk-menu", [], { user: "user", signal });
   assert.equal(catalog.exitCode, 0, catalog.stderr);
@@ -105,7 +114,20 @@ try {
   assert.equal(output.readInt16LE(70), 2);
   const outputOffset = output.readFloatLE(108);
   assert.deepEqual(output.subarray(outputOffset, outputOffset + voxelCount), input.subarray(352));
-  console.log(`Openbox, Terminal and Files started before CVMFS. Lmod and NiftyReg arm64 identity resampling passed through Apptainer ${runtime.stdout.trim()} and CVMFS revision ${filesystem.snapshot.revision}.`);
+  // Exercise the same published wrapper that a desktop module puts on PATH.
+  const gzip = await command([`
+    set -eo pipefail
+    cd /neurodesktop-storage
+    source /usr/local/lib/neurodesktop-profile
+    module load niimath/${niimathBuild.split("_")[2]}
+    niimath input.nii -add 1 accelerated.nii.gz
+    APPTAINERENV_NIIMATH_GZ_LEVEL=6 niimath input.nii -add 1 reference.nii.gz
+    gzip -dc accelerated.nii.gz > accelerated.nii
+    gzip -dc reference.nii.gz | cmp - accelerated.nii
+  `]);
+  assert.equal(gzip.exitCode, 0, gzip.stderr);
+  assert.equal(compressed, 1, "Only the default niimath write should use the host compressor");
+  console.log(`Openbox, Terminal and Files started before CVMFS. Lmod, NiftyReg identity resampling and niimath gzip passed through Apptainer ${runtime.stdout.trim()} and CVMFS revision ${filesystem.snapshot.revision}.`);
 } catch (error) {
   console.error(bootLog);
   throw error;

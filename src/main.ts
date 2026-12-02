@@ -15,6 +15,7 @@ import sqliteWasm from "sql.js/dist/sql-wasm.wasm?url";
 import kernelWasm from "virtual:desktop-kernel";
 import { createKernel, type KernelHandle, type WorkerKernel } from "unkernel/web";
 import { Cvmfs } from "./cvmfs/filesystem.ts";
+import { installNiimathGzip } from "./container/niimath-gzip.ts";
 import { masterKey, mirrors, mountPath, repository } from "./repository.ts";
 
 import { addViewSwitcher } from "./views.ts";
@@ -191,7 +192,10 @@ async function boot(): Promise<void> {
     enableDesktopReadyLauncher(vm, canvas, session.signal, appendLog);
     if (document.activeElement === document.body) canvas.focus({ preventScroll: true });
     // Application discovery can finish after the desktop becomes interactive.
-    const filesystem = await mountRepository(vm, session.signal, image.menu);
+    const [filesystem] = await Promise.all([
+      mountRepository(vm, session.signal, image.menu),
+      installNiimathGzip(vm, "apptainer"),
+    ]);
     if (session.signal.aborted) return;
     if (filesystem) {
       try {

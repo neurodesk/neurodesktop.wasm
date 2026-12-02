@@ -23,9 +23,8 @@ kernel runs each cell with the container's own Python (`src/container/kernel.ts`
   Workspace button and resumes after the reload that makes the page
   cross-origin isolated (`public/neurodesk-sw.js`), which allows several vCPUs.
 
-unkernel.wasm and sql-wasm.wasm load from jsDelivr at the versions in
-`package-lock.json`. The patch-package patch to unkernel only changes its
-JavaScript, which is bundled.
+The bundle includes the pinned Neurodesk kernel and its renderer assets.
+SQL.js loads its WebAssembly file from jsDelivr at the locked npm version.
 
 Build with `npm ci && npm run build` (here and in the repository root), then
 copy `dist/` to the NeurodeskEDU repository's `books/_static/neurodesk/`.
