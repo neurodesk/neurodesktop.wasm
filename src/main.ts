@@ -145,7 +145,7 @@ async function boot(): Promise<void> {
       cpus,
       cmdline: "console=hvc0 rdinit=/init" + (touch ? " neurodesktop.touch=1" : ""),
       kernel: kernelWasm,
-      distro: { kind: "http", url: image.url, readOnly: true, chunkSize: image.url.includes("&desktop=") ? 16384 : 262144 },
+      distro: { kind: "http", url: image.url, readOnly: true, chunkSize: new URL(image.url).searchParams.has("desktop") ? 16384 : 262144 },
       onProgress: event => { bootActivity(); progress.kernel(event); },
       worker: true,
       memoryMiB: 4096,

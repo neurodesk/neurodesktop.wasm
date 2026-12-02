@@ -25,8 +25,8 @@ export async function desktopImage(label: HTMLElement, bar: HTMLProgressElement,
     const response = await fetch(new URL("desktop-boot.json", images), { cache: "no-cache", signal });
     if (!response.ok) return { url, close, menu };
     const layout: Layout = await response.json();
-    if (layout.version !== 1 || !/^[0-9a-f]{64}$/.test(layout.imageId)) return { url, close, menu };
-    url = raw + "?image=" + layout.imageId;
+    if ((layout.version !== 1 && layout.version !== 2) || !/^[0-9a-f]{64}$/.test(layout.imageId)) return { url, close, menu };
+    url = layout.version === 2 ? new URL(`neurodesktop-${layout.imageId}.erofs`, images).href : raw + "?image=" + layout.imageId;
     menu = layout.menu;
     if (!("serviceWorker" in navigator) || !layout.bytes) return { url, close, menu };
     await navigator.serviceWorker.register(new URL("isolation.js", document.baseURI), { scope: "./" });
@@ -44,7 +44,11 @@ export async function desktopImage(label: HTMLElement, bar: HTMLProgressElement,
     const ready = await new Promise<boolean>(resolve => {
       const timer = setTimeout(() => resolve(false), 2000);
       port!.onmessage = ({ data }) => {
-        if (data.ready) { clearTimeout(timer); resolve(true); }
+        if (data.ready) {
+          clearTimeout(timer);
+          // Earlier workers only route version 1 URLs.
+          resolve(layout.version === 1 || data.version === layout.version);
+        }
         if (data.fallback) fallback();
         if (data.ready || typeof data.loaded === "number") {
           activity();
@@ -59,8 +63,11 @@ export async function desktopImage(label: HTMLElement, bar: HTMLProgressElement,
       };
       worker.postMessage({ ...layout, type: "desktop-stream", session }, [channel.port2]);
     });
-    if (ready) url += "&desktop=" + session;
-    else { close(); fallback(); }
+    if (ready) {
+      const stream = new URL(url);
+      stream.searchParams.set("desktop", session);
+      url = stream.href;
+    } else { close(); fallback(); }
   } catch { close(); fallback(); }
   window.addEventListener("pagehide", close, { once: true });
   signal.addEventListener("abort", close, { once: true });

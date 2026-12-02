@@ -33,8 +33,14 @@ jobs:
       - name: Build the static site
         run: |
           npm run build
-          test -s dist/images/neurodesktop.erofs
-          test -s dist/images/desktop-boot.json
+          node --input-type=module <<'JS'
+          import { readFileSync, statSync } from "node:fs";
+          const { version, imageId, size } = JSON.parse(readFileSync("dist/images/desktop-boot.json", "utf8"));
+          if (version !== 2 || !/^[0-9a-f]{64}$/.test(imageId) || size <= 0 ||
+              statSync(`dist/images/neurodesktop-${imageId}.erofs`).size !== size) {
+            throw new Error("Missing or invalid published desktop image");
+          }
+          JS
       - uses: actions/configure-pages@v5
       - uses: actions/upload-pages-artifact@v4
         with:
