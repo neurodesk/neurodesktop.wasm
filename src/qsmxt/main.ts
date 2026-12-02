@@ -1,6 +1,7 @@
 /**
  * QSMxT in the browser (qsmxt.html): the qsmxt CLI and TUI, compiled to WebAssembly (WASI with
- * threads), in an xterm.js terminal, with the files at /data in an explorer and NiiVue tabs.
+ * threads), in an xterm.js terminal, with the files at /data in an explorer and NiiVue tabs, all
+ * in a docking layout (dock.ts).
  */
 import { FitAddon } from "@xterm/addon-fit";
 import { Terminal, type ILink } from "@xterm/xterm";
@@ -9,10 +10,11 @@ import { Gunzip, zipSync, type Zippable } from "fflate";
 import { Explorer } from "../app/explorer.ts";
 import { formatSize, type Entry } from "../app/files.ts";
 import { ask, toast } from "../app/ui.ts";
-import { editable, editor, NIIVUE, viewFor, type View } from "../app/viewers.ts";
+import { editable, editor, viewFor, type View } from "../app/viewers.ts";
 import "../app/style.css";
 import "./style.css";
 import type { Dcm2niixRequest, Dcm2niixResult } from "./dcm2niix-worker.ts";
+import { Dock, type PanelHandle, type PanelSpec } from "./dock.ts";
 import { Guide } from "./guide.ts";
 import { WasiProcess, type HostCalls } from "./process.ts";
 import { Recogniser, type QuietResult } from "./recognise.ts";
@@ -107,13 +109,11 @@ const workspace = {
   },
 };
 
-// Tabs.
+// The dock: every content area (files, a run, metadata, the terminal) is a panel with a tab.
 
-interface Tab { path: string; tab: HTMLElement; panel: HTMLElement; view: View }
-const tabs = new Map<string, Tab>();
-let activeTab: string | undefined;
-const tabBar = $("#tab-bar");
-const tabPanels = $("#tab-panels");
+const dock = new Dock($("#dock"));
+/** Unsaved editors, by panel id. */
+const unsaved = new Set<string>();
 
 function button(label: string, title: string, onClick: (event: MouseEvent) => void): HTMLButtonElement {
   const element = document.createElement("button");
@@ -128,32 +128,18 @@ function dataPath(abs: string): string | undefined {
   return abs === "/data" ? "" : abs.startsWith("/data/") ? abs.slice(6) : undefined;
 }
 
-function activate(path: string): void {
-  activeTab = path || undefined;
-  for (const [key, entry] of tabs) {
-    const active = key === path;
-    entry.tab.setAttribute("aria-selected", String(active));
-    entry.panel.hidden = !active;
-    if (active) entry.view.shown?.();
-  }
-  document.body.classList.toggle("has-tabs", tabs.size > 0);
-  explorer.highlight(activeTab ? dataPath(activeTab) : undefined);
-  fit.fit();
-}
+dock.onActive((id) => {
+  if (id !== undefined) explorer.highlight(dataPath(id));
+});
 
-function closeTab(path: string): void {
-  const entry = tabs.get(path);
-  if (!entry) return;
-  entry.view.dispose?.();
-  entry.tab.remove();
-  entry.panel.remove();
-  tabs.delete(path);
-  if (activeTab === path) activate([...tabs.keys()].pop() ?? "");
-  else activate(activeTab ?? "");
-}
+/** Formats shown rendered on Preview: the editor is the default view of every text file. */
+const PREVIEW = /\.(md|markdown|csv|tsv)$/i;
 
-/** Opens the file at absolute `path` in a tab. Text opens in the editor when `edit` is set. */
-function openFile(path: string, edit = false): void {
+/**
+ * Opens the file at absolute `path` in a panel. Text opens in the editor (`"view"`: rendered or
+ * read-only instead); other files in their viewer.
+ */
+function openFile(path: string, mode: boolean | "edit" | "view" = false): void {
   const name = path.split("/").pop()!;
   let bytes: Uint8Array;
   try {
@@ -162,79 +148,72 @@ function openFile(path: string, edit = false): void {
     toast(`Could not open ${path}: ${errorText(error)}`);
     return;
   }
-  const editing = edit && editable(name, bytes);
-  let label: HTMLButtonElement | undefined;
+  const canEdit = editable(name, bytes);
+  // Rendered by default: HTML reports. Everything else that is text opens in the editor.
+  const editing = canEdit && (mode === true || mode === "edit" || (mode === false && !/\.html?$/i.test(name)));
+  const handle = dock.handle(path);
   const dirty = document.createElement("span");
   dirty.className = "dirty";
+  const where = document.createElement("code");
+  where.textContent = `${path} · ${formatSize(bytes.length)}`;
   const view: View & { save?: () => void } = editing
     ? editor(name, bytes, (contents) => {
       vfs.writeFile(path, contents.slice());
+      where.textContent = `${path} · ${formatSize(contents.length)}`;
       dirty.textContent = "";
-      label?.classList.remove("unsaved");
+      unsaved.delete(path);
+      handle.setDirty(false);
     }, (changed) => {
       dirty.textContent = changed ? "● unsaved · Ctrl+S saves" : "";
-      label?.classList.toggle("unsaved", changed);
+      if (changed) unsaved.add(path);
+      else unsaved.delete(path);
+      handle.setDirty(changed);
     })
     : viewFor(name, bytes);
+  unsaved.delete(path);
   const panel = document.createElement("div");
   panel.className = "panel";
   const bar = document.createElement("div");
   bar.className = "panel-bar";
-  const where = document.createElement("code");
-  where.textContent = `${path} · ${formatSize(bytes.length)}`;
   const download = document.createElement("a");
   download.textContent = "Download";
   download.href = URL.createObjectURL(new Blob([bytes.slice()]));
   download.download = name;
+  /** Switches the panel between the editor and the rendered file, keeping unsaved edits only if asked. */
+  const switchTo = async (next: "edit" | "view") => {
+    if (unsaved.has(path) && !await ask(`${name} has unsaved changes.`, { confirm: "Discard them", cancel: "Keep editing", danger: true })) return;
+    openFile(path, next);
+  };
   bar.append(where, dirty);
-  if (editing) bar.append(button("Save", "Save (Ctrl+S)", () => view.save?.()));
-  else if (editable(name, bytes)) bar.append(button("Edit", "Edit as text", () => openFile(path, true)));
-  bar.append(button("Reload", "Read the file again", () => openFile(path, editing)), download);
+  if (editing) {
+    bar.append(button("Save", "Save (Ctrl+S): QSMxT sees the change", () => view.save?.()));
+    if (PREVIEW.test(name)) bar.append(button("Preview", "Show the saved file rendered", () => void switchTo("view")));
+  } else if (canEdit) bar.append(button("Edit", "Edit as text", () => openFile(path, "edit")));
+  bar.append(button("Reload", "Read the file again", () => void switchTo(editing ? "edit" : "view")), download);
   panel.append(bar, view.element);
   const disposeView = view.dispose;
-  view.dispose = () => {
-    disposeView?.();
-    URL.revokeObjectURL(download.href);
-  };
-
-  label = placeTab(path, name, path, panel, view);
-  activate(path);
+  dock.open({
+    id: path,
+    title: name,
+    tooltip: path,
+    view: {
+      element: panel,
+      shown: () => view.shown?.(),
+      focus: () => view.focus?.(),
+      get niivue() { return view.niivue; },
+      dispose: () => {
+        disposeView?.call(view);
+        URL.revokeObjectURL(download.href);
+        unsaved.delete(path);
+      },
+    },
+    confirmClose: () => !unsaved.has(path) ||
+      ask(`${name} has unsaved changes.`, { confirm: "Close without saving", cancel: "Keep open", danger: true }),
+  });
   if (editing) view.focus?.();
 }
 
-/** Puts `panel` in the tab `key` (a file's path, or another key), replacing what it showed. */
-function placeTab(key: string, name: string, title: string, panel: HTMLElement, view: View): HTMLButtonElement {
-  const existing = tabs.get(key);
-  if (existing) {
-    existing.view.dispose?.();
-    existing.panel.replaceWith(panel);
-    existing.panel = panel;
-    existing.view = view;
-    const label = existing.tab.querySelector<HTMLButtonElement>(".tab-label")!;
-    label.classList.remove("unsaved");
-    label.textContent = name;
-    return label;
-  }
-  const tab = document.createElement("div");
-  tab.className = "tab";
-  tab.role = "tab";
-  const label = button(name, title, () => activate(key));
-  label.className = "tab-label";
-  const close = button("×", "Close", async () => {
-    if (label.classList.contains("unsaved") &&
-      !await ask(`${name} has unsaved changes.`, { confirm: "Close without saving", cancel: "Keep open", danger: true })) return;
-    closeTab(key);
-  });
-  close.className = "tab-close";
-  tab.append(label, close);
-  tab.addEventListener("auxclick", (event) => { if (event.button === 1) close.click(); });
-  tabBar.append(tab);
-  tabPanels.append(panel);
-  tabs.set(key, { path: key, tab, panel, view });
-  return label;
-}
-
-/** Shows `view` in a tab that is not a file's (a run, an overlay, metadata). */
+/** Shows `view` in a panel that is not a file's (a run, an overlay, metadata). */
 function openView(key: string, name: string, view: View, note = ""): void {
   const panel = document.createElement("div");
   panel.className = "panel";
@@ -244,8 +223,23 @@ function openView(key: string, name: string, view: View, note = ""): void {
   where.textContent = note || name;
   bar.append(where);
   panel.append(bar, view.element);
-  placeTab(key, name, note || name, panel, view);
-  activate(key);
+  dock.open({
+    id: key,
+    title: name,
+    tooltip: note || name,
+    view: {
+      element: panel,
+      shown: () => view.shown?.(),
+      focus: () => view.focus?.(),
+      get niivue() { return view.niivue; },
+      dispose: () => view.dispose?.(),
+    },
+  });
+}
+
+/** Opens a panel of another module's (e.g. a tool): see dock.ts for `PanelSpec`. */
+function openPanel(spec: PanelSpec): PanelHandle {
+  return dock.open(spec);
 }
 
 // Explorer.
@@ -255,21 +249,21 @@ const explorer = new Explorer($("#tree"), workspace, {
   terminalHere: (dir) => {
     if (shell.busy) return toast("Wait for the running command to finish (or stop it).", "info");
     shell.execute(`cd '${workspace.abs(dir)}'`);
-    terminal.focus();
+    dock.focus("terminal");
   },
   renamed: (from, to) => {
-    for (const path of [...tabs.keys()]) {
+    for (const path of dock.ids()) {
       const rel = dataPath(path);
       if (rel !== undefined && (rel === from || rel.startsWith(`${from}/`))) {
-        closeTab(path);
+        dock.close(path);
         openFile(workspace.abs(to + rel.slice(from.length)));
       }
     }
   },
   deleted: (path) => {
-    for (const open of [...tabs.keys()]) {
+    for (const open of dock.ids()) {
       const rel = dataPath(open);
-      if (rel !== undefined && (rel === path || rel.startsWith(`${path}/`))) closeTab(open);
+      if (rel !== undefined && (rel === path || rel.startsWith(`${path}/`))) dock.close(open);
     }
   },
   error: (message) => toast(message),
@@ -410,9 +404,123 @@ const terminal = new Terminal({
 });
 const fit = new FitAddon();
 terminal.loadAddon(fit);
-terminal.open($("#terminal"));
-fit.fit();
-new ResizeObserver(() => fit.fit()).observe($("#terminal"));
+// The terminal is a dock panel that cannot be closed by accident (the Layout menu brings it back).
+// Every change of its size (a split dragged, the panel moved to another group) re-fits xterm,
+// and the resize reaches QSMxT: the TUI as a `CSI 8` report, the CLI through `terminal_size`.
+const terminalElement = $("#terminal");
+function refit(): void {
+  // A hidden panel measures 0 × 0: fitting it would shrink the TUI to 2 columns.
+  if (terminalElement.offsetWidth < 40 || terminalElement.offsetHeight < 20) return;
+  fit.fit();
+}
+dock.define({
+  id: "terminal", title: "Terminal", tooltip: "Terminal: the qsmxt CLI and TUI", closable: false, persistent: true,
+  view: { element: $("#terminal-box"), shown: refit, focus: () => terminal.focus() },
+});
+dock.restore(() => dock.reopen("terminal"));
+terminal.open(terminalElement);
+refit();
+new ResizeObserver(refit).observe(terminalElement);
+
+// The file sidebar: its edge drags to resize it, and a double-click (or the Layout menu) hides it.
+const SIDEBAR_KEY = "qsmxt-sidebar";
+const sidebar = { width: 270, hidden: false };
+try {
+  Object.assign(sidebar, JSON.parse(localStorage.getItem(SIDEBAR_KEY) ?? "{}"));
+} catch {
+  // No storage: the default width.
+}
+const mainElement = $("main");
+const sash = $("#sidebar-sash");
+function applySidebar(save = true): void {
+  sidebar.width = Math.round(Math.max(160, Math.min(sidebar.width, innerWidth * 0.6)));
+  mainElement.style.setProperty("--sidebar-width", `${sidebar.width}px`);
+  document.body.classList.toggle("sidebar-hidden", sidebar.hidden);
+  sash.setAttribute("aria-valuenow", String(sidebar.hidden ? 0 : sidebar.width));
+  if (!save) return;
+  try {
+    localStorage.setItem(SIDEBAR_KEY, JSON.stringify(sidebar));
+  } catch {
+    // Not kept.
+  }
+}
+function toggleSidebar(): void {
+  sidebar.hidden = !sidebar.hidden;
+  applySidebar();
+}
+applySidebar(false);
+sash.addEventListener("pointerdown", (event) => {
+  if (event.button !== 0) return;
+  event.preventDefault();
+  sash.setPointerCapture(event.pointerId);
+  const left = mainElement.getBoundingClientRect().left;
+  sash.classList.add("dragging");
+  const move = (e: PointerEvent) => {
+    // Dragging a hidden sidebar's edge out shows it again.
+    if (sidebar.hidden && e.clientX - left > 80) sidebar.hidden = false;
+    if (!sidebar.hidden) sidebar.width = e.clientX - left;
+    applySidebar(false);
+  };
+  const up = () => {
+    sash.classList.remove("dragging");
+    sash.removeEventListener("pointermove", move);
+    applySidebar();
+  };
+  sash.addEventListener("pointermove", move);
+  sash.addEventListener("pointerup", up, { once: true });
+  sash.addEventListener("pointercancel", up, { once: true });
+});
+sash.addEventListener("dblclick", toggleSidebar);
+sash.addEventListener("keydown", (event) => {
+  const step = event.shiftKey ? 50 : 10;
+  if (event.key === "ArrowLeft") sidebar.width -= step;
+  else if (event.key === "ArrowRight") sidebar.width += step;
+  else if (event.key === "Enter") return toggleSidebar();
+  else return;
+  event.preventDefault();
+  applySidebar();
+});
+
+// The Layout menu: the sidebar, the terminal, and the default arrangement.
+const layoutButton = $<HTMLButtonElement>("#layout-menu");
+layoutButton.addEventListener("click", (event) => {
+  event.stopPropagation();
+  document.querySelector(".layout-popup")?.remove();
+  const menu = document.createElement("div");
+  menu.className = "context-menu layout-popup";
+  menu.role = "menu";
+  const item = (label: string, run: () => void) => {
+    const entry = button(label, "", () => {
+      menu.remove();
+      run();
+    });
+    entry.role = "menuitem";
+    menu.append(entry);
+  };
+  item(sidebar.hidden ? "Show the file sidebar" : "Hide the file sidebar", toggleSidebar);
+  item(dock.has("terminal") ? "Go to the terminal" : "Show the terminal", () => dock.reopen("terminal"));
+  item("Reset layout", () => {
+    sidebar.hidden = false;
+    sidebar.width = 270;
+    applySidebar();
+    dock.reset();
+  });
+  const box = layoutButton.getBoundingClientRect();
+  menu.style.top = `${box.bottom + 4}px`;
+  menu.style.right = `${innerWidth - box.right}px`;
+  document.body.append(menu);
+  menu.querySelector("button")?.focus();
+  const dismiss = (e: Event) => {
+    if (e instanceof KeyboardEvent && e.key !== "Escape") return;
+    if (e.target instanceof Node && menu.contains(e.target) && e.type !== "keydown") return;
+    menu.remove();
+    removeEventListener("pointerdown", dismiss, true);
+    removeEventListener("keydown", dismiss, true);
+  };
+  addEventListener("pointerdown", dismiss, true);
+  addEventListener("keydown", dismiss, true);
+});
+
 
 // File paths printed in the terminal open on click.
 const PATH = /(?:\/[\w.+@=-]+)+|[\w.+@=-]+(?:\/[\w.+@=-]+)*\.(?:nii(?:\.gz)?|json|svg|png|tsv|csv|txt|html|log|toml|md)\b/g;
@@ -570,7 +678,7 @@ function followRun(json: string): void {
   runEmitted = true;
   if (event.event === "run_started") {
     runView = new RunView({
-      vfs, openFile: (path) => openFile(path), download: (dir) => downloadZip(dir),
+      vfs, openFile: (path, mode) => openFile(path, mode), download: (dir) => downloadZip(dir),
       changed: (state) => guide.runChanged(state),
     }, event);
     runCount++;
@@ -597,7 +705,7 @@ async function command(line: string): Promise<number | undefined> {
     shell.stop();
     await shell.idle();
   }
-  terminal.focus();
+  dock.reopen("terminal");
   return shell.run(line);
 }
 
@@ -720,9 +828,9 @@ async function overlay(path: string): Promise<void> {
 }
 
 const guide = new Guide({
-  vfs, recogniser, command, openFile: (path, edit) => openFile(path, edit), overlay: (path) => void overlay(path),
+  vfs, recogniser, command, openFile: (path, mode) => openFile(path, mode), overlay: (path) => void overlay(path),
   metadata: showMetadata, download: downloadZip,
-  showRun: () => { if (tabs.has("run:")) activate("run:"); },
+  showRun: () => { if (dock.has("run:")) dock.focus("run:"); },
 }, $("#banner"));
 
 function newNifti(since: number): string[] {
@@ -768,7 +876,7 @@ const shell = new Shell(terminal, vfs, {
     // The TUI button stays on while the TUI runs, to bring it back to the keyboard.
     tuiButton.disabled = running && !shell.tuiRunning;
     setStatus(running ? `Running qsmxt ${args?.join(" ") ?? ""}` : "Ready", running ? "busy" : "ready");
-    if (!running) terminal.focus();
+    if (!running && dock.api.getPanel("terminal")?.api.isVisible) terminal.focus();
   },
 });
 
@@ -777,11 +885,11 @@ const tuiButton = $<HTMLButtonElement>("#tui");
 stopButton.addEventListener("click", () => shell.stop());
 tuiButton.addEventListener("click", () => {
   if (!shell.busy) shell.execute("qsmxt tui");
-  terminal.focus();
+  dock.reopen("terminal");
 });
 $("#help").addEventListener("click", () => {
   if (!shell.busy) shell.execute("help");
-  terminal.focus();
+  dock.reopen("terminal");
 });
 
 /** Fetches and compiles qsmxt.wasm, showing how much has arrived. */
@@ -829,12 +937,12 @@ async function start(): Promise<void> {
   terminal.writeln(`\x1b[2mLoaded in ${seconds} s. Type \x1b[0;1mhelp\x1b[0;2m for commands; the TUI starts now (press q to leave it).\x1b[0m\r\n`);
   await explorer.refresh();
   recogniser.scan();
-  terminal.focus();
+  dock.reopen("terminal");
   if (params.get("start") === "shell") shell.showPrompt();
   else shell.execute("qsmxt tui");
 }
 
 // For automated tests: the file system and the shell.
-Object.assign(window as unknown as Record<string, unknown>, { qsmxt: { vfs, shell, terminal, openFile, tabs, VfsError, recogniser, guide, command, quiet, run: () => runView } });
+Object.assign(window as unknown as Record<string, unknown>, { qsmxt: { vfs, shell, terminal, openFile, dock, openPanel, VfsError, recogniser, guide, command, quiet, run: () => runView } });
 
 void start();

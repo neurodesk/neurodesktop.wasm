@@ -12,6 +12,7 @@
       <span class="header-status">
         <progress id="progress" hidden></progress>
         <span id="runtime" role="status">Starting…</span>
+        <button id="layout-menu" class="icon-button" type="button" title="Layout: the file sidebar, the terminal, reset" aria-label="Layout" aria-haspopup="menu"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9 4v16M9 13h12"/></svg></button>
       </span>
     </header>
     <main>
@@ -33,15 +34,13 @@
         <div id="tree" aria-label="Files"></div>
         <p class="hint">Files are kept in this tab's memory only: download what you want to keep.</p>
       </aside>
+      <div id="sidebar-sash" role="separator" aria-orientation="vertical" aria-controls="explorer" tabindex="0" title="Drag to resize the file sidebar; double-click to hide or show it"></div>
       <section id="center">
         <div id="banner" class="banner" role="status" hidden></div>
-        <div id="tabs">
-          <div id="tab-bar" role="tablist"></div>
-          <div id="tab-panels"></div>
-        </div>
+        <div id="dock"></div>
         <div id="terminal-box">
           <div class="section-head">
-            <h2>Terminal <span class="muted">qsmxt</span></h2>
+            <span class="muted">qsmxt shell</span>
             <span class="icon-actions">
               <button id="tui" type="button" title="Start the QSMxT TUI" disabled>TUI</button>
               <button id="help" type="button" title="What this terminal runs">Help</button>

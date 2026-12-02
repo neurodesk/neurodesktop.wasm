@@ -2,14 +2,16 @@
 
 body.qsmxt { grid-template-rows: auto 1fr; }
 body.qsmxt header h1 { display: flex; align-items: center; gap: 8px; }
-body.qsmxt main { grid-template-columns: minmax(220px, 290px) minmax(0, 1fr); }
+body.qsmxt main { grid-template-columns: var(--sidebar-width, 270px) 5px minmax(0, 1fr); }
+body.qsmxt.sidebar-hidden main { grid-template-columns: 0 5px minmax(0, 1fr); }
+body.qsmxt.sidebar-hidden #explorer { display: none; }
+body.qsmxt #explorer { border-right: 0; }
 body.qsmxt #explorer .hint { flex: none; }
-body.qsmxt #center { grid-template-rows: 0 minmax(0, 1fr); }
-body.qsmxt.has-tabs #center { grid-template-rows: minmax(200px, 48%) minmax(220px, 1fr); }
-body.qsmxt #tabs { overflow: hidden; }
-body.qsmxt #terminal-box { border-top: 0; }
-body.qsmxt.has-tabs #terminal-box { border-top: 1px solid var(--line); }
-body.qsmxt #terminal { padding: 4px 0 0 6px; }
+body.qsmxt .header-status { display: flex; align-items: center; gap: 10px; }
+#sidebar-sash { cursor: col-resize; background: var(--panel); border-right: 1px solid var(--line); touch-action: none; }
+#sidebar-sash:hover, #sidebar-sash.dragging, #sidebar-sash:focus-visible { background: var(--accent); outline: none; }
+body.qsmxt.sidebar-hidden #sidebar-sash { background: var(--raised); }
+.layout-popup { position: fixed; }
 #progress { width: 160px; height: 8px; accent-color: #9d6bff; }
 #runtime.busy { color: #f5c46b; }
 #stop:not(:disabled) { border-color: var(--bad); color: var(--bad); }
@@ -23,14 +25,58 @@ body.qsmxt #terminal { padding: 4px 0 0 6px; }
 .context-menu hr { border: 0; border-top: 1px solid var(--line); margin: 4px 2px; }
 .context-menu button.recognised span { color: #cdb4ff; }
 
-/* The next-step banner */
-/* Explicit rows: a hidden banner (display: none) must not shift the tabs and the terminal up a
-   row, which left the terminal 0 px tall (xterm then fits 1 row, and the TUI draws one line). */
-body.qsmxt #center { grid-template-rows: auto 0 minmax(0, 1fr); }
+/* The center: the next-step banner over the dock. Explicit rows, so a hidden banner (display:
+   none) does not move the dock into the first row. */
+body.qsmxt #center { grid-template-rows: auto minmax(0, 1fr); }
 body.qsmxt #banner { grid-row: 1; }
-body.qsmxt #tabs { grid-row: 2; }
-body.qsmxt #terminal-box { grid-row: 3; }
-body.qsmxt.has-tabs #center { grid-template-rows: auto minmax(200px, 48%) minmax(220px, 1fr); }
+body.qsmxt #dock { grid-row: 2; min-height: 0; min-width: 0; }
+
+/* The dock (dockview), in the page's colours */
+.dockview-theme-qsmxt {
+  --dv-group-view-background-color: var(--bg);
+  --dv-tabs-and-actions-container-background-color: var(--panel);
+  --dv-tabs-and-actions-container-height: 32px;
+  --dv-tabs-and-actions-container-font-size: 13px;
+  --dv-activegroup-visiblepanel-tab-background-color: var(--bg);
+  --dv-activegroup-hiddenpanel-tab-background-color: var(--panel);
+  --dv-inactivegroup-visiblepanel-tab-background-color: var(--bg);
+  --dv-inactivegroup-hiddenpanel-tab-background-color: var(--panel);
+  --dv-tab-divider-color: var(--line);
+  --dv-activegroup-visiblepanel-tab-color: var(--text);
+  --dv-activegroup-hiddenpanel-tab-color: var(--muted);
+  --dv-inactivegroup-visiblepanel-tab-color: #c3c8d1;
+  --dv-inactivegroup-hiddenpanel-tab-color: #7c8390;
+  --dv-separator-border: var(--line);
+  --dv-paneview-header-border-color: var(--line);
+  --dv-drag-over-background-color: rgb(90 169 255 / 0.18);
+  --dv-drag-over-border-color: var(--accent);
+  --dv-sash-color: transparent;
+  --dv-active-sash-color: var(--accent);
+  --dv-active-sash-transition-delay: 0.15s;
+  --dv-icon-hover-background-color: var(--raised);
+  height: 100%;
+}
+.dockview-theme-qsmxt .dv-tabs-and-actions-container { border-bottom: 1px solid var(--line); }
+.dockview-theme-qsmxt .dv-groupview.dv-active-group > .dv-tabs-and-actions-container .dv-tab.dv-active-tab { box-shadow: inset 0 2px var(--accent); }
+.dockview-theme-qsmxt .dv-tab { border-right: 1px solid var(--line); }
+.dock-tab { display: flex; align-items: center; gap: 2px; height: 100%; padding: 0 2px 0 10px; white-space: nowrap; }
+.dock-tab-label { overflow: hidden; text-overflow: ellipsis; max-width: 260px; }
+.dock-tab-label.unsaved::after { content: " ●"; color: #f5c46b; }
+.dock-tab-close { padding: 0 6px; border: 0; background: none; color: var(--muted); font-size: 15px; line-height: 20px; visibility: hidden; }
+.dv-tab:hover .dock-tab-close, .dv-active-tab .dock-tab-close { visibility: visible; }
+.dock-tab-close:hover { color: var(--text); background: var(--raised); }
+.dock-tab-close[hidden] { display: none; }
+.dock-actions { display: flex; align-items: center; height: 100%; padding: 0 4px; }
+.dock-action { padding: 0 6px; border: 0; background: none; color: var(--muted); font-size: 15px; }
+.dock-action:hover { color: var(--text); background: var(--raised); }
+.dock-panel { position: relative; width: 100%; height: 100%; overflow: hidden; background: var(--bg); }
+.dock-watermark { display: grid; place-items: center; height: 100%; padding: 12px; color: var(--muted); font-size: 13px; text-align: center; }
+.dock-panel > .panel { position: absolute; inset: 0; }
+body.qsmxt #terminal-box { height: 100%; border-top: 0; }
+body.qsmxt #terminal-box .section-head { padding: 3px 10px; font-size: 12px; }
+body.qsmxt #terminal { min-height: 0; padding: 4px 0 0 6px; overflow: hidden; }
+
+/* The next-step banner */
 .banner { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 7px 12px; border-bottom: 1px solid var(--line); background: #1a2233; font-size: 13px; }
 .banner[hidden] { display: none; }
 .banner.ok { background: #162a22; }

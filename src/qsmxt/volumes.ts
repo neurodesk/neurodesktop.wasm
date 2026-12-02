@@ -53,6 +53,7 @@ export function layeredView(initial: Layer[] = []): LayeredView {
   };
   return {
     element,
+    niivue: nv,
     shown: () => {
       if (attached) {
         nv.resizeListener();

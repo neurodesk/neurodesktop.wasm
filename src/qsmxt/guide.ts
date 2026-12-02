@@ -15,7 +15,8 @@ export interface GuideHost {
   recogniser: Recogniser;
   /** Runs `line` in the terminal; its exit code, or undefined when it did not run. */
   command(line: string): Promise<number | undefined>;
-  openFile(path: string, edit?: boolean): void;
+  /** Opens a file: text in the editor, or (`"view"`) rendered. */
+  openFile(path: string, mode?: boolean | "edit" | "view"): void;
   overlay(path: string): void;
   metadata(path: string): void;
   download(dir: string): void;
@@ -109,7 +110,7 @@ export class Guide {
     if (!found) return [];
     if (found.kind === "results") {
       const items: MenuItem[] = [["Download results (zip)", "", () => h.download(abs)]];
-      if (h.vfs.exists(`${abs}/methods.md`)) items.unshift(["Methods text", "", () => h.openFile(`${abs}/methods.md`)]);
+      if (h.vfs.exists(`${abs}/methods.md`)) items.unshift(["Methods text", "", () => h.openFile(`${abs}/methods.md`, "view")]);
       return items;
     }
     if (found.kind === "dicom") {
@@ -165,7 +166,7 @@ export class Guide {
         parts.push(`Done in ${seconds(f.seconds)}:`);
         const chi = chiMap(run);
         if (chi) parts.push(["View χ map", () => this.host.showRun()]);
-        if (f.methods) parts.push(["Methods text", () => this.host.openFile(f.methods!)]);
+        if (f.methods) parts.push(["Methods text", () => this.host.openFile(f.methods!, "view")]);
         parts.push(["Download results", () => this.host.download(run.outputDir)]);
       } else {
         parts.push(`QSM stopped: ${f.error ?? "see the terminal"}`, ["Show the run", () => this.host.showRun()]);
