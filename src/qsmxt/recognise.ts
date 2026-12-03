@@ -172,7 +172,7 @@ export interface Pending {
 }
 
 /** How long /data must be free of writes before what changed is looked at. */
-const QUIET_MS = 1500;
+const QUIET_MS = 400;
 
 export interface QuietResult {
   code: number;
@@ -304,7 +304,11 @@ export class Recogniser {
       // It says it has finished writing its folder: no need to wait for a quiet moment there.
       if (scope !== undefined) {
         for (const written of [...this.writes.keys()]) if (written === scope || written.startsWith(`${scope}/`)) this.writes.delete(written);
-      } else this.lastWrite = performance.now();
+      } else {
+        // A command that may write anywhere has ended: what it wrote is all there.
+        this.writes.clear();
+        this.lastWrite = 0;
+      }
       return true;
     };
     return {
@@ -326,7 +330,8 @@ export class Recogniser {
         const p = this.pendings.get(id);
         if (p) Object.assign(p, { finished: true, label: "Looking at the files…" });
         this.updated();
-        this.soon(scope !== undefined ? 30 : QUIET_MS);
+        // Ours has finished writing: look at once.
+        this.soon(30);
       },
       fail: (error, retry) => {
         end();

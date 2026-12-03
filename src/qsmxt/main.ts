@@ -922,7 +922,7 @@ const quietServer = new QuietServer((line) => {
   });
   return { write: (text) => process.writeStdin(encoder.encode(text)), kill: () => process.kill(), exited: process.exited, memoryBytes: () => process.memoryBytes };
 }, QUIET_LIMIT_S * 1000);
-const useQuietServer = params.get("serve") !== "0";
+const useQuietServer = params.get("serve") === "1";
 
 function quiet(args: string[]): Promise<QuietResult> {
   const asked = performance.now();
