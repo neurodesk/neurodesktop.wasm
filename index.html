@@ -67,8 +67,8 @@
           <ul id="apps-commands" aria-labelledby="apps-commands-heading"></ul>
           <h4 id="apps-source-heading" tabindex="-1">Container source</h4>
           <div class="apps-download">
-            <label for="apps-mirror">Archive mirror</label>
-            <select id="apps-mirror"><option>Nectar</option><option>S3</option></select>
+            <label for="apps-mirror" hidden>Archive mirror</label>
+            <select id="apps-mirror" hidden><option>S3</option></select>
             <p id="apps-download-status" role="status"></p>
             <p id="apps-download-summary" class="muted"></p>
             <progress id="apps-progress" hidden aria-label="Container download"></progress>
@@ -79,7 +79,7 @@
               <button id="apps-cancel" type="button" hidden>Cancel</button>
             </div>
             <details id="apps-import"><summary>Use a downloaded .simg</summary>
-              <p><a id="apps-mirror-link" target="_blank" rel="noopener noreferrer">Download from mirror</a>, then select the file.</p>
+              <p><a id="apps-mirror-link" target="_blank" rel="noopener noreferrer">Download from S3</a>, then select the file.</p>
               <input id="apps-archive-file" type="file" accept=".simg" aria-label="Select this build’s .simg archive">
             </details>
           </div>

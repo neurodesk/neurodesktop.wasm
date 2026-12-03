@@ -43,8 +43,8 @@ export class ContainerDownloads {
     await guest.prepare(build);
     if (this.status(build).mode === "auto" && !this.running(build) && Date.now() >= (this.retryAfter.get(build) ?? 0)) {
       await loadArchiveIndex().catch(() => {});
-      const first = this.preferred.get(build) ?? (hasIndexedArchive(build) ? "Indexed" : "Nectar");
-      for (const mirror of new Set<Mirror>([first, "Nectar", "S3"])) {
+      const first = this.preferred.get(build) ?? (hasIndexedArchive(build) ? "Indexed" : "S3");
+      for (const mirror of new Set<Mirror>([first, "S3"])) {
         await this.start(build, "stream", mirror, undefined, true);
         if (this.remote.has(build)) break;
       }
@@ -146,7 +146,7 @@ export class ContainerDownloads {
       }
     } catch (error) {
       final = job.signal.aborted ? { state: "cancelled" } : { state: "error", error: error instanceof TypeError && /fetch/i.test(error.message)
-        ? "The browser could not read this mirror. Download the .simg from a mirror and choose the file below."
+        ? "The archive mirror could not be reached. Download the .simg and choose the file below."
         : (error as Error).message || String(error) };
     } finally { this.tasks.delete(build); }
     if (!automatic || final.state !== "error") this.set(build, final);
