@@ -503,7 +503,7 @@ export class RunView implements View {
       case "output": {
         const output = event as unknown as Output;
         s.outputs.push(output);
-        if (this.following && NIFTI.test(output.path) && SHOWN.has(output.kind)) this.show(output);
+        if (this.following && NIFTI.test(output.path) && SHOWN.has(output.kind)) this.show(output, true);
         break;
       }
       case "warning":
@@ -539,7 +539,7 @@ export class RunView implements View {
    * Shows `output`: an image as the base (the masks that are on stay over it), a mask turned on
    * or off over the image.
    */
-  show(output: Output): void {
+  show(output: Output, followed = false): void {
     if (output.run !== this.selected && this.state.runs.length > 1) {
       // Another run's output (following a run of several): its run is the one shown now.
       if (this.base?.run !== output.run) this.base = undefined;
@@ -549,7 +549,14 @@ export class RunView implements View {
     }
     this.leaveCompare();
     this.selectedOutput = output;
-    if (output.kind === "mask" && this.base) return this.toggleMask(output);
+    if (output.kind === "mask" && this.base) {
+      // Following the run: its newest mask over the image, in place of the one before.
+      if (followed) {
+        this.masks = [output];
+        return this.redraw();
+      }
+      return this.toggleMask(output);
+    }
     this.base = output;
     this.redraw();
   }
