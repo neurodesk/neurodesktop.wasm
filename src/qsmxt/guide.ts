@@ -30,6 +30,11 @@ export interface GuideHost {
   viewResults(deriv: string): void;
   /** Opens the BIDS builder on these NIfTI images, to write the dataset at `target`. */
   buildBids(files: string[], target: string): void;
+  /**
+   * Creates a BIDS dataset in the TUI: its NIfTI or DICOM mode with these inputs (images or
+   * folders) and `target` as the output, scanned and ready to check and convert.
+   */
+  createBids(from: "nifti" | "dicom", inputs: string[], target: string): void;
 }
 
 /** A word that the line shell reads back as itself. */
@@ -80,6 +85,14 @@ export interface DataCard {
 }
 
 /** How many subject subfolders a loose-NIfTI folder has (0: its images are its own). */
+/** The folder that holds every path (a path itself when there is one). */
+function commonParent(paths: string[]): string {
+  const split = paths.map((p) => p.split("/"));
+  const parts: string[] = [];
+  for (let i = 0; split.every((s) => i < s.length - 1 && s[i] === split[0][i]); i++) parts.push(split[0][i]);
+  return paths.length === 1 ? paths[0] : parts.join("/") || "/data";
+}
+
 function subjectCount(vfs: Vfs, path: string): number {
   const dir = vfs.lookup(path);
   if (dir?.kind !== "dir" || !subjectFolders(dir, path)) return 0;
@@ -126,7 +139,7 @@ export class Guide {
       if (found.status === "checking") return { text: "NIfTI · looking…", tone: "busy", title: "QSMxT is looking at the images" };
       if (found.status === "failed") return undefined;
       const c = niftiCounts(found.report);
-      return { text: `Loose NIfTI · ${c.text}?`, tone: "info", title: `Not a BIDS dataset. qsmxt nifti-convert --dry-run guesses ${c.text}; right-click → Build BIDS from these…` };
+      return { text: `Loose NIfTI · ${c.text}?`, tone: "info", title: `Not a BIDS dataset. qsmxt nifti-convert --dry-run guesses ${c.text}; right-click → Create BIDS dataset…` };
     }
     if (found.kind === "results") return { text: "QSMxT results", tone: "ok", title: "Written by qsmxt run" };
     if (found.status === "checking") return { text: found.kind === "bids" ? "BIDS · checking…" : "DICOM · reading…", tone: "busy", title: "QSMxT is looking at it" };
@@ -162,7 +175,7 @@ export class Guide {
     const found = h.recogniser.found.get(abs);
     const images = h.vfs.lookup(abs)?.kind === "dir" ? looseNifti(h.vfs.lookup(abs) as DirNode, abs) : [];
     const inDataset = [...h.recogniser.found.values()].some((f) => f.kind !== "nifti" && abs.startsWith(`${f.path}/`));
-    if (found?.kind === "nifti" || (!found && images.length && !inDataset)) return [["Build BIDS from these…", "", () => h.buildBids(images, niftiTarget(h.vfs, abs))]];
+    if (found?.kind === "nifti" || (!found && images.length && !inDataset)) return [["Create BIDS dataset…", "", () => h.createBids("nifti", [abs], niftiTarget(h.vfs, abs))]];
     if (!found) return [];
     if (found.kind === "results") {
       return [["View results", "", () => h.viewResults(abs)], ["Download results (zip)", "", () => h.download(abs)]];
@@ -170,7 +183,8 @@ export class Guide {
     if (found.kind === "dicom") {
       const target = bidsTarget(h.vfs, abs);
       return [
-        ["Convert to BIDS", "", () => void h.command(convert(abs, target))],
+        ["Create BIDS dataset…", "", () => h.createBids("dicom", [abs], target)],
+        ["Convert to BIDS (as QSMxT classifies it)", "", () => void h.command(convert(abs, target))],
         ["Convert and run QSM (fast · RTS)", "", () => void this.convertAndRun(abs, target)],
       ];
     }
@@ -182,19 +196,22 @@ export class Guide {
     ];
   }
 
-  /** The context menu of several entries: NIfTI images (or folders of them) to build BIDS from. */
+  /**
+   * The context menu of several entries: NIfTI images and folders of them, or recognised DICOM
+   * folders, to create a BIDS dataset from in the TUI.
+   */
   menuMany(entries: Entry[]): MenuItem[] {
     const h = this.host;
-    const files = new Set<string>();
-    for (const entry of entries) {
-      const abs = this.abs(entry);
-      if (!entry.dir && /\.nii(\.gz)?$/i.test(entry.name)) files.add(abs);
-      else if (entry.dir) for (const [path] of h.vfs.walk(abs)) if (/\.nii(\.gz)?$/i.test(path) && !path.includes("/derivatives/")) files.add(path);
+    const paths = entries.map((e) => this.abs(e));
+    const dicom = paths.filter((p) => h.recogniser.found.get(p)?.kind === "dicom");
+    if (dicom.length === paths.length) {
+      return [[`Create BIDS dataset from these ${dicom.length} DICOM folders…`, "", () => h.createBids("dicom", dicom, dicom.length === 1 ? bidsTarget(h.vfs, dicom[0]) : niftiTarget(h.vfs, commonParent(dicom)))]];
     }
-    if (!files.size) return [];
-    const list = [...files].sort();
-    const parent = list[0].split("/").slice(0, -1).join("/");
-    return [[`Build BIDS from these ${list.length} images…`, "", () => h.buildBids(list, niftiTarget(h.vfs, parent))]];
+    const inputs = entries.filter((e) => (e.dir && niftiOf(h.vfs, this.abs(e)).length) || (!e.dir && /\.nii(\.gz)?$/i.test(e.name))).map((e) => this.abs(e));
+    if (!inputs.length) return [];
+    const images = entries.filter((e) => !e.dir).length;
+    const what = images === inputs.length ? `${images} images` : `${inputs.length} items`;
+    return [[`Create BIDS dataset from these ${what}…`, "", () => h.createBids("nifti", inputs, niftiTarget(h.vfs, commonParent(inputs)))]];
   }
 
   /** The BIDS dataset QSMxT recognised that holds the file at `path`. */
@@ -246,11 +263,11 @@ export class Guide {
       const series = f.report?.series.length ?? 0;
       const counts = `${patients > 1 ? ` · ${patients} patients` : ""}${series > 1 ? ` · ${series} series` : ""}`;
       return { path, kind, detail: `${f.files} files${counts} · ${dicomSummary(f.report) ?? "DICOM"}`, tone: "ok",
-        actions: [{ label: "Convert to BIDS", run: () => void h.command(convert(f.path, bidsTarget(h.vfs, f.path))), primary: true }] };
+        actions: [{ label: "Create BIDS dataset…", run: () => h.createBids("dicom", [f.path], bidsTarget(h.vfs, f.path)), primary: true }] };
     }
     if (f.status === "failed") return { path, kind, detail: `⚠ ${f.error ?? "no phase images"}`, tone: "warn", actions: [] };
     return { path, kind, detail: niftiCounts(f.report).text, tone: "info",
-      actions: [{ label: subjectCount(h.vfs, f.path) ? `Build BIDS from all ${subjectCount(h.vfs, f.path)} subfolders…` : "Build BIDS…", run: () => h.buildBids(niftiOf(h.vfs, f.path), niftiTarget(h.vfs, f.path)), primary: true }] };
+      actions: [{ label: subjectCount(h.vfs, f.path) ? `Create BIDS dataset from all ${subjectCount(h.vfs, f.path)} subfolders…` : "Create BIDS dataset…", run: () => h.createBids("nifti", [f.path], niftiTarget(h.vfs, f.path)), primary: true }] };
   }
 
   /** The BIDS datasets ready for QSM. */
@@ -398,7 +415,7 @@ export class Guide {
         return {
           tone: "info",
           parts: [`These look like unorganised NIfTI files (${c.text} in ${name(f.path)}). Turn them into a BIDS dataset?`,
-            [subjectCount(h.vfs, f.path) ? `Build BIDS from all ${subjectCount(h.vfs, f.path)} subfolders…` : "Build BIDS…", () => h.buildBids(niftiOf(h.vfs, f.path), target)]],
+            [subjectCount(h.vfs, f.path) ? `Create BIDS dataset from all ${subjectCount(h.vfs, f.path)} subfolders…` : "Create BIDS dataset…", () => h.createBids("nifti", [f.path], target)]],
         };
       }
       if (f.kind === "dicom") {
@@ -410,7 +427,7 @@ export class Guide {
         return {
           tone: "ok",
           parts: [`Found a ${dicomSummary(f.report)} in ${name(f.path)}. Convert to BIDS?`,
-            ["Convert to BIDS", () => void h.command(convert(f.path, target))],
+            ["Create BIDS dataset…", () => h.createBids("dicom", [f.path], target)],
             ["Convert and run QSM", () => void this.convertAndRun(f.path, target)]],
         };
       }

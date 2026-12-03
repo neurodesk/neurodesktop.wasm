@@ -50,6 +50,10 @@ export interface TuiMessage {
   theme?: import("./termstyle.ts").Tokens;
   mask_stats?: TuiMaskStats;
   mask_error?: string;
+  /** The page shows the TUI's NIfTI conversion images (tui_preview). */
+  previews?: boolean;
+  /** Creates a BIDS dataset: the TUI's NIfTI or DICOM mode with these inputs and output. */
+  convert?: { from: "nifti" | "dicom"; inputs: string[]; output?: string };
 }
 
 /** What a preview found, as the TUI shows it next to the mask settings. */

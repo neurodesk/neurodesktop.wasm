@@ -19,12 +19,13 @@ import { WasiProcess, type HostCalls } from "./process.ts";
 import { MaskPreview } from "./mask/preview.ts";
 import type { Spawn } from "./mask/server.ts";
 import { DataStore, storageUse } from "./persist.ts";
-import { Recogniser, type QuietResult } from "./recognise.ts";
+import { niftiOf, Recogniser, type QuietResult } from "./recognise.ts";
 import { overlayKind } from "./outputs.ts";
 import { resultsFromDisk } from "./results.ts";
 import { gb, lineOf, MEMORY_WARN_BYTES, planOf, splitScript, splittable } from "./split.ts";
 import { RunView, type Output, type RunEvent, type RunState, type RunViewHost } from "./runview.ts";
 import { LinkedFolders, linkingSupported } from "./linked.ts";
+import { TuiPreviewView, type TuiPreview } from "./tuipreview.ts";
 import { CompareView, chooseOutputs, preselect, type Candidate } from "./compare.ts";
 import { Shell, words } from "./shell.ts";
 import { fitWhole, tokens, terminalOptions, useWebgl, whenFontReady } from "./termstyle.ts";
@@ -1095,9 +1096,11 @@ function showTuiState(state: TuiState | undefined): void {
     // takes is sent, so an older or newer qsmxt.wasm and the page still get on.
     const can = new Set(state.capabilities ?? ["set", "input_mode", "load_config", "flags", "set_mask", "tab", "run"]);
     // The page runs what the TUI starts (a process per run, each with its own memory).
-    const hello: TuiMessage = Object.fromEntries(Object.entries({ ...pending, theme: tokens(), page_runs: true, viewer: pending?.viewer ?? true })
+    const hello: TuiMessage = Object.fromEntries(Object.entries({ ...pending, theme: tokens(), page_runs: true, previews: true, viewer: pending?.viewer ?? true })
       .filter(([key]) => can.has(key)));
     if (Object.keys(hello).length) shell.sendToTui(hello);
+    // A conversion asked for from the files: the keyboard is the TUI's.
+    if (pending?.convert) setTimeout(() => terminal.focus(), 100);
   } else if (!state && tuiLinked) {
     tuiLinked = false;
     delete terminalElement.dataset.cursor;
@@ -1121,6 +1124,7 @@ function followTui(json: string): void {
   }
   if (event.event === "tui_state") showTuiState(event as TuiState);
   else if (event.event === "tui_mask") followTuiMask(event as TuiMask);
+  else if (event.event === "tui_preview") showTuiPreview(event as TuiPreview);
   else if (event.event === "tui_cursor") terminalElement.dataset.cursor = (event as { cursor?: string }).cursor ?? "default";
   else if (event.event === "tui_run_started") {
     showTuiState(undefined);
@@ -1354,9 +1358,49 @@ const guide = new Guide({
   metadata: showMetadata, download: downloadZip,
   showRun: () => { if (dock.has(lastRunPanel)) dock.focus(lastRunPanel); },
   buildBids: (files, target) => openBidsBuilder(files, target),
+  createBids: (from, inputs, target) => createBids(from, inputs, target),
   viewResults: (deriv) => viewResults(deriv),
   tui,
 }, $("#banner"));
+
+/**
+ * Creating a BIDS dataset happens in the TUI: its NIfTI or DICOM mode with these inputs and the
+ * output, scanned at once. A TUI that cannot take it (an older qsmxt.wasm) gets the BIDS builder
+ * for NIfTI, and the one-step conversion for DICOM.
+ */
+function createBids(from: "nifti" | "dicom", inputs: string[], target: string): void {
+  const can = tuiState?.capabilities;
+  if (shell.tuiRunning && can && !can.includes("convert")) {
+    if (from === "nifti") return openBidsBuilder(inputs.flatMap((p) => /\.nii(\.gz)?$/i.test(p) ? [p] : niftiOf(vfs, p)), target);
+    void command(["qsmxt", "dicom-convert", quote(inputs[0]), quote(target)].join(" "));
+    return;
+  }
+  tuiOn({ convert: { from, inputs, output: target } });
+  // The keyboard goes to the TUI, started or not (after the menu that asked has closed).
+  setTimeout(() => terminal.focus(), 50);
+}
+
+/** What the TUI's NIfTI conversion has in focus, side by side (tuipreview.ts). */
+let tuiPreview: TuiPreviewView | undefined;
+const TUI_PREVIEW_PANEL = "tui-preview:";
+function showTuiPreview(preview: TuiPreview): void {
+  if (!tuiPreview || !dock.has(TUI_PREVIEW_PANEL)) {
+    // Opened beside the TUI, which keeps the keyboard.
+    const typing = document.activeElement as HTMLElement | null;
+    tuiPreview = new TuiPreviewView(vfs);
+    // Beside the TUI, never as a tab over it: with the other panels, else to its right.
+    const terminalGroup = dock.api.getPanel("terminal")?.group;
+    const other = dock.ids().find((id) => id !== "terminal" && dock.api.getPanel(id)?.group !== terminalGroup);
+    openPanel({ id: TUI_PREVIEW_PANEL, title: "Images", tooltip: "The images the TUI's NIfTI → BIDS conversion has in focus", view: tuiPreview,
+      position: other ? { referencePanel: other, direction: "within" } : { referencePanel: "terminal", direction: "right" },
+      onClose: () => { tuiPreview = undefined; } });
+    // The dock lays the new panel out over a few frames (the terminal's box can be hidden for one,
+    // which drops its focus): the keyboard goes back if nothing else took it.
+    const back = typing && typing !== document.body ? typing : terminal;
+    for (const wait of [150, 500, 1200]) setTimeout(() => { if (document.activeElement === document.body) back.focus(); }, wait);
+  }
+  tuiPreview.show(preview);
+}
 
 // The BIDS builder: one tab, started again on each "Build BIDS from these…".
 let bidsWizard: BidsWizard | undefined;
