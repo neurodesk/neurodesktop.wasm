@@ -27,6 +27,7 @@ import { RunView, type RunEvent, type RunState, type RunViewHost } from "./runvi
 import { LinkedFolders, linkingSupported } from "./linked.ts";
 import type { CustomMaskHost } from "./custommasks.ts";
 import { downloadZip as zipDownload, type ZipItem } from "./download.ts";
+import { LIBRARY, saveTuiAsPipeline, type PipelinesHost } from "./pipelines.ts";
 import { QcGrid } from "./qcgrid.ts";
 import { QuietServer } from "./quietserver.ts";
 import { DatasetsView } from "./datasets.ts";
@@ -101,6 +102,8 @@ const workspace = {
   abs: (path: string) => `/data${path ? `/${path}` : ""}`,
   async list(path: string): Promise<Entry[]> {
     return vfs.list(this.abs(path))
+      // The saved pipelines' folder is shown in the Datasets tab's Pipelines, not as files.
+      .filter(([name]) => path || name !== ".qsmxt")
       .map(([name, node]) => ({ name, path: path ? `${path}/${name}` : name, dir: node.kind === "dir", size: node.kind === "file" ? node.size : undefined }))
       .sort((a, b) => Number(b.dir) - Number(a.dir) || a.name.localeCompare(b.name));
   },
@@ -439,6 +442,9 @@ function refreshSoon(delay = 400): void {
   refreshTimer = setTimeout(() => void explorer.refresh(), delay);
 }
 vfs.onChange((path) => { if (path.startsWith("/data")) refreshSoon(); });
+vfs.onChange((path) => { if (path.startsWith(LIBRARY)) datasetsSoon(); });
+/** The Datasets tab again (set once it exists). */
+let datasetsSoon = () => {};
 
 async function addFiles(files: Iterable<[string, File]>): Promise<void> {
   const dir = explorer.currentDir();
@@ -800,6 +806,8 @@ function environment(): Record<string, string> {
     TMPDIR: "/tmp",
     USER: "qsmxt",
     QSM_MODEL_CACHE: "/cache/models",
+    // Saved pipelines, kept with /data (stored in this browser) rather than the home folder.
+    QSMXT_PIPELINES_DIR: LIBRARY,
     RAYON_NUM_THREADS: String(Math.max(1, Math.min(16, navigator.hardwareConcurrency || 4))),
     RUST_BACKTRACE: "0",
   };
@@ -1191,6 +1199,7 @@ function followTui(json: string): void {
   if (event.event === "tui_state") showTuiState(event as TuiState);
   else if (event.event === "tui_mask") followTuiMask(event as TuiMask);
   else if (event.event === "tui_preview") showTuiPreview(event as TuiPreview);
+  else if (event.event === "tui_pipelines") datasets.soon();
   else if (event.event === "tui_cursor") terminalElement.dataset.cursor = (event as { cursor?: string }).cursor ?? "default";
   else if (event.event === "tui_run_started") {
     showTuiState(undefined);
@@ -1410,14 +1419,31 @@ const guide = new Guide({
 }, $("#banner"));
 
 // The sidebar's tabs: Files (the explorer) and Datasets (datasets.ts), kept for the session.
+/** What the saved pipelines' section and Run ▸ need (pipelines.ts). */
+const pipelinesHost: PipelinesHost = {
+  vfs, quiet,
+  command: (line) => void command(line),
+  note: (text, kind = "info") => toast(text, kind),
+  tui: (message) => tuiOn(message as TuiMessage),
+  saveTuiSettings,
+  download: (bytes, name) => {
+    const link = document.createElement("a");
+    link.href = blobUrl(bytes, "application/toml");
+    link.download = name;
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(link.href), 30000);
+  },
+  changed: () => datasets.soon(),
+};
 const datasets = new DatasetsView({
-  vfs, recogniser, guide,
+  vfs, recogniser, guide, pipelines: pipelinesHost, tuiRunning: () => shell.tuiRunning,
   viewResults: (deriv, run) => viewResults(deriv, run),
   openFile: (path) => openFile(path),
   command: (line) => void command(line),
   tui,
 });
 $("#datasets-pane").append(datasets.element);
+datasetsSoon = () => datasets.soon();
 function sideTab(which: "files" | "datasets"): void {
   for (const [id, name] of [["#side-files", "files"], ["#side-datasets", "datasets"]] as const) {
     const b = $(id);
@@ -1562,15 +1588,19 @@ async function importSettingsFile(file: File): Promise<void> {
   tuiOn({ load_config: path });
   toast(`Loading ${file.name} into the TUI…`, "info");
 }
-async function exportSettings(): Promise<void> {
-  const path = `/tmp/qsmxt-settings/export-${Date.now().toString(36)}.toml`;
-  vfs.mkdirp("/tmp/qsmxt-settings");
-  // The TUI's settings: the running TUI's, or a TUI started for it (with its saved settings).
+/** The TUI's settings written to `path`: the running TUI's, or a TUI started for it. */
+async function saveTuiSettings(path: string): Promise<boolean> {
+  vfs.mkdirp(path.slice(0, path.lastIndexOf("/")));
   const starting = !shell.tuiRunning;
   tuiOn({ save_config: path });
   // The TUI takes page messages every pass of its loop (about 0.1 s); starting takes longer.
   for (let i = 0; i < (starting ? 300 : 30) && !vfs.exists(path); i++) await new Promise((r) => setTimeout(r, 100));
-  if (!vfs.exists(path)) return toast("The TUI did not write its settings: is it a version that can?", "info");
+  return vfs.exists(path);
+}
+
+async function exportSettings(): Promise<void> {
+  const path = `/tmp/qsmxt-settings/export-${Date.now().toString(36)}.toml`;
+  if (!(await saveTuiSettings(path))) return toast("The TUI did not write its settings: is it a version that can?", "info");
   const link = document.createElement("a");
   link.href = blobUrl(vfs.readFile(path), "application/toml");
   link.download = "pipeline_config.toml";
@@ -1585,7 +1615,8 @@ $("#tui-settings").addEventListener("click", (event) => {
   const menu = document.createElement("div");
   menu.className = "context-menu layout-popup";
   menu.role = "menu";
-  for (const [label, run] of [["Import settings…", importSettings], ["Export settings", () => void exportSettings()]] as const) {
+  for (const [label, run] of [["Save as pipeline…", () => void saveTuiAsPipeline(pipelinesHost)], ["Import pipeline…", () => datasets.pipelines.chooseFile()],
+    ["Import settings file…", importSettings], ["Export settings file", () => void exportSettings()]] as const) {
     const entry = button(label, "", () => { menu.remove(); run(); });
     entry.role = "menuitem";
     menu.append(entry);
@@ -1605,8 +1636,8 @@ const welcome = new Welcome({
   linkFolder: linkingSupported() ? () => void linkFolder() : undefined,
   openTui,
   openShell,
-  importSettings,
-  exportSettings: () => void exportSettings(),
+  importSettings: () => datasets.pipelines.chooseFile(),
+  exportSettings: () => void saveTuiAsPipeline(pipelinesHost),
   found: () => [...recogniser.found.values()].sort((a, b) => b.changed - a.changed),
   card: (found) => guide.card(found),
   pending: () => recogniser.pending,

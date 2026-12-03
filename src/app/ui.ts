@@ -143,3 +143,42 @@ export function askChoice<T extends string>(message: string, choices: { label: s
     made[made.length - 1]?.focus();
   });
 }
+
+/** Asks for a line of text in a small dialog; undefined when it is cancelled (Escape). */
+export function askText(message: string, initial = "", confirm = "OK"): Promise<string | undefined> {
+  return new Promise((resolve) => {
+    const dialog = document.createElement("dialog");
+    dialog.className = "ask";
+    const text = document.createElement("p");
+    text.textContent = message;
+    const input = document.createElement("input");
+    input.type = "text";
+    input.className = "ask-input";
+    input.value = initial;
+    input.setAttribute("aria-label", message);
+    const buttons = document.createElement("div");
+    buttons.className = "ask-buttons";
+    const cancel = document.createElement("button");
+    cancel.type = "button";
+    cancel.textContent = "Cancel";
+    const ok = document.createElement("button");
+    ok.type = "button";
+    ok.className = "primary";
+    ok.textContent = confirm;
+    buttons.append(cancel, ok);
+    dialog.append(text, input, buttons);
+    document.body.append(dialog);
+    const finish = (answer: string | undefined) => {
+      dialog.close();
+      dialog.remove();
+      resolve(answer);
+    };
+    ok.addEventListener("click", () => finish(input.value.trim() || undefined));
+    cancel.addEventListener("click", () => finish(undefined));
+    input.addEventListener("keydown", (event) => { if (event.key === "Enter") finish(input.value.trim() || undefined); });
+    dialog.addEventListener("cancel", (event) => { event.preventDefault(); finish(undefined); });
+    dialog.showModal();
+    input.focus();
+    input.select();
+  });
+}

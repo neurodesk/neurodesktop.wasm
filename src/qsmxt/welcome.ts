@@ -14,9 +14,9 @@ export interface WelcomeHost {
   /** Works in a folder on this computer (linked.ts), when the browser can. */
   linkFolder?(): void;
   openTui(): void;
-  /** Loads a settings file (pipeline_config.toml) into the TUI. */
+  /** Adds a pipeline file to the saved pipelines. */
   importSettings(): void;
-  /** Downloads the TUI's settings as pipeline_config.toml. */
+  /** Saves the TUI's settings as a pipeline. */
   exportSettings(): void;
   openShell(): void;
   /** What QSMxT recognised in /data, newest first. */
@@ -200,7 +200,7 @@ export class Welcome {
     const h = this.host;
     const t = tile("Open the TUI", "Choose every setting, then run", "tui", () => h.openTui(), "tui");
     const links = el("span", "welcome-tile-links");
-    for (const [label, run] of [["Import settings", () => h.importSettings()], ["Export settings", () => h.exportSettings()]] as const) {
+    for (const [label, run] of [["Import pipeline", () => h.importSettings()], ["Save as pipeline", () => h.exportSettings()]] as const) {
       const b = el("button", "welcome-folder", label);
       b.type = "button";
       b.addEventListener("click", (event) => {

@@ -50,6 +50,8 @@ export interface TuiMessage {
   theme?: import("./termstyle.ts").Tokens;
   mask_stats?: TuiMaskStats;
   mask_error?: string;
+  /** A pipeline's settings on the form, as --pipeline names it. */
+  load_pipeline?: string;
   /** The page shows the TUI's NIfTI conversion images (tui_preview). */
   previews?: boolean;
   /** Creates a BIDS dataset: the TUI's NIfTI or DICOM mode with these inputs and output. */
