@@ -5,7 +5,7 @@
  */
 import { FitAddon } from "@xterm/addon-fit";
 import { Terminal, type ILink } from "@xterm/xterm";
-import { Gunzip, zip, type Zippable } from "fflate";
+import { Gunzip } from "fflate";
 import { Explorer } from "../app/explorer.ts";
 import { formatSize, type Entry } from "../app/files.ts";
 import { ask, askChoice, toast, toastChoice } from "../app/ui.ts";
@@ -26,6 +26,7 @@ import { gb, lineOf, MEMORY_WARN_BYTES, planOf, splitScript, splittable } from "
 import { RunView, type RunEvent, type RunState, type RunViewHost } from "./runview.ts";
 import { LinkedFolders, linkingSupported } from "./linked.ts";
 import type { CustomMaskHost } from "./custommasks.ts";
+import { downloadZip as zipDownload, type ZipItem } from "./download.ts";
 import { QcGrid } from "./qcgrid.ts";
 import { DatasetsView } from "./datasets.ts";
 import { TuiPreviewView, type TuiPreview } from "./tuipreview.ts";
@@ -1232,7 +1233,7 @@ function writing(args: string[]): ReturnType<Recogniser["activity"]> | undefined
 /** Every file under `dir`, as a zip download. */
 function downloadZip(dir: string): void {
   const base = dir.split("/").pop() || "results";
-  const paths: string[] = [];
+  const items: ZipItem[] = [];
   let skipped = 0;
   for (const [path] of vfs.walk(dir)) {
     // The intermediate images (workflow/, hundreds of MB) stay out; their records and graphs go in.
@@ -1240,38 +1241,15 @@ function downloadZip(dir: string): void {
       skipped++;
       continue;
     }
-    paths.push(path);
+    items.push({ path, name: `${base}/${path.slice(dir.length + 1)}` });
   }
   const name = base === "qsmxt" ? `${dir.split("/").slice(-3, -2)[0] ?? "qsmxt"}-qsmxt-results` : base;
-  zipFiles(paths, dir, base, name, skipped ? `, without the ${skipped} intermediate images in workflow/` : "");
+  void zipDownload(downloadHost, items, name, skipped ? `, without the ${skipped} intermediate images in workflow/` : "");
 }
 
-/**
- * Zips `paths` (under `root`, in a folder `folder` in the zip) as `<name>.zip` and downloads it.
- * Compressed off the main thread (fflate's workers), which serves QSMxT's file calls meanwhile.
- */
-function zipFiles(paths: string[], root: string, folder: string, name: string, note = ""): void {
-  const files: Zippable = {};
-  for (const path of paths) {
-    const node = vfs.lookup(path);
-    if (node?.kind !== "file") continue;
-    files[`${folder}/${path.slice(root.length + 1)}`] = [node.data.subarray(0, node.size), { level: /\.(gz|png|zip|nii)$/i.test(path) || node.size > 8 << 20 ? 0 : 6 }];
-  }
-  const count = Object.keys(files).length;
-  if (!count) return toast(`Nothing to download in ${root} yet.`, "info");
-  toast(`Preparing ${count} files from ${root}${note}…`, "info");
-  zip(files, (error, data) => {
-    if (error) return toast(`Could not make the zip: ${error.message}`);
-    const link = document.createElement("a");
-    link.href = blobUrl(data, "application/zip");
-    link.download = `${name}.zip`;
-    link.click();
-    setTimeout(() => URL.revokeObjectURL(link.href), 30_000);
-    toast(`Downloading ${name}.zip (${count} files, ${formatSize(data.length)})`, "info");
-  });
-}
+const downloadHost = { vfs, note: (text: string, kind: "info" | "error" = "info") => toast(text, kind) };
 
-/** One run's results: its outputs and its workflow records (the run view's "Download this run"). */
+/** One run's results (of several): the same download, of its outputs and records only. */
 function downloadRun(state: RunState, run: string): void {
   // Its published outputs (the intermediate images stay out, as in "Download all").
   const outputs = state.outputs.filter((o) => o.run === run && o.published).map((o) => o.path);
@@ -1279,7 +1257,9 @@ function downloadRun(state: RunState, run: string): void {
   const records = workflow ? [...vfs.walk(workflow)].map(([p]) => p).filter((p) => !/\.nii(\.gz)?$/i.test(p)) : [];
   if (!outputs.length) return toast(`${run} has no outputs yet.`, "info");
   const dataset = state.bidsDir.split("/").pop() || "qsmxt";
-  zipFiles([...new Set([...outputs, ...records])], state.outputDir, `${dataset}-${run}`, `${dataset}-${run}`);
+  const folder = `${dataset}-${run}`;
+  const items = [...new Set([...outputs, ...records])].map((path) => ({ path, name: `${folder}/${path.slice(state.outputDir.length + 1)}` }));
+  void zipDownload(downloadHost, items, folder);
 }
 
 /** A NIfTI file's header, gunzipped as far as needed. */
