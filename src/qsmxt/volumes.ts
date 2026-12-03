@@ -18,6 +18,8 @@ export function layerStyle(kind: string | undefined, overlay: boolean): Partial<
 export interface LayeredView extends View {
   /** Shows these layers, the first at the bottom. */
   set(layers: Layer[]): void;
+  /** Runs `work` once the view is attached (after the loads before it). */
+  ready(work: (nv: import("@niivue/niivue").Niivue) => void): void;
 }
 
 export function layeredView(initial: Layer[] = []): LayeredView {
@@ -36,6 +38,7 @@ export function layeredView(initial: Layer[] = []): LayeredView {
       if (pending) pending = layers;
       else void view.load(layers);
     },
+    ready: (work) => void view.whenReady(work),
     dispose: () => {
       pending = undefined;
       view.dispose();

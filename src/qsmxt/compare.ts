@@ -24,77 +24,11 @@ export interface Candidate {
   source: string;
 }
 
-/** At most this many panes: each is a WebGL context, and a browser keeps about 16. */
-export const MAX_PANES = 6;
 
 /** A short name for a pane: what it is, of which run, from where. */
 function title(c: Candidate): string {
   const echo = c.output.path.match(/_echo-(\d+)_/)?.[1];
   return `${c.output.label}${echo ? ` (echo ${echo})` : ""} · ${c.output.run.replace(/_/g, " · ")}`;
-}
-
-/**
- * Asks which outputs to compare (checkboxes, grouped by where they are from); `picked` are ticked
- * to begin with. Resolves with two or more, or undefined when cancelled.
- */
-export function chooseOutputs(candidates: Candidate[], picked: Set<string>): Promise<Candidate[] | undefined> {
-  return new Promise((resolve) => {
-    const dialog = el("dialog", "ask compare-choose");
-    dialog.append(el("p", "", `Compare which outputs? Pick 2 to ${MAX_PANES}.`));
-    const list = el("div", "compare-list");
-    const boxes: [HTMLInputElement, Candidate][] = [];
-    const bySource = new Map<string, Candidate[]>();
-    for (const c of candidates) bySource.set(c.source, [...(bySource.get(c.source) ?? []), c]);
-    for (const [source, items] of bySource) {
-      const group = el("fieldset", "compare-group");
-      group.append(el("legend", "", source));
-      for (const c of items) {
-        const label = el("label", "compare-item");
-        const box = el("input");
-        box.type = "checkbox";
-        box.checked = picked.has(c.output.path);
-        label.title = c.output.path;
-        label.append(box, el("span", "", title(c)));
-        group.append(label);
-        boxes.push([box, c]);
-      }
-      list.append(group);
-    }
-    const buttons = el("div", "ask-buttons");
-    const cancel = el("button", "", "Cancel");
-    cancel.type = "button";
-    const ok = el("button", "primary", "Compare");
-    ok.type = "button";
-    const count = el("span", "compare-count");
-    const update = () => {
-      const n = boxes.filter(([b]) => b.checked).length;
-      ok.disabled = n < 2 || n > MAX_PANES;
-      count.textContent = n > MAX_PANES ? `${n} picked: at most ${MAX_PANES}` : `${n} picked`;
-    };
-    for (const [b] of boxes) b.addEventListener("change", update);
-    buttons.append(count, cancel, ok);
-    dialog.append(list, buttons);
-    document.body.append(dialog);
-    const finish = (answer: Candidate[] | undefined) => {
-      dialog.close();
-      dialog.remove();
-      resolve(answer);
-    };
-    ok.addEventListener("click", () => finish(boxes.filter(([b]) => b.checked).map(([, c]) => c)));
-    cancel.addEventListener("click", () => finish(undefined));
-    dialog.addEventListener("cancel", (event) => { event.preventDefault(); finish(undefined); });
-    dialog.addEventListener("click", (event) => { if (event.target === dialog) finish(undefined); });
-    update();
-    dialog.showModal();
-    ok.focus();
-  });
-}
-
-/** The outputs to tick first: the one shown, and the same output of every other run and view. */
-export function preselect(candidates: Candidate[], current: Output | undefined): Set<string> {
-  if (!current) return new Set();
-  const same = candidates.filter((c) => c.output.kind === current.kind && c.output.label === current.label);
-  return new Set([current.path, ...same.map((c) => c.output.path)].slice(0, MAX_PANES));
 }
 
 export class CompareView implements View {
@@ -157,6 +91,11 @@ export class CompareView implements View {
 
   shown(): void {
     for (const p of this.panes) p.view.shown();
+  }
+
+  /** Runs `work` on each pane's viewer once it is attached (the run view's viewer settings). */
+  eachViewer(work: (nv: import("@niivue/niivue").Niivue) => void): void {
+    for (const p of this.panes) void p.view.whenReady(work);
   }
 
   get niivue(): View["niivue"] {

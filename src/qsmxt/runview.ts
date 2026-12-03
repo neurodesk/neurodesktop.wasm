@@ -5,13 +5,17 @@
  * methods text QSMxT wrote.
  */
 import { MaskControl } from "./maskcontrol.ts";
-import DOMPurify from "dompurify";
-import { marked } from "marked";
 import type { View } from "../app/viewers.ts";
 import type { Vfs } from "./vfs.ts";
 import { layeredView, layerStyle, type Layer } from "./volumes.ts";
 import { Probe } from "./probe.ts";
 import { gb } from "./split.ts";
+import { CompareView } from "./compare.ts";
+import { popupMenu, runLabel, RunSelector } from "./runhead.ts";
+import { methodsPanel, pipelinePanel, seconds } from "./runtabs.ts";
+import { ViewerLook } from "./viewerlook.ts";
+
+export { seconds };
 
 export interface RunEvent {
   event: string;
@@ -71,6 +75,11 @@ export interface RunState {
   /** Each run's estimated peak memory (`run_started`), and what it took, by run. */
   memory?: Record<string, number>;
   peaks?: Record<string, number>;
+  /**
+   * Which variant of the pipeline these results are (a sweep's), when there are several: results
+   * are keyed by dataset, variant and run. Undefined for a plain run.
+   */
+  variant?: string;
 }
 
 /** Outputs a viewer shows as the run goes. */
@@ -91,8 +100,6 @@ export interface RunViewHost {
   tuiSection?(section: string): void;
   /** A short note for the user. */
   note?(text: string): void;
-  /** Compares outputs side by side, starting from `current` (compare.ts). */
-  compare?(current: Output | undefined): void;
 }
 
 /**
@@ -135,10 +142,6 @@ function el<K extends keyof HTMLElementTagNameMap>(tag: K, className = "", text 
   if (className) element.className = className;
   if (text) element.textContent = text;
   return element;
-}
-
-export function seconds(s: number): string {
-  return s < 60 ? `${s.toFixed(1)} s` : `${Math.floor(s / 60)} min ${Math.round(s % 60)} s`;
 }
 
 /** The χ map among a run's outputs: the published one, else the last. */
@@ -186,12 +189,29 @@ function groupOutputs(outputs: Output[]): OutputGroup[] {
   return groups;
 }
 
-/** The panel of one run: summary card, live viewer, steps and outputs. */
+/** The colours of the masks drawn over an image, in the order they are turned on. */
+const MASK_COLOURS = ["red", "green", "blue", "violet", "warm"];
+
+type Tab = "images" | "pipeline" | "methods";
+
+/**
+ * One run's (or a dataset's runs') results, as they happen or read back: a compact header (the
+ * dataset, the subject/run selector, how it went, Download), then tabs: Images (the viewer and the
+ * steps with their outputs), Pipeline (times, warnings, the pipeline graph) and Methods.
+ *
+ * In Images, a click on an output shows it; a click on a mask turns it on or off over the image
+ * (several at once, each in its colour); Ctrl/Shift-click puts several outputs side by side
+ * (linked), and the selector's ⇆ puts another run's same output beside this one's.
+ */
 export class RunView implements View {
   readonly element = el("div", "run-view");
   readonly state: RunState;
   private readonly viewer = layeredView();
-  private readonly summary = el("div", "run-summary");
+  private readonly head = el("div", "run-head");
+  private readonly errors = el("div", "run-errors");
+  private readonly tabs = el("div", "run-tabs");
+  private readonly panels: Record<Tab, HTMLElement> = { images: el("div", "run-body"), pipeline: el("div", "run-tab-panel"), methods: el("div", "run-tab-panel") };
+  private tab: Tab = "images";
   /** The steps as a timeline, each with the outputs it made under it. */
   private readonly timeline = el("ol", "run-timeline");
   private readonly followBox = el("input");
@@ -199,19 +219,24 @@ export class RunView implements View {
   private readonly echoes = new Map<string, number>();
   private readonly caption = el("div", "run-caption");
   private readonly captionText = el("span", "run-caption-text");
-  /** The mask over the image: shown or not, and how strongly; kept while outputs change. */
+  private readonly stage = el("div", "run-stage");
+  /** The masks' look over the image: shown or not, and how strongly. */
   private readonly maskControl = new MaskControl("qsmxt-run-mask", { visible: true, opacity: 0.35 }, () => this.applyMask());
-  /** The mask's layer in the viewer, when one is drawn over an image. */
-  private maskLayer: number | undefined;
-  /** The value under the crosshair and the ROI's statistics. */
-  private readonly probe: Probe | undefined;
+  private readonly look = new ViewerLook(() => this.applyLook());
+  private readonly selector: RunSelector;
+  /** The mask layers' indices in the viewer. */
+  private maskLayers: number[] = [];
   private following = true;
   private base: Output | undefined;
-  private mask: Output | undefined;
+  /** The masks drawn over the image, in the order they were turned on. */
+  private masks: Output[] = [];
+  /** Outputs side by side (Ctrl/Shift-click, or ⇆), when there are two or more. */
+  private compared: Output[] = [];
+  private compare: CompareView | undefined;
+  private readonly probe: Probe | undefined;
 
   /** The run (subject, session, acquisition) shown, when there are several. */
   private selected: string | undefined;
-  private readonly picker = el("div", "run-picker");
   /** The timeline's rows as last made, by step, with what they showed. */
   private rows = new Map<string, { sig: string; item: HTMLElement }>();
   private pickerStatuses = "";
@@ -229,8 +254,11 @@ export class RunView implements View {
     } : start;
     this.selected = this.state.runs[0];
     this.element.tabIndex = -1;
-    // [ and ]: the previous and next subject (run), while this view is in front and the keys are
-    // not typing somewhere (a row clicked is rebuilt, so focus may be back on the page itself).
+    this.selector = new RunSelector({
+      runs: () => this.state.runs, status: (r) => runStatus(this.state, r), selected: () => this.selected,
+      pick: (r) => this.select(r), compare: (r) => this.compareWithRun(r),
+    });
+    // [ and ]: the previous and next run, while this view is in front and the keys are not typing.
     this.onKey = (event: KeyboardEvent) => {
       if (event.key !== "[" && event.key !== "]") return;
       const active = document.activeElement;
@@ -238,9 +266,47 @@ export class RunView implements View {
       if (!here || !this.element.isConnected || !this.element.offsetParent) return;
       if ((event.target as HTMLElement).closest?.("input, select, textarea, .xterm")) return;
       event.preventDefault();
-      this.step(event.key === "]" ? 1 : -1);
+      this.selector.step(event.key === "]" ? 1 : -1);
     };
     document.addEventListener("keydown", this.onKey);
+    this.buildImages();
+    for (const [tab, label] of [["images", "Images"], ["pipeline", "Pipeline"], ["methods", "Methods"]] as const) {
+      const b = el("button", "run-tab", label);
+      b.type = "button";
+      b.role = "tab";
+      b.dataset.tab = tab;
+      b.addEventListener("click", () => this.showTab(tab));
+      this.tabs.append(b);
+    }
+    this.tabs.role = "tablist";
+    this.errors.hidden = true;
+    this.element.append(this.head, this.errors, this.tabs, this.panels.images, this.panels.pipeline, this.panels.methods);
+    if (this.viewer.niivue) {
+      this.probe = new Probe(this.viewer.niivue, {
+        units: () => this.base?.units ?? undefined,
+        quantity: () => (this.base?.kind === "chi" ? "χ" : undefined),
+        maskLayer: () => this.maskLayers[0],
+        showMask: () => {
+          const mask = this.state.outputs.filter((o) => o.kind === "mask" && o.run === this.base?.run && NIFTI.test(o.path)).pop();
+          if (!this.base || !mask) return false;
+          this.toggleMask(mask, true);
+          return true;
+        },
+      });
+      this.caption.append(this.probe.element);
+    }
+    this.caption.append(this.look.element);
+    this.captionText.textContent = this.state.saved ? "" : `Running QSM on ${this.state.runs.length > 1 ? `${this.state.runs.length} runs` : runLabel(this.state.runs[0] ?? "")}: the viewer shows each output as it is written.`;
+    this.renderHead();
+    this.showTab("images");
+    if (this.state.saved) {
+      this.renderSteps();
+      this.finish();
+    }
+  }
+
+  /** The Images tab: the viewer with its caption, and the steps with their outputs. */
+  private buildImages(): void {
     const side = el("div", "run-side");
     const head = el("div", "run-side-head");
     const follow = el("label", "run-follow");
@@ -251,125 +317,108 @@ export class RunView implements View {
     follow.append(this.followBox, el("span", "switch"), el("span", "", "Follow the run"));
     head.append(el("h3", "", "Steps and outputs"), follow);
     if (this.state.saved) follow.hidden = true;
-    this.picker.hidden = true;
     this.details.hidden = true;
-    side.append(head, this.picker, this.timeline, this.details);
+    side.append(head, this.timeline, this.details);
     const main = el("div", "run-main");
     this.maskControl.element.hidden = true;
     this.caption.append(this.captionText, this.maskControl.element);
-    if (this.viewer.niivue) {
-      this.probe = new Probe(this.viewer.niivue, {
-        units: () => this.base?.units ?? undefined,
-        quantity: () => (this.base?.kind === "chi" ? "χ" : undefined),
-        maskLayer: () => this.maskLayer,
-        showMask: () => {
-          const run = this.base?.run;
-          const mask = this.state.outputs.filter((o) => o.kind === "mask" && o.run === run && NIFTI.test(o.path)).pop();
-          if (!this.base || !mask) return false;
-          this.show(mask);
-          return true;
-        },
+    this.stage.append(this.viewer.element);
+    main.append(this.caption, this.stage);
+    this.panels.images.append(main, side);
+  }
+
+  private showTab(tab: Tab): void {
+    this.tab = tab;
+    for (const b of this.tabs.querySelectorAll<HTMLButtonElement>(".run-tab")) {
+      const on = b.dataset.tab === tab;
+      b.classList.toggle("on", on);
+      b.setAttribute("aria-selected", String(on));
+    }
+    for (const [name, panel] of Object.entries(this.panels)) panel.hidden = name !== tab;
+    if (tab === "pipeline") this.panels.pipeline.replaceChildren(pipelinePanel(this.host.vfs, this.state, this.selected));
+    if (tab === "methods") this.panels.methods.replaceChildren(methodsPanel(this.host.vfs, this.state, (t) => this.host.note?.(t)));
+    if (tab === "images") this.shown();
+  }
+
+  /** The header: the dataset, the run selector, how it went, Download. */
+  private renderHead(): void {
+    const s = this.state;
+    const name = el("span", "run-head-name", (s.bidsDir || s.outputDir).replace(/^\/data\//, ""));
+    name.title = s.outputDir;
+    const parts: HTMLElement[] = [name, this.selector.element];
+    if (s.variant) parts.splice(1, 0, el("span", "run-badge", s.variant));
+    const statuses = s.runs.map((r) => runStatus(s, r));
+    const failed = statuses.filter((x) => x === "failed").length;
+    const done = statuses.filter((x) => x === "done").length;
+    let verdict = "";
+    if (s.finished && !s.saved) verdict = s.runs.length > 1 ? `${done} of ${s.runs.length} done${failed ? ` · ${failed} failed` : ""} · ${seconds(s.finished.seconds)}` : s.finished.ok ? `Done in ${seconds(s.finished.seconds)}` : "Failed";
+    else if (!s.finished) verdict = s.runs.length > 1 ? `${done} of ${s.runs.length} done` : "Running…";
+    if (verdict) parts.push(el("span", `run-verdict ${failed ? (done ? "partial" : "failed") : s.finished ? "ok" : ""}`, verdict));
+    // The run shown's memory: estimated, and what it took (quietly).
+    const run = this.selected ?? s.runs[0];
+    const est = run ? s.memory?.[run] : undefined;
+    const peak = run ? s.peaks?.[run] : undefined;
+    if (est || peak) parts.push(el("span", "run-memory", [est ? `est. ${gb(est)}` : "", peak ? `took ${gb(peak)}` : ""].filter(Boolean).join(" · ")));
+    parts.push(el("span", "run-head-gap"));
+    if (s.outputDir && s.finished) {
+      const download = el("button", "run-head-button", "Download ▾");
+      download.type = "button";
+      download.setAttribute("aria-haspopup", "menu");
+      download.addEventListener("click", () => {
+        const items: [string, () => void][] = [];
+        if (run && this.host.downloadRun && s.runs.length > 1) items.push([`This run (${runLabel(run)})`, () => this.host.downloadRun?.(s, run)]);
+        items.push([s.runs.length > 1 ? `All runs (${s.runs.length})` : `Results (${runLabel(run ?? "")})`, () => this.host.download(s.outputDir)]);
+        popupMenu(download, items);
       });
-      this.caption.append(this.probe.element);
+      parts.push(download);
     }
-    main.append(this.caption, this.viewer.element);
-    const body = el("div", "run-body");
-    body.append(main, side);
-    this.summary.hidden = true;
-    this.element.append(this.summary, body);
-    this.captionText.textContent = this.state.saved ? "" : `Running QSM on ${this.state.runs.join(", ")}: the viewer shows each output as it is written.`;
-    this.renderPicker();
-    if (this.state.saved) {
-      this.renderSteps();
-      this.finish();
-    }
-  }
-
-  /** The subject (run) picker, when there are several: previous, a list (with a filter when long), next. */
-  private renderPicker(): void {
-    const runs = this.state.runs;
-    this.picker.hidden = runs.length < 2;
-    if (runs.length < 2) return;
-    const prev = el("button", "run-picker-step", "‹");
-    prev.type = "button";
-    prev.title = "Previous ( [ )";
-    prev.addEventListener("click", () => this.step(-1));
-    const next = el("button", "run-picker-step", "›");
-    next.type = "button";
-    next.title = "Next ( ] )";
-    next.addEventListener("click", () => this.step(1));
-    const select = el("select", "run-picker-select");
-    select.title = "The subject, session and acquisition shown";
-    const fill = (filter = "") => {
-      const mark: Record<RunStatus, string> = { done: "✓", running: "●", queued: "○", failed: "✗" };
-      select.replaceChildren(...runs.filter((r) => r.toLowerCase().includes(filter.toLowerCase()) || r === this.selected).map((r) => {
-        const status = runStatus(this.state, r);
-        const o = el("option", "", `${this.state.saved && status === "done" ? "" : `${mark[status]} `}${r.replace(/_/g, " · ")}`);
-        o.title = status;
-        o.value = r;
-        return o;
-      }));
-      select.value = this.selected ?? "";
-    };
-    fill();
-    select.addEventListener("change", () => this.select(select.value));
-    const row = el("div", "run-picker-row");
-    row.append(prev, select, next);
-    const children: HTMLElement[] = [row];
-    if (runs.length > 8) {
-      const filter = el("input", "run-picker-filter");
-      filter.type = "search";
-      filter.placeholder = `Filter ${runs.length} runs`;
-      filter.addEventListener("input", () => fill(filter.value));
-      children.push(filter);
-    }
-    this.picker.replaceChildren(...children);
-  }
-
-  private step(delta: number): void {
-    const runs = this.state.runs;
-    if (runs.length < 2) return;
-    const i = Math.max(0, runs.indexOf(this.selected ?? runs[0]));
-    this.select(runs[(i + delta + runs.length) % runs.length]);
+    this.head.replaceChildren(...parts);
+    this.selector.render();
+    // Why each failed run failed (or the run as a whole, without per-run events).
+    const errors = s.runs.map((r) => [r, s.done?.[r]?.error] as const).filter(([, e]) => e);
+    const lines = errors.map(([r, e]) => el("p", "run-error", `${runLabel(r)}: ${e}`));
+    if (!errors.length && s.finished && !s.finished.ok && s.finished.error) lines.push(el("p", "run-error", s.finished.error));
+    this.errors.hidden = !lines.length;
+    if (lines.length > 3) {
+      const box = el("details", "run-error-box");
+      box.append(el("summary", "", `${lines.length} runs failed`), ...lines);
+      this.errors.replaceChildren(box);
+    } else this.errors.replaceChildren(...lines);
   }
 
   /**
    * Shows run `run`, with the same kind of output as before (the same step and name, and echo),
-   * and the same mask over it, so runs can be flicked through to compare.
+   * and the same masks over it, so runs can be flicked through to compare.
    */
   private select(run: string): void {
     if (run === this.selected) return;
-    const same = (o: Output | undefined) => o && this.state.outputs.find((x) => x.run === run && x.step === o.step && x.label === o.label
-      && echoOf(x.path) === echoOf(o.path) && x.units === o.units);
-    const base = same(this.base);
-    const mask = same(this.mask);
+    const base = this.sameIn(run, this.base);
+    const masks = this.masks.map((m) => this.sameIn(run, m)).filter((m): m is Output => !!m);
     this.selected = run;
-    const select = this.picker.querySelector<HTMLSelectElement>(".run-picker-select");
-    if (select) select.value = run;
     this.following = false;
     this.followBox.checked = false;
-    const picked = this.selectedOutput;
+    this.leaveCompare();
     this.base = base;
-    this.mask = mask;
-    const shown = base ?? mask ?? chiMap(this.state, run) ?? [...this.state.outputs].reverse().find((o) => o.run === run && NIFTI.test(o.path) && SHOWN.has(o.kind));
+    this.masks = masks;
+    const shown = base ?? chiMap(this.state, run) ?? [...this.state.outputs].reverse().find((o) => o.run === run && NIFTI.test(o.path) && SHOWN.has(o.kind));
     if (shown) this.show(shown);
     else {
       // Nothing of this run yet: the viewer shows nothing rather than another run's image.
-      this.base = this.mask = this.selectedOutput = undefined;
-      this.maskLayer = undefined;
+      this.base = this.selectedOutput = undefined;
+      this.masks = [];
+      this.maskLayers = [];
       this.maskControl.element.hidden = true;
       this.viewer.set([]);
-      this.captionText.textContent = `${run.replace(/_/g, " · ")}: ${runStatus(this.state, run) === "queued" ? "waiting to start" : "no outputs"}.`;
+      this.captionText.textContent = `${runLabel(run)}: ${runStatus(this.state, run) === "queued" ? "waiting to start" : "no outputs"}.`;
     }
-    if (this.state.finished) this.renderSummary();
-    // The mask over it too (showing a χ map alone clears it), and the same output's details.
-    if (base && mask) this.show(mask);
-    const again = same(picked);
-    if (again && again !== this.selectedOutput) {
-      this.selectedOutput = again;
-      this.renderSteps();
-    }
-    if (!shown) this.renderSteps();
+    this.renderHead();
+    if (this.tab === "pipeline") this.showTab("pipeline");
+    this.renderSteps();
+  }
+
+  /** The output of run `run` like `o` (the same step, name, echo and units). */
+  private sameIn(run: string, o: Output | undefined): Output | undefined {
+    return o && this.state.outputs.find((x) => x.run === run && x.step === o.step && x.label === o.label && echoOf(x.path) === echoOf(o.path) && x.units === o.units);
   }
 
   get niivue(): View["niivue"] {
@@ -383,6 +432,7 @@ export class RunView implements View {
 
   shown(): void {
     this.viewer.shown?.();
+    this.compare?.shown();
   }
 
   private readonly onKey: (event: KeyboardEvent) => void;
@@ -390,6 +440,7 @@ export class RunView implements View {
   dispose(): void {
     document.removeEventListener("keydown", this.onKey);
     this.probe?.dispose();
+    this.compare?.dispose();
     this.viewer.dispose?.();
   }
 
@@ -423,12 +474,11 @@ export class RunView implements View {
         break;
       case "run_memory":
         (s.peaks ??= {})[String(event.run)] = Number(event.peak_bytes);
-        if (s.finished) this.renderSummary();
+        this.renderHead();
         break;
       case "run_done":
         (s.done ??= {})[String(event.run)] = { ok: Boolean(event.ok), error: event.error ? String(event.error) : undefined };
         for (const step of s.steps) if (step.run === event.run && step.seconds === undefined) Object.assign(step, { failed: !event.ok, seconds: 0 });
-        this.renderPicker();
         break;
       case "run_finished":
         s.finished = { ok: Boolean(event.ok), error: event.error ? String(event.error) : undefined, methods: event.methods ? String(event.methods) : undefined, seconds: event.time };
@@ -437,81 +487,155 @@ export class RunView implements View {
         this.finish();
         break;
     }
-    // The picker's marks follow each run's state (queued → running → done).
+    // The selector's marks follow each run's state (queued → running → done).
     const statuses = s.runs.map((r) => runStatus(s, r)).join();
     if (statuses !== this.pickerStatuses) {
       this.pickerStatuses = statuses;
-      this.renderPicker();
+      this.renderHead();
     }
     this.renderSteps();
     this.host.changed(s);
   }
 
-  /** Shows `output` in the viewer: a mask over the image below it, anything else on its own. */
+  /**
+   * Shows `output`: an image as the base (the masks that are on stay over it), a mask turned on
+   * or off over the image.
+   */
   show(output: Output): void {
     if (output.run !== this.selected && this.state.runs.length > 1) {
       // Another run's output (following a run of several): its run is the one shown now.
       if (this.base?.run !== output.run) this.base = undefined;
-      if (this.mask?.run !== output.run) this.mask = undefined;
+      this.masks = this.masks.filter((m) => m.run === output.run);
       this.selected = output.run;
-      const select = this.picker.querySelector<HTMLSelectElement>(".run-picker-select");
-      if (select) select.value = output.run;
+      this.renderHead();
     }
+    this.leaveCompare();
     this.selectedOutput = output;
-    if (output.kind === "mask") this.mask = output;
-    else {
-      this.base = output;
-      if (output.kind === "chi" || output.kind === "field") this.mask = undefined;
-    }
-    const layers: Layer[] = [];
+    if (output.kind === "mask" && this.base) return this.toggleMask(output);
+    this.base = output;
+    this.redraw();
+  }
+
+  /** Turns mask `m` on or off over the image (`on`: on). */
+  private toggleMask(m: Output, on?: boolean): void {
+    const has = this.masks.some((x) => x.path === m.path);
+    if (has && on !== true) this.masks = this.masks.filter((x) => x.path !== m.path);
+    else if (!has) this.masks.push(m);
+    this.selectedOutput = m;
+    this.redraw();
+  }
+
+  /** The image, the masks over it, and the caption. */
+  private redraw(): void {
     const read = (o: Output, overlay: boolean): Layer | undefined => {
       try {
-        const bytes = this.host.vfs.readFile(o.path);
-        return { name: o.path.split("/").pop()!, bytes, ...layerStyle(o.kind, overlay) };
+        return { name: o.path.split("/").pop()!, bytes: this.host.vfs.readFile(o.path), ...layerStyle(o.kind, overlay) };
       } catch {
         return undefined;
       }
     };
+    const layers: Layer[] = [];
     const base = this.base && read(this.base, false);
     if (base) layers.push(base);
-    const mask = this.mask && read(this.mask, !!base);
-    if (mask && base) mask.opacity = this.maskControl.opacity;
-    if (mask) layers.push(mask);
-    if (!layers.length) return;
-    this.maskLayer = mask && base ? layers.length - 1 : undefined;
-    this.maskControl.element.hidden = this.maskLayer === undefined;
-    this.viewer.set(layers);
-    const what = [this.base?.label, this.mask && this.base ? `${this.mask.label} (red)` : this.mask?.label].filter(Boolean).join(" with ");
-    this.captionText.textContent = `${what}${this.base?.units ? ` · ${this.base.units}` : ""} · ${this.base?.run ?? this.mask?.run ?? ""}`;
+    this.maskLayers = [];
+    if (base) {
+      this.masks.forEach((m, i) => {
+        const layer = read(m, true);
+        if (!layer) return;
+        layer.colormap = MASK_COLOURS[i % MASK_COLOURS.length];
+        layer.opacity = this.maskControl.opacity;
+        this.maskLayers.push(layers.length);
+        layers.push(layer);
+      });
+    }
+    this.maskControl.element.hidden = !this.maskLayers.length;
+    if (layers.length) {
+      this.viewer.set(layers);
+      this.viewer.ready((nv) => this.look.apply(nv));
+    }
+    const masks = this.masks.length ? ` with ${this.masks.map((m, i) => `${m.label} (${MASK_COLOURS[i % MASK_COLOURS.length]})`).join(", ")}` : "";
+    this.captionText.textContent = this.base ? `${this.base.label}${masks}${this.base.units ? ` · ${this.base.units}` : ""}` : "";
     this.renderSteps();
   }
 
-  /** The mask control's setting on the mask drawn over the image. */
+  /** The mask control's setting on every mask drawn over the image. */
   private applyMask(): void {
     const nv = this.viewer.niivue;
-    if (this.maskLayer === undefined || !nv || !nv.volumes[this.maskLayer]) return;
-    nv.setOpacity(this.maskLayer, this.maskControl.opacity);
+    if (!nv) return;
+    for (const i of this.maskLayers) if (nv.volumes[i]) nv.setOpacity(i, this.maskControl.opacity);
     nv.updateGLVolume();
+  }
+
+  /** The viewer settings on every viewer shown. */
+  private applyLook(): void {
+    this.viewer.ready((nv) => this.look.apply(nv));
+    this.compare?.eachViewer((nv) => this.look.apply(nv));
+  }
+
+  /** Ctrl/Shift-click: `o` in or out of the outputs shown side by side. */
+  private toggleCompared(o: Output): void {
+    if (!this.compared.length && this.base && this.base.path !== o.path) this.compared = [this.base];
+    this.compared = this.compared.some((x) => x.path === o.path) ? this.compared.filter((x) => x.path !== o.path) : [...this.compared, o];
+    this.showCompared();
+  }
+
+  /** The selector's ⇆: the shown output beside the same output of run `run`. */
+  private compareWithRun(run: string): void {
+    const here = this.base ?? chiMap(this.state, this.selected);
+    const there = this.sameIn(run, here) ?? chiMap(this.state, run);
+    if (!here || !there) return this.host.note?.(`${runLabel(run)} has no output like this one yet.`);
+    this.showTab("images");
+    this.compared = [here, there];
+    this.showCompared();
+  }
+
+  private showCompared(): void {
+    this.compare?.dispose();
+    this.compare = undefined;
+    if (this.compared.length < 2) {
+      this.leaveCompare();
+      return;
+    }
+    this.compare = new CompareView(this.host.vfs, this.compared.map((output) => ({ output, source: runLabel(output.run) })));
+    this.viewer.element.hidden = true;
+    this.stage.append(this.compare.element);
+    this.compare.shown();
+    this.compare.eachViewer((nv) => this.look.apply(nv));
+    this.captionText.textContent = `${this.compared.length} side by side · a plain click shows one again`;
+    this.renderSteps();
+  }
+
+  /** Back to one image. */
+  private leaveCompare(): void {
+    if (!this.compare && !this.compared.length) return;
+    this.compare?.element.remove();
+    this.compare?.dispose();
+    this.compare = undefined;
+    this.compared = [];
+    this.viewer.element.hidden = false;
+    this.viewer.shown?.();
   }
 
   /** What a process that ran every run of this view took (a run not split into processes). */
   recordPeak(bytes: number): void {
     const s = this.state;
     for (const run of s.runs) (s.peaks ??= {})[run] = Math.max(s.peaks[run] ?? 0, bytes);
-    if (s.finished) this.renderSummary();
+    this.renderHead();
   }
 
-  /** Stops following: the user picked an output. */
-  private pick(output: Output): void {
+  /** A click on an output: shows it (a mask on or off); with Ctrl or Shift, side by side. */
+  private pick(output: Output, event?: MouseEvent): void {
     this.following = false;
     this.followBox.checked = false;
+    if (event && (event.ctrlKey || event.metaKey || event.shiftKey) && NIFTI.test(output.path)) return this.toggleCompared(output);
     this.show(output);
   }
 
   /** The steps, each with the outputs it made (per-echo ones as one row with echo chips). */
   private renderSteps(): void {
     const s = this.state;
-    const shown = new Set([this.base?.path, this.mask?.path].filter(Boolean));
+    const shown = new Set([this.base?.path, ...this.masks.map((m) => m.path)].filter(Boolean));
+    const compared = new Set(this.compared.map((o) => o.path));
     const used = new Set<Output>();
     const only = s.runs.length > 1 ? this.selected : undefined;
     // Outputs by step, once (not a scan of every output per step).
@@ -522,13 +646,13 @@ export class RunView implements View {
     }
     const kept = new Map<string, { sig: string; item: HTMLElement }>();
     // A step's row is made again only when what it shows changed (its state, time, outputs, the
-    // output shown, an echo picked); otherwise the row already on the page is kept.
+    // outputs shown or compared, an echo picked); otherwise the row already on the page is kept.
     const item = (key: string, step: Step | undefined, outputs: Output[]) => {
       const sig = JSON.stringify([step?.label, step?.seconds, step?.failed, step?.cached, outputs.map((o) => o.path),
-        outputs.filter((o) => shown.has(o.path)).map((o) => o.path), outputs.map((o) => this.echoes.get(`${o.step}:${o.label}`)),
-        this.selectedOutput && outputs.includes(this.selectedOutput)]);
+        outputs.filter((o) => shown.has(o.path) || compared.has(o.path)).map((o) => [o.path, shown.has(o.path), compared.has(o.path)]),
+        outputs.map((o) => this.echoes.get(`${o.step}:${o.label}`)), this.selectedOutput && outputs.includes(this.selectedOutput)]);
       const old = this.rows.get(key);
-      const made = old?.sig === sig ? old : { sig, item: this.stepItem(step, outputs, shown) };
+      const made = old?.sig === sig ? old : { sig, item: this.stepItem(step, outputs, shown, compared) };
       kept.set(key, made);
       return made.item;
     };
@@ -569,7 +693,7 @@ export class RunView implements View {
     this.details.replaceChildren(el("strong", "", o.label), text);
   }
 
-  private stepItem(step: Step | undefined, outputs: Output[], shown: Set<string | undefined>): HTMLElement {
+  private stepItem(step: Step | undefined, outputs: Output[], shown: Set<string | undefined>, compared: Set<string>): HTMLElement {
     const state = !step ? "done" : step.failed ? "failed" : step.seconds === undefined ? "running" : step.cached ? "cached" : "done";
     const item = el("li", `run-step ${state}`);
     const head = el("div", "run-step-head");
@@ -581,35 +705,46 @@ export class RunView implements View {
     item.append(head);
     if (outputs.length) {
       const list = el("ul", "run-step-outputs");
-      list.append(...groupOutputs(outputs).map((g) => this.outputRow(g, shown)));
+      list.append(...groupOutputs(outputs).map((g) => this.outputRow(g, shown, compared)));
       item.append(list);
     }
     return item;
   }
 
   /** One output (or one per-echo group) as a row: icon, name, echo chips, badges, actions. */
-  private outputRow(group: OutputGroup, shown: Set<string | undefined>): HTMLElement {
+  private outputRow(group: OutputGroup, shown: Set<string | undefined>, compared: Set<string>): HTMLElement {
     const { outputs, label, key } = group;
     const echoes = outputs.map((o) => echoOf(o.path));
     const isEchoGroup = outputs.length > 1 && echoes.every((e) => e !== undefined);
     const picked = isEchoGroup ? (this.echoes.get(key) ?? echoes[0]!) : undefined;
     const current = outputs.find((o) => shown.has(o.path));
+    const inCompare = outputs.some((o) => compared.has(o.path));
     const main = isEchoGroup ? outputs[echoes.indexOf(picked!)] ?? outputs[0] : outputs[0];
     const final = main.kind === "chi" && main.published;
-    const row = el("li", `run-output${current ? " current" : ""}${final ? " final" : ""}`);
+    const isMask = main.kind === "mask";
+    const maskOn = isMask && this.masks.findIndex((m) => m.path === main.path);
+    const row = el("li", `run-output${current && !this.compared.length ? " current" : ""}${inCompare ? " compared" : ""}${final ? " final" : ""}`);
     row.dataset.kind = main.kind;
     row.dataset.label = label;
     const open = el("button", "run-output-main");
     open.type = "button";
-    open.title = main.path;
+    open.title = `${main.path}${NIFTI.test(main.path) ? `\n${isMask ? "Click: on or off over the image" : "Click: show"} · Ctrl/Shift-click: side by side` : ""}`;
     const icon = el("span", "run-output-icon");
-    icon.innerHTML = main.kind === "mask"
-      ? '<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8"/><path d="M12 4a8 8 0 0 0 0 16z" fill="currentColor" stroke="none" opacity=".45"/></svg>'
-      : '<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="4" width="16" height="16" rx="3"/><path d="M4 12h16M12 4v16" opacity=".5"/></svg>';
+    const on = typeof maskOn === "number" && maskOn >= 0;
+    if (isMask) {
+      icon.classList.toggle("on", on);
+      if (on) icon.style.color = `var(--mask-${MASK_COLOURS[maskOn % MASK_COLOURS.length]})`;
+      icon.innerHTML = on
+        ? '<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8" fill="currentColor" fill-opacity=".55"/></svg>'
+        : '<svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8"/></svg>';
+      open.setAttribute("aria-pressed", String(on));
+    } else {
+      icon.innerHTML = '<svg viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="4" width="16" height="16" rx="3"/><path d="M4 12h16M12 4v16" opacity=".5"/></svg>';
+    }
     open.append(icon, el("span", "run-output-label", isEchoGroup ? `${label} · ${outputs.length} echoes` : label));
     if (final) open.append(el("span", "run-badge accent", "χ map"));
     else if (main.published) open.append(el("span", "run-badge", "result"));
-    open.addEventListener("click", () => (NIFTI.test(main.path) ? this.pick(main) : this.host.openFile(main.path)));
+    open.addEventListener("click", (event) => (NIFTI.test(main.path) ? this.pick(main, event) : this.host.openFile(main.path)));
     row.append(open);
     const tools = el("span", "run-output-tools");
     if (isEchoGroup) {
@@ -618,16 +753,16 @@ export class RunView implements View {
         const chip = el("button", `run-echo${shown.has(o.path) ? " current" : ""}`, String(echoes[i]));
         chip.type = "button";
         chip.title = `Echo ${echoes[i]}`;
-        chip.addEventListener("click", () => {
+        chip.addEventListener("click", (event) => {
           this.echoes.set(key, echoes[i]!);
-          this.pick(o);
+          this.pick(o, event);
         });
         chips.append(chip);
       });
       row.append(chips);
     }
     // Tune: only the Masking step's own mask, which its settings make.
-    if (main.kind === "mask" && main.step === "mask" && NIFTI.test(main.path) && this.host.tuneMask) {
+    if (isMask && main.step === "mask" && NIFTI.test(main.path) && this.host.tuneMask) {
       const tune = el("button", "run-tune", "Tune");
       tune.type = "button";
       tune.title = "Load this run's settings into the TUI's Masking section and preview its mask beside it";
@@ -647,9 +782,9 @@ export class RunView implements View {
 
   private finish(): void {
     const s = this.state;
-    this.renderSummary();
+    this.renderHead();
     const chi = chiMap(s, s.runs.length > 1 ? this.selected : undefined);
-    // The run lands on its χ map (the run shown's), at the top of the tab.
+    // The run lands on its χ map (the run shown's).
     if (chi) {
       this.following = true;
       this.followBox.checked = true;
@@ -659,91 +794,7 @@ export class RunView implements View {
         this.followBox.checked = false;
       }
     }
-    this.element.scrollTop = 0;
-    if (!s.saved) this.captionText.textContent = s.finished!.ok ? `Finished: ${this.captionText.textContent}` : this.captionText.textContent;
-  }
-
-  /** The card above: how it went, downloads, the run shown's timings, warnings and methods. */
-  private renderSummary(): void {
-    const s = this.state;
-    const f = s.finished!;
-    this.summary.hidden = false;
-    const statuses = s.runs.map((r) => runStatus(s, r));
-    const failed = statuses.filter((x) => x === "failed").length;
-    const done = statuses.filter((x) => x === "done").length;
-    const head = el("div", `run-summary-head ${failed ? (done ? "partial" : "failed") : "ok"}`);
-    const name = s.outputDir.replace(/^\/data\//, "");
-    const verdict = s.saved ? `Results · ${name}${s.runs.length > 1 ? ` · ${s.runs.length} runs` : ""}`
-      : s.runs.length > 1 ? `${done} of ${s.runs.length} runs done${failed ? ` · ${failed} failed` : ""} · ${seconds(f.seconds)}`
-        : f.ok ? `Done in ${seconds(f.seconds)}` : "QSM failed";
-    head.append(el("strong", "", verdict));
-    // The run shown's memory: estimated, and what it took (quietly).
-    const run = this.selected ?? s.runs[0];
-    const est = run ? s.memory?.[run] : undefined;
-    const peak = run ? s.peaks?.[run] : undefined;
-    if (est || peak) head.append(el("span", "run-memory", [est ? `est. ${gb(est)}` : "", peak ? `took ${gb(peak)}` : ""].filter(Boolean).join(" · ")));
-    const actions = el("span", "run-summary-actions");
-    const chi = chiMap(s, s.runs.length > 1 ? this.selected : undefined);
-    const add = (label: string, run: () => void) => {
-      const b = el("button", "", label);
-      b.type = "button";
-      b.addEventListener("click", run);
-      actions.append(b);
-    };
-    if (chi) add("View χ map", () => { const c = chiMap(s, this.selected) ?? chi; this.show(c); });
-    if (this.host.compare) add("Compare…", () => this.host.compare?.(this.current));
-    if (s.outputDir) add(s.runs.length > 1 ? "Download all" : "Download results", () => this.host.download(s.outputDir));
-    if (s.runs.length > 1 && this.host.downloadRun) add("Download this run", () => this.host.downloadRun?.(s, this.selected ?? s.runs[0]));
-    head.append(actions);
-    this.summary.replaceChildren(head);
-    // Why each failed run failed (or the run as a whole, without per-run events).
-    const errors = s.runs.map((r) => [r, s.done?.[r]?.error] as const).filter(([, e]) => e);
-    for (const [r, e] of errors) this.summary.append(el("p", "run-error", `${r.replace(/_/g, " · ")}: ${e}`));
-    if (!errors.length && !f.ok && f.error) this.summary.append(el("p", "run-error", f.error));
-    if (s.warnings.length) {
-      const box = el("details", "run-warnings");
-      box.append(el("summary", "", `${s.warnings.length} warning${s.warnings.length === 1 ? "" : "s"}`), ...s.warnings.map((w) => el("p", "", w)));
-      this.summary.append(box);
-    }
-    // The timings of the run shown (of several), with its total.
-    const one = s.runs.length > 1 ? this.selected : undefined;
-    const ran = s.steps.filter((x) => !x.cached && x.seconds !== undefined && !x.failed && (!one || x.run === one));
-    if (ran.length) {
-      const table = el("table", "run-timings");
-      const slowest = Math.max(...ran.map((x) => x.seconds!));
-      for (const step of ran) {
-        const row = table.insertRow();
-        row.insertCell().textContent = step.label;
-        const bar = row.insertCell();
-        const fill = el("span", "bar");
-        fill.style.width = `${Math.max(2, (100 * step.seconds!) / slowest)}%`;
-        bar.append(fill);
-        row.insertCell().textContent = seconds(step.seconds!);
-      }
-      const details = el("details", "run-timings-box");
-      const total = ran.reduce((n, x) => n + x.seconds!, 0);
-      const cached = s.steps.filter((x) => x.cached && (!one || x.run === one)).length;
-      details.append(el("summary", "", `${one ? `${one.replace(/_/g, " · ")}: ` : ""}${ran.length} step${ran.length === 1 ? "" : "s"}, ${seconds(total)}${cached ? ` (${cached} cached)` : ""}`), table);
-      this.summary.append(details);
-    }
-    if (f.methods) {
-      try {
-        const text = new TextDecoder().decode(this.host.vfs.readFile(f.methods));
-        const methods = el("details", "run-methods");
-        const body = el("div", "markdown");
-        body.innerHTML = DOMPurify.sanitize(marked.parse(text, { async: false }));
-        const summary = el("summary", "", "Methods (written by QSMxT to methods.md)");
-        const copy = el("button", "run-copy", "Copy");
-        copy.type = "button";
-        copy.title = "Copy the methods text (Markdown, with its references)";
-        copy.addEventListener("click", (event) => {
-          event.preventDefault();
-          void navigator.clipboard?.writeText(text).then(() => this.host.note?.("Methods text copied"), () => this.host.note?.("Could not copy"));
-        });
-        summary.append(" ", copy);
-        methods.append(summary, body);
-        this.summary.append(methods);
-      } catch {}
-    }
+    if (!s.saved && s.finished?.ok) this.captionText.textContent = `Finished: ${this.captionText.textContent}`;
+    if (this.tab !== "images") this.showTab(this.tab);
   }
 }

@@ -23,10 +23,9 @@ import { niftiOf, Recogniser, type QuietResult } from "./recognise.ts";
 import { overlayKind } from "./outputs.ts";
 import { resultsFromDisk } from "./results.ts";
 import { gb, lineOf, MEMORY_WARN_BYTES, planOf, splitScript, splittable } from "./split.ts";
-import { RunView, type Output, type RunEvent, type RunState, type RunViewHost } from "./runview.ts";
+import { RunView, type RunEvent, type RunState, type RunViewHost } from "./runview.ts";
 import { LinkedFolders, linkingSupported } from "./linked.ts";
 import { TuiPreviewView, type TuiPreview } from "./tuipreview.ts";
-import { CompareView, chooseOutputs, preselect, type Candidate } from "./compare.ts";
 import { Shell, words } from "./shell.ts";
 import { fitWhole, tokens, terminalOptions, useWebgl, whenFontReady } from "./termstyle.ts";
 import { chooseIn, type TuiMask, type TuiMessage, type TuiState } from "./tuilink.ts";
@@ -293,28 +292,8 @@ function filesMoved(from: string, to: string): void {
   }
 }
 
-/** The run and results views open now, by their tab's name (what Compare offers). */
-const openRunViews = new Map<RunView, string>();
-
-/** Compare: outputs of the open run and results views side by side (compare.ts). */
-async function compareOutputs(current: Output | undefined): Promise<void> {
-  const candidates: Candidate[] = [];
-  for (const [view, source] of openRunViews) {
-    for (const output of view.state.outputs) {
-      if (/\.nii(\.gz)?$/i.test(output.path) && vfs.exists(output.path)) candidates.push({ output, source });
-    }
-  }
-  if (candidates.length < 2) return toast("Nothing to compare yet: a run's outputs, or another run's results, are needed.", "info");
-  const picked = await chooseOutputs(candidates, preselect(candidates, current));
-  if (!picked) return;
-  compareCount++;
-  openView(`compare:${compareCount}`, `Compare ${compareCount}`, new CompareView(vfs, picked), picked.map((c) => c.output.path.split("/").pop()).join(" · "));
-}
-let compareCount = 0;
-
 /** Shows `view` in a panel that is not a file's (a run, an overlay, metadata). */
 function openView(key: string, name: string, view: View, note = ""): void {
-  if (view instanceof RunView) openRunViews.set(view, name);
   const panel = document.createElement("div");
   panel.className = "panel";
   const bar = document.createElement("div");
@@ -332,10 +311,7 @@ function openView(key: string, name: string, view: View, note = ""): void {
       shown: () => view.shown?.(),
       focus: () => view.focus?.(),
       get niivue() { return view.niivue; },
-      dispose: () => {
-        if (view instanceof RunView) openRunViews.delete(view);
-        view.dispose?.();
-      },
+      dispose: () => view.dispose?.(),
     },
   });
 }
@@ -351,7 +327,6 @@ function resultsHost(): Omit<RunViewHost, "changed"> {
     },
     tuiSection: (section) => tuiOn({ tab: "reconstruction", section }),
     note: (text) => toast(text, "info"),
-    compare: (current) => void compareOutputs(current),
   };
 }
 
@@ -1804,7 +1779,7 @@ window.addEventListener("focus", () => setTimeout(() => {
 }, 4000));
 
 // For automated tests: the file system and the shell.
-Object.assign(window as unknown as Record<string, unknown>, { qsmxt: { results: () => lastResults?.deref(), store, vfs, shell, terminal, openFile, dock, openPanel, designMask, maskPreview: () => maskPreview, VfsError, recogniser, guide, command, quiet, run: () => runView, jobs, tui, tuiState: () => tuiState, sendTui, showWelcome, explorer, buildBids: openBidsBuilder, bidsWizard: () => bidsWizard, linked, compareOutputs, exportSettings, importSettingsFile } });
+Object.assign(window as unknown as Record<string, unknown>, { qsmxt: { results: () => lastResults?.deref(), store, vfs, shell, terminal, openFile, dock, openPanel, designMask, maskPreview: () => maskPreview, VfsError, recogniser, guide, command, quiet, run: () => runView, jobs, tui, tuiState: () => tuiState, sendTui, showWelcome, explorer, buildBids: openBidsBuilder, bidsWizard: () => bidsWizard, linked, exportSettings, importSettingsFile } });
 
 // Set up: the app shows (qsmxt.html hides it until now, so no unstyled frame is painted).
 document.body.classList.add("ready");
