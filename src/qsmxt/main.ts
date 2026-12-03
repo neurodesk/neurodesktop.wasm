@@ -25,6 +25,8 @@ import { resultsFromDisk } from "./results.ts";
 import { gb, lineOf, MEMORY_WARN_BYTES, planOf, splitScript, splittable } from "./split.ts";
 import { RunView, type RunEvent, type RunState, type RunViewHost } from "./runview.ts";
 import { LinkedFolders, linkingSupported } from "./linked.ts";
+import type { CustomMaskHost } from "./custommasks.ts";
+import { QcGrid } from "./qcgrid.ts";
 import { DatasetsView } from "./datasets.ts";
 import { TuiPreviewView, type TuiPreview } from "./tuipreview.ts";
 import { Shell, words } from "./shell.ts";
@@ -328,7 +330,40 @@ function resultsHost(): Omit<RunViewHost, "changed"> {
     },
     tuiSection: (section) => tuiOn({ tab: "reconstruction", section }),
     note: (text) => toast(text, "info"),
+    rerun: (state, runs) => rerunRuns(state, runs),
+    masks: customMaskHost(),
+    grid: (state) => openGrid(state),
   };
+}
+
+/**
+ * Runs `runs` again with the settings the results were made with (the derivatives folder's
+ * pipeline_config.toml), a process per run as any run of several.
+ */
+function rerunRuns(state: RunState, runs: string[]): void {
+  const out = state.outputDir.replace(/\/derivatives\/qsmxt$/, "");
+  const config = `${state.outputDir}/pipeline_config.toml`;
+  const words = ["qsmxt", "run", quote(state.bidsDir), ...(out && out !== state.bidsDir ? [quote(out)] : []),
+    ...(vfs.exists(config) ? ["--config", quote(config)] : []), "--include", ...runs.map(quote)];
+  void command(words.join(" "));
+}
+
+/** What the custom masks' lists need: removing one, and the TUI told when none is left. */
+function customMaskHost(): CustomMaskHost {
+  return {
+    vfs, openFile: (path) => openFile(path),
+    stopUsing: () => shell.sendToTui({ flags: ["--use-custom-masks="] }),
+    note: (text) => toast(text, "info"),
+    changed: () => { void explorer.refresh(); datasets.soon(); },
+  };
+}
+
+/** The QC grid of a dataset's results (qcgrid.ts), in a tab of its own. */
+function openGrid(from: RunState | string): void {
+  const state = typeof from === "string" ? resultsFromDisk(vfs, from) : from;
+  if (!state) return toast("No finished QSMxT runs there yet.", "info");
+  const grid = new QcGrid({ vfs, open: (run) => viewResults(state.outputDir, run) }, state);
+  openView(`grid:${state.outputDir}`, `Grid · ${state.bidsDir.replace(/^\/data\//, "")}`, grid, state.outputDir);
 }
 
 /** The results view opened last, while it is open (for tests). */
@@ -944,6 +979,7 @@ function openMaskPreview(awaiting = false): MaskPreview {
     editInTui: (dir) => designMask(dir),
     datasets: () => guide.readyDatasets(),
     getExample: () => $<HTMLButtonElement>("#example").click(),
+    masks: customMaskHost(),
   });
   const position = dock.hasContentGroup() ? undefined : { referencePanel: "terminal", direction: "right" as const };
   openPanel({
@@ -1345,6 +1381,7 @@ const guide = new Guide({
   buildBids: (files, target) => openBidsBuilder(files, target),
   createBids: (from, inputs, target) => createBids(from, inputs, target),
   viewResults: (deriv) => viewResults(deriv),
+  grid: (deriv) => openGrid(deriv),
   tui,
 }, $("#banner"));
 

@@ -78,6 +78,8 @@ export interface SelectorHost {
   pick(run: string): void;
   /** Adds the shown output of `run` beside the current one (compare). */
   compare?(run: string): void;
+  /** Whether `run` has a mask edited by hand (marked ●). */
+  marked?(run: string): boolean;
 }
 
 /** The subject/run selector: ‹ [current ▾] ›, with a searchable list. */
@@ -118,6 +120,7 @@ export class RunSelector {
     if (run) {
       const status = this.host.status(run);
       this.current.append(el("span", `run-mark ${status}`, MARK[status]), el("span", "run-selector-label", runLabel(run)));
+      if (this.host.marked?.(run)) this.current.append(el("span", "run-custom-mask", "●"));
     } else {
       this.current.append(el("span", "run-selector-label", "No runs yet"));
     }
@@ -146,6 +149,7 @@ export class RunSelector {
         pick.role = "option";
         const status = this.host.status(r);
         pick.append(el("span", `run-mark ${status}`, MARK[status]), el("span", "", runLabel(r)));
+        if (this.host.marked?.(r)) pick.append(el("span", "run-custom-mask", "● custom mask"));
         pick.title = status;
         pick.addEventListener("click", () => {
           close();

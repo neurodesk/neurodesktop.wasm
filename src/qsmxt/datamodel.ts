@@ -38,8 +38,8 @@ export function runResults(vfs: Vfs, deriv: string): Map<string, RunResult> {
     try {
       const state = JSON.parse(new TextDecoder().decode(vfs.readFile(path))) as { run_key?: string; status?: string; completed_steps?: object };
       if (!state.run_key) continue;
-      const failed = /fail|error/i.test(state.status ?? "");
-      out.set(state.run_key, failed ? "failed" : "done");
+      // `complete` once every step ran; a run that stopped (failed, or was stopped) stays `pending`.
+      out.set(state.run_key, state.status === "complete" ? "done" : "failed");
     } catch {}
   }
   return out;

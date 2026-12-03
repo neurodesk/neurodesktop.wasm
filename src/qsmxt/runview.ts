@@ -14,6 +14,8 @@ import { CompareView } from "./compare.ts";
 import { popupMenu, runLabel, RunSelector } from "./runhead.ts";
 import { methodsPanel, pipelinePanel, seconds } from "./runtabs.ts";
 import { ViewerLook } from "./viewerlook.ts";
+import { CustomMaskButton, type CustomMaskHost } from "./custommasks.ts";
+import { customMasks } from "./datamodel.ts";
 
 export { seconds };
 
@@ -100,6 +102,12 @@ export interface RunViewHost {
   tuiSection?(section: string): void;
   /** A short note for the user. */
   note?(text: string): void;
+  /** Runs `runs` of these results again, with the same settings, a process per run. */
+  rerun?(state: RunState, runs: string[]): void;
+  /** The runs' χ maps in a grid (qcgrid.ts). */
+  grid?(state: RunState): void;
+  /** What the custom masks' list needs (custommasks.ts). */
+  masks?: CustomMaskHost;
 }
 
 /**
@@ -224,6 +232,7 @@ export class RunView implements View {
   private readonly maskControl = new MaskControl("qsmxt-run-mask", { visible: true, opacity: 0.35 }, () => this.applyMask());
   private readonly look = new ViewerLook(() => this.applyLook());
   private readonly selector: RunSelector;
+  private readonly maskButton: CustomMaskButton | undefined;
   /** The mask layers' indices in the viewer. */
   private maskLayers: number[] = [];
   private following = true;
@@ -257,7 +266,12 @@ export class RunView implements View {
     this.selector = new RunSelector({
       runs: () => this.state.runs, status: (r) => runStatus(this.state, r), selected: () => this.selected,
       pick: (r) => this.select(r), compare: (r) => this.compareWithRun(r),
+      marked: (r) => customMasks(this.host.vfs, this.state.bidsDir).has(r),
     });
+    if (host.masks) {
+      const masks = host.masks;
+      this.maskButton = new CustomMaskButton({ ...masks, changed: () => { masks.changed?.(); this.renderHead(); } }, () => this.state.bidsDir);
+    }
     // [ and ]: the previous and next run, while this view is in front and the keys are not typing.
     this.onKey = (event: KeyboardEvent) => {
       if (event.key !== "[" && event.key !== "]") return;
@@ -360,6 +374,25 @@ export class RunView implements View {
     const peak = run ? s.peaks?.[run] : undefined;
     if (est || peak) parts.push(el("span", "run-memory", [est ? `est. ${gb(est)}` : "", peak ? `took ${gb(peak)}` : ""].filter(Boolean).join(" · ")));
     parts.push(el("span", "run-head-gap"));
+    const failedRuns = s.runs.filter((r) => runStatus(s, r) === "failed");
+    if (failedRuns.length && (s.finished || s.saved) && this.host.rerun) {
+      const again = el("button", "run-head-button", `Re-run failed (${failedRuns.length})`);
+      again.type = "button";
+      again.title = `Run ${failedRuns.map(runLabel).join(", ")} again, with the same settings`;
+      again.addEventListener("click", () => this.host.rerun?.(s, failedRuns));
+      parts.push(again);
+    }
+    if (this.maskButton) {
+      this.maskButton.render();
+      parts.push(this.maskButton.element);
+    }
+    if (s.runs.length > 1 && s.finished && this.host.grid) {
+      const grid = el("button", "run-head-button", "Grid");
+      grid.type = "button";
+      grid.title = "Every run's χ map in a grid, for checking them at a glance";
+      grid.addEventListener("click", () => this.host.grid?.(s));
+      parts.push(grid);
+    }
     if (s.outputDir && s.finished) {
       const download = el("button", "run-head-button", "Download ▾");
       download.type = "button";

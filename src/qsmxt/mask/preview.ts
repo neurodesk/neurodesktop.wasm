@@ -13,6 +13,7 @@
  * compare (Dice, flicker), and painting a mask by hand, which the TUI is told to use
  * (`--use-custom-masks`).
  */
+import { CustomMaskButton } from "../custommasks.ts";
 import { toast } from "../../app/ui.ts";
 import type { View } from "../../app/viewers.ts";
 import type { TuiMask, TuiMessage } from "../tuilink.ts";
@@ -34,6 +35,8 @@ export interface MaskPreviewHost {
   datasets(): string[];
   /** Fetches the example dataset. */
   getExample(): void;
+  /** What the custom masks' list needs (custommasks.ts). */
+  masks?: import("../custommasks.ts").CustomMaskHost;
 }
 
 function el<K extends keyof HTMLElementTagNameMap>(tag: K, className = "", text = ""): HTMLElementTagNameMap[K] {
@@ -136,6 +139,8 @@ export class MaskPreview implements View {
   private unpin: () => void = () => {};
   private readonly runFilter = el("input", "mask-run-filter");
   private shownEdited = false;
+  /** The dataset's masks edited by hand, Open and Remove. */
+  private readonly maskList: CustomMaskButton | undefined;
 
   constructor(private readonly host: MaskPreviewHost) {
     host.vfs.mkdirp(this.dir);
@@ -145,6 +150,7 @@ export class MaskPreview implements View {
     this.editButton = action("Edit mask settings", "The mask is edited in the TUI: open it on its Masking section", () => host.editInTui(this.state?.bids_dir || this.serverDir || undefined), "primary");
     this.useRecipe = action("Use the recipe", "Stop using the mask edited by hand: the TUI's recipe makes the mask again", () => this.tell({ flags: ["--use-custom-masks="] }));
     this.useRecipe.hidden = true;
+    if (host.masks) this.maskList = new CustomMaskButton(host.masks, () => this.state?.bids_dir || this.serverDir || undefined);
     this.layout();
   }
 
@@ -381,6 +387,7 @@ export class MaskPreview implements View {
     const save = action("Save and use", "Save the edited mask and have the TUI use it (--use-custom-masks)", () => void this.saveEdits());
     const cancel = action("Cancel", "Drop the edits", () => this.viewer.stopEditing());
     box.append(paint, erase, undo, save, cancel, this.useRecipe);
+    if (this.maskList) box.append(this.maskList.element);
     return box;
   }
 
@@ -623,6 +630,7 @@ export class MaskPreview implements View {
     if (this.tell({ flags: ["--use-custom-masks", this.last.custom_mask_tool] })) {
       const others = (this.ready?.runs.length ?? 1) > 1 ? "; the other runs use the recipe" : "";
       toast(`Saved the edited mask for ${this.last.run} only${others}. The TUI now uses it (--use-custom-masks ${this.last.custom_mask_tool}).`, "info");
+      this.maskList?.render();
     }
   }
 }

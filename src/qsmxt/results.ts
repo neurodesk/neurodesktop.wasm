@@ -41,6 +41,8 @@ export function resultsFromDisk(vfs: Vfs, deriv: string): RunState | undefined {
     const record = recordPath ? json<RunRecord>(vfs, recordPath) : undefined;
     const run = ps.run_key;
     state.runs.push(run);
+    // A run whose steps did not all run (it failed, or was stopped) is not complete.
+    if (ps.status !== "complete") (state.done ??= {})[run] = { ok: false, error: "it did not finish: see its log in the workflow folder" };
     const order = record?.steps?.filter((s) => s.state !== "skipped") ?? Object.keys(ps.completed_steps).map((id) => ({ id, label: id, state: "computed" }));
     for (const step of order) {
       const done = ps.completed_steps[step.id];
