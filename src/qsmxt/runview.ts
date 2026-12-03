@@ -416,6 +416,11 @@ export class RunView implements View {
     this.renderSteps();
   }
 
+  /** Shows run `run` (from outside: the Datasets tab). */
+  selectRun(run: string): void {
+    if (this.state.runs.includes(run)) this.select(run);
+  }
+
   /** The output of run `run` like `o` (the same step, name, echo and units). */
   private sameIn(run: string, o: Output | undefined): Output | undefined {
     return o && this.state.outputs.find((x) => x.run === run && x.step === o.step && x.label === o.label && echoOf(x.path) === echoOf(o.path) && x.units === o.units);

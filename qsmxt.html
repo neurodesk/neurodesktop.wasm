@@ -40,7 +40,12 @@
     </header>
     <main>
       <aside id="explorer">
-        <div class="pane-head">
+        <div class="side-tabs" role="tablist" aria-label="Sidebar">
+          <button id="side-files" class="side-tab on" type="button" role="tab" aria-selected="true">Files</button>
+          <button id="side-datasets" class="side-tab" type="button" role="tab" aria-selected="false">Datasets</button>
+        </div>
+        <div id="datasets-pane" hidden></div>
+        <div class="pane-head files-pane">
           <h2 title="QSMxT sees these files at /data">Files <span class="muted">/data</span></h2>
           <div class="toolbar">
             <button id="new-file" class="icon-button" type="button" title="New file" aria-label="New file"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M13 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V9z"/><path d="M13 3v6h6M12 12v6M9 15h6"/></svg></button>
@@ -55,8 +60,8 @@
           <input id="upload-input" type="file" multiple hidden>
           <input id="upload-folder-input" type="file" webkitdirectory multiple hidden>
         </div>
-        <div id="tree" aria-label="Files"></div>
-        <p class="hint store-hint"><span id="store-note">Files are kept in this browser until you clear them.</span> <span id="store-use"></span> <button id="store-clear" class="link" type="button" hidden>Clear stored files</button> <span id="linked-folders"></span></p>
+        <div id="tree" class="files-pane" aria-label="Files"></div>
+        <p class="hint store-hint files-pane"><span id="store-note">Files are kept in this browser until you clear them.</span> <span id="store-use"></span> <button id="store-clear" class="link" type="button" hidden>Clear stored files</button> <span id="linked-folders"></span></p>
       </aside>
       <div id="sidebar-sash" role="separator" aria-orientation="vertical" aria-controls="explorer" tabindex="0" title="Drag to resize the file sidebar; double-click to hide or show it"></div>
       <section id="center">

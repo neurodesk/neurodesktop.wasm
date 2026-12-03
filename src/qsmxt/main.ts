@@ -25,6 +25,7 @@ import { resultsFromDisk } from "./results.ts";
 import { gb, lineOf, MEMORY_WARN_BYTES, planOf, splitScript, splittable } from "./split.ts";
 import { RunView, type RunEvent, type RunState, type RunViewHost } from "./runview.ts";
 import { LinkedFolders, linkingSupported } from "./linked.ts";
+import { DatasetsView } from "./datasets.ts";
 import { TuiPreviewView, type TuiPreview } from "./tuipreview.ts";
 import { Shell, words } from "./shell.ts";
 import { fitWhole, tokens, terminalOptions, useWebgl, whenFontReady } from "./termstyle.ts";
@@ -334,13 +335,21 @@ function resultsHost(): Omit<RunViewHost, "changed"> {
 let lastResults: WeakRef<RunView> | undefined;
 
 /** A dataset's results as they are on disk (results.ts), in the run view: from Welcome and the file list. */
-function viewResults(deriv: string): void {
+function viewResults(deriv: string, run?: string): void {
+  // Open already: that view, on the run asked for.
+  const open = lastResults?.deref();
+  if (open && open.state.outputDir === deriv && dock.has(`results:${deriv}`)) {
+    dock.focus(`results:${deriv}`);
+    if (run) open.selectRun(run);
+    return;
+  }
   const state = resultsFromDisk(vfs, deriv);
   if (!state) return toast(`No finished QSMxT runs in ${deriv.replace(/^\/data\//, "")} yet.`, "info");
   const view = new RunView({ ...resultsHost(), changed: () => {} }, { ...state, saved: true });
   const name = state.bidsDir.replace(/^\/data\//, "");
   openView(`results:${deriv}`, `Results · ${name}`, view, deriv);
   lastResults = new WeakRef(view);
+  if (run) view.selectRun(run);
 }
 
 /** The TUI with `message` (a section to open): the running one, or a new one started with it. */
@@ -1025,6 +1034,7 @@ function afterExit(process: WasiProcess, emitted: boolean): void {
   void explorer.refresh();
   // A linked folder gets the results now, not after the usual wait.
   void linked.flush();
+  datasets.soon();
   // A run in one process: what it took, beside its estimate (kept for calibrating the estimate).
   if (emitted && runView && !runView.state.saved && runView.state.finished) {
     const split = runView.state.peaks && Object.keys(runView.state.peaks).length > 0;
@@ -1337,6 +1347,34 @@ const guide = new Guide({
   viewResults: (deriv) => viewResults(deriv),
   tui,
 }, $("#banner"));
+
+// The sidebar's tabs: Files (the explorer) and Datasets (datasets.ts), kept for the session.
+const datasets = new DatasetsView({
+  vfs, recogniser, guide,
+  viewResults: (deriv, run) => viewResults(deriv, run),
+  openFile: (path) => openFile(path),
+  command: (line) => void command(line),
+  tui,
+});
+$("#datasets-pane").append(datasets.element);
+function sideTab(which: "files" | "datasets"): void {
+  for (const [id, name] of [["#side-files", "files"], ["#side-datasets", "datasets"]] as const) {
+    const b = $(id);
+    b.classList.toggle("on", name === which);
+    b.setAttribute("aria-selected", String(name === which));
+  }
+  for (const pane of document.querySelectorAll<HTMLElement>(".files-pane")) pane.hidden = which !== "files";
+  $("#datasets-pane").hidden = which !== "datasets";
+  if (which === "datasets") datasets.render();
+  try {
+    sessionStorage.setItem("qsmxt-side-tab", which);
+  } catch {}
+}
+$("#side-files").addEventListener("click", () => sideTab("files"));
+$("#side-datasets").addEventListener("click", () => sideTab("datasets"));
+try {
+  if (sessionStorage.getItem("qsmxt-side-tab") === "datasets") sideTab("datasets");
+} catch {}
 
 /**
  * Creating a BIDS dataset happens in the TUI: its NIfTI or DICOM mode with these inputs and the
