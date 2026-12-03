@@ -59,8 +59,8 @@ manifest.blocks[0] = "0".repeat(digest.length);
 await assert.rejects(RemoteArchive.open(indexedSource, signal), /SHA-256 check/);
 console.log("Verified indexed archives still fetch and authenticate their published block size.");
 
-// A rejected CORS request to the primary key can hide its 404 while the
-// same bucket serves the dated object under its alternate prefix.
+// A missing object under the primary key falls back once to the bucket's
+// temporary-builds-new prefix, and unreachable mirrors defer to CVMFS.
 const nativeFetch = globalThis.fetch, now = Date.now;
 const urls: string[] = [];
 const build = "workshopdemo_arm64_1.0.0_20261013";
@@ -69,33 +69,34 @@ try {
   globalThis.fetch = async input => {
     const url = String(input);
     urls.push(url);
-    if (!readable || !url.includes("/temporary-builds-new/")) throw new TypeError("Failed to fetch");
-    return new Response("ok", { status: 206 });
+    if (!readable) throw new TypeError("Failed to fetch");
+    return new Response("ok", { status: url.includes("/temporary-builds-new/") ? 206 : 404 });
   };
   const downloads = new ContainerDownloads();
   await downloads.connect({ exec: async () => ({ exitCode: 0 }) } as unknown as KernelHandle, {} as Cvmfs);
   await Promise.all([downloads.resolve(build), downloads.resolve(build)]);
-  assert.equal(urls.length, 4, "Concurrent image lookups share both mirror probes");
+  assert.equal(urls.length, 1, "Concurrent image lookups share one S3 probe");
+  assert.ok(urls[0].startsWith("https://neurocontainers.s3.us-east-2.amazonaws.com/"), "S3 is the primary mirror");
   assert.equal(downloads.status(build).mode, "auto");
   await downloads.resolve(build);
-  assert.equal(urls.length, 4, "CVMFS fallback must not probe on every lookup");
+  assert.equal(urls.length, 1, "CVMFS fallback must not probe on every lookup");
   Date.now = () => now() + 300_001;
   await downloads.resolve(build);
-  assert.equal(urls.length, 8, "An open desktop must retry the mirrors after cooldown");
-  await downloads.start(build, "cvmfs", "Nectar");
+  assert.equal(urls.length, 2, "An open desktop must retry the mirror after cooldown");
+  await downloads.start(build, "cvmfs", "S3");
   Date.now = () => now() + 600_002;
   await downloads.resolve(build);
-  assert.equal(urls.length, 8, "An explicit choice of CVMFS must be respected");
+  assert.equal(urls.length, 2, "An explicit choice of CVMFS must be respected");
 
   readable = true;
-  const mirror = new ArchiveSource(build, "Nectar");
+  const mirror = new ArchiveSource(build, "S3");
   assert.equal((await mirror.fetch("bytes=0-1", signal)).response.status, 206);
-  assert.deepEqual(urls.slice(8), [mirror.key, mirror.key.replace(build, "temporary-builds-new/" + build)]);
+  assert.deepEqual(urls.slice(2), [mirror.key, mirror.key.replace(build, "temporary-builds-new/" + build)]);
   await mirror.fetch("bytes=2-3", signal);
-  assert.equal(urls.length, 11);
-  assert.equal(urls[10], urls[9], "Subsequent ranges use the resolved object URL");
+  assert.equal(urls.length, 5);
+  assert.equal(urls[4], urls[3], "Subsequent ranges use the resolved object URL");
 } finally {
   globalThis.fetch = nativeFetch;
   Date.now = now;
 }
-console.log("Verified automatic mirror retry, CORS-hidden missing keys and manual CVMFS selection.");
+console.log("Verified S3-first streaming, the temporary-builds-new fallback, automatic retry and manual CVMFS selection.");
