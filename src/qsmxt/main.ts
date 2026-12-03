@@ -28,6 +28,7 @@ import { LinkedFolders, linkingSupported } from "./linked.ts";
 import type { CustomMaskHost } from "./custommasks.ts";
 import { downloadZip as zipDownload, type ZipItem } from "./download.ts";
 import { QcGrid } from "./qcgrid.ts";
+import { QuietServer } from "./quietserver.ts";
 import { DatasetsView } from "./datasets.ts";
 import { TuiPreviewView, type TuiPreview } from "./tuipreview.ts";
 import { Shell, words } from "./shell.ts";
@@ -887,9 +888,54 @@ let quietQueue: Promise<unknown> = Promise.resolve();
 /** How long a background check may take before it is stopped. */
 const QUIET_LIMIT_S = 60;
 
+/**
+ * The background checks' server (`qsmxt serve`, quietserver.ts): one process for them all, one
+ * thread, 1 GiB at most. `?serve=0` turns it off (each check a process, as before).
+ */
+const quietServer = new QuietServer((line) => {
+  if (!module) throw new Error("QSMxT is still loading");
+  const pending = ["", ""];
+  const lineDecoder = [new TextDecoder(), new TextDecoder()];
+  const process = new WasiProcess({
+    module,
+    args: ["qsmxt", "serve"],
+    env: { ...environment(), TERM: "dumb", COLORTERM: "", NO_COLOR: "1", RAYON_NUM_THREADS: "1", PWD: "/data" },
+    maxPages: 16384,
+    cwd: "/data",
+    vfs,
+    host: { ...host, openFile: () => {}, event: () => {}, httpGet: async () => ({ error: "not in a background check" }) },
+    output: (fd, data) => {
+      const i = fd === 1 ? 0 : 1;
+      const lines = (pending[i] + lineDecoder[i].decode(data, { stream: true })).split("\n");
+      pending[i] = lines.pop()!;
+      for (const text of lines) line(fd, text);
+    },
+    size: () => [120, 40],
+  });
+  return { write: (text) => process.writeStdin(encoder.encode(text)), kill: () => process.kill(), exited: process.exited, memoryBytes: () => process.memoryBytes };
+}, QUIET_LIMIT_S * 1000);
+const useQuietServer = params.get("serve") !== "0";
+
 function quiet(args: string[]): Promise<QuietResult> {
   const asked = performance.now();
-  const job = quietQueue.then(() => new Promise<QuietResult>((resolve) => {
+  const job = quietQueue.then(async () => {
+    if (!useQuietServer || !module) return quietProcess(args, asked);
+    const started = performance.now();
+    const answered = await quietServer.run(args);
+    if (!answered) return quietProcess(args, asked);
+    const timing = { args: args.join(" "), queued_ms: Math.round(started - asked), setup_ms: 0, run_ms: Math.round(performance.now() - started), server: true };
+    const timings = ((window as unknown as { qsmxtTimings?: unknown[] }).qsmxtTimings ??= []);
+    timings.push(timing);
+    if (timings.length > 50) timings.splice(0, timings.length - 50);
+    return answered;
+  });
+  quietQueue = job.catch(() => undefined);
+  return job;
+}
+
+/** A background check as a process of its own. */
+function quietProcess(args: string[], asked: number): Promise<QuietResult> {
+  return new Promise<QuietResult>((resolve) => {
     if (!module) return resolve({ code: -1, stdout: "", stderr: "QSMxT is still loading" });
     const started = performance.now();
     const out: Uint8Array[] = [];
@@ -924,9 +970,7 @@ function quiet(args: string[]): Promise<QuietResult> {
       if (timings.length > 50) timings.splice(0, timings.length - 50);
       resolve({ code, stdout: text(out), stderr: text(err) });
     });
-  }));
-  quietQueue = job.catch(() => undefined);
-  return job;
+  });
 }
 
 /** A long-running `qsmxt` out of sight, talked to line by line (the Mask preview's server). */
