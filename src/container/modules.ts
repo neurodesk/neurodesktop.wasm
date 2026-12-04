@@ -213,11 +213,14 @@ export class ModuleSystem {
     return this.installed;
   }
 
-  /** An interactive shell (busybox ash) in the base system, in /data, with `module` and `ml`. */
-  async shell(cols: number, rows: number): Promise<Pty> {
+  /** An interactive shell (busybox ash) in the base system, in /data (or /data/<cwd>), with `module` and `ml`. */
+  async shell(cols: number, rows: number, cwd = ""): Promise<Pty> {
     await this.install();
-    return this.runtime.systemShell(cols, rows, 'cd /data; export PS1="$1"; exec /bin/sh -i', [
+    const clean = cwd.replace(/^\/+|\/+$/g, "");
+    const targetDir = clean ? `/data/${clean}` : "/data";
+    return this.runtime.systemShell(cols, rows, 'cd "$2" 2>/dev/null || cd /data; export PS1="$1"; exec /bin/sh -i', [
       "\\[\\e[35m\\]modules\\[\\e[0m\\]:\\w\\$ ",
+      targetDir,
     ], { HOME: "/data", ENV: `${MODULES}/init.sh` });
   }
 

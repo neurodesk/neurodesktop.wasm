@@ -32,6 +32,12 @@ export interface BridgeKernelHandle {
   shutdown(): void;
 }
 
+export interface BridgeTerminalHandle {
+  write(data: string): void;
+  resize(cols: number, rows: number): void;
+  kill(): void;
+}
+
 export interface NeurodeskBridge {
   list(path: string): Promise<WorkspaceEntry[]>;
   stat(path: string): Promise<WorkspaceStat>;
@@ -44,6 +50,14 @@ export interface NeurodeskBridge {
   selectedContainer(): string;
   resolveBuild(requested?: string): Promise<string>;
   startKernel(build: string, cwd: string): Promise<BridgeKernelHandle>;
+  startTerminal(
+    cols: number,
+    rows: number,
+    cwd: string,
+    onData: (text: string) => void,
+    onExit: (code: number | null) => void,
+    isCancelled?: () => boolean,
+  ): Promise<BridgeTerminalHandle>;
   onMountChange(listener: (folderName: string) => void): () => void;
 }
 

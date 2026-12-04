@@ -21,6 +21,7 @@ const REQUIRED_DISABLED = [
   "@jupyterlite/application-extension:service-worker-manager",
   "@jupyterlite/services-extension:default-drive",
   "@jupyterlite/services-extension:kernel-client",
+  "@jupyterlab/services-extension:terminal-manager",
 ];
 
 function newestMtime(paths) {
@@ -139,6 +140,9 @@ if (!existsSync(entry)) {
 
 const liteConfig = JSON.parse(readFileSync(join(outDir, "jupyter-lite.json"), "utf8"));
 const data = liteConfig["jupyter-config-data"] ?? {};
+if (data.terminalsAvailable !== true) {
+  throw new Error("Missing terminalsAvailable: true in built jupyter-lite.json");
+}
 const disabled = Array.isArray(data.disabledExtensions) ? data.disabledExtensions : [];
 for (const pluginId of REQUIRED_DISABLED) {
   if (!disabled.includes(pluginId)) {

@@ -136,6 +136,7 @@ export class NeurodeskDrive implements Contents.IDrive {
   private readonly _fileChanged = new Signal<Contents.IDrive, Contents.IChangedArgs>(this);
   private readonly _chunks = new Map<string, ChunkUpload>();
   private readonly _listCache = new Map<string, { at: number; entries: WorkspaceEntry[] }>();
+  private readonly _mountedRoots = new Set<string>();
   private readonly _reserved = new Set<string>();
   private readonly _blobUrls: string[] = [];
   private _unsubscribeMount: (() => void) | undefined;
@@ -144,6 +145,7 @@ export class NeurodeskDrive implements Contents.IDrive {
   constructor(bridge: NeurodeskBridge) {
     this._bridge = bridge;
     this._unsubscribeMount = bridge.onMountChange((folderName) => {
+      this._mountedRoots.add(folderName);
       this._invalidate();
       void this.get(folderName, { content: false }).then((model) => {
         this._fileChanged.emit({ type: "new", oldValue: null, newValue: model });
@@ -178,11 +180,24 @@ export class NeurodeskDrive implements Contents.IDrive {
 
   private async _listCached(dir: string): Promise<WorkspaceEntry[]> {
     const clean = cleanPath(dir);
-    const cached = this._listCache.get(clean);
-    const now = performance.now();
-    if (cached && now - cached.at < LIST_CACHE_MS) return cached.entries;
+    const top = clean.split("/")[0];
+    // Only cache listings inside mounted local folders (where FolderFs calls getFile() per entry);
+    // in-memory /data listings are instant and should reflect terminal/container writes immediately.
+    const cacheable = Boolean(top && this._mountedRoots.has(top));
+    if (cacheable) {
+      const cached = this._listCache.get(clean);
+      const now = performance.now();
+      if (cached && now - cached.at < LIST_CACHE_MS) return cached.entries;
+      const entries = await this._bridge.list(clean);
+      this._listCache.set(clean, { at: now, entries });
+      return entries;
+    }
     const entries = await this._bridge.list(clean);
-    this._listCache.set(clean, { at: now, entries });
+    if (!clean) {
+      for (const entry of entries) {
+        if (entry.mounted) this._mountedRoots.add(entry.name);
+      }
+    }
     return entries;
   }
 

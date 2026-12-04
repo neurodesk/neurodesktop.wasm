@@ -1,8 +1,10 @@
 import initSqlJs from "sql.js";
 import sqliteWasm from "sql.js/dist/sql-wasm.wasm?url";
+import type { Pty } from "unkernel";
 import { MemoryFs } from "unkernel/web";
 import type {
   BridgeKernelHandle,
+  BridgeTerminalHandle,
   NeurodeskBridge,
   WorkspaceEntry,
   WorkspaceStat,
@@ -12,6 +14,7 @@ import { bootContainerKernel } from "../container/boot.ts";
 import { FolderFs } from "../container/folder.ts";
 import { serveGuest } from "../container/guest.ts";
 import { PythonKernel } from "../container/kernel.ts";
+import { ModuleSystem, type ModuleInfo } from "../container/modules.ts";
 import { ContainerRuntime, type Build } from "../container/runtime.ts";
 import { countingFetch, type TrafficStats } from "../container/traffic.ts";
 import { ensureIsolation } from "../cpus.ts";
@@ -37,12 +40,17 @@ const workspace = new Workspace(new MemoryFs());
 const dirMtimes = new Map<string, number>();
 const mountListeners = new Set<(folderName: string) => void>();
 const activeKernels = new Set<PythonKernel>();
+const activeTerminals = new Set<Pty>();
 
 const initialContainer = new URLSearchParams(location.search).get("container")?.trim() || DEFAULT_CONTAINER;
 let selectedContainer = initialContainer;
 let catalog: Map<string, Build[]> | undefined;
 let runtimePromise: Promise<ContainerRuntime> | undefined;
 let runningRuntime: ContainerRuntime | undefined;
+let moduleSystem: ModuleSystem | undefined;
+let appsInfo: Record<string, ModuleInfo> = {};
+let appsInfoLoaded = false;
+let appsInfoPromise: Promise<Record<string, ModuleInfo>> | undefined;
 let runtimeEpoch = 0;
 let labFrame: HTMLIFrameElement | undefined;
 
@@ -202,11 +210,19 @@ async function stopRuntime(): Promise<void> {
   const pending = runtimePromise;
   runtimePromise = undefined;
   runningRuntime = undefined;
+  moduleSystem = undefined;
+  appsInfo = {};
+  appsInfoLoaded = false;
+  appsInfoPromise = undefined;
   stopVmButton.hidden = true;
   for (const kernel of activeKernels) {
     try { kernel.shutdown(); } catch {}
   }
   activeKernels.clear();
+  for (const pty of activeTerminals) {
+    try { pty.kill("HUP"); } catch {}
+  }
+  activeTerminals.clear();
   setRuntimeStatus("Stopping Linux VM…");
   try {
     if (run) await run.stop();
@@ -214,6 +230,50 @@ async function stopRuntime(): Promise<void> {
   } finally {
     if (stopEpoch === runtimeEpoch) setRuntimeStatus("Container runtime idle");
   }
+}
+
+async function loadAppsInfo(run: ContainerRuntime): Promise<Record<string, ModuleInfo>> {
+  const path = "/neurocommand/neurodesk/apps.json";
+  const size = (await run.cvmfs.getattr(path)).size ?? 0;
+  const file = await run.cvmfs.open(path, { read: true, write: false, truncate: false, append: false });
+  return JSON.parse(new TextDecoder().decode(await file.read(0, size))) as Record<string, ModuleInfo>;
+}
+
+async function getModuleSystem(run: ContainerRuntime): Promise<ModuleSystem> {
+  if (!appsInfoLoaded) {
+    if (!appsInfoPromise) {
+      const pending = loadAppsInfo(run);
+      appsInfoPromise = pending;
+      pending.then(
+        (loaded) => {
+          if (runningRuntime === run && appsInfoPromise === pending) {
+            appsInfo = loaded;
+            appsInfoLoaded = true;
+          }
+        },
+        () => {
+          if (appsInfoPromise === pending) appsInfoPromise = undefined;
+        },
+      );
+    }
+    try {
+      const loaded = await appsInfoPromise;
+      if (runningRuntime === run) {
+        appsInfo = loaded;
+        appsInfoLoaded = true;
+      }
+    } catch {
+      // Transient CVMFS/network error; leave appsInfoLoaded false so later calls retry.
+    }
+  }
+  if (runningRuntime !== run) {
+    throw new Error("Container runtime was stopped during terminal startup.");
+  }
+  moduleSystem ??= new ModuleSystem(run, {
+    files: workspace,
+    info: (tool) => appsInfo[`${tool}_arm64`],
+  });
+  return moduleSystem;
 }
 
 async function resolveBuild(requested?: string): Promise<string> {
@@ -327,6 +387,65 @@ const bridge: NeurodeskBridge = {
       shutdown() {
         activeKernels.delete(kernel);
         kernel.shutdown();
+      },
+    };
+  },
+
+  async startTerminal(
+    cols: number,
+    rows: number,
+    cwd: string,
+    onData: (text: string) => void,
+    onExit: (code: number | null) => void,
+    isCancelled?: () => boolean,
+  ): Promise<BridgeTerminalHandle> {
+    if (isCancelled?.()) throw new Error("Terminal closed before startup.");
+    const run = await ensureRuntime();
+    if (isCancelled?.()) throw new Error("Terminal closed during VM startup.");
+    const modules = await getModuleSystem(run);
+    if (isCancelled?.()) throw new Error("Terminal closed before shell launch.");
+    const pty = await modules.shell(cols, rows, cwd);
+    if (runningRuntime !== run || isCancelled?.()) {
+      try { pty.kill("HUP"); } catch {}
+      throw new Error(isCancelled?.() ? "Terminal closed during shell launch." : "Container runtime was stopped during terminal startup.");
+    }
+    activeTerminals.add(pty);
+    let exited = false;
+    const finish = (code: number | null) => {
+      if (exited) return;
+      exited = true;
+      activeTerminals.delete(pty);
+      try { onExit(code); } catch {}
+    };
+    const decoder = new TextDecoder("utf-8");
+    void pty.output.pipeTo(new WritableStream({
+      write: (bytes) => {
+        const text = decoder.decode(bytes, { stream: true });
+        if (text) {
+          try { onData(text); } catch {}
+        }
+      },
+      close: () => {
+        const tail = decoder.decode();
+        if (tail) {
+          try { onData(tail); } catch {}
+        }
+      },
+    })).catch(() => {}).finally(() => {
+      void pty.ended.then(() => finish(pty.exitCode ?? 0), () => finish(pty.exitCode ?? 1));
+    });
+    return {
+      write(data: string) {
+        if (!exited) void pty.write(data).catch(() => {});
+      },
+      resize(newCols: number, newRows: number) {
+        if (!exited) {
+          try { pty.resize(newCols, newRows); } catch {}
+        }
+      },
+      kill() {
+        activeTerminals.delete(pty);
+        try { pty.kill("HUP"); } catch {}
       },
     };
   },

@@ -2,10 +2,12 @@
   "jupyter-lite-schema-version": 0,
   "jupyter-config-data": {
     "appName": "Neurodesk JupyterLite",
+    "terminalsAvailable": true,
     "disabledExtensions": [
       "@jupyterlite/application-extension:service-worker-manager",
       "@jupyterlite/services-extension:default-drive",
-      "@jupyterlite/services-extension:kernel-client"
+      "@jupyterlite/services-extension:kernel-client",
+      "@jupyterlab/services-extension:terminal-manager"
     ]
   }
 }
