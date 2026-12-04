@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { existsSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -53,8 +53,41 @@ function isUpToDate() {
     join(jupyterDir, "jupyter-lite.json"),
     join(jupyterDir, "jupyter_lite_config.json"),
     join(jupyterDir, "requirements.txt"),
+    join(root, "src", "jupyter", "ipyniivue_shim.py"),
   ];
   return newestMtime(inputs) <= builtAt;
+}
+
+function buildIpniivueWheel(pythonBin) {
+  const src = join(root, "src", "jupyter", "ipyniivue_shim.py");
+  const pypiDir = join(outDir, "pypi");
+  const wheelPath = join(pypiDir, "ipyniivue-0.1.0-py3-none-any.whl");
+  mkdirSync(pypiDir, { recursive: true });
+  const script = `
+import base64, hashlib, sys, zipfile
+src, dest = sys.argv[1], sys.argv[2]
+with open(src, "rb") as f:
+    code = f.read()
+metadata = b"Metadata-Version: 2.1\\nName: ipyniivue\\nVersion: 0.1.0\\nSummary: Neurodesk browser NiiVue shim\\n"
+wheel = b"Wheel-Version: 1.0\\nGenerator: neurodesk\\nRoot-Is-Purelib: true\\nTag: py3-none-any\\n"
+files = [
+    ("ipyniivue.py", code),
+    ("ipyniivue-0.1.0.dist-info/METADATA", metadata),
+    ("ipyniivue-0.1.0.dist-info/WHEEL", wheel),
+]
+records = []
+with zipfile.ZipFile(dest, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+    for name, data in files:
+        zf.writestr(name, data)
+        digest = base64.urlsafe_b64encode(hashlib.sha256(data).digest()).rstrip(b"=").decode("ascii")
+        records.append(f"{name},sha256={digest},{len(data)}")
+    records.append("ipyniivue-0.1.0.dist-info/RECORD,,")
+    zf.writestr("ipyniivue-0.1.0.dist-info/RECORD", ("\\n".join(records) + "\\n").encode("utf-8"))
+`;
+  execFileSync(pythonBin, ["-c", script, src, wheelPath], { stdio: "inherit" });
+  if (!existsSync(wheelPath)) {
+    throw new Error(`Failed to build ipyniivue wheel at ${wheelPath}`);
+  }
 }
 
 function findJupyter() {
@@ -137,6 +170,9 @@ const entry = join(outDir, "lab", "index.html");
 if (!existsSync(entry)) {
   throw new Error(`Expected JupyterLite entry point at ${entry}`);
 }
+
+const pythonBin = join(dirname(jupyterBin), "python3");
+buildIpniivueWheel(existsSync(pythonBin) ? pythonBin : "python3");
 
 const liteConfig = JSON.parse(readFileSync(join(outDir, "jupyter-lite.json"), "utf8"));
 const data = liteConfig["jupyter-config-data"] ?? {};

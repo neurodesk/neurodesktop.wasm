@@ -69,7 +69,7 @@ export function resolveModule(name: string, tools: Map<string, Build[]>): Resolv
 }
 
 /** Programs a tool may list that would shadow the base system's own. */
-export const KEEP = /^(python[0-9.]*|pip[0-9.]*|sh|ash|bash|dash|busybox|env|chroot|module|ml|conda|mamba|micromamba|jupyter.*|ipython[0-9]*|tar|curl|wget|datalad)$/;
+export const KEEP = /^(python[0-9.]*|pip[0-9.]*|sh|ash|bash|dash|busybox|env|chroot|module|ml|conda|mamba|micromamba|jupyter.*|ipython[0-9]*|tar|curl|wget|datalad|git)$/;
 
 /** Variables from the calling environment that would break a container's own programs. */
 export const UNSET = ["PYTHONPATH", "PYTHONHOME", "PYTHONSTARTUP", "LD_LIBRARY_PATH", "LD_PRELOAD", "CONDA_PREFIX",
@@ -88,9 +88,10 @@ const quote = (text: string) => `'${text.replace(/'/g, `'\\''`)}'`;
 function containerWrapper(build: string, root: string): string {
   return `#!/bin/sh
 # Runs a command from ${build}, loaded with \`module load\`, in its own container.
-exec /bin/env ${UNSET.map((name) => `-u ${name}`).join(" ")} \\
+PATH="$PATH:/usr/sbin:/sbin"
+exec env ${UNSET.map((name) => `-u ${name}`).join(" ")} \\
   PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \\
-  /bin/chroot ${root} /.singularity.d/actions/exec /bin/sh -c 'cd "$1" 2>/dev/null || cd /data; shift; exec "$@"' sh "$PWD" "\${0##*/}" "$@"
+  chroot ${root} /.singularity.d/actions/exec /bin/sh -c 'cd "$1" 2>/dev/null || cd /data; shift; exec "$@"' sh "$PWD" "\${0##*/}" "$@"
 `;
 }
 
@@ -102,7 +103,7 @@ function wasmWrapper(build: string): string {
 name=\${0##*/}
 if [ "\${NEURODESK_NO_WASM:-0}" != 1 ]; then
   manifest=/data/.wasm-outputs-$$
-  _wasm "$name" "$manifest" "$@"
+  /run/kw/bin/_wasm "$name" "$manifest" "$@"
   status=$?
   if [ "$status" != ${WASM_UNSUPPORTED} ]; then
     if [ -f "$manifest" ]; then
@@ -117,9 +118,12 @@ exec ${MODULES}/${build}/bin/"$name" "$@"
 }
 
 const INIT = `# The Modules shell's start-up file (ENV): Lmod's module and ml as shell functions.
-module() { eval "$(_module module "$@")"; }
-ml() { eval "$(_module ml "$@")"; }
-printf '\\033[2mmodule avail lists the tools, module load niimath fsl loads them (ml for short). Files are in /data.\\033[0m\\n'
+module() { eval "$(/run/kw/bin/_module module "$@")"; }
+ml() { eval "$(/run/kw/bin/_module ml "$@")"; }
+if [ -d /run/nd/bin ]; then
+  case ":$PATH:" in *:/run/nd/bin:*) ;; *) export PATH="/run/nd/bin:$PATH" ;; esac
+fi
+case "$-" in *i*) printf '\\033[2mmodule avail lists the tools, module load niimath fsl loads them (ml for short). Files are in /data.\\033[0m\\n' ;; esac
 `;
 
 export interface ModuleInfo {
@@ -331,10 +335,19 @@ export class ModuleSystem {
     say: (text: string) => Promise<void>): Promise<void> {
     const { build, note } = resolveModule(name, await this.tools());
     const moduleName = `${build.tool}/${build.version}`;
+    const caller = ctx.env._ND_CALLER?.trim();
+    if (caller && caller === build.id) {
+      if (note) reply.say(note);
+      reply.say(`${moduleName} is already the active container for this notebook.`);
+      return;
+    }
     const previous = loaded.findIndex((entry) => entry.name.split("/")[0] === build.tool);
     if (previous >= 0 && loaded[previous].build === build.id) return;
     if (!this.wrappers.has(build.id)) await say(`\x1b[2mPreparing ${moduleName} (${build.id}) from CVMFS…\x1b[0m\n`);
     const wrappers = await this.prepare(build);
+    if (caller) {
+      await this.bindForCaller(caller, build.id);
+    }
     if (note) reply.say(note);
     const runner = wrappers.wasm && ctx.env.NEURODESK_NO_WASM !== "1" ? "wasm" : "container";
     const entry: Loaded = { name: moduleName, build: build.id, runner };
@@ -352,6 +365,32 @@ export class ModuleSystem {
     } else {
       const why = wrappers.wasm ? " (NEURODESK_NO_WASM=1, so not WebAssembly)" : "";
       reply.say(`Loaded ${moduleName}: ${count} run in the container ${build.id}${why}.`);
+    }
+  }
+
+  /**
+   * Makes `/run/modules` (and optionally a loaded build's root) visible at identical
+   * paths inside a caller container chroot so container notebooks can invoke `ml`/`module`.
+   */
+  async bindForCaller(callerBuild: string, targetBuild?: string): Promise<void> {
+    await this.install();
+    const callerRoot = await this.runtime.prepare(callerBuild);
+    const targetRoot = targetBuild && targetBuild !== callerBuild
+      ? await this.runtime.prepare(targetBuild)
+      : "";
+    const result = await this.runtime.system(`
+      caller=$1 target=$2
+      mod_dest="$caller${MODULES}"
+      mkdir -p "$mod_dest"
+      grep -qs " $mod_dest " /proc/mounts || mount --rbind ${MODULES} "$mod_dest"
+      if [ -n "$target" ]; then
+        dest="$caller$target"
+        mkdir -p "$dest"
+        grep -qs " $dest " /proc/mounts || mount --rbind "$target" "$dest"
+      fi
+    `, [callerRoot, targetRoot]);
+    if (result.exitCode !== 0) {
+      throw new Error(result.stderr.trim() || `Could not expose module ${targetBuild ?? ""} inside ${callerBuild}`);
     }
   }
 

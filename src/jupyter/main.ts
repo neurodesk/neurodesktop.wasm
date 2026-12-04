@@ -1,16 +1,19 @@
 import initSqlJs from "sql.js";
 import sqliteWasm from "sql.js/dist/sql-wasm.wasm?url";
-import type { Pty } from "unkernel";
+import type { HostCommandContext, Pty } from "unkernel";
 import { MemoryFs } from "unkernel/web";
 import type {
   BridgeKernelHandle,
   BridgeTerminalHandle,
+  CatalogTool,
+  ExportWorkspaceResult,
   NeurodeskBridge,
   WorkspaceEntry,
   WorkspaceStat,
 } from "../../jupyter/src/bridge.ts";
 import { formatSize, Workspace } from "../app/files.ts";
 import { bootContainerKernel } from "../container/boot.ts";
+import { dataladWorkspaceCommand, fetchCommand, planDownload } from "../container/fetchers.ts";
 import { FolderFs } from "../container/folder.ts";
 import { serveGuest } from "../container/guest.ts";
 import { PythonKernel } from "../container/kernel.ts";
@@ -19,6 +22,10 @@ import { ContainerRuntime, type Build } from "../container/runtime.ts";
 import { countingFetch, type TrafficStats } from "../container/traffic.ts";
 import { ensureIsolation } from "../cpus.ts";
 import { addViewSwitcher } from "../views.ts";
+import { bootstrapFromUrl, loadSampleMni152 } from "./bootstrap.ts";
+import { exportWorkspaceArchive } from "./export.ts";
+import ipyniivueSource from "./ipyniivue_shim.py?raw";
+import preludeTemplate from "./prelude.py?raw";
 import "./style.css";
 
 const DEFAULT_CONTAINER = "fsl";
@@ -30,6 +37,7 @@ addViewSwitcher(headerLeft, "jupyter", $("h1"));
 
 const containerSelect = $<HTMLSelectElement>("#container-select");
 const mountButton = $<HTMLButtonElement>("#mount-folder");
+const exportButton = $<HTMLButtonElement>("#export-workspace");
 const trafficEl = $("#traffic");
 const runtimeEl = $("#runtime");
 const stopVmButton = $<HTMLButtonElement>("#stop-vm");
@@ -151,6 +159,92 @@ function populateCatalog(tools: Map<string, Build[]>): void {
   }
 }
 
+async function installHostCommands(run: ContainerRuntime): Promise<void> {
+  await run.addCommand("nd", async (ctx: HostCommandContext) => {
+    const sub = ctx.args[0];
+    if (sub === "plan") {
+      const program = ctx.args[1] ?? "";
+      return planDownload(program, ctx.args.slice(2));
+    }
+    if (sub === "fetch") {
+      return fetchCommand(ctx);
+    }
+    if (sub === "datalad") {
+      return dataladWorkspaceCommand(ctx, workspace);
+    }
+    if (sub === "git") {
+      const { runGit } = await import("../git/cli.ts");
+      const outWriter = ctx.stdout.getWriter();
+      const errWriter = ctx.stderr.getWriter();
+      try {
+        return await runGit(ctx.args.slice(1), {
+          workspace,
+          cwd: ctx.cwd,
+          env: ctx.env,
+          stdout: (text) => outWriter.write(text),
+          stderr: (text) => errWriter.write(text),
+          signal: ctx.signal,
+        });
+      } finally {
+        outWriter.releaseLock();
+        errWriter.releaseLock();
+      }
+    }
+    const errWriter = ctx.stderr.getWriter();
+    try {
+      await errWriter.write(`nd: unknown subcommand '${sub ?? ""}'\n`);
+    } finally {
+      errWriter.releaseLock();
+    }
+    return 1;
+  });
+
+  // Expose git, curl, wget, and datalad wrappers in /run/nd/bin for the Modules shell.
+  const setup = await run.system(`
+    mkdir -p /run/nd/bin
+    cat <<'EOF' > /run/nd/bin/git
+#!/bin/sh
+exec /run/kw/bin/nd git "$@"
+EOF
+    cat <<'EOF' > /run/nd/bin/curl
+#!/bin/sh
+plan=$(/run/kw/bin/nd plan curl "$@") || exit $?
+out=$(printf '%s\n' "$plan" | sed -n 1p)
+url=$(printf '%s\n' "$plan" | sed -n 2p)
+if [ "$out" = "-" ]; then exec /run/kw/bin/nd fetch "$url"; fi
+if [ "$out" = "/dev/null" ] || { [ -e "$out" ] && [ ! -f "$out" ]; }; then
+  exec /run/kw/bin/nd fetch "$url" > "$out"
+fi
+/run/kw/bin/nd fetch "$url" > "$out.part" && mv -f "$out.part" "$out"
+EOF
+    cat <<'EOF' > /run/nd/bin/wget
+#!/bin/sh
+plan=$(/run/kw/bin/nd plan wget "$@") || exit $?
+out=$(printf '%s\n' "$plan" | sed -n 1p)
+url=$(printf '%s\n' "$plan" | sed -n 2p)
+if [ "$out" = "-" ]; then exec /run/kw/bin/nd fetch "$url"; fi
+if [ "$out" = "/dev/null" ] || { [ -e "$out" ] && [ ! -f "$out" ]; }; then
+  exec /run/kw/bin/nd fetch "$url" > "$out"
+fi
+/run/kw/bin/nd fetch "$url" > "$out.part" && mv -f "$out.part" "$out"
+EOF
+    cat <<'EOF' > /run/nd/bin/datalad
+#!/bin/sh
+exec /run/kw/bin/nd datalad "$@"
+EOF
+    chmod 755 /run/nd/bin/git /run/nd/bin/curl /run/nd/bin/wget /run/nd/bin/datalad
+  `);
+  if (setup.exitCode !== 0) {
+    throw new Error(setup.stderr.trim() || "Could not install host tool wrappers");
+  }
+}
+
+function buildKernelPrelude(build: string): string {
+  return preludeTemplate
+    .replaceAll("__NEURODESK_IPYNIIVUE_SOURCE__", () => JSON.stringify(ipyniivueSource))
+    .replaceAll("__NEURODESK_CALLER_BUILD__", () => JSON.stringify(build));
+}
+
 async function ensureRuntime(): Promise<ContainerRuntime> {
   if (runtimePromise) return runtimePromise;
   const epoch = ++runtimeEpoch;
@@ -166,6 +260,9 @@ async function ensureRuntime(): Promise<ContainerRuntime> {
       boot: (mounts) => bootContainerKernel({ mounts, log: () => {} }),
     });
     try {
+      // Register host commands BEFORE preparing any container chroot so /run/kw
+      // binds include `nd` in every container and shell.
+      await installHostCommands(run);
       const tools = await run.tools();
       // Replay any folders mounted while Pyodide was active or while the VM booted.
       const mounted = new Set<string>();
@@ -359,11 +456,81 @@ const bridge: NeurodeskBridge = {
     return selectedContainer;
   },
 
+  selectContainer(id: string): void {
+    const clean = id.trim();
+    if (!clean) return;
+    selectedContainer = clean;
+    for (const opt of containerSelect.options) {
+      if (opt.value === clean) {
+        containerSelect.value = clean;
+        return;
+      }
+    }
+    if (!catalog) renderInitialSelect();
+  },
+
   resolveBuild,
+
+  async catalog(): Promise<CatalogTool[]> {
+    const run = await ensureRuntime();
+    await getModuleSystem(run);
+    const tools = catalog ?? await run.tools();
+    if (!catalog) populateCatalog(tools);
+    const list: CatalogTool[] = [];
+    for (const [tool, builds] of tools) {
+      if (!builds.length) continue;
+      const meta = appsInfo[`${tool}_arm64`];
+      list.push({
+        tool,
+        latestBuild: builds[0].id,
+        latestVersion: builds[0].version,
+        builds: builds.map((b) => ({ id: b.id, version: b.version, date: b.date })),
+        description: meta?.description?.replace(/\s+/g, " ").trim(),
+        categories: meta?.categories?.filter(Boolean) ?? [],
+      });
+    }
+    return list;
+  },
+
+  runtimeStatus(): string {
+    return runtimeEl.textContent ?? "";
+  },
+
+  async git(argv: string[], cwd = "", onOutput?: (text: string) => void): Promise<number> {
+    const { runGit } = await import("../git/cli.ts");
+    const cleanCwd = normalizePath(cwd);
+    const guestCwd = cleanCwd ? `/data/${cleanCwd}` : "/data";
+    const emit = (text: string) => {
+      try { onOutput?.(text); } catch {}
+    };
+    return runGit(argv, {
+      workspace,
+      cwd: guestCwd,
+      stdout: emit,
+      stderr: emit,
+    });
+  },
+
+  loadSampleVolume(): Promise<string> {
+    return loadSampleMni152(workspace);
+  },
+
+  exportWorkspace(): Promise<ExportWorkspaceResult> {
+    return exportWorkspaceArchive(workspace);
+  },
 
   async startKernel(build: string, cwd: string): Promise<BridgeKernelHandle> {
     const run = await ensureRuntime();
-    const kernel = await PythonKernel.start(run, build, { cwd: normalizePath(cwd) });
+    try {
+      const modules = await getModuleSystem(run);
+      await modules.bindForCaller(build);
+    } catch (error) {
+      console.warn(`[neurodesk] Could not pre-bind /run/modules into ${build}:`, error);
+    }
+    const kernel = await PythonKernel.start(run, build, {
+      cwd: normalizePath(cwd),
+      prelude: buildKernelPrelude(build),
+    });
     activeKernels.add(kernel);
     kernel.onState((state) => {
       if (state === "dead") activeKernels.delete(kernel);
@@ -514,6 +681,16 @@ mountButton.addEventListener("click", async () => {
   }
 });
 
+exportButton.addEventListener("click", () => {
+  exportButton.disabled = true;
+  void exportWorkspaceArchive(workspace)
+    .catch((error) => setRuntimeStatus(`Export failed: ${errorText(error)}`, "failed"))
+    .finally(() => {
+      exportButton.disabled = false;
+      focusFrame();
+    });
+});
+
 stopVmButton.addEventListener("click", () => {
   void stopRuntime().finally(focusFrame);
 });
@@ -533,8 +710,29 @@ async function start(): Promise<void> {
     loadingEl.textContent = `Cross-origin isolation could not be enabled${detail}. Serve over HTTPS or localhost with isolation.js.`;
     return;
   }
+
+  let openPath: string | undefined;
+  if (location.search) {
+    const outcome = await bootstrapFromUrl(location.search, workspace, (msg) => {
+      loadingEl.textContent = msg;
+    });
+    if (outcome.container) {
+      selectedContainer = outcome.container;
+      renderInitialSelect();
+    }
+    openPath = outcome.openPath;
+    if (outcome.warnings.length) {
+      console.warn("[neurodesk bootstrap]", outcome.warnings.join("; "));
+      setRuntimeStatus(`Bootstrap warning: ${outcome.warnings[0]}`, "failed");
+    }
+  }
+
+  const labUrl = new URL("./jupyter/lab/index.html", location.href);
+  if (openPath) {
+    labUrl.searchParams.set("path", openPath);
+  }
   const frame = document.createElement("iframe");
-  frame.src = new URL("./jupyter/lab/index.html", location.href).href;
+  frame.src = labUrl.href;
   frame.title = "Neurodesk JupyterLite";
   frame.allow = "clipboard-read; clipboard-write";
   labFrame = frame;

@@ -17,6 +17,21 @@ export interface WorkspaceStat {
   mtimeMs: number;
 }
 
+export interface CatalogTool {
+  tool: string;
+  latestBuild: string;
+  latestVersion: string;
+  builds: { id: string; version: string; date: string }[];
+  description?: string;
+  categories: string[];
+}
+
+export interface ExportWorkspaceResult {
+  files: number;
+  bytes: number;
+  skippedMounted: string[];
+}
+
 export type BridgeKernelMessage =
   | { type: "stream"; name: "stdout" | "stderr"; text: string }
   | { type: "display" | "result"; data: Record<string, string> }
@@ -48,7 +63,13 @@ export interface NeurodeskBridge {
   rename(from: string, to: string): Promise<void>;
   unique(dir: string, name: string): Promise<string>;
   selectedContainer(): string;
+  selectContainer(id: string): void;
   resolveBuild(requested?: string): Promise<string>;
+  catalog(): Promise<CatalogTool[]>;
+  runtimeStatus(): string;
+  git(argv: string[], cwd?: string, onOutput?: (text: string) => void): Promise<number>;
+  loadSampleVolume(): Promise<string>;
+  exportWorkspace(): Promise<ExportWorkspaceResult>;
   startKernel(build: string, cwd: string): Promise<BridgeKernelHandle>;
   startTerminal(
     cols: number,

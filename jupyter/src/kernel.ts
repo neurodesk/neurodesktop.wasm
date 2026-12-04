@@ -1,3 +1,5 @@
+import { PageConfig } from "@jupyterlab/coreutils";
+import type { IMimeBundle } from "@jupyterlab/nbformat";
 import {
   IServerSettings,
   type KernelMessage,
@@ -30,6 +32,52 @@ function normalizeLocation(location: string): string {
   const prefix = `${DRIVE_NAME}:`;
   const withoutDrive = location.startsWith(prefix) ? location.slice(prefix.length) : location;
   return withoutDrive.replace(/^\/+|\/+$/g, "");
+}
+
+/**
+ * `kernel.py` stringifies MIME bundle values. Parse `+json` / `application/json`
+ * entries back into JSON objects so JupyterLab MIME renderers (e.g. NiiVue)
+ * receive structured payloads directly.
+ */
+function normalizeMimeData(raw: Record<string, string>): IMimeBundle {
+  const out: IMimeBundle = {};
+  for (const [mime, value] of Object.entries(raw)) {
+    if ((mime === "application/json" || mime.endsWith("+json")) && typeof value === "string") {
+      try {
+        const parsed = JSON.parse(value);
+        if (parsed !== null && typeof parsed === "object") {
+          out[mime] = parsed;
+          continue;
+        }
+      } catch {}
+    }
+    out[mime] = value;
+  }
+  return out;
+}
+
+/**
+ * Injects the locally-built `ipyniivue` pure-Python wheel into Pyodide's
+ * `loadPyodideOptions.packages` using an absolute same-origin URL so
+ * `from ipyniivue import NiiVue` works in the very first cell of a Pyodide notebook.
+ */
+function configurePyodideIpniivueWheel(): void {
+  try {
+    const key = "@jupyterlite/pyodide-kernel-extension:kernel";
+    const wheelUrl = new URL("pypi/ipyniivue-0.1.0-py3-none-any.whl", PageConfig.getBaseUrl()).href;
+    const raw = PageConfig.getOption("litePluginSettings");
+    const settings = (raw ? JSON.parse(raw) : {}) as Record<string, Record<string, unknown>>;
+    const pluginSettings = (settings[key] ?? {}) as Record<string, unknown>;
+    const loadOpts = (pluginSettings.loadPyodideOptions ?? {}) as Record<string, unknown>;
+    const packages = Array.isArray(loadOpts.packages) ? [...(loadOpts.packages as string[])] : [];
+    if (!packages.includes(wheelUrl)) {
+      packages.push(wheelUrl);
+    }
+    loadOpts.packages = packages;
+    pluginSettings.loadPyodideOptions = loadOpts;
+    settings[key] = pluginSettings;
+    PageConfig.setOption("litePluginSettings", JSON.stringify(settings));
+  } catch {}
 }
 
 class NeurodeskKernel extends BaseKernel {
@@ -177,9 +225,9 @@ class NeurodeskKernel extends BaseKernel {
         if (message.type === "stream") {
           this.stream({ name: message.name, text: message.text });
         } else if (message.type === "display") {
-          this.displayData({ data: { ...message.data }, metadata: {} });
+          this.displayData({ data: normalizeMimeData(message.data), metadata: {} });
         } else if (message.type === "result") {
-          this.publishExecuteResult({ data: { ...message.data }, metadata: {}, execution_count: count });
+          this.publishExecuteResult({ data: normalizeMimeData(message.data), metadata: {}, execution_count: count });
         } else if (message.type === "error") {
           lastError = {
             ename: message.ename,
@@ -289,6 +337,7 @@ export const kernelPlugin: ServiceManagerPlugin<void> = {
   autoStart: true,
   requires: [IKernelSpecs],
   activate: (_app, kernelspecs: IKernelSpecs) => {
+    configurePyodideIpniivueWheel();
     kernelspecs.register({
       spec: {
         name: KERNEL_NAME,
