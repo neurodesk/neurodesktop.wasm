@@ -2,8 +2,8 @@ ARG DEBIAN=docker.io/library/debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fc
 FROM scratch AS apptainer
 # Apptainer's non-setuid arm64 package for Ubuntu 24.04 and the FUSE ABI
 # it needs. Debian trixie provides the newer ABI for its own FUSE tools.
-ADD --checksum=sha256:ea0104bb5ae6ea904bd0760f809f2297acf2a76efe92333b61231d69b6b17146 \
-    https://ppa.launchpadcontent.net/apptainer/ppa/ubuntu/pool/main/a/apptainer/apptainer_1.5.5-1~noble_arm64.deb /apptainer.deb
+ADD --checksum=sha256:1419e5b9e6cf2849949d5fccbc0e32e4458cc99977349f2ec2d7c600c0862160 \
+    https://ppa.launchpadcontent.net/apptainer/ppa/ubuntu/pool/main/a/apptainer/apptainer_1.6.0-1~noble_arm64.deb /apptainer.deb
 ADD --checksum=sha256:6928a77e354bf66ddae04f070c5e5bd6f3d177b9189fc91d0b15e35500dd1dba \
     https://deb.debian.org/debian/pool/main/f/fuse3/libfuse3-3_3.14.0-4_arm64.deb /libfuse3-3.deb
 
