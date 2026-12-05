@@ -144,17 +144,26 @@ function getToken(env?: Record<string, string>): string | undefined {
   return env?.GIT_TOKEN || env?.GITHUB_TOKEN || undefined;
 }
 
+async function resolveCorsProxy(
+  fs: ReturnType<typeof createGitFs>,
+  dir: string | undefined,
+  env?: Record<string, string>,
+): Promise<{ url: string; source: "env" | "repo" | "global" } | undefined> {
+  if (env?.GIT_CORS_PROXY) return { url: env.GIT_CORS_PROXY, source: "env" };
+  if (dir) {
+    const local = await git.getConfig({ fs, dir, path: "http.corsProxy" }).catch(() => undefined);
+    if (local) return { url: String(local), source: "repo" };
+  }
+  const globalProxy = loadGlobalConfig()["http.corsproxy"];
+  return globalProxy ? { url: globalProxy, source: "global" } : undefined;
+}
+
 async function getCorsProxy(
   fs: ReturnType<typeof createGitFs>,
   dir: string | undefined,
   env?: Record<string, string>,
 ): Promise<string | undefined> {
-  if (env?.GIT_CORS_PROXY) return env.GIT_CORS_PROXY;
-  if (dir) {
-    const local = await git.getConfig({ fs, dir, path: "http.corsProxy" }).catch(() => undefined);
-    if (local) return String(local);
-  }
-  return loadGlobalConfig()["http.corsproxy"];
+  return (await resolveCorsProxy(fs, dir, env))?.url;
 }
 
 function isBinary(bytes: Uint8Array): boolean {
@@ -1472,16 +1481,19 @@ export async function runGit(argv: string[], opts: GitRunOptions): Promise<numbe
         const remote = positional[0] || "origin";
         const ref = positional[1];
         const token = getToken(env);
-        const configuredProxy = await getCorsProxy(fs, dir, env);
+        const configuredProxy = await resolveCorsProxy(fs, dir, env);
         const remoteUrl = (await git.listRemotes({ fs, dir })).find((r) => r.remote === remote)?.url ?? "";
         const hasUrlCreds = urlHasEmbeddedCredentials(remoteUrl);
 
         return await withRepoLock(dir, async () => {
-          const runNetwork = async (corsProxy?: string) => {
-            const untrusted = isUntrustedProxy(corsProxy, env);
+          const runNetwork = async (corsProxy?: string, proxySource?: "env" | "repo" | "global") => {
+            const untrusted = isUntrustedProxy(corsProxy, env) || proxySource === "repo";
             if (untrusted && (token || hasUrlCreds || sub === "push")) {
+              const reason = proxySource === "repo"
+                ? "a repository-local http.corsProxy"
+                : "a public or URL-supplied CORS proxy";
               throw new Error(
-                `Refusing to run ${sub} with credentials through a public or URL-supplied CORS proxy; set \`git config --global http.corsProxy <your-proxy>\` explicitly.`,
+                `Refusing to run ${sub} with credentials through ${reason}; pass an explicit trusted proxy or set \`git config --global http.corsProxy <your-proxy>\`.`,
               );
             }
             const onAuth = token && !untrusted ? () => ({ username: token }) : undefined;
@@ -1499,7 +1511,7 @@ export async function runGit(argv: string[], opts: GitRunOptions): Promise<numbe
           };
 
           if (configuredProxy) {
-            await runNetwork(configuredProxy);
+            await runNetwork(configuredProxy.url, configuredProxy.source);
           } else {
             try {
               await runNetwork(undefined);

@@ -32,6 +32,100 @@ export interface ExportWorkspaceResult {
   skippedMounted: string[];
 }
 
+export interface BridgeStorageSummary {
+  opfsSupported: boolean;
+  persistEnabled: boolean;
+  storagePersisted?: boolean;
+  opfsFiles: number;
+  opfsBytes: number;
+  usageBytes?: number;
+  quotaBytes?: number;
+  cvmfsObjects: number;
+  cvmfsBytes: number;
+  lastError?: string;
+}
+
+export interface BridgeDicomResult {
+  outputDir: string;
+  files: string[];
+  firstVolume?: string;
+  log: string;
+}
+
+export interface BridgeOpenNeuroDataset {
+  id: string;
+  name: string;
+  modalities: string[];
+  subjects?: number;
+}
+
+export interface BridgeOpenNeuroFile {
+  path: string;
+  s3Key: string;
+  size: number;
+  subject?: string;
+  modality?: string;
+}
+
+export interface BridgeOpenNeuroListing {
+  id: string;
+  files: BridgeOpenNeuroFile[];
+  subjects: string[];
+  modalities: string[];
+  truncated: boolean;
+}
+
+export interface BridgeToolInput {
+  id: string;
+  name: string;
+  description?: string;
+  type: "File" | "String" | "Number" | "Flag";
+  "value-key": string;
+  "command-line-flag"?: string;
+  optional?: boolean;
+  "default-value"?: string | number | boolean;
+  "value-choices"?: (string | number)[];
+  accept?: string[];
+}
+
+export interface BridgeToolDescriptor {
+  name: string;
+  description: string;
+  "tool-version": string;
+  "schema-version": "0.5";
+  "command-line": string;
+  "container-image": { type: "neurodesk"; image: string };
+  inputs: BridgeToolInput[];
+  "output-files": { id: string; name: string; "path-template": string }[];
+  custom?: { neurodesk?: { presets?: Record<string, { label: string; value: string }[]> } };
+}
+
+export interface BridgeToolRunResult {
+  exitCode: number;
+  argv: string[];
+  outputs: string[];
+  viaWasm: boolean;
+}
+
+export interface BridgeTutorial {
+  id: string;
+  filename: string;
+  title: string;
+  description: string;
+  kernel: "neurodesk-python" | "python";
+}
+
+export interface BridgeCompleteReply {
+  matches: string[];
+  cursorStart: number;
+  cursorEnd: number;
+}
+
+export interface BridgeInspectReply {
+  found: boolean;
+  data: Record<string, string>;
+}
+
 export type BridgeKernelMessage =
   | { type: "stream"; name: "stdout" | "stderr"; text: string }
   | { type: "display" | "result"; data: Record<string, string> }
@@ -43,6 +137,8 @@ export interface BridgeKernelHandle {
   readonly ipython: boolean;
   isDead(): boolean;
   execute(code: string, onMessage: (msg: BridgeKernelMessage) => void): Promise<"ok" | "error" | "aborted">;
+  complete(code: string, cursorPos: number): Promise<BridgeCompleteReply>;
+  inspect(code: string, cursorPos: number, detailLevel?: number): Promise<BridgeInspectReply>;
   interrupt(): void;
   shutdown(): void;
 }
@@ -67,9 +163,34 @@ export interface NeurodeskBridge {
   resolveBuild(requested?: string): Promise<string>;
   catalog(): Promise<CatalogTool[]>;
   runtimeStatus(): string;
-  git(argv: string[], cwd?: string, onOutput?: (text: string) => void): Promise<number>;
+  git(argv: string[], cwd?: string, onOutput?: (text: string) => void, env?: Record<string, string>): Promise<number>;
   loadSampleVolume(): Promise<string>;
   exportWorkspace(): Promise<ExportWorkspaceResult>;
+  storageInfo(): Promise<BridgeStorageSummary>;
+  setPersistData(enabled: boolean): Promise<BridgeStorageSummary>;
+  flushPersistData(): Promise<void>;
+  clearOpfsData(): Promise<BridgeStorageSummary>;
+  clearCvmfsCache(): Promise<BridgeStorageSummary>;
+  convertDicomInWorkspace(path: string, outputDir?: string): Promise<BridgeDicomResult>;
+  pickAndConvertDicoms(folderMode?: boolean): Promise<BridgeDicomResult | undefined>;
+  listeningPorts(): Promise<number[]>;
+  guestPortUrl(port: number, path?: string): Promise<string>;
+  searchOpenNeuro(query: string): Promise<BridgeOpenNeuroDataset[]>;
+  listOpenNeuroDataset(id: string): Promise<BridgeOpenNeuroListing>;
+  downloadOpenNeuroFile(id: string, relPath: string, s3Key?: string): Promise<string>;
+  toolDescriptors(): BridgeToolDescriptor[];
+  buildToolArgv(
+    name: string,
+    values: Record<string, string | number | boolean | undefined>,
+  ): string[];
+  runToolDescriptor(
+    name: string,
+    values: Record<string, string | number | boolean | undefined>,
+    onOutput?: (text: string) => void,
+  ): Promise<BridgeToolRunResult>;
+  tutorials(): BridgeTutorial[];
+  installTutorial(id: string): Promise<string>;
+  shareUrl(params: { container?: string; notebook?: string; data?: string; repo?: string }): string;
   startKernel(build: string, cwd: string): Promise<BridgeKernelHandle>;
   startTerminal(
     cols: number,

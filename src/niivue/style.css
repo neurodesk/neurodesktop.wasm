@@ -50,6 +50,38 @@ html, body, #app {
   background: #323746;
 }
 
+.nv-btn-accent {
+  background: #2563eb;
+  border-color: #3b82f6;
+  color: #fff;
+}
+
+.nv-btn-accent:hover {
+  background: #1d4ed8;
+}
+
+.nv-layer-select {
+  max-width: 150px;
+}
+
+.nv-window {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: #c2c8d6;
+  font-size: 11px;
+}
+
+.nv-num {
+  width: 54px;
+  background: #14171f;
+  color: #e4e7ec;
+  border: 1px solid #394050;
+  border-radius: 4px;
+  padding: 2px 4px;
+  font-size: 11px;
+}
+
 .nv-opacity {
   display: inline-flex;
   align-items: center;

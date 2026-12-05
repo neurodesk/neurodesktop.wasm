@@ -1,13 +1,25 @@
 import type { JupyterFrontEnd, JupyterFrontEndPlugin } from "@jupyterlab/application";
-import { showErrorMessage } from "@jupyterlab/apputils";
+import { Dialog, showDialog, showErrorMessage } from "@jupyterlab/apputils";
 import { LabIcon } from "@jupyterlab/ui-components";
 import { Widget } from "@lumino/widgets";
-import { errorMessage, getBridge, type CatalogTool } from "./bridge";
+import { errorMessage, getBridge, type BridgeStorageSummary, type CatalogTool } from "./bridge";
+import { CMD_OPEN_TOOL_FORMS } from "./forms";
+import { CMD_OPEN_GUEST_PORT } from "./ports";
 
 const NEURODESK_ICON = new LabIcon({
   name: "neurodesk:tools-icon",
   svgstr: `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M8 12h8M12 8v8"/></svg>`,
 });
+
+const BTN_CSS =
+  "padding:4px 8px;border:1px solid var(--jp-border-color1);border-radius:4px;background:var(--jp-layout-color2);color:var(--jp-ui-font-color1);cursor:pointer;font-size:11px;";
+
+function formatBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+}
 
 class NeurodeskToolsPanel extends Widget {
   private readonly _app: JupyterFrontEnd;
@@ -16,8 +28,12 @@ class NeurodeskToolsPanel extends Widget {
   private readonly _catSelect: HTMLSelectElement;
   private readonly _loadBtn: HTMLButtonElement;
   private readonly _listEl: HTMLDivElement;
+  private readonly _persistCb: HTMLInputElement;
+  private readonly _storageStatsEl: HTMLDivElement;
+  private readonly _portsEl: HTMLDivElement;
   private _tools: CatalogTool[] = [];
   private _loading = false;
+  private _pollTimer: ReturnType<typeof setInterval> | undefined;
 
   constructor(app: JupyterFrontEnd) {
     super();
@@ -44,7 +60,7 @@ class NeurodeskToolsPanel extends Widget {
     header.append(this._statusEl);
 
     const actions = document.createElement("div");
-    actions.style.cssText = "display:flex;flex-wrap:wrap;gap:6px;";
+    actions.style.cssText = "display:flex;flex-wrap:wrap;gap:5px;";
 
     this._loadBtn = document.createElement("button");
     this._loadBtn.type = "button";
@@ -54,32 +70,110 @@ class NeurodeskToolsPanel extends Widget {
     this._loadBtn.addEventListener("click", () => void this._loadCatalog());
     actions.append(this._loadBtn);
 
-    const sampleBtn = document.createElement("button");
-    sampleBtn.type = "button";
-    sampleBtn.textContent = "Sample MNI152";
-    sampleBtn.title = "Download MNI152 sample brain volume and open in NiiVue";
-    sampleBtn.style.cssText =
-      "padding:4px 8px;border:1px solid var(--jp-border-color1);border-radius:4px;background:var(--jp-layout-color2);color:var(--jp-ui-font-color1);cursor:pointer;font-size:11px;";
-    sampleBtn.addEventListener("click", () => void this._app.commands.execute("neurodesk:load-sample-mni152"));
-    actions.append(sampleBtn);
+    const addAction = (label: string, title: string, cmd: string) => {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.textContent = label;
+      btn.title = title;
+      btn.style.cssText = BTN_CSS;
+      btn.addEventListener("click", () => void this._app.commands.execute(cmd));
+      actions.append(btn);
+    };
 
-    const cloneBtn = document.createElement("button");
-    cloneBtn.type = "button";
-    cloneBtn.textContent = "Git Clone…";
-    cloneBtn.style.cssText =
-      "padding:4px 8px;border:1px solid var(--jp-border-color1);border-radius:4px;background:var(--jp-layout-color2);color:var(--jp-ui-font-color1);cursor:pointer;font-size:11px;";
-    cloneBtn.addEventListener("click", () => void this._app.commands.execute("neurodesk:git-clone"));
-    actions.append(cloneBtn);
-
-    const exportBtn = document.createElement("button");
-    exportBtn.type = "button";
-    exportBtn.textContent = "Export /data";
-    exportBtn.style.cssText =
-      "padding:4px 8px;border:1px solid var(--jp-border-color1);border-radius:4px;background:var(--jp-layout-color2);color:var(--jp-ui-font-color1);cursor:pointer;font-size:11px;";
-    exportBtn.addEventListener("click", () => void this._app.commands.execute("neurodesk:export-workspace"));
-    actions.append(exportBtn);
+    addAction("Tool Forms", "Run niimath, FSL BET, or dcm2niix via interactive forms", CMD_OPEN_TOOL_FORMS);
+    addAction("Sample MNI152", "Download MNI152 sample brain volume and open in NiiVue", "neurodesk:load-sample-mni152");
+    addAction("DICOM → NIfTI", "Convert local DICOM folder to NIfTI via WebAssembly", "neurodesk:convert-dicom-local");
+    addAction("Tutorials", "Open built-in interactive Neurodesk tutorial notebooks", "neurodesk:open-tutorial");
+    addAction("Share Link", "Create a shareable session URL (?container=&notebook=&data=&repo=)", "neurodesk:share-session");
+    addAction("Export /data", "Download all in-memory /data files as .tar.gz", "neurodesk:export-workspace");
 
     header.append(actions);
+
+    // Collapsible Storage & CVMFS Cache Manager
+    const storageDetails = document.createElement("details");
+    storageDetails.style.cssText =
+      "border:1px solid var(--jp-border-color2);border-radius:5px;padding:6px 8px;background:var(--jp-layout-color0);font-size:11px;";
+    const storageSummary = document.createElement("summary");
+    storageSummary.style.cssText = "cursor:pointer;font-weight:600;";
+    storageSummary.textContent = "Storage & CVMFS Cache";
+    storageDetails.addEventListener("toggle", () => {
+      if (storageDetails.open) void this._refreshStorage();
+    });
+
+    const storageBody = document.createElement("div");
+    storageBody.style.cssText = "display:flex;flex-direction:column;gap:6px;padding-top:6px;";
+
+    const persistLabel = document.createElement("label");
+    persistLabel.style.cssText = "display:flex;align-items:center;gap:6px;cursor:pointer;";
+    this._persistCb = document.createElement("input");
+    this._persistCb.type = "checkbox";
+    this._persistCb.addEventListener("change", () => void this._togglePersist());
+    persistLabel.append(this._persistCb, document.createTextNode("Persist /data across reloads (OPFS)"));
+
+    this._storageStatsEl = document.createElement("div");
+    this._storageStatsEl.style.cssText = "color:var(--jp-ui-font-color2);line-height:1.4;white-space:pre-line;";
+    this._storageStatsEl.textContent = "Click Refresh to inspect storage.";
+
+    const storageBtns = document.createElement("div");
+    storageBtns.style.cssText = "display:flex;flex-wrap:wrap;gap:5px;";
+
+    const refreshStBtn = document.createElement("button");
+    refreshStBtn.type = "button";
+    refreshStBtn.textContent = "Refresh";
+    refreshStBtn.style.cssText = BTN_CSS;
+    refreshStBtn.addEventListener("click", () => void this._refreshStorage());
+
+    const clearCvmfsBtn = document.createElement("button");
+    clearCvmfsBtn.type = "button";
+    clearCvmfsBtn.textContent = "Clear CVMFS Cache";
+    clearCvmfsBtn.style.cssText = BTN_CSS;
+    clearCvmfsBtn.addEventListener("click", () => void this._clearCvmfs());
+
+    const clearOpfsBtn = document.createElement("button");
+    clearOpfsBtn.type = "button";
+    clearOpfsBtn.textContent = "Clear OPFS Data";
+    clearOpfsBtn.style.cssText = BTN_CSS;
+    clearOpfsBtn.addEventListener("click", () => void this._clearOpfs());
+
+    storageBtns.append(refreshStBtn, clearCvmfsBtn, clearOpfsBtn);
+    storageBody.append(persistLabel, this._storageStatsEl, storageBtns);
+    storageDetails.append(storageSummary, storageBody);
+    header.append(storageDetails);
+
+    // Collapsible Guest Web Servers / Port Forwarding section
+    const portsDetails = document.createElement("details");
+    portsDetails.style.cssText =
+      "border:1px solid var(--jp-border-color2);border-radius:5px;padding:6px 8px;background:var(--jp-layout-color0);font-size:11px;";
+    const portsSummary = document.createElement("summary");
+    portsSummary.style.cssText = "cursor:pointer;font-weight:600;";
+    portsSummary.textContent = "Guest Web Servers (Ports)";
+    portsDetails.addEventListener("toggle", () => {
+      if (portsDetails.open) void this._refreshPorts();
+    });
+
+    const portsBody = document.createElement("div");
+    portsBody.style.cssText = "display:flex;flex-direction:column;gap:5px;padding-top:6px;";
+    const portsActions = document.createElement("div");
+    portsActions.style.cssText = "display:flex;gap:5px;";
+    const scanBtn = document.createElement("button");
+    scanBtn.type = "button";
+    scanBtn.textContent = "Scan Ports";
+    scanBtn.style.cssText = BTN_CSS;
+    scanBtn.addEventListener("click", () => void this._refreshPorts());
+    const openCustomBtn = document.createElement("button");
+    openCustomBtn.type = "button";
+    openCustomBtn.textContent = "Open Port…";
+    openCustomBtn.style.cssText = BTN_CSS;
+    openCustomBtn.addEventListener("click", () => void this._app.commands.execute(CMD_OPEN_GUEST_PORT));
+    portsActions.append(scanBtn, openCustomBtn);
+
+    this._portsEl = document.createElement("div");
+    this._portsEl.style.cssText = "display:flex;flex-direction:column;gap:4px;color:var(--jp-ui-font-color2);";
+    this._portsEl.textContent = "No listening servers detected.";
+
+    portsBody.append(portsActions, this._portsEl);
+    portsDetails.append(portsSummary, portsBody);
+    header.append(portsDetails);
 
     const filterRow = document.createElement("div");
     filterRow.style.cssText = "display:flex;gap:6px;";
@@ -93,7 +187,10 @@ class NeurodeskToolsPanel extends Widget {
     this._catSelect = document.createElement("select");
     this._catSelect.style.cssText =
       "max-width:110px;padding:4px;border:1px solid var(--jp-border-color1);border-radius:4px;background:var(--jp-layout-color0);color:var(--jp-ui-font-color1);font-size:11px;";
-    this._catSelect.innerHTML = '<option value="">All categories</option>';
+    const allCat = document.createElement("option");
+    allCat.value = "";
+    allCat.textContent = "All categories";
+    this._catSelect.append(allCat);
     this._catSelect.addEventListener("change", () => this._renderList());
 
     filterRow.append(this._filterInput, this._catSelect);
@@ -103,6 +200,141 @@ class NeurodeskToolsPanel extends Widget {
     this._listEl.style.cssText = "flex:1 1 auto;overflow-y:auto;padding:8px;display:flex;flex-direction:column;gap:8px;";
 
     this.node.append(header, this._listEl);
+  }
+
+  protected override onAfterShow(): void {
+    void this._refreshStorage();
+    void this._refreshPorts();
+    if (!this._pollTimer) {
+      this._pollTimer = setInterval(() => {
+        if (this.isVisible) void this._refreshPorts();
+      }, 6000);
+    }
+  }
+
+  protected override onBeforeHide(): void {
+    if (this._pollTimer) {
+      clearInterval(this._pollTimer);
+      this._pollTimer = undefined;
+    }
+  }
+
+  override dispose(): void {
+    if (this._pollTimer) {
+      clearInterval(this._pollTimer);
+      this._pollTimer = undefined;
+    }
+    super.dispose();
+  }
+
+  private _renderStorage(info: BridgeStorageSummary): void {
+    this._persistCb.checked = info.persistEnabled;
+    this._persistCb.disabled = !info.opfsSupported;
+    const durability = info.storagePersisted === undefined
+      ? ""
+      : info.storagePersisted
+        ? " (durable)"
+        : " (best-effort)";
+    const lines = [
+      `OPFS /data: ${info.opfsFiles} file(s) · ${formatBytes(info.opfsBytes)}${durability}`,
+      `CVMFS cache: ${info.cvmfsObjects} object(s) · ${formatBytes(info.cvmfsBytes)}`,
+    ];
+    if (info.usageBytes !== undefined && info.quotaBytes !== undefined) {
+      lines.push(`Browser quota: ${formatBytes(info.usageBytes)} / ${formatBytes(info.quotaBytes)}`);
+    }
+    if (info.lastError) {
+      lines.push(`Warning: ${info.lastError}`);
+    }
+    this._storageStatsEl.textContent = lines.join("\n");
+  }
+
+  private async _refreshStorage(): Promise<void> {
+    try {
+      const info = await getBridge().storageInfo();
+      this._renderStorage(info);
+    } catch (err) {
+      this._storageStatsEl.textContent = errorMessage(err);
+    }
+  }
+
+  private async _togglePersist(): Promise<void> {
+    this._persistCb.disabled = true;
+    try {
+      const info = await getBridge().setPersistData(this._persistCb.checked);
+      this._renderStorage(info);
+    } catch (err) {
+      void showErrorMessage("Persistence Error", errorMessage(err));
+      await this._refreshStorage();
+    } finally {
+      this._persistCb.disabled = false;
+    }
+  }
+
+  private async _clearCvmfs(): Promise<void> {
+    const confirm = await showDialog({
+      title: "Clear CVMFS Disk Cache?",
+      body: "Cached Neurodesk container objects will be deleted and re-downloaded on next use. Your /data files are unaffected.",
+      buttons: [Dialog.cancelButton(), Dialog.warnButton({ label: "Clear Cache" })],
+    });
+    if (!confirm.button.accept) return;
+    try {
+      const info = await getBridge().clearCvmfsCache();
+      this._renderStorage(info);
+    } catch (err) {
+      void showErrorMessage("Clear CVMFS Cache Failed", errorMessage(err));
+    }
+  }
+
+  private async _clearOpfs(): Promise<void> {
+    const confirm = await showDialog({
+      title: "Clear Persisted OPFS Data?",
+      body: "Delete all persisted /data files from browser OPFS storage? Currently open in-memory files stay until reload.",
+      buttons: [Dialog.cancelButton(), Dialog.warnButton({ label: "Clear OPFS" })],
+    });
+    if (!confirm.button.accept) return;
+    try {
+      const info = await getBridge().clearOpfsData();
+      this._renderStorage(info);
+    } catch (err) {
+      void showErrorMessage("Clear OPFS Failed", errorMessage(err));
+    }
+  }
+
+  private async _refreshPorts(): Promise<void> {
+    try {
+      const ports = await getBridge().listeningPorts();
+      this._portsEl.replaceChildren();
+      if (!ports.length) {
+        this._portsEl.textContent = "No listening servers detected.";
+        return;
+      }
+      for (const port of ports) {
+        const row = document.createElement("div");
+        row.style.cssText = "display:flex;align-items:center;justify-content:space-between;gap:6px;";
+        const label = document.createElement("span");
+        label.style.fontFamily = "var(--jp-code-font-family)";
+        label.textContent = `localhost:${port}`;
+        const btns = document.createElement("div");
+        btns.style.cssText = "display:flex;gap:4px;";
+        const tabBtn = document.createElement("button");
+        tabBtn.type = "button";
+        tabBtn.textContent = "Tab";
+        tabBtn.title = `Open localhost:${port} inside JupyterLab`;
+        tabBtn.style.cssText = BTN_CSS;
+        tabBtn.addEventListener("click", () => void this._app.commands.execute(CMD_OPEN_GUEST_PORT, { port }));
+
+        const winBtn = document.createElement("button");
+        winBtn.type = "button";
+        winBtn.textContent = "Window";
+        winBtn.title = `Open localhost:${port} in a new browser tab`;
+        winBtn.style.cssText = BTN_CSS;
+        winBtn.addEventListener("click", () => void this._app.commands.execute(CMD_OPEN_GUEST_PORT, { port, external: true }));
+
+        btns.append(tabBtn, winBtn);
+        row.append(label, btns);
+        this._portsEl.append(row);
+      }
+    } catch {}
   }
 
   private async _loadCatalog(): Promise<void> {

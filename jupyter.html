@@ -16,7 +16,11 @@
         </label>
         <button id="mount-folder" type="button" title="Mount a local folder at /data/&lt;folder&gt; (/drive/&lt;folder&gt; in Pyodide)">Mount folder</button>
         <button id="export-workspace" type="button" title="Download all in-memory /data files (including .git) as a .tar.gz archive">Export /data</button>
-        <span class="workspace-note" title="Files live in /data (/drive in Pyodide) for this tab unless saved inside a mounted folder. For files over ~100 MB, prefer the Neurodesk Container kernel.">/data · session-only unless mounted</span>
+        <label class="persist-toggle" title="Mirror in-memory /data files to browser OPFS so they survive page reloads">
+          <input id="persist-data" type="checkbox">
+          <span>Persist /data</span>
+        </label>
+        <span class="workspace-note" id="workspace-note" title="Files live in /data (/drive in Pyodide) for this tab unless persisted or saved inside a mounted folder.">/data · session-only unless persisted</span>
       </div>
       <div class="header-right">
         <span id="traffic" hidden></span>

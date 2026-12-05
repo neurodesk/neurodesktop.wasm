@@ -3,6 +3,8 @@ import "./style.css";
 
 interface BridgeLike {
   read(path: string): Promise<Uint8Array>;
+  write?(path: string, bytes: Uint8Array): Promise<void>;
+  unique?(dir: string, name: string): Promise<string>;
   list(path: string): Promise<{ name: string; path: string; dir: boolean }[]>;
 }
 
@@ -33,6 +35,14 @@ function open(spec: NiivueOpenSpec): void {
       if (!bridge) throw new Error("Neurodesk workspace bridge is not available.");
       return bridge.read(path);
     },
+    writeFile: bridge?.write
+      ? async (path: string, bytes: Uint8Array) => {
+          await bridge.write!(path, bytes);
+        }
+      : undefined,
+    uniquePath: bridge?.unique
+      ? (dir: string, name: string) => bridge.unique!(dir, name)
+      : undefined,
     listFiles: bridge ? (dir: string) => bridge.list(dir) : undefined,
   });
 }
@@ -47,9 +57,14 @@ function state(): NiivueState {
     ready: false,
     volumes: 0,
     meshes: 0,
+    activeLayer: -1,
     colormap: "gray",
     sliceType: 3,
     crosshair: "",
+    drawingEnabled: false,
+    penValue: 1,
+    frame4D: 0,
+    totalFrames4D: 1,
   };
 }
 
@@ -63,6 +78,12 @@ declare global {
       setSliceType: (kind: "axial" | "coronal" | "sagittal" | "multiplanar" | "render") => void;
       setColormap: (colormap: string) => void;
       setOpacity: (opacity: number) => void;
+      setActiveLayer: (index: number) => void;
+      setWindowRange: (calMin: number, calMax: number) => void;
+      setFrame4D: (frame: number) => void;
+      setDrawing: (enabled: boolean, penValue?: number) => void;
+      undoDrawing: () => void;
+      saveDrawingToWorkspace: (targetPath?: string) => Promise<string>;
       saveScreenshot: (filename?: string) => void;
     };
   }
@@ -76,6 +97,15 @@ window.ndViewer = {
   setSliceType: (kind) => controller?.setSliceType(kind),
   setColormap: (cmap) => controller?.setColormap(cmap),
   setOpacity: (op) => controller?.setOpacity(op),
+  setActiveLayer: (idx) => controller?.setActiveLayer(idx),
+  setWindowRange: (min, max) => controller?.setWindowRange(min, max),
+  setFrame4D: (frame) => controller?.setFrame4D(frame),
+  setDrawing: (enabled, pen) => controller?.setDrawing(enabled, pen),
+  undoDrawing: () => controller?.undoDrawing(),
+  saveDrawingToWorkspace: (path) => {
+    if (!controller) return Promise.reject(new Error("Viewer is not initialized."));
+    return controller.saveDrawingToWorkspace(path);
+  },
   saveScreenshot: (fn) => controller?.saveScreenshot(fn),
 };
 

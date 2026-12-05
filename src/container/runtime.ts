@@ -1,5 +1,6 @@
 import type { SqlJsStatic } from "sql.js";
 import type { Fs, HostCommand, KernelHandle, MemoryFs, Pty, Subprocess } from "unkernel";
+import type { DiskCache } from "../cvmfs/cache.ts";
 import { Cvmfs } from "../cvmfs/filesystem.ts";
 import { masterKey, mirrors, mountPath, repository } from "../repository.ts";
 import { installNiimathGzip, mountNiimathGzip, niimathBuild } from "./niimath-gzip.ts";
@@ -23,6 +24,8 @@ export interface RuntimeOptions {
   /** The shared workspace, mounted at /data in every container. */
   workspace: MemoryFs;
   fetch?: typeof fetch;
+  /** Optional IndexedDB object cache for CVMFS. */
+  disk?: DiskCache;
 }
 
 export interface Build {
@@ -86,7 +89,7 @@ export class ContainerRuntime {
   static async start(options: RuntimeOptions): Promise<ContainerRuntime> {
     const [vmRes, cvmfsRes] = await Promise.allSettled([
       options.boot({ [WORK]: options.workspace }),
-      Cvmfs.open({ repository, mirrors, masterKey, sqlite: options.sqlite, fetch: options.fetch }),
+      Cvmfs.open({ repository, mirrors, masterKey, sqlite: options.sqlite, fetch: options.fetch, disk: options.disk }),
     ]);
     if (vmRes.status === "rejected" || cvmfsRes.status === "rejected") {
       if (cvmfsRes.status === "fulfilled") cvmfsRes.value.close();

@@ -3,8 +3,15 @@ import sqliteWasm from "sql.js/dist/sql-wasm.wasm?url";
 import type { HostCommandContext, Pty } from "unkernel";
 import { MemoryFs } from "unkernel/web";
 import type {
+  BridgeDicomResult,
   BridgeKernelHandle,
+  BridgeOpenNeuroDataset,
+  BridgeOpenNeuroListing,
+  BridgeStorageSummary,
   BridgeTerminalHandle,
+  BridgeToolDescriptor,
+  BridgeToolRunResult,
+  BridgeTutorial,
   CatalogTool,
   ExportWorkspaceResult,
   NeurodeskBridge,
@@ -13,19 +20,37 @@ import type {
 } from "../../jupyter/src/bridge.ts";
 import { formatSize, Workspace } from "../app/files.ts";
 import { bootContainerKernel } from "../container/boot.ts";
+import { buildArgv, type Descriptor, type Values } from "../container/descriptor.ts";
 import { dataladWorkspaceCommand, fetchCommand, planDownload } from "../container/fetchers.ts";
 import { FolderFs } from "../container/folder.ts";
-import { serveGuest } from "../container/guest.ts";
+import { guestUrl, serveGuest } from "../container/guest.ts";
 import { PythonKernel } from "../container/kernel.ts";
 import { ModuleSystem, type ModuleInfo } from "../container/modules.ts";
 import { ContainerRuntime, type Build } from "../container/runtime.ts";
 import { countingFetch, type TrafficStats } from "../container/traffic.ts";
+import { wasmTools } from "../container/wasm.ts";
+import { DiskCache } from "../cvmfs/cache.ts";
 import { ensureIsolation } from "../cpus.ts";
+import { repository } from "../repository.ts";
+import dcm2niixJson from "../tools/dcm2niix.json";
+import fslBetJson from "../tools/fsl-bet.json";
+import niimathJson from "../tools/niimath.json";
 import { addViewSwitcher } from "../views.ts";
 import { bootstrapFromUrl, loadSampleMni152 } from "./bootstrap.ts";
+import { convertDicomInWorkspace, pickAndConvertLocalDicoms } from "./dicom.ts";
 import { exportWorkspaceArchive } from "./export.ts";
 import ipyniivueSource from "./ipyniivue_shim.py?raw";
+import { downloadOpenNeuroFile, listOpenNeuroDataset, searchOpenNeuro } from "./openneuro.ts";
+import {
+  clearCvmfsDiskCache,
+  getStorageSummary,
+  isOpfsSupported,
+  isPersistEnabled,
+  OpfsPersistence,
+  restoreFromOpfs,
+} from "./opfs.ts";
 import preludeTemplate from "./prelude.py?raw";
+import { installTutorialNotebook, TUTORIALS } from "./tutorials.ts";
 import "./style.css";
 
 const DEFAULT_CONTAINER = "fsl";
@@ -38,6 +63,8 @@ addViewSwitcher(headerLeft, "jupyter", $("h1"));
 const containerSelect = $<HTMLSelectElement>("#container-select");
 const mountButton = $<HTMLButtonElement>("#mount-folder");
 const exportButton = $<HTMLButtonElement>("#export-workspace");
+const persistCheckbox = $<HTMLInputElement>("#persist-data");
+const workspaceNoteEl = $("#workspace-note");
 const trafficEl = $("#traffic");
 const runtimeEl = $("#runtime");
 const stopVmButton = $<HTMLButtonElement>("#stop-vm");
@@ -45,6 +72,14 @@ const stage = $("#stage");
 const loadingEl = $("#loading");
 
 const workspace = new Workspace(new MemoryFs());
+const opfs = new OpfsPersistence(workspace, (msg) => {
+  setRuntimeStatus(msg, "failed");
+});
+const TOOL_DESCRIPTORS: Descriptor[] = [
+  niimathJson as unknown as Descriptor,
+  fslBetJson as unknown as Descriptor,
+  dcm2niixJson as unknown as Descriptor,
+];
 const dirMtimes = new Map<string, number>();
 const mountListeners = new Set<(folderName: string) => void>();
 const activeKernels = new Set<PythonKernel>();
@@ -55,6 +90,7 @@ let selectedContainer = initialContainer;
 let catalog: Map<string, Build[]> | undefined;
 let runtimePromise: Promise<ContainerRuntime> | undefined;
 let runningRuntime: ContainerRuntime | undefined;
+let activeDiskCache: DiskCache | undefined;
 let moduleSystem: ModuleSystem | undefined;
 let appsInfo: Record<string, ModuleInfo> = {};
 let appsInfoLoaded = false;
@@ -64,7 +100,27 @@ let labFrame: HTMLIFrameElement | undefined;
 
 // Answer guest-proxy.js immediately so other tabs don't wait 1s, and so web
 // servers started inside a container kernel are reachable from this page too.
-serveGuest(() => runningRuntime);
+const guestProxyReady = serveGuest(() => runningRuntime);
+
+function syncPersistUi(): void {
+  const enabled = opfs.isEnabled();
+  persistCheckbox.checked = enabled;
+  workspaceNoteEl.textContent = enabled
+    ? "/data · persisting to browser OPFS"
+    : "/data · session-only unless persisted";
+}
+
+async function ensureParentDirs(wsPath: string): Promise<void> {
+  const parts = normalizePath(wsPath).split("/").slice(0, -1);
+  let cur = "";
+  for (const part of parts) {
+    cur = cur ? `${cur}/${part}` : part;
+    if (!(await workspace.exists(cur))) {
+      await workspace.mkdir(cur);
+      stableDirMtime(cur, Date.now());
+    }
+  }
+}
 
 function errorText(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
@@ -253,12 +309,20 @@ async function ensureRuntime(): Promise<ContainerRuntime> {
   const started = performance.now();
   const promise = (async () => {
     const sqlite = await initSqlJs({ locateFile: () => sqliteWasm });
-    const run = await ContainerRuntime.start({
-      sqlite,
-      workspace: workspace.memory,
-      fetch: countingFetch(reportTraffic),
-      boot: (mounts) => bootContainerKernel({ mounts, log: () => {} }),
-    });
+    const disk = await DiskCache.open(repository).catch(() => undefined);
+    let run: ContainerRuntime;
+    try {
+      run = await ContainerRuntime.start({
+        sqlite,
+        workspace: workspace.memory,
+        fetch: countingFetch(reportTraffic),
+        disk,
+        boot: (mounts) => bootContainerKernel({ mounts, log: () => {} }),
+      });
+    } catch (error) {
+      disk?.close();
+      throw error;
+    }
     try {
       // Register host commands BEFORE preparing any container chroot so /run/kw
       // binds include `nd` in every container and shell.
@@ -278,6 +342,7 @@ async function ensureRuntime(): Promise<ContainerRuntime> {
         throw new Error("Container runtime was stopped during startup.");
       }
       runningRuntime = run;
+      activeDiskCache = disk;
       populateCatalog(tools);
       setRuntimeStatus(
         `Linux ready · CVMFS r${run.cvmfs.snapshot.revision} (${((performance.now() - started) / 1000).toFixed(1)}s)`,
@@ -286,6 +351,7 @@ async function ensureRuntime(): Promise<ContainerRuntime> {
       return run;
     } catch (error) {
       await run.stop().catch(() => {});
+      disk?.close();
       throw error;
     }
   })();
@@ -304,9 +370,11 @@ async function ensureRuntime(): Promise<ContainerRuntime> {
 async function stopRuntime(): Promise<void> {
   const stopEpoch = ++runtimeEpoch;
   const run = runningRuntime;
+  const disk = activeDiskCache;
   const pending = runtimePromise;
   runtimePromise = undefined;
   runningRuntime = undefined;
+  activeDiskCache = undefined;
   moduleSystem = undefined;
   appsInfo = {};
   appsInfoLoaded = false;
@@ -325,6 +393,7 @@ async function stopRuntime(): Promise<void> {
     if (run) await run.stop();
     else if (pending) await pending.then((r) => r.stop(), () => {});
   } finally {
+    disk?.close();
     if (stopEpoch === runtimeEpoch) setRuntimeStatus("Container runtime idle");
   }
 }
@@ -496,7 +565,12 @@ const bridge: NeurodeskBridge = {
     return runtimeEl.textContent ?? "";
   },
 
-  async git(argv: string[], cwd = "", onOutput?: (text: string) => void): Promise<number> {
+  async git(
+    argv: string[],
+    cwd = "",
+    onOutput?: (text: string) => void,
+    env?: Record<string, string>,
+  ): Promise<number> {
     const { runGit } = await import("../git/cli.ts");
     const cleanCwd = normalizePath(cwd);
     const guestCwd = cleanCwd ? `/data/${cleanCwd}` : "/data";
@@ -506,6 +580,7 @@ const bridge: NeurodeskBridge = {
     return runGit(argv, {
       workspace,
       cwd: guestCwd,
+      env: env ? { ...env } : undefined,
       stdout: emit,
       stderr: emit,
     });
@@ -517,6 +592,169 @@ const bridge: NeurodeskBridge = {
 
   exportWorkspace(): Promise<ExportWorkspaceResult> {
     return exportWorkspaceArchive(workspace);
+  },
+
+  async storageInfo(): Promise<BridgeStorageSummary> {
+    return getStorageSummary(repository, opfs.isEnabled(), opfs.lastError());
+  },
+
+  async setPersistData(enabled: boolean): Promise<BridgeStorageSummary> {
+    if (enabled) {
+      await opfs.enableAndSync();
+    } else {
+      opfs.disable();
+    }
+    syncPersistUi();
+    return getStorageSummary(repository, opfs.isEnabled(), opfs.lastError());
+  },
+
+  async flushPersistData(): Promise<void> {
+    await opfs.flushNow();
+  },
+
+  async clearOpfsData(): Promise<BridgeStorageSummary> {
+    await opfs.clearStored();
+    syncPersistUi();
+    return getStorageSummary(repository, opfs.isEnabled(), opfs.lastError());
+  },
+
+  async clearCvmfsCache(): Promise<BridgeStorageSummary> {
+    await clearCvmfsDiskCache(repository);
+    return getStorageSummary(repository, opfs.isEnabled(), opfs.lastError());
+  },
+
+  convertDicomInWorkspace(path: string, outputDir?: string): Promise<BridgeDicomResult> {
+    return convertDicomInWorkspace(workspace, path, outputDir);
+  },
+
+  pickAndConvertDicoms(folderMode = true): Promise<BridgeDicomResult | undefined> {
+    return pickAndConvertLocalDicoms(workspace, folderMode);
+  },
+
+  async listeningPorts(): Promise<number[]> {
+    if (!runningRuntime) return [];
+    try {
+      return await runningRuntime.listeningPorts();
+    } catch {
+      return [];
+    }
+  },
+
+  async guestPortUrl(port: number, path = "/"): Promise<string> {
+    if (!Number.isInteger(port) || port < 1 || port > 65535) {
+      throw new Error(`Invalid port number: ${port}`);
+    }
+    const ok = await guestProxyReady;
+    if (!ok) {
+      throw new Error("Guest port proxy requires a Service Worker (serve over HTTPS or localhost).");
+    }
+    return guestUrl(port, path);
+  },
+
+  searchOpenNeuro(query: string): Promise<BridgeOpenNeuroDataset[]> {
+    return searchOpenNeuro(query);
+  },
+
+  listOpenNeuroDataset(id: string): Promise<BridgeOpenNeuroListing> {
+    return listOpenNeuroDataset(id);
+  },
+
+  downloadOpenNeuroFile(id: string, relPath: string, s3Key?: string): Promise<string> {
+    return downloadOpenNeuroFile(workspace, id, relPath, s3Key);
+  },
+
+  toolDescriptors(): BridgeToolDescriptor[] {
+    return TOOL_DESCRIPTORS.map((d) => structuredClone(d) as BridgeToolDescriptor);
+  },
+
+  buildToolArgv(name: string, values: Values): string[] {
+    const descriptor = TOOL_DESCRIPTORS.find((d) => d.name === name);
+    if (!descriptor) throw new Error(`Unknown tool descriptor "${name}".`);
+    return buildArgv(descriptor, values);
+  },
+
+  async runToolDescriptor(
+    name: string,
+    values: Values,
+    onOutput?: (text: string) => void,
+  ): Promise<BridgeToolRunResult> {
+    const descriptor = TOOL_DESCRIPTORS.find((d) => d.name === name);
+    if (!descriptor) throw new Error(`Unknown tool descriptor "${name}".`);
+    const argv = buildArgv(descriptor, values);
+    const emit = (text: string) => {
+      try { onOutput?.(text); } catch {}
+    };
+
+    // Ensure validated workspace output directory exists for dcm2niix BEFORE choosing backend.
+    if (argv[0] === "dcm2niix") {
+      const oIdx = argv.indexOf("-o");
+      const outDir = oIdx >= 0 ? argv[oIdx + 1] : undefined;
+      if (outDir) {
+        const clean = normalizePath(outDir);
+        if (!clean || outDir.startsWith("/") || clean.split("/").some((p) => p === "." || p === "..")) {
+          throw new Error("dcm2niix output directory must be a relative path inside /data.");
+        }
+        if (!(await workspace.exists(clean))) {
+          await ensureParentDirs(`${clean}/_`);
+          await workspace.mkdir(clean);
+          stableDirMtime(clean, Date.now());
+        }
+      }
+    }
+
+    // Prefer in-browser WebAssembly fast path (niimath, dcm2niix) with zero Linux VM boot.
+    const wasmTool = wasmTools.find((t) => t.commands.includes(argv[0]));
+    if (wasmTool) {
+      const controller = new AbortController();
+      const wasmResult = await wasmTool.run({
+        args: argv.slice(1),
+        cwd: "/data",
+        files: workspace,
+        stdout: async (text) => emit(text),
+        stderr: async (text) => emit(text),
+        signal: controller.signal,
+      });
+      if (wasmResult) {
+        const outputs: string[] = [];
+        for (const [outPath, bytes] of wasmResult.outputs) {
+          const clean = normalizePath(outPath);
+          await ensureParentDirs(clean);
+          await workspace.write(clean, bytes);
+          outputs.push(clean);
+        }
+        return { exitCode: wasmResult.exitCode, argv, outputs, viaWasm: true };
+      }
+    }
+
+    const build = await resolveBuild(descriptor["container-image"].image);
+    const run = await ensureRuntime();
+    emit(`Running in container ${build}: ${argv.join(" ")}\n`);
+    const result = await run.run(build, argv);
+    if (result.stdout) emit(result.stdout);
+    if (result.stderr) emit(result.stderr);
+    const outputs = result.changed
+      .map((p) => normalizePath(p))
+      .filter(Boolean);
+    return { exitCode: result.exitCode ?? 1, argv, outputs, viaWasm: false };
+  },
+
+  tutorials(): BridgeTutorial[] {
+    return TUTORIALS.map((t) => ({ ...t }));
+  },
+
+  installTutorial(id: string): Promise<string> {
+    return installTutorialNotebook(workspace, id);
+  },
+
+  shareUrl(params: { container?: string; notebook?: string; data?: string; repo?: string }): string {
+    const url = new URL("./jupyter.html", location.href);
+    url.search = "";
+    url.hash = "";
+    if (params.container?.trim()) url.searchParams.set("container", params.container.trim());
+    if (params.notebook?.trim()) url.searchParams.set("notebook", params.notebook.trim());
+    if (params.data?.trim()) url.searchParams.set("data", params.data.trim());
+    if (params.repo?.trim()) url.searchParams.set("repo", params.repo.trim());
+    return url.href;
   },
 
   async startKernel(build: string, cwd: string): Promise<BridgeKernelHandle> {
@@ -547,6 +785,17 @@ const bridge: NeurodeskBridge = {
           if (msg.type === "done") return;
           onMessage(msg);
         });
+      },
+      async complete(code, cursorPos) {
+        const reply = await kernel.complete(code, cursorPos);
+        return {
+          matches: reply.matches,
+          cursorStart: reply.cursor_start,
+          cursorEnd: reply.cursor_end,
+        };
+      },
+      inspect(code, cursorPos, detailLevel = 0) {
+        return kernel.inspect(code, cursorPos, detailLevel);
       },
       interrupt() {
         kernel.interrupt();
@@ -663,8 +912,10 @@ mountButton.addEventListener("click", async () => {
     let name = handle.name.replace(/[^\w.+-]/g, "_") || "folder";
     while (workspace.folders.has(name) || workspace.memory.exists(`/${name}`)) name += "_";
     const fs = new FolderFs(handle);
-    workspace.memory.mkdirp(`/${name}`);
+    // Register in workspace.folders BEFORE creating the mountpoint dir in memory
+    // so OPFS persistence immediately recognizes it as a mounted local folder.
     workspace.folders.set(name, fs);
+    workspace.memory.mkdirp(`/${name}`);
     stableDirMtime(name, Date.now());
     if (runningRuntime) {
       await runningRuntime.mountFolder(name, fs);
@@ -691,6 +942,35 @@ exportButton.addEventListener("click", () => {
     });
 });
 
+if (!isOpfsSupported()) {
+  persistCheckbox.disabled = true;
+  persistCheckbox.title = "Origin Private File System (OPFS) is unavailable in this browser";
+} else {
+  persistCheckbox.addEventListener("change", () => {
+    const want = persistCheckbox.checked;
+    persistCheckbox.disabled = true;
+    void bridge.setPersistData(want)
+      .catch((error) => {
+        setRuntimeStatus(`Persistence toggle failed: ${errorText(error)}`, "failed");
+        syncPersistUi();
+      })
+      .finally(() => {
+        persistCheckbox.disabled = false;
+        focusFrame();
+      });
+  });
+}
+
+window.addEventListener("pagehide", () => {
+  if (opfs.isEnabled()) void opfs.flushNow();
+});
+
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "hidden" && opfs.isEnabled()) {
+    void opfs.flushNow();
+  }
+});
+
 stopVmButton.addEventListener("click", () => {
   void stopRuntime().finally(focusFrame);
 });
@@ -710,6 +990,17 @@ async function start(): Promise<void> {
     loadingEl.textContent = `Cross-origin isolation could not be enabled${detail}. Serve over HTTPS or localhost with isolation.js.`;
     return;
   }
+
+  if (isPersistEnabled()) {
+    loadingEl.textContent = "Restoring persisted /data files from OPFS…";
+    try {
+      await restoreFromOpfs(workspace);
+    } catch (error) {
+      console.warn("[neurodesk opfs] restore failed:", error);
+    }
+    await opfs.startWatching();
+  }
+  syncPersistUi();
 
   let openPath: string | undefined;
   if (location.search) {

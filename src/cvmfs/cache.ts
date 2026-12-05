@@ -48,6 +48,27 @@ export class DiskCache {
       tx.objectStore("entries").put({ key, path, bytes: body.byteLength }), tx.done]);
     this.writeError = "";
   }
+
+  async stats(): Promise<{ count: number; bytes: number }> {
+    const tx = this.db.transaction("entries");
+    let count = 0;
+    let bytes = 0;
+    for (let cursor = await tx.store.openCursor(); cursor; cursor = await cursor.continue()) {
+      count++;
+      bytes += cursor.value.bytes ?? 0;
+    }
+    return { count, bytes };
+  }
+
+  async clear(): Promise<void> {
+    const tx = this.db.transaction(["entries", "bodies"], "readwrite");
+    await Promise.all([tx.objectStore("entries").clear(), tx.objectStore("bodies").clear(), tx.done]);
+    this.writeError = "";
+  }
+
+  close(): void {
+    this.db.close();
+  }
 }
 
 export const PARALLEL_READS = 6;

@@ -271,17 +271,52 @@ class NeurodeskKernel extends BaseKernel {
   async completeRequest(
     content: KernelMessage.ICompleteRequestMsg["content"],
   ): Promise<KernelMessage.ICompleteReplyMsg["content"]> {
-    return {
-      status: "ok",
-      matches: [],
-      cursor_start: content.cursor_pos,
-      cursor_end: content.cursor_pos,
-      metadata: {},
-    };
+    if (!this._handle || this._handle.isDead()) {
+      return {
+        status: "ok",
+        matches: [],
+        cursor_start: content.cursor_pos,
+        cursor_end: content.cursor_pos,
+        metadata: {},
+      };
+    }
+    try {
+      const reply = await this._handle.complete(content.code, content.cursor_pos);
+      return {
+        status: "ok",
+        matches: [...reply.matches],
+        cursor_start: reply.cursorStart,
+        cursor_end: reply.cursorEnd,
+        metadata: {},
+      };
+    } catch {
+      return {
+        status: "ok",
+        matches: [],
+        cursor_start: content.cursor_pos,
+        cursor_end: content.cursor_pos,
+        metadata: {},
+      };
+    }
   }
 
-  async inspectRequest(): Promise<KernelMessage.IInspectReplyMsg["content"]> {
-    return { status: "ok", found: false, data: {}, metadata: {} };
+  async inspectRequest(
+    content: KernelMessage.IInspectRequestMsg["content"],
+  ): Promise<KernelMessage.IInspectReplyMsg["content"]> {
+    if (!this._handle || this._handle.isDead()) {
+      return { status: "ok", found: false, data: {}, metadata: {} };
+    }
+    try {
+      const reply = await this._handle.inspect(content.code, content.cursor_pos, content.detail_level ?? 0);
+      return {
+        status: "ok",
+        found: Boolean(reply.found),
+        data: { ...reply.data },
+        metadata: {},
+      };
+    } catch {
+      return { status: "ok", found: false, data: {}, metadata: {} };
+    }
   }
 
   async isCompleteRequest(): Promise<KernelMessage.IIsCompleteReplyMsg["content"]> {
