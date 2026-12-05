@@ -15,6 +15,8 @@
 
 import ast
 import base64
+import builtins
+import getpass
 import io
 import json
 import os
@@ -36,7 +38,13 @@ replies = os.fdopen(os.dup(1), "w", encoding="utf-8")
 devnull = os.open(os.devnull, os.O_RDONLY)
 os.dup2(devnull, 0)
 lock = threading.Lock()
-current = {"id": None, "quiet": False}
+input_lock = threading.Lock()
+input_seq = 0
+current = {"id": None, "quiet": False, "allow_stdin": False}
+
+
+class StdinNotImplementedError(NotImplementedError):
+    """Raised when input()/getpass() is called while allow_stdin is False."""
 
 
 def plain(data):
@@ -104,6 +112,63 @@ def drain():
         os.write(fd, SYNC.encode())
     for name in ("stdout", "stderr"):
         synced[name].wait(5)
+
+
+def _request_input(prompt="", password=False):
+    """Requests interactive stdin from the Jupyter frontend over the JSON-lines protocol."""
+    global input_seq
+    if not current.get("allow_stdin") or current.get("id") is None:
+        raise StdinNotImplementedError(
+            "input() was called, but this frontend does not support input requests."
+        )
+    with input_lock:
+        sys.stdout.flush()
+        sys.stderr.flush()
+        drain()
+        input_seq += 1
+        req_id = "%s:%s" % (current["id"], input_seq)
+        send({
+            "type": "input_request",
+            "request_id": req_id,
+            "prompt": "" if prompt is None else str(prompt),
+            "password": bool(password),
+        })
+        while True:
+            line = requests.readline()
+            if not line:
+                raise EOFError("EOF when reading a line")
+            try:
+                msg = json.loads(line)
+            except Exception:
+                continue
+            if not isinstance(msg, dict) or msg.get("type") != "input_reply":
+                continue
+            if msg.get("request_id") != req_id:
+                continue
+            if msg.get("cancelled"):
+                raise KeyboardInterrupt()
+            if msg.get("eof"):
+                raise EOFError("EOF when reading a line")
+            value = msg.get("value", "")
+            if not isinstance(value, str):
+                value = str(value)
+            if value.endswith("\r\n"):
+                value = value[:-2]
+            elif value.endswith("\n"):
+                value = value[:-1]
+            return value
+
+
+def _kernel_input(prompt=None):
+    return _request_input("" if prompt is None else str(prompt), password=False)
+
+
+def _kernel_getpass(prompt="Password: ", stream=None):
+    return _request_input("" if prompt is None else str(prompt), password=True)
+
+
+builtins.input = _kernel_input
+getpass.getpass = _kernel_getpass
 
 
 def mime_bundle(value):
@@ -697,12 +762,23 @@ send({"type": "ready", "python": sys.version.split()[0], "executable": sys.execu
 while True:
     try:
         current["id"] = None
+        current["allow_stdin"] = False
         line = requests.readline()
         if not line:
             break
-        request = json.loads(line)
-        current["id"] = request["id"]
+        try:
+            request = json.loads(line)
+        except Exception:
+            continue
+        if not isinstance(request, dict):
+            continue
         req_type = request.get("type", "execute")
+        if req_type == "input_reply":
+            # Drop any late or stray input_reply arriving after a cell finished or interrupted.
+            continue
+        if "id" not in request:
+            continue
+        current["id"] = request["id"]
         if req_type == "complete":
             cursor_pos = request.get("cursor_pos", 0)
             try:
@@ -722,6 +798,7 @@ while True:
             current["id"] = None
             continue
         status = "ok"
+        current["allow_stdin"] = bool(request.get("allow_stdin", False))
         try:
             execute(request["code"])
         except KeyboardInterrupt:
@@ -735,6 +812,8 @@ while True:
                 send({"type": "error", "ename": "SystemExit", "evalue": str(error.code), "traceback": []})
             else:
                 report(error)
+        finally:
+            current["allow_stdin"] = False
         try:
             flush_figures()
         except Exception:
@@ -746,6 +825,7 @@ while True:
         current["id"] = None
     except KeyboardInterrupt:
         # An interrupt between cells or before a request finished.
+        current["allow_stdin"] = False
         if current["id"] is not None:
             send({"type": "done", "status": "error"})
             current["id"] = None

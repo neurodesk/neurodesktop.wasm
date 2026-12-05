@@ -4,6 +4,7 @@ import { LabIcon } from "@jupyterlab/ui-components";
 import { Widget } from "@lumino/widgets";
 import { errorMessage, getBridge, type BridgeStorageSummary, type CatalogTool } from "./bridge";
 import { CMD_OPEN_TOOL_FORMS } from "./forms";
+import { CMD_PIN_NOTEBOOK_CONTAINER } from "./pinning";
 import { CMD_OPEN_GUEST_PORT } from "./ports";
 
 const NEURODESK_ICON = new LabIcon({
@@ -80,7 +81,8 @@ class NeurodeskToolsPanel extends Widget {
       actions.append(btn);
     };
 
-    addAction("Tool Forms", "Run niimath, FSL BET, or dcm2niix via interactive forms", CMD_OPEN_TOOL_FORMS);
+    addAction("Tool Forms", "Run niimath, FSL BET/FLIRT/FAST, or dcm2niix via interactive forms", CMD_OPEN_TOOL_FORMS);
+    addAction("Pin Container", "Pin a Neurodesk container in the active notebook's metadata.neurodesk", CMD_PIN_NOTEBOOK_CONTAINER);
     addAction("Sample MNI152", "Download MNI152 sample brain volume and open in NiiVue", "neurodesk:load-sample-mni152");
     addAction("DICOM → NIfTI", "Convert local DICOM folder to NIfTI via WebAssembly", "neurodesk:convert-dicom-local");
     addAction("Tutorials", "Open built-in interactive Neurodesk tutorial notebooks", "neurodesk:open-tutorial");

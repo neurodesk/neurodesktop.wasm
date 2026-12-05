@@ -188,3 +188,59 @@ html, body, #app {
   text-overflow: ellipsis;
   flex-shrink: 0;
 }
+
+.nv-btn-active {
+  background: #233a59;
+  border-color: #5aa9ff;
+  color: #e6f0ff;
+}
+
+.nv-analysis-panel[hidden],
+.nv-roi-stats[hidden],
+.nv-ts-wrap[hidden] {
+  display: none;
+}
+
+.nv-analysis-panel {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 14px;
+  padding: 6px 10px;
+  background: #171a21;
+  border-top: 1px solid #2b2f3a;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 11px;
+  color: #e4e7ec;
+  flex-shrink: 0;
+}
+
+.nv-roi-stats {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 10px;
+}
+
+.nv-ts-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 260px;
+  flex: 1 1 320px;
+  max-width: 520px;
+}
+
+.nv-ts-header {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  color: #9aa3b2;
+  font-size: 10px;
+}
+
+.nv-ts-svg {
+  width: 100%;
+  height: 96px;
+  display: block;
+}

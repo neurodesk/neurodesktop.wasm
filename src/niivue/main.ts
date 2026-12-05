@@ -1,7 +1,9 @@
-import { createNiivueViewer, type NiivueController, type NiivueOpenSpec, type NiivueState } from "./view.ts";
+import type { RoiStats, VoxelTimeSeries } from "./analysis.ts";
+import type { CrosshairSyncBus } from "./sync.ts";
+import { createNiivueViewer, type NiivueController, type NiivueLayerSpec, type NiivueOpenSpec, type NiivueState } from "./view.ts";
 import "./style.css";
 
-interface BridgeLike {
+interface BridgeLike extends Partial<CrosshairSyncBus> {
   read(path: string): Promise<Uint8Array>;
   write?(path: string, bytes: Uint8Array): Promise<void>;
   unique?(dir: string, name: string): Promise<string>;
@@ -44,6 +46,13 @@ function open(spec: NiivueOpenSpec): void {
       ? (dir: string, name: string) => bridge.unique!(dir, name)
       : undefined,
     listFiles: bridge ? (dir: string) => bridge.list(dir) : undefined,
+    syncBus:
+      bridge?.subscribeCrosshair && bridge?.broadcastCrosshair
+        ? {
+            subscribeCrosshair: (l) => bridge.subscribeCrosshair!(l),
+            broadcastCrosshair: (m) => bridge.broadcastCrosshair!(m),
+          }
+        : undefined,
   });
 }
 
@@ -61,6 +70,7 @@ function state(): NiivueState {
     colormap: "gray",
     sliceType: 3,
     crosshair: "",
+    crosshairSynced: false,
     drawingEnabled: false,
     penValue: 1,
     frame4D: 0,
@@ -83,6 +93,13 @@ declare global {
       setFrame4D: (frame: number) => void;
       setDrawing: (enabled: boolean, penValue?: number) => void;
       undoDrawing: () => void;
+      drawRoiVoxel: (rx: number, ry: number, rz: number, penValue?: number) => void;
+      getRoiStats: (label?: number) => RoiStats | undefined;
+      getTimeSeries: (voxRAS?: [number, number, number]) => VoxelTimeSeries | undefined;
+      setCrosshairSync: (enabled: boolean) => void;
+      setCrosshairMM: (mm: [number, number, number]) => void;
+      setVoxel: (voxRAS: [number, number, number]) => void;
+      addOverlay: (layer: NiivueLayerSpec) => Promise<void>;
       saveDrawingToWorkspace: (targetPath?: string) => Promise<string>;
       saveScreenshot: (filename?: string) => void;
     };
@@ -102,6 +119,16 @@ window.ndViewer = {
   setFrame4D: (frame) => controller?.setFrame4D(frame),
   setDrawing: (enabled, pen) => controller?.setDrawing(enabled, pen),
   undoDrawing: () => controller?.undoDrawing(),
+  drawRoiVoxel: (rx, ry, rz, pen) => controller?.drawRoiVoxel(rx, ry, rz, pen),
+  getRoiStats: (label) => controller?.getRoiStats(label),
+  getTimeSeries: (vox) => controller?.getTimeSeries(vox),
+  setCrosshairSync: (enabled) => controller?.setCrosshairSync(enabled),
+  setCrosshairMM: (mm) => controller?.setCrosshairMM(mm),
+  setVoxel: (vox) => controller?.setVoxel(vox),
+  addOverlay: (layer) => {
+    if (!controller) return Promise.reject(new Error("Viewer is not initialized."));
+    return controller.addOverlay(layer);
+  },
   saveDrawingToWorkspace: (path) => {
     if (!controller) return Promise.reject(new Error("Viewer is not initialized."));
     return controller.saveDrawingToWorkspace(path);

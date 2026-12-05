@@ -7,6 +7,7 @@ import { neurodeskCommandsPlugin } from "./frontend";
 import { neurodeskGitPlugin } from "./git-panel";
 import { kernelClientPlugin, kernelPlugin } from "./kernel";
 import { niivueMimePlugin, niivueViewerPlugin } from "./niivue";
+import { neurodeskPinningPlugin } from "./pinning";
 import { neurodeskPortsPlugin } from "./ports";
 import { terminalManagerPlugin, terminalRestoreGuardPlugin } from "./terminal";
 import { neurodeskToolsPlugin } from "./tools";
@@ -23,6 +24,7 @@ const plugins: (ServiceManagerPlugin<unknown> | JupyterFrontEndPlugin<unknown>)[
   neurodeskToolsPlugin,
   neurodeskGitPlugin,
   neurodeskBidsPlugin,
+  neurodeskPinningPlugin,
   neurodeskPortsPlugin,
   neurodeskFormsPlugin,
 ];

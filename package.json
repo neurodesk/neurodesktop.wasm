@@ -14,7 +14,8 @@
     "smoke:menu": "node scripts/smoke-menu.ts",
     "postinstall": "patch-package",
     "smoke:archive": "node scripts/smoke-archive.ts",
-    "smoke:cache": "node scripts/smoke-cache.ts"
+    "smoke:cache": "node scripts/smoke-cache.ts",
+    "smoke:jupyter": "uv run --with playwright python scripts/smoke-jupyter.py"
   },
   "type": "module",
   "dependencies": {

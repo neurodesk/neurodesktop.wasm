@@ -13,6 +13,17 @@ export interface InspectReply {
   data: Record<string, string>;
 }
 
+export interface KernelInputRequest {
+  requestId: string;
+  prompt: string;
+  password: boolean;
+}
+
+export interface ExecuteOptions {
+  allowStdin?: boolean;
+  onInputRequest?: (request: KernelInputRequest) => void;
+}
+
 export type KernelMessage =
   | { type: "stream"; name: "stdout" | "stderr"; text: string }
   | { type: "display" | "result"; data: Record<string, string> }
@@ -21,6 +32,7 @@ export type KernelMessage =
 
 type WireMessage =
   | KernelMessage
+  | { type: "input_request"; request_id: string; prompt: string; password: boolean }
   | { type: "complete_reply"; matches: string[]; cursor_start: number; cursor_end: number }
   | { type: "inspect_reply"; found: boolean; data: Record<string, string> };
 
@@ -45,6 +57,9 @@ type Pending =
       kind: "execute";
       id: number;
       code: string;
+      allowStdin: boolean;
+      onInputRequest?: (request: KernelInputRequest) => void;
+      pendingInputRequestId?: string;
       onMessage: (message: KernelMessage) => void;
       resolve: (status: "ok" | "error" | "aborted") => void;
     }
@@ -79,6 +94,8 @@ export class PythonKernel {
   private running: Pending | undefined;
   private auxTimer: ReturnType<typeof setTimeout> | undefined;
   private auxForceTimer: ReturnType<typeof setTimeout> | undefined;
+  private interruptFallbackTimer: ReturnType<typeof setTimeout> | undefined;
+  private writeChain: Promise<void> = Promise.resolve();
   private ids = 0;
   private readonly stateListeners = new Set<(state: KernelState) => void>();
 
@@ -131,18 +148,7 @@ export class PythonKernel {
         },
       })).catch(() => {});
       void process.ended.then(() => {
-        kernel.clearAuxTimer();
-        kernel.setState("dead");
-        reject(new Error(stderr.trim() || "The kernel stopped before it started."));
-        const abortPending = (p: Pending) => {
-          if (p.kind === "execute") p.resolve("aborted");
-          else if (p.kind === "complete") p.resolve({ matches: [], cursor_start: p.cursor_pos, cursor_end: p.cursor_pos });
-          else p.resolve({ found: false, data: {} });
-        };
-        if (kernel.running) abortPending(kernel.running);
-        for (const pending of kernel.queue) abortPending(pending);
-        kernel.running = undefined;
-        kernel.queue = [];
+        kernel.terminateAll(new Error(stderr.trim() || "The kernel stopped before it started."), reject);
       });
     });
     await ready;
@@ -169,6 +175,55 @@ export class PythonKernel {
       clearTimeout(this.auxForceTimer);
       this.auxForceTimer = undefined;
     }
+    if (this.interruptFallbackTimer !== undefined) {
+      clearTimeout(this.interruptFallbackTimer);
+      this.interruptFallbackTimer = undefined;
+    }
+  }
+
+  private terminateAll(startupError?: Error, rejectStartup?: (err: Error) => void): void {
+    this.clearAuxTimer();
+    const wasDead = this.state === "dead";
+    this.setState("dead");
+    if (rejectStartup && startupError) rejectStartup(startupError);
+    const abortPending = (p: Pending) => {
+      if (p.kind === "execute") {
+        p.pendingInputRequestId = undefined;
+        p.resolve("aborted");
+      } else if (p.kind === "complete") {
+        p.resolve({ matches: [], cursor_start: p.cursor_pos, cursor_end: p.cursor_pos });
+      } else {
+        p.resolve({ found: false, data: {} });
+      }
+    };
+    if (this.running) abortPending(this.running);
+    for (const pending of this.queue) abortPending(pending);
+    this.running = undefined;
+    this.queue = [];
+    if (!wasDead) {
+      try { this.process?.kill("KILL"); } catch {}
+    }
+  }
+
+  private writeLine(payload: unknown): void {
+    const proc = this.process;
+    if (!proc || this.state === "dead") return;
+    const line = `${JSON.stringify(payload)}\n`;
+    this.writeChain = this.writeChain
+      .then(async () => {
+        if (this.process !== proc || this.state === "dead") return;
+        const writer = proc.stdin.getWriter();
+        try {
+          await writer.write(line);
+        } finally {
+          writer.releaseLock();
+        }
+      })
+      .catch(() => {
+        if (this.process === proc && this.state !== "dead") {
+          this.terminateAll();
+        }
+      });
   }
 
   private receive(message: WireMessage & { id: number | null }): void {
@@ -200,9 +255,35 @@ export class PythonKernel {
       }
     } else if (running.kind === "execute") {
       if (message.type === "done") {
+        this.clearAuxTimer();
+        running.pendingInputRequestId = undefined;
         this.running = undefined;
         running.resolve(message.status);
         this.next();
+      } else if (message.type === "input_request") {
+        // A new input_request proves the guest already processed any prior cancellation.
+        if (this.interruptFallbackTimer !== undefined) {
+          clearTimeout(this.interruptFallbackTimer);
+          this.interruptFallbackTimer = undefined;
+        }
+        const requestId = String(message.request_id ?? "");
+        if (!requestId || !running.allowStdin || !running.onInputRequest) {
+          if (requestId) {
+            this.writeLine({ type: "input_reply", request_id: requestId, cancelled: true });
+          }
+          return;
+        }
+        running.pendingInputRequestId = requestId;
+        try {
+          running.onInputRequest({
+            requestId,
+            prompt: String(message.prompt ?? ""),
+            password: Boolean(message.password),
+          });
+        } catch {
+          running.pendingInputRequestId = undefined;
+          this.writeLine({ type: "input_reply", request_id: requestId, cancelled: true });
+        }
       } else if (message.type !== "complete_reply" && message.type !== "inspect_reply") {
         running.onMessage(message);
       }
@@ -242,21 +323,48 @@ export class PythonKernel {
     }
     const payload =
       pending.kind === "execute"
-        ? { id: pending.id, type: "execute", code: pending.code }
+        ? { id: pending.id, type: "execute", code: pending.code, allow_stdin: pending.allowStdin }
         : pending.kind === "complete"
           ? { id: pending.id, type: "complete", code: pending.code, cursor_pos: pending.cursor_pos }
           : { id: pending.id, type: "inspect", code: pending.code, cursor_pos: pending.cursor_pos, detail_level: pending.detail_level };
-    const writer = this.process!.stdin.getWriter();
-    void writer.write(`${JSON.stringify(payload)}\n`).finally(() => writer.releaseLock());
+    this.writeLine(payload);
   }
 
   /** Queues a cell. Resolves when it has finished. */
-  execute(code: string, onMessage: (message: KernelMessage) => void): Promise<"ok" | "error" | "aborted"> {
+  execute(
+    code: string,
+    onMessage: (message: KernelMessage) => void,
+    options: ExecuteOptions = {},
+  ): Promise<"ok" | "error" | "aborted"> {
     if (this.state === "dead") return Promise.resolve("aborted");
     return new Promise((resolve) => {
-      this.queue.push({ kind: "execute", id: ++this.ids, code, onMessage, resolve });
+      this.queue.push({
+        kind: "execute",
+        id: ++this.ids,
+        code,
+        allowStdin: Boolean(options.allowStdin && options.onInputRequest),
+        onInputRequest: options.onInputRequest,
+        onMessage,
+        resolve,
+      });
       this.next();
     });
+  }
+
+  /** Delivers an input_reply directly to the running cell without queueing behind execution. */
+  sendInputReply(requestId: string, value: string, options: { cancelled?: boolean; eof?: boolean } = {}): boolean {
+    const running = this.running;
+    if (this.state === "dead" || !running || running.kind !== "execute") return false;
+    if (!running.pendingInputRequestId || running.pendingInputRequestId !== requestId) return false;
+    running.pendingInputRequestId = undefined;
+    if (options.cancelled) {
+      this.writeLine({ type: "input_reply", request_id: requestId, cancelled: true });
+    } else if (options.eof) {
+      this.writeLine({ type: "input_reply", request_id: requestId, eof: true });
+    } else {
+      this.writeLine({ type: "input_reply", request_id: requestId, value });
+    }
+    return true;
   }
 
   /** Requests Tab code completions without blocking on a busy cell. */
@@ -289,7 +397,21 @@ export class PythonKernel {
       else pending.resolve({ found: false, data: {} });
     }
     this.queue = [];
-    if (this.running) this.process?.kill("INT");
+    const running = this.running;
+    if (!running) return;
+    if (running.kind === "execute" && running.pendingInputRequestId) {
+      const reqId = running.pendingInputRequestId;
+      const targetId = running.id;
+      running.pendingInputRequestId = undefined;
+      this.writeLine({ type: "input_reply", request_id: reqId, cancelled: true });
+      if (this.interruptFallbackTimer !== undefined) clearTimeout(this.interruptFallbackTimer);
+      this.interruptFallbackTimer = setTimeout(() => {
+        this.interruptFallbackTimer = undefined;
+        if (this.running?.id === targetId) this.process?.kill("INT");
+      }, 5000);
+      return;
+    }
+    this.process?.kill("INT");
   }
 
   shutdown(): void {

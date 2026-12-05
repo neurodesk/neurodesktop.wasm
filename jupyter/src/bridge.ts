@@ -126,6 +126,46 @@ export interface BridgeInspectReply {
   data: Record<string, string>;
 }
 
+export interface BridgeInputRequest {
+  requestId: string;
+  prompt: string;
+  password: boolean;
+}
+
+export interface BridgeExecuteOptions {
+  allowStdin?: boolean;
+  onInputRequest?: (request: BridgeInputRequest) => void;
+}
+
+export interface BridgeCrosshairSyncMessage {
+  sourceId: string;
+  seq: number;
+  mm: [number, number, number];
+}
+
+export type BidsIssueSeverity = "error" | "warning" | "info";
+
+export interface BridgeBidsFinding {
+  severity: BidsIssueSeverity;
+  code: string;
+  path: string;
+  message: string;
+  inheritedFrom?: string;
+}
+
+export interface BridgeBidsInspection {
+  root: string;
+  datasetName?: string;
+  bidsVersion?: string;
+  fileCount: number;
+  imagingCount: number;
+  subjects: string[];
+  modalities: string[];
+  partialWorkspace: boolean;
+  absentNotes: string[];
+  findings: BridgeBidsFinding[];
+}
+
 export type BridgeKernelMessage =
   | { type: "stream"; name: "stdout" | "stderr"; text: string }
   | { type: "display" | "result"; data: Record<string, string> }
@@ -136,7 +176,12 @@ export interface BridgeKernelHandle {
   readonly python: string;
   readonly ipython: boolean;
   isDead(): boolean;
-  execute(code: string, onMessage: (msg: BridgeKernelMessage) => void): Promise<"ok" | "error" | "aborted">;
+  execute(
+    code: string,
+    onMessage: (msg: BridgeKernelMessage) => void,
+    options?: BridgeExecuteOptions,
+  ): Promise<"ok" | "error" | "aborted">;
+  sendInputReply(requestId: string, value: string, options?: { cancelled?: boolean; eof?: boolean }): boolean;
   complete(code: string, cursorPos: number): Promise<BridgeCompleteReply>;
   inspect(code: string, cursorPos: number, detailLevel?: number): Promise<BridgeInspectReply>;
   interrupt(): void;
@@ -178,6 +223,9 @@ export interface NeurodeskBridge {
   searchOpenNeuro(query: string): Promise<BridgeOpenNeuroDataset[]>;
   listOpenNeuroDataset(id: string): Promise<BridgeOpenNeuroListing>;
   downloadOpenNeuroFile(id: string, relPath: string, s3Key?: string): Promise<string>;
+  inspectLocalBids(dirPath: string): Promise<BridgeBidsInspection>;
+  subscribeCrosshair(listener: (msg: BridgeCrosshairSyncMessage) => void): () => void;
+  broadcastCrosshair(msg: BridgeCrosshairSyncMessage): void;
   toolDescriptors(): BridgeToolDescriptor[];
   buildToolArgv(
     name: string,

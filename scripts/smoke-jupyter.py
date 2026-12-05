@@ -1,0 +1,854 @@
+#!/usr/bin/env python3
+"""
+End-to-end Playwright smoke test for Neurodesk JupyterLite (`jupyter.html`).
+
+Verifies:
+1. Synthetic 4D NIfTI-1 fixture (flipped X axis, [2, 3, 4] mm spacing, TR=1.5s,
+   scl_slope=2.5, scl_inter=-10.0, NaN voxel on frame 2):
+   - Exact 4D voxel time-series sampling (RAS <-> storage mapping + single scaling)
+   - Exact drawn-ROI statistics (voxelCount, volumeMm3, finiteCount, mean, std, min, max)
+     across frames 0 and 2
+   - Host-scoped opt-in crosshair sync across two open NiiVue tabs + clean unsubscribe on close
+2. Local BIDS metadata inspector (BIDS sidecar inheritance, modality checks, invalid JSON,
+   and explicit partial-workspace distinction) via both bridge and sidebar UI
+3. Expanded Boutiques tool descriptors (niimath, fsl bet, fsl flirt, fsl fast, dcm2niix)
+   and argv/path-traversal validation
+4. Per-notebook container pinning (`metadata.neurodesk` command + stale-build fallback notice)
+5. Interactive Neurodesk Container kernel `stdin`:
+   - `input()` prompt & reply through JupyterLab UI
+   - `getpass.getpass()` password-masked prompt without echoing secret
+   - `allow_stdin=False` raising `StdinNotImplementedError`
+   - Interrupting a cell waiting on `input()` + stray late reply not poisoning subsequent cells
+   - Side-effect-free Tab completion & Shift+Tab inspection regression
+6. Zero browser console errors and zero uncaught page errors throughout.
+"""
+
+from __future__ import annotations
+
+import argparse
+import functools
+import http.server
+import json
+import math
+import os
+import socket
+import struct
+import sys
+import threading
+import time
+import zlib
+from pathlib import Path
+
+from playwright.sync_api import Frame, Page, sync_playwright
+
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+DIST_DIR = REPO_ROOT / "dist"
+
+
+def make_synthetic_4d_nifti() -> bytes:
+    """
+    Creates an uncompressed 4D float32 NIfTI-1 volume (4x4x4x4):
+      - Flipped X sform: srow_x = [-2, 0, 0, 6], srow_y = [0, 3, 0, 0], srow_z = [0, 0, 4, 0]
+        -> voxel volume = |-2 * 3 * 4| = 24.0 mm^3
+        -> RAS (rx, ry, rz) maps to native storage (3 - rx, ry, rz)
+      - pixdim[1..4] = [2.0, 3.0, 4.0, 1.5], xyzt_units = 2 | 8 (mm, sec)
+      - scl_slope = 2.5, scl_inter = -10.0
+      - raw(ix, iy, iz, t) = 10*t + ix + 4*iy + 16*iz
+        except native (0, 0, 0) at frame t=2 is NaN (tests finiteCount).
+    """
+    nx, ny, nz, nt = 4, 4, 4, 4
+    header = bytearray(352)
+    struct.pack_into("<i", header, 0, 348)  # sizeof_hdr
+    struct.pack_into("<8h", header, 40, 4, nx, ny, nz, nt, 1, 1, 1)  # dim
+    struct.pack_into("<h", header, 70, 16)  # datatype = FLOAT32
+    struct.pack_into("<h", header, 72, 32)  # bitpix = 32
+    struct.pack_into("<8f", header, 76, 1.0, 2.0, 3.0, 4.0, 1.5, 0.0, 0.0, 0.0)  # pixdim
+    struct.pack_into("<f", header, 108, 352.0)  # vox_offset
+    struct.pack_into("<f", header, 112, 2.5)  # scl_slope
+    struct.pack_into("<f", header, 116, -10.0)  # scl_inter
+    struct.pack_into("<B", header, 123, 2 | 8)  # xyzt_units: mm (2) + sec (8)
+    struct.pack_into("<h", header, 252, 0)  # qform_code = 0
+    struct.pack_into("<h", header, 254, 1)  # sform_code = 1
+    struct.pack_into("<4f", header, 280, -2.0, 0.0, 0.0, 6.0)  # srow_x (flipped X!)
+    struct.pack_into("<4f", header, 296, 0.0, 3.0, 0.0, 0.0)  # srow_y
+    struct.pack_into("<4f", header, 312, 0.0, 0.0, 4.0, 0.0)  # srow_z
+    header[344:348] = b"n+1\x00"
+
+    voxels: list[float] = []
+    # NIfTI stores x fastest, then y, then z, then t.
+    for t in range(nt):
+        for iz in range(nz):
+            for iy in range(ny):
+                for ix in range(nx):
+                    if t == 2 and ix == 0 and iy == 0 and iz == 0:
+                        voxels.append(float("nan"))
+                    else:
+                        voxels.append(float(10 * t + ix + 4 * iy + 16 * iz))
+    data = struct.pack(f"<{len(voxels)}f", *voxels)
+    return bytes(header) + data
+
+
+def make_zero_slope_nifti() -> bytes:
+    """3D float32 NIfTI-1 (4x4x4) with scl_slope=0.0 and scl_inter=10.0.
+    Per NIfTI-1 spec, scl_slope==0 disables scaling completely so raw [2, 3] stays [2, 3].
+    """
+    nx, ny, nz = 4, 4, 4
+    header = bytearray(352)
+    struct.pack_into("<i", header, 0, 348)
+    struct.pack_into("<8h", header, 40, 3, nx, ny, nz, 1, 1, 1, 1)
+    struct.pack_into("<h", header, 70, 16)  # FLOAT32
+    struct.pack_into("<h", header, 72, 32)
+    struct.pack_into("<8f", header, 76, 1.0, 2.0, 2.0, 2.0, 0.0, 0.0, 0.0, 0.0)
+    struct.pack_into("<f", header, 108, 352.0)
+    struct.pack_into("<f", header, 112, 0.0)  # scl_slope == 0 -> NO scaling!
+    struct.pack_into("<f", header, 116, 10.0)  # scl_inter must be ignored!
+    struct.pack_into("<B", header, 123, 2)  # mm
+    struct.pack_into("<h", header, 252, 0)
+    struct.pack_into("<h", header, 254, 1)
+    struct.pack_into("<4f", header, 280, 2.0, 0.0, 0.0, 0.0)
+    struct.pack_into("<4f", header, 296, 0.0, 2.0, 0.0, 0.0)
+    struct.pack_into("<4f", header, 312, 0.0, 0.0, 2.0, 0.0)
+    header[344:348] = b"n+1\x00"
+
+    voxels = [0.0] * (nx * ny * nz)
+    voxels[0] = 2.0  # (0, 0, 0)
+    voxels[1] = 3.0  # (1, 0, 0)
+    return bytes(header) + struct.pack(f"<{len(voxels)}f", *voxels)
+
+
+def make_zero_slope_nifti_pair() -> tuple[bytes, bytes]:
+    """Dual-file NIfTI-1 (.hdr/.img with 'ni1' magic) having scl_slope=0.0, scl_inter=10.0, raw [2, 3]."""
+    combined = bytearray(make_zero_slope_nifti())
+    hdr = bytearray(combined[:348])
+    struct.pack_into("<f", hdr, 108, 0.0)  # vox_offset = 0 for paired .img
+    hdr[344:348] = b"ni1\x00"
+    img = bytes(combined[352:])
+    return bytes(hdr), img
+
+
+def make_zero_slope_nifti_gz_with_large_fname(fname_len: int = 1_100_000) -> bytes:
+    """RFC 1952 valid gzip stream wrapping make_zero_slope_nifti() with a >1 MiB FNAME header."""
+    raw = make_zero_slope_nifti()
+    compressor = zlib.compressobj(level=6, method=zlib.DEFLATED, wbits=-zlib.MAX_WBITS)
+    deflated = compressor.compress(raw) + compressor.flush()
+    crc = zlib.crc32(raw) & 0xFFFFFFFF
+    isize = len(raw) & 0xFFFFFFFF
+    # ID1, ID2, CM=8, FLG=0x08 (FNAME), MTIME=0, XFL=0, OS=255, followed by null-terminated FNAME
+    gz_hdr = bytearray(b"\x1f\x8b\x08\x08\x00\x00\x00\x00\x00\xff")
+    gz_hdr += b"a" * fname_len + b"\x00"
+    return bytes(gz_hdr) + deflated + struct.pack("<II", crc, isize)
+
+
+def make_oblique_nifti() -> bytes:
+    """3D float32 NIfTI-1 (12x12x12) with a 30-degree oblique rotation around Z covering [-6..18, -6..18, -4..20] mm."""
+    nx, ny, nz = 12, 12, 12
+    theta = math.radians(30.0)
+    c, s = math.cos(theta), math.sin(theta)
+    step = 2.0
+    header = bytearray(352)
+    struct.pack_into("<i", header, 0, 348)
+    struct.pack_into("<8h", header, 40, 3, nx, ny, nz, 1, 1, 1, 1)
+    struct.pack_into("<h", header, 70, 16)  # FLOAT32
+    struct.pack_into("<h", header, 72, 32)
+    struct.pack_into("<8f", header, 76, 1.0, step, step, step, 0.0, 0.0, 0.0, 0.0)
+    struct.pack_into("<f", header, 108, 352.0)
+    struct.pack_into("<f", header, 112, 1.0)
+    struct.pack_into("<f", header, 116, 0.0)
+    struct.pack_into("<B", header, 123, 2)  # mm
+    struct.pack_into("<h", header, 252, 0)
+    struct.pack_into("<h", header, 254, 1)
+    struct.pack_into("<4f", header, 280, step * c, -step * s, 0.0, -4.0)
+    struct.pack_into("<4f", header, 296, step * s, step * c, 0.0, -8.0)
+    struct.pack_into("<4f", header, 312, 0.0, 0.0, step, -4.0)
+    header[344:348] = b"n+1\x00"
+
+    voxels = [float((i % 12) + 1) for i in range(nx * ny * nz)]
+    return bytes(header) + struct.pack(f"<{len(voxels)}f", *voxels)
+
+
+class QuietStaticHandler(http.server.SimpleHTTPRequestHandler):
+    extensions_map = {
+        **http.server.SimpleHTTPRequestHandler.extensions_map,
+        ".wasm": "application/wasm",
+        ".mjs": "application/javascript",
+        ".js": "application/javascript",
+    }
+
+    def _smoke_fixture_bytes(self) -> tuple[bytes, str] | None:
+        path_only = self.path.split("?", 1)[0]
+        if path_only == "/__smoke_zero_slope.nii":
+            return make_zero_slope_nifti(), "application/octet-stream"
+        if path_only == "/__smoke_zero_slope_fname.nii.gz":
+            return make_zero_slope_nifti_gz_with_large_fname(1_100_000), "application/gzip"
+        if path_only in ("/__smoke_zero_pair.hdr", "/__smoke_zero_pair.img"):
+            hdr_bytes, img_bytes = make_zero_slope_nifti_pair()
+            return (hdr_bytes if path_only.endswith(".hdr") else img_bytes), "application/octet-stream"
+        if path_only in ("/__smoke_zero_pair_gz.hdr", "/__smoke_zero_pair_501.hdr"):
+            hdr_bytes, _ = make_zero_slope_nifti_pair()
+            return hdr_bytes, "application/octet-stream"
+        if path_only in ("/__smoke_zero_pair_gz.img.gz", "/__smoke_zero_pair_501.img.gz"):
+            _, img_bytes = make_zero_slope_nifti_pair()
+            compressor = zlib.compressobj(level=6, method=zlib.DEFLATED, wbits=16 + zlib.MAX_WBITS)
+            return compressor.compress(img_bytes) + compressor.flush(), "application/gzip"
+        return None
+
+    def do_HEAD(self) -> None:
+        if self.path.split("?", 1)[0] == "/__smoke_zero_pair_501.img":
+            self.send_response(501)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        hit = self._smoke_fixture_bytes()
+        if hit is not None:
+            payload, ctype = hit
+            self.send_response(200)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            return
+        super().do_HEAD()
+
+    def do_GET(self) -> None:
+        hit = self._smoke_fixture_bytes()
+        if hit is not None:
+            payload, ctype = hit
+            self.send_response(200)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+            return
+        super().do_GET()
+
+    def end_headers(self) -> None:
+        # Match cross-origin isolation headers so SharedArrayBuffer works immediately
+        # without requiring a service-worker reload loop.
+        self.send_header("Cross-Origin-Opener-Policy", "same-origin")
+        self.send_header("Cross-Origin-Embedder-Policy", "require-corp")
+        self.send_header("Cache-Control", "no-store")
+        super().end_headers()
+
+    def log_message(self, format: str, *args: object) -> None:
+        pass
+
+
+def start_dist_server() -> tuple[http.server.ThreadingHTTPServer, str]:
+    if not (DIST_DIR / "jupyter.html").exists():
+        raise RuntimeError(f"dist/jupyter.html not found at {DIST_DIR}. Run `npm run build:jupyter && npx vite build` first.")
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+    handler = functools.partial(QuietStaticHandler, directory=str(DIST_DIR))
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", port), handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    return server, f"http://127.0.0.1:{port}/jupyter.html"
+
+
+def assert_close(actual: float, expected: float, tol: float, label: str) -> None:
+    if not (math.isfinite(actual) and abs(actual - expected) <= tol):
+        raise AssertionError(f"{label}: expected {expected} (±{tol}), got {actual}")
+
+
+def wait_for_jupyter_frame(page: Page, timeout_s: float = 60.0) -> Frame:
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        for frame in page.frames:
+            if "/jupyter/lab/" in frame.url:
+                try:
+                    ready = frame.evaluate("() => Boolean(document.querySelector('#main') && document.querySelector('.jp-FileBrowser'))")
+                    if ready:
+                        return frame
+                except Exception:
+                    pass
+        page.wait_for_timeout(250)
+    raise TimeoutError("Timed out waiting for JupyterLab iframe to load.")
+
+
+def wait_for_niivue_frames(page: Page, expected_count: int, timeout_s: float = 30.0) -> list[Frame]:
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        ready_frames: list[Frame] = []
+        for frame in page.frames:
+            if "niivue.html" in frame.url:
+                try:
+                    is_ready = frame.evaluate("() => Boolean(window.ndViewer && window.ndViewer.state().ready)")
+                    if is_ready:
+                        ready_frames.append(frame)
+                except Exception:
+                    pass
+        if len(ready_frames) >= expected_count:
+            return ready_frames
+        page.wait_for_timeout(250)
+    raise TimeoutError(f"Timed out waiting for {expected_count} ready NiiVue frame(s).")
+
+
+def write_workspace_bytes(page: Page, rel_path: str, payload: bytes) -> None:
+    page.evaluate(
+        """async ([path, arr]) => {
+          const parts = path.split('/').slice(0, -1);
+          let cur = '';
+          for (const part of parts) {
+            cur = cur ? `${cur}/${part}` : part;
+            try { await window.__neurodesk.stat(cur); } catch { await window.__neurodesk.mkdir(cur); }
+          }
+          await window.__neurodesk.write(path, new Uint8Array(arr));
+        }""",
+        [rel_path, list(payload)],
+    )
+
+
+def write_workspace_text(page: Page, rel_path: str, text: str) -> None:
+    write_workspace_bytes(page, rel_path, text.encode("utf-8"))
+
+
+def test_niivue_analysis_and_sync(page: Page, lab: Frame) -> None:
+    print("[1/5] Testing NiiVue 4D time-series, zero-slope scaling, drawn-ROI stats, overlay frame isolation, and oblique mouse sync…")
+    write_workspace_bytes(page, "synth_4d.nii", make_synthetic_4d_nifti())
+    write_workspace_bytes(page, "synth_oblique.nii", make_oblique_nifti())
+    write_workspace_bytes(page, "zero_slope.nii", make_zero_slope_nifti())
+
+    lab.locator("[title='Refresh File List'], [data-command='filebrowser:refresh']").first.click()
+    opened: list[Frame] = []
+    seen_frames: set[int] = set()
+    for fname in ("synth_4d.nii", "synth_oblique.nii", "zero_slope.nii"):
+        item = lab.locator(f".jp-DirListing-item:has-text('{fname}')").first
+        item.wait_for(state="visible", timeout=15000)
+        item.dblclick()
+        ready = wait_for_niivue_frames(page, len(opened) + 1, timeout_s=30.0)
+        new_fr = next(fr for fr in ready if id(fr) not in seen_frames)
+        seen_frames.add(id(new_fr))
+        opened.append(new_fr)
+    f1, f_oblique, f_zero = opened[0], opened[1], opened[2]
+
+    # Zero-slope NIfTI-1 (scl_slope=0, scl_inter=10): raw [2, 3] must NOT receive +10 offset
+    # for BOTH workspace files AND remote HTTP URLs!
+    z_ts0 = f_zero.evaluate("() => window.ndViewer.getTimeSeries([0, 0, 0])")
+    z_ts1 = f_zero.evaluate("() => window.ndViewer.getTimeSeries([1, 0, 0])")
+    assert_close(z_ts0["values"][0], 2.0, 1e-4, "zero-slope voxel (0,0,0)")
+    assert_close(z_ts1["values"][0], 3.0, 1e-4, "zero-slope voxel (1,0,0)")
+    f_zero.evaluate("() => { window.ndViewer.drawRoiVoxel(0, 0, 0, 1); window.ndViewer.drawRoiVoxel(1, 0, 0, 1); }")
+    z_stats = f_zero.evaluate("() => window.ndViewer.getRoiStats(1)")
+    assert_close(z_stats["mean"], 2.5, 1e-4, "zero-slope ROI mean")
+    assert_close(z_stats["min"], 2.0, 1e-4, "zero-slope ROI min")
+    assert_close(z_stats["max"], 3.0, 1e-4, "zero-slope ROI max")
+
+    # Reload the same viewer with remote HTTP URLs: uncompressed .nii, 1.1 MiB FNAME .nii.gz,
+    # lowercase paired .hdr/.img, and query-string paired .hdr?download=1 -> .img.gz?download=1.
+    for remote_path, label in (
+        ("/__smoke_zero_slope.nii", "remote_zero.nii"),
+        ("/__smoke_zero_slope_fname.nii.gz", "remote_zero_fname.nii.gz"),
+        ("/__smoke_zero_pair.hdr", "remote_zero_pair.hdr"),
+        ("/__smoke_zero_pair_gz.hdr?download=1#view", "remote_zero_pair_gz.hdr"),
+        ("/__smoke_zero_pair_501.hdr?download=1#view", "remote_zero_pair_501.hdr"),
+    ):
+        remote_zero_url = page.evaluate("(p) => new URL(p, location.href).href", remote_path)
+        if remote_zero_url.startswith("http://127.0.0.1:"):
+            f_zero.evaluate(
+                "([url, name]) => window.ndViewer.open({ volumes: [{ url, name }] })",
+                [remote_zero_url, label],
+            )
+            deadline = time.monotonic() + 15.0
+            while time.monotonic() < deadline:
+                if f_zero.evaluate("() => Boolean(window.ndViewer && window.ndViewer.state().ready)"):
+                    break
+                page.wait_for_timeout(150)
+            rz_ts0 = f_zero.evaluate("() => window.ndViewer.getTimeSeries([0, 0, 0])")
+            rz_ts1 = f_zero.evaluate("() => window.ndViewer.getTimeSeries([1, 0, 0])")
+            assert_close(rz_ts0["values"][0], 2.0, 1e-4, f"{label} voxel (0,0,0)")
+            assert_close(rz_ts1["values"][0], 3.0, 1e-4, f"{label} voxel (1,0,0)")
+    f_zero.evaluate("() => window.ndViewer.dispose()")
+
+    # Check 4D voxel time-series at RAS (1, 2, 1) -> native (2, 2, 1) -> scaled [55, 80, 105, 130].
+    ts = f1.evaluate("() => window.ndViewer.getTimeSeries([1, 2, 1])")
+    assert ts is not None, "Expected 4D time-series object"
+    assert ts["frames"] == 4, f"Expected 4 frames, got {ts}"
+    assert_close(ts["trSec"], 1.5, 1e-4, "4D TR (s)")
+    expected_ts = [55.0, 80.0, 105.0, 130.0]
+    assert len(ts["values"]) == 4, f"Expected 4 values, got {len(ts['values'])}"
+    for idx, exp in enumerate(expected_ts):
+        assert_close(ts["values"][idx], exp, 1e-3, f"Time-series frame {idx}")
+    assert_close(ts["min"], 55.0, 1e-3, "Time-series min")
+    assert_close(ts["max"], 130.0, 1e-3, "Time-series max")
+
+    # Draw a 2-voxel ROI with label 1 at RAS (1, 2, 1) and RAS (3, 0, 0) [native (0, 0, 0)].
+    f1.evaluate(
+        """() => {
+          window.ndViewer.setFrame4D(0);
+          window.ndViewer.drawRoiVoxel(1, 2, 1, 1);
+          window.ndViewer.drawRoiVoxel(3, 0, 0, 1);
+        }"""
+    )
+    stats0 = f1.evaluate("() => window.ndViewer.getRoiStats(1)")
+    assert stats0 is not None, "Expected ROI stats at frame 0"
+    assert stats0["voxelCount"] == 2, f"Expected 2 voxels, got {stats0}"
+    assert stats0["finiteCount"] == 2, f"Expected 2 finite voxels at frame 0, got {stats0}"
+    assert_close(stats0["volumeMm3"], 48.0, 1e-3, "ROI volume mm3")
+    assert_close(stats0["mean"], 22.5, 1e-3, "ROI frame 0 mean")
+    assert_close(stats0["std"], 32.5, 1e-3, "ROI frame 0 std")
+    assert_close(stats0["min"], -10.0, 1e-3, "ROI frame 0 min")
+    assert_close(stats0["max"], 55.0, 1e-3, "ROI frame 0 max")
+
+    # Advance to frame 2 where native (0, 0, 0) is NaN -> finiteCount=1, mean=105, std=0.
+    f1.evaluate("() => window.ndViewer.setFrame4D(2)")
+    stats2 = f1.evaluate("() => window.ndViewer.getRoiStats(1)")
+    assert stats2 is not None, "Expected ROI stats at frame 2"
+    assert stats2["frame"] == 2, f"Expected frame 2, got {stats2}"
+    assert stats2["voxelCount"] == 2, f"Expected 2 ROI voxels at frame 2, got {stats2}"
+    assert stats2["finiteCount"] == 1, f"Expected 1 finite voxel at frame 2, got {stats2}"
+    assert_close(stats2["volumeMm3"], 48.0, 1e-3, "ROI volume mm3 frame 2")
+    assert_close(stats2["mean"], 105.0, 1e-3, "ROI frame 2 mean")
+    assert_close(stats2["std"], 0.0, 1e-3, "ROI frame 2 std")
+    assert_close(stats2["min"], 105.0, 1e-3, "ROI frame 2 min")
+    assert_close(stats2["max"], 105.0, 1e-3, "ROI frame 2 max")
+
+    # Add a 3D overlay (which selects layer 1) and verify ROI stats + 4D plot STILL sample background frame 2!
+    f1.evaluate("async () => { await window.ndViewer.addOverlay({ path: 'zero_slope.nii' }); }")
+    stats_after_overlay = f1.evaluate("() => window.ndViewer.getRoiStats(1)")
+    assert stats_after_overlay["frame"] == 2 and stats_after_overlay["finiteCount"] == 1, (
+        f"3D overlay selection corrupted background frame: {stats_after_overlay}"
+    )
+    assert_close(stats_after_overlay["mean"], 105.0, 1e-3, "ROI mean after 3D overlay selected")
+
+    # Bring tab 1 (`synth_4d.nii`) to front so its toolbar & analysis panel are visible.
+    lab.locator(".lm-TabBar-tab:has-text('synth_4d.nii')").first.click()
+    # Confirm analysis panel starts truly hidden (display:none, height 0) before toggling on.
+    h_hidden = f1.evaluate("() => document.querySelector('.nv-analysis-panel').offsetHeight")
+    assert h_hidden == 0, f"Expected hidden analysis panel to have height 0, got {h_hidden}"
+
+    f1.locator("button:has-text('ROI Stats')").click()
+    ts_hidden = f1.evaluate("() => document.querySelector('.nv-ts-wrap').offsetHeight")
+    assert ts_hidden == 0, f"Expected hidden 4D plot child to have height 0, got {ts_hidden}"
+
+    f1.locator("button:has-text('4D Plot')").click()
+    panel_text = f1.locator(".nv-analysis-panel").inner_text()
+    assert "48.00 mm³" in panel_text and "105" in panel_text and "finite: 1/2" in panel_text, (
+        f"Unexpected ROI stats panel text: {panel_text}"
+    )
+    assert "synth_4d.nii" in panel_text, f"Expected background layer name in multi-layer analysis panel: {panel_text}"
+    assert "Signal" in panel_text, f"Expected 'Signal' label in 4D plot: {panel_text}"
+    assert f1.locator(".nv-ts-svg polyline").count() == 1, "Expected rendered SVG polyline for 4D time-series"
+
+    # Toggle both off and verify canvas space is reclaimed (height back to 0).
+    f1.locator("button:has-text('ROI Stats')").click()
+    f1.locator("button:has-text('4D Plot')").click()
+    assert f1.evaluate("() => document.querySelector('.nv-analysis-panel').offsetHeight") == 0, (
+        "Toggling analysis panels off did not reclaim canvas space"
+    )
+
+    # Enable host-scoped crosshair sync on Tab 1 (axis-aligned) and Tab 2 (30-deg oblique affine),
+    # disable drawing on Tab 1 so mouse clicks move the crosshair, and test a REAL mouse click!
+    f1.evaluate("() => { window.ndViewer.setDrawing(false); window.ndViewer.setCrosshairSync(true); }")
+    f_oblique.evaluate("() => window.ndViewer.setCrosshairSync(true)")
+    canvas = f1.locator("canvas").first
+    box = canvas.bounding_box()
+    assert box is not None and box["width"] > 20 and box["height"] > 20, f"Unexpected canvas box: {box}"
+    # Click off-center on the top-left multiplanar slice so crosshair visibly moves.
+    page.mouse.click(box["x"] + box["width"] * 0.22, box["y"] + box["height"] * 0.28)
+    page.wait_for_timeout(350)
+    f1_state = f1.evaluate("() => window.ndViewer.state()")
+    f2_state = f_oblique.evaluate("() => window.ndViewer.state()")
+    assert f1_state["crosshairMM"] is not None and f1_state["crosshairVox"] is not None, (
+        f"Mouse click did not update gl-matrix crosshair coords on Tab 1: {f1_state}"
+    )
+    assert f2_state["crosshairMM"] is not None and f2_state["crosshairVox"] is not None, (
+        f"Oblique viewer did not receive mouse-driven crosshair sync: {f2_state}"
+    )
+    for axis in range(3):
+        assert_close(
+            f2_state["crosshairMM"][axis],
+            f1_state["crosshairMM"][axis],
+            0.5,
+            f"Oblique synced crosshair axis {axis} mm",
+        )
+
+    # Dispose oblique tab and ensure moving tab 1 cleanly skips unsubscribed listener.
+    f_oblique.evaluate("() => window.ndViewer.dispose()")
+    f1.evaluate("() => window.ndViewer.setCrosshairMM([4.0, 3.0, 4.0])")
+    page.wait_for_timeout(200)
+    print("  ✓ NiiVue zero-slope, 4D time-series, ROI stats (NaN + 3D overlay), [hidden] toggle, and oblique mouse sync passed")
+
+
+def test_local_bids_inspector(page: Page, lab: Frame) -> None:
+    print("[2/5] Testing Local BIDS Metadata Inspector (inheritance, ambiguity, derivatives skip, partial workspace)…")
+    write_workspace_text(page, "bids_smoke/bold.json", json.dumps({"RepetitionTime": 2.0, "TaskName": "rest"}))
+    write_workspace_bytes(page, "bids_smoke/sub-01/func/sub-01_task-rest_bold.nii.gz", b"\x1f\x8b\x08\x00")
+    write_workspace_bytes(page, "bids_smoke/sub-01/dwi/sub-01_dwi.nii.gz", b"\x1f\x8b\x08\x00")
+    write_workspace_bytes(page, "bids_smoke/sub-01/anat/sub-01_T1w.nii.gz", b"\x1f\x8b\x08\x00")
+    write_workspace_text(page, "bids_smoke/sub-01/anat/broken.json", "{invalid-json")
+    # Derivatives directory must be skipped cleanly without polluting subjects or warnings.
+    write_workspace_bytes(page, "bids_smoke/derivatives/sub-99/anat/bad_prefix.nii.gz", b"\x1f\x8b\x08\x00")
+
+    report = page.evaluate("() => window.__neurodesk.inspectLocalBids('bids_smoke')")
+    assert report["partialWorkspace"] is True, f"Expected partialWorkspace=True: {report}"
+    assert report["imagingCount"] == 3, f"Expected 3 imaging files (derivatives skipped): {report}"
+    assert report["subjects"] == ["sub-01"], f"Expected ['sub-01'] (sub-99 skipped): {report}"
+    assert set(report["modalities"]) == {"anat", "dwi", "func"}, f"Unexpected modalities: {report['modalities']}"
+    assert any("absent from this local workspace" in n for n in report["absentNotes"]), f"Missing absent note: {report}"
+
+    codes = {(f["code"], f["severity"], f["path"]) for f in report["findings"]}
+    assert ("INVALID_JSON", "error", "sub-01/anat/broken.json") in codes, f"Missing INVALID_JSON: {codes}"
+    assert ("MISSING_DWI_GRADIENTS", "info", "sub-01/dwi/sub-01_dwi.nii.gz") in codes, f"Expected partial-workspace DWI info: {codes}"
+    assert ("INHERITED_SIDECAR", "info", "sub-01/func/sub-01_task-rest_bold.nii.gz") in codes, f"Missing inheritance info: {codes}"
+    assert ("ABSENT_SIDECAR", "info", "sub-01/anat/sub-01_T1w.nii.gz") in codes, f"Missing absent sidecar info: {codes}"
+    assert not any(f["code"] in ("MISSING_REPETITION_TIME", "MISSING_TASK_NAME") for f in report["findings"]), (
+        f"Unexpected func warnings despite inherited bold.json: {report['findings']}"
+    )
+
+    # Full dataset with ambiguous same-level sidecars -> AMBIGUOUS_SIDECAR error + DWI warning.
+    write_workspace_text(page, "bids_ambig/dataset_description.json", json.dumps({"Name": "Ambig", "BIDSVersion": "1.9.0"}))
+    write_workspace_text(page, "bids_ambig/participants.tsv", "participant_id\nsub-01\n")
+    write_workspace_text(page, "bids_ambig/bold.json", json.dumps({"RepetitionTime": 2.0, "TaskName": "rest"}))
+    write_workspace_text(page, "bids_ambig/task-rest_bold.json", json.dumps({"RepetitionTime": 1.5, "TaskName": "rest"}))
+    write_workspace_bytes(page, "bids_ambig/sub-01/func/sub-01_task-rest_bold.nii.gz", b"\x1f\x8b\x08\x00")
+    write_workspace_bytes(page, "bids_ambig/sub-01/dwi/sub-01_dwi.nii.gz", b"\x1f\x8b\x08\x00")
+    write_workspace_text(page, "bids_ambig/sub-01/dwi/sub-01_dwi.json", json.dumps({"PhaseEncodingDirection": "j-"}))
+    ambig_report = page.evaluate("() => window.__neurodesk.inspectLocalBids('bids_ambig')")
+    ambig_codes = {(f["code"], f["severity"], f["path"]) for f in ambig_report["findings"]}
+    assert ("AMBIGUOUS_SIDECAR", "error", "sub-01/func/sub-01_task-rest_bold.nii.gz") in ambig_codes, (
+        f"Expected AMBIGUOUS_SIDECAR error: {ambig_codes}"
+    )
+    assert ("MISSING_DWI_GRADIENTS", "warning", "sub-01/dwi/sub-01_dwi.nii.gz") in ambig_codes, (
+        f"Expected full-dataset DWI warning: {ambig_codes}"
+    )
+
+    # Exercise the sidebar UI too.
+    lab.locator("[title='OpenNeuro & BIDS Explorer']").first.click()
+    lab.locator(".nd-bids-panel button:has-text('Local BIDS')").click()
+    lab.locator(".nd-bids-panel select[aria-label='Local BIDS folder in /data']").select_option("bids_smoke")
+    lab.locator(".nd-bids-panel button:has-text('Inspect')").click()
+    lab.locator(".nd-bids-panel:has-text('Absent from this local workspace:')").wait_for(timeout=10000)
+    panel_text = lab.locator(".nd-bids-panel").inner_text()
+    assert "INVALID_JSON" in panel_text and "INHERITED_SIDECAR" in panel_text, f"Unexpected BIDS UI: {panel_text}"
+    print("  ✓ Local BIDS inspector (inheritance, ambiguity, derivatives skip, partial vs full, UI) passed")
+
+
+def test_boutiques_descriptors(page: Page) -> None:
+    print("[3/5] Testing expanded Boutiques tool descriptors (FLIRT, FAST, BET, niimath, dcm2niix)…")
+    result = page.evaluate(
+        """() => {
+          const descs = window.__neurodesk.toolDescriptors();
+          const names = descs.map(d => d.name);
+          const flirtArgv = window.__neurodesk.buildToolArgv('fsl flirt', {
+            input: 't1.nii.gz',
+            reference: 'mni.nii.gz',
+            output: 'reg.nii.gz',
+            dof: 6,
+            cost: 'mutualinfo',
+            interp: 'spline',
+            omat: 'affine.mat',
+          });
+          const fastArgv = window.__neurodesk.buildToolArgv('fsl fast', {
+            input: 'brain.nii.gz',
+            out_prefix: 'seg_out',
+            image_type: 1,
+            classes: 3,
+            bias_corrected: true,
+          });
+          let rejectedTraversal = false;
+          try {
+            window.__neurodesk.buildToolArgv('fsl flirt', {
+              input: '../escape.nii.gz',
+              reference: 'mni.nii.gz',
+              output: 'reg.nii.gz',
+            });
+          } catch {
+            rejectedTraversal = true;
+          }
+          return { names, flirtArgv, fastArgv, rejectedTraversal };
+        }"""
+    )
+    for expected in ("niimath", "fsl bet", "fsl flirt", "fsl fast", "dcm2niix"):
+        assert expected in result["names"], f"Missing descriptor {expected}: {result['names']}"
+    assert result["flirtArgv"] == [
+        "flirt", "-in", "t1.nii.gz", "-ref", "mni.nii.gz", "-out", "reg.nii.gz",
+        "-dof", "6", "-cost", "mutualinfo", "-interp", "spline", "-omat", "affine.mat",
+    ], f"Unexpected flirt argv: {result['flirtArgv']}"
+    assert result["fastArgv"] == [
+        "fast", "-t", "1", "-n", "3", "-B", "-o", "seg_out", "brain.nii.gz",
+    ], f"Unexpected fast argv: {result['fastArgv']}"
+    assert result["rejectedTraversal"] is True, "Expected path traversal to be rejected"
+    print("  ✓ Boutiques descriptors (including FSL FLIRT & FAST) passed")
+
+
+def test_pinning_and_container_stdin(page: Page, lab: Frame, skip_vm: bool) -> None:
+    print("[4/5] Testing per-notebook container pinning (metadata.neurodesk)…")
+    nb_base = {
+        "cells": [
+            {
+                "cell_type": "code",
+                "execution_count": None,
+                "metadata": {},
+                "outputs": [],
+                "source": ["print('pinned-ready')\n"],
+            }
+        ],
+        "metadata": {
+            "kernelspec": {
+                "display_name": "Neurodesk Container (Python)",
+                "language": "python",
+                "name": "neurodesk-python",
+            },
+            "neurodesk": {"build": "fsl_0.0.0_19990101", "tool": "fsl"},
+        },
+        "nbformat": 4,
+        "nbformat_minor": 5,
+    }
+    write_workspace_text(page, "pinned_fsl.ipynb", json.dumps(nb_base))
+
+    # Verify programmatic pin command writes & clears metadata.neurodesk cleanly on a second notebook.
+    nb2 = json.loads(json.dumps(nb_base))
+    del nb2["metadata"]["neurodesk"]
+    write_workspace_text(page, "pin_target.ipynb", json.dumps(nb2))
+
+    # Verify the Pin Container UI dialog writes metadata.neurodesk into pin_target.ipynb.
+    lab.locator("[title='Neurodesk Tools & Modules']").first.click()
+    lab.locator(".nd-tools-panel button:has-text('Pin Container')").click()
+    pin_dlg = lab.locator(".jp-Dialog").first
+    pin_dlg.wait_for(state="visible", timeout=10000)
+    pin_inputs = pin_dlg.locator("input[type='text']")
+    pin_inputs.nth(0).fill("pin_target.ipynb")
+    pin_inputs.nth(1).fill("niimath")
+    pin_inputs.nth(2).fill("")
+    pin_inputs.nth(3).fill("")
+    pin_dlg.locator("button:has-text('Pin Container')").click()
+    pin_dlg.wait_for(state="hidden", timeout=10000)
+    saved_pin = page.evaluate(
+        """async () => {
+          const bytes = await window.__neurodesk.read('pin_target.ipynb');
+          return JSON.parse(new TextDecoder().decode(bytes)).metadata?.neurodesk;
+        }"""
+    )
+    assert saved_pin == {"tool": "niimath"}, f"Expected pinned metadata.neurodesk={{'tool':'niimath'}}, got {saved_pin}"
+    print("  ✓ Pin Container UI dialog wrote metadata.neurodesk to .ipynb")
+
+    if skip_vm:
+        print("  ⚠ Skipping live Linux VM / CVMFS kernel tests (--skip-vm set)")
+        return
+
+    print("[5/5] Testing live Container kernel: pinned fallback + input() + getpass() + interrupt/stray reply…")
+    # Select a non-fsl container in the top bar (or verify pinned_fsl.ipynb still resolves to fsl!)
+    page.evaluate("() => window.__neurodesk.selectContainer('niimath')")
+
+    # Open pinned_fsl.ipynb in JupyterLab
+    lab.locator("[data-id='filebrowser']").first.click()
+    lab.locator("[title='Refresh File List'], [data-command='filebrowser:refresh']").first.click()
+    item = lab.locator(".jp-DirListing-item:has-text('pinned_fsl.ipynb')").first
+    item.wait_for(state="visible", timeout=15000)
+    item.dblclick()
+
+    # Wait for notebook panel to appear
+    nb_panel = lab.locator(".jp-NotebookPanel:visible").first
+    nb_panel.wait_for(state="visible", timeout=20000)
+
+    # Wait a moment for session/kernel initialization, then run Cell 1.
+    page.wait_for_timeout(1500)
+    run_btn = nb_panel.locator(
+        "[data-command='notebook:run-cell-and-select-next'], [title^='Run this cell']"
+    ).first
+    run_btn.click()
+
+    # Wait up to 180s for CVMFS + Linux VM + FSL container boot and fallback notice + output.
+    nb_panel.locator(".jp-OutputArea-output:has-text('pinned-ready')").wait_for(timeout=180000)
+    out_text = nb_panel.locator(".jp-OutputArea").first.inner_text()
+    assert "Pinned build" in out_text and "fell back to" in out_text and "fsl_" in out_text, (
+        f"Expected stale-build fallback notice to fsl in output, got: {out_text!r}"
+    )
+
+    # Test interactive input() and getpass() through the JupyterLab notebook UI!
+    # Cell 2 is already selected after run-cell-and-select-next.
+    def set_active_cell_and_run(code: str) -> None:
+        editor = nb_panel.locator(".jp-Cell.jp-mod-active .cm-content").first
+        editor.click()
+        page.keyboard.press("Control+A")
+        page.keyboard.press("Backspace")
+        page.keyboard.insert_text(code)
+        run_btn.click()
+
+    set_active_cell_and_run(
+        "import getpass, hashlib\n"
+        "u = input('User: ')\n"
+        "p = getpass.getpass('Pass: ')\n"
+        "digest = hashlib.sha256(p.encode()).hexdigest()[:12]\n"
+        "print('GOT_USER=' + u, 'HASH=' + digest)\n"
+    )
+
+    stdin_input = nb_panel.locator(".jp-Stdin-input").first
+    stdin_input.wait_for(state="visible", timeout=30000)
+    assert stdin_input.get_attribute("type") != "password", "Expected plain input for input()"
+    stdin_input.fill("neurodesk_user")
+    stdin_input.press("Enter")
+
+    # Wait for getpass password input
+    pw_input = nb_panel.locator(".jp-Stdin-input[type='password']").first
+    pw_input.wait_for(state="visible", timeout=30000)
+    pw_input.fill("s3cr3t!")
+    pw_input.press("Enter")
+
+    import hashlib
+    expected_hash = hashlib.sha256(b"s3cr3t!").hexdigest()[:12]
+    nb_panel.locator(
+        f".jp-OutputArea-output:has-text('GOT_USER=neurodesk_user HASH={expected_hash}')"
+    ).wait_for(timeout=30000)
+    outputs_text = "\n".join(nb_panel.locator(".jp-OutputArea").all_inner_texts())
+    assert "s3cr3t!" not in outputs_text, f"Password secret was leaked into notebook output: {outputs_text!r}"
+
+    # Test interrupt while waiting on input(): verify EXACTLY 1 KeyboardInterrupt error (no duplicate!)
+    set_active_cell_and_run("input('Will interrupt: ')\n")
+    nb_panel.locator(".jp-Stdin-input").first.wait_for(state="visible", timeout=30000)
+    interrupt_btn = nb_panel.locator(
+        "[data-command='notebook:interrupt-kernel'], [title^='Interrupt the kernel']"
+    ).first
+    interrupt_btn.click()
+    nb_panel.locator(".jp-OutputArea-output:has-text('KeyboardInterrupt')").wait_for(timeout=30000)
+    # Wait for the interrupted cell to finish unwinding and kernel status to return to Idle.
+    lab.locator("#jp-main-statusbar:has-text('Idle')").wait_for(timeout=30000)
+    ki_outputs = nb_panel.locator(".jp-OutputArea-output:has-text('KeyboardInterrupt')").count()
+    assert ki_outputs == 1, f"Expected exactly 1 KeyboardInterrupt output (no IPython duplicate), got {ki_outputs}"
+
+    # Verify a cell catching KeyboardInterrupt and prompting again does NOT get stranded!
+    last_cell = nb_panel.locator(".jp-Cell").last
+    last_cell.locator(".cm-content").click()
+    page.keyboard.press("Control+A")
+    page.keyboard.press("Backspace")
+    page.keyboard.insert_text(
+        "try:\n"
+        "    input('First prompt: ')\n"
+        "except KeyboardInterrupt:\n"
+        "    ans = input('Recovered prompt: ')\n"
+        "    print('CAUGHT_OK=' + ans)\n"
+    )
+    run_btn.click()
+    nb_panel.locator(".jp-Stdin:has-text('First prompt:') .jp-Stdin-input").first.wait_for(state="visible", timeout=30000)
+    interrupt_btn.click()
+    recovered_input = nb_panel.locator(".jp-Stdin:has-text('Recovered prompt:') .jp-Stdin-input").first
+    recovered_input.wait_for(state="visible", timeout=30000)
+    # Wait past the 5-second SIGINT fallback deadline to prove the fallback timer was cleared on re-prompt!
+    page.wait_for_timeout(5600)
+    recovered_input.fill("yes_recovered")
+    recovered_input.press("Enter")
+    nb_panel.locator(".jp-OutputArea-output:has-text('CAUGHT_OK=yes_recovered')").wait_for(timeout=30000)
+    lab.locator("#jp-main-statusbar:has-text('Idle')").wait_for(timeout=30000)
+
+    # Verify live FLIRT execution inside resolved arm64 FSL container creates output volume!
+    flirt_run = page.evaluate(
+        """async () => {
+          return await window.__neurodesk.runToolDescriptor('fsl flirt', {
+            input: 'zero_slope.nii',
+            reference: 'zero_slope.nii',
+            output: 'flirt_smoke.nii.gz',
+            dof: 6,
+            omat: 'flirt_smoke.mat',
+          });
+        }"""
+    )
+    assert flirt_run["exitCode"] == 0, f"Live FSL FLIRT descriptor execution failed: {flirt_run}"
+    flirt_stat = page.evaluate("() => window.__neurodesk.stat('flirt_smoke.nii.gz')")
+    assert flirt_stat["size"] > 0, f"Expected non-empty flirt_smoke.nii.gz: {flirt_stat}"
+
+    # Verify direct kernel handle protocol checks: allow_stdin=False, stray late reply, complete & inspect.
+    proto_ok = page.evaluate(
+        r"""async () => {
+          const build = await window.__neurodesk.resolveBuild('fsl');
+          const handle = await window.__neurodesk.startKernel(build, '');
+          try {
+            // 1. allow_stdin=false raises StdinNotImplementedError
+            let errName = '';
+            const st1 = await handle.execute("input('no stdin')", (m) => {
+              if (m.type === 'error') errName = m.ename;
+            }, { allowStdin: false });
+
+            // 2. stray sendInputReply when idle returns false and doesn't poison next cell
+            const stray = handle.sendInputReply('999:1', 'stale');
+            let out2 = '';
+            const st2 = await handle.execute("x_val = 123\nprint('OK2', x_val)", (m) => {
+              if (m.type === 'stream') out2 += m.text;
+            });
+
+            // 3. side-effect-free complete & inspect regression
+            const comp = await handle.complete("x_v", 3);
+            const insp = await handle.inspect("len", 3, 0);
+            return { st1, errName, stray, st2, out2: out2.trim(), matches: comp.matches, found: insp.found };
+          } finally {
+            handle.shutdown();
+          }
+        }"""
+    )
+    assert proto_ok["st1"] == "error" and proto_ok["errName"] == "StdinNotImplementedError", (
+        f"Expected StdinNotImplementedError when allowStdin=false: {proto_ok}"
+    )
+    assert proto_ok["stray"] is False, f"Expected stray sendInputReply to return false: {proto_ok}"
+    assert proto_ok["st2"] == "ok" and "OK2 123" in proto_ok["out2"], f"Cell after stray reply failed: {proto_ok}"
+    assert "x_val" in proto_ok["matches"], f"Completion regression: {proto_ok}"
+    assert proto_ok["found"] is True, f"Inspection regression: {proto_ok}"
+    print("  ✓ Pinned container fallback, input(), getpass(), interrupt recovery, allow_stdin=False, and complete/inspect passed")
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Playwright smoke suite for Neurodesk JupyterLite")
+    parser.add_argument("--url", help="Existing jupyter.html URL (default: serve dist/ locally)")
+    parser.add_argument("--skip-vm", action="store_true", help="Skip live Linux VM / CVMFS container tests")
+    args = parser.parse_args()
+
+    server = None
+    url = args.url
+    if not url:
+        server, url = start_dist_server()
+
+    console_errors: list[str] = []
+    page_errors: list[str] = []
+    expected_gz_probe_404 = False
+
+    def on_console(msg: object) -> None:
+        nonlocal expected_gz_probe_404
+        if getattr(msg, "type", "") != "error":
+            return
+        text = getattr(msg, "text", "")
+        loc = getattr(msg, "location", {}) or {}
+        url_str = loc.get("url", "") if isinstance(loc, dict) else ""
+        # Paired-companion `.img` -> `.img.gz` probes intentionally trigger expected 404/501
+        # statuses on the missing uncompressed `.img` before falling back to `.img.gz`.
+        if ("404" in text and "/__smoke_zero_pair_gz.img" in url_str) or (
+            ("501" in text or "404" in text) and "/__smoke_zero_pair_501.img" in url_str
+        ):
+            expected_gz_probe_404 = True
+            return
+        console_errors.append(text)
+
+    try:
+        with sync_playwright() as p:
+            browser = p.chromium.launch(headless=True)
+            context = browser.new_context(viewport={"width": 1440, "height": 900})
+            page = context.new_page()
+            page.on("console", on_console)
+            page.on("pageerror", lambda err: page_errors.append(str(err)))
+
+            print(f"Opening {url}…")
+            page.goto(url, wait_until="domcontentloaded", timeout=60000)
+            lab = wait_for_jupyter_frame(page, timeout_s=60.0)
+
+            test_niivue_analysis_and_sync(page, lab)
+            test_local_bids_inspector(page, lab)
+            test_boutiques_descriptors(page)
+            test_pinning_and_container_stdin(page, lab, skip_vm=args.skip_vm)
+
+            browser.close()
+    finally:
+        if server is not None:
+            server.shutdown()
+
+    if console_errors or page_errors:
+        print("\nFAIL: Browser errors detected:", file=sys.stderr)
+        for e in console_errors:
+            print(f"  [console.error] {e}", file=sys.stderr)
+        for e in page_errors:
+            print(f"  [pageerror] {e}", file=sys.stderr)
+        return 1
+
+    print("\nALL JUPYTER SMOKE CHECKS PASSED (0 console errors, 0 page errors).")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

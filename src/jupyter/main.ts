@@ -3,7 +3,10 @@ import sqliteWasm from "sql.js/dist/sql-wasm.wasm?url";
 import type { HostCommandContext, Pty } from "unkernel";
 import { MemoryFs } from "unkernel/web";
 import type {
+  BridgeBidsInspection,
+  BridgeCrosshairSyncMessage,
   BridgeDicomResult,
+  BridgeExecuteOptions,
   BridgeKernelHandle,
   BridgeOpenNeuroDataset,
   BridgeOpenNeuroListing,
@@ -34,8 +37,11 @@ import { ensureIsolation } from "../cpus.ts";
 import { repository } from "../repository.ts";
 import dcm2niixJson from "../tools/dcm2niix.json";
 import fslBetJson from "../tools/fsl-bet.json";
+import fslFastJson from "../tools/fsl-fast.json";
+import fslFlirtJson from "../tools/fsl-flirt.json";
 import niimathJson from "../tools/niimath.json";
 import { addViewSwitcher } from "../views.ts";
+import { inspectLocalBids } from "./bids-check.ts";
 import { bootstrapFromUrl, loadSampleMni152 } from "./bootstrap.ts";
 import { convertDicomInWorkspace, pickAndConvertLocalDicoms } from "./dicom.ts";
 import { exportWorkspaceArchive } from "./export.ts";
@@ -78,10 +84,13 @@ const opfs = new OpfsPersistence(workspace, (msg) => {
 const TOOL_DESCRIPTORS: Descriptor[] = [
   niimathJson as unknown as Descriptor,
   fslBetJson as unknown as Descriptor,
+  fslFlirtJson as unknown as Descriptor,
+  fslFastJson as unknown as Descriptor,
   dcm2niixJson as unknown as Descriptor,
 ];
 const dirMtimes = new Map<string, number>();
 const mountListeners = new Set<(folderName: string) => void>();
+const crosshairListeners = new Set<(msg: BridgeCrosshairSyncMessage) => void>();
 const activeKernels = new Set<PythonKernel>();
 const activeTerminals = new Set<Pty>();
 
@@ -663,6 +672,30 @@ const bridge: NeurodeskBridge = {
     return downloadOpenNeuroFile(workspace, id, relPath, s3Key);
   },
 
+  inspectLocalBids(dirPath: string): Promise<BridgeBidsInspection> {
+    return inspectLocalBids(workspace, dirPath);
+  },
+
+  subscribeCrosshair(listener: (msg: BridgeCrosshairSyncMessage) => void): () => void {
+    crosshairListeners.add(listener);
+    return () => crosshairListeners.delete(listener);
+  },
+
+  broadcastCrosshair(msg: BridgeCrosshairSyncMessage): void {
+    if (!msg || typeof msg.sourceId !== "string" || !Array.isArray(msg.mm) || msg.mm.length < 3) return;
+    const payload: BridgeCrosshairSyncMessage = {
+      sourceId: msg.sourceId,
+      seq: Number(msg.seq) || 0,
+      mm: [Number(msg.mm[0]), Number(msg.mm[1]), Number(msg.mm[2])],
+    };
+    if (payload.mm.some((v) => !Number.isFinite(v))) return;
+    for (const listener of [...crosshairListeners]) {
+      try {
+        listener(payload);
+      } catch {}
+    }
+  },
+
   toolDescriptors(): BridgeToolDescriptor[] {
     return TOOL_DESCRIPTORS.map((d) => structuredClone(d) as BridgeToolDescriptor);
   },
@@ -780,11 +813,29 @@ const bridge: NeurodeskBridge = {
       isDead() {
         return kernel.state === "dead";
       },
-      execute(code, onMessage) {
-        return kernel.execute(code, (msg) => {
-          if (msg.type === "done") return;
-          onMessage(msg);
-        });
+      execute(code: string, onMessage, options?: BridgeExecuteOptions) {
+        return kernel.execute(
+          code,
+          (msg) => {
+            if (msg.type === "done") return;
+            onMessage(msg);
+          },
+          options
+            ? {
+                allowStdin: options.allowStdin,
+                onInputRequest: options.onInputRequest
+                  ? (req) => options.onInputRequest!({
+                      requestId: req.requestId,
+                      prompt: req.prompt,
+                      password: req.password,
+                    })
+                  : undefined,
+              }
+            : undefined,
+        );
+      },
+      sendInputReply(requestId: string, value: string, options?: { cancelled?: boolean; eof?: boolean }) {
+        return kernel.sendInputReply(requestId, value, options);
       },
       async complete(code, cursorPos) {
         const reply = await kernel.complete(code, cursorPos);

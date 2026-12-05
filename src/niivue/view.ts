@@ -1,5 +1,17 @@
 import { Niivue, SLICE_TYPE } from "@niivue/niivue";
+import {
+  computeDrawnRoiStats,
+  parseRawNiftiScaling,
+  renderTimeSeriesSvg,
+  sampleVoxelTimeSeries,
+  spatialUnitToMm,
+  type IntensityScaling,
+  type NiiVueVolumeLike,
+  type RoiStats,
+  type VoxelTimeSeries,
+} from "./analysis.ts";
 import { isMeshFile, isVolumeFile } from "./formats.ts";
+import { CrosshairSyncController, type CrosshairSyncBus } from "./sync.ts";
 
 export interface NiivueLayerSpec {
   path?: string;
@@ -24,6 +36,7 @@ export interface NiivueHostIO {
   writeFile?: (path: string, bytes: Uint8Array) => Promise<void>;
   uniquePath?: (dir: string, name: string) => Promise<string>;
   listFiles?: (dir: string) => Promise<{ name: string; path: string; dir: boolean }[]>;
+  syncBus?: CrosshairSyncBus;
 }
 
 export interface NiivueState {
@@ -35,6 +48,9 @@ export interface NiivueState {
   colormap: string;
   sliceType: number;
   crosshair: string;
+  crosshairMM?: [number, number, number];
+  crosshairVox?: [number, number, number];
+  crosshairSynced: boolean;
   drawingEnabled: boolean;
   penValue: number;
   frame4D: number;
@@ -54,6 +70,12 @@ export interface NiivueController {
   setFrame4D: (frame: number) => void;
   setDrawing: (enabled: boolean, penValue?: number) => void;
   undoDrawing: () => void;
+  drawRoiVoxel: (rx: number, ry: number, rz: number, penValue?: number) => void;
+  getRoiStats: (label?: number) => RoiStats | undefined;
+  getTimeSeries: (voxRAS?: [number, number, number]) => VoxelTimeSeries | undefined;
+  setCrosshairSync: (enabled: boolean) => void;
+  setCrosshairMM: (mm: [number, number, number]) => void;
+  setVoxel: (voxRAS: [number, number, number]) => void;
   saveDrawingToWorkspace: (targetPath?: string) => Promise<string>;
   addOverlay: (layer: NiivueLayerSpec) => Promise<void>;
   saveScreenshot: (filename?: string) => void;
@@ -144,6 +166,9 @@ export function createNiivueViewer(
   let drawSelect: HTMLSelectElement | undefined;
   let undoBtn: HTMLButtonElement | undefined;
   let saveRoiBtn: HTMLButtonElement | undefined;
+  let roiStatsBtn: HTMLButtonElement | undefined;
+  let plot4dBtn: HTMLButtonElement | undefined;
+  let linkBtn: HTMLButtonElement | undefined;
   let overlayBtn: HTMLButtonElement | undefined;
   let overlayMenu: HTMLDivElement | undefined;
   let shotBtn: HTMLButtonElement | undefined;
@@ -294,6 +319,34 @@ export function createNiivueViewer(
       bar.append(saveRoiBtn);
     }
 
+    roiStatsBtn = document.createElement("button");
+    roiStatsBtn.type = "button";
+    roiStatsBtn.className = "nv-btn";
+    roiStatsBtn.textContent = "ROI Stats";
+    roiStatsBtn.title = "Show drawn ROI voxel count, physical volume (mm³), and intensity statistics";
+    roiStatsBtn.setAttribute("aria-pressed", "false");
+    bar.append(roiStatsBtn);
+
+    plot4dBtn = document.createElement("button");
+    plot4dBtn.type = "button";
+    plot4dBtn.className = "nv-btn";
+    plot4dBtn.textContent = "4D Plot";
+    plot4dBtn.title = "Plot voxel signal across 4D frames";
+    plot4dBtn.setAttribute("aria-pressed", "false");
+    plot4dBtn.hidden = true;
+    bar.append(plot4dBtn);
+
+    if (io.syncBus) {
+      linkBtn = document.createElement("button");
+      linkBtn.type = "button";
+      linkBtn.className = "nv-btn";
+      linkBtn.textContent = "Link";
+      linkBtn.title = "Synchronize crosshairs in world-space mm with other linked NiiVue tabs in this session";
+      linkBtn.setAttribute("aria-label", "Sync crosshairs");
+      linkBtn.setAttribute("aria-pressed", "false");
+      bar.append(linkBtn);
+    }
+
     shotBtn = document.createElement("button");
     shotBtn.type = "button";
     shotBtn.className = "nv-btn";
@@ -317,6 +370,25 @@ export function createNiivueViewer(
 
   root.append(stage);
 
+  const analysisPanel = document.createElement("div");
+  analysisPanel.className = "nv-analysis-panel";
+  analysisPanel.hidden = true;
+
+  const roiStatsEl = document.createElement("div");
+  roiStatsEl.className = "nv-roi-stats";
+  roiStatsEl.hidden = true;
+
+  const tsWrap = document.createElement("div");
+  tsWrap.className = "nv-ts-wrap";
+  tsWrap.hidden = true;
+  const tsHeader = document.createElement("div");
+  tsHeader.className = "nv-ts-header";
+  const tsPlotHost = document.createElement("div");
+  tsWrap.append(tsHeader, tsPlotHost);
+
+  analysisPanel.append(roiStatsEl, tsWrap);
+  root.append(analysisPanel);
+
   const footer = document.createElement("div");
   footer.className = "nv-footer";
   footer.textContent = "Loading…";
@@ -331,10 +403,14 @@ export function createNiivueViewer(
   let currentColormap = spec.volumes?.[0]?.colormap ?? "gray";
   let currentSliceType = SLICE_TYPE.MULTIPLANAR;
   let currentCrosshair = "";
+  let currentCrosshairMM: [number, number, number] | undefined;
+  let currentCrosshairVox: [number, number, number] | undefined;
   let drawingEnabled = false;
   let currentPenValue = 1;
   let currentFrame4D = 0;
   let totalFrames4D = 1;
+  let showRoiStats = false;
+  let showPlot4D = false;
   const savedOpacity = new Map<string, number>();
   const activeUrls = new Set<string>();
 
@@ -343,14 +419,233 @@ export function createNiivueViewer(
     show3Dcrosshair: true,
     dragAndDropEnabled: false,
   });
+
+  function updateAnalysisVisibility(): void {
+    roiStatsEl.hidden = !showRoiStats;
+    tsWrap.hidden = !showPlot4D;
+    analysisPanel.hidden = !showRoiStats && !showPlot4D;
+    if (roiStatsBtn) {
+      roiStatsBtn.classList.toggle("nv-btn-active", showRoiStats);
+      roiStatsBtn.setAttribute("aria-pressed", String(showRoiStats));
+    }
+    if (plot4dBtn) {
+      plot4dBtn.classList.toggle("nv-btn-active", showPlot4D);
+      plot4dBtn.setAttribute("aria-pressed", String(showPlot4D));
+    }
+    if (!disposed && ready) {
+      try { nv.resizeListener(); } catch {}
+    }
+  }
+
+  const volumeScaling = new Map<string, IntensityScaling>();
+  const volumeScalingUnverified = new Set<string>();
+
+  function isCoord3(val: unknown): val is ArrayLike<number> {
+    return (
+      val !== null &&
+      typeof val === "object" &&
+      typeof (val as ArrayLike<number>).length === "number" &&
+      (val as ArrayLike<number>).length >= 3 &&
+      Number.isFinite((val as ArrayLike<number>)[0]) &&
+      Number.isFinite((val as ArrayLike<number>)[1]) &&
+      Number.isFinite((val as ArrayLike<number>)[2])
+    );
+  }
+
+  function bgSpatialScaleMm(): number {
+    const bg = nv.volumes[0] as unknown as NiiVueVolumeLike | undefined;
+    return bg ? spatialUnitToMm(bg.hdr?.xyzt_units) : 1;
+  }
+
+  function backgroundFrame4D(): number {
+    const bg = nv.volumes[0];
+    if (!bg) return 0;
+    const frames = Math.max(1, (bg as unknown as { nFrame4D?: number }).nFrame4D ?? 1);
+    return Math.max(0, Math.min(nv.getFrame4D(bg.id) || 0, frames - 1));
+  }
+
+  function getRoiStats(label?: number): RoiStats | undefined {
+    if (disposed || !ready || !nv.volumes.length) return undefined;
+    const bg = nv.volumes[0] as unknown as NiiVueVolumeLike;
+    const targetLabel = label !== undefined ? label : (currentPenValue > 0 ? currentPenValue : 0);
+    return computeDrawnRoiStats(bg, nv.drawBitmap, targetLabel, backgroundFrame4D(), volumeScaling.get(bg.id));
+  }
+
+  function refreshRoiStatsPanel(): void {
+    if (!showRoiStats || disposed || !ready) return;
+    const stats = getRoiStats();
+    const bg = nv.volumes[0];
+    const bgFrame = backgroundFrame4D();
+    const layerTag = nv.volumes.length > 1 && bg?.name ? ` · ${bg.name}` : "";
+    roiStatsEl.replaceChildren();
+    if (!stats || stats.voxelCount === 0) {
+      const lbl = currentPenValue > 0 ? `label ${currentPenValue}` : "any label";
+      roiStatsEl.textContent = `ROI (${lbl}${layerTag}, frame ${bgFrame}): no drawn voxels yet`;
+      return;
+    }
+    const labelName = stats.label > 0 ? `Label ${stats.label}` : "All labels";
+    const items = [
+      `ROI ${labelName}${layerTag} (frame ${stats.frame})`,
+      `voxels: ${stats.voxelCount.toLocaleString()}`,
+      `vol: ${stats.volumeMm3.toFixed(2)} mm³`,
+    ];
+    if (stats.finiteCount > 0) {
+      items.push(
+        `mean: ${stats.mean.toPrecision(4)}`,
+        `SD: ${stats.std.toPrecision(4)}`,
+        `range: [${stats.min.toPrecision(4)}, ${stats.max.toPrecision(4)}]`,
+      );
+      if (stats.finiteCount < stats.voxelCount) {
+        items.push(`finite: ${stats.finiteCount}/${stats.voxelCount}`);
+      }
+      if (bg && volumeScalingUnverified.has(bg.id)) {
+        items.push("scaling unverified");
+      }
+    } else {
+      items.push("no finite intensity values");
+    }
+    for (const text of items) {
+      const span = document.createElement("span");
+      span.textContent = text;
+      roiStatsEl.append(span);
+    }
+  }
+
+  function getTimeSeries(voxRAS?: [number, number, number]): VoxelTimeSeries | undefined {
+    if (disposed || !ready || !nv.volumes.length) return undefined;
+    const bg = nv.volumes[0] as unknown as NiiVueVolumeLike;
+    const dims = bg.dimsRAS ?? bg.hdr?.dims;
+    const fallbackVox: [number, number, number] = [
+      Math.floor((dims?.[1] ?? 1) / 2),
+      Math.floor((dims?.[2] ?? 1) / 2),
+      Math.floor((dims?.[3] ?? 1) / 2),
+    ];
+    return sampleVoxelTimeSeries(bg, voxRAS ?? currentCrosshairVox ?? fallbackVox, volumeScaling.get(bg.id));
+  }
+
+  function refreshTimeSeriesPanel(): void {
+    if (!showPlot4D || disposed || !ready) return;
+    const series = getTimeSeries();
+    tsPlotHost.replaceChildren();
+    if (!series || series.frames <= 1) {
+      tsHeader.textContent = "4D Signal: open a 4D volume to plot voxel time-series";
+      return;
+    }
+    const bgFrame = backgroundFrame4D();
+    const bg = nv.volumes[0];
+    const bgName = nv.volumes.length > 1 && bg?.name ? `${bg.name} · ` : "";
+    const curVal = series.values[Math.max(0, Math.min(bgFrame, series.values.length - 1))];
+    const valStr = Number.isFinite(curVal) ? curVal.toPrecision(5) : "NaN";
+    const timeStr = series.trSec !== undefined ? ` (${(bgFrame * series.trSec).toFixed(2)} s)` : "";
+    const unverifiedNote = bg && volumeScalingUnverified.has(bg.id) ? " · scaling unverified" : "";
+    tsHeader.textContent = `${bgName}Voxel [${series.vox.join(", ")}] · Frame ${bgFrame}/${series.frames - 1}${timeStr} · Signal: ${valStr}${unverifiedNote}`;
+    tsPlotHost.append(renderTimeSeriesSvg(series, bgFrame));
+  }
+
+  function applyWorldMM(mm: [number, number, number]): [number, number, number] | undefined {
+    if (disposed || !ready) return undefined;
+    const scale = bgSpatialScaleMm();
+    const volUnits: [number, number, number] = [mm[0] / scale, mm[1] / scale, mm[2] / scale];
+    const frac = nv.mm2frac(volUnits, 0, true);
+    if (!isCoord3(frac)) return undefined;
+    const f3: [number, number, number] = [frac[0], frac[1], frac[2]];
+    nv.scene.crosshairPos = f3;
+    if (nv.volumes.length > 0) {
+      const vox = nv.frac2vox(f3, 0);
+      if (isCoord3(vox)) {
+        currentCrosshairVox = [Math.round(vox[0]), Math.round(vox[1]), Math.round(vox[2])];
+      }
+    }
+    const actualUnits = nv.frac2mm(f3, 0, true);
+    const actualMM: [number, number, number] = isCoord3(actualUnits)
+      ? [actualUnits[0] * scale, actualUnits[1] * scale, actualUnits[2] * scale]
+      : [mm[0], mm[1], mm[2]];
+    currentCrosshairMM = actualMM;
+    nv.drawScene();
+    refreshTimeSeriesPanel();
+    return actualMM;
+  }
+
+  const syncController = new CrosshairSyncController(io.syncBus, (mm) => {
+    try {
+      applyWorldMM(mm);
+    } catch {}
+  });
+
+  function setCrosshairSync(enabled: boolean): void {
+    syncController.setEnabled(enabled);
+    if (linkBtn) {
+      const active = syncController.isEnabled();
+      linkBtn.classList.toggle("nv-btn-active", active);
+      linkBtn.setAttribute("aria-pressed", String(active));
+    }
+  }
+
+  function setCrosshairMM(mm: [number, number, number]): void {
+    const applied = applyWorldMM(mm);
+    if (applied) syncController.emitLocalMM(applied);
+  }
+
+  function setVoxel(voxRAS: [number, number, number]): void {
+    if (disposed || !ready || !nv.volumes.length) return;
+    const clamped: [number, number, number] = [
+      Math.round(voxRAS[0]),
+      Math.round(voxRAS[1]),
+      Math.round(voxRAS[2]),
+    ];
+    currentCrosshairVox = clamped;
+    try {
+      const frac = nv.vox2frac(clamped, 0);
+      if (isCoord3(frac)) {
+        const f3: [number, number, number] = [frac[0], frac[1], frac[2]];
+        nv.scene.crosshairPos = f3;
+        const rawMM = nv.frac2mm(f3, 0, true);
+        if (isCoord3(rawMM)) {
+          const scale = bgSpatialScaleMm();
+          currentCrosshairMM = [rawMM[0] * scale, rawMM[1] * scale, rawMM[2] * scale];
+          syncController.emitLocalMM(currentCrosshairMM);
+        }
+        nv.drawScene();
+      }
+    } catch {}
+    refreshTimeSeriesPanel();
+  }
+
+  function drawRoiVoxel(rx: number, ry: number, rz: number, penValue = currentPenValue): void {
+    if (disposed || !ready || !nv.volumes.length) return;
+    if (!drawingEnabled) setDrawing(true, penValue);
+    if (!nv.drawBitmap) nv.createEmptyDrawing();
+    nv.drawPt(Math.round(rx), Math.round(ry), Math.round(rz), penValue);
+    nv.refreshDrawing(true);
+    refreshRoiStatsPanel();
+  }
+
+  nv.onDrawingChanged = () => {
+    if (disposed) return;
+    refreshRoiStatsPanel();
+  };
+
   nv.onLocationChange = (data: unknown) => {
     if (disposed) return;
-    const loc = data as { string?: string } | undefined;
+    const loc = data as {
+      string?: string;
+      mm?: ArrayLike<number>;
+      vox?: ArrayLike<number>;
+    } | undefined;
     const text = loc?.string?.trim() ?? "";
     if (text) {
       currentCrosshair = text;
       footer.textContent = text;
     }
+    if (isCoord3(loc?.vox)) {
+      currentCrosshairVox = [Math.round(loc.vox[0]), Math.round(loc.vox[1]), Math.round(loc.vox[2])];
+    }
+    if (isCoord3(loc?.mm)) {
+      const scale = bgSpatialScaleMm();
+      currentCrosshairMM = [loc.mm[0] * scale, loc.mm[1] * scale, loc.mm[2] * scale];
+      syncController.emitLocalMM(currentCrosshairMM);
+    }
+    refreshTimeSeriesPanel();
   };
 
   function showBanner(msg: string, isError = false, autoHideMs = 0): void {
@@ -417,30 +712,214 @@ export function createNiivueViewer(
       frameInput.value = String(currentFrame4D);
       frameLabel.textContent = `4D ${currentFrame4D + 1}/${frames}`;
     }
+    if (plot4dBtn) {
+      const bgFrames = Math.max(1, (nv.volumes[0] as unknown as { nFrame4D?: number })?.nFrame4D ?? 1);
+      plot4dBtn.hidden = bgFrames <= 1;
+      if (bgFrames <= 1 && showPlot4D) {
+        showPlot4D = false;
+        updateAnalysisVisibility();
+      }
+    }
+    refreshRoiStatsPanel();
+    refreshTimeSeriesPanel();
   }
 
-  async function resolveLayerUrl(layer: NiivueLayerSpec): Promise<{ url: string; name: string; blobUrl?: string }> {
+  function isNiftiFilename(name: string): boolean {
+    return /\.nii(\.gz)?$/i.test(name);
+  }
+
+  function isNiftiHeaderFilename(name: string): boolean {
+    return /\.(nii(\.gz)?|hdr)$/i.test(name);
+  }
+
+  async function resolvePairedRemoteUrl(url: string): Promise<string | undefined> {
+    let baseCompanion: string;
+    let gzCompanion: string;
+    try {
+      const parsed = new URL(url);
+      if (/\.hdr$/i.test(parsed.pathname)) {
+        const isUpper = parsed.pathname.endsWith(".HDR");
+        const stem = parsed.pathname.slice(0, -4);
+        parsed.pathname = `${stem}${isUpper ? ".IMG" : ".img"}`;
+        baseCompanion = parsed.href;
+        parsed.pathname = `${stem}${isUpper ? ".IMG.gz" : ".img.gz"}`;
+        gzCompanion = parsed.href;
+      } else if (/\.head$/i.test(parsed.pathname)) {
+        const isUpper = parsed.pathname.endsWith(".HEAD");
+        const stem = parsed.pathname.slice(0, -5);
+        parsed.pathname = `${stem}${isUpper ? ".BRIK" : ".brik"}`;
+        baseCompanion = parsed.href;
+        parsed.pathname = `${stem}${isUpper ? ".BRIK.gz" : ".brik.gz"}`;
+        gzCompanion = parsed.href;
+      } else {
+        return undefined;
+      }
+    } catch {
+      return undefined;
+    }
+
+    // Probe uncompressed companion; if 404, return the `.gz` companion with `.gz` inserted
+    // on the pathname BEFORE `?query`/`#hash` (NiiVue's built-in fallback appends `.gz` after
+    // the query/fragment and only recognizes uppercase IMG/BRIK).
+    try {
+      const headRes = await fetch(baseCompanion, { method: "HEAD" });
+      if (headRes.status === 404) return gzCompanion;
+      if (!headRes.ok) {
+        // Servers that disallow HEAD (405/501) or presigned GET-only URLs (403)
+        // still answer GET; inspect status headers and abort immediately.
+        const ctrl = new AbortController();
+        try {
+          const getRes = await fetch(baseCompanion, { signal: ctrl.signal });
+          if (getRes.status === 404) return gzCompanion;
+        } finally {
+          ctrl.abort();
+        }
+      }
+    } catch {}
+    return baseCompanion;
+  }
+
+  function recordVolumeScaling(vol: { id: string; name?: string; hdr?: { scl_slope?: number; scl_inter?: number } } | undefined, scaling: IntensityScaling | undefined): void {
+    if (!vol) return;
+    if (scaling) {
+      volumeScaling.set(vol.id, scaling);
+      volumeScalingUnverified.delete(vol.id);
+      return;
+    }
+    const hdr = vol.hdr;
+    if (
+      isNiftiHeaderFilename(vol.name ?? "") &&
+      hdr &&
+      hdr.scl_slope === 1 &&
+      typeof hdr.scl_inter === "number" &&
+      Number.isFinite(hdr.scl_inter) &&
+      hdr.scl_inter !== 0
+    ) {
+      volumeScalingUnverified.add(vol.id);
+    }
+  }
+
+  async function readGzipHeaderBytes(
+    source: ReadableStream<Uint8Array<ArrayBuffer>>,
+  ): Promise<Uint8Array | undefined> {
+    if (typeof DecompressionStream === "undefined") return undefined;
+    const reader = source.pipeThrough(new DecompressionStream("gzip")).getReader();
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+    try {
+      while (total < 540) {
+        const { value, done } = await reader.read();
+        if (done || !value) break;
+        chunks.push(value);
+        total += value.byteLength;
+      }
+    } catch {
+      // Ignore trailing truncation/abort errors once we have >= 348 uncompressed header bytes.
+    } finally {
+      try { await reader.cancel(); } catch {}
+    }
+    if (total < 348) return undefined;
+    const head = new Uint8Array(Math.min(total, 540));
+    let offset = 0;
+    for (const c of chunks) {
+      const take = Math.min(c.byteLength, head.byteLength - offset);
+      head.set(c.subarray(0, take), offset);
+      offset += take;
+      if (offset >= head.byteLength) break;
+    }
+    return head;
+  }
+
+  async function extractNiftiScaling(bytes: Uint8Array): Promise<IntensityScaling | undefined> {
+    try {
+      if (bytes.byteLength >= 2 && bytes[0] === 0x1f && bytes[1] === 0x8b) {
+        // Stream 16 KiB slices through DecompressionStream until 540 uncompressed header bytes
+        // are produced — handles arbitrarily large RFC 1952 gzip headers with no fixed size cap
+        // and without copying or decompressing the full volume.
+        let pos = 0;
+        const source = new ReadableStream<Uint8Array<ArrayBuffer>>({
+          pull(controller) {
+            if (pos >= bytes.byteLength) {
+              controller.close();
+              return;
+            }
+            const end = Math.min(pos + 16384, bytes.byteLength);
+            const slice = new Uint8Array(end - pos);
+            slice.set(bytes.subarray(pos, end));
+            pos = end;
+            controller.enqueue(slice);
+          },
+        });
+        const head = await readGzipHeaderBytes(source);
+        return head ? parseRawNiftiScaling(head) : undefined;
+      }
+      return parseRawNiftiScaling(bytes.subarray(0, Math.min(bytes.byteLength, 540)));
+    } catch {
+      return undefined;
+    }
+  }
+
+  async function resolveRemoteUrl(
+    rawUrl: string,
+    explicitName?: string,
+  ): Promise<{ url: string; name: string; blobUrl?: string; urlImgData?: string; scaling?: IntensityScaling }> {
+    const url = validateRemoteUrl(rawUrl);
+    const name = explicitName ?? baseName(url);
+    const lower = name.toLowerCase();
+    const urlImgData = await resolvePairedRemoteUrl(url);
+    // Preserve the original remote URL for paired formats (AFNI .HEAD/.BRIK, Analyze/NIfTI .hdr/.img,
+    // .mhd/.raw, .nhdr/.raw) and non-NIfTI formats/meshes, passing explicit `urlImgData` so lowercase
+    // .hdr/.head pairs resolve their companion files on the remote server cleanly.
+    if (lower.endsWith(".hdr")) {
+      let scaling: IntensityScaling | undefined;
+      try {
+        const res = await fetch(url);
+        if (res.ok) scaling = await extractNiftiScaling(new Uint8Array(await res.arrayBuffer()));
+      } catch {}
+      return { url, name, urlImgData, scaling };
+    }
+    if (!isNiftiFilename(name)) {
+      return { url, name, urlImgData };
+    }
+    // Single-file remote .nii / .nii.gz: download once into bytes, extract exact raw NIfTI scaling
+    // BEFORE NiiVue normalizes scl_slope=0 to 1, and hand NiiVue an object URL (single fetch).
+    const res = await fetch(url);
+    if (!res.ok) {
+      throw new Error(`HTTP ${res.status} loading ${name}`);
+    }
+    const bytes = new Uint8Array(await res.arrayBuffer());
+    if (bytes.byteLength > LARGE_FILE_WARN_BYTES) {
+      showBanner(`Large file (${Math.round(bytes.byteLength / (1024 * 1024))} MB) — loading in browser memory…`);
+    }
+    const scaling = await extractNiftiScaling(bytes);
+    const blobUrl = URL.createObjectURL(new Blob([bytes]));
+    activeUrls.add(blobUrl);
+    return { url: blobUrl, name, blobUrl, scaling };
+  }
+
+  async function resolveLayerUrl(
+    layer: NiivueLayerSpec,
+  ): Promise<{ url: string; name: string; blobUrl?: string; urlImgData?: string; scaling?: IntensityScaling }> {
     const raw = layer.path ?? layer.url ?? "";
     if (!raw) throw new Error("Missing layer path or URL");
     if (layer.url && !layer.path && isRemoteUrl(layer.url)) {
-      const url = validateRemoteUrl(layer.url);
-      return { url, name: layer.name ?? baseName(url) };
+      return resolveRemoteUrl(layer.url, layer.name);
     }
     if (isRemoteUrl(raw)) {
-      const url = validateRemoteUrl(raw);
-      return { url, name: layer.name ?? baseName(url) };
+      return resolveRemoteUrl(raw, layer.name);
     }
     const wsPath = normalizeWorkspacePath(raw);
     const bytes = await io.readFile(wsPath);
     if (bytes.byteLength > LARGE_FILE_WARN_BYTES) {
       showBanner(`Large file (${Math.round(bytes.byteLength / (1024 * 1024))} MB) — loading in browser memory…`);
     }
+    const scaling = await extractNiftiScaling(bytes);
     const part: BlobPart = bytes.buffer instanceof ArrayBuffer
       ? (bytes as Uint8Array<ArrayBuffer>)
       : new Uint8Array(bytes);
     const blobUrl = URL.createObjectURL(new Blob([part]));
     activeUrls.add(blobUrl);
-    return { url: blobUrl, name: layer.name ?? baseName(wsPath), blobUrl };
+    return { url: blobUrl, name: layer.name ?? baseName(wsPath), blobUrl, scaling };
   }
 
   async function resolveLayersBatch(layers: NiivueLayerSpec[]) {
@@ -452,7 +931,18 @@ export function createNiivueViewer(
       }
       throw firstRejected.reason;
     }
-    return settled.map((r) => (r as PromiseFulfilledResult<{ url: string; name: string; blobUrl?: string }>).value);
+    return settled.map(
+      (r) =>
+        (
+          r as PromiseFulfilledResult<{
+            url: string;
+            name: string;
+            blobUrl?: string;
+            urlImgData?: string;
+            scaling?: IntensityScaling;
+          }>
+        ).value,
+    );
   }
 
   function setSliceType(kind: "axial" | "coronal" | "sagittal" | "multiplanar" | "render"): void {
@@ -507,6 +997,8 @@ export function createNiivueViewer(
     nv.setFrame4D(vol.id, clamped);
     if (frameInput) frameInput.value = String(clamped);
     if (frameLabel) frameLabel.textContent = `4D ${clamped + 1}/${frames}`;
+    refreshRoiStatsPanel();
+    refreshTimeSeriesPanel();
   }
 
   function setDrawing(enabled: boolean, penValue = currentPenValue): void {
@@ -519,11 +1011,13 @@ export function createNiivueViewer(
       nv.setDrawingEnabled(enabled);
       if (enabled) nv.setPenValue(penValue, true);
     }
+    refreshRoiStatsPanel();
   }
 
   function undoDrawing(): void {
     if (!disposed && ready && drawingEnabled) {
       nv.drawUndo();
+      refreshRoiStatsPanel();
     }
   }
 
@@ -591,11 +1085,14 @@ export function createNiivueViewer(
         name: resolved.name,
         colormap: cmap,
         opacity,
+        ...(resolved.urlImgData ? { urlImgData: resolved.urlImgData } : {}),
         ...(layer.cal_min !== undefined ? { cal_min: layer.cal_min } : {}),
         ...(layer.cal_max !== undefined ? { cal_max: layer.cal_max } : {}),
       });
       if (!disposed) {
         selectedLayer = nv.volumes.length - 1;
+        const added = nv.volumes[selectedLayer];
+        recordVolumeScaling(added as unknown as { id: string; name?: string; hdr?: { scl_slope?: number; scl_inter?: number } }, resolved.scaling);
         syncLayerControls();
         nv.updateGLVolume();
       }
@@ -651,6 +1148,19 @@ export function createNiivueViewer(
       .finally(() => {
         if (saveRoiBtn) saveRoiBtn.disabled = false;
       });
+  });
+  roiStatsBtn?.addEventListener("click", () => {
+    showRoiStats = !showRoiStats;
+    updateAnalysisVisibility();
+    refreshRoiStatsPanel();
+  });
+  plot4dBtn?.addEventListener("click", () => {
+    showPlot4D = !showPlot4D;
+    updateAnalysisVisibility();
+    refreshTimeSeriesPanel();
+  });
+  linkBtn?.addEventListener("click", () => {
+    setCrosshairSync(!syncController.isEnabled());
   });
   shotBtn?.addEventListener("click", () => saveScreenshot());
 
@@ -766,9 +1276,14 @@ export function createNiivueViewer(
             name: r.name,
             colormap: volumesSpec[idx].colormap ?? (idx === 0 ? "gray" : "hot"),
             opacity: volumesSpec[idx].opacity ?? (idx === 0 ? 1 : 0.65),
+            ...(r.urlImgData ? { urlImgData: r.urlImgData } : {}),
             ...(volumesSpec[idx].cal_min !== undefined ? { cal_min: volumesSpec[idx].cal_min } : {}),
             ...(volumesSpec[idx].cal_max !== undefined ? { cal_max: volumesSpec[idx].cal_max } : {}),
           })));
+          for (let idx = 0; idx < resolved.length; idx++) {
+            const vol = nv.volumes[idx];
+            recordVolumeScaling(vol as unknown as { id: string; name?: string; hdr?: { scl_slope?: number; scl_inter?: number } }, resolved[idx].scaling);
+          }
           selectedLayer = volumesSpec.length - 1;
         } finally {
           for (const r of resolved) {
@@ -816,6 +1331,7 @@ export function createNiivueViewer(
     if (disposed) return;
     disposed = true;
     ready = false;
+    syncController.dispose();
     resizeObserver.disconnect();
     document.removeEventListener("click", closeOverlayMenu);
     for (const url of activeUrls) URL.revokeObjectURL(url);
@@ -851,6 +1367,9 @@ export function createNiivueViewer(
       colormap: currentColormap,
       sliceType: currentSliceType,
       crosshair: currentCrosshair || footer.textContent || "",
+      crosshairMM: currentCrosshairMM ? [...currentCrosshairMM] as [number, number, number] : undefined,
+      crosshairVox: currentCrosshairVox ? [...currentCrosshairVox] as [number, number, number] : undefined,
+      crosshairSynced: syncController.isEnabled(),
       drawingEnabled,
       penValue: currentPenValue,
       frame4D: currentFrame4D,
@@ -864,6 +1383,12 @@ export function createNiivueViewer(
     setFrame4D,
     setDrawing,
     undoDrawing,
+    drawRoiVoxel,
+    getRoiStats,
+    getTimeSeries,
+    setCrosshairSync,
+    setCrosshairMM,
+    setVoxel,
     saveDrawingToWorkspace,
     addOverlay,
     saveScreenshot,

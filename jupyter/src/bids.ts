@@ -5,6 +5,7 @@ import { Widget } from "@lumino/widgets";
 import {
   errorMessage,
   getBridge,
+  type BridgeBidsInspection,
   type BridgeOpenNeuroDataset,
   type BridgeOpenNeuroListing,
 } from "./bridge";
@@ -28,17 +29,25 @@ function formatBytes(n: number): string {
 
 class NeurodeskBidsPanel extends Widget {
   private readonly _app: JupyterFrontEnd;
+  private readonly _tabRemoteBtn: HTMLButtonElement;
+  private readonly _tabLocalBtn: HTMLButtonElement;
+  private readonly _remoteControls: HTMLDivElement;
+  private readonly _localControls: HTMLDivElement;
   private readonly _searchInput: HTMLInputElement;
   private readonly _searchBtn: HTMLButtonElement;
+  private readonly _localFolderSelect: HTMLSelectElement;
+  private readonly _inspectBtn: HTMLButtonElement;
   private readonly _statusEl: HTMLDivElement;
   private readonly _resultsEl: HTMLDivElement;
   private readonly _filesWrap: HTMLDivElement;
+  private readonly _localResultsEl: HTMLDivElement;
   private readonly _datasetHeader: HTMLElement;
   private readonly _subSelect: HTMLSelectElement;
   private readonly _modSelect: HTMLSelectElement;
   private readonly _fileFilter: HTMLInputElement;
   private readonly _fileListEl: HTMLDivElement;
   private _listing: BridgeOpenNeuroListing | undefined;
+  private _mode: "remote" | "local" = "remote";
   private _loadedInitial = false;
 
   constructor(app: JupyterFrontEnd) {
@@ -55,13 +64,30 @@ class NeurodeskBidsPanel extends Widget {
     const top = document.createElement("div");
     top.style.cssText = "padding:8px 10px;border-bottom:1px solid var(--jp-border-color2);display:flex;flex-direction:column;gap:6px;";
 
+    const headRow = document.createElement("div");
+    headRow.style.cssText = "display:flex;align-items:center;justify-content:space-between;gap:6px;";
     const title = document.createElement("strong");
     title.style.fontSize = "13px";
     title.textContent = "OpenNeuro & BIDS";
-    top.append(title);
 
-    const searchRow = document.createElement("div");
-    searchRow.style.cssText = "display:flex;gap:5px;";
+    const modeTabs = document.createElement("div");
+    modeTabs.style.cssText = "display:flex;gap:4px;";
+    this._tabRemoteBtn = document.createElement("button");
+    this._tabRemoteBtn.type = "button";
+    this._tabRemoteBtn.textContent = "OpenNeuro";
+    this._tabRemoteBtn.addEventListener("click", () => this._setMode("remote"));
+
+    this._tabLocalBtn = document.createElement("button");
+    this._tabLocalBtn.type = "button";
+    this._tabLocalBtn.textContent = "Local BIDS";
+    this._tabLocalBtn.title = "Inspect BIDS metadata and sidecar inheritance in /data";
+    this._tabLocalBtn.addEventListener("click", () => this._setMode("local"));
+    modeTabs.append(this._tabRemoteBtn, this._tabLocalBtn);
+    headRow.append(title, modeTabs);
+    top.append(headRow);
+
+    this._remoteControls = document.createElement("div");
+    this._remoteControls.style.cssText = "display:flex;gap:5px;";
     this._searchInput = document.createElement("input");
     this._searchInput.type = "search";
     this._searchInput.placeholder = "Dataset ID (ds000001) or keyword…";
@@ -77,8 +103,29 @@ class NeurodeskBidsPanel extends Widget {
       "padding:4px 8px;border:1px solid var(--jp-brand-color1);border-radius:4px;background:var(--jp-brand-color1);color:#fff;cursor:pointer;font-size:11px;";
     this._searchBtn.addEventListener("click", () => void this._search());
 
-    searchRow.append(this._searchInput, this._searchBtn);
-    top.append(searchRow);
+    this._remoteControls.append(this._searchInput, this._searchBtn);
+    top.append(this._remoteControls);
+
+    this._localControls = document.createElement("div");
+    this._localControls.style.cssText = "display:none;gap:5px;align-items:center;";
+    this._localFolderSelect = document.createElement("select");
+    this._localFolderSelect.style.cssText = `${INPUT_CSS}flex:1;min-width:0;font-size:11px;`;
+    this._localFolderSelect.setAttribute("aria-label", "Local BIDS folder in /data");
+    const refreshFoldersBtn = document.createElement("button");
+    refreshFoldersBtn.type = "button";
+    refreshFoldersBtn.textContent = "↻";
+    refreshFoldersBtn.title = "Refresh folders in /data";
+    refreshFoldersBtn.style.cssText = BTN_CSS;
+    refreshFoldersBtn.addEventListener("click", () => void this._refreshLocalFolders());
+
+    this._inspectBtn = document.createElement("button");
+    this._inspectBtn.type = "button";
+    this._inspectBtn.textContent = "Inspect";
+    this._inspectBtn.style.cssText =
+      "padding:4px 8px;border:1px solid var(--jp-brand-color1);border-radius:4px;background:var(--jp-brand-color1);color:#fff;cursor:pointer;font-size:11px;";
+    this._inspectBtn.addEventListener("click", () => void this._inspectLocal());
+    this._localControls.append(this._localFolderSelect, refreshFoldersBtn, this._inspectBtn);
+    top.append(this._localControls);
 
     this._statusEl = document.createElement("div");
     this._statusEl.style.cssText = "font-size:11px;color:var(--jp-ui-font-color2);";
@@ -94,6 +141,9 @@ class NeurodeskBidsPanel extends Widget {
     this._filesWrap = document.createElement("div");
     this._filesWrap.style.cssText = "display:none;flex-direction:column;gap:6px;";
 
+    this._localResultsEl = document.createElement("div");
+    this._localResultsEl.style.cssText = "display:none;flex-direction:column;gap:6px;";
+
     const backRow = document.createElement("div");
     backRow.style.cssText = "display:flex;align-items:center;gap:6px;";
     const backBtn = document.createElement("button");
@@ -101,6 +151,7 @@ class NeurodeskBidsPanel extends Widget {
     backBtn.textContent = "← Datasets";
     backBtn.style.cssText = BTN_CSS;
     backBtn.addEventListener("click", () => {
+      this._listing = undefined;
       this._filesWrap.style.display = "none";
       this._resultsEl.style.display = "flex";
     });
@@ -128,9 +179,158 @@ class NeurodeskBidsPanel extends Widget {
     this._fileListEl.style.cssText = "display:flex;flex-direction:column;gap:4px;";
 
     this._filesWrap.append(backRow, filters, this._fileFilter, this._fileListEl);
-    body.append(this._resultsEl, this._filesWrap);
+    body.append(this._resultsEl, this._filesWrap, this._localResultsEl);
 
     this.node.append(top, body);
+    this._syncModeUi();
+  }
+
+  private _syncModeUi(): void {
+    const activeCss =
+      "padding:3px 7px;border:1px solid var(--jp-brand-color1);border-radius:4px;background:var(--jp-brand-color1);color:#fff;cursor:pointer;font-size:11px;";
+    this._tabRemoteBtn.style.cssText = this._mode === "remote" ? activeCss : BTN_CSS;
+    this._tabLocalBtn.style.cssText = this._mode === "local" ? activeCss : BTN_CSS;
+    this._remoteControls.style.display = this._mode === "remote" ? "flex" : "none";
+    this._localControls.style.display = this._mode === "local" ? "flex" : "none";
+    this._localResultsEl.style.display = this._mode === "local" ? "flex" : "none";
+    if (this._mode === "local") {
+      this._resultsEl.style.display = "none";
+      this._filesWrap.style.display = "none";
+    } else if (this._listing) {
+      this._resultsEl.style.display = "none";
+      this._filesWrap.style.display = "flex";
+    } else {
+      this._resultsEl.style.display = "flex";
+      this._filesWrap.style.display = "none";
+    }
+  }
+
+  private _setMode(mode: "remote" | "local"): void {
+    this._mode = mode;
+    this._syncModeUi();
+    if (mode === "local") {
+      this._statusEl.textContent = "Inspect a local /data folder for BIDS sidecar inheritance and metadata issues.";
+      void this._refreshLocalFolders();
+    } else {
+      this._statusEl.textContent = "Browse public BIDS datasets and stream individual files directly to /data.";
+    }
+  }
+
+  private async _refreshLocalFolders(): Promise<void> {
+    const prev = this._localFolderSelect.value;
+    try {
+      const entries = await getBridge().list("");
+      const dirs = entries.filter((e) => e.dir && e.name !== ".git").sort((a, b) => a.name.localeCompare(b.name));
+      this._localFolderSelect.replaceChildren();
+      const rootOpt = document.createElement("option");
+      rootOpt.value = "";
+      rootOpt.textContent = "/data (workspace root)";
+      this._localFolderSelect.append(rootOpt);
+      for (const dir of dirs) {
+        const opt = document.createElement("option");
+        opt.value = dir.path;
+        opt.textContent = `/data/${dir.path}`;
+        this._localFolderSelect.append(opt);
+      }
+      if (dirs.some((d) => d.path === prev) || prev === "") {
+        this._localFolderSelect.value = prev;
+      } else if (dirs.length > 0) {
+        this._localFolderSelect.value = dirs[0].path;
+      }
+    } catch (err) {
+      this._statusEl.textContent = `Could not list /data folders: ${errorMessage(err)}`;
+    }
+  }
+
+  private async _inspectLocal(): Promise<void> {
+    const folder = this._localFolderSelect.value;
+    this._inspectBtn.disabled = true;
+    this._statusEl.textContent = `Inspecting /data${folder ? `/${folder}` : ""}…`;
+    try {
+      const report = await getBridge().inspectLocalBids(folder);
+      this._renderLocalReport(report);
+      const errors = report.findings.filter((f) => f.severity === "error").length;
+      const warnings = report.findings.filter((f) => f.severity === "warning").length;
+      this._statusEl.textContent = `Inspected ${report.fileCount} file(s): ${errors} error(s), ${warnings} warning(s).`;
+    } catch (err) {
+      this._statusEl.textContent = `Inspection failed: ${errorMessage(err)}`;
+      this._localResultsEl.replaceChildren();
+    } finally {
+      this._inspectBtn.disabled = false;
+    }
+  }
+
+  private _renderLocalReport(report: BridgeBidsInspection): void {
+    this._localResultsEl.replaceChildren();
+
+    const summary = document.createElement("div");
+    summary.style.cssText =
+      "border:1px solid var(--jp-border-color2);border-radius:6px;padding:8px;background:var(--jp-layout-color0);display:flex;flex-direction:column;gap:4px;";
+    const heading = document.createElement("strong");
+    heading.textContent = report.datasetName
+      ? `${report.datasetName}${report.bidsVersion ? ` (BIDS ${report.bidsVersion})` : ""}`
+      : `/data${report.root ? `/${report.root}` : ""}`;
+    const counts = document.createElement("div");
+    counts.style.cssText = "font-size:11px;color:var(--jp-ui-font-color2);";
+    counts.textContent = `${report.imagingCount} imaging file(s) · ${report.subjects.length} subject(s) · ${report.modalities.join(", ") || "no modality dirs"}`;
+    summary.append(heading, counts);
+
+    if (report.partialWorkspace && report.absentNotes.length > 0) {
+      const noteBox = document.createElement("div");
+      noteBox.style.cssText =
+        "margin-top:4px;padding:5px 7px;border-radius:4px;background:var(--jp-layout-color2);font-size:11px;color:var(--jp-ui-font-color2);";
+      const noteTitle = document.createElement("strong");
+      noteTitle.textContent = "Absent from this local workspace:";
+      noteBox.append(noteTitle);
+      for (const note of report.absentNotes) {
+        const line = document.createElement("div");
+        line.textContent = `• ${note}`;
+        noteBox.append(line);
+      }
+      summary.append(noteBox);
+    }
+    this._localResultsEl.append(summary);
+
+    if (!report.findings.length) {
+      const clean = document.createElement("div");
+      clean.style.cssText = "padding:6px 8px;border:1px solid var(--jp-border-color2);border-radius:4px;color:var(--jp-success-color1, #2e7d32);font-size:11px;";
+      clean.textContent = "No BIDS metadata issues found in this local folder.";
+      this._localResultsEl.append(clean);
+      return;
+    }
+
+    const order: Record<string, number> = { error: 0, warning: 1, info: 2 };
+    const sorted = [...report.findings].sort((a, b) => (order[a.severity] ?? 3) - (order[b.severity] ?? 3));
+
+    for (const item of sorted.slice(0, 150)) {
+      const row = document.createElement("div");
+      const borderColor =
+        item.severity === "error"
+          ? "var(--jp-error-color1, #d32f2f)"
+          : item.severity === "warning"
+            ? "var(--jp-warn-color1, #ed6c02)"
+            : "var(--jp-border-color2)";
+      row.style.cssText =
+        `border:1px solid var(--jp-border-color2);border-left:3px solid ${borderColor};border-radius:4px;padding:6px 7px;background:var(--jp-layout-color0);display:flex;flex-direction:column;gap:3px;`;
+
+      const topLine = document.createElement("div");
+      topLine.style.cssText = "display:flex;justify-content:space-between;align-items:center;gap:6px;font-size:10px;";
+      const badge = document.createElement("strong");
+      badge.style.textTransform = "uppercase";
+      badge.textContent = `${item.severity} · ${item.code}`;
+      topLine.append(badge);
+
+      const pathEl = document.createElement("div");
+      pathEl.style.cssText = "font-family:var(--jp-code-font-family);font-size:11px;word-break:break-all;";
+      pathEl.textContent = item.path;
+
+      const msgEl = document.createElement("div");
+      msgEl.style.cssText = "font-size:11px;color:var(--jp-ui-font-color2);line-height:1.35;";
+      msgEl.textContent = item.message;
+
+      row.append(topLine, pathEl, msgEl);
+      this._localResultsEl.append(row);
+    }
   }
 
   protected override onAfterShow(): void {
@@ -142,6 +342,7 @@ class NeurodeskBidsPanel extends Widget {
 
   private async _search(): Promise<void> {
     this._searchBtn.disabled = true;
+    this._listing = undefined;
     this._filesWrap.style.display = "none";
     this._resultsEl.style.display = "flex";
     const q = this._searchInput.value.trim();
