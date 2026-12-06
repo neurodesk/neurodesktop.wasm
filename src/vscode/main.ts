@@ -8,9 +8,22 @@ import { bootContainerKernel } from "../container/boot.ts";
 import { FolderFs } from "../container/folder.ts";
 import { ContainerRuntime } from "../container/runtime.ts";
 import { countingFetch, type TrafficStats } from "../container/traffic.ts";
+import { ArchiveLibrary } from "../archives/library.ts";
 import { DiskCache } from "../cvmfs/cache.ts";
 import { repository } from "../repository.ts";
-import { getContainerSourceMode, isOpfsSupported, OpfsPersistence } from "../storage/opfs.ts";
+import {
+  clearArchiveRangeCache,
+  clearCvmfsDiskCache,
+  getContainerSourceMode,
+  getStorageSummary,
+  isOpfsSupported,
+  OpfsPersistence,
+  pruneCvmfsDiskCache,
+  setContainerSourceMode,
+  setCvmfsBudgetPreset,
+  type CacheBudgetPreset,
+  type ContainerSourceMode,
+} from "../storage/opfs.ts";
 import { registerContainers, type AppInfo, type Catalogue } from "./containers.ts";
 import { WorkspaceProvider } from "./files.ts";
 import { manifest } from "./manifest.ts";
@@ -19,7 +32,10 @@ import { registerNotebooks } from "./notebook.ts";
 import { registerPorts } from "./ports.ts";
 import { ContainerTerminals } from "./terminal.ts";
 import { startWorkbench } from "./workbench.ts";
+import { installPreloadRecovery } from "../preload-recovery.ts";
 import { VIEWS, viewUrl } from "../views.ts";
+
+installPreloadRecovery();
 
 const EXAMPLE = "https://niivue.github.io/niivue-demo-images/mni152.nii.gz";
 const DEFAULT_TOOL = "niimath";
@@ -52,12 +68,16 @@ await opfs.initOnStartup();
 
 let reportTraffic: (stats: TrafficStats) => void = () => {};
 const log: string[] = [];
+let activeDiskCache: DiskCache | undefined;
+let readyRuntime: ContainerRuntime | undefined;
+const archiveLibrary = new ArchiveLibrary();
 
 const runtime = (async () => {
   const sqlite = await initSqlJs({ locateFile: () => sqliteWasm });
   const disk = await DiskCache.open(repository).catch(() => undefined);
+  activeDiskCache = disk;
   try {
-    return await ContainerRuntime.start({
+    const started = await ContainerRuntime.start({
       sqlite,
       fetch: countingFetch((stats) => reportTraffic(stats)),
       workspace: workspace.memory,
@@ -65,7 +85,10 @@ const runtime = (async () => {
       containerSource: getContainerSourceMode(),
       boot: (mounts) => bootContainerKernel({ mounts, log: (message) => { log.push(message); } }),
     });
+    readyRuntime = started;
+    return started;
   } catch (error) {
+    if (activeDiskCache === disk) activeDiskCache = undefined;
     disk?.close();
     throw error;
   }
@@ -200,6 +223,187 @@ vscode.commands.registerCommand("neurodesk.togglePersistData", async () => {
   } catch (error) {
     updatePersistStatus();
     void vscode.window.showErrorMessage(`OPFS persistence failed: ${errorText(error)}`);
+  }
+});
+
+const storageItem = vscode.window.createStatusBarItem("neurodesk.storage", vscode.StatusBarAlignment.Left, 100.2);
+storageItem.name = "Neurodesk storage & cache";
+storageItem.text = "$(archive) Storage";
+storageItem.tooltip = "Inspect OPFS /data, CVMFS cache budget, container source, and saved .simg images";
+storageItem.command = "neurodesk.manageStorage";
+storageItem.show();
+
+vscode.commands.registerCommand("neurodesk.manageStorage", async () => {
+  try {
+    const [info, savedArchives] = await Promise.all([
+      getStorageSummary(repository, opfs, activeDiskCache),
+      archiveLibrary.listSaved().catch(() => []),
+    ]);
+    const budgetText = info.cvmfsBudgetBytes !== undefined ? formatSize(info.cvmfsBudgetBytes) : "unlimited";
+    const savedBytes = savedArchives.reduce((sum, entry) => sum + entry.bytesOnDisk, 0);
+    const completeCount = savedArchives.filter((entry) => entry.complete).length;
+    const quotaText =
+      info.usageBytes !== undefined && info.quotaBytes !== undefined
+        ? `${formatSize(info.usageBytes)} / ${formatSize(info.quotaBytes)}`
+        : "unavailable";
+
+    const items: (vscode.QuickPickItem & { action: string })[] = [
+      {
+        label: "$(info) Storage Summary",
+        description: `Quota: ${quotaText}`,
+        detail: `OPFS /data: ${info.opfsFiles} file(s) (${formatSize(info.opfsBytes)}, ${info.opfsState}) · CVMFS: ${info.cvmfsObjects} obj (${formatSize(info.cvmfsBytes)}, budget ${budgetText}) · Saved .simg: ${completeCount} (${formatSize(savedBytes)}) · Range cache: ${info.archiveRangeEntries}`,
+        action: "summary",
+      },
+      {
+        label: "$(gear) Set CVMFS LRU Cache Budget…",
+        description: `Current: ${info.cvmfsBudgetPreset} (${budgetText})`,
+        detail: "Choose auto (50% quota), 1 GiB, 4 GiB, or unlimited CVMFS cache size.",
+        action: "budget",
+      },
+      {
+        label: "$(cloud-download) Set Container Image Source…",
+        description: `Current: ${info.containerSource === "auto" ? "Stream .simg → CVMFS" : "CVMFS (default)"}`,
+        detail: "Applies to builds not yet prepared in this VM session. Locally saved .simg images are always preferred.",
+        action: "source",
+      },
+      {
+        label: "$(trash) Prune CVMFS Cache to Budget",
+        description: `${info.cvmfsObjects} objects · ${formatSize(info.cvmfsBytes)}`,
+        detail: "Evicts least-recently-used CVMFS objects to stay within the configured budget.",
+        action: "prune",
+      },
+      {
+        label: "$(clear-all) Clear Disposable CVMFS Disk Cache…",
+        description: formatSize(info.cvmfsBytes),
+        detail: "Clears cached CVMFS objects in IndexedDB. Does NOT affect your /data workspace files.",
+        action: "clear-cvmfs",
+      },
+      {
+        label: "$(clear-all) Clear Disposable Archive Range Cache…",
+        description: `${info.archiveRangeEntries} cached range(s)`,
+        detail: "Clears cached HTTP range windows for streamed .simg images. Does NOT affect /data.",
+        action: "clear-ranges",
+      },
+      {
+        label: "$(warning) Clear Persisted /data Workspace (OPFS)…",
+        description: `${info.opfsFiles} file(s) · ${formatSize(info.opfsBytes)}`,
+        detail: "Deletes persisted /data files stored in browser OPFS across views (open in-memory files stay until reload).",
+        action: "clear-opfs",
+      },
+    ];
+
+    const picked = await vscode.window.showQuickPick(items, {
+      title: "Neurodesk Storage & Cache",
+      placeHolder: "Inspect usage, configure CVMFS budget/source, or clear caches",
+    });
+    if (!picked) return;
+
+    if (picked.action === "summary") {
+      void vscode.window.showInformationMessage(
+        `OPFS /data: ${info.opfsFiles} file(s) (${formatSize(info.opfsBytes)}, ${info.opfsState}) | CVMFS cache: ${info.cvmfsObjects} objects (${formatSize(info.cvmfsBytes)}, budget ${budgetText}) | Saved .simg: ${completeCount} (${formatSize(savedBytes)}) | Origin quota: ${quotaText}`,
+      );
+      return;
+    }
+
+    if (picked.action === "budget") {
+      const budgetPick = await vscode.window.showQuickPick(
+        [
+          { label: "Auto (50% quota, ≥1 GiB)", value: "auto" as CacheBudgetPreset },
+          { label: "1 GiB", value: "1g" as CacheBudgetPreset },
+          { label: "4 GiB", value: "4g" as CacheBudgetPreset },
+          { label: "Unlimited", value: "unlimited" as CacheBudgetPreset },
+        ],
+        { title: "CVMFS LRU Cache Budget" },
+      );
+      if (!budgetPick) return;
+      setCvmfsBudgetPreset(budgetPick.value);
+      if (budgetPick.value === "unlimited") {
+        void vscode.window.showInformationMessage("CVMFS cache budget set to unlimited.");
+      } else {
+        const res = await pruneCvmfsDiskCache(repository, activeDiskCache);
+        void vscode.window.showInformationMessage(
+          res.evictedCount > 0
+            ? `CVMFS budget updated. Pruned ${res.evictedCount} object(s) (${formatSize(res.evictedBytes)}).`
+            : `CVMFS budget set to ${budgetPick.label}. Cache is within budget.`,
+        );
+      }
+      return;
+    }
+
+    if (picked.action === "source") {
+      const srcPick = await vscode.window.showQuickPick(
+        [
+          {
+            label: "CVMFS (signed, default)",
+            detail: "Use signed CVMFS for unsaved containers. Locally saved .simg images are still preferred.",
+            value: "cvmfs" as ContainerSourceMode,
+          },
+          {
+            label: "Stream .simg → CVMFS (auto)",
+            detail: "Stream SquashFS .simg ranges over HTTP for newly prepared builds, falling back to CVMFS on error.",
+            value: "auto" as ContainerSourceMode,
+          },
+        ],
+        { title: "Container Image Source (newly prepared builds)" },
+      );
+      if (!srcPick) return;
+      setContainerSourceMode(srcPick.value);
+      readyRuntime?.setContainerSource(srcPick.value);
+      void vscode.window.showInformationMessage(
+        srcPick.value === "auto"
+          ? "Container source set to Stream .simg → CVMFS for newly prepared builds."
+          : "Container source set to signed CVMFS for newly prepared builds.",
+      );
+      return;
+    }
+
+    if (picked.action === "prune") {
+      const res = await pruneCvmfsDiskCache(repository, activeDiskCache);
+      void vscode.window.showInformationMessage(
+        res.evictedCount > 0
+          ? `Pruned ${res.evictedCount} CVMFS object(s) (${formatSize(res.evictedBytes)}).`
+          : "CVMFS cache is already within budget.",
+      );
+      return;
+    }
+
+    if (picked.action === "clear-cvmfs") {
+      const confirm = await vscode.window.showWarningMessage(
+        "Clear the disposable CVMFS disk cache in IndexedDB? Your /data workspace files will NOT be modified.",
+        { modal: true },
+        "Clear CVMFS Cache",
+      );
+      if (confirm !== "Clear CVMFS Cache") return;
+      await clearCvmfsDiskCache(repository, activeDiskCache);
+      void vscode.window.showInformationMessage("Cleared CVMFS disk cache.");
+      return;
+    }
+
+    if (picked.action === "clear-ranges") {
+      const confirm = await vscode.window.showWarningMessage(
+        "Clear the disposable streamed .simg HTTP range cache? Your /data workspace files and locally saved .simg images will NOT be modified.",
+        { modal: true },
+        "Clear Range Cache",
+      );
+      if (confirm !== "Clear Range Cache") return;
+      await clearArchiveRangeCache();
+      void vscode.window.showInformationMessage("Cleared archive range cache.");
+      return;
+    }
+
+    if (picked.action === "clear-opfs") {
+      const confirm = await vscode.window.showWarningMessage(
+        "Delete all persisted /data workspace files stored in browser OPFS? Open in-memory files stay until reload. Disposable caches are unaffected.",
+        { modal: true },
+        "Clear Persisted /data",
+      );
+      if (confirm !== "Clear Persisted /data") return;
+      await opfs.clearStored();
+      updatePersistStatus();
+      void vscode.window.showInformationMessage("Cleared persisted /data workspace from browser OPFS.");
+    }
+  } catch (error) {
+    void vscode.window.showErrorMessage(`Storage action failed: ${errorText(error)}`);
   }
 });
 

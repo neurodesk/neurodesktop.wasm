@@ -12,6 +12,8 @@ import { guestPath, guestUrl, serveGuest } from "../container/guest.ts";
 import { PythonKernel } from "../container/kernel.ts";
 import { ModuleSystem } from "../container/modules.ts";
 import { countingFetch, type TrafficStats } from "../container/traffic.ts";
+import { ArchiveLibrary } from "../archives/library.ts";
+import { isValidArchiveBuildId } from "../archives/storage.ts";
 import { DiskCache } from "../cvmfs/cache.ts";
 import { repository } from "../repository.ts";
 import {
@@ -26,12 +28,14 @@ import {
   type CacheBudgetPreset,
   type ContainerSourceMode,
 } from "../storage/opfs.ts";
-import { notebookView } from "./notebook.ts";
+import { installPreloadRecovery } from "../preload-recovery.ts";
 import { ShellTerminal } from "./terminal.ts";
 import { ask, toast } from "./ui.ts";
 import { editable, editor, viewFor, type View } from "./viewers.ts";
 import { addViewSwitcher } from "../views.ts";
 import "./style.css";
+
+installPreloadRecovery();
 
 const EXAMPLE = "https://niivue.github.io/niivue-demo-images/mni152.nii.gz";
 
@@ -51,16 +55,20 @@ addViewSwitcher($("header"), "containers", $("header h1"), {
 });
 let runtime: ContainerRuntime | undefined;
 let activeDiskCache: DiskCache | undefined;
+const archiveLibrary = new ArchiveLibrary();
 
 const storageMenu = $<HTMLDetailsElement>("#storage-menu");
 const storageSummaryEl = $("#storage-summary");
 const storageNoteEl = $("#storage-note");
+const storageSavedListEl = $("#storage-saved-list");
 const cvmfsBudgetSelect = $<HTMLSelectElement>("#cvmfs-budget");
 const containerSourceSelect = $<HTMLSelectElement>("#container-source");
 const storageRefreshBtn = $<HTMLButtonElement>("#storage-refresh");
 const storagePruneBtn = $<HTMLButtonElement>("#storage-prune");
 const storageClearCvmfsBtn = $<HTMLButtonElement>("#storage-clear-cvmfs");
 const storageClearOpfsBtn = $<HTMLButtonElement>("#storage-clear-opfs");
+const saveArchiveBtn = $<HTMLButtonElement>("#save-archive");
+const saveArchiveProgressEl = $("#save-archive-progress");
 let storageRefreshPromise: Promise<void> | undefined;
 
 function setStorageNote(text: string): void {
@@ -68,17 +76,142 @@ function setStorageNote(text: string): void {
   storageNoteEl.hidden = !text;
 }
 
+function renderSavedArchiveList(entries: Awaited<ReturnType<ArchiveLibrary["listSaved"]>>): void {
+  storageSavedListEl.replaceChildren();
+  if (entries.length === 0) {
+    const empty = document.createElement("div");
+    empty.className = "muted";
+    empty.textContent = "No locally saved .simg images.";
+    storageSavedListEl.append(empty);
+    return;
+  }
+  const canDelete = archiveLibrary.canDelete();
+  for (const entry of entries) {
+    const row = document.createElement("div");
+    row.className = "storage-saved-row";
+    const info = document.createElement("div");
+    info.className = "storage-saved-info";
+    const name = document.createElement("code");
+    name.textContent = entry.build;
+    const meta = document.createElement("span");
+    meta.className = "muted";
+    const statusLabel = entry.corrupt
+      ? `corrupt${entry.error ? `: ${entry.error}` : ""}`
+      : entry.complete
+        ? `saved · ${formatSize(entry.bytesOnDisk)}`
+        : `partial · ${formatSize(entry.bytesOnDisk)}${entry.expectedBytes > 0 ? ` / ${formatSize(entry.expectedBytes)}` : ""}`;
+    meta.textContent = ` (${statusLabel})`;
+    info.append(name, meta);
+
+    const actions = document.createElement("span");
+    actions.className = "storage-saved-actions";
+    if (!entry.complete && !entry.corrupt && isValidArchiveBuildId(entry.build)) {
+      const resumeBtn = document.createElement("button");
+      resumeBtn.type = "button";
+      resumeBtn.textContent = archiveLibrary.isSaving(entry.build) ? "Cancel" : "Resume";
+      resumeBtn.addEventListener("click", () => {
+        if (archiveLibrary.isSaving(entry.build)) {
+          archiveLibrary.cancelSave(entry.build);
+        } else {
+          void startLocalArchiveSave(entry.build);
+        }
+      });
+      actions.append(resumeBtn);
+    }
+    const delBtn = document.createElement("button");
+    delBtn.type = "button";
+    delBtn.textContent = "Delete";
+    delBtn.disabled = !canDelete;
+    if (!canDelete) delBtn.title = "Deletion requires Web Locks support.";
+    delBtn.addEventListener("click", () => {
+      void (async () => {
+        if (!await ask(`Delete locally saved archive ${entry.build}? Your /data files are unaffected.`, { confirm: "Delete image", cancel: "Cancel", danger: true })) return;
+        const res = await archiveLibrary.removeBuild(entry.build);
+        setStorageNote(res.ok ? `Deleted saved image ${entry.build}.` : res.error);
+        await refreshStoragePopover();
+      })();
+    });
+    actions.append(delBtn);
+    row.append(info, actions);
+    storageSavedListEl.append(row);
+  }
+}
+
+function updateSaveArchiveButton(): void {
+  const build = selectedBuild;
+  if (!build || !isValidArchiveBuildId(build)) {
+    saveArchiveBtn.hidden = true;
+    saveArchiveProgressEl.hidden = true;
+    return;
+  }
+  saveArchiveBtn.hidden = false;
+  const active = archiveLibrary.isSaving(build);
+  const prog = archiveLibrary.activeProgress(build);
+  saveArchiveBtn.textContent = active ? "Cancel save" : "Save locally";
+  if (active && prog) {
+    const pct = prog.total > 0 ? ` (${Math.min(100, Math.round((prog.done / prog.total) * 100))}%)` : "";
+    saveArchiveProgressEl.textContent =
+      prog.state === "verifying"
+        ? `Verifying ${build}…`
+        : prog.total > 0
+          ? `Saving ${build}: ${formatSize(prog.done)} / ${formatSize(prog.total)}${pct}`
+          : `Starting local save of ${build}…`;
+    saveArchiveProgressEl.hidden = false;
+  } else if (prog?.state === "complete") {
+    saveArchiveProgressEl.textContent = `Saved ${build} locally (${formatSize(prog.total)}). Applies to builds not yet prepared in this VM.`;
+    saveArchiveProgressEl.hidden = false;
+  } else if (prog?.state === "error" && prog.error) {
+    saveArchiveProgressEl.textContent = `Save failed: ${prog.error}`;
+    saveArchiveProgressEl.hidden = false;
+  } else {
+    saveArchiveProgressEl.hidden = true;
+  }
+}
+
+async function startLocalArchiveSave(build: string): Promise<void> {
+  try {
+    await archiveLibrary.saveBuild(build, () => {
+      updateSaveArchiveButton();
+    });
+    setStorageNote(`Saved ${build} locally. Used automatically when this build is next prepared.`);
+    await refreshStoragePopover();
+  } catch (err) {
+    if (err instanceof DOMException && err.name === "AbortError") {
+      setStorageNote(`Cancelled saving ${build}. Partial download can be resumed.`);
+    } else {
+      setStorageNote(`Save ${build} failed: ${errorText(err)}`);
+    }
+    await refreshStoragePopover();
+  } finally {
+    updateSaveArchiveButton();
+  }
+}
+
+saveArchiveBtn.addEventListener("click", () => {
+  if (!selectedBuild) return;
+  if (archiveLibrary.isSaving(selectedBuild)) {
+    archiveLibrary.cancelSave(selectedBuild);
+    return;
+  }
+  void startLocalArchiveSave(selectedBuild);
+});
+
 async function refreshStoragePopover(): Promise<void> {
   if (storageRefreshPromise) return storageRefreshPromise;
   const run = (async () => {
     try {
-      const info = await getStorageSummary(repository, opfs, activeDiskCache);
+      const [info, saved] = await Promise.all([
+        getStorageSummary(repository, opfs, activeDiskCache),
+        archiveLibrary.listSaved().catch(() => []),
+      ]);
       cvmfsBudgetSelect.value = info.cvmfsBudgetPreset;
       containerSourceSelect.value = info.containerSource;
       const budgetText = info.cvmfsBudgetBytes !== undefined ? formatSize(info.cvmfsBudgetBytes) : "unlimited";
+      const savedBytes = saved.reduce((sum, item) => sum + item.bytesOnDisk, 0);
       const lines = [
         `OPFS /data: ${info.opfsFiles} file(s) · ${formatSize(info.opfsBytes)} (${info.opfsState})`,
         `CVMFS cache: ${info.cvmfsObjects} object(s) · ${formatSize(info.cvmfsBytes)} (budget: ${budgetText})`,
+        `Saved .simg images: ${saved.filter((s) => s.complete).length} complete (${formatSize(savedBytes)} on disk)`,
       ];
       if (info.archiveRangeEntries > 0) {
         lines.push(`Archive range cache: ${info.archiveRangeEntries} cached range(s)`);
@@ -88,6 +221,7 @@ async function refreshStoragePopover(): Promise<void> {
       }
       if (info.lastError) lines.push(`Warning: ${info.lastError}`);
       storageSummaryEl.textContent = lines.join("\n");
+      renderSavedArchiveList(saved);
     } catch (error) {
       storageSummaryEl.textContent = `Could not inspect storage: ${errorText(error)}`;
     }
@@ -335,6 +469,7 @@ async function openFile(path: string, mode?: "edit" | "view", focus = false): Pr
   let view: View & { save?: () => void };
   if (isNotebook) {
     try {
+      const { notebookView } = await import("./notebook.ts");
       view = notebookView(bytes, {
         kernel: (restart) => notebookKernel(path, restart),
         kernelBuild: () => kernels.get(path)?.build ?? selectedBuild,
@@ -791,6 +926,7 @@ async function selectTool(tool: string, build?: string): Promise<void> {
 
 async function selectBuild(build: string): Promise<void> {
   selectedBuild = build;
+  updateSaveArchiveButton();
   const commands = $("#commands");
   commands.replaceChildren();
   if (shellMode === "container" && shellBuild !== build) void startShell(build);
@@ -802,7 +938,10 @@ async function selectBuild(build: string): Promise<void> {
     return chip;
   }));
 }
-buildSelect.addEventListener("change", () => void selectBuild(buildSelect.value));
+  buildSelect.addEventListener("change", () => {
+    void selectBuild(buildSelect.value);
+    updateSaveArchiveButton();
+  });
 
 function updateRun(): void {
   let valid = false;
@@ -918,5 +1057,18 @@ void (async () => {
   if (isOpfsSupported()) persistCheckbox.disabled = false;
   syncPersistUi();
   await refresh();
+  const skipBoot =
+    new URLSearchParams(location.search).get("noboot") === "1" ||
+    (() => {
+      try {
+        return sessionStorage.getItem("neurodesk.noboot") === "1";
+      } catch {
+        return false;
+      }
+    })();
+  if (skipBoot) {
+    runtimeStatus.textContent = "Workspace restored (VM boot deferred)";
+    return;
+  }
   await start();
 })();

@@ -1,7 +1,9 @@
 import type { NeurodeskBridge } from "./bridge";
 
 const MAX_FRAME0_BYTES = 128 * 1024 * 1024;
+const MAX_EXTENSION_BYTES = 16 * 1024 * 1024;
 const GZIP_CHUNK_BYTES = 256 * 1024;
+const AFFINE_TOLERANCE = 1e-3;
 
 export interface NiftiSliceEdges {
   left: string;
@@ -9,6 +11,8 @@ export interface NiftiSliceEdges {
   top: string;
   bottom: string;
 }
+
+export type OverlayRule = "mask" | "probseg" | "dseg";
 
 export interface NiftiSlicePlane {
   label: string;
@@ -18,31 +22,46 @@ export interface NiftiSlicePlane {
   aspectH: number;
   rgba: Uint8ClampedArray;
   edges?: NiftiSliceEdges;
+  /** Optional integer label/mask values aligned pixel-for-pixel with `rgba` (0 = background). */
+  overlayLabels?: Int32Array;
 }
 
 export interface NiftiMosaicResult {
+  version: 1 | 2;
   dims: [number, number, number];
   frames: number;
   voxelMm: [number, number, number];
+  spatialUnits: number;
   oriented: boolean;
+  affine?: [number, number, number, number][];
   windowMin: number;
   windowMax: number;
   fingerprint: string;
+  overlayPath?: string;
+  overlayFingerprint?: string;
+  overlayRule?: OverlayRule;
+  overlayError?: string;
   planes: [NiftiSlicePlane, NiftiSlicePlane, NiftiSlicePlane];
 }
 
-interface ParsedHeader {
+export interface ParsedNiftiHeader {
+  version: 1 | 2;
+  headerSize: 348 | 540;
   littleEndian: boolean;
   nx: number;
   ny: number;
   nz: number;
   nt: number;
   datatype: number;
+  bitpix: number;
   bytesPerVoxel: number;
   voxOffset: number;
   pixdim: [number, number, number];
+  spatialUnits: number;
   slope: number;
   inter: number;
+  /** Full 3×4 voxel-to-world affine matrix (mm/units), or undefined if qform_code == 0 and sform_code == 0. */
+  affine?: [number, number, number, number][];
   /** Mapping from canonical RAS axis [R, A, S] -> { axis: 0|1|2, sign: 1|-1 }, or undefined if unoriented. */
   rasMap?: [{ axis: number; sign: 1 | -1 }, { axis: number; sign: 1 | -1 }, { axis: number; sign: 1 | -1 }];
 }
@@ -66,14 +85,13 @@ function bytesPerVoxelForDatatype(datatype: number): number | undefined {
   }
 }
 
-function unsupportedDatatypeReason(datatype: number): string {
-  if (datatype === 128 || datatype === 2304) return `RGB/RGBA NIfTI datatype (${datatype}) is not supported in QC thumbnails.`;
-  if (datatype === 32 || datatype === 1792 || datatype === 2048) return `Complex NIfTI datatype (${datatype}) is not supported in QC thumbnails.`;
-  return `Unsupported NIfTI-1 datatype (${datatype}).`;
+function unsupportedDatatypeReason(datatype: number, version: 1 | 2): string {
+  if (datatype === 128 || datatype === 2304) return `RGB/RGBA NIfTI-${version} datatype (${datatype}) is not supported in QC thumbnails.`;
+  if (datatype === 32 || datatype === 1792 || datatype === 2048) return `Complex NIfTI-${version} datatype (${datatype}) is not supported in QC thumbnails.`;
+  return `Unsupported NIfTI-${version} datatype (${datatype}).`;
 }
 
-function deriveRasMap(mat: number[][]): ParsedHeader["rasMap"] {
-  // Find the permutation maximizing |det|-aligned axis dominance across rows (R, A, S) vs cols (i, j, k).
+function deriveRasMap(mat: number[][]): ParsedNiftiHeader["rasMap"] {
   const perms: [number, number, number][] = [
     [0, 1, 2], [0, 2, 1],
     [1, 0, 2], [1, 2, 0],
@@ -96,15 +114,18 @@ function deriveRasMap(mat: number[][]): ParsedHeader["rasMap"] {
   ];
 }
 
-function qformMatrix(
+function qformAffine(
   qb: number,
   qc: number,
   qd: number,
+  qx: number,
+  qy: number,
+  qz: number,
   qfac: number,
   px: number,
   py: number,
   pz: number,
-): number[][] {
+): [number, number, number, number][] {
   const aSq = 1 - (qb * qb + qc * qc + qd * qd);
   const qa = aSq > 0 ? Math.sqrt(aSq) : 0;
   const f = qfac < 0 ? -1 : 1;
@@ -118,110 +139,318 @@ function qformMatrix(
   const r21 = 2 * (qc * qd + qa * qb);
   const r22 = qa * qa + qd * qd - qb * qb - qc * qc;
   return [
-    [r00 * px, r01 * py, r02 * pz * f],
-    [r10 * px, r11 * py, r12 * pz * f],
-    [r20 * px, r21 * py, r22 * pz * f],
+    [r00 * px, r01 * py, r02 * pz * f, qx],
+    [r10 * px, r11 * py, r12 * pz * f, qy],
+    [r20 * px, r21 * py, r22 * pz * f, qz],
   ];
 }
 
-export function parseNifti1Header(bytes: Uint8Array): ParsedHeader {
-  if (bytes.byteLength < 348) {
-    throw new Error("File is too small to be a NIfTI-1 volume (<348 bytes).");
+/** Sniffs the first 4 bytes to identify NIfTI-1 (348) vs NIfTI-2 (540) and endianness. */
+export function sniffNiftiHeaderFormat(bytes: Uint8Array): { version: 1 | 2; headerSize: 348 | 540; littleEndian: boolean } {
+  if (bytes.byteLength < 4) {
+    throw new Error("File is too small to contain a NIfTI header (<4 bytes).");
   }
   const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-  const hdrSizeLE = dv.getInt32(0, true);
-  const hdrSizeBE = dv.getInt32(0, false);
-  let littleEndian: boolean;
-  if (hdrSizeLE === 348) {
-    littleEndian = true;
-  } else if (hdrSizeBE === 348) {
-    littleEndian = false;
-  } else if (hdrSizeLE === 540 || hdrSizeBE === 540) {
-    throw new Error("NIfTI-2 files are not supported in QC thumbnails (open in NiiVue instead).");
-  } else {
-    throw new Error(`Invalid NIfTI-1 header size (${hdrSizeLE}).`);
+  const le = dv.getInt32(0, true);
+  const be = dv.getInt32(0, false);
+  if (le === 348) return { version: 1, headerSize: 348, littleEndian: true };
+  if (be === 348) return { version: 1, headerSize: 348, littleEndian: false };
+  if (le === 540) return { version: 2, headerSize: 540, littleEndian: true };
+  if (be === 540) return { version: 2, headerSize: 540, littleEndian: false };
+  throw new Error(`Invalid NIfTI header size (${le}).`);
+}
+
+function safeBigIntToNumber(val: bigint, label: string, min: bigint, max: bigint): number {
+  if (val < min || val > max) {
+    throw new Error(`NIfTI-2 ${label} (${val.toString()}) is out of safe bounds.`);
+  }
+  return Number(val);
+}
+
+/** Parses either a NIfTI-1 (348-byte) or NIfTI-2 (540-byte) single-file header. */
+export function parseNiftiHeader(bytes: Uint8Array): ParsedNiftiHeader {
+  const sniff = sniffNiftiHeaderFormat(bytes);
+  if (bytes.byteLength < sniff.headerSize) {
+    throw new Error(`File is too small to be a NIfTI-${sniff.version} volume (<${sniff.headerSize} bytes).`);
+  }
+  const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const le = sniff.littleEndian;
+
+  if (sniff.version === 1) {
+    const magic = String.fromCharCode(bytes[344], bytes[345], bytes[346]);
+    if (magic !== "n+1" && magic !== "ni1") {
+      throw new Error(`Unsupported NIfTI-1 magic "${magic}" (expected n+1).`);
+    }
+    if (magic === "ni1") {
+      throw new Error("Dual-file .hdr/.img pairs are not supported in QC thumbnails (open in NiiVue instead).");
+    }
+
+    const ndim = dv.getInt16(40, le);
+    if (ndim < 2 || ndim > 7) {
+      throw new Error(`Invalid NIfTI-1 dimension count (${ndim}).`);
+    }
+    const nx = Math.max(1, dv.getInt16(42, le));
+    const ny = Math.max(1, dv.getInt16(44, le));
+    const nz = ndim >= 3 ? Math.max(1, dv.getInt16(46, le)) : 1;
+    const nt = ndim >= 4 ? Math.max(1, dv.getInt16(48, le)) : 1;
+    if (nx > 4096 || ny > 4096 || nz > 4096) {
+      throw new Error(`Unreasonable NIfTI-1 dimensions (${nx}×${ny}×${nz}).`);
+    }
+
+    const datatype = dv.getInt16(70, le);
+    const bitpix = dv.getInt16(72, le);
+    const bytesPerVoxel = bytesPerVoxelForDatatype(datatype);
+    if (!bytesPerVoxel) {
+      throw new Error(unsupportedDatatypeReason(datatype, 1));
+    }
+    if (bitpix > 0 && bitpix !== bytesPerVoxel * 8) {
+      throw new Error(`NIfTI-1 bitpix (${bitpix}) disagrees with datatype (${datatype}).`);
+    }
+
+    const frameBytes = nx * ny * nz * bytesPerVoxel;
+    if (!Number.isSafeInteger(frameBytes) || frameBytes <= 0 || frameBytes > MAX_FRAME0_BYTES) {
+      throw new Error(`Volume frame 0 exceeds QC thumbnail memory cap (${Math.round(frameBytes / (1024 * 1024))} MiB > 128 MiB).`);
+    }
+
+    const rawOffset = dv.getFloat32(108, le);
+    const voxOffset = Number.isFinite(rawOffset) && rawOffset >= 348 ? Math.floor(rawOffset) : 352;
+    if (voxOffset > 352 + MAX_EXTENSION_BYTES) {
+      throw new Error(`NIfTI-1 vox_offset (${voxOffset}) exceeds supported header extension cap.`);
+    }
+
+    const qfac = dv.getFloat32(76, le);
+    const px = Math.abs(dv.getFloat32(80, le)) || 1;
+    const py = Math.abs(dv.getFloat32(84, le)) || 1;
+    const pz = Math.abs(dv.getFloat32(88, le)) || 1;
+    const spatialUnits = bytes[123] & 0x07;
+
+    const rawSlope = dv.getFloat32(112, le);
+    const rawInter = dv.getFloat32(116, le);
+    const hasScale = Number.isFinite(rawSlope) && rawSlope !== 0;
+    const slope = hasScale ? rawSlope : 1;
+    const inter = hasScale && Number.isFinite(rawInter) ? rawInter : 0;
+
+    const qformCode = dv.getInt16(252, le);
+    const sformCode = dv.getInt16(254, le);
+    let affine: ParsedNiftiHeader["affine"];
+    let rasMap: ParsedNiftiHeader["rasMap"];
+    if (sformCode > 0) {
+      const mat: [number, number, number, number][] = [
+        [dv.getFloat32(280, le), dv.getFloat32(284, le), dv.getFloat32(288, le), dv.getFloat32(292, le)],
+        [dv.getFloat32(296, le), dv.getFloat32(300, le), dv.getFloat32(304, le), dv.getFloat32(308, le)],
+        [dv.getFloat32(312, le), dv.getFloat32(316, le), dv.getFloat32(320, le), dv.getFloat32(324, le)],
+      ];
+      if (mat.every((row) => row.every((v) => Number.isFinite(v)))) {
+        affine = mat;
+        rasMap = deriveRasMap(mat);
+      }
+    } else if (qformCode > 0) {
+      const qb = dv.getFloat32(256, le);
+      const qc = dv.getFloat32(260, le);
+      const qd = dv.getFloat32(264, le);
+      const qx = dv.getFloat32(268, le);
+      const qy = dv.getFloat32(272, le);
+      const qz = dv.getFloat32(276, le);
+      if ([qb, qc, qd, qx, qy, qz].every((v) => Number.isFinite(v))) {
+        affine = qformAffine(qb, qc, qd, qx, qy, qz, qfac, px, py, pz);
+        rasMap = deriveRasMap(affine);
+      }
+    }
+
+    return {
+      version: 1,
+      headerSize: 348,
+      littleEndian: le,
+      nx,
+      ny,
+      nz,
+      nt,
+      datatype,
+      bitpix,
+      bytesPerVoxel,
+      voxOffset,
+      pixdim: [px, py, pz],
+      spatialUnits,
+      slope,
+      inter,
+      affine,
+      rasMap,
+    };
   }
 
-  const magic = String.fromCharCode(bytes[344], bytes[345], bytes[346]);
-  if (magic !== "n+1" && magic !== "ni1") {
-    throw new Error(`Unsupported NIfTI magic "${magic}" (expected n+1).`);
+  // NIfTI-2 (540-byte header per nifti2.h)
+  // Full 8-byte magic at bytes 4..11: single-file = "n+2\0\r\n\x1a\n"
+  const magic8 = bytes.subarray(4, 12);
+  const expectedSingle = [0x6e, 0x2b, 0x32, 0x00, 0x0d, 0x0a, 0x1a, 0x0a]; // n+2\0\r\n\x1a\n
+  const expectedDual = [0x6e, 0x69, 0x32, 0x00, 0x0d, 0x0a, 0x1a, 0x0a];   // ni2\0\r\n\x1a\n
+  const isSingle = expectedSingle.every((b, idx) => magic8[idx] === b);
+  const isDual = expectedDual.every((b, idx) => magic8[idx] === b);
+  if (isDual) {
+    throw new Error("Dual-file NIfTI-2 .hdr/.img pairs are not supported in QC thumbnails.");
   }
-  if (magic === "ni1") {
-    throw new Error("Dual-file .hdr/.img pairs are not supported in QC thumbnails (open in NiiVue instead).");
-  }
-
-  const ndim = dv.getInt16(40, littleEndian);
-  if (ndim < 2 || ndim > 7) {
-    throw new Error(`Invalid NIfTI-1 dimension count (${ndim}).`);
-  }
-  const nx = Math.max(1, dv.getInt16(42, littleEndian));
-  const ny = Math.max(1, dv.getInt16(44, littleEndian));
-  const nz = ndim >= 3 ? Math.max(1, dv.getInt16(46, littleEndian)) : 1;
-  const nt = ndim >= 4 ? Math.max(1, dv.getInt16(48, littleEndian)) : 1;
-  if (nx > 4096 || ny > 4096 || nz > 4096) {
-    throw new Error(`Unreasonable NIfTI-1 dimensions (${nx}×${ny}×${nz}).`);
+  if (!isSingle) {
+    throw new Error("Invalid NIfTI-2 8-byte magic string (expected n+2\\0\\r\\n\\x1a\\n).");
   }
 
-  const datatype = dv.getInt16(70, littleEndian);
+  const datatype = dv.getInt16(12, le);
+  const bitpix = dv.getInt16(14, le);
   const bytesPerVoxel = bytesPerVoxelForDatatype(datatype);
   if (!bytesPerVoxel) {
-    throw new Error(unsupportedDatatypeReason(datatype));
+    throw new Error(unsupportedDatatypeReason(datatype, 2));
+  }
+  if (bitpix > 0 && bitpix !== bytesPerVoxel * 8) {
+    throw new Error(`NIfTI-2 bitpix (${bitpix}) disagrees with datatype (${datatype}).`);
   }
 
-  const frameBytes = nx * ny * nz * bytesPerVoxel;
-  if (!Number.isSafeInteger(frameBytes) || frameBytes <= 0 || frameBytes > MAX_FRAME0_BYTES) {
-    throw new Error(`Volume frame 0 exceeds QC thumbnail memory cap (${Math.round(frameBytes / (1024 * 1024))} MiB > 128 MiB).`);
+  const ndimBig = dv.getBigInt64(16, le);
+  const ndim = safeBigIntToNumber(ndimBig, "dim[0]", 2n, 7n);
+  const intentCode = dv.getInt32(504, le);
+  if (intentCode >= 3000 && intentCode <= 3099) {
+    throw new Error(`CIFTI-2 files (intent_code=${intentCode}) are not volumetric images and cannot be shown in QC thumbnails.`);
   }
 
-  const rawOffset = dv.getFloat32(108, littleEndian);
-  const voxOffset = Number.isFinite(rawOffset) && rawOffset >= 348 ? Math.floor(rawOffset) : 352;
+  const nxBig = dv.getBigInt64(24, le);
+  const nyBig = dv.getBigInt64(32, le);
+  const nzBig = ndim >= 3 ? dv.getBigInt64(40, le) : 1n;
+  const ntBig = ndim >= 4 ? dv.getBigInt64(48, le) : 1n;
+  if (nxBig === 1n && nyBig === 1n && nzBig === 1n && ndim >= 5) {
+    throw new Error("CIFTI-2 / non-spatial 1×1×1 NIfTI-2 matrix files are not supported in QC thumbnails.");
+  }
+  const nx = safeBigIntToNumber(nxBig, "dim[1]", 1n, 4096n);
+  const ny = safeBigIntToNumber(nyBig, "dim[2]", 1n, 4096n);
+  const nz = safeBigIntToNumber(nzBig, "dim[3]", 1n, 4096n);
+  const nt = safeBigIntToNumber(ntBig, "dim[4]", 1n, 1_000_000n);
 
-  const qfac = dv.getFloat32(76, littleEndian);
-  const px = Math.abs(dv.getFloat32(80, littleEndian)) || 1;
-  const py = Math.abs(dv.getFloat32(84, littleEndian)) || 1;
-  const pz = Math.abs(dv.getFloat32(88, littleEndian)) || 1;
+  const frameBytesBig = BigInt(nx) * BigInt(ny) * BigInt(nz) * BigInt(bytesPerVoxel);
+  if (frameBytesBig <= 0n || frameBytesBig > BigInt(MAX_FRAME0_BYTES)) {
+    throw new Error(`NIfTI-2 frame 0 exceeds QC thumbnail memory cap (>128 MiB).`);
+  }
 
-  const rawSlope = dv.getFloat32(112, littleEndian);
-  const rawInter = dv.getFloat32(116, littleEndian);
+  const voxOffsetBig = dv.getBigInt64(168, le);
+  if (voxOffsetBig < 544n) {
+    throw new Error(`Invalid NIfTI-2 single-file vox_offset (${voxOffsetBig.toString()} < 544).`);
+  }
+  const voxOffset = safeBigIntToNumber(
+    voxOffsetBig,
+    "vox_offset",
+    544n,
+    BigInt(544 + MAX_EXTENSION_BYTES),
+  );
+  const totalEndBig = voxOffsetBig + frameBytesBig;
+  if (totalEndBig > BigInt(Number.MAX_SAFE_INTEGER)) {
+    throw new Error("NIfTI-2 voxel offset + frame size exceeds JS safe integer range.");
+  }
+
+  const qfac = dv.getFloat64(104, le);
+  const px = Math.abs(dv.getFloat64(112, le)) || 1;
+  const py = Math.abs(dv.getFloat64(120, le)) || 1;
+  const pz = Math.abs(dv.getFloat64(128, le)) || 1;
+  const spatialUnits = dv.getInt32(500, le) & 0x07;
+
+  const rawSlope = dv.getFloat64(176, le);
+  const rawInter = dv.getFloat64(184, le);
   const hasScale = Number.isFinite(rawSlope) && rawSlope !== 0;
   const slope = hasScale ? rawSlope : 1;
   const inter = hasScale && Number.isFinite(rawInter) ? rawInter : 0;
 
-  const qformCode = dv.getInt16(252, littleEndian);
-  const sformCode = dv.getInt16(254, littleEndian);
-  let rasMap: ParsedHeader["rasMap"];
+  const qformCode = dv.getInt32(344, le);
+  const sformCode = dv.getInt32(348, le);
+  let affine: ParsedNiftiHeader["affine"];
+  let rasMap: ParsedNiftiHeader["rasMap"];
   if (sformCode > 0) {
-    const mat = [
-      [dv.getFloat32(280, littleEndian), dv.getFloat32(284, littleEndian), dv.getFloat32(288, littleEndian)],
-      [dv.getFloat32(296, littleEndian), dv.getFloat32(300, littleEndian), dv.getFloat32(304, littleEndian)],
-      [dv.getFloat32(312, littleEndian), dv.getFloat32(316, littleEndian), dv.getFloat32(320, littleEndian)],
+    const mat: [number, number, number, number][] = [
+      [dv.getFloat64(400, le), dv.getFloat64(408, le), dv.getFloat64(416, le), dv.getFloat64(424, le)],
+      [dv.getFloat64(432, le), dv.getFloat64(440, le), dv.getFloat64(448, le), dv.getFloat64(456, le)],
+      [dv.getFloat64(464, le), dv.getFloat64(472, le), dv.getFloat64(480, le), dv.getFloat64(488, le)],
     ];
     if (mat.every((row) => row.every((v) => Number.isFinite(v)))) {
+      affine = mat;
       rasMap = deriveRasMap(mat);
     }
   } else if (qformCode > 0) {
-    const qb = dv.getFloat32(256, littleEndian);
-    const qc = dv.getFloat32(260, littleEndian);
-    const qd = dv.getFloat32(264, littleEndian);
-    if (Number.isFinite(qb) && Number.isFinite(qc) && Number.isFinite(qd)) {
-      rasMap = deriveRasMap(qformMatrix(qb, qc, qd, qfac, px, py, pz));
+    const qb = dv.getFloat64(352, le);
+    const qc = dv.getFloat64(360, le);
+    const qd = dv.getFloat64(368, le);
+    const qx = dv.getFloat64(376, le);
+    const qy = dv.getFloat64(384, le);
+    const qz = dv.getFloat64(392, le);
+    if ([qb, qc, qd, qx, qy, qz].every((v) => Number.isFinite(v))) {
+      affine = qformAffine(qb, qc, qd, qx, qy, qz, qfac, px, py, pz);
+      rasMap = deriveRasMap(affine);
     }
   }
 
   return {
-    littleEndian,
+    version: 2,
+    headerSize: 540,
+    littleEndian: le,
     nx,
     ny,
     nz,
     nt,
     datatype,
+    bitpix,
     bytesPerVoxel,
     voxOffset,
     pixdim: [px, py, pz],
+    spatialUnits,
     slope,
     inter,
+    affine,
     rasMap,
   };
+}
+
+/** Backwards-compatible alias exporting NIfTI-1/2 header parsing. */
+export const parseNifti1Header = parseNiftiHeader;
+
+/**
+ * Verifies that an overlay volume shares exact voxel grid dimensions, spatial units,
+ * and voxel-to-world affine geometry with the base volume within tolerance (`1e-3`).
+ */
+export function checkOverlayGeometry(
+  base: ParsedNiftiHeader,
+  overlay: ParsedNiftiHeader,
+  tolerance = AFFINE_TOLERANCE,
+): { ok: true } | { ok: false; reason: string } {
+  if (base.nx !== overlay.nx || base.ny !== overlay.ny || base.nz !== overlay.nz) {
+    return {
+      ok: false,
+      reason: `Dimensions differ (${overlay.nx}×${overlay.ny}×${overlay.nz} vs ${base.nx}×${base.ny}×${base.nz}).`,
+    };
+  }
+  if (base.spatialUnits !== overlay.spatialUnits) {
+    return {
+      ok: false,
+      reason: `Spatial units differ (${overlay.spatialUnits} vs ${base.spatialUnits}).`,
+    };
+  }
+  if (!base.affine || !overlay.affine) {
+    return {
+      ok: false,
+      reason: "Overlay rejected because base or overlay volume has no sform/qform voxel-to-world affine.",
+    };
+  }
+  for (let r = 0; r < 3; r++) {
+    for (let c = 0; c < 4; c++) {
+      const diff = Math.abs(base.affine[r][c] - overlay.affine[r][c]);
+      if (!Number.isFinite(diff) || diff > tolerance) {
+        return {
+          ok: false,
+          reason: `Voxel-to-world affine mismatch at (${r},${c}) (diff=${diff.toFixed(4)} > ${tolerance}).`,
+        };
+      }
+    }
+  }
+  return { ok: true };
+}
+
+/** Infers the overlay mask threshold rule from BIDS/Neurodesk filename conventions. */
+export function classifyOverlayRule(path: string): OverlayRule {
+  const lower = path.toLowerCase();
+  if (/_probseg\.nii(?:\.gz)?$/.test(lower)) return "probseg";
+  if (/_dseg\.nii(?:\.gz)?$/.test(lower)) return "dseg";
+  return "mask";
 }
 
 function readVoxel(dv: DataView, byteOffset: number, datatype: number, le: boolean): number {
@@ -238,18 +467,13 @@ function readVoxel(dv: DataView, byteOffset: number, datatype: number, le: boole
   }
 }
 
-/**
- * Reads only header + frame 0 from an uncompressed `.nii` or compressed `.nii.gz`
- * via bounded `bridge.readRange(...)` calls, aborting gzip decompression early once
- * frame 0 is complete.
- */
 async function computeContentFingerprint(
   fileSize: number,
   headerBytes: Uint8Array,
   frameBytes: Uint8Array,
 ): Promise<string> {
-  // Deterministic content fingerprint over file size + 348-byte NIfTI header + frame 0 bytes.
-  // Detects same-size/same-millisecond voxel edits while remaining stable across OPFS restores.
+  // Deterministic content fingerprint over file size + NIfTI header (348 bytes for NIfTI-1,
+  // 540 bytes for NIfTI-2) + frame 0 bytes. Preserves exact NIfTI-1 fingerprints!
   if (typeof globalThis.crypto?.subtle?.digest === "function") {
     const combined = new Uint8Array(8 + headerBytes.byteLength + frameBytes.byteLength);
     const dv = new DataView(combined.buffer);
@@ -279,26 +503,25 @@ async function readBoundedFrame0(
   path: string,
   fileSize: number,
   isCancelled: () => boolean,
-): Promise<{ header: ParsedHeader; headerBytes: Uint8Array; frameBytes: Uint8Array }> {
-  const headProbe = await bridge.readRange(path, 0, Math.min(352, fileSize));
+): Promise<{ header: ParsedNiftiHeader; headerBytes: Uint8Array; frameBytes: Uint8Array }> {
+  const headProbe = await bridge.readRange(path, 0, Math.min(544, fileSize));
   if (isCancelled()) throw new Error("Cancelled");
   const isGzip = headProbe.byteLength >= 2 && headProbe[0] === 0x1f && headProbe[1] === 0x8b;
 
   if (!isGzip) {
-    const header = parseNifti1Header(headProbe);
+    const header = parseNiftiHeader(headProbe);
     const need = header.nx * header.ny * header.nz * header.bytesPerVoxel;
     if (header.voxOffset + need > fileSize) {
-      throw new Error(`Truncated NIfTI-1 volume (need ${header.voxOffset + need} bytes, got ${fileSize}).`);
+      throw new Error(`Truncated NIfTI-${header.version} volume (need ${header.voxOffset + need} bytes, got ${fileSize}).`);
     }
     const frameBytes = await bridge.readRange(path, header.voxOffset, need);
     if (isCancelled()) throw new Error("Cancelled");
     if (frameBytes.byteLength < need) {
-      throw new Error("Truncated NIfTI-1 voxel payload.");
+      throw new Error(`Truncated NIfTI-${header.version} voxel payload.`);
     }
-    return { header, headerBytes: headProbe.subarray(0, 348), frameBytes };
+    return { header, headerBytes: headProbe.subarray(0, header.headerSize), frameBytes };
   }
 
-  // Stream compressed chunks through DecompressionStream("gzip") and stop as soon as frame 0 finishes.
   const ds = new DecompressionStream("gzip");
   const writer = ds.writable.getWriter();
   const reader = ds.readable.getReader();
@@ -330,9 +553,23 @@ async function readBoundedFrame0(
 
   const chunks: Uint8Array[] = [];
   let total = 0;
-  let header: ParsedHeader | undefined;
+  let expectedHeaderSize: 348 | 540 | undefined;
+  let header: ParsedNiftiHeader | undefined;
   let headerBytes: Uint8Array | undefined;
-  let targetBytes = MAX_FRAME0_BYTES + 4096;
+  const hardCap = MAX_FRAME0_BYTES + MAX_EXTENSION_BYTES + 4096;
+  let targetBytes = hardCap;
+
+  const copyPrefix = (len: number): Uint8Array => {
+    const buf = new Uint8Array(len);
+    let pos = 0;
+    for (const c of chunks) {
+      const take = Math.min(len - pos, c.byteLength);
+      buf.set(c.subarray(0, take), pos);
+      pos += take;
+      if (pos >= len) break;
+    }
+    return buf;
+  };
 
   try {
     for (;;) {
@@ -345,18 +582,21 @@ async function readBoundedFrame0(
       chunks.push(value);
       total += value.byteLength;
 
-      if (!header && total >= 352) {
-        const hdrBuf = new Uint8Array(352);
-        let pos = 0;
-        for (const c of chunks) {
-          const take = Math.min(352 - pos, c.byteLength);
-          hdrBuf.set(c.subarray(0, take), pos);
-          pos += take;
-          if (pos >= 352) break;
-        }
-        headerBytes = hdrBuf.subarray(0, 348);
-        header = parseNifti1Header(hdrBuf);
+      if (!expectedHeaderSize && total >= 4) {
+        const sniff = sniffNiftiHeaderFormat(copyPrefix(4));
+        expectedHeaderSize = sniff.headerSize;
+      }
+
+      if (!header && expectedHeaderSize && total >= expectedHeaderSize) {
+        const hdrBuf = copyPrefix(expectedHeaderSize);
+        headerBytes = hdrBuf;
+        header = parseNiftiHeader(hdrBuf);
         targetBytes = header.voxOffset + header.nx * header.ny * header.nz * header.bytesPerVoxel;
+        if (targetBytes > hardCap) {
+          stopFeeding = true;
+          await reader.cancel().catch(() => {});
+          throw new Error("Decompressed NIfTI prefix + frame 0 exceeds memory cap.");
+        }
       }
 
       if (total >= targetBytes) {
@@ -364,28 +604,26 @@ async function readBoundedFrame0(
         await reader.cancel().catch(() => {});
         break;
       }
-      if (total > MAX_FRAME0_BYTES + 65536) {
+      if (total > hardCap) {
         stopFeeding = true;
         await reader.cancel().catch(() => {});
-        throw new Error("Decompressed NIfTI-1 volume exceeded 128 MiB QC thumbnail cap.");
+        throw new Error("Decompressed NIfTI volume exceeded QC thumbnail cap.");
       }
     }
   } finally {
     stopFeeding = true;
-    // Always cancel the readable side before awaiting feedTask so writer.write() cannot block forever.
     await reader.cancel().catch(() => {});
     reader.releaseLock();
     await feedTask.catch(() => {});
   }
 
   if (feedError) throw feedError;
-  if (!header || !headerBytes) throw new Error("Gzipped NIfTI-1 file ended before 348-byte header.");
+  if (!header || !headerBytes) throw new Error("Gzipped NIfTI file ended before its header.");
   const need = header.nx * header.ny * header.nz * header.bytesPerVoxel;
   if (total < header.voxOffset + need) {
-    throw new Error("Truncated compressed NIfTI-1 volume.");
+    throw new Error(`Truncated compressed NIfTI-${header.version} volume.`);
   }
 
-  // Extract [voxOffset, voxOffset + need) directly into a single contiguous frame buffer.
   const frameBytes = new Uint8Array(need);
   let srcOff = 0;
   const wantStart = header.voxOffset;
@@ -405,21 +643,31 @@ async function readBoundedFrame0(
 }
 
 function renderOrthogonalMosaic(
-  header: ParsedHeader,
+  header: ParsedNiftiHeader,
   frameBytes: Uint8Array,
   fingerprint: string,
+  overlay?: {
+    path: string;
+    header: ParsedNiftiHeader;
+    frameBytes: Uint8Array;
+    fingerprint: string;
+    rule: OverlayRule;
+  },
+  overlayError?: string,
 ): NiftiMosaicResult {
   const { nx, ny, nz, nt, datatype, bytesPerVoxel, littleEndian, slope, inter, pixdim, rasMap } = header;
   const dv = new DataView(frameBytes.buffer, frameBytes.byteOffset, frameBytes.byteLength);
+  const ovDv = overlay
+    ? new DataView(overlay.frameBytes.buffer, overlay.frameBytes.byteOffset, overlay.frameBytes.byteLength)
+    : undefined;
   const dimsArr: [number, number, number] = [nx, ny, nz];
   const strides: [number, number, number] = [1, nx, nx * ny];
 
-  // Canonical axes: when oriented via sform/qform, use RAS mapping; otherwise raw I, J, K.
   const axes: [{ axis: number; sign: 1 | -1 }, { axis: number; sign: 1 | -1 }, { axis: number; sign: 1 | -1 }] =
     rasMap ?? [{ axis: 0, sign: 1 }, { axis: 1, sign: 1 }, { axis: 2, sign: 1 }];
   const oriented = Boolean(rasMap);
 
-  const sampleAt = (r: number, a: number, s: number): number => {
+  const linearIndexAt = (r: number, a: number, s: number): number => {
     const idx = [0, 0, 0];
     const coords = [r, a, s];
     for (let k = 0; k < 3; k++) {
@@ -427,9 +675,28 @@ function renderOrthogonalMosaic(
       const len = dimsArr[axis];
       idx[axis] = sign === 1 ? coords[k] : (len - 1 - coords[k]);
     }
-    const linear = idx[0] * strides[0] + idx[1] * strides[1] + idx[2] * strides[2];
+    return idx[0] * strides[0] + idx[1] * strides[1] + idx[2] * strides[2];
+  };
+
+  const sampleAt = (r: number, a: number, s: number): number => {
+    const linear = linearIndexAt(r, a, s);
     const raw = readVoxel(dv, linear * bytesPerVoxel, datatype, littleEndian);
     return raw * slope + inter;
+  };
+
+  const sampleOverlayLabelAt = (r: number, a: number, s: number): number => {
+    if (!overlay || !ovDv) return 0;
+    const linear = linearIndexAt(r, a, s);
+    const oh = overlay.header;
+    const raw = readVoxel(ovDv, linear * oh.bytesPerVoxel, oh.datatype, oh.littleEndian);
+    const val = raw * oh.slope + oh.inter;
+    if (!Number.isFinite(val)) return 0;
+    if (overlay.rule === "probseg") return val >= 0.5 ? 1 : 0;
+    if (overlay.rule === "dseg") {
+      const lbl = Math.round(val);
+      return lbl > 0 ? lbl : 0;
+    }
+    return val > 0 ? 1 : 0;
   };
 
   const nr = dimsArr[axes[0].axis];
@@ -443,10 +710,6 @@ function renderOrthogonalMosaic(
   const midA = Math.floor(na / 2);
   const midS = Math.floor(ns / 2);
 
-  // Extract 3 mid-slices in radiological convention (matching NiiVue):
-  //   Axial:    left=R (r=nr-1) -> right=L (r=0), top=A (a=na-1) -> bottom=P (a=0)
-  //   Coronal:  left=R (r=nr-1) -> right=L (r=0), top=S (s=ns-1) -> bottom=I (s=0)
-  //   Sagittal: left=A (a=na-1) -> right=P (a=0), top=S (s=ns-1) -> bottom=I (s=0)
   const extractPlane = (
     label: string,
     w: number,
@@ -454,39 +717,41 @@ function renderOrthogonalMosaic(
     aspectW: number,
     aspectH: number,
     edges: NiftiSliceEdges | undefined,
-    getter: (x: number, y: number) => number,
+    coords: (x: number, y: number) => [number, number, number],
   ) => {
     const vals = new Float32Array(w * h);
+    const overlayLabels = overlay ? new Int32Array(w * h) : undefined;
     for (let y = 0; y < h; y++) {
-      // Flip vertical row so Superior / Anterior is at top of canvas.
       const vy = h - 1 - y;
       for (let x = 0; x < w; x++) {
-        vals[y * w + x] = getter(x, vy);
+        const [r, a, s] = coords(x, vy);
+        const off = y * w + x;
+        vals[off] = sampleAt(r, a, s);
+        if (overlayLabels) overlayLabels[off] = sampleOverlayLabelAt(r, a, s);
       }
     }
-    return { label, w, h, aspectW, aspectH, edges, vals };
+    return { label, w, h, aspectW, aspectH, edges, vals, overlayLabels };
   };
 
   const pAxial = extractPlane(
     oriented ? "Axial (R→L)" : "I–J (unoriented)",
     nr, na, nr * pr, na * pa,
     oriented ? { left: "R", right: "L", top: "A", bottom: "P" } : undefined,
-    (x, y) => sampleAt(oriented ? nr - 1 - x : x, y, midS),
+    (x, y) => [oriented ? nr - 1 - x : x, y, midS],
   );
   const pCoronal = extractPlane(
     oriented ? "Coronal (R→L)" : "I–K (unoriented)",
     nr, ns, nr * pr, ns * ps,
     oriented ? { left: "R", right: "L", top: "S", bottom: "I" } : undefined,
-    (x, y) => sampleAt(oriented ? nr - 1 - x : x, midA, y),
+    (x, y) => [oriented ? nr - 1 - x : x, midA, y],
   );
   const pSagittal = extractPlane(
     oriented ? "Sagittal (A→P)" : "J–K (unoriented)",
     na, ns, na * pa, ns * ps,
     oriented ? { left: "A", right: "P", top: "S", bottom: "I" } : undefined,
-    (x, y) => sampleAt(midR, oriented ? na - 1 - x : x, y),
+    (x, y) => [midR, oriented ? na - 1 - x : x, y],
   );
 
-  // Robust 2%–98% window over finite nonzero slice voxels (falling back to all finite voxels).
   const nonzero: number[] = [];
   const allFinite: number[] = [];
   for (const p of [pAxial, pCoronal, pSagittal]) {
@@ -538,17 +803,25 @@ function renderOrthogonalMosaic(
       aspectH: p.aspectH,
       rgba,
       edges: p.edges,
+      overlayLabels: p.overlayLabels,
     };
   };
 
   return {
+    version: header.version,
     dims: [nx, ny, nz],
     frames: nt,
     voxelMm: pixdim,
+    spatialUnits: header.spatialUnits,
     oriented,
+    affine: header.affine,
     windowMin,
     windowMax,
     fingerprint,
+    overlayPath: overlay?.path,
+    overlayFingerprint: overlay?.fingerprint,
+    overlayRule: overlay?.rule,
+    overlayError,
     planes: [toRgba(pAxial), toRgba(pCoronal), toRgba(pSagittal)],
   };
 }
@@ -558,10 +831,47 @@ export async function renderNiftiMosaicFromWorkspace(
   path: string,
   fileSize: number,
   isCancelled: () => boolean,
+  overlaySpec?: { path: string; size: number },
 ): Promise<NiftiMosaicResult> {
   const { header, headerBytes, frameBytes } = await readBoundedFrame0(bridge, path, fileSize, isCancelled);
   if (isCancelled()) throw new Error("Cancelled");
   const fingerprint = await computeContentFingerprint(fileSize, headerBytes, frameBytes);
   if (isCancelled()) throw new Error("Cancelled");
-  return renderOrthogonalMosaic(header, frameBytes, fingerprint);
+
+  let verifiedOverlay:
+    | {
+        path: string;
+        header: ParsedNiftiHeader;
+        frameBytes: Uint8Array;
+        fingerprint: string;
+        rule: OverlayRule;
+      }
+    | undefined;
+  let overlayError: string | undefined;
+
+  if (overlaySpec) {
+    try {
+      const ov = await readBoundedFrame0(bridge, overlaySpec.path, overlaySpec.size, isCancelled);
+      if (isCancelled()) throw new Error("Cancelled");
+      const geom = checkOverlayGeometry(header, ov.header);
+      if (!geom.ok) {
+        overlayError = geom.reason;
+      } else {
+        const ovFp = await computeContentFingerprint(overlaySpec.size, ov.headerBytes, ov.frameBytes);
+        if (isCancelled()) throw new Error("Cancelled");
+        verifiedOverlay = {
+          path: overlaySpec.path,
+          header: ov.header,
+          frameBytes: ov.frameBytes,
+          fingerprint: ovFp,
+          rule: classifyOverlayRule(overlaySpec.path),
+        };
+      }
+    } catch (err) {
+      if (isCancelled()) throw err;
+      overlayError = err instanceof Error ? err.message : String(err);
+    }
+  }
+
+  return renderOrthogonalMosaic(header, frameBytes, fingerprint, verifiedOverlay, overlayError);
 }

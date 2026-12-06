@@ -1338,6 +1338,9 @@ def test_opfs_and_cvmfs_budget(
 
     # 4. Cross-view handoff via View Switcher: jupyter.html -> containers.html (flushing dirty file automatically!)
     write_workspace_text(page, "handoff_j2c.txt", "from-jupyter-to-containers")
+    if skip_vm:
+        # Defer Linux VM / CVMFS boot in Containers so --skip-vm stays 100% hermetic.
+        page.evaluate("() => sessionStorage.setItem('neurodesk.noboot', '1')")
     page.locator("details.view-switcher summary").click()
     page.locator("details.view-switcher .view-links a:has-text('Containers')").click()
     page.wait_for_url("**/containers.html*", timeout=30000)
@@ -1703,10 +1706,274 @@ def test_pipeline_qc_and_eeg(page: Page, lab: Frame, skip_vm: bool) -> None:
     print("  ✓ Native EEG Viewer (EDF+ TAL, BDF 24-bit/Status, BrainVision MUX/VEC, 1-based markers, CAR) passed")
 
 
+def make_synthetic_nifti2(srow_x: tuple[float, float, float, float] = (2.0, 0.0, 0.0, -8.0), fill: float = 50.0) -> bytes:
+    """Creates a minimal valid 8x8x8 float32 NIfTI-2 single-file volume."""
+    nx, ny, nz = 8, 8, 8
+    hdr = bytearray(544)
+    struct.pack_into("<i", hdr, 0, 540)
+    hdr[4:12] = b"n+2\x00\r\n\x1a\n"
+    struct.pack_into("<hh", hdr, 12, 16, 32)  # FLOAT32, bitpix=32
+    struct.pack_into("<8q", hdr, 16, 3, nx, ny, nz, 1, 1, 1, 1)
+    struct.pack_into("<8d", hdr, 104, 1.0, 2.0, 2.0, 2.0, 0.0, 0.0, 0.0, 0.0)
+    struct.pack_into("<q", hdr, 168, 544)  # vox_offset
+    struct.pack_into("<dd", hdr, 176, 1.0, 0.0)  # scl_slope, scl_inter
+    struct.pack_into("<ii", hdr, 344, 0, 1)  # qform_code=0, sform_code=1
+    struct.pack_into("<4d", hdr, 400, *srow_x)
+    struct.pack_into("<4d", hdr, 432, 0.0, 2.0, 0.0, -8.0)
+    struct.pack_into("<4d", hdr, 464, 0.0, 0.0, 2.0, -8.0)
+    struct.pack_into("<i", hdr, 500, 2)  # mm
+    voxels = [fill if (2 <= ix <= 5 and 2 <= iy <= 5 and 2 <= iz <= 5) else 0.0
+              for iz in range(nz) for iy in range(ny) for ix in range(nx)]
+    return bytes(hdr) + struct.pack(f"<{len(voxels)}f", *voxels)
+
+
+def make_synthetic_bids_eeg_edf() -> bytes:
+    """Creates a 4-channel 10-20 BIDS EDF (Fp1, F7, T3, T5 @ 256 Hz, 4s) with 10 Hz alpha + 60 Hz line noise."""
+    fs = 256
+    n_rec = 4
+    labels = ["EEG Fp1-REF", "EEG F7-REF", "EEG T3-REF", "EEG T5-REF"]
+    n_ch = len(labels)
+
+    def pad(s: str, n: int) -> bytes:
+        return s.encode("ascii")[:n].ljust(n, b" ")
+
+    hdr = bytearray()
+    hdr += pad("0", 8) + pad("sub-01", 80) + pad("Startdate 01-JAN-2026 smoke", 80)
+    hdr += pad("01.01.26", 8) + pad("00.00.00", 8)
+    hdr += pad(str(256 + n_ch * 256), 8) + pad("EDF+C", 44)
+    hdr += pad(str(n_rec), 8) + pad("1", 8) + pad(str(n_ch), 4)
+    for lbl in labels:
+        hdr += pad(lbl, 16)
+    for _ in labels:
+        hdr += pad("AgAgCl", 80)
+    for _ in labels:
+        hdr += pad("uV", 8)
+    for _ in labels:
+        hdr += pad("-1000", 8)
+    for _ in labels:
+        hdr += pad("1000", 8)
+    for _ in labels:
+        hdr += pad("-32768", 8)
+    for _ in labels:
+        hdr += pad("32767", 8)
+    for _ in labels:
+        hdr += pad("None", 80)
+    for _ in labels:
+        hdr += pad(str(fs), 8)
+    for _ in labels:
+        hdr += pad("", 32)
+
+    body = bytearray()
+    for rec in range(n_rec):
+        for ch_i in range(n_ch):
+            for s in range(fs):
+                t = rec + s / fs
+                val = (
+                    (40.0 * (1.0 + 0.1 * ch_i)) * math.sin(2.0 * math.pi * 10.0 * t)
+                    + 25.0 * math.sin(2.0 * math.pi * 60.0 * t)
+                    + 50.0
+                )
+                dig = max(-32768, min(32767, int(round(val / 1000.0 * 32767.0))))
+                body += struct.pack("<h", dig)
+    return bytes(hdr) + bytes(body)
+
+
+def test_wave_de_features(
+    page: Page,
+    lab: Frame,
+    url: str,
+    browser: object,
+    on_console: object,
+    page_errors: list[str],
+    skip_vm: bool,
+) -> None:
+    print("[7/7] Testing Wave D/E: EEG v2 (DSP/Bipolar/PSD/BIDS), QC v2 (NIfTI-2/Overlay/Keys), #pipeline= sharing, Tutorials 04-05…")
+
+    # 1. Tutorials catalog must include Tutorials 04 & 05
+    tuts = page.evaluate("() => window.__neurodesk.tutorials().map(t => t.id)")
+    assert "pipeline-qc" in tuts and "eeg-bids" in tuts, f"Missing Wave E tutorials: {tuts}"
+
+    # 2. EEG Viewer v2: BIDS *_events.tsv + Bipolar 10-20 + Butterworth HP/Notch + Welch PSD peak @ 10 Hz
+    write_workspace_bytes(page, "sub-01_task-rest_eeg.edf", make_synthetic_bids_eeg_edf())
+    write_workspace_text(
+        page,
+        "sub-01_task-rest_events.tsv",
+        "onset\tduration\ttrial_type\n1.0\t0.5\teyes_closed\n2.5\tn/a\tstim_b\n",
+    )
+    lab.locator("[data-id='filebrowser']").first.click()
+    lab.locator("[title='Refresh File List'], [data-command='filebrowser:refresh']").first.click()
+    page.wait_for_timeout(400)
+
+    item = lab.locator(".jp-DirListing-item:has-text('sub-01_task-rest_eeg.edf')").first
+    item.wait_for(state="visible", timeout=15000)
+    item.dblclick()
+    viewer = lab.locator(".nd-eeg-viewer[data-eeg-state]:visible").first
+    viewer.wait_for(state="visible", timeout=15000)
+    page.wait_for_timeout(300)
+
+    st_bids = json.loads(viewer.get_attribute("data-eeg-state") or "{}")
+    assert st_bids["bidsEventsPath"] == "sub-01_task-rest_events.tsv", f"BIDS events sidecar not loaded: {st_bids}"
+    assert any(m["label"] == "eyes_closed" and m["source"] == "bids" for m in st_bids["markers"]), (
+        f"Missing BIDS eyes_closed event: {st_bids['markers']}"
+    )
+
+    # Enable HP 0.5 Hz + Notch 60 Hz + Bipolar 10-20 + PSD drawer
+    viewer.locator("select[aria-label='High-pass filter']").select_option("0.5")
+    viewer.locator("select[aria-label='Notch filter']").select_option("60")
+    viewer.locator("select[aria-label='Montage']").select_option("bipolar")
+    viewer.locator("button:has-text('PSD')").click()
+    page.wait_for_timeout(350)
+
+    st_v2 = json.loads(viewer.get_attribute("data-eeg-state") or "{}")
+    deriv_labels = [d["label"] for d in st_v2["derivations"]]
+    assert deriv_labels == ["Fp1-F7", "F7-T3", "T3-T5"], f"Expected 10-20 double-banana pairs, got {deriv_labels}"
+    assert st_v2["psd"] is not None, f"Expected Welch PSD summary: {st_v2}"
+    assert abs(st_v2["psd"]["peakFreqHz"] - 10.0) <= 0.6, f"Expected 10 Hz PSD peak, got {st_v2['psd']}"
+    print(f"  ✓ EEG Viewer v2 passed (BIDS events, Bipolar {deriv_labels}, HP+Notch, Welch peak {st_v2['psd']['peakFreqHz']} Hz)")
+
+    # 3. QC Gallery v2: NIfTI-2 + aligned mask overlay + misaligned translated mask refusal + keyboard shortcuts
+    write_workspace_bytes(page, "qc_v2/sub-02_T1w.nii", make_synthetic_nifti2((2.0, 0.0, 0.0, -8.0), fill=80.0))
+    write_workspace_bytes(page, "qc_v2/sub-02_T1w_mask.nii", make_synthetic_nifti2((2.0, 0.0, 0.0, -8.0), fill=1.0))
+    write_workspace_bytes(page, "qc_v2/sub-02_shifted.nii", make_synthetic_nifti2((2.0, 0.0, 0.0, -4.0), fill=1.0))
+
+    # Open QC Gallery directly on qc_v2 via Tools sidebar
+    if not lab.locator(".nd-tools-panel").first.is_visible():
+        lab.locator("[title='Neurodesk Tools & Modules']").first.click()
+    lab.locator(".nd-tools-panel button:has-text('QC Gallery')").click()
+    qc = lab.locator(".nd-qc-gallery:visible").first
+    qc.wait_for(state="visible", timeout=15000)
+    qc.locator("input[placeholder*='Folder in /data']").fill("qc_v2")
+    qc.locator("button:has-text('Scan NIfTI')").click()
+
+    t1_card = qc.locator("[data-qc-path='qc_v2/sub-02_T1w.nii']")
+    t1_card.wait_for(state="visible", timeout=15000)
+    t1_card.locator("canvas").wait_for(state="visible", timeout=15000)
+    t1_meta = t1_card.inner_text()
+    assert "NIfTI-2" in t1_meta and "mask: sub-02_T1w_mask.nii" in t1_meta, (
+        f"Expected NIfTI-2 + auto-paired aligned mask in QC card: {t1_meta!r}"
+    )
+
+    # Select the translated mask -> must refuse overlay with affine mismatch message!
+    t1_card.locator("select").select_option("qc_v2/sub-02_shifted.nii")
+    t1_card.locator(".nd-qc-overlay-error").wait_for(state="visible", timeout=15000)
+    ov_err = t1_card.locator(".nd-qc-overlay-error").inner_text()
+    assert "affine" in ov_err.lower(), f"Expected affine mismatch error, got {ov_err!r}"
+
+    # Switch back to aligned mask and test keyboard shortcut rating ('1' -> PASS) + TSV export
+    t1_card.locator("select").select_option("qc_v2/sub-02_T1w_mask.nii")
+    page.wait_for_timeout(350)
+    t1_card.click()
+    page.keyboard.press("1")
+    page.wait_for_timeout(200)
+    assert "PASS" in t1_card.inner_text().upper(), f"Keyboard shortcut '1' did not rate PASS: {t1_card.inner_text()!r}"
+
+    qc.locator("button:has-text('Export qc_ratings.tsv')").click()
+    page.wait_for_timeout(300)
+    tsv_text = page.evaluate("async () => new TextDecoder().decode(await window.__neurodesk.read('qc_v2/qc_ratings.tsv'))")
+    header_cols = tsv_text.splitlines()[0].split("\t")
+    assert header_cols[-2:] == ["overlay_path", "overlay_fingerprint"], f"Unexpected trailing TSV cols: {header_cols}"
+    assert "qc_v2/sub-02_T1w_mask.nii" in tsv_text, f"Missing overlay_path in exported TSV: {tsv_text}"
+    print("  ✓ QC Gallery v2 passed (NIfTI-2, affine-checked mask overlay, mismatch refusal, keyboard shortcuts, TSV overlay cols)")
+
+    # 4. Shareable #pipeline= fragment roundtrip (loads draft into Pipeline Builder, strips hash, never auto-runs)
+    sample_draft = json.dumps({
+        "schemaVersion": 1,
+        "name": "shared_smoke_pipe",
+        "steps": [
+            {
+                "stepId": "step-1",
+                "descriptorId": "niimath",
+                "values": {"input": "mni152.nii.gz", "operations": "-s 2", "output": "shared_out.nii.gz"},
+                "bindings": {},
+            }
+        ],
+    })
+    import base64
+    frag = base64.urlsafe_b64encode(sample_draft.encode("utf-8")).decode("ascii").rstrip("=")
+    share_ctx = browser.new_context(viewport={"width": 1440, "height": 900})
+    try:
+        if skip_vm:
+            def block_external(route: object) -> None:
+                req_url = route.request.url
+                if req_url.startswith("http://127.0.0.1:") or req_url.startswith("http://localhost:") or req_url.startswith("data:") or req_url.startswith("blob:"):
+                    route.continue_()
+                else:
+                    route.abort()
+            share_ctx.route("**/*", block_external)
+        sp = share_ctx.new_page()
+        sp.on("console", on_console)
+        sp.on("pageerror", lambda err: page_errors.append(str(err)))
+        sp.goto(f"{url}#pipeline={frag}", wait_until="domcontentloaded", timeout=60000)
+        slab = wait_for_jupyter_frame(sp, timeout_s=60.0)
+        banner = slab.locator(".nd-pipeline-import-banner:visible").first
+        banner.wait_for(state="visible", timeout=20000)
+        banner_txt = banner.inner_text()
+        assert "shared_smoke_pipe" in banner_txt and "Review" in banner_txt, f"Unexpected import banner: {banner_txt!r}"
+        assert sp.evaluate("() => location.hash") == "", "Expected #pipeline= hash to be stripped after one-shot handoff"
+        # Confirm it did NOT auto-run or create shared_out.nii.gz!
+        exists_out = sp.evaluate("async () => { try { await window.__neurodesk.stat('shared_out.nii.gz'); return true; } catch { return false; } }")
+        assert exists_out is False, "Imported pipeline must NEVER auto-run!"
+    finally:
+        share_ctx.close()
+    print("  ✓ Shareable #pipeline= draft handoff passed (validated banner, hash stripped, not auto-run)")
+
+    # 5. Live .simg SquashFS streaming + CVMFS fallback verification (live-VM mode only)
+    if not skip_vm:
+        print("  Testing live .simg SquashFS streaming (containerSource='auto') + S3-blocked CVMFS fallback…")
+        s3_206_urls: list[str] = []
+        stream_ctx = browser.new_context(viewport={"width": 1440, "height": 900})
+        try:
+            sp = stream_ctx.new_page()
+            sp.on("console", on_console)
+            sp.on("pageerror", lambda err: page_errors.append(str(err)))
+            sp.on("response", lambda r: s3_206_urls.append(r.url) if (r.status == 206 and "s3.us-east-2.amazonaws.com" in r.url) else None)
+            sp.goto(url, wait_until="domcontentloaded", timeout=60000)
+            wait_for_jupyter_frame(sp, timeout_s=60.0)
+            write_workspace_bytes(sp, "stream_test.nii", make_zero_slope_nifti())
+            before_info = sp.evaluate("async () => { await window.__neurodesk.clearArchiveRanges(); await window.__neurodesk.setContainerSource('auto'); return window.__neurodesk.storageInfo(); }")
+            res = sp.evaluate(
+                """async () => window.__neurodesk.runToolDescriptor('fsl-fslstats', {
+                  input: 'stream_test.nii', min_max: true
+                })"""
+            )
+            after_info = sp.evaluate("() => window.__neurodesk.storageInfo()")
+            assert res["exitCode"] == 0, f"Live .simg fslstats failed: {res}"
+            assert res["source"] in ("stream", "local"), f"Expected .simg source under auto, got: {res}"
+            assert len(s3_206_urls) > 0, "Expected at least one S3 HTTP 206 range response for live .simg stream"
+            assert after_info["archiveRangeEntries"] > before_info["archiveRangeEntries"], (
+                f"Expected positive archive range cache delta: {before_info} -> {after_info}"
+            )
+            print(f"    ✓ Live .simg stream verified: build={res.get('build')} source={res['source']} s3_206={len(s3_206_urls)} range_delta=+{after_info['archiveRangeEntries'] - before_info['archiveRangeEntries']}")
+        finally:
+            stream_ctx.close()
+
+        # Now test prepare-time fallback to CVMFS when S3 mirror is unreachable (fresh context, S3 aborted)
+        fb_ctx = browser.new_context(viewport={"width": 1440, "height": 900})
+        try:
+            fb_ctx.route("**/*neurocontainers.s3.us-east-2.amazonaws.com/**", lambda route: route.abort())
+            fp = fb_ctx.new_page()
+            fp.on("pageerror", lambda err: page_errors.append(str(err)))
+            fp.goto(url, wait_until="domcontentloaded", timeout=60000)
+            wait_for_jupyter_frame(fp, timeout_s=60.0)
+            write_workspace_bytes(fp, "fb_test.nii", make_zero_slope_nifti())
+            fp.evaluate("async () => { await window.__neurodesk.setContainerSource('auto'); }")
+            fb_res = fp.evaluate(
+                """async () => window.__neurodesk.runToolDescriptor('fsl-fslstats', {
+                  input: 'fb_test.nii', min_max: true
+                })"""
+            )
+            assert fb_res["exitCode"] == 0, f"Fallback fslstats failed: {fb_res}"
+            assert fb_res["source"] == "cvmfs", f"Expected prepare-time fallback to cvmfs when S3 blocked, got: {fb_res}"
+            print(f"    ✓ S3-blocked prepare-time fallback to CVMFS verified: build={fb_res.get('build')} source={fb_res['source']}")
+        finally:
+            fb_ctx.close()
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Playwright smoke suite for Neurodesk JupyterLite")
     parser.add_argument("--url", help="Existing jupyter.html URL (default: serve dist/ locally)")
     parser.add_argument("--skip-vm", action="store_true", help="Skip live Linux VM / CVMFS container tests")
+    parser.add_argument("--trace-dir", help="Optional directory to save Playwright trace, screenshot, and error log on failure")
     args = parser.parse_args()
 
     server = None
@@ -1716,6 +1983,7 @@ def main() -> int:
 
     console_errors: list[str] = []
     page_errors: list[str] = []
+    blocked_external: list[str] = []
     expected_gz_probe_404 = False
 
     def on_console(msg: object) -> None:
@@ -1734,29 +2002,87 @@ def main() -> int:
             return
         console_errors.append(text)
 
+    trace_dir = Path(args.trace_dir) if args.trace_dir else None
+    failed_exc: BaseException | None = None
+
     try:
         with sync_playwright() as p:
             browser = p.chromium.launch(headless=True)
             context = browser.new_context(viewport={"width": 1440, "height": 900})
+            if trace_dir:
+                trace_dir.mkdir(parents=True, exist_ok=True)
+                context.tracing.start(screenshots=True, snapshots=True, sources=False)
+            if args.skip_vm:
+                def hermetic_route(route: object) -> None:
+                    req_url = route.request.url
+                    if (
+                        req_url.startswith("http://127.0.0.1:")
+                        or req_url.startswith("http://localhost:")
+                        or req_url.startswith("data:")
+                        or req_url.startswith("blob:")
+                    ):
+                        route.continue_()
+                    else:
+                        blocked_external.append(req_url)
+                        route.abort()
+                context.route("**/*", hermetic_route)
+
             page = context.new_page()
             page.on("console", on_console)
             page.on("pageerror", lambda err: page_errors.append(str(err)))
 
-            print(f"Opening {url}…")
-            page.goto(url, wait_until="domcontentloaded", timeout=60000)
-            lab = wait_for_jupyter_frame(page, timeout_s=60.0)
+            try:
+                print(f"Opening {url}…")
+                page.goto(url, wait_until="domcontentloaded", timeout=60000)
+                lab = wait_for_jupyter_frame(page, timeout_s=60.0)
 
-            test_niivue_analysis_and_sync(page, lab)
-            test_local_bids_inspector(page, lab)
-            test_boutiques_descriptors(page)
-            test_pinning_and_container_stdin(page, lab, skip_vm=args.skip_vm)
-            test_pipeline_qc_and_eeg(page, lab, skip_vm=args.skip_vm)
-            test_opfs_and_cvmfs_budget(page, lab, url, on_console, page_errors, skip_vm=args.skip_vm)
-
-            browser.close()
+                test_niivue_analysis_and_sync(page, lab)
+                test_local_bids_inspector(page, lab)
+                test_boutiques_descriptors(page)
+                test_pinning_and_container_stdin(page, lab, skip_vm=args.skip_vm)
+                test_pipeline_qc_and_eeg(page, lab, skip_vm=args.skip_vm)
+                test_opfs_and_cvmfs_budget(page, lab, url, on_console, page_errors, skip_vm=args.skip_vm)
+                lab = wait_for_jupyter_frame(page, timeout_s=60.0)
+                test_wave_de_features(page, lab, url, browser, on_console, page_errors, skip_vm=args.skip_vm)
+            except BaseException as exc:
+                failed_exc = exc
+                if trace_dir:
+                    try:
+                        page.screenshot(path=str(trace_dir / "failure.png"))
+                    except Exception:
+                        pass
+                raise
+            finally:
+                if trace_dir:
+                    if failed_exc or console_errors or page_errors or blocked_external:
+                        try:
+                            context.tracing.stop(path=str(trace_dir / "trace.zip"))
+                        except Exception:
+                            pass
+                        (trace_dir / "errors.txt").write_text(
+                            "\n".join([
+                                f"exception: {failed_exc!r}",
+                                *(f"console.error: {e}" for e in console_errors),
+                                *(f"pageerror: {e}" for e in page_errors),
+                                *(f"blocked_external: {u}" for u in blocked_external),
+                            ]) + "\n",
+                            encoding="utf-8",
+                        )
+                    else:
+                        try:
+                            context.tracing.stop()
+                        except Exception:
+                            pass
+                browser.close()
     finally:
         if server is not None:
             server.shutdown()
+
+    if blocked_external:
+        print("\nFAIL: --skip-vm mode attempted external network requests:", file=sys.stderr)
+        for u in blocked_external:
+            print(f"  [external] {u}", file=sys.stderr)
+        return 1
 
     if console_errors or page_errors:
         print("\nFAIL: Browser errors detected:", file=sys.stderr)

@@ -1,0 +1,60 @@
+#!/usr/bin/env node
+/**
+ * Measures static JS preloaded/loaded on initial HTML entry points in `dist/`
+ * and enforces per-entry byte budgets so heavy optional modules (NiiVue, CodeMirror,
+ * sql.js / CVMFS / node-forge) do not regress back into initial page loads.
+ *
+ * Usage:
+ *   node scripts/check-bundles.mjs           # report + enforce budgets
+ *   node scripts/check-bundles.mjs --report  # report only
+ */
+import { existsSync, readFileSync, statSync } from "node:fs";
+import { resolve } from "node:path";
+
+const reportOnly = process.argv.includes("--report");
+const distDir = resolve(process.cwd(), "dist");
+
+// Upper bounds (kB) for uncompressed static JS referenced from each HTML entry.
+// Baseline at 5f24c4f:
+//   index.html:      1586.9 kB
+//   jupyter.html:    1713.1 kB  -> 1277.8 kB (-435.3 kB: sql.js, node-forge, CVMFS, wasmTools deferred)
+//   containers.html: 3378.9 kB  -> 2075.7 kB (-1303.2 kB: NiiVue + CodeMirror + Notebook deferred)
+//   vscode.html:    19522.0 kB  -> 18259.4 kB (-1262.6 kB: NiiVue + CodeMirror deferred)
+const BUDGETS_KB = {
+  "index.html": 1700,
+  "jupyter.html": 1350,
+  "containers.html": 2200,
+  "vscode.html": 18500,
+};
+
+let failed = false;
+
+for (const [html, budgetKb] of Object.entries(BUDGETS_KB)) {
+  const htmlPath = resolve(distDir, html);
+  if (!existsSync(htmlPath)) {
+    console.error(`Missing built entry: ${htmlPath}`);
+    process.exit(1);
+  }
+  const src = readFileSync(htmlPath, "utf8");
+  const scripts = [...new Set([...src.matchAll(/(?:src|href)="(\.\/assets\/[^"]+\.js)"/g)].map((m) => m[1]))];
+  let totalBytes = 0;
+  const rows = [];
+  for (const rel of scripts) {
+    const filePath = resolve(distDir, rel.slice(2));
+    const size = statSync(filePath).size;
+    totalBytes += size;
+    rows.push({ rel, size });
+  }
+  const totalKb = totalBytes / 1024;
+  const status = totalKb <= budgetKb ? "OK" : "OVER";
+  if (!reportOnly && totalKb > budgetKb) failed = true;
+  console.log(`${html.padEnd(16)} ${totalKb.toFixed(1).padStart(8)} kB / ${String(budgetKb).padStart(5)} kB  [${status}]`);
+  for (const r of rows.sort((a, b) => b.size - a.size).slice(0, 6)) {
+    console.log(`    ${(r.size / 1024).toFixed(1).padStart(8)} kB  ${r.rel}`);
+  }
+}
+
+if (failed) {
+  console.error("\nBundle budget check failed. Inspect static imports above.");
+  process.exit(1);
+}

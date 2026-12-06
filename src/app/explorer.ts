@@ -1,5 +1,5 @@
 import { formatSize, type Entry, type Workspace } from "./files.ts";
-import { EMPTY_NOTEBOOK } from "./notebook.ts";
+import { EMPTY_NOTEBOOK } from "./notebook-empty.ts";
 import { ask } from "./ui.ts";
 
 export interface ExplorerActions {

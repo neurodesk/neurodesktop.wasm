@@ -12,10 +12,13 @@ concurrency:
   group: github-pages
   cancel-in-progress: false
 
+env:
+  PLAYWRIGHT_VERSION: "1.65.3"
+
 jobs:
   build:
     runs-on: ubuntu-24.04-arm
-    timeout-minutes: 20
+    timeout-minutes: 25
     permissions:
       contents: read
       pages: read
@@ -40,11 +43,19 @@ jobs:
         run: |
           npm --prefix jupyter ci
           pip install -r jupyter/requirements.txt
+      - name: Typecheck and unit smoke tests
+        run: |
+          npm --prefix jupyter run check
+          npm run check
+          npm run smoke:cache
+          npm run smoke:archive
+          npm run smoke:eeg
       - name: Build the arm64 guest
         run: sh guest/build.sh
       - name: Build the static site
         run: |
           npm run build
+          node scripts/check-bundles.mjs
           node --input-type=module <<'JS'
           import { existsSync, readFileSync, statSync } from "node:fs";
           const { version, imageId, size } = JSON.parse(readFileSync("dist/images/desktop-boot.json", "utf8"));
@@ -64,8 +75,60 @@ jobs:
         with:
           path: dist
 
-  deploy:
+  verify:
     needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Download actual github-pages deployment tarball
+        uses: actions/download-artifact@v4
+        with:
+          name: github-pages
+          path: pages-artifact
+      - name: Extract github-pages tarball into dist
+        run: |
+          rm -rf dist
+          mkdir -p dist
+          tar -xf pages-artifact/artifact.tar -C dist
+          test -f dist/images/desktop-boot.json
+          test -f dist/jupyter/lab/index.html
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install Playwright
+        run: pip install "playwright==${PLAYWRIGHT_VERSION}"
+      - name: Cache Playwright Chromium
+        id: pw-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-${{ runner.arch }}-${{ env.PLAYWRIGHT_VERSION }}
+      - name: Install Playwright Chromium
+        run: |
+          if [ "${{ steps.pw-cache.outputs.cache-hit }}" != "true" ]; then
+            python -m playwright install chromium --with-deps
+          else
+            python -m playwright install-deps chromium
+          fi
+      - name: Run hermetic Playwright smoke gate on packaged dist
+        run: |
+          python scripts/smoke-jupyter.py --skip-vm --trace-dir test-artifacts/pages-verify
+      - name: Upload failure trace and logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pages-verify-artifacts
+          path: test-artifacts/pages-verify
+          if-no-files-found: ignore
+          retention-days: 7
+
+  deploy:
+    needs: [build, verify]
     runs-on: ubuntu-24.04
     permissions:
       pages: write

@@ -257,19 +257,21 @@ export class ContainerRuntime {
         const statePath = `/run/containers/${build}`;
         const hostGzip = build === niimathBuild && await installNiimathGzip(this.vm, "chroot");
 
-        // Prepare-time `.simg` archive path (when containerSourcePolicy === "auto"):
+        // Prepare-time `.simg` archive path:
+        // 1) Always check locally saved OPFS `.simg` images first (under both `cvmfs` and `auto`).
+        // 2) Only stream remote `.simg` ranges when `containerSourcePolicy === "auto"`.
         // SquashFS mounts outside `$state` at `/run/archives/<build>`; any prepare error
         // cleanly unmounts and falls back once to signed CVMFS.
-        if (this.containerSourcePolicy === "auto") {
-          const mounted = await this.archives.mount(build);
-          if (mounted) {
-            try {
-              await this.prepareOverlay(build, mounted.lowerdir, statePath, hostGzip);
-              this.sources.set(build, mounted.source);
-              return `${statePath}/root`;
-            } catch {
-              await this.archives.release(build).catch(() => {});
-            }
+        const mounted = await this.archives.mount(build, {
+          allowRemoteStream: this.containerSourcePolicy === "auto",
+        });
+        if (mounted) {
+          try {
+            await this.prepareOverlay(build, mounted.lowerdir, statePath, hostGzip);
+            this.sources.set(build, mounted.source);
+            return `${statePath}/root`;
+          } catch {
+            await this.archives.release(build).catch(() => {});
           }
         }
 

@@ -167,6 +167,9 @@ export function setupCacheManager(repository: string) {
       downloads.disconnect();
       library.unavailable("CVMFS is unavailable, so Neurodesk applications cannot be listed in this session.");
     },
+    vmStopped() {
+      return downloads.vmStopped();
+    },
     /** The guest application catalog is ready; launching never waits for storage. */
     desktopReady(catalog: ApplicationCatalog) { library.ready(catalog); },
     /** First cache-missed guest read inside a build's Apptainer image. */

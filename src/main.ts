@@ -117,7 +117,7 @@ async function boot(): Promise<void> {
     if (failed) return;
     failed = true;
     session.abort();
-    void vm?.stop();
+    void (vm ? vm.stop().catch(() => {}) : Promise.resolve()).finally(() => void cacheManager.vmStopped());
     status.textContent = errorText(error);
     appendLog(`\n${errorText(error)}\n`);
     progressBar.hidden = streamLabel.hidden = streamBar.hidden = true;
@@ -158,7 +158,10 @@ async function boot(): Promise<void> {
       signal: bootDeadline.signal,
       log: (message) => appendLog(`${message}\n`),
     });
-    void vm.exited.then((result) => fail(new Error(`Neurodesktop stopped (${result.reason ?? result.kind}).`)));
+    void vm.exited.then((result) => {
+      void cacheManager.vmStopped();
+      fail(new Error(`Neurodesktop stopped (${result.reason ?? result.kind}).`));
+    });
     const decoder = new TextDecoder();
     void vm.output.pipeTo(new WritableStream({
       write: (bytes) => appendLog(decoder.decode(bytes, { stream: true })),

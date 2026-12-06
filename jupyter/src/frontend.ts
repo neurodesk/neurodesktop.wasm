@@ -23,6 +23,7 @@ class ShareSessionBody extends Widget {
   private readonly _notebook: HTMLInputElement;
   private readonly _data: HTMLInputElement;
   private readonly _repo: HTMLInputElement;
+  private readonly _pipeline: HTMLInputElement;
   private readonly _preview: HTMLInputElement;
 
   constructor() {
@@ -53,6 +54,7 @@ class ShareSessionBody extends Widget {
     this._notebook = addField("Notebook URL (optional)", "https://raw.githubusercontent.com/…/demo.ipynb");
     this._data = addField("Data file URL (optional)", "https://niivue.github.io/niivue-demo-images/mni152.nii.gz");
     this._repo = addField("Git Repository URL (optional)", "https://github.com/org/repo.git");
+    this._pipeline = addField("Pipeline JSON URL (optional)", "https://raw.githubusercontent.com/…/workflow.neurodesk-pipeline.json");
 
     const previewLabel = document.createElement("div");
     previewLabel.style.cssText = "font-weight:600;margin-top:4px;";
@@ -77,6 +79,7 @@ class ShareSessionBody extends Widget {
       notebook: this._notebook.value,
       data: this._data.value,
       repo: this._repo.value,
+      pipeline: this._pipeline.value,
     });
   }
 }

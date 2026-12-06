@@ -5,8 +5,10 @@ import { Widget } from "@lumino/widgets";
 import {
   errorMessage,
   getBridge,
+  type BridgeArchiveSaveProgress,
   type BridgeCacheBudgetPreset,
   type BridgeContainerSourceMode,
+  type BridgeSavedArchive,
   type BridgeStorageSummary,
   type CatalogTool,
 } from "./bridge";
@@ -43,6 +45,9 @@ class NeurodeskToolsPanel extends Widget {
   private readonly _budgetSelect: HTMLSelectElement;
   private readonly _sourceSelect: HTMLSelectElement;
   private readonly _storageStatsEl: HTMLDivElement;
+  private readonly _savedArchivesEl: HTMLDivElement;
+  private _savedArchives: BridgeSavedArchive[] = [];
+  private _activeArchiveSaves = new Map<string, BridgeArchiveSaveProgress>();
   private readonly _portsEl: HTMLDivElement;
   private _tools: CatalogTool[] = [];
   private _loading = false;
@@ -174,11 +179,11 @@ class NeurodeskToolsPanel extends Widget {
     sourceLabel.textContent = "Container source:";
     this._sourceSelect = document.createElement("select");
     this._sourceSelect.id = "nd-container-source";
-    this._sourceSelect.title = "Applies to newly prepared container builds";
+    this._sourceSelect.title = "Applies to newly prepared unsaved container builds (locally saved .simg images are always preferred)";
     this._sourceSelect.style.cssText =
       "padding:2px 6px;border:1px solid var(--jp-border-color1);border-radius:4px;background:var(--jp-layout-color1);color:var(--jp-ui-font-color1);font-size:11px;";
     for (const [val, text] of [
-      ["cvmfs", "CVMFS (signed, default)"],
+      ["cvmfs", "CVMFS (default; saved .simg used first)"],
       ["auto", "Stream .simg → CVMFS (new builds)"],
     ] as const) {
       const opt = document.createElement("option");
@@ -227,7 +232,32 @@ class NeurodeskToolsPanel extends Widget {
     clearOpfsBtn.addEventListener("click", () => void this._clearOpfs());
 
     storageBtns.append(refreshStBtn, pruneCvmfsBtn, clearCvmfsBtn, clearRangesBtn, clearOpfsBtn);
-    storageBody.append(persistLabel, this._readonlyBannerEl, budgetRow, sourceRow, this._storageStatsEl, storageBtns);
+
+    const savedHead = document.createElement("div");
+    savedHead.style.cssText =
+      "display:flex;justify-content:space-between;align-items:baseline;border-top:1px solid var(--jp-border-color2);padding-top:6px;margin-top:4px;";
+    const savedTitle = document.createElement("strong");
+    savedTitle.textContent = "Saved Container Images";
+    const savedSub = document.createElement("span");
+    savedSub.style.cssText = "font-size:10px;color:var(--jp-ui-font-color2);";
+    savedSub.textContent = "Used on next prepare";
+    savedHead.append(savedTitle, savedSub);
+
+    this._savedArchivesEl = document.createElement("div");
+    this._savedArchivesEl.id = "nd-saved-archives";
+    this._savedArchivesEl.style.cssText = "display:flex;flex-direction:column;gap:4px;max-height:160px;overflow-y:auto;";
+    this._savedArchivesEl.textContent = "No locally saved .simg images.";
+
+    storageBody.append(
+      persistLabel,
+      this._readonlyBannerEl,
+      budgetRow,
+      sourceRow,
+      this._storageStatsEl,
+      storageBtns,
+      savedHead,
+      this._savedArchivesEl,
+    );
     storageDetails.append(storageSummary, storageBody);
     header.append(storageDetails);
 
@@ -358,10 +388,136 @@ class NeurodeskToolsPanel extends Widget {
     this._storageStatsEl.textContent = lines.join("\n");
   }
 
-  private async _refreshStorage(): Promise<void> {
+  private _renderSavedArchives(): void {
+    this._savedArchivesEl.replaceChildren();
+    if (!this._savedArchives.length) {
+      const empty = document.createElement("div");
+      empty.style.cssText = "color:var(--jp-ui-font-color2);";
+      empty.textContent = "No locally saved .simg images.";
+      this._savedArchivesEl.append(empty);
+      return;
+    }
+    const canDelete = getBridge().canDeleteArchives();
+    for (const entry of this._savedArchives) {
+      const row = document.createElement("div");
+      row.style.cssText =
+        "display:flex;align-items:center;justify-content:space-between;gap:6px;padding:3px 4px;border:1px solid var(--jp-border-color2);border-radius:4px;";
+
+      const info = document.createElement("div");
+      info.style.cssText = "min-width:0;overflow-wrap:anywhere;";
+      const name = document.createElement("code");
+      name.textContent = entry.build;
+      const meta = document.createElement("span");
+      meta.style.cssText = "display:block;font-size:10px;color:var(--jp-ui-font-color2);";
+      const activeProg = this._activeArchiveSaves.get(entry.build);
+      if (activeProg && (activeProg.state === "starting" || activeProg.state === "downloading" || activeProg.state === "verifying")) {
+        const pct = activeProg.total > 0 ? ` (${Math.min(100, Math.round((activeProg.done / activeProg.total) * 100))}%)` : "";
+        meta.textContent =
+          activeProg.state === "verifying"
+            ? "verifying…"
+            : activeProg.total > 0
+              ? `saving ${formatBytes(activeProg.done)} / ${formatBytes(activeProg.total)}${pct}`
+              : "starting…";
+      } else if (entry.corrupt) {
+        meta.textContent = `corrupt (${formatBytes(entry.bytesOnDisk)})${entry.error ? ` · ${entry.error}` : ""}`;
+      } else if (entry.complete) {
+        meta.textContent = `saved locally · ${formatBytes(entry.bytesOnDisk)}`;
+      } else {
+        meta.textContent = `partial · ${formatBytes(entry.bytesOnDisk)}${entry.expectedBytes > 0 ? ` / ${formatBytes(entry.expectedBytes)}` : ""}`;
+      }
+      info.append(name, meta);
+
+      const btns = document.createElement("div");
+      btns.style.cssText = "display:flex;gap:4px;flex-shrink:0;";
+      const isSaving = this._activeArchiveSaves.has(entry.build);
+      if (!entry.complete && !entry.corrupt) {
+        const resumeBtn = document.createElement("button");
+        resumeBtn.type = "button";
+        resumeBtn.style.cssText = BTN_CSS;
+        resumeBtn.textContent = isSaving ? "Cancel" : "Resume";
+        resumeBtn.addEventListener("click", () => {
+          if (this._activeArchiveSaves.has(entry.build)) {
+            getBridge().cancelArchiveSave(entry.build);
+          } else {
+            void this._saveArchiveBuild(entry.build);
+          }
+        });
+        btns.append(resumeBtn);
+      }
+
+      const delBtn = document.createElement("button");
+      delBtn.type = "button";
+      delBtn.style.cssText = BTN_CSS;
+      delBtn.textContent = "Delete";
+      delBtn.disabled = !canDelete || isSaving;
+      if (!canDelete) delBtn.title = "Deletion requires Web Locks support.";
+      delBtn.addEventListener("click", () => void this._removeArchiveBuild(entry.build));
+      btns.append(delBtn);
+
+      row.append(info, btns);
+      this._savedArchivesEl.append(row);
+    }
+  }
+
+  private async _saveArchiveBuild(build: string): Promise<void> {
+    if (this._activeArchiveSaves.has(build)) {
+      getBridge().cancelArchiveSave(build);
+      return;
+    }
+    this._activeArchiveSaves.set(build, { build, done: 0, total: 0, state: "starting" });
+    this._renderList();
+    this._renderSavedArchives();
     try {
-      const info = await getBridge().storageInfo();
-      this._renderStorage(info);
+      const res = await getBridge().saveArchive(build, (ev) => {
+        this._activeArchiveSaves.set(build, ev);
+        this._renderList();
+        this._renderSavedArchives();
+      });
+      this._activeArchiveSaves.delete(build);
+      await this._refreshStorage(`Saved ${res.build} locally (${formatBytes(res.size)}). Used on next prepare.`);
+    } catch (err) {
+      this._activeArchiveSaves.delete(build);
+      const msg = errorMessage(err);
+      if (/abort|cancel/i.test(msg)) {
+        await this._refreshStorage(`Cancelled saving ${build}. Partial download can be resumed.`);
+      } else {
+        void showErrorMessage("Save Archive Error", msg);
+        await this._refreshStorage();
+      }
+    } finally {
+      this._renderList();
+      this._renderSavedArchives();
+    }
+  }
+
+  private async _removeArchiveBuild(build: string): Promise<void> {
+    const res = await showDialog({
+      title: `Delete saved image ${build}?`,
+      body: "This removes the locally saved .simg container image from browser OPFS. Your /data files are unaffected.",
+      buttons: [Dialog.cancelButton(), Dialog.warnButton({ label: "Delete Image" })],
+    });
+    if (!res.button.accept) return;
+    try {
+      const removed = await getBridge().removeArchive(build);
+      if (!removed.ok) {
+        void showErrorMessage("Cannot Delete Saved Image", removed.error);
+      }
+      await this._refreshStorage(removed.ok ? `Deleted saved image ${build}.` : removed.error);
+      this._renderList();
+    } catch (err) {
+      void showErrorMessage("Delete Archive Error", errorMessage(err));
+    }
+  }
+
+  private async _refreshStorage(note?: string): Promise<void> {
+    try {
+      const [info, saved] = await Promise.all([
+        getBridge().storageInfo(),
+        getBridge().listSavedArchives().catch(() => [] as BridgeSavedArchive[]),
+      ]);
+      this._savedArchives = saved;
+      this._renderStorage(info, note);
+      this._renderSavedArchives();
     } catch (err) {
       this._storageStatsEl.textContent = errorMessage(err);
     }
@@ -621,7 +777,25 @@ class NeurodeskToolsPanel extends Widget {
         }
       });
 
-      btnRow.append(nbBtn, termBtn);
+      const saveBtn = document.createElement("button");
+      saveBtn.type = "button";
+      const existingSaved = this._savedArchives.find((s) => s.build === item.latestBuild);
+      const savingProg = this._activeArchiveSaves.get(item.latestBuild);
+      if (savingProg && (savingProg.state === "starting" || savingProg.state === "downloading" || savingProg.state === "verifying")) {
+        const pct = savingProg.total > 0 ? ` ${Math.min(100, Math.round((savingProg.done / savingProg.total) * 100))}%` : "";
+        saveBtn.textContent = `Cancel (${savingProg.state === "verifying" ? "verifying" : pct || "…"})`;
+      } else if (existingSaved?.complete) {
+        saveBtn.textContent = "Saved locally";
+        saveBtn.disabled = true;
+      } else {
+        saveBtn.textContent = existingSaved && !existingSaved.corrupt ? "Resume save" : "Save locally";
+      }
+      saveBtn.title = `Save ${item.latestBuild}.simg locally in browser OPFS (used automatically on next container prepare)`;
+      saveBtn.style.cssText =
+        "padding:2px 7px;border:1px solid var(--jp-border-color1);border-radius:4px;background:var(--jp-layout-color2);color:var(--jp-ui-font-color1);cursor:pointer;font-size:11px;";
+      saveBtn.addEventListener("click", () => void this._saveArchiveBuild(item.latestBuild));
+
+      btnRow.append(nbBtn, termBtn, saveBtn);
       card.append(btnRow);
       this._listEl.append(card);
     }

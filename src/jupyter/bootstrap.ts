@@ -1,7 +1,9 @@
 import type { Workspace } from "../app/files.ts";
+import { decodePipelineFragment, MAX_PIPELINE_JSON_BYTES } from "../../jupyter/src/pipeline-schema.ts";
 
 export const SAMPLE_MNI152_URL = "https://niivue.github.io/niivue-demo-images/mni152.nii.gz";
 export const SAMPLE_MNI152_NAME = "mni152.nii.gz";
+const PIPELINE_FETCH_TIMEOUT_MS = 15_000;
 
 /** Rewrites GitHub blob URLs to raw.githubusercontent.com for direct CORS fetch. */
 export function rewriteDownloadUrl(raw: string): string {
@@ -32,11 +34,61 @@ function validateUrl(raw: string): string {
   return parsed.href;
 }
 
-async function fetchBytes(rawUrl: string): Promise<Uint8Array> {
+async function fetchBytes(
+  rawUrl: string,
+  options?: { maxBytes?: number; timeoutMs?: number; credentials?: RequestCredentials },
+): Promise<Uint8Array> {
   const url = validateUrl(rewriteDownloadUrl(rawUrl));
-  const resp = await fetch(url);
+  const timeoutMs = options?.timeoutMs;
+  const maxBytes = options?.maxBytes;
+  const signal =
+    timeoutMs !== undefined && typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function"
+      ? AbortSignal.timeout(timeoutMs)
+      : undefined;
+  const resp = await fetch(url, {
+    credentials: options?.credentials ?? "omit",
+    signal,
+  });
   if (!resp.ok) throw new Error(`HTTP ${resp.status} fetching ${url}`);
-  return new Uint8Array(await resp.arrayBuffer());
+  const clHeader = resp.headers.get("Content-Length");
+  if (maxBytes !== undefined && clHeader) {
+    const cl = Number(clHeader);
+    if (Number.isFinite(cl) && cl > maxBytes) {
+      await resp.body?.cancel().catch(() => {});
+      throw new Error(`Remote file exceeds ${Math.round(maxBytes / 1024)} KiB limit.`);
+    }
+  }
+  if (maxBytes === undefined || !resp.body) {
+    const buf = new Uint8Array(await resp.arrayBuffer());
+    if (maxBytes !== undefined && buf.byteLength > maxBytes) {
+      throw new Error(`Remote file exceeds ${Math.round(maxBytes / 1024)} KiB limit.`);
+    }
+    return buf;
+  }
+  const reader = resp.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => {});
+        throw new Error(`Remote file exceeded ${Math.round(maxBytes / 1024)} KiB streamed limit.`);
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  const out = new Uint8Array(total);
+  let off = 0;
+  for (const c of chunks) {
+    out.set(c, off);
+    off += c.byteLength;
+  }
+  return out;
 }
 
 /** Downloads the sample MNI152 brain volume into `/data/mni152.nii.gz` (reuses if already present). */
@@ -51,21 +103,26 @@ export async function loadSampleMni152(workspace: Workspace): Promise<string> {
 export interface BootstrapOutcome {
   container?: string;
   openPath?: string;
+  pendingPipeline?: { rawJson: string; sourceLabel: string };
   warnings: string[];
 }
 
 /**
- * Applies URL query parameters on `jupyter.html` before opening JupyterLab:
+ * Applies URL query/hash parameters on `jupyter.html` before opening JupyterLab:
  * - `?container=<tool-or-build>`
  * - `?gitproxy=<cors-proxy-url>`
  * - `?notebook=<url>` (fetches .ipynb into `/data` and opens it)
  * - `?data=<url>` (repeatable; fetches files into `/data`)
  * - `?repo=<git-url>` (clones a git repository into `/data`)
+ * - `#pipeline=<base64url>` or `?pipeline=<url>` (loads an editable `.neurodesk-pipeline.json`
+ *   draft into memory for one-shot handoff to the Pipeline Builder without auto-running or
+ *   creating duplicate `/data` files on reload)
  */
 export async function bootstrapFromUrl(
   search: string,
   workspace: Workspace,
   onStatus: (message: string) => void,
+  hash = "",
 ): Promise<BootstrapOutcome> {
   const params = new URLSearchParams(search);
   const outcome: BootstrapOutcome = { warnings: [] };
@@ -124,6 +181,34 @@ export async function bootstrapFromUrl(
       outcome.openPath = dest;
     } catch (err) {
       outcome.warnings.push(`?notebook=${notebookUrl}: ${err instanceof Error ? err.message : err}`);
+    }
+  }
+
+  // Inline `#pipeline=<base64url>` takes precedence (zero-hosting sharing), then `?pipeline=<url>`.
+  const hashClean = hash.startsWith("#") ? hash.slice(1) : hash;
+  const hashParams = new URLSearchParams(hashClean);
+  const inlinePipeline = hashParams.get("pipeline")?.trim();
+  const pipelineUrl = params.get("pipeline")?.trim();
+
+  if (inlinePipeline) {
+    try {
+      const rawJson = decodePipelineFragment(inlinePipeline);
+      outcome.pendingPipeline = { rawJson, sourceLabel: "shared #pipeline link" };
+    } catch (err) {
+      outcome.warnings.push(`#pipeline: ${err instanceof Error ? err.message : err}`);
+    }
+  } else if (pipelineUrl) {
+    try {
+      onStatus("Fetching shared pipeline draft…");
+      const bytes = await fetchBytes(pipelineUrl, {
+        maxBytes: MAX_PIPELINE_JSON_BYTES,
+        timeoutMs: PIPELINE_FETCH_TIMEOUT_MS,
+        credentials: "omit",
+      });
+      const rawJson = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+      outcome.pendingPipeline = { rawJson, sourceLabel: pipelineUrl };
+    } catch (err) {
+      outcome.warnings.push(`?pipeline=${pipelineUrl}: ${err instanceof Error ? err.message : err}`);
     }
   }
 

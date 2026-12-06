@@ -2,7 +2,7 @@ import type { Fs, KernelHandle } from "unkernel";
 import { fileArchive, RemoteArchive, systemPartition, type Archive } from "../archives/image.ts";
 import type { Mirror } from "../archives/mirrors.ts";
 import { ArchiveSource, hasIndexedArchive, loadArchiveIndex } from "../archives/source.ts";
-import { ArchiveStorage } from "../archives/storage.ts";
+import { acquireArchiveReadLock, ArchiveStorage } from "../archives/storage.ts";
 import { arm64Build } from "../cvmfs/filesystem.ts";
 
 const ARCHIVE_9P_DIR = "/mnt/neurodesk-archives";
@@ -21,7 +21,7 @@ interface MountedRecord {
   fileName: string;
   mountPoint: string;
   source: ResolvedArchiveSource;
-  releaseLock?: () => void;
+  releaseLock?: () => Promise<void> | void;
 }
 
 const missing = () => Object.assign(new Error("Archive file unavailable"), { code: "ENOENT" });
@@ -101,61 +101,31 @@ export class RuntimeArchives {
     return this.fsMounted;
   }
 
-  private async acquireSharedArchiveLock(build: string): Promise<{ ok: boolean; release?: () => void }> {
-    const locks = typeof navigator !== "undefined" ? navigator.locks : undefined;
-    if (!locks || typeof locks.request !== "function") return { ok: true };
-    return new Promise<{ ok: boolean; release?: () => void }>((resolve) => {
-      let settled = false;
-      void locks
-        .request(`neurodesk-archive:${build}`, { mode: "shared", ifAvailable: true }, (lock) => {
-          if (!lock) {
-            if (!settled) {
-              settled = true;
-              resolve({ ok: false });
-            }
-            return;
-          }
-          return new Promise<void>((release) => {
-            if (!settled) {
-              settled = true;
-              resolve({ ok: true, release });
-            }
-          });
-        })
-        .catch(() => {
-          if (!settled) {
-            settled = true;
-            resolve({ ok: false });
-          }
-        });
-    });
-  }
-
-  private async openArchive(build: string): Promise<{
+  private async openArchive(build: string, allowRemoteStream: boolean): Promise<{
     archive: Archive;
     source: ResolvedArchiveSource;
-    releaseLock?: () => void;
+    releaseLock?: () => Promise<void> | void;
   } | undefined> {
-    // 1. Prefer a locally saved, complete, enabled `.simg` in OPFS (shared with Desktop).
+    // 1. Prefer any locally saved, complete `.simg` in OPFS (used under both `cvmfs` and `auto` policies).
     const storage = await this.getStorage();
     if (storage && !this.closed) {
-      let releaseLock: (() => void) | undefined;
+      let releaseLock: (() => Promise<void> | void) | undefined;
       try {
-        const lock = await this.acquireSharedArchiveLock(build);
+        const lock = await acquireArchiveReadLock(build);
         if (lock.ok) {
           releaseLock = lock.release;
           const info = await storage.info(build);
-          if (info && info.state.complete && info.state.enabled) {
+          if (info && info.state.complete) {
             return { archive: fileArchive(info.file), source: "local", releaseLock };
           }
-          releaseLock?.();
+          await releaseLock?.();
         }
       } catch {
-        releaseLock?.();
+        await releaseLock?.();
       }
     }
 
-    if (this.closed) return undefined;
+    if (this.closed || !allowRemoteStream) return undefined;
     const until = this.cooldownUntil.get(build) ?? 0;
     if (Date.now() < until) return undefined;
 
@@ -181,16 +151,18 @@ export class RuntimeArchives {
 
   /**
    * Attempts to mount `build`'s `.simg` SquashFS partition at `/run/archives/<build>`.
+   * Always checks locally saved OPFS archives first; only streams remotely when `allowRemoteStream` is true.
    * Returns `undefined` on any error/timeout so `ContainerRuntime` can cleanly fall back to CVMFS.
    */
-  async mount(build: string): Promise<MountedArchive | undefined> {
+  async mount(build: string, options?: { allowRemoteStream?: boolean }): Promise<MountedArchive | undefined> {
     if (this.closed || !arm64Build.test(build)) return undefined;
     const existing = this.mounted.get(build);
     if (existing) {
       return { lowerdir: existing.mountPoint, source: existing.source };
     }
 
-    const opened = await this.openArchive(build);
+    const allowRemoteStream = options?.allowRemoteStream ?? true;
+    const opened = await this.openArchive(build, allowRemoteStream);
     if (!opened || this.closed) {
       opened?.releaseLock?.();
       return undefined;
@@ -289,7 +261,7 @@ export class RuntimeArchives {
     return result;
   }
 
-  private readonly retainedLocks: (() => void)[] = [];
+  private readonly retainedLocks: (() => Promise<void> | void)[] = [];
 
   private async ensureUnmounted(mountPoint: string): Promise<boolean> {
     if (this.closed) return true;

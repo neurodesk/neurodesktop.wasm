@@ -30,6 +30,20 @@ export const TUTORIALS: TutorialSpec[] = [
     description: "Install an OpenNeuro BIDS dataset (`ds000001`), inspect participants.tsv, fetch an anatomical scan, and view it in NiiVue.",
     kernel: "neurodesk-python",
   },
+  {
+    id: "pipeline-qc",
+    filename: "04_pipeline_and_qc_workflow.ipynb",
+    title: "Visual Pipeline & QC Gallery Workflow",
+    description: "Generate a deterministic synthetic brain + aligned mask, smooth with niimath, inspect in QC Gallery with contour overlays, and export a shareable .neurodesk-pipeline.json draft.",
+    kernel: "neurodesk-python",
+  },
+  {
+    id: "eeg-bids",
+    filename: "05_eeg_bids_analysis.ipynb",
+    title: "EEG DSP, Welch PSD & BIDS Events (Pyodide)",
+    description: "Create a synthetic 10–20 BIDS EDF+ recording with 10 Hz alpha + 60 Hz line noise and *_events.tsv, verify Butterworth filtfilt & Welch PSD integrated power in SciPy, and inspect in the EEG Viewer.",
+    kernel: "python",
+  },
 ];
 
 function nbCell(type: "markdown" | "code", source: string) {
@@ -78,6 +92,149 @@ function tutorialNotebook(id: string) {
         nbCell("code", '!datalad install https://github.com/OpenNeuroDatasets/ds000001\n!head -n 10 /data/ds000001/participants.tsv'),
         nbCell("code", '!cd /data/ds000001 && datalad get sub-01/anat/sub-01_T1w.nii.gz'),
         nbCell("code", 'from ipyniivue import NiiVue\nnv = NiiVue(height=420)\nnv.load_volumes([{"path": "/data/ds000001/sub-01/anat/sub-01_T1w.nii.gz"}])\nnv'),
+      ]);
+    case "pipeline-qc":
+      return makeNotebook("neurodesk-python", [
+        nbCell("markdown", "# Visual Pipeline & QC Gallery Workflow\n\nThis tutorial builds a deterministic synthetic NIfTI-1 phantom (`sub-01_T1w.nii.gz`) plus an aligned brain mask (`sub-01_T1w_mask.nii.gz`), runs `niimath` smoothing, writes an importable `.neurodesk-pipeline.json` draft, and opens the result in NiiVue and the **QC Slice Mosaic Gallery**."),
+        nbCell("code", `import json, os, struct, gzip
+import numpy as np
+
+os.makedirs("/data/qc_demo", exist_ok=True)
+nx, ny, nz = 48, 48, 48
+x, y, z = np.ogrid[-24:24, -24:24, -24:24]
+r2 = x * x + y * y + z * z
+brain = np.where(r2 <= 16 * 16, 100.0 + 40.0 * np.exp(-r2 / 140.0), 0.0).astype("<f4")
+mask = (r2 <= 16 * 16).astype("<u1")
+
+def write_nifti1(path, arr, datatype, bitpix):
+    hdr = bytearray(352)
+    struct.pack_into("<i", hdr, 0, 348)
+    struct.pack_into("<8h", hdr, 40, 3, arr.shape[0], arr.shape[1], arr.shape[2], 1, 1, 1, 1)
+    struct.pack_into("<h", hdr, 70, datatype)
+    struct.pack_into("<h", hdr, 72, bitpix)
+    struct.pack_into("<8f", hdr, 76, 1.0, 2.0, 2.0, 2.0, 0.0, 0.0, 0.0, 0.0)
+    struct.pack_into("<f", hdr, 108, 352.0)
+    struct.pack_into("<f", hdr, 112, 1.0)
+    struct.pack_into("<B", hdr, 123, 2)  # mm
+    struct.pack_into("<h", hdr, 254, 1)  # sform_code = 1
+    struct.pack_into("<4f", hdr, 280, 2.0, 0.0, 0.0, -48.0)
+    struct.pack_into("<4f", hdr, 296, 0.0, 2.0, 0.0, -48.0)
+    struct.pack_into("<4f", hdr, 312, 0.0, 0.0, 2.0, -48.0)
+    hdr[344:348] = b"n+1\\x00"
+    with gzip.open(path, "wb") as f:
+        f.write(hdr)
+        f.write(np.asfortranarray(arr).tobytes(order="F"))
+
+write_nifti1("/data/qc_demo/sub-01_T1w.nii.gz", brain, 16, 32)
+write_nifti1("/data/qc_demo/sub-01_T1w_mask.nii.gz", mask, 2, 8)
+print("Wrote /data/qc_demo/sub-01_T1w.nii.gz and aligned sub-01_T1w_mask.nii.gz")`),
+        nbCell("code", `import module
+module.load("niimath")
+!niimath /data/qc_demo/sub-01_T1w.nii.gz -s 2 /data/qc_demo/sub-01_T1w_smooth.nii.gz
+!ls -lh /data/qc_demo`),
+        nbCell("code", `import json
+pipeline = {
+    "schemaVersion": 1,
+    "name": "qc_demo_smooth_stats",
+    "steps": [
+        {
+            "stepId": "step-1",
+            "descriptorId": "niimath",
+            "values": {
+                "input": "qc_demo/sub-01_T1w.nii.gz",
+                "operations": "-s 2",
+                "output": "qc_demo/sub-01_T1w_pipe.nii.gz"
+            },
+            "bindings": {}
+        },
+        {
+            "stepId": "step-2",
+            "descriptorId": "fsl-fslstats",
+            "values": {"min_max": True, "mean": True, "std": True, "volume": True},
+            "bindings": {"input": {"fromStepId": "step-1", "outputId": "result"}}
+        }
+    ]
+}
+with open("/data/qc_demo/demo_smooth_stats.neurodesk-pipeline.json", "w") as f:
+    json.dump(pipeline, f, indent=2)
+print("Saved /data/qc_demo/demo_smooth_stats.neurodesk-pipeline.json — open Visual Pipeline Builder → Import JSON or open QC Slice Mosaic Gallery on 'qc_demo'!")`),
+        nbCell("code", 'from ipyniivue import NiiVue\nnv = NiiVue(height=420)\nnv.load_volumes([\n    {"path": "/data/qc_demo/sub-01_T1w.nii.gz", "colormap": "gray"},\n    {"path": "/data/qc_demo/sub-01_T1w_mask.nii.gz", "colormap": "winter", "opacity": 0.35},\n])\nnv'),
+      ]);
+    case "eeg-bids":
+      return makeNotebook("python", [
+        nbCell("markdown", "# EEG DSP, Welch PSD & BIDS Events (Pyodide)\n\nThis notebook runs entirely in browser-native **Python (Pyodide)** using `numpy` and `scipy`.\nIt synthesizes a 10–20 BIDS EDF recording (`sub-01_task-rest_eeg.edf`) containing a calibrated 10 Hz alpha sine (`A = 40 µV`, exact theoretical power `A²/2 = 800 µV²`) plus 60 Hz line noise, writes a matching `sub-01_task-rest_events.tsv`, and verifies zero-phase Butterworth `filtfilt` and Welch PSD power."),
+        nbCell("code", `import os, struct
+import numpy as np
+from scipy import signal
+
+fs = 256
+dur_sec = 12
+n_samples = fs * dur_sec
+t = np.arange(n_samples) / fs
+
+# 10 Hz alpha (A = 40 uV -> theoretical power A^2/2 = 800 uV^2) + 60 Hz line noise (25 uV) + DC offset
+alpha = 40.0 * np.sin(2.0 * np.pi * 10.0 * t)
+line60 = 25.0 * np.sin(2.0 * np.pi * 60.0 * t)
+ch_labels = ["Fp1", "F7", "T7", "P7", "O1", "Fp2", "F8", "T8", "P8", "O2"]
+signals = np.stack([
+    alpha * (1.0 + 0.05 * i) + line60 + (15.0 * (i - 4))
+    for i in range(len(ch_labels))
+], axis=0)
+
+os.makedirs("eeg_bids_demo", exist_ok=True)
+edf_path = "eeg_bids_demo/sub-01_task-rest_eeg.edf"
+tsv_path = "eeg_bids_demo/sub-01_task-rest_events.tsv"
+
+def pad(s, n):
+    return s.encode("ascii")[:n].ljust(n, b" ")
+
+n_ch = len(ch_labels)
+n_rec = dur_sec
+hdr = bytearray()
+hdr += pad("0", 8) + pad("sub-01", 80) + pad("Startdate 01-JAN-2026 neurodesk", 80)
+hdr += pad("01.01.26", 8) + pad("00.00.00", 8)
+hdr += pad(str(256 + n_ch * 256), 8) + pad("EDF+C", 44)
+hdr += pad(str(n_rec), 8) + pad("1", 8) + pad(str(n_ch), 4)
+
+for lbl in ch_labels: hdr += pad(lbl, 16)
+for _ in ch_labels: hdr += pad("AgAgCl", 80)
+for _ in ch_labels: hdr += pad("uV", 8)
+for _ in ch_labels: hdr += pad("-1000", 8)
+for _ in ch_labels: hdr += pad("1000", 8)
+for _ in ch_labels: hdr += pad("-32768", 8)
+for _ in ch_labels: hdr += pad("32767", 8)
+for _ in ch_labels: hdr += pad("None", 80)
+for _ in ch_labels: hdr += pad(str(fs), 8)
+for _ in ch_labels: hdr += pad("", 32)
+
+with open(edf_path, "wb") as f:
+    f.write(hdr)
+    for rec_i in range(n_rec):
+        s0, s1 = rec_i * fs, (rec_i + 1) * fs
+        for c in range(n_ch):
+            dig = np.clip(np.round(signals[c, s0:s1] / 1000.0 * 32767.0), -32768, 32767).astype("<i2")
+            f.write(dig.tobytes())
+
+with open(tsv_path, "w") as f:
+    f.write("onset\\tduration\\ttrial_type\\n")
+    f.write("2.0\\t0.5\\teyes_closed\\n")
+    f.write("6.0\\t1.0\\talpha_burst\\n")
+    f.write("9.5\\t0.0\\tstimulus\\n")
+
+print(f"Wrote {edf_path} and {tsv_path}. Double-click the .edf in the file browser to inspect in EEG Viewer!")`),
+        nbCell("code", `# Verify zero-phase Butterworth filtfilt + Welch PSD integrated power in SciPy
+b_notch, a_notch = signal.iirnotch(60.0, 30.0, fs)
+b_hp, a_hp = signal.butter(2, 0.5 / (fs / 2), btype="high")
+cleaned = signal.filtfilt(b_notch, a_notch, signal.filtfilt(b_hp, a_hp, signals[0]))
+
+freqs, psd = signal.welch(cleaned, fs=fs, window="hann", nperseg=512, noverlap=256, detrend="constant")
+df = freqs[1] - freqs[0]
+peak_hz = freqs[np.argmax(psd)]
+alpha_power = np.sum(psd[(freqs >= 8) & (freqs <= 13)]) * df
+line_power = np.sum(psd[(freqs >= 58) & (freqs <= 62)]) * df
+print(f"Peak frequency: {peak_hz:.2f} Hz (expected 10.00 Hz)")
+print(f"Alpha band integrated power: {alpha_power:.1f} uV^2 (theoretical A^2/2 = 800.0 uV^2)")
+print(f"60 Hz residual power after notch: {line_power:.3f} uV^2 (suppressed)")`),
       ]);
     default:
       throw new Error(`Unknown tutorial "${id}"`);

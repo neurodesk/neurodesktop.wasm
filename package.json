@@ -15,6 +15,7 @@
     "postinstall": "patch-package",
     "smoke:archive": "node scripts/smoke-archive.ts",
     "smoke:cache": "node scripts/smoke-cache.ts",
+    "smoke:eeg": "node scripts/smoke-eeg.ts",
     "smoke:jupyter": "uv run --with playwright python scripts/smoke-jupyter.py"
   },
   "type": "module",

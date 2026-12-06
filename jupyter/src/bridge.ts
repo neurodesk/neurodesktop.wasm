@@ -65,6 +65,35 @@ export interface BridgeBudgetResult {
   pruneNote: string;
 }
 
+export interface BridgeSavedArchive {
+  build: string;
+  complete: boolean;
+  enabled: boolean;
+  bytesOnDisk: number;
+  expectedBytes: number;
+  etag: string;
+  url: string;
+  corrupt: boolean;
+  error?: string;
+}
+
+export interface BridgeArchiveSaveProgress {
+  build: string;
+  done: number;
+  total: number;
+  state: "starting" | "downloading" | "verifying" | "complete" | "cancelled" | "error";
+  error?: string;
+}
+
+export type BridgeRemoveArchiveResult =
+  | { ok: true }
+  | { ok: false; reason: "in-use" | "locks-unavailable" | "not-found" | "invalid-build"; error: string };
+
+export interface BridgePendingPipeline {
+  rawJson: string;
+  sourceLabel: string;
+}
+
 export interface BridgeDicomResult {
   outputDir: string;
   files: string[];
@@ -263,6 +292,15 @@ export interface NeurodeskBridge {
   setCvmfsBudget(preset: BridgeCacheBudgetPreset): Promise<BridgeBudgetResult>;
   setContainerSource(mode: BridgeContainerSourceMode): Promise<BridgeStorageSummary>;
   pruneCvmfsCache(): Promise<BridgePruneResult>;
+  listSavedArchives(): Promise<BridgeSavedArchive[]>;
+  saveArchive(
+    build: string,
+    onProgress?: (event: BridgeArchiveSaveProgress) => void,
+  ): Promise<{ build: string; size: number }>;
+  cancelArchiveSave(build: string): boolean;
+  removeArchive(build: string): Promise<BridgeRemoveArchiveResult>;
+  canDeleteArchives(): boolean;
+  consumePendingPipeline(): BridgePendingPipeline | undefined;
   convertDicomInWorkspace(path: string, outputDir?: string): Promise<BridgeDicomResult>;
   pickAndConvertDicoms(folderMode?: boolean): Promise<BridgeDicomResult | undefined>;
   listeningPorts(): Promise<number[]>;
@@ -290,7 +328,14 @@ export interface NeurodeskBridge {
   ): Promise<BridgeToolRunResult>;
   tutorials(): BridgeTutorial[];
   installTutorial(id: string): Promise<string>;
-  shareUrl(params: { container?: string; notebook?: string; data?: string; repo?: string }): string;
+  shareUrl(params: {
+    container?: string;
+    notebook?: string;
+    data?: string;
+    repo?: string;
+    pipeline?: string;
+    pipelineFragment?: string;
+  }): string;
   startKernel(build: string, cwd: string): Promise<BridgeKernelHandle>;
   startTerminal(
     cols: number,

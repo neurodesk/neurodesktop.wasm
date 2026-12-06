@@ -1,0 +1,169 @@
+name: CI
+
+on:
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      run_live_vm:
+        description: "Run full live-VM + CVMFS + .simg streaming smoke suite"
+        type: boolean
+        default: true
+  schedule:
+    # Nightly live-VM & external mirror health check (06:00 UTC)
+    - cron: "0 6 * * *"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}-${{ github.event_name }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  PLAYWRIGHT_VERSION: "1.65.3"
+
+jobs:
+  check-and-smoke:
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            jupyter/package-lock.json
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: jupyter/requirements.txt
+      - name: Install JS and Python build dependencies
+        run: |
+          npm ci
+          npm --prefix jupyter ci
+          pip install -r jupyter/requirements.txt "playwright==${PLAYWRIGHT_VERSION}"
+      - name: Cache Playwright Chromium
+        id: pw-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-${{ runner.arch }}-${{ env.PLAYWRIGHT_VERSION }}
+      - name: Install Playwright Chromium
+        run: |
+          if [ "${{ steps.pw-cache.outputs.cache-hit }}" != "true" ]; then
+            python -m playwright install chromium --with-deps
+          else
+            python -m playwright install-deps chromium
+          fi
+      - name: Typecheck and unit smoke tests
+        run: |
+          npm --prefix jupyter run check
+          npm run check
+          npm run smoke:cache
+          npm run smoke:archive
+          npm run smoke:eeg
+      - name: Build JupyterLite and Vite bundle
+        run: |
+          npm run build:jupyter
+          npx vite build
+          node scripts/check-bundles.mjs
+      - name: Run hermetic Playwright smoke suite (--skip-vm)
+        run: |
+          python scripts/smoke-jupyter.py --skip-vm --trace-dir test-artifacts/smoke-fast
+      - name: Upload failure trace and logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: smoke-fast-artifacts
+          path: test-artifacts/smoke-fast
+          if-no-files-found: ignore
+          retention-days: 7
+
+  smoke-live-vm:
+    if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.run_live_vm != false)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            jupyter/package-lock.json
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: jupyter/requirements.txt
+      - name: Install JS and Python dependencies
+        run: |
+          npm ci
+          npm --prefix jupyter ci
+          pip install -r jupyter/requirements.txt "playwright==${PLAYWRIGHT_VERSION}"
+      - name: Cache Playwright Chromium
+        id: pw-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-${{ runner.arch }}-${{ env.PLAYWRIGHT_VERSION }}
+      - name: Install Playwright Chromium
+        run: |
+          if [ "${{ steps.pw-cache.outputs.cache-hit }}" != "true" ]; then
+            python -m playwright install chromium --with-deps
+          else
+            python -m playwright install-deps chromium
+          fi
+      - name: Build static bundle for live-VM smoke
+        run: |
+          npm --prefix jupyter run check
+          npm run check
+          npm run build:jupyter
+          npx vite build
+      - name: Run full live-VM Playwright smoke suite
+        run: |
+          python scripts/smoke-jupyter.py --trace-dir test-artifacts/smoke-live
+      - name: Upload failure trace and logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: smoke-live-vm-artifacts
+          path: test-artifacts/smoke-live
+          if-no-files-found: ignore
+          retention-days: 14
+
+  notify-live-failure:
+    if: failure() && github.event_name == 'schedule'
+    needs: [smoke-live-vm]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      issues: write
+    steps:
+      - name: Open or update nightly failure issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          TITLE="Nightly live-VM smoke check failed"
+          EXISTING=$(gh issue list --repo "$GITHUB_REPOSITORY" --state open --search "\"$TITLE\" in:title" --json number --jq '.[0].number // empty')
+          BODY="The scheduled \`smoke-live-vm\` workflow failed on \`$GITHUB_SHA\`.\n\nRun: $RUN_URL"
+          if [ -n "$EXISTING" ]; then
+            gh issue comment "$EXISTING" --repo "$GITHUB_REPOSITORY" --body "$(printf '%b' "$BODY")"
+          else
+            gh issue create --repo "$GITHUB_REPOSITORY" --title "$TITLE" --body "$(printf '%b' "$BODY")"
+          fi

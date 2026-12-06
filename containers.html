@@ -29,8 +29,8 @@
             </label>
             <label class="storage-row">
               <span>Container source</span>
-              <select id="container-source">
-                <option value="cvmfs">CVMFS (signed, default)</option>
+              <select id="container-source" title="Applies to newly prepared unsaved container builds (locally saved .simg images are always preferred)">
+                <option value="cvmfs">CVMFS (default; saved .simg used first)</option>
                 <option value="auto">Stream .simg → CVMFS (new builds)</option>
               </select>
             </label>
@@ -38,9 +38,14 @@
               <button id="storage-refresh" type="button">Refresh</button>
               <button id="storage-prune" type="button">Prune CVMFS</button>
               <button id="storage-clear-cvmfs" type="button">Clear CVMFS</button>
-              <button id="storage-clear-opfs" type="button">Clear OPFS</button>
+              <button id="storage-clear-opfs" type="button">Clear /data OPFS</button>
             </div>
             <div id="storage-note" class="muted" hidden></div>
+            <div class="storage-saved-head">
+              <strong>Saved container images</strong>
+              <span class="muted">Used on next prepare</span>
+            </div>
+            <div id="storage-saved-list" class="storage-saved-list"></div>
           </div>
         </details>
         <span id="traffic" hidden></span>
@@ -94,10 +99,12 @@
           <div class="section-head">
             <h2 id="tool-name"></h2>
             <span class="tool-actions">
+              <button id="save-archive" type="button" title="Save this build's .simg container image locally in browser OPFS (used on next container prepare)">Save locally</button>
               <button id="load-module" type="button" title="Load this build in the Modules shell">Load module</button>
               <button id="readme" type="button" title="Show this build's README">README</button>
             </span>
           </div>
+          <div id="save-archive-progress" class="muted" hidden></div>
           <select id="build" aria-label="Build"></select>
           <p id="tool-description" class="muted"></p>
           <div id="tool-form"></div>

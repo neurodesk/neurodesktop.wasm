@@ -1,5 +1,5 @@
 import type { JupyterFrontEnd, JupyterFrontEndPlugin } from "@jupyterlab/application";
-import { ICommandPalette, MainAreaWidget, showErrorMessage } from "@jupyterlab/apputils";
+import { Dialog, ICommandPalette, InputDialog, MainAreaWidget, showDialog, showErrorMessage } from "@jupyterlab/apputils";
 import { ILauncher } from "@jupyterlab/launcher";
 import { Widget } from "@lumino/widgets";
 import {
@@ -9,6 +9,11 @@ import {
   type BridgeToolDescriptor,
   type BridgeToolInput,
 } from "./bridge";
+import {
+  encodePipelineFragment,
+  parseAndValidatePipelineDraft,
+  serializePipelineDraft,
+} from "./pipeline-schema";
 
 export const CMD_OPEN_PIPELINE_BUILDER = "neurodesk:open-pipeline-builder";
 
@@ -133,6 +138,7 @@ class PipelineBuilderWidget extends Widget {
   private readonly _descriptors: BridgeToolDescriptor[];
   private readonly _byId: Map<string, BridgeToolDescriptor>;
   private readonly _nameInput: HTMLInputElement;
+  private readonly _importBannerEl: HTMLDivElement;
   private readonly _templateSelect: HTMLSelectElement;
   private readonly _addToolSelect: HTMLSelectElement;
   private readonly _stepsEl: HTMLDivElement;
@@ -149,7 +155,7 @@ class PipelineBuilderWidget extends Widget {
   private _cancelCurrent: (() => void) | undefined;
   private _abortRequested = false;
 
-  constructor(app: JupyterFrontEnd) {
+  constructor(app: JupyterFrontEnd, initialDraft?: { rawJson: string; sourceLabel: string }) {
     super();
     this._app = app;
     this._descriptors = getBridge().toolDescriptors();
@@ -216,7 +222,20 @@ class PipelineBuilderWidget extends Widget {
     refreshBtn.style.cssText = BTN_CSS;
     refreshBtn.addEventListener("click", () => void this._refreshWorkspaceFiles());
 
-    toolbar.append(this._templateSelect, loadTplBtn, this._addToolSelect, addStepBtn, refreshBtn);
+    const importJsonBtn = document.createElement("button");
+    importJsonBtn.type = "button";
+    importJsonBtn.textContent = "Import JSON…";
+    importJsonBtn.title = "Import a validated .neurodesk-pipeline.json editable draft from /data";
+    importJsonBtn.style.cssText = BTN_CSS;
+    importJsonBtn.addEventListener("click", () => void this._importJsonPrompt());
+
+    toolbar.append(this._templateSelect, loadTplBtn, this._addToolSelect, addStepBtn, refreshBtn, importJsonBtn);
+
+    this._importBannerEl = document.createElement("div");
+    this._importBannerEl.className = "nd-pipeline-import-banner";
+    this._importBannerEl.hidden = true;
+    this._importBannerEl.style.cssText =
+      "max-width:780px;padding:8px 10px;border:1px solid #f5c46b;border-radius:5px;background:rgba(245,196,107,0.12);color:#f5c46b;font-size:12px;line-height:1.4;";
 
     this._stepsEl = document.createElement("div");
     this._stepsEl.style.cssText = "display:flex;flex-direction:column;gap:10px;max-width:780px;";
@@ -256,17 +275,120 @@ class PipelineBuilderWidget extends Widget {
     this._exportBtn.style.cssText = BTN_CSS;
     this._exportBtn.addEventListener("click", () => void this._exportNotebook());
 
-    actions.append(this._runBtn, this._cancelBtn, this._exportBtn);
+    const exportJsonBtn = document.createElement("button");
+    exportJsonBtn.type = "button";
+    exportJsonBtn.textContent = "Export .neurodesk-pipeline.json";
+    exportJsonBtn.title = "Save this pipeline as an editable versioned JSON draft in /data";
+    exportJsonBtn.style.cssText = BTN_CSS;
+    exportJsonBtn.addEventListener("click", () => void this._exportJson());
+
+    const shareLinkBtn = document.createElement("button");
+    shareLinkBtn.type = "button";
+    shareLinkBtn.textContent = "Copy Share Link";
+    shareLinkBtn.title = "Generate a shareable jupyter.html#pipeline= link carrying this editable draft";
+    shareLinkBtn.style.cssText = BTN_CSS;
+    shareLinkBtn.addEventListener("click", () => void this._copyShareLink());
+
+    actions.append(this._runBtn, this._cancelBtn, this._exportBtn, exportJsonBtn, shareLinkBtn);
 
     this._logEl = document.createElement("pre");
     this._logEl.style.cssText =
       "margin:0;max-width:780px;min-height:90px;max-height:240px;overflow:auto;padding:8px 10px;border:1px solid var(--jp-border-color2);border-radius:4px;background:var(--jp-layout-color0);font-family:var(--jp-code-font-family);font-size:11px;white-space:pre-wrap;";
-    this._logEl.textContent = "Ready. Configure inputs or load a template, then Run Pipeline or Export Pinned .ipynb.";
+    this._logEl.textContent = "Ready. Configure inputs or load a template, then Run Pipeline or Export.";
 
-    this.node.append(header, toolbar, this._stepsEl, previewWrap, actions, this._logEl);
+    this.node.append(header, toolbar, this._importBannerEl, this._stepsEl, previewWrap, actions, this._logEl);
 
-    this._loadTemplate(TEMPLATES[0].id);
+    if (initialDraft) {
+      try {
+        this._importRawJson(initialDraft.rawJson, initialDraft.sourceLabel);
+      } catch (err) {
+        this._loadTemplate(TEMPLATES[0].id);
+        this._importBannerEl.hidden = false;
+        this._importBannerEl.textContent = `Could not import pipeline from ${initialDraft.sourceLabel}: ${errorMessage(err)}`;
+      }
+    } else {
+      this._loadTemplate(TEMPLATES[0].id);
+    }
     void this._refreshWorkspaceFiles();
+  }
+
+  private _importRawJson(rawJson: string, sourceLabel: string): void {
+    const draft = parseAndValidatePipelineDraft(rawJson, this._byId);
+    this._nameInput.value = draft.name;
+    this._steps = draft.steps.map((s) => ({
+      stepId: s.stepId,
+      descriptorId: s.descriptorId,
+      values: { ...s.values },
+      bindings: { ...s.bindings },
+      status: "idle",
+    }));
+    this._importBannerEl.hidden = false;
+    this._importBannerEl.textContent =
+      `Imported editable pipeline draft "${draft.name}" (${draft.steps.length} step(s)) from ${sourceLabel}. Review the resolved commands and output paths below before clicking Run Pipeline.`;
+    this._render();
+    this._appendLog(`\nImported draft "${draft.name}" from ${sourceLabel} (not auto-run).\n`);
+  }
+
+  private async _importJsonPrompt(): Promise<void> {
+    if (this._running) return;
+    await this._refreshWorkspaceFiles();
+    const jsonFiles = this._workspaceItems
+      .filter((item) => !item.dir && /\.neurodesk-pipeline\.json$|\.json$/i.test(item.path))
+      .map((item) => item.path);
+    const reply = await InputDialog.getText({
+      title: "Import .neurodesk-pipeline.json",
+      label: jsonFiles.length
+        ? `Path in /data (found: ${jsonFiles.slice(0, 4).join(", ")})`
+        : "Path to .neurodesk-pipeline.json inside /data",
+      text: jsonFiles[0] ?? "",
+      placeholder: "my_pipeline.neurodesk-pipeline.json",
+    });
+    if (!reply.button.accept || !reply.value?.trim()) return;
+    const rel = reply.value.trim().replace(/^\/+/, "");
+    try {
+      const bytes = await getBridge().read(rel);
+      const raw = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+      this._importRawJson(raw, `/data/${rel}`);
+    } catch (err) {
+      void showErrorMessage("Import Pipeline JSON Failed", errorMessage(err));
+    }
+  }
+
+  private async _exportJson(): Promise<void> {
+    const rawName = (this._nameInput.value.trim() || "neurodesk_pipeline").replace(/[^A-Za-z0-9._-]+/g, "_");
+    const baseName = rawName.endsWith(".neurodesk-pipeline.json")
+      ? rawName
+      : `${rawName.replace(/\.json$/i, "")}.neurodesk-pipeline.json`;
+    try {
+      const json = serializePipelineDraft(this._nameInput.value, this._steps);
+      const bridge = getBridge();
+      const filename = await bridge.unique("", baseName);
+      await bridge.write(filename, new TextEncoder().encode(json + "\n"));
+      await this._app.commands.execute("filebrowser:refresh").catch(() => {});
+      this._appendLog(`\nExported editable pipeline draft: /data/${filename}\n`);
+    } catch (err) {
+      void showErrorMessage("Export Pipeline JSON Failed", errorMessage(err));
+    }
+  }
+
+  private async _copyShareLink(): Promise<void> {
+    try {
+      const json = serializePipelineDraft(this._nameInput.value, this._steps);
+      const fragment = encodePipelineFragment(json);
+      const url = getBridge().shareUrl({ pipelineFragment: fragment });
+      try {
+        await navigator.clipboard.writeText(url);
+        this._appendLog(`\nCopied shareable pipeline link (${url.length} chars) to clipboard.\n`);
+      } catch {
+        await showDialog({
+          title: "Shareable Pipeline Link",
+          body: url,
+          buttons: [Dialog.okButton()],
+        });
+      }
+    } catch (err) {
+      void showErrorMessage("Share Pipeline Link Failed", errorMessage(err));
+    }
   }
 
   private _loadTemplate(templateId: string): void {
@@ -455,6 +577,8 @@ class PipelineBuilderWidget extends Widget {
       }
     }
 
+    const existingPaths = new Set(this._workspaceItems.map((item) => item.path.replace(/^\/+|\/+$/g, "")));
+    const collisions: string[] = [];
     const previewLines: string[] = [];
     for (let i = 0; i < compiled.length; i++) {
       const c = compiled[i];
@@ -464,6 +588,16 @@ class PipelineBuilderWidget extends Widget {
       } else {
         previewLines.push(`# Step ${i + 1}: ${c.descriptor.name} — incomplete`);
       }
+      for (const out of c.outputs) {
+        if (out.kind === "stdout" || !out.path) continue;
+        const cleanOut = out.path.replace(/^\/+|\/+$/g, "");
+        if (existingPaths.has(cleanOut)) {
+          collisions.push(`Step ${i + 1} will overwrite existing /data/${cleanOut}`);
+        }
+      }
+    }
+    if (collisions.length) {
+      previewLines.push("", ...collisions.map((msg) => `WARNING (existing file): ${msg}`));
     }
     if (globalErrors.length) {
       previewLines.push("", ...globalErrors.map((e) => `ERROR: ${e}`));
@@ -879,9 +1013,14 @@ export const neurodeskPipelinePlugin: JupyterFrontEndPlugin<void> = {
   ) => {
     app.commands.addCommand(CMD_OPEN_PIPELINE_BUILDER, {
       label: "Visual Pipeline Builder",
-      caption: "Chain Neurodesk tools and export a reproducible container-pinned notebook",
-      execute: () => {
-        const content = new PipelineBuilderWidget(app);
+      caption: "Chain Neurodesk tools, import/export .neurodesk-pipeline.json drafts, and export container-pinned notebooks",
+      execute: (args) => {
+        const draftJson = typeof args?.draftJson === "string" ? args.draftJson : undefined;
+        const sourceLabel = typeof args?.sourceLabel === "string" ? args.sourceLabel : "shared link";
+        const content = new PipelineBuilderWidget(
+          app,
+          draftJson ? { rawJson: draftJson, sourceLabel } : undefined,
+        );
         const widget = new MainAreaWidget({ content });
         widget.id = `neurodesk-pipeline-${Date.now()}`;
         widget.title.label = "Pipeline Builder";
@@ -893,5 +1032,18 @@ export const neurodeskPipelinePlugin: JupyterFrontEndPlugin<void> = {
 
     palette?.addItem({ command: CMD_OPEN_PIPELINE_BUILDER, category: "Neurodesk" });
     launcher?.add({ command: CMD_OPEN_PIPELINE_BUILDER, category: "Neurodesk", rank: 4 });
+
+    // One-shot handoff for `#pipeline=` or `?pipeline=` drafts loaded by jupyter.html bootstrap.
+    void app.restored.then(() => {
+      try {
+        const pending = getBridge().consumePendingPipeline();
+        if (pending) {
+          void app.commands.execute(CMD_OPEN_PIPELINE_BUILDER, {
+            draftJson: pending.rawJson,
+            sourceLabel: pending.sourceLabel,
+          });
+        }
+      } catch {}
+    });
   },
 };

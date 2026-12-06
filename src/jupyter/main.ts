@@ -1,8 +1,7 @@
-import initSqlJs from "sql.js";
-import sqliteWasm from "sql.js/dist/sql-wasm.wasm?url";
 import type { HostCommandContext, Pty } from "unkernel";
 import { MemoryFs } from "unkernel/web";
 import type {
+  BridgeArchiveSaveProgress,
   BridgeBidsInspection,
   BridgeBudgetResult,
   BridgeCacheBudgetPreset,
@@ -13,8 +12,11 @@ import type {
   BridgeKernelHandle,
   BridgeOpenNeuroDataset,
   BridgeOpenNeuroListing,
+  BridgePendingPipeline,
   BridgePruneResult,
+  BridgeRemoveArchiveResult,
   BridgeResolvedOutput,
+  BridgeSavedArchive,
   BridgeStorageSummary,
   BridgeTerminalHandle,
   BridgeToolDescriptor,
@@ -27,18 +29,16 @@ import type {
   WorkspaceStat,
 } from "../../jupyter/src/bridge.ts";
 import { formatSize, Workspace } from "../app/files.ts";
-import { bootContainerKernel } from "../container/boot.ts";
+import type { ArchiveLibrary } from "../archives/library.ts";
 import { buildArgv, resolveOutputs, type Values } from "../container/descriptor.ts";
-import { dataladWorkspaceCommand, fetchCommand, planDownload } from "../container/fetchers.ts";
-import { FolderFs } from "../container/folder.ts";
 import { guestUrl, serveGuest } from "../container/guest.ts";
-import { PythonKernel } from "../container/kernel.ts";
-import { ModuleSystem, type ModuleInfo } from "../container/modules.ts";
-import { ContainerRuntime, type Build } from "../container/runtime.ts";
+import type { PythonKernel } from "../container/kernel.ts";
+import type { ModuleInfo, ModuleSystem } from "../container/modules.ts";
+import type { Build, ContainerRuntime } from "../container/runtime.ts";
 import { countingFetch, type TrafficStats } from "../container/traffic.ts";
-import { wasmTools } from "../container/wasm.ts";
-import { DiskCache } from "../cvmfs/cache.ts";
+import type { DiskCache } from "../cvmfs/cache.ts";
 import { ensureIsolation } from "../cpus.ts";
+import { installPreloadRecovery } from "../preload-recovery.ts";
 import { repository } from "../repository.ts";
 import { findToolDescriptor, TOOL_DESCRIPTORS } from "../tools/registry.ts";
 import { addViewSwitcher } from "../views.ts";
@@ -62,6 +62,8 @@ import {
 import preludeTemplate from "./prelude.py?raw";
 import { installTutorialNotebook, TUTORIALS } from "./tutorials.ts";
 import "./style.css";
+
+installPreloadRecovery();
 
 const DEFAULT_CONTAINER = "fsl";
 const LOAD_CATALOG_VALUE = "__load_catalog__";
@@ -106,6 +108,19 @@ let appsInfoLoaded = false;
 let appsInfoPromise: Promise<Record<string, ModuleInfo>> | undefined;
 let runtimeEpoch = 0;
 let labFrame: HTMLIFrameElement | undefined;
+let pendingPipelineDraft: BridgePendingPipeline | undefined;
+let archiveLibraryPromise: Promise<ArchiveLibrary> | undefined;
+let archiveLibraryInstance: ArchiveLibrary | undefined;
+
+function getArchiveLibrary(): Promise<ArchiveLibrary> {
+  if (!archiveLibraryPromise) {
+    archiveLibraryPromise = import("../archives/library.ts").then(({ ArchiveLibrary }) => {
+      archiveLibraryInstance = new ArchiveLibrary();
+      return archiveLibraryInstance;
+    });
+  }
+  return archiveLibraryPromise;
+}
 
 // Answer guest-proxy.js immediately so other tabs don't wait 1s, and so web
 // servers started inside a container kernel are reachable from this page too.
@@ -231,6 +246,7 @@ function populateCatalog(tools: Map<string, Build[]>): void {
 }
 
 async function installHostCommands(run: ContainerRuntime): Promise<void> {
+  const { dataladWorkspaceCommand, fetchCommand, planDownload } = await import("../container/fetchers.ts");
   await run.addCommand("nd", async (ctx: HostCommandContext) => {
     const sub = ctx.args[0];
     if (sub === "plan") {
@@ -323,6 +339,22 @@ async function ensureRuntime(): Promise<ContainerRuntime> {
   stopVmButton.hidden = false;
   const started = performance.now();
   const promise = (async () => {
+    const [
+      { default: initSqlJs },
+      { default: sqliteWasm },
+      { DiskCache },
+      { ContainerRuntime },
+      { bootContainerKernel },
+    ] = await Promise.all([
+      import("sql.js"),
+      import("sql.js/dist/sql-wasm.wasm?url"),
+      import("../cvmfs/cache.ts"),
+      import("../container/runtime.ts"),
+      import("../container/boot.ts"),
+    ]);
+    if (epoch !== runtimeEpoch) {
+      throw new Error("Container runtime was stopped during startup.");
+    }
     const sqlite = await initSqlJs({ locateFile: () => sqliteWasm });
     const disk = await DiskCache.open(repository).catch(() => undefined);
     let run: ContainerRuntime;
@@ -451,10 +483,16 @@ async function getModuleSystem(run: ContainerRuntime): Promise<ModuleSystem> {
   if (runningRuntime !== run) {
     throw new Error("Container runtime was stopped during terminal startup.");
   }
-  moduleSystem ??= new ModuleSystem(run, {
-    files: workspace,
-    info: (tool) => appsInfo[`${tool}_arm64`],
-  });
+  if (!moduleSystem) {
+    const { ModuleSystem } = await import("../container/modules.ts");
+    if (runningRuntime !== run) {
+      throw new Error("Container runtime was stopped during terminal startup.");
+    }
+    moduleSystem = new ModuleSystem(run, {
+      files: workspace,
+      info: (tool) => appsInfo[`${tool}_arm64`],
+    });
+  }
   return moduleSystem;
 }
 
@@ -708,6 +746,38 @@ const bridge: NeurodeskBridge = {
     };
   },
 
+  async listSavedArchives(): Promise<BridgeSavedArchive[]> {
+    const lib = await getArchiveLibrary();
+    return lib.listSaved();
+  },
+
+  async saveArchive(
+    build: string,
+    onProgress?: (event: BridgeArchiveSaveProgress) => void,
+  ): Promise<{ build: string; size: number }> {
+    const lib = await getArchiveLibrary();
+    return lib.saveBuild(build, onProgress);
+  },
+
+  cancelArchiveSave(build: string): boolean {
+    return archiveLibraryInstance?.cancelSave(build) ?? false;
+  },
+
+  async removeArchive(build: string): Promise<BridgeRemoveArchiveResult> {
+    const lib = await getArchiveLibrary();
+    return lib.removeBuild(build);
+  },
+
+  canDeleteArchives(): boolean {
+    return typeof navigator !== "undefined" && typeof navigator.locks?.request === "function";
+  },
+
+  consumePendingPipeline(): BridgePendingPipeline | undefined {
+    const draft = pendingPipelineDraft;
+    pendingPipelineDraft = undefined;
+    return draft;
+  },
+
   convertDicomInWorkspace(path: string, outputDir?: string): Promise<BridgeDicomResult> {
     return convertDicomInWorkspace(workspace, path, outputDir);
   },
@@ -889,6 +959,7 @@ const bridge: NeurodeskBridge = {
     }
 
     // Prefer in-browser WebAssembly fast path (niimath, dcm2niix) with zero Linux VM boot.
+    const { wasmTools } = await import("../container/wasm.ts");
     const wasmTool = wasmTools.find((t) => t.commands.includes(argv[0]));
     if (wasmTool) {
       // Ensure validated workspace output directory exists for dcm2niix before running WASM.
@@ -1081,7 +1152,14 @@ const bridge: NeurodeskBridge = {
     return installTutorialNotebook(workspace, id);
   },
 
-  shareUrl(params: { container?: string; notebook?: string; data?: string; repo?: string }): string {
+  shareUrl(params: {
+    container?: string;
+    notebook?: string;
+    data?: string;
+    repo?: string;
+    pipeline?: string;
+    pipelineFragment?: string;
+  }): string {
     const url = new URL("./jupyter.html", location.href);
     url.search = "";
     url.hash = "";
@@ -1089,6 +1167,8 @@ const bridge: NeurodeskBridge = {
     if (params.notebook?.trim()) url.searchParams.set("notebook", params.notebook.trim());
     if (params.data?.trim()) url.searchParams.set("data", params.data.trim());
     if (params.repo?.trim()) url.searchParams.set("repo", params.repo.trim());
+    if (params.pipeline?.trim()) url.searchParams.set("pipeline", params.pipeline.trim());
+    if (params.pipelineFragment?.trim()) url.hash = `pipeline=${params.pipelineFragment.trim()}`;
     return url.href;
   },
 
@@ -1100,6 +1180,7 @@ const bridge: NeurodeskBridge = {
     } catch (error) {
       console.warn(`[neurodesk] Could not pre-bind /run/modules into ${build}:`, error);
     }
+    const { PythonKernel } = await import("../container/kernel.ts");
     const kernel = await PythonKernel.start(run, build, {
       cwd: normalizePath(cwd),
       prelude: buildKernelPrelude(build),
@@ -1264,6 +1345,7 @@ mountButton.addEventListener("click", async () => {
     const handle = await picker.call(window, { mode: "readwrite" });
     let name = handle.name.replace(/[^\w.+-]/g, "_") || "folder";
     while (workspace.folders.has(name) || workspace.memory.exists(`/${name}`)) name += "_";
+    const { FolderFs } = await import("../container/folder.ts");
     const fs = new FolderFs(handle);
     // Register in workspace.folders BEFORE creating the mountpoint dir in memory
     // so OPFS persistence immediately recognizes it as a mounted local folder.
@@ -1344,15 +1426,25 @@ async function start(): Promise<void> {
   syncPersistUi();
 
   let openPath: string | undefined;
-  if (location.search) {
+  if (location.search || location.hash) {
     const outcome = await bootstrapFromUrl(location.search, workspace, (msg) => {
       loadingEl.textContent = msg;
-    });
+    }, location.hash);
     if (outcome.container) {
       selectedContainer = outcome.container;
       renderInitialSelect();
     }
     openPath = outcome.openPath;
+    if (outcome.pendingPipeline) {
+      pendingPipelineDraft = outcome.pendingPipeline;
+      // Strip one-shot pipeline parameters from the address bar so reloads do not re-import stale drafts.
+      try {
+        const cleanUrl = new URL(location.href);
+        cleanUrl.searchParams.delete("pipeline");
+        if (cleanUrl.hash.startsWith("#pipeline=")) cleanUrl.hash = "";
+        history.replaceState(null, "", cleanUrl.href);
+      } catch {}
+    }
     if (outcome.warnings.length) {
       console.warn("[neurodesk bootstrap]", outcome.warnings.join("; "));
       setRuntimeStatus(`Bootstrap warning: ${outcome.warnings[0]}`, "failed");
