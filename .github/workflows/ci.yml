@@ -72,6 +72,11 @@ jobs:
           npm run smoke:cache
           npm run smoke:archive
           npm run smoke:eeg
+      - name: Cache lmLite self-hosted ML assets
+        uses: actions/cache@v4
+        with:
+          path: jupyter/.cache/lmlite
+          key: lmlite-assets-${{ hashFiles('scripts/lmlite-assets.json') }}
       - name: Build JupyterLite and Vite bundle
         run: |
           npm run build:jupyter
@@ -130,6 +135,11 @@ jobs:
           else
             python -m playwright install-deps chromium
           fi
+      - name: Cache lmLite self-hosted ML assets
+        uses: actions/cache@v4
+        with:
+          path: jupyter/.cache/lmlite
+          key: lmlite-assets-${{ hashFiles('scripts/lmlite-assets.json') }}
       - name: Build static bundle for live-VM smoke
         run: |
           npm --prefix jupyter run check

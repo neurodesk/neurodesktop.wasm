@@ -225,13 +225,19 @@ class NeurodeskToolsPanel extends Widget {
     clearRangesBtn.style.cssText = BTN_CSS;
     clearRangesBtn.addEventListener("click", () => void this._clearArchiveRanges());
 
+    const clearMlBtn = document.createElement("button");
+    clearMlBtn.type = "button";
+    clearMlBtn.textContent = "Clear ML Cache";
+    clearMlBtn.style.cssText = BTN_CSS;
+    clearMlBtn.addEventListener("click", () => void this._clearMlCache());
+
     const clearOpfsBtn = document.createElement("button");
     clearOpfsBtn.type = "button";
     clearOpfsBtn.textContent = "Clear OPFS Data";
     clearOpfsBtn.style.cssText = BTN_CSS;
     clearOpfsBtn.addEventListener("click", () => void this._clearOpfs());
 
-    storageBtns.append(refreshStBtn, pruneCvmfsBtn, clearCvmfsBtn, clearRangesBtn, clearOpfsBtn);
+    storageBtns.append(refreshStBtn, pruneCvmfsBtn, clearCvmfsBtn, clearRangesBtn, clearMlBtn, clearOpfsBtn);
 
     const savedHead = document.createElement("div");
     savedHead.style.cssText =
@@ -371,10 +377,18 @@ class NeurodeskToolsPanel extends Widget {
     const budgetText = info.cvmfsBudgetBytes !== undefined
       ? `budget: ${formatBytes(info.cvmfsBudgetBytes)}`
       : "budget: unlimited";
+    const mlSizeText = info.mlCacheError
+      ? `unavailable (${info.mlCacheError})`
+      : info.mlCacheEntries === 0
+        ? "0 cached file(s)"
+        : info.mlCacheUnknownSizeEntries > 0
+          ? `${info.mlCacheEntries} file(s) · ~${formatBytes(info.mlCacheBytes)} (+${info.mlCacheUnknownSizeEntries} unknown size)`
+          : `${info.mlCacheEntries} file(s) · ${formatBytes(info.mlCacheBytes)}`;
     const lines = [
       `OPFS /data: ${info.opfsFiles} file(s) · ${formatBytes(info.opfsBytes)}${stateTag}${durability}`,
       `CVMFS cache: ${info.cvmfsObjects} object(s) · ${formatBytes(info.cvmfsBytes)} (${budgetText})`,
       `Archive ranges: ${info.archiveRangeEntries} cached block(s)`,
+      `ML models (lmLite): ${mlSizeText}`,
     ];
     if (info.usageBytes !== undefined && info.quotaBytes !== undefined) {
       lines.push(`Browser quota: ${formatBytes(info.usageBytes)} / ${formatBytes(info.quotaBytes)}`);
@@ -575,6 +589,15 @@ class NeurodeskToolsPanel extends Widget {
       this._renderStorage(info, "Cleared cached .simg archive ranges.");
     } catch (err) {
       void showErrorMessage("Clear Archive Ranges Failed", errorMessage(err));
+    }
+  }
+
+  private async _clearMlCache(): Promise<void> {
+    try {
+      const info = await getBridge().clearMlCache();
+      this._renderStorage(info, "Cleared cached lmLite / Transformers.js models. Restart any running Pyodide kernel to free in-memory models.");
+    } catch (err) {
+      void showErrorMessage("Clear ML Cache Failed", errorMessage(err));
     }
   }
 

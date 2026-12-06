@@ -67,28 +67,39 @@ function normalizeMimeData(raw: Record<string, string>): IMimeBundle {
   return out;
 }
 
+const PYODIDE_LOCAL_WHEELS = [
+  "pypi/ipyniivue-0.1.0-py3-none-any.whl",
+  "pypi/lmlite-0.17.0-py3-none-any.whl",
+] as const;
+
 /**
- * Injects the locally-built `ipyniivue` pure-Python wheel into Pyodide's
- * `loadPyodideOptions.packages` using an absolute same-origin URL so
- * `from ipyniivue import NiiVue` works in the very first cell of a Pyodide notebook.
+ * Injects locally staged pure-Python wheels (`ipyniivue` and `lmlite`) into Pyodide's
+ * `loadPyodideOptions.packages` using absolute same-origin URLs so both
+ * `from ipyniivue import NiiVue` and `from lmlite import OnnxModel` work in Cell 1
+ * of any Pyodide notebook with zero external PyPI network dependency.
  */
-function configurePyodideIpniivueWheel(): void {
+function configurePyodideLocalWheels(): void {
   try {
     const key = "@jupyterlite/pyodide-kernel-extension:kernel";
-    const wheelUrl = new URL("pypi/ipyniivue-0.1.0-py3-none-any.whl", PageConfig.getBaseUrl()).href;
+    const base = PageConfig.getBaseUrl();
     const raw = PageConfig.getOption("litePluginSettings");
     const settings = (raw ? JSON.parse(raw) : {}) as Record<string, Record<string, unknown>>;
     const pluginSettings = (settings[key] ?? {}) as Record<string, unknown>;
     const loadOpts = (pluginSettings.loadPyodideOptions ?? {}) as Record<string, unknown>;
     const packages = Array.isArray(loadOpts.packages) ? [...(loadOpts.packages as string[])] : [];
-    if (!packages.includes(wheelUrl)) {
-      packages.push(wheelUrl);
+    for (const rel of PYODIDE_LOCAL_WHEELS) {
+      const wheelUrl = new URL(rel, base).href;
+      if (!packages.includes(wheelUrl)) {
+        packages.push(wheelUrl);
+      }
     }
     loadOpts.packages = packages;
     pluginSettings.loadPyodideOptions = loadOpts;
     settings[key] = pluginSettings;
     PageConfig.setOption("litePluginSettings", JSON.stringify(settings));
-  } catch {}
+  } catch (err) {
+    console.warn("[neurodesk] Failed to configure local Pyodide wheels:", err);
+  }
 }
 
 class NeurodeskKernel extends BaseKernel {
@@ -491,7 +502,7 @@ export const kernelPlugin: ServiceManagerPlugin<void> = {
   autoStart: true,
   requires: [IKernelSpecs],
   activate: (_app, kernelspecs: IKernelSpecs) => {
-    configurePyodideIpniivueWheel();
+    configurePyodideLocalWheels();
     kernelspecs.register({
       spec: {
         name: KERNEL_NAME,

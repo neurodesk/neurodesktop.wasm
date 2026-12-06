@@ -51,6 +51,8 @@ export interface FlushResult {
   error?: string;
 }
 
+export const ML_MODEL_CACHE_NAMES = ["lmlite-onnx-models", "transformers-cache"] as const;
+
 export interface StorageSummary {
   opfsSupported: boolean;
   persistEnabled: boolean;
@@ -65,6 +67,10 @@ export interface StorageSummary {
   cvmfsBudgetPreset: CacheBudgetPreset;
   cvmfsBudgetBytes?: number;
   archiveRangeEntries: number;
+  mlCacheEntries: number;
+  mlCacheBytes: number;
+  mlCacheUnknownSizeEntries: number;
+  mlCacheError?: string;
   containerSource: ContainerSourceMode;
   lastError?: string;
 }
@@ -1707,6 +1713,34 @@ export async function getStorageSummary(
     }
   } catch {}
 
+  let mlCacheEntries = 0;
+  let mlCacheBytes = 0;
+  let mlCacheUnknownSizeEntries = 0;
+  let mlCacheError: string | undefined;
+  try {
+    if (typeof caches !== "undefined") {
+      for (const name of ML_MODEL_CACHE_NAMES) {
+        if (!(await caches.has(name))) continue;
+        const c = await caches.open(name);
+        const reqs = await c.keys();
+        for (const req of reqs) {
+          mlCacheEntries++;
+          // Read Content-Length header cheaply without materializing multi-hundred-MB model bodies.
+          const resp = await c.match(req);
+          const lenHeader = resp?.headers.get("content-length");
+          const parsedLen = lenHeader !== null && lenHeader !== undefined ? Number(lenHeader) : Number.NaN;
+          if (Number.isFinite(parsedLen) && parsedLen >= 0) {
+            mlCacheBytes += parsedLen;
+          } else {
+            mlCacheUnknownSizeEntries++;
+          }
+        }
+      }
+    }
+  } catch (err) {
+    mlCacheError = errorText(err);
+  }
+
   return {
     opfsSupported,
     persistEnabled: opfs.isEnabled(),
@@ -1721,9 +1755,25 @@ export async function getStorageSummary(
     cvmfsBudgetPreset,
     cvmfsBudgetBytes,
     archiveRangeEntries,
+    mlCacheEntries,
+    mlCacheBytes,
+    mlCacheUnknownSizeEntries,
+    mlCacheError,
     containerSource: getContainerSourceMode(),
     lastError: opfs.lastError(),
   };
+}
+
+/**
+ * Clears ONLY the exact lmLite / Transformers.js model caches without touching
+ * unrelated origin caches (such as archive ranges, CVMFS, or OPFS).
+ */
+export async function clearMlModelCache(): Promise<void> {
+  if (typeof caches !== "undefined") {
+    for (const name of ML_MODEL_CACHE_NAMES) {
+      await caches.delete(name);
+    }
+  }
 }
 
 export async function clearCvmfsDiskCache(repository: string, activeCache?: DiskCache): Promise<void> {

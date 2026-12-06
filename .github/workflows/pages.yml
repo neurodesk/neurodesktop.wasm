@@ -53,6 +53,11 @@ jobs:
           npm run smoke:eeg
       - name: Build the arm64 guest
         run: sh guest/build.sh
+      - name: Cache lmLite self-hosted ML assets
+        uses: actions/cache@v4
+        with:
+          path: jupyter/.cache/lmlite
+          key: lmlite-assets-${{ hashFiles('scripts/lmlite-assets.json') }}
       - name: Build the static site
         run: |
           npm run build

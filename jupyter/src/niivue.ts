@@ -1,5 +1,5 @@
 import type { JupyterFrontEnd, JupyterFrontEndPlugin } from "@jupyterlab/application";
-import { ICommandPalette } from "@jupyterlab/apputils";
+import { ICommandPalette, ToolbarButton } from "@jupyterlab/apputils";
 import {
   ABCWidgetFactory,
   DocumentModel,
@@ -11,6 +11,7 @@ import { IRenderMimeRegistry } from "@jupyterlab/rendermime";
 import type { IRenderMime } from "@jupyterlab/rendermime-interfaces";
 import { Widget } from "@lumino/widgets";
 import { DRIVE_NAME } from "./bridge";
+import { CMD_OPEN_IN_WEBAPP } from "./webapps";
 
 export const NIIVUE_MIME = "application/vnd.neurodesk.niivue+json";
 const FACTORY_NAME = "NiiVue";
@@ -162,9 +163,32 @@ class NiivueFrameWidget extends Widget {
 }
 
 class NiivueDocumentFactory extends ABCWidgetFactory<DocumentWidget<NiivueFrameWidget>> {
+  private readonly _commands: JupyterFrontEnd["commands"];
+
+  constructor(
+    options: DocumentRegistry.IWidgetFactoryOptions<DocumentWidget<NiivueFrameWidget>>,
+    commands: JupyterFrontEnd["commands"],
+  ) {
+    super(options);
+    this._commands = commands;
+  }
+
   protected createNewWidget(context: DocumentRegistry.IContext<DocumentRegistry.IModel>): DocumentWidget<NiivueFrameWidget> {
     const content = new NiivueFrameWidget();
     const widget = new DocumentWidget({ content, context });
+    widget.toolbar.addItem(
+      "open-in-webapp",
+      new ToolbarButton({
+        label: "Open in Webapp ↗",
+        tooltip: "Prepare this scan and open a compatible Neurodesk Webapp on webapps.neurodesk.org",
+        onClick: () => {
+          void this._commands.execute(CMD_OPEN_IN_WEBAPP, {
+            path: stripDrivePrefix(context.path),
+            isDir: false,
+          });
+        },
+      }),
+    );
     const load = () => {
       const wsPath = stripDrivePrefix(context.path);
       content.openSpec({ volumes: [{ path: wsPath }], showToolbar: true });
@@ -217,14 +241,17 @@ export const niivueViewerPlugin: JupyterFrontEndPlugin<void> = {
       docRegistry.addFileType(ft);
     }
 
-    const factory = new NiivueDocumentFactory({
-      name: FACTORY_NAME,
-      label: "NiiVue",
-      modelName: MODEL_NAME,
-      fileTypes: FILE_TYPE_NAMES,
-      defaultFor: FILE_TYPE_NAMES,
-      readOnly: true,
-    });
+    const factory = new NiivueDocumentFactory(
+      {
+        name: FACTORY_NAME,
+        label: "NiiVue",
+        modelName: MODEL_NAME,
+        fileTypes: FILE_TYPE_NAMES,
+        defaultFor: FILE_TYPE_NAMES,
+        readOnly: true,
+      },
+      commands,
+    );
     docRegistry.addWidgetFactory(factory);
 
     commands.addCommand(OPEN_CMD, {

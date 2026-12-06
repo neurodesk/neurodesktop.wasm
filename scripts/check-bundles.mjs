@@ -58,3 +58,32 @@ if (failed) {
   console.error("\nBundle budget check failed. Inspect static imports above.");
   process.exit(1);
 }
+
+// Verify self-hosted lmLite Pyodide wheel & Transformers.js / ONNX Runtime Web assets
+const lmliteAssets = JSON.parse(readFileSync(resolve(process.cwd(), "scripts", "lmlite-assets.json"), "utf8"));
+const lmliteWhl = resolve(distDir, "jupyter", "pypi", lmliteAssets.lmlite.filename);
+const vendorDir = resolve(distDir, "jupyter", "vendor", "transformers");
+const VENDOR_BUDGET_MB = 45;
+if (!existsSync(lmliteWhl)) {
+  console.error(`Missing staged lmLite wheel: ${lmliteWhl}`);
+  process.exit(1);
+}
+const requiredVendor = ["version.txt", "NOTICE.txt", ...lmliteAssets.vendorFiles.map((f) => f.name)];
+let vendorBytes = 0;
+for (const name of requiredVendor) {
+  const p = resolve(vendorDir, name);
+  if (!existsSync(p)) {
+    console.error(`Missing staged lmLite vendor asset: ${p}`);
+    process.exit(1);
+  }
+  vendorBytes += statSync(p).size;
+}
+const vendorMb = vendorBytes / (1024 * 1024);
+const vendorOk = vendorMb <= VENDOR_BUDGET_MB;
+console.log(
+  `${"lmlite vendor".padEnd(16)} ${vendorMb.toFixed(1).padStart(8)} MB / ${String(VENDOR_BUDGET_MB).padStart(5)} MB  [${vendorOk ? "OK" : "OVER"}]`,
+);
+if (!reportOnly && !vendorOk) {
+  console.error(`\nlmLite vendor directory exceeded ${VENDOR_BUDGET_MB} MB budget.`);
+  process.exit(1);
+}

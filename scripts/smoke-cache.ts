@@ -6,7 +6,9 @@ import { bytesToHex } from "@noble/hashes/utils.js";
 import forge from "node-forge";
 import "fake-indexeddb/auto";
 import { openDB } from "idb";
+import initSqlJs from "sql.js";
 import { DiskCache, PARALLEL_READS, parallel } from "../src/cvmfs/cache.ts";
+import { Cvmfs } from "../src/cvmfs/filesystem.ts";
 import { verifiedSnapshotWithBundle, verifySnapshotBundle } from "../src/cvmfs/manifest.ts";
 import { CvmfsTransportError, isCvmfsTransportError, ObjectStore, objectKey } from "../src/cvmfs/objects.ts";
 
@@ -519,6 +521,802 @@ assert.equal(active, 0);
   }
   assert.equal(certFetched, false, "Expired whitelist must fail BEFORE fetching certificate");
   assert.equal(isCvmfsTransportError(caughtErr), false, "Expired whitelist must NOT be misclassified as transport error");
+
+  // 12. Wave H2: AggregateError classification, ObjectStore mirror demotion, mixed-failure preservation,
+  //     and root-validated Cvmfs.open() racing!
+  assert.equal(
+    isCvmfsTransportError(new AggregateError([new CvmfsTransportError("m1 down"), new CvmfsTransportError("m2 down")])),
+    true,
+    "AggregateError of all-transport errors must classify as transport",
+  );
+  assert.equal(
+    isCvmfsTransportError(new AggregateError([new CvmfsTransportError("m1 down"), new Error("bad hash")])),
+    false,
+    "AggregateError containing any non-transport error must NOT classify as transport",
+  );
+
+  // Mixed-failure inside fetchSnapshotBundle: fast transport failure on manifest + expired whitelist received MUST fail closed!
+  let mixedErr: unknown;
+  try {
+    await verifiedSnapshotWithBundle("https://mirror.invalid", repoName, masterPem, async (input) => {
+      const u = String(input);
+      if (u.endsWith("/.cvmfspublished")) throw new TypeError("fast manifest network error");
+      if (u.endsWith("/.cvmfswhitelist")) return new Response(expiredWhitelistBytes);
+      throw new Error("unexpected cert fetch");
+    });
+  } catch (err) {
+    mixedErr = err;
+  }
+  assert.equal(isCvmfsTransportError(mixedErr), false, "Expired whitelist received alongside manifest transport error must fail closed");
+
+  // ObjectStore mirror demotion: black-holed Mirror 0 gets demoted after first transport error
+  {
+    const hits: string[] = [];
+    const objBytes1 = Uint8Array.from(deflateSync(new TextEncoder().encode("payload-1")));
+    const objHash1 = bytesToHex(sha1(objBytes1));
+    const objBytes2 = Uint8Array.from(deflateSync(new TextEncoder().encode("payload-2")));
+    const objHash2 = bytesToHex(sha1(objBytes2));
+    const demoteStore = new ObjectStore(
+      ["https://m0.invalid", "https://m1.invalid"],
+      async (input) => {
+        const u = String(input);
+        if (u.startsWith("https://m0.invalid")) {
+          hits.push("m0");
+          throw new TypeError("m0 black-holed");
+        }
+        hits.push("m1");
+        if (u.includes(objHash1.slice(2))) return new Response(objBytes1);
+        return new Response(objBytes2);
+      },
+    );
+    await demoteStore.get("/p1", objHash1, "");
+    assert.deepEqual(hits, ["m0", "m1"], "First miss tries m0 then fails over to m1");
+    hits.length = 0;
+    await demoteStore.get("/p2", objHash2, "");
+    assert.deepEqual(hits, ["m1"], "Demoted m0 must be skipped on subsequent reads while m1 is healthy");
+    demoteStore.close();
+  }
+
+  // Build a real minimal SQLite CVMFS root catalog for deterministic Cvmfs.open() racing tests
+  const sqlite = await initSqlJs();
+  const makeRootCatalogBytes = (revisionTag: number) => {
+    const db = new sqlite.Database();
+    db.run(`
+      CREATE TABLE properties (key TEXT, value TEXT);
+      INSERT INTO properties VALUES ('schema', '2.5'), ('root_prefix', '');
+      CREATE TABLE catalog (
+        md5path_1 INTEGER, md5path_2 INTEGER, parent_1 INTEGER, parent_2 INTEGER,
+        hardlinks INTEGER, hash BLOB, size INTEGER, mode INTEGER, mtime INTEGER,
+        flags INTEGER, name TEXT, symlink TEXT, uid INTEGER, gid INTEGER
+      );
+      CREATE TABLE nested_catalogs (path TEXT, sha1 TEXT, size INTEGER);
+      CREATE TABLE chunks (md5path_1 INTEGER, md5path_2 INTEGER, offset INTEGER, size INTEGER, hash BLOB);
+    `);
+    // Root "/" has md5("") = d41d8cd98f00b204 e9800998ecf8427e -> signed 64-bit little-endian halves
+    // Use md5("") computed via node crypto to match filesystem.ts splitHash("")
+    const md5Empty = createHash("md5").update("").digest();
+    const dv = new DataView(md5Empty.buffer, md5Empty.byteOffset, md5Empty.byteLength);
+    const md5_1 = dv.getBigInt64(0, true).toString();
+    const md5_2 = dv.getBigInt64(8, true).toString();
+    db.run(
+      `INSERT INTO catalog VALUES (${md5_1}, ${md5_2}, 0, 0, 2, X'', 4096, ${0o040755}, ${1700000000 + revisionTag}, 1, '', '', 0, 0)`,
+    );
+    const raw = db.export();
+    db.close();
+    const deflated = Uint8Array.from(deflateSync(raw));
+    return { deflated, hash: bytesToHex(sha1(deflated)) };
+  };
+
+  const cat42 = makeRootCatalogBytes(42);
+  const cat43 = makeRootCatalogBytes(43);
+  const makeSignedManifest = (rev: number, catHash: string) => {
+    const payload = `C${catHash}\nR${"d41d8cd98f00b204e9800998ecf8427e"}\nX${certObjHash}\nS${rev}\nN${repoName}\n`;
+    return makeLetter(payload, (h) => {
+      const md = forge.md.sha1.create();
+      md.update(h, "utf8");
+      const rawSig = pubKeys.privateKey.sign(md);
+      return Uint8Array.from(rawSig, (c) => c.charCodeAt(0));
+    });
+  };
+  const manifest42 = makeSignedManifest(42, cat42.hash);
+  const manifest43 = makeSignedManifest(43, cat43.hash);
+  const testNow = Date.parse("2026-06-01T00:00:00Z");
+
+  // 12a. Fast mirror wins & slow probe is aborted; winning store stays alive after probe abort!
+  {
+    let slowAborted = false;
+    const fs = await Cvmfs.open({
+      repository: repoName,
+      mirrors: ["https://slow.invalid", "https://fast.invalid"],
+      masterKey: masterPem,
+      sqlite,
+      raceGraceMs: 0,
+      nowMs: testNow,
+      persistMirrorSelection: false,
+      fetch: async (input, init) => {
+        const u = String(input);
+        if (u.startsWith("https://slow.invalid")) {
+          return new Promise<Response>((_, reject) => {
+            init?.signal?.addEventListener("abort", () => {
+              slowAborted = true;
+              reject(init.signal?.reason ?? new DOMException("Aborted", "AbortError"));
+            }, { once: true });
+          });
+        }
+        if (u.endsWith("/.cvmfspublished")) return new Response(manifest42);
+        if (u.endsWith("/.cvmfswhitelist")) return new Response(whitelistBytes);
+        if (u.endsWith(`${certObjHash.slice(2)}X`)) return new Response(certCompressed);
+        if (u.endsWith(`${cat42.hash.slice(2)}C`)) return new Response(cat42.deflated);
+        return new Response("not found", { status: 404 });
+      },
+    });
+    assert.equal(fs.mirror, "https://fast.invalid");
+    assert.equal(fs.snapshot.revision, 42);
+    assert.equal(fs.offline, false);
+    assert.equal(slowAborted, true, "Losing slow mirror probe must be aborted");
+    assert.equal((await fs.getattr("/")).type, "dir");
+    fs.close();
+  }
+
+  // 12b. Higher revision responding within grace window beats faster older mirror!
+  {
+    const fs = await Cvmfs.open({
+      repository: repoName,
+      mirrors: ["https://older.invalid", "https://newer.invalid"],
+      masterKey: masterPem,
+      sqlite,
+      raceGraceMs: 120,
+      nowMs: testNow,
+      persistMirrorSelection: false,
+      fetch: async (input) => {
+        const u = String(input);
+        if (u.startsWith("https://newer.invalid")) {
+          await new Promise((r) => setTimeout(r, 15));
+          if (u.endsWith("/.cvmfspublished")) return new Response(manifest43);
+          if (u.endsWith("/.cvmfswhitelist")) return new Response(whitelistBytes);
+          if (u.endsWith(`${certObjHash.slice(2)}X`)) return new Response(certCompressed);
+          if (u.endsWith(`${cat43.hash.slice(2)}C`)) return new Response(cat43.deflated);
+        }
+        if (u.endsWith("/.cvmfspublished")) return new Response(manifest42);
+        if (u.endsWith("/.cvmfswhitelist")) return new Response(whitelistBytes);
+        if (u.endsWith(`${certObjHash.slice(2)}X`)) return new Response(certCompressed);
+        if (u.endsWith(`${cat42.hash.slice(2)}C`)) return new Response(cat42.deflated);
+        return new Response("not found", { status: 404 });
+      },
+    });
+    assert.equal(fs.mirror, "https://newer.invalid", "Higher revision within grace window must win");
+    assert.equal(fs.snapshot.revision, 43);
+    fs.close();
+  }
+
+  // 12c. Fast mirror whose root catalog is missing falls through cleanly to second mirror!
+  {
+    const fs = await Cvmfs.open({
+      repository: repoName,
+      mirrors: ["https://missing-root.invalid", "https://complete.invalid"],
+      masterKey: masterPem,
+      sqlite,
+      raceGraceMs: 0,
+      nowMs: testNow,
+      persistMirrorSelection: false,
+      fetch: async (input, init) => {
+        const u = String(input);
+        if (u.startsWith("https://missing-root.invalid")) {
+          if (u.endsWith("/.cvmfspublished")) return new Response(manifest43);
+          if (u.endsWith("/.cvmfswhitelist")) return new Response(whitelistBytes);
+          if (u.endsWith(`${certObjHash.slice(2)}X`)) return new Response(certCompressed);
+          return new Response("missing catalog", { status: 404 });
+        }
+        // Delay slightly on pass 1 so missing-root wins pass 1, then complete serves rev 42 on pass 2!
+        if (init?.signal?.aborted) throw new DOMException("Aborted", "AbortError");
+        if (u.endsWith("/.cvmfspublished")) return new Response(manifest42);
+        if (u.endsWith("/.cvmfswhitelist")) return new Response(whitelistBytes);
+        if (u.endsWith(`${certObjHash.slice(2)}X`)) return new Response(certCompressed);
+        if (u.endsWith(`${cat42.hash.slice(2)}C`)) return new Response(cat42.deflated);
+        return new Response("not found", { status: 404 });
+      },
+    });
+    assert.equal(fs.mirror, "https://complete.invalid", "Must fall through when winning manifest's root catalog is missing");
+    assert.equal(fs.snapshot.revision, 42);
+    fs.close();
+  }
+
+  // 12d. Offline fallback security: all-transport falls back to cached snapshot,
+  //      while ONE expired/invalid mirror + ONE transport-down mirror MUST fail closed!
+  {
+    const raceDisk = await DiskCache.open("h2-offline-gate", { maxBytes: 0, protectWindowMs: 0 });
+    // Seed a valid online mount first so DiskCache holds verified snapshot + root catalog
+    const seeded = await Cvmfs.open({
+      repository: repoName,
+      mirrors: ["https://seed.invalid"],
+      masterKey: masterPem,
+      sqlite,
+      disk: raceDisk,
+      nowMs: testNow,
+      persistMirrorSelection: false,
+      fetch: async (input) => {
+        const u = String(input);
+        if (u.endsWith("/.cvmfspublished")) return new Response(manifest42);
+        if (u.endsWith("/.cvmfswhitelist")) return new Response(whitelistBytes);
+        if (u.endsWith(`${certObjHash.slice(2)}X`)) return new Response(certCompressed);
+        if (u.endsWith(`${cat42.hash.slice(2)}C`)) return new Response(cat42.deflated);
+        return new Response("not found", { status: 404 });
+      },
+    });
+    seeded.close();
+
+    // All mirrors transport-down -> offline fallback succeeds!
+    const offline = await Cvmfs.open({
+      repository: repoName,
+      mirrors: ["https://down1.invalid", "https://down2.invalid"],
+      masterKey: masterPem,
+      sqlite,
+      disk: raceDisk,
+      nowMs: testNow,
+      persistMirrorSelection: false,
+      fetch: async () => { throw new TypeError("network unreachable"); },
+    });
+    assert.equal(offline.offline, true);
+    assert.equal(offline.snapshot.revision, 42);
+    offline.close();
+
+    // One mirror serves expired whitelist, other is transport-down -> MUST fail closed (NO offline fallback)!
+    await assert.rejects(
+      Cvmfs.open({
+        repository: repoName,
+        mirrors: ["https://expired.invalid", "https://down2.invalid"],
+        masterKey: masterPem,
+        sqlite,
+        disk: raceDisk,
+        nowMs: testNow,
+        persistMirrorSelection: false,
+        fetch: async (input) => {
+          const u = String(input);
+          if (u.startsWith("https://down2.invalid")) throw new TypeError("network unreachable");
+          if (u.endsWith("/.cvmfspublished")) return new Response(manifest42);
+          if (u.endsWith("/.cvmfswhitelist")) return new Response(expiredWhitelistBytes);
+          return new Response("not found", { status: 404 });
+        },
+      }),
+      /expired|Could not open/i,
+      "One invalid/expired mirror + one offline mirror must fail closed without offline fallback",
+    );
+
+    // 12e. Grace timer + already-received expired whitelist + transport-only root/retry MUST fail closed!
+    // Mirror A verifies manifest first (starting grace timer), while Mirror B has ALREADY downloaded an
+    // expired whitelist and is waiting on its manifest. Grace timer fires -> Mirror A's root catalog fetch
+    // fails with transport error -> if Mirror B retries it fails with transport error. The expired whitelist
+    // from pass 1 MUST NOT be discarded by the grace abort, so offline fallback MUST NOT trigger!
+    {
+      let mirrorBAttempt = 0;
+      await assert.rejects(
+        Cvmfs.open({
+          repository: repoName,
+          mirrors: ["https://fast-no-root.invalid", "https://slow-expired.invalid"],
+          masterKey: masterPem,
+          sqlite,
+          disk: raceDisk,
+          raceGraceMs: 25,
+          nowMs: testNow,
+          persistMirrorSelection: false,
+          fetch: async (input, init) => {
+            const u = String(input);
+            if (u.startsWith("https://fast-no-root.invalid")) {
+              if (u.endsWith("/.cvmfspublished")) {
+                await new Promise((r) => setTimeout(r, 10));
+                return new Response(manifest43);
+              }
+              if (u.endsWith("/.cvmfswhitelist")) return new Response(whitelistBytes);
+              if (u.endsWith(`${certObjHash.slice(2)}X`)) return new Response(certCompressed);
+              // Root catalog fails with transport error (not cached for rev 43)
+              throw new TypeError("fast-no-root transport drop on root catalog");
+            }
+            // Mirror B: immediately serves expired whitelist on pass 1 while manifest hangs until grace abort;
+            // on any pass-2 retry fails with transport error.
+            if (u.endsWith("/.cvmfswhitelist")) {
+              mirrorBAttempt++;
+              if (mirrorBAttempt === 1) return new Response(expiredWhitelistBytes);
+              throw new TypeError("mirror B transport down on retry");
+            }
+            if (u.endsWith("/.cvmfspublished")) {
+              if (mirrorBAttempt <= 1) {
+                return new Promise<Response>((_, reject) => {
+                  init?.signal?.addEventListener("abort", () => {
+                    reject(init.signal?.reason ?? new DOMException("Aborted", "AbortError"));
+                  }, { once: true });
+                });
+              }
+              throw new TypeError("mirror B transport down on retry");
+            }
+            throw new TypeError("unexpected request");
+          },
+        }),
+        /expired|Could not open/i,
+        "Grace abort must preserve integrity failure from already-received expired whitelist and block offline fallback",
+      );
+
+      // Fetch-layer rejection variant (oversized > 64 KiB whitelist rejected in fetchBytes before parsing)
+      // combined with grace expiry + transport-only root/retry MUST ALSO fail closed!
+      let oversizedAttempt = 0;
+      await assert.rejects(
+        Cvmfs.open({
+          repository: repoName,
+          mirrors: ["https://fast-no-root2.invalid", "https://oversized-wl.invalid"],
+          masterKey: masterPem,
+          sqlite,
+          disk: raceDisk,
+          raceGraceMs: 25,
+          nowMs: testNow,
+          persistMirrorSelection: false,
+          fetch: async (input, init) => {
+            const u = String(input);
+            if (u.startsWith("https://fast-no-root2.invalid")) {
+              if (u.endsWith("/.cvmfspublished")) {
+                await new Promise((r) => setTimeout(r, 10));
+                return new Response(manifest43);
+              }
+              if (u.endsWith("/.cvmfswhitelist")) return new Response(whitelistBytes);
+              if (u.endsWith(`${certObjHash.slice(2)}X`)) return new Response(certCompressed);
+              throw new TypeError("fast-no-root2 transport drop on root catalog");
+            }
+            if (u.endsWith("/.cvmfswhitelist")) {
+              oversizedAttempt++;
+              if (oversizedAttempt === 1) return new Response(new Uint8Array(70 * 1024));
+              throw new TypeError("oversized-wl transport down on retry");
+            }
+            if (u.endsWith("/.cvmfspublished")) {
+              if (oversizedAttempt <= 1) {
+                return new Promise<Response>((_, reject) => {
+                  init?.signal?.addEventListener("abort", () => {
+                    reject(init.signal?.reason ?? new DOMException("Aborted", "AbortError"));
+                  }, { once: true });
+                });
+              }
+              throw new TypeError("oversized-wl transport down on retry");
+            }
+            throw new TypeError("unexpected request");
+          },
+        }),
+        /too large|exceed|Could not open/i,
+        "Grace abort must preserve fetch-layer oversized whitelist rejection and block offline fallback",
+      );
+    }
+
+    // 12f. Local verified revision floor:
+    //  - Seed verified rev 43 into DiskCache.
+    //  - If only a lagging rev 42 mirror is reachable (while another is transport-down), rollback to rev 42
+    //    is rejected AND Cvmfs.open() falls back cleanly to verified cached rev 43 (NOT a hard failure!).
+    //  - If the stored snapshot's whitelist has expired, floor is disabled (with warning) so online rev 42 mounts!
+    {
+      const floorDisk = await DiskCache.open("h2-rev-floor", { maxBytes: 0, protectWindowMs: 0 });
+      const seeded43 = await Cvmfs.open({
+        repository: repoName,
+        mirrors: ["https://seed43.invalid"],
+        masterKey: masterPem,
+        sqlite,
+        disk: floorDisk,
+        nowMs: testNow,
+        persistMirrorSelection: false,
+        fetch: async (input) => {
+          const u = String(input);
+          if (u.endsWith("/.cvmfspublished")) return new Response(manifest43);
+          if (u.endsWith("/.cvmfswhitelist")) return new Response(whitelistBytes);
+          if (u.endsWith(`${certObjHash.slice(2)}X`)) return new Response(certCompressed);
+          if (u.endsWith(`${cat43.hash.slice(2)}C`)) return new Response(cat43.deflated);
+          return new Response("not found", { status: 404 });
+        },
+      });
+      seeded43.close();
+
+      // Lagging rev 42 mirror only -> must NOT roll back to 42; mounts verified local rev 43 instead!
+      const preserved = await Cvmfs.open({
+        repository: repoName,
+        mirrors: ["https://lagging42.invalid", "https://down43.invalid"],
+        masterKey: masterPem,
+        sqlite,
+        disk: floorDisk,
+        raceGraceMs: 0,
+        nowMs: testNow,
+        persistMirrorSelection: false,
+        fetch: async (input) => {
+          const u = String(input);
+          if (u.startsWith("https://down43.invalid")) throw new TypeError("down");
+          if (u.endsWith("/.cvmfspublished")) return new Response(manifest42);
+          if (u.endsWith("/.cvmfswhitelist")) return new Response(whitelistBytes);
+          if (u.endsWith(`${certObjHash.slice(2)}X`)) return new Response(certCompressed);
+          if (u.endsWith(`${cat42.hash.slice(2)}C`)) return new Response(cat42.deflated);
+          return new Response("not found", { status: 404 });
+        },
+      });
+      assert.equal(preserved.offline, true, "Lagging mirror must fall back to verified newer cached snapshot instead of rolling back or failing");
+      assert.equal(preserved.snapshot.revision, 43);
+      preserved.close();
+
+      // Expired stored whitelist (2031) -> floor disabled, valid 2031 online rev 42 mounts cleanly!
+      const futureNow = Date.parse("2031-06-01T00:00:00Z");
+      const futureWhitelistPayload = `20260101000000\nE20350101000000\nN${repoName}\n${certFingerprint}\n`;
+      const futureWhitelistBytes = makeLetter(futureWhitelistPayload, (h) => {
+        const rawSig = masterKeys.privateKey.sign(h as unknown as forge.md.MessageDigest, "NONE");
+        return Uint8Array.from(rawSig, (c) => c.charCodeAt(0));
+      });
+      const mountedAfterExpiry = await Cvmfs.open({
+        repository: repoName,
+        mirrors: ["https://fresh42.invalid"],
+        masterKey: masterPem,
+        sqlite,
+        disk: floorDisk,
+        nowMs: futureNow,
+        persistMirrorSelection: false,
+        fetch: async (input) => {
+          const u = String(input);
+          if (u.endsWith("/.cvmfspublished")) return new Response(manifest42);
+          if (u.endsWith("/.cvmfswhitelist")) return new Response(futureWhitelistBytes);
+          if (u.endsWith(`${certObjHash.slice(2)}X`)) return new Response(certCompressed);
+          if (u.endsWith(`${cat42.hash.slice(2)}C`)) return new Response(cat42.deflated);
+          return new Response("not found", { status: 404 });
+        },
+      });
+      assert.equal(mountedAfterExpiry.offline, false);
+      assert.equal(mountedAfterExpiry.snapshot.revision, 42);
+      mountedAfterExpiry.close();
+
+      // Reopen OFFLINE after recovering from expired rev 43 -> must mount newly persisted rev 42 cleanly!
+      const offlineAfterRecovery = await Cvmfs.open({
+        repository: repoName,
+        mirrors: ["https://down-after-recovery.invalid"],
+        masterKey: masterPem,
+        sqlite,
+        disk: floorDisk,
+        nowMs: futureNow,
+        persistMirrorSelection: false,
+        fetch: async () => { throw new TypeError("network unreachable"); },
+      });
+      assert.equal(offlineAfterRecovery.offline, true, "Offline reopen after expired-snapshot recovery must succeed");
+      assert.equal(offlineAfterRecovery.snapshot.revision, 42);
+      offlineAfterRecovery.close();
+
+      // Concurrent-refresh interleaving through Cvmfs.open():
+      // Seed expired rev 43, start Cvmfs.open() at futureNow against a rev 42 mirror, and while
+      // rev 42's root catalog is being fetched, simulate another tab writing a fresh valid rev 43!
+      // Cvmfs.open() MUST NOT return the older rev 42 session — it must reject the downgrade and
+      // mount the concurrently verified rev 43!
+      {
+        const concDisk = await DiskCache.open("h2-concurrent-refresh", { maxBytes: 0, protectWindowMs: 0 });
+        await concDisk.write(objectKey(cat43.hash, "C", 0), "/", cat43.deflated);
+        await concDisk.writeSnapshot({
+          revision: 43,
+          savedAt: testNow,
+          manifestBytes: manifest43,
+          whitelistBytes, // expired at futureNow!
+          certificateObjectBytes: certCompressed,
+        }, objectKey(cat43.hash, "C", 0), { requirePinStored: true });
+
+        let injectedFresh43 = false;
+        const concurrentRes = await Cvmfs.open({
+          repository: repoName,
+          mirrors: ["https://lagging42-concurrent.invalid"],
+          masterKey: masterPem,
+          sqlite,
+          disk: concDisk,
+          nowMs: futureNow,
+          persistMirrorSelection: false,
+          fetch: async (input) => {
+            const u = String(input);
+            if (u.endsWith("/.cvmfspublished")) return new Response(manifest42);
+            if (u.endsWith("/.cvmfswhitelist")) return new Response(futureWhitelistBytes);
+            if (u.endsWith(`${certObjHash.slice(2)}X`)) return new Response(certCompressed);
+            if (u.endsWith(`${cat42.hash.slice(2)}C`)) {
+              if (!injectedFresh43) {
+                injectedFresh43 = true;
+                // Simulate concurrent tab finishing a fresh valid rev 43 mount before our writeSnapshot!
+                await concDisk.writeSnapshot({
+                  revision: 43,
+                  savedAt: futureNow,
+                  manifestBytes: manifest43,
+                  whitelistBytes: futureWhitelistBytes,
+                  certificateObjectBytes: certCompressed,
+                }, objectKey(cat43.hash, "C", 0), { requirePinStored: true });
+              }
+              return new Response(cat42.deflated);
+            }
+            return new Response("not found", { status: 404 });
+          },
+        });
+        assert.equal(injectedFresh43, true);
+        assert.equal(concurrentRes.offline, true);
+        assert.equal(
+          concurrentRes.snapshot.revision,
+          43,
+          "Concurrent fresh rev 43 written during rev 42 open must prevent returning older rev 42",
+        );
+        assert.equal((await concDisk.readSnapshot())?.revision, 43);
+        concurrentRes.close();
+
+        // Missing candidate root entry (requirePinStored fails) MUST STILL report a higher stored revision conflict!
+        let missingPinConflictRev = -1;
+        const wroteMissingPin = await concDisk.writeSnapshot(
+          {
+            revision: 42,
+            savedAt: futureNow + 10,
+            manifestBytes: manifest42,
+            whitelistBytes: futureWhitelistBytes,
+            certificateObjectBytes: certCompressed,
+          },
+          "nonexistent-pin-key",
+          {
+            requirePinStored: true,
+            onRevisionConflict: (newer) => {
+              missingPinConflictRev = newer.revision;
+            },
+          },
+        );
+        assert.equal(wroteMissingPin, false);
+        assert.equal(missingPinConflictRev, 43, "Conflict detection must run before requirePinStored early return");
+
+        // Retry CAS race: attempt 0 sees a different expired rev 43 row, and before attempt 1's retry
+        // another tab writes fresh valid rev 43 -> Cvmfs.open() MUST catch the retry conflict and return rev 43!
+        const retryDisk = await DiskCache.open("h2-retry-cas-race", { maxBytes: 0, protectWindowMs: 0 });
+        await retryDisk.write(objectKey(cat43.hash, "C", 0), "/", cat43.deflated);
+        await retryDisk.writeSnapshot({
+          revision: 43,
+          savedAt: testNow,
+          manifestBytes: manifest43,
+          whitelistBytes, // expired at futureNow
+          certificateObjectBytes: certCompressed,
+        }, objectKey(cat43.hash, "C", 0), { requirePinStored: true });
+        const origWriteSnapshot = retryDisk.writeSnapshot.bind(retryDisk);
+        let wsCall = 0;
+        retryDisk.writeSnapshot = async (bundle, pinKey, opts) => {
+          wsCall++;
+          if (wsCall === 1) {
+            // Before attempt 0 runs, another writer changed expired rev 43's savedAt (still expired)
+            await origWriteSnapshot({
+              revision: 43,
+              savedAt: testNow + 5,
+              manifestBytes: manifest43,
+              whitelistBytes,
+              certificateObjectBytes: certCompressed,
+            }, objectKey(cat43.hash, "C", 0), { requirePinStored: true });
+          } else if (wsCall === 2) {
+            // Before attempt 1's retry runs, another tab writes a FRESH valid rev 43!
+            await origWriteSnapshot({
+              revision: 43,
+              savedAt: futureNow,
+              manifestBytes: manifest43,
+              whitelistBytes: futureWhitelistBytes,
+              certificateObjectBytes: certCompressed,
+            }, objectKey(cat43.hash, "C", 0), { requirePinStored: true });
+          }
+          return origWriteSnapshot(bundle, pinKey, opts);
+        };
+        const retryRes = await Cvmfs.open({
+          repository: repoName,
+          mirrors: ["https://lagging42-retry-cas.invalid"],
+          masterKey: masterPem,
+          sqlite,
+          disk: retryDisk,
+          nowMs: futureNow,
+          persistMirrorSelection: false,
+          fetch: async (input) => {
+            const u = String(input);
+            if (u.endsWith("/.cvmfspublished")) return new Response(manifest42);
+            if (u.endsWith("/.cvmfswhitelist")) return new Response(futureWhitelistBytes);
+            if (u.endsWith(`${certObjHash.slice(2)}X`)) return new Response(certCompressed);
+            if (u.endsWith(`${cat42.hash.slice(2)}C`)) return new Response(cat42.deflated);
+            return new Response("not found", { status: 404 });
+          },
+        });
+        assert.equal(wsCall, 2, "Must have exercised both initial write and CAS retry");
+        assert.equal(retryRes.offline, true);
+        assert.equal(retryRes.snapshot.revision, 43, "CAS retry must catch newly arrived valid rev 43 instead of returning rev 42");
+        retryRes.close();
+        retryDisk.close();
+
+        // Retry exhaustion: cached rev 41 + online candidate rev 42 + 3 successive conflicting expired rev 43 rows
+        // MUST fail closed (must NOT fall back to pre-race cached rev 41)!
+        const exhaustDisk = await DiskCache.open("h2-retry-exhaust", { maxBytes: 0, protectWindowMs: 0 });
+        const cat41 = makeRootCatalogBytes(41);
+        const manifest41 = makeSignedManifest(41, cat41.hash);
+        await exhaustDisk.write(objectKey(cat41.hash, "C", 0), "/", cat41.deflated);
+        await exhaustDisk.writeSnapshot({
+          revision: 41,
+          savedAt: futureNow,
+          manifestBytes: manifest41,
+          whitelistBytes: futureWhitelistBytes,
+          certificateObjectBytes: certCompressed,
+        }, objectKey(cat41.hash, "C", 0), { requirePinStored: true });
+        const origExhaustWrite = exhaustDisk.writeSnapshot.bind(exhaustDisk);
+        let exhaustCalls = 0;
+        exhaustDisk.writeSnapshot = async (bundle, pinKey, opts) => {
+          exhaustCalls++;
+          // Inject a distinct conflicting expired rev 43 row before every attempt (1, 2, 3)
+          const rawDb = (exhaustDisk as unknown as { db: { put: (store: string, value: unknown) => Promise<unknown> } }).db;
+          await rawDb.put("meta", {
+            id: "snapshot",
+            revision: 43,
+            savedAt: testNow + exhaustCalls,
+            manifestBytes: manifest43,
+            whitelistBytes, // expired at futureNow
+            certificateObjectBytes: certCompressed,
+          });
+          return origExhaustWrite(bundle, pinKey, opts);
+        };
+        await assert.rejects(
+          Cvmfs.open({
+            repository: repoName,
+            mirrors: ["https://online42-exhaust.invalid"],
+            masterKey: masterPem,
+            sqlite,
+            disk: exhaustDisk,
+            nowMs: futureNow,
+            persistMirrorSelection: false,
+            fetch: async (input) => {
+              const u = String(input);
+              if (u.endsWith("/.cvmfspublished")) return new Response(manifest42);
+              if (u.endsWith("/.cvmfswhitelist")) return new Response(futureWhitelistBytes);
+              if (u.endsWith(`${certObjHash.slice(2)}X`)) return new Response(certCompressed);
+              if (u.endsWith(`${cat42.hash.slice(2)}C`)) return new Response(cat42.deflated);
+              return new Response("not found", { status: 404 });
+            },
+          }),
+          /concurrent snapshot updates|Could not open/i,
+          "Exhausting CAS retries must fail closed instead of falling back to pre-race cached rev 41",
+        );
+        assert.equal(exhaustCalls, 3, "Must have attempted all 3 CAS retries before failing closed");
+        exhaustDisk.close();
+
+        concDisk.close();
+      }
+
+      // Malformed higher-revision cache row MUST NOT block writeSnapshot or subsequent offline recovery!
+      {
+        const badRowDisk = await DiskCache.open("h2-malformed-row", { maxBytes: 0, protectWindowMs: 0 });
+        const rawDb = (badRowDisk as unknown as { db: { put: (store: string, value: unknown) => Promise<unknown> } }).db;
+        await rawDb.put("meta", {
+          id: "snapshot",
+          revision: 99,
+          savedAt: futureNow,
+          manifestBytes: "corrupted-not-uint8array",
+          whitelistBytes: null,
+          certificateObjectBytes: null,
+        });
+        assert.equal(await badRowDisk.readSnapshot(), undefined, "Malformed snapshot row must be hidden by readSnapshot");
+
+        const recovered = await Cvmfs.open({
+          repository: repoName,
+          mirrors: ["https://recover42.invalid"],
+          masterKey: masterPem,
+          sqlite,
+          disk: badRowDisk,
+          nowMs: futureNow,
+          persistMirrorSelection: false,
+          fetch: async (input) => {
+            const u = String(input);
+            if (u.endsWith("/.cvmfspublished")) return new Response(manifest42);
+            if (u.endsWith("/.cvmfswhitelist")) return new Response(futureWhitelistBytes);
+            if (u.endsWith(`${certObjHash.slice(2)}X`)) return new Response(certCompressed);
+            if (u.endsWith(`${cat42.hash.slice(2)}C`)) return new Response(cat42.deflated);
+            return new Response("not found", { status: 404 });
+          },
+        });
+        assert.equal(recovered.snapshot.revision, 42);
+        recovered.close();
+
+        const offlineRecovered = await Cvmfs.open({
+          repository: repoName,
+          mirrors: ["https://down-after-malformed.invalid"],
+          masterKey: masterPem,
+          sqlite,
+          disk: badRowDisk,
+          nowMs: futureNow,
+          persistMirrorSelection: false,
+          fetch: async () => { throw new TypeError("network unreachable"); },
+        });
+        assert.equal(offlineRecovered.offline, true, "Offline recovery must succeed after replacing malformed higher-revision row");
+        assert.equal(offlineRecovered.snapshot.revision, 42);
+        offlineRecovered.close();
+        badRowDisk.close();
+      }
+
+      floorDisk.close();
+    }
+
+    // 12g. Caller AbortSignal cancelled during root catalog fetch MUST abort and NOT return a mounted Cvmfs!
+    {
+      const callerCtl = new AbortController();
+      const abortReason = new DOMException("Caller cancelled open", "AbortError");
+      let rootAborted = false;
+      await assert.rejects(
+        Cvmfs.open({
+          repository: repoName,
+          mirrors: ["https://abort-root.invalid"],
+          masterKey: masterPem,
+          sqlite,
+          signal: callerCtl.signal,
+          nowMs: testNow,
+          persistMirrorSelection: false,
+          fetch: async (input, init) => {
+            const u = String(input);
+            if (u.endsWith("/.cvmfspublished")) return new Response(manifest42);
+            if (u.endsWith("/.cvmfswhitelist")) return new Response(whitelistBytes);
+            if (u.endsWith(`${certObjHash.slice(2)}X`)) return new Response(certCompressed);
+            if (u.endsWith(`${cat42.hash.slice(2)}C`)) {
+              return new Promise<Response>((_, reject) => {
+                init?.signal?.addEventListener("abort", () => {
+                  rootAborted = true;
+                  reject(init.signal?.reason ?? new DOMException("Aborted", "AbortError"));
+                }, { once: true });
+                setTimeout(() => callerCtl.abort(abortReason), 10);
+              });
+            }
+            return new Response("not found", { status: 404 });
+          },
+        }),
+        /Caller cancelled open|Aborted/i,
+        "Caller abort during root validation must propagate abort reason instead of returning a mounted Cvmfs",
+      );
+      assert.equal(rootAborted, true, "Caller abort must propagate to candidate ObjectStore root fetch");
+    }
+
+    // 12h. Sticky mirror latency bonus: within 30ms of another equal-revision mirror, sticky mirror wins!
+    {
+      const storageMap = new Map<string, string>();
+      const prevLS = (globalThis as Record<string, unknown>).localStorage;
+      (globalThis as Record<string, unknown>).localStorage = {
+        getItem: (k: string) => storageMap.get(k) ?? null,
+        setItem: (k: string, v: string) => { storageMap.set(k, v); },
+        removeItem: (k: string) => { storageMap.delete(k); },
+      };
+      try {
+        // First mount persists https://sticky.invalid as sticky mirror via writeStickyMirror()
+        const firstMount = await Cvmfs.open({
+          repository: repoName,
+          mirrors: ["https://sticky.invalid"],
+          masterKey: masterPem,
+          sqlite,
+          nowMs: testNow,
+          persistMirrorSelection: true,
+          fetch: async (input) => {
+            const u = String(input);
+            if (u.endsWith("/.cvmfspublished")) return new Response(manifest42);
+            if (u.endsWith("/.cvmfswhitelist")) return new Response(whitelistBytes);
+            if (u.endsWith(`${certObjHash.slice(2)}X`)) return new Response(certCompressed);
+            if (u.endsWith(`${cat42.hash.slice(2)}C`)) return new Response(cat42.deflated);
+            return new Response("not found", { status: 404 });
+          },
+        });
+        firstMount.close();
+        // Second mount races other.invalid (faster by 10ms) against sticky.invalid -> sticky wins within 30ms bonus!
+        const fs = await Cvmfs.open({
+          repository: repoName,
+          mirrors: ["https://other.invalid", "https://sticky.invalid"],
+          masterKey: masterPem,
+          sqlite,
+          raceGraceMs: 120,
+          nowMs: testNow,
+          persistMirrorSelection: true,
+          fetch: async (input) => {
+            const u = String(input);
+            if (u.startsWith("https://sticky.invalid") && u.endsWith("/.cvmfspublished")) {
+              await new Promise((r) => setTimeout(r, 10));
+            }
+            if (u.endsWith("/.cvmfspublished")) return new Response(manifest42);
+            if (u.endsWith("/.cvmfswhitelist")) return new Response(whitelistBytes);
+            if (u.endsWith(`${certObjHash.slice(2)}X`)) return new Response(certCompressed);
+            if (u.endsWith(`${cat42.hash.slice(2)}C`)) return new Response(cat42.deflated);
+            return new Response("not found", { status: 404 });
+          },
+        });
+        assert.equal(fs.mirror, "https://sticky.invalid", "Sticky mirror within 30ms bonus should win at equal revision");
+        fs.close();
+      } finally {
+        if (prevLS === undefined) delete (globalThis as Record<string, unknown>).localStorage;
+        else (globalThis as Record<string, unknown>).localStorage = prevLS;
+      }
+    }
+
+    raceDisk.close();
+  }
 }
 
-console.log("Verified v2->v3 upgrade, LRU eviction, touch batching, quota recovery, clear/prune serialization, durable reads, bounded cancellation, and offline CVMFS snapshot verification/pinning.");
+console.log("Verified v2->v3 upgrade, LRU eviction, touch batching, quota recovery, clear/prune serialization, durable reads, bounded cancellation, offline CVMFS snapshot verification/pinning, and Wave H2 mirror racing/demotion.");

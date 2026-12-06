@@ -123,6 +123,44 @@ function isQuotaError(error: unknown, txError?: DOMException | null): boolean {
  * - Eviction runs single-flight across tabs in bounded chunks and honors a recent-access protection
  *   window so newly launched containers or explicit downloads do not evict their own chunks.
  */
+function bytesEqual(a: Uint8Array, b: Uint8Array): boolean {
+  if (a.byteLength !== b.byteLength) return false;
+  for (let i = 0; i < a.byteLength; i++) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
+function parseStoredSnapshotRow(row: unknown): StoredSnapshotBundle | undefined {
+  if (!row || typeof row !== "object") return undefined;
+  const r = row as Record<string, unknown>;
+  if (r.id !== "snapshot") return undefined;
+  if (
+    !(r.manifestBytes instanceof Uint8Array)
+    || !(r.whitelistBytes instanceof Uint8Array)
+    || !(r.certificateObjectBytes instanceof Uint8Array)
+    || typeof r.revision !== "number"
+    || !Number.isSafeInteger(r.revision)
+    || typeof r.savedAt !== "number"
+    || !Number.isFinite(r.savedAt)
+  ) {
+    return undefined;
+  }
+  return {
+    revision: r.revision,
+    savedAt: r.savedAt,
+    manifestBytes: (r.manifestBytes.buffer instanceof ArrayBuffer
+      ? r.manifestBytes
+      : r.manifestBytes.slice()) as Uint8Array<ArrayBuffer>,
+    whitelistBytes: (r.whitelistBytes.buffer instanceof ArrayBuffer
+      ? r.whitelistBytes
+      : r.whitelistBytes.slice()) as Uint8Array<ArrayBuffer>,
+    certificateObjectBytes: (r.certificateObjectBytes.buffer instanceof ArrayBuffer
+      ? r.certificateObjectBytes
+      : r.certificateObjectBytes.slice()) as Uint8Array<ArrayBuffer>,
+  };
+}
+
 export class DiskCache {
   readonly repository: string;
   private readonly db: IDBPDatabase<CacheSchema>;
@@ -216,23 +254,7 @@ export class DiskCache {
   async readSnapshot(): Promise<StoredSnapshotBundle | undefined> {
     if (this.closed) return undefined;
     const row = await this.db.get("meta", "snapshot");
-    if (!row || row.id !== "snapshot") return undefined;
-    if (
-      !(row.manifestBytes instanceof Uint8Array)
-      || !(row.whitelistBytes instanceof Uint8Array)
-      || !(row.certificateObjectBytes instanceof Uint8Array)
-      || typeof row.revision !== "number"
-      || !Number.isSafeInteger(row.revision)
-    ) {
-      return undefined;
-    }
-    return {
-      revision: row.revision,
-      savedAt: row.savedAt,
-      manifestBytes: row.manifestBytes,
-      whitelistBytes: row.whitelistBytes,
-      certificateObjectBytes: row.certificateObjectBytes,
-    };
+    return parseStoredSnapshotRow(row);
   }
 
   /**
@@ -242,8 +264,15 @@ export class DiskCache {
    *   in BOTH `entries` and `bodies` inside the same transaction so an online
    *   open whose root catalog failed to persist can NEVER replace a usable
    *   offline snapshot or drop its pins.
-   * - Refuses to overwrite a newer revision with an older one.
-   * - When the revision advances (`>`), replaces pinned keys with `[pinKey]`
+   * - Validates any existing snapshot row using the same schema check as
+   *   `readSnapshot()` so a malformed higher-revision row cannot block recovery.
+   * - Refuses to overwrite a newer valid revision with an older one, UNLESS
+   *   `opts.replaceInvalidSnapshot` matches the exact currently stored row
+   *   (preserving rollback protection against a concurrent tab's fresh update).
+   *   When a revision conflict occurs, invokes `opts.onRevisionConflict` with
+   *   the stored newer bundle before returning `false`.
+   * - When the revision advances (`>`), replaces an invalid/malformed row, or
+   *   no valid prior snapshot existed, replaces pinned keys with `[pinKey]`
    *   (or `[]` if omitted) so prior revisions' catalogs can be evicted under budget.
    * - When the revision is unchanged (`===`), preserves existing pinned keys
    *   (merging `pinKey`) so already-warmed nested catalogs stay pinned across reloads.
@@ -251,13 +280,47 @@ export class DiskCache {
   async writeSnapshot(
     bundle: StoredSnapshotBundle,
     pinKey?: string,
-    opts?: { requirePinStored?: boolean },
+    opts?: {
+      requirePinStored?: boolean;
+      replaceInvalidSnapshot?: StoredSnapshotBundle;
+      onRevisionConflict?: (newer: StoredSnapshotBundle) => void;
+    },
   ): Promise<boolean> {
     if (this.closed) return false;
     const checkStored = Boolean(opts?.requirePinStored && pinKey);
     const tx = checkStored
       ? this.db.transaction(["entries", "bodies", "meta"], "readwrite")
       : this.db.transaction(["meta"], "readwrite");
+    const meta = tx.objectStore("meta");
+    const [existing, existingPins] = await Promise.all([meta.get("snapshot"), meta.get("pinned")]);
+    const prevSnapshot = parseStoredSnapshotRow(existing);
+    const prevRev = prevSnapshot ? prevSnapshot.revision : -1;
+    let replacingInvalid = false;
+    if (prevSnapshot && prevRev > bundle.revision) {
+      const expected = opts?.replaceInvalidSnapshot;
+      const matchesInvalid = Boolean(
+        expected
+        && prevSnapshot.revision === expected.revision
+        && prevSnapshot.savedAt === expected.savedAt
+        && bytesEqual(prevSnapshot.manifestBytes, expected.manifestBytes)
+        && bytesEqual(prevSnapshot.whitelistBytes, expected.whitelistBytes)
+        && bytesEqual(prevSnapshot.certificateObjectBytes, expected.certificateObjectBytes),
+      );
+      if (!matchesInvalid) {
+        opts?.onRevisionConflict?.({
+          revision: prevSnapshot.revision,
+          savedAt: prevSnapshot.savedAt,
+          manifestBytes: prevSnapshot.manifestBytes.slice(),
+          whitelistBytes: prevSnapshot.whitelistBytes.slice(),
+          certificateObjectBytes: prevSnapshot.certificateObjectBytes.slice(),
+        });
+        await tx.done;
+        return false;
+      }
+      replacingInvalid = true;
+    }
+    // Check required pin presence AFTER conflict detection so a missing/evicted
+    // candidate root entry never hides a concurrently persisted newer revision.
     if (checkStored && pinKey) {
       const [entryKey, bodyKey] = await Promise.all([
         tx.objectStore("entries").getKey(pinKey),
@@ -268,14 +331,7 @@ export class DiskCache {
         return false;
       }
     }
-    const meta = tx.objectStore("meta");
-    const [existing, existingPins] = await Promise.all([meta.get("snapshot"), meta.get("pinned")]);
-    const prevRev = existing && existing.id === "snapshot" ? existing.revision : -1;
-    if (prevRev > bundle.revision) {
-      await tx.done;
-      return false;
-    }
-    const advanced = bundle.revision > prevRev;
+    const resetPins = replacingInvalid || bundle.revision > prevRev;
     await meta.put({
       id: "snapshot",
       revision: bundle.revision,
@@ -284,7 +340,7 @@ export class DiskCache {
       whitelistBytes: bundle.whitelistBytes.slice(),
       certificateObjectBytes: bundle.certificateObjectBytes.slice(),
     });
-    if (advanced) {
+    if (resetPins) {
       await meta.put({ id: "pinned", keys: pinKey ? [pinKey] : [] });
     } else if (pinKey) {
       const set = new Set<string>(existingPins && existingPins.id === "pinned" ? existingPins.keys : []);

@@ -3,6 +3,7 @@ import { ICommandPalette, MainAreaWidget, showErrorMessage } from "@jupyterlab/a
 import { ILauncher } from "@jupyterlab/launcher";
 import { Widget } from "@lumino/widgets";
 import { errorMessage, getBridge } from "./bridge";
+import { CMD_OPEN_IN_WEBAPP } from "./webapps";
 import {
   renderNiftiMosaicFromWorkspace,
   renderPairComparisonFromWorkspace,
@@ -1145,7 +1146,17 @@ class QcGalleryWidget extends Widget {
       ev.stopPropagation();
       void this._app.commands.execute("docmanager:open", { path: entry.path, factory: "NiiVue" });
     });
-    ratingRow.append(openBtn);
+
+    const webappBtn = document.createElement("button");
+    webappBtn.type = "button";
+    webappBtn.textContent = "Webapp ↗";
+    webappBtn.title = "Prepare this volume and open a compatible Neurodesk Webapp";
+    webappBtn.style.cssText = "padding:2px 7px;border:1px solid var(--jp-border-color1);border-radius:4px;background:var(--jp-layout-color2);color:var(--jp-ui-font-color1);cursor:pointer;font-size:11px;";
+    webappBtn.addEventListener("click", (ev) => {
+      ev.stopPropagation();
+      void this._app.commands.execute(CMD_OPEN_IN_WEBAPP, { path: entry.path, isDir: false });
+    });
+    ratingRow.append(openBtn, webappBtn);
 
     const noteInput = document.createElement("input");
     noteInput.type = "text";

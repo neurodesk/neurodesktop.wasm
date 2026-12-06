@@ -1969,6 +1969,7 @@ def test_wave_de_features(
             # Wave F1: Verify Mirror-Unreachable Offline CVMFS fallback using the snapshot + catalogs warmed above!
             fb_ctx.route("**/*cvmfs*.neurodesk.org/**", lambda route: route.abort())
             fb_ctx.route("**/*.ardc.edu.au/**", lambda route: route.abort())
+            fb_ctx.route("**/*.openhtc.io/**", lambda route: route.abort())
             off_p = fb_ctx.new_page()
             off_p.on("pageerror", lambda err: page_errors.append(str(err)))
             off_p.goto(url, wait_until="domcontentloaded", timeout=60000)
@@ -2226,6 +2227,305 @@ def test_wave_fg_features(
         conn_ctx.close()
 
 
+def test_wave_h_features(
+    page: Page,
+    lab: Frame,
+    url: str,
+    browser: object,
+    on_console: object,
+    page_errors: list[str],
+    skip_vm: bool,
+) -> None:
+    print("[9/9] Testing Wave H features (lmLite self-hosted assets + ML cache + Neurodesk Webapps catalog & handoff)…")
+    origin = url.rsplit("/", 1)[0]
+
+    # 1. Verify top view switcher includes external Webapps link with safe target/rel
+    webapp_nav = page.evaluate(
+        """() => {
+          const links = Array.from(document.querySelectorAll('.view-switcher .view-links a'));
+          const hit = links.find((a) => a.textContent && a.textContent.includes('Webapps'));
+          if (!hit) return null;
+          return {
+            href: hit.getAttribute('href'),
+            target: hit.getAttribute('target'),
+            rel: hit.getAttribute('rel'),
+          };
+        }"""
+    )
+    assert webapp_nav == {
+        "href": "https://webapps.neurodesk.org/",
+        "target": "_blank",
+        "rel": "noopener noreferrer",
+    }, f"Expected safe Webapps external link in view switcher, got: {webapp_nav!r}"
+    print("  ✓ View switcher includes external Webapps ↗ link (noopener noreferrer)")
+
+    # 2. Verify Wave H1 staged assets (lmlite wheel + 6 vendor/transformers files) are served same-origin
+    h1_assets = [
+        "/jupyter/pypi/ipyniivue-0.1.0-py3-none-any.whl",
+        "/jupyter/pypi/lmlite-0.17.0-py3-none-any.whl",
+        "/jupyter/vendor/transformers/version.txt",
+        "/jupyter/vendor/transformers/transformers.min.js",
+        "/jupyter/vendor/transformers/ort.webgpu.min.mjs",
+        "/jupyter/vendor/transformers/ort-wasm-simd-threaded.asyncify.mjs",
+        "/jupyter/vendor/transformers/ort-wasm-simd-threaded.asyncify.wasm",
+        "/jupyter/vendor/transformers/NOTICE.txt",
+    ]
+    asset_statuses = page.evaluate(
+        """async (paths) => {
+          const out = {};
+          for (const p of paths) {
+            const r = await fetch(p, { method: 'HEAD' });
+            out[p] = r.status;
+          }
+          return out;
+        }""",
+        h1_assets,
+    )
+    for asset_path, st in asset_statuses.items():
+        assert st == 200, f"Expected HTTP 200 for self-hosted Wave H1 asset {asset_path}, got {st}"
+    print(f"  ✓ All {len(h1_assets)} self-hosted lmLite / Transformers.js / ORT assets served same-origin")
+
+    # 3. Verify Tutorial 06 is listed and installs cleanly with OnnxModel.load + model_info() + RUN_ONLINE_EMBEDDER = False
+    tut_check = page.evaluate(
+        """async () => {
+          const tuts = window.__neurodesk.tutorials();
+          const h1 = tuts.find((t) => t.id === 'browser-ml-lmlite');
+          if (!h1) return { found: false };
+          const installedPath = await window.__neurodesk.installTutorial('browser-ml-lmlite');
+          const raw = new TextDecoder().decode(await window.__neurodesk.read(installedPath));
+          return { found: true, installedPath, raw };
+        }"""
+    )
+    assert tut_check["found"], "Tutorial 06 (browser-ml-lmlite) missing from tutorials()"
+    assert "OnnxModel.load" in tut_check["raw"] and "model_info()" in tut_check["raw"], "Tutorial 06 missing OnnxModel.load/model_info()"
+    assert "RUN_ONLINE_EMBEDDER = False" in tut_check["raw"], "Tutorial 06 online embedder cell must default to False"
+    print(f"  ✓ Tutorial 06 installed cleanly at {tut_check['installedPath']}")
+
+    # 4. Verify ML Cache visibility + targeted clear preserves unrelated sentinel cache
+    ml_cache_check = page.evaluate(
+        """async () => {
+          const keep = await caches.open('unrelated-sentinel-cache');
+          await keep.put(new Request('/h1-sentinel-keep'), new Response('keep-me', { headers: { 'Content-Length': '7' } }));
+          const ml1 = await caches.open('lmlite-onnx-models');
+          await ml1.put(new Request('/h1-model-a.onnx'), new Response(new Uint8Array(2048), { headers: { 'Content-Length': '2048' } }));
+          const ml2 = await caches.open('transformers-cache');
+          await ml2.put(new Request('/h1-tokenizer.json'), new Response('{"ok":true}', { headers: { 'Content-Length': '11' } }));
+          const before = await window.__neurodesk.storageInfo();
+          const after = await window.__neurodesk.clearMlCache();
+          const hasSentinel = await caches.has('unrelated-sentinel-cache');
+          let sentinelText = '';
+          if (hasSentinel) {
+            const m = await (await caches.open('unrelated-sentinel-cache')).match('/h1-sentinel-keep');
+            sentinelText = m ? await m.text() : '';
+          }
+          await caches.delete('unrelated-sentinel-cache');
+          return { before, after, hasSentinel, sentinelText };
+        }"""
+    )
+    assert ml_cache_check["before"]["mlCacheEntries"] >= 2, f"Expected >=2 ML cache entries, got {ml_cache_check['before']}"
+    assert ml_cache_check["before"]["mlCacheBytes"] >= 2059, f"Expected >=2059 ML cache bytes, got {ml_cache_check['before']}"
+    assert ml_cache_check["after"]["mlCacheEntries"] == 0, f"Expected 0 ML cache entries after clear, got {ml_cache_check['after']}"
+    assert ml_cache_check["hasSentinel"] and ml_cache_check["sentinelText"] == "keep-me", "Unrelated cache must be preserved on ML cache clear"
+    print("  ✓ ML Cache summary and targeted clear (preserving unrelated caches) verified")
+
+    # 5. Verify Wave H3 Neurodesk Webapps sidebar: offline 57 apps, SCT -> ./sct/, search, live DOMParser refresh, atomic reject
+    webapps_tab = lab.locator("[title='Neurodesk Webapps (webapps.neurodesk.org)']").first
+    webapps_tab.click()
+    panel = lab.locator(".nd-webapps-panel").first
+    panel.wait_for(state="visible", timeout=15000)
+
+    initial_count = panel.locator(".nd-webapp-card").count()
+    assert initial_count >= 50, f"Expected >= 50 bundled Neurodesk webapps in sidebar, got {initial_count}"
+
+    search_input = panel.locator("input[type='search']").first
+    search_input.fill("spinalcordtoolbox")
+    sct_card = panel.locator(".nd-webapp-card[data-app-id='spinalcordtoolbox']").first
+    sct_card.wait_for(state="visible", timeout=5000)
+    sct_link = sct_card.locator("a").first
+    assert sct_link.get_attribute("href") == "https://webapps.neurodesk.org/sct/", f"Wrong SCT href: {sct_link.get_attribute('href')}"
+    assert sct_link.get_attribute("target") == "_blank"
+    assert sct_link.get_attribute("rel") == "noopener noreferrer"
+
+    search_input.fill("brainchop")
+    bc_card = panel.locator(".nd-webapp-card[data-app-id='brainchop']").first
+    bc_card.wait_for(state="visible", timeout=5000)
+    assert bc_card.locator("a").first.get_attribute("href") == "https://webapps.neurodesk.org/brainchop/"
+    search_input.fill("")
+
+    # Route-mock live refresh (35 valid cards + duplicate category + off-origin injection + #elsewhere-apps)
+    def build_mock_webapps_html(count: int) -> str:
+        cards = []
+        for idx in range(count):
+            app_id = "spinalcordtoolbox" if idx == 0 else f"mock-neuro-app-{idx:02d}"
+            slug = "sct" if idx == 0 else f"mock-neuro-app-{idx:02d}"
+            title = "Spinal Cord Toolbox Live" if idx == 0 else f"Mock Neuro App {idx:02d}"
+            cards.append(
+                f'<a class="app-card" href="./{slug}/" data-app-card data-app-id="{app_id}" data-category="segmentation">'
+                f'<h3>{title}</h3><p>Live description {idx}</p>'
+                f'<ul class="app-card__tags"><li>DICOM, NIfTI</li><li>WebGPU optional</li></ul></a>'
+            )
+        if count >= 30:
+            # Duplicate SCT in second category + malicious off-origin card + elsewhere JSON block
+            cards.append(
+                '<a class="app-card" href="./sct/" data-app-card data-app-id="spinalcordtoolbox" data-category="registration">'
+                '<h3>Spinal Cord Toolbox Live</h3><p>Dup category</p>'
+                '<ul class="app-card__tags"><li>Compute server option</li></ul></a>'
+                '<a class="app-card" href="https://mskapps.sciget.org/musclemap/" data-app-card data-app-id="evil-offorigin" data-category="segmentation">'
+                '<h3>Evil Off Origin</h3><p>Must be dropped</p></a>'
+            )
+        return (
+            "<!doctype html><html><body>"
+            + "".join(cards)
+            + '<script type="application/json" id="elsewhere-apps">[{"id":"musclemap","href":"https://mskapps.sciget.org/musclemap/"}]</script>'
+            + "</body></html>"
+        )
+
+    mock_mode = {"count": 35}
+
+    def handle_webapps_mock(route: object) -> None:
+        route.fulfill(
+            status=200,
+            headers={
+                "content-type": "text/html; charset=utf-8",
+                "access-control-allow-origin": "*",
+            },
+            body=build_mock_webapps_html(mock_mode["count"]),
+        )
+
+    page.route("https://webapps.neurodesk.org/**", handle_webapps_mock)
+    try:
+        panel.locator("button:has-text('Refresh')").click()
+        panel.locator(".nd-webapps-status:has-text('Synced 35 Neurodesk webapps')").wait_for(timeout=10000)
+        assert panel.locator(".nd-webapp-card").count() == 35, "Live refresh must deduplicate and drop off-origin/elsewhere cards"
+        assert panel.locator(".nd-webapp-card[data-app-id='evil-offorigin']").count() == 0
+        assert panel.locator(".nd-webapp-card[data-app-id='musclemap']").count() == 0
+
+        # Now return a truncated 4-card page and verify atomic rejection preserves the 35-app catalog
+        mock_mode["count"] = 4
+        panel.locator("button:has-text('Refresh')").click()
+        panel.locator(".nd-webapps-status:has-text('only 4 valid')").wait_for(timeout=10000)
+        assert panel.locator(".nd-webapp-card").count() == 35, "Truncated HTML must not overwrite valid catalog"
+    finally:
+        page.unroute("https://webapps.neurodesk.org/**", handle_webapps_mock)
+        # Clear cached mock catalog from localStorage so subsequent UI checks see the real bundled 57 apps
+        lab.evaluate("() => localStorage.removeItem('neurodesk.webapps.catalog.v1')")
+    print("  ✓ Neurodesk Webapps sidebar, live DOMParser refresh, off-origin filtering & atomic rejection verified")
+
+    # 6. Verify two-step "Open in Neurodesk Webapp…" modal via NiiVue toolbar on zero_slope.nii
+    write_workspace_bytes(page, "webapp_handoff_test.nii", make_zero_slope_nifti())
+    lab.locator("[data-id='filebrowser']").first.click()
+    lab.locator("[title='Refresh File List'], [data-command='filebrowser:refresh']").first.click()
+    item = lab.locator(".jp-DirListing-item:has-text('webapp_handoff_test.nii')").first
+    item.wait_for(state="visible", timeout=15000)
+    item.dblclick()
+    open_webapp_btn = lab.locator(".jp-ToolbarButtonComponent:has-text('Open in Webapp ↗'):visible").first
+    open_webapp_btn.wait_for(state="visible", timeout=20000)
+    open_webapp_btn.click()
+
+    dlg = lab.locator(".jp-Dialog:visible .nd-webapp-handoff-dialog").first
+    dlg.wait_for(state="visible", timeout=10000)
+    # Step 1: verify explicit download button triggers browser download of webapp_handoff_test.nii
+    with page.expect_download(timeout=10000) as dl_info:
+        dlg.locator(".nd-webapp-save-btn").first.click()
+    assert dl_info.value.suggested_filename == "webapp_handoff_test.nii", (
+        f"Expected download filename webapp_handoff_test.nii, got {dl_info.value.suggested_filename!r}"
+    )
+    dlg.locator(".nd-webapp-download-status:has-text('Saved')").wait_for(timeout=10000)
+
+    # Step 2: verify every rendered webapp anchor is a strict https://webapps.neurodesk.org/<slug>/ link with zero path leakage
+    handoff_links = dlg.evaluate(
+        """(el) => Array.from(el.querySelectorAll('a.nd-webapp-open-link')).map((a) => ({
+          href: a.getAttribute('href'),
+          target: a.getAttribute('target'),
+          rel: a.getAttribute('rel'),
+        }))"""
+    )
+    assert len(handoff_links) >= 1, "Expected compatible webapp links in Step 2"
+    for lk in handoff_links:
+        assert lk["target"] == "_blank" and lk["rel"] == "noopener noreferrer", f"Unsafe link attrs: {lk}"
+        assert lk["href"] and lk["href"].startswith("https://webapps.neurodesk.org/") and lk["href"].endswith("/"), f"Bad href: {lk}"
+        assert "webapp_handoff_test" not in lk["href"] and "?" not in lk["href"] and "#" not in lk["href"], (
+            f"Filename/query leaked into external URL: {lk['href']}"
+        )
+    lab.locator(".jp-Dialog:visible button:has-text('Close')").first.click()
+    dlg.wait_for(state="hidden", timeout=10000)
+    print(f"  ✓ Two-step Open in Neurodesk Webapp modal verified ({len(handoff_links)} safe anchors, Step 1 download OK)")
+
+    # 7. In full live mode (not --skip-vm), execute lmLite OnnxModel inside a real Pyodide notebook with ML CDNs blocked!
+    if skip_vm:
+        print("  ⚠ Skipping live Pyodide lmLite execution (--skip-vm hermetic mode)")
+        return
+
+    py_ctx = browser.new_context(viewport={"width": 1440, "height": 900})
+    blocked_ml_cdns: list[str] = []
+    try:
+        def block_external_ml(route: object) -> None:
+            req_url = route.request.url
+            if not req_url.startswith(origin) and any(
+                tok in req_url for tok in ("huggingface.co", "hf.co", "onnxruntime", "transformers", "@huggingface")
+            ):
+                blocked_ml_cdns.append(req_url)
+                route.abort()
+            else:
+                route.continue_()
+
+        py_ctx.route("**/*", block_external_ml)
+        py_page = py_ctx.new_page()
+        py_page.on("console", on_console)
+        py_page.on("pageerror", lambda err: page_errors.append(str(err)))
+        py_page.goto(url, wait_until="domcontentloaded", timeout=60000)
+        py_lab = wait_for_jupyter_frame(py_page, timeout_s=60.0)
+
+        nb_code = (
+            "import os, struct, js, numpy as np, lmlite\n"
+            "from lmlite import OnnxModel\n"
+            "def _vi_enc(v):\n"
+            "    o = bytearray()\n"
+            "    while True:\n"
+            "        b = v & 0x7F; v >>= 7; o.append(b | (0x80 if v else 0))\n"
+            "        if not v: return bytes(o)\n"
+            "def _ld(f, b): return _vi_enc((f << 3) | 2) + _vi_enc(len(b)) + b\n"
+            "def _vi(f, v): return _vi_enc((f << 3) | 0) + _vi_enc(v)\n"
+            "def _tt(t, d): return _ld(1, _vi(1, t) + _ld(2, b''.join(_ld(1, _vi(1, x)) for x in d)))\n"
+            "def _vp(n, t, d): return _ld(1, n.encode()) + _ld(2, _tt(t, d))\n"
+            "def _init(n, vals): return _vi(1, len(vals)) + _vi(2, 1) + _ld(8, n.encode()) + _ld(9, struct.pack(f'<{len(vals)}f', *vals))\n"
+            "onnx_bytes = _vi(1, 8) + _ld(7, _ld(1, _ld(1, b'X') + _ld(1, b'Scale') + _ld(2, b'S') + _ld(4, b'Mul')) + _ld(1, _ld(1, b'S') + _ld(2, b'Y') + _ld(4, b'Relu')) + _ld(2, b'smoke') + _ld(5, _init('Scale', [2.0]*4)) + _ld(11, _vp('X', 1, [4])) + _ld(12, _vp('Y', 1, [4]))) + _ld(8, _vi(2, 13))\n"
+            "in_txt = open('/drive/h1_in.txt').read()\n"
+            "coi = bool(getattr(js.self, 'crossOriginIsolated', False))\n"
+            "model = await OnnxModel.load(onnx_bytes, backend='wasm')\n"
+            "out = await model.run({'X': np.array([-1.5, 0.0, 1.5, 3.0], dtype=np.float32)})\n"
+            "vals = [float(v) for v in out['Y'].ravel()]\n"
+            "await model.dispose()\n"
+            "with open('/drive/h1_out.txt', 'w') as f: f.write(','.join(str(v) for v in vals))\n"
+            "print('WAVE_H1_PASS', lmlite.__version__, coi, in_txt, vals)\n"
+        )
+        nb_doc = {
+            "cells": [{"cell_type": "code", "execution_count": None, "metadata": {}, "outputs": [], "source": [nb_code]}],
+            "metadata": {"kernelspec": {"display_name": "Python (Pyodide)", "language": "python", "name": "python"}},
+            "nbformat": 4,
+            "nbformat_minor": 5,
+        }
+        write_workspace_text(py_page, "h1_in.txt", "host-to-pyodide-ok")
+        write_workspace_text(py_page, "wave_h1_smoke.ipynb", json.dumps(nb_doc))
+        py_lab.locator("[title='Refresh File List'], [data-command='filebrowser:refresh']").first.click()
+        nb_item = py_lab.locator(".jp-DirListing-item:has-text('wave_h1_smoke.ipynb')").first
+        nb_item.wait_for(state="visible", timeout=15000)
+        nb_item.dblclick()
+        nb_panel = py_lab.locator(".jp-NotebookPanel:visible").first
+        nb_panel.wait_for(state="visible", timeout=20000)
+        py_page.wait_for_timeout(1500)
+        nb_panel.locator("[data-command='notebook:run-cell-and-select-next'], [title^='Run this cell']").first.click()
+        nb_panel.locator(".jp-OutputArea-output:has-text('WAVE_H1_PASS')").wait_for(timeout=90000)
+        out_text = nb_panel.locator(".jp-OutputArea").first.inner_text()
+        assert "0.17.0 True host-to-pyodide-ok [0.0, 0.0, 3.0, 6.0]" in out_text, f"Unexpected lmLite output: {out_text!r}"
+        host_back = py_page.evaluate("async () => new TextDecoder().decode(await window.__neurodesk.read('h1_out.txt'))")
+        assert host_back == "0.0,0.0,3.0,6.0", f"Pyodide -> /drive -> host roundtrip mismatch: {host_back!r}"
+        assert not blocked_ml_cdns, f"lmLite attempted external ML CDN requests: {blocked_ml_cdns}"
+        print("  ✓ Live Pyodide lmLite 0.17.0 ONNX inference (COI=True, 0 external ML CDN requests, /drive roundtrip) verified")
+    finally:
+        py_ctx.close()
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Playwright smoke suite for Neurodesk JupyterLite")
     parser.add_argument("--url", help="Existing jupyter.html URL (default: serve dist/ locally)")
@@ -2302,6 +2602,7 @@ def main() -> int:
                 lab = wait_for_jupyter_frame(page, timeout_s=60.0)
                 test_wave_de_features(page, lab, url, browser, on_console, page_errors, skip_vm=args.skip_vm)
                 test_wave_fg_features(page, lab, url, browser, on_console, page_errors, skip_vm=args.skip_vm)
+                test_wave_h_features(page, lab, url, browser, on_console, page_errors, skip_vm=args.skip_vm)
             except BaseException as exc:
                 failed_exc = exc
                 if trace_dir:

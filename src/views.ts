@@ -31,7 +31,7 @@ const STYLE = `
 .view-links a { display: flex; align-items: center; justify-content: space-between; min-height: 44px; padding: 0 12px; border-radius: 3px; color: inherit; text-decoration: none; font: 500 14px system-ui, sans-serif; }
 .view-links a:is(:hover,:focus-visible) { background: #31353d; }
 .view-links a[aria-current="page"]::after { content: "✓"; color: #94bc61; }
-.view-links a:last-child { border-top: 1px solid #42444a; }
+.view-links a.view-link-divider { border-top: 1px solid #42444a; }
 `;
 
 export interface ViewSwitcherOptions {
@@ -108,11 +108,20 @@ export function addViewSwitcher(
     }
     nav.append(link);
   }
+  const webapps = document.createElement("a");
+  webapps.className = "view-link-divider";
+  webapps.href = "https://webapps.neurodesk.org/";
+  webapps.textContent = "Webapps ↗";
+  webapps.title = "Client-side neuroimaging webapps on webapps.neurodesk.org (separate browser origin)";
+  webapps.target = "_blank";
+  webapps.rel = "noopener noreferrer";
+  nav.append(webapps);
+
   const home = document.createElement("a");
   home.href = "https://neurodesk.org/";
   home.textContent = "Neurodesk.org ↗";
   home.target = "_blank";
-  home.rel = "noopener";
+  home.rel = "noopener noreferrer";
   nav.append(home);
   details.append(summary, nav);
   document.addEventListener("pointerdown", event => {

@@ -2,7 +2,14 @@ import { type CvmfsActivity, trackDownload } from "./activity.ts";
 import { sha1 } from "@noble/hashes/legacy.js";
 import { bytesToHex } from "@noble/hashes/utils.js";
 import forge from "node-forge";
-import { checkedHash, decodeObject, fetchBytes, MAX_OBJECT_BYTES } from "./objects.ts";
+import {
+  checkedHash,
+  decodeObject,
+  fetchBytes,
+  isCvmfsAbortError,
+  isCvmfsTransportError,
+  MAX_OBJECT_BYTES,
+} from "./objects.ts";
 
 const ascii = new TextDecoder("utf-8", { fatal: true });
 const encoder = new TextEncoder();
@@ -105,29 +112,84 @@ export async function fetchSnapshotBundle(
   base: string,
   fetcher: typeof fetch,
   activity?: CvmfsActivity,
-  preVerify?: { repository: string; masterKey: string; nowMs?: number },
+  preVerify?: {
+    repository: string;
+    masterKey: string;
+    nowMs?: number;
+    onIntegrityError?: (error: Error) => void;
+  },
+  signal?: AbortSignal,
 ): Promise<SnapshotBundle> {
-  const [manifestBytes, whitelistBytes] = await Promise.all([
-    trackDownload(activity, "/.cvmfspublished", (receive) =>
-      fetchBytes(`${base}/.cvmfspublished`, fetcher, 64 * 1024, "no-cache", undefined, receive)),
-    trackDownload(activity, "/.cvmfswhitelist", (receive) =>
-      fetchBytes(`${base}/.cvmfswhitelist`, fetcher, 64 * 1024, "no-cache", undefined, receive)),
+  signal?.throwIfAborted();
+  // Fetch and validate each metadata file independently, latching ANY non-abort,
+  // non-transport failure (including fetch-layer size/integrity rejections as well
+  // as whitelist/manifest parse or signature failures) immediately via onIntegrityError
+  // so a sibling transport error or grace-window abort can never discard it.
+  const fetchAndPreVerify = async (
+    label: string,
+    url: string,
+    verify?: (bytes: Uint8Array<ArrayBuffer>) => void,
+  ): Promise<Uint8Array<ArrayBuffer>> => {
+    try {
+      return await trackDownload(activity, label, async (receive) => {
+        const bytes = await fetchBytes(url, fetcher, 64 * 1024, "no-cache", signal, receive);
+        verify?.(bytes);
+        return bytes;
+      });
+    } catch (err) {
+      if (!isCvmfsAbortError(err) && !isCvmfsTransportError(err)) {
+        preVerify?.onIntegrityError?.(err instanceof Error ? err : new Error(String(err)));
+      }
+      throw err;
+    }
+  };
+
+  const [manifestRes, whitelistRes] = await Promise.allSettled([
+    fetchAndPreVerify(
+      "/.cvmfspublished",
+      `${base}/.cvmfspublished`,
+      preVerify ? (bytes) => { parseValidatedManifest(bytes, preVerify.repository); } : undefined,
+    ),
+    fetchAndPreVerify(
+      "/.cvmfswhitelist",
+      `${base}/.cvmfswhitelist`,
+      preVerify
+        ? (bytes) => { verifyWhitelistBytes(bytes, preVerify.repository, preVerify.masterKey, preVerify.nowMs ?? Date.now()); }
+        : undefined,
+    ),
   ]);
-  // Verify received whitelist and manifest fields BEFORE issuing the dependent
-  // certificate fetch so a certificate transport failure can never mask an
-  // expired/tampered whitelist and falsely trigger offline fallback.
-  let certificateHash: string;
-  if (preVerify) {
-    verifyWhitelistBytes(whitelistBytes, preVerify.repository, preVerify.masterKey, preVerify.nowMs ?? Date.now());
-    certificateHash = parseValidatedManifest(manifestBytes, preVerify.repository).certificateHash;
-  } else {
-    const manifest = signedLetter(manifestBytes);
-    const fields = parseManifestFields(manifest.lines);
-    certificateHash = checkedHash(fields.get("X") ?? "");
+
+  // Surface any non-abort, non-transport rejection BEFORE checking signal.aborted
+  // (inspect the rejection error itself, because a grace abort may have fired after
+  // an integrity/size-limit failure already settled).
+  if (
+    whitelistRes.status === "rejected"
+    && !isCvmfsAbortError(whitelistRes.reason)
+    && !isCvmfsTransportError(whitelistRes.reason)
+  ) {
+    throw whitelistRes.reason;
   }
+  if (
+    manifestRes.status === "rejected"
+    && !isCvmfsAbortError(manifestRes.reason)
+    && !isCvmfsTransportError(manifestRes.reason)
+  ) {
+    throw manifestRes.reason;
+  }
+  signal?.throwIfAborted();
+  if (whitelistRes.status === "rejected") throw whitelistRes.reason;
+  if (manifestRes.status === "rejected") throw manifestRes.reason;
+
+  const manifestBytes = manifestRes.value;
+  const whitelistBytes = whitelistRes.value;
+
+  const certificateHash = preVerify
+    ? parseValidatedManifest(manifestBytes, preVerify.repository).certificateHash
+    : checkedHash(parseManifestFields(signedLetter(manifestBytes).lines).get("X") ?? "");
+  signal?.throwIfAborted();
   const certUrl = `${base}/data/${certificateHash.slice(0, 2)}/${certificateHash.slice(2)}X`;
   const certificateObjectBytes = await trackDownload(activity, "Publisher certificate", (receive) =>
-    fetchBytes(certUrl, fetcher, MAX_OBJECT_BYTES, "force-cache", undefined, receive));
+    fetchBytes(certUrl, fetcher, MAX_OBJECT_BYTES, "force-cache", signal, receive));
   return { manifestBytes, whitelistBytes, certificateObjectBytes };
 }
 
@@ -166,9 +228,20 @@ export async function verifiedSnapshotWithBundle(
   masterKey: string,
   fetcher: typeof fetch,
   activity?: CvmfsActivity,
+  signal?: AbortSignal,
+  nowMs?: number,
+  onIntegrityError?: (error: Error) => void,
 ): Promise<{ snapshot: Snapshot; bundle: SnapshotBundle }> {
-  const bundle = await fetchSnapshotBundle(base, fetcher, activity, { repository, masterKey });
-  const snapshot = await verifySnapshotBundle(bundle, repository, masterKey);
+  const effectiveNow = nowMs ?? Date.now();
+  const bundle = await fetchSnapshotBundle(
+    base,
+    fetcher,
+    activity,
+    { repository, masterKey, nowMs: effectiveNow, onIntegrityError },
+    signal,
+  );
+  signal?.throwIfAborted();
+  const snapshot = await verifySnapshotBundle(bundle, repository, masterKey, effectiveNow);
   return { snapshot, bundle };
 }
 
@@ -178,7 +251,9 @@ export async function verifiedSnapshot(
   masterKey: string,
   fetcher: typeof fetch,
   activity?: CvmfsActivity,
+  signal?: AbortSignal,
+  nowMs?: number,
 ): Promise<Snapshot> {
-  const { snapshot } = await verifiedSnapshotWithBundle(base, repository, masterKey, fetcher, activity);
+  const { snapshot } = await verifiedSnapshotWithBundle(base, repository, masterKey, fetcher, activity, signal, nowMs);
   return snapshot;
 }

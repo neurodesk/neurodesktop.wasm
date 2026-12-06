@@ -6,6 +6,8 @@ import { bytesToHex } from "@noble/hashes/utils.js";
 export const MAX_OBJECT_BYTES = 64 * 1024 * 1024;
 const CACHE_BYTES = 96 * 1024 * 1024;
 const REQUEST_TIMEOUT_MS = 10_000;
+const MIRROR_DEMOTE_BASE_MS = 30_000;
+const MIRROR_DEMOTE_MAX_MS = 120_000;
 
 /**
  * Marks mirror transport failures (network offline, DNS/TLS/CORS failure,
@@ -22,13 +24,28 @@ export class CvmfsTransportError extends Error {
   }
 }
 
-export function isCvmfsTransportError(error: unknown): boolean {
-  let cur: unknown = error;
-  for (let depth = 0; cur && depth < 6; depth++) {
-    if (cur instanceof CvmfsTransportError) return true;
-    cur = typeof cur === "object" && "cause" in cur ? (cur as { cause?: unknown }).cause : undefined;
-  }
+export function isCvmfsAbortError(error: unknown, signal?: AbortSignal): boolean {
+  if (signal?.aborted) return true;
+  if (error instanceof DOMException && error.name === "AbortError") return true;
+  if (error instanceof Error && error.name === "AbortError") return true;
   return false;
+}
+
+export function isCvmfsTransportError(error: unknown): boolean {
+  const visited = new Set<unknown>();
+  const walk = (cur: unknown, depth: number): boolean => {
+    if (!cur || depth > 8 || visited.has(cur)) return false;
+    visited.add(cur);
+    if (cur instanceof CvmfsTransportError) return true;
+    if (cur instanceof AggregateError) {
+      return cur.errors.length > 0 && cur.errors.every((item) => walk(item, depth + 1));
+    }
+    if (typeof cur === "object" && "cause" in cur) {
+      return walk((cur as { cause?: unknown }).cause, depth + 1);
+    }
+    return false;
+  };
+  return walk(error, 0);
 }
 
 export function checkedHash(hash: string): string {
@@ -120,8 +137,14 @@ export function objectKey(hash: string, suffix: ObjectSuffix, compression: numbe
 }
 interface Loaded { bytes: Uint8Array<ArrayBuffer>; stored: boolean }
 
+export interface MirrorHealth {
+  failures: number;
+  demotedUntilMs: number;
+}
+
 export class ObjectStore {
   private readonly mirrors: string[];
+  private readonly health = new Map<string, MirrorHealth>();
   private readonly fetcher: typeof fetch;
   private readonly abort = new AbortController();
   private readonly cache = new Map<string, Loaded>();
@@ -135,8 +158,43 @@ export class ObjectStore {
   constructor(mirrors: string[], fetcher: typeof fetch, activity?: CvmfsActivity, disk?: DiskCache) {
     this.disk = disk;
     this.activity = activity;
-    this.mirrors = mirrors;
+    this.mirrors = [...new Set(mirrors)];
+    for (const mirror of this.mirrors) {
+      this.health.set(mirror, { failures: 0, demotedUntilMs: 0 });
+    }
     this.fetcher = fetcher;
+  }
+
+  /** Returns mirrors with healthy hosts first and transport-demoted hosts at the back. */
+  orderedMirrors(nowMs = Date.now()): string[] {
+    const healthy: string[] = [];
+    const demoted: string[] = [];
+    for (const mirror of this.mirrors) {
+      const h = this.health.get(mirror);
+      if (h && h.demotedUntilMs > nowMs) demoted.push(mirror);
+      else healthy.push(mirror);
+    }
+    demoted.sort((a, b) => {
+      const ha = this.health.get(a)!;
+      const hb = this.health.get(b)!;
+      return ha.demotedUntilMs - hb.demotedUntilMs || ha.failures - hb.failures;
+    });
+    return [...healthy, ...demoted];
+  }
+
+  private recordSuccess(mirror: string): void {
+    const h = this.health.get(mirror);
+    if (!h) return;
+    h.failures = 0;
+    h.demotedUntilMs = 0;
+  }
+
+  private recordTransportFailure(mirror: string, nowMs = Date.now()): void {
+    const h = this.health.get(mirror);
+    if (!h) return;
+    h.failures++;
+    const backoff = Math.min(MIRROR_DEMOTE_MAX_MS, MIRROR_DEMOTE_BASE_MS * (2 ** Math.min(h.failures - 1, 4)));
+    h.demotedUntilMs = nowMs + backoff;
   }
 
   async get(path: string, hash: string, suffix: ObjectSuffix, compression = 0, requireStored = false, onMiss?: (path: string) => void) {
@@ -194,7 +252,7 @@ export class ObjectStore {
       throw new CvmfsTransportError(`CVMFS object ${hash}${suffix} is not cached locally (offline mode)`);
     }
     const errors: unknown[] = [];
-    for (const mirror of this.mirrors) {
+    for (const mirror of this.orderedMirrors()) {
       let body: Uint8Array<ArrayBuffer>;
       let bytes: Uint8Array<ArrayBuffer>;
       try {
@@ -205,9 +263,11 @@ export class ObjectStore {
         }));
       } catch (error) {
         this.abort.signal.throwIfAborted();
+        if (isCvmfsTransportError(error)) this.recordTransportFailure(mirror);
         errors.push(error);
         continue;
       }
+      this.recordSuccess(mirror);
       if (disk) {
         try {
           await disk.write(key, path, body);

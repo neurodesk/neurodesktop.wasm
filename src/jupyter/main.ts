@@ -64,6 +64,7 @@ import { downloadOpenNeuroFile, listOpenNeuroDataset, searchOpenNeuro } from "./
 import {
   clearArchiveRangeCache,
   clearCvmfsDiskCache,
+  clearMlModelCache,
   getContainerSourceMode,
   getStorageSummary,
   isOpfsSupported,
@@ -718,6 +719,11 @@ const bridge: NeurodeskBridge = {
 
   async clearArchiveRanges(): Promise<BridgeStorageSummary> {
     await clearArchiveRangeCache();
+    return getStorageSummary(repository, opfs, activeDiskCache);
+  },
+
+  async clearMlCache(): Promise<BridgeStorageSummary> {
+    await clearMlModelCache();
     return getStorageSummary(repository, opfs, activeDiskCache);
   },
 

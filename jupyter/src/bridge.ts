@@ -50,6 +50,10 @@ export interface BridgeStorageSummary {
   cvmfsBudgetPreset: BridgeCacheBudgetPreset;
   cvmfsBudgetBytes?: number;
   archiveRangeEntries: number;
+  mlCacheEntries: number;
+  mlCacheBytes: number;
+  mlCacheUnknownSizeEntries: number;
+  mlCacheError?: string;
   containerSource: BridgeContainerSourceMode;
   lastError?: string;
 }
@@ -338,6 +342,7 @@ export interface NeurodeskBridge {
   clearOpfsData(): Promise<BridgeStorageSummary>;
   clearCvmfsCache(): Promise<BridgeStorageSummary>;
   clearArchiveRanges(): Promise<BridgeStorageSummary>;
+  clearMlCache(): Promise<BridgeStorageSummary>;
   setCvmfsBudget(preset: BridgeCacheBudgetPreset): Promise<BridgeBudgetResult>;
   setContainerSource(mode: BridgeContainerSourceMode): Promise<BridgeStorageSummary>;
   pruneCvmfsCache(): Promise<BridgePruneResult>;

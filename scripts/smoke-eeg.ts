@@ -27,6 +27,17 @@ import {
   parseAndValidatePipelineDraft,
   serializePipelineDraft,
 } from "../jupyter/src/pipeline-schema.ts";
+import { BUNDLED_WEBAPPS } from "../jupyter/src/webapps-data.ts";
+import {
+  compatibleWebappsForPath,
+  filterWebapps,
+  loadInitialWebappsCatalog,
+  MAX_CATALOG_HTML_BYTES,
+  normalizeParsedWebappCards,
+  refreshLiveWebappsCatalog,
+  validateWebappUrl,
+  WEBAPPS_CACHE_KEY,
+} from "../jupyter/src/webapps-catalog.ts";
 import type { BridgeToolDescriptor } from "../jupyter/src/bridge.ts";
 import { Workspace } from "../src/app/files.ts";
 import { buildArgv, resolveOutputs } from "../src/container/descriptor.ts";
@@ -847,3 +858,155 @@ console.log("Verified Wave F3 public S3 & Zenodo connectors, host allowlists, an
   );
 }
 console.log("Verified Wave G3 NiiVue v3: sform MNI/World label, inverse-affine atlas lookup, and .niivue.json bookmarks.");
+
+// ---------------------------------------------------------------------------
+// 10. Wave H3: Neurodesk Webapps catalog validation, dedupe, and compatibility
+// ---------------------------------------------------------------------------
+{
+  assert.ok(BUNDLED_WEBAPPS.length >= 50, `Expected >= 50 bundled Neurodesk webapps, got ${BUNDLED_WEBAPPS.length}`);
+  const uniqueIds = new Set(BUNDLED_WEBAPPS.map((a) => a.id));
+  assert.equal(uniqueIds.size, BUNDLED_WEBAPPS.length, "Bundled webapps must be deduplicated by id");
+  for (const app of BUNDLED_WEBAPPS) {
+    assert.equal(validateWebappUrl(app.url), app.url, `Bundled webapp URL must pass strict validation: ${app.url}`);
+    assert.ok(!app.url.includes("sciget.org"), `Neurodesk catalog must not contain sciget.org URLs: ${app.url}`);
+  }
+  const sct = BUNDLED_WEBAPPS.find((a) => a.id === "spinalcordtoolbox");
+  assert.ok(sct, "Spinal Cord Toolbox must be in bundled catalog");
+  assert.equal(sct.url, "https://webapps.neurodesk.org/sct/", "SCT URL must use path slug ./sct/, not app id");
+
+  // Strict URL validation
+  assert.equal(validateWebappUrl("./sct/"), "https://webapps.neurodesk.org/sct/");
+  assert.equal(validateWebappUrl("https://webapps.neurodesk.org/brainchop/"), "https://webapps.neurodesk.org/brainchop/");
+  assert.equal(validateWebappUrl("https://mskapps.sciget.org/musclemap/"), null, "Off-origin sciget URL must fail");
+  assert.equal(validateWebappUrl("javascript:alert(1)"), null, "javascript: URL must fail");
+  assert.equal(validateWebappUrl("http://webapps.neurodesk.org/sct/"), null, "Non-HTTPS URL must fail");
+  assert.equal(validateWebappUrl("https://webapps.neurodesk.org/sct/?file=foo.nii"), null, "Query params must fail");
+  assert.equal(validateWebappUrl("https://webapps.neurodesk.org/sct/#frag"), null, "Hash fragments must fail");
+  assert.equal(validateWebappUrl("https://webapps.neurodesk.org/a/b/"), null, "Multi-segment path must fail");
+  assert.equal(validateWebappUrl("https://user@webapps.neurodesk.org/sct/"), null, "Credentials in URL must fail");
+  assert.equal(validateWebappUrl("https://webapps.neurodesk.org/"), null, "Root URL without app slug must fail");
+
+  // Deduplication across categories, off-origin filtering, and <30 atomic rejection
+  const syntheticCards = Array.from({ length: 32 }, (_, idx) => ({
+    id: idx === 0 ? "spinalcordtoolbox" : `demo-app-${idx}`,
+    href: idx === 0 ? "./sct/" : `./demo-app-${idx}/`,
+    title: idx === 0 ? "Spinal Cord Toolbox" : `Demo App ${idx}`,
+    description: `Description ${idx}`,
+    category: "segmentation",
+    tags: ["DICOM, NIfTI", "WebGPU optional"],
+  }));
+  // Duplicate SCT under a second category + inject an off-origin card and javascript: card
+  syntheticCards.push(
+    {
+      id: "spinalcordtoolbox",
+      href: "./sct/",
+      title: "Spinal Cord Toolbox",
+      description: "Duplicate card in second category",
+      category: "registration",
+      tags: ["Compute server option", "Command line"],
+    },
+    {
+      id: "evil-app",
+      href: "https://mskapps.sciget.org/evil/",
+      title: "Evil App",
+      description: "Off-origin",
+      category: "segmentation",
+      tags: [],
+    },
+    {
+      id: "xss-app",
+      href: "javascript:alert(1)",
+      title: "XSS App",
+      description: "Bad scheme",
+      category: "segmentation",
+      tags: [],
+    },
+  );
+  const parsedOk = normalizeParsedWebappCards(syntheticCards, BUNDLED_WEBAPPS);
+  assert.equal(parsedOk.ok, true);
+  if (parsedOk.ok) {
+    assert.equal(parsedOk.apps.length, 32, "Must deduplicate repeated cards and drop invalid/off-origin links");
+    const parsedSct = parsedOk.apps.find((a) => a.id === "spinalcordtoolbox");
+    assert.ok(parsedSct);
+    assert.equal(parsedSct.url, "https://webapps.neurodesk.org/sct/");
+    assert.ok(parsedSct.categories.includes("segmentation") && parsedSct.categories.includes("registration"));
+    assert.equal(parsedSct.remoteCompute, true);
+    assert.equal(parsedSct.hasCli, true);
+  }
+
+  // Duplicate-inflated card list with only 10 unique apps MUST fail atomic >=30 threshold
+  const tooFewCards = Array.from({ length: 40 }, (_, idx) => ({
+    id: `dup-${idx % 10}`,
+    href: `./dup-${idx % 10}/`,
+    title: `Dup ${idx % 10}`,
+    description: "Dup",
+    category: `cat-${Math.floor(idx / 10)}`,
+  }));
+  const parsedTooFew = normalizeParsedWebappCards(tooFewCards, BUNDLED_WEBAPPS);
+  assert.equal(parsedTooFew.ok, false, "Fewer than 30 unique apps must be rejected atomically");
+
+  // Search, filter, and file-format compatibility
+  const sctHits = filterWebapps(BUNDLED_WEBAPPS, { query: "spinalcordtoolbox" });
+  assert.equal(sctHits.length, 1);
+  assert.equal(sctHits[0].url, "https://webapps.neurodesk.org/sct/");
+
+  const niftiCompat = compatibleWebappsForPath("sub-01/anat/sub-01_T1w.nii.gz", false, BUNDLED_WEBAPPS);
+  assert.equal(niftiCompat.kind, "nifti");
+  assert.ok(niftiCompat.apps.some((a) => a.id === "brainchop"), "Brainchop must match NIfTI");
+  assert.ok(niftiCompat.apps.some((a) => a.id === "spinalcordtoolbox"), "SCT must match NIfTI");
+  assert.ok(niftiCompat.apps.every((a) => a.handoff !== "none"), "handoff:none apps must be excluded from file handoff");
+
+  const dicomDirCompat = compatibleWebappsForPath("scanner_export", true, BUNDLED_WEBAPPS);
+  assert.equal(dicomDirCompat.kind, "dir");
+  assert.ok(dicomDirCompat.apps.some((a) => a.id === "dcm2niix"), "dcm2niix must match DICOM folder");
+  assert.match(dicomDirCompat.note, /folder/i);
+
+  // Streaming 1 MB byte cap on live catalog refresh without Content-Length must cancel stream early
+  let chunksPulled = 0;
+  let streamCancelled = false;
+  const oversizedFetch: typeof fetch = async () => {
+    const chunk = new Uint8Array(200_000).fill(65);
+    const body = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        chunksPulled++;
+        controller.enqueue(chunk);
+      },
+      cancel() {
+        streamCancelled = true;
+      },
+    });
+    return new Response(body, { status: 200 });
+  };
+  const oversizedRes = await refreshLiveWebappsCatalog(BUNDLED_WEBAPPS, oversizedFetch);
+  assert.equal(oversizedRes.ok, false, "Oversized streaming HTML without Content-Length must fail");
+  assert.equal(streamCancelled, true, "Oversized streaming HTML reader must be cancelled early");
+  assert.ok(chunksPulled <= Math.ceil(MAX_CATALOG_HTML_BYTES / 200_000) + 2, `Pulled too many chunks: ${chunksPulled}`);
+
+  // Corrupted/legacy localStorage entry missing modalities/anatomy/keywords must be rejected cleanly
+  const prevLs = (globalThis as Record<string, unknown>).localStorage;
+  const fakeLs = new Map<string, string>();
+  (globalThis as Record<string, unknown>).localStorage = {
+    getItem: (k: string) => fakeLs.get(k) ?? null,
+    setItem: (k: string, v: string) => { fakeLs.set(k, v); },
+    removeItem: (k: string) => { fakeLs.delete(k); },
+  };
+  try {
+    const badCachedApps = Array.from({ length: 35 }, (_, i) => ({
+      id: `bad-${i}`,
+      title: `Bad ${i}`,
+      description: "Missing modalities/anatomy/keywords",
+      url: `https://webapps.neurodesk.org/bad-${i}/`,
+      categories: ["segmentation"],
+      inputs: ["nifti"],
+      hardware: "cpu",
+    }));
+    fakeLs.set(WEBAPPS_CACHE_KEY, JSON.stringify({ fetchedAt: Date.now(), apps: badCachedApps }));
+    const loaded = loadInitialWebappsCatalog(BUNDLED_WEBAPPS);
+    assert.equal(loaded.source, "bundled", "Corrupted cached entry missing string-array fields must fall back to bundled");
+    assert.equal(loaded.apps.length, BUNDLED_WEBAPPS.length);
+  } finally {
+    if (prevLs === undefined) delete (globalThis as Record<string, unknown>).localStorage;
+    else (globalThis as Record<string, unknown>).localStorage = prevLs;
+  }
+}
+console.log("Verified Wave H3 Neurodesk Webapps catalog validation, deduplication, streaming cap, and format compatibility.");

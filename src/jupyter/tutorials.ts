@@ -44,6 +44,13 @@ export const TUTORIALS: TutorialSpec[] = [
     description: "Create a synthetic 10–20 BIDS EDF+ recording with 10 Hz alpha + 60 Hz line noise and *_events.tsv, verify Butterworth filtfilt & Welch PSD integrated power in SciPy, and inspect in the EEG Viewer.",
     kernel: "python",
   },
+  {
+    id: "browser-ml-lmlite",
+    filename: "06_browser_ml_lmlite.ipynb",
+    title: "In-Browser ONNX & ML with lmLite (Pyodide)",
+    description: "Run a local ONNX Runtime Web model on a synthetic 3D brain volume via lmLite (threaded WASM/WebGPU), save the output NIfTI straight to /data, and view inline with NiiVue.",
+    kernel: "python",
+  },
 ];
 
 function nbCell(type: "markdown" | "code", source: string) {
@@ -235,6 +242,125 @@ line_power = np.sum(psd[(freqs >= 58) & (freqs <= 62)]) * df
 print(f"Peak frequency: {peak_hz:.2f} Hz (expected 10.00 Hz)")
 print(f"Alpha band integrated power: {alpha_power:.1f} uV^2 (theoretical A^2/2 = 800.0 uV^2)")
 print(f"60 Hz residual power after notch: {line_power:.3f} uV^2 (suppressed)")`),
+      ]);
+    case "browser-ml-lmlite":
+      return makeNotebook("python", [
+        nbCell(
+          "markdown",
+          "# In-Browser ONNX & ML with `lmLite` (Pyodide)\n\n"
+          + "Run ONNX models, embeddings, classifiers, and local LLMs directly inside your browser via **ONNX Runtime Web** (multi-threaded WASM + WebGPU) with zero data leaving your device.\n\n"
+          + "- **Cell 1** runs 100% offline using a tiny deterministic float32 ONNX graph (`y = Relu(x * 2.0 + 10.0)`) on a synthetic 3D brain phantom, writes the result to `/data/ml_demo/brain_onnx.nii.gz`, and displays it inline with `ipyniivue`.\n"
+          + "- **Cell 2** is an opt-in online demo (`RUN_ONLINE_EMBEDDER = False`) showing local private `Embedder` semantic search over BIDS study descriptions (~23 MB model download cached in browser Cache Storage).",
+        ),
+        nbCell("code", `import gzip, os, struct
+import numpy as np
+from lmlite import OnnxModel
+
+def _varint(v):
+    out = bytearray()
+    while True:
+        b = v & 0x7F
+        v >>= 7
+        if v:
+            out.append(b | 0x80)
+        else:
+            out.append(b)
+            return bytes(out)
+
+def _ld(field, payload):
+    return _varint((field << 3) | 2) + _varint(len(payload)) + payload
+
+def _vi(field, val):
+    return _varint((field << 3) | 0) + _varint(val)
+
+def _tensor_f32(name, vals, dims):
+    raw = np.asarray(vals, dtype="<f4").tobytes()
+    body = b"".join(_vi(1, d) for d in dims) + _vi(2, 1) + _ld(8, name.encode()) + _ld(9, raw)
+    return body
+
+def _value_info_f32(name, dims):
+    shape = b"".join(_ld(1, _vi(1, d)) for d in dims)
+    ttype = _vi(1, 1) + _ld(2, shape)
+    return _ld(1, name.encode()) + _ld(2, _ld(1, ttype))
+
+def build_demo_onnx(shape):
+    # Graph: y = Relu(Add(Mul(x, 2.0), 10.0)) (opset 13, float32)
+    n1 = _ld(1, b"x") + _ld(1, b"scale") + _ld(2, b"scaled") + _ld(4, b"Mul")
+    n2 = _ld(1, b"scaled") + _ld(1, b"bias") + _ld(2, b"shifted") + _ld(4, b"Add")
+    n3 = _ld(1, b"shifted") + _ld(2, b"y") + _ld(4, b"Relu")
+    graph = (
+        _ld(1, n1) + _ld(1, n2) + _ld(1, n3)
+        + _ld(2, b"neurodesk_demo")
+        + _ld(5, _tensor_f32("scale", [2.0], [1]))
+        + _ld(5, _tensor_f32("bias", [10.0], [1]))
+        + _ld(11, _value_info_f32("x", shape))
+        + _ld(12, _value_info_f32("y", shape))
+    )
+    opset = _vi(2, 13)
+    return _vi(1, 7) + _ld(7, graph) + _ld(8, opset)
+
+nx, ny, nz = 24, 24, 24
+gx, gy, gz = np.ogrid[-12:12, -12:12, -12:12]
+r2 = gx * gx + gy * gy + gz * gz
+phantom = np.where(r2 <= 8 * 8, 40.0 * np.exp(-r2 / 40.0), -10.0).astype(np.float32)
+
+onnx_bytes = build_demo_onnx(phantom.shape)
+model = await OnnxModel.load(onnx_bytes, backend="wasm")
+outputs = await model.run({"x": phantom})
+pred = np.asarray(outputs["y"], dtype=np.float32)
+info = model.model_info()
+await model.dispose()
+expected = np.maximum(phantom * 2.0 + 10.0, 0.0)
+assert np.allclose(pred, expected, atol=1e-4), "ONNX inference output mismatch!"
+print(f"ONNX Runtime Web OK! backend={info['backend']!r}, shape={pred.shape}, max_err={np.max(np.abs(pred - expected)):.2e}")
+
+out_dir = "/drive/ml_demo" if os.path.isdir("/drive") else "ml_demo"
+os.makedirs(out_dir, exist_ok=True)
+def write_nii_gz(path, vol):
+    hdr = bytearray(352)
+    struct.pack_into("<i", hdr, 0, 348)
+    struct.pack_into("<8h", hdr, 40, 3, vol.shape[0], vol.shape[1], vol.shape[2], 1, 1, 1, 1)
+    struct.pack_into("<h", hdr, 70, 16)  # float32
+    struct.pack_into("<h", hdr, 72, 32)
+    struct.pack_into("<8f", hdr, 76, 1.0, 2.0, 2.0, 2.0, 0.0, 0.0, 0.0, 0.0)
+    struct.pack_into("<f", hdr, 108, 352.0)
+    struct.pack_into("<f", hdr, 112, 1.0)
+    struct.pack_into("<B", hdr, 123, 2)
+    struct.pack_into("<h", hdr, 254, 1)
+    struct.pack_into("<4f", hdr, 280, 2.0, 0.0, 0.0, -24.0)
+    struct.pack_into("<4f", hdr, 296, 0.0, 2.0, 0.0, -24.0)
+    struct.pack_into("<4f", hdr, 312, 0.0, 0.0, 2.0, -24.0)
+    hdr[344:348] = b"n+1\\x00"
+    with gzip.open(path, "wb") as f:
+        f.write(hdr)
+        f.write(np.asfortranarray(vol.astype("<f4")).tobytes(order="F"))
+
+write_nii_gz(f"{out_dir}/brain_input.nii.gz", np.maximum(phantom, 0.0))
+write_nii_gz(f"{out_dir}/brain_onnx.nii.gz", pred)
+print("Saved ml_demo/brain_input.nii.gz and ml_demo/brain_onnx.nii.gz to workspace (/data/ml_demo/)")`),
+        nbCell("code", `from ipyniivue import NiiVue
+nv = NiiVue(height=400)
+nv.load_volumes([
+    {"path": "/data/ml_demo/brain_input.nii.gz", "colormap": "gray"},
+    {"path": "/data/ml_demo/brain_onnx.nii.gz", "colormap": "hot", "opacity": 0.45},
+])
+nv`),
+        nbCell("code", `# Optional online demo: set RUN_ONLINE_EMBEDDER = True to download all-MiniLM-L6-v2 (~23 MB)
+# and run 100% local in-browser semantic search over BIDS study descriptions.
+RUN_ONLINE_EMBEDDER = False
+if RUN_ONLINE_EMBEDDER:
+    from lmlite import Embedder
+    embedder = await Embedder.create("all-MiniLM-L6-v2")
+    studies = [
+        "ds000001: Balloon Analog Risk-taking Task (BART) fMRI in 16 healthy adults",
+        "ds000224: Midnight Scan Club high-precision resting-state and task fMRI",
+        "ds002785: AOMIC-PIOP1 multimodal structural, diffusion, and task MRI",
+    ]
+    hits = await embedder.similarity_search("Which dataset includes diffusion MRI?", studies)
+    for hit in hits:
+        print(hit)
+else:
+    print("Set RUN_ONLINE_EMBEDDER = True to try local Transformers.js embeddings (~23 MB download).")`),
       ]);
     default:
       throw new Error(`Unknown tutorial "${id}"`);

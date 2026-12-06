@@ -13,4 +13,5 @@
 /jupyter/lib/
 /jupyter/labextension/
 /jupyter/.venv/
+/jupyter/.cache/
 /jupyter/.jupyterlite.doit.db

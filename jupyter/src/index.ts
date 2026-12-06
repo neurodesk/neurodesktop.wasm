@@ -14,6 +14,7 @@ import { neurodeskPortsPlugin } from "./ports";
 import { neurodeskQcGalleryPlugin } from "./qc-gallery";
 import { terminalManagerPlugin, terminalRestoreGuardPlugin } from "./terminal";
 import { neurodeskToolsPlugin } from "./tools";
+import { neurodeskWebappsPlugin } from "./webapps";
 
 const plugins: (ServiceManagerPlugin<unknown> | JupyterFrontEndPlugin<unknown>)[] = [
   drivePlugin,
@@ -33,6 +34,7 @@ const plugins: (ServiceManagerPlugin<unknown> | JupyterFrontEndPlugin<unknown>)[
   neurodeskFormsPlugin,
   neurodeskPipelinePlugin,
   neurodeskQcGalleryPlugin,
+  neurodeskWebappsPlugin,
 ];
 
 export default plugins;
