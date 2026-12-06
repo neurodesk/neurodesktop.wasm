@@ -1,0 +1,56 @@
+{
+  "id": "niftyreg-aladin",
+  "name": "niftyreg reg_aladin",
+  "description": "NiftyReg reg_aladin: fast block-matching rigid or affine 3D image registration.",
+  "tool-version": "latest arm64 build",
+  "schema-version": "0.5",
+  "command-line": "reg_aladin -ref [REFERENCE] -flo [FLOATING] -res [OUTPUT] [AFFINE] [RIGID_ONLY]",
+  "container-image": { "type": "neurodesk", "image": "niftyreg" },
+  "inputs": [
+    {
+      "id": "reference",
+      "name": "Reference target volume (-ref)",
+      "type": "File",
+      "value-key": "[REFERENCE]",
+      "accept": [".nii", ".nii.gz"]
+    },
+    {
+      "id": "floating",
+      "name": "Floating moving volume (-flo)",
+      "type": "File",
+      "value-key": "[FLOATING]",
+      "accept": [".nii", ".nii.gz"]
+    },
+    {
+      "id": "output",
+      "name": "Resampled output image (-res)",
+      "type": "String",
+      "value-key": "[OUTPUT]",
+      "default-value": "aladin_res.nii.gz",
+      "output": true
+    },
+    {
+      "id": "affine",
+      "name": "Output affine matrix (-aff)",
+      "type": "String",
+      "value-key": "[AFFINE]",
+      "command-line-flag": "-aff",
+      "optional": true,
+      "default-value": "aladin_aff.txt",
+      "output": true
+    },
+    {
+      "id": "rigid_only",
+      "name": "Rigid registration only (-rigOnly)",
+      "type": "Flag",
+      "value-key": "[RIGID_ONLY]",
+      "command-line-flag": "-rigOnly",
+      "optional": true,
+      "default-value": false
+    }
+  ],
+  "output-files": [
+    { "id": "resampled", "name": "Resampled image", "path-template": "[OUTPUT]", "kind": "nifti" },
+    { "id": "affine", "name": "Affine matrix", "path-template": "[AFFINE]", "kind": "file" }
+  ]
+}

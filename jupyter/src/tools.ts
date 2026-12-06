@@ -6,12 +6,15 @@ import {
   errorMessage,
   getBridge,
   type BridgeCacheBudgetPreset,
+  type BridgeContainerSourceMode,
   type BridgeStorageSummary,
   type CatalogTool,
 } from "./bridge";
 import { CMD_OPEN_TOOL_FORMS } from "./forms";
 import { CMD_PIN_NOTEBOOK_CONTAINER } from "./pinning";
+import { CMD_OPEN_PIPELINE_BUILDER } from "./pipeline";
 import { CMD_OPEN_GUEST_PORT } from "./ports";
+import { CMD_OPEN_QC_GALLERY } from "./qc-gallery";
 
 const NEURODESK_ICON = new LabIcon({
   name: "neurodesk:tools-icon",
@@ -38,6 +41,7 @@ class NeurodeskToolsPanel extends Widget {
   private readonly _persistCb: HTMLInputElement;
   private readonly _readonlyBannerEl: HTMLDivElement;
   private readonly _budgetSelect: HTMLSelectElement;
+  private readonly _sourceSelect: HTMLSelectElement;
   private readonly _storageStatsEl: HTMLDivElement;
   private readonly _portsEl: HTMLDivElement;
   private _tools: CatalogTool[] = [];
@@ -89,7 +93,9 @@ class NeurodeskToolsPanel extends Widget {
       actions.append(btn);
     };
 
-    addAction("Tool Forms", "Run niimath, FSL BET/FLIRT/FAST, or dcm2niix via interactive forms", CMD_OPEN_TOOL_FORMS);
+    addAction("Tool Forms", "Run niimath, FSL, ANTs, NiftyReg, or dcm2niix via interactive forms", CMD_OPEN_TOOL_FORMS);
+    addAction("Pipeline Builder", "Chain Neurodesk tools visually and export a pinned .ipynb", CMD_OPEN_PIPELINE_BUILDER);
+    addAction("QC Gallery", "Inspect orthogonal NIfTI mid-slices across /data and rate Pass/Warn/Fail", CMD_OPEN_QC_GALLERY);
     addAction("Pin Container", "Pin a Neurodesk container in the active notebook's metadata.neurodesk", CMD_PIN_NOTEBOOK_CONTAINER);
     addAction("Sample MNI152", "Download MNI152 sample brain volume and open in NiiVue", "neurodesk:load-sample-mni152");
     addAction("DICOM → NIfTI", "Convert local DICOM folder to NIfTI via WebAssembly", "neurodesk:convert-dicom-local");
@@ -162,6 +168,27 @@ class NeurodeskToolsPanel extends Widget {
     this._budgetSelect.addEventListener("change", () => void this._changeBudget());
     budgetRow.append(budgetLabel, this._budgetSelect);
 
+    const sourceRow = document.createElement("label");
+    sourceRow.style.cssText = "display:flex;align-items:center;justify-content:space-between;gap:6px;";
+    const sourceLabel = document.createElement("span");
+    sourceLabel.textContent = "Container source:";
+    this._sourceSelect = document.createElement("select");
+    this._sourceSelect.id = "nd-container-source";
+    this._sourceSelect.title = "Applies to newly prepared container builds";
+    this._sourceSelect.style.cssText =
+      "padding:2px 6px;border:1px solid var(--jp-border-color1);border-radius:4px;background:var(--jp-layout-color1);color:var(--jp-ui-font-color1);font-size:11px;";
+    for (const [val, text] of [
+      ["cvmfs", "CVMFS (signed, default)"],
+      ["auto", "Stream .simg → CVMFS (new builds)"],
+    ] as const) {
+      const opt = document.createElement("option");
+      opt.value = val;
+      opt.textContent = text;
+      this._sourceSelect.append(opt);
+    }
+    this._sourceSelect.addEventListener("change", () => void this._changeSource());
+    sourceRow.append(sourceLabel, this._sourceSelect);
+
     this._storageStatsEl = document.createElement("div");
     this._storageStatsEl.style.cssText = "color:var(--jp-ui-font-color2);line-height:1.4;white-space:pre-line;";
     this._storageStatsEl.textContent = "Click Refresh to inspect storage.";
@@ -187,14 +214,20 @@ class NeurodeskToolsPanel extends Widget {
     clearCvmfsBtn.style.cssText = BTN_CSS;
     clearCvmfsBtn.addEventListener("click", () => void this._clearCvmfs());
 
+    const clearRangesBtn = document.createElement("button");
+    clearRangesBtn.type = "button";
+    clearRangesBtn.textContent = "Clear Archive Ranges";
+    clearRangesBtn.style.cssText = BTN_CSS;
+    clearRangesBtn.addEventListener("click", () => void this._clearArchiveRanges());
+
     const clearOpfsBtn = document.createElement("button");
     clearOpfsBtn.type = "button";
     clearOpfsBtn.textContent = "Clear OPFS Data";
     clearOpfsBtn.style.cssText = BTN_CSS;
     clearOpfsBtn.addEventListener("click", () => void this._clearOpfs());
 
-    storageBtns.append(refreshStBtn, pruneCvmfsBtn, clearCvmfsBtn, clearOpfsBtn);
-    storageBody.append(persistLabel, this._readonlyBannerEl, budgetRow, this._storageStatsEl, storageBtns);
+    storageBtns.append(refreshStBtn, pruneCvmfsBtn, clearCvmfsBtn, clearRangesBtn, clearOpfsBtn);
+    storageBody.append(persistLabel, this._readonlyBannerEl, budgetRow, sourceRow, this._storageStatsEl, storageBtns);
     storageDetails.append(storageSummary, storageBody);
     header.append(storageDetails);
 
@@ -292,6 +325,7 @@ class NeurodeskToolsPanel extends Widget {
     this._readonlyBannerEl.hidden = !isReadonly;
     this._readonlyBannerEl.style.display = isReadonly ? "flex" : "none";
     this._budgetSelect.value = info.cvmfsBudgetPreset;
+    this._sourceSelect.value = info.containerSource;
     const durability = info.storagePersisted === undefined
       ? ""
       : info.storagePersisted
@@ -310,6 +344,7 @@ class NeurodeskToolsPanel extends Widget {
     const lines = [
       `OPFS /data: ${info.opfsFiles} file(s) · ${formatBytes(info.opfsBytes)}${stateTag}${durability}`,
       `CVMFS cache: ${info.cvmfsObjects} object(s) · ${formatBytes(info.cvmfsBytes)} (${budgetText})`,
+      `Archive ranges: ${info.archiveRangeEntries} cached block(s)`,
     ];
     if (info.usageBytes !== undefined && info.quotaBytes !== undefined) {
       lines.push(`Browser quota: ${formatBytes(info.usageBytes)} / ${formatBytes(info.quotaBytes)}`);
@@ -349,13 +384,41 @@ class NeurodeskToolsPanel extends Widget {
     const preset = this._budgetSelect.value as BridgeCacheBudgetPreset;
     this._budgetSelect.disabled = true;
     try {
-      const info = await getBridge().setCvmfsBudget(preset);
-      this._renderStorage(info);
+      const res = await getBridge().setCvmfsBudget(preset);
+      this._renderStorage(res.summary, res.pruneNote);
     } catch (err) {
       void showErrorMessage("CVMFS Budget Error", errorMessage(err));
       await this._refreshStorage();
     } finally {
       this._budgetSelect.disabled = false;
+    }
+  }
+
+  private async _changeSource(): Promise<void> {
+    const mode = this._sourceSelect.value as BridgeContainerSourceMode;
+    this._sourceSelect.disabled = true;
+    try {
+      const info = await getBridge().setContainerSource(mode);
+      this._renderStorage(
+        info,
+        mode === "auto"
+          ? "Container source: stream .simg → CVMFS (applies to newly prepared builds)."
+          : "Container source: signed CVMFS (applies to newly prepared builds).",
+      );
+    } catch (err) {
+      void showErrorMessage("Container Source Error", errorMessage(err));
+      await this._refreshStorage();
+    } finally {
+      this._sourceSelect.disabled = false;
+    }
+  }
+
+  private async _clearArchiveRanges(): Promise<void> {
+    try {
+      const info = await getBridge().clearArchiveRanges();
+      this._renderStorage(info, "Cleared cached .simg archive ranges.");
+    } catch (err) {
+      void showErrorMessage("Clear Archive Ranges Failed", errorMessage(err));
     }
   }
 

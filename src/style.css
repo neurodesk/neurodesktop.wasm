@@ -384,7 +384,12 @@ main { position: relative; min-height: 0; background: #000; }
 #cache-manager header, .cache-pagination { justify-content: space-between; }
 #cache-manager h2 { font-size: 1.2rem; margin: 0; }
 #cache-manager header { margin-bottom: 1rem; padding-bottom: .8rem; border-bottom: 1px solid var(--line); }
-#cache-manager button:disabled { opacity: .55; cursor: default; }
+.cache-controls { margin-bottom: .9rem; padding-bottom: .75rem; border-bottom: 1px solid var(--line); display: grid; gap: .45rem; }
+.cache-controls p { margin: 0; font-size: .87rem; }
+.cache-budget-row { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem; }
+.cache-budget-row label { margin: 0; font-size: .87rem; }
+#cache-budget { padding: .35rem .5rem; font: inherit; color: inherit; background: var(--slate); border: 1px solid var(--line); border-radius: 4px; }
+#cache-manager button:disabled, #cache-budget:disabled { opacity: .55; cursor: default; }
 #cache-manager label { display: block; margin-bottom: .4rem; }
 #cache-filter { margin-bottom: .75rem; }
 #cache-filter { width: 100%; padding: .5rem; font: inherit; color: inherit; background: var(--slate); border: 1px solid var(--line); border-radius: 4px; }

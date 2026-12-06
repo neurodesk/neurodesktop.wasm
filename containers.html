@@ -10,10 +10,39 @@
       <h1>Containers</h1>
       <span class="header-status">
         <label class="persist-toggle" title="Persist /data files in browser OPFS across reloads and views (Containers, VS Code, JupyterLite)">
-          <input id="persist-data" type="checkbox">
+          <input id="persist-data" type="checkbox" disabled>
           <span>Persist /data</span>
         </label>
         <span id="persist-note" class="muted" hidden></span>
+        <details id="storage-menu" class="storage-menu">
+          <summary>Storage</summary>
+          <div class="storage-popover">
+            <div id="storage-summary" class="muted">Loading storage stats…</div>
+            <label class="storage-row">
+              <span>CVMFS budget</span>
+              <select id="cvmfs-budget">
+                <option value="auto">Auto (50% quota, ≥1 GiB)</option>
+                <option value="1g">1 GiB</option>
+                <option value="4g">4 GiB</option>
+                <option value="unlimited">Unlimited</option>
+              </select>
+            </label>
+            <label class="storage-row">
+              <span>Container source</span>
+              <select id="container-source">
+                <option value="cvmfs">CVMFS (signed, default)</option>
+                <option value="auto">Stream .simg → CVMFS (new builds)</option>
+              </select>
+            </label>
+            <div class="storage-actions">
+              <button id="storage-refresh" type="button">Refresh</button>
+              <button id="storage-prune" type="button">Prune CVMFS</button>
+              <button id="storage-clear-cvmfs" type="button">Clear CVMFS</button>
+              <button id="storage-clear-opfs" type="button">Clear OPFS</button>
+            </div>
+            <div id="storage-note" class="muted" hidden></div>
+          </div>
+        </details>
         <span id="traffic" hidden></span>
         <span id="runtime" role="status">Starting…</span>
       </span>

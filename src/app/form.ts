@@ -1,15 +1,15 @@
-import { buildArgv, type Descriptor, type Input, type Values } from "../container/descriptor.ts";
+import { buildArgv, descriptorId, type Descriptor, type Input, type Values } from "../container/descriptor.ts";
+import { TOOL_DESCRIPTORS_BY_IMAGE } from "../tools/registry.ts";
 
-const descriptors = import.meta.glob<Descriptor>("../tools/*.json", { eager: true, import: "default" });
-
-/** Descriptors by the Neurodesk tool they describe. */
-export const toolForms = new Map(Object.values(descriptors).map((descriptor) => [descriptor["container-image"].image, descriptor]));
+/** Descriptors grouped by the Neurodesk container image they run in. */
+export const toolForms = TOOL_DESCRIPTORS_BY_IMAGE;
 
 function quote(word: string): string {
   return /^[\w@%+=:,./-]+$/.test(word) ? word : `'${word.replaceAll("'", "'\\''")}'`;
 }
 
 export interface ToolForm {
+  readonly descriptor: Descriptor;
   element: HTMLElement;
   /** Refreshes the file choices from the workspace. */
   setFiles(files: string[]): void;
@@ -19,6 +19,7 @@ export interface ToolForm {
 
 /** A form for `descriptor` whose fields come from its inputs. */
 export function toolForm(descriptor: Descriptor, onChange: () => void): ToolForm {
+  const scope = descriptorId(descriptor);
   const values: Values = {};
   const fileSelects = new Map<string, HTMLSelectElement>();
   const element = document.createElement("div");
@@ -41,11 +42,12 @@ export function toolForm(descriptor: Descriptor, onChange: () => void): ToolForm
   };
 
   const field = (input: Input) => {
+    const fieldDomId = `input-${scope}-${input.id}`;
     const wrapper = document.createElement("div");
     wrapper.className = "field";
     const label = document.createElement("label");
     label.textContent = input.name + (input.optional ? " (optional)" : "");
-    label.htmlFor = `input-${input.id}`;
+    label.htmlFor = fieldDomId;
     wrapper.append(label);
     if (input.description) {
       const hint = document.createElement("small");
@@ -54,7 +56,7 @@ export function toolForm(descriptor: Descriptor, onChange: () => void): ToolForm
     }
     if (input.type === "File" || input["value-choices"]) {
       const select = document.createElement("select");
-      select.id = `input-${input.id}`;
+      select.id = fieldDomId;
       if (input.type === "File") {
         fileSelects.set(input.id, select);
       } else {
@@ -69,14 +71,14 @@ export function toolForm(descriptor: Descriptor, onChange: () => void): ToolForm
     } else if (input.type === "Flag") {
       const box = document.createElement("input");
       box.type = "checkbox";
-      box.id = `input-${input.id}`;
+      box.id = fieldDomId;
       box.checked = input["default-value"] === true;
       values[input.id] = box.checked;
       box.addEventListener("change", () => { values[input.id] = box.checked; update(); });
       wrapper.append(box);
     } else {
       const text = document.createElement("input");
-      text.id = `input-${input.id}`;
+      text.id = fieldDomId;
       text.type = input.type === "Number" ? "number" : "text";
       text.spellcheck = false;
       text.value = String(input["default-value"] ?? "");
@@ -109,6 +111,7 @@ export function toolForm(descriptor: Descriptor, onChange: () => void): ToolForm
   update();
 
   return {
+    descriptor,
     element,
     setFiles(files) {
       const accepted = (input: Input) => files.filter((file) => !input.accept || input.accept.some((suffix) => file.endsWith(suffix)));
@@ -116,9 +119,18 @@ export function toolForm(descriptor: Descriptor, onChange: () => void): ToolForm
         const input = descriptor.inputs.find((candidate) => candidate.id === id)!;
         const choices = accepted(input);
         const current = String(values[id] ?? "");
-        select.replaceChildren(new Option(choices.length ? "Choose a file…" : "Add a matching file to the workspace", ""),
-          ...choices.map((file) => new Option(file, file)));
-        select.value = choices.includes(current) ? current : choices[0] ?? "";
+        const placeholder = input.optional
+          ? "None (optional)"
+          : (choices.length ? "Choose a file…" : "Add a matching file to the workspace");
+        select.replaceChildren(new Option(placeholder, ""), ...choices.map((file) => new Option(file, file)));
+        // Never auto-select a file for optional File inputs (e.g. masks), so they stay unset unless chosen.
+        if (choices.includes(current)) {
+          select.value = current;
+        } else if (!input.optional && choices.length > 0) {
+          select.value = choices[0];
+        } else {
+          select.value = "";
+        }
         values[id] = select.value;
       }
       update();

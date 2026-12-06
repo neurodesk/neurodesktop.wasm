@@ -56,8 +56,17 @@ export function resolveModule(name: string, tools: Map<string, Build[]>): Resolv
   }
   if (!version) return { build: builds[0] };
   const same = builds.filter((build) => compareVersions(build.version, version) === 0);
-  const exact = same.find((build) => build.date === date) ?? same[0];
-  if (exact) return { build: exact };
+  const exactDate = date ? same.find((build) => build.date === date) : undefined;
+  if (exactDate) return { build: exactDate };
+  if (same.length > 0) {
+    const chosen = same[0];
+    return date
+      ? {
+          build: chosen,
+          note: `Note: ${name} (${date}) is not in this CVMFS revision, so this page uses ${chosen.id} (${chosen.date}).`,
+        }
+      : { build: chosen };
+  }
   const newer = builds.filter((build) => compareVersions(build.version, version) > 0)
     .sort((a, b) => compareVersions(a.version, b.version) || b.date.localeCompare(a.date));
   const chosen = newer[0] ?? builds[0];
@@ -342,7 +351,10 @@ export class ModuleSystem {
       return;
     }
     const previous = loaded.findIndex((entry) => entry.name.split("/")[0] === build.tool);
-    if (previous >= 0 && loaded[previous].build === build.id) return;
+    if (previous >= 0 && loaded[previous].build === build.id) {
+      if (note) reply.say(note);
+      return;
+    }
     if (!this.wrappers.has(build.id)) await say(`\x1b[2mPreparing ${moduleName} (${build.id}) from CVMFS…\x1b[0m\n`);
     const wrappers = await this.prepare(build);
     if (caller) {
@@ -511,8 +523,9 @@ export class ModuleSystem {
   }
 
   private async show(name: string, reply: Reply): Promise<void> {
-    const { build } = resolveModule(name, await this.tools());
+    const { build, note } = resolveModule(name, await this.tools());
     const wrappers = await this.prepare(build);
+    if (note) reply.say(note);
     reply.say(`${MODULES}/${build.id}:`);
     reply.say(`  container   ${build.id} (built ${build.date}), run like transparent-singularity:`);
     reply.say(`              chroot /run/containers/${build.id}/root /.singularity.d/actions/exec <command> "$@"`);

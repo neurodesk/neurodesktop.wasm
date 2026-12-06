@@ -23,52 +23,50 @@ function shellQuote(arg: string): string {
   return `'${arg.replace(/'/g, "'\"'\"'")}'`;
 }
 
-function previewCommand(descriptor: BridgeToolDescriptor, values: Record<string, string | number | boolean | undefined>): string {
-  const byKey = new Map(descriptor.inputs.map((i) => [i["value-key"], i]));
-  const parts: string[] = [];
-  for (const tok of descriptor["command-line"].trim().split(/\s+/)) {
-    const inp = byKey.get(tok);
-    if (!inp) {
-      parts.push(tok);
-      continue;
-    }
-    const v = values[inp.id];
-    if (v === undefined || v === "" || v === false) continue;
-    if (inp["command-line-flag"]) parts.push(inp["command-line-flag"]);
-    if (inp.type === "Flag") continue;
-    parts.push(String(v));
-  }
-  return parts.join(" ");
+function cellId(prefix: string, idx: number): string {
+  return `${prefix}-${idx}-${Math.random().toString(36).slice(2, 8)}`;
 }
 
 function buildReproducibleNotebook(
   descriptor: BridgeToolDescriptor,
   argv: string[],
   outputs: string[],
+  resolvedBuild?: string,
+  viaWasm?: boolean,
 ) {
   const image = descriptor["container-image"].image;
+  const loadTarget = resolvedBuild || image;
   const niiOut = outputs.find((p) => /\.nii(\.gz)?$/i.test(p));
   const cells: object[] = [
     {
+      id: cellId("md", 0),
       cell_type: "markdown",
       metadata: {},
-      source: [`# ${descriptor.name}\n\n`, `${descriptor.description}\n`],
+      source: [
+        `# ${descriptor.name}\n\n`,
+        `${descriptor.description}\n\n`,
+        `- **Container:** \`${loadTarget}\`${viaWasm ? " *(ran via in-browser WebAssembly fast path)*" : ""}\n`,
+        `- **Working directory:** \`/data\`\n`,
+      ],
     },
     {
+      id: cellId("code", 1),
       cell_type: "code",
       execution_count: null,
       metadata: {},
       outputs: [],
       source: [
-        "import subprocess\n",
+        "import os, subprocess\n",
         "import module\n",
-        `module.load(${JSON.stringify(image)})\n`,
-        `subprocess.run(${JSON.stringify(argv)}, check=True)\n`,
+        "os.chdir('/data')\n",
+        `module.load(${JSON.stringify(loadTarget)})\n`,
+        `subprocess.run(${JSON.stringify(argv)}, cwd='/data', check=True)\n`,
       ],
     },
   ];
   if (niiOut) {
     cells.push({
+      id: cellId("code", 2),
       cell_type: "code",
       execution_count: null,
       metadata: {},
@@ -81,6 +79,8 @@ function buildReproducibleNotebook(
       ],
     });
   }
+  const neurodeskMeta: Record<string, string> = { tool: image };
+  if (resolvedBuild) neurodeskMeta.build = resolvedBuild;
   return {
     nbformat: 4,
     nbformat_minor: 5,
@@ -91,6 +91,7 @@ function buildReproducibleNotebook(
         language: "python",
       },
       language_info: { name: "python" },
+      neurodesk: neurodeskMeta,
     },
     cells,
   };
@@ -105,10 +106,13 @@ class ToolFormsWidget extends Widget {
   private readonly _previewEl: HTMLPreElement;
   private readonly _logEl: HTMLPreElement;
   private readonly _runBtn: HTMLButtonElement;
+  private readonly _cancelBtn: HTMLButtonElement;
   private _current: BridgeToolDescriptor;
   private _values: Record<string, string | number | boolean | undefined> = {};
   private _workspaceItems: { path: string; dir: boolean }[] = [];
   private _running = false;
+  private _cancelRun: (() => void) | undefined;
+  private _lastRunMeta: { descriptorId: string; build?: string; viaWasm?: boolean } | undefined;
 
   constructor(app: JupyterFrontEnd, initialTool?: string) {
     super();
@@ -143,6 +147,7 @@ class ToolFormsWidget extends Widget {
       const next = this._descriptors.find((d) => d.name === this._toolSelect.value);
       if (next) {
         this._current = next;
+        this._lastRunMeta = undefined;
         this._resetDefaults();
         this._renderFields();
       }
@@ -182,6 +187,13 @@ class ToolFormsWidget extends Widget {
     this._runBtn.style.cssText = PRIMARY_CSS;
     this._runBtn.addEventListener("click", () => void this._runTool());
 
+    this._cancelBtn = document.createElement("button");
+    this._cancelBtn.type = "button";
+    this._cancelBtn.textContent = "Cancel";
+    this._cancelBtn.style.cssText = BTN_CSS;
+    this._cancelBtn.hidden = true;
+    this._cancelBtn.addEventListener("click", () => this._cancelRun?.());
+
     const nbBtn = document.createElement("button");
     nbBtn.type = "button";
     nbBtn.textContent = "Open as Notebook";
@@ -195,7 +207,7 @@ class ToolFormsWidget extends Widget {
     copyBtn.style.cssText = BTN_CSS;
     copyBtn.addEventListener("click", () => {
       try {
-        const argv = getBridge().buildToolArgv(this._current.name, { ...this._values });
+        const argv = getBridge().buildToolArgv(this._current.id ?? this._current.name, { ...this._values });
         const cmd = `ml ${this._current["container-image"].image} && ${argv.map(shellQuote).join(" ")}`;
         void navigator.clipboard?.writeText(cmd).then(
           () => { this._logEl.textContent = `Copied: ${cmd}`; },
@@ -206,7 +218,7 @@ class ToolFormsWidget extends Widget {
       }
     });
 
-    actions.append(this._runBtn, nbBtn, copyBtn);
+    actions.append(this._runBtn, this._cancelBtn, nbBtn, copyBtn);
 
     this._logEl = document.createElement("pre");
     this._logEl.style.cssText =
@@ -251,7 +263,12 @@ class ToolFormsWidget extends Widget {
   }
 
   private _updatePreview(): void {
-    this._previewEl.textContent = previewCommand(this._current, this._values);
+    try {
+      const argv = getBridge().buildToolArgv(this._current.id ?? this._current.name, { ...this._values });
+      this._previewEl.textContent = argv.map(shellQuote).join(" ");
+    } catch (err) {
+      this._previewEl.textContent = `(${errorMessage(err)})`;
+    }
   }
 
   private _renderFields(): void {
@@ -407,41 +424,60 @@ class ToolFormsWidget extends Widget {
     return wrap;
   }
 
+  private _appendLog(chunk: string): void {
+    const next = (this._logEl.textContent ?? "") + chunk;
+    this._logEl.textContent = next.length > 65536 ? next.slice(-65536) : next;
+    this._logEl.scrollTop = this._logEl.scrollHeight;
+  }
+
   private async _runTool(): Promise<void> {
     if (this._running) return;
     this._running = true;
     this._runBtn.disabled = true;
     this._runBtn.textContent = "Running…";
+    this._cancelBtn.hidden = false;
     this._logEl.textContent = `Starting ${this._current.name}…\n`;
+    const currentId = this._current.id ?? this._current.name;
     try {
       const result = await getBridge().runToolDescriptor(
-        this._current.name,
+        currentId,
         { ...this._values },
-        (chunk) => {
-          this._logEl.textContent += chunk;
-          this._logEl.scrollTop = this._logEl.scrollHeight;
-        },
+        (chunk) => this._appendLog(chunk),
+        (cancel) => { this._cancelRun = cancel; },
       );
+      if (!result.aborted && (this._current.id ?? this._current.name) === currentId) {
+        this._lastRunMeta = { descriptorId: currentId, build: result.build, viaWasm: result.viaWasm };
+      }
       await this._app.commands.execute("filebrowser:refresh").catch(() => {});
       await this._refreshWorkspaceFiles();
-      const mode = result.viaWasm ? "WebAssembly" : "Neurodesk Container";
-      this._logEl.textContent += `\nDone (${mode}, exit ${result.exitCode}).`;
-      if (result.outputs.length) {
-        this._logEl.textContent += ` Outputs: ${result.outputs.join(", ")}`;
+      const mode = result.viaWasm ? "WebAssembly" : `Container (${result.source ?? "cvmfs"})`;
+      if (result.aborted) {
+        this._appendLog(`\nCancelled (${mode}).`);
+      } else {
+        this._appendLog(`\nDone (${mode}, exit ${result.exitCode}).`);
+        if (result.outputs.length) {
+          this._appendLog(` Outputs: ${result.outputs.join(", ")}`);
+        }
       }
       const firstVol = result.outputs.find((p) => /\.nii(\.gz)?$/i.test(p));
-      if (result.exitCode === 0 && firstVol) {
+      if (result.exitCode === 0 && !result.aborted && firstVol) {
         await this._app.commands.execute("docmanager:open", {
           path: firstVol,
           factory: "NiiVue",
         });
       }
     } catch (err) {
-      const msg = errorMessage(err);
-      this._logEl.textContent += `\nError: ${msg}`;
-      void showErrorMessage(`${this._current.name} Failed`, msg);
+      if (err instanceof DOMException && err.name === "AbortError") {
+        this._appendLog("\nCancelled.");
+      } else {
+        const msg = errorMessage(err);
+        this._appendLog(`\nError: ${msg}`);
+        void showErrorMessage(`${this._current.name} Failed`, msg);
+      }
     } finally {
       this._running = false;
+      this._cancelRun = undefined;
+      this._cancelBtn.hidden = true;
       this._runBtn.disabled = false;
       this._runBtn.textContent = "Run Tool";
     }
@@ -450,11 +486,19 @@ class ToolFormsWidget extends Widget {
   private async _openAsNotebook(): Promise<void> {
     try {
       const bridge = getBridge();
-      // Reuse the exact same descriptor validation as Run Tool (never unvalidated shell text).
-      const argv = bridge.buildToolArgv(this._current.name, { ...this._values });
-      const outVal = typeof this._values.output === "string" ? this._values.output.trim() : "";
-      const outputs = outVal ? [outVal] : [];
-      const nb = buildReproducibleNotebook(this._current, argv, outputs);
+      const id = this._current.id ?? this._current.name;
+      const argv = bridge.buildToolArgv(id, { ...this._values });
+      const resolved = bridge.resolveToolOutputs(id, { ...this._values });
+      const outputs = resolved.filter((o) => o.kind !== "stdout" && o.path).map((o) => o.path);
+      const runMeta = this._lastRunMeta?.descriptorId === id ? this._lastRunMeta : undefined;
+      const pinnedBuild = runMeta?.build ?? bridge.knownBuild(this._current["container-image"].image);
+      const nb = buildReproducibleNotebook(
+        this._current,
+        argv,
+        outputs,
+        pinnedBuild,
+        runMeta?.viaWasm,
+      );
       const safeName = this._current.name.replace(/[^A-Za-z0-9_-]+/g, "_");
       const filename = await bridge.unique("", `${safeName}_pipeline.ipynb`);
       await bridge.write(filename, new TextEncoder().encode(JSON.stringify(nb, null, 2)));

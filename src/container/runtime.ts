@@ -3,10 +3,13 @@ import type { Fs, HostCommand, KernelHandle, MemoryFs, Pty, Subprocess } from "u
 import type { DiskCache } from "../cvmfs/cache.ts";
 import { Cvmfs } from "../cvmfs/filesystem.ts";
 import { masterKey, mirrors, mountPath, repository } from "../repository.ts";
+import { RuntimeArchives } from "./archives.ts";
 import { installNiimathGzip, mountNiimathGzip, niimathBuild } from "./niimath-gzip.ts";
 
 /** Guest directory holding the workspace; every container sees it at /data. */
 const WORK = "/work";
+
+export type ContainerRootSource = "local" | "stream" | "cvmfs";
 
 export interface RunResult {
   exitCode: number | null;
@@ -15,6 +18,18 @@ export interface RunResult {
   /** Workspace paths the command created or changed. */
   changed: string[];
   milliseconds: number;
+}
+
+export interface StreamRunOptions {
+  signal?: AbortSignal;
+  onStdout?: (chunk: string) => void;
+  onStderr?: (chunk: string) => void;
+}
+
+export interface StreamRunResult {
+  exitCode: number | null;
+  milliseconds: number;
+  aborted: boolean;
 }
 
 export interface RuntimeOptions {
@@ -26,6 +41,12 @@ export interface RuntimeOptions {
   fetch?: typeof fetch;
   /** Optional IndexedDB object cache for CVMFS. */
   disk?: DiskCache;
+  /**
+   * Container root image source policy for newly prepared builds:
+   * - `"cvmfs"` (default): always use signed CVMFS expanded directories.
+   * - `"auto"`: prefer saved/streamed `.simg` SquashFS archives with prepare-time fallback to CVMFS.
+   */
+  containerSource?: "cvmfs" | "auto";
 }
 
 export interface Build {
@@ -69,21 +90,33 @@ function snapshot(workspace: MemoryFs, dir = "/", into = new Map<string, string>
  * Runs commands from Neurodesk containers without a desktop or Apptainer.
  *
  * The kernel boots unkernel's built-in busybox system. Each container's
- * expanded image on CVMFS becomes a chroot with /proc, /dev, a private /tmp
- * and the shared workspace at /data. Commands go through the image's
- * /.singularity.d/actions/exec, so they see the same environment as
- * `apptainer exec`.
+ * image (from signed CVMFS or an opt-in streamed `.simg` SquashFS archive)
+ * becomes an overlay chroot with /proc, /dev, a private /tmp and the shared
+ * workspace at /data. Commands go through /.singularity.d/actions/exec, so
+ * they see the same environment as `apptainer exec`.
  */
 export class ContainerRuntime {
   readonly cvmfs: Cvmfs;
   readonly workspace: MemoryFs;
   private readonly vm: KernelHandle;
+  private readonly archives: RuntimeArchives;
   private readonly prepared = new Map<string, Promise<string>>();
+  private readonly sources = new Map<string, ContainerRootSource>();
+  private containerSourcePolicy: "cvmfs" | "auto";
+  private stopped = false;
 
-  private constructor(vm: KernelHandle, cvmfs: Cvmfs, workspace: MemoryFs) {
+  private constructor(
+    vm: KernelHandle,
+    cvmfs: Cvmfs,
+    workspace: MemoryFs,
+    fetcher: typeof fetch,
+    containerSourcePolicy: "cvmfs" | "auto",
+  ) {
     this.vm = vm;
     this.cvmfs = cvmfs;
     this.workspace = workspace;
+    this.archives = new RuntimeArchives(vm, fetcher);
+    this.containerSourcePolicy = containerSourcePolicy;
   }
 
   static async start(options: RuntimeOptions): Promise<ContainerRuntime> {
@@ -108,7 +141,23 @@ export class ContainerRuntime {
       await vm.stop();
       throw error;
     }
-    return new ContainerRuntime(vm, cvmfs, options.workspace);
+    return new ContainerRuntime(
+      vm,
+      cvmfs,
+      options.workspace,
+      options.fetch ?? fetch,
+      options.containerSource ?? "cvmfs",
+    );
+  }
+
+  /** Updates the source policy for builds prepared after this call (cached roots stay immutable). */
+  setContainerSource(policy: "cvmfs" | "auto"): void {
+    this.containerSourcePolicy = policy;
+  }
+
+  /** Returns the backing image source used to prepare `build`, once prepared. */
+  source(build: string): ContainerRootSource | undefined {
+    return this.sources.get(build);
   }
 
   /** Every arm64 build on the mounted revision, by tool, newest first. */
@@ -143,48 +192,90 @@ export class ContainerRuntime {
 
   /** Mounts a host file system at /data/`name` in every container. */
   async mountFolder(name: string, fs: Fs): Promise<void> {
+    if (this.stopped) throw new Error("Container runtime has stopped.");
     if (!/^[^/\0]+$/.test(name) || name === "." || name === "..") throw new Error(`Invalid folder name: ${name}`);
     this.workspace.mkdirp(`/${name}`);
     await this.vm.mount(`${WORK}/${name}`, fs, { timeout: 60_000 });
   }
 
+  private async prepareOverlay(build: string, lowerdir: string, statePath: string, hostGzip: boolean): Promise<void> {
+    const result = await this.vm.exec("/bin/sh", ["-ec", `
+      image=$1 state=$2
+      if [ ! -x "$image/.singularity.d/actions/exec" ]; then
+        echo "This build has no container image at $image." >&2
+        exit 1
+      fi
+      cleanup() {
+        rc=$?
+        if [ "$rc" -ne 0 ]; then
+          root="$state/root"
+          umount -l "$root/usr/bin/kwbox" 2>/dev/null || true
+          umount -l "$root/run/kw" 2>/dev/null || true
+          umount -l "$root/data" 2>/dev/null || true
+          umount -l "$root/tmp" 2>/dev/null || true
+          umount -l "$root/dev" 2>/dev/null || true
+          umount -l "$root/proc" 2>/dev/null || true
+          umount -l "$root" 2>/dev/null || true
+          umount -l "$state" 2>/dev/null || true
+        fi
+        exit "$rc"
+      }
+      trap cleanup EXIT
+      mkdir -p "$state"
+      mount -t tmpfs tmpfs "$state"
+      mkdir "$state/upper" "$state/work" "$state/root"
+      mount -t overlay overlay -o "lowerdir=$image,upperdir=$state/upper,workdir=$state/work" "$state/root"
+      root=$state/root
+      mkdir -p "$root/proc" "$root/dev" "$root/tmp" "$root/data"
+      mount -t proc proc "$root/proc"
+      mount --rbind /dev "$root/dev"
+      mount -t tmpfs tmpfs "$root/tmp"
+      mount --rbind ${WORK} "$root/data"
+      ${hostGzip ? mountNiimathGzip : ""}
+      # Host commands (createKernel commands) are links to kwbox in /run/kw/bin.
+      if [ -d /run/kw/bin ] && [ -e /usr/bin/kwbox ]; then
+        mkdir -p "$root/run/kw" "$root/usr/bin"
+        mount --rbind /run/kw "$root/run/kw"
+        [ -e "$root/usr/bin/kwbox" ] || : > "$root/usr/bin/kwbox"
+        mount --bind /usr/bin/kwbox "$root/usr/bin/kwbox"
+      fi
+      trap - EXIT
+    `, "sh", lowerdir, statePath]);
+    if (result.exitCode !== 0) {
+      throw new Error(result.stderr.trim() || `Could not prepare ${build} (exit ${result.exitCode})`);
+    }
+  }
+
   private root(build: string): Promise<string> {
+    if (this.stopped) return Promise.reject(new Error("Container runtime has stopped."));
     let root = this.prepared.get(build);
     if (!root) {
       root = (async () => {
+        if (this.stopped) throw new Error("Container runtime has stopped.");
         if (!/^[A-Za-z0-9][A-Za-z0-9_.+-]*$/.test(build)) throw new Error(`Invalid container build: ${build}`);
-        const image = `${mountPath}/containers/${build}/${build}.simg`;
-        const path = `/run/containers/${build}`;
+        const cvmfsImage = `${mountPath}/containers/${build}/${build}.simg`;
+        const statePath = `/run/containers/${build}`;
         const hostGzip = build === niimathBuild && await installNiimathGzip(this.vm, "chroot");
-        // A memory layer over the read-only image, like `apptainer --writable-tmpfs`,
-        // gives every image its mount points and lets programs write where they expect.
-        const result = await this.vm.exec("/bin/sh", ["-ec", `
-          image=$1 state=$2
-          if [ ! -x "$image/.singularity.d/actions/exec" ]; then
-            echo "This build has no container image on the mounted CVMFS revision." >&2
-            exit 1
-          fi
-          mkdir -p "$state"
-          mount -t tmpfs tmpfs "$state"
-          mkdir "$state/upper" "$state/work" "$state/root"
-          mount -t overlay overlay -o "lowerdir=$image,upperdir=$state/upper,workdir=$state/work" "$state/root"
-          root=$state/root
-          mkdir -p "$root/proc" "$root/dev" "$root/tmp" "$root/data"
-          mount -t proc proc "$root/proc"
-          mount --rbind /dev "$root/dev"
-          mount -t tmpfs tmpfs "$root/tmp"
-          mount --rbind ${WORK} "$root/data"
-          ${hostGzip ? mountNiimathGzip : ""}
-          # Host commands (createKernel commands) are links to kwbox in /run/kw/bin.
-          if [ -d /run/kw/bin ] && [ -e /usr/bin/kwbox ]; then
-            mkdir -p "$root/run/kw" "$root/usr/bin"
-            mount --rbind /run/kw "$root/run/kw"
-            [ -e "$root/usr/bin/kwbox" ] || : > "$root/usr/bin/kwbox"
-            mount --bind /usr/bin/kwbox "$root/usr/bin/kwbox"
-          fi
-        `, "sh", image, path]);
-        if (result.exitCode !== 0) throw new Error(result.stderr.trim() || `Could not prepare ${build} (exit ${result.exitCode})`);
-        return `${path}/root`;
+
+        // Prepare-time `.simg` archive path (when containerSourcePolicy === "auto"):
+        // SquashFS mounts outside `$state` at `/run/archives/<build>`; any prepare error
+        // cleanly unmounts and falls back once to signed CVMFS.
+        if (this.containerSourcePolicy === "auto") {
+          const mounted = await this.archives.mount(build);
+          if (mounted) {
+            try {
+              await this.prepareOverlay(build, mounted.lowerdir, statePath, hostGzip);
+              this.sources.set(build, mounted.source);
+              return `${statePath}/root`;
+            } catch {
+              await this.archives.release(build).catch(() => {});
+            }
+          }
+        }
+
+        await this.prepareOverlay(build, cvmfsImage, statePath, hostGzip);
+        this.sources.set(build, "cvmfs");
+        return `${statePath}/root`;
       })();
       root.catch(() => this.prepared.delete(build));
       this.prepared.set(build, root);
@@ -227,6 +318,113 @@ export class ContainerRuntime {
       milliseconds: performance.now() - started };
   }
 
+  /**
+   * Runs one command in /data with incremental stdout/stderr streaming and AbortSignal
+   * cancellation (used by JupyterLite Tool Forms and the Pipeline Builder).
+   */
+  async runStreaming(build: string, argv: string[], options: StreamRunOptions = {}): Promise<StreamRunResult> {
+    const started = performance.now();
+    const signal = options.signal;
+    const raceAbort = <T>(promise: Promise<T>): Promise<T> => {
+      if (!signal) return promise;
+      if (signal.aborted) return Promise.reject(new DOMException("Aborted", "AbortError"));
+      return new Promise<T>((resolve, reject) => {
+        const onAbort = () => reject(new DOMException("Aborted", "AbortError"));
+        signal.addEventListener("abort", onAbort, { once: true });
+        promise.then(
+          (val) => { signal.removeEventListener("abort", onAbort); resolve(val); },
+          (err) => { signal.removeEventListener("abort", onAbort); reject(err); },
+        );
+      });
+    };
+
+    if (signal?.aborted) {
+      return { exitCode: 130, milliseconds: 0, aborted: true };
+    }
+
+    let root: string;
+    try {
+      root = await raceAbort(this.root(build));
+    } catch (err) {
+      if (signal?.aborted || (err instanceof DOMException && err.name === "AbortError")) {
+        return { exitCode: 130, milliseconds: performance.now() - started, aborted: true };
+      }
+      throw err;
+    }
+
+    if (signal?.aborted) {
+      return { exitCode: 130, milliseconds: performance.now() - started, aborted: true };
+    }
+
+    const spawnPromise = this.vm.spawn(
+      "chroot",
+      [root, "/.singularity.d/actions/exec", "/bin/sh", "-c", 'cd /data && exec "$@"', "sh", ...argv],
+      { pty: false, env: { HOME: "/data" } },
+    );
+    let proc: Awaited<typeof spawnPromise>;
+    try {
+      proc = await raceAbort(spawnPromise);
+    } catch (err) {
+      // If spawn resolves after cancellation, immediately terminate the guest process.
+      void spawnPromise.then((lateProc) => {
+        try { lateProc.kill("KILL"); } catch {}
+      }, () => {});
+      if (signal?.aborted || (err instanceof DOMException && err.name === "AbortError")) {
+        return { exitCode: 130, milliseconds: performance.now() - started, aborted: true };
+      }
+      throw err;
+    }
+
+    let aborted = false;
+    let killEscalation: ReturnType<typeof setTimeout> | undefined;
+    const onAbort = () => {
+      aborted = true;
+      try { proc.kill("TERM"); } catch {}
+      killEscalation = setTimeout(() => {
+        try { proc.kill("KILL"); } catch {}
+      }, 2000);
+    };
+    if (signal) {
+      if (signal.aborted) {
+        onAbort();
+      } else {
+        signal.addEventListener("abort", onAbort, { once: true });
+      }
+    }
+
+    const drainStream = async (
+      stream: ReadableStream<Uint8Array>,
+      cb?: (chunk: string) => void,
+    ) => {
+      const dec = new TextDecoder("utf-8");
+      const reader = stream.getReader();
+      try {
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          const text = dec.decode(value, { stream: true });
+          if (text) cb?.(text);
+        }
+        const tail = dec.decode();
+        if (tail) cb?.(tail);
+      } catch {} finally {
+        reader.releaseLock();
+      }
+    };
+
+    try {
+      const [exitCode] = await Promise.all([
+        proc.ended.then(() => proc.exitCode, () => proc.exitCode ?? 1),
+        drainStream(proc.stdout, options.onStdout),
+        drainStream(proc.stderr, options.onStderr),
+      ]);
+      return { exitCode, milliseconds: performance.now() - started, aborted };
+    } finally {
+      if (killEscalation) clearTimeout(killEscalation);
+      signal?.removeEventListener("abort", onAbort);
+    }
+  }
+
   /** Sends an HTTP request to a server listening on the guest's `port`. */
   fetchGuest(port: number, path: string, init?: RequestInit): Promise<Response> {
     return this.vm.fetch(`http://localhost:${port}${path}`, init);
@@ -264,6 +462,8 @@ export class ContainerRuntime {
   }
 
   async stop(): Promise<void> {
+    this.stopped = true;
+    this.archives.close();
     this.cvmfs.close();
     await this.vm.stop();
   }

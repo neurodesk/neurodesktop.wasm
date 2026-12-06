@@ -75,26 +75,63 @@ export class RemoteArchive implements Archive {
   readonly source: ArchiveSource;
   readonly ranges: ArchiveRanges;
   private readonly windowSize: number;
+  private readonly lifetimeSignal?: AbortSignal;
 
-  private constructor(source: ArchiveSource, first: Awaited<ReturnType<typeof windowFrom>>, windowSize: number) {
+  private constructor(
+    source: ArchiveSource,
+    first: Awaited<ReturnType<typeof windowFrom>>,
+    windowSize: number,
+    lifetimeSignal?: AbortSignal,
+  ) {
     this.source = source;
     this.size = first.size;
     this.etag = first.etag;
     this.windowSize = windowSize;
+    this.lifetimeSignal = lifetimeSignal;
     // Different window sizes must not overwrite each other's saved ranges.
     const layout = windowSize === WINDOW ? "" : "/" + windowSize;
     this.ranges = new ArchiveRanges(source.key, this.etag + "/" + this.size + layout);
     this.windows.set(0, first.bytes);
   }
 
-  static async open(source: ArchiveSource, signal: AbortSignal) {
+  static async open(source: ArchiveSource, signal: AbortSignal, lifetimeSignal?: AbortSignal) {
     // Indexed archives are verified against their published 4 MiB hashes.
     // Smaller windows cut overfetch for sparse reads from a direct mirror.
     const windowSize = source.manifest ? WINDOW : MIRROR_WINDOW;
-    const first = await windowFrom(source, 0, windowSize, signal);
-    const archive = new RemoteArchive(source, first, windowSize);
+    const combined = lifetimeSignal ? AbortSignal.any([signal, lifetimeSignal]) : signal;
+    const first = await windowFrom(source, 0, windowSize, combined);
+    const archive = new RemoteArchive(source, first, windowSize, lifetimeSignal);
     await archive.ranges.write(0, first.bytes);
     return archive;
+  }
+
+  private async fetchWindowWithRetry(start: number): Promise<Uint8Array<ArrayBuffer>> {
+    const delays = [250, 750];
+    let lastError: unknown;
+    for (let attempt = 0; attempt <= delays.length; attempt++) {
+      this.lifetimeSignal?.throwIfAborted();
+      try {
+        const result = await windowFrom(this.source, start, this.windowSize, this.lifetimeSignal);
+        if (result.size !== this.size || result.etag !== this.etag) {
+          throw new Error("Archive changed on the mirror. Reopen the image.");
+        }
+        return result.bytes;
+      } catch (err) {
+        lastError = err;
+        if (this.lifetimeSignal?.aborted) throw err;
+        const msg = err instanceof Error ? err.message : String(err);
+        // Never retry deterministic integrity/version mismatches.
+        if (msg.includes("Archive changed") || msg.includes("SHA-256 check")) throw err;
+        if (attempt < delays.length) {
+          await new Promise<void>((resolve, reject) => {
+            const onAbort = () => { clearTimeout(t); reject(this.lifetimeSignal?.reason ?? new DOMException("Aborted", "AbortError")); };
+            const t = setTimeout(() => { this.lifetimeSignal?.removeEventListener("abort", onAbort); resolve(); }, delays[attempt]);
+            this.lifetimeSignal?.addEventListener("abort", onAbort, { once: true });
+          });
+        }
+      }
+    }
+    throw lastError;
   }
 
   private async window(start: number) {
@@ -110,9 +147,7 @@ export class RemoteArchive implements Archive {
         const length = Math.min(this.windowSize, this.size - start);
         let bytes = await this.ranges.read(start, length);
         if (!bytes) {
-          const result = await windowFrom(this.source, start, this.windowSize);
-          if (result.size !== this.size || result.etag !== this.etag) throw new Error("Archive changed on the mirror. Reopen the image.");
-          bytes = result.bytes;
+          bytes = await this.fetchWindowWithRetry(start);
           await this.ranges.write(start, bytes);
         }
         this.windows.set(start, bytes);

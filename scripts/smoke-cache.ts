@@ -267,4 +267,34 @@ assert.equal(peak, PARALLEL_READS);
 assert.equal(started, peak);
 assert.equal(active, 0);
 
-console.log("Verified v2->v3 upgrade, LRU eviction, touch batching, quota recovery, durable reads, and bounded cancellation.");
+// 10. clear() serializes with concurrent pruneTo() so meta.stats cannot be clobbered
+{
+  const repo = "clear-vs-prune";
+  const cache = await DiskCache.open(repo, { maxBytes: 0 });
+  await cache.write("k1", "/1", new Uint8Array(100));
+  await cache.write("k2", "/2", new Uint8Array(100));
+  let enteredPrune!: () => void;
+  const pruneEntered = new Promise<void>((r) => { enteredPrune = r; });
+  let releasePrune!: () => void;
+  const pruneHold = new Promise<void>((r) => { releasePrune = r; });
+  const origFlush = cache.flushTouches.bind(cache);
+  let holdOnce = true;
+  cache.flushTouches = async () => {
+    if (holdOnce) {
+      holdOnce = false;
+      enteredPrune();
+      await pruneHold;
+    }
+    return origFlush();
+  };
+
+  const prunePromise = cache.pruneTo(100, { protectWindowMs: 0 });
+  await pruneEntered;
+  const clearPromise = cache.clear();
+  releasePrune();
+  await Promise.all([prunePromise, clearPromise]);
+  assert.deepEqual(await cache.stats(), { count: 0, bytes: 0 }, "clear() must finish after prune and keep stats zeroed");
+  cache.close();
+}
+
+console.log("Verified v2->v3 upgrade, LRU eviction, touch batching, quota recovery, clear/prune serialization, durable reads, and bounded cancellation.");

@@ -9,6 +9,7 @@ import {
   type BridgeOpenNeuroDataset,
   type BridgeOpenNeuroListing,
 } from "./bridge";
+import { CMD_OPEN_QC_GALLERY } from "./qc-gallery";
 
 const BIDS_ICON = new LabIcon({
   name: "neurodesk:bids-icon",
@@ -273,7 +274,19 @@ class NeurodeskBidsPanel extends Widget {
     const counts = document.createElement("div");
     counts.style.cssText = "font-size:11px;color:var(--jp-ui-font-color2);";
     counts.textContent = `${report.imagingCount} imaging file(s) · ${report.subjects.length} subject(s) · ${report.modalities.join(", ") || "no modality dirs"}`;
-    summary.append(heading, counts);
+
+    const actionRow = document.createElement("div");
+    actionRow.style.cssText = "display:flex;gap:6px;margin-top:4px;";
+    const qcBtn = document.createElement("button");
+    qcBtn.type = "button";
+    qcBtn.textContent = "Open in QC Gallery";
+    qcBtn.style.cssText = BTN_CSS;
+    qcBtn.addEventListener("click", () => {
+      void this._app.commands.execute(CMD_OPEN_QC_GALLERY, { root: report.root });
+    });
+    actionRow.append(qcBtn);
+
+    summary.append(heading, counts, actionRow);
 
     if (report.partialWorkspace && report.absentNotes.length > 0) {
       const noteBox = document.createElement("div");

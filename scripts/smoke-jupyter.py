@@ -167,6 +167,195 @@ def make_oblique_nifti() -> bytes:
     return bytes(header) + struct.pack(f"<{len(voxels)}f", *voxels)
 
 
+def make_synthetic_edf_plus() -> bytes:
+    """Valid 2-record EDF+ (1 EEG channel Fp1 @ 100 Hz + 1 EDF Annotations TAL channel, 1s/record)."""
+    def pad(s: str, n: int) -> bytes:
+        b = s.encode("ascii")[:n]
+        return b + b" " * (n - len(b))
+
+    n_rec = 2
+    rec_dur = 1.0
+    n_sig = 2
+    hdr_bytes = 256 + 256 * n_sig
+    hdr = bytearray()
+    hdr += pad("0", 8)  # version
+    hdr += pad("X X X X", 80)  # patient
+    hdr += pad("Startdate 01-JAN-2026 X X X", 80)  # recording
+    hdr += pad("01.01.26", 8)  # startdate
+    hdr += pad("00.00.00", 8)  # starttime
+    hdr += pad(str(hdr_bytes), 8)  # header bytes
+    hdr += pad("EDF+C", 44)  # reserved
+    hdr += pad(str(n_rec), 8)  # num records
+    hdr += pad(str(rec_dur), 8)  # record duration
+    hdr += pad(str(n_sig), 4)  # num signals
+
+    labels = ["Fp1", "EDF Annotations"]
+    transducers = ["AgAgCl", ""]
+    phys_dims = ["uV", ""]
+    phys_mins = ["-100", "-1"]
+    phys_maxs = ["100", "1"]
+    dig_mins = ["-1000", "-32768"]
+    dig_maxs = ["1000", "32767"]
+    prefilts = ["", ""]
+    n_samps = [100, 32]  # 32 int16 = 64 bytes TAL per record
+    reserveds = ["", ""]
+
+    for arr, width in (
+        (labels, 16), (transducers, 80), (phys_dims, 8),
+        (phys_mins, 8), (phys_maxs, 8), (dig_mins, 8), (dig_maxs, 8),
+        (prefilts, 80), ([str(x) for x in n_samps], 8), (reserveds, 32),
+    ):
+        for v in arr:
+            hdr += pad(v, width)
+    assert len(hdr) == hdr_bytes
+
+    data = bytearray()
+    for r in range(n_rec):
+        # Digital scale: 1000 -> +100 uV, -1000 -> -100 uV (0.1 uV/LSB)
+        # Put a sharp +80 uV spike at sample 25 of record 0, baseline 0 otherwise
+        for i in range(100):
+            val = 800 if (r == 0 and i == 25) else (-400 if (r == 0 and i == 50) else 0)
+            data += struct.pack("<h", val)
+        if r == 0:
+            tal = b"+0.0\x14\x14\x00+0.500\x14StimA\x14\x00"
+        else:
+            tal = b"+1.0\x14\x14\x00"
+        data += tal.ljust(64, b"\x00")
+    return bytes(hdr) + bytes(data)
+
+
+def make_synthetic_bdf_24bit() -> bytes:
+    """Valid 2-record BDF (2 EEG channels C3/C4 @ 64 Hz with 24-bit signed extrema + Status channel)."""
+    def pad(s: str, n: int) -> bytes:
+        b = s.encode("ascii")[:n]
+        return b + b" " * (n - len(b))
+
+    n_rec = 2
+    rec_dur = 1.0
+    n_sig = 3
+    hdr_bytes = 256 + 256 * n_sig
+    hdr = bytearray()
+    hdr += b"\xffBIOSEMI"  # 8 bytes BDF magic
+    hdr += pad("X X X X", 80)
+    hdr += pad("Startdate 01-JAN-2026 X X X", 80)
+    hdr += pad("01.01.26", 8)
+    hdr += pad("00.00.00", 8)
+    hdr += pad(str(hdr_bytes), 8)
+    hdr += pad("24BIT", 44)
+    hdr += pad(str(n_rec), 8)
+    hdr += pad(str(rec_dur), 8)
+    hdr += pad(str(n_sig), 4)
+
+    labels = ["C3", "C4", "Status"]
+    transducers = ["Active", "Active", ""]
+    phys_dims = ["uV", "uV", ""]
+    phys_mins = ["-100", "-100", "-8388608"]
+    phys_maxs = ["100", "100", "8388607"]
+    dig_mins = ["-8388608", "-8388608", "-8388608"]
+    dig_maxs = ["8388607", "8388607", "8388607"]
+    prefilts = ["", "", ""]
+    n_samps = [64, 64, 64]
+    reserveds = ["", "", ""]
+
+    for arr, width in (
+        (labels, 16), (transducers, 80), (phys_dims, 8),
+        (phys_mins, 8), (phys_maxs, 8), (dig_mins, 8), (dig_maxs, 8),
+        (prefilts, 80), ([str(x) for x in n_samps], 8), (reserveds, 32),
+    ):
+        for v in arr:
+            hdr += pad(v, width)
+    assert len(hdr) == hdr_bytes
+
+    def pack_i24(v: int) -> bytes:
+        u = v & 0xFFFFFF
+        return bytes((u & 0xFF, (u >> 8) & 0xFF, (u >> 16) & 0xFF))
+
+    data = bytearray()
+    for r in range(n_rec):
+        # C3: hits exact 24-bit signed extrema (-8388608 -> -100 uV, +8388607 -> +100 uV)
+        for i in range(64):
+            if r == 0 and i == 4:
+                data += pack_i24(-8388608)
+            elif r == 0 and i == 8:
+                data += pack_i24(8388607)
+            else:
+                data += pack_i24(0)
+        # C4: constant 0
+        for _ in range(64):
+            data += pack_i24(0)
+        # Status: trigger code 5 rising at sample 16 of record 0 (t = 0.25s), plus code 7 held
+        # across the record 0 -> record 1 boundary (must emit ONE S7 marker, not two!).
+        for i in range(64):
+            if r == 0 and 16 <= i < 20:
+                code = 5
+            elif (r == 0 and i >= 60) or (r == 1 and i < 4):
+                code = 7
+            else:
+                code = 0
+            data += pack_i24(code)
+    return bytes(hdr) + bytes(data)
+
+
+def make_synthetic_bv_mux() -> tuple[str, bytes, str]:
+    """BrainVision MULTIPLEXED INT_16 (3 channels Fz [uV], Cz [mV], Pz [µV] @ 100 Hz, 1s) + marker at sample 1 (t=0.0s)."""
+    vhdr = (
+        "Brain Vision Data Exchange Header File Version 1.0\r\n"
+        "[Common Infos]\r\n"
+        "Codepage=UTF-8\r\n"
+        "DataFile=smoke_bv_mux.eeg\r\n"
+        "MarkerFile=smoke_bv_mux.vmrk\r\n"
+        "DataFormat=BINARY\r\n"
+        "DataOrientation=MULTIPLEXED\r\n"
+        "NumberOfChannels=3\r\n"
+        "SamplingInterval=10000\r\n"
+        "[Binary Infos]\r\n"
+        "BinaryFormat=INT_16\r\n"
+        "[Channel Infos]\r\n"
+        "Ch1=Fz,,0.5,uV\r\n"
+        "Ch2=Cz,,0.0005,mV\r\n"
+        "Ch3=Pz,,0.5,µV\r\n"
+    )
+    vmrk = (
+        "Brain Vision Data Exchange Marker File, Version 1.0\r\n"
+        "[Common Infos]\r\n"
+        "DataFile=smoke_bv_mux.eeg\r\n"
+        "[Marker Infos]\r\n"
+        "Mk1=Stimulus,S  1,1,1,0\r\n"
+        "Mk2=Stimulus,S  2,51,1,0\r\n"
+    )
+    # 100 samples x 3 channels: common-mode +100 uV (raw +200), plus Fz:+20, Cz:0, Pz:-20 uV
+    # Raw uV: Fz=120, Cz=100, Pz=80. Under CAR (without demean): Fz=+20, Cz=0, Pz=-20!
+    samples: list[int] = []
+    for i in range(100):
+        cm = 200 if (i % 2 == 0) else -200  # alternating ±100 uV common-mode
+        samples.extend([cm + 40, cm, cm - 40])  # ×0.5 uV -> cm±20 uV
+    eeg = struct.pack(f"<{len(samples)}h", *samples)
+    return vhdr, eeg, vmrk
+
+
+def make_synthetic_bv_vec() -> tuple[str, bytes]:
+    """BrainVision VECTORIZED IEEE_FLOAT_32 (2 channels O1, O2 @ 50 Hz, 1s)."""
+    vhdr = (
+        "Brain Vision Data Exchange Header File Version 1.0\n"
+        "[Common Infos]\n"
+        "DataFile=smoke_bv_vec.eeg\n"
+        "DataFormat=BINARY\n"
+        "DataOrientation=VECTORIZED\n"
+        "NumberOfChannels=2\n"
+        "SamplingInterval=20000\n"
+        "[Binary Infos]\n"
+        "BinaryFormat=IEEE_FLOAT_32\n"
+        "[Channel Infos]\n"
+        "Ch1=O1,,1,uV\n"
+        "Ch2=O2,,1,uV\n"
+    )
+    # VECTORIZED: all 50 samples of Ch1, then all 50 samples of Ch2
+    ch1 = [float(i) for i in range(50)]  # 0..49 uV
+    ch2 = [float(-2 * i) for i in range(50)]  # 0..-98 uV
+    eeg = struct.pack("<100f", *(ch1 + ch2))
+    return vhdr, eeg
+
+
 class QuietStaticHandler(http.server.SimpleHTTPRequestHandler):
     extensions_map = {
         **http.server.SimpleHTTPRequestHandler.extensions_map,
@@ -525,11 +714,12 @@ def test_local_bids_inspector(page: Page, lab: Frame) -> None:
 
 
 def test_boutiques_descriptors(page: Page) -> None:
-    print("[3/6] Testing expanded Boutiques tool descriptors (FLIRT, FAST, BET, niimath, dcm2niix)…")
+    print("[3/7] Testing expanded Boutiques tool descriptors (9 tools, resolveToolOutputs, hardened validation)…")
     result = page.evaluate(
         """() => {
           const descs = window.__neurodesk.toolDescriptors();
           const names = descs.map(d => d.name);
+          const ids = descs.map(d => d.id);
           const flirtArgv = window.__neurodesk.buildToolArgv('fsl flirt', {
             input: 't1.nii.gz',
             reference: 'mni.nii.gz',
@@ -546,20 +736,76 @@ def test_boutiques_descriptors(page: Page) -> None:
             classes: 3,
             bias_corrected: true,
           });
-          let rejectedTraversal = false;
-          try {
-            window.__neurodesk.buildToolArgv('fsl flirt', {
-              input: '../escape.nii.gz',
-              reference: 'mni.nii.gz',
-              output: 'reg.nii.gz',
-            });
-          } catch {
-            rejectedTraversal = true;
-          }
-          return { names, flirtArgv, fastArgv, rejectedTraversal };
+          const fslstatsArgv = window.__neurodesk.buildToolArgv('fsl-fslstats', {
+            input: 'brain.nii.gz',
+            min_max: true,
+            mean: true,
+            std: true,
+            volume: true,
+          });
+          const n4Argv = window.__neurodesk.buildToolArgv('ants-n4', {
+            input: 't1.nii.gz',
+            output: 't1_n4.nii.gz',
+            shrink: 4,
+          });
+          const synArgv = window.__neurodesk.buildToolArgv('ants-syn', {
+            fixed: 'ref.nii.gz',
+            moving: 'mov.nii.gz',
+            out_prefix: 'syn_',
+            transform: 'r',
+            threads: 2,
+          });
+          const aladinArgv = window.__neurodesk.buildToolArgv('niftyreg-aladin', {
+            reference: 'ref.nii.gz',
+            floating: 'flo.nii.gz',
+            output: 'res.nii.gz',
+            affine: 'aff.txt',
+            rigid_only: true,
+          });
+          const fastOutputs = window.__neurodesk.resolveToolOutputs('fsl-fast', {
+            input: 'brain.nii.gz',
+            out_prefix: 'seg_out',
+            bias_corrected: true,
+          });
+          const aladinOutputs = window.__neurodesk.resolveToolOutputs('niftyreg-aladin', {
+            reference: 'ref.nii.gz',
+            floating: 'flo.nii.gz',
+            output: 'res.nii.gz',
+            affine: 'aff.txt',
+          });
+          const rejects = (fn) => { try { fn(); return false; } catch { return true; } };
+          const rejectedTraversal = rejects(() => window.__neurodesk.buildToolArgv('fsl flirt', {
+            input: '../escape.nii.gz', reference: 'mni.nii.gz', output: 'reg.nii.gz',
+          }));
+          const rejectedNaN = rejects(() => window.__neurodesk.buildToolArgv('fsl-bet', {
+            input: 't1.nii.gz', output: 'b.nii.gz', fraction: Number.NaN,
+          }));
+          const rejectedChoice = rejects(() => window.__neurodesk.buildToolArgv('fsl-flirt', {
+            input: 't1.nii.gz', reference: 'mni.nii.gz', output: 'reg.nii.gz', cost: 'bogus_cost',
+          }));
+          const rejectedLeadingDash = rejects(() => window.__neurodesk.buildToolArgv('fsl-fast', {
+            input: 'brain.nii.gz', out_prefix: '-evil',
+          }));
+          const rejectedBrackets = rejects(() => window.__neurodesk.buildToolArgv('ants-n4', {
+            input: 't1.nii.gz', output: '[corr.nii.gz,bias.nii.gz]',
+          }));
+          const n4NoShrinkArgv = window.__neurodesk.buildToolArgv('ants-n4', {
+            input: 't1.nii.gz', output: 't1_n4.nii.gz', shrink: undefined,
+          });
+          const allowedNiimathOps = window.__neurodesk.buildToolArgv('niimath', {
+            input: 't1.nii.gz', operations: '-s 2 -thr 10', output: 'out.nii.gz',
+          });
+          return {
+            names, ids, flirtArgv, fastArgv, fslstatsArgv, n4Argv, n4NoShrinkArgv, synArgv, aladinArgv,
+            fastOutputs, aladinOutputs,
+            rejectedTraversal, rejectedNaN, rejectedChoice, rejectedLeadingDash, rejectedBrackets, allowedNiimathOps,
+          };
         }"""
     )
-    for expected in ("niimath", "fsl bet", "fsl flirt", "fsl fast", "dcm2niix"):
+    for expected in (
+        "niimath", "fsl bet", "fsl flirt", "fsl fast", "fsl fslstats",
+        "ants N4BiasFieldCorrection", "ants SyNQuick", "niftyreg reg_aladin", "dcm2niix",
+    ):
         assert expected in result["names"], f"Missing descriptor {expected}: {result['names']}"
     assert result["flirtArgv"] == [
         "flirt", "-in", "t1.nii.gz", "-ref", "mni.nii.gz", "-out", "reg.nii.gz",
@@ -568,8 +814,38 @@ def test_boutiques_descriptors(page: Page) -> None:
     assert result["fastArgv"] == [
         "fast", "-t", "1", "-n", "3", "-B", "-o", "seg_out", "brain.nii.gz",
     ], f"Unexpected fast argv: {result['fastArgv']}"
+    assert result["fslstatsArgv"] == [
+        "fslstats", "brain.nii.gz", "-R", "-M", "-S", "-V",
+    ], f"Unexpected fslstats argv: {result['fslstatsArgv']}"
+    assert result["n4Argv"] == [
+        "N4BiasFieldCorrection", "-d", "3", "-i", "t1.nii.gz", "-s", "4", "-o", "t1_n4.nii.gz",
+    ], f"Unexpected N4 argv: {result['n4Argv']}"
+    assert result["synArgv"] == [
+        "antsRegistrationSyNQuick.sh", "-d", "3", "-f", "ref.nii.gz", "-m", "mov.nii.gz", "-o", "syn_", "-t", "r", "-n", "2",
+    ], f"Unexpected SyNQuick argv: {result['synArgv']}"
+    assert result["aladinArgv"] == [
+        "reg_aladin", "-ref", "ref.nii.gz", "-flo", "flo.nii.gz", "-res", "res.nii.gz", "-aff", "aff.txt", "-rigOnly",
+    ], f"Unexpected reg_aladin argv: {result['aladinArgv']}"
+    fast_paths = {o["id"]: o["path"] for o in result["fastOutputs"]}
+    assert fast_paths.get("seg") == "seg_out_seg.nii.gz" and fast_paths.get("restore") == "seg_out_restore.nii.gz", (
+        f"Unexpected fast outputs: {result['fastOutputs']}"
+    )
+    aladin_paths = {o["id"]: o["path"] for o in result["aladinOutputs"]}
+    assert aladin_paths.get("resampled") == "res.nii.gz" and aladin_paths.get("affine") == "aff.txt", (
+        f"Unexpected aladin outputs: {result['aladinOutputs']}"
+    )
     assert result["rejectedTraversal"] is True, "Expected path traversal to be rejected"
-    print("  ✓ Boutiques descriptors (including FSL FLIRT & FAST) passed")
+    assert result["rejectedNaN"] is True, "Expected NaN numeric input to be rejected"
+    assert result["rejectedChoice"] is True, "Expected invalid value-choices option to be rejected"
+    assert result["rejectedLeadingDash"] is True, "Expected leading '-' flag injection to be rejected"
+    assert result["rejectedBrackets"] is True, "Expected ANTs [corr,bias] bracket output syntax to be rejected"
+    assert result["n4NoShrinkArgv"] == [
+        "N4BiasFieldCorrection", "-d", "3", "-i", "t1.nii.gz", "-o", "t1_n4.nii.gz",
+    ], f"Optional N4 shrink omitted must not leave dangling -s: {result['n4NoShrinkArgv']}"
+    assert result["allowedNiimathOps"] == ["niimath", "t1.nii.gz", "-s", "2", "-thr", "10", "out.nii.gz"], (
+        f"niimath operations parsing broken: {result['allowedNiimathOps']}"
+    )
+    print("  ✓ All 9 Boutiques descriptors, resolveToolOutputs, and hardened argv validation passed")
 
 
 def test_pinning_and_container_stdin(page: Page, lab: Frame, skip_vm: bool) -> None:
@@ -824,6 +1100,21 @@ def test_opfs_and_cvmfs_budget(
         f"Expected prune confirmation in storage panel: {panel_txt!r}"
     )
 
+    # 1b. Container source policy toggle (`cvmfs` <-> `auto`) & Clear Archive Ranges
+    source_select = storage_details.locator("#nd-container-source")
+    source_select.wait_for(state="visible", timeout=10000)
+    assert source_select.input_value() == "cvmfs", f"Expected default container source 'cvmfs', got {source_select.input_value()!r}"
+    source_select.select_option("auto")
+    page.wait_for_timeout(200)
+    st_auto = page.evaluate("() => window.__neurodesk.storageInfo()")
+    assert st_auto["containerSource"] == "auto", f"Expected containerSource='auto', got {st_auto}"
+    source_select.select_option("cvmfs")
+    page.wait_for_timeout(200)
+    st_cvmfs = page.evaluate("() => window.__neurodesk.storageInfo()")
+    assert st_cvmfs["containerSource"] == "cvmfs", f"Expected containerSource='cvmfs', got {st_cvmfs}"
+    storage_details.locator("button:has-text('Clear Archive Ranges')").click()
+    page.wait_for_timeout(200)
+
     # 2. OPFS reload persistence (including user file literally named `.neurodesk-symlinks.json`)
     write_workspace_text(page, "opfs_roundtrip/note.txt", "hello-from-jupyter")
     write_workspace_text(page, ".neurodesk-symlinks.json", "user-owned-manifest")
@@ -838,6 +1129,39 @@ def test_opfs_and_cvmfs_budget(
         "Read-only lock banner must NOT be visible in writer mode"
     )
     write_workspace_text(page, "opfs_roundtrip/after_enable.txt", "incremental-write")
+    # Wave A.5: plain deletion must stay incremental (must NOT flip active.txt to another slot),
+    # while rapid rm + recreate inside the debounce window must NOT resurrect orphaned files!
+    write_workspace_text(page, "plain_delete_me.txt", "temp-to-remove")
+    page.evaluate("() => window.__neurodesk.flushPersistData()")
+    ptr_before_rm = page.evaluate(
+        """async () => {
+          const root = await navigator.storage.getDirectory();
+          const c = await root.getDirectoryHandle('neurodesk-opfs');
+          return (await (await (await c.getFileHandle('active.txt')).getFile()).text()).trim();
+        }"""
+    )
+    page.evaluate("async () => { await window.__neurodesk.remove('plain_delete_me.txt'); await window.__neurodesk.flushPersistData(); }")
+    ptr_after_rm = page.evaluate(
+        """async () => {
+          const root = await navigator.storage.getDirectory();
+          const c = await root.getDirectoryHandle('neurodesk-opfs');
+          return (await (await (await c.getFileHandle('active.txt')).getFile()).text()).trim();
+        }"""
+    )
+    assert ptr_before_rm == ptr_after_rm, (
+        f"Plain OPFS remove() must stay incremental without flipping slot ({ptr_before_rm!r} -> {ptr_after_rm!r})"
+    )
+
+    write_workspace_text(page, "orphan_dir/stale_a.txt", "should-be-deleted-a")
+    write_workspace_text(page, "orphan_dir/stale_b.txt", "should-be-deleted-b")
+    page.evaluate("() => window.__neurodesk.flushPersistData()")
+    page.evaluate(
+        """async () => {
+          await window.__neurodesk.remove('orphan_dir');
+          await window.__neurodesk.mkdir('orphan_dir');
+          await window.__neurodesk.write('orphan_dir/fresh_only.txt', new TextEncoder().encode('survived'));
+        }"""
+    )
     if not skip_vm:
         link_ok = page.evaluate(
             """async () => {
@@ -867,11 +1191,13 @@ def test_opfs_and_cvmfs_budget(
           const note = dec.decode(await window.__neurodesk.read('opfs_roundtrip/note.txt'));
           const inc = dec.decode(await window.__neurodesk.read('opfs_roundtrip/after_enable.txt'));
           const userMeta = dec.decode(await window.__neurodesk.read('.neurodesk-symlinks.json'));
+          const freshOnly = dec.decode(await window.__neurodesk.read('orphan_dir/fresh_only.txt'));
+          const orphanEntries = (await window.__neurodesk.list('orphan_dir')).map(e => e.name);
           let linkStat = null;
           if (checkLink) {
             linkStat = await window.__neurodesk.stat('opfs_roundtrip/link_to_note.txt');
           }
-          return { info, note, inc, userMeta, linkStat };
+          return { info, note, inc, userMeta, freshOnly, orphanEntries, linkStat };
         }""",
         not skip_vm,
     )
@@ -879,6 +1205,10 @@ def test_opfs_and_cvmfs_budget(
     assert reloaded["note"] == "hello-from-jupyter", f"Reload lost note.txt: {reloaded}"
     assert reloaded["inc"] == "incremental-write", f"Reload lost incremental file: {reloaded}"
     assert reloaded["userMeta"] == "user-owned-manifest", f"v2 OPFS collided with user .neurodesk-symlinks.json: {reloaded}"
+    assert reloaded["freshOnly"] == "survived", f"Recreated file lost after rm+recreate: {reloaded}"
+    assert reloaded["orphanEntries"] == ["fresh_only.txt"], (
+        f"Rapid rm+recreate resurrected orphan OPFS files: {reloaded['orphanEntries']}"
+    )
     if not skip_vm:
         assert reloaded["linkStat"] and reloaded["linkStat"].get("symlink") is True, (
             f"Reload lost symlink in OPFS v2 meta.json: {reloaded['linkStat']}"
@@ -1026,6 +1356,17 @@ def test_opfs_and_cvmfs_budget(
     assert containers_state["noteHidden"] is True, f"Expected Containers to acquire writer lock (no readonly note): {containers_state}"
     assert containers_state["hasTab2File"] is False, f"Read-only Tab 2 leaked a file into OPFS: {containers_state}"
 
+    # Wave A.5: verify Containers header Storage popover renders stats, budget, source, and Prune action!
+    page.locator("#storage-menu summary").click()
+    page.locator("#storage-summary:has-text('CVMFS')").wait_for(state="visible", timeout=15000)
+    c_storage_txt = page.locator("#storage-summary").inner_text()
+    assert "OPFS" in c_storage_txt and "CVMFS" in c_storage_txt, f"Unexpected Containers storage stats: {c_storage_txt!r}"
+    assert page.locator("#cvmfs-budget").is_visible(), "Expected #cvmfs-budget in Containers Storage popover"
+    assert page.locator("#container-source").is_visible(), "Expected #container-source in Containers Storage popover"
+    page.locator("#storage-prune").click()
+    page.wait_for_timeout(300)
+    page.locator("#storage-menu summary").click()
+
     # Switch back to JupyterLite via Containers' View Switcher
     page.locator("details.view-switcher summary").click()
     page.locator("details.view-switcher .view-links a:has-text('JupyterLite')").click()
@@ -1119,6 +1460,249 @@ def test_opfs_and_cvmfs_budget(
     print("  ✓ CVMFS cache budget UI, OPFS reload/v1-migration/corrupt-pointer/stale-rev/two-tab-lock/cross-view handoff passed")
 
 
+def test_pipeline_qc_and_eeg(page: Page, lab: Frame, skip_vm: bool) -> None:
+    print("[7/7] Testing Visual Pipeline Builder, QC Slice Mosaic Gallery, and Native Browser EEG Viewer…")
+
+    # 1. Visual Pipeline Builder: preview, pinned .ipynb export, and execution
+    if not lab.locator(".nd-tools-panel").first.is_visible():
+        lab.locator("[title='Neurodesk Tools & Modules']").first.click()
+    lab.locator(".nd-tools-panel button:has-text('Pipeline Builder')").click()
+    pipe = lab.locator(".nd-pipeline-builder").first
+    pipe.wait_for(state="visible", timeout=15000)
+
+    # Refresh /data so synth_4d.nii is in the file selector, then select synth_4d.nii for Step 1 input
+    pipe.locator("button:has-text('Refresh /data')").click()
+    page.wait_for_timeout(400)
+    step1_input_select = pipe.locator("select").nth(2)  # template, addTool, step1.input
+    step1_input_select.select_option("synth_4d.nii")
+    page.wait_for_timeout(200)
+
+    preview_txt = pipe.locator("pre").first.inner_text()
+    assert "niimath synth_4d.nii -s 2 pipe_smooth.nii.gz" in preview_txt, f"Unexpected pipeline preview: {preview_txt!r}"
+    assert "fslstats pipe_smooth.nii.gz -R -M -S -V" in preview_txt, f"Unexpected step 2 pipeline preview: {preview_txt!r}"
+
+    # Export pinned .ipynb and verify nbformat 4.5, cell IDs, os.chdir('/data'), and metadata.neurodesk_pipeline
+    pipe.locator("button:has-text('Export Pinned .ipynb')").click()
+    page.wait_for_timeout(800)
+    exported_nb = page.evaluate(
+        """async () => {
+          const bytes = await window.__neurodesk.read('neurodesk_pipeline.ipynb');
+          return JSON.parse(new TextDecoder().decode(bytes));
+        }"""
+    )
+    assert exported_nb["nbformat"] == 4 and exported_nb["nbformat_minor"] == 5, (
+        f"Expected nbformat 4.5 in exported pipeline notebook: {exported_nb.get('nbformat')}.{exported_nb.get('nbformat_minor')}"
+    )
+    assert all(isinstance(c.get("id"), str) and len(c["id"]) > 0 for c in exported_nb["cells"]), (
+        "Every cell in exported pipeline notebook must have a non-empty id"
+    )
+    joined_src = "\n".join("".join(c.get("source", [])) for c in exported_nb["cells"])
+    assert "os.chdir('/data')" in joined_src, f"Exported notebook missing os.chdir('/data'): {joined_src!r}"
+    assert "neurodesk" in exported_nb["metadata"] and "neurodesk_pipeline" in exported_nb["metadata"], (
+        f"Exported notebook missing metadata.neurodesk / neurodesk_pipeline: {exported_nb['metadata']}"
+    )
+    assert len(exported_nb["metadata"]["neurodesk_pipeline"]["steps"]) == 2, (
+        f"Expected 2 steps in neurodesk_pipeline metadata: {exported_nb['metadata']['neurodesk_pipeline']}"
+    )
+
+    # Bring Pipeline Builder tab back to front (export opened the .ipynb tab) and run!
+    lab.locator(".lm-TabBar-tab:has-text('Pipeline Builder')").first.click()
+    pipe.wait_for(state="visible", timeout=10000)
+    if skip_vm:
+        # Remove step 2 (fslstats) when --skip-vm is set so Step 1 (niimath WASM) still executes end-to-end!
+        pipe.locator("button:has-text('Remove')").nth(1).click()
+        page.wait_for_timeout(150)
+    pipe.locator("button:has-text('Run Pipeline')").click()
+    # Pipeline opens the final NIfTI output in NiiVue automatically on success, covering the tab;
+    # poll until the pipeline log reports completion (either 'Pipeline finished' or all steps done).
+    expected_steps = 1 if skip_vm else 2
+    deadline = time.monotonic() + 180.0
+    while time.monotonic() < deadline:
+        log_txt = pipe.locator("pre").nth(1).text_content() or ""
+        if f"Step {expected_steps} completed" in log_txt:
+            break
+        if "Pipeline error:" in log_txt or "failed (" in log_txt or "missing expected output" in log_txt:
+            raise AssertionError(f"Pipeline execution failed: {log_txt!r}")
+        page.wait_for_timeout(250)
+    else:
+        raise TimeoutError(f"Timed out waiting for Pipeline Builder step {expected_steps}: {pipe.locator('pre').nth(1).text_content()!r}")
+    pipe_out_stat = page.evaluate("() => window.__neurodesk.stat('pipe_smooth.nii.gz')")
+    assert pipe_out_stat["size"] > 0, f"Expected non-empty pipe_smooth.nii.gz from pipeline run: {pipe_out_stat}"
+    print("  ✓ Visual Pipeline Builder (template, preview, pinned .ipynb export, and live run) passed")
+
+    # 2. QC Slice Mosaic Gallery: orthogonal thumbnails, unsupported >256KiB .nii.gz error (no hang!),
+    #    TSV rating roundtrip + escaping, same-size content stale detection
+    # Write a >256 KiB compressed INT64 NIfTI-1 (datatype=1024) that previously deadlocked DecompressionStream!
+    bad_hdr = bytearray(352)
+    struct.pack_into("<i", bad_hdr, 0, 348)
+    struct.pack_into("<8h", bad_hdr, 40, 3, 4, 4, 4, 1, 1, 1, 1)
+    struct.pack_into("<h", bad_hdr, 70, 1024)  # INT64 (unsupported in QC thumbnailer)
+    struct.pack_into("<h", bad_hdr, 72, 64)
+    struct.pack_into("<f", bad_hdr, 108, 352.0)
+    bad_hdr[344:348] = b"n+1\x00"
+    # Uncompressible random-ish tail > 300 KiB so compressed .nii.gz exceeds 256 KiB chunk size
+    import hashlib as _hl
+    tail_blocks = b"".join(_hl.sha256(struct.pack("<I", i)).digest() for i in range(11000))
+    comp = zlib.compressobj(level=1, method=zlib.DEFLATED, wbits=16 + zlib.MAX_WBITS)
+    bad_nii_gz = comp.compress(bytes(bad_hdr) + tail_blocks) + comp.flush()
+    assert len(bad_nii_gz) > 300_000
+    write_workspace_bytes(page, "unsupported_int64.nii.gz", bad_nii_gz)
+
+    if not lab.locator(".nd-tools-panel").first.is_visible():
+        lab.locator("[title='Neurodesk Tools & Modules']").first.click()
+    lab.locator(".nd-tools-panel button:has-text('QC Gallery')").click()
+    qc = lab.locator(".nd-qc-gallery").first
+    qc.wait_for(state="visible", timeout=15000)
+
+    # Verify unsupported_int64.nii.gz fails gracefully WITHOUT stalling later cards (zero_slope.nii)!
+    qc.locator("[data-qc-path='unsupported_int64.nii.gz']:has-text('Unsupported')").wait_for(state="visible", timeout=20000)
+
+    # Wait for zero_slope.nii and synth_4d.nii canvases to finish rendering
+    z_card = qc.locator("[data-qc-path='zero_slope.nii']")
+    z_card.locator("canvas").wait_for(state="visible", timeout=20000)
+    s_card = qc.locator("[data-qc-path='synth_4d.nii']")
+    s_card.locator("canvas").wait_for(state="visible", timeout=20000)
+    # Remove the large dummy fixture so OPFS tests stay fast
+    page.evaluate("() => window.__neurodesk.remove('unsupported_int64.nii.gz')")
+
+    non_empty_pixels = lab.evaluate(
+        """() => {
+          const check = (sel) => {
+            const c = document.querySelector(sel);
+            if (!c) return 0;
+            const ctx = c.getContext('2d');
+            const d = ctx.getImageData(0, 0, c.width, c.height).data;
+            let bright = 0;
+            for (let i = 0; i < d.length; i += 4) {
+              if (d[i] > 20 || d[i+1] > 20 || d[i+2] > 20) bright++;
+            }
+            return bright;
+          };
+          return {
+            zero: check("[data-qc-path='zero_slope.nii'] canvas"),
+            synth: check("[data-qc-path='synth_4d.nii'] canvas"),
+          };
+        }"""
+    )
+    assert non_empty_pixels["zero"] > 50 and non_empty_pixels["synth"] > 50, (
+        f"Expected non-blank rendered QC mosaic canvases, got {non_empty_pixels}"
+    )
+
+    # Rate zero_slope.nii as Pass with tab/backslash note and export qc_ratings.tsv
+    z_card.locator("button:has-text('Pass')").click()
+    z_card.locator("input[placeholder^='QC note']").fill("clean\tbrain\\ok")
+    qc.locator("button:has-text('Export qc_ratings.tsv')").click()
+    page.wait_for_timeout(400)
+    tsv_text = page.evaluate(
+        "async () => new TextDecoder().decode(await window.__neurodesk.read('qc_ratings.tsv'))"
+    )
+    assert "zero_slope.nii\t" in tsv_text and "\tpass\t" in tsv_text and "clean\\tbrain\\\\ok" in tsv_text, (
+        f"Unexpected escaped qc_ratings.tsv content: {tsv_text!r}"
+    )
+
+    # Mutate a single voxel inside zero_slope.nii (EXACT SAME byte length & immediate write),
+    # click Scan NIfTI, and verify fingerprint-based stale detection catches it!
+    mutated_zero = bytearray(make_zero_slope_nifti())
+    struct.pack_into("<f", mutated_zero, 352, 9.0)  # change voxel (0,0,0) from 2.0 to 9.0
+    write_workspace_bytes(page, "zero_slope.nii", bytes(mutated_zero))
+    qc.locator("button:has-text('Scan NIfTI')").click()
+    qc.locator("[data-qc-path='zero_slope.nii']:has-text('(stale)')").wait_for(state="visible", timeout=15000)
+    # Editing note while stale must NOT clear the stale warning!
+    z_card.locator("input[placeholder^='QC note']").fill("edited-while-stale")
+    assert "(stale)" in z_card.inner_text().lower(), f"Editing note must not clear stale QC badge: {z_card.inner_text()!r}"
+    # Restore clean zero_slope.nii
+    write_workspace_bytes(page, "zero_slope.nii", make_zero_slope_nifti())
+    print("  ✓ QC Slice Mosaic Gallery (RAS rendering, >256KiB gzip error recovery, TSV escape, fingerprint stale detection) passed")
+
+    # 3. Native Browser EEG Viewer: EDF+ TAL, BDF 24-bit signed extrema + Status, BrainVision MUX & VEC + CAR
+    write_workspace_bytes(page, "smoke_edf_plus.edf", make_synthetic_edf_plus())
+    write_workspace_bytes(page, "smoke_bdf_24bit.bdf", make_synthetic_bdf_24bit())
+    bv_mux_vhdr, bv_mux_eeg, bv_mux_vmrk = make_synthetic_bv_mux()
+    write_workspace_text(page, "smoke_bv_mux.vhdr", bv_mux_vhdr)
+    write_workspace_bytes(page, "smoke_bv_mux.eeg", bv_mux_eeg)
+    write_workspace_text(page, "smoke_bv_mux.vmrk", bv_mux_vmrk)
+    bv_vec_vhdr, bv_vec_eeg = make_synthetic_bv_vec()
+    write_workspace_text(page, "smoke_bv_vec.vhdr", bv_vec_vhdr)
+    write_workspace_bytes(page, "smoke_bv_vec.eeg", bv_vec_eeg)
+
+    lab.locator("[data-id='filebrowser']").first.click()
+    lab.locator("[title='Refresh File List'], [data-command='filebrowser:refresh']").first.click()
+    page.wait_for_timeout(400)
+
+    def open_eeg_and_read_state(filename: str) -> tuple[object, dict]:
+        item = lab.locator(f".jp-DirListing-item:has-text('{filename}')").first
+        item.wait_for(state="visible", timeout=15000)
+        item.dblclick()
+        viewer = lab.locator(".nd-eeg-viewer[data-eeg-state]:visible").first
+        viewer.wait_for(state="visible", timeout=15000)
+        state = json.loads(viewer.get_attribute("data-eeg-state") or "{}")
+        return viewer, state
+
+    # 3a. EDF+ with TAL annotation at 0.500s and spike (+80 uV, -40 uV)
+    v_edf, st_edf = open_eeg_and_read_state("smoke_edf_plus.edf")
+    assert st_edf["format"] == "EDF+", f"Expected EDF+, got {st_edf}"
+    assert st_edf["channelCount"] == 1, f"EDF Annotations channel must not be plotted as signal: {st_edf}"
+    assert_close(st_edf["durationSec"], 2.0, 1e-3, "EDF+ duration")
+    assert any(m["label"] == "StimA" and abs(m["onsetSec"] - 0.5) < 1e-3 for m in st_edf["markers"]), (
+        f"Missing EDF+ TAL annotation StimA @ 0.5s: {st_edf['markers']}"
+    )
+    # Turn off Demean to verify exact raw spike amplitude (+80 uV, -40 uV)
+    v_edf.locator("label:has-text('Demean') input[type='checkbox']").uncheck()
+    page.wait_for_timeout(200)
+    st_edf_raw = json.loads(v_edf.get_attribute("data-eeg-state") or "{}")
+    assert_close(st_edf_raw["stats"][0]["max"], 80.0, 0.2, "EDF+ Fp1 raw max")
+    assert_close(st_edf_raw["stats"][0]["min"], -40.0, 0.2, "EDF+ Fp1 raw min")
+
+    # 3b. BDF 24-bit signed extrema (-100 uV, +100 uV) + Status trigger @ 0.25s
+    v_bdf, st_bdf = open_eeg_and_read_state("smoke_bdf_24bit.bdf")
+    assert st_bdf["format"] == "BDF", f"Expected BDF, got {st_bdf}"
+    assert st_bdf["channelCount"] == 2, f"BDF Status channel must be parsed as triggers, not plotted: {st_bdf}"
+    assert any(m["label"] == "S5" and abs(m["onsetSec"] - 0.25) < 0.02 for m in st_bdf["markers"]), (
+        f"Missing BDF Status S5 @ 0.25s: {st_bdf['markers']}"
+    )
+    s7_markers = [m for m in st_bdf["markers"] if m["label"] == "S7"]
+    assert len(s7_markers) == 1, f"BDF trigger held across record boundary must emit exactly 1 S7 marker, got {s7_markers}"
+    v_bdf.locator("label:has-text('Demean') input[type='checkbox']").uncheck()
+    page.wait_for_timeout(200)
+    st_bdf_raw = json.loads(v_bdf.get_attribute("data-eeg-state") or "{}")
+    assert_close(st_bdf_raw["stats"][0]["min"], -100.0, 0.1, "BDF 24-bit -8388608 min")
+    assert_close(st_bdf_raw["stats"][0]["max"], 100.0, 0.1, "BDF 24-bit +8388607 max")
+
+    # 3c. BrainVision MULTIPLEXED INT_16 + 1-based marker at sample 1 -> 0.0s + CAR cancellation
+    v_mux, st_mux = open_eeg_and_read_state("smoke_bv_mux.vhdr")
+    assert st_mux["format"] == "BrainVision", f"Expected BrainVision, got {st_mux}"
+    assert st_mux["channelCount"] == 3, f"Expected 3 BV MUX channels: {st_mux}"
+    assert any(abs(m["onsetSec"] - 0.0) < 1e-6 for m in st_mux["markers"]), (
+        f"BrainVision 1-based marker at sample 1 must map to onsetSec=0.0: {st_mux['markers']}"
+    )
+    assert any(abs(m["onsetSec"] - 0.5) < 1e-4 for m in st_mux["markers"]), (
+        f"BrainVision marker at sample 51 @ 100 Hz must map to onsetSec=0.5: {st_mux['markers']}"
+    )
+    # Disable Demean and switch to CAR: alternating ±100 uV common-mode cancels completely!
+    v_mux.locator("label:has-text('Demean') input[type='checkbox']").uncheck()
+    v_mux.locator("select[aria-label='Montage']").select_option("car")
+    page.wait_for_timeout(250)
+    st_mux_car = json.loads(v_mux.get_attribute("data-eeg-state") or "{}")
+    assert st_mux_car["carPoolSize"] == 3, f"Expected 3-channel CAR pool: {st_mux_car}"
+    assert_close(st_mux_car["stats"][0]["min"], 20.0, 0.1, "BV CAR Fz min")
+    assert_close(st_mux_car["stats"][0]["max"], 20.0, 0.1, "BV CAR Fz max")
+    assert_close(st_mux_car["stats"][1]["max"], 0.0, 0.1, "BV CAR Cz max")
+    assert_close(st_mux_car["stats"][2]["min"], -20.0, 0.1, "BV CAR Pz min")
+
+    # 3d. BrainVision VECTORIZED IEEE_FLOAT_32
+    v_vec, st_vec = open_eeg_and_read_state("smoke_bv_vec.vhdr")
+    v_vec.locator("label:has-text('Demean') input[type='checkbox']").uncheck()
+    page.wait_for_timeout(200)
+    st_vec_raw = json.loads(v_vec.get_attribute("data-eeg-state") or "{}")
+    assert st_vec_raw["channelCount"] == 2, f"Expected 2 BV VEC channels: {st_vec_raw}"
+    assert_close(st_vec_raw["stats"][0]["min"], 0.0, 0.1, "BV VEC O1 min")
+    assert_close(st_vec_raw["stats"][0]["max"], 49.0, 0.1, "BV VEC O1 max")
+    assert_close(st_vec_raw["stats"][1]["min"], -98.0, 0.1, "BV VEC O2 min")
+    assert_close(st_vec_raw["stats"][1]["max"], 0.0, 0.1, "BV VEC O2 max")
+
+    print("  ✓ Native EEG Viewer (EDF+ TAL, BDF 24-bit/Status, BrainVision MUX/VEC, 1-based markers, CAR) passed")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Playwright smoke suite for Neurodesk JupyterLite")
     parser.add_argument("--url", help="Existing jupyter.html URL (default: serve dist/ locally)")
@@ -1166,6 +1750,7 @@ def main() -> int:
             test_local_bids_inspector(page, lab)
             test_boutiques_descriptors(page)
             test_pinning_and_container_stdin(page, lab, skip_vm=args.skip_vm)
+            test_pipeline_qc_and_eeg(page, lab, skip_vm=args.skip_vm)
             test_opfs_and_cvmfs_budget(page, lab, url, on_console, page_errors, skip_vm=args.skip_vm)
 
             browser.close()

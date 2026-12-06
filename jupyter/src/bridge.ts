@@ -34,6 +34,7 @@ export interface ExportWorkspaceResult {
 
 export type BridgeCacheBudgetPreset = "auto" | "1g" | "4g" | "unlimited";
 export type BridgeOpfsState = "disabled" | "writing" | "readonly" | "error";
+export type BridgeContainerSourceMode = "cvmfs" | "auto";
 
 export interface BridgeStorageSummary {
   opfsSupported: boolean;
@@ -48,6 +49,8 @@ export interface BridgeStorageSummary {
   cvmfsBytes: number;
   cvmfsBudgetPreset: BridgeCacheBudgetPreset;
   cvmfsBudgetBytes?: number;
+  archiveRangeEntries: number;
+  containerSource: BridgeContainerSourceMode;
   lastError?: string;
 }
 
@@ -55,6 +58,11 @@ export interface BridgePruneResult {
   evictedCount: number;
   evictedBytes: number;
   summary: BridgeStorageSummary;
+}
+
+export interface BridgeBudgetResult {
+  summary: BridgeStorageSummary;
+  pruneNote: string;
 }
 
 export interface BridgeDicomResult {
@@ -98,9 +106,26 @@ export interface BridgeToolInput {
   "default-value"?: string | number | boolean;
   "value-choices"?: (string | number)[];
   accept?: string[];
+  output?: boolean;
+}
+
+export interface BridgeToolOutputSpec {
+  id: string;
+  name: string;
+  "path-template": string;
+  when?: { input: string; equals?: string | number | boolean; truthy?: boolean };
+  kind?: "nifti" | "file" | "dir" | "stdout";
+}
+
+export interface BridgeResolvedOutput {
+  id: string;
+  name: string;
+  path: string;
+  kind: "nifti" | "file" | "dir" | "stdout";
 }
 
 export interface BridgeToolDescriptor {
+  id?: string;
   name: string;
   description: string;
   "tool-version": string;
@@ -108,7 +133,7 @@ export interface BridgeToolDescriptor {
   "command-line": string;
   "container-image": { type: "neurodesk"; image: string };
   inputs: BridgeToolInput[];
-  "output-files": { id: string; name: string; "path-template": string }[];
+  "output-files": BridgeToolOutputSpec[];
   custom?: { neurodesk?: { presets?: Record<string, { label: string; value: string }[]> } };
 }
 
@@ -116,7 +141,11 @@ export interface BridgeToolRunResult {
   exitCode: number;
   argv: string[];
   outputs: string[];
+  resolvedOutputs: BridgeResolvedOutput[];
   viaWasm: boolean;
+  build?: string;
+  source?: string;
+  aborted?: boolean;
 }
 
 export interface BridgeTutorial {
@@ -210,6 +239,7 @@ export interface NeurodeskBridge {
   list(path: string): Promise<WorkspaceEntry[]>;
   stat(path: string): Promise<WorkspaceStat>;
   read(path: string): Promise<Uint8Array>;
+  readRange(path: string, offset: number, length: number): Promise<Uint8Array>;
   write(path: string, bytes: Uint8Array): Promise<void>;
   mkdir(path: string): Promise<void>;
   remove(path: string): Promise<void>;
@@ -217,6 +247,7 @@ export interface NeurodeskBridge {
   unique(dir: string, name: string): Promise<string>;
   selectedContainer(): string;
   selectContainer(id: string): void;
+  knownBuild(requested?: string): string | undefined;
   resolveBuild(requested?: string): Promise<string>;
   catalog(): Promise<CatalogTool[]>;
   runtimeStatus(): string;
@@ -228,7 +259,9 @@ export interface NeurodeskBridge {
   flushPersistData(): Promise<void>;
   clearOpfsData(): Promise<BridgeStorageSummary>;
   clearCvmfsCache(): Promise<BridgeStorageSummary>;
-  setCvmfsBudget(preset: BridgeCacheBudgetPreset): Promise<BridgeStorageSummary>;
+  clearArchiveRanges(): Promise<BridgeStorageSummary>;
+  setCvmfsBudget(preset: BridgeCacheBudgetPreset): Promise<BridgeBudgetResult>;
+  setContainerSource(mode: BridgeContainerSourceMode): Promise<BridgeStorageSummary>;
   pruneCvmfsCache(): Promise<BridgePruneResult>;
   convertDicomInWorkspace(path: string, outputDir?: string): Promise<BridgeDicomResult>;
   pickAndConvertDicoms(folderMode?: boolean): Promise<BridgeDicomResult | undefined>;
@@ -242,13 +275,18 @@ export interface NeurodeskBridge {
   broadcastCrosshair(msg: BridgeCrosshairSyncMessage): void;
   toolDescriptors(): BridgeToolDescriptor[];
   buildToolArgv(
-    name: string,
+    idOrName: string,
     values: Record<string, string | number | boolean | undefined>,
   ): string[];
+  resolveToolOutputs(
+    idOrName: string,
+    values: Record<string, string | number | boolean | undefined>,
+  ): BridgeResolvedOutput[];
   runToolDescriptor(
-    name: string,
+    idOrName: string,
     values: Record<string, string | number | boolean | undefined>,
     onOutput?: (text: string) => void,
+    registerCancel?: (cancel: () => void) => void,
   ): Promise<BridgeToolRunResult>;
   tutorials(): BridgeTutorial[];
   installTutorial(id: string): Promise<string>;

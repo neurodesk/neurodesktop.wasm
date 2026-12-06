@@ -14,7 +14,18 @@ import { ModuleSystem } from "../container/modules.ts";
 import { countingFetch, type TrafficStats } from "../container/traffic.ts";
 import { DiskCache } from "../cvmfs/cache.ts";
 import { repository } from "../repository.ts";
-import { isOpfsSupported, OpfsPersistence } from "../storage/opfs.ts";
+import {
+  clearCvmfsDiskCache,
+  getContainerSourceMode,
+  getStorageSummary,
+  isOpfsSupported,
+  OpfsPersistence,
+  pruneCvmfsDiskCache,
+  setContainerSourceMode,
+  setCvmfsBudgetPreset,
+  type CacheBudgetPreset,
+  type ContainerSourceMode,
+} from "../storage/opfs.ts";
 import { notebookView } from "./notebook.ts";
 import { ShellTerminal } from "./terminal.ts";
 import { ask, toast } from "./ui.ts";
@@ -39,6 +50,143 @@ addViewSwitcher($("header"), "containers", $("header h1"), {
   beforeNavigate: () => opfs.beforeNavigate(),
 });
 let runtime: ContainerRuntime | undefined;
+let activeDiskCache: DiskCache | undefined;
+
+const storageMenu = $<HTMLDetailsElement>("#storage-menu");
+const storageSummaryEl = $("#storage-summary");
+const storageNoteEl = $("#storage-note");
+const cvmfsBudgetSelect = $<HTMLSelectElement>("#cvmfs-budget");
+const containerSourceSelect = $<HTMLSelectElement>("#container-source");
+const storageRefreshBtn = $<HTMLButtonElement>("#storage-refresh");
+const storagePruneBtn = $<HTMLButtonElement>("#storage-prune");
+const storageClearCvmfsBtn = $<HTMLButtonElement>("#storage-clear-cvmfs");
+const storageClearOpfsBtn = $<HTMLButtonElement>("#storage-clear-opfs");
+let storageRefreshPromise: Promise<void> | undefined;
+
+function setStorageNote(text: string): void {
+  storageNoteEl.textContent = text;
+  storageNoteEl.hidden = !text;
+}
+
+async function refreshStoragePopover(): Promise<void> {
+  if (storageRefreshPromise) return storageRefreshPromise;
+  const run = (async () => {
+    try {
+      const info = await getStorageSummary(repository, opfs, activeDiskCache);
+      cvmfsBudgetSelect.value = info.cvmfsBudgetPreset;
+      containerSourceSelect.value = info.containerSource;
+      const budgetText = info.cvmfsBudgetBytes !== undefined ? formatSize(info.cvmfsBudgetBytes) : "unlimited";
+      const lines = [
+        `OPFS /data: ${info.opfsFiles} file(s) · ${formatSize(info.opfsBytes)} (${info.opfsState})`,
+        `CVMFS cache: ${info.cvmfsObjects} object(s) · ${formatSize(info.cvmfsBytes)} (budget: ${budgetText})`,
+      ];
+      if (info.archiveRangeEntries > 0) {
+        lines.push(`Archive range cache: ${info.archiveRangeEntries} cached range(s)`);
+      }
+      if (info.usageBytes !== undefined && info.quotaBytes !== undefined) {
+        lines.push(`Origin quota: ${formatSize(info.usageBytes)} / ${formatSize(info.quotaBytes)}`);
+      }
+      if (info.lastError) lines.push(`Warning: ${info.lastError}`);
+      storageSummaryEl.textContent = lines.join("\n");
+    } catch (error) {
+      storageSummaryEl.textContent = `Could not inspect storage: ${errorText(error)}`;
+    }
+  })();
+  storageRefreshPromise = run;
+  run.finally(() => {
+    if (storageRefreshPromise === run) storageRefreshPromise = undefined;
+  });
+  return run;
+}
+
+storageMenu.addEventListener("toggle", () => {
+  if (storageMenu.open) {
+    setStorageNote("");
+    void refreshStoragePopover();
+  }
+});
+document.addEventListener("pointerdown", (event) => {
+  if (storageMenu.open && !storageMenu.contains(event.target as Node)) storageMenu.open = false;
+});
+storageRefreshBtn.addEventListener("click", () => {
+  setStorageNote("");
+  void refreshStoragePopover();
+});
+cvmfsBudgetSelect.addEventListener("change", () => {
+  const preset = cvmfsBudgetSelect.value as CacheBudgetPreset;
+  cvmfsBudgetSelect.disabled = true;
+  void (async () => {
+    setCvmfsBudgetPreset(preset);
+    if (preset === "unlimited") {
+      setStorageNote("Budget saved: unlimited.");
+    } else {
+      try {
+        const res = await pruneCvmfsDiskCache(repository, activeDiskCache);
+        setStorageNote(
+          res.evictedCount > 0
+            ? `Budget saved. Pruned ${res.evictedCount} object(s) (${formatSize(res.evictedBytes)}).`
+            : "Budget saved. Cache is within budget.",
+        );
+      } catch (err) {
+        setStorageNote(`Budget saved, but prune failed: ${errorText(err)}`);
+      }
+    }
+    await refreshStoragePopover();
+  })().finally(() => {
+    cvmfsBudgetSelect.disabled = false;
+  });
+});
+containerSourceSelect.addEventListener("change", () => {
+  const mode = containerSourceSelect.value as ContainerSourceMode;
+  setContainerSourceMode(mode);
+  runtime?.setContainerSource(mode);
+  setStorageNote(
+    mode === "auto"
+      ? "Newly prepared containers will stream .simg archives (falling back to CVMFS)."
+      : "Newly prepared containers will use signed CVMFS.",
+  );
+  void refreshStoragePopover();
+});
+storagePruneBtn.addEventListener("click", () => {
+  storagePruneBtn.disabled = true;
+  void (async () => {
+    const res = await pruneCvmfsDiskCache(repository, activeDiskCache);
+    setStorageNote(
+      res.evictedCount > 0
+        ? `Pruned ${res.evictedCount} object(s) (${formatSize(res.evictedBytes)}).`
+        : "CVMFS cache is already within budget.",
+    );
+    await refreshStoragePopover();
+  })().catch((err) => setStorageNote(`Prune failed: ${errorText(err)}`))
+    .finally(() => { storagePruneBtn.disabled = false; });
+});
+storageClearCvmfsBtn.addEventListener("click", async () => {
+  if (!await ask("Clear cached CVMFS objects in IndexedDB? Your /data files are unaffected.", { confirm: "Clear CVMFS cache", cancel: "Cancel", danger: true })) return;
+  storageClearCvmfsBtn.disabled = true;
+  try {
+    await clearCvmfsDiskCache(repository, activeDiskCache);
+    setStorageNote("Cleared CVMFS cache.");
+    await refreshStoragePopover();
+  } catch (err) {
+    setStorageNote(`Clear CVMFS failed: ${errorText(err)}`);
+  } finally {
+    storageClearCvmfsBtn.disabled = false;
+  }
+});
+storageClearOpfsBtn.addEventListener("click", async () => {
+  if (!await ask("Delete all persisted /data files from browser OPFS storage? Open in-memory files stay until reload.", { confirm: "Clear OPFS data", cancel: "Cancel", danger: true })) return;
+  storageClearOpfsBtn.disabled = true;
+  try {
+    await opfs.clearStored();
+    syncPersistUi();
+    setStorageNote("Cleared persisted OPFS /data.");
+    await refreshStoragePopover();
+  } catch (err) {
+    setStorageNote(`Clear OPFS failed: ${errorText(err)}`);
+  } finally {
+    storageClearOpfsBtn.disabled = false;
+  }
+});
 
 function syncPersistUi(): void {
   const st = opfs.state();
@@ -583,9 +731,12 @@ function renderToolList(): void {
 }
 search.addEventListener("input", renderToolList);
 
+let toolSelectGen = 0;
+
 async function selectTool(tool: string, build?: string): Promise<void> {
   const builds = catalogue.get(tool);
   if (!builds) return;
+  const gen = ++toolSelectGen;
   selectedTool = tool;
   history.replaceState(null, "", `?container=${encodeURIComponent(tool)}`);
   renderToolList();
@@ -594,14 +745,48 @@ async function selectTool(tool: string, build?: string): Promise<void> {
   const info = apps[`${tool}_arm64`];
   $("#tool-description").textContent = info?.description?.replace(/\s+/g, " ").slice(0, 600) ?? "";
   buildSelect.replaceChildren(...builds.map((entry) => new Option(`${entry.version} · ${entry.date}`, entry.id)));
-  buildSelect.value = build && builds.some((entry) => entry.id === build) ? build : builds[0].id;
-  const descriptor = toolForms.get(tool);
-  form = descriptor ? toolForm(descriptor, updateRun) : undefined;
-  $("#tool-form").replaceChildren(...(form ? [form.element] : []));
-  runButton.hidden = !form;
+  const chosenBuild = build && builds.some((entry) => entry.id === build) ? build : builds[0].id;
+  buildSelect.value = chosenBuild;
+  // Start build selection immediately BEFORE awaiting file discovery so an older tool selection
+  // can never finish later and overwrite selectedBuild or a manual version change.
+  const buildPromise = selectBuild(chosenBuild);
+
+  const descriptors = toolForms.get(tool) ?? [];
+  const formHost = $("#tool-form");
+  formHost.replaceChildren();
+  let currentFiles: string[] = [];
+
+  const mountDescriptor = (idx: number) => {
+    const descriptor = descriptors[idx];
+    form = descriptor ? toolForm(descriptor, updateRun) : undefined;
+    const nodes: Node[] = [];
+    if (descriptors.length > 1) {
+      const pickerEl = document.createElement("select");
+      pickerEl.setAttribute("aria-label", "Tool form");
+      pickerEl.style.marginBottom = "8px";
+      descriptors.forEach((d, i) => pickerEl.add(new Option(d.name, String(i))));
+      pickerEl.value = String(idx);
+      pickerEl.addEventListener("change", () => mountDescriptor(Number(pickerEl.value)));
+      nodes.push(pickerEl);
+    }
+    if (form) {
+      form.setFiles(currentFiles);
+      nodes.push(form.element);
+    }
+    formHost.replaceChildren(...nodes);
+    runButton.hidden = !form;
+    updateRun();
+  };
+
   output.hidden = true;
-  if (form) form.setFiles(await workspace.find(/./));
-  await selectBuild(buildSelect.value);
+  mountDescriptor(0);
+  if (descriptors.length > 0) {
+    const found = await workspace.find(/./);
+    if (gen !== toolSelectGen) return;
+    currentFiles = found;
+    if (form) form.setFiles(currentFiles);
+  }
+  await buildPromise;
 }
 
 async function selectBuild(build: string): Promise<void> {
@@ -694,11 +879,13 @@ async function start(): Promise<void> {
   try {
     const sqlite = await initSqlJs({ locateFile: () => sqliteWasm });
     disk = await DiskCache.open(repository).catch(() => undefined);
+    activeDiskCache = disk;
     runtime = await ContainerRuntime.start({
       sqlite,
       fetch: countingFetch(showTraffic),
       workspace: workspace.memory,
       disk,
+      containerSource: getContainerSourceMode(),
       boot: (mounts) => bootContainerKernel({ mounts, log: (message) => appendLog(`${message}\n`) }),
     });
     [catalogue] = await Promise.all([runtime.tools(), loadApps()]);
@@ -714,6 +901,7 @@ async function start(): Promise<void> {
     const wanted = new URLSearchParams(location.search).get("container") ?? "niimath";
     await selectTool(catalogue.has(wanted) ? wanted : catalogue.keys().next().value!);
   } catch (error) {
+    if (activeDiskCache === disk) activeDiskCache = undefined;
     disk?.close();
     runtimeStatus.textContent = `Failed: ${errorText(error)}`;
     runtimeStatus.classList.add("failed");

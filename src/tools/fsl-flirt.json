@@ -1,4 +1,5 @@
 {
+  "id": "fsl-flirt",
   "name": "fsl flirt",
   "description": "FSL FLIRT (FMRIB's Linear Image Registration Tool): affine linear registration of a source volume to a reference MRI volume.",
   "tool-version": "latest arm64 build",
@@ -25,7 +26,8 @@
       "name": "Output registered volume",
       "type": "String",
       "value-key": "[OUTPUT]",
-      "default-value": "registered.nii.gz"
+      "default-value": "registered.nii.gz",
+      "output": true
     },
     {
       "id": "dof",
@@ -66,11 +68,12 @@
       "value-key": "[OMAT]",
       "command-line-flag": "-omat",
       "optional": true,
-      "default-value": ""
+      "default-value": "",
+      "output": true
     }
   ],
   "output-files": [
-    { "id": "registered", "name": "Registered image", "path-template": "[OUTPUT]" },
-    { "id": "matrix", "name": "Affine transform matrix", "path-template": "[OMAT]" }
+    { "id": "registered", "name": "Registered image", "path-template": "[OUTPUT]", "kind": "nifti" },
+    { "id": "matrix", "name": "Affine transform matrix", "path-template": "[OMAT]", "kind": "file" }
   ]
 }

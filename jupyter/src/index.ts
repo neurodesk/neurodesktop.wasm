@@ -2,13 +2,16 @@ import type { JupyterFrontEndPlugin } from "@jupyterlab/application";
 import type { ServiceManagerPlugin } from "@jupyterlab/services";
 import { neurodeskBidsPlugin } from "./bids";
 import { drivePlugin } from "./drive";
+import { neurodeskEegPlugin } from "./eeg";
 import { neurodeskFormsPlugin } from "./forms";
 import { neurodeskCommandsPlugin } from "./frontend";
 import { neurodeskGitPlugin } from "./git-panel";
 import { kernelClientPlugin, kernelPlugin } from "./kernel";
 import { niivueMimePlugin, niivueViewerPlugin } from "./niivue";
 import { neurodeskPinningPlugin } from "./pinning";
+import { neurodeskPipelinePlugin } from "./pipeline";
 import { neurodeskPortsPlugin } from "./ports";
+import { neurodeskQcGalleryPlugin } from "./qc-gallery";
 import { terminalManagerPlugin, terminalRestoreGuardPlugin } from "./terminal";
 import { neurodeskToolsPlugin } from "./tools";
 
@@ -20,6 +23,7 @@ const plugins: (ServiceManagerPlugin<unknown> | JupyterFrontEndPlugin<unknown>)[
   terminalRestoreGuardPlugin,
   niivueViewerPlugin,
   niivueMimePlugin,
+  neurodeskEegPlugin,
   neurodeskCommandsPlugin,
   neurodeskToolsPlugin,
   neurodeskGitPlugin,
@@ -27,6 +31,8 @@ const plugins: (ServiceManagerPlugin<unknown> | JupyterFrontEndPlugin<unknown>)[
   neurodeskPinningPlugin,
   neurodeskPortsPlugin,
   neurodeskFormsPlugin,
+  neurodeskPipelinePlugin,
+  neurodeskQcGalleryPlugin,
 ];
 
 export default plugins;

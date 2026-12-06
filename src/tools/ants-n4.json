@@ -1,0 +1,49 @@
+{
+  "id": "ants-n4",
+  "name": "ants N4BiasFieldCorrection",
+  "description": "ANTs N4BiasFieldCorrection: corrects low-frequency intensity non-uniformity (bias field) in structural MRI.",
+  "tool-version": "latest arm64 build",
+  "schema-version": "0.5",
+  "command-line": "N4BiasFieldCorrection -d 3 -i [INPUT] [MASK] [SHRINK] -o [OUTPUT]",
+  "container-image": { "type": "neurodesk", "image": "ants" },
+  "inputs": [
+    {
+      "id": "input",
+      "name": "Input 3D MRI volume",
+      "type": "File",
+      "value-key": "[INPUT]",
+      "accept": [".nii", ".nii.gz"]
+    },
+    {
+      "id": "output",
+      "name": "Output bias-corrected volume (-o)",
+      "type": "String",
+      "value-key": "[OUTPUT]",
+      "default-value": "n4_corrected.nii.gz",
+      "output": true
+    },
+    {
+      "id": "mask",
+      "name": "Optional brain mask (-x)",
+      "type": "File",
+      "value-key": "[MASK]",
+      "command-line-flag": "-x",
+      "optional": true,
+      "accept": [".nii", ".nii.gz"]
+    },
+    {
+      "id": "shrink",
+      "name": "Shrink factor (-s)",
+      "description": "Higher values (e.g. 4) run faster for interactive browser previews.",
+      "type": "Number",
+      "value-key": "[SHRINK]",
+      "command-line-flag": "-s",
+      "optional": true,
+      "default-value": 4,
+      "value-choices": [1, 2, 3, 4]
+    }
+  ],
+  "output-files": [
+    { "id": "corrected", "name": "Bias-corrected image", "path-template": "[OUTPUT]", "kind": "nifti" }
+  ]
+}

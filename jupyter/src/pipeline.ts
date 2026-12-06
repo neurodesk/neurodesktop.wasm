@@ -1,0 +1,897 @@
+import type { JupyterFrontEnd, JupyterFrontEndPlugin } from "@jupyterlab/application";
+import { ICommandPalette, MainAreaWidget, showErrorMessage } from "@jupyterlab/apputils";
+import { ILauncher } from "@jupyterlab/launcher";
+import { Widget } from "@lumino/widgets";
+import {
+  errorMessage,
+  getBridge,
+  type BridgeResolvedOutput,
+  type BridgeToolDescriptor,
+  type BridgeToolInput,
+} from "./bridge";
+
+export const CMD_OPEN_PIPELINE_BUILDER = "neurodesk:open-pipeline-builder";
+
+const BTN_CSS =
+  "padding:4px 9px;border:1px solid var(--jp-border-color1);border-radius:4px;background:var(--jp-layout-color2);color:var(--jp-ui-font-color1);cursor:pointer;font-size:12px;";
+const PRIMARY_CSS =
+  "padding:4px 11px;border:1px solid var(--jp-brand-color1);border-radius:4px;background:var(--jp-brand-color1);color:#fff;cursor:pointer;font-size:12px;";
+const FIELD_CSS =
+  "width:100%;box-sizing:border-box;padding:4px 6px;border:1px solid var(--jp-border-color1);border-radius:4px;background:var(--jp-layout-color0);color:var(--jp-ui-font-color1);font-size:12px;";
+
+interface StepBinding {
+  fromStepId: string;
+  outputId: string;
+}
+
+interface PipelineStep {
+  stepId: string;
+  descriptorId: string;
+  values: Record<string, string | number | boolean | undefined>;
+  bindings: Record<string, StepBinding>;
+  status: "idle" | "running" | "done" | "error" | "cancelled";
+  lastBuild?: string;
+  lastViaWasm?: boolean;
+  lastSource?: string;
+}
+
+interface PipelineTemplate {
+  id: string;
+  label: string;
+  description: string;
+  build: () => PipelineStep[];
+}
+
+function shellQuote(arg: string): string {
+  if (/^[A-Za-z0-9_./:=+-]+$/.test(arg)) return arg;
+  return `'${arg.replace(/'/g, "'\"'\"'")}'`;
+}
+
+function makeCellId(prefix: string, idx: number): string {
+  return `${prefix}-${idx}-${Math.random().toString(36).slice(2, 8)}`;
+}
+
+function makeTemplateStep(
+  stepId: string,
+  descriptorId: string,
+  values: Record<string, string | number | boolean | undefined>,
+  bindings: Record<string, StepBinding> = {},
+): PipelineStep {
+  return { stepId, descriptorId, values, bindings, status: "idle" };
+}
+
+const TEMPLATES: PipelineTemplate[] = [
+  {
+    id: "niimath-fslstats",
+    label: "Smooth & Measure (niimath → fslstats)",
+    description: "Smooth a NIfTI volume in WebAssembly, then compute intensity & volume summary stats in FSL.",
+    build: () => [
+      makeTemplateStep("step-1", "niimath", { operations: "-s 2", output: "pipe_smooth.nii.gz" }),
+      makeTemplateStep(
+        "step-2",
+        "fsl-fslstats",
+        { min_max: true, mean: true, std: true, volume: true },
+        { input: { fromStepId: "step-1", outputId: "result" } },
+      ),
+    ],
+  },
+  {
+    id: "bet-fast",
+    label: "Structural Prep (FSL BET → FSL FAST)",
+    description: "Extract brain with BET, then segment CSF/GM/WM tissues with FAST.",
+    build: () => [
+      makeTemplateStep("step-1", "fsl-bet", { output: "pipe_brain.nii.gz", fraction: 0.5, mask: true }),
+      makeTemplateStep(
+        "step-2",
+        "fsl-fast",
+        { out_prefix: "pipe_fast", image_type: 1, classes: 3, bias_corrected: true },
+        { input: { fromStepId: "step-1", outputId: "brain" } },
+      ),
+    ],
+  },
+  {
+    id: "n4-flirt",
+    label: "Bias-Correct & Register (ANTs N4 → FSL FLIRT)",
+    description: "Correct intensity non-uniformity with N4BiasFieldCorrection, then affine-register with FLIRT.",
+    build: () => [
+      makeTemplateStep("step-1", "ants-n4", { output: "pipe_n4.nii.gz", shrink: 4 }),
+      makeTemplateStep(
+        "step-2",
+        "fsl-flirt",
+        { output: "pipe_flirt.nii.gz", dof: 12, cost: "corratio", interp: "trilinear" },
+        { input: { fromStepId: "step-1", outputId: "corrected" } },
+      ),
+    ],
+  },
+  {
+    id: "aladin-stats",
+    label: "NiftyReg Register & Stats (reg_aladin → fslstats)",
+    description: "Register floating to reference with NiftyReg reg_aladin, then measure resampled stats.",
+    build: () => [
+      makeTemplateStep("step-1", "niftyreg-aladin", { output: "pipe_aladin.nii.gz", affine: "pipe_aladin.txt", rigid_only: false }),
+      makeTemplateStep(
+        "step-2",
+        "fsl-fslstats",
+        { min_max: true, mean: true, std: true, volume: true },
+        { input: { fromStepId: "step-1", outputId: "resampled" } },
+      ),
+    ],
+  },
+];
+
+interface CompiledStep {
+  step: PipelineStep;
+  descriptor: BridgeToolDescriptor;
+  effectiveValues: Record<string, string | number | boolean | undefined>;
+  argv: string[];
+  outputs: BridgeResolvedOutput[];
+  errors: string[];
+}
+
+class PipelineBuilderWidget extends Widget {
+  private readonly _app: JupyterFrontEnd;
+  private readonly _descriptors: BridgeToolDescriptor[];
+  private readonly _byId: Map<string, BridgeToolDescriptor>;
+  private readonly _nameInput: HTMLInputElement;
+  private readonly _templateSelect: HTMLSelectElement;
+  private readonly _addToolSelect: HTMLSelectElement;
+  private readonly _stepsEl: HTMLDivElement;
+  private readonly _previewEl: HTMLPreElement;
+  private readonly _logEl: HTMLPreElement;
+  private readonly _runBtn: HTMLButtonElement;
+  private readonly _cancelBtn: HTMLButtonElement;
+  private readonly _exportBtn: HTMLButtonElement;
+
+  private _steps: PipelineStep[] = [];
+  private _stepCounter = 10;
+  private _workspaceItems: { path: string; dir: boolean }[] = [];
+  private _running = false;
+  private _cancelCurrent: (() => void) | undefined;
+  private _abortRequested = false;
+
+  constructor(app: JupyterFrontEnd) {
+    super();
+    this._app = app;
+    this._descriptors = getBridge().toolDescriptors();
+    this._byId = new Map(this._descriptors.map((d) => [d.id ?? d.name, d]));
+
+    this.addClass("nd-pipeline-builder");
+    this.node.style.cssText =
+      "display:flex;flex-direction:column;height:100%;overflow-y:auto;padding:14px 18px;box-sizing:border-box;gap:12px;font-family:var(--jp-ui-font-family);font-size:12px;color:var(--jp-ui-font-color1);background:var(--jp-layout-color1);";
+
+    const header = document.createElement("div");
+    header.style.cssText = "display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;";
+    const title = document.createElement("h2");
+    title.style.cssText = "margin:0;font-size:16px;";
+    title.textContent = "Neurodesk Visual Pipeline Builder";
+
+    const nameRow = document.createElement("label");
+    nameRow.style.cssText = "display:inline-flex;align-items:center;gap:6px;font-size:12px;";
+    nameRow.textContent = "Pipeline name:";
+    this._nameInput = document.createElement("input");
+    this._nameInput.type = "text";
+    this._nameInput.value = "neurodesk_pipeline";
+    this._nameInput.style.cssText = `${FIELD_CSS}width:180px;`;
+    nameRow.append(this._nameInput);
+    header.append(title, nameRow);
+
+    const toolbar = document.createElement("div");
+    toolbar.style.cssText = "display:flex;flex-wrap:wrap;align-items:center;gap:6px;";
+
+    this._templateSelect = document.createElement("select");
+    this._templateSelect.setAttribute("aria-label", "Pipeline template");
+    this._templateSelect.style.cssText = `${FIELD_CSS}width:auto;min-width:220px;`;
+    for (const tpl of TEMPLATES) {
+      const opt = document.createElement("option");
+      opt.value = tpl.id;
+      opt.textContent = tpl.label;
+      this._templateSelect.append(opt);
+    }
+
+    const loadTplBtn = document.createElement("button");
+    loadTplBtn.type = "button";
+    loadTplBtn.textContent = "Load Template";
+    loadTplBtn.style.cssText = BTN_CSS;
+    loadTplBtn.addEventListener("click", () => this._loadTemplate(this._templateSelect.value));
+
+    this._addToolSelect = document.createElement("select");
+    this._addToolSelect.setAttribute("aria-label", "Add tool step");
+    this._addToolSelect.style.cssText = `${FIELD_CSS}width:auto;min-width:160px;`;
+    for (const d of this._descriptors) {
+      const opt = document.createElement("option");
+      opt.value = d.id ?? d.name;
+      opt.textContent = d.name;
+      this._addToolSelect.append(opt);
+    }
+
+    const addStepBtn = document.createElement("button");
+    addStepBtn.type = "button";
+    addStepBtn.textContent = "+ Add Step";
+    addStepBtn.style.cssText = BTN_CSS;
+    addStepBtn.addEventListener("click", () => this._addStep(this._addToolSelect.value));
+
+    const refreshBtn = document.createElement("button");
+    refreshBtn.type = "button";
+    refreshBtn.textContent = "Refresh /data";
+    refreshBtn.style.cssText = BTN_CSS;
+    refreshBtn.addEventListener("click", () => void this._refreshWorkspaceFiles());
+
+    toolbar.append(this._templateSelect, loadTplBtn, this._addToolSelect, addStepBtn, refreshBtn);
+
+    this._stepsEl = document.createElement("div");
+    this._stepsEl.style.cssText = "display:flex;flex-direction:column;gap:10px;max-width:780px;";
+
+    const previewWrap = document.createElement("div");
+    previewWrap.style.cssText = "max-width:780px;";
+    const previewHead = document.createElement("div");
+    previewHead.style.cssText = "font-size:11px;font-weight:600;color:var(--jp-ui-font-color2);margin-bottom:4px;";
+    previewHead.textContent = "Validated Pipeline Commands";
+    this._previewEl = document.createElement("pre");
+    this._previewEl.style.cssText =
+      "margin:0;padding:8px 10px;border:1px solid var(--jp-border-color2);border-radius:4px;background:var(--jp-layout-color0);font-family:var(--jp-code-font-family);font-size:11px;overflow-x:auto;white-space:pre-wrap;";
+    previewWrap.append(previewHead, this._previewEl);
+
+    const actions = document.createElement("div");
+    actions.style.cssText = "display:flex;flex-wrap:wrap;gap:8px;max-width:780px;";
+
+    this._runBtn = document.createElement("button");
+    this._runBtn.type = "button";
+    this._runBtn.textContent = "Run Pipeline";
+    this._runBtn.style.cssText = PRIMARY_CSS;
+    this._runBtn.addEventListener("click", () => void this._runPipeline());
+
+    this._cancelBtn = document.createElement("button");
+    this._cancelBtn.type = "button";
+    this._cancelBtn.textContent = "Cancel";
+    this._cancelBtn.style.cssText = BTN_CSS;
+    this._cancelBtn.hidden = true;
+    this._cancelBtn.addEventListener("click", () => {
+      this._abortRequested = true;
+      this._cancelCurrent?.();
+    });
+
+    this._exportBtn = document.createElement("button");
+    this._exportBtn.type = "button";
+    this._exportBtn.textContent = "Export Pinned .ipynb";
+    this._exportBtn.style.cssText = BTN_CSS;
+    this._exportBtn.addEventListener("click", () => void this._exportNotebook());
+
+    actions.append(this._runBtn, this._cancelBtn, this._exportBtn);
+
+    this._logEl = document.createElement("pre");
+    this._logEl.style.cssText =
+      "margin:0;max-width:780px;min-height:90px;max-height:240px;overflow:auto;padding:8px 10px;border:1px solid var(--jp-border-color2);border-radius:4px;background:var(--jp-layout-color0);font-family:var(--jp-code-font-family);font-size:11px;white-space:pre-wrap;";
+    this._logEl.textContent = "Ready. Configure inputs or load a template, then Run Pipeline or Export Pinned .ipynb.";
+
+    this.node.append(header, toolbar, this._stepsEl, previewWrap, actions, this._logEl);
+
+    this._loadTemplate(TEMPLATES[0].id);
+    void this._refreshWorkspaceFiles();
+  }
+
+  private _loadTemplate(templateId: string): void {
+    const tpl = TEMPLATES.find((t) => t.id === templateId) ?? TEMPLATES[0];
+    this._steps = tpl.build();
+    this._render();
+  }
+
+  private _addStep(descriptorId: string): void {
+    const desc = this._byId.get(descriptorId);
+    if (!desc) return;
+    const values: Record<string, string | number | boolean | undefined> = {};
+    for (const inp of desc.inputs) {
+      if (inp["default-value"] !== undefined) values[inp.id] = inp["default-value"];
+    }
+    this._steps.push({
+      stepId: `step-${++this._stepCounter}`,
+      descriptorId: desc.id ?? desc.name,
+      values,
+      bindings: {},
+      status: "idle",
+    });
+    this._render();
+  }
+
+  private async _refreshWorkspaceFiles(): Promise<void> {
+    const bridge = getBridge();
+    const items: { path: string; dir: boolean }[] = [];
+    const walk = async (dir: string, depth: number) => {
+      let entries;
+      try {
+        entries = await bridge.list(dir);
+      } catch {
+        return;
+      }
+      for (const e of entries) {
+        if (e.name.startsWith(".")) continue;
+        items.push({ path: e.path, dir: e.dir });
+        if (e.dir && depth < 3) await walk(e.path, depth + 1);
+      }
+    };
+    await walk("", 0);
+    this._workspaceItems = items;
+    this._render();
+  }
+
+  private _compile(): { compiled: CompiledStep[]; globalErrors: string[] } {
+    const bridge = getBridge();
+    const compiled: CompiledStep[] = [];
+    const globalErrors: string[] = [];
+    const upstreamOutputs = new Map<string, BridgeResolvedOutput[]>();
+    const claimedOutputPaths = new Map<string, string>();
+
+    for (let i = 0; i < this._steps.length; i++) {
+      const step = this._steps[i];
+      const descriptor = this._byId.get(step.descriptorId);
+      const errors: string[] = [];
+      if (!descriptor) {
+        compiled.push({
+          step,
+          descriptor: this._descriptors[0],
+          effectiveValues: {},
+          argv: [],
+          outputs: [],
+          errors: [`Unknown descriptor "${step.descriptorId}"`],
+        });
+        continue;
+      }
+
+      const effectiveValues: Record<string, string | number | boolean | undefined> = { ...step.values };
+      for (const inp of descriptor.inputs) {
+        const binding = step.bindings[inp.id];
+        if (!binding) continue;
+        const priorList = upstreamOutputs.get(binding.fromStepId);
+        const target = priorList?.find((o) => o.id === binding.outputId && o.kind !== "stdout" && o.path);
+        if (!target) {
+          errors.push(`Input "${inp.name}" references unavailable output (${binding.fromStepId}.${binding.outputId}).`);
+          effectiveValues[inp.id] = undefined;
+        } else {
+          effectiveValues[inp.id] = target.path;
+        }
+      }
+
+      let argv: string[] = [];
+      try {
+        argv = bridge.buildToolArgv(step.descriptorId, effectiveValues);
+      } catch (err) {
+        errors.push(errorMessage(err));
+      }
+
+      let outputs: BridgeResolvedOutput[] = [];
+      try {
+        outputs = bridge.resolveToolOutputs(step.descriptorId, effectiveValues);
+      } catch {}
+
+      for (const out of outputs) {
+        if (out.kind === "stdout" || !out.path) continue;
+        const prev = claimedOutputPaths.get(out.path);
+        if (prev) {
+          globalErrors.push(`Output path collision: "${out.path}" is declared by both ${prev} and Step ${i + 1}.`);
+        } else {
+          claimedOutputPaths.set(out.path, `Step ${i + 1} (${descriptor.name})`);
+        }
+      }
+
+      upstreamOutputs.set(step.stepId, outputs);
+      compiled.push({ step, descriptor, effectiveValues, argv, outputs, errors });
+    }
+
+    if (this._steps.length === 0) {
+      globalErrors.push("Add at least one step to the pipeline.");
+    }
+    return { compiled, globalErrors };
+  }
+
+  private _render(): void {
+    const { compiled, globalErrors } = this._compile();
+    this._stepsEl.replaceChildren();
+
+    const upstreamPool: { stepIdx: number; stepId: string; stepName: string; output: BridgeResolvedOutput }[] = [];
+
+    for (let i = 0; i < compiled.length; i++) {
+      const item = compiled[i];
+      const { step, descriptor } = item;
+
+      const card = document.createElement("div");
+      card.dataset.stepId = step.stepId;
+      card.style.cssText =
+        "border:1px solid var(--jp-border-color2);border-radius:6px;padding:10px 12px;background:var(--jp-layout-color0);display:flex;flex-direction:column;gap:8px;";
+
+      const head = document.createElement("div");
+      head.style.cssText = "display:flex;align-items:center;justify-content:space-between;gap:8px;";
+      const title = document.createElement("div");
+      title.style.cssText = "font-weight:600;font-size:13px;";
+      const badge = step.status !== "idle" ? ` [${step.status}]` : "";
+      title.textContent = `Step ${i + 1}: ${descriptor.name} (${descriptor["container-image"].image})${badge}`;
+
+      const moveBtns = document.createElement("div");
+      moveBtns.style.cssText = "display:flex;gap:4px;";
+      const removeBtn = document.createElement("button");
+      removeBtn.type = "button";
+      removeBtn.textContent = "Remove";
+      removeBtn.style.cssText = BTN_CSS;
+      removeBtn.disabled = this._running;
+      removeBtn.addEventListener("click", () => {
+        this._steps.splice(i, 1);
+        this._render();
+      });
+      moveBtns.append(removeBtn);
+      head.append(title, moveBtns);
+      card.append(head);
+
+      const grid = document.createElement("div");
+      grid.style.cssText = "display:grid;grid-template-columns:repeat(auto-fill,minmax(240px,1fr));gap:8px;";
+
+      for (const inp of descriptor.inputs) {
+        grid.append(this._renderStepInput(step, inp, upstreamPool));
+      }
+      card.append(grid);
+
+      if (item.outputs.length) {
+        const outEl = document.createElement("div");
+        outEl.style.cssText = "font-size:11px;color:var(--jp-ui-font-color2);";
+        outEl.textContent = `Declared outputs: ${item.outputs.map((o) => o.kind === "stdout" ? `${o.name} (stdout)` : o.path).join(", ")}`;
+        card.append(outEl);
+      }
+
+      if (item.errors.length) {
+        const errEl = document.createElement("div");
+        errEl.style.cssText = "font-size:11px;color:#ff6b6b;";
+        errEl.textContent = item.errors.join(" · ");
+        card.append(errEl);
+      }
+
+      this._stepsEl.append(card);
+
+      for (const out of item.outputs) {
+        if (out.kind !== "stdout" && out.path) {
+          upstreamPool.push({
+            stepIdx: i,
+            stepId: step.stepId,
+            stepName: descriptor.name,
+            output: out,
+          });
+        }
+      }
+    }
+
+    const previewLines: string[] = [];
+    for (let i = 0; i < compiled.length; i++) {
+      const c = compiled[i];
+      if (c.argv.length) {
+        previewLines.push(`# Step ${i + 1}: ${c.descriptor.name} (${c.descriptor["container-image"].image})`);
+        previewLines.push(c.argv.map(shellQuote).join(" "));
+      } else {
+        previewLines.push(`# Step ${i + 1}: ${c.descriptor.name} — incomplete`);
+      }
+    }
+    if (globalErrors.length) {
+      previewLines.push("", ...globalErrors.map((e) => `ERROR: ${e}`));
+    }
+    this._previewEl.textContent = previewLines.join("\n");
+  }
+
+  private _renderStepInput(
+    step: PipelineStep,
+    inp: BridgeToolInput,
+    upstreamPool: { stepIdx: number; stepId: string; stepName: string; output: BridgeResolvedOutput }[],
+  ): HTMLDivElement {
+    const box = document.createElement("div");
+    box.style.cssText = "display:flex;flex-direction:column;gap:3px;";
+    const label = document.createElement("label");
+    label.style.cssText = "font-size:11px;font-weight:600;";
+    label.textContent = inp.optional ? `${inp.name} (optional)` : inp.name;
+    box.append(label);
+
+    if (inp.type === "Flag") {
+      const wrap = document.createElement("label");
+      wrap.style.cssText = "display:inline-flex;align-items:center;gap:5px;font-size:12px;cursor:pointer;";
+      const cb = document.createElement("input");
+      cb.type = "checkbox";
+      cb.checked = Boolean(step.values[inp.id]);
+      cb.disabled = this._running;
+      cb.addEventListener("change", () => {
+        step.values[inp.id] = cb.checked;
+        this._render();
+      });
+      wrap.append(cb, document.createTextNode(inp["command-line-flag"] || inp.name));
+      box.append(wrap);
+      return box;
+    }
+
+    if (inp.type === "File") {
+      const sel = document.createElement("select");
+      sel.setAttribute("aria-label", `${step.stepId} ${inp.name}`);
+      sel.style.cssText = FIELD_CSS;
+      sel.disabled = this._running;
+
+      const blank = document.createElement("option");
+      blank.value = "";
+      blank.textContent = inp.optional ? "— None (optional) —" : "— Choose input —";
+      sel.append(blank);
+
+      const compatUpstream = upstreamPool.filter((u) => {
+        if (!inp.accept?.length) return true;
+        return inp.accept.some((ext) => u.output.path.toLowerCase().endsWith(ext.toLowerCase()));
+      });
+      if (compatUpstream.length) {
+        const grp = document.createElement("optgroup");
+        grp.label = "Upstream step outputs";
+        for (const u of compatUpstream) {
+          const opt = document.createElement("option");
+          opt.value = `step:${u.stepId}:${u.output.id}`;
+          opt.textContent = `Step ${u.stepIdx + 1} (${u.stepName}) → ${u.output.path}`;
+          grp.append(opt);
+        }
+        sel.append(grp);
+      }
+
+      const compatFiles = this._workspaceItems.filter((item) => {
+        if (!inp.accept?.length) return true;
+        return !item.dir && inp.accept.some((ext) => item.path.toLowerCase().endsWith(ext.toLowerCase()));
+      });
+      if (compatFiles.length) {
+        const grp = document.createElement("optgroup");
+        grp.label = "/data files";
+        for (const f of compatFiles) {
+          const opt = document.createElement("option");
+          opt.value = `file:${f.path}`;
+          opt.textContent = f.dir ? `${f.path}/` : f.path;
+          grp.append(opt);
+        }
+        sel.append(grp);
+      }
+
+      const binding = step.bindings[inp.id];
+      if (binding) {
+        const want = `step:${binding.fromStepId}:${binding.outputId}`;
+        sel.value = want;
+      } else if (typeof step.values[inp.id] === "string" && step.values[inp.id]) {
+        const want = `file:${String(step.values[inp.id])}`;
+        if ([...sel.options].some((o) => o.value === want)) sel.value = want;
+      }
+
+      const textInput = document.createElement("input");
+      textInput.type = "text";
+      textInput.placeholder = "or /data relative path…";
+      textInput.style.cssText = FIELD_CSS;
+      textInput.disabled = this._running;
+      textInput.value = binding ? "" : String(step.values[inp.id] ?? "");
+
+      sel.addEventListener("change", () => {
+        const v = sel.value;
+        if (v.startsWith("step:")) {
+          const [, fromStepId, outputId] = v.split(":");
+          step.bindings[inp.id] = { fromStepId, outputId };
+          delete step.values[inp.id];
+        } else if (v.startsWith("file:")) {
+          delete step.bindings[inp.id];
+          step.values[inp.id] = v.slice(5);
+        } else {
+          delete step.bindings[inp.id];
+          delete step.values[inp.id];
+        }
+        this._render();
+      });
+
+      textInput.addEventListener("change", () => {
+        const trimmed = textInput.value.trim();
+        delete step.bindings[inp.id];
+        step.values[inp.id] = trimmed || undefined;
+        this._render();
+      });
+
+      box.append(sel, textInput);
+      return box;
+    }
+
+    if (inp["value-choices"]?.length) {
+      const sel = document.createElement("select");
+      sel.style.cssText = FIELD_CSS;
+      sel.disabled = this._running;
+      if (inp.optional) sel.append(new Option("(default)", ""));
+      for (const ch of inp["value-choices"]) {
+        const opt = new Option(String(ch), String(ch));
+        if (String(step.values[inp.id] ?? "") === String(ch)) opt.selected = true;
+        sel.append(opt);
+      }
+      sel.addEventListener("change", () => {
+        step.values[inp.id] = sel.value || undefined;
+        this._render();
+      });
+      box.append(sel);
+      return box;
+    }
+
+    const input = document.createElement("input");
+    input.type = inp.type === "Number" ? "number" : "text";
+    if (inp.type === "Number") input.step = "any";
+    input.style.cssText = FIELD_CSS;
+    input.disabled = this._running;
+    input.value = step.values[inp.id] !== undefined ? String(step.values[inp.id]) : "";
+    input.addEventListener("change", () => {
+      const raw = input.value.trim();
+      step.values[inp.id] = raw === "" ? undefined : inp.type === "Number" ? Number(raw) : raw;
+      this._render();
+    });
+    box.append(input);
+    return box;
+  }
+
+  private _appendLog(chunk: string): void {
+    const next = (this._logEl.textContent ?? "") + chunk;
+    this._logEl.textContent = next.length > 65536 ? next.slice(-65536) : next;
+    this._logEl.scrollTop = this._logEl.scrollHeight;
+  }
+
+  private async _runPipeline(): Promise<void> {
+    if (this._running) return;
+    const { compiled, globalErrors } = this._compile();
+    const allErrors = [...globalErrors, ...compiled.flatMap((c, i) => c.errors.map((e) => `Step ${i + 1}: ${e}`))];
+    if (allErrors.length) {
+      void showErrorMessage("Pipeline Validation Error", allErrors.join("\n"));
+      return;
+    }
+
+    this._running = true;
+    this._abortRequested = false;
+    this._runBtn.disabled = true;
+    this._exportBtn.disabled = true;
+    this._cancelBtn.hidden = false;
+    for (const c of compiled) c.step.status = "idle";
+    this._logEl.textContent = `Running ${compiled.length}-step pipeline…\n`;
+    this._render();
+
+    const bridge = getBridge();
+    const producedNiftis: string[] = [];
+
+    try {
+      for (let i = 0; i < compiled.length; i++) {
+        if (this._abortRequested) {
+          compiled[i].step.status = "cancelled";
+          break;
+        }
+        const item = compiled[i];
+        item.step.status = "running";
+        this._render();
+        this._appendLog(`\n=== Step ${i + 1}/${compiled.length}: ${item.descriptor.name} ===\n`);
+
+        const res = await bridge.runToolDescriptor(
+          item.step.descriptorId,
+          item.effectiveValues,
+          (chunk) => this._appendLog(chunk),
+          (cancel) => { this._cancelCurrent = cancel; },
+        );
+        item.step.lastBuild = res.build;
+        item.step.lastViaWasm = res.viaWasm;
+        item.step.lastSource = res.source;
+
+        if (res.aborted || this._abortRequested) {
+          item.step.status = "cancelled";
+          this._appendLog(`\nStep ${i + 1} cancelled.\n`);
+          break;
+        }
+        if (res.exitCode !== 0) {
+          item.step.status = "error";
+          this._appendLog(`\nStep ${i + 1} failed with exit code ${res.exitCode}.\n`);
+          break;
+        }
+
+        // Verify every declared non-stdout output was freshly produced/updated by this step
+        // (reported by the host runner's pre/post workspace diff, rejecting stale pre-existing files
+        // and empty pre-created directories).
+        const producedSet = new Set(res.outputs);
+        const missingOutputs: string[] = [];
+        for (const out of item.outputs) {
+          if (out.kind === "stdout" || !out.path) continue;
+          const cleanOut = out.path.replace(/^\/+|\/+$/g, "");
+          if (producedSet.has(cleanOut)) {
+            if (out.kind === "nifti") producedNiftis.push(cleanOut);
+          } else {
+            missingOutputs.push(cleanOut);
+          }
+        }
+        if (missingOutputs.length) {
+          item.step.status = "error";
+          this._appendLog(`\nStep ${i + 1} exited 0 but did not produce expected output(s): ${missingOutputs.join(", ")}\n`);
+          break;
+        }
+
+        item.step.status = "done";
+        this._appendLog(`\nStep ${i + 1} completed (${res.viaWasm ? "WebAssembly" : (res.build ?? item.descriptor["container-image"].image)}).\n`);
+      }
+
+      await this._app.commands.execute("filebrowser:refresh").catch(() => {});
+      await this._refreshWorkspaceFiles();
+
+      const lastNifti = producedNiftis.at(-1);
+      if (lastNifti && compiled.every((c) => c.step.status === "done")) {
+        this._appendLog(`\nPipeline finished. Opening ${lastNifti} in NiiVue…\n`);
+        await this._app.commands.execute("docmanager:open", { path: lastNifti, factory: "NiiVue" });
+      }
+    } catch (err) {
+      const isAbort = this._abortRequested || (err instanceof DOMException && err.name === "AbortError");
+      for (const c of compiled) {
+        if (c.step.status === "running") c.step.status = isAbort ? "cancelled" : "error";
+      }
+      if (isAbort) {
+        this._appendLog("\nPipeline cancelled.\n");
+      } else {
+        this._appendLog(`\nPipeline error: ${errorMessage(err)}\n`);
+        void showErrorMessage("Pipeline Error", errorMessage(err));
+      }
+    } finally {
+      this._running = false;
+      this._cancelCurrent = undefined;
+      this._cancelBtn.hidden = true;
+      this._runBtn.disabled = false;
+      this._exportBtn.disabled = false;
+      this._render();
+    }
+  }
+
+  private async _exportNotebook(): Promise<void> {
+    const { compiled, globalErrors } = this._compile();
+    const allErrors = [...globalErrors, ...compiled.flatMap((c, i) => c.errors.map((e) => `Step ${i + 1}: ${e}`))];
+    if (allErrors.length) {
+      void showErrorMessage("Cannot Export Pipeline Notebook", allErrors.join("\n"));
+      return;
+    }
+
+    const bridge = getBridge();
+    const rawName = (this._nameInput.value.trim() || "neurodesk_pipeline").replace(/[^A-Za-z0-9._-]+/g, "_");
+    const baseName = rawName.endsWith(".ipynb") ? rawName : `${rawName}.ipynb`;
+
+    // Resolve concrete dated build IDs from previous runs or an already-loaded CVMFS catalog
+    // (without forcing a VM boot if the catalog is not yet loaded).
+    // Exported notebooks replay via `module.load(...)`, so every step must have a concrete
+    // dated build ID for `pinned: true` (WASM-only steps without a resolved build emit aliases).
+    const resolvedBuilds = compiled.map((c) =>
+      c.step.lastBuild ?? bridge.knownBuild(c.descriptor["container-image"].image),
+    );
+    const allPinned = resolvedBuilds.every((b) => Boolean(b));
+
+    // Primary container pin: prefer the first container-backed step (or first step's image).
+    const primaryIdx = Math.max(0, compiled.findIndex((c) => !c.step.lastViaWasm));
+    const primaryStep = compiled[primaryIdx];
+    const primaryBuild = resolvedBuilds[primaryIdx];
+    const primaryPin: Record<string, string> = {
+      tool: primaryStep.descriptor["container-image"].image,
+    };
+    if (primaryBuild) primaryPin.build = primaryBuild;
+
+    const cells: object[] = [
+      {
+        id: makeCellId("md", 0),
+        cell_type: "markdown",
+        metadata: {},
+        source: [
+          `# ${rawName.replace(/\.ipynb$/, "")}\n\n`,
+          `Generated by **Neurodesk Visual Pipeline Builder** (${compiled.length} steps, working directory \`/data\`).\n\n`,
+          ...(allPinned
+            ? []
+            : ["> **Note:** One or more steps were exported before running or loading the CVMFS catalog, so they reference tool aliases rather than immutable dated build IDs. Run the pipeline once or load the CVMFS catalog before exporting to pin exact build IDs.\n\n"]),
+          ...compiled.map((c, idx) => {
+            const pinned = resolvedBuilds[idx];
+            const backend = c.step.lastViaWasm
+              ? `${c.descriptor["container-image"].image} *(WebAssembly)*`
+              : pinned
+                ? pinned
+                : `${c.descriptor["container-image"].image} *(alias)*`;
+            return `${idx + 1}. **${c.descriptor.name}** (\`${backend}\`) — \`${c.argv.map(shellQuote).join(" ")}\`\n`;
+          }),
+        ],
+      },
+    ];
+
+    const niftiOutputs: string[] = [];
+    for (let i = 0; i < compiled.length; i++) {
+      const c = compiled[i];
+      const target = resolvedBuilds[i] || c.descriptor["container-image"].image;
+      cells.push({
+        id: makeCellId("code", i + 1),
+        cell_type: "code",
+        execution_count: null,
+        metadata: {},
+        outputs: [],
+        source: [
+          `# Step ${i + 1}: ${c.descriptor.name}\n`,
+          "import os, subprocess\n",
+          "import module\n",
+          "os.chdir('/data')\n",
+          `module.load(${JSON.stringify(target)})\n`,
+          `subprocess.run(${JSON.stringify(c.argv)}, cwd='/data', check=True)\n`,
+        ],
+      });
+      for (const out of c.outputs) {
+        if (out.kind === "nifti" && out.path) niftiOutputs.push(out.path);
+      }
+    }
+
+    if (niftiOutputs.length) {
+      const last = niftiOutputs[niftiOutputs.length - 1];
+      cells.push({
+        id: makeCellId("code", compiled.length + 1),
+        cell_type: "code",
+        execution_count: null,
+        metadata: {},
+        outputs: [],
+        source: [
+          "from ipyniivue import NiiVue\n",
+          "nv = NiiVue(height=420)\n",
+          `nv.load_volumes([{"path": ${JSON.stringify(`/data/${last}`)}}])\n`,
+          "nv\n",
+        ],
+      });
+    }
+
+    const notebook = {
+      nbformat: 4,
+      nbformat_minor: 5,
+      metadata: {
+        kernelspec: {
+          name: "neurodesk-python",
+          display_name: "Neurodesk Container (Python)",
+          language: "python",
+        },
+        language_info: { name: "python" },
+        neurodesk: primaryPin,
+        neurodesk_pipeline: {
+          version: 1,
+          cwd: "/data",
+          pinned: allPinned,
+          steps: compiled.map((c, idx) => ({
+            step: idx + 1,
+            descriptorId: c.step.descriptorId,
+            name: c.descriptor.name,
+            image: c.descriptor["container-image"].image,
+            build: resolvedBuilds[idx] ?? null,
+            viaWasm: Boolean(c.step.lastViaWasm),
+            argv: c.argv,
+            outputs: c.outputs,
+          })),
+        },
+      },
+      cells,
+    };
+
+    try {
+      const filename = await bridge.unique("", baseName);
+      await bridge.write(filename, new TextEncoder().encode(JSON.stringify(notebook, null, 2)));
+      await this._app.commands.execute("filebrowser:refresh").catch(() => {});
+      await this._app.commands.execute("docmanager:open", { path: filename });
+      this._appendLog(`\nExported reproducible pinned notebook: /data/${filename}\n`);
+    } catch (err) {
+      void showErrorMessage("Export Notebook Failed", errorMessage(err));
+    }
+  }
+}
+
+export const neurodeskPipelinePlugin: JupyterFrontEndPlugin<void> = {
+  id: "@neurodesk/jupyterlite-extension:pipeline-builder",
+  description: "Visual multi-step Boutiques pipeline builder exporting container-pinned notebooks.",
+  autoStart: true,
+  optional: [ICommandPalette, ILauncher],
+  activate: (
+    app: JupyterFrontEnd,
+    palette: ICommandPalette | null,
+    launcher: ILauncher | null,
+  ) => {
+    app.commands.addCommand(CMD_OPEN_PIPELINE_BUILDER, {
+      label: "Visual Pipeline Builder",
+      caption: "Chain Neurodesk tools and export a reproducible container-pinned notebook",
+      execute: () => {
+        const content = new PipelineBuilderWidget(app);
+        const widget = new MainAreaWidget({ content });
+        widget.id = `neurodesk-pipeline-${Date.now()}`;
+        widget.title.label = "Pipeline Builder";
+        widget.title.closable = true;
+        app.shell.add(widget, "main");
+        app.shell.activateById(widget.id);
+      },
+    });
+
+    palette?.addItem({ command: CMD_OPEN_PIPELINE_BUILDER, category: "Neurodesk" });
+    launcher?.add({ command: CMD_OPEN_PIPELINE_BUILDER, category: "Neurodesk", rank: 4 });
+  },
+};

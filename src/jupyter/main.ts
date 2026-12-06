@@ -4,7 +4,9 @@ import type { HostCommandContext, Pty } from "unkernel";
 import { MemoryFs } from "unkernel/web";
 import type {
   BridgeBidsInspection,
+  BridgeBudgetResult,
   BridgeCacheBudgetPreset,
+  BridgeContainerSourceMode,
   BridgeCrosshairSyncMessage,
   BridgeDicomResult,
   BridgeExecuteOptions,
@@ -12,6 +14,7 @@ import type {
   BridgeOpenNeuroDataset,
   BridgeOpenNeuroListing,
   BridgePruneResult,
+  BridgeResolvedOutput,
   BridgeStorageSummary,
   BridgeTerminalHandle,
   BridgeToolDescriptor,
@@ -25,7 +28,7 @@ import type {
 } from "../../jupyter/src/bridge.ts";
 import { formatSize, Workspace } from "../app/files.ts";
 import { bootContainerKernel } from "../container/boot.ts";
-import { buildArgv, type Descriptor, type Values } from "../container/descriptor.ts";
+import { buildArgv, resolveOutputs, type Values } from "../container/descriptor.ts";
 import { dataladWorkspaceCommand, fetchCommand, planDownload } from "../container/fetchers.ts";
 import { FolderFs } from "../container/folder.ts";
 import { guestUrl, serveGuest } from "../container/guest.ts";
@@ -37,11 +40,7 @@ import { wasmTools } from "../container/wasm.ts";
 import { DiskCache } from "../cvmfs/cache.ts";
 import { ensureIsolation } from "../cpus.ts";
 import { repository } from "../repository.ts";
-import dcm2niixJson from "../tools/dcm2niix.json";
-import fslBetJson from "../tools/fsl-bet.json";
-import fslFastJson from "../tools/fsl-fast.json";
-import fslFlirtJson from "../tools/fsl-flirt.json";
-import niimathJson from "../tools/niimath.json";
+import { findToolDescriptor, TOOL_DESCRIPTORS } from "../tools/registry.ts";
 import { addViewSwitcher } from "../views.ts";
 import { inspectLocalBids } from "./bids-check.ts";
 import { bootstrapFromUrl, loadSampleMni152 } from "./bootstrap.ts";
@@ -50,11 +49,14 @@ import { exportWorkspaceArchive } from "./export.ts";
 import ipyniivueSource from "./ipyniivue_shim.py?raw";
 import { downloadOpenNeuroFile, listOpenNeuroDataset, searchOpenNeuro } from "./openneuro.ts";
 import {
+  clearArchiveRangeCache,
   clearCvmfsDiskCache,
+  getContainerSourceMode,
   getStorageSummary,
   isOpfsSupported,
   OpfsPersistence,
   pruneCvmfsDiskCache,
+  setContainerSourceMode,
   setCvmfsBudgetPreset,
 } from "../storage/opfs.ts";
 import preludeTemplate from "./prelude.py?raw";
@@ -86,13 +88,6 @@ const opfs = new OpfsPersistence(workspace, {
 addViewSwitcher(headerLeft, "jupyter", $("h1"), {
   beforeNavigate: () => opfs.beforeNavigate(),
 });
-const TOOL_DESCRIPTORS: Descriptor[] = [
-  niimathJson as unknown as Descriptor,
-  fslBetJson as unknown as Descriptor,
-  fslFlirtJson as unknown as Descriptor,
-  fslFastJson as unknown as Descriptor,
-  dcm2niixJson as unknown as Descriptor,
-];
 const dirMtimes = new Map<string, number>();
 const mountListeners = new Set<(folderName: string) => void>();
 const crosshairListeners = new Set<(msg: BridgeCrosshairSyncMessage) => void>();
@@ -337,6 +332,7 @@ async function ensureRuntime(): Promise<ContainerRuntime> {
         workspace: workspace.memory,
         fetch: countingFetch(reportTraffic),
         disk,
+        containerSource: getContainerSourceMode(),
         boot: (mounts) => bootContainerKernel({ mounts, log: () => {} }),
       });
     } catch (error) {
@@ -462,6 +458,20 @@ async function getModuleSystem(run: ContainerRuntime): Promise<ModuleSystem> {
   return moduleSystem;
 }
 
+function resolveKnownBuild(requested?: string): string | undefined {
+  if (!catalog) return undefined;
+  const target = requested?.trim() || selectedContainer || DEFAULT_CONTAINER;
+  if (catalog.has(target)) {
+    const builds = catalog.get(target)!;
+    if (builds.length > 0) return builds[0].id;
+  }
+  for (const builds of catalog.values()) {
+    const exact = builds.find((b) => b.id === target);
+    if (exact) return exact.id;
+  }
+  return undefined;
+}
+
 async function resolveBuild(requested?: string): Promise<string> {
   const run = await ensureRuntime();
   const tools = catalog ?? await run.tools();
@@ -513,6 +523,10 @@ const bridge: NeurodeskBridge = {
     return workspace.read(normalizePath(path));
   },
 
+  async readRange(path: string, offset: number, length: number): Promise<Uint8Array> {
+    return workspace.readRange(normalizePath(path), offset, length);
+  },
+
   async write(path: string, bytes: Uint8Array): Promise<void> {
     // Copy across iframe realm so unkernel/FolderFs sees a parent-realm Uint8Array.
     await workspace.write(normalizePath(path), new Uint8Array(bytes));
@@ -557,6 +571,8 @@ const bridge: NeurodeskBridge = {
     }
     if (!catalog) renderInitialSelect();
   },
+
+  knownBuild: resolveKnownBuild,
 
   resolveBuild,
 
@@ -646,14 +662,39 @@ const bridge: NeurodeskBridge = {
     return getStorageSummary(repository, opfs, activeDiskCache);
   },
 
-  async setCvmfsBudget(preset: BridgeCacheBudgetPreset): Promise<BridgeStorageSummary> {
+  async clearArchiveRanges(): Promise<BridgeStorageSummary> {
+    await clearArchiveRangeCache();
+    return getStorageSummary(repository, opfs, activeDiskCache);
+  },
+
+  async setCvmfsBudget(preset: BridgeCacheBudgetPreset): Promise<BridgeBudgetResult> {
     if (preset !== "auto" && preset !== "1g" && preset !== "4g" && preset !== "unlimited") {
       throw new Error(`Invalid CVMFS budget preset: ${String(preset)}`);
     }
     setCvmfsBudgetPreset(preset);
-    if (preset !== "unlimited") {
-      await pruneCvmfsDiskCache(repository, activeDiskCache).catch(() => undefined);
+    let pruneNote = "Budget saved.";
+    if (preset === "unlimited") {
+      pruneNote = "Budget saved: unlimited.";
+    } else {
+      try {
+        const res = await pruneCvmfsDiskCache(repository, activeDiskCache);
+        pruneNote = res.evictedCount > 0
+          ? `Budget saved. Pruned ${res.evictedCount} object(s) (${formatSize(res.evictedBytes)}).`
+          : "Budget saved. Cache is within budget.";
+      } catch (err) {
+        pruneNote = `Budget saved, but immediate prune failed: ${errorText(err)}`;
+      }
     }
+    const summary = await getStorageSummary(repository, opfs, activeDiskCache);
+    return { summary, pruneNote };
+  },
+
+  async setContainerSource(mode: BridgeContainerSourceMode): Promise<BridgeStorageSummary> {
+    if (mode !== "cvmfs" && mode !== "auto") {
+      throw new Error(`Invalid container source mode: ${String(mode)}`);
+    }
+    setContainerSourceMode(mode);
+    runningRuntime?.setContainerSource(mode);
     return getStorageSummary(repository, opfs, activeDiskCache);
   },
 
@@ -735,25 +776,207 @@ const bridge: NeurodeskBridge = {
     return TOOL_DESCRIPTORS.map((d) => structuredClone(d) as BridgeToolDescriptor);
   },
 
-  buildToolArgv(name: string, values: Values): string[] {
-    const descriptor = TOOL_DESCRIPTORS.find((d) => d.name === name);
-    if (!descriptor) throw new Error(`Unknown tool descriptor "${name}".`);
+  buildToolArgv(idOrName: string, values: Values): string[] {
+    const descriptor = findToolDescriptor(idOrName);
+    if (!descriptor) throw new Error(`Unknown tool descriptor "${idOrName}".`);
     return buildArgv(descriptor, values);
   },
 
+  resolveToolOutputs(idOrName: string, values: Values): BridgeResolvedOutput[] {
+    const descriptor = findToolDescriptor(idOrName);
+    if (!descriptor) throw new Error(`Unknown tool descriptor "${idOrName}".`);
+    return resolveOutputs(descriptor, values);
+  },
+
   async runToolDescriptor(
-    name: string,
+    idOrName: string,
     values: Values,
     onOutput?: (text: string) => void,
+    registerCancel?: (cancel: () => void) => void,
   ): Promise<BridgeToolRunResult> {
-    const descriptor = TOOL_DESCRIPTORS.find((d) => d.name === name);
-    if (!descriptor) throw new Error(`Unknown tool descriptor "${name}".`);
+    const descriptor = findToolDescriptor(idOrName);
+    if (!descriptor) throw new Error(`Unknown tool descriptor "${idOrName}".`);
     const argv = buildArgv(descriptor, values);
+    const declared = resolveOutputs(descriptor, values);
     const emit = (text: string) => {
       try { onOutput?.(text); } catch {}
     };
+    const controller = new AbortController();
+    try { registerCancel?.(() => controller.abort()); } catch {}
 
-    // Ensure validated workspace output directory exists for dcm2niix BEFORE choosing backend.
+    const raceAbort = <T>(promise: Promise<T>): Promise<T> => {
+      if (controller.signal.aborted) {
+        // Attach a no-op rejection handler so an already-started promise cannot surface as unhandled.
+        void promise.catch(() => {});
+        return Promise.reject(new DOMException("Aborted", "AbortError"));
+      }
+      return new Promise<T>((resolve, reject) => {
+        const onAbort = () => reject(new DOMException("Aborted", "AbortError"));
+        controller.signal.addEventListener("abort", onAbort, { once: true });
+        promise.then(
+          (v) => { controller.signal.removeEventListener("abort", onAbort); resolve(v); },
+          (e) => { controller.signal.removeEventListener("abort", onAbort); reject(e); },
+        );
+      });
+    };
+
+    const abortedResult = (viaWasm: boolean, source: "wasm" | "cvmfs" | "stream" | "saved" | "local", build?: string): BridgeToolRunResult => ({
+      exitCode: 130,
+      argv,
+      outputs: [],
+      resolvedOutputs: declared,
+      viaWasm,
+      build,
+      source,
+      aborted: true,
+    });
+
+    type PreSnap = { exists: boolean; dir: boolean; symlink: boolean; size: number; mtimeMs: number; children?: Map<string, string> };
+    const snapDirFiles = async (dirPath: string): Promise<Map<string, string>> => {
+      const files = new Map<string, string>();
+      const walk = async (cur: string, depth: number) => {
+        if (controller.signal.aborted) throw new DOMException("Aborted", "AbortError");
+        let entries;
+        try {
+          entries = await raceAbort(workspace.list(cur));
+        } catch (err) {
+          if (controller.signal.aborted || (err instanceof DOMException && err.name === "AbortError")) {
+            throw err;
+          }
+          return;
+        }
+        for (const e of entries) {
+          if (controller.signal.aborted) throw new DOMException("Aborted", "AbortError");
+          if (e.dir) {
+            if (depth < 4) await walk(e.path, depth + 1);
+          } else if (!e.symlink) {
+            files.set(e.path, `${e.size ?? 0}:${e.mtimeMs ?? 0}`);
+          }
+        }
+      };
+      await walk(dirPath, 0);
+      return files;
+    };
+
+    const captureOutputSnaps = async (): Promise<Map<string, PreSnap>> => {
+      const snaps = new Map<string, PreSnap>();
+      for (const out of declared) {
+        if (controller.signal.aborted) throw new DOMException("Aborted", "AbortError");
+        if (out.kind === "stdout" || !out.path) continue;
+        const clean = normalizePath(out.path);
+        try {
+          const st = await raceAbort(bridge.stat(clean));
+          snaps.set(clean, {
+            exists: true,
+            dir: st.dir,
+            symlink: Boolean(st.symlink),
+            size: st.size,
+            mtimeMs: st.mtimeMs,
+            children: st.dir ? await snapDirFiles(clean) : undefined,
+          });
+        } catch (err) {
+          if (controller.signal.aborted || (err instanceof DOMException && err.name === "AbortError")) {
+            throw err;
+          }
+          snaps.set(clean, { exists: false, dir: false, symlink: false, size: 0, mtimeMs: 0 });
+        }
+      }
+      return snaps;
+    };
+
+    if (controller.signal.aborted) {
+      return abortedResult(false, "cvmfs");
+    }
+
+    // Prefer in-browser WebAssembly fast path (niimath, dcm2niix) with zero Linux VM boot.
+    const wasmTool = wasmTools.find((t) => t.commands.includes(argv[0]));
+    if (wasmTool) {
+      // Ensure validated workspace output directory exists for dcm2niix before running WASM.
+      if (argv[0] === "dcm2niix") {
+        const oIdx = argv.indexOf("-o");
+        const outDir = oIdx >= 0 ? argv[oIdx + 1] : undefined;
+        if (outDir) {
+          const clean = normalizePath(outDir);
+          if (!clean || outDir.startsWith("/") || clean.split("/").some((p) => p === "." || p === "..")) {
+            throw new Error("dcm2niix output directory must be a relative path inside /data.");
+          }
+          if (!(await workspace.exists(clean))) {
+            await ensureParentDirs(`${clean}/_`);
+            await workspace.mkdir(clean);
+            stableDirMtime(clean, Date.now());
+          }
+        }
+      }
+      if (controller.signal.aborted) {
+        return abortedResult(true, "wasm");
+      }
+      let wasmResult;
+      try {
+        wasmResult = await raceAbort(wasmTool.run({
+          args: argv.slice(1),
+          cwd: "/data",
+          files: workspace,
+          stdout: async (text) => emit(text),
+          stderr: async (text) => emit(text),
+          signal: controller.signal,
+        }));
+      } catch (err) {
+        if (controller.signal.aborted || (err instanceof DOMException && err.name === "AbortError")) {
+          return abortedResult(true, "wasm");
+        }
+        throw err;
+      }
+      if (controller.signal.aborted) {
+        return abortedResult(true, "wasm");
+      }
+      if (wasmResult) {
+        const writtenSet = new Set<string>();
+        const outputs: string[] = [];
+        for (const [outPath, bytes] of wasmResult.outputs) {
+          const clean = normalizePath(outPath);
+          await ensureParentDirs(clean);
+          await workspace.write(clean, bytes);
+          writtenSet.add(clean);
+          outputs.push(clean);
+        }
+        // Include declared output directories that actually received newly written files.
+        for (const out of declared) {
+          if (out.kind === "dir" && out.path) {
+            const clean = normalizePath(out.path);
+            const prefix = `${clean}/`;
+            if ([...writtenSet].some((p) => p.startsWith(prefix)) && !outputs.includes(clean)) {
+              outputs.push(clean);
+            }
+          }
+        }
+        return {
+          exitCode: wasmResult.exitCode,
+          argv,
+          outputs,
+          resolvedOutputs: declared,
+          viaWasm: true,
+          source: "wasm",
+          aborted: controller.signal.aborted,
+        };
+      }
+    }
+
+    let build: string;
+    let run: ContainerRuntime;
+    try {
+      build = await raceAbort(resolveBuild(descriptor["container-image"].image));
+      run = await raceAbort(ensureRuntime());
+      // Prepare the container root before snapshotting so concurrent writes during VM/CVMFS
+      // boot cannot be mistakenly credited to the command's own execution.
+      await raceAbort(run.prepare(build));
+    } catch (err) {
+      if (controller.signal.aborted || (err instanceof DOMException && err.name === "AbortError")) {
+        return abortedResult(false, "cvmfs");
+      }
+      throw err;
+    }
+
+    // Ensure validated workspace output directory exists for dcm2niix container fallback.
     if (argv[0] === "dcm2niix") {
       const oIdx = argv.indexOf("-o");
       const outDir = oIdx >= 0 ? argv[oIdx + 1] : undefined;
@@ -770,40 +993,84 @@ const bridge: NeurodeskBridge = {
       }
     }
 
-    // Prefer in-browser WebAssembly fast path (niimath, dcm2niix) with zero Linux VM boot.
-    const wasmTool = wasmTools.find((t) => t.commands.includes(argv[0]));
-    if (wasmTool) {
-      const controller = new AbortController();
-      const wasmResult = await wasmTool.run({
-        args: argv.slice(1),
-        cwd: "/data",
-        files: workspace,
-        stdout: async (text) => emit(text),
-        stderr: async (text) => emit(text),
-        signal: controller.signal,
-      });
-      if (wasmResult) {
-        const outputs: string[] = [];
-        for (const [outPath, bytes] of wasmResult.outputs) {
-          const clean = normalizePath(outPath);
-          await ensureParentDirs(clean);
-          await workspace.write(clean, bytes);
-          outputs.push(clean);
-        }
-        return { exitCode: wasmResult.exitCode, argv, outputs, viaWasm: true };
-      }
+    if (controller.signal.aborted) {
+      return abortedResult(false, run.source(build) ?? "cvmfs", build);
     }
 
-    const build = await resolveBuild(descriptor["container-image"].image);
-    const run = await ensureRuntime();
+    let preSnaps: Map<string, PreSnap>;
+    try {
+      preSnaps = await raceAbort(captureOutputSnaps());
+    } catch (err) {
+      if (controller.signal.aborted || (err instanceof DOMException && err.name === "AbortError")) {
+        return abortedResult(false, run.source(build) ?? "cvmfs", build);
+      }
+      throw err;
+    }
+    if (controller.signal.aborted) {
+      return abortedResult(false, run.source(build) ?? "cvmfs", build);
+    }
+
     emit(`Running in container ${build}: ${argv.join(" ")}\n`);
-    const result = await run.run(build, argv);
-    if (result.stdout) emit(result.stdout);
-    if (result.stderr) emit(result.stderr);
-    const outputs = result.changed
-      .map((p) => normalizePath(p))
-      .filter(Boolean);
-    return { exitCode: result.exitCode ?? 1, argv, outputs, viaWasm: false };
+    const result = await run.runStreaming(build, argv, {
+      signal: controller.signal,
+      onStdout: emit,
+      onStderr: emit,
+    });
+
+    if (result.aborted || controller.signal.aborted) {
+      return abortedResult(false, run.source(build) ?? "cvmfs", build);
+    }
+
+    // Verify declared outputs were actually produced or updated during THIS run (rejecting
+    // stale pre-existing files, symlinks, wrong entry kinds, and empty pre-created directories).
+    const verifiedOutputs: string[] = [];
+    if (result.exitCode === 0) {
+      for (const out of declared) {
+        if (controller.signal.aborted) {
+          return abortedResult(false, run.source(build) ?? "cvmfs", build);
+        }
+        if (out.kind === "stdout" || !out.path) continue;
+        const clean = normalizePath(out.path);
+        const pre = preSnaps.get(clean);
+        try {
+          const st = await raceAbort(bridge.stat(clean));
+          if (out.kind === "dir") {
+            if (!st.dir || st.symlink) continue;
+            const postChildren = await raceAbort(snapDirFiles(clean));
+            const prevChildren = pre?.children ?? new Map<string, string>();
+            let producedAny = false;
+            for (const [childPath, sig] of postChildren) {
+              if (prevChildren.get(childPath) !== sig) {
+                producedAny = true;
+                break;
+              }
+            }
+            if (producedAny) verifiedOutputs.push(clean);
+          } else {
+            if (st.dir || st.symlink) continue;
+            const changed = !pre?.exists || pre.dir || pre.symlink || st.size !== pre.size || st.mtimeMs !== pre.mtimeMs;
+            if (changed) verifiedOutputs.push(clean);
+          }
+        } catch (err) {
+          if (controller.signal.aborted || (err instanceof DOMException && err.name === "AbortError")) {
+            return abortedResult(false, run.source(build) ?? "cvmfs", build);
+          }
+        }
+      }
+    }
+    if (controller.signal.aborted) {
+      return abortedResult(false, run.source(build) ?? "cvmfs", build);
+    }
+    return {
+      exitCode: result.exitCode ?? 1,
+      argv,
+      outputs: verifiedOutputs,
+      resolvedOutputs: declared,
+      viaWasm: false,
+      build,
+      source: run.source(build) ?? "cvmfs",
+      aborted: false,
+    };
   },
 
   tutorials(): BridgeTutorial[] {

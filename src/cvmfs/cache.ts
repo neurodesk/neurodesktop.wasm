@@ -558,23 +558,27 @@ export class DiskCache {
 
   async clear(): Promise<void> {
     if (this.closed) return;
-    if (this.touchTimer) {
-      clearTimeout(this.touchTimer);
-      this.touchTimer = undefined;
-    }
-    if (this.deferredPruneTimer) {
-      clearTimeout(this.deferredPruneTimer);
-      this.deferredPruneTimer = undefined;
-    }
-    this.pendingTouches.clear();
-    const tx = this.db.transaction(["entries", "bodies", "meta"], "readwrite");
-    await Promise.all([
-      tx.objectStore("entries").clear(),
-      tx.objectStore("bodies").clear(),
-      tx.objectStore("meta").put({ id: "stats", count: 0, bytes: 0 }),
-      tx.done,
-    ]);
-    this.writeError = "";
+    await this.runWithEvictLock(false, async () => {
+      if (this.closed) return { evictedCount: 0, evictedBytes: 0, remainingBytes: 0 };
+      if (this.touchTimer) {
+        clearTimeout(this.touchTimer);
+        this.touchTimer = undefined;
+      }
+      if (this.deferredPruneTimer) {
+        clearTimeout(this.deferredPruneTimer);
+        this.deferredPruneTimer = undefined;
+      }
+      this.pendingTouches.clear();
+      const tx = this.db.transaction(["entries", "bodies", "meta"], "readwrite");
+      await Promise.all([
+        tx.objectStore("entries").clear(),
+        tx.objectStore("bodies").clear(),
+        tx.objectStore("meta").put({ id: "stats", count: 0, bytes: 0 }),
+        tx.done,
+      ]);
+      this.writeError = "";
+      return { evictedCount: 0, evictedBytes: 0, remainingBytes: 0 };
+    });
   }
 
   close(): void {

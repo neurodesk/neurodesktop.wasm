@@ -10,7 +10,7 @@ import { ContainerRuntime } from "../container/runtime.ts";
 import { countingFetch, type TrafficStats } from "../container/traffic.ts";
 import { DiskCache } from "../cvmfs/cache.ts";
 import { repository } from "../repository.ts";
-import { isOpfsSupported, OpfsPersistence } from "../storage/opfs.ts";
+import { getContainerSourceMode, isOpfsSupported, OpfsPersistence } from "../storage/opfs.ts";
 import { registerContainers, type AppInfo, type Catalogue } from "./containers.ts";
 import { WorkspaceProvider } from "./files.ts";
 import { manifest } from "./manifest.ts";
@@ -62,6 +62,7 @@ const runtime = (async () => {
       fetch: countingFetch((stats) => reportTraffic(stats)),
       workspace: workspace.memory,
       disk,
+      containerSource: getContainerSourceMode(),
       boot: (mounts) => bootContainerKernel({ mounts, log: (message) => { log.push(message); } }),
     });
   } catch (error) {

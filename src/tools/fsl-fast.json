@@ -1,4 +1,5 @@
 {
+  "id": "fsl-fast",
   "name": "fsl fast",
   "description": "FSL FAST (FMRIB's Automated Segmentation Tool): segments a brain-extracted structural MRI into tissue classes (CSF, GM, WM) with bias-field correction.",
   "tool-version": "latest arm64 build",
@@ -20,7 +21,8 @@
       "description": "FAST writes <prefix>_seg.nii.gz and partial volume maps <prefix>_pve_*.nii.gz.",
       "type": "String",
       "value-key": "[OUT_PREFIX]",
-      "default-value": "fast_seg"
+      "default-value": "fast_seg",
+      "output": true
     },
     {
       "id": "image_type",
@@ -55,6 +57,7 @@
     }
   ],
   "output-files": [
-    { "id": "prefix", "name": "Segmentation output prefix", "path-template": "[OUT_PREFIX]" }
+    { "id": "seg", "name": "Tissue segmentation map", "path-template": "[OUT_PREFIX]_seg.nii.gz", "kind": "nifti" },
+    { "id": "restore", "name": "Bias-corrected image", "path-template": "[OUT_PREFIX]_restore.nii.gz", "kind": "nifti", "when": { "input": "bias_corrected", "truthy": true } }
   ]
 }

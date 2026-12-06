@@ -1,4 +1,5 @@
 import type { Workspace } from "../app/files.ts";
+import { ARCHIVE_RANGES_CACHE, clearArchiveRangeCache } from "../archives/ranges.ts";
 import {
   DiskCache,
   getCvmfsBudgetPreset,
@@ -8,10 +9,18 @@ import {
   type PruneResult,
 } from "../cvmfs/cache.ts";
 
-export { getCvmfsBudgetPreset, resolveBudgetBytes, setCvmfsBudgetPreset, type CacheBudgetPreset, type PruneResult };
+export {
+  clearArchiveRangeCache,
+  getCvmfsBudgetPreset,
+  resolveBudgetBytes,
+  setCvmfsBudgetPreset,
+  type CacheBudgetPreset,
+  type PruneResult,
+};
 
 const PERSIST_KEY = "neurodesk.persistData";
 const LEGACY_PERSIST_KEY = "neurodesk.jupyter.persistData";
+const CONTAINER_SOURCE_KEY = "neurodesk.containerSource";
 const OPFS_CONTAINER = "neurodesk-opfs";
 const LEGACY_OPFS_DIR = "neurodesk-data";
 const ACTIVE_POINTER_FILE = "active.txt";
@@ -27,6 +36,7 @@ const FLUSH_DEBOUNCE_MS = 120;
 const MAX_BACKOFF_MS = 15_000;
 
 export type OpfsState = "disabled" | "writing" | "readonly" | "error";
+export type ContainerSourceMode = "cvmfs" | "auto";
 
 export interface OpfsInitResult {
   state: OpfsState;
@@ -54,6 +64,8 @@ export interface StorageSummary {
   cvmfsBytes: number;
   cvmfsBudgetPreset: CacheBudgetPreset;
   cvmfsBudgetBytes?: number;
+  archiveRangeEntries: number;
+  containerSource: ContainerSourceMode;
   lastError?: string;
 }
 
@@ -112,6 +124,20 @@ export function setPersistPreference(enabled: boolean): void {
   try {
     globalThis.localStorage?.setItem(PERSIST_KEY, enabled ? "1" : "0");
     globalThis.localStorage?.removeItem(LEGACY_PERSIST_KEY);
+  } catch {}
+}
+
+export function getContainerSourceMode(): ContainerSourceMode {
+  try {
+    const raw = globalThis.localStorage?.getItem(CONTAINER_SOURCE_KEY);
+    if (raw === "auto" || raw === "cvmfs") return raw;
+  } catch {}
+  return "cvmfs";
+}
+
+export function setContainerSourceMode(mode: ContainerSourceMode): void {
+  try {
+    globalThis.localStorage?.setItem(CONTAINER_SOURCE_KEY, mode);
   } catch {}
 }
 
@@ -353,13 +379,14 @@ async function getDirHandle(
   base: FileSystemDirectoryHandle,
   parts: string[],
   create: boolean,
+  allowReplaceMismatch = true,
 ): Promise<FileSystemDirectoryHandle> {
   let cur = base;
   for (const part of parts) {
     try {
       cur = await cur.getDirectoryHandle(part, { create });
     } catch (err) {
-      if (create && err instanceof DOMException && err.name === "TypeMismatchError") {
+      if (create && allowReplaceMismatch && err instanceof DOMException && err.name === "TypeMismatchError") {
         await cur.removeEntry(part, { recursive: true });
         cur = await cur.getDirectoryHandle(part, { create: true });
       } else {
@@ -370,16 +397,21 @@ async function getDirHandle(
   return cur;
 }
 
-async function writeOpfsFile(base: FileSystemDirectoryHandle, relPath: string, bytes: Uint8Array): Promise<void> {
+async function writeOpfsFile(
+  base: FileSystemDirectoryHandle,
+  relPath: string,
+  bytes: Uint8Array,
+  allowReplaceMismatch = true,
+): Promise<void> {
   const parts = relPath.split("/").filter(Boolean);
   if (!parts.length) return;
-  const dir = await getDirHandle(base, parts.slice(0, -1), true);
+  const dir = await getDirHandle(base, parts.slice(0, -1), true, allowReplaceMismatch);
   const name = parts[parts.length - 1];
   let fileHandle: FileSystemFileHandle;
   try {
     fileHandle = await dir.getFileHandle(name, { create: true });
   } catch (err) {
-    if (err instanceof DOMException && err.name === "TypeMismatchError") {
+    if (allowReplaceMismatch && err instanceof DOMException && err.name === "TypeMismatchError") {
       await dir.removeEntry(name, { recursive: true });
       fileHandle = await dir.getFileHandle(name, { create: true });
     } else {
@@ -398,14 +430,22 @@ async function writeOpfsFile(base: FileSystemDirectoryHandle, relPath: string, b
   }
 }
 
-async function removeOpfsEntry(base: FileSystemDirectoryHandle, relPath: string): Promise<void> {
+async function removeOpfsEntry(
+  base: FileSystemDirectoryHandle,
+  relPath: string,
+  shouldAbort?: () => boolean,
+): Promise<boolean> {
   const parts = relPath.split("/").filter(Boolean);
-  if (!parts.length) return;
+  if (!parts.length) return true;
   try {
     const dir = await getDirHandle(base, parts.slice(0, -1), false);
+    // Re-check synchronously right before removeEntry so a concurrent recreate during the
+    // parent-handle await cannot delete a saved entry that is about to be replaced.
+    if (shouldAbort?.()) return false;
     await dir.removeEntry(parts[parts.length - 1], { recursive: true });
+    return true;
   } catch (err) {
-    if (isNotFoundError(err)) return;
+    if (isNotFoundError(err)) return true;
     throw err;
   }
 }
@@ -606,6 +646,7 @@ export class OpfsPersistence {
   private releaseLock: (() => void) | undefined;
 
   private readonly dirtyPaths = new Set<string>();
+  private readonly removedPaths = new Set<string>();
   private metaDirty = false;
   private flushTimer: ReturnType<typeof setTimeout> | undefined;
   private retryAttempt = 0;
@@ -857,10 +898,11 @@ export class OpfsPersistence {
     });
   }
 
-  markDirty(path: string, isMetaChange = false): void {
+  markDirty(path: string, isMetaChange = false, wasRemoved = false): void {
     if (this._state !== "writing") return;
     const rel = normalizeRel(path);
     if (!rel || isMountedTopLevel(this.workspace, rel)) return;
+    if (wasRemoved) this.removedPaths.add(rel);
     this.dirtyPaths.add(rel);
     if (isMetaChange) this.metaDirty = true;
     if (!this.stopRequested) {
@@ -872,8 +914,9 @@ export class OpfsPersistence {
     this.unsubscribe ??= this.workspace.memory.onChange((change) => {
       if (this._state !== "writing") return;
       if (change.type === "setattr") return;
-      const metaHint = change.type === "symlink" || change.type === "remove" || change.type === "rename";
-      this.markDirty(change.path, metaHint);
+      const isRemove = change.type === "remove" || change.type === "rename";
+      const metaHint = change.type === "symlink" || isRemove;
+      this.markDirty(change.path, metaHint, isRemove);
       if (change.to) this.markDirty(change.to, true);
     });
     if (!this.unhookHost) {
@@ -901,12 +944,12 @@ export class OpfsPersistence {
 
       mem.rm = ((path, opts) => {
         origRm(path, opts);
-        this.markDirty(path, true);
+        this.markDirty(path, true, true);
       }) as typeof mem.rm;
 
       mem.move = ((from, to) => {
         origMove(from, to);
-        this.markDirty(from, true);
+        this.markDirty(from, true, true);
         this.markDirty(to, true);
       }) as typeof mem.move;
 
@@ -957,6 +1000,7 @@ export class OpfsPersistence {
     return this.runLifecycle(async () => {
       setPersistPreference(false);
       this.dirtyPaths.clear();
+      this.removedPaths.clear();
       this.metaDirty = false;
       this.retryAttempt = 0;
       await this.stopMirroringAsync("disabled");
@@ -1061,22 +1105,32 @@ export class OpfsPersistence {
 
   private triggerDrain(): Promise<void> {
     if (this._state !== "writing" || this.stopRequested) return Promise.resolve();
-    if (this.dirtyPaths.size === 0 && !this.metaDirty) return Promise.resolve();
+    if (this.dirtyPaths.size === 0 && this.removedPaths.size === 0 && !this.metaDirty) return Promise.resolve();
     if (this.flushing) return this.opChain;
     this.flushing = true;
     return this.runSerialized(async () => {
       try {
-        while (this._state === "writing" && !this.stopRequested && (this.dirtyPaths.size > 0 || this.metaDirty)) {
+        while (
+          this._state === "writing"
+          && !this.stopRequested
+          && (this.dirtyPaths.size > 0 || this.removedPaths.size > 0 || this.metaDirty)
+        ) {
           const batch = [...this.dirtyPaths];
+          const removedBatch = [...this.removedPaths];
           const forceMeta = this.metaDirty;
           this.dirtyPaths.clear();
+          this.removedPaths.clear();
           this.metaDirty = false;
 
-          const ok = await this.flushBatch(batch, forceMeta);
+          const ok = await this.flushBatch(batch, removedBatch, forceMeta);
           if (!ok) {
             this.retryAttempt++;
             const backoff = Math.min(MAX_BACKOFF_MS, 400 * 2 ** Math.min(this.retryAttempt, 5));
-            if (this._state === "writing" && !this.stopRequested && (this.dirtyPaths.size > 0 || this.metaDirty)) {
+            if (
+              this._state === "writing"
+              && !this.stopRequested
+              && (this.dirtyPaths.size > 0 || this.removedPaths.size > 0 || this.metaDirty)
+            ) {
               if (!this.flushTimer) {
                 this.flushTimer = setTimeout(() => {
                   this.flushTimer = undefined;
@@ -1094,7 +1148,7 @@ export class OpfsPersistence {
           this._state === "writing"
           && !this.stopRequested
           && this.retryAttempt === 0
-          && (this.dirtyPaths.size > 0 || this.metaDirty)
+          && (this.dirtyPaths.size > 0 || this.removedPaths.size > 0 || this.metaDirty)
         ) {
           this.scheduleFlush(FLUSH_DEBOUNCE_MS);
         }
@@ -1126,29 +1180,70 @@ export class OpfsPersistence {
   private async syncSubtree(
     filesDir: FileSystemDirectoryHandle,
     relDir: string,
+    hasRecreatedRemoved: () => boolean,
   ): Promise<void> {
     if (this._state !== "writing" || isMountedTopLevel(this.workspace, relDir)) return;
-    await getDirHandle(filesDir, relDir.split("/").filter(Boolean), true);
+    await getDirHandle(filesDir, relDir.split("/").filter(Boolean), true, false);
     const fullDir = `/${relDir}`;
     for (const name of this.workspace.memory.list(fullDir)) {
       if (this._state !== "writing") return;
+      if (hasRecreatedRemoved()) throw new DOMException("Concurrent entry recreation", "TypeMismatchError");
       const childRel = `${relDir}/${name}`;
       if (isMountedTopLevel(this.workspace, childRel)) continue;
       const full = `/${childRel}`;
       const st = this.workspace.memory.stat(full);
       if (!st) continue;
       if (st.type === "dir") {
-        await this.syncSubtree(filesDir, childRel);
+        await this.syncSubtree(filesDir, childRel, hasRecreatedRemoved);
       } else if (st.type === "file") {
-        await writeOpfsFile(filesDir, childRel, this.workspace.memory.readFile(full));
+        await writeOpfsFile(filesDir, childRel, this.workspace.memory.readFile(full), false);
       } else if (st.type === "symlink") {
-        await removeOpfsEntry(filesDir, childRel);
+        const removed = await removeOpfsEntry(
+          filesDir,
+          childRel,
+          () => this._state !== "writing" || this.workspace.memory.stat(full)?.type !== "symlink" || hasRecreatedRemoved(),
+        );
+        if (!removed) throw new DOMException("Concurrent entry kind change", "TypeMismatchError");
       }
     }
   }
 
-  private async flushBatch(paths: string[], forceMeta: boolean): Promise<boolean> {
-    if (this._state !== "writing" || (!paths.length && !forceMeta)) return true;
+  private async flushBatch(paths: string[], removedBatch: string[], forceMeta: boolean): Promise<boolean> {
+    if (this._state !== "writing" || (!paths.length && !removedBatch.length && !forceMeta)) return true;
+
+    const hasRecreatedRemoved = (): boolean => {
+      for (const rel of removedBatch) {
+        if (!isMountedTopLevel(this.workspace, rel) && this.workspace.memory.stat(`/${rel}`)) return true;
+      }
+      for (const rel of this.removedPaths) {
+        if (!isMountedTopLevel(this.workspace, rel) && this.workspace.memory.stat(`/${rel}`)) return true;
+      }
+      return false;
+    };
+
+    let wroteAny = false;
+    const runAtomicFallback = async (remainingPaths: string[], remainingRemoved: string[] = []): Promise<boolean> => {
+      if (this._state !== "writing") return false;
+      for (const p of remainingPaths) this.dirtyPaths.add(p);
+      for (const p of removedBatch) this.removedPaths.add(p);
+      for (const p of remainingRemoved) this.removedPaths.add(p);
+      if (forceMeta || wroteAny) this.metaDirty = true;
+      try {
+        await this.syncAllLocked();
+        return true;
+      } catch (err) {
+        const msg = `OPFS atomic sync failed: ${errorText(err)}`;
+        this._lastError = msg;
+        this.onError?.(msg);
+        return false;
+      }
+    };
+
+    // If any explicitly removed path was already recreated in memory, perform an atomic two-slot
+    // snapshot so a write failure (e.g. QuotaExceededError) leaves the previous active slot intact.
+    if (hasRecreatedRemoved()) {
+      return runAtomicFallback(paths, removedBatch);
+    }
 
     let slotDir: FileSystemDirectoryHandle;
     let filesDir: FileSystemDirectoryHandle;
@@ -1157,6 +1252,7 @@ export class OpfsPersistence {
       ({ slotDir, filesDir, meta: existingMeta } = await ensureActiveV2Slot());
     } catch (err) {
       for (const p of paths) this.dirtyPaths.add(p);
+      for (const p of removedBatch) this.removedPaths.add(p);
       if (forceMeta) this.metaDirty = true;
       const msg = `OPFS sync failed (could not open storage): ${errorText(err)}`;
       this._lastError = msg;
@@ -1164,30 +1260,85 @@ export class OpfsPersistence {
       return false;
     }
 
-    const failed: string[] = [];
-    let firstErr: unknown;
-    let wroteAny = false;
+    // Re-check after awaiting ensureActiveV2Slot() in case a deleted path was recreated during the await.
+    if (hasRecreatedRemoved()) {
+      return runAtomicFallback(paths, removedBatch);
+    }
 
-    for (const rel of paths) {
+    const failed: string[] = [];
+    const failedRemoved: string[] = [];
+    let firstErr: unknown;
+
+    for (let idx = 0; idx < paths.length; idx++) {
+      const rel = paths[idx];
       if (this._state !== "writing") return false;
       if (isMountedTopLevel(this.workspace, rel)) continue;
+      // Re-check before each write so a recreation happening during a previous await cannot
+      // trigger an in-place directory-to-file replacement that destroys the persisted directory.
+      if (hasRecreatedRemoved()) {
+        return runAtomicFallback([...failed, ...paths.slice(idx)], [...failedRemoved, ...removedBatch]);
+      }
       try {
         const full = `/${rel}`;
         const st = this.workspace.memory.stat(full);
         if (!st) {
-          await removeOpfsEntry(filesDir, rel);
+          const removed = await removeOpfsEntry(
+            filesDir,
+            rel,
+            () => this._state !== "writing" || Boolean(this.workspace.memory.stat(full)) || hasRecreatedRemoved(),
+          );
+          if (!removed) {
+            return runAtomicFallback([...failed, ...paths.slice(idx)], [...failedRemoved, ...removedBatch]);
+          }
           wroteAny = true;
         } else if (st.type === "dir") {
-          await this.syncSubtree(filesDir, rel);
+          await this.syncSubtree(filesDir, rel, hasRecreatedRemoved);
           wroteAny = true;
         } else if (st.type === "file") {
-          await writeOpfsFile(filesDir, rel, this.workspace.memory.readFile(full));
+          await writeOpfsFile(filesDir, rel, this.workspace.memory.readFile(full), false);
           wroteAny = true;
         } else if (st.type === "symlink") {
-          await removeOpfsEntry(filesDir, rel);
+          const removed = await removeOpfsEntry(
+            filesDir,
+            rel,
+            () => this._state !== "writing" || this.workspace.memory.stat(full)?.type !== "symlink" || hasRecreatedRemoved(),
+          );
+          if (!removed) {
+            return runAtomicFallback([...failed, ...paths.slice(idx)], [...failedRemoved, ...removedBatch]);
+          }
           wroteAny = true;
         }
       } catch (err) {
+        // Never destructively replace a mismatched file/directory kind inside the active slot;
+        // hand off immediately to an atomic two-slot snapshot so the existing entry stays intact.
+        if (err instanceof DOMException && err.name === "TypeMismatchError") {
+          return runAtomicFallback([...failed, ...paths.slice(idx)], [...failedRemoved, ...removedBatch]);
+        }
+        failed.push(rel);
+        firstErr ??= err;
+      }
+    }
+
+    for (let rIdx = 0; rIdx < removedBatch.length; rIdx++) {
+      const rel = removedBatch[rIdx];
+      if (this._state !== "writing") return false;
+      if (isMountedTopLevel(this.workspace, rel)) continue;
+      const full = `/${rel}`;
+      try {
+        if (this.workspace.memory.stat(full)) {
+          return runAtomicFallback([...failed, rel], [...failedRemoved, ...removedBatch.slice(rIdx)]);
+        }
+        const removed = await removeOpfsEntry(
+          filesDir,
+          rel,
+          () => this._state !== "writing" || Boolean(this.workspace.memory.stat(full)) || hasRecreatedRemoved(),
+        );
+        if (!removed) {
+          return runAtomicFallback([...failed, rel], [...failedRemoved, ...removedBatch.slice(rIdx)]);
+        }
+        wroteAny = true;
+      } catch (err) {
+        failedRemoved.push(rel);
         failed.push(rel);
         firstErr ??= err;
       }
@@ -1197,6 +1348,11 @@ export class OpfsPersistence {
     // stored symlinks under currently mounted local folder names) and advance revision.
     let metaFailed = false;
     if ((wroteAny || forceMeta) && this._state === "writing") {
+      // Never publish newly recreated symlinks into the active slot's metadata without
+      // first taking an atomic two-slot snapshot.
+      if (hasRecreatedRemoved()) {
+        return runAtomicFallback(failed, removedBatch);
+      }
       try {
         const symlinks: Record<string, string> = {};
         for (const [k, v] of Object.entries(existingMeta.symlinks)) {
@@ -1214,6 +1370,7 @@ export class OpfsPersistence {
 
     if (failed.length || metaFailed) {
       for (const p of failed) this.dirtyPaths.add(p);
+      for (const p of failedRemoved) this.removedPaths.add(p);
       if (metaFailed) this.metaDirty = true;
       const detail = errorText(firstErr);
       const msg = failed.length
@@ -1235,11 +1392,16 @@ export class OpfsPersistence {
    * cleans up the previous slot and any legacy directory.
    */
   async syncAll(options: { tolerateBrokenExisting?: boolean } = {}): Promise<void> {
-    return this.runSerialized(async () => {
+    return this.runSerialized(() => this.syncAllLocked(options));
+  }
+
+  private async syncAllLocked(options: { tolerateBrokenExisting?: boolean } = {}): Promise<void> {
       if (this._state !== "writing" || this.stopRequested) return;
       const priorDirty = [...this.dirtyPaths];
+      const priorRemoved = [...this.removedPaths];
       const priorMetaDirty = this.metaDirty;
       this.dirtyPaths.clear();
+      this.removedPaths.clear();
       this.metaDirty = false;
 
       try {
@@ -1328,14 +1490,14 @@ export class OpfsPersistence {
         this._lastError = undefined;
       } catch (err) {
         for (const p of priorDirty) this.dirtyPaths.add(p);
+        for (const p of priorRemoved) this.removedPaths.add(p);
         if (priorMetaDirty) this.metaDirty = true;
         throw err;
       }
 
-      if (this._state === "writing" && (this.dirtyPaths.size > 0 || this.metaDirty)) {
+      if (this._state === "writing" && (this.dirtyPaths.size > 0 || this.removedPaths.size > 0 || this.metaDirty)) {
         this.scheduleFlush(0);
       }
-    });
   }
 
   /**
@@ -1373,7 +1535,7 @@ export class OpfsPersistence {
         clearTimeout(this.flushTimer);
         this.flushTimer = undefined;
       }
-      if (this.dirtyPaths.size > 0 || this.metaDirty) {
+      if (this.dirtyPaths.size > 0 || this.removedPaths.size > 0 || this.metaDirty) {
         const done = await waitWithTimeout(this.triggerDrain());
         if (!done) break;
       }
@@ -1381,14 +1543,14 @@ export class OpfsPersistence {
         const done = await waitWithTimeout(this.opChain);
         if (!done) break;
       }
-      if (this.dirtyPaths.size === 0 && !this.metaDirty && this.opInFlightCount === 0) {
+      if (this.dirtyPaths.size === 0 && this.removedPaths.size === 0 && !this.metaDirty && this.opInFlightCount === 0) {
         break;
       }
       if (this.retryAttempt > 0) break;
       if (Date.now() >= deadline) break;
     }
 
-    const pending = this.dirtyPaths.size + (this.metaDirty ? 1 : 0);
+    const pending = this.dirtyPaths.size + this.removedPaths.size + (this.metaDirty ? 1 : 0);
     const ok = pending === 0 && this.opInFlightCount === 0 && !this._lastError;
     return {
       ok,
@@ -1444,6 +1606,7 @@ export class OpfsPersistence {
         this._loadedRevision = undefined;
         setPersistPreference(false);
         this.dirtyPaths.clear();
+        this.removedPaths.clear();
         this.metaDirty = false;
         this.retryAttempt = 0;
         await this.stopMirroringAsync("disabled");
@@ -1533,6 +1696,17 @@ export async function getStorageSummary(
   const cvmfsBudgetPreset = getCvmfsBudgetPreset();
   const cvmfsBudgetBytes = await resolveBudgetBytes(cvmfsBudgetPreset);
 
+  let archiveRangeEntries = 0;
+  try {
+    if (typeof caches !== "undefined") {
+      const hasCache = await caches.has(ARCHIVE_RANGES_CACHE);
+      if (hasCache) {
+        const c = await caches.open(ARCHIVE_RANGES_CACHE);
+        archiveRangeEntries = (await c.keys()).length;
+      }
+    }
+  } catch {}
+
   return {
     opfsSupported,
     persistEnabled: opfs.isEnabled(),
@@ -1546,6 +1720,8 @@ export async function getStorageSummary(
     cvmfsBytes,
     cvmfsBudgetPreset,
     cvmfsBudgetBytes,
+    archiveRangeEntries,
+    containerSource: getContainerSourceMode(),
     lastError: opfs.lastError(),
   };
 }

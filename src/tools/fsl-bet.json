@@ -1,4 +1,5 @@
 {
+  "id": "fsl-bet",
   "name": "fsl bet",
   "description": "FSL Brain Extraction Tool (BET): removes non-brain tissue from an anatomical MRI volume.",
   "tool-version": "latest arm64 build",
@@ -18,7 +19,8 @@
       "name": "Output brain image",
       "type": "String",
       "value-key": "[OUTPUT]",
-      "default-value": "brain.nii.gz"
+      "default-value": "brain.nii.gz",
+      "output": true
     },
     {
       "id": "fraction",
@@ -41,6 +43,7 @@
     }
   ],
   "output-files": [
-    { "id": "result", "name": "Brain-extracted image", "path-template": "[OUTPUT]" }
+    { "id": "brain", "name": "Brain-extracted image", "path-template": "[OUTPUT:strip_nii].nii.gz", "kind": "nifti" },
+    { "id": "mask", "name": "Binary brain mask", "path-template": "[OUTPUT:strip_nii]_mask.nii.gz", "kind": "nifti", "when": { "input": "mask", "truthy": true } }
   ]
 }

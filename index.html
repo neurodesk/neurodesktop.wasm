@@ -14,6 +14,21 @@
     <dialog id="cache-manager" aria-labelledby="cache-heading">
       <header><h2 id="cache-heading">CVMFS cache</h2><button id="cache-close" type="button">Close</button></header>
       <section id="cache-entries">
+        <div class="cache-controls">
+          <p id="cache-total" class="muted" role="status"></p>
+          <div class="cache-budget-row">
+            <label for="cache-budget">CVMFS cache budget</label>
+            <select id="cache-budget">
+              <option value="auto">Auto (50% quota, ≥1 GiB)</option>
+              <option value="1g">1 GiB</option>
+              <option value="4g">4 GiB</option>
+              <option value="unlimited">Unlimited</option>
+            </select>
+            <button id="cache-prune" type="button">Prune now</button>
+            <button id="cache-clear" type="button">Clear CVMFS cache</button>
+          </div>
+          <p id="cache-note" class="muted" role="status" hidden></p>
+        </div>
         <label for="cache-filter">Filter by path prefix</label>
         <input id="cache-filter" type="search" placeholder="/containers/" autocomplete="off">
         <div class="cache-pagination"><span id="cache-count" role="status"></span><button id="cache-refresh" type="button">Refresh</button></div>

@@ -1,11 +1,17 @@
 import assert from "node:assert/strict";
 import { MIRROR_WINDOW, RemoteArchive } from "../src/archives/image.ts";
+import { ArchiveRanges } from "../src/archives/ranges.ts";
 import { bytesToHex } from "@noble/hashes/utils.js";
 import { sha256 } from "@noble/hashes/sha2.js";
 import { ContainerDownloads } from "../src/container-downloads.ts";
 import type { KernelHandle } from "unkernel/web";
 import type { Cvmfs } from "../src/cvmfs/filesystem.ts";
 import { ArchiveSource, WINDOW as INDEXED_WINDOW } from "../src/archives/source.ts";
+
+// Verify ArchiveRanges degrades cleanly in Node without globalThis.location.
+const nodeRanges = new ArchiveRanges("https://mirror.invalid/test.simg", '"v1"');
+assert.equal(await nodeRanges.read(0, 16), undefined, "ArchiveRanges.read() must return undefined without CacheStorage/location");
+assert.deepEqual(await nodeRanges.offsets(), []);
 
 // Exercise the path used when the browser's durable range cache is unavailable.
 Object.defineProperty(globalThis, "location", { value: new URL("https://preview.invalid/") });
@@ -25,7 +31,7 @@ const source = {
     });
     return { response, manifest: undefined };
   },
-} as ArchiveSource;
+} as unknown as ArchiveSource;
 const signal = new AbortController().signal;
 const archive = await RemoteArchive.open(source, signal);
 const start = 2 * WINDOW + 129;
@@ -50,7 +56,7 @@ const manifest = { size: image.length, digest: "sha256:" + digest, blocks: [dige
 const indexedSource = {
   ...source, manifest,
   async fetch(range: string) { return { ...(await source.fetch(range, signal)), manifest }; },
-} as ArchiveSource;
+} as unknown as ArchiveSource;
 requests.length = 0;
 const indexed = await RemoteArchive.open(indexedSource, signal);
 assert.deepEqual(requests, [`bytes=0-${INDEXED_WINDOW - 1}`]);
@@ -58,6 +64,34 @@ assert.deepEqual(await indexed.read(WINDOW, 20), image.slice(WINDOW, WINDOW + 20
 manifest.blocks[0] = "0".repeat(digest.length);
 await assert.rejects(RemoteArchive.open(indexedSource, signal), /SHA-256 check/);
 console.log("Verified indexed archives still fetch and authenticate their published block size.");
+
+// Verify transient HTTP 503 retry and lifetimeSignal cancellation in RemoteArchive.
+{
+  let attempts = 0;
+  const flakySource = {
+    key: "https://mirror.invalid/flaky.simg",
+    async fetch(range: string, sig: AbortSignal) {
+      if (sig.aborted) throw new DOMException("Aborted", "AbortError");
+      attempts++;
+      if (attempts === 2) {
+        return { response: new Response("busy", { status: 503 }), manifest: undefined };
+      }
+      const match = /^bytes=(\d+)-(\d+)$/.exec(range)!;
+      const start = Number(match[1]), end = Math.min(image.length - 1, Number(match[2]));
+      const response = new Response(image.subarray(start, end + 1), {
+        status: 206, headers: { "Content-Range": `bytes ${start}-${end}/${image.length}`, ETag: '"flaky"' },
+      });
+      return { response, manifest: undefined };
+    },
+  } as unknown as ArchiveSource;
+  const life = new AbortController();
+  const flaky = await RemoteArchive.open(flakySource, signal, life.signal);
+  assert.deepEqual(await flaky.read(WINDOW, 16), image.slice(WINDOW, WINDOW + 16));
+  assert.equal(attempts, 3, "RemoteArchive must retry transient 503 window reads");
+  life.abort();
+  await assert.rejects(flaky.read(2 * WINDOW, 16), /abort/i, "lifetimeSignal abort must fail subsequent reads");
+}
+console.log("Verified RemoteArchive transient retry and lifetimeSignal cancellation.");
 
 // A missing object under the primary key falls back once to the bucket's
 // temporary-builds-new prefix, and unreachable mirrors defer to CVMFS.

@@ -67,6 +67,23 @@ export class Workspace {
     }
   }
 
+  /** Reads a bounded byte range without loading an entire file into memory. */
+  async readRange(path: string, offset: number, length: number): Promise<Uint8Array> {
+    const start = Math.max(0, Math.floor(offset));
+    const want = Math.max(0, Math.floor(length));
+    if (want === 0) return new Uint8Array(0);
+    const [fs, inner] = this.source(path);
+    const size = (await fs.getattr(inner)).size ?? 0;
+    if (start >= size) return new Uint8Array(0);
+    const clamped = Math.min(want, size - start);
+    const file = await fs.open(inner, READ);
+    try {
+      return await file.read(start, clamped);
+    } finally {
+      await file.close?.();
+    }
+  }
+
   async remove(path: string): Promise<void> {
     if (this.folders.has(path)) throw new Error("Mounted folders stay until the page is reloaded");
     const [fs, inner] = this.source(path);
