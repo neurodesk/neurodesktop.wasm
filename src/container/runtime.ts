@@ -1,8 +1,9 @@
 import type { SqlJsStatic } from "sql.js";
-import type { Fs, HostCommand, KernelHandle, MemoryFs, Pty, Subprocess } from "unkernel";
+import type { Fs, HostCommand, KernelHandle, Pty, Subprocess } from "unkernel";
 import type { DiskCache } from "../cvmfs/cache.ts";
 import { Cvmfs } from "../cvmfs/filesystem.ts";
 import { masterKey, mirrors, mountPath, repository } from "../repository.ts";
+import type { WorkspaceMemoryFs } from "../storage/memory-fs.ts";
 import { RuntimeArchives } from "./archives.ts";
 import { installNiimathGzip, mountNiimathGzip, niimathBuild } from "./niimath-gzip.ts";
 
@@ -37,7 +38,7 @@ export interface RuntimeOptions {
   boot: (mounts: Record<string, Fs>) => Promise<KernelHandle>;
   sqlite: SqlJsStatic;
   /** The shared workspace, mounted at /data in every container. */
-  workspace: MemoryFs;
+  workspace: WorkspaceMemoryFs;
   fetch?: typeof fetch;
   /** Optional IndexedDB object cache for CVMFS. */
   disk?: DiskCache;
@@ -76,7 +77,7 @@ export function arm64Builds(names: string[]): Map<string, Build[]> {
   return new Map([...tools].sort(([a], [b]) => a.localeCompare(b, undefined, { sensitivity: "base" })));
 }
 
-function snapshot(workspace: MemoryFs, dir = "/", into = new Map<string, string>()): Map<string, string> {
+function snapshot(workspace: WorkspaceMemoryFs, dir = "/", into = new Map<string, string>()): Map<string, string> {
   for (const name of workspace.list(dir)) {
     const path = `${dir === "/" ? "" : dir}/${name}`;
     const attr = workspace.stat(path);
@@ -97,7 +98,7 @@ function snapshot(workspace: MemoryFs, dir = "/", into = new Map<string, string>
  */
 export class ContainerRuntime {
   readonly cvmfs: Cvmfs;
-  readonly workspace: MemoryFs;
+  readonly workspace: WorkspaceMemoryFs;
   private readonly vm: KernelHandle;
   private readonly archives: RuntimeArchives;
   private readonly prepared = new Map<string, Promise<string>>();
@@ -108,7 +109,7 @@ export class ContainerRuntime {
   private constructor(
     vm: KernelHandle,
     cvmfs: Cvmfs,
-    workspace: MemoryFs,
+    workspace: WorkspaceMemoryFs,
     fetcher: typeof fetch,
     containerSourcePolicy: "cvmfs" | "auto",
   ) {
@@ -160,9 +161,24 @@ export class ContainerRuntime {
     return this.sources.get(build);
   }
 
+  /** Returns true when CVMFS was mounted from the verified offline snapshot cache. */
+  get offline(): boolean {
+    return this.cvmfs.offline;
+  }
+
+  /** Pre-warms and pins lightweight CVMFS metadata needed to list/launch locally saved `.simg` builds offline. */
+  async warmOfflineBuild(build?: string): Promise<void> {
+    if (this.stopped || this.cvmfs.offline) return;
+    await this.cvmfs.warmOfflineMetadata(build).catch(() => {});
+  }
+
   /** Every arm64 build on the mounted revision, by tool, newest first. */
   async tools(): Promise<Map<string, Build[]>> {
-    return arm64Builds((await this.cvmfs.readdir("/containers")).map((entry) => entry.name));
+    const entries = await this.cvmfs.readdir("/containers");
+    if (!this.cvmfs.offline) {
+      void this.cvmfs.warmOfflineMetadata().catch(() => {});
+    }
+    return arm64Builds(entries.map((entry) => entry.name));
   }
 
   /** The command-line programs a build publishes (its commands.txt). */

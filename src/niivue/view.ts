@@ -10,6 +10,20 @@ import {
   type RoiStats,
   type VoxelTimeSeries,
 } from "./analysis.ts";
+import {
+  checkAtlasSpaceCompatibility,
+  coordinateSpaceLabel,
+  lookupAtlasLabelAtWorldMm,
+  parseAndValidateSceneBookmark,
+  parseLabelAtlasNifti,
+  parseRawNiftiEffectiveXformCode,
+  SCENE_BOOKMARK_SCHEMA_VERSION,
+  serializeSceneBookmark,
+  type AtlasLookupResult,
+  type BackgroundSpaceLike,
+  type LoadedLabelAtlas,
+  type NiivueSceneBookmark,
+} from "./atlas.ts";
 import { isMeshFile, isVolumeFile } from "./formats.ts";
 import { CrosshairSyncController, type CrosshairSyncBus } from "./sync.ts";
 
@@ -55,6 +69,12 @@ export interface NiivueState {
   penValue: number;
   frame4D: number;
   totalFrames4D: number;
+  cinePlaying?: boolean;
+  cineFps?: number;
+  coordinateSpace?: "MNI" | "World (mm)";
+  atlasPath?: string;
+  atlasHit?: AtlasLookupResult;
+  atlasMismatch?: string;
 }
 
 export interface NiivueController {
@@ -68,6 +88,7 @@ export interface NiivueController {
   setActiveLayer: (index: number) => void;
   setWindowRange: (calMin: number, calMax: number) => void;
   setFrame4D: (frame: number) => void;
+  setCinePlayback: (playing: boolean, fps?: number) => void;
   setDrawing: (enabled: boolean, penValue?: number) => void;
   undoDrawing: () => void;
   drawRoiVoxel: (rx: number, ry: number, rz: number, penValue?: number) => void;
@@ -76,6 +97,11 @@ export interface NiivueController {
   setCrosshairSync: (enabled: boolean) => void;
   setCrosshairMM: (mm: [number, number, number]) => void;
   setVoxel: (voxRAS: [number, number, number]) => void;
+  loadLabelAtlas: (atlasPath: string, lutPath?: string) => Promise<{ path: string; lutEntries: number }>;
+  clearLabelAtlas: () => void;
+  exportSceneBookmark: () => NiivueSceneBookmark;
+  saveSceneBookmark: (targetPath?: string) => Promise<string>;
+  loadSceneBookmark: (bookmarkPath: string) => Promise<NiivueSceneBookmark>;
   saveDrawingToWorkspace: (targetPath?: string) => Promise<string>;
   addOverlay: (layer: NiivueLayerSpec) => Promise<void>;
   saveScreenshot: (filename?: string) => void;
@@ -163,12 +189,17 @@ export function createNiivueViewer(
   let frameWrap: HTMLLabelElement | undefined;
   let frameInput: HTMLInputElement | undefined;
   let frameLabel: HTMLSpanElement | undefined;
+  let cineBtn: HTMLButtonElement | undefined;
+  let cineFpsSelect: HTMLSelectElement | undefined;
   let drawSelect: HTMLSelectElement | undefined;
   let undoBtn: HTMLButtonElement | undefined;
   let saveRoiBtn: HTMLButtonElement | undefined;
   let roiStatsBtn: HTMLButtonElement | undefined;
   let plot4dBtn: HTMLButtonElement | undefined;
   let linkBtn: HTMLButtonElement | undefined;
+  let atlasBtn: HTMLButtonElement | undefined;
+  let saveSceneBtn: HTMLButtonElement | undefined;
+  let loadSceneBtn: HTMLButtonElement | undefined;
   let overlayBtn: HTMLButtonElement | undefined;
   let overlayMenu: HTMLDivElement | undefined;
   let shotBtn: HTMLButtonElement | undefined;
@@ -266,7 +297,25 @@ export function createNiivueViewer(
     frameInput.step = "1";
     frameInput.value = "0";
     frameInput.setAttribute("aria-label", "4D Frame");
-    frameWrap.append(frameLabel, frameInput);
+
+    cineBtn = document.createElement("button");
+    cineBtn.type = "button";
+    cineBtn.className = "nv-btn";
+    cineBtn.textContent = "Play";
+    cineBtn.title = "Play/pause 4D cine loop";
+    cineBtn.setAttribute("aria-label", "4D Cine Playback");
+    cineBtn.setAttribute("aria-pressed", "false");
+
+    cineFpsSelect = document.createElement("select");
+    cineFpsSelect.className = "nv-select";
+    cineFpsSelect.title = "4D cine frames per second";
+    cineFpsSelect.setAttribute("aria-label", "4D Cine FPS");
+    for (const fps of [1, 2, 5, 10]) {
+      const opt = new Option(`${fps} fps`, String(fps));
+      if (fps === 2) opt.selected = true;
+      cineFpsSelect.append(opt);
+    }
+    frameWrap.append(frameLabel, frameInput, cineBtn, cineFpsSelect);
     bar.append(frameWrap);
 
     if (io.listFiles) {
@@ -347,6 +396,33 @@ export function createNiivueViewer(
       bar.append(linkBtn);
     }
 
+    if (io.listFiles) {
+      atlasBtn = document.createElement("button");
+      atlasBtn.type = "button";
+      atlasBtn.className = "nv-btn";
+      atlasBtn.textContent = "Atlas";
+      atlasBtn.title = "Load or clear a workspace label atlas (.nii/.nii.gz + optional .tsv/.lut)";
+      bar.append(atlasBtn);
+    }
+
+    if (io.writeFile) {
+      saveSceneBtn = document.createElement("button");
+      saveSceneBtn.type = "button";
+      saveSceneBtn.className = "nv-btn";
+      saveSceneBtn.textContent = "Save Scene";
+      saveSceneBtn.title = "Save current layers, windowing, and crosshair to a workspace .niivue.json bookmark";
+      bar.append(saveSceneBtn);
+    }
+
+    if (io.listFiles) {
+      loadSceneBtn = document.createElement("button");
+      loadSceneBtn.type = "button";
+      loadSceneBtn.className = "nv-btn";
+      loadSceneBtn.textContent = "Load Scene";
+      loadSceneBtn.title = "Restore a workspace .niivue.json scene bookmark";
+      bar.append(loadSceneBtn);
+    }
+
     shotBtn = document.createElement("button");
     shotBtn.type = "button";
     shotBtn.className = "nv-btn";
@@ -409,6 +485,14 @@ export function createNiivueViewer(
   let currentPenValue = 1;
   let currentFrame4D = 0;
   let totalFrames4D = 1;
+  let cinePlaying = false;
+  let cineFps = 2;
+  let cineTimer: ReturnType<typeof setTimeout> | undefined;
+  let loadedAtlas: LoadedLabelAtlas | undefined;
+  let lastAtlasHit: AtlasLookupResult | undefined;
+  let lastAtlasMismatch: string | undefined;
+  const volumeWorkspacePaths = new Map<string, string>();
+  const meshWorkspacePaths = new Map<string, string>();
   let showRoiStats = false;
   let showPlot4D = false;
   const savedOpacity = new Map<string, number>();
@@ -439,6 +523,7 @@ export function createNiivueViewer(
 
   const volumeScaling = new Map<string, IntensityScaling>();
   const volumeScalingUnverified = new Set<string>();
+  const volumeXformCode = new Map<string, number>();
 
   function isCoord3(val: unknown): val is ArrayLike<number> {
     return (
@@ -561,6 +646,9 @@ export function createNiivueViewer(
       ? [actualUnits[0] * scale, actualUnits[1] * scale, actualUnits[2] * scale]
       : [mm[0], mm[1], mm[2]];
     currentCrosshairMM = actualMM;
+    const formatted = formatFooterReadout();
+    currentCrosshair = formatted;
+    footer.textContent = formatted;
     nv.drawScene();
     refreshTimeSeriesPanel();
     return actualMM;
@@ -625,6 +713,48 @@ export function createNiivueViewer(
     refreshRoiStatsPanel();
   };
 
+  function useQFormNotSForm(): boolean {
+    return Boolean((nv.opts as { useQFormNotSForm?: boolean } | undefined)?.useQFormNotSForm);
+  }
+
+  function currentCoordSpace(): "MNI" | "World (mm)" {
+    const bg = nv.volumes[0] as unknown as (BackgroundSpaceLike & { id?: string }) | undefined;
+    const xform = bg?.id ? volumeXformCode.get(bg.id) : undefined;
+    return coordinateSpaceLabel(bg?.hdr, useQFormNotSForm(), xform);
+  }
+
+  function formatFooterReadout(rawString?: string): string {
+    const parts: string[] = [];
+    if (currentCrosshairMM) {
+      const sp = currentCoordSpace();
+      parts.push(`${sp}: (${currentCrosshairMM.map((v) => v.toFixed(1)).join(", ")})`);
+    }
+    if (rawString) parts.push(rawString);
+    if (loadedAtlas && currentCrosshairMM) {
+      const bg = nv.volumes[0] as unknown as (BackgroundSpaceLike & { id?: string }) | undefined;
+      const xform = bg?.id ? volumeXformCode.get(bg.id) : undefined;
+      const bgWithSpace: BackgroundSpaceLike | undefined = bg
+        ? (xform !== undefined ? { ...bg, effectiveXformCode: xform } : bg)
+        : undefined;
+      const compat = checkAtlasSpaceCompatibility(bgWithSpace, loadedAtlas, useQFormNotSForm());
+      if (!compat.ok) {
+        lastAtlasHit = undefined;
+        lastAtlasMismatch = compat.reason ?? "Incompatible coordinate space";
+        parts.push(`Atlas disabled (${lastAtlasMismatch})`);
+      } else {
+        lastAtlasMismatch = undefined;
+        lastAtlasHit = lookupAtlasLabelAtWorldMm(loadedAtlas, currentCrosshairMM);
+        if (lastAtlasHit) {
+          parts.push(`Atlas: ${lastAtlasHit.name} (#${lastAtlasHit.labelId})`);
+        }
+      }
+    } else {
+      lastAtlasHit = undefined;
+      lastAtlasMismatch = undefined;
+    }
+    return parts.join(" · ") || "Ready";
+  }
+
   nv.onLocationChange = (data: unknown) => {
     if (disposed) return;
     const loc = data as {
@@ -633,19 +763,22 @@ export function createNiivueViewer(
       vox?: ArrayLike<number>;
     } | undefined;
     const text = loc?.string?.trim() ?? "";
-    if (text) {
-      currentCrosshair = text;
-      footer.textContent = text;
-    }
     if (isCoord3(loc?.vox)) {
       currentCrosshairVox = [Math.round(loc.vox[0]), Math.round(loc.vox[1]), Math.round(loc.vox[2])];
     }
     if (isCoord3(loc?.mm)) {
       const scale = bgSpatialScaleMm();
       currentCrosshairMM = [loc.mm[0] * scale, loc.mm[1] * scale, loc.mm[2] * scale];
-      syncController.emitLocalMM(currentCrosshairMM);
+      if (!cinePlaying) {
+        syncController.emitLocalMM(currentCrosshairMM);
+      }
     }
-    refreshTimeSeriesPanel();
+    const formatted = formatFooterReadout(text);
+    currentCrosshair = formatted;
+    footer.textContent = formatted;
+    if (!cinePlaying) {
+      refreshTimeSeriesPanel();
+    }
   };
 
   function showBanner(msg: string, isError = false, autoHideMs = 0): void {
@@ -779,10 +912,18 @@ export function createNiivueViewer(
     return baseCompanion;
   }
 
-  function recordVolumeScaling(vol: { id: string; name?: string; hdr?: { scl_slope?: number; scl_inter?: number } } | undefined, scaling: IntensityScaling | undefined): void {
+  function recordVolumeMetadata(
+    vol: { id: string; name?: string; hdr?: { scl_slope?: number; scl_inter?: number } } | undefined,
+    meta: { scaling?: IntensityScaling; effectiveXformCode?: number },
+  ): void {
     if (!vol) return;
-    if (scaling) {
-      volumeScaling.set(vol.id, scaling);
+    if (typeof meta.effectiveXformCode === "number") {
+      volumeXformCode.set(vol.id, meta.effectiveXformCode);
+    } else {
+      volumeXformCode.delete(vol.id);
+    }
+    if (meta.scaling) {
+      volumeScaling.set(vol.id, meta.scaling);
       volumeScalingUnverified.delete(vol.id);
       return;
     }
@@ -830,8 +971,11 @@ export function createNiivueViewer(
     return head;
   }
 
-  async function extractNiftiScaling(bytes: Uint8Array): Promise<IntensityScaling | undefined> {
+  async function extractNiftiMetadata(
+    bytes: Uint8Array,
+  ): Promise<{ scaling?: IntensityScaling; effectiveXformCode?: number }> {
     try {
+      let head: Uint8Array | undefined;
       if (bytes.byteLength >= 2 && bytes[0] === 0x1f && bytes[1] === 0x8b) {
         // Stream 16 KiB slices through DecompressionStream until 540 uncompressed header bytes
         // are produced — handles arbitrarily large RFC 1952 gzip headers with no fixed size cap
@@ -850,19 +994,24 @@ export function createNiivueViewer(
             controller.enqueue(slice);
           },
         });
-        const head = await readGzipHeaderBytes(source);
-        return head ? parseRawNiftiScaling(head) : undefined;
+        head = await readGzipHeaderBytes(source);
+      } else {
+        head = bytes.subarray(0, Math.min(bytes.byteLength, 540));
       }
-      return parseRawNiftiScaling(bytes.subarray(0, Math.min(bytes.byteLength, 540)));
+      if (!head) return {};
+      return {
+        scaling: parseRawNiftiScaling(head),
+        effectiveXformCode: parseRawNiftiEffectiveXformCode(head, useQFormNotSForm()),
+      };
     } catch {
-      return undefined;
+      return {};
     }
   }
 
   async function resolveRemoteUrl(
     rawUrl: string,
     explicitName?: string,
-  ): Promise<{ url: string; name: string; blobUrl?: string; urlImgData?: string; scaling?: IntensityScaling }> {
+  ): Promise<{ url: string; name: string; blobUrl?: string; urlImgData?: string; scaling?: IntensityScaling; effectiveXformCode?: number }> {
     const url = validateRemoteUrl(rawUrl);
     const name = explicitName ?? baseName(url);
     const lower = name.toLowerCase();
@@ -871,18 +1020,18 @@ export function createNiivueViewer(
     // .mhd/.raw, .nhdr/.raw) and non-NIfTI formats/meshes, passing explicit `urlImgData` so lowercase
     // .hdr/.head pairs resolve their companion files on the remote server cleanly.
     if (lower.endsWith(".hdr")) {
-      let scaling: IntensityScaling | undefined;
+      let meta: { scaling?: IntensityScaling; effectiveXformCode?: number } = {};
       try {
         const res = await fetch(url);
-        if (res.ok) scaling = await extractNiftiScaling(new Uint8Array(await res.arrayBuffer()));
+        if (res.ok) meta = await extractNiftiMetadata(new Uint8Array(await res.arrayBuffer()));
       } catch {}
-      return { url, name, urlImgData, scaling };
+      return { url, name, urlImgData, ...meta };
     }
     if (!isNiftiFilename(name)) {
       return { url, name, urlImgData };
     }
     // Single-file remote .nii / .nii.gz: download once into bytes, extract exact raw NIfTI scaling
-    // BEFORE NiiVue normalizes scl_slope=0 to 1, and hand NiiVue an object URL (single fetch).
+    // and effective xform code BEFORE NiiVue mutates header fields, and hand NiiVue an object URL.
     const res = await fetch(url);
     if (!res.ok) {
       throw new Error(`HTTP ${res.status} loading ${name}`);
@@ -891,15 +1040,15 @@ export function createNiivueViewer(
     if (bytes.byteLength > LARGE_FILE_WARN_BYTES) {
       showBanner(`Large file (${Math.round(bytes.byteLength / (1024 * 1024))} MB) — loading in browser memory…`);
     }
-    const scaling = await extractNiftiScaling(bytes);
+    const meta = await extractNiftiMetadata(bytes);
     const blobUrl = URL.createObjectURL(new Blob([bytes]));
     activeUrls.add(blobUrl);
-    return { url: blobUrl, name, blobUrl, scaling };
+    return { url: blobUrl, name, blobUrl, ...meta };
   }
 
   async function resolveLayerUrl(
     layer: NiivueLayerSpec,
-  ): Promise<{ url: string; name: string; blobUrl?: string; urlImgData?: string; scaling?: IntensityScaling }> {
+  ): Promise<{ url: string; name: string; blobUrl?: string; urlImgData?: string; scaling?: IntensityScaling; effectiveXformCode?: number }> {
     const raw = layer.path ?? layer.url ?? "";
     if (!raw) throw new Error("Missing layer path or URL");
     if (layer.url && !layer.path && isRemoteUrl(layer.url)) {
@@ -913,13 +1062,13 @@ export function createNiivueViewer(
     if (bytes.byteLength > LARGE_FILE_WARN_BYTES) {
       showBanner(`Large file (${Math.round(bytes.byteLength / (1024 * 1024))} MB) — loading in browser memory…`);
     }
-    const scaling = await extractNiftiScaling(bytes);
+    const meta = await extractNiftiMetadata(bytes);
     const part: BlobPart = bytes.buffer instanceof ArrayBuffer
       ? (bytes as Uint8Array<ArrayBuffer>)
       : new Uint8Array(bytes);
     const blobUrl = URL.createObjectURL(new Blob([part]));
     activeUrls.add(blobUrl);
-    return { url: blobUrl, name: layer.name ?? baseName(wsPath), blobUrl, scaling };
+    return { url: blobUrl, name: layer.name ?? baseName(wsPath), blobUrl, ...meta };
   }
 
   async function resolveLayersBatch(layers: NiivueLayerSpec[]) {
@@ -987,6 +1136,73 @@ export function createNiivueViewer(
     nv.updateGLVolume();
   }
 
+  function stopCinePlayback(): void {
+    cinePlaying = false;
+    if (cineTimer !== undefined) {
+      clearTimeout(cineTimer);
+      cineTimer = undefined;
+    }
+    if (cineBtn) {
+      cineBtn.textContent = "Play";
+      cineBtn.classList.remove("nv-btn-active");
+      cineBtn.setAttribute("aria-pressed", "false");
+    }
+  }
+
+  function scheduleNextCineTick(): void {
+    if (!cinePlaying || disposed || !ready) return;
+    const delayMs = Math.max(50, Math.round(1000 / Math.max(1, cineFps)));
+    cineTimer = setTimeout(() => {
+      cineTimer = undefined;
+      if (!cinePlaying || disposed || !ready) return;
+      const idx = activeVolumeIndex();
+      if (idx < 0) {
+        stopCinePlayback();
+        return;
+      }
+      const vol = nv.volumes[idx];
+      const frames = Math.max(1, (vol as unknown as { nFrame4D?: number }).nFrame4D ?? 1);
+      if (frames <= 1) {
+        stopCinePlayback();
+        return;
+      }
+      const nextFrame = (currentFrame4D + 1) % frames;
+      setFrame4D(nextFrame);
+      scheduleNextCineTick();
+    }, delayMs);
+  }
+
+  function setCinePlayback(playing: boolean, fps?: number): void {
+    if (fps !== undefined && Number.isFinite(fps) && fps >= 1 && fps <= 30) {
+      cineFps = Math.round(fps);
+      if (cineFpsSelect) cineFpsSelect.value = String(cineFps);
+    }
+    if (!playing) {
+      stopCinePlayback();
+      // Refresh suspended panels once playback pauses.
+      refreshRoiStatsPanel();
+      refreshTimeSeriesPanel();
+      return;
+    }
+    const idx = activeVolumeIndex();
+    if (disposed || !ready || idx < 0) return;
+    const frames = Math.max(1, (nv.volumes[idx] as unknown as { nFrame4D?: number }).nFrame4D ?? 1);
+    if (frames <= 1) return;
+    stopCinePlayback();
+    cinePlaying = true;
+    if (cineBtn) {
+      cineBtn.textContent = "Pause";
+      cineBtn.classList.add("nv-btn-active");
+      cineBtn.setAttribute("aria-pressed", "true");
+    }
+    scheduleNextCineTick();
+  }
+
+  const onVisibilityChange = () => {
+    if (document.hidden && cinePlaying) stopCinePlayback();
+  };
+  document.addEventListener("visibilitychange", onVisibilityChange);
+
   function setFrame4D(frame: number): void {
     const idx = activeVolumeIndex();
     if (disposed || !ready || idx < 0) return;
@@ -997,8 +1213,208 @@ export function createNiivueViewer(
     nv.setFrame4D(vol.id, clamped);
     if (frameInput) frameInput.value = String(clamped);
     if (frameLabel) frameLabel.textContent = `4D ${clamped + 1}/${frames}`;
-    refreshRoiStatsPanel();
-    refreshTimeSeriesPanel();
+    if (!cinePlaying) {
+      refreshRoiStatsPanel();
+      refreshTimeSeriesPanel();
+    }
+  }
+
+  async function loadLabelAtlas(atlasPath: string, lutPath?: string): Promise<{ path: string; lutEntries: number }> {
+    const cleanAtlas = normalizeWorkspacePath(atlasPath);
+    const bytes = await io.readFile(cleanAtlas);
+    let cleanLut: string | undefined;
+    let lutText: string | undefined;
+    if (lutPath) {
+      cleanLut = normalizeWorkspacePath(lutPath);
+      lutText = new TextDecoder("utf-8").decode(await io.readFile(cleanLut));
+    } else {
+      // Auto-discover sibling .tsv/.txt/.lut next to the atlas if present.
+      const stem = cleanAtlas.replace(/\.nii(\.gz)?$/i, "");
+      for (const ext of [".tsv", "_dseg.tsv", ".lut", ".txt"]) {
+        const candidate = ext.startsWith("_")
+          ? `${stem.replace(/_(?:dseg|labels?|atlas)$/i, "")}${ext}`
+          : `${stem}${ext}`;
+        try {
+          lutText = new TextDecoder("utf-8").decode(await io.readFile(candidate));
+          cleanLut = candidate;
+          break;
+        } catch {}
+      }
+    }
+    const parsed = await parseLabelAtlasNifti(cleanAtlas, bytes, lutText, cleanLut);
+    if (disposed) return { path: cleanAtlas, lutEntries: parsed.lut.size };
+    loadedAtlas = parsed;
+    if (atlasBtn) {
+      atlasBtn.classList.add("nv-btn-active");
+      atlasBtn.title = `Loaded atlas: /data/${cleanAtlas} (${parsed.lut.size} LUT labels). Click to change or clear.`;
+    }
+    const formatted = formatFooterReadout();
+    currentCrosshair = formatted;
+    footer.textContent = formatted;
+    if (lastAtlasMismatch) {
+      showBanner(`Atlas loaded, but lookup is disabled: ${lastAtlasMismatch}`, true, 6000);
+    } else {
+      showBanner(`Loaded label atlas /data/${cleanAtlas} (${parsed.lut.size} named label(s)).`, false, 3500);
+    }
+    return { path: cleanAtlas, lutEntries: parsed.lut.size };
+  }
+
+  function clearLabelAtlas(): void {
+    loadedAtlas = undefined;
+    lastAtlasHit = undefined;
+    lastAtlasMismatch = undefined;
+    if (atlasBtn) {
+      atlasBtn.classList.remove("nv-btn-active");
+      atlasBtn.title = "Load or clear a workspace label atlas (.nii/.nii.gz + optional .tsv/.lut)";
+    }
+    const formatted = formatFooterReadout();
+    currentCrosshair = formatted;
+    footer.textContent = formatted;
+  }
+
+  function exportSceneBookmark(): NiivueSceneBookmark {
+    const sliceMap: Record<number, NiivueSceneBookmark["sliceType"]> = {
+      [SLICE_TYPE.AXIAL]: "axial",
+      [SLICE_TYPE.CORONAL]: "coronal",
+      [SLICE_TYPE.SAGITTAL]: "sagittal",
+      [SLICE_TYPE.MULTIPLANAR]: "multiplanar",
+      [SLICE_TYPE.RENDER]: "render",
+    };
+    const volumes = nv.volumes.map((v) => {
+      const wsPath = volumeWorkspacePaths.get(v.id);
+      if (!wsPath) {
+        throw new Error(`Volume "${v.name}" is not a workspace file in /data and cannot be saved in a workspace-only .niivue.json scene bookmark.`);
+      }
+      const layer: NiivueSceneBookmark["volumes"][number] = {
+        path: wsPath,
+        colormap: COLORMAPS.includes(v.colormap) ? v.colormap : "gray",
+        opacity: typeof v.opacity === "number" && Number.isFinite(v.opacity) ? Math.max(0, Math.min(1, v.opacity)) : 1,
+      };
+      if (
+        typeof v.cal_min === "number"
+        && typeof v.cal_max === "number"
+        && Number.isFinite(v.cal_min)
+        && Number.isFinite(v.cal_max)
+        && v.cal_min < v.cal_max
+      ) {
+        layer.cal_min = v.cal_min;
+        layer.cal_max = v.cal_max;
+      }
+      return layer;
+    });
+    if (!volumes.length) throw new Error("No volumes loaded to bookmark.");
+    const meshes = nv.meshes
+      .map((m) => {
+        const wsPath = meshWorkspacePaths.get(m.id);
+        return wsPath ? { path: wsPath, opacity: typeof m.opacity === "number" ? m.opacity : 1 } : undefined;
+      })
+      .filter((m): m is { path: string; opacity: number } => Boolean(m));
+
+    return {
+      schemaVersion: SCENE_BOOKMARK_SCHEMA_VERSION,
+      sliceType: sliceMap[currentSliceType] ?? "multiplanar",
+      crosshairMM: currentCrosshairMM ? [...currentCrosshairMM] as [number, number, number] : undefined,
+      frame4D: totalFrames4D > 1 ? currentFrame4D : undefined,
+      volumes,
+      meshes: meshes.length ? meshes : undefined,
+      atlasPath: loadedAtlas?.path,
+      atlasLutPath: loadedAtlas?.lutPath,
+    };
+  }
+
+  async function saveSceneBookmark(targetPath?: string): Promise<string> {
+    if (disposed || !ready) throw new Error("Viewer is not ready.");
+    if (!io.writeFile) throw new Error("Workspace is read-only; cannot save scene bookmark.");
+    const bookmark = exportSceneBookmark();
+    const json = serializeSceneBookmark(bookmark);
+    let dest: string;
+    if (targetPath) {
+      dest = normalizeWorkspacePath(targetPath);
+    } else {
+      const baseVol = bookmark.volumes[0].path;
+      const slash = baseVol.lastIndexOf("/");
+      const dir = slash >= 0 ? baseVol.slice(0, slash) : "";
+      const stem = (slash >= 0 ? baseVol.slice(slash + 1) : baseVol).replace(/\.nii(\.gz)?$/i, "") || "scene";
+      const desired = `${stem}.niivue.json`;
+      dest = io.uniquePath ? await io.uniquePath(dir, desired) : (dir ? `${dir}/${desired}` : desired);
+    }
+    await io.writeFile(dest, new TextEncoder().encode(json));
+    showBanner(`Saved scene bookmark to /data/${dest}`, false, 3500);
+    return dest;
+  }
+
+  async function loadSceneBookmark(bookmarkPath: string): Promise<NiivueSceneBookmark> {
+    if (disposed || !ready) throw new Error("Viewer is not ready.");
+    const cleanPath = normalizeWorkspacePath(bookmarkPath);
+    const rawBytes = await io.readFile(cleanPath);
+    const rawJson = new TextDecoder("utf-8", { fatal: true }).decode(rawBytes);
+    const bookmark = parseAndValidateSceneBookmark(rawJson);
+
+    // Pre-resolve ALL referenced workspace files BEFORE replacing the current scene
+    // so missing/corrupt files leave the existing view intact!
+    const resolvedVols = await resolveLayersBatch(bookmark.volumes);
+    let resolvedMeshes: Awaited<ReturnType<typeof resolveLayersBatch>> = [];
+    if (bookmark.meshes?.length) {
+      try {
+        resolvedMeshes = await resolveLayersBatch(bookmark.meshes);
+      } catch (err) {
+        for (const r of resolvedVols) if (r.blobUrl) revokeUrl(r.blobUrl);
+        throw err;
+      }
+    }
+
+    stopCinePlayback();
+    try {
+      await nv.loadVolumes(resolvedVols.map((r, idx) => ({
+        url: r.url,
+        name: r.name,
+        colormap: bookmark.volumes[idx].colormap ?? (idx === 0 ? "gray" : "hot"),
+        opacity: bookmark.volumes[idx].opacity ?? (idx === 0 ? 1 : 0.65),
+        ...(bookmark.volumes[idx].cal_min !== undefined ? { cal_min: bookmark.volumes[idx].cal_min } : {}),
+        ...(bookmark.volumes[idx].cal_max !== undefined ? { cal_max: bookmark.volumes[idx].cal_max } : {}),
+      })));
+      volumeWorkspacePaths.clear();
+      volumeXformCode.clear();
+      for (let idx = 0; idx < resolvedVols.length; idx++) {
+        const vol = nv.volumes[idx];
+        if (vol) {
+          volumeWorkspacePaths.set(vol.id, bookmark.volumes[idx].path);
+          recordVolumeMetadata(vol as unknown as { id: string; name?: string; hdr?: { scl_slope?: number; scl_inter?: number } }, resolvedVols[idx]);
+        }
+      }
+      meshWorkspacePaths.clear();
+      if (resolvedMeshes.length) {
+        await nv.loadMeshes(resolvedMeshes.map((r, idx) => ({
+          url: r.url,
+          name: r.name,
+          ...(bookmark.meshes![idx].opacity !== undefined ? { opacity: bookmark.meshes![idx].opacity } : {}),
+        })));
+        for (let idx = 0; idx < resolvedMeshes.length; idx++) {
+          const m = nv.meshes[idx];
+          if (m) meshWorkspacePaths.set(m.id, bookmark.meshes![idx].path);
+        }
+      } else if (nv.meshes.length) {
+        await nv.loadMeshes([]);
+      }
+    } finally {
+      for (const r of resolvedVols) if (r.blobUrl) revokeUrl(r.blobUrl);
+      for (const r of resolvedMeshes) if (r.blobUrl) revokeUrl(r.blobUrl);
+    }
+
+    selectedLayer = Math.max(0, nv.volumes.length - 1);
+    syncLayerControls();
+    if (bookmark.sliceType) setSliceType(bookmark.sliceType);
+    if (bookmark.frame4D !== undefined) setFrame4D(bookmark.frame4D);
+    if (bookmark.crosshairMM) applyWorldMM(bookmark.crosshairMM);
+    if (bookmark.atlasPath) {
+      await loadLabelAtlas(bookmark.atlasPath, bookmark.atlasLutPath).catch((err) => {
+        showBanner(`Scene loaded, but atlas failed: ${err instanceof Error ? err.message : err}`, true, 5000);
+      });
+    } else {
+      clearLabelAtlas();
+    }
+    showBanner(`Restored scene bookmark /data/${cleanPath}`, false, 3500);
+    return bookmark;
   }
 
   function setDrawing(enabled: boolean, penValue = currentPenValue): void {
@@ -1092,7 +1508,10 @@ export function createNiivueViewer(
       if (!disposed) {
         selectedLayer = nv.volumes.length - 1;
         const added = nv.volumes[selectedLayer];
-        recordVolumeScaling(added as unknown as { id: string; name?: string; hdr?: { scl_slope?: number; scl_inter?: number } }, resolved.scaling);
+        if (added && layer.path && !isRemoteUrl(layer.path)) {
+          volumeWorkspacePaths.set(added.id, normalizeWorkspacePath(layer.path));
+        }
+        recordVolumeMetadata(added as unknown as { id: string; name?: string; hdr?: { scl_slope?: number; scl_inter?: number } }, resolved);
         syncLayerControls();
         nv.updateGLVolume();
       }
@@ -1132,7 +1551,60 @@ export function createNiivueViewer(
   };
   minInput?.addEventListener("change", applyWindow);
   maxInput?.addEventListener("change", applyWindow);
-  frameInput?.addEventListener("input", () => setFrame4D(Number(frameInput!.value)));
+  frameInput?.addEventListener("input", () => {
+    if (cinePlaying) stopCinePlayback();
+    setFrame4D(Number(frameInput!.value));
+  });
+  cineBtn?.addEventListener("click", () => {
+    setCinePlayback(!cinePlaying, Number(cineFpsSelect?.value ?? cineFps));
+  });
+  cineFpsSelect?.addEventListener("change", () => {
+    cineFps = Math.max(1, Number(cineFpsSelect!.value) || 2);
+  });
+  atlasBtn?.addEventListener("click", () => {
+    if (!io.listFiles) return;
+    if (loadedAtlas) {
+      const clear = window.confirm(`Label atlas "/data/${loadedAtlas.path}" is loaded. Click OK to clear it, or Cancel to keep it.`);
+      if (clear) clearLabelAtlas();
+      return;
+    }
+    void (async () => {
+      const files = await io.listFiles!("").catch(() => []);
+      const niftis = files.filter((f) => !f.dir && /\.nii(\.gz)?$/i.test(f.name)).map((f) => f.path);
+      const picked = window.prompt(
+        niftis.length
+          ? `Workspace path to label atlas NIfTI (.nii / .nii.gz).\nFound: ${niftis.slice(0, 6).join(", ")}`
+          : "Workspace path to label atlas NIfTI (.nii / .nii.gz):",
+        niftis[0] ?? "",
+      );
+      if (!picked?.trim()) return;
+      await loadLabelAtlas(picked.trim());
+    })().catch((err) => {
+      showBanner(`Could not load atlas: ${err instanceof Error ? err.message : err}`, true, 5000);
+    });
+  });
+  saveSceneBtn?.addEventListener("click", () => {
+    void saveSceneBookmark().catch((err) => {
+      showBanner(`Could not save scene: ${err instanceof Error ? err.message : err}`, true, 5000);
+    });
+  });
+  loadSceneBtn?.addEventListener("click", () => {
+    if (!io.listFiles) return;
+    void (async () => {
+      const files = await io.listFiles!("").catch(() => []);
+      const scenes = files.filter((f) => !f.dir && /\.niivue\.json$/i.test(f.name)).map((f) => f.path);
+      const picked = window.prompt(
+        scenes.length
+          ? `Workspace path to .niivue.json scene bookmark.\nFound: ${scenes.slice(0, 6).join(", ")}`
+          : "Workspace path to .niivue.json scene bookmark:",
+        scenes[0] ?? "",
+      );
+      if (!picked?.trim()) return;
+      await loadSceneBookmark(picked.trim());
+    })().catch((err) => {
+      showBanner(`Could not load scene: ${err instanceof Error ? err.message : err}`, true, 5000);
+    });
+  });
   drawSelect?.addEventListener("change", () => {
     const val = drawSelect!.value;
     if (val === "off") setDrawing(false);
@@ -1282,7 +1754,10 @@ export function createNiivueViewer(
           })));
           for (let idx = 0; idx < resolved.length; idx++) {
             const vol = nv.volumes[idx];
-            recordVolumeScaling(vol as unknown as { id: string; name?: string; hdr?: { scl_slope?: number; scl_inter?: number } }, resolved[idx].scaling);
+            if (vol && volumesSpec[idx].path && !isRemoteUrl(volumesSpec[idx].path!)) {
+              volumeWorkspacePaths.set(vol.id, normalizeWorkspacePath(volumesSpec[idx].path!));
+            }
+            recordVolumeMetadata(vol as unknown as { id: string; name?: string; hdr?: { scl_slope?: number; scl_inter?: number } }, resolved[idx]);
           }
           selectedLayer = volumesSpec.length - 1;
         } finally {
@@ -1301,6 +1776,12 @@ export function createNiivueViewer(
             name: r.name,
             ...(meshesSpec[idx].opacity !== undefined ? { opacity: meshesSpec[idx].opacity } : {}),
           })));
+          for (let idx = 0; idx < resolved.length; idx++) {
+            const m = nv.meshes[idx];
+            if (m && meshesSpec[idx].path && !isRemoteUrl(meshesSpec[idx].path!)) {
+              meshWorkspacePaths.set(m.id, normalizeWorkspacePath(meshesSpec[idx].path!));
+            }
+          }
         } finally {
           for (const r of resolved) {
             if (r.blobUrl) revokeUrl(r.blobUrl);
@@ -1329,8 +1810,10 @@ export function createNiivueViewer(
 
   function dispose(): void {
     if (disposed) return;
+    stopCinePlayback();
     disposed = true;
     ready = false;
+    document.removeEventListener("visibilitychange", onVisibilityChange);
     syncController.dispose();
     resizeObserver.disconnect();
     document.removeEventListener("click", closeOverlayMenu);
@@ -1374,6 +1857,12 @@ export function createNiivueViewer(
       penValue: currentPenValue,
       frame4D: currentFrame4D,
       totalFrames4D,
+      cinePlaying,
+      cineFps,
+      coordinateSpace: currentCoordSpace(),
+      atlasPath: loadedAtlas?.path,
+      atlasHit: lastAtlasHit,
+      atlasMismatch: lastAtlasMismatch,
     }),
     setSliceType,
     setColormap,
@@ -1381,6 +1870,7 @@ export function createNiivueViewer(
     setActiveLayer,
     setWindowRange,
     setFrame4D,
+    setCinePlayback,
     setDrawing,
     undoDrawing,
     drawRoiVoxel,
@@ -1389,6 +1879,11 @@ export function createNiivueViewer(
     setCrosshairSync,
     setCrosshairMM,
     setVoxel,
+    loadLabelAtlas,
+    clearLabelAtlas,
+    exportSceneBookmark,
+    saveSceneBookmark,
+    loadSceneBookmark,
     saveDrawingToWorkspace,
     addOverlay,
     saveScreenshot,

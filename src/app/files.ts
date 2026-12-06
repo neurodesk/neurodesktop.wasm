@@ -1,5 +1,6 @@
-import type { Fs, FsAttr, MemoryFs } from "unkernel";
+import type { Fs, FsAttr } from "unkernel";
 import { FolderFs } from "../container/folder.ts";
+import type { WorkspaceMemoryFs } from "../storage/memory-fs.ts";
 
 export interface Entry {
   name: string;
@@ -20,10 +21,10 @@ const READ = { read: true, write: false, truncate: false, append: false };
  * Paths are relative to /data, without a leading slash.
  */
 export class Workspace {
-  readonly memory: MemoryFs;
+  readonly memory: WorkspaceMemoryFs;
   readonly folders = new Map<string, Fs>();
 
-  constructor(memory: MemoryFs) {
+  constructor(memory: WorkspaceMemoryFs) {
     this.memory = memory;
   }
 
@@ -117,6 +118,55 @@ export class Workspace {
     } finally {
       await file.close?.();
     }
+  }
+
+  /**
+   * Atomically validates and commits a batch of in-memory file outputs into
+   * `this.memory` (never touching mounted host folders). Rejects BEFORE any
+   * mutation if any destination is invalid, targets a mounted host folder,
+   * collides with an existing directory (`EISDIR`), traverses a non-directory
+   * ancestor (`ENOTDIR`), or conflicts with another path in the same batch.
+   */
+  commitStagedMemoryFiles(files: ReadonlyMap<string, Uint8Array>): string[] {
+    const normalized = new Map<string, { segs: string[]; bytes: Uint8Array }>();
+    for (const [rawPath, bytes] of files) {
+      const clean = rawPath.replace(/^\/+|\/+$/g, "");
+      if (!clean) throw new Error("Batch output path cannot be empty.");
+      const segs = clean.split("/");
+      if (segs.some((seg) => !seg || seg === "." || seg === ".." || seg.includes("\0"))) {
+        throw new Error(`Invalid batch output path "${rawPath}".`);
+      }
+      if (this.folders.has(segs[0])) {
+        throw new Error(`Refusing to write batch output into mounted host folder "${segs[0]}".`);
+      }
+      normalized.set(clean, { segs, bytes });
+    }
+    // Preflight the entire destination tree BEFORE mutating any file or directory.
+    for (const [clean, { segs }] of normalized) {
+      for (let i = 1; i < segs.length; i++) {
+        const ancestor = segs.slice(0, i).join("/");
+        if (normalized.has(ancestor)) {
+          throw new Error(`ENOTDIR: batch output "${clean}" conflicts with file output "${ancestor}".`);
+        }
+        const st = this.memory.stat(`/${ancestor}`);
+        if (st && st.type !== "dir") {
+          throw new Error(`ENOTDIR: ancestor "/data/${ancestor}" is not a directory.`);
+        }
+      }
+      const existing = this.memory.stat(`/${clean}`);
+      if (existing && existing.type === "dir") {
+        throw new Error(`EISDIR: destination "/data/${clean}" is an existing directory.`);
+      }
+    }
+    const committed: string[] = [];
+    for (const [clean, { segs, bytes }] of normalized) {
+      if (segs.length > 1) {
+        this.memory.mkdirp(`/${segs.slice(0, -1).join("/")}`);
+      }
+      this.memory.writeFile(`/${clean}`, bytes);
+      committed.push(clean);
+    }
+    return committed;
   }
 
   async rename(from: string, to: string): Promise<void> {

@@ -1,10 +1,14 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { deflateSync } from "node:zlib";
+import { sha1 } from "@noble/hashes/legacy.js";
+import { bytesToHex } from "@noble/hashes/utils.js";
+import forge from "node-forge";
 import "fake-indexeddb/auto";
 import { openDB } from "idb";
 import { DiskCache, PARALLEL_READS, parallel } from "../src/cvmfs/cache.ts";
-import { ObjectStore, objectKey } from "../src/cvmfs/objects.ts";
+import { verifiedSnapshotWithBundle, verifySnapshotBundle } from "../src/cvmfs/manifest.ts";
+import { CvmfsTransportError, isCvmfsTransportError, ObjectStore, objectKey } from "../src/cvmfs/objects.ts";
 
 // 1. Existing durable reads, integrity recovery, pagination, quota errors
 const disk = await DiskCache.open("test");
@@ -297,4 +301,224 @@ assert.equal(active, 0);
   cache.close();
 }
 
-console.log("Verified v2->v3 upgrade, LRU eviction, touch batching, quota recovery, clear/prune serialization, durable reads, and bounded cancellation.");
+// 11. Wave F: Snapshot monotonic persistence, pinned eviction protection, and cryptographic offline re-verification
+{
+  const repo = "offline-snapshot-test";
+  const cache = await DiskCache.open(repo, { maxBytes: 0, protectWindowMs: 0 });
+
+  // Monotonic snapshot write guard + atomic snapshot/pin updates
+  const dummyA = new Uint8Array([1, 2, 3]);
+  assert.equal(
+    await cache.writeSnapshot({
+      revision: 200,
+      savedAt: 1000,
+      manifestBytes: dummyA,
+      whitelistBytes: dummyA,
+      certificateObjectBytes: dummyA,
+    }, "root-200"),
+    true,
+  );
+  assert.deepEqual([...await cache.pinnedKeys()].sort(), ["root-200"]);
+  // Same-revision writeSnapshot must preserve existing nested pins
+  await cache.pin(["nested-200"]);
+  assert.equal(
+    await cache.writeSnapshot({
+      revision: 200,
+      savedAt: 1500,
+      manifestBytes: dummyA,
+      whitelistBytes: dummyA,
+      certificateObjectBytes: dummyA,
+    }, "root-200"),
+    true,
+  );
+  assert.deepEqual([...await cache.pinnedKeys()].sort(), ["nested-200", "root-200"], "Same-revision snapshot write must preserve nested pins");
+  // Stale revision writeSnapshot must reject and leave pins intact
+  assert.equal(
+    await cache.writeSnapshot({
+      revision: 150,
+      savedAt: 2000,
+      manifestBytes: new Uint8Array([9]),
+      whitelistBytes: new Uint8Array([9]),
+      certificateObjectBytes: new Uint8Array([9]),
+    }, "root-150"),
+    false,
+    "Older snapshot revision must not overwrite newer snapshot",
+  );
+  assert.equal((await cache.readSnapshot())?.revision, 200);
+  assert.deepEqual([...await cache.pinnedKeys()].sort(), ["nested-200", "root-200"]);
+  // Advancing revision atomically replaces old pins with the new root pin
+  assert.equal(
+    await cache.writeSnapshot({
+      revision: 205,
+      savedAt: 3000,
+      manifestBytes: new Uint8Array([4, 5]),
+      whitelistBytes: dummyA,
+      certificateObjectBytes: dummyA,
+    }, "root-205"),
+    true,
+  );
+  assert.equal((await cache.readSnapshot())?.revision, 205);
+  assert.deepEqual([...await cache.pinnedKeys()], ["root-205"], "Advancing revision must atomically replace old pins");
+
+  // requirePinStored: MUST NOT replace usable snapshot or pins when the new root catalog was not durably written!
+  assert.equal(
+    await cache.writeSnapshot(
+      {
+        revision: 210,
+        savedAt: 4000,
+        manifestBytes: new Uint8Array([7, 8]),
+        whitelistBytes: dummyA,
+        certificateObjectBytes: dummyA,
+      },
+      "missing-root-210",
+      { requirePinStored: true },
+    ),
+    false,
+    "Snapshot publication must fail when root catalog is absent from durable cache",
+  );
+  assert.equal((await cache.readSnapshot())?.revision, 205, "Previous usable offline snapshot must remain intact");
+  assert.deepEqual([...await cache.pinnedKeys()], ["root-205"], "Previous pins must remain intact");
+
+  // Once the new root catalog IS durably persisted, requirePinStored succeeds atomically
+  await cache.write("root-210", "/Catalog210", new Uint8Array(64));
+  assert.equal(
+    await cache.writeSnapshot(
+      {
+        revision: 210,
+        savedAt: 4500,
+        manifestBytes: new Uint8Array([7, 8]),
+        whitelistBytes: dummyA,
+        certificateObjectBytes: dummyA,
+      },
+      "root-210",
+      { requirePinStored: true },
+    ),
+    true,
+  );
+  assert.equal((await cache.readSnapshot())?.revision, 210);
+  assert.deepEqual([...await cache.pinnedKeys()], ["root-210"]);
+
+  // Pinning protects catalogs from pruneTo() budget eviction, and setPins replaces old revision pins
+  await cache.write("pinned-cat", "/Catalog", new Uint8Array(100));
+  await cache.write("evictable-1", "/f1", new Uint8Array(100));
+  await cache.write("evictable-2", "/f2", new Uint8Array(100));
+  await cache.pin(["pinned-cat"]);
+  await cache.pruneTo(100, { protectWindowMs: 0 });
+  assert.equal(await cache.has("pinned-cat"), true, "Pinned object must survive budget eviction");
+  assert.equal(await cache.has("evictable-1"), false);
+  assert.equal(await cache.has("evictable-2"), false);
+
+  await cache.write("new-rev-cat", "/CatalogNew", new Uint8Array(100));
+  await cache.setPins(["new-rev-cat"]);
+  await cache.pruneTo(100, { protectWindowMs: 0 });
+  assert.equal(await cache.has("new-rev-cat"), true, "New revision pin must survive");
+  assert.equal(await cache.has("pinned-cat"), false, "Unpinned old revision catalog must be evictable");
+
+  // clear() wipes snapshot & pinned keys cleanly
+  await cache.clear();
+  assert.equal(await cache.readSnapshot(), undefined);
+  assert.equal((await cache.pinnedKeys()).size, 0);
+  cache.close();
+
+  // Cryptographic verifySnapshotBundle: valid passes, expired/tampered/wrong-repo/bad-cert-hash fail closed!
+  const masterKeys = forge.pki.rsa.generateKeyPair(1024);
+  const pubKeys = forge.pki.rsa.generateKeyPair(1024);
+  const masterPem = forge.pki.publicKeyToPem(masterKeys.publicKey);
+
+  const cert = forge.pki.createCertificate();
+  cert.publicKey = pubKeys.publicKey;
+  cert.serialNumber = "01";
+  cert.validity.notBefore = new Date("2025-01-01T00:00:00Z");
+  cert.validity.notAfter = new Date("2035-01-01T00:00:00Z");
+  cert.setSubject([{ name: "commonName", value: "test-publisher" }]);
+  cert.setIssuer([{ name: "commonName", value: "test-publisher" }]);
+  cert.sign(pubKeys.privateKey, forge.md.sha256.create());
+  const certPem = forge.pki.certificateToPem(cert);
+  const certDer = forge.pem.decode(certPem)[0].body;
+  const certFingerprint = bytesToHex(sha1(forge.util.binary.raw.decode(certDer)));
+
+  const certCompressed = new Uint8Array(deflateSync(Buffer.from(certPem, "utf8")));
+  const certObjHash = bytesToHex(sha1(certCompressed));
+  const rootCatHash = "a".repeat(40);
+  const repoName = "test.neurodesk.org";
+
+  const makeLetter = (payloadText: string, signFn: (hashAscii: string) => Uint8Array) => {
+    const payload = new TextEncoder().encode(payloadText);
+    const digestHex = bytesToHex(sha1(payload));
+    const sig = signFn(digestHex);
+    const header = new TextEncoder().encode(`--\n${digestHex}\n`);
+    const out = new Uint8Array(payload.length + header.length + sig.length);
+    out.set(payload, 0);
+    out.set(header, payload.length);
+    out.set(sig, payload.length + header.length);
+    return out;
+  };
+
+  const whitelistPayload = `20260101000000\nE20300101000000\nN${repoName}\n${certFingerprint}\n`;
+  const whitelistBytes = makeLetter(whitelistPayload, (h) => {
+    const rawSig = masterKeys.privateKey.sign(h as unknown as forge.md.MessageDigest, "NONE");
+    return Uint8Array.from(rawSig, (c) => c.charCodeAt(0));
+  });
+
+  const manifestPayload = `C${rootCatHash}\nR${"d41d8cd98f00b204e9800998ecf8427e"}\nX${certObjHash}\nS42\nN${repoName}\n`;
+  const manifestBytes = makeLetter(manifestPayload, (h) => {
+    const md = forge.md.sha1.create();
+    md.update(h, "utf8");
+    const rawSig = pubKeys.privateKey.sign(md);
+    return Uint8Array.from(rawSig, (c) => c.charCodeAt(0));
+  });
+
+  const validBundle = {
+    manifestBytes,
+    whitelistBytes,
+    certificateObjectBytes: certCompressed,
+  };
+  const verified = await verifySnapshotBundle(validBundle, repoName, masterPem, Date.parse("2026-06-01T00:00:00Z"));
+  assert.deepEqual(verified, { rootCatalog: rootCatHash, revision: 42 });
+
+  // Expired whitelist MUST fail closed!
+  await assert.rejects(
+    verifySnapshotBundle(validBundle, repoName, masterPem, Date.parse("2031-01-01T00:00:00Z")),
+    /expired/i,
+  );
+  // Wrong repository MUST fail closed!
+  await assert.rejects(
+    verifySnapshotBundle(validBundle, "other.repo.org", masterPem, Date.parse("2026-06-01T00:00:00Z")),
+    /another repository/i,
+  );
+  // Tampered certificate object bytes MUST fail SHA-1 check!
+  const tamperedCert = certCompressed.slice();
+  tamperedCert[0] ^= 0xff;
+  await assert.rejects(
+    verifySnapshotBundle({ ...validBundle, certificateObjectBytes: tamperedCert }, repoName, masterPem, Date.parse("2026-06-01T00:00:00Z")),
+    /hash verification/i,
+  );
+
+  // Transport error detection helper + expired whitelist BEFORE cert fetch MUST NOT classify as transport error!
+  const transportErr = new Error("wrapped", { cause: new CvmfsTransportError("offline") });
+  assert.equal(isCvmfsTransportError(transportErr), true);
+  assert.equal(isCvmfsTransportError(new Error("CVMFS whitelist signature did not verify")), false);
+
+  const expiredWhitelistPayload = `20200101000000\nE20200102000000\nN${repoName}\n${certFingerprint}\n`;
+  const expiredWhitelistBytes = makeLetter(expiredWhitelistPayload, (h) => {
+    const rawSig = masterKeys.privateKey.sign(h as unknown as forge.md.MessageDigest, "NONE");
+    return Uint8Array.from(rawSig, (c) => c.charCodeAt(0));
+  });
+  let certFetched = false;
+  let caughtErr: unknown;
+  try {
+    await verifiedSnapshotWithBundle("https://mirror.invalid", repoName, masterPem, async (input) => {
+      const u = String(input);
+      if (u.endsWith("/.cvmfspublished")) return new Response(manifestBytes);
+      if (u.endsWith("/.cvmfswhitelist")) return new Response(expiredWhitelistBytes);
+      certFetched = true;
+      throw new TypeError("simulated network down on cert fetch");
+    });
+  } catch (err) {
+    caughtErr = err;
+  }
+  assert.equal(certFetched, false, "Expired whitelist must fail BEFORE fetching certificate");
+  assert.equal(isCvmfsTransportError(caughtErr), false, "Expired whitelist must NOT be misclassified as transport error");
+}
+
+console.log("Verified v2->v3 upgrade, LRU eviction, touch batching, quota recovery, clear/prune serialization, durable reads, bounded cancellation, and offline CVMFS snapshot verification/pinning.");

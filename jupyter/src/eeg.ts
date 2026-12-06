@@ -10,17 +10,24 @@ import { DRIVE_NAME, errorMessage, getBridge } from "./bridge";
 import {
   buildChannelDerivations,
   buildFilterChain,
+  computeStftSpectrogram,
+  computeTopomapGrid,
   computeWelchPsd,
   deriveBidsEventsPath,
+  ELECTRODE_2D_COORDS,
   filterContiguousFiniteRuns,
   filterContextMarginSec,
+  LosslessBidsEventsModel,
   MAX_BIDS_EVENTS_BYTES,
-  parseBidsEventsTsv,
+  parseElectrodeLabel,
+  TOPOMAP_BANDS,
   voltageScaleToUv,
   type ChannelDerivation,
   type EegFilterConfig,
   type EegMontageMode,
   type ParsedBidsEvent,
+  type StftSpectrogramResult,
+  type TopomapGridResult,
   type WelchPsdResult,
 } from "./eeg-dsp";
 import { openEegRecording, type EegMarker, type EegRecording, type EegSegment } from "./eeg-parsers";
@@ -59,6 +66,26 @@ interface RenderedChannelStats {
 }
 
 type MarkerSourceMode = "both" | "file" | "bids";
+type AnalysisDrawerMode = "none" | "psd" | "stft" | "topomap";
+
+/** Perceptually smooth Inferno-like RGB ramp for STFT & Topomap rendering (t in [0, 1]). */
+function heatColorRgb(t: number): [number, number, number] {
+  const c = Math.max(0, Math.min(1, t));
+  if (c < 0.25) {
+    const u = c / 0.25;
+    return [Math.round(16 + u * 72), Math.round(12 + u * 16), Math.round(48 + u * 86)];
+  }
+  if (c < 0.5) {
+    const u = (c - 0.25) / 0.25;
+    return [Math.round(88 + u * 102), Math.round(28 + u * 28), Math.round(134 - u * 30)];
+  }
+  if (c < 0.75) {
+    const u = (c - 0.5) / 0.25;
+    return [Math.round(190 + u * 55), Math.round(56 + u * 88), Math.round(104 - u * 72)];
+  }
+  const u = (c - 0.75) / 0.25;
+  return [Math.round(245 + u * 10), Math.round(144 + u * 104), Math.round(32 + u * 138)];
+}
 
 interface DisplayMarker {
   onsetSec: number;
@@ -171,18 +198,36 @@ class EegViewerWidget extends Widget {
   private readonly _notchSelect: HTMLSelectElement;
   private readonly _markerSourceSelect: HTMLSelectElement;
   private readonly _psdToggleBtn: HTMLButtonElement;
+  private readonly _stftToggleBtn: HTMLButtonElement;
+  private readonly _topoToggleBtn: HTMLButtonElement;
+  private readonly _editEventsBtn: HTMLButtonElement;
   private readonly _demeanCb: HTMLInputElement;
   private readonly _pageEl: HTMLSpanElement;
   private readonly _timeInput: HTMLInputElement;
   private readonly _canvas: HTMLCanvasElement;
   private readonly _psdDrawer: HTMLDivElement;
+  private readonly _drawerTitleEl: HTMLElement;
   private readonly _psdChannelSelect: HTMLSelectElement;
+  private readonly _topoBandSelect: HTMLSelectElement;
   private readonly _psdMetaEl: HTMLSpanElement;
   private readonly _psdCanvas: HTMLCanvasElement;
+  private readonly _eventsDrawer: HTMLDivElement;
+  private readonly _eventsStatusEl: HTMLSpanElement;
+  private readonly _eventOnsetInput: HTMLInputElement;
+  private readonly _eventDurInput: HTMLInputElement;
+  private readonly _eventLabelInput: HTMLInputElement;
+  private readonly _eventsAddBtn: HTMLButtonElement;
+  private readonly _eventsSaveBtn: HTMLButtonElement;
+  private readonly _eventsListEl: HTMLDivElement;
   private readonly _resizeObs: ResizeObserver;
 
   private _recording: EegRecording | undefined;
   private _bidsEvents: ParsedBidsEvent[] = [];
+  private _bidsEventsModel: LosslessBidsEventsModel | undefined;
+  private _bidsEventsLoadState: "loading" | "loaded" | "absent" | "error" | "non-bids" = "loading";
+  private _bidsEventsLoadError: string | undefined;
+  private _bidsEventsExistsOnDisk = false;
+  private _bidsEventsMtimeMs: number | undefined;
   private _bidsEventsPath: string | undefined;
   private _bidsEventsTruncated = false;
   private _markerSource: MarkerSourceMode = "both";
@@ -202,8 +247,13 @@ class EegViewerWidget extends Widget {
   private _lastMarkers: DisplayMarker[] = [];
   private _lastStats: RenderedChannelStats[] = [];
   private _psdOpen = false;
+  private _analysisMode: AnalysisDrawerMode = "none";
   private _psdChannelId = "";
+  private _topoBandId = "alpha";
   private _lastPsd: WelchPsdResult | undefined;
+  private _lastStft: StftSpectrogramResult | undefined;
+  private _lastTopomap: TopomapGridResult | undefined;
+  private _eventsEditMode = false;
 
   constructor(path: string) {
     super();
@@ -349,13 +399,28 @@ class EegViewerWidget extends Widget {
     this._psdToggleBtn.textContent = "PSD";
     this._psdToggleBtn.title = "Toggle Welch Power Spectral Density drawer";
     this._psdToggleBtn.style.cssText = BTN_CSS;
-    this._psdToggleBtn.addEventListener("click", () => {
-      this._psdOpen = !this._psdOpen;
-      this._psdDrawer.style.display = this._psdOpen ? "flex" : "none";
-      this._psdToggleBtn.style.borderColor = this._psdOpen ? "#5aa9ff" : "#3c4250";
-      if (this._psdOpen) this._updatePsd();
-      this._drawCurrent();
-    });
+    this._psdToggleBtn.addEventListener("click", () => this._toggleAnalysisMode("psd"));
+
+    this._stftToggleBtn = document.createElement("button");
+    this._stftToggleBtn.type = "button";
+    this._stftToggleBtn.textContent = "STFT";
+    this._stftToggleBtn.title = "Toggle STFT time-frequency spectrogram drawer";
+    this._stftToggleBtn.style.cssText = BTN_CSS;
+    this._stftToggleBtn.addEventListener("click", () => this._toggleAnalysisMode("stft"));
+
+    this._topoToggleBtn = document.createElement("button");
+    this._topoToggleBtn.type = "button";
+    this._topoToggleBtn.textContent = "Topomap";
+    this._topoToggleBtn.title = "Toggle 2D 10–20 scalp band-power topography drawer";
+    this._topoToggleBtn.style.cssText = BTN_CSS;
+    this._topoToggleBtn.addEventListener("click", () => this._toggleAnalysisMode("topomap"));
+
+    this._editEventsBtn = document.createElement("button");
+    this._editEventsBtn.type = "button";
+    this._editEventsBtn.textContent = "Edit Events";
+    this._editEventsBtn.title = "Enable lossless BIDS *_events.tsv editing mode";
+    this._editEventsBtn.style.cssText = BTN_CSS;
+    this._editEventsBtn.addEventListener("click", () => this._toggleEventsEditMode());
 
     const prevCh = document.createElement("button");
     prevCh.type = "button";
@@ -395,6 +460,9 @@ class EegViewerWidget extends Widget {
       this._markerSourceSelect,
       demeanWrap,
       this._psdToggleBtn,
+      this._stftToggleBtn,
+      this._topoToggleBtn,
+      this._editEventsBtn,
       prevCh,
       nextCh,
       this._pageEl,
@@ -414,28 +482,41 @@ class EegViewerWidget extends Widget {
     this._canvas = document.createElement("canvas");
     this._canvas.style.cssText = "display:block;width:100%;height:100%;";
     this._canvas.addEventListener("mousemove", (e) => this._handleHover(e));
+    this._canvas.addEventListener("click", (e) => this._handleCanvasClick(e));
     canvasWrap.append(this._canvas);
 
-    // Collapsible Welch PSD spectrum drawer
+    // Collapsible spectral / topomap analysis drawer (Welch PSD, STFT Spectrogram, 10-20 Topomap)
     this._psdDrawer = document.createElement("div");
     this._psdDrawer.className = "nd-eeg-psd-drawer";
     this._psdDrawer.style.cssText =
-      "display:none;flex-direction:column;height:190px;flex-shrink:0;border-top:1px solid #2c313b;background:#14171f;";
+      "display:none;flex-direction:column;height:210px;flex-shrink:0;border-top:1px solid #2c313b;background:#14171f;";
     const psdBar = document.createElement("div");
     psdBar.style.cssText =
       "display:flex;flex-wrap:wrap;align-items:center;gap:8px;padding:4px 10px;background:#1a1d24;border-bottom:1px solid #262b35;font-size:11px;";
-    const psdTitle = document.createElement("strong");
-    psdTitle.textContent = "Welch PSD (dB µV²/Hz)";
+    this._drawerTitleEl = document.createElement("strong");
+    this._drawerTitleEl.textContent = "Welch PSD (dB µV²/Hz)";
     this._psdChannelSelect = document.createElement("select");
     this._psdChannelSelect.setAttribute("aria-label", "PSD channel");
     this._psdChannelSelect.style.cssText = SELECT_CSS;
     this._psdChannelSelect.addEventListener("change", () => {
       this._psdChannelId = this._psdChannelSelect.value;
-      this._updatePsd();
+      void this._renderWindow();
+    });
+    this._topoBandSelect = document.createElement("select");
+    this._topoBandSelect.setAttribute("aria-label", "Topomap frequency band");
+    this._topoBandSelect.style.cssText = `${SELECT_CSS}display:none;`;
+    for (const b of TOPOMAP_BANDS) {
+      const opt = new Option(b.label, b.id);
+      if (b.id === this._topoBandId) opt.selected = true;
+      this._topoBandSelect.append(opt);
+    }
+    this._topoBandSelect.addEventListener("change", () => {
+      this._topoBandId = this._topoBandSelect.value;
+      this._updateAnalysisDrawer();
     });
     this._psdMetaEl = document.createElement("span");
     this._psdMetaEl.style.cssText = "color:#9aa1ad;";
-    psdBar.append(psdTitle, this._psdChannelSelect, this._psdMetaEl);
+    psdBar.append(this._drawerTitleEl, this._psdChannelSelect, this._topoBandSelect, this._psdMetaEl);
 
     const psdCanvasWrap = document.createElement("div");
     psdCanvasWrap.style.cssText = "flex:1 1 auto;position:relative;min-height:110px;";
@@ -444,12 +525,75 @@ class EegViewerWidget extends Widget {
     psdCanvasWrap.append(this._psdCanvas);
     this._psdDrawer.append(psdBar, psdCanvasWrap);
 
-    this.node.append(bar, statusBar, canvasWrap, this._psdDrawer);
+    // Collapsible lossless BIDS *_events.tsv editor drawer (only active in Edit Events mode)
+    this._eventsDrawer = document.createElement("div");
+    this._eventsDrawer.className = "nd-eeg-events-drawer";
+    this._eventsDrawer.style.cssText =
+      "display:none;flex-direction:column;max-height:185px;flex-shrink:0;border-top:1px solid #2c313b;background:#14171f;";
+    const evBar = document.createElement("div");
+    evBar.style.cssText =
+      "display:flex;flex-wrap:wrap;align-items:center;gap:6px;padding:5px 10px;background:#1a1d24;border-bottom:1px solid #262b35;font-size:11px;";
+    const evTitle = document.createElement("strong");
+    evTitle.textContent = "BIDS Events Editor";
+
+    this._eventOnsetInput = document.createElement("input");
+    this._eventOnsetInput.type = "number";
+    this._eventOnsetInput.step = "0.01";
+    this._eventOnsetInput.min = "0";
+    this._eventOnsetInput.placeholder = "onset (s)";
+    this._eventOnsetInput.setAttribute("aria-label", "Event onset seconds");
+    this._eventOnsetInput.style.cssText = `${SELECT_CSS}width:74px;`;
+
+    this._eventDurInput = document.createElement("input");
+    this._eventDurInput.type = "number";
+    this._eventDurInput.step = "0.01";
+    this._eventDurInput.min = "0";
+    this._eventDurInput.value = "0";
+    this._eventDurInput.placeholder = "dur (s)";
+    this._eventDurInput.setAttribute("aria-label", "Event duration seconds");
+    this._eventDurInput.style.cssText = `${SELECT_CSS}width:64px;`;
+
+    this._eventLabelInput = document.createElement("input");
+    this._eventLabelInput.type = "text";
+    this._eventLabelInput.placeholder = "trial_type / label";
+    this._eventLabelInput.setAttribute("aria-label", "Event label");
+    this._eventLabelInput.style.cssText = `${SELECT_CSS}width:130px;`;
+
+    this._eventsAddBtn = document.createElement("button");
+    this._eventsAddBtn.type = "button";
+    this._eventsAddBtn.textContent = "+ Add";
+    this._eventsAddBtn.style.cssText = BTN_CSS;
+    this._eventsAddBtn.addEventListener("click", () => this._addEventFromForm());
+
+    this._eventsSaveBtn = document.createElement("button");
+    this._eventsSaveBtn.type = "button";
+    this._eventsSaveBtn.textContent = "Save *_events.tsv";
+    this._eventsSaveBtn.style.cssText = `${BTN_CSS}border-color:#5aa9ff;`;
+    this._eventsSaveBtn.addEventListener("click", () => void this._saveBidsEvents());
+
+    this._eventsStatusEl = document.createElement("span");
+    this._eventsStatusEl.style.cssText = "color:#9aa1ad;";
+    evBar.append(
+      evTitle,
+      this._eventOnsetInput,
+      this._eventDurInput,
+      this._eventLabelInput,
+      this._eventsAddBtn,
+      this._eventsSaveBtn,
+      this._eventsStatusEl,
+    );
+
+    this._eventsListEl = document.createElement("div");
+    this._eventsListEl.style.cssText =
+      "flex:1 1 auto;overflow-y:auto;padding:4px 10px;display:flex;flex-direction:column;gap:3px;font-size:11px;";
+    this._eventsDrawer.append(evBar, this._eventsListEl);
+
+    this.node.append(bar, statusBar, canvasWrap, this._psdDrawer, this._eventsDrawer);
 
     this._resizeObs = new ResizeObserver(() => {
       if (this._recording) {
         this._drawCurrent();
-        if (this._psdOpen) this._drawPsd();
+        if (this._analysisMode !== "none") this._drawAnalysisCanvas();
       }
     });
     this._resizeObs.observe(canvasWrap);
@@ -504,9 +648,243 @@ class EegViewerWidget extends Widget {
       filter: this._filter,
       demean: this._demean && this._filter.highPassHz === 0,
       psdOpen: this._psdOpen,
+      analysisMode: this._analysisMode,
       psd: psdSummary,
+      stft: this._lastStft && !this._lastStft.insufficientData
+        ? {
+            nCols: this._lastStft.nCols,
+            nFreqs: this._lastStft.nFreqs,
+            nperseg: this._lastStft.nperseg,
+            minDb: this._lastStft.minDb,
+            maxDb: this._lastStft.maxDb,
+          }
+        : null,
+      topomap: this._lastTopomap
+        ? {
+            available: this._lastTopomap.available,
+            reason: this._lastTopomap.reason ?? null,
+            sparseWarning: this._lastTopomap.sparseWarning ?? null,
+            electrodeCount: this._lastTopomap.electrodes.length,
+            band: this._lastTopomap.band.id,
+          }
+        : null,
+      eventsEditMode: this._eventsEditMode,
+      eventsDirty: this._bidsEventsModel?.dirty ?? false,
+      eventsCanSave: this._bidsEventsModel?.canSave ?? false,
       stats: this._lastStats,
     };
+  }
+
+  private _toggleAnalysisMode(mode: "psd" | "stft" | "topomap"): void {
+    this._analysisMode = this._analysisMode === mode ? "none" : mode;
+    this._psdOpen = this._analysisMode === "psd";
+    this._psdDrawer.style.display = this._analysisMode === "none" ? "none" : "flex";
+    this._psdToggleBtn.style.borderColor = this._analysisMode === "psd" ? "#5aa9ff" : "#3c4250";
+    this._stftToggleBtn.style.borderColor = this._analysisMode === "stft" ? "#5aa9ff" : "#3c4250";
+    this._topoToggleBtn.style.borderColor = this._analysisMode === "topomap" ? "#5aa9ff" : "#3c4250";
+    this._psdChannelSelect.style.display = this._analysisMode === "topomap" ? "none" : "";
+    this._topoBandSelect.style.display = this._analysisMode === "topomap" ? "" : "none";
+    this._drawerTitleEl.textContent =
+      this._analysisMode === "stft"
+        ? "STFT Spectrogram (dB µV²/Hz)"
+        : this._analysisMode === "topomap"
+          ? "10–20 Scalp Topomap (dB µV²)"
+          : "Welch PSD (dB µV²/Hz)";
+    if (this._analysisMode !== "none") {
+      void this._renderWindow();
+    } else {
+      this._lastPsd = undefined;
+      this._lastStft = undefined;
+      this._lastTopomap = undefined;
+      this.node.dataset.eegState = JSON.stringify(this._exportState());
+      this._drawCurrent();
+    }
+  }
+
+  private _toggleEventsEditMode(): void {
+    this._eventsEditMode = !this._eventsEditMode;
+    this._editEventsBtn.style.borderColor = this._eventsEditMode ? "#00d4ff" : "#3c4250";
+    this._eventsDrawer.style.display = this._eventsEditMode ? "flex" : "none";
+    if (this._eventsEditMode) {
+      if (!this._bidsEventsModel && this._bidsEventsLoadState === "absent") {
+        const derived = deriveBidsEventsPath(this._path);
+        if (derived) {
+          this._bidsEventsPath = derived;
+          this._bidsEventsModel = LosslessBidsEventsModel.createEmpty();
+        }
+      }
+      this._renderEventsEditor();
+    }
+    this.node.dataset.eegState = JSON.stringify(this._exportState());
+    this._drawCurrent();
+  }
+
+  private _handleCanvasClick(event: MouseEvent): void {
+    if (!this._eventsEditMode || !this._recording) return;
+    const rect = this._canvas.getBoundingClientRect();
+    const x = event.clientX - rect.left;
+    const padLeft = 82;
+    const padRight = 14;
+    const plotW = Math.max(40, rect.width - padLeft - padRight);
+    if (x < padLeft || x > padLeft + plotW) return;
+    const t = Math.max(0, this._startSec + ((x - padLeft) / plotW) * this._windowSec);
+    this._eventOnsetInput.value = t.toFixed(3);
+    if (!this._eventLabelInput.value.trim()) this._eventLabelInput.value = "event";
+    this._eventLabelInput.focus();
+  }
+
+  private _renderEventsEditor(): void {
+    const model = this._bidsEventsModel;
+    this._eventsListEl.replaceChildren();
+    if (this._bidsEventsLoadState === "loading") {
+      this._eventsAddBtn.disabled = true;
+      this._eventsSaveBtn.disabled = true;
+      this._eventsStatusEl.textContent = "Loading sibling *_events.tsv…";
+      return;
+    }
+    if (this._bidsEventsLoadState === "error") {
+      this._eventsAddBtn.disabled = true;
+      this._eventsSaveBtn.disabled = true;
+      this._eventsStatusEl.textContent = `Read-only (load error): ${this._bidsEventsLoadError ?? "Could not read *_events.tsv"}`;
+      return;
+    }
+    if (!this._bidsEventsPath || !model) {
+      this._eventsAddBtn.disabled = true;
+      this._eventsSaveBtn.disabled = true;
+      this._eventsStatusEl.textContent = "BIDS event editing requires a BIDS *_eeg.<ext> filename.";
+      return;
+    }
+    const canSave = model.canSave;
+    this._eventsAddBtn.disabled = !canSave;
+    this._eventsSaveBtn.disabled = !canSave || !model.dirty;
+    this._eventsStatusEl.textContent = !canSave
+      ? `Read-only: ${model.readOnlyReason}`
+      : model.dirty
+        ? `Unsaved changes to /data/${this._bidsEventsPath} (click waveform to pick onset)`
+        : `/data/${this._bidsEventsPath} · click waveform to pick onset`;
+
+    const events = model.events();
+    if (!events.length) {
+      const empty = document.createElement("div");
+      empty.style.color = "#8a92a0";
+      empty.textContent = "No events yet. Click the waveform or enter onset + label above to add one.";
+      this._eventsListEl.append(empty);
+      return;
+    }
+    for (const ev of events.slice(0, 200)) {
+      const row = document.createElement("div");
+      row.style.cssText =
+        "display:flex;align-items:center;justify-content:space-between;gap:8px;padding:2px 6px;border-radius:3px;background:#1a1d24;";
+      const txt = document.createElement("span");
+      txt.style.cssText = "font-family:ui-monospace,Menlo,monospace;";
+      txt.textContent = `${ev.onsetSec.toFixed(3)}s (+${ev.durationSec.toFixed(2)}s) · ${ev.label}`;
+      const btns = document.createElement("span");
+      btns.style.cssText = "display:flex;gap:4px;";
+
+      const jumpBtn = document.createElement("button");
+      jumpBtn.type = "button";
+      jumpBtn.textContent = "Go";
+      jumpBtn.style.cssText = BTN_CSS;
+      jumpBtn.addEventListener("click", () => this._seek(Math.max(0, ev.onsetSec - this._windowSec * 0.25)));
+
+      const delBtn = document.createElement("button");
+      delBtn.type = "button";
+      delBtn.textContent = "Delete";
+      delBtn.style.cssText = BTN_CSS;
+      delBtn.disabled = !canSave;
+      delBtn.addEventListener("click", () => {
+        if (model.deleteEvent(ev.id)) {
+          this._bidsEvents = model.events();
+          this._renderEventsEditor();
+          void this._renderWindow();
+        }
+      });
+
+      btns.append(jumpBtn, delBtn);
+      row.append(txt, btns);
+      this._eventsListEl.append(row);
+    }
+  }
+
+  private _addEventFromForm(): void {
+    const model = this._bidsEventsModel;
+    if (!model || !model.canSave) return;
+    const onset = Number(this._eventOnsetInput.value);
+    const dur = Number(this._eventDurInput.value || "0");
+    const label = this._eventLabelInput.value.trim() || "event";
+    if (!Number.isFinite(onset) || onset < 0) {
+      this._eventsStatusEl.textContent = "Enter a valid non-negative onset (seconds).";
+      return;
+    }
+    model.addEvent(onset, Number.isFinite(dur) && dur >= 0 ? dur : 0, label);
+    this._bidsEvents = model.events();
+    this._renderEventsEditor();
+    void this._renderWindow();
+  }
+
+  private async _saveBidsEvents(): Promise<void> {
+    const model = this._bidsEventsModel;
+    const targetPath = this._bidsEventsPath;
+    if (!model || !targetPath) return;
+    if (this._bidsEventsLoadState !== "loaded" && this._bidsEventsLoadState !== "absent") {
+      this._eventsStatusEl.textContent = "Refused save: sibling *_events.tsv was not cleanly loaded.";
+      return;
+    }
+    if (!model.canSave) {
+      this._eventsStatusEl.textContent = `Refused save: ${model.readOnlyReason}`;
+      return;
+    }
+    const bridge = getBridge();
+    try {
+      let existing: Awaited<ReturnType<typeof bridge.stat>> | undefined;
+      let confirmedAbsent = false;
+      try {
+        existing = await bridge.stat(targetPath);
+      } catch (err) {
+        const code = (err as { code?: string })?.code;
+        const msg = errorMessage(err);
+        if (code === "ENOENT" || /ENOENT|not found|no such file/i.test(msg)) {
+          confirmedAbsent = true;
+        } else {
+          this._eventsStatusEl.textContent = `Refused save: could not verify ${targetPath} on disk (${msg}).`;
+          return;
+        }
+      }
+
+      if (!this._bidsEventsExistsOnDisk) {
+        if (!confirmedAbsent || existing) {
+          this._eventsStatusEl.textContent =
+            "Conflict: *_events.tsv already exists on disk. Reload before saving to avoid overwriting it.";
+          return;
+        }
+      } else {
+        if (!existing || existing.dir) {
+          this._eventsStatusEl.textContent =
+            "Conflict: *_events.tsv was deleted or replaced on disk since opened. Reload before saving.";
+          return;
+        }
+        if (
+          this._bidsEventsMtimeMs === undefined
+          || Math.abs(existing.mtimeMs - this._bidsEventsMtimeMs) > 1
+        ) {
+          this._eventsStatusEl.textContent =
+            "Conflict: *_events.tsv changed on disk since opened. Reload before saving to avoid overwriting external edits.";
+          return;
+        }
+      }
+      const serialized = model.serialize();
+      await bridge.write(targetPath, new TextEncoder().encode(serialized));
+      const updated = await bridge.stat(targetPath).catch(() => undefined);
+      this._bidsEventsExistsOnDisk = true;
+      this._bidsEventsLoadState = "loaded";
+      this._bidsEventsMtimeMs = updated?.mtimeMs ?? Date.now();
+      model.markSaved();
+      this._eventsStatusEl.textContent = `Saved lossless TSV to /data/${targetPath}`;
+      this._renderEventsEditor();
+      this.node.dataset.eegState = JSON.stringify(this._exportState());
+    } catch (err) {
+      this._eventsStatusEl.textContent = `Save failed: ${errorMessage(err)}`;
+    }
   }
 
   override dispose(): void {
@@ -600,23 +978,71 @@ class EegViewerWidget extends Widget {
 
   private async _loadBidsEvents(gen: number): Promise<void> {
     const eventsPath = deriveBidsEventsPath(this._path);
-    if (!eventsPath) return;
+    if (!eventsPath) {
+      this._bidsEventsLoadState = "non-bids";
+      if (this._eventsEditMode) this._renderEventsEditor();
+      return;
+    }
+    this._bidsEventsLoadState = "loading";
+    this._bidsEventsLoadError = undefined;
     const bridge = getBridge();
+    let st;
     try {
-      const st = await bridge.stat(eventsPath);
-      if (gen !== this._loadGen || this.isDisposed || st.dir || st.size <= 0) return;
-      const toRead = Math.min(st.size, MAX_BIDS_EVENTS_BYTES);
-      const raw = await bridge.readRange(eventsPath, 0, toRead);
+      st = await bridge.stat(eventsPath);
+    } catch (err) {
       if (gen !== this._loadGen || this.isDisposed) return;
-      const text = new TextDecoder("utf-8").decode(raw);
-      const parsed = parseBidsEventsTsv(text);
-      this._bidsEvents = parsed.events;
+      const code = (err as { code?: string })?.code;
+      const msg = errorMessage(err);
+      if (code === "ENOENT" || /ENOENT|not found|no such file/i.test(msg)) {
+        this._bidsEventsLoadState = "absent";
+        this._bidsEventsExistsOnDisk = false;
+        this._bidsEventsPath = eventsPath;
+        if (this._eventsEditMode && !this._bidsEventsModel) {
+          this._bidsEventsModel = LosslessBidsEventsModel.createEmpty();
+        }
+      } else {
+        this._bidsEventsLoadState = "error";
+        this._bidsEventsLoadError = msg;
+        this._bidsEventsExistsOnDisk = true;
+      }
+      if (this._eventsEditMode) this._renderEventsEditor();
+      return;
+    }
+
+    if (gen !== this._loadGen || this.isDisposed) return;
+    if (st.dir) {
+      this._bidsEventsLoadState = "error";
+      this._bidsEventsLoadError = `${eventsPath} is a directory.`;
+      this._bidsEventsExistsOnDisk = true;
+      if (this._eventsEditMode) this._renderEventsEditor();
+      return;
+    }
+
+    try {
+      const toRead = Math.min(st.size, MAX_BIDS_EVENTS_BYTES);
+      const raw = toRead > 0 ? await bridge.readRange(eventsPath, 0, toRead) : new Uint8Array(0);
+      if (gen !== this._loadGen || this.isDisposed) return;
+      const byteTruncated = st.size > MAX_BIDS_EVENTS_BYTES;
+      // Preserve UTF-8 BOM verbatim; use fatal decoding for full editable files,
+      // and non-fatal only for >2 MiB truncated read-only previews where the cut may split a codepoint.
+      const text = new TextDecoder("utf-8", { ignoreBOM: true, fatal: !byteTruncated }).decode(raw);
+      const model = LosslessBidsEventsModel.parse(text, { byteTruncated });
+      this._bidsEventsModel = model;
+      this._bidsEventsMtimeMs = st.mtimeMs;
+      this._bidsEventsExistsOnDisk = true;
+      this._bidsEventsLoadState = "loaded";
+      this._bidsEvents = model.events();
       this._bidsEventsPath = eventsPath;
-      this._bidsEventsTruncated = parsed.truncated || st.size > MAX_BIDS_EVENTS_BYTES;
+      this._bidsEventsTruncated = !model.canSave;
       this._updateInfoBar();
+      if (this._eventsEditMode) this._renderEventsEditor();
       void this._renderWindow();
-    } catch {
-      // No sibling *_events.tsv present — normal for standalone recordings.
+    } catch (err) {
+      if (gen !== this._loadGen || this.isDisposed) return;
+      this._bidsEventsLoadState = "error";
+      this._bidsEventsLoadError = errorMessage(err);
+      this._bidsEventsExistsOnDisk = true;
+      if (this._eventsEditMode) this._renderEventsEditor();
     }
   }
 
@@ -673,13 +1099,24 @@ class EegViewerWidget extends Widget {
       ? `Ch ${this._chPage * this._chPerPage + 1}–${this._chPage * this._chPerPage + visible.length} / ${totalDerivs}`
       : "No signal channels";
 
-    // Also include the currently selected PSD channel if PSD drawer is open and off-page.
-    const psdDeriv = this._psdOpen && this._psdChannelId
-      ? this._derivations.find((d) => d.id === this._psdChannelId)
-      : undefined;
-    const activeDerivs = psdDeriv && !visible.some((d) => d.id === psdDeriv.id)
-      ? [...visible, psdDeriv]
-      : visible;
+    // Include off-page selected PSD/STFT channel or all 10-20 mapped electrodes when Topomap is open.
+    const activeMap = new Map<string, ChannelDerivation>();
+    for (const d of visible) activeMap.set(d.id, d);
+    if ((this._analysisMode === "psd" || this._analysisMode === "stft") && this._psdChannelId) {
+      const sel = this._derivations.find((d) => d.id === this._psdChannelId);
+      if (sel) activeMap.set(sel.id, sel);
+    } else if (this._analysisMode === "topomap") {
+      let added = 0;
+      for (const d of this._derivations) {
+        if (!d.isVoltage || !d.isEegEligible) continue;
+        const parsed = parseElectrodeLabel(d.label);
+        if (parsed && !parsed.alreadyBipolar && ELECTRODE_2D_COORDS[parsed.canonical]) {
+          activeMap.set(d.id, d);
+          if (++added >= 64) break;
+        }
+      }
+    }
+    const activeDerivs = [...activeMap.values()];
 
     const neededRaw = new Set<number>();
     for (const d of activeDerivs) {
@@ -864,14 +1301,264 @@ class EegViewerWidget extends Widget {
     markers.sort((a, b) => a.onsetSec - b.onsetSec);
     this._lastMarkers = markers;
 
-    if (this._psdOpen) {
-      this._updatePsd();
+    if (this._analysisMode !== "none") {
+      this._updateAnalysisDrawer();
     } else {
       this._lastPsd = undefined;
+      this._lastStft = undefined;
+      this._lastTopomap = undefined;
     }
 
     this.node.dataset.eegState = JSON.stringify(this._exportState());
     this._drawCurrent();
+  }
+
+  private _updateAnalysisDrawer(): void {
+    if (this._analysisMode === "psd") {
+      this._lastStft = undefined;
+      this._lastTopomap = undefined;
+      this._updatePsd();
+      return;
+    }
+    if (this._analysisMode === "stft") {
+      this._lastPsd = undefined;
+      this._lastTopomap = undefined;
+      this._updateStft();
+      return;
+    }
+    if (this._analysisMode === "topomap") {
+      this._lastPsd = undefined;
+      this._lastStft = undefined;
+      this._updateTopomap();
+    }
+  }
+
+  private _drawAnalysisCanvas(): void {
+    if (this._analysisMode === "psd") this._drawPsd();
+    else if (this._analysisMode === "stft") this._drawStft();
+    else if (this._analysisMode === "topomap") this._drawTopomap();
+  }
+
+  private _updateStft(): void {
+    const deriv = this._derivations.find((d) => d.id === this._psdChannelId);
+    if (!deriv || !deriv.isVoltage || !deriv.isEegEligible) {
+      this._lastStft = undefined;
+      this._psdMetaEl.textContent = "Select a voltage EEG channel to compute STFT spectrogram.";
+      this._drawStft();
+      return;
+    }
+    const segs = this._lastSegments.get(deriv.id) ?? [];
+    const stft = computeStftSpectrogram(
+      segs.map((s) => ({ startSec: s.startSec, values: s.values })),
+      deriv.sampleRate,
+      this._startSec,
+      this._startSec + this._windowSec,
+    );
+    this._lastStft = stft;
+    this._psdMetaEl.textContent = stft.insufficientData
+      ? `${deriv.label} · ${stft.reason ?? "Insufficient data"}`
+      : `${deriv.label} (${this._montage}) · ${stft.nCols} frames × ${stft.nFreqs} bins · nperseg=${stft.nperseg} · [${stft.minDb.toFixed(1)}, ${stft.maxDb.toFixed(1)}] dB`;
+    this.node.dataset.eegState = JSON.stringify(this._exportState());
+    this._drawStft();
+  }
+
+  private _drawStft(): void {
+    const rect = this._psdCanvas.getBoundingClientRect();
+    const cssW = Math.max(200, Math.floor(rect.width));
+    const cssH = Math.max(100, Math.floor(rect.height));
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    this._psdCanvas.width = Math.floor(cssW * dpr);
+    this._psdCanvas.height = Math.floor(cssH * dpr);
+
+    const ctx = this._psdCanvas.getContext("2d");
+    if (!ctx) return;
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.fillStyle = "#111318";
+    ctx.fillRect(0, 0, cssW, cssH);
+
+    const stft = this._lastStft;
+    if (!stft || stft.insufficientData || stft.nCols < 1 || stft.nFreqs < 2) {
+      ctx.fillStyle = "#9aa1ad";
+      ctx.font = "11px system-ui, sans-serif";
+      ctx.textAlign = "center";
+      ctx.fillText(stft?.reason ?? "No STFT spectrogram available.", cssW / 2, cssH / 2);
+      return;
+    }
+
+    const padLeft = 48;
+    const padRight = 54;
+    const padTop = 10;
+    const padBottom = 22;
+    const plotW = Math.max(40, cssW - padLeft - padRight);
+    const plotH = Math.max(40, cssH - padTop - padBottom);
+    const span = Math.max(6, stft.maxDb - stft.minDb);
+    const colW = plotW / stft.nCols;
+    const binH = plotH / stft.nFreqs;
+
+    for (let c = 0; c < stft.nCols; c++) {
+      if (!stft.validCols[c]) continue;
+      const x = padLeft + c * colW;
+      const base = c * stft.nFreqs;
+      for (let f = 0; f < stft.nFreqs; f++) {
+        const db = stft.dbGrid[base + f];
+        if (!Number.isFinite(db)) continue;
+        const t = (db - stft.minDb) / span;
+        const [r, g, b] = heatColorRgb(t);
+        ctx.fillStyle = `rgb(${r},${g},${b})`;
+        const y = padTop + plotH - (f + 1) * binH;
+        ctx.fillRect(x, y, Math.ceil(colW) + 0.5, Math.ceil(binH) + 0.5);
+      }
+    }
+
+    // Frequency & time axes
+    ctx.fillStyle = "#8a92a0";
+    ctx.font = "9px ui-monospace, Menlo, monospace";
+    const maxF = stft.freqsHz[stft.nFreqs - 1] ?? 0;
+    for (let k = 0; k <= 4; k++) {
+      const f = (k / 4) * maxF;
+      const y = padTop + plotH - (k / 4) * plotH;
+      ctx.textAlign = "right";
+      ctx.fillText(`${f.toFixed(0)}Hz`, padLeft - 5, y + 3);
+    }
+    for (let k = 0; k <= 4; k++) {
+      const tSec = this._startSec + (k / 4) * this._windowSec;
+      const x = padLeft + (k / 4) * plotW;
+      ctx.textAlign = "center";
+      ctx.fillText(`${tSec.toFixed(1)}s`, x, padTop + plotH + 14);
+    }
+
+    // Colorbar
+    const barX = padLeft + plotW + 10;
+    const barW = 10;
+    for (let py = 0; py < plotH; py++) {
+      const t = 1 - py / Math.max(1, plotH - 1);
+      const [r, g, b] = heatColorRgb(t);
+      ctx.fillStyle = `rgb(${r},${g},${b})`;
+      ctx.fillRect(barX, padTop + py, barW, 1.5);
+    }
+    ctx.fillStyle = "#cfd5e0";
+    ctx.textAlign = "left";
+    ctx.fillText(`${stft.maxDb.toFixed(0)}`, barX + barW + 4, padTop + 8);
+    ctx.fillText(`${stft.minDb.toFixed(0)}`, barX + barW + 4, padTop + plotH);
+  }
+
+  private _updateTopomap(): void {
+    const band = TOPOMAP_BANDS.find((b) => b.id === this._topoBandId) ?? TOPOMAP_BANDS[2];
+    const samples: { label: string; psd: WelchPsdResult }[] = [];
+    for (const d of this._derivations) {
+      if (!d.isVoltage || !d.isEegEligible) continue;
+      const segs = this._lastSegments.get(d.id);
+      if (!segs || !segs.length) continue;
+      const psd = computeWelchPsd(segs.map((s) => s.values), d.sampleRate);
+      if (!psd.insufficientData) samples.push({ label: d.label, psd });
+    }
+    const topo = computeTopomapGrid(samples, this._montage, band, 56);
+    this._lastTopomap = topo;
+    if (!topo.available) {
+      this._psdMetaEl.textContent = topo.reason ?? "Topomap unavailable.";
+    } else {
+      const warn = topo.sparseWarning ? ` · ⚠ ${topo.sparseWarning}` : "";
+      this._psdMetaEl.textContent =
+        `${band.label} · ${topo.electrodes.length} sites · montage=${this._montage} · [${topo.minDb.toFixed(1)}, ${topo.maxDb.toFixed(1)}] dB µV²${warn}`;
+    }
+    this.node.dataset.eegState = JSON.stringify(this._exportState());
+    this._drawTopomap();
+  }
+
+  private _drawTopomap(): void {
+    const rect = this._psdCanvas.getBoundingClientRect();
+    const cssW = Math.max(200, Math.floor(rect.width));
+    const cssH = Math.max(110, Math.floor(rect.height));
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    this._psdCanvas.width = Math.floor(cssW * dpr);
+    this._psdCanvas.height = Math.floor(cssH * dpr);
+
+    const ctx = this._psdCanvas.getContext("2d");
+    if (!ctx) return;
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.fillStyle = "#111318";
+    ctx.fillRect(0, 0, cssW, cssH);
+
+    const topo = this._lastTopomap;
+    if (!topo || !topo.available) {
+      ctx.fillStyle = "#9aa1ad";
+      ctx.font = "11px system-ui, sans-serif";
+      ctx.textAlign = "center";
+      ctx.fillText(topo?.reason ?? "Topomap unavailable.", cssW / 2, cssH / 2);
+      return;
+    }
+
+    const radius = Math.max(36, Math.min(cssH * 0.41, cssW * 0.34));
+    const cx = cssW * 0.44;
+    const cy = cssH * 0.54;
+    const span = Math.max(1e-6, topo.maxDb - topo.minDb);
+    const cell = (2 * radius) / topo.gridSize;
+
+    // Interpolated scalp grid inside unit circle
+    for (let r = 0; r < topo.gridSize; r++) {
+      for (let c = 0; c < topo.gridSize; c++) {
+        const v = topo.valuesDb[r * topo.gridSize + c];
+        if (!Number.isFinite(v)) continue;
+        const [red, grn, blu] = heatColorRgb((v - topo.minDb) / span);
+        ctx.fillStyle = `rgb(${red},${grn},${blu})`;
+        ctx.fillRect(cx - radius + c * cell, cy - radius + r * cell, Math.ceil(cell) + 0.5, Math.ceil(cell) + 0.5);
+      }
+    }
+
+    // Head outline, nose (anterior), L/R ears
+    ctx.strokeStyle = "#cfd5e0";
+    ctx.lineWidth = 1.5;
+    ctx.beginPath();
+    ctx.arc(cx, cy, radius, 0, Math.PI * 2);
+    ctx.stroke();
+
+    ctx.beginPath();
+    ctx.moveTo(cx - radius * 0.14, cy - radius * 0.99);
+    ctx.lineTo(cx, cy - radius * 1.15);
+    ctx.lineTo(cx + radius * 0.14, cy - radius * 0.99);
+    ctx.stroke();
+
+    ctx.fillStyle = "#cfd5e0";
+    ctx.font = "10px system-ui, sans-serif";
+    ctx.textAlign = "right";
+    ctx.fillText("L", cx - radius - 8, cy + 4);
+    ctx.textAlign = "left";
+    ctx.fillText("R", cx + radius + 8, cy + 4);
+
+    // Electrode markers
+    ctx.font = "9px ui-monospace, Menlo, monospace";
+    ctx.textAlign = "center";
+    for (const el of topo.electrodes) {
+      const ex = cx + el.x * radius;
+      const ey = cy - el.y * radius;
+      ctx.fillStyle = "#111318";
+      ctx.beginPath();
+      ctx.arc(ex, ey, 3, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.strokeStyle = "#ffffff";
+      ctx.lineWidth = 1;
+      ctx.stroke();
+      ctx.fillStyle = "#ffffff";
+      ctx.fillText(el.canonical, ex, ey - 5);
+    }
+
+    // Colorbar on right
+    const barX = cx + radius + 34;
+    const barTop = cy - radius * 0.8;
+    const barH = radius * 1.6;
+    const barW = 10;
+    for (let py = 0; py < barH; py++) {
+      const t = 1 - py / Math.max(1, barH - 1);
+      const [r, g, b] = heatColorRgb(t);
+      ctx.fillStyle = `rgb(${r},${g},${b})`;
+      ctx.fillRect(barX, barTop + py, barW, 1.5);
+    }
+    ctx.fillStyle = "#cfd5e0";
+    ctx.textAlign = "left";
+    ctx.fillText(`${topo.maxDb.toFixed(1)} dB`, barX + barW + 5, barTop + 8);
+    ctx.fillText(`${topo.minDb.toFixed(1)} dB`, barX + barW + 5, barTop + barH);
+    ctx.fillStyle = "#8a92a0";
+    ctx.fillText("µV² (linear→dB)", barX, barTop + barH + 14);
   }
 
   private _updatePsd(): void {

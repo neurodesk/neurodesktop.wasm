@@ -16,6 +16,25 @@ interface MetaStatsRow {
   bytes: number;
 }
 
+export interface StoredSnapshotBundle {
+  revision: number;
+  savedAt: number;
+  manifestBytes: Uint8Array<ArrayBuffer>;
+  whitelistBytes: Uint8Array<ArrayBuffer>;
+  certificateObjectBytes: Uint8Array<ArrayBuffer>;
+}
+
+interface MetaSnapshotRow extends StoredSnapshotBundle {
+  id: "snapshot";
+}
+
+interface MetaPinnedRow {
+  id: "pinned";
+  keys: string[];
+}
+
+type MetaRow = MetaStatsRow | MetaSnapshotRow | MetaPinnedRow;
+
 interface CacheSchema extends DBSchema {
   entries: {
     key: string;
@@ -26,7 +45,7 @@ interface CacheSchema extends DBSchema {
     };
   };
   bodies: { key: string; value: Uint8Array<ArrayBuffer> };
-  meta: { key: "stats"; value: MetaStatsRow };
+  meta: { key: "stats" | "snapshot" | "pinned"; value: MetaRow };
 }
 
 export type CacheBudgetPreset = "auto" | "1g" | "4g" | "unlimited";
@@ -193,7 +212,118 @@ export class DiskCache {
     return body;
   }
 
-  /** Verifies durable presence in IndexedDB without fetching the full body. */
+  /** Reads the persisted raw signed CVMFS snapshot bundle (re-verified on every offline open). */
+  async readSnapshot(): Promise<StoredSnapshotBundle | undefined> {
+    if (this.closed) return undefined;
+    const row = await this.db.get("meta", "snapshot");
+    if (!row || row.id !== "snapshot") return undefined;
+    if (
+      !(row.manifestBytes instanceof Uint8Array)
+      || !(row.whitelistBytes instanceof Uint8Array)
+      || !(row.certificateObjectBytes instanceof Uint8Array)
+      || typeof row.revision !== "number"
+      || !Number.isSafeInteger(row.revision)
+    ) {
+      return undefined;
+    }
+    return {
+      revision: row.revision,
+      savedAt: row.savedAt,
+      manifestBytes: row.manifestBytes,
+      whitelistBytes: row.whitelistBytes,
+      certificateObjectBytes: row.certificateObjectBytes,
+    };
+  }
+
+  /**
+   * Persists a raw signed snapshot bundle and updates pinned root-catalog keys
+   * atomically in a SINGLE IndexedDB readwrite transaction:
+   * - When `opts.requirePinStored` is true, atomically verifies `pinKey` exists
+   *   in BOTH `entries` and `bodies` inside the same transaction so an online
+   *   open whose root catalog failed to persist can NEVER replace a usable
+   *   offline snapshot or drop its pins.
+   * - Refuses to overwrite a newer revision with an older one.
+   * - When the revision advances (`>`), replaces pinned keys with `[pinKey]`
+   *   (or `[]` if omitted) so prior revisions' catalogs can be evicted under budget.
+   * - When the revision is unchanged (`===`), preserves existing pinned keys
+   *   (merging `pinKey`) so already-warmed nested catalogs stay pinned across reloads.
+   */
+  async writeSnapshot(
+    bundle: StoredSnapshotBundle,
+    pinKey?: string,
+    opts?: { requirePinStored?: boolean },
+  ): Promise<boolean> {
+    if (this.closed) return false;
+    const checkStored = Boolean(opts?.requirePinStored && pinKey);
+    const tx = checkStored
+      ? this.db.transaction(["entries", "bodies", "meta"], "readwrite")
+      : this.db.transaction(["meta"], "readwrite");
+    if (checkStored && pinKey) {
+      const [entryKey, bodyKey] = await Promise.all([
+        tx.objectStore("entries").getKey(pinKey),
+        tx.objectStore("bodies").getKey(pinKey),
+      ]);
+      if (entryKey === undefined || bodyKey === undefined) {
+        await tx.done;
+        return false;
+      }
+    }
+    const meta = tx.objectStore("meta");
+    const [existing, existingPins] = await Promise.all([meta.get("snapshot"), meta.get("pinned")]);
+    const prevRev = existing && existing.id === "snapshot" ? existing.revision : -1;
+    if (prevRev > bundle.revision) {
+      await tx.done;
+      return false;
+    }
+    const advanced = bundle.revision > prevRev;
+    await meta.put({
+      id: "snapshot",
+      revision: bundle.revision,
+      savedAt: bundle.savedAt,
+      manifestBytes: bundle.manifestBytes.slice(),
+      whitelistBytes: bundle.whitelistBytes.slice(),
+      certificateObjectBytes: bundle.certificateObjectBytes.slice(),
+    });
+    if (advanced) {
+      await meta.put({ id: "pinned", keys: pinKey ? [pinKey] : [] });
+    } else if (pinKey) {
+      const set = new Set<string>(existingPins && existingPins.id === "pinned" ? existingPins.keys : []);
+      set.add(pinKey);
+      await meta.put({ id: "pinned", keys: [...set] });
+    }
+    await tx.done;
+    return true;
+  }
+
+  /** Replaces the pinned object key set atomically (so old snapshot catalogs are unpinned on revision upgrade). */
+  async setPins(keys: string[]): Promise<void> {
+    if (this.closed) return;
+    const tx = this.db.transaction("meta", "readwrite");
+    const unique = [...new Set(keys.filter(Boolean))];
+    await tx.objectStore("meta").put({ id: "pinned", keys: unique });
+    await tx.done;
+  }
+
+  /** Marks object keys (e.g. root/nested catalogs, commands.txt) as pinned against budget eviction. */
+  async pin(keys: string[]): Promise<void> {
+    if (this.closed || !keys.length) return;
+    const tx = this.db.transaction("meta", "readwrite");
+    const meta = tx.objectStore("meta");
+    const existing = await meta.get("pinned");
+    const set = new Set<string>(existing && existing.id === "pinned" ? existing.keys : []);
+    for (const k of keys) {
+      if (k) set.add(k);
+    }
+    await meta.put({ id: "pinned", keys: [...set] });
+    await tx.done;
+  }
+
+  /** Returns the current set of pinned object keys. */
+  async pinnedKeys(): Promise<Set<string>> {
+    if (this.closed) return new Set();
+    const row = await this.db.get("meta", "pinned");
+    return new Set(row && row.id === "pinned" ? row.keys : []);
+  }
   async has(key: string): Promise<boolean> {
     if (this.closed) return false;
     const existing = await this.db.getKey("bodies", key);
@@ -269,7 +399,8 @@ export class DiskCache {
     const bodies = tx.objectStore("bodies");
     const meta = tx.objectStore("meta");
     try {
-      const [existing, statsRow] = await Promise.all([entries.get(key), meta.get("stats")]);
+      const [existing, rawStats] = await Promise.all([entries.get(key), meta.get("stats")]);
+      const statsRow = rawStats && rawStats.id === "stats" ? rawStats : undefined;
       const prevCount = statsRow?.count ?? 0;
       const prevBytes = statsRow?.bytes ?? 0;
       const nextCount = existing ? prevCount : prevCount + 1;
@@ -424,6 +555,7 @@ export class DiskCache {
           (currentBytes, chunkBytes) => currentBytes - chunkBytes <= safeTarget,
           cutoff,
           excludeKey,
+          true,
         );
         evictedCount += chunk.evictedCount;
         evictedBytes += chunk.evictedBytes;
@@ -466,6 +598,7 @@ export class DiskCache {
           (_currentBytes, chunkBytes) => evictedBytes + chunkBytes >= needed,
           Number.POSITIVE_INFINITY,
           excludeKey,
+          false,
         );
         evictedCount += chunk.evictedCount;
         evictedBytes += chunk.evictedBytes;
@@ -481,6 +614,7 @@ export class DiskCache {
     stopPredicate: (startingBytes: number, chunkBytes: number) => boolean,
     accessCutoff: number,
     excludeKey?: string,
+    respectPins = true,
   ): Promise<PruneResult & { nextProtectedAccessedAt?: number }> {
     const tx = this.db.transaction(["entries", "bodies", "meta"], "readwrite");
     const entries = tx.objectStore("entries");
@@ -488,7 +622,9 @@ export class DiskCache {
     const meta = tx.objectStore("meta");
     const byAccess = entries.index("byAccess");
 
-    const statsRow = await meta.get("stats");
+    const [rawStats, rawPinned] = await Promise.all([meta.get("stats"), respectPins ? meta.get("pinned") : Promise.resolve(undefined)]);
+    const statsRow = rawStats && rawStats.id === "stats" ? rawStats : undefined;
+    const pinned = rawPinned && rawPinned.id === "pinned" ? new Set(rawPinned.keys) : undefined;
     const startCount = statsRow?.count ?? 0;
     const startBytes = statsRow?.bytes ?? 0;
     if (startCount === 0) {
@@ -506,6 +642,7 @@ export class DiskCache {
         break;
       }
       if (excludeKey && entry.key === excludeKey) continue;
+      if (pinned?.has(entry.key)) continue;
 
       await bodies.delete(entry.key);
       await cursor.delete();
@@ -544,7 +681,7 @@ export class DiskCache {
     if (this.closed) return { count: 0, bytes: 0 };
     const tx = this.db.transaction(["meta", "entries"]);
     const row = await tx.objectStore("meta").get("stats");
-    if (row && typeof row.count === "number" && typeof row.bytes === "number") {
+    if (row && row.id === "stats" && typeof row.count === "number" && typeof row.bytes === "number") {
       return { count: row.count, bytes: row.bytes };
     }
     let count = 0;
@@ -570,12 +707,11 @@ export class DiskCache {
       }
       this.pendingTouches.clear();
       const tx = this.db.transaction(["entries", "bodies", "meta"], "readwrite");
-      await Promise.all([
-        tx.objectStore("entries").clear(),
-        tx.objectStore("bodies").clear(),
-        tx.objectStore("meta").put({ id: "stats", count: 0, bytes: 0 }),
-        tx.done,
-      ]);
+      await tx.objectStore("entries").clear();
+      await tx.objectStore("bodies").clear();
+      await tx.objectStore("meta").clear();
+      await tx.objectStore("meta").put({ id: "stats", count: 0, bytes: 0 });
+      await tx.done;
       this.writeError = "";
       return { evictedCount: 0, evictedBytes: 0, remainingBytes: 0 };
     });

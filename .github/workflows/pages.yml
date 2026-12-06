@@ -47,6 +47,7 @@ jobs:
         run: |
           npm --prefix jupyter run check
           npm run check
+          npm run smoke:memory-fs
           npm run smoke:cache
           npm run smoke:archive
           npm run smoke:eeg
@@ -117,6 +118,7 @@ jobs:
           fi
       - name: Run hermetic Playwright smoke gate on packaged dist
         run: |
+          python scripts/smoke-isolation.py
           python scripts/smoke-jupyter.py --skip-vm --trace-dir test-artifacts/pages-verify
       - name: Upload failure trace and logs
         if: failure()

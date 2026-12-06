@@ -1,4 +1,5 @@
 import type { Workspace } from "../app/files.ts";
+import { streamDownloadToWorkspace, type ConnectorProgress } from "./connectors.ts";
 
 const OPENNEURO_GRAPHQL = "https://openneuro.org/crn/graphql";
 const OPENNEURO_S3 = "https://s3.amazonaws.com/openneuro.org";
@@ -194,13 +195,15 @@ export async function listOpenNeuroDataset(datasetId: string, maxFiles = 1500): 
 }
 
 /**
- * Downloads a single file from an OpenNeuro BIDS dataset into `/data/<datasetId>/<relPath>`.
+ * Streams a single file from an OpenNeuro BIDS dataset into `/data/<datasetId>/<relPath>`
+ * with cancellation, progress reporting, and bounded byte enforcement.
  */
 export async function downloadOpenNeuroFile(
   workspace: Workspace,
   datasetId: string,
   relPath: string,
   s3Key?: string,
+  options: { signal?: AbortSignal; onProgress?: (progress: ConnectorProgress) => void } = {},
 ): Promise<string> {
   const id = validateDatasetId(datasetId);
   const safePath = safeDatasetPath(relPath);
@@ -208,16 +211,9 @@ export async function downloadOpenNeuroFile(
   const fetchSuffix = s3Key && !s3Key.includes("\0") && !s3Key.startsWith("/") ? s3Key : safePath;
   const encodedKey = `${id}/${fetchSuffix}`.split("/").map(encodeURIComponent).join("/");
   const url = `${OPENNEURO_S3}/${encodedKey}`;
-  const resp = await fetch(url);
-  if (!resp.ok) throw new Error(`Could not download ${id}/${safePath}: HTTP ${resp.status}`);
-  const bytes = new Uint8Array(await resp.arrayBuffer());
-  const dest = `${id}/${safePath}`;
-  const parts = dest.split("/").slice(0, -1);
-  let cur = "";
-  for (const part of parts) {
-    cur = cur ? `${cur}/${part}` : part;
-    if (!(await workspace.exists(cur))) await workspace.mkdir(cur);
-  }
-  await workspace.write(dest, bytes);
-  return dest;
+  return streamDownloadToWorkspace(workspace, url, `${id}/${safePath}`, {
+    allowedHosts: ["s3.amazonaws.com"],
+    signal: options.signal,
+    onProgress: options.onProgress,
+  });
 }

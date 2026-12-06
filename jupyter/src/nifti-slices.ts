@@ -875,3 +875,272 @@ export async function renderNiftiMosaicFromWorkspace(
 
   return renderOrthogonalMosaic(header, frameBytes, fingerprint, verifiedOverlay, overlayError);
 }
+
+export interface PairComparisonResult {
+  pathA: string;
+  pathB: string;
+  mosaicA: NiftiMosaicResult;
+  mosaicB: NiftiMosaicResult;
+  geometryMatched: boolean;
+  mismatchReason?: string;
+  /** Signed scaled-voxel `B - A` planes rendered on a symmetric blue-black-red scale (undefined when geometry mismatches). */
+  diffPlanes?: [NiftiSlicePlane, NiftiSlicePlane, NiftiSlicePlane];
+  diffScaleMax?: number;
+  maxAbsDiff?: number;
+  meanAbsDiff?: number;
+}
+
+/**
+ * Renders an explicit before/after side-by-side comparison of two NIfTI-1/2 volumes.
+ * - When `checkOverlayGeometry(A, B)` passes: uses a shared A/B intensity window AND computes
+ *   signed `B - A` on raw scaled voxel intensities BEFORE windowing/quantization.
+ * - When geometry mismatches or is unoriented: renders labeled A and B independently with a
+ *   mismatch reason and disables voxel subtraction (`diffPlanes = undefined`).
+ */
+export async function renderPairComparisonFromWorkspace(
+  bridge: NeurodeskBridge,
+  pathA: string,
+  sizeA: number,
+  pathB: string,
+  sizeB: number,
+  isCancelled: () => boolean,
+): Promise<PairComparisonResult> {
+  const [volA, volB] = await Promise.all([
+    readBoundedFrame0(bridge, pathA, sizeA, isCancelled),
+    readBoundedFrame0(bridge, pathB, sizeB, isCancelled),
+  ]);
+  if (isCancelled()) throw new Error("Cancelled");
+  const [fpA, fpB] = await Promise.all([
+    computeContentFingerprint(sizeA, volA.headerBytes, volA.frameBytes),
+    computeContentFingerprint(sizeB, volB.headerBytes, volB.frameBytes),
+  ]);
+  if (isCancelled()) throw new Error("Cancelled");
+
+  const geom = checkOverlayGeometry(volA.header, volB.header);
+  if (!geom.ok) {
+    return {
+      pathA,
+      pathB,
+      mosaicA: renderOrthogonalMosaic(volA.header, volA.frameBytes, fpA),
+      mosaicB: renderOrthogonalMosaic(volB.header, volB.frameBytes, fpB),
+      geometryMatched: false,
+      mismatchReason: geom.reason,
+    };
+  }
+
+  // Exact matched geometry: extract raw scaled intensities for A and B on identical RAS planes.
+  const h = volA.header;
+  const { nx, ny, nz, pixdim, rasMap } = h;
+  const dims = [nx, ny, nz];
+  const oriented = Boolean(rasMap);
+  const mapR = rasMap ? rasMap[0] : { axis: 0, sign: 1 as const };
+  const mapA = rasMap ? rasMap[1] : { axis: 1, sign: 1 as const };
+  const mapS = rasMap ? rasMap[2] : { axis: 2, sign: 1 as const };
+  const nr = dims[mapR.axis];
+  const na = dims[mapA.axis];
+  const ns = dims[mapS.axis];
+  const pr = pixdim[mapR.axis];
+  const pa = pixdim[mapA.axis];
+  const ps = pixdim[mapS.axis];
+  const midR = Math.floor(nr / 2);
+  const midA = Math.floor(na / 2);
+  const midS = Math.floor(ns / 2);
+
+  const dvA = new DataView(volA.frameBytes.buffer, volA.frameBytes.byteOffset, volA.frameBytes.byteLength);
+  const dvB = new DataView(volB.frameBytes.buffer, volB.frameBytes.byteOffset, volB.frameBytes.byteLength);
+
+  const samplePair = (r: number, a: number, s: number): [number, number] => {
+    const ijk = [0, 0, 0];
+    ijk[mapR.axis] = mapR.sign > 0 ? r : nr - 1 - r;
+    ijk[mapA.axis] = mapA.sign > 0 ? a : na - 1 - a;
+    ijk[mapS.axis] = mapS.sign > 0 ? s : ns - 1 - s;
+    const idx = ijk[0] + nx * (ijk[1] + ny * ijk[2]);
+    const va = readVoxel(dvA, idx * volA.header.bytesPerVoxel, volA.header.datatype, volA.header.littleEndian) * volA.header.slope + volA.header.inter;
+    const vb = readVoxel(dvB, idx * volB.header.bytesPerVoxel, volB.header.datatype, volB.header.littleEndian) * volB.header.slope + volB.header.inter;
+    return [va, vb];
+  };
+
+  const extractRawPlane = (
+    label: string,
+    w: number,
+    ht: number,
+    aspectW: number,
+    aspectH: number,
+    edges: NiftiSliceEdges | undefined,
+    coords: (x: number, y: number) => [number, number, number],
+  ) => {
+    const valsA = new Float32Array(w * ht);
+    const valsB = new Float32Array(w * ht);
+    const valsDiff = new Float32Array(w * ht);
+    for (let y = 0; y < ht; y++) {
+      const vy = ht - 1 - y;
+      for (let x = 0; x < w; x++) {
+        const [r, a, s] = coords(x, vy);
+        const [va, vb] = samplePair(r, a, s);
+        const off = y * w + x;
+        valsA[off] = va;
+        valsB[off] = vb;
+        valsDiff[off] = vb - va;
+      }
+    }
+    return { label, w, h: ht, aspectW, aspectH, edges, valsA, valsB, valsDiff };
+  };
+
+  const rawPlanes = [
+    extractRawPlane(
+      oriented ? "Axial (R→L)" : "I–J (unoriented)",
+      nr, na, nr * pr, na * pa,
+      oriented ? { left: "R", right: "L", top: "A", bottom: "P" } : undefined,
+      (x, y) => [oriented ? nr - 1 - x : x, y, midS],
+    ),
+    extractRawPlane(
+      oriented ? "Coronal (R→L)" : "I–K (unoriented)",
+      nr, ns, nr * pr, ns * ps,
+      oriented ? { left: "R", right: "L", top: "S", bottom: "I" } : undefined,
+      (x, y) => [oriented ? nr - 1 - x : x, midA, y],
+    ),
+    extractRawPlane(
+      oriented ? "Sagittal (A→P)" : "J–K (unoriented)",
+      na, ns, na * pa, ns * ps,
+      oriented ? { left: "A", right: "P", top: "S", bottom: "I" } : undefined,
+      (x, y) => [midR, oriented ? na - 1 - x : x, y],
+    ),
+  ] as const;
+
+  // Common A/B intensity window + signed B - A scale.
+  const abPool: number[] = [];
+  const diffAbsPool: number[] = [];
+  let maxAbsDiff = 0;
+  let sumAbsDiff = 0;
+  let finiteDiffCount = 0;
+  for (const p of rawPlanes) {
+    for (let i = 0; i < p.valsA.length; i++) {
+      const va = p.valsA[i];
+      const vb = p.valsB[i];
+      if (Number.isFinite(va) && va !== 0) abPool.push(va);
+      if (Number.isFinite(vb) && vb !== 0) abPool.push(vb);
+      const d = p.valsDiff[i];
+      if (Number.isFinite(d)) {
+        const ad = Math.abs(d);
+        if (ad > maxAbsDiff) maxAbsDiff = ad;
+        sumAbsDiff += ad;
+        finiteDiffCount++;
+        if (ad > 0) diffAbsPool.push(ad);
+      }
+    }
+  }
+  let commonMin = 0;
+  let commonMax = 1;
+  if (abPool.length > 0) {
+    abPool.sort((a, b) => a - b);
+    commonMin = abPool[Math.floor((abPool.length - 1) * 0.02)];
+    commonMax = abPool[Math.floor((abPool.length - 1) * 0.98)];
+    if (commonMax <= commonMin) {
+      commonMin = abPool[0];
+      commonMax = abPool[abPool.length - 1];
+    }
+  }
+  let diffScaleMax = maxAbsDiff;
+  if (diffAbsPool.length > 16) {
+    diffAbsPool.sort((a, b) => a - b);
+    const p98 = diffAbsPool[Math.floor((diffAbsPool.length - 1) * 0.98)];
+    if (p98 > 0) diffScaleMax = p98;
+  }
+  const meanAbsDiff = finiteDiffCount > 0 ? sumAbsDiff / finiteDiffCount : 0;
+
+  const makeGray = (p: (typeof rawPlanes)[number], vals: Float32Array): NiftiSlicePlane => {
+    const rgba = new Uint8ClampedArray(p.w * p.h * 4);
+    const span = commonMax - commonMin;
+    for (let i = 0; i < vals.length; i++) {
+      const v = vals[i];
+      let g = 0;
+      if (Number.isFinite(v)) {
+        g = span > 0 ? Math.round(Math.max(0, Math.min(1, (v - commonMin) / span)) * 255) : (v === 0 ? 0 : 128);
+      }
+      const off = i * 4;
+      rgba[off] = g; rgba[off + 1] = g; rgba[off + 2] = g; rgba[off + 3] = 255;
+    }
+    return { label: p.label, width: p.w, height: p.h, aspectW: p.aspectW, aspectH: p.aspectH, rgba, edges: p.edges };
+  };
+
+  // Diverging blue (B < A) — black (0) — red/orange (B > A) colormap on raw scaled B - A.
+  const makeDiff = (p: (typeof rawPlanes)[number]): NiftiSlicePlane => {
+    const rgba = new Uint8ClampedArray(p.w * p.h * 4);
+    const scale = diffScaleMax > 0 ? diffScaleMax : 1;
+    for (let i = 0; i < p.valsDiff.length; i++) {
+      const d = p.valsDiff[i];
+      const off = i * 4;
+      if (!Number.isFinite(d) || d === 0) {
+        rgba[off] = 12; rgba[off + 1] = 14; rgba[off + 2] = 18; rgba[off + 3] = 255;
+      } else if (d > 0) {
+        const t = Math.min(1, d / scale);
+        rgba[off] = Math.round(32 + t * 223);
+        rgba[off + 1] = Math.round(16 + t * 110);
+        rgba[off + 2] = Math.round(18 + t * 24);
+        rgba[off + 3] = 255;
+      } else {
+        const t = Math.min(1, -d / scale);
+        rgba[off] = Math.round(16 + t * 38);
+        rgba[off + 1] = Math.round(28 + t * 156);
+        rgba[off + 2] = Math.round(48 + t * 207);
+        rgba[off + 3] = 255;
+      }
+    }
+    return { label: p.label, width: p.w, height: p.h, aspectW: p.aspectW, aspectH: p.aspectH, rgba, edges: p.edges };
+  };
+
+  const planesA: [NiftiSlicePlane, NiftiSlicePlane, NiftiSlicePlane] = [
+    makeGray(rawPlanes[0], rawPlanes[0].valsA),
+    makeGray(rawPlanes[1], rawPlanes[1].valsA),
+    makeGray(rawPlanes[2], rawPlanes[2].valsA),
+  ];
+  const planesB: [NiftiSlicePlane, NiftiSlicePlane, NiftiSlicePlane] = [
+    makeGray(rawPlanes[0], rawPlanes[0].valsB),
+    makeGray(rawPlanes[1], rawPlanes[1].valsB),
+    makeGray(rawPlanes[2], rawPlanes[2].valsB),
+  ];
+  const diffPlanes: [NiftiSlicePlane, NiftiSlicePlane, NiftiSlicePlane] = [
+    makeDiff(rawPlanes[0]),
+    makeDiff(rawPlanes[1]),
+    makeDiff(rawPlanes[2]),
+  ];
+
+  const mosaicA: NiftiMosaicResult = {
+    version: volA.header.version,
+    dims: [nx, ny, nz],
+    frames: volA.header.nt,
+    voxelMm: pixdim,
+    spatialUnits: volA.header.spatialUnits,
+    oriented,
+    affine: volA.header.affine,
+    windowMin: commonMin,
+    windowMax: commonMax,
+    fingerprint: fpA,
+    planes: planesA,
+  };
+  const mosaicB: NiftiMosaicResult = {
+    version: volB.header.version,
+    dims: [nx, ny, nz],
+    frames: volB.header.nt,
+    voxelMm: pixdim,
+    spatialUnits: volB.header.spatialUnits,
+    oriented,
+    affine: volB.header.affine,
+    windowMin: commonMin,
+    windowMax: commonMax,
+    fingerprint: fpB,
+    planes: planesB,
+  };
+
+  return {
+    pathA,
+    pathB,
+    mosaicA,
+    mosaicB,
+    geometryMatched: true,
+    diffPlanes,
+    diffScaleMax,
+    maxAbsDiff,
+    meanAbsDiff,
+  };
+}

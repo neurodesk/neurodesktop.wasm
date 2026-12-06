@@ -6,8 +6,12 @@ import {
   errorMessage,
   getBridge,
   type BridgeBidsInspection,
+  type BridgeConnectorProgress,
   type BridgeOpenNeuroDataset,
   type BridgeOpenNeuroListing,
+  type BridgePublicS3Listing,
+  type BridgeZenodoListing,
+  type BridgeZenodoRecord,
 } from "./bridge";
 import { CMD_OPEN_QC_GALLERY } from "./qc-gallery";
 
@@ -18,8 +22,14 @@ const BIDS_ICON = new LabIcon({
 
 const BTN_CSS =
   "padding:3px 7px;border:1px solid var(--jp-border-color1);border-radius:4px;background:var(--jp-layout-color2);color:var(--jp-ui-font-color1);cursor:pointer;font-size:11px;";
+const ACTIVE_TAB_CSS =
+  "padding:3px 7px;border:1px solid var(--jp-brand-color1);border-radius:4px;background:var(--jp-brand-color1);color:#fff;cursor:pointer;font-size:11px;";
+const PRIMARY_CSS =
+  "padding:4px 8px;border:1px solid var(--jp-brand-color1);border-radius:4px;background:var(--jp-brand-color1);color:#fff;cursor:pointer;font-size:11px;";
 const INPUT_CSS =
   "padding:4px 6px;border:1px solid var(--jp-border-color1);border-radius:4px;background:var(--jp-layout-color0);color:var(--jp-ui-font-color1);font-size:12px;";
+
+type ExplorerMode = "openneuro" | "s3" | "zenodo" | "local";
 
 function formatBytes(n: number): string {
   if (n < 1024) return `${n} B`;
@@ -30,25 +40,52 @@ function formatBytes(n: number): string {
 
 class NeurodeskBidsPanel extends Widget {
   private readonly _app: JupyterFrontEnd;
-  private readonly _tabRemoteBtn: HTMLButtonElement;
+  private readonly _tabOpenNeuroBtn: HTMLButtonElement;
+  private readonly _tabS3Btn: HTMLButtonElement;
+  private readonly _tabZenodoBtn: HTMLButtonElement;
   private readonly _tabLocalBtn: HTMLButtonElement;
+
   private readonly _remoteControls: HTMLDivElement;
+  private readonly _s3Controls: HTMLDivElement;
+  private readonly _zenodoControls: HTMLDivElement;
   private readonly _localControls: HTMLDivElement;
+
   private readonly _searchInput: HTMLInputElement;
   private readonly _searchBtn: HTMLButtonElement;
+
+  private readonly _s3PresetSelect: HTMLSelectElement;
+  private readonly _s3UrlInput: HTMLInputElement;
+  private readonly _s3PrefixInput: HTMLInputElement;
+  private readonly _s3ListBtn: HTMLButtonElement;
+
+  private readonly _zenodoQueryInput: HTMLInputElement;
+  private readonly _zenodoSearchBtn: HTMLButtonElement;
+
   private readonly _localFolderSelect: HTMLSelectElement;
   private readonly _inspectBtn: HTMLButtonElement;
+
+  private readonly _statusRow: HTMLDivElement;
   private readonly _statusEl: HTMLDivElement;
+  private readonly _cancelDlBtn: HTMLButtonElement;
+
   private readonly _resultsEl: HTMLDivElement;
   private readonly _filesWrap: HTMLDivElement;
+  private readonly _s3ResultsEl: HTMLDivElement;
+  private readonly _zenodoResultsEl: HTMLDivElement;
   private readonly _localResultsEl: HTMLDivElement;
+
   private readonly _datasetHeader: HTMLElement;
   private readonly _subSelect: HTMLSelectElement;
   private readonly _modSelect: HTMLSelectElement;
   private readonly _fileFilter: HTMLInputElement;
   private readonly _fileListEl: HTMLDivElement;
+
   private _listing: BridgeOpenNeuroListing | undefined;
-  private _mode: "remote" | "local" = "remote";
+  private _s3Listing: BridgePublicS3Listing | undefined;
+  private _zenodoListing: BridgeZenodoListing | undefined;
+  private _zenodoRecords: BridgeZenodoRecord[] = [];
+  private _activeCancel: (() => void) | undefined;
+  private _mode: ExplorerMode = "openneuro";
   private _loadedInitial = false;
 
   constructor(app: JupyterFrontEnd) {
@@ -65,28 +102,40 @@ class NeurodeskBidsPanel extends Widget {
     const top = document.createElement("div");
     top.style.cssText = "padding:8px 10px;border-bottom:1px solid var(--jp-border-color2);display:flex;flex-direction:column;gap:6px;";
 
-    const headRow = document.createElement("div");
-    headRow.style.cssText = "display:flex;align-items:center;justify-content:space-between;gap:6px;";
     const title = document.createElement("strong");
     title.style.fontSize = "13px";
-    title.textContent = "OpenNeuro & BIDS";
+    title.textContent = "Data & BIDS Explorer";
 
     const modeTabs = document.createElement("div");
-    modeTabs.style.cssText = "display:flex;gap:4px;";
-    this._tabRemoteBtn = document.createElement("button");
-    this._tabRemoteBtn.type = "button";
-    this._tabRemoteBtn.textContent = "OpenNeuro";
-    this._tabRemoteBtn.addEventListener("click", () => this._setMode("remote"));
+    modeTabs.style.cssText = "display:flex;flex-wrap:wrap;gap:4px;";
+
+    this._tabOpenNeuroBtn = document.createElement("button");
+    this._tabOpenNeuroBtn.type = "button";
+    this._tabOpenNeuroBtn.textContent = "OpenNeuro";
+    this._tabOpenNeuroBtn.addEventListener("click", () => this._setMode("openneuro"));
+
+    this._tabS3Btn = document.createElement("button");
+    this._tabS3Btn.type = "button";
+    this._tabS3Btn.textContent = "Public S3";
+    this._tabS3Btn.title = "Browse and stream files from public CORS-enabled HTTPS S3 buckets";
+    this._tabS3Btn.addEventListener("click", () => this._setMode("s3"));
+
+    this._tabZenodoBtn = document.createElement("button");
+    this._tabZenodoBtn.type = "button";
+    this._tabZenodoBtn.textContent = "Zenodo";
+    this._tabZenodoBtn.title = "Search public Zenodo records and download files into /data";
+    this._tabZenodoBtn.addEventListener("click", () => this._setMode("zenodo"));
 
     this._tabLocalBtn = document.createElement("button");
     this._tabLocalBtn.type = "button";
     this._tabLocalBtn.textContent = "Local BIDS";
     this._tabLocalBtn.title = "Inspect BIDS metadata and sidecar inheritance in /data";
     this._tabLocalBtn.addEventListener("click", () => this._setMode("local"));
-    modeTabs.append(this._tabRemoteBtn, this._tabLocalBtn);
-    headRow.append(title, modeTabs);
-    top.append(headRow);
 
+    modeTabs.append(this._tabOpenNeuroBtn, this._tabS3Btn, this._tabZenodoBtn, this._tabLocalBtn);
+    top.append(title, modeTabs);
+
+    // --- OpenNeuro controls ---
     this._remoteControls = document.createElement("div");
     this._remoteControls.style.cssText = "display:flex;gap:5px;";
     this._searchInput = document.createElement("input");
@@ -100,13 +149,77 @@ class NeurodeskBidsPanel extends Widget {
     this._searchBtn = document.createElement("button");
     this._searchBtn.type = "button";
     this._searchBtn.textContent = "Search";
-    this._searchBtn.style.cssText =
-      "padding:4px 8px;border:1px solid var(--jp-brand-color1);border-radius:4px;background:var(--jp-brand-color1);color:#fff;cursor:pointer;font-size:11px;";
+    this._searchBtn.style.cssText = PRIMARY_CSS;
     this._searchBtn.addEventListener("click", () => void this._search());
-
     this._remoteControls.append(this._searchInput, this._searchBtn);
     top.append(this._remoteControls);
 
+    // --- Public S3 controls ---
+    this._s3Controls = document.createElement("div");
+    this._s3Controls.style.cssText = "display:none;flex-direction:column;gap:5px;";
+    this._s3PresetSelect = document.createElement("select");
+    this._s3PresetSelect.style.cssText = `${INPUT_CSS}width:100%;font-size:11px;`;
+    this._s3PresetSelect.setAttribute("aria-label", "Public S3 bucket preset");
+    this._s3PresetSelect.append(new Option("Choose a curated public S3 preset…", ""));
+    try {
+      for (const preset of getBridge().publicS3Presets()) {
+        this._s3PresetSelect.append(new Option(preset.label, JSON.stringify(preset)));
+      }
+    } catch {}
+    this._s3PresetSelect.addEventListener("change", () => {
+      if (!this._s3PresetSelect.value) return;
+      try {
+        const parsed = JSON.parse(this._s3PresetSelect.value) as { bucketUrl: string; prefix: string };
+        this._s3UrlInput.value = parsed.bucketUrl;
+        this._s3PrefixInput.value = parsed.prefix;
+      } catch {}
+    });
+
+    this._s3UrlInput = document.createElement("input");
+    this._s3UrlInput.type = "text";
+    this._s3UrlInput.placeholder = "https://bucket.s3.amazonaws.com or s3://bucket";
+    this._s3UrlInput.setAttribute("aria-label", "Public S3 bucket URL");
+    this._s3UrlInput.style.cssText = `${INPUT_CSS}width:100%;box-sizing:border-box;font-size:11px;`;
+
+    const s3Row = document.createElement("div");
+    s3Row.style.cssText = "display:flex;gap:5px;";
+    this._s3PrefixInput = document.createElement("input");
+    this._s3PrefixInput.type = "text";
+    this._s3PrefixInput.placeholder = "Optional prefix (e.g. ds000001/)";
+    this._s3PrefixInput.setAttribute("aria-label", "Public S3 prefix");
+    this._s3PrefixInput.style.cssText = `${INPUT_CSS}flex:1;min-width:0;font-size:11px;`;
+    this._s3PrefixInput.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") void this._listS3();
+    });
+    this._s3ListBtn = document.createElement("button");
+    this._s3ListBtn.type = "button";
+    this._s3ListBtn.textContent = "List S3";
+    this._s3ListBtn.style.cssText = PRIMARY_CSS;
+    this._s3ListBtn.addEventListener("click", () => void this._listS3());
+    s3Row.append(this._s3PrefixInput, this._s3ListBtn);
+    this._s3Controls.append(this._s3PresetSelect, this._s3UrlInput, s3Row);
+    top.append(this._s3Controls);
+
+    // --- Zenodo controls ---
+    this._zenodoControls = document.createElement("div");
+    this._zenodoControls.style.cssText = "display:none;gap:5px;";
+    this._zenodoQueryInput = document.createElement("input");
+    this._zenodoQueryInput.type = "search";
+    this._zenodoQueryInput.placeholder = "Zenodo keyword or record ID…";
+    this._zenodoQueryInput.setAttribute("aria-label", "Zenodo search query");
+    this._zenodoQueryInput.style.cssText = `${INPUT_CSS}flex:1;min-width:0;`;
+    this._zenodoQueryInput.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") void this._searchZenodo();
+    });
+    this._zenodoSearchBtn = document.createElement("button");
+    this._zenodoSearchBtn.type = "button";
+    this._zenodoSearchBtn.textContent = "Search";
+    this._zenodoSearchBtn.style.cssText = PRIMARY_CSS;
+    this._zenodoSearchBtn.addEventListener("click", () => void this._searchZenodo());
+    this._zenodoControls.append(this._zenodoQueryInput, this._zenodoSearchBtn);
+    top.append(this._zenodoControls);
+
+    // --- Local BIDS controls ---
     this._localControls = document.createElement("div");
     this._localControls.style.cssText = "display:none;gap:5px;align-items:center;";
     this._localFolderSelect = document.createElement("select");
@@ -122,16 +235,26 @@ class NeurodeskBidsPanel extends Widget {
     this._inspectBtn = document.createElement("button");
     this._inspectBtn.type = "button";
     this._inspectBtn.textContent = "Inspect";
-    this._inspectBtn.style.cssText =
-      "padding:4px 8px;border:1px solid var(--jp-brand-color1);border-radius:4px;background:var(--jp-brand-color1);color:#fff;cursor:pointer;font-size:11px;";
+    this._inspectBtn.style.cssText = PRIMARY_CSS;
     this._inspectBtn.addEventListener("click", () => void this._inspectLocal());
     this._localControls.append(this._localFolderSelect, refreshFoldersBtn, this._inspectBtn);
     top.append(this._localControls);
 
+    this._statusRow = document.createElement("div");
+    this._statusRow.style.cssText = "display:flex;align-items:center;justify-content:space-between;gap:6px;";
     this._statusEl = document.createElement("div");
-    this._statusEl.style.cssText = "font-size:11px;color:var(--jp-ui-font-color2);";
-    this._statusEl.textContent = "Browse public BIDS datasets and stream individual files directly to /data.";
-    top.append(this._statusEl);
+    this._statusEl.style.cssText = "font-size:11px;color:var(--jp-ui-font-color2);flex:1;min-width:0;";
+    this._statusEl.textContent = "Browse public datasets and stream files directly to /data.";
+    this._cancelDlBtn = document.createElement("button");
+    this._cancelDlBtn.type = "button";
+    this._cancelDlBtn.textContent = "Cancel";
+    this._cancelDlBtn.style.cssText = BTN_CSS;
+    this._cancelDlBtn.hidden = true;
+    this._cancelDlBtn.addEventListener("click", () => {
+      this._activeCancel?.();
+    });
+    this._statusRow.append(this._statusEl, this._cancelDlBtn);
+    top.append(this._statusRow);
 
     const body = document.createElement("div");
     body.style.cssText = "flex:1 1 auto;overflow-y:auto;padding:8px 10px;display:flex;flex-direction:column;gap:8px;";
@@ -141,6 +264,12 @@ class NeurodeskBidsPanel extends Widget {
 
     this._filesWrap = document.createElement("div");
     this._filesWrap.style.cssText = "display:none;flex-direction:column;gap:6px;";
+
+    this._s3ResultsEl = document.createElement("div");
+    this._s3ResultsEl.style.cssText = "display:none;flex-direction:column;gap:6px;";
+
+    this._zenodoResultsEl = document.createElement("div");
+    this._zenodoResultsEl.style.cssText = "display:none;flex-direction:column;gap:6px;";
 
     this._localResultsEl = document.createElement("div");
     this._localResultsEl.style.cssText = "display:none;flex-direction:column;gap:6px;";
@@ -180,42 +309,343 @@ class NeurodeskBidsPanel extends Widget {
     this._fileListEl.style.cssText = "display:flex;flex-direction:column;gap:4px;";
 
     this._filesWrap.append(backRow, filters, this._fileFilter, this._fileListEl);
-    body.append(this._resultsEl, this._filesWrap, this._localResultsEl);
+    body.append(this._resultsEl, this._filesWrap, this._s3ResultsEl, this._zenodoResultsEl, this._localResultsEl);
 
     this.node.append(top, body);
     this._syncModeUi();
   }
 
   private _syncModeUi(): void {
-    const activeCss =
-      "padding:3px 7px;border:1px solid var(--jp-brand-color1);border-radius:4px;background:var(--jp-brand-color1);color:#fff;cursor:pointer;font-size:11px;";
-    this._tabRemoteBtn.style.cssText = this._mode === "remote" ? activeCss : BTN_CSS;
-    this._tabLocalBtn.style.cssText = this._mode === "local" ? activeCss : BTN_CSS;
-    this._remoteControls.style.display = this._mode === "remote" ? "flex" : "none";
+    this._tabOpenNeuroBtn.style.cssText = this._mode === "openneuro" ? ACTIVE_TAB_CSS : BTN_CSS;
+    this._tabS3Btn.style.cssText = this._mode === "s3" ? ACTIVE_TAB_CSS : BTN_CSS;
+    this._tabZenodoBtn.style.cssText = this._mode === "zenodo" ? ACTIVE_TAB_CSS : BTN_CSS;
+    this._tabLocalBtn.style.cssText = this._mode === "local" ? ACTIVE_TAB_CSS : BTN_CSS;
+
+    this._remoteControls.style.display = this._mode === "openneuro" ? "flex" : "none";
+    this._s3Controls.style.display = this._mode === "s3" ? "flex" : "none";
+    this._zenodoControls.style.display = this._mode === "zenodo" ? "flex" : "none";
     this._localControls.style.display = this._mode === "local" ? "flex" : "none";
+
+    this._resultsEl.style.display = this._mode === "openneuro" && !this._listing ? "flex" : "none";
+    this._filesWrap.style.display = this._mode === "openneuro" && this._listing ? "flex" : "none";
+    this._s3ResultsEl.style.display = this._mode === "s3" ? "flex" : "none";
+    this._zenodoResultsEl.style.display = this._mode === "zenodo" ? "flex" : "none";
     this._localResultsEl.style.display = this._mode === "local" ? "flex" : "none";
-    if (this._mode === "local") {
-      this._resultsEl.style.display = "none";
-      this._filesWrap.style.display = "none";
-    } else if (this._listing) {
-      this._resultsEl.style.display = "none";
-      this._filesWrap.style.display = "flex";
-    } else {
-      this._resultsEl.style.display = "flex";
-      this._filesWrap.style.display = "none";
-    }
   }
 
-  private _setMode(mode: "remote" | "local"): void {
+  private _setMode(mode: ExplorerMode): void {
     this._mode = mode;
     this._syncModeUi();
     if (mode === "local") {
       this._statusEl.textContent = "Inspect a local /data folder for BIDS sidecar inheritance and metadata issues.";
       void this._refreshLocalFolders();
+    } else if (mode === "s3") {
+      this._statusEl.textContent = "Browse public CORS-enabled HTTPS S3 buckets (anonymous read-only).";
+    } else if (mode === "zenodo") {
+      this._statusEl.textContent = "Search public Zenodo records or enter a numeric record ID.";
     } else {
-      this._statusEl.textContent = "Browse public BIDS datasets and stream individual files directly to /data.";
+      this._statusEl.textContent = "Browse public OpenNeuro BIDS datasets and stream files directly to /data.";
     }
   }
+
+  private async _runDownload(
+    dest: string,
+    size: number,
+    openInNiivue: boolean,
+    btn: HTMLButtonElement,
+    doDownload: (
+      onProgress: (p: BridgeConnectorProgress) => void,
+      registerCancel: (cancel: () => void) => void,
+    ) => Promise<string>,
+  ): Promise<void> {
+    const bridge = getBridge();
+    let alreadyExists = false;
+    try {
+      await bridge.stat(dest);
+      alreadyExists = true;
+    } catch {}
+
+    if (alreadyExists) {
+      if (openInNiivue) {
+        await this._app.commands.execute("docmanager:open", { path: dest, factory: "NiiVue" });
+        this._statusEl.textContent = `Opened existing /data/${dest}`;
+        return;
+      }
+      const confirm = await showDialog({
+        title: "Overwrite Existing File?",
+        body: `/data/${dest} already exists. Re-download and replace it?`,
+        buttons: [Dialog.cancelButton(), Dialog.warnButton({ label: "Overwrite" })],
+      });
+      if (!confirm.button.accept) return;
+    }
+
+    if (size > 100 * 1024 * 1024) {
+      const confirm = await showDialog({
+        title: "Large File Download",
+        body: `${dest} is ${formatBytes(size)}. Download it into /data?`,
+        buttons: [Dialog.cancelButton(), Dialog.okButton({ label: "Download" })],
+      });
+      if (!confirm.button.accept) return;
+    }
+
+    const prev = btn.textContent;
+    btn.disabled = true;
+    btn.textContent = "…";
+    this._cancelDlBtn.hidden = false;
+    this._statusEl.textContent = `Downloading ${dest}…`;
+    try {
+      const wsPath = await doDownload(
+        (p) => {
+          this._statusEl.textContent = p.total > 0
+            ? `Downloading ${dest}: ${formatBytes(p.loaded)} / ${formatBytes(p.total)}`
+            : `Downloading ${dest}: ${formatBytes(p.loaded)}`;
+        },
+        (cancel) => {
+          this._activeCancel = cancel;
+        },
+      );
+      await this._app.commands.execute("filebrowser:refresh").catch(() => {});
+      this._statusEl.textContent = `Saved to /data/${wsPath}`;
+      if (openInNiivue) {
+        await this._app.commands.execute("docmanager:open", { path: wsPath, factory: "NiiVue" });
+      }
+    } catch (err) {
+      if (err instanceof DOMException && err.name === "AbortError") {
+        this._statusEl.textContent = `Cancelled download of ${dest}.`;
+      } else {
+        this._statusEl.textContent = `Download failed: ${errorMessage(err)}`;
+        void showErrorMessage("Download Failed", errorMessage(err));
+      }
+    } finally {
+      this._activeCancel = undefined;
+      this._cancelDlBtn.hidden = true;
+      btn.disabled = false;
+      btn.textContent = prev;
+    }
+  }
+
+  // --- Public S3 ---
+
+  private async _listS3(): Promise<void> {
+    const bucketUrl = this._s3UrlInput.value.trim();
+    const prefix = this._s3PrefixInput.value.trim();
+    this._s3ListBtn.disabled = true;
+    this._statusEl.textContent = `Listing S3 objects…`;
+    try {
+      const listing = await getBridge().listPublicS3(bucketUrl, prefix);
+      this._s3Listing = listing;
+      this._renderS3Listing();
+      this._statusEl.textContent =
+        `Listed ${listing.files.length}${listing.truncated ? "+" : ""} object(s) in ${listing.bucketName}.`;
+    } catch (err) {
+      this._s3Listing = undefined;
+      this._s3ResultsEl.replaceChildren();
+      this._statusEl.textContent = `S3 listing failed: ${errorMessage(err)}`;
+    } finally {
+      this._s3ListBtn.disabled = false;
+    }
+  }
+
+  private _renderS3Listing(): void {
+    this._s3ResultsEl.replaceChildren();
+    const listing = this._s3Listing;
+    if (!listing || !listing.files.length) {
+      const empty = document.createElement("div");
+      empty.style.color = "var(--jp-ui-font-color2)";
+      empty.textContent = "No objects matched that S3 bucket/prefix.";
+      this._s3ResultsEl.append(empty);
+      return;
+    }
+    for (const file of listing.files.slice(0, 150)) {
+      const row = document.createElement("div");
+      row.style.cssText =
+        "border:1px solid var(--jp-border-color2);border-radius:4px;padding:5px 7px;background:var(--jp-layout-color0);display:flex;flex-direction:column;gap:4px;";
+      const pathEl = document.createElement("div");
+      pathEl.style.cssText = "font-family:var(--jp-code-font-family);font-size:11px;word-break:break-all;";
+      pathEl.textContent = file.relPath;
+      const footer = document.createElement("div");
+      footer.style.cssText = "display:flex;justify-content:space-between;align-items:center;gap:6px;";
+      const sizeEl = document.createElement("span");
+      sizeEl.style.cssText = "font-size:10px;color:var(--jp-ui-font-color2);";
+      sizeEl.textContent = formatBytes(file.size);
+      const btns = document.createElement("div");
+      btns.style.cssText = "display:flex;gap:4px;";
+      const dest = `s3-${listing.bucketName}/${file.relPath}`;
+
+      const dlBtn = document.createElement("button");
+      dlBtn.type = "button";
+      dlBtn.textContent = "Download";
+      dlBtn.style.cssText = BTN_CSS;
+      dlBtn.addEventListener("click", () => {
+        void this._runDownload(dest, file.size, false, dlBtn, (onProg, regCancel) =>
+          getBridge().downloadPublicS3File(listing.bucketUrl, file.key, dest, onProg, regCancel));
+      });
+      btns.append(dlBtn);
+
+      if (/\.nii(\.gz)?$/i.test(file.relPath)) {
+        const viewBtn = document.createElement("button");
+        viewBtn.type = "button";
+        viewBtn.textContent = "View";
+        viewBtn.style.cssText = ACTIVE_TAB_CSS;
+        viewBtn.addEventListener("click", () => {
+          void this._runDownload(dest, file.size, true, viewBtn, (onProg, regCancel) =>
+            getBridge().downloadPublicS3File(listing.bucketUrl, file.key, dest, onProg, regCancel));
+        });
+        btns.append(viewBtn);
+      }
+
+      footer.append(sizeEl, btns);
+      row.append(pathEl, footer);
+      this._s3ResultsEl.append(row);
+    }
+  }
+
+  // --- Zenodo ---
+
+  private async _searchZenodo(): Promise<void> {
+    this._zenodoSearchBtn.disabled = true;
+    this._zenodoListing = undefined;
+    const q = this._zenodoQueryInput.value.trim();
+    this._statusEl.textContent = q ? `Searching Zenodo for "${q}"…` : "Searching Zenodo neuroimaging records…";
+    try {
+      this._zenodoRecords = await getBridge().searchZenodo(q);
+      this._renderZenodoRecords();
+      this._statusEl.textContent = `${this._zenodoRecords.length} Zenodo record(s) found.`;
+    } catch (err) {
+      this._zenodoResultsEl.replaceChildren();
+      this._statusEl.textContent = `Zenodo search failed: ${errorMessage(err)}`;
+    } finally {
+      this._zenodoSearchBtn.disabled = false;
+    }
+  }
+
+  private _renderZenodoRecords(): void {
+    this._zenodoResultsEl.replaceChildren();
+    if (!this._zenodoRecords.length) {
+      const empty = document.createElement("div");
+      empty.style.color = "var(--jp-ui-font-color2)";
+      empty.textContent = "No matching public Zenodo records found.";
+      this._zenodoResultsEl.append(empty);
+      return;
+    }
+    for (const rec of this._zenodoRecords) {
+      const card = document.createElement("div");
+      card.style.cssText =
+        "border:1px solid var(--jp-border-color2);border-radius:6px;padding:8px;background:var(--jp-layout-color0);display:flex;flex-direction:column;gap:4px;";
+      const topRow = document.createElement("div");
+      topRow.style.cssText = "display:flex;justify-content:space-between;align-items:center;gap:6px;";
+      const idEl = document.createElement("strong");
+      idEl.textContent = `zenodo:${rec.id}`;
+      const meta = document.createElement("span");
+      meta.style.cssText = "font-size:10px;color:var(--jp-ui-font-color2);";
+      meta.textContent = `${rec.fileCount} file(s) · ${formatBytes(rec.totalBytes)}`;
+      topRow.append(idEl, meta);
+
+      const titleEl = document.createElement("div");
+      titleEl.style.cssText = "font-size:11px;font-weight:600;line-height:1.35;";
+      titleEl.textContent = rec.title;
+
+      const descEl = document.createElement("div");
+      descEl.style.cssText = "font-size:11px;color:var(--jp-ui-font-color2);line-height:1.3;";
+      descEl.textContent = rec.description;
+
+      const openBtn = document.createElement("button");
+      openBtn.type = "button";
+      openBtn.textContent = "Browse Files";
+      openBtn.style.cssText = `${BTN_CSS}align-self:flex-start;margin-top:2px;`;
+      openBtn.addEventListener("click", () => void this._openZenodoRecord(rec.id));
+
+      card.append(topRow, titleEl, descEl, openBtn);
+      this._zenodoResultsEl.append(card);
+    }
+  }
+
+  private async _openZenodoRecord(recordId: string): Promise<void> {
+    this._statusEl.textContent = `Loading Zenodo record ${recordId}…`;
+    try {
+      const listing = await getBridge().listZenodoRecord(recordId);
+      this._zenodoListing = listing;
+      this._renderZenodoFiles();
+      this._statusEl.textContent = `Loaded zenodo:${listing.id} (${listing.files.length} file(s)).`;
+    } catch (err) {
+      this._statusEl.textContent = `Could not load Zenodo record ${recordId}: ${errorMessage(err)}`;
+    }
+  }
+
+  private _renderZenodoFiles(): void {
+    this._zenodoResultsEl.replaceChildren();
+    const listing = this._zenodoListing;
+    if (!listing) return;
+
+    const backRow = document.createElement("div");
+    backRow.style.cssText = "display:flex;align-items:center;gap:6px;";
+    const backBtn = document.createElement("button");
+    backBtn.type = "button";
+    backBtn.textContent = "← Records";
+    backBtn.style.cssText = BTN_CSS;
+    backBtn.addEventListener("click", () => {
+      this._zenodoListing = undefined;
+      this._renderZenodoRecords();
+    });
+    const head = document.createElement("strong");
+    head.style.cssText = "font-size:12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;";
+    head.textContent = `zenodo:${listing.id} · ${listing.title}`;
+    backRow.append(backBtn, head);
+    this._zenodoResultsEl.append(backRow);
+
+    if (!listing.files.length) {
+      const empty = document.createElement("div");
+      empty.style.color = "var(--jp-ui-font-color2)";
+      empty.textContent = "This Zenodo record has no publicly downloadable files.";
+      this._zenodoResultsEl.append(empty);
+      return;
+    }
+
+    for (const file of listing.files.slice(0, 150)) {
+      const row = document.createElement("div");
+      row.style.cssText =
+        "border:1px solid var(--jp-border-color2);border-radius:4px;padding:5px 7px;background:var(--jp-layout-color0);display:flex;flex-direction:column;gap:4px;";
+      const nameEl = document.createElement("div");
+      nameEl.style.cssText = "font-family:var(--jp-code-font-family);font-size:11px;word-break:break-all;";
+      nameEl.textContent = file.key;
+      const footer = document.createElement("div");
+      footer.style.cssText = "display:flex;justify-content:space-between;align-items:center;gap:6px;";
+      const sizeEl = document.createElement("span");
+      sizeEl.style.cssText = "font-size:10px;color:var(--jp-ui-font-color2);";
+      sizeEl.textContent = formatBytes(file.size);
+      const btns = document.createElement("div");
+      btns.style.cssText = "display:flex;gap:4px;";
+      const dest = `zenodo-${listing.id}/${file.key}`;
+
+      const dlBtn = document.createElement("button");
+      dlBtn.type = "button";
+      dlBtn.textContent = "Download";
+      dlBtn.style.cssText = BTN_CSS;
+      dlBtn.addEventListener("click", () => {
+        void this._runDownload(dest, file.size, false, dlBtn, (onProg, regCancel) =>
+          getBridge().downloadZenodoFile(listing.id, file.key, file.downloadUrl, onProg, regCancel));
+      });
+      btns.append(dlBtn);
+
+      if (/\.nii(\.gz)?$/i.test(file.key)) {
+        const viewBtn = document.createElement("button");
+        viewBtn.type = "button";
+        viewBtn.textContent = "View";
+        viewBtn.style.cssText = ACTIVE_TAB_CSS;
+        viewBtn.addEventListener("click", () => {
+          void this._runDownload(dest, file.size, true, viewBtn, (onProg, regCancel) =>
+            getBridge().downloadZenodoFile(listing.id, file.key, file.downloadUrl, onProg, regCancel));
+        });
+        btns.append(viewBtn);
+      }
+
+      footer.append(sizeEl, btns);
+      row.append(nameEl, footer);
+      this._zenodoResultsEl.append(row);
+    }
+  }
+
+  // --- Local BIDS ---
 
   private async _refreshLocalFolders(): Promise<void> {
     const prev = this._localFolderSelect.value;
@@ -353,11 +783,12 @@ class NeurodeskBidsPanel extends Widget {
     }
   }
 
+  // --- OpenNeuro ---
+
   private async _search(): Promise<void> {
     this._searchBtn.disabled = true;
     this._listing = undefined;
-    this._filesWrap.style.display = "none";
-    this._resultsEl.style.display = "flex";
+    this._syncModeUi();
     const q = this._searchInput.value.trim();
     this._statusEl.textContent = q ? `Searching OpenNeuro for "${q}"…` : "Featured OpenNeuro BIDS datasets";
     try {
@@ -444,8 +875,7 @@ class NeurodeskBidsPanel extends Widget {
       }
 
       this._fileFilter.value = "";
-      this._resultsEl.style.display = "none";
-      this._filesWrap.style.display = "flex";
+      this._syncModeUi();
       this._statusEl.textContent = `Loaded ${listing.id} (${listing.subjects.length} subjects).`;
       this._renderFiles();
     } catch (err) {
@@ -493,12 +923,16 @@ class NeurodeskBidsPanel extends Widget {
 
       const btns = document.createElement("div");
       btns.style.cssText = "display:flex;gap:4px;";
+      const dest = `${listing.id}/${file.path}`;
 
       const dlBtn = document.createElement("button");
       dlBtn.type = "button";
       dlBtn.textContent = "Download";
       dlBtn.style.cssText = BTN_CSS;
-      dlBtn.addEventListener("click", () => void this._download(listing.id, file.path, file.s3Key, file.size, false, dlBtn));
+      dlBtn.addEventListener("click", () => {
+        void this._runDownload(dest, file.size, false, dlBtn, (onProg, regCancel) =>
+          getBridge().downloadOpenNeuroFile(listing.id, file.path, file.s3Key, onProg, regCancel));
+      });
       btns.append(dlBtn);
 
       if (/\.nii(\.gz)?$/i.test(file.path)) {
@@ -506,9 +940,11 @@ class NeurodeskBidsPanel extends Widget {
         viewBtn.type = "button";
         viewBtn.textContent = "View";
         viewBtn.title = "Download into /data and open in NiiVue";
-        viewBtn.style.cssText =
-          "padding:3px 7px;border:1px solid var(--jp-brand-color1);border-radius:4px;background:var(--jp-brand-color1);color:#fff;cursor:pointer;font-size:11px;";
-        viewBtn.addEventListener("click", () => void this._download(listing.id, file.path, file.s3Key, file.size, true, viewBtn));
+        viewBtn.style.cssText = ACTIVE_TAB_CSS;
+        viewBtn.addEventListener("click", () => {
+          void this._runDownload(dest, file.size, true, viewBtn, (onProg, regCancel) =>
+            getBridge().downloadOpenNeuroFile(listing.id, file.path, file.s3Key, onProg, regCancel));
+        });
         btns.append(viewBtn);
       }
 
@@ -517,73 +953,11 @@ class NeurodeskBidsPanel extends Widget {
       this._fileListEl.append(row);
     }
   }
-
-  private async _download(
-    id: string,
-    relPath: string,
-    s3Key: string,
-    size: number,
-    openInNiivue: boolean,
-    btn: HTMLButtonElement,
-  ): Promise<void> {
-    const bridge = getBridge();
-    const dest = `${id}/${relPath}`;
-    let alreadyExists = false;
-    try {
-      await bridge.stat(dest);
-      alreadyExists = true;
-    } catch {}
-
-    if (alreadyExists) {
-      if (openInNiivue) {
-        await this._app.commands.execute("docmanager:open", { path: dest, factory: "NiiVue" });
-        this._statusEl.textContent = `Opened existing /data/${dest}`;
-        return;
-      }
-      const confirm = await showDialog({
-        title: "Overwrite Existing File?",
-        body: `/data/${dest} already exists. Re-download and replace it?`,
-        buttons: [Dialog.cancelButton(), Dialog.warnButton({ label: "Overwrite" })],
-      });
-      if (!confirm.button.accept) return;
-    }
-
-    if (size > 100 * 1024 * 1024) {
-      const confirm = await showDialog({
-        title: "Large File Download",
-        body: `${relPath} is ${formatBytes(size)}. Download it into /data?`,
-        buttons: [Dialog.cancelButton(), Dialog.okButton({ label: "Download" })],
-      });
-      if (!confirm.button.accept) return;
-    }
-
-    const prev = btn.textContent;
-    btn.disabled = true;
-    btn.textContent = "…";
-    this._statusEl.textContent = `Downloading ${id}/${relPath}…`;
-    try {
-      const wsPath = await bridge.downloadOpenNeuroFile(id, relPath, s3Key);
-      await this._app.commands.execute("filebrowser:refresh").catch(() => {});
-      this._statusEl.textContent = `Saved to /data/${wsPath}`;
-      if (openInNiivue) {
-        await this._app.commands.execute("docmanager:open", {
-          path: wsPath,
-          factory: "NiiVue",
-        });
-      }
-    } catch (err) {
-      this._statusEl.textContent = `Download failed: ${errorMessage(err)}`;
-      void showErrorMessage("OpenNeuro Download Failed", errorMessage(err));
-    } finally {
-      btn.disabled = false;
-      btn.textContent = prev;
-    }
-  }
 }
 
 export const neurodeskBidsPlugin: JupyterFrontEndPlugin<void> = {
   id: "@neurodesk/jupyterlite-extension:bids-sidebar",
-  description: "Adds an OpenNeuro & BIDS dataset explorer sidebar to JupyterLab.",
+  description: "Adds an OpenNeuro, Public S3, Zenodo, and Local BIDS explorer sidebar to JupyterLab.",
   autoStart: true,
   activate: (app: JupyterFrontEnd) => {
     const panel = new NeurodeskBidsPanel(app);

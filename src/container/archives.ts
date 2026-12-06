@@ -17,14 +17,35 @@ export interface MountedArchive {
   source: ResolvedArchiveSource;
 }
 
+type LockReleaser = () => Promise<void> | void;
+
 interface MountedRecord {
   fileName: string;
   mountPoint: string;
   source: ResolvedArchiveSource;
-  releaseLock?: () => Promise<void> | void;
+  releaseLock?: LockReleaser;
 }
 
 const missing = () => Object.assign(new Error("Archive file unavailable"), { code: "ENOENT" });
+
+/**
+ * Wraps a Web Locks release callback so it runs at most once and catches both
+ * synchronous throws and asynchronous rejections without producing unhandled
+ * rejections or double-releases.
+ */
+function makeOnceSafeRelease(rel: LockReleaser): () => Promise<void> {
+  let released = false;
+  return () => {
+    if (released) return Promise.resolve();
+    released = true;
+    return Promise.resolve().then(() => rel()).catch(() => {});
+  };
+}
+
+function safeRelease(rel?: LockReleaser): Promise<void> {
+  if (!rel) return Promise.resolve();
+  return Promise.resolve().then(() => rel()).catch(() => {});
+}
 
 /**
  * Lightweight `.simg` SquashFS archive mounter for `ContainerRuntime`.
@@ -109,19 +130,19 @@ export class RuntimeArchives {
     // 1. Prefer any locally saved, complete `.simg` in OPFS (used under both `cvmfs` and `auto` policies).
     const storage = await this.getStorage();
     if (storage && !this.closed) {
-      let releaseLock: (() => Promise<void> | void) | undefined;
+      let releaseLock: (() => Promise<void>) | undefined;
       try {
         const lock = await acquireArchiveReadLock(build);
         if (lock.ok) {
-          releaseLock = lock.release;
+          releaseLock = lock.release ? makeOnceSafeRelease(lock.release) : undefined;
           const info = await storage.info(build);
           if (info && info.state.complete) {
             return { archive: fileArchive(info.file), source: "local", releaseLock };
           }
-          await releaseLock?.();
+          await safeRelease(releaseLock);
         }
       } catch {
-        await releaseLock?.();
+        await safeRelease(releaseLock);
       }
     }
 
@@ -164,7 +185,7 @@ export class RuntimeArchives {
     const allowRemoteStream = options?.allowRemoteStream ?? true;
     const opened = await this.openArchive(build, allowRemoteStream);
     if (!opened || this.closed) {
-      opened?.releaseLock?.();
+      await safeRelease(opened?.releaseLock);
       return undefined;
     }
 
@@ -172,7 +193,7 @@ export class RuntimeArchives {
     try {
       part = await systemPartition(opened.archive);
     } catch {
-      opened.releaseLock?.();
+      await safeRelease(opened.releaseLock);
       this.cooldownUntil.set(build, Date.now() + FAILURE_COOLDOWN_MS);
       return undefined;
     }
@@ -181,12 +202,12 @@ export class RuntimeArchives {
     let result: MountedArchive | undefined;
     const step = this.mountChain.then(async () => {
       if (this.closed) {
-        opened.releaseLock?.();
+        await safeRelease(opened.releaseLock);
         return;
       }
       const already = this.mounted.get(build);
       if (already) {
-        opened.releaseLock?.();
+        await safeRelease(opened.releaseLock);
         result = { lowerdir: already.mountPoint, source: already.source };
         return;
       }
@@ -242,7 +263,7 @@ export class RuntimeArchives {
         const unmounted = fileName ? await this.ensureUnmounted(mountPoint) : true;
         if (unmounted) {
           if (fileName) this.files.delete(fileName);
-          opened.releaseLock?.();
+          await safeRelease(opened.releaseLock);
           lockHandled = true;
         } else {
           // Mount is still live in the guest; keep its 9P backing entry and any shared lock until close().
@@ -252,7 +273,7 @@ export class RuntimeArchives {
       } finally {
         if (!lockHandled) {
           if (fileName) this.files.delete(fileName);
-          opened.releaseLock?.();
+          await safeRelease(opened.releaseLock);
         }
       }
     });
@@ -296,7 +317,7 @@ export class RuntimeArchives {
     const unmounted = await this.ensureUnmounted(rec.mountPoint);
     if (unmounted) {
       this.files.delete(rec.fileName);
-      rec.releaseLock?.();
+      await safeRelease(rec.releaseLock);
     } else if (rec.releaseLock) {
       // Keep the 9P backing file and shared lock alive while the kernel mount persists.
       this.retainedLocks.push(rec.releaseLock);
@@ -307,11 +328,11 @@ export class RuntimeArchives {
     this.closed = true;
     this.lifetime.abort();
     for (const rec of this.mounted.values()) {
-      rec.releaseLock?.();
+      void safeRelease(rec.releaseLock);
     }
     this.mounted.clear();
     for (const rel of this.retainedLocks.splice(0)) {
-      rel();
+      void safeRelease(rel);
     }
     this.files.clear();
   }

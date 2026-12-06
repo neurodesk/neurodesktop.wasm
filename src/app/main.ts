@@ -1,7 +1,7 @@
 import "@xterm/xterm/css/xterm.css";
 import initSqlJs from "sql.js";
 import sqliteWasm from "sql.js/dist/sql-wasm.wasm?url";
-import { MemoryFs } from "unkernel/web";
+import { LocalMemoryFs } from "../storage/memory-fs.ts";
 import { FolderFs } from "../container/folder.ts";
 import { ContainerRuntime, type Build } from "../container/runtime.ts";
 import { Explorer } from "./explorer.ts";
@@ -45,7 +45,7 @@ const persistCheckbox = $<HTMLInputElement>("#persist-data");
 const persistNote = $("#persist-note");
 const log = $("#log");
 
-const workspace = new Workspace(new MemoryFs());
+const workspace = new Workspace(new LocalMemoryFs());
 const opfs = new OpfsPersistence(workspace, {
   onError: (msg) => toast(msg),
   onStateChange: () => syncPersistUi(),
@@ -173,6 +173,7 @@ async function startLocalArchiveSave(build: string): Promise<void> {
     await archiveLibrary.saveBuild(build, () => {
       updateSaveArchiveButton();
     });
+    void runtime?.warmOfflineBuild(build).catch(() => {});
     setStorageNote(`Saved ${build} locally. Used automatically when this build is next prepared.`);
     await refreshStoragePopover();
   } catch (err) {
@@ -1032,7 +1033,10 @@ async function start(): Promise<void> {
     search.disabled = false;
     $<HTMLButtonElement>("#restart").disabled = false;
     renderToolList();
-    runtimeStatus.textContent = `Ready · CVMFS revision ${runtime.cvmfs.snapshot.revision} · ${((performance.now() - started) / 1000).toFixed(1)} s`;
+    const elapsed = ((performance.now() - started) / 1000).toFixed(1);
+    runtimeStatus.textContent = runtime.cvmfs.offline
+      ? `Offline (cached CVMFS r${runtime.cvmfs.snapshot.revision}) · ${elapsed} s`
+      : `Ready · CVMFS revision ${runtime.cvmfs.snapshot.revision} · ${elapsed} s`;
     runtimeStatus.classList.add("ready");
     // Ports open at start-up belong to the base system, not to a container.
     for (const port of await runtime.listeningPorts().catch(() => [])) knownPorts.add(port);

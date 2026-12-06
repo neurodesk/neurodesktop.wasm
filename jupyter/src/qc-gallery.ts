@@ -3,7 +3,13 @@ import { ICommandPalette, MainAreaWidget, showErrorMessage } from "@jupyterlab/a
 import { ILauncher } from "@jupyterlab/launcher";
 import { Widget } from "@lumino/widgets";
 import { errorMessage, getBridge } from "./bridge";
-import { renderNiftiMosaicFromWorkspace, type NiftiMosaicResult } from "./nifti-slices";
+import {
+  renderNiftiMosaicFromWorkspace,
+  renderPairComparisonFromWorkspace,
+  type NiftiMosaicResult,
+  type NiftiSlicePlane,
+  type PairComparisonResult,
+} from "./nifti-slices";
 
 export const CMD_OPEN_QC_GALLERY = "neurodesk:open-qc-gallery";
 
@@ -77,6 +83,54 @@ function reconcileDraftStorage(
     }
   } catch {}
 }
+
+function escapeHtml(text: string): string {
+  return text
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+interface BidsEntityMeta {
+  sub: string;
+  ses: string;
+  task: string;
+  run: string;
+  suffix: string;
+}
+
+/** Extracts canonical BIDS entities & suffix preserving leading zeros (e.g. `sub-01`, `ses-02`, `run-01`). */
+function parseBidsEntityMeta(path: string): BidsEntityMeta {
+  const filename = path.split("/").pop() ?? path;
+  const stem = filename.replace(/\.nii(\.gz)?$/i, "");
+  const parts = stem.split("_");
+  let sub = "";
+  let ses = "";
+  let task = "";
+  let run = "";
+  for (const part of parts) {
+    if (!sub && /^sub-[A-Za-z0-9]+$/.test(part)) sub = part;
+    else if (!ses && /^ses-[A-Za-z0-9]+$/.test(part)) ses = part;
+    else if (!task && /^task-[A-Za-z0-9]+$/.test(part)) task = part;
+    else if (!run && /^run-[A-Za-z0-9]+$/.test(part)) run = part;
+  }
+  if (!sub) {
+    const dirSub = path.split("/").find((seg) => /^sub-[A-Za-z0-9]+$/.test(seg));
+    if (dirSub) sub = dirSub;
+  }
+  if (!ses) {
+    const dirSes = path.split("/").find((seg) => /^ses-[A-Za-z0-9]+$/.test(seg));
+    if (dirSes) ses = dirSes;
+  }
+  const last = parts[parts.length - 1] ?? "";
+  const suffix = last && !last.includes("-") ? last : "";
+  return { sub, ses, task, run, suffix };
+}
+
+const MAX_REPORT_IMAGES = 60;
+const MAX_REPORT_PNG_BYTES = 6 * 1024 * 1024;
 
 function escapeTsvField(text: string): string {
   return text.replace(/\\/g, "\\\\").replace(/\t/g, "\\t").replace(/\r/g, "\\r").replace(/\n/g, "\\n");
@@ -309,15 +363,26 @@ function isEditableElement(target: EventTarget | null): boolean {
 class QcGalleryWidget extends Widget {
   private readonly _app: JupyterFrontEnd;
   private readonly _exportBtn: HTMLButtonElement;
+  private readonly _exportHtmlBtn: HTMLButtonElement;
   private readonly _rootInput: HTMLInputElement;
   private readonly _filterInput: HTMLInputElement;
   private readonly _ratingFilter: HTMLSelectElement;
+  private readonly _subFilter: HTMLSelectElement;
+  private readonly _sesFilter: HTMLSelectElement;
+  private readonly _taskFilter: HTMLSelectElement;
+  private readonly _runFilter: HTMLSelectElement;
+  private readonly _suffixFilter: HTMLSelectElement;
   private readonly _overlayModeSelect: HTMLSelectElement;
+  private readonly _compareASelect: HTMLSelectElement;
+  private readonly _compareBSelect: HTMLSelectElement;
+  private readonly _compareBtn: HTMLButtonElement;
+  private readonly _comparePanel: HTMLDivElement;
   private readonly _statusEl: HTMLDivElement;
   private readonly _gridEl: HTMLDivElement;
   private _entries: QcEntry[] = [];
   private _activePath: string | undefined;
   private _overlayMode: OverlayDisplayMode = "both";
+  private _compareGen = 0;
   private _scanning = false;
   private _scanGen = 0;
   private _tsvPath = "qc_ratings.tsv";
@@ -345,12 +410,24 @@ class QcGalleryWidget extends Widget {
     title.style.cssText = "margin:0;font-size:16px;";
     title.textContent = "Neuroimaging QC Slice Mosaic Gallery";
 
+    const exportBtns = document.createElement("div");
+    exportBtns.style.cssText = "display:flex;gap:6px;align-items:center;";
+
     this._exportBtn = document.createElement("button");
     this._exportBtn.type = "button";
     this._exportBtn.textContent = "Export qc_ratings.tsv";
     this._exportBtn.style.cssText = PRIMARY_CSS;
     this._exportBtn.addEventListener("click", () => void this._exportTsv());
-    headRow.append(title, this._exportBtn);
+
+    this._exportHtmlBtn = document.createElement("button");
+    this._exportHtmlBtn.type = "button";
+    this._exportHtmlBtn.textContent = "Export HTML Report";
+    this._exportHtmlBtn.title = "Export a self-contained script-free qc_report.html into /data";
+    this._exportHtmlBtn.style.cssText = BTN_CSS;
+    this._exportHtmlBtn.addEventListener("click", () => void this._exportHtmlReport());
+
+    exportBtns.append(this._exportBtn, this._exportHtmlBtn);
+    headRow.append(title, exportBtns);
 
     const controls = document.createElement("div");
     controls.style.cssText = "display:flex;flex-wrap:wrap;align-items:center;gap:6px;";
@@ -410,17 +487,68 @@ class QcGalleryWidget extends Widget {
 
     controls.append(this._rootInput, scanBtn, this._filterInput, this._ratingFilter, this._overlayModeSelect, shortcutHint);
 
+    // BIDS entity filters + Side-by-Side Before/After Comparison bar
+    const entityRow = document.createElement("div");
+    entityRow.style.cssText = "display:flex;flex-wrap:wrap;align-items:center;gap:6px;";
+
+    const makeEntitySelect = (aria: string, placeholder: string): HTMLSelectElement => {
+      const sel = document.createElement("select");
+      sel.setAttribute("aria-label", aria);
+      sel.style.cssText = `${FIELD_CSS}font-size:11px;`;
+      sel.append(new Option(placeholder, ""));
+      sel.addEventListener("change", () => this._renderGrid());
+      return sel;
+    };
+    this._subFilter = makeEntitySelect("Filter by BIDS subject", "All subjects");
+    this._sesFilter = makeEntitySelect("Filter by BIDS session", "All sessions");
+    this._taskFilter = makeEntitySelect("Filter by BIDS task", "All tasks");
+    this._runFilter = makeEntitySelect("Filter by BIDS run", "All runs");
+    this._suffixFilter = makeEntitySelect("Filter by BIDS suffix", "All suffixes");
+
+    this._compareASelect = document.createElement("select");
+    this._compareASelect.setAttribute("aria-label", "Compare volume A (before)");
+    this._compareASelect.style.cssText = `${FIELD_CSS}font-size:11px;max-width:170px;`;
+    this._compareASelect.append(new Option("Compare A…", ""));
+
+    this._compareBSelect = document.createElement("select");
+    this._compareBSelect.setAttribute("aria-label", "Compare volume B (after)");
+    this._compareBSelect.style.cssText = `${FIELD_CSS}font-size:11px;max-width:170px;`;
+    this._compareBSelect.append(new Option("Compare B…", ""));
+
+    this._compareBtn = document.createElement("button");
+    this._compareBtn.type = "button";
+    this._compareBtn.textContent = "Compare A vs B";
+    this._compareBtn.style.cssText = BTN_CSS;
+    this._compareBtn.addEventListener("click", () => void this._runComparison());
+
+    entityRow.append(
+      this._subFilter,
+      this._sesFilter,
+      this._taskFilter,
+      this._runFilter,
+      this._suffixFilter,
+      this._compareASelect,
+      this._compareBSelect,
+      this._compareBtn,
+    );
+
     this._statusEl = document.createElement("div");
     this._statusEl.style.cssText = "font-size:11px;color:var(--jp-ui-font-color2);";
     this._statusEl.textContent = "Scanning /data for NIfTI-1/2 volumes…";
 
-    top.append(headRow, controls, this._statusEl);
+    this._comparePanel = document.createElement("div");
+    this._comparePanel.className = "nd-qc-compare-panel";
+    this._comparePanel.hidden = true;
+    this._comparePanel.style.cssText =
+      "padding:10px 16px;border-bottom:1px solid var(--jp-border-color2);background:var(--jp-layout-color0);display:flex;flex-direction:column;gap:8px;";
+
+    top.append(headRow, controls, entityRow, this._statusEl);
 
     this._gridEl = document.createElement("div");
     this._gridEl.style.cssText =
       "flex:1 1 auto;overflow-y:auto;padding:14px 16px;display:grid;grid-template-columns:repeat(auto-fill,minmax(310px,1fr));gap:12px;align-content:start;";
 
-    this.node.append(top, this._gridEl);
+    this.node.append(top, this._comparePanel, this._gridEl);
 
     this._onKeyDown = (ev: KeyboardEvent) => this._handleKeyDown(ev);
     this.node.addEventListener("keydown", this._onKeyDown);
@@ -430,6 +558,7 @@ class QcGalleryWidget extends Widget {
 
   override dispose(): void {
     this._scanGen++;
+    this._compareGen++;
     this.node.removeEventListener("keydown", this._onKeyDown);
     super.dispose();
   }
@@ -507,12 +636,71 @@ class QcGalleryWidget extends Widget {
       this._unsavedCount > 0 ? `Export qc_ratings.tsv (${this._unsavedCount} unsaved)` : "Export qc_ratings.tsv";
   }
 
+  private _populateEntityAndCompareControls(): void {
+    const subs = new Set<string>();
+    const sess = new Set<string>();
+    const tasks = new Set<string>();
+    const runs = new Set<string>();
+    const suffixes = new Set<string>();
+    for (const e of this._entries) {
+      const m = parseBidsEntityMeta(e.path);
+      if (m.sub) subs.add(m.sub);
+      if (m.ses) sess.add(m.ses);
+      if (m.task) tasks.add(m.task);
+      if (m.run) runs.add(m.run);
+      if (m.suffix) suffixes.add(m.suffix);
+    }
+
+    const refill = (sel: HTMLSelectElement, allLabel: string, values: Set<string>) => {
+      const prev = sel.value;
+      sel.replaceChildren();
+      sel.append(new Option(values.size ? `${allLabel} (${values.size})` : allLabel, ""));
+      for (const v of [...values].sort()) sel.append(new Option(v, v));
+      sel.value = values.has(prev) ? prev : "";
+      sel.hidden = values.size === 0;
+    };
+    refill(this._subFilter, "All subjects", subs);
+    refill(this._sesFilter, "All sessions", sess);
+    refill(this._taskFilter, "All tasks", tasks);
+    refill(this._runFilter, "All runs", runs);
+    refill(this._suffixFilter, "All suffixes", suffixes);
+
+    const refillCompare = (sel: HTMLSelectElement, placeholder: string, defaultIdx: number) => {
+      const prev = sel.value;
+      sel.replaceChildren();
+      sel.append(new Option(placeholder, ""));
+      for (const e of this._entries) {
+        sel.append(new Option(e.path, e.path));
+      }
+      if (prev && this._entries.some((e) => e.path === prev)) {
+        sel.value = prev;
+      } else if (this._entries[defaultIdx]) {
+        sel.value = this._entries[defaultIdx].path;
+      }
+    };
+    refillCompare(this._compareASelect, "Compare A…", 0);
+    refillCompare(this._compareBSelect, "Compare B…", Math.min(1, this._entries.length - 1));
+  }
+
   private _visibleEntries(): QcEntry[] {
     const q = this._filterInput.value.trim().toLowerCase();
     const rf = this._ratingFilter.value;
+    const sub = this._subFilter.value;
+    const ses = this._sesFilter.value;
+    const task = this._taskFilter.value;
+    const run = this._runFilter.value;
+    const suffix = this._suffixFilter.value;
     return this._entries.filter((entry) => {
       if (q && !entry.path.toLowerCase().includes(q) && !entry.subject.toLowerCase().includes(q)) return false;
       if (rf !== "all" && entry.rating !== rf) return false;
+      if (sub || ses || task || run || suffix) {
+        const m = parseBidsEntityMeta(entry.path);
+        if (sub && m.sub !== sub) return false;
+        if (ses && m.ses !== ses) return false;
+        if (task && m.task !== task) return false;
+        if (run && m.run !== run) return false;
+        if (suffix && m.suffix !== suffix) return false;
+      }
       return true;
     });
   }
@@ -759,6 +947,7 @@ class QcGalleryWidget extends Widget {
       }
 
       this._entries = found;
+      this._populateEntityAndCompareControls();
       this._unsavedCount = found.filter((e) => e.draftEditedAt !== undefined).length;
       this._exportBtn.textContent =
         this._unsavedCount > 0 ? `Export qc_ratings.tsv (${this._unsavedCount} unsaved)` : "Export qc_ratings.tsv";
@@ -976,6 +1165,217 @@ class QcGalleryWidget extends Widget {
     if (ovErrEl) card.append(ovErrEl);
     card.append(ratingRow, noteInput);
     return card;
+  }
+
+  private async _runComparison(): Promise<void> {
+    const pathA = this._compareASelect.value;
+    const pathB = this._compareBSelect.value;
+    if (!pathA || !pathB) {
+      this._statusEl.textContent = "Select two volumes (Compare A and Compare B) first.";
+      return;
+    }
+    const entryA = this._entries.find((e) => e.path === pathA);
+    const entryB = this._entries.find((e) => e.path === pathB);
+    if (!entryA || !entryB) return;
+
+    const gen = ++this._compareGen;
+    this._compareBtn.disabled = true;
+    this._comparePanel.hidden = false;
+    this._comparePanel.replaceChildren();
+    const loading = document.createElement("div");
+    loading.style.color = "var(--jp-ui-font-color2)";
+    loading.textContent = `Comparing ${pathA} vs ${pathB}…`;
+    this._comparePanel.append(loading);
+
+    try {
+      const res = await renderPairComparisonFromWorkspace(
+        getBridge(),
+        entryA.path,
+        entryA.size,
+        entryB.path,
+        entryB.size,
+        () => gen !== this._compareGen || this.isDisposed,
+      );
+      if (gen !== this._compareGen || this.isDisposed) return;
+      this._renderComparisonResult(res);
+    } catch (err) {
+      if (gen !== this._compareGen || this.isDisposed) return;
+      this._comparePanel.replaceChildren();
+      const errEl = document.createElement("div");
+      errEl.style.color = "#ff6b6b";
+      errEl.textContent = `Comparison failed: ${errorMessage(err)}`;
+      this._comparePanel.append(errEl);
+    } finally {
+      if (!this.isDisposed) this._compareBtn.disabled = false;
+    }
+  }
+
+  private _renderComparisonResult(res: PairComparisonResult): void {
+    this._comparePanel.replaceChildren();
+    const head = document.createElement("div");
+    head.style.cssText = "display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;";
+    const title = document.createElement("strong");
+    title.textContent = res.geometryMatched
+      ? `Before/After Comparison (matched geometry · shared window [${res.mosaicA.windowMin.toFixed(2)}, ${res.mosaicA.windowMax.toFixed(2)}])`
+      : "Before/After Comparison (geometry mismatch — subtraction disabled)";
+    const closeBtn = document.createElement("button");
+    closeBtn.type = "button";
+    closeBtn.textContent = "Close Comparison";
+    closeBtn.style.cssText = BTN_CSS;
+    closeBtn.addEventListener("click", () => {
+      this._compareGen++;
+      this._comparePanel.hidden = true;
+      this._comparePanel.replaceChildren();
+    });
+    head.append(title, closeBtn);
+    this._comparePanel.append(head);
+
+    if (!res.geometryMatched) {
+      const warn = document.createElement("div");
+      warn.className = "nd-qc-compare-mismatch";
+      warn.style.cssText =
+        "padding:6px 8px;border:1px solid #f5c46b;border-radius:4px;background:rgba(245,196,107,0.12);color:#f5c46b;font-size:11px;";
+      warn.textContent = `Voxel subtraction disabled: ${res.mismatchReason ?? "Affines or dimensions differ."}`;
+      this._comparePanel.append(warn);
+    }
+
+    const row = document.createElement("div");
+    row.style.cssText = "display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:10px;";
+
+    const addPane = (caption: string, mosaic: NiftiMosaicResult) => {
+      const box = document.createElement("div");
+      box.style.cssText = "border:1px solid var(--jp-border-color2);border-radius:5px;padding:6px;display:flex;flex-direction:column;gap:4px;";
+      const lbl = document.createElement("div");
+      lbl.style.cssText = "font-family:var(--jp-code-font-family);font-size:11px;word-break:break-all;";
+      lbl.textContent = caption;
+      const canvas = document.createElement("canvas");
+      drawMosaicCanvas(canvas, mosaic, "off");
+      box.append(lbl, canvas);
+      row.append(box);
+    };
+
+    addPane(`A (Before): ${res.pathA}`, res.mosaicA);
+    addPane(`B (After): ${res.pathB}`, res.mosaicB);
+
+    if (res.geometryMatched && res.diffPlanes) {
+      const diffMosaic: NiftiMosaicResult = {
+        ...res.mosaicA,
+        planes: res.diffPlanes as [NiftiSlicePlane, NiftiSlicePlane, NiftiSlicePlane],
+      };
+      addPane(
+        `B − A (raw scaled diff · ±${(res.diffScaleMax ?? 0).toFixed(3)} · max|Δ|=${(res.maxAbsDiff ?? 0).toFixed(3)}, mean|Δ|=${(res.meanAbsDiff ?? 0).toFixed(4)})`,
+        diffMosaic,
+      );
+    }
+
+    this._comparePanel.append(row);
+  }
+
+  private async _exportHtmlReport(): Promise<void> {
+    if (this._scanning) return;
+    const bridge = getBridge();
+    const visible = this._visibleEntries();
+    const isFiltered = visible.length !== this._entries.length;
+    const targetEntries = visible;
+    const root = this._rootInput.value.trim().replace(/^\/+|\/+$/g, "");
+    const reportPath = root ? `${root}/qc_report.html` : "qc_report.html";
+
+    const counts = { pass: 0, warn: 0, fail: 0, unrated: 0 };
+    for (const e of targetEntries) counts[e.rating]++;
+
+    let embeddedCount = 0;
+    let embeddedBytes = 0;
+    let capped = false;
+    const cardHtml: string[] = [];
+
+    for (const e of targetEntries) {
+      let imgTag = `<div class="thumb-placeholder">No thumbnail rendered</div>`;
+      if (e.mosaic && embeddedCount < MAX_REPORT_IMAGES && embeddedBytes < MAX_REPORT_PNG_BYTES) {
+        const c = document.createElement("canvas");
+        drawMosaicCanvas(c, e.mosaic, this._overlayMode);
+        const dataUrl = c.toDataURL("image/png");
+        if (embeddedBytes + dataUrl.length <= MAX_REPORT_PNG_BYTES) {
+          embeddedBytes += dataUrl.length;
+          embeddedCount++;
+          imgTag = `<img src="${dataUrl}" alt="${escapeHtml(e.path)}" />`;
+        } else {
+          capped = true;
+          imgTag = `<div class="thumb-placeholder">Thumbnail omitted (report byte cap reached)</div>`;
+        }
+      } else if (e.mosaic) {
+        capped = true;
+        imgTag = `<div class="thumb-placeholder">Thumbnail omitted (max ${MAX_REPORT_IMAGES} embedded PNGs)</div>`;
+      }
+
+      const dims = e.mosaic ? `${e.mosaic.dims.join("×")} · ${e.mosaic.voxelMm.map((v) => v.toFixed(2)).join("×")} mm` : `${(e.size / 1024).toFixed(1)} KB`;
+      cardHtml.push(
+        `<article class="card rating-${escapeHtml(e.rating)}">` +
+          `<div class="card-head"><span class="path">${escapeHtml(e.path)}</span><span class="badge badge-${escapeHtml(e.rating)}">${escapeHtml(e.rating.toUpperCase())}</span></div>` +
+          `<div class="thumb">${imgTag}</div>` +
+          `<div class="meta">${escapeHtml(e.subject || "—")} · ${escapeHtml(dims)}</div>` +
+          (e.note ? `<div class="note">${escapeHtml(e.note)}</div>` : "") +
+        `</article>`,
+      );
+    }
+
+    const scopeLabel = isFiltered
+      ? `Filtered view (${targetEntries.length} of ${this._entries.length} total volumes)`
+      : `All scanned volumes (${targetEntries.length} total)`;
+    const capNote = capped
+      ? `<p class="cap-note">Embedded PNG thumbnails were bounded to ${embeddedCount} image(s) (${(embeddedBytes / (1024 * 1024)).toFixed(2)} MB) to keep the standalone report fast to open.</p>`
+      : "";
+
+    const html = `<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline';" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Neurodesk QC Report — ${escapeHtml(root || "/data")}</title>
+<style>
+  body { margin: 0; padding: 20px; font-family: system-ui, -apple-system, sans-serif; background: #111318; color: #e6e8ec; }
+  header { margin-bottom: 18px; border-bottom: 1px solid #2c313b; padding-bottom: 12px; }
+  h1 { margin: 0 0 6px; font-size: 20px; }
+  .summary { font-size: 13px; color: #b4bcc8; }
+  .cap-note { font-size: 12px; color: #f5c46b; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(310px, 1fr)); gap: 12px; }
+  .card { background: #181c24; border: 1px solid #2c313b; border-radius: 6px; padding: 10px; display: flex; flex-direction: column; gap: 6px; }
+  .card-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 8px; }
+  .path { font-family: ui-monospace, Menlo, monospace; font-size: 11px; word-break: break-all; }
+  .badge { font-size: 10px; font-weight: 700; padding: 2px 6px; border-radius: 3px; flex-shrink: 0; }
+  .badge-pass { background: #1c4a35; color: #4cc38a; }
+  .badge-warn { background: #4a3a18; color: #f5c46b; }
+  .badge-fail { background: #4a1e22; color: #ff6b6b; }
+  .badge-unrated { background: #262b35; color: #9aa1ad; }
+  .thumb img { width: 100%; height: auto; display: block; border-radius: 4px; }
+  .thumb-placeholder { padding: 20px; text-align: center; font-size: 11px; color: #8a92a0; background: #111318; border-radius: 4px; }
+  .meta { font-size: 11px; color: #9aa1ad; }
+  .note { font-size: 12px; color: #e6e8ec; background: #111318; padding: 5px 7px; border-radius: 4px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Neurodesk QC Report — ${escapeHtml(root ? `/data/${root}` : "/data")}</h1>
+  <div class="summary">${escapeHtml(scopeLabel)} · Pass: ${counts.pass} · Warn: ${counts.warn} · Fail: ${counts.fail} · Unrated: ${counts.unrated} · Generated: ${escapeHtml(new Date().toISOString())}</div>
+  ${capNote}
+</header>
+<section class="grid">
+${cardHtml.join("\n")}
+</section>
+</body>
+</html>
+`;
+
+    this._exportHtmlBtn.disabled = true;
+    try {
+      await bridge.write(reportPath, new TextEncoder().encode(html));
+      this._statusEl.textContent = `Exported self-contained HTML QC report (${targetEntries.length} volume(s), ${embeddedCount} embedded PNG(s)) to /data/${reportPath}.`;
+      await this._app.commands.execute("filebrowser:refresh").catch(() => {});
+    } catch (err) {
+      void showErrorMessage("Export HTML Report Failed", errorMessage(err));
+    } finally {
+      if (!this.isDisposed) this._exportHtmlBtn.disabled = false;
+    }
   }
 
   private async _exportTsv(): Promise<void> {

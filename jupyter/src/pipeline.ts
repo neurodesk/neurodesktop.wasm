@@ -14,6 +14,13 @@ import {
   parseAndValidatePipelineDraft,
   serializePipelineDraft,
 } from "./pipeline-schema";
+import {
+  compileBidsBatchPlan,
+  discoverBidsBatchItems,
+  type BatchOutputTarget,
+  type CompiledBatchPlan,
+} from "./pipeline-batch";
+import { CMD_OPEN_QC_GALLERY } from "./qc-gallery";
 
 export const CMD_OPEN_PIPELINE_BUILDER = "neurodesk:open-pipeline-builder";
 
@@ -142,6 +149,16 @@ class PipelineBuilderWidget extends Widget {
   private readonly _templateSelect: HTMLSelectElement;
   private readonly _addToolSelect: HTMLSelectElement;
   private readonly _stepsEl: HTMLDivElement;
+  private readonly _batchSection: HTMLDivElement;
+  private readonly _batchToggle: HTMLInputElement;
+  private readonly _batchBody: HTMLDivElement;
+  private readonly _batchRootSelect: HTMLSelectElement;
+  private readonly _batchGlobInput: HTMLInputElement;
+  private readonly _batchDerivInput: HTMLInputElement;
+  private readonly _batchSkipExisting: HTMLInputElement;
+  private readonly _batchSummaryEl: HTMLDivElement;
+  private readonly _batchTableEl: HTMLDivElement;
+  private readonly _batchQcBtn: HTMLButtonElement;
   private readonly _previewEl: HTMLPreElement;
   private readonly _logEl: HTMLPreElement;
   private readonly _runBtn: HTMLButtonElement;
@@ -150,7 +167,10 @@ class PipelineBuilderWidget extends Widget {
 
   private _steps: PipelineStep[] = [];
   private _stepCounter = 10;
-  private _workspaceItems: { path: string; dir: boolean }[] = [];
+  private _workspaceItems: { path: string; dir: boolean; size?: number; mounted?: boolean }[] = [];
+  private _batchMode = false;
+  private _batchStatusByItem = new Map<string, { state: "pending" | "running" | "skipped" | "done" | "failed" | "cancelled"; detail?: string }>();
+  private _lastBatchDerivRoot = "";
   private _running = false;
   private _cancelCurrent: (() => void) | undefined;
   private _abortRequested = false;
@@ -240,6 +260,118 @@ class PipelineBuilderWidget extends Widget {
     this._stepsEl = document.createElement("div");
     this._stepsEl.style.cssText = "display:flex;flex-direction:column;gap:10px;max-width:780px;";
 
+    // --- BIDS Batch Mode panel ---
+    this._batchSection = document.createElement("div");
+    this._batchSection.className = "nd-pipeline-batch";
+    this._batchSection.style.cssText =
+      "max-width:780px;border:1px solid var(--jp-border-color2);border-radius:6px;padding:10px;background:var(--jp-layout-color0);display:flex;flex-direction:column;gap:8px;";
+
+    const batchHead = document.createElement("div");
+    batchHead.style.cssText = "display:flex;align-items:center;justify-content:space-between;gap:8px;";
+    const batchToggleLabel = document.createElement("label");
+    batchToggleLabel.style.cssText = "display:inline-flex;align-items:center;gap:6px;font-weight:600;cursor:pointer;";
+    this._batchToggle = document.createElement("input");
+    this._batchToggle.type = "checkbox";
+    this._batchToggle.setAttribute("aria-label", "Enable BIDS Batch Mode");
+    this._batchToggle.addEventListener("change", () => {
+      if (this._running) {
+        this._batchToggle.checked = this._batchMode;
+        return;
+      }
+      this._batchMode = this._batchToggle.checked;
+      this._batchStatusByItem.clear();
+      this._render();
+    });
+    batchToggleLabel.append(this._batchToggle, document.createTextNode("BIDS Batch Mode (multi-subject sequential runner)"));
+
+    this._batchQcBtn = document.createElement("button");
+    this._batchQcBtn.type = "button";
+    this._batchQcBtn.textContent = "Open Outputs in QC Gallery";
+    this._batchQcBtn.style.cssText = BTN_CSS;
+    this._batchQcBtn.hidden = true;
+    this._batchQcBtn.addEventListener("click", () => {
+      const targetRoot = this._lastBatchDerivRoot || this._effectiveBatchDerivRoot();
+      void this._app.commands.execute(CMD_OPEN_QC_GALLERY, { root: targetRoot });
+    });
+    batchHead.append(batchToggleLabel, this._batchQcBtn);
+
+    this._batchBody = document.createElement("div");
+    this._batchBody.style.cssText = "display:none;flex-direction:column;gap:8px;";
+
+    const batchGrid = document.createElement("div");
+    batchGrid.style.cssText = "display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:8px;";
+
+    const rootBox = document.createElement("label");
+    rootBox.style.cssText = "display:flex;flex-direction:column;gap:3px;font-size:11px;font-weight:600;";
+    rootBox.textContent = "BIDS Dataset Root (/data)";
+    this._batchRootSelect = document.createElement("select");
+    this._batchRootSelect.setAttribute("aria-label", "BIDS dataset root");
+    this._batchRootSelect.style.cssText = FIELD_CSS;
+    this._batchRootSelect.addEventListener("change", () => {
+      this._batchStatusByItem.clear();
+      this._render();
+    });
+    rootBox.append(this._batchRootSelect);
+
+    const globBox = document.createElement("label");
+    globBox.style.cssText = "display:flex;flex-direction:column;gap:3px;font-size:11px;font-weight:600;";
+    globBox.textContent = "Input File Pattern (glob)";
+    this._batchGlobInput = document.createElement("input");
+    this._batchGlobInput.type = "text";
+    this._batchGlobInput.value = "sub-*/anat/*_T1w.nii.gz";
+    this._batchGlobInput.placeholder = "sub-*/anat/*_T1w.nii.gz";
+    this._batchGlobInput.setAttribute("aria-label", "BIDS batch input glob");
+    this._batchGlobInput.style.cssText = FIELD_CSS;
+    this._batchGlobInput.addEventListener("input", () => {
+      this._batchStatusByItem.clear();
+      this._render();
+    });
+    globBox.append(this._batchGlobInput);
+
+    const derivBox = document.createElement("label");
+    derivBox.style.cssText = "display:flex;flex-direction:column;gap:3px;font-size:11px;font-weight:600;";
+    derivBox.textContent = "Derivatives Output Dir (/data)";
+    this._batchDerivInput = document.createElement("input");
+    this._batchDerivInput.type = "text";
+    this._batchDerivInput.value = "derivatives/neurodesk_pipeline";
+    this._batchDerivInput.placeholder = "derivatives/my_pipeline";
+    this._batchDerivInput.setAttribute("aria-label", "Derivatives output directory");
+    this._batchDerivInput.style.cssText = FIELD_CSS;
+    this._batchDerivInput.addEventListener("input", () => {
+      this._batchStatusByItem.clear();
+      this._render();
+    });
+    derivBox.append(this._batchDerivInput);
+
+    batchGrid.append(rootBox, globBox, derivBox);
+
+    const batchOptsRow = document.createElement("div");
+    batchOptsRow.style.cssText = "display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;";
+    const skipLabel = document.createElement("label");
+    skipLabel.style.cssText = "display:inline-flex;align-items:center;gap:6px;font-size:12px;cursor:pointer;";
+    this._batchSkipExisting = document.createElement("input");
+    this._batchSkipExisting.type = "checkbox";
+    this._batchSkipExisting.checked = true;
+    this._batchSkipExisting.addEventListener("change", () => this._render());
+    skipLabel.append(this._batchSkipExisting, document.createTextNode("Skip items whose non-empty outputs already exist"));
+
+    const rescanBtn = document.createElement("button");
+    rescanBtn.type = "button";
+    rescanBtn.textContent = "Rescan Matches";
+    rescanBtn.style.cssText = BTN_CSS;
+    rescanBtn.addEventListener("click", () => void this._refreshWorkspaceFiles());
+    batchOptsRow.append(skipLabel, rescanBtn);
+
+    this._batchSummaryEl = document.createElement("div");
+    this._batchSummaryEl.style.cssText = "font-size:11px;color:var(--jp-ui-font-color2);";
+
+    this._batchTableEl = document.createElement("div");
+    this._batchTableEl.style.cssText =
+      "max-height:180px;overflow-y:auto;border:1px solid var(--jp-border-color2);border-radius:4px;font-family:var(--jp-code-font-family);font-size:11px;";
+
+    this._batchBody.append(batchGrid, batchOptsRow, this._batchSummaryEl, this._batchTableEl);
+    this._batchSection.append(batchHead, this._batchBody);
+
     const previewWrap = document.createElement("div");
     previewWrap.style.cssText = "max-width:780px;";
     const previewHead = document.createElement("div");
@@ -296,7 +428,7 @@ class PipelineBuilderWidget extends Widget {
       "margin:0;max-width:780px;min-height:90px;max-height:240px;overflow:auto;padding:8px 10px;border:1px solid var(--jp-border-color2);border-radius:4px;background:var(--jp-layout-color0);font-family:var(--jp-code-font-family);font-size:11px;white-space:pre-wrap;";
     this._logEl.textContent = "Ready. Configure inputs or load a template, then Run Pipeline or Export.";
 
-    this.node.append(header, toolbar, this._importBannerEl, this._stepsEl, previewWrap, actions, this._logEl);
+    this.node.append(header, toolbar, this._importBannerEl, this._batchSection, this._stepsEl, previewWrap, actions, this._logEl);
 
     if (initialDraft) {
       try {
@@ -416,7 +548,7 @@ class PipelineBuilderWidget extends Widget {
 
   private async _refreshWorkspaceFiles(): Promise<void> {
     const bridge = getBridge();
-    const items: { path: string; dir: boolean }[] = [];
+    const items: { path: string; dir: boolean; size?: number; mounted?: boolean }[] = [];
     const walk = async (dir: string, depth: number) => {
       let entries;
       try {
@@ -426,13 +558,132 @@ class PipelineBuilderWidget extends Widget {
       }
       for (const e of entries) {
         if (e.name.startsWith(".")) continue;
-        items.push({ path: e.path, dir: e.dir });
-        if (e.dir && depth < 3) await walk(e.path, depth + 1);
+        items.push({ path: e.path, dir: e.dir, size: e.size, mounted: e.mounted });
+        if (e.dir && depth < 5) await walk(e.path, depth + 1);
       }
     };
     await walk("", 0);
     this._workspaceItems = items;
+    this._syncBatchRootOptions();
     this._render();
+  }
+
+  private _syncBatchRootOptions(): void {
+    const prev = this._batchRootSelect.value;
+    const topDirs = this._workspaceItems
+      .filter((it) => it.dir && !it.path.includes("/") && it.path !== "derivatives")
+      .map((it) => it.path)
+      .sort((a, b) => a.localeCompare(b));
+    this._batchRootSelect.replaceChildren();
+    this._batchRootSelect.append(new Option("/data (workspace root)", ""));
+    for (const dir of topDirs) {
+      this._batchRootSelect.append(new Option(`/data/${dir}`, dir));
+    }
+    if (prev === "" || topDirs.includes(prev)) {
+      this._batchRootSelect.value = prev;
+    } else if (topDirs.length) {
+      this._batchRootSelect.value = topDirs[0];
+    }
+  }
+
+  private _effectiveBatchDerivRoot(): string {
+    const raw = this._batchDerivInput.value.trim();
+    if (raw) return raw.replace(/^\/+|\/+$/g, "");
+    const cleanName = (this._nameInput.value.trim() || "neurodesk_pipeline").replace(/[^A-Za-z0-9._-]+/g, "_");
+    return `derivatives/${cleanName}`;
+  }
+
+  private _compileBatch(liveMountedRoots?: Set<string>): CompiledBatchPlan {
+    const bridge = getBridge();
+    const rootDir = this._batchRootSelect.value;
+    const pattern = this._batchGlobInput.value.trim() || "sub-*/anat/*_T1w.nii.gz";
+    const files = this._workspaceItems
+      .filter((it) => !it.dir)
+      .map((it) => ({ path: it.path, size: it.size }));
+    const items = discoverBidsBatchItems(files, rootDir, pattern);
+    const mountedRoots = liveMountedRoots ?? new Set(
+      this._workspaceItems.filter((it) => it.mounted && !it.path.includes("/")).map((it) => it.path),
+    );
+    const existingFiles = new Set(files.map((f) => f.path));
+    return compileBidsBatchPlan({
+      steps: this._steps.map((s) => ({
+        stepId: s.stepId,
+        descriptorId: s.descriptorId,
+        values: s.values,
+        bindings: s.bindings,
+      })),
+      descriptorsById: this._byId,
+      items,
+      rootDir,
+      pattern,
+      derivativesRoot: this._effectiveBatchDerivRoot(),
+      mountedRoots,
+      existingFiles,
+      buildToolArgv: (id, vals) => bridge.buildToolArgv(id, vals),
+      resolveToolOutputs: (id, vals) => bridge.resolveToolOutputs(id, vals),
+    });
+  }
+
+  private _renderBatchPanel(plan: CompiledBatchPlan | undefined): void {
+    this._batchToggle.checked = this._batchMode;
+    this._batchToggle.disabled = this._running;
+    this._batchBody.style.display = this._batchMode ? "flex" : "none";
+    this._batchRootSelect.disabled = this._running;
+    this._batchGlobInput.disabled = this._running;
+    this._batchDerivInput.disabled = this._running;
+    this._batchSkipExisting.disabled = this._running;
+    this._runBtn.textContent = this._batchMode ? "Run BIDS Batch" : "Run Pipeline";
+
+    if (!this._batchMode || !plan) {
+      this._batchQcBtn.hidden = !this._lastBatchDerivRoot;
+      return;
+    }
+
+    const doneCount = [...this._batchStatusByItem.values()].filter((s) => s.state === "done" || s.state === "skipped").length;
+    const failCount = [...this._batchStatusByItem.values()].filter((s) => s.state === "failed").length;
+    this._batchQcBtn.hidden = !(this._lastBatchDerivRoot || doneCount > 0);
+
+    const statusBits = [`${plan.items.length} matched file(s)`];
+    if (doneCount) statusBits.push(`${doneCount} complete/skipped`);
+    if (failCount) statusBits.push(`${failCount} failed`);
+    if (plan.errors.length) statusBits.push(`${plan.errors.length} plan error(s)`);
+    this._batchSummaryEl.textContent = statusBits.join(" · ");
+
+    this._batchTableEl.replaceChildren();
+    if (!plan.items.length) {
+      const empty = document.createElement("div");
+      empty.style.cssText = "padding:6px 8px;color:var(--jp-ui-font-color2);";
+      empty.textContent = `No files matched "${plan.pattern}" under /data${plan.rootDir ? `/${plan.rootDir}` : ""}.`;
+      this._batchTableEl.append(empty);
+      return;
+    }
+
+    for (const itemPlan of plan.items) {
+      const st = this._batchStatusByItem.get(itemPlan.item.id) ?? { state: "pending" as const };
+      const row = document.createElement("div");
+      row.style.cssText =
+        "display:flex;align-items:center;justify-content:space-between;gap:8px;padding:4px 8px;border-bottom:1px solid var(--jp-border-color3, var(--jp-border-color2));";
+      const left = document.createElement("span");
+      left.style.cssText = "overflow:hidden;text-overflow:ellipsis;white-space:nowrap;";
+      left.title = `${itemPlan.item.path} → ${itemPlan.allOutputPaths.join(", ")}`;
+      left.textContent = itemPlan.item.relPath;
+
+      const right = document.createElement("span");
+      const color =
+        st.state === "done"
+          ? "#2e7d32"
+          : st.state === "skipped"
+            ? "#5c6bc0"
+            : st.state === "failed"
+              ? "#c62828"
+              : st.state === "running"
+                ? "var(--jp-brand-color1)"
+                : "var(--jp-ui-font-color2)";
+      right.style.cssText = `flex-shrink:0;font-weight:600;color:${color};`;
+      right.textContent = st.detail ? `${st.state} (${st.detail})` : st.state;
+      row.append(left, right);
+      this._batchTableEl.append(row);
+    }
   }
 
   private _compile(): { compiled: CompiledStep[]; globalErrors: string[] } {
@@ -596,13 +847,39 @@ class PipelineBuilderWidget extends Widget {
         }
       }
     }
-    if (collisions.length) {
-      previewLines.push("", ...collisions.map((msg) => `WARNING (existing file): ${msg}`));
+    if (this._batchMode) {
+      const plan = this._compileBatch();
+      this._renderBatchPanel(plan);
+      const batchPreview: string[] = [
+        `# BIDS Batch Plan: ${plan.items.length} matched file(s) → /data/${plan.derivativesRoot}`,
+      ];
+      for (const itemPlan of plan.items.slice(0, 6)) {
+        batchPreview.push(`\n## ${itemPlan.item.relPath} (${itemPlan.item.subject}${itemPlan.item.session ? ` / ${itemPlan.item.session}` : ""})`);
+        itemPlan.steps.forEach((s, idx) => {
+          batchPreview.push(`  # Step ${idx + 1}: ${s.descriptorName}`);
+          batchPreview.push(`  ${s.argv.length ? s.argv.map(shellQuote).join(" ") : "(invalid step)"}`);
+        });
+      }
+      if (plan.items.length > 6) {
+        batchPreview.push(`\n… and ${plan.items.length - 6} more matched file(s).`);
+      }
+      if (plan.warnings.length) {
+        batchPreview.push("", ...plan.warnings.map((w) => `WARNING: ${w}`));
+      }
+      if (plan.errors.length) {
+        batchPreview.push("", ...plan.errors.map((e) => `ERROR: ${e}`));
+      }
+      this._previewEl.textContent = batchPreview.join("\n");
+    } else {
+      this._renderBatchPanel(undefined);
+      if (collisions.length) {
+        previewLines.push("", ...collisions.map((msg) => `WARNING (existing file): ${msg}`));
+      }
+      if (globalErrors.length) {
+        previewLines.push("", ...globalErrors.map((e) => `ERROR: ${e}`));
+      }
+      this._previewEl.textContent = previewLines.join("\n");
     }
-    if (globalErrors.length) {
-      previewLines.push("", ...globalErrors.map((e) => `ERROR: ${e}`));
-    }
-    this._previewEl.textContent = previewLines.join("\n");
   }
 
   private _renderStepInput(
@@ -760,6 +1037,10 @@ class PipelineBuilderWidget extends Widget {
 
   private async _runPipeline(): Promise<void> {
     if (this._running) return;
+    if (this._batchMode) {
+      await this._runBatchPipeline();
+      return;
+    }
     const { compiled, globalErrors } = this._compile();
     const allErrors = [...globalErrors, ...compiled.flatMap((c, i) => c.errors.map((e) => `Step ${i + 1}: ${e}`))];
     if (allErrors.length) {
@@ -854,6 +1135,218 @@ class PipelineBuilderWidget extends Widget {
         this._appendLog(`\nPipeline error: ${errorMessage(err)}\n`);
         void showErrorMessage("Pipeline Error", errorMessage(err));
       }
+    } finally {
+      this._running = false;
+      this._cancelCurrent = undefined;
+      this._cancelBtn.hidden = true;
+      this._runBtn.disabled = false;
+      this._exportBtn.disabled = false;
+      this._render();
+    }
+  }
+
+  private async _dirHasNonEmptyFile(dirPath: string, depth = 0): Promise<boolean> {
+    if (depth > 8) return false;
+    const bridge = getBridge();
+    let entries;
+    try {
+      entries = await bridge.list(dirPath);
+    } catch {
+      return false;
+    }
+    for (const e of entries) {
+      if (e.symlink) continue;
+      if (e.dir) {
+        if (await this._dirHasNonEmptyFile(e.path, depth + 1)) return true;
+      } else if ((e.size ?? 0) > 0) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  private async _allNonEmptyOutputsExist(outputs: BatchOutputTarget[]): Promise<boolean> {
+    if (!outputs.length) return false;
+    const bridge = getBridge();
+    for (const out of outputs) {
+      try {
+        const st = await bridge.stat(out.path);
+        if (st.symlink) return false;
+        if (out.kind === "dir") {
+          if (!st.dir) return false;
+          if (!(await this._dirHasNonEmptyFile(out.path))) return false;
+        } else {
+          if (st.dir || st.size <= 0) return false;
+        }
+      } catch {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  private async _runBatchPipeline(): Promise<void> {
+    const bridge = getBridge();
+    // Refresh live root mounts right before freezing the batch plan so any folder mounted
+    // since the last file scan is immediately caught by plan validation.
+    const liveRootEntries = await bridge.list("").catch(() => []);
+    const liveMountedRoots = new Set(
+      liveRootEntries.filter((e) => e.mounted && !e.path.includes("/")).map((e) => e.name),
+    );
+    const plan = this._compileBatch(liveMountedRoots);
+    if (plan.errors.length) {
+      void showErrorMessage("BIDS Batch Plan Error", plan.errors.join("\n"));
+      return;
+    }
+    const skipExisting = this._batchSkipExisting.checked;
+
+    this._running = true;
+    this._abortRequested = false;
+    this._runBtn.disabled = true;
+    this._exportBtn.disabled = true;
+    this._cancelBtn.hidden = false;
+    this._lastBatchDerivRoot = plan.derivativesRoot;
+    this._batchStatusByItem.clear();
+    for (const itemPlan of plan.items) {
+      this._batchStatusByItem.set(itemPlan.item.id, { state: "pending" });
+    }
+    this._logEl.textContent =
+      `Running BIDS batch: ${plan.items.length} file(s) × ${plan.items[0]?.steps.length ?? 0} step(s) → /data/${plan.derivativesRoot}\n`;
+    this._render();
+
+    let completed = 0;
+    let skipped = 0;
+    let failed = 0;
+    let systemicAbort = false;
+
+    const isSystemicError = (err: unknown): boolean => {
+      const msg = errorMessage(err);
+      return /stopped|out of memory|oom|wasm|aborted|kernel|crashed|dead|mounted host folder/i.test(msg);
+    };
+
+    try {
+      for (let itemIdx = 0; itemIdx < plan.items.length; itemIdx++) {
+        const itemPlan = plan.items[itemIdx];
+        if (this._abortRequested || systemicAbort) {
+          this._batchStatusByItem.set(itemPlan.item.id, { state: "cancelled" });
+          continue;
+        }
+
+        if (skipExisting && await this._allNonEmptyOutputsExist(itemPlan.allOutputs)) {
+          skipped++;
+          this._batchStatusByItem.set(itemPlan.item.id, { state: "skipped", detail: "outputs exist" });
+          this._appendLog(`\n[${itemIdx + 1}/${plan.items.length}] SKIP ${itemPlan.item.relPath} (all outputs exist and non-empty)\n`);
+          this._render();
+          continue;
+        }
+
+        this._batchStatusByItem.set(itemPlan.item.id, { state: "running", detail: `step 1/${itemPlan.steps.length}` });
+        this._appendLog(`\n[${itemIdx + 1}/${plan.items.length}] === ${itemPlan.item.relPath} ===\n`);
+        this._render();
+
+        let itemFailed = false;
+        const createdOutputsForItem: string[] = [];
+
+        for (let sIdx = 0; sIdx < itemPlan.steps.length; sIdx++) {
+          if (this._abortRequested) {
+            itemFailed = true;
+            this._batchStatusByItem.set(itemPlan.item.id, { state: "cancelled" });
+            break;
+          }
+          const step = itemPlan.steps[sIdx];
+          this._batchStatusByItem.set(itemPlan.item.id, {
+            state: "running",
+            detail: `step ${sIdx + 1}/${itemPlan.steps.length}`,
+          });
+          this._render();
+
+          try {
+            // Execute with private per-step output staging so outputs are only published
+            // atomically to `/data/derivatives/...` after full success; failure, cancellation,
+            // missing outputs, or concurrent workspace/guest writes leave final paths untouched.
+            const res = await bridge.runToolDescriptor(
+              step.descriptorId,
+              step.effectiveValues,
+              (chunk) => this._appendLog(chunk),
+              (cancel) => { this._cancelCurrent = cancel; },
+              { stageOutputs: true },
+            );
+
+            if (res.aborted || this._abortRequested) {
+              itemFailed = true;
+              this._batchStatusByItem.set(itemPlan.item.id, { state: "cancelled" });
+              break;
+            }
+
+            if (res.exitCode !== 0) {
+              itemFailed = true;
+              failed++;
+              this._batchStatusByItem.set(itemPlan.item.id, {
+                state: "failed",
+                detail: `step ${sIdx + 1} exit ${res.exitCode}`,
+              });
+              this._appendLog(`\nStep ${sIdx + 1} (${step.descriptorName}) failed (exit ${res.exitCode}); skipping remaining steps for ${itemPlan.item.relPath}.\n`);
+              break;
+            }
+
+            const producedSet = new Set(res.outputs);
+            const missingOutputs: string[] = [];
+            for (const out of step.outputs) {
+              if (out.kind === "stdout" || !out.path) continue;
+              const cleanOut = out.path.replace(/^\/+|\/+$/g, "");
+              if (!producedSet.has(cleanOut)) {
+                missingOutputs.push(cleanOut);
+              } else {
+                createdOutputsForItem.push(cleanOut);
+              }
+            }
+            if (missingOutputs.length) {
+              itemFailed = true;
+              failed++;
+              this._batchStatusByItem.set(itemPlan.item.id, {
+                state: "failed",
+                detail: `missing output`,
+              });
+              this._appendLog(`\nStep ${sIdx + 1} missing expected output(s): ${missingOutputs.join(", ")}\n`);
+              break;
+            }
+          } catch (err) {
+            if (this._abortRequested || (err instanceof DOMException && err.name === "AbortError")) {
+              itemFailed = true;
+              this._batchStatusByItem.set(itemPlan.item.id, { state: "cancelled" });
+              break;
+            }
+            if (isSystemicError(err)) {
+              systemicAbort = true;
+              itemFailed = true;
+              failed++;
+              this._batchStatusByItem.set(itemPlan.item.id, { state: "failed", detail: "runtime error" });
+              this._appendLog(`\nFatal runtime error — halting batch: ${errorMessage(err)}\n`);
+              break;
+            }
+            itemFailed = true;
+            failed++;
+            this._batchStatusByItem.set(itemPlan.item.id, { state: "failed", detail: `step ${sIdx + 1} error` });
+            this._appendLog(`\nStep ${sIdx + 1} error for ${itemPlan.item.relPath}: ${errorMessage(err)}\n`);
+            break;
+          }
+        }
+
+        if (!itemFailed) {
+          completed++;
+          this._batchStatusByItem.set(itemPlan.item.id, {
+            state: "done",
+            detail: `${createdOutputsForItem.length} file(s)`,
+          });
+        }
+        this._render();
+      }
+
+      this._appendLog(
+        `\nBatch finished: ${completed} completed, ${skipped} skipped, ${failed} failed. Outputs in /data/${plan.derivativesRoot}\n`,
+      );
+      await this._app.commands.execute("filebrowser:refresh").catch(() => {});
+      await this._refreshWorkspaceFiles();
     } finally {
       this._running = false;
       this._cancelCurrent = undefined;

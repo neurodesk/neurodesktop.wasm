@@ -1,10 +1,10 @@
 import type { HostCommandContext, Pty } from "unkernel";
-import { MemoryFs } from "unkernel/web";
 import type {
   BridgeArchiveSaveProgress,
   BridgeBidsInspection,
   BridgeBudgetResult,
   BridgeCacheBudgetPreset,
+  BridgeConnectorProgress,
   BridgeContainerSourceMode,
   BridgeCrosshairSyncMessage,
   BridgeDicomResult,
@@ -14,6 +14,8 @@ import type {
   BridgeOpenNeuroListing,
   BridgePendingPipeline,
   BridgePruneResult,
+  BridgePublicS3Listing,
+  BridgePublicS3Preset,
   BridgeRemoveArchiveResult,
   BridgeResolvedOutput,
   BridgeSavedArchive,
@@ -22,6 +24,8 @@ import type {
   BridgeToolDescriptor,
   BridgeToolRunResult,
   BridgeTutorial,
+  BridgeZenodoListing,
+  BridgeZenodoRecord,
   CatalogTool,
   ExportWorkspaceResult,
   NeurodeskBridge,
@@ -37,7 +41,8 @@ import type { ModuleInfo, ModuleSystem } from "../container/modules.ts";
 import type { Build, ContainerRuntime } from "../container/runtime.ts";
 import { countingFetch, type TrafficStats } from "../container/traffic.ts";
 import type { DiskCache } from "../cvmfs/cache.ts";
-import { ensureIsolation } from "../cpus.ts";
+import { ensureIsolation } from "../isolation.ts";
+import { LocalMemoryFs } from "../storage/memory-fs.ts";
 import { installPreloadRecovery } from "../preload-recovery.ts";
 import { repository } from "../repository.ts";
 import { findToolDescriptor, TOOL_DESCRIPTORS } from "../tools/registry.ts";
@@ -47,6 +52,14 @@ import { bootstrapFromUrl, loadSampleMni152 } from "./bootstrap.ts";
 import { convertDicomInWorkspace, pickAndConvertLocalDicoms } from "./dicom.ts";
 import { exportWorkspaceArchive } from "./export.ts";
 import ipyniivueSource from "./ipyniivue_shim.py?raw";
+import {
+  CURATED_S3_PRESETS,
+  downloadPublicS3File,
+  downloadZenodoFile,
+  listPublicS3Bucket,
+  listZenodoRecordFiles,
+  searchZenodoRecords,
+} from "./connectors.ts";
 import { downloadOpenNeuroFile, listOpenNeuroDataset, searchOpenNeuro } from "./openneuro.ts";
 import {
   clearArchiveRangeCache,
@@ -82,7 +95,7 @@ const stopVmButton = $<HTMLButtonElement>("#stop-vm");
 const stage = $("#stage");
 const loadingEl = $("#loading");
 
-const workspace = new Workspace(new MemoryFs());
+const workspace = new Workspace(new LocalMemoryFs());
 const opfs = new OpfsPersistence(workspace, {
   onError: (msg) => setRuntimeStatus(msg, "failed"),
   onStateChange: () => syncPersistUi(),
@@ -392,8 +405,11 @@ async function ensureRuntime(): Promise<ContainerRuntime> {
       runningRuntime = run;
       activeDiskCache = disk;
       populateCatalog(tools);
+      const elapsed = ((performance.now() - started) / 1000).toFixed(1);
       setRuntimeStatus(
-        `Linux ready · CVMFS r${run.cvmfs.snapshot.revision} (${((performance.now() - started) / 1000).toFixed(1)}s)`,
+        run.cvmfs.offline
+          ? `Offline (cached CVMFS r${run.cvmfs.snapshot.revision}) · ${elapsed}s`
+          : `Linux ready · CVMFS r${run.cvmfs.snapshot.revision} (${elapsed}s)`,
         "ready",
       );
       return run;
@@ -756,7 +772,9 @@ const bridge: NeurodeskBridge = {
     onProgress?: (event: BridgeArchiveSaveProgress) => void,
   ): Promise<{ build: string; size: number }> {
     const lib = await getArchiveLibrary();
-    return lib.saveBuild(build, onProgress);
+    const res = await lib.saveBuild(build, onProgress);
+    void runningRuntime?.warmOfflineBuild(build).catch(() => {});
+    return res;
   },
 
   cancelArchiveSave(build: string): boolean {
@@ -814,8 +832,65 @@ const bridge: NeurodeskBridge = {
     return listOpenNeuroDataset(id);
   },
 
-  downloadOpenNeuroFile(id: string, relPath: string, s3Key?: string): Promise<string> {
-    return downloadOpenNeuroFile(workspace, id, relPath, s3Key);
+  downloadOpenNeuroFile(
+    id: string,
+    relPath: string,
+    s3Key?: string,
+    onProgress?: (progress: BridgeConnectorProgress) => void,
+    registerCancel?: (cancel: () => void) => void,
+  ): Promise<string> {
+    const controller = new AbortController();
+    registerCancel?.(() => controller.abort());
+    return downloadOpenNeuroFile(workspace, id, relPath, s3Key, {
+      signal: controller.signal,
+      onProgress,
+    });
+  },
+
+  publicS3Presets(): BridgePublicS3Preset[] {
+    return CURATED_S3_PRESETS.map((p) => ({ ...p }));
+  },
+
+  listPublicS3(bucketUrl: string, prefix = ""): Promise<BridgePublicS3Listing> {
+    return listPublicS3Bucket(bucketUrl, prefix);
+  },
+
+  downloadPublicS3File(
+    bucketUrl: string,
+    key: string,
+    destPath?: string,
+    onProgress?: (progress: BridgeConnectorProgress) => void,
+    registerCancel?: (cancel: () => void) => void,
+  ): Promise<string> {
+    const controller = new AbortController();
+    registerCancel?.(() => controller.abort());
+    return downloadPublicS3File(workspace, bucketUrl, key, destPath, {
+      signal: controller.signal,
+      onProgress,
+    });
+  },
+
+  searchZenodo(query: string): Promise<BridgeZenodoRecord[]> {
+    return searchZenodoRecords(query);
+  },
+
+  listZenodoRecord(recordId: string): Promise<BridgeZenodoListing> {
+    return listZenodoRecordFiles(recordId);
+  },
+
+  downloadZenodoFile(
+    recordId: string,
+    filename: string,
+    downloadUrl: string,
+    onProgress?: (progress: BridgeConnectorProgress) => void,
+    registerCancel?: (cancel: () => void) => void,
+  ): Promise<string> {
+    const controller = new AbortController();
+    registerCancel?.(() => controller.abort());
+    return downloadZenodoFile(workspace, recordId, filename, downloadUrl, {
+      signal: controller.signal,
+      onProgress,
+    });
   },
 
   inspectLocalBids(dirPath: string): Promise<BridgeBidsInspection> {
@@ -863,16 +938,122 @@ const bridge: NeurodeskBridge = {
     values: Values,
     onOutput?: (text: string) => void,
     registerCancel?: (cancel: () => void) => void,
+    options?: { stageOutputs?: boolean },
   ): Promise<BridgeToolRunResult> {
     const descriptor = findToolDescriptor(idOrName);
     if (!descriptor) throw new Error(`Unknown tool descriptor "${idOrName}".`);
     const argv = buildArgv(descriptor, values);
     const declared = resolveOutputs(descriptor, values);
+    const nonStdoutDeclared = declared.filter((o) => o.kind !== "stdout" && Boolean(o.path));
+    if (
+      options?.stageOutputs &&
+      descriptor["output-files"].some((o) => o.kind !== "stdout") &&
+      nonStdoutDeclared.length === 0
+    ) {
+      throw new Error(`Refusing to run unstaged batch step "${descriptor.name}" without a declared output path.`);
+    }
+    const wantStaging = Boolean(options?.stageOutputs) && nonStdoutDeclared.length > 0;
     const emit = (text: string) => {
       try { onOutput?.(text); } catch {}
     };
     const controller = new AbortController();
     try { registerCancel?.(() => controller.abort()); } catch {}
+
+    // When `stageOutputs` is enabled (BIDS batch runs), execute the tool (both WASM and
+    // Linux container paths) writing strictly into a private per-run UUID directory under
+    // `workspace.memory`, and commit atomically via `workspace.commitStagedMemoryFiles()`
+    // ONLY on full success (exitCode === 0, not aborted, all declared outputs present).
+    // Final destination paths are NEVER touched on failure, cancellation, or error, and
+    // concurrent guest/host writers on other paths can never be misattributed or deleted.
+    let stagePrefix: string | undefined;
+    let stageOutPrefix: string | undefined;
+    let runArgv = argv;
+    let runDeclared = declared;
+    if (wantStaging) {
+      for (const out of nonStdoutDeclared) {
+        const clean = normalizePath(out.path);
+        const top = clean.split("/")[0];
+        if (!top || workspace.folders.has(top)) {
+          throw new Error(`Refusing to write batch output into mounted host folder "/data/${top}".`);
+        }
+      }
+      const nonce = typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+        ? crypto.randomUUID()
+        : `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+      stagePrefix = `.neurodesk-stage-${nonce}`;
+      stageOutPrefix = `${stagePrefix}/out`;
+      const stagedValues: Values = { ...values };
+      for (const inp of descriptor.inputs) {
+        if (!inp.output) continue;
+        const raw = values[inp.id];
+        if (typeof raw === "string" && raw.trim()) {
+          stagedValues[inp.id] = `${stageOutPrefix}/${normalizePath(raw)}`;
+        }
+      }
+      runArgv = buildArgv(descriptor, stagedValues);
+      runDeclared = resolveOutputs(descriptor, stagedValues);
+      const stageSlash = `${stageOutPrefix}/`;
+      for (const out of runDeclared) {
+        if (out.kind === "stdout" || !out.path) continue;
+        const cleanStaged = normalizePath(out.path);
+        if (!cleanStaged.startsWith(stageSlash)) {
+          throw new Error(`Staged output "${cleanStaged}" escaped per-run staging directory.`);
+        }
+      }
+    }
+
+    const touchCommittedParents = (committed: string[]) => {
+      const nowMs = Date.now();
+      for (const outPath of committed) {
+        const segs = outPath.split("/").slice(0, -1);
+        let cur = "";
+        for (const seg of segs) {
+          cur = cur ? `${cur}/${seg}` : seg;
+          stableDirMtime(cur, nowMs);
+        }
+      }
+    };
+
+    const collectStagedDirFiles = (stagedDir: string, finalDir: string, into: Map<string, Uint8Array>): number => {
+      let count = 0;
+      const walk = (memDir: string, relPrefix: string) => {
+        for (const entry of workspace.memory.readdir(memDir)) {
+          if (entry.name === "." || entry.name === "..") continue;
+          const childMem = `${memDir}/${entry.name}`;
+          const childRel = relPrefix ? `${relPrefix}/${entry.name}` : entry.name;
+          if (entry.type === "dir") {
+            walk(childMem, childRel);
+          } else if (entry.type === "file") {
+            into.set(`${finalDir}/${childRel}`, workspace.memory.readFile(childMem));
+            count++;
+          }
+        }
+      };
+      walk(`/${stagedDir}`, "");
+      return count;
+    };
+
+    try {
+      if (stagePrefix && stageOutPrefix) {
+        workspace.memory.mkdirp(`/${stageOutPrefix}`);
+        workspace.memory.writeFile(
+          `/${stagePrefix}/.neurodesk-stage-owner.json`,
+          JSON.stringify({
+            neurodeskBatchStage: 1,
+            nonce: stagePrefix.slice(".neurodesk-stage-".length),
+          }),
+        );
+        for (const out of runDeclared) {
+          if (out.kind === "stdout" || !out.path) continue;
+          const cleanStaged = normalizePath(out.path);
+          if (out.kind === "dir") {
+            workspace.memory.mkdirp(`/${cleanStaged}`);
+          } else {
+            const slash = cleanStaged.lastIndexOf("/");
+            if (slash > 0) workspace.memory.mkdirp(`/${cleanStaged.slice(0, slash)}`);
+          }
+        }
+      }
 
     const raceAbort = <T>(promise: Promise<T>): Promise<T> => {
       if (controller.signal.aborted) {
@@ -960,12 +1141,12 @@ const bridge: NeurodeskBridge = {
 
     // Prefer in-browser WebAssembly fast path (niimath, dcm2niix) with zero Linux VM boot.
     const { wasmTools } = await import("../container/wasm.ts");
-    const wasmTool = wasmTools.find((t) => t.commands.includes(argv[0]));
+    const wasmTool = wasmTools.find((t) => t.commands.includes(runArgv[0]));
     if (wasmTool) {
       // Ensure validated workspace output directory exists for dcm2niix before running WASM.
-      if (argv[0] === "dcm2niix") {
-        const oIdx = argv.indexOf("-o");
-        const outDir = oIdx >= 0 ? argv[oIdx + 1] : undefined;
+      if (!stagePrefix && runArgv[0] === "dcm2niix") {
+        const oIdx = runArgv.indexOf("-o");
+        const outDir = oIdx >= 0 ? runArgv[oIdx + 1] : undefined;
         if (outDir) {
           const clean = normalizePath(outDir);
           if (!clean || outDir.startsWith("/") || clean.split("/").some((p) => p === "." || p === "..")) {
@@ -984,7 +1165,7 @@ const bridge: NeurodeskBridge = {
       let wasmResult;
       try {
         wasmResult = await raceAbort(wasmTool.run({
-          args: argv.slice(1),
+          args: runArgv.slice(1),
           cwd: "/data",
           files: workspace,
           stdout: async (text) => emit(text),
@@ -1001,6 +1182,67 @@ const bridge: NeurodeskBridge = {
         return abortedResult(true, "wasm");
       }
       if (wasmResult) {
+        if (stageOutPrefix) {
+          if (wasmResult.exitCode !== 0 || controller.signal.aborted) {
+            return {
+              exitCode: wasmResult.exitCode,
+              argv,
+              outputs: [],
+              resolvedOutputs: declared,
+              viaWasm: true,
+              source: "wasm",
+              aborted: controller.signal.aborted,
+            };
+          }
+          const stageSlash = `${stageOutPrefix}/`;
+          const finalFiles = new Map<string, Uint8Array>();
+          for (const [outPath, bytes] of wasmResult.outputs) {
+            const cleanStaged = normalizePath(outPath);
+            if (!cleanStaged.startsWith(stageSlash)) continue;
+            finalFiles.set(cleanStaged.slice(stageSlash.length), bytes);
+          }
+          const missingDeclared = declared.some((out) => {
+            if (out.kind === "stdout" || !out.path) return false;
+            const clean = normalizePath(out.path);
+            if (out.kind === "dir") {
+              const prefix = `${clean}/`;
+              return ![...finalFiles.keys()].some((k) => k.startsWith(prefix));
+            }
+            return !finalFiles.has(clean);
+          });
+          if (missingDeclared) {
+            return {
+              exitCode: wasmResult.exitCode,
+              argv,
+              outputs: [],
+              resolvedOutputs: declared,
+              viaWasm: true,
+              source: "wasm",
+              aborted: false,
+            };
+          }
+          const outputs = workspace.commitStagedMemoryFiles(finalFiles);
+          touchCommittedParents(outputs);
+          const writtenSet = new Set<string>(outputs);
+          for (const out of declared) {
+            if (out.kind === "dir" && out.path) {
+              const clean = normalizePath(out.path);
+              const prefix = `${clean}/`;
+              if ([...writtenSet].some((p) => p.startsWith(prefix)) && !outputs.includes(clean)) {
+                outputs.push(clean);
+              }
+            }
+          }
+          return {
+            exitCode: wasmResult.exitCode,
+            argv,
+            outputs,
+            resolvedOutputs: declared,
+            viaWasm: true,
+            source: "wasm",
+            aborted: false,
+          };
+        }
         const writtenSet = new Set<string>();
         const outputs: string[] = [];
         for (const [outPath, bytes] of wasmResult.outputs) {
@@ -1048,9 +1290,9 @@ const bridge: NeurodeskBridge = {
     }
 
     // Ensure validated workspace output directory exists for dcm2niix container fallback.
-    if (argv[0] === "dcm2niix") {
-      const oIdx = argv.indexOf("-o");
-      const outDir = oIdx >= 0 ? argv[oIdx + 1] : undefined;
+    if (!stagePrefix && runArgv[0] === "dcm2niix") {
+      const oIdx = runArgv.indexOf("-o");
+      const outDir = oIdx >= 0 ? runArgv[oIdx + 1] : undefined;
       if (outDir) {
         const clean = normalizePath(outDir);
         if (!clean || outDir.startsWith("/") || clean.split("/").some((p) => p === "." || p === "..")) {
@@ -1068,21 +1310,23 @@ const bridge: NeurodeskBridge = {
       return abortedResult(false, run.source(build) ?? "cvmfs", build);
     }
 
-    let preSnaps: Map<string, PreSnap>;
-    try {
-      preSnaps = await raceAbort(captureOutputSnaps());
-    } catch (err) {
-      if (controller.signal.aborted || (err instanceof DOMException && err.name === "AbortError")) {
+    let preSnaps: Map<string, PreSnap> = new Map();
+    if (!stagePrefix) {
+      try {
+        preSnaps = await raceAbort(captureOutputSnaps());
+      } catch (err) {
+        if (controller.signal.aborted || (err instanceof DOMException && err.name === "AbortError")) {
+          return abortedResult(false, run.source(build) ?? "cvmfs", build);
+        }
+        throw err;
+      }
+      if (controller.signal.aborted) {
         return abortedResult(false, run.source(build) ?? "cvmfs", build);
       }
-      throw err;
-    }
-    if (controller.signal.aborted) {
-      return abortedResult(false, run.source(build) ?? "cvmfs", build);
     }
 
     emit(`Running in container ${build}: ${argv.join(" ")}\n`);
-    const result = await run.runStreaming(build, argv, {
+    const result = await run.runStreaming(build, runArgv, {
       signal: controller.signal,
       onStdout: emit,
       onStderr: emit,
@@ -1090,6 +1334,81 @@ const bridge: NeurodeskBridge = {
 
     if (result.aborted || controller.signal.aborted) {
       return abortedResult(false, run.source(build) ?? "cvmfs", build);
+    }
+
+    if (stageOutPrefix) {
+      if (result.exitCode !== 0) {
+        return {
+          exitCode: result.exitCode ?? 1,
+          argv,
+          outputs: [],
+          resolvedOutputs: declared,
+          viaWasm: false,
+          build,
+          source: run.source(build) ?? "cvmfs",
+          aborted: false,
+        };
+      }
+      const stageSlash = `${stageOutPrefix}/`;
+      const finalFiles = new Map<string, Uint8Array>();
+      let allPresent = true;
+      for (const out of runDeclared) {
+        if (out.kind === "stdout" || !out.path) continue;
+        const cleanStaged = normalizePath(out.path);
+        const finalClean = cleanStaged.slice(stageSlash.length);
+        const st = workspace.memory.stat(`/${cleanStaged}`);
+        if (out.kind === "dir") {
+          if (!st || st.type !== "dir") {
+            allPresent = false;
+            break;
+          }
+          const dirCount = collectStagedDirFiles(cleanStaged, finalClean, finalFiles);
+          if (dirCount === 0) {
+            allPresent = false;
+            break;
+          }
+        } else {
+          if (!st || st.type !== "file") {
+            allPresent = false;
+            break;
+          }
+          finalFiles.set(finalClean, workspace.memory.readFile(`/${cleanStaged}`));
+        }
+      }
+      if (!allPresent || controller.signal.aborted) {
+        return {
+          exitCode: result.exitCode ?? 0,
+          argv,
+          outputs: [],
+          resolvedOutputs: declared,
+          viaWasm: false,
+          build,
+          source: run.source(build) ?? "cvmfs",
+          aborted: controller.signal.aborted,
+        };
+      }
+      const committed = workspace.commitStagedMemoryFiles(finalFiles);
+      touchCommittedParents(committed);
+      const writtenSet = new Set<string>(committed);
+      for (const out of declared) {
+        if (out.kind === "dir" && out.path) {
+          const clean = normalizePath(out.path);
+          const prefix = `${clean}/`;
+          if ([...writtenSet].some((p) => p.startsWith(prefix)) && !committed.includes(clean)) {
+            committed.push(clean);
+          }
+        }
+      }
+      return {
+        exitCode: 0,
+        argv,
+        outputs: committed,
+        resolvedOutputs: declared,
+        viaWasm: false,
+        build,
+        source: run.source(build) ?? "cvmfs",
+        aborted: false,
+      };
     }
 
     // Verify declared outputs were actually produced or updated during THIS run (rejecting
@@ -1142,6 +1461,13 @@ const bridge: NeurodeskBridge = {
       source: run.source(build) ?? "cvmfs",
       aborted: false,
     };
+    } finally {
+      if (stagePrefix) {
+        try {
+          workspace.memory.rm(`/${stagePrefix}`, { recursive: true, force: true });
+        } catch {}
+      }
+    }
   },
 
   tutorials(): BridgeTutorial[] {
@@ -1422,6 +1748,40 @@ async function start(): Promise<void> {
       loadingEl.textContent = msg;
     },
   });
+  // Sweep any leftover `.neurodesk-stage-*` temp directories from an earlier crashed tab,
+  // strictly verifying directory kind AND our ownership sentinel file matching the nonce
+  // so no user file or directory with a similar name can ever be removed.
+  try {
+    for (const name of workspace.memory.list("/")) {
+      if (!name.startsWith(".neurodesk-stage-") || workspace.folders.has(name)) continue;
+      const dirSt = workspace.memory.stat(`/${name}`);
+      if (!dirSt || dirSt.type !== "dir") continue;
+      const markerPath = `/${name}/.neurodesk-stage-owner.json`;
+      const markerSt = workspace.memory.stat(markerPath);
+      if (!markerSt || markerSt.type !== "file") continue;
+      let owned = false;
+      try {
+        const parsed = JSON.parse(workspace.memory.readText(markerPath)) as {
+          neurodeskBatchStage?: unknown;
+          nonce?: unknown;
+        };
+        const expectedNonce = name.slice(".neurodesk-stage-".length);
+        owned =
+          parsed?.neurodeskBatchStage === 1 &&
+          typeof parsed.nonce === "string" &&
+          parsed.nonce.length > 0 &&
+          parsed.nonce === expectedNonce;
+      } catch (err) {
+        console.warn(`[neurodesk staging cleanup] ignoring unreadable marker ${markerPath}:`, err);
+        owned = false;
+      }
+      if (owned) {
+        workspace.memory.rm(`/${name}`, { recursive: true, force: true });
+      }
+    }
+  } catch (err) {
+    console.warn("[neurodesk staging cleanup]", err);
+  }
   if (isOpfsSupported()) persistCheckbox.disabled = false;
   syncPersistUi();
 

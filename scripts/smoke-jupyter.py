@@ -1476,7 +1476,7 @@ def test_pipeline_qc_and_eeg(page: Page, lab: Frame, skip_vm: bool) -> None:
     # Refresh /data so synth_4d.nii is in the file selector, then select synth_4d.nii for Step 1 input
     pipe.locator("button:has-text('Refresh /data')").click()
     page.wait_for_timeout(400)
-    step1_input_select = pipe.locator("select").nth(2)  # template, addTool, step1.input
+    step1_input_select = pipe.locator("select[aria-label^='step-1']").first
     step1_input_select.select_option("synth_4d.nii")
     page.wait_for_timeout(200)
 
@@ -1965,8 +1965,265 @@ def test_wave_de_features(
             assert fb_res["exitCode"] == 0, f"Fallback fslstats failed: {fb_res}"
             assert fb_res["source"] == "cvmfs", f"Expected prepare-time fallback to cvmfs when S3 blocked, got: {fb_res}"
             print(f"    ✓ S3-blocked prepare-time fallback to CVMFS verified: build={fb_res.get('build')} source={fb_res['source']}")
+
+            # Wave F1: Verify Mirror-Unreachable Offline CVMFS fallback using the snapshot + catalogs warmed above!
+            fb_ctx.route("**/*cvmfs*.neurodesk.org/**", lambda route: route.abort())
+            fb_ctx.route("**/*.ardc.edu.au/**", lambda route: route.abort())
+            off_p = fb_ctx.new_page()
+            off_p.on("pageerror", lambda err: page_errors.append(str(err)))
+            off_p.goto(url, wait_until="domcontentloaded", timeout=60000)
+            wait_for_jupyter_frame(off_p, timeout_s=60.0)
+            off_build = off_p.evaluate("async () => window.__neurodesk.resolveBuild('fsl')")
+            off_status = off_p.evaluate("() => window.__neurodesk.runtimeStatus()")
+            assert off_build and "fsl" in off_build, f"Expected offline catalog build resolution, got: {off_build!r}"
+            assert "Offline (cached CVMFS r" in off_status, f"Expected Offline CVMFS status badge, got: {off_status!r}"
+            print(f"    ✓ Wave F1 mirror-unreachable offline CVMFS verified: {off_status}")
+            off_p.close()
         finally:
             fb_ctx.close()
+
+
+def make_nv3_4d_nifti(frames: int = 4, sform_code: int = 4) -> bytes:
+    """Builds a minimal 4x4x4x<frames> NIfTI-1 uint8 volume with affine x=2i-4, y=2j-4, z=2k-4."""
+    hdr = bytearray(352)
+    struct.pack_into("<i", hdr, 0, 348)
+    struct.pack_into("<8h", hdr, 40, 4, 4, 4, 4, frames, 1, 1, 1)
+    struct.pack_into("<h", hdr, 70, 2)   # UINT8
+    struct.pack_into("<h", hdr, 72, 8)
+    struct.pack_into("<f", hdr, 76, 1.0)
+    struct.pack_into("<4f", hdr, 80, 2.0, 2.0, 2.0, 1.0)
+    struct.pack_into("<f", hdr, 108, 352.0)
+    struct.pack_into("<f", hdr, 112, 1.0)
+    hdr[123] = 2 | 8  # mm + sec
+    struct.pack_into("<h", hdr, 254, sform_code)
+    struct.pack_into("<4f", hdr, 280, 2.0, 0.0, 0.0, -4.0)
+    struct.pack_into("<4f", hdr, 296, 0.0, 2.0, 0.0, -4.0)
+    struct.pack_into("<4f", hdr, 312, 0.0, 0.0, 2.0, -4.0)
+    hdr[344:348] = b"n+1\x00"
+    vox = bytearray(4 * 4 * 4 * frames)
+    for t in range(frames):
+        for k in range(4):
+            for j in range(4):
+                for i in range(4):
+                    vox[i + 4 * (j + 4 * (k + 4 * t))] = (10 + t * 20 + i + j + k) % 250
+    return bytes(hdr) + bytes(vox)
+
+
+def make_synthetic_atlas_nifti() -> bytes:
+    """Builds a 4x4x4 uint8 NIfTI-1 label atlas with label 17 at voxel (2,1,3) -> world (0,-2,2)."""
+    hdr = bytearray(352)
+    struct.pack_into("<i", hdr, 0, 348)
+    struct.pack_into("<8h", hdr, 40, 3, 4, 4, 4, 1, 1, 1, 1)
+    struct.pack_into("<h", hdr, 70, 2)
+    struct.pack_into("<h", hdr, 72, 8)
+    struct.pack_into("<f", hdr, 76, 1.0)
+    struct.pack_into("<3f", hdr, 80, 2.0, 2.0, 2.0)
+    struct.pack_into("<f", hdr, 108, 352.0)
+    struct.pack_into("<f", hdr, 112, 1.0)
+    hdr[123] = 2
+    struct.pack_into("<h", hdr, 254, 4)
+    struct.pack_into("<4f", hdr, 280, 2.0, 0.0, 0.0, -4.0)
+    struct.pack_into("<4f", hdr, 296, 0.0, 2.0, 0.0, -4.0)
+    struct.pack_into("<4f", hdr, 312, 0.0, 0.0, 2.0, -4.0)
+    hdr[344:348] = b"n+1\x00"
+    vox = bytearray(64)
+    vox[2 + 4 * (1 + 4 * 3)] = 17
+    return bytes(hdr) + bytes(vox)
+
+
+def test_wave_fg_features(
+    page: object,
+    lab: object,
+    url: str,
+    browser: object,
+    on_console: object,
+    page_errors: list[str],
+    skip_vm: bool = False,
+) -> None:
+    print("[8/8] Testing Wave F/G: QC v3 (Filters/Compare/HTML), EEG v3 (STFT/Topomap/Lossless Events), NiiVue v3 (Atlas/Cine/Bookmarks), Public S3 & Zenodo Connectors…")
+
+    # 1. QC Gallery v3: BIDS entity filters, Side-by-Side Compare (matched diff + mismatch refusal), CSP-hardened HTML report
+    qc = lab.locator(".nd-qc-gallery:visible").first
+    if qc.count() == 0:
+        lab.locator("button:has-text('QC Slice Gallery')").first.click()
+        qc = lab.locator(".nd-qc-gallery:visible").first
+        qc.wait_for(state="visible", timeout=15000)
+
+    qc.locator("select[aria-label='Filter by BIDS subject']").select_option("sub-02")
+    assert qc.locator("[data-qc-path='qc_v2/sub-02_T1w.nii']").is_visible(), "BIDS subject filter hid sub-02"
+    qc.locator("select[aria-label='Filter by BIDS subject']").select_option("")
+
+    qc.locator("select[aria-label='Compare volume A (before)']").select_option("qc_v2/sub-02_T1w.nii")
+    qc.locator("select[aria-label='Compare volume B (after)']").select_option("qc_v2/sub-02_T1w_mask.nii")
+    qc.locator("button:has-text('Compare A vs B')").click()
+    cmp_panel = qc.locator(".nd-qc-compare-panel:visible").first
+    cmp_panel.wait_for(state="visible", timeout=15000)
+    cmp_panel.locator("canvas").nth(2).wait_for(state="visible", timeout=15000)
+    assert "B − A" in cmp_panel.inner_text(), f"Expected signed B-A diff pane: {cmp_panel.inner_text()!r}"
+
+    # Mismatched geometry disables voxel subtraction with warning
+    qc.locator("select[aria-label='Compare volume B (after)']").select_option("qc_v2/sub-02_shifted.nii")
+    qc.locator("button:has-text('Compare A vs B')").click()
+    cmp_panel.locator(".nd-qc-compare-mismatch").wait_for(state="visible", timeout=15000)
+    qc.locator("button:has-text('Close Comparison')").click()
+
+    # Export script-free HTML QC report
+    qc.locator("button:has-text('Export HTML Report')").click()
+    page.wait_for_timeout(400)
+    report_html = page.evaluate("async () => new TextDecoder().decode(await window.__neurodesk.read('qc_v2/qc_report.html'))")
+    assert "Content-Security-Policy" in report_html and "default-src 'none'" in report_html, "Missing strict CSP meta in qc_report.html"
+    assert "<script" not in report_html.lower(), "Unexpected <script> tag in script-free qc_report.html"
+    assert "data:image/png;base64," in report_html, "Missing embedded PNG thumbnail in qc_report.html"
+    print("  ✓ QC Gallery v3 passed (BIDS filters, matched B−A diff, mismatch refusal, CSP-hardened HTML report)")
+
+    # 2. EEG Viewer v3: STFT Spectrogram, 10-20 Topomap, and Lossless *_events.tsv editing
+    write_workspace_bytes(page, "sub-03_task-rest_eeg.edf", make_synthetic_bids_eeg_edf())
+    write_workspace_text(
+        page,
+        "sub-03_task-rest_events.tsv",
+        "onset\tduration\ttrial_type\tcustom_meta\n0.5\t0.5\tstart\tkeep_alpha\nn/a\tn/a\tboundary\tkeep_na\n",
+    )
+    lab.locator("[data-id='filebrowser']").first.click()
+    lab.locator("[title='Refresh File List'], [data-command='filebrowser:refresh']").first.click()
+    page.wait_for_timeout(400)
+    lab.locator(".jp-DirListing-item:has-text('sub-03_task-rest_eeg.edf')").first.dblclick()
+    eeg_v3 = lab.locator(".nd-eeg-viewer:visible").first
+    eeg_v3.wait_for(state="visible", timeout=15000)
+    page.wait_for_timeout(400)
+
+    eeg_v3.locator("button:has-text('STFT')").click()
+    page.wait_for_timeout(300)
+    st_stft = eeg_v3.evaluate("el => el.__ndEegState()")
+    assert st_stft["analysisMode"] == "stft" and st_stft["stft"] and st_stft["stft"]["nCols"] > 0, f"STFT failed: {st_stft}"
+
+    eeg_v3.locator("button:has-text('Topomap')").click()
+    page.wait_for_timeout(300)
+    st_topo = eeg_v3.evaluate("el => el.__ndEegState()")
+    assert st_topo["analysisMode"] == "topomap" and st_topo["topomap"] and st_topo["topomap"]["available"] is True, (
+        f"Topomap failed: {st_topo}"
+    )
+
+    eeg_v3.locator("button:has-text('Edit Events')").click()
+    ev_drawer = eeg_v3.locator(".nd-eeg-events-drawer:visible").first
+    ev_drawer.wait_for(state="visible", timeout=10000)
+    ev_drawer.locator("input[aria-label='Event onset seconds']").fill("1.5")
+    ev_drawer.locator("input[aria-label='Event label']").fill("blink_test")
+    ev_drawer.locator("button:has-text('+ Add')").click()
+    ev_drawer.locator("button:has-text('Save *_events.tsv')").click()
+    page.wait_for_timeout(300)
+    saved_ev = page.evaluate("async () => new TextDecoder().decode(await window.__neurodesk.read('sub-03_task-rest_events.tsv'))")
+    assert "0.5\t0.5\tstart\tkeep_alpha\n" in saved_ev, f"Untouched row not preserved: {saved_ev!r}"
+    assert "n/a\tn/a\tboundary\tkeep_na\n" in saved_ev, f"n/a row not preserved: {saved_ev!r}"
+    assert "1.5\t0\tblink_test\tn/a\n" in saved_ev, f"Added event missing or corrupted: {saved_ev!r}"
+    print("  ✓ EEG Viewer v3 passed (STFT spectrogram, 10-20 topomap, lossless *_events.tsv editor)")
+
+    # 3. NiiVue v3: Label Atlas lookup, 4D Cine playback, and .niivue.json Scene Bookmarks
+    write_workspace_bytes(page, "nv3_4d.nii", make_nv3_4d_nifti(4, 4))
+    write_workspace_bytes(page, "nv3_atlas.nii", make_synthetic_atlas_nifti())
+    write_workspace_text(page, "nv3_atlas.tsv", "index\tname\n17\tLeft Hippocampus\n")
+    lab.locator("[title='Refresh File List'], [data-command='filebrowser:refresh']").first.click()
+    page.wait_for_timeout(400)
+    existing_nv = [id(fr) for fr in page.frames if "niivue.html" in fr.url]
+    lab.locator(".jp-DirListing-item:has-text('nv3_4d.nii')").first.dblclick()
+    all_nv = wait_for_niivue_frames(page, len(existing_nv) + 1, timeout_s=30.0)
+    nv_frame = next(fr for fr in all_nv if id(fr) not in existing_nv)
+    atlas_res = nv_frame.evaluate("async () => window.ndViewer.loadLabelAtlas('nv3_atlas.nii')")
+    assert atlas_res["lutEntries"] == 1, f"Atlas LUT failed: {atlas_res}"
+    nv_frame.evaluate("() => window.ndViewer.setCrosshairMM([0, -2, 2])")
+    st_nv = nv_frame.evaluate("() => window.ndViewer.state()")
+    assert st_nv.get("coordinateSpace") == "MNI", f"Expected MNI space for sform_code=4: {st_nv}"
+    assert st_nv.get("atlasHit") and st_nv["atlasHit"]["name"] == "Left Hippocampus", f"Expected atlas hit: {st_nv}"
+
+    # 4D Cine playback starts, advances frames, and pauses cleanly
+    nv_frame.evaluate("() => window.ndViewer.setFrame4D(0)")
+    nv_frame.evaluate("() => window.ndViewer.setCinePlayback(true, 10)")
+    page.wait_for_timeout(350)
+    st_cine = nv_frame.evaluate("() => window.ndViewer.state()")
+    assert st_cine.get("cinePlaying") is True and st_cine.get("frame4D", 0) > 0, f"4D cine did not advance: {st_cine}"
+    nv_frame.evaluate("() => window.ndViewer.setCinePlayback(false)")
+
+    # Scene bookmark roundtrip
+    bm_path = nv_frame.evaluate("async () => window.ndViewer.saveSceneBookmark('nv3_scene.niivue.json')")
+    assert bm_path == "nv3_scene.niivue.json"
+    nv_frame.evaluate("() => { window.ndViewer.setSliceType('axial'); window.ndViewer.clearLabelAtlas(); }")
+    nv_frame.evaluate("async () => window.ndViewer.loadSceneBookmark('nv3_scene.niivue.json')")
+    st_restored = nv_frame.evaluate("() => window.ndViewer.state()")
+    assert st_restored.get("atlasPath") == "nv3_atlas.nii", f"Bookmark did not restore atlas: {st_restored}"
+    print("  ✓ NiiVue v3 passed (MNI sform space, user label atlas lookup, 4D cine playback, .niivue.json bookmark)")
+
+    # 4. Wave F3: Public S3 + Zenodo Connectors (hermetic Playwright route fixtures)
+    conn_ctx = browser.new_context(viewport={"width": 1440, "height": 900})
+    try:
+        def connector_route(route: object) -> None:
+            req_url = route.request.url
+            if req_url.startswith("http://127.0.0.1:") or req_url.startswith("http://localhost:") or req_url.startswith("data:") or req_url.startswith("blob:"):
+                route.continue_()
+            elif req_url.startswith("https://mock-neuro.s3.amazonaws.com/?list-type=2"):
+                route.fulfill(
+                    status=200,
+                    headers={"content-type": "application/xml", "access-control-allow-origin": "*"},
+                    body="<ListBucketResult><IsTruncated>false</IsTruncated><Contents><Key>sub-01/demo.txt</Key><Size>11</Size></Contents></ListBucketResult>",
+                )
+            elif req_url == "https://mock-neuro.s3.amazonaws.com/sub-01/demo.txt":
+                route.fulfill(
+                    status=200,
+                    headers={"content-type": "text/plain", "access-control-allow-origin": "*"},
+                    body="hello-s3-ok",
+                )
+            elif req_url.startswith("https://zenodo.org/api/records?"):
+                route.fulfill(
+                    status=200,
+                    headers={"content-type": "application/json", "access-control-allow-origin": "*"},
+                    body=json.dumps({"hits": {"hits": [{"id": 98765, "metadata": {"title": "Mock Zenodo MRI", "description": "<b>Demo</b>"}, "files": [{"size": 12}]}]}}),
+                )
+            elif req_url == "https://zenodo.org/api/records/98765":
+                route.fulfill(
+                    status=200,
+                    headers={"content-type": "application/json", "access-control-allow-origin": "*"},
+                    body=json.dumps({"id": 98765, "metadata": {"title": "Mock Zenodo MRI"}, "files": [{"key": "sample.txt", "size": 12, "links": {"self": "https://zenodo.org/api/records/98765/files/sample.txt/content"}}]}),
+                )
+            elif req_url == "https://zenodo.org/api/records/98765/files/sample.txt/content":
+                route.fulfill(
+                    status=200,
+                    headers={"content-type": "text/plain", "access-control-allow-origin": "*"},
+                    body="zenodo-ok-12",
+                )
+            else:
+                route.abort()
+
+        conn_ctx.route("**/*", connector_route)
+        cp = conn_ctx.new_page()
+        cp.on("console", on_console)
+        cp.on("pageerror", lambda err: page_errors.append(str(err)))
+        cp.goto(url, wait_until="domcontentloaded", timeout=60000)
+        clab = wait_for_jupyter_frame(cp, timeout_s=60.0)
+        clab.locator("[title='OpenNeuro & BIDS Explorer']").first.click()
+        panel = clab.locator(".nd-bids-panel:visible").first
+
+        # Public S3 tab
+        panel.locator("button:has-text('Public S3')").click()
+        panel.locator("input[aria-label='Public S3 bucket URL']").fill("https://mock-neuro.s3.amazonaws.com")
+        panel.locator("button:has-text('List S3'):visible").click()
+        panel.locator("button:has-text('Download'):visible").first.wait_for(state="visible", timeout=10000)
+        panel.locator("button:has-text('Download'):visible").first.click()
+        cp.wait_for_timeout(400)
+        s3_data = cp.evaluate("async () => new TextDecoder().decode(await window.__neurodesk.read('s3-mock-neuro/sub-01/demo.txt'))")
+        assert s3_data == "hello-s3-ok", f"Unexpected S3 downloaded content: {s3_data!r}"
+
+        # Zenodo tab
+        panel.locator("button:has-text('Zenodo')").click()
+        panel.locator("input[aria-label='Zenodo search query']").fill("brain")
+        panel.locator("button:has-text('Search'):visible").first.click()
+        panel.locator("button:has-text('Browse Files'):visible").first.wait_for(state="visible", timeout=10000)
+        panel.locator("button:has-text('Browse Files'):visible").first.click()
+        panel.locator("button:has-text('Download'):visible").first.wait_for(state="visible", timeout=10000)
+        panel.locator("button:has-text('Download'):visible").first.click()
+        cp.wait_for_timeout(400)
+        z_data = cp.evaluate("async () => new TextDecoder().decode(await window.__neurodesk.read('zenodo-98765/sample.txt'))")
+        assert z_data == "zenodo-ok-12", f"Unexpected Zenodo downloaded content: {z_data!r}"
+        print("  ✓ Public Data Connectors passed (hermetic Public S3 + Zenodo streaming downloads)")
+    finally:
+        conn_ctx.close()
 
 
 def main() -> int:
@@ -2044,6 +2301,7 @@ def main() -> int:
                 test_opfs_and_cvmfs_budget(page, lab, url, on_console, page_errors, skip_vm=args.skip_vm)
                 lab = wait_for_jupyter_frame(page, timeout_s=60.0)
                 test_wave_de_features(page, lab, url, browser, on_console, page_errors, skip_vm=args.skip_vm)
+                test_wave_fg_features(page, lab, url, browser, on_console, page_errors, skip_vm=args.skip_vm)
             except BaseException as exc:
                 failed_exc = exc
                 if trace_dir:

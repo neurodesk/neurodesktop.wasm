@@ -7,6 +7,30 @@ export const MAX_OBJECT_BYTES = 64 * 1024 * 1024;
 const CACHE_BYTES = 96 * 1024 * 1024;
 const REQUEST_TIMEOUT_MS = 10_000;
 
+/**
+ * Marks mirror transport failures (network offline, DNS/TLS/CORS failure,
+ * request timeout, or 5xx/408/429 server unavailability) as distinct from
+ * cryptographic/integrity/content errors.
+ */
+export class CvmfsTransportError extends Error {
+  readonly status?: number;
+
+  constructor(message: string, options?: { status?: number; cause?: unknown }) {
+    super(message, options?.cause === undefined ? undefined : { cause: options.cause });
+    this.name = "CvmfsTransportError";
+    this.status = options?.status;
+  }
+}
+
+export function isCvmfsTransportError(error: unknown): boolean {
+  let cur: unknown = error;
+  for (let depth = 0; cur && depth < 6; depth++) {
+    if (cur instanceof CvmfsTransportError) return true;
+    cur = typeof cur === "object" && "cause" in cur ? (cur as { cause?: unknown }).cause : undefined;
+  }
+  return false;
+}
+
 export function checkedHash(hash: string): string {
   if (!/^[0-9a-f]{40}$/.test(hash)) throw new Error(`Unsupported CVMFS object hash: ${hash}`);
   return hash;
@@ -42,17 +66,33 @@ export async function readBytes(stream: ReadableStream<Uint8Array>, limit: numbe
 
 export async function fetchBytes(url: string, fetcher: typeof fetch, limit: number, cache: RequestCache, signal?: AbortSignal, receive?: (count: number) => void): Promise<Uint8Array<ArrayBuffer>> {
   const timeout = AbortSignal.timeout(REQUEST_TIMEOUT_MS);
-  const response = await fetcher(url, {
-    cache,
-    credentials: "omit",
-    redirect: "error",
-    signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
-  });
-  if (!response.ok || !response.body) {
-    await response.body?.cancel();
-    throw new Error(`CVMFS GET ${url} returned HTTP ${response.status}`);
+  let response: Response;
+  try {
+    response = await fetcher(url, {
+      cache,
+      credentials: "omit",
+      redirect: "error",
+      signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
+    });
+  } catch (error) {
+    if (signal?.aborted) throw error;
+    throw new CvmfsTransportError(`CVMFS GET ${url} failed: ${error instanceof Error ? error.message : String(error)}`, { cause: error });
   }
-  return readBytes(response.body, limit, receive);
+  if (!response.ok || !response.body) {
+    await response.body?.cancel().catch(() => {});
+    const msg = `CVMFS GET ${url} returned HTTP ${response.status}`;
+    if (response.status === 0 || response.status === 408 || response.status === 429 || response.status >= 500) {
+      throw new CvmfsTransportError(msg, { status: response.status });
+    }
+    throw new Error(msg);
+  }
+  try {
+    return await readBytes(response.body, limit, receive);
+  } catch (error) {
+    if (signal?.aborted) throw error;
+    if (error instanceof Error && error.message.startsWith("CVMFS object exceeds")) throw error;
+    throw new CvmfsTransportError(`CVMFS stream ${url} interrupted: ${error instanceof Error ? error.message : String(error)}`, { cause: error });
+  }
 }
 
 export async function fetchObject(base: string, fetcher: typeof fetch, hash: string, suffix: "" | "C" | "P" | "X", compression = 0, signal?: AbortSignal, receive?: (count: number) => void): Promise<Uint8Array<ArrayBuffer>> {
@@ -63,7 +103,7 @@ export async function fetchObject(base: string, fetcher: typeof fetch, hash: str
   return decodeObject(bytes, hash, compression);
 }
 
-async function decodeObject(bytes: Uint8Array<ArrayBuffer>, hash: string, compression: number) {
+export async function decodeObject(bytes: Uint8Array<ArrayBuffer>, hash: string, compression: number) {
   // On secure origins the browser can hash large catalog and file objects
   // off the UI thread while the desktop continues to present frames.
   const digest = globalThis.crypto?.subtle
@@ -150,6 +190,9 @@ export class ObjectStore {
       } catch { /* Recover an unavailable or damaged local object from a mirror. */ }
     }
     onMiss?.(path);
+    if (!this.mirrors.length) {
+      throw new CvmfsTransportError(`CVMFS object ${hash}${suffix} is not cached locally (offline mode)`);
+    }
     const errors: unknown[] = [];
     for (const mirror of this.mirrors) {
       let body: Uint8Array<ArrayBuffer>;

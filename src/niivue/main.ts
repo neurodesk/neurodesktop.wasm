@@ -1,4 +1,5 @@
 import type { RoiStats, VoxelTimeSeries } from "./analysis.ts";
+import type { NiivueSceneBookmark } from "./atlas.ts";
 import type { CrosshairSyncBus } from "./sync.ts";
 import { createNiivueViewer, type NiivueController, type NiivueLayerSpec, type NiivueOpenSpec, type NiivueState } from "./view.ts";
 import "./style.css";
@@ -91,6 +92,7 @@ declare global {
       setActiveLayer: (index: number) => void;
       setWindowRange: (calMin: number, calMax: number) => void;
       setFrame4D: (frame: number) => void;
+      setCinePlayback: (playing: boolean, fps?: number) => void;
       setDrawing: (enabled: boolean, penValue?: number) => void;
       undoDrawing: () => void;
       drawRoiVoxel: (rx: number, ry: number, rz: number, penValue?: number) => void;
@@ -99,6 +101,11 @@ declare global {
       setCrosshairSync: (enabled: boolean) => void;
       setCrosshairMM: (mm: [number, number, number]) => void;
       setVoxel: (voxRAS: [number, number, number]) => void;
+      loadLabelAtlas: (atlasPath: string, lutPath?: string) => Promise<{ path: string; lutEntries: number }>;
+      clearLabelAtlas: () => void;
+      exportSceneBookmark: () => NiivueSceneBookmark;
+      saveSceneBookmark: (targetPath?: string) => Promise<string>;
+      loadSceneBookmark: (bookmarkPath: string) => Promise<NiivueSceneBookmark>;
       addOverlay: (layer: NiivueLayerSpec) => Promise<void>;
       saveDrawingToWorkspace: (targetPath?: string) => Promise<string>;
       saveScreenshot: (filename?: string) => void;
@@ -117,6 +124,7 @@ window.ndViewer = {
   setActiveLayer: (idx) => controller?.setActiveLayer(idx),
   setWindowRange: (min, max) => controller?.setWindowRange(min, max),
   setFrame4D: (frame) => controller?.setFrame4D(frame),
+  setCinePlayback: (playing, fps) => controller?.setCinePlayback(playing, fps),
   setDrawing: (enabled, pen) => controller?.setDrawing(enabled, pen),
   undoDrawing: () => controller?.undoDrawing(),
   drawRoiVoxel: (rx, ry, rz, pen) => controller?.drawRoiVoxel(rx, ry, rz, pen),
@@ -125,6 +133,23 @@ window.ndViewer = {
   setCrosshairSync: (enabled) => controller?.setCrosshairSync(enabled),
   setCrosshairMM: (mm) => controller?.setCrosshairMM(mm),
   setVoxel: (vox) => controller?.setVoxel(vox),
+  loadLabelAtlas: (atlasPath, lutPath) => {
+    if (!controller) return Promise.reject(new Error("Viewer is not initialized."));
+    return controller.loadLabelAtlas(atlasPath, lutPath);
+  },
+  clearLabelAtlas: () => controller?.clearLabelAtlas(),
+  exportSceneBookmark: () => {
+    if (!controller) throw new Error("Viewer is not initialized.");
+    return controller.exportSceneBookmark();
+  },
+  saveSceneBookmark: (targetPath) => {
+    if (!controller) return Promise.reject(new Error("Viewer is not initialized."));
+    return controller.saveSceneBookmark(targetPath);
+  },
+  loadSceneBookmark: (bookmarkPath) => {
+    if (!controller) return Promise.reject(new Error("Viewer is not initialized."));
+    return controller.loadSceneBookmark(bookmarkPath);
+  },
   addOverlay: (layer) => {
     if (!controller) return Promise.reject(new Error("Viewer is not initialized."));
     return controller.addOverlay(layer);

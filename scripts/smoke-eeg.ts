@@ -4,13 +4,23 @@ import { resolve } from "node:path";
 import {
   buildChannelDerivations,
   buildFilterChain,
+  computeStftSpectrogram,
+  computeTopomapGrid,
   computeWelchPsd,
   deriveBidsEventsPath,
   filterContiguousFiniteRuns,
   filterContextMarginSec,
+  integrateBandPowerLinear,
+  LosslessBidsEventsModel,
   parseBidsEventsTsv,
+  TOPOMAP_BANDS,
 } from "../jupyter/src/eeg-dsp.ts";
 import { checkOverlayGeometry, parseNiftiHeader } from "../jupyter/src/nifti-slices.ts";
+import {
+  compileBidsBatchPlan,
+  discoverBidsBatchItems,
+  matchRelativeGlob,
+} from "../jupyter/src/pipeline-batch.ts";
 import {
   decodePipelineFragment,
   encodePipelineFragment,
@@ -18,6 +28,26 @@ import {
   serializePipelineDraft,
 } from "../jupyter/src/pipeline-schema.ts";
 import type { BridgeToolDescriptor } from "../jupyter/src/bridge.ts";
+import { Workspace } from "../src/app/files.ts";
+import { buildArgv, resolveOutputs } from "../src/container/descriptor.ts";
+import {
+  listPublicS3Bucket,
+  listZenodoRecordFiles,
+  normalizePublicS3Target,
+  searchZenodoRecords,
+  streamDownloadToWorkspace,
+} from "../src/jupyter/connectors.ts";
+import {
+  checkAtlasSpaceCompatibility,
+  coordinateSpaceLabel,
+  lookupAtlasLabelAtWorldMm,
+  parseAndValidateSceneBookmark,
+  parseLabelAtlasNifti,
+  parseRawNiftiEffectiveXformCode,
+  parseLabelLutText,
+  serializeSceneBookmark,
+} from "../src/niivue/atlas.ts";
+import { LocalMemoryFs } from "../src/storage/memory-fs.ts";
 
 // ---------------------------------------------------------------------------
 // 1. Zero-phase Butterworth filtfilt + Notch + DC offset + overlapping windows + NaN split
@@ -299,3 +329,521 @@ console.log("Verified NIfTI-2 LE/BE/CIFTI-2/bounds parsing and affine overlay ge
   );
 }
 console.log("Verified .neurodesk-pipeline.json validation, fragment roundtrip, and rejection cases.");
+
+// ---------------------------------------------------------------------------
+// 6. Wave G1: EEG v3 — STFT Spectrogram, 10-20 Topomap, Lossless *_events.tsv
+// ---------------------------------------------------------------------------
+{
+  const fs = 256;
+  const n = fs * 4;
+  const seg1 = new Float64Array(n);
+  for (let i = 0; i < n; i++) seg1[i] = 20 * Math.sin((2 * Math.PI * 10 * i) / fs);
+  const seg2 = seg1.slice();
+  seg2[fs * 2] = Number.NaN;
+
+  const stft = computeStftSpectrogram(
+    [
+      { startSec: 0, values: seg1 },
+      { startSec: 6, values: seg2 },
+    ],
+    fs,
+    0,
+    10,
+    { nperseg: 256, maxCols: 60 },
+  );
+  assert.equal(stft.insufficientData, false);
+  let gapBlankCount = 0;
+  let nanBlankCount = 0;
+  let validPeakOk = 0;
+  for (let c = 0; c < stft.nCols; c++) {
+    const t = stft.timesSec[c];
+    if (t > 4.1 && t < 5.9) {
+      assert.equal(stft.validCols[c], 0, `STFT frame at gap t=${t} must be blank`);
+      gapBlankCount++;
+    }
+    if (t > 7.6 && t < 8.4 && stft.validCols[c] === 0) nanBlankCount++;
+    if (stft.validCols[c]) {
+      let bestF = 0;
+      let bestDb = -Infinity;
+      for (let f = 1; f < stft.nFreqs; f++) {
+        const db = stft.dbGrid[c * stft.nFreqs + f];
+        if (db > bestDb) {
+          bestDb = db;
+          bestF = stft.freqsHz[f];
+        }
+      }
+      if (Math.abs(bestF - 10) <= 1.1) validPeakOk++;
+    }
+  }
+  assert.ok(gapBlankCount >= 2, "Gap columns must be detected and blanked");
+  assert.ok(nanBlankCount >= 1, "NaN-contaminated frame must be blanked");
+  assert.ok(validPeakOk >= 5, "Valid STFT frames must peak at 10 Hz");
+
+  const psd10 = computeWelchPsd([seg1], fs);
+  const alphaBand = TOPOMAP_BANDS.find((b) => b.id === "alpha")!;
+  const power = integrateBandPowerLinear(psd10, alphaBand.loHz, alphaBand.hiHz)!;
+  assert.ok(Math.abs(power.linearUv2 - 200) < 25, `Expected ~200 µV² alpha power, got ${power.linearUv2}`);
+  assert.equal(integrateBandPowerLinear(psd10, 140, 180), undefined, "Band above Nyquist must return undefined");
+  assert.equal(integrateBandPowerLinear(psd10, 100, 140), undefined, "Band partially above Nyquist must be disabled");
+
+  const fiveSites = ["Fp1", "Fp2", "T3", "O1", "O2", "A1"].map((label) => ({ label, psd: psd10 }));
+  assert.equal(computeTopomapGrid(fiveSites, "bipolar", alphaBand).available, false, "Bipolar topomap must be disabled");
+  assert.equal(computeTopomapGrid(fiveSites, "adjacent", alphaBand).available, false, "Adjacent topomap must be disabled");
+  assert.equal(computeTopomapGrid(fiveSites.slice(0, 3), "raw", alphaBand).available, false, "<4 sites must be disabled");
+  const topo = computeTopomapGrid(fiveSites, "raw", alphaBand, 24);
+  assert.equal(topo.available, true);
+  assert.equal(topo.electrodes.length, 5, "A1 mastoid must be excluded while T3 aliases to T7");
+  assert.ok(topo.electrodes.some((e) => e.canonical === "T7"), "T3 must alias to T7");
+  assert.ok(Boolean(topo.sparseWarning), "5 electrodes must emit sparse warning");
+
+  const rawTsv = "\ufeffonset\tduration\ttrial_type\tsample\tcustom_col\r\n1.25\t0.5\tstim_a\t320\tkeep_me\r\nn/a\tn/a\tboundary\t0\tuntouched_na\r\n";
+  const model = LosslessBidsEventsModel.parse(rawTsv);
+  assert.equal(model.canSave, true);
+  const addedId = model.addEvent(3.5, 0.2, "target\tbad\nchar");
+  assert.ok(addedId > 0);
+  const serialized = model.serialize();
+  assert.ok(serialized.startsWith("\ufeffonset\tduration\ttrial_type\tsample\tcustom_col\r\n"), "BOM + CRLF + header preserved");
+  assert.ok(serialized.includes("1.25\t0.5\tstim_a\t320\tkeep_me\r\n"), "Untouched row preserved verbatim");
+  assert.ok(serialized.includes("n/a\tn/a\tboundary\t0\tuntouched_na\r\n"), "n/a row preserved verbatim");
+  assert.ok(serialized.includes("3.5\t0.2\ttarget bad char\tn/a\tn/a\r\n"), "Added row fills unknown columns with n/a and sanitizes tabs/newlines");
+
+  const truncModel = LosslessBidsEventsModel.parse(rawTsv, { byteTruncated: true });
+  assert.equal(truncModel.canSave, false);
+  assert.throws(() => truncModel.serialize(), /read-only/i);
+  const badModel = LosslessBidsEventsModel.parse("foo\tbar\n1\t2\n");
+  assert.equal(badModel.canSave, false);
+}
+console.log("Verified Wave G1 EEG v3: STFT spectrogram, 10-20 topomap, and lossless *_events.tsv editor.");
+
+// ---------------------------------------------------------------------------
+// 7. Wave F2: BIDS Batch Runner globbing, discovery, and collision detection
+// ---------------------------------------------------------------------------
+{
+  assert.equal(matchRelativeGlob("sub-01/anat/sub-01_T1w.nii.gz", "sub-*/anat/*_T1w.nii.gz"), true);
+  assert.equal(matchRelativeGlob("sub-01/ses-02/anat/sub-01_ses-02_T1w.nii.gz", "sub-*/**/anat/*_T1w.nii.gz"), true);
+  assert.equal(matchRelativeGlob("sub-01/func/sub-01_bold.nii.gz", "sub-*/anat/*_T1w.nii.gz"), false);
+
+  const items = discoverBidsBatchItems(
+    [
+      { path: "bids/sub-01/ses-01/anat/sub-01_ses-01_run-01_T1w.nii.gz", size: 1000 },
+      { path: "bids/sub-01/ses-02/anat/sub-01_ses-02_run-01_T1w.nii.gz", size: 1000 },
+      { path: "bids/sub-02/anat/sub-02_T1w.nii.gz", size: 1000 },
+      { path: "bids/derivatives/sub-01/anat/sub-01_T1w.nii.gz", size: 1000 },
+    ],
+    "bids",
+    "sub-*/**/anat/*_T1w.nii.gz",
+  );
+  assert.equal(items.length, 3, "Must iterate matched files across sessions and exclude derivatives/");
+  assert.equal(items[0].subject, "sub-01");
+  assert.equal(items[0].session, "ses-01");
+
+  const loadDesc = (name: string): BridgeToolDescriptor =>
+    JSON.parse(readFileSync(resolve(process.cwd(), "src/tools", `${name}.json`), "utf8")) as BridgeToolDescriptor;
+  const niimathDesc = loadDesc("niimath");
+  const byId = new Map<string, BridgeToolDescriptor>([["niimath", niimathDesc]]);
+
+  const plan = compileBidsBatchPlan({
+    steps: [{ stepId: "step-1", descriptorId: "niimath", values: { operations: "-s 2", output: "smooth.nii.gz" }, bindings: {} }],
+    descriptorsById: byId,
+    items,
+    rootDir: "bids",
+    pattern: "sub-*/**/anat/*_T1w.nii.gz",
+    derivativesRoot: "derivatives/smooth",
+    buildToolArgv: (_id, vals) => buildArgv(niimathDesc as never, vals),
+    resolveToolOutputs: (_id, vals) => resolveOutputs(niimathDesc as never, vals),
+  });
+  assert.equal(plan.errors.length, 0, `Unexpected batch errors: ${plan.errors.join("; ")}`);
+  assert.equal(plan.items.length, 3);
+  assert.equal(new Set(plan.items.flatMap((it) => it.allOutputPaths)).size, 3, "Every matched file must have a unique output path");
+
+  const mountedPlan = compileBidsBatchPlan({
+    steps: [{ stepId: "step-1", descriptorId: "niimath", values: { operations: "-s 2", output: "smooth.nii.gz" }, bindings: {} }],
+    descriptorsById: byId,
+    items,
+    rootDir: "bids",
+    pattern: "sub-*/**/anat/*_T1w.nii.gz",
+    derivativesRoot: "host_mount/out",
+    mountedRoots: new Set(["host_mount"]),
+    buildToolArgv: (_id, vals) => buildArgv(niimathDesc as never, vals),
+    resolveToolOutputs: (_id, vals) => resolveOutputs(niimathDesc as never, vals),
+  });
+  assert.ok(mountedPlan.errors.some((e) => /mounted host folder/i.test(e)), "Mounted host derivatives target must be an error");
+
+  // Output path escaping derivativesRoot (e.g. tool output resolved beside input or via "..") must be rejected
+  const escapingPlan = compileBidsBatchPlan({
+    steps: [{ stepId: "step-1", descriptorId: "niimath", values: { operations: "-s 2", output: "smooth.nii.gz" }, bindings: {} }],
+    descriptorsById: byId,
+    items: items.slice(0, 1),
+    rootDir: "bids",
+    pattern: "sub-*/**/anat/*_T1w.nii.gz",
+    derivativesRoot: "derivatives/smooth",
+    buildToolArgv: (_id, vals) => buildArgv(niimathDesc as never, vals),
+    resolveToolOutputs: () => [{ id: "result", name: "Result", path: "bids/sub-01/outside.nii.gz", kind: "nifti" }],
+  });
+  assert.ok(escapingPlan.errors.some((e) => /escapes derivatives/i.test(e)), "Output outside derivativesRoot must fail plan compilation");
+  const traversalPlan = compileBidsBatchPlan({
+    steps: [{ stepId: "step-1", descriptorId: "niimath", values: { operations: "-s 2", output: "smooth.nii.gz" }, bindings: {} }],
+    descriptorsById: byId,
+    items: items.slice(0, 1),
+    rootDir: "bids",
+    pattern: "sub-*/**/anat/*_T1w.nii.gz",
+    derivativesRoot: "derivatives/smooth",
+    buildToolArgv: (_id, vals) => buildArgv(niimathDesc as never, vals),
+    resolveToolOutputs: () => [{ id: "result", name: "Result", path: "derivatives/smooth/../../escaped.nii.gz", kind: "nifti" }],
+  });
+  assert.ok(traversalPlan.errors.some((e) => /escapes derivatives/i.test(e)), "Traversal output path must fail plan compilation");
+
+  // Clearing optional dcm2niix `outdir` MUST still populate a staged derivatives dir output (never bypass staging!)
+  const dcmDesc = loadDesc("dcm2niix");
+  const dcmById = new Map<string, BridgeToolDescriptor>([["dcm2niix", dcmDesc]]);
+  const dcmPlan = compileBidsBatchPlan({
+    steps: [{ stepId: "step-1", descriptorId: "dcm2niix", values: { outdir: "" }, bindings: {} }],
+    descriptorsById: dcmById,
+    items: items.slice(0, 1),
+    rootDir: "bids",
+    pattern: "sub-*/**/anat/*_T1w.nii.gz",
+    derivativesRoot: "derivatives/dcm",
+    buildToolArgv: (_id, vals) => buildArgv(dcmDesc as never, vals),
+    resolveToolOutputs: (_id, vals) => resolveOutputs(dcmDesc as never, vals),
+  });
+  assert.equal(dcmPlan.errors.length, 0, `Unexpected dcm2niix batch errors: ${dcmPlan.errors.join("; ")}`);
+  assert.equal(dcmPlan.items[0].steps[0].argv.includes("-o"), true, "Cleared optional dcm2niix outdir must still pass -o");
+  assert.equal(dcmPlan.items[0].allOutputs.length, 1);
+  assert.equal(dcmPlan.items[0].allOutputs[0].kind, "dir");
+  assert.ok(dcmPlan.items[0].allOutputs[0].path.startsWith("derivatives/dcm/"));
+
+  // Non-stdout tool resolving zero output paths MUST fail plan compilation
+  const emptyOutPlan = compileBidsBatchPlan({
+    steps: [{ stepId: "step-1", descriptorId: "niimath", values: { operations: "-s 2", output: "smooth.nii.gz" }, bindings: {} }],
+    descriptorsById: byId,
+    items: items.slice(0, 1),
+    rootDir: "bids",
+    pattern: "sub-*/**/anat/*_T1w.nii.gz",
+    derivativesRoot: "derivatives/smooth",
+    buildToolArgv: (_id, vals) => buildArgv(niimathDesc as never, vals),
+    resolveToolOutputs: () => [],
+  });
+  assert.ok(emptyOutPlan.errors.some((e) => /no output path resolved/i.test(e)), "Tool resolving zero non-stdout outputs must fail plan compilation");
+
+  // Atomic WASM staged commit: EISDIR on destination #2 must NOT mutate or create destination #1!
+  const stagedWs = new Workspace(new LocalMemoryFs());
+  stagedWs.memory.writeFile("/derivatives/existing.nii.gz", new Uint8Array([1, 2, 3]));
+  stagedWs.memory.mkdirp("/derivatives/is_a_dir");
+  assert.throws(
+    () =>
+      stagedWs.commitStagedMemoryFiles(
+        new Map([
+          ["derivatives/existing.nii.gz", new Uint8Array([9, 9, 9, 9])],
+          ["derivatives/new_file.nii.gz", new Uint8Array([4, 5])],
+          ["derivatives/is_a_dir", new Uint8Array([6, 7])],
+        ]),
+      ),
+    /EISDIR/i,
+  );
+  assert.deepEqual(
+    stagedWs.memory.readFile("/derivatives/existing.nii.gz"),
+    new Uint8Array([1, 2, 3]),
+    "EISDIR on second output must NOT overwrite earlier output",
+  );
+  assert.equal(
+    stagedWs.memory.exists("/derivatives/new_file.nii.gz"),
+    false,
+    "EISDIR on second output must NOT create earlier new output",
+  );
+}
+console.log("Verified Wave F2 BIDS batch globbing, multi-session discovery, and collision checks.");
+
+// ---------------------------------------------------------------------------
+// 8. Wave F3: Public Data Connectors (S3, Zenodo, bounded cancellable streaming)
+// ---------------------------------------------------------------------------
+{
+  const norm1 = normalizePublicS3Target("s3://openneuro.org/ds000001");
+  assert.equal(norm1.endpointUrl, "https://openneuro.org.s3.amazonaws.com");
+  assert.equal(norm1.prefix, "ds000001");
+  const norm2 = normalizePublicS3Target("https://s3.amazonaws.com/openneuro.org", "ds000001/");
+  assert.equal(norm2.endpointUrl, "https://s3.amazonaws.com/openneuro.org");
+  assert.throws(() => normalizePublicS3Target("http://example.com/bucket"), /HTTPS/i);
+  assert.throws(() => normalizePublicS3Target("https://127.0.0.1/bucket"), /Disallowed local/i);
+
+  const ws = new Workspace(new LocalMemoryFs());
+  const mockFetch: typeof fetch = async (input) => {
+    const url = String(input);
+    if (url.includes("list-type=2")) {
+      return new Response(
+        `<ListBucketResult><IsTruncated>false</IsTruncated><Contents><Key>ds000001/sub-01/anat/t1.nii.gz</Key><Size>12</Size></Contents></ListBucketResult>`,
+        { status: 200, headers: { "content-type": "application/xml" } },
+      );
+    }
+    if (url.includes("zenodo.org/api/records?")) {
+      return new Response(
+        JSON.stringify({ hits: { hits: [{ id: 12345, metadata: { title: "Demo Brain", description: "<p>Safe <b>HTML</b></p>" }, files: [{ size: 10 }] }] } }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }
+    if (url.endsWith("zenodo.org/api/records/12345")) {
+      return new Response(
+        JSON.stringify({
+          id: 12345,
+          metadata: { title: "Demo Brain" },
+          files: [
+            { key: "brain.nii.gz", size: 4, links: { self: "https://zenodo.org/api/records/12345/files/brain.nii.gz/content" } },
+            { key: "evil.bin", size: 4, links: { self: "https://evil.example.com/payload" } },
+          ],
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }
+    return new Response(new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8]), { status: 200 });
+  };
+
+  const s3List = await listPublicS3Bucket("https://s3.amazonaws.com/openneuro.org", "ds000001/", { fetcher: mockFetch });
+  assert.equal(s3List.files.length, 1);
+  assert.equal(s3List.files[0].relPath, "sub-01/anat/t1.nii.gz");
+
+  const zHits = await searchZenodoRecords("brain", { fetcher: mockFetch });
+  assert.equal(zHits.length, 1);
+  assert.equal(zHits[0].description, "Safe HTML", "HTML description must be stripped to plain text");
+
+  const zFiles = await listZenodoRecordFiles("12345", { fetcher: mockFetch });
+  assert.equal(zFiles.files.length, 1, "Non-zenodo.org file links must be rejected");
+  assert.equal(zFiles.files[0].key, "brain.nii.gz");
+
+  const saved = await streamDownloadToWorkspace(ws, "https://zenodo.org/api/records/12345/files/brain.nii.gz/content", "zenodo-12345/brain.nii.gz", {
+    allowedHosts: ["zenodo.org"],
+    maxBytes: 100,
+    fetcher: mockFetch,
+  });
+  assert.equal(saved, "zenodo-12345/brain.nii.gz");
+  assert.equal((await ws.read(saved)).byteLength, 8);
+
+  await assert.rejects(
+    streamDownloadToWorkspace(ws, "https://zenodo.org/file", "too-big.bin", {
+      allowedHosts: ["zenodo.org"],
+      maxBytes: 4,
+      fetcher: mockFetch,
+    }),
+    /maximum/i,
+  );
+  assert.equal(await ws.exists("too-big.bin"), false, "Oversized download must not write partial file");
+
+  ws.folders.set("mounted_host", {} as never);
+  await assert.rejects(
+    streamDownloadToWorkspace(ws, "https://zenodo.org/file", "mounted_host/x.bin", {
+      allowedHosts: ["zenodo.org"],
+      fetcher: mockFetch,
+    }),
+    /mounted host folder/i,
+  );
+
+  // Mid-download mount race: folder mounted while fetch is in flight MUST be rejected before write!
+  await assert.rejects(
+    streamDownloadToWorkspace(ws, "https://zenodo.org/file", "race_mount/x.bin", {
+      allowedHosts: ["zenodo.org"],
+      fetcher: async (input) => {
+        ws.folders.set("race_mount", {} as never);
+        return mockFetch(input);
+      },
+    }),
+    /mounted host folder/i,
+  );
+  assert.equal(ws.memory.exists("/race_mount/x.bin"), false);
+
+  // Rolling idle timeout: slow chunked stream > idleTimeoutMs succeeds when each chunk arrives in time
+  const slowChunkedFetch: typeof fetch = async () => {
+    const stream = new ReadableStream<Uint8Array>({
+      async start(controller) {
+        for (let i = 0; i < 4; i++) {
+          await new Promise((r) => setTimeout(r, 35));
+          controller.enqueue(new Uint8Array([i + 1, i + 2]));
+        }
+        controller.close();
+      },
+    });
+    return new Response(stream, { status: 200 });
+  };
+  const slowSaved = await streamDownloadToWorkspace(ws, "https://zenodo.org/slow.bin", "zenodo-slow/slow.bin", {
+    allowedHosts: ["zenodo.org"],
+    idleTimeoutMs: 90,
+    fetcher: slowChunkedFetch,
+  });
+  assert.equal((await ws.read(slowSaved)).byteLength, 8, "Slow chunked stream exceeding idleTimeoutMs total must succeed");
+
+  // Stalled stream exceeding idleTimeoutMs must abort with timeout error and leave no partial file
+  const stalledFetch: typeof fetch = async (_input, init) => {
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new Uint8Array([9, 9]));
+        init?.signal?.addEventListener("abort", () => {
+          controller.error(init.signal?.reason ?? new Error("aborted"));
+        });
+      },
+    });
+    return new Response(stream, { status: 200 });
+  };
+  await assert.rejects(
+    streamDownloadToWorkspace(ws, "https://zenodo.org/stalled.bin", "zenodo-slow/stalled.bin", {
+      allowedHosts: ["zenodo.org"],
+      idleTimeoutMs: 50,
+      fetcher: stalledFetch,
+    }),
+    /timed out/i,
+  );
+  assert.equal(ws.memory.exists("/zenodo-slow/stalled.bin"), false);
+}
+console.log("Verified Wave F3 public S3 & Zenodo connectors, host allowlists, and bounded streaming.");
+
+// ---------------------------------------------------------------------------
+// 9. Wave G3: NiiVue v3 — Label Atlas inverse-affine lookup & .niivue.json bookmarks
+// ---------------------------------------------------------------------------
+{
+  assert.equal(coordinateSpaceLabel({ sform_code: 4 }), "MNI");
+  assert.equal(coordinateSpaceLabel({ sform_code: 1 }), "World (mm)");
+  assert.equal(coordinateSpaceLabel(undefined), "World (mm)");
+
+  const atlasBuf = new Uint8Array(352 + 64);
+  const dv = new DataView(atlasBuf.buffer);
+  dv.setInt32(0, 348, true);
+  dv.setInt16(40, 3, true);
+  dv.setInt16(42, 4, true);
+  dv.setInt16(44, 4, true);
+  dv.setInt16(46, 4, true);
+  dv.setInt16(70, 2, true);
+  dv.setInt16(72, 8, true);
+  dv.setFloat32(108, 352, true);
+  atlasBuf[123] = 2;
+  dv.setInt16(254, 4, true);
+  dv.setFloat32(280, 2, true); dv.setFloat32(292, -4, true);
+  dv.setFloat32(300, 2, true); dv.setFloat32(308, -4, true);
+  dv.setFloat32(320, 2, true); dv.setFloat32(324, -4, true);
+  atlasBuf.set(Buffer.from("n+1\0"), 344);
+  atlasBuf[352 + (2 + 4 * (1 + 4 * 3))] = 17;
+
+  const lutText = "index\tname\n17\tLeft Hippocampus\n";
+  const lut = parseLabelLutText(lutText);
+  assert.equal(lut.get(17), "Left Hippocampus");
+
+  const atlas = await parseLabelAtlasNifti("atlases/demo.nii", atlasBuf, lutText, "atlases/demo.tsv");
+  const hit = lookupAtlasLabelAtWorldMm(atlas, [0, -2, 2]);
+  assert.deepEqual(hit, { labelId: 17, name: "Left Hippocampus", vox: [2, 1, 3] });
+  assert.equal(lookupAtlasLabelAtWorldMm(atlas, [100, 100, 100]), undefined);
+  // Coordinate-space compatibility checks matching NiiVue's AffineProcessor precedence:
+  // MNI vs MNI passes; Scanner vs MNI fails; sform=3 + qform=4 uses qform=4 (MNI)!
+  assert.equal(checkAtlasSpaceCompatibility({ hdr: { sform_code: 4 } }, atlas).ok, true);
+  assert.equal(checkAtlasSpaceCompatibility({ hdr: { sform_code: 3, qform_code: 4 } }, atlas).ok, true, "qform_code > sform_code selects MNI (4) matching NiiVue");
+  assert.equal(coordinateSpaceLabel({ sform_code: 3, qform_code: 4 }), "MNI");
+  const talBuf = atlasBuf.slice();
+  new DataView(talBuf.buffer).setInt16(254, 3, true);
+  const talAtlas = await parseLabelAtlasNifti("atlases/tal.nii", talBuf, lutText);
+  assert.equal(
+    checkAtlasSpaceCompatibility({ hdr: { sform_code: 3, qform_code: 4 } }, talAtlas).ok,
+    false,
+    "Background with sform=3, qform=4 uses MNI in NiiVue and MUST NOT match a Talairach (3) atlas",
+  );
+  assert.equal(
+    checkAtlasSpaceCompatibility({ hdr: { sform_code: 4, qform_code: 1 } }, atlas, true).ok,
+    false,
+    "useQFormNotSForm=true selects qform=1 and MUST NOT match MNI (4) atlas",
+  );
+  // Zero-row invalid sform with sform_code=4 and qform_code=1 (valid qform): NiiVue falls back to qform (1)!
+  const zeroRowSform = atlasBuf.slice(0, 348);
+  const zdv = new DataView(zeroRowSform.buffer);
+  zdv.setFloat32(76, 1, true); // pixdim[0] = qfac = 1
+  zdv.setFloat32(80, 2, true); // pixdim[1] = 2
+  zdv.setFloat32(84, 2, true); // pixdim[2] = 2
+  zdv.setFloat32(88, 2, true); // pixdim[3] = 2
+  zdv.setInt16(252, 1, true); // qform_code = 1 (Scanner)
+  zdv.setInt16(254, 4, true); // sform_code = 4 (MNI)
+  zdv.setFloat32(280, 0, true); zdv.setFloat32(284, 0, true); zdv.setFloat32(288, 0, true); // zero spatial row!
+  const effectiveFromRaw = parseRawNiftiEffectiveXformCode(zeroRowSform, false);
+  assert.equal(effectiveFromRaw, 1, "Zero spatial row sform must fall back to qform_code=1 matching NiiVue");
+  assert.equal(coordinateSpaceLabel({ sform_code: 4, qform_code: 1 }, false, effectiveFromRaw), "World (mm)");
+  assert.equal(
+    checkAtlasSpaceCompatibility({ hdr: { sform_code: 4, qform_code: 1 }, effectiveXformCode: effectiveFromRaw }, atlas).ok,
+    false,
+    "Invalid sform fallback to qform=1 must reject MNI (4) atlas",
+  );
+  // Zero-row invalid sform + MNI-coded qform with NaN qoffset: NiiVue repairs affine to identity -> MUST be unknown space (0)!
+  const repairedHdr = zeroRowSform.slice();
+  const rdv = new DataView(repairedHdr.buffer);
+  rdv.setInt16(252, 4, true); // qform_code = 4 (MNI)
+  rdv.setFloat32(268, Number.NaN, true); // qoffset_x = NaN -> triggers NiiVue repairDefectiveAffine()!
+  const repairedCode = parseRawNiftiEffectiveXformCode(repairedHdr, false);
+  assert.equal(repairedCode, 0, "Repaired affine (NaN qoffset) must resolve to unknown space (0)");
+  assert.equal(coordinateSpaceLabel({ sform_code: 4, qform_code: 4 }, false, repairedCode), "World (mm)");
+  assert.equal(
+    checkAtlasSpaceCompatibility({ hdr: { sform_code: 4, qform_code: 4 }, effectiveXformCode: repairedCode }, atlas).ok,
+    false,
+    "Repaired affine must NOT match an MNI (4) atlas",
+  );
+  // Malformed atlas qform (qform_code=4, sform_code=0, quatern_b=2) MUST be rejected at atlas parse time!
+  const badQformAtlas = atlasBuf.slice();
+  const bqdv = new DataView(badQformAtlas.buffer);
+  bqdv.setFloat32(76, 1, true);
+  bqdv.setFloat32(80, 2, true);
+  bqdv.setFloat32(84, 2, true);
+  bqdv.setFloat32(88, 2, true);
+  bqdv.setInt16(252, 4, true); // qform_code = 4 (MNI)
+  bqdv.setInt16(254, 0, true); // sform_code = 0
+  bqdv.setFloat32(256, 2, true); // quatern_b = 2 (invalid: b^2 > 1!)
+  await assert.rejects(
+    parseLabelAtlasNifti("atlases/bad-qform.nii", badQformAtlas, lutText),
+    /quaternion|invalid/i,
+    "Malformed qform quaternion (quatern_b=2) must be rejected instead of clamped to MNI",
+  );
+  const mismatch = checkAtlasSpaceCompatibility({ hdr: { sform_code: 1 } }, atlas);
+  assert.equal(mismatch.ok, false, "Scanner-space volume must NOT look up labels in an MNI atlas");
+  assert.match(mismatch.reason ?? "", /Space mismatch/i);
+  // Unknown coordinate space codes must fail closed
+  assert.equal(checkAtlasSpaceCompatibility({ hdr: { sform_code: 99 } }, atlas).ok, false);
+  // Code 5 ("other template") must require matching grid + affine, never match solely on code 5!
+  const code5Buf = atlasBuf.slice();
+  new DataView(code5Buf.buffer).setInt16(254, 5, true);
+  const code5Atlas = await parseLabelAtlasNifti("atlases/other-tpl.nii", code5Buf, lutText);
+  assert.equal(
+    checkAtlasSpaceCompatibility(
+      { hdr: { sform_code: 5, dims: [3, 4, 4, 4], affine: [[2, 0, 0, -4], [0, 2, 0, -4], [0, 0, 2, -4], [0, 0, 0, 1]] } },
+      code5Atlas,
+    ).ok,
+    true,
+    "Code-5 volume matching dims & affine must pass",
+  );
+  assert.equal(
+    checkAtlasSpaceCompatibility(
+      { hdr: { sform_code: 5, dims: [3, 4, 4, 4], affine: [[2, 0, 0, 10], [0, 2, 0, -4], [0, 0, 2, -4], [0, 0, 0, 1]] } },
+      code5Atlas,
+    ).ok,
+    false,
+    "Code-5 volume with different affine must fail closed",
+  );
+  assert.equal(
+    checkAtlasSpaceCompatibility({ hdr: { sform_code: 5 } }, code5Atlas).ok,
+    false,
+    "Code-5 volume without affine/dims must fail closed",
+  );
+
+  const bmJson = serializeSceneBookmark({
+    schemaVersion: 1,
+    sliceType: "multiplanar",
+    crosshairMM: [0, -2, 2],
+    frame4D: 0,
+    volumes: [{ path: "mni152.nii.gz", colormap: "gray", opacity: 1, cal_min: 10, cal_max: 200 }],
+    atlasPath: "atlases/demo.nii",
+  });
+  const parsedBm = parseAndValidateSceneBookmark(bmJson);
+  assert.equal(parsedBm.volumes[0].path, "mni152.nii.gz");
+  assert.equal(parsedBm.atlasPath, "atlases/demo.nii");
+
+  assert.throws(
+    () => parseAndValidateSceneBookmark(JSON.stringify({ schemaVersion: 1, volumes: [{ path: "https://evil.com/x.nii.gz" }] })),
+    /external URLs are forbidden/i,
+  );
+  assert.throws(
+    () => parseAndValidateSceneBookmark(JSON.stringify({ schemaVersion: 1, volumes: [{ path: "../secret.nii.gz" }] })),
+    /escape/i,
+  );
+  assert.throws(
+    () => parseAndValidateSceneBookmark(JSON.stringify({ schemaVersion: 1, volumes: [{ path: "a.nii.gz", cal_min: 50, cal_max: 10 }] })),
+    /strictly less/i,
+  );
+}
+console.log("Verified Wave G3 NiiVue v3: sform MNI/World label, inverse-affine atlas lookup, and .niivue.json bookmarks.");

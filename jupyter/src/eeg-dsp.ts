@@ -655,3 +655,746 @@ export function parseBidsEventsTsv(text: string): { events: ParsedBidsEvent[]; t
   events.sort((a, b) => a.onsetSec - b.onsetSec);
   return { events, truncated };
 }
+
+// ---------------------------------------------------------------------------
+// STFT Spectrogram (Wave G — gap-aware, Welch-consistent density scaling)
+// ---------------------------------------------------------------------------
+
+export interface StftSpectrogramResult {
+  timesSec: Float64Array;
+  freqsHz: Float64Array;
+  /** Row-major `(col * nFreqs + freqIdx)` in dB (10 * log10(µV²/Hz)); `NaN` for gap/non-finite columns. */
+  dbGrid: Float64Array;
+  validCols: Uint8Array;
+  nCols: number;
+  nFreqs: number;
+  nperseg: number;
+  minDb: number;
+  maxDb: number;
+  fs: number;
+  insufficientData: boolean;
+  reason?: string;
+}
+
+export interface StftSegmentInput {
+  startSec: number;
+  values: Float64Array;
+}
+
+/**
+ * Computes a gap-aware one-sided STFT spectrogram in dB (`10 * log10(µV²/Hz)`)
+ * using a periodic Hann window and the exact same `1 / (fs * sum(w²))` density
+ * normalization as `computeWelchPsd`. Frames never span segment gaps and any
+ * frame containing a non-finite sample is blanked (`NaN`).
+ */
+export function computeStftSpectrogram(
+  segments: readonly StftSegmentInput[],
+  fs: number,
+  winStartSec: number,
+  winEndSec: number,
+  options: { nperseg?: number; maxCols?: number; maxFreqHz?: number } = {},
+): StftSpectrogramResult {
+  const empty = (reason: string): StftSpectrogramResult => ({
+    timesSec: new Float64Array(0),
+    freqsHz: new Float64Array(0),
+    dbGrid: new Float64Array(0),
+    validCols: new Uint8Array(0),
+    nCols: 0,
+    nFreqs: 0,
+    nperseg: 0,
+    minDb: -40,
+    maxDb: 20,
+    fs,
+    insufficientData: true,
+    reason,
+  });
+
+  if (!(fs > 0) || !(winEndSec > winStartSec)) {
+    return empty("Invalid sample rate or time window.");
+  }
+
+  let maxSegLen = 0;
+  for (const s of segments) {
+    if (s.values.length > maxSegLen) maxSegLen = s.values.length;
+  }
+  if (maxSegLen < 32) {
+    return empty("Need at least 32 contiguous samples in the visible window for STFT.");
+  }
+
+  // Choose power-of-2 window (~1s, clamped to [32, 512] and <= maxSegLen).
+  const defaultTarget = Math.min(512, Math.max(32, 1 << Math.round(Math.log2(Math.max(32, fs)))));
+  const target = options.nperseg && options.nperseg >= 32 ? Math.min(512, options.nperseg) : defaultTarget;
+  let nperseg = 32;
+  while ((nperseg << 1) <= Math.min(target, maxSegLen)) nperseg <<= 1;
+
+  const maxCols = Math.max(16, Math.min(200, options.maxCols ?? 140));
+  const winDurSec = winEndSec - winStartSec;
+  const frameDurSec = nperseg / fs;
+  if (winDurSec < frameDurSec * 0.99) {
+    return empty("Visible window is shorter than one STFT frame.");
+  }
+
+  const naturalCols = Math.max(1, Math.floor(((winDurSec - frameDurSec) * fs) / Math.max(1, nperseg >> 2)) + 1);
+  const nCols = Math.min(maxCols, naturalCols);
+  const maxFreq = Math.min(options.maxFreqHz ?? 80, fs / 2);
+  const fullBins = (nperseg >> 1) + 1;
+  const df = fs / nperseg;
+  let nFreqs = 0;
+  for (let k = 0; k < fullBins; k++) {
+    if (k * df <= maxFreq + 1e-9) nFreqs = k + 1;
+  }
+  if (nFreqs < 2) return empty("Frequency axis has fewer than 2 bins.");
+
+  const win = new Float64Array(nperseg);
+  let winPower = 0;
+  for (let k = 0; k < nperseg; k++) {
+    const w = 0.5 * (1 - Math.cos((2 * Math.PI * k) / nperseg));
+    win[k] = w;
+    winPower += w * w;
+  }
+  const scale = 1 / (fs * winPower);
+
+  const freqsHz = new Float64Array(nFreqs);
+  for (let k = 0; k < nFreqs; k++) freqsHz[k] = k * df;
+
+  const timesSec = new Float64Array(nCols);
+  const dbGrid = new Float64Array(nCols * nFreqs);
+  dbGrid.fill(Number.NaN);
+  const validCols = new Uint8Array(nCols);
+
+  const re = new Float64Array(nperseg);
+  const im = new Float64Array(nperseg);
+  const halfFrameSec = frameDurSec / 2;
+  let validCount = 0;
+  let minDb = Infinity;
+  let maxDb = -Infinity;
+
+  for (let c = 0; c < nCols; c++) {
+    const centerSec = nCols === 1
+      ? winStartSec + winDurSec / 2
+      : winStartSec + halfFrameSec + (c / (nCols - 1)) * Math.max(0, winDurSec - frameDurSec);
+    timesSec[c] = centerSec;
+    const frameStartSec = centerSec - halfFrameSec;
+
+    // Locate a single contiguous segment that completely covers `[frameStartSec, frameStartSec + frameDurSec]`.
+    let matchedSeg: StftSegmentInput | undefined;
+    let startIdx = 0;
+    for (const seg of segments) {
+      const idx = Math.round((frameStartSec - seg.startSec) * fs);
+      if (idx >= 0 && idx + nperseg <= seg.values.length) {
+        matchedSeg = seg;
+        startIdx = idx;
+        break;
+      }
+    }
+    if (!matchedSeg) continue;
+
+    let mean = 0;
+    let allFinite = true;
+    for (let k = 0; k < nperseg; k++) {
+      const v = matchedSeg.values[startIdx + k];
+      if (!Number.isFinite(v)) {
+        allFinite = false;
+        break;
+      }
+      mean += v;
+    }
+    if (!allFinite) continue;
+    mean /= nperseg;
+
+    for (let k = 0; k < nperseg; k++) {
+      re[k] = (matchedSeg.values[startIdx + k] - mean) * win[k];
+      im[k] = 0;
+    }
+    fftRadix2(re, im);
+
+    validCols[c] = 1;
+    validCount++;
+    const base = c * nFreqs;
+    for (let k = 0; k < nFreqs; k++) {
+      const isInterior = k > 0 && k < fullBins - 1;
+      const psdVal = (re[k] * re[k] + im[k] * im[k]) * scale * (isInterior ? 2 : 1);
+      const dbVal = 10 * Math.log10(Math.max(psdVal, 1e-24));
+      dbGrid[base + k] = dbVal;
+      if (k > 0) {
+        if (dbVal < minDb) minDb = dbVal;
+        if (dbVal > maxDb) maxDb = dbVal;
+      }
+    }
+  }
+
+  if (validCount === 0) {
+    return empty("No complete finite STFT frame fits inside contiguous segments.");
+  }
+  if (!Number.isFinite(minDb) || !Number.isFinite(maxDb)) {
+    minDb = -40;
+    maxDb = 20;
+  }
+
+  return {
+    timesSec,
+    freqsHz,
+    dbGrid,
+    validCols,
+    nCols,
+    nFreqs,
+    nperseg,
+    minDb,
+    maxDb,
+    fs,
+    insufficientData: false,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// 2D 10-20 Scalp Topomap (Wave G — linear band-power integration before dB)
+// ---------------------------------------------------------------------------
+
+/**
+ * Canonical 2D azimuthal equidistant scalp coordinates (`x` = L→R, `y` = P→A,
+ * unit head circle radius 1, nose at `(0, +1)`). Explicitly excludes mastoids/earlobes.
+ */
+export const ELECTRODE_2D_COORDS: Readonly<Record<string, [number, number]>> = {
+  FP1: [-0.309, 0.905],
+  FP2: [0.309, 0.905],
+  AF3: [-0.33, 0.72],
+  AF4: [0.33, 0.72],
+  F7: [-0.768, 0.558],
+  F3: [-0.415, 0.48],
+  FZ: [0.0, 0.48],
+  F4: [0.415, 0.48],
+  F8: [0.768, 0.558],
+  FC5: [-0.67, 0.25],
+  FC1: [-0.24, 0.24],
+  FC2: [0.24, 0.24],
+  FC6: [0.67, 0.25],
+  T7: [-0.95, 0.0],
+  C3: [-0.48, 0.0],
+  CZ: [0.0, 0.0],
+  C4: [0.48, 0.0],
+  T8: [0.95, 0.0],
+  CP5: [-0.67, -0.25],
+  CP1: [-0.24, -0.24],
+  CP2: [0.24, -0.24],
+  CP6: [0.67, -0.25],
+  P7: [-0.768, -0.558],
+  P3: [-0.415, -0.48],
+  PZ: [0.0, -0.48],
+  P4: [0.415, -0.48],
+  P8: [0.768, -0.558],
+  PO3: [-0.33, -0.72],
+  PO4: [0.33, -0.72],
+  O1: [-0.309, -0.905],
+  OZ: [0.0, -0.95],
+  O2: [0.309, -0.905],
+};
+
+export interface TopomapBandSpec {
+  id: string;
+  label: string;
+  loHz: number;
+  hiHz: number;
+}
+
+export const TOPOMAP_BANDS: readonly TopomapBandSpec[] = [
+  { id: "delta", label: "Delta (0.5–4 Hz)", loHz: 0.5, hiHz: 4 },
+  { id: "theta", label: "Theta (4–8 Hz)", loHz: 4, hiHz: 8 },
+  { id: "alpha", label: "Alpha (8–13 Hz)", loHz: 8, hiHz: 13 },
+  { id: "beta", label: "Beta (13–30 Hz)", loHz: 13, hiHz: 30 },
+  { id: "gamma", label: "Gamma (30–45 Hz)", loHz: 30, hiHz: 45 },
+];
+
+/**
+ * Integrates **linear** Welch PSD density (µV²/Hz) across `[loHz, hiHz]` using
+ * the trapezoidal rule, returning `{ linearUv2, dbUv2 }`. Returns `undefined`
+ * if the band lies above Nyquist or the PSD has insufficient data.
+ */
+export function integrateBandPowerLinear(
+  psd: WelchPsdResult,
+  loHz: number,
+  hiHz: number,
+): { linearUv2: number; dbUv2: number } | undefined {
+  if (psd.insufficientData || psd.freqs.length < 2 || !(psd.fs > 0)) return undefined;
+  const nyquist = psd.fs / 2;
+  // Disable any band that extends past Nyquist rather than silently integrating a truncated sub-band.
+  if (loHz >= nyquist || hiHz > nyquist + 1e-9 || hiHz <= loHz) return undefined;
+  const effHi = Math.min(hiHz, nyquist);
+
+  // Collect (f, p) points inside [loHz, effHi] with linear interpolation at boundaries if needed.
+  const ptsF: number[] = [];
+  const ptsP: number[] = [];
+  const sampleAt = (f: number): number => {
+    const idx = f / psd.df;
+    const i0 = Math.max(0, Math.min(psd.psd.length - 1, Math.floor(idx)));
+    const i1 = Math.min(psd.psd.length - 1, i0 + 1);
+    const frac = Math.max(0, Math.min(1, idx - i0));
+    return psd.psd[i0] * (1 - frac) + psd.psd[i1] * frac;
+  };
+
+  ptsF.push(loHz);
+  ptsP.push(sampleAt(loHz));
+  for (let i = 0; i < psd.freqs.length; i++) {
+    const f = psd.freqs[i];
+    if (f > loHz + 1e-9 && f < effHi - 1e-9) {
+      ptsF.push(f);
+      ptsP.push(psd.psd[i]);
+    }
+  }
+  ptsF.push(effHi);
+  ptsP.push(sampleAt(effHi));
+
+  let linearUv2 = 0;
+  for (let i = 1; i < ptsF.length; i++) {
+    linearUv2 += 0.5 * (ptsP[i - 1] + ptsP[i]) * (ptsF[i] - ptsF[i - 1]);
+  }
+  if (!Number.isFinite(linearUv2) || linearUv2 < 0) return undefined;
+  return {
+    linearUv2,
+    dbUv2: 10 * Math.log10(Math.max(linearUv2, 1e-24)),
+  };
+}
+
+export interface TopomapElectrodePoint {
+  canonical: string;
+  label: string;
+  x: number;
+  y: number;
+  linearUv2: number;
+  dbUv2: number;
+}
+
+export interface TopomapGridResult {
+  available: boolean;
+  reason?: string;
+  sparseWarning?: string;
+  gridSize: number;
+  /** Row-major `gridSize × gridSize` interpolated dB (µV²) values (`NaN` outside head circle). */
+  valuesDb: Float64Array;
+  minDb: number;
+  maxDb: number;
+  electrodes: TopomapElectrodePoint[];
+  montage: EegMontageMode;
+  band: TopomapBandSpec;
+}
+
+/**
+ * Computes a 2D 10–20 scalp topography grid of integrated linear band power
+ * (displayed in dB µV²). Explicitly disabled for bipolar/adjacent montages,
+ * bands above Nyquist, or fewer than 4 spatially distributed mapped electrodes.
+ */
+export function computeTopomapGrid(
+  channelSamples: readonly { label: string; psd: WelchPsdResult }[],
+  montage: EegMontageMode,
+  band: TopomapBandSpec,
+  gridSize = 48,
+): TopomapGridResult {
+  const unavailable = (reason: string): TopomapGridResult => ({
+    available: false,
+    reason,
+    gridSize,
+    valuesDb: new Float64Array(0),
+    minDb: 0,
+    maxDb: 0,
+    electrodes: [],
+    montage,
+    band,
+  });
+
+  if (montage === "bipolar" || montage === "adjacent") {
+    return unavailable("Scalp topomap is disabled for bipolar/adjacent difference montages (switch to Raw or CAR).");
+  }
+
+  const byCanonical = new Map<string, TopomapElectrodePoint>();
+  for (const ch of channelSamples) {
+    const parsed = parseElectrodeLabel(ch.label);
+    if (!parsed || parsed.alreadyBipolar) continue;
+    const coord = ELECTRODE_2D_COORDS[parsed.canonical];
+    if (!coord) continue;
+    if (byCanonical.has(parsed.canonical)) continue;
+    const power = integrateBandPowerLinear(ch.psd, band.loHz, band.hiHz);
+    if (!power) continue;
+    byCanonical.set(parsed.canonical, {
+      canonical: parsed.canonical,
+      label: parsed.display,
+      x: coord[0],
+      y: coord[1],
+      linearUv2: power.linearUv2,
+      dbUv2: power.dbUv2,
+    });
+  }
+
+  const electrodes = [...byCanonical.values()];
+  if (electrodes.length < 4) {
+    return unavailable(
+      `Need at least 4 distinct mapped 10–20 scalp electrodes in the current window (found ${electrodes.length}; check band vs Nyquist).`,
+    );
+  }
+
+  // Verify non-degenerate spatial spread.
+  let maxDistSq = 0;
+  for (let i = 0; i < electrodes.length; i++) {
+    for (let j = i + 1; j < electrodes.length; j++) {
+      const dx = electrodes[i].x - electrodes[j].x;
+      const dy = electrodes[i].y - electrodes[j].y;
+      const d2 = dx * dx + dy * dy;
+      if (d2 > maxDistSq) maxDistSq = d2;
+    }
+  }
+  if (Math.sqrt(maxDistSq) < 0.35) {
+    return unavailable("Mapped electrodes lack sufficient spatial spread for 2D scalp interpolation.");
+  }
+
+  const valuesDb = new Float64Array(gridSize * gridSize);
+  valuesDb.fill(Number.NaN);
+  let minDb = Infinity;
+  let maxDb = -Infinity;
+  const eps2 = 0.04; // smooth regularization kernel
+
+  for (let row = 0; row < gridSize; row++) {
+    // row 0 = anterior (+1), row gridSize-1 = posterior (-1)
+    const y = 1 - (2 * (row + 0.5)) / gridSize;
+    for (let col = 0; col < gridSize; col++) {
+      // col 0 = left (-1), col gridSize-1 = right (+1)
+      const x = -1 + (2 * (col + 0.5)) / gridSize;
+      if (x * x + y * y > 1.0) continue;
+
+      let wSum = 0;
+      let valSum = 0;
+      for (const el of electrodes) {
+        const dx = x - el.x;
+        const dy = y - el.y;
+        const w = 1 / (dx * dx + dy * dy + eps2);
+        wSum += w;
+        valSum += w * el.dbUv2;
+      }
+      const v = wSum > 0 ? valSum / wSum : Number.NaN;
+      valuesDb[row * gridSize + col] = v;
+      if (Number.isFinite(v)) {
+        if (v < minDb) minDb = v;
+        if (v > maxDb) maxDb = v;
+      }
+    }
+  }
+
+  if (!Number.isFinite(minDb) || !Number.isFinite(maxDb)) {
+    minDb = 0;
+    maxDb = 1;
+  } else if (Math.abs(maxDb - minDb) < 1e-6) {
+    minDb -= 1;
+    maxDb += 1;
+  }
+
+  return {
+    available: true,
+    sparseWarning: electrodes.length < 8
+      ? `Sparse montage (${electrodes.length} electrodes): interpolated regions are approximate.`
+      : undefined,
+    gridSize,
+    valuesDb,
+    minDb,
+    maxDb,
+    electrodes,
+    montage,
+    band,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Lossless BIDS *_events.tsv Editor Model (Wave G)
+// ---------------------------------------------------------------------------
+
+export interface LosslessBidsEventRow {
+  id: number;
+  /** Original raw line preserved verbatim when untouched. */
+  rawLine?: string;
+  /** Parsed columns (maintained for edited/added rows). */
+  cols: string[];
+  onsetSec?: number;
+  durationSec: number;
+  label: string;
+  editable: boolean;
+  dirty: boolean;
+}
+
+function sanitizeTsvCell(text: string): string {
+  return text.replace(/[\t\r\n]+/g, " ").trim() || "n/a";
+}
+
+/**
+ * Lossless BIDS `*_events.tsv` document model that preserves exact raw headers,
+ * column order, unknown columns, untouched rows (including `n/a` rows), BOM,
+ * and CRLF/LF line endings. Refuses saving when truncated or malformed.
+ */
+export class LosslessBidsEventsModel {
+  readonly headers: string[];
+  readonly lineEnding: "\r\n" | "\n";
+  readonly hasBom: boolean;
+  readonly hadTrailingNewline: boolean;
+  readonly onsetIdx: number;
+  readonly durationIdx: number;
+  readonly labelIdx: number;
+  readonly readOnlyReason?: string;
+
+  private _rows: LosslessBidsEventRow[] = [];
+  private _nextId = 1;
+  private _dirty = false;
+
+  private constructor(init: {
+    headers: string[];
+    lineEnding: "\r\n" | "\n";
+    hasBom: boolean;
+    hadTrailingNewline: boolean;
+    onsetIdx: number;
+    durationIdx: number;
+    labelIdx: number;
+    readOnlyReason?: string;
+    rows: LosslessBidsEventRow[];
+    nextId: number;
+  }) {
+    this.headers = init.headers;
+    this.lineEnding = init.lineEnding;
+    this.hasBom = init.hasBom;
+    this.hadTrailingNewline = init.hadTrailingNewline;
+    this.onsetIdx = init.onsetIdx;
+    this.durationIdx = init.durationIdx;
+    this.labelIdx = init.labelIdx;
+    this.readOnlyReason = init.readOnlyReason;
+    this._rows = init.rows;
+    this._nextId = init.nextId;
+  }
+
+  static createEmpty(): LosslessBidsEventsModel {
+    return new LosslessBidsEventsModel({
+      headers: ["onset", "duration", "trial_type"],
+      lineEnding: "\n",
+      hasBom: false,
+      hadTrailingNewline: true,
+      onsetIdx: 0,
+      durationIdx: 1,
+      labelIdx: 2,
+      rows: [],
+      nextId: 1,
+    });
+  }
+
+  static parse(rawText: string, options: { byteTruncated?: boolean } = {}): LosslessBidsEventsModel {
+    const hasBom = rawText.charCodeAt(0) === 0xfeff;
+    const text = hasBom ? rawText.slice(1) : rawText;
+    const lineEnding: "\r\n" | "\n" = text.includes("\r\n") ? "\r\n" : "\n";
+    const hadTrailingNewline = text.endsWith("\n");
+    const rawLines = text.split(/\r?\n/);
+    if (hadTrailingNewline && rawLines.length > 0 && rawLines[rawLines.length - 1] === "") {
+      rawLines.pop();
+    }
+
+    if (rawLines.length === 0 || !rawLines[0].trim()) {
+      return new LosslessBidsEventsModel({
+        headers: ["onset", "duration", "trial_type"],
+        lineEnding,
+        hasBom,
+        hadTrailingNewline: true,
+        onsetIdx: 0,
+        durationIdx: 1,
+        labelIdx: 2,
+        readOnlyReason: "Malformed events.tsv: empty file or missing header row.",
+        rows: [],
+        nextId: 1,
+      });
+    }
+
+    const headers = rawLines[0].split("\t");
+    const lower = headers.map((h) => h.trim().toLowerCase());
+    const onsetIdx = lower.indexOf("onset");
+    const durationIdx = lower.indexOf("duration");
+    const labelIdx =
+      lower.indexOf("trial_type") >= 0
+        ? lower.indexOf("trial_type")
+        : lower.indexOf("value") >= 0
+          ? lower.indexOf("value")
+          : lower.indexOf("event_type") >= 0
+            ? lower.indexOf("event_type")
+            : lower.indexOf("description");
+
+    let readOnlyReason: string | undefined;
+    if (options.byteTruncated) {
+      readOnlyReason = `Events file exceeds ${MAX_BIDS_EVENTS_BYTES / (1024 * 1024)} MiB; opened read-only to prevent truncation on save.`;
+    } else if (onsetIdx < 0) {
+      readOnlyReason = "Malformed events.tsv: missing required 'onset' column.";
+    }
+
+    const rows: LosslessBidsEventRow[] = [];
+    let nextId = 1;
+    for (let i = 1; i < rawLines.length; i++) {
+      const rawLine = rawLines[i];
+      if (!rawLine) {
+        rows.push({
+          id: nextId++,
+          rawLine,
+          cols: [],
+          durationSec: 0,
+          label: "",
+          editable: false,
+          dirty: false,
+        });
+        continue;
+      }
+      if (rows.length >= MAX_BIDS_EVENTS_ROWS) {
+        readOnlyReason ??= `Events file exceeds ${MAX_BIDS_EVENTS_ROWS.toLocaleString()} rows; opened read-only to prevent truncation on save.`;
+        break;
+      }
+      const cols = rawLine.split("\t");
+      const onsetRaw = onsetIdx >= 0 ? (cols[onsetIdx] ?? "").trim() : "";
+      const onsetNum = onsetRaw && onsetRaw.toLowerCase() !== "n/a" ? Number(onsetRaw) : Number.NaN;
+      const onsetSec = Number.isFinite(onsetNum) ? onsetNum : undefined;
+
+      let durationSec = 0;
+      if (durationIdx >= 0) {
+        const durRaw = (cols[durationIdx] ?? "").trim();
+        if (durRaw && durRaw.toLowerCase() !== "n/a") {
+          const parsedDur = Number(durRaw);
+          if (Number.isFinite(parsedDur) && parsedDur > 0) durationSec = parsedDur;
+        }
+      }
+
+      let label = "event";
+      if (labelIdx >= 0) {
+        const rawLbl = (cols[labelIdx] ?? "").trim();
+        if (rawLbl && rawLbl.toLowerCase() !== "n/a") label = rawLbl;
+      }
+
+      rows.push({
+        id: nextId++,
+        rawLine,
+        cols,
+        onsetSec,
+        durationSec,
+        label,
+        editable: onsetSec !== undefined,
+        dirty: false,
+      });
+    }
+
+    return new LosslessBidsEventsModel({
+      headers,
+      lineEnding,
+      hasBom,
+      hadTrailingNewline,
+      onsetIdx,
+      durationIdx,
+      labelIdx,
+      readOnlyReason,
+      rows,
+      nextId,
+    });
+  }
+
+  get canSave(): boolean {
+    return !this.readOnlyReason;
+  }
+
+  get dirty(): boolean {
+    return this._dirty;
+  }
+
+  markSaved(): void {
+    this._dirty = false;
+  }
+
+  /** Returns all numeric-onset events sorted by onset for timeline display/editing. */
+  events(): (ParsedBidsEvent & { id: number })[] {
+    const out: (ParsedBidsEvent & { id: number })[] = [];
+    for (const r of this._rows) {
+      if (r.onsetSec === undefined) continue;
+      out.push({
+        id: r.id,
+        onsetSec: r.onsetSec,
+        durationSec: r.durationSec,
+        label: r.label,
+        source: "bids",
+      });
+    }
+    out.sort((a, b) => a.onsetSec - b.onsetSec || a.id - b.id);
+    return out;
+  }
+
+  addEvent(onsetSec: number, durationSec: number, label: string): number {
+    if (!this.canSave) throw new Error(this.readOnlyReason);
+    if (!Number.isFinite(onsetSec) || onsetSec < 0) throw new Error("Event onset must be a finite non-negative number.");
+    const safeDur = Number.isFinite(durationSec) && durationSec >= 0 ? durationSec : 0;
+    const safeLabel = sanitizeTsvCell(label);
+
+    const cols = new Array<string>(this.headers.length).fill("n/a");
+    cols[this.onsetIdx] = Number(onsetSec.toFixed(4)).toString();
+    if (this.durationIdx >= 0) cols[this.durationIdx] = Number(safeDur.toFixed(4)).toString();
+    if (this.labelIdx >= 0) cols[this.labelIdx] = safeLabel;
+
+    const id = this._nextId++;
+    this._rows.push({
+      id,
+      cols,
+      onsetSec,
+      durationSec: safeDur,
+      label: safeLabel,
+      editable: true,
+      dirty: true,
+    });
+    this._dirty = true;
+    return id;
+  }
+
+  updateEvent(id: number, patch: { onsetSec?: number; durationSec?: number; label?: string }): boolean {
+    if (!this.canSave) throw new Error(this.readOnlyReason);
+    const row = this._rows.find((r) => r.id === id);
+    if (!row || !row.editable) return false;
+
+    const nextCols = row.cols.slice();
+    while (nextCols.length < this.headers.length) nextCols.push("n/a");
+
+    if (patch.onsetSec !== undefined) {
+      if (!Number.isFinite(patch.onsetSec) || patch.onsetSec < 0) {
+        throw new Error("Event onset must be a finite non-negative number.");
+      }
+      row.onsetSec = patch.onsetSec;
+      nextCols[this.onsetIdx] = Number(patch.onsetSec.toFixed(4)).toString();
+    }
+    if (patch.durationSec !== undefined) {
+      const d = Number.isFinite(patch.durationSec) && patch.durationSec >= 0 ? patch.durationSec : 0;
+      row.durationSec = d;
+      if (this.durationIdx >= 0) nextCols[this.durationIdx] = Number(d.toFixed(4)).toString();
+    }
+    if (patch.label !== undefined) {
+      const lbl = sanitizeTsvCell(patch.label);
+      row.label = lbl;
+      if (this.labelIdx >= 0) nextCols[this.labelIdx] = lbl;
+    }
+
+    row.cols = nextCols;
+    row.rawLine = undefined; // force serialization from updated cols while preserving untouched columns
+    row.dirty = true;
+    this._dirty = true;
+    return true;
+  }
+
+  deleteEvent(id: number): boolean {
+    if (!this.canSave) throw new Error(this.readOnlyReason);
+    const idx = this._rows.findIndex((r) => r.id === id);
+    if (idx < 0) return false;
+    this._rows.splice(idx, 1);
+    this._dirty = true;
+    return true;
+  }
+
+  serialize(): string {
+    if (!this.canSave) throw new Error(this.readOnlyReason);
+    const lines: string[] = [this.headers.join("\t")];
+    for (const r of this._rows) {
+      if (!r.dirty && r.rawLine !== undefined) {
+        lines.push(r.rawLine);
+      } else {
+        lines.push(r.cols.join("\t"));
+      }
+    }
+    const body = lines.join(this.lineEnding) + (this.hadTrailingNewline ? this.lineEnding : "");
+    return this.hasBom ? `\ufeff${body}` : body;
+  }
+}

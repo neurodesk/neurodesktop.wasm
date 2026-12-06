@@ -2,9 +2,9 @@ import type { CvmfsActivity } from "./activity.ts";
 import { md5 } from "@noble/hashes/legacy.js";
 import type { Database, SqlJsStatic, SqlValue } from "sql.js";
 import type { Fs, FsAttr, FsDirEntry, FsFile, FsFileType, FsOpenFlags } from "unkernel";
-import { verifiedSnapshot, type Snapshot } from "./manifest.ts";
+import { verifiedSnapshotWithBundle, verifySnapshotBundle, type Snapshot } from "./manifest.ts";
 import { parallel, type DiskCache } from "./cache.ts";
-import { checkedHash, MAX_OBJECT_BYTES, ObjectStore } from "./objects.ts";
+import { checkedHash, isCvmfsTransportError, MAX_OBJECT_BYTES, objectKey, ObjectStore } from "./objects.ts";
 
 const NESTED_MOUNT = 2;
 const NESTED_ROOT = 32;
@@ -124,6 +124,7 @@ export interface CvmfsOptions {
 /** Read-only CVMFS revision served through Unkernel's host filesystem interface. */
 export class Cvmfs implements Fs {
   readonly snapshot: Snapshot;
+  readonly offline: boolean;
   private readonly sqlite: SqlJsStatic;
   private readonly store: ObjectStore;
   private readonly catalogs = new Map<string, Catalog>();
@@ -136,8 +137,15 @@ export class Cvmfs implements Fs {
   private readonly notifiedBuilds = new Set<string>();
   private readonly onContainerLoading?: (build: string) => void;
 
-  private constructor(snapshot: Snapshot, sqlite: SqlJsStatic, store: ObjectStore, onContainerLoading?: (build: string) => void) {
+  private constructor(
+    snapshot: Snapshot,
+    sqlite: SqlJsStatic,
+    store: ObjectStore,
+    onContainerLoading?: (build: string) => void,
+    offline = false,
+  ) {
     this.snapshot = snapshot;
+    this.offline = offline;
     this.sqlite = sqlite;
     this.store = store;
     this.onContainerLoading = onContainerLoading;
@@ -162,21 +170,102 @@ export class Cvmfs implements Fs {
     });
     if (!mirrors.length) throw new Error("Specify at least one CVMFS mirror");
     const failures: Error[] = [];
+    let allTransportErrors = true;
     for (const mirror of mirrors) {
       let filesystem: Cvmfs | undefined;
       try {
-        const snapshot = await verifiedSnapshot(mirror, options.repository, options.masterKey, fetcher, options.activity);
+        const { snapshot, bundle } = await verifiedSnapshotWithBundle(
+          mirror,
+          options.repository,
+          options.masterKey,
+          fetcher,
+          options.activity,
+        );
         const store = new ObjectStore([mirror, ...mirrors.filter((url) => url !== mirror)], fetcher, options.activity, options.disk);
-        filesystem = new Cvmfs(snapshot, options.sqlite, store, options.onContainerLoading);
+        filesystem = new Cvmfs(snapshot, options.sqlite, store, options.onContainerLoading, false);
         const root = await filesystem.getattr("/");
         if (root.type !== "dir") throw new Error("CVMFS root is not a directory");
+        if (options.disk) {
+          await options.disk.writeSnapshot(
+            {
+              revision: snapshot.revision,
+              savedAt: Date.now(),
+              manifestBytes: bundle.manifestBytes,
+              whitelistBytes: bundle.whitelistBytes,
+              certificateObjectBytes: bundle.certificateObjectBytes,
+            },
+            objectKey(snapshot.rootCatalog, "C", 0),
+            { requirePinStored: true },
+          ).catch(() => {});
+        }
         return filesystem;
       } catch (error) {
         filesystem?.close();
+        if (!isCvmfsTransportError(error)) allTransportErrors = false;
         failures.push(new Error(`${mirror}: ${error instanceof Error ? error.message : String(error)}`, { cause: error }));
       }
     }
+
+    // Mirror-unreachable offline fallback: ONLY when every mirror failed due to
+    // transport/network errors, and ONLY after re-verifying the raw signed
+    // snapshot bundle (including whitelist expiry & certificate hash).
+    if (allTransportErrors && options.disk) {
+      const stored = await options.disk.readSnapshot().catch(() => undefined);
+      if (stored) {
+        let offlineFs: Cvmfs | undefined;
+        try {
+          const snapshot = await verifySnapshotBundle(stored, options.repository, options.masterKey);
+          const store = new ObjectStore([], fetcher, options.activity, options.disk);
+          offlineFs = new Cvmfs(snapshot, options.sqlite, store, options.onContainerLoading, true);
+          const root = await offlineFs.getattr("/");
+          if (root.type !== "dir") throw new Error("Cached CVMFS root is not a directory");
+          return offlineFs;
+        } catch (error) {
+          offlineFs?.close();
+          failures.push(new Error(`offline cache: ${error instanceof Error ? error.message : String(error)}`, { cause: error }));
+        }
+      }
+    }
+
     throw new AggregateError(failures, `Could not open ${options.repository}. ${failures.map((error) => error.message).join(". ")}`);
+  }
+
+  /**
+   * Best-effort pre-warm and pin of lightweight CVMFS metadata objects
+   * (root catalog, `/containers` catalog, optional `commands.txt`) so a locally
+   * saved `.simg` image can still be discovered and launched when CVMFS mirrors
+   * are unreachable.
+   */
+  async warmOfflineMetadata(build?: string): Promise<void> {
+    if (this.closed || !this.store.disk) return;
+    const keysToPin = new Set<string>([objectKey(this.snapshot.rootCatalog, "C", 0)]);
+    const pinCatalogFor = async (path: string) => {
+      try {
+        const resolved = await this.lookup(path);
+        keysToPin.add(objectKey(resolved.hash, "C", 0));
+      } catch {}
+    };
+    const warmAndPinFile = async (path: string) => {
+      try {
+        const resolved = await this.lookup(path);
+        keysToPin.add(objectKey(resolved.hash, "C", 0));
+        if (fileType(resolved.node.mode) !== "file") return;
+        const compression = (resolved.node.flags >> 11) & 7;
+        const chunked = (resolved.node.flags & CHUNKED) !== 0;
+        const chunks = await this.catalog(resolved.hash, resolved.root, (db) => fileChunks(db, path, resolved.node));
+        for (const chunk of chunks) {
+          await this.store.get(path, chunk.hash, chunked ? "P" : "", compression);
+          keysToPin.add(objectKey(chunk.hash, chunked ? "P" : "", compression));
+        }
+      } catch {}
+    };
+    await pinCatalogFor("/containers");
+    await this.readdir("/containers").catch(() => {});
+    await warmAndPinFile("/neurocommand/neurodesk/apps.json");
+    if (build && arm64Build.test(build)) {
+      await warmAndPinFile(`/containers/${build}/commands.txt`);
+    }
+    await this.store.disk.pin([...keysToPin]).catch(() => {});
   }
 
   private async catalog<T>(hash: string, root: string, query: (db: Database) => T): Promise<T> {

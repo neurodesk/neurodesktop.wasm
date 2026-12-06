@@ -68,6 +68,7 @@ jobs:
         run: |
           npm --prefix jupyter run check
           npm run check
+          npm run smoke:memory-fs
           npm run smoke:cache
           npm run smoke:archive
           npm run smoke:eeg
@@ -76,8 +77,9 @@ jobs:
           npm run build:jupyter
           npx vite build
           node scripts/check-bundles.mjs
-      - name: Run hermetic Playwright smoke suite (--skip-vm)
+      - name: Run hermetic Playwright smoke suite (--skip-vm + subpath isolation)
         run: |
+          python scripts/smoke-isolation.py
           python scripts/smoke-jupyter.py --skip-vm --trace-dir test-artifacts/smoke-fast
       - name: Upload failure trace and logs
         if: failure()

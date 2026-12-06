@@ -124,6 +124,55 @@ export interface BridgeOpenNeuroListing {
   truncated: boolean;
 }
 
+export interface BridgeConnectorProgress {
+  loaded: number;
+  total: number;
+}
+
+export interface BridgePublicS3Preset {
+  label: string;
+  bucketUrl: string;
+  prefix: string;
+}
+
+export interface BridgePublicS3File {
+  key: string;
+  relPath: string;
+  size: number;
+  lastModified?: string;
+}
+
+export interface BridgePublicS3Listing {
+  bucketUrl: string;
+  bucketName: string;
+  prefix: string;
+  files: BridgePublicS3File[];
+  truncated: boolean;
+}
+
+export interface BridgeZenodoRecord {
+  id: string;
+  title: string;
+  doi?: string;
+  description: string;
+  fileCount: number;
+  totalBytes: number;
+}
+
+export interface BridgeZenodoFile {
+  key: string;
+  size: number;
+  checksum?: string;
+  downloadUrl: string;
+}
+
+export interface BridgeZenodoListing {
+  id: string;
+  title: string;
+  doi?: string;
+  files: BridgeZenodoFile[];
+}
+
 export interface BridgeToolInput {
   id: string;
   name: string;
@@ -307,7 +356,31 @@ export interface NeurodeskBridge {
   guestPortUrl(port: number, path?: string): Promise<string>;
   searchOpenNeuro(query: string): Promise<BridgeOpenNeuroDataset[]>;
   listOpenNeuroDataset(id: string): Promise<BridgeOpenNeuroListing>;
-  downloadOpenNeuroFile(id: string, relPath: string, s3Key?: string): Promise<string>;
+  downloadOpenNeuroFile(
+    id: string,
+    relPath: string,
+    s3Key?: string,
+    onProgress?: (progress: BridgeConnectorProgress) => void,
+    registerCancel?: (cancel: () => void) => void,
+  ): Promise<string>;
+  publicS3Presets(): BridgePublicS3Preset[];
+  listPublicS3(bucketUrl: string, prefix?: string): Promise<BridgePublicS3Listing>;
+  downloadPublicS3File(
+    bucketUrl: string,
+    key: string,
+    destPath?: string,
+    onProgress?: (progress: BridgeConnectorProgress) => void,
+    registerCancel?: (cancel: () => void) => void,
+  ): Promise<string>;
+  searchZenodo(query: string): Promise<BridgeZenodoRecord[]>;
+  listZenodoRecord(recordId: string): Promise<BridgeZenodoListing>;
+  downloadZenodoFile(
+    recordId: string,
+    filename: string,
+    downloadUrl: string,
+    onProgress?: (progress: BridgeConnectorProgress) => void,
+    registerCancel?: (cancel: () => void) => void,
+  ): Promise<string>;
   inspectLocalBids(dirPath: string): Promise<BridgeBidsInspection>;
   subscribeCrosshair(listener: (msg: BridgeCrosshairSyncMessage) => void): () => void;
   broadcastCrosshair(msg: BridgeCrosshairSyncMessage): void;
@@ -325,6 +398,7 @@ export interface NeurodeskBridge {
     values: Record<string, string | number | boolean | undefined>,
     onOutput?: (text: string) => void,
     registerCancel?: (cancel: () => void) => void,
+    options?: { stageOutputs?: boolean },
   ): Promise<BridgeToolRunResult>;
   tutorials(): BridgeTutorial[];
   installTutorial(id: string): Promise<string>;

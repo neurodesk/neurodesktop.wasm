@@ -1,7 +1,7 @@
 import { ExtensionHostKind, registerExtension } from "@codingame/monaco-vscode-api/extensions";
 import initSqlJs from "sql.js";
 import sqliteWasm from "sql.js/dist/sql-wasm.wasm?url";
-import { MemoryFs } from "unkernel/web";
+import { LocalMemoryFs } from "../storage/memory-fs.ts";
 import * as vscode from "vscode";
 import { formatSize, Workspace } from "../app/files.ts";
 import { bootContainerKernel } from "../container/boot.ts";
@@ -40,7 +40,7 @@ installPreloadRecovery();
 const EXAMPLE = "https://niivue.github.io/niivue-demo-images/mni152.nii.gz";
 const DEFAULT_TOOL = "niimath";
 
-const workspace = new Workspace(new MemoryFs());
+const workspace = new Workspace(new LocalMemoryFs());
 const files = new WorkspaceProvider(workspace);
 
 function errorText(error: unknown): string {
@@ -435,8 +435,12 @@ reportTraffic = (stats) => {
 
 const started = performance.now();
 runtime.then((ready) => {
-  status.text = `$(vm-active) CVMFS revision ${ready.cvmfs.snapshot.revision}`;
-  status.tooltip = `Container runtime ready in ${((performance.now() - started) / 1000).toFixed(1)} s. Click for the kernel log.`;
+  status.text = ready.cvmfs.offline
+    ? `$(cloud-offline) Offline (cached CVMFS r${ready.cvmfs.snapshot.revision})`
+    : `$(vm-active) CVMFS revision ${ready.cvmfs.snapshot.revision}`;
+  status.tooltip = ready.cvmfs.offline
+    ? `CVMFS mirrors unreachable — running from cryptographically verified cached snapshot r${ready.cvmfs.snapshot.revision}. Click for the kernel log.`
+    : `Container runtime ready in ${((performance.now() - started) / 1000).toFixed(1)} s. Click for the kernel log.`;
 }, (error) => {
   status.text = "$(error) Container runtime failed";
   status.tooltip = errorText(error);
