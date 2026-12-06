@@ -304,7 +304,7 @@ def write_workspace_text(page: Page, rel_path: str, text: str) -> None:
 
 
 def test_niivue_analysis_and_sync(page: Page, lab: Frame) -> None:
-    print("[1/5] Testing NiiVue 4D time-series, zero-slope scaling, drawn-ROI stats, overlay frame isolation, and oblique mouse sync…")
+    print("[1/6] Testing NiiVue 4D time-series, zero-slope scaling, drawn-ROI stats, overlay frame isolation, and oblique mouse sync…")
     write_workspace_bytes(page, "synth_4d.nii", make_synthetic_4d_nifti())
     write_workspace_bytes(page, "synth_oblique.nii", make_oblique_nifti())
     write_workspace_bytes(page, "zero_slope.nii", make_zero_slope_nifti())
@@ -471,7 +471,7 @@ def test_niivue_analysis_and_sync(page: Page, lab: Frame) -> None:
 
 
 def test_local_bids_inspector(page: Page, lab: Frame) -> None:
-    print("[2/5] Testing Local BIDS Metadata Inspector (inheritance, ambiguity, derivatives skip, partial workspace)…")
+    print("[2/6] Testing Local BIDS Metadata Inspector (inheritance, ambiguity, derivatives skip, partial workspace)…")
     write_workspace_text(page, "bids_smoke/bold.json", json.dumps({"RepetitionTime": 2.0, "TaskName": "rest"}))
     write_workspace_bytes(page, "bids_smoke/sub-01/func/sub-01_task-rest_bold.nii.gz", b"\x1f\x8b\x08\x00")
     write_workspace_bytes(page, "bids_smoke/sub-01/dwi/sub-01_dwi.nii.gz", b"\x1f\x8b\x08\x00")
@@ -525,7 +525,7 @@ def test_local_bids_inspector(page: Page, lab: Frame) -> None:
 
 
 def test_boutiques_descriptors(page: Page) -> None:
-    print("[3/5] Testing expanded Boutiques tool descriptors (FLIRT, FAST, BET, niimath, dcm2niix)…")
+    print("[3/6] Testing expanded Boutiques tool descriptors (FLIRT, FAST, BET, niimath, dcm2niix)…")
     result = page.evaluate(
         """() => {
           const descs = window.__neurodesk.toolDescriptors();
@@ -573,7 +573,7 @@ def test_boutiques_descriptors(page: Page) -> None:
 
 
 def test_pinning_and_container_stdin(page: Page, lab: Frame, skip_vm: bool) -> None:
-    print("[4/5] Testing per-notebook container pinning (metadata.neurodesk)…")
+    print("[4/6] Testing per-notebook container pinning (metadata.neurodesk)…")
     nb_base = {
         "cells": [
             {
@@ -627,7 +627,7 @@ def test_pinning_and_container_stdin(page: Page, lab: Frame, skip_vm: bool) -> N
         print("  ⚠ Skipping live Linux VM / CVMFS kernel tests (--skip-vm set)")
         return
 
-    print("[5/5] Testing live Container kernel: pinned fallback + input() + getpass() + interrupt/stray reply…")
+    print("[5/6] Testing live Container kernel: pinned fallback + input() + getpass() + interrupt/stray reply…")
     # Select a non-fsl container in the top bar (or verify pinned_fsl.ipynb still resolves to fsl!)
     page.evaluate("() => window.__neurodesk.selectContainer('niimath')")
 
@@ -785,6 +785,340 @@ def test_pinning_and_container_stdin(page: Page, lab: Frame, skip_vm: bool) -> N
     print("  ✓ Pinned container fallback, input(), getpass(), interrupt recovery, allow_stdin=False, and complete/inspect passed")
 
 
+def test_opfs_and_cvmfs_budget(
+    page: Page,
+    lab: Frame,
+    base_url: str,
+    on_console: object,
+    page_errors: list[str],
+    skip_vm: bool,
+) -> None:
+    print("[6/6] Testing CVMFS budget UI, OPFS reload persistence, two-tab writer lock, and cross-view handoff…")
+
+    # 1. CVMFS Cache Budget selector & "Prune now" in JupyterLite Storage sidebar
+    if not lab.locator(".nd-tools-panel").first.is_visible():
+        lab.locator("[title='Neurodesk Tools & Modules']").first.click()
+    storage_details = lab.locator(".nd-tools-panel details:has(summary:has-text('Storage & CVMFS Cache'))").first
+    storage_details.locator("summary").click()
+    budget_select = storage_details.locator("#nd-cvmfs-budget")
+    budget_select.wait_for(state="visible", timeout=10000)
+
+    budget_select.select_option("1g")
+    page.wait_for_timeout(200)
+    st_1g = page.evaluate("() => window.__neurodesk.storageInfo()")
+    assert st_1g["cvmfsBudgetPreset"] == "1g", f"Expected budget preset 1g, got {st_1g}"
+    assert st_1g["cvmfsBudgetBytes"] == 1024 ** 3, f"Expected 1 GiB budget, got {st_1g}"
+
+    budget_select.select_option("unlimited")
+    page.wait_for_timeout(200)
+    st_unlim = page.evaluate("() => window.__neurodesk.storageInfo()")
+    assert st_unlim["cvmfsBudgetPreset"] == "unlimited", f"Expected unlimited preset, got {st_unlim}"
+    assert st_unlim.get("cvmfsBudgetBytes") is None, f"Expected undefined budget bytes for unlimited, got {st_unlim}"
+
+    budget_select.select_option("auto")
+    page.wait_for_timeout(200)
+    storage_details.locator("button:has-text('Prune now')").click()
+    page.wait_for_timeout(300)
+    panel_txt = storage_details.inner_text()
+    assert ("Pruned " in panel_txt) or ("already within budget" in panel_txt), (
+        f"Expected prune confirmation in storage panel: {panel_txt!r}"
+    )
+
+    # 2. OPFS reload persistence (including user file literally named `.neurodesk-symlinks.json`)
+    write_workspace_text(page, "opfs_roundtrip/note.txt", "hello-from-jupyter")
+    write_workspace_text(page, ".neurodesk-symlinks.json", "user-owned-manifest")
+    st_enabled = page.evaluate("() => window.__neurodesk.setPersistData(true)")
+    assert st_enabled["opfsState"] == "writing" and st_enabled["persistEnabled"] is True, (
+        f"Expected OPFS writing state after enable: {st_enabled}"
+    )
+    # Refresh Storage panel and confirm read-only banner stays truly hidden in writer mode!
+    storage_details.locator("button:has-text('Refresh')").click()
+    page.wait_for_timeout(200)
+    assert storage_details.locator("[data-testid='opfs-readonly-banner']").is_visible() is False, (
+        "Read-only lock banner must NOT be visible in writer mode"
+    )
+    write_workspace_text(page, "opfs_roundtrip/after_enable.txt", "incremental-write")
+    if not skip_vm:
+        link_ok = page.evaluate(
+            """async () => {
+              const build = await window.__neurodesk.resolveBuild('fsl');
+              const k = await window.__neurodesk.startKernel(build, '');
+              try {
+                const st = await k.execute(
+                  "import os; os.symlink('note.txt', '/data/opfs_roundtrip/link_to_note.txt')",
+                  () => {},
+                );
+                return st === 'ok';
+              } finally {
+                k.shutdown();
+              }
+            }"""
+        )
+        assert link_ok is True, "Failed to create test symlink in /data/opfs_roundtrip"
+    page.evaluate("() => window.__neurodesk.flushPersistData()")
+
+    # Reload jupyter.html and verify files, symlinks, and user `.neurodesk-symlinks.json` survive cleanly
+    page.reload(wait_until="domcontentloaded", timeout=60000)
+    lab = wait_for_jupyter_frame(page, timeout_s=60.0)
+    reloaded = page.evaluate(
+        """async (checkLink) => {
+          const dec = new TextDecoder();
+          const info = await window.__neurodesk.storageInfo();
+          const note = dec.decode(await window.__neurodesk.read('opfs_roundtrip/note.txt'));
+          const inc = dec.decode(await window.__neurodesk.read('opfs_roundtrip/after_enable.txt'));
+          const userMeta = dec.decode(await window.__neurodesk.read('.neurodesk-symlinks.json'));
+          let linkStat = null;
+          if (checkLink) {
+            linkStat = await window.__neurodesk.stat('opfs_roundtrip/link_to_note.txt');
+          }
+          return { info, note, inc, userMeta, linkStat };
+        }""",
+        not skip_vm,
+    )
+    assert reloaded["info"]["opfsState"] == "writing", f"Expected writing state after reload: {reloaded['info']}"
+    assert reloaded["note"] == "hello-from-jupyter", f"Reload lost note.txt: {reloaded}"
+    assert reloaded["inc"] == "incremental-write", f"Reload lost incremental file: {reloaded}"
+    assert reloaded["userMeta"] == "user-owned-manifest", f"v2 OPFS collided with user .neurodesk-symlinks.json: {reloaded}"
+    if not skip_vm:
+        assert reloaded["linkStat"] and reloaded["linkStat"].get("symlink") is True, (
+            f"Reload lost symlink in OPFS v2 meta.json: {reloaded['linkStat']}"
+        )
+
+    # 3. Two-tab single-writer lock + read-only banner + read-only tab cannot clobber writer
+    page2 = page.context.new_page()
+    page2.on("console", on_console)
+    page2.on("pageerror", lambda err: page_errors.append(str(err)))
+    try:
+        page2.goto(base_url, wait_until="domcontentloaded", timeout=60000)
+        lab2 = wait_for_jupyter_frame(page2, timeout_s=60.0)
+        tab2 = page2.evaluate(
+            """async () => {
+              const dec = new TextDecoder();
+              const info = await window.__neurodesk.storageInfo();
+              const note = dec.decode(await window.__neurodesk.read('opfs_roundtrip/note.txt'));
+              const noteEl = document.querySelector('#workspace-note')?.textContent || '';
+              await window.__neurodesk.write('tab2_should_not_persist.txt', new TextEncoder().encode('readonly'));
+              return { info, note, noteEl };
+            }"""
+        )
+        assert tab2["info"]["opfsState"] == "readonly", f"Expected second tab to be readonly: {tab2['info']}"
+        assert "not saving in this tab" in tab2["noteEl"].lower(), f"Expected read-only header note: {tab2['noteEl']!r}"
+        assert tab2["note"] == "hello-from-jupyter", f"Second tab failed to restore read-only snapshot: {tab2}"
+
+        # Confirm the read-only banner IS visible in Tab 2's Storage sidebar.
+        lab2.locator("[title='Neurodesk Tools & Modules']").first.click()
+        st2_details = lab2.locator(".nd-tools-panel details:has(summary:has-text('Storage & CVMFS Cache'))").first
+        st2_details.locator("summary").click()
+        st2_details.locator("[data-testid='opfs-readonly-banner']").wait_for(state="visible", timeout=10000)
+
+        # Writer Tab 1 updates note.txt and disables persistence (releasing lock).
+        write_workspace_text(page, "opfs_roundtrip/note.txt", "updated-by-writer")
+        page.evaluate("() => window.__neurodesk.flushPersistData()")
+        page.evaluate("() => window.__neurodesk.setPersistData(false)")
+
+        # Read-only Tab 2 MUST refuse to enable persistence (requiring reload) so it cannot clobber Tab 1!
+        ro_err = page2.evaluate(
+            """async () => {
+              try {
+                await window.__neurodesk.setPersistData(true);
+                return '';
+              } catch (e) {
+                return String(e?.message || e);
+              }
+            }"""
+        )
+        assert "reload" in ro_err.lower(), f"Expected read-only enable refusal asking to reload, got: {ro_err!r}"
+    finally:
+        page2.close()
+
+    # 3b. Stale revision guard: Tab 1 is disabled at rev R1; fresh Tab 3 writes rev R2; Tab 1 re-enable MUST refuse!
+    page3 = page.context.new_page()
+    page3.on("console", on_console)
+    page3.on("pageerror", lambda err: page_errors.append(str(err)))
+    try:
+        page3.goto(base_url, wait_until="domcontentloaded", timeout=60000)
+        wait_for_jupyter_frame(page3, timeout_s=60.0)
+        page3.evaluate("() => window.__neurodesk.setPersistData(true)")
+        write_workspace_text(page3, "opfs_roundtrip/tab3_newer.txt", "written-by-tab3")
+        page3.evaluate("() => window.__neurodesk.flushPersistData()")
+        page3.evaluate("() => window.__neurodesk.setPersistData(false)")
+    finally:
+        page3.close()
+
+    stale_err = page.evaluate(
+        """async () => {
+          try {
+            await window.__neurodesk.setPersistData(true);
+            return '';
+          } catch (e) {
+            return String(e?.message || e);
+          }
+        }"""
+    )
+    assert stale_err and ("newer changes" in stale_err.lower() or "reload" in stale_err.lower()), (
+        f"Expected stale-revision enable refusal, got: {stale_err!r}"
+    )
+
+    # 3c. Verify Tab 3's write survived stale Tab 1's refused enable, then test stale-clear guard:
+    #     Tab 1 (still disabled with prior _loadedRevision) MUST refuse if another tab clears OPFS!
+    page4 = page.context.new_page()
+    page4.on("console", on_console)
+    page4.on("pageerror", lambda err: page_errors.append(str(err)))
+    try:
+        page4.goto(base_url, wait_until="domcontentloaded", timeout=60000)
+        wait_for_jupyter_frame(page4, timeout_s=60.0)
+        page4.evaluate("() => window.__neurodesk.setPersistData(true)")
+        tab3_survived = page4.evaluate(
+            """async () => {
+              const dec = new TextDecoder();
+              return {
+                note: dec.decode(await window.__neurodesk.read('opfs_roundtrip/note.txt')),
+                tab3: dec.decode(await window.__neurodesk.read('opfs_roundtrip/tab3_newer.txt')),
+              };
+            }"""
+        )
+        assert tab3_survived["note"] == "updated-by-writer", f"Writer edit lost: {tab3_survived}"
+        assert tab3_survived["tab3"] == "written-by-tab3", f"Tab 3 newer edit lost: {tab3_survived}"
+        page4.evaluate("() => window.__neurodesk.clearOpfsData()")
+    finally:
+        page4.close()
+
+    cleared_err = page.evaluate(
+        """async () => {
+          try {
+            await window.__neurodesk.setPersistData(true);
+            return '';
+          } catch (e) {
+            return String(e?.message || e);
+          }
+        }"""
+    )
+    assert "cleared" in cleared_err.lower() and "reload" in cleared_err.lower(), (
+        f"Expected stale-clear enable refusal, got: {cleared_err!r}"
+    )
+    # Verify Tab 1 did NOT recreate OPFS data!
+    still_empty = page.evaluate("() => window.__neurodesk.storageInfo()")
+    assert still_empty["opfsFiles"] == 0, f"Stale tab recreated cleared OPFS data: {still_empty}"
+
+    # Reload Tab 1 cleanly and re-seed persisted state for the cross-view handoff test.
+    page.reload(wait_until="domcontentloaded", timeout=60000)
+    wait_for_jupyter_frame(page, timeout_s=60.0)
+    write_workspace_text(page, "opfs_roundtrip/note.txt", "updated-by-writer")
+    page.evaluate("() => window.__neurodesk.setPersistData(true)")
+
+    # 4. Cross-view handoff via View Switcher: jupyter.html -> containers.html (flushing dirty file automatically!)
+    write_workspace_text(page, "handoff_j2c.txt", "from-jupyter-to-containers")
+    page.locator("details.view-switcher summary").click()
+    page.locator("details.view-switcher .view-links a:has-text('Containers')").click()
+    page.wait_for_url("**/containers.html*", timeout=30000)
+
+    # Containers explorer should render persisted files restored BEFORE refresh()/start()
+    page.locator("#tree .row:has-text('handoff_j2c.txt')").wait_for(state="visible", timeout=30000)
+    page.locator("#tree .row:has-text('opfs_roundtrip')").wait_for(state="visible", timeout=30000)
+    containers_state = page.evaluate(
+        """() => ({
+          checked: document.querySelector('#persist-data')?.checked,
+          noteHidden: document.querySelector('#persist-note')?.hidden,
+          hasTab2File: document.querySelector('#tree')?.textContent?.includes('tab2_should_not_persist.txt') || false,
+        })"""
+    )
+    assert containers_state["checked"] is True, f"Expected Containers #persist-data checked: {containers_state}"
+    assert containers_state["noteHidden"] is True, f"Expected Containers to acquire writer lock (no readonly note): {containers_state}"
+    assert containers_state["hasTab2File"] is False, f"Read-only Tab 2 leaked a file into OPFS: {containers_state}"
+
+    # Switch back to JupyterLite via Containers' View Switcher
+    page.locator("details.view-switcher summary").click()
+    page.locator("details.view-switcher .view-links a:has-text('JupyterLite')").click()
+    page.wait_for_url("**/jupyter.html*", timeout=30000)
+    wait_for_jupyter_frame(page, timeout_s=60.0)
+    back_text = page.evaluate(
+        "async () => new TextDecoder().decode(await window.__neurodesk.read('handoff_j2c.txt'))"
+    )
+    assert back_text == "from-jupyter-to-containers", f"Cross-view return lost handoff_j2c.txt: {back_text!r}"
+
+    # 5. Legacy v1 migration fixture with BOTH user `files/` directory AND user `meta.json` file + legacy pref key
+    page.evaluate(
+        """async () => {
+          await window.__neurodesk.clearOpfsData();
+          const root = await navigator.storage.getDirectory();
+          const container = await root.getDirectoryHandle('neurodesk-opfs', { create: true });
+          const writeTxt = async (dir, name, txt) => {
+            const fh = await dir.getFileHandle(name, { create: true });
+            const w = await fh.createWritable();
+            await w.write(txt);
+            await w.close();
+          };
+          await writeTxt(container, 'active.txt', 'slot-a');
+          const slotA = await container.getDirectoryHandle('slot-a', { create: true });
+          const userFiles = await slotA.getDirectoryHandle('files', { create: true });
+          await writeTxt(userFiles, 'inside.txt', 'from-legacy-files-dir');
+          await writeTxt(slotA, 'meta.json', '{"userOwned":true}');
+          await writeTxt(slotA, 'top.txt', 'from-legacy-root');
+          await writeTxt(slotA, '.neurodesk-symlinks.json', JSON.stringify({ legacy_link: 'top.txt' }));
+          localStorage.removeItem('neurodesk.persistData');
+          localStorage.setItem('neurodesk.jupyter.persistData', '1');
+        }"""
+    )
+    page.reload(wait_until="domcontentloaded", timeout=60000)
+    wait_for_jupyter_frame(page, timeout_s=60.0)
+    migrated = page.evaluate(
+        """async () => {
+          const dec = new TextDecoder();
+          const info = await window.__neurodesk.storageInfo();
+          const inside = dec.decode(await window.__neurodesk.read('files/inside.txt'));
+          const userMeta = dec.decode(await window.__neurodesk.read('meta.json'));
+          const top = dec.decode(await window.__neurodesk.read('top.txt'));
+          const linkStat = await window.__neurodesk.stat('legacy_link');
+          const root = await navigator.storage.getDirectory();
+          const container = await root.getDirectoryHandle('neurodesk-opfs', { create: false });
+          const activePtr = (await (await (await container.getFileHandle('active.txt')).getFile()).text()).trim();
+          return {
+            info,
+            inside,
+            userMeta,
+            top,
+            linkStat,
+            activePtr,
+            newPref: localStorage.getItem('neurodesk.persistData'),
+            legacyPref: localStorage.getItem('neurodesk.jupyter.persistData'),
+          };
+        }"""
+    )
+    assert migrated["info"]["opfsState"] == "writing", f"Legacy v1 migration failed to enter writing: {migrated['info']}"
+    assert migrated["inside"] == "from-legacy-files-dir", f"Legacy files/ dir corrupted: {migrated}"
+    assert migrated["userMeta"] == '{"userOwned":true}', f"Legacy user meta.json corrupted: {migrated}"
+    assert migrated["top"] == "from-legacy-root", f"Legacy top-level file lost: {migrated}"
+    assert migrated["linkStat"].get("symlink") is True, f"Legacy symlink lost: {migrated}"
+    assert migrated["activePtr"].startswith("v2:"), f"Expected migrated v2 pointer in active.txt, got {migrated['activePtr']!r}"
+    assert migrated["newPref"] == "1" and migrated["legacyPref"] is None, f"Legacy pref migration failed: {migrated}"
+
+    # 6. Corrupt active.txt must enter error state, pause writes, and preserve user preference!
+    page.evaluate(
+        """async () => {
+          const root = await navigator.storage.getDirectory();
+          const container = await root.getDirectoryHandle('neurodesk-opfs', { create: false });
+          const fh = await container.getFileHandle('active.txt', { create: true });
+          const w = await fh.createWritable();
+          await w.write('corrupt-slot-value');
+          await w.close();
+        }"""
+    )
+    page.reload(wait_until="domcontentloaded", timeout=60000)
+    wait_for_jupyter_frame(page, timeout_s=60.0)
+    corrupt_state = page.evaluate(
+        """async () => ({
+          info: await window.__neurodesk.storageInfo(),
+          pref: localStorage.getItem('neurodesk.persistData'),
+        })"""
+    )
+    assert corrupt_state["info"]["opfsState"] == "error", f"Corrupt active.txt did not enter error state: {corrupt_state}"
+    assert corrupt_state["info"]["persistEnabled"] is False, f"Corrupt active.txt must pause writes: {corrupt_state}"
+    assert corrupt_state["pref"] == "1", f"Corrupt error must NOT wipe user preference: {corrupt_state}"
+
+    page.evaluate("() => window.__neurodesk.clearOpfsData()")
+    print("  ✓ CVMFS cache budget UI, OPFS reload/v1-migration/corrupt-pointer/stale-rev/two-tab-lock/cross-view handoff passed")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Playwright smoke suite for Neurodesk JupyterLite")
     parser.add_argument("--url", help="Existing jupyter.html URL (default: serve dist/ locally)")
@@ -832,6 +1166,7 @@ def main() -> int:
             test_local_bids_inspector(page, lab)
             test_boutiques_descriptors(page)
             test_pinning_and_container_stdin(page, lab, skip_vm=args.skip_vm)
+            test_opfs_and_cvmfs_budget(page, lab, url, on_console, page_errors, skip_vm=args.skip_vm)
 
             browser.close()
     finally:

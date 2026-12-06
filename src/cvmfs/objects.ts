@@ -106,9 +106,19 @@ export class ObjectStore {
     const key = objectKey(hash, suffix, compression);
     const cached = this.cache.get(key);
     if (cached && (!requireStored || cached.stored)) {
-      this.cache.delete(key);
-      this.cache.set(key, cached);
-      return cached.bytes;
+      if (requireStored && this.disk) {
+        // Verify durable presence because another handle or LRU eviction may have removed it.
+        const stillStored = await this.disk.has(key).catch(() => false);
+        if (!stillStored) {
+          cached.stored = false;
+        }
+      }
+      if (!requireStored || cached.stored) {
+        this.cache.delete(key);
+        this.cache.set(key, cached);
+        if (cached.stored) this.disk?.touch(key);
+        return cached.bytes;
+      }
     }
     let pending = this.pending.get(key);
     if (!pending) {

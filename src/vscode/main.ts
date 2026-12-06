@@ -8,6 +8,9 @@ import { bootContainerKernel } from "../container/boot.ts";
 import { FolderFs } from "../container/folder.ts";
 import { ContainerRuntime } from "../container/runtime.ts";
 import { countingFetch, type TrafficStats } from "../container/traffic.ts";
+import { DiskCache } from "../cvmfs/cache.ts";
+import { repository } from "../repository.ts";
+import { isOpfsSupported, OpfsPersistence } from "../storage/opfs.ts";
 import { registerContainers, type AppInfo, type Catalogue } from "./containers.ts";
 import { WorkspaceProvider } from "./files.ts";
 import { manifest } from "./manifest.ts";
@@ -28,6 +31,23 @@ function errorText(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
+let workbenchReady = false;
+let pendingOpfsNotice: string | undefined;
+let updatePersistStatus: () => void = () => {};
+const opfs = new OpfsPersistence(workspace, {
+  onError: (msg) => {
+    if (workbenchReady) {
+      void vscode.window.showWarningMessage(msg);
+    } else {
+      pendingOpfsNotice = msg;
+    }
+  },
+  onStateChange: () => updatePersistStatus(),
+});
+
+// Restore persisted /data from OPFS BEFORE starting the container runtime or workbench.
+await opfs.initOnStartup();
+
 // The container runtime boots alongside the workbench; everything that needs it waits on these.
 
 let reportTraffic: (stats: TrafficStats) => void = () => {};
@@ -35,12 +55,19 @@ const log: string[] = [];
 
 const runtime = (async () => {
   const sqlite = await initSqlJs({ locateFile: () => sqliteWasm });
-  return ContainerRuntime.start({
-    sqlite,
-    fetch: countingFetch((stats) => reportTraffic(stats)),
-    workspace: workspace.memory,
-    boot: (mounts) => bootContainerKernel({ mounts, log: (message) => { log.push(message); } }),
-  });
+  const disk = await DiskCache.open(repository).catch(() => undefined);
+  try {
+    return await ContainerRuntime.start({
+      sqlite,
+      fetch: countingFetch((stats) => reportTraffic(stats)),
+      workspace: workspace.memory,
+      disk,
+      boot: (mounts) => bootContainerKernel({ mounts, log: (message) => { log.push(message); } }),
+    });
+  } catch (error) {
+    disk?.close();
+    throw error;
+  }
 })();
 
 async function loadApps(started: ContainerRuntime): Promise<Record<string, AppInfo>> {
@@ -83,21 +110,96 @@ function touchedSoon(): void {
 
 await startWorkbench(document.querySelector<HTMLElement>("#workbench")!, files, terminals);
 await registerExtension(manifest, ExtensionHostKind.LocalProcess, { system: true }).setAsDefaultApi();
+workbenchReady = true;
 
-// Status bar: the other interfaces, runtime state and CVMFS traffic.
+// Status bar: the other interfaces, OPFS persistence, runtime state and CVMFS traffic.
 
 const views = vscode.window.createStatusBarItem("neurodesk.views", vscode.StatusBarAlignment.Left, 101);
 views.name = "Neurodesk interfaces";
 views.text = "$(window) VS Code";
-views.tooltip = "Switch to the Neurodesk desktop or the containers page";
+views.tooltip = "Switch to Desktop, Containers, or JupyterLite";
 views.command = "neurodesk.switchView";
 views.show();
 vscode.commands.registerCommand("neurodesk.switchView", async () => {
   const picked = await vscode.window.showQuickPick(
-    VIEWS.filter((view) => view.id !== "vscode").map((view) => ({ label: view.label, detail: view.title, view })),
-    { title: "Open another Neurodesk interface (a new session; files in /data stay here)" },
+    VIEWS.filter((view) => view.id !== "vscode").map((view) => ({
+      label: view.label,
+      detail: view.id === "desktop"
+        ? `${view.title} (separate desktop session; does not share /data)`
+        : `${view.title} (shares /data when OPFS persistence is enabled)`,
+      view,
+    })),
+    { title: "Switch Neurodesk interface" },
   );
-  if (picked) location.href = viewUrl(picked.view);
+  if (!picked) return;
+  if (opfs.isEnabled()) {
+    const res = await opfs.flushNow(5000);
+    if (!res.ok) {
+      const choice = await vscode.window.showWarningMessage(
+        `Could not finish saving ${res.pending || "pending"} change(s) in /data to browser storage (${res.error ?? "unknown error"}). Leave anyway?`,
+        { modal: true },
+        "Leave anyway",
+      );
+      if (choice !== "Leave anyway") return;
+    }
+  }
+  location.href = viewUrl(picked.view);
+});
+
+const persistItem = vscode.window.createStatusBarItem("neurodesk.persist", vscode.StatusBarAlignment.Left, 100.5);
+persistItem.name = "Persist /data (OPFS)";
+persistItem.command = "neurodesk.togglePersistData";
+updatePersistStatus = () => {
+  const st = opfs.state();
+  if (!isOpfsSupported()) {
+    persistItem.text = "$(database) /data: session";
+    persistItem.tooltip = "OPFS persistence is unavailable in this browser.";
+  } else if (st === "writing") {
+    persistItem.text = "$(database) /data: OPFS";
+    persistItem.tooltip = "Persisting /data in browser OPFS across reloads and views. Click to disable.";
+  } else if (st === "readonly") {
+    persistItem.text = "$(lock) /data: read-only";
+    persistItem.tooltip = "Another Neurodesk tab is saving /data (not saving in this tab). Close the other tab and reload this page to resume saving.";
+  } else if (st === "error") {
+    persistItem.text = "$(warning) /data: OPFS error";
+    persistItem.tooltip = opfs.lastError() || "OPFS persistence encountered an error. Click to retry.";
+  } else {
+    persistItem.text = "$(database) /data: session";
+    persistItem.tooltip = "Files in /data are session-only. Click to persist across reloads and views (OPFS).";
+  }
+};
+updatePersistStatus();
+persistItem.show();
+
+if (pendingOpfsNotice) {
+  void vscode.window.showWarningMessage(pendingOpfsNotice);
+  pendingOpfsNotice = undefined;
+}
+
+vscode.commands.registerCommand("neurodesk.togglePersistData", async () => {
+  if (!isOpfsSupported()) {
+    void vscode.window.showErrorMessage("Origin Private File System (OPFS) is unavailable in this browser.");
+    return;
+  }
+  try {
+    if (opfs.isEnabled()) {
+      await opfs.disable();
+      updatePersistStatus();
+      void vscode.window.showInformationMessage("Disabled OPFS persistence for /data.");
+    } else {
+      const { mergedFiles } = await opfs.enableAndSync();
+      updatePersistStatus();
+      if (mergedFiles > 0) files.touched();
+      void vscode.window.showInformationMessage(
+        mergedFiles > 0
+          ? `Enabled OPFS persistence for /data (merged ${mergedFiles} existing file(s)).`
+          : "Enabled OPFS persistence for /data across Containers, VS Code, and JupyterLite.",
+      );
+    }
+  } catch (error) {
+    updatePersistStatus();
+    void vscode.window.showErrorMessage(`OPFS persistence failed: ${errorText(error)}`);
+  }
 });
 
 const status = vscode.window.createStatusBarItem("neurodesk.runtime", vscode.StatusBarAlignment.Left, 100);
@@ -151,8 +253,14 @@ async function mountHandle(handle: FileSystemDirectoryHandle): Promise<string> {
   let name = handle.name.replace(/[^\w.+-]/g, "_") || "folder";
   while (workspace.folders.has(name) || workspace.memory.exists(`/${name}`)) name += "_";
   const fs = new FolderFs(handle);
-  await ready.mountFolder(name, fs);
+  // Register BEFORE mountFolder so OPFS persistence excludes the mountpoint directory.
   workspace.folders.set(name, fs);
+  try {
+    await ready.mountFolder(name, fs);
+  } catch (error) {
+    workspace.folders.delete(name);
+    throw error;
+  }
   files.changed(name);
   return name;
 }

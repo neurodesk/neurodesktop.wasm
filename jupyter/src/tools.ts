@@ -2,7 +2,13 @@ import type { JupyterFrontEnd, JupyterFrontEndPlugin } from "@jupyterlab/applica
 import { Dialog, showDialog, showErrorMessage } from "@jupyterlab/apputils";
 import { LabIcon } from "@jupyterlab/ui-components";
 import { Widget } from "@lumino/widgets";
-import { errorMessage, getBridge, type BridgeStorageSummary, type CatalogTool } from "./bridge";
+import {
+  errorMessage,
+  getBridge,
+  type BridgeCacheBudgetPreset,
+  type BridgeStorageSummary,
+  type CatalogTool,
+} from "./bridge";
 import { CMD_OPEN_TOOL_FORMS } from "./forms";
 import { CMD_PIN_NOTEBOOK_CONTAINER } from "./pinning";
 import { CMD_OPEN_GUEST_PORT } from "./ports";
@@ -30,6 +36,8 @@ class NeurodeskToolsPanel extends Widget {
   private readonly _loadBtn: HTMLButtonElement;
   private readonly _listEl: HTMLDivElement;
   private readonly _persistCb: HTMLInputElement;
+  private readonly _readonlyBannerEl: HTMLDivElement;
+  private readonly _budgetSelect: HTMLSelectElement;
   private readonly _storageStatsEl: HTMLDivElement;
   private readonly _portsEl: HTMLDivElement;
   private _tools: CatalogTool[] = [];
@@ -110,7 +118,49 @@ class NeurodeskToolsPanel extends Widget {
     this._persistCb = document.createElement("input");
     this._persistCb.type = "checkbox";
     this._persistCb.addEventListener("change", () => void this._togglePersist());
-    persistLabel.append(this._persistCb, document.createTextNode("Persist /data across reloads (OPFS)"));
+    persistLabel.append(this._persistCb, document.createTextNode("Persist /data across views & reloads (OPFS)"));
+
+    this._readonlyBannerEl = document.createElement("div");
+    this._readonlyBannerEl.hidden = true;
+    this._readonlyBannerEl.dataset.testid = "opfs-readonly-banner";
+    this._readonlyBannerEl.style.cssText =
+      "display:none;align-items:center;justify-content:space-between;gap:6px;padding:4px 6px;border-radius:4px;background:rgba(245,196,107,0.14);border:1px solid rgba(245,196,107,0.4);color:var(--jp-ui-font-color1);";
+    const readonlyText = document.createElement("span");
+    readonlyText.textContent = "Not saving in this tab (another tab holds /data lock).";
+    const reloadTabBtn = document.createElement("button");
+    reloadTabBtn.type = "button";
+    reloadTabBtn.textContent = "Reload";
+    reloadTabBtn.style.cssText = BTN_CSS;
+    reloadTabBtn.addEventListener("click", () => {
+      try {
+        window.parent.location.reload();
+      } catch {
+        window.location.reload();
+      }
+    });
+    this._readonlyBannerEl.append(readonlyText, reloadTabBtn);
+
+    const budgetRow = document.createElement("label");
+    budgetRow.style.cssText = "display:flex;align-items:center;justify-content:space-between;gap:6px;";
+    const budgetLabel = document.createElement("span");
+    budgetLabel.textContent = "CVMFS cache budget:";
+    this._budgetSelect = document.createElement("select");
+    this._budgetSelect.id = "nd-cvmfs-budget";
+    this._budgetSelect.style.cssText =
+      "padding:2px 6px;border:1px solid var(--jp-border-color1);border-radius:4px;background:var(--jp-layout-color1);color:var(--jp-ui-font-color1);font-size:11px;";
+    for (const [val, text] of [
+      ["auto", "Auto (50% quota, ≥1 GiB)"],
+      ["1g", "1 GiB"],
+      ["4g", "4 GiB"],
+      ["unlimited", "Unlimited"],
+    ] as const) {
+      const opt = document.createElement("option");
+      opt.value = val;
+      opt.textContent = text;
+      this._budgetSelect.append(opt);
+    }
+    this._budgetSelect.addEventListener("change", () => void this._changeBudget());
+    budgetRow.append(budgetLabel, this._budgetSelect);
 
     this._storageStatsEl = document.createElement("div");
     this._storageStatsEl.style.cssText = "color:var(--jp-ui-font-color2);line-height:1.4;white-space:pre-line;";
@@ -125,6 +175,12 @@ class NeurodeskToolsPanel extends Widget {
     refreshStBtn.style.cssText = BTN_CSS;
     refreshStBtn.addEventListener("click", () => void this._refreshStorage());
 
+    const pruneCvmfsBtn = document.createElement("button");
+    pruneCvmfsBtn.type = "button";
+    pruneCvmfsBtn.textContent = "Prune now";
+    pruneCvmfsBtn.style.cssText = BTN_CSS;
+    pruneCvmfsBtn.addEventListener("click", () => void this._pruneCvmfs());
+
     const clearCvmfsBtn = document.createElement("button");
     clearCvmfsBtn.type = "button";
     clearCvmfsBtn.textContent = "Clear CVMFS Cache";
@@ -137,8 +193,8 @@ class NeurodeskToolsPanel extends Widget {
     clearOpfsBtn.style.cssText = BTN_CSS;
     clearOpfsBtn.addEventListener("click", () => void this._clearOpfs());
 
-    storageBtns.append(refreshStBtn, clearCvmfsBtn, clearOpfsBtn);
-    storageBody.append(persistLabel, this._storageStatsEl, storageBtns);
+    storageBtns.append(refreshStBtn, pruneCvmfsBtn, clearCvmfsBtn, clearOpfsBtn);
+    storageBody.append(persistLabel, this._readonlyBannerEl, budgetRow, this._storageStatsEl, storageBtns);
     storageDetails.append(storageSummary, storageBody);
     header.append(storageDetails);
 
@@ -229,20 +285,37 @@ class NeurodeskToolsPanel extends Widget {
     super.dispose();
   }
 
-  private _renderStorage(info: BridgeStorageSummary): void {
+  private _renderStorage(info: BridgeStorageSummary, note?: string): void {
     this._persistCb.checked = info.persistEnabled;
     this._persistCb.disabled = !info.opfsSupported;
+    const isReadonly = info.opfsState === "readonly";
+    this._readonlyBannerEl.hidden = !isReadonly;
+    this._readonlyBannerEl.style.display = isReadonly ? "flex" : "none";
+    this._budgetSelect.value = info.cvmfsBudgetPreset;
     const durability = info.storagePersisted === undefined
       ? ""
       : info.storagePersisted
         ? " (durable)"
         : " (best-effort)";
+    const stateTag = info.opfsState === "writing"
+      ? " · saving"
+      : info.opfsState === "readonly"
+        ? " · not saving in this tab"
+        : info.opfsState === "error"
+          ? " · error"
+          : "";
+    const budgetText = info.cvmfsBudgetBytes !== undefined
+      ? `budget: ${formatBytes(info.cvmfsBudgetBytes)}`
+      : "budget: unlimited";
     const lines = [
-      `OPFS /data: ${info.opfsFiles} file(s) · ${formatBytes(info.opfsBytes)}${durability}`,
-      `CVMFS cache: ${info.cvmfsObjects} object(s) · ${formatBytes(info.cvmfsBytes)}`,
+      `OPFS /data: ${info.opfsFiles} file(s) · ${formatBytes(info.opfsBytes)}${stateTag}${durability}`,
+      `CVMFS cache: ${info.cvmfsObjects} object(s) · ${formatBytes(info.cvmfsBytes)} (${budgetText})`,
     ];
     if (info.usageBytes !== undefined && info.quotaBytes !== undefined) {
       lines.push(`Browser quota: ${formatBytes(info.usageBytes)} / ${formatBytes(info.quotaBytes)}`);
+    }
+    if (note) {
+      lines.push(note);
     }
     if (info.lastError) {
       lines.push(`Warning: ${info.lastError}`);
@@ -269,6 +342,32 @@ class NeurodeskToolsPanel extends Widget {
       await this._refreshStorage();
     } finally {
       this._persistCb.disabled = false;
+    }
+  }
+
+  private async _changeBudget(): Promise<void> {
+    const preset = this._budgetSelect.value as BridgeCacheBudgetPreset;
+    this._budgetSelect.disabled = true;
+    try {
+      const info = await getBridge().setCvmfsBudget(preset);
+      this._renderStorage(info);
+    } catch (err) {
+      void showErrorMessage("CVMFS Budget Error", errorMessage(err));
+      await this._refreshStorage();
+    } finally {
+      this._budgetSelect.disabled = false;
+    }
+  }
+
+  private async _pruneCvmfs(): Promise<void> {
+    try {
+      const res = await getBridge().pruneCvmfsCache();
+      const note = res.evictedCount > 0
+        ? `Pruned ${res.evictedCount} object(s) (${formatBytes(res.evictedBytes)}).`
+        : "CVMFS cache is already within budget.";
+      this._renderStorage(res.summary, note);
+    } catch (err) {
+      void showErrorMessage("Prune CVMFS Cache Failed", errorMessage(err));
     }
   }
 

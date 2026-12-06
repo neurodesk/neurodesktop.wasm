@@ -32,9 +32,13 @@ export interface ExportWorkspaceResult {
   skippedMounted: string[];
 }
 
+export type BridgeCacheBudgetPreset = "auto" | "1g" | "4g" | "unlimited";
+export type BridgeOpfsState = "disabled" | "writing" | "readonly" | "error";
+
 export interface BridgeStorageSummary {
   opfsSupported: boolean;
   persistEnabled: boolean;
+  opfsState: BridgeOpfsState;
   storagePersisted?: boolean;
   opfsFiles: number;
   opfsBytes: number;
@@ -42,7 +46,15 @@ export interface BridgeStorageSummary {
   quotaBytes?: number;
   cvmfsObjects: number;
   cvmfsBytes: number;
+  cvmfsBudgetPreset: BridgeCacheBudgetPreset;
+  cvmfsBudgetBytes?: number;
   lastError?: string;
+}
+
+export interface BridgePruneResult {
+  evictedCount: number;
+  evictedBytes: number;
+  summary: BridgeStorageSummary;
 }
 
 export interface BridgeDicomResult {
@@ -216,6 +228,8 @@ export interface NeurodeskBridge {
   flushPersistData(): Promise<void>;
   clearOpfsData(): Promise<BridgeStorageSummary>;
   clearCvmfsCache(): Promise<BridgeStorageSummary>;
+  setCvmfsBudget(preset: BridgeCacheBudgetPreset): Promise<BridgeStorageSummary>;
+  pruneCvmfsCache(): Promise<BridgePruneResult>;
   convertDicomInWorkspace(path: string, outputDir?: string): Promise<BridgeDicomResult>;
   pickAndConvertDicoms(folderMode?: boolean): Promise<BridgeDicomResult | undefined>;
   listeningPorts(): Promise<number[]>;

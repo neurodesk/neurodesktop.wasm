@@ -9,6 +9,11 @@
     <header>
       <h1>Containers</h1>
       <span class="header-status">
+        <label class="persist-toggle" title="Persist /data files in browser OPFS across reloads and views (Containers, VS Code, JupyterLite)">
+          <input id="persist-data" type="checkbox">
+          <span>Persist /data</span>
+        </label>
+        <span id="persist-note" class="muted" hidden></span>
         <span id="traffic" hidden></span>
         <span id="runtime" role="status">Starting…</span>
       </span>

@@ -4,12 +4,14 @@ import type { HostCommandContext, Pty } from "unkernel";
 import { MemoryFs } from "unkernel/web";
 import type {
   BridgeBidsInspection,
+  BridgeCacheBudgetPreset,
   BridgeCrosshairSyncMessage,
   BridgeDicomResult,
   BridgeExecuteOptions,
   BridgeKernelHandle,
   BridgeOpenNeuroDataset,
   BridgeOpenNeuroListing,
+  BridgePruneResult,
   BridgeStorageSummary,
   BridgeTerminalHandle,
   BridgeToolDescriptor,
@@ -51,10 +53,10 @@ import {
   clearCvmfsDiskCache,
   getStorageSummary,
   isOpfsSupported,
-  isPersistEnabled,
   OpfsPersistence,
-  restoreFromOpfs,
-} from "./opfs.ts";
+  pruneCvmfsDiskCache,
+  setCvmfsBudgetPreset,
+} from "../storage/opfs.ts";
 import preludeTemplate from "./prelude.py?raw";
 import { installTutorialNotebook, TUTORIALS } from "./tutorials.ts";
 import "./style.css";
@@ -64,7 +66,6 @@ const LOAD_CATALOG_VALUE = "__load_catalog__";
 
 const $ = <T extends HTMLElement>(selector: string) => document.querySelector<T>(selector)!;
 const headerLeft = $(".header-left");
-addViewSwitcher(headerLeft, "jupyter", $("h1"));
 
 const containerSelect = $<HTMLSelectElement>("#container-select");
 const mountButton = $<HTMLButtonElement>("#mount-folder");
@@ -78,8 +79,12 @@ const stage = $("#stage");
 const loadingEl = $("#loading");
 
 const workspace = new Workspace(new MemoryFs());
-const opfs = new OpfsPersistence(workspace, (msg) => {
-  setRuntimeStatus(msg, "failed");
+const opfs = new OpfsPersistence(workspace, {
+  onError: (msg) => setRuntimeStatus(msg, "failed"),
+  onStateChange: () => syncPersistUi(),
+});
+addViewSwitcher(headerLeft, "jupyter", $("h1"), {
+  beforeNavigate: () => opfs.beforeNavigate(),
 });
 const TOOL_DESCRIPTORS: Descriptor[] = [
   niimathJson as unknown as Descriptor,
@@ -112,11 +117,17 @@ let labFrame: HTMLIFrameElement | undefined;
 const guestProxyReady = serveGuest(() => runningRuntime);
 
 function syncPersistUi(): void {
-  const enabled = opfs.isEnabled();
-  persistCheckbox.checked = enabled;
-  workspaceNoteEl.textContent = enabled
-    ? "/data · persisting to browser OPFS"
-    : "/data · session-only unless persisted";
+  const st = opfs.state();
+  persistCheckbox.checked = st === "writing";
+  if (st === "writing") {
+    workspaceNoteEl.textContent = "/data · persisting to browser OPFS";
+  } else if (st === "readonly") {
+    workspaceNoteEl.textContent = "/data · read-only (not saving in this tab)";
+  } else if (st === "error") {
+    workspaceNoteEl.textContent = "/data · OPFS error (not saving)";
+  } else {
+    workspaceNoteEl.textContent = "/data · session-only unless persisted";
+  }
 }
 
 async function ensureParentDirs(wsPath: string): Promise<void> {
@@ -604,32 +615,56 @@ const bridge: NeurodeskBridge = {
   },
 
   async storageInfo(): Promise<BridgeStorageSummary> {
-    return getStorageSummary(repository, opfs.isEnabled(), opfs.lastError());
+    return getStorageSummary(repository, opfs, activeDiskCache);
   },
 
   async setPersistData(enabled: boolean): Promise<BridgeStorageSummary> {
     if (enabled) {
       await opfs.enableAndSync();
     } else {
-      opfs.disable();
+      await opfs.disable();
     }
     syncPersistUi();
-    return getStorageSummary(repository, opfs.isEnabled(), opfs.lastError());
+    return getStorageSummary(repository, opfs, activeDiskCache);
   },
 
   async flushPersistData(): Promise<void> {
-    await opfs.flushNow();
+    const res = await opfs.flushNow();
+    if (!res.ok) {
+      throw new Error(res.error || "Failed to flush /data changes to OPFS.");
+    }
   },
 
   async clearOpfsData(): Promise<BridgeStorageSummary> {
     await opfs.clearStored();
     syncPersistUi();
-    return getStorageSummary(repository, opfs.isEnabled(), opfs.lastError());
+    return getStorageSummary(repository, opfs, activeDiskCache);
   },
 
   async clearCvmfsCache(): Promise<BridgeStorageSummary> {
-    await clearCvmfsDiskCache(repository);
-    return getStorageSummary(repository, opfs.isEnabled(), opfs.lastError());
+    await clearCvmfsDiskCache(repository, activeDiskCache);
+    return getStorageSummary(repository, opfs, activeDiskCache);
+  },
+
+  async setCvmfsBudget(preset: BridgeCacheBudgetPreset): Promise<BridgeStorageSummary> {
+    if (preset !== "auto" && preset !== "1g" && preset !== "4g" && preset !== "unlimited") {
+      throw new Error(`Invalid CVMFS budget preset: ${String(preset)}`);
+    }
+    setCvmfsBudgetPreset(preset);
+    if (preset !== "unlimited") {
+      await pruneCvmfsDiskCache(repository, activeDiskCache).catch(() => undefined);
+    }
+    return getStorageSummary(repository, opfs, activeDiskCache);
+  },
+
+  async pruneCvmfsCache(): Promise<BridgePruneResult> {
+    const res = await pruneCvmfsDiskCache(repository, activeDiskCache);
+    const summary = await getStorageSummary(repository, opfs, activeDiskCache);
+    return {
+      evictedCount: res.evictedCount,
+      evictedBytes: res.evictedBytes,
+      summary,
+    };
   },
 
   convertDicomInWorkspace(path: string, outputDir?: string): Promise<BridgeDicomResult> {
@@ -993,8 +1028,9 @@ exportButton.addEventListener("click", () => {
     });
 });
 
+// Keep the header toggle disabled until initOnStartup() finishes restoring/locking.
+persistCheckbox.disabled = true;
 if (!isOpfsSupported()) {
-  persistCheckbox.disabled = true;
   persistCheckbox.title = "Origin Private File System (OPFS) is unavailable in this browser";
 } else {
   persistCheckbox.addEventListener("change", () => {
@@ -1011,16 +1047,6 @@ if (!isOpfsSupported()) {
       });
   });
 }
-
-window.addEventListener("pagehide", () => {
-  if (opfs.isEnabled()) void opfs.flushNow();
-});
-
-document.addEventListener("visibilitychange", () => {
-  if (document.visibilityState === "hidden" && opfs.isEnabled()) {
-    void opfs.flushNow();
-  }
-});
 
 stopVmButton.addEventListener("click", () => {
   void stopRuntime().finally(focusFrame);
@@ -1042,15 +1068,12 @@ async function start(): Promise<void> {
     return;
   }
 
-  if (isPersistEnabled()) {
-    loadingEl.textContent = "Restoring persisted /data files from OPFS…";
-    try {
-      await restoreFromOpfs(workspace);
-    } catch (error) {
-      console.warn("[neurodesk opfs] restore failed:", error);
-    }
-    await opfs.startWatching();
-  }
+  await opfs.initOnStartup({
+    onProgress: (msg) => {
+      loadingEl.textContent = msg;
+    },
+  });
+  if (isOpfsSupported()) persistCheckbox.disabled = false;
   syncPersistUi();
 
   let openPath: string | undefined;

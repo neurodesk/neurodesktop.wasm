@@ -12,6 +12,9 @@ import { guestPath, guestUrl, serveGuest } from "../container/guest.ts";
 import { PythonKernel } from "../container/kernel.ts";
 import { ModuleSystem } from "../container/modules.ts";
 import { countingFetch, type TrafficStats } from "../container/traffic.ts";
+import { DiskCache } from "../cvmfs/cache.ts";
+import { repository } from "../repository.ts";
+import { isOpfsSupported, OpfsPersistence } from "../storage/opfs.ts";
 import { notebookView } from "./notebook.ts";
 import { ShellTerminal } from "./terminal.ts";
 import { ask, toast } from "./ui.ts";
@@ -22,12 +25,60 @@ import "./style.css";
 const EXAMPLE = "https://niivue.github.io/niivue-demo-images/mni152.nii.gz";
 
 const $ = <T extends HTMLElement>(selector: string) => document.querySelector<T>(selector)!;
-addViewSwitcher($("header"), "containers", $("header h1"));
 const runtimeStatus = $("#runtime");
+const persistCheckbox = $<HTMLInputElement>("#persist-data");
+const persistNote = $("#persist-note");
 const log = $("#log");
 
 const workspace = new Workspace(new MemoryFs());
+const opfs = new OpfsPersistence(workspace, {
+  onError: (msg) => toast(msg),
+  onStateChange: () => syncPersistUi(),
+});
+addViewSwitcher($("header"), "containers", $("header h1"), {
+  beforeNavigate: () => opfs.beforeNavigate(),
+});
 let runtime: ContainerRuntime | undefined;
+
+function syncPersistUi(): void {
+  const st = opfs.state();
+  persistCheckbox.checked = st === "writing";
+  if (st === "readonly") {
+    persistNote.hidden = false;
+    persistNote.textContent = "read-only (not saving in this tab)";
+  } else if (st === "error") {
+    persistNote.hidden = false;
+    persistNote.textContent = "OPFS error (not saving)";
+  } else {
+    persistNote.hidden = true;
+    persistNote.textContent = "";
+  }
+}
+
+// Keep the header toggle disabled until initOnStartup() finishes restoring/locking.
+persistCheckbox.disabled = true;
+if (!isOpfsSupported()) {
+  persistCheckbox.title = "Origin Private File System (OPFS) is unavailable in this browser";
+} else {
+  persistCheckbox.addEventListener("change", () => {
+    const want = persistCheckbox.checked;
+    persistCheckbox.disabled = true;
+    void (async () => {
+      if (want) {
+        await opfs.enableAndSync();
+        await refresh();
+      } else {
+        await opfs.disable();
+      }
+      syncPersistUi();
+    })().catch((error) => {
+      toast(`Persistence toggle failed: ${errorText(error)}`);
+      syncPersistUi();
+    }).finally(() => {
+      persistCheckbox.disabled = false;
+    });
+  });
+}
 
 function appendLog(message: string): void {
   log.textContent = ((log.textContent ?? "") + message).slice(-20_000);
@@ -406,8 +457,14 @@ async function mountHandle(handle: FileSystemDirectoryHandle): Promise<string> {
   let name = handle.name.replace(/[^\w.+-]/g, "_") || "folder";
   while (workspace.folders.has(name) || workspace.memory.exists(`/${name}`)) name += "_";
   const fs = new FolderFs(handle);
-  await runtime.mountFolder(name, fs);
+  // Register BEFORE mountFolder so OPFS persistence excludes the mountpoint directory.
   workspace.folders.set(name, fs);
+  try {
+    await runtime.mountFolder(name, fs);
+  } catch (error) {
+    workspace.folders.delete(name);
+    throw error;
+  }
   explorer.expand(name);
   await refresh();
   return name;
@@ -633,12 +690,15 @@ function showTraffic(stats: TrafficStats): void {
 async function start(): Promise<void> {
   const started = performance.now();
   runtimeStatus.textContent = "Booting Linux and mounting CVMFS…";
+  let disk: DiskCache | undefined;
   try {
     const sqlite = await initSqlJs({ locateFile: () => sqliteWasm });
+    disk = await DiskCache.open(repository).catch(() => undefined);
     runtime = await ContainerRuntime.start({
       sqlite,
       fetch: countingFetch(showTraffic),
       workspace: workspace.memory,
+      disk,
       boot: (mounts) => bootContainerKernel({ mounts, log: (message) => appendLog(`${message}\n`) }),
     });
     [catalogue] = await Promise.all([runtime.tools(), loadApps()]);
@@ -654,6 +714,7 @@ async function start(): Promise<void> {
     const wanted = new URLSearchParams(location.search).get("container") ?? "niimath";
     await selectTool(catalogue.has(wanted) ? wanted : catalogue.keys().next().value!);
   } catch (error) {
+    disk?.close();
     runtimeStatus.textContent = `Failed: ${errorText(error)}`;
     runtimeStatus.classList.add("failed");
     appendLog(`\n${errorText(error)}\n`);
@@ -662,5 +723,12 @@ async function start(): Promise<void> {
 
 activate("");
 void startGuestProxy();
-void refresh();
-void start();
+void (async () => {
+  await opfs.initOnStartup({
+    onProgress: (msg) => { runtimeStatus.textContent = msg; },
+  });
+  if (isOpfsSupported()) persistCheckbox.disabled = false;
+  syncPersistUi();
+  await refresh();
+  await start();
+})();

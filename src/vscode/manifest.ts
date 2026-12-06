@@ -15,6 +15,7 @@ export const manifest: IExtensionManifest = {
       { command: "neurodesk.filterContainers", title: "Filter containers…", category: "Neurodesk", icon: "$(filter)" },
       { command: "neurodesk.clearFilter", title: "Clear filter", category: "Neurodesk", icon: "$(clear-all)" },
       { command: "neurodesk.showLog", title: "Show kernel log", category: "Neurodesk" },
+      { command: "neurodesk.togglePersistData", title: "Toggle /data browser persistence (OPFS)", category: "Neurodesk", icon: "$(database)" },
       { command: "neurodesk.switchView", title: "Switch to another Neurodesk interface…", category: "Neurodesk" },
       { command: "neurodesk.typeCommand", title: "Type in terminal", category: "Neurodesk" },
       { command: "neurodesk.newNotebook", title: "New Jupyter notebook", category: "Neurodesk", icon: "$(notebook)" },
