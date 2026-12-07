@@ -27,11 +27,16 @@ export interface EegNotebookErpConfig {
   rejectPeakToPeakUv?: number;
   markerSource?: "both" | "file" | "bids";
   fileEvents?: { onsetSec: number; label: string }[];
+  /** Good 10-20 channels for joint-rejection ERP scalp topomap summary. */
+  topomapChannels?: string[];
+  /** Target latency (ms) for ERP scalp topomap amplitude readout. */
+  topomapLatencyMs?: number;
 }
 
 export interface EegNotebookConfig {
   recordingPath: string;
   format: string;
+  discontinuous?: boolean;
   montage: string;
   startSec: number;
   windowSec: number;
@@ -42,6 +47,8 @@ export interface EegNotebookConfig {
   channels: string[];
   derivations?: EegNotebookDerivation[];
   carPool?: string[];
+  badChannels?: string[];
+  channelsTsvPath?: string;
   psdChannel?: string;
   eventsTsvPath?: string;
   erp?: EegNotebookErpConfig;
@@ -80,6 +87,7 @@ export function buildEegAnalysisNotebook(rawConfig: EegNotebookConfig): {
   const cfg: EegNotebookConfig = {
     recordingPath: `/data/${rawConfig.recordingPath.replace(/^\/+/, "")}`,
     format: rawConfig.format,
+    discontinuous: Boolean(rawConfig.discontinuous) || undefined,
     montage: rawConfig.montage,
     startSec: Number.isFinite(rawConfig.startSec) ? Math.max(0, rawConfig.startSec) : 0,
     windowSec: Number.isFinite(rawConfig.windowSec) ? Math.max(1, rawConfig.windowSec) : 10,
@@ -90,6 +98,10 @@ export function buildEegAnalysisNotebook(rawConfig: EegNotebookConfig): {
     channels: derivations.map((d) => d.label),
     derivations,
     carPool: rawConfig.carPool,
+    badChannels: rawConfig.badChannels?.length ? rawConfig.badChannels : undefined,
+    channelsTsvPath: rawConfig.channelsTsvPath
+      ? `/data/${rawConfig.channelsTsvPath.replace(/^\/+/, "")}`
+      : undefined,
     psdChannel: rawConfig.psdChannel,
     eventsTsvPath: rawConfig.eventsTsvPath
       ? `/data/${rawConfig.eventsTsvPath.replace(/^\/+/, "")}`
@@ -111,6 +123,12 @@ export function buildEegAnalysisNotebook(rawConfig: EegNotebookConfig): {
                 .slice(0, 5000)
                 .map((e) => ({ onsetSec: e.onsetSec, label: String(e.label ?? "event") }))
             : undefined,
+          topomapChannels: Array.isArray(rawConfig.erp.topomapChannels) && rawConfig.erp.topomapChannels.length >= 4
+            ? rawConfig.erp.topomapChannels.slice(0, 64)
+            : undefined,
+          topomapLatencyMs: Number.isFinite(rawConfig.erp.topomapLatencyMs)
+            ? rawConfig.erp.topomapLatencyMs
+            : undefined,
         }
       : undefined,
   };
@@ -125,7 +143,9 @@ export function buildEegAnalysisNotebook(rawConfig: EegNotebookConfig): {
     "from scipy import signal\n",
     "import matplotlib.pyplot as plt\n\n",
     `CFG = json.loads(${safeJsonLiteral})\n`,
-    "print('Recording:', CFG['recordingPath'], '| Montage:', CFG['montage'], '| Window:', CFG['startSec'], 'to', CFG['startSec'] + CFG['windowSec'], 's')\n\n",
+    "print('Recording:', CFG['recordingPath'], '| Montage:', CFG['montage'], '| Window:', CFG['startSec'], 'to', CFG['startSec'] + CFG['windowSec'], 's')\n",
+    "if CFG.get('badChannels'):\n",
+    "    print('Excluded bad channels (from *_channels.tsv):', ', '.join(CFG['badChannels']))\n\n",
     "def voltage_scale_to_uv(unit):\n",
     "    u = (unit or '').strip().lower().replace('\\u03bc', '\\u00b5')\n",
     "    if not u or u in ('uv', '\\u00b5v', 'microvolt', 'microvolts'): return 1.0\n",
@@ -549,6 +569,94 @@ export function buildEegAnalysisNotebook(rawConfig: EegNotebookConfig): {
     "        plt.show()\n",
     "    else:\n",
     "        print(f'ERP: 0 accepted epochs ({n_rej} rejected, {n_bnd} out-of-bounds).')\n",
+    "    topo_chs = [c for c in (erp_cfg.get('topomapChannels') or []) if c]\n",
+    "    def is_edf_bdf_discontinuous(path):\n",
+    "        if not path or path.lower().endswith('.vhdr'):\n",
+    "            return False\n",
+    "        try:\n",
+    "            with open(path, 'rb') as f:\n",
+    "                hdr = f.read(256)\n",
+    "            if len(hdr) >= 236:\n",
+    "                res = hdr[192:236].decode('ascii', 'ignore').strip().upper()\n",
+    "                return res.startswith('EDF+D') or res.startswith('BDF+D')\n",
+    "        except OSError:\n",
+    "            return False\n",
+    "        return False\n",
+    "    if len(topo_chs) >= 4 and CFG['montage'] in ('raw', 'car') and (CFG.get('discontinuous') or is_edf_bdf_discontinuous(rec)):\n",
+    "        print('Discontinuous recording (EDF+D/BDF+D): skipping Python joint ERP topomap to avoid averaging across recording gaps; inspect in the browser EEG Viewer.')\n",
+    "    elif len(topo_chs) >= 4 and CFG['montage'] in ('raw', 'car'):\n",
+    "        def compute_joint_topomap_erp(cond_filter):\n",
+    "            onsets = sorted(t0 for (t0, lbl) in all_parsed_events if (not cond_filter or lbl == cond_filter))\n",
+    "            ch_sums = {ch: np.zeros(n_samp, dtype=np.float64) for ch in topo_chs}\n",
+    "            n_acc_j, n_rej_j, n_bnd_j = 0, 0, 0\n",
+    "            car_pool_names = CFG.get('carPool') or []\n",
+    "            read_needed = list(dict.fromkeys(topo_chs + (car_pool_names if CFG['montage'] == 'car' else [])))\n",
+    "            for t0 in onsets[:200]:\n",
+    "                ep_start = t0 - pre_sec\n",
+    "                if ep_start < 0:\n",
+    "                    n_bnd_j += 1\n",
+    "                    continue\n",
+    "                r0 = max(0.0, ep_start - pad_sec)\n",
+    "                r_end = t0 + post_sec + pad_sec\n",
+    "                r_dur = max(pre_sec + post_sec + (2.0 / max(1.0, erp_sf)), r_end - r0)\n",
+    "                if rec.lower().endswith('.vhdr'):\n",
+    "                    rt, rsf, rstarts = read_brainvision(rec, r0, r_dur, read_needed)\n",
+    "                else:\n",
+    "                    rt, rsf, rstarts = read_edf_bdf(rec, r0, r_dur, read_needed, trim=False)\n",
+    "                car_mean = None\n",
+    "                if CFG['montage'] == 'car' and len(car_pool_names) >= 2:\n",
+    "                    pool_arrs = [rt[c] for c in car_pool_names if c in rt]\n",
+    "                    if len(pool_arrs) >= 2:\n",
+    "                        min_len = min(len(a) for a in pool_arrs)\n",
+    "                        car_mean = np.mean([a[:min_len] for a in pool_arrs], axis=0)\n",
+    "                ep_map = {}\n",
+    "                bnd_bad, art_bad = False, False\n",
+    "                for ch in topo_chs:\n",
+    "                    if ch not in rt:\n",
+    "                        bnd_bad = True\n",
+    "                        break\n",
+    "                    arr = rt[ch].astype(np.float64, copy=True)\n",
+    "                    if car_mean is not None and ch in car_pool_names:\n",
+    "                        m = min(len(arr), len(car_mean))\n",
+    "                        arr = arr[:m] - car_mean[:m]\n",
+    "                    sig = filter_trace(arr, erp_sf)\n",
+    "                    seg_start = rstarts.get(ch, r0)\n",
+    "                    off = js_round((ep_start - seg_start) * erp_sf)\n",
+    "                    if off < 0 or off + n_samp > len(sig):\n",
+    "                        bnd_bad = True\n",
+    "                        break\n",
+    "                    ep = sig[off : off + n_samp]\n",
+    "                    if not np.all(np.isfinite(ep)):\n",
+    "                        bnd_bad = True\n",
+    "                        break\n",
+    "                    base = float(np.mean(ep[:n_pre])) if n_pre > 0 else 0.0\n",
+    "                    ep = ep - base\n",
+    "                    if reject_uv > 0 and float(np.max(ep) - np.min(ep)) > reject_uv:\n",
+    "                        art_bad = True\n",
+    "                    ep_map[ch] = ep\n",
+    "                if bnd_bad:\n",
+    "                    n_bnd_j += 1\n",
+    "                    continue\n",
+    "                if art_bad:\n",
+    "                    n_rej_j += 1\n",
+    "                    continue\n",
+    "                for ch in topo_chs:\n",
+    "                    ch_sums[ch] += ep_map[ch]\n",
+    "                n_acc_j += 1\n",
+    "            if n_acc_j == 0:\n",
+    "                return None, n_acc_j, n_rej_j, n_bnd_j\n",
+    "            return {ch: ch_sums[ch] / n_acc_j for ch in topo_chs}, n_acc_j, n_rej_j, n_bnd_j\n",
+    "        lat_ms = float(erp_cfg.get('topomapLatencyMs') if erp_cfg.get('topomapLatencyMs') is not None else (times_ms[n_pre] if len(times_ms) > n_pre else 0.0))\n",
+    "        lat_idx = int(np.argmin(np.abs(times_ms - lat_ms)))\n",
+    "        joint_a, ja_acc, ja_rej, ja_bnd = compute_joint_topomap_erp(trial_filter)\n",
+    "        if joint_a is not None:\n",
+    "            vals_a = {ch: round(float(joint_a[ch][lat_idx]), 4) for ch in topo_chs}\n",
+    "            print(f'ERP Topomap Joint A @ {times_ms[lat_idx]:.1f} ms (n={ja_acc}, rej={ja_rej}, bnd={ja_bnd}):', json.dumps(vals_a))\n",
+    "            if trial_filter_b:\n",
+    "                joint_b, jb_acc, jb_rej, jb_bnd = compute_joint_topomap_erp(trial_filter_b)\n",
+    "                if joint_b is not None:\n",
+    "                    vals_diff = {ch: round(float(joint_a[ch][lat_idx] - joint_b[ch][lat_idx]), 4) for ch in topo_chs}\n",
+    "                    print(f'ERP Topomap Joint A-B @ {times_ms[lat_idx]:.1f} ms (nA={ja_acc}, nB={jb_acc}):', json.dumps(vals_diff))\n",
     "else:\n",
     "    print('No BIDS *_events.tsv or recording file markers attached — skipping ERP averaging.')\n",
   ];

@@ -11,14 +11,18 @@ import {
 } from "./cohort-engine";
 import { buildCohortAnalysisNotebook } from "./cohort-notebook";
 import { buildCohortReportHtml } from "./cohort-report";
+import { deriveDwiSidecarPaths, inspectDwiSidecars } from "./dwi-core";
+import { computeFmriQcFromFrameStream } from "./fmri-qc-core";
 import {
   checkOverlayGeometry,
   classifyOverlayRule,
   computeContentFingerprint,
   readBoundedFrame0,
   readVoxel,
+  streamNiftiFrames,
 } from "./nifti-slices";
-import { hasUnsavedQcDrafts } from "./qc-gallery";
+import { CMD_OPEN_COHORT_WORKBENCH } from "./command-ids";
+import { hasUnsavedQcDrafts } from "./qc-drafts";
 import {
   escapeSpreadsheetTsvField,
   escapeTsvField,
@@ -28,6 +32,10 @@ import {
 
 const COHORT_DEPS: CohortRuntimeDeps = {
   readBoundedFrame0,
+  streamNiftiFrames,
+  computeFmriQcFromFrameStream,
+  deriveDwiSidecarPaths,
+  inspectDwiSidecars,
   readVoxel,
   computeContentFingerprint,
   checkOverlayGeometry,
@@ -38,7 +46,7 @@ const COHORT_DEPS: CohortRuntimeDeps = {
   unescapeSpreadsheetTsvField,
 };
 
-export const CMD_OPEN_COHORT_WORKBENCH = "neurodesk:open-cohort-workbench";
+export { CMD_OPEN_COHORT_WORKBENCH };
 
 const BTN_CSS =
   "padding:4px 9px;border:1px solid var(--jp-border-color1);border-radius:4px;background:var(--jp-layout-color2);color:var(--jp-ui-font-color1);cursor:pointer;font-size:12px;";
@@ -47,7 +55,7 @@ const PRIMARY_CSS =
 const INPUT_CSS =
   "padding:4px 6px;border:1px solid var(--jp-border-color1);border-radius:4px;background:var(--jp-layout-color0);color:var(--jp-ui-font-color1);font-size:12px;";
 
-class CohortWorkbenchWidget extends Widget {
+export class CohortWorkbenchWidget extends Widget {
   private readonly _app: JupyterFrontEnd;
   private readonly _rootSelect: HTMLSelectElement;
   private readonly _maskModeSelect: HTMLSelectElement;
@@ -121,12 +129,15 @@ class CohortWorkbenchWidget extends Widget {
       new Option("All finite voxels", "all_voxels"),
       new Option("Auto-paired *_mask / *_dseg / *_probseg", "paired_mask"),
       new Option("All *_dseg labels (parcellation)", "dseg_all_labels"),
+      new Option("4D fMRI / DWI QC (tSNR, DVARS, .bval/.bvec)", "fmri_dwi_4d_qc"),
     );
     this._maskModeSelect.addEventListener("change", () => {
-      const isAll = this._maskModeSelect.value === "dseg_all_labels";
-      this._labelInput.disabled = isAll;
-      this._labelInput.title = isAll
-        ? "Disabled in All-Labels mode (every observed positive integer label is emitted)"
+      const disableLabel =
+        this._maskModeSelect.value === "dseg_all_labels" ||
+        this._maskModeSelect.value === "fmri_dwi_4d_qc";
+      this._labelInput.disabled = disableLabel;
+      this._labelInput.title = disableLabel
+        ? "Disabled in All-Labels and 4D fMRI/DWI QC modes"
         : "Integer label ID for *_dseg masks (0 = all non-zero labels)";
     });
 
@@ -368,25 +379,42 @@ class CohortWorkbenchWidget extends Widget {
       res.maskMode === "dseg_all_labels" ||
       res.roiLabel > 0 ||
       res.rows.some((r) => r.roiLabel !== undefined);
+    const is4dQc = res.maskMode === "fmri_dwi_4d_qc";
     const table = document.createElement("table");
     table.style.cssText =
       "width:100%;border-collapse:collapse;font-size:11px;font-family:var(--jp-code-font-family);";
     const thead = document.createElement("thead");
     const htr = document.createElement("tr");
-    const cols = [
-      "Participant",
-      "Scan",
-      ...(includeRoiCols ? ["ROI Label", "ROI Name"] : []),
-      "QC",
-      "Included",
-      "Vol (mm³)",
-      "Mean",
-      "SD (ddof=0)",
-      "Median",
-      "IQR",
-      ...res.participantsColumns,
-      "Reason",
-    ];
+    const cols = is4dQc
+      ? [
+          "Participant",
+          "Scan",
+          "Kind",
+          "Frames",
+          "QC",
+          "Included",
+          "Mean tSNR",
+          "DVARS Med",
+          "Spikes",
+          "DWI Shells",
+          "DWI Status",
+          ...res.participantsColumns,
+          "Reason",
+        ]
+      : [
+          "Participant",
+          "Scan",
+          ...(includeRoiCols ? ["ROI Label", "ROI Name"] : []),
+          "QC",
+          "Included",
+          "Vol (mm³)",
+          "Mean",
+          "SD (ddof=0)",
+          "Median",
+          "IQR",
+          ...res.participantsColumns,
+          "Reason",
+        ];
     for (const c of cols) {
       const th = document.createElement("th");
       th.textContent = c;
@@ -401,22 +429,40 @@ class CohortWorkbenchWidget extends Widget {
     for (const r of res.rows) {
       const tr = document.createElement("tr");
       tr.style.cssText = r.included ? "" : "opacity:0.65;";
-      const vals = [
-        r.participantId || "—",
-        r.scanPath,
-        ...(includeRoiCols
-          ? [r.roiLabel !== undefined ? String(r.roiLabel) : "n/a", r.roiName || ""]
-          : []),
-        r.qcStatus,
-        r.included ? "yes" : "no",
-        fmt(r.volumeMm3, 1),
-        fmt(r.mean, 4),
-        fmt(r.std, 4),
-        fmt(r.median, 4),
-        fmt(r.iqr, 4),
-        ...res.participantsColumns.map((k) => r.participants[k] || "n/a"),
-        r.excludedReason || "",
-      ];
+      const vals = is4dQc
+        ? [
+            r.participantId || "—",
+            r.scanPath,
+            r.scanKind || "—",
+            r.frames4d !== undefined ? String(r.frames4d) : "n/a",
+            r.qcStatus,
+            r.included ? "yes" : "no",
+            r.meanTsnr !== undefined ? fmt(r.meanTsnr, 2) : "n/a",
+            r.dvarsMedian !== undefined ? fmt(r.dvarsMedian, 3) : "n/a",
+            r.dvarsSpikeCount !== undefined
+              ? (r.dvarsSpikeFrames ? `${r.dvarsSpikeCount} [${r.dvarsSpikeFrames}]` : String(r.dvarsSpikeCount))
+              : "n/a",
+            r.dwiShells || "—",
+            r.dwiOk !== undefined ? (r.dwiOk ? (r.dwiWarnings ? `ok (${r.dwiWarnings})` : "ok") : `err: ${r.dwiWarnings || "invalid"}`) : "—",
+            ...res.participantsColumns.map((k) => r.participants[k] || "n/a"),
+            r.excludedReason || "",
+          ]
+        : [
+            r.participantId || "—",
+            r.scanPath,
+            ...(includeRoiCols
+              ? [r.roiLabel !== undefined ? String(r.roiLabel) : "n/a", r.roiName || ""]
+              : []),
+            r.qcStatus,
+            r.included ? "yes" : "no",
+            fmt(r.volumeMm3, 1),
+            fmt(r.mean, 4),
+            fmt(r.std, 4),
+            fmt(r.median, 4),
+            fmt(r.iqr, 4),
+            ...res.participantsColumns.map((k) => r.participants[k] || "n/a"),
+            r.excludedReason || "",
+          ];
       vals.forEach((v, colIdx) => {
         const td = document.createElement("td");
         td.style.cssText = "padding:4px 7px;border-bottom:1px solid var(--jp-border-color2);white-space:nowrap;";
@@ -508,7 +554,7 @@ class CohortWorkbenchWidget extends Widget {
       const nb = buildCohortAnalysisNotebook({
         root: this._lastResult.root,
         summaryTsvPath: tsvPath,
-        metricColumn: "mean",
+        metricColumn: this._lastResult.maskMode === "fmri_dwi_4d_qc" ? "mean_tsnr" : "mean",
       });
       const nbPath = await bridge.unique(this._lastResult.root, "cohort_group_analysis.ipynb");
       await bridge.write(nbPath, new TextEncoder().encode(JSON.stringify(nb, null, 2)));
@@ -520,32 +566,3 @@ class CohortWorkbenchWidget extends Widget {
     }
   }
 }
-
-export const neurodeskCohortPlugin: JupyterFrontEndPlugin<void> = {
-  id: "@neurodesk/jupyterlite-extension:cohort",
-  autoStart: true,
-  optional: [ICommandPalette],
-  activate(app: JupyterFrontEnd, palette: ICommandPalette | null) {
-    let widget: CohortWorkbenchWidget | undefined;
-
-    app.commands.addCommand(CMD_OPEN_COHORT_WORKBENCH, {
-      label: "Neurodesk: BIDS Cohort & ROI Summary",
-      caption: "Aggregate BIDS participants.tsv, committed QC ratings, and NIfTI ROI metrics without booting the VM",
-      execute: (args?: { root?: string }) => {
-        const root = typeof args?.root === "string" ? args.root : undefined;
-        if (!widget || widget.isDisposed) {
-          widget = new CohortWorkbenchWidget(app, root);
-          app.shell.add(widget, "main");
-        } else if (root !== undefined) {
-          widget.selectRoot(root);
-        }
-        app.shell.activateById(widget.id);
-      },
-    });
-
-    palette?.addItem({
-      command: CMD_OPEN_COHORT_WORKBENCH,
-      category: "Neurodesk",
-    });
-  },
-};

@@ -31,7 +31,7 @@ function smallBtn(label: string, title: string, onClick: () => void, primary = f
   return b;
 }
 
-class NeurodeskGitPanel extends Widget {
+export class NeurodeskGitPanel extends Widget {
   private readonly _app: JupyterFrontEnd;
   private readonly _repoSelect: HTMLSelectElement;
   private readonly _branchSelect: HTMLSelectElement;
@@ -835,13 +835,3 @@ class NeurodeskGitPanel extends Widget {
     });
   }
 }
-
-export const neurodeskGitPlugin: JupyterFrontEndPlugin<void> = {
-  id: "@neurodesk/jupyterlite-extension:git-sidebar",
-  description: "Adds a visual Git sidebar backed by Neurodesk's browser Git engine.",
-  autoStart: true,
-  activate: (app: JupyterFrontEnd) => {
-    const panel = new NeurodeskGitPanel(app);
-    app.shell.add(panel, "left", { rank: 360 });
-  },
-};

@@ -13,14 +13,16 @@ import {
   type BridgeWorkspaceUsageSummary,
   type CatalogTool,
 } from "./bridge";
-import { CMD_OPEN_COHORT_WORKBENCH } from "./cohort";
-import { CMD_OPEN_DICOM_BIDS } from "./dicom-bids";
-import { CMD_OPEN_TOOL_FORMS } from "./forms";
-import { CMD_PIN_NOTEBOOK_CONTAINER } from "./pinning";
-import { CMD_OPEN_PIPELINE_BUILDER } from "./pipeline";
+import {
+  CMD_OPEN_COHORT_WORKBENCH,
+  CMD_OPEN_DICOM_BIDS,
+  CMD_OPEN_GUEST_PORT,
+  CMD_OPEN_PIPELINE_BUILDER,
+  CMD_OPEN_QC_GALLERY,
+  CMD_OPEN_TOOL_FORMS,
+  CMD_PIN_NOTEBOOK_CONTAINER,
+} from "./command-ids";
 import { createDiagnosticsSection } from "./diagnostics";
-import { CMD_OPEN_GUEST_PORT } from "./ports";
-import { CMD_OPEN_QC_GALLERY } from "./qc-gallery";
 
 const NEURODESK_ICON = new LabIcon({
   name: "neurodesk:tools-icon",

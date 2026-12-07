@@ -8,13 +8,17 @@ import {
   buildFilterChain,
   computeErpAverage,
   computeErpDifference,
+  computeErpTopomapGrid,
+  computeJointMultiChannelErp,
   computeStftSpectrogram,
   computeTopomapGrid,
   computeWelchPsd,
+  deriveBidsChannelsPath,
   deriveBidsEventsPath,
   filterContiguousFiniteRuns,
   filterContextMarginSec,
   integrateBandPowerLinear,
+  LosslessBidsChannelsModel,
   LosslessBidsEventsModel,
   parseBidsEventsTsv,
   TOPOMAP_BANDS,
@@ -35,7 +39,9 @@ import {
   parseNiftiHeader,
   readBoundedFrame0,
   readVoxel,
+  streamNiftiFrames,
 } from "../jupyter/src/nifti-slices.ts";
+import { computeFmriQcFromFrameStream } from "../jupyter/src/fmri-qc-core.ts";
 import {
   compileBidsBatchPlan,
   discoverBidsBatchItems,
@@ -90,6 +96,12 @@ import {
   formatMultiLabelRoiCsv,
   rasVoxelToNativeIjk,
 } from "../src/niivue/analysis.ts";
+import {
+  CLUSTER_MAX_VOXELS,
+  findStatClusters,
+  findStatClustersAsync,
+  formatClustersCsv,
+} from "../src/niivue/clusters.ts";
 import {
   deriveDwiSidecarPaths,
   inspectDwiSidecars,
@@ -2681,7 +2693,7 @@ console.log("Verified Wave J: Streaming SHA-1 Git diff, shared diagnostics parit
   );
 
   // Tutorial 07
-  assert.equal(TUTORIALS.length, 7, `Expected 7 built-in tutorials, got ${TUTORIALS.length}`);
+  assert.equal(TUTORIALS.length, 8, `Expected 8 built-in tutorials, got ${TUTORIALS.length}`);
   const tutPath = await installTutorialNotebook(ws, "bids-cohort-qc-group");
   assert.equal(tutPath, "tutorials/07_bids_cohort_qc_group.ipynb");
   const tutJson = JSON.parse(new TextDecoder().decode(await ws.read(tutPath))) as { nbformat: number; cells: unknown[] };
@@ -2833,7 +2845,7 @@ console.log("Verified Wave K: Storage breakdown/safe delete, OpenNeuro prefix na
   assert.ok(bigBadRes.errors.length <= 18, `Errors must be bounded, got ${bigBadRes.errors.length}`);
 
   // 14c. Verified arm64 fsl-dtifit & fsl-fslroi Descriptors (17 total) + Batch Per-Subject Sidecar Guard
-  assert.equal(TOOL_DESCRIPTORS.length, 17, `Expected 17 Boutiques descriptors, got ${TOOL_DESCRIPTORS.length}`);
+  assert.equal(TOOL_DESCRIPTORS.length, 18, `Expected 18 Boutiques descriptors, got ${TOOL_DESCRIPTORS.length}`);
   const dtifitDesc = findToolDescriptor("fsl-dtifit")!;
   const fslroiDesc = findToolDescriptor("fsl-fslroi")!;
   assert.ok(dtifitDesc && fslroiDesc, "Missing fsl-dtifit or fsl-fslroi descriptor");
@@ -3432,3 +3444,759 @@ console.log("Verified Wave K: Storage breakdown/safe delete, OpenNeuro prefix na
   }
 }
 console.log("Verified Wave L: 4D fMRI QC (tSNR/DVARS), DWI shell inspector, 17 arm64 descriptors + batch sidecar guard, Cohort v2 all-labels + CSP HTML report + CPython parity, and multi-condition ERP A/B/A-B + CPython parity.");
+
+// ---------------------------------------------------------------------------
+// 15. Wave M: M2 Stat-Map Clusters, M3 BIDS *_channels.tsv + Joint ERP Topomap,
+//     M4 Streaming 4D Cohort QC + fsl-mcflirt (18 descriptors) + Tutorial 08
+// ---------------------------------------------------------------------------
+{
+  // 15a. M2: 3D 26-connectivity clusters (oblique affine, negative scl_slope, meter units, multi-frame, NaN, CSV injection, SciPy parity)
+  const nx = 8;
+  const ny = 8;
+  const nz = 8;
+  const nVox = nx * ny * nz;
+  const raw2Frames = new Float32Array(nVox * 2);
+  // Frame 0: empty noise; Frame 1: two clusters + adjacent opposite-sign block + NaN voxel.
+  // Use negative scl_slope = -2.0, scl_inter = 1.0 -> scaled = -2 * raw + 1:
+  //   raw = -3.0 -> scaled = +7.0 (positive cluster #1, 8 voxels 2x2x2 at i=1..2,j=1..2,k=1..2, peak at raw=-4.0 -> +9.0 at [2,1,2])
+  //   raw = +3.0 -> scaled = -5.0 (adjacent negative cluster touching face at i=3,j=1..2,k=1..2 -> MUST NOT merge with positive cluster!)
+  //   raw = -2.0 -> scaled = +5.0 (diagonal 26-connected pair at [5,5,5] & [6,6,6], 2 voxels!)
+  const f1 = nVox;
+  for (let k = 1; k <= 2; k++) {
+    for (let j = 1; j <= 2; j++) {
+      for (let i = 1; i <= 2; i++) {
+        raw2Frames[f1 + i + j * nx + k * nx * ny] = -3.0;
+      }
+      raw2Frames[f1 + 3 + j * nx + k * nx * ny] = 3.0; // adjacent opposite sign (4 voxels)
+    }
+  }
+  raw2Frames[f1 + 2 + 1 * nx + 2 * nx * ny] = -4.0; // scaled = +9.0
+  raw2Frames[f1 + 3 + 2 * nx + 2 * nx * ny] = 4.5;  // scaled = -8.0
+  raw2Frames[f1 + 5 + 5 * nx + 5 * nx * ny] = -2.0; // scaled = +5.0
+  raw2Frames[f1 + 6 + 6 * nx + 6 * nx * ny] = -2.2; // scaled = +5.4 (26-connected diagonal!)
+  raw2Frames[f1 + 0 + 0 * nx + 0 * nx * ny] = Number.NaN;
+
+  // Oblique affine in METERS (xyzt_units = 1 -> * 1000 mm)
+  const obliqueAffineMeters = [
+    [0.002, 0.0005, 0.0, -0.01],
+    [-0.0005, 0.002, 0.0, -0.02],
+    [0.0, 0.0, 0.003, -0.03],
+    [0, 0, 0, 1],
+  ];
+  const statVol = {
+    id: "stat-m2",
+    name: "zstat_oblique.nii.gz",
+    hdr: {
+      dims: [4, nx, ny, nz, 2, 1, 1, 1],
+      pixDims: [1, 0.002, 0.002, 0.003, 1, 1, 1, 1],
+      affine: obliqueAffineMeters,
+      scl_slope: 1, // deliberately stale NiiVue-mutated value; scalingOverride supplies true raw header -2, +1
+      scl_inter: 0,
+      xyzt_units: 1, // meters -> mm * 1000
+      datatypeCode: 16,
+    },
+    img: raw2Frames,
+    nFrame4D: 2,
+  };
+
+  const resM2 = findStatClusters(statVol, {
+    threshold: 4.0,
+    tailMode: "two-sided",
+    minVoxels: 2,
+    frame: 1,
+    scalingOverride: { slope: -2.0, inter: 1.0 },
+    resolveAtlasRegion: () => '=HYPERLINK("http://evil","Motor, Cortex")',
+  });
+  assert.equal(resM2.error, undefined);
+  assert.equal(resM2.frame, 1);
+  assert.equal(resM2.totalClusters, 3, `Expected 3 clusters (pos 8, neg 4, diag pos 2), got ${resM2.totalClusters}`);
+  assert.equal(resM2.clusters[0].sign, "+");
+  assert.equal(resM2.clusters[0].voxelCount, 8);
+  assert.ok(Math.abs(resM2.clusters[0].peakValue - 9.0) < 1e-6);
+  assert.deepEqual(resM2.clusters[0].peakIjk, [2, 1, 2]);
+  // Expected world mm from obliqueAffineMeters * 1000 at [2, 1, 2]:
+  // x = (0.002*2 + 0.0005*1 - 0.01)*1000 = -5.5 mm
+  // y = (-0.0005*2 + 0.002*1 - 0.02)*1000 = -19.0 mm
+  // z = (0.003*2 - 0.03)*1000 = -24.0 mm
+  assert.ok(Math.abs(resM2.clusters[0].peakWorldMm[0] - (-5.5)) < 1e-6);
+  assert.ok(Math.abs(resM2.clusters[0].peakWorldMm[1] - (-19.0)) < 1e-6);
+  assert.ok(Math.abs(resM2.clusters[0].peakWorldMm[2] - (-24.0)) < 1e-6);
+  // Negative adjacent cluster must NOT have merged with positive cluster:
+  assert.equal(resM2.clusters[1].sign, "-");
+  assert.equal(resM2.clusters[1].voxelCount, 4);
+  assert.ok(Math.abs(resM2.clusters[1].peakValue - (-8.0)) < 1e-6);
+  // 26-connected diagonal cluster:
+  assert.equal(resM2.clusters[2].sign, "+");
+  assert.equal(resM2.clusters[2].voxelCount, 2);
+  assert.ok(Math.abs(resM2.clusters[2].peakValue - 5.4) < 1e-5);
+
+  // Async version matches sync + bounded top-K heap truncation works accurately
+  const resM2Async = await findStatClustersAsync(statVol, {
+    threshold: 4.0,
+    tailMode: "two-sided",
+    minVoxels: 2,
+    maxClusters: 2,
+    frame: 1,
+    scalingOverride: { slope: -2.0, inter: 1.0 },
+  });
+  assert.equal(resM2Async.totalClusters, 3);
+  assert.equal(resM2Async.truncated, true);
+  assert.equal(resM2Async.clusters.length, 2);
+  assert.equal(resM2Async.clusters[0].voxelCount, 8);
+  assert.equal(resM2Async.clusters[1].voxelCount, 4);
+
+  // Bounded top-K heap under fragmented minVoxels=1 input (12 isolated clusters, maxClusters=3)
+  const fragArr = new Float32Array(8 * 8 * 8);
+  const fragPeaks = [3.1, 8.9, 4.2, 9.5, 5.0, 7.7, 3.8, 6.4, 9.1, 3.3, 4.9, 8.2];
+  for (let idx = 0; idx < fragPeaks.length; idx++) {
+    const fi = (idx % 4) * 2;
+    const fj = Math.floor(idx / 4) * 2;
+    fragArr[fi + fj * 8 + 0 * 64] = fragPeaks[idx];
+  }
+  const fragRes = findStatClusters(
+    { id: "frag", hdr: { dims: [3, 8, 8, 8], datatypeCode: 16, scl_slope: 1, scl_inter: 0 }, img: fragArr },
+    { threshold: 3.0, tailMode: "positive", minVoxels: 1, maxClusters: 3 },
+  );
+  assert.equal(fragRes.totalClusters, 12);
+  assert.equal(fragRes.truncated, true);
+  assert.equal(fragRes.clusters.length, 3);
+  assert.deepEqual(
+    fragRes.clusters.map((c) => Number(c.peakValue.toFixed(1))),
+    [9.5, 9.1, 8.9],
+    "Bounded heap must retain exact top-3 ranked clusters",
+  );
+
+  // RGB24 rejected & CLUSTER_MAX_VOXELS enforced
+  assert.ok(findStatClusters({ ...statVol, hdr: { ...statVol.hdr, datatypeCode: 128 } }, { threshold: 2 }).error);
+  assert.ok(
+    findStatClusters(
+      { ...statVol, hdr: { ...statVol.hdr, dims: [3, 400, 400, 400] } },
+      { threshold: 2 },
+    ).error?.includes(CLUSTER_MAX_VOXELS.toLocaleString()),
+  );
+
+  // RFC-4180 + spreadsheet formula-injection CSV export
+  const csvM2 = formatClustersCsv(resM2);
+  assert.ok(csvM2.includes('"\'=HYPERLINK(""http://evil"",""Motor, Cortex"")"'), `Expected neutralized RFC-4180 CSV field:\n${csvM2}`);
+
+  // CPython scipy.ndimage.label parity check (runs whenever Python has numpy + scipy)
+  try {
+    const pyClusterScript = [
+      "import json, numpy as np",
+      "from scipy import ndimage",
+      "arr = np.zeros((8, 8, 8), dtype=np.float64)",
+      "arr[1:3, 1:3, 1:3] = -3.0",
+      "arr[3, 1:3, 1:3] = 3.0",
+      "arr[2, 1, 2] = -4.0",
+      "arr[3, 2, 2] = 4.5",
+      "arr[5, 5, 5] = -2.0",
+      "arr[6, 6, 6] = -2.2",
+      "arr[0, 0, 0] = np.nan",
+      "scaled = -2.0 * arr + 1.0",
+      "s26 = ndimage.generate_binary_structure(3, 3)",
+      "out = []",
+      "for sign, mask in (('+', scaled >= 4.0), ('-', scaled <= -4.0)):",
+      "    lbl, n = ndimage.label(mask, structure=s26)",
+      "    for cid in range(1, n + 1):",
+      "        pts = np.argwhere(lbl == cid)",
+      "        if len(pts) < 2: continue",
+      "        vals = scaled[lbl == cid]",
+      "        idx = int(np.argmax(np.abs(vals)))",
+      "        out.append({'sign': sign, 'n': int(len(pts)), 'peak': float(vals[idx]), 'ijk': [int(x) for x in pts[idx]]})",
+      "out.sort(key=lambda c: (-c['n'], -abs(c['peak'])))",
+      "print(json.dumps(out))",
+    ].join("\n");
+    const pyOut = execFileSync("python3", ["-c", pyClusterScript], { encoding: "utf8", timeout: 15000 }).trim();
+    const pyClusters = JSON.parse(pyOut) as { sign: string; n: number; peak: number; ijk: number[] }[];
+    assert.equal(pyClusters.length, resM2.clusters.length);
+    for (let i = 0; i < pyClusters.length; i++) {
+      assert.equal(pyClusters[i].sign, resM2.clusters[i].sign);
+      assert.equal(pyClusters[i].n, resM2.clusters[i].voxelCount);
+      assert.ok(Math.abs(pyClusters[i].peak - resM2.clusters[i].peakValue) < 1e-5);
+      assert.deepEqual(pyClusters[i].ijk, resM2.clusters[i].peakIjk);
+    }
+  } catch (err) {
+    const msg = String(err);
+    if (!/No module named|ENOENT/.test(msg)) throw err;
+  }
+
+  // 15b. M3: BIDS *_channels.tsv lossless model + Joint-Rejection ERP Topomap + CPython parity
+  assert.equal(deriveBidsChannelsPath("sub-01/eeg/sub-01_task-rest_eeg.edf"), "sub-01/eeg/sub-01_task-rest_channels.tsv");
+  assert.equal(deriveBidsChannelsPath("sub-01/eeg/sub-01_task-rest_eeg.vhdr"), "sub-01/eeg/sub-01_task-rest_channels.tsv");
+  assert.equal(deriveBidsChannelsPath("plain_recording.edf"), undefined);
+
+  // Roundtrip preserving BOM, CRLF, unknown columns, and padding when status/status_description are absent
+  const minimalChTsv = "\ufeffname\ttype\tunits\textra_col\r\nFp1\tEEG\tuV\tkeep1\r\nCz\tEEG\tuV\tkeep2\r\nPz\tEEG\tuV\tkeep3\r\n";
+  const chModel = LosslessBidsChannelsModel.parse(minimalChTsv);
+  assert.equal(chModel.canSave, true);
+  assert.equal(chModel.badChannelNames().size, 0);
+  chModel.setChannelStatus("Fp1", "bad", "bridge artifact");
+  assert.deepEqual([...chModel.badChannelNames()], ["Fp1"]);
+  const serializedCh = chModel.serialize();
+  assert.ok(serializedCh.startsWith("\ufeffname\ttype\tunits\textra_col\tstatus\tstatus_description\r\n"));
+  assert.ok(serializedCh.includes("Fp1\tEEG\tuV\tkeep1\tbad\tbridge artifact\r\n"));
+  assert.ok(serializedCh.includes("Cz\tEEG\tuV\tkeep2\tgood\tn/a\r\n"));
+  assert.ok(serializedCh.includes("Pz\tEEG\tuV\tkeep3\tgood\tn/a\r\n"));
+
+  const malformedCh = LosslessBidsChannelsModel.parse("label\ttype\nFp1\tEEG\n");
+  assert.equal(malformedCh.canSave, false);
+
+  // Joint multi-channel rejection: 4 mapped 10-20 channels, 3 events; event #1 has artifact ONLY on Fp1 (>150 uV)
+  // -> MUST reject event #1 across ALL 4 channels so every channel averages only events #0 and #2!
+  const jFs = 100;
+  const nSamp = 101; // -200ms..+800ms
+  const mkEp = (peakUv: number, spikeAt?: number) => {
+    const a = new Float64Array(nSamp);
+    a[50] = peakUv; // +300 ms
+    if (spikeAt !== undefined) a[spikeAt] = 250; // triggers >150 uV peak-to-peak artifact
+    return a;
+  };
+  const jointRes = computeJointMultiChannelErp(
+    [
+      { label: "Fp1", epochs: [mkEp(-10), mkEp(-10, 60), mkEp(-14)] },
+      { label: "Fp2", epochs: [mkEp(-8), mkEp(99), mkEp(-12)] }, // event #1 has 99 uV on Fp2; MUST be dropped jointly!
+      { label: "O1", epochs: [mkEp(20), mkEp(-80), mkEp(24)] },
+      { label: "O2", epochs: [mkEp(18), mkEp(-70), mkEp(22)] },
+    ],
+    { fs: jFs, preSec: 0.2, postSec: 0.8, rejectPeakToPeakUv: 150 },
+  );
+  assert.equal(jointRes.available, true);
+  assert.equal(jointRes.acceptedEpochs, 2, "Joint rejection must drop event #1 across all channels");
+  assert.equal(jointRes.rejectedArtifact, 1);
+  assert.ok(Math.abs(jointRes.channelMeansUv.get("Fp2")![50] - (-10)) < 1e-9, "Fp2 must average only clean events (-8, -12 -> -10)");
+  assert.ok(Math.abs(jointRes.channelMeansUv.get("O1")![50] - 22) < 1e-9, "O1 must average only clean events (20, 24 -> 22)");
+
+  const erpTopo = computeErpTopomapGrid(
+    [...jointRes.channelMeansUv.entries()].map(([label, w]) => ({ label, amplitudeUv: w[50] })),
+    "car",
+    {
+      latencyMs: 300,
+      conditionLabel: "target",
+      acceptedEpochs: jointRes.acceptedEpochs,
+      rejectedArtifact: jointRes.rejectedArtifact,
+      skippedBoundary: jointRes.skippedBoundary,
+    },
+    32,
+  );
+  assert.equal(erpTopo.available, true);
+  assert.equal(erpTopo.electrodes.length, 4);
+  assert.ok(erpTopo.maxAbsUv >= 21.9, `Symmetric maxAbsUv must bound +22 uV, got ${erpTopo.maxAbsUv}`);
+  const bipolarErpTopo = computeErpTopomapGrid(
+    [...jointRes.channelMeansUv.entries()].map(([label, w]) => ({ label, amplitudeUv: w[50] })),
+    "bipolar",
+    { latencyMs: 300, conditionLabel: "target", acceptedEpochs: 2, rejectedArtifact: 1, skippedBoundary: 0 },
+  );
+  assert.equal(bipolarErpTopo.available, false);
+
+  // CPython parity for generated EEG notebook joint ERP topomap + badChannels exclusion
+  const topoTmp = mkdtempSync(join(tmpdir(), "nd-m3-topo-"));
+  try {
+    const fsM3 = 100;
+    const durM3 = 8;
+    const totalM3 = fsM3 * durM3;
+    const chLabels = ["Fp1", "Fp2", "O1", "O2", "Pz"];
+    const chData = chLabels.map(() => new Float64Array(totalM3));
+    const onsets = [1.5, 3.5, 5.5];
+    // Event 0 & 2 clean (+20 uV on Pz/O1/O2, -10 uV on Fp1/Fp2 at +300 ms); Event 1 has +260 uV blink on Fp1!
+    for (let ei = 0; ei < onsets.length; ei++) {
+      const idxPeak = Math.round((onsets[ei] + 0.3) * fsM3);
+      chData[0][idxPeak] = ei === 1 ? 260 : -10;
+      chData[1][idxPeak] = ei === 1 ? 80 : -10;
+      chData[2][idxPeak] = 20;
+      chData[3][idxPeak] = 20;
+      chData[4][idxPeak] = 25;
+    }
+    // Write 5-channel BrainVision file (simple float32 binary)
+    const vhdr = [
+      "Brain Vision Data Exchange Header File Version 1.0",
+      "[Common Infos]",
+      "DataFile=sub-01_task-m3_eeg.eeg",
+      "DataFormat=BINARY",
+      "DataOrientation=MULTIPLEXED",
+      `NumberOfChannels=${chLabels.length}`,
+      `SamplingInterval=${1_000_000 / fsM3}`,
+      "[Binary Infos]",
+      "BinaryFormat=IEEE_FLOAT_32",
+      "[Channel Infos]",
+      ...chLabels.map((lbl, i) => `Ch${i + 1}=${lbl},,1,uV`),
+      "",
+    ].join("\n");
+    writeFileSync(join(topoTmp, "sub-01_task-m3_eeg.vhdr"), vhdr);
+    const eegBin = new Float32Array(totalM3 * chLabels.length);
+    for (let s = 0; s < totalM3; s++) {
+      for (let c = 0; c < chLabels.length; c++) eegBin[s * chLabels.length + c] = chData[c][s];
+    }
+    writeFileSync(join(topoTmp, "sub-01_task-m3_eeg.eeg"), new Uint8Array(eegBin.buffer));
+    writeFileSync(
+      join(topoTmp, "sub-01_task-m3_events.tsv"),
+      "onset\tduration\ttrial_type\n1.5\t0\ttarget\n3.5\t0\ttarget\n5.5\t0\ttarget\n",
+    );
+
+    const nbTopo = buildEegAnalysisNotebook({
+      recordingPath: "sub-01_task-m3_eeg.vhdr",
+      format: "BrainVision",
+      montage: "raw",
+      startSec: 0,
+      windowSec: 4,
+      highPassHz: 0,
+      lowPassHz: 0,
+      notchHz: 0,
+      demean: false,
+      channels: chLabels,
+      badChannels: ["BadAux"],
+      psdChannel: "Pz",
+      eventsTsvPath: "sub-01_task-m3_events.tsv",
+      erp: {
+        channel: "Pz",
+        trialType: "target",
+        preSec: 0.2,
+        postSec: 0.8,
+        rejectPeakToPeakUv: 150,
+        markerSource: "bids",
+        topomapChannels: ["Fp1", "Fp2", "O1", "O2", "Pz"],
+        topomapLatencyMs: 300,
+      },
+    });
+    const pyRunM3 = (nb: { cells: object[] }, cwd: string): { ranMath: boolean; stdout: string } => {
+      const code = (nb.cells as { cell_type?: string; source?: string[] }[])
+        .filter((c) => c.cell_type === "code")
+        .map((c) => (c.source ?? []).join(""))
+        .join("\n\n");
+      const wrapper = [
+        "import sys, types, importlib.util",
+        "code = sys.stdin.read()",
+        "compile(code, '<m3-nb>', 'exec')",
+        "if importlib.util.find_spec('numpy') is None or importlib.util.find_spec('scipy') is None:",
+        "    print('SYNTAX_ONLY_OK')",
+        "    sys.exit(0)",
+        "if importlib.util.find_spec('matplotlib') is None:",
+        "    class _A:",
+        "        def __getattr__(self, _n): return lambda *a, **k: None",
+        "    class _P:",
+        "        def subplots(self, *a, **k):",
+        "            n = a[0] if a and isinstance(a[0], int) and a[0] > 1 else 1",
+        "            return (object(), tuple(_A() for _ in range(n)) if n > 1 else _A())",
+        "        def __getattr__(self, _n): return lambda *a, **k: None",
+        "    m = types.ModuleType('matplotlib'); m.pyplot = _P()",
+        "    sys.modules['matplotlib'] = m; sys.modules['matplotlib.pyplot'] = m.pyplot",
+        "else:",
+        "    import matplotlib; matplotlib.use('Agg')",
+        "exec(compile(code, '<m3-nb>', 'exec'), {'__name__': '__main__'})",
+      ].join("\n");
+      const out = execFileSync("python3", ["-c", wrapper], { input: code, cwd, encoding: "utf8", timeout: 25000 });
+      return { ranMath: !out.includes("SYNTAX_ONLY_OK"), stdout: out };
+    };
+    const pyTopo = pyRunM3(nbTopo, topoTmp);
+    if (pyTopo.ranMath) {
+      assert.ok(
+        pyTopo.stdout.includes("ERP Topomap Joint A @ 300.0 ms (n=2, rej=1, bnd=0):"),
+        `Expected joint rejection n=2, rej=1 in Python notebook:\n${pyTopo.stdout}`,
+      );
+      assert.ok(
+        pyTopo.stdout.includes('"Fp2": -10.0') && pyTopo.stdout.includes('"Pz": 25.0'),
+        `Expected exact clean-epoch joint averages in Python notebook:\n${pyTopo.stdout}`,
+      );
+    }
+
+    // Discontinuous EDF+D guard: generated Python notebook must NOT average joint ERP topomap across recording gaps
+    const nbDisc = buildEegAnalysisNotebook({
+      recordingPath: "sub-01_task-m3_eeg.vhdr",
+      format: "EDF+",
+      discontinuous: true,
+      montage: "raw",
+      startSec: 0,
+      windowSec: 4,
+      highPassHz: 0,
+      lowPassHz: 0,
+      notchHz: 0,
+      demean: false,
+      channels: chLabels,
+      psdChannel: "Pz",
+      eventsTsvPath: "sub-01_task-m3_events.tsv",
+      erp: {
+        channel: "Pz",
+        trialType: "target",
+        preSec: 0.2,
+        postSec: 0.8,
+        rejectPeakToPeakUv: 150,
+        markerSource: "bids",
+        topomapChannels: ["Fp1", "Fp2", "O1", "O2", "Pz"],
+        topomapLatencyMs: 300,
+      },
+    });
+    const pyDisc = pyRunM3(nbDisc, topoTmp);
+    if (pyDisc.ranMath) {
+      assert.ok(
+        pyDisc.stdout.includes("Discontinuous recording (EDF+D/BDF+D): skipping Python joint ERP topomap"),
+        `Discontinuous EDF+D recording must skip Python joint ERP topomap:\n${pyDisc.stdout}`,
+      );
+      assert.ok(!pyDisc.stdout.includes("ERP Topomap Joint A @"));
+    }
+  } finally {
+    rmSync(topoTmp, { recursive: true, force: true });
+  }
+
+  // 15c. M4: Streaming 4D NIfTI QC + Cohort fmri_dwi_4d_qc mode + fsl-mcflirt + Tutorial 08
+  const makeSynthNifti4D = (
+    dims: [number, number, number, number],
+    voxelFn: (i: number, j: number, k: number, t: number) => number,
+  ): Uint8Array => {
+    const [d1, d2, d3, d4] = dims;
+    const hdrSize = 352;
+    const nTotal = d1 * d2 * d3 * d4;
+    const buf = new Uint8Array(hdrSize + nTotal * 4);
+    const dv = new DataView(buf.buffer);
+    dv.setInt32(0, 348, true);
+    dv.setInt16(40, d4 > 1 ? 4 : 3, true);
+    dv.setInt16(42, d1, true);
+    dv.setInt16(44, d2, true);
+    dv.setInt16(46, d3, true);
+    dv.setInt16(48, d4, true);
+    dv.setInt16(70, 16, true); // float32
+    dv.setInt16(72, 32, true);
+    dv.setFloat32(76, 1, true);
+    dv.setFloat32(80, 2, true);
+    dv.setFloat32(84, 2, true);
+    dv.setFloat32(88, 2, true);
+    dv.setFloat32(92, 2, true);
+    dv.setFloat32(108, hdrSize, true);
+    dv.setFloat32(112, 1, true);
+    dv.setFloat32(116, 0, true);
+    dv.setInt16(254, 1, true); // sform_code = 1
+    dv.setFloat32(280, 2, true);
+    dv.setFloat32(300, 2, true);
+    dv.setFloat32(320, 2, true);
+    buf.set(new TextEncoder().encode("n+1\0"), 344);
+    const stride3 = d1 * d2 * d3;
+    for (let t = 0; t < d4; t++) {
+      for (let k = 0; k < d3; k++) {
+        for (let j = 0; j < d2; j++) {
+          for (let i = 0; i < d1; i++) {
+            const idx = t * stride3 + i + j * d1 + k * d1 * d2;
+            dv.setFloat32(hdrSize + idx * 4, voxelFn(i, j, k, t), true);
+          }
+        }
+      }
+    }
+    return buf;
+  };
+
+  const bold4dBytes = makeSynthNifti4D([4, 4, 4, 10], (i, j, k, t) => {
+    const inside = i >= 1 && i <= 2 && j >= 1 && j <= 2 && k >= 1 && k <= 2;
+    if (!inside) return 0;
+    const base = 1000 + ((t % 2 === 0 ? 1 : -1) * 2) + i * 3;
+    return t === 5 ? base + 120 : base; // motion spike at frame 5
+  });
+  const dwi4dBytes = makeSynthNifti4D([4, 4, 4, 7], (i, j, k, t) => (i >= 1 && j >= 1 && k >= 1 ? 500 - t * 20 : 0));
+  const anat3dBytes = makeSynthNifti4D([4, 4, 4, 1], (i, j, k) => (i >= 1 && j >= 1 && k >= 1 ? 200 : 0));
+
+  // Verify streamNiftiFrames on BOTH .nii and .nii.gz matches computeGlobalFmriQc identically
+  const { gzipSync } = await import("node:zlib");
+  const bold4dGzBytes = new Uint8Array(gzipSync(bold4dBytes));
+  const files4d = new Map<string, Uint8Array>([
+    ["cohort4d/participants.tsv", new TextEncoder().encode("participant_id\tgroup\nsub-01\tcontrol\n")],
+    ["cohort4d/sub-01/func/sub-01_task-rest_bold.nii.gz", bold4dGzBytes],
+    ["cohort4d/sub-01/func/sub-01_task-rest_raw_bold.nii", bold4dBytes],
+    ["cohort4d/sub-01/dwi/sub-01_dwi.nii.gz", new Uint8Array(gzipSync(dwi4dBytes))],
+    ["cohort4d/sub-01/dwi/sub-01_dwi.bval", new TextEncoder().encode("0 1000 1000 1000 1000 1000 1000\n")],
+    [
+      "cohort4d/sub-01/dwi/sub-01_dwi.bvec",
+      new TextEncoder().encode("0 1 0 0 -1 0 0\n0 0 1 0 0 -1 0\n0 0 0 1 0 0 -1\n"),
+    ],
+    ["cohort4d/sub-01/anat/sub-01_T1w.nii.gz", new Uint8Array(gzipSync(anat3dBytes))],
+  ]);
+
+  const mock4dFs: CohortFsLike = {
+    async list(dir: string) {
+      const prefix = dir ? `${dir.replace(/\/+$/, "")}/` : "";
+      const seen = new Map<string, { name: string; path: string; dir: boolean }>();
+      for (const p of files4d.keys()) {
+        if (!p.startsWith(prefix)) continue;
+        const rest = p.slice(prefix.length);
+        const slash = rest.indexOf("/");
+        if (slash >= 0) {
+          const name = rest.slice(0, slash);
+          seen.set(name, { name, path: `${prefix}${name}`, dir: true });
+        } else {
+          seen.set(rest, { name: rest, path: p, dir: false });
+        }
+      }
+      return [...seen.values()];
+    },
+    async stat(path: string) {
+      const data = files4d.get(path);
+      if (!data) throw Object.assign(new Error(`ENOENT: ${path}`), { code: "ENOENT" });
+      return { dir: false, size: data.byteLength, mtimeMs: 1700000000000 };
+    },
+    async read(path: string) {
+      const data = files4d.get(path);
+      if (!data) throw Object.assign(new Error(`ENOENT: ${path}`), { code: "ENOENT" });
+      return data;
+    },
+    async readRange(path: string, offset: number, length: number) {
+      const data = files4d.get(path);
+      if (!data) throw Object.assign(new Error(`ENOENT: ${path}`), { code: "ENOENT" });
+      return data.subarray(offset, Math.min(data.byteLength, offset + length));
+    },
+  };
+
+  // Compare in-memory computeGlobalFmriQc against streaming cohort QC
+  const boldFloat32 = new Float32Array(bold4dBytes.buffer, 352);
+  const directQc = computeGlobalFmriQc({
+    id: "direct-bold",
+    hdr: { dims: [4, 4, 4, 4, 10], datatypeCode: 16, scl_slope: 1, scl_inter: 0 },
+    img: boldFloat32,
+    nFrame4D: 10,
+  });
+
+  const cohort4dRes = await runCohortSummary(
+    mock4dFs,
+    {
+      readBoundedFrame0,
+      streamNiftiFrames,
+      computeFmriQcFromFrameStream,
+      deriveDwiSidecarPaths,
+      inspectDwiSidecars,
+      readVoxel,
+      computeContentFingerprint,
+      checkOverlayGeometry,
+      classifyOverlayRule,
+      escapeTsvField,
+      unescapeTsvField,
+      escapeSpreadsheetTsvField,
+      unescapeSpreadsheetTsvField,
+    },
+    {
+      root: "cohort4d",
+      maskMode: "fmri_dwi_4d_qc",
+      excludeQcFail: false,
+    },
+  );
+  assert.equal(cohort4dRes.totalScans, 4);
+  assert.equal(cohort4dRes.includedScans, 3);
+  assert.equal(cohort4dRes.excludedScans, 1);
+
+  const boldGzRow = cohort4dRes.rows.find((r) => r.scanPath.endsWith("sub-01_task-rest_bold.nii.gz"));
+  const boldRawRow = cohort4dRes.rows.find((r) => r.scanPath.endsWith("sub-01_task-rest_raw_bold.nii"));
+  const dwiRow = cohort4dRes.rows.find((r) => r.scanPath.endsWith("sub-01_dwi.nii.gz"));
+  const anatRow = cohort4dRes.rows.find((r) => r.scanPath.endsWith("sub-01_T1w.nii.gz"));
+
+  assert.ok(boldGzRow && boldRawRow && dwiRow && anatRow);
+  assert.equal(boldGzRow.scanKind, "bold");
+  assert.equal(boldGzRow.frames4d, 10);
+  assert.ok(Math.abs((boldGzRow.meanTsnr ?? 0) - directQc.meanTsnr) < 1e-9, "Streaming gzip 4D tSNR must match direct computeGlobalFmriQc");
+  assert.ok(Math.abs((boldRawRow.meanTsnr ?? 0) - directQc.meanTsnr) < 1e-9, "Streaming uncompressed 4D tSNR must match direct computeGlobalFmriQc");
+  assert.ok(Math.abs((boldGzRow.dvarsMedian ?? 0) - directQc.dvarsMedian) < 1e-9);
+  assert.ok(boldGzRow.dvarsSpikeFrames?.includes("5"), `Expected spike at frame 5, got ${boldGzRow.dvarsSpikeFrames}`);
+
+  assert.equal(dwiRow.scanKind, "dwi");
+  assert.equal(dwiRow.dwiOk, true);
+  assert.equal(dwiRow.dwiB0Count, 1);
+  assert.ok(dwiRow.dwiShells?.includes("b=1000(6)"), `Expected b=1000(6) shell, got ${dwiRow.dwiShells}`);
+  assert.equal(dwiRow.meanTsnr, undefined, "DWI scan must NOT emit fake whole-DWI tSNR/DVARS");
+
+  assert.equal(anatRow.included, false);
+  assert.equal(anatRow.excludedReason, "not_4d_scan");
+  assert.equal(anatRow.scanKind, "3d");
+
+  const tsv4d = serializeCohortSummaryTsv(cohort4dRes, { escapeTsvField, escapeSpreadsheetTsvField });
+  assert.ok(tsv4d.includes("scan_kind\tframes_4d\tmean_tsnr\tmedian_tsnr\tdvars_median"));
+  const html4d = buildCohortReportHtml(cohort4dRes, { generatedAt: "2026-12-07T00:00:00Z" });
+  assert.ok(html4d.includes("4D fMRI Mean Foreground tSNR") && !/<script/i.test(html4d));
+  const nb4d = buildCohortAnalysisNotebook({ root: "cohort4d", summaryTsvPath: "cohort4d/group_summary.tsv", metricColumn: "mean_tsnr" });
+  assert.ok(JSON.stringify(nb4d).includes("mean_tsnr"));
+
+  // Verify truncated 4D NIfTI (header declares 5 frames, file contains only 3 frames) is rejected as read_error
+  // for BOTH BOLD and DWI scans in both uncompressed .nii and compressed .nii.gz formats!
+  const full5 = makeSynthNifti4D([4, 4, 4, 5], (i, j, k) => (i >= 1 && j >= 1 && k >= 1 ? 500 : 0));
+  const trunc5to3 = full5.slice(0, 352 + 4 * 4 * 4 * 3 * 4); // only 3 full frames
+  const trunc5to3Gz = new Uint8Array(gzipSync(trunc5to3));
+  const full5Gz = new Uint8Array(gzipSync(full5));
+  const missingFooterGz = full5Gz.slice(0, full5Gz.byteLength - 8); // all 5 frames intact, missing 8-byte gzip CRC32/ISIZE trailer!
+  const bval5 = new TextEncoder().encode("0 1000 1000 1000 1000\n");
+  const bvec5 = new TextEncoder().encode("0 1 0 0 -1\n0 0 1 0 0\n0 0 0 1 0\n");
+  const truncFiles = new Map<string, Uint8Array>([
+    ["trunc4d/sub-01/func/sub-01_task-trunc_bold.nii", trunc5to3],
+    ["trunc4d/sub-01/func/sub-01_task-truncgz_bold.nii.gz", trunc5to3Gz],
+    ["trunc4d/sub-01/func/sub-01_task-nofooter_bold.nii.gz", missingFooterGz],
+    ["trunc4d/sub-01/dwi/sub-01_trunc_dwi.nii", trunc5to3],
+    ["trunc4d/sub-01/dwi/sub-01_trunc_dwi.bval", bval5],
+    ["trunc4d/sub-01/dwi/sub-01_trunc_dwi.bvec", bvec5],
+    ["trunc4d/sub-01/dwi/sub-01_truncgz_dwi.nii.gz", trunc5to3Gz],
+    ["trunc4d/sub-01/dwi/sub-01_truncgz_dwi.bval", bval5],
+    ["trunc4d/sub-01/dwi/sub-01_truncgz_dwi.bvec", bvec5],
+    ["trunc4d/sub-01/dwi/sub-01_nofooter_dwi.nii.gz", missingFooterGz],
+    ["trunc4d/sub-01/dwi/sub-01_nofooter_dwi.bval", bval5],
+    ["trunc4d/sub-01/dwi/sub-01_nofooter_dwi.bvec", bvec5],
+  ]);
+  const truncFs: CohortFsLike = {
+    async list(dir: string) {
+      const prefix = dir ? `${dir.replace(/\/+$/, "")}/` : "";
+      const seen = new Map<string, { name: string; path: string; dir: boolean }>();
+      for (const p of truncFiles.keys()) {
+        if (!p.startsWith(prefix)) continue;
+        const rest = p.slice(prefix.length);
+        const slash = rest.indexOf("/");
+        if (slash >= 0) {
+          const name = rest.slice(0, slash);
+          seen.set(name, { name, path: `${prefix}${name}`, dir: true });
+        } else {
+          seen.set(rest, { name: rest, path: p, dir: false });
+        }
+      }
+      return [...seen.values()];
+    },
+    async stat(path: string) {
+      const d = truncFiles.get(path);
+      if (!d) throw Object.assign(new Error(`ENOENT: ${path}`), { code: "ENOENT" });
+      return { dir: false, size: d.byteLength, mtimeMs: 1700000000000 };
+    },
+    async read(path: string) {
+      const d = truncFiles.get(path);
+      if (!d) throw Object.assign(new Error(`ENOENT: ${path}`), { code: "ENOENT" });
+      return d;
+    },
+    async readRange(path: string, offset: number, length: number) {
+      const d = truncFiles.get(path);
+      if (!d) throw Object.assign(new Error(`ENOENT: ${path}`), { code: "ENOENT" });
+      return d.subarray(offset, Math.min(d.byteLength, offset + length));
+    },
+  };
+  const truncRes = await runCohortSummary(
+    truncFs,
+    {
+      readBoundedFrame0,
+      streamNiftiFrames,
+      computeFmriQcFromFrameStream,
+      deriveDwiSidecarPaths,
+      inspectDwiSidecars,
+      readVoxel,
+      computeContentFingerprint,
+      checkOverlayGeometry,
+      classifyOverlayRule,
+      escapeTsvField,
+      unescapeTsvField,
+      escapeSpreadsheetTsvField,
+      unescapeSpreadsheetTsvField,
+    },
+    { root: "trunc4d", maskMode: "fmri_dwi_4d_qc", excludeQcFail: false },
+  );
+  assert.equal(truncRes.includedScans, 0, "Truncated/missing-footer 4D NIfTI (BOLD & DWI) must never be included");
+  assert.equal(truncRes.excludedScans, 6);
+  assert.ok(truncRes.rows.every((r) => !r.included && r.excludedReason === "read_error"), `Expected read_error for all 6 truncated/missing-footer 4D files: ${JSON.stringify(truncRes.rows)}`);
+
+  // Verify intact large >60M-sample real-world DWI (96x96x60x120 = 66,355,200 uint8 samples) IS included (not blocked by BOLD's 60M cap!)
+  const largeDwiHdr = new Uint8Array(352);
+  const ldv = new DataView(largeDwiHdr.buffer);
+  ldv.setInt32(0, 348, true);
+  ldv.setInt16(40, 4, true);
+  ldv.setInt16(42, 96, true);
+  ldv.setInt16(44, 96, true);
+  ldv.setInt16(46, 60, true);
+  ldv.setInt16(48, 120, true);
+  ldv.setInt16(70, 2, true); // uint8
+  ldv.setInt16(72, 8, true);
+  ldv.setFloat32(76, 1, true);
+  ldv.setFloat32(80, 2, true);
+  ldv.setFloat32(84, 2, true);
+  ldv.setFloat32(88, 2, true);
+  ldv.setFloat32(92, 4, true);
+  ldv.setFloat32(108, 352, true);
+  ldv.setFloat32(112, 1, true);
+  ldv.setFloat32(116, 0, true);
+  ldv.setInt16(254, 1, true);
+  ldv.setFloat32(280, 2, true);
+  ldv.setFloat32(300, 2, true);
+  ldv.setFloat32(320, 2, true);
+  largeDwiHdr.set(new TextEncoder().encode("n+1\0"), 344);
+  const largeDwiRaw = new Uint8Array(352 + 96 * 96 * 60 * 120);
+  largeDwiRaw.set(largeDwiHdr, 0);
+  const largeDwiGz = new Uint8Array(gzipSync(largeDwiRaw));
+  const bval120 = new TextEncoder().encode(`0 ${Array(119).fill("1000").join(" ")}\n`);
+  const bvec120 = new TextEncoder().encode(
+    `0 ${Array(119).fill("1").join(" ")}\n0 ${Array(119).fill("0").join(" ")}\n0 ${Array(119).fill("0").join(" ")}\n`,
+  );
+  const largeDwiFiles = new Map<string, Uint8Array>([
+    ["largedwi/sub-01/dwi/sub-01_dwi.nii.gz", largeDwiGz],
+    ["largedwi/sub-01/dwi/sub-01_dwi.bval", bval120],
+    ["largedwi/sub-01/dwi/sub-01_dwi.bvec", bvec120],
+  ]);
+  const largeDwiFs: CohortFsLike = {
+    async list(dir: string) {
+      const prefix = dir ? `${dir.replace(/\/+$/, "")}/` : "";
+      const seen = new Map<string, { name: string; path: string; dir: boolean }>();
+      for (const p of largeDwiFiles.keys()) {
+        if (!p.startsWith(prefix)) continue;
+        const rest = p.slice(prefix.length);
+        const slash = rest.indexOf("/");
+        if (slash >= 0) {
+          const name = rest.slice(0, slash);
+          seen.set(name, { name, path: `${prefix}${name}`, dir: true });
+        } else {
+          seen.set(rest, { name: rest, path: p, dir: false });
+        }
+      }
+      return [...seen.values()];
+    },
+    async stat(path: string) {
+      const d = largeDwiFiles.get(path);
+      if (!d) throw Object.assign(new Error(`ENOENT: ${path}`), { code: "ENOENT" });
+      return { dir: false, size: d.byteLength, mtimeMs: 1700000000000 };
+    },
+    async read(path: string) {
+      const d = largeDwiFiles.get(path);
+      if (!d) throw Object.assign(new Error(`ENOENT: ${path}`), { code: "ENOENT" });
+      return d;
+    },
+    async readRange(path: string, offset: number, length: number) {
+      const d = largeDwiFiles.get(path);
+      if (!d) throw Object.assign(new Error(`ENOENT: ${path}`), { code: "ENOENT" });
+      return d.subarray(offset, Math.min(d.byteLength, offset + length));
+    },
+  };
+  const largeDwiRes = await runCohortSummary(
+    largeDwiFs,
+    {
+      readBoundedFrame0,
+      streamNiftiFrames,
+      computeFmriQcFromFrameStream,
+      deriveDwiSidecarPaths,
+      inspectDwiSidecars,
+      readVoxel,
+      computeContentFingerprint,
+      checkOverlayGeometry,
+      classifyOverlayRule,
+      escapeTsvField,
+      unescapeTsvField,
+      escapeSpreadsheetTsvField,
+      unescapeSpreadsheetTsvField,
+    },
+    { root: "largedwi", maskMode: "fmri_dwi_4d_qc", excludeQcFail: false },
+  );
+  assert.equal(largeDwiRes.includedScans, 1, `Intact 66M-sample DWI .nii.gz must be included: ${JSON.stringify(largeDwiRes.rows)}`);
+  assert.equal(largeDwiRes.rows[0].scanKind, "dwi");
+  assert.equal(largeDwiRes.rows[0].frames4d, 120);
+  assert.equal(largeDwiRes.rows[0].dwiOk, true);
+  assert.equal(largeDwiRes.rows[0].dwiB0Count, 1);
+
+  // Verified arm64 fsl-mcflirt descriptor
+  const mcflirt = findToolDescriptor("fsl-mcflirt");
+  assert.ok(mcflirt, "Missing fsl-mcflirt descriptor");
+  assert.equal(mcflirt["container-image"].image, "fsl");
+  const mcfArgv = buildArgv(mcflirt, { input: "bold.nii.gz", out_base: "bold_mcf", cost: "normcorr", stages: 3, plots: true });
+  assert.deepEqual(mcfArgv, ["mcflirt", "-in", "bold.nii.gz", "-out", "bold_mcf", "-cost", "normcorr", "-stages", "3", "-plots"]);
+  const mcfOutsWithPlots = resolveOutputs(mcflirt, { input: "bold.nii.gz", out_base: "bold_mcf.nii.gz", plots: true });
+  assert.deepEqual(mcfOutsWithPlots.map((o) => o.path), ["bold_mcf.nii.gz", "bold_mcf.par"]);
+  const mcfOutsNoPlots = resolveOutputs(mcflirt, { input: "bold.nii.gz", out_base: "bold_mcf", plots: false });
+  assert.deepEqual(mcfOutsNoPlots.map((o) => o.path), ["bold_mcf.nii.gz"]);
+
+  // Tutorial 08 install & validation
+  const tut08Spec = TUTORIALS.find((t) => t.id === "fmri-qc-clusters");
+  assert.ok(tut08Spec && tut08Spec.filename === "08_fmri_qc_and_clusters.ipynb" && tut08Spec.kernel === "python");
+  const tutWs = new Workspace(new LocalMemoryFs());
+  const tut08Path = await installTutorialNotebook(tutWs, "fmri-qc-clusters");
+  const tut08Nb = JSON.parse(new TextDecoder().decode(await tutWs.read(tut08Path))) as { cells: unknown[]; nbformat: number };
+  assert.equal(tut08Nb.nbformat, 4);
+  assert.ok(tut08Nb.cells.length >= 3);
+}
+console.log("Verified Wave M: M2 NiiVue 3D clusters + SciPy parity, M3 *_channels.tsv + joint-rejection ERP topomap + CPython parity, M4 streaming 4D Cohort QC + fsl-mcflirt (18 descriptors) + Tutorial 08.");

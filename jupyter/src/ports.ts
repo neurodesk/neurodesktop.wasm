@@ -3,7 +3,8 @@ import { Dialog, ICommandPalette, InputDialog, MainAreaWidget, showDialog, showE
 import { Widget } from "@lumino/widgets";
 import { errorMessage, getBridge } from "./bridge";
 
-export const CMD_OPEN_GUEST_PORT = "neurodesk:open-guest-port";
+import { CMD_OPEN_GUEST_PORT } from "./command-ids";
+export { CMD_OPEN_GUEST_PORT };
 
 /** Ports explicitly confirmed by the user in this session. */
 const trustedPorts = new Set<number>();

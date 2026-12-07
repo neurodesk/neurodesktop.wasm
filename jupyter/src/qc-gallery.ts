@@ -12,9 +12,17 @@ import {
   unescapeSpreadsheetTsvField,
   unescapeTsvField,
 } from "./qc-report";
-import { CMD_OPEN_IN_WEBAPP } from "./webapps";
+import { CMD_OPEN_IN_WEBAPP, CMD_OPEN_QC_GALLERY } from "./command-ids";
+import { hasUnsavedQcDrafts } from "./qc-drafts";
 
-export { buildQcReportHtmlFromTsv, escapeSpreadsheetTsvField, escapeTsvField, unescapeSpreadsheetTsvField };
+export {
+  buildQcReportHtmlFromTsv,
+  CMD_OPEN_QC_GALLERY,
+  escapeSpreadsheetTsvField,
+  escapeTsvField,
+  hasUnsavedQcDrafts,
+  unescapeSpreadsheetTsvField,
+};
 import {
   renderNiftiMosaicFromWorkspace,
   renderPairComparisonFromWorkspace,
@@ -22,8 +30,6 @@ import {
   type NiftiSlicePlane,
   type PairComparisonResult,
 } from "./nifti-slices";
-
-export const CMD_OPEN_QC_GALLERY = "neurodesk:open-qc-gallery";
 
 const BTN_CSS =
   "padding:4px 9px;border:1px solid var(--jp-border-color1);border-radius:4px;background:var(--jp-layout-color2);color:var(--jp-ui-font-color1);cursor:pointer;font-size:12px;";
@@ -134,20 +140,6 @@ function parseBidsEntityMeta(path: string): BidsEntityMeta {
 
 const MAX_REPORT_IMAGES = 60;
 const MAX_REPORT_PNG_BYTES = 6 * 1024 * 1024;
-
-/** Returns true if uncommitted localStorage QC draft edits exist for `root`. */
-export function hasUnsavedQcDrafts(root: string): boolean {
-  const clean = root.trim().replace(/^\/+|\/+$/g, "");
-  const tsvPath = clean ? `${clean}/qc_ratings.tsv` : "qc_ratings.tsv";
-  try {
-    const raw = localStorage.getItem(`neurodesk.qc.draft:${tsvPath}`);
-    if (!raw) return false;
-    const parsed = JSON.parse(raw) as Record<string, unknown>;
-    return Boolean(parsed && typeof parsed === "object" && Object.keys(parsed).length > 0);
-  } catch {
-    return false;
-  }
-}
 
 function inferSubject(path: string): string {
   const m = /(?:^|\/)(sub-[A-Za-z0-9]+)/.exec(path);
@@ -364,7 +356,7 @@ function isEditableElement(target: EventTarget | null): boolean {
   return target.isContentEditable;
 }
 
-class QcGalleryWidget extends Widget {
+export class QcGalleryWidget extends Widget {
   private readonly _app: JupyterFrontEnd;
   private readonly _exportBtn: HTMLButtonElement;
   private readonly _exportHtmlBtn: HTMLButtonElement;
@@ -1497,33 +1489,3 @@ ${cardHtml.join("\n")}
     }
   }
 }
-
-export const neurodeskQcGalleryPlugin: JupyterFrontEndPlugin<void> = {
-  id: "@neurodesk/jupyterlite-extension:qc-gallery",
-  description: "Multi-subject NIfTI-1/2 QC slice mosaic gallery with affine-checked mask overlays, keyboard rating shortcuts, and TSV export.",
-  autoStart: true,
-  optional: [ICommandPalette, ILauncher],
-  activate: (
-    app: JupyterFrontEnd,
-    palette: ICommandPalette | null,
-    launcher: ILauncher | null,
-  ) => {
-    app.commands.addCommand(CMD_OPEN_QC_GALLERY, {
-      label: "QC Slice Mosaic Gallery",
-      caption: "Inspect orthogonal NIfTI-1/2 mid-slices across /data, overlay masks, and export QC ratings TSV",
-      execute: (args) => {
-        const root = typeof args.root === "string" ? args.root : "";
-        const content = new QcGalleryWidget(app, root);
-        const widget = new MainAreaWidget({ content });
-        widget.id = `neurodesk-qc-gallery-${Date.now()}`;
-        widget.title.label = root ? `QC Gallery (${root})` : "QC Gallery";
-        widget.title.closable = true;
-        app.shell.add(widget, "main");
-        app.shell.activateById(widget.id);
-      },
-    });
-
-    palette?.addItem({ command: CMD_OPEN_QC_GALLERY, category: "Neurodesk" });
-    launcher?.add({ command: CMD_OPEN_QC_GALLERY, category: "Neurodesk", rank: 5 });
-  },
-};

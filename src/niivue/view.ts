@@ -21,6 +21,12 @@ import {
   type VoxelTimeSeries,
 } from "./analysis.ts";
 import {
+  findStatClustersAsync,
+  formatClustersCsv,
+  type ClusterTableResult,
+  type ClusterTailMode,
+} from "./clusters.ts";
+import {
   deriveDwiSidecarPaths,
   inspectDwiSidecars,
   MAX_DWI_SIDECAR_BYTES,
@@ -105,6 +111,7 @@ export interface NiivueState {
   atlasMismatch?: string;
   dwiInspection?: DwiInspectionResult;
   fmriQc?: GlobalFmriQcResult;
+  clusters?: ClusterTableResult;
 }
 
 export interface NiivueController {
@@ -129,6 +136,14 @@ export interface NiivueController {
   runQuickOp: (op: "smooth2mm" | "otsuMask" | "inm1000") => Promise<{ outputPath: string; bytes: number }>;
   getTimeSeries: (voxRAS?: [number, number, number]) => VoxelTimeSeries | undefined;
   computeFmriQc: () => Promise<GlobalFmriQcResult | undefined>;
+  computeClusters: (opts: {
+    threshold: number;
+    tailMode?: ClusterTailMode;
+    minVoxels?: number;
+    maxClusters?: number;
+    layerIndex?: number;
+    frame?: number;
+  }) => Promise<ClusterTableResult | undefined>;
   getDwiInspection: () => DwiInspectionResult | undefined;
   setCrosshairSync: (enabled: boolean) => void;
   setCrosshairMM: (mm: [number, number, number]) => void;
@@ -235,6 +250,7 @@ export function createNiivueViewer(
   let saveRoiBtn: HTMLButtonElement | undefined;
   let roiStatsBtn: HTMLButtonElement | undefined;
   let plot4dBtn: HTMLButtonElement | undefined;
+  let clustersBtn: HTMLButtonElement | undefined;
   let linkBtn: HTMLButtonElement | undefined;
   let atlasBtn: HTMLButtonElement | undefined;
   let saveSceneBtn: HTMLButtonElement | undefined;
@@ -430,6 +446,15 @@ export function createNiivueViewer(
     plot4dBtn.hidden = true;
     bar.append(plot4dBtn);
 
+    clustersBtn = document.createElement("button");
+    clustersBtn.type = "button";
+    clustersBtn.className = "nv-btn";
+    clustersBtn.textContent = "Clusters";
+    clustersBtn.title = "Threshold active scalar layer and list 3D 26-connected cluster peaks";
+    clustersBtn.setAttribute("aria-pressed", "false");
+    clustersBtn.setAttribute("data-testid", "nv-clusters-btn");
+    bar.append(clustersBtn);
+
     if (io.syncBus) {
       linkBtn = document.createElement("button");
       linkBtn.type = "button";
@@ -540,7 +565,80 @@ export function createNiivueViewer(
   dwiBadgeEl.setAttribute("data-testid", "nv-dwi-badge");
   dwiBadgeEl.hidden = true;
 
-  analysisPanel.append(dwiBadgeEl, roiStatsEl, tsWrap);
+  const clustersWrap = document.createElement("div");
+  clustersWrap.className = "nv-ts-wrap";
+  clustersWrap.setAttribute("data-testid", "nv-clusters-panel");
+  clustersWrap.hidden = true;
+  const clustersCtrlRow = document.createElement("div");
+  clustersCtrlRow.style.cssText = "display:flex;align-items:center;gap:6px;flex-wrap:wrap;font-size:11px;";
+  const clustersThreshLabel = document.createElement("label");
+  clustersThreshLabel.textContent = "Thresh ";
+  const clustersThreshInput = document.createElement("input");
+  clustersThreshInput.type = "number";
+  clustersThreshInput.step = "any";
+  clustersThreshInput.min = "0.0001";
+  clustersThreshInput.value = "2.3";
+  clustersThreshInput.className = "nv-win-input";
+  clustersThreshInput.style.width = "62px";
+  clustersThreshInput.setAttribute("aria-label", "Cluster threshold");
+  clustersThreshInput.setAttribute("data-testid", "nv-clusters-thresh");
+  clustersThreshLabel.append(clustersThreshInput);
+
+  const clustersTailSelect = document.createElement("select");
+  clustersTailSelect.className = "nv-select";
+  clustersTailSelect.setAttribute("aria-label", "Cluster tail mode");
+  clustersTailSelect.setAttribute("data-testid", "nv-clusters-tail");
+  clustersTailSelect.append(
+    new Option("Two-sided (±)", "two-sided"),
+    new Option("Positive (+)", "positive"),
+    new Option("Negative (−)", "negative"),
+  );
+
+  const clustersMinLabel = document.createElement("label");
+  clustersMinLabel.textContent = "Min vox ";
+  const clustersMinInput = document.createElement("input");
+  clustersMinInput.type = "number";
+  clustersMinInput.min = "1";
+  clustersMinInput.step = "1";
+  clustersMinInput.value = "5";
+  clustersMinInput.className = "nv-win-input";
+  clustersMinInput.style.width = "54px";
+  clustersMinInput.setAttribute("aria-label", "Minimum cluster extent in voxels");
+  clustersMinInput.setAttribute("data-testid", "nv-clusters-min-vox");
+  clustersMinLabel.append(clustersMinInput);
+
+  const clustersRunBtn = document.createElement("button");
+  clustersRunBtn.type = "button";
+  clustersRunBtn.className = "nv-btn";
+  clustersRunBtn.textContent = "Find Clusters";
+  clustersRunBtn.setAttribute("data-testid", "nv-clusters-run");
+
+  const clustersCsvBtn = document.createElement("button");
+  clustersCsvBtn.type = "button";
+  clustersCsvBtn.className = "nv-btn";
+  clustersCsvBtn.textContent = "CSV";
+  clustersCsvBtn.title = "Download cluster peak table as RFC-4180 CSV";
+  clustersCsvBtn.setAttribute("data-testid", "nv-clusters-csv");
+  clustersCsvBtn.disabled = true;
+
+  const clustersSummaryEl = document.createElement("span");
+  clustersSummaryEl.className = "nv-ts-header";
+  clustersSummaryEl.setAttribute("data-testid", "nv-clusters-summary");
+  clustersSummaryEl.textContent = "Set threshold and click Find Clusters (active layer).";
+
+  clustersCtrlRow.append(
+    clustersThreshLabel,
+    clustersTailSelect,
+    clustersMinLabel,
+    clustersRunBtn,
+    clustersCsvBtn,
+    clustersSummaryEl,
+  );
+  const clustersTableHost = document.createElement("div");
+  clustersTableHost.style.cssText = "max-height:180px;overflow:auto;margin-top:6px;";
+  clustersWrap.append(clustersCtrlRow, clustersTableHost);
+
+  analysisPanel.append(dwiBadgeEl, roiStatsEl, tsWrap, clustersWrap);
   root.append(analysisPanel);
 
   const footer = document.createElement("div");
@@ -577,6 +675,10 @@ export function createNiivueViewer(
   const stateListeners = new Set<(state: NiivueState) => void>();
   let showRoiStats = false;
   let showPlot4D = false;
+  let showClusters = false;
+  let lastClusters: ClusterTableResult | undefined;
+  let clustersGen = 0;
+  let clustersComputing = false;
   let dwiInspection: DwiInspectionResult | undefined;
   let dwiDetectGen = 0;
   const fmriQcCache = new Map<string, GlobalFmriQcResult>();
@@ -595,8 +697,9 @@ export function createNiivueViewer(
   function updateAnalysisVisibility(): void {
     roiStatsEl.hidden = !showRoiStats;
     tsWrap.hidden = !showPlot4D;
+    clustersWrap.hidden = !showClusters;
     dwiBadgeEl.hidden = !dwiInspection;
-    analysisPanel.hidden = !showRoiStats && !showPlot4D && !dwiInspection;
+    analysisPanel.hidden = !showRoiStats && !showPlot4D && !showClusters && !dwiInspection;
     if (roiStatsBtn) {
       roiStatsBtn.classList.toggle("nv-btn-active", showRoiStats);
       roiStatsBtn.setAttribute("aria-pressed", String(showRoiStats));
@@ -604,6 +707,10 @@ export function createNiivueViewer(
     if (plot4dBtn) {
       plot4dBtn.classList.toggle("nv-btn-active", showPlot4D);
       plot4dBtn.setAttribute("aria-pressed", String(showPlot4D));
+    }
+    if (clustersBtn) {
+      clustersBtn.classList.toggle("nv-btn-active", showClusters);
+      clustersBtn.setAttribute("aria-pressed", String(showClusters));
     }
     if (!disposed && ready) {
       try { nv.resizeListener(); } catch {}
@@ -868,6 +975,203 @@ export function createNiivueViewer(
     void computeFmriQc();
   });
 
+  function resetClustersUi(): void {
+    clustersGen++;
+    clustersComputing = false;
+    lastClusters = undefined;
+    clustersRunBtn.disabled = false;
+    clustersRunBtn.textContent = "Find Clusters";
+    clustersCsvBtn.disabled = true;
+    clustersSummaryEl.textContent = "Set threshold and click Find Clusters (active layer).";
+    clustersTableHost.replaceChildren();
+  }
+
+  function renderClustersTable(res: ClusterTableResult | undefined): void {
+    clustersTableHost.replaceChildren();
+    if (!res) {
+      clustersCsvBtn.disabled = true;
+      clustersSummaryEl.textContent = clustersComputing
+        ? "Finding 26-connected 3D clusters…"
+        : "Set threshold and click Find Clusters (active layer).";
+      return;
+    }
+    if (res.error) {
+      clustersCsvBtn.disabled = true;
+      clustersSummaryEl.textContent = `Clusters error: ${res.error}`;
+      return;
+    }
+    const tailStr =
+      res.tailMode === "two-sided"
+        ? `|v| ≥ ${res.threshold}`
+        : res.tailMode === "positive"
+          ? `v ≥ ${res.threshold}`
+          : `v ≤ -${res.threshold}`;
+    const truncNote = res.truncated ? ` (showing top ${res.clusters.length} of ${res.totalClusters})` : "";
+    clustersSummaryEl.textContent =
+      `${res.volumeName} (f=${res.frame}) · ${tailStr}, k ≥ ${res.minVoxels} · ` +
+      `${res.totalClusters} cluster(s)${truncNote} · ${res.totalSupraThresholdVoxels.toLocaleString()} supra-thresh vox`;
+    clustersCsvBtn.disabled = res.clusters.length === 0;
+    if (res.clusters.length === 0) {
+      const empty = document.createElement("div");
+      empty.className = "nv-ts-header";
+      empty.textContent = "No clusters met the threshold and minimum voxel extent.";
+      clustersTableHost.append(empty);
+      return;
+    }
+
+    const table = document.createElement("table");
+    table.setAttribute("data-testid", "nv-clusters-table");
+    table.style.cssText = "width:100%;border-collapse:collapse;font-size:11px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;";
+    const thead = document.createElement("thead");
+    const hr = document.createElement("tr");
+    for (const label of ["#", "Sign", "Voxels", "Vol mm³", "Peak", "Mean", "Peak (mm)", "Atlas"]) {
+      const th = document.createElement("th");
+      th.textContent = label;
+      th.style.cssText = "text-align:left;padding:3px 6px;border-bottom:1px solid #333a4a;color:#9aa3b2;position:sticky;top:0;background:#14171f;";
+      hr.append(th);
+    }
+    thead.append(hr);
+    table.append(thead);
+
+    const tbody = document.createElement("tbody");
+    for (const c of res.clusters) {
+      const tr = document.createElement("tr");
+      tr.setAttribute("data-cluster-rank", String(c.rank));
+      tr.style.cssText = "cursor:pointer;border-bottom:1px solid rgba(255,255,255,0.06);";
+      tr.title = `Jump crosshair to peak (${c.peakWorldMm.map((v) => v.toFixed(1)).join(", ")}) mm · native ijk=[${c.peakIjk.join(", ")}]`;
+      const cells = [
+        String(c.rank),
+        c.sign,
+        String(c.voxelCount),
+        c.volumeMm3.toFixed(1),
+        c.peakValue.toFixed(3),
+        c.meanValue.toFixed(3),
+        `${c.peakWorldMm[0].toFixed(1)}, ${c.peakWorldMm[1].toFixed(1)}, ${c.peakWorldMm[2].toFixed(1)}`,
+        c.atlasRegion ?? "—",
+      ];
+      cells.forEach((text, idx) => {
+        const td = document.createElement("td");
+        td.textContent = text;
+        td.style.cssText = "padding:3px 6px;white-space:nowrap;";
+        if (idx === 1) {
+          td.style.color = c.sign === "+" ? "#fb923c" : "#60a5fa";
+          td.style.fontWeight = "600";
+        }
+        tr.append(td);
+      });
+      tr.addEventListener("click", () => {
+        const resApply = applyWorldMMWithBounds(c.peakWorldMm);
+        if (resApply) {
+          syncController.emitLocalMM(resApply.applied);
+          if (resApply.clamped) {
+            showBanner(
+              `Cluster #${c.rank} peak (${c.peakWorldMm.map((v) => v.toFixed(1)).join(", ")} mm) lies outside background FOV; crosshair clamped to (${resApply.applied.map((v) => v.toFixed(1)).join(", ")} mm).`,
+              false,
+              4000,
+            );
+          }
+        }
+      });
+      tbody.append(tr);
+    }
+    table.append(tbody);
+    clustersTableHost.append(table);
+  }
+
+  async function computeClusters(opts: {
+    threshold: number;
+    tailMode?: ClusterTailMode;
+    minVoxels?: number;
+    maxClusters?: number;
+    layerIndex?: number;
+    frame?: number;
+  }): Promise<ClusterTableResult | undefined> {
+    if (disposed || !ready || !nv.volumes.length) return undefined;
+    const layerIdx = Math.max(0, Math.min(opts.layerIndex ?? selectedLayer, nv.volumes.length - 1));
+    const vol = nv.volumes[layerIdx] as unknown as (NiiVueVolumeLike & { id: string; name?: string }) | undefined;
+    if (!vol) return undefined;
+
+    const volFrame = opts.frame ?? (() => {
+      try {
+        const f = nv.getFrame4D(vol.id);
+        return Number.isFinite(f) ? Math.max(0, Math.floor(f)) : 0;
+      } catch {
+        return 0;
+      }
+    })();
+
+    const gen = ++clustersGen;
+    clustersComputing = true;
+    clustersRunBtn.disabled = true;
+    clustersRunBtn.textContent = "Scanning…";
+    if (showClusters) renderClustersTable(undefined);
+
+    let resolveAtlasRegion: ((worldMm: [number, number, number]) => string | undefined) | undefined;
+    if (loadedAtlas) {
+      const xform = volumeXformCode.get(vol.id);
+      const volWithSpace: BackgroundSpaceLike = xform !== undefined ? { ...vol, effectiveXformCode: xform } : vol;
+      const compat = checkAtlasSpaceCompatibility(volWithSpace, loadedAtlas, useQFormNotSForm());
+      if (compat.ok) {
+        const atlasSnap = loadedAtlas;
+        resolveAtlasRegion = (mm) => {
+          const hit = lookupAtlasLabelAtWorldMm(atlasSnap, mm);
+          return hit ? `${hit.name} (#${hit.labelId})` : undefined;
+        };
+      }
+    }
+
+    try {
+      const result = await findStatClustersAsync(vol, {
+        threshold: opts.threshold,
+        tailMode: opts.tailMode,
+        minVoxels: opts.minVoxels,
+        maxClusters: opts.maxClusters,
+        frame: volFrame,
+        scalingOverride: volumeScaling.get(vol.id),
+        resolveAtlasRegion,
+        shouldCancel: () => disposed || gen !== clustersGen,
+      });
+      if (disposed || gen !== clustersGen || result.cancelled) return undefined;
+      lastClusters = result;
+      renderClustersTable(result);
+      emitStateChange();
+      return result;
+    } finally {
+      if (gen === clustersGen) {
+        clustersComputing = false;
+        clustersRunBtn.disabled = false;
+        clustersRunBtn.textContent = "Find Clusters";
+      }
+    }
+  }
+
+  clustersBtn?.addEventListener("click", () => {
+    showClusters = !showClusters;
+    updateAnalysisVisibility();
+    if (showClusters && lastClusters) {
+      renderClustersTable(lastClusters);
+    }
+  });
+
+  clustersRunBtn.addEventListener("click", () => {
+    const threshold = Number(clustersThreshInput.value);
+    const minVoxels = Math.max(1, Math.floor(Number(clustersMinInput.value) || 1));
+    const tailMode = (clustersTailSelect.value as ClusterTailMode) || "two-sided";
+    void computeClusters({ threshold, tailMode, minVoxels });
+  });
+
+  clustersCsvBtn.addEventListener("click", () => {
+    if (!lastClusters || !lastClusters.clusters.length) return;
+    const csv = formatClustersCsv(lastClusters);
+    const blob = new Blob([csv], { type: "text/csv;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = "clusters.csv";
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  });
+
   function renderDwiBadge(): void {
     dwiBadgeEl.replaceChildren();
     if (!dwiInspection) {
@@ -1006,18 +1310,46 @@ export function createNiivueViewer(
     }
   }
 
-  function applyWorldMM(mm: [number, number, number]): [number, number, number] | undefined {
+  function applyWorldMMWithBounds(
+    mm: [number, number, number],
+  ): { applied: [number, number, number]; clamped: boolean } | undefined {
     if (disposed || !ready) return undefined;
     const scale = bgSpatialScaleMm();
     const volUnits: [number, number, number] = [mm[0] / scale, mm[1] / scale, mm[2] / scale];
     const frac = nv.mm2frac(volUnits, 0, true);
     if (!isCoord3(frac)) return undefined;
-    const f3: [number, number, number] = [frac[0], frac[1], frac[2]];
+    const clamped =
+      frac[0] < -1e-4 || frac[0] > 1 + 1e-4 ||
+      frac[1] < -1e-4 || frac[1] > 1 + 1e-4 ||
+      frac[2] < -1e-4 || frac[2] > 1 + 1e-4;
+    const bg = nv.volumes[0] as unknown as NiiVueVolumeLike | undefined;
+    const dims = bg?.dimsRAS ?? bg?.hdr?.dims;
+    const clampFracAxis = (rawF: number, axisIdx: number): number => {
+      const dim = Math.floor(dims?.[axisIdx + 1] ?? 0);
+      if (dim >= 1) {
+        if (rawF < 0 || rawF >= 1) {
+          const v = Math.max(0, Math.min(dim - 1, Math.round(rawF * dim - 0.5)));
+          return (v + 0.5) / dim;
+        }
+        return rawF;
+      }
+      return Math.max(0, Math.min(1, rawF));
+    };
+    const f3: [number, number, number] = [
+      clampFracAxis(frac[0], 0),
+      clampFracAxis(frac[1], 1),
+      clampFracAxis(frac[2], 2),
+    ];
     nv.scene.crosshairPos = f3;
     if (nv.volumes.length > 0) {
       const vox = nv.frac2vox(f3, 0);
       if (isCoord3(vox)) {
-        currentCrosshairVox = [Math.round(vox[0]), Math.round(vox[1]), Math.round(vox[2])];
+        const clampVox = (v: number, axisIdx: number): number => {
+          const dim = Math.floor(dims?.[axisIdx + 1] ?? 0);
+          const r = Math.round(v);
+          return dim >= 1 ? Math.max(0, Math.min(dim - 1, r)) : Math.max(0, r);
+        };
+        currentCrosshairVox = [clampVox(vox[0], 0), clampVox(vox[1], 1), clampVox(vox[2], 2)];
       }
     }
     const actualUnits = nv.frac2mm(f3, 0, true);
@@ -1030,7 +1362,11 @@ export function createNiivueViewer(
     footer.textContent = formatted;
     nv.drawScene();
     refreshTimeSeriesPanel();
-    return actualMM;
+    return { applied: actualMM, clamped };
+  }
+
+  function applyWorldMM(mm: [number, number, number]): [number, number, number] | undefined {
+    return applyWorldMMWithBounds(mm)?.applied;
   }
 
   const syncController = new CrosshairSyncController(io.syncBus, (mm) => {
@@ -1102,6 +1438,7 @@ export function createNiivueViewer(
       atlasMismatch: lastAtlasMismatch,
       dwiInspection,
       fmriQc: bgId ? fmriQcCache.get(bgId) : undefined,
+      clusters: lastClusters,
     };
   }
 
@@ -1575,7 +1912,11 @@ export function createNiivueViewer(
 
   function setActiveLayer(index: number): void {
     if (!nv.volumes.length) return;
-    selectedLayer = Math.max(0, Math.min(Math.floor(index), nv.volumes.length - 1));
+    const nextLayer = Math.max(0, Math.min(Math.floor(index), nv.volumes.length - 1));
+    if (nextLayer !== selectedLayer) {
+      selectedLayer = nextLayer;
+      resetClustersUi();
+    }
     syncLayerControls();
     emitStateChange();
   }
@@ -1882,6 +2223,7 @@ export function createNiivueViewer(
     }
 
     resetFmriQcUi();
+    resetClustersUi();
     dwiDetectGen++;
     selectedLayer = Math.max(0, nv.volumes.length - 1);
     syncLayerControls();
@@ -2034,6 +2376,7 @@ export function createNiivueViewer(
       });
       if (!disposed) {
         selectedLayer = nv.volumes.length - 1;
+        resetClustersUi();
         const added = nv.volumes[selectedLayer];
         if (added && layer.path && !isRemoteUrl(layer.path)) {
           volumeWorkspacePaths.set(added.id, normalizeWorkspacePath(layer.path));
@@ -2377,6 +2720,7 @@ export function createNiivueViewer(
   function dispose(): void {
     if (disposed) return;
     resetFmriQcUi();
+    resetClustersUi();
     dwiDetectGen++;
     stopCinePlayback();
     disposed = true;
@@ -2428,6 +2772,7 @@ export function createNiivueViewer(
     runQuickOp,
     getTimeSeries,
     computeFmriQc,
+    computeClusters,
     getDwiInspection: () => dwiInspection,
     setCrosshairSync,
     setCrosshairMM,

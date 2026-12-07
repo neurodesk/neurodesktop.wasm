@@ -2,6 +2,22 @@
  * Pure, zero-copy neuroimaging voxel sampling, 4D signal curves, and drawn-ROI statistics
  * matching NiiVue 0.69's RAS <-> storage orientation and NIfTI-1 scaling/unit semantics.
  */
+import {
+  emptyFmriQcResult,
+  fastPositiveQuantile,
+  finalizeFmriQcMetrics,
+  FMRI_QC_FOREGROUND_RULE,
+  FMRI_QC_MAX_SAMPLES,
+  FMRI_QC_SPIKE_RULE,
+  type GlobalFmriQcResult,
+} from "../../jupyter/src/fmri-qc-core.ts";
+
+export {
+  FMRI_QC_FOREGROUND_RULE,
+  FMRI_QC_MAX_SAMPLES,
+  FMRI_QC_SPIKE_RULE,
+  type GlobalFmriQcResult,
+};
 
 export interface NiiVueVolumeLike {
   id: string;
@@ -157,7 +173,7 @@ export function temporalInfo(vol: NiiVueVolumeLike): TemporalInfo {
   };
 }
 
-function scalingParams(vol: NiiVueVolumeLike, override?: IntensityScaling): IntensityScaling {
+export function scalingParams(vol: NiiVueVolumeLike, override?: IntensityScaling): IntensityScaling {
   if (override) return override;
   const rawSlope = vol.hdr?.scl_slope;
   const rawInter = vol.hdr?.scl_inter;
@@ -214,7 +230,7 @@ export function rasVoxelToNativeIjk(
   return [i, j, k];
 }
 
-function isScalarVolume(vol: NiiVueVolumeLike): boolean {
+export function isScalarVolume(vol: NiiVueVolumeLike): boolean {
   const dt = vol.hdr?.datatypeCode;
   // Exclude DT_RGB24 (128) and DT_RGBA32 (2304) multi-channel color volumes.
   return dt !== 128 && dt !== 2304;
@@ -711,222 +727,11 @@ export function computeVoxelTsnr(series: Pick<VoxelTimeSeries, "values">): Voxel
   return { finiteCount, mean, std, tsnr };
 }
 
-export const FMRI_QC_MAX_SAMPLES = 60_000_000;
-export const FMRI_QC_FOREGROUND_RULE = "temporal_mean > 0.1 * p98_positive_mean";
-export const FMRI_QC_SPIKE_RULE = "median + 1.5 * IQR";
-
-export interface GlobalFmriQcResult {
-  volumeId: string;
-  frames: number;
-  nVox3D: number;
-  foregroundRule: string;
-  foregroundThreshold: number;
-  foregroundVoxels: number;
-  validTsnrVoxels: number;
-  constantForegroundVoxels: number;
-  meanTsnr: number;
-  medianTsnr: number;
-  /** Frame-to-frame RMS change for transitions `t = 1 .. frames - 1` (length `frames - 1`). */
-  dvars: number[];
-  dvarsMedian: number;
-  dvarsIqr: number;
-  spikeRule: string;
-  spikeThreshold: number;
-  /** 0-based frame indices (`1 .. frames - 1`) where `dvars[t - 1] > spikeThreshold`. */
-  spikeFrames: number[];
-  cancelled?: boolean;
-  error?: string;
-}
-
 export interface GlobalFmriQcOptions {
   scalingOverride?: IntensityScaling;
   maxSamples?: number;
   yieldEveryFrames?: number;
   shouldCancel?: () => boolean;
-}
-
-function linearQuantileSorted(sorted: ArrayLike<number>, p: number): number {
-  const n = sorted.length;
-  if (n === 0) return Number.NaN;
-  if (n === 1) return sorted[0];
-  const clamped = Math.max(0, Math.min(1, p));
-  const idx = clamped * (n - 1);
-  const lo = Math.floor(idx);
-  const hi = Math.ceil(idx);
-  if (lo === hi) return sorted[lo];
-  const frac = idx - lo;
-  return sorted[lo] * (1 - frac) + sorted[hi] * frac;
-}
-
-/**
- * Deterministic 3-way-partition Quickselect (O(N) average, handles massive duplicates in 1 pass)
- * returning the exact k-th smallest element in `arr[0..n-1]` without distorting quantiles under
- * extreme outliers.
- */
-function selectKthInPlace(arr: Float64Array, k: number): number {
-  let left = 0;
-  let right = arr.length - 1;
-  while (left < right) {
-    const mid = (left + right) >>> 1;
-    // Median-of-three pivot choice
-    const a = arr[left];
-    const b = arr[mid];
-    const c = arr[right];
-    const pivot = a < b ? (b < c ? b : (a < c ? c : a)) : (a < c ? a : (b < c ? c : b));
-    let lt = left;
-    let i = left;
-    let gt = right;
-    while (i <= gt) {
-      const v = arr[i];
-      if (v < pivot) {
-        arr[i] = arr[lt];
-        arr[lt] = v;
-        lt++;
-        i++;
-      } else if (v > pivot) {
-        arr[i] = arr[gt];
-        arr[gt] = v;
-        gt--;
-      } else {
-        i++;
-      }
-    }
-    if (k < lt) {
-      right = lt - 1;
-    } else if (k > gt) {
-      left = gt + 1;
-    } else {
-      return pivot;
-    }
-  }
-  return arr[k];
-}
-
-function fastPositiveQuantile(
-  values: Float64Array,
-  counts: Uint32Array,
-  p: number,
-): { quantile: number; positiveCount: number } {
-  let posCount = 0;
-  let lo = Number.POSITIVE_INFINITY;
-  let hi = Number.NEGATIVE_INFINITY;
-  for (let i = 0; i < values.length; i++) {
-    if (counts[i] < 3) continue;
-    const v = values[i];
-    if (!Number.isFinite(v) || v <= 0) continue;
-    posCount++;
-    if (v < lo) lo = v;
-    if (v > hi) hi = v;
-  }
-  if (posCount === 0) return { quantile: Number.NaN, positiveCount: 0 };
-  if (hi <= lo) return { quantile: lo, positiveCount: posCount };
-
-  const arr = new Float64Array(posCount);
-  let k = 0;
-  for (let i = 0; i < values.length; i++) {
-    if (counts[i] < 3) continue;
-    const v = values[i];
-    if (!Number.isFinite(v) || v <= 0) continue;
-    arr[k++] = v;
-  }
-
-  const clamped = Math.max(0, Math.min(1, p));
-  const idx = clamped * (posCount - 1);
-  const loIdx = Math.floor(idx);
-  const hiIdx = Math.ceil(idx);
-  const vLo = selectKthInPlace(arr, loIdx);
-  if (loIdx === hiIdx) return { quantile: vLo, positiveCount: posCount };
-  const vHi = selectKthInPlace(arr, hiIdx);
-  const frac = idx - loIdx;
-  return { quantile: vLo * (1 - frac) + vHi * frac, positiveCount: posCount };
-}
-
-function emptyFmriQcResult(
-  volumeId: string,
-  frames: number,
-  nVox3D: number,
-  extra: Partial<GlobalFmriQcResult> = {},
-): GlobalFmriQcResult {
-  return {
-    volumeId,
-    frames,
-    nVox3D,
-    foregroundRule: FMRI_QC_FOREGROUND_RULE,
-    foregroundThreshold: Number.NaN,
-    foregroundVoxels: 0,
-    validTsnrVoxels: 0,
-    constantForegroundVoxels: 0,
-    meanTsnr: Number.NaN,
-    medianTsnr: Number.NaN,
-    dvars: [],
-    dvarsMedian: Number.NaN,
-    dvarsIqr: Number.NaN,
-    spikeRule: FMRI_QC_SPIKE_RULE,
-    spikeThreshold: Number.NaN,
-    spikeFrames: [],
-    ...extra,
-  };
-}
-
-function finalizeFmriQcMetrics(
-  volId: string,
-  loadedFrames: number,
-  nVox3D: number,
-  fgThreshold: number,
-  fgVoxels: number,
-  validTsnr: number[],
-  constantFg: number,
-  dvars: number[],
-): GlobalFmriQcResult {
-  let meanTsnr = Number.NaN;
-  let medianTsnr = Number.NaN;
-  if (validTsnr.length > 0) {
-    let sum = 0;
-    for (let i = 0; i < validTsnr.length; i++) sum += validTsnr[i];
-    meanTsnr = sum / validTsnr.length;
-    validTsnr.sort((a, b) => a - b);
-    medianTsnr = linearQuantileSorted(validTsnr, 0.5);
-  }
-
-  const finiteDvars = dvars.filter((v) => Number.isFinite(v)).sort((a, b) => a - b);
-  let dvarsMedian = Number.NaN;
-  let dvarsIqr = Number.NaN;
-  let spikeThreshold = Number.NaN;
-  const spikeFrames: number[] = [];
-
-  if (finiteDvars.length > 0) {
-    const q25 = linearQuantileSorted(finiteDvars, 0.25);
-    dvarsMedian = linearQuantileSorted(finiteDvars, 0.5);
-    const q75 = linearQuantileSorted(finiteDvars, 0.75);
-    dvarsIqr = q75 - q25;
-    spikeThreshold = dvarsIqr > 0
-      ? dvarsMedian + 1.5 * dvarsIqr
-      : (dvarsMedian > 0 ? dvarsMedian * 1.5 : 1e-6);
-    for (let i = 0; i < dvars.length; i++) {
-      if (Number.isFinite(dvars[i]) && dvars[i] > spikeThreshold) {
-        spikeFrames.push(i + 1);
-      }
-    }
-  }
-
-  return {
-    volumeId: volId,
-    frames: loadedFrames,
-    nVox3D,
-    foregroundRule: FMRI_QC_FOREGROUND_RULE,
-    foregroundThreshold: fgThreshold,
-    foregroundVoxels: fgVoxels,
-    validTsnrVoxels: validTsnr.length,
-    constantForegroundVoxels: constantFg,
-    meanTsnr,
-    medianTsnr,
-    dvars,
-    dvarsMedian,
-    dvarsIqr,
-    spikeRule: FMRI_QC_SPIKE_RULE,
-    spikeThreshold,
-    spikeFrames,
-  };
 }
 
 /**

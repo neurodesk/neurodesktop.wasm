@@ -15,6 +15,12 @@
  */
 
 import type {
+  DwiInspectionResult,
+} from "./dwi-core";
+import type {
+  GlobalFmriQcResult,
+} from "./fmri-qc-core";
+import type {
   NiftiRangeReader,
   OverlayRule,
   ParsedNiftiHeader,
@@ -27,6 +33,31 @@ export interface CohortRuntimeDeps {
     fileSize: number,
     isCancelled: () => boolean,
   ) => Promise<{ header: ParsedNiftiHeader; headerBytes: Uint8Array; frameBytes: Uint8Array }>;
+  streamNiftiFrames?: (
+    bridge: NiftiRangeReader,
+    path: string,
+    fileSize: number,
+    opts: { maxSamples?: number; validateOnly?: boolean; isCancelled: () => boolean },
+    onFrame: (frameIndex: number, scaledVoxels: Float64Array, header: ParsedNiftiHeader) => void,
+  ) => Promise<{ header: ParsedNiftiHeader; framesRead: number }>;
+  computeFmriQcFromFrameStream?: (opts: {
+    volumeId: string;
+    nVox3D: number;
+    frames: number;
+    maxSamples?: number;
+    shouldCancel?: () => boolean;
+    streamPass: (onFrame: (frameIndex: number, scaledVoxels: Float64Array) => void) => Promise<number>;
+  }) => Promise<GlobalFmriQcResult>;
+  deriveDwiSidecarPaths?: (
+    niftiPath: string,
+  ) => { stem: string; bvalPath: string; bvecPath: string } | undefined;
+  inspectDwiSidecars?: (input: {
+    bvalText: string;
+    bvecText?: string;
+    bvalBytes?: number;
+    bvecBytes?: number;
+    niftiFrames?: number;
+  }) => DwiInspectionResult;
   readVoxel: (dv: DataView, byteOffset: number, datatype: number, le: boolean) => number;
   computeContentFingerprint: (
     fileSize: number,
@@ -49,11 +80,13 @@ const QC_TSV_SPREADSHEET_FORMAT = "spreadsheet-v1";
 export const MAX_COHORT_SCAN_FILES = 1000;
 export const MAX_QUANTILE_VOXELS = 4_000_000;
 export const MAX_COHORT_FILE_BYTES = 128 * 1024 * 1024;
+export const MAX_COHORT_4D_FILE_BYTES = 512 * 1024 * 1024;
+export const MAX_COHORT_DWI_SIDECAR_BYTES = 2 * 1024 * 1024;
 export const MAX_ALL_LABELS_PER_SCAN = 256;
 export const MAX_COHORT_TOTAL_ROWS = 20_000;
 export const LABEL_INT_TOLERANCE = 1e-3;
 
-export type CohortMaskMode = "nonzero_voxels" | "all_voxels" | "paired_mask" | "dseg_all_labels";
+export type CohortMaskMode = "nonzero_voxels" | "all_voxels" | "paired_mask" | "dseg_all_labels" | "fmri_dwi_4d_qc";
 export type CohortQcStatus = "pass" | "warn" | "fail" | "unrated" | "stale";
 
 export interface CohortFsEntry {
@@ -117,6 +150,19 @@ export interface CohortRow {
   iqr: number;
   min: number;
   max: number;
+  /** Wave M4 4D fMRI/DWI Cohort QC fields (populated when `maskMode === "fmri_dwi_4d_qc"`). */
+  scanKind?: "bold" | "dwi" | "other_4d" | "3d";
+  frames4d?: number;
+  meanTsnr?: number;
+  medianTsnr?: number;
+  dvarsMedian?: number;
+  dvarsIqr?: number;
+  dvarsSpikeCount?: number;
+  dvarsSpikeFrames?: string;
+  dwiShells?: string;
+  dwiB0Count?: number;
+  dwiOk?: boolean;
+  dwiWarnings?: string;
   participants: Record<string, string>;
 }
 
@@ -767,7 +813,8 @@ export async function runCohortSummary(
       pushExcluded({ qcStatus, maskPath: pairedMask ?? "", excludedReason: "qc_stale" });
       continue;
     }
-    if (st.size > MAX_COHORT_FILE_BYTES) {
+    const fileLimit = maskMode === "fmri_dwi_4d_qc" ? MAX_COHORT_4D_FILE_BYTES : MAX_COHORT_FILE_BYTES;
+    if (st.size > fileLimit) {
       pushExcluded({ qcStatus, maskPath: pairedMask ?? "", excludedReason: "file_too_large" });
       continue;
     }
@@ -866,6 +913,234 @@ export async function runCohortSummary(
       ? new DataView(maskData.frameBytes.buffer, maskData.frameBytes.byteOffset, maskData.frameBytes.byteLength)
       : undefined;
     const voxVol = headerVoxelVolumeMm3(hdr);
+
+    if (maskMode === "fmri_dwi_4d_qc") {
+      if (hdr.nt < 3) {
+        pushExcluded({
+          qcStatus,
+          scanKind: "3d",
+          frames4d: hdr.nt,
+          excludedReason: "not_4d_scan",
+        });
+        await yieldTick();
+        continue;
+      }
+
+      // Detect DWI by `_dwi` suffix OR presence of sibling `.bval` sidecar.
+      const isDwiSuffix = /_dwi\.nii(?:\.gz)?$/i.test(scanPath);
+      const sidecarPaths = deps.deriveDwiSidecarPaths?.(scanPath);
+      let bvalText: string | undefined;
+      let bvalBytes: number | undefined;
+      let bvecText: string | undefined;
+      let bvecBytes: number | undefined;
+      let bvalOversized = false;
+
+      if (sidecarPaths) {
+        try {
+          const bvSt = await fs.stat(sidecarPaths.bvalPath);
+          if (!bvSt.dir && !bvSt.symlink) {
+            bvalBytes = bvSt.size;
+            if (bvSt.size <= MAX_COHORT_DWI_SIDECAR_BYTES) {
+              const rawBv = await fs.read(sidecarPaths.bvalPath);
+              bvalText = new TextDecoder("utf-8").decode(rawBv);
+            } else {
+              bvalOversized = true;
+            }
+          }
+        } catch {}
+      }
+
+      if (isDwiSuffix || bvalText !== undefined || bvalOversized) {
+        // Validate full 4D DWI payload integrity (uncompressed length & gzip stream) before including.
+        if (deps.streamNiftiFrames) {
+          try {
+            const verifyRes = await deps.streamNiftiFrames(
+              fs,
+              scanPath,
+              st.size,
+              { validateOnly: true, isCancelled },
+              () => {},
+            );
+            if (isCancelled()) {
+              cancelled = true;
+              break;
+            }
+            if (verifyRes.framesRead !== hdr.nt) {
+              warnings.push(`4D DWI truncated "${scanPath}": expected ${hdr.nt} frames, read ${verifyRes.framesRead}.`);
+              pushExcluded({
+                qcStatus,
+                scanKind: "dwi",
+                frames4d: hdr.nt,
+                excludedReason: "read_error",
+              });
+              await yieldTick();
+              continue;
+            }
+          } catch (err) {
+            if (isCancelled() || (err instanceof Error && err.message === "Cancelled")) {
+              cancelled = true;
+              break;
+            }
+            const msg = err instanceof Error ? err.message : String(err);
+            warnings.push(`4D DWI payload verification failed for "${scanPath}": ${msg}`);
+            pushExcluded({
+              qcStatus,
+              scanKind: "dwi",
+              frames4d: hdr.nt,
+              excludedReason: /exceeding/i.test(msg) ? "file_too_large" : "read_error",
+            });
+            await yieldTick();
+            continue;
+          }
+        }
+
+        if (sidecarPaths && bvalText !== undefined) {
+          try {
+            const bvcSt = await fs.stat(sidecarPaths.bvecPath);
+            if (!bvcSt.dir && !bvcSt.symlink) {
+              bvecBytes = bvcSt.size;
+              if (bvcSt.size <= MAX_COHORT_DWI_SIDECAR_BYTES) {
+                const rawBvc = await fs.read(sidecarPaths.bvecPath);
+                bvecText = new TextDecoder("utf-8").decode(rawBvc);
+              } else {
+                bvecText = "";
+              }
+            }
+          } catch {}
+        }
+
+        let dwiShells = "";
+        let dwiB0Count: number | undefined;
+        let dwiOk = false;
+        let dwiWarnings = "";
+        if (bvalOversized) {
+          dwiWarnings = `.bval exceeds ${MAX_COHORT_DWI_SIDECAR_BYTES} byte cap`;
+        } else if (bvalText === undefined) {
+          dwiWarnings = "Missing sibling .bval sidecar (BIDS inheritance not checked)";
+        } else if (deps.inspectDwiSidecars) {
+          const dwi = deps.inspectDwiSidecars({
+            bvalText,
+            bvecText,
+            bvalBytes,
+            bvecBytes,
+            niftiFrames: hdr.nt,
+          });
+          dwiOk = dwi.ok;
+          dwiB0Count = dwi.b0Count;
+          dwiShells = dwi.shells.map((s) => (s.isB0 ? `b=0(${s.count})` : `b=${s.nominalB}(${s.count})`)).join("; ");
+          dwiWarnings = [...dwi.errors, ...dwi.warnings].join("; ");
+        } else {
+          dwiWarnings = "DWI inspector unavailable";
+        }
+
+        includedScans++;
+        rows.push(makeRow({
+          qcStatus,
+          included: true,
+          excludedReason: "",
+          voxelCount: totalVox,
+          finiteCount: totalVox,
+          volumeMm3: totalVox * voxVol,
+          scanKind: "dwi",
+          frames4d: hdr.nt,
+          dwiShells,
+          dwiB0Count,
+          dwiOk,
+          dwiWarnings,
+        }));
+        await yieldTick();
+        continue;
+      }
+
+      // 4D BOLD / non-DWI scan: stream two passes for global tSNR + DVARS without loading 4D into RAM.
+      if (!deps.streamNiftiFrames || !deps.computeFmriQcFromFrameStream) {
+        pushExcluded({ qcStatus, frames4d: hdr.nt, excludedReason: "read_error" });
+        await yieldTick();
+        continue;
+      }
+
+      const initialSize = st.size;
+      const initialMtime = st.mtimeMs;
+      let passNum = 0;
+      let mutatedMidRun = false;
+      try {
+        const qc4d = await deps.computeFmriQcFromFrameStream({
+          volumeId: scanPath,
+          nVox3D: totalVox,
+          frames: hdr.nt,
+          shouldCancel: isCancelled,
+          streamPass: async (onFrame) => {
+            passNum++;
+            if (passNum > 1) {
+              const curSt = await fs.stat(scanPath);
+              if (curSt.size !== initialSize || curSt.mtimeMs !== initialMtime) {
+                mutatedMidRun = true;
+                throw new Error("File changed between streaming passes");
+              }
+            }
+            const res = await deps.streamNiftiFrames!(
+              fs,
+              scanPath,
+              initialSize,
+              { isCancelled },
+              (frameIdx, scaled) => onFrame(frameIdx, scaled),
+            );
+            return res.framesRead;
+          },
+        });
+        if (qc4d.cancelled || isCancelled()) {
+          cancelled = true;
+          break;
+        }
+        if (qc4d.error) {
+          warnings.push(`4D QC skipped "${scanPath}": ${qc4d.error}`);
+          pushExcluded({
+            qcStatus,
+            scanKind: /_bold\.nii(?:\.gz)?$/i.test(scanPath) ? "bold" : "other_4d",
+            frames4d: hdr.nt,
+            excludedReason: /exceeding/i.test(qc4d.error) ? "file_too_large" : "fmri_qc_error",
+          });
+          await yieldTick();
+          continue;
+        }
+        includedScans++;
+        rows.push(makeRow({
+          qcStatus,
+          included: true,
+          excludedReason: "",
+          voxelCount: qc4d.foregroundVoxels,
+          finiteCount: qc4d.validTsnrVoxels,
+          volumeMm3: qc4d.foregroundVoxels * voxVol,
+          scanKind: /_bold\.nii(?:\.gz)?$/i.test(scanPath) ? "bold" : "other_4d",
+          frames4d: qc4d.frames,
+          meanTsnr: qc4d.meanTsnr,
+          medianTsnr: qc4d.medianTsnr,
+          dvarsMedian: qc4d.dvarsMedian,
+          dvarsIqr: qc4d.dvarsIqr,
+          dvarsSpikeCount: qc4d.spikeFrames.length,
+          dvarsSpikeFrames: qc4d.spikeFrames.join(","),
+        }));
+      } catch (err) {
+        if (isCancelled() || (err instanceof Error && err.message === "Cancelled")) {
+          cancelled = true;
+          break;
+        }
+        const msg = err instanceof Error ? err.message : String(err);
+        warnings.push(`4D QC failed for "${scanPath}": ${msg}`);
+        pushExcluded({
+          qcStatus,
+          scanKind: /_bold\.nii(?:\.gz)?$/i.test(scanPath) ? "bold" : "other_4d",
+          frames4d: hdr.nt,
+          excludedReason: mutatedMidRun
+            ? "file_changed_during_qc"
+            : /exceeding/i.test(msg)
+              ? "file_too_large"
+              : "read_error",
+        });
+      }
+      await yieldTick();
+      continue;
+    }
 
     if (maskMode === "dseg_all_labels" && maskData && maskDv && pairedMask) {
       const lut = await loadLutForMask(pairedMask);
@@ -1142,12 +1417,31 @@ export function serializeCohortSummaryTsv(
     result.maskMode === "dseg_all_labels" ||
     result.roiLabel > 0 ||
     result.rows.some((r) => r.roiLabel !== undefined);
+  const include4dCols =
+    result.maskMode === "fmri_dwi_4d_qc" ||
+    result.rows.some((r) => r.frames4d !== undefined);
   const baseHeaders = [
     "participant_id",
     "session_id",
     "scan_path",
     "mask_path",
     ...(includeRoiCols ? ["roi_label", "roi_name"] : []),
+    ...(include4dCols
+      ? [
+          "scan_kind",
+          "frames_4d",
+          "mean_tsnr",
+          "median_tsnr",
+          "dvars_median",
+          "dvars_iqr",
+          "dvars_spike_count",
+          "dvars_spike_frames",
+          "dwi_shells",
+          "dwi_b0_count",
+          "dwi_ok",
+          "dwi_warnings",
+        ]
+      : []),
     "qc_rating",
     "qc_status",
     "included",
@@ -1179,6 +1473,22 @@ export function serializeCohortSummaryTsv(
         ? [
             r.roiLabel !== undefined && Number.isFinite(r.roiLabel) ? String(r.roiLabel) : "n/a",
             tsv.escapeSpreadsheetTsvField(r.roiName || "n/a"),
+          ]
+        : []),
+      ...(include4dCols
+        ? [
+            tsv.escapeTsvField(r.scanKind || "n/a"),
+            r.frames4d !== undefined && Number.isFinite(r.frames4d) ? String(r.frames4d) : "n/a",
+            r.meanTsnr !== undefined ? fmtNum(r.meanTsnr, 4) : "n/a",
+            r.medianTsnr !== undefined ? fmtNum(r.medianTsnr, 4) : "n/a",
+            r.dvarsMedian !== undefined ? fmtNum(r.dvarsMedian, 4) : "n/a",
+            r.dvarsIqr !== undefined ? fmtNum(r.dvarsIqr, 4) : "n/a",
+            r.dvarsSpikeCount !== undefined && Number.isFinite(r.dvarsSpikeCount) ? String(r.dvarsSpikeCount) : "n/a",
+            tsv.escapeSpreadsheetTsvField(r.dvarsSpikeFrames || "n/a"),
+            tsv.escapeSpreadsheetTsvField(r.dwiShells || "n/a"),
+            r.dwiB0Count !== undefined && Number.isFinite(r.dwiB0Count) ? String(r.dwiB0Count) : "n/a",
+            r.dwiOk !== undefined ? (r.dwiOk ? "1" : "0") : "n/a",
+            tsv.escapeSpreadsheetTsvField(r.dwiWarnings || "n/a"),
           ]
         : []),
       r.qcRating,

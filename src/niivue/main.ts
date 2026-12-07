@@ -1,5 +1,6 @@
 import type { GlobalFmriQcResult, RobustWindowRange, RoiStats, VoxelTimeSeries } from "./analysis.ts";
 import type { NiivueSceneBookmark } from "./atlas.ts";
+import type { ClusterTableResult, ClusterTailMode } from "./clusters.ts";
 import type { DwiInspectionResult } from "./dwi.ts";
 import type { CrosshairSyncBus } from "./sync.ts";
 import { createNiivueViewer, type NiivueController, type NiivueLayerSpec, type NiivueOpenSpec, type NiivueState } from "./view.ts";
@@ -144,6 +145,14 @@ declare global {
       runQuickOp: (op: "smooth2mm" | "otsuMask" | "inm1000") => Promise<{ outputPath: string; bytes: number }>;
       getTimeSeries: (voxRAS?: [number, number, number]) => VoxelTimeSeries | undefined;
       computeFmriQc: () => Promise<GlobalFmriQcResult | undefined>;
+      computeClusters: (opts: {
+        threshold: number;
+        tailMode?: ClusterTailMode;
+        minVoxels?: number;
+        maxClusters?: number;
+        layerIndex?: number;
+        frame?: number;
+      }) => Promise<ClusterTableResult | undefined>;
       getDwiInspection: () => DwiInspectionResult | undefined;
       setCrosshairSync: (enabled: boolean) => void;
       setCrosshairMM: (mm: [number, number, number]) => void;
@@ -188,6 +197,10 @@ window.ndViewer = {
   computeFmriQc: () => {
     if (!controller) return Promise.resolve(undefined);
     return controller.computeFmriQc();
+  },
+  computeClusters: (opts) => {
+    if (!controller) return Promise.resolve(undefined);
+    return controller.computeClusters(opts);
   },
   getDwiInspection: () => controller?.getDwiInspection(),
   setCrosshairSync: (enabled) => controller?.setCrosshairSync(enabled),

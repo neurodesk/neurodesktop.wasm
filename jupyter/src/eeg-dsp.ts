@@ -597,6 +597,15 @@ export function deriveBidsEventsPath(recordingPath: string): string | undefined 
   return `${m[1]}_events.tsv`;
 }
 
+export function deriveBidsChannelsPath(recordingPath: string): string | undefined {
+  const m = /^(.+)_eeg\.(?:edf|bdf|vhdr|set|fif)$/i.exec(recordingPath.trim());
+  if (!m) return undefined;
+  return `${m[1]}_channels.tsv`;
+}
+
+export const MAX_BIDS_CHANNELS_BYTES = 2 * 1024 * 1024;
+export const MAX_BIDS_CHANNELS_ROWS = 10_000;
+
 export const MAX_BIDS_EVENTS_BYTES = 2 * 1024 * 1024;
 export const MAX_BIDS_EVENTS_ROWS = 50_000;
 
@@ -1400,6 +1409,322 @@ export class LosslessBidsEventsModel {
 }
 
 // ---------------------------------------------------------------------------
+// Lossless BIDS *_channels.tsv Bad-Channel Editor Model (Wave M3)
+// ---------------------------------------------------------------------------
+
+export interface LosslessBidsChannelRow {
+  id: number;
+  rawLine?: string;
+  cols: string[];
+  name: string;
+  status: "good" | "bad";
+  description: string;
+  dirty: boolean;
+}
+
+/**
+ * Lossless BIDS `*_channels.tsv` model that preserves BOM, CRLF/LF line endings,
+ * header order, unknown columns, and untouched rows verbatim. When adding `status`
+ * or `status_description` columns to a TSV that omitted them, pads every non-empty
+ * row with `"n/a"` so column counts remain valid.
+ */
+export class LosslessBidsChannelsModel {
+  readonly headers: string[];
+  readonly lineEnding: "\r\n" | "\n";
+  readonly hasBom: boolean;
+  readonly hadTrailingNewline: boolean;
+  readonly nameIdx: number;
+  private _statusIdx: number;
+  private _descIdx: number;
+  readonly readOnlyReason?: string;
+
+  private _rows: LosslessBidsChannelRow[] = [];
+  private _nextId = 1;
+  private _dirty = false;
+
+  private constructor(init: {
+    headers: string[];
+    lineEnding: "\r\n" | "\n";
+    hasBom: boolean;
+    hadTrailingNewline: boolean;
+    nameIdx: number;
+    statusIdx: number;
+    descIdx: number;
+    readOnlyReason?: string;
+    rows: LosslessBidsChannelRow[];
+    nextId: number;
+  }) {
+    this.headers = init.headers;
+    this.lineEnding = init.lineEnding;
+    this.hasBom = init.hasBom;
+    this.hadTrailingNewline = init.hadTrailingNewline;
+    this.nameIdx = init.nameIdx;
+    this._statusIdx = init.statusIdx;
+    this._descIdx = init.descIdx;
+    this.readOnlyReason = init.readOnlyReason;
+    this._rows = init.rows;
+    this._nextId = init.nextId;
+  }
+
+  static createFromChannels(
+    channels: readonly { label: string; unit?: string; isEegEligible?: boolean }[],
+  ): LosslessBidsChannelsModel {
+    const headers = ["name", "type", "units", "status", "status_description"];
+    const rows: LosslessBidsChannelRow[] = [];
+    let nextId = 1;
+    const seen = new Set<string>();
+    for (const ch of channels) {
+      const name = ch.label.trim();
+      if (!name || seen.has(name)) continue;
+      seen.add(name);
+      const type = ch.isEegEligible === false ? "MISC" : "EEG";
+      const units = ch.unit?.trim() ? sanitizeTsvCell(ch.unit) : "n/a";
+      rows.push({
+        id: nextId++,
+        cols: [sanitizeTsvCell(name), type, units, "good", "n/a"],
+        name,
+        status: "good",
+        description: "",
+        dirty: true,
+      });
+    }
+    return new LosslessBidsChannelsModel({
+      headers,
+      lineEnding: "\n",
+      hasBom: false,
+      hadTrailingNewline: true,
+      nameIdx: 0,
+      statusIdx: 3,
+      descIdx: 4,
+      rows,
+      nextId,
+    });
+  }
+
+  static parse(rawText: string, options: { byteTruncated?: boolean } = {}): LosslessBidsChannelsModel {
+    const hasBom = rawText.charCodeAt(0) === 0xfeff;
+    const text = hasBom ? rawText.slice(1) : rawText;
+    const lineEnding: "\r\n" | "\n" = text.includes("\r\n") ? "\r\n" : "\n";
+    const hadTrailingNewline = text.endsWith("\n");
+    const rawLines = text.split(/\r?\n/);
+    if (hadTrailingNewline && rawLines.length > 0 && rawLines[rawLines.length - 1] === "") {
+      rawLines.pop();
+    }
+
+    if (rawLines.length === 0 || !rawLines[0].trim()) {
+      return new LosslessBidsChannelsModel({
+        headers: ["name", "type", "units", "status", "status_description"],
+        lineEnding,
+        hasBom,
+        hadTrailingNewline: true,
+        nameIdx: 0,
+        statusIdx: 3,
+        descIdx: 4,
+        readOnlyReason: "Malformed channels.tsv: empty file or missing header row.",
+        rows: [],
+        nextId: 1,
+      });
+    }
+
+    const headers = rawLines[0].split("\t");
+    const lower = headers.map((h) => h.trim().toLowerCase());
+    const nameIdx = lower.indexOf("name");
+    const statusIdx = lower.indexOf("status");
+    const descIdx = lower.indexOf("status_description");
+
+    let readOnlyReason: string | undefined;
+    if (options.byteTruncated) {
+      readOnlyReason = `Channels file exceeds ${MAX_BIDS_CHANNELS_BYTES / (1024 * 1024)} MiB; opened read-only to prevent truncation on save.`;
+    } else if (nameIdx < 0) {
+      readOnlyReason = "Malformed channels.tsv: missing required 'name' column.";
+    }
+
+    const rows: LosslessBidsChannelRow[] = [];
+    let nextId = 1;
+    for (let i = 1; i < rawLines.length; i++) {
+      const rawLine = rawLines[i];
+      if (!rawLine) {
+        rows.push({
+          id: nextId++,
+          rawLine,
+          cols: [],
+          name: "",
+          status: "good",
+          description: "",
+          dirty: false,
+        });
+        continue;
+      }
+      if (rows.length >= MAX_BIDS_CHANNELS_ROWS) {
+        readOnlyReason ??= `Channels file exceeds ${MAX_BIDS_CHANNELS_ROWS.toLocaleString()} rows; opened read-only to prevent truncation on save.`;
+        break;
+      }
+      const cols = rawLine.split("\t");
+      const name = nameIdx >= 0 ? (cols[nameIdx] ?? "").trim() : "";
+      const rawStatus = statusIdx >= 0 ? (cols[statusIdx] ?? "").trim().toLowerCase() : "good";
+      const status: "good" | "bad" = rawStatus === "bad" ? "bad" : "good";
+      const rawDesc = descIdx >= 0 ? (cols[descIdx] ?? "").trim() : "";
+      const description = rawDesc && rawDesc.toLowerCase() !== "n/a" ? rawDesc : "";
+      rows.push({
+        id: nextId++,
+        rawLine,
+        cols,
+        name,
+        status,
+        description,
+        dirty: false,
+      });
+    }
+
+    return new LosslessBidsChannelsModel({
+      headers,
+      lineEnding,
+      hasBom,
+      hadTrailingNewline,
+      nameIdx,
+      statusIdx,
+      descIdx,
+      readOnlyReason,
+      rows,
+      nextId,
+    });
+  }
+
+  get canSave(): boolean {
+    return !this.readOnlyReason;
+  }
+
+  get dirty(): boolean {
+    return this._dirty;
+  }
+
+  get statusIdx(): number {
+    return this._statusIdx;
+  }
+
+  get descIdx(): number {
+    return this._descIdx;
+  }
+
+  markSaved(): void {
+    this._dirty = false;
+  }
+
+  /** Returns the set of exact trimmed channel names marked `bad`. */
+  badChannelNames(): Set<string> {
+    const out = new Set<string>();
+    for (const r of this._rows) {
+      if (r.name && r.status === "bad") out.add(r.name);
+    }
+    return out;
+  }
+
+  getStatus(name: string): { status: "good" | "bad"; description: string } {
+    const key = name.trim();
+    for (let i = this._rows.length - 1; i >= 0; i--) {
+      if (this._rows[i].name === key) {
+        return { status: this._rows[i].status, description: this._rows[i].description };
+      }
+    }
+    return { status: "good", description: "" };
+  }
+
+  private _ensureColumn(colName: string, defaultVal: string): number {
+    const existing = this.headers.findIndex((h) => h.trim().toLowerCase() === colName.toLowerCase());
+    if (existing >= 0) return existing;
+    const newIdx = this.headers.length;
+    this.headers.push(colName);
+    for (const r of this._rows) {
+      if (!r.name && r.cols.length === 0) continue;
+      while (r.cols.length < newIdx) r.cols.push("n/a");
+      r.cols.push(defaultVal);
+      r.rawLine = undefined;
+      r.dirty = true;
+    }
+    return newIdx;
+  }
+
+  setChannelStatus(
+    name: string,
+    status: "good" | "bad",
+    description?: string,
+    fallbackMeta?: { unit?: string; isEegEligible?: boolean },
+  ): boolean {
+    if (!this.canSave) throw new Error(this.readOnlyReason);
+    const key = name.trim();
+    if (!key) return false;
+
+    if (this._statusIdx < 0) {
+      this._statusIdx = this._ensureColumn("status", "good");
+    }
+    const cleanDesc = description !== undefined ? description.replace(/[\t\r\n]+/g, " ").trim() : undefined;
+    if (cleanDesc && this._descIdx < 0) {
+      this._descIdx = this._ensureColumn("status_description", "n/a");
+    }
+
+    let matched = false;
+    for (const r of this._rows) {
+      if (r.name !== key) continue;
+      matched = true;
+      const nextCols = r.cols.slice();
+      while (nextCols.length < this.headers.length) nextCols.push("n/a");
+      nextCols[this._statusIdx] = status;
+      if (cleanDesc !== undefined && this._descIdx >= 0) {
+        nextCols[this._descIdx] = cleanDesc || "n/a";
+        r.description = cleanDesc;
+      } else if (status === "good" && description === undefined && this._descIdx >= 0) {
+        nextCols[this._descIdx] = "n/a";
+        r.description = "";
+      }
+      r.status = status;
+      r.cols = nextCols;
+      r.rawLine = undefined;
+      r.dirty = true;
+    }
+
+    if (!matched) {
+      const cols = new Array<string>(this.headers.length).fill("n/a");
+      cols[this.nameIdx] = sanitizeTsvCell(key);
+      cols[this._statusIdx] = status;
+      if (this._descIdx >= 0) cols[this._descIdx] = cleanDesc || "n/a";
+      const typeIdx = this.headers.findIndex((h) => h.trim().toLowerCase() === "type");
+      if (typeIdx >= 0) cols[typeIdx] = fallbackMeta?.isEegEligible === false ? "MISC" : "EEG";
+      const unitIdx = this.headers.findIndex((h) => h.trim().toLowerCase() === "units");
+      if (unitIdx >= 0 && fallbackMeta?.unit) cols[unitIdx] = sanitizeTsvCell(fallbackMeta.unit);
+      this._rows.push({
+        id: this._nextId++,
+        cols,
+        name: key,
+        status,
+        description: cleanDesc ?? "",
+        dirty: true,
+      });
+    }
+
+    this._dirty = true;
+    return true;
+  }
+
+  serialize(): string {
+    if (!this.canSave) throw new Error(this.readOnlyReason);
+    const lines: string[] = [this.headers.join("\t")];
+    for (const r of this._rows) {
+      if (!r.dirty && r.rawLine !== undefined) {
+        lines.push(r.rawLine);
+      } else if (r.cols.length === 0 && r.rawLine !== undefined) {
+        lines.push(r.rawLine);
+      } else {
+        const padded = r.cols.slice();
+        while (padded.length < this.headers.length) padded.push("n/a");
+        lines.push(padded.join("\t"));
+      }
+    }
+    const body = lines.join(this.lineEnding) + (this.hadTrailingNewline ? this.lineEnding : "");
+    return this.hasBom ? `\ufeff${body}` : body;
+  }
+}
+
+// ---------------------------------------------------------------------------
 // Event-Locked ERP Averaging (Wave K2b)
 // ---------------------------------------------------------------------------
 
@@ -1680,5 +2005,334 @@ export function computeErpDifference(
     semUv,
     peakLatencyMs: timesMs[peakIdx] ?? 0,
     peakAmplitudeUv: meanUv[peakIdx] ?? 0,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Joint Multi-Channel ERP Averaging & Signed ERP Scalp Topomap (Wave M3)
+// ---------------------------------------------------------------------------
+
+export interface JointMultiChannelErpResult {
+  available: boolean;
+  reason?: string;
+  fs: number;
+  preSec: number;
+  postSec: number;
+  nPre: number;
+  nPost: number;
+  timesMs: Float64Array;
+  totalEvents: number;
+  acceptedEpochs: number;
+  rejectedArtifact: number;
+  skippedBoundary: number;
+  truncated: boolean;
+  /** Map from channel label -> averaged ERP waveform (µV) over the exact same jointly accepted epochs. */
+  channelMeansUv: Map<string, Float64Array>;
+}
+
+/**
+ * Computes multi-channel ERP averages using strict JOINT epoch rejection:
+ * an event is dropped across ALL electrodes if ANY included electrode has a boundary/non-finite
+ * sample or exceeds `rejectPeakToPeakUv` after per-channel baseline subtraction.
+ * This guarantees every electrode in a scalp topomap averages the exact same set of trials.
+ */
+export function computeJointMultiChannelErp(
+  channelEpochs: readonly { label: string; epochs: readonly (Float64Array | undefined)[] }[],
+  opts: ErpOptions,
+  counts: { totalEvents?: number; skippedBoundary?: number; truncated?: boolean } = {},
+): JointMultiChannelErpResult {
+  const fs = opts.fs;
+  const preSec = Number.isFinite(opts.preSec) && (opts.preSec ?? 0) >= 0 ? (opts.preSec ?? 0.2) : 0.2;
+  const postSec = Number.isFinite(opts.postSec) && (opts.postSec ?? 0) > 0 ? (opts.postSec ?? 0.8) : 0.8;
+  const rejectUv = Number.isFinite(opts.rejectPeakToPeakUv) ? Math.max(0, opts.rejectPeakToPeakUv ?? 150) : 150;
+  const nPre = Math.max(0, Math.round(preSec * (fs > 0 ? fs : 0)));
+  const nPost = Math.max(0, Math.round(postSec * (fs > 0 ? fs : 0)));
+  const nSamples = fs > 0 ? nPre + nPost + 1 : 0;
+
+  const eventCount = channelEpochs.length > 0 ? channelEpochs[0].epochs.length : 0;
+  let skippedBoundary = Math.max(0, counts.skippedBoundary ?? 0);
+  const truncated = Boolean(counts.truncated);
+  const totalEvents = Math.max(eventCount + skippedBoundary, counts.totalEvents ?? eventCount + skippedBoundary);
+
+  const empty = (reason: string, rejectedArtifact = 0): JointMultiChannelErpResult => ({
+    available: false,
+    reason,
+    fs,
+    preSec,
+    postSec,
+    nPre,
+    nPost,
+    timesMs: new Float64Array(0),
+    totalEvents,
+    acceptedEpochs: 0,
+    rejectedArtifact,
+    skippedBoundary,
+    truncated,
+    channelMeansUv: new Map(),
+  });
+
+  if (channelEpochs.length === 0 || !(fs > 0) || nSamples < 3) {
+    return empty("No eligible channels or invalid sample rate for ERP scalp topomap.");
+  }
+
+  const baseStartSec = opts.baselineStartSec !== undefined && Number.isFinite(opts.baselineStartSec)
+    ? opts.baselineStartSec
+    : -preSec;
+  const baseEndSec = opts.baselineEndSec !== undefined && Number.isFinite(opts.baselineEndSec)
+    ? opts.baselineEndSec
+    : 0;
+  const b0 = Math.max(0, Math.min(nSamples, nPre + Math.round(baseStartSec * fs)));
+  const b1 = Math.max(b0, Math.min(nSamples, nPre + Math.round(baseEndSec * fs)));
+
+  const nCh = channelEpochs.length;
+  const sums = Array.from({ length: nCh }, () => new Float64Array(nSamples));
+  const scratch = Array.from({ length: nCh }, () => new Float64Array(nSamples));
+
+  let acceptedEpochs = 0;
+  let rejectedArtifact = 0;
+
+  for (let e = 0; e < eventCount; e++) {
+    let boundaryBad = false;
+    let artifactBad = false;
+
+    for (let c = 0; c < nCh; c++) {
+      const ep = channelEpochs[c].epochs[e];
+      if (!ep || ep.length !== nSamples) {
+        boundaryBad = true;
+        break;
+      }
+      let allFinite = true;
+      for (let k = 0; k < nSamples; k++) {
+        if (!Number.isFinite(ep[k])) {
+          allFinite = false;
+          break;
+        }
+      }
+      if (!allFinite) {
+        boundaryBad = true;
+        break;
+      }
+
+      let baseMean = 0;
+      if (b1 > b0) {
+        for (let k = b0; k < b1; k++) baseMean += ep[k];
+        baseMean /= b1 - b0;
+      }
+      let mn = Infinity;
+      let mx = -Infinity;
+      const dst = scratch[c];
+      for (let k = 0; k < nSamples; k++) {
+        const v = ep[k] - baseMean;
+        dst[k] = v;
+        if (v < mn) mn = v;
+        if (v > mx) mx = v;
+      }
+      if (rejectUv > 0 && mx - mn > rejectUv) {
+        artifactBad = true;
+      }
+    }
+
+    if (boundaryBad) {
+      skippedBoundary++;
+      continue;
+    }
+    if (artifactBad) {
+      rejectedArtifact++;
+      continue;
+    }
+    for (let c = 0; c < nCh; c++) {
+      const dst = sums[c];
+      const src = scratch[c];
+      for (let k = 0; k < nSamples; k++) dst[k] += src[k];
+    }
+    acceptedEpochs++;
+  }
+
+  if (acceptedEpochs === 0) {
+    return empty(
+      totalEvents === 0
+        ? "No matching events found for ERP topomap."
+        : `0/${totalEvents} epochs accepted jointly across ${nCh} channels (${rejectedArtifact} rejected > ${rejectUv} µV, ${skippedBoundary} boundary).`,
+      rejectedArtifact,
+    );
+  }
+
+  const timesMs = new Float64Array(nSamples);
+  for (let k = 0; k < nSamples; k++) {
+    timesMs[k] = ((k - nPre) / fs) * 1000;
+  }
+  const channelMeansUv = new Map<string, Float64Array>();
+  for (let c = 0; c < nCh; c++) {
+    const mean = new Float64Array(nSamples);
+    const s = sums[c];
+    for (let k = 0; k < nSamples; k++) mean[k] = s[k] / acceptedEpochs;
+    channelMeansUv.set(channelEpochs[c].label, mean);
+  }
+
+  return {
+    available: true,
+    fs,
+    preSec,
+    postSec,
+    nPre,
+    nPost,
+    timesMs,
+    totalEvents,
+    acceptedEpochs,
+    rejectedArtifact,
+    skippedBoundary,
+    truncated,
+    channelMeansUv,
+  };
+}
+
+export interface ErpTopomapElectrodePoint {
+  canonical: string;
+  label: string;
+  x: number;
+  y: number;
+  amplitudeUv: number;
+}
+
+export interface ErpTopomapGridResult {
+  available: boolean;
+  reason?: string;
+  sparseWarning?: string;
+  gridSize: number;
+  /** Row-major `gridSize × gridSize` interpolated signed µV values (`NaN` outside head circle). */
+  valuesUv: Float64Array;
+  /** Symmetric diverging color scale bound `[-maxAbsUv, +maxAbsUv]`. */
+  maxAbsUv: number;
+  latencyMs: number;
+  conditionLabel: string;
+  acceptedEpochs: number;
+  rejectedArtifact: number;
+  skippedBoundary: number;
+  electrodes: ErpTopomapElectrodePoint[];
+  montage: EegMontageMode;
+}
+
+/**
+ * Computes a signed 2D 10–20 ERP scalp topography grid (µV) with a symmetric
+ * `[-maxAbsUv, +maxAbsUv]` diverging scale. Explicitly disabled for bipolar/adjacent
+ * montages or fewer than 4 spatially distributed mapped electrodes.
+ */
+export function computeErpTopomapGrid(
+  channelSamples: readonly { label: string; amplitudeUv: number }[],
+  montage: EegMontageMode,
+  meta: {
+    latencyMs: number;
+    conditionLabel: string;
+    acceptedEpochs: number;
+    rejectedArtifact: number;
+    skippedBoundary: number;
+  },
+  gridSize = 48,
+): ErpTopomapGridResult {
+  const unavailable = (reason: string): ErpTopomapGridResult => ({
+    available: false,
+    reason,
+    gridSize,
+    valuesUv: new Float64Array(0),
+    maxAbsUv: 1,
+    latencyMs: meta.latencyMs,
+    conditionLabel: meta.conditionLabel,
+    acceptedEpochs: meta.acceptedEpochs,
+    rejectedArtifact: meta.rejectedArtifact,
+    skippedBoundary: meta.skippedBoundary,
+    electrodes: [],
+    montage,
+  });
+
+  if (montage === "bipolar" || montage === "adjacent") {
+    return unavailable("ERP scalp topomap is disabled for bipolar/adjacent difference montages (switch to Raw or CAR).");
+  }
+
+  const byCanonical = new Map<string, ErpTopomapElectrodePoint>();
+  for (const ch of channelSamples) {
+    if (!Number.isFinite(ch.amplitudeUv)) continue;
+    const parsed = parseElectrodeLabel(ch.label);
+    if (!parsed || parsed.alreadyBipolar) continue;
+    const coord = ELECTRODE_2D_COORDS[parsed.canonical];
+    if (!coord || byCanonical.has(parsed.canonical)) continue;
+    byCanonical.set(parsed.canonical, {
+      canonical: parsed.canonical,
+      label: parsed.display,
+      x: coord[0],
+      y: coord[1],
+      amplitudeUv: ch.amplitudeUv,
+    });
+  }
+
+  const electrodes = [...byCanonical.values()];
+  if (electrodes.length < 4) {
+    return unavailable(
+      `Need at least 4 good mapped 10–20 scalp electrodes for ERP topomap (found ${electrodes.length}).`,
+    );
+  }
+
+  let maxDistSq = 0;
+  for (let i = 0; i < electrodes.length; i++) {
+    for (let j = i + 1; j < electrodes.length; j++) {
+      const dx = electrodes[i].x - electrodes[j].x;
+      const dy = electrodes[i].y - electrodes[j].y;
+      const d2 = dx * dx + dy * dy;
+      if (d2 > maxDistSq) maxDistSq = d2;
+    }
+  }
+  if (Math.sqrt(maxDistSq) < 0.35) {
+    return unavailable("Mapped electrodes lack sufficient spatial spread for 2D scalp interpolation.");
+  }
+
+  const valuesUv = new Float64Array(gridSize * gridSize);
+  valuesUv.fill(Number.NaN);
+  let maxAbsUv = 0;
+  for (const el of electrodes) {
+    const a = Math.abs(el.amplitudeUv);
+    if (a > maxAbsUv) maxAbsUv = a;
+  }
+  const eps2 = 0.04;
+
+  for (let row = 0; row < gridSize; row++) {
+    const y = 1 - (2 * (row + 0.5)) / gridSize;
+    for (let col = 0; col < gridSize; col++) {
+      const x = -1 + (2 * (col + 0.5)) / gridSize;
+      if (x * x + y * y > 1.0) continue;
+      let wSum = 0;
+      let valSum = 0;
+      for (const el of electrodes) {
+        const dx = x - el.x;
+        const dy = y - el.y;
+        const w = 1 / (dx * dx + dy * dy + eps2);
+        wSum += w;
+        valSum += w * el.amplitudeUv;
+      }
+      const v = wSum > 0 ? valSum / wSum : Number.NaN;
+      valuesUv[row * gridSize + col] = v;
+      if (Number.isFinite(v) && Math.abs(v) > maxAbsUv) {
+        maxAbsUv = Math.abs(v);
+      }
+    }
+  }
+
+  if (!Number.isFinite(maxAbsUv) || maxAbsUv < 1e-3) {
+    maxAbsUv = 1;
+  }
+
+  return {
+    available: true,
+    sparseWarning: electrodes.length < 8
+      ? `Sparse montage (${electrodes.length} electrodes): interpolated scalp regions are approximate.`
+      : undefined,
+    gridSize,
+    valuesUv,
+    maxAbsUv,
+    latencyMs: meta.latencyMs,
+    conditionLabel: meta.conditionLabel,
+    acceptedEpochs: meta.acceptedEpochs,
+    rejectedArtifact: meta.rejectedArtifact,
+    skippedBoundary: meta.skippedBoundary,
+    electrodes,
+    montage,
   };
 }

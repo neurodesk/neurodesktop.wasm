@@ -403,6 +403,119 @@ ax.set_title("QC-Filtered BIDS Cohort ROI Means (± population SD)")
 plt.tight_layout()
 plt.show()`),
       ]);
+    case "fmri-qc-clusters":
+      return makeNotebook("python", [
+        nbCell("markdown", `# 08 · 4D fMRI QC (tSNR & DVARS) & Statistical Map Cluster Peaks (Pyodide)\n\nThis offline Pyodide tutorial builds two synthetic NIfTI volumes in \`/data/fmri_clusters_demo/\` without booting the Linux VM:\n\n1. **4D BOLD fMRI run** (\`sub-01_task-rest_bold.nii.gz\`, 16×16×16×20) with a deterministic motion spike at frame 11 — inspectable in **NiiVue → 4D Plot → Compute fMRI QC** or **BIDS Cohort Summary → 4D fMRI/DWI QC**.\n2. **3D Z-statistic map** (\`sub-01_task-motor_stat-z_statmap.nii.gz\`) with positive and negative activation clusters — inspectable in **NiiVue → Clusters** (click any peak row to jump the crosshair!).`),
+        nbCell("code", `import os, json
+import piplite
+await piplite.install("nibabel")
+import numpy as np
+import nibabel as nib
+
+root = "/drive/fmri_clusters_demo" if os.path.isdir("/drive") else "fmri_clusters_demo"
+func_dir = f"{root}/sub-01/func"
+os.makedirs(func_dir, exist_ok=True)
+with open(f"{root}/dataset_description.json", "w") as f:
+    json.dump({"Name": "Neurodesk 4D fMRI QC & Clusters Demo", "BIDSVersion": "1.9.0"}, f, indent=2)
+with open(f"{root}/participants.tsv", "w") as f:
+    f.write("participant_id\\tgroup\\n")
+    f.write("sub-01\\tcontrol\\n")
+
+affine = np.array([
+    [3.0, 0.0, 0.0, -24.0],
+    [0.0, 3.0, 0.0, -24.0],
+    [0.0, 0.0, 3.0, -24.0],
+    [0.0, 0.0, 0.0,   1.0],
+], dtype=np.float64)
+
+# 1. Synthetic 4D BOLD run with brain sphere + motion spike at frame 11
+rng = np.random.default_rng(123)
+xx, yy, zz = np.ogrid[:16, :16, :16]
+brain = ((xx - 8) ** 2 + (yy - 8) ** 2 + (zz - 8) ** 2) <= 28
+bold = np.zeros((16, 16, 16, 20), dtype=np.float32)
+for t in range(20):
+    frame = np.zeros((16, 16, 16), dtype=np.float32)
+    frame[brain] = 1000.0 + rng.normal(0.0, 12.0, size=int(brain.sum())).astype(np.float32)
+    if t == 11:
+        frame[brain] += 180.0  # deterministic motion spike
+    bold[..., t] = frame
+
+bold_path = f"{func_dir}/sub-01_task-rest_bold.nii.gz"
+bold_img = nib.Nifti1Image(bold, affine)
+bold_img.header.set_zooms((3.0, 3.0, 3.0, 2.0))
+nib.save(bold_img, bold_path)
+
+# 2. Synthetic 3D Z-stat map with 2 positive clusters and 1 negative cluster
+zmap = np.zeros((16, 16, 16), dtype=np.float32)
+zmap[3:6, 4:7, 5:8] = 3.2
+zmap[4, 5, 6] = 6.4   # peak #1 (+6.4, 27 voxels)
+zmap[10:12, 10:12, 9:11] = 2.9
+zmap[11, 11, 10] = 4.8  # peak #2 (+4.8, 8 voxels)
+zmap[3:5, 11:13, 3:5] = -3.1
+zmap[4, 12, 4] = -5.3   # peak #3 (-5.3, 8 voxels)
+
+stat_path = f"{func_dir}/sub-01_task-motor_stat-z_statmap.nii.gz"
+nib.save(nib.Nifti1Image(zmap, affine), stat_path)
+print("Saved:", bold_path)
+print("Saved:", stat_path)`),
+        nbCell("code", `import os
+import numpy as np
+import nibabel as nib
+from scipy import ndimage
+import matplotlib.pyplot as plt
+
+root = "/drive/fmri_clusters_demo" if os.path.isdir("/drive") else "fmri_clusters_demo"
+bold_img = nib.load(f"{root}/sub-01/func/sub-01_task-rest_bold.nii.gz", mmap=False)
+data = bold_img.get_fdata(dtype=np.float64)
+
+# Foreground tSNR & DVARS (exact match to NiiVue & Cohort 4D QC)
+t_mean = np.mean(data, axis=3)
+t_std = np.std(data, axis=3, ddof=0)
+p98 = float(np.percentile(t_mean[t_mean > 0], 98))
+fg = t_mean > (0.1 * p98)
+tsnr_vals = t_mean[fg & (t_std > 0)] / t_std[fg & (t_std > 0)]
+diffs = np.diff(data[fg], axis=1)
+dvars = np.sqrt(np.mean(diffs ** 2, axis=0))
+q25, med, q75 = np.percentile(dvars, [25, 50, 75])
+thresh = med + 1.5 * (q75 - q25)
+spikes = [int(i + 1) for i, v in enumerate(dvars) if v > thresh]
+print(f"4D BOLD QC | FG voxels={int(fg.sum())} | Mean tSNR={tsnr_vals.mean():.2f} (med {np.median(tsnr_vals):.2f}) | DVARS med={med:.2f} | Spikes={spikes}")
+
+# 26-connectivity positive & negative cluster peak table (exact match to NiiVue Clusters)
+z_img = nib.load(f"{root}/sub-01/func/sub-01_task-motor_stat-z_statmap.nii.gz", mmap=False)
+z = z_img.get_fdata(dtype=np.float64)
+aff = z_img.affine
+vox_vol = abs(float(np.linalg.det(aff[:3, :3])))
+struct26 = ndimage.generate_binary_structure(3, 3)
+
+clusters = []
+for sign, mask in (("+", z >= 2.3), ("-", z <= -2.3)):
+    lbl, n = ndimage.label(mask, structure=struct26)
+    for cid in range(1, n + 1):
+        coords = np.argwhere(lbl == cid)
+        if len(coords) < 5:
+            continue
+        vals = z[lbl == cid]
+        p_idx = int(np.argmax(np.abs(vals)))
+        ijk = coords[p_idx]
+        mm = (aff @ np.array([ijk[0], ijk[1], ijk[2], 1.0]))[:3]
+        clusters.append((len(coords), float(vals[p_idx]), sign, mm, ijk))
+
+clusters.sort(key=lambda c: (-c[0], -abs(c[1])))
+print(f"\\nStat-Map Clusters (|z| >= 2.3, k >= 5): {len(clusters)} found")
+for rank, (cnt, peak, sign, mm, ijk) in enumerate(clusters, 1):
+    print(f"  #{rank} ({sign}): {cnt} vox ({cnt * vox_vol:.1f} mm3) | peak={peak:+.2f} @ world=({mm[0]:.1f}, {mm[1]:.1f}, {mm[2]:.1f}) mm")
+
+fig, ax = plt.subplots(figsize=(6.4, 2.8))
+ax.plot(np.arange(1, len(dvars) + 1), dvars, marker="o", lw=1.5)
+ax.axhline(thresh, color="#f87171", ls="--", lw=1.0, label=f"Spike thresh ({thresh:.1f})")
+ax.set_xlabel("Frame Transition")
+ax.set_ylabel("DVARS")
+ax.set_title("4D BOLD DVARS Trace (Spike Detected at Frame 11)")
+ax.legend(fontsize=8)
+plt.tight_layout()
+plt.show()`),
+      ]);
     default:
       throw new Error(`Unknown tutorial "${id}"`);
   }

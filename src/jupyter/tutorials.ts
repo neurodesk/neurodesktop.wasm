@@ -58,6 +58,13 @@ export const TUTORIALS: TutorialSpec[] = [
     description: "Build a deterministic offline 3-subject BIDS dataset with participants.tsv, aligned masks, and committed qc_ratings.tsv, then aggregate ROI stats and run group comparisons in SciPy.",
     kernel: "python",
   },
+  {
+    id: "fmri-qc-clusters",
+    filename: "08_fmri_qc_and_clusters.ipynb",
+    title: "4D fMRI QC (tSNR/DVARS) & Stat-Map Cluster Peaks (Pyodide)",
+    description: "Create a synthetic 4D BOLD fMRI run with a motion spike + a 3D z-statistic activation map, compute foreground tSNR/DVARS and 26-connected SciPy cluster peaks offline, and open both in NiiVue or Cohort 4D QC.",
+    kernel: "python",
+  },
 ];
 
 /**

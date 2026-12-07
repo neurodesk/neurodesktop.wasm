@@ -5,7 +5,7 @@ import { ILauncher } from "@jupyterlab/launcher";
 import { LabIcon } from "@jupyterlab/ui-components";
 import { Widget } from "@lumino/widgets";
 import { DRIVE_NAME, errorMessage, getBridge } from "./bridge";
-import { CMD_OPEN_TOOL_FORMS } from "./forms";
+import { CMD_OPEN_IN_WEBAPP, CMD_OPEN_TOOL_FORMS, CMD_OPEN_WEBAPPS_CATALOG } from "./command-ids";
 import { BUNDLED_WEBAPPS, BUNDLED_WEBAPPS_SOURCE } from "./webapps-data";
 import { localPairingsForWebapp, localToolsForWorkspacePath } from "./webapps-local";
 import {
@@ -22,8 +22,7 @@ import {
   type WebappsCatalogState,
 } from "./webapps-catalog";
 
-export const CMD_OPEN_WEBAPPS_CATALOG = "neurodesk:open-webapps-catalog";
-export const CMD_OPEN_IN_WEBAPP = "neurodesk:open-in-webapp";
+export { CMD_OPEN_IN_WEBAPP, CMD_OPEN_WEBAPPS_CATALOG };
 
 const MAX_BROWSER_DOWNLOAD_BYTES = 256 * 1024 * 1024; // 256 MiB safety cap for single-shot Blob download
 
@@ -710,106 +709,78 @@ async function detectMountedFolder(wsPath: string): Promise<string | undefined> 
   }
 }
 
-export const neurodeskWebappsPlugin: JupyterFrontEndPlugin<void> = {
-  id: "@neurodesk/jupyterlite-extension:webapps",
-  description:
-    "Adds the Neurodesk Webapps catalog sidebar (webapps.neurodesk.org) and popup-safe Open in Neurodesk Webapp handoff dialog.",
-  autoStart: true,
-  optional: [IFileBrowserFactory, ICommandPalette, ILauncher],
-  activate: (
-    app: JupyterFrontEnd,
-    browserFactory: IFileBrowserFactory | null,
-    palette: ICommandPalette | null,
-    launcher: ILauncher | null,
-  ) => {
-    const { commands, shell, contextMenu } = app;
-    const store = new WebappsCatalogStore();
-    const panel = new WebappsPanel(app, store);
-    shell.add(panel, "left", { rank: 650 });
+let sharedWebappsStore: WebappsCatalogStore | undefined;
 
-    commands.addCommand(CMD_OPEN_WEBAPPS_CATALOG, {
-      label: "Neurodesk Webapps",
-      caption: "Browse browser-native neuroimaging webapps from webapps.neurodesk.org",
-      icon: WEBAPPS_ICON,
-      execute: () => {
-        shell.activateById(panel.id);
-      },
-    });
+function getSharedWebappsStore(): WebappsCatalogStore {
+  if (!sharedWebappsStore) {
+    sharedWebappsStore = new WebappsCatalogStore();
+  }
+  return sharedWebappsStore;
+}
 
-    commands.addCommand(CMD_OPEN_IN_WEBAPP, {
-      label: "Open in Neurodesk Webapp…",
-      caption: "Prepare a local file or folder and open a compatible tool on webapps.neurodesk.org",
-      icon: WEBAPPS_ICON,
-      execute: async (args) => {
-        let rawPath = typeof args.path === "string" ? args.path : "";
-        let isDir = typeof args.isDir === "boolean" ? args.isDir : undefined;
+export function createWebappsPanel(app: JupyterFrontEnd): Widget {
+  return new WebappsPanel(app, getSharedWebappsStore());
+}
 
-        if (!rawPath && browserFactory?.tracker.currentWidget) {
-          const item = browserFactory.tracker.currentWidget.selectedItems().next().value;
-          if (item) {
-            rawPath = item.path;
-            isDir = item.type === "directory";
-          }
-        }
-        const wsPath = stripDrivePrefix(rawPath);
-        if (!wsPath) {
-          shell.activateById(panel.id);
-          return;
-        }
+export async function executeOpenInWebapp(
+  app: JupyterFrontEnd,
+  browserFactory: IFileBrowserFactory | null,
+  args: Record<string, unknown>,
+  panelId: string,
+): Promise<void> {
+  const { commands, shell } = app;
+  const store = getSharedWebappsStore();
+  let rawPath = typeof args.path === "string" ? args.path : "";
+  let isDir = typeof args.isDir === "boolean" ? args.isDir : undefined;
 
-        let sizeBytes: number | undefined;
-        try {
-          const st = await getBridge().stat(wsPath);
-          isDir = st.dir;
-          if (!st.dir) sizeBytes = st.size;
-        } catch {
-          // Proceed with best-effort metadata if stat fails.
-        }
+  if (!rawPath && browserFactory?.tracker.currentWidget) {
+    const item = browserFactory.tracker.currentWidget.selectedItems().next().value;
+    if (item) {
+      rawPath = item.path;
+      isDir = item.type === "directory";
+    }
+  }
+  const wsPath = stripDrivePrefix(rawPath);
+  if (!wsPath) {
+    shell.activateById(panelId);
+    return;
+  }
 
-        const mountedFolder = await detectMountedFolder(wsPath);
-        const basename = wsPath.split("/").pop() || wsPath;
-        let pendingLocalLaunch: { tool: string; input?: string } | undefined;
-        let activeDialog: Dialog<unknown> | undefined;
-        const body = new OpenInWebappDialogBody(
-          {
-            wsPath,
-            basename,
-            isDir: Boolean(isDir),
-            sizeBytes,
-            mountedFolder,
-          },
-          store.state.apps,
-          (descriptorId, prefillPath) => {
-            pendingLocalLaunch = { tool: descriptorId, input: prefillPath };
-            activeDialog?.resolve(0);
-          },
-        );
+  let sizeBytes: number | undefined;
+  try {
+    const st = await getBridge().stat(wsPath);
+    isDir = st.dir;
+    if (!st.dir) sizeBytes = st.size;
+  } catch {
+    // Proceed with best-effort metadata if stat fails.
+  }
 
-        activeDialog = new Dialog({
-          title: `Open "${basename}" in Neurodesk Webapp`,
-          body,
-          buttons: [Dialog.okButton({ label: "Close" })],
-        });
-        await activeDialog.launch();
-        if (pendingLocalLaunch) {
-          await commands.execute(CMD_OPEN_TOOL_FORMS, pendingLocalLaunch);
-        }
-      },
-    });
+  const mountedFolder = await detectMountedFolder(wsPath);
+  const basename = wsPath.split("/").pop() || wsPath;
+  let pendingLocalLaunch: { tool: string; input?: string } | undefined;
+  let activeDialog: Dialog<unknown> | undefined;
+  const body = new OpenInWebappDialogBody(
+    {
+      wsPath,
+      basename,
+      isDir: Boolean(isDir),
+      sizeBytes,
+      mountedFolder,
+    },
+    store.state.apps,
+    (descriptorId, prefillPath) => {
+      pendingLocalLaunch = { tool: descriptorId, input: prefillPath };
+      activeDialog?.resolve(0);
+    },
+  );
 
-    contextMenu.addItem({
-      command: CMD_OPEN_IN_WEBAPP,
-      selector: ".jp-DirListing-item",
-      rank: 12,
-    });
-
-    palette?.addItem({ command: CMD_OPEN_WEBAPPS_CATALOG, category: "Neurodesk" });
-    palette?.addItem({ command: CMD_OPEN_IN_WEBAPP, category: "Neurodesk" });
-
-    launcher?.add({
-      command: CMD_OPEN_WEBAPPS_CATALOG,
-      category: "Neurodesk",
-      rank: 6,
-    });
-  },
-};
+  activeDialog = new Dialog({
+    title: `Open "${basename}" in Neurodesk Webapp`,
+    body,
+    buttons: [Dialog.okButton({ label: "Close" })],
+  });
+  await activeDialog.launch();
+  if (pendingLocalLaunch) {
+    await commands.execute(CMD_OPEN_TOOL_FORMS, pendingLocalLaunch);
+  }
+}

@@ -29,14 +29,11 @@ import {
   type ProvenanceRunSnapshot,
   type ProvenanceStepRecord,
 } from "./provenance";
-import {
-  buildQcReportHtmlFromTsv,
-  CMD_OPEN_QC_GALLERY,
-  hasUnsavedQcDrafts,
-} from "./qc-gallery";
-import { unescapeTsvField } from "./qc-report";
+import { CMD_OPEN_PIPELINE_BUILDER, CMD_OPEN_QC_GALLERY } from "./command-ids";
+import { hasUnsavedQcDrafts } from "./qc-drafts";
+import { buildQcReportHtmlFromTsv, unescapeTsvField } from "./qc-report";
 
-export const CMD_OPEN_PIPELINE_BUILDER = "neurodesk:open-pipeline-builder";
+export { CMD_OPEN_PIPELINE_BUILDER };
 
 const BTN_CSS =
   "padding:4px 9px;border:1px solid var(--jp-border-color1);border-radius:4px;background:var(--jp-layout-color2);color:var(--jp-ui-font-color1);cursor:pointer;font-size:12px;";
@@ -171,6 +168,25 @@ const TEMPLATES: PipelineTemplate[] = [
       ),
     ],
   },
+  {
+    id: "fmri-mcflirt-stats",
+    label: "fMRI Motion Correction & Stats (fsl mcflirt → fslstats)",
+    description: "Realign 4D BOLD fMRI with 6-DOF MCFLIRT (writing .par motion plots), then summarize intensity stats with fslstats.",
+    build: () => [
+      makeTemplateStep("step-1", "fsl-mcflirt", {
+        out_base: "pipe_bold_mcf",
+        cost: "normcorr",
+        stages: 3,
+        plots: true,
+      }),
+      makeTemplateStep(
+        "step-2",
+        "fsl-fslstats",
+        { min_max: true, mean: true, std: true, volume: true },
+        { input: { fromStepId: "step-1", outputId: "realigned" } },
+      ),
+    ],
+  },
 ];
 
 interface CompiledStep {
@@ -182,7 +198,7 @@ interface CompiledStep {
   errors: string[];
 }
 
-class PipelineBuilderWidget extends Widget {
+export class PipelineBuilderWidget extends Widget {
   private readonly _app: JupyterFrontEnd;
   private readonly _descriptors: BridgeToolDescriptor[];
   private readonly _byId: Map<string, BridgeToolDescriptor>;
@@ -1839,50 +1855,3 @@ class PipelineBuilderWidget extends Widget {
     }
   }
 }
-
-export const neurodeskPipelinePlugin: JupyterFrontEndPlugin<void> = {
-  id: "@neurodesk/jupyterlite-extension:pipeline-builder",
-  description: "Visual multi-step Boutiques pipeline builder exporting container-pinned notebooks.",
-  autoStart: true,
-  optional: [ICommandPalette, ILauncher],
-  activate: (
-    app: JupyterFrontEnd,
-    palette: ICommandPalette | null,
-    launcher: ILauncher | null,
-  ) => {
-    app.commands.addCommand(CMD_OPEN_PIPELINE_BUILDER, {
-      label: "Visual Pipeline Builder",
-      caption: "Chain Neurodesk tools, import/export .neurodesk-pipeline.json drafts, and export container-pinned notebooks",
-      execute: (args) => {
-        const draftJson = typeof args?.draftJson === "string" ? args.draftJson : undefined;
-        const sourceLabel = typeof args?.sourceLabel === "string" ? args.sourceLabel : "shared link";
-        const content = new PipelineBuilderWidget(
-          app,
-          draftJson ? { rawJson: draftJson, sourceLabel } : undefined,
-        );
-        const widget = new MainAreaWidget({ content });
-        widget.id = `neurodesk-pipeline-${Date.now()}`;
-        widget.title.label = "Pipeline Builder";
-        widget.title.closable = true;
-        app.shell.add(widget, "main");
-        app.shell.activateById(widget.id);
-      },
-    });
-
-    palette?.addItem({ command: CMD_OPEN_PIPELINE_BUILDER, category: "Neurodesk" });
-    launcher?.add({ command: CMD_OPEN_PIPELINE_BUILDER, category: "Neurodesk", rank: 4 });
-
-    // One-shot handoff for `#pipeline=` or `?pipeline=` drafts loaded by jupyter.html bootstrap.
-    void app.restored.then(() => {
-      try {
-        const pending = getBridge().consumePendingPipeline();
-        if (pending) {
-          void app.commands.execute(CMD_OPEN_PIPELINE_BUILDER, {
-            draftJson: pending.rawJson,
-            sourceLabel: pending.sourceLabel,
-          });
-        }
-      } catch {}
-    });
-  },
-};

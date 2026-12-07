@@ -295,6 +295,8 @@ const run = (cmd, args, cwd) => {
 };
 
 run("npm", ["run", "build:lib"], jupyterDir);
+// Remove stale labextension artifacts so old hashed chunks never accumulate across rebuilds.
+rmSync(join(jupyterDir, "labextension"), { recursive: true, force: true });
 run(jupyterBin, ["builder", "build", "."], jupyterDir);
 
 // Clear both output and doit state so incremental rebuilds never skip patching jupyter-lite.json.

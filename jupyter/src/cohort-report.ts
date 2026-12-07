@@ -35,6 +35,16 @@ interface ChartBar {
 }
 
 function buildSummaryBars(result: CohortSummaryResult): { title: string; bars: ChartBar[] } {
+  if (result.maskMode === "fmri_dwi_4d_qc") {
+    const boldRows = result.rows.filter((r) => r.included && r.meanTsnr !== undefined && Number.isFinite(r.meanTsnr));
+    const bars: ChartBar[] = boldRows.slice(0, 16).map((r) => ({
+      label: r.participantId || r.scanPath.split("/").pop() || "scan",
+      mean: r.meanTsnr!,
+      std: 0,
+      n: 1,
+    }));
+    return { title: "4D fMRI Mean Foreground tSNR", bars };
+  }
   const included = result.rows.filter((r) => r.included && Number.isFinite(r.mean));
   if (included.length === 0) return { title: "Group / ROI Summary", bars: [] };
 
@@ -198,40 +208,75 @@ export function buildCohortReportHtml(
   const displayRows = result.rows.slice(0, maxRows);
   const truncatedTable = result.rows.length > maxRows;
 
-  const headers = [
-    "Participant",
-    "Scan",
-    ...(includeRoiCols ? ["ROI Label", "ROI Name"] : []),
-    "QC",
-    "Included",
-    "Vol (mm³)",
-    "Mean",
-    "SD (ddof=0)",
-    "Median",
-    "IQR",
-    ...result.participantsColumns,
-    "Reason",
-  ];
+  const is4dQc = result.maskMode === "fmri_dwi_4d_qc";
+  const headers = is4dQc
+    ? [
+        "Participant",
+        "Scan",
+        "Kind",
+        "Frames",
+        "QC",
+        "Included",
+        "Mean tSNR",
+        "DVARS Med",
+        "Spikes",
+        "DWI Shells",
+        "DWI Status",
+        ...result.participantsColumns,
+        "Reason",
+      ]
+    : [
+        "Participant",
+        "Scan",
+        ...(includeRoiCols ? ["ROI Label", "ROI Name"] : []),
+        "QC",
+        "Included",
+        "Vol (mm³)",
+        "Mean",
+        "SD (ddof=0)",
+        "Median",
+        "IQR",
+        ...result.participantsColumns,
+        "Reason",
+      ];
 
   const theadHtml = `<tr>${headers.map((h) => `<th>${escapeCohortHtml(h)}</th>`).join("")}</tr>`;
   const tbodyHtml = displayRows
     .map((r) => {
-      const cells = [
-        r.participantId || "—",
-        r.scanPath,
-        ...(includeRoiCols
-          ? [r.roiLabel !== undefined ? String(r.roiLabel) : "n/a", r.roiName || ""]
-          : []),
-        r.qcStatus,
-        r.included ? "yes" : "no",
-        fmtNum(r.volumeMm3, 1),
-        fmtNum(r.mean, 4),
-        fmtNum(r.std, 4),
-        fmtNum(r.median, 4),
-        fmtNum(r.iqr, 4),
-        ...result.participantsColumns.map((c) => r.participants[c] || "n/a"),
-        r.excludedReason || "",
-      ];
+      const cells = is4dQc
+        ? [
+            r.participantId || "—",
+            r.scanPath,
+            r.scanKind || "—",
+            r.frames4d !== undefined ? String(r.frames4d) : "n/a",
+            r.qcStatus,
+            r.included ? "yes" : "no",
+            r.meanTsnr !== undefined ? fmtNum(r.meanTsnr, 2) : "n/a",
+            r.dvarsMedian !== undefined ? fmtNum(r.dvarsMedian, 3) : "n/a",
+            r.dvarsSpikeCount !== undefined
+              ? (r.dvarsSpikeFrames ? `${r.dvarsSpikeCount} [${r.dvarsSpikeFrames}]` : String(r.dvarsSpikeCount))
+              : "n/a",
+            r.dwiShells || "—",
+            r.dwiOk !== undefined ? (r.dwiOk ? (r.dwiWarnings ? `ok (${r.dwiWarnings})` : "ok") : `err: ${r.dwiWarnings || "invalid"}`) : "—",
+            ...result.participantsColumns.map((c) => r.participants[c] || "n/a"),
+            r.excludedReason || "",
+          ]
+        : [
+            r.participantId || "—",
+            r.scanPath,
+            ...(includeRoiCols
+              ? [r.roiLabel !== undefined ? String(r.roiLabel) : "n/a", r.roiName || ""]
+              : []),
+            r.qcStatus,
+            r.included ? "yes" : "no",
+            fmtNum(r.volumeMm3, 1),
+            fmtNum(r.mean, 4),
+            fmtNum(r.std, 4),
+            fmtNum(r.median, 4),
+            fmtNum(r.iqr, 4),
+            ...result.participantsColumns.map((c) => r.participants[c] || "n/a"),
+            r.excludedReason || "",
+          ];
       return `<tr class="${r.included ? "inc" : "exc"}">${cells.map((c) => `<td>${escapeCohortHtml(c)}</td>`).join("")}</tr>`;
     })
     .join("\n");

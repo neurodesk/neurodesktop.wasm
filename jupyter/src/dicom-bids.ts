@@ -11,9 +11,8 @@ import {
   type BridgeDicomBidsSeriesOverride,
   type BridgeScannedDicomSeries,
 } from "./bridge";
-import { CMD_OPEN_QC_GALLERY } from "./qc-gallery";
-
-export const CMD_OPEN_DICOM_BIDS = "neurodesk:open-dicom-bids";
+import { CMD_OPEN_DICOM_BIDS, CMD_OPEN_QC_GALLERY } from "./command-ids";
+export { CMD_OPEN_DICOM_BIDS };
 
 const SUFFIXES_BY_DATATYPE: Record<BridgeBidsDatatype, readonly string[]> = {
   anat: ["T1w", "T2w", "FLAIR", "PDw", "T2starw", "inplaneT1", "inplaneT2", "UNIT1"],
@@ -35,7 +34,7 @@ function formatBytes(n: number): string {
   return `${(n / (1024 * 1024)).toFixed(1)} MB`;
 }
 
-class DicomBidsImporterWidget extends Widget {
+export class DicomBidsImporterWidget extends Widget {
   private readonly _app: JupyterFrontEnd;
   private readonly _sourceSelect: HTMLSelectElement;
   private readonly _scanBtn: HTMLButtonElement;
@@ -543,52 +542,3 @@ class DicomBidsImporterWidget extends Widget {
     }
   }
 }
-
-export const neurodeskDicomBidsPlugin: JupyterFrontEndPlugin<void> = {
-  id: "@neurodesk/jupyterlite-extension:dicom-bids",
-  description: "Adds the Guided DICOM → BIDS Importer widget and File Browser action.",
-  autoStart: true,
-  optional: [IFileBrowserFactory],
-  activate: (app: JupyterFrontEnd, browserFactory: IFileBrowserFactory | null) => {
-    let widget: MainAreaWidget<DicomBidsImporterWidget> | undefined;
-
-    app.commands.addCommand(CMD_OPEN_DICOM_BIDS, {
-      label: "Guided DICOM → BIDS Importer",
-      execute: async (args) => {
-        const sourceDir = typeof args?.sourceDir === "string" ? args.sourceDir : undefined;
-        if (!widget || widget.isDisposed) {
-          const content = new DicomBidsImporterWidget(app, sourceDir);
-          widget = new MainAreaWidget({ content });
-          widget.id = "neurodesk-dicom-bids-main";
-          widget.title.label = "DICOM → BIDS";
-          widget.title.closable = true;
-          app.shell.add(widget, "main");
-        } else if (sourceDir) {
-          await widget.content.refreshFolders(sourceDir);
-        }
-        app.shell.activateById(widget.id);
-      },
-    });
-
-    if (browserFactory) {
-      app.commands.addCommand("neurodesk:import-folder-to-bids", {
-        label: "Import Folder into BIDS…",
-        isVisible: () => {
-          const tracker = browserFactory.tracker;
-          const item = tracker.currentWidget?.selectedItems().next();
-          return Boolean(item && !item.done && item.value.type === "directory");
-        },
-        execute: async () => {
-          const item = browserFactory.tracker.currentWidget?.selectedItems().next();
-          const path = item && !item.done ? item.value.path : undefined;
-          await app.commands.execute(CMD_OPEN_DICOM_BIDS, { sourceDir: path });
-        },
-      });
-      app.contextMenu.addItem({
-        command: "neurodesk:import-folder-to-bids",
-        selector: ".jp-DirListing-item[data-isdir='true']",
-        rank: 65,
-      });
-    }
-  },
-};

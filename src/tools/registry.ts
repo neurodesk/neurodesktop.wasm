@@ -12,6 +12,7 @@ import fslFslmathsJson from "./fsl-fslmaths.json" with { type: "json" };
 import fslFslreorient2stdJson from "./fsl-fslreorient2std.json" with { type: "json" };
 import fslFslroiJson from "./fsl-fslroi.json" with { type: "json" };
 import fslFslstatsJson from "./fsl-fslstats.json" with { type: "json" };
+import fslMcflirtJson from "./fsl-mcflirt.json" with { type: "json" };
 import niftyregAladinJson from "./niftyreg-aladin.json" with { type: "json" };
 import niimathJson from "./niimath.json" with { type: "json" };
 import pydefaceJson from "./pydeface.json" with { type: "json" };
@@ -27,6 +28,7 @@ export const TOOL_DESCRIPTORS: readonly Descriptor[] = [
   fslFslmathsJson,
   fslFslroiJson,
   fslFslstatsJson,
+  fslMcflirtJson,
   fslDtifitJson,
   synthstripJson,
   dwidenoise2Json,

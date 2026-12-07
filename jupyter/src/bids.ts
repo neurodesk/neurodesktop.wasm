@@ -15,7 +15,7 @@ import {
   type BridgeZenodoListing,
   type BridgeZenodoRecord,
 } from "./bridge";
-import { CMD_OPEN_QC_GALLERY } from "./qc-gallery";
+import { CMD_OPEN_QC_GALLERY } from "./command-ids";
 
 const BIDS_ICON = new LabIcon({
   name: "neurodesk:bids-icon",
@@ -40,7 +40,7 @@ function formatBytes(n: number): string {
   return `${(n / (1024 * 1024 * 1024)).toFixed(2)} GB`;
 }
 
-class NeurodeskBidsPanel extends Widget {
+export class NeurodeskBidsPanel extends Widget {
   private readonly _app: JupyterFrontEnd;
   private readonly _tabOpenNeuroBtn: HTMLButtonElement;
   private readonly _tabS3Btn: HTMLButtonElement;
@@ -1392,13 +1392,3 @@ class NeurodeskBidsPanel extends Widget {
     }
   }
 }
-
-export const neurodeskBidsPlugin: JupyterFrontEndPlugin<void> = {
-  id: "@neurodesk/jupyterlite-extension:bids-sidebar",
-  description: "Adds an OpenNeuro, Public S3, Zenodo, and Local BIDS explorer sidebar to JupyterLab.",
-  autoStart: true,
-  activate: (app: JupyterFrontEnd) => {
-    const panel = new NeurodeskBidsPanel(app);
-    app.shell.add(panel, "left", { rank: 370 });
-  },
-};

@@ -3563,11 +3563,11 @@ def test_wave_l_features(
     # Re-acquire current JupyterLab iframe in case a prior test reloaded the page.
     lab = wait_for_jupyter_frame(page, timeout_s=60.0)
 
-    # 13a. L2: 17 Verified arm64 Boutiques Descriptors (including fsl-dtifit & fsl-fslroi)
+    # 13a. L2: 18 Verified arm64 Boutiques Descriptors (including fsl-dtifit, fsl-fslroi, & fsl-mcflirt)
     desc_ids = page.evaluate("() => window.__neurodesk.toolDescriptors().map((d) => d.id)")
-    assert len(desc_ids) == 17, f"Expected 17 Boutiques descriptors, got {len(desc_ids)}: {desc_ids}"
-    assert "fsl-dtifit" in desc_ids and "fsl-fslroi" in desc_ids, f"Missing Wave L descriptors in {desc_ids}"
-    print("  ✓ L2: 17 verified arm64 Boutiques descriptors (including fsl-dtifit & fsl-fslroi) verified")
+    assert len(desc_ids) == 18, f"Expected 18 Boutiques descriptors, got {len(desc_ids)}: {desc_ids}"
+    assert "fsl-dtifit" in desc_ids and "fsl-fslroi" in desc_ids and "fsl-mcflirt" in desc_ids, f"Missing expected FSL descriptors in {desc_ids}"
+    print("  ✓ L2: 18 verified arm64 Boutiques descriptors (including fsl-dtifit, fsl-fslroi, fsl-mcflirt) verified")
 
     # 13b. L2: Zero-VM 4D fMRI QC (tSNR/DVARS) + DWI .bval/.bvec Shell Inspector in NiiVue
     page.evaluate("""async () => {
@@ -3872,6 +3872,284 @@ def test_wave_l_features(
         c_page.close()
 
 
+def test_wave_m_features(
+    page: Page,
+    lab: Frame,
+    url: str,
+    browser: object,
+    on_console: object,
+    page_errors: list[str],
+    skip_vm: bool = False,
+) -> None:
+    print("[14/14] Testing Wave M (M1 split labextension startup, M2 NiiVue Cluster Table + crosshair jump, M3 EEG *_channels.tsv bad-channel & ERP Peak Topomap, M4 4D Cohort QC + fsl-mcflirt + Tutorial 08)…")
+    import gzip
+    lab = wait_for_jupyter_frame(page, timeout_s=60.0)
+
+    # 14a. M2: NiiVue 3D Stat-Map Thresholding & Cluster Peak Table + Click-to-Jump Crosshair
+    def make_stat_nifti_3d() -> bytes:
+        nx, ny, nz = 8, 8, 8
+        hdr = bytearray(352)
+        struct.pack_into("<i", hdr, 0, 348)
+        struct.pack_into("<hhhhh", hdr, 40, 3, nx, ny, nz, 1)
+        struct.pack_into("<hh", hdr, 70, 16, 32)  # float32
+        struct.pack_into("<ffff", hdr, 76, 1.0, 2.0, 2.0, 2.0)
+        struct.pack_into("<f", hdr, 108, 352.0)
+        struct.pack_into("<ff", hdr, 112, 1.0, 0.0)
+        struct.pack_into("<h", hdr, 254, 1)  # sform_code = 1
+        # Affine: x = 2*i - 8, y = 2*j - 8, z = 2*k - 8
+        struct.pack_into("<ffff", hdr, 280, 2.0, 0.0, 0.0, -8.0)
+        struct.pack_into("<ffff", hdr, 296, 0.0, 2.0, 0.0, -8.0)
+        struct.pack_into("<ffff", hdr, 312, 0.0, 0.0, 2.0, -8.0)
+        hdr[344:348] = b"n+1\0"
+        vox = [0.0] * (nx * ny * nz)
+        # Positive cluster: 2x2x2 at i=1..2, j=1..2, k=1..2 (8 voxels), peak +6.5 at [2, 2, 2] -> world (-4, -4, -4)
+        for k in (1, 2):
+            for j in (1, 2):
+                for i in (1, 2):
+                    vox[i + j * nx + k * nx * ny] = 3.5
+        vox[2 + 2 * nx + 2 * nx * ny] = 6.5
+        # Negative cluster: 2x2x2 at i=5..6, j=5..6, k=5..6 (8 voxels), peak -5.2 at [6, 5, 6] -> world (+4, +2, +4)
+        for k in (5, 6):
+            for j in (5, 6):
+                for i in (5, 6):
+                    vox[i + j * nx + k * nx * ny] = -3.0
+        vox[6 + 5 * nx + 6 * nx * ny] = -5.2
+        return gzip.compress(bytes(hdr) + struct.pack(f"<{len(vox)}f", *vox))
+
+    write_workspace_bytes(page, "wave_m_zstat.nii.gz", make_stat_nifti_3d())
+    if lab.locator(".jp-FileBrowser:visible").count() == 0:
+        lab.locator("[data-id='filebrowser']").first.click()
+    lab.locator("[title='Refresh File List'], [data-command='filebrowser:refresh']").first.click()
+    page.wait_for_timeout(400)
+    zstat_item = lab.locator(".jp-DirListing-item:has-text('wave_m_zstat.nii.gz')").first
+    zstat_item.wait_for(state="visible", timeout=15000)
+    zstat_item.dblclick()
+
+    nv_frame = None
+    deadline = time.time() + 25.0
+    while time.time() < deadline:
+        for fr in page.frames:
+            if "niivue.html" in (fr.url or ""):
+                try:
+                    st = fr.evaluate("() => window.ndViewer ? window.ndViewer.state() : null")
+                    if st and st.get("ready") and st.get("backgroundPath") == "wave_m_zstat.nii.gz":
+                        nv_frame = fr
+                        break
+                except Exception:
+                    pass
+        if nv_frame is not None:
+            break
+        page.wait_for_timeout(200)
+    assert nv_frame is not None, "NiiVue iframe for wave_m_zstat.nii.gz did not become ready"
+    nv_frame.locator('[data-testid="nv-clusters-btn"]').click()
+    nv_frame.locator('[data-testid="nv-clusters-panel"]').wait_for(state="visible", timeout=10000)
+    nv_frame.locator('[data-testid="nv-clusters-thresh"]').fill("2.5")
+    nv_frame.locator('[data-testid="nv-clusters-min-vox"]').fill("5")
+    nv_frame.locator('[data-testid="nv-clusters-run"]').click()
+    nv_frame.locator('[data-testid="nv-clusters-table"] tbody tr').first.wait_for(state="visible", timeout=15000)
+    row_count = nv_frame.locator('[data-testid="nv-clusters-table"] tbody tr').count()
+    assert row_count == 2, f"Expected 2 stat clusters (+/-), got {row_count}"
+    nv_frame.locator('[data-testid="nv-clusters-table"] tbody tr').first.click()
+    page.wait_for_timeout(200)
+    mm_after = nv_frame.evaluate("() => window.ndViewer.state().crosshairMM")
+    assert mm_after is not None and abs(mm_after[0] - (-4.0)) < 1.5 and abs(mm_after[1] - (-4.0)) < 1.5 and abs(mm_after[2] - (-4.0)) < 1.5, f"Crosshair did not jump to peak (-4,-4,-4): {mm_after}"
+    # Verify both lower-edge and upper-edge out-of-FOV coordinates clamp to valid voxel centers [0..7] (never 8!)
+    vox_hi = nv_frame.evaluate("() => { window.ndViewer.setCrosshairMM([100, 100, 100]); return window.ndViewer.state().crosshairVox; }")
+    vox_lo = nv_frame.evaluate("() => { window.ndViewer.setCrosshairMM([-100, -100, -100]); return window.ndViewer.state().crosshairVox; }")
+    assert vox_hi == [7, 7, 7], f"Upper-edge out-of-FOV crosshair must clamp to voxel [7,7,7] (not 8): {vox_hi}"
+    assert vox_lo == [0, 0, 0], f"Lower-edge out-of-FOV crosshair must clamp to voxel [0,0,0]: {vox_lo}"
+    print(f"  ✓ M2: NiiVue 3D Cluster Peak Table ({row_count} clusters) + click-to-jump crosshair ({mm_after}) + edge clamping ({vox_lo}..{vox_hi}) verified")
+
+    # 14b. M3: EEG BIDS *_channels.tsv bad-channel toggle + CAR exclusion + ERP Peak Topomap
+    fs_m3 = 100
+    dur_m3 = 10
+    n_samp_m3 = fs_m3 * dur_m3
+    ch_names_m3 = ["Fp1", "Fp2", "O1", "O2", "Pz"]
+    ch_sigs_m3 = [[0.0] * n_samp_m3 for _ in ch_names_m3]
+    for ev_i, onset in enumerate([1.5, 3.5, 5.5, 7.5]):
+        p_idx = int(round((onset + 0.3) * fs_m3))
+        ch_sigs_m3[0][p_idx] = 250.0 if ev_i == 1 else -12.0
+        ch_sigs_m3[1][p_idx] = -10.0
+        ch_sigs_m3[2][p_idx] = 22.0
+        ch_sigs_m3[3][p_idx] = 20.0
+        ch_sigs_m3[4][p_idx] = 28.0
+    vhdr_m3 = "\n".join([
+        "Brain Vision Data Exchange Header File Version 1.0",
+        "[Common Infos]",
+        "DataFile=sub-m3_task-erp_eeg.eeg",
+        "DataFormat=BINARY",
+        "DataOrientation=MULTIPLEXED",
+        f"NumberOfChannels={len(ch_names_m3)}",
+        f"SamplingInterval={1_000_000 // fs_m3}",
+        "[Binary Infos]",
+        "BinaryFormat=IEEE_FLOAT_32",
+        "[Channel Infos]",
+        *[f"Ch{i + 1}={nm},,1,uV" for i, nm in enumerate(ch_names_m3)],
+        "",
+    ])
+    interleaved = []
+    for s in range(n_samp_m3):
+        for c in range(len(ch_names_m3)):
+            interleaved.append(ch_sigs_m3[c][s])
+    write_workspace_text(page, "sub-m3_task-erp_eeg.vhdr", vhdr_m3)
+    write_workspace_bytes(page, "sub-m3_task-erp_eeg.eeg", struct.pack(f"<{len(interleaved)}f", *interleaved))
+    write_workspace_text(
+        page,
+        "sub-m3_task-erp_events.tsv",
+        "onset\tduration\ttrial_type\n1.5\t0\ttarget\n3.5\t0\ttarget\n5.5\t0\ttarget\n7.5\t0\ttarget\n",
+    )
+    write_workspace_text(
+        page,
+        "sub-m3_task-erp_channels.tsv",
+        "name\ttype\tunits\tstatus\tstatus_description\nFp1\tEEG\tuV\tgood\tn/a\nFp2\tEEG\tuV\tgood\tn/a\nO1\tEEG\tuV\tgood\tn/a\nO2\tEEG\tuV\tgood\tn/a\nPz\tEEG\tuV\tgood\tn/a\n",
+    )
+    lab.locator("[title='Refresh File List'], [data-command='filebrowser:refresh']").first.click()
+    page.wait_for_timeout(400)
+    m3_eeg_item = lab.locator(".jp-DirListing-item:has-text('sub-m3_task-erp_eeg.vhdr')").first
+    m3_eeg_item.wait_for(state="visible", timeout=15000)
+    m3_eeg_item.dblclick()
+    eeg_m3 = lab.locator(".nd-eeg-viewer[data-eeg-state]:visible").first
+    eeg_m3.wait_for(state="visible", timeout=20000)
+    deadline = time.time() + 15.0
+    while time.time() < deadline:
+        raw = eeg_m3.get_attribute("data-eeg-state")
+        if raw:
+            st = json.loads(raw)
+            if st.get("ready") and st.get("bidsEventsCount") == 4:
+                break
+        page.wait_for_timeout(150)
+
+    eeg_m3.locator('[data-testid="nd-eeg-erp-toggle"]').click()
+    eeg_m3.locator('[data-testid="nd-eeg-erp-topo-toggle"]').wait_for(state="visible", timeout=10000)
+    eeg_m3.locator('[data-testid="nd-eeg-erp-topo-toggle"]').click()
+    topo_state = None
+    deadline = time.time() + 15.0
+    while time.time() < deadline:
+        raw = eeg_m3.get_attribute("data-eeg-state")
+        if raw:
+            st = json.loads(raw)
+            et = st.get("erpTopomap") or {}
+            if et.get("available") and et.get("electrodeCount") == 5:
+                topo_state = et
+                break
+        page.wait_for_timeout(150)
+    assert topo_state is not None, "EEG ERP Peak Topomap did not render 5 mapped electrodes"
+    assert topo_state["acceptedEpochs"] == 3 and topo_state["rejectedArtifact"] == 1, f"Expected joint rejection 3 accepted / 1 rejected, got {topo_state}"
+
+    eeg_m3.locator('[data-testid="nd-eeg-channels-btn"]').click()
+    eeg_m3.locator('[data-channel-name="Fp1"]').wait_for(state="visible", timeout=10000)
+    eeg_m3.locator('[data-channel-name="Fp1"]').click()
+    eeg_m3.locator('[data-testid="nd-eeg-channels-save"]').click()
+    eeg_m3.locator('[data-testid="nd-eeg-channels-status"]:has-text("Saved")').wait_for(timeout=10000)
+    saved_ch_tsv = page.evaluate(
+        "async () => new TextDecoder().decode(await window.__neurodesk.read('sub-m3_task-erp_channels.tsv'))"
+    )
+    assert "Fp1\tEEG\tuV\tbad\t" in saved_ch_tsv, f"Expected Fp1 marked bad in *_channels.tsv:\n{saved_ch_tsv}"
+    topo_after_bad = None
+    deadline = time.time() + 15.0
+    while time.time() < deadline:
+        raw = eeg_m3.get_attribute("data-eeg-state")
+        if raw:
+            st = json.loads(raw)
+            et = st.get("erpTopomap") or {}
+            if et.get("available") and et.get("electrodeCount") == 4 and "Fp1" in (st.get("badChannels") or []):
+                topo_after_bad = et
+                break
+        page.wait_for_timeout(150)
+    assert topo_after_bad is not None and topo_after_bad["acceptedEpochs"] == 4, f"Expected 4 electrodes & 4 accepted epochs after excluding bad Fp1: {topo_after_bad}"
+    print("  ✓ M3: EEG BIDS *_channels.tsv bad-channel save + joint-rejection ERP Peak Topomap verified")
+
+    # 14c. M4: BIDS Cohort 4D fMRI/DWI QC Mode in JupyterLab Cohort Workbench + Tutorial 08
+    def make_bold_4d() -> bytes:
+        nx, ny, nz, nt = 4, 4, 4, 10
+        hdr = bytearray(352)
+        struct.pack_into("<i", hdr, 0, 348)
+        struct.pack_into("<hhhhh", hdr, 40, 4, nx, ny, nz, nt)
+        struct.pack_into("<hh", hdr, 70, 16, 32)
+        struct.pack_into("<fffff", hdr, 76, 1.0, 2.0, 2.0, 2.0, 2.0)
+        struct.pack_into("<f", hdr, 108, 352.0)
+        struct.pack_into("<ff", hdr, 112, 1.0, 0.0)
+        struct.pack_into("<h", hdr, 254, 1)
+        struct.pack_into("<ffff", hdr, 280, 2.0, 0.0, 0.0, 0.0)
+        struct.pack_into("<ffff", hdr, 296, 0.0, 2.0, 0.0, 0.0)
+        struct.pack_into("<ffff", hdr, 312, 0.0, 0.0, 2.0, 0.0)
+        hdr[344:348] = b"n+1\0"
+        vox = []
+        for t in range(nt):
+            for k in range(nz):
+                for j in range(ny):
+                    for i in range(nx):
+                        inside = 1 <= i <= 2 and 1 <= j <= 2 and 1 <= k <= 2
+                        if not inside:
+                            vox.append(0.0)
+                        else:
+                            base = 1000.0 + (2.0 if t % 2 == 0 else -2.0) + i * 3.0
+                            vox.append(base + 140.0 if t == 6 else base)
+        return gzip.compress(bytes(hdr) + struct.pack(f"<{len(vox)}f", *vox))
+
+    write_workspace_text(page, "wave_m_4d/participants.tsv", "participant_id\tgroup\nsub-01\tcontrol\n")
+    write_workspace_bytes(page, "wave_m_4d/sub-01/func/sub-01_task-rest_bold.nii.gz", make_bold_4d())
+    write_workspace_bytes(page, "wave_m_4d/sub-01/dwi/sub-01_dwi.nii.gz", make_bold_4d())
+    write_workspace_text(page, "wave_m_4d/sub-01/dwi/sub-01_dwi.bval", "0 1000 1000 1000 1000 1000 1000 1000 1000 1000\n")
+    write_workspace_text(
+        page,
+        "wave_m_4d/sub-01/dwi/sub-01_dwi.bvec",
+        "0 1 0 0 -1 0 0 1 0 0\n0 0 1 0 0 -1 0 0 1 0\n0 0 0 1 0 0 -1 0 0 1\n",
+    )
+    if lab.locator(".nd-tools-panel:visible").count() == 0:
+        lab.locator("[data-id='neurodesk-tools-panel']").first.click()
+    tools_panel = lab.locator(".nd-tools-panel:visible").first
+    tools_panel.locator("button:has-text('Cohort Summary')").first.click()
+    cohort_w = lab.locator(".nd-cohort-widget:visible").first
+    cohort_w.wait_for(state="visible", timeout=15000)
+    cohort_w.locator("button[title='Refresh /data folders']").click()
+    page.wait_for_timeout(300)
+    cohort_w.locator('[data-testid="nd-cohort-root"] option[value="wave_m_4d"]').wait_for(state="attached", timeout=10000)
+    cohort_w.locator('[data-testid="nd-cohort-root"]').select_option("wave_m_4d")
+    cohort_w.locator('[data-testid="nd-cohort-mask-mode"]').select_option("fmri_dwi_4d_qc")
+    cohort_w.locator('[data-testid="nd-cohort-run"]').click()
+    cohort_w.locator("td:has-text('sub-01_task-rest_bold.nii.gz')").wait_for(state="visible", timeout=20000)
+    cohort_txt = cohort_w.inner_text()
+    assert "bold" in cohort_txt and "dwi" in cohort_txt and "b=1000(9)" in cohort_txt and "[6,7]" in cohort_txt, f"Unexpected 4D Cohort QC table:\n{cohort_txt}"
+    print("  ✓ M4: BIDS Cohort 4D fMRI/DWI QC mode (streaming tSNR/DVARS spike + DWI shell audit) verified")
+
+    # 14d. M4: Tutorial 08 (fmri-qc-clusters) presence (+ live Pyodide execution when not skip_vm)
+    tut_ids = page.evaluate("() => window.__neurodesk.tutorials().map((t) => t.id)")
+    assert "fmri-qc-clusters" in tut_ids and len(tut_ids) == 8, f"Expected 8 tutorials including fmri-qc-clusters, got {tut_ids}"
+    tut08_path = page.evaluate("async () => await window.__neurodesk.installTutorial('fmri-qc-clusters')")
+    assert tut08_path.endswith("08_fmri_qc_and_clusters.ipynb"), f"Unexpected Tutorial 08 path: {tut08_path}"
+    if not skip_vm:
+        if lab.locator(".jp-FileBrowser:visible").count() == 0:
+            lab.locator("[data-id='filebrowser']").first.click()
+        lab.locator("[title='Refresh File List'], [data-command='filebrowser:refresh']").first.click()
+        page.wait_for_timeout(400)
+        tut_dir_item = lab.locator(".jp-DirListing-item:has-text('tutorials')").first
+        tut_dir_item.wait_for(state="visible", timeout=15000)
+        tut_dir_item.dblclick()
+        page.wait_for_timeout(400)
+        nb_item = lab.locator(".jp-DirListing-item:has-text('08_fmri_qc_and_clusters.ipynb')").first
+        nb_item.wait_for(state="visible", timeout=15000)
+        nb_item.dblclick()
+        nb08 = lab.locator(".jp-NotebookPanel:visible").first
+        nb08.wait_for(state="visible", timeout=20000)
+        page.wait_for_timeout(1500)
+        lab.locator(".lm-MenuBar-itemLabel:has-text('Run')").first.click()
+        lab.locator(".lm-Menu-itemLabel:has-text('Run All Cells')").first.click()
+        nb08_out = ""
+        deadline = time.time() + 120.0
+        while time.time() < deadline:
+            nb08_out = nb08.inner_text()
+            if "Stat-Map Clusters (|z| >= 2.3, k >= 5): 3 found" in nb08_out:
+                break
+            if "Traceback (most recent call last)" in nb08_out:
+                raise AssertionError(f"Live Pyodide Tutorial 08 failed:\n{nb08_out[-800:]}")
+            page.wait_for_timeout(500)
+        assert "Spikes=[11" in nb08_out and "Stat-Map Clusters (|z| >= 2.3, k >= 5): 3 found" in nb08_out, f"Tutorial 08 did not produce expected fMRI QC & cluster output:\n{nb08_out[-600:]}"
+        print("  ✓ M4: Tutorial 08 (08_fmri_qc_and_clusters.ipynb) + LIVE Pyodide execution verified")
+    else:
+        print("  ✓ M4: Tutorial 08 (08_fmri_qc_and_clusters.ipynb, 8 tutorials total) install verified")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Playwright smoke suite for Neurodesk JupyterLite")
     parser.add_argument("--url", help="Existing jupyter.html URL (default: serve dist/ locally)")
@@ -3953,6 +4231,7 @@ def main() -> int:
                 test_wave_j_features(page, lab, url, browser, on_console, page_errors, skip_vm=args.skip_vm)
                 test_wave_k_features(page, lab, url, browser, on_console, page_errors, skip_vm=args.skip_vm)
                 test_wave_l_features(page, lab, url, browser, on_console, page_errors, skip_vm=args.skip_vm)
+                test_wave_m_features(page, lab, url, browser, on_console, page_errors, skip_vm=args.skip_vm)
             except BaseException as exc:
                 failed_exc = exc
                 if trace_dir:

@@ -9,7 +9,8 @@ import {
   type BridgeToolInput,
 } from "./bridge";
 
-export const CMD_OPEN_TOOL_FORMS = "neurodesk:open-tool-forms";
+import { CMD_OPEN_TOOL_FORMS } from "./command-ids";
+export { CMD_OPEN_TOOL_FORMS };
 
 const BTN_CSS =
   "padding:5px 10px;border:1px solid var(--jp-border-color1);border-radius:4px;background:var(--jp-layout-color2);color:var(--jp-ui-font-color1);cursor:pointer;font-size:12px;";
@@ -97,7 +98,7 @@ function buildReproducibleNotebook(
   };
 }
 
-class ToolFormsWidget extends Widget {
+export class ToolFormsWidget extends Widget {
   private readonly _app: JupyterFrontEnd;
   private readonly _descriptors: BridgeToolDescriptor[];
   private readonly _toolSelect: HTMLSelectElement;
@@ -534,41 +535,3 @@ class ToolFormsWidget extends Widget {
     }
   }
 }
-
-export const neurodeskFormsPlugin: JupyterFrontEndPlugin<void> = {
-  id: "@neurodesk/jupyterlite-extension:tool-forms",
-  description: "Adds interactive Boutiques neuroimaging tool forms (niimath, FSL, ANTs, NiftyReg, PyDeface, dcm2niix).",
-  autoStart: true,
-  optional: [ICommandPalette, ILauncher],
-  activate: (
-    app: JupyterFrontEnd,
-    palette: ICommandPalette | null,
-    launcher: ILauncher | null,
-  ) => {
-    app.commands.addCommand(CMD_OPEN_TOOL_FORMS, {
-      label: "Tool Runner (Boutiques Forms)",
-      caption: "Run neuroimaging tools via interactive Boutiques forms",
-      execute: (args) => {
-        const tool = typeof args.tool === "string" ? args.tool : undefined;
-        const input = typeof args.input === "string" ? args.input : undefined;
-        let inputs: Record<string, string> | undefined;
-        if (args.inputs && typeof args.inputs === "object" && !Array.isArray(args.inputs)) {
-          inputs = {};
-          for (const [k, v] of Object.entries(args.inputs as Record<string, unknown>)) {
-            if (typeof v === "string") inputs[k] = v;
-          }
-        }
-        const content = new ToolFormsWidget(app, tool, input, inputs);
-        const widget = new MainAreaWidget({ content });
-        widget.id = `neurodesk-tool-forms-${Date.now()}`;
-        widget.title.label = "Tool Runner";
-        widget.title.closable = true;
-        app.shell.add(widget, "main");
-        app.shell.activateById(widget.id);
-      },
-    });
-
-    palette?.addItem({ command: CMD_OPEN_TOOL_FORMS, category: "Neurodesk" });
-    launcher?.add({ command: CMD_OPEN_TOOL_FORMS, category: "Neurodesk", rank: 3 });
-  },
-};

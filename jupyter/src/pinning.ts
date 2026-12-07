@@ -4,7 +4,8 @@ import type { Session } from "@jupyterlab/services";
 import { Widget } from "@lumino/widgets";
 import { DRIVE_NAME, errorMessage, getBridge } from "./bridge";
 
-export const CMD_PIN_NOTEBOOK_CONTAINER = "neurodesk:pin-notebook-container";
+import { CMD_PIN_NOTEBOOK_CONTAINER } from "./command-ids";
+export { CMD_PIN_NOTEBOOK_CONTAINER };
 
 export interface NeurodeskPinMetadata {
   tool?: string;
