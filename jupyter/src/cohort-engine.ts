@@ -18,8 +18,17 @@ import type {
   DwiInspectionResult,
 } from "./dwi-core";
 import type {
+  EegHeaderProbeFs,
+  EegHeaderSummary,
+} from "./eeg-parsers";
+import type {
   GlobalFmriQcResult,
 } from "./fmri-qc-core";
+import type {
+  MotionSidecarCandidate,
+  MotionSidecarFormat,
+  PowerFdResult,
+} from "./motion-core";
 import type {
   NiftiRangeReader,
   OverlayRule,
@@ -58,6 +67,21 @@ export interface CohortRuntimeDeps {
     bvecBytes?: number;
     niftiFrames?: number;
   }) => DwiInspectionResult;
+  deriveMotionSidecarCandidates?: (niftiPath: string) => MotionSidecarCandidate[];
+  inspectMotionSidecarText?: (
+    text: string,
+    opts?: {
+      path?: string;
+      format?: MotionSidecarFormat;
+      byteLength?: number;
+      niftiFrames?: number;
+    },
+  ) => PowerFdResult;
+  probeEegHeaderSummary?: (
+    fs: EegHeaderProbeFs,
+    path: string,
+    fileSize?: number,
+  ) => Promise<EegHeaderSummary>;
   readVoxel: (dv: DataView, byteOffset: number, datatype: number, le: boolean) => number;
   computeContentFingerprint: (
     fileSize: number,
@@ -82,11 +106,19 @@ export const MAX_QUANTILE_VOXELS = 4_000_000;
 export const MAX_COHORT_FILE_BYTES = 128 * 1024 * 1024;
 export const MAX_COHORT_4D_FILE_BYTES = 512 * 1024 * 1024;
 export const MAX_COHORT_DWI_SIDECAR_BYTES = 2 * 1024 * 1024;
+export const MAX_COHORT_MOTION_SIDECAR_BYTES = 32 * 1024 * 1024;
+export const MAX_COHORT_EEG_SIDECAR_BYTES = 8 * 1024 * 1024;
 export const MAX_ALL_LABELS_PER_SCAN = 256;
 export const MAX_COHORT_TOTAL_ROWS = 20_000;
 export const LABEL_INT_TOLERANCE = 1e-3;
 
-export type CohortMaskMode = "nonzero_voxels" | "all_voxels" | "paired_mask" | "dseg_all_labels" | "fmri_dwi_4d_qc";
+export type CohortMaskMode =
+  | "nonzero_voxels"
+  | "all_voxels"
+  | "paired_mask"
+  | "dseg_all_labels"
+  | "fmri_dwi_4d_qc"
+  | "eeg_bids_qc";
 export type CohortQcStatus = "pass" | "warn" | "fail" | "unrated" | "stale";
 
 export interface CohortFsEntry {
@@ -163,6 +195,23 @@ export interface CohortRow {
   dwiB0Count?: number;
   dwiOk?: boolean;
   dwiWarnings?: string;
+  /** Wave N2 6-DOF Head Motion / Power FD fields (populated when paired `.par` or confounds TSV exists in `fmri_dwi_4d_qc`). */
+  meanFdMm?: number;
+  maxFdMm?: number;
+  fdOver05Pct?: number;
+  fdSpikeCount?: number;
+  motionWarnings?: string;
+  /** Wave N3 BIDS EEG Cohort QC fields (populated when `maskMode === "eeg_bids_qc"`). */
+  eegFormat?: string;
+  eegDiscontinuous?: boolean;
+  eegChannelCount?: number;
+  eegBadChannelCount?: number;
+  eegSampleRateHz?: number;
+  eegRecordedDurationSec?: number;
+  eegTotalSpanSec?: number;
+  eegEventCount?: number;
+  eegTrialTypes?: string;
+  eegWarnings?: string;
   participants: Record<string, string>;
 }
 
@@ -201,6 +250,440 @@ function normalizeRel(path: string): string {
 
 function isNiftiPath(path: string): boolean {
   return /\.nii(?:\.gz)?$/i.test(path);
+}
+
+function isBidsEegRecordingPath(path: string): boolean {
+  return /_(?:i?eeg)\.(?:edf|bdf|vhdr)$/i.test(path);
+}
+
+function extractEegStem(path: string): string {
+  const leaf = path.slice(path.lastIndexOf("/") + 1);
+  return leaf.replace(/\.(?:edf|bdf|vhdr)$/i, "");
+}
+
+function isCapError(err: unknown, msg: string): boolean {
+  const code = (err as { code?: unknown } | null)?.code;
+  if (code === "SIZE_CAP" || code === "SAMPLE_CAP") return true;
+  return /\bexceed(?:s|ing)?\b/i.test(msg);
+}
+
+function summarizeBidsChannelsTsv(
+  text: string,
+  headerLabels: readonly string[],
+  auxiliaryLabels: readonly string[] = [],
+): { badCount: number; warnings: string[] } {
+  const warnings: string[] = [];
+  const cleaned = text.replace(/^\uFEFF/, "");
+  const lines = cleaned.split(/\r?\n/).filter((l) => l.trim().length > 0);
+  if (lines.length < 2) {
+    warnings.push("*_channels.tsv has no channel rows");
+    return { badCount: 0, warnings };
+  }
+  const cols = lines[0].split("\t").map((c) => c.trim().toLowerCase());
+  const nameIdx = cols.indexOf("name");
+  const statusIdx = cols.indexOf("status");
+  if (nameIdx < 0) {
+    warnings.push("*_channels.tsv missing required 'name' column");
+    return { badCount: 0, warnings };
+  }
+  const sidecarNames = new Set<string>();
+  let badCount = 0;
+  for (let i = 1; i < lines.length; i++) {
+    const parts = lines[i].split("\t");
+    const name = (parts[nameIdx] ?? "").trim();
+    if (!name) continue;
+    sidecarNames.add(name);
+    if (statusIdx >= 0 && (parts[statusIdx] ?? "").trim().toLowerCase() === "bad") {
+      badCount++;
+    }
+  }
+  const headerSet = new Set(headerLabels);
+  const allowedSidecarSet = new Set([...headerLabels, ...auxiliaryLabels]);
+  let missingInSidecar = 0;
+  for (const h of headerSet) {
+    if (!sidecarNames.has(h)) missingInSidecar++;
+  }
+  let extraInSidecar = 0;
+  for (const s of sidecarNames) {
+    if (!allowedSidecarSet.has(s)) extraInSidecar++;
+  }
+  if (missingInSidecar > 0) warnings.push(`${missingInSidecar} header ch missing from *_channels.tsv`);
+  if (extraInSidecar > 0) warnings.push(`${extraInSidecar} extra ch in *_channels.tsv`);
+  return { badCount, warnings };
+}
+
+function summarizeBidsEventsTsv(
+  text: string,
+  totalSpanSec: number,
+): { eventCount: number; trialTypes: string; warnings: string[] } {
+  const warnings: string[] = [];
+  const cleaned = text.replace(/^\uFEFF/, "");
+  const lines = cleaned.split(/\r?\n/).filter((l) => l.trim().length > 0);
+  if (lines.length < 2) {
+    return { eventCount: 0, trialTypes: "", warnings };
+  }
+  const cols = lines[0].split("\t").map((c) => c.trim().toLowerCase());
+  const onsetIdx = cols.indexOf("onset");
+  if (onsetIdx < 0) {
+    warnings.push("*_events.tsv missing required 'onset' column");
+    return { eventCount: 0, trialTypes: "", warnings };
+  }
+  const labelIdx =
+    cols.indexOf("trial_type") >= 0
+      ? cols.indexOf("trial_type")
+      : cols.indexOf("value") >= 0
+        ? cols.indexOf("value")
+        : cols.indexOf("event_type") >= 0
+          ? cols.indexOf("event_type")
+          : cols.indexOf("description");
+
+  let eventCount = 0;
+  let naOnsets = 0;
+  let outOfRange = 0;
+  const types = new Set<string>();
+  const maxOnsetAllowed = Number.isFinite(totalSpanSec) && totalSpanSec > 0 ? totalSpanSec + 1e-3 : Number.POSITIVE_INFINITY;
+
+  for (let i = 1; i < lines.length; i++) {
+    const parts = lines[i].split("\t");
+    const rawOnset = (parts[onsetIdx] ?? "").trim();
+    if (!rawOnset || rawOnset.toLowerCase() === "n/a") {
+      naOnsets++;
+      continue;
+    }
+    const onset = Number(rawOnset);
+    if (!Number.isFinite(onset)) {
+      naOnsets++;
+      continue;
+    }
+    eventCount++;
+    if (onset < -1e-3 || onset > maxOnsetAllowed) {
+      outOfRange++;
+    }
+    if (labelIdx >= 0) {
+      const lbl = (parts[labelIdx] ?? "").trim();
+      if (lbl && lbl.toLowerCase() !== "n/a") types.add(lbl);
+    }
+  }
+  if (naOnsets > 0) warnings.push(`${naOnsets} n/a event onset(s)`);
+  if (outOfRange > 0) warnings.push(`${outOfRange} event(s) outside recording span`);
+  const sortedTypes = [...types].sort();
+  const trialTypes =
+    sortedTypes.length <= 12
+      ? sortedTypes.join(", ")
+      : `${sortedTypes.slice(0, 12).join(", ")} (+${sortedTypes.length - 12})`;
+  return { eventCount, trialTypes, warnings };
+}
+
+async function runEegCohort(
+  fs: CohortFsLike,
+  deps: CohortRuntimeDeps,
+  opts: {
+    root: string;
+    roiLabel: number;
+    suffixFilter: string;
+    excludeQcFail: boolean;
+    excludeQcWarn: boolean;
+    excludeQcStale: boolean;
+    excludeQcUnrated: boolean;
+    isCancelled: () => boolean;
+    onProgress?: (done: number, total: number, currentPath: string) => void;
+    warnings: string[];
+  },
+): Promise<CohortSummaryResult> {
+  const {
+    root,
+    roiLabel,
+    suffixFilter,
+    excludeQcFail,
+    excludeQcWarn,
+    excludeQcStale,
+    excludeQcUnrated,
+    isCancelled,
+    warnings,
+  } = opts;
+  const effSuffix = suffixFilter || "eeg";
+
+  const eegFiles: string[] = [];
+  let truncated = false;
+  const walk = async (dir: string): Promise<void> => {
+    if (isCancelled() || truncated) return;
+    let items: CohortFsEntry[];
+    try {
+      items = await fs.list(dir);
+    } catch {
+      return;
+    }
+    items.sort((a, b) => a.name.localeCompare(b.name));
+    for (const item of items) {
+      if (isCancelled()) return;
+      if (item.symlink || item.name.startsWith(".")) continue;
+      if (item.dir) {
+        await walk(normalizeRel(item.path));
+      } else if (isBidsEegRecordingPath(item.name)) {
+        if (eegFiles.length >= MAX_COHORT_SCAN_FILES) {
+          truncated = true;
+          return;
+        }
+        eegFiles.push(normalizeRel(item.path));
+      }
+    }
+  };
+  await walk(root);
+  if (isCancelled()) {
+    return {
+      root,
+      maskMode: "eeg_bids_qc",
+      roiLabel,
+      rows: [],
+      participantsColumns: [],
+      includedCount: 0,
+      excludedCount: 0,
+      totalScans: 0,
+      includedScans: 0,
+      excludedScans: 0,
+      truncated,
+      cancelled: true,
+      warnings,
+    };
+  }
+  if (truncated) {
+    warnings.push(`EEG scan capped at ${MAX_COHORT_SCAN_FILES} recordings under /data/${root || "."}.`);
+  }
+
+  const joinRoot = (name: string) => (root ? `${root}/${name}` : name);
+  let participantsColumns: string[] = [];
+  let participantsById = new Map<string, Record<string, string>>();
+  try {
+    const pSt = await fs.stat(joinRoot("participants.tsv"));
+    if (!pSt.dir && !pSt.symlink && pSt.size <= 8 * 1024 * 1024) {
+      const pBytes = await fs.read(joinRoot("participants.tsv"));
+      const parsed = parseParticipantsTsv(new TextDecoder().decode(pBytes));
+      participantsColumns = parsed.columns;
+      participantsById = parsed.byId;
+      warnings.push(...parsed.warnings);
+    }
+  } catch {}
+
+  let qcByPath = new Map<string, ParsedQcRow>();
+  try {
+    const qSt = await fs.stat(joinRoot("qc_ratings.tsv"));
+    if (!qSt.dir && !qSt.symlink && qSt.size <= 8 * 1024 * 1024) {
+      const qBytes = await fs.read(joinRoot("qc_ratings.tsv"));
+      const parsed = parseCommittedQcTsv(new TextDecoder().decode(qBytes), deps);
+      qcByPath = parsed.byPath;
+      warnings.push(...parsed.warnings);
+    }
+  } catch {}
+
+  const scanPaths = eegFiles.filter((p) => {
+    const stem = extractEegStem(p).toLowerCase();
+    return stem.endsWith(`_${effSuffix}`) || stem === effSuffix;
+  });
+
+  const rows: CohortRow[] = [];
+  let cancelled = isCancelled();
+  let includedScans = 0;
+  let excludedScans = 0;
+
+  for (let idx = 0; idx < scanPaths.length; idx++) {
+    if (isCancelled()) {
+      cancelled = true;
+      break;
+    }
+    const scanPath = scanPaths[idx];
+    opts.onProgress?.(idx, scanPaths.length, scanPath);
+
+    const participantId = extractSubject(scanPath);
+    const sessionId = extractSession(scanPath);
+    const demo = participantId ? (participantsById.get(participantId) ?? {}) : {};
+    const rootRel = root && scanPath.startsWith(`${root}/`) ? scanPath.slice(root.length + 1) : scanPath;
+    const qc = qcByPath.get(scanPath) ?? qcByPath.get(rootRel);
+    const qcRating: CohortRow["qcRating"] = qc?.rating ?? "unrated";
+    const qcNote = qc?.note ?? "";
+
+    const makeRow = (patch: Partial<CohortRow>): CohortRow => ({
+      participantId,
+      sessionId,
+      scanPath,
+      maskPath: "",
+      qcRating,
+      qcStatus: qcRating,
+      qcNote,
+      included: false,
+      excludedReason: "",
+      voxelCount: 0,
+      finiteCount: 0,
+      volumeMm3: Number.NaN,
+      mean: Number.NaN,
+      std: Number.NaN,
+      median: Number.NaN,
+      q25: Number.NaN,
+      q75: Number.NaN,
+      iqr: Number.NaN,
+      min: Number.NaN,
+      max: Number.NaN,
+      participants: demo,
+      ...patch,
+    });
+
+    const pushExcluded = (patch: Partial<CohortRow>) => {
+      excludedScans++;
+      rows.push(makeRow({ included: false, ...patch }));
+    };
+
+    if (qcRating === "fail" && excludeQcFail) {
+      pushExcluded({ qcStatus: "fail", excludedReason: "qc_fail" });
+      await yieldTick();
+      continue;
+    }
+    if (qcRating === "warn" && excludeQcWarn) {
+      pushExcluded({ qcStatus: "warn", excludedReason: "qc_warn" });
+      await yieldTick();
+      continue;
+    }
+    if (qcRating === "unrated" && excludeQcUnrated) {
+      pushExcluded({ qcStatus: "unrated", excludedReason: "qc_unrated" });
+      await yieldTick();
+      continue;
+    }
+
+    let st: CohortFsStat;
+    try {
+      st = await fs.stat(scanPath);
+      if (st.dir || st.symlink) {
+        pushExcluded({ excludedReason: "not_regular_file" });
+        continue;
+      }
+    } catch {
+      pushExcluded({ excludedReason: "stat_failed" });
+      continue;
+    }
+
+    // Stale check via size/mtimeMs (NIfTI fingerprint does not apply to EEG files).
+    let qcStatus: CohortQcStatus = qcRating;
+    if (qc && qc.rating !== "unrated") {
+      if (
+        (qc.ratedSize !== undefined && qc.ratedSize !== st.size) ||
+        (qc.ratedMtimeMs !== undefined && Math.abs(qc.ratedMtimeMs - st.mtimeMs) > 2000)
+      ) {
+        qcStatus = "stale";
+      }
+    }
+    if (qcStatus === "stale" && excludeQcStale) {
+      pushExcluded({ qcStatus: "stale", excludedReason: "qc_stale" });
+      await yieldTick();
+      continue;
+    }
+
+    if (!deps.probeEegHeaderSummary) {
+      pushExcluded({ qcStatus, excludedReason: "read_error", eegWarnings: "EEG header probe unavailable" });
+      await yieldTick();
+      continue;
+    }
+
+    let summary: EegHeaderSummary;
+    try {
+      summary = await deps.probeEegHeaderSummary(fs, scanPath, st.size);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      warnings.push(`EEG header probe failed for "${scanPath}": ${msg}`);
+      pushExcluded({
+        qcStatus,
+        excludedReason: isCapError(err, msg) ? "file_too_large" : "read_error",
+        eegWarnings: msg,
+      });
+      await yieldTick();
+      continue;
+    }
+
+    const rowWarnings: string[] = [...summary.warnings];
+    if (summary.mixedSampleRates) rowWarnings.push("mixed channel sample rates");
+
+    const stemMatch = /^(.+)_(?:i?eeg)\.(?:edf|bdf|vhdr)$/i.exec(scanPath);
+    const channelsPath = stemMatch ? `${stemMatch[1]}_channels.tsv` : undefined;
+    const eventsPath = stemMatch ? `${stemMatch[1]}_events.tsv` : undefined;
+
+    let eegBadChannelCount: number | undefined;
+    if (channelsPath) {
+      try {
+        const chSt = await fs.stat(channelsPath);
+        if (!chSt.dir && !chSt.symlink) {
+          if (chSt.size > MAX_COHORT_EEG_SIDECAR_BYTES) {
+            rowWarnings.push(`*_channels.tsv exceeds ${MAX_COHORT_EEG_SIDECAR_BYTES} byte cap`);
+          } else {
+            const chBytes = await fs.read(channelsPath);
+            const chRes = summarizeBidsChannelsTsv(
+              new TextDecoder("utf-8").decode(chBytes),
+              summary.channelLabels,
+              summary.auxiliaryLabels ?? [],
+            );
+            eegBadChannelCount = chRes.badCount;
+            rowWarnings.push(...chRes.warnings);
+          }
+        }
+      } catch {
+        // Optional BIDS sidecar
+      }
+    }
+
+    let eegEventCount: number | undefined;
+    let eegTrialTypes = "";
+    if (eventsPath) {
+      try {
+        const evSt = await fs.stat(eventsPath);
+        if (!evSt.dir && !evSt.symlink) {
+          if (evSt.size > MAX_COHORT_EEG_SIDECAR_BYTES) {
+            rowWarnings.push(`*_events.tsv exceeds ${MAX_COHORT_EEG_SIDECAR_BYTES} byte cap`);
+          } else {
+            const evBytes = await fs.read(eventsPath);
+            const evRes = summarizeBidsEventsTsv(new TextDecoder("utf-8").decode(evBytes), summary.totalSpanSec);
+            eegEventCount = evRes.eventCount;
+            eegTrialTypes = evRes.trialTypes;
+            rowWarnings.push(...evRes.warnings);
+          }
+        }
+      } catch {
+        // Optional BIDS sidecar
+      }
+    }
+
+    includedScans++;
+    rows.push(makeRow({
+      qcStatus,
+      included: true,
+      excludedReason: "",
+      eegFormat: summary.format,
+      eegDiscontinuous: summary.discontinuous,
+      eegChannelCount: summary.channelCount,
+      eegBadChannelCount,
+      eegSampleRateHz: summary.sampleRateHz,
+      eegRecordedDurationSec: summary.recordedDurationSec,
+      eegTotalSpanSec: summary.totalSpanSec,
+      eegEventCount,
+      eegTrialTypes,
+      eegWarnings: rowWarnings.join("; "),
+    }));
+    await yieldTick();
+  }
+
+  if (isCancelled()) cancelled = true;
+  opts.onProgress?.(scanPaths.length, scanPaths.length, "");
+  const includedCount = rows.filter((r) => r.included).length;
+  return {
+    root,
+    maskMode: "eeg_bids_qc",
+    roiLabel,
+    rows,
+    participantsColumns,
+    includedCount,
+    excludedCount: rows.length - includedCount,
+    totalScans: scanPaths.length,
+    includedScans,
+    excludedScans,
+    truncated,
+    cancelled,
+    warnings,
+  };
 }
 
 function isMaskOrSegPath(path: string): boolean {
@@ -539,6 +1022,21 @@ export async function runCohortSummary(
     warnings.push(
       "Unsaved QC Gallery draft ratings exist in this browser; only committed qc_ratings.tsv is used here. Export/Save qc_ratings.tsv in QC Gallery first to include recent ratings.",
     );
+  }
+
+  if (maskMode === "eeg_bids_qc") {
+    return runEegCohort(fs, deps, {
+      root,
+      roiLabel,
+      suffixFilter,
+      excludeQcFail,
+      excludeQcWarn,
+      excludeQcStale,
+      excludeQcUnrated,
+      isCancelled,
+      onProgress: opts.onProgress,
+      warnings,
+    });
   }
 
   // 1. Discover NIfTI files under root (bounded, no symlinks, no hidden internal dirs).
@@ -987,7 +1485,7 @@ export async function runCohortSummary(
               qcStatus,
               scanKind: "dwi",
               frames4d: hdr.nt,
-              excludedReason: /exceeding/i.test(msg) ? "file_too_large" : "read_error",
+              excludedReason: isCapError(err, msg) ? "file_too_large" : "read_error",
             });
             await yieldTick();
             continue;
@@ -1098,10 +1596,57 @@ export async function runCohortSummary(
             qcStatus,
             scanKind: /_bold\.nii(?:\.gz)?$/i.test(scanPath) ? "bold" : "other_4d",
             frames4d: hdr.nt,
-            excludedReason: /exceeding/i.test(qc4d.error) ? "file_too_large" : "fmri_qc_error",
+            excludedReason: /\bexceed(?:s|ing)?\b/i.test(qc4d.error) ? "file_too_large" : "fmri_qc_error",
           });
           await yieldTick();
           continue;
+        }
+        // Wave N2: optional paired 6-DOF motion sidecar (.par or *_desc-confounds_timeseries.tsv) for Power FD.
+        let meanFdMm: number | undefined;
+        let maxFdMm: number | undefined;
+        let fdOver05Pct: number | undefined;
+        let fdSpikeCount: number | undefined;
+        let motionWarnings = "";
+        if (deps.deriveMotionSidecarCandidates && deps.inspectMotionSidecarText) {
+          const candidates = deps.deriveMotionSidecarCandidates(scanPath);
+          const matched: { cand: MotionSidecarCandidate; size: number }[] = [];
+          for (const cand of candidates) {
+            try {
+              const mst = await fs.stat(cand.path);
+              if (!mst.dir && !mst.symlink) {
+                matched.push({ cand, size: mst.size });
+              }
+            } catch {}
+          }
+          if (matched.length > 0) {
+            const win = matched[0];
+            if (win.size > MAX_COHORT_MOTION_SIDECAR_BYTES) {
+              motionWarnings = `Motion sidecar "${win.cand.path}" exceeds ${MAX_COHORT_MOTION_SIDECAR_BYTES} byte cap`;
+            } else {
+              try {
+                const mBytes = await fs.read(win.cand.path);
+                const fdRes = deps.inspectMotionSidecarText(new TextDecoder("utf-8").decode(mBytes), {
+                  path: win.cand.path,
+                  format: win.cand.format,
+                  byteLength: mBytes.byteLength,
+                  niftiFrames: qc4d.frames,
+                });
+                const mWarns = [...fdRes.errors, ...fdRes.warnings];
+                if (matched.length > 1) {
+                  mWarns.push(`multiple motion sidecars matched; used ${win.cand.path}`);
+                }
+                motionWarnings = mWarns.join("; ");
+                if (fdRes.ok) {
+                  meanFdMm = fdRes.meanFdMm;
+                  maxFdMm = fdRes.maxFdMm;
+                  fdOver05Pct = fdRes.fdOver05Pct;
+                  fdSpikeCount = fdRes.fdOver05Count;
+                }
+              } catch (mErr) {
+                motionWarnings = `Motion read error: ${mErr instanceof Error ? mErr.message : String(mErr)}`;
+              }
+            }
+          }
         }
         includedScans++;
         rows.push(makeRow({
@@ -1119,6 +1664,11 @@ export async function runCohortSummary(
           dvarsIqr: qc4d.dvarsIqr,
           dvarsSpikeCount: qc4d.spikeFrames.length,
           dvarsSpikeFrames: qc4d.spikeFrames.join(","),
+          meanFdMm,
+          maxFdMm,
+          fdOver05Pct,
+          fdSpikeCount,
+          motionWarnings,
         }));
       } catch (err) {
         if (isCancelled() || (err instanceof Error && err.message === "Cancelled")) {
@@ -1133,7 +1683,7 @@ export async function runCohortSummary(
           frames4d: hdr.nt,
           excludedReason: mutatedMidRun
             ? "file_changed_during_qc"
-            : /exceeding/i.test(msg)
+            : isCapError(err, msg)
               ? "file_too_large"
               : "read_error",
         });
@@ -1420,6 +1970,9 @@ export function serializeCohortSummaryTsv(
   const include4dCols =
     result.maskMode === "fmri_dwi_4d_qc" ||
     result.rows.some((r) => r.frames4d !== undefined);
+  const includeEegCols =
+    result.maskMode === "eeg_bids_qc" ||
+    result.rows.some((r) => r.eegFormat !== undefined);
   const baseHeaders = [
     "participant_id",
     "session_id",
@@ -1436,10 +1989,29 @@ export function serializeCohortSummaryTsv(
           "dvars_iqr",
           "dvars_spike_count",
           "dvars_spike_frames",
+          "mean_fd_mm",
+          "max_fd_mm",
+          "fd_over_0_5mm_pct",
+          "fd_spike_count",
+          "motion_warnings",
           "dwi_shells",
           "dwi_b0_count",
           "dwi_ok",
           "dwi_warnings",
+        ]
+      : []),
+    ...(includeEegCols
+      ? [
+          "eeg_format",
+          "eeg_discontinuous",
+          "eeg_channels",
+          "eeg_bad_channels",
+          "eeg_sample_rate_hz",
+          "eeg_recorded_duration_s",
+          "eeg_total_span_s",
+          "eeg_events",
+          "eeg_trial_types",
+          "eeg_warnings",
         ]
       : []),
     "qc_rating",
@@ -1485,10 +2057,29 @@ export function serializeCohortSummaryTsv(
             r.dvarsIqr !== undefined ? fmtNum(r.dvarsIqr, 4) : "n/a",
             r.dvarsSpikeCount !== undefined && Number.isFinite(r.dvarsSpikeCount) ? String(r.dvarsSpikeCount) : "n/a",
             tsv.escapeSpreadsheetTsvField(r.dvarsSpikeFrames || "n/a"),
+            r.meanFdMm !== undefined ? fmtNum(r.meanFdMm, 4) : "n/a",
+            r.maxFdMm !== undefined ? fmtNum(r.maxFdMm, 4) : "n/a",
+            r.fdOver05Pct !== undefined ? fmtNum(r.fdOver05Pct, 2) : "n/a",
+            r.fdSpikeCount !== undefined && Number.isFinite(r.fdSpikeCount) ? String(r.fdSpikeCount) : "n/a",
+            tsv.escapeSpreadsheetTsvField(r.motionWarnings || "n/a"),
             tsv.escapeSpreadsheetTsvField(r.dwiShells || "n/a"),
             r.dwiB0Count !== undefined && Number.isFinite(r.dwiB0Count) ? String(r.dwiB0Count) : "n/a",
             r.dwiOk !== undefined ? (r.dwiOk ? "1" : "0") : "n/a",
             tsv.escapeSpreadsheetTsvField(r.dwiWarnings || "n/a"),
+          ]
+        : []),
+      ...(includeEegCols
+        ? [
+            tsv.escapeTsvField(r.eegFormat || "n/a"),
+            r.eegDiscontinuous !== undefined ? (r.eegDiscontinuous ? "1" : "0") : "n/a",
+            r.eegChannelCount !== undefined && Number.isFinite(r.eegChannelCount) ? String(r.eegChannelCount) : "n/a",
+            r.eegBadChannelCount !== undefined && Number.isFinite(r.eegBadChannelCount) ? String(r.eegBadChannelCount) : "n/a",
+            r.eegSampleRateHz !== undefined ? fmtNum(r.eegSampleRateHz, 3) : "n/a",
+            r.eegRecordedDurationSec !== undefined ? fmtNum(r.eegRecordedDurationSec, 3) : "n/a",
+            r.eegTotalSpanSec !== undefined ? fmtNum(r.eegTotalSpanSec, 3) : "n/a",
+            r.eegEventCount !== undefined && Number.isFinite(r.eegEventCount) ? String(r.eegEventCount) : "n/a",
+            tsv.escapeSpreadsheetTsvField(r.eegTrialTypes || "n/a"),
+            tsv.escapeSpreadsheetTsvField(r.eegWarnings || "n/a"),
           ]
         : []),
       r.qcRating,

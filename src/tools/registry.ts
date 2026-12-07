@@ -9,8 +9,10 @@ import fslDtifitJson from "./fsl-dtifit.json" with { type: "json" };
 import fslFastJson from "./fsl-fast.json" with { type: "json" };
 import fslFlirtJson from "./fsl-flirt.json" with { type: "json" };
 import fslFslmathsJson from "./fsl-fslmaths.json" with { type: "json" };
+import fslFslmergeJson from "./fsl-fslmerge.json" with { type: "json" };
 import fslFslreorient2stdJson from "./fsl-fslreorient2std.json" with { type: "json" };
 import fslFslroiJson from "./fsl-fslroi.json" with { type: "json" };
+import fslFslsplitJson from "./fsl-fslsplit.json" with { type: "json" };
 import fslFslstatsJson from "./fsl-fslstats.json" with { type: "json" };
 import fslMcflirtJson from "./fsl-mcflirt.json" with { type: "json" };
 import niftyregAladinJson from "./niftyreg-aladin.json" with { type: "json" };
@@ -26,7 +28,9 @@ export const TOOL_DESCRIPTORS: readonly Descriptor[] = [
   fslFlirtJson,
   fslFastJson,
   fslFslmathsJson,
+  fslFslmergeJson,
   fslFslroiJson,
+  fslFslsplitJson,
   fslFslstatsJson,
   fslMcflirtJson,
   fslDtifitJson,

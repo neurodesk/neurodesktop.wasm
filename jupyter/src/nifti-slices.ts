@@ -693,8 +693,11 @@ export async function streamNiftiFrames(
     const nVox3D = header.nx * header.ny * header.nz;
     const totalSamples = nVox3D * header.nt;
     if (totalSamples > maxSamples) {
-      throw new Error(
-        `4D volume has ${totalSamples.toLocaleString()} samples, exceeding streaming QC cap (${maxSamples.toLocaleString()}).`,
+      throw Object.assign(
+        new Error(
+          `4D volume has ${totalSamples.toLocaleString()} samples, exceeding streaming QC cap (${maxSamples.toLocaleString()}).`,
+        ),
+        { code: "SAMPLE_CAP" },
       );
     }
     const frameBytes = nVox3D * header.bytesPerVoxel;
@@ -809,8 +812,11 @@ export async function streamNiftiFrames(
           if (totalSamples > maxSamples) {
             stopFeeding = true;
             await reader.cancel().catch(() => {});
-            throw new Error(
-              `4D volume has ${totalSamples.toLocaleString()} samples, exceeding streaming QC cap (${maxSamples.toLocaleString()}).`,
+            throw Object.assign(
+              new Error(
+                `4D volume has ${totalSamples.toLocaleString()} samples, exceeding streaming QC cap (${maxSamples.toLocaleString()}).`,
+              ),
+              { code: "SAMPLE_CAP" },
             );
           }
           frameBytes = nVox3D * header.bytesPerVoxel;
@@ -818,8 +824,11 @@ export async function streamNiftiFrames(
           if (expectedEndBytes > MAX_VERIFY_4D_UNCOMPRESSED_BYTES) {
             stopFeeding = true;
             await reader.cancel().catch(() => {});
-            throw new Error(
-              `4D uncompressed volume size (${expectedEndBytes.toLocaleString()} bytes) exceeds streaming cap.`,
+            throw Object.assign(
+              new Error(
+                `4D uncompressed volume size (${expectedEndBytes.toLocaleString()} bytes) exceeds streaming cap.`,
+              ),
+              { code: "SIZE_CAP" },
             );
           }
           maxAllowedStreamBytes = expectedEndBytes + 64 * 1024;

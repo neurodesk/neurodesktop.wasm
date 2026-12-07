@@ -12,7 +12,9 @@ import {
 import { buildCohortAnalysisNotebook } from "./cohort-notebook";
 import { buildCohortReportHtml } from "./cohort-report";
 import { deriveDwiSidecarPaths, inspectDwiSidecars } from "./dwi-core";
+import { probeEegHeaderSummary } from "./eeg-parsers";
 import { computeFmriQcFromFrameStream } from "./fmri-qc-core";
+import { deriveMotionSidecarCandidates, inspectMotionSidecarText } from "./motion-core";
 import {
   checkOverlayGeometry,
   classifyOverlayRule,
@@ -36,6 +38,9 @@ const COHORT_DEPS: CohortRuntimeDeps = {
   computeFmriQcFromFrameStream,
   deriveDwiSidecarPaths,
   inspectDwiSidecars,
+  deriveMotionSidecarCandidates,
+  inspectMotionSidecarText,
+  probeEegHeaderSummary,
   readVoxel,
   computeContentFingerprint,
   checkOverlayGeometry,
@@ -129,16 +134,22 @@ export class CohortWorkbenchWidget extends Widget {
       new Option("All finite voxels", "all_voxels"),
       new Option("Auto-paired *_mask / *_dseg / *_probseg", "paired_mask"),
       new Option("All *_dseg labels (parcellation)", "dseg_all_labels"),
-      new Option("4D fMRI / DWI QC (tSNR, DVARS, .bval/.bvec)", "fmri_dwi_4d_qc"),
+      new Option("4D fMRI / DWI QC (tSNR, DVARS, Power FD, .bval/.bvec)", "fmri_dwi_4d_qc"),
+      new Option("BIDS EEG Cohort QC (*_eeg.edf/bdf/vhdr + channels/events)", "eeg_bids_qc"),
     );
     this._maskModeSelect.addEventListener("change", () => {
       const disableLabel =
         this._maskModeSelect.value === "dseg_all_labels" ||
-        this._maskModeSelect.value === "fmri_dwi_4d_qc";
+        this._maskModeSelect.value === "fmri_dwi_4d_qc" ||
+        this._maskModeSelect.value === "eeg_bids_qc";
       this._labelInput.disabled = disableLabel;
       this._labelInput.title = disableLabel
-        ? "Disabled in All-Labels and 4D fMRI/DWI QC modes"
+        ? "Disabled in All-Labels, 4D fMRI/DWI QC, and BIDS EEG QC modes"
         : "Integer label ID for *_dseg masks (0 = all non-zero labels)";
+      this._suffixInput.placeholder =
+        this._maskModeSelect.value === "eeg_bids_qc"
+          ? "Suffix filter (default: eeg, or ieeg)"
+          : "Suffix filter (e.g. T1w)";
     });
 
     this._suffixInput = document.createElement("input");
@@ -371,7 +382,10 @@ export class CohortWorkbenchWidget extends Widget {
 
     this._tableHost.replaceChildren();
     if (!res.rows.length) {
-      this._tableHost.textContent = `No NIfTI scans found under /data/${res.root || "."}.`;
+      this._tableHost.textContent =
+        res.maskMode === "eeg_bids_qc"
+          ? `No BIDS EEG recordings (*_eeg.edf/bdf/vhdr) found under /data/${res.root || "."}.`
+          : `No NIfTI scans found under /data/${res.root || "."}.`;
       return;
     }
 
@@ -380,6 +394,7 @@ export class CohortWorkbenchWidget extends Widget {
       res.roiLabel > 0 ||
       res.rows.some((r) => r.roiLabel !== undefined);
     const is4dQc = res.maskMode === "fmri_dwi_4d_qc";
+    const isEegQc = res.maskMode === "eeg_bids_qc";
     const table = document.createElement("table");
     table.style.cssText =
       "width:100%;border-collapse:collapse;font-size:11px;font-family:var(--jp-code-font-family);";
@@ -396,25 +411,42 @@ export class CohortWorkbenchWidget extends Widget {
           "Mean tSNR",
           "DVARS Med",
           "Spikes",
+          "Mean FD (mm)",
+          "FD>0.5%",
           "DWI Shells",
           "DWI Status",
           ...res.participantsColumns,
           "Reason",
         ]
-      : [
-          "Participant",
-          "Scan",
-          ...(includeRoiCols ? ["ROI Label", "ROI Name"] : []),
-          "QC",
-          "Included",
-          "Vol (mm³)",
-          "Mean",
-          "SD (ddof=0)",
-          "Median",
-          "IQR",
-          ...res.participantsColumns,
-          "Reason",
-        ];
+      : isEegQc
+        ? [
+            "Participant",
+            "Recording",
+            "Format",
+            "Ch (Bad)",
+            "Fs (Hz)",
+            "Dur / Span (s)",
+            "Events",
+            "Trial Types",
+            "QC",
+            "Included",
+            ...res.participantsColumns,
+            "Warnings / Reason",
+          ]
+        : [
+            "Participant",
+            "Scan",
+            ...(includeRoiCols ? ["ROI Label", "ROI Name"] : []),
+            "QC",
+            "Included",
+            "Vol (mm³)",
+            "Mean",
+            "SD (ddof=0)",
+            "Median",
+            "IQR",
+            ...res.participantsColumns,
+            "Reason",
+          ];
     for (const c of cols) {
       const th = document.createElement("th");
       th.textContent = c;
@@ -442,27 +474,50 @@ export class CohortWorkbenchWidget extends Widget {
             r.dvarsSpikeCount !== undefined
               ? (r.dvarsSpikeFrames ? `${r.dvarsSpikeCount} [${r.dvarsSpikeFrames}]` : String(r.dvarsSpikeCount))
               : "n/a",
+            r.meanFdMm !== undefined ? fmt(r.meanFdMm, 3) : "n/a",
+            r.fdOver05Pct !== undefined ? `${fmt(r.fdOver05Pct, 1)}%` : "n/a",
             r.dwiShells || "—",
             r.dwiOk !== undefined ? (r.dwiOk ? (r.dwiWarnings ? `ok (${r.dwiWarnings})` : "ok") : `err: ${r.dwiWarnings || "invalid"}`) : "—",
             ...res.participantsColumns.map((k) => r.participants[k] || "n/a"),
-            r.excludedReason || "",
+            r.excludedReason || r.motionWarnings || "",
           ]
-        : [
-            r.participantId || "—",
-            r.scanPath,
-            ...(includeRoiCols
-              ? [r.roiLabel !== undefined ? String(r.roiLabel) : "n/a", r.roiName || ""]
-              : []),
-            r.qcStatus,
-            r.included ? "yes" : "no",
-            fmt(r.volumeMm3, 1),
-            fmt(r.mean, 4),
-            fmt(r.std, 4),
-            fmt(r.median, 4),
-            fmt(r.iqr, 4),
-            ...res.participantsColumns.map((k) => r.participants[k] || "n/a"),
-            r.excludedReason || "",
-          ];
+        : isEegQc
+          ? [
+              r.participantId || "—",
+              r.scanPath,
+              r.eegFormat ? (r.eegDiscontinuous ? `${r.eegFormat} (D)` : r.eegFormat) : "—",
+              r.eegChannelCount !== undefined
+                ? (r.eegBadChannelCount !== undefined ? `${r.eegChannelCount} (${r.eegBadChannelCount})` : String(r.eegChannelCount))
+                : "n/a",
+              r.eegSampleRateHz !== undefined ? fmt(r.eegSampleRateHz, 1) : "n/a",
+              r.eegRecordedDurationSec !== undefined
+                ? (r.eegDiscontinuous && r.eegTotalSpanSec !== undefined
+                    ? `${fmt(r.eegRecordedDurationSec, 1)} / ${fmt(r.eegTotalSpanSec, 1)}`
+                    : fmt(r.eegRecordedDurationSec, 1))
+                : "n/a",
+              r.eegEventCount !== undefined ? String(r.eegEventCount) : "n/a",
+              r.eegTrialTypes || "—",
+              r.qcStatus,
+              r.included ? "yes" : "no",
+              ...res.participantsColumns.map((k) => r.participants[k] || "n/a"),
+              r.excludedReason || r.eegWarnings || "",
+            ]
+          : [
+              r.participantId || "—",
+              r.scanPath,
+              ...(includeRoiCols
+                ? [r.roiLabel !== undefined ? String(r.roiLabel) : "n/a", r.roiName || ""]
+                : []),
+              r.qcStatus,
+              r.included ? "yes" : "no",
+              fmt(r.volumeMm3, 1),
+              fmt(r.mean, 4),
+              fmt(r.std, 4),
+              fmt(r.median, 4),
+              fmt(r.iqr, 4),
+              ...res.participantsColumns.map((k) => r.participants[k] || "n/a"),
+              r.excludedReason || "",
+            ];
       vals.forEach((v, colIdx) => {
         const td = document.createElement("td");
         td.style.cssText = "padding:4px 7px;border-bottom:1px solid var(--jp-border-color2);white-space:nowrap;";
@@ -470,7 +525,7 @@ export class CohortWorkbenchWidget extends Widget {
           const btn = document.createElement("button");
           btn.type = "button";
           btn.textContent = v;
-          btn.title = `Open /data/${v} in NiiVue`;
+          btn.title = isEegQc ? `Open /data/${v} in EEG Viewer` : `Open /data/${v} in NiiVue`;
           btn.setAttribute("data-testid", "nd-cohort-open-scan");
           btn.style.cssText =
             "background:none;border:none;padding:0;color:var(--jp-brand-color1);text-decoration:underline;cursor:pointer;font:inherit;";
@@ -554,7 +609,12 @@ export class CohortWorkbenchWidget extends Widget {
       const nb = buildCohortAnalysisNotebook({
         root: this._lastResult.root,
         summaryTsvPath: tsvPath,
-        metricColumn: this._lastResult.maskMode === "fmri_dwi_4d_qc" ? "mean_tsnr" : "mean",
+        metricColumn:
+          this._lastResult.maskMode === "fmri_dwi_4d_qc"
+            ? "mean_tsnr"
+            : this._lastResult.maskMode === "eeg_bids_qc"
+              ? "eeg_recorded_duration_s"
+              : "mean",
       });
       const nbPath = await bridge.unique(this._lastResult.root, "cohort_group_analysis.ipynb");
       await bridge.write(nbPath, new TextEncoder().encode(JSON.stringify(nb, null, 2)));

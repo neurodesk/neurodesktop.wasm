@@ -3563,11 +3563,12 @@ def test_wave_l_features(
     # Re-acquire current JupyterLab iframe in case a prior test reloaded the page.
     lab = wait_for_jupyter_frame(page, timeout_s=60.0)
 
-    # 13a. L2: 18 Verified arm64 Boutiques Descriptors (including fsl-dtifit, fsl-fslroi, & fsl-mcflirt)
+    # 13a. L2/N2: 20 Verified arm64 Boutiques Descriptors (including fsl-dtifit, fsl-fslroi, fsl-mcflirt, fsl-fslmerge, fsl-fslsplit)
     desc_ids = page.evaluate("() => window.__neurodesk.toolDescriptors().map((d) => d.id)")
-    assert len(desc_ids) == 18, f"Expected 18 Boutiques descriptors, got {len(desc_ids)}: {desc_ids}"
-    assert "fsl-dtifit" in desc_ids and "fsl-fslroi" in desc_ids and "fsl-mcflirt" in desc_ids, f"Missing expected FSL descriptors in {desc_ids}"
-    print("  ✓ L2: 18 verified arm64 Boutiques descriptors (including fsl-dtifit, fsl-fslroi, fsl-mcflirt) verified")
+    assert len(desc_ids) == 20, f"Expected 20 Boutiques descriptors, got {len(desc_ids)}: {desc_ids}"
+    for req_id in ("fsl-dtifit", "fsl-fslroi", "fsl-mcflirt", "fsl-fslmerge", "fsl-fslsplit"):
+        assert req_id in desc_ids, f"Missing expected FSL descriptor {req_id} in {desc_ids}"
+    print("  ✓ L2/N2: 20 verified arm64 Boutiques descriptors (including fsl-fslmerge & fsl-fslsplit) verified")
 
     # 13b. L2: Zero-VM 4D fMRI QC (tSNR/DVARS) + DWI .bval/.bvec Shell Inspector in NiiVue
     page.evaluate("""async () => {
@@ -4115,7 +4116,7 @@ def test_wave_m_features(
 
     # 14d. M4: Tutorial 08 (fmri-qc-clusters) presence (+ live Pyodide execution when not skip_vm)
     tut_ids = page.evaluate("() => window.__neurodesk.tutorials().map((t) => t.id)")
-    assert "fmri-qc-clusters" in tut_ids and len(tut_ids) == 8, f"Expected 8 tutorials including fmri-qc-clusters, got {tut_ids}"
+    assert "fmri-qc-clusters" in tut_ids and len(tut_ids) == 9, f"Expected 9 tutorials including fmri-qc-clusters, got {tut_ids}"
     tut08_path = page.evaluate("async () => await window.__neurodesk.installTutorial('fmri-qc-clusters')")
     assert tut08_path.endswith("08_fmri_qc_and_clusters.ipynb"), f"Unexpected Tutorial 08 path: {tut08_path}"
     if not skip_vm:
@@ -4147,7 +4148,318 @@ def test_wave_m_features(
         assert "Spikes=[11" in nb08_out and "Stat-Map Clusters (|z| >= 2.3, k >= 5): 3 found" in nb08_out, f"Tutorial 08 did not produce expected fMRI QC & cluster output:\n{nb08_out[-600:]}"
         print("  ✓ M4: Tutorial 08 (08_fmri_qc_and_clusters.ipynb) + LIVE Pyodide execution verified")
     else:
-        print("  ✓ M4: Tutorial 08 (08_fmri_qc_and_clusters.ipynb, 8 tutorials total) install verified")
+        print("  ✓ M4: Tutorial 08 (08_fmri_qc_and_clusters.ipynb, 9 tutorials total) install verified")
+
+
+def test_wave_n_features(
+    page: Page,
+    lab: Frame,
+    url: str,
+    browser: object,
+    on_console: object,
+    page_errors: list[str],
+    skip_vm: bool = True,
+) -> None:
+    print("[15/15] Testing Wave N (N1 Cluster Mask Export & Display Sync, N2 Power FD + 20 Descriptors, N3 EEG CSV & BIDS EEG Cohort QC, N4 Tutorial 09)…")
+    lab = wait_for_jupyter_frame(page, timeout_s=60.0)
+
+    # 15a. N1: Save INT16 cluster mask + LUT from NiiVue, keep cluster table alive with overlay, & consume in Cohort dseg_all_labels
+    def make_stat_map_n1() -> bytes:
+        nx, ny, nz = 12, 12, 12
+        hdr = bytearray(352)
+        struct.pack_into("<i", hdr, 0, 348)
+        struct.pack_into("<8h", hdr, 40, 3, nx, ny, nz, 1, 1, 1, 1)
+        struct.pack_into("<h", hdr, 70, 16)
+        struct.pack_into("<h", hdr, 72, 32)
+        struct.pack_into("<f", hdr, 76, 1.0)
+        struct.pack_into("<3f", hdr, 80, 2.0, 2.0, 2.0)
+        struct.pack_into("<f", hdr, 108, 352.0)
+        struct.pack_into("<f", hdr, 112, 1.0)
+        hdr[123] = 2
+        struct.pack_into("<hh", hdr, 252, 0, 2)
+        struct.pack_into("<4f", hdr, 280, 2.0, 0.0, 0.0, -12.0)
+        struct.pack_into("<4f", hdr, 296, 0.0, 2.0, 0.0, -12.0)
+        struct.pack_into("<4f", hdr, 312, 0.0, 0.0, 2.0, -12.0)
+        hdr[344:348] = b"n+1\x00"
+        vox = [0.0] * (nx * ny * nz)
+        for k in range(2, 5):
+            for j in range(2, 5):
+                for i in range(2, 5):
+                    vox[i + j * nx + k * nx * ny] = 3.5
+        vox[3 + 3 * nx + 3 * nx * ny] = 6.2
+        for k in range(7, 9):
+            for j in range(7, 9):
+                for i in range(7, 9):
+                    vox[i + j * nx + k * nx * ny] = -3.1
+        vox[8 + 8 * nx + 8 * nx * ny] = -5.4
+        return bytes(hdr) + struct.pack(f"<{len(vox)}f", *vox)
+
+    write_workspace_text(page, "wave_n_n1/participants.tsv", "participant_id\tgroup\nsub-01\tpatient\n")
+    write_workspace_bytes(page, "wave_n_n1/sub-01/func/sub-01_task-motor_statmap.nii", make_stat_map_n1())
+
+    # Open sub-01_task-motor_statmap.nii directly inside JupyterLab NiiVue tab so it uses the live workspace bridge!
+    if lab.locator(".jp-FileBrowser:visible").count() == 0:
+        lab.locator("[data-id='filebrowser']").first.click()
+    root_crumb = lab.locator(".jp-BreadCrumbs-home").first
+    if root_crumb.is_visible():
+        root_crumb.click()
+        page.wait_for_timeout(300)
+    lab.locator("[title='Refresh File List'], [data-command='filebrowser:refresh']").first.click()
+    page.wait_for_timeout(400)
+    lab.locator(".jp-DirListing-item:has-text('wave_n_n1')").first.dblclick()
+    page.wait_for_timeout(250)
+    lab.locator(".jp-DirListing-item:has-text('sub-01')").first.dblclick()
+    page.wait_for_timeout(250)
+    lab.locator(".jp-DirListing-item:has-text('func')").first.dblclick()
+    page.wait_for_timeout(250)
+    lab.locator(".jp-DirListing-item:has-text('sub-01_task-motor_statmap.nii')").first.dblclick()
+
+    nv_frame_n1 = None
+    deadline = time.time() + 25.0
+    while time.time() < deadline:
+        for fr in page.frames:
+            if "niivue.html" in fr.url:
+                try:
+                    st = fr.evaluate("() => window.ndViewer && window.ndViewer.state()")
+                    if st and st.get("ready") and "sub-01_task-motor_statmap.nii" in (st.get("backgroundPath") or ""):
+                        nv_frame_n1 = fr
+                        break
+                except Exception:
+                    pass
+        if nv_frame_n1:
+            break
+        page.wait_for_timeout(250)
+    assert nv_frame_n1 is not None, "Timed out opening sub-01_task-motor_statmap.nii in NiiVue"
+
+    nv_frame_n1.locator('[data-testid="nv-clusters-btn"]').click()
+    nv_frame_n1.locator('[data-testid="nv-clusters-run"]').click()
+    nv_frame_n1.locator('[data-testid="nv-clusters-table"]').wait_for(state="visible", timeout=15000)
+    nv_frame_n1.locator('[data-testid="nv-clusters-apply"]').click()
+    page.wait_for_timeout(250)
+    nv_frame_n1.locator('[data-testid="nv-clusters-save-mask"]').click()
+    deadline = time.time() + 15.0
+    saved_ok = False
+    while time.time() < deadline:
+        exists_pair = page.evaluate(
+            """async () => {
+              const items = await window.__neurodesk.list('wave_n_n1/sub-01/func');
+              const names = items.map((e) => e.name);
+              return names.some((n) => n.endsWith('_clusters_dseg.nii.gz') || n.endsWith('_clusters_dseg.nii'))
+                && names.some((n) => n.endsWith('_clusters_dseg.tsv'));
+            }"""
+        )
+        if exists_pair:
+            saved_ok = True
+            break
+        page.wait_for_timeout(250)
+    assert saved_ok, "N1 Save Mask did not write *_clusters_dseg.nii(.gz) + *_clusters_dseg.tsv pair"
+    assert nv_frame_n1.locator('[data-testid="nv-clusters-table"]').is_visible(), "Cluster table must stay visible after saving & adding overlay"
+    nv_n1_state = nv_frame_n1.evaluate("() => window.ndViewer.state()")
+    assert nv_n1_state["volumes"] >= 2 and nv_n1_state["activeLayer"] == 0, f"Expected overlay loaded while keeping activeLayer=0: {nv_n1_state}"
+    print("  ✓ N1: NiiVue Apply to Display + Save Cluster Mask (*_clusters_dseg.nii.gz + .tsv + overlay) verified")
+
+    # 15b. N1->Cohort roundtrip + N2 Power FD in NiiVue 4D Plot & Cohort 4D QC
+    def make_bold_4d_n2() -> bytes:
+        import gzip
+        nx, ny, nz, nt = 6, 6, 6, 8
+        hdr = bytearray(352)
+        struct.pack_into("<i", hdr, 0, 348)
+        struct.pack_into("<8h", hdr, 40, 4, nx, ny, nz, nt, 1, 1, 1)
+        struct.pack_into("<h", hdr, 70, 16)
+        struct.pack_into("<h", hdr, 72, 32)
+        struct.pack_into("<f", hdr, 76, 1.0)
+        struct.pack_into("<4f", hdr, 80, 3.0, 3.0, 3.0, 2.0)
+        struct.pack_into("<f", hdr, 108, 352.0)
+        struct.pack_into("<f", hdr, 112, 1.0)
+        hdr[123] = 2 | 8
+        struct.pack_into("<hh", hdr, 252, 0, 1)
+        struct.pack_into("<4f", hdr, 280, 3.0, 0.0, 0.0, -9.0)
+        struct.pack_into("<4f", hdr, 296, 0.0, 3.0, 0.0, -9.0)
+        struct.pack_into("<4f", hdr, 312, 0.0, 0.0, 3.0, -9.0)
+        hdr[344:348] = b"n+1\x00"
+        vals = []
+        for t in range(nt):
+            for v in range(nx * ny * nz):
+                vals.append(1000.0 + (150.0 if t == 4 else 0.0) + float((v + t) % 5))
+        return gzip.compress(bytes(hdr) + struct.pack(f"<{len(vals)}f", *vals))
+
+    par_n2 = "\n".join([
+        "0.000 0.000 0.000 0.000 0.000 0.000",
+        "0.001 0.000 0.000 0.050 0.000 0.000",
+        "0.001 0.000 0.000 0.060 0.000 0.000",
+        "0.001 0.000 0.000 0.050 0.000 0.000",
+        "0.015 0.000 0.000 0.450 0.000 0.000",
+        "0.001 0.000 0.000 0.050 0.000 0.000",
+        "0.001 0.000 0.000 0.060 0.000 0.000",
+        "0.001 0.000 0.000 0.050 0.000 0.000",
+    ]) + "\n"
+    write_workspace_text(page, "wave_n_fd/participants.tsv", "participant_id\tgroup\nsub-01\tcontrol\n")
+    write_workspace_bytes(page, "wave_n_fd/sub-01/func/sub-01_task-rest_bold.nii.gz", make_bold_4d_n2())
+    write_workspace_text(page, "wave_n_fd/sub-01/func/sub-01_task-rest_bold.par", par_n2)
+
+    if root_crumb.is_visible():
+        root_crumb.click()
+        page.wait_for_timeout(250)
+    lab.locator("[title='Refresh File List'], [data-command='filebrowser:refresh']").first.click()
+    page.wait_for_timeout(300)
+    lab.locator(".jp-DirListing-item:has-text('wave_n_fd')").first.dblclick()
+    page.wait_for_timeout(200)
+    lab.locator(".jp-DirListing-item:has-text('sub-01')").first.dblclick()
+    page.wait_for_timeout(200)
+    lab.locator(".jp-DirListing-item:has-text('func')").first.dblclick()
+    page.wait_for_timeout(200)
+    lab.locator(".jp-DirListing-item:has-text('sub-01_task-rest_bold.nii.gz')").first.dblclick()
+
+    nv_frame_n2 = None
+    deadline = time.time() + 25.0
+    while time.time() < deadline:
+        for fr in page.frames:
+            if "niivue.html" in fr.url:
+                try:
+                    st = fr.evaluate("() => window.ndViewer && window.ndViewer.state()")
+                    if st and st.get("ready") and "wave_n_fd" in (st.get("backgroundPath") or ""):
+                        nv_frame_n2 = fr
+                        break
+                except Exception:
+                    pass
+        if nv_frame_n2:
+            break
+        page.wait_for_timeout(250)
+    assert nv_frame_n2 is not None, "Timed out opening wave_n_fd 4D BOLD in NiiVue"
+    nv_frame_n2.locator("button:has-text('4D Plot')").click()
+    nv_frame_n2.locator('[data-testid="nv-motion-fd-svg"]').wait_for(state="visible", timeout=15000)
+    fd_summary_txt = nv_frame_n2.locator('[data-testid="nv-motion-fd-summary"]').inner_text()
+    assert "Power FD (MCFLIRT .par)" in fd_summary_txt and "> 0.5 mm" in fd_summary_txt, f"Unexpected FD summary: {fd_summary_txt}"
+    print("  ✓ N2: NiiVue 4D Plot auto-detected Power FD trace & scrub summary verified")
+
+    if lab.locator(".nd-tools-panel:visible").count() == 0:
+        lab.locator("[data-id='neurodesk-tools-panel']").first.click()
+    tools_panel = lab.locator(".nd-tools-panel:visible").first
+    tools_panel.locator("button:has-text('Cohort Summary')").first.click()
+    cohort_w = lab.locator(".nd-cohort-widget:visible").first
+    cohort_w.wait_for(state="visible", timeout=15000)
+    cohort_w.locator("button[title='Refresh /data folders']").click()
+    page.wait_for_timeout(300)
+
+    # N1 -> Cohort dseg_all_labels
+    cohort_w.locator('[data-testid="nd-cohort-root"] option[value="wave_n_n1"]').wait_for(state="attached", timeout=10000)
+    cohort_w.locator('[data-testid="nd-cohort-root"]').select_option("wave_n_n1")
+    cohort_w.locator('[data-testid="nd-cohort-mask-mode"]').select_option("dseg_all_labels")
+    cohort_w.locator('[data-testid="nd-cohort-run"]').click()
+    cohort_w.locator("td:has-text('cluster_001_pos')").wait_for(state="visible", timeout=15000)
+    assert "cluster_002_neg" in cohort_w.inner_text(), f"Expected cluster_002_neg in Cohort table:\n{cohort_w.inner_text()}"
+    print("  ✓ N1->Cohort: Saved cluster mask + LUT consumed cleanly by Cohort dseg_all_labels")
+
+    # N2 -> Cohort 4D QC with Power FD columns
+    cohort_w.locator('[data-testid="nd-cohort-root"]').select_option("wave_n_fd")
+    cohort_w.locator('[data-testid="nd-cohort-mask-mode"]').select_option("fmri_dwi_4d_qc")
+    cohort_w.locator('[data-testid="nd-cohort-run"]').click()
+    cohort_w.locator("th:has-text('Mean FD (mm)')").wait_for(state="visible", timeout=15000)
+    cohort_w.locator("td:has-text('sub-01_task-rest_bold.nii.gz')").wait_for(state="visible", timeout=15000)
+    fd_cohort_txt = cohort_w.inner_text()
+    assert "Mean FD (mm)" in fd_cohort_txt and "FD>0.5%" in fd_cohort_txt, f"Missing Power FD columns in Cohort 4D QC:\n{fd_cohort_txt}"
+    print("  ✓ N2->Cohort: BIDS 4D Cohort QC Power FD columns verified")
+
+    # N3 -> BIDS EEG Cohort QC (`eeg_bids_qc`) + EEG CSV export button
+    def make_bids_eeg_edf_n3() -> bytes:
+        n_sig, fs, n_rec = 2, 100, 3
+        hdr_bytes = 256 + n_sig * 256
+        rec_bytes = n_sig * fs * 2
+        buf = bytearray(hdr_bytes + n_rec * rec_bytes)
+        def put(s: str, n: int, off: int) -> None:
+            raw = s[:n].ljust(n).encode("ascii")
+            buf[off : off + n] = raw
+        put("0", 8, 0)
+        put("sub-01", 80, 8)
+        put("Startdate 01-JAN-2025", 80, 88)
+        put("01.01.25", 8, 168)
+        put("00.00.00", 8, 176)
+        put(str(hdr_bytes), 8, 184)
+        put("", 44, 192)
+        put(str(n_rec), 8, 236)
+        put("1", 8, 244)
+        put(str(n_sig), 4, 252)
+        p = 256
+        for i, lbl in enumerate(("Cz", "Pz")):
+            put(lbl, 16, p + i * 16)
+        p += 16 * n_sig + 80 * n_sig
+        for i in range(n_sig):
+            put("uV", 8, p + i * 8)
+        p += 8 * n_sig
+        for val in ("-500", "500", "-32768", "32767"):
+            for i in range(n_sig):
+                put(val, 8, p + i * 8)
+            p += 8 * n_sig
+        p += 80 * n_sig
+        for i in range(n_sig):
+            put(str(fs), 8, p + i * 8)
+        return bytes(buf)
+
+    write_workspace_text(page, "wave_n_eeg/participants.tsv", "participant_id\tgroup\nsub-01\tcontrol\n")
+    write_workspace_bytes(page, "wave_n_eeg/sub-01/eeg/sub-01_task-rest_eeg.edf", make_bids_eeg_edf_n3())
+    write_workspace_text(page, "wave_n_eeg/sub-01/eeg/sub-01_task-rest_channels.tsv", "name\ttype\tunits\tstatus\nCz\tEEG\tuV\tgood\nPz\tEEG\tuV\tbad\n")
+    write_workspace_text(page, "wave_n_eeg/sub-01/eeg/sub-01_task-rest_events.tsv", "onset\tduration\ttrial_type\n1.0\t0.1\tstim\n2.0\t0.1\tstim\n")
+
+    cohort_w.locator("button[title='Refresh /data folders']").click()
+    page.wait_for_timeout(300)
+    cohort_w.locator('[data-testid="nd-cohort-root"] option[value="wave_n_eeg"]').wait_for(state="attached", timeout=10000)
+    cohort_w.locator('[data-testid="nd-cohort-root"]').select_option("wave_n_eeg")
+    cohort_w.locator('[data-testid="nd-cohort-mask-mode"]').select_option("eeg_bids_qc")
+    cohort_w.locator('[data-testid="nd-cohort-run"]').click()
+    cohort_w.locator("td:has-text('sub-01_task-rest_eeg.edf')").wait_for(state="visible", timeout=15000)
+    eeg_c_txt = cohort_w.inner_text()
+    assert "2 (1)" in eeg_c_txt and "100.0" in eeg_c_txt and "stim" in eeg_c_txt, f"Unexpected BIDS EEG Cohort QC table:\n{eeg_c_txt}"
+
+    # Click the EEG recording link in Cohort table to open it in the EEG Viewer and verify PSD/ERP CSV buttons!
+    cohort_w.locator('[data-testid="nd-cohort-open-scan"]').first.click()
+    eeg_w = lab.locator(".nd-eeg-viewer:visible").first
+    eeg_w.wait_for(state="visible", timeout=15000)
+    page.wait_for_timeout(600)
+    eeg_w.locator("button:has-text('PSD')").first.click()
+    csv_btn = eeg_w.locator('[data-testid="nd-eeg-analysis-csv"]').first
+    csv_btn.wait_for(state="visible", timeout=10000)
+    assert "PSD CSV" in (csv_btn.text_content() or ""), f"Expected PSD CSV button label, got {csv_btn.text_content()!r}"
+    eeg_w.locator('[data-testid="nd-eeg-erp-toggle"]').first.click()
+    page.wait_for_timeout(600)
+    assert "ERP CSV" in (csv_btn.text_content() or ""), f"Expected ERP CSV button label, got {csv_btn.text_content()!r}"
+    print("  ✓ N3: BIDS EEG Cohort QC (`eeg_bids_qc`) + EEG Viewer PSD/ERP CSV buttons verified")
+
+    # 15c. N4: Tutorial 09 (motion-fd-cluster-rois) install (+ live Pyodide execution when not skip_vm)
+    tut_ids_n = page.evaluate("() => window.__neurodesk.tutorials().map((t) => t.id)")
+    assert "motion-fd-cluster-rois" in tut_ids_n and len(tut_ids_n) == 9, f"Expected 9 tutorials including motion-fd-cluster-rois, got {tut_ids_n}"
+    tut09_path = page.evaluate("async () => await window.__neurodesk.installTutorial('motion-fd-cluster-rois')")
+    assert tut09_path.endswith("09_motion_fd_and_cluster_rois.ipynb"), f"Unexpected Tutorial 09 path: {tut09_path}"
+    if not skip_vm:
+        if lab.locator(".jp-FileBrowser:visible").count() == 0:
+            lab.locator("[data-id='filebrowser']").first.click()
+        if root_crumb.is_visible():
+            root_crumb.click()
+            page.wait_for_timeout(250)
+        lab.locator("[title='Refresh File List'], [data-command='filebrowser:refresh']").first.click()
+        page.wait_for_timeout(300)
+        lab.locator(".jp-DirListing-item:has-text('tutorials')").first.dblclick()
+        page.wait_for_timeout(300)
+        nb09_item = lab.locator(".jp-DirListing-item:has-text('09_motion_fd_and_cluster_rois.ipynb')").first
+        nb09_item.wait_for(state="visible", timeout=15000)
+        nb09_item.dblclick()
+        nb09 = lab.locator(".jp-NotebookPanel:visible").first
+        nb09.wait_for(state="visible", timeout=20000)
+        page.wait_for_timeout(1200)
+        lab.locator(".lm-MenuBar-itemLabel:has-text('Run')").first.click()
+        lab.locator(".lm-Menu-itemLabel:has-text('Run All Cells')").first.click()
+        nb09_out = ""
+        deadline = time.time() + 120.0
+        while time.time() < deadline:
+            nb09_out = nb09.inner_text()
+            if "Cluster #1 ROI BOLD SD:" in nb09_out:
+                break
+            if "Traceback (most recent call last)" in nb09_out:
+                raise AssertionError(f"Live Pyodide Tutorial 09 failed:\n{nb09_out[-800:]}")
+            page.wait_for_timeout(500)
+        assert "Power FD (MCFLIRT .par)" in nb09_out and "Cluster #1 ROI BOLD SD:" in nb09_out, f"Tutorial 09 missing expected output:\n{nb09_out[-600:]}"
+        print("  ✓ N4: Tutorial 09 (09_motion_fd_and_cluster_rois.ipynb) + LIVE Pyodide execution verified")
+    else:
+        print("  ✓ N4: Tutorial 09 (09_motion_fd_and_cluster_rois.ipynb, 9 tutorials total) install verified")
 
 
 def main() -> int:
@@ -4232,6 +4544,7 @@ def main() -> int:
                 test_wave_k_features(page, lab, url, browser, on_console, page_errors, skip_vm=args.skip_vm)
                 test_wave_l_features(page, lab, url, browser, on_console, page_errors, skip_vm=args.skip_vm)
                 test_wave_m_features(page, lab, url, browser, on_console, page_errors, skip_vm=args.skip_vm)
+                test_wave_n_features(page, lab, url, browser, on_console, page_errors, skip_vm=args.skip_vm)
             except BaseException as exc:
                 failed_exc = exc
                 if trace_dir:

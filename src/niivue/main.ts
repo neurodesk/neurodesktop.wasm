@@ -1,9 +1,9 @@
-import type { GlobalFmriQcResult, RobustWindowRange, RoiStats, VoxelTimeSeries } from "./analysis.ts";
+import type { GlobalFmriQcResult, PowerFdResult, RobustWindowRange, RoiStats, VoxelTimeSeries } from "./analysis.ts";
 import type { NiivueSceneBookmark } from "./atlas.ts";
 import type { ClusterTableResult, ClusterTailMode } from "./clusters.ts";
 import type { DwiInspectionResult } from "./dwi.ts";
 import type { CrosshairSyncBus } from "./sync.ts";
-import { createNiivueViewer, type NiivueController, type NiivueLayerSpec, type NiivueOpenSpec, type NiivueState } from "./view.ts";
+import { createNiivueViewer, type ClusterMaskSaveResult, type NiivueController, type NiivueLayerSpec, type NiivueOpenSpec, type NiivueState } from "./view.ts";
 import "./style.css";
 
 interface BridgeLike extends Partial<CrosshairSyncBus> {
@@ -153,7 +153,10 @@ declare global {
         layerIndex?: number;
         frame?: number;
       }) => Promise<ClusterTableResult | undefined>;
+      applyClusterThresholdToDisplay: () => boolean;
+      saveClusterMask: (opts?: { addAsOverlay?: boolean }) => Promise<ClusterMaskSaveResult>;
       getDwiInspection: () => DwiInspectionResult | undefined;
+      getMotionQc: () => PowerFdResult | undefined;
       setCrosshairSync: (enabled: boolean) => void;
       setCrosshairMM: (mm: [number, number, number]) => void;
       setVoxel: (voxRAS: [number, number, number]) => void;
@@ -202,7 +205,13 @@ window.ndViewer = {
     if (!controller) return Promise.resolve(undefined);
     return controller.computeClusters(opts);
   },
+  applyClusterThresholdToDisplay: () => controller?.applyClusterThresholdToDisplay() ?? false,
+  saveClusterMask: (opts) => {
+    if (!controller) return Promise.reject(new Error("Viewer is not initialized."));
+    return controller.saveClusterMask(opts);
+  },
   getDwiInspection: () => controller?.getDwiInspection(),
+  getMotionQc: () => controller?.getMotionQc(),
   setCrosshairSync: (enabled) => controller?.setCrosshairSync(enabled),
   setCrosshairMM: (mm) => controller?.setCrosshairMM(mm),
   setVoxel: (vox) => controller?.setVoxel(vox),

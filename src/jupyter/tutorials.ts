@@ -65,6 +65,13 @@ export const TUTORIALS: TutorialSpec[] = [
     description: "Create a synthetic 4D BOLD fMRI run with a motion spike + a 3D z-statistic activation map, compute foreground tSNR/DVARS and 26-connected SciPy cluster peaks offline, and open both in NiiVue or Cohort 4D QC.",
     kernel: "python",
   },
+  {
+    id: "motion-fd-cluster-rois",
+    filename: "09_motion_fd_and_cluster_rois.ipynb",
+    title: "6-DOF Head Motion (Power FD) & Cluster ROI Masks (Pyodide)",
+    description: "Generate a synthetic 4D BOLD + MCFLIRT .par motion file + 3D z-stat map, compute Power (2012) Framewise Displacement scrubbing and INT16 cluster-mask ROI time-series offline with zero VM boot.",
+    kernel: "python",
+  },
 ];
 
 /**

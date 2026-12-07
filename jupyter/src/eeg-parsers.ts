@@ -77,6 +77,16 @@ function decodeTextWithCodepage(bytes: Uint8Array, codepage?: string): string {
   }
 }
 
+const STRICT_DECIMAL_RE = /^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$/;
+
+function parseStrictDecimal(raw: string | undefined): number {
+  if (!raw) return Number.NaN;
+  const trimmed = raw.trim();
+  if (!trimmed || !STRICT_DECIMAL_RE.test(trimmed)) return Number.NaN;
+  const n = Number(trimmed);
+  return Number.isFinite(n) ? n : Number.NaN;
+}
+
 /** Parses EDF+ / BDF+ TAL (Time-stamped Annotations List) bytes inside a single data record. */
 function parseTalBlock(bytes: Uint8Array): { recordOnset?: number; markers: EegMarker[] } {
   const markers: EegMarker[] = [];
@@ -111,9 +121,9 @@ function parseTalBlock(bytes: Uint8Array): { recordOnset?: number; markers: EegM
     // First field: "+onset" or "+onset\x15duration"
     const timePart = parts[0];
     const [onsetStr, durStr] = timePart.split("\x15");
-    const onset = Number(onsetStr);
+    const onset = parseStrictDecimal(onsetStr);
     if (!Number.isFinite(onset)) continue;
-    const duration = durStr !== undefined && durStr !== "" ? Number(durStr) : undefined;
+    const duration = durStr !== undefined && durStr !== "" ? parseStrictDecimal(durStr) : undefined;
 
     const labels = parts.slice(1).filter((s) => s.length > 0);
     if (recordOnset === undefined && labels.length === 0) {
@@ -131,6 +141,52 @@ function parseTalBlock(bytes: Uint8Array): { recordOnset?: number; markers: EegM
   }
 
   return { recordOnset, markers };
+}
+
+/**
+ * Fast, allocation-minimal TAL onset extractor used by bounded header probes:
+ * stops immediately once the first timekeeping TAL onset is parsed without allocating marker arrays.
+ */
+function parseTalRecordOnsetOnly(bytes: Uint8Array): number | undefined {
+  let fallbackOnset: number | undefined;
+  let pos = 0;
+  const decoder = new TextDecoder("utf-8");
+
+  while (pos < bytes.length) {
+    while (pos < bytes.length && bytes[pos] === 0) pos++;
+    if (pos >= bytes.length) break;
+    let end = pos;
+    while (end < bytes.length && bytes[end] !== 0) end++;
+    const talBytes = bytes.subarray(pos, end);
+    pos = end + 1;
+
+    let firstSep = -1;
+    for (let i = 0; i < talBytes.length; i++) {
+      if (talBytes[i] === 0x14) {
+        firstSep = i;
+        break;
+      }
+    }
+    const timeBytes = firstSep >= 0 ? talBytes.subarray(0, firstSep) : talBytes;
+    const timePart = decoder.decode(timeBytes);
+    const [onsetStr] = timePart.split("\x15");
+    const onset = parseStrictDecimal(onsetStr);
+    if (!Number.isFinite(onset)) continue;
+
+    let hasLabel = false;
+    if (firstSep >= 0) {
+      for (let i = firstSep + 1; i < talBytes.length; i++) {
+        if (talBytes[i] !== 0x14) {
+          hasLabel = true;
+          break;
+        }
+      }
+    }
+    if (!hasLabel) return onset;
+    if (fallbackOnset === undefined) fallbackOnset = onset;
+  }
+
+  return fallbackOnset;
 }
 
 interface EdfSignalMeta {
@@ -729,4 +785,282 @@ export async function openEegRecording(bridge: NeurodeskBridge, path: string): P
   }
   const st = await bridge.stat(path);
   return openEdfOrBdf(bridge, path, st.size);
+}
+
+export const MAX_EEG_HEADER_PROBE_BYTES = 2 * 1024 * 1024;
+export const MAX_TAL_ENDPOINT_PROBE_BYTES = 64 * 1024;
+
+export interface EegHeaderProbeFs {
+  stat(path: string): Promise<{ dir: boolean; size: number; symlink?: boolean }>;
+  read(path: string): Promise<Uint8Array>;
+  readRange(path: string, offset: number, length: number): Promise<Uint8Array>;
+}
+
+export interface EegHeaderSummary {
+  format: "EDF" | "EDF+" | "BDF" | "BDF+" | "BrainVision";
+  discontinuous: boolean;
+  channelCount: number;
+  eegChannelCount: number;
+  channelLabels: string[];
+  /** Non-signal header channels (e.g. BDF Status, EDF/BDF Annotations) permitted in BIDS *_channels.tsv. */
+  auxiliaryLabels?: string[];
+  sampleRateHz: number;
+  mixedSampleRates: boolean;
+  /** Recorded signal duration (s): `numRecords * recDur` for EDF/BDF, `samples / fs` for BrainVision. */
+  recordedDurationSec: number;
+  /** Wall-clock span (s): equals `recordedDurationSec` unless discontinuous EDF+D/BDF+D has gaps. */
+  totalSpanSec: number;
+  warnings: string[];
+}
+
+/**
+ * Bounded O(1) header-only EEG metadata probe for BIDS EEG Cohort QC (Wave N3).
+ *
+ * Unlike `openEegRecording`, this NEVER scans all EDF+D records (at most 2 endpoint TAL reads:
+ * record 0 and the last record) and bounds header reads to 2 MiB.
+ */
+export async function probeEegHeaderSummary(
+  fs: EegHeaderProbeFs,
+  path: string,
+  fileSize?: number,
+): Promise<EegHeaderSummary> {
+  const lower = path.toLowerCase();
+  const stSize = fileSize !== undefined ? fileSize : (await fs.stat(path)).size;
+
+  if (lower.endsWith(".vhdr")) {
+    if (stSize > MAX_EEG_HEADER_PROBE_BYTES) {
+      throw Object.assign(
+        new Error(`BrainVision .vhdr exceeds header size cap (${MAX_EEG_HEADER_PROBE_BYTES} bytes).`),
+        { code: "SIZE_CAP" },
+      );
+    }
+    const rawVhdr = await fs.read(path);
+    const preText = decodeTextWithCodepage(rawVhdr);
+    const preSections = parseIniSections(preText);
+    const codepage = preSections.get("common infos")?.get("Codepage");
+    const text = codepage ? decodeTextWithCodepage(rawVhdr, codepage) : preText;
+    const sections = parseIniSections(text);
+
+    const common = sections.get("common infos");
+    if (!common) throw new Error("Invalid BrainVision .vhdr file: missing [Common Infos] section.");
+    const dataFormat = (common.get("DataFormat") ?? "BINARY").toUpperCase();
+    if (dataFormat !== "BINARY") {
+      throw new Error(`BrainVision DataFormat=${dataFormat} is unsupported (only BINARY).`);
+    }
+    const orientation = (common.get("DataOrientation") ?? "MULTIPLEXED").toUpperCase();
+    if (orientation !== "MULTIPLEXED" && orientation !== "VECTORIZED") {
+      throw new Error(`Unsupported BrainVision DataOrientation="${orientation}".`);
+    }
+    const numChannels = Number(common.get("NumberOfChannels"));
+    const samplingIntervalUs = Number(common.get("SamplingInterval"));
+    if (!Number.isInteger(numChannels) || numChannels <= 0 || numChannels > 2048) {
+      throw new Error(`Invalid BrainVision NumberOfChannels (${numChannels}).`);
+    }
+    if (!Number.isFinite(samplingIntervalUs) || samplingIntervalUs <= 0) {
+      throw new Error(`Invalid BrainVision SamplingInterval (${samplingIntervalUs}).`);
+    }
+    const sampleRateHz = 1_000_000 / samplingIntervalUs;
+    const binarySec = sections.get("binary infos");
+    const binaryFormat = (binarySec?.get("BinaryFormat") ?? "INT_16").toUpperCase();
+    let bytesPerSample: number;
+    if (binaryFormat === "INT_16") bytesPerSample = 2;
+    else if (binaryFormat === "INT_32" || binaryFormat === "IEEE_FLOAT_32") bytesPerSample = 4;
+    else throw new Error(`Unsupported BrainVision BinaryFormat="${binaryFormat}".`);
+
+    const dataFileRef = common.get("DataFile");
+    if (!dataFileRef) throw new Error("BrainVision .vhdr is missing DataFile= entry.");
+    const dataPath = resolveCompanionPath(path, dataFileRef);
+    const dataStat = await fs.stat(dataPath);
+    if (dataStat.dir || dataStat.symlink) {
+      throw new Error(`BrainVision DataFile "${dataPath}" is not a regular file.`);
+    }
+
+    const warnings: string[] = [];
+    const frameBytes = numChannels * bytesPerSample;
+    const remainder = dataStat.size % frameBytes;
+    if (remainder !== 0) {
+      warnings.push(`BrainVision DataFile "${dataFileRef}" has ${remainder} trailing byte(s) (possible truncation).`);
+    }
+    const totalSamplesPerChannel = Math.floor(dataStat.size / frameBytes);
+    const recordedDurationSec = totalSamplesPerChannel / sampleRateHz;
+
+    const chSection = sections.get("channel infos");
+    const channelLabels: string[] = [];
+    let eegChannelCount = 0;
+    for (let i = 1; i <= numChannels; i++) {
+      const raw = chSection?.get(`Ch${i}`) ?? `Ch${i},,1,µV`;
+      const parts = raw.split(",");
+      const label = parts[0]?.trim() || `Ch${i}`;
+      const unit = parts[3]?.trim() || "µV";
+      channelLabels.push(label);
+      if (isEegChannel(label, unit)) eegChannelCount++;
+    }
+
+    return {
+      format: "BrainVision",
+      discontinuous: false,
+      channelCount: numChannels,
+      eegChannelCount,
+      channelLabels,
+      sampleRateHz,
+      mixedSampleRates: false,
+      recordedDurationSec,
+      totalSpanSec: recordedDurationSec,
+      warnings,
+    };
+  }
+
+  // EDF / EDF+ / BDF / BDF+ bounded header-only probe.
+  if (stSize < 256) {
+    throw new Error("File is too small to be an EDF/BDF recording (<256 bytes).");
+  }
+  const fixed = await fs.readRange(path, 0, 256);
+  if (fixed.byteLength < 256) throw new Error("Could not read 256-byte EDF/BDF header.");
+  const isBdf = fixed[0] === 0xff && ascii(fixed, 1, 7) === "BIOSEMI";
+  const isEdf = ascii(fixed, 0, 8) === "0";
+  if (!isBdf && !isEdf) {
+    throw new Error("Unrecognized EDF/BDF header signature.");
+  }
+
+  const bytesPerSample = isBdf ? 3 : 2;
+  const reserved = ascii(fixed, 192, 44);
+  const isPlus = reserved.startsWith(isBdf ? "BDF+" : "EDF+");
+  const discontinuous = reserved.startsWith("EDF+D") || reserved.startsWith("BDF+D");
+  const headerBytes = Number(ascii(fixed, 184, 8));
+  const declaredRecords = Number(ascii(fixed, 236, 8));
+  const recordDuration = Number(ascii(fixed, 244, 8));
+  const numSignals = Number(ascii(fixed, 252, 4));
+
+  if (!Number.isInteger(numSignals) || numSignals <= 0 || numSignals > 2048) {
+    throw new Error(`Invalid EDF/BDF signal count (${numSignals}).`);
+  }
+  const expectedHeaderBytes = 256 + numSignals * 256;
+  if (!Number.isInteger(headerBytes) || headerBytes < expectedHeaderBytes || headerBytes > stSize) {
+    throw new Error(`Invalid EDF/BDF header size (${headerBytes} bytes).`);
+  }
+  if (headerBytes > MAX_EEG_HEADER_PROBE_BYTES) {
+    throw Object.assign(
+      new Error(`EDF/BDF header (${headerBytes} bytes) exceeds header probe cap.`),
+      { code: "SIZE_CAP" },
+    );
+  }
+  if (!Number.isFinite(recordDuration) || recordDuration < 0) {
+    throw new Error(`Invalid EDF/BDF record duration (${recordDuration}).`);
+  }
+
+  const sigBuf = await fs.readRange(path, 256, numSignals * 256);
+  if (sigBuf.byteLength < numSignals * 256) {
+    throw new Error("Truncated EDF/BDF signal header.");
+  }
+
+  const field = (off: number, width: number): string[] => {
+    const out: string[] = [];
+    for (let i = 0; i < numSignals; i++) out.push(ascii(sigBuf, off + i * width, width));
+    return out;
+  };
+  let pos = 0;
+  const labels = field(pos, 16); pos += 16 * numSignals;
+  pos += 80 * numSignals; // transducer
+  const units = field(pos, 8); pos += 8 * numSignals;
+  pos += 8 * numSignals * 4; // phys/dig min/max
+  pos += 80 * numSignals; // prefiltering
+  const nSampStrs = field(pos, 8);
+
+  const warnings: string[] = [];
+  let recordBytes = 0;
+  let firstAnnotOff = -1;
+  let firstAnnotLen = 0;
+  const signalRates: number[] = [];
+  const channelLabels: string[] = [];
+  const auxiliaryLabels: string[] = [];
+  let eegChannelCount = 0;
+
+  for (let i = 0; i < numSignals; i++) {
+    const ns = Number(nSampStrs[i]);
+    if (!Number.isInteger(ns) || ns <= 0) {
+      throw new Error(`Invalid samples-per-record (${nSampStrs[i]}) for signal "${labels[i]}".`);
+    }
+    const byteLen = ns * bytesPerSample;
+    const isAnnot = labels[i] === "EDF Annotations" || labels[i] === "BDF Annotations";
+    const isStatus = isBdf && labels[i].toLowerCase() === "status";
+    if (isAnnot) {
+      auxiliaryLabels.push(labels[i]);
+      if (firstAnnotOff < 0) {
+        firstAnnotOff = recordBytes;
+        firstAnnotLen = byteLen;
+      }
+    } else if (isStatus) {
+      auxiliaryLabels.push(labels[i]);
+    } else {
+      channelLabels.push(labels[i] || `Ch${i + 1}`);
+      if (isEegChannel(labels[i], units[i])) eegChannelCount++;
+      if (recordDuration > 0) signalRates.push(ns / recordDuration);
+    }
+    recordBytes += byteLen;
+  }
+
+  if (recordBytes <= 0) throw new Error("EDF/BDF record byte size is zero.");
+  if (recordDuration === 0 && channelLabels.length > 0) {
+    warnings.push("EDF/BDF header declares recordDuration=0 with ordinary signal channels.");
+  }
+  const availableRecords = Math.floor((stSize - headerBytes) / recordBytes);
+  const trailingBytes = (stSize - headerBytes) % recordBytes;
+  if (trailingBytes !== 0) {
+    warnings.push(`EDF/BDF file has ${trailingBytes} trailing byte(s) after last complete record.`);
+  }
+  let numRecords: number;
+  if (!Number.isInteger(declaredRecords) || declaredRecords < 0) {
+    numRecords = availableRecords;
+    warnings.push(`Inferred ${numRecords} data record(s) from file size (header declared ${declaredRecords}).`);
+  } else if (declaredRecords > availableRecords) {
+    numRecords = availableRecords;
+    warnings.push(`File is truncated: ${availableRecords} of ${declaredRecords} declared records present.`);
+  } else {
+    numRecords = declaredRecords;
+  }
+
+  const effRecDur = recordDuration > 0 ? recordDuration : 0;
+  const recordedDurationSec = numRecords * effRecDur;
+  let totalSpanSec = recordedDurationSec;
+
+  // For discontinuous EDF+D/BDF+D, inspect ONLY record 0 and last record TAL prefixes (<= 2 reads, <= 64 KiB each).
+  if (discontinuous && firstAnnotOff >= 0 && firstAnnotLen > 0 && numRecords > 0 && effRecDur > 0) {
+    const probeLen = Math.min(firstAnnotLen, MAX_TAL_ENDPOINT_PROBE_BYTES);
+    try {
+      const firstBuf = await fs.readRange(path, headerBytes + firstAnnotOff, probeLen);
+      const firstOnset = parseTalRecordOnsetOnly(firstBuf);
+      const lastBuf =
+        numRecords === 1
+          ? firstBuf
+          : await fs.readRange(path, headerBytes + (numRecords - 1) * recordBytes + firstAnnotOff, probeLen);
+      const lastOnset = parseTalRecordOnsetOnly(lastBuf);
+      if (firstOnset !== undefined && lastOnset !== undefined && lastOnset >= firstOnset) {
+        totalSpanSec = (lastOnset - firstOnset) + effRecDur;
+      } else if (firstAnnotLen > MAX_TAL_ENDPOINT_PROBE_BYTES) {
+        warnings.push("Endpoint TAL onset not found within 64 KiB annotation probe cap.");
+      }
+    } catch {
+      warnings.push("Could not read endpoint TAL timestamps for discontinuous recording span.");
+    }
+  }
+
+  const uniqueRates = new Set(signalRates.map((r) => Math.round(r * 1000) / 1000));
+  const sampleRateHz = signalRates.length > 0 ? signalRates[0] : Number.NaN;
+  const format: EegHeaderSummary["format"] = isBdf
+    ? (isPlus ? "BDF+" : "BDF")
+    : (isPlus ? "EDF+" : "EDF");
+
+  return {
+    format,
+    discontinuous,
+    channelCount: channelLabels.length,
+    eegChannelCount,
+    channelLabels,
+    auxiliaryLabels,
+    sampleRateHz,
+    mixedSampleRates: uniqueRates.size > 1,
+    recordedDurationSec,
+    totalSpanSec,
+    warnings,
+  };
 }

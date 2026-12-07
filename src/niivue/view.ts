@@ -5,17 +5,23 @@ import {
   computeMultiLabelRoiStats,
   computeRobustWindowRange,
   computeVoxelTsnr,
+  deriveMotionSidecarCandidates,
   formatMultiLabelRoiCsv,
+  inspectMotionSidecarText,
+  MAX_MOTION_SIDECAR_BYTES,
   parseRawNiftiScaling,
   rasVoxelToNativeIjk,
   renderDvarsSvg,
+  renderPowerFdSvg,
   renderTimeSeriesSvg,
   sampleVoxelTimeSeries,
   spatialUnitToMm,
   updateDvarsSvgCursor,
+  updatePowerFdSvgCursor,
   type GlobalFmriQcResult,
   type IntensityScaling,
   type NiiVueVolumeLike,
+  type PowerFdResult,
   type RobustWindowRange,
   type RoiStats,
   type VoxelTimeSeries,
@@ -23,9 +29,17 @@ import {
 import {
   findStatClustersAsync,
   formatClustersCsv,
+  type ClusterScanSnapshot,
   type ClusterTableResult,
   type ClusterTailMode,
 } from "./clusters.ts";
+import {
+  allocateClusterDsegPaths,
+  computeClusterDisplayParams,
+  encodeNifti1LabelVolume,
+  formatClusterDsegTsv,
+  labelStatClusters,
+} from "./cluster-export.ts";
 import {
   deriveDwiSidecarPaths,
   inspectDwiSidecars,
@@ -110,8 +124,22 @@ export interface NiivueState {
   atlasHit?: AtlasLookupResult;
   atlasMismatch?: string;
   dwiInspection?: DwiInspectionResult;
+  motionQc?: PowerFdResult;
   fmriQc?: GlobalFmriQcResult;
   clusters?: ClusterTableResult;
+}
+
+export interface ClusterMaskSaveResult {
+  niftiPath: string;
+  tsvPath: string;
+  labeledClusters: number;
+  totalClusters: number;
+  truncated: boolean;
+  exceedsCohortLabelCap: boolean;
+  geometryPreservedFromRawHeader: boolean;
+  tsvSaved: boolean;
+  addedAsOverlay: boolean;
+  warnings: string[];
 }
 
 export interface NiivueController {
@@ -144,7 +172,10 @@ export interface NiivueController {
     layerIndex?: number;
     frame?: number;
   }) => Promise<ClusterTableResult | undefined>;
+  applyClusterThresholdToDisplay: () => boolean;
+  saveClusterMask: (opts?: { addAsOverlay?: boolean }) => Promise<ClusterMaskSaveResult>;
   getDwiInspection: () => DwiInspectionResult | undefined;
+  getMotionQc: () => PowerFdResult | undefined;
   setCrosshairSync: (enabled: boolean) => void;
   setCrosshairMM: (mm: [number, number, number]) => void;
   setVoxel: (voxRAS: [number, number, number]) => void;
@@ -558,7 +589,11 @@ export function createNiivueViewer(
   tsQcHost.className = "nv-ts-qc";
   tsQcHost.setAttribute("data-testid", "nv-fmri-qc-host");
   tsQcHost.hidden = true;
-  tsWrap.append(tsHeaderRow, tsPlotHost, tsQcHost);
+  const tsMotionHost = document.createElement("div");
+  tsMotionHost.className = "nv-ts-qc";
+  tsMotionHost.setAttribute("data-testid", "nv-motion-fd-host");
+  tsMotionHost.hidden = true;
+  tsWrap.append(tsHeaderRow, tsPlotHost, tsQcHost, tsMotionHost);
 
   const dwiBadgeEl = document.createElement("div");
   dwiBadgeEl.className = "nv-roi-stats";
@@ -621,6 +656,31 @@ export function createNiivueViewer(
   clustersCsvBtn.setAttribute("data-testid", "nv-clusters-csv");
   clustersCsvBtn.disabled = true;
 
+  const clustersApplyBtn = document.createElement("button");
+  clustersApplyBtn.type = "button";
+  clustersApplyBtn.className = "nv-btn";
+  clustersApplyBtn.textContent = "Apply to Display";
+  clustersApplyBtn.title = "Sync active cluster threshold and tail colormap to the scanned layer (below-threshold transparency applies on overlays)";
+  clustersApplyBtn.setAttribute("data-testid", "nv-clusters-apply");
+  clustersApplyBtn.disabled = true;
+
+  const clustersSaveMaskBtn = document.createElement("button");
+  clustersSaveMaskBtn.type = "button";
+  clustersSaveMaskBtn.className = "nv-btn";
+  clustersSaveMaskBtn.textContent = "Save Mask";
+  clustersSaveMaskBtn.title = "Save ranked 1..K INT16 NIfTI-1 cluster parcellation (*_clusters_dseg.nii.gz) + BIDS LUT (*_clusters_dseg.tsv) to /data";
+  clustersSaveMaskBtn.setAttribute("data-testid", "nv-clusters-save-mask");
+  clustersSaveMaskBtn.disabled = true;
+
+  const clustersOverlayLabel = document.createElement("label");
+  clustersOverlayLabel.style.cssText = "display:inline-flex;align-items:center;gap:3px;cursor:pointer;color:#b9c2d3;";
+  clustersOverlayLabel.title = "Load the saved cluster mask as a label overlay after saving";
+  const clustersOverlayChk = document.createElement("input");
+  clustersOverlayChk.type = "checkbox";
+  clustersOverlayChk.checked = true;
+  clustersOverlayChk.setAttribute("data-testid", "nv-clusters-add-overlay");
+  clustersOverlayLabel.append(clustersOverlayChk, "Overlay");
+
   const clustersSummaryEl = document.createElement("span");
   clustersSummaryEl.className = "nv-ts-header";
   clustersSummaryEl.setAttribute("data-testid", "nv-clusters-summary");
@@ -631,6 +691,9 @@ export function createNiivueViewer(
     clustersTailSelect,
     clustersMinLabel,
     clustersRunBtn,
+    clustersApplyBtn,
+    clustersSaveMaskBtn,
+    clustersOverlayLabel,
     clustersCsvBtn,
     clustersSummaryEl,
   );
@@ -677,10 +740,15 @@ export function createNiivueViewer(
   let showPlot4D = false;
   let showClusters = false;
   let lastClusters: ClusterTableResult | undefined;
+  let lastClusterSnapshot: ClusterScanSnapshot | undefined;
   let clustersGen = 0;
   let clustersComputing = false;
+  let clustersSaving = false;
   let dwiInspection: DwiInspectionResult | undefined;
   let dwiDetectGen = 0;
+  let motionQc: PowerFdResult | undefined;
+  let motionDetectGen = 0;
+  let renderedMotionKey: { bgId: string; qc: PowerFdResult; svg: SVGSVGElement } | undefined;
   const fmriQcCache = new Map<string, GlobalFmriQcResult>();
   let fmriQcGen = 0;
   let fmriQcComputing = false;
@@ -720,6 +788,7 @@ export function createNiivueViewer(
   const volumeScaling = new Map<string, IntensityScaling>();
   const volumeScalingUnverified = new Set<string>();
   const volumeXformCode = new Map<string, number>();
+  const volumeRawHeader = new Map<string, Uint8Array>();
 
   function isCoord3(val: unknown): val is ArrayLike<number> {
     return (
@@ -975,13 +1044,21 @@ export function createNiivueViewer(
     void computeFmriQc();
   });
 
+  function updateClusterActionButtons(res: ClusterTableResult | undefined): void {
+    const hasClusters = Boolean(res && !res.error && res.clusters.length > 0);
+    clustersCsvBtn.disabled = !hasClusters;
+    clustersApplyBtn.disabled = !hasClusters;
+    clustersSaveMaskBtn.disabled = !hasClusters || !io.writeFile || clustersSaving;
+  }
+
   function resetClustersUi(): void {
     clustersGen++;
     clustersComputing = false;
     lastClusters = undefined;
+    lastClusterSnapshot = undefined;
     clustersRunBtn.disabled = false;
     clustersRunBtn.textContent = "Find Clusters";
-    clustersCsvBtn.disabled = true;
+    updateClusterActionButtons(undefined);
     clustersSummaryEl.textContent = "Set threshold and click Find Clusters (active layer).";
     clustersTableHost.replaceChildren();
   }
@@ -989,14 +1066,14 @@ export function createNiivueViewer(
   function renderClustersTable(res: ClusterTableResult | undefined): void {
     clustersTableHost.replaceChildren();
     if (!res) {
-      clustersCsvBtn.disabled = true;
+      updateClusterActionButtons(undefined);
       clustersSummaryEl.textContent = clustersComputing
         ? "Finding 26-connected 3D clusters…"
         : "Set threshold and click Find Clusters (active layer).";
       return;
     }
     if (res.error) {
-      clustersCsvBtn.disabled = true;
+      updateClusterActionButtons(undefined);
       clustersSummaryEl.textContent = `Clusters error: ${res.error}`;
       return;
     }
@@ -1010,7 +1087,7 @@ export function createNiivueViewer(
     clustersSummaryEl.textContent =
       `${res.volumeName} (f=${res.frame}) · ${tailStr}, k ≥ ${res.minVoxels} · ` +
       `${res.totalClusters} cluster(s)${truncNote} · ${res.totalSupraThresholdVoxels.toLocaleString()} supra-thresh vox`;
-    clustersCsvBtn.disabled = res.clusters.length === 0;
+    updateClusterActionButtons(res);
     if (res.clusters.length === 0) {
       const empty = document.createElement("div");
       empty.className = "nv-ts-header";
@@ -1120,6 +1197,8 @@ export function createNiivueViewer(
       }
     }
 
+    const scanScaling = volumeScaling.get(vol.id);
+    const scanImgRef = vol.img;
     try {
       const result = await findStatClustersAsync(vol, {
         threshold: opts.threshold,
@@ -1127,12 +1206,24 @@ export function createNiivueViewer(
         minVoxels: opts.minVoxels,
         maxClusters: opts.maxClusters,
         frame: volFrame,
-        scalingOverride: volumeScaling.get(vol.id),
+        scalingOverride: scanScaling,
         resolveAtlasRegion,
         shouldCancel: () => disposed || gen !== clustersGen,
       });
       if (disposed || gen !== clustersGen || result.cancelled) return undefined;
       lastClusters = result;
+      lastClusterSnapshot = scanImgRef
+        ? {
+            volumeId: vol.id,
+            imgRef: scanImgRef,
+            frame: result.frame,
+            threshold: result.threshold,
+            tailMode: result.tailMode,
+            minVoxels: result.minVoxels,
+            maxClusters: Math.max(1, opts.maxClusters ?? 200),
+            scalingOverride: scanScaling,
+          }
+        : undefined;
       renderClustersTable(result);
       emitStateChange();
       return result;
@@ -1142,6 +1233,188 @@ export function createNiivueViewer(
         clustersRunBtn.disabled = false;
         clustersRunBtn.textContent = "Find Clusters";
       }
+    }
+  }
+
+  function applyClusterThresholdToDisplay(): boolean {
+    if (disposed || !ready || !lastClusters || lastClusters.error || !lastClusters.clusters.length) {
+      return false;
+    }
+    const volIdx = nv.volumes.findIndex((v) => v.id === lastClusters!.volumeId);
+    if (volIdx < 0) {
+      showBanner("Scanned cluster layer is no longer loaded; re-run Find Clusters.", true, 4000);
+      return false;
+    }
+    const vol = nv.volumes[volIdx] as unknown as NiiVueVolumeLike & {
+      id: string;
+      colormap?: string;
+      colormapNegative?: string;
+      cal_min?: number;
+      cal_max?: number;
+      cal_minNeg?: number;
+      cal_maxNeg?: number;
+      global_max?: number;
+    };
+    const params = computeClusterDisplayParams(vol, lastClusters, lastClusterSnapshot?.scalingOverride);
+    vol.cal_min = params.calMin;
+    vol.cal_max = params.calMax;
+    vol.colormapNegative = params.colormapNegative;
+    vol.cal_minNeg = params.calMinNeg;
+    vol.cal_maxNeg = params.calMaxNeg;
+    if (volIdx > 0 && (vol.colormap === "gray" || !vol.colormap) && lastClusters.tailMode !== "negative") {
+      vol.colormap = "hot";
+    }
+    nv.updateGLVolume();
+    syncLayerControls();
+    emitStateChange();
+
+    const notes: string[] = [];
+    if (volIdx === 0) {
+      notes.push("below-threshold transparency applies to overlay layers (layer > 0)");
+    }
+    const curFrame = Math.max(0, Math.floor(nv.getFrame4D(vol.id) || 0));
+    if (curFrame !== lastClusters.frame) {
+      notes.push(`clusters were scanned on frame ${lastClusters.frame} (viewing frame ${curFrame})`);
+    }
+    const noteSuffix = notes.length ? ` (${notes.join("; ")})` : "";
+    showBanner(
+      `Applied ${lastClusters.tailMode} threshold (${lastClusters.threshold}) to ${lastClusters.volumeName}${noteSuffix}.`,
+      false,
+      4500,
+    );
+    return true;
+  }
+
+  async function workspacePathExists(path: string): Promise<boolean> {
+    if (io.statFile) {
+      try {
+        await io.statFile(path);
+        return true;
+      } catch {
+        return false;
+      }
+    }
+    if (io.listFiles) {
+      const slash = path.lastIndexOf("/");
+      const dir = slash >= 0 ? path.slice(0, slash) : "";
+      const name = slash >= 0 ? path.slice(slash + 1) : path;
+      try {
+        const entries = await io.listFiles(dir);
+        return entries.some((e) => e.name === name);
+      } catch {
+        return false;
+      }
+    }
+    return false;
+  }
+
+  async function saveClusterMask(opts?: { addAsOverlay?: boolean }): Promise<ClusterMaskSaveResult> {
+    if (disposed || !ready) throw new Error("Viewer is not ready.");
+    if (!io.writeFile) throw new Error("Workspace writeFile bridge is not available.");
+    if (clustersSaving) {
+      throw new Error("Cluster mask save is already in progress.");
+    }
+    // Capture cluster scan result and snapshot once before any await so concurrent scans
+    // cannot pair a mask from scan A with a LUT from scan B.
+    const clusterSnap = lastClusters;
+    const scanSnap = lastClusterSnapshot;
+    if (!clusterSnap || clusterSnap.error || !clusterSnap.clusters.length) {
+      throw new Error("Run Find Clusters first to produce non-empty clusters.");
+    }
+    const volIdx = nv.volumes.findIndex((v) => v.id === clusterSnap.volumeId);
+    if (volIdx < 0) {
+      throw new Error("Scanned cluster layer is no longer loaded; re-run Find Clusters.");
+    }
+    const vol = nv.volumes[volIdx] as unknown as NiiVueVolumeLike & {
+      id: string;
+      name?: string;
+      hdr?: NiiVueVolumeLike["hdr"] & { qform_code?: number; sform_code?: number };
+    };
+
+    clustersSaving = true;
+    clustersSaveMaskBtn.disabled = true;
+    clustersSaveMaskBtn.textContent = "Saving…";
+    try {
+      const masked = labelStatClusters(vol, clusterSnap, scanSnap);
+      const encoded = encodeNifti1LabelVolume({
+        labels: masked.labels,
+        nx: masked.nx,
+        ny: masked.ny,
+        nz: masked.nz,
+        maxLabel: masked.maxLabel,
+        rawSourceHeader: volumeRawHeader.get(vol.id),
+        fallbackHdr: vol.hdr,
+      });
+
+      const canGzip = typeof CompressionStream === "function";
+      const niftiOutBytes = canGzip ? await gzipBytes(encoded.bytes) : encoded.bytes;
+      const ext: ".nii.gz" | ".nii" = canGzip ? ".nii.gz" : ".nii";
+      const srcWsPath = volumeWorkspacePaths.get(vol.id);
+      const { niftiPath, tsvPath } = await allocateClusterDsegPaths(
+        srcWsPath,
+        vol.name ?? clusterSnap.volumeName ?? "statmap",
+        workspacePathExists,
+        ext,
+      );
+
+      await io.writeFile(niftiPath, niftiOutBytes);
+      let tsvSaved = false;
+      const warnings: string[] = [];
+      if (encoded.warning) warnings.push(encoded.warning);
+      if (masked.truncated) {
+        warnings.push(`saved top ${masked.labeledClusterCount} of ${masked.totalClusters} clusters`);
+      }
+      if (masked.exceedsCohortLabelCap) {
+        warnings.push(`Cohort dseg_all_labels caps per-scan labels at 256 (exported ${masked.labeledClusterCount})`);
+      }
+
+      const tsvText = formatClusterDsegTsv(clusterSnap);
+      try {
+        await io.writeFile(tsvPath, new TextEncoder().encode(tsvText));
+        tsvSaved = true;
+      } catch (tsvErr) {
+        warnings.push(`mask saved, but LUT write failed (${tsvErr instanceof Error ? tsvErr.message : tsvErr})`);
+      }
+
+      const wantOverlay = opts?.addAsOverlay ?? clustersOverlayChk.checked;
+      let addedAsOverlay = false;
+      if (wantOverlay && tsvSaved && !disposed) {
+        await addOverlay(
+          {
+            path: niftiPath,
+            colormap: "roi_i256",
+            opacity: 0.7,
+            cal_min: 0,
+            cal_max: Math.max(1, masked.maxLabel),
+          },
+          { preserveSelectedLayer: true },
+        );
+        addedAsOverlay = true;
+      }
+
+      const warnSuffix = warnings.length ? ` · ${warnings.join("; ")}` : "";
+      showBanner(
+        `Saved cluster mask /data/${niftiPath} (${masked.labeledClusterCount} label${masked.labeledClusterCount === 1 ? "" : "s"})${tsvSaved ? ` + ${tsvPath}` : ""}${warnSuffix}`,
+        !tsvSaved,
+        6000,
+      );
+
+      return {
+        niftiPath,
+        tsvPath,
+        labeledClusters: masked.labeledClusterCount,
+        totalClusters: masked.totalClusters,
+        truncated: masked.truncated,
+        exceedsCohortLabelCap: masked.exceedsCohortLabelCap,
+        geometryPreservedFromRawHeader: encoded.geometryPreservedFromRawHeader,
+        tsvSaved,
+        addedAsOverlay,
+        warnings,
+      };
+    } finally {
+      clustersSaving = false;
+      clustersSaveMaskBtn.textContent = "Save Mask";
+      updateClusterActionButtons(lastClusters);
     }
   }
 
@@ -1158,6 +1431,16 @@ export function createNiivueViewer(
     const minVoxels = Math.max(1, Math.floor(Number(clustersMinInput.value) || 1));
     const tailMode = (clustersTailSelect.value as ClusterTailMode) || "two-sided";
     void computeClusters({ threshold, tailMode, minVoxels });
+  });
+
+  clustersApplyBtn.addEventListener("click", () => {
+    applyClusterThresholdToDisplay();
+  });
+
+  clustersSaveMaskBtn.addEventListener("click", () => {
+    void saveClusterMask({ addAsOverlay: clustersOverlayChk.checked }).catch((err) => {
+      showBanner(`Save cluster mask failed: ${err instanceof Error ? err.message : err}`, true, 5000);
+    });
   });
 
   clustersCsvBtn.addEventListener("click", () => {
@@ -1284,6 +1567,138 @@ export function createNiivueViewer(
     emitStateChange();
   }
 
+  function renderMotionQcSection(bgId: string, bgFrame: number): void {
+    if (!motionQc) {
+      renderedMotionKey = undefined;
+      tsMotionHost.replaceChildren();
+      tsMotionHost.hidden = true;
+      return;
+    }
+    tsMotionHost.hidden = false;
+    if (!motionQc.ok || motionQc.frames === 0) {
+      renderedMotionKey = undefined;
+      tsMotionHost.replaceChildren();
+      const summary = document.createElement("div");
+      summary.className = "nv-ts-header";
+      summary.style.color = "#f87171";
+      summary.textContent = motionQc.summaryText;
+      if (motionQc.errors.length > 0) summary.title = motionQc.errors.join("\n");
+      tsMotionHost.append(summary);
+      return;
+    }
+    if (
+      renderedMotionKey &&
+      renderedMotionKey.bgId === bgId &&
+      renderedMotionKey.qc === motionQc &&
+      tsMotionHost.contains(renderedMotionKey.svg)
+    ) {
+      updatePowerFdSvgCursor(renderedMotionKey.svg, motionQc.frames, bgFrame);
+      return;
+    }
+    tsMotionHost.replaceChildren();
+    const summary = document.createElement("div");
+    summary.className = "nv-ts-header";
+    summary.setAttribute("data-testid", "nv-motion-fd-summary");
+    summary.textContent = motionQc.summaryText;
+    if (motionQc.warnings.length > 0) {
+      summary.style.color = "#fbbf24";
+      summary.title = [
+        ...(motionQc.sourcePath ? [`Source: /data/${motionQc.sourcePath}`] : []),
+        ...motionQc.warnings.map((w) => `Warning: ${w}`),
+      ].join("\n");
+    } else if (motionQc.sourcePath) {
+      summary.title = `Source: /data/${motionQc.sourcePath}`;
+    }
+    const svg = renderPowerFdSvg(motionQc, bgFrame);
+    renderedMotionKey = { bgId, qc: motionQc, svg };
+    tsMotionHost.append(summary, svg);
+  }
+
+  async function detectMotionSidecarForBackground(): Promise<void> {
+    const gen = ++motionDetectGen;
+    motionQc = undefined;
+    renderedMotionKey = undefined;
+    tsMotionHost.replaceChildren();
+    tsMotionHost.hidden = true;
+    if (disposed || !ready || !nv.volumes.length) return;
+    const bg = nv.volumes[0] as unknown as NiiVueVolumeLike;
+    const bgId = bg.id;
+    const bgFrames = Math.max(1, bg.nFrame4D ?? bg.hdr?.dims?.[4] ?? 1);
+    if (bgFrames <= 1) return;
+    const bgPath = volumeWorkspacePaths.get(bgId);
+    if (!bgPath) return;
+    const candidates = deriveMotionSidecarCandidates(bgPath);
+    if (!candidates.length) return;
+
+    const isStale = () => disposed || gen !== motionDetectGen || nv.volumes[0]?.id !== bgId;
+
+    // Discover matching candidates in priority order; keep track if multiple exist to warn user.
+    const found: { candidate: (typeof candidates)[number]; size?: number; bytes?: Uint8Array }[] = [];
+    for (const candidate of candidates) {
+      if (isStale()) return;
+      if (io.statFile) {
+        try {
+          const st = await io.statFile(candidate.path);
+          if (isStale()) return;
+          found.push({ candidate, size: st.size });
+        } catch {
+          // Candidate does not exist.
+        }
+      } else {
+        try {
+          const bytes = await io.readFile(candidate.path);
+          if (isStale()) return;
+          found.push({ candidate, size: bytes.byteLength, bytes });
+          // Without statFile, stop at first readable candidate to avoid reading extra files.
+          break;
+        } catch {
+          // Candidate does not exist.
+        }
+      }
+    }
+    if (!found.length || isStale()) return;
+
+    const winner = found[0];
+    let text = "";
+    let byteLength = winner.size ?? 0;
+    if (winner.size !== undefined && winner.size > MAX_MOTION_SIDECAR_BYTES) {
+      byteLength = winner.size;
+    } else if (winner.bytes) {
+      byteLength = winner.bytes.byteLength;
+      if (byteLength <= MAX_MOTION_SIDECAR_BYTES) {
+        text = new TextDecoder("utf-8").decode(winner.bytes);
+      }
+    } else {
+      try {
+        const bytes = await io.readFile(winner.candidate.path);
+        if (isStale()) return;
+        byteLength = bytes.byteLength;
+        if (byteLength <= MAX_MOTION_SIDECAR_BYTES) {
+          text = new TextDecoder("utf-8").decode(bytes);
+        }
+      } catch {
+        return;
+      }
+    }
+    if (isStale()) return;
+
+    const res = inspectMotionSidecarText(text, {
+      path: winner.candidate.path,
+      format: winner.candidate.format,
+      byteLength,
+      niftiFrames: bgFrames,
+    });
+    if (found.length > 1) {
+      const others = found.slice(1).map((f) => f.candidate.path).join(", ");
+      res.warnings.push(`Multiple motion sidecars matched; using ${winner.candidate.path} (ignored: ${others}).`);
+    }
+    motionQc = res;
+    if (showPlot4D) {
+      renderMotionQcSection(bgId, backgroundFrame4D());
+    }
+    emitStateChange();
+  }
+
   function refreshTimeSeriesPanel(): void {
     if (!showPlot4D || disposed || !ready) return;
     const series = getTimeSeries();
@@ -1291,6 +1706,7 @@ export function createNiivueViewer(
     if (!series || series.frames <= 1) {
       tsHeader.textContent = "4D Signal: open a 4D volume to plot voxel time-series";
       tsQcHost.hidden = true;
+      tsMotionHost.hidden = true;
       return;
     }
     const bgFrame = backgroundFrame4D();
@@ -1307,6 +1723,7 @@ export function createNiivueViewer(
     if (bg) {
       fmriQcBtn.textContent = fmriQcCache.has(bg.id) ? "Recompute fMRI QC" : "Compute fMRI QC (tSNR/DVARS)";
       renderFmriQcSection(bg.id, bgFrame);
+      renderMotionQcSection(bg.id, bgFrame);
     }
   }
 
@@ -1437,6 +1854,7 @@ export function createNiivueViewer(
       atlasHit: lastAtlasHit,
       atlasMismatch: lastAtlasMismatch,
       dwiInspection,
+      motionQc,
       fmriQc: bgId ? fmriQcCache.get(bgId) : undefined,
       clusters: lastClusters,
     };
@@ -1625,6 +2043,9 @@ export function createNiivueViewer(
         layerSelect.value = String(selectedLayer);
       }
     }
+    if (lastClusters && (count === 0 || !nv.volumes.some((v) => v.id === lastClusters!.volumeId))) {
+      resetClustersUi();
+    }
     const idx = activeVolumeIndex();
     if (idx < 0) return;
     const vol = nv.volumes[idx];
@@ -1720,9 +2141,14 @@ export function createNiivueViewer(
 
   function recordVolumeMetadata(
     vol: { id: string; name?: string; hdr?: { scl_slope?: number; scl_inter?: number } } | undefined,
-    meta: { scaling?: IntensityScaling; effectiveXformCode?: number },
+    meta: { scaling?: IntensityScaling; effectiveXformCode?: number; rawHeader348?: Uint8Array },
   ): void {
     if (!vol) return;
+    if (meta.rawHeader348 && meta.rawHeader348.byteLength >= 348) {
+      volumeRawHeader.set(vol.id, meta.rawHeader348);
+    } else {
+      volumeRawHeader.delete(vol.id);
+    }
     if (typeof meta.effectiveXformCode === "number") {
       volumeXformCode.set(vol.id, meta.effectiveXformCode);
     } else {
@@ -1779,7 +2205,7 @@ export function createNiivueViewer(
 
   async function extractNiftiMetadata(
     bytes: Uint8Array,
-  ): Promise<{ scaling?: IntensityScaling; effectiveXformCode?: number }> {
+  ): Promise<{ scaling?: IntensityScaling; effectiveXformCode?: number; rawHeader348?: Uint8Array }> {
     try {
       let head: Uint8Array | undefined;
       if (bytes.byteLength >= 2 && bytes[0] === 0x1f && bytes[1] === 0x8b) {
@@ -1805,9 +2231,18 @@ export function createNiivueViewer(
         head = bytes.subarray(0, Math.min(bytes.byteLength, 540));
       }
       if (!head) return {};
+      // Copy 348-byte NIfTI-1 header into an independent ArrayBuffer so the full volume buffer can be GC'd.
+      let rawHeader348: Uint8Array | undefined;
+      if (head.byteLength >= 348) {
+        const dv = new DataView(head.buffer, head.byteOffset, 4);
+        if (dv.getInt32(0, true) === 348 || dv.getInt32(0, false) === 348) {
+          rawHeader348 = head.slice(0, 348);
+        }
+      }
       return {
         scaling: parseRawNiftiScaling(head),
         effectiveXformCode: parseRawNiftiEffectiveXformCode(head, useQFormNotSForm()),
+        rawHeader348,
       };
     } catch {
       return {};
@@ -1817,7 +2252,7 @@ export function createNiivueViewer(
   async function resolveRemoteUrl(
     rawUrl: string,
     explicitName?: string,
-  ): Promise<{ url: string; name: string; blobUrl?: string; urlImgData?: string; scaling?: IntensityScaling; effectiveXformCode?: number }> {
+  ): Promise<{ url: string; name: string; blobUrl?: string; urlImgData?: string; scaling?: IntensityScaling; effectiveXformCode?: number; rawHeader348?: Uint8Array }> {
     const url = validateRemoteUrl(rawUrl);
     const name = explicitName ?? baseName(url);
     const lower = name.toLowerCase();
@@ -1854,7 +2289,7 @@ export function createNiivueViewer(
 
   async function resolveLayerUrl(
     layer: NiivueLayerSpec,
-  ): Promise<{ url: string; name: string; blobUrl?: string; urlImgData?: string; scaling?: IntensityScaling; effectiveXformCode?: number }> {
+  ): Promise<{ url: string; name: string; blobUrl?: string; urlImgData?: string; scaling?: IntensityScaling; effectiveXformCode?: number; rawHeader348?: Uint8Array }> {
     const raw = layer.path ?? layer.url ?? "";
     if (!raw) throw new Error("Missing layer path or URL");
     if (layer.url && !layer.path && isRemoteUrl(layer.url)) {
@@ -1895,6 +2330,8 @@ export function createNiivueViewer(
             blobUrl?: string;
             urlImgData?: string;
             scaling?: IntensityScaling;
+            effectiveXformCode?: number;
+            rawHeader348?: Uint8Array;
           }>
         ).value,
     );
@@ -1915,7 +2352,6 @@ export function createNiivueViewer(
     const nextLayer = Math.max(0, Math.min(Math.floor(index), nv.volumes.length - 1));
     if (nextLayer !== selectedLayer) {
       selectedLayer = nextLayer;
-      resetClustersUi();
     }
     syncLayerControls();
     emitStateChange();
@@ -2196,6 +2632,7 @@ export function createNiivueViewer(
       })));
       volumeWorkspacePaths.clear();
       volumeXformCode.clear();
+      volumeRawHeader.clear();
       for (let idx = 0; idx < resolvedVols.length; idx++) {
         const vol = nv.volumes[idx];
         if (vol) {
@@ -2225,9 +2662,13 @@ export function createNiivueViewer(
     resetFmriQcUi();
     resetClustersUi();
     dwiDetectGen++;
+    motionDetectGen++;
+    motionQc = undefined;
+    renderedMotionKey = undefined;
     selectedLayer = Math.max(0, nv.volumes.length - 1);
     syncLayerControls();
     void detectDwiSidecarsForBackground();
+    void detectMotionSidecarForBackground();
     if (bookmark.sliceType) setSliceType(bookmark.sliceType);
     if (bookmark.frame4D !== undefined) setFrame4D(bookmark.frame4D);
     if (bookmark.crosshairMM) applyWorldMM(bookmark.crosshairMM);
@@ -2359,7 +2800,7 @@ export function createNiivueViewer(
     return run;
   }
 
-  async function addOverlay(layer: NiivueLayerSpec): Promise<void> {
+  async function addOverlay(layer: NiivueLayerSpec, opts?: { preserveSelectedLayer?: boolean }): Promise<void> {
     if (disposed || !ready) return;
     const resolved = await resolveLayerUrl(layer);
     try {
@@ -2375,9 +2816,11 @@ export function createNiivueViewer(
         ...(layer.cal_max !== undefined ? { cal_max: layer.cal_max } : {}),
       });
       if (!disposed) {
-        selectedLayer = nv.volumes.length - 1;
-        resetClustersUi();
-        const added = nv.volumes[selectedLayer];
+        const addedIdx = nv.volumes.length - 1;
+        if (!opts?.preserveSelectedLayer) {
+          selectedLayer = addedIdx;
+        }
+        const added = nv.volumes[addedIdx];
         if (added && layer.path && !isRemoteUrl(layer.path)) {
           volumeWorkspacePaths.set(added.id, normalizeWorkspacePath(layer.path));
         }
@@ -2700,6 +3143,7 @@ export function createNiivueViewer(
       }
       syncLayerControls();
       void detectDwiSidecarsForBackground();
+      void detectMotionSidecarForBackground();
       if (bannerEl && !bannerEl.classList.contains("nv-banner-error")) bannerEl.hidden = true;
       if (!currentCrosshair) {
         const parts: string[] = [];
@@ -2722,6 +3166,9 @@ export function createNiivueViewer(
     resetFmriQcUi();
     resetClustersUi();
     dwiDetectGen++;
+    motionDetectGen++;
+    motionQc = undefined;
+    renderedMotionKey = undefined;
     stopCinePlayback();
     disposed = true;
     ready = false;
@@ -2773,7 +3220,10 @@ export function createNiivueViewer(
     getTimeSeries,
     computeFmriQc,
     computeClusters,
+    applyClusterThresholdToDisplay,
+    saveClusterMask,
     getDwiInspection: () => dwiInspection,
+    getMotionQc: () => motionQc,
     setCrosshairSync,
     setCrosshairMM,
     setVoxel,

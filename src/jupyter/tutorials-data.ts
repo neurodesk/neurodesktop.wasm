@@ -516,6 +516,169 @@ ax.legend(fontsize=8)
 plt.tight_layout()
 plt.show()`),
       ]);
+    case "motion-fd-cluster-rois":
+      return makeNotebook("python", [
+        nbCell("markdown", `# 09 · 6-DOF Head Motion (Power FD) & Cluster ROI Masks (Pyodide)\n\nThis completely offline Pyodide tutorial (no Linux VM or \`piplite\` needed!) generates a BIDS mini-dataset in \`/data/motion_clusters_demo/\`:\n\n1. **4D BOLD fMRI** (\`sub-01_task-rest_bold.nii.gz\`) paired with an **FSL MCFLIRT 6-DOF motion file** (\`sub-01_task-rest_bold.par\`) containing deterministic head-motion spikes at frames 9 and 14 — inspectable in **NiiVue → 4D Plot** (synchronized DVARS + Power FD trace) and **BIDS Cohort Summary → 4D fMRI/DWI QC**.\n2. **3D Z-stat map** (\`sub-01_task-motor_stat-z_statmap.nii.gz\`) plus its ranked **INT16 cluster parcellation mask** (\`*_clusters_dseg.nii.gz\`, \`intent_code=1002\`) and BIDS LUT (\`*_clusters_dseg.tsv\`). Note: masks exported from subject-level stat maps auto-pair in Cohort \`dseg_all_labels\`, whereas group-level stat masks do not auto-pair with individual subject scans.`),
+        nbCell("code", `import gzip, json, os, struct
+import numpy as np
+
+root = "/drive/motion_clusters_demo" if os.path.isdir("/drive") else "motion_clusters_demo"
+func_dir = f"{root}/sub-01/func"
+os.makedirs(func_dir, exist_ok=True)
+with open(f"{root}/dataset_description.json", "w") as f:
+    json.dump({"Name": "Neurodesk Motion FD & Cluster ROI Demo", "BIDSVersion": "1.9.0"}, f, indent=2)
+with open(f"{root}/participants.tsv", "w") as f:
+    f.write("participant_id\\tgroup\\n")
+    f.write("sub-01\\tcontrol\\n")
+
+def write_nifti1_gz(path, arr, zooms=(3.0, 3.0, 3.0, 2.0), origin=(-18.0, -18.0, -18.0), datatype=16, intent_code=0):
+    hdr = bytearray(352)
+    struct.pack_into("<i", hdr, 0, 348)
+    ndim = arr.ndim
+    dims = [ndim] + list(arr.shape) + [1] * (7 - ndim)
+    struct.pack_into("<8h", hdr, 40, *dims)
+    bitpix = 16 if datatype == 4 else 32
+    struct.pack_into("<hhh", hdr, 68, intent_code, datatype, bitpix)
+    pix = [1.0] + list(zooms[:ndim]) + [0.0] * (7 - ndim)
+    struct.pack_into("<8f", hdr, 76, *pix)
+    struct.pack_into("<fff", hdr, 108, 352.0, 1.0, 0.0)
+    hdr[123] = 2 | (8 if ndim == 4 else 0)  # mm (+ sec if 4D)
+    struct.pack_into("<hh", hdr, 252, 0, 1)  # sform_code = 1
+    struct.pack_into("<4f", hdr, 280, zooms[0], 0.0, 0.0, origin[0])
+    struct.pack_into("<4f", hdr, 296, 0.0, zooms[1], 0.0, origin[1])
+    struct.pack_into("<4f", hdr, 312, 0.0, 0.0, zooms[2], origin[2])
+    hdr[344:348] = b"n+1\\x00"
+    dtype = "<i2" if datatype == 4 else "<f4"
+    payload = np.asfortranarray(arr, dtype=dtype).tobytes(order="F")
+    with gzip.open(path, "wb") as gz:
+        gz.write(hdr)
+        gz.write(payload)
+
+# 1. Synthetic 4D BOLD (12x12x12x20) + paired MCFLIRT .par with motion spikes at frames 9 & 14
+rng = np.random.default_rng(42)
+xx, yy, zz = np.ogrid[:12, :12, :12]
+brain = ((xx - 6) ** 2 + (yy - 6) ** 2 + (zz - 6) ** 2) <= 18
+bold = np.zeros((12, 12, 12, 20), dtype=np.float32)
+par_rows = np.zeros((20, 6), dtype=np.float64)
+for t in range(20):
+    frame = np.zeros((12, 12, 12), dtype=np.float32)
+    frame[brain] = 900.0 + rng.normal(0.0, 10.0, size=int(brain.sum())).astype(np.float32)
+    if t == 9:
+        frame[brain] += 160.0
+        par_rows[t] = [0.006, 0.004, 0.002, 0.45, -0.25, 0.15]  # FD ~ 1.45 mm
+    elif t == 14:
+        frame[brain] -= 140.0
+        par_rows[t] = [-0.004, 0.005, -0.003, -0.30, 0.40, -0.10]  # FD ~ 1.40 mm
+    elif t > 0:
+        par_rows[t] = [0.0002 * (t % 3), -0.0001 * (t % 2), 0.0, 0.03 * (t % 2), -0.02, 0.01]
+    bold[..., t] = frame
+
+bold_path = f"{func_dir}/sub-01_task-rest_bold.nii.gz"
+par_path = f"{func_dir}/sub-01_task-rest_bold.par"
+write_nifti1_gz(bold_path, bold, zooms=(3.0, 3.0, 3.0, 2.0), datatype=16)
+with open(par_path, "w") as f:
+    for r in par_rows:
+        f.write("  ".join(f"{v:.6f}" for v in r) + "\\n")
+
+# 2. Synthetic 3D Z-stat map (2 positive clusters + 1 negative cluster)
+zmap = np.zeros((12, 12, 12), dtype=np.float32)
+zmap[3:6, 4:7, 4:7] = 3.4
+zmap[4, 5, 5] = 6.2   # Cluster #1 (+, 27 voxels)
+zmap[7:9, 7:9, 5:7] = 2.8
+zmap[8, 8, 6] = 4.5   # Cluster #3 (+, 8 voxels, |peak|=4.5)
+zmap[3:5, 7:9, 3:5] = -3.0
+zmap[4, 8, 4] = -5.1  # Cluster #2 (-, 8 voxels, |peak|=5.1)
+stat_path = f"{func_dir}/sub-01_task-motor_stat-z_statmap.nii.gz"
+write_nifti1_gz(stat_path, zmap, zooms=(3.0, 3.0, 3.0), datatype=16)
+print("Saved:", bold_path)
+print("Saved:", par_path)
+print("Saved:", stat_path)`),
+        nbCell("code", `import gzip, os, struct
+import numpy as np
+from scipy import ndimage
+import matplotlib.pyplot as plt
+
+root = "/drive/motion_clusters_demo" if os.path.isdir("/drive") else "motion_clusters_demo"
+func_dir = f"{root}/sub-01/func"
+
+def read_nifti1_gz(path):
+    with gzip.open(path, "rb") as gz:
+        raw = gz.read()
+    dims = struct.unpack_from("<8h", raw, 40)
+    ndim = dims[0]
+    shape = dims[1 : 1 + ndim]
+    datatype = struct.unpack_from("<h", raw, 70)[0]
+    vox_off = int(struct.unpack_from("<f", raw, 108)[0])
+    srow = [struct.unpack_from("<4f", raw, 280 + 16 * r) for r in range(3)]
+    affine = np.vstack([srow, [0.0, 0.0, 0.0, 1.0]])
+    dtype = "<i2" if datatype == 4 else "<f4"
+    arr = np.frombuffer(raw, dtype=dtype, offset=vox_off).reshape(shape, order="F").astype(np.float64)
+    return arr, affine
+
+# 1. Power (2012) Framewise Displacement (50 mm radius sphere, exact match to motion-core.ts)
+par = np.loadtxt(f"{func_dir}/sub-01_task-rest_bold.par")
+diff = np.abs(np.diff(par, axis=0))
+fd = np.zeros(len(par), dtype=np.float64)
+fd[1:] = diff[:, 3:6].sum(axis=1) + 50.0 * diff[:, 0:3].sum(axis=1)
+mean_fd = float(np.mean(fd[1:]))
+max_fd = float(np.max(fd[1:]))
+scrub_frames = [int(t) for t in range(1, len(fd)) if fd[t] > 0.5]
+pct_over = 100.0 * len(scrub_frames) / max(1, len(fd) - 1)
+print(f"Power FD (MCFLIRT .par) | mean={mean_fd:.3f} mm | max={max_fd:.3f} mm | >0.5 mm: {len(scrub_frames)}/{len(fd)-1} ({pct_over:.1f}%) | scrub={scrub_frames}")
+
+# 2. Build ranked 1..K INT16 cluster parcellation mask & BIDS *_clusters_dseg.tsv LUT
+zmap, aff = read_nifti1_gz(f"{func_dir}/sub-01_task-motor_stat-z_statmap.nii.gz")
+struct26 = ndimage.generate_binary_structure(3, 3)
+clusters = []
+for sign, mask in (("pos", zmap >= 2.3), ("neg", zmap <= -2.3)):
+    lbl, n = ndimage.label(mask, structure=struct26)
+    for cid in range(1, n + 1):
+        vox = lbl == cid
+        coords = np.argwhere(vox)
+        if len(coords) < 5:
+            continue
+        vals = zmap[vox]
+        p_idx = int(np.argmax(np.abs(vals)))
+        ijk = coords[p_idx]
+        mm = (aff @ np.array([ijk[0], ijk[1], ijk[2], 1.0]))[:3]
+        clusters.append((len(coords), float(vals[p_idx]), sign, mm, vox))
+
+clusters.sort(key=lambda c: (-c[0], -abs(c[1])))
+dseg = np.zeros(zmap.shape, dtype=np.int16)
+lut_lines = ["index\\tname\\tsign\\tvoxels\\tpeak_val\\tpeak_x_mm\\tpeak_y_mm\\tpeak_z_mm"]
+for rank, (cnt, peak, sign, mm, vox) in enumerate(clusters, 1):
+    dseg[vox] = rank
+    lut_lines.append(f"{rank}\\tcluster_{rank:03d}_{sign}\\t{sign}\\t{cnt}\\t{peak}\\t{mm[0]}\\t{mm[1]}\\t{mm[2]}")
+
+dseg_path = f"{func_dir}/sub-01_task-motor_stat-z_statmap_clusters_dseg.nii.gz"
+lut_path = f"{func_dir}/sub-01_task-motor_stat-z_statmap_clusters_dseg.tsv"
+write_nifti1_gz(dseg_path, dseg, zooms=(3.0, 3.0, 3.0), datatype=4, intent_code=1002)
+with open(lut_path, "w") as f:
+    f.write("\\n".join(lut_lines) + "\\n")
+print(f"Exported cluster parcellation: {dseg_path} ({len(clusters)} labels) + {lut_path}")
+
+# 3. Extract BOLD ROI time-series inside Cluster #1 before vs after FD > 0.5 mm scrubbing
+bold, _ = read_nifti1_gz(f"{func_dir}/sub-01_task-rest_bold.nii.gz")
+roi1_ts = bold[dseg == 1].mean(axis=0)
+clean_mask = fd <= 0.5
+print(f"Cluster #1 ROI BOLD SD: raw={np.std(roi1_ts, ddof=0):.2f} -> scrubbed (FD<=0.5 mm)={np.std(roi1_ts[clean_mask], ddof=0):.2f}")
+
+fig, (ax1, ax2) = plt.subplots(2, 1, figsize=(7.0, 4.4), sharex=True)
+t_idx = np.arange(len(fd))
+ax1.plot(t_idx, fd, marker="o", lw=1.4, color="#3b82f6", label="Power FD (mm)")
+ax1.axhline(0.5, color="#f97316", ls="--", lw=1.0, label="Scrub threshold (0.5 mm)")
+ax1.set_ylabel("FD (mm)")
+ax1.set_title("Power (2012) Framewise Displacement & Cluster #1 ROI BOLD")
+ax1.legend(fontsize=8)
+ax2.plot(t_idx, roi1_ts, marker="o", lw=1.3, color="#10b981", label="Cluster #1 Mean BOLD")
+for sf in scrub_frames:
+    ax2.axvline(sf, color="#ef4444", ls=":", lw=1.0, alpha=0.8)
+ax2.set_xlabel("Frame")
+ax2.set_ylabel("Signal (a.u.)")
+ax2.legend(fontsize=8)
+plt.tight_layout()
+plt.show()`),
+      ]);
     default:
       throw new Error(`Unknown tutorial "${id}"`);
   }

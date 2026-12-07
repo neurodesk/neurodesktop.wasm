@@ -23,6 +23,8 @@ import {
   ELECTRODE_2D_COORDS,
   filterContiguousFiniteRuns,
   filterContextMarginSec,
+  formatErpCsv,
+  formatWelchPsdCsv,
   LosslessBidsChannelsModel,
   LosslessBidsEventsModel,
   MAX_BIDS_CHANNELS_BYTES,
@@ -251,6 +253,7 @@ export class EegViewerWidget extends Widget {
   private readonly _erpTopoSourceSelect: HTMLSelectElement;
   private readonly _erpTopoLatencyInput: HTMLInputElement;
   private readonly _erpTopoLatencyLabel: HTMLSpanElement;
+  private readonly _analysisCsvBtn: HTMLButtonElement;
   private readonly _psdMetaEl: HTMLSpanElement;
   private readonly _psdCanvas: HTMLCanvasElement;
   private readonly _eventsDrawer: HTMLDivElement;
@@ -300,11 +303,13 @@ export class EegViewerWidget extends Widget {
   private _erpCompareTrialType = "";
   private _erpRejectUv = 150;
   private _lastPsd: WelchPsdResult | undefined;
+  private _lastPsdMeta: { channelLabel: string } | undefined;
   private _lastStft: StftSpectrogramResult | undefined;
   private _lastTopomap: TopomapGridResult | undefined;
   private _lastErp: ErpResult | undefined;
   private _lastErpB: ErpResult | undefined;
   private _lastErpDiff: ErpDifferenceResult | undefined;
+  private _lastErpMeta: { channelLabel: string; conditionALabel: string; conditionBLabel?: string } | undefined;
   private readonly _erpCache = new Map<string, ErpResult>();
   private readonly _erpTopoCache = new Map<string, JointMultiChannelErpResult>();
   private _erpTopoEnabled = false;
@@ -600,6 +605,13 @@ export class EegViewerWidget extends Widget {
     this._psdChannelSelect.style.cssText = SELECT_CSS;
     this._psdChannelSelect.addEventListener("change", () => {
       this._psdChannelId = this._psdChannelSelect.value;
+      this._lastPsd = undefined;
+      this._lastPsdMeta = undefined;
+      this._lastErp = undefined;
+      this._lastErpB = undefined;
+      this._lastErpDiff = undefined;
+      this._lastErpMeta = undefined;
+      this._syncAnalysisCsvButton();
       void this._renderWindow();
     });
     this._topoBandSelect = document.createElement("select");
@@ -624,6 +636,11 @@ export class EegViewerWidget extends Widget {
       if (!this._erpTrialType || this._erpCompareTrialType === this._erpTrialType) {
         this._erpCompareTrialType = "";
       }
+      this._lastErp = undefined;
+      this._lastErpB = undefined;
+      this._lastErpDiff = undefined;
+      this._lastErpMeta = undefined;
+      this._syncAnalysisCsvButton();
       this._refreshErpTrialOptions();
       void this._renderWindow();
     });
@@ -635,6 +652,11 @@ export class EegViewerWidget extends Widget {
     this._erpCompareSelect.disabled = true;
     this._erpCompareSelect.addEventListener("change", () => {
       this._erpCompareTrialType = this._erpCompareSelect.value;
+      this._lastErp = undefined;
+      this._lastErpB = undefined;
+      this._lastErpDiff = undefined;
+      this._lastErpMeta = undefined;
+      this._syncAnalysisCsvButton();
       void this._renderWindow();
     });
     this._erpRejectSelect = document.createElement("select");
@@ -654,6 +676,11 @@ export class EegViewerWidget extends Widget {
     }
     this._erpRejectSelect.addEventListener("change", () => {
       this._erpRejectUv = Number(this._erpRejectSelect.value) || 0;
+      this._lastErp = undefined;
+      this._lastErpB = undefined;
+      this._lastErpDiff = undefined;
+      this._lastErpMeta = undefined;
+      this._syncAnalysisCsvButton();
       void this._renderWindow();
     });
     this._erpTopoBtn = document.createElement("button");
@@ -666,6 +693,7 @@ export class EegViewerWidget extends Widget {
       this._erpTopoEnabled = !this._erpTopoEnabled;
       this._erpTopoLatencyUserPinned = false;
       this._syncErpTopoControlsVisibility();
+      this._syncAnalysisCsvButton();
       if (this._erpTopoEnabled) {
         void this._renderWindow();
       } else {
@@ -709,6 +737,14 @@ export class EegViewerWidget extends Widget {
     this._erpTopoLatencyLabel = document.createElement("span");
     this._erpTopoLatencyLabel.setAttribute("data-testid", "nd-eeg-erp-topo-latency-val");
     this._erpTopoLatencyLabel.style.cssText = "color:#cfd5e0;font-family:ui-monospace,Menlo,monospace;display:none;";
+    this._analysisCsvBtn = document.createElement("button");
+    this._analysisCsvBtn.type = "button";
+    this._analysisCsvBtn.textContent = "Export CSV";
+    this._analysisCsvBtn.title = "Download current Welch PSD or ERP table as RFC-4180 CSV";
+    this._analysisCsvBtn.setAttribute("data-testid", "nd-eeg-analysis-csv");
+    this._analysisCsvBtn.style.cssText = `${BTN_CSS}display:none;`;
+    this._analysisCsvBtn.disabled = true;
+    this._analysisCsvBtn.addEventListener("click", () => this._downloadAnalysisCsv());
     this._psdMetaEl = document.createElement("span");
     this._psdMetaEl.style.cssText = "color:#9aa1ad;";
     psdBar.append(
@@ -722,6 +758,7 @@ export class EegViewerWidget extends Widget {
       this._erpTopoSourceSelect,
       this._erpTopoLatencyInput,
       this._erpTopoLatencyLabel,
+      this._analysisCsvBtn,
       this._psdMetaEl,
     );
 
@@ -980,6 +1017,7 @@ export class EegViewerWidget extends Widget {
     this._erpCompareSelect.style.display = this._analysisMode === "erp" ? "" : "none";
     this._erpRejectSelect.style.display = this._analysisMode === "erp" ? "" : "none";
     this._syncErpTopoControlsVisibility();
+    this._syncAnalysisCsvButton();
     this._drawerTitleEl.textContent =
       this._analysisMode === "stft"
         ? "STFT Spectrogram (dB µV²/Hz)"
@@ -995,12 +1033,15 @@ export class EegViewerWidget extends Widget {
       void this._renderWindow();
     } else {
       this._lastPsd = undefined;
+      this._lastPsdMeta = undefined;
       this._lastStft = undefined;
       this._lastTopomap = undefined;
       this._lastErp = undefined;
       this._lastErpB = undefined;
       this._lastErpDiff = undefined;
+      this._lastErpMeta = undefined;
       this._lastErpTopomap = undefined;
+      this._syncAnalysisCsvButton();
       this.node.dataset.eegState = JSON.stringify(this._exportState());
       this._drawCurrent();
     }
@@ -2231,11 +2272,13 @@ export class EegViewerWidget extends Widget {
       this._lastErp = undefined;
       this._lastErpB = undefined;
       this._lastErpDiff = undefined;
+      this._lastErpMeta = undefined;
       this._psdMetaEl.textContent = "Select a voltage EEG channel to compute event-locked ERP.";
       this._drawErp();
       return;
     }
 
+    const trialTypeA = this._erpTrialType;
     const baseCacheKey = [
       this._path,
       deriv.id,
@@ -2250,11 +2293,11 @@ export class EegViewerWidget extends Widget {
       rec.markers.length,
     ].join("|");
 
-    const erpA = await this._computeSingleConditionErp(gen, rec, deriv, this._erpTrialType, baseCacheKey);
+    const erpA = await this._computeSingleConditionErp(gen, rec, deriv, trialTypeA, baseCacheKey);
     if (!erpA || gen !== this._renderGen || this.isDisposed || this._analysisMode !== "erp") return;
 
     const compareB =
-      this._erpTrialType && this._erpCompareTrialType && this._erpCompareTrialType !== this._erpTrialType
+      trialTypeA && this._erpCompareTrialType && this._erpCompareTrialType !== trialTypeA
         ? this._erpCompareTrialType
         : "";
     let erpB: ErpResult | undefined;
@@ -2268,6 +2311,11 @@ export class EegViewerWidget extends Widget {
     this._lastErp = erpA;
     this._lastErpB = erpB;
     this._lastErpDiff = erpDiff;
+    this._lastErpMeta = {
+      channelLabel: deriv.label,
+      conditionALabel: trialTypeA || "All events",
+      conditionBLabel: compareB || undefined,
+    };
 
     if (this._erpTopoEnabled) {
       await this._updateErpTopomap(gen, rec, compareB, baseCacheKey);
@@ -2276,6 +2324,7 @@ export class EegViewerWidget extends Widget {
       this._lastErpTopomap = undefined;
     }
     this._syncErpTopoControlsVisibility();
+    this._syncAnalysisCsvButton();
 
     if (compareB && erpB) {
       const aPart = erpA.available
@@ -2571,7 +2620,52 @@ export class EegViewerWidget extends Widget {
     }
   }
 
+  private _syncAnalysisCsvButton(): void {
+    const isPsd = this._analysisMode === "psd";
+    const isErp = this._analysisMode === "erp";
+    this._analysisCsvBtn.style.display = isPsd || isErp ? "" : "none";
+    if (isPsd) {
+      this._analysisCsvBtn.textContent = "PSD CSV";
+      this._analysisCsvBtn.disabled = !(this._lastPsd && !this._lastPsd.insufficientData && this._lastPsd.freqs.length > 0);
+    } else if (isErp) {
+      this._analysisCsvBtn.textContent = "ERP CSV";
+      this._analysisCsvBtn.disabled = !(this._lastErp && this._lastErp.available && this._lastErp.timesMs.length > 0);
+    } else {
+      this._analysisCsvBtn.disabled = true;
+    }
+  }
+
+  private _downloadAnalysisCsv(): void {
+    let csv = "";
+    let filename = "eeg_analysis.csv";
+    if (this._analysisMode === "psd" && this._lastPsd && !this._lastPsd.insufficientData) {
+      const chLabel = this._lastPsdMeta?.channelLabel || "EEG";
+      csv = formatWelchPsdCsv(this._lastPsd, { channelLabel: chLabel });
+      filename = `psd_${chLabel.replace(/[^A-Za-z0-9._-]+/g, "_")}.csv`;
+    } else if (this._analysisMode === "erp" && this._lastErp && this._lastErp.available) {
+      const chLabel = this._lastErpMeta?.channelLabel || "EEG";
+      csv = formatErpCsv(this._lastErp, {
+        channelLabel: chLabel,
+        conditionALabel: this._lastErpMeta?.conditionALabel || "All events",
+        erpB: this._lastErpB,
+        conditionBLabel: this._lastErpMeta?.conditionBLabel,
+        diff: this._lastErpDiff,
+      });
+      filename = `erp_${chLabel.replace(/[^A-Za-z0-9._-]+/g, "_")}.csv`;
+    } else {
+      return;
+    }
+    const blob = new Blob([csv], { type: "text/csv;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = filename;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }
+
   private _drawErp(): void {
+    this._syncAnalysisCsvButton();
     const rect = this._psdCanvas.getBoundingClientRect();
     const cssW = Math.max(200, Math.floor(rect.width));
     const cssH = Math.max(100, Math.floor(rect.height));
@@ -3091,6 +3185,7 @@ export class EegViewerWidget extends Widget {
     const deriv = this._derivations.find((d) => d.id === this._psdChannelId);
     if (!deriv || !deriv.isVoltage || !deriv.isEegEligible) {
       this._lastPsd = undefined;
+      this._lastPsdMeta = undefined;
       this._psdMetaEl.textContent = "Select a voltage EEG channel to compute PSD.";
       this._drawPsd();
       return;
@@ -3101,6 +3196,7 @@ export class EegViewerWidget extends Widget {
       deriv.sampleRate,
     );
     this._lastPsd = psd;
+    this._lastPsdMeta = { channelLabel: deriv.label };
     const filterNote =
       this._filter.highPassHz || this._filter.lowPassHz || this._filter.notchHz
         ? `filtered (HP ${this._filter.highPassHz || "off"}, LP ${this._filter.lowPassHz || "off"}, Notch ${this._filter.notchHz || "off"})`
@@ -3121,6 +3217,7 @@ export class EegViewerWidget extends Widget {
   }
 
   private _drawPsd(): void {
+    this._syncAnalysisCsvButton();
     const rect = this._psdCanvas.getBoundingClientRect();
     const cssW = Math.max(200, Math.floor(rect.width));
     const cssH = Math.max(100, Math.floor(rect.height));

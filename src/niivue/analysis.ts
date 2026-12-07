@@ -1138,3 +1138,168 @@ export function updateDvarsSvgCursor(
   cursor.setAttribute("x1", cx.toFixed(1));
   cursor.setAttribute("x2", cx.toFixed(1));
 }
+
+export {
+  computePowerFd,
+  DEFAULT_FD_SCRUB_THRESHOLD_MM,
+  deriveMotionSidecarCandidates,
+  inspectMotionSidecarText,
+  MAX_MOTION_SIDECAR_BYTES,
+  parseBidsConfoundsTsv,
+  parseMcflirtParText,
+  parseMotionSidecarText,
+  POWER_FD_RADIUS_MM,
+  STRICT_FD_THRESHOLD_MM,
+  type Motion6DofRow,
+  type MotionSidecarCandidate,
+  type MotionSidecarFormat,
+  type ParsedMotionSidecar,
+  type PowerFdResult,
+} from "../../jupyter/src/motion-core.ts";
+import type { PowerFdResult } from "../../jupyter/src/motion-core.ts";
+
+/** Renders a Power (2012) Framewise Displacement (FD) trace aligned to frame indices `0..frames-1`. */
+export function renderPowerFdSvg(
+  qc: PowerFdResult,
+  currentFrame: number,
+  width = 360,
+  height = 88,
+): SVGSVGElement {
+  const ns = "http://www.w3.org/2000/svg";
+  const svg = document.createElementNS(ns, "svg");
+  svg.setAttribute("viewBox", `0 0 ${width} ${height}`);
+  svg.setAttribute("width", "100%");
+  svg.setAttribute("height", String(height));
+  svg.setAttribute("data-testid", "nv-motion-fd-svg");
+  svg.style.display = "block";
+  svg.style.background = "#0f1116";
+  svg.style.borderRadius = "4px";
+  svg.style.marginTop = "4px";
+
+  const padL = 44;
+  const padR = 10;
+  const padT = 8;
+  const padB = 18;
+  const plotW = Math.max(10, width - padL - padR);
+  const plotH = Math.max(10, height - padT - padB);
+
+  let maxData = 0;
+  for (let i = 0; i < qc.fd.length; i++) {
+    const v = qc.fd[i];
+    if (Number.isFinite(v) && v > maxData) maxData = v;
+  }
+  const yMax = Math.max(maxData, qc.scrubThresholdMm * 1.2, 0.6) * 1.08;
+  const n = Math.max(1, qc.frames);
+  const xForFrame = (frame: number) =>
+    n <= 1 ? padL : padL + (Math.max(0, Math.min(n - 1, frame)) / Math.max(1, n - 1)) * plotW;
+  const yForVal = (val: number) => padT + (1 - Math.max(0, Math.min(1, val / yMax))) * plotH;
+
+  const axis = document.createElementNS(ns, "path");
+  axis.setAttribute("d", `M${padL},${padT} V${padT + plotH} H${padL + plotW}`);
+  axis.setAttribute("stroke", "#475569");
+  axis.setAttribute("fill", "none");
+  axis.setAttribute("stroke-width", "1");
+  svg.append(axis);
+
+  // Dashed 0.5 mm scrub threshold line.
+  const ty = yForVal(qc.scrubThresholdMm);
+  const threshLine = document.createElementNS(ns, "line");
+  threshLine.setAttribute("x1", String(padL));
+  threshLine.setAttribute("x2", String(padL + plotW));
+  threshLine.setAttribute("y1", ty.toFixed(1));
+  threshLine.setAttribute("y2", ty.toFixed(1));
+  threshLine.setAttribute("stroke", "#f97316");
+  threshLine.setAttribute("stroke-dasharray", "3 2");
+  threshLine.setAttribute("stroke-width", "1");
+  svg.append(threshLine);
+
+  // Break polyline across NaN gaps so missing confounds rows are visibly discontinuous.
+  let d = "";
+  let inRun = false;
+  for (let t = 0; t < qc.fd.length; t++) {
+    const v = qc.fd[t];
+    if (!Number.isFinite(v)) {
+      inRun = false;
+      continue;
+    }
+    const x = xForFrame(t).toFixed(1);
+    const y = yForVal(v).toFixed(1);
+    d += inRun ? ` L${x},${y}` : ` M${x},${y}`;
+    inRun = true;
+  }
+  if (d) {
+    const path = document.createElementNS(ns, "path");
+    path.setAttribute("d", d.trim());
+    path.setAttribute("fill", "none");
+    path.setAttribute("stroke", "#60a5fa");
+    path.setAttribute("stroke-width", "1.4");
+    svg.append(path);
+  }
+
+  for (const frame of qc.scrubFrames) {
+    const v = qc.fd[frame];
+    if (!Number.isFinite(v)) continue;
+    const dot = document.createElementNS(ns, "circle");
+    dot.setAttribute("cx", xForFrame(frame).toFixed(1));
+    dot.setAttribute("cy", yForVal(v).toFixed(1));
+    dot.setAttribute("r", "2.6");
+    dot.setAttribute("fill", "#ef4444");
+    svg.append(dot);
+  }
+
+  const cursor = document.createElementNS(ns, "line");
+  cursor.setAttribute("data-fd-cursor", "1");
+  cursor.setAttribute("y1", String(padT));
+  cursor.setAttribute("y2", String(padT + plotH));
+  cursor.setAttribute("stroke", "#facc15");
+  cursor.setAttribute("stroke-width", "1.2");
+  if (currentFrame >= 0 && currentFrame < qc.frames) {
+    const cx = xForFrame(currentFrame).toFixed(1);
+    cursor.setAttribute("x1", cx);
+    cursor.setAttribute("x2", cx);
+  } else {
+    cursor.setAttribute("x1", String(padL));
+    cursor.setAttribute("x2", String(padL));
+    cursor.setAttribute("display", "none");
+  }
+  svg.append(cursor);
+
+  const label = (txt: string, x: number, y: number, anchor: "start" | "end") => {
+    const t = document.createElementNS(ns, "text");
+    t.textContent = txt;
+    t.setAttribute("x", String(x));
+    t.setAttribute("y", String(y));
+    t.setAttribute("fill", "#94a3b8");
+    t.setAttribute("font-size", "9");
+    t.setAttribute("text-anchor", anchor);
+    svg.append(t);
+  };
+  label(`${yMax.toFixed(2)}`, padL - 4, padT + 7, "end");
+  label("0 mm", padL - 4, padT + plotH, "end");
+  label(`Power FD (mm, t=0..${Math.max(0, qc.frames - 1)}, thresh=${qc.scrubThresholdMm})`, padL + plotW, height - 4, "end");
+
+  return svg;
+}
+
+/** Updates only the frame cursor line inside an already-rendered Power FD SVG (O(1), zero DOM rebuild). */
+export function updatePowerFdSvgCursor(
+  svg: SVGSVGElement,
+  frames: number,
+  currentFrame: number,
+  width = 360,
+): void {
+  const cursor = svg.querySelector("line[data-fd-cursor]");
+  if (!cursor) return;
+  if (currentFrame < 0 || currentFrame >= frames) {
+    cursor.setAttribute("display", "none");
+    return;
+  }
+  const padL = 44;
+  const padR = 10;
+  const plotW = Math.max(10, width - padL - padR);
+  const n = Math.max(1, frames);
+  const cx = n <= 1 ? padL : padL + (Math.max(0, Math.min(n - 1, currentFrame)) / Math.max(1, n - 1)) * plotW;
+  cursor.removeAttribute("display");
+  cursor.setAttribute("x1", cx.toFixed(1));
+  cursor.setAttribute("x2", cx.toFixed(1));
+}

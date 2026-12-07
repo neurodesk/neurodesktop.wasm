@@ -45,6 +45,18 @@ function buildSummaryBars(result: CohortSummaryResult): { title: string; bars: C
     }));
     return { title: "4D fMRI Mean Foreground tSNR", bars };
   }
+  if (result.maskMode === "eeg_bids_qc") {
+    const eegRows = result.rows.filter(
+      (r) => r.included && r.eegRecordedDurationSec !== undefined && Number.isFinite(r.eegRecordedDurationSec),
+    );
+    const bars: ChartBar[] = eegRows.slice(0, 16).map((r) => ({
+      label: r.participantId || r.scanPath.split("/").pop() || "eeg",
+      mean: r.eegRecordedDurationSec!,
+      std: 0,
+      n: 1,
+    }));
+    return { title: "BIDS EEG Recorded Duration (s)", bars };
+  }
   const included = result.rows.filter((r) => r.included && Number.isFinite(r.mean));
   if (included.length === 0) return { title: "Group / ROI Summary", bars: [] };
 
@@ -209,6 +221,7 @@ export function buildCohortReportHtml(
   const truncatedTable = result.rows.length > maxRows;
 
   const is4dQc = result.maskMode === "fmri_dwi_4d_qc";
+  const isEegQc = result.maskMode === "eeg_bids_qc";
   const headers = is4dQc
     ? [
         "Participant",
@@ -220,25 +233,42 @@ export function buildCohortReportHtml(
         "Mean tSNR",
         "DVARS Med",
         "Spikes",
+        "Mean FD (mm)",
+        "FD>0.5%",
         "DWI Shells",
         "DWI Status",
         ...result.participantsColumns,
         "Reason",
       ]
-    : [
-        "Participant",
-        "Scan",
-        ...(includeRoiCols ? ["ROI Label", "ROI Name"] : []),
-        "QC",
-        "Included",
-        "Vol (mm³)",
-        "Mean",
-        "SD (ddof=0)",
-        "Median",
-        "IQR",
-        ...result.participantsColumns,
-        "Reason",
-      ];
+    : isEegQc
+      ? [
+          "Participant",
+          "Recording",
+          "Format",
+          "Ch (Bad)",
+          "Fs (Hz)",
+          "Dur / Span (s)",
+          "Events",
+          "Trial Types",
+          "QC",
+          "Included",
+          ...result.participantsColumns,
+          "Warnings / Reason",
+        ]
+      : [
+          "Participant",
+          "Scan",
+          ...(includeRoiCols ? ["ROI Label", "ROI Name"] : []),
+          "QC",
+          "Included",
+          "Vol (mm³)",
+          "Mean",
+          "SD (ddof=0)",
+          "Median",
+          "IQR",
+          ...result.participantsColumns,
+          "Reason",
+        ];
 
   const theadHtml = `<tr>${headers.map((h) => `<th>${escapeCohortHtml(h)}</th>`).join("")}</tr>`;
   const tbodyHtml = displayRows
@@ -256,27 +286,50 @@ export function buildCohortReportHtml(
             r.dvarsSpikeCount !== undefined
               ? (r.dvarsSpikeFrames ? `${r.dvarsSpikeCount} [${r.dvarsSpikeFrames}]` : String(r.dvarsSpikeCount))
               : "n/a",
+            r.meanFdMm !== undefined ? fmtNum(r.meanFdMm, 3) : "n/a",
+            r.fdOver05Pct !== undefined ? `${fmtNum(r.fdOver05Pct, 1)}%` : "n/a",
             r.dwiShells || "—",
             r.dwiOk !== undefined ? (r.dwiOk ? (r.dwiWarnings ? `ok (${r.dwiWarnings})` : "ok") : `err: ${r.dwiWarnings || "invalid"}`) : "—",
             ...result.participantsColumns.map((c) => r.participants[c] || "n/a"),
-            r.excludedReason || "",
+            r.excludedReason || r.motionWarnings || "",
           ]
-        : [
-            r.participantId || "—",
-            r.scanPath,
-            ...(includeRoiCols
-              ? [r.roiLabel !== undefined ? String(r.roiLabel) : "n/a", r.roiName || ""]
-              : []),
-            r.qcStatus,
-            r.included ? "yes" : "no",
-            fmtNum(r.volumeMm3, 1),
-            fmtNum(r.mean, 4),
-            fmtNum(r.std, 4),
-            fmtNum(r.median, 4),
-            fmtNum(r.iqr, 4),
-            ...result.participantsColumns.map((c) => r.participants[c] || "n/a"),
-            r.excludedReason || "",
-          ];
+        : isEegQc
+          ? [
+              r.participantId || "—",
+              r.scanPath,
+              r.eegFormat ? (r.eegDiscontinuous ? `${r.eegFormat} (D)` : r.eegFormat) : "—",
+              r.eegChannelCount !== undefined
+                ? (r.eegBadChannelCount !== undefined ? `${r.eegChannelCount} (${r.eegBadChannelCount})` : String(r.eegChannelCount))
+                : "n/a",
+              r.eegSampleRateHz !== undefined ? fmtNum(r.eegSampleRateHz, 1) : "n/a",
+              r.eegRecordedDurationSec !== undefined
+                ? (r.eegDiscontinuous && r.eegTotalSpanSec !== undefined
+                    ? `${fmtNum(r.eegRecordedDurationSec, 1)} / ${fmtNum(r.eegTotalSpanSec, 1)}`
+                    : fmtNum(r.eegRecordedDurationSec, 1))
+                : "n/a",
+              r.eegEventCount !== undefined ? String(r.eegEventCount) : "n/a",
+              r.eegTrialTypes || "—",
+              r.qcStatus,
+              r.included ? "yes" : "no",
+              ...result.participantsColumns.map((c) => r.participants[c] || "n/a"),
+              r.excludedReason || r.eegWarnings || "",
+            ]
+          : [
+              r.participantId || "—",
+              r.scanPath,
+              ...(includeRoiCols
+                ? [r.roiLabel !== undefined ? String(r.roiLabel) : "n/a", r.roiName || ""]
+                : []),
+              r.qcStatus,
+              r.included ? "yes" : "no",
+              fmtNum(r.volumeMm3, 1),
+              fmtNum(r.mean, 4),
+              fmtNum(r.std, 4),
+              fmtNum(r.median, 4),
+              fmtNum(r.iqr, 4),
+              ...result.participantsColumns.map((c) => r.participants[c] || "n/a"),
+              r.excludedReason || "",
+            ];
       return `<tr class="${r.included ? "inc" : "exc"}">${cells.map((c) => `<td>${escapeCohortHtml(c)}</td>`).join("")}</tr>`;
     })
     .join("\n");

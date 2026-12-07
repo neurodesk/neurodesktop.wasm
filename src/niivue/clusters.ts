@@ -71,6 +71,37 @@ export interface FindStatClustersOptions {
   shouldCancel?: () => boolean;
 }
 
+export interface ClusterScanSnapshot {
+  volumeId: string;
+  imgRef: ArrayLike<number>;
+  frame: number;
+  threshold: number;
+  tailMode: ClusterTailMode;
+  minVoxels: number;
+  maxClusters: number;
+  scalingOverride?: IntensityScaling;
+}
+
+/**
+ * Shared supra-threshold voxel test used by both `findStatClusters*` and
+ * `labelStatClusters` so cluster table membership and exported label masks
+ * can never diverge. Returns the scaled finite voxel value when supra-threshold,
+ * or `undefined` otherwise.
+ */
+export function testSupraThresholdVoxel(
+  raw: number,
+  slope: number,
+  inter: number,
+  threshold: number,
+  isPositive: boolean,
+): number | undefined {
+  if (!Number.isFinite(raw)) return undefined;
+  const val = slope * raw + inter;
+  if (!Number.isFinite(val)) return undefined;
+  if (isPositive ? val < threshold : val > -threshold) return undefined;
+  return val;
+}
+
 interface PreparedClusterScan {
   nx: number;
   ny: number;
@@ -376,11 +407,8 @@ function* scanClustersGen(
           }
           const seedIdx = kjOff + i;
           if ((visited[seedIdx] & bit) !== 0) continue;
-          const seedRaw = img[frameOffset + seedIdx];
-          if (!Number.isFinite(seedRaw)) continue;
-          const seedVal = slope * seedRaw + inter;
-          if (!Number.isFinite(seedVal)) continue;
-          if (isPos ? seedVal < threshold : seedVal > -threshold) continue;
+          const seedVal = testSupraThresholdVoxel(img[frameOffset + seedIdx], slope, inter, threshold, isPos);
+          if (seedVal === undefined) continue;
 
           visited[seedIdx] |= bit;
           let qHead = 0;
@@ -448,11 +476,7 @@ function* scanClustersGen(
                 for (let ni = iMin; ni <= iMax; ni++) {
                   const nIdx = nkjOff + ni;
                   if ((visited[nIdx] & bit) !== 0) continue;
-                  const nRaw = img[frameOffset + nIdx];
-                  if (!Number.isFinite(nRaw)) continue;
-                  const nVal = slope * nRaw + inter;
-                  if (!Number.isFinite(nVal)) continue;
-                  if (isPos ? nVal < threshold : nVal > -threshold) continue;
+                  if (testSupraThresholdVoxel(img[frameOffset + nIdx], slope, inter, threshold, isPos) === undefined) continue;
                   visited[nIdx] |= bit;
                   queue[qTail++] = nIdx;
                 }
@@ -530,7 +554,7 @@ export async function findStatClustersAsync(
  */
 export function formatCsvTextField(raw: string): string {
   let safe = raw.replace(/\r\n/g, " ").replace(/[\r\n]/g, " ");
-  if (/^[=+\-@\t]/.test(safe)) {
+  if (/^[=+\-@\t]|^[\s\x00-\x1f]+[=+\-@]/.test(safe)) {
     safe = `'${safe}`;
   }
   if (/[",\t\r\n]/.test(safe)) {
