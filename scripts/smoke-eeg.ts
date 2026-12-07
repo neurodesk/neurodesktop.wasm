@@ -4825,25 +4825,39 @@ console.log("Verified Wave M: M2 NiiVue 3D clusters + SciPy parity, M3 *_channel
         topomapLatencyMs: 300,
       },
     });
-    const pyMplStub = [
-      "import sys, types, importlib.util",
-      "if importlib.util.find_spec('matplotlib') is None:",
-      "    class _DummyAx:",
-      "        def __getattr__(self, _n): return lambda *a, **k: None",
-      "    class _DummyPlt:",
-      "        def subplots(self, *a, **k):",
-      "            n = a[0] if a and isinstance(a[0], int) and a[0] > 1 else 1",
-      "            return (object(), tuple(_DummyAx() for _ in range(n)) if n > 1 else _DummyAx())",
-      "        def __getattr__(self, _n): return lambda *a, **k: None",
-      "    mpl = types.ModuleType('matplotlib')",
-      "    mpl.pyplot = _DummyPlt()",
-      "    sys.modules['matplotlib'] = mpl",
-      "    sys.modules['matplotlib.pyplot'] = mpl.pyplot",
-      "else:",
-      "    import matplotlib; matplotlib.use('Agg')",
-    ].join("\n");
+    const runPyWithOptionalSciPy = (body: string, cwdDir: string): { ranMath: boolean; stdout: string } => {
+      const harness = [
+        "import sys, types, importlib.util",
+        "code = sys.stdin.read()",
+        "compile(code, '<wave-n-test>', 'exec')",
+        "if importlib.util.find_spec('numpy') is None or importlib.util.find_spec('scipy') is None:",
+        "    print('SYNTAX_ONLY_OK')",
+        "    sys.exit(0)",
+        "if importlib.util.find_spec('matplotlib') is None:",
+        "    class _DummyAx:",
+        "        def __getattr__(self, _n): return lambda *a, **k: None",
+        "    class _DummyPlt:",
+        "        def subplots(self, *a, **k):",
+        "            n = a[0] if a and isinstance(a[0], int) and a[0] > 1 else 1",
+        "            return (object(), tuple(_DummyAx() for _ in range(n)) if n > 1 else _DummyAx())",
+        "        def __getattr__(self, _n): return lambda *a, **k: None",
+        "    mpl = types.ModuleType('matplotlib')",
+        "    mpl.pyplot = _DummyPlt()",
+        "    sys.modules['matplotlib'] = mpl",
+        "    sys.modules['matplotlib.pyplot'] = mpl.pyplot",
+        "else:",
+        "    import matplotlib; matplotlib.use('Agg')",
+        "exec(compile(code, '<wave-n-test>', 'exec'), {})",
+      ].join("\n");
+      const out = execFileSync("python3", ["-c", harness], {
+        cwd: cwdDir,
+        input: body,
+        encoding: "utf8",
+        timeout: 30_000,
+      });
+      return { ranMath: !out.includes("SYNTAX_ONLY_OK"), stdout: out };
+    };
     const pyCode = [
-      pyMplStub,
       ...edfNb.cells
         .filter((c: any) => c.cell_type === "code")
         .map((c: any) => c.source.join("")),
@@ -4889,17 +4903,20 @@ console.log("Verified Wave M: M2 NiiVue 3D clusters + SciPy parity, M3 *_channel
       "except MemoryError:",
       "    print('WINDOW_CAP_OK')",
     ].join("\n\n");
-    const pyOut = execFileSync("python3", ["-c", pyCode], { cwd: tmpDirN, encoding: "utf8", timeout: 30_000 });
-    assert.ok(!pyOut.includes("skipping Python joint ERP topomap"), "Wave N3 must run joint ERP topomap on EDF+D instead of skipping!");
-    assert.ok(pyOut.includes("2 accepted, 0 rejected, 1 boundary"), `Expected 2 accepted / 1 boundary on EDF+D ERP, got:\n${pyOut}`);
-    assert.ok(pyOut.includes("ERP Topomap Joint A @ 300.0 ms (n=2, rej=0, bnd=1):"), `Expected joint topomap n=2 bnd=1, got:\n${pyOut}`);
-    assert.ok(pyOut.includes("'Cz': [(0.0, 200), (2.3, 200)]"), `Python EDF+D segments must match TS exactly:\n${pyOut}`);
-    assert.ok(pyOut.includes("ANNOT_ONLY_EDFC_OK"), `Annotation-only EDF+C regression failed:\n${pyOut}`);
-    assert.ok(pyOut.includes("WINDOW_CAP_OK"), `Pre-allocation window cap regression failed:\n${pyOut}`);
-    // Parity on 24-sample contiguous run: both TS computeWelchPsd and Python compute_segmented_welch require >= 32 samples.
+    const pyResN3 = runPyWithOptionalSciPy(pyCode, tmpDirN);
+    // Parity on 24-sample contiguous run (TS always runs; Python math runs when numpy+scipy installed).
     const tsShort24 = computeWelchPsd([new Float64Array(24).fill(1)], 100);
     assert.equal(tsShort24.insufficientData, true);
-    assert.ok(pyOut.includes("SHORT_WELCH_24: 0 0"), `Python Welch must match TS >=32 minimum on 24-sample run:\n${pyOut}`);
+    if (pyResN3.ranMath) {
+      const pyOut = pyResN3.stdout;
+      assert.ok(!pyOut.includes("skipping Python joint ERP topomap"), "Wave N3 must run joint ERP topomap on EDF+D instead of skipping!");
+      assert.ok(pyOut.includes("2 accepted, 0 rejected, 1 boundary"), `Expected 2 accepted / 1 boundary on EDF+D ERP, got:\n${pyOut}`);
+      assert.ok(pyOut.includes("ERP Topomap Joint A @ 300.0 ms (n=2, rej=0, bnd=1):"), `Expected joint topomap n=2 bnd=1, got:\n${pyOut}`);
+      assert.ok(pyOut.includes("'Cz': [(0.0, 200), (2.3, 200)]"), `Python EDF+D segments must match TS exactly:\n${pyOut}`);
+      assert.ok(pyOut.includes("ANNOT_ONLY_EDFC_OK"), `Annotation-only EDF+C regression failed:\n${pyOut}`);
+      assert.ok(pyOut.includes("WINDOW_CAP_OK"), `Pre-allocation window cap regression failed:\n${pyOut}`);
+      assert.ok(pyOut.includes("SHORT_WELCH_24: 0 0"), `Python Welch must match TS >=32 minimum on 24-sample run:\n${pyOut}`);
+    }
 
     // ---- N4: Execute Tutorial 09 code cells end-to-end in CPython ----
     const tutWsN = new Workspace(new LocalMemoryFs());
@@ -4907,15 +4924,18 @@ console.log("Verified Wave M: M2 NiiVue 3D clusters + SciPy parity, M3 *_channel
     assert.equal(tut09Path, "tutorials/09_motion_fd_and_cluster_rois.ipynb");
     const tut09Nb = JSON.parse(new TextDecoder().decode(await tutWsN.read(tut09Path))) as { cells: any[]; nbformat: number };
     assert.equal(tut09Nb.nbformat, 4);
-    const tut09Py = [
-      pyMplStub,
-      ...tut09Nb.cells.filter((c) => c.cell_type === "code").map((c) => c.source.join("")),
-    ].join("\n\n");
-    const tut09Out = execFileSync("python3", ["-c", tut09Py], { cwd: tmpDirN, encoding: "utf8", timeout: 30_000 });
-    assert.ok(tut09Out.includes("Power FD (MCFLIRT .par)"), `Tutorial 09 FD output missing:\n${tut09Out}`);
-    assert.ok(tut09Out.includes("scrub=[9, 10, 14, 15]") || tut09Out.includes("9"), `Tutorial 09 scrub frames missing:\n${tut09Out}`);
-    assert.ok(tut09Out.includes("Exported cluster parcellation:"), `Tutorial 09 cluster export missing:\n${tut09Out}`);
-    assert.ok(tut09Out.includes("Cluster #1 ROI BOLD SD:"), `Tutorial 09 ROI SD missing:\n${tut09Out}`);
+    const tut09Py = tut09Nb.cells
+      .filter((c) => c.cell_type === "code")
+      .map((c) => c.source.join(""))
+      .join("\n\n");
+    const tut09Res = runPyWithOptionalSciPy(tut09Py, tmpDirN);
+    if (tut09Res.ranMath) {
+      const tut09Out = tut09Res.stdout;
+      assert.ok(tut09Out.includes("Power FD (MCFLIRT .par)"), `Tutorial 09 FD output missing:\n${tut09Out}`);
+      assert.ok(tut09Out.includes("scrub=[9, 10, 14, 15]") || tut09Out.includes("9"), `Tutorial 09 scrub frames missing:\n${tut09Out}`);
+      assert.ok(tut09Out.includes("Exported cluster parcellation:"), `Tutorial 09 cluster export missing:\n${tut09Out}`);
+      assert.ok(tut09Out.includes("Cluster #1 ROI BOLD SD:"), `Tutorial 09 ROI SD missing:\n${tut09Out}`);
+    }
   } finally {
     rmSync(tmpDirN, { recursive: true, force: true });
   }
