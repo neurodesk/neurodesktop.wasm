@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import {
@@ -14,6 +15,7 @@ import {
   LosslessBidsEventsModel,
   parseBidsEventsTsv,
   TOPOMAP_BANDS,
+  voltageScaleToUv,
 } from "../jupyter/src/eeg-dsp.ts";
 import { checkOverlayGeometry, parseNiftiHeader } from "../jupyter/src/nifti-slices.ts";
 import {
@@ -40,8 +42,26 @@ import {
 } from "../jupyter/src/webapps-catalog.ts";
 import { localPairingsForWebapp, WEBAPP_LOCAL_PAIRINGS } from "../jupyter/src/webapps-local.ts";
 import { buildBidsProvenanceBundle, provenanceMatchesContext } from "../jupyter/src/provenance.ts";
+import { buildEegAnalysisNotebook } from "../jupyter/src/eeg-notebook.ts";
+import {
+  buildQcReportHtmlFromTsv,
+  escapeSpreadsheetTsvField,
+  escapeTsvField,
+  unescapeSpreadsheetTsvField,
+} from "../jupyter/src/qc-report.ts";
 import { formatPatch, MAX_RAW_DIFF_BYTES, runGit } from "../src/git/cli.ts";
+import { hashGitBlobBytes, hashGitBlobStream, StreamingSha1 } from "../src/git/sha1.ts";
 import { diffNotebookBlobs, MAX_NOTEBOOK_DIFF_BYTES, MAX_RENDERED_CELLS } from "../src/git/notebook-diff.ts";
+import { buildSanitizedDiagnosticsReport, sanitizeMirrorOrigin } from "../src/diagnostics.ts";
+import { downloadBidsSubset, planBidsSubset } from "../src/jupyter/bids-subset.ts";
+import { convertDicomInWorkspace, MAX_DICOM_INPUT_BYTES } from "../src/jupyter/dicom.ts";
+import {
+  commitDicomBidsImport,
+  mergeParticipantsTsv,
+  planDicomBidsImport,
+  prepareDatasetDescription,
+  scanDicomBidsSource,
+} from "../src/jupyter/dicom-bids.ts";
 import { rasVoxelToNativeIjk } from "../src/niivue/analysis.ts";
 import { findToolDescriptor, TOOL_DESCRIPTORS } from "../src/tools/registry.ts";
 import type { BridgeToolDescriptor } from "../jupyter/src/bridge.ts";
@@ -1446,3 +1466,449 @@ console.log("Verified Wave H3 Neurodesk Webapps catalog validation, deduplicatio
   assert.ok(nbElapsedMs < 1500, `60-cell adversarial notebook diff took too long: ${nbElapsedMs.toFixed(1)} ms`);
 }
 console.log("Verified Wave I: NiiVue IJK mapping, Webapp pairings, 3 new arm64 descriptors, BIDS provenance, and notebook cell diff.");
+
+// --- 12. Wave J unit tests (Streaming SHA-1 Git diff, Shared Diagnostics, BIDS-Subset, DICOM->BIDS, QC/EEG/ROI loops) ---
+{
+  const enc = new TextEncoder();
+
+  // 12a. FIPS-180-4 StreamingSha1 vectors + Git blob streaming hash + zero-readBlob working-tree diff
+  const hEmpty = new StreamingSha1().digestHex();
+  assert.equal(hEmpty, "da39a3ee5e6b4b0d3255bfef95601890afd80709");
+
+  const hAbc = new StreamingSha1();
+  hAbc.update(enc.encode("abc"));
+  assert.equal(hAbc.digestHex(), "a9993e364706816aba3e25717850c26c9cd0d89d");
+
+  const hMillion = new StreamingSha1();
+  const blockA = new Uint8Array(100_000).fill(97); // 'a'
+  for (let i = 0; i < 10; i++) hMillion.update(blockA);
+  assert.equal(hMillion.digestHex(), "34aa973cd4c4daa4f61eeb2bdbad27316534016f");
+
+  const sampleBlob = new Uint8Array(700_000);
+  for (let i = 0; i < sampleBlob.length; i++) sampleBlob[i] = (i * 31) & 0xff;
+  const directOid = hashGitBlobBytes(sampleBlob);
+  const streamedOid = await hashGitBlobStream(
+    sampleBlob.byteLength,
+    async (offset, length) => sampleBlob.subarray(offset, offset + length),
+    { chunkBytes: 131_072 },
+  );
+  assert.equal(streamedOid, directOid, "Streamed Git blob SHA-1 must exactly match one-shot Git blob SHA-1");
+
+  // Same-size modified oversized file must be detected by streaming SHA-1 without full read()!
+  const wsJ4 = new Workspace(new LocalMemoryFs());
+  let fullReadHit = false;
+  const origJ4Read = wsJ4.read.bind(wsJ4);
+  wsJ4.read = async (p: string) => {
+    if (p === "same_size_big.bin") fullReadHit = true;
+    return origJ4Read(p);
+  };
+  let j4Out = "";
+  const j4Opts = { workspace: wsJ4, cwd: "/data", stdout: (t: string) => { j4Out += t; }, stderr: () => {} };
+  assert.equal(await runGit(["init"], j4Opts), 0);
+  const bigA = new Uint8Array(MAX_RAW_DIFF_BYTES + 8192).fill(65);
+  await wsJ4.write("same_size_big.bin", bigA);
+  assert.equal(await runGit(["add", "same_size_big.bin"], j4Opts), 0);
+  assert.equal(await runGit(["commit", "-m", "bigA"], j4Opts), 0);
+  // Flip one byte at the very end while keeping exact byte length identical
+  const bigB = new Uint8Array(bigA);
+  bigB[bigB.length - 1] = 66;
+  await wsJ4.write("same_size_big.bin", bigB);
+  fullReadHit = false;
+  j4Out = "";
+  assert.equal(await runGit(["diff"], j4Opts), 0);
+  assert.equal(fullReadHit, false, "Same-size >512 KiB working-tree diff must hash via readRange, not full read()");
+  assert.match(j4Out, /same_size_big\.bin/);
+  assert.match(j4Out, /raw diff skipped/i);
+
+  // 12b. Shared observational System Diagnostics key parity & origin sanitization across all 3 views
+  assert.equal(
+    sanitizeMirrorOrigin("https://alice:s3cr3t@mirror.example.org:8443/cvmfs/neurodesk?token=abc#frag"),
+    "https://mirror.example.org:8443",
+  );
+  assert.equal(sanitizeMirrorOrigin("file:///etc/passwd"), null);
+  const diagReports = (["jupyter", "containers", "vscode"] as const).map((view) =>
+    buildSanitizedDiagnosticsReport({
+      view,
+      appVersion: "1.0.0",
+      crossOriginIsolated: true,
+      sharedArrayBuffer: true,
+      hardwareConcurrency: 4,
+      webgpu: { status: "unavailable" },
+      cvmfs: {
+        initialized: true,
+        mode: "online",
+        repository: "neurodesk.ardc.edu.au",
+        revision: 42,
+        rootCatalog: "abc123",
+        mirror: "https://user:pw@stratum1.example.org/cvmfs/secret?k=1",
+        laggingMirrors: [{ mirror: "https://u:p@lag.example.org/x?y=2", revision: 40 }],
+      },
+      storage: {
+        opfsState: "disabled",
+        persistEnabled: false,
+        opfsFiles: 0,
+        opfsBytes: 0,
+        cvmfsObjects: 10,
+        cvmfsBytes: 4096,
+        cvmfsBudgetPreset: "auto",
+        archiveRangeEntries: 0,
+        mlCacheEntries: 1,
+        mlCacheBytes: 1024,
+        mlCacheUnknownSizeEntries: 0,
+        assetCacheEntries: 12,
+        assetCacheBytes: 24576,
+      },
+    }),
+  );
+  const baseKeys = Object.keys(diagReports[0]).sort().join(",");
+  for (const rep of diagReports) {
+    assert.equal(Object.keys(rep).sort().join(","), baseKeys, "All 3 views must share identical diagnostics keys");
+    assert.equal(rep.cvmfs.mirror, "https://stratum1.example.org");
+    assert.equal(rep.cvmfs.laggingMirrors[0].mirror, "https://lag.example.org");
+    assert.equal(rep.caches.assetCacheEntries, 12);
+    assert.equal(rep.caches.assetCacheBytes, 24576);
+  }
+
+  // 12c. BIDS-Subset Planner & Host Batch Downloader
+  const listingItems = [
+    { relPath: "dataset_description.json", remoteKey: "dataset_description.json", size: 40 },
+    { relPath: "participants.tsv", remoteKey: "participants.tsv", size: 25 },
+    { relPath: "task-rest_bold.json", remoteKey: "task-rest_bold.json", size: 30 },
+    { relPath: "sub-01/sub-01_scans.tsv", remoteKey: "sub-01/sub-01_scans.tsv", size: 20 },
+    { relPath: "sub-01/anat/sub-01_T1w.nii.gz", remoteKey: "sub-01/anat/sub-01_T1w.nii.gz", size: 100, subject: "sub-01", modality: "anat" },
+    { relPath: "sub-01/anat/sub-01_T1w.json", remoteKey: "sub-01/anat/sub-01_T1w.json", size: 35, subject: "sub-01", modality: "anat" },
+    { relPath: "sub-01/func/sub-01_task-rest_bold.nii.gz", remoteKey: "sub-01/func/sub-01_task-rest_bold.nii.gz", size: 120, subject: "sub-01", modality: "func" },
+    { relPath: "sub-01/func/sub-01_task-rest_events.tsv", remoteKey: "sub-01/func/sub-01_task-rest_events.tsv", size: 18, subject: "sub-01", modality: "func" },
+    { relPath: "sub-02/anat/sub-02_T1w.nii.gz", remoteKey: "sub-02/anat/sub-02_T1w.nii.gz", size: 100, subject: "sub-02", modality: "anat" },
+    { relPath: "derivatives/fmriprep/sub-01_desc-preproc_bold.nii.gz", remoteKey: "derivatives/fmriprep/sub-01_desc-preproc_bold.nii.gz", size: 500 },
+  ];
+  const truncPlan = planBidsSubset(listingItems, true, { subjects: ["sub-01"] });
+  assert.equal(truncPlan.truncatedBlocked, true, "Truncated listing must block subset download");
+
+  const funcPlan = planBidsSubset(listingItems, false, { subjects: ["sub-01"], modalities: ["func"] });
+  const plannedPaths = funcPlan.items.map((i) => i.relPath);
+  assert.ok(plannedPaths.includes("dataset_description.json"));
+  assert.ok(plannedPaths.includes("participants.tsv"));
+  assert.ok(plannedPaths.includes("task-rest_bold.json"), "Inherited root task-rest_bold.json must be included");
+  assert.ok(plannedPaths.includes("sub-01/sub-01_scans.tsv"), "Subject scans.tsv must be included");
+  assert.ok(plannedPaths.includes("sub-01/func/sub-01_task-rest_bold.nii.gz"));
+  assert.ok(plannedPaths.includes("sub-01/func/sub-01_task-rest_events.tsv"));
+  assert.ok(!plannedPaths.some((p) => p.startsWith("derivatives/")), "derivatives/ excluded by default");
+  assert.ok(!plannedPaths.some((p) => p.startsWith("sub-02/")), "Unmatched sub-02 excluded");
+
+  const wsBids = new Workspace(new LocalMemoryFs());
+  await wsBids.write("ds000001/participants.tsv", new Uint8Array(25).fill(80)); // exact size -> skip!
+  const mockFetcher: typeof fetch = async (input) => {
+    const u = String(input);
+    if (u.endsWith("sub-01_scans.tsv")) {
+      return new Response("forbidden", { status: 403 });
+    }
+    const body = new Uint8Array(u.endsWith(".nii.gz") ? 120 : 30).fill(66);
+    return new Response(body, { status: 200, headers: { "content-length": String(body.byteLength) } });
+  };
+  await assert.rejects(
+    downloadBidsSubset(wsBids, {
+      source: "openneuro",
+      datasetId: "ds000001",
+      destRoot: "ds000001",
+      files: funcPlan.items,
+      truncated: true,
+    }, { fetcher: mockFetcher }),
+    /truncated/i,
+  );
+  const dlRes = await downloadBidsSubset(wsBids, {
+    source: "openneuro",
+    datasetId: "ds000001",
+    destRoot: "ds000001",
+    files: funcPlan.items,
+    truncated: false,
+    budgetBytes: 1024 * 1024,
+  }, { fetcher: mockFetcher });
+  assert.ok(dlRes.skipped.includes("ds000001/participants.tsv"), "Exact-size existing file must be skipped");
+  assert.equal(dlRes.failed.length, 1, "Single HTTP 403 must be isolated without aborting remaining files");
+  assert.equal(dlRes.failed[0].relPath, "sub-01/sub-01_scans.tsv");
+  assert.ok(dlRes.downloaded.includes("ds000001/sub-01/func/sub-01_task-rest_bold.nii.gz"));
+
+  // Sol #1 regression: monotonic shared receive budget across concurrent workers & failed files + Opus #2/#3 key traversal isolation
+  const wsBudget = new Workspace(new LocalMemoryFs());
+  const budgetRes = await downloadBidsSubset(
+    wsBudget,
+    {
+      source: "openneuro",
+      datasetId: "ds000001",
+      destRoot: "ds000001",
+      truncated: false,
+      budgetBytes: 1024,
+      concurrency: 3,
+      files: [
+        { relPath: "a.bin", remoteKey: "a.bin", size: 512 },
+        { relPath: "b.bin", remoteKey: "b.bin", size: 512 },
+        { relPath: "c.bin", remoteKey: "c.bin", size: 512 },
+        { relPath: "d.bin", remoteKey: "d.bin", size: 512 },
+      ],
+    },
+    {
+      fetcher: async () =>
+        new Response(
+          new ReadableStream({
+            start(ctl) {
+              ctl.enqueue(new Uint8Array(512).fill(7));
+              ctl.close();
+            },
+          }),
+          { status: 200 },
+        ),
+    },
+  );
+  assert.equal(budgetRes.budgetExceeded, true, "Shared 1024-byte budget must stop a 4x512 batch");
+  assert.ok(budgetRes.downloaded.length <= 2, `At most 2 x 512B files fit in 1024B budget, got ${budgetRes.downloaded.length}`);
+
+  const wsTrav = new Workspace(new LocalMemoryFs());
+  const travRes = await downloadBidsSubset(
+    wsTrav,
+    {
+      source: "openneuro",
+      datasetId: "ds000001",
+      destRoot: "ds000001",
+      truncated: false,
+      files: [
+        { relPath: "evil.txt", remoteKey: "../../other-bucket/secret.txt", size: 10 },
+        { relPath: "ok.txt", remoteKey: "ok.txt", size: 4 },
+      ],
+    },
+    {
+      fetcher: async () => new Response(new Uint8Array([1, 2, 3, 4]), { status: 200 }),
+    },
+  );
+  assert.equal(travRes.failed.length, 1, "Traversal remoteKey must fail inside per-file isolation");
+  assert.match(travRes.failed[0].error, /Invalid S3 object key/i);
+  assert.deepEqual(travRes.downloaded, ["ds000001/ok.txt"]);
+
+  // Sol #2 regression: bounded DICOM read must reject >512 MiB BEFORE calling workspace.read()
+  const wsBigDcm = new Workspace(new LocalMemoryFs());
+  let dcmFullReadCalled = false;
+  wsBigDcm.stat = async () => ({ type: "file", size: MAX_DICOM_INPUT_BYTES + 1024, mtimeMs: 0 });
+  wsBigDcm.read = async () => {
+    dcmFullReadCalled = true;
+    return new Uint8Array(0);
+  };
+  await assert.rejects(convertDicomInWorkspace(wsBigDcm, "huge.dcm"), /exceeds maximum size/i);
+  assert.equal(dcmFullReadCalled, false, "convertDicomInWorkspace must never call full workspace.read() past cap");
+
+  // 12d. Guided DICOM -> BIDS planner, BOM+CRLF participants.tsv merge, truncation, and atomic commit
+  const wsDicom = new Workspace(new LocalMemoryFs());
+  await wsDicom.write("raw/001_t1.nii.gz", enc.encode("T1W-BYTES"));
+  await wsDicom.write("raw/001_t1.json", enc.encode(JSON.stringify({ SeriesNumber: 1, SeriesDescription: "MPRAGE_T1w" })));
+  await wsDicom.write("raw/002_bold_a.nii.gz", enc.encode("BOLD-A"));
+  await wsDicom.write("raw/002_bold_a.json", enc.encode(JSON.stringify({ SeriesNumber: 2, SeriesDescription: "ep2d_bold_rest" })));
+  await wsDicom.write("raw/003_bold_b.nii.gz", enc.encode("BOLD-B"));
+  await wsDicom.write("raw/003_bold_b.json", enc.encode(JSON.stringify({ SeriesNumber: 3, SeriesDescription: "ep2d_bold_rest" })));
+  await wsDicom.write("raw/004_scout.nii.gz", enc.encode("SCOUT"));
+  await wsDicom.write("raw/004_scout.json", enc.encode(JSON.stringify({ SeriesNumber: 4, ImageType: ["DERIVED", "LOCALIZER"], SeriesDescription: "AAHead_Scout" })));
+
+  const scanRes = await scanDicomBidsSource(wsDicom, "raw");
+  assert.equal(scanRes.truncated, false);
+  const scanned = scanRes.series;
+  assert.equal(scanned.length, 4);
+  const scoutSeries = scanned.find((s) => s.niftiPath.endsWith("004_scout.nii.gz"))!;
+  assert.equal(scoutSeries.derivedOrScout, true, "DERIVED/LOCALIZER must default-exclude");
+
+  // Truncated scan must block commit (Sol #6 / Opus #8)
+  const truncScan = await scanDicomBidsSource(wsDicom, "raw", 2);
+  assert.equal(truncScan.truncated, true, "Exceeding maxFiles must report truncated=true");
+  await assert.rejects(
+    commitDicomBidsImport(
+      wsDicom,
+      {
+        sourceDir: "raw",
+        datasetDir: "study_trunc",
+        subject: "sub-01",
+        series: truncScan.series.map((s) => ({
+          id: s.id,
+          include: true,
+          datatype: s.suggestedDatatype,
+          suffix: s.suggestedSuffix,
+          task: "rest",
+        })),
+      },
+      { maxScanFiles: 2 },
+    ),
+    /scan limit/i,
+  );
+
+  // Missing task on bold & non-integer run must fail validation
+  const badBoldPlan = planDicomBidsImport(scanned, {
+    sourceDir: "raw",
+    datasetDir: "study1",
+    subject: "sub-01",
+    series: scanned.map((s) => ({
+      id: s.id,
+      include: !s.derivedOrScout,
+      datatype: s.suggestedDatatype,
+      suffix: s.suggestedSuffix,
+      task: undefined,
+      run: s.suggestedDatatype === "anat" ? "abc" : undefined,
+    })),
+  });
+  assert.equal(badBoldPlan.valid, false);
+  assert.ok(badBoldPlan.errors.some((e) => /requires a task/i.test(e.message)));
+  assert.ok(badBoldPlan.errors.some((e) => /must be an integer/i.test(e.message)));
+
+  // Repeated bold series without explicit run auto-assigns run-01 / run-02
+  const goodConfig = {
+    sourceDir: "raw",
+    datasetDir: "study1",
+    datasetName: "Unit Study",
+    subject: "sub-01",
+    session: "01",
+    series: scanned.map((s) => ({
+      id: s.id,
+      include: !s.derivedOrScout,
+      datatype: s.suggestedDatatype,
+      suffix: s.suggestedSuffix,
+      task: s.suggestedDatatype === "func" ? "rest" : undefined,
+    })),
+  };
+  // Pre-seed BOM + CRLF participants.tsv to verify commitDicomBidsImport preserves BOM end-to-end (Sol #7)
+  await wsDicom.write("study1/participants.tsv", enc.encode("\uFEFFparticipant_id\tage\r\nsub-00\t31\r\n"));
+  const commitRes = await commitDicomBidsImport(wsDicom, goodConfig);
+  assert.equal(commitRes.subjectId, "sub-01");
+  assert.equal(commitRes.sessionId, "ses-01");
+  assert.equal(commitRes.createdDatasetDescription, true);
+  assert.ok(commitRes.writtenFiles.includes("study1/sub-01/ses-01/anat/sub-01_ses-01_T1w.nii.gz"));
+  assert.ok(commitRes.writtenFiles.includes("study1/sub-01/ses-01/func/sub-01_ses-01_task-rest_run-01_bold.nii.gz"));
+  assert.ok(commitRes.writtenFiles.includes("study1/sub-01/ses-01/func/sub-01_ses-01_task-rest_run-02_bold.nii.gz"));
+  const committedPartBytes = wsDicom.memory.readFile("/study1/participants.tsv");
+  assert.equal(committedPartBytes[0], 0xef, "Committed participants.tsv must preserve UTF-8 BOM byte 0");
+  assert.equal(committedPartBytes[1], 0xbb, "Committed participants.tsv must preserve UTF-8 BOM byte 1");
+  assert.equal(committedPartBytes[2], 0xbf, "Committed participants.tsv must preserve UTF-8 BOM byte 2");
+  const committedPartText = new TextDecoder("utf-8", { ignoreBOM: true }).decode(committedPartBytes);
+  assert.equal(committedPartText, "\uFEFFparticipant_id\tage\r\nsub-00\t31\r\nsub-01\tn/a\r\n");
+
+  const boldJson = JSON.parse(wsDicom.memory.readText("/study1/sub-01/ses-01/func/sub-01_ses-01_task-rest_run-01_bold.json"));
+  assert.equal(boldJson.TaskName, "rest", "Committed bold JSON sidecar must inject TaskName");
+  const srcBoldJson = JSON.parse(wsDicom.memory.readText("/raw/002_bold_a.json"));
+  assert.equal(srcBoldJson.TaskName, undefined, "Source sidecar must not be mutated");
+
+  // BOM + CRLF + extra columns participants.tsv merge
+  const bomTsv = "\uFEFFparticipant_id\tage\tsex\r\nsub-01\t29\tF\r\n";
+  const merged = mergeParticipantsTsv(bomTsv, "sub-02");
+  assert.equal(merged.changed, true);
+  assert.equal(merged.content, "\uFEFFparticipant_id\tage\tsex\r\nsub-01\t29\tF\r\nsub-02\tn/a\tn/a\r\n");
+  assert.equal(mergeParticipantsTsv(merged.content, "sub-02").changed, false);
+  assert.throws(() => mergeParticipantsTsv("id\tage\n1\t20\n", "sub-01"), /participant_id/);
+  assert.throws(() => prepareDatasetDescription("{bad json", "X"), /invalid JSON/i);
+
+  // 12e. Bijective spreadsheet-safe QC TSV round-trip (Sol #4 / Opus #1), CSP-hardened QC report, provenance qcRoot, and EEG notebook (Sol #2/#3/#4/#5)
+  assert.equal(escapeSpreadsheetTsvField("=CMD|' /C calc'!A0"), "'=CMD|' /C calc'!A0");
+  assert.equal(escapeSpreadsheetTsvField("'=literal"), "''=literal");
+  assert.equal(unescapeSpreadsheetTsvField("''=literal"), "'=literal");
+  assert.equal(unescapeSpreadsheetTsvField(escapeSpreadsheetTsvField("'=literal")), "'=literal");
+  assert.equal(unescapeSpreadsheetTsvField(escapeSpreadsheetTsvField("'normal")), "'normal");
+  assert.equal(escapeSpreadsheetTsvField("+1+2"), "'+1+2");
+  assert.equal(unescapeSpreadsheetTsvField(escapeSpreadsheetTsvField("- mild motion")), "- mild motion");
+  assert.equal(unescapeSpreadsheetTsvField(escapeSpreadsheetTsvField("=SUM(A1:A2)")), "=SUM(A1:A2)");
+  assert.equal(escapeTsvField("@eaDir/scan.nii.gz"), "@eaDir/scan.nii.gz", "Join-key paths must not get spreadsheet prefix");
+  const safeQcHtml = buildQcReportHtmlFromTsv(
+    "study1",
+    `file\tsubject\trating\tnote\tdims\tvoxel_mm\ttsv_format\nstudy1/sub-01_T1w.nii.gz\tsub-01\tfail\t${escapeSpreadsheetTsvField("- mild <script>alert(1)</script>")}\t8x8x8\t2x2x2\tspreadsheet-v1\n`,
+  );
+  assert.match(safeQcHtml, /Content-Security-Policy/);
+  assert.ok(!safeQcHtml.includes("<script>alert(1)</script>"), "HTML report must escape raw script tags");
+  assert.ok(safeQcHtml.includes("- mild &lt;script&gt;alert(1)&lt;/script&gt;"), "HTML report must unescape spreadsheet quote cleanly");
+  assert.ok(!safeQcHtml.includes("'- mild"), "HTML report must not show spurious leading quote");
+  // Legacy TSV (no tsv_format marker) must preserve literal leading apostrophe verbatim (Sol R3 #3)
+  const legacyQcHtml = buildQcReportHtmlFromTsv(
+    "study1",
+    "file\tsubject\trating\tnote\tdims\tvoxel_mm\nstudy1/sub-01_T1w.nii.gz\tsub-01\twarn\t'=literal\t8x8x8\t2x2x2\n",
+  );
+  assert.ok(legacyQcHtml.includes("&#39;=literal"), "Legacy TSV without tsv_format must not strip leading apostrophe");
+
+  const provWithQc = buildBidsProvenanceBundle(
+    {
+      runId: "r-qc",
+      name: "qc_pipe",
+      startedAt: "2026-12-07T00:00:00Z",
+      finishedAt: "2026-12-07T00:01:00Z",
+      appVersion: "1.0.0",
+      cvmfs: { initialized: false, mode: "not-initialized", repository: "neurodesk.ardc.edu.au", laggingMirrors: [] },
+      pipelineDraft: { schemaVersion: 1, name: "qc_pipe", steps: [] },
+      steps: [],
+    },
+    { qcRoot: "study1", ratingsTsv: "file\trating\n", reportHtml: safeQcHtml },
+  );
+  const provManifest = JSON.parse(provWithQc.files["neurodesk_run_manifest.json"]);
+  assert.equal(provManifest.qcRoot, "study1");
+  assert.ok("qc_ratings.tsv" in provWithQc.files);
+  assert.ok("qc_report.html" in provWithQc.files);
+
+  const adversarialCh = '"); import os; os.system("echo pwned") #';
+  const eegNb = buildEegAnalysisNotebook({
+    recordingPath: 'bids/sub-01/eeg/sub-01_eeg.vhdr',
+    format: "BrainVision",
+    montage: "bipolar",
+    startSec: 2,
+    windowSec: 5,
+    highPassHz: 1,
+    lowPassHz: 40,
+    notchHz: 50,
+    demean: true,
+    channels: ["Fp1-F7", adversarialCh],
+    derivations: [
+      { label: "Fp1-F7", kind: "bipolar", primary: "Fp1", secondary: "F7" },
+      { label: adversarialCh, kind: "raw", primary: adversarialCh },
+    ],
+    psdChannel: "Fp1-F7",
+  });
+  const nbJson = JSON.stringify(eegNb);
+  const cell1Src = ((eegNb.cells[1] as { source: string[] }).source).join("");
+  assert.ok(cell1Src.includes("CFG = json.loads("), "EEG notebook must load config strictly via json.loads");
+  assert.ok(!cell1Src.includes('import os; os.system("echo pwned")'), "Unescaped adversarial payload must never appear verbatim in Python code");
+  assert.ok(!cell1Src.includes("np.fromfile("), "BrainVision reader must use bounded seek/read, never full np.fromfile()");
+  assert.ok(cell1Src.includes("voltage_scale_to_uv("), "Both EDF/BDF and BrainVision readers must convert voltage units to uV");
+  // Verify generated Python voltage_scale_to_uv() matches TypeScript voltageScaleToUv() across all aliases (Sol R4)
+  const fnMatch = /def voltage_scale_to_uv\(unit\):[\s\S]*?\n\ndef /.exec(cell1Src);
+  assert.ok(fnMatch, "Generated notebook must define voltage_scale_to_uv(unit)");
+  const pyUnits = ["", "V", "volt", "volts", "mV", "millivolt", "millivolts", "uV", "µV", "μV", "microvolt", "microvolts", "nV", "nanovolt", "nanovolts", "degC"];
+  const pyOut = execFileSync(
+    "python3",
+    [
+      "-c",
+      `${fnMatch[0].replace(/\n\ndef $/, "")}\nimport json, sys\nprint(json.dumps([voltage_scale_to_uv(u) for u in json.loads(sys.argv[1])]))`,
+      JSON.stringify(pyUnits),
+    ],
+    { encoding: "utf-8" },
+  );
+  const pyScales = JSON.parse(pyOut) as number[];
+  pyUnits.forEach((u, idx) => {
+    const expected = voltageScaleToUv(u) ?? 1;
+    assert.equal(pyScales[idx], expected, `voltage_scale_to_uv(${JSON.stringify(u)}) must equal ${expected}`);
+  });
+  assert.ok(cell1Src.includes("kind == 'bipolar'") && cell1Src.includes("x - raw_traces[s_ch]"), "EEG notebook must apply bipolar derivation before filtering/PSD");
+  assert.ok(cell1Src.includes("len(car_pool_names) >= 2") && cell1Src.includes("len(aligned) >= 2"), "EEG notebook CAR must require >= 2 aligned pool channels");
+  assert.ok(nbJson.includes("scipy"));
+
+  // Sol #2 regression: off-page PSD derivation beyond the 16-channel cap MUST be preserved
+  const manyDerivs = Array.from({ length: 20 }, (_, i) => ({
+    label: `Ch${i + 1}`,
+    kind: "raw" as const,
+    primary: `Ch${i + 1}`,
+  }));
+  const offPageNb = buildEegAnalysisNotebook({
+    recordingPath: "sub-01_eeg.edf",
+    format: "EDF",
+    montage: "raw",
+    startSec: 0,
+    windowSec: 5,
+    highPassHz: 0,
+    lowPassHz: 0,
+    notchHz: 0,
+    demean: true,
+    channels: manyDerivs.map((d) => d.label),
+    derivations: manyDerivs,
+    psdChannel: "Ch19",
+  });
+  const offPageSrc = ((offPageNb.cells[1] as { source: string[] }).source).join("");
+  assert.ok(offPageSrc.includes("Ch19"), "Selected off-page PSD derivation must survive the 16-channel cap");
+}
+console.log("Verified Wave J: Streaming SHA-1 Git diff, shared diagnostics parity, BIDS-subset downloader, guided DICOM->BIDS importer, and QC/EEG/ROI loops.");

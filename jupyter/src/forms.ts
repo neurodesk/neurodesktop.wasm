@@ -114,7 +114,12 @@ class ToolFormsWidget extends Widget {
   private _cancelRun: (() => void) | undefined;
   private _lastRunMeta: { descriptorId: string; build?: string; viaWasm?: boolean } | undefined;
 
-  constructor(app: JupyterFrontEnd, initialTool?: string, initialInput?: string) {
+  constructor(
+    app: JupyterFrontEnd,
+    initialTool?: string,
+    initialInput?: string,
+    initialInputs?: Record<string, string>,
+  ) {
     super();
     this._app = app;
     this._descriptors = getBridge().toolDescriptors();
@@ -230,7 +235,15 @@ class ToolFormsWidget extends Widget {
     this.node.append(header, this._descEl, this._fieldsEl, previewWrap, actions, this._logEl);
 
     this._resetDefaults();
-    if (initialInput) {
+    if (initialInputs && typeof initialInputs === "object") {
+      const allowedById = new Map(this._current.inputs.map((inp) => [inp.id, inp]));
+      for (const [id, rawVal] of Object.entries(initialInputs)) {
+        const spec = allowedById.get(id);
+        if (!spec || typeof rawVal !== "string") continue;
+        const cleaned = spec.type === "File" ? rawVal.replace(/^\/+/, "") : rawVal;
+        if (cleaned) this._values[id] = cleaned;
+      }
+    } else if (initialInput) {
       const cleanInput = initialInput.replace(/^\/+/, "");
       const fileInputs = this._current.inputs.filter((inp) => inp.type === "File" && !inp.output);
       const requiredFileInputs = fileInputs.filter((inp) => !inp.optional);
@@ -538,7 +551,14 @@ export const neurodeskFormsPlugin: JupyterFrontEndPlugin<void> = {
       execute: (args) => {
         const tool = typeof args.tool === "string" ? args.tool : undefined;
         const input = typeof args.input === "string" ? args.input : undefined;
-        const content = new ToolFormsWidget(app, tool, input);
+        let inputs: Record<string, string> | undefined;
+        if (args.inputs && typeof args.inputs === "object" && !Array.isArray(args.inputs)) {
+          inputs = {};
+          for (const [k, v] of Object.entries(args.inputs as Record<string, unknown>)) {
+            if (typeof v === "string") inputs[k] = v;
+          }
+        }
+        const content = new ToolFormsWidget(app, tool, input, inputs);
         const widget = new MainAreaWidget({ content });
         widget.id = `neurodesk-tool-forms-${Date.now()}`;
         widget.title.label = "Tool Runner";

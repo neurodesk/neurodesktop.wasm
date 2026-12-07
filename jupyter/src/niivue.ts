@@ -11,6 +11,7 @@ import { IRenderMimeRegistry } from "@jupyterlab/rendermime";
 import type { IRenderMime } from "@jupyterlab/rendermime-interfaces";
 import { Widget } from "@lumino/widgets";
 import { DRIVE_NAME, getBridge } from "./bridge";
+import { CMD_OPEN_TOOL_FORMS } from "./forms";
 import { CMD_OPEN_IN_WEBAPP } from "./webapps";
 
 export const NIIVUE_MIME = "application/vnd.neurodesk.niivue+json";
@@ -57,6 +58,7 @@ export interface NiivueViewerState {
   hasDrawing: boolean;
   drawingRevision: number;
   backgroundPath?: string;
+  lastSavedRoi?: { maskPath: string; backgroundPath: string };
   frame4D: number;
   totalFrames4D: number;
 }
@@ -214,8 +216,45 @@ class NiivueDocumentFactory extends ABCWidgetFactory<DocumentWidget<NiivueFrameW
   }
 
   protected createNewWidget(context: DocumentRegistry.IContext<DocumentRegistry.IModel>): DocumentWidget<NiivueFrameWidget> {
-    const content = new NiivueFrameWidget();
+    let lastRoi: { maskPath: string; backgroundPath: string } | undefined;
+    let unsubscribeRoi: (() => void) | undefined;
+
+    const measureRoiBtn = new ToolbarButton({
+      label: "Measure ROI (fslstats)",
+      tooltip: "Save an ROI mask first, then open FSL fslstats prefilled with this scan and saved ROI mask",
+      enabled: false,
+      onClick: () => {
+        if (!lastRoi || lastRoi.maskPath.startsWith(".neurodesk-niivue/")) return;
+        void this._commands.execute(CMD_OPEN_TOOL_FORMS, {
+          tool: "fsl-fslstats",
+          inputs: {
+            input: lastRoi.backgroundPath,
+            mask: lastRoi.maskPath,
+          },
+        });
+      },
+    });
+
+    const content = new NiivueFrameWidget(undefined, undefined, (win) => {
+      unsubscribeRoi?.();
+      unsubscribeRoi = win.ndViewer?.subscribeState((st) => {
+        const roi = st.lastSavedRoi;
+        if (roi && roi.backgroundPath && roi.maskPath && !roi.maskPath.startsWith(".neurodesk-niivue/")) {
+          lastRoi = roi;
+          measureRoiBtn.enabled = true;
+          measureRoiBtn.node.title = `Measure /data/${roi.backgroundPath} inside /data/${roi.maskPath} with fslstats`;
+        } else {
+          lastRoi = undefined;
+          measureRoiBtn.enabled = false;
+        }
+      });
+    });
     const widget = new DocumentWidget({ content, context });
+    widget.disposed.connect(() => {
+      unsubscribeRoi?.();
+      unsubscribeRoi = undefined;
+    });
+    widget.toolbar.addItem("measure-roi-fslstats", measureRoiBtn);
     widget.toolbar.addItem(
       "open-in-webapp",
       new ToolbarButton({
@@ -230,6 +269,8 @@ class NiivueDocumentFactory extends ABCWidgetFactory<DocumentWidget<NiivueFrameW
       }),
     );
     const load = () => {
+      lastRoi = undefined;
+      measureRoiBtn.enabled = false;
       const wsPath = stripDrivePrefix(context.path);
       content.openSpec({ volumes: [{ path: wsPath }], showToolbar: true });
     };

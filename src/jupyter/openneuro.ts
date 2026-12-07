@@ -1,5 +1,5 @@
 import type { Workspace } from "../app/files.ts";
-import { streamDownloadToWorkspace, type ConnectorProgress } from "./connectors.ts";
+import { encodeValidatedS3Key, streamDownloadToWorkspace, type ConnectorProgress } from "./connectors.ts";
 
 const OPENNEURO_GRAPHQL = "https://openneuro.org/crn/graphql";
 const OPENNEURO_S3 = "https://s3.amazonaws.com/openneuro.org";
@@ -208,8 +208,8 @@ export async function downloadOpenNeuroFile(
   const id = validateDatasetId(datasetId);
   const safePath = safeDatasetPath(relPath);
   if (!safePath) throw new Error(`Invalid dataset file path: ${relPath}`);
-  const fetchSuffix = s3Key && !s3Key.includes("\0") && !s3Key.startsWith("/") ? s3Key : safePath;
-  const encodedKey = `${id}/${fetchSuffix}`.split("/").map(encodeURIComponent).join("/");
+  const fetchSuffix = s3Key ?? safePath;
+  const encodedKey = `${encodeURIComponent(id)}/${encodeValidatedS3Key(fetchSuffix)}`;
   const url = `${OPENNEURO_S3}/${encodedKey}`;
   return streamDownloadToWorkspace(workspace, url, `${id}/${safePath}`, {
     allowedHosts: ["s3.amazonaws.com"],

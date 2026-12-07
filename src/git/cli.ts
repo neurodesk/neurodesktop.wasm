@@ -6,6 +6,7 @@ import git from "isomorphic-git";
 import http from "isomorphic-git/http/web";
 import type { Workspace } from "../app/files.ts";
 import { createGitFs, toWorkspacePath } from "./fs.ts";
+import { hashGitBlobBytes, hashGitBlobStream } from "./sha1.ts";
 
 // Ensure isomorphic-git sees global Buffer in browser bundles.
 (globalThis as { Buffer?: typeof Buffer }).Buffer ??= Buffer;
@@ -1078,28 +1079,6 @@ export async function runGit(argv: string[], opts: GitRunOptions): Promise<numbe
         const match = (filepath: string) =>
           pathspecs.length === 0 || pathspecs.some((p) => !p || filepath === p || filepath.startsWith(`${p}/`));
 
-        const bytesEqual = (a: Uint8Array, b: Uint8Array): boolean => {
-          if (a.length !== b.length) return false;
-          for (let i = 0; i < a.length; i++) {
-            if (a[i] !== b[i]) return false;
-          }
-          return true;
-        };
-
-        const worktreeEqualsBlob = async (wsPath: string, blob: Uint8Array): Promise<boolean> => {
-          const CHUNK = 64 * 1024;
-          for (let off = 0; off < blob.length; off += CHUNK) {
-            const want = Math.min(CHUNK, blob.length - off);
-            const slice = await workspace.readRange(wsPath, off, want);
-            if (slice.length !== want) return false;
-            for (let i = 0; i < want; i++) {
-              if (slice[i] !== blob[off + i]) return false;
-            }
-          }
-          const extra = await workspace.readRange(wsPath, blob.length, 1);
-          return extra.length === 0;
-        };
-
         if (cached) {
           // Compare HEAD vs STAGE by object ID first (zero blob reads for clean files of any size).
           let hasHead = false;
@@ -1141,9 +1120,10 @@ export async function runGit(argv: string[], opts: GitRunOptions): Promise<numbe
           return 0;
         }
 
-        // Working-tree diff (STAGE vs worktree) using git.walk([git.STAGE()]) + bounded
-        // workspace.stat / workspace.readRange so oversized working files are NEVER read in full.
-        const tracked: { filepath: string; stageOid: string }[] = [];
+        // Working-tree diff (STAGE vs worktree) using git.walk([git.STAGE()]) + streaming
+        // Git blob SHA-1 over bounded workspace.readRange chunks so neither oversized working
+        // files nor unchanged indexed blobs are ever loaded in full into memory.
+        const tracked: { filepath: string; stageOid: string; stageSize?: number }[] = [];
         await git.walk({
           fs,
           dir,
@@ -1154,69 +1134,111 @@ export async function runGit(argv: string[], opts: GitRunOptions): Promise<numbe
             if (stageType !== "blob") return undefined;
             if (!match(filepath)) return undefined;
             const stageOid = await stageW.oid();
-            if (stageOid) tracked.push({ filepath, stageOid });
+            let stageSize: number | undefined;
+            try {
+              const st = await stageW.stat();
+              if (st && typeof st.size === "number" && Number.isFinite(st.size) && st.size > 0 && st.size < 0xffffffff) {
+                stageSize = st.size;
+              }
+            } catch {}
+            if (stageOid) tracked.push({ filepath, stageOid, stageSize });
             return undefined;
           },
         });
         tracked.sort((a, b) => a.filepath.localeCompare(b.filepath));
-        for (const { filepath, stageOid } of tracked) {
-          const oldBytes = (await git.readBlob({ fs, dir, oid: stageOid })).blob;
+        const fmtKb = (n: number | undefined) => (n !== undefined ? `${Math.round(n / 1024)} KiB` : "unknown");
+        for (const { filepath, stageOid, stageSize } of tracked) {
+          if (signal?.aborted) throw new DOMException("Git diff aborted", "AbortError");
           const wsPath = toWorkspacePath(`${dir === "/" ? "" : dir}/${filepath}`);
           const exists = Boolean(wsPath && (await workspace.exists(wsPath)));
-          const st = exists ? await workspace.stat(wsPath) : undefined;
-          if (!exists || !st || st.type === "dir") {
+          const st1 = exists ? await workspace.stat(wsPath) : undefined;
+
+          // Tracked file deleted or replaced by a directory
+          if (!exists || !st1 || st1.type === "dir") {
             if (nameOnly) {
               await stdout(`${filepath}\n`);
+            } else if (stageSize !== undefined && stageSize > MAX_RAW_DIFF_BYTES) {
+              await stdout(
+                `diff --git a/${filepath} b/${filepath}\n`
+                + `(raw diff skipped: deleted file exceeds ${Math.round(MAX_RAW_DIFF_BYTES / 1024)} KiB browser diff limit — `
+                + `old: ${fmtKb(stageSize)}, new: 0 KiB)\n`,
+              );
             } else {
+              const oldBytes = (await git.readBlob({ fs, dir, oid: stageOid })).blob;
               const patch = formatPatch(filepath, oldBytes, undefined);
               if (patch) await stdout(patch);
             }
             continue;
           }
-          const workSize = st.size;
+
+          const workSize = st1.size;
+
+          // Case A: Working-tree file is > 512 KiB — NEVER call git.readBlob or workspace.read!
           if (workSize !== undefined && workSize > MAX_RAW_DIFF_BYTES) {
-            const unchanged = workSize === oldBytes.length && (await worktreeEqualsBlob(wsPath, oldBytes));
-            if (unchanged) continue;
+            let modified = true;
+            // Git index stores 32-bit file size (wraps at 4 GiB), so always hash when workSize >= 2^32.
+            const indexSizeComparable = workSize < 0x100000000;
+            if (stageSize === undefined || !indexSizeComparable || stageSize === workSize) {
+              const workOid = await hashGitBlobStream(
+                workSize,
+                (off, len) => workspace.readRange(wsPath, off, len),
+                { signal },
+              );
+              if (signal?.aborted) throw new DOMException("Aborted", "AbortError");
+              const st2 = await workspace.stat(wsPath).catch(() => undefined);
+              const movedDuringHash = !st2 || st2.type === "dir" || st2.size !== workSize || st2.mtimeMs !== st1.mtimeMs;
+              modified = movedDuringHash || workOid !== stageOid;
+            }
+            if (!modified) continue;
             if (nameOnly) {
               await stdout(`${filepath}\n`);
             } else {
-              const fmtKb = (n: number) => `${Math.round(n / 1024)} KiB`;
               await stdout(
                 `diff --git a/${filepath} b/${filepath}\n`
                 + `(raw diff skipped: file exceeds ${Math.round(MAX_RAW_DIFF_BYTES / 1024)} KiB browser diff limit — `
-                + `old: ${fmtKb(oldBytes.length)}, new: ${fmtKb(workSize)})\n`,
+                + `old: ${fmtKb(stageSize)}, new: ${fmtKb(workSize)})\n`,
               );
             }
             continue;
           }
+
+          // Case B: Working-tree file is <= 512 KiB (or unknown size): read bounded slice first.
           const newBytes = await workspace.readRange(wsPath, 0, MAX_RAW_DIFF_BYTES + 1);
           if (newBytes.length > MAX_RAW_DIFF_BYTES) {
-            const unchanged = oldBytes.length > MAX_RAW_DIFF_BYTES && (await worktreeEqualsBlob(wsPath, oldBytes));
-            if (unchanged) continue;
+            // Unknown-size stat turned out > 512 KiB; treat as oversized without full read.
             if (nameOnly) {
               await stdout(`${filepath}\n`);
             } else {
-              const patch = formatPatch(filepath, oldBytes, newBytes);
-              if (patch) await stdout(patch);
+              await stdout(
+                `diff --git a/${filepath} b/${filepath}\n`
+                + `(raw diff skipped: file exceeds ${Math.round(MAX_RAW_DIFF_BYTES / 1024)} KiB browser diff limit — `
+                + `old: ${fmtKb(stageSize)}, new: >${Math.round(MAX_RAW_DIFF_BYTES / 1024)} KiB)\n`,
+              );
             }
             continue;
           }
-          if (oldBytes.length > MAX_RAW_DIFF_BYTES) {
-            if (nameOnly) {
-              await stdout(`${filepath}\n`);
-            } else {
-              const patch = formatPatch(filepath, oldBytes, newBytes);
-              if (patch) await stdout(patch);
-            }
-            continue;
-          }
-          if (bytesEqual(oldBytes, newBytes)) continue;
+
+          // Hash bounded working bytes against stageOid: zero git.readBlob calls for clean files!
+          if (hashGitBlobBytes(newBytes) === stageOid) continue;
+
           if (nameOnly) {
             await stdout(`${filepath}\n`);
-          } else {
-            const patch = formatPatch(filepath, oldBytes, newBytes);
-            if (patch) await stdout(patch);
+            continue;
           }
+
+          // File is definitely modified; if index entry is known > 512 KiB, skip readBlob!
+          if (stageSize !== undefined && stageSize > MAX_RAW_DIFF_BYTES) {
+            await stdout(
+              `diff --git a/${filepath} b/${filepath}\n`
+              + `(raw diff skipped: file exceeds ${Math.round(MAX_RAW_DIFF_BYTES / 1024)} KiB browser diff limit — `
+              + `old: ${fmtKb(stageSize)}, new: ${fmtKb(newBytes.length)})\n`,
+            );
+            continue;
+          }
+
+          const oldBytes = (await git.readBlob({ fs, dir, oid: stageOid })).blob;
+          const patch = formatPatch(filepath, oldBytes, newBytes);
+          if (patch) await stdout(patch);
         }
         return 0;
       }

@@ -56,6 +56,8 @@ export interface BridgeDiagnostics {
   storagePersisted?: boolean;
   cvmfs: BridgeCvmfsDiagnostics;
   storage: BridgeStorageSummary;
+  report?: Record<string, unknown>;
+  formattedLines?: string[];
 }
 
 export interface BridgeStorageSummary {
@@ -76,6 +78,8 @@ export interface BridgeStorageSummary {
   mlCacheBytes: number;
   mlCacheUnknownSizeEntries: number;
   mlCacheError?: string;
+  assetCacheEntries?: number;
+  assetCacheBytes?: number;
   containerSource: BridgeContainerSourceMode;
   lastError?: string;
 }
@@ -125,6 +129,87 @@ export interface BridgeDicomResult {
   files: string[];
   firstVolume?: string;
   log: string;
+  exitCode?: number;
+  partialWarning?: string;
+}
+
+export type BridgeBidsDatatype = "anat" | "func" | "dwi" | "fmap";
+
+export interface BridgeScannedDicomSeries {
+  id: string;
+  niftiPath: string;
+  extension: ".nii.gz" | ".nii";
+  jsonPath?: string;
+  bvalPath?: string;
+  bvecPath?: string;
+  sizeBytes: number;
+  previewLabel: string;
+  seriesNumber?: number;
+  derivedOrScout: boolean;
+  suggestedDatatype: BridgeBidsDatatype;
+  suggestedSuffix: string;
+  suggestedTask?: string;
+  suggestedDir?: string;
+  suggestedEcho?: string;
+  suggestedPart?: string;
+  sidecarError?: string;
+}
+
+export interface BridgeDicomBidsScanResult {
+  series: BridgeScannedDicomSeries[];
+  truncated: boolean;
+  scannedFileCount: number;
+}
+
+export interface BridgeDicomBidsSeriesOverride {
+  id: string;
+  include: boolean;
+  datatype: BridgeBidsDatatype;
+  suffix: string;
+  task?: string;
+  acq?: string;
+  ce?: string;
+  rec?: string;
+  dir?: string;
+  run?: string;
+  echo?: string;
+  part?: string;
+}
+
+export interface BridgeDicomBidsImportConfig {
+  sourceDir: string;
+  datasetDir: string;
+  datasetName?: string;
+  subject: string;
+  session?: string;
+  series: BridgeDicomBidsSeriesOverride[];
+}
+
+export interface BridgeDicomBidsPlan {
+  valid: boolean;
+  datasetDir: string;
+  subjectId: string;
+  sessionId?: string;
+  plannedFiles: {
+    seriesId: string;
+    sourcePath: string;
+    targetPath: string;
+    kind: "nifti" | "json" | "bval" | "bvec";
+    injectTaskName?: string;
+  }[];
+  errors: { severity: "error" | "warning"; seriesId?: string; message: string }[];
+  warnings: { severity: "error" | "warning"; seriesId?: string; message: string }[];
+  includedSeriesCount: number;
+  skippedSeriesCount: number;
+}
+
+export interface BridgeDicomBidsCommitResult {
+  datasetDir: string;
+  subjectId: string;
+  sessionId?: string;
+  writtenFiles: string[];
+  createdDatasetDescription: boolean;
+  updatedParticipantsTsv: boolean;
 }
 
 export interface BridgeOpenNeuroDataset {
@@ -197,6 +282,76 @@ export interface BridgeZenodoListing {
   title: string;
   doi?: string;
   files: BridgeZenodoFile[];
+}
+
+export interface BridgeBidsListingItem {
+  relPath: string;
+  remoteKey: string;
+  size: number;
+  subject?: string;
+  modality?: string;
+}
+
+export interface BridgeBidsSubsetFilter {
+  subjects?: string[];
+  modalities?: string[];
+  suffixes?: string[];
+  pathQuery?: string;
+  includeDerivatives?: boolean;
+  maxBudgetBytes?: number;
+  maxFiles?: number;
+}
+
+export interface BridgeBidsSubsetPlanItem extends BridgeBidsListingItem {
+  reason: "matched" | "root-metadata" | "inherited-sidecar" | "companion";
+}
+
+export interface BridgeBidsSubsetPlan {
+  items: BridgeBidsSubsetPlanItem[];
+  matchedCount: number;
+  companionCount: number;
+  totalBytes: number;
+  budgetBytes: number;
+  maxFiles: number;
+  truncatedBlocked: boolean;
+  blockReason?: string;
+  exceedsBudget: boolean;
+  exceedsMaxFiles: boolean;
+  subjects: string[];
+  modalities: string[];
+  suffixes: string[];
+}
+
+export interface BridgeBidsSubsetProgress {
+  completedFiles: number;
+  totalFiles: number;
+  downloadedFiles: number;
+  skippedFiles: number;
+  failedFiles: number;
+  receivedBytes: number;
+  budgetBytes: number;
+  currentFile?: string;
+}
+
+export interface BridgeBidsSubsetDownloadRequest {
+  source: "openneuro" | "s3";
+  datasetId?: string;
+  bucketUrl?: string;
+  destRoot: string;
+  files: BridgeBidsListingItem[];
+  truncated: boolean;
+  budgetBytes?: number;
+  concurrency?: number;
+}
+
+export interface BridgeBidsSubsetDownloadResult {
+  destRoot: string;
+  downloaded: string[];
+  skipped: string[];
+  failed: { relPath: string; error: string }[];
+  cancelled: boolean;
+  budgetExceeded: boolean;
+  receivedBytes: number;
 }
 
 export interface BridgeNotebookCellDiff {
@@ -412,6 +567,13 @@ export interface NeurodeskBridge {
   consumePendingPipeline(): BridgePendingPipeline | undefined;
   convertDicomInWorkspace(path: string, outputDir?: string): Promise<BridgeDicomResult>;
   pickAndConvertDicoms(folderMode?: boolean): Promise<BridgeDicomResult | undefined>;
+  scanDicomBidsSource(sourceDir: string): Promise<BridgeDicomBidsScanResult>;
+  planDicomBidsImport(
+    scanned: BridgeScannedDicomSeries[],
+    config: BridgeDicomBidsImportConfig,
+    options?: { truncated?: boolean },
+  ): Promise<BridgeDicomBidsPlan>;
+  commitDicomBidsImport(config: BridgeDicomBidsImportConfig): Promise<BridgeDicomBidsCommitResult>;
   listeningPorts(): Promise<number[]>;
   guestPortUrl(port: number, path?: string): Promise<string>;
   searchOpenNeuro(query: string): Promise<BridgeOpenNeuroDataset[]>;
@@ -432,6 +594,16 @@ export interface NeurodeskBridge {
     onProgress?: (progress: BridgeConnectorProgress) => void,
     registerCancel?: (cancel: () => void) => void,
   ): Promise<string>;
+  planBidsSubset(
+    items: BridgeBidsListingItem[],
+    truncated: boolean,
+    filter?: BridgeBidsSubsetFilter,
+  ): Promise<BridgeBidsSubsetPlan>;
+  downloadBidsSubset(
+    request: BridgeBidsSubsetDownloadRequest,
+    onProgress?: (progress: BridgeBidsSubsetProgress) => void,
+    registerCancel?: (cancel: () => void) => void,
+  ): Promise<BridgeBidsSubsetDownloadResult>;
   searchZenodo(query: string): Promise<BridgeZenodoRecord[]>;
   listZenodoRecord(recordId: string): Promise<BridgeZenodoListing>;
   downloadZenodoFile(

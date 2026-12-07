@@ -29,7 +29,12 @@ import {
   type ProvenanceRunSnapshot,
   type ProvenanceStepRecord,
 } from "./provenance";
-import { CMD_OPEN_QC_GALLERY } from "./qc-gallery";
+import {
+  buildQcReportHtmlFromTsv,
+  CMD_OPEN_QC_GALLERY,
+  hasUnsavedQcDrafts,
+} from "./qc-gallery";
+import { unescapeTsvField } from "./qc-report";
 
 export const CMD_OPEN_PIPELINE_BUILDER = "neurodesk:open-pipeline-builder";
 
@@ -173,6 +178,7 @@ class PipelineBuilderWidget extends Widget {
   private readonly _runBtn: HTMLButtonElement;
   private readonly _cancelBtn: HTMLButtonElement;
   private readonly _exportBtn: HTMLButtonElement;
+  private readonly _includeQcCheckbox: HTMLInputElement;
   private _lastRunProvenance?: ProvenanceRunSnapshot;
 
   private _steps: PipelineStep[] = [];
@@ -441,7 +447,26 @@ class PipelineBuilderWidget extends Widget {
     shareLinkBtn.style.cssText = BTN_CSS;
     shareLinkBtn.addEventListener("click", () => void this._copyShareLink());
 
-    actions.append(this._runBtn, this._cancelBtn, this._exportBtn, exportJsonBtn, exportProvenanceBtn, shareLinkBtn);
+    const includeQcLabel = document.createElement("label");
+    includeQcLabel.style.cssText =
+      "display:inline-flex;align-items:center;gap:5px;font-size:11px;color:var(--jp-ui-font-color2);cursor:pointer;";
+    includeQcLabel.title =
+      "Attach committed qc_ratings.tsv and regenerated CSP-hardened qc_report.html when found in the matching dataset/derivatives root";
+    this._includeQcCheckbox = document.createElement("input");
+    this._includeQcCheckbox.type = "checkbox";
+    this._includeQcCheckbox.checked = true;
+    this._includeQcCheckbox.setAttribute("data-testid", "nd-provenance-include-qc");
+    includeQcLabel.append(this._includeQcCheckbox, document.createTextNode("Include committed QC"));
+
+    actions.append(
+      this._runBtn,
+      this._cancelBtn,
+      this._exportBtn,
+      exportJsonBtn,
+      exportProvenanceBtn,
+      shareLinkBtn,
+      includeQcLabel,
+    );
 
     this._logEl = document.createElement("pre");
     this._logEl.style.cssText =
@@ -1553,10 +1578,97 @@ class PipelineBuilderWidget extends Widget {
           steps: [],
         };
       }
-      const res = await exportBidsProvenanceToWorkspace(bridge, snapshot);
+      let qcExtras: { qcRoot: string; ratingsTsv: string; reportHtml: string } | undefined;
+      let qcNote = "";
+      if (this._includeQcCheckbox.checked) {
+        const candidateRoots: string[] = [];
+        let singleRunPaths: Set<string> | undefined;
+        if (currentContext.runMode === "batch" && currentContext.batchConfig) {
+          const dRoot = currentContext.batchConfig.derivativesRoot.trim().replace(/^\/+|\/+$/g, "");
+          const rRoot = currentContext.batchConfig.root.trim().replace(/^\/+|\/+$/g, "");
+          if (dRoot) candidateRoots.push(dRoot);
+          if (rRoot && !candidateRoots.includes(rRoot)) candidateRoots.push(rRoot);
+        } else {
+          // Single-run mode: resolve dataset root strictly from actual File inputs (never outputs
+          // or unrelated string fields), require all inputs to agree unambiguously, AND require
+          // positive evidence inside qc_ratings.tsv (at least one row matching an input or output
+          // of this pipeline) before auto-attaching QC.
+          const resolvedInputRoots = new Set<string>();
+          singleRunPaths = new Set<string>();
+          for (const step of this._steps) {
+            const desc = this._byId.get(step.descriptorId);
+            if (!desc) continue;
+            for (const inp of desc.inputs) {
+              if (inp.type !== "File" || inp.output) continue;
+              if (step.bindings[inp.id]) continue;
+              const rawVal = step.values[inp.id];
+              if (typeof rawVal !== "string" || !rawVal.trim()) continue;
+              const clean = rawVal.trim().replace(/^\/+/, "");
+              const segs = clean.split("/").filter(Boolean);
+              if (segs.length === 0) continue;
+              singleRunPaths.add(clean);
+              const subIdx = segs.findIndex((s) => /^sub-[A-Za-z0-9]+$/.test(s));
+              if (subIdx >= 0) {
+                resolvedInputRoots.add(segs.slice(0, subIdx).join("/"));
+              } else {
+                resolvedInputRoots.add(segs.slice(0, -1).join("/"));
+              }
+            }
+          }
+          for (const rec of snapshot.steps) {
+            for (const out of rec.outputs) {
+              const clean = out.trim().replace(/^\/+/, "");
+              if (clean) singleRunPaths.add(clean);
+            }
+          }
+          if (resolvedInputRoots.size === 1) {
+            candidateRoots.push([...resolvedInputRoots][0]);
+          } else if (resolvedInputRoots.size > 1) {
+            qcNote = " (skipped QC auto-attach: single-run inputs span multiple folders)";
+          }
+        }
+
+        const tsvMatchesSingleRun = (tsvText: string, expectedPaths: ReadonlySet<string>): boolean => {
+          const lines = tsvText.replace(/\r\n/g, "\n").split("\n").filter((l) => l.trim().length > 0);
+          if (lines.length < 2) return false;
+          const headers = lines[0].split("\t").map((h) => h.trim());
+          const fileIdx = headers.indexOf("file");
+          if (fileIdx < 0) return false;
+          for (let i = 1; i < lines.length; i++) {
+            const rawCell = unescapeTsvField(lines[i].split("\t")[fileIdx] ?? "").trim().replace(/^\/+/, "");
+            if (rawCell && expectedPaths.has(rawCell)) return true;
+          }
+          return false;
+        };
+
+        for (const root of candidateRoots) {
+          const tsvPath = root ? `${root}/qc_ratings.tsv` : "qc_ratings.tsv";
+          try {
+            const bytes = await bridge.read(tsvPath);
+            const ratingsTsv = new TextDecoder("utf-8").decode(bytes);
+            if (ratingsTsv.trim().length > 0) {
+              if (singleRunPaths && !tsvMatchesSingleRun(ratingsTsv, singleRunPaths)) {
+                qcNote = ` (skipped /data/${tsvPath}: no rows match this run's input/output files)`;
+                continue;
+              }
+              qcExtras = {
+                qcRoot: root,
+                ratingsTsv,
+                reportHtml: buildQcReportHtmlFromTsv(root, ratingsTsv),
+              };
+              if (hasUnsavedQcDrafts(root)) {
+                qcNote = ` (warning: unsaved QC drafts in /data/${root || ""} were NOT included — export qc_ratings.tsv first)`;
+              }
+              break;
+            }
+          } catch {}
+        }
+      }
+
+      const res = await exportBidsProvenanceToWorkspace(bridge, snapshot, qcExtras);
       await this._app.commands.execute("filebrowser:refresh").catch(() => {});
       this._appendLog(
-        `\nExported BIDS Derivatives provenance bundle (${res.fileCount} files, ${res.pinned ? "pinned" : "unpinned draft"}): /data/${res.dirPath}\n`,
+        `\nExported BIDS Derivatives provenance bundle (${res.fileCount} files, ${res.pinned ? "pinned" : "unpinned draft"}${qcExtras ? `, +QC from /data/${qcExtras.qcRoot || ""}` : ""}): /data/${res.dirPath}${qcNote}\n`,
       );
     } catch (err) {
       void showErrorMessage("Export BIDS Provenance Failed", errorMessage(err));

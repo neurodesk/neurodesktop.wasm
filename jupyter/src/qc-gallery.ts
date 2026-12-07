@@ -3,7 +3,18 @@ import { ICommandPalette, MainAreaWidget, showErrorMessage } from "@jupyterlab/a
 import { ILauncher } from "@jupyterlab/launcher";
 import { Widget } from "@lumino/widgets";
 import { errorMessage, getBridge } from "./bridge";
+import {
+  buildQcReportHtmlFromTsv,
+  escapeHtml,
+  escapeSpreadsheetTsvField,
+  escapeTsvField,
+  QC_TSV_SPREADSHEET_FORMAT,
+  unescapeSpreadsheetTsvField,
+  unescapeTsvField,
+} from "./qc-report";
 import { CMD_OPEN_IN_WEBAPP } from "./webapps";
+
+export { buildQcReportHtmlFromTsv, escapeSpreadsheetTsvField, escapeTsvField, unescapeSpreadsheetTsvField };
 import {
   renderNiftiMosaicFromWorkspace,
   renderPairComparisonFromWorkspace,
@@ -85,15 +96,6 @@ function reconcileDraftStorage(
   } catch {}
 }
 
-function escapeHtml(text: string): string {
-  return text
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;")
-    .replace(/'/g, "&#39;");
-}
-
 interface BidsEntityMeta {
   sub: string;
   ses: string;
@@ -133,17 +135,18 @@ function parseBidsEntityMeta(path: string): BidsEntityMeta {
 const MAX_REPORT_IMAGES = 60;
 const MAX_REPORT_PNG_BYTES = 6 * 1024 * 1024;
 
-function escapeTsvField(text: string): string {
-  return text.replace(/\\/g, "\\\\").replace(/\t/g, "\\t").replace(/\r/g, "\\r").replace(/\n/g, "\\n");
-}
-
-function unescapeTsvField(text: string): string {
-  return text.replace(/\\([\\trn])/g, (_m, ch: string) => {
-    if (ch === "t") return "\t";
-    if (ch === "r") return "\r";
-    if (ch === "n") return "\n";
-    return "\\";
-  });
+/** Returns true if uncommitted localStorage QC draft edits exist for `root`. */
+export function hasUnsavedQcDrafts(root: string): boolean {
+  const clean = root.trim().replace(/^\/+|\/+$/g, "");
+  const tsvPath = clean ? `${clean}/qc_ratings.tsv` : "qc_ratings.tsv";
+  try {
+    const raw = localStorage.getItem(`neurodesk.qc.draft:${tsvPath}`);
+    if (!raw) return false;
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    return Boolean(parsed && typeof parsed === "object" && Object.keys(parsed).length > 0);
+  } catch {
+    return false;
+  }
 }
 
 function inferSubject(path: string): string {
@@ -427,7 +430,15 @@ class QcGalleryWidget extends Widget {
     this._exportHtmlBtn.style.cssText = BTN_CSS;
     this._exportHtmlBtn.addEventListener("click", () => void this._exportHtmlReport());
 
-    exportBtns.append(this._exportBtn, this._exportHtmlBtn);
+    const copyWarnFailBtn = document.createElement("button");
+    copyWarnFailBtn.type = "button";
+    copyWarnFailBtn.textContent = "Copy Warn/Fail";
+    copyWarnFailBtn.title = "Copy paths of all volumes rated Warn or Fail (for re-running or exclusion lists)";
+    copyWarnFailBtn.setAttribute("data-testid", "nd-qc-copy-warn-fail");
+    copyWarnFailBtn.style.cssText = BTN_CSS;
+    copyWarnFailBtn.addEventListener("click", () => void this._copyWarnFailPaths());
+
+    exportBtns.append(this._exportBtn, this._exportHtmlBtn, copyWarnFailBtn);
     headRow.append(title, exportBtns);
 
     const controls = document.createElement("div");
@@ -812,13 +823,15 @@ class QcGalleryWidget extends Widget {
       const fpIdx = headerCols.indexOf("fingerprint");
       const ovPathIdx = headerCols.indexOf("overlay_path");
       const ovFpIdx = headerCols.indexOf("overlay_fingerprint");
+      const fmtIdx = headerCols.indexOf("tsv_format");
       for (let i = 1; i < lines.length; i++) {
         const cols = lines[i].split("\t");
         const path = unescapeTsvField(cols[0] ?? "").trim();
         if (!path) continue;
         const rating = (cols[2]?.trim() as QcRating) || "unrated";
         const safeRating: QcRating = rating === "pass" || rating === "warn" || rating === "fail" ? rating : "unrated";
-        const note = unescapeTsvField(cols[3] ?? "");
+        const isSpreadsheet = fmtIdx >= 0 && (cols[fmtIdx] ?? "").trim() === QC_TSV_SPREADSHEET_FORMAT;
+        const note = isSpreadsheet ? unescapeSpreadsheetTsvField(cols[3] ?? "") : unescapeTsvField(cols[3] ?? "");
         const ratedSize = cols[6] ? Number(cols[6]) : undefined;
         const ratedMtimeMs = cols[7] ? Number(cols[7]) : undefined;
         const updatedAt = cols[8]?.trim() || undefined;
@@ -1389,6 +1402,21 @@ ${cardHtml.join("\n")}
     }
   }
 
+  private async _copyWarnFailPaths(): Promise<void> {
+    const flagged = this._entries.filter((e) => e.rating === "warn" || e.rating === "fail");
+    if (!flagged.length) {
+      this._statusEl.textContent = "No volumes are currently rated Warn or Fail.";
+      return;
+    }
+    const text = flagged.map((e) => `/data/${e.path}`).join("\n");
+    try {
+      await navigator.clipboard.writeText(text);
+      this._statusEl.textContent = `Copied ${flagged.length} Warn/Fail volume path(s) to clipboard.`;
+    } catch {
+      this._statusEl.textContent = `Warn/Fail paths (${flagged.length}): ${flagged.map((e) => e.path).join(", ")}`;
+    }
+  }
+
   private async _exportTsv(): Promise<void> {
     if (this._scanning) return;
     const bridge = getBridge();
@@ -1415,17 +1443,17 @@ ${cardHtml.join("\n")}
 
       if (scanGen !== this._scanGen || this.isDisposed) return;
 
-      // Append overlay columns at the END so legacy positional readers remain backwards-compatible.
+      // Append overlay & format-marker columns at the END so legacy positional readers remain backwards-compatible.
       const header =
-        "file\tsubject\trating\tnote\tdims\tvoxel_mm\tsize_bytes\tmtime_ms\tupdated_at\tfingerprint\toverlay_path\toverlay_fingerprint";
+        "file\tsubject\trating\tnote\tdims\tvoxel_mm\tsize_bytes\tmtime_ms\tupdated_at\tfingerprint\toverlay_path\toverlay_fingerprint\ttsv_format";
       const rows = entries.map((e) => {
         const dims = e.mosaic ? e.mosaic.dims.join("x") : "";
         const vox = e.mosaic ? e.mosaic.voxelMm.map((v) => v.toFixed(3)).join("x") : "";
         return [
           escapeTsvField(e.path),
-          escapeTsvField(e.subject),
+          escapeSpreadsheetTsvField(e.subject),
           e.rating,
-          escapeTsvField(e.note),
+          escapeSpreadsheetTsvField(e.note),
           dims,
           vox,
           String(e.ratedSize ?? e.size),
@@ -1434,6 +1462,7 @@ ${cardHtml.join("\n")}
           e.ratedFingerprint ?? e.mosaic?.fingerprint ?? "",
           escapeTsvField(e.ratedOverlayPath ?? e.mosaic?.overlayPath ?? ""),
           e.ratedOverlayFingerprint ?? e.mosaic?.overlayFingerprint ?? "",
+          QC_TSV_SPREADSHEET_FORMAT,
         ].join("\t");
       });
 

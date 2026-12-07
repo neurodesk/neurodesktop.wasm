@@ -8,7 +8,7 @@
  *   node scripts/check-bundles.mjs           # report + enforce budgets
  *   node scripts/check-bundles.mjs --report  # report only
  */
-import { existsSync, readFileSync, statSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { resolve } from "node:path";
 
 const reportOnly = process.argv.includes("--report");
@@ -109,3 +109,14 @@ if (!reportOnly && !vendorOk) {
   console.error(`\nlmLite vendor directory exceeded ${VENDOR_BUDGET_MB} MB budget.`);
   process.exit(1);
 }
+
+// Enforce content-hashed filenames for every file in `dist/assets/` so `public/isolation.js`
+// can safely cache-first `<scope>assets/*` without deploy-skew risk.
+const assetsDir = resolve(distDir, "assets");
+const HASHED_ASSET_RE = /-[A-Za-z0-9_-]{8}\.[a-z0-9]+(?:\.map)?$/i;
+const unhashed = readdirSync(assetsDir).filter((name) => !HASHED_ASSET_RE.test(name));
+if (unhashed.length > 0) {
+  console.error(`\nFound unhashed file(s) in dist/assets/ (unsafe for SW asset caching): ${unhashed.join(", ")}`);
+  process.exit(1);
+}
+console.log(`${"dist/assets hash".padEnd(16)} ${String(readdirSync(assetsDir).length).padStart(8)} files  [OK]`);

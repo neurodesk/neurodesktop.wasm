@@ -1,94 +1,11 @@
-import { errorMessage, getBridge, type BridgeDiagnostics } from "./bridge";
+import { errorMessage, getBridge } from "./bridge";
 
 const BTN_CSS =
   "padding:3px 7px;border:1px solid var(--jp-border-color1);border-radius:4px;background:var(--jp-layout-color2);color:var(--jp-ui-font-color1);cursor:pointer;font-size:11px;";
 
-interface WebGpuProbeResult {
-  status: "available" | "unavailable" | "unsupported" | "timeout" | "error";
-  detail?: string;
-}
-
-async function probeWebGpu(): Promise<WebGpuProbeResult> {
-  const nav = navigator as Navigator & {
-    gpu?: {
-      requestAdapter: () => Promise<{ info?: { vendor?: string; architecture?: string; description?: string } } | null>;
-    };
-  };
-  if (!nav.gpu || typeof nav.gpu.requestAdapter !== "function") {
-    return { status: "unsupported" };
-  }
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  try {
-    const adapter = await Promise.race([
-      nav.gpu.requestAdapter(),
-      new Promise<"__timeout__">((resolve) => {
-        timer = setTimeout(() => resolve("__timeout__"), 1500);
-      }),
-    ]);
-    if (adapter === "__timeout__") return { status: "timeout" };
-    if (!adapter) return { status: "unavailable" };
-    const info = adapter.info;
-    const parts = [info?.vendor, info?.architecture, info?.description].filter(Boolean);
-    return { status: "available", detail: parts.length ? parts.join(" / ") : undefined };
-  } catch (err) {
-    return { status: "error", detail: errorMessage(err) };
-  } finally {
-    if (timer !== undefined) clearTimeout(timer);
-  }
-}
-
-function formatBytes(bytes: number): string {
-  if (!Number.isFinite(bytes) || bytes < 0) return "0 B";
-  if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-  if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
-  return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
-}
-
 /**
- * Builds a path-free, observational JSON diagnostics payload safe to copy into bug reports.
- */
-export function buildSanitizedDiagnosticsReport(
-  diag: BridgeDiagnostics,
-  gpu: WebGpuProbeResult,
-): Record<string, unknown> {
-  return {
-    appVersion: diag.appVersion,
-    crossOriginIsolated: diag.crossOriginIsolated,
-    sharedArrayBuffer: diag.sharedArrayBuffer,
-    hardwareConcurrency: diag.hardwareConcurrency ?? null,
-    webgpuMainThread: gpu.status,
-    webgpuAdapterNote: "Worker WebGPU availability may differ from main thread.",
-    opfsState: diag.opfsState,
-    persistEnabled: diag.persistEnabled,
-    storagePersisted: diag.storagePersisted ?? null,
-    cvmfs: {
-      initialized: diag.cvmfs.initialized,
-      mode: diag.cvmfs.mode,
-      repository: diag.cvmfs.repository,
-      revision: diag.cvmfs.revision ?? null,
-      rootCatalog: diag.cvmfs.rootCatalog ?? null,
-      mirror: diag.cvmfs.mirror ?? null,
-      laggingMirrors: diag.cvmfs.laggingMirrors,
-    },
-    caches: {
-      cvmfsObjects: diag.storage.cvmfsObjects,
-      cvmfsBytes: diag.storage.cvmfsBytes,
-      cvmfsBudgetPreset: diag.storage.cvmfsBudgetPreset,
-      archiveRangeEntries: diag.storage.archiveRangeEntries,
-      mlCacheEntries: diag.storage.mlCacheEntries,
-      mlCacheBytes: diag.storage.mlCacheBytes,
-      mlCacheUnknownSizeEntries: diag.storage.mlCacheUnknownSizeEntries,
-      opfsFiles: diag.storage.opfsFiles,
-      opfsBytes: diag.storage.opfsBytes,
-      usageBytes: diag.storage.usageBytes ?? null,
-      quotaBytes: diag.storage.quotaBytes ?? null,
-    },
-  };
-}
-
-/**
- * Creates a lazy, observational System Diagnostics `<details>` section.
+ * Creates a lazy, observational System Diagnostics `<details>` section backed by the
+ * shared sanitized report builder in `src/diagnostics.ts` (via `bridge.diagnostics()`).
  * Opening or refreshing NEVER boots the Linux VM or acquires an OPFS writer lock.
  */
 export function createDiagnosticsSection(): HTMLDetailsElement {
@@ -127,8 +44,8 @@ export function createDiagnosticsSection(): HTMLDetailsElement {
   const output = document.createElement("pre");
   output.className = "nd-diagnostics-output";
   output.style.cssText =
-    "margin:0;white-space:pre-wrap;font-family:var(--jp-code-font-family);font-size:10.5px;line-height:1.4;color:var(--jp-ui-font-color2);";
-  output.textContent = "Open to inspect runtime diagnostics (read-only).";
+    "margin:0;padding:6px 8px;border-radius:4px;background:var(--jp-layout-color1);border:1px solid var(--jp-border-color2);font-family:var(--jp-code-font-family);font-size:10.5px;line-height:1.45;white-space:pre-wrap;word-break:break-word;color:var(--jp-ui-font-color1);";
+  output.textContent = "Expand to inspect browser isolation, WebGPU, CVMFS, and cache status.";
 
   body.append(actions, output);
   details.append(summary, body);
@@ -136,42 +53,17 @@ export function createDiagnosticsSection(): HTMLDetailsElement {
   let latestReport: Record<string, unknown> | undefined;
   let reqSeq = 0;
 
-  const refresh = async () => {
+  const refresh = async (): Promise<void> => {
     const seq = ++reqSeq;
     refreshBtn.disabled = true;
     copyNote.textContent = "";
     output.textContent = "Collecting diagnostics…";
     try {
-      const [diag, gpu] = await Promise.all([getBridge().diagnostics(), probeWebGpu()]);
+      const diag = await getBridge().diagnostics();
       if (seq !== reqSeq) return;
-      latestReport = buildSanitizedDiagnosticsReport(diag, gpu);
-      copyBtn.disabled = false;
-
-      const safeHost = (rawUrl: string): string => {
-        try {
-          return new URL(rawUrl).hostname || rawUrl;
-        } catch {
-          return rawUrl;
-        }
-      };
-      const cvmfsLine = !diag.cvmfs.initialized
-        ? "Not initialized (VM idle)"
-        : diag.cvmfs.mode === "offline"
-          ? `Offline (cached r${diag.cvmfs.revision ?? "?"})`
-          : diag.cvmfs.mode === "cached-lagging"
-            ? `Cached r${diag.cvmfs.revision ?? "?"} · lagging mirrors: ${diag.cvmfs.laggingMirrors.map((m) => `${safeHost(m.mirror)} (r${m.revision})`).join(", ")}`
-            : `Online r${diag.cvmfs.revision ?? "?"} via ${diag.cvmfs.mirror ? safeHost(diag.cvmfs.mirror) : "unknown"}`;
-
-      const gpuLine = gpu.detail ? `${gpu.status} (${gpu.detail})` : gpu.status;
-      const lines = [
-        `Isolation: COOP/COEP=${diag.crossOriginIsolated ? "yes" : "no"} · SAB/WASM threads=${diag.sharedArrayBuffer ? "yes" : "no"}`,
-        `WebGPU (page): ${gpuLine} (worker may differ)`,
-        `CPUs (browser): ${diag.hardwareConcurrency ?? "unknown"}`,
-        `CVMFS: ${cvmfsLine}`,
-        `OPFS /data: ${diag.opfsState} · ${diag.storage.opfsFiles} file(s) (${formatBytes(diag.storage.opfsBytes)})`,
-        `Caches: CVMFS ${formatBytes(diag.storage.cvmfsBytes)} · ML ${formatBytes(diag.storage.mlCacheBytes)} (${diag.storage.mlCacheEntries} entries)`,
-      ];
-      output.textContent = lines.join("\n");
+      latestReport = diag.report;
+      copyBtn.disabled = !latestReport;
+      output.textContent = (diag.formattedLines ?? []).join("\n") || JSON.stringify(diag.report ?? {}, null, 2);
     } catch (err) {
       if (seq !== reqSeq) return;
       output.textContent = `Diagnostics unavailable: ${errorMessage(err)}`;

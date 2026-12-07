@@ -71,6 +71,8 @@ export interface StorageSummary {
   mlCacheBytes: number;
   mlCacheUnknownSizeEntries: number;
   mlCacheError?: string;
+  assetCacheEntries: number;
+  assetCacheBytes: number;
   containerSource: ContainerSourceMode;
   lastError?: string;
 }
@@ -1741,6 +1743,27 @@ export async function getStorageSummary(
     mlCacheError = errorText(err);
   }
 
+  let assetCacheEntries = 0;
+  let assetCacheBytes = 0;
+  try {
+    if (typeof caches !== "undefined") {
+      const names = (await caches.keys()).filter((n) => n.startsWith("neurodesk-vite-assets-"));
+      for (const name of names) {
+        const c = await caches.open(name);
+        const reqs = await c.keys();
+        for (const req of reqs) {
+          assetCacheEntries++;
+          const resp = await c.match(req);
+          const lenHeader = resp?.headers.get("content-length");
+          const parsedLen = lenHeader !== null && lenHeader !== undefined ? Number(lenHeader) : Number.NaN;
+          if (Number.isFinite(parsedLen) && parsedLen >= 0) {
+            assetCacheBytes += parsedLen;
+          }
+        }
+      }
+    }
+  } catch {}
+
   return {
     opfsSupported,
     persistEnabled: opfs.isEnabled(),
@@ -1759,6 +1782,8 @@ export async function getStorageSummary(
     mlCacheBytes,
     mlCacheUnknownSizeEntries,
     mlCacheError,
+    assetCacheEntries,
+    assetCacheBytes,
     containerSource: getContainerSourceMode(),
     lastError: opfs.lastError(),
   };

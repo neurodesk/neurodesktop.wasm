@@ -34,6 +34,26 @@ PREFIX = "/neurodesktop.wasm"
 class SubpathNoIsolationHandler(http.server.SimpleHTTPRequestHandler):
     """Serves `dist/` strictly under `/neurodesktop.wasm/` with ZERO COOP/COEP headers."""
 
+    def do_GET(self) -> None:
+        parsed = urllib.parse.urlsplit(self.path)
+        if parsed.path == f"{PREFIX}/assets/missing-fallback1234.js":
+            body = b"<!doctype html><html><body>SPA 200 fallback</body></html>"
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        if parsed.path == f"{PREFIX}/assets/worker-cachetest1234.js":
+            body = b"self.onmessage = () => self.postMessage({ isolated: self.crossOriginIsolated, sab: typeof SharedArrayBuffer === 'function' });\n"
+            self.send_response(200)
+            self.send_header("Content-Type", "application/javascript; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        super().do_GET()
+
     def translate_path(self, path: str) -> str:
         parsed = urllib.parse.urlsplit(path)
         clean = urllib.parse.unquote(parsed.path)
@@ -149,9 +169,57 @@ def main() -> int:
             assert iframe_state["isolated"] is True, f"iframe not isolated: {iframe_state}"
             assert iframe_state["hasSab"] is True, f"SharedArrayBuffer missing in iframe: {iframe_state}"
 
+            # Wave J4: Verify scope-relative hashed asset caching, worker COOP/COEP preservation on
+            # cache hit, non-caching of HTML 200 fallbacks & navigations/jupyter-lite.json, and
+            # preservation of unrelated Cache Storage buckets.
+            sw_cache_check = page.evaluate(
+                """async (prefix) => {
+                    const keep = await caches.open("unrelated-keep-cache");
+                    await keep.put(new Request(`${location.origin}${prefix}/sentinel`), new Response("ok"));
+
+                    // 1. Fetch an HTML 200 fallback under assets/ — MUST NOT be cached!
+                    const htmlRes = await fetch(`${location.origin}${prefix}/assets/missing-fallback1234.js`);
+                    const htmlStatus = htmlRes.status;
+
+                    // 2. Fetch a hashed worker script twice (miss -> cache, then cache hit inside Worker!)
+                    const workerUrl = `${location.origin}${prefix}/assets/worker-cachetest1234.js`;
+                    await fetch(workerUrl);
+                    await new Promise((r) => setTimeout(r, 250));
+                    const workerResult = await new Promise((resolve, reject) => {
+                        const w = new Worker(workerUrl);
+                        const t = setTimeout(() => { w.terminate(); reject(new Error("worker timeout")); }, 5000);
+                        w.onmessage = (ev) => { clearTimeout(t); w.terminate(); resolve(ev.data); };
+                        w.onerror = (err) => { clearTimeout(t); w.terminate(); reject(err); };
+                        w.postMessage("ping");
+                    });
+
+                    const assetCache = await caches.open("neurodesk-vite-assets-v1");
+                    const keys = (await assetCache.keys()).map((r) => new URL(r.url).pathname);
+                    const hasKeep = await caches.has("unrelated-keep-cache");
+                    await caches.delete("unrelated-keep-cache");
+                    return { htmlStatus, workerResult, keys, hasKeep };
+                }""",
+                PREFIX,
+            )
+            assert sw_cache_check["htmlStatus"] == 200
+            assert sw_cache_check["workerResult"] == {"isolated": True, "sab": True}, (
+                f"Cached hashed worker lost COOP/COEP isolation: {sw_cache_check}"
+            )
+            keys = sw_cache_check["keys"]
+            assert any(k.endswith("/assets/worker-cachetest1234.js") for k in keys), (
+                f"Expected hashed worker asset in neurodesk-vite-assets-v1: {keys}"
+            )
+            assert not any("missing-fallback1234.js" in k for k in keys), (
+                f"HTML 200 fallback MUST NOT be cached: {keys}"
+            )
+            assert not any(k.endswith(".html") or "jupyter-lite.json" in k for k in keys), (
+                f"HTML / jupyter-lite.json MUST NOT be cached: {keys}"
+            )
+            assert sw_cache_check["hasKeep"] is True, "Unrelated cache must be preserved"
+
             print(
-                f"PASS: subpath isolation verified ({shell_state['pathname']} navs={len(nav_urls)}, "
-                f"hash preserved through reload, shell+iframe crossOriginIsolated=True)"
+                f"PASS: subpath isolation + hashed-asset SW cache verified ({shell_state['pathname']} navs={len(nav_urls)}, "
+                f"cached_assets={len(keys)}, cached_worker_COI=True, html_fallback_uncached=True)"
             )
             browser.close()
     finally:

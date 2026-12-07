@@ -6,6 +6,8 @@ import {
   errorMessage,
   getBridge,
   type BridgeBidsInspection,
+  type BridgeBidsListingItem,
+  type BridgeBidsSubsetPlan,
   type BridgeConnectorProgress,
   type BridgeOpenNeuroDataset,
   type BridgeOpenNeuroListing,
@@ -77,11 +79,23 @@ class NeurodeskBidsPanel extends Widget {
   private readonly _datasetHeader: HTMLElement;
   private readonly _subSelect: HTMLSelectElement;
   private readonly _modSelect: HTMLSelectElement;
+  private readonly _suffixSelect: HTMLSelectElement;
   private readonly _fileFilter: HTMLInputElement;
+  private readonly _subsetBox: HTMLDivElement;
+  private readonly _subsetSummaryEl: HTMLDivElement;
+  private readonly _subsetWarnEl: HTMLDivElement;
+  private readonly _subsetDlBtn: HTMLButtonElement;
+  private readonly _subsetPostBar: HTMLDivElement;
   private readonly _fileListEl: HTMLDivElement;
 
   private _listing: BridgeOpenNeuroListing | undefined;
+  private _openNeuroPlan: BridgeBidsSubsetPlan | undefined;
+  private _openNeuroPlanSeq = 0;
   private _s3Listing: BridgePublicS3Listing | undefined;
+  private _s3SubFilter = "";
+  private _s3ModFilter = "";
+  private _s3SuffixFilter = "";
+  private _s3PlanSeq = 0;
   private _zenodoListing: BridgeZenodoListing | undefined;
   private _zenodoRecords: BridgeZenodoRecord[] = [];
   private _activeCancel: (() => void) | undefined;
@@ -293,22 +307,66 @@ class NeurodeskBidsPanel extends Widget {
     filters.style.cssText = "display:flex;gap:4px;";
     this._subSelect = document.createElement("select");
     this._subSelect.style.cssText = `${INPUT_CSS}flex:1;min-width:0;font-size:11px;`;
-    this._subSelect.addEventListener("change", () => this._renderFiles());
+    this._subSelect.setAttribute("aria-label", "Filter subject");
+    this._subSelect.addEventListener("change", () => {
+      this._renderFiles();
+      void this._refreshOpenNeuroSubsetPlan();
+    });
     this._modSelect = document.createElement("select");
     this._modSelect.style.cssText = `${INPUT_CSS}flex:1;min-width:0;font-size:11px;`;
-    this._modSelect.addEventListener("change", () => this._renderFiles());
-    filters.append(this._subSelect, this._modSelect);
+    this._modSelect.setAttribute("aria-label", "Filter modality");
+    this._modSelect.addEventListener("change", () => {
+      this._renderFiles();
+      void this._refreshOpenNeuroSubsetPlan();
+    });
+    this._suffixSelect = document.createElement("select");
+    this._suffixSelect.style.cssText = `${INPUT_CSS}flex:1;min-width:0;font-size:11px;`;
+    this._suffixSelect.setAttribute("aria-label", "Filter BIDS suffix");
+    this._suffixSelect.addEventListener("change", () => {
+      this._renderFiles();
+      void this._refreshOpenNeuroSubsetPlan();
+    });
+    filters.append(this._subSelect, this._modSelect, this._suffixSelect);
 
     this._fileFilter = document.createElement("input");
     this._fileFilter.type = "search";
     this._fileFilter.placeholder = "Filter paths (T1w, .nii.gz, participants…)";
     this._fileFilter.style.cssText = `${INPUT_CSS}width:100%;box-sizing:border-box;font-size:11px;`;
-    this._fileFilter.addEventListener("input", () => this._renderFiles());
+    this._fileFilter.addEventListener("input", () => {
+      this._renderFiles();
+      void this._refreshOpenNeuroSubsetPlan();
+    });
+
+    this._subsetBox = document.createElement("div");
+    this._subsetBox.style.cssText =
+      "border:1px solid var(--jp-border-color2);border-radius:6px;padding:6px 8px;background:var(--jp-layout-color0);display:flex;flex-direction:column;gap:4px;";
+    const subsetRow = document.createElement("div");
+    subsetRow.style.cssText = "display:flex;align-items:center;justify-content:space-between;gap:6px;";
+    this._subsetSummaryEl = document.createElement("div");
+    this._subsetSummaryEl.style.cssText = "font-size:11px;color:var(--jp-ui-font-color2);flex:1;min-width:0;";
+    this._subsetSummaryEl.textContent = "Planning BIDS subset…";
+    this._subsetDlBtn = document.createElement("button");
+    this._subsetDlBtn.type = "button";
+    this._subsetDlBtn.textContent = "Download Subset";
+    this._subsetDlBtn.setAttribute("data-testid", "nd-bids-subset-download");
+    this._subsetDlBtn.style.cssText = PRIMARY_CSS;
+    this._subsetDlBtn.disabled = true;
+    this._subsetDlBtn.addEventListener("click", () => void this._downloadOpenNeuroSubset());
+    subsetRow.append(this._subsetSummaryEl, this._subsetDlBtn);
+
+    this._subsetWarnEl = document.createElement("div");
+    this._subsetWarnEl.style.cssText =
+      "font-size:10px;color:var(--jp-warn-color1, #ed6c02);line-height:1.35;display:none;";
+
+    this._subsetPostBar = document.createElement("div");
+    this._subsetPostBar.style.cssText = "display:none;flex-wrap:wrap;gap:5px;padding-top:2px;";
+
+    this._subsetBox.append(subsetRow, this._subsetWarnEl, this._subsetPostBar);
 
     this._fileListEl = document.createElement("div");
     this._fileListEl.style.cssText = "display:flex;flex-direction:column;gap:4px;";
 
-    this._filesWrap.append(backRow, filters, this._fileFilter, this._fileListEl);
+    this._filesWrap.append(backRow, filters, this._fileFilter, this._subsetBox, this._fileListEl);
     body.append(this._resultsEl, this._filesWrap, this._s3ResultsEl, this._zenodoResultsEl, this._localResultsEl);
 
     this.node.append(top, body);
@@ -424,6 +482,193 @@ class NeurodeskBidsPanel extends Widget {
     }
   }
 
+  private _renderPostSubsetActions(container: HTMLElement, destRoot: string): void {
+    container.replaceChildren();
+    container.style.display = "flex";
+
+    const inspectBtn = document.createElement("button");
+    inspectBtn.type = "button";
+    inspectBtn.textContent = "Inspect BIDS";
+    inspectBtn.style.cssText = BTN_CSS;
+    inspectBtn.addEventListener("click", () => {
+      void (async () => {
+        this._setMode("local");
+        await this._refreshLocalFolders();
+        this._localFolderSelect.value = destRoot;
+        await this._inspectLocal();
+      })();
+    });
+
+    const qcBtn = document.createElement("button");
+    qcBtn.type = "button";
+    qcBtn.textContent = "Open in QC Gallery";
+    qcBtn.style.cssText = BTN_CSS;
+    qcBtn.addEventListener("click", () => {
+      void this._app.commands.execute(CMD_OPEN_QC_GALLERY, { root: destRoot });
+    });
+
+    container.append(inspectBtn, qcBtn);
+  }
+
+  private async _runSubsetDownload(
+    plan: BridgeBidsSubsetPlan,
+    source: "openneuro" | "s3",
+    target: { datasetId?: string; bucketUrl?: string; destRoot: string },
+    btn: HTMLButtonElement,
+    postBar: HTMLElement,
+  ): Promise<void> {
+    if (plan.truncatedBlocked || plan.items.length === 0) return;
+    if (plan.exceedsBudget) {
+      void showErrorMessage(
+        "BIDS Subset Exceeds Size Budget",
+        `Selected subset is ${formatBytes(plan.totalBytes)}, exceeding the ${formatBytes(plan.budgetBytes)} batch budget. Narrow the subject, modality, or suffix filter.`,
+      );
+      return;
+    }
+    if (plan.exceedsMaxFiles) {
+      void showErrorMessage(
+        "Too Many Files Selected",
+        `Selected subset has ${plan.items.length} files (max ${plan.maxFiles}). Narrow the filter first.`,
+      );
+      return;
+    }
+    if (plan.totalBytes > 50 * 1024 * 1024 || plan.items.length > 25) {
+      const confirm = await showDialog({
+        title: "Download BIDS Subset?",
+        body: `Download ${plan.items.length} file(s) (${plan.matchedCount} matched + ${plan.companionCount} BIDS sidecars/companions, ${formatBytes(plan.totalBytes)}) into /data/${target.destRoot}?`,
+        buttons: [Dialog.cancelButton(), Dialog.okButton({ label: "Download Subset" })],
+      });
+      if (!confirm.button.accept) return;
+    }
+
+    const prev = btn.textContent;
+    btn.disabled = true;
+    btn.textContent = "Downloading…";
+    postBar.style.display = "none";
+    this._cancelDlBtn.hidden = false;
+    this._statusEl.textContent = `Downloading BIDS subset (${plan.items.length} file(s))…`;
+
+    try {
+      const result = await getBridge().downloadBidsSubset(
+        {
+          source,
+          datasetId: target.datasetId,
+          bucketUrl: target.bucketUrl,
+          destRoot: target.destRoot,
+          files: plan.items.map((item) => ({
+            relPath: item.relPath,
+            remoteKey: item.remoteKey,
+            size: item.size,
+            subject: item.subject,
+            modality: item.modality,
+          })),
+          truncated: plan.truncatedBlocked,
+          budgetBytes: plan.budgetBytes,
+        },
+        (prog) => {
+          this._statusEl.textContent =
+            `Subset ${prog.completedFiles}/${prog.totalFiles} · ${formatBytes(prog.receivedBytes)} / ${formatBytes(prog.budgetBytes)}` +
+            (prog.currentFile ? ` (${prog.currentFile})` : "");
+        },
+        (cancel) => {
+          this._activeCancel = cancel;
+        },
+      );
+      await this._app.commands.execute("filebrowser:refresh").catch(() => {});
+      const parts = [
+        `${result.downloaded.length} downloaded`,
+        result.skipped.length ? `${result.skipped.length} skipped (existing)` : "",
+        result.failed.length ? `${result.failed.length} failed` : "",
+      ].filter(Boolean);
+      const suffix = result.cancelled
+        ? " (cancelled — completed files kept)"
+        : result.budgetExceeded
+          ? " (stopped at size budget)"
+          : "";
+      this._statusEl.textContent = `BIDS subset → /data/${result.destRoot}: ${parts.join(", ")}${suffix}.`;
+      if (result.downloaded.length > 0 || result.skipped.length > 0) {
+        this._renderPostSubsetActions(postBar, result.destRoot);
+      }
+      if (result.failed.length > 0 && !result.cancelled) {
+        const preview = result.failed.slice(0, 5).map((f) => `• ${f.relPath}: ${f.error}`).join("\n");
+        void showErrorMessage(
+          `BIDS Subset Completed With ${result.failed.length} Error(s)`,
+          preview + (result.failed.length > 5 ? `\n…and ${result.failed.length - 5} more.` : ""),
+        );
+      }
+    } catch (err) {
+      this._statusEl.textContent = `BIDS subset failed: ${errorMessage(err)}`;
+      void showErrorMessage("BIDS Subset Download Failed", errorMessage(err));
+    } finally {
+      this._activeCancel = undefined;
+      this._cancelDlBtn.hidden = true;
+      btn.disabled = false;
+      btn.textContent = prev;
+    }
+  }
+
+  private async _refreshOpenNeuroSubsetPlan(): Promise<void> {
+    const listing = this._listing;
+    if (!listing) return;
+    const seq = ++this._openNeuroPlanSeq;
+    const items: BridgeBidsListingItem[] = listing.files.map((f) => ({
+      relPath: f.path,
+      remoteKey: f.s3Key,
+      size: f.size,
+      subject: f.subject,
+      modality: f.modality,
+    }));
+    const plan = await getBridge().planBidsSubset(items, listing.truncated, {
+      subjects: this._subSelect.value ? [this._subSelect.value] : [],
+      modalities: this._modSelect.value ? [this._modSelect.value] : [],
+      suffixes: this._suffixSelect.value ? [this._suffixSelect.value] : [],
+      pathQuery: this._fileFilter.value.trim(),
+    });
+    if (seq !== this._openNeuroPlanSeq) return;
+    this._openNeuroPlan = plan;
+
+    if (this._suffixSelect.options.length <= 1 && plan.suffixes.length > 0) {
+      const prev = this._suffixSelect.value;
+      this._suffixSelect.replaceChildren();
+      this._suffixSelect.append(new Option(`All suffixes (${plan.suffixes.length})`, ""));
+      for (const s of plan.suffixes) this._suffixSelect.append(new Option(s, s));
+      if (plan.suffixes.includes(prev)) this._suffixSelect.value = prev;
+    }
+
+    this._subsetSummaryEl.textContent =
+      `${plan.items.length} file(s) (${plan.matchedCount} matched + ${plan.companionCount} BIDS sidecars) · ${formatBytes(plan.totalBytes)}`;
+
+    if (plan.truncatedBlocked) {
+      this._subsetWarnEl.textContent = plan.blockReason ?? "Listing truncated — narrow prefix first.";
+      this._subsetWarnEl.style.display = "block";
+      this._subsetDlBtn.disabled = true;
+    } else if (plan.exceedsBudget) {
+      this._subsetWarnEl.textContent = `Exceeds ${formatBytes(plan.budgetBytes)} batch budget — narrow subjects, modality, or suffix.`;
+      this._subsetWarnEl.style.display = "block";
+      this._subsetDlBtn.disabled = true;
+    } else if (plan.exceedsMaxFiles) {
+      this._subsetWarnEl.textContent = `Exceeds ${plan.maxFiles} file limit — narrow your filter.`;
+      this._subsetWarnEl.style.display = "block";
+      this._subsetDlBtn.disabled = true;
+    } else {
+      this._subsetWarnEl.style.display = "none";
+      this._subsetDlBtn.disabled = plan.items.length === 0;
+    }
+  }
+
+  private async _downloadOpenNeuroSubset(): Promise<void> {
+    const listing = this._listing;
+    const plan = this._openNeuroPlan;
+    if (!listing || !plan) return;
+    await this._runSubsetDownload(
+      plan,
+      "openneuro",
+      { datasetId: listing.id, destRoot: listing.id },
+      this._subsetDlBtn,
+      this._subsetPostBar,
+    );
+  }
+
   // --- Public S3 ---
 
   private async _listS3(): Promise<void> {
@@ -434,6 +679,9 @@ class NeurodeskBidsPanel extends Widget {
     try {
       const listing = await getBridge().listPublicS3(bucketUrl, prefix);
       this._s3Listing = listing;
+      this._s3SubFilter = "";
+      this._s3ModFilter = "";
+      this._s3SuffixFilter = "";
       this._renderS3Listing();
       this._statusEl.textContent =
         `Listed ${listing.files.length}${listing.truncated ? "+" : ""} object(s) in ${listing.bucketName}.`;
@@ -456,6 +704,120 @@ class NeurodeskBidsPanel extends Widget {
       this._s3ResultsEl.append(empty);
       return;
     }
+
+    const s3Items: BridgeBidsListingItem[] = listing.files.map((f) => ({
+      relPath: f.relPath,
+      remoteKey: f.key,
+      size: f.size,
+    }));
+
+    const subsetCard = document.createElement("div");
+    subsetCard.style.cssText =
+      "border:1px solid var(--jp-border-color2);border-radius:6px;padding:6px 8px;background:var(--jp-layout-color0);display:flex;flex-direction:column;gap:5px;";
+    const s3FilterRow = document.createElement("div");
+    s3FilterRow.style.cssText = "display:flex;gap:4px;";
+    const s3SubSel = document.createElement("select");
+    s3SubSel.style.cssText = `${INPUT_CSS}flex:1;min-width:0;font-size:11px;`;
+    s3SubSel.setAttribute("aria-label", "S3 BIDS subject filter");
+    const s3ModSel = document.createElement("select");
+    s3ModSel.style.cssText = `${INPUT_CSS}flex:1;min-width:0;font-size:11px;`;
+    s3ModSel.setAttribute("aria-label", "S3 BIDS modality filter");
+    const s3SufSel = document.createElement("select");
+    s3SufSel.style.cssText = `${INPUT_CSS}flex:1;min-width:0;font-size:11px;`;
+    s3SufSel.setAttribute("aria-label", "S3 BIDS suffix filter");
+    s3FilterRow.append(s3SubSel, s3ModSel, s3SufSel);
+
+    const s3ActionRow = document.createElement("div");
+    s3ActionRow.style.cssText = "display:flex;align-items:center;justify-content:space-between;gap:6px;";
+    const s3Summary = document.createElement("div");
+    s3Summary.style.cssText = "font-size:11px;color:var(--jp-ui-font-color2);flex:1;min-width:0;";
+    s3Summary.textContent = "Planning S3 BIDS subset…";
+    const s3DlBtn = document.createElement("button");
+    s3DlBtn.type = "button";
+    s3DlBtn.textContent = "Download Subset";
+    s3DlBtn.setAttribute("data-testid", "nd-s3-subset-download");
+    s3DlBtn.style.cssText = PRIMARY_CSS;
+    s3DlBtn.disabled = true;
+    s3ActionRow.append(s3Summary, s3DlBtn);
+
+    const s3Warn = document.createElement("div");
+    s3Warn.style.cssText = "font-size:10px;color:var(--jp-warn-color1, #ed6c02);line-height:1.35;display:none;";
+    const s3PostBar = document.createElement("div");
+    s3PostBar.style.cssText = "display:none;flex-wrap:wrap;gap:5px;";
+
+    subsetCard.append(s3FilterRow, s3ActionRow, s3Warn, s3PostBar);
+    this._s3ResultsEl.append(subsetCard);
+
+    let activeS3Plan: BridgeBidsSubsetPlan | undefined;
+    const refreshS3Plan = async () => {
+      const seq = ++this._s3PlanSeq;
+      const plan = await getBridge().planBidsSubset(s3Items, listing.truncated, {
+        subjects: this._s3SubFilter ? [this._s3SubFilter] : [],
+        modalities: this._s3ModFilter ? [this._s3ModFilter] : [],
+        suffixes: this._s3SuffixFilter ? [this._s3SuffixFilter] : [],
+      });
+      if (seq !== this._s3PlanSeq) return;
+      activeS3Plan = plan;
+
+      if (s3SubSel.options.length === 0) {
+        s3SubSel.append(new Option(`All subjects (${plan.subjects.length})`, ""));
+        for (const s of plan.subjects) s3SubSel.append(new Option(s, s));
+        s3SubSel.value = this._s3SubFilter;
+      }
+      if (s3ModSel.options.length === 0) {
+        s3ModSel.append(new Option(`All modalities (${plan.modalities.length})`, ""));
+        for (const m of plan.modalities) s3ModSel.append(new Option(m, m));
+        s3ModSel.value = this._s3ModFilter;
+      }
+      if (s3SufSel.options.length === 0) {
+        s3SufSel.append(new Option(`All suffixes (${plan.suffixes.length})`, ""));
+        for (const sf of plan.suffixes) s3SufSel.append(new Option(sf, sf));
+        s3SufSel.value = this._s3SuffixFilter;
+      }
+
+      s3Summary.textContent =
+        `${plan.items.length} file(s) (${plan.matchedCount} matched + ${plan.companionCount} sidecars) · ${formatBytes(plan.totalBytes)}`;
+      if (plan.truncatedBlocked) {
+        s3Warn.textContent = plan.blockReason ?? "Listing truncated — narrow the S3 prefix first.";
+        s3Warn.style.display = "block";
+        s3DlBtn.disabled = true;
+      } else if (plan.exceedsBudget) {
+        s3Warn.textContent = `Exceeds ${formatBytes(plan.budgetBytes)} batch budget — narrow your filter.`;
+        s3Warn.style.display = "block";
+        s3DlBtn.disabled = true;
+      } else if (plan.exceedsMaxFiles) {
+        s3Warn.textContent = `Exceeds ${plan.maxFiles} file limit — narrow your filter.`;
+        s3Warn.style.display = "block";
+        s3DlBtn.disabled = true;
+      } else {
+        s3Warn.style.display = "none";
+        s3DlBtn.disabled = plan.items.length === 0;
+      }
+    };
+
+    s3SubSel.addEventListener("change", () => {
+      this._s3SubFilter = s3SubSel.value;
+      void refreshS3Plan();
+    });
+    s3ModSel.addEventListener("change", () => {
+      this._s3ModFilter = s3ModSel.value;
+      void refreshS3Plan();
+    });
+    s3SufSel.addEventListener("change", () => {
+      this._s3SuffixFilter = s3SufSel.value;
+      void refreshS3Plan();
+    });
+    s3DlBtn.addEventListener("click", () => {
+      if (!activeS3Plan) return;
+      void this._runSubsetDownload(
+        activeS3Plan,
+        "s3",
+        { bucketUrl: listing.bucketUrl, destRoot: `s3-${listing.bucketName}` },
+        s3DlBtn,
+        s3PostBar,
+      );
+    });
+    void refreshS3Plan();
     for (const file of listing.files.slice(0, 150)) {
       const row = document.createElement("div");
       row.style.cssText =
@@ -874,10 +1236,16 @@ class NeurodeskBidsPanel extends Widget {
         this._modSelect.append(opt);
       }
 
+      this._suffixSelect.replaceChildren();
+      this._suffixSelect.append(new Option("All suffixes", ""));
+
       this._fileFilter.value = "";
+      this._subsetPostBar.style.display = "none";
+      this._openNeuroPlan = undefined;
       this._syncModeUi();
       this._statusEl.textContent = `Loaded ${listing.id} (${listing.subjects.length} subjects).`;
       this._renderFiles();
+      void this._refreshOpenNeuroSubsetPlan();
     } catch (err) {
       this._statusEl.textContent = `Could not list ${id}: ${errorMessage(err)}`;
     }
@@ -889,11 +1257,13 @@ class NeurodeskBidsPanel extends Widget {
     if (!listing) return;
     const sub = this._subSelect.value;
     const mod = this._modSelect.value;
+    const suf = this._suffixSelect.value;
     const q = this._fileFilter.value.trim().toLowerCase();
 
     const filtered = listing.files.filter((f) => {
       if (sub && f.subject !== sub) return false;
       if (mod && f.modality !== mod) return false;
+      if (suf && !new RegExp(`_${suf.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\.`, "i").test(f.path)) return false;
       if (q && !f.path.toLowerCase().includes(q)) return false;
       return true;
     });

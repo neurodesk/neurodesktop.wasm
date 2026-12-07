@@ -12,6 +12,7 @@ import {
   type BridgeStorageSummary,
   type CatalogTool,
 } from "./bridge";
+import { CMD_OPEN_DICOM_BIDS } from "./dicom-bids";
 import { CMD_OPEN_TOOL_FORMS } from "./forms";
 import { CMD_PIN_NOTEBOOK_CONTAINER } from "./pinning";
 import { CMD_OPEN_PIPELINE_BUILDER } from "./pipeline";
@@ -104,6 +105,7 @@ class NeurodeskToolsPanel extends Widget {
     addAction("QC Gallery", "Inspect orthogonal NIfTI mid-slices across /data and rate Pass/Warn/Fail", CMD_OPEN_QC_GALLERY);
     addAction("Pin Container", "Pin a Neurodesk container in the active notebook's metadata.neurodesk", CMD_PIN_NOTEBOOK_CONTAINER);
     addAction("Sample MNI152", "Download MNI152 sample brain volume and open in NiiVue", "neurodesk:load-sample-mni152");
+    addAction("DICOM → BIDS", "Guided DICOM/NIfTI to BIDS dataset importer", CMD_OPEN_DICOM_BIDS);
     addAction("DICOM → NIfTI", "Convert local DICOM folder to NIfTI via WebAssembly", "neurodesk:convert-dicom-local");
     addAction("Tutorials", "Open built-in interactive Neurodesk tutorial notebooks", "neurodesk:open-tutorial");
     addAction("Share Link", "Create a shareable session URL (?container=&notebook=&data=&repo=)", "neurodesk:share-session");

@@ -2,12 +2,23 @@ import type { HostCommandContext, Pty } from "unkernel";
 import type {
   BridgeArchiveSaveProgress,
   BridgeBidsInspection,
+  BridgeBidsListingItem,
+  BridgeBidsSubsetDownloadRequest,
+  BridgeBidsSubsetDownloadResult,
+  BridgeBidsSubsetFilter,
+  BridgeBidsSubsetPlan,
+  BridgeBidsSubsetProgress,
   BridgeBudgetResult,
   BridgeCacheBudgetPreset,
   BridgeConnectorProgress,
   BridgeContainerSourceMode,
   BridgeCrosshairSyncMessage,
+  BridgeDicomBidsCommitResult,
+  BridgeDicomBidsImportConfig,
+  BridgeDicomBidsPlan,
+  BridgeDicomBidsScanResult,
   BridgeDicomResult,
+  BridgeScannedDicomSeries,
   BridgeExecuteOptions,
   BridgeKernelHandle,
   BridgeOpenNeuroDataset,
@@ -41,6 +52,7 @@ import type { ModuleInfo, ModuleSystem } from "../container/modules.ts";
 import type { Build, ContainerRuntime } from "../container/runtime.ts";
 import { countingFetch, type TrafficStats } from "../container/traffic.ts";
 import type { DiskCache } from "../cvmfs/cache.ts";
+import { buildSanitizedDiagnosticsReport, formatDiagnosticsLines, probeWebGpuMainThread } from "../diagnostics.ts";
 import { ensureIsolation } from "../isolation.ts";
 import { LocalMemoryFs } from "../storage/memory-fs.ts";
 import { installPreloadRecovery } from "../preload-recovery.ts";
@@ -693,7 +705,10 @@ const bridge: NeurodeskBridge = {
   },
 
   async diagnostics() {
-    const storage = await getStorageSummary(repository, opfs, activeDiskCache);
+    const [storage, webgpu] = await Promise.all([
+      getStorageSummary(repository, opfs, activeDiskCache),
+      probeWebGpuMainThread(),
+    ]);
     const run = runningRuntime;
     const cvmfs = run
       ? {
@@ -711,16 +726,33 @@ const bridge: NeurodeskBridge = {
           repository,
           laggingMirrors: [],
         };
-    return {
+    const report = buildSanitizedDiagnosticsReport({
+      view: "jupyter",
       appVersion: "1.0.0",
-      crossOriginIsolated: Boolean(globalThis.crossOriginIsolated),
-      sharedArrayBuffer: typeof SharedArrayBuffer !== "undefined",
-      hardwareConcurrency: typeof navigator !== "undefined" ? navigator.hardwareConcurrency : undefined,
-      opfsState: opfs.state(),
-      persistEnabled: opfs.isEnabled(),
-      storagePersisted: storage.storagePersisted,
+      webgpu,
       cvmfs,
       storage,
+    });
+    return {
+      appVersion: report.appVersion,
+      crossOriginIsolated: report.crossOriginIsolated,
+      sharedArrayBuffer: report.sharedArrayBuffer,
+      hardwareConcurrency: report.hardwareConcurrency ?? undefined,
+      opfsState: report.opfsState,
+      persistEnabled: report.persistEnabled,
+      storagePersisted: report.storagePersisted ?? undefined,
+      cvmfs: {
+        initialized: report.cvmfs.initialized,
+        mode: report.cvmfs.mode,
+        repository: report.cvmfs.repository,
+        revision: report.cvmfs.revision ?? undefined,
+        rootCatalog: report.cvmfs.rootCatalog ?? undefined,
+        mirror: report.cvmfs.mirror ?? undefined,
+        laggingMirrors: report.cvmfs.laggingMirrors,
+      },
+      storage,
+      report: report as unknown as Record<string, unknown>,
+      formattedLines: formatDiagnosticsLines(report, webgpu.detail),
     };
   },
 
@@ -889,6 +921,44 @@ const bridge: NeurodeskBridge = {
     return pickAndConvertLocalDicoms(workspace, folderMode);
   },
 
+  async scanDicomBidsSource(sourceDir: string): Promise<BridgeDicomBidsScanResult> {
+    const { scanDicomBidsSource } = await import("./dicom-bids.ts");
+    return scanDicomBidsSource(workspace, sourceDir);
+  },
+
+  async planDicomBidsImport(
+    scanned: BridgeScannedDicomSeries[],
+    config: BridgeDicomBidsImportConfig,
+    options: { truncated?: boolean } = {},
+  ): Promise<BridgeDicomBidsPlan> {
+    const { planDicomBidsImport } = await import("./dicom-bids.ts");
+    const existing = new Set<string>();
+    const cleanDataset = config.datasetDir.replace(/^\/+|\/+$/g, "");
+    if (cleanDataset) {
+      const st = workspace.memory.stat(`/${cleanDataset}`);
+      if (st?.type === "dir") {
+        const walk = (memDir: string, relPrefix: string) => {
+          for (const entry of workspace.memory.readdir(memDir)) {
+            if (entry.name === "." || entry.name === "..") continue;
+            const childMem = `${memDir}/${entry.name}`;
+            const childRel = `${relPrefix}/${entry.name}`;
+            if (entry.type === "dir") walk(childMem, childRel);
+            else if (entry.type === "file") existing.add(childRel);
+          }
+        };
+        walk(`/${cleanDataset}`, cleanDataset);
+      }
+    }
+    return planDicomBidsImport(scanned, config, existing, new Set(workspace.folders.keys()), {
+      truncated: options.truncated,
+    });
+  },
+
+  async commitDicomBidsImport(config: BridgeDicomBidsImportConfig): Promise<BridgeDicomBidsCommitResult> {
+    const { commitDicomBidsImport } = await import("./dicom-bids.ts");
+    return commitDicomBidsImport(workspace, config);
+  },
+
   async listeningPorts(): Promise<number[]> {
     if (!runningRuntime) return [];
     try {
@@ -950,6 +1020,29 @@ const bridge: NeurodeskBridge = {
     const controller = new AbortController();
     registerCancel?.(() => controller.abort());
     return downloadPublicS3File(workspace, bucketUrl, key, destPath, {
+      signal: controller.signal,
+      onProgress,
+    });
+  },
+
+  async planBidsSubset(
+    items: BridgeBidsListingItem[],
+    truncated: boolean,
+    filter: BridgeBidsSubsetFilter = {},
+  ): Promise<BridgeBidsSubsetPlan> {
+    const { planBidsSubset } = await import("./bids-subset.ts");
+    return planBidsSubset(items, truncated, filter);
+  },
+
+  async downloadBidsSubset(
+    request: BridgeBidsSubsetDownloadRequest,
+    onProgress?: (progress: BridgeBidsSubsetProgress) => void,
+    registerCancel?: (cancel: () => void) => void,
+  ): Promise<BridgeBidsSubsetDownloadResult> {
+    const { downloadBidsSubset } = await import("./bids-subset.ts");
+    const controller = new AbortController();
+    registerCancel?.(() => controller.abort());
+    return downloadBidsSubset(workspace, request, {
       signal: controller.signal,
       onProgress,
     });

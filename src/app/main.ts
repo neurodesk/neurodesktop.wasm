@@ -30,6 +30,13 @@ import {
   type ContainerSourceMode,
 } from "../storage/opfs.ts";
 import { installPreloadRecovery } from "../preload-recovery.ts";
+import {
+  buildSanitizedDiagnosticsReport,
+  cvmfsDiagnosticsFromRuntime,
+  formatDiagnosticsLines,
+  probeWebGpuMainThread,
+  type SanitizedDiagnosticsReport,
+} from "../diagnostics.ts";
 import { ShellTerminal } from "./terminal.ts";
 import { ask, toast } from "./ui.ts";
 import { editable, editor, viewFor, type View } from "./viewers.ts";
@@ -71,7 +78,13 @@ const storageClearMlBtn = $<HTMLButtonElement>("#storage-clear-ml");
 const storageClearOpfsBtn = $<HTMLButtonElement>("#storage-clear-opfs");
 const saveArchiveBtn = $<HTMLButtonElement>("#save-archive");
 const saveArchiveProgressEl = $("#save-archive-progress");
+const diagnosticsMenu = $<HTMLDetailsElement>("#diagnostics-menu");
+const diagnosticsOutputEl = $("#diagnostics-output");
+const diagnosticsRefreshBtn = $<HTMLButtonElement>("#diagnostics-refresh");
+const diagnosticsCopyBtn = $<HTMLButtonElement>("#diagnostics-copy");
 let storageRefreshPromise: Promise<void> | undefined;
+let diagnosticsRefreshPromise: Promise<void> | undefined;
+let lastDiagnosticsReport: SanitizedDiagnosticsReport | undefined;
 
 function setStorageNote(text: string): void {
   storageNoteEl.textContent = text;
@@ -248,8 +261,61 @@ storageMenu.addEventListener("toggle", () => {
     void refreshStoragePopover();
   }
 });
+
+async function refreshDiagnosticsPopover(): Promise<void> {
+  if (diagnosticsRefreshPromise) return diagnosticsRefreshPromise;
+  const run = (async () => {
+    diagnosticsOutputEl.textContent = "Collecting diagnostics…";
+    try {
+      const [storage, webgpu] = await Promise.all([
+        getStorageSummary(repository, opfs, activeDiskCache),
+        probeWebGpuMainThread(),
+      ]);
+      const cvmfs = cvmfsDiagnosticsFromRuntime(runtime, repository);
+      const report = buildSanitizedDiagnosticsReport({
+        view: "containers",
+        appVersion: "1.0.0",
+        webgpu,
+        cvmfs,
+        storage,
+      });
+      lastDiagnosticsReport = report;
+      diagnosticsOutputEl.textContent = formatDiagnosticsLines(report).join("\n");
+    } catch (error) {
+      diagnosticsOutputEl.textContent = `Could not collect diagnostics: ${errorText(error)}`;
+    }
+  })();
+  diagnosticsRefreshPromise = run;
+  run.finally(() => {
+    if (diagnosticsRefreshPromise === run) diagnosticsRefreshPromise = undefined;
+  });
+  return run;
+}
+
+diagnosticsMenu.addEventListener("toggle", () => {
+  if (diagnosticsMenu.open) {
+    void refreshDiagnosticsPopover();
+  }
+});
+diagnosticsRefreshBtn.addEventListener("click", () => {
+  void refreshDiagnosticsPopover();
+});
+diagnosticsCopyBtn.addEventListener("click", () => {
+  void (async () => {
+    if (!lastDiagnosticsReport) await refreshDiagnosticsPopover();
+    if (!lastDiagnosticsReport) return;
+    const payload = JSON.stringify(lastDiagnosticsReport, null, 2);
+    try {
+      await navigator.clipboard.writeText(payload);
+      toast("Copied sanitized diagnostics JSON.");
+    } catch {
+      toast("Clipboard copy unavailable — select text in the Diagnostics panel.");
+    }
+  })();
+});
 document.addEventListener("pointerdown", (event) => {
   if (storageMenu.open && !storageMenu.contains(event.target as Node)) storageMenu.open = false;
+  if (diagnosticsMenu.open && !diagnosticsMenu.contains(event.target as Node)) diagnosticsMenu.open = false;
 });
 storageRefreshBtn.addEventListener("click", () => {
   setStorageNote("");

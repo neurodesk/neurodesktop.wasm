@@ -34,6 +34,12 @@ import { registerPorts } from "./ports.ts";
 import { ContainerTerminals } from "./terminal.ts";
 import { startWorkbench } from "./workbench.ts";
 import { installPreloadRecovery } from "../preload-recovery.ts";
+import {
+  buildSanitizedDiagnosticsReport,
+  cvmfsDiagnosticsFromRuntime,
+  formatDiagnosticsLines,
+  probeWebGpuMainThread,
+} from "../diagnostics.ts";
 import { VIEWS, viewUrl } from "../views.ts";
 
 installPreloadRecovery();
@@ -233,6 +239,47 @@ storageItem.text = "$(archive) Storage";
 storageItem.tooltip = "Inspect OPFS /data, CVMFS cache budget, container source, and saved .simg images";
 storageItem.command = "neurodesk.manageStorage";
 storageItem.show();
+
+vscode.commands.registerCommand("neurodesk.showDiagnostics", async () => {
+  try {
+    const [storage, webgpu] = await Promise.all([
+      getStorageSummary(repository, opfs, activeDiskCache),
+      probeWebGpuMainThread(),
+    ]);
+    const cvmfs = cvmfsDiagnosticsFromRuntime(readyRuntime, repository);
+    const report = buildSanitizedDiagnosticsReport({
+      view: "vscode",
+      appVersion: "1.0.0",
+      webgpu,
+      cvmfs,
+      storage,
+    });
+    const summaryLines = formatDiagnosticsLines(report);
+    const picked = await vscode.window.showQuickPick(
+      [
+        {
+          label: "$(copy) Copy Sanitized Diagnostics JSON",
+          detail: "Copies the privacy-safe diagnostics JSON report to your clipboard",
+          action: "copy",
+        },
+        ...summaryLines.map((line) => ({
+          label: line,
+          action: "info",
+        })),
+      ],
+      {
+        title: "Neurodesk System Diagnostics",
+        placeHolder: "Observational snapshot (no workspace paths or credentials)",
+      },
+    );
+    if (picked?.action === "copy") {
+      await vscode.env.clipboard.writeText(JSON.stringify(report, null, 2));
+      void vscode.window.showInformationMessage("Copied sanitized Neurodesk diagnostics JSON.");
+    }
+  } catch (err) {
+    void vscode.window.showErrorMessage(`Diagnostics failed: ${errorText(err)}`);
+  }
+});
 
 vscode.commands.registerCommand("neurodesk.manageStorage", async () => {
   try {

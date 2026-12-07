@@ -357,6 +357,7 @@ dialog.ask p { margin: 0 0 16px; }
   box-shadow: 0 8px 24px rgb(0 0 0 / .45); font-size: 12px;
 }
 #storage-summary { white-space: pre-line; line-height: 1.45; }
+#diagnostics-output { margin: 0; white-space: pre-wrap; font: 11px/1.45 var(--mono); max-height: 280px; overflow: auto; user-select: text; }
 .storage-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .storage-row select { width: auto; max-width: 175px; padding: 3px 6px; font-size: 11px; }
 .storage-actions { display: flex; flex-wrap: wrap; gap: 5px; }

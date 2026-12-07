@@ -80,6 +80,7 @@ export function provenanceMatchesContext(
 }
 
 export interface ProvenanceQcExtras {
+  qcRoot?: string;
   ratingsTsv?: string;
   reportHtml?: string;
 }
@@ -195,6 +196,7 @@ export function buildBidsProvenanceBundle(
     },
     steps: snapshot.steps,
     ...(snapshot.batchOutcomes ? { batchOutcomes: snapshot.batchOutcomes } : {}),
+    ...(qc?.ratingsTsv ? { qcRoot: qc.qcRoot ?? "" } : {}),
   };
 
   const bidsIgnoreLines = ["neurodesk_run_manifest.json", ".neurodesk-pipeline.json"];

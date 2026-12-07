@@ -1871,7 +1871,7 @@ def test_wave_de_features(
     page.wait_for_timeout(300)
     tsv_text = page.evaluate("async () => new TextDecoder().decode(await window.__neurodesk.read('qc_v2/qc_ratings.tsv'))")
     header_cols = tsv_text.splitlines()[0].split("\t")
-    assert header_cols[-2:] == ["overlay_path", "overlay_fingerprint"], f"Unexpected trailing TSV cols: {header_cols}"
+    assert header_cols[-3:] == ["overlay_path", "overlay_fingerprint", "tsv_format"], f"Unexpected trailing TSV cols: {header_cols}"
     assert "qc_v2/sub-02_T1w_mask.nii" in tsv_text, f"Missing overlay_path in exported TSV: {tsv_text}"
     print("  ✓ QC Gallery v2 passed (NIfTI-2, affine-checked mask overlay, mismatch refusal, keyboard shortcuts, TSV overlay cols)")
 
@@ -2758,6 +2758,7 @@ def test_wave_i_features(
     assert "alpha = 99" in git_panel.inner_text()
     git_panel.locator("button:has-text('Raw JSON')").first.click()
     git_panel.locator("button:has-text('Cell diff')").first.wait_for(state="visible", timeout=10000)
+    git_panel.locator(".nd-nbdiff-cell").first.wait_for(state="detached", timeout=10000)
     assert git_panel.locator(".nd-nbdiff-cell").count() == 0, "Raw JSON mode should hide cell diff cards"
     git_panel.locator("button:has-text('Cell diff')").first.click()
     git_panel.locator(".nd-nbdiff-cell").first.wait_for(state="visible", timeout=10000)
@@ -2914,6 +2915,296 @@ def test_wave_i_features(
         i1_ctx.close()
 
 
+def test_wave_j_features(page, lab, url: str, browser, on_console, page_errors: list[str], skip_vm: bool = False) -> None:
+    print("[11/11] Testing Wave J (Diagnostics parity, Guided DICOM->BIDS, BIDS-Subset, QC->Provenance, EEG->Notebook, ROI->fslstats)…")
+    from urllib.parse import urljoin
+
+    # 11a. Wave J4: containers.html observational Diagnostics popover
+    containers_url = urljoin(url, "containers.html")
+    diag_ctx = browser.new_context(viewport={"width": 1280, "height": 800})
+    if skip_vm:
+        def diag_route(route) -> None:
+            u = route.request.url
+            if u.startswith("http://127.0.0.1:") or u.startswith("http://localhost:") or u.startswith("data:") or u.startswith("blob:"):
+                route.continue_()
+            else:
+                route.abort()
+        diag_ctx.route("**/*", diag_route)
+    diag_page = diag_ctx.new_page()
+    diag_page.on("pageerror", lambda err: page_errors.append(str(err)))
+    try:
+        diag_page.goto(containers_url, wait_until="domcontentloaded", timeout=45000)
+        diag_menu = diag_page.locator("#diagnostics-menu summary")
+        diag_menu.wait_for(state="visible", timeout=15000)
+        diag_menu.click()
+        diag_out = diag_page.locator("#diagnostics-output")
+        diag_out.wait_for(state="visible", timeout=10000)
+        deadline = time.time() + 10.0
+        diag_text = ""
+        while time.time() < deadline:
+            diag_text = diag_out.inner_text()
+            if "View: containers" in diag_text and "Assets " in diag_text:
+                break
+            diag_page.wait_for_timeout(150)
+        assert "View: containers" in diag_text, f"Expected containers diagnostics report, got: {diag_text!r}"
+        assert "Assets " in diag_text, f"Missing hashed asset cache in Caches line: {diag_text!r}"
+    finally:
+        diag_ctx.close()
+    print("  ✓ containers.html observational System Diagnostics popover verified")
+
+    lab = wait_for_jupyter_frame(page, timeout_s=60.0)
+
+    # 11b. Wave J1: Guided DICOM -> BIDS Importer UI + atomic commit
+    raw_nii = make_synthetic_nifti2()
+    write_workspace_bytes(page, "wavej_raw/001_mprage.nii.gz", raw_nii)
+    write_workspace_text(page, "wavej_raw/001_mprage.json", json.dumps({"SeriesNumber": 1, "SeriesDescription": "T1w_MPRAGE"}))
+    write_workspace_bytes(page, "wavej_raw/002_bold.nii.gz", raw_nii)
+    write_workspace_text(page, "wavej_raw/002_bold.json", json.dumps({"SeriesNumber": 2, "SeriesDescription": "ep2d_bold_rest"}))
+    write_workspace_bytes(page, "wavej_raw/003_scout.nii.gz", raw_nii)
+    write_workspace_text(page, "wavej_raw/003_scout.json", json.dumps({"SeriesNumber": 3, "ImageType": ["DERIVED", "LOCALIZER"], "SeriesDescription": "AAHead_Scout"}))
+
+    lab.locator("[data-id='neurodesk-tools-panel']").first.click()
+    page.wait_for_timeout(300)
+    lab.locator("button:has-text('DICOM → BIDS')").first.click()
+    importer = lab.locator(".nd-dicom-bids-importer:visible").first
+    importer.wait_for(state="visible", timeout=15000)
+    importer.locator("button[title='Refresh /data folders']").click()
+    page.wait_for_timeout(300)
+    importer.locator("[data-testid='nd-dicom-bids-source']").select_option("wavej_raw")
+    importer.locator("[data-testid='nd-dicom-bids-dataset']").fill("wavej_bids")
+    importer.locator("[data-testid='nd-dicom-bids-subject']").fill("sub-07")
+    importer.locator("[data-testid='nd-dicom-bids-scan']").click()
+    commit_btn = importer.locator("[data-testid='nd-dicom-bids-commit']")
+    deadline = time.time() + 10.0
+    while time.time() < deadline and commit_btn.is_disabled():
+        page.wait_for_timeout(150)
+    assert not commit_btn.is_disabled(), "DICOM->BIDS Commit button should enable once valid series are scanned"
+    commit_btn.click()
+    deadline = time.time() + 10.0
+    while time.time() < deadline:
+        if "Committed " in importer.inner_text():
+            break
+        page.wait_for_timeout(150)
+    assert "Committed " in importer.inner_text(), f"Expected commit confirmation, got: {importer.inner_text()[:400]}"
+
+    bids_desc = page.evaluate("""async () => {
+        const b = window.__neurodesk;
+        const d = new TextDecoder().decode(await b.read('wavej_bids/dataset_description.json'));
+        const p = new TextDecoder().decode(await b.read('wavej_bids/participants.tsv'));
+        const bj = new TextDecoder().decode(await b.read('wavej_bids/sub-07/func/sub-07_task-rest_bold.json'));
+        const t1 = await b.stat('wavej_bids/sub-07/anat/sub-07_T1w.nii.gz');
+        return { d: JSON.parse(d), p, bj: JSON.parse(bj), t1Size: t1.size };
+    }""")
+    assert bids_desc["d"]["DatasetType"] == "raw", f"Unexpected dataset_description: {bids_desc['d']}"
+    assert "sub-07" in bids_desc["p"], f"Missing sub-07 in participants.tsv: {bids_desc['p']}"
+    assert bids_desc["bj"]["TaskName"] == "rest", f"Missing injected TaskName in bold sidecar: {bids_desc['bj']}"
+    assert bids_desc["t1Size"] > 0
+    print("  ✓ Guided DICOM -> BIDS Importer scan, validation, TaskName injection, and atomic commit verified")
+
+    # 11c. Wave J2: Smart BIDS-Subset Batch Downloader (route-mocked OpenNeuro S3)
+    mock_xml = """<?xml version="1.0" encoding="UTF-8"?>
+<ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
+  <Name>openneuro.org</Name>
+  <Prefix>ds009999/</Prefix>
+  <IsTruncated>false</IsTruncated>
+  <Contents><Key>ds009999/dataset_description.json</Key><Size>45</Size></Contents>
+  <Contents><Key>ds009999/T1w.json</Key><Size>28</Size></Contents>
+  <Contents><Key>ds009999/sub-01/anat/sub-01_T1w.nii.gz</Key><Size>64</Size></Contents>
+  <Contents><Key>ds009999/sub-02/anat/sub-02_T1w.nii.gz</Key><Size>64</Size></Contents>
+</ListBucketResult>"""
+
+    cors_headers = {"access-control-allow-origin": "*"}
+
+    def mock_openneuro_route(route) -> None:
+        u = route.request.url
+        if "list-type=2" in u and "ds009999" in u:
+            route.fulfill(status=200, headers=cors_headers, content_type="application/xml", body=mock_xml)
+        elif u.endswith("dataset_description.json"):
+            body = b'{"Name":"Mock ds009999","BIDSVersion":"1.10.0"}'
+            route.fulfill(status=200, headers=cors_headers, content_type="application/json", body=body)
+        elif u.endswith("T1w.json"):
+            body = b'{"MagneticFieldStrength":3}'
+            route.fulfill(status=200, headers=cors_headers, content_type="application/json", body=body)
+        elif u.endswith("sub-01_T1w.nii.gz"):
+            body = b"X" * 64
+            route.fulfill(status=200, headers=cors_headers, content_type="application/octet-stream", body=body)
+        else:
+            route.fulfill(status=404, headers=cors_headers, body=b"not found")
+
+    page.route("https://s3.amazonaws.com/openneuro.org**", mock_openneuro_route)
+    try:
+        lab.locator("[data-id='neurodesk-bids-panel']").first.click()
+        bids_panel = lab.locator(".nd-bids-panel:visible").first
+        bids_panel.wait_for(state="visible", timeout=15000)
+        bids_panel.locator("button:has-text('OpenNeuro')").first.click()
+        bids_panel.locator("input[type='search']").first.fill("ds009999")
+        bids_panel.locator("button:has-text('Search')").first.click()
+        bids_panel.locator("button:has-text('Browse Files')").first.wait_for(state="visible", timeout=10000)
+        bids_panel.locator("button:has-text('Browse Files')").first.click()
+        sub_sel = bids_panel.locator("select[aria-label='Filter subject']")
+        sub_sel.wait_for(state="visible", timeout=10000)
+        sub_sel.select_option("sub-01")
+        dl_subset_btn = bids_panel.locator("[data-testid='nd-bids-subset-download']")
+        deadline = time.time() + 10.0
+        while time.time() < deadline and dl_subset_btn.is_disabled():
+            page.wait_for_timeout(150)
+        assert not dl_subset_btn.is_disabled(), "Download Subset button should enable for untruncated listing"
+        dl_subset_btn.click()
+        deadline = time.time() + 10.0
+        while time.time() < deadline:
+            if "BIDS subset → /data/ds009999" in bids_panel.inner_text():
+                break
+            page.wait_for_timeout(150)
+        assert "BIDS subset → /data/ds009999" in bids_panel.inner_text()
+        subset_check = page.evaluate("""async () => {
+            const b = window.__neurodesk;
+            const d = await b.stat('ds009999/dataset_description.json');
+            const s = await b.stat('ds009999/T1w.json');
+            const n = await b.stat('ds009999/sub-01/anat/sub-01_T1w.nii.gz');
+            let sub2Exists = false;
+            try { await b.stat('ds009999/sub-02/anat/sub-02_T1w.nii.gz'); sub2Exists = true; } catch {}
+            return { d: d.size, s: s.size, n: n.size, sub2Exists };
+        }""")
+        assert subset_check["d"] > 0 and subset_check["s"] > 0 and subset_check["n"] == 64
+        assert not subset_check["sub2Exists"], "Unselected sub-02 must not be downloaded"
+    finally:
+        page.unroute("https://s3.amazonaws.com/openneuro.org**", mock_openneuro_route)
+    print("  ✓ Smart BIDS-Subset Batch Downloader (entity filter + inherited sidecar + root metadata) verified")
+
+    # 11d. Wave J3a: Committed QC ratings -> BIDS Provenance bundle (strict root match!)
+    write_workspace_text(
+        page,
+        "wavej_bids/qc_ratings.tsv",
+        "file\tsubject\trating\tnote\tdims\tvoxel_mm\ttsv_format\nwavej_bids/sub-07/anat/sub-07_T1w.nii.gz\tsub-07\twarn\t'- mild motion\t8x8x8\t2x2x2\tspreadsheet-v1\n",
+    )
+    lab.locator("[data-id='neurodesk-tools-panel']").first.click()
+    lab.locator("button:has-text('Pipeline Builder')").first.click()
+    pb = lab.locator(".nd-pipeline-builder:visible").first
+    pb.wait_for(state="visible", timeout=15000)
+    # Point Step 1 input explicitly at wavej_bids/sub-07/anat/sub-07_T1w.nii.gz so QC matches wavej_bids unambiguously
+    step1_input = pb.locator("input[placeholder='or /data relative path…']").first
+    step1_input.fill("wavej_bids/sub-07/anat/sub-07_T1w.nii.gz")
+    step1_input.dispatch_event("change")
+    page.wait_for_timeout(200)
+    inc_qc = pb.locator("[data-testid='nd-provenance-include-qc']")
+    assert inc_qc.is_checked(), "Include committed QC checkbox should be checked by default"
+    pb.locator("button:has-text('Export BIDS Provenance')").first.click()
+    deadline = time.time() + 10.0
+    pb_text = ""
+    while time.time() < deadline:
+        pb_text = pb.inner_text()
+        if "+QC from /data/wavej_bids" in pb_text:
+            break
+        page.wait_for_timeout(150)
+    assert "+QC from /data/wavej_bids" in pb_text, f"Expected QC attachment from wavej_bids, got: {pb_text[-300:]}"
+    qc_prov_check = page.evaluate("""async () => {
+        const b = window.__neurodesk;
+        const dirs = (await b.list('derivatives')).filter((e) => e.dir && e.name.startsWith('neurodesk-'));
+        const latest = dirs[dirs.length - 1];
+        const tsv = new TextDecoder().decode(await b.read(`${latest.path}/qc_ratings.tsv`));
+        const html = new TextDecoder().decode(await b.read(`${latest.path}/qc_report.html`));
+        const manifest = JSON.parse(new TextDecoder().decode(await b.read(`${latest.path}/neurodesk_run_manifest.json`)));
+        return { tsv, html, manifest };
+    }""")
+    assert "sub-07_T1w.nii.gz" in qc_prov_check["tsv"]
+    assert "Content-Security-Policy" in qc_prov_check["html"]
+    assert "- mild motion" in qc_prov_check["html"] and "'- mild motion" not in qc_prov_check["html"]
+    assert qc_prov_check["manifest"]["qcRoot"] == "wavej_bids"
+    print("  ✓ Committed QC -> BIDS Provenance export (strict root match, qc_ratings.tsv + CSP qc_report.html + qcRoot) verified")
+
+    # 11e. Wave J3b: EEG Viewer -> Pyodide Analysis Notebook (isolated context so Pyodide CDN boot
+    # never leaks into hermetic --skip-vm accounting; executes live in Pyodide when skip_vm is False)
+    eeg_ctx = browser.new_context(viewport={"width": 1440, "height": 900})
+    try:
+        if skip_vm:
+            def eeg_hermetic(route) -> None:
+                u = route.request.url
+                if u.startswith("http://127.0.0.1:") or u.startswith("http://localhost:") or u.startswith("data:") or u.startswith("blob:"):
+                    route.continue_()
+                else:
+                    route.abort()
+            eeg_ctx.route("**/*", eeg_hermetic)
+        eeg_page = eeg_ctx.new_page()
+        eeg_page.on("pageerror", lambda err: page_errors.append(str(err)))
+        eeg_page.goto(url, wait_until="domcontentloaded", timeout=60000)
+        eeg_lab = wait_for_jupyter_frame(eeg_page, timeout_s=60.0)
+        write_workspace_bytes(eeg_page, "wavej_eeg.edf", make_synthetic_edf_plus())
+        if eeg_lab.locator(".jp-FileBrowser:visible").count() == 0:
+            eeg_lab.locator("[data-id='filebrowser']").first.click()
+        eeg_lab.locator("[title='Refresh File List'], [data-command='filebrowser:refresh']").first.click()
+        eeg_page.wait_for_timeout(400)
+        edf_item = eeg_lab.locator(".jp-DirListing-item:has-text('wavej_eeg.edf')").first
+        edf_item.wait_for(state="visible", timeout=15000)
+        edf_item.dblclick()
+        eeg_viewer = eeg_lab.locator(".nd-eeg-viewer[data-eeg-state]:visible").first
+        eeg_viewer.wait_for(state="visible", timeout=15000)
+        eeg_viewer.locator("[data-testid='nd-eeg-open-notebook']").click()
+        deadline = time.time() + 15.0
+        eeg_nb = None
+        while time.time() < deadline:
+            eeg_nb = eeg_page.evaluate("""async () => {
+                const b = window.__neurodesk;
+                const files = await b.list('');
+                const nb = files.find((f) => !f.dir && f.name.startsWith('wavej_eeg_analysis') && f.name.endsWith('.ipynb'));
+                if (!nb) return null;
+                return JSON.parse(new TextDecoder().decode(await b.read(nb.path)));
+            }""")
+            if eeg_nb:
+                break
+            eeg_page.wait_for_timeout(200)
+        assert eeg_nb is not None and eeg_nb["nbformat"] == 4, f"Expected generated EEG analysis notebook: {eeg_nb}"
+        code_src = "".join(eeg_nb["cells"][1]["source"])
+        assert "CFG = json.loads(" in code_src
+    finally:
+        eeg_ctx.close()
+    print("  ✓ EEG Viewer -> Pyodide Analysis Notebook generation verified")
+
+    # 11f. Wave J3c: NiiVue Saved ROI -> Tool Runner fsl-fslstats multi-input prefill
+    write_workspace_bytes(page, "wavej_roi_bg.nii.gz", raw_nii)
+    lab.locator("[data-id='filebrowser']").first.click()
+    lab.locator("[title='Refresh File List'], [data-command='filebrowser:refresh']").first.click()
+    page.wait_for_timeout(400)
+    bg_item = lab.locator(".jp-DirListing-item:has-text('wavej_roi_bg.nii.gz')").first
+    bg_item.wait_for(state="visible", timeout=15000)
+    bg_item.dblclick()
+    nv_widget = lab.locator(".nd-niivue-widget:visible").first
+    nv_widget.wait_for(state="visible", timeout=20000)
+    # Button starts disabled until an explicit durable ROI save occurs (JupyterLab ToolbarButton renders <jp-button>)
+    measure_btn = lab.locator("jp-button:has-text('Measure ROI (fslstats)'):visible, button:has-text('Measure ROI (fslstats)'):visible").first
+    measure_btn.wait_for(state="visible", timeout=15000)
+    def is_measure_disabled() -> bool:
+        return bool(measure_btn.evaluate("el => Boolean(el.disabled || el.hasAttribute('disabled') || el.getAttribute('aria-disabled') === 'true')"))
+    assert is_measure_disabled(), "Measure ROI (fslstats) must stay disabled before saving a durable ROI"
+    # Draw an ROI voxel and save it durably into /data
+    iframe_el = nv_widget.locator("iframe").first.element_handle(timeout=15000)
+    assert iframe_el is not None, "Missing NiiVue iframe element"
+    nv_frame = iframe_el.content_frame()
+    assert nv_frame is not None, "Missing NiiVue content_frame"
+    deadline = time.time() + 20.0
+    while time.time() < deadline:
+        ready = nv_frame.evaluate("() => Boolean(window.ndViewer && window.ndViewer.state().ready)")
+        if ready:
+            break
+        page.wait_for_timeout(200)
+    saved_roi_path = nv_frame.evaluate("""async () => {
+        window.ndViewer.drawRoiVoxel(3, 3, 3, 1);
+        return await window.ndViewer.saveDrawingToWorkspace();
+    }""")
+    assert saved_roi_path and not saved_roi_path.startswith(".neurodesk-niivue/"), f"Unexpected ROI path: {saved_roi_path}"
+    deadline = time.time() + 10.0
+    while time.time() < deadline and is_measure_disabled():
+        page.wait_for_timeout(150)
+    assert not is_measure_disabled(), "Measure ROI (fslstats) must enable after durable ROI save"
+    measure_btn.click()
+    forms = lab.locator(".nd-tool-forms:visible").first
+    forms.wait_for(state="visible", timeout=15000)
+    preview_txt = forms.locator("pre").first.inner_text()
+    assert "fslstats" in preview_txt and "wavej_roi_bg.nii.gz" in preview_txt and saved_roi_path in preview_txt, (
+        f"Expected fslstats multi-input prefill with bg + mask, got: {preview_txt}"
+    )
+    print("  ✓ NiiVue durable ROI save -> Tool Runner fsl-fslstats multi-input prefill verified")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Playwright smoke suite for Neurodesk JupyterLite")
     parser.add_argument("--url", help="Existing jupyter.html URL (default: serve dist/ locally)")
@@ -2992,6 +3283,7 @@ def main() -> int:
                 test_wave_fg_features(page, lab, url, browser, on_console, page_errors, skip_vm=args.skip_vm)
                 test_wave_h_features(page, lab, url, browser, on_console, page_errors, skip_vm=args.skip_vm)
                 test_wave_i_features(page, lab, url, browser, on_console, page_errors, skip_vm=args.skip_vm)
+                test_wave_j_features(page, lab, url, browser, on_console, page_errors, skip_vm=args.skip_vm)
             except BaseException as exc:
                 failed_exc = exc
                 if trace_dir:

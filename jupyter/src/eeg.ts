@@ -7,6 +7,7 @@ import {
 } from "@jupyterlab/docregistry";
 import { Widget } from "@lumino/widgets";
 import { DRIVE_NAME, errorMessage, getBridge } from "./bridge";
+import { buildEegAnalysisNotebook } from "./eeg-notebook";
 import {
   buildChannelDerivations,
   buildFilterChain,
@@ -187,6 +188,7 @@ function filterSortedBidsEvents(events: ParsedBidsEvent[], winStart: number, win
 }
 
 class EegViewerWidget extends Widget {
+  private readonly _commands: JupyterFrontEnd["commands"];
   private readonly _path: string;
   private readonly _infoEl: HTMLDivElement;
   private readonly _hoverEl: HTMLDivElement;
@@ -255,8 +257,9 @@ class EegViewerWidget extends Widget {
   private _lastTopomap: TopomapGridResult | undefined;
   private _eventsEditMode = false;
 
-  constructor(path: string) {
+  constructor(path: string, commands: JupyterFrontEnd["commands"]) {
     super();
+    this._commands = commands;
     this._path = path;
     this.addClass("nd-eeg-viewer");
     this.node.style.cssText =
@@ -422,6 +425,14 @@ class EegViewerWidget extends Widget {
     this._editEventsBtn.style.cssText = BTN_CSS;
     this._editEventsBtn.addEventListener("click", () => this._toggleEventsEditMode());
 
+    const openNbBtn = document.createElement("button");
+    openNbBtn.type = "button";
+    openNbBtn.textContent = "Open in Notebook";
+    openNbBtn.title = "Generate a Pyodide analysis notebook matching the current window, montage, and filter settings";
+    openNbBtn.setAttribute("data-testid", "nd-eeg-open-notebook");
+    openNbBtn.style.cssText = BTN_CSS;
+    openNbBtn.addEventListener("click", () => void this._openInNotebook());
+
     const prevCh = document.createElement("button");
     prevCh.type = "button";
     prevCh.textContent = "Ch ▲";
@@ -463,6 +474,7 @@ class EegViewerWidget extends Widget {
       this._stftToggleBtn,
       this._topoToggleBtn,
       this._editEventsBtn,
+      openNbBtn,
       prevCh,
       nextCh,
       this._pageEl,
@@ -698,6 +710,76 @@ class EegViewerWidget extends Widget {
       this._lastTopomap = undefined;
       this.node.dataset.eegState = JSON.stringify(this._exportState());
       this._drawCurrent();
+    }
+  }
+
+  private async _openInNotebook(): Promise<void> {
+    if (!this._recording) {
+      this._infoEl.textContent = "Wait for EEG recording to finish loading before generating a notebook.";
+      return;
+    }
+    const eventsDirty = Boolean(this._bidsEventsModel?.dirty);
+    if (eventsDirty) {
+      this._eventsStatusEl.textContent =
+        "Note: unsaved *_events.tsv edits are NOT included in the notebook — click Save *_events.tsv first.";
+    }
+    try {
+      const bridge = getBridge();
+      const chLabelByIdx = new Map(this._recording.channels.map((c) => [c.index, c.label]));
+      const carIndices = this._montage === "car" ? this._computeCarPoolIndices(this._recording) : [];
+      const carIndexSet = new Set(carIndices);
+      const startCh = this._chPage * this._chPerPage;
+      const visibleDerivs = this._derivations.slice(startCh, startCh + this._chPerPage);
+      const psdDeriv = this._derivations.find((d) => d.id === this._psdChannelId);
+      const exportDerivs = [...visibleDerivs];
+      if (psdDeriv && !exportDerivs.some((d) => d.id === psdDeriv.id)) {
+        exportDerivs.push(psdDeriv);
+      }
+      const structuredDerivs = exportDerivs
+        .map((d) => {
+          const primary = chLabelByIdx.get(d.posIdx);
+          if (!primary) return undefined;
+          const secondary = d.negIdx !== undefined ? chLabelByIdx.get(d.negIdx) : undefined;
+          const kind: "raw" | "bipolar" | "car" =
+            secondary !== undefined
+              ? "bipolar"
+              : this._montage === "car" && carIndexSet.size >= 2 && carIndexSet.has(d.posIdx)
+                ? "car"
+                : "raw";
+          return { label: d.label, kind, primary, ...(secondary ? { secondary } : {}) };
+        })
+        .filter((x): x is NonNullable<typeof x> => Boolean(x));
+      const carPool =
+        carIndices.length >= 2
+          ? carIndices.map((idx) => chLabelByIdx.get(idx)).filter((lbl): lbl is string => Boolean(lbl))
+          : undefined;
+      const nb = buildEegAnalysisNotebook({
+        recordingPath: this._path,
+        format: this._recording.format,
+        montage: this._montage,
+        startSec: this._startSec,
+        windowSec: this._windowSec,
+        highPassHz: this._filter.highPassHz,
+        lowPassHz: this._filter.lowPassHz,
+        notchHz: this._filter.notchHz,
+        demean: this._demean,
+        channels: structuredDerivs.map((d) => d.label),
+        derivations: structuredDerivs,
+        carPool,
+        psdChannel: psdDeriv?.label ?? structuredDerivs[0]?.label,
+        eventsTsvPath: this._bidsEventsExistsOnDisk ? this._bidsEventsPath : undefined,
+      });
+      const slash = this._path.lastIndexOf("/");
+      const dir = slash >= 0 ? this._path.slice(0, slash) : "";
+      const leaf = (slash >= 0 ? this._path.slice(slash + 1) : this._path).replace(/\.[^.]+$/, "");
+      const safeLeaf = leaf.replace(/[^A-Za-z0-9._-]+/g, "_") || "eeg";
+      const nbPath = await bridge.unique(dir, `${safeLeaf}_analysis.ipynb`);
+      await bridge.write(nbPath, new TextEncoder().encode(JSON.stringify(nb, null, 2)));
+      await this._commands.execute("filebrowser:refresh").catch(() => {});
+      await this._commands.execute("docmanager:open", { path: nbPath });
+      this._infoEl.textContent = `Opened Pyodide EEG analysis notebook: /data/${nbPath}${eventsDirty ? " (warning: unsaved event edits excluded)" : ""}`;
+    } catch (err) {
+      this._infoEl.textContent = `Could not create EEG notebook: ${errorMessage(err)}`;
     }
   }
 
@@ -1088,6 +1170,27 @@ class EegViewerWidget extends Widget {
     return this._derivations.slice(start, start + this._chPerPage);
   }
 
+  /**
+   * Selects the exact voltage-compatible, sample-rate-aligned EEG-eligible channel pool
+   * for Common Average Reference (returns empty when fewer than 2 channels qualify).
+   * Shared by both live viewport rendering and exported Pyodide notebooks so they match identically.
+   */
+  private _computeCarPoolIndices(rec: EegRecording): number[] {
+    const refCh = rec.channels.find((c) => c.isEegEligible);
+    if (!refCh) return [];
+    const refScale = voltageScaleToUv(refCh.unit);
+    const refUnit = refCh.unit.trim().toLowerCase().replace(/μ/g, "µ");
+    const refSr = refCh.sampleRate;
+    const pool = rec.channels
+      .filter((c) => {
+        if (!c.isEegEligible || Math.abs(c.sampleRate - refSr) >= 1e-3) return false;
+        if (refScale !== undefined) return voltageScaleToUv(c.unit) !== undefined;
+        return c.unit.trim().toLowerCase().replace(/μ/g, "µ") === refUnit;
+      })
+      .map((c) => c.index);
+    return pool.length >= 2 ? pool : [];
+  }
+
   private async _renderWindow(): Promise<void> {
     const rec = this._recording;
     if (!rec) return;
@@ -1126,27 +1229,8 @@ class EegViewerWidget extends Widget {
 
     // For CAR, read ALL voltage-compatible, sample-rate-aligned EEG-eligible channels so
     // channel paging NEVER alters the Common Average Reference.
-    let carPool: number[] = [];
-    if (this._montage === "car" && activeDerivs.length > 0) {
-      const refCh = rec.channels.find((c) => c.isEegEligible);
-      const refScale = refCh ? voltageScaleToUv(refCh.unit) : undefined;
-      const refUnit = refCh?.unit.trim().toLowerCase().replace(/μ/g, "µ") ?? "";
-      const refSr = refCh?.sampleRate ?? 0;
-      carPool = refCh
-        ? rec.channels
-            .filter((c) => {
-              if (!c.isEegEligible || Math.abs(c.sampleRate - refSr) >= 1e-3) return false;
-              if (refScale !== undefined) return voltageScaleToUv(c.unit) !== undefined;
-              return c.unit.trim().toLowerCase().replace(/μ/g, "µ") === refUnit;
-            })
-            .map((c) => c.index)
-        : [];
-      if (carPool.length >= 2) {
-        for (const ci of carPool) neededRaw.add(ci);
-      } else {
-        carPool = [];
-      }
-    }
+    const carPool = this._montage === "car" && activeDerivs.length > 0 ? this._computeCarPoolIndices(rec) : [];
+    for (const ci of carPool) neededRaw.add(ci);
 
     // Read bounded context margins on both sides of the viewport when filters are active so
     // zero-phase `filtfilt` traces remain invariant while panning/scrolling!
@@ -1894,9 +1978,19 @@ class EegViewerWidget extends Widget {
 }
 
 class EegWidgetFactory extends ABCWidgetFactory<DocumentWidget<EegViewerWidget>> {
+  private readonly _commands: JupyterFrontEnd["commands"];
+
+  constructor(
+    options: DocumentRegistry.IWidgetFactoryOptions<DocumentWidget<EegViewerWidget>>,
+    commands: JupyterFrontEnd["commands"],
+  ) {
+    super(options);
+    this._commands = commands;
+  }
+
   protected createNewWidget(context: DocumentRegistry.Context): DocumentWidget<EegViewerWidget> {
     const path = stripDrivePrefix(context.path);
-    const content = new EegViewerWidget(path);
+    const content = new EegViewerWidget(path, this._commands);
     return new DocumentWidget({ content, context });
   }
 }
@@ -1925,13 +2019,16 @@ export const neurodeskEegPlugin: JupyterFrontEndPlugin<void> = {
       fileFormat: "text",
     });
 
-    const factory = new EegWidgetFactory({
-      name: FACTORY_NAME,
-      modelName: MODEL_NAME,
-      fileTypes: ["neurodesk-edf", "neurodesk-brainvision"],
-      defaultFor: ["neurodesk-edf", "neurodesk-brainvision"],
-      readOnly: true,
-    });
+    const factory = new EegWidgetFactory(
+      {
+        name: FACTORY_NAME,
+        modelName: MODEL_NAME,
+        fileTypes: ["neurodesk-edf", "neurodesk-brainvision"],
+        defaultFor: ["neurodesk-edf", "neurodesk-brainvision"],
+        readOnly: true,
+      },
+      app.commands,
+    );
     registry.addWidgetFactory(factory);
   },
 };

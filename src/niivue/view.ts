@@ -71,6 +71,7 @@ export interface NiivueState {
   hasDrawing: boolean;
   drawingRevision: number;
   backgroundPath?: string;
+  lastSavedRoi?: { maskPath: string; backgroundPath: string };
   crosshairSynced: boolean;
   drawingEnabled: boolean;
   penValue: number;
@@ -494,6 +495,7 @@ export function createNiivueViewer(
   let currentPenValue = 1;
   let hasDrawing = false;
   let drawingRevision = 0;
+  let lastSavedRoi: { maskPath: string; backgroundPath: string } | undefined;
   let currentFrame4D = 0;
   let totalFrames4D = 1;
   let cinePlaying = false;
@@ -721,6 +723,7 @@ export function createNiivueViewer(
       hasDrawing,
       drawingRevision,
       backgroundPath: bgId ? volumeWorkspacePaths.get(bgId) : undefined,
+      lastSavedRoi: lastSavedRoi ? { ...lastSavedRoi } : undefined,
       crosshairSynced: syncController.isEnabled(),
       drawingEnabled,
       penValue: currentPenValue,
@@ -1569,6 +1572,10 @@ export function createNiivueViewer(
   ): Promise<string> {
     if (disposed || !ready) throw new Error("Viewer is not ready.");
     if (!io.writeFile) throw new Error("Workspace write bridge is unavailable.");
+    // Capture the active workspace background volume path BEFORE any async write so switching
+    // volumes mid-save cannot associate the ROI mask with a different background scan.
+    const capturedBgId = nv.volumes[0]?.id;
+    const capturedBgPath = capturedBgId ? volumeWorkspacePaths.get(capturedBgId) : undefined;
     const raw = await nv.saveImage({ filename: "", isSaveDrawing: true, volumeByIndex: 0 });
     if (!(raw instanceof Uint8Array) || raw.byteLength === 0) {
       throw new Error("No ROI drawing data to save yet (paint a stroke first).");
@@ -1597,6 +1604,10 @@ export function createNiivueViewer(
     const payload = wantGzip ? await gzipBytes(raw) : raw;
     await io.writeFile(dest, payload);
     if (!opts?.silent) {
+      if (capturedBgPath && !dest.startsWith(".neurodesk-niivue/")) {
+        lastSavedRoi = { maskPath: dest, backgroundPath: capturedBgPath };
+        emitStateChange();
+      }
       showBanner(`Saved ROI mask to /data/${dest}`, false, 4000);
     }
     return dest;

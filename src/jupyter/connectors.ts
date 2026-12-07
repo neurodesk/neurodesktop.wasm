@@ -96,6 +96,25 @@ export function safeRelativeWorkspacePath(raw: string): string | undefined {
   return clean.length ? clean.join("/") : undefined;
 }
 
+/**
+ * Validates and URL-encodes a remote S3 key so `.` and `..` path segments cannot escape
+ * the target dataset or bucket prefix (since `encodeURIComponent("..")` returns `".."`).
+ */
+export function encodeValidatedS3Key(rawKey: string): string {
+  if (!rawKey || rawKey.includes("\0") || rawKey.startsWith("/") || rawKey.includes("\\")) {
+    throw new Error(`Invalid S3 object key: ${rawKey}`);
+  }
+  const parts = rawKey.split("/");
+  const encoded: string[] = [];
+  for (const part of parts) {
+    if (!part || part === "." || part === "..") {
+      throw new Error(`Invalid S3 object key segment in "${rawKey}".`);
+    }
+    encoded.push(encodeURIComponent(part));
+  }
+  return encoded.join("/");
+}
+
 function isAllowedHost(hostname: string, allowedHosts: string[]): boolean {
   const lower = hostname.toLowerCase();
   return allowedHosts.some((rule) => {
@@ -198,6 +217,8 @@ export async function streamDownloadToWorkspace(
     idleTimeoutMs?: number;
     signal?: AbortSignal;
     onProgress?: (progress: ConnectorProgress) => void;
+    /** Unthrottled per-chunk byte charge invoked BEFORE buffering a chunk; throw to abort cleanly. */
+    onChunk?: (chunkBytes: number) => void;
     fetcher?: typeof fetch;
   } = {},
 ): Promise<string> {
@@ -289,6 +310,7 @@ export async function streamDownloadToWorkspace(
           if (done) break;
           if (!value?.byteLength) continue;
           received += value.byteLength;
+          options.onChunk?.(value.byteLength);
           if (received > maxBytes) {
             throw new Error(`Download exceeded maximum size limit (${Math.round(maxBytes / (1024 * 1024))} MB).`);
           }
@@ -328,6 +350,7 @@ export async function streamDownloadToWorkspace(
         }
         throw err;
       }
+      options.onChunk?.(buf.byteLength);
       if (buf.byteLength > maxBytes) {
         throw new Error(`Download exceeded maximum size limit (${Math.round(maxBytes / (1024 * 1024))} MB).`);
       }
@@ -437,6 +460,8 @@ export async function downloadPublicS3File(
   options: {
     signal?: AbortSignal;
     onProgress?: (progress: ConnectorProgress) => void;
+    /** Unthrottled per-chunk byte charge invoked BEFORE buffering a chunk; throw to abort cleanly. */
+    onChunk?: (chunkBytes: number) => void;
     fetcher?: typeof fetch;
   } = {},
 ): Promise<string> {
@@ -603,6 +628,8 @@ export async function downloadZenodoFile(
   options: {
     signal?: AbortSignal;
     onProgress?: (progress: ConnectorProgress) => void;
+    /** Unthrottled per-chunk byte charge invoked BEFORE buffering a chunk; throw to abort cleanly. */
+    onChunk?: (chunkBytes: number) => void;
     fetcher?: typeof fetch;
   } = {},
 ): Promise<string> {

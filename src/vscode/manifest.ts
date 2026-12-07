@@ -17,6 +17,7 @@ export const manifest: IExtensionManifest = {
       { command: "neurodesk.showLog", title: "Show kernel log", category: "Neurodesk" },
       { command: "neurodesk.togglePersistData", title: "Toggle /data browser persistence (OPFS)", category: "Neurodesk", icon: "$(database)" },
       { command: "neurodesk.manageStorage", title: "Manage storage, CVMFS cache & container source…", category: "Neurodesk", icon: "$(archive)" },
+      { command: "neurodesk.showDiagnostics", title: "Show System Diagnostics…", category: "Neurodesk", icon: "$(pulse)" },
       { command: "neurodesk.browseWebapps", title: "Browse Neurodesk Webapps (webapps.neurodesk.org)", category: "Neurodesk", icon: "$(globe)" },
       { command: "neurodesk.switchView", title: "Switch to another Neurodesk interface…", category: "Neurodesk" },
       { command: "neurodesk.typeCommand", title: "Type in terminal", category: "Neurodesk" },

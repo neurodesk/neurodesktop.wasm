@@ -49,6 +49,16 @@
             <div id="storage-saved-list" class="storage-saved-list"></div>
           </div>
         </details>
+        <details id="diagnostics-menu" class="storage-menu">
+          <summary>Diagnostics</summary>
+          <div class="storage-popover">
+            <div class="storage-actions">
+              <button id="diagnostics-refresh" type="button">Refresh</button>
+              <button id="diagnostics-copy" type="button">Copy JSON</button>
+            </div>
+            <pre id="diagnostics-output" class="muted">Expand to inspect isolation, WebGPU, CVMFS, and cache status.</pre>
+          </div>
+        </details>
         <span id="traffic" hidden></span>
         <span id="runtime" role="status">Starting…</span>
       </span>

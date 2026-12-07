@@ -1,10 +1,15 @@
 import type { Workspace } from "../app/files.ts";
 
+export const MAX_DICOM_INPUT_BYTES = 512 * 1024 * 1024;
+const MAX_DICOM_LOG_CHARS = 32_768;
+
 export interface DicomConvertResult {
   outputDir: string;
   files: string[];
   firstVolume?: string;
   log: string;
+  exitCode?: number;
+  partialWarning?: string;
 }
 
 function normalize(raw: string): string {
@@ -26,19 +31,49 @@ async function ensureDirs(workspace: Workspace, wsPath: string): Promise<void> {
   }
 }
 
+async function readWorkspaceFileBounded(
+  workspace: Workspace,
+  wsPath: string,
+  budget: { totalBytes: number },
+  knownSize?: number,
+): Promise<Uint8Array> {
+  const remaining = MAX_DICOM_INPUT_BYTES - budget.totalBytes;
+  if (remaining <= 0 || (knownSize !== undefined && knownSize > remaining)) {
+    throw new Error(
+      `DICOM input exceeds maximum size (${Math.round(MAX_DICOM_INPUT_BYTES / (1024 * 1024))} MiB). Convert one session or subject at a time.`,
+    );
+  }
+  const st = knownSize === undefined ? await workspace.stat(wsPath) : undefined;
+  if (st?.size !== undefined && st.size > remaining) {
+    throw new Error(
+      `DICOM input exceeds maximum size (${Math.round(MAX_DICOM_INPUT_BYTES / (1024 * 1024))} MiB). Convert one session or subject at a time.`,
+    );
+  }
+  // Read at most `remaining + 1` bytes so a mounted file that grows after stat() cannot exhaust memory.
+  const bytes = await workspace.readRange(wsPath, 0, remaining + 1);
+  if (bytes.byteLength > remaining) {
+    throw new Error(
+      `DICOM input exceeds maximum size (${Math.round(MAX_DICOM_INPUT_BYTES / (1024 * 1024))} MiB). Convert one session or subject at a time.`,
+    );
+  }
+  budget.totalBytes += bytes.byteLength;
+  return bytes;
+}
+
 async function collectWorkspaceFiles(
   workspace: Workspace,
   wsPath: string,
   relPrefix: string,
   out: File[],
+  budget: { totalBytes: number },
 ): Promise<void> {
   for (const entry of await workspace.list(wsPath)) {
     if (entry.name.startsWith(".")) continue;
     const inner = relPrefix ? `${relPrefix}/${entry.name}` : entry.name;
     if (entry.dir) {
-      await collectWorkspaceFiles(workspace, entry.path, inner, out);
+      await collectWorkspaceFiles(workspace, entry.path, inner, out, budget);
     } else if (!entry.symlink) {
-      const bytes = await workspace.read(entry.path);
+      const bytes = await readWorkspaceFileBounded(workspace, entry.path, budget, entry.size);
       const copy = new Uint8Array(bytes.byteLength);
       copy.set(bytes);
       out.push(Object.assign(new File([copy], entry.name), { _webkitRelativePath: inner }));
@@ -50,16 +85,34 @@ async function runDcm2niix(
   workspace: Workspace,
   inputFiles: File[],
   outputDir: string,
+  options: { requireCleanExit?: boolean } = {},
 ): Promise<DicomConvertResult> {
   if (!inputFiles.length) throw new Error("No DICOM files selected.");
+  let totalInputBytes = 0;
+  for (const f of inputFiles) {
+    totalInputBytes += f.size;
+    if (totalInputBytes > MAX_DICOM_INPUT_BYTES) {
+      throw new Error(
+        `DICOM input exceeds maximum size (${Math.round(MAX_DICOM_INPUT_BYTES / (1024 * 1024))} MiB). Convert one session or subject at a time.`,
+      );
+    }
+  }
   const { convert } = await import("@niivue/dcm2niix");
-  const logs: string[] = [];
+  let logText = "";
   const result = await convert(inputFiles, {
-    args: ["-z", "y", "-b", "y"],
-    onLog: (text) => { logs.push(text); },
+    args: ["-z", "y", "-b", "y", "-ba", "y"],
+    onLog: (text) => {
+      if (logText.length < MAX_DICOM_LOG_CHARS) {
+        logText += (logText ? "\n" : "") + text;
+        if (logText.length > MAX_DICOM_LOG_CHARS) {
+          logText = `${logText.slice(0, MAX_DICOM_LOG_CHARS)}\n…[log truncated]`;
+        }
+      }
+    },
   });
-  if (result.exitCode !== 0 && result.files.length === 0) {
-    throw new Error(logs.join("\n").trim() || `dcm2niix exited with status ${result.exitCode}`);
+  const trimmedLog = logText.trim();
+  if (result.exitCode !== 0 && (result.files.length === 0 || options.requireCleanExit)) {
+    throw new Error(trimmedLog || `dcm2niix exited with status ${result.exitCode}`);
   }
   const cleanOut = normalize(outputDir);
   if (cleanOut && !(await workspace.exists(cleanOut))) {
@@ -76,11 +129,17 @@ async function runDcm2niix(
     written.push(dest);
   }
   const firstVolume = written.find((p) => /\.nii(\.gz)?$/i.test(p));
+  const partialWarning =
+    result.exitCode !== 0 && written.length > 0
+      ? `dcm2niix exited with status ${result.exitCode} after producing ${written.length} file(s); review outputs carefully before committing.`
+      : undefined;
   return {
     outputDir: cleanOut,
     files: written,
     firstVolume,
-    log: logs.join("\n").trim(),
+    log: trimmedLog,
+    exitCode: result.exitCode,
+    partialWarning,
   };
 }
 
@@ -97,11 +156,12 @@ export async function convertDicomInWorkspace(
   if (!cleanSrc) throw new Error("Select a DICOM file or folder inside /data.");
   const st = await workspace.stat(cleanSrc);
   const files: File[] = [];
+  const budget = { totalBytes: 0 };
   if (st.type === "dir" || workspace.folders.has(cleanSrc)) {
     const base = cleanSrc.split("/").pop() || "dicom";
-    await collectWorkspaceFiles(workspace, cleanSrc, base, files);
+    await collectWorkspaceFiles(workspace, cleanSrc, base, files, budget);
   } else {
-    const bytes = await workspace.read(cleanSrc);
+    const bytes = await readWorkspaceFileBounded(workspace, cleanSrc, budget, st.size);
     const copy = new Uint8Array(bytes.byteLength);
     copy.set(bytes);
     files.push(new File([copy], cleanSrc.split("/").pop() || "scan.dcm"));
