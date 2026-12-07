@@ -182,6 +182,38 @@ function rasToNativeIndex(vol: NiiVueVolumeLike, rx: number, ry: number, rz: num
   return rx + ry * nx + rz * nx * ny;
 }
 
+/**
+ * Converts a NiiVue RAS voxel coordinate `[rx, ry, rz]` into the volume's native NIfTI
+ * storage index `(i, j, k)` matching `nibabel.load(...).get_fdata()[i, j, k]`.
+ */
+export function rasVoxelToNativeIjk(
+  vol: NiiVueVolumeLike,
+  voxRAS: readonly [number, number, number],
+): [number, number, number] | undefined {
+  const hdrDims = vol.hdr?.dims;
+  const dimsRAS = vol.dimsRAS ?? hdrDims;
+  const nx = hdrDims?.[1] ?? dimsRAS?.[1] ?? 0;
+  const ny = hdrDims?.[2] ?? dimsRAS?.[2] ?? 0;
+  const nz = hdrDims?.[3] ?? dimsRAS?.[3] ?? 0;
+  if (nx <= 0 || ny <= 0 || nz <= 0) return undefined;
+
+  const rxMax = Math.max(1, dimsRAS?.[1] ?? nx);
+  const ryMax = Math.max(1, dimsRAS?.[2] ?? ny);
+  const rzMax = Math.max(1, dimsRAS?.[3] ?? nz);
+  const rx = Math.max(0, Math.min(Math.round(voxRAS[0]), rxMax - 1));
+  const ry = Math.max(0, Math.min(Math.round(voxRAS[1]), ryMax - 1));
+  const rz = Math.max(0, Math.min(Math.round(voxRAS[2]), rzMax - 1));
+
+  const nativeIdx = rasToNativeIndex(vol, rx, ry, rz);
+  const nVox3D = nx * ny * nz;
+  if (!Number.isInteger(nativeIdx) || nativeIdx < 0 || nativeIdx >= nVox3D) return undefined;
+
+  const i = nativeIdx % nx;
+  const j = Math.floor(nativeIdx / nx) % ny;
+  const k = Math.floor(nativeIdx / (nx * ny));
+  return [i, j, k];
+}
+
 function isScalarVolume(vol: NiiVueVolumeLike): boolean {
   const dt = vol.hdr?.datatypeCode;
   // Exclude DT_RGB24 (128) and DT_RGBA32 (2304) multi-channel color volumes.

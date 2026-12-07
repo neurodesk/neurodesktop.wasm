@@ -169,6 +169,111 @@ export class Workspace {
     return committed;
   }
 
+  /**
+   * Atomically allocates a fresh collision-free subdirectory under `parentDir` in
+   * `this.memory` (never touching mounted host folders) and writes all files synchronously
+   * with zero async yields, so concurrent exports can never collide or overwrite each other.
+   */
+  commitUniqueMemoryBundleDir(
+    parentDir: string,
+    folderSlug: string,
+    files: ReadonlyMap<string, Uint8Array>,
+  ): { dirPath: string; fileCount: number } {
+    const cleanParent = parentDir.replace(/^\/+|\/+$/g, "");
+    const cleanSlug = folderSlug.replace(/^\/+|\/+$/g, "");
+    if (!cleanParent || !cleanSlug) {
+      throw new Error("Bundle parent directory and folder slug must be non-empty.");
+    }
+    const parentSegs = cleanParent.split("/");
+    if (parentSegs.some((seg) => !seg || seg === "." || seg === ".." || seg.includes("\0"))) {
+      throw new Error(`Invalid bundle parent directory "${parentDir}".`);
+    }
+    if (cleanSlug.includes("/") || cleanSlug === "." || cleanSlug === ".." || cleanSlug.includes("\0")) {
+      throw new Error(`Invalid bundle folder slug "${folderSlug}".`);
+    }
+    if (this.folders.has(parentSegs[0])) {
+      throw new Error(`Refusing to write bundle into mounted host folder "${parentSegs[0]}".`);
+    }
+    for (let i = 1; i <= parentSegs.length; i++) {
+      const ancestor = parentSegs.slice(0, i).join("/");
+      const st = this.memory.stat(`/${ancestor}`);
+      if (st && st.type !== "dir") {
+        throw new Error(`ENOTDIR: "/data/${ancestor}" exists and is not a directory.`);
+      }
+    }
+    const validatedFiles = new Map<string, Uint8Array>();
+    for (const [name, bytes] of files) {
+      if (!name || name.includes("/") || name === "." || name === ".." || name.includes("\0")) {
+        throw new Error(`Invalid bundle filename "${name}".`);
+      }
+      validatedFiles.set(name, bytes);
+    }
+    this.memory.mkdirp(`/${cleanParent}`);
+    let dirPath = "";
+    for (let idx = 0; ; idx++) {
+      const candidate = `${cleanParent}/${cleanSlug}${idx ? `-${idx}` : ""}`;
+      if (!this.memory.exists(`/${candidate}`)) {
+        dirPath = candidate;
+        break;
+      }
+    }
+    this.memory.mkdirp(`/${dirPath}`);
+    for (const [name, bytes] of validatedFiles) {
+      this.memory.writeFile(`/${dirPath}/${name}`, bytes);
+    }
+    return { dirPath, fileCount: validatedFiles.size };
+  }
+
+  /**
+   * Writes a file strictly inside an in-memory reserved top-level namespace (never routing
+   * into a mounted host folder, even if a folder of that name is mounted).
+   */
+  writeMemoryOnlyFile(relPath: string, bytes: Uint8Array): void {
+    const clean = relPath.replace(/^\/+|\/+$/g, "");
+    const segs = clean.split("/");
+    if (!clean || segs.some((seg) => !seg || seg === "." || seg === ".." || seg.includes("\0"))) {
+      throw new Error(`Invalid memory-only path "${relPath}".`);
+    }
+    if (this.folders.has(segs[0])) {
+      throw new Error(`Refusing to write sidecar into mounted host folder "${segs[0]}".`);
+    }
+    if (segs.length > 1) {
+      for (let i = 1; i < segs.length; i++) {
+        const ancestor = segs.slice(0, i).join("/");
+        const st = this.memory.stat(`/${ancestor}`);
+        if (st && st.type !== "dir") {
+          throw new Error(`ENOTDIR: "/data/${ancestor}" is not a directory.`);
+        }
+      }
+      this.memory.mkdirp(`/${segs.slice(0, -1).join("/")}`);
+    }
+    const existing = this.memory.stat(`/${clean}`);
+    if (existing && existing.type === "dir") {
+      throw new Error(`EISDIR: "/data/${clean}" is a directory.`);
+    }
+    this.memory.writeFile(`/${clean}`, bytes);
+  }
+
+  /**
+   * Removes a file strictly inside `this.memory` (never touching mounted host folders).
+   */
+  removeMemoryOnlyFile(relPath: string): void {
+    const clean = relPath.replace(/^\/+|\/+$/g, "");
+    const segs = clean.split("/");
+    if (!clean || segs.some((seg) => !seg || seg === "." || seg === ".." || seg.includes("\0"))) {
+      throw new Error(`Invalid memory-only path "${relPath}".`);
+    }
+    if (this.folders.has(segs[0])) {
+      throw new Error(`Refusing to remove sidecar in mounted host folder "${segs[0]}".`);
+    }
+    const existing = this.memory.stat(`/${clean}`);
+    if (!existing) return;
+    if (existing.type === "dir") {
+      throw new Error(`EISDIR: refusing to remove directory "/data/${clean}".`);
+    }
+    this.memory.rm(`/${clean}`, { force: true });
+  }
+
   async rename(from: string, to: string): Promise<void> {
     if (this.folders.has(from)) throw new Error("Mounted folders cannot be renamed");
     const [source, inner] = this.source(from);

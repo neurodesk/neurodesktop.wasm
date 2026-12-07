@@ -114,11 +114,13 @@ class ToolFormsWidget extends Widget {
   private _cancelRun: (() => void) | undefined;
   private _lastRunMeta: { descriptorId: string; build?: string; viaWasm?: boolean } | undefined;
 
-  constructor(app: JupyterFrontEnd, initialTool?: string) {
+  constructor(app: JupyterFrontEnd, initialTool?: string, initialInput?: string) {
     super();
     this._app = app;
     this._descriptors = getBridge().toolDescriptors();
-    this._current = this._descriptors.find((d) => d.name === initialTool) ?? this._descriptors[0];
+    this._current =
+      this._descriptors.find((d) => d.id === initialTool || d.name === initialTool)
+      ?? this._descriptors[0];
 
     this.addClass("nd-tool-forms");
     this.node.style.cssText =
@@ -228,6 +230,16 @@ class ToolFormsWidget extends Widget {
     this.node.append(header, this._descEl, this._fieldsEl, previewWrap, actions, this._logEl);
 
     this._resetDefaults();
+    if (initialInput) {
+      const cleanInput = initialInput.replace(/^\/+/, "");
+      const fileInputs = this._current.inputs.filter((inp) => inp.type === "File" && !inp.output);
+      const requiredFileInputs = fileInputs.filter((inp) => !inp.optional);
+      if (requiredFileInputs.length === 1) {
+        this._values[requiredFileInputs[0].id] = cleanInput;
+      } else if (fileInputs.length === 1) {
+        this._values[fileInputs[0].id] = cleanInput;
+      }
+    }
     this._renderFields();
     void this._refreshWorkspaceFiles();
   }
@@ -512,7 +524,7 @@ class ToolFormsWidget extends Widget {
 
 export const neurodeskFormsPlugin: JupyterFrontEndPlugin<void> = {
   id: "@neurodesk/jupyterlite-extension:tool-forms",
-  description: "Adds interactive Boutiques neuroimaging tool forms (niimath, FSL BET, dcm2niix).",
+  description: "Adds interactive Boutiques neuroimaging tool forms (niimath, FSL, ANTs, NiftyReg, PyDeface, dcm2niix).",
   autoStart: true,
   optional: [ICommandPalette, ILauncher],
   activate: (
@@ -521,11 +533,12 @@ export const neurodeskFormsPlugin: JupyterFrontEndPlugin<void> = {
     launcher: ILauncher | null,
   ) => {
     app.commands.addCommand(CMD_OPEN_TOOL_FORMS, {
-      label: "Tool Runner (niimath / BET / dcm2niix)",
+      label: "Tool Runner (Boutiques Forms)",
       caption: "Run neuroimaging tools via interactive Boutiques forms",
       execute: (args) => {
         const tool = typeof args.tool === "string" ? args.tool : undefined;
-        const content = new ToolFormsWidget(app, tool);
+        const input = typeof args.input === "string" ? args.input : undefined;
+        const content = new ToolFormsWidget(app, tool, input);
         const widget = new MainAreaWidget({ content });
         widget.id = `neurodesk-tool-forms-${Date.now()}`;
         widget.title.label = "Tool Runner";

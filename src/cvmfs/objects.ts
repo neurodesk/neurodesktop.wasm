@@ -24,6 +24,16 @@ export class CvmfsTransportError extends Error {
   }
 }
 
+export class CvmfsHttpError extends Error {
+  readonly status: number;
+
+  constructor(message: string, status: number) {
+    super(message);
+    this.name = "CvmfsHttpError";
+    this.status = status;
+  }
+}
+
 export function isCvmfsAbortError(error: unknown, signal?: AbortSignal): boolean {
   if (signal?.aborted) return true;
   if (error instanceof DOMException && error.name === "AbortError") return true;
@@ -101,7 +111,7 @@ export async function fetchBytes(url: string, fetcher: typeof fetch, limit: numb
     if (response.status === 0 || response.status === 408 || response.status === 429 || response.status >= 500) {
       throw new CvmfsTransportError(msg, { status: response.status });
     }
-    throw new Error(msg);
+    throw new CvmfsHttpError(msg, response.status);
   }
   try {
     return await readBytes(response.body, limit, receive);
@@ -152,12 +162,20 @@ export class ObjectStore {
   private bytes = 0;
 
   private readonly activity?: CvmfsActivity;
+  private readonly missingIsTransport: boolean;
 
   readonly disk?: DiskCache;
 
-  constructor(mirrors: string[], fetcher: typeof fetch, activity?: CvmfsActivity, disk?: DiskCache) {
+  constructor(
+    mirrors: string[],
+    fetcher: typeof fetch,
+    activity?: CvmfsActivity,
+    disk?: DiskCache,
+    options?: { missingIsTransport?: boolean },
+  ) {
     this.disk = disk;
     this.activity = activity;
+    this.missingIsTransport = Boolean(options?.missingIsTransport);
     this.mirrors = [...new Set(mirrors)];
     for (const mirror of this.mirrors) {
       this.health.set(mirror, { failures: 0, demotedUntilMs: 0 });
@@ -277,6 +295,16 @@ export class ObjectStore {
         }
       }
       return { bytes, stored: false };
+    }
+    if (
+      this.missingIsTransport
+      && errors.length > 0
+      && errors.every((err) => isCvmfsTransportError(err) || (err instanceof CvmfsHttpError && err.status === 404))
+    ) {
+      throw new CvmfsTransportError(
+        `CVMFS object ${hash}${suffix} is not available on lagging mirrors`,
+        { status: 404, cause: new AggregateError(errors, `CVMFS object ${hash}${suffix} failed on every lagging mirror`) },
+      );
     }
     throw new AggregateError(errors, `CVMFS object ${hash}${suffix} failed on every mirror`);
   }

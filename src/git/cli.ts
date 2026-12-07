@@ -1,5 +1,7 @@
 import { Buffer } from "buffer";
 import { createTwoFilesPatch } from "diff";
+import { diffNotebookBlobs, MAX_NOTEBOOK_DIFF_BYTES, type NotebookDiffResult } from "./notebook-diff.ts";
+export type { NotebookCellDiff, NotebookDiffResult, NotebookDiffSummary } from "./notebook-diff.ts";
 import git from "isomorphic-git";
 import http from "isomorphic-git/http/web";
 import type { Workspace } from "../app/files.ts";
@@ -353,11 +355,26 @@ async function readBlobFromIndex(
   }
 }
 
-function formatPatch(filepath: string, oldBytes: Uint8Array | undefined, newBytes: Uint8Array | undefined): string {
+export const MAX_RAW_DIFF_BYTES = 512 * 1024;
+const MAX_RAW_DIFF_EDIT_LENGTH = 1000;
+const MAX_RAW_DIFF_TIMEOUT_MS = 400;
+const MAX_RAW_DIFF_CHARS = 256 * 1024;
+
+export function formatPatch(filepath: string, oldBytes: Uint8Array | undefined, newBytes: Uint8Array | undefined): string {
   if (!oldBytes && !newBytes) return "";
-  if (oldBytes && newBytes && oldBytes.length === newBytes.length) {
+  const oldLen = oldBytes?.length ?? 0;
+  const newLen = newBytes?.length ?? 0;
+  if (oldLen > MAX_RAW_DIFF_BYTES || newLen > MAX_RAW_DIFF_BYTES) {
+    const fmtKb = (n: number) => `${Math.round(n / 1024)} KiB`;
+    return (
+      `diff --git a/${filepath} b/${filepath}\n`
+      + `(raw diff skipped: file exceeds ${Math.round(MAX_RAW_DIFF_BYTES / 1024)} KiB browser diff limit — `
+      + `old: ${fmtKb(oldLen)}, new: ${fmtKb(newLen)})\n`
+    );
+  }
+  if (oldBytes && newBytes && oldLen === newLen) {
     let same = true;
-    for (let i = 0; i < oldBytes.length; i++) {
+    for (let i = 0; i < oldLen; i++) {
       if (oldBytes[i] !== newBytes[i]) { same = false; break; }
     }
     if (same) return "";
@@ -377,10 +394,20 @@ function formatPatch(filepath: string, oldBytes: Uint8Array | undefined, newByte
     newStr,
     "",
     "",
-    { context: 3 },
+    { context: 3, maxEditLength: MAX_RAW_DIFF_EDIT_LENGTH, timeout: MAX_RAW_DIFF_TIMEOUT_MS },
   );
+  if (!patch) {
+    return (
+      `diff --git a/${filepath} b/${filepath}\n`
+      + `(raw diff skipped: changes exceed browser edit-distance budget for ${filepath})\n`
+    );
+  }
   // Strip diff's leading "===..." separator line for standard git format.
-  return `diff --git a/${filepath} b/${filepath}\n${patch.replace(/^=+\n/, "")}`;
+  let out = `diff --git a/${filepath} b/${filepath}\n${patch.replace(/^=+\n/, "")}`;
+  if (out.length > MAX_RAW_DIFF_CHARS) {
+    out = `${out.slice(0, MAX_RAW_DIFF_CHARS)}\n… (raw diff truncated at ${Math.round(MAX_RAW_DIFF_CHARS / 1024)} KiB)\n`;
+  }
+  return out;
 }
 
 async function ensureParentDirs(workspace: Workspace, wsPath: string): Promise<void> {
@@ -1051,34 +1078,142 @@ export async function runGit(argv: string[], opts: GitRunOptions): Promise<numbe
         const match = (filepath: string) =>
           pathspecs.length === 0 || pathspecs.some((p) => !p || filepath === p || filepath.startsWith(`${p}/`));
 
-        const matrix = await git.statusMatrix({ fs, dir });
-        for (const [filepath, head, workdir, stage] of matrix) {
-          if (!match(filepath)) continue;
-          if (cached) {
-            if (head === stage) continue;
+        const bytesEqual = (a: Uint8Array, b: Uint8Array): boolean => {
+          if (a.length !== b.length) return false;
+          for (let i = 0; i < a.length; i++) {
+            if (a[i] !== b[i]) return false;
+          }
+          return true;
+        };
+
+        const worktreeEqualsBlob = async (wsPath: string, blob: Uint8Array): Promise<boolean> => {
+          const CHUNK = 64 * 1024;
+          for (let off = 0; off < blob.length; off += CHUNK) {
+            const want = Math.min(CHUNK, blob.length - off);
+            const slice = await workspace.readRange(wsPath, off, want);
+            if (slice.length !== want) return false;
+            for (let i = 0; i < want; i++) {
+              if (slice[i] !== blob[off + i]) return false;
+            }
+          }
+          const extra = await workspace.readRange(wsPath, blob.length, 1);
+          return extra.length === 0;
+        };
+
+        if (cached) {
+          // Compare HEAD vs STAGE by object ID first (zero blob reads for clean files of any size).
+          let hasHead = false;
+          try {
+            await resolveRevision(fs, dir, "HEAD");
+            hasHead = true;
+          } catch {}
+          const entries: { filepath: string; headOid?: string; stageOid?: string }[] = [];
+          await git.walk({
+            fs,
+            dir,
+            trees: hasHead ? [git.TREE({ ref: "HEAD" }), git.STAGE()] : [git.STAGE()],
+            map: async (filepath, walkers) => {
+              if (filepath === ".") return undefined;
+              const headW = hasHead ? walkers[0] : null;
+              const stageW = hasHead ? walkers[1] : walkers[0];
+              const headType = headW ? await headW.type() : null;
+              const stageType = stageW ? await stageW.type() : null;
+              if (headType !== "blob" && stageType !== "blob") return undefined;
+              if (!match(filepath)) return undefined;
+              const headOid = headType === "blob" && headW ? await headW.oid() : undefined;
+              const stageOid = stageType === "blob" && stageW ? await stageW.oid() : undefined;
+              if (headOid === stageOid) return undefined;
+              entries.push({ filepath, headOid, stageOid });
+              return undefined;
+            },
+          });
+          entries.sort((a, b) => a.filepath.localeCompare(b.filepath));
+          for (const { filepath, headOid, stageOid } of entries) {
             if (nameOnly) {
               await stdout(`${filepath}\n`);
               continue;
             }
-            const oldBytes = head === 1 ? await readBlobAtHead(fs, dir, filepath) : undefined;
-            const newBytes = stage !== 0 ? await readBlobFromIndex(fs, dir, filepath) : undefined;
+            const oldBytes = headOid ? (await git.readBlob({ fs, dir, oid: headOid })).blob : undefined;
+            const newBytes = stageOid ? (await git.readBlob({ fs, dir, oid: stageOid })).blob : undefined;
             const patch = formatPatch(filepath, oldBytes, newBytes);
             if (patch) await stdout(patch);
-          } else {
-            // Compare index vs worktree (skip untracked files where head===0 && stage===0).
-            if (head === 0 && stage === 0) continue;
-            if ((stage === 1 && workdir === 1) || (stage === 2 && workdir === 2) || (stage === 0 && workdir === 0)) {
-              continue;
-            }
+          }
+          return 0;
+        }
+
+        // Working-tree diff (STAGE vs worktree) using git.walk([git.STAGE()]) + bounded
+        // workspace.stat / workspace.readRange so oversized working files are NEVER read in full.
+        const tracked: { filepath: string; stageOid: string }[] = [];
+        await git.walk({
+          fs,
+          dir,
+          trees: [git.STAGE()],
+          map: async (filepath, [stageW]) => {
+            if (filepath === "." || !stageW) return undefined;
+            const stageType = await stageW.type();
+            if (stageType !== "blob") return undefined;
+            if (!match(filepath)) return undefined;
+            const stageOid = await stageW.oid();
+            if (stageOid) tracked.push({ filepath, stageOid });
+            return undefined;
+          },
+        });
+        tracked.sort((a, b) => a.filepath.localeCompare(b.filepath));
+        for (const { filepath, stageOid } of tracked) {
+          const oldBytes = (await git.readBlob({ fs, dir, oid: stageOid })).blob;
+          const wsPath = toWorkspacePath(`${dir === "/" ? "" : dir}/${filepath}`);
+          const exists = Boolean(wsPath && (await workspace.exists(wsPath)));
+          const st = exists ? await workspace.stat(wsPath) : undefined;
+          if (!exists || !st || st.type === "dir") {
             if (nameOnly) {
               await stdout(`${filepath}\n`);
-              continue;
+            } else {
+              const patch = formatPatch(filepath, oldBytes, undefined);
+              if (patch) await stdout(patch);
             }
-            const oldBytes = stage !== 0 ? await readBlobFromIndex(fs, dir, filepath) : undefined;
-            const wsPath = toWorkspacePath(`${dir === "/" ? "" : dir}/${filepath}`);
-            const newBytes = workdir !== 0 && wsPath && (await workspace.exists(wsPath))
-              ? await workspace.read(wsPath)
-              : undefined;
+            continue;
+          }
+          const workSize = st.size;
+          if (workSize !== undefined && workSize > MAX_RAW_DIFF_BYTES) {
+            const unchanged = workSize === oldBytes.length && (await worktreeEqualsBlob(wsPath, oldBytes));
+            if (unchanged) continue;
+            if (nameOnly) {
+              await stdout(`${filepath}\n`);
+            } else {
+              const fmtKb = (n: number) => `${Math.round(n / 1024)} KiB`;
+              await stdout(
+                `diff --git a/${filepath} b/${filepath}\n`
+                + `(raw diff skipped: file exceeds ${Math.round(MAX_RAW_DIFF_BYTES / 1024)} KiB browser diff limit — `
+                + `old: ${fmtKb(oldBytes.length)}, new: ${fmtKb(workSize)})\n`,
+              );
+            }
+            continue;
+          }
+          const newBytes = await workspace.readRange(wsPath, 0, MAX_RAW_DIFF_BYTES + 1);
+          if (newBytes.length > MAX_RAW_DIFF_BYTES) {
+            const unchanged = oldBytes.length > MAX_RAW_DIFF_BYTES && (await worktreeEqualsBlob(wsPath, oldBytes));
+            if (unchanged) continue;
+            if (nameOnly) {
+              await stdout(`${filepath}\n`);
+            } else {
+              const patch = formatPatch(filepath, oldBytes, newBytes);
+              if (patch) await stdout(patch);
+            }
+            continue;
+          }
+          if (oldBytes.length > MAX_RAW_DIFF_BYTES) {
+            if (nameOnly) {
+              await stdout(`${filepath}\n`);
+            } else {
+              const patch = formatPatch(filepath, oldBytes, newBytes);
+              if (patch) await stdout(patch);
+            }
+            continue;
+          }
+          if (bytesEqual(oldBytes, newBytes)) continue;
+          if (nameOnly) {
+            await stdout(`${filepath}\n`);
+          } else {
             const patch = formatPatch(filepath, oldBytes, newBytes);
             if (patch) await stdout(patch);
           }
@@ -1578,4 +1713,41 @@ export async function runGit(argv: string[], opts: GitRunOptions): Promise<numbe
     await stderr(`${err instanceof Error ? err.message : String(err)}\n`);
     return 1;
   }
+}
+
+/**
+ * Computes a structured cell-by-cell diff for a `.ipynb` file in a browser Git
+ * repository using exact Git blobs:
+ * - `staged`: HEAD vs index
+ * - `working`: index vs worktree
+ * - `untracked`: empty notebook vs worktree
+ */
+export async function diffNotebookInGit(
+  workspace: Workspace,
+  cwd: string,
+  filepath: string,
+  mode: "staged" | "working" | "untracked",
+): Promise<NotebookDiffResult> {
+  const fs = createGitFs(workspace);
+  const gitCwd = guestCwdToGitDir(cwd);
+  const dir = await findRepoRoot(fs, gitCwd);
+  const rel = repoRelative(dir, gitCwd, filepath);
+  const readBoundedWorktree = async (): Promise<Uint8Array | undefined> => {
+    const wsPath = toWorkspacePath(`${dir === "/" ? "" : dir}/${rel}`);
+    if (!wsPath || !(await workspace.exists(wsPath))) return undefined;
+    return workspace.readRange(wsPath, 0, MAX_NOTEBOOK_DIFF_BYTES + 1);
+  };
+  let oldBytes: Uint8Array | undefined;
+  let newBytes: Uint8Array | undefined;
+  if (mode === "staged") {
+    oldBytes = await readBlobAtHead(fs, dir, rel);
+    newBytes = await readBlobFromIndex(fs, dir, rel);
+  } else if (mode === "working") {
+    oldBytes = await readBlobFromIndex(fs, dir, rel);
+    newBytes = await readBoundedWorktree();
+  } else {
+    oldBytes = undefined;
+    newBytes = await readBoundedWorktree();
+  }
+  return diffNotebookBlobs(oldBytes, newBytes);
 }

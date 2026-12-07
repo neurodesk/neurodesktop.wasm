@@ -247,13 +247,16 @@ print(f"60 Hz residual power after notch: {line_power:.3f} uV^2 (suppressed)")`)
       return makeNotebook("python", [
         nbCell(
           "markdown",
-          "# In-Browser ONNX & ML with `lmLite` (Pyodide)\n\n"
+          "# In-Browser ONNX & ML with `lmLite` + `nibabel` (Pyodide)\n\n"
           + "Run ONNX models, embeddings, classifiers, and local LLMs directly inside your browser via **ONNX Runtime Web** (multi-threaded WASM + WebGPU) with zero data leaving your device.\n\n"
-          + "- **Cell 1** runs 100% offline using a tiny deterministic float32 ONNX graph (`y = Relu(x * 2.0 + 10.0)`) on a synthetic 3D brain phantom, writes the result to `/data/ml_demo/brain_onnx.nii.gz`, and displays it inline with `ipyniivue`.\n"
-          + "- **Cell 2** is an opt-in online demo (`RUN_ONLINE_EMBEDDER = False`) showing local private `Embedder` semantic search over BIDS study descriptions (~23 MB model download cached in browser Cache Storage).",
+          + "- **Cell 1** installs same-origin `nibabel` (`%pip install -q nibabel`), runs a 100% offline float32 ONNX graph (`y = Relu(x * 2.0 + 10.0)`) on a synthetic 3D brain phantom, writes NIfTI-1 volumes via `nib.Nifti1Image` + `nib.save`, and verifies shape & affine via `nib.load(..., mmap=False)`.\n"
+          + "- **Cell 2 & 3** display both volumes inline with `ipyniivue` and read live crosshair / window state back into Python (`nv.get_crosshair()`, `nv.state()`).\n"
+          + "- **Cell 4** is an opt-in online demo (`RUN_ONLINE_MODEL = False`) inspecting a real SHA-256-verified Apache-2.0 neuroimaging ONNX model (**BLAST-CT**, research-only head CT lesion segmentation, ~4.2 MB) and optional `Embedder` search.",
         ),
-        nbCell("code", `import gzip, os, struct
+        nbCell("code", `%pip install -q nibabel
+import os
 import numpy as np
+import nibabel as nib
 from lmlite import OnnxModel
 
 def _varint(v):
@@ -275,8 +278,7 @@ def _vi(field, val):
 
 def _tensor_f32(name, vals, dims):
     raw = np.asarray(vals, dtype="<f4").tobytes()
-    body = b"".join(_vi(1, d) for d in dims) + _vi(2, 1) + _ld(8, name.encode()) + _ld(9, raw)
-    return body
+    return b"".join(_vi(1, d) for d in dims) + _vi(2, 1) + _ld(8, name.encode()) + _ld(9, raw)
 
 def _value_info_f32(name, dims):
     shape = b"".join(_ld(1, _vi(1, d)) for d in dims)
@@ -316,28 +318,13 @@ print(f"ONNX Runtime Web OK! backend={info['backend']!r}, shape={pred.shape}, ma
 
 out_dir = "/drive/ml_demo" if os.path.isdir("/drive") else "ml_demo"
 os.makedirs(out_dir, exist_ok=True)
-def write_nii_gz(path, vol):
-    hdr = bytearray(352)
-    struct.pack_into("<i", hdr, 0, 348)
-    struct.pack_into("<8h", hdr, 40, 3, vol.shape[0], vol.shape[1], vol.shape[2], 1, 1, 1, 1)
-    struct.pack_into("<h", hdr, 70, 16)  # float32
-    struct.pack_into("<h", hdr, 72, 32)
-    struct.pack_into("<8f", hdr, 76, 1.0, 2.0, 2.0, 2.0, 0.0, 0.0, 0.0, 0.0)
-    struct.pack_into("<f", hdr, 108, 352.0)
-    struct.pack_into("<f", hdr, 112, 1.0)
-    struct.pack_into("<B", hdr, 123, 2)
-    struct.pack_into("<h", hdr, 254, 1)
-    struct.pack_into("<4f", hdr, 280, 2.0, 0.0, 0.0, -24.0)
-    struct.pack_into("<4f", hdr, 296, 0.0, 2.0, 0.0, -24.0)
-    struct.pack_into("<4f", hdr, 312, 0.0, 0.0, 2.0, -24.0)
-    hdr[344:348] = b"n+1\\x00"
-    with gzip.open(path, "wb") as f:
-        f.write(hdr)
-        f.write(np.asfortranarray(vol.astype("<f4")).tobytes(order="F"))
+affine = np.array([[2.0, 0.0, 0.0, -24.0], [0.0, 2.0, 0.0, -24.0], [0.0, 0.0, 2.0, -24.0], [0.0, 0.0, 0.0, 1.0]], dtype=np.float64)
+nib.save(nib.Nifti1Image(np.maximum(phantom, 0.0).astype(np.float32), affine), f"{out_dir}/brain_input.nii.gz")
+nib.save(nib.Nifti1Image(pred.astype(np.float32), affine), f"{out_dir}/brain_onnx.nii.gz")
 
-write_nii_gz(f"{out_dir}/brain_input.nii.gz", np.maximum(phantom, 0.0))
-write_nii_gz(f"{out_dir}/brain_onnx.nii.gz", pred)
-print("Saved ml_demo/brain_input.nii.gz and ml_demo/brain_onnx.nii.gz to workspace (/data/ml_demo/)")`),
+reloaded = nib.load(f"{out_dir}/brain_onnx.nii.gz", mmap=False)
+assert reloaded.shape == pred.shape and np.allclose(reloaded.affine, affine)
+print(f"nibabel {nib.__version__} verified: shape={reloaded.shape}, zooms={reloaded.header.get_zooms()}")`),
         nbCell("code", `from ipyniivue import NiiVue
 nv = NiiVue(height=400)
 nv.load_volumes([
@@ -345,8 +332,25 @@ nv.load_volumes([
     {"path": "/data/ml_demo/brain_onnx.nii.gz", "colormap": "hot", "opacity": 0.45},
 ])
 nv`),
-        nbCell("code", `# Optional online demo: set RUN_ONLINE_EMBEDDER = True to download all-MiniLM-L6-v2 (~23 MB)
-# and run 100% local in-browser semantic search over BIDS study descriptions.
+        nbCell("code", `# After interacting with the NiiVue viewer above (clicking a slice, adjusting window/level, or painting an ROI),
+# click "Sync to Python" (or run this cell directly on a trusted notebook) to read live viewer state into Python!
+print("Crosshair:", nv.get_crosshair())
+print("Window:", nv.get_window(), "Frame:", nv.get_frame())`),
+        nbCell("code", `# Optional online demos (kept False by default so the tutorial runs 100% offline):
+# 1) Inspect a real SHA-256-verified Apache-2.0 neuroimaging ONNX model from neurodesk/webapps
+#    (BLAST-CT DeepMedic v2, research-only head CT lesion segmentation, ~4.2 MB, cached in lmlite-onnx-models).
+#    Note: actual BLAST-CT clinical/research inference requires CT Hounsfield-unit preprocessing & tiling.
+RUN_ONLINE_MODEL = False
+if RUN_ONLINE_MODEL:
+    from lmlite import OnnxModel
+    blastct_url = "https://huggingface.co/datasets/neurodeskorg/webapps/resolve/825597325b33f0119dc0c61b51ce7667a232b078/blastct/models/blastct-deepmedic-m1.onnx"
+    blastct_sha256 = "e7ea71e4a869e484ceaf3d0988e8a1af452791e870a6414751d64265af3e15cd"
+    ct_model = await OnnxModel.load(blastct_url, sha256=blastct_sha256, backend="wasm", licence="Apache-2.0")
+    print("BLAST-CT verified! inputs:", ct_model.inputs)
+    print("BLAST-CT outputs:", ct_model.outputs)
+    await ct_model.dispose()
+
+# 2) Set RUN_ONLINE_EMBEDDER = True to download all-MiniLM-L6-v2 (~23 MB) for local private BIDS semantic search.
 RUN_ONLINE_EMBEDDER = False
 if RUN_ONLINE_EMBEDDER:
     from lmlite import Embedder
@@ -359,8 +363,9 @@ if RUN_ONLINE_EMBEDDER:
     hits = await embedder.similarity_search("Which dataset includes diffusion MRI?", studies)
     for hit in hits:
         print(hit)
-else:
-    print("Set RUN_ONLINE_EMBEDDER = True to try local Transformers.js embeddings (~23 MB download).")`),
+    await embedder.dispose()
+if not RUN_ONLINE_MODEL and not RUN_ONLINE_EMBEDDER:
+    print("Set RUN_ONLINE_MODEL = True (~4.2 MB BLAST-CT ONNX) or RUN_ONLINE_EMBEDDER = True (~23 MB) to try online models.")`),
       ]);
     default:
       throw new Error(`Unknown tutorial "${id}"`);

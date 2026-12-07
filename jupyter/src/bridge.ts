@@ -36,6 +36,28 @@ export type BridgeCacheBudgetPreset = "auto" | "1g" | "4g" | "unlimited";
 export type BridgeOpfsState = "disabled" | "writing" | "readonly" | "error";
 export type BridgeContainerSourceMode = "cvmfs" | "auto";
 
+export interface BridgeCvmfsDiagnostics {
+  initialized: boolean;
+  mode: "not-initialized" | "online" | "cached-lagging" | "offline";
+  repository: string;
+  revision?: number;
+  rootCatalog?: string;
+  mirror?: string;
+  laggingMirrors: { mirror: string; revision: number }[];
+}
+
+export interface BridgeDiagnostics {
+  appVersion: string;
+  crossOriginIsolated: boolean;
+  sharedArrayBuffer: boolean;
+  hardwareConcurrency?: number;
+  opfsState: BridgeOpfsState;
+  persistEnabled: boolean;
+  storagePersisted?: boolean;
+  cvmfs: BridgeCvmfsDiagnostics;
+  storage: BridgeStorageSummary;
+}
+
 export interface BridgeStorageSummary {
   opfsSupported: boolean;
   persistEnabled: boolean;
@@ -176,6 +198,30 @@ export interface BridgeZenodoListing {
   doi?: string;
   files: BridgeZenodoFile[];
 }
+
+export interface BridgeNotebookCellDiff {
+  status: "added" | "removed" | "modified" | "unchanged";
+  cellType: string;
+  cellId?: string;
+  oldIndex?: number;
+  newIndex?: number;
+  lines: string[];
+  truncated?: boolean;
+  outputsChanged: boolean;
+  metadataChanged: boolean;
+}
+
+export interface BridgeNotebookDiffSummary {
+  added: number;
+  removed: number;
+  modified: number;
+  outputsOnly: number;
+  unchanged: number;
+}
+
+export type BridgeNotebookDiffResult =
+  | { ok: true; cells: BridgeNotebookCellDiff[]; summary: BridgeNotebookDiffSummary; truncated?: boolean }
+  | { ok: false; reason: string };
 
 export interface BridgeToolInput {
   id: string;
@@ -327,13 +373,22 @@ export interface NeurodeskBridge {
   remove(path: string): Promise<void>;
   rename(from: string, to: string): Promise<void>;
   unique(dir: string, name: string): Promise<string>;
+  writeMemoryBundleDir(
+    parentDir: string,
+    folderSlug: string,
+    files: Record<string, string>,
+  ): Promise<{ dirPath: string; fileCount: number }>;
+  writeNiivueSidecar(relPath: string, bytes: Uint8Array): Promise<void>;
+  removeNiivueSidecar(relPath: string): Promise<void>;
   selectedContainer(): string;
   selectContainer(id: string): void;
   knownBuild(requested?: string): string | undefined;
   resolveBuild(requested?: string): Promise<string>;
   catalog(): Promise<CatalogTool[]>;
   runtimeStatus(): string;
+  diagnostics(): Promise<BridgeDiagnostics>;
   git(argv: string[], cwd?: string, onOutput?: (text: string) => void, env?: Record<string, string>): Promise<number>;
+  gitNotebookDiff(filepath: string, mode: "staged" | "working" | "untracked", cwd?: string): Promise<BridgeNotebookDiffResult>;
   loadSampleVolume(): Promise<string>;
   exportWorkspace(): Promise<ExportWorkspaceResult>;
   storageInfo(): Promise<BridgeStorageSummary>;

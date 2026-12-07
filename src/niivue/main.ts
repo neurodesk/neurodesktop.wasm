@@ -28,8 +28,12 @@ function findBridge(): BridgeLike | undefined {
 
 const root = document.getElementById("app") ?? document.body;
 let controller: NiivueController | undefined;
+let unsubscribeControllerState: (() => void) | undefined;
+const stateListeners = new Set<(state: NiivueState) => void>();
 
 function open(spec: NiivueOpenSpec): void {
+  unsubscribeControllerState?.();
+  unsubscribeControllerState = undefined;
   controller?.dispose();
   controller = undefined;
   const bridge = findBridge();
@@ -55,11 +59,36 @@ function open(spec: NiivueOpenSpec): void {
           }
         : undefined,
   });
+  unsubscribeControllerState = controller.subscribeState((snap) => {
+    for (const listener of [...stateListeners]) {
+      try {
+        listener(snap);
+      } catch {}
+    }
+  });
 }
 
 function dispose(): void {
+  unsubscribeControllerState?.();
+  unsubscribeControllerState = undefined;
   controller?.dispose();
   controller = undefined;
+  stateListeners.clear();
+}
+
+function subscribeState(listener: (state: NiivueState) => void): () => void {
+  stateListeners.add(listener);
+  if (controller) {
+    const snap = controller.state();
+    if (snap.ready) {
+      try {
+        listener(snap);
+      } catch {}
+    }
+  }
+  return () => {
+    stateListeners.delete(listener);
+  };
 }
 
 function state(): NiivueState {
@@ -71,6 +100,8 @@ function state(): NiivueState {
     colormap: "gray",
     sliceType: 3,
     crosshair: "",
+    hasDrawing: false,
+    drawingRevision: 0,
     crosshairSynced: false,
     drawingEnabled: false,
     penValue: 1,
@@ -85,6 +116,7 @@ declare global {
       open: (spec: NiivueOpenSpec) => void;
       dispose: () => void;
       state: () => NiivueState;
+      subscribeState: (listener: (state: NiivueState) => void) => () => void;
       resize: () => void;
       setSliceType: (kind: "axial" | "coronal" | "sagittal" | "multiplanar" | "render") => void;
       setColormap: (colormap: string) => void;
@@ -107,7 +139,8 @@ declare global {
       saveSceneBookmark: (targetPath?: string) => Promise<string>;
       loadSceneBookmark: (bookmarkPath: string) => Promise<NiivueSceneBookmark>;
       addOverlay: (layer: NiivueLayerSpec) => Promise<void>;
-      saveDrawingToWorkspace: (targetPath?: string) => Promise<string>;
+      saveDrawingToWorkspace: (targetPath?: string, opts?: { silent?: boolean }) => Promise<string>;
+      exportDrawingBytes: () => Promise<{ bytes: Uint8Array; gzipped: boolean }>;
       saveScreenshot: (filename?: string) => void;
     };
   }
@@ -117,6 +150,7 @@ window.ndViewer = {
   open,
   dispose,
   state,
+  subscribeState,
   resize: () => controller?.resize(),
   setSliceType: (kind) => controller?.setSliceType(kind),
   setColormap: (cmap) => controller?.setColormap(cmap),
@@ -154,9 +188,13 @@ window.ndViewer = {
     if (!controller) return Promise.reject(new Error("Viewer is not initialized."));
     return controller.addOverlay(layer);
   },
-  saveDrawingToWorkspace: (path) => {
+  saveDrawingToWorkspace: (path, opts) => {
     if (!controller) return Promise.reject(new Error("Viewer is not initialized."));
-    return controller.saveDrawingToWorkspace(path);
+    return controller.saveDrawingToWorkspace(path, opts);
+  },
+  exportDrawingBytes: () => {
+    if (!controller) return Promise.reject(new Error("Viewer is not initialized."));
+    return controller.exportDrawingBytes();
   },
   saveScreenshot: (fn) => controller?.saveScreenshot(fn),
 };

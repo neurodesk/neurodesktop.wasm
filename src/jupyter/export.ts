@@ -15,6 +15,9 @@ async function walkMemory(
 ): Promise<void> {
   const entries = await workspace.list(dir);
   for (const entry of entries) {
+    if (!dir && (entry.name === ".neurodesk-niivue" || entry.name.startsWith(".neurodesk-stage-"))) {
+      continue;
+    }
     if (!dir && entry.mounted) {
       skippedMounted.push(entry.name);
       continue;

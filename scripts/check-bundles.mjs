@@ -59,15 +59,37 @@ if (failed) {
   process.exit(1);
 }
 
-// Verify self-hosted lmLite Pyodide wheel & Transformers.js / ONNX Runtime Web assets
+// Verify self-hosted Pyodide wheels (ipyniivue, lmLite, nibabel + piplite all.json) & Transformers.js / ORT assets
 const lmliteAssets = JSON.parse(readFileSync(resolve(process.cwd(), "scripts", "lmlite-assets.json"), "utf8"));
-const lmliteWhl = resolve(distDir, "jupyter", "pypi", lmliteAssets.lmlite.filename);
-const vendorDir = resolve(distDir, "jupyter", "vendor", "transformers");
-const VENDOR_BUDGET_MB = 45;
-if (!existsSync(lmliteWhl)) {
-  console.error(`Missing staged lmLite wheel: ${lmliteWhl}`);
+const pypiDir = resolve(distDir, "jupyter", "pypi");
+const PYPI_BUDGET_MB = 5;
+const requiredPypi = [
+  "ipyniivue-0.2.0-py3-none-any.whl",
+  lmliteAssets.lmlite.filename,
+  "all.json",
+  ...(lmliteAssets.pyodideWheels ?? []).map((w) => w.filename),
+];
+let pypiBytes = 0;
+for (const name of requiredPypi) {
+  const p = resolve(pypiDir, name);
+  if (!existsSync(p)) {
+    console.error(`Missing staged Pyodide wheel/index: ${p}`);
+    process.exit(1);
+  }
+  pypiBytes += statSync(p).size;
+}
+const pypiMb = pypiBytes / (1024 * 1024);
+const pypiOk = pypiMb <= PYPI_BUDGET_MB;
+console.log(
+  `${"pyodide pypi".padEnd(16)} ${pypiMb.toFixed(1).padStart(8)} MB / ${String(PYPI_BUDGET_MB).padStart(5)} MB  [${pypiOk ? "OK" : "OVER"}]`,
+);
+if (!reportOnly && !pypiOk) {
+  console.error(`\npyodide pypi directory exceeded ${PYPI_BUDGET_MB} MB budget.`);
   process.exit(1);
 }
+
+const vendorDir = resolve(distDir, "jupyter", "vendor", "transformers");
+const VENDOR_BUDGET_MB = 45;
 const requiredVendor = ["version.txt", "NOTICE.txt", ...lmliteAssets.vendorFiles.map((f) => f.name)];
 let vendorBytes = 0;
 for (const name of requiredVendor) {

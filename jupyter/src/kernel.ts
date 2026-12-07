@@ -68,15 +68,15 @@ function normalizeMimeData(raw: Record<string, string>): IMimeBundle {
 }
 
 const PYODIDE_LOCAL_WHEELS = [
-  "pypi/ipyniivue-0.1.0-py3-none-any.whl",
+  "pypi/ipyniivue-0.2.0-py3-none-any.whl",
   "pypi/lmlite-0.17.0-py3-none-any.whl",
 ] as const;
 
 /**
  * Injects locally staged pure-Python wheels (`ipyniivue` and `lmlite`) into Pyodide's
- * `loadPyodideOptions.packages` using absolute same-origin URLs so both
- * `from ipyniivue import NiiVue` and `from lmlite import OnnxModel` work in Cell 1
- * of any Pyodide notebook with zero external PyPI network dependency.
+ * `loadPyodideOptions.packages` AND registers the same-origin `pypi/all.json` index
+ * in `pipliteUrls` so on-demand `%pip install nibabel` / `await piplite.install("nibabel")`
+ * resolves locally with full dependency resolution without penalizing kernel boot time.
  */
 function configurePyodideLocalWheels(): void {
   try {
@@ -95,6 +95,12 @@ function configurePyodideLocalWheels(): void {
     }
     loadOpts.packages = packages;
     pluginSettings.loadPyodideOptions = loadOpts;
+    const pipliteUrls = Array.isArray(pluginSettings.pipliteUrls) ? [...(pluginSettings.pipliteUrls as string[])] : [];
+    const localIndexUrl = new URL("pypi/all.json", base).href;
+    if (!pipliteUrls.includes(localIndexUrl)) {
+      pipliteUrls.push(localIndexUrl);
+    }
+    pluginSettings.pipliteUrls = pipliteUrls;
     settings[key] = pluginSettings;
     PageConfig.setOption("litePluginSettings", JSON.stringify(settings));
   } catch (err) {

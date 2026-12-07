@@ -48,10 +48,12 @@ function isUpToDate() {
   const entry = join(outDir, "lab", "index.html");
   if (!existsSync(entry)) return false;
   if (SERVICE_WORKERS.some((sw) => existsSync(sw))) return false;
-  // Require both local wheels and all self-hosted lmLite vendor assets to be present.
+  // Require local wheels, piplite index, and all self-hosted lmLite vendor assets to be present.
   const requiredStaged = [
-    join(outDir, "pypi", "ipyniivue-0.1.0-py3-none-any.whl"),
+    join(outDir, "pypi", "ipyniivue-0.2.0-py3-none-any.whl"),
     join(outDir, "pypi", lmliteManifest.lmlite.filename),
+    join(outDir, "pypi", "all.json"),
+    ...(lmliteManifest.pyodideWheels ?? []).map((w) => join(outDir, "pypi", w.filename)),
     join(outDir, "vendor", "transformers", "version.txt"),
     ...lmliteManifest.vendorFiles.map((f) => join(outDir, "vendor", "transformers", f.name)),
   ];
@@ -103,7 +105,7 @@ async function stageLmliteAssets() {
   mkdirSync(pypiDir, { recursive: true });
   mkdirSync(vendorDir, { recursive: true });
 
-  // 1. Stage hash-verified lmlite pure-Python wheel into public/jupyter/pypi/
+  // 1. Stage hash-verified lmlite pure-Python wheel + optional piplite wheels (e.g. nibabel) into public/jupyter/pypi/
   const whl = lmliteManifest.lmlite;
   const whlBytes = await fetchVerifiedAsset(
     whl.url,
@@ -113,6 +115,45 @@ async function stageLmliteAssets() {
   );
   const whlDest = join(pypiDir, whl.filename);
   writeFileSync(whlDest, whlBytes);
+
+  const pipliteIndex = {};
+  const extraWheels = lmliteManifest.pyodideWheels ?? [];
+  for (const ew of extraWheels) {
+    const ewBytes = await fetchVerifiedAsset(
+      ew.url,
+      join(lmliteCacheDir, ew.filename),
+      ew.sha256,
+      ew.filename,
+    );
+    const ewDest = join(pypiDir, ew.filename);
+    writeFileSync(ewDest, ewBytes);
+    if (sha256Hex(readFileSync(ewDest)) !== ew.sha256) {
+      throw new Error(`Post-stage SHA-256 verification failed for ${ewDest}`);
+    }
+    const md5Hex = createHash("md5").update(ewBytes).digest("hex");
+    pipliteIndex[ew.name] = {
+      releases: {
+        [ew.version]: [
+          {
+            comment_text: "",
+            digests: { md5: md5Hex, sha256: ew.sha256 },
+            downloads: -1,
+            filename: ew.filename,
+            has_sig: false,
+            md5_digest: md5Hex,
+            packagetype: "bdist_wheel",
+            python_version: "py3",
+            requires_python: ew.requiresPython ?? ">=3.10",
+            size: ewBytes.byteLength,
+            url: `./${ew.filename}`,
+            yanked: false,
+            yanked_reason: null,
+          },
+        ],
+      },
+    };
+  }
+  writeFileSync(join(pypiDir, "all.json"), `${JSON.stringify(pipliteIndex, null, 2)}\n`, "utf8");
 
   // 2. Stage hash-verified self-hosted Transformers.js + ONNX Runtime Web assets
   const { target: patchTarget, replacement: patchReplacement } = lmliteManifest.safariSharedMemoryPatch;
@@ -151,6 +192,7 @@ async function stageLmliteAssets() {
   // Write upstream notices & deterministic content-hash version.txt (matches lmlite.js vendorVersion)
   const noticeText = [
     `lmLite ${whl.version} — Apache-2.0 (https://github.com/decitre/lmlite)`,
+    ...extraWheels.map((ew) => `${ew.name} ${ew.version} — ${ew.license}`),
     `@huggingface/transformers ${lmliteManifest.transformersVersion} — Apache-2.0`,
     `onnxruntime-web ${lmliteManifest.onnxruntimeWebVersion} — MIT`,
     "",
@@ -183,19 +225,19 @@ async function stageLmliteAssets() {
 function buildIpniivueWheel(pythonBin) {
   const src = join(root, "src", "jupyter", "ipyniivue_shim.py");
   const pypiDir = join(outDir, "pypi");
-  const wheelPath = join(pypiDir, "ipyniivue-0.1.0-py3-none-any.whl");
+  const wheelPath = join(pypiDir, "ipyniivue-0.2.0-py3-none-any.whl");
   mkdirSync(pypiDir, { recursive: true });
   const script = `
 import base64, hashlib, sys, zipfile
 src, dest = sys.argv[1], sys.argv[2]
 with open(src, "rb") as f:
     code = f.read()
-metadata = b"Metadata-Version: 2.1\\nName: ipyniivue\\nVersion: 0.1.0\\nSummary: Neurodesk browser NiiVue shim\\n"
+metadata = b"Metadata-Version: 2.1\\nName: ipyniivue\\nVersion: 0.2.0\\nSummary: Neurodesk browser NiiVue shim\\n"
 wheel = b"Wheel-Version: 1.0\\nGenerator: neurodesk\\nRoot-Is-Purelib: true\\nTag: py3-none-any\\n"
 files = [
     ("ipyniivue.py", code),
-    ("ipyniivue-0.1.0.dist-info/METADATA", metadata),
-    ("ipyniivue-0.1.0.dist-info/WHEEL", wheel),
+    ("ipyniivue-0.2.0.dist-info/METADATA", metadata),
+    ("ipyniivue-0.2.0.dist-info/WHEEL", wheel),
 ]
 records = []
 with zipfile.ZipFile(dest, "w", compression=zipfile.ZIP_DEFLATED) as zf:
@@ -203,8 +245,8 @@ with zipfile.ZipFile(dest, "w", compression=zipfile.ZIP_DEFLATED) as zf:
         zf.writestr(name, data)
         digest = base64.urlsafe_b64encode(hashlib.sha256(data).digest()).rstrip(b"=").decode("ascii")
         records.append(f"{name},sha256={digest},{len(data)}")
-    records.append("ipyniivue-0.1.0.dist-info/RECORD,,")
-    zf.writestr("ipyniivue-0.1.0.dist-info/RECORD", ("\\n".join(records) + "\\n").encode("utf-8"))
+    records.append("ipyniivue-0.2.0.dist-info/RECORD,,")
+    zf.writestr("ipyniivue-0.2.0.dist-info/RECORD", ("\\n".join(records) + "\\n").encode("utf-8"))
 `;
   execFileSync(pythonBin, ["-c", script, src, wheelPath], { stdio: "inherit" });
   if (!existsSync(wheelPath)) {

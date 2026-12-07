@@ -7,6 +7,19 @@
     "sha256": "79f502b43d64cb5302c7600cf6b5c54027d120d342ebf26e30077f3322c1b8e2",
     "bytes": 128678
   },
+  "pyodideWheels": [
+    {
+      "name": "nibabel",
+      "version": "5.5.0",
+      "license": "MIT",
+      "filename": "nibabel-5.5.0-py3-none-any.whl",
+      "url": "https://files.pythonhosted.org/packages/96/6e/f1702e042fa5ab28cfb5822578afd320ed0cf9f25959cb778be865e3a819/nibabel-5.5.0-py3-none-any.whl",
+      "sha256": "2be7f9a33750a1af7983d5d067bac96cde4e954ea509a6a8ecd2a16d7a8f4c03",
+      "md5": "684d0dceb550ff63dca10516343d5bfe",
+      "bytes": 3308048,
+      "requiresPython": ">=3.10"
+    }
+  ],
   "transformersVersion": "4.3.2",
   "onnxruntimeWebVersion": "1.31.0-dev.20260914-8d85527a0",
   "safariSharedMemoryPatch": {

@@ -2,6 +2,7 @@ import { Niivue, SLICE_TYPE } from "@niivue/niivue";
 import {
   computeDrawnRoiStats,
   parseRawNiftiScaling,
+  rasVoxelToNativeIjk,
   renderTimeSeriesSvg,
   sampleVoxelTimeSeries,
   spatialUnitToMm,
@@ -64,6 +65,12 @@ export interface NiivueState {
   crosshair: string;
   crosshairMM?: [number, number, number];
   crosshairVox?: [number, number, number];
+  crosshairIjk?: [number, number, number];
+  calMin?: number;
+  calMax?: number;
+  hasDrawing: boolean;
+  drawingRevision: number;
+  backgroundPath?: string;
   crosshairSynced: boolean;
   drawingEnabled: boolean;
   penValue: number;
@@ -82,6 +89,7 @@ export interface NiivueController {
   resize: () => void;
   dispose: () => void;
   state: () => NiivueState;
+  subscribeState: (listener: (state: NiivueState) => void) => () => void;
   setSliceType: (kind: "axial" | "coronal" | "sagittal" | "multiplanar" | "render") => void;
   setColormap: (colormap: string) => void;
   setOpacity: (opacity: number) => void;
@@ -102,7 +110,8 @@ export interface NiivueController {
   exportSceneBookmark: () => NiivueSceneBookmark;
   saveSceneBookmark: (targetPath?: string) => Promise<string>;
   loadSceneBookmark: (bookmarkPath: string) => Promise<NiivueSceneBookmark>;
-  saveDrawingToWorkspace: (targetPath?: string) => Promise<string>;
+  saveDrawingToWorkspace: (targetPath?: string, opts?: { silent?: boolean }) => Promise<string>;
+  exportDrawingBytes: () => Promise<{ bytes: Uint8Array; gzipped: boolean }>;
   addOverlay: (layer: NiivueLayerSpec) => Promise<void>;
   saveScreenshot: (filename?: string) => void;
 }
@@ -483,6 +492,8 @@ export function createNiivueViewer(
   let currentCrosshairVox: [number, number, number] | undefined;
   let drawingEnabled = false;
   let currentPenValue = 1;
+  let hasDrawing = false;
+  let drawingRevision = 0;
   let currentFrame4D = 0;
   let totalFrames4D = 1;
   let cinePlaying = false;
@@ -493,6 +504,7 @@ export function createNiivueViewer(
   let lastAtlasMismatch: string | undefined;
   const volumeWorkspacePaths = new Map<string, string>();
   const meshWorkspacePaths = new Map<string, string>();
+  const stateListeners = new Set<(state: NiivueState) => void>();
   let showRoiStats = false;
   let showPlot4D = false;
   const savedOpacity = new Map<string, number>();
@@ -669,9 +681,88 @@ export function createNiivueViewer(
     }
   }
 
+  function computeHasDrawing(): boolean {
+    const bm = nv.drawBitmap;
+    if (!bm) return false;
+    for (let i = 0; i < bm.length; i++) {
+      if (bm[i] !== 0) return true;
+    }
+    return false;
+  }
+
+  function snapshotState(): NiivueState {
+    const idx = activeVolumeIndex();
+    const activeVol = idx >= 0 ? nv.volumes[idx] : undefined;
+    const bg = nv.volumes[0] as unknown as NiiVueVolumeLike | undefined;
+    const calMin = typeof activeVol?.cal_min === "number" && Number.isFinite(activeVol.cal_min)
+      ? activeVol.cal_min
+      : undefined;
+    const calMax = typeof activeVol?.cal_max === "number" && Number.isFinite(activeVol.cal_max)
+      ? activeVol.cal_max
+      : undefined;
+    const crosshairIjk = bg && currentCrosshairVox
+      ? rasVoxelToNativeIjk(bg, currentCrosshairVox)
+      : undefined;
+    const bgId = nv.volumes[0]?.id;
+    return {
+      ready,
+      error: errorText,
+      volumes: nv.volumes.length,
+      meshes: nv.meshes.length,
+      activeLayer: idx,
+      colormap: currentColormap,
+      sliceType: currentSliceType,
+      crosshair: currentCrosshair || footer.textContent || "",
+      crosshairMM: currentCrosshairMM ? [...currentCrosshairMM] as [number, number, number] : undefined,
+      crosshairVox: currentCrosshairVox ? [...currentCrosshairVox] as [number, number, number] : undefined,
+      crosshairIjk,
+      calMin,
+      calMax,
+      hasDrawing,
+      drawingRevision,
+      backgroundPath: bgId ? volumeWorkspacePaths.get(bgId) : undefined,
+      crosshairSynced: syncController.isEnabled(),
+      drawingEnabled,
+      penValue: currentPenValue,
+      frame4D: currentFrame4D,
+      totalFrames4D,
+      cinePlaying,
+      cineFps,
+      coordinateSpace: currentCoordSpace(),
+      atlasPath: loadedAtlas?.path,
+      atlasHit: lastAtlasHit,
+      atlasMismatch: lastAtlasMismatch,
+    };
+  }
+
+  function emitStateChange(): void {
+    if (disposed || stateListeners.size === 0) return;
+    const snap = snapshotState();
+    for (const listener of [...stateListeners]) {
+      try {
+        listener(snap);
+      } catch {}
+    }
+  }
+
+  function subscribeState(listener: (state: NiivueState) => void): () => void {
+    stateListeners.add(listener);
+    if (!disposed && ready) {
+      try {
+        listener(snapshotState());
+      } catch {}
+    }
+    return () => {
+      stateListeners.delete(listener);
+    };
+  }
+
   function setCrosshairMM(mm: [number, number, number]): void {
     const applied = applyWorldMM(mm);
-    if (applied) syncController.emitLocalMM(applied);
+    if (applied) {
+      syncController.emitLocalMM(applied);
+      emitStateChange();
+    }
   }
 
   function setVoxel(voxRAS: [number, number, number]): void {
@@ -697,6 +788,7 @@ export function createNiivueViewer(
       }
     } catch {}
     refreshTimeSeriesPanel();
+    emitStateChange();
   }
 
   function drawRoiVoxel(rx: number, ry: number, rz: number, penValue = currentPenValue): void {
@@ -705,12 +797,18 @@ export function createNiivueViewer(
     if (!nv.drawBitmap) nv.createEmptyDrawing();
     nv.drawPt(Math.round(rx), Math.round(ry), Math.round(rz), penValue);
     nv.refreshDrawing(true);
+    hasDrawing = penValue > 0 ? true : computeHasDrawing();
+    drawingRevision += 1;
     refreshRoiStatsPanel();
+    emitStateChange();
   }
 
   nv.onDrawingChanged = () => {
     if (disposed) return;
+    hasDrawing = computeHasDrawing();
+    drawingRevision += 1;
     refreshRoiStatsPanel();
+    emitStateChange();
   };
 
   function useQFormNotSForm(): boolean {
@@ -778,6 +876,7 @@ export function createNiivueViewer(
     footer.textContent = formatted;
     if (!cinePlaying) {
       refreshTimeSeriesPanel();
+      emitStateChange();
     }
   };
 
@@ -1098,13 +1197,17 @@ export function createNiivueViewer(
     const code = resolveSliceType(kind, false);
     currentSliceType = code;
     if (sliceSelect) sliceSelect.value = kind;
-    if (!disposed && ready) nv.setSliceType(code);
+    if (!disposed && ready) {
+      nv.setSliceType(code);
+      emitStateChange();
+    }
   }
 
   function setActiveLayer(index: number): void {
     if (!nv.volumes.length) return;
     selectedLayer = Math.max(0, Math.min(Math.floor(index), nv.volumes.length - 1));
     syncLayerControls();
+    emitStateChange();
   }
 
   function setColormap(colormap: string): void {
@@ -1113,6 +1216,7 @@ export function createNiivueViewer(
     const idx = activeVolumeIndex();
     if (!disposed && ready && idx >= 0) {
       nv.setColormap(nv.volumes[idx].id, colormap);
+      emitStateChange();
     }
   }
 
@@ -1124,6 +1228,7 @@ export function createNiivueViewer(
       nv.setOpacity(idx, clamped);
       if (clamped > 0) savedOpacity.set(nv.volumes[idx].id, clamped);
       if (visBtn) visBtn.textContent = clamped > 0 ? "Hide" : "Show";
+      emitStateChange();
     }
   }
 
@@ -1133,7 +1238,10 @@ export function createNiivueViewer(
     if (!Number.isFinite(calMin) || !Number.isFinite(calMax) || calMin >= calMax) return;
     nv.volumes[idx].cal_min = calMin;
     nv.volumes[idx].cal_max = calMax;
+    if (minInput) minInput.value = String(Number(calMin.toPrecision(4)));
+    if (maxInput) maxInput.value = String(Number(calMax.toPrecision(4)));
     nv.updateGLVolume();
+    emitStateChange();
   }
 
   function stopCinePlayback(): void {
@@ -1182,6 +1290,7 @@ export function createNiivueViewer(
       // Refresh suspended panels once playback pauses.
       refreshRoiStatsPanel();
       refreshTimeSeriesPanel();
+      emitStateChange();
       return;
     }
     const idx = activeVolumeIndex();
@@ -1216,6 +1325,7 @@ export function createNiivueViewer(
     if (!cinePlaying) {
       refreshRoiStatsPanel();
       refreshTimeSeriesPanel();
+      emitStateChange();
     }
   }
 
@@ -1414,6 +1524,9 @@ export function createNiivueViewer(
       clearLabelAtlas();
     }
     showBanner(`Restored scene bookmark /data/${cleanPath}`, false, 3500);
+    hasDrawing = computeHasDrawing();
+    drawingRevision += 1;
+    emitStateChange();
     return bookmark;
   }
 
@@ -1433,7 +1546,10 @@ export function createNiivueViewer(
   function undoDrawing(): void {
     if (!disposed && ready && drawingEnabled) {
       nv.drawUndo();
+      hasDrawing = computeHasDrawing();
+      drawingRevision += 1;
       refreshRoiStatsPanel();
+      emitStateChange();
     }
   }
 
@@ -1447,7 +1563,10 @@ export function createNiivueViewer(
 
   let roiSaveQueue: Promise<unknown> = Promise.resolve();
 
-  async function saveDrawingToWorkspaceInner(targetPath?: string): Promise<string> {
+  async function saveDrawingToWorkspaceInner(
+    targetPath?: string,
+    opts?: { silent?: boolean },
+  ): Promise<string> {
     if (disposed || !ready) throw new Error("Viewer is not ready.");
     if (!io.writeFile) throw new Error("Workspace write bridge is unavailable.");
     const raw = await nv.saveImage({ filename: "", isSaveDrawing: true, volumeByIndex: 0 });
@@ -1477,14 +1596,41 @@ export function createNiivueViewer(
     }
     const payload = wantGzip ? await gzipBytes(raw) : raw;
     await io.writeFile(dest, payload);
-    showBanner(`Saved ROI mask to /data/${dest}`, false, 4000);
+    if (!opts?.silent) {
+      showBanner(`Saved ROI mask to /data/${dest}`, false, 4000);
+    }
     return dest;
   }
 
-  function saveDrawingToWorkspace(targetPath?: string): Promise<string> {
+  function saveDrawingToWorkspace(
+    targetPath?: string,
+    opts?: { silent?: boolean },
+  ): Promise<string> {
     const run = roiSaveQueue.then(
-      () => saveDrawingToWorkspaceInner(targetPath),
-      () => saveDrawingToWorkspaceInner(targetPath),
+      () => saveDrawingToWorkspaceInner(targetPath, opts),
+      () => saveDrawingToWorkspaceInner(targetPath, opts),
+    );
+    roiSaveQueue = run.catch(() => {});
+    return run;
+  }
+
+  async function exportDrawingBytesInner(): Promise<{ bytes: Uint8Array; gzipped: boolean }> {
+    if (disposed || !ready) throw new Error("Viewer is not ready.");
+    const raw = await nv.saveImage({ filename: "", isSaveDrawing: true, volumeByIndex: 0 });
+    if (!(raw instanceof Uint8Array) || raw.byteLength === 0) {
+      throw new Error("No ROI drawing data to export yet.");
+    }
+    const canGzip = typeof CompressionStream === "function";
+    if (canGzip) {
+      return { bytes: await gzipBytes(raw), gzipped: true };
+    }
+    return { bytes: raw, gzipped: false };
+  }
+
+  function exportDrawingBytes(): Promise<{ bytes: Uint8Array; gzipped: boolean }> {
+    const run = roiSaveQueue.then(
+      () => exportDrawingBytesInner(),
+      () => exportDrawingBytesInner(),
     );
     roiSaveQueue = run.catch(() => {});
     return run;
@@ -1514,6 +1660,7 @@ export function createNiivueViewer(
         recordVolumeMetadata(added as unknown as { id: string; name?: string; hdr?: { scl_slope?: number; scl_inter?: number } }, resolved);
         syncLayerControls();
         nv.updateGLVolume();
+        emitStateChange();
       }
     } finally {
       if (resolved.blobUrl) revokeUrl(resolved.blobUrl);
@@ -1791,6 +1938,26 @@ export function createNiivueViewer(
 
       if (disposed) return;
       ready = true;
+      if (nv.volumes.length > 0 && isCoord3(nv.scene.crosshairPos)) {
+        const f3: [number, number, number] = [
+          nv.scene.crosshairPos[0],
+          nv.scene.crosshairPos[1],
+          nv.scene.crosshairPos[2],
+        ];
+        if (!currentCrosshairVox) {
+          const vox = nv.frac2vox(f3, 0);
+          if (isCoord3(vox)) {
+            currentCrosshairVox = [Math.round(vox[0]), Math.round(vox[1]), Math.round(vox[2])];
+          }
+        }
+        if (!currentCrosshairMM) {
+          const rawMM = nv.frac2mm(f3, 0, true);
+          if (isCoord3(rawMM)) {
+            const scale = bgSpatialScaleMm();
+            currentCrosshairMM = [rawMM[0] * scale, rawMM[1] * scale, rawMM[2] * scale];
+          }
+        }
+      }
       syncLayerControls();
       if (bannerEl && !bannerEl.classList.contains("nv-banner-error")) bannerEl.hidden = true;
       if (!currentCrosshair) {
@@ -1800,6 +1967,7 @@ export function createNiivueViewer(
         footer.textContent = parts.length ? `Ready (${parts.join(", ")})` : "Ready";
       }
       nv.resizeListener();
+      emitStateChange();
     } catch (err) {
       if (disposed) return;
       errorText = err instanceof Error ? err.message : String(err);
@@ -1813,6 +1981,7 @@ export function createNiivueViewer(
     stopCinePlayback();
     disposed = true;
     ready = false;
+    stateListeners.clear();
     document.removeEventListener("visibilitychange", onVisibilityChange);
     syncController.dispose();
     resizeObserver.disconnect();
@@ -1841,29 +2010,8 @@ export function createNiivueViewer(
       }
     },
     dispose,
-    state: () => ({
-      ready,
-      error: errorText,
-      volumes: nv.volumes.length,
-      meshes: nv.meshes.length,
-      activeLayer: activeVolumeIndex(),
-      colormap: currentColormap,
-      sliceType: currentSliceType,
-      crosshair: currentCrosshair || footer.textContent || "",
-      crosshairMM: currentCrosshairMM ? [...currentCrosshairMM] as [number, number, number] : undefined,
-      crosshairVox: currentCrosshairVox ? [...currentCrosshairVox] as [number, number, number] : undefined,
-      crosshairSynced: syncController.isEnabled(),
-      drawingEnabled,
-      penValue: currentPenValue,
-      frame4D: currentFrame4D,
-      totalFrames4D,
-      cinePlaying,
-      cineFps,
-      coordinateSpace: currentCoordSpace(),
-      atlasPath: loadedAtlas?.path,
-      atlasHit: lastAtlasHit,
-      atlasMismatch: lastAtlasMismatch,
-    }),
+    state: snapshotState,
+    subscribeState,
     setSliceType,
     setColormap,
     setOpacity,
@@ -1885,6 +2033,7 @@ export function createNiivueViewer(
     saveSceneBookmark,
     loadSceneBookmark,
     saveDrawingToWorkspace,
+    exportDrawingBytes,
     addOverlay,
     saveScreenshot,
   };

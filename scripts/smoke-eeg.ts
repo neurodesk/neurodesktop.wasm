@@ -38,6 +38,12 @@ import {
   validateWebappUrl,
   WEBAPPS_CACHE_KEY,
 } from "../jupyter/src/webapps-catalog.ts";
+import { localPairingsForWebapp, WEBAPP_LOCAL_PAIRINGS } from "../jupyter/src/webapps-local.ts";
+import { buildBidsProvenanceBundle, provenanceMatchesContext } from "../jupyter/src/provenance.ts";
+import { formatPatch, MAX_RAW_DIFF_BYTES, runGit } from "../src/git/cli.ts";
+import { diffNotebookBlobs, MAX_NOTEBOOK_DIFF_BYTES, MAX_RENDERED_CELLS } from "../src/git/notebook-diff.ts";
+import { rasVoxelToNativeIjk } from "../src/niivue/analysis.ts";
+import { findToolDescriptor, TOOL_DESCRIPTORS } from "../src/tools/registry.ts";
 import type { BridgeToolDescriptor } from "../jupyter/src/bridge.ts";
 import { Workspace } from "../src/app/files.ts";
 import { buildArgv, resolveOutputs } from "../src/container/descriptor.ts";
@@ -1010,3 +1016,433 @@ console.log("Verified Wave G3 NiiVue v3: sform MNI/World label, inverse-affine a
   }
 }
 console.log("Verified Wave H3 Neurodesk Webapps catalog validation, deduplication, streaming cap, and format compatibility.");
+
+// ---------------------------------------------------------------------------
+// 11. Wave I: Two-way NiiVue IJK mapping, Webapp local pairings, new descriptors,
+//     BIDS Derivatives Provenance, and Notebook cell-by-cell Git diff
+// ---------------------------------------------------------------------------
+{
+  // 11a. rasVoxelToNativeIjk handles flipped-X orientation matching NiiVue's img2RASstart/step
+  const flippedVol = {
+    id: "v1",
+    hdr: { dims: [3, 10, 12, 8] },
+    dimsRAS: [3, 10, 12, 8],
+    // X axis reversed: native i = 9 - rx; Y normal: j = ry; Z normal: k = rz
+    img2RASstart: [9, 0, 0],
+    img2RASstep: [-1, 10, 120],
+  };
+  assert.deepEqual(rasVoxelToNativeIjk(flippedVol, [2, 5, 3]), [7, 5, 3]);
+  assert.deepEqual(rasVoxelToNativeIjk(flippedVol, [0, 0, 0]), [9, 0, 0]);
+  assert.deepEqual(rasVoxelToNativeIjk(flippedVol, [9, 11, 7]), [0, 11, 7]);
+  assert.equal(rasVoxelToNativeIjk({ id: "bad", hdr: { dims: [3, 0, 4, 4] } }, [0, 0, 0]), undefined);
+
+  // 11b. Every WEBAPP_LOCAL_PAIRINGS entry resolves to a real webapp ID & real Boutiques descriptor
+  const webappIds = new Set(BUNDLED_WEBAPPS.map((w) => w.id));
+  const descriptorIds = new Set(TOOL_DESCRIPTORS.map((d) => d.id));
+  assert.ok(TOOL_DESCRIPTORS.length >= 12, `Expected >= 12 descriptors, got ${TOOL_DESCRIPTORS.length}`);
+  const pairingEntries = Object.entries(WEBAPP_LOCAL_PAIRINGS);
+  assert.ok(pairingEntries.length >= 6, `Expected >= 6 webapp local pairings, got ${pairingEntries.length}`);
+  for (const [webappId, pairings] of pairingEntries) {
+    assert.ok(webappIds.has(webappId), `Pairing references unknown webappId: ${webappId}`);
+    assert.ok(pairings.length >= 1);
+    assert.deepEqual(localPairingsForWebapp(webappId), pairings);
+    for (const p of pairings) {
+      assert.ok(descriptorIds.has(p.descriptorId), `Pairing references unknown descriptorId: ${p.descriptorId}`);
+    }
+  }
+  assert.deepEqual(localPairingsForWebapp("constructor"), [], "Inherited Object.prototype properties must not leak");
+  assert.deepEqual(localPairingsForWebapp("toString"), [], "Inherited Object.prototype properties must not leak");
+
+  // 11c. New Wave I3 arm64 Boutiques descriptors (fsl-fslmaths, ants-apply-transforms, pydeface)
+  const fslmaths = findToolDescriptor("fsl-fslmaths");
+  const antsApply = findToolDescriptor("ants-apply-transforms");
+  const pydeface = findToolDescriptor("pydeface");
+  assert.ok(fslmaths && antsApply && pydeface, "Wave I3 descriptors must be registered");
+
+  assert.deepEqual(
+    buildArgv(fslmaths, { input: "t1.nii.gz", threshold: 0.5, binarize: true, output: "out.nii.gz" }),
+    ["fslmaths", "t1.nii.gz", "-thr", "0.5", "-bin", "out.nii.gz"],
+  );
+  assert.throws(
+    () => buildArgv(fslmaths, { input: "../etc/passwd", threshold: 0.5, output: "out.nii.gz" }),
+    /escapes|invalid|path|relative/i,
+  );
+  assert.deepEqual(
+    resolveOutputs(fslmaths, { input: "t1.nii.gz", threshold: 0.5, binarize: true, output: "out.nii.gz" }).map((o) => o.path),
+    ["out.nii.gz"],
+  );
+
+  assert.deepEqual(
+    buildArgv(antsApply, {
+      dim: 3,
+      input: "mov.nii.gz",
+      reference: "ref.nii.gz",
+      transform1: "reg0GenericAffine.mat",
+      interpolation: "Linear",
+      output: "warped.nii.gz",
+    }),
+    [
+      "antsApplyTransforms", "-d", "3", "-i", "mov.nii.gz", "-r", "ref.nii.gz",
+      "-o", "warped.nii.gz", "-t", "reg0GenericAffine.mat", "-n", "Linear",
+    ],
+  );
+  assert.throws(
+    () => buildArgv(antsApply, {
+      dim: 3, input: "mov.nii.gz", reference: "ref.nii.gz", transform1: "x.mat",
+      interpolation: "BogusInterp", output: "warped.nii.gz",
+    }),
+    /must be one of/i,
+  );
+
+  assert.deepEqual(
+    buildArgv(pydeface, { input: "t1.nii.gz", output: "t1_defaced.nii.gz", force: true }),
+    ["pydeface", "t1.nii.gz", "--outfile", "t1_defaced.nii.gz", "--force"],
+  );
+  assert.deepEqual(
+    resolveOutputs(pydeface, { input: "t1.nii.gz", output: "t1_defaced.nii.gz", force: true }).map((o) => o.path),
+    ["t1_defaced.nii.gz"],
+  );
+
+  // 11d. BIDS Derivatives Provenance bundle builder (pinned + unpinned draft + optional QC files)
+  const draft = {
+    schemaVersion: 1 as const,
+    name: "Smooth & Stats",
+    steps: [
+      { stepId: "step-1", descriptorId: "niimath", values: { input: "t1.nii.gz", operations: "-s 2", output: "s.nii.gz" }, bindings: {} },
+    ],
+  };
+  const pinnedBundle = buildBidsProvenanceBundle(
+    {
+      runId: "run-abc",
+      name: "Smooth & Stats",
+      startedAt: "2026-12-06T00:00:00.000Z",
+      finishedAt: "2026-12-06T00:00:05.000Z",
+      appVersion: "1.0.0",
+      cvmfs: {
+        initialized: true,
+        mode: "online",
+        repository: "neurodesk.ardc.edu.au",
+        revision: 1234,
+        rootCatalog: "abcdef123456",
+        mirror: "https://cvmfs-brisbane.neurodesk.org",
+        laggingMirrors: [],
+      },
+      pipelineDraft: draft,
+      steps: [
+        {
+          stepId: "step-1",
+          descriptorId: "fsl-fslstats",
+          toolName: "fsl fslstats",
+          image: "fsl",
+          argv: ["fslstats", "s.nii.gz", "-M"],
+          build: "fsl_6.0.7.24_20260101",
+          source: "cvmfs",
+          viaWasm: false,
+          exitCode: 0,
+          outputs: [],
+          startedAt: "2026-12-06T00:00:01.000Z",
+          finishedAt: "2026-12-06T00:00:04.000Z",
+        },
+      ],
+    },
+    { ratingsTsv: "path\trating\ns.nii.gz\tpass\n", reportHtml: "<html><body>QC</body></html>" },
+  );
+  assert.equal(pinnedBundle.pinned, true);
+  assert.equal(pinnedBundle.folderSlug, "neurodesk-smooth-stats");
+  const descJson = JSON.parse(pinnedBundle.files["dataset_description.json"]) as {
+    BIDSVersion: string;
+    DatasetType: string;
+    GeneratedBy: { Name: string; Container?: { Type: string; Tag: string } }[];
+  };
+  assert.equal(descJson.BIDSVersion, "1.10.0");
+  assert.equal(descJson.DatasetType, "derivative");
+  assert.ok(descJson.GeneratedBy.some((g) => g.Container?.Tag === "fsl_6.0.7.24_20260101"));
+  assert.ok(pinnedBundle.files[".neurodesk-pipeline.json"]);
+  assert.ok(pinnedBundle.files["neurodesk_run_manifest.json"]);
+  assert.ok(pinnedBundle.files[".bidsignore"].includes("neurodesk_run_manifest.json"));
+  assert.ok(pinnedBundle.files["qc_ratings.tsv"]?.includes("pass"));
+  assert.ok(pinnedBundle.files["qc_report.html"]?.includes("QC"));
+
+  const unpinnedBundle = buildBidsProvenanceBundle({
+    runId: "draft-1",
+    name: "Unrun Draft",
+    startedAt: "2026-12-06T00:00:00.000Z",
+    finishedAt: "2026-12-06T00:00:00.000Z",
+    appVersion: "1.0.0",
+    cvmfs: { initialized: false, mode: "not-initialized", repository: "neurodesk.ardc.edu.au", laggingMirrors: [] },
+    pipelineDraft: draft,
+    steps: [],
+  });
+  assert.equal(unpinnedBundle.pinned, false);
+
+  // 11e. Notebook cell-by-cell Git diff (added, removed, modified, outputs-only, invalid JSON, >5MB cap)
+  const enc = new TextEncoder();
+  const nbOld = JSON.stringify({
+    nbformat: 4,
+    nbformat_minor: 5,
+    metadata: {},
+    cells: [
+      { id: "c1", cell_type: "markdown", metadata: {}, source: ["# Title\n"] },
+      { id: "c2", cell_type: "code", metadata: {}, execution_count: 1, source: ["x = 1\n", "print(x)\n"], outputs: [{ output_type: "stream", text: ["1\n"] }] },
+      { id: "c3", cell_type: "code", metadata: {}, execution_count: 2, source: ["old_cell()\n"], outputs: [] },
+      { id: "c4", cell_type: "code", metadata: {}, execution_count: 3, source: ["same_code()\n"], outputs: [{ output_type: "stream", text: ["old\n"] }] },
+    ],
+  });
+  const nbNew = JSON.stringify({
+    nbformat: 4,
+    nbformat_minor: 5,
+    metadata: {},
+    cells: [
+      { id: "c1", cell_type: "markdown", metadata: {}, source: ["# Title\n"] },
+      { id: "c2", cell_type: "code", metadata: {}, execution_count: 1, source: ["x = 42\n", "print(x)\n"], outputs: [{ output_type: "stream", text: ["42\n"] }] },
+      { id: "c4", cell_type: "code", metadata: {}, execution_count: 4, source: ["same_code()\n"], outputs: [{ output_type: "stream", text: ["new\n"] }] },
+      { id: "c5", cell_type: "code", metadata: {}, execution_count: null, source: ["brand_new()\n"], outputs: [] },
+    ],
+  });
+  const diffRes = diffNotebookBlobs(enc.encode(nbOld), enc.encode(nbNew));
+  assert.equal(diffRes.ok, true);
+  if (diffRes.ok) {
+    assert.equal(diffRes.summary.added, 1);
+    assert.equal(diffRes.summary.removed, 1);
+    assert.equal(diffRes.summary.modified, 1);
+    assert.equal(diffRes.summary.outputsOnly, 1);
+    assert.equal(diffRes.summary.unchanged, 1);
+    const c2Diff = diffRes.cells.find((c) => c.cellId === "c2");
+    assert.equal(c2Diff?.status, "modified");
+    assert.equal(c2Diff?.outputsChanged, true);
+    assert.ok(c2Diff?.lines.some((l) => l === "-x = 1"));
+    assert.ok(c2Diff?.lines.some((l) => l === "+x = 42"));
+    const c4Diff = diffRes.cells.find((c) => c.cellId === "c4");
+    assert.equal(c4Diff?.status, "modified");
+    assert.equal(c4Diff?.lines.length, 0);
+    assert.equal(c4Diff?.outputsChanged, true);
+  }
+
+  // Invalid JSON falls back cleanly with ok: false
+  const badJson = diffNotebookBlobs(enc.encode("{not-json"), enc.encode(nbNew));
+  assert.equal(badJson.ok, false);
+  if (!badJson.ok) {
+    assert.match(badJson.reason, /json|notebook|parse/i);
+  }
+
+  // Oversized notebook (> 5 MB) falls back cleanly without parsing
+  const huge = new Uint8Array(MAX_NOTEBOOK_DIFF_BYTES + 16);
+  const hugeDiff = diffNotebookBlobs(huge, enc.encode(nbNew));
+  assert.equal(hugeDiff.ok, false);
+  if (!hugeDiff.ok) {
+    assert.match(hugeDiff.reason, /limit|exceed|MB/i);
+  }
+
+  // Many small changed cells (> MAX_RENDERED_CELLS) cap rendered cards while preserving summary
+  const manyCells = Array.from({ length: MAX_RENDERED_CELLS + 25 }, (_, i) => ({
+    id: `m-${i}`,
+    cell_type: "code",
+    metadata: {},
+    execution_count: null,
+    source: [`val = ${i}\n`],
+    outputs: [],
+  }));
+  const manyDiff = diffNotebookBlobs(
+    undefined,
+    enc.encode(JSON.stringify({ nbformat: 4, nbformat_minor: 5, metadata: {}, cells: manyCells })),
+  );
+  assert.equal(manyDiff.ok, true);
+  if (manyDiff.ok) {
+    assert.equal(manyDiff.summary.added, MAX_RENDERED_CELLS + 25);
+    assert.equal(manyDiff.cells.length, MAX_RENDERED_CELLS);
+    assert.equal(manyDiff.truncated, true);
+  }
+
+  // Huge single cell (> 64 KiB) short-circuits diffLines and reports truncation
+  const bigCellNb = JSON.stringify({
+    nbformat: 4,
+    nbformat_minor: 5,
+    metadata: {},
+    cells: [{ id: "big", cell_type: "code", metadata: {}, execution_count: null, source: ["x = 1\n".repeat(15000)], outputs: [] }],
+  });
+  const bigDiff = diffNotebookBlobs(undefined, enc.encode(bigCellNb));
+  assert.equal(bigDiff.ok, true);
+  if (bigDiff.ok) {
+    assert.equal(bigDiff.truncated, true);
+    assert.equal(bigDiff.cells[0]?.truncated, true);
+  }
+
+  // 11f. Atomic collision-free memory bundle export & memory-only sidecar isolation
+  const wsAtom = new Workspace(new LocalMemoryFs());
+  const b1 = wsAtom.commitUniqueMemoryBundleDir("derivatives", "neurodesk-demo", new Map([["a.json", enc.encode("1")]]));
+  const b2 = wsAtom.commitUniqueMemoryBundleDir("derivatives", "neurodesk-demo", new Map([["a.json", enc.encode("2")]]));
+  assert.notEqual(b1.dirPath, b2.dirPath, "Back-to-back bundle exports must allocate distinct directories");
+  assert.equal(new TextDecoder().decode(await wsAtom.read(`${b1.dirPath}/a.json`)), "1");
+  assert.equal(new TextDecoder().decode(await wsAtom.read(`${b2.dirPath}/a.json`)), "2");
+  wsAtom.folders.set("derivatives", {} as never);
+  assert.throws(
+    () => wsAtom.commitUniqueMemoryBundleDir("derivatives", "neurodesk-demo", new Map([["a.json", enc.encode("3")]])),
+    /mounted host folder/i,
+  );
+  wsAtom.folders.set(".neurodesk-niivue", {} as never);
+  assert.throws(
+    () => wsAtom.writeMemoryOnlyFile(".neurodesk-niivue/test.json", enc.encode("{}")),
+    /mounted host folder/i,
+  );
+  assert.throws(
+    () => wsAtom.removeMemoryOnlyFile(".neurodesk-niivue/test.json"),
+    /mounted host folder/i,
+  );
+
+  // 11g. Batch provenance context matching (dataset switch, glob/deriv/skipExisting/mode change)
+  const batchSnap = {
+    runId: "batch-a",
+    name: "Smooth & Stats",
+    startedAt: "2026-12-06T00:00:00.000Z",
+    finishedAt: "2026-12-06T00:00:05.000Z",
+    appVersion: "1.0.0",
+    cvmfs: { initialized: false, mode: "not-initialized" as const, repository: "neurodesk.ardc.edu.au", laggingMirrors: [] },
+    pipelineDraft: draft,
+    runMode: "batch" as const,
+    batchConfig: { root: "dsA", glob: "sub-*/anat/*_T1w.nii.gz", derivativesRoot: "derivatives/smooth", skipExisting: true },
+    steps: [],
+    batchOutcomes: [{ itemId: "sub-01", inputPath: "dsA/sub-01/anat/sub-01_T1w.nii.gz", status: "done" as const, outputs: [] }],
+  };
+  assert.equal(
+    provenanceMatchesContext(batchSnap, {
+      draft,
+      runMode: "batch",
+      batchConfig: { root: "dsA", glob: "sub-*/anat/*_T1w.nii.gz", derivativesRoot: "derivatives/smooth", skipExisting: true },
+    }),
+    true,
+    "Identical draft + batch config must match",
+  );
+  assert.equal(
+    provenanceMatchesContext(batchSnap, {
+      draft,
+      runMode: "batch",
+      batchConfig: { root: "dsB", glob: "sub-*/anat/*_T1w.nii.gz", derivativesRoot: "derivatives/smooth", skipExisting: true },
+    }),
+    false,
+    "Switching batch dataset from dsA to dsB MUST invalidate previous batch provenance",
+  );
+  assert.equal(
+    provenanceMatchesContext(batchSnap, { draft, runMode: "single" }),
+    false,
+    "Switching from batch mode to single mode MUST invalidate batch provenance",
+  );
+  assert.equal(
+    provenanceMatchesContext(batchSnap, {
+      draft,
+      runMode: "batch",
+      batchConfig: { root: "dsA", glob: "sub-*/anat/*_T2w.nii.gz", derivativesRoot: "derivatives/smooth", skipExisting: true },
+    }),
+    false,
+    "Changing batch glob MUST invalidate previous batch provenance",
+  );
+
+  // 11h. Bounded raw git diff: >512 KiB working-tree read & <512 KiB 50k-line full rewrite stay sub-second
+  const bigRawA = new Uint8Array(MAX_RAW_DIFF_BYTES + 128).fill(65);
+  const bigRawB = new Uint8Array(MAX_RAW_DIFF_BYTES + 128).fill(66);
+  const bigRawPatch = formatPatch("huge.ipynb", bigRawA, bigRawB);
+  assert.match(bigRawPatch, /raw diff skipped/i);
+  assert.match(bigRawPatch, /512 KiB/);
+
+  // 50,000-line full rewrite under 512 KiB must hit edit-distance/timeout budget quickly (< 1s)
+  const lines50kA = enc.encode("a\n".repeat(50_000));
+  const lines50kB = enc.encode("b\n".repeat(50_000));
+  assert.ok(lines50kA.byteLength < MAX_RAW_DIFF_BYTES && lines50kB.byteLength < MAX_RAW_DIFF_BYTES);
+  const t0 = performance.now();
+  const rewritePatch = formatPatch("rewrite.csv", lines50kA, lines50kB);
+  const elapsedMs = performance.now() - t0;
+  assert.match(rewritePatch, /edit-distance budget/i);
+  assert.ok(elapsedMs < 1000, `50k-line raw diff took too long: ${elapsedMs.toFixed(1)} ms`);
+
+  // Real working-tree `git diff` (both single-file AND general plain `git diff`) uses bounded
+  // stat/readRange (never full read()) on >512 KiB files AND reports empty diff for clean >512 KiB files.
+  const wsGit = new Workspace(new LocalMemoryFs());
+  let fullReadCalledOnBig = false;
+  const origRead = wsGit.read.bind(wsGit);
+  wsGit.read = async (p: string) => {
+    if (p === "huge.ipynb" || p === "clean_big.ipynb") fullReadCalledOnBig = true;
+    return origRead(p);
+  };
+  let gitDiffOut = "";
+  const gitOpts = { workspace: wsGit, cwd: "/data", stdout: (t: string) => { gitDiffOut += t; }, stderr: () => {} };
+  assert.equal(await runGit(["init"], gitOpts), 0);
+  await wsGit.write("huge.ipynb", enc.encode('{"cells":[]}\n'));
+  const cleanBigBytes = new Uint8Array(MAX_RAW_DIFF_BYTES + 4096).fill(121);
+  await wsGit.write("clean_big.ipynb", cleanBigBytes);
+  assert.equal(await runGit(["add", "huge.ipynb", "clean_big.ipynb"], gitOpts), 0);
+  assert.equal(await runGit(["commit", "-m", "init"], gitOpts), 0);
+
+  // Clean committed >512 KiB file must emit empty diff on working, single-file, and cached diff!
+  fullReadCalledOnBig = false;
+  gitDiffOut = "";
+  assert.equal(await runGit(["diff", "--", "clean_big.ipynb"], gitOpts), 0);
+  assert.equal(gitDiffOut, "", "Clean >512 KiB file must not emit a working diff header");
+  assert.equal(fullReadCalledOnBig, false, "Clean >512 KiB working diff must not call full read()");
+  gitDiffOut = "";
+  assert.equal(await runGit(["diff", "--cached", "--", "clean_big.ipynb"], gitOpts), 0);
+  assert.equal(gitDiffOut, "", "Clean >512 KiB file must not emit a cached diff header");
+
+  // Modified >512 KiB file: BOTH single-file AND plain `git diff` skip without full read()!
+  await wsGit.write("huge.ipynb", new Uint8Array(MAX_RAW_DIFF_BYTES + 4096).fill(120));
+  gitDiffOut = "";
+  fullReadCalledOnBig = false;
+  assert.equal(await runGit(["diff", "--", "huge.ipynb"], gitOpts), 0);
+  assert.equal(fullReadCalledOnBig, false, "Single-file working-tree git diff must use bounded readRange, not full read()");
+  assert.match(gitDiffOut, /raw diff skipped/i);
+  assert.match(gitDiffOut, /512 KiB/);
+
+  gitDiffOut = "";
+  fullReadCalledOnBig = false;
+  assert.equal(await runGit(["diff"], gitOpts), 0);
+  assert.equal(fullReadCalledOnBig, false, "Plain working-tree git diff must NOT call full read() on >512 KiB files");
+  assert.match(gitDiffOut, /huge\.ipynb/);
+  assert.match(gitDiffOut, /raw diff skipped/i);
+  assert.ok(!gitDiffOut.includes("clean_big.ipynb"), "Clean >512 KiB file must not appear in plain git diff");
+
+  // File replaced by directory must report deletion in both working and cached diff
+  await wsGit.write("report.ipynb", enc.encode('{"cells":[]}\n'));
+  assert.equal(await runGit(["add", "report.ipynb"], gitOpts), 0);
+  assert.equal(await runGit(["commit", "-m", "add report"], gitOpts), 0);
+  await wsGit.remove("report.ipynb");
+  await wsGit.mkdir("report.ipynb");
+  await wsGit.write("report.ipynb/notes.txt", enc.encode("nested\n"));
+  gitDiffOut = "";
+  assert.equal(await runGit(["diff", "--", "report.ipynb"], gitOpts), 0);
+  assert.match(gitDiffOut, /diff --git a\/report\.ipynb b\/report\.ipynb/, "File replaced by dir must report deletion in working diff");
+  assert.match(gitDiffOut, /\+\+\+ \/dev\/null/);
+  assert.equal(await runGit(["rm", "--cached", "report.ipynb"], gitOpts), 0);
+  assert.equal(await runGit(["add", "report.ipynb/notes.txt"], gitOpts), 0);
+  gitDiffOut = "";
+  assert.equal(await runGit(["diff", "--cached"], gitOpts), 0);
+  assert.match(gitDiffOut, /diff --git a\/report\.ipynb b\/report\.ipynb/, "Staged file-to-dir replacement must report deletion of parent blob");
+  assert.match(gitDiffOut, /diff --git a\/report\.ipynb\/notes\.txt b\/report\.ipynb\/notes\.txt/);
+
+  // 11i. Whole-notebook time budget: 60 adversarial 3,200-line rewritten cells finish in < 1.5s
+  const advOldCells = Array.from({ length: 60 }, (_, i) => ({
+    id: `adv-${i}`,
+    cell_type: "code",
+    metadata: {},
+    execution_count: null,
+    source: [`a${i}\n`.repeat(3200)],
+    outputs: [],
+  }));
+  const advNewCells = Array.from({ length: 60 }, (_, i) => ({
+    id: `adv-${i}`,
+    cell_type: "code",
+    metadata: {},
+    execution_count: null,
+    source: [`b${i}\n`.repeat(3200)],
+    outputs: [],
+  }));
+  const nbAdvOld = enc.encode(JSON.stringify({ nbformat: 4, nbformat_minor: 5, metadata: {}, cells: advOldCells }));
+  const nbAdvNew = enc.encode(JSON.stringify({ nbformat: 4, nbformat_minor: 5, metadata: {}, cells: advNewCells }));
+  const tNb0 = performance.now();
+  const advRes = diffNotebookBlobs(nbAdvOld, nbAdvNew);
+  const nbElapsedMs = performance.now() - tNb0;
+  assert.equal(advRes.ok, true);
+  if (advRes.ok) {
+    assert.equal(advRes.summary.modified, 60);
+    assert.equal(advRes.truncated, true);
+  }
+  assert.ok(nbElapsedMs < 1500, `60-cell adversarial notebook diff took too long: ${nbElapsedMs.toFixed(1)} ms`);
+}
+console.log("Verified Wave I: NiiVue IJK mapping, Webapp pairings, 3 new arm64 descriptors, BIDS provenance, and notebook cell diff.");

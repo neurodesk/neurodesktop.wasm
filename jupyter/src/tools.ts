@@ -15,6 +15,7 @@ import {
 import { CMD_OPEN_TOOL_FORMS } from "./forms";
 import { CMD_PIN_NOTEBOOK_CONTAINER } from "./pinning";
 import { CMD_OPEN_PIPELINE_BUILDER } from "./pipeline";
+import { createDiagnosticsSection } from "./diagnostics";
 import { CMD_OPEN_GUEST_PORT } from "./ports";
 import { CMD_OPEN_QC_GALLERY } from "./qc-gallery";
 
@@ -301,6 +302,7 @@ class NeurodeskToolsPanel extends Widget {
     portsBody.append(portsActions, this._portsEl);
     portsDetails.append(portsSummary, portsBody);
     header.append(portsDetails);
+    header.append(createDiagnosticsSection());
 
     const filterRow = document.createElement("div");
     filterRow.style.cssText = "display:flex;gap:6px;";

@@ -11,6 +11,7 @@ import {
 } from "./bridge";
 import {
   encodePipelineFragment,
+  MAX_PIPELINE_STEPS,
   parseAndValidatePipelineDraft,
   serializePipelineDraft,
 } from "./pipeline-schema";
@@ -20,6 +21,14 @@ import {
   type BatchOutputTarget,
   type CompiledBatchPlan,
 } from "./pipeline-batch";
+import {
+  exportBidsProvenanceToWorkspace,
+  provenanceMatchesContext,
+  type ProvenanceBatchConfig,
+  type ProvenanceBatchOutcome,
+  type ProvenanceRunSnapshot,
+  type ProvenanceStepRecord,
+} from "./provenance";
 import { CMD_OPEN_QC_GALLERY } from "./qc-gallery";
 
 export const CMD_OPEN_PIPELINE_BUILDER = "neurodesk:open-pipeline-builder";
@@ -164,6 +173,7 @@ class PipelineBuilderWidget extends Widget {
   private readonly _runBtn: HTMLButtonElement;
   private readonly _cancelBtn: HTMLButtonElement;
   private readonly _exportBtn: HTMLButtonElement;
+  private _lastRunProvenance?: ProvenanceRunSnapshot;
 
   private _steps: PipelineStep[] = [];
   private _stepCounter = 10;
@@ -198,6 +208,9 @@ class PipelineBuilderWidget extends Widget {
     this._nameInput.type = "text";
     this._nameInput.value = "neurodesk_pipeline";
     this._nameInput.style.cssText = `${FIELD_CSS}width:180px;`;
+    this._nameInput.addEventListener("input", () => {
+      this._lastRunProvenance = undefined;
+    });
     nameRow.append(this._nameInput);
     header.append(title, nameRow);
 
@@ -414,6 +427,13 @@ class PipelineBuilderWidget extends Widget {
     exportJsonBtn.style.cssText = BTN_CSS;
     exportJsonBtn.addEventListener("click", () => void this._exportJson());
 
+    const exportProvenanceBtn = document.createElement("button");
+    exportProvenanceBtn.type = "button";
+    exportProvenanceBtn.textContent = "Export BIDS Provenance";
+    exportProvenanceBtn.title = "Export a BIDS Derivatives provenance folder (dataset_description.json, manifest, pipeline) into /data/derivatives/";
+    exportProvenanceBtn.style.cssText = BTN_CSS;
+    exportProvenanceBtn.addEventListener("click", () => void this._exportProvenance());
+
     const shareLinkBtn = document.createElement("button");
     shareLinkBtn.type = "button";
     shareLinkBtn.textContent = "Copy Share Link";
@@ -421,7 +441,7 @@ class PipelineBuilderWidget extends Widget {
     shareLinkBtn.style.cssText = BTN_CSS;
     shareLinkBtn.addEventListener("click", () => void this._copyShareLink());
 
-    actions.append(this._runBtn, this._cancelBtn, this._exportBtn, exportJsonBtn, shareLinkBtn);
+    actions.append(this._runBtn, this._cancelBtn, this._exportBtn, exportJsonBtn, exportProvenanceBtn, shareLinkBtn);
 
     this._logEl = document.createElement("pre");
     this._logEl.style.cssText =
@@ -447,6 +467,7 @@ class PipelineBuilderWidget extends Widget {
   private _importRawJson(rawJson: string, sourceLabel: string): void {
     const draft = parseAndValidatePipelineDraft(rawJson, this._byId);
     this._nameInput.value = draft.name;
+    this._lastRunProvenance = undefined;
     this._steps = draft.steps.map((s) => ({
       stepId: s.stepId,
       descriptorId: s.descriptorId,
@@ -525,13 +546,22 @@ class PipelineBuilderWidget extends Widget {
 
   private _loadTemplate(templateId: string): void {
     const tpl = TEMPLATES.find((t) => t.id === templateId) ?? TEMPLATES[0];
+    this._lastRunProvenance = undefined;
     this._steps = tpl.build();
     this._render();
   }
 
   private _addStep(descriptorId: string): void {
+    if (this._steps.length >= MAX_PIPELINE_STEPS) {
+      void showErrorMessage(
+        "Pipeline Step Limit",
+        `A pipeline can have at most ${MAX_PIPELINE_STEPS} steps.`,
+      );
+      return;
+    }
     const desc = this._byId.get(descriptorId);
     if (!desc) return;
+    this._lastRunProvenance = undefined;
     const values: Record<string, string | number | boolean | undefined> = {};
     for (const inp of desc.inputs) {
       if (inp["default-value"] !== undefined) values[inp.id] = inp["default-value"];
@@ -1048,6 +1078,18 @@ class PipelineBuilderWidget extends Widget {
       return;
     }
 
+    const descById = new Map<string, BridgeToolDescriptor>(this._descriptors.map((d) => [d.id ?? d.name, d]));
+    let frozenDraft: ReturnType<typeof parseAndValidatePipelineDraft>;
+    try {
+      frozenDraft = parseAndValidatePipelineDraft(
+        serializePipelineDraft(this._nameInput.value, this._steps),
+        descById,
+      );
+    } catch (err) {
+      void showErrorMessage("Pipeline Validation Error", errorMessage(err));
+      return;
+    }
+
     this._running = true;
     this._abortRequested = false;
     this._runBtn.disabled = true;
@@ -1059,6 +1101,8 @@ class PipelineBuilderWidget extends Widget {
 
     const bridge = getBridge();
     const producedNiftis: string[] = [];
+    const runStartedAt = new Date().toISOString();
+    const runSteps: ProvenanceStepRecord[] = [];
 
     try {
       for (let i = 0; i < compiled.length; i++) {
@@ -1071,15 +1115,31 @@ class PipelineBuilderWidget extends Widget {
         this._render();
         this._appendLog(`\n=== Step ${i + 1}/${compiled.length}: ${item.descriptor.name} ===\n`);
 
+        const stepStartedAt = new Date().toISOString();
         const res = await bridge.runToolDescriptor(
           item.step.descriptorId,
           item.effectiveValues,
           (chunk) => this._appendLog(chunk),
           (cancel) => { this._cancelCurrent = cancel; },
         );
+        const stepFinishedAt = new Date().toISOString();
         item.step.lastBuild = res.build;
         item.step.lastViaWasm = res.viaWasm;
         item.step.lastSource = res.source;
+        runSteps.push({
+          stepId: item.step.stepId,
+          descriptorId: item.step.descriptorId,
+          toolName: item.descriptor.name,
+          image: item.descriptor["container-image"].image,
+          argv: [...res.argv],
+          build: res.build,
+          source: res.source,
+          viaWasm: res.viaWasm,
+          exitCode: res.exitCode,
+          outputs: [...res.outputs],
+          startedAt: stepStartedAt,
+          finishedAt: stepFinishedAt,
+        });
 
         if (res.aborted || this._abortRequested) {
           item.step.status = "cancelled";
@@ -1136,6 +1196,18 @@ class PipelineBuilderWidget extends Widget {
         void showErrorMessage("Pipeline Error", errorMessage(err));
       }
     } finally {
+      const diag = await bridge.diagnostics().catch(() => undefined);
+      this._lastRunProvenance = {
+        runId: `run-${Date.now().toString(36)}`,
+        name: frozenDraft.name,
+        startedAt: runStartedAt,
+        finishedAt: new Date().toISOString(),
+        appVersion: diag?.appVersion ?? "1.0.0",
+        cvmfs: diag?.cvmfs ?? { initialized: false, mode: "not-initialized", repository: "neurodesk.ardc.edu.au", laggingMirrors: [] },
+        pipelineDraft: frozenDraft,
+        runMode: "single",
+        steps: runSteps,
+      };
       this._running = false;
       this._cancelCurrent = undefined;
       this._cancelBtn.hidden = true;
@@ -1185,27 +1257,65 @@ class PipelineBuilderWidget extends Widget {
     return true;
   }
 
-  private async _runBatchPipeline(): Promise<void> {
-    const bridge = getBridge();
-    // Refresh live root mounts right before freezing the batch plan so any folder mounted
-    // since the last file scan is immediately caught by plan validation.
-    const liveRootEntries = await bridge.list("").catch(() => []);
-    const liveMountedRoots = new Set(
-      liveRootEntries.filter((e) => e.mounted && !e.path.includes("/")).map((e) => e.name),
-    );
-    const plan = this._compileBatch(liveMountedRoots);
-    if (plan.errors.length) {
-      void showErrorMessage("BIDS Batch Plan Error", plan.errors.join("\n"));
-      return;
-    }
-    const skipExisting = this._batchSkipExisting.checked;
+  private _currentBatchConfig(): ProvenanceBatchConfig {
+    return {
+      root: this._batchRootSelect.value,
+      glob: this._batchGlobInput.value.trim(),
+      derivativesRoot: this._effectiveBatchDerivRoot(),
+      skipExisting: this._batchSkipExisting.checked,
+    };
+  }
 
+  private async _runBatchPipeline(): Promise<void> {
+    if (this._running) return;
+    // Lock immediately before awaiting bridge.list("") so double-clicking Run cannot launch two concurrent batches.
     this._running = true;
-    this._abortRequested = false;
     this._runBtn.disabled = true;
     this._exportBtn.disabled = true;
+    const bridge = getBridge();
+    let plan: CompiledBatchPlan;
+    let batchFrozenDraft: ReturnType<typeof parseAndValidatePipelineDraft>;
+    let skipExisting: boolean;
+    let frozenBatchConfig: ProvenanceBatchConfig;
+    try {
+      // Refresh live root mounts right before freezing the batch plan so any folder mounted
+      // since the last file scan is immediately caught by plan validation.
+      const liveRootEntries = await bridge.list("").catch(() => []);
+      const liveMountedRoots = new Set(
+        liveRootEntries.filter((e) => e.mounted && !e.path.includes("/")).map((e) => e.name),
+      );
+      plan = this._compileBatch(liveMountedRoots);
+      if (plan.errors.length) {
+        void showErrorMessage("BIDS Batch Plan Error", plan.errors.join("\n"));
+        this._running = false;
+        this._runBtn.disabled = false;
+        this._exportBtn.disabled = false;
+        return;
+      }
+      skipExisting = this._batchSkipExisting.checked;
+      frozenBatchConfig = {
+        root: this._batchRootSelect.value,
+        glob: this._batchGlobInput.value.trim(),
+        derivativesRoot: plan.derivativesRoot,
+        skipExisting,
+      };
+      const batchDescById = new Map<string, BridgeToolDescriptor>(this._descriptors.map((d) => [d.id ?? d.name, d]));
+      batchFrozenDraft = parseAndValidatePipelineDraft(
+        serializePipelineDraft(this._nameInput.value, this._steps),
+        batchDescById,
+      );
+    } catch (err) {
+      void showErrorMessage("BIDS Batch Plan Error", errorMessage(err));
+      this._running = false;
+      this._runBtn.disabled = false;
+      this._exportBtn.disabled = false;
+      return;
+    }
+
+    this._abortRequested = false;
     this._cancelBtn.hidden = false;
     this._lastBatchDerivRoot = plan.derivativesRoot;
+    const batchDescById = new Map<string, BridgeToolDescriptor>(this._descriptors.map((d) => [d.id ?? d.name, d]));
     this._batchStatusByItem.clear();
     for (const itemPlan of plan.items) {
       this._batchStatusByItem.set(itemPlan.item.id, { state: "pending" });
@@ -1224,17 +1334,23 @@ class PipelineBuilderWidget extends Widget {
       return /stopped|out of memory|oom|wasm|aborted|kernel|crashed|dead|mounted host folder/i.test(msg);
     };
 
+    const batchStartedAt = new Date().toISOString();
+    const batchStepRecords: ProvenanceStepRecord[] = [];
+    const batchOutcomes: ProvenanceBatchOutcome[] = [];
+
     try {
       for (let itemIdx = 0; itemIdx < plan.items.length; itemIdx++) {
         const itemPlan = plan.items[itemIdx];
         if (this._abortRequested || systemicAbort) {
           this._batchStatusByItem.set(itemPlan.item.id, { state: "cancelled" });
+          batchOutcomes.push({ itemId: itemPlan.item.id, inputPath: itemPlan.item.path, status: "cancelled", outputs: [] });
           continue;
         }
 
         if (skipExisting && await this._allNonEmptyOutputsExist(itemPlan.allOutputs)) {
           skipped++;
           this._batchStatusByItem.set(itemPlan.item.id, { state: "skipped", detail: "outputs exist" });
+          batchOutcomes.push({ itemId: itemPlan.item.id, inputPath: itemPlan.item.path, status: "skipped", outputs: [...itemPlan.allOutputPaths] });
           this._appendLog(`\n[${itemIdx + 1}/${plan.items.length}] SKIP ${itemPlan.item.relPath} (all outputs exist and non-empty)\n`);
           this._render();
           continue;
@@ -1264,6 +1380,7 @@ class PipelineBuilderWidget extends Widget {
             // Execute with private per-step output staging so outputs are only published
             // atomically to `/data/derivatives/...` after full success; failure, cancellation,
             // missing outputs, or concurrent workspace/guest writes leave final paths untouched.
+            const stepStartedAt = new Date().toISOString();
             const res = await bridge.runToolDescriptor(
               step.descriptorId,
               step.effectiveValues,
@@ -1271,6 +1388,22 @@ class PipelineBuilderWidget extends Widget {
               (cancel) => { this._cancelCurrent = cancel; },
               { stageOutputs: true },
             );
+            const stepFinishedAt = new Date().toISOString();
+            const desc = batchDescById.get(step.descriptorId);
+            batchStepRecords.push({
+              stepId: `${itemPlan.item.id}:${step.stepId}`,
+              descriptorId: step.descriptorId,
+              toolName: step.descriptorName,
+              image: desc?.["container-image"].image ?? step.descriptorId,
+              argv: [...res.argv],
+              build: res.build,
+              source: res.source,
+              viaWasm: res.viaWasm,
+              exitCode: res.exitCode,
+              outputs: [...res.outputs],
+              startedAt: stepStartedAt,
+              finishedAt: stepFinishedAt,
+            });
 
             if (res.aborted || this._abortRequested) {
               itemFailed = true;
@@ -1338,6 +1471,21 @@ class PipelineBuilderWidget extends Widget {
             state: "done",
             detail: `${createdOutputsForItem.length} file(s)`,
           });
+          batchOutcomes.push({
+            itemId: itemPlan.item.id,
+            inputPath: itemPlan.item.path,
+            status: "done",
+            outputs: [...createdOutputsForItem],
+          });
+        } else {
+          const st = this._batchStatusByItem.get(itemPlan.item.id);
+          batchOutcomes.push({
+            itemId: itemPlan.item.id,
+            inputPath: itemPlan.item.path,
+            status: st?.state === "cancelled" ? "cancelled" : "failed",
+            outputs: [...createdOutputsForItem],
+            error: st?.detail,
+          });
         }
         this._render();
       }
@@ -1348,12 +1496,70 @@ class PipelineBuilderWidget extends Widget {
       await this._app.commands.execute("filebrowser:refresh").catch(() => {});
       await this._refreshWorkspaceFiles();
     } finally {
+      const diag = await bridge.diagnostics().catch(() => undefined);
+      this._lastRunProvenance = {
+        runId: `batch-${Date.now().toString(36)}`,
+        name: batchFrozenDraft.name,
+        startedAt: batchStartedAt,
+        finishedAt: new Date().toISOString(),
+        appVersion: diag?.appVersion ?? "1.0.0",
+        cvmfs: diag?.cvmfs ?? { initialized: false, mode: "not-initialized", repository: "neurodesk.ardc.edu.au", laggingMirrors: [] },
+        pipelineDraft: batchFrozenDraft,
+        runMode: "batch",
+        batchConfig: frozenBatchConfig,
+        steps: batchStepRecords,
+        batchOutcomes,
+      };
       this._running = false;
       this._cancelCurrent = undefined;
       this._cancelBtn.hidden = true;
       this._runBtn.disabled = false;
       this._exportBtn.disabled = false;
       this._render();
+    }
+  }
+
+  private async _exportProvenance(): Promise<void> {
+    if (this._running) return;
+    try {
+      const bridge = getBridge();
+      const descById = new Map<string, BridgeToolDescriptor>(this._descriptors.map((d) => [d.id ?? d.name, d]));
+      const currentDraft = parseAndValidatePipelineDraft(
+        serializePipelineDraft(this._nameInput.value, this._steps),
+        descById,
+      );
+      const currentContext = {
+        draft: currentDraft,
+        runMode: this._batchMode ? ("batch" as const) : ("single" as const),
+        batchConfig: this._batchMode ? this._currentBatchConfig() : undefined,
+      };
+      let snapshot = this._lastRunProvenance;
+      if (snapshot && !provenanceMatchesContext(snapshot, currentContext)) {
+        snapshot = undefined;
+      }
+      if (!snapshot) {
+        const diag = await bridge.diagnostics().catch(() => undefined);
+        const nowIso = new Date().toISOString();
+        snapshot = {
+          runId: `draft-${Date.now().toString(36)}`,
+          name: currentDraft.name,
+          startedAt: nowIso,
+          finishedAt: nowIso,
+          appVersion: diag?.appVersion ?? "1.0.0",
+          cvmfs: diag?.cvmfs ?? { initialized: false, mode: "not-initialized", repository: "neurodesk.ardc.edu.au", laggingMirrors: [] },
+          pipelineDraft: currentDraft,
+          runMode: currentContext.runMode,
+          batchConfig: currentContext.batchConfig,
+          steps: [],
+        };
+      }
+      const res = await exportBidsProvenanceToWorkspace(bridge, snapshot);
+      await this._app.commands.execute("filebrowser:refresh").catch(() => {});
+      this._appendLog(
+        `\nExported BIDS Derivatives provenance bundle (${res.fileCount} files, ${res.pinned ? "pinned" : "unpinned draft"}): /data/${res.dirPath}\n`,
+      );
+    } catch (err) {
+      void showErrorMessage("Export BIDS Provenance Failed", errorMessage(err));
     }
   }
 

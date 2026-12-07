@@ -14,6 +14,7 @@ import { repository } from "../repository.ts";
 import {
   clearArchiveRangeCache,
   clearCvmfsDiskCache,
+  clearMlModelCache,
   getContainerSourceMode,
   getStorageSummary,
   isOpfsSupported,
@@ -247,11 +248,16 @@ vscode.commands.registerCommand("neurodesk.manageStorage", async () => {
         ? `${formatSize(info.usageBytes)} / ${formatSize(info.quotaBytes)}`
         : "unavailable";
 
+    const mlUnknown = info.mlCacheUnknownSizeEntries > 0 ? ` (+${info.mlCacheUnknownSizeEntries} unsized)` : "";
+    const mlSummary = info.mlCacheError
+      ? `error (${info.mlCacheError})`
+      : `${info.mlCacheEntries} (${formatSize(info.mlCacheBytes)}${mlUnknown})`;
+
     const items: (vscode.QuickPickItem & { action: string })[] = [
       {
         label: "$(info) Storage Summary",
         description: `Quota: ${quotaText}`,
-        detail: `OPFS /data: ${info.opfsFiles} file(s) (${formatSize(info.opfsBytes)}, ${info.opfsState}) · CVMFS: ${info.cvmfsObjects} obj (${formatSize(info.cvmfsBytes)}, budget ${budgetText}) · Saved .simg: ${completeCount} (${formatSize(savedBytes)}) · Range cache: ${info.archiveRangeEntries}`,
+        detail: `OPFS /data: ${info.opfsFiles} file(s) (${formatSize(info.opfsBytes)}, ${info.opfsState}) · CVMFS: ${info.cvmfsObjects} obj (${formatSize(info.cvmfsBytes)}, budget ${budgetText}) · Saved .simg: ${completeCount} (${formatSize(savedBytes)}) · Range cache: ${info.archiveRangeEntries} · ML cache: ${mlSummary}`,
         action: "summary",
       },
       {
@@ -285,6 +291,12 @@ vscode.commands.registerCommand("neurodesk.manageStorage", async () => {
         action: "clear-ranges",
       },
       {
+        label: "$(clear-all) Clear Browser ML Model Cache…",
+        description: mlSummary,
+        detail: "Clears cached lmLite/Transformers.js ONNX models (lmlite-onnx-models & transformers-cache). Does NOT affect /data.",
+        action: "clear-ml",
+      },
+      {
         label: "$(warning) Clear Persisted /data Workspace (OPFS)…",
         description: `${info.opfsFiles} file(s) · ${formatSize(info.opfsBytes)}`,
         detail: "Deletes persisted /data files stored in browser OPFS across views (open in-memory files stay until reload).",
@@ -300,7 +312,7 @@ vscode.commands.registerCommand("neurodesk.manageStorage", async () => {
 
     if (picked.action === "summary") {
       void vscode.window.showInformationMessage(
-        `OPFS /data: ${info.opfsFiles} file(s) (${formatSize(info.opfsBytes)}, ${info.opfsState}) | CVMFS cache: ${info.cvmfsObjects} objects (${formatSize(info.cvmfsBytes)}, budget ${budgetText}) | Saved .simg: ${completeCount} (${formatSize(savedBytes)}) | Origin quota: ${quotaText}`,
+        `OPFS /data: ${info.opfsFiles} file(s) (${formatSize(info.opfsBytes)}, ${info.opfsState}) | CVMFS cache: ${info.cvmfsObjects} objects (${formatSize(info.cvmfsBytes)}, budget ${budgetText}) | Saved .simg: ${completeCount} (${formatSize(savedBytes)}) | ML cache: ${mlSummary} | Origin quota: ${quotaText}`,
       );
       return;
     }
@@ -391,6 +403,18 @@ vscode.commands.registerCommand("neurodesk.manageStorage", async () => {
       return;
     }
 
+    if (picked.action === "clear-ml") {
+      const confirm = await vscode.window.showWarningMessage(
+        "Clear cached browser ML / ONNX models (lmlite-onnx-models & transformers-cache)? Your /data workspace files and CVMFS cache will NOT be modified.",
+        { modal: true },
+        "Clear ML Cache",
+      );
+      if (confirm !== "Clear ML Cache") return;
+      await clearMlModelCache();
+      void vscode.window.showInformationMessage("Cleared browser ML model cache.");
+      return;
+    }
+
     if (picked.action === "clear-opfs") {
       const confirm = await vscode.window.showWarningMessage(
         "Delete all persisted /data workspace files stored in browser OPFS? Open in-memory files stay until reload. Disposable caches are unaffected.",
@@ -435,12 +459,17 @@ reportTraffic = (stats) => {
 
 const started = performance.now();
 runtime.then((ready) => {
-  status.text = ready.cvmfs.offline
+  const laggingRev = ready.cvmfs.laggingMirrors[0]?.revision;
+  status.text = ready.cvmfs.mode === "offline"
     ? `$(cloud-offline) Offline (cached CVMFS r${ready.cvmfs.snapshot.revision})`
-    : `$(vm-active) CVMFS revision ${ready.cvmfs.snapshot.revision}`;
-  status.tooltip = ready.cvmfs.offline
+    : ready.cvmfs.mode === "cached-lagging"
+      ? `$(cloud) Cached CVMFS r${ready.cvmfs.snapshot.revision} (mirrors r${laggingRev ?? "?"})`
+      : `$(vm-active) CVMFS revision ${ready.cvmfs.snapshot.revision}`;
+  status.tooltip = ready.cvmfs.mode === "offline"
     ? `CVMFS mirrors unreachable — running from cryptographically verified cached snapshot r${ready.cvmfs.snapshot.revision}. Click for the kernel log.`
-    : `Container runtime ready in ${((performance.now() - started) / 1000).toFixed(1)} s. Click for the kernel log.`;
+    : ready.cvmfs.mode === "cached-lagging"
+      ? `Running from verified cached CVMFS snapshot r${ready.cvmfs.snapshot.revision} with online lagging mirror(s) at r${laggingRev ?? "?"} as SHA-1-verified object sources. Click for the kernel log.`
+      : `Container runtime ready in ${((performance.now() - started) / 1000).toFixed(1)} s. Click for the kernel log.`;
 }, (error) => {
   status.text = "$(error) Container runtime failed";
   status.tooltip = errorText(error);
@@ -451,6 +480,10 @@ const output = vscode.window.createOutputChannel("Neurodesk kernel");
 vscode.commands.registerCommand("neurodesk.showLog", () => {
   output.replace(log.join("\n"));
   output.show();
+});
+
+vscode.commands.registerCommand("neurodesk.browseWebapps", () => {
+  void vscode.env.openExternal(vscode.Uri.parse("https://webapps.neurodesk.org/"));
 });
 
 // Workspace commands.

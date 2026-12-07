@@ -2259,10 +2259,12 @@ def test_wave_h_features(
     }, f"Expected safe Webapps external link in view switcher, got: {webapp_nav!r}"
     print("  ✓ View switcher includes external Webapps ↗ link (noopener noreferrer)")
 
-    # 2. Verify Wave H1 staged assets (lmlite wheel + 6 vendor/transformers files) are served same-origin
+    # 2. Verify Wave H1 + Wave I1 staged assets (ipyniivue 0.2.0, lmlite 0.17.0, nibabel 5.5.0, piplite index, vendor/transformers)
     h1_assets = [
-        "/jupyter/pypi/ipyniivue-0.1.0-py3-none-any.whl",
+        "/jupyter/pypi/all.json",
+        "/jupyter/pypi/ipyniivue-0.2.0-py3-none-any.whl",
         "/jupyter/pypi/lmlite-0.17.0-py3-none-any.whl",
+        "/jupyter/pypi/nibabel-5.5.0-py3-none-any.whl",
         "/jupyter/vendor/transformers/version.txt",
         "/jupyter/vendor/transformers/transformers.min.js",
         "/jupyter/vendor/transformers/ort.webgpu.min.mjs",
@@ -2298,7 +2300,12 @@ def test_wave_h_features(
     )
     assert tut_check["found"], "Tutorial 06 (browser-ml-lmlite) missing from tutorials()"
     assert "OnnxModel.load" in tut_check["raw"] and "model_info()" in tut_check["raw"], "Tutorial 06 missing OnnxModel.load/model_info()"
-    assert "RUN_ONLINE_EMBEDDER = False" in tut_check["raw"], "Tutorial 06 online embedder cell must default to False"
+    assert "RUN_ONLINE_MODEL = False" in tut_check["raw"] and "RUN_ONLINE_EMBEDDER = False" in tut_check["raw"], (
+        "Tutorial 06 online model & embedder cells must default to False"
+    )
+    assert "nibabel" in tut_check["raw"] and "get_crosshair()" in tut_check["raw"], (
+        "Tutorial 06 should demonstrate nibabel and two-way ipyniivue"
+    )
     print(f"  ✓ Tutorial 06 installed cleanly at {tut_check['installedPath']}")
 
     # 4. Verify ML Cache visibility + targeted clear preserves unrelated sentinel cache
@@ -2526,6 +2533,387 @@ def test_wave_h_features(
         py_ctx.close()
 
 
+def test_wave_i_features(
+    page: Page,
+    lab: Frame,
+    url: str,
+    browser: object,
+    on_console: object,
+    page_errors: list[str],
+    skip_vm: bool,
+) -> None:
+    print("[10/10] Testing Wave I: new descriptors, Diagnostics, Webapps local pairing, BIDS Provenance, Notebook Git diff, cross-view parity, nibabel & two-way ipyniivue…")
+    origin = url.rsplit("/", 1)[0]
+    # Reload cleanly so Stage 9's mock webapps store in memory is replaced by the real 57 bundled apps.
+    page.reload(wait_until="domcontentloaded", timeout=60000)
+    lab = wait_for_jupyter_frame(page, timeout_s=60.0)
+
+    # 1. Verify the 3 new Wave I3 arm64 Boutiques descriptors (total 12)
+    desc_check = page.evaluate(
+        """() => {
+          const ids = window.__neurodesk.toolDescriptors().map((d) => d.id);
+          const fslmaths = window.__neurodesk.buildToolArgv('fsl-fslmaths', {
+            input: 't1.nii.gz', threshold: 0.5, binarize: true, output: 'sm.nii.gz',
+          });
+          const antsApply = window.__neurodesk.buildToolArgv('ants-apply-transforms', {
+            dim: 3, input: 'mov.nii.gz', reference: 'ref.nii.gz',
+            transform1: 'aff.mat', interpolation: 'Linear', output: 'warped.nii.gz',
+          });
+          const pydeface = window.__neurodesk.buildToolArgv('pydeface', {
+            input: 't1.nii.gz', output: 't1_defaced.nii.gz', force: true,
+          });
+          return { count: ids.length, ids, fslmaths, antsApply, pydeface };
+        }"""
+    )
+    assert desc_check["count"] >= 12, f"Expected >= 12 Boutiques descriptors, got {desc_check}"
+    assert desc_check["fslmaths"] == ["fslmaths", "t1.nii.gz", "-thr", "0.5", "-bin", "sm.nii.gz"]
+    assert desc_check["antsApply"] == [
+        "antsApplyTransforms", "-d", "3", "-i", "mov.nii.gz", "-r", "ref.nii.gz",
+        "-o", "warped.nii.gz", "-t", "aff.mat", "-n", "Linear",
+    ]
+    assert desc_check["pydeface"] == ["pydeface", "t1.nii.gz", "--outfile", "t1_defaced.nii.gz", "--force"]
+    print(f"  ✓ All {desc_check['count']} Boutiques descriptors (including fsl-fslmaths, ants-apply-transforms, pydeface) verified")
+
+    # 2. Verify observational System Diagnostics panel (must NOT boot VM/CVMFS in --skip-vm mode)
+    lab.locator("[title='Neurodesk Tools & Modules']").first.click()
+    diag_details = lab.locator(".nd-tools-panel .nd-diagnostics-details").first
+    diag_details.wait_for(state="visible", timeout=10000)
+    diag_details.locator("summary").first.click()
+    diag_details.locator("button:has-text('Copy JSON'):not([disabled])").wait_for(timeout=10000)
+    diag_text = diag_details.inner_text()
+    assert "COOP/COEP=yes" in diag_text and "CVMFS:" in diag_text and "Caches:" in diag_text, (
+        f"System Diagnostics panel missing expected fields: {diag_text!r}"
+    )
+    if skip_vm:
+        diag_snap = page.evaluate("() => window.__neurodesk.diagnostics()")
+        assert diag_snap["cvmfs"]["initialized"] is False and diag_snap["cvmfs"]["mode"] == "not-initialized", (
+            f"Diagnostics must be strictly observational (no CVMFS boot): {diag_snap}"
+        )
+    print("  ✓ Observational System Diagnostics panel verified")
+
+    # 3. Verify Webapps "Run locally…" pairing in sidebar AND handoff modal (prefilling Tool Form)
+    lab.locator("[title='Neurodesk Webapps (webapps.neurodesk.org)']").first.click()
+    webapps_panel = lab.locator(".nd-webapps-panel").first
+    webapps_panel.wait_for(state="visible", timeout=10000)
+    webapps_panel.locator("input[type='search']").first.fill("niimath")
+    local_btn = webapps_panel.locator(".nd-webapp-card[data-app-id='niimath'] .nd-webapp-local-btn").first
+    local_btn.wait_for(state="visible", timeout=10000)
+    local_btn.click()
+    form_select = lab.locator(".nd-tool-forms:visible select[aria-label='Select neuroimaging tool']").first
+    form_select.wait_for(state="visible", timeout=15000)
+    selected_tool = form_select.input_value()
+    assert "niimath" in selected_tool.lower(), f"Expected Tool Form to open niimath, got {selected_tool!r}"
+    webapps_panel.locator("input[type='search']").first.fill("")
+
+    # Also verify handoff modal local pairing button prefills the Tool Form input!
+    write_workspace_bytes(page, "wave_i2_prefill.nii", make_zero_slope_nifti())
+    lab.locator("[data-id='filebrowser']").first.click()
+    lab.locator("[title='Refresh File List'], [data-command='filebrowser:refresh']").first.click()
+    item = lab.locator(".jp-DirListing-item:has-text('wave_i2_prefill.nii')").first
+    item.wait_for(state="visible", timeout=15000)
+    item.dblclick()
+    open_webapp_btn = lab.locator(".jp-ToolbarButtonComponent:has-text('Open in Webapp ↗'):visible").first
+    open_webapp_btn.wait_for(state="visible", timeout=20000)
+    open_webapp_btn.click()
+    handoff_dlg = lab.locator(".jp-Dialog:visible .nd-webapp-handoff-dialog").first
+    handoff_dlg.wait_for(state="visible", timeout=10000)
+    handoff_local = handoff_dlg.locator("button.nd-webapp-local-handoff-btn[data-descriptor-id='ants-n4']").first
+    handoff_local.wait_for(state="visible", timeout=10000)
+    handoff_local.click()
+    handoff_dlg.wait_for(state="hidden", timeout=10000)
+    prefilled_val = lab.locator(".nd-tool-forms:visible input[type='text']").first.input_value()
+    assert "wave_i2_prefill.nii" in prefilled_val, f"Expected prefilled ANTs N4 input wave_i2_prefill.nii, got {prefilled_val!r}"
+    print("  ✓ Webapps 'Run locally…' sidebar & handoff modal pairing + ANTs N4 Tool Form prefill verified")
+
+    # 3b. Verify untrusted saved ipyniivue MIME output does NOT write sidecar files until user clicks "Sync to Python"
+    untrusted_nb = {
+        "nbformat": 4,
+        "nbformat_minor": 5,
+        "metadata": {"kernelspec": {"display_name": "Neurodesk Container (Python)", "language": "python", "name": "neurodesk-python"}},
+        "cells": [
+            {
+                "id": "untrusted-nv-cell",
+                "cell_type": "code",
+                "execution_count": 1,
+                "metadata": {},
+                "source": ["nv\n"],
+                "outputs": [
+                    {
+                        "output_type": "display_data",
+                        "metadata": {},
+                        "data": {
+                            "text/plain": ["NiiVue(wave_i2_prefill.nii)"],
+                            "application/vnd.neurodesk.niivue+json": {
+                                "version": 1,
+                                "viewerId": "deadbeef1234",
+                                "volumes": [{"path": "/data/wave_i2_prefill.nii"}],
+                                "meshes": [],
+                                "height": 300,
+                            },
+                        },
+                    }
+                ],
+            }
+        ],
+    }
+    write_workspace_text(page, "untrusted_niivue.ipynb", json.dumps(untrusted_nb))
+    fb_refresh = lab.locator("[title='Refresh File List'], [data-command='filebrowser:refresh']").first
+    if not fb_refresh.is_visible():
+        lab.locator("[data-id='filebrowser']").first.click()
+    fb_refresh.click()
+    ut_item = lab.locator(".jp-DirListing-item:has-text('untrusted_niivue.ipynb')").first
+    ut_item.wait_for(state="visible", timeout=15000)
+    ut_item.dblclick()
+    ut_bar = lab.locator(".nd-niivue-bridge-bar:has-text('Untrusted output')").first
+    ut_bar.wait_for(state="visible", timeout=20000)
+    page.wait_for_timeout(1200)
+    sidecar_before = page.evaluate(
+        """async () => {
+          try { await window.__neurodesk.stat('.neurodesk-niivue/deadbeef1234.json'); return true; }
+          catch { return false; }
+        }"""
+    )
+    assert sidecar_before is False, "Untrusted saved NiiVue MIME output must NOT write sidecar files automatically"
+    ut_bar.locator("button[data-nd-niivue-sync='deadbeef1234']").first.click()
+    lab.locator(".nd-niivue-bridge-bar:has-text('Synced to Python (deadbeef1234)')").first.wait_for(timeout=15000)
+    sidecar_after = page.evaluate(
+        """async () => {
+          const raw = new TextDecoder().decode(await window.__neurodesk.read('.neurodesk-niivue/deadbeef1234.json'));
+          return JSON.parse(raw);
+        }"""
+    )
+    assert sidecar_after["viewerId"] == "deadbeef1234" and sidecar_after["ready"] is True, sidecar_after
+    print("  ✓ Untrusted NiiVue MIME output trust boundary (0 auto-writes, explicit Sync to Python OK) verified")
+
+    # 4. Verify Pipeline Builder "Export BIDS Provenance" creates valid BIDS 1.10.0 derivatives bundle
+    lab.locator("[title='Neurodesk Tools & Modules']").first.click()
+    lab.locator(".nd-tools-panel button:has-text('Pipeline Builder')").first.click()
+    pipe_panel = lab.locator(".nd-pipeline-builder:visible").first
+    pipe_panel.wait_for(state="visible", timeout=15000)
+    prov_btn = pipe_panel.locator("button:has-text('Export BIDS Provenance')").first
+    prov_btn.wait_for(state="visible", timeout=10000)
+    prov_btn.click()
+    pipe_panel.locator("pre:has-text('Exported BIDS Derivatives provenance bundle')").wait_for(timeout=15000)
+    prov_check = page.evaluate(
+        """async () => {
+          const entries = await window.__neurodesk.list('derivatives');
+          const bundleDir = entries.find((e) => e.dir && e.name.startsWith('neurodesk-'));
+          if (!bundleDir) return { found: false, entries };
+          const files = await window.__neurodesk.list(bundleDir.path);
+          const names = files.map((f) => f.name);
+          const dd = JSON.parse(new TextDecoder().decode(await window.__neurodesk.read(bundleDir.path + '/dataset_description.json')));
+          const bi = new TextDecoder().decode(await window.__neurodesk.read(bundleDir.path + '/.bidsignore'));
+          return { found: true, dir: bundleDir.path, names, dd, bi };
+        }"""
+    )
+    assert prov_check["found"], f"Expected derivatives/neurodesk-* directory: {prov_check}"
+    assert prov_check["dd"]["BIDSVersion"] == "1.10.0" and prov_check["dd"]["DatasetType"] == "derivative", prov_check["dd"]
+    assert ".neurodesk-pipeline.json" in prov_check["names"] and "neurodesk_run_manifest.json" in prov_check["names"]
+    assert "neurodesk_run_manifest.json" in prov_check["bi"]
+    print(f"  ✓ Pipeline Builder BIDS Derivatives provenance export verified (/data/{prov_check['dir']})")
+
+    # 5. Verify Visual Git .ipynb Cell-by-Cell Diff + Raw JSON toggle
+    nb_v1 = {
+        "nbformat": 4, "nbformat_minor": 5, "metadata": {},
+        "cells": [
+            {"id": "cell-a", "cell_type": "code", "metadata": {}, "execution_count": 1, "source": ["alpha = 1\n"], "outputs": []},
+            {"id": "cell-b", "cell_type": "code", "metadata": {}, "execution_count": 2, "source": ["beta = 2\n"], "outputs": [{"output_type": "stream", "text": ["2\n"]}]},
+        ],
+    }
+    nb_v2 = {
+        "nbformat": 4, "nbformat_minor": 5, "metadata": {},
+        "cells": [
+            {"id": "cell-a", "cell_type": "code", "metadata": {}, "execution_count": 1, "source": ["alpha = 99\n"], "outputs": []},
+            {"id": "cell-b", "cell_type": "code", "metadata": {}, "execution_count": 3, "source": ["beta = 2\n"], "outputs": [{"output_type": "stream", "text": ["22\n"]}]},
+            {"id": "cell-c", "cell_type": "markdown", "metadata": {}, "source": ["# Added note\n"]},
+        ],
+    }
+    git_nb_res = page.evaluate(
+        """async ({ nb1, nb2 }) => {
+          const enc = new TextEncoder();
+          await window.__neurodesk.mkdir('nb_diff_repo').catch(() => {});
+          await window.__neurodesk.git(['init'], 'nb_diff_repo');
+          await window.__neurodesk.write('nb_diff_repo/demo.ipynb', enc.encode(nb1));
+          await window.__neurodesk.git(['add', 'demo.ipynb'], 'nb_diff_repo');
+          await window.__neurodesk.git(['commit', '-m', 'init nb'], 'nb_diff_repo');
+          await window.__neurodesk.write('nb_diff_repo/demo.ipynb', enc.encode(nb2));
+          return await window.__neurodesk.gitNotebookDiff('demo.ipynb', 'working', 'nb_diff_repo');
+        }""",
+        {"nb1": json.dumps(nb_v1, indent=2), "nb2": json.dumps(nb_v2, indent=2)},
+    )
+    assert git_nb_res["ok"] is True, f"gitNotebookDiff failed: {git_nb_res}"
+    assert git_nb_res["summary"]["modified"] == 1 and git_nb_res["summary"]["added"] == 1 and git_nb_res["summary"]["outputsOnly"] == 1, git_nb_res
+
+    lab.locator("[title='Neurodesk Git']").first.click()
+    git_panel = lab.locator(".nd-git-panel").first
+    git_panel.wait_for(state="visible", timeout=10000)
+    git_panel.locator("button:has-text('Refresh')").first.click()
+    repo_select = git_panel.locator("select[aria-label='Git repository']").first
+    repo_select.locator("option[value='nb_diff_repo']").wait_for(state="attached", timeout=10000)
+    repo_select.select_option("nb_diff_repo")
+    demo_btn = git_panel.locator("button:has-text('demo.ipynb')").first
+    demo_btn.wait_for(state="visible", timeout=10000)
+    demo_btn.click()
+    git_panel.locator(".nd-nbdiff-cell").first.wait_for(state="visible", timeout=10000)
+    assert "alpha = 99" in git_panel.inner_text()
+    git_panel.locator("button:has-text('Raw JSON')").first.click()
+    git_panel.locator("button:has-text('Cell diff')").first.wait_for(state="visible", timeout=10000)
+    assert git_panel.locator(".nd-nbdiff-cell").count() == 0, "Raw JSON mode should hide cell diff cards"
+    git_panel.locator("button:has-text('Cell diff')").first.click()
+    git_panel.locator(".nd-nbdiff-cell").first.wait_for(state="visible", timeout=10000)
+    print("  ✓ Visual Git .ipynb cell-by-cell diff & Raw JSON toggle verified")
+
+    # 6. Verify containers.html ML Model Cache cross-view parity UI
+    c_ctx = browser.new_context(viewport={"width": 1280, "height": 800})
+    try:
+        if skip_vm:
+            c_ctx.route(
+                "**/*",
+                lambda r: r.continue_()
+                if (
+                    r.request.url.startswith("http://127.0.0.1:")
+                    or r.request.url.startswith("http://localhost:")
+                    or r.request.url.startswith("data:")
+                    or r.request.url.startswith("blob:")
+                )
+                else r.abort(),
+            )
+        c_page = c_ctx.new_page()
+        c_page.goto(f"{origin}/containers.html", wait_until="domcontentloaded", timeout=30000)
+        c_page.locator("#storage-menu summary").wait_for(state="visible", timeout=15000)
+        c_page.locator("#storage-menu summary").click()
+        c_page.locator("#storage-clear-ml").wait_for(state="visible", timeout=10000)
+        c_page.locator("#storage-summary:has-text('ML')").wait_for(timeout=10000)
+        print("  ✓ containers.html ML model cache visibility & clear button verified")
+    finally:
+        c_ctx.close()
+
+    # 7. Live Pyodide test: %pip install nibabel from same-origin pypi/all.json + two-way ipyniivue round-trip!
+    if skip_vm:
+        print("  ⚠ Skipping live Pyodide nibabel + two-way ipyniivue test (--skip-vm hermetic mode)")
+        return
+
+    i1_ctx = browser.new_context(viewport={"width": 1440, "height": 900})
+    blocked_nibabel: list[str] = []
+    same_origin_nibabel: list[str] = []
+    try:
+        def intercept_nibabel(route: object) -> None:
+            req_url = route.request.url
+            if req_url.startswith(origin) and ("/jupyter/pypi/all.json" in req_url or "nibabel-5.5.0" in req_url):
+                same_origin_nibabel.append(req_url)
+            if not req_url.startswith(origin) and "nibabel" in req_url.lower():
+                blocked_nibabel.append(req_url)
+                route.abort()
+                return
+            route.continue_()
+
+        i1_ctx.route("**/*", intercept_nibabel)
+        i1_page = i1_ctx.new_page()
+        i1_page.on("console", on_console)
+        i1_page.on("pageerror", lambda err: page_errors.append(str(err)))
+        i1_page.goto(url, wait_until="domcontentloaded", timeout=60000)
+        i1_lab = wait_for_jupyter_frame(i1_page, timeout_s=60.0)
+
+        cell1 = (
+            "%pip install -q nibabel\n"
+            "import numpy as np, nibabel as nib\n"
+            "from ipyniivue import NiiVue\n"
+            "data = np.arange(8 * 8 * 8, dtype=np.float32).reshape(8, 8, 8)\n"
+            "aff = np.diag([2.0, 2.0, 2.0, 1.0])\n"
+            "nib.save(nib.Nifti1Image(data, aff), '/drive/i1_vol.nii.gz')\n"
+            "img = nib.load('/drive/i1_vol.nii.gz', mmap=False)\n"
+            "assert img.shape == (8, 8, 8)\n"
+            "print('NIBABEL_OK', nib.__version__, img.shape)\n"
+            "nv = NiiVue(height=360)\n"
+            "nv.load_volumes(['/data/i1_vol.nii.gz'])\n"
+            "nv\n"
+        )
+        cell2 = (
+            "ch = nv.get_crosshair()\n"
+            "win = nv.get_window()\n"
+            "roi = nv.get_roi_data()\n"
+            "roi_n = int((roi == 2).sum()) if roi is not None else 0\n"
+            "print('ROUNDTRIP1', ch['vox'], ch['ijk'], win, roi_n)\n"
+        )
+        cell3 = (
+            "ch2 = nv.get_crosshair()\n"
+            "win2 = nv.get_window()\n"
+            "print('ROUNDTRIP2', ch2['vox'], win2)\n"
+        )
+        nb_doc = {
+            "cells": [
+                {"cell_type": "code", "execution_count": None, "metadata": {}, "outputs": [], "source": [cell1]},
+                {"cell_type": "code", "execution_count": None, "metadata": {}, "outputs": [], "source": [cell2]},
+                {"cell_type": "code", "execution_count": None, "metadata": {}, "outputs": [], "source": [cell3]},
+            ],
+            "metadata": {"kernelspec": {"display_name": "Python (Pyodide)", "language": "python", "name": "python"}},
+            "nbformat": 4, "nbformat_minor": 5,
+        }
+        write_workspace_text(i1_page, "wave_i1_smoke.ipynb", json.dumps(nb_doc))
+        i1_lab.locator("[title='Refresh File List'], [data-command='filebrowser:refresh']").first.click()
+        nb_item = i1_lab.locator(".jp-DirListing-item:has-text('wave_i1_smoke.ipynb')").first
+        nb_item.wait_for(state="visible", timeout=15000)
+        nb_item.dblclick()
+        nb_panel = i1_lab.locator(".jp-NotebookPanel:visible").first
+        nb_panel.wait_for(state="visible", timeout=20000)
+        i1_page.wait_for_timeout(1500)
+        run_btn = nb_panel.locator("[data-command='notebook:run-cell-and-select-next'], [title^='Run this cell']").first
+
+        # Run Cell 1: %pip install nibabel + display inline NiiVue
+        nb_panel.locator(".jp-Cell").nth(0).locator(".cm-content").click()
+        run_btn.click()
+        nb_panel.locator(".jp-OutputArea-output:has-text('NIBABEL_OK 5.5.0 (8, 8, 8)')").wait_for(timeout=120000)
+        sync_btn = nb_panel.locator("button[data-nd-niivue-sync]").first
+        sync_btn.wait_for(state="visible", timeout=30000)
+        # Wait for inline NiiVue iframe to finish loading the volume
+        nb_panel.locator(".nd-niivue-bridge-bar:has-text('Synced to Python')").wait_for(timeout=30000)
+
+        # Mutate crosshair, window/level, and draw an ROI voxel inside the inline NiiVue iframe
+        nv_frame = None
+        for f in i1_page.frames:
+            if "niivue.html" in f.url:
+                nv_frame = f
+                break
+        assert nv_frame is not None, "Inline NiiVue iframe not found"
+        nv_frame.evaluate(
+            """() => {
+              window.ndViewer.setVoxel([3, 4, 5]);
+              window.ndViewer.setWindowRange(1.0, 25.0);
+              window.ndViewer.drawRoiVoxel(3, 4, 5, 2);
+            }"""
+        )
+        sync_btn.click()
+        nb_panel.locator(".nd-niivue-bridge-bar:has-text('+ ROI')").wait_for(timeout=15000)
+
+        # Explicitly select Cell 2 (clicking sync_btn inside Cell 1 output re-focused Cell 1)
+        nb_panel.locator(".jp-Cell").nth(1).locator(".cm-content").click()
+        run_btn.click()
+        nb_panel.locator(".jp-OutputArea-output:has-text('ROUNDTRIP1 (3, 4, 5)')").wait_for(timeout=30000)
+        rt1_text = nb_panel.locator(".jp-OutputArea-output:has-text('ROUNDTRIP1')").first.inner_text()
+        assert "(1.0, 25.0)" in rt1_text and not rt1_text.strip().endswith(" 0"), f"Unexpected ROUNDTRIP1: {rt1_text!r}"
+
+        # Mutate viewer a SECOND time and verify fresh read on /drive (no stale cache!)
+        nv_frame.evaluate(
+            """() => {
+              window.ndViewer.setVoxel([6, 2, 1]);
+              window.ndViewer.setWindowRange(2.0, 40.0);
+            }"""
+        )
+        sync_btn.click()
+        i1_page.wait_for_timeout(400)
+
+        nb_panel.locator(".jp-Cell").nth(2).locator(".cm-content").click()
+        run_btn.click()
+        nb_panel.locator(".jp-OutputArea-output:has-text('ROUNDTRIP2 (6, 2, 1) (2.0, 40.0)')").wait_for(timeout=30000)
+        assert any("/jupyter/pypi/all.json" in u for u in same_origin_nibabel) and any(
+            "nibabel-5.5.0" in u for u in same_origin_nibabel
+        ), f"Expected same-origin nibabel index + wheel fetch, saw: {same_origin_nibabel}"
+        assert not blocked_nibabel, f"nibabel attempted external PyPI requests: {blocked_nibabel}"
+        print("  ✓ Live Pyodide same-origin nibabel 5.5.0 + two-way ipyniivue (crosshair, window, ROI, second-read freshness) verified")
+    finally:
+        i1_ctx.close()
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Playwright smoke suite for Neurodesk JupyterLite")
     parser.add_argument("--url", help="Existing jupyter.html URL (default: serve dist/ locally)")
@@ -2603,6 +2991,7 @@ def main() -> int:
                 test_wave_de_features(page, lab, url, browser, on_console, page_errors, skip_vm=args.skip_vm)
                 test_wave_fg_features(page, lab, url, browser, on_console, page_errors, skip_vm=args.skip_vm)
                 test_wave_h_features(page, lab, url, browser, on_console, page_errors, skip_vm=args.skip_vm)
+                test_wave_i_features(page, lab, url, browser, on_console, page_errors, skip_vm=args.skip_vm)
             except BaseException as exc:
                 failed_exc = exc
                 if trace_dir:

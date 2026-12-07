@@ -1,13 +1,16 @@
 import { descriptorId, type Descriptor } from "../container/descriptor.ts";
-import antsN4Json from "./ants-n4.json";
-import antsSynJson from "./ants-syn.json";
-import dcm2niixJson from "./dcm2niix.json";
-import fslBetJson from "./fsl-bet.json";
-import fslFastJson from "./fsl-fast.json";
-import fslFlirtJson from "./fsl-flirt.json";
-import fslFslstatsJson from "./fsl-fslstats.json";
-import niftyregAladinJson from "./niftyreg-aladin.json";
-import niimathJson from "./niimath.json";
+import antsApplyTransformsJson from "./ants-apply-transforms.json" with { type: "json" };
+import antsN4Json from "./ants-n4.json" with { type: "json" };
+import antsSynJson from "./ants-syn.json" with { type: "json" };
+import dcm2niixJson from "./dcm2niix.json" with { type: "json" };
+import fslBetJson from "./fsl-bet.json" with { type: "json" };
+import fslFastJson from "./fsl-fast.json" with { type: "json" };
+import fslFlirtJson from "./fsl-flirt.json" with { type: "json" };
+import fslFslmathsJson from "./fsl-fslmaths.json" with { type: "json" };
+import fslFslstatsJson from "./fsl-fslstats.json" with { type: "json" };
+import niftyregAladinJson from "./niftyreg-aladin.json" with { type: "json" };
+import niimathJson from "./niimath.json" with { type: "json" };
+import pydefaceJson from "./pydeface.json" with { type: "json" };
 
 /** Single shared registry of verified arm64 Boutiques tool descriptors across all views. */
 export const TOOL_DESCRIPTORS: readonly Descriptor[] = [
@@ -15,10 +18,13 @@ export const TOOL_DESCRIPTORS: readonly Descriptor[] = [
   fslBetJson,
   fslFlirtJson,
   fslFastJson,
+  fslFslmathsJson,
   fslFslstatsJson,
   antsN4Json,
   antsSynJson,
+  antsApplyTransformsJson,
   niftyregAladinJson,
+  pydefaceJson,
   dcm2niixJson,
 ].map((raw) => {
   const d = raw as unknown as Descriptor;

@@ -1,0 +1,74 @@
+{
+  "id": "ants-apply-transforms",
+  "name": "antsApplyTransforms",
+  "description": "ANTs antsApplyTransforms: apply one or two affine/warp transforms to resample a moving 2D/3D image into reference space.",
+  "tool-version": "latest arm64 build",
+  "schema-version": "0.5",
+  "command-line": "antsApplyTransforms -d [DIM] -i [INPUT] -r [REFERENCE] -o [OUTPUT] [T1] [T2] [INTERP]",
+  "container-image": { "type": "neurodesk", "image": "ants" },
+  "inputs": [
+    {
+      "id": "dim",
+      "name": "Image dimensionality (-d)",
+      "type": "Number",
+      "value-key": "[DIM]",
+      "default-value": 3,
+      "value-choices": [2, 3]
+    },
+    {
+      "id": "input",
+      "name": "Moving input image (-i)",
+      "type": "File",
+      "value-key": "[INPUT]",
+      "accept": [".nii", ".nii.gz"]
+    },
+    {
+      "id": "reference",
+      "name": "Reference target grid (-r)",
+      "type": "File",
+      "value-key": "[REFERENCE]",
+      "accept": [".nii", ".nii.gz"]
+    },
+    {
+      "id": "transform1",
+      "name": "Primary transform (-t)",
+      "description": "Warp field (.nii.gz) or affine matrix (.mat).",
+      "type": "File",
+      "value-key": "[T1]",
+      "command-line-flag": "-t",
+      "accept": [".mat", ".txt", ".nii", ".nii.gz"]
+    },
+    {
+      "id": "transform2",
+      "name": "Secondary transform (-t, optional)",
+      "description": "Optional second transform applied before the primary transform.",
+      "type": "File",
+      "value-key": "[T2]",
+      "command-line-flag": "-t",
+      "optional": true,
+      "accept": [".mat", ".txt", ".nii", ".nii.gz"]
+    },
+    {
+      "id": "interpolation",
+      "name": "Interpolation (-n)",
+      "description": "Use NearestNeighbor or GenericLabel for segmentation masks.",
+      "type": "String",
+      "value-key": "[INTERP]",
+      "command-line-flag": "-n",
+      "optional": true,
+      "default-value": "Linear",
+      "value-choices": ["Linear", "NearestNeighbor", "BSpline", "GenericLabel", "MultiLabel"]
+    },
+    {
+      "id": "output",
+      "name": "Resampled output image (-o)",
+      "type": "String",
+      "value-key": "[OUTPUT]",
+      "default-value": "resampled.nii.gz",
+      "output": true
+    }
+  ],
+  "output-files": [
+    { "id": "resampled", "name": "Resampled NIfTI volume", "path-template": "[OUTPUT]", "kind": "nifti" }
+  ]
+}

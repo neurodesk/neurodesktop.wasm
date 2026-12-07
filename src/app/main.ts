@@ -18,6 +18,7 @@ import { DiskCache } from "../cvmfs/cache.ts";
 import { repository } from "../repository.ts";
 import {
   clearCvmfsDiskCache,
+  clearMlModelCache,
   getContainerSourceMode,
   getStorageSummary,
   isOpfsSupported,
@@ -66,6 +67,7 @@ const containerSourceSelect = $<HTMLSelectElement>("#container-source");
 const storageRefreshBtn = $<HTMLButtonElement>("#storage-refresh");
 const storagePruneBtn = $<HTMLButtonElement>("#storage-prune");
 const storageClearCvmfsBtn = $<HTMLButtonElement>("#storage-clear-cvmfs");
+const storageClearMlBtn = $<HTMLButtonElement>("#storage-clear-ml");
 const storageClearOpfsBtn = $<HTMLButtonElement>("#storage-clear-opfs");
 const saveArchiveBtn = $<HTMLButtonElement>("#save-archive");
 const saveArchiveProgressEl = $("#save-archive-progress");
@@ -217,6 +219,12 @@ async function refreshStoragePopover(): Promise<void> {
       if (info.archiveRangeEntries > 0) {
         lines.push(`Archive range cache: ${info.archiveRangeEntries} cached range(s)`);
       }
+      const mlUnknown = info.mlCacheUnknownSizeEntries > 0 ? ` (+${info.mlCacheUnknownSizeEntries} unsized)` : "";
+      lines.push(
+        info.mlCacheError
+          ? `ML model cache: error (${info.mlCacheError})`
+          : `ML model cache: ${info.mlCacheEntries} entry(ies) · ${formatSize(info.mlCacheBytes)}${mlUnknown}`,
+      );
       if (info.usageBytes !== undefined && info.quotaBytes !== undefined) {
         lines.push(`Origin quota: ${formatSize(info.usageBytes)} / ${formatSize(info.quotaBytes)}`);
       }
@@ -306,6 +314,19 @@ storageClearCvmfsBtn.addEventListener("click", async () => {
     setStorageNote(`Clear CVMFS failed: ${errorText(err)}`);
   } finally {
     storageClearCvmfsBtn.disabled = false;
+  }
+});
+storageClearMlBtn.addEventListener("click", async () => {
+  if (!await ask("Clear cached browser ML / ONNX models (lmlite-onnx-models & transformers-cache)? Your /data files and CVMFS cache are unaffected.", { confirm: "Clear ML cache", cancel: "Cancel", danger: true })) return;
+  storageClearMlBtn.disabled = true;
+  try {
+    await clearMlModelCache();
+    setStorageNote("Cleared ML model cache.");
+    await refreshStoragePopover();
+  } catch (err) {
+    setStorageNote(`Clear ML cache failed: ${errorText(err)}`);
+  } finally {
+    storageClearMlBtn.disabled = false;
   }
 });
 storageClearOpfsBtn.addEventListener("click", async () => {
@@ -1034,9 +1055,12 @@ async function start(): Promise<void> {
     $<HTMLButtonElement>("#restart").disabled = false;
     renderToolList();
     const elapsed = ((performance.now() - started) / 1000).toFixed(1);
-    runtimeStatus.textContent = runtime.cvmfs.offline
+    const laggingRev = runtime.cvmfs.laggingMirrors[0]?.revision;
+    runtimeStatus.textContent = runtime.cvmfs.mode === "offline"
       ? `Offline (cached CVMFS r${runtime.cvmfs.snapshot.revision}) · ${elapsed} s`
-      : `Ready · CVMFS revision ${runtime.cvmfs.snapshot.revision} · ${elapsed} s`;
+      : runtime.cvmfs.mode === "cached-lagging"
+        ? `Cached CVMFS r${runtime.cvmfs.snapshot.revision} (mirrors at r${laggingRev ?? "?"}) · ${elapsed} s`
+        : `Ready · CVMFS revision ${runtime.cvmfs.snapshot.revision} · ${elapsed} s`;
     runtimeStatus.classList.add("ready");
     // Ports open at start-up belong to the base system, not to a container.
     for (const port of await runtime.listeningPorts().catch(() => [])) knownPorts.add(port);

@@ -407,10 +407,13 @@ async function ensureRuntime(): Promise<ContainerRuntime> {
       activeDiskCache = disk;
       populateCatalog(tools);
       const elapsed = ((performance.now() - started) / 1000).toFixed(1);
+      const laggingRev = run.cvmfs.laggingMirrors[0]?.revision;
       setRuntimeStatus(
-        run.cvmfs.offline
+        run.cvmfs.mode === "offline"
           ? `Offline (cached CVMFS r${run.cvmfs.snapshot.revision}) · ${elapsed}s`
-          : `Linux ready · CVMFS r${run.cvmfs.snapshot.revision} (${elapsed}s)`,
+          : run.cvmfs.mode === "cached-lagging"
+            ? `Cached CVMFS r${run.cvmfs.snapshot.revision} (mirrors at r${laggingRev ?? "?"}) · ${elapsed}s`
+            : `Linux ready · CVMFS r${run.cvmfs.snapshot.revision} (${elapsed}s)`,
         "ready",
       );
       return run;
@@ -610,6 +613,39 @@ const bridge: NeurodeskBridge = {
     return workspace.unique(normalizePath(dir), name);
   },
 
+  async writeMemoryBundleDir(
+    parentDir: string,
+    folderSlug: string,
+    files: Record<string, string>,
+  ): Promise<{ dirPath: string; fileCount: number }> {
+    const enc = new TextEncoder();
+    const map = new Map<string, Uint8Array>();
+    for (const [name, content] of Object.entries(files)) {
+      map.set(name, enc.encode(content));
+    }
+    const res = workspace.commitUniqueMemoryBundleDir(parentDir, folderSlug, map);
+    stableDirMtime(parentDir.replace(/^\/+|\/+$/g, ""), Date.now());
+    stableDirMtime(res.dirPath, Date.now());
+    return res;
+  },
+
+  async writeNiivueSidecar(relPath: string, bytes: Uint8Array): Promise<void> {
+    const clean = normalizePath(relPath);
+    if (!clean.startsWith(".neurodesk-niivue/")) {
+      throw new Error(`Invalid NiiVue sidecar path "${relPath}".`);
+    }
+    workspace.writeMemoryOnlyFile(clean, new Uint8Array(bytes));
+    stableDirMtime(".neurodesk-niivue", Date.now());
+  },
+
+  async removeNiivueSidecar(relPath: string): Promise<void> {
+    const clean = normalizePath(relPath);
+    if (!clean.startsWith(".neurodesk-niivue/")) {
+      throw new Error(`Invalid NiiVue sidecar path "${relPath}".`);
+    }
+    workspace.removeMemoryOnlyFile(clean);
+  },
+
   selectedContainer(): string {
     return selectedContainer;
   },
@@ -656,6 +692,38 @@ const bridge: NeurodeskBridge = {
     return runtimeEl.textContent ?? "";
   },
 
+  async diagnostics() {
+    const storage = await getStorageSummary(repository, opfs, activeDiskCache);
+    const run = runningRuntime;
+    const cvmfs = run
+      ? {
+          initialized: true,
+          mode: run.cvmfs.mode,
+          repository,
+          revision: run.cvmfs.snapshot.revision,
+          rootCatalog: run.cvmfs.snapshot.rootCatalog,
+          mirror: run.cvmfs.mirror,
+          laggingMirrors: run.cvmfs.laggingMirrors.map((m) => ({ mirror: m.mirror, revision: m.revision })),
+        }
+      : {
+          initialized: false,
+          mode: "not-initialized" as const,
+          repository,
+          laggingMirrors: [],
+        };
+    return {
+      appVersion: "1.0.0",
+      crossOriginIsolated: Boolean(globalThis.crossOriginIsolated),
+      sharedArrayBuffer: typeof SharedArrayBuffer !== "undefined",
+      hardwareConcurrency: typeof navigator !== "undefined" ? navigator.hardwareConcurrency : undefined,
+      opfsState: opfs.state(),
+      persistEnabled: opfs.isEnabled(),
+      storagePersisted: storage.storagePersisted,
+      cvmfs,
+      storage,
+    };
+  },
+
   async git(
     argv: string[],
     cwd = "",
@@ -675,6 +743,17 @@ const bridge: NeurodeskBridge = {
       stdout: emit,
       stderr: emit,
     });
+  },
+
+  async gitNotebookDiff(
+    filepath: string,
+    mode: "staged" | "working" | "untracked",
+    cwd = "",
+  ) {
+    const { diffNotebookInGit } = await import("../git/cli.ts");
+    const cleanCwd = normalizePath(cwd);
+    const guestCwd = cleanCwd ? `/data/${cleanCwd}` : "/data";
+    return diffNotebookInGit(workspace, guestCwd, filepath, mode);
   },
 
   loadSampleVolume(): Promise<string> {
@@ -1676,7 +1755,12 @@ mountButton.addEventListener("click", async () => {
   try {
     const handle = await picker.call(window, { mode: "readwrite" });
     let name = handle.name.replace(/[^\w.+-]/g, "_") || "folder";
-    while (workspace.folders.has(name) || workspace.memory.exists(`/${name}`)) name += "_";
+    while (
+      workspace.folders.has(name)
+      || workspace.memory.exists(`/${name}`)
+      || name === ".neurodesk-niivue"
+      || name.startsWith(".neurodesk-stage-")
+    ) name += "_";
     const { FolderFs } = await import("../container/folder.ts");
     const fs = new FolderFs(handle);
     // Register in workspace.folders BEFORE creating the mountpoint dir in memory
@@ -1787,6 +1871,17 @@ async function start(): Promise<void> {
     }
   } catch (err) {
     console.warn("[neurodesk staging cleanup]", err);
+  }
+  // Sweep stale inline ipyniivue sidecar snapshots from prior sessions.
+  try {
+    if (!workspace.folders.has(".neurodesk-niivue")) {
+      const nvDirSt = workspace.memory.stat("/.neurodesk-niivue");
+      if (nvDirSt?.type === "dir") {
+        workspace.memory.rm("/.neurodesk-niivue", { recursive: true, force: true });
+      }
+    }
+  } catch (err) {
+    console.warn("[neurodesk niivue sidecar cleanup]", err);
   }
   if (isOpfsSupported()) persistCheckbox.disabled = false;
   syncPersistUi();

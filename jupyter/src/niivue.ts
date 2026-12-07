@@ -10,13 +10,16 @@ import { IFileBrowserFactory } from "@jupyterlab/filebrowser";
 import { IRenderMimeRegistry } from "@jupyterlab/rendermime";
 import type { IRenderMime } from "@jupyterlab/rendermime-interfaces";
 import { Widget } from "@lumino/widgets";
-import { DRIVE_NAME } from "./bridge";
+import { DRIVE_NAME, getBridge } from "./bridge";
 import { CMD_OPEN_IN_WEBAPP } from "./webapps";
 
 export const NIIVUE_MIME = "application/vnd.neurodesk.niivue+json";
 const FACTORY_NAME = "NiiVue";
 const MODEL_NAME = "neurodesk-niivue-model";
 const OPEN_CMD = "neurodesk:open-in-niivue";
+const VIEWER_ID_RE = /^[a-z0-9]{8,32}$/;
+const SIDECAR_DIR = ".neurodesk-niivue";
+const SYNC_DEBOUNCE_MS = 250;
 
 export interface NiivueLayerSpec {
   path?: string;
@@ -37,11 +40,35 @@ export interface NiivueOpenSpec {
   height?: number;
 }
 
+export interface NiivueViewerState {
+  ready: boolean;
+  error?: string;
+  volumes: number;
+  meshes: number;
+  activeLayer: number;
+  colormap: string;
+  sliceType: number;
+  crosshair: string;
+  crosshairMM?: [number, number, number];
+  crosshairVox?: [number, number, number];
+  crosshairIjk?: [number, number, number];
+  calMin?: number;
+  calMax?: number;
+  hasDrawing: boolean;
+  drawingRevision: number;
+  backgroundPath?: string;
+  frame4D: number;
+  totalFrames4D: number;
+}
+
 interface ViewerWindow extends Window {
   ndViewer?: {
     open: (spec: NiivueOpenSpec) => void;
     dispose: () => void;
     resize: () => void;
+    state: () => NiivueViewerState;
+    subscribeState: (listener: (state: NiivueViewerState) => void) => () => void;
+    exportDrawingBytes: () => Promise<{ bytes: Uint8Array; gzipped: boolean }>;
   };
 }
 
@@ -97,9 +124,11 @@ class NiivueFrameWidget extends Widget {
   private readonly _iframe: HTMLIFrameElement;
   private _loaded = false;
   private _pendingSpec: NiivueOpenSpec | undefined;
+  private _onReady?: (win: ViewerWindow) => void;
 
-  constructor(spec?: NiivueOpenSpec, height?: number) {
+  constructor(spec?: NiivueOpenSpec, height?: number, onReady?: (win: ViewerWindow) => void) {
     super();
+    this._onReady = onReady;
     this.addClass("jp-IFrame");
     this.addClass("nd-niivue-widget");
     this.node.style.display = "flex";
@@ -121,13 +150,24 @@ class NiivueFrameWidget extends Widget {
     iframe.src = viewerPageUrl();
     iframe.addEventListener("load", () => {
       this._loaded = true;
-      if (this._pendingSpec && !this.isDisposed) {
+      if (this.isDisposed) return;
+      if (this._pendingSpec) {
         this._openInFrame(this._pendingSpec);
+      }
+      const win = this._iframe.contentWindow as ViewerWindow | null;
+      if (win && this._onReady) {
+        try {
+          this._onReady(win);
+        } catch {}
       }
     });
     this._iframe = iframe;
     this.node.appendChild(iframe);
     if (spec) this.openSpec(spec);
+  }
+
+  viewerWindow(): ViewerWindow | null {
+    return this._iframe.contentWindow as ViewerWindow | null;
   }
 
   openSpec(spec: NiivueOpenSpec): void {
@@ -299,9 +339,27 @@ function sanitizeLayers(value: unknown): NiivueLayerSpec[] {
 
 /**
  * Inline MIME renderer for `application/vnd.neurodesk.niivue+json` (ipyniivue outputs).
+ *
+ * When a valid `viewerId` is present, publishes coalesced viewer state snapshots (and any drawn
+ * ROI mask) to `.neurodesk-niivue/<viewerId>.json` so subsequent Python cells (Pyodide or
+ * Container kernel) can read `nv.get_crosshair()`, `nv.get_window()`, `nv.get_frame()`, and
+ * `nv.get_roi_data()`. Automatic workspace writes are gated on `model.trusted === true` (or an
+ * explicit click on "Sync to Python") because `niivueMimeFactory` is marked `safe: true`.
  */
 class NiivueMimeWidget extends Widget implements IRenderMime.IRenderer {
   private _frame: NiivueFrameWidget | undefined;
+  private _unsubscribeState: (() => void) | undefined;
+  private _syncTimer: ReturnType<typeof setTimeout> | undefined;
+  private _syncQueue: Promise<void> = Promise.resolve();
+  private _pendingState: NiivueViewerState | undefined;
+  private _renderGen = 0;
+  private _syncAllowed = false;
+  private _gitignoreWritten = false;
+  private _lastSyncedDrawingRev = -1;
+  private _lastRoiPath: string | undefined;
+  private _roiSeq = 0;
+  private readonly _rendererNonce = Math.random().toString(36).slice(2, 8) || "r0";
+  private _statusEl: HTMLSpanElement | undefined;
 
   constructor() {
     super();
@@ -309,7 +367,174 @@ class NiivueMimeWidget extends Widget implements IRenderMime.IRenderer {
     this.node.style.width = "100%";
   }
 
+  private _cleanupBridge(): void {
+    this._renderGen += 1;
+    if (this._syncTimer !== undefined) {
+      clearTimeout(this._syncTimer);
+      this._syncTimer = undefined;
+    }
+    this._unsubscribeState?.();
+    this._unsubscribeState = undefined;
+    this._pendingState = undefined;
+    this._syncAllowed = false;
+    this._gitignoreWritten = false;
+    this._lastSyncedDrawingRev = -1;
+    this._lastRoiPath = undefined;
+    this._roiSeq = 0;
+    this._statusEl = undefined;
+  }
+
+  private _setStatus(text: string): void {
+    if (this._statusEl && !this.isDisposed) {
+      this._statusEl.textContent = text;
+    }
+  }
+
+  private _scheduleSync(viewerId: string, state: NiivueViewerState, immediate: boolean): void {
+    if (this.isDisposed || !this._syncAllowed || !state.ready) return;
+    this._pendingState = state;
+    if (this._syncTimer !== undefined) {
+      clearTimeout(this._syncTimer);
+      this._syncTimer = undefined;
+    }
+    const gen = this._renderGen;
+    const run = () => {
+      if (this.isDisposed || gen !== this._renderGen) return;
+      const snap = this._pendingState;
+      if (!snap) return;
+      this._pendingState = undefined;
+      this._syncQueue = this._syncQueue
+        .then(() => this._flushSnapshot(viewerId, snap, gen))
+        .catch(() => {});
+    };
+    if (immediate) {
+      run();
+    } else {
+      this._syncTimer = setTimeout(() => {
+        this._syncTimer = undefined;
+        run();
+      }, SYNC_DEBOUNCE_MS);
+    }
+  }
+
+  private async _flushSnapshot(
+    viewerId: string,
+    state: NiivueViewerState,
+    gen: number,
+  ): Promise<void> {
+    if (this.isDisposed || gen !== this._renderGen || !state.ready) return;
+    const bridge = getBridge();
+    if (!bridge) return;
+
+    const enc = new TextEncoder();
+    if (!this._gitignoreWritten) {
+      try {
+        await bridge.writeNiivueSidecar(`${SIDECAR_DIR}/.gitignore`, enc.encode("*\n"));
+        if (this.isDisposed || gen !== this._renderGen) return;
+        this._gitignoreWritten = true;
+      } catch {
+        if (!this.isDisposed && gen === this._renderGen) {
+          this._setStatus(`Python sync unavailable (${viewerId})`);
+        }
+        return;
+      }
+    }
+
+    if (this.isDisposed || gen !== this._renderGen) return;
+
+    const prevRoiPath = this._lastRoiPath;
+    let nextRoiPath = prevRoiPath;
+    let newlyWrittenRoiPath: string | undefined;
+    let nextSeq = this._roiSeq;
+    let nextSyncedDrawingRev = this._lastSyncedDrawingRev;
+
+    if (state.hasDrawing) {
+      if (state.drawingRevision !== this._lastSyncedDrawingRev) {
+        const win = this._frame?.viewerWindow();
+        if (win?.ndViewer) {
+          try {
+            const exported = await win.ndViewer.exportDrawingBytes();
+            if (this.isDisposed || gen !== this._renderGen) return;
+            nextSeq = this._roiSeq + 1;
+            const ext = exported.gzipped ? ".nii.gz" : ".nii";
+            const candidatePath = `${SIDECAR_DIR}/${viewerId}.${this._rendererNonce}.roi.${nextSeq}${ext}`;
+            await bridge.writeNiivueSidecar(candidatePath, exported.bytes);
+            if (this.isDisposed || gen !== this._renderGen) {
+              void bridge.removeNiivueSidecar(candidatePath).catch(() => {});
+              return;
+            }
+            newlyWrittenRoiPath = candidatePath;
+            nextRoiPath = candidatePath;
+            nextSyncedDrawingRev = state.drawingRevision;
+          } catch {
+            // Keep prior committed roiPath if drawing export fails mid-stroke.
+          }
+        }
+      }
+    } else {
+      nextRoiPath = undefined;
+      nextSyncedDrawingRev = state.drawingRevision;
+    }
+
+    if (this.isDisposed || gen !== this._renderGen) {
+      if (newlyWrittenRoiPath) {
+        void bridge.removeNiivueSidecar(newlyWrittenRoiPath).catch(() => {});
+      }
+      return;
+    }
+
+    const payload = {
+      version: 1,
+      viewerId,
+      updatedAt: new Date().toISOString(),
+      ready: state.ready,
+      volumes: state.volumes,
+      meshes: state.meshes,
+      activeLayer: state.activeLayer,
+      colormap: state.colormap,
+      sliceType: state.sliceType,
+      crosshairMM: state.crosshairMM ?? null,
+      crosshairVox: state.crosshairVox ?? null,
+      crosshairIjk: state.crosshairIjk ?? null,
+      calMin: state.calMin ?? null,
+      calMax: state.calMax ?? null,
+      frame4D: state.frame4D,
+      totalFrames4D: state.totalFrames4D,
+      hasDrawing: state.hasDrawing,
+      roiPath: nextRoiPath ?? null,
+      backgroundPath: state.backgroundPath ?? null,
+    };
+
+    try {
+      await bridge.writeNiivueSidecar(
+        `${SIDECAR_DIR}/${viewerId}.json`,
+        enc.encode(`${JSON.stringify(payload, null, 2)}\n`),
+      );
+      if (this.isDisposed || gen !== this._renderGen) {
+        return;
+      }
+      // Publish-before-delete: commit bookkeeping and delete predecessor ONLY after JSON succeeds!
+      this._roiSeq = nextSeq;
+      this._lastRoiPath = nextRoiPath;
+      this._lastSyncedDrawingRev = nextSyncedDrawingRev;
+      if (prevRoiPath && prevRoiPath !== nextRoiPath) {
+        void bridge.removeNiivueSidecar(prevRoiPath).catch(() => {});
+      }
+      const roiTag = nextRoiPath ? " + ROI" : "";
+      this._setStatus(`Synced to Python (${viewerId}${roiTag})`);
+    } catch {
+      // JSON publish failed: clean up the unreferenced new ROI so the old snapshot stays intact.
+      if (newlyWrittenRoiPath) {
+        void bridge.removeNiivueSidecar(newlyWrittenRoiPath).catch(() => {});
+      }
+      if (!this.isDisposed && gen === this._renderGen) {
+        this._setStatus(`Python sync failed (${viewerId})`);
+      }
+    }
+  }
+
   async renderModel(model: IRenderMime.IMimeModel): Promise<void> {
+    this._cleanupBridge();
     this._frame?.dispose();
     this._frame = undefined;
 
@@ -330,6 +555,8 @@ class NiivueMimeWidget extends Widget implements IRenderMime.IRenderer {
 
     const obj = parsed as Record<string, unknown>;
     const height = typeof obj.height === "number" && Number.isFinite(obj.height) ? obj.height : 460;
+    const rawViewerId = typeof obj.viewerId === "string" ? obj.viewerId.trim() : "";
+    const viewerId = VIEWER_ID_RE.test(rawViewerId) ? rawViewerId : undefined;
     const sliceType =
       typeof obj.sliceType === "number" ||
       obj.sliceType === "axial" ||
@@ -340,6 +567,10 @@ class NiivueMimeWidget extends Widget implements IRenderMime.IRenderer {
         ? obj.sliceType
         : undefined;
 
+    const gen = this._renderGen;
+    this._syncAllowed = Boolean(viewerId && model.trusted);
+    let sawFirstReady = false;
+
     const frame = new NiivueFrameWidget(
       {
         volumes: sanitizeLayers(obj.volumes),
@@ -349,13 +580,72 @@ class NiivueMimeWidget extends Widget implements IRenderMime.IRenderer {
         compact: true,
       },
       height,
+      (win) => {
+        if (this.isDisposed || gen !== this._renderGen || !viewerId || !win.ndViewer) return;
+        this._unsubscribeState?.();
+        this._unsubscribeState = win.ndViewer.subscribeState((state) => {
+          if (this.isDisposed || gen !== this._renderGen || !state.ready) return;
+          const isFirst = !sawFirstReady;
+          sawFirstReady = true;
+          this._scheduleSync(viewerId, state, isFirst);
+        });
+      },
     );
     this._frame = frame;
-    this.node.replaceChildren(frame.node);
+
+    if (viewerId) {
+      const bar = document.createElement("div");
+      bar.className = "nd-niivue-bridge-bar";
+      bar.style.display = "flex";
+      bar.style.alignItems = "center";
+      bar.style.justifyContent = "space-between";
+      bar.style.gap = "8px";
+      bar.style.padding = "4px 8px";
+      bar.style.fontSize = "11px";
+      bar.style.background = "#181a20";
+      bar.style.color = "#b8c0cc";
+      bar.style.borderTop = "1px solid #2b2f3a";
+
+      const status = document.createElement("span");
+      status.textContent = this._syncAllowed
+        ? `Python bridge ready (${viewerId})`
+        : `Untrusted output — click Sync to Python to share viewer state (${viewerId})`;
+      this._statusEl = status;
+
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.textContent = "Sync to Python";
+      btn.dataset.ndNiivueSync = viewerId;
+      btn.style.fontSize = "11px";
+      btn.style.padding = "2px 8px";
+      btn.style.borderRadius = "4px";
+      btn.style.border = "1px solid #3c4252";
+      btn.style.background = "#232734";
+      btn.style.color = "#e6ebf5";
+      btn.style.cursor = "pointer";
+      btn.addEventListener("click", () => {
+        if (this.isDisposed || gen !== this._renderGen) return;
+        this._syncAllowed = true;
+        const win = this._frame?.viewerWindow();
+        const st = win?.ndViewer?.state();
+        if (st?.ready) {
+          this._setStatus(`Syncing (${viewerId})…`);
+          this._scheduleSync(viewerId, st, true);
+        } else {
+          this._setStatus(`Waiting for viewer (${viewerId})…`);
+        }
+      });
+
+      bar.append(status, btn);
+      this.node.replaceChildren(frame.node, bar);
+    } else {
+      this.node.replaceChildren(frame.node);
+    }
   }
 
   override dispose(): void {
     if (this.isDisposed) return;
+    this._cleanupBridge();
     this._frame?.dispose();
     this._frame = undefined;
     super.dispose();

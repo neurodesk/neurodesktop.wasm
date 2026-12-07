@@ -928,9 +928,47 @@ assert.equal(active, 0);
           return new Response("not found", { status: 404 });
         },
       });
-      assert.equal(preserved.offline, true, "Lagging mirror must fall back to verified newer cached snapshot instead of rolling back or failing");
+      assert.equal(preserved.mode, "cached-lagging", "Lagging mirror must mount verified cached snapshot with lagging mirrors as object sources");
+      assert.equal(preserved.offline, false, "cached-lagging mode is NOT offline");
       assert.equal(preserved.snapshot.revision, 43);
+      assert.deepEqual(preserved.laggingMirrors, [{ mirror: "https://lagging42.invalid", revision: 42 }]);
       preserved.close();
+
+      // Wave I4: Verify ObjectStore missingIsTransport behavior on lagging mirror:
+      //  - Uncached shared object is served & SHA-1 verified from lagging mirror
+      //  - Tampered object from lagging mirror is rejected (NOT classified as transport)
+      //  - Rev-43-only missing object (404) throws CvmfsTransportError (availability, not integrity)
+      {
+        const sharedBytes = Uint8Array.from(deflateSync(new TextEncoder().encode("shared-object-body")));
+        const sharedHash = bytesToHex(sha1(sharedBytes));
+        const missingHash = "f".repeat(40);
+        const tamperHash = "a".repeat(40);
+        const lagStore = new ObjectStore(
+          ["https://lagging42.invalid"],
+          async (input) => {
+            const u = String(input);
+            if (u.endsWith(sharedHash.slice(2))) return new Response(sharedBytes);
+            if (u.endsWith(tamperHash.slice(2))) return new Response(Uint8Array.from(deflateSync(new TextEncoder().encode("tampered!"))));
+            return new Response("not found", { status: 404 });
+          },
+          undefined,
+          undefined,
+          { missingIsTransport: true },
+        );
+        const gotShared = await lagStore.get("/shared.txt", sharedHash, "");
+        assert.equal(new TextDecoder().decode(gotShared), "shared-object-body");
+
+        let tamperErr: unknown;
+        try { await lagStore.get("/tampered.txt", tamperHash, ""); } catch (e) { tamperErr = e; }
+        assert.ok(tamperErr, "Tampered object from lagging mirror must fail SHA-1 check");
+        assert.equal(isCvmfsTransportError(tamperErr), false, "Tampered object must NOT classify as transport error");
+
+        let missingErr: unknown;
+        try { await lagStore.get("/rev43-only.txt", missingHash, ""); } catch (e) { missingErr = e; }
+        assert.ok(missingErr, "404 on lagging mirror must reject");
+        assert.equal(isCvmfsTransportError(missingErr), true, "404 on lagging mirror in missingIsTransport mode must classify as transport/availability error");
+        lagStore.close();
+      }
 
       // Expired stored whitelist (2031) -> floor disabled, valid 2031 online rev 42 mounts cleanly!
       const futureNow = Date.parse("2031-06-01T00:00:00Z");
@@ -1023,7 +1061,9 @@ assert.equal(active, 0);
           },
         });
         assert.equal(injectedFresh43, true);
-        assert.equal(concurrentRes.offline, true);
+        assert.equal(concurrentRes.mode, "cached-lagging");
+        assert.equal(concurrentRes.offline, false);
+        assert.deepEqual(concurrentRes.laggingMirrors, [{ mirror: "https://lagging42-concurrent.invalid", revision: 42 }]);
         assert.equal(
           concurrentRes.snapshot.revision,
           43,
@@ -1107,7 +1147,8 @@ assert.equal(active, 0);
           },
         });
         assert.equal(wsCall, 2, "Must have exercised both initial write and CAS retry");
-        assert.equal(retryRes.offline, true);
+        assert.equal(retryRes.mode, "cached-lagging");
+        assert.equal(retryRes.offline, false);
         assert.equal(retryRes.snapshot.revision, 43, "CAS retry must catch newly arrived valid rev 43 instead of returning rev 42");
         retryRes.close();
         retryDisk.close();

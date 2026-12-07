@@ -164,11 +164,20 @@ function raceProbeAbort<T>(promise: Promise<T>, signal: AbortSignal): Promise<T>
   });
 }
 
+export type CvmfsMountMode = "online" | "cached-lagging" | "offline";
+
+export interface LaggingMirrorInfo {
+  mirror: string;
+  revision: number;
+}
+
 /** Read-only CVMFS revision served through Unkernel's host filesystem interface. */
 export class Cvmfs implements Fs {
   readonly snapshot: Snapshot;
+  readonly mode: CvmfsMountMode;
   readonly offline: boolean;
   readonly mirror?: string;
+  readonly laggingMirrors: readonly LaggingMirrorInfo[];
   private readonly sqlite: SqlJsStatic;
   private readonly store: ObjectStore;
   private readonly catalogs = new Map<string, Catalog>();
@@ -186,12 +195,15 @@ export class Cvmfs implements Fs {
     sqlite: SqlJsStatic,
     store: ObjectStore,
     onContainerLoading?: (build: string) => void,
-    offline = false,
+    mode: CvmfsMountMode = "online",
     mirror?: string,
+    laggingMirrors: readonly LaggingMirrorInfo[] = [],
   ) {
     this.snapshot = snapshot;
-    this.offline = offline;
+    this.mode = mode;
+    this.offline = mode === "offline";
     this.mirror = mirror;
+    this.laggingMirrors = laggingMirrors;
     this.sqlite = sqlite;
     this.store = store;
     this.onContainerLoading = onContainerLoading;
@@ -312,6 +324,7 @@ export class Cvmfs implements Fs {
     let sawIntegrityError = false;
     let sawTransportError = false;
     let sawStaleRevision = false;
+    const verifiedLaggingMirrors = new Map<string, number>();
     const verifiedCandidates: VerifiedCandidate[] = [];
     const cancelledMirrors: string[] = [];
     for (const outcome of outcomes) {
@@ -376,9 +389,13 @@ export class Cvmfs implements Fs {
         options.signal?.throwIfAborted();
         if (candidate.snapshot.revision < minRev) {
           // A lagging Stratum-1 with a validly signed older manifest is NOT tampering;
-          // reject rollback on this mirror, but keep offline fallback eligible for the
-          // newer verified local snapshot if no up-to-date mirror succeeds.
+          // reject rollback on this mirror, record it as a verified lagging object source,
+          // and keep cached-snapshot fallback eligible for the newer verified local snapshot.
           sawStaleRevision = true;
+          verifiedLaggingMirrors.set(
+            candidate.mirror,
+            Math.max(verifiedLaggingMirrors.get(candidate.mirror) ?? -1, candidate.snapshot.revision),
+          );
           failures.push(new Error(
             `${candidate.mirror}: revision ${candidate.snapshot.revision} is older than verified local revision ${minRev}`,
           ));
@@ -395,7 +412,7 @@ export class Cvmfs implements Fs {
       options.signal?.addEventListener("abort", onOpenAbort, { once: true });
       try {
         const store = new ObjectStore(ordered, fetcher, options.activity, options.disk);
-        filesystem = new Cvmfs(candidate.snapshot, options.sqlite, store, options.onContainerLoading, false, candidate.mirror);
+        filesystem = new Cvmfs(candidate.snapshot, options.sqlite, store, options.onContainerLoading, "online", candidate.mirror);
         if (options.signal?.aborted) {
           throw options.signal.reason ?? new DOMException("Aborted", "AbortError");
         }
@@ -437,6 +454,10 @@ export class Cvmfs implements Fs {
               invalidStoredSnapshot = undefined;
               filesystem.close();
               sawStaleRevision = true;
+              verifiedLaggingMirrors.set(
+                candidate.mirror,
+                Math.max(verifiedLaggingMirrors.get(candidate.mirror) ?? -1, candidate.snapshot.revision),
+              );
               failures.push(new Error(
                 `${candidate.mirror}: revision ${candidate.snapshot.revision} is older than concurrently verified local revision ${verifiedNewer.revision}`,
               ));
@@ -529,8 +550,34 @@ export class Cvmfs implements Fs {
       try {
         const snapshot = await verifySnapshotBundle(stored, options.repository, options.masterKey, nowMs);
         options.signal?.throwIfAborted();
-        const store = new ObjectStore([], fetcher, options.activity, options.disk);
-        offlineFs = new Cvmfs(snapshot, options.sqlite, store, options.onContainerLoading, true);
+        const latencyRank = new Map<string, number>();
+        verifiedByLatency.forEach((m, idx) => latencyRank.set(m, idx));
+        const laggingList: LaggingMirrorInfo[] = [...verifiedLaggingMirrors.entries()]
+          .filter(([, rev]) => rev < snapshot.revision)
+          .map(([mirror, revision]) => ({ mirror, revision }))
+          .sort((a, b) =>
+            (b.revision - a.revision)
+            || ((latencyRank.get(a.mirror) ?? Number.MAX_SAFE_INTEGER) - (latencyRank.get(b.mirror) ?? Number.MAX_SAFE_INTEGER)),
+          );
+        const fallbackMode: CvmfsMountMode = laggingList.length > 0 ? "cached-lagging" : "offline";
+        const store = laggingList.length > 0
+          ? new ObjectStore(
+            laggingList.map((m) => m.mirror),
+            fetcher,
+            options.activity,
+            options.disk,
+            { missingIsTransport: true },
+          )
+          : new ObjectStore([], fetcher, options.activity, options.disk);
+        offlineFs = new Cvmfs(
+          snapshot,
+          options.sqlite,
+          store,
+          options.onContainerLoading,
+          fallbackMode,
+          laggingList[0]?.mirror,
+          laggingList,
+        );
         if (options.signal?.aborted) {
           throw options.signal.reason ?? new DOMException("Aborted", "AbortError");
         }

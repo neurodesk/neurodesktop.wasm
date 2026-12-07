@@ -1,11 +1,13 @@
 import type { JupyterFrontEnd, JupyterFrontEndPlugin } from "@jupyterlab/application";
-import { Dialog, ICommandPalette, showDialog } from "@jupyterlab/apputils";
+import { Dialog, ICommandPalette } from "@jupyterlab/apputils";
 import { IFileBrowserFactory } from "@jupyterlab/filebrowser";
 import { ILauncher } from "@jupyterlab/launcher";
 import { LabIcon } from "@jupyterlab/ui-components";
 import { Widget } from "@lumino/widgets";
 import { DRIVE_NAME, errorMessage, getBridge } from "./bridge";
+import { CMD_OPEN_TOOL_FORMS } from "./forms";
 import { BUNDLED_WEBAPPS, BUNDLED_WEBAPPS_SOURCE } from "./webapps-data";
+import { localPairingsForWebapp, localToolsForWorkspacePath } from "./webapps-local";
 import {
   categoryLabel,
   compatibleWebappsForPath,
@@ -129,6 +131,7 @@ class WebappsCatalogStore {
  * Sidebar panel browsing all Neurodesk browser webapps (`webapps.neurodesk.org`).
  */
 class WebappsPanel extends Widget {
+  private readonly _app: JupyterFrontEnd;
   private readonly _store: WebappsCatalogStore;
   private readonly _unsub: () => void;
   private readonly _searchInput: HTMLInputElement;
@@ -141,8 +144,9 @@ class WebappsPanel extends Widget {
   private _inputFormat: WebappFilterOptions["inputFormat"] = "";
   private _refreshing = false;
 
-  constructor(store: WebappsCatalogStore) {
+  constructor(app: JupyterFrontEnd, store: WebappsCatalogStore) {
     super();
+    this._app = app;
     this._store = store;
     this.id = "neurodesk-webapps-panel";
     this.title.icon = WEBAPPS_ICON;
@@ -392,6 +396,27 @@ class WebappsPanel extends Widget {
       }
 
       card.append(top, desc, badges);
+
+      const pairings = localPairingsForWebapp(app.id);
+      if (pairings.length > 0) {
+        const localRow = document.createElement("div");
+        localRow.style.cssText = "display:flex;flex-wrap:wrap;gap:4px;margin-top:3px;";
+        for (const p of pairings) {
+          const localBtn = document.createElement("button");
+          localBtn.type = "button";
+          localBtn.className = "nd-webapp-local-btn";
+          localBtn.dataset.descriptorId = p.descriptorId;
+          localBtn.textContent = p.label;
+          localBtn.title = "Open local Neurodesk Tool Form without leaving JupyterLite";
+          localBtn.style.cssText = BTN_CSS;
+          localBtn.addEventListener("click", () => {
+            void this._app.commands.execute(CMD_OPEN_TOOL_FORMS, { tool: p.descriptorId });
+          });
+          localRow.append(localBtn);
+        }
+        card.append(localRow);
+      }
+
       frag.append(card);
     }
     this._listEl.append(frag);
@@ -424,7 +449,11 @@ class OpenInWebappDialogBody extends Widget {
   private readonly _showAllCheckbox: HTMLInputElement;
   private readonly _listEl: HTMLDivElement;
 
-  constructor(ctx: HandoffContext, allApps: readonly WebappEntry[]) {
+  constructor(
+    ctx: HandoffContext,
+    allApps: readonly WebappEntry[],
+    onRunLocal?: (descriptorId: string, prefillPath?: string) => void,
+  ) {
     super();
     this._ctx = ctx;
     this._allApps = allApps;
@@ -434,6 +463,34 @@ class OpenInWebappDialogBody extends Widget {
     this.addClass("nd-webapp-handoff-dialog");
     this.node.style.cssText =
       "display:flex;flex-direction:column;gap:10px;min-width:460px;max-width:580px;max-height:70vh;font-size:12px;color:var(--jp-ui-font-color1);";
+
+    // Optional local Neurodesk runner callout (above Step 1 — zero download needed!)
+    const localMatches = localToolsForWorkspacePath(ctx.wsPath, ctx.isDir);
+    if (localMatches.length > 0 && onRunLocal) {
+      const localBox = document.createElement("div");
+      localBox.className = "nd-webapp-local-box";
+      localBox.style.cssText =
+        "border:1px solid rgba(148, 188, 97, 0.45);border-radius:6px;padding:8px 10px;background:rgba(148, 188, 97, 0.08);display:flex;flex-direction:column;gap:6px;";
+      const localHead = document.createElement("div");
+      localHead.style.cssText = "font-weight:600;font-size:12px;display:flex;align-items:center;gap:6px;";
+      localHead.textContent = "Run locally in Neurodesk (no download needed)";
+      const localBtns = document.createElement("div");
+      localBtns.style.cssText = "display:flex;flex-wrap:wrap;gap:6px;";
+      for (const tool of localMatches) {
+        const b = document.createElement("button");
+        b.type = "button";
+        b.className = "nd-webapp-local-handoff-btn";
+        b.dataset.descriptorId = tool.descriptorId;
+        b.textContent = tool.label;
+        b.style.cssText = BTN_CSS;
+        b.addEventListener("click", () => {
+          onRunLocal(tool.descriptorId, tool.prefillInput ? ctx.wsPath : undefined);
+        });
+        localBtns.append(b);
+      }
+      localBox.append(localHead, localBtns);
+      this.node.append(localBox);
+    }
 
     // Intro explanation (honest cross-origin model)
     const intro = document.createElement("div");
@@ -667,7 +724,7 @@ export const neurodeskWebappsPlugin: JupyterFrontEndPlugin<void> = {
   ) => {
     const { commands, shell, contextMenu } = app;
     const store = new WebappsCatalogStore();
-    const panel = new WebappsPanel(store);
+    const panel = new WebappsPanel(app, store);
     shell.add(panel, "left", { rank: 650 });
 
     commands.addCommand(CMD_OPEN_WEBAPPS_CATALOG, {
@@ -711,6 +768,8 @@ export const neurodeskWebappsPlugin: JupyterFrontEndPlugin<void> = {
 
         const mountedFolder = await detectMountedFolder(wsPath);
         const basename = wsPath.split("/").pop() || wsPath;
+        let pendingLocalLaunch: { tool: string; input?: string } | undefined;
+        let activeDialog: Dialog<unknown> | undefined;
         const body = new OpenInWebappDialogBody(
           {
             wsPath,
@@ -720,13 +779,21 @@ export const neurodeskWebappsPlugin: JupyterFrontEndPlugin<void> = {
             mountedFolder,
           },
           store.state.apps,
+          (descriptorId, prefillPath) => {
+            pendingLocalLaunch = { tool: descriptorId, input: prefillPath };
+            activeDialog?.resolve(0);
+          },
         );
 
-        await showDialog({
+        activeDialog = new Dialog({
           title: `Open "${basename}" in Neurodesk Webapp`,
           body,
           buttons: [Dialog.okButton({ label: "Close" })],
         });
+        await activeDialog.launch();
+        if (pendingLocalLaunch) {
+          await commands.execute(CMD_OPEN_TOOL_FORMS, pendingLocalLaunch);
+        }
       },
     });
 

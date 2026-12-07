@@ -2,7 +2,7 @@ import type { JupyterFrontEnd, JupyterFrontEndPlugin } from "@jupyterlab/applica
 import { Dialog, InputDialog, showDialog, showErrorMessage } from "@jupyterlab/apputils";
 import { LabIcon } from "@jupyterlab/ui-components";
 import { Widget } from "@lumino/widgets";
-import { errorMessage, getBridge } from "./bridge";
+import { errorMessage, getBridge, type BridgeNotebookDiffResult } from "./bridge";
 
 const GIT_ICON = new LabIcon({
   name: "neurodesk:git-icon",
@@ -44,7 +44,11 @@ class NeurodeskGitPanel extends Widget {
   private readonly _unstagedEl: HTMLDivElement;
   private readonly _untrackedEl: HTMLDivElement;
   private readonly _diffHeader: HTMLDivElement;
+  private readonly _diffTitle: HTMLSpanElement;
+  private readonly _diffModeBtn: HTMLButtonElement;
   private readonly _diffBody: HTMLPreElement;
+  private _diffSeq = 0;
+  private _lastDiffSelection?: { filepath: string; mode: "staged" | "working" | "untracked"; rawMode: boolean };
   private readonly _logEl: HTMLDivElement;
   private _repos: string[] = [];
   private _currentRepo: string | undefined;
@@ -181,14 +185,25 @@ class NeurodeskGitPanel extends Widget {
     this._untrackedEl = document.createElement("div");
     body.append(this._stagedEl, this._unstagedEl, this._untrackedEl);
 
-    // Inline unified diff viewer
+    // Inline unified / notebook cell diff viewer
     const diffWrap = document.createElement("div");
     diffWrap.style.cssText = "border:1px solid var(--jp-border-color2);border-radius:5px;background:var(--jp-layout-color0);overflow:hidden;";
     this._diffHeader = document.createElement("div");
-    this._diffHeader.style.cssText = "padding:4px 8px;font-size:11px;font-weight:600;background:var(--jp-layout-color2);border-bottom:1px solid var(--jp-border-color2);";
-    this._diffHeader.textContent = "Diff (click a changed file)";
+    this._diffHeader.style.cssText =
+      "display:flex;align-items:center;justify-content:space-between;gap:6px;padding:4px 8px;font-size:11px;font-weight:600;background:var(--jp-layout-color2);border-bottom:1px solid var(--jp-border-color2);";
+    this._diffTitle = document.createElement("span");
+    this._diffTitle.style.cssText = "min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;";
+    this._diffTitle.textContent = "Diff (click a changed file)";
+    this._diffModeBtn = smallBtn("Raw JSON", "Switch between cell-by-cell and raw JSON diff", () => {
+      const sel = this._lastDiffSelection;
+      if (!sel) return;
+      sel.rawMode = !sel.rawMode;
+      void this._renderSelectedDiff(sel.filepath, sel.mode, sel.rawMode);
+    });
+    this._diffModeBtn.style.display = "none";
+    this._diffHeader.append(this._diffTitle, this._diffModeBtn);
     this._diffBody = document.createElement("pre");
-    this._diffBody.style.cssText = "margin:0;padding:6px 8px;max-height:220px;overflow:auto;font-family:var(--jp-code-font-family);font-size:11px;line-height:1.35;";
+    this._diffBody.style.cssText = "margin:0;padding:6px 8px;max-height:240px;overflow:auto;font-family:var(--jp-code-font-family);font-size:11px;line-height:1.35;";
     diffWrap.append(this._diffHeader, this._diffBody);
     body.append(diffWrap);
 
@@ -463,33 +478,194 @@ class NeurodeskGitPanel extends Widget {
   }
 
   private async _showDiff(filepath: string, cached: boolean): Promise<void> {
-    const repo = this._currentRepo;
-    if (repo === undefined) return;
-    const args = cached ? ["diff", "--cached", "--", filepath] : ["diff", "--", filepath];
-    const { out } = await this._git(args, repo);
-    this._diffHeader.textContent = `${cached ? "Staged diff" : "Working diff"}: ${filepath}`;
-    this._renderDiffLines(out || "(no diff output)");
+    await this._renderSelectedDiff(filepath, cached ? "staged" : "working", false);
   }
 
   private async _showUntrackedPreview(filepath: string): Promise<void> {
+    await this._renderSelectedDiff(filepath, "untracked", false);
+  }
+
+  private async _renderSelectedDiff(
+    filepath: string,
+    mode: "staged" | "working" | "untracked",
+    forceRaw: boolean,
+  ): Promise<void> {
     const repo = this._currentRepo;
     if (repo === undefined) return;
-    const full = repo ? `${repo}/${filepath}` : filepath;
-    try {
-      const bytes = await getBridge().read(full);
-      const snippet = new TextDecoder("utf-8", { fatal: false }).decode(bytes.slice(0, 8192));
-      this._diffHeader.textContent = `Untracked file: ${filepath}`;
-      const lines = snippet.split(/\r?\n/).map((l) => `+${l}`).join("\n");
-      this._renderDiffLines(lines);
-    } catch (err) {
-      this._diffHeader.textContent = `Untracked file: ${filepath}`;
-      this._renderDiffLines(errorMessage(err));
+    const seq = ++this._diffSeq;
+    const isNotebook = filepath.toLowerCase().endsWith(".ipynb");
+    this._lastDiffSelection = { filepath, mode, rawMode: forceRaw };
+    const modeLabel = mode === "staged" ? "Staged diff" : mode === "working" ? "Working diff" : "Untracked file";
+    let fallbackReason: string | undefined;
+
+    if (isNotebook && !forceRaw) {
+      this._diffTitle.textContent = `${modeLabel} (cells): ${filepath}`;
+      this._diffModeBtn.style.display = "";
+      this._diffModeBtn.textContent = "Raw JSON";
+      this._diffBody.textContent = "Computing notebook cell diff…";
+      try {
+        const res = await getBridge().gitNotebookDiff(filepath, mode, repo);
+        if (seq !== this._diffSeq) return;
+        if (res.ok) {
+          this._renderNotebookCellDiff(res);
+          return;
+        }
+        // Graceful fallback when notebook JSON is invalid or >5 MB
+        fallbackReason = res.reason;
+        this._diffModeBtn.style.display = "none";
+        if (/limit|exceed/i.test(res.reason)) {
+          this._diffTitle.textContent = `${modeLabel} (skipped — ${res.reason}): ${filepath}`;
+          this._renderDiffLines(`(${res.reason} — diff skipped to keep the browser responsive)`);
+          return;
+        }
+      } catch {
+        if (seq !== this._diffSeq) return;
+        this._diffModeBtn.style.display = "none";
+      }
+    } else if (isNotebook) {
+      this._diffModeBtn.style.display = "";
+      this._diffModeBtn.textContent = "Cell diff";
+    } else {
+      this._diffModeBtn.style.display = "none";
+    }
+
+    const rawTitle = fallbackReason
+      ? `${modeLabel} (raw — ${fallbackReason}): ${filepath}`
+      : `${modeLabel}: ${filepath}`;
+
+    if (mode === "untracked") {
+      const full = repo ? `${repo}/${filepath}` : filepath;
+      try {
+        const bytes = await getBridge().readRange(full, 0, 8192);
+        if (seq !== this._diffSeq) return;
+        const snippet = new TextDecoder("utf-8", { fatal: false }).decode(bytes);
+        this._diffTitle.textContent = rawTitle;
+        const lines = snippet.split(/\r?\n/).map((l) => `+${l}`).join("\n");
+        this._renderDiffLines(lines);
+      } catch (err) {
+        if (seq !== this._diffSeq) return;
+        this._diffTitle.textContent = rawTitle;
+        this._renderDiffLines(errorMessage(err));
+      }
+      return;
+    }
+
+    const args = mode === "staged" ? ["diff", "--cached", "--", filepath] : ["diff", "--", filepath];
+    const { out } = await this._git(args, repo);
+    if (seq !== this._diffSeq) return;
+    this._diffTitle.textContent = rawTitle;
+    this._renderDiffLines(out || "(no diff output)");
+  }
+
+  private _renderNotebookCellDiff(res: Extract<BridgeNotebookDiffResult, { ok: true }>): void {
+    this._diffBody.replaceChildren();
+    const { summary } = res;
+    const summaryBar = document.createElement("div");
+    summaryBar.className = "nd-nbdiff-summary";
+    summaryBar.style.cssText =
+      "margin-bottom:6px;padding-bottom:4px;border-bottom:1px solid var(--jp-border-color2);color:var(--jp-ui-font-color2);font-family:var(--jp-ui-font-family);font-size:10.5px;";
+    const parts: string[] = [];
+    if (summary.added) parts.push(`+${summary.added} added`);
+    if (summary.removed) parts.push(`-${summary.removed} removed`);
+    if (summary.modified) parts.push(`~${summary.modified} modified`);
+    if (summary.outputsOnly) parts.push(`${summary.outputsOnly} outputs/metadata only`);
+    if (summary.unchanged) parts.push(`${summary.unchanged} unchanged`);
+    summaryBar.textContent = parts.length ? parts.join(" · ") : "No cell changes";
+    this._diffBody.append(summaryBar);
+
+    if (!res.cells.length) {
+      const empty = document.createElement("div");
+      empty.style.color = "var(--jp-ui-font-color2)";
+      empty.textContent = "(no changed cells)";
+      this._diffBody.append(empty);
+      return;
+    }
+
+    for (const cell of res.cells) {
+      const card = document.createElement("div");
+      card.className = "nd-nbdiff-cell";
+      card.style.cssText =
+        "margin-bottom:6px;border:1px solid var(--jp-border-color2);border-radius:4px;overflow:hidden;";
+
+      const head = document.createElement("div");
+      head.style.cssText =
+        "padding:2px 6px;background:var(--jp-layout-color2);font-family:var(--jp-ui-font-family);font-size:10.5px;display:flex;gap:6px;align-items:center;flex-wrap:wrap;";
+      const idxLabel =
+        cell.newIndex !== undefined
+          ? `Cell #${cell.newIndex + 1}`
+          : cell.oldIndex !== undefined
+            ? `Cell #${cell.oldIndex + 1}`
+            : "Cell";
+      const titleSpan = document.createElement("strong");
+      titleSpan.textContent = `${idxLabel} [${cell.cellType}] · ${cell.status}`;
+      titleSpan.style.color =
+        cell.status === "added"
+          ? "#4cc38a"
+          : cell.status === "removed"
+            ? "#ff6b6b"
+            : "#5aa9ff";
+      head.append(titleSpan);
+
+      if (cell.outputsChanged) {
+        const outTag = document.createElement("span");
+        outTag.style.cssText = "font-size:10px;padding:0 5px;border-radius:8px;border:1px solid var(--jp-border-color1);color:var(--jp-ui-font-color2);";
+        outTag.textContent = "outputs changed";
+        head.append(outTag);
+      }
+      if (cell.metadataChanged) {
+        const metaTag = document.createElement("span");
+        metaTag.style.cssText = "font-size:10px;padding:0 5px;border-radius:8px;border:1px solid var(--jp-border-color1);color:var(--jp-ui-font-color2);";
+        metaTag.textContent = "metadata changed";
+        head.append(metaTag);
+      }
+
+      card.append(head);
+
+      const body = document.createElement("div");
+      body.style.cssText = "padding:4px 6px;";
+      if (cell.lines.length === 0) {
+        const note = document.createElement("div");
+        note.style.color = cell.truncated ? "#f5c46b" : "var(--jp-ui-font-color2)";
+        note.textContent = cell.truncated
+          ? "… (diff truncated — switch to Raw JSON for full output)"
+          : "(source unchanged; outputs or metadata updated)";
+        body.append(note);
+      } else {
+        for (const line of cell.lines) {
+          const lineEl = document.createElement("div");
+          if (line.startsWith("+")) lineEl.style.color = "#4cc38a";
+          else if (line.startsWith("-")) lineEl.style.color = "#ff6b6b";
+          lineEl.textContent = line;
+          body.append(lineEl);
+        }
+        if (cell.truncated) {
+          const trunc = document.createElement("div");
+          trunc.style.color = "#f5c46b";
+          trunc.textContent = "… (truncated — switch to Raw JSON for full output)";
+          body.append(trunc);
+        }
+      }
+      card.append(body);
+      this._diffBody.append(card);
+    }
+
+    if (res.truncated) {
+      const footer = document.createElement("div");
+      footer.className = "nd-nbdiff-truncated";
+      footer.style.cssText =
+        "margin-top:4px;padding:4px 6px;border-radius:4px;background:rgba(245,196,107,0.12);color:#f5c46b;font-family:var(--jp-ui-font-family);font-size:10.5px;";
+      footer.textContent = "Cell diff was truncated for responsiveness — click Raw JSON to view the complete diff.";
+      this._diffBody.append(footer);
     }
   }
 
   private _renderDiffLines(text: string): void {
+    const MAX_RAW_DIFF_RENDER_LINES = 1500;
     this._diffBody.replaceChildren();
-    for (const line of text.split(/\r?\n/)) {
+    const lines = text.split(/\r?\n/);
+    const limit = Math.min(lines.length, MAX_RAW_DIFF_RENDER_LINES);
+    for (let i = 0; i < limit; i++) {
+      const line = lines[i];
       const div = document.createElement("div");
       if (line.startsWith("+") && !line.startsWith("+++")) {
         div.style.color = "#4cc38a";
@@ -500,6 +676,13 @@ class NeurodeskGitPanel extends Widget {
       }
       div.textContent = line;
       this._diffBody.append(div);
+    }
+    if (lines.length > MAX_RAW_DIFF_RENDER_LINES) {
+      const trunc = document.createElement("div");
+      trunc.style.cssText =
+        "margin-top:4px;padding:4px 6px;border-radius:4px;background:rgba(245,196,107,0.12);color:#f5c46b;font-family:var(--jp-ui-font-family);font-size:10.5px;";
+      trunc.textContent = `… (showing first ${MAX_RAW_DIFF_RENDER_LINES.toLocaleString()} of ${lines.length.toLocaleString()} diff lines — truncated for responsiveness)`;
+      this._diffBody.append(trunc);
     }
   }
 
