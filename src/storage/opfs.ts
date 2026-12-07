@@ -52,11 +52,14 @@ export interface FlushResult {
 }
 
 export const ML_MODEL_CACHE_NAMES = ["lmlite-onnx-models", "transformers-cache"] as const;
+const OPFS_LOCK_HINT_CHANNEL = "neurodesk-opfs-lock-hint-v1";
 
 export interface StorageSummary {
   opfsSupported: boolean;
   persistEnabled: boolean;
   opfsState: OpfsState;
+  /** True only in a read-only tab once the writer lock appears released (reload required to take lock). */
+  writerLockAvailable?: boolean;
   storagePersisted?: boolean;
   opfsFiles: number;
   opfsBytes: number;
@@ -663,6 +666,9 @@ export class OpfsPersistence {
   private flushing = false;
   private stopRequested = false;
   private opInFlightCount = 0;
+  private lockHintChannel: BroadcastChannel | undefined;
+  private _writerLockAvailable = false;
+  private readonlyPollTimer: ReturnType<typeof setInterval> | undefined;
 
   constructor(
     workspace: Workspace,
@@ -692,6 +698,57 @@ export class OpfsPersistence {
     return this._state === "readonly";
   }
 
+  writerLockAvailable(): boolean {
+    return this._state === "readonly" && this._writerLockAvailable;
+  }
+
+  /**
+   * Probes whether the OPFS writer lock is currently unheld (read-only hint only;
+   * NEVER promotes a read-only tab to writing in place — caller must reload to acquire).
+   */
+  async probeWriterLockAvailable(): Promise<boolean> {
+    if (this._state !== "readonly") {
+      this._writerLockAvailable = false;
+      return false;
+    }
+    const locks = typeof navigator !== "undefined" ? navigator.locks : undefined;
+    if (!locks || typeof locks.query !== "function") return this._writerLockAvailable;
+    try {
+      const snap = await locks.query();
+      const held = (snap.held ?? []).some((l) => l.name === WRITER_LOCK_NAME);
+      const next = !held;
+      if (next !== this._writerLockAvailable) {
+        this._writerLockAvailable = next;
+        this.onStateChange?.(this._state);
+      }
+      return next;
+    } catch {
+      return this._writerLockAvailable;
+    }
+  }
+
+  private notifyWriterLockReleased(): void {
+    try {
+      this.lockHintChannel?.postMessage({ type: "writer-released" });
+    } catch {}
+  }
+
+  private syncReadonlyWatcher(): void {
+    if (this._state === "readonly") {
+      if (!this.readonlyPollTimer && typeof setInterval === "function") {
+        this.readonlyPollTimer = setInterval(() => {
+          if (this._state === "readonly") void this.probeWriterLockAvailable();
+        }, 3000);
+      }
+    } else {
+      this._writerLockAvailable = false;
+      if (this.readonlyPollTimer) {
+        clearInterval(this.readonlyPollTimer);
+        this.readonlyPollTimer = undefined;
+      }
+    }
+  }
+
   lastError(): string | undefined {
     return this._lastError;
   }
@@ -699,6 +756,7 @@ export class OpfsPersistence {
   private setState(next: OpfsState, errorMsg?: string): void {
     this._state = next;
     this._lastError = errorMsg;
+    this.syncReadonlyWatcher();
     if (errorMsg) this.onError?.(errorMsg);
     this.onStateChange?.(next);
   }
@@ -716,8 +774,24 @@ export class OpfsPersistence {
     if (this.lifecycleAttached || typeof window === "undefined") return;
     this.lifecycleAttached = true;
 
+    if (typeof BroadcastChannel === "function" && !this.lockHintChannel) {
+      try {
+        this.lockHintChannel = new BroadcastChannel(OPFS_LOCK_HINT_CHANNEL);
+        this.lockHintChannel.addEventListener("message", (ev) => {
+          if (ev.data && typeof ev.data === "object" && (ev.data as { type?: unknown }).type === "writer-released") {
+            if (this._state === "readonly") {
+              void this.probeWriterLockAvailable();
+            }
+          }
+        });
+      } catch {}
+    }
+
     window.addEventListener("pagehide", () => {
-      if (this._state === "writing") void this.flushNow(3000);
+      if (this._state === "writing") {
+        void this.flushNow(3000);
+        this.notifyWriterLockReleased();
+      }
     });
 
     if (typeof document !== "undefined") {
@@ -814,6 +888,7 @@ export class OpfsPersistence {
     const release = this.releaseLock;
     this.releaseLock = undefined;
     release?.();
+    if (release) this.notifyWriterLockReleased();
   }
 
   /**
@@ -1764,10 +1839,13 @@ export async function getStorageSummary(
     }
   } catch {}
 
+  const writerLockAvailable = opfs.isReadOnly() ? await opfs.probeWriterLockAvailable() : false;
+
   return {
     opfsSupported,
     persistEnabled: opfs.isEnabled(),
     opfsState: opfs.state(),
+    writerLockAvailable,
     storagePersisted,
     opfsFiles,
     opfsBytes,

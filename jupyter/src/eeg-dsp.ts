@@ -1398,3 +1398,205 @@ export class LosslessBidsEventsModel {
     return this.hasBom ? `\ufeff${body}` : body;
   }
 }
+
+// ---------------------------------------------------------------------------
+// Event-Locked ERP Averaging (Wave K2b)
+// ---------------------------------------------------------------------------
+
+export const MAX_ERP_EPOCHS = 200;
+
+export interface ErpOptions {
+  fs: number;
+  /** Pre-stimulus duration in seconds (default 0.2 s = 200 ms). */
+  preSec?: number;
+  /** Post-stimulus duration in seconds (default 0.8 s = 800 ms). */
+  postSec?: number;
+  /** Baseline start relative to onset in seconds (default -preSec). */
+  baselineStartSec?: number;
+  /** Baseline end relative to onset in seconds (default 0). */
+  baselineEndSec?: number;
+  /** Peak-to-peak rejection threshold in µV (`<= 0` disables rejection, default 150). */
+  rejectPeakToPeakUv?: number;
+}
+
+export interface ErpResult {
+  available: boolean;
+  reason?: string;
+  fs: number;
+  preSec: number;
+  postSec: number;
+  nPre: number;
+  nPost: number;
+  timesMs: Float64Array;
+  meanUv: Float64Array;
+  semUv: Float64Array;
+  totalEvents: number;
+  acceptedEpochs: number;
+  rejectedArtifact: number;
+  skippedBoundary: number;
+  truncated: boolean;
+  peakLatencyMs: number;
+  peakAmplitudeUv: number;
+}
+
+/**
+ * Computes an event-locked ERP average from pre-extracted, scaled, montage-derived,
+ * filtered single-channel epochs of identical length `round(preSec*fs) + round(postSec*fs) + 1`.
+ *
+ * Processing per epoch:
+ * 1. Reject any epoch whose length mismatches or that contains non-finite samples (counted in `skippedBoundary`).
+ * 2. Compute baseline mean over `[baselineStartSec, baselineEndSec)` and subtract it.
+ * 3. If `rejectPeakToPeakUv > 0` and `(max - min) > rejectPeakToPeakUv`, reject as artifact.
+ * 4. Accumulate running sum and sum-of-squares (O(nSamples) memory regardless of epoch count).
+ * 5. Compute mean waveform, SEM (`sqrt(var_pop / N)`), and post-stimulus (`t >= 0`) max-abs peak.
+ */
+export function computeErpAverage(
+  epochs: readonly Float64Array[],
+  opts: ErpOptions,
+  counts: { totalEvents?: number; skippedBoundary?: number; truncated?: boolean } = {},
+): ErpResult {
+  const fs = opts.fs;
+  const preSec = Number.isFinite(opts.preSec) && (opts.preSec ?? 0) >= 0 ? (opts.preSec ?? 0.2) : 0.2;
+  const postSec = Number.isFinite(opts.postSec) && (opts.postSec ?? 0) > 0 ? (opts.postSec ?? 0.8) : 0.8;
+  const rejectUv = Number.isFinite(opts.rejectPeakToPeakUv) ? Math.max(0, opts.rejectPeakToPeakUv ?? 150) : 150;
+  const nPre = Math.max(0, Math.round(preSec * (fs > 0 ? fs : 0)));
+  const nPost = Math.max(0, Math.round(postSec * (fs > 0 ? fs : 0)));
+  const nSamples = fs > 0 ? nPre + nPost + 1 : 0;
+
+  let skippedBoundary = Math.max(0, counts.skippedBoundary ?? 0);
+  const truncated = Boolean(counts.truncated);
+  const totalEvents = Math.max(epochs.length + skippedBoundary, counts.totalEvents ?? epochs.length + skippedBoundary);
+
+  const emptyResult = (reason: string, rejectedArtifact = 0): ErpResult => ({
+    available: false,
+    reason,
+    fs,
+    preSec,
+    postSec,
+    nPre,
+    nPost,
+    timesMs: new Float64Array(0),
+    meanUv: new Float64Array(0),
+    semUv: new Float64Array(0),
+    totalEvents,
+    acceptedEpochs: 0,
+    rejectedArtifact,
+    skippedBoundary,
+    truncated,
+    peakLatencyMs: 0,
+    peakAmplitudeUv: 0,
+  });
+
+  if (!(fs > 0) || nSamples < 3) {
+    return emptyResult("Invalid sample rate or epoch window for ERP averaging.");
+  }
+
+  const baseStartSec = opts.baselineStartSec !== undefined && Number.isFinite(opts.baselineStartSec)
+    ? opts.baselineStartSec
+    : -preSec;
+  const baseEndSec = opts.baselineEndSec !== undefined && Number.isFinite(opts.baselineEndSec)
+    ? opts.baselineEndSec
+    : 0;
+  const b0 = Math.max(0, Math.min(nSamples, nPre + Math.round(baseStartSec * fs)));
+  const b1 = Math.max(b0, Math.min(nSamples, nPre + Math.round(baseEndSec * fs)));
+
+  const sum = new Float64Array(nSamples);
+  const sumSq = new Float64Array(nSamples);
+  const scratch = new Float64Array(nSamples);
+
+  let acceptedEpochs = 0;
+  let rejectedArtifact = 0;
+
+  for (const ep of epochs) {
+    if (!ep || ep.length !== nSamples) {
+      skippedBoundary++;
+      continue;
+    }
+    let allFinite = true;
+    for (let k = 0; k < nSamples; k++) {
+      if (!Number.isFinite(ep[k])) {
+        allFinite = false;
+        break;
+      }
+    }
+    if (!allFinite) {
+      skippedBoundary++;
+      continue;
+    }
+
+    let baseMean = 0;
+    if (b1 > b0) {
+      for (let k = b0; k < b1; k++) baseMean += ep[k];
+      baseMean /= b1 - b0;
+    }
+
+    let mn = Infinity;
+    let mx = -Infinity;
+    for (let k = 0; k < nSamples; k++) {
+      const v = ep[k] - baseMean;
+      scratch[k] = v;
+      if (v < mn) mn = v;
+      if (v > mx) mx = v;
+    }
+
+    if (rejectUv > 0 && mx - mn > rejectUv) {
+      rejectedArtifact++;
+      continue;
+    }
+
+    for (let k = 0; k < nSamples; k++) {
+      const v = scratch[k];
+      sum[k] += v;
+      sumSq[k] += v * v;
+    }
+    acceptedEpochs++;
+  }
+
+  if (acceptedEpochs === 0) {
+    const detail = totalEvents === 0
+      ? "No matching events found for ERP averaging."
+      : `0/${totalEvents} epochs accepted (${rejectedArtifact} rejected > ${rejectUv} µV, ${skippedBoundary} out-of-bounds/discontinuous).`;
+    return emptyResult(detail, rejectedArtifact);
+  }
+
+  const timesMs = new Float64Array(nSamples);
+  const meanUv = new Float64Array(nSamples);
+  const semUv = new Float64Array(nSamples);
+
+  let peakIdx = nPre;
+  let peakAbs = -1;
+  for (let k = 0; k < nSamples; k++) {
+    const tMs = ((k - nPre) / fs) * 1000;
+    timesMs[k] = tMs;
+    const m = sum[k] / acceptedEpochs;
+    meanUv[k] = m;
+    const varPop = Math.max(0, sumSq[k] / acceptedEpochs - m * m);
+    semUv[k] = acceptedEpochs > 1 ? Math.sqrt(varPop / acceptedEpochs) : 0;
+    if (k >= nPre) {
+      const absV = Math.abs(m);
+      if (absV > peakAbs) {
+        peakAbs = absV;
+        peakIdx = k;
+      }
+    }
+  }
+
+  return {
+    available: true,
+    fs,
+    preSec,
+    postSec,
+    nPre,
+    nPost,
+    timesMs,
+    meanUv,
+    semUv,
+    totalEvents,
+    acceptedEpochs,
+    rejectedArtifact,
+    skippedBoundary,
+    truncated,
+    peakLatencyMs: timesMs[peakIdx] ?? 0,
+    peakAmplitudeUv: meanUv[peakIdx] ?? 0,
+  };
+}

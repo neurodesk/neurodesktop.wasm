@@ -51,6 +51,13 @@ export const TUTORIALS: TutorialSpec[] = [
     description: "Run a local ONNX Runtime Web model on a synthetic 3D brain volume via lmLite (threaded WASM/WebGPU), save the output NIfTI straight to /data, and view inline with NiiVue.",
     kernel: "python",
   },
+  {
+    id: "bids-cohort-qc-group",
+    filename: "07_bids_cohort_qc_group.ipynb",
+    title: "BIDS Cohort QC & Group ROI Summary (Pyodide)",
+    description: "Build a deterministic offline 3-subject BIDS dataset with participants.tsv, aligned masks, and committed qc_ratings.tsv, then aggregate ROI stats and run group comparisons in SciPy.",
+    kernel: "python",
+  },
 ];
 
 function nbCell(type: "markdown" | "code", source: string) {
@@ -366,6 +373,97 @@ if RUN_ONLINE_EMBEDDER:
     await embedder.dispose()
 if not RUN_ONLINE_MODEL and not RUN_ONLINE_EMBEDDER:
     print("Set RUN_ONLINE_MODEL = True (~4.2 MB BLAST-CT ONNX) or RUN_ONLINE_EMBEDDER = True (~23 MB) to try online models.")`),
+      ]);
+    case "bids-cohort-qc-group":
+      return makeNotebook("python", [
+        nbCell("markdown", `# Tutorial 07 · BIDS Cohort QC & Group ROI Summary (Zero-VM Pyodide)
+
+This 100% offline tutorial demonstrates an end-to-end multi-subject BIDS neuroimaging workflow in the browser:
+1. Create a deterministic 3-subject BIDS dataset under \`/data/cohort_demo\` with \`participants.tsv\`, anatomical NIfTI volumes, aligned binary ROI masks, and a committed \`qc_ratings.tsv\` (including one \`fail\` scan).
+2. Inspect and aggregate the cohort directly in the **Neurodesk Tools → Cohort Summary** workbench (or compute matching population SD \`ddof=0\` & median/IQR metrics in Python below).
+3. Visualize group differences and verify QC exclusion counts with **NumPy**, **SciPy**, and **Matplotlib**.`),
+        nbCell("code", `import os, json
+import numpy as np
+import nibabel as nib
+
+root = "/drive/cohort_demo" if os.path.isdir("/drive") else "cohort_demo"
+os.makedirs(root, exist_ok=True)
+with open(f"{root}/dataset_description.json", "w") as f:
+    json.dump({"Name": "Neurodesk Offline Cohort Demo", "BIDSVersion": "1.9.0"}, f, indent=2)
+
+# Deterministic 3-subject BIDS fixture (2 controls pass, 1 patient passes, 1 patient fails QC)
+subjects = [
+    ("sub-01", "control", 26, 100.0, "pass", "Clean T1w"),
+    ("sub-02", "control", 31, 108.0, "pass", "Good contrast"),
+    ("sub-03", "patient", 29, 134.0, "pass", "Slight motion"),
+    ("sub-04", "patient", 35, 90.0,  "fail", "Severe ringing artifact"),
+]
+with open(f"{root}/participants.tsv", "w") as f:
+    f.write("participant_id\\tgroup\\tage\\n")
+    for sub, grp, age, *_ in subjects:
+        f.write(f"{sub}\\t{grp}\\t{age}\\n")
+
+affine = np.diag([2.0, 2.0, 2.0, 1.0])
+zz, yy, xx = np.ogrid[:16, :16, :16]
+sphere = ((xx - 8) ** 2 + (yy - 8) ** 2 + (zz - 8) ** 2) <= 25
+rng = np.random.default_rng(42)
+
+qc_rows = ["file\\tsubject\\trating\\tnote\\tdims\\tvoxel_mm\\tsize_bytes\\tmtime_ms\\tupdated_at\\tfingerprint\\toverlay_path\\toverlay_fingerprint\\ttsv_format"]
+for sub, grp, age, mean_val, rating, note in subjects:
+    anat_dir = f"{root}/{sub}/anat"
+    os.makedirs(anat_dir, exist_ok=True)
+    vol = np.zeros((16, 16, 16), dtype=np.float32)
+    vol[sphere] = mean_val + rng.normal(0.0, 5.0, size=int(sphere.sum())).astype(np.float32)
+    scan_file = f"{anat_dir}/{sub}_T1w.nii.gz"
+    mask_file = f"{anat_dir}/{sub}_T1w_mask.nii.gz"
+    nib.save(nib.Nifti1Image(vol, affine), scan_file)
+    nib.save(nib.Nifti1Image(sphere.astype(np.uint8), affine), mask_file)
+    st = os.stat(scan_file)
+    rel = f"cohort_demo/{sub}/anat/{sub}_T1w.nii.gz"
+    qc_rows.append(f"{rel}\\t{sub}\\t{rating}\\t{note}\\t16x16x16\\t2x2x2\\t{st.st_size}\\t{int(st.st_mtime * 1000)}\\t2026-01-01T00:00:00Z\\t\\t\\t\\tspreadsheet-v1")
+
+with open(f"{root}/qc_ratings.tsv", "w") as f:
+    f.write("\\n".join(qc_rows) + "\\n")
+
+print(f"Created 4-subject BIDS cohort fixture in {root} (3 pass, 1 QC fail).")
+print("Tip: Open Neurodesk Tools -> Cohort Summary, select cohort_demo, and click Run Summary!")`),
+        nbCell("code", `import numpy as np
+import nibabel as nib
+from scipy import stats
+import matplotlib.pyplot as plt
+
+root = "/drive/cohort_demo" if os.path.isdir("/drive") else "cohort_demo"
+rows = []
+with open(f"{root}/participants.tsv") as f:
+    p_hdr = f.readline().strip().split("\\t")
+    p_map = {ln.split("\\t")[0]: dict(zip(p_hdr, ln.strip().split("\\t"))) for ln in f if ln.strip()}
+
+with open(f"{root}/qc_ratings.tsv") as f:
+    q_hdr = f.readline().strip().split("\\t")
+    q_rows = [dict(zip(q_hdr, ln.strip().split("\\t"))) for ln in f if ln.strip()]
+
+for qr in q_rows:
+    sub = qr["subject"]
+    if qr["rating"] == "fail":
+        print(f"Excluding {sub} (QC fail: {qr['note']})")
+        continue
+    img = nib.load(f"{root}/{sub}/anat/{sub}_T1w.nii.gz", mmap=False)
+    msk = nib.load(f"{root}/{sub}/anat/{sub}_T1w_mask.nii.gz", mmap=False)
+    assert img.shape == msk.shape and np.allclose(img.affine, msk.affine, atol=1e-3)
+    vals = img.get_fdata()[msk.get_fdata() > 0]
+    q25, med, q75 = np.percentile(vals, [25, 50, 75])
+    vol_mm3 = int(vals.size) * abs(float(np.linalg.det(img.affine[:3, :3])))
+    rows.append((sub, p_map[sub]["group"], vol_mm3, float(np.mean(vals)), float(np.std(vals, ddof=0)), float(med), float(q75 - q25)))
+
+for sub, grp, vol_mm3, m, sd, med, iqr in rows:
+    print(f"{sub} ({grp:7s}): vol={vol_mm3:.1f} mm3 | mean={m:.2f} | std(ddof=0)={sd:.2f} | median={med:.2f} | IQR={iqr:.2f}")
+
+fig, ax = plt.subplots(figsize=(6, 3.2))
+ax.bar([r[0] for r in rows], [r[3] for r in rows], yerr=[r[4] for r in rows], capsize=4)
+ax.set_ylabel("Mean ROI Intensity (a.u.)")
+ax.set_title("QC-Filtered BIDS Cohort ROI Means (± population SD)")
+plt.tight_layout()
+plt.show()`),
       ]);
     default:
       throw new Error(`Unknown tutorial "${id}"`);

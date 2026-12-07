@@ -77,6 +77,8 @@ class NeurodeskBidsPanel extends Widget {
   private readonly _localResultsEl: HTMLDivElement;
 
   private readonly _datasetHeader: HTMLElement;
+  private readonly _openNeuroPrefixInput: HTMLInputElement;
+  private readonly _openNeuroPrefixBtn: HTMLButtonElement;
   private readonly _subSelect: HTMLSelectElement;
   private readonly _modSelect: HTMLSelectElement;
   private readonly _suffixSelect: HTMLSelectElement;
@@ -89,6 +91,8 @@ class NeurodeskBidsPanel extends Widget {
   private readonly _fileListEl: HTMLDivElement;
 
   private _listing: BridgeOpenNeuroListing | undefined;
+  private _openNeuroDatasetId = "";
+  private _openNeuroLoadSeq = 0;
   private _openNeuroPlan: BridgeBidsSubsetPlan | undefined;
   private _openNeuroPlanSeq = 0;
   private _s3Listing: BridgePublicS3Listing | undefined;
@@ -295,6 +299,9 @@ class NeurodeskBidsPanel extends Widget {
     backBtn.textContent = "← Datasets";
     backBtn.style.cssText = BTN_CSS;
     backBtn.addEventListener("click", () => {
+      this._openNeuroLoadSeq++;
+      this._openNeuroDatasetId = "";
+      this._openNeuroPrefixInput.value = "";
       this._listing = undefined;
       this._filesWrap.style.display = "none";
       this._resultsEl.style.display = "flex";
@@ -302,6 +309,31 @@ class NeurodeskBidsPanel extends Widget {
     this._datasetHeader = document.createElement("strong");
     this._datasetHeader.style.cssText = "font-size:12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;";
     backRow.append(backBtn, this._datasetHeader);
+
+    const prefixRow = document.createElement("div");
+    prefixRow.style.cssText = "display:flex;gap:4px;";
+    this._openNeuroPrefixInput = document.createElement("input");
+    this._openNeuroPrefixInput.type = "text";
+    this._openNeuroPrefixInput.placeholder = "Optional S3 prefix (e.g. sub-01 or sub-01/ses-01)";
+    this._openNeuroPrefixInput.setAttribute("aria-label", "OpenNeuro S3 prefix");
+    this._openNeuroPrefixInput.setAttribute("data-testid", "nd-openneuro-prefix-input");
+    this._openNeuroPrefixInput.style.cssText = `${INPUT_CSS}flex:1;min-width:0;font-size:11px;`;
+    this._openNeuroPrefixInput.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" && this._openNeuroDatasetId) {
+        void this._openDataset(this._openNeuroDatasetId, this._openNeuroPrefixInput.value);
+      }
+    });
+    this._openNeuroPrefixBtn = document.createElement("button");
+    this._openNeuroPrefixBtn.type = "button";
+    this._openNeuroPrefixBtn.textContent = "Load Prefix";
+    this._openNeuroPrefixBtn.setAttribute("data-testid", "nd-openneuro-prefix-btn");
+    this._openNeuroPrefixBtn.style.cssText = BTN_CSS;
+    this._openNeuroPrefixBtn.addEventListener("click", () => {
+      if (this._openNeuroDatasetId) {
+        void this._openDataset(this._openNeuroDatasetId, this._openNeuroPrefixInput.value);
+      }
+    });
+    prefixRow.append(this._openNeuroPrefixInput, this._openNeuroPrefixBtn);
 
     const filters = document.createElement("div");
     filters.style.cssText = "display:flex;gap:4px;";
@@ -366,7 +398,7 @@ class NeurodeskBidsPanel extends Widget {
     this._fileListEl = document.createElement("div");
     this._fileListEl.style.cssText = "display:flex;flex-direction:column;gap:4px;";
 
-    this._filesWrap.append(backRow, filters, this._fileFilter, this._subsetBox, this._fileListEl);
+    this._filesWrap.append(backRow, prefixRow, filters, this._fileFilter, this._subsetBox, this._fileListEl);
     body.append(this._resultsEl, this._filesWrap, this._s3ResultsEl, this._zenodoResultsEl, this._localResultsEl);
 
     this.node.append(top, body);
@@ -1198,19 +1230,31 @@ class NeurodeskBidsPanel extends Widget {
       openBtn.type = "button";
       openBtn.textContent = "Browse Files";
       openBtn.style.cssText = `${BTN_CSS}align-self:flex-start;margin-top:2px;`;
-      openBtn.addEventListener("click", () => void this._openDataset(ds.id));
+      openBtn.addEventListener("click", () => {
+        this._openNeuroPrefixInput.value = "";
+        void this._openDataset(ds.id, "");
+      });
 
       card.append(topRow, nameEl, openBtn);
       this._resultsEl.append(card);
     }
   }
 
-  private async _openDataset(id: string): Promise<void> {
-    this._statusEl.textContent = `Listing OpenNeuro S3 files for ${id}…`;
+  private async _openDataset(id: string, rawPrefix = ""): Promise<void> {
+    const seq = ++this._openNeuroLoadSeq;
+    const trimmedPrefix = rawPrefix.trim();
+    this._openNeuroDatasetId = id;
+    this._openNeuroPrefixBtn.disabled = true;
+    this._statusEl.textContent = trimmedPrefix
+      ? `Listing OpenNeuro S3 files for ${id}/${trimmedPrefix}…`
+      : `Listing OpenNeuro S3 files for ${id}…`;
     try {
-      const listing = await getBridge().listOpenNeuroDataset(id);
+      const listing = await getBridge().listOpenNeuroDataset(id, trimmedPrefix);
+      if (seq !== this._openNeuroLoadSeq) return;
       this._listing = listing;
-      this._datasetHeader.textContent = `${listing.id} (${listing.files.length}${listing.truncated ? "+" : ""} files)`;
+      this._openNeuroPrefixInput.value = listing.prefix ?? trimmedPrefix;
+      const prefixLabel = listing.prefix ? `/${listing.prefix}` : "";
+      this._datasetHeader.textContent = `${listing.id}${prefixLabel} (${listing.files.length}${listing.truncated ? "+" : ""} files)`;
 
       this._subSelect.replaceChildren();
       const allSub = document.createElement("option");
@@ -1243,11 +1287,18 @@ class NeurodeskBidsPanel extends Widget {
       this._subsetPostBar.style.display = "none";
       this._openNeuroPlan = undefined;
       this._syncModeUi();
-      this._statusEl.textContent = `Loaded ${listing.id} (${listing.subjects.length} subjects).`;
+      this._statusEl.textContent = listing.truncated
+        ? `Loaded ${listing.id}${prefixLabel} (truncated at ${listing.files.length} files — enter a subject/path prefix above to narrow).`
+        : `Loaded ${listing.id}${prefixLabel} (${listing.subjects.length} subjects).`;
       this._renderFiles();
       void this._refreshOpenNeuroSubsetPlan();
     } catch (err) {
+      if (seq !== this._openNeuroLoadSeq) return;
       this._statusEl.textContent = `Could not list ${id}: ${errorMessage(err)}`;
+    } finally {
+      if (seq === this._openNeuroLoadSeq) {
+        this._openNeuroPrefixBtn.disabled = false;
+      }
     }
   }
 

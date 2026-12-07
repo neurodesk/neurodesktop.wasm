@@ -1,6 +1,9 @@
 import { Niivue, SLICE_TYPE } from "@niivue/niivue";
 import {
   computeDrawnRoiStats,
+  computeMultiLabelRoiStats,
+  computeRobustWindowRange,
+  formatMultiLabelRoiCsv,
   parseRawNiftiScaling,
   rasVoxelToNativeIjk,
   renderTimeSeriesSvg,
@@ -8,6 +11,7 @@ import {
   spatialUnitToMm,
   type IntensityScaling,
   type NiiVueVolumeLike,
+  type RobustWindowRange,
   type RoiStats,
   type VoxelTimeSeries,
 } from "./analysis.ts";
@@ -51,6 +55,10 @@ export interface NiivueHostIO {
   writeFile?: (path: string, bytes: Uint8Array) => Promise<void>;
   uniquePath?: (dir: string, name: string) => Promise<string>;
   listFiles?: (dir: string) => Promise<{ name: string; path: string; dir: boolean }[]>;
+  runNiimathQuickOp?: (
+    srcPath: string,
+    op: "smooth2mm" | "otsuMask" | "inm1000",
+  ) => Promise<{ op: string; inputPath: string; outputPath: string; bytes: number; colormap: string; opacity: number }>;
   syncBus?: CrosshairSyncBus;
 }
 
@@ -96,12 +104,15 @@ export interface NiivueController {
   setOpacity: (opacity: number) => void;
   setActiveLayer: (index: number) => void;
   setWindowRange: (calMin: number, calMax: number) => void;
+  autoWindowRange: () => RobustWindowRange | undefined;
   setFrame4D: (frame: number) => void;
   setCinePlayback: (playing: boolean, fps?: number) => void;
   setDrawing: (enabled: boolean, penValue?: number) => void;
   undoDrawing: () => void;
   drawRoiVoxel: (rx: number, ry: number, rz: number, penValue?: number) => void;
   getRoiStats: (label?: number) => RoiStats | undefined;
+  getMultiLabelRoiStats: () => RoiStats[];
+  runQuickOp: (op: "smooth2mm" | "otsuMask" | "inm1000") => Promise<{ outputPath: string; bytes: number }>;
   getTimeSeries: (voxRAS?: [number, number, number]) => VoxelTimeSeries | undefined;
   setCrosshairSync: (enabled: boolean) => void;
   setCrosshairMM: (mm: [number, number, number]) => void;
@@ -196,6 +207,8 @@ export function createNiivueViewer(
   let opacityInput: HTMLInputElement | undefined;
   let minInput: HTMLInputElement | undefined;
   let maxInput: HTMLInputElement | undefined;
+  let autoWinBtn: HTMLButtonElement | undefined;
+  let quickOpSelect: HTMLSelectElement | undefined;
   let frameWrap: HTMLLabelElement | undefined;
   let frameInput: HTMLInputElement | undefined;
   let frameLabel: HTMLSpanElement | undefined;
@@ -292,7 +305,13 @@ export function createNiivueViewer(
     maxInput.placeholder = "max";
     maxInput.step = "any";
     maxInput.setAttribute("aria-label", "Window max");
-    winWrap.append("Min", minInput, "Max", maxInput);
+    autoWinBtn = document.createElement("button");
+    autoWinBtn.type = "button";
+    autoWinBtn.className = "nv-btn";
+    autoWinBtn.textContent = "Auto 2–98%";
+    autoWinBtn.title = "Set robust 2nd–98th percentile intensity window (excluding >30% zero background)";
+    autoWinBtn.setAttribute("data-testid", "nv-auto-window");
+    winWrap.append("Min", minInput, "Max", maxInput, autoWinBtn);
     bar.append(winWrap);
 
     frameWrap = document.createElement("label");
@@ -433,6 +452,21 @@ export function createNiivueViewer(
       bar.append(loadSceneBtn);
     }
 
+    if (io.runNiimathQuickOp) {
+      quickOpSelect = document.createElement("select");
+      quickOpSelect.className = "nv-select";
+      quickOpSelect.title = "Zero-VM WASM niimath quick op on current workspace volume";
+      quickOpSelect.setAttribute("aria-label", "WASM Quick Op");
+      quickOpSelect.setAttribute("data-testid", "nv-quick-op");
+      quickOpSelect.append(
+        new Option("WASM Op…", ""),
+        new Option("Smooth 2mm", "smooth2mm"),
+        new Option("Otsu Mask", "otsuMask"),
+        new Option("Intensity Norm (1000)", "inm1000"),
+      );
+      bar.append(quickOpSelect);
+    }
+
     shotBtn = document.createElement("button");
     shotBtn.type = "button";
     shotBtn.className = "nv-btn";
@@ -570,44 +604,122 @@ export function createNiivueViewer(
     return computeDrawnRoiStats(bg, nv.drawBitmap, targetLabel, backgroundFrame4D(), volumeScaling.get(bg.id));
   }
 
+  function getMultiLabelRoiStats(): RoiStats[] {
+    if (disposed || !ready || !nv.volumes.length) return [];
+    const bg = nv.volumes[0] as unknown as NiiVueVolumeLike;
+    return computeMultiLabelRoiStats(bg, nv.drawBitmap, backgroundFrame4D(), volumeScaling.get(bg.id));
+  }
+
+  function autoWindowRange(): RobustWindowRange | undefined {
+    if (disposed || !ready || !nv.volumes.length) return undefined;
+    const idx = activeVolumeIndex();
+    if (idx < 0) return undefined;
+    const vol = nv.volumes[idx] as unknown as NiiVueVolumeLike;
+    const frame = Math.max(0, Math.min(nv.getFrame4D(vol.id) || 0, Math.max(1, vol.nFrame4D ?? 1) - 1));
+    const range = computeRobustWindowRange(vol, frame, volumeScaling.get(vol.id));
+    if (!range) return undefined;
+    setWindowRange(range.calMin, range.calMax);
+    showBanner(
+      `Auto window (2–98%): [${range.calMin.toPrecision(4)}, ${range.calMax.toPrecision(4)}]${range.excludedZeros ? " (bg zeros excluded)" : ""}`,
+      false,
+      3000,
+    );
+    return range;
+  }
+
+  async function runQuickOp(op: "smooth2mm" | "otsuMask" | "inm1000"): Promise<{ outputPath: string; bytes: number }> {
+    if (disposed || !ready || !nv.volumes.length) throw new Error("Viewer is not ready.");
+    if (!io.runNiimathQuickOp) throw new Error("WASM niimath quick ops are unavailable in this context.");
+    const bgId = nv.volumes[0]?.id;
+    const bgPath = bgId ? volumeWorkspacePaths.get(bgId) : undefined;
+    if (!bgPath) {
+      throw new Error("WASM quick ops require a local /data workspace NIfTI volume (not a remote URL).");
+    }
+    showBanner(`Running zero-VM WASM niimath (${op}) on /data/${bgPath}…`);
+    const res = await io.runNiimathQuickOp(bgPath, op);
+    if (disposed) return { outputPath: res.outputPath, bytes: res.bytes };
+    await addOverlay({
+      path: res.outputPath,
+      colormap: res.colormap,
+      opacity: res.opacity,
+    });
+    showBanner(`WASM niimath wrote /data/${res.outputPath} (${(res.bytes / 1024).toFixed(1)} KiB) and loaded overlay.`, false, 5000);
+    return { outputPath: res.outputPath, bytes: res.bytes };
+  }
+
   function refreshRoiStatsPanel(): void {
     if (!showRoiStats || disposed || !ready) return;
-    const stats = getRoiStats();
+    const allRows = getMultiLabelRoiStats();
     const bg = nv.volumes[0];
     const bgFrame = backgroundFrame4D();
     const layerTag = nv.volumes.length > 1 && bg?.name ? ` · ${bg.name}` : "";
     roiStatsEl.replaceChildren();
-    if (!stats || stats.voxelCount === 0) {
+    if (!allRows.length) {
       const lbl = currentPenValue > 0 ? `label ${currentPenValue}` : "any label";
       roiStatsEl.textContent = `ROI (${lbl}${layerTag}, frame ${bgFrame}): no drawn voxels yet`;
       return;
     }
-    const labelName = stats.label > 0 ? `Label ${stats.label}` : "All labels";
-    const items = [
-      `ROI ${labelName}${layerTag} (frame ${stats.frame})`,
-      `voxels: ${stats.voxelCount.toLocaleString()}`,
-      `vol: ${stats.volumeMm3.toFixed(2)} mm³`,
-    ];
-    if (stats.finiteCount > 0) {
-      items.push(
-        `mean: ${stats.mean.toPrecision(4)}`,
-        `SD: ${stats.std.toPrecision(4)}`,
-        `range: [${stats.min.toPrecision(4)}, ${stats.max.toPrecision(4)}]`,
-      );
-      if (stats.finiteCount < stats.voxelCount) {
-        items.push(`finite: ${stats.finiteCount}/${stats.voxelCount}`);
+
+    if (allRows.length === 1) {
+      const stats = allRows[0];
+      const items = [
+        `ROI Label ${stats.label}${layerTag} (frame ${stats.frame})`,
+        `voxels: ${stats.voxelCount.toLocaleString()}`,
+        `vol: ${stats.volumeMm3.toFixed(2)} mm³`,
+      ];
+      if (stats.finiteCount > 0) {
+        items.push(
+          `mean: ${stats.mean.toPrecision(4)}`,
+          `SD: ${stats.std.toPrecision(4)}`,
+          `range: [${stats.min.toPrecision(4)}, ${stats.max.toPrecision(4)}]`,
+        );
+        if (stats.finiteCount < stats.voxelCount) {
+          items.push(`finite: ${stats.finiteCount}/${stats.voxelCount}`);
+        }
+        if (bg && volumeScalingUnverified.has(bg.id)) {
+          items.push("scaling unverified");
+        }
+      } else {
+        items.push("no finite intensity values");
       }
-      if (bg && volumeScalingUnverified.has(bg.id)) {
-        items.push("scaling unverified");
+      for (const text of items) {
+        const span = document.createElement("span");
+        span.textContent = text;
+        roiStatsEl.append(span);
       }
     } else {
-      items.push("no finite intensity values");
+      const wrap = document.createElement("div");
+      wrap.style.cssText = "display:flex;flex-direction:column;gap:3px;width:100%;";
+      for (const r of allRows) {
+        const row = document.createElement("div");
+        row.style.cssText = "display:flex;flex-wrap:wrap;gap:8px;font-family:ui-monospace,Menlo,monospace;font-size:11px;";
+        row.textContent =
+          `Label ${r.label}: ${r.voxelCount} vox (${r.volumeMm3.toFixed(1)} mm³) · ` +
+          (r.finiteCount > 0
+            ? `mean ${r.mean.toPrecision(4)} ± ${r.std.toPrecision(4)} [${r.min.toPrecision(4)}, ${r.max.toPrecision(4)}]`
+            : "no finite values");
+        wrap.append(row);
+      }
+      roiStatsEl.append(wrap);
     }
-    for (const text of items) {
-      const span = document.createElement("span");
-      span.textContent = text;
-      roiStatsEl.append(span);
-    }
+
+    const csvBtn = document.createElement("button");
+    csvBtn.type = "button";
+    csvBtn.className = "nv-btn";
+    csvBtn.textContent = "CSV";
+    csvBtn.title = "Export drawn ROI table as CSV";
+    csvBtn.setAttribute("data-testid", "nv-roi-csv");
+    csvBtn.addEventListener("click", () => {
+      const csv = formatMultiLabelRoiCsv(allRows);
+      const blob = new Blob([csv], { type: "text/csv;charset=utf-8" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = "roi_stats.csv";
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    });
+    roiStatsEl.append(csvBtn);
   }
 
   function getTimeSeries(voxRAS?: [number, number, number]): VoxelTimeSeries | undefined {
@@ -1708,6 +1820,22 @@ export function createNiivueViewer(
     setWindowRange(Number(minInput.value), Number(maxInput.value));
   };
   minInput?.addEventListener("change", applyWindow);
+  autoWinBtn?.addEventListener("click", () => {
+    autoWindowRange();
+  });
+  quickOpSelect?.addEventListener("change", () => {
+    const op = quickOpSelect!.value as "smooth2mm" | "otsuMask" | "inm1000" | "";
+    quickOpSelect!.value = "";
+    if (!op) return;
+    quickOpSelect!.disabled = true;
+    void runQuickOp(op)
+      .catch((err) => {
+        showBanner(err instanceof Error ? err.message : String(err), true, 6000);
+      })
+      .finally(() => {
+        if (!disposed && quickOpSelect) quickOpSelect.disabled = false;
+      });
+  });
   maxInput?.addEventListener("change", applyWindow);
   frameInput?.addEventListener("input", () => {
     if (cinePlaying) stopCinePlayback();
@@ -2028,12 +2156,15 @@ export function createNiivueViewer(
     setOpacity,
     setActiveLayer,
     setWindowRange,
+    autoWindowRange,
     setFrame4D,
     setCinePlayback,
     setDrawing,
     undoDrawing,
     drawRoiVoxel,
     getRoiStats,
+    getMultiLabelRoiStats,
+    runQuickOp,
     getTimeSeries,
     setCrosshairSync,
     setCrosshairMM,

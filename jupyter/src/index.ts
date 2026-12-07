@@ -1,6 +1,7 @@
 import type { JupyterFrontEndPlugin } from "@jupyterlab/application";
 import type { ServiceManagerPlugin } from "@jupyterlab/services";
 import { neurodeskBidsPlugin } from "./bids";
+import { neurodeskCohortPlugin } from "./cohort";
 import { neurodeskDicomBidsPlugin } from "./dicom-bids";
 import { drivePlugin } from "./drive";
 import { neurodeskEegPlugin } from "./eeg";
@@ -36,6 +37,7 @@ const plugins: (ServiceManagerPlugin<unknown> | JupyterFrontEndPlugin<unknown>)[
   neurodeskFormsPlugin,
   neurodeskPipelinePlugin,
   neurodeskQcGalleryPlugin,
+  neurodeskCohortPlugin,
   neurodeskWebappsPlugin,
 ];
 

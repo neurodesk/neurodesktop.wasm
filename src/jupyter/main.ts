@@ -21,6 +21,8 @@ import type {
   BridgeScannedDicomSeries,
   BridgeExecuteOptions,
   BridgeKernelHandle,
+  BridgeNiimathQuickOpId,
+  BridgeNiimathQuickOpResult,
   BridgeOpenNeuroDataset,
   BridgeOpenNeuroListing,
   BridgePendingPipeline,
@@ -35,6 +37,7 @@ import type {
   BridgeToolDescriptor,
   BridgeToolRunResult,
   BridgeTutorial,
+  BridgeWorkspaceUsageSummary,
   BridgeZenodoListing,
   BridgeZenodoRecord,
   CatalogTool,
@@ -70,6 +73,7 @@ import {
   downloadZenodoFile,
   listPublicS3Bucket,
   listZenodoRecordFiles,
+  resolvePublicS3DestPath,
   searchZenodoRecords,
 } from "./connectors.ts";
 import { downloadOpenNeuroFile, listOpenNeuroDataset, searchOpenNeuro } from "./openneuro.ts";
@@ -117,6 +121,21 @@ addViewSwitcher(headerLeft, "jupyter", $("h1"), {
   beforeNavigate: () => opfs.beforeNavigate(),
 });
 const dirMtimes = new Map<string, number>();
+const activeBusyPaths = new Map<string, number>();
+
+function trackBusyPath(rawPath: string): () => void {
+  const clean = rawPath.replace(/^\/+|\/+$/g, "");
+  if (!clean) return () => {};
+  activeBusyPaths.set(clean, (activeBusyPaths.get(clean) ?? 0) + 1);
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    const prev = activeBusyPaths.get(clean) ?? 0;
+    if (prev <= 1) activeBusyPaths.delete(clean);
+    else activeBusyPaths.set(clean, prev - 1);
+  };
+}
 const mountListeners = new Set<(folderName: string) => void>();
 const crosshairListeners = new Set<(msg: BridgeCrosshairSyncMessage) => void>();
 const activeKernels = new Set<PythonKernel>();
@@ -800,6 +819,53 @@ const bridge: NeurodeskBridge = {
     return getStorageSummary(repository, opfs, activeDiskCache);
   },
 
+  async probeOpfsLockStatus(): Promise<{ opfsState: BridgeStorageSummary["opfsState"]; writerLockAvailable: boolean }> {
+    const writerLockAvailable = opfs.state() === "readonly"
+      ? await opfs.probeWriterLockAvailable()
+      : false;
+    return { opfsState: opfs.state(), writerLockAvailable };
+  },
+
+  async workspaceUsage(): Promise<BridgeWorkspaceUsageSummary> {
+    const { inspectWorkspaceUsage } = await import("../storage/workspace-usage.ts");
+    return inspectWorkspaceUsage(workspace, {
+      isReadonlyTab: opfs.isReadOnly(),
+      busyPaths: new Set(activeBusyPaths.keys()),
+    });
+  },
+
+  async deleteWorkspaceEntry(
+    path: string,
+    expectedBytes: number,
+    expectedMtimeMs: number,
+  ): Promise<{ deleted: boolean; path: string; freedBytes: number }> {
+    const { deleteWorkspaceEntrySafe } = await import("../storage/workspace-usage.ts");
+    const res = await deleteWorkspaceEntrySafe(workspace, {
+      path,
+      expectedBytes,
+      expectedMtimeMs,
+      isReadonlyTab: opfs.isReadOnly(),
+      busyPaths: new Set(activeBusyPaths.keys()),
+    });
+    deleteDirMtimes(res.path);
+    return res;
+  },
+
+  async runNiimathQuickOp(
+    srcPath: string,
+    op: BridgeNiimathQuickOpId,
+  ): Promise<BridgeNiimathQuickOpResult> {
+    const { runNiimathQuickOp } = await import("./niimath-ops.ts");
+    const releaseBusy = trackBusyPath(srcPath);
+    try {
+      return await runNiimathQuickOp(workspace, srcPath, op, {
+        isReadonlyTab: opfs.isReadOnly(),
+      });
+    } finally {
+      releaseBusy();
+    }
+  },
+
   async setPersistData(enabled: boolean): Promise<BridgeStorageSummary> {
     if (enabled) {
       await opfs.enableAndSync();
@@ -913,8 +979,15 @@ const bridge: NeurodeskBridge = {
     return draft;
   },
 
-  convertDicomInWorkspace(path: string, outputDir?: string): Promise<BridgeDicomResult> {
-    return convertDicomInWorkspace(workspace, path, outputDir);
+  async convertDicomInWorkspace(path: string, outputDir?: string): Promise<BridgeDicomResult> {
+    const releaseIn = trackBusyPath(path);
+    const releaseOut = outputDir ? trackBusyPath(outputDir) : () => {};
+    try {
+      return await convertDicomInWorkspace(workspace, path, outputDir);
+    } finally {
+      releaseOut();
+      releaseIn();
+    }
   },
 
   pickAndConvertDicoms(folderMode = true): Promise<BridgeDicomResult | undefined> {
@@ -956,7 +1029,12 @@ const bridge: NeurodeskBridge = {
 
   async commitDicomBidsImport(config: BridgeDicomBidsImportConfig): Promise<BridgeDicomBidsCommitResult> {
     const { commitDicomBidsImport } = await import("./dicom-bids.ts");
-    return commitDicomBidsImport(workspace, config);
+    const releaseDest = trackBusyPath(config.datasetDir);
+    try {
+      return await commitDicomBidsImport(workspace, config);
+    } finally {
+      releaseDest();
+    }
   },
 
   async listeningPorts(): Promise<number[]> {
@@ -983,11 +1061,11 @@ const bridge: NeurodeskBridge = {
     return searchOpenNeuro(query);
   },
 
-  listOpenNeuroDataset(id: string): Promise<BridgeOpenNeuroListing> {
-    return listOpenNeuroDataset(id);
+  listOpenNeuroDataset(id: string, prefix?: string): Promise<BridgeOpenNeuroListing> {
+    return listOpenNeuroDataset(id, undefined, prefix);
   },
 
-  downloadOpenNeuroFile(
+  async downloadOpenNeuroFile(
     id: string,
     relPath: string,
     s3Key?: string,
@@ -996,10 +1074,15 @@ const bridge: NeurodeskBridge = {
   ): Promise<string> {
     const controller = new AbortController();
     registerCancel?.(() => controller.abort());
-    return downloadOpenNeuroFile(workspace, id, relPath, s3Key, {
-      signal: controller.signal,
-      onProgress,
-    });
+    const releaseBusy = trackBusyPath(`${id}/${relPath}`);
+    try {
+      return await downloadOpenNeuroFile(workspace, id, relPath, s3Key, {
+        signal: controller.signal,
+        onProgress,
+      });
+    } finally {
+      releaseBusy();
+    }
   },
 
   publicS3Presets(): BridgePublicS3Preset[] {
@@ -1010,7 +1093,7 @@ const bridge: NeurodeskBridge = {
     return listPublicS3Bucket(bucketUrl, prefix);
   },
 
-  downloadPublicS3File(
+  async downloadPublicS3File(
     bucketUrl: string,
     key: string,
     destPath?: string,
@@ -1019,10 +1102,16 @@ const bridge: NeurodeskBridge = {
   ): Promise<string> {
     const controller = new AbortController();
     registerCancel?.(() => controller.abort());
-    return downloadPublicS3File(workspace, bucketUrl, key, destPath, {
-      signal: controller.signal,
-      onProgress,
-    });
+    const busyTarget = resolvePublicS3DestPath(bucketUrl, key, destPath);
+    const releaseBusy = trackBusyPath(busyTarget);
+    try {
+      return await downloadPublicS3File(workspace, bucketUrl, key, destPath, {
+        signal: controller.signal,
+        onProgress,
+      });
+    } finally {
+      releaseBusy();
+    }
   },
 
   async planBidsSubset(
@@ -1042,10 +1131,15 @@ const bridge: NeurodeskBridge = {
     const { downloadBidsSubset } = await import("./bids-subset.ts");
     const controller = new AbortController();
     registerCancel?.(() => controller.abort());
-    return downloadBidsSubset(workspace, request, {
-      signal: controller.signal,
-      onProgress,
-    });
+    const releaseBusy = trackBusyPath(request.destRoot);
+    try {
+      return await downloadBidsSubset(workspace, request, {
+        signal: controller.signal,
+        onProgress,
+      });
+    } finally {
+      releaseBusy();
+    }
   },
 
   searchZenodo(query: string): Promise<BridgeZenodoRecord[]> {
@@ -1056,7 +1150,7 @@ const bridge: NeurodeskBridge = {
     return listZenodoRecordFiles(recordId);
   },
 
-  downloadZenodoFile(
+  async downloadZenodoFile(
     recordId: string,
     filename: string,
     downloadUrl: string,
@@ -1065,10 +1159,15 @@ const bridge: NeurodeskBridge = {
   ): Promise<string> {
     const controller = new AbortController();
     registerCancel?.(() => controller.abort());
-    return downloadZenodoFile(workspace, recordId, filename, downloadUrl, {
-      signal: controller.signal,
-      onProgress,
-    });
+    const releaseBusy = trackBusyPath(`zenodo-${recordId}/${filename}`);
+    try {
+      return await downloadZenodoFile(workspace, recordId, filename, downloadUrl, {
+        signal: controller.signal,
+        onProgress,
+      });
+    } finally {
+      releaseBusy();
+    }
   },
 
   inspectLocalBids(dirPath: string): Promise<BridgeBidsInspection> {
@@ -1210,6 +1309,18 @@ const bridge: NeurodeskBridge = {
       walk(`/${stagedDir}`, "");
       return count;
     };
+
+    const busyReleases: (() => void)[] = [];
+    for (const inp of descriptor.inputs) {
+      if (inp.type !== "File") continue;
+      const raw = values[inp.id];
+      if (typeof raw === "string" && raw.trim()) {
+        busyReleases.push(trackBusyPath(raw));
+      }
+    }
+    for (const out of nonStdoutDeclared) {
+      if (out.path) busyReleases.push(trackBusyPath(out.path));
+    }
 
     try {
       if (stagePrefix && stageOutPrefix) {
@@ -1640,6 +1751,7 @@ const bridge: NeurodeskBridge = {
       aborted: false,
     };
     } finally {
+      for (const rel of busyReleases) rel();
       if (stagePrefix) {
         try {
           workspace.memory.rm(`/${stagePrefix}`, { recursive: true, force: true });

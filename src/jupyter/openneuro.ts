@@ -22,6 +22,8 @@ export interface OpenNeuroFileEntry {
 
 export interface OpenNeuroDatasetListing {
   id: string;
+  /** Normalized folder prefix within the dataset (e.g. `""` or `"sub-01/"`). */
+  prefix: string;
   files: OpenNeuroFileEntry[];
   subjects: string[];
   modalities: string[];
@@ -138,56 +140,123 @@ export async function searchOpenNeuro(query: string): Promise<OpenNeuroDatasetSu
 }
 
 /**
- * Lists files in a public OpenNeuro BIDS dataset directly from OpenNeuro's CORS-enabled S3 bucket.
+ * Validates and normalizes an optional OpenNeuro S3 path prefix (e.g. `"sub-01"` -> `"sub-01/"`).
+ * Rejects path traversal, leading slashes, backslashes, and NUL bytes, and snaps non-empty
+ * prefixes to a folder boundary (`trailing "/"`) so `"sub-01"` never matches `"sub-010/"`.
  */
-export async function listOpenNeuroDataset(datasetId: string, maxFiles = 1500): Promise<OpenNeuroDatasetListing> {
+export function normalizeOpenNeuroPrefix(rawPrefix: string): string {
+  const trimmed = rawPrefix.trim();
+  if (!trimmed) return "";
+  if (trimmed.includes("\0") || trimmed.startsWith("/") || trimmed.includes("\\")) {
+    throw new Error(`Invalid OpenNeuro prefix "${rawPrefix}".`);
+  }
+  const clean: string[] = [];
+  for (const part of trimmed.split("/")) {
+    if (!part) continue;
+    if (part === "." || part === "..") {
+      throw new Error(`Invalid OpenNeuro prefix "${rawPrefix}".`);
+    }
+    clean.push(part);
+  }
+  return clean.length ? `${clean.join("/")}/` : "";
+}
+
+/**
+ * Lists files in a public OpenNeuro BIDS dataset directly from OpenNeuro's CORS-enabled S3 bucket.
+ * When `rawPrefix` is supplied (e.g. `"sub-01"` or `"sub-01/ses-01"`), lists that subtree and also
+ * performs non-recursive (`delimiter=/`) ancestor directory listings from the dataset root down to
+ * the prefix's parent so BIDS inheritance sidecars (`dataset_description.json`, `participants.tsv`,
+ * `*_sessions.tsv`, inherited `*.json`) are preserved without hitting the >1,500-file truncation cap.
+ */
+export async function listOpenNeuroDataset(
+  datasetId: string,
+  maxFiles = 1500,
+  rawPrefix = "",
+): Promise<OpenNeuroDatasetListing> {
   const id = validateDatasetId(datasetId);
-  const files: OpenNeuroFileEntry[] = [];
+  const subPrefix = normalizeOpenNeuroPrefix(rawPrefix);
+  const datasetRootPrefix = `${id}/`;
+  const byPath = new Map<string, OpenNeuroFileEntry>();
   const subjects = new Set<string>();
   const modalities = new Set<string>();
-  let token = "";
   let truncated = false;
 
-  const prefix = `${id}/`;
-  do {
-    const params = new URLSearchParams({ "list-type": "2", prefix });
-    if (token) params.set("continuation-token", token);
-    const resp = await fetch(`${OPENNEURO_S3}?${params}`);
-    if (!resp.ok) throw new Error(`OpenNeuro S3 returned HTTP ${resp.status} for ${id}`);
-    const xml = await resp.text();
-    for (const [, body] of xml.matchAll(/<Contents>([\s\S]*?)<\/Contents>/g)) {
-      const key = decodeXml(/<Key>([\s\S]*?)<\/Key>/.exec(body)?.[1] ?? "");
-      if (!key.startsWith(prefix)) continue;
-      const size = Number(/<Size>(\d+)<\/Size>/.exec(body)?.[1] ?? 0);
-      const rawPath = key.slice(prefix.length);
-      if (!rawPath || rawPath.endsWith("/")) continue;
-      const safePath = safeDatasetPath(rawPath);
-      if (!safePath) continue;
-      const subMatch = /^(sub-[^/]+)\//.exec(safePath);
-      const modMatch = /(?:^|\/)(anat|func|dwi|fmap|perf|eeg|meg|ieeg|pet|beh)\//.exec(safePath);
-      if (subMatch) subjects.add(subMatch[1]);
-      if (modMatch) modalities.add(modMatch[1]);
-      files.push({
-        path: safePath,
-        s3Key: rawPath,
-        size,
-        subject: subMatch?.[1],
-        modality: modMatch?.[1],
-      });
-      if (files.length >= maxFiles) {
+  const listS3Prefix = async (
+    s3Prefix: string,
+    opts: { delimiter?: string; limit: number },
+  ): Promise<void> => {
+    let token = "";
+    let fetched = 0;
+    do {
+      const params = new URLSearchParams({ "list-type": "2", prefix: s3Prefix });
+      if (opts.delimiter) params.set("delimiter", opts.delimiter);
+      if (token) params.set("continuation-token", token);
+      const resp = await fetch(`${OPENNEURO_S3}?${params}`);
+      if (!resp.ok) throw new Error(`OpenNeuro S3 returned HTTP ${resp.status} for ${id}`);
+      const xml = await resp.text();
+      let hitLimit = false;
+      for (const [, body] of xml.matchAll(/<Contents>([\s\S]*?)<\/Contents>/g)) {
+        const key = decodeXml(/<Key>([\s\S]*?)<\/Key>/.exec(body)?.[1] ?? "");
+        if (!key.startsWith(datasetRootPrefix)) continue;
+        const size = Number(/<Size>(\d+)<\/Size>/.exec(body)?.[1] ?? 0);
+        const rawPath = key.slice(datasetRootPrefix.length);
+        if (!rawPath || rawPath.endsWith("/")) continue;
+        const safePath = safeDatasetPath(rawPath);
+        if (!safePath) continue;
+        if (fetched >= opts.limit) {
+          truncated = true;
+          hitLimit = true;
+          break;
+        }
+        fetched++;
+        if (!byPath.has(safePath)) {
+          const subMatch = /^(sub-[^/]+)\//.exec(safePath);
+          const modMatch = /(?:^|\/)(anat|func|dwi|fmap|perf|eeg|meg|ieeg|pet|beh)\//.exec(safePath);
+          if (subMatch) subjects.add(subMatch[1]);
+          if (modMatch) modalities.add(modMatch[1]);
+          byPath.set(safePath, {
+            path: safePath,
+            s3Key: rawPath,
+            size,
+            subject: subMatch?.[1],
+            modality: modMatch?.[1],
+          });
+        }
+      }
+      if (hitLimit) break;
+      const isTruncatedXml = /<IsTruncated>true<\/IsTruncated>/.test(xml);
+      token = isTruncatedXml
+        ? decodeXml(/<NextContinuationToken>([\s\S]*?)<\/NextContinuationToken>/.exec(xml)?.[1] ?? "")
+        : "";
+      if (isTruncatedXml && (!token || fetched >= opts.limit)) {
         truncated = true;
         break;
       }
+    } while (token);
+  };
+
+  if (subPrefix) {
+    // Non-recursive ancestor listings from dataset root down to the parent of subPrefix
+    // so BIDS root/subject/session sidecars & TSVs are included alongside the narrowed subtree.
+    const parts = subPrefix.replace(/\/+$/, "").split("/").filter(Boolean);
+    const ancestorPrefixes: string[] = [datasetRootPrefix];
+    let acc = datasetRootPrefix;
+    for (let i = 0; i < parts.length - 1; i++) {
+      acc += `${parts[i]}/`;
+      ancestorPrefixes.push(acc);
     }
-    if (truncated) break;
-    token = /<IsTruncated>true<\/IsTruncated>/.test(xml)
-      ? decodeXml(/<NextContinuationToken>([\s\S]*?)<\/NextContinuationToken>/.exec(xml)?.[1] ?? "")
-      : "";
-  } while (token);
+    for (const anc of ancestorPrefixes) {
+      await listS3Prefix(anc, { delimiter: "/", limit: Math.min(250, maxFiles) });
+    }
+    await listS3Prefix(`${datasetRootPrefix}${subPrefix}`, { limit: maxFiles });
+  } else {
+    await listS3Prefix(datasetRootPrefix, { limit: maxFiles });
+  }
 
   return {
     id,
-    files,
+    prefix: subPrefix,
+    files: [...byPath.values()],
     subjects: [...subjects].sort(),
     modalities: [...modalities].sort(),
     truncated,

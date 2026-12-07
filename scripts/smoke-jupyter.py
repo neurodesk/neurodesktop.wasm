@@ -3033,7 +3033,8 @@ def test_wave_j_features(page, lab, url: str, browser, on_console, page_errors: 
 
     page.route("https://s3.amazonaws.com/openneuro.org**", mock_openneuro_route)
     try:
-        lab.locator("[data-id='neurodesk-bids-panel']").first.click()
+        if lab.locator(".nd-bids-panel:visible").count() == 0:
+            lab.locator("[data-id='neurodesk-bids-panel']").first.click()
         bids_panel = lab.locator(".nd-bids-panel:visible").first
         bids_panel.wait_for(state="visible", timeout=15000)
         bids_panel.locator("button:has-text('OpenNeuro')").first.click()
@@ -3205,6 +3206,350 @@ def test_wave_j_features(page, lab, url: str, browser, on_console, page_errors: 
     print("  ✓ NiiVue durable ROI save -> Tool Runner fsl-fslstats multi-input prefill verified")
 
 
+def test_wave_k_features(
+    page: object,
+    lab: object,
+    url: str,
+    browser: object,
+    on_console: object,
+    page_errors: list[str],
+    skip_vm: bool = True,
+) -> None:
+    print("[12/12] Testing Wave K (Storage/OPFS handoff, OpenNeuro prefix, EEG ERP, NiiVue ROI/Auto-Window/WASM niimath, BIDS Cohort Summary, 15 arm64 descriptors & Tutorial 07)…")
+    lab = wait_for_jupyter_frame(page, timeout_s=60.0)
+
+    # 12a. Wave K4: /data Space Breakdown + safe targeted delete
+    write_workspace_bytes(page, "wavek_del_dir/payload.bin", b"A" * 4096)
+    if lab.locator(".nd-tools-panel:visible").count() == 0:
+        lab.locator("[data-id='neurodesk-tools-panel']").first.click()
+    tools_panel = lab.locator(".nd-tools-panel:visible").first
+    tools_panel.wait_for(state="visible", timeout=15000)
+    storage_details = tools_panel.locator("details:has(summary:has-text('Storage & CVMFS Cache'))").first
+    if not storage_details.evaluate("el => el.open"):
+        storage_details.locator("summary").click()
+    storage_details.locator("button:has-text('Refresh')").first.click()
+    usage_box = tools_panel.locator("[data-testid='nd-workspace-usage']")
+    usage_box.locator("text=wavek_del_dir").wait_for(state="visible", timeout=10000)
+    del_row = usage_box.locator("div:has-text('wavek_del_dir')").first
+    del_row.locator("button:has-text('Delete')").click()
+    lab.locator(".jp-Dialog button:has-text('Delete')").first.click()
+    deadline = time.time() + 10.0
+    while time.time() < deadline:
+        exists = page.evaluate("async () => { try { await window.__neurodesk.stat('wavek_del_dir'); return true; } catch { return false; } }")
+        if not exists:
+            break
+        page.wait_for_timeout(150)
+    assert not page.evaluate("async () => { try { await window.__neurodesk.stat('wavek_del_dir'); return true; } catch { return false; } }"), (
+        "wavek_del_dir should have been deleted via /data Space Breakdown"
+    )
+    print("  ✓ /data Space Breakdown & safe targeted delete verified")
+
+    # 12b. Wave K4: Two-tab OPFS writer close -> live 'Reload & Take Lock' handoff banner
+    opfs_ctx = browser.new_context(viewport={"width": 1440, "height": 900})
+    try:
+        if skip_vm:
+            def opfs_hermetic(route) -> None:
+                u = route.request.url
+                if u.startswith("http://127.0.0.1:") or u.startswith("http://localhost:") or u.startswith("data:") or u.startswith("blob:"):
+                    route.continue_()
+                else:
+                    route.abort()
+            opfs_ctx.route("**/*", opfs_hermetic)
+        tab1 = opfs_ctx.new_page()
+        tab1.on("pageerror", lambda err: page_errors.append(str(err)))
+        tab1.goto(url, wait_until="domcontentloaded", timeout=60000)
+        wait_for_jupyter_frame(tab1, timeout_s=60.0)
+        t1_info = tab1.evaluate("async () => await window.__neurodesk.setPersistData(true)")
+        if t1_info.get("opfsSupported") and t1_info.get("opfsState") == "writing":
+            tab2 = opfs_ctx.new_page()
+            tab2.on("pageerror", lambda err: page_errors.append(str(err)))
+            tab2.goto(url, wait_until="domcontentloaded", timeout=60000)
+            lab2 = wait_for_jupyter_frame(tab2, timeout_s=60.0)
+            lab2.locator("[data-id='neurodesk-tools-panel']").first.click()
+            banner = lab2.locator("[data-testid='opfs-readonly-banner']")
+            banner.wait_for(state="visible", timeout=15000)
+            assert "not saving" in banner.inner_text().lower()
+            tab1.close()
+            deadline = time.time() + 12.0
+            while time.time() < deadline:
+                if "Reload & Take Lock" in banner.inner_text():
+                    break
+                tab2.wait_for_timeout(200)
+            assert "Reload & Take Lock" in banner.inner_text(), f"Expected Reload & Take Lock banner, got: {banner.inner_text()!r}"
+            tab2.evaluate("async () => await window.__neurodesk.setPersistData(false)")
+    finally:
+        opfs_ctx.close()
+    print("  ✓ Two-tab OPFS writer release -> live 'Reload & Take Lock' banner verified")
+
+    # 12c. Wave K2a: OpenNeuro S3 prefix narrowing (hermetic mocked route)
+    cors_headers = {"Access-Control-Allow-Origin": "*"}
+    def mock_prefix_route(route) -> None:
+        u = route.request.url
+        if "prefix=ds009998%2Fsub-01%2F" in u:
+            body = (
+                "<ListBucketResult><IsTruncated>false</IsTruncated>"
+                "<Contents><Key>ds009998/sub-01/anat/sub-01_T1w.nii.gz</Key><Size>128</Size></Contents>"
+                "</ListBucketResult>"
+            )
+            route.fulfill(status=200, headers=cors_headers, content_type="application/xml", body=body)
+        elif "prefix=ds009998%2F" in u and "delimiter=%2F" in u:
+            body = (
+                "<ListBucketResult><IsTruncated>false</IsTruncated>"
+                "<Contents><Key>ds009998/dataset_description.json</Key><Size>42</Size></Contents>"
+                "<Contents><Key>ds009998/participants.tsv</Key><Size>64</Size></Contents>"
+                "</ListBucketResult>"
+            )
+            route.fulfill(status=200, headers=cors_headers, content_type="application/xml", body=body)
+        elif "prefix=ds009998%2F" in u:
+            # Unscoped root listing reports truncated!
+            body = (
+                "<ListBucketResult><IsTruncated>true</IsTruncated>"
+                "<Contents><Key>ds009998/dataset_description.json</Key><Size>42</Size></Contents>"
+                "<Contents><Key>ds009998/sub-010/anat/sub-010_T1w.nii.gz</Key><Size>128</Size></Contents>"
+                "</ListBucketResult>"
+            )
+            route.fulfill(status=200, headers=cors_headers, content_type="application/xml", body=body)
+        else:
+            route.fulfill(status=404, headers=cors_headers, body=b"not found")
+
+    page.route("https://s3.amazonaws.com/openneuro.org**", mock_prefix_route)
+    try:
+        if lab.locator(".nd-bids-panel:visible").count() == 0:
+            lab.locator("[data-id='neurodesk-bids-panel']").first.click()
+        bids_panel = lab.locator(".nd-bids-panel:visible").first
+        bids_panel.wait_for(state="visible", timeout=15000)
+        bids_panel.locator("button:has-text('OpenNeuro')").first.click()
+        if bids_panel.locator("button:has-text('← Datasets'):visible").count() > 0:
+            bids_panel.locator("button:has-text('← Datasets'):visible").first.click()
+        bids_panel.locator("input[type='search']").first.fill("ds009998")
+        bids_panel.locator("button:has-text('Search')").first.click()
+        bids_panel.locator("button:has-text('Browse Files')").first.wait_for(state="visible", timeout=10000)
+        bids_panel.locator("button:has-text('Browse Files')").first.click()
+        pref_input = bids_panel.locator("[data-testid='nd-openneuro-prefix-input']")
+        pref_input.wait_for(state="visible", timeout=10000)
+        pref_input.fill("sub-01")
+        bids_panel.locator("[data-testid='nd-openneuro-prefix-btn']").click()
+        deadline = time.time() + 10.0
+        while time.time() < deadline:
+            txt = bids_panel.inner_text()
+            if "ds009998/sub-01/" in txt and "sub-01_T1w.nii.gz" in txt and "participants.tsv" in txt:
+                break
+            page.wait_for_timeout(150)
+        txt = bids_panel.inner_text()
+        assert "ds009998/sub-01/" in txt and "participants.tsv" in txt and "sub-010_T1w" not in txt, (
+            f"Unexpected narrowed OpenNeuro panel text: {txt[:400]}"
+        )
+    finally:
+        page.unroute("https://s3.amazonaws.com/openneuro.org**", mock_prefix_route)
+    print("  ✓ OpenNeuro S3 prefix narrowing (folder boundary + ancestor sidecars) verified")
+
+    # 12d. Wave K2b: EEG Event-Locked ERP Drawer
+    sf = 100
+    pts = 10 * sf
+    vals = [0.0] * pts
+    for t0 in (1.0, 3.0, 5.0):
+        vals[round((t0 + 0.3) * sf)] = 30.0
+    vals[round((7.0 + 0.2) * sf)] = 250.0  # artifact > 150 uV
+    eeg_bytes = struct.pack(f"<{pts}f", *vals)
+    vhdr_txt = "\n".join([
+        "Brain Vision Data Exchange Header File Version 1.0",
+        "[Common Infos]",
+        "DataFile=sub-01_task-erp_eeg.eeg",
+        "DataFormat=BINARY",
+        "DataOrientation=MULTIPLEXED",
+        "NumberOfChannels=1",
+        "SamplingInterval=10000",
+        "[Binary Infos]",
+        "BinaryFormat=IEEE_FLOAT_32",
+        "[Channel Infos]",
+        "Ch1=Cz,,1,uV",
+    ])
+    events_txt = "onset\tduration\ttrial_type\n1.0\t0\tstim\n3.0\t0\tstim\n5.0\t0\tstim\n7.0\t0\tstim\n0.05\t0\tstim\n"
+    write_workspace_bytes(page, "sub-01_task-erp_eeg.eeg", eeg_bytes)
+    write_workspace_text(page, "sub-01_task-erp_eeg.vhdr", vhdr_txt)
+    write_workspace_text(page, "sub-01_task-erp_events.tsv", events_txt)
+    if lab.locator(".jp-FileBrowser:visible").count() == 0:
+        lab.locator("[data-id='filebrowser']").first.click()
+    lab.locator("[title='Refresh File List'], [data-command='filebrowser:refresh']").first.click()
+    page.wait_for_timeout(400)
+    erp_item = lab.locator(".jp-DirListing-item:has-text('sub-01_task-erp_eeg.vhdr')").first
+    erp_item.wait_for(state="visible", timeout=15000)
+    erp_item.dblclick()
+    eeg_v = lab.locator(".nd-eeg-viewer[data-eeg-state]:visible").first
+    eeg_v.wait_for(state="visible", timeout=15000)
+    eeg_v.locator("[data-testid='nd-eeg-erp-toggle']").click()
+    deadline = time.time() + 15.0
+    erp_state = None
+    while time.time() < deadline:
+        st = json.loads(eeg_v.get_attribute("data-eeg-state") or "{}")
+        if st.get("analysisMode") == "erp" and st.get("erp") and st["erp"].get("available"):
+            erp_state = st["erp"]
+            break
+        page.wait_for_timeout(200)
+    assert erp_state is not None, f"ERP drawer did not compute: {eeg_v.get_attribute('data-eeg-state')}"
+    assert erp_state["acceptedEpochs"] == 3 and erp_state["rejectedArtifact"] == 1 and erp_state["skippedBoundary"] == 1, (
+        f"Unexpected ERP counts: {erp_state}"
+    )
+    assert_close(erp_state["peakLatencyMs"], 300.0, 15.0, "ERP peak latency")
+    assert_close(erp_state["peakAmplitudeUv"], 30.0, 1.5, "ERP peak amplitude")
+    print("  ✓ EEG Event-Locked ERP drawer (baseline subtraction, artifact rejection, peak readout) verified")
+
+    # 12e. Wave K2c: NiiVue Auto 2-98% Window, Multi-Label ROI Table, and Zero-VM WASM niimath Quick Op
+    import gzip as _gzip
+    raw_k = make_zero_slope_nifti()
+    write_workspace_bytes(page, "wavek_nv.nii.gz", _gzip.compress(raw_k))
+    if lab.locator(".jp-FileBrowser:visible").count() == 0:
+        lab.locator("[data-id='filebrowser']").first.click()
+    lab.locator("[title='Refresh File List'], [data-command='filebrowser:refresh']").first.click()
+    page.wait_for_timeout(400)
+    nv_item = lab.locator(".jp-DirListing-item:has-text('wavek_nv.nii.gz')").first
+    nv_item.wait_for(state="visible", timeout=15000)
+    nv_item.dblclick()
+    nv_w = lab.locator(".nd-niivue-widget:visible").first
+    nv_w.wait_for(state="visible", timeout=20000)
+    nv_iframe = nv_w.locator("iframe").first.element_handle(timeout=15000)
+    assert nv_iframe is not None
+    nv_f = nv_iframe.content_frame()
+    assert nv_f is not None
+    deadline = time.time() + 20.0
+    while time.time() < deadline:
+        if nv_f.evaluate("() => Boolean(window.ndViewer && window.ndViewer.state().ready)"):
+            break
+        page.wait_for_timeout(200)
+    multi_roi = nv_f.evaluate("""() => {
+        window.ndViewer.drawRoiVoxel(1, 1, 1, 1);
+        window.ndViewer.drawRoiVoxel(2, 2, 2, 2);
+        return window.ndViewer.getMultiLabelRoiStats();
+    }""")
+    assert len(multi_roi) == 2 and [r["label"] for r in multi_roi] == [1, 2], f"Expected 2 ROI labels, got {multi_roi}"
+    nv_f.locator("button:has-text('ROI Stats')").click()
+    nv_f.locator("[data-testid='nv-roi-csv']").wait_for(state="visible", timeout=5000)
+    auto_res = nv_f.evaluate("() => window.ndViewer.autoWindowRange()")
+    assert auto_res is not None and auto_res["calMax"] > auto_res["calMin"], f"Unexpected autoWindowRange: {auto_res}"
+    quick_res = nv_f.evaluate("async () => await window.ndViewer.runQuickOp('smooth2mm')")
+    assert quick_res["outputPath"].endswith(".nii.gz") and quick_res["bytes"] > 0, f"Unexpected WASM quick op: {quick_res}"
+    otsu_res = nv_f.evaluate("async () => await window.ndViewer.runQuickOp('otsuMask')")
+    assert otsu_res["outputPath"].endswith(".nii.gz") and otsu_res["bytes"] > 0, f"Unexpected Otsu quick op: {otsu_res}"
+    inm_res = nv_f.evaluate("async () => await window.ndViewer.runQuickOp('inm1000')")
+    assert inm_res["outputPath"].endswith(".nii.gz") and inm_res["bytes"] > 0, f"Unexpected inm quick op: {inm_res}"
+    assert nv_f.evaluate("() => window.ndViewer.state().volumes") == 4, "WASM quick op outputs must load as overlays"
+    print("  ✓ NiiVue Auto 2–98%, Multi-Label ROI table/CSV, and all 3 zero-VM WASM niimath quick ops verified")
+
+    # 12f. Wave K1: BIDS Cohort & ROI Summary Workbench + Export TSV + Group Notebook (+ live Pyodide exec when not skip_vm)
+    def make_cohort_nii(vals_list: list[float]) -> bytes:
+        hdr = bytearray(352)
+        struct.pack_into("<i", hdr, 0, 348)
+        struct.pack_into("<8h", hdr, 40, 3, 2, 2, 2, 1, 1, 1, 1)
+        struct.pack_into("<h", hdr, 70, 16)
+        struct.pack_into("<h", hdr, 72, 32)
+        struct.pack_into("<4f", hdr, 76, 1.0, 2.0, 2.0, 2.0)
+        struct.pack_into("<f", hdr, 108, 352.0)
+        struct.pack_into("<2f", hdr, 112, 1.0, 0.0)
+        hdr[123] = 2
+        struct.pack_into("<h", hdr, 254, 1)
+        struct.pack_into("<4f", hdr, 280, 2.0, 0.0, 0.0, 0.0)
+        struct.pack_into("<4f", hdr, 296, 0.0, 2.0, 0.0, 0.0)
+        struct.pack_into("<4f", hdr, 312, 0.0, 0.0, 2.0, 0.0)
+        hdr[344:348] = b"n+1\x00"
+        return bytes(hdr) + struct.pack("<8f", *vals_list)
+
+    s1 = make_cohort_nii([-4.0, -2.0, 0.0, 2.0, 0.0, 0.0, 0.0, 0.0])
+    s2 = make_cohort_nii([10.0, 12.0, 14.0, 16.0, 0.0, 0.0, 0.0, 0.0])
+    s3 = make_cohort_nii([50.0, 50.0, 50.0, 50.0, 0.0, 0.0, 0.0, 0.0])
+    msk = make_cohort_nii([1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0])
+    write_workspace_bytes(page, "wavek_cohort/sub-01/anat/sub-01_T1w.nii", s1)
+    write_workspace_bytes(page, "wavek_cohort/sub-01/anat/sub-01_T1w_mask.nii", msk)
+    write_workspace_bytes(page, "wavek_cohort/sub-02/anat/sub-02_T1w.nii", s2)
+    write_workspace_bytes(page, "wavek_cohort/sub-02/anat/sub-02_T1w_mask.nii", msk)
+    write_workspace_bytes(page, "wavek_cohort/sub-03/anat/sub-03_T1w.nii", s3)
+    write_workspace_bytes(page, "wavek_cohort/sub-03/anat/sub-03_T1w_mask.nii", msk)
+    write_workspace_text(page, "wavek_cohort/participants.tsv", "participant_id\tgroup\nsub-01\tctrl\nsub-02\tpat\nsub-03\tpat\n")
+    write_workspace_text(
+        page,
+        "wavek_cohort/qc_ratings.tsv",
+        "\n".join([
+            "file\tsubject\trating\tnote\tdims\tvoxel_mm\tsize_bytes\tmtime_ms\tupdated_at\tfingerprint\toverlay_path\toverlay_fingerprint\ttsv_format",
+            f"wavek_cohort/sub-01/anat/sub-01_T1w.nii\tsub-01\tpass\tclean\t2x2x2\t2x2x2\t{len(s1)}\t0\t2026-01-01\t\t\t\tspreadsheet-v1",
+            f"wavek_cohort/sub-02/anat/sub-02_T1w.nii\tsub-02\tpass\tclean\t2x2x2\t2x2x2\t{len(s2)}\t0\t2026-01-01\t\t\t\tspreadsheet-v1",
+            f"wavek_cohort/sub-03/anat/sub-03_T1w.nii\tsub-03\tfail\tartifact\t2x2x2\t2x2x2\t{len(s3)}\t0\t2026-01-01\t\t\t\tspreadsheet-v1",
+        ]) + "\n",
+    )
+
+    if lab.locator(".nd-tools-panel:visible").count() == 0:
+        lab.locator("[data-id='neurodesk-tools-panel']").first.click()
+    tools_panel = lab.locator(".nd-tools-panel:visible").first
+    tools_panel.locator("button:has-text('Cohort Summary')").first.click()
+    cohort_w = lab.locator(".nd-cohort-widget:visible").first
+    cohort_w.wait_for(state="visible", timeout=15000)
+    cohort_w.locator("button[title='Refresh /data folders']").click()
+    page.wait_for_timeout(300)
+    cohort_w.locator("[data-testid='nd-cohort-root']").select_option("wavek_cohort")
+    cohort_w.locator("[data-testid='nd-cohort-mask-mode']").select_option("paired_mask")
+    cohort_w.locator("[data-testid='nd-cohort-run']").click()
+    deadline = time.time() + 15.0
+    c_state = None
+    while time.time() < deadline:
+        raw_st = cohort_w.get_attribute("data-cohort-state")
+        if raw_st:
+            c_state = json.loads(raw_st)
+            if c_state.get("root") == "wavek_cohort":
+                break
+        page.wait_for_timeout(200)
+    assert c_state and c_state["total"] == 3 and c_state["included"] == 2 and c_state["excluded"] == 1, (
+        f"Unexpected cohort summary state: {c_state}"
+    )
+    cohort_w.locator("[data-testid='nd-cohort-export-tsv']").click()
+    deadline = time.time() + 10.0
+    tsv_out = ""
+    while time.time() < deadline:
+        try:
+            tsv_out = page.evaluate("async () => new TextDecoder().decode(await window.__neurodesk.read('wavek_cohort/group_summary.tsv'))")
+            if tsv_out:
+                break
+        except Exception:
+            pass
+        page.wait_for_timeout(150)
+    assert "\t-1\t" in tsv_out and "qc_fail" in tsv_out, f"Unexpected group_summary.tsv:\n{tsv_out}"
+
+    if not skip_vm:
+        # Live Pyodide execution of generated Cohort Group Analysis notebook!
+        cohort_w.locator("[data-testid='nd-cohort-open-nb']").click()
+        nb_panel = lab.locator(".jp-NotebookPanel:visible").first
+        nb_panel.wait_for(state="visible", timeout=20000)
+        page.wait_for_timeout(1500)
+        # Execute all cells via JupyterLab Run menu
+        lab.locator(".lm-MenuBar-itemLabel:has-text('Run')").first.click()
+        lab.locator(".lm-Menu-itemLabel:has-text('Run All Cells')").first.click()
+        deadline = time.time() + 120.0
+        nb_out = ""
+        while time.time() < deadline:
+            nb_out = nb_panel.inner_text()
+            if "Total scans: 3 | Included: 2 | Excluded: 1" in nb_out and "Metric mean (n=2):" in nb_out:
+                break
+            if "Traceback (most recent call last)" in nb_out:
+                raise AssertionError(f"Live Pyodide cohort notebook failed:\n{nb_out}")
+            page.wait_for_timeout(500)
+        assert "Total scans: 3 | Included: 2 | Excluded: 1" in nb_out, f"Timed out running Pyodide cohort notebook:\n{nb_out[-500:]}"
+        print("  ✓ BIDS Cohort Workbench + TSV export + LIVE Pyodide Group Notebook execution verified")
+    else:
+        print("  ✓ BIDS Cohort Workbench + spreadsheet-safe group_summary.tsv verified")
+
+    # 12g. Wave K3: 15 Verified arm64 Boutiques Descriptors + Tutorial 07
+    k3 = page.evaluate("""async () => {
+        const b = window.__neurodesk;
+        const ids = b.toolDescriptors().map((d) => d.id);
+        const tuts = b.tutorials().map((t) => t.id);
+        const tutPath = await b.installTutorial('bids-cohort-qc-group');
+        const tutNb = JSON.parse(new TextDecoder().decode(await b.read(tutPath)));
+        return { ids, tuts, tutPath, cells: tutNb.cells.length };
+    }""")
+    assert len(k3["ids"]) == 15, f"Expected 15 Boutiques descriptors, got {len(k3['ids'])}: {k3['ids']}"
+    for req_id in ("synthstrip", "fsl-fslreorient2std", "dwidenoise2"):
+        assert req_id in k3["ids"], f"Missing Wave K3 descriptor {req_id}"
+    assert "bids-cohort-qc-group" in k3["tuts"] and k3["tutPath"].endswith("07_bids_cohort_qc_group.ipynb") and k3["cells"] >= 3
+    print("  ✓ Wave K3 (15 verified arm64 Boutiques descriptors + Tutorial 07) verified")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Playwright smoke suite for Neurodesk JupyterLite")
     parser.add_argument("--url", help="Existing jupyter.html URL (default: serve dist/ locally)")
@@ -3284,6 +3629,7 @@ def main() -> int:
                 test_wave_h_features(page, lab, url, browser, on_console, page_errors, skip_vm=args.skip_vm)
                 test_wave_i_features(page, lab, url, browser, on_console, page_errors, skip_vm=args.skip_vm)
                 test_wave_j_features(page, lab, url, browser, on_console, page_errors, skip_vm=args.skip_vm)
+                test_wave_k_features(page, lab, url, browser, on_console, page_errors, skip_vm=args.skip_vm)
             except BaseException as exc:
                 failed_exc = exc
                 if trace_dir:

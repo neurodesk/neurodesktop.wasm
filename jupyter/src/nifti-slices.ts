@@ -453,7 +453,11 @@ export function classifyOverlayRule(path: string): OverlayRule {
   return "mask";
 }
 
-function readVoxel(dv: DataView, byteOffset: number, datatype: number, le: boolean): number {
+export interface NiftiRangeReader {
+  readRange(path: string, offset: number, length: number): Promise<Uint8Array>;
+}
+
+export function readVoxel(dv: DataView, byteOffset: number, datatype: number, le: boolean): number {
   switch (datatype) {
     case 2: return dv.getUint8(byteOffset);
     case 256: return dv.getInt8(byteOffset);
@@ -467,7 +471,7 @@ function readVoxel(dv: DataView, byteOffset: number, datatype: number, le: boole
   }
 }
 
-async function computeContentFingerprint(
+export async function computeContentFingerprint(
   fileSize: number,
   headerBytes: Uint8Array,
   frameBytes: Uint8Array,
@@ -498,8 +502,8 @@ async function computeContentFingerprint(
   return `fnv:${fileSize}:${(h1 >>> 0).toString(16).padStart(8, "0")}${(h2 >>> 0).toString(16).padStart(8, "0")}`;
 }
 
-async function readBoundedFrame0(
-  bridge: NeurodeskBridge,
+export async function readBoundedFrame0(
+  bridge: NiftiRangeReader,
   path: string,
   fileSize: number,
   isCancelled: () => boolean,

@@ -10,8 +10,10 @@ import {
   type BridgeContainerSourceMode,
   type BridgeSavedArchive,
   type BridgeStorageSummary,
+  type BridgeWorkspaceUsageSummary,
   type CatalogTool,
 } from "./bridge";
+import { CMD_OPEN_COHORT_WORKBENCH } from "./cohort";
 import { CMD_OPEN_DICOM_BIDS } from "./dicom-bids";
 import { CMD_OPEN_TOOL_FORMS } from "./forms";
 import { CMD_PIN_NOTEBOOK_CONTAINER } from "./pinning";
@@ -43,10 +45,14 @@ class NeurodeskToolsPanel extends Widget {
   private readonly _loadBtn: HTMLButtonElement;
   private readonly _listEl: HTMLDivElement;
   private readonly _persistCb: HTMLInputElement;
+  private readonly _storageDetailsEl: HTMLDetailsElement;
   private readonly _readonlyBannerEl: HTMLDivElement;
+  private readonly _readonlyTextEl: HTMLSpanElement;
+  private readonly _reloadLockBtn: HTMLButtonElement;
   private readonly _budgetSelect: HTMLSelectElement;
   private readonly _sourceSelect: HTMLSelectElement;
   private readonly _storageStatsEl: HTMLDivElement;
+  private readonly _workspaceUsageEl: HTMLDivElement;
   private readonly _savedArchivesEl: HTMLDivElement;
   private _savedArchives: BridgeSavedArchive[] = [];
   private _activeArchiveSaves = new Map<string, BridgeArchiveSaveProgress>();
@@ -54,6 +60,9 @@ class NeurodeskToolsPanel extends Widget {
   private _tools: CatalogTool[] = [];
   private _loading = false;
   private _pollTimer: ReturnType<typeof setInterval> | undefined;
+  private _readonlyPollTimer: ReturnType<typeof setInterval> | undefined;
+  private _lockProbeInFlight = false;
+  private _lockHintChannel: BroadcastChannel | undefined;
 
   constructor(app: JupyterFrontEnd) {
     super();
@@ -103,6 +112,7 @@ class NeurodeskToolsPanel extends Widget {
     addAction("Tool Forms", "Run niimath, FSL, ANTs, NiftyReg, or dcm2niix via interactive forms", CMD_OPEN_TOOL_FORMS);
     addAction("Pipeline Builder", "Chain Neurodesk tools visually and export a pinned .ipynb", CMD_OPEN_PIPELINE_BUILDER);
     addAction("QC Gallery", "Inspect orthogonal NIfTI mid-slices across /data and rate Pass/Warn/Fail", CMD_OPEN_QC_GALLERY);
+    addAction("Cohort Summary", "Aggregate BIDS participants.tsv, QC ratings, and NIfTI ROI stats (zero-VM)", CMD_OPEN_COHORT_WORKBENCH);
     addAction("Pin Container", "Pin a Neurodesk container in the active notebook's metadata.neurodesk", CMD_PIN_NOTEBOOK_CONTAINER);
     addAction("Sample MNI152", "Download MNI152 sample brain volume and open in NiiVue", "neurodesk:load-sample-mni152");
     addAction("DICOM → BIDS", "Guided DICOM/NIfTI to BIDS dataset importer", CMD_OPEN_DICOM_BIDS);
@@ -115,6 +125,7 @@ class NeurodeskToolsPanel extends Widget {
 
     // Collapsible Storage & CVMFS Cache Manager
     const storageDetails = document.createElement("details");
+    this._storageDetailsEl = storageDetails;
     storageDetails.style.cssText =
       "border:1px solid var(--jp-border-color2);border-radius:5px;padding:6px 8px;background:var(--jp-layout-color0);font-size:11px;";
     const storageSummary = document.createElement("summary");
@@ -139,20 +150,20 @@ class NeurodeskToolsPanel extends Widget {
     this._readonlyBannerEl.dataset.testid = "opfs-readonly-banner";
     this._readonlyBannerEl.style.cssText =
       "display:none;align-items:center;justify-content:space-between;gap:6px;padding:4px 6px;border-radius:4px;background:rgba(245,196,107,0.14);border:1px solid rgba(245,196,107,0.4);color:var(--jp-ui-font-color1);";
-    const readonlyText = document.createElement("span");
-    readonlyText.textContent = "Not saving in this tab (another tab holds /data lock).";
-    const reloadTabBtn = document.createElement("button");
-    reloadTabBtn.type = "button";
-    reloadTabBtn.textContent = "Reload";
-    reloadTabBtn.style.cssText = BTN_CSS;
-    reloadTabBtn.addEventListener("click", () => {
+    this._readonlyTextEl = document.createElement("span");
+    this._readonlyTextEl.textContent = "Not saving in this tab (another tab holds /data lock).";
+    this._reloadLockBtn = document.createElement("button");
+    this._reloadLockBtn.type = "button";
+    this._reloadLockBtn.textContent = "Reload";
+    this._reloadLockBtn.style.cssText = BTN_CSS;
+    this._reloadLockBtn.addEventListener("click", () => {
       try {
         window.parent.location.reload();
       } catch {
         window.location.reload();
       }
     });
-    this._readonlyBannerEl.append(readonlyText, reloadTabBtn);
+    this._readonlyBannerEl.append(this._readonlyTextEl, this._reloadLockBtn);
 
     const budgetRow = document.createElement("label");
     budgetRow.style.cssText = "display:flex;align-items:center;justify-content:space-between;gap:6px;";
@@ -242,6 +253,21 @@ class NeurodeskToolsPanel extends Widget {
 
     storageBtns.append(refreshStBtn, pruneCvmfsBtn, clearCvmfsBtn, clearRangesBtn, clearMlBtn, clearOpfsBtn);
 
+    const usageHead = document.createElement("div");
+    usageHead.style.cssText =
+      "display:flex;justify-content:space-between;align-items:baseline;border-top:1px solid var(--jp-border-color2);padding-top:6px;margin-top:4px;";
+    const usageTitle = document.createElement("strong");
+    usageTitle.textContent = "/data Space Breakdown";
+    const usageSub = document.createElement("span");
+    usageSub.style.cssText = "font-size:10px;color:var(--jp-ui-font-color2);";
+    usageSub.textContent = "In-memory only";
+    usageHead.append(usageTitle, usageSub);
+
+    this._workspaceUsageEl = document.createElement("div");
+    this._workspaceUsageEl.dataset.testid = "nd-workspace-usage";
+    this._workspaceUsageEl.style.cssText = "display:flex;flex-direction:column;gap:4px;max-height:150px;overflow-y:auto;";
+    this._workspaceUsageEl.textContent = "Click Refresh to inspect /data.";
+
     const savedHead = document.createElement("div");
     savedHead.style.cssText =
       "display:flex;justify-content:space-between;align-items:baseline;border-top:1px solid var(--jp-border-color2);padding-top:6px;margin-top:4px;";
@@ -264,6 +290,8 @@ class NeurodeskToolsPanel extends Widget {
       sourceRow,
       this._storageStatsEl,
       storageBtns,
+      usageHead,
+      this._workspaceUsageEl,
       savedHead,
       this._savedArchivesEl,
     );
@@ -348,6 +376,7 @@ class NeurodeskToolsPanel extends Widget {
       clearInterval(this._pollTimer);
       this._pollTimer = undefined;
     }
+    this._stopReadonlyMonitor();
   }
 
   override dispose(): void {
@@ -355,15 +384,75 @@ class NeurodeskToolsPanel extends Widget {
       clearInterval(this._pollTimer);
       this._pollTimer = undefined;
     }
+    this._stopReadonlyMonitor();
     super.dispose();
+  }
+
+  private _startReadonlyMonitor(): void {
+    if (!this._readonlyPollTimer) {
+      this._readonlyPollTimer = setInterval(() => {
+        if (this.isVisible) void this._pollReadonlyLockStatus();
+      }, 2500);
+    }
+    if (!this._lockHintChannel && typeof BroadcastChannel !== "undefined") {
+      try {
+        this._lockHintChannel = new BroadcastChannel("neurodesk-opfs-lock-hint-v1");
+        this._lockHintChannel.onmessage = (ev: MessageEvent) => {
+          const data = ev.data as { type?: string } | null;
+          if (data?.type === "writer-released") {
+            void this._pollReadonlyLockStatus();
+          }
+        };
+      } catch {}
+    }
+  }
+
+  private async _pollReadonlyLockStatus(): Promise<void> {
+    if (this._lockProbeInFlight || this.isDisposed) return;
+    this._lockProbeInFlight = true;
+    try {
+      const status = await getBridge().probeOpfsLockStatus();
+      if (this.isDisposed) return;
+      this._updateReadonlyBanner(status.opfsState === "readonly", status.writerLockAvailable);
+    } catch {
+    } finally {
+      this._lockProbeInFlight = false;
+    }
+  }
+
+  private _updateReadonlyBanner(isReadonly: boolean, writerLockAvailable: boolean): void {
+    this._readonlyBannerEl.hidden = !isReadonly;
+    this._readonlyBannerEl.style.display = isReadonly ? "flex" : "none";
+    if (isReadonly) {
+      this._storageDetailsEl.open = true;
+      this._startReadonlyMonitor();
+      if (writerLockAvailable) {
+        this._readonlyTextEl.textContent = "Writer tab released /data lock — reload to take write lock.";
+        this._reloadLockBtn.textContent = "Reload & Take Lock";
+      } else {
+        this._readonlyTextEl.textContent = "Not saving in this tab (another tab holds /data lock).";
+        this._reloadLockBtn.textContent = "Reload";
+      }
+    } else {
+      this._stopReadonlyMonitor();
+    }
+  }
+
+  private _stopReadonlyMonitor(): void {
+    if (this._readonlyPollTimer) {
+      clearInterval(this._readonlyPollTimer);
+      this._readonlyPollTimer = undefined;
+    }
+    if (this._lockHintChannel) {
+      try { this._lockHintChannel.close(); } catch {}
+      this._lockHintChannel = undefined;
+    }
   }
 
   private _renderStorage(info: BridgeStorageSummary, note?: string): void {
     this._persistCb.checked = info.persistEnabled;
     this._persistCb.disabled = !info.opfsSupported;
-    const isReadonly = info.opfsState === "readonly";
-    this._readonlyBannerEl.hidden = !isReadonly;
-    this._readonlyBannerEl.style.display = isReadonly ? "flex" : "none";
+    this._updateReadonlyBanner(info.opfsState === "readonly", Boolean(info.writerLockAvailable));
     this._budgetSelect.value = info.cvmfsBudgetPreset;
     this._sourceSelect.value = info.containerSource;
     const durability = info.storagePersisted === undefined
@@ -404,6 +493,65 @@ class NeurodeskToolsPanel extends Widget {
       lines.push(`Warning: ${info.lastError}`);
     }
     this._storageStatsEl.textContent = lines.join("\n");
+  }
+
+  private _renderWorkspaceUsage(usage: BridgeWorkspaceUsageSummary): void {
+    this._workspaceUsageEl.replaceChildren();
+    if (!usage.entries.length && !usage.mountedFolders.length) {
+      const empty = document.createElement("div");
+      empty.style.color = "var(--jp-ui-font-color2)";
+      empty.textContent = "No files in /data yet.";
+      this._workspaceUsageEl.append(empty);
+      return;
+    }
+    const header = document.createElement("div");
+    header.style.cssText = "font-size:10px;color:var(--jp-ui-font-color2);";
+    header.textContent =
+      `In-memory /data: ${usage.totalFiles} file(s) · ${formatBytes(usage.totalBytes)}${usage.truncated ? " (truncated scan)" : ""}`;
+    this._workspaceUsageEl.append(header);
+
+    for (const entry of usage.entries.slice(0, 12)) {
+      const row = document.createElement("div");
+      row.style.cssText = "display:flex;align-items:center;justify-content:space-between;gap:6px;font-size:11px;";
+      const left = document.createElement("span");
+      left.style.cssText = "overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1;min-width:0;";
+      left.title = entry.reason ? `${entry.path} — ${entry.reason}` : entry.path;
+      left.textContent = `${entry.isDir ? "📁" : "📄"} ${entry.path} (${formatBytes(entry.bytes)})`;
+
+      const delBtn = document.createElement("button");
+      delBtn.type = "button";
+      delBtn.textContent = "Delete";
+      delBtn.style.cssText = BTN_CSS;
+      delBtn.disabled = !entry.deletable;
+      if (entry.reason) delBtn.title = entry.reason;
+      delBtn.addEventListener("click", () => {
+        void (async () => {
+          const confirm = await showDialog({
+            title: "Delete from /data?",
+            body: `Permanently delete /data/${entry.path} (${formatBytes(entry.bytes)}, ${entry.fileCount} file(s))?`,
+            buttons: [Dialog.cancelButton(), Dialog.warnButton({ label: "Delete" })],
+          });
+          if (!confirm.button.accept) return;
+          try {
+            const res = await getBridge().deleteWorkspaceEntry(entry.path, entry.bytes, entry.mtimeMs);
+            await this._app.commands.execute("filebrowser:refresh").catch(() => {});
+            await this._refreshStorage(`Deleted /data/${res.path} (${formatBytes(res.freedBytes)}).`);
+          } catch (err) {
+            void showErrorMessage("Delete Failed", errorMessage(err));
+            await this._refreshStorage();
+          }
+        })();
+      });
+      row.append(left, delBtn);
+      this._workspaceUsageEl.append(row);
+    }
+
+    for (const mount of usage.mountedFolders) {
+      const row = document.createElement("div");
+      row.style.cssText = "font-size:10px;color:var(--jp-ui-font-color2);";
+      row.textContent = `🔗 /data/${mount} (mounted host folder — never deleted here)`;
+      this._workspaceUsageEl.append(row);
+    }
   }
 
   private _renderSavedArchives(): void {
@@ -529,12 +677,14 @@ class NeurodeskToolsPanel extends Widget {
 
   private async _refreshStorage(note?: string): Promise<void> {
     try {
-      const [info, saved] = await Promise.all([
+      const [info, saved, usage] = await Promise.all([
         getBridge().storageInfo(),
         getBridge().listSavedArchives().catch(() => [] as BridgeSavedArchive[]),
+        getBridge().workspaceUsage().catch(() => undefined),
       ]);
       this._savedArchives = saved;
       this._renderStorage(info, note);
+      if (usage) this._renderWorkspaceUsage(usage);
       this._renderSavedArchives();
     } catch (err) {
       this._storageStatsEl.textContent = errorMessage(err);

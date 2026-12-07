@@ -452,6 +452,28 @@ export async function listPublicS3Bucket(
   };
 }
 
+/**
+ * Resolves the exact validated `/data`-relative destination path for a public S3 object download
+ * so busy-path tracking and file writes always target the identical path.
+ */
+export function resolvePublicS3DestPath(
+  rawBucketUrl: string,
+  key: string,
+  destRelPath?: string,
+): string {
+  const target = normalizePublicS3Target(rawBucketUrl);
+  if (!key || key.includes("\0") || key.startsWith("/")) {
+    throw new Error(`Invalid S3 object key: ${key}`);
+  }
+  const safeKeyPath = safeRelativeWorkspacePath(key);
+  if (!safeKeyPath) throw new Error(`Invalid S3 object path: ${key}`);
+  const dest = destRelPath
+    ? safeRelativeWorkspacePath(destRelPath)
+    : safeRelativeWorkspacePath(`s3-${target.bucketName}/${safeKeyPath}`);
+  if (!dest) throw new Error(`Invalid destination path for S3 file: ${destRelPath ?? key}`);
+  return dest;
+}
+
 export async function downloadPublicS3File(
   workspace: Workspace,
   rawBucketUrl: string,
@@ -466,17 +488,9 @@ export async function downloadPublicS3File(
   } = {},
 ): Promise<string> {
   const target = normalizePublicS3Target(rawBucketUrl);
-  if (!key || key.includes("\0") || key.startsWith("/")) {
-    throw new Error(`Invalid S3 object key: ${key}`);
-  }
-  const safeKeyPath = safeRelativeWorkspacePath(key);
-  if (!safeKeyPath) throw new Error(`Invalid S3 object path: ${key}`);
+  const dest = resolvePublicS3DestPath(rawBucketUrl, key, destRelPath);
   const encodedKey = key.split("/").map(encodeURIComponent).join("/");
   const url = `${target.endpointUrl}/${encodedKey}`;
-  const dest = destRelPath
-    ? safeRelativeWorkspacePath(destRelPath)
-    : safeRelativeWorkspacePath(`s3-${target.bucketName}/${safeKeyPath}`);
-  if (!dest) throw new Error(`Invalid destination path for S3 file: ${destRelPath ?? key}`);
 
   return streamDownloadToWorkspace(workspace, url, dest, {
     allowedHosts: [target.host],

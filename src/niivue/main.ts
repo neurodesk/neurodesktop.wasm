@@ -1,4 +1,4 @@
-import type { RoiStats, VoxelTimeSeries } from "./analysis.ts";
+import type { RobustWindowRange, RoiStats, VoxelTimeSeries } from "./analysis.ts";
 import type { NiivueSceneBookmark } from "./atlas.ts";
 import type { CrosshairSyncBus } from "./sync.ts";
 import { createNiivueViewer, type NiivueController, type NiivueLayerSpec, type NiivueOpenSpec, type NiivueState } from "./view.ts";
@@ -9,6 +9,10 @@ interface BridgeLike extends Partial<CrosshairSyncBus> {
   write?(path: string, bytes: Uint8Array): Promise<void>;
   unique?(dir: string, name: string): Promise<string>;
   list(path: string): Promise<{ name: string; path: string; dir: boolean }[]>;
+  runNiimathQuickOp?(
+    srcPath: string,
+    op: "smooth2mm" | "otsuMask" | "inm1000",
+  ): Promise<{ op: string; inputPath: string; outputPath: string; bytes: number; colormap: string; opacity: number }>;
 }
 
 function findBridge(): BridgeLike | undefined {
@@ -51,6 +55,9 @@ function open(spec: NiivueOpenSpec): void {
       ? (dir: string, name: string) => bridge.unique!(dir, name)
       : undefined,
     listFiles: bridge ? (dir: string) => bridge.list(dir) : undefined,
+    runNiimathQuickOp: bridge?.runNiimathQuickOp
+      ? (srcPath, op) => bridge.runNiimathQuickOp!(srcPath, op)
+      : undefined,
     syncBus:
       bridge?.subscribeCrosshair && bridge?.broadcastCrosshair
         ? {
@@ -123,12 +130,15 @@ declare global {
       setOpacity: (opacity: number) => void;
       setActiveLayer: (index: number) => void;
       setWindowRange: (calMin: number, calMax: number) => void;
+      autoWindowRange: () => RobustWindowRange | undefined;
       setFrame4D: (frame: number) => void;
       setCinePlayback: (playing: boolean, fps?: number) => void;
       setDrawing: (enabled: boolean, penValue?: number) => void;
       undoDrawing: () => void;
       drawRoiVoxel: (rx: number, ry: number, rz: number, penValue?: number) => void;
       getRoiStats: (label?: number) => RoiStats | undefined;
+      getMultiLabelRoiStats: () => RoiStats[];
+      runQuickOp: (op: "smooth2mm" | "otsuMask" | "inm1000") => Promise<{ outputPath: string; bytes: number }>;
       getTimeSeries: (voxRAS?: [number, number, number]) => VoxelTimeSeries | undefined;
       setCrosshairSync: (enabled: boolean) => void;
       setCrosshairMM: (mm: [number, number, number]) => void;
@@ -157,12 +167,18 @@ window.ndViewer = {
   setOpacity: (op) => controller?.setOpacity(op),
   setActiveLayer: (idx) => controller?.setActiveLayer(idx),
   setWindowRange: (min, max) => controller?.setWindowRange(min, max),
+  autoWindowRange: () => controller?.autoWindowRange(),
   setFrame4D: (frame) => controller?.setFrame4D(frame),
   setCinePlayback: (playing, fps) => controller?.setCinePlayback(playing, fps),
   setDrawing: (enabled, pen) => controller?.setDrawing(enabled, pen),
   undoDrawing: () => controller?.undoDrawing(),
   drawRoiVoxel: (rx, ry, rz, pen) => controller?.drawRoiVoxel(rx, ry, rz, pen),
   getRoiStats: (label) => controller?.getRoiStats(label),
+  getMultiLabelRoiStats: () => controller?.getMultiLabelRoiStats() ?? [],
+  runQuickOp: (op) => {
+    if (!controller) return Promise.reject(new Error("Viewer is not initialized."));
+    return controller.runQuickOp(op);
+  },
   getTimeSeries: (vox) => controller?.getTimeSeries(vox),
   setCrosshairSync: (enabled) => controller?.setCrosshairSync(enabled),
   setCrosshairMM: (mm) => controller?.setCrosshairMM(mm),

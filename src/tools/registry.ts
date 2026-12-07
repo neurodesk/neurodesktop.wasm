@@ -3,23 +3,29 @@ import antsApplyTransformsJson from "./ants-apply-transforms.json" with { type: 
 import antsN4Json from "./ants-n4.json" with { type: "json" };
 import antsSynJson from "./ants-syn.json" with { type: "json" };
 import dcm2niixJson from "./dcm2niix.json" with { type: "json" };
+import dwidenoise2Json from "./dwidenoise2.json" with { type: "json" };
 import fslBetJson from "./fsl-bet.json" with { type: "json" };
 import fslFastJson from "./fsl-fast.json" with { type: "json" };
 import fslFlirtJson from "./fsl-flirt.json" with { type: "json" };
 import fslFslmathsJson from "./fsl-fslmaths.json" with { type: "json" };
+import fslFslreorient2stdJson from "./fsl-fslreorient2std.json" with { type: "json" };
 import fslFslstatsJson from "./fsl-fslstats.json" with { type: "json" };
 import niftyregAladinJson from "./niftyreg-aladin.json" with { type: "json" };
 import niimathJson from "./niimath.json" with { type: "json" };
 import pydefaceJson from "./pydeface.json" with { type: "json" };
+import synthstripJson from "./synthstrip.json" with { type: "json" };
 
 /** Single shared registry of verified arm64 Boutiques tool descriptors across all views. */
 export const TOOL_DESCRIPTORS: readonly Descriptor[] = [
   niimathJson,
   fslBetJson,
+  fslFslreorient2stdJson,
   fslFlirtJson,
   fslFastJson,
   fslFslmathsJson,
   fslFslstatsJson,
+  synthstripJson,
+  dwidenoise2Json,
   antsN4Json,
   antsSynJson,
   antsApplyTransformsJson,

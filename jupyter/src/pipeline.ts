@@ -130,6 +130,20 @@ const TEMPLATES: PipelineTemplate[] = [
     ],
   },
   {
+    id: "reorient-synthstrip",
+    label: "Reorient & Skull-Strip (fslreorient2std → SynthStrip)",
+    description: "Reorient structural MRI to standard MNI orientation, then skull-strip with SynthStrip (arm64 CVMFS).",
+    build: () => [
+      makeTemplateStep("step-1", "fsl-fslreorient2std", { output: "pipe_reoriented.nii.gz" }),
+      makeTemplateStep(
+        "step-2",
+        "synthstrip",
+        { output: "pipe_synthstrip_brain.nii.gz", mask: "pipe_synthstrip_mask.nii.gz", border: 1, no_csf: false },
+        { input: { fromStepId: "step-1", outputId: "reoriented" } },
+      ),
+    ],
+  },
+  {
     id: "aladin-stats",
     label: "NiftyReg Register & Stats (reg_aladin → fslstats)",
     description: "Register floating to reference with NiftyReg reg_aladin, then measure resampled stats.",

@@ -1,0 +1,466 @@
+import type { JupyterFrontEnd, JupyterFrontEndPlugin } from "@jupyterlab/application";
+import { ICommandPalette, showErrorMessage } from "@jupyterlab/apputils";
+import { Widget } from "@lumino/widgets";
+import { errorMessage, getBridge } from "./bridge";
+import {
+  runCohortSummary,
+  serializeCohortSummaryTsv,
+  type CohortMaskMode,
+  type CohortRuntimeDeps,
+  type CohortSummaryResult,
+} from "./cohort-engine";
+import { buildCohortAnalysisNotebook } from "./cohort-notebook";
+import {
+  checkOverlayGeometry,
+  classifyOverlayRule,
+  computeContentFingerprint,
+  readBoundedFrame0,
+  readVoxel,
+} from "./nifti-slices";
+import { hasUnsavedQcDrafts } from "./qc-gallery";
+import {
+  escapeSpreadsheetTsvField,
+  escapeTsvField,
+  unescapeSpreadsheetTsvField,
+  unescapeTsvField,
+} from "./qc-report";
+
+const COHORT_DEPS: CohortRuntimeDeps = {
+  readBoundedFrame0,
+  readVoxel,
+  computeContentFingerprint,
+  checkOverlayGeometry,
+  classifyOverlayRule,
+  escapeTsvField,
+  unescapeTsvField,
+  escapeSpreadsheetTsvField,
+  unescapeSpreadsheetTsvField,
+};
+
+export const CMD_OPEN_COHORT_WORKBENCH = "neurodesk:open-cohort-workbench";
+
+const BTN_CSS =
+  "padding:4px 9px;border:1px solid var(--jp-border-color1);border-radius:4px;background:var(--jp-layout-color2);color:var(--jp-ui-font-color1);cursor:pointer;font-size:12px;";
+const PRIMARY_CSS =
+  "padding:4px 10px;border:1px solid var(--jp-brand-color1);border-radius:4px;background:var(--jp-brand-color1);color:#fff;cursor:pointer;font-size:12px;font-weight:600;";
+const INPUT_CSS =
+  "padding:4px 6px;border:1px solid var(--jp-border-color1);border-radius:4px;background:var(--jp-layout-color0);color:var(--jp-ui-font-color1);font-size:12px;";
+
+class CohortWorkbenchWidget extends Widget {
+  private readonly _app: JupyterFrontEnd;
+  private readonly _rootSelect: HTMLSelectElement;
+  private readonly _maskModeSelect: HTMLSelectElement;
+  private readonly _suffixInput: HTMLInputElement;
+  private readonly _labelInput: HTMLInputElement;
+  private readonly _exclFailCb: HTMLInputElement;
+  private readonly _exclWarnCb: HTMLInputElement;
+  private readonly _exclStaleCb: HTMLInputElement;
+  private readonly _exclUnratedCb: HTMLInputElement;
+  private readonly _runBtn: HTMLButtonElement;
+  private readonly _cancelBtn: HTMLButtonElement;
+  private readonly _exportTsvBtn: HTMLButtonElement;
+  private readonly _openNbBtn: HTMLButtonElement;
+  private readonly _statusEl: HTMLDivElement;
+  private readonly _warningsEl: HTMLDivElement;
+  private readonly _tableHost: HTMLDivElement;
+
+  private _runGen = 0;
+  private _cancelRequested = false;
+  private _running = false;
+  private _lastResult: CohortSummaryResult | undefined;
+  private _lastExportedTsvPath: string | undefined;
+
+  constructor(app: JupyterFrontEnd, initialRoot?: string) {
+    super();
+    this._app = app;
+    this.id = "neurodesk-cohort-workbench";
+    this.title.label = "BIDS Cohort Summary";
+    this.title.closable = true;
+    this.addClass("nd-cohort-widget");
+    this.node.style.cssText =
+      "display:flex;flex-direction:column;height:100%;overflow:hidden;font-family:var(--jp-ui-font-family);font-size:12px;color:var(--jp-ui-font-color1);background:var(--jp-layout-color1);";
+
+    const top = document.createElement("div");
+    top.style.cssText =
+      "padding:10px 12px;border-bottom:1px solid var(--jp-border-color2);display:flex;flex-direction:column;gap:8px;background:var(--jp-layout-color2);";
+
+    const titleRow = document.createElement("div");
+    titleRow.style.cssText = "display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;";
+    const title = document.createElement("strong");
+    title.style.fontSize = "14px";
+    title.textContent = "BIDS Cohort & ROI Summary (Zero-VM)";
+    const sub = document.createElement("span");
+    sub.style.cssText = "font-size:11px;color:var(--jp-ui-font-color2);";
+    sub.textContent = "Joins participants.tsv + committed qc_ratings.tsv + NIfTI ROI metrics";
+    titleRow.append(title, sub);
+    top.append(titleRow);
+
+    const row1 = document.createElement("div");
+    row1.style.cssText = "display:flex;flex-wrap:wrap;align-items:center;gap:6px;";
+
+    this._rootSelect = document.createElement("select");
+    this._rootSelect.setAttribute("aria-label", "BIDS cohort root folder");
+    this._rootSelect.setAttribute("data-testid", "nd-cohort-root");
+    this._rootSelect.style.cssText = `${INPUT_CSS}min-width:170px;`;
+
+    const refreshRootsBtn = document.createElement("button");
+    refreshRootsBtn.type = "button";
+    refreshRootsBtn.textContent = "↻";
+    refreshRootsBtn.title = "Refresh /data folders";
+    refreshRootsBtn.style.cssText = BTN_CSS;
+    refreshRootsBtn.addEventListener("click", () => void this._refreshRoots());
+
+    this._maskModeSelect = document.createElement("select");
+    this._maskModeSelect.setAttribute("aria-label", "ROI mask mode");
+    this._maskModeSelect.setAttribute("data-testid", "nd-cohort-mask-mode");
+    this._maskModeSelect.style.cssText = INPUT_CSS;
+    this._maskModeSelect.append(
+      new Option("Non-zero voxels (whole brain)", "nonzero_voxels"),
+      new Option("All finite voxels", "all_voxels"),
+      new Option("Auto-paired *_mask / *_dseg / *_probseg", "paired_mask"),
+    );
+
+    this._suffixInput = document.createElement("input");
+    this._suffixInput.type = "text";
+    this._suffixInput.placeholder = "Suffix filter (e.g. T1w)";
+    this._suffixInput.setAttribute("aria-label", "BIDS suffix filter");
+    this._suffixInput.style.cssText = `${INPUT_CSS}width:130px;`;
+
+    this._labelInput = document.createElement("input");
+    this._labelInput.type = "number";
+    this._labelInput.min = "0";
+    this._labelInput.step = "1";
+    this._labelInput.value = "0";
+    this._labelInput.title = "Integer label ID for *_dseg masks (0 = all non-zero labels)";
+    this._labelInput.setAttribute("aria-label", "ROI label ID");
+    this._labelInput.style.cssText = `${INPUT_CSS}width:68px;`;
+
+    this._runBtn = document.createElement("button");
+    this._runBtn.type = "button";
+    this._runBtn.textContent = "Run Summary";
+    this._runBtn.setAttribute("data-testid", "nd-cohort-run");
+    this._runBtn.style.cssText = PRIMARY_CSS;
+    this._runBtn.addEventListener("click", () => void this._runSummary());
+
+    this._cancelBtn = document.createElement("button");
+    this._cancelBtn.type = "button";
+    this._cancelBtn.textContent = "Cancel";
+    this._cancelBtn.style.cssText = BTN_CSS;
+    this._cancelBtn.hidden = true;
+    this._cancelBtn.addEventListener("click", () => {
+      this._cancelRequested = true;
+      this._cancelBtn.hidden = true;
+      this._statusEl.textContent = "Cancelling cohort summary…";
+    });
+
+    row1.append(
+      document.createTextNode("Root:"),
+      this._rootSelect,
+      refreshRootsBtn,
+      this._maskModeSelect,
+      this._suffixInput,
+      document.createTextNode("Label:"),
+      this._labelInput,
+      this._runBtn,
+      this._cancelBtn,
+    );
+    top.append(row1);
+
+    const row2 = document.createElement("div");
+    row2.style.cssText = "display:flex;flex-wrap:wrap;align-items:center;gap:10px;font-size:11px;";
+
+    const makeCb = (label: string, checked: boolean, testId: string) => {
+      const wrap = document.createElement("label");
+      wrap.style.cssText = "display:inline-flex;align-items:center;gap:4px;cursor:pointer;";
+      const cb = document.createElement("input");
+      cb.type = "checkbox";
+      cb.checked = checked;
+      cb.dataset.testid = testId;
+      wrap.append(cb, document.createTextNode(label));
+      row2.append(wrap);
+      return cb;
+    };
+
+    this._exclFailCb = makeCb("Exclude QC Fail", true, "nd-cohort-excl-fail");
+    this._exclWarnCb = makeCb("Exclude QC Warn", false, "nd-cohort-excl-warn");
+    this._exclStaleCb = makeCb("Exclude Stale QC", false, "nd-cohort-excl-stale");
+    this._exclUnratedCb = makeCb("Exclude Unrated", false, "nd-cohort-excl-unrated");
+
+    this._exportTsvBtn = document.createElement("button");
+    this._exportTsvBtn.type = "button";
+    this._exportTsvBtn.textContent = "Export group_summary.tsv";
+    this._exportTsvBtn.setAttribute("data-testid", "nd-cohort-export-tsv");
+    this._exportTsvBtn.style.cssText = BTN_CSS;
+    this._exportTsvBtn.disabled = true;
+    this._exportTsvBtn.addEventListener("click", () => void this._exportTsv());
+
+    this._openNbBtn = document.createElement("button");
+    this._openNbBtn.type = "button";
+    this._openNbBtn.textContent = "Open Group Notebook";
+    this._openNbBtn.setAttribute("data-testid", "nd-cohort-open-nb");
+    this._openNbBtn.style.cssText = BTN_CSS;
+    this._openNbBtn.disabled = true;
+    this._openNbBtn.addEventListener("click", () => void this._openGroupNotebook());
+
+    row2.append(this._exportTsvBtn, this._openNbBtn);
+    top.append(row2);
+
+    this._statusEl = document.createElement("div");
+    this._statusEl.dataset.testid = "nd-cohort-status";
+    this._statusEl.style.cssText = "font-size:11px;color:var(--jp-ui-font-color2);";
+    this._statusEl.textContent = "Select a BIDS folder in /data and click Run Summary.";
+    top.append(this._statusEl);
+
+    this._warningsEl = document.createElement("div");
+    this._warningsEl.style.cssText =
+      "display:none;padding:6px 8px;border-radius:4px;border:1px solid var(--jp-warn-color1, #ed6c02);background:rgba(237, 108, 2, 0.12);font-size:11px;white-space:pre-line;";
+    top.append(this._warningsEl);
+
+    this._tableHost = document.createElement("div");
+    this._tableHost.style.cssText = "flex:1 1 auto;overflow:auto;padding:10px 12px;";
+    this._tableHost.textContent = "No cohort summary computed yet.";
+
+    this.node.append(top, this._tableHost);
+    void this._refreshRoots(initialRoot);
+  }
+
+  public selectRoot(root: string): void {
+    void this._refreshRoots(root);
+  }
+
+  override dispose(): void {
+    this._runGen++;
+    super.dispose();
+  }
+
+  private async _refreshRoots(preferRoot?: string): Promise<void> {
+    const prev = preferRoot !== undefined ? preferRoot.replace(/^\/+|\/+$/g, "") : this._rootSelect.value;
+    this._rootSelect.replaceChildren();
+    this._rootSelect.append(new Option("/data (workspace root)", ""));
+    try {
+      const entries = await getBridge().list("");
+      const dirs = entries
+        .filter((e) => e.dir && !e.symlink && !e.name.startsWith("."))
+        .sort((a, b) => a.name.localeCompare(b.name));
+      for (const d of dirs) {
+        this._rootSelect.append(new Option(`/data/${d.name}`, d.name));
+      }
+      if (prev && dirs.some((d) => d.name === prev)) {
+        this._rootSelect.value = prev;
+      } else if (prev === "") {
+        this._rootSelect.value = "";
+      }
+    } catch {}
+  }
+
+  private async _runSummary(): Promise<void> {
+    const gen = ++this._runGen;
+    this._cancelRequested = false;
+    this._running = true;
+    this._runBtn.disabled = true;
+    this._cancelBtn.hidden = false;
+    this._exportTsvBtn.disabled = true;
+    this._openNbBtn.disabled = true;
+    this._lastExportedTsvPath = undefined;
+    this._warningsEl.style.display = "none";
+
+    const root = this._rootSelect.value;
+    const maskMode = this._maskModeSelect.value as CohortMaskMode;
+    const roiLabel = Math.max(0, Math.floor(Number(this._labelInput.value) || 0));
+    const suffixFilter = this._suffixInput.value.trim();
+
+    this._statusEl.textContent = `Scanning /data/${root || "."}…`;
+    try {
+      const bridge = getBridge();
+      const res = await runCohortSummary(bridge, COHORT_DEPS, {
+        root,
+        maskMode,
+        roiLabel,
+        suffixFilter,
+        excludeQcFail: this._exclFailCb.checked,
+        excludeQcWarn: this._exclWarnCb.checked,
+        excludeQcStale: this._exclStaleCb.checked,
+        excludeQcUnrated: this._exclUnratedCb.checked,
+        hasUnsavedQcDrafts: hasUnsavedQcDrafts(root),
+        isCancelled: () => this._cancelRequested || gen !== this._runGen || this.isDisposed,
+        onProgress: (done, total, cur) => {
+          if (gen !== this._runGen || this.isDisposed) return;
+          this._statusEl.textContent = cur
+            ? `Aggregating ${done + 1}/${total}: ${cur}`
+            : `Completed ${done}/${total} scan(s).`;
+        },
+      });
+      if (gen !== this._runGen || this.isDisposed) return;
+      this._lastResult = res;
+      this._renderResult(res);
+      this._exportTsvBtn.disabled = res.rows.length === 0;
+      this._openNbBtn.disabled = res.rows.length === 0;
+      this._statusEl.textContent =
+        `Cohort summary: ${res.rows.length} scan(s) · ${res.includedCount} included · ${res.excludedCount} excluded` +
+        (res.cancelled ? " (cancelled)" : "");
+      this.node.dataset.cohortState = JSON.stringify({
+        root: res.root,
+        total: res.rows.length,
+        included: res.includedCount,
+        excluded: res.excludedCount,
+        warnings: res.warnings.length,
+        cancelled: res.cancelled,
+      });
+    } catch (err) {
+      if (gen !== this._runGen || this.isDisposed) return;
+      this._statusEl.textContent = `Cohort summary failed: ${errorMessage(err)}`;
+      void showErrorMessage("Cohort Summary Error", errorMessage(err));
+    } finally {
+      if (gen === this._runGen && !this.isDisposed) {
+        this._running = false;
+        this._cancelRequested = false;
+        this._runBtn.disabled = false;
+        this._cancelBtn.hidden = true;
+        if (this._lastResult && this._lastResult.rows.length > 0) {
+          this._exportTsvBtn.disabled = false;
+          this._openNbBtn.disabled = false;
+        }
+      }
+    }
+  }
+
+  private _renderResult(res: CohortSummaryResult): void {
+    if (res.warnings.length) {
+      this._warningsEl.textContent = res.warnings.map((w) => `⚠ ${w}`).join("\n");
+      this._warningsEl.style.display = "block";
+    } else {
+      this._warningsEl.style.display = "none";
+    }
+
+    this._tableHost.replaceChildren();
+    if (!res.rows.length) {
+      this._tableHost.textContent = `No NIfTI scans found under /data/${res.root || "."}.`;
+      return;
+    }
+
+    const table = document.createElement("table");
+    table.style.cssText =
+      "width:100%;border-collapse:collapse;font-size:11px;font-family:var(--jp-code-font-family);";
+    const thead = document.createElement("thead");
+    const htr = document.createElement("tr");
+    const cols = [
+      "Participant",
+      "Scan",
+      "QC",
+      "Included",
+      "Vol (mm³)",
+      "Mean",
+      "SD (ddof=0)",
+      "Median",
+      "IQR",
+      ...res.participantsColumns,
+      "Reason",
+    ];
+    for (const c of cols) {
+      const th = document.createElement("th");
+      th.textContent = c;
+      th.style.cssText =
+        "text-align:left;padding:5px 7px;border-bottom:1px solid var(--jp-border-color1);position:sticky;top:0;background:var(--jp-layout-color2);white-space:nowrap;";
+      htr.append(th);
+    }
+    thead.append(htr);
+
+    const tbody = document.createElement("tbody");
+    const fmt = (v: number, d = 3) => (Number.isFinite(v) ? v.toFixed(d) : "n/a");
+    for (const r of res.rows) {
+      const tr = document.createElement("tr");
+      tr.style.cssText = r.included ? "" : "opacity:0.65;";
+      const vals = [
+        r.participantId || "—",
+        r.scanPath,
+        r.qcStatus,
+        r.included ? "yes" : "no",
+        fmt(r.volumeMm3, 1),
+        fmt(r.mean, 4),
+        fmt(r.std, 4),
+        fmt(r.median, 4),
+        fmt(r.iqr, 4),
+        ...res.participantsColumns.map((k) => r.participants[k] || "n/a"),
+        r.excludedReason || "",
+      ];
+      for (const v of vals) {
+        const td = document.createElement("td");
+        td.textContent = v;
+        td.style.cssText = "padding:4px 7px;border-bottom:1px solid var(--jp-border-color2);white-space:nowrap;";
+        tr.append(td);
+      }
+      tbody.append(tr);
+    }
+    table.append(thead, tbody);
+    this._tableHost.append(table);
+  }
+
+  private async _exportTsv(): Promise<string | undefined> {
+    if (!this._lastResult || this._running) return undefined;
+    try {
+      const bridge = getBridge();
+      const tsv = serializeCohortSummaryTsv(this._lastResult, COHORT_DEPS);
+      const outPath = this._lastResult.root
+        ? `${this._lastResult.root}/group_summary.tsv`
+        : "group_summary.tsv";
+      await bridge.write(outPath, new TextEncoder().encode(tsv));
+      this._lastExportedTsvPath = outPath;
+      await this._app.commands.execute("filebrowser:refresh").catch(() => {});
+      this._statusEl.textContent = `Exported spreadsheet-safe TSV to /data/${outPath} (${this._lastResult.rows.length} rows).`;
+      return outPath;
+    } catch (err) {
+      void showErrorMessage("Export TSV Failed", errorMessage(err));
+      return undefined;
+    }
+  }
+
+  private async _openGroupNotebook(): Promise<void> {
+    if (!this._lastResult || this._running) return;
+    const tsvPath = this._lastExportedTsvPath ?? (await this._exportTsv());
+    if (!tsvPath) return;
+    try {
+      const bridge = getBridge();
+      const nb = buildCohortAnalysisNotebook({
+        root: this._lastResult.root,
+        summaryTsvPath: tsvPath,
+        metricColumn: "mean",
+      });
+      const nbPath = await bridge.unique(this._lastResult.root, "cohort_group_analysis.ipynb");
+      await bridge.write(nbPath, new TextEncoder().encode(JSON.stringify(nb, null, 2)));
+      await this._app.commands.execute("filebrowser:refresh").catch(() => {});
+      await this._app.commands.execute("docmanager:open", { path: nbPath });
+      this._statusEl.textContent = `Opened Pyodide group analysis notebook: /data/${nbPath}`;
+    } catch (err) {
+      void showErrorMessage("Create Group Notebook Failed", errorMessage(err));
+    }
+  }
+}
+
+export const neurodeskCohortPlugin: JupyterFrontEndPlugin<void> = {
+  id: "@neurodesk/jupyterlite-extension:cohort",
+  autoStart: true,
+  optional: [ICommandPalette],
+  activate(app: JupyterFrontEnd, palette: ICommandPalette | null) {
+    let widget: CohortWorkbenchWidget | undefined;
+
+    app.commands.addCommand(CMD_OPEN_COHORT_WORKBENCH, {
+      label: "Neurodesk: BIDS Cohort & ROI Summary",
+      caption: "Aggregate BIDS participants.tsv, committed QC ratings, and NIfTI ROI metrics without booting the VM",
+      execute: (args?: { root?: string }) => {
+        const root = typeof args?.root === "string" ? args.root : undefined;
+        if (!widget || widget.isDisposed) {
+          widget = new CohortWorkbenchWidget(app, root);
+          app.shell.add(widget, "main");
+        } else if (root !== undefined) {
+          widget.selectRoot(root);
+        }
+        app.shell.activateById(widget.id);
+      },
+    });
+
+    palette?.addItem({
+      command: CMD_OPEN_COHORT_WORKBENCH,
+      category: "Neurodesk",
+    });
+  },
+};

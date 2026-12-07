@@ -1,0 +1,931 @@
+/**
+ * Zero-VM browser BIDS Cohort & ROI Summary engine (Wave K1).
+ *
+ * Joins:
+ *  - discovered NIfTI scans under `/data/<root>` (excluding symlinks & hidden internal dirs),
+ *  - `<root>/participants.tsv` demographics by exact `participant_id`,
+ *  - committed `<root>/qc_ratings.tsv` (NEVER localStorage drafts) by canonical scan path,
+ *    reusing QC Gallery's spreadsheet-v1 decoding and staleness/fingerprint semantics.
+ *
+ * Applies configured QC exclusions BEFORE reading voxel payloads, enforces strict geometry
+ * equality (`checkOverlayGeometry`) for paired masks (never silently resampling), computes
+ * population SD (`ddof=0`) and numpy-linear median/IQR, and exports spreadsheet-safe TSV
+ * where numeric columns stay raw finite numbers (or `n/a`) and text columns are bijectively
+ * escaped with `tsv_format = spreadsheet-v1`.
+ */
+
+import type {
+  NiftiRangeReader,
+  OverlayRule,
+  ParsedNiftiHeader,
+} from "./nifti-slices";
+
+export interface CohortRuntimeDeps {
+  readBoundedFrame0: (
+    bridge: NiftiRangeReader,
+    path: string,
+    fileSize: number,
+    isCancelled: () => boolean,
+  ) => Promise<{ header: ParsedNiftiHeader; headerBytes: Uint8Array; frameBytes: Uint8Array }>;
+  readVoxel: (dv: DataView, byteOffset: number, datatype: number, le: boolean) => number;
+  computeContentFingerprint: (
+    fileSize: number,
+    headerBytes: Uint8Array,
+    frameBytes: Uint8Array,
+  ) => Promise<string>;
+  checkOverlayGeometry: (
+    base: ParsedNiftiHeader,
+    overlay: ParsedNiftiHeader,
+  ) => { ok: true } | { ok: false; reason: string };
+  classifyOverlayRule: (path: string) => OverlayRule;
+  escapeTsvField: (text: string) => string;
+  unescapeTsvField: (text: string) => string;
+  escapeSpreadsheetTsvField: (text: string) => string;
+  unescapeSpreadsheetTsvField: (text: string) => string;
+}
+
+const QC_TSV_SPREADSHEET_FORMAT = "spreadsheet-v1";
+
+export const MAX_COHORT_SCAN_FILES = 1000;
+export const MAX_QUANTILE_VOXELS = 4_000_000;
+export const MAX_COHORT_FILE_BYTES = 128 * 1024 * 1024;
+
+export type CohortMaskMode = "nonzero_voxels" | "all_voxels" | "paired_mask";
+export type CohortQcStatus = "pass" | "warn" | "fail" | "unrated" | "stale";
+
+export interface CohortFsEntry {
+  name: string;
+  path: string;
+  dir: boolean;
+  symlink?: boolean;
+}
+
+export interface CohortFsStat {
+  dir: boolean;
+  size: number;
+  mtimeMs: number;
+  symlink?: boolean;
+}
+
+export interface CohortFsLike extends NiftiRangeReader {
+  list(path: string): Promise<CohortFsEntry[]>;
+  stat(path: string): Promise<CohortFsStat>;
+  read(path: string): Promise<Uint8Array>;
+}
+
+export interface CohortOptions {
+  root: string;
+  maskMode?: CohortMaskMode;
+  /** Optional integer label for `_dseg` masks (`0` or omitted = all non-zero labels). */
+  roiLabel?: number;
+  excludeQcFail?: boolean;
+  excludeQcWarn?: boolean;
+  excludeQcStale?: boolean;
+  excludeQcUnrated?: boolean;
+  /** Optional suffix filter (e.g. `"T1w"`, `"bold"`). Empty = all non-mask NIfTI scans. */
+  suffixFilter?: string;
+  hasUnsavedQcDrafts?: boolean;
+  isCancelled?: () => boolean;
+  onProgress?: (done: number, total: number, currentPath: string) => void;
+}
+
+export interface CohortRow {
+  participantId: string;
+  sessionId: string;
+  scanPath: string;
+  maskPath: string;
+  qcRating: "pass" | "warn" | "fail" | "unrated";
+  qcStatus: CohortQcStatus;
+  qcNote: string;
+  included: boolean;
+  excludedReason: string;
+  voxelCount: number;
+  finiteCount: number;
+  volumeMm3: number;
+  mean: number;
+  std: number;
+  median: number;
+  q25: number;
+  q75: number;
+  iqr: number;
+  min: number;
+  max: number;
+  participants: Record<string, string>;
+}
+
+export interface CohortSummaryResult {
+  root: string;
+  maskMode: CohortMaskMode;
+  roiLabel: number;
+  rows: CohortRow[];
+  participantsColumns: string[];
+  includedCount: number;
+  excludedCount: number;
+  truncated: boolean;
+  cancelled: boolean;
+  warnings: string[];
+}
+
+interface ParsedQcRow {
+  rating: "pass" | "warn" | "fail" | "unrated";
+  note: string;
+  ratedSize?: number;
+  ratedMtimeMs?: number;
+  ratedFingerprint?: string;
+  ratedOverlayPath?: string;
+  ratedOverlayFingerprint?: string;
+}
+
+function normalizeRel(path: string): string {
+  return path.replace(/^\/+/, "").replace(/\/+$/, "");
+}
+
+function isNiftiPath(path: string): boolean {
+  return /\.nii(?:\.gz)?$/i.test(path);
+}
+
+function isMaskOrSegPath(path: string): boolean {
+  return /_(?:mask|dseg|probseg)\.nii(?:\.gz)?$/i.test(path);
+}
+
+function extractSubject(relPath: string): string {
+  const m = /(?:^|\/)(sub-[A-Za-z0-9]+)(?:\/|_|$)/.exec(relPath);
+  return m ? m[1] : "";
+}
+
+function extractSession(relPath: string): string {
+  const m = /(?:^|\/)(ses-[A-Za-z0-9]+)(?:\/|_|$)/.exec(relPath);
+  return m ? m[1] : "";
+}
+
+function extractBidsStem(path: string): string {
+  const leaf = path.slice(path.lastIndexOf("/") + 1);
+  return leaf.replace(/\.nii(?:\.gz)?$/i, "");
+}
+
+function spatialUnitScaleMm(units: number): number {
+  const code = units & 0x07;
+  if (code === 1) return 1000;
+  if (code === 3) return 0.001;
+  return 1;
+}
+
+export function headerVoxelVolumeMm3(hdr: ParsedNiftiHeader): number {
+  const scale = spatialUnitScaleMm(hdr.spatialUnits);
+  const scale3 = scale * scale * scale;
+  const a = hdr.affine;
+  if (a && a.length >= 3) {
+    const det =
+      a[0][0] * (a[1][1] * a[2][2] - a[1][2] * a[2][1]) -
+      a[0][1] * (a[1][0] * a[2][2] - a[1][2] * a[2][0]) +
+      a[0][2] * (a[1][0] * a[2][1] - a[1][1] * a[2][0]);
+    if (Number.isFinite(det) && Math.abs(det) > 0) {
+      return Math.abs(det) * scale3;
+    }
+  }
+  const v = Math.abs(hdr.pixdim[0] * hdr.pixdim[1] * hdr.pixdim[2]);
+  return Number.isFinite(v) && v > 0 ? v * scale3 : 0;
+}
+
+/**
+ * Computes exact numpy-default `method="linear"` percentile on an already-sorted numeric array.
+ */
+export function numpyLinearQuantile(sorted: Float64Array | Float32Array | number[], p: number): number {
+  const n = sorted.length;
+  if (n === 0) return Number.NaN;
+  if (n === 1) return sorted[0];
+  const clamped = Math.max(0, Math.min(1, p));
+  const idx = clamped * (n - 1);
+  const lo = Math.floor(idx);
+  const hi = Math.ceil(idx);
+  if (lo === hi) return sorted[lo];
+  const frac = idx - lo;
+  return sorted[lo] * (1 - frac) + sorted[hi] * frac;
+}
+
+/** Parses `<root>/participants.tsv` (BOM/CRLF safe, `n/a` treated as missing). */
+export function parseParticipantsTsv(
+  rawText: string,
+): { columns: string[]; byId: Map<string, Record<string, string>>; warnings: string[] } {
+  const warnings: string[] = [];
+  const text = rawText.replace(/^\ufeff/, "");
+  const lines = text.split(/\r?\n/).filter((l) => l.trim().length > 0);
+  if (!lines.length) {
+    return { columns: [], byId: new Map(), warnings };
+  }
+  const headers = lines[0].split("\t").map((h) => h.trim());
+  const idIdx = headers.indexOf("participant_id");
+  if (idIdx < 0) {
+    warnings.push("participants.tsv is missing required 'participant_id' column — demographic columns skipped.");
+    return { columns: [], byId: new Map(), warnings };
+  }
+  const extraCols = headers.filter((h, idx) => idx !== idIdx && h.length > 0);
+  const byId = new Map<string, Record<string, string>>();
+  for (let i = 1; i < lines.length; i++) {
+    const cols = lines[i].split("\t");
+    const pid = (cols[idIdx] ?? "").trim();
+    if (!pid || pid.toLowerCase() === "n/a") continue;
+    if (byId.has(pid)) {
+      warnings.push(`Duplicate participant_id "${pid}" in participants.tsv (later row used).`);
+    }
+    const rec: Record<string, string> = {};
+    for (let c = 0; c < headers.length; c++) {
+      if (c === idIdx || !headers[c]) continue;
+      const val = (cols[c] ?? "").trim();
+      rec[headers[c]] = val.toLowerCase() === "n/a" ? "" : val;
+    }
+    byId.set(pid, rec);
+  }
+  return { columns: extraCols, byId, warnings };
+}
+
+/** Parses committed `<root>/qc_ratings.tsv` reusing QC Gallery's escaping and metadata fields. */
+export function parseCommittedQcTsv(
+  rawText: string,
+  tsv: Pick<CohortRuntimeDeps, "unescapeTsvField" | "unescapeSpreadsheetTsvField">,
+): { byPath: Map<string, ParsedQcRow>; warnings: string[] } {
+  const warnings: string[] = [];
+  const byPath = new Map<string, ParsedQcRow>();
+  const text = rawText.replace(/^\ufeff/, "");
+  const lines = text.split(/\r?\n/).filter((l) => l.trim().length > 0);
+  if (lines.length < 2) return { byPath, warnings };
+  const headers = lines[0].split("\t").map((h) => h.trim());
+  const fileIdx = headers.indexOf("file");
+  const ratingIdx = headers.indexOf("rating");
+  if (fileIdx < 0 || ratingIdx < 0) {
+    warnings.push("qc_ratings.tsv is missing required 'file' or 'rating' columns.");
+    return { byPath, warnings };
+  }
+  const noteIdx = headers.indexOf("note");
+  const sizeIdx = headers.indexOf("size_bytes") >= 0 ? headers.indexOf("size_bytes") : headers.indexOf("file_size");
+  const mtimeIdx = headers.indexOf("mtime_ms") >= 0 ? headers.indexOf("mtime_ms") : headers.indexOf("file_mtime_ms");
+  const fpIdx = headers.indexOf("fingerprint");
+  const ovPathIdx = headers.indexOf("overlay_path");
+  const ovFpIdx = headers.indexOf("overlay_fingerprint");
+  const fmtIdx = headers.indexOf("tsv_format");
+
+  for (let i = 1; i < lines.length; i++) {
+    const cols = lines[i].split("\t");
+    const rawFile = tsv.unescapeTsvField(cols[fileIdx] ?? "").trim();
+    const key = normalizeRel(rawFile);
+    if (!key) continue;
+    if (byPath.has(key)) {
+      warnings.push(`Duplicate QC rating row for "${key}" in qc_ratings.tsv (later row used).`);
+    }
+    const r = (cols[ratingIdx] ?? "").trim().toLowerCase();
+    const rating: ParsedQcRow["rating"] = r === "pass" || r === "warn" || r === "fail" ? r : "unrated";
+    const isSpreadsheet = fmtIdx >= 0 && (cols[fmtIdx] ?? "").trim() === QC_TSV_SPREADSHEET_FORMAT;
+    const note = noteIdx >= 0
+      ? (isSpreadsheet ? tsv.unescapeSpreadsheetTsvField(cols[noteIdx] ?? "") : tsv.unescapeTsvField(cols[noteIdx] ?? ""))
+      : "";
+    const ratedSize = sizeIdx >= 0 && cols[sizeIdx]?.trim() ? Number(cols[sizeIdx]) : undefined;
+    const ratedMtimeMs = mtimeIdx >= 0 && cols[mtimeIdx]?.trim() ? Number(cols[mtimeIdx]) : undefined;
+    const ratedFingerprint = fpIdx >= 0 ? (cols[fpIdx]?.trim() || undefined) : undefined;
+    const ratedOverlayPath = ovPathIdx >= 0 ? (normalizeRel(tsv.unescapeTsvField(cols[ovPathIdx] ?? "").trim()) || undefined) : undefined;
+    const ratedOverlayFingerprint = ovFpIdx >= 0 ? (cols[ovFpIdx]?.trim() || undefined) : undefined;
+
+    byPath.set(key, {
+      rating,
+      note,
+      ratedSize: ratedSize !== undefined && Number.isFinite(ratedSize) ? ratedSize : undefined,
+      ratedMtimeMs: ratedMtimeMs !== undefined && Number.isFinite(ratedMtimeMs) ? ratedMtimeMs : undefined,
+      ratedFingerprint,
+      ratedOverlayPath,
+      ratedOverlayFingerprint,
+    });
+  }
+  return { byPath, warnings };
+}
+
+const DERIVATIVE_ONLY_ENTITIES = new Set([
+  "desc",
+  "label",
+  "space",
+  "res",
+  "seg",
+  "from",
+  "to",
+  "mode",
+  "den",
+]);
+
+function parseAcquisitionEntities(stem: string): Map<string, string> {
+  const map = new Map<string, string>();
+  for (const tok of stem.split("_")) {
+    const dash = tok.indexOf("-");
+    if (dash <= 0) continue;
+    const key = tok.slice(0, dash).toLowerCase();
+    const val = tok.slice(dash + 1);
+    if (!val || DERIVATIVE_ONLY_ENTITIES.has(key)) continue;
+    map.set(key, val);
+  }
+  return map;
+}
+
+function acquisitionEntitiesEqual(a: Map<string, string>, b: Map<string, string>): boolean {
+  if (a.size !== b.size) return false;
+  for (const [k, v] of a) {
+    if (b.get(k) !== v) return false;
+  }
+  return true;
+}
+
+type MaskPairResult =
+  | { status: "matched"; path: string }
+  | { status: "missing" }
+  | { status: "ambiguous"; candidates: string[] };
+
+function pairMaskForScan(scanPath: string, maskPaths: string[]): MaskPairResult {
+  if (!maskPaths.length) return { status: "missing" };
+  const sub = extractSubject(scanPath);
+  const ses = extractSession(scanPath);
+  const scanDir = scanPath.includes("/") ? scanPath.slice(0, scanPath.lastIndexOf("/")) : "";
+  const scanFullStem = extractBidsStem(scanPath);
+  const suffixMatch = /_([A-Za-z0-9]+)$/.exec(scanFullStem);
+  const scanSuffix = suffixMatch ? suffixMatch[1].toLowerCase() : "";
+  const scanEntityStem = suffixMatch ? scanFullStem.slice(0, -suffixMatch[0].length) : scanFullStem;
+  const scanAcqEntities = parseAcquisitionEntities(scanEntityStem);
+
+  const score = (m: string): number => {
+    const mSub = extractSubject(m);
+    const mSes = extractSession(m);
+    if (sub && mSub !== sub) return -1;
+    if (ses && mSes && mSes !== ses) return -1;
+    if (!ses && mSes) return -1;
+
+    const mStem = extractBidsStem(m);
+    // Strip trailing _mask / _dseg / _probseg to inspect the mask's acquisition stem.
+    const mBase = mStem.replace(/_(?:mask|dseg|probseg)$/i, "");
+    const mAcqEntities = parseAcquisitionEntities(mBase);
+    // Every acquisition entity (sub, ses, task, acq, run, echo, dir, ...) must match identically
+    // so e.g. `sub-01_run-2_desc-brain_mask` can never pair with `sub-01_T1w`!
+    if (!acquisitionEntitiesEqual(scanAcqEntities, mAcqEntities)) return -1;
+
+    let s = -1;
+    if (mBase === scanFullStem || mBase.startsWith(`${scanFullStem}_`)) {
+      // Exact scan-acquisition stem match (e.g. sub-01_run-1_T1w_mask for sub-01_run-1_T1w).
+      s = 40;
+    } else if (scanEntityStem && (mBase === scanEntityStem || mBase.startsWith(`${scanEntityStem}_`))) {
+      // Entity-prefix match (e.g. sub-01_desc-brain_mask or sub-01_space-orig_desc-brain_mask for sub-01_T1w) —
+      // reject if mask carries ANY bare BIDS suffix token differing from scanSuffix (e.g. `sub-01_T2w_desc-brain_mask`
+      // or `sub-01_T2w_mask` must never pair with `sub-01_T1w`!).
+      const rest = mBase.slice(scanEntityStem.length).replace(/^_/, "");
+      if (rest && scanSuffix) {
+        for (const tok of rest.split("_")) {
+          if (tok && !tok.includes("-") && tok.toLowerCase() !== scanSuffix) {
+            return -1;
+          }
+        }
+      }
+      s = 20;
+    } else {
+      return -1;
+    }
+
+    const mDir = m.includes("/") ? m.slice(0, m.lastIndexOf("/")) : "";
+    if (mDir === scanDir) s += 10;
+    if (/_mask\.nii(?:\.gz)?$/i.test(m)) s += 3;
+    else if (/_dseg\.nii(?:\.gz)?$/i.test(m)) s += 2;
+    else if (/_probseg\.nii(?:\.gz)?$/i.test(m)) s += 1;
+    return s;
+  };
+
+  let bestScore = -1;
+  let tied: string[] = [];
+  for (const m of maskPaths) {
+    const sc = score(m);
+    if (sc < 0) continue;
+    if (sc > bestScore) {
+      bestScore = sc;
+      tied = [m];
+    } else if (sc === bestScore) {
+      tied.push(m);
+    }
+  }
+  if (bestScore < 0 || tied.length === 0) return { status: "missing" };
+  if (tied.length > 1) return { status: "ambiguous", candidates: tied };
+  return { status: "matched", path: tied[0] };
+}
+
+function yieldTick(): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, 0));
+}
+
+/**
+ * Runs a zero-VM BIDS Cohort & ROI Summary scan over `/data/<root>`.
+ */
+export async function runCohortSummary(
+  fs: CohortFsLike,
+  deps: CohortRuntimeDeps,
+  opts: CohortOptions,
+): Promise<CohortSummaryResult> {
+  const root = normalizeRel(opts.root);
+  const maskMode: CohortMaskMode = opts.maskMode ?? "nonzero_voxels";
+  const roiLabel = Number.isInteger(opts.roiLabel) && (opts.roiLabel ?? 0) > 0 ? opts.roiLabel! : 0;
+  const excludeQcFail = opts.excludeQcFail ?? true;
+  const excludeQcWarn = opts.excludeQcWarn ?? false;
+  const excludeQcStale = opts.excludeQcStale ?? false;
+  const excludeQcUnrated = opts.excludeQcUnrated ?? false;
+  const suffixFilter = (opts.suffixFilter ?? "").trim().toLowerCase();
+  const isCancelled = opts.isCancelled ?? (() => false);
+  const warnings: string[] = [];
+
+  if (opts.hasUnsavedQcDrafts) {
+    warnings.push(
+      "Unsaved QC Gallery draft ratings exist in this browser; only committed qc_ratings.tsv is used here. Export/Save qc_ratings.tsv in QC Gallery first to include recent ratings.",
+    );
+  }
+
+  // 1. Discover NIfTI files under root (bounded, no symlinks, no hidden internal dirs).
+  const allNiftis: string[] = [];
+  let truncated = false;
+  const walk = async (dir: string): Promise<void> => {
+    if (isCancelled() || truncated) return;
+    let items: CohortFsEntry[];
+    try {
+      items = await fs.list(dir);
+    } catch {
+      return;
+    }
+    items.sort((a, b) => a.name.localeCompare(b.name));
+    for (const item of items) {
+      if (isCancelled()) return;
+      if (item.symlink || item.name.startsWith(".")) continue;
+      if (item.dir) {
+        await walk(normalizeRel(item.path));
+      } else if (isNiftiPath(item.name)) {
+        if (allNiftis.length >= MAX_COHORT_SCAN_FILES) {
+          truncated = true;
+          return;
+        }
+        allNiftis.push(normalizeRel(item.path));
+      }
+    }
+  };
+  await walk(root);
+  if (isCancelled()) {
+    return {
+      root,
+      maskMode,
+      roiLabel,
+      rows: [],
+      participantsColumns: [],
+      includedCount: 0,
+      excludedCount: 0,
+      truncated,
+      cancelled: true,
+      warnings,
+    };
+  }
+
+  if (truncated) {
+    warnings.push(`Scan capped at ${MAX_COHORT_SCAN_FILES} NIfTI files under /data/${root || "."}.`);
+  }
+
+  // 2. Load participants.tsv and committed qc_ratings.tsv if present under root.
+  const joinRoot = (name: string) => (root ? `${root}/${name}` : name);
+  let participantsColumns: string[] = [];
+  let participantsById = new Map<string, Record<string, string>>();
+  try {
+    const pSt = await fs.stat(joinRoot("participants.tsv"));
+    if (!pSt.dir && !pSt.symlink && pSt.size <= 8 * 1024 * 1024) {
+      const pBytes = await fs.read(joinRoot("participants.tsv"));
+      const parsed = parseParticipantsTsv(new TextDecoder().decode(pBytes));
+      participantsColumns = parsed.columns;
+      participantsById = parsed.byId;
+      warnings.push(...parsed.warnings);
+    }
+  } catch {
+    // Optional in non-BIDS folders
+  }
+
+  let qcByPath = new Map<string, ParsedQcRow>();
+  try {
+    const qSt = await fs.stat(joinRoot("qc_ratings.tsv"));
+    if (!qSt.dir && !qSt.symlink && qSt.size <= 8 * 1024 * 1024) {
+      const qBytes = await fs.read(joinRoot("qc_ratings.tsv"));
+      const parsed = parseCommittedQcTsv(new TextDecoder().decode(qBytes), deps);
+      qcByPath = parsed.byPath;
+      warnings.push(...parsed.warnings);
+    }
+  } catch {
+    // Optional when no QC ratings have been committed yet
+  }
+
+  const maskPaths = allNiftis.filter((p) => isMaskOrSegPath(p));
+  const scanPaths = allNiftis.filter((p) => {
+    if (isMaskOrSegPath(p)) return false;
+    if (suffixFilter) {
+      const stem = extractBidsStem(p).toLowerCase();
+      if (!stem.endsWith(`_${suffixFilter}`) && stem !== suffixFilter) return false;
+    }
+    return true;
+  });
+
+  const rows: CohortRow[] = [];
+  let cancelled = isCancelled();
+
+  for (let idx = 0; idx < scanPaths.length; idx++) {
+    if (isCancelled()) {
+      cancelled = true;
+      break;
+    }
+    const scanPath = scanPaths[idx];
+    opts.onProgress?.(idx, scanPaths.length, scanPath);
+
+    const participantId = extractSubject(scanPath);
+    const sessionId = extractSession(scanPath);
+    const demo = participantId ? (participantsById.get(participantId) ?? {}) : {};
+
+    // Look up committed QC by full /data-relative path or root-relative path.
+    const rootRel = root && scanPath.startsWith(`${root}/`) ? scanPath.slice(root.length + 1) : scanPath;
+    const qc = qcByPath.get(scanPath) ?? qcByPath.get(rootRel);
+    const qcRating: CohortRow["qcRating"] = qc?.rating ?? "unrated";
+    const qcNote = qc?.note ?? "";
+
+    const makeRow = (patch: Partial<CohortRow>): CohortRow => ({
+      participantId,
+      sessionId,
+      scanPath,
+      maskPath: "",
+      qcRating,
+      qcStatus: qcRating,
+      qcNote,
+      included: false,
+      excludedReason: "",
+      voxelCount: 0,
+      finiteCount: 0,
+      volumeMm3: Number.NaN,
+      mean: Number.NaN,
+      std: Number.NaN,
+      median: Number.NaN,
+      q25: Number.NaN,
+      q75: Number.NaN,
+      iqr: Number.NaN,
+      min: Number.NaN,
+      max: Number.NaN,
+      participants: demo,
+      ...patch,
+    });
+
+    let st: CohortFsStat;
+    try {
+      st = await fs.stat(scanPath);
+    } catch {
+      rows.push(makeRow({ excludedReason: "read_error" }));
+      continue;
+    }
+    if (st.symlink || st.dir) {
+      rows.push(makeRow({ excludedReason: "read_error" }));
+      continue;
+    }
+
+    // Preliminary staleness check (size/mtime, matching QC Gallery's 1000 ms tolerance) before loading image bytes.
+    let qcStatus: CohortQcStatus = qcRating;
+    if (qc && qcRating !== "unrated") {
+      if (qc.ratedSize !== undefined && qc.ratedSize !== st.size) {
+        qcStatus = "stale";
+      } else if (
+        qc.ratedFingerprint === undefined &&
+        qc.ratedMtimeMs !== undefined &&
+        Math.abs(qc.ratedMtimeMs - st.mtimeMs) > 1000
+      ) {
+        qcStatus = "stale";
+      }
+    }
+
+    // Resolve paired mask early so overlay-path staleness can also be checked BEFORE loading voxels!
+    let pairedMask: string | undefined;
+    if (maskMode === "paired_mask") {
+      const pair = pairMaskForScan(scanPath, maskPaths);
+      if (pair.status === "ambiguous") {
+        warnings.push(`Ambiguous mask pairing for "${scanPath}": ${pair.candidates.join(", ")}`);
+        rows.push(makeRow({ qcStatus, excludedReason: "mask_ambiguous" }));
+        continue;
+      }
+      if (pair.status === "matched") {
+        pairedMask = pair.path;
+      }
+    }
+
+    // Match QC Gallery staleness rule (qc-gallery.ts _isStale) ONLY when cohort is actually
+    // evaluating a paired overlay mask (`maskMode === "paired_mask"`):
+    // - A fingerprinted rating compares BOTH overlay paths including empty values (so adding a paired
+    //   mask to a previously overlay-free fingerprinted rating marks it stale before loading voxels).
+    // - Any rating with a recorded overlay_path that differs from the current paired mask is also stale.
+    // - In maskless modes (`nonzero_voxels`, `all_voxels`), no mask is used so a sibling QC overlay_path
+    //   must NOT falsely mark an unchanged scan stale.
+    if (maskMode === "paired_mask" && qc && qcRating !== "unrated") {
+      const curOvPath = pairedMask ?? "";
+      const curOvRel = curOvPath && root && curOvPath.startsWith(`${root}/`)
+        ? curOvPath.slice(root.length + 1)
+        : curOvPath;
+      const ratedOvPath = qc.ratedOverlayPath ?? "";
+      const overlayMatches =
+        ratedOvPath === curOvPath || (Boolean(curOvRel) && ratedOvPath === curOvRel);
+      if (qc.ratedFingerprint) {
+        if (!overlayMatches) qcStatus = "stale";
+      } else if (ratedOvPath && curOvPath && !overlayMatches) {
+        qcStatus = "stale";
+      }
+    }
+
+    // Apply configured exclusions BEFORE loading voxel payloads!
+    if (excludeQcFail && qcRating === "fail") {
+      rows.push(makeRow({ qcStatus, maskPath: pairedMask ?? "", excludedReason: "qc_fail" }));
+      continue;
+    }
+    if (excludeQcWarn && qcRating === "warn") {
+      rows.push(makeRow({ qcStatus, maskPath: pairedMask ?? "", excludedReason: "qc_warn" }));
+      continue;
+    }
+    if (excludeQcUnrated && qcRating === "unrated") {
+      rows.push(makeRow({ qcStatus, maskPath: pairedMask ?? "", excludedReason: "qc_unrated" }));
+      continue;
+    }
+    if (excludeQcStale && qcStatus === "stale") {
+      rows.push(makeRow({ qcStatus, maskPath: pairedMask ?? "", excludedReason: "qc_stale" }));
+      continue;
+    }
+    if (st.size > MAX_COHORT_FILE_BYTES) {
+      rows.push(makeRow({ qcStatus, maskPath: pairedMask ?? "", excludedReason: "file_too_large" }));
+      continue;
+    }
+    if (maskMode === "paired_mask" && !pairedMask) {
+      rows.push(makeRow({ qcStatus, excludedReason: "mask_missing" }));
+      continue;
+    }
+
+    // Load scan frame 0 bounded.
+    let scanData: { header: ParsedNiftiHeader; headerBytes: Uint8Array; frameBytes: Uint8Array };
+    try {
+      scanData = await deps.readBoundedFrame0(fs, scanPath, st.size, isCancelled);
+    } catch (err) {
+      if (isCancelled() || (err instanceof Error && err.message === "Cancelled")) {
+        cancelled = true;
+        break;
+      }
+      rows.push(makeRow({ qcStatus, maskPath: pairedMask ?? "", excludedReason: "read_error" }));
+      continue;
+    }
+
+    // Verify content fingerprint staleness if QC recorded a fingerprint.
+    if (qc?.ratedFingerprint && qcRating !== "unrated") {
+      const fp = await deps.computeContentFingerprint(st.size, scanData.headerBytes, scanData.frameBytes);
+      if (fp !== qc.ratedFingerprint) {
+        qcStatus = "stale";
+        if (excludeQcStale) {
+          rows.push(makeRow({ qcStatus, maskPath: pairedMask ?? "", excludedReason: "qc_stale" }));
+          continue;
+        }
+      }
+    }
+
+    // Load paired mask frame 0 and enforce strict geometry check (never resample).
+    let maskData: { header: ParsedNiftiHeader; headerBytes: Uint8Array; frameBytes: Uint8Array } | undefined;
+    let maskRule: "mask" | "dseg" | "probseg" = "mask";
+    let maskSize = 0;
+    if (pairedMask) {
+      try {
+        const mst = await fs.stat(pairedMask);
+        if (mst.symlink || mst.dir || mst.size > MAX_COHORT_FILE_BYTES) {
+          rows.push(makeRow({ qcStatus, maskPath: pairedMask, excludedReason: "read_error" }));
+          continue;
+        }
+        maskSize = mst.size;
+        maskData = await deps.readBoundedFrame0(fs, pairedMask, maskSize, isCancelled);
+        maskRule = deps.classifyOverlayRule(pairedMask);
+      } catch (err) {
+        if (isCancelled() || (err instanceof Error && err.message === "Cancelled")) {
+          cancelled = true;
+          break;
+        }
+        rows.push(makeRow({ qcStatus, maskPath: pairedMask, excludedReason: "read_error" }));
+        continue;
+      }
+
+      const geom = deps.checkOverlayGeometry(scanData.header, maskData.header);
+      if (!geom.ok) {
+        rows.push(makeRow({ qcStatus, maskPath: pairedMask, excludedReason: "geometry_mismatch" }));
+        continue;
+      }
+
+      // Check overlay fingerprint staleness if QC recorded one for this overlay.
+      if (qc?.ratedOverlayPath && qc.ratedOverlayFingerprint) {
+        const maskRel = root && pairedMask.startsWith(`${root}/`) ? pairedMask.slice(root.length + 1) : pairedMask;
+        if (qc.ratedOverlayPath === pairedMask || qc.ratedOverlayPath === maskRel) {
+          const ovFp = await deps.computeContentFingerprint(maskSize, maskData.headerBytes, maskData.frameBytes);
+          if (ovFp !== qc.ratedOverlayFingerprint) {
+            qcStatus = "stale";
+            if (excludeQcStale) {
+              rows.push(makeRow({ qcStatus, maskPath: pairedMask, excludedReason: "qc_stale" }));
+              continue;
+            }
+          }
+        }
+      }
+    }
+
+    // Aggregate voxels across frame 0.
+    const hdr = scanData.header;
+    const totalVox = hdr.nx * hdr.ny * hdr.nz;
+    const scanDv = new DataView(
+      scanData.frameBytes.buffer,
+      scanData.frameBytes.byteOffset,
+      scanData.frameBytes.byteLength,
+    );
+    const maskDv = maskData
+      ? new DataView(maskData.frameBytes.buffer, maskData.frameBytes.byteOffset, maskData.frameBytes.byteLength)
+      : undefined;
+
+    let voxelCount = 0;
+    let finiteCount = 0;
+    let mean = 0;
+    let m2 = 0;
+    let min = Number.POSITIVE_INFINITY;
+    let max = Number.NEGATIVE_INFINITY;
+    const finiteVals: number[] = [];
+    let quantileCapped = false;
+
+    for (let v = 0; v < totalVox; v++) {
+      if (maskData && maskDv) {
+        const mRaw = deps.readVoxel(
+          maskDv,
+          v * maskData.header.bytesPerVoxel,
+          maskData.header.datatype,
+          maskData.header.littleEndian,
+        );
+        const mVal = Number.isFinite(mRaw) ? mRaw * maskData.header.slope + maskData.header.inter : Number.NaN;
+        if (!Number.isFinite(mVal)) continue;
+        if (maskRule === "probseg") {
+          if (mVal < 0.5) continue;
+        } else if (maskRule === "dseg") {
+          const rounded = Math.round(mVal);
+          if (roiLabel > 0 ? rounded !== roiLabel : rounded <= 0) continue;
+        } else {
+          if (mVal <= 0) continue;
+        }
+      }
+
+      const sRaw = deps.readVoxel(scanDv, v * hdr.bytesPerVoxel, hdr.datatype, hdr.littleEndian);
+      const sVal = Number.isFinite(sRaw) ? sRaw * hdr.slope + hdr.inter : Number.NaN;
+      if (!maskData && maskMode === "nonzero_voxels") {
+        if (!Number.isFinite(sVal) || sVal === 0) continue;
+      }
+
+      voxelCount++;
+      if (!Number.isFinite(sVal)) continue;
+      finiteCount++;
+      const delta = sVal - mean;
+      mean += delta / finiteCount;
+      m2 += delta * (sVal - mean);
+      if (sVal < min) min = sVal;
+      if (sVal > max) max = sVal;
+      if (finiteVals.length < MAX_QUANTILE_VOXELS) {
+        finiteVals.push(sVal);
+      } else {
+        quantileCapped = true;
+      }
+    }
+
+    if (voxelCount === 0 || finiteCount === 0) {
+      rows.push(makeRow({
+        qcStatus,
+        maskPath: pairedMask ?? "",
+        voxelCount,
+        finiteCount,
+        excludedReason: "empty_roi",
+      }));
+      await yieldTick();
+      continue;
+    }
+
+    if (quantileCapped) {
+      warnings.push(`Quantiles for "${scanPath}" capped at first ${MAX_QUANTILE_VOXELS.toLocaleString()} finite voxels.`);
+    }
+
+    const sorted = new Float64Array(finiteVals);
+    sorted.sort();
+    const q25 = numpyLinearQuantile(sorted, 0.25);
+    const median = numpyLinearQuantile(sorted, 0.5);
+    const q75 = numpyLinearQuantile(sorted, 0.75);
+    const voxVol = headerVoxelVolumeMm3(hdr);
+
+    rows.push(makeRow({
+      qcStatus,
+      maskPath: pairedMask ?? "",
+      included: true,
+      excludedReason: "",
+      voxelCount,
+      finiteCount,
+      volumeMm3: voxelCount * voxVol,
+      mean,
+      std: Math.sqrt(m2 / finiteCount),
+      median,
+      q25,
+      q75,
+      iqr: q75 - q25,
+      min,
+      max,
+    }));
+
+    await yieldTick();
+  }
+
+  if (isCancelled()) cancelled = true;
+  opts.onProgress?.(scanPaths.length, scanPaths.length, "");
+
+  const includedCount = rows.filter((r) => r.included).length;
+  return {
+    root,
+    maskMode,
+    roiLabel,
+    rows,
+    participantsColumns,
+    includedCount,
+    excludedCount: rows.length - includedCount,
+    truncated,
+    cancelled,
+    warnings,
+  };
+}
+
+function fmtNum(v: number, digits = 6): string {
+  return Number.isFinite(v) ? Number(v.toFixed(digits)).toString() : "n/a";
+}
+
+/**
+ * Serializes a `CohortSummaryResult` to BIDS-friendly `group_summary.tsv`.
+ *
+ * Security & spreadsheet invariants:
+ * - Numeric columns (`included`, `voxel_count`, `finite_count`, `volume_mm3`, `mean`, `std`,
+ *   `median`, `iqr`, `min`, `max`) are written as raw finite numbers (or `n/a`) — NEVER quoted
+ *   with a leading `'` so signed values like `-0.53` remain numeric in Excel/pandas!
+ * - Text and path columns (`participant_id`, `session_id`, `scan_path`, `mask_path`, `qc_note`,
+ *   joined `participants.tsv` text values) are bijectively escaped with `escapeSpreadsheetTsvField`
+ *   (`tsv_format = spreadsheet-v1`).
+ */
+export function serializeCohortSummaryTsv(
+  result: CohortSummaryResult,
+  tsv: Pick<CohortRuntimeDeps, "escapeTsvField" | "escapeSpreadsheetTsvField">,
+): string {
+  const baseHeaders = [
+    "participant_id",
+    "session_id",
+    "scan_path",
+    "mask_path",
+    "qc_rating",
+    "qc_status",
+    "included",
+    "excluded_reason",
+    "voxel_count",
+    "finite_count",
+    "volume_mm3",
+    "mean",
+    "std",
+    "median",
+    "iqr",
+    "min",
+    "max",
+    "qc_note",
+    "tsv_format",
+  ];
+  const extraHeaders = result.participantsColumns.map((c) => `p_${c}`);
+  const lines = [[...baseHeaders, ...extraHeaders].join("\t")];
+
+  const isPlainNumber = (s: string) => /^[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?$/.test(s);
+
+  for (const r of result.rows) {
+    const baseCols = [
+      tsv.escapeSpreadsheetTsvField(r.participantId || "n/a"),
+      tsv.escapeSpreadsheetTsvField(r.sessionId || "n/a"),
+      tsv.escapeSpreadsheetTsvField(r.scanPath),
+      tsv.escapeSpreadsheetTsvField(r.maskPath || "n/a"),
+      r.qcRating,
+      r.qcStatus,
+      r.included ? "1" : "0",
+      tsv.escapeTsvField(r.excludedReason || "n/a"),
+      String(r.voxelCount),
+      String(r.finiteCount),
+      fmtNum(r.volumeMm3, 4),
+      fmtNum(r.mean, 6),
+      fmtNum(r.std, 6),
+      fmtNum(r.median, 6),
+      fmtNum(r.iqr, 6),
+      fmtNum(r.min, 6),
+      fmtNum(r.max, 6),
+      tsv.escapeSpreadsheetTsvField(r.qcNote),
+      QC_TSV_SPREADSHEET_FORMAT,
+    ];
+    const extraCols = result.participantsColumns.map((c) => {
+      const raw = (r.participants[c] ?? "").trim();
+      if (!raw) return "n/a";
+      // Keep pure signed/unsigned numbers unquoted (and safe in spreadsheets since only bare numbers pass),
+      // while escaping arbitrary text (including `=CMD()`, `+foo`, `@bar`, `-foo`).
+      if (isPlainNumber(raw) && !raw.startsWith("+")) return raw;
+      return tsv.escapeSpreadsheetTsvField(raw);
+    });
+    lines.push([...baseCols, ...extraCols].join("\t"));
+  }
+  return `${lines.join("\n")}\n`;
+}

@@ -80,8 +80,27 @@ export interface BridgeStorageSummary {
   mlCacheError?: string;
   assetCacheEntries?: number;
   assetCacheBytes?: number;
+  writerLockAvailable?: boolean;
   containerSource: BridgeContainerSourceMode;
   lastError?: string;
+}
+
+export interface BridgeWorkspaceUsageEntry {
+  path: string;
+  isDir: boolean;
+  bytes: number;
+  fileCount: number;
+  mtimeMs: number;
+  deletable: boolean;
+  reason?: string;
+}
+
+export interface BridgeWorkspaceUsageSummary {
+  totalBytes: number;
+  totalFiles: number;
+  truncated: boolean;
+  entries: BridgeWorkspaceUsageEntry[];
+  mountedFolders: string[];
 }
 
 export interface BridgePruneResult {
@@ -229,6 +248,7 @@ export interface BridgeOpenNeuroFile {
 
 export interface BridgeOpenNeuroListing {
   id: string;
+  prefix?: string;
   files: BridgeOpenNeuroFile[];
   subjects: string[];
   modalities: string[];
@@ -518,6 +538,17 @@ export interface BridgeTerminalHandle {
   kill(): void;
 }
 
+export type BridgeNiimathQuickOpId = "smooth2mm" | "otsuMask" | "inm1000";
+
+export interface BridgeNiimathQuickOpResult {
+  op: BridgeNiimathQuickOpId;
+  inputPath: string;
+  outputPath: string;
+  bytes: number;
+  colormap: string;
+  opacity: number;
+}
+
 export interface NeurodeskBridge {
   list(path: string): Promise<WorkspaceEntry[]>;
   stat(path: string): Promise<WorkspaceStat>;
@@ -547,6 +578,13 @@ export interface NeurodeskBridge {
   loadSampleVolume(): Promise<string>;
   exportWorkspace(): Promise<ExportWorkspaceResult>;
   storageInfo(): Promise<BridgeStorageSummary>;
+  probeOpfsLockStatus(): Promise<{ opfsState: BridgeStorageSummary["opfsState"]; writerLockAvailable: boolean }>;
+  workspaceUsage(): Promise<BridgeWorkspaceUsageSummary>;
+  deleteWorkspaceEntry(
+    path: string,
+    expectedBytes: number,
+    expectedMtimeMs: number,
+  ): Promise<{ deleted: boolean; path: string; freedBytes: number }>;
   setPersistData(enabled: boolean): Promise<BridgeStorageSummary>;
   flushPersistData(): Promise<void>;
   clearOpfsData(): Promise<BridgeStorageSummary>;
@@ -577,7 +615,7 @@ export interface NeurodeskBridge {
   listeningPorts(): Promise<number[]>;
   guestPortUrl(port: number, path?: string): Promise<string>;
   searchOpenNeuro(query: string): Promise<BridgeOpenNeuroDataset[]>;
-  listOpenNeuroDataset(id: string): Promise<BridgeOpenNeuroListing>;
+  listOpenNeuroDataset(id: string, prefix?: string): Promise<BridgeOpenNeuroListing>;
   downloadOpenNeuroFile(
     id: string,
     relPath: string,
@@ -652,6 +690,7 @@ export interface NeurodeskBridge {
     isCancelled?: () => boolean,
   ): Promise<BridgeTerminalHandle>;
   onMountChange(listener: (folderName: string) => void): () => void;
+  runNiimathQuickOp(srcPath: string, op: BridgeNiimathQuickOpId): Promise<BridgeNiimathQuickOpResult>;
 }
 
 /**
