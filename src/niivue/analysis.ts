@@ -677,3 +677,659 @@ export function computeRobustWindowRange(
   }
   return { calMin, calMax, excludedZeros, sampleCount };
 }
+
+export interface VoxelTsnrSummary {
+  finiteCount: number;
+  mean: number;
+  /** Population standard deviation (`sqrt(m2 / N)`). */
+  std: number;
+  /** Temporal SNR (`mean / std`), or `NaN` if `finiteCount < 3` or `std <= 0`. */
+  tsnr: number;
+}
+
+/**
+ * Computes single-voxel temporal SNR (`mean / std_pop`) from a `VoxelTimeSeries`.
+ * Returns `tsnr = NaN` when fewer than 3 finite frames exist or signal is constant (`std === 0`).
+ */
+export function computeVoxelTsnr(series: Pick<VoxelTimeSeries, "values">): VoxelTsnrSummary {
+  let finiteCount = 0;
+  let mean = 0;
+  let m2 = 0;
+  for (let i = 0; i < series.values.length; i++) {
+    const v = series.values[i];
+    if (!Number.isFinite(v)) continue;
+    finiteCount++;
+    const delta = v - mean;
+    mean += delta / finiteCount;
+    m2 += delta * (v - mean);
+  }
+  if (finiteCount === 0) {
+    return { finiteCount: 0, mean: Number.NaN, std: Number.NaN, tsnr: Number.NaN };
+  }
+  const std = Math.sqrt(m2 / finiteCount);
+  const tsnr = finiteCount >= 3 && Number.isFinite(std) && std > 0 ? mean / std : Number.NaN;
+  return { finiteCount, mean, std, tsnr };
+}
+
+export const FMRI_QC_MAX_SAMPLES = 60_000_000;
+export const FMRI_QC_FOREGROUND_RULE = "temporal_mean > 0.1 * p98_positive_mean";
+export const FMRI_QC_SPIKE_RULE = "median + 1.5 * IQR";
+
+export interface GlobalFmriQcResult {
+  volumeId: string;
+  frames: number;
+  nVox3D: number;
+  foregroundRule: string;
+  foregroundThreshold: number;
+  foregroundVoxels: number;
+  validTsnrVoxels: number;
+  constantForegroundVoxels: number;
+  meanTsnr: number;
+  medianTsnr: number;
+  /** Frame-to-frame RMS change for transitions `t = 1 .. frames - 1` (length `frames - 1`). */
+  dvars: number[];
+  dvarsMedian: number;
+  dvarsIqr: number;
+  spikeRule: string;
+  spikeThreshold: number;
+  /** 0-based frame indices (`1 .. frames - 1`) where `dvars[t - 1] > spikeThreshold`. */
+  spikeFrames: number[];
+  cancelled?: boolean;
+  error?: string;
+}
+
+export interface GlobalFmriQcOptions {
+  scalingOverride?: IntensityScaling;
+  maxSamples?: number;
+  yieldEveryFrames?: number;
+  shouldCancel?: () => boolean;
+}
+
+function linearQuantileSorted(sorted: ArrayLike<number>, p: number): number {
+  const n = sorted.length;
+  if (n === 0) return Number.NaN;
+  if (n === 1) return sorted[0];
+  const clamped = Math.max(0, Math.min(1, p));
+  const idx = clamped * (n - 1);
+  const lo = Math.floor(idx);
+  const hi = Math.ceil(idx);
+  if (lo === hi) return sorted[lo];
+  const frac = idx - lo;
+  return sorted[lo] * (1 - frac) + sorted[hi] * frac;
+}
+
+/**
+ * Deterministic 3-way-partition Quickselect (O(N) average, handles massive duplicates in 1 pass)
+ * returning the exact k-th smallest element in `arr[0..n-1]` without distorting quantiles under
+ * extreme outliers.
+ */
+function selectKthInPlace(arr: Float64Array, k: number): number {
+  let left = 0;
+  let right = arr.length - 1;
+  while (left < right) {
+    const mid = (left + right) >>> 1;
+    // Median-of-three pivot choice
+    const a = arr[left];
+    const b = arr[mid];
+    const c = arr[right];
+    const pivot = a < b ? (b < c ? b : (a < c ? c : a)) : (a < c ? a : (b < c ? c : b));
+    let lt = left;
+    let i = left;
+    let gt = right;
+    while (i <= gt) {
+      const v = arr[i];
+      if (v < pivot) {
+        arr[i] = arr[lt];
+        arr[lt] = v;
+        lt++;
+        i++;
+      } else if (v > pivot) {
+        arr[i] = arr[gt];
+        arr[gt] = v;
+        gt--;
+      } else {
+        i++;
+      }
+    }
+    if (k < lt) {
+      right = lt - 1;
+    } else if (k > gt) {
+      left = gt + 1;
+    } else {
+      return pivot;
+    }
+  }
+  return arr[k];
+}
+
+function fastPositiveQuantile(
+  values: Float64Array,
+  counts: Uint32Array,
+  p: number,
+): { quantile: number; positiveCount: number } {
+  let posCount = 0;
+  let lo = Number.POSITIVE_INFINITY;
+  let hi = Number.NEGATIVE_INFINITY;
+  for (let i = 0; i < values.length; i++) {
+    if (counts[i] < 3) continue;
+    const v = values[i];
+    if (!Number.isFinite(v) || v <= 0) continue;
+    posCount++;
+    if (v < lo) lo = v;
+    if (v > hi) hi = v;
+  }
+  if (posCount === 0) return { quantile: Number.NaN, positiveCount: 0 };
+  if (hi <= lo) return { quantile: lo, positiveCount: posCount };
+
+  const arr = new Float64Array(posCount);
+  let k = 0;
+  for (let i = 0; i < values.length; i++) {
+    if (counts[i] < 3) continue;
+    const v = values[i];
+    if (!Number.isFinite(v) || v <= 0) continue;
+    arr[k++] = v;
+  }
+
+  const clamped = Math.max(0, Math.min(1, p));
+  const idx = clamped * (posCount - 1);
+  const loIdx = Math.floor(idx);
+  const hiIdx = Math.ceil(idx);
+  const vLo = selectKthInPlace(arr, loIdx);
+  if (loIdx === hiIdx) return { quantile: vLo, positiveCount: posCount };
+  const vHi = selectKthInPlace(arr, hiIdx);
+  const frac = idx - loIdx;
+  return { quantile: vLo * (1 - frac) + vHi * frac, positiveCount: posCount };
+}
+
+function emptyFmriQcResult(
+  volumeId: string,
+  frames: number,
+  nVox3D: number,
+  extra: Partial<GlobalFmriQcResult> = {},
+): GlobalFmriQcResult {
+  return {
+    volumeId,
+    frames,
+    nVox3D,
+    foregroundRule: FMRI_QC_FOREGROUND_RULE,
+    foregroundThreshold: Number.NaN,
+    foregroundVoxels: 0,
+    validTsnrVoxels: 0,
+    constantForegroundVoxels: 0,
+    meanTsnr: Number.NaN,
+    medianTsnr: Number.NaN,
+    dvars: [],
+    dvarsMedian: Number.NaN,
+    dvarsIqr: Number.NaN,
+    spikeRule: FMRI_QC_SPIKE_RULE,
+    spikeThreshold: Number.NaN,
+    spikeFrames: [],
+    ...extra,
+  };
+}
+
+function finalizeFmriQcMetrics(
+  volId: string,
+  loadedFrames: number,
+  nVox3D: number,
+  fgThreshold: number,
+  fgVoxels: number,
+  validTsnr: number[],
+  constantFg: number,
+  dvars: number[],
+): GlobalFmriQcResult {
+  let meanTsnr = Number.NaN;
+  let medianTsnr = Number.NaN;
+  if (validTsnr.length > 0) {
+    let sum = 0;
+    for (let i = 0; i < validTsnr.length; i++) sum += validTsnr[i];
+    meanTsnr = sum / validTsnr.length;
+    validTsnr.sort((a, b) => a - b);
+    medianTsnr = linearQuantileSorted(validTsnr, 0.5);
+  }
+
+  const finiteDvars = dvars.filter((v) => Number.isFinite(v)).sort((a, b) => a - b);
+  let dvarsMedian = Number.NaN;
+  let dvarsIqr = Number.NaN;
+  let spikeThreshold = Number.NaN;
+  const spikeFrames: number[] = [];
+
+  if (finiteDvars.length > 0) {
+    const q25 = linearQuantileSorted(finiteDvars, 0.25);
+    dvarsMedian = linearQuantileSorted(finiteDvars, 0.5);
+    const q75 = linearQuantileSorted(finiteDvars, 0.75);
+    dvarsIqr = q75 - q25;
+    spikeThreshold = dvarsIqr > 0
+      ? dvarsMedian + 1.5 * dvarsIqr
+      : (dvarsMedian > 0 ? dvarsMedian * 1.5 : 1e-6);
+    for (let i = 0; i < dvars.length; i++) {
+      if (Number.isFinite(dvars[i]) && dvars[i] > spikeThreshold) {
+        spikeFrames.push(i + 1);
+      }
+    }
+  }
+
+  return {
+    volumeId: volId,
+    frames: loadedFrames,
+    nVox3D,
+    foregroundRule: FMRI_QC_FOREGROUND_RULE,
+    foregroundThreshold: fgThreshold,
+    foregroundVoxels: fgVoxels,
+    validTsnrVoxels: validTsnr.length,
+    constantForegroundVoxels: constantFg,
+    meanTsnr,
+    medianTsnr,
+    dvars,
+    dvarsMedian,
+    dvarsIqr,
+    spikeRule: FMRI_QC_SPIKE_RULE,
+    spikeThreshold,
+    spikeFrames,
+  };
+}
+
+/**
+ * Computes global 4D fMRI QC (foreground voxelwise tSNR + DVARS + deterministic spike flags)
+ * using zero-copy frame-by-frame traversal (`O(nVox3D)` scratch buffers, never cloning the 4D array).
+ */
+export async function computeGlobalFmriQcAsync(
+  vol: NiiVueVolumeLike,
+  opts: GlobalFmriQcOptions = {},
+): Promise<GlobalFmriQcResult> {
+  if (!vol.img || !vol.hdr?.dims || !isScalarVolume(vol)) {
+    return emptyFmriQcResult(vol.id, 0, 0, { error: "Volume is missing scalar 4D image data." });
+  }
+  const nx = vol.hdr.dims[1] || 0;
+  const ny = vol.hdr.dims[2] || 0;
+  const nz = vol.hdr.dims[3] || 0;
+  const nVox3D = nx * ny * nz;
+  if (nVox3D <= 0) {
+    return emptyFmriQcResult(vol.id, 0, 0, { error: "Volume has empty 3D dimensions." });
+  }
+  const tInfo = temporalInfo(vol);
+  const loadedFrames = Math.min(tInfo.frames, Math.floor(vol.img.length / nVox3D));
+  if (loadedFrames < 3) {
+    return emptyFmriQcResult(vol.id, loadedFrames, nVox3D, {
+      error: `4D fMRI QC requires at least 3 loaded frames (found ${loadedFrames}).`,
+    });
+  }
+  const maxSamples = opts.maxSamples ?? FMRI_QC_MAX_SAMPLES;
+  if (nVox3D * loadedFrames > maxSamples) {
+    return emptyFmriQcResult(vol.id, loadedFrames, nVox3D, {
+      error: `Volume has ${(nVox3D * loadedFrames).toLocaleString()} samples, exceeding browser QC cap (${maxSamples.toLocaleString()}).`,
+    });
+  }
+
+  const yieldEvery = Math.max(1, Math.floor(opts.yieldEveryFrames ?? 16));
+  const yieldControl = () => new Promise<void>((r) => setTimeout(r, 0));
+  const { slope, inter } = scalingParams(vol, opts.scalingOverride);
+  const img = vol.img;
+
+  const mean = new Float64Array(nVox3D);
+  const m2 = new Float64Array(nVox3D);
+  const count = new Uint32Array(nVox3D);
+
+  // Pass 1: frame-by-frame contiguous Welford accumulation.
+  for (let t = 0; t < loadedFrames; t++) {
+    if (opts.shouldCancel?.()) {
+      return emptyFmriQcResult(vol.id, loadedFrames, nVox3D, { cancelled: true });
+    }
+    const base = t * nVox3D;
+    for (let v = 0; v < nVox3D; v++) {
+      const raw = img[base + v];
+      if (!Number.isFinite(raw)) continue;
+      const val = slope * raw + inter;
+      if (!Number.isFinite(val)) continue;
+      const c = count[v] + 1;
+      count[v] = c;
+      const delta = val - mean[v];
+      const nextMean = mean[v] + delta / c;
+      mean[v] = nextMean;
+      m2[v] += delta * (val - nextMean);
+    }
+    if ((t + 1) % yieldEvery === 0 && t + 1 < loadedFrames) {
+      await yieldControl();
+    }
+  }
+
+  if (opts.shouldCancel?.()) {
+    return emptyFmriQcResult(vol.id, loadedFrames, nVox3D, { cancelled: true });
+  }
+
+  const { quantile: p98Pos, positiveCount } = fastPositiveQuantile(mean, count, 0.98);
+  if (positiveCount === 0 || !Number.isFinite(p98Pos) || p98Pos <= 0) {
+    return emptyFmriQcResult(vol.id, loadedFrames, nVox3D, {
+      error: "No positive foreground voxels found for fMRI QC.",
+    });
+  }
+
+  const fgThreshold = 0.1 * p98Pos;
+  const fgMask = new Uint8Array(nVox3D);
+  let fgVoxels = 0;
+  let constantFg = 0;
+  const validTsnr: number[] = [];
+
+  for (let v = 0; v < nVox3D; v++) {
+    if (count[v] < 3 || !Number.isFinite(mean[v]) || mean[v] <= fgThreshold) continue;
+    fgMask[v] = 1;
+    fgVoxels++;
+    const std = Math.sqrt(m2[v] / count[v]);
+    if (!Number.isFinite(std) || std <= 0) {
+      constantFg++;
+    } else {
+      const tsnr = mean[v] / std;
+      if (Number.isFinite(tsnr)) validTsnr.push(tsnr);
+    }
+  }
+
+  if (fgVoxels === 0) {
+    return emptyFmriQcResult(vol.id, loadedFrames, nVox3D, {
+      foregroundThreshold: fgThreshold,
+      error: "No foreground voxels passed the temporal mean threshold.",
+    });
+  }
+
+  // Pass 2: contiguous frame-to-frame DVARS over foreground voxels only.
+  const dvars = new Array<number>(loadedFrames - 1);
+  for (let t = 1; t < loadedFrames; t++) {
+    if (opts.shouldCancel?.()) {
+      return emptyFmriQcResult(vol.id, loadedFrames, nVox3D, { cancelled: true });
+    }
+    const prevBase = (t - 1) * nVox3D;
+    const curBase = t * nVox3D;
+    let sumSq = 0;
+    let pairCount = 0;
+    for (let v = 0; v < nVox3D; v++) {
+      if (!fgMask[v]) continue;
+      const rawA = img[prevBase + v];
+      const rawB = img[curBase + v];
+      if (!Number.isFinite(rawA) || !Number.isFinite(rawB)) continue;
+      const a = slope * rawA + inter;
+      const b = slope * rawB + inter;
+      if (!Number.isFinite(a) || !Number.isFinite(b)) continue;
+      const diff = b - a;
+      sumSq += diff * diff;
+      pairCount++;
+    }
+    dvars[t - 1] = pairCount > 0 ? Math.sqrt(sumSq / pairCount) : Number.NaN;
+    if (t % yieldEvery === 0 && t + 1 < loadedFrames) {
+      await yieldControl();
+    }
+  }
+
+  return finalizeFmriQcMetrics(
+    vol.id,
+    loadedFrames,
+    nVox3D,
+    fgThreshold,
+    fgVoxels,
+    validTsnr,
+    constantFg,
+    dvars,
+  );
+}
+
+/** Synchronous variant of global 4D fMRI QC for unit tests and small volumes. */
+export function computeGlobalFmriQc(
+  vol: NiiVueVolumeLike,
+  opts: Omit<GlobalFmriQcOptions, "yieldEveryFrames" | "shouldCancel"> = {},
+): GlobalFmriQcResult {
+  if (!vol.img || !vol.hdr?.dims || !isScalarVolume(vol)) {
+    return emptyFmriQcResult(vol.id, 0, 0, { error: "Volume is missing scalar 4D image data." });
+  }
+  const nx = vol.hdr.dims[1] || 0;
+  const ny = vol.hdr.dims[2] || 0;
+  const nz = vol.hdr.dims[3] || 0;
+  const nVox3D = nx * ny * nz;
+  if (nVox3D <= 0) {
+    return emptyFmriQcResult(vol.id, 0, 0, { error: "Volume has empty 3D dimensions." });
+  }
+  const tInfo = temporalInfo(vol);
+  const loadedFrames = Math.min(tInfo.frames, Math.floor(vol.img.length / nVox3D));
+  if (loadedFrames < 3) {
+    return emptyFmriQcResult(vol.id, loadedFrames, nVox3D, {
+      error: `4D fMRI QC requires at least 3 loaded frames (found ${loadedFrames}).`,
+    });
+  }
+  const maxSamples = opts.maxSamples ?? FMRI_QC_MAX_SAMPLES;
+  if (nVox3D * loadedFrames > maxSamples) {
+    return emptyFmriQcResult(vol.id, loadedFrames, nVox3D, {
+      error: `Volume has ${(nVox3D * loadedFrames).toLocaleString()} samples, exceeding browser QC cap (${maxSamples.toLocaleString()}).`,
+    });
+  }
+
+  const { slope, inter } = scalingParams(vol, opts.scalingOverride);
+  const img = vol.img;
+  const mean = new Float64Array(nVox3D);
+  const m2 = new Float64Array(nVox3D);
+  const count = new Uint32Array(nVox3D);
+
+  for (let t = 0; t < loadedFrames; t++) {
+    const base = t * nVox3D;
+    for (let v = 0; v < nVox3D; v++) {
+      const raw = img[base + v];
+      if (!Number.isFinite(raw)) continue;
+      const val = slope * raw + inter;
+      if (!Number.isFinite(val)) continue;
+      const c = count[v] + 1;
+      count[v] = c;
+      const delta = val - mean[v];
+      const nextMean = mean[v] + delta / c;
+      mean[v] = nextMean;
+      m2[v] += delta * (val - nextMean);
+    }
+  }
+
+  const { quantile: p98Pos, positiveCount } = fastPositiveQuantile(mean, count, 0.98);
+  if (positiveCount === 0 || !Number.isFinite(p98Pos) || p98Pos <= 0) {
+    return emptyFmriQcResult(vol.id, loadedFrames, nVox3D, {
+      error: "No positive foreground voxels found for fMRI QC.",
+    });
+  }
+
+  const fgThreshold = 0.1 * p98Pos;
+  const fgMask = new Uint8Array(nVox3D);
+  let fgVoxels = 0;
+  let constantFg = 0;
+  const validTsnr: number[] = [];
+
+  for (let v = 0; v < nVox3D; v++) {
+    if (count[v] < 3 || !Number.isFinite(mean[v]) || mean[v] <= fgThreshold) continue;
+    fgMask[v] = 1;
+    fgVoxels++;
+    const std = Math.sqrt(m2[v] / count[v]);
+    if (!Number.isFinite(std) || std <= 0) {
+      constantFg++;
+    } else {
+      const tsnr = mean[v] / std;
+      if (Number.isFinite(tsnr)) validTsnr.push(tsnr);
+    }
+  }
+
+  if (fgVoxels === 0) {
+    return emptyFmriQcResult(vol.id, loadedFrames, nVox3D, {
+      foregroundThreshold: fgThreshold,
+      error: "No foreground voxels passed the temporal mean threshold.",
+    });
+  }
+
+  const dvars = new Array<number>(loadedFrames - 1);
+  for (let t = 1; t < loadedFrames; t++) {
+    const prevBase = (t - 1) * nVox3D;
+    const curBase = t * nVox3D;
+    let sumSq = 0;
+    let pairCount = 0;
+    for (let v = 0; v < nVox3D; v++) {
+      if (!fgMask[v]) continue;
+      const rawA = img[prevBase + v];
+      const rawB = img[curBase + v];
+      if (!Number.isFinite(rawA) || !Number.isFinite(rawB)) continue;
+      const a = slope * rawA + inter;
+      const b = slope * rawB + inter;
+      if (!Number.isFinite(a) || !Number.isFinite(b)) continue;
+      const diff = b - a;
+      sumSq += diff * diff;
+      pairCount++;
+    }
+    dvars[t - 1] = pairCount > 0 ? Math.sqrt(sumSq / pairCount) : Number.NaN;
+  }
+
+  return finalizeFmriQcMetrics(
+    vol.id,
+    loadedFrames,
+    nVox3D,
+    fgThreshold,
+    fgVoxels,
+    validTsnr,
+    constantFg,
+    dvars,
+  );
+}
+
+/**
+ * Renders a compact inline SVG DVARS trace with spike threshold line and current-frame cursor.
+ */
+export function renderDvarsSvg(
+  qc: GlobalFmriQcResult,
+  currentFrame: number,
+  width = 360,
+  height = 84,
+): SVGSVGElement {
+  const ns = "http://www.w3.org/2000/svg";
+  const svg = document.createElementNS(ns, "svg");
+  svg.setAttribute("viewBox", `0 0 ${width} ${height}`);
+  svg.setAttribute("class", "nv-ts-svg");
+  svg.setAttribute("role", "img");
+  svg.setAttribute("aria-label", `DVARS across ${qc.dvars.length} frame transitions`);
+
+  const padL = 44;
+  const padR = 10;
+  const padT = 8;
+  const padB = 18;
+  const plotW = Math.max(10, width - padL - padR);
+  const plotH = Math.max(10, height - padT - padB);
+
+  const yMin = 0;
+  let maxData = 0;
+  let hasFinite = false;
+  for (let i = 0; i < qc.dvars.length; i++) {
+    const v = qc.dvars[i];
+    if (Number.isFinite(v)) {
+      if (!hasFinite || v > maxData) maxData = v;
+      hasFinite = true;
+    }
+  }
+  if (!hasFinite) maxData = 1;
+  const maxRef = Number.isFinite(qc.spikeThreshold) ? Math.max(maxData, qc.spikeThreshold) : maxData;
+  const yMax = maxRef > 0 ? maxRef * 1.08 : 1;
+
+  const n = Math.max(1, qc.frames - 1);
+  const xForFrame = (frame: number) =>
+    n <= 1 ? padL : padL + ((Math.max(1, Math.min(qc.frames - 1, frame)) - 1) / Math.max(1, n - 1)) * plotW;
+  const yForVal = (val: number) => padT + (1 - Math.max(0, Math.min(1, (val - yMin) / (yMax - yMin)))) * plotH;
+
+  const axis = document.createElementNS(ns, "path");
+  axis.setAttribute("d", `M${padL},${padT} V${padT + plotH} H${padL + plotW}`);
+  axis.setAttribute("stroke", "#475569");
+  axis.setAttribute("fill", "none");
+  axis.setAttribute("stroke-width", "1");
+  svg.append(axis);
+
+  if (Number.isFinite(qc.spikeThreshold)) {
+    const ty = yForVal(qc.spikeThreshold);
+    const threshLine = document.createElementNS(ns, "line");
+    threshLine.setAttribute("x1", String(padL));
+    threshLine.setAttribute("x2", String(padL + plotW));
+    threshLine.setAttribute("y1", ty.toFixed(1));
+    threshLine.setAttribute("y2", ty.toFixed(1));
+    threshLine.setAttribute("stroke", "#f97316");
+    threshLine.setAttribute("stroke-dasharray", "3 2");
+    threshLine.setAttribute("stroke-width", "1");
+    svg.append(threshLine);
+  }
+
+  let seg = "";
+  for (let i = 0; i < qc.dvars.length; i++) {
+    const v = qc.dvars[i];
+    if (!Number.isFinite(v)) continue;
+    const x = xForFrame(i + 1).toFixed(1);
+    const y = yForVal(v).toFixed(1);
+    seg += seg ? ` L${x},${y}` : `M${x},${y}`;
+  }
+  if (seg) {
+    const path = document.createElementNS(ns, "path");
+    path.setAttribute("d", seg);
+    path.setAttribute("fill", "none");
+    path.setAttribute("stroke", "#34d399");
+    path.setAttribute("stroke-width", "1.4");
+    svg.append(path);
+  }
+
+  for (const frame of qc.spikeFrames) {
+    const v = qc.dvars[frame - 1];
+    if (!Number.isFinite(v)) continue;
+    const dot = document.createElementNS(ns, "circle");
+    dot.setAttribute("cx", xForFrame(frame).toFixed(1));
+    dot.setAttribute("cy", yForVal(v).toFixed(1));
+    dot.setAttribute("r", "2.6");
+    dot.setAttribute("fill", "#ef4444");
+    svg.append(dot);
+  }
+
+  const cursor = document.createElementNS(ns, "line");
+  cursor.setAttribute("data-dvars-cursor", "1");
+  cursor.setAttribute("y1", String(padT));
+  cursor.setAttribute("y2", String(padT + plotH));
+  cursor.setAttribute("stroke", "#facc15");
+  cursor.setAttribute("stroke-width", "1.2");
+  if (currentFrame >= 1 && currentFrame < qc.frames) {
+    const cx = xForFrame(currentFrame).toFixed(1);
+    cursor.setAttribute("x1", cx);
+    cursor.setAttribute("x2", cx);
+  } else {
+    cursor.setAttribute("x1", String(padL));
+    cursor.setAttribute("x2", String(padL));
+    cursor.setAttribute("display", "none");
+  }
+  svg.append(cursor);
+
+  const label = (txt: string, x: number, y: number, anchor: "start" | "end") => {
+    const t = document.createElementNS(ns, "text");
+    t.textContent = txt;
+    t.setAttribute("x", String(x));
+    t.setAttribute("y", String(y));
+    t.setAttribute("fill", "#94a3b8");
+    t.setAttribute("font-size", "9");
+    t.setAttribute("text-anchor", anchor);
+    svg.append(t);
+  };
+  label(yMax.toPrecision(3), padL - 4, padT + 7, "end");
+  label("0", padL - 4, padT + plotH, "end");
+  label(`DVARS (t=1..${Math.max(1, qc.frames - 1)})`, padL + plotW, height - 4, "end");
+
+  return svg;
+}
+
+/** Updates only the frame cursor line inside an already-rendered DVARS SVG (O(1), zero DOM rebuild). */
+export function updateDvarsSvgCursor(
+  svg: SVGSVGElement,
+  frames: number,
+  currentFrame: number,
+  width = 360,
+): void {
+  const cursor = svg.querySelector("line[data-dvars-cursor]");
+  if (!cursor) return;
+  if (currentFrame < 1 || currentFrame >= frames) {
+    cursor.setAttribute("display", "none");
+    return;
+  }
+  const padL = 44;
+  const padR = 10;
+  const plotW = Math.max(10, width - padL - padR);
+  const n = Math.max(1, frames - 1);
+  const cx = n <= 1 ? padL : padL + ((Math.max(1, Math.min(frames - 1, currentFrame)) - 1) / Math.max(1, n - 1)) * plotW;
+  cursor.removeAttribute("display");
+  cursor.setAttribute("x1", cx.toFixed(1));
+  cursor.setAttribute("x2", cx.toFixed(1));
+}

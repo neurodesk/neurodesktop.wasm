@@ -798,6 +798,8 @@ export class OpfsPersistence {
       document.addEventListener("visibilitychange", () => {
         if (document.visibilityState === "hidden" && this._state === "writing") {
           void this.flushNow(3000);
+        } else if (document.visibilityState === "visible" && this._state === "readonly") {
+          void this.probeWriterLockAvailable();
         }
       });
     }

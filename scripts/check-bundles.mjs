@@ -22,7 +22,7 @@ const distDir = resolve(process.cwd(), "dist");
 //   vscode.html:    19522.0 kB  -> 18259.4 kB (-1262.6 kB: NiiVue + CodeMirror deferred)
 const BUDGETS_KB = {
   "index.html": 1700,
-  "jupyter.html": 220,
+  "jupyter.html": 180,
   "containers.html": 2200,
   "vscode.html": 18500,
 };

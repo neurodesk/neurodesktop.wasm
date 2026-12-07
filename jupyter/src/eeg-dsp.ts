@@ -1600,3 +1600,85 @@ export function computeErpAverage(
     peakAmplitudeUv: meanUv[peakIdx] ?? 0,
   };
 }
+
+export interface ErpDifferenceResult {
+  available: boolean;
+  reason?: string;
+  fs: number;
+  nPre: number;
+  timesMs: Float64Array;
+  meanUv: Float64Array;
+  /** Independent combined standard error `sqrt(semA^2 + semB^2)`. */
+  semUv: Float64Array;
+  peakLatencyMs: number;
+  peakAmplitudeUv: number;
+}
+
+/**
+ * Computes the multi-condition ERP difference wave (`A − B`) with independent combined
+ * standard error `sqrt(semA^2 + semB^2)` and post-stimulus (`t >= 0`) max-abs peak.
+ */
+export function computeErpDifference(
+  erpA: ErpResult,
+  erpB: ErpResult,
+): ErpDifferenceResult {
+  const empty = (reason: string): ErpDifferenceResult => ({
+    available: false,
+    reason,
+    fs: erpA.fs,
+    nPre: erpA.nPre,
+    timesMs: new Float64Array(0),
+    meanUv: new Float64Array(0),
+    semUv: new Float64Array(0),
+    peakLatencyMs: 0,
+    peakAmplitudeUv: 0,
+  });
+
+  if (!erpA.available || erpA.acceptedEpochs <= 0) {
+    return empty("Condition A has 0 accepted epochs.");
+  }
+  if (!erpB.available || erpB.acceptedEpochs <= 0) {
+    return empty("Condition B has 0 accepted epochs.");
+  }
+  const n = erpA.meanUv.length;
+  if (
+    n < 3 ||
+    erpB.meanUv.length !== n ||
+    erpA.nPre !== erpB.nPre ||
+    Math.abs(erpA.fs - erpB.fs) > 1e-6 ||
+    Math.abs(erpA.preSec - erpB.preSec) > 1e-6 ||
+    Math.abs(erpA.postSec - erpB.postSec) > 1e-6
+  ) {
+    return empty("Condition A and Condition B ERP grids do not match.");
+  }
+
+  const timesMs = new Float64Array(erpA.timesMs);
+  const meanUv = new Float64Array(n);
+  const semUv = new Float64Array(n);
+
+  let peakIdx = erpA.nPre;
+  let peakAbs = -1;
+  for (let k = 0; k < n; k++) {
+    const d = erpA.meanUv[k] - erpB.meanUv[k];
+    meanUv[k] = d;
+    semUv[k] = Math.hypot(erpA.semUv[k] ?? 0, erpB.semUv[k] ?? 0);
+    if (k >= erpA.nPre) {
+      const absV = Math.abs(d);
+      if (absV > peakAbs) {
+        peakAbs = absV;
+        peakIdx = k;
+      }
+    }
+  }
+
+  return {
+    available: true,
+    fs: erpA.fs,
+    nPre: erpA.nPre,
+    timesMs,
+    meanUv,
+    semUv,
+    peakLatencyMs: timesMs[peakIdx] ?? 0,
+    peakAmplitudeUv: meanUv[peakIdx] ?? 0,
+  };
+}

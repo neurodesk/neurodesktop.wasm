@@ -1,20 +1,31 @@
 import { Niivue, SLICE_TYPE } from "@niivue/niivue";
 import {
   computeDrawnRoiStats,
+  computeGlobalFmriQcAsync,
   computeMultiLabelRoiStats,
   computeRobustWindowRange,
+  computeVoxelTsnr,
   formatMultiLabelRoiCsv,
   parseRawNiftiScaling,
   rasVoxelToNativeIjk,
+  renderDvarsSvg,
   renderTimeSeriesSvg,
   sampleVoxelTimeSeries,
   spatialUnitToMm,
+  updateDvarsSvgCursor,
+  type GlobalFmriQcResult,
   type IntensityScaling,
   type NiiVueVolumeLike,
   type RobustWindowRange,
   type RoiStats,
   type VoxelTimeSeries,
 } from "./analysis.ts";
+import {
+  deriveDwiSidecarPaths,
+  inspectDwiSidecars,
+  MAX_DWI_SIDECAR_BYTES,
+  type DwiInspectionResult,
+} from "./dwi.ts";
 import {
   checkAtlasSpaceCompatibility,
   coordinateSpaceLabel,
@@ -52,6 +63,7 @@ export interface NiivueOpenSpec {
 
 export interface NiivueHostIO {
   readFile: (path: string) => Promise<Uint8Array>;
+  statFile?: (path: string) => Promise<{ size: number }>;
   writeFile?: (path: string, bytes: Uint8Array) => Promise<void>;
   uniquePath?: (dir: string, name: string) => Promise<string>;
   listFiles?: (dir: string) => Promise<{ name: string; path: string; dir: boolean }[]>;
@@ -91,6 +103,8 @@ export interface NiivueState {
   atlasPath?: string;
   atlasHit?: AtlasLookupResult;
   atlasMismatch?: string;
+  dwiInspection?: DwiInspectionResult;
+  fmriQc?: GlobalFmriQcResult;
 }
 
 export interface NiivueController {
@@ -114,6 +128,8 @@ export interface NiivueController {
   getMultiLabelRoiStats: () => RoiStats[];
   runQuickOp: (op: "smooth2mm" | "otsuMask" | "inm1000") => Promise<{ outputPath: string; bytes: number }>;
   getTimeSeries: (voxRAS?: [number, number, number]) => VoxelTimeSeries | undefined;
+  computeFmriQc: () => Promise<GlobalFmriQcResult | undefined>;
+  getDwiInspection: () => DwiInspectionResult | undefined;
   setCrosshairSync: (enabled: boolean) => void;
   setCrosshairMM: (mm: [number, number, number]) => void;
   setVoxel: (voxRAS: [number, number, number]) => void;
@@ -501,12 +517,30 @@ export function createNiivueViewer(
   const tsWrap = document.createElement("div");
   tsWrap.className = "nv-ts-wrap";
   tsWrap.hidden = true;
+  const tsHeaderRow = document.createElement("div");
+  tsHeaderRow.style.cssText = "display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;";
   const tsHeader = document.createElement("div");
   tsHeader.className = "nv-ts-header";
+  const fmriQcBtn = document.createElement("button");
+  fmriQcBtn.type = "button";
+  fmriQcBtn.className = "nv-btn";
+  fmriQcBtn.textContent = "Compute fMRI QC (tSNR/DVARS)";
+  fmriQcBtn.title = "Compute global 4D foreground tSNR and DVARS spike trace on demand";
+  fmriQcBtn.setAttribute("data-testid", "nv-fmri-qc-btn");
+  tsHeaderRow.append(tsHeader, fmriQcBtn);
   const tsPlotHost = document.createElement("div");
-  tsWrap.append(tsHeader, tsPlotHost);
+  const tsQcHost = document.createElement("div");
+  tsQcHost.className = "nv-ts-qc";
+  tsQcHost.setAttribute("data-testid", "nv-fmri-qc-host");
+  tsQcHost.hidden = true;
+  tsWrap.append(tsHeaderRow, tsPlotHost, tsQcHost);
 
-  analysisPanel.append(roiStatsEl, tsWrap);
+  const dwiBadgeEl = document.createElement("div");
+  dwiBadgeEl.className = "nv-roi-stats";
+  dwiBadgeEl.setAttribute("data-testid", "nv-dwi-badge");
+  dwiBadgeEl.hidden = true;
+
+  analysisPanel.append(dwiBadgeEl, roiStatsEl, tsWrap);
   root.append(analysisPanel);
 
   const footer = document.createElement("div");
@@ -543,6 +577,12 @@ export function createNiivueViewer(
   const stateListeners = new Set<(state: NiivueState) => void>();
   let showRoiStats = false;
   let showPlot4D = false;
+  let dwiInspection: DwiInspectionResult | undefined;
+  let dwiDetectGen = 0;
+  const fmriQcCache = new Map<string, GlobalFmriQcResult>();
+  let fmriQcGen = 0;
+  let fmriQcComputing = false;
+  let renderedDvarsKey: { bgId: string; qc: GlobalFmriQcResult; svg: SVGSVGElement } | undefined;
   const savedOpacity = new Map<string, number>();
   const activeUrls = new Set<string>();
 
@@ -555,7 +595,8 @@ export function createNiivueViewer(
   function updateAnalysisVisibility(): void {
     roiStatsEl.hidden = !showRoiStats;
     tsWrap.hidden = !showPlot4D;
-    analysisPanel.hidden = !showRoiStats && !showPlot4D;
+    dwiBadgeEl.hidden = !dwiInspection;
+    analysisPanel.hidden = !showRoiStats && !showPlot4D && !dwiInspection;
     if (roiStatsBtn) {
       roiStatsBtn.classList.toggle("nv-btn-active", showRoiStats);
       roiStatsBtn.setAttribute("aria-pressed", String(showRoiStats));
@@ -734,12 +775,218 @@ export function createNiivueViewer(
     return sampleVoxelTimeSeries(bg, voxRAS ?? currentCrosshairVox ?? fallbackVox, volumeScaling.get(bg.id));
   }
 
+  function resetFmriQcUi(): void {
+    fmriQcGen++;
+    fmriQcCache.clear();
+    fmriQcComputing = false;
+    renderedDvarsKey = undefined;
+    fmriQcBtn.disabled = false;
+    fmriQcBtn.textContent = "Compute fMRI QC (tSNR/DVARS)";
+    tsQcHost.replaceChildren();
+    tsQcHost.hidden = true;
+  }
+
+  function renderFmriQcSection(bgId: string, bgFrame: number): void {
+    const qc = fmriQcCache.get(bgId);
+    if (!qc) {
+      renderedDvarsKey = undefined;
+      tsQcHost.replaceChildren();
+      tsQcHost.hidden = !fmriQcComputing;
+      if (fmriQcComputing) {
+        const msg = document.createElement("div");
+        msg.className = "nv-ts-header";
+        msg.textContent = "Computing global 4D fMRI QC (tSNR & DVARS)…";
+        tsQcHost.append(msg);
+      }
+      return;
+    }
+    tsQcHost.hidden = false;
+    if (qc.error) {
+      renderedDvarsKey = undefined;
+      tsQcHost.replaceChildren();
+      const summary = document.createElement("div");
+      summary.className = "nv-ts-header";
+      summary.textContent = `fMRI QC: ${qc.error}`;
+      tsQcHost.append(summary);
+      return;
+    }
+    // Fast hot path: reuse the cached DVARS SVG and move ONLY the cursor line on frame/crosshair updates.
+    if (renderedDvarsKey && renderedDvarsKey.bgId === bgId && renderedDvarsKey.qc === qc && tsQcHost.contains(renderedDvarsKey.svg)) {
+      updateDvarsSvgCursor(renderedDvarsKey.svg, qc.frames, bgFrame);
+      return;
+    }
+    tsQcHost.replaceChildren();
+    const summary = document.createElement("div");
+    summary.className = "nv-ts-header";
+    const meanStr = Number.isFinite(qc.meanTsnr) ? qc.meanTsnr.toFixed(1) : "n/a";
+    const medStr = Number.isFinite(qc.medianTsnr) ? qc.medianTsnr.toFixed(1) : "n/a";
+    const dvMedStr = Number.isFinite(qc.dvarsMedian) ? qc.dvarsMedian.toPrecision(3) : "n/a";
+    const spikesStr = qc.spikeFrames.length
+      ? `${qc.spikeFrames.length} spike(s) [f=${qc.spikeFrames.slice(0, 6).join(",")}${qc.spikeFrames.length > 6 ? "…" : ""}]`
+      : "0 spikes";
+    summary.textContent = `fMRI QC · Mean tSNR: ${meanStr} (med ${medStr}) · FG: ${qc.foregroundVoxels.toLocaleString()} vox · DVARS med: ${dvMedStr} · ${spikesStr}`;
+    const svg = renderDvarsSvg(qc, bgFrame);
+    renderedDvarsKey = { bgId, qc, svg };
+    tsQcHost.append(summary, svg);
+  }
+
+  async function computeFmriQc(): Promise<GlobalFmriQcResult | undefined> {
+    if (disposed || !ready || !nv.volumes.length) return undefined;
+    const bg = nv.volumes[0] as unknown as NiiVueVolumeLike;
+    const cached = fmriQcCache.get(bg.id);
+    if (cached) {
+      renderFmriQcSection(bg.id, backgroundFrame4D());
+      return cached;
+    }
+    const gen = ++fmriQcGen;
+    fmriQcComputing = true;
+    fmriQcBtn.disabled = true;
+    fmriQcBtn.textContent = "Computing QC…";
+    renderFmriQcSection(bg.id, backgroundFrame4D());
+    try {
+      const result = await computeGlobalFmriQcAsync(bg, {
+        scalingOverride: volumeScaling.get(bg.id),
+        shouldCancel: () => disposed || gen !== fmriQcGen,
+      });
+      if (disposed || gen !== fmriQcGen || result.cancelled) return undefined;
+      fmriQcCache.set(bg.id, result);
+      renderFmriQcSection(bg.id, backgroundFrame4D());
+      emitStateChange();
+      return result;
+    } finally {
+      if (gen === fmriQcGen) {
+        fmriQcComputing = false;
+        fmriQcBtn.disabled = false;
+        fmriQcBtn.textContent = fmriQcCache.has(bg.id) ? "Recompute fMRI QC" : "Compute fMRI QC (tSNR/DVARS)";
+      }
+    }
+  }
+
+  fmriQcBtn.addEventListener("click", () => {
+    const bgId = nv.volumes[0]?.id;
+    if (bgId) fmriQcCache.delete(bgId);
+    void computeFmriQc();
+  });
+
+  function renderDwiBadge(): void {
+    dwiBadgeEl.replaceChildren();
+    if (!dwiInspection) {
+      updateAnalysisVisibility();
+      return;
+    }
+    const label = document.createElement("span");
+    label.textContent = dwiInspection.summaryText;
+    if (!dwiInspection.ok) {
+      label.style.color = "#f87171";
+    } else if (dwiInspection.warnings.length > 0) {
+      label.style.color = "#fbbf24";
+    }
+    const details = [
+      ...dwiInspection.shells.map((s) =>
+        s.isB0
+          ? `b=0 shell: ${s.count} vol(s) (range ${s.minB.toFixed(0)}..${s.maxB.toFixed(0)})`
+          : `b=${s.nominalB} shell: ${s.count} vol(s) (mean ${s.meanB.toFixed(1)}, range ${s.minB.toFixed(0)}..${s.maxB.toFixed(0)})`,
+      ),
+      ...(dwiInspection.bvecLayout ? [`.bvec layout: ${dwiInspection.bvecLayout}`] : []),
+      ...dwiInspection.warnings.map((w) => `Warning: ${w}`),
+      ...dwiInspection.errors.map((e) => `Error: ${e}`),
+    ];
+    dwiBadgeEl.title = details.join("\n");
+    dwiBadgeEl.append(label);
+    updateAnalysisVisibility();
+  }
+
+  async function detectDwiSidecarsForBackground(): Promise<void> {
+    const gen = ++dwiDetectGen;
+    dwiInspection = undefined;
+    renderDwiBadge();
+    if (disposed || !ready || !nv.volumes.length) return;
+    const bg = nv.volumes[0] as unknown as NiiVueVolumeLike;
+    const bgId = bg.id;
+    const bgPath = volumeWorkspacePaths.get(bgId);
+    if (!bgPath) return;
+    const sidecars = deriveDwiSidecarPaths(bgPath);
+    if (!sidecars) return;
+
+    const isStale = () => disposed || gen !== dwiDetectGen || nv.volumes[0]?.id !== bgId;
+
+    // Pre-check sidecar byte sizes when statFile is available so > 2 MiB files are rejected before reading.
+    let bvalSize: number | undefined;
+    if (io.statFile) {
+      try {
+        const st = await io.statFile(sidecars.bvalPath);
+        if (isStale()) return;
+        bvalSize = st.size;
+      } catch {
+        return;
+      }
+    }
+
+    let bvalText = "";
+    let bvalByteLen = bvalSize ?? 0;
+    if (bvalSize !== undefined && bvalSize > MAX_DWI_SIDECAR_BYTES) {
+      bvalByteLen = bvalSize;
+    } else {
+      let bvalBytes: Uint8Array;
+      try {
+        bvalBytes = await io.readFile(sidecars.bvalPath);
+      } catch {
+        return; // No .bval sidecar — normal for structural or fMRI volumes.
+      }
+      if (isStale()) return;
+      bvalByteLen = bvalBytes.byteLength;
+      if (bvalByteLen <= MAX_DWI_SIDECAR_BYTES) {
+        bvalText = new TextDecoder("utf-8").decode(bvalBytes);
+      }
+    }
+
+    let bvecText: string | undefined;
+    let bvecByteLen: number | undefined;
+    let bvecStatFailed = false;
+    if (io.statFile) {
+      try {
+        const vst = await io.statFile(sidecars.bvecPath);
+        if (isStale()) return;
+        bvecByteLen = vst.size;
+        if (vst.size > MAX_DWI_SIDECAR_BYTES) {
+          bvecText = "";
+        }
+      } catch {
+        bvecStatFailed = true;
+      }
+    }
+    if (!bvecStatFailed && bvecText === undefined) {
+      try {
+        const bvecBytes = await io.readFile(sidecars.bvecPath);
+        if (isStale()) return;
+        bvecByteLen = bvecBytes.byteLength;
+        bvecText = bvecByteLen <= MAX_DWI_SIDECAR_BYTES ? new TextDecoder("utf-8").decode(bvecBytes) : "";
+      } catch {
+        bvecText = undefined;
+        bvecByteLen = undefined;
+      }
+    }
+    if (isStale()) return;
+
+    const bgFrames = Math.max(1, bg.nFrame4D ?? bg.hdr?.dims?.[4] ?? 1);
+    dwiInspection = inspectDwiSidecars({
+      bvalText,
+      bvecText,
+      bvalBytes: bvalByteLen,
+      bvecBytes: bvecByteLen,
+      niftiFrames: bgFrames,
+    });
+    renderDwiBadge();
+    emitStateChange();
+  }
+
   function refreshTimeSeriesPanel(): void {
     if (!showPlot4D || disposed || !ready) return;
     const series = getTimeSeries();
     tsPlotHost.replaceChildren();
     if (!series || series.frames <= 1) {
       tsHeader.textContent = "4D Signal: open a 4D volume to plot voxel time-series";
+      tsQcHost.hidden = true;
       return;
     }
     const bgFrame = backgroundFrame4D();
@@ -748,9 +995,15 @@ export function createNiivueViewer(
     const curVal = series.values[Math.max(0, Math.min(bgFrame, series.values.length - 1))];
     const valStr = Number.isFinite(curVal) ? curVal.toPrecision(5) : "NaN";
     const timeStr = series.trSec !== undefined ? ` (${(bgFrame * series.trSec).toFixed(2)} s)` : "";
+    const tsnr = computeVoxelTsnr(series);
+    const tsnrStr = Number.isFinite(tsnr.tsnr) ? ` · tSNR: ${tsnr.tsnr.toFixed(1)}` : " · tSNR: n/a";
     const unverifiedNote = bg && volumeScalingUnverified.has(bg.id) ? " · scaling unverified" : "";
-    tsHeader.textContent = `${bgName}Voxel [${series.vox.join(", ")}] · Frame ${bgFrame}/${series.frames - 1}${timeStr} · Signal: ${valStr}${unverifiedNote}`;
+    tsHeader.textContent = `${bgName}Voxel [${series.vox.join(", ")}] · Frame ${bgFrame}/${series.frames - 1}${timeStr} · Signal: ${valStr}${tsnrStr}${unverifiedNote}`;
     tsPlotHost.append(renderTimeSeriesSvg(series, bgFrame));
+    if (bg) {
+      fmriQcBtn.textContent = fmriQcCache.has(bg.id) ? "Recompute fMRI QC" : "Compute fMRI QC (tSNR/DVARS)";
+      renderFmriQcSection(bg.id, bgFrame);
+    }
   }
 
   function applyWorldMM(mm: [number, number, number]): [number, number, number] | undefined {
@@ -847,6 +1100,8 @@ export function createNiivueViewer(
       atlasPath: loadedAtlas?.path,
       atlasHit: lastAtlasHit,
       atlasMismatch: lastAtlasMismatch,
+      dwiInspection,
+      fmriQc: bgId ? fmriQcCache.get(bgId) : undefined,
     };
   }
 
@@ -1626,8 +1881,11 @@ export function createNiivueViewer(
       for (const r of resolvedMeshes) if (r.blobUrl) revokeUrl(r.blobUrl);
     }
 
+    resetFmriQcUi();
+    dwiDetectGen++;
     selectedLayer = Math.max(0, nv.volumes.length - 1);
     syncLayerControls();
+    void detectDwiSidecarsForBackground();
     if (bookmark.sliceType) setSliceType(bookmark.sliceType);
     if (bookmark.frame4D !== undefined) setFrame4D(bookmark.frame4D);
     if (bookmark.crosshairMM) applyWorldMM(bookmark.crosshairMM);
@@ -2098,6 +2356,7 @@ export function createNiivueViewer(
         }
       }
       syncLayerControls();
+      void detectDwiSidecarsForBackground();
       if (bannerEl && !bannerEl.classList.contains("nv-banner-error")) bannerEl.hidden = true;
       if (!currentCrosshair) {
         const parts: string[] = [];
@@ -2117,6 +2376,8 @@ export function createNiivueViewer(
 
   function dispose(): void {
     if (disposed) return;
+    resetFmriQcUi();
+    dwiDetectGen++;
     stopCinePlayback();
     disposed = true;
     ready = false;
@@ -2166,6 +2427,8 @@ export function createNiivueViewer(
     getMultiLabelRoiStats,
     runQuickOp,
     getTimeSeries,
+    computeFmriQc,
+    getDwiInspection: () => dwiInspection,
     setCrosshairSync,
     setCrosshairMM,
     setVoxel,

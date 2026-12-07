@@ -49,8 +49,11 @@ const QC_TSV_SPREADSHEET_FORMAT = "spreadsheet-v1";
 export const MAX_COHORT_SCAN_FILES = 1000;
 export const MAX_QUANTILE_VOXELS = 4_000_000;
 export const MAX_COHORT_FILE_BYTES = 128 * 1024 * 1024;
+export const MAX_ALL_LABELS_PER_SCAN = 256;
+export const MAX_COHORT_TOTAL_ROWS = 20_000;
+export const LABEL_INT_TOLERANCE = 1e-3;
 
-export type CohortMaskMode = "nonzero_voxels" | "all_voxels" | "paired_mask";
+export type CohortMaskMode = "nonzero_voxels" | "all_voxels" | "paired_mask" | "dseg_all_labels";
 export type CohortQcStatus = "pass" | "warn" | "fail" | "unrated" | "stale";
 
 export interface CohortFsEntry {
@@ -94,6 +97,10 @@ export interface CohortRow {
   sessionId: string;
   scanPath: string;
   maskPath: string;
+  /** Integer parcellation label ID when running `dseg_all_labels` or explicit `roiLabel > 0`. */
+  roiLabel?: number;
+  /** Human-readable label name from BIDS `*_dseg.tsv` or FreeSurfer `.lut` when available. */
+  roiName?: string;
   qcRating: "pass" | "warn" | "fail" | "unrated";
   qcStatus: CohortQcStatus;
   qcNote: string;
@@ -119,8 +126,14 @@ export interface CohortSummaryResult {
   roiLabel: number;
   rows: CohortRow[];
   participantsColumns: string[];
+  /** Number of included output rows (equals `includedScans` in single-row-per-scan modes). */
   includedCount: number;
+  /** Number of excluded output rows (equals `excludedScans` in single-row-per-scan modes). */
   excludedCount: number;
+  /** Distinct scan-level counts (remains scan-level even when `dseg_all_labels` emits multiple ROI rows per scan). */
+  totalScans: number;
+  includedScans: number;
+  excludedScans: number;
   truncated: boolean;
   cancelled: boolean;
   warnings: string[];
@@ -161,6 +174,52 @@ function extractSession(relPath: string): string {
 function extractBidsStem(path: string): string {
   const leaf = path.slice(path.lastIndexOf("/") + 1);
   return leaf.replace(/\.nii(?:\.gz)?$/i, "");
+}
+
+/**
+ * Parses a label lookup table from either:
+ * - BIDS `*_dseg.tsv` (tab-separated header with `index` and `name`/`label`/`abbreviation`), or
+ * - FreeSurfer / ITK-SNAP `.lut`/`.txt` (`#` comments, `<int> <name> [R G B A]`).
+ * Only positive integer label IDs are returned.
+ */
+export function parseLabelLut(text: string): Map<number, string> {
+  const map = new Map<number, string>();
+  const lines = text
+    .replace(/^\uFEFF/, "")
+    .split(/\r?\n/)
+    .map((ln) => ln.trim())
+    .filter((ln) => ln.length > 0 && !ln.startsWith("#"));
+  if (!lines.length) return map;
+
+  const firstTabCols = lines[0].split("\t").map((c) => c.trim().toLowerCase());
+  const idxCol = firstTabCols.findIndex((c) => c === "index" || c === "label" || c === "id");
+  const nameCol = firstTabCols.findIndex(
+    (c, i) => i !== idxCol && (c === "name" || c === "label" || c === "region" || c === "abbreviation" || c === "description"),
+  );
+
+  if (idxCol >= 0 && nameCol >= 0) {
+    for (let i = 1; i < lines.length; i++) {
+      const cols = lines[i].split("\t");
+      const rawId = (cols[idxCol] ?? "").trim();
+      const rawName = (cols[nameCol] ?? "").trim();
+      if (!/^\d+$/.test(rawId)) continue;
+      const id = Number.parseInt(rawId, 10);
+      if (id <= 0 || !rawName || rawName.toLowerCase() === "n/a") continue;
+      if (!map.has(id)) map.set(id, rawName);
+    }
+    return map;
+  }
+
+  // FreeSurfer ColorLUT format: `<int_id> <name> [R G B A]`
+  for (const ln of lines) {
+    const m = /^(\d+)\s+(\S+)(?:\s+.*)?$/.exec(ln);
+    if (!m) continue;
+    const id = Number.parseInt(m[1], 10);
+    const name = m[2].trim();
+    if (id <= 0 || !name || name.toLowerCase() === "n/a") continue;
+    if (!map.has(id)) map.set(id, name);
+  }
+  return map;
 }
 
 function spatialUnitScaleMm(units: number): number {
@@ -472,6 +531,9 @@ export async function runCohortSummary(
       participantsColumns: [],
       includedCount: 0,
       excludedCount: 0,
+      totalScans: 0,
+      includedScans: 0,
+      excludedScans: 0,
       truncated,
       cancelled: true,
       warnings,
@@ -513,6 +575,7 @@ export async function runCohortSummary(
   }
 
   const maskPaths = allNiftis.filter((p) => isMaskOrSegPath(p));
+  const dsegPaths = maskPaths.filter((p) => deps.classifyOverlayRule(p) === "dseg");
   const scanPaths = allNiftis.filter((p) => {
     if (isMaskOrSegPath(p)) return false;
     if (suffixFilter) {
@@ -524,10 +587,52 @@ export async function runCohortSummary(
 
   const rows: CohortRow[] = [];
   let cancelled = isCancelled();
+  let includedScans = 0;
+  let excludedScans = 0;
+  let rowCapWarned = false;
+  const lutCache = new Map<string, Map<number, string> | null>();
+
+  const loadLutForMask = async (maskPath: string): Promise<Map<number, string>> => {
+    const stemNoExt = maskPath.replace(/\.nii(?:\.gz)?$/i, "");
+    const candidates = [
+      `${stemNoExt}.tsv`,
+      `${stemNoExt}.lut`,
+      `${stemNoExt}.txt`,
+      joinRoot("dseg.tsv"),
+    ];
+    for (const cand of candidates) {
+      if (lutCache.has(cand)) {
+        const hit = lutCache.get(cand);
+        if (hit) return hit;
+        continue;
+      }
+      try {
+        const lst = await fs.stat(cand);
+        if (!lst.dir && !lst.symlink && lst.size <= 2 * 1024 * 1024) {
+          const bytes = await fs.read(cand);
+          const parsed = parseLabelLut(new TextDecoder().decode(bytes));
+          if (parsed.size > 0) {
+            lutCache.set(cand, parsed);
+            return parsed;
+          }
+        }
+      } catch {}
+      lutCache.set(cand, null);
+    }
+    return new Map();
+  };
 
   for (let idx = 0; idx < scanPaths.length; idx++) {
     if (isCancelled()) {
       cancelled = true;
+      break;
+    }
+    if (rows.length >= MAX_COHORT_TOTAL_ROWS) {
+      truncated = true;
+      if (!rowCapWarned) {
+        rowCapWarned = true;
+        warnings.push(`Cohort output capped at ${MAX_COHORT_TOTAL_ROWS.toLocaleString()} rows.`);
+      }
       break;
     }
     const scanPath = scanPaths[idx];
@@ -568,15 +673,20 @@ export async function runCohortSummary(
       ...patch,
     });
 
+    const pushExcluded = (patch: Partial<CohortRow>) => {
+      excludedScans++;
+      rows.push(makeRow(patch));
+    };
+
     let st: CohortFsStat;
     try {
       st = await fs.stat(scanPath);
     } catch {
-      rows.push(makeRow({ excludedReason: "read_error" }));
+      pushExcluded({ excludedReason: "read_error" });
       continue;
     }
     if (st.symlink || st.dir) {
-      rows.push(makeRow({ excludedReason: "read_error" }));
+      pushExcluded({ excludedReason: "read_error" });
       continue;
     }
 
@@ -594,28 +704,38 @@ export async function runCohortSummary(
       }
     }
 
+    const usesPairedMask = maskMode === "paired_mask" || maskMode === "dseg_all_labels";
+
     // Resolve paired mask early so overlay-path staleness can also be checked BEFORE loading voxels!
+    // In `dseg_all_labels` mode, rank ONLY `_dseg` candidates so a sibling `_mask` never shadows a valid `_dseg`.
     let pairedMask: string | undefined;
-    if (maskMode === "paired_mask") {
-      const pair = pairMaskForScan(scanPath, maskPaths);
+    let nonDsegFallbackMask: string | undefined;
+    if (usesPairedMask) {
+      const candidates = maskMode === "dseg_all_labels" ? dsegPaths : maskPaths;
+      const pair = pairMaskForScan(scanPath, candidates);
       if (pair.status === "ambiguous") {
         warnings.push(`Ambiguous mask pairing for "${scanPath}": ${pair.candidates.join(", ")}`);
-        rows.push(makeRow({ qcStatus, excludedReason: "mask_ambiguous" }));
+        pushExcluded({ qcStatus, excludedReason: "mask_ambiguous" });
         continue;
       }
       if (pair.status === "matched") {
         pairedMask = pair.path;
+      } else if (maskMode === "dseg_all_labels") {
+        const anyPair = pairMaskForScan(scanPath, maskPaths);
+        if (anyPair.status === "matched") {
+          nonDsegFallbackMask = anyPair.path;
+        }
       }
     }
 
     // Match QC Gallery staleness rule (qc-gallery.ts _isStale) ONLY when cohort is actually
-    // evaluating a paired overlay mask (`maskMode === "paired_mask"`):
+    // evaluating a paired overlay mask (`paired_mask` or `dseg_all_labels`):
     // - A fingerprinted rating compares BOTH overlay paths including empty values (so adding a paired
     //   mask to a previously overlay-free fingerprinted rating marks it stale before loading voxels).
     // - Any rating with a recorded overlay_path that differs from the current paired mask is also stale.
     // - In maskless modes (`nonzero_voxels`, `all_voxels`), no mask is used so a sibling QC overlay_path
     //   must NOT falsely mark an unchanged scan stale.
-    if (maskMode === "paired_mask" && qc && qcRating !== "unrated") {
+    if (usesPairedMask && qc && qcRating !== "unrated") {
       const curOvPath = pairedMask ?? "";
       const curOvRel = curOvPath && root && curOvPath.startsWith(`${root}/`)
         ? curOvPath.slice(root.length + 1)
@@ -632,27 +752,35 @@ export async function runCohortSummary(
 
     // Apply configured exclusions BEFORE loading voxel payloads!
     if (excludeQcFail && qcRating === "fail") {
-      rows.push(makeRow({ qcStatus, maskPath: pairedMask ?? "", excludedReason: "qc_fail" }));
+      pushExcluded({ qcStatus, maskPath: pairedMask ?? "", excludedReason: "qc_fail" });
       continue;
     }
     if (excludeQcWarn && qcRating === "warn") {
-      rows.push(makeRow({ qcStatus, maskPath: pairedMask ?? "", excludedReason: "qc_warn" }));
+      pushExcluded({ qcStatus, maskPath: pairedMask ?? "", excludedReason: "qc_warn" });
       continue;
     }
     if (excludeQcUnrated && qcRating === "unrated") {
-      rows.push(makeRow({ qcStatus, maskPath: pairedMask ?? "", excludedReason: "qc_unrated" }));
+      pushExcluded({ qcStatus, maskPath: pairedMask ?? "", excludedReason: "qc_unrated" });
       continue;
     }
     if (excludeQcStale && qcStatus === "stale") {
-      rows.push(makeRow({ qcStatus, maskPath: pairedMask ?? "", excludedReason: "qc_stale" }));
+      pushExcluded({ qcStatus, maskPath: pairedMask ?? "", excludedReason: "qc_stale" });
       continue;
     }
     if (st.size > MAX_COHORT_FILE_BYTES) {
-      rows.push(makeRow({ qcStatus, maskPath: pairedMask ?? "", excludedReason: "file_too_large" }));
+      pushExcluded({ qcStatus, maskPath: pairedMask ?? "", excludedReason: "file_too_large" });
       continue;
     }
-    if (maskMode === "paired_mask" && !pairedMask) {
-      rows.push(makeRow({ qcStatus, excludedReason: "mask_missing" }));
+    if (maskMode === "dseg_all_labels" && !pairedMask) {
+      if (nonDsegFallbackMask) {
+        pushExcluded({ qcStatus, maskPath: nonDsegFallbackMask, excludedReason: "not_dseg_mask" });
+      } else {
+        pushExcluded({ qcStatus, excludedReason: "mask_missing" });
+      }
+      continue;
+    }
+    if (usesPairedMask && !pairedMask) {
+      pushExcluded({ qcStatus, excludedReason: "mask_missing" });
       continue;
     }
 
@@ -665,7 +793,7 @@ export async function runCohortSummary(
         cancelled = true;
         break;
       }
-      rows.push(makeRow({ qcStatus, maskPath: pairedMask ?? "", excludedReason: "read_error" }));
+      pushExcluded({ qcStatus, maskPath: pairedMask ?? "", excludedReason: "read_error" });
       continue;
     }
 
@@ -675,7 +803,7 @@ export async function runCohortSummary(
       if (fp !== qc.ratedFingerprint) {
         qcStatus = "stale";
         if (excludeQcStale) {
-          rows.push(makeRow({ qcStatus, maskPath: pairedMask ?? "", excludedReason: "qc_stale" }));
+          pushExcluded({ qcStatus, maskPath: pairedMask ?? "", excludedReason: "qc_stale" });
           continue;
         }
       }
@@ -689,7 +817,7 @@ export async function runCohortSummary(
       try {
         const mst = await fs.stat(pairedMask);
         if (mst.symlink || mst.dir || mst.size > MAX_COHORT_FILE_BYTES) {
-          rows.push(makeRow({ qcStatus, maskPath: pairedMask, excludedReason: "read_error" }));
+          pushExcluded({ qcStatus, maskPath: pairedMask, excludedReason: "read_error" });
           continue;
         }
         maskSize = mst.size;
@@ -700,13 +828,13 @@ export async function runCohortSummary(
           cancelled = true;
           break;
         }
-        rows.push(makeRow({ qcStatus, maskPath: pairedMask, excludedReason: "read_error" }));
+        pushExcluded({ qcStatus, maskPath: pairedMask, excludedReason: "read_error" });
         continue;
       }
 
       const geom = deps.checkOverlayGeometry(scanData.header, maskData.header);
       if (!geom.ok) {
-        rows.push(makeRow({ qcStatus, maskPath: pairedMask, excludedReason: "geometry_mismatch" }));
+        pushExcluded({ qcStatus, maskPath: pairedMask, excludedReason: "geometry_mismatch" });
         continue;
       }
 
@@ -718,7 +846,7 @@ export async function runCohortSummary(
           if (ovFp !== qc.ratedOverlayFingerprint) {
             qcStatus = "stale";
             if (excludeQcStale) {
-              rows.push(makeRow({ qcStatus, maskPath: pairedMask, excludedReason: "qc_stale" }));
+              pushExcluded({ qcStatus, maskPath: pairedMask, excludedReason: "qc_stale" });
               continue;
             }
           }
@@ -737,6 +865,137 @@ export async function runCohortSummary(
     const maskDv = maskData
       ? new DataView(maskData.frameBytes.buffer, maskData.frameBytes.byteOffset, maskData.frameBytes.byteLength)
       : undefined;
+    const voxVol = headerVoxelVolumeMm3(hdr);
+
+    if (maskMode === "dseg_all_labels" && maskData && maskDv && pairedMask) {
+      const lut = await loadLutForMask(pairedMask);
+      interface LabelAcc {
+        voxelCount: number;
+        finiteCount: number;
+        mean: number;
+        m2: number;
+        min: number;
+        max: number;
+        finiteVals: number[];
+      }
+      const byLabel = new Map<number, LabelAcc>();
+      let totalFiniteStored = 0;
+      let quantileCapped = false;
+      let labelCapHit = false;
+      let nonIntCount = 0;
+
+      for (let v = 0; v < totalVox; v++) {
+        const mRaw = deps.readVoxel(
+          maskDv,
+          v * maskData.header.bytesPerVoxel,
+          maskData.header.datatype,
+          maskData.header.littleEndian,
+        );
+        const mVal = Number.isFinite(mRaw) ? mRaw * maskData.header.slope + maskData.header.inter : Number.NaN;
+        if (!Number.isFinite(mVal) || mVal <= 0) continue;
+        const rounded = Math.round(mVal);
+        if (rounded <= 0 || Math.abs(mVal - rounded) > LABEL_INT_TOLERANCE) {
+          nonIntCount++;
+          continue;
+        }
+        let acc = byLabel.get(rounded);
+        if (!acc) {
+          if (byLabel.size >= MAX_ALL_LABELS_PER_SCAN) {
+            labelCapHit = true;
+            continue;
+          }
+          acc = {
+            voxelCount: 0,
+            finiteCount: 0,
+            mean: 0,
+            m2: 0,
+            min: Number.POSITIVE_INFINITY,
+            max: Number.NEGATIVE_INFINITY,
+            finiteVals: [],
+          };
+          byLabel.set(rounded, acc);
+        }
+        acc.voxelCount++;
+        const sRaw = deps.readVoxel(scanDv, v * hdr.bytesPerVoxel, hdr.datatype, hdr.littleEndian);
+        const sVal = Number.isFinite(sRaw) ? sRaw * hdr.slope + hdr.inter : Number.NaN;
+        if (!Number.isFinite(sVal)) continue;
+        acc.finiteCount++;
+        const delta = sVal - acc.mean;
+        acc.mean += delta / acc.finiteCount;
+        acc.m2 += delta * (sVal - acc.mean);
+        if (sVal < acc.min) acc.min = sVal;
+        if (sVal > acc.max) acc.max = sVal;
+        if (totalFiniteStored < MAX_QUANTILE_VOXELS) {
+          acc.finiteVals.push(sVal);
+          totalFiniteStored++;
+        } else {
+          quantileCapped = true;
+        }
+      }
+
+      if (nonIntCount > 0) {
+        warnings.push(`Ignored ${nonIntCount.toLocaleString()} non-integer voxel(s) in _dseg mask "${pairedMask}".`);
+      }
+      if (labelCapHit) {
+        warnings.push(`Label count for "${scanPath}" capped at first ${MAX_ALL_LABELS_PER_SCAN} distinct positive labels.`);
+      }
+      if (quantileCapped) {
+        warnings.push(`Quantiles for "${scanPath}" capped at ${MAX_QUANTILE_VOXELS.toLocaleString()} shared finite voxels across labels.`);
+      }
+
+      const validLabels = [...byLabel.entries()]
+        .filter(([, acc]) => acc.voxelCount > 0 && acc.finiteCount > 0)
+        .sort((a, b) => a[0] - b[0]);
+
+      if (validLabels.length === 0) {
+        pushExcluded({
+          qcStatus,
+          maskPath: pairedMask,
+          excludedReason: "empty_roi",
+        });
+        await yieldTick();
+        continue;
+      }
+
+      includedScans++;
+      for (const [labelId, acc] of validLabels) {
+        if (rows.length >= MAX_COHORT_TOTAL_ROWS) {
+          truncated = true;
+          if (!rowCapWarned) {
+            rowCapWarned = true;
+            warnings.push(`Cohort output capped at ${MAX_COHORT_TOTAL_ROWS.toLocaleString()} rows.`);
+          }
+          break;
+        }
+        const sorted = new Float64Array(acc.finiteVals);
+        sorted.sort();
+        const q25 = sorted.length > 0 ? numpyLinearQuantile(sorted, 0.25) : Number.NaN;
+        const median = sorted.length > 0 ? numpyLinearQuantile(sorted, 0.5) : Number.NaN;
+        const q75 = sorted.length > 0 ? numpyLinearQuantile(sorted, 0.75) : Number.NaN;
+        rows.push(makeRow({
+          qcStatus,
+          maskPath: pairedMask,
+          roiLabel: labelId,
+          roiName: lut.get(labelId) ?? "",
+          included: true,
+          excludedReason: "",
+          voxelCount: acc.voxelCount,
+          finiteCount: acc.finiteCount,
+          volumeMm3: acc.voxelCount * voxVol,
+          mean: acc.mean,
+          std: Math.sqrt(acc.m2 / acc.finiteCount),
+          median,
+          q25,
+          q75,
+          iqr: q75 - q25,
+          min: acc.min,
+          max: acc.max,
+        }));
+      }
+
+      await yieldTick();
+      continue;
+    }
 
     let voxelCount = 0;
     let finiteCount = 0;
@@ -789,13 +1048,13 @@ export async function runCohortSummary(
     }
 
     if (voxelCount === 0 || finiteCount === 0) {
-      rows.push(makeRow({
+      pushExcluded({
         qcStatus,
         maskPath: pairedMask ?? "",
         voxelCount,
         finiteCount,
         excludedReason: "empty_roi",
-      }));
+      });
       await yieldTick();
       continue;
     }
@@ -809,11 +1068,18 @@ export async function runCohortSummary(
     const q25 = numpyLinearQuantile(sorted, 0.25);
     const median = numpyLinearQuantile(sorted, 0.5);
     const q75 = numpyLinearQuantile(sorted, 0.75);
-    const voxVol = headerVoxelVolumeMm3(hdr);
 
+    let singleRoiName: string | undefined;
+    if (pairedMask && maskRule === "dseg" && roiLabel > 0) {
+      const lut = await loadLutForMask(pairedMask);
+      singleRoiName = lut.get(roiLabel) ?? "";
+    }
+
+    includedScans++;
     rows.push(makeRow({
       qcStatus,
       maskPath: pairedMask ?? "",
+      ...(roiLabel > 0 ? { roiLabel, roiName: singleRoiName ?? "" } : {}),
       included: true,
       excludedReason: "",
       voxelCount,
@@ -844,6 +1110,9 @@ export async function runCohortSummary(
     participantsColumns,
     includedCount,
     excludedCount: rows.length - includedCount,
+    totalScans: scanPaths.length,
+    includedScans,
+    excludedScans,
     truncated,
     cancelled,
     warnings,
@@ -869,11 +1138,16 @@ export function serializeCohortSummaryTsv(
   result: CohortSummaryResult,
   tsv: Pick<CohortRuntimeDeps, "escapeTsvField" | "escapeSpreadsheetTsvField">,
 ): string {
+  const includeRoiCols =
+    result.maskMode === "dseg_all_labels" ||
+    result.roiLabel > 0 ||
+    result.rows.some((r) => r.roiLabel !== undefined);
   const baseHeaders = [
     "participant_id",
     "session_id",
     "scan_path",
     "mask_path",
+    ...(includeRoiCols ? ["roi_label", "roi_name"] : []),
     "qc_rating",
     "qc_status",
     "included",
@@ -901,6 +1175,12 @@ export function serializeCohortSummaryTsv(
       tsv.escapeSpreadsheetTsvField(r.sessionId || "n/a"),
       tsv.escapeSpreadsheetTsvField(r.scanPath),
       tsv.escapeSpreadsheetTsvField(r.maskPath || "n/a"),
+      ...(includeRoiCols
+        ? [
+            r.roiLabel !== undefined && Number.isFinite(r.roiLabel) ? String(r.roiLabel) : "n/a",
+            tsv.escapeSpreadsheetTsvField(r.roiName || "n/a"),
+          ]
+        : []),
       r.qcRating,
       r.qcStatus,
       r.included ? "1" : "0",

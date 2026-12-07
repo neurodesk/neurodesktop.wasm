@@ -51,6 +51,7 @@ const $ = <T extends HTMLElement>(selector: string) => document.querySelector<T>
 const runtimeStatus = $("#runtime");
 const persistCheckbox = $<HTMLInputElement>("#persist-data");
 const persistNote = $("#persist-note");
+const persistReloadBtn = $<HTMLButtonElement>("#persist-reload");
 const log = $("#log");
 
 const workspace = new Workspace(new LocalMemoryFs());
@@ -66,8 +67,12 @@ let activeDiskCache: DiskCache | undefined;
 const archiveLibrary = new ArchiveLibrary();
 
 const storageMenu = $<HTMLDetailsElement>("#storage-menu");
+const storageLockBannerEl = $("#storage-lock-banner");
+const storageReloadLockBtn = $<HTMLButtonElement>("#storage-reload-lock");
 const storageSummaryEl = $("#storage-summary");
 const storageNoteEl = $("#storage-note");
+const storageUsageTotalEl = $("#storage-usage-total");
+const storageUsageListEl = $("#storage-usage-list");
 const storageSavedListEl = $("#storage-saved-list");
 const cvmfsBudgetSelect = $<HTMLSelectElement>("#cvmfs-budget");
 const containerSourceSelect = $<HTMLSelectElement>("#container-source");
@@ -89,6 +94,110 @@ let lastDiagnosticsReport: SanitizedDiagnosticsReport | undefined;
 function setStorageNote(text: string): void {
   storageNoteEl.textContent = text;
   storageNoteEl.hidden = !text;
+}
+
+async function handleReloadTakeLock(): Promise<void> {
+  const free = await opfs.probeWriterLockAvailable();
+  syncPersistUi();
+  if (!free) {
+    toast("Another Neurodesk tab still holds the /data OPFS write lock.");
+    return;
+  }
+  location.reload();
+}
+
+persistReloadBtn.addEventListener("click", () => {
+  void handleReloadTakeLock();
+});
+storageReloadLockBtn.addEventListener("click", () => {
+  void handleReloadTakeLock();
+});
+
+function renderWorkspaceUsageList(
+  usage: import("../storage/workspace-usage.ts").WorkspaceUsageSummary,
+): void {
+  storageUsageTotalEl.textContent = `${usage.totalFiles} file(s) · ${formatSize(usage.totalBytes)}${usage.truncated ? " (truncated)" : ""}`;
+  storageUsageListEl.replaceChildren();
+  if (usage.entries.length === 0 && usage.mountedFolders.length === 0) {
+    const empty = document.createElement("div");
+    empty.className = "muted";
+    empty.textContent = "/data is empty.";
+    storageUsageListEl.append(empty);
+    return;
+  }
+  const jobBusy = running;
+  for (const entry of usage.entries) {
+    const row = document.createElement("div");
+    row.className = "storage-saved-row";
+    const info = document.createElement("div");
+    info.className = "storage-saved-info";
+    const name = document.createElement("code");
+    name.textContent = entry.isDir ? `${entry.path}/` : entry.path;
+    const meta = document.createElement("span");
+    meta.className = "muted";
+    meta.textContent = ` · ${formatSize(entry.bytes)} (${entry.fileCount} file${entry.fileCount === 1 ? "" : "s"})`;
+    info.append(name, meta);
+
+    const actions = document.createElement("span");
+    actions.className = "storage-saved-actions";
+    const delBtn = document.createElement("button");
+    delBtn.type = "button";
+    delBtn.textContent = "Delete";
+    const canDelete = entry.deletable && !jobBusy && !opfs.isReadOnly();
+    delBtn.disabled = !canDelete;
+    if (!canDelete) {
+      delBtn.title = jobBusy
+        ? "Cannot delete /data entries while a container tool is running."
+        : (entry.reason ?? "Protected entry");
+    }
+    delBtn.addEventListener("click", () => {
+      void (async () => {
+        if (running) {
+          setStorageNote("Cannot delete /data entries while a container tool is running.");
+          return;
+        }
+        if (opfs.isReadOnly()) {
+          setStorageNote("Tab is read-only — reload to take the /data write lock first.");
+          return;
+        }
+        const label = entry.isDir ? `/data/${entry.path}/ (${entry.fileCount} files, ${formatSize(entry.bytes)})` : `/data/${entry.path} (${formatSize(entry.bytes)})`;
+        if (!await ask(`Delete ${label}? This removes it from /data${opfs.isEnabled() ? " and persisted OPFS storage" : ""}.`, { confirm: "Delete", cancel: "Cancel", danger: true })) return;
+        if (running) {
+          setStorageNote("Cannot delete /data entries while a container tool is running.");
+          return;
+        }
+        try {
+          const { deleteWorkspaceEntrySafe } = await import("../storage/workspace-usage.ts");
+          const res = await deleteWorkspaceEntrySafe(workspace, {
+            path: entry.path,
+            expectedBytes: entry.bytes,
+            expectedMtimeMs: entry.mtimeMs,
+            isReadonlyTab: opfs.isReadOnly(),
+          });
+          for (const openPath of [...tabs.keys()]) {
+            if (openPath === res.path || openPath.startsWith(`${res.path}/`)) {
+              closeTab(openPath);
+            }
+          }
+          setStorageNote(`Deleted /data/${res.path} (freed ${formatSize(res.freedBytes)}).`);
+          await refresh();
+          await refreshStoragePopover();
+        } catch (err) {
+          setStorageNote(`Delete failed: ${errorText(err)}`);
+          await refreshStoragePopover();
+        }
+      })();
+    });
+    actions.append(delBtn);
+    row.append(info, actions);
+    storageUsageListEl.append(row);
+  }
+  if (usage.mountedFolders.length > 0) {
+    const mounted = document.createElement("div");
+    mounted.className = "muted";
+    mounted.textContent = `Mounted host folders (not deleted here): ${usage.mountedFolders.join(", ")}`;
+    storageUsageListEl.append(mounted);
+  }
 }
 
 function renderSavedArchiveList(entries: Awaited<ReturnType<ArchiveLibrary["listSaved"]>>): void {
@@ -216,10 +325,16 @@ async function refreshStoragePopover(): Promise<void> {
   if (storageRefreshPromise) return storageRefreshPromise;
   const run = (async () => {
     try {
-      const [info, saved] = await Promise.all([
+      const [info, saved, usageMod] = await Promise.all([
         getStorageSummary(repository, opfs, activeDiskCache),
         archiveLibrary.listSaved().catch(() => []),
+        import("../storage/workspace-usage.ts"),
       ]);
+      const usage = usageMod.inspectWorkspaceUsage(workspace, {
+        maxResults: 20,
+        isReadonlyTab: opfs.isReadOnly(),
+      });
+      storageLockBannerEl.hidden = !info.writerLockAvailable;
       cvmfsBudgetSelect.value = info.cvmfsBudgetPreset;
       containerSourceSelect.value = info.containerSource;
       const budgetText = info.cvmfsBudgetBytes !== undefined ? formatSize(info.cvmfsBudgetBytes) : "unlimited";
@@ -243,6 +358,7 @@ async function refreshStoragePopover(): Promise<void> {
       }
       if (info.lastError) lines.push(`Warning: ${info.lastError}`);
       storageSummaryEl.textContent = lines.join("\n");
+      renderWorkspaceUsageList(usage);
       renderSavedArchiveList(saved);
     } catch (error) {
       storageSummaryEl.textContent = `Could not inspect storage: ${errorText(error)}`;
@@ -412,10 +528,15 @@ storageClearOpfsBtn.addEventListener("click", async () => {
 
 function syncPersistUi(): void {
   const st = opfs.state();
+  const lockFree = opfs.writerLockAvailable();
   persistCheckbox.checked = st === "writing";
+  persistReloadBtn.hidden = !lockFree;
+  storageLockBannerEl.hidden = !lockFree;
   if (st === "readonly") {
     persistNote.hidden = false;
-    persistNote.textContent = "read-only (not saving in this tab)";
+    persistNote.textContent = lockFree
+      ? "read-only · write lock available"
+      : "read-only (not saving in this tab)";
   } else if (st === "error") {
     persistNote.hidden = false;
     persistNote.textContent = "OPFS error (not saving)";

@@ -347,6 +347,9 @@ dialog.ask p { margin: 0 0 16px; }
 .persist-toggle { display: inline-flex; align-items: center; gap: 5px; font-size: 12px; color: var(--text); cursor: pointer; user-select: none; }
 .persist-toggle input { margin: 0; accent-color: var(--accent); }
 #persist-note { font-size: 12px; }
+.persist-reload { padding: 2px 8px; font-size: 11px; background: #22324a; border-color: var(--accent); color: var(--accent); font-weight: 600; }
+.storage-lock-banner { display: flex; align-items: center; justify-content: space-between; gap: 6px; padding: 6px 8px; border: 1px solid var(--accent); border-radius: 6px; background: #182334; font-size: 11px; }
+.storage-lock-banner button { padding: 2px 7px; font-size: 11px; background: var(--accent); border-color: var(--accent); color: #0b1220; font-weight: 600; flex-shrink: 0; }
 .storage-menu { position: relative; }
 .storage-menu > summary { list-style: none; padding: 3px 9px; border: 1px solid var(--line); border-radius: 6px; background: var(--raised); color: var(--text); font-size: 12px; cursor: pointer; }
 .storage-menu > summary::-webkit-details-marker { display: none; }

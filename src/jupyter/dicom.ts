@@ -1,3 +1,4 @@
+import { pickLocalDicomFiles } from "./dicom-picker.ts";
 import type { Workspace } from "../app/files.ts";
 
 export const MAX_DICOM_INPUT_BYTES = 512 * 1024 * 1024;
@@ -179,6 +180,19 @@ export async function convertDicomInWorkspace(
   return runDcm2niix(workspace, files, defaultOut);
 }
 
+/** Converts an already-selected `File[]` list of local DICOMs into `/data/<outputDir>`. */
+export async function convertPickedLocalDicoms(
+  workspace: Workspace,
+  files: File[],
+): Promise<DicomConvertResult | undefined> {
+  if (!files.length) return undefined;
+  const firstRel = (files[0] as File & { webkitRelativePath?: string }).webkitRelativePath ?? "";
+  const rawFolder = firstRel.includes("/") ? firstRel.split("/")[0] : "dicom";
+  const safeFolder = rawFolder.replace(/[^A-Za-z0-9._-]/g, "_") || "dicom";
+  const outDir = await workspace.unique("", `${safeFolder}_nifti`);
+  return runDcm2niix(workspace, files, outDir);
+}
+
 /**
  * Prompts the browser file picker (or accepts a `File[]` list) and converts local
  * DICOM files directly into `/data/<outputDir>` via `@niivue/dcm2niix` WebAssembly.
@@ -187,38 +201,6 @@ export async function pickAndConvertLocalDicoms(
   workspace: Workspace,
   folderMode = true,
 ): Promise<DicomConvertResult | undefined> {
-  const files = await new Promise<File[]>((resolve) => {
-    let settled = false;
-    const input = document.createElement("input");
-    input.type = "file";
-    input.multiple = true;
-    if (folderMode) {
-      input.setAttribute("webkitdirectory", "");
-    }
-    input.style.display = "none";
-    let focusTimer: ReturnType<typeof setTimeout> | undefined;
-    const finish = (list: File[]) => {
-      if (settled) return;
-      settled = true;
-      if (focusTimer) clearTimeout(focusTimer);
-      window.removeEventListener("focus", onFocus);
-      input.remove();
-      resolve(list);
-    };
-    const onFocus = () => {
-      // Fallback for browsers that do not emit the HTMLInputElement `cancel` event.
-      focusTimer = setTimeout(() => finish(Array.from(input.files ?? [])), 500);
-    };
-    input.addEventListener("change", () => finish(Array.from(input.files ?? [])));
-    input.addEventListener("cancel", () => finish([]));
-    window.addEventListener("focus", onFocus);
-    document.body.append(input);
-    input.click();
-  });
-  if (!files.length) return undefined;
-  const firstRel = (files[0] as File & { webkitRelativePath?: string }).webkitRelativePath ?? "";
-  const rawFolder = firstRel.includes("/") ? firstRel.split("/")[0] : "dicom";
-  const safeFolder = rawFolder.replace(/[^A-Za-z0-9._-]/g, "_") || "dicom";
-  const outDir = await workspace.unique("", `${safeFolder}_nifti`);
-  return runDcm2niix(workspace, files, outDir);
+  const files = await pickLocalDicomFiles(folderMode);
+  return convertPickedLocalDicoms(workspace, files);
 }

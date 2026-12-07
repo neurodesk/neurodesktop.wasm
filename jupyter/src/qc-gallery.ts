@@ -438,7 +438,18 @@ class QcGalleryWidget extends Widget {
     copyWarnFailBtn.style.cssText = BTN_CSS;
     copyWarnFailBtn.addEventListener("click", () => void this._copyWarnFailPaths());
 
-    exportBtns.append(this._exportBtn, this._exportHtmlBtn, copyWarnFailBtn);
+    const openCohortBtn = document.createElement("button");
+    openCohortBtn.type = "button";
+    openCohortBtn.textContent = "Open in Cohort Summary";
+    openCohortBtn.title = "Open BIDS Cohort & ROI Summary preselected to this root folder";
+    openCohortBtn.setAttribute("data-testid", "nd-qc-open-cohort");
+    openCohortBtn.style.cssText = BTN_CSS;
+    openCohortBtn.addEventListener("click", () => {
+      const root = this._rootInput.value.trim().replace(/^\/+|\/+$/g, "");
+      void this._app.commands.execute("neurodesk:open-cohort-workbench", { root });
+    });
+
+    exportBtns.append(this._exportBtn, this._exportHtmlBtn, copyWarnFailBtn, openCohortBtn);
     headRow.append(title, exportBtns);
 
     const controls = document.createElement("div");

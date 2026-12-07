@@ -3543,11 +3543,333 @@ def test_wave_k_features(
         const tutNb = JSON.parse(new TextDecoder().decode(await b.read(tutPath)));
         return { ids, tuts, tutPath, cells: tutNb.cells.length };
     }""")
-    assert len(k3["ids"]) == 15, f"Expected 15 Boutiques descriptors, got {len(k3['ids'])}: {k3['ids']}"
+    assert len(k3["ids"]) >= 15, f"Expected >= 15 Boutiques descriptors, got {len(k3['ids'])}: {k3['ids']}"
     for req_id in ("synthstrip", "fsl-fslreorient2std", "dwidenoise2"):
         assert req_id in k3["ids"], f"Missing Wave K3 descriptor {req_id}"
     assert "bids-cohort-qc-group" in k3["tuts"] and k3["tutPath"].endswith("07_bids_cohort_qc_group.ipynb") and k3["cells"] >= 3
-    print("  ✓ Wave K3 (15 verified arm64 Boutiques descriptors + Tutorial 07) verified")
+    print("  ✓ Wave K3 (verified arm64 Boutiques descriptors + Tutorial 07) verified")
+
+
+def test_wave_l_features(
+    page: object,
+    lab: object,
+    url: str,
+    browser: object,
+    on_console: object,
+    page_errors: list[str],
+    skip_vm: bool,
+) -> None:
+    print("[13/13] Testing Wave L (L1 containers.html storage parity & bundle diet, L2 4D fMRI tSNR/DVARS + DWI shell inspector + 17 descriptors, L3 Cohort v2 all-labels + CSP HTML report + nav loops, L4 multi-condition ERP A/B/A-B + Pyodide CI)…")
+    # Re-acquire current JupyterLab iframe in case a prior test reloaded the page.
+    lab = wait_for_jupyter_frame(page, timeout_s=60.0)
+
+    # 13a. L2: 17 Verified arm64 Boutiques Descriptors (including fsl-dtifit & fsl-fslroi)
+    desc_ids = page.evaluate("() => window.__neurodesk.toolDescriptors().map((d) => d.id)")
+    assert len(desc_ids) == 17, f"Expected 17 Boutiques descriptors, got {len(desc_ids)}: {desc_ids}"
+    assert "fsl-dtifit" in desc_ids and "fsl-fslroi" in desc_ids, f"Missing Wave L descriptors in {desc_ids}"
+    print("  ✓ L2: 17 verified arm64 Boutiques descriptors (including fsl-dtifit & fsl-fslroi) verified")
+
+    # 13b. L2: Zero-VM 4D fMRI QC (tSNR/DVARS) + DWI .bval/.bvec Shell Inspector in NiiVue
+    page.evaluate("""async () => {
+        const b = window.__neurodesk;
+        const nx = 4, ny = 4, nz = 4, nt = 8, nv = nx * ny * nz;
+        const buf = new Uint8Array(352 + nv * nt * 4);
+        const dv = new DataView(buf.buffer);
+        dv.setInt32(0, 348, true);
+        dv.setInt16(40, 4, true);
+        dv.setInt16(42, nx, true);
+        dv.setInt16(44, ny, true);
+        dv.setInt16(46, nz, true);
+        dv.setInt16(48, nt, true);
+        dv.setInt16(70, 16, true); // float32
+        dv.setInt16(72, 32, true);
+        dv.setFloat32(76, 1, true);
+        dv.setFloat32(80, 2, true);
+        dv.setFloat32(84, 2, true);
+        dv.setFloat32(88, 2, true);
+        dv.setFloat32(92, 2, true); // TR = 2s
+        dv.setFloat32(108, 352, true);
+        dv.setFloat32(112, 1, true);
+        dv.setFloat32(116, 0, true);
+        buf[123] = 10; // mm + sec
+        dv.setInt16(254, 1, true);
+        dv.setFloat32(280, 2, true);
+        dv.setFloat32(300, 2, true);
+        dv.setFloat32(320, 2, true);
+        buf.set([110, 43, 49, 0], 344);
+        const f32 = new Float32Array(buf.buffer, 352);
+        for (let t = 0; t < nt; t++) {
+            const spike = t === 5 ? 60 : 0;
+            const alt = t % 2 === 0 ? 1 : -1;
+            for (let z = 1; z <= 2; z++) {
+                for (let y = 1; y <= 2; y++) {
+                    for (let x = 1; x <= 2; x++) {
+                        f32[t * nv + (x + y * nx + z * nx * ny)] = 100 + 2 * alt + spike;
+                    }
+                }
+            }
+        }
+        await b.write('wavel_dwi.nii', buf);
+        await b.write('wavel_dwi.bval', new TextEncoder().encode('0 5 995 1000 1010 1990 2000 2010\\n'));
+        await b.write('wavel_dwi.bvec', new TextEncoder().encode(
+            '0 0 1 0 0 0.7071 0 0\\n' +
+            '0 0 0 1 0 0.7071 1 0\\n' +
+            '0 0 0 0 1 0      0 1\\n'
+        ));
+    }""")
+    if lab.locator(".jp-FileBrowser:visible").count() == 0:
+        lab.locator("[data-id='filebrowser']").first.click()
+    lab.locator("[title='Refresh File List'], [data-command='filebrowser:refresh']").first.click()
+    page.wait_for_timeout(400)
+    dwi_item = lab.locator(".jp-DirListing-item:has-text('wavel_dwi.nii')").first
+    dwi_item.wait_for(state="visible", timeout=15000)
+    dwi_item.dblclick()
+    nv_frame = None
+    deadline = time.time() + 25.0
+    while time.time() < deadline:
+        for fr in page.frames:
+            if "niivue.html" in fr.url:
+                try:
+                    st = fr.evaluate("() => window.ndViewer?.state?.()")
+                    if st and st.get("ready") and st.get("backgroundPath") == "wavel_dwi.nii":
+                        nv_frame = fr
+                        break
+                except Exception:
+                    pass
+        if nv_frame is not None:
+            break
+        page.wait_for_timeout(200)
+    assert nv_frame is not None, "NiiVue failed to open 4D DWI volume"
+
+    badge_text = ""
+    deadline = time.time() + 10.0
+    while time.time() < deadline:
+        try:
+            badge_text = nv_frame.locator('[data-testid="nv-dwi-badge"]').inner_text(timeout=500)
+            if "b=0 (2)" in badge_text:
+                break
+        except Exception:
+            pass
+        page.wait_for_timeout(150)
+    assert "b=0 (2)" in badge_text and "b=1002 (3)" in badge_text and "b=2000 (3)" in badge_text, f"Unexpected DWI badge: {badge_text!r}"
+
+    nv_frame.locator("button:has-text('4D Plot')").click()
+    nv_frame.locator('[data-testid="nv-fmri-qc-btn"]').click()
+    qc_text = ""
+    deadline = time.time() + 10.0
+    while time.time() < deadline:
+        try:
+            qc_text = nv_frame.locator('[data-testid="nv-fmri-qc-host"]').inner_text(timeout=500)
+            if "Mean tSNR:" in qc_text:
+                break
+        except Exception:
+            pass
+        page.wait_for_timeout(150)
+    assert "Mean tSNR:" in qc_text and "f=5" in qc_text, f"Unexpected 4D fMRI QC readout: {qc_text!r}"
+    print(f"  ✓ L2: NiiVue DWI shell badge ({badge_text}) & 4D fMRI QC (tSNR/DVARS spike f=5) verified")
+
+    # 13c. L3: Cohort v2 All-Labels Parcellation + CSP HTML Report + Cross-Tool Navigation Loops
+    page.evaluate("""async () => {
+        const b = window.__neurodesk;
+        const makeVol = (vals) => {
+            const buf = new Uint8Array(352 + vals.length * 4);
+            const dv = new DataView(buf.buffer);
+            dv.setInt32(0, 348, true);
+            dv.setInt16(40, 3, true);
+            dv.setInt16(42, 2, true);
+            dv.setInt16(44, 2, true);
+            dv.setInt16(46, 2, true);
+            dv.setInt16(48, 1, true);
+            dv.setInt16(70, 16, true);
+            dv.setInt16(72, 32, true);
+            dv.setFloat32(76, 1, true);
+            dv.setFloat32(80, 2, true);
+            dv.setFloat32(84, 2, true);
+            dv.setFloat32(88, 2, true);
+            dv.setFloat32(108, 352, true);
+            dv.setFloat32(112, 1, true);
+            dv.setFloat32(116, 0, true);
+            buf[123] = 2;
+            dv.setInt16(254, 1, true);
+            dv.setFloat32(280, 2, true);
+            dv.setFloat32(300, 2, true);
+            dv.setFloat32(320, 2, true);
+            buf.set([110, 43, 49, 0], 344);
+            new Float32Array(buf.buffer, 352).set(vals);
+            return buf;
+        };
+        const dseg = makeVol([1, 1, 7, 7, 2035, 2035, 0, 0]);
+        await b.write('wave_l_cohort/participants.tsv', new TextEncoder().encode('participant_id\\tgroup\\nsub-01\\tcontrol\\nsub-02\\tpatient\\n'));
+        await b.write('wave_l_cohort/dseg.tsv', new TextEncoder().encode('index\\tname\\n1\\tHippocampus\\n7\\tAmygdala\\n2035\\tInsula\\n'));
+        await b.write('wave_l_cohort/sub-01/anat/sub-01_T1w.nii', makeVol([10, 20, 100, 120, 300, 320, 0, 0]));
+        await b.write('wave_l_cohort/sub-01/anat/sub-01_T1w_dseg.nii', dseg);
+        await b.write('wave_l_cohort/sub-02/anat/sub-02_T1w.nii', makeVol([30, 40, 140, 160, 340, 360, 0, 0]));
+        await b.write('wave_l_cohort/sub-02/anat/sub-02_T1w_dseg.nii', dseg);
+    }""")
+    if lab.locator(".nd-tools-panel:visible").count() == 0:
+        lab.locator("[data-id='neurodesk-tools-panel']").first.click()
+    tools_panel = lab.locator(".nd-tools-panel:visible").first
+    tools_panel.locator("button:has-text('Cohort Summary')").first.click()
+    cohort_w = lab.locator(".nd-cohort-widget:visible").first
+    cohort_w.wait_for(state="visible", timeout=15000)
+    cohort_w.locator("button[title='Refresh /data folders']").click()
+    page.wait_for_timeout(300)
+    cohort_w.locator('[data-testid="nd-cohort-root"]').select_option("wave_l_cohort")
+    cohort_w.locator('[data-testid="nd-cohort-mask-mode"]').select_option("dseg_all_labels")
+    cohort_w.locator('[data-testid="nd-cohort-run"]').click()
+    cohort_state = None
+    deadline = time.time() + 15.0
+    while time.time() < deadline:
+        raw = cohort_w.get_attribute("data-cohort-state")
+        if raw:
+            st = json.loads(raw)
+            if st.get("root") == "wave_l_cohort" and st.get("total") == 6:
+                cohort_state = st
+                break
+        page.wait_for_timeout(150)
+    assert cohort_state is not None, f"Cohort all-labels summary did not finish: {cohort_state}"
+    assert cohort_state["totalScans"] == 2 and cohort_state["includedScans"] == 2 and cohort_state["total"] == 6
+    cohort_w.locator('[data-testid="nd-cohort-export-html"]').click()
+    deadline = time.time() + 10.0
+    html_report = ""
+    while time.time() < deadline:
+        try:
+            html_report = page.evaluate("""async () => new TextDecoder().decode(await window.__neurodesk.read('wave_l_cohort/cohort_report.html'))""")
+            if html_report:
+                break
+        except Exception:
+            pass
+        page.wait_for_timeout(150)
+    assert "default-src 'none'" in html_report and "<script" not in html_report.lower() and "Hippocampus" in html_report and "Insula" in html_report
+
+    # Verify clickable scan open link opens NiiVue
+    cohort_w.locator('[data-testid="nd-cohort-open-scan"]').first.click()
+    opened_scan = False
+    deadline = time.time() + 15.0
+    while time.time() < deadline:
+        for fr in page.frames:
+            if "niivue.html" in fr.url:
+                try:
+                    st = fr.evaluate("() => window.ndViewer?.state?.()")
+                    if st and st.get("ready") and str(st.get("backgroundPath", "")).startswith("wave_l_cohort/"):
+                        opened_scan = True
+                        break
+                except Exception:
+                    pass
+        if opened_scan:
+            break
+        page.wait_for_timeout(200)
+    assert opened_scan, "Clicking scan path in Cohort table did not open it in NiiVue"
+
+    # Verify QC Gallery has 'Open in Cohort Summary' button
+    tools_panel.locator("button:has-text('QC Gallery')").first.click()
+    qc_open_cohort = lab.locator('[data-testid="nd-qc-open-cohort"]:visible').first
+    qc_open_cohort.wait_for(state="visible", timeout=10000)
+    print("  ✓ L3: Cohort v2 all-labels parcellation (6 ROI rows / 2 scans), CSP cohort_report.html, and cross-tool navigation loops verified")
+
+    # 13d. L4: Multi-Condition ERP (A vs B + A − B) in EEG Viewer + live Pyodide execution when not skip_vm
+    page.evaluate("""async () => {
+        const b = window.__neurodesk;
+        const fs = 256, durS = 20, nTot = fs * durS;
+        const ch = new Float64Array(nTot);
+        const inject = (t0, amp) => {
+            const center = Math.round((t0 + 0.3) * fs);
+            const sig = 0.03 * fs;
+            for (let k = Math.max(0, center - 40); k < Math.min(nTot, center + 40); k++) {
+                const d = (k - center) / sig;
+                ch[k] += amp * Math.exp(-0.5 * d * d);
+            }
+        };
+        const ev = ['onset\\tduration\\ttrial_type'];
+        for (const t0 of [2.0, 6.0, 10.0, 14.0]) { inject(t0, 45.0); ev.push(`${t0}\\t0.1\\ttarget`); }
+        for (const t0 of [4.0, 8.0, 12.0, 16.0]) { inject(t0, 15.0); ev.push(`${t0}\\t0.1\\tstandard`); }
+        const pad = (s, n) => s.slice(0, n).padEnd(n, ' ');
+        const hdrBytes = 512;
+        const hdr = pad('0', 8) + pad('sub-01', 80) + pad('Startdate 01-JAN-2026 nd', 80)
+            + pad('01.01.26', 8) + pad('00.00.00', 8) + pad(String(hdrBytes), 8) + pad('EDF+C', 44)
+            + pad(String(durS), 8) + pad('1', 8) + pad('1', 4)
+            + pad('Pz', 16) + pad('AgAgCl', 80) + pad('uV', 8) + pad('-1000', 8) + pad('1000', 8)
+            + pad('-32768', 8) + pad('32767', 8) + pad('None', 80) + pad(String(fs), 8) + pad('', 32);
+        const out = new Uint8Array(hdrBytes + nTot * 2);
+        out.set(new TextEncoder().encode(hdr), 0);
+        const dv = new DataView(out.buffer);
+        for (let i = 0; i < nTot; i++) {
+            dv.setInt16(hdrBytes + i * 2, Math.max(-32768, Math.min(32767, Math.round((ch[i] / 1000) * 32767))), true);
+        }
+        await b.write('sub-99_task-wavel_eeg.edf', out);
+        await b.write('sub-99_task-wavel_events.tsv', new TextEncoder().encode(ev.join('\\n') + '\\n'));
+    }""")
+    if lab.locator(".jp-FileBrowser:visible").count() == 0:
+        lab.locator("[data-id='filebrowser']").first.click()
+    lab.locator("[title='Refresh File List'], [data-command='filebrowser:refresh']").first.click()
+    page.wait_for_timeout(400)
+    eeg_item = lab.locator(".jp-DirListing-item:has-text('sub-99_task-wavel_eeg.edf')").first
+    eeg_item.wait_for(state="visible", timeout=15000)
+    eeg_item.dblclick()
+    eeg_root = lab.locator(".nd-eeg-viewer[data-eeg-state]:visible").first
+    eeg_root.wait_for(state="visible", timeout=15000)
+    eeg_root.locator('[data-testid="nd-eeg-erp-toggle"]').click()
+    eeg_root.locator('[data-testid="nd-eeg-erp-trial"] option[value="target"]').wait_for(state="attached", timeout=10000)
+    eeg_root.locator('[data-testid="nd-eeg-erp-trial"]').select_option("target")
+    eeg_root.locator('[data-testid="nd-eeg-erp-compare"] option[value="standard"]').wait_for(state="attached", timeout=10000)
+    eeg_root.locator('[data-testid="nd-eeg-erp-compare"]').select_option("standard")
+    eeg_state = None
+    deadline = time.time() + 15.0
+    while time.time() < deadline:
+        raw = eeg_root.get_attribute("data-eeg-state")
+        if raw:
+            st = json.loads(raw)
+            erp = st.get("erp") or {}
+            if (
+                erp.get("trialType") == "target"
+                and (erp.get("conditionB") or {}).get("available")
+                and (erp.get("difference") or {}).get("available")
+            ):
+                eeg_state = erp
+                break
+        page.wait_for_timeout(150)
+    assert eeg_state is not None, "EEG multi-condition ERP A/B/A-B state did not settle"
+    diff_peak = float(eeg_state["difference"]["peakAmplitudeUv"])
+    assert 22.0 <= diff_peak <= 38.0, f"Unexpected EEG A-B difference peak: {diff_peak} uV"
+
+    if not skip_vm:
+        # Live Pyodide execution of the generated multi-condition EEG notebook!
+        eeg_root.locator("button:has-text('Open in Notebook')").click()
+        nb_panel = lab.locator(".jp-NotebookPanel:visible").first
+        nb_panel.wait_for(state="visible", timeout=20000)
+        page.wait_for_timeout(1500)
+        lab.locator(".lm-MenuBar-itemLabel:has-text('Run')").first.click()
+        lab.locator(".lm-Menu-itemLabel:has-text('Run All Cells')").first.click()
+        nb_out = ""
+        deadline = time.time() + 120.0
+        while time.time() < deadline:
+            nb_out = nb_panel.inner_text()
+            if "ERP Diff (target - standard):" in nb_out:
+                break
+            if "Traceback (most recent call last)" in nb_out:
+                raise AssertionError(f"Live Pyodide EEG multi-condition notebook failed:\n{nb_out[-800:]}")
+            page.wait_for_timeout(500)
+        assert "ERP A (Pz, trial=target): 4 accepted" in nb_out and "ERP B (Pz, trial=standard): 4 accepted" in nb_out and "ERP Diff (target - standard):" in nb_out, f"Timed out running Pyodide EEG A/B/A-B notebook:\n{nb_out[-600:]}"
+        print(f"  ✓ L4: EEG multi-condition ERP (A vs B + A−B = {diff_peak:.1f} µV) + LIVE Pyodide notebook verified")
+    else:
+        print(f"  ✓ L4: EEG multi-condition ERP (A vs B + A−B = {diff_peak:.1f} µV) verified")
+
+    # 13e. L1: containers.html /data Space Breakdown & Reload-Lock controls parity
+    base_origin = url.rsplit("/", 1)[0]
+    c_page = page.context.new_page()
+    c_page.on("console", on_console)
+    c_page.on("pageerror", lambda err: page_errors.append(str(err)))
+    try:
+        c_page.goto(f"{base_origin}/containers.html?noboot=1", wait_until="domcontentloaded", timeout=30000)
+        c_page.locator("#storage-menu > summary").wait_for(state="visible", timeout=15000)
+        assert c_page.locator("#persist-reload").count() == 1, "Missing #persist-reload button in containers.html"
+        c_page.locator("#storage-menu > summary").click()
+        c_page.locator("#storage-usage-list").wait_for(state="visible", timeout=10000)
+        usage_txt = c_page.locator("#storage-usage-list").inner_text()
+        assert usage_txt.strip() != "", "Empty /data Space Breakdown in containers.html"
+        print(f"  ✓ L1: containers.html /data Space Breakdown & live lock-handoff UI verified ({usage_txt.splitlines()[0][:60]})")
+    finally:
+        c_page.close()
 
 
 def main() -> int:
@@ -3630,6 +3952,7 @@ def main() -> int:
                 test_wave_i_features(page, lab, url, browser, on_console, page_errors, skip_vm=args.skip_vm)
                 test_wave_j_features(page, lab, url, browser, on_console, page_errors, skip_vm=args.skip_vm)
                 test_wave_k_features(page, lab, url, browser, on_console, page_errors, skip_vm=args.skip_vm)
+                test_wave_l_features(page, lab, url, browser, on_console, page_errors, skip_vm=args.skip_vm)
             except BaseException as exc:
                 failed_exc = exc
                 if trace_dir:

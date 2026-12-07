@@ -157,6 +157,20 @@ const TEMPLATES: PipelineTemplate[] = [
       ),
     ],
   },
+  {
+    id: "dwi-denoise-dtifit",
+    label: "DWI Denoise & Tensor Fit (dwidenoise2 → fsl dtifit)",
+    description: "MP-PCA denoise 4D DWI with dwidenoise2, then fit diffusion tensors (FA/MD/V1/L1) with FSL dtifit.",
+    build: () => [
+      makeTemplateStep("step-1", "dwidenoise2", { output: "pipe_dwi_denoised.nii.gz", extent: 5 }),
+      makeTemplateStep(
+        "step-2",
+        "fsl-dtifit",
+        { out_prefix: "pipe_dti", wls: false },
+        { dwi: { fromStepId: "step-1", outputId: "denoised" } },
+      ),
+    ],
+  },
 ];
 
 interface CompiledStep {

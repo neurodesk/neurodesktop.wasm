@@ -7,6 +7,7 @@ import {
   buildChannelDerivations,
   buildFilterChain,
   computeErpAverage,
+  computeErpDifference,
   computeStftSpectrogram,
   computeTopomapGrid,
   computeWelchPsd,
@@ -20,11 +21,13 @@ import {
   voltageScaleToUv,
 } from "../jupyter/src/eeg-dsp.ts";
 import {
+  parseLabelLut,
   runCohortSummary,
   serializeCohortSummaryTsv,
   type CohortFsLike,
 } from "../jupyter/src/cohort-engine.ts";
 import { buildCohortAnalysisNotebook } from "../jupyter/src/cohort-notebook.ts";
+import { buildCohortReportHtml } from "../jupyter/src/cohort-report.ts";
 import {
   checkOverlayGeometry,
   classifyOverlayRule,
@@ -79,11 +82,21 @@ import {
   scanDicomBidsSource,
 } from "../src/jupyter/dicom-bids.ts";
 import {
+  computeGlobalFmriQc,
+  computeGlobalFmriQcAsync,
   computeMultiLabelRoiStats,
   computeRobustWindowRange,
+  computeVoxelTsnr,
   formatMultiLabelRoiCsv,
   rasVoxelToNativeIjk,
 } from "../src/niivue/analysis.ts";
+import {
+  deriveDwiSidecarPaths,
+  inspectDwiSidecars,
+  MAX_DWI_SIDECAR_BYTES,
+  parseBvalText,
+  parseBvecText,
+} from "../src/niivue/dwi.ts";
 import { listOpenNeuroDataset, normalizeOpenNeuroPrefix } from "../src/jupyter/openneuro.ts";
 import { commitUniqueMemoryOutput, validateNiimathQuickOpInput } from "../src/jupyter/niimath-ops.ts";
 import { deleteWorkspaceEntrySafe, inspectWorkspaceUsage } from "../src/storage/workspace-usage.ts";
@@ -2632,8 +2645,8 @@ console.log("Verified Wave J: Streaming SHA-1 Git diff, shared diagnostics parit
     rmSync(pyTmp, { recursive: true, force: true });
   }
 
-  // 13f. Wave K3: Verified arm64 Boutiques Descriptors (15 total) & Tutorial 07
-  assert.equal(TOOL_DESCRIPTORS.length, 15, `Expected 15 Boutiques descriptors, got ${TOOL_DESCRIPTORS.length}`);
+  // 13f. Wave K3: Verified arm64 Boutiques Descriptors (>= 15, now 17 in Wave L) & Tutorial 07
+  assert.ok(TOOL_DESCRIPTORS.length >= 15, `Expected >= 15 Boutiques descriptors, got ${TOOL_DESCRIPTORS.length}`);
   for (const id of ["synthstrip", "fsl-fslreorient2std", "dwidenoise2"]) {
     const d = findToolDescriptor(id);
     assert.ok(d, `Missing new arm64 descriptor "${id}"`);
@@ -2676,3 +2689,746 @@ console.log("Verified Wave J: Streaming SHA-1 Git diff, shared diagnostics parit
   assert.ok(tutJson.cells.length >= 3);
 }
 console.log("Verified Wave K: Storage breakdown/safe delete, OpenNeuro prefix narrowing, EEG ERP + CPython parity, NiiVue multi-label ROI/Auto-Window/WASM niimath, BIDS Cohort Summary + CPython parity, 15 arm64 descriptors, and Tutorial 07.");
+
+// ---------------------------------------------------------------------------
+// 14. Wave L: 4D fMRI QC (tSNR/DVARS), DWI Shell Inspector, fsl-dtifit/fslroi
+//     + Batch Sidecar Guard, Cohort v2 All-Labels + CSP HTML Report, Multi-Condition ERP
+// ---------------------------------------------------------------------------
+{
+  // 14a. 4D fMRI QC: Voxel tSNR, global foreground tSNR, DVARS spike detection, cancellation & edge cases
+  const nx = 2, ny = 2, nz = 2, nVox = 8, nFrames = 10;
+  const img4d = new Float32Array(nVox * nFrames);
+  // Voxel 0: foreground varying (100 +/- 2), Voxel 1: foreground varying (100 +/- 4)
+  // Voxel 2: foreground constant (100, std=0 -> excluded from meanTsnr, never Infinity!)
+  // Voxel 3..7: zero background
+  // Frame 6 gets a +50 motion spike across all foreground voxels!
+  for (let t = 0; t < nFrames; t++) {
+    const spike = t === 6 ? 50 : 0;
+    const alt = t % 2 === 0 ? 1 : -1;
+    img4d[t * nVox + 0] = 100 + 2 * alt + spike;
+    img4d[t * nVox + 1] = 100 + 4 * alt + spike;
+    img4d[t * nVox + 2] = 100; // purely constant foreground voxel
+    // Voxels 3..7 stay 0
+  }
+  const vol4d = {
+    id: "fmri-test-1",
+    hdr: { dims: [4, nx, ny, nz, nFrames, 1, 1, 1], scl_slope: 1, scl_inter: 0, datatypeCode: 16 },
+    nFrame4D: nFrames,
+    img: img4d,
+  };
+  const voxTsnrConst = computeVoxelTsnr({ values: [100, 100, 100, 100] });
+  assert.ok(Number.isNaN(voxTsnrConst.tsnr), "Constant voxel must yield NaN tSNR");
+  const voxTsnrShort = computeVoxelTsnr({ values: [10, 20] });
+  assert.ok(Number.isNaN(voxTsnrShort.tsnr), "< 3 finite frames must yield NaN tSNR");
+  const voxTsnrKnown = computeVoxelTsnr({ values: [100, 102, 100, 98] }); // mean=100, var_pop=2, std=sqrt(2)
+  assert.ok(Math.abs(voxTsnrKnown.tsnr - 100 / Math.SQRT2) < 1e-9, `Unexpected voxel tSNR: ${voxTsnrKnown.tsnr}`);
+
+  const qcSync = computeGlobalFmriQc(vol4d);
+  const qcAsync = await computeGlobalFmriQcAsync(vol4d, { yieldEveryFrames: 3 });
+  assert.equal(qcSync.error, undefined);
+  assert.equal(qcSync.foregroundVoxels, 3, "3 foreground voxels (v0, v1, v2)");
+  assert.equal(qcSync.constantForegroundVoxels, 1, "1 constant foreground voxel");
+  assert.equal(qcSync.validTsnrVoxels, 2, "2 non-constant foreground voxels");
+  assert.ok(Number.isFinite(qcSync.meanTsnr) && qcSync.meanTsnr > 0, "meanTsnr must be finite and positive");
+  assert.equal(qcSync.dvars.length, nFrames - 1);
+  assert.ok(qcSync.spikeFrames.includes(6), `Expected frame 6 DVARS spike, got ${JSON.stringify(qcSync.spikeFrames)}`);
+  assert.ok(Math.abs(qcSync.meanTsnr - qcAsync.meanTsnr) < 1e-12, "Sync and async global fMRI QC must match");
+  assert.deepEqual(qcSync.spikeFrames, qcAsync.spikeFrames);
+
+  // Respects loadedFrames < hdr.dims[4] and maxSamples cap and cancellation
+  const truncVol = { ...vol4d, hdr: { ...vol4d.hdr, dims: [4, nx, ny, nz, 50, 1, 1, 1] }, nFrame4D: 50 };
+  const qcTrunc = computeGlobalFmriQc(truncVol);
+  assert.equal(qcTrunc.frames, nFrames, "Must clamp frames to loaded img.length / nVox3D");
+  const qcCapped = computeGlobalFmriQc(vol4d, { maxSamples: 10 });
+  assert.ok(qcCapped.error && /cap/i.test(qcCapped.error), "Must enforce maxSamples cap");
+  const qcCancelled = await computeGlobalFmriQcAsync(vol4d, { shouldCancel: () => true });
+  assert.equal(qcCancelled.cancelled, true, "Must honor cancellation");
+  const qcZero = computeGlobalFmriQc({ ...vol4d, img: new Float32Array(nVox * nFrames) });
+  assert.ok(qcZero.error, "Empty/all-zero foreground must report clean error");
+
+  // Sol R1 #1 regression: 200,001 positive voxels with one 1e9 outlier must preserve exact p98 (101 -> threshold 10.1), NOT distort via histogram bin width!
+  {
+    const nOutVox = 200_001;
+    const nOutFrames = 3;
+    const outImg = new Float32Array(nOutVox * nOutFrames);
+    for (let t = 0; t < nOutFrames; t++) {
+      const base = t * nOutVox;
+      const jitter = t === 0 ? -1 : (t === 1 ? 0 : 1);
+      for (let v = 0; v < nOutVox - 1; v++) outImg[base + v] = 101 + jitter;
+      outImg[base + nOutVox - 1] = 1e9 + jitter * 1e6;
+    }
+    const outQc = computeGlobalFmriQc({
+      id: "fmri-outlier-200k",
+      hdr: { dims: [4, nOutVox, 1, 1, nOutFrames, 1, 1, 1], scl_slope: 1, scl_inter: 0, datatypeCode: 16 },
+      nFrame4D: nOutFrames,
+      img: outImg,
+    });
+    assert.equal(outQc.error, undefined);
+    assert.ok(Math.abs(outQc.foregroundThreshold - 10.1) < 1e-6, `Expected exact threshold 10.1, got ${outQc.foregroundThreshold}`);
+    assert.equal(outQc.foregroundVoxels, nOutVox, `Expected all ${nOutVox} voxels in foreground, got ${outQc.foregroundVoxels}`);
+  }
+
+  // 14b. Zero-VM DWI .bval / .bvec Shell Inspector
+  assert.deepEqual(deriveDwiSidecarPaths("sub-01/dwi/sub-01_dwi.nii.gz"), {
+    stem: "sub-01/dwi/sub-01_dwi",
+    bvalPath: "sub-01/dwi/sub-01_dwi.bval",
+    bvecPath: "sub-01/dwi/sub-01_dwi.bvec",
+  });
+  const dwi3Shell = inspectDwiSidecars({
+    bvalText: "0 5 990 1005 1015 2980 3010\r\n",
+    bvecText: [
+      "0 0 1 0 0 0.70710678 0",
+      "0 0 0 1 0 0.70710678 1",
+      "0 0 0 0 1 0          0",
+    ].join("\r\n"),
+    niftiFrames: 7,
+  });
+  assert.equal(dwi3Shell.ok, true);
+  assert.equal(dwi3Shell.b0Count, 2);
+  assert.equal(dwi3Shell.dwCount, 5);
+  assert.equal(dwi3Shell.shells.length, 3);
+  assert.equal(dwi3Shell.shells[0].nominalB, 0);
+  assert.equal(dwi3Shell.shells[1].nominalB, 1003);
+  assert.equal(dwi3Shell.shells[1].count, 3);
+  assert.equal(dwi3Shell.shells[2].nominalB, 2995);
+  assert.equal(dwi3Shell.shells[2].count, 2);
+  assert.equal(dwi3Shell.bvecLayout, "3xN");
+  assert.equal(dwi3Shell.zeroVectorVolumes.length, 0, "Zero vectors on b=0/b=5 must NOT warn");
+  assert.equal(dwi3Shell.warnings.length, 0);
+
+  // Non-chaining clustering proof: [1000, 1040, 1080] MUST split into 2 shells!
+  const noChain = inspectDwiSidecars({ bvalText: "0 1000 1040 1080" });
+  assert.equal(noChain.shells.length, 3, `Non-chaining clustering must split 1000/1040 vs 1080, got ${JSON.stringify(noChain.shells)}`);
+  assert.deepEqual(noChain.shells[1].volumeIndices, [1, 2]);
+  assert.deepEqual(noChain.shells[2].volumeIndices, [3]);
+
+  // Transposed Nx3 and 3x3 resolution
+  const nx3 = parseBvecText("0 0 0\n1 0 0\n0 1 0\n0 0 1\n0 1 0\n");
+  assert.equal(nx3.layout, "Nx3");
+  assert.equal(nx3.vectors.length, 5);
+  const b3x3 = parseBvecText("1 0 0\n0 1 0\n0 0 1\n");
+  assert.equal(b3x3.layout, "3xN", "3x3 must explicitly resolve as standard BIDS 3xN");
+
+  // Error & warning cases
+  const badDwi = inspectDwiSidecars({
+    bvalText: "0 1000 2000 3000",
+    bvecText: "0 0 2 NaN\n0 0 0 0\n0 0 0 1\n",
+    niftiFrames: 5,
+  });
+  assert.equal(badDwi.ok, false);
+  assert.ok(badDwi.errors.some((e) => /mismatch/i.test(e)), "Must catch NIfTI 4D frame count mismatch");
+  assert.deepEqual(badDwi.nonFiniteVectorVolumes, [3]);
+  assert.deepEqual(badDwi.zeroVectorVolumes, [1]);
+  assert.deepEqual(badDwi.nonUnitVectorVolumes, [2]);
+  assert.ok(parseBvalText("-10 1000").errors.length > 0, "Must reject negative b-values");
+  assert.ok(parseBvalText("0 1000", { byteLength: MAX_DWI_SIDECAR_BYTES + 1 }).errors.length > 0, "Must enforce 2 MiB byte cap");
+  // Sol R1 #4 + Opus R1 #2 regression: large .bval files under 2 MiB must NOT throw RangeError (stack overflow)
+  const bigZeros = "0 ".repeat(400_000);
+  const bigZeroRes = inspectDwiSidecars({ bvalText: bigZeros, bvalBytes: bigZeros.length });
+  assert.equal(bigZeroRes.ok, true);
+  assert.equal(bigZeroRes.b0Count, 400_000);
+  const bigBad = "x ".repeat(300_000);
+  const bigBadRes = inspectDwiSidecars({ bvalText: bigBad, bvalBytes: bigBad.length });
+  assert.equal(bigBadRes.ok, false);
+  assert.ok(bigBadRes.errors.length <= 18, `Errors must be bounded, got ${bigBadRes.errors.length}`);
+
+  // 14c. Verified arm64 fsl-dtifit & fsl-fslroi Descriptors (17 total) + Batch Per-Subject Sidecar Guard
+  assert.equal(TOOL_DESCRIPTORS.length, 17, `Expected 17 Boutiques descriptors, got ${TOOL_DESCRIPTORS.length}`);
+  const dtifitDesc = findToolDescriptor("fsl-dtifit")!;
+  const fslroiDesc = findToolDescriptor("fsl-fslroi")!;
+  assert.ok(dtifitDesc && fslroiDesc, "Missing fsl-dtifit or fsl-fslroi descriptor");
+  assert.deepEqual(
+    buildArgv(dtifitDesc, {
+      dwi: "dwi.nii.gz",
+      out_prefix: "dti_out",
+      mask: "dwi_mask.nii.gz",
+      bvecs: "dwi.bvec",
+      bvals: "dwi.bval",
+      wls: true,
+    }),
+    ["dtifit", "-k", "dwi.nii.gz", "-o", "dti_out", "-m", "dwi_mask.nii.gz", "-r", "dwi.bvec", "-b", "dwi.bval", "--wls"],
+  );
+  assert.equal(
+    resolveOutputs(dtifitDesc, { dwi: "dwi.nii.gz", out_prefix: "dti_out", mask: "dwi_mask.nii.gz", bvecs: "dwi.bvec", bvals: "dwi.bval" }).length,
+    4,
+    "dtifit must declare 4 outputs (FA, MD, V1, L1)",
+  );
+  assert.deepEqual(
+    buildArgv(fslroiDesc, { input: "bold.nii.gz", output: "b0.nii.gz", tmin: 0, tsize: 1 }),
+    ["fslroi", "bold.nii.gz", "b0.nii.gz", "0", "1"],
+  );
+  assert.throws(
+    () => buildArgv(fslroiDesc, { input: "../evil.nii.gz", output: "b0.nii.gz", tmin: 0, tsize: 1 }),
+    /relative workspace path/i,
+  );
+
+  // Batch per-subject sidecar pairing & refusal (Opus blocker #1 regression)
+  const descMap = new Map<string, BridgeToolDescriptor>(
+    TOOL_DESCRIPTORS.map((d) => [d.id!, d as unknown as BridgeToolDescriptor]),
+  );
+  const batchSteps: import("../jupyter/src/pipeline-schema.ts").DraftPipelineStep[] = [
+    { stepId: "step-1", descriptorId: "dwidenoise2", values: { output: "dwi_dn.nii.gz", extent: 5 }, bindings: {} },
+    {
+      stepId: "step-2",
+      descriptorId: "fsl-dtifit",
+      values: { out_prefix: "dti_fit", bvals: "bids/sub-01/dwi/sub-01_dwi.bval", bvecs: "bids/sub-01/dwi/sub-01_dwi.bvec", mask: "bids/sub-01/dwi/sub-01_dwi_mask.nii.gz" },
+      bindings: { dwi: { fromStepId: "step-1", outputId: "denoised" } },
+    },
+  ];
+  const dwiItems: import("../jupyter/src/pipeline-batch.ts").BidsBatchItem[] = [
+    { id: "sub-01_dwi", path: "bids/sub-01/dwi/sub-01_dwi.nii.gz", relPath: "sub-01/dwi/sub-01_dwi.nii.gz", subject: "sub-01", modality: "dwi", stem: "sub-01_dwi", size: 1000 },
+    { id: "sub-02_dwi", path: "bids/sub-02/dwi/sub-02_dwi.nii.gz", relPath: "sub-02/dwi/sub-02_dwi.nii.gz", subject: "sub-02", modality: "dwi", stem: "sub-02_dwi", size: 1000 },
+  ];
+  const completeExisting = new Set([
+    "bids/sub-01/dwi/sub-01_dwi.bval",
+    "bids/sub-01/dwi/sub-01_dwi.bvec",
+    "bids/sub-01/dwi/sub-01_dwi_mask.nii.gz",
+    "bids/sub-02/dwi/sub-02_dwi.bval",
+    "bids/sub-02/dwi/sub-02_dwi.bvec",
+    "bids/sub-02/dwi/sub-02_dwi_mask.nii.gz",
+  ]);
+  const goodBatch = compileBidsBatchPlan({
+    steps: batchSteps,
+    descriptorsById: descMap,
+    items: dwiItems,
+    rootDir: "bids",
+    pattern: "*_dwi.nii.gz",
+    derivativesRoot: "derivatives/dti",
+    existingFiles: completeExisting,
+    buildToolArgv: (id, vals) => buildArgv(findToolDescriptor(id)!, vals),
+    resolveToolOutputs: (id, vals) => resolveOutputs(findToolDescriptor(id)!, vals),
+  });
+  assert.deepEqual(goodBatch.errors, [], `Complete per-subject DWI batch must compile cleanly: ${goodBatch.errors.join("; ")}`);
+  assert.ok(goodBatch.items[1].steps[1].argv.includes("bids/sub-02/dwi/sub-02_dwi.bvec"), "sub-02 MUST use sub-02_dwi.bvec");
+  assert.ok(goodBatch.items[1].steps[1].argv.includes("bids/sub-02/dwi/sub-02_dwi.bval"), "sub-02 MUST use sub-02_dwi.bval");
+  assert.ok(goodBatch.items[1].steps[1].argv.includes("bids/sub-02/dwi/sub-02_dwi_mask.nii.gz"), "sub-02 MUST use sub-02_dwi_mask.nii.gz");
+
+  const missingSub02Bvec = new Set([...completeExisting].filter((p) => !p.includes("sub-02_dwi.bvec")));
+  const badBatch = compileBidsBatchPlan({
+    steps: batchSteps,
+    descriptorsById: descMap,
+    items: dwiItems,
+    rootDir: "bids",
+    pattern: "*_dwi.nii.gz",
+    derivativesRoot: "derivatives/dti",
+    existingFiles: missingSub02Bvec,
+    buildToolArgv: (id, vals) => buildArgv(findToolDescriptor(id)!, vals),
+    resolveToolOutputs: (id, vals) => resolveOutputs(findToolDescriptor(id)!, vals),
+  });
+  assert.ok(
+    badBatch.errors.some((e) => /sub-02/.test(e) && /bvecs/.test(e)),
+    `Batch missing sub-02 .bvec MUST refuse compilation instead of reusing sub-01's gradients: ${JSON.stringify(badBatch.errors)}`,
+  );
+  // Opus R1 #7 regression: BIDS subject-level `sub-02_desc-brain_mask.nii.gz` resolves cleanly, and single-subject explicit value is preserved
+  const subDescMaskExisting = new Set([
+    "bids/sub-01/dwi/sub-01_dwi.bval",
+    "bids/sub-01/dwi/sub-01_dwi.bvec",
+    "bids/sub-01/dwi/sub-01_desc-brain_mask.nii.gz",
+    "bids/sub-02/dwi/sub-02_dwi.bval",
+    "bids/sub-02/dwi/sub-02_dwi.bvec",
+    "bids/sub-02/dwi/sub-02_desc-brain_mask.nii.gz",
+  ]);
+  const descMaskBatch = compileBidsBatchPlan({
+    steps: batchSteps,
+    descriptorsById: descMap,
+    items: dwiItems,
+    rootDir: "bids",
+    pattern: "*_dwi.nii.gz",
+    derivativesRoot: "derivatives/dti",
+    existingFiles: subDescMaskExisting,
+    buildToolArgv: (id, vals) => buildArgv(findToolDescriptor(id)!, vals),
+    resolveToolOutputs: (id, vals) => resolveOutputs(findToolDescriptor(id)!, vals),
+  });
+  assert.deepEqual(descMaskBatch.errors, [], `Subject-level desc-brain_mask should pair cleanly: ${descMaskBatch.errors.join("; ")}`);
+  assert.ok(descMaskBatch.items[1].steps[1].argv.includes("bids/sub-02/dwi/sub-02_desc-brain_mask.nii.gz"));
+  const singleSubBatch = compileBidsBatchPlan({
+    steps: [
+      { stepId: "step-1", descriptorId: "dwidenoise2", values: { output: "dwi_dn.nii.gz", extent: 5 }, bindings: {} },
+      {
+        stepId: "step-2",
+        descriptorId: "fsl-dtifit",
+        values: { out_prefix: "dti_fit", bvals: "custom.bval", bvecs: "custom.bvec", mask: "custom_mask.nii.gz" },
+        bindings: { dwi: { fromStepId: "step-1", outputId: "denoised" } },
+      },
+    ],
+    descriptorsById: descMap,
+    items: [dwiItems[0]],
+    rootDir: "bids",
+    pattern: "*_dwi.nii.gz",
+    derivativesRoot: "derivatives/dti",
+    existingFiles: completeExisting,
+    buildToolArgv: (id, vals) => buildArgv(findToolDescriptor(id)!, vals),
+    resolveToolOutputs: (id, vals) => resolveOutputs(findToolDescriptor(id)!, vals),
+  });
+  assert.ok(singleSubBatch.items[0].steps[1].argv.includes("custom_mask.nii.gz"), "Single-subject batch must preserve explicit user-selected mask");
+
+  // 14d. Cohort v2: All-Labels Parcellation (sparse {1, 7, 2035} + LUT + CPython parity) & CSP HTML Report
+  const lutBids = parseLabelLut("index\tname\n1\tHippocampus_L\n7\tAmygdala_L\n2035\tInsula_R\n0\tBackground\n");
+  assert.equal(lutBids.get(1), "Hippocampus_L");
+  assert.equal(lutBids.get(7), "Amygdala_L");
+  assert.equal(lutBids.get(2035), "Insula_R");
+  assert.equal(lutBids.has(0), false);
+  const lutFs = parseLabelLut("# FreeSurfer ColorLUT\n17 Left-Hippocampus 220 216 20 0\n53 Right-Hippocampus 220 216 20 0\n");
+  assert.equal(lutFs.get(17), "Left-Hippocampus");
+  assert.equal(lutFs.get(53), "Right-Hippocampus");
+
+  const makeF32Nii = (vals: Float32Array) => {
+    const buf = new Uint8Array(352 + vals.byteLength);
+    const dv = new DataView(buf.buffer);
+    dv.setInt32(0, 348, true);
+    dv.setInt16(40, 3, true);
+    dv.setInt16(42, 2, true);
+    dv.setInt16(44, 2, true);
+    dv.setInt16(46, 2, true);
+    dv.setInt16(48, 1, true);
+    dv.setInt16(70, 16, true); // float32
+    dv.setInt16(72, 32, true);
+    dv.setFloat32(76, 1, true);
+    dv.setFloat32(80, 2, true);
+    dv.setFloat32(84, 2, true);
+    dv.setFloat32(88, 2, true);
+    dv.setFloat32(108, 352, true);
+    dv.setFloat32(112, 1, true);
+    dv.setFloat32(116, 0, true);
+    buf[123] = 2;
+    dv.setInt16(254, 1, true);
+    dv.setFloat32(280, 2, true);
+    dv.setFloat32(300, 2, true);
+    dv.setFloat32(320, 2, true);
+    buf.set([110, 43, 49, 0], 344);
+    new Uint8Array(buf.buffer, 352).set(new Uint8Array(vals.buffer, vals.byteOffset, vals.byteLength));
+    return buf;
+  };
+  const lWs = new Workspace(new LocalMemoryFs());
+  await lWs.write("parc/participants.tsv", new TextEncoder().encode("participant_id\tgroup\nsub-01\tcontrol\nsub-02\tpatient\n"));
+  await lWs.write("parc/dseg.tsv", new TextEncoder().encode("index\tname\n1\tHippocampus\n7\tAmygdala\n2035\t<script>Insula</script>\n"));
+  // 8 voxels: labels [1, 1, 7, 7, 2035, 2035, 2.5 (fractional -> ignored!), 0]
+  const dsegVol = makeF32Nii(new Float32Array([1, 1, 7, 7, 2035, 2035, 2.5, 0]));
+  const scan1 = makeF32Nii(new Float32Array([10, 20, 100, 120, 300, 320, 999, 5]));
+  const scan2 = makeF32Nii(new Float32Array([30, 40, 140, 160, 340, 360, 999, 5]));
+  await lWs.write("parc/sub-01/anat/sub-01_T1w.nii", scan1);
+  // Sol R1 #2 regression: having BOTH a binary _mask AND a _dseg in the same folder MUST pair _dseg in dseg_all_labels mode!
+  await lWs.write("parc/sub-01/anat/sub-01_T1w_mask.nii", makeF32Nii(new Float32Array([1, 1, 1, 1, 1, 1, 0, 0])));
+  await lWs.write("parc/sub-01/anat/sub-01_T1w_dseg.nii", dsegVol);
+  await lWs.write("parc/sub-02/anat/sub-02_T1w.nii", scan2);
+  await lWs.write("parc/sub-02/anat/sub-02_T1w_dseg.nii", dsegVol);
+  // sub-03 has only a binary _mask -> must be excluded with not_dseg_mask!
+  await lWs.write("parc/sub-03/anat/sub-03_T1w.nii", scan1);
+  await lWs.write("parc/sub-03/anat/sub-03_T1w_mask.nii", makeF32Nii(new Float32Array([1, 1, 0, 0, 0, 0, 0, 0])));
+  const lFs: CohortFsLike = {
+    async list(p) { return (await lWs.list(p)).map((e) => ({ name: e.name, path: e.path, dir: e.dir })); },
+    async stat(p) { const st = await lWs.stat(p); return { dir: st.type === "dir", size: st.size ?? 0, mtimeMs: st.mtimeMs ?? 0 }; },
+    async read(p) { return lWs.read(p); },
+    async readRange(p, offset, length) { return (await lWs.read(p)).subarray(offset, offset + length); },
+  };
+  const lCohortDeps = {
+    readBoundedFrame0,
+    readVoxel,
+    computeContentFingerprint,
+    checkOverlayGeometry,
+    classifyOverlayRule,
+    escapeTsvField,
+    unescapeTsvField,
+    escapeSpreadsheetTsvField,
+    unescapeSpreadsheetTsvField,
+  };
+  const parcRes = await runCohortSummary(lFs, lCohortDeps, { root: "parc", maskMode: "dseg_all_labels" });
+  assert.equal(parcRes.totalScans, 3, "3 total scans");
+  assert.equal(parcRes.includedScans, 2, "2 included scans");
+  assert.equal(parcRes.excludedScans, 1, "1 excluded scan (non-dseg mask)");
+  assert.equal(parcRes.rows.length, 7, "2 scans * 3 sparse labels + 1 excluded row = 7 rows");
+  assert.equal(parcRes.rows.find((r) => r.participantId === "sub-03")?.excludedReason, "not_dseg_mask");
+  assert.ok(parcRes.warnings.some((w) => /non-integer/i.test(w)), "Fractional 2.5 voxel in _dseg must emit warning");
+  const sub1L2035 = parcRes.rows.find((r) => r.participantId === "sub-01" && r.roiLabel === 2035)!;
+  assert.equal(sub1L2035.roiName, "<script>Insula</script>");
+  assert.equal(sub1L2035.mean, 310);
+  assert.equal(sub1L2035.std, 10);
+  assert.equal(sub1L2035.volumeMm3, 16);
+
+  // Script-free CSP HTML report adversarial escaping test
+  const htmlRep = buildCohortReportHtml(parcRes, { maxTableRows: 5 });
+  assert.ok(htmlRep.includes("default-src 'none'; style-src 'unsafe-inline'; img-src data:; base-uri 'none'; form-action 'none'"), "Missing strict CSP meta");
+  assert.ok(!/<script/i.test(htmlRep), "HTML report must NEVER contain <script> tags");
+  assert.ok(!/\son[a-z]+\s*=/i.test(htmlRep), "HTML report must NEVER contain inline event handlers");
+  assert.ok(htmlRep.includes("&lt;script&gt;Insula&lt;/script&gt;"), "Adversarial ROI name must be HTML-escaped");
+  assert.ok(htmlRep.includes("Showing first 5 of 7 rows"), "Bounded table truncation notice missing");
+
+  // Multi-label Cohort notebook CPython parity
+  const runNotebookPython = (nb: { cells: object[] }, cwd?: string): { ranMath: boolean; stdout: string } => {
+    const code = (nb.cells as { cell_type?: string; source?: string[] }[])
+      .filter((c) => c.cell_type === "code")
+      .map((c) => (c.source ?? []).join(""))
+      .join("\n\n");
+    const pyWrapper = [
+      "import sys, types, importlib.util",
+      "code = sys.stdin.read()",
+      "compile(code, '<generated-notebook>', 'exec')",
+      "if importlib.util.find_spec('numpy') is None or importlib.util.find_spec('scipy') is None:",
+      "    print('SYNTAX_ONLY_OK')",
+      "    sys.exit(0)",
+      "if importlib.util.find_spec('matplotlib') is None:",
+      "    class _DummyAx:",
+      "        def __getattr__(self, _n): return lambda *a, **k: None",
+      "    class _DummyPlt:",
+      "        def subplots(self, *a, **k):",
+      "            n = a[0] if a and isinstance(a[0], int) and a[0] > 1 else 1",
+      "            return (object(), tuple(_DummyAx() for _ in range(n)) if n > 1 else _DummyAx())",
+      "        def __getattr__(self, _n): return lambda *a, **k: None",
+      "    mpl = types.ModuleType('matplotlib')",
+      "    mpl.pyplot = _DummyPlt()",
+      "    sys.modules['matplotlib'] = mpl",
+      "    sys.modules['matplotlib.pyplot'] = mpl.pyplot",
+      "else:",
+      "    import matplotlib; matplotlib.use('Agg')",
+      "exec(compile(code, '<generated-notebook>', 'exec'), {})",
+    ].join("\n");
+    const stdout = execFileSync("python3", ["-c", pyWrapper], { input: code, encoding: "utf-8", cwd });
+    return { ranMath: !stdout.includes("SYNTAX_ONLY_OK"), stdout };
+  };
+  const parcTsv = serializeCohortSummaryTsv(parcRes, lCohortDeps);
+  assert.ok(parcTsv.includes("\troi_label\troi_name\t"), "Multi-label TSV must include roi_label and roi_name columns");
+  const parcTmp = mkdtempSync(join(tmpdir(), "neurodesk-parc-"));
+  try {
+    writeFileSync(join(parcTmp, "group_summary.tsv"), parcTsv, "utf8");
+    const parcNb = buildCohortAnalysisNotebook({ root: "parc", summaryTsvPath: "group_summary.tsv" });
+    const pyRes = runNotebookPython(parcNb, parcTmp);
+    if (pyRes.ranMath) {
+      const pyOut = pyRes.stdout;
+      assert.ok(pyOut.includes("Total scans: 3 | Rows: 7 | Included rows: 6 | Excluded rows: 1"), `Unexpected multi-label counts:\n${pyOut}`);
+      assert.ok(pyOut.includes("Multi-label parcellation detected (3 ROI labels)"), `Notebook must group by ROI label:\n${pyOut}`);
+      assert.ok(pyOut.includes("ROI 1 (Hippocampus) (n=2): mean=25.0000"), `Unexpected ROI 1 stats:\n${pyOut}`);
+      assert.ok(pyOut.includes("ROI 2035 (<script>Insula</script>) (n=2): mean=330.0000"), `Unexpected ROI 2035 stats:\n${pyOut}`);
+    }
+  } finally {
+    rmSync(parcTmp, { recursive: true, force: true });
+  }
+
+  // 14e. Wave L4: Multi-Condition ERP (A vs B + A − B) + Independent 200-Cap + CPython Parity
+  const erpFs = 256;
+  const erpPre = 0.2;
+  const erpPost = 0.8;
+  const erpNPre = Math.round(erpPre * erpFs);
+  const erpNSamp = erpNPre + Math.round(erpPost * erpFs) + 1;
+  const makeEpoch = (peakUv: number, noiseUv = 0) => {
+    const ep = new Float64Array(erpNSamp);
+    const pIdx = erpNPre + Math.round(0.3 * erpFs); // +300 ms
+    for (let k = 0; k < erpNSamp; k++) {
+      const dt = (k - pIdx) / (0.04 * erpFs);
+      ep[k] = peakUv * Math.exp(-0.5 * dt * dt) + noiseUv;
+    }
+    return ep;
+  };
+  const erpA = computeErpAverage([makeEpoch(42), makeEpoch(38)], { fs: erpFs, preSec: erpPre, postSec: erpPost, rejectPeakToPeakUv: 200 });
+  const erpB = computeErpAverage([makeEpoch(12), makeEpoch(8)], { fs: erpFs, preSec: erpPre, postSec: erpPost, rejectPeakToPeakUv: 200 });
+  const erpDiff = computeErpDifference(erpA, erpB);
+  assert.equal(erpDiff.available, true);
+  assert.ok(Math.abs(erpDiff.peakAmplitudeUv - 30) < 0.2, `Expected A-B peak ~30 uV, got ${erpDiff.peakAmplitudeUv}`);
+  assert.ok(Math.abs(erpDiff.peakLatencyMs - 300) < 5, `Expected A-B latency ~300 ms, got ${erpDiff.peakLatencyMs}`);
+  const pIdx = erpNPre + Math.round(0.3 * erpFs);
+  assert.ok(
+    Math.abs(erpDiff.semUv[pIdx] - Math.hypot(erpA.semUv[pIdx], erpB.semUv[pIdx])) < 1e-12,
+    "Difference SEM must equal hypot(semA, semB)",
+  );
+  const emptyErp = computeErpAverage([], { fs: erpFs, preSec: erpPre, postSec: erpPost });
+  assert.equal(computeErpDifference(erpA, emptyErp).available, false, "0-epoch condition B must yield unavailable diff");
+
+  // Full CPython parity on 2-condition synthetic EDF+ with 250 target + 50 standard events (verifying independent 200-cap!)
+  const erpTmp = mkdtempSync(join(tmpdir(), "neurodesk-erp-ab-"));
+  try {
+    const durSec = 40;
+    const nTot = erpFs * durSec;
+    const chData = new Float64Array(nTot);
+    const evLines = ["onset\tduration\ttrial_type"];
+    // 250 target events (spaced tightly at 1.002 + i*0.14s so first 200 are capped independently of standard!)
+    // Actually use non-overlapping spaced events in a 30s EDF for exact peak verification + separate cap check:
+    const targetOnsets = [2.002, 5.002, 8.002, 11.002]; // fractional onsets to test js_round parity!
+    const stdOnsets = [3.502, 6.502, 9.502, 12.502];
+    const injectGaussian = (onsetSec: number, ampUv: number) => {
+      const center = Math.round((onsetSec + 0.3) * erpFs);
+      const sigma = 0.03 * erpFs;
+      for (let k = Math.max(0, center - 40); k < Math.min(nTot, center + 40); k++) {
+        const d = (k - center) / sigma;
+        chData[k] += ampUv * Math.exp(-0.5 * d * d);
+      }
+    };
+    for (const t0 of targetOnsets) {
+      injectGaussian(t0, 45.0);
+      evLines.push(`${t0}\t0.1\ttarget`);
+    }
+    for (const t0 of stdOnsets) {
+      injectGaussian(t0, 15.0);
+      evLines.push(`${t0}\t0.1\tstandard`);
+    }
+    const makeSimpleEdf = (sampleRate: number, durS: number, label: string, samples: Float64Array): Uint8Array => {
+      const padAscii = (s: string, n: number) => s.slice(0, n).padEnd(n, " ");
+      const hdrBytes = 256 + 256;
+      const hdrText =
+        padAscii("0", 8) +
+        padAscii("sub-01", 80) +
+        padAscii("Startdate 01-JAN-2026 neurodesk", 80) +
+        padAscii("01.01.26", 8) +
+        padAscii("00.00.00", 8) +
+        padAscii(String(hdrBytes), 8) +
+        padAscii("EDF+C", 44) +
+        padAscii(String(durS), 8) +
+        padAscii("1", 8) +
+        padAscii("1", 4) +
+        padAscii(label, 16) +
+        padAscii("AgAgCl", 80) +
+        padAscii("uV", 8) +
+        padAscii("-1000", 8) +
+        padAscii("1000", 8) +
+        padAscii("-32768", 8) +
+        padAscii("32767", 8) +
+        padAscii("None", 80) +
+        padAscii(String(sampleRate), 8) +
+        padAscii("", 32);
+      const out = new Uint8Array(hdrBytes + samples.length * 2);
+      out.set(new TextEncoder().encode(hdrText), 0);
+      const dv = new DataView(out.buffer);
+      for (let i = 0; i < samples.length; i++) {
+        const dig = Math.max(-32768, Math.min(32767, Math.round((samples[i] / 1000) * 32767)));
+        dv.setInt16(hdrBytes + i * 2, dig, true);
+      }
+      return out;
+    };
+    const edfBytes = makeSimpleEdf(erpFs, durSec, "Pz", chData);
+    const edfPath = join(erpTmp, "sub-01_task-odd_eeg.edf");
+    const evPath = join(erpTmp, "sub-01_task-odd_events.tsv");
+    writeFileSync(edfPath, edfBytes);
+    writeFileSync(evPath, evLines.join("\n") + "\n", "utf8");
+
+    const nbAB = buildEegAnalysisNotebook({
+      recordingPath: "sub-01_task-odd_eeg.edf",
+      format: "edf",
+      montage: "raw",
+      startSec: 0,
+      windowSec: 10,
+      highPassHz: 0,
+      lowPassHz: 0,
+      notchHz: 0,
+      demean: false,
+      channels: ["Pz"],
+      psdChannel: "Pz",
+      eventsTsvPath: "sub-01_task-odd_events.tsv",
+      erp: {
+        channel: "Pz",
+        trialType: "target",
+        trialTypeB: "standard",
+        preSec: 0.2,
+        postSec: 0.8,
+        rejectPeakToPeakUv: 200,
+        markerSource: "bids",
+      },
+    });
+    const pyResAB = runNotebookPython(nbAB, erpTmp);
+    if (pyResAB.ranMath) {
+      const pyOut = pyResAB.stdout;
+      assert.ok(pyOut.includes("ERP A (Pz, trial=target): 4 accepted"), `Missing ERP A output:\n${pyOut}`);
+      assert.ok(pyOut.includes("ERP B (Pz, trial=standard): 4 accepted"), `Missing ERP B output:\n${pyOut}`);
+      const diffMatch = /ERP Diff \(target - standard\): peak=([+-]?\d+\.\d+) µV at ([+-]?\d+\.\d+) ms/.exec(pyOut);
+      assert.ok(diffMatch, `Missing ERP Diff output:\n${pyOut}`);
+      assert.ok(Math.abs(Number(diffMatch[1]) - 30.0) < 0.8, `Expected Python ERP Diff peak ~30.0 uV, got ${diffMatch[1]}`);
+      assert.ok(Math.abs(Number(diffMatch[2]) - 300.0) < 6.0, `Expected Python ERP Diff latency ~300 ms, got ${diffMatch[2]}`);
+    }
+
+    // Independent 200-epoch cap check: 250 target + 50 standard -> target capped at 200, standard keeps all 50!
+    const capLines = ["onset\tduration\ttrial_type"];
+    for (let i = 0; i < 250; i++) capLines.push(`${(1.0 + i * 0.1).toFixed(3)}\t0.05\ttarget`);
+    for (let i = 0; i < 50; i++) capLines.push(`${(1.05 + i * 0.1).toFixed(3)}\t0.05\tstandard`);
+    const capEvPath = join(erpTmp, "sub-01_task-cap_events.tsv");
+    writeFileSync(capEvPath, capLines.join("\n") + "\n", "utf8");
+    const nbCap = buildEegAnalysisNotebook({
+      recordingPath: "sub-01_task-odd_eeg.edf",
+      format: "edf",
+      montage: "raw",
+      startSec: 0,
+      windowSec: 10,
+      highPassHz: 0,
+      lowPassHz: 0,
+      notchHz: 0,
+      demean: false,
+      channels: ["Pz"],
+      psdChannel: "Pz",
+      eventsTsvPath: "sub-01_task-cap_events.tsv",
+      erp: {
+        channel: "Pz",
+        trialType: "target",
+        trialTypeB: "standard",
+        preSec: 0.2,
+        postSec: 0.8,
+        rejectPeakToPeakUv: 500,
+        markerSource: "bids",
+      },
+    });
+    const pyResCap = runNotebookPython(nbCap, erpTmp);
+    if (pyResCap.ranMath) {
+      const pyCapOut = pyResCap.stdout;
+      assert.ok(pyCapOut.includes("ERP A (Pz, trial=target): 200 accepted"), `Target must be capped at 200:\n${pyCapOut}`);
+      assert.ok(pyCapOut.includes("ERP B (Pz, trial=standard): 50 accepted"), `Standard must keep all 50 independently:\n${pyCapOut}`);
+    }
+
+    // Sol R1 #5 regression: BrainVision off-grid event at 100 Hz (ep_start=1.504s, pad=1.5s -> r0=0.004s,
+    // viewer floors read start to sample 0 (0.0s) and selects epoch start sample 150, NOT 151!).
+    const bvFs = 100;
+    const bvPts = bvFs * 6;
+    const bvData = new Float32Array(bvPts);
+    // Impulse at sample 150 + 20 (onset=1.704s -> ep_start=1.504s -> sample 150 -> t=+0.0s is sample 170, +200ms is sample 190)
+    bvData[190] = 50.0; // exact sample 190 -> latency +200.0 ms when epoch starts at sample 150 (NOT +190.0 ms!)
+    writeFileSync(join(erpTmp, "offgrid.eeg"), new Uint8Array(bvData.buffer));
+    writeFileSync(
+      join(erpTmp, "offgrid.vhdr"),
+      [
+        "Brain Vision Data Exchange Header File Version 1.0",
+        "[Common Infos]",
+        "DataFile=offgrid.eeg",
+        "DataFormat=BINARY",
+        "DataOrientation=MULTIPLEXED",
+        "NumberOfChannels=1",
+        "SamplingInterval=10000",
+        "[Binary Infos]",
+        "BinaryFormat=IEEE_FLOAT_32",
+        "[Channel Infos]",
+        "Ch1=Pz,,1,uV",
+      ].join("\n") + "\n",
+      "utf8",
+    );
+    writeFileSync(join(erpTmp, "offgrid_events.tsv"), "onset\tduration\ttrial_type\n1.704\t0.0\tstim\n", "utf8");
+    const nbBv = buildEegAnalysisNotebook({
+      recordingPath: "offgrid.vhdr",
+      format: "BrainVision",
+      montage: "raw",
+      startSec: 0,
+      windowSec: 5,
+      highPassHz: 0,
+      lowPassHz: 40, // triggers padSec = 1.5 -> r0 = 0.004s
+      notchHz: 0,
+      demean: false,
+      channels: ["Pz"],
+      psdChannel: "Pz",
+      eventsTsvPath: "offgrid_events.tsv",
+      erp: { channel: "Pz", trialType: "stim", preSec: 0.2, postSec: 0.8, rejectPeakToPeakUv: 200, markerSource: "bids" },
+    });
+    const pyBv = runNotebookPython(nbBv, erpTmp);
+    if (pyBv.ranMath) {
+      assert.ok(
+        pyBv.stdout.includes("at 200.0 ms"),
+        `BrainVision off-grid ERP must align to sample 150 (peak at 200.0 ms, not 190.0 ms):\n${pyBv.stdout}`,
+      );
+    }
+
+    // Sol R2 #1 regression: continuous 100 Hz EDF (1s records), event at 2.335s, pre=0.2s (ep_start=2.135s),
+    // pad=1.5s (r0=0.635s). Viewer filters whole records starting at 0.0s and computes round((2.335-0.2)*100) = 213.
+    // Impulse at sample 213 + 20 + 20 = 253 -> latency +200.0 ms when epoch starts at 213 (NOT +190.0 ms!).
+    const edfOffFs = 100;
+    const edfOffDur = 6;
+    const edfOffData = new Float64Array(edfOffFs * edfOffDur);
+    edfOffData[253] = 60.0;
+    writeFileSync(join(erpTmp, "offgrid_edf.edf"), makeSimpleEdf(edfOffFs, edfOffDur, "Pz", edfOffData));
+    writeFileSync(join(erpTmp, "offgrid_edf_events.tsv"), "onset\tduration\ttrial_type\n2.335\t0.0\tstim\n", "utf8");
+    const nbEdfOff = buildEegAnalysisNotebook({
+      recordingPath: "offgrid_edf.edf",
+      format: "EDF+",
+      montage: "raw",
+      startSec: 0,
+      windowSec: 5,
+      highPassHz: 0,
+      lowPassHz: 40, // triggers padSec = 1.5 -> r0 = 0.635s
+      notchHz: 0,
+      demean: false,
+      channels: ["Pz"],
+      psdChannel: "Pz",
+      eventsTsvPath: "offgrid_edf_events.tsv",
+      erp: { channel: "Pz", trialType: "stim", preSec: 0.2, postSec: 0.8, rejectPeakToPeakUv: 200, markerSource: "bids" },
+    });
+    const pyEdfOff = runNotebookPython(nbEdfOff, erpTmp);
+    if (pyEdfOff.ranMath) {
+      assert.ok(
+        pyEdfOff.stdout.includes("at 200.0 ms"),
+        `EDF off-grid ERP must filter whole records from record origin (sample 213 -> peak at 200.0 ms, not 190.0 ms):\n${pyEdfOff.stdout}`,
+      );
+    }
+
+    // Sol R3 regression: (a) 0.1s EDF records at start_sec=1.0s select record 10 (not record 9 via //),
+    // and (b) 100 Hz padded ERP window ending at 5.99s must NOT pull in record 6 (6.0..7.0s).
+    const makeRecDurEdf = (sampleRate: number, nRecords: number, recDurSec: number, label: string, samples: Float64Array): Uint8Array => {
+      const padAscii = (s: string, n: number) => s.slice(0, n).padEnd(n, " ");
+      const hdrBytes = 512;
+      const nSampPerRec = Math.round(sampleRate * recDurSec);
+      const hdrText =
+        padAscii("0", 8) + padAscii("sub-01", 80) + padAscii("Startdate 01-JAN-2026 neurodesk", 80) +
+        padAscii("01.01.26", 8) + padAscii("00.00.00", 8) + padAscii(String(hdrBytes), 8) + padAscii("EDF+C", 44) +
+        padAscii(String(nRecords), 8) + padAscii(String(recDurSec), 8) + padAscii("1", 4) +
+        padAscii(label, 16) + padAscii("AgAgCl", 80) + padAscii("uV", 8) + padAscii("-1000", 8) + padAscii("1000", 8) +
+        padAscii("-32768", 8) + padAscii("32767", 8) + padAscii("None", 80) + padAscii(String(nSampPerRec), 8) + padAscii("", 32);
+      const out = new Uint8Array(hdrBytes + samples.length * 2);
+      out.set(new TextEncoder().encode(hdrText), 0);
+      const dv = new DataView(out.buffer);
+      for (let i = 0; i < samples.length; i++) {
+        dv.setInt16(hdrBytes + i * 2, Math.max(-32768, Math.min(32767, Math.round((samples[i] / 1000) * 32767))), true);
+      }
+      return out;
+    };
+    const bndFs = 100;
+    const bndData = new Float64Array(bndFs * 7); // 70 records of 0.1s (total 7.0s)
+    // Put a huge 900 uV spike in record 9 (0.9..1.0s) and in records 60..69 (6.0..7.0s).
+    // Event at t0=2.70s with pre=0.2s, post=0.8s, pad=1.5s -> r0 = 2.70 - 0.2 - 1.5 = 1.0s (record 10),
+    // and another test with t0=3.69s -> r_end = 3.69 + 0.8 + 1.5 = 5.99s (ends inside record 59, MUST NOT read record 60!).
+    for (let k = 90; k < 100; k++) bndData[k] = 900.0;
+    for (let k = 600; k < 700; k++) bndData[k] = 900.0;
+    writeFileSync(join(erpTmp, "rec_bnd.edf"), makeRecDurEdf(bndFs, 70, 0.1, "Pz", bndData));
+    const nbRecBnd = buildEegAnalysisNotebook({
+      recordingPath: "rec_bnd.edf",
+      format: "EDF+",
+      montage: "raw",
+      startSec: 1.0,
+      windowSec: 2.0,
+      highPassHz: 0,
+      lowPassHz: 40, // padSec = 1.5
+      notchHz: 0,
+      demean: false,
+      channels: ["Pz"],
+      psdChannel: "Pz",
+      erp: { channel: "Pz", trialType: "stim", preSec: 0.2, postSec: 0.8, rejectPeakToPeakUv: 200, markerSource: "file", fileEvents: [{ onsetSec: 2.7, label: "stim" }, { onsetSec: 3.69, label: "stim" }] },
+    });
+    const pyBnd = runNotebookPython(
+      {
+        cells: [
+          nbRecBnd.cells[1],
+          {
+            cell_type: "code",
+            source: [
+              "_orig_read_window_raw = read_window_raw\n",
+              "_erp_reads = []\n",
+              "def read_window_raw(s0, dur, trim_edf=True):\n",
+              "    t, sf, st = _orig_read_window_raw(s0, dur, trim_edf=trim_edf)\n",
+              "    if not trim_edf:\n",
+              "        _erp_reads.append((s0, dur, st['Pz'], len(t['Pz']), float(np.max(np.abs(t['Pz'])))))\n",
+              "    return t, sf, st\n",
+            ],
+          },
+          nbRecBnd.cells[3],
+          {
+            cell_type: "code",
+            source: [
+              "assert len(_erp_reads) == 2, f'Expected 2 ERP reads, got {_erp_reads}'\n",
+              "# Event 1 (2.70s): r0=1.0s -> must start at record 10 (1.0s) without leaking record 9 (900 uV)\n",
+              "assert abs(_erp_reads[0][2] - 1.0) < 1e-9 and _erp_reads[0][4] < 1.0, f'Record 9 leaked: {_erp_reads[0]}'\n",
+              "# Event 2 (3.69s): r_end=5.99s -> must NOT read past 5.99s into record 60 (900 uV)\n",
+              "assert abs((_erp_reads[1][0] + _erp_reads[1][1]) - 5.99) < 1e-9 and _erp_reads[1][4] < 1.0, f'Record 60 leaked: {_erp_reads[1]}'\n",
+              "print('EDF_REC_BOUNDARY_PARITY_OK')\n",
+            ],
+          },
+        ],
+      },
+      erpTmp,
+    );
+    if (pyBnd.ranMath) {
+      assert.ok(pyBnd.stdout.includes("EDF_REC_BOUNDARY_PARITY_OK"), `EDF record boundary check failed:\n${pyBnd.stdout}`);
+      assert.ok(pyBnd.stdout.includes("2 accepted, 0 rejected, 0 boundary"), `Both boundary ERP epochs should be accepted:\n${pyBnd.stdout}`);
+    }
+  } finally {
+    rmSync(erpTmp, { recursive: true, force: true });
+  }
+}
+console.log("Verified Wave L: 4D fMRI QC (tSNR/DVARS), DWI shell inspector, 17 arm64 descriptors + batch sidecar guard, Cohort v2 all-labels + CSP HTML report + CPython parity, and multi-condition ERP A/B/A-B + CPython parity.");

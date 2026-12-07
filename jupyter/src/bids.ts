@@ -539,7 +539,16 @@ class NeurodeskBidsPanel extends Widget {
       void this._app.commands.execute(CMD_OPEN_QC_GALLERY, { root: destRoot });
     });
 
-    container.append(inspectBtn, qcBtn);
+    const cohortBtn = document.createElement("button");
+    cohortBtn.type = "button";
+    cohortBtn.textContent = "Open in Cohort Summary";
+    cohortBtn.setAttribute("data-testid", "nd-bids-open-cohort");
+    cohortBtn.style.cssText = BTN_CSS;
+    cohortBtn.addEventListener("click", () => {
+      void this._app.commands.execute("neurodesk:open-cohort-workbench", { root: destRoot });
+    });
+
+    container.append(inspectBtn, qcBtn, cohortBtn);
   }
 
   private async _runSubsetDownload(
@@ -1108,7 +1117,15 @@ class NeurodeskBidsPanel extends Widget {
     qcBtn.addEventListener("click", () => {
       void this._app.commands.execute(CMD_OPEN_QC_GALLERY, { root: report.root });
     });
-    actionRow.append(qcBtn);
+    const cohortBtn = document.createElement("button");
+    cohortBtn.type = "button";
+    cohortBtn.textContent = "Open in Cohort Summary";
+    cohortBtn.setAttribute("data-testid", "nd-bids-open-cohort");
+    cohortBtn.style.cssText = BTN_CSS;
+    cohortBtn.addEventListener("click", () => {
+      void this._app.commands.execute("neurodesk:open-cohort-workbench", { root: report.root });
+    });
+    actionRow.append(qcBtn, cohortBtn);
 
     summary.append(heading, counts, actionRow);
 

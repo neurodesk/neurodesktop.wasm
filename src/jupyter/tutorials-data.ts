@@ -1,0 +1,409 @@
+function nbCell(type: "markdown" | "code", source: string) {
+  const lines = source.split("\n").map((l, i, arr) => (i < arr.length - 1 ? `${l}\n` : l));
+  if (type === "markdown") {
+    return { cell_type: "markdown", metadata: {}, source: lines };
+  }
+  return { cell_type: "code", execution_count: null, metadata: {}, outputs: [], source: lines };
+}
+
+function makeNotebook(kernel: "neurodesk-python" | "python", cells: ReturnType<typeof nbCell>[]) {
+  return {
+    nbformat: 4,
+    nbformat_minor: 5,
+    metadata: {
+      kernelspec: {
+        name: kernel,
+        display_name: kernel === "neurodesk-python" ? "Neurodesk Container (Python)" : "Python (Pyodide)",
+        language: "python",
+      },
+      language_info: { name: "python" },
+    },
+    cells,
+  };
+}
+
+export function tutorialNotebook(id: string) {
+  switch (id) {
+    case "niivue-niimath":
+      return makeNotebook("neurodesk-python", [
+        nbCell("markdown", "# NiiVue + `niimath` (WebAssembly) Quickstart\n\nThis notebook downloads the MNI152 template into `/data`, smooths it with WebAssembly `niimath`, and displays both layers interactively with `ipyniivue`."),
+        nbCell("code", '!curl -sO https://niivue.github.io/niivue-demo-images/mni152.nii.gz\n!ls -lh /data/mni152.nii.gz'),
+        nbCell("code", 'import module\nmodule.load("niimath")\n!niimath /data/mni152.nii.gz -s 2 /data/mni152_smooth.nii.gz'),
+        nbCell("code", 'from ipyniivue import NiiVue\nnv = NiiVue(height=420)\nnv.load_volumes([\n    {"path": "/data/mni152.nii.gz", "colormap": "gray"},\n    {"path": "/data/mni152_smooth.nii.gz", "colormap": "hot", "opacity": 0.5},\n])\nnv'),
+      ]);
+    case "modules-git":
+      return makeNotebook("neurodesk-python", [
+        nbCell("markdown", "# Neurodesk Modules & Git Workflow\n\nCombine tools across Neurodesk containers using `import module`, `%ml`, or `%%bash`, and track reproducible analysis scripts with `git`."),
+        nbCell("code", 'import module\nmodule.avail("niimath")'),
+        nbCell("code", '%%bash\nml niimath\nwhich niimath\nml'),
+        nbCell("code", '!mkdir -p /data/analysis && cd /data/analysis && git init\n!printf "print(\'hello neurodesk\')\\n" > /data/analysis/run.py\n!git -C /data/analysis add run.py && git -C /data/analysis commit -m "Initial analysis script"\n!git -C /data/analysis log --oneline'),
+      ]);
+    case "openneuro-bids":
+      return makeNotebook("neurodesk-python", [
+        nbCell("markdown", "# OpenNeuro & BIDS Exploration\n\nInstall OpenNeuro dataset `ds000001` via browser-bridged `datalad`, inspect `participants.tsv`, download one anatomical T1w volume, and inspect it in NiiVue."),
+        nbCell("code", '!datalad install https://github.com/OpenNeuroDatasets/ds000001\n!head -n 10 /data/ds000001/participants.tsv'),
+        nbCell("code", '!cd /data/ds000001 && datalad get sub-01/anat/sub-01_T1w.nii.gz'),
+        nbCell("code", 'from ipyniivue import NiiVue\nnv = NiiVue(height=420)\nnv.load_volumes([{"path": "/data/ds000001/sub-01/anat/sub-01_T1w.nii.gz"}])\nnv'),
+      ]);
+    case "pipeline-qc":
+      return makeNotebook("neurodesk-python", [
+        nbCell("markdown", "# Visual Pipeline & QC Gallery Workflow\n\nThis tutorial builds a deterministic synthetic NIfTI-1 phantom (`sub-01_T1w.nii.gz`) plus an aligned brain mask (`sub-01_T1w_mask.nii.gz`), runs `niimath` smoothing, writes an importable `.neurodesk-pipeline.json` draft, and opens the result in NiiVue and the **QC Slice Mosaic Gallery**."),
+        nbCell("code", `import json, os, struct, gzip
+import numpy as np
+
+os.makedirs("/data/qc_demo", exist_ok=True)
+nx, ny, nz = 48, 48, 48
+x, y, z = np.ogrid[-24:24, -24:24, -24:24]
+r2 = x * x + y * y + z * z
+brain = np.where(r2 <= 16 * 16, 100.0 + 40.0 * np.exp(-r2 / 140.0), 0.0).astype("<f4")
+mask = (r2 <= 16 * 16).astype("<u1")
+
+def write_nifti1(path, arr, datatype, bitpix):
+    hdr = bytearray(352)
+    struct.pack_into("<i", hdr, 0, 348)
+    struct.pack_into("<8h", hdr, 40, 3, arr.shape[0], arr.shape[1], arr.shape[2], 1, 1, 1, 1)
+    struct.pack_into("<h", hdr, 70, datatype)
+    struct.pack_into("<h", hdr, 72, bitpix)
+    struct.pack_into("<8f", hdr, 76, 1.0, 2.0, 2.0, 2.0, 0.0, 0.0, 0.0, 0.0)
+    struct.pack_into("<f", hdr, 108, 352.0)
+    struct.pack_into("<f", hdr, 112, 1.0)
+    struct.pack_into("<B", hdr, 123, 2)  # mm
+    struct.pack_into("<h", hdr, 254, 1)  # sform_code = 1
+    struct.pack_into("<4f", hdr, 280, 2.0, 0.0, 0.0, -48.0)
+    struct.pack_into("<4f", hdr, 296, 0.0, 2.0, 0.0, -48.0)
+    struct.pack_into("<4f", hdr, 312, 0.0, 0.0, 2.0, -48.0)
+    hdr[344:348] = b"n+1\\x00"
+    with gzip.open(path, "wb") as f:
+        f.write(hdr)
+        f.write(np.asfortranarray(arr).tobytes(order="F"))
+
+write_nifti1("/data/qc_demo/sub-01_T1w.nii.gz", brain, 16, 32)
+write_nifti1("/data/qc_demo/sub-01_T1w_mask.nii.gz", mask, 2, 8)
+print("Wrote /data/qc_demo/sub-01_T1w.nii.gz and aligned sub-01_T1w_mask.nii.gz")`),
+        nbCell("code", `import module
+module.load("niimath")
+!niimath /data/qc_demo/sub-01_T1w.nii.gz -s 2 /data/qc_demo/sub-01_T1w_smooth.nii.gz
+!ls -lh /data/qc_demo`),
+        nbCell("code", `import json
+pipeline = {
+    "schemaVersion": 1,
+    "name": "qc_demo_smooth_stats",
+    "steps": [
+        {
+            "stepId": "step-1",
+            "descriptorId": "niimath",
+            "values": {
+                "input": "qc_demo/sub-01_T1w.nii.gz",
+                "operations": "-s 2",
+                "output": "qc_demo/sub-01_T1w_pipe.nii.gz"
+            },
+            "bindings": {}
+        },
+        {
+            "stepId": "step-2",
+            "descriptorId": "fsl-fslstats",
+            "values": {"min_max": True, "mean": True, "std": True, "volume": True},
+            "bindings": {"input": {"fromStepId": "step-1", "outputId": "result"}}
+        }
+    ]
+}
+with open("/data/qc_demo/demo_smooth_stats.neurodesk-pipeline.json", "w") as f:
+    json.dump(pipeline, f, indent=2)
+print("Saved /data/qc_demo/demo_smooth_stats.neurodesk-pipeline.json — open Visual Pipeline Builder → Import JSON or open QC Slice Mosaic Gallery on 'qc_demo'!")`),
+        nbCell("code", 'from ipyniivue import NiiVue\nnv = NiiVue(height=420)\nnv.load_volumes([\n    {"path": "/data/qc_demo/sub-01_T1w.nii.gz", "colormap": "gray"},\n    {"path": "/data/qc_demo/sub-01_T1w_mask.nii.gz", "colormap": "winter", "opacity": 0.35},\n])\nnv'),
+      ]);
+    case "eeg-bids":
+      return makeNotebook("python", [
+        nbCell("markdown", "# EEG DSP, Welch PSD & BIDS Events (Pyodide)\n\nThis notebook runs entirely in browser-native **Python (Pyodide)** using `numpy` and `scipy`.\nIt synthesizes a 10–20 BIDS EDF recording (`sub-01_task-rest_eeg.edf`) containing a calibrated 10 Hz alpha sine (`A = 40 µV`, exact theoretical power `A²/2 = 800 µV²`) plus 60 Hz line noise, writes a matching `sub-01_task-rest_events.tsv`, and verifies zero-phase Butterworth `filtfilt` and Welch PSD power."),
+        nbCell("code", `import os, struct
+import numpy as np
+from scipy import signal
+
+fs = 256
+dur_sec = 12
+n_samples = fs * dur_sec
+t = np.arange(n_samples) / fs
+
+# 10 Hz alpha (A = 40 uV -> theoretical power A^2/2 = 800 uV^2) + 60 Hz line noise (25 uV) + DC offset
+alpha = 40.0 * np.sin(2.0 * np.pi * 10.0 * t)
+line60 = 25.0 * np.sin(2.0 * np.pi * 60.0 * t)
+ch_labels = ["Fp1", "F7", "T7", "P7", "O1", "Fp2", "F8", "T8", "P8", "O2"]
+signals = np.stack([
+    alpha * (1.0 + 0.05 * i) + line60 + (15.0 * (i - 4))
+    for i in range(len(ch_labels))
+], axis=0)
+
+os.makedirs("eeg_bids_demo", exist_ok=True)
+edf_path = "eeg_bids_demo/sub-01_task-rest_eeg.edf"
+tsv_path = "eeg_bids_demo/sub-01_task-rest_events.tsv"
+
+def pad(s, n):
+    return s.encode("ascii")[:n].ljust(n, b" ")
+
+n_ch = len(ch_labels)
+n_rec = dur_sec
+hdr = bytearray()
+hdr += pad("0", 8) + pad("sub-01", 80) + pad("Startdate 01-JAN-2026 neurodesk", 80)
+hdr += pad("01.01.26", 8) + pad("00.00.00", 8)
+hdr += pad(str(256 + n_ch * 256), 8) + pad("EDF+C", 44)
+hdr += pad(str(n_rec), 8) + pad("1", 8) + pad(str(n_ch), 4)
+
+for lbl in ch_labels: hdr += pad(lbl, 16)
+for _ in ch_labels: hdr += pad("AgAgCl", 80)
+for _ in ch_labels: hdr += pad("uV", 8)
+for _ in ch_labels: hdr += pad("-1000", 8)
+for _ in ch_labels: hdr += pad("1000", 8)
+for _ in ch_labels: hdr += pad("-32768", 8)
+for _ in ch_labels: hdr += pad("32767", 8)
+for _ in ch_labels: hdr += pad("None", 80)
+for _ in ch_labels: hdr += pad(str(fs), 8)
+for _ in ch_labels: hdr += pad("", 32)
+
+with open(edf_path, "wb") as f:
+    f.write(hdr)
+    for rec_i in range(n_rec):
+        s0, s1 = rec_i * fs, (rec_i + 1) * fs
+        for c in range(n_ch):
+            dig = np.clip(np.round(signals[c, s0:s1] / 1000.0 * 32767.0), -32768, 32767).astype("<i2")
+            f.write(dig.tobytes())
+
+with open(tsv_path, "w") as f:
+    f.write("onset\\tduration\\ttrial_type\\n")
+    f.write("2.0\\t0.5\\teyes_closed\\n")
+    f.write("6.0\\t1.0\\talpha_burst\\n")
+    f.write("9.5\\t0.0\\tstimulus\\n")
+
+print(f"Wrote {edf_path} and {tsv_path}. Double-click the .edf in the file browser to inspect in EEG Viewer!")`),
+        nbCell("code", `# Verify zero-phase Butterworth filtfilt + Welch PSD integrated power in SciPy
+b_notch, a_notch = signal.iirnotch(60.0, 30.0, fs)
+b_hp, a_hp = signal.butter(2, 0.5 / (fs / 2), btype="high")
+cleaned = signal.filtfilt(b_notch, a_notch, signal.filtfilt(b_hp, a_hp, signals[0]))
+
+freqs, psd = signal.welch(cleaned, fs=fs, window="hann", nperseg=512, noverlap=256, detrend="constant")
+df = freqs[1] - freqs[0]
+peak_hz = freqs[np.argmax(psd)]
+alpha_power = np.sum(psd[(freqs >= 8) & (freqs <= 13)]) * df
+line_power = np.sum(psd[(freqs >= 58) & (freqs <= 62)]) * df
+print(f"Peak frequency: {peak_hz:.2f} Hz (expected 10.00 Hz)")
+print(f"Alpha band integrated power: {alpha_power:.1f} uV^2 (theoretical A^2/2 = 800.0 uV^2)")
+print(f"60 Hz residual power after notch: {line_power:.3f} uV^2 (suppressed)")`),
+      ]);
+    case "browser-ml-lmlite":
+      return makeNotebook("python", [
+        nbCell(
+          "markdown",
+          "# In-Browser ONNX & ML with `lmLite` + `nibabel` (Pyodide)\n\n"
+          + "Run ONNX models, embeddings, classifiers, and local LLMs directly inside your browser via **ONNX Runtime Web** (multi-threaded WASM + WebGPU) with zero data leaving your device.\n\n"
+          + "- **Cell 1** installs same-origin `nibabel` (`%pip install -q nibabel`), runs a 100% offline float32 ONNX graph (`y = Relu(x * 2.0 + 10.0)`) on a synthetic 3D brain phantom, writes NIfTI-1 volumes via `nib.Nifti1Image` + `nib.save`, and verifies shape & affine via `nib.load(..., mmap=False)`.\n"
+          + "- **Cell 2 & 3** display both volumes inline with `ipyniivue` and read live crosshair / window state back into Python (`nv.get_crosshair()`, `nv.state()`).\n"
+          + "- **Cell 4** is an opt-in online demo (`RUN_ONLINE_MODEL = False`) inspecting a real SHA-256-verified Apache-2.0 neuroimaging ONNX model (**BLAST-CT**, research-only head CT lesion segmentation, ~4.2 MB) and optional `Embedder` search.",
+        ),
+        nbCell("code", `%pip install -q nibabel
+import os
+import numpy as np
+import nibabel as nib
+from lmlite import OnnxModel
+
+def _varint(v):
+    out = bytearray()
+    while True:
+        b = v & 0x7F
+        v >>= 7
+        if v:
+            out.append(b | 0x80)
+        else:
+            out.append(b)
+            return bytes(out)
+
+def _ld(field, payload):
+    return _varint((field << 3) | 2) + _varint(len(payload)) + payload
+
+def _vi(field, val):
+    return _varint((field << 3) | 0) + _varint(val)
+
+def _tensor_f32(name, vals, dims):
+    raw = np.asarray(vals, dtype="<f4").tobytes()
+    return b"".join(_vi(1, d) for d in dims) + _vi(2, 1) + _ld(8, name.encode()) + _ld(9, raw)
+
+def _value_info_f32(name, dims):
+    shape = b"".join(_ld(1, _vi(1, d)) for d in dims)
+    ttype = _vi(1, 1) + _ld(2, shape)
+    return _ld(1, name.encode()) + _ld(2, _ld(1, ttype))
+
+def build_demo_onnx(shape):
+    # Graph: y = Relu(Add(Mul(x, 2.0), 10.0)) (opset 13, float32)
+    n1 = _ld(1, b"x") + _ld(1, b"scale") + _ld(2, b"scaled") + _ld(4, b"Mul")
+    n2 = _ld(1, b"scaled") + _ld(1, b"bias") + _ld(2, b"shifted") + _ld(4, b"Add")
+    n3 = _ld(1, b"shifted") + _ld(2, b"y") + _ld(4, b"Relu")
+    graph = (
+        _ld(1, n1) + _ld(1, n2) + _ld(1, n3)
+        + _ld(2, b"neurodesk_demo")
+        + _ld(5, _tensor_f32("scale", [2.0], [1]))
+        + _ld(5, _tensor_f32("bias", [10.0], [1]))
+        + _ld(11, _value_info_f32("x", shape))
+        + _ld(12, _value_info_f32("y", shape))
+    )
+    opset = _vi(2, 13)
+    return _vi(1, 7) + _ld(7, graph) + _ld(8, opset)
+
+nx, ny, nz = 24, 24, 24
+gx, gy, gz = np.ogrid[-12:12, -12:12, -12:12]
+r2 = gx * gx + gy * gy + gz * gz
+phantom = np.where(r2 <= 8 * 8, 40.0 * np.exp(-r2 / 40.0), -10.0).astype(np.float32)
+
+onnx_bytes = build_demo_onnx(phantom.shape)
+model = await OnnxModel.load(onnx_bytes, backend="wasm")
+outputs = await model.run({"x": phantom})
+pred = np.asarray(outputs["y"], dtype=np.float32)
+info = model.model_info()
+await model.dispose()
+expected = np.maximum(phantom * 2.0 + 10.0, 0.0)
+assert np.allclose(pred, expected, atol=1e-4), "ONNX inference output mismatch!"
+print(f"ONNX Runtime Web OK! backend={info['backend']!r}, shape={pred.shape}, max_err={np.max(np.abs(pred - expected)):.2e}")
+
+out_dir = "/drive/ml_demo" if os.path.isdir("/drive") else "ml_demo"
+os.makedirs(out_dir, exist_ok=True)
+affine = np.array([[2.0, 0.0, 0.0, -24.0], [0.0, 2.0, 0.0, -24.0], [0.0, 0.0, 2.0, -24.0], [0.0, 0.0, 0.0, 1.0]], dtype=np.float64)
+nib.save(nib.Nifti1Image(np.maximum(phantom, 0.0).astype(np.float32), affine), f"{out_dir}/brain_input.nii.gz")
+nib.save(nib.Nifti1Image(pred.astype(np.float32), affine), f"{out_dir}/brain_onnx.nii.gz")
+
+reloaded = nib.load(f"{out_dir}/brain_onnx.nii.gz", mmap=False)
+assert reloaded.shape == pred.shape and np.allclose(reloaded.affine, affine)
+print(f"nibabel {nib.__version__} verified: shape={reloaded.shape}, zooms={reloaded.header.get_zooms()}")`),
+        nbCell("code", `from ipyniivue import NiiVue
+nv = NiiVue(height=400)
+nv.load_volumes([
+    {"path": "/data/ml_demo/brain_input.nii.gz", "colormap": "gray"},
+    {"path": "/data/ml_demo/brain_onnx.nii.gz", "colormap": "hot", "opacity": 0.45},
+])
+nv`),
+        nbCell("code", `# After interacting with the NiiVue viewer above (clicking a slice, adjusting window/level, or painting an ROI),
+# click "Sync to Python" (or run this cell directly on a trusted notebook) to read live viewer state into Python!
+print("Crosshair:", nv.get_crosshair())
+print("Window:", nv.get_window(), "Frame:", nv.get_frame())`),
+        nbCell("code", `# Optional online demos (kept False by default so the tutorial runs 100% offline):
+# 1) Inspect a real SHA-256-verified Apache-2.0 neuroimaging ONNX model from neurodesk/webapps
+#    (BLAST-CT DeepMedic v2, research-only head CT lesion segmentation, ~4.2 MB, cached in lmlite-onnx-models).
+#    Note: actual BLAST-CT clinical/research inference requires CT Hounsfield-unit preprocessing & tiling.
+RUN_ONLINE_MODEL = False
+if RUN_ONLINE_MODEL:
+    from lmlite import OnnxModel
+    blastct_url = "https://huggingface.co/datasets/neurodeskorg/webapps/resolve/825597325b33f0119dc0c61b51ce7667a232b078/blastct/models/blastct-deepmedic-m1.onnx"
+    blastct_sha256 = "e7ea71e4a869e484ceaf3d0988e8a1af452791e870a6414751d64265af3e15cd"
+    ct_model = await OnnxModel.load(blastct_url, sha256=blastct_sha256, backend="wasm", licence="Apache-2.0")
+    print("BLAST-CT verified! inputs:", ct_model.inputs)
+    print("BLAST-CT outputs:", ct_model.outputs)
+    await ct_model.dispose()
+
+# 2) Set RUN_ONLINE_EMBEDDER = True to download all-MiniLM-L6-v2 (~23 MB) for local private BIDS semantic search.
+RUN_ONLINE_EMBEDDER = False
+if RUN_ONLINE_EMBEDDER:
+    from lmlite import Embedder
+    embedder = await Embedder.create("all-MiniLM-L6-v2")
+    studies = [
+        "ds000001: Balloon Analog Risk-taking Task (BART) fMRI in 16 healthy adults",
+        "ds000224: Midnight Scan Club high-precision resting-state and task fMRI",
+        "ds002785: AOMIC-PIOP1 multimodal structural, diffusion, and task MRI",
+    ]
+    hits = await embedder.similarity_search("Which dataset includes diffusion MRI?", studies)
+    for hit in hits:
+        print(hit)
+    await embedder.dispose()
+if not RUN_ONLINE_MODEL and not RUN_ONLINE_EMBEDDER:
+    print("Set RUN_ONLINE_MODEL = True (~4.2 MB BLAST-CT ONNX) or RUN_ONLINE_EMBEDDER = True (~23 MB) to try online models.")`),
+      ]);
+    case "bids-cohort-qc-group":
+      return makeNotebook("python", [
+        nbCell("markdown", `# Tutorial 07 · BIDS Cohort QC & Group ROI Summary (Zero-VM Pyodide)
+
+This 100% offline tutorial demonstrates an end-to-end multi-subject BIDS neuroimaging workflow in the browser:
+1. Create a deterministic 3-subject BIDS dataset under \`/data/cohort_demo\` with \`participants.tsv\`, anatomical NIfTI volumes, aligned binary ROI masks, and a committed \`qc_ratings.tsv\` (including one \`fail\` scan).
+2. Inspect and aggregate the cohort directly in the **Neurodesk Tools → Cohort Summary** workbench (or compute matching population SD \`ddof=0\` & median/IQR metrics in Python below).
+3. Visualize group differences and verify QC exclusion counts with **NumPy**, **SciPy**, and **Matplotlib**.`),
+        nbCell("code", `import os, json
+import numpy as np
+import nibabel as nib
+
+root = "/drive/cohort_demo" if os.path.isdir("/drive") else "cohort_demo"
+os.makedirs(root, exist_ok=True)
+with open(f"{root}/dataset_description.json", "w") as f:
+    json.dump({"Name": "Neurodesk Offline Cohort Demo", "BIDSVersion": "1.9.0"}, f, indent=2)
+
+# Deterministic 3-subject BIDS fixture (2 controls pass, 1 patient passes, 1 patient fails QC)
+subjects = [
+    ("sub-01", "control", 26, 100.0, "pass", "Clean T1w"),
+    ("sub-02", "control", 31, 108.0, "pass", "Good contrast"),
+    ("sub-03", "patient", 29, 134.0, "pass", "Slight motion"),
+    ("sub-04", "patient", 35, 90.0,  "fail", "Severe ringing artifact"),
+]
+with open(f"{root}/participants.tsv", "w") as f:
+    f.write("participant_id\\tgroup\\tage\\n")
+    for sub, grp, age, *_ in subjects:
+        f.write(f"{sub}\\t{grp}\\t{age}\\n")
+
+affine = np.diag([2.0, 2.0, 2.0, 1.0])
+zz, yy, xx = np.ogrid[:16, :16, :16]
+sphere = ((xx - 8) ** 2 + (yy - 8) ** 2 + (zz - 8) ** 2) <= 25
+rng = np.random.default_rng(42)
+
+qc_rows = ["file\\tsubject\\trating\\tnote\\tdims\\tvoxel_mm\\tsize_bytes\\tmtime_ms\\tupdated_at\\tfingerprint\\toverlay_path\\toverlay_fingerprint\\ttsv_format"]
+for sub, grp, age, mean_val, rating, note in subjects:
+    anat_dir = f"{root}/{sub}/anat"
+    os.makedirs(anat_dir, exist_ok=True)
+    vol = np.zeros((16, 16, 16), dtype=np.float32)
+    vol[sphere] = mean_val + rng.normal(0.0, 5.0, size=int(sphere.sum())).astype(np.float32)
+    scan_file = f"{anat_dir}/{sub}_T1w.nii.gz"
+    mask_file = f"{anat_dir}/{sub}_T1w_mask.nii.gz"
+    nib.save(nib.Nifti1Image(vol, affine), scan_file)
+    nib.save(nib.Nifti1Image(sphere.astype(np.uint8), affine), mask_file)
+    st = os.stat(scan_file)
+    rel = f"cohort_demo/{sub}/anat/{sub}_T1w.nii.gz"
+    qc_rows.append(f"{rel}\\t{sub}\\t{rating}\\t{note}\\t16x16x16\\t2x2x2\\t{st.st_size}\\t{int(st.st_mtime * 1000)}\\t2026-01-01T00:00:00Z\\t\\t\\t\\tspreadsheet-v1")
+
+with open(f"{root}/qc_ratings.tsv", "w") as f:
+    f.write("\\n".join(qc_rows) + "\\n")
+
+print(f"Created 4-subject BIDS cohort fixture in {root} (3 pass, 1 QC fail).")
+print("Tip: Open Neurodesk Tools -> Cohort Summary, select cohort_demo, and click Run Summary!")`),
+        nbCell("code", `import numpy as np
+import nibabel as nib
+from scipy import stats
+import matplotlib.pyplot as plt
+
+root = "/drive/cohort_demo" if os.path.isdir("/drive") else "cohort_demo"
+rows = []
+with open(f"{root}/participants.tsv") as f:
+    p_hdr = f.readline().strip().split("\\t")
+    p_map = {ln.split("\\t")[0]: dict(zip(p_hdr, ln.strip().split("\\t"))) for ln in f if ln.strip()}
+
+with open(f"{root}/qc_ratings.tsv") as f:
+    q_hdr = f.readline().strip().split("\\t")
+    q_rows = [dict(zip(q_hdr, ln.strip().split("\\t"))) for ln in f if ln.strip()]
+
+for qr in q_rows:
+    sub = qr["subject"]
+    if qr["rating"] == "fail":
+        print(f"Excluding {sub} (QC fail: {qr['note']})")
+        continue
+    img = nib.load(f"{root}/{sub}/anat/{sub}_T1w.nii.gz", mmap=False)
+    msk = nib.load(f"{root}/{sub}/anat/{sub}_T1w_mask.nii.gz", mmap=False)
+    assert img.shape == msk.shape and np.allclose(img.affine, msk.affine, atol=1e-3)
+    vals = img.get_fdata()[msk.get_fdata() > 0]
+    q25, med, q75 = np.percentile(vals, [25, 50, 75])
+    vol_mm3 = int(vals.size) * abs(float(np.linalg.det(img.affine[:3, :3])))
+    rows.append((sub, p_map[sub]["group"], vol_mm3, float(np.mean(vals)), float(np.std(vals, ddof=0)), float(med), float(q75 - q25)))
+
+for sub, grp, vol_mm3, m, sd, med, iqr in rows:
+    print(f"{sub} ({grp:7s}): vol={vol_mm3:.1f} mm3 | mean={m:.2f} | std(ddof=0)={sd:.2f} | median={med:.2f} | IQR={iqr:.2f}")
+
+fig, ax = plt.subplots(figsize=(6, 3.2))
+ax.bar([r[0] for r in rows], [r[3] for r in rows], yerr=[r[4] for r in rows], capsize=4)
+ax.set_ylabel("Mean ROI Intensity (a.u.)")
+ax.set_title("QC-Filtered BIDS Cohort ROI Means (± population SD)")
+plt.tight_layout()
+plt.show()`),
+      ]);
+    default:
+      throw new Error(`Unknown tutorial "${id}"`);
+  }
+}

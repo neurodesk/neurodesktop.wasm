@@ -1,0 +1,68 @@
+{
+  "id": "fsl-dtifit",
+  "name": "fsl dtifit",
+  "description": "FSL DTIFIT: fits a diffusion tensor model at each voxel of a 4D DWI volume (arm64 CVMFS fsl_arm64_6.0.7.24) to produce FA, MD, V1, and L1 maps.",
+  "tool-version": "latest arm64 build",
+  "schema-version": "0.5",
+  "command-line": "dtifit -k [DWI] -o [OUT_PREFIX] -m [MASK] -r [BVECS] -b [BVALS] [WLS]",
+  "container-image": { "type": "neurodesk", "image": "fsl" },
+  "inputs": [
+    {
+      "id": "dwi",
+      "name": "4D DWI volume (-k)",
+      "description": "Diffusion-weighted 4D NIfTI image.",
+      "type": "File",
+      "value-key": "[DWI]",
+      "accept": [".nii", ".nii.gz"]
+    },
+    {
+      "id": "mask",
+      "name": "Brain mask (-m)",
+      "description": "Binary 3D brain mask aligned with the DWI volume.",
+      "type": "File",
+      "value-key": "[MASK]",
+      "accept": [".nii", ".nii.gz"]
+    },
+    {
+      "id": "bvecs",
+      "name": "Gradient directions (-r)",
+      "description": "FSL/BIDS .bvec gradient vectors file matching the 4D DWI volume.",
+      "type": "File",
+      "value-key": "[BVECS]",
+      "accept": [".bvec", ".txt"]
+    },
+    {
+      "id": "bvals",
+      "name": "Diffusion b-values (-b)",
+      "description": "FSL/BIDS .bval b-values file matching the 4D DWI volume.",
+      "type": "File",
+      "value-key": "[BVALS]",
+      "accept": [".bval", ".txt"]
+    },
+    {
+      "id": "out_prefix",
+      "name": "Output filename prefix (-o)",
+      "description": "DTIFIT writes <prefix>_FA.nii.gz, <prefix>_MD.nii.gz, <prefix>_V1.nii.gz, and <prefix>_L1.nii.gz.",
+      "type": "String",
+      "value-key": "[OUT_PREFIX]",
+      "default-value": "dti_fit",
+      "output": true
+    },
+    {
+      "id": "wls",
+      "name": "Weighted least squares (--wls)",
+      "description": "Fit tensor using weighted least squares.",
+      "type": "Flag",
+      "value-key": "[WLS]",
+      "command-line-flag": "--wls",
+      "optional": true,
+      "default-value": false
+    }
+  ],
+  "output-files": [
+    { "id": "fa", "name": "Fractional Anisotropy (FA)", "path-template": "[OUT_PREFIX]_FA.nii.gz", "kind": "nifti" },
+    { "id": "md", "name": "Mean Diffusivity (MD)", "path-template": "[OUT_PREFIX]_MD.nii.gz", "kind": "nifti" },
+    { "id": "v1", "name": "Primary Eigenvector (V1)", "path-template": "[OUT_PREFIX]_V1.nii.gz", "kind": "nifti" },
+    { "id": "l1", "name": "Primary Eigenvalue (L1)", "path-template": "[OUT_PREFIX]_L1.nii.gz", "kind": "nifti" }
+  ]
+}

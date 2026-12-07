@@ -12,6 +12,7 @@ import {
   buildChannelDerivations,
   buildFilterChain,
   computeErpAverage,
+  computeErpDifference,
   computeStftSpectrogram,
   computeTopomapGrid,
   computeWelchPsd,
@@ -28,6 +29,7 @@ import {
   type ChannelDerivation,
   type EegFilterConfig,
   type EegMontageMode,
+  type ErpDifferenceResult,
   type ErpResult,
   type ParsedBidsEvent,
   type StftSpectrogramResult,
@@ -216,6 +218,7 @@ class EegViewerWidget extends Widget {
   private readonly _psdChannelSelect: HTMLSelectElement;
   private readonly _topoBandSelect: HTMLSelectElement;
   private readonly _erpTrialSelect: HTMLSelectElement;
+  private readonly _erpCompareSelect: HTMLSelectElement;
   private readonly _erpRejectSelect: HTMLSelectElement;
   private readonly _psdMetaEl: HTMLSpanElement;
   private readonly _psdCanvas: HTMLCanvasElement;
@@ -259,12 +262,15 @@ class EegViewerWidget extends Widget {
   private _psdChannelId = "";
   private _topoBandId = "alpha";
   private _erpTrialType = "";
+  private _erpCompareTrialType = "";
   private _erpRejectUv = 150;
   private _lastPsd: WelchPsdResult | undefined;
   private _lastStft: StftSpectrogramResult | undefined;
   private _lastTopomap: TopomapGridResult | undefined;
   private _lastErp: ErpResult | undefined;
-  private _lastErpCacheKey = "";
+  private _lastErpB: ErpResult | undefined;
+  private _lastErpDiff: ErpDifferenceResult | undefined;
+  private readonly _erpCache = new Map<string, ErpResult>();
   private _bidsEventsRev = 0;
   private _eventsEditMode = false;
 
@@ -547,12 +553,26 @@ class EegViewerWidget extends Widget {
       this._updateAnalysisDrawer();
     });
     this._erpTrialSelect = document.createElement("select");
-    this._erpTrialSelect.setAttribute("aria-label", "ERP trial type");
+    this._erpTrialSelect.setAttribute("aria-label", "ERP condition A trial type");
     this._erpTrialSelect.setAttribute("data-testid", "nd-eeg-erp-trial");
     this._erpTrialSelect.style.cssText = `${SELECT_CSS}display:none;`;
     this._erpTrialSelect.append(new Option("All events", ""));
     this._erpTrialSelect.addEventListener("change", () => {
       this._erpTrialType = this._erpTrialSelect.value;
+      if (!this._erpTrialType || this._erpCompareTrialType === this._erpTrialType) {
+        this._erpCompareTrialType = "";
+      }
+      this._refreshErpTrialOptions();
+      void this._renderWindow();
+    });
+    this._erpCompareSelect = document.createElement("select");
+    this._erpCompareSelect.setAttribute("aria-label", "ERP compare condition B");
+    this._erpCompareSelect.setAttribute("data-testid", "nd-eeg-erp-compare");
+    this._erpCompareSelect.style.cssText = `${SELECT_CSS}display:none;`;
+    this._erpCompareSelect.append(new Option("Compare: None", ""));
+    this._erpCompareSelect.disabled = true;
+    this._erpCompareSelect.addEventListener("change", () => {
+      this._erpCompareTrialType = this._erpCompareSelect.value;
       void this._renderWindow();
     });
     this._erpRejectSelect = document.createElement("select");
@@ -581,6 +601,7 @@ class EegViewerWidget extends Widget {
       this._psdChannelSelect,
       this._topoBandSelect,
       this._erpTrialSelect,
+      this._erpCompareSelect,
       this._erpRejectSelect,
       this._psdMetaEl,
     );
@@ -740,6 +761,7 @@ class EegViewerWidget extends Widget {
             available: this._lastErp.available,
             reason: this._lastErp.reason ?? null,
             trialType: this._erpTrialType || "all",
+            compareTrialType: this._erpCompareTrialType || null,
             rejectPeakToPeakUv: this._erpRejectUv,
             totalEvents: this._lastErp.totalEvents,
             acceptedEpochs: this._lastErp.acceptedEpochs,
@@ -748,6 +770,28 @@ class EegViewerWidget extends Widget {
             truncated: this._lastErp.truncated,
             peakLatencyMs: this._lastErp.peakLatencyMs,
             peakAmplitudeUv: this._lastErp.peakAmplitudeUv,
+            conditionB: this._lastErpB
+              ? {
+                  available: this._lastErpB.available,
+                  reason: this._lastErpB.reason ?? null,
+                  trialType: this._erpCompareTrialType,
+                  totalEvents: this._lastErpB.totalEvents,
+                  acceptedEpochs: this._lastErpB.acceptedEpochs,
+                  rejectedArtifact: this._lastErpB.rejectedArtifact,
+                  skippedBoundary: this._lastErpB.skippedBoundary,
+                  truncated: this._lastErpB.truncated,
+                  peakLatencyMs: this._lastErpB.peakLatencyMs,
+                  peakAmplitudeUv: this._lastErpB.peakAmplitudeUv,
+                }
+              : null,
+            difference: this._lastErpDiff
+              ? {
+                  available: this._lastErpDiff.available,
+                  reason: this._lastErpDiff.reason ?? null,
+                  peakLatencyMs: this._lastErpDiff.peakLatencyMs,
+                  peakAmplitudeUv: this._lastErpDiff.peakAmplitudeUv,
+                }
+              : null,
           }
         : null,
       eventsEditMode: this._eventsEditMode,
@@ -768,6 +812,7 @@ class EegViewerWidget extends Widget {
     this._psdChannelSelect.style.display = this._analysisMode === "topomap" ? "none" : "";
     this._topoBandSelect.style.display = this._analysisMode === "topomap" ? "" : "none";
     this._erpTrialSelect.style.display = this._analysisMode === "erp" ? "" : "none";
+    this._erpCompareSelect.style.display = this._analysisMode === "erp" ? "" : "none";
     this._erpRejectSelect.style.display = this._analysisMode === "erp" ? "" : "none";
     this._drawerTitleEl.textContent =
       this._analysisMode === "stft"
@@ -787,6 +832,8 @@ class EegViewerWidget extends Widget {
       this._lastStft = undefined;
       this._lastTopomap = undefined;
       this._lastErp = undefined;
+      this._lastErpB = undefined;
+      this._lastErpDiff = undefined;
       this.node.dataset.eegState = JSON.stringify(this._exportState());
       this._drawCurrent();
     }
@@ -859,6 +906,9 @@ class EegViewerWidget extends Widget {
           ? {
               channel: psdDeriv?.label ?? structuredDerivs[0]?.label,
               trialType: this._erpTrialType,
+              ...(this._erpTrialType && this._erpCompareTrialType && this._erpCompareTrialType !== this._erpTrialType
+                ? { trialTypeB: this._erpCompareTrialType }
+                : {}),
               preSec: 0.2,
               postSec: 0.8,
               rejectPeakToPeakUv: this._erpRejectUv,
@@ -1490,6 +1540,8 @@ class EegViewerWidget extends Widget {
       this._lastStft = undefined;
       this._lastTopomap = undefined;
       this._lastErp = undefined;
+      this._lastErpB = undefined;
+      this._lastErpDiff = undefined;
     }
 
     this.node.dataset.eegState = JSON.stringify(this._exportState());
@@ -1521,6 +1573,30 @@ class EegViewerWidget extends Widget {
       this._erpTrialType = "";
       this._erpTrialSelect.value = "";
     }
+
+    const prevB = this._erpCompareTrialType;
+    this._erpCompareSelect.replaceChildren();
+    this._erpCompareSelect.append(new Option("Compare: None", ""));
+    const compareEligible = Boolean(this._erpTrialType) && sorted.length >= 2;
+    this._erpCompareSelect.disabled = !compareEligible;
+    this._erpCompareSelect.title = compareEligible
+      ? "Overlay a second trial type (B) and plot difference wave (A − B)"
+      : "Select a specific Condition A trial type (not All events) to compare with Condition B";
+    if (compareEligible) {
+      for (const lbl of sorted) {
+        if (lbl === this._erpTrialType) continue;
+        this._erpCompareSelect.append(new Option(`vs ${lbl}`, lbl));
+      }
+      if (prevB && prevB !== this._erpTrialType && sorted.includes(prevB)) {
+        this._erpCompareSelect.value = prevB;
+      } else {
+        this._erpCompareTrialType = "";
+        this._erpCompareSelect.value = "";
+      }
+    } else {
+      this._erpCompareTrialType = "";
+      this._erpCompareSelect.value = "";
+    }
   }
 
   private _updateAnalysisDrawer(gen = this._renderGen): void {
@@ -1528,6 +1604,8 @@ class EegViewerWidget extends Widget {
       this._lastStft = undefined;
       this._lastTopomap = undefined;
       this._lastErp = undefined;
+      this._lastErpB = undefined;
+      this._lastErpDiff = undefined;
       this._updatePsd();
       return;
     }
@@ -1535,6 +1613,8 @@ class EegViewerWidget extends Widget {
       this._lastPsd = undefined;
       this._lastTopomap = undefined;
       this._lastErp = undefined;
+      this._lastErpB = undefined;
+      this._lastErpDiff = undefined;
       this._updateStft();
       return;
     }
@@ -1542,6 +1622,8 @@ class EegViewerWidget extends Widget {
       this._lastPsd = undefined;
       this._lastStft = undefined;
       this._lastErp = undefined;
+      this._lastErpB = undefined;
+      this._lastErpDiff = undefined;
       this._updateTopomap();
       return;
     }
@@ -1560,35 +1642,16 @@ class EegViewerWidget extends Widget {
     else if (this._analysisMode === "erp") this._drawErp();
   }
 
-  private async _updateErp(gen: number): Promise<void> {
-    const rec = this._recording;
-    const deriv = this._derivations.find((d) => d.id === this._psdChannelId);
-    this._refreshErpTrialOptions();
-    if (!rec || !deriv || !deriv.isVoltage || !deriv.isEegEligible) {
-      this._lastErp = undefined;
-      this._lastErpCacheKey = "";
-      this._psdMetaEl.textContent = "Select a voltage EEG channel to compute event-locked ERP.";
-      this._drawErp();
-      return;
-    }
-
-    const cacheKey = [
-      this._path,
-      deriv.id,
-      this._montage,
-      this._filter.highPassHz,
-      this._filter.lowPassHz,
-      this._filter.notchHz,
-      this._markerSource,
-      this._erpTrialType,
-      this._erpRejectUv,
-      this._bidsEventsRev,
-      rec.markers.length,
-    ].join("|");
-    if (this._lastErp && this._lastErpCacheKey === cacheKey) {
-      this._drawErp();
-      return;
-    }
+  private async _computeSingleConditionErp(
+    gen: number,
+    rec: EegRecording,
+    deriv: ChannelDerivation,
+    trialType: string,
+    baseCacheKey: string,
+  ): Promise<ErpResult | undefined> {
+    const cacheKey = `${baseCacheKey}|${trialType}`;
+    const cached = this._erpCache.get(cacheKey);
+    if (cached) return cached;
 
     const fs = deriv.sampleRate;
     const preSec = 0.2;
@@ -1600,14 +1663,14 @@ class EegViewerWidget extends Widget {
     const allEvents: { onsetSec: number; label: string }[] = [];
     if (this._markerSource === "bids" || this._markerSource === "both") {
       for (const ev of this._bidsEvents) {
-        if (!this._erpTrialType || ev.label === this._erpTrialType) {
+        if (!trialType || ev.label === trialType) {
           allEvents.push({ onsetSec: ev.onsetSec, label: ev.label });
         }
       }
     }
     if (this._markerSource === "file" || this._markerSource === "both") {
       for (const m of rec.markers) {
-        if (!this._erpTrialType || m.label === this._erpTrialType) {
+        if (!trialType || m.label === trialType) {
           allEvents.push({ onsetSec: m.onsetSec, label: m.label });
         }
       }
@@ -1630,7 +1693,7 @@ class EegViewerWidget extends Widget {
     let skippedBoundary = 0;
 
     for (const ev of candidateEvents) {
-      if (gen !== this._renderGen || this.isDisposed || this._analysisMode !== "erp") return;
+      if (gen !== this._renderGen || this.isDisposed || this._analysisMode !== "erp") return undefined;
       const epStart = ev.onsetSec - preSec;
       const epEnd = ev.onsetSec + postSec;
       if (epStart < -1e-6 || (rec.durationSec > 0 && epEnd > rec.durationSec + 1e-6)) {
@@ -1647,7 +1710,7 @@ class EegViewerWidget extends Widget {
         skippedBoundary++;
         continue;
       }
-      if (gen !== this._renderGen || this.isDisposed || this._analysisMode !== "erp") return;
+      if (gen !== this._renderGen || this.isDisposed || this._analysisMode !== "erp") return undefined;
 
       const carSegsByKey = new Map<string, { sum: Float64Array; count: number }>();
       if (carPool.length >= 2 && deriv.negIdx === undefined) {
@@ -1702,21 +1765,83 @@ class EegViewerWidget extends Widget {
       epochs.push(matchedEpoch);
     }
 
-    if (gen !== this._renderGen || this.isDisposed || this._analysisMode !== "erp") return;
+    if (gen !== this._renderGen || this.isDisposed || this._analysisMode !== "erp") return undefined;
 
     const erp = computeErpAverage(
       epochs,
       { fs, preSec, postSec, rejectPeakToPeakUv: this._erpRejectUv },
       { totalEvents: allEvents.length, skippedBoundary, truncated },
     );
-    this._lastErp = erp;
-    this._lastErpCacheKey = cacheKey;
-    if (!erp.available) {
-      this._psdMetaEl.textContent = `${deriv.label} · ${erp.reason ?? "No ERP available."}`;
+    if (this._erpCache.size >= 16) {
+      const oldest = this._erpCache.keys().next().value;
+      if (oldest !== undefined) this._erpCache.delete(oldest);
+    }
+    this._erpCache.set(cacheKey, erp);
+    return erp;
+  }
+
+  private async _updateErp(gen: number): Promise<void> {
+    const rec = this._recording;
+    const deriv = this._derivations.find((d) => d.id === this._psdChannelId);
+    this._refreshErpTrialOptions();
+    if (!rec || !deriv || !deriv.isVoltage || !deriv.isEegEligible) {
+      this._lastErp = undefined;
+      this._lastErpB = undefined;
+      this._lastErpDiff = undefined;
+      this._psdMetaEl.textContent = "Select a voltage EEG channel to compute event-locked ERP.";
+      this._drawErp();
+      return;
+    }
+
+    const baseCacheKey = [
+      this._path,
+      deriv.id,
+      this._montage,
+      this._filter.highPassHz,
+      this._filter.lowPassHz,
+      this._filter.notchHz,
+      this._markerSource,
+      this._erpRejectUv,
+      this._bidsEventsRev,
+      rec.markers.length,
+    ].join("|");
+
+    const erpA = await this._computeSingleConditionErp(gen, rec, deriv, this._erpTrialType, baseCacheKey);
+    if (!erpA || gen !== this._renderGen || this.isDisposed || this._analysisMode !== "erp") return;
+
+    const compareB =
+      this._erpTrialType && this._erpCompareTrialType && this._erpCompareTrialType !== this._erpTrialType
+        ? this._erpCompareTrialType
+        : "";
+    let erpB: ErpResult | undefined;
+    let erpDiff: ErpDifferenceResult | undefined;
+    if (compareB) {
+      erpB = await this._computeSingleConditionErp(gen, rec, deriv, compareB, baseCacheKey);
+      if (!erpB || gen !== this._renderGen || this.isDisposed || this._analysisMode !== "erp") return;
+      erpDiff = computeErpDifference(erpA, erpB);
+    }
+
+    this._lastErp = erpA;
+    this._lastErpB = erpB;
+    this._lastErpDiff = erpDiff;
+
+    if (compareB && erpB) {
+      const aPart = erpA.available
+        ? `A(${this._erpTrialType}): n=${erpA.acceptedEpochs}, ${erpA.peakAmplitudeUv.toFixed(1)}µV@${erpA.peakLatencyMs.toFixed(0)}ms`
+        : `A(${this._erpTrialType}): 0 ep`;
+      const bPart = erpB.available
+        ? `B(${compareB}): n=${erpB.acceptedEpochs}, ${erpB.peakAmplitudeUv.toFixed(1)}µV@${erpB.peakLatencyMs.toFixed(0)}ms`
+        : `B(${compareB}): 0 ep`;
+      const dPart = erpDiff?.available
+        ? `A−B: ${erpDiff.peakAmplitudeUv.toFixed(1)}µV@${erpDiff.peakLatencyMs.toFixed(0)}ms`
+        : `A−B: n/a`;
+      this._psdMetaEl.textContent = `${deriv.label} (${this._montage}) · ${aPart} · ${bPart} · ${dPart}`;
+    } else if (!erpA.available) {
+      this._psdMetaEl.textContent = `${deriv.label} · ${erpA.reason ?? "No ERP available."}`;
     } else {
-      const truncNote = erp.truncated ? ` (capped at ${MAX_ERP_EPOCHS})` : "";
+      const truncNote = erpA.truncated ? ` (capped at ${MAX_ERP_EPOCHS})` : "";
       this._psdMetaEl.textContent =
-        `${deriv.label} (${this._montage}) · n=${erp.acceptedEpochs} accepted, ${erp.rejectedArtifact} rej, ${erp.skippedBoundary} bnd${truncNote} · Peak ${erp.peakAmplitudeUv.toFixed(1)} µV @ ${erp.peakLatencyMs.toFixed(0)} ms`;
+        `${deriv.label} (${this._montage}) · n=${erpA.acceptedEpochs} accepted, ${erpA.rejectedArtifact} rej, ${erpA.skippedBoundary} bnd${truncNote} · Peak ${erpA.peakAmplitudeUv.toFixed(1)} µV @ ${erpA.peakLatencyMs.toFixed(0)} ms`;
     }
     this.node.dataset.eegState = JSON.stringify(this._exportState());
     this._drawErp();
@@ -1736,12 +1861,15 @@ class EegViewerWidget extends Widget {
     ctx.fillStyle = "#111318";
     ctx.fillRect(0, 0, cssW, cssH);
 
-    const erp = this._lastErp;
-    if (!erp || !erp.available || erp.timesMs.length < 3) {
+    const erpA = this._lastErp;
+    const erpB = this._lastErpB;
+    const erpDiff = this._lastErpDiff;
+    const primary = erpA?.available ? erpA : (erpB?.available ? erpB : undefined);
+    if (!primary || primary.timesMs.length < 3) {
       ctx.fillStyle = "#9aa1ad";
       ctx.font = "11px system-ui, sans-serif";
       ctx.textAlign = "center";
-      ctx.fillText(erp?.reason ?? "No event-locked ERP available.", cssW / 2, cssH / 2);
+      ctx.fillText(erpA?.reason ?? erpB?.reason ?? "No event-locked ERP available.", cssW / 2, cssH / 2);
       return;
     }
 
@@ -1752,18 +1880,23 @@ class EegViewerWidget extends Widget {
     const plotW = Math.max(40, cssW - padLeft - padRight);
     const plotH = Math.max(40, cssH - padTop - padBottom);
 
-    const tMin = erp.timesMs[0];
-    const tMax = erp.timesMs[erp.timesMs.length - 1];
+    const tMin = primary.timesMs[0];
+    const tMax = primary.timesMs[primary.timesMs.length - 1];
     const tSpan = Math.max(1, tMax - tMin);
 
     let yMin = 0;
     let yMax = 0;
-    for (let i = 0; i < erp.meanUv.length; i++) {
-      const lo = erp.meanUv[i] - erp.semUv[i];
-      const hi = erp.meanUv[i] + erp.semUv[i];
-      if (lo < yMin) yMin = lo;
-      if (hi > yMax) yMax = hi;
-    }
+    const extendY = (meanUv: Float64Array, semUv: Float64Array) => {
+      for (let i = 0; i < meanUv.length; i++) {
+        const lo = meanUv[i] - semUv[i];
+        const hi = meanUv[i] + semUv[i];
+        if (lo < yMin) yMin = lo;
+        if (hi > yMax) yMax = hi;
+      }
+    };
+    if (erpA?.available) extendY(erpA.meanUv, erpA.semUv);
+    if (erpB?.available) extendY(erpB.meanUv, erpB.semUv);
+    if (erpDiff?.available) extendY(erpDiff.meanUv, erpDiff.semUv);
     const maxAbs = Math.max(1, Math.abs(yMin), Math.abs(yMax)) * 1.15;
     const mapX = (ms: number) => padLeft + ((ms - tMin) / tSpan) * plotW;
     const mapY = (uv: number) => padTop + plotH * 0.5 - (uv / maxAbs) * (plotH * 0.5);
@@ -1790,40 +1923,106 @@ class EegViewerWidget extends Widget {
     ctx.stroke();
     ctx.setLineDash([]);
 
-    // ±SEM shaded envelope
-    ctx.fillStyle = "rgba(90, 169, 255, 0.22)";
-    ctx.beginPath();
-    for (let i = 0; i < erp.timesMs.length; i++) {
-      const x = mapX(erp.timesMs[i]);
-      const y = mapY(erp.meanUv[i] + erp.semUv[i]);
-      if (i === 0) ctx.moveTo(x, y);
-      else ctx.lineTo(x, y);
-    }
-    for (let i = erp.timesMs.length - 1; i >= 0; i--) {
-      ctx.lineTo(mapX(erp.timesMs[i]), mapY(erp.meanUv[i] - erp.semUv[i]));
-    }
-    ctx.closePath();
-    ctx.fill();
+    const drawBandAndLine = (
+      timesMs: Float64Array,
+      meanUv: Float64Array,
+      semUv: Float64Array,
+      fillColor: string,
+      strokeColor: string,
+      peakMs: number,
+      peakUv: number,
+      peakColor: string,
+      dashed = false,
+    ) => {
+      if (fillColor) {
+        ctx.fillStyle = fillColor;
+        ctx.beginPath();
+        for (let i = 0; i < timesMs.length; i++) {
+          const x = mapX(timesMs[i]);
+          const y = mapY(meanUv[i] + semUv[i]);
+          if (i === 0) ctx.moveTo(x, y);
+          else ctx.lineTo(x, y);
+        }
+        for (let i = timesMs.length - 1; i >= 0; i--) {
+          ctx.lineTo(mapX(timesMs[i]), mapY(meanUv[i] - semUv[i]));
+        }
+        ctx.closePath();
+        ctx.fill();
+      }
 
-    // Mean ERP waveform
-    ctx.strokeStyle = "#5aa9ff";
-    ctx.lineWidth = 1.6;
-    ctx.beginPath();
-    for (let i = 0; i < erp.timesMs.length; i++) {
-      const x = mapX(erp.timesMs[i]);
-      const y = mapY(erp.meanUv[i]);
-      if (i === 0) ctx.moveTo(x, y);
-      else ctx.lineTo(x, y);
-    }
-    ctx.stroke();
+      ctx.strokeStyle = strokeColor;
+      ctx.lineWidth = dashed ? 1.4 : 1.6;
+      ctx.setLineDash(dashed ? [5, 3] : []);
+      ctx.beginPath();
+      for (let i = 0; i < timesMs.length; i++) {
+        const x = mapX(timesMs[i]);
+        const y = mapY(meanUv[i]);
+        if (i === 0) ctx.moveTo(x, y);
+        else ctx.lineTo(x, y);
+      }
+      ctx.stroke();
+      ctx.setLineDash([]);
 
-    // Peak highlight
-    const px = mapX(erp.peakLatencyMs);
-    const py = mapY(erp.peakAmplitudeUv);
-    ctx.fillStyle = "#ff8f5a";
-    ctx.beginPath();
-    ctx.arc(px, py, 3.5, 0, Math.PI * 2);
-    ctx.fill();
+      ctx.fillStyle = peakColor;
+      ctx.beginPath();
+      ctx.arc(mapX(peakMs), mapY(peakUv), 3.2, 0, Math.PI * 2);
+      ctx.fill();
+    };
+
+    if (erpA?.available) {
+      drawBandAndLine(
+        erpA.timesMs,
+        erpA.meanUv,
+        erpA.semUv,
+        "rgba(90, 169, 255, 0.22)",
+        "#5aa9ff",
+        erpA.peakLatencyMs,
+        erpA.peakAmplitudeUv,
+        "#ff8f5a",
+      );
+    }
+    if (erpB?.available) {
+      drawBandAndLine(
+        erpB.timesMs,
+        erpB.meanUv,
+        erpB.semUv,
+        "rgba(52, 211, 153, 0.18)",
+        "#34d399",
+        erpB.peakLatencyMs,
+        erpB.peakAmplitudeUv,
+        "#34d399",
+      );
+    }
+    if (erpDiff?.available) {
+      drawBandAndLine(
+        erpDiff.timesMs,
+        erpDiff.meanUv,
+        erpDiff.semUv,
+        "",
+        "#c084fc",
+        erpDiff.peakLatencyMs,
+        erpDiff.peakAmplitudeUv,
+        "#c084fc",
+        true,
+      );
+    }
+
+    // Compact legend when comparing two conditions
+    if (erpB) {
+      const items: [string, string][] = [
+        [`A: ${this._erpTrialType}`, "#5aa9ff"],
+        [`B: ${this._erpCompareTrialType}`, "#34d399"],
+        ...(erpDiff?.available ? [["A−B", "#c084fc"] as [string, string]] : []),
+      ];
+      ctx.font = "9px ui-monospace, Menlo, monospace";
+      ctx.textAlign = "right";
+      let ly = padTop + 10;
+      for (const [text, color] of items) {
+        ctx.fillStyle = color;
+        ctx.fillText(text, padLeft + plotW - 4, ly);
+        ly += 11;
+      }
+    }
 
     // Axis ticks
     ctx.fillStyle = "#8a92a0";

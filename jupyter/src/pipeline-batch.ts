@@ -192,6 +192,47 @@ export function discoverBidsBatchItems(
   return items.sort((a, b) => a.path.localeCompare(b.path));
 }
 
+function isPerSubjectSidecarInput(inp: { id: string; accept?: string[] }): boolean {
+  if (inp.id === "bvals" || inp.id === "bvecs" || inp.id === "mask") return true;
+  if (inp.accept?.some((ext) => ext === ".bval" || ext === ".bvec")) return true;
+  return false;
+}
+
+function resolvePerSubjectSibling(
+  inp: { id: string; accept?: string[] },
+  item: BidsBatchItem,
+  existing: Set<string>,
+): string | undefined {
+  const cleanItemPath = normalizeRelPath(item.path);
+  const slashIdx = cleanItemPath.lastIndexOf("/");
+  const dirPrefix = slashIdx >= 0 ? `${cleanItemPath.slice(0, slashIdx)}/` : "";
+  const candidates: string[] = [];
+  if (inp.id === "bvals" || inp.accept?.includes(".bval")) {
+    candidates.push(`${dirPrefix}${item.stem}.bval`);
+  } else if (inp.id === "bvecs" || inp.accept?.includes(".bvec")) {
+    candidates.push(`${dirPrefix}${item.stem}.bvec`);
+  } else if (inp.id === "mask") {
+    const sesPart = item.session ? `_${item.session}` : "";
+    const subPrefix = item.subject ? `${item.subject}${sesPart}` : "";
+    candidates.push(
+      `${dirPrefix}${item.stem}_mask.nii.gz`,
+      `${dirPrefix}${item.stem}_mask.nii`,
+      `${dirPrefix}${item.stem}_desc-brain_mask.nii.gz`,
+      `${dirPrefix}${item.stem}_desc-brain_mask.nii`,
+      ...(subPrefix
+        ? [
+            `${dirPrefix}${subPrefix}_desc-brain_mask.nii.gz`,
+            `${dirPrefix}${subPrefix}_desc-brain_mask.nii`,
+          ]
+        : []),
+    );
+  }
+  for (const cand of candidates) {
+    if (existing.has(cand)) return cand;
+  }
+  return undefined;
+}
+
 function rewriteOutputValue(rawValue: string, itemDir: string, itemStem: string): string {
   const trimmed = rawValue.trim();
   const base = (trimmed.split("/").pop() || "output").replace(/[^A-Za-z0-9._+-]+/g, "_");
@@ -300,6 +341,30 @@ export function compileBidsBatchPlan(opts: CompileBatchOptions): CompiledBatchPl
           errors.push(`Item ${item.relPath} step ${sIdx + 1}: missing upstream output ${binding.fromStepId}.${binding.outputId}.`);
         } else {
           effective[inpId] = match.path;
+        }
+      }
+
+      // Guard per-subject sidecar / mask File inputs (e.g. dtifit bvals/bvecs/mask) so
+      // multi-subject batches NEVER silently reuse one subject's gradients or mask for all subjects.
+      for (const inp of desc.inputs) {
+        if (inp.type !== "File" || inp.output) continue;
+        if (sIdx === 0 && primaryInput && inp.id === primaryInput.id) continue;
+        if (step.bindings[inp.id]) continue;
+        if (!isPerSubjectSidecarInput(inp)) continue;
+
+        const rawFixed = typeof effective[inp.id] === "string" ? effective[inp.id]!.toString().trim() : "";
+        if (inp.optional && !rawFixed) continue;
+        // In single-subject mode, preserve an explicit user-selected file instead of overriding it.
+        if (opts.items.length === 1 && rawFixed) continue;
+
+        const sibling = resolvePerSubjectSibling(inp, item, existing);
+        if (sibling) {
+          effective[inp.id] = sibling;
+          allInputPaths.add(normalizeRelPath(sibling));
+        } else if (opts.items.length > 1) {
+          errors.push(
+            `Item ${item.relPath} step ${sIdx + 1} (${desc.name}): per-subject "${inp.id}" cannot reuse a single fixed file across ${opts.items.length} subjects. Provide per-subject sibling files matching "${item.stem}" or wire "${inp.id}" from an upstream step.`,
+          );
         }
       }
 

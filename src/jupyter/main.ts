@@ -62,21 +62,10 @@ import { installPreloadRecovery } from "../preload-recovery.ts";
 import { repository } from "../repository.ts";
 import { findToolDescriptor, TOOL_DESCRIPTORS } from "../tools/registry.ts";
 import { addViewSwitcher } from "../views.ts";
-import { inspectLocalBids } from "./bids-check.ts";
 import { bootstrapFromUrl, loadSampleMni152 } from "./bootstrap.ts";
-import { convertDicomInWorkspace, pickAndConvertLocalDicoms } from "./dicom.ts";
-import { exportWorkspaceArchive } from "./export.ts";
+import { pickLocalDicomFiles } from "./dicom-picker.ts";
 import ipyniivueSource from "./ipyniivue_shim.py?raw";
-import {
-  CURATED_S3_PRESETS,
-  downloadPublicS3File,
-  downloadZenodoFile,
-  listPublicS3Bucket,
-  listZenodoRecordFiles,
-  resolvePublicS3DestPath,
-  searchZenodoRecords,
-} from "./connectors.ts";
-import { downloadOpenNeuroFile, listOpenNeuroDataset, searchOpenNeuro } from "./openneuro.ts";
+import { CURATED_S3_PRESETS } from "./s3-presets.ts";
 import {
   clearArchiveRangeCache,
   clearCvmfsDiskCache,
@@ -811,7 +800,8 @@ const bridge: NeurodeskBridge = {
     return loadSampleMni152(workspace);
   },
 
-  exportWorkspace(): Promise<ExportWorkspaceResult> {
+  async exportWorkspace(): Promise<ExportWorkspaceResult> {
+    const { exportWorkspaceArchive } = await import("./export.ts");
     return exportWorkspaceArchive(workspace);
   },
 
@@ -980,6 +970,7 @@ const bridge: NeurodeskBridge = {
   },
 
   async convertDicomInWorkspace(path: string, outputDir?: string): Promise<BridgeDicomResult> {
+    const { convertDicomInWorkspace } = await import("./dicom.ts");
     const releaseIn = trackBusyPath(path);
     const releaseOut = outputDir ? trackBusyPath(outputDir) : () => {};
     try {
@@ -990,8 +981,12 @@ const bridge: NeurodeskBridge = {
     }
   },
 
-  pickAndConvertDicoms(folderMode = true): Promise<BridgeDicomResult | undefined> {
-    return pickAndConvertLocalDicoms(workspace, folderMode);
+  async pickAndConvertDicoms(folderMode = true): Promise<BridgeDicomResult | undefined> {
+    // Open file picker synchronously inside user activation before lazy-importing dcm2niix converter.
+    const files = await pickLocalDicomFiles(folderMode);
+    if (!files.length) return undefined;
+    const { convertPickedLocalDicoms } = await import("./dicom.ts");
+    return convertPickedLocalDicoms(workspace, files);
   },
 
   async scanDicomBidsSource(sourceDir: string): Promise<BridgeDicomBidsScanResult> {
@@ -1057,11 +1052,13 @@ const bridge: NeurodeskBridge = {
     return guestUrl(port, path);
   },
 
-  searchOpenNeuro(query: string): Promise<BridgeOpenNeuroDataset[]> {
+  async searchOpenNeuro(query: string): Promise<BridgeOpenNeuroDataset[]> {
+    const { searchOpenNeuro } = await import("./openneuro.ts");
     return searchOpenNeuro(query);
   },
 
-  listOpenNeuroDataset(id: string, prefix?: string): Promise<BridgeOpenNeuroListing> {
+  async listOpenNeuroDataset(id: string, prefix?: string): Promise<BridgeOpenNeuroListing> {
+    const { listOpenNeuroDataset } = await import("./openneuro.ts");
     return listOpenNeuroDataset(id, undefined, prefix);
   },
 
@@ -1072,6 +1069,7 @@ const bridge: NeurodeskBridge = {
     onProgress?: (progress: BridgeConnectorProgress) => void,
     registerCancel?: (cancel: () => void) => void,
   ): Promise<string> {
+    const { downloadOpenNeuroFile } = await import("./openneuro.ts");
     const controller = new AbortController();
     registerCancel?.(() => controller.abort());
     const releaseBusy = trackBusyPath(`${id}/${relPath}`);
@@ -1089,7 +1087,8 @@ const bridge: NeurodeskBridge = {
     return CURATED_S3_PRESETS.map((p) => ({ ...p }));
   },
 
-  listPublicS3(bucketUrl: string, prefix = ""): Promise<BridgePublicS3Listing> {
+  async listPublicS3(bucketUrl: string, prefix = ""): Promise<BridgePublicS3Listing> {
+    const { listPublicS3Bucket } = await import("./connectors.ts");
     return listPublicS3Bucket(bucketUrl, prefix);
   },
 
@@ -1100,6 +1099,7 @@ const bridge: NeurodeskBridge = {
     onProgress?: (progress: BridgeConnectorProgress) => void,
     registerCancel?: (cancel: () => void) => void,
   ): Promise<string> {
+    const { downloadPublicS3File, resolvePublicS3DestPath } = await import("./connectors.ts");
     const controller = new AbortController();
     registerCancel?.(() => controller.abort());
     const busyTarget = resolvePublicS3DestPath(bucketUrl, key, destPath);
@@ -1142,11 +1142,13 @@ const bridge: NeurodeskBridge = {
     }
   },
 
-  searchZenodo(query: string): Promise<BridgeZenodoRecord[]> {
+  async searchZenodo(query: string): Promise<BridgeZenodoRecord[]> {
+    const { searchZenodoRecords } = await import("./connectors.ts");
     return searchZenodoRecords(query);
   },
 
-  listZenodoRecord(recordId: string): Promise<BridgeZenodoListing> {
+  async listZenodoRecord(recordId: string): Promise<BridgeZenodoListing> {
+    const { listZenodoRecordFiles } = await import("./connectors.ts");
     return listZenodoRecordFiles(recordId);
   },
 
@@ -1157,6 +1159,7 @@ const bridge: NeurodeskBridge = {
     onProgress?: (progress: BridgeConnectorProgress) => void,
     registerCancel?: (cancel: () => void) => void,
   ): Promise<string> {
+    const { downloadZenodoFile } = await import("./connectors.ts");
     const controller = new AbortController();
     registerCancel?.(() => controller.abort());
     const releaseBusy = trackBusyPath(`zenodo-${recordId}/${filename}`);
@@ -1170,7 +1173,8 @@ const bridge: NeurodeskBridge = {
     }
   },
 
-  inspectLocalBids(dirPath: string): Promise<BridgeBidsInspection> {
+  async inspectLocalBids(dirPath: string): Promise<BridgeBidsInspection> {
+    const { inspectLocalBids } = await import("./bids-check.ts");
     return inspectLocalBids(workspace, dirPath);
   },
 
@@ -1990,7 +1994,8 @@ mountButton.addEventListener("click", async () => {
 
 exportButton.addEventListener("click", () => {
   exportButton.disabled = true;
-  void exportWorkspaceArchive(workspace)
+  void import("./export.ts")
+    .then(({ exportWorkspaceArchive }) => exportWorkspaceArchive(workspace))
     .catch((error) => setRuntimeStatus(`Export failed: ${errorText(error)}`, "failed"))
     .finally(() => {
       exportButton.disabled = false;

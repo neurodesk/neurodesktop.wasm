@@ -182,25 +182,61 @@ persistItem.name = "Persist /data (OPFS)";
 persistItem.command = "neurodesk.togglePersistData";
 updatePersistStatus = () => {
   const st = opfs.state();
+  const lockFree = opfs.writerLockAvailable();
   if (!isOpfsSupported()) {
     persistItem.text = "$(database) /data: session";
     persistItem.tooltip = "OPFS persistence is unavailable in this browser.";
+    persistItem.command = "neurodesk.togglePersistData";
   } else if (st === "writing") {
     persistItem.text = "$(database) /data: OPFS";
     persistItem.tooltip = "Persisting /data in browser OPFS across reloads and views. Click to disable.";
+    persistItem.command = "neurodesk.togglePersistData";
+  } else if (st === "readonly" && lockFree) {
+    persistItem.text = "$(sync) /data: Reload & Take Lock";
+    persistItem.tooltip = "The other Neurodesk tab released the /data write lock. Click to reload this tab and resume saving.";
+    persistItem.command = "neurodesk.reloadTakeOpfsLock";
   } else if (st === "readonly") {
     persistItem.text = "$(lock) /data: read-only";
     persistItem.tooltip = "Another Neurodesk tab is saving /data (not saving in this tab). Close the other tab and reload this page to resume saving.";
+    persistItem.command = "neurodesk.togglePersistData";
   } else if (st === "error") {
     persistItem.text = "$(warning) /data: OPFS error";
     persistItem.tooltip = opfs.lastError() || "OPFS persistence encountered an error. Click to retry.";
+    persistItem.command = "neurodesk.togglePersistData";
   } else {
     persistItem.text = "$(database) /data: session";
     persistItem.tooltip = "Files in /data are session-only. Click to persist across reloads and views (OPFS).";
+    persistItem.command = "neurodesk.togglePersistData";
   }
 };
 updatePersistStatus();
 persistItem.show();
+
+vscode.commands.registerCommand("neurodesk.reloadTakeOpfsLock", async () => {
+  const free = await opfs.probeWriterLockAvailable();
+  updatePersistStatus();
+  if (!free) {
+    void vscode.window.showInformationMessage("Another Neurodesk tab still holds the /data OPFS write lock.");
+    return;
+  }
+  const dirtyCount = vscode.workspace.textDocuments.filter((doc) => doc.isDirty).length;
+  const note = dirtyCount > 0
+    ? ` You have ${dirtyCount} unsaved editor(s) — reloading will discard unsaved in-editor changes.`
+    : "";
+  const choice = await vscode.window.showWarningMessage(
+    `Reload VS Code to take the /data OPFS write lock and resume saving?${note}`,
+    { modal: true },
+    "Reload & Take Lock",
+  );
+  if (choice !== "Reload & Take Lock") return;
+  const stillFree = await opfs.probeWriterLockAvailable();
+  if (!stillFree) {
+    updatePersistStatus();
+    void vscode.window.showWarningMessage("Another tab re-acquired the /data OPFS write lock before reload.");
+    return;
+  }
+  location.reload();
+});
 
 if (pendingOpfsNotice) {
   void vscode.window.showWarningMessage(pendingOpfsNotice);
@@ -301,11 +337,25 @@ vscode.commands.registerCommand("neurodesk.manageStorage", async () => {
       : `${info.mlCacheEntries} (${formatSize(info.mlCacheBytes)}${mlUnknown})`;
 
     const items: (vscode.QuickPickItem & { action: string })[] = [
+      ...(info.writerLockAvailable
+        ? [{
+            label: "$(sync) Reload & Take /data OPFS Write Lock",
+            description: "Lock available",
+            detail: "The other tab closed. Reload VS Code to cleanly acquire the /data OPFS write lock.",
+            action: "reload-lock",
+          }]
+        : []),
       {
         label: "$(info) Storage Summary",
         description: `Quota: ${quotaText}`,
         detail: `OPFS /data: ${info.opfsFiles} file(s) (${formatSize(info.opfsBytes)}, ${info.opfsState}) · CVMFS: ${info.cvmfsObjects} obj (${formatSize(info.cvmfsBytes)}, budget ${budgetText}) · Saved .simg: ${completeCount} (${formatSize(savedBytes)}) · Range cache: ${info.archiveRangeEntries} · ML cache: ${mlSummary}`,
         action: "summary",
+      },
+      {
+        label: "$(folder-library) /data Space Breakdown & Targeted Cleanup…",
+        description: `${info.opfsFiles} file(s) · ${formatSize(info.opfsBytes)}`,
+        detail: "Inspect largest top-level files/folders in /data and safely delete individual entries.",
+        action: "usage",
       },
       {
         label: "$(gear) Set CVMFS LRU Cache Budget…",
@@ -356,6 +406,79 @@ vscode.commands.registerCommand("neurodesk.manageStorage", async () => {
       placeHolder: "Inspect usage, configure CVMFS budget/source, or clear caches",
     });
     if (!picked) return;
+
+    if (picked.action === "reload-lock") {
+      await vscode.commands.executeCommand("neurodesk.reloadTakeOpfsLock");
+      return;
+    }
+
+    if (picked.action === "usage") {
+      const { inspectWorkspaceUsage, deleteWorkspaceEntrySafe } = await import("../storage/workspace-usage.ts");
+      const dirtyBusyPaths = new Set<string>();
+      for (const doc of vscode.workspace.textDocuments) {
+        if (doc.isDirty && doc.uri.scheme === "file" && doc.uri.path.startsWith("/data/")) {
+          const rel = doc.uri.path.slice("/data/".length).replace(/^\/+|\/+$/g, "");
+          if (rel) dirtyBusyPaths.add(rel);
+        }
+      }
+      const usage = inspectWorkspaceUsage(workspace, {
+        maxResults: 25,
+        isReadonlyTab: opfs.isReadOnly(),
+        busyPaths: dirtyBusyPaths,
+      });
+      if (usage.entries.length === 0) {
+        void vscode.window.showInformationMessage(
+          usage.mountedFolders.length > 0
+            ? `/data has no in-memory entries (mounted host folders: ${usage.mountedFolders.join(", ")}).`
+            : "/data is currently empty.",
+        );
+        return;
+      }
+      const usageItems = usage.entries.map((entry) => ({
+        label: `${entry.isDir ? "$(folder)" : "$(file)"} ${entry.path}${entry.isDir ? "/" : ""}`,
+        description: `${formatSize(entry.bytes)} · ${entry.fileCount} file${entry.fileCount === 1 ? "" : "s"}`,
+        detail: entry.deletable
+          ? "Select to delete this entry from /data"
+          : `Protected: ${entry.reason ?? "Cannot delete"}`,
+        entry,
+      }));
+      const target = await vscode.window.showQuickPick(usageItems, {
+        title: `/data Space Breakdown (${formatSize(usage.totalBytes)}, ${usage.totalFiles} files${usage.truncated ? ", truncated" : ""})`,
+        placeHolder: "Pick a deletable entry to remove from /data (mounted folders & dirty editors are protected)",
+      });
+      if (!target) return;
+      if (!target.entry.deletable) {
+        void vscode.window.showWarningMessage(
+          `Cannot delete /data/${target.entry.path}: ${target.entry.reason ?? "protected entry"}.`,
+        );
+        return;
+      }
+      const confirm = await vscode.window.showWarningMessage(
+        `Delete /data/${target.entry.path}${target.entry.isDir ? "/" : ""} (${formatSize(target.entry.bytes)}, ${target.entry.fileCount} file(s))? This removes it from /data${opfs.isEnabled() ? " and persisted OPFS storage" : ""}.`,
+        { modal: true },
+        "Delete Entry",
+      );
+      if (confirm !== "Delete Entry") return;
+      const freshDirty = new Set<string>();
+      for (const doc of vscode.workspace.textDocuments) {
+        if (doc.isDirty && doc.uri.scheme === "file" && doc.uri.path.startsWith("/data/")) {
+          const rel = doc.uri.path.slice("/data/".length).replace(/^\/+|\/+$/g, "");
+          if (rel) freshDirty.add(rel);
+        }
+      }
+      const res = await deleteWorkspaceEntrySafe(workspace, {
+        path: target.entry.path,
+        expectedBytes: target.entry.bytes,
+        expectedMtimeMs: target.entry.mtimeMs,
+        isReadonlyTab: opfs.isReadOnly(),
+        busyPaths: freshDirty,
+      });
+      files.touched();
+      void vscode.window.showInformationMessage(
+        `Deleted /data/${res.path} (freed ${formatSize(res.freedBytes)}).`,
+      );
+      return;
+    }
 
     if (picked.action === "summary") {
       void vscode.window.showInformationMessage(

@@ -10,6 +10,7 @@ import {
   type CohortSummaryResult,
 } from "./cohort-engine";
 import { buildCohortAnalysisNotebook } from "./cohort-notebook";
+import { buildCohortReportHtml } from "./cohort-report";
 import {
   checkOverlayGeometry,
   classifyOverlayRule,
@@ -59,6 +60,7 @@ class CohortWorkbenchWidget extends Widget {
   private readonly _runBtn: HTMLButtonElement;
   private readonly _cancelBtn: HTMLButtonElement;
   private readonly _exportTsvBtn: HTMLButtonElement;
+  private readonly _exportHtmlBtn: HTMLButtonElement;
   private readonly _openNbBtn: HTMLButtonElement;
   private readonly _statusEl: HTMLDivElement;
   private readonly _warningsEl: HTMLDivElement;
@@ -118,7 +120,15 @@ class CohortWorkbenchWidget extends Widget {
       new Option("Non-zero voxels (whole brain)", "nonzero_voxels"),
       new Option("All finite voxels", "all_voxels"),
       new Option("Auto-paired *_mask / *_dseg / *_probseg", "paired_mask"),
+      new Option("All *_dseg labels (parcellation)", "dseg_all_labels"),
     );
+    this._maskModeSelect.addEventListener("change", () => {
+      const isAll = this._maskModeSelect.value === "dseg_all_labels";
+      this._labelInput.disabled = isAll;
+      this._labelInput.title = isAll
+        ? "Disabled in All-Labels mode (every observed positive integer label is emitted)"
+        : "Integer label ID for *_dseg masks (0 = all non-zero labels)";
+    });
 
     this._suffixInput = document.createElement("input");
     this._suffixInput.type = "text";
@@ -194,6 +204,15 @@ class CohortWorkbenchWidget extends Widget {
     this._exportTsvBtn.disabled = true;
     this._exportTsvBtn.addEventListener("click", () => void this._exportTsv());
 
+    this._exportHtmlBtn = document.createElement("button");
+    this._exportHtmlBtn.type = "button";
+    this._exportHtmlBtn.textContent = "Export HTML Report";
+    this._exportHtmlBtn.setAttribute("data-testid", "nd-cohort-export-html");
+    this._exportHtmlBtn.title = "Export a script-free CSP-hardened cohort_report.html into /data";
+    this._exportHtmlBtn.style.cssText = BTN_CSS;
+    this._exportHtmlBtn.disabled = true;
+    this._exportHtmlBtn.addEventListener("click", () => void this._exportHtml());
+
     this._openNbBtn = document.createElement("button");
     this._openNbBtn.type = "button";
     this._openNbBtn.textContent = "Open Group Notebook";
@@ -202,7 +221,7 @@ class CohortWorkbenchWidget extends Widget {
     this._openNbBtn.disabled = true;
     this._openNbBtn.addEventListener("click", () => void this._openGroupNotebook());
 
-    row2.append(this._exportTsvBtn, this._openNbBtn);
+    row2.append(this._exportTsvBtn, this._exportHtmlBtn, this._openNbBtn);
     top.append(row2);
 
     this._statusEl = document.createElement("div");
@@ -260,6 +279,7 @@ class CohortWorkbenchWidget extends Widget {
     this._runBtn.disabled = true;
     this._cancelBtn.hidden = false;
     this._exportTsvBtn.disabled = true;
+    this._exportHtmlBtn.disabled = true;
     this._openNbBtn.disabled = true;
     this._lastExportedTsvPath = undefined;
     this._warningsEl.style.display = "none";
@@ -294,15 +314,20 @@ class CohortWorkbenchWidget extends Widget {
       this._lastResult = res;
       this._renderResult(res);
       this._exportTsvBtn.disabled = res.rows.length === 0;
+      this._exportHtmlBtn.disabled = res.rows.length === 0;
       this._openNbBtn.disabled = res.rows.length === 0;
+      const rowNote = res.rows.length !== res.totalScans ? ` (${res.rows.length} ROI rows)` : "";
       this._statusEl.textContent =
-        `Cohort summary: ${res.rows.length} scan(s) · ${res.includedCount} included · ${res.excludedCount} excluded` +
+        `Cohort summary: ${res.totalScans} scan(s) · ${res.includedScans} included · ${res.excludedScans} excluded${rowNote}` +
         (res.cancelled ? " (cancelled)" : "");
       this.node.dataset.cohortState = JSON.stringify({
         root: res.root,
         total: res.rows.length,
+        totalScans: res.totalScans,
         included: res.includedCount,
+        includedScans: res.includedScans,
         excluded: res.excludedCount,
+        excludedScans: res.excludedScans,
         warnings: res.warnings.length,
         cancelled: res.cancelled,
       });
@@ -318,6 +343,7 @@ class CohortWorkbenchWidget extends Widget {
         this._cancelBtn.hidden = true;
         if (this._lastResult && this._lastResult.rows.length > 0) {
           this._exportTsvBtn.disabled = false;
+          this._exportHtmlBtn.disabled = false;
           this._openNbBtn.disabled = false;
         }
       }
@@ -338,6 +364,10 @@ class CohortWorkbenchWidget extends Widget {
       return;
     }
 
+    const includeRoiCols =
+      res.maskMode === "dseg_all_labels" ||
+      res.roiLabel > 0 ||
+      res.rows.some((r) => r.roiLabel !== undefined);
     const table = document.createElement("table");
     table.style.cssText =
       "width:100%;border-collapse:collapse;font-size:11px;font-family:var(--jp-code-font-family);";
@@ -346,6 +376,7 @@ class CohortWorkbenchWidget extends Widget {
     const cols = [
       "Participant",
       "Scan",
+      ...(includeRoiCols ? ["ROI Label", "ROI Name"] : []),
       "QC",
       "Included",
       "Vol (mm³)",
@@ -373,6 +404,9 @@ class CohortWorkbenchWidget extends Widget {
       const vals = [
         r.participantId || "—",
         r.scanPath,
+        ...(includeRoiCols
+          ? [r.roiLabel !== undefined ? String(r.roiLabel) : "n/a", r.roiName || ""]
+          : []),
         r.qcStatus,
         r.included ? "yes" : "no",
         fmt(r.volumeMm3, 1),
@@ -383,16 +417,67 @@ class CohortWorkbenchWidget extends Widget {
         ...res.participantsColumns.map((k) => r.participants[k] || "n/a"),
         r.excludedReason || "",
       ];
-      for (const v of vals) {
+      vals.forEach((v, colIdx) => {
         const td = document.createElement("td");
-        td.textContent = v;
         td.style.cssText = "padding:4px 7px;border-bottom:1px solid var(--jp-border-color2);white-space:nowrap;";
+        if (colIdx === 1 && v) {
+          const btn = document.createElement("button");
+          btn.type = "button";
+          btn.textContent = v;
+          btn.title = `Open /data/${v} in NiiVue`;
+          btn.setAttribute("data-testid", "nd-cohort-open-scan");
+          btn.style.cssText =
+            "background:none;border:none;padding:0;color:var(--jp-brand-color1);text-decoration:underline;cursor:pointer;font:inherit;";
+          btn.addEventListener("click", () => void this._openScanInViewer(v, res.root));
+          td.append(btn);
+        } else {
+          td.textContent = v;
+        }
         tr.append(td);
-      }
+      });
       tbody.append(tr);
     }
     table.append(thead, tbody);
     this._tableHost.append(table);
+  }
+
+  private async _openScanInViewer(scanPath: string, cohortRoot: string): Promise<void> {
+    const clean = scanPath.replace(/^\/+|\/+$/g, "");
+    const cleanRoot = cohortRoot.replace(/^\/+|\/+$/g, "");
+    if (
+      !clean ||
+      clean.includes("\0") ||
+      clean.includes("\\") ||
+      clean.split("/").some((seg) => seg === "" || seg === "." || seg === "..")
+    ) {
+      return;
+    }
+    if (cleanRoot && clean !== cleanRoot && !clean.startsWith(`${cleanRoot}/`)) {
+      return;
+    }
+    try {
+      await this._app.commands.execute("docmanager:open", { path: clean });
+    } catch (err) {
+      void showErrorMessage("Open Scan Failed", errorMessage(err));
+    }
+  }
+
+  private async _exportHtml(): Promise<string | undefined> {
+    if (!this._lastResult || this._running) return undefined;
+    try {
+      const bridge = getBridge();
+      const html = buildCohortReportHtml(this._lastResult);
+      const outPath = this._lastResult.root
+        ? `${this._lastResult.root}/cohort_report.html`
+        : "cohort_report.html";
+      await bridge.write(outPath, new TextEncoder().encode(html));
+      await this._app.commands.execute("filebrowser:refresh").catch(() => {});
+      this._statusEl.textContent = `Exported script-free HTML report to /data/${outPath}.`;
+      return outPath;
+    } catch (err) {
+      void showErrorMessage("Export HTML Report Failed", errorMessage(err));
+      return undefined;
+    }
   }
 
   private async _exportTsv(): Promise<string | undefined> {

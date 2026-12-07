@@ -1,11 +1,13 @@
-import type { RobustWindowRange, RoiStats, VoxelTimeSeries } from "./analysis.ts";
+import type { GlobalFmriQcResult, RobustWindowRange, RoiStats, VoxelTimeSeries } from "./analysis.ts";
 import type { NiivueSceneBookmark } from "./atlas.ts";
+import type { DwiInspectionResult } from "./dwi.ts";
 import type { CrosshairSyncBus } from "./sync.ts";
 import { createNiivueViewer, type NiivueController, type NiivueLayerSpec, type NiivueOpenSpec, type NiivueState } from "./view.ts";
 import "./style.css";
 
 interface BridgeLike extends Partial<CrosshairSyncBus> {
   read(path: string): Promise<Uint8Array>;
+  stat?(path: string): Promise<{ size: number }>;
   write?(path: string, bytes: Uint8Array): Promise<void>;
   unique?(dir: string, name: string): Promise<string>;
   list(path: string): Promise<{ name: string; path: string; dir: boolean }[]>;
@@ -46,6 +48,7 @@ function open(spec: NiivueOpenSpec): void {
       if (!bridge) throw new Error("Neurodesk workspace bridge is not available.");
       return bridge.read(path);
     },
+    statFile: bridge?.stat ? (path: string) => bridge.stat!(path) : undefined,
     writeFile: bridge?.write
       ? async (path: string, bytes: Uint8Array) => {
           await bridge.write!(path, bytes);
@@ -140,6 +143,8 @@ declare global {
       getMultiLabelRoiStats: () => RoiStats[];
       runQuickOp: (op: "smooth2mm" | "otsuMask" | "inm1000") => Promise<{ outputPath: string; bytes: number }>;
       getTimeSeries: (voxRAS?: [number, number, number]) => VoxelTimeSeries | undefined;
+      computeFmriQc: () => Promise<GlobalFmriQcResult | undefined>;
+      getDwiInspection: () => DwiInspectionResult | undefined;
       setCrosshairSync: (enabled: boolean) => void;
       setCrosshairMM: (mm: [number, number, number]) => void;
       setVoxel: (voxRAS: [number, number, number]) => void;
@@ -180,6 +185,11 @@ window.ndViewer = {
     return controller.runQuickOp(op);
   },
   getTimeSeries: (vox) => controller?.getTimeSeries(vox),
+  computeFmriQc: () => {
+    if (!controller) return Promise.resolve(undefined);
+    return controller.computeFmriQc();
+  },
+  getDwiInspection: () => controller?.getDwiInspection(),
   setCrosshairSync: (enabled) => controller?.setCrosshairSync(enabled),
   setCrosshairMM: (mm) => controller?.setCrosshairMM(mm),
   setVoxel: (vox) => controller?.setVoxel(vox),

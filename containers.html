@@ -14,9 +14,14 @@
           <span>Persist /data</span>
         </label>
         <span id="persist-note" class="muted" hidden></span>
+        <button id="persist-reload" class="persist-reload" type="button" hidden title="Another tab released the /data OPFS write lock. Reload to take ownership and resume saving.">Reload &amp; Take Lock</button>
         <details id="storage-menu" class="storage-menu">
           <summary>Storage</summary>
           <div class="storage-popover">
+            <div id="storage-lock-banner" class="storage-lock-banner" hidden>
+              <span>Another tab closed — /data write lock is free.</span>
+              <button id="storage-reload-lock" type="button">Reload &amp; Take Lock</button>
+            </div>
             <div id="storage-summary" class="muted">Loading storage stats…</div>
             <label class="storage-row">
               <span>CVMFS budget</span>
@@ -42,6 +47,11 @@
               <button id="storage-clear-opfs" type="button">Clear /data OPFS</button>
             </div>
             <div id="storage-note" class="muted" hidden></div>
+            <div class="storage-saved-head">
+              <strong>/data Space Breakdown</strong>
+              <span id="storage-usage-total" class="muted"></span>
+            </div>
+            <div id="storage-usage-list" class="storage-saved-list"></div>
             <div class="storage-saved-head">
               <strong>Saved container images</strong>
               <span class="muted">Used on next prepare</span>
