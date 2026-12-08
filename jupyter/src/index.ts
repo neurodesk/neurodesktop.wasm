@@ -7,6 +7,7 @@ import {
   neurodeskBidsPlugin,
   neurodeskCohortPlugin,
   neurodeskDicomBidsPlugin,
+  neurodeskDisplayPlugin,
   neurodeskEegPlugin,
   neurodeskFormsPlugin,
   neurodeskGitPlugin,
@@ -41,6 +42,7 @@ const plugins: (ServiceManagerPlugin<unknown> | JupyterFrontEndPlugin<unknown>)[
   neurodeskQcGalleryPlugin,
   neurodeskCohortPlugin,
   neurodeskWebappsPlugin,
+  neurodeskDisplayPlugin,
 ];
 
 export default plugins;

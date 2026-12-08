@@ -17,7 +17,7 @@ runs:
         python-version: "3.12"
     - name: Install Playwright and pytest
       shell: bash
-      run: pip install "playwright==${{ inputs.playwright-version }}" "pytest==${{ inputs.pytest-version }}"
+      run: pip install --retries 5 --timeout 30 "playwright==${{ inputs.playwright-version }}" "pytest==${{ inputs.pytest-version }}"
     - name: Cache Playwright Chromium
       id: pw-cache
       uses: actions/cache@v4
@@ -26,9 +26,4 @@ runs:
         key: playwright-${{ runner.os }}-${{ runner.arch }}-${{ inputs.playwright-version }}
     - name: Install Playwright Chromium
       shell: bash
-      run: |
-        if [ "${{ steps.pw-cache.outputs.cache-hit }}" != "true" ]; then
-          python -m playwright install chromium --with-deps
-        else
-          python -m playwright install-deps chromium
-        fi
+      run: bash scripts/ci/ensure-playwright-chromium.sh --cache-hit "${{ steps.pw-cache.outputs.cache-hit }}"

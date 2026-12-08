@@ -1,11 +1,24 @@
 import type { WorkerKernel } from "unkernel/web";
 import type { XServer, XWindow } from "../container/xserver.ts";
-import { attachDesktop } from "../display.ts";
+import { attachDesktop, desktopSize } from "../display.ts";
 import type { View } from "./viewers.ts";
+
+export type DisplayScaleMode = "fit" | "1:1";
 
 export interface DisplayView extends View {
   /** Shows a line of status in the bar (empty: the window list). */
   status(text: string): void;
+  getScaleMode(): DisplayScaleMode;
+  setScaleMode(mode: DisplayScaleMode): void;
+  refreshStatus(): void;
+}
+
+export interface DisplayViewOptions {
+  onStop?: () => Promise<void>;
+  onRestart?: () => Promise<void>;
+  onPasteText?: (text: string) => Promise<void>;
+  onNotify?: (message: string, kind?: "info" | "error") => void;
+  onClose?: () => void;
 }
 
 export type WindowPollMode = "active" | "background" | "paused";
@@ -142,23 +155,140 @@ export function createWindowPoller(options: WindowPollerOptions): WindowPoller {
   };
 }
 
+function openPasteDialog(
+  onSubmit: (text: string) => Promise<void>,
+  onNotify?: (msg: string, kind?: "info" | "error") => void,
+): void {
+  const dialog = document.createElement("dialog");
+  dialog.className = "ask display-paste-dialog";
+  dialog.dataset.testid = "display-paste-dialog";
+
+  const heading = document.createElement("p");
+  heading.textContent = "Paste text into the focused X11 window (typed via xdotool; max 32 KiB):";
+
+  const textarea = document.createElement("textarea");
+  textarea.rows = 4;
+  textarea.placeholder = "Enter or paste text to send to the focused GUI window…";
+  textarea.dataset.testid = "display-paste-input";
+  textarea.style.cssText =
+    "width:100%;min-width:280px;box-sizing:border-box;margin:6px 0 10px;padding:6px 8px;font-family:var(--mono, monospace);font-size:12px;";
+
+  const buttons = document.createElement("div");
+  buttons.className = "ask-buttons";
+
+  const readClip = document.createElement("button");
+  readClip.type = "button";
+  readClip.textContent = "Read Clipboard";
+  readClip.dataset.testid = "display-paste-read-clipboard";
+  readClip.addEventListener("click", () => {
+    void (async () => {
+      try {
+        if (!navigator.clipboard?.readText) {
+          onNotify?.("Clipboard read API is unavailable in this browser; paste manually into the box.", "info");
+          return;
+        }
+        textarea.value = await navigator.clipboard.readText();
+        textarea.focus();
+      } catch (err) {
+        onNotify?.(`Clipboard read blocked: ${err instanceof Error ? err.message : String(err)}`, "info");
+      }
+    })();
+  });
+
+  const cancel = document.createElement("button");
+  cancel.type = "button";
+  cancel.textContent = "Cancel";
+
+  const submit = document.createElement("button");
+  submit.type = "button";
+  submit.className = "primary";
+  submit.textContent = "Type into X11";
+  submit.dataset.testid = "display-paste-submit";
+
+  const close = () => {
+    if (dialog.open) dialog.close();
+    dialog.remove();
+  };
+
+  cancel.addEventListener("click", close);
+  submit.addEventListener("click", () => {
+    const text = textarea.value;
+    close();
+    if (!text) return;
+    void onSubmit(text).catch((err) => {
+      onNotify?.(`Paste into X11 failed: ${err instanceof Error ? err.message : String(err)}`, "error");
+    });
+  });
+  dialog.addEventListener("cancel", (ev) => {
+    ev.preventDefault();
+    close();
+  });
+  dialog.addEventListener("click", (ev) => {
+    if (ev.target === dialog) close();
+  });
+
+  buttons.append(readClip, cancel, submit);
+  dialog.append(heading, textarea, buttons);
+  document.body.append(dialog);
+  if (typeof dialog.showModal === "function") dialog.showModal();
+  textarea.focus();
+}
+
 /**
- * The X screen of the container runtime in a tab: the kernel's display (its
- * GPU scanout where there is one) on a canvas, with keyboard, mouse, wheel
- * and resize, as on the desktop page.
+ * The X screen of the container runtime in a tab or overlay: the kernel's display
+ * (its GPU scanout where there is one) on a canvas, with keyboard, mouse, wheel,
+ * Fit/1:1 HiDPI scaling, fullscreen, clipboard paste helper, and Stop/Restart X11 controls.
  */
 export function displayView(
   vm: WorkerKernel,
   x: XServer,
   onWindows: (windows: XWindow[]) => void,
+  options: DisplayViewOptions = {},
 ): DisplayView {
   const element = document.createElement("div");
   element.className = "panel display-panel";
+  element.dataset.testid = "display-panel";
+
   const bar = document.createElement("div");
-  bar.className = "panel-bar";
+  bar.className = "panel-bar display-bar";
+
   const note = document.createElement("code");
+  note.className = "display-status";
+  note.dataset.testid = "display-status";
   note.textContent = "Starting the X server…";
-  bar.append(note);
+
+  const controls = document.createElement("div");
+  controls.className = "display-controls";
+
+  const makeBtn = (label: string, title: string, testId: string): HTMLButtonElement => {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.textContent = label;
+    btn.title = title;
+    btn.dataset.testid = testId;
+    return btn;
+  };
+
+  const scaleBtn = makeBtn("Fit", "Toggle Fit to pane vs 1:1 HiDPI pixel scaling", "display-scale-toggle");
+  scaleBtn.setAttribute("aria-pressed", "false");
+
+  const fullscreenBtn = makeBtn("Fullscreen", "Toggle fullscreen X11 display", "display-fullscreen");
+  fullscreenBtn.setAttribute("aria-pressed", "false");
+
+  const copyEnvBtn = makeBtn("Copy DISPLAY", "Copy DISPLAY=:0 to clipboard", "display-copy-env");
+  const pasteBtn = makeBtn("Paste…", "Type text into the focused X11 window", "display-paste");
+  const restartBtn = makeBtn("Restart X11", "Cleanly stop and restart the X server", "display-restart");
+  const stopBtn = makeBtn("Stop X11", "Stop Xorg/Openbox and release desktop image mounts", "display-stop");
+
+  controls.append(scaleBtn, fullscreenBtn, copyEnvBtn, pasteBtn, restartBtn, stopBtn);
+  if (options.onClose) {
+    const closeBtn = makeBtn("×", "Close Display overlay", "display-close");
+    closeBtn.addEventListener("click", () => options.onClose?.());
+    controls.append(closeBtn);
+  }
+
+  bar.append(note, controls);
+
   const host = document.createElement("div");
   host.className = "display-host";
   const canvas = document.createElement("canvas");
@@ -168,24 +298,160 @@ export function displayView(
   host.append(canvas);
   element.append(bar, host);
 
-  const session = new AbortController();
-  attachDesktop(vm, canvas, session.signal, { resized: (signal) => x.resized(signal) });
-
+  let scaleMode: DisplayScaleMode = "fit";
   let statusText = "";
   let windows: XWindow[] = [];
   let tabActive = true;
+  let lifecycleBusy = false;
+
+  const session = new AbortController();
+  const desktop = attachDesktop(vm, canvas, session.signal, {
+    resized: (signal) => x.resized(signal),
+    size: (h) => desktopSize(h, { scaleMode }),
+  });
+
+  const syncControlStates = () => {
+    const running = x.running;
+    const isStopped = x.state === "stopped";
+    pasteBtn.disabled = !running || lifecycleBusy;
+    stopBtn.disabled = (!running && x.state !== "starting") || lifecycleBusy;
+    restartBtn.disabled = isStopped || lifecycleBusy;
+  };
 
   const render = () => {
+    syncControlStates();
+    const mib = typeof x.imageMiB === "function" ? x.imageMiB() : 0;
+    const mibSuffix = mib > 0 ? ` · ${mib} MiB` : "";
     if (statusText) {
       note.textContent = statusText;
     } else if (!x.running) {
-      note.textContent = "The X server starts with the first graphical app.";
+      note.textContent =
+        x.state === "starting"
+          ? "Starting the X server…"
+          : "X11 idle · starts with the first graphical app or Restart X11";
     } else {
       note.textContent = windows.length
-        ? `DISPLAY=:0 · ${windows.map((window) => window.title || window.id).join(" · ")}`
-        : "DISPLAY=:0 · no windows yet: launch an app, or start one from the terminal";
+        ? `DISPLAY=:0${mibSuffix} · ${windows.map((window) => window.title || window.id).join(" · ")}`
+        : `DISPLAY=:0${mibSuffix} · no windows yet: launch an app, or start one from the terminal`;
     }
   };
+
+  const setScaleMode = (next: DisplayScaleMode) => {
+    scaleMode = next;
+    const isNative = next === "1:1";
+    host.classList.toggle("scale-native", isNative);
+    scaleBtn.textContent = isNative ? "1:1" : "Fit";
+    scaleBtn.setAttribute("aria-pressed", String(isNative));
+    desktop.requestResize();
+  };
+
+  scaleBtn.addEventListener("click", () => {
+    setScaleMode(scaleMode === "fit" ? "1:1" : "fit");
+    canvas.focus();
+  });
+
+  const syncFullscreen = () => {
+    const active = typeof document !== "undefined" && document.fullscreenElement === element;
+    fullscreenBtn.textContent = active ? "Exit Fullscreen" : "Fullscreen";
+    fullscreenBtn.setAttribute("aria-pressed", String(active));
+    desktop.requestResize();
+  };
+
+  const exitFullscreenIfActive = () => {
+    if (typeof document !== "undefined" && document.fullscreenElement === element) {
+      void document.exitFullscreen?.().catch(() => {});
+    }
+  };
+
+  fullscreenBtn.addEventListener("click", () => {
+    if (typeof document !== "undefined" && document.fullscreenElement === element) {
+      exitFullscreenIfActive();
+    } else if (typeof element.requestFullscreen === "function") {
+      void element.requestFullscreen().catch((err) => {
+        options.onNotify?.(`Fullscreen unavailable: ${err instanceof Error ? err.message : String(err)}`, "info");
+      });
+    } else {
+      options.onNotify?.("Fullscreen is not supported in this browser.", "info");
+    }
+  });
+
+  copyEnvBtn.addEventListener("click", () => {
+    void (async () => {
+      try {
+        if (!navigator.clipboard?.writeText) {
+          options.onNotify?.("DISPLAY=:0 (clipboard API unavailable)", "info");
+          return;
+        }
+        await navigator.clipboard.writeText("DISPLAY=:0");
+        options.onNotify?.("Copied DISPLAY=:0 to clipboard.", "info");
+      } catch (err) {
+        options.onNotify?.(`Could not copy DISPLAY=:0: ${err instanceof Error ? err.message : String(err)}`, "info");
+      }
+    })();
+  });
+
+  pasteBtn.addEventListener("click", () => {
+    if (!x.running) return;
+    openPasteDialog(
+      async (text) => {
+        if (options.onPasteText) {
+          await options.onPasteText(text);
+        } else {
+          await x.pasteText(text, session.signal);
+        }
+        options.onNotify?.(`Typed ${text.length} character(s) into X11.`, "info");
+        canvas.focus();
+      },
+      options.onNotify,
+    );
+  });
+
+  stopBtn.addEventListener("click", () => {
+    if (lifecycleBusy) return;
+    lifecycleBusy = true;
+    statusText = "Stopping X11…";
+    render();
+    void (async () => {
+      try {
+        if (options.onStop) await options.onStop();
+        else await x.stop();
+        windows = [];
+        onWindows([]);
+        statusText = "";
+        options.onNotify?.("Stopped X11 server.", "info");
+      } catch (err) {
+        statusText = `Stop X11 failed: ${err instanceof Error ? err.message : String(err)}`;
+        options.onNotify?.(statusText, "error");
+      } finally {
+        lifecycleBusy = false;
+        render();
+      }
+    })();
+  });
+
+  restartBtn.addEventListener("click", () => {
+    if (lifecycleBusy) return;
+    lifecycleBusy = true;
+    statusText = "Restarting X11…";
+    render();
+    void (async () => {
+      try {
+        windows = [];
+        onWindows([]);
+        if (options.onRestart) await options.onRestart();
+        else await x.restart();
+        statusText = "";
+        options.onNotify?.("Restarted X11 server.", "info");
+        canvas.focus();
+      } catch (err) {
+        statusText = `Restart X11 failed: ${err instanceof Error ? err.message : String(err)}`;
+        options.onNotify?.(statusText, "error");
+      } finally {
+        lifecycleBusy = false;
+        render();
+      }
+    })();
+  });
 
   const syncPollMode = () => {
     if (document.hidden) poller.setMode("paused");
@@ -204,6 +470,7 @@ export function displayView(
   });
 
   document.addEventListener("visibilitychange", syncPollMode, { signal: session.signal });
+  document.addEventListener("fullscreenchange", syncFullscreen, { signal: session.signal });
 
   render();
 
@@ -213,17 +480,23 @@ export function displayView(
       statusText = text;
       render();
     },
+    getScaleMode: () => scaleMode,
+    setScaleMode,
+    refreshStatus: () => render(),
     focus: () => canvas.focus(),
     shown: () => {
       tabActive = true;
       syncPollMode();
+      render();
       canvas.focus();
     },
     hidden: () => {
       tabActive = false;
+      exitFullscreenIfActive();
       syncPollMode();
     },
     dispose: () => {
+      exitFullscreenIfActive();
       poller.dispose();
       session.abort();
     },

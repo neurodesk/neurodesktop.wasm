@@ -7,7 +7,6 @@ import {
 } from "@jupyterlab/docregistry";
 import { Widget } from "@lumino/widgets";
 import { DRIVE_NAME, errorMessage, getBridge } from "./bridge.ts";
-import { buildEegAnalysisNotebook } from "./eeg-notebook.ts";
 import {
   deriveBidsChannelsPath,
   deriveBidsEventsPath,
@@ -19,51 +18,23 @@ import {
 } from "./eeg-bids-models.ts";
 import {
   buildChannelDerivations,
-  chooseWelchNperseg,
-  computeErpDifference,
-  computeErpTopomapGrid,
-  computeStftSpectrogram,
-  computeTopomapGrid,
-  computeWelchPsd,
   ELECTRODE_2D_COORDS,
   extractBadIntervals,
   isBadEventLabel,
-  maskSegmentsWithBadIntervals,
-  MAX_ERP_EPOCHS,
   parseElectrodeLabel,
-  TOPOMAP_BANDS,
   type BadTimeInterval,
   type ChannelDerivation,
   type EegFilterConfig,
   type EegMontageMode,
-  type ErpDifferenceResult,
-  type ErpResult,
-  type ErpTopomapGridResult,
-  type ErspResult,
-  type JointMultiChannelErpResult,
-  type StftSpectrogramResult,
-  type TopomapGridResult,
-  type WelchPsdResult,
 } from "./eeg-dsp.ts";
 import { openEegRecording, type EegMarker, type EegRecording, type EegSegment } from "./eeg-parsers.ts";
 import {
-  renderBandTopomapCanvas,
   renderEegTracesCanvas,
-  renderErpCanvas,
-  renderErspCanvas,
-  renderStftCanvas,
-  renderWelchPsdCanvas,
   type DisplayMarker,
 } from "./eeg-render.ts";
 import {
-  buildAnalysisCsvPayload,
-  buildErpTopomapSlice,
   collectGoodMappedTopoChannels,
-  collectStimulusEvents,
   computeCarPoolIndices,
-  computeConditionErpFromRecording,
-  computeConditionErspFromRecording,
-  extractJointMultiChannelErp,
   type MappedTopoChannel,
 } from "./eeg-analysis.ts";
 import { loadEegWindow, type RenderedChannelStats } from "./eeg-window.ts";
@@ -75,9 +46,10 @@ import {
 } from "./eeg-bids-ui.ts";
 import {
   buildEegViewerDom,
-  type AnalysisDrawerMode,
   type MarkerSourceMode,
 } from "./eeg-viewer-dom.ts";
+import { EegAnalysisController } from "./eeg-viewer-analysis.ts";
+import { openEegAnalysisNotebook } from "./eeg-viewer-notebook.ts";
 
 const FACTORY_NAME = "Neurodesk EEG Viewer";
 const MODEL_NAME = "neurodesk-eeg-model";
@@ -110,11 +82,6 @@ export class EegViewerWidget extends Widget {
   private readonly _lpSelect: HTMLSelectElement;
   private readonly _notchSelect: HTMLSelectElement;
   private readonly _markerSourceSelect: HTMLSelectElement;
-  private readonly _psdToggleBtn: HTMLButtonElement;
-  private readonly _stftToggleBtn: HTMLButtonElement;
-  private readonly _topoToggleBtn: HTMLButtonElement;
-  private readonly _erpToggleBtn: HTMLButtonElement;
-  private readonly _erspToggleBtn: HTMLButtonElement;
   private readonly _excludeBadCb: HTMLInputElement;
   private readonly _excludeBadLabel: HTMLSpanElement;
   private readonly _editEventsBtn: HTMLButtonElement;
@@ -123,20 +90,7 @@ export class EegViewerWidget extends Widget {
   private readonly _pageEl: HTMLSpanElement;
   private readonly _timeInput: HTMLInputElement;
   private readonly _canvas: HTMLCanvasElement;
-  private readonly _psdDrawer: HTMLDivElement;
-  private readonly _drawerTitleEl: HTMLElement;
   private readonly _psdChannelSelect: HTMLSelectElement;
-  private readonly _topoBandSelect: HTMLSelectElement;
-  private readonly _erpTrialSelect: HTMLSelectElement;
-  private readonly _erpCompareSelect: HTMLSelectElement;
-  private readonly _erpRejectSelect: HTMLSelectElement;
-  private readonly _erpTopoBtn: HTMLButtonElement;
-  private readonly _erpTopoSourceSelect: HTMLSelectElement;
-  private readonly _erpTopoLatencyInput: HTMLInputElement;
-  private readonly _erpTopoLatencyLabel: HTMLSpanElement;
-  private readonly _analysisCsvBtn: HTMLButtonElement;
-  private readonly _psdMetaEl: HTMLSpanElement;
-  private readonly _psdCanvas: HTMLCanvasElement;
   private readonly _eventsDrawer: HTMLDivElement;
   private readonly _eventsStatusEl: HTMLSpanElement;
   private readonly _eventOnsetInput: HTMLInputElement;
@@ -150,6 +104,7 @@ export class EegViewerWidget extends Widget {
   private readonly _channelsSaveBtn: HTMLButtonElement;
   private readonly _channelsListEl: HTMLDivElement;
   private readonly _resizeObs: ResizeObserver;
+  private readonly _analysis: EegAnalysisController;
 
   private _recording: EegRecording | undefined;
   private _bidsEvents: ParsedBidsEvent[] = [];
@@ -177,34 +132,7 @@ export class EegViewerWidget extends Widget {
   private _lastMarkers: DisplayMarker[] = [];
   private _lastWindowMarkers: EegMarker[] = [];
   private _lastStats: RenderedChannelStats[] = [];
-  private _psdOpen = false;
-  private _analysisMode: AnalysisDrawerMode = "none";
-  private _psdChannelId = "";
-  private _topoBandId = "alpha";
-  private _erpTrialType = "";
-  private _erpCompareTrialType = "";
-  private _erpRejectUv = 150;
-  private _lastPsd: WelchPsdResult | undefined;
-  private _lastPsdMeta: { channelLabel: string } | undefined;
-  private _lastStft: StftSpectrogramResult | undefined;
-  private _lastTopomap: TopomapGridResult | undefined;
-  private _lastErp: ErpResult | undefined;
-  private _lastErpB: ErpResult | undefined;
-  private _lastErpDiff: ErpDifferenceResult | undefined;
-  private _lastErpMeta: { channelLabel: string; conditionALabel: string; conditionBLabel?: string } | undefined;
-  private _lastErsp: ErspResult | undefined;
-  private _lastErspMeta: { channelLabel: string; conditionLabel: string } | undefined;
   private _excludeBadSegments = true;
-  private readonly _erpCache = new Map<string, ErpResult>();
-  private readonly _erspCache = new Map<string, ErspResult>();
-  private readonly _erpTopoCache = new Map<string, JointMultiChannelErpResult>();
-  private _erpTopoEnabled = false;
-  private _erpTopoSource: "a" | "b" | "diff" = "a";
-  private _erpTopoLatencyMs = 0;
-  private _erpTopoLatencyUserPinned = false;
-  private _lastJointErpA: JointMultiChannelErpResult | undefined;
-  private _lastJointErpB: JointMultiChannelErpResult | undefined;
-  private _lastErpTopomap: ErpTopomapGridResult | undefined;
   private _bidsEventsRev = 0;
   private _eventsSaving = false;
   private _bidsEventsLastSavedContent: string | undefined;
@@ -229,14 +157,37 @@ export class EegViewerWidget extends Widget {
     this.node.style.cssText =
       "display:flex;flex-direction:column;width:100%;height:100%;background:#111318;color:#e6e8ec;font-family:system-ui,-apple-system,sans-serif;font-size:12px;overflow:hidden;";
 
+    this._analysis = new EegAnalysisController({
+      path,
+      isDisposed: () => this.isDisposed,
+      getRenderGen: () => this._renderGen,
+      getRecording: () => this._recording,
+      getDerivations: () => this._derivations,
+      getLastSegments: () => this._lastSegments,
+      getBidsEvents: () => this._bidsEvents,
+      getBidsEventsRev: () => this._bidsEventsRev,
+      getChannelsRev: () => this._channelsRev,
+      getMarkerSource: () => this._markerSource,
+      getMontage: () => this._montage,
+      getFilter: () => this._filter,
+      getStartSec: () => this._startSec,
+      getWindowSec: () => this._windowSec,
+      getExcludeBadSegments: () => this._excludeBadSegments,
+      activeBadIntervals: (includeWindowMarkers = false) => this._activeBadIntervals(includeWindowMarkers),
+      isChannelBad: (label) => this._isChannelBad(label),
+      computeCarPoolIndices: (rec) => this._computeCarPoolIndices(rec),
+      goodMappedTopoChannels: (rec) => this._goodMappedTopoChannels(rec),
+      publishState: () => {
+        this.node.dataset.eegState = JSON.stringify(this._exportState());
+      },
+      rerenderWindow: () => {
+        void this._renderWindow();
+      },
+    });
+
     const clearDerivedAnalysis = () => {
-      this._lastErp = undefined;
-      this._lastErpB = undefined;
-      this._lastErpDiff = undefined;
-      this._lastErpMeta = undefined;
-      this._lastErsp = undefined;
-      this._lastErspMeta = undefined;
-      this._syncAnalysisCsvButton();
+      this._analysis.clearEventLockedResults();
+      this._analysis.syncCsvButton();
     };
 
     const dom = buildEegViewerDom(
@@ -246,8 +197,8 @@ export class EegViewerWidget extends Widget {
         uvPerDiv: this._uvPerDiv,
         demean: this._demean,
         excludeBadSegments: this._excludeBadSegments,
-        topoBandId: this._topoBandId,
-        erpRejectUv: this._erpRejectUv,
+        topoBandId: this._analysis.topoBandId,
+        erpRejectUv: this._analysis.erpRejectUv,
       },
       {
         onPrevTime: () => this._seek(this._startSec - this._windowSec),
@@ -288,12 +239,10 @@ export class EegViewerWidget extends Widget {
           this._demean = enabled;
           void this._renderWindow();
         },
-        onToggleAnalysis: (mode) => this._toggleAnalysisMode(mode),
+        onToggleAnalysis: (mode) => this._analysis.toggleMode(mode),
         onExcludeBadChange: (enabled) => {
           this._excludeBadSegments = enabled;
-          this._erpCache.clear();
-          this._erspCache.clear();
-          this._erpTopoCache.clear();
+          this._analysis.clearCaches(true);
           void this._renderWindow();
         },
         onToggleEventsEdit: () => this._toggleEventsEditMode(),
@@ -314,63 +263,63 @@ export class EegViewerWidget extends Widget {
         onCanvasHover: (e) => this._handleHover(e),
         onCanvasClick: (e) => this._handleCanvasClick(e),
         onPsdChannelChange: (channelId) => {
-          this._psdChannelId = channelId;
-          this._lastPsd = undefined;
-          this._lastPsdMeta = undefined;
+          this._analysis.psdChannelId = channelId;
+          this._analysis.lastPsd = undefined;
+          this._analysis.lastPsdMeta = undefined;
           clearDerivedAnalysis();
           void this._renderWindow();
         },
         onTopoBandChange: (bandId) => {
-          this._topoBandId = bandId;
-          this._updateAnalysisDrawer();
+          this._analysis.topoBandId = bandId;
+          this._analysis.updateDrawer();
         },
         onErpTrialChange: (trialType) => {
-          this._erpTrialType = trialType;
-          if (!this._erpTrialType || this._erpCompareTrialType === this._erpTrialType) {
-            this._erpCompareTrialType = "";
+          this._analysis.erpTrialType = trialType;
+          if (!this._analysis.erpTrialType || this._analysis.erpCompareTrialType === this._analysis.erpTrialType) {
+            this._analysis.erpCompareTrialType = "";
           }
           clearDerivedAnalysis();
-          this._refreshErpTrialOptions();
+          this._analysis.refreshErpTrialOptions();
           void this._renderWindow();
         },
         onErpCompareChange: (trialType) => {
-          this._erpCompareTrialType = trialType;
+          this._analysis.erpCompareTrialType = trialType;
           clearDerivedAnalysis();
           void this._renderWindow();
         },
         onErpRejectChange: (uv) => {
-          this._erpRejectUv = uv;
+          this._analysis.erpRejectUv = uv;
           clearDerivedAnalysis();
           void this._renderWindow();
         },
         onErpTopoToggle: () => {
-          this._erpTopoEnabled = !this._erpTopoEnabled;
-          this._erpTopoLatencyUserPinned = false;
-          this._syncErpTopoControlsVisibility();
-          this._syncAnalysisCsvButton();
-          if (this._erpTopoEnabled) {
+          this._analysis.erpTopoEnabled = !this._analysis.erpTopoEnabled;
+          this._analysis.erpTopoLatencyUserPinned = false;
+          this._analysis.syncErpTopoControlsVisibility();
+          this._analysis.syncCsvButton();
+          if (this._analysis.erpTopoEnabled) {
             void this._renderWindow();
           } else {
-            this._lastErpTopomap = undefined;
+            this._analysis.lastErpTopomap = undefined;
             this.node.dataset.eegState = JSON.stringify(this._exportState());
-            this._drawErp();
+            this._analysis.drawCanvas();
           }
         },
         onErpTopoSourceChange: (src) => {
-          this._erpTopoSource = src;
-          this._erpTopoLatencyUserPinned = false;
-          this._rebuildErpTopomapSlice();
+          this._analysis.erpTopoSource = src;
+          this._analysis.erpTopoLatencyUserPinned = false;
+          this._analysis.rebuildErpTopomapSlice();
           this.node.dataset.eegState = JSON.stringify(this._exportState());
-          this._drawErp();
+          this._analysis.drawCanvas();
         },
         onErpTopoLatencyInput: (ms) => {
-          this._erpTopoLatencyMs = ms;
-          this._erpTopoLatencyUserPinned = true;
-          this._rebuildErpTopomapSlice();
+          this._analysis.erpTopoLatencyMs = ms;
+          this._analysis.erpTopoLatencyUserPinned = true;
+          this._analysis.rebuildErpTopomapSlice();
           this.node.dataset.eegState = JSON.stringify(this._exportState());
-          this._drawErp();
+          this._analysis.drawCanvas();
         },
-        onDownloadAnalysisCsv: () => this._downloadAnalysisCsv(),
+        onDownloadAnalysisCsv: () => this._analysis.downloadCsv(),
         onAddEvent: () => this._addEventFromForm(),
         onMarkBad: () => this._markBadFromForm(),
         onSaveEvents: () => void this._saveBidsEvents(),
@@ -387,11 +336,6 @@ export class EegViewerWidget extends Widget {
     this._lpSelect = dom.lpSelect;
     this._notchSelect = dom.notchSelect;
     this._markerSourceSelect = dom.markerSourceSelect;
-    this._psdToggleBtn = dom.psdToggleBtn;
-    this._stftToggleBtn = dom.stftToggleBtn;
-    this._topoToggleBtn = dom.topoToggleBtn;
-    this._erpToggleBtn = dom.erpToggleBtn;
-    this._erspToggleBtn = dom.erspToggleBtn;
     this._excludeBadCb = dom.excludeBadCb;
     this._excludeBadLabel = dom.excludeBadLabel;
     this._editEventsBtn = dom.editEventsBtn;
@@ -400,20 +344,7 @@ export class EegViewerWidget extends Widget {
     this._pageEl = dom.pageEl;
     this._timeInput = dom.timeInput;
     this._canvas = dom.canvas;
-    this._psdDrawer = dom.psdDrawer;
-    this._drawerTitleEl = dom.drawerTitleEl;
     this._psdChannelSelect = dom.psdChannelSelect;
-    this._topoBandSelect = dom.topoBandSelect;
-    this._erpTrialSelect = dom.erpTrialSelect;
-    this._erpCompareSelect = dom.erpCompareSelect;
-    this._erpRejectSelect = dom.erpRejectSelect;
-    this._erpTopoBtn = dom.erpTopoBtn;
-    this._erpTopoSourceSelect = dom.erpTopoSourceSelect;
-    this._erpTopoLatencyInput = dom.erpTopoLatencyInput;
-    this._erpTopoLatencyLabel = dom.erpTopoLatencyLabel;
-    this._analysisCsvBtn = dom.analysisCsvBtn;
-    this._psdMetaEl = dom.psdMetaEl;
-    this._psdCanvas = dom.psdCanvas;
     this._eventsDrawer = dom.eventsDrawer;
     this._eventsStatusEl = dom.eventsStatusEl;
     this._eventOnsetInput = dom.eventOnsetInput;
@@ -427,12 +358,34 @@ export class EegViewerWidget extends Widget {
     this._channelsSaveBtn = dom.channelsSaveBtn;
     this._channelsListEl = dom.channelsListEl;
 
-    this.node.append(dom.bar, dom.statusBar, dom.canvasWrap, this._psdDrawer, this._eventsDrawer, this._channelsDrawer);
+    this._analysis.bindElements({
+      psdDrawer: dom.psdDrawer,
+      drawerTitleEl: dom.drawerTitleEl,
+      psdToggleBtn: dom.psdToggleBtn,
+      stftToggleBtn: dom.stftToggleBtn,
+      topoToggleBtn: dom.topoToggleBtn,
+      erpToggleBtn: dom.erpToggleBtn,
+      erspToggleBtn: dom.erspToggleBtn,
+      psdChannelSelect: dom.psdChannelSelect,
+      topoBandSelect: dom.topoBandSelect,
+      erpTrialSelect: dom.erpTrialSelect,
+      erpCompareSelect: dom.erpCompareSelect,
+      erpRejectSelect: dom.erpRejectSelect,
+      erpTopoBtn: dom.erpTopoBtn,
+      erpTopoSourceSelect: dom.erpTopoSourceSelect,
+      erpTopoLatencyInput: dom.erpTopoLatencyInput,
+      erpTopoLatencyLabel: dom.erpTopoLatencyLabel,
+      analysisCsvBtn: dom.analysisCsvBtn,
+      psdMetaEl: dom.psdMetaEl,
+      psdCanvas: dom.psdCanvas,
+    });
+
+    this.node.append(dom.bar, dom.statusBar, dom.canvasWrap, dom.psdDrawer, this._eventsDrawer, this._channelsDrawer);
 
     this._resizeObs = new ResizeObserver(() => {
       if (this._recording) {
         this._drawCurrent();
-        if (this._analysisMode !== "none") this._drawAnalysisCanvas();
+        if (this._analysis.analysisMode !== "none") this._analysis.drawCanvas();
       }
     });
     this._resizeObs.observe(dom.canvasWrap);
@@ -445,28 +398,7 @@ export class EegViewerWidget extends Widget {
   }
 
   private _exportState(): object {
-    const psdSummary = this._lastPsd && !this._lastPsd.insufficientData
-      ? (() => {
-          let peakIdx = 1;
-          for (let i = 2; i < this._lastPsd!.psd.length; i++) {
-            if (this._lastPsd!.psd[i] > this._lastPsd!.psd[peakIdx]) peakIdx = i;
-          }
-          let totalPower = 0;
-          for (let i = 0; i < this._lastPsd!.psd.length; i++) {
-            totalPower += this._lastPsd!.psd[i] * this._lastPsd!.df;
-          }
-          return {
-            channelId: this._psdChannelId,
-            df: this._lastPsd!.df,
-            nperseg: this._lastPsd!.nperseg,
-            segmentCount: this._lastPsd!.segmentCount,
-            peakFreqHz: this._lastPsd!.freqs[peakIdx] ?? 0,
-            peakDb: this._lastPsd!.db[peakIdx] ?? -240,
-            integratedPowerUv2: totalPower,
-          };
-        })()
-      : null;
-
+    const analysisState = this._analysis.exportAnalysisState();
     return {
       ready: Boolean(this._recording),
       format: this._recording?.format,
@@ -486,109 +418,22 @@ export class EegViewerWidget extends Widget {
       montage: this._montage,
       filter: this._filter,
       demean: this._demean && this._filter.highPassHz === 0,
-      psdOpen: this._psdOpen,
-      analysisMode: this._analysisMode,
-      psd: psdSummary,
-      stft: this._lastStft && !this._lastStft.insufficientData
-        ? {
-            nCols: this._lastStft.nCols,
-            nFreqs: this._lastStft.nFreqs,
-            nperseg: this._lastStft.nperseg,
-            minDb: this._lastStft.minDb,
-            maxDb: this._lastStft.maxDb,
-          }
-        : null,
-      topomap: this._lastTopomap
-        ? {
-            available: this._lastTopomap.available,
-            reason: this._lastTopomap.reason ?? null,
-            sparseWarning: this._lastTopomap.sparseWarning ?? null,
-            electrodeCount: this._lastTopomap.electrodes.length,
-            band: this._lastTopomap.band.id,
-          }
-        : null,
-      erp: this._lastErp
-        ? {
-            available: this._lastErp.available,
-            reason: this._lastErp.reason ?? null,
-            trialType: this._erpTrialType || "all",
-            compareTrialType: this._erpCompareTrialType || null,
-            rejectPeakToPeakUv: this._erpRejectUv,
-            totalEvents: this._lastErp.totalEvents,
-            acceptedEpochs: this._lastErp.acceptedEpochs,
-            rejectedArtifact: this._lastErp.rejectedArtifact,
-            rejectedBad: this._lastErp.rejectedBad,
-            skippedBoundary: this._lastErp.skippedBoundary,
-            truncated: this._lastErp.truncated,
-            peakLatencyMs: this._lastErp.peakLatencyMs,
-            peakAmplitudeUv: this._lastErp.peakAmplitudeUv,
-            conditionB: this._lastErpB
-              ? {
-                  available: this._lastErpB.available,
-                  reason: this._lastErpB.reason ?? null,
-                  trialType: this._erpCompareTrialType,
-                  totalEvents: this._lastErpB.totalEvents,
-                  acceptedEpochs: this._lastErpB.acceptedEpochs,
-                  rejectedArtifact: this._lastErpB.rejectedArtifact,
-                  skippedBoundary: this._lastErpB.skippedBoundary,
-                  truncated: this._lastErpB.truncated,
-                  peakLatencyMs: this._lastErpB.peakLatencyMs,
-                  peakAmplitudeUv: this._lastErpB.peakAmplitudeUv,
-                }
-              : null,
-            difference: this._lastErpDiff
-              ? {
-                  available: this._lastErpDiff.available,
-                  reason: this._lastErpDiff.reason ?? null,
-                  peakLatencyMs: this._lastErpDiff.peakLatencyMs,
-                  peakAmplitudeUv: this._lastErpDiff.peakAmplitudeUv,
-                }
-              : null,
-          }
-        : null,
+      psdOpen: analysisState.psdOpen,
+      analysisMode: analysisState.analysisMode,
+      psd: analysisState.psd,
+      stft: analysisState.stft,
+      topomap: analysisState.topomap,
+      erp: analysisState.erp,
       eventsEditMode: this._eventsEditMode,
       eventsDirty: this._bidsEventsModel?.dirty ?? false,
       eventsCanSave: this._bidsEventsModel?.canSave ?? false,
       excludeBadSegments: this._excludeBadSegments,
       badIntervalsCount: this._getAllBadIntervals().length,
-      ersp: this._lastErsp
-        ? {
-            available: this._lastErsp.available,
-            reason: this._lastErsp.reason ?? null,
-            trialType: this._erpTrialType || "all",
-            nCols: this._lastErsp.nCols,
-            nFreqs: this._lastErsp.nFreqs,
-            nperseg: this._lastErsp.nperseg,
-            baselineFrameCount: this._lastErsp.baselineFrameCount,
-            acceptedEpochs: this._lastErsp.acceptedEpochs,
-            rejectedArtifact: this._lastErsp.rejectedArtifact,
-            rejectedBad: this._lastErsp.rejectedBad,
-            skippedBoundary: this._lastErsp.skippedBoundary,
-            minDb: this._lastErsp.minDb,
-            maxDb: this._lastErsp.maxDb,
-          }
-        : null,
+      ersp: analysisState.ersp,
       bidsChannelsPath: this._bidsChannelsPath ?? null,
       badChannels: [...this._badChannelNames].sort(),
       channelsDirty: this._bidsChannelsModel?.dirty ?? false,
-      erpTopomap: this._lastErpTopomap
-        ? {
-            available: this._lastErpTopomap.available,
-            reason: this._lastErpTopomap.reason ?? null,
-            latencyMs: this._lastErpTopomap.latencyMs,
-            maxAbsUv: this._lastErpTopomap.maxAbsUv,
-            conditionLabel: this._lastErpTopomap.conditionLabel,
-            acceptedEpochs: this._lastErpTopomap.acceptedEpochs,
-            rejectedArtifact: this._lastErpTopomap.rejectedArtifact,
-            skippedBoundary: this._lastErpTopomap.skippedBoundary,
-            electrodeCount: this._lastErpTopomap.electrodes.length,
-            electrodes: this._lastErpTopomap.electrodes.map((e) => ({
-              label: e.label,
-              canonical: e.canonical,
-              amplitudeUv: e.amplitudeUv,
-            })),
-          }
-        : null,
+      erpTopomap: analysisState.erpTopomap,
       stats: this._lastStats,
     };
   }
@@ -625,170 +470,43 @@ export class EegViewerWidget extends Widget {
     this._excludeBadLabel.style.color = count > 0 && this._excludeBadSegments ? "#fca5a5" : "#cfd5e0";
   }
 
-  private _toggleAnalysisMode(mode: "psd" | "stft" | "topomap" | "erp" | "ersp"): void {
-    this._analysisMode = this._analysisMode === mode ? "none" : mode;
-    this._psdOpen = this._analysisMode === "psd";
-    this._psdDrawer.style.display = this._analysisMode === "none" ? "none" : "flex";
-    this._psdToggleBtn.style.borderColor = this._analysisMode === "psd" ? "#5aa9ff" : "#3c4250";
-    this._stftToggleBtn.style.borderColor = this._analysisMode === "stft" ? "#5aa9ff" : "#3c4250";
-    this._topoToggleBtn.style.borderColor = this._analysisMode === "topomap" ? "#5aa9ff" : "#3c4250";
-    this._erpToggleBtn.style.borderColor = this._analysisMode === "erp" ? "#5aa9ff" : "#3c4250";
-    this._erspToggleBtn.style.borderColor = this._analysisMode === "ersp" ? "#5aa9ff" : "#3c4250";
-    this._psdChannelSelect.style.display = this._analysisMode === "topomap" ? "none" : "";
-    this._topoBandSelect.style.display = this._analysisMode === "topomap" ? "" : "none";
-    const isEventLocked = this._analysisMode === "erp" || this._analysisMode === "ersp";
-    this._erpTrialSelect.style.display = isEventLocked ? "" : "none";
-    this._erpCompareSelect.style.display = this._analysisMode === "erp" ? "" : "none";
-    this._erpRejectSelect.style.display = isEventLocked ? "" : "none";
-    this._syncErpTopoControlsVisibility();
-    this._syncAnalysisCsvButton();
-    this._drawerTitleEl.textContent =
-      this._analysisMode === "stft"
-        ? "STFT Spectrogram (dB µV²/Hz)"
-        : this._analysisMode === "topomap"
-          ? "10–20 Scalp Topomap (dB µV²)"
-          : this._analysisMode === "erp"
-            ? "Event-Locked ERP (−200..+800 ms, µV)"
-            : this._analysisMode === "ersp"
-              ? "Total-Power ERSP (−600..+1000 ms, dB rel. baseline)"
-              : "Welch PSD (dB µV²/Hz)";
-    if (isEventLocked) {
-      this._refreshErpTrialOptions();
-    }
-    if (this._analysisMode !== "none") {
-      void this._renderWindow();
-    } else {
-      this._lastPsd = undefined;
-      this._lastPsdMeta = undefined;
-      this._lastStft = undefined;
-      this._lastTopomap = undefined;
-      this._lastErp = undefined;
-      this._lastErpB = undefined;
-      this._lastErpDiff = undefined;
-      this._lastErpMeta = undefined;
-      this._lastErsp = undefined;
-      this._lastErspMeta = undefined;
-      this._lastErpTopomap = undefined;
-      this._syncAnalysisCsvButton();
-      this.node.dataset.eegState = JSON.stringify(this._exportState());
-      this._drawCurrent();
-    }
-  }
-
   private async _openInNotebook(): Promise<void> {
     if (!this._recording) {
       this._infoEl.textContent = "Wait for EEG recording to finish loading before generating a notebook.";
       return;
     }
-    const eventsDirty = Boolean(this._bidsEventsModel?.dirty);
-    if (eventsDirty) {
-      this._eventsStatusEl.textContent =
-        "Note: unsaved *_events.tsv edits are NOT included in the notebook — click Save *_events.tsv first.";
-    }
-    try {
-      const bridge = getBridge();
-      const chLabelByIdx = new Map(this._recording.channels.map((c) => [c.index, c.label]));
-      const carIndices = this._montage === "car" ? this._computeCarPoolIndices(this._recording) : [];
-      const carIndexSet = new Set(carIndices);
-      const startCh = this._chPage * this._chPerPage;
-      const visibleDerivs = this._derivations.slice(startCh, startCh + this._chPerPage);
-      const psdDeriv = this._derivations.find((d) => d.id === this._psdChannelId);
-      const exportDerivs = [...visibleDerivs];
-      if (psdDeriv && !exportDerivs.some((d) => d.id === psdDeriv.id)) {
-        exportDerivs.push(psdDeriv);
-      }
-      const structuredDerivs = exportDerivs
-        .map((d) => {
-          const primary = chLabelByIdx.get(d.posIdx);
-          if (!primary) return undefined;
-          const secondary = d.negIdx !== undefined ? chLabelByIdx.get(d.negIdx) : undefined;
-          const kind: "raw" | "bipolar" | "car" =
-            secondary !== undefined
-              ? "bipolar"
-              : this._montage === "car" && carIndexSet.size >= 2 && carIndexSet.has(d.posIdx)
-                ? "car"
-                : "raw";
-          return { label: d.label, kind, primary, ...(secondary ? { secondary } : {}) };
-        })
-        .filter((x): x is NonNullable<typeof x> => Boolean(x));
-      const carPool =
-        carIndices.length >= 2
-          ? carIndices.map((idx) => chLabelByIdx.get(idx)).filter((lbl): lbl is string => Boolean(lbl))
-          : undefined;
-      const fileMarkersForNb =
-        (this._markerSource === "file" || this._markerSource === "both") && this._recording.markers.length > 0
-          ? this._recording.markers
-              .slice(0, 5000)
-              .map((m) => ({ onsetSec: m.onsetSec, durationSec: Math.max(0, m.durationSec ?? 0), label: m.label }))
-          : undefined;
-      const fileBadIntervalsForNb: [number, number][] = [];
-      for (const m of this._recording.markers) {
-        if (fileBadIntervalsForNb.length >= 5000) break;
-        const dur = Math.max(0, m.durationSec ?? 0);
-        if (dur > 0 && isBadEventLabel(m.label)) {
-          fileBadIntervalsForNb.push([m.onsetSec, m.onsetSec + dur]);
-        }
-      }
-      const hasAnyErpEvents = Boolean(
-        (this._bidsEventsExistsOnDisk && (this._markerSource === "bids" || this._markerSource === "both")) ||
-        (fileMarkersForNb && fileMarkersForNb.length > 0),
-      );
-      const badChannels = [...this._badChannelNames].sort();
-      const goodTopoLabels = this._goodMappedTopoChannels(this._recording).map((c) => c.label);
-      const nb = buildEegAnalysisNotebook({
-        recordingPath: this._path,
-        format: this._recording.format,
-        discontinuous: this._recording.discontinuous,
-        montage: this._montage,
-        startSec: this._startSec,
-        windowSec: this._windowSec,
-        highPassHz: this._filter.highPassHz,
-        lowPassHz: this._filter.lowPassHz,
-        notchHz: this._filter.notchHz,
-        demean: this._demean,
-        channels: structuredDerivs.map((d) => d.label),
-        derivations: structuredDerivs,
-        carPool,
-        badChannels: badChannels.length ? badChannels : undefined,
-        channelsTsvPath: this._bidsChannelsExistsOnDisk ? this._bidsChannelsPath : undefined,
-        psdChannel: psdDeriv?.label ?? structuredDerivs[0]?.label,
-        eventsTsvPath: this._bidsEventsExistsOnDisk ? this._bidsEventsPath : undefined,
-        excludeBadSegments: this._excludeBadSegments,
-        fileBadIntervals: fileBadIntervalsForNb.length > 0 ? fileBadIntervalsForNb : undefined,
-        erp: hasAnyErpEvents
-          ? {
-              channel: psdDeriv?.label ?? structuredDerivs[0]?.label,
-              trialType: this._erpTrialType,
-              ...(this._erpTrialType && this._erpCompareTrialType && this._erpCompareTrialType !== this._erpTrialType
-                ? { trialTypeB: this._erpCompareTrialType }
-                : {}),
-              preSec: 0.2,
-              postSec: 0.8,
-              rejectPeakToPeakUv: this._erpRejectUv,
-              markerSource: this._markerSource,
-              fileEvents: fileMarkersForNb,
-              ...(this._analysisMode === "ersp" ? { includeErsp: true, erspPreSec: 0.6, erspPostSec: 1.0 } : {}),
-              ...(this._erpTopoEnabled && goodTopoLabels.length >= 4
-                ? {
-                    topomapChannels: goodTopoLabels,
-                    topomapLatencyMs: this._erpTopoLatencyMs,
-                  }
-                : {}),
-            }
-          : undefined,
-      });
-      const slash = this._path.lastIndexOf("/");
-      const dir = slash >= 0 ? this._path.slice(0, slash) : "";
-      const leaf = (slash >= 0 ? this._path.slice(slash + 1) : this._path).replace(/\.[^.]+$/, "");
-      const safeLeaf = leaf.replace(/[^A-Za-z0-9._-]+/g, "_") || "eeg";
-      const nbPath = await bridge.unique(dir, `${safeLeaf}_analysis.ipynb`);
-      await bridge.write(nbPath, new TextEncoder().encode(JSON.stringify(nb, null, 2)));
-      await this._commands.execute("filebrowser:refresh").catch(() => {});
-      await this._commands.execute("docmanager:open", { path: nbPath });
-      this._infoEl.textContent = `Opened Pyodide EEG analysis notebook: /data/${nbPath}${eventsDirty ? " (warning: unsaved event edits excluded)" : ""}`;
-    } catch (err) {
-      this._infoEl.textContent = `Could not create EEG notebook: ${errorMessage(err)}`;
-    }
+    await openEegAnalysisNotebook({
+      path: this._path,
+      commands: this._commands,
+      recording: this._recording,
+      montage: this._montage,
+      startSec: this._startSec,
+      windowSec: this._windowSec,
+      filter: this._filter,
+      demean: this._demean,
+      chPage: this._chPage,
+      chPerPage: this._chPerPage,
+      derivations: this._derivations,
+      carPoolIndices: this._computeCarPoolIndices(this._recording),
+      badChannels: [...this._badChannelNames].sort(),
+      goodTopoLabels: this._goodMappedTopoChannels(this._recording).map((c) => c.label),
+      markerSource: this._markerSource,
+      excludeBadSegments: this._excludeBadSegments,
+      bidsEventsDirty: Boolean(this._bidsEventsModel?.dirty),
+      bidsEventsExistsOnDisk: this._bidsEventsExistsOnDisk,
+      bidsEventsPath: this._bidsEventsPath,
+      bidsChannelsExistsOnDisk: this._bidsChannelsExistsOnDisk,
+      bidsChannelsPath: this._bidsChannelsPath,
+      psdChannelId: this._analysis.psdChannelId,
+      analysisMode: this._analysis.analysisMode,
+      erpTrialType: this._analysis.erpTrialType,
+      erpCompareTrialType: this._analysis.erpCompareTrialType,
+      erpRejectUv: this._analysis.erpRejectUv,
+      erpTopoEnabled: this._analysis.erpTopoEnabled,
+      erpTopoLatencyMs: this._analysis.erpTopoLatencyMs,
+      onInfo: (msg) => { this._infoEl.textContent = msg; },
+      onEventsStatus: (msg) => { this._eventsStatusEl.textContent = msg; },
+    });
   }
 
   private _toggleEventsEditMode(): void {
@@ -859,9 +577,7 @@ export class EegViewerWidget extends Widget {
     }
     model.addEvent(onset, Number.isFinite(dur) && dur >= 0 ? dur : 0, label);
     this._bidsEvents = model.events(); this._bidsEventsRev++;
-    this._erpCache.clear();
-    this._erspCache.clear();
-    this._erpTopoCache.clear();
+    this._analysis.clearCaches(true);
     this._updateBadBadge();
     this._renderEventsEditor();
     void this._renderWindow();
@@ -878,9 +594,7 @@ export class EegViewerWidget extends Widget {
     const label = rawLabel && isBadEventLabel(rawLabel) ? rawLabel : "BAD_artifact";
     model.addEvent(onset, dur, label);
     this._bidsEvents = model.events(); this._bidsEventsRev++;
-    this._erpCache.clear();
-    this._erspCache.clear();
-    this._erpTopoCache.clear();
+    this._analysis.clearCaches(true);
     this._updateBadBadge();
     this._renderEventsEditor();
     void this._renderWindow();
@@ -1010,18 +724,18 @@ export class EegViewerWidget extends Widget {
     }
 
     // Refresh PSD channel selector with voltage-eligible derivations
-    const prevId = this._psdChannelId;
+    const prevId = this._analysis.psdChannelId;
     this._psdChannelSelect.replaceChildren();
     const voltageDerivs = this._derivations.filter((d) => d.isVoltage && d.isEegEligible);
     for (const d of voltageDerivs) {
       this._psdChannelSelect.append(new Option(d.label, d.id));
     }
     if (voltageDerivs.some((d) => d.id === prevId)) {
-      this._psdChannelId = prevId;
+      this._analysis.psdChannelId = prevId;
       this._psdChannelSelect.value = prevId;
     } else {
-      this._psdChannelId = voltageDerivs[0]?.id ?? "";
-      this._psdChannelSelect.value = this._psdChannelId;
+      this._analysis.psdChannelId = voltageDerivs[0]?.id ?? "";
+      this._psdChannelSelect.value = this._analysis.psdChannelId;
     }
   }
 
@@ -1141,24 +855,6 @@ export class EegViewerWidget extends Widget {
     return this._badChannelNames.has(label.trim());
   }
 
-  private _syncErpTopoControlsVisibility(): void {
-    const isErp = this._analysisMode === "erp";
-    this._erpTopoBtn.style.display = isErp ? "" : "none";
-    this._erpTopoBtn.style.borderColor = this._erpTopoEnabled ? "#5aa9ff" : "#3c4250";
-    const showSub = isErp && this._erpTopoEnabled;
-    const hasCompare = Boolean(
-      this._erpTrialType && this._erpCompareTrialType && this._erpCompareTrialType !== this._erpTrialType,
-    );
-    this._erpTopoSourceSelect.style.display = showSub && hasCompare ? "" : "none";
-    if (!hasCompare && this._erpTopoSource !== "a") {
-      this._erpTopoSource = "a";
-      this._erpTopoSourceSelect.value = "a";
-    }
-    this._erpTopoLatencyInput.style.display = showSub ? "" : "none";
-    this._erpTopoLatencyLabel.style.display = showSub ? "" : "none";
-    this._erpTopoLatencyLabel.textContent = `${Math.round(this._erpTopoLatencyMs)} ms`;
-  }
-
   private _toggleChannelsDrawer(): void {
     this._channelsEditMode = !this._channelsEditMode;
     this._channelsDrawer.style.display = this._channelsEditMode ? "flex" : "none";
@@ -1220,8 +916,7 @@ export class EegViewerWidget extends Widget {
       this._bidsChannelsPath = effectiveChannelsPath;
       this._badChannelNames = model.badChannelNames();
       this._channelsRev++;
-      this._erpCache.clear();
-      this._erpTopoCache.clear();
+      this._analysis.clearCaches(false);
       this._updateInfoBar();
       if (this._channelsEditMode) this._renderChannelsEditor();
     } catch (err) {
@@ -1260,8 +955,7 @@ export class EegViewerWidget extends Widget {
     }
 
     this._channelsRev++;
-    this._erpCache.clear();
-    this._erpTopoCache.clear();
+    this._analysis.clearCaches(false);
     this._updateInfoBar();
     this._renderChannelsEditor();
     void this._renderWindow();
@@ -1341,7 +1035,7 @@ export class EegViewerWidget extends Widget {
   }
 
   private _goodMappedTopoChannels(rec: EegRecording): MappedTopoChannel[] {
-    return collectGoodMappedTopoChannels(rec, this._derivations, this._psdChannelId, (label) => this._isChannelBad(label));
+    return collectGoodMappedTopoChannels(rec, this._derivations, this._analysis.psdChannelId, (label) => this._isChannelBad(label));
   }
 
   private async _renderWindow(): Promise<void> {
@@ -1361,8 +1055,8 @@ export class EegViewerWidget extends Widget {
         recording: rec,
         allDerivations: this._derivations,
         visibleDerivations: visible,
-        analysisMode: this._analysisMode,
-        psdChannelId: this._psdChannelId,
+        analysisMode: this._analysis.analysisMode,
+        psdChannelId: this._analysis.psdChannelId,
         montage: this._montage,
         carPoolIndices: this._montage === "car" ? this._computeCarPoolIndices(rec) : [],
         filter: this._filter,
@@ -1385,603 +1079,14 @@ export class EegViewerWidget extends Widget {
     this._lastMarkers = loaded.markers;
 
     this._updateBadBadge();
-    if (this._analysisMode !== "none") {
-      this._updateAnalysisDrawer(gen);
+    if (this._analysis.analysisMode !== "none") {
+      this._analysis.updateDrawer(gen);
     } else {
-      this._lastPsd = undefined;
-      this._lastStft = undefined;
-      this._lastTopomap = undefined;
-      this._lastErp = undefined;
-      this._lastErpB = undefined;
-      this._lastErpDiff = undefined;
-      this._lastErsp = undefined;
-      this._lastErspMeta = undefined;
+      this._analysis.clearAllResults();
     }
 
     this.node.dataset.eegState = JSON.stringify(this._exportState());
     this._drawCurrent();
-  }
-
-  private _refreshErpTrialOptions(): void {
-    const labels = new Set<string>();
-    if (this._markerSource === "bids" || this._markerSource === "both") {
-      for (const ev of this._bidsEvents) {
-        if (ev.label && !isBadEventLabel(ev.label)) labels.add(ev.label);
-      }
-    }
-    if (this._markerSource === "file" || this._markerSource === "both") {
-      for (const m of this._recording?.markers ?? []) {
-        if (m.label && !isBadEventLabel(m.label)) labels.add(m.label);
-      }
-    }
-    const sorted = [...labels].sort();
-    const prev = this._erpTrialType;
-    this._erpTrialSelect.replaceChildren();
-    this._erpTrialSelect.append(new Option("All events", ""));
-    for (const lbl of sorted) {
-      this._erpTrialSelect.append(new Option(lbl, lbl));
-    }
-    if (prev && sorted.includes(prev)) {
-      this._erpTrialSelect.value = prev;
-    } else {
-      this._erpTrialType = "";
-      this._erpTrialSelect.value = "";
-    }
-
-    const prevB = this._erpCompareTrialType;
-    this._erpCompareSelect.replaceChildren();
-    this._erpCompareSelect.append(new Option("Compare: None", ""));
-    const compareEligible = Boolean(this._erpTrialType) && sorted.length >= 2;
-    this._erpCompareSelect.disabled = !compareEligible;
-    this._erpCompareSelect.title = compareEligible
-      ? "Overlay a second trial type (B) and plot difference wave (A − B)"
-      : "Select a specific Condition A trial type (not All events) to compare with Condition B";
-    if (compareEligible) {
-      for (const lbl of sorted) {
-        if (lbl === this._erpTrialType) continue;
-        this._erpCompareSelect.append(new Option(`vs ${lbl}`, lbl));
-      }
-      if (prevB && prevB !== this._erpTrialType && sorted.includes(prevB)) {
-        this._erpCompareSelect.value = prevB;
-      } else {
-        this._erpCompareTrialType = "";
-        this._erpCompareSelect.value = "";
-      }
-    } else {
-      this._erpCompareTrialType = "";
-      this._erpCompareSelect.value = "";
-    }
-  }
-
-  private _updateAnalysisDrawer(gen = this._renderGen): void {
-    if (this._analysisMode === "psd") {
-      this._lastStft = undefined;
-      this._lastTopomap = undefined;
-      this._lastErp = undefined;
-      this._lastErpB = undefined;
-      this._lastErpDiff = undefined;
-      this._updatePsd();
-      return;
-    }
-    if (this._analysisMode === "stft") {
-      this._lastPsd = undefined;
-      this._lastTopomap = undefined;
-      this._lastErp = undefined;
-      this._lastErpB = undefined;
-      this._lastErpDiff = undefined;
-      this._updateStft();
-      return;
-    }
-    if (this._analysisMode === "topomap") {
-      this._lastPsd = undefined;
-      this._lastStft = undefined;
-      this._lastErp = undefined;
-      this._lastErpB = undefined;
-      this._lastErpDiff = undefined;
-      this._updateTopomap();
-      return;
-    }
-    if (this._analysisMode === "erp") {
-      this._lastPsd = undefined;
-      this._lastStft = undefined;
-      this._lastTopomap = undefined;
-      this._lastErsp = undefined;
-      this._lastErspMeta = undefined;
-      void this._updateErp(gen);
-      return;
-    }
-    if (this._analysisMode === "ersp") {
-      this._lastPsd = undefined;
-      this._lastStft = undefined;
-      this._lastTopomap = undefined;
-      this._lastErp = undefined;
-      this._lastErpB = undefined;
-      this._lastErpDiff = undefined;
-      this._lastErpMeta = undefined;
-      void this._updateErsp(gen);
-    }
-  }
-
-  private _drawAnalysisCanvas(): void {
-    if (this._analysisMode === "psd") this._drawPsd();
-    else if (this._analysisMode === "stft") this._drawStft();
-    else if (this._analysisMode === "topomap") this._drawTopomap();
-    else if (this._analysisMode === "erp") this._drawErp();
-    else if (this._analysisMode === "ersp") this._drawErsp();
-  }
-
-  private _collectStimulusEvents(rec: EegRecording, trialType: string): { onsetSec: number; label: string }[] {
-    return collectStimulusEvents(rec, this._bidsEvents, this._markerSource, trialType);
-  }
-
-  private async _computeSingleConditionErp(
-    gen: number,
-    rec: EegRecording,
-    deriv: ChannelDerivation,
-    trialType: string,
-    baseCacheKey: string,
-  ): Promise<ErpResult | undefined> {
-    const cacheKey = `${baseCacheKey}|${trialType}`;
-    const cached = this._erpCache.get(cacheKey);
-    if (cached) return cached;
-
-    const erp = await computeConditionErpFromRecording({
-      rec,
-      deriv,
-      allEvents: this._collectStimulusEvents(rec, trialType),
-      filter: this._filter,
-      carPool: this._montage === "car" ? this._computeCarPoolIndices(rec) : [],
-      badIntervals: this._activeBadIntervals(),
-      excludeBadSegments: this._excludeBadSegments,
-      rejectPeakToPeakUv: this._erpRejectUv,
-      isCancelled: () => gen !== this._renderGen || this.isDisposed || this._analysisMode !== "erp",
-    });
-    if (!erp) return undefined;
-    if (this._erpCache.size >= 16) {
-      const oldest = this._erpCache.keys().next().value;
-      if (oldest !== undefined) this._erpCache.delete(oldest);
-    }
-    this._erpCache.set(cacheKey, erp);
-    return erp;
-  }
-
-  private async _updateErp(gen: number): Promise<void> {
-    const rec = this._recording;
-    const deriv = this._derivations.find((d) => d.id === this._psdChannelId);
-    this._refreshErpTrialOptions();
-    if (!rec || !deriv || !deriv.isVoltage || !deriv.isEegEligible) {
-      this._lastErp = undefined;
-      this._lastErpB = undefined;
-      this._lastErpDiff = undefined;
-      this._lastErpMeta = undefined;
-      this._psdMetaEl.textContent = "Select a voltage EEG channel to compute event-locked ERP.";
-      this._drawErp();
-      return;
-    }
-
-    const trialTypeA = this._erpTrialType;
-    const baseCacheKey = [
-      this._path,
-      deriv.id,
-      this._montage,
-      this._filter.highPassHz,
-      this._filter.lowPassHz,
-      this._filter.notchHz,
-      this._markerSource,
-      this._erpRejectUv,
-      this._excludeBadSegments ? "nobad" : "withbad",
-      this._bidsEventsRev,
-      this._channelsRev,
-      rec.markers.length,
-    ].join("|");
-
-    const erpA = await this._computeSingleConditionErp(gen, rec, deriv, trialTypeA, baseCacheKey);
-    if (!erpA || gen !== this._renderGen || this.isDisposed || this._analysisMode !== "erp") return;
-
-    const compareB =
-      trialTypeA && this._erpCompareTrialType && this._erpCompareTrialType !== trialTypeA
-        ? this._erpCompareTrialType
-        : "";
-    let erpB: ErpResult | undefined;
-    let erpDiff: ErpDifferenceResult | undefined;
-    if (compareB) {
-      erpB = await this._computeSingleConditionErp(gen, rec, deriv, compareB, baseCacheKey);
-      if (!erpB || gen !== this._renderGen || this.isDisposed || this._analysisMode !== "erp") return;
-      erpDiff = computeErpDifference(erpA, erpB);
-    }
-
-    this._lastErp = erpA;
-    this._lastErpB = erpB;
-    this._lastErpDiff = erpDiff;
-    this._lastErpMeta = {
-      channelLabel: deriv.label,
-      conditionALabel: trialTypeA || "All events",
-      conditionBLabel: compareB || undefined,
-    };
-
-    if (this._erpTopoEnabled) {
-      await this._updateErpTopomap(gen, rec, compareB, baseCacheKey);
-      if (gen !== this._renderGen || this.isDisposed || this._analysisMode !== "erp") return;
-    } else {
-      this._lastErpTopomap = undefined;
-    }
-    this._syncErpTopoControlsVisibility();
-    this._syncAnalysisCsvButton();
-
-    if (compareB && erpB) {
-      const aPart = erpA.available
-        ? `A(${this._erpTrialType}): n=${erpA.acceptedEpochs}, ${erpA.peakAmplitudeUv.toFixed(1)}µV@${erpA.peakLatencyMs.toFixed(0)}ms`
-        : `A(${this._erpTrialType}): 0 ep`;
-      const bPart = erpB.available
-        ? `B(${compareB}): n=${erpB.acceptedEpochs}, ${erpB.peakAmplitudeUv.toFixed(1)}µV@${erpB.peakLatencyMs.toFixed(0)}ms`
-        : `B(${compareB}): 0 ep`;
-      const dPart = erpDiff?.available
-        ? `A−B: ${erpDiff.peakAmplitudeUv.toFixed(1)}µV@${erpDiff.peakLatencyMs.toFixed(0)}ms`
-        : `A−B: n/a`;
-      this._psdMetaEl.textContent = `${deriv.label} (${this._montage}) · ${aPart} · ${bPart} · ${dPart}`;
-    } else if (!erpA.available) {
-      this._psdMetaEl.textContent = `${deriv.label} · ${erpA.reason ?? "No ERP available."}`;
-    } else {
-      const truncNote = erpA.truncated ? ` (capped at ${MAX_ERP_EPOCHS})` : "";
-      const badNote = erpA.rejectedBad > 0 ? `, ${erpA.rejectedBad} BAD` : "";
-      this._psdMetaEl.textContent =
-        `${deriv.label} (${this._montage}) · n=${erpA.acceptedEpochs} accepted, ${erpA.rejectedArtifact} rej${badNote}, ${erpA.skippedBoundary} bnd${truncNote} · Peak ${erpA.peakAmplitudeUv.toFixed(1)} µV @ ${erpA.peakLatencyMs.toFixed(0)} ms`;
-    }
-    this.node.dataset.eegState = JSON.stringify(this._exportState());
-    this._drawErp();
-  }
-
-  private async _computeJointErpForCondition(
-    gen: number,
-    rec: EegRecording,
-    topoChannels: readonly MappedTopoChannel[],
-    trialType: string,
-    baseCacheKey: string,
-  ): Promise<JointMultiChannelErpResult | undefined> {
-    const cacheKey = `joint|${baseCacheKey}|${trialType}|${topoChannels.map((c) => c.index).join(",")}`;
-    const cached = this._erpTopoCache.get(cacheKey);
-    if (cached) return cached;
-
-    const joint = await extractJointMultiChannelErp({
-      rec,
-      topoChannels,
-      allEvents: this._collectStimulusEvents(rec, trialType),
-      filter: this._filter,
-      carPool: this._montage === "car" ? this._computeCarPoolIndices(rec) : [],
-      badIntervals: this._activeBadIntervals(),
-      excludeBadSegments: this._excludeBadSegments,
-      rejectPeakToPeakUv: this._erpRejectUv,
-      isCancelled: () => gen !== this._renderGen || this.isDisposed || this._analysisMode !== "erp",
-    });
-    if (!joint) return undefined;
-    if (this._erpTopoCache.size >= 8) {
-      const oldest = this._erpTopoCache.keys().next().value;
-      if (oldest !== undefined) this._erpTopoCache.delete(oldest);
-    }
-    this._erpTopoCache.set(cacheKey, joint);
-    return joint;
-  }
-
-  private async _updateErpTopomap(
-    gen: number,
-    rec: EegRecording,
-    compareB: string,
-    baseCacheKey: string,
-  ): Promise<void> {
-    if (this._montage === "bipolar" || this._montage === "adjacent") {
-      this._lastJointErpA = undefined;
-      this._lastJointErpB = undefined;
-      this._lastErpTopomap = computeErpTopomapGrid([], this._montage, {
-        latencyMs: 0,
-        conditionLabel: this._erpTrialType || "all",
-        acceptedEpochs: 0,
-        rejectedArtifact: 0,
-        skippedBoundary: 0,
-      });
-      return;
-    }
-
-    const topoChannels = this._goodMappedTopoChannels(rec);
-    if (topoChannels.length < 4) {
-      this._lastJointErpA = undefined;
-      this._lastJointErpB = undefined;
-      this._lastErpTopomap = computeErpTopomapGrid([], this._montage, {
-        latencyMs: 0,
-        conditionLabel: this._erpTrialType || "all",
-        acceptedEpochs: 0,
-        rejectedArtifact: 0,
-        skippedBoundary: 0,
-      });
-      return;
-    }
-
-    const jointA = await this._computeJointErpForCondition(gen, rec, topoChannels, this._erpTrialType, baseCacheKey);
-    if (!jointA || gen !== this._renderGen || this.isDisposed || this._analysisMode !== "erp") return;
-    let jointB: JointMultiChannelErpResult | undefined;
-    if (compareB) {
-      jointB = await this._computeJointErpForCondition(gen, rec, topoChannels, compareB, baseCacheKey);
-      if (!jointB || gen !== this._renderGen || this.isDisposed || this._analysisMode !== "erp") return;
-    }
-
-    this._lastJointErpA = jointA;
-    this._lastJointErpB = jointB;
-    if (!compareB && this._erpTopoSource !== "a") {
-      this._erpTopoSource = "a";
-      this._erpTopoSourceSelect.value = "a";
-    }
-    this._rebuildErpTopomapSlice();
-  }
-
-  private _rebuildErpTopomapSlice(): void {
-    const jointA = this._lastJointErpA;
-    if (!jointA) return;
-    const res = buildErpTopomapSlice({
-      jointA,
-      jointB: this._lastJointErpB,
-      erpA: this._lastErp,
-      erpB: this._lastErpB,
-      erpDiff: this._lastErpDiff,
-      montage: this._montage,
-      trialTypeA: this._erpTrialType,
-      trialTypeB: this._erpCompareTrialType,
-      requestedSource: this._erpTopoSource,
-      requestedLatencyMs: this._erpTopoLatencyMs,
-      userPinnedLatency: this._erpTopoLatencyUserPinned,
-    });
-    this._erpTopoLatencyMs = res.snappedLatencyMs;
-    if (res.minMs !== undefined && res.maxMs !== undefined) {
-      this._erpTopoLatencyInput.min = String(res.minMs);
-      this._erpTopoLatencyInput.max = String(res.maxMs);
-      this._erpTopoLatencyInput.value = String(Math.round(res.snappedLatencyMs));
-      this._erpTopoLatencyLabel.textContent = `${Math.round(res.snappedLatencyMs)} ms`;
-    }
-    this._lastErpTopomap = res.topomap;
-  }
-
-  private async _updateErsp(gen: number): Promise<void> {
-    const rec = this._recording;
-    const deriv = this._derivations.find((d) => d.id === this._psdChannelId);
-    this._refreshErpTrialOptions();
-    if (!rec || !deriv || !deriv.isVoltage || !deriv.isEegEligible) {
-      this._lastErsp = undefined;
-      this._lastErspMeta = undefined;
-      this._psdMetaEl.textContent = "Select a voltage EEG channel to compute ERSP.";
-      this._drawErsp();
-      return;
-    }
-
-    const trialType = this._erpTrialType;
-    const cacheKey = [
-      this._path,
-      deriv.id,
-      this._montage,
-      this._filter.highPassHz,
-      this._filter.lowPassHz,
-      this._filter.notchHz,
-      this._markerSource,
-      this._erpRejectUv,
-      this._excludeBadSegments ? "nobad" : "withbad",
-      this._bidsEventsRev,
-      this._channelsRev,
-      rec.markers.length,
-      trialType,
-    ].join("|");
-
-    let ersp = this._erspCache.get(cacheKey);
-    if (!ersp) {
-      ersp = await computeConditionErspFromRecording({
-        rec,
-        deriv,
-        allEvents: this._collectStimulusEvents(rec, trialType),
-        filter: this._filter,
-        carPool: this._montage === "car" ? this._computeCarPoolIndices(rec) : [],
-        badIntervals: this._activeBadIntervals(),
-        excludeBadSegments: this._excludeBadSegments,
-        rejectPeakToPeakUv: this._erpRejectUv,
-        isCancelled: () => gen !== this._renderGen || this.isDisposed || this._analysisMode !== "ersp",
-      });
-      if (!ersp) return;
-      if (this._erspCache.size >= 12) {
-        const oldest = this._erspCache.keys().next().value;
-        if (oldest !== undefined) this._erspCache.delete(oldest);
-      }
-      this._erspCache.set(cacheKey, ersp);
-    }
-
-    if (gen !== this._renderGen || this.isDisposed || this._analysisMode !== "ersp") return;
-    this._lastErsp = ersp;
-    this._lastErspMeta = {
-      channelLabel: deriv.label,
-      conditionLabel: trialType || "All events",
-    };
-    this._syncAnalysisCsvButton();
-
-    if (!ersp.available) {
-      this._psdMetaEl.textContent = `${deriv.label} · ${ersp.reason ?? "ERSP unavailable."}`;
-    } else {
-      const badNote = ersp.rejectedBad > 0 ? `, ${ersp.rejectedBad} BAD` : "";
-      this._psdMetaEl.textContent =
-        `${deriv.label} (${this._montage}, total power) · n=${ersp.acceptedEpochs} ep (${ersp.rejectedArtifact} rej${badNote}) · ` +
-        `W=${(ersp.windowSec * 1000).toFixed(0)}ms (Δf=${ersp.dfHz.toFixed(1)}Hz, ≥${ersp.minReliableFreqHz.toFixed(1)}Hz) · ` +
-        `base ${ersp.baselineFrameCount} fr · [${ersp.minDb.toFixed(1)}, ${ersp.maxDb.toFixed(1)}] dB`;
-    }
-    this.node.dataset.eegState = JSON.stringify(this._exportState());
-    this._drawErsp();
-  }
-
-  private _drawErsp(): void {
-    this._syncAnalysisCsvButton();
-    renderErspCanvas(this._psdCanvas, this._lastErsp);
-  }
-
-  private _syncAnalysisCsvButton(): void {
-    const isPsd = this._analysisMode === "psd";
-    const isErp = this._analysisMode === "erp";
-    const isErsp = this._analysisMode === "ersp";
-    this._analysisCsvBtn.style.display = isPsd || isErp || isErsp ? "" : "none";
-    if (isPsd) {
-      this._analysisCsvBtn.textContent = "PSD CSV";
-      this._analysisCsvBtn.disabled = !(this._lastPsd && !this._lastPsd.insufficientData && this._lastPsd.freqs.length > 0);
-    } else if (isErp) {
-      this._analysisCsvBtn.textContent = "ERP CSV";
-      this._analysisCsvBtn.disabled = !(this._lastErp && this._lastErp.available && this._lastErp.timesMs.length > 0);
-    } else if (isErsp) {
-      this._analysisCsvBtn.textContent = "ERSP CSV";
-      this._analysisCsvBtn.disabled = !(this._lastErsp && this._lastErsp.available && this._lastErsp.nCols > 0);
-    } else {
-      this._analysisCsvBtn.disabled = true;
-    }
-  }
-
-  private _downloadAnalysisCsv(): void {
-    const payload = buildAnalysisCsvPayload({
-      mode: this._analysisMode,
-      lastPsd: this._lastPsd,
-      lastPsdMeta: this._lastPsdMeta,
-      lastErp: this._lastErp,
-      lastErpB: this._lastErpB,
-      lastErpDiff: this._lastErpDiff,
-      lastErpMeta: this._lastErpMeta,
-      lastErsp: this._lastErsp,
-      lastErspMeta: this._lastErspMeta,
-    });
-    if (!payload) return;
-    const blob = new Blob([payload.csv], { type: "text/csv;charset=utf-8" });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = payload.filename;
-    a.click();
-    setTimeout(() => URL.revokeObjectURL(url), 1000);
-  }
-
-  private _drawErp(): void {
-    this._syncAnalysisCsvButton();
-    renderErpCanvas(this._psdCanvas, {
-      erpA: this._lastErp,
-      erpB: this._lastErpB,
-      erpDiff: this._lastErpDiff,
-      trialTypeA: this._erpTrialType,
-      trialTypeB: this._erpCompareTrialType,
-      topoEnabled: this._erpTopoEnabled,
-      topoLatencyMs: this._erpTopoLatencyMs,
-      erpTopomap: this._lastErpTopomap,
-    });
-  }
-
-  private _updateStft(): void {
-    const deriv = this._derivations.find((d) => d.id === this._psdChannelId);
-    if (!deriv || !deriv.isVoltage || !deriv.isEegEligible) {
-      this._lastStft = undefined;
-      this._psdMetaEl.textContent = "Select a voltage EEG channel to compute STFT spectrogram.";
-      this._drawStft();
-      return;
-    }
-    const rawSegs = (this._lastSegments.get(deriv.id) ?? []).map((s) => ({ startSec: s.startSec, values: s.values }));
-    const badIntervals = this._activeBadIntervals(true);
-    const masked = badIntervals.length > 0
-      ? maskSegmentsWithBadIntervals(rawSegs, deriv.sampleRate, badIntervals)
-      : { segments: rawSegs, maskedSamples: 0 };
-    const stft = computeStftSpectrogram(
-      masked.segments,
-      deriv.sampleRate,
-      this._startSec,
-      this._startSec + this._windowSec,
-    );
-    this._lastStft = stft;
-    const badNote = masked.maskedSamples > 0 ? ` · ${masked.maskedSamples} BAD samples masked` : "";
-    this._psdMetaEl.textContent = stft.insufficientData
-      ? `${deriv.label} · ${stft.reason ?? "Insufficient data"}`
-      : `${deriv.label} (${this._montage}) · ${stft.nCols} frames × ${stft.nFreqs} bins · nperseg=${stft.nperseg} · [${stft.minDb.toFixed(1)}, ${stft.maxDb.toFixed(1)}] dB${badNote}`;
-    this.node.dataset.eegState = JSON.stringify(this._exportState());
-    this._drawStft();
-  }
-
-  private _drawStft(): void {
-    renderStftCanvas(this._psdCanvas, this._lastStft, this._startSec, this._windowSec);
-  }
-
-  private _updateTopomap(): void {
-    const band = TOPOMAP_BANDS.find((b) => b.id === this._topoBandId) ?? TOPOMAP_BANDS[2];
-    const samples: { label: string; psd: WelchPsdResult }[] = [];
-    const rec = this._recording;
-    const badIntervals = this._activeBadIntervals(true);
-    for (const d of this._derivations) {
-      if (!d.isVoltage || !d.isEegEligible) continue;
-      if (rec && this._isChannelBad(rec.channels[d.posIdx]?.label)) continue;
-      const segs = this._lastSegments.get(d.id);
-      if (!segs || !segs.length) continue;
-      const unmaskedVals = segs.map((s) => s.values);
-      const lockedNperseg = chooseWelchNperseg(unmaskedVals, d.sampleRate);
-      const maskedSegs = badIntervals.length > 0
-        ? maskSegmentsWithBadIntervals(segs.map((s) => ({ startSec: s.startSec, values: s.values })), d.sampleRate, badIntervals).segments
-        : segs;
-      const psd = computeWelchPsd(maskedSegs.map((s) => s.values), d.sampleRate, lockedNperseg || undefined);
-      if (!psd.insufficientData) samples.push({ label: d.label, psd });
-    }
-    const topo = computeTopomapGrid(samples, this._montage, band, 56);
-    this._lastTopomap = topo;
-    if (!topo.available) {
-      this._psdMetaEl.textContent = topo.reason ?? "Topomap unavailable.";
-    } else {
-      const warn = topo.sparseWarning ? ` · ⚠ ${topo.sparseWarning}` : "";
-      this._psdMetaEl.textContent =
-        `${band.label} · ${topo.electrodes.length} sites · montage=${this._montage} · [${topo.minDb.toFixed(1)}, ${topo.maxDb.toFixed(1)}] dB µV²${warn}`;
-    }
-    this.node.dataset.eegState = JSON.stringify(this._exportState());
-    this._drawTopomap();
-  }
-
-  private _drawTopomap(): void {
-    renderBandTopomapCanvas(this._psdCanvas, this._lastTopomap);
-  }
-
-  private _updatePsd(): void {
-    const deriv = this._derivations.find((d) => d.id === this._psdChannelId);
-    if (!deriv || !deriv.isVoltage || !deriv.isEegEligible) {
-      this._lastPsd = undefined;
-      this._lastPsdMeta = undefined;
-      this._psdMetaEl.textContent = "Select a voltage EEG channel to compute PSD.";
-      this._drawPsd();
-      return;
-    }
-    const segs = this._lastSegments.get(deriv.id) ?? [];
-    const unmaskedVals = segs.map((s) => s.values);
-    const lockedNperseg = chooseWelchNperseg(unmaskedVals, deriv.sampleRate);
-    const badIntervals = this._activeBadIntervals(true);
-    const masked = badIntervals.length > 0
-      ? maskSegmentsWithBadIntervals(segs.map((s) => ({ startSec: s.startSec, values: s.values })), deriv.sampleRate, badIntervals)
-      : { segments: segs.map((s) => ({ startSec: s.startSec, values: s.values })), maskedSamples: 0 };
-    const psd = computeWelchPsd(
-      masked.segments.map((s) => s.values),
-      deriv.sampleRate,
-      lockedNperseg || undefined,
-    );
-    this._lastPsd = psd;
-    this._lastPsdMeta = { channelLabel: deriv.label };
-    const filterNote =
-      this._filter.highPassHz || this._filter.lowPassHz || this._filter.notchHz
-        ? `filtered (HP ${this._filter.highPassHz || "off"}, LP ${this._filter.lowPassHz || "off"}, Notch ${this._filter.notchHz || "off"})`
-        : "unfiltered";
-    const badNote = masked.maskedSamples > 0 ? ` · ${masked.maskedSamples} BAD masked` : "";
-    if (psd.insufficientData) {
-      this._psdMetaEl.textContent = `${deriv.label} · ${psd.reason ?? "Insufficient data"}`;
-    } else {
-      let peakIdx = 1;
-      for (let i = 2; i < psd.psd.length; i++) {
-        if (psd.psd[i] > psd.psd[peakIdx]) peakIdx = i;
-      }
-      const peakHz = psd.freqs[peakIdx] ?? 0;
-      this._psdMetaEl.textContent =
-        `${deriv.label} (${this._montage}, ${filterNote}) · Δf=${psd.df.toFixed(2)} Hz · ${psd.segmentCount} seg(s) · nperseg=${psd.nperseg} · peak ${peakHz.toFixed(1)} Hz${badNote}`;
-    }
-    this.node.dataset.eegState = JSON.stringify(this._exportState());
-    this._drawPsd();
-  }
-
-  private _drawPsd(): void {
-    this._syncAnalysisCsvButton();
-    renderWelchPsdCanvas(this._psdCanvas, this._lastPsd);
   }
 
   private _drawCurrent(): void {

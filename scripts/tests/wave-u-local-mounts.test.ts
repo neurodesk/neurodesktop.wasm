@@ -266,6 +266,8 @@ test("Wave U Track 1: localFolderActions computes consistent buttons and badges 
     canAllowWrites: true,
     canUnmount: true,
     canForget: true,
+    canCopyToWorkspace: true,
+    canExportToFolder: true,
     badgeText: "Read-Only",
   });
 
@@ -283,6 +285,8 @@ test("Wave U Track 1: localFolderActions computes consistent buttons and badges 
     canAllowWrites: false,
     canUnmount: false,
     canForget: true,
+    canCopyToWorkspace: false,
+    canExportToFolder: false,
     badgeText: "Needs Permission",
   });
 
@@ -299,6 +303,8 @@ test("Wave U Track 1: localFolderActions computes consistent buttons and badges 
     canAllowWrites: false,
     canUnmount: true,
     canForget: false,
+    canCopyToWorkspace: true,
+    canExportToFolder: false,
     badgeText: "Snapshot (RO)",
   });
 });
@@ -794,9 +800,9 @@ test("Wave U Track 1 Round 3 hardening: durable-first write identity, restore pr
       },
     },
   );
-  const events5: string[] = [];
+  const events5: Array<{ type: string; reason?: string }> = [];
   mounts5.onChange((ev) => {
-    if (ev.reason) events5.push(ev.reason);
+    events5.push({ type: ev.type, reason: ev.reason });
   });
   const mounted5 = await mounts5.mount("readwrite");
   assert.ok(mounted5);
@@ -804,7 +810,15 @@ test("Wave U Track 1 Round 3 hardening: durable-first write identity, restore pr
   assert.equal(mounted5.canUpgrade, true, "fallback read-only mount must allow one-click Allow Writes");
   assert.equal(ws5.isReadOnly(`${mounted5.name}/README.txt`), true);
   await assert.rejects(() => ws5.write(`${mounted5.name}/blocked.txt`, new TextEncoder().encode("x")), /read-only|EROFS/i);
-  assert.ok(events5.some((r) => /Allow Writes/i.test(r)), "should emit user-visible guidance to click Allow Writes");
+  assert.ok(
+    events5.some((e) => e.type === "notice" && e.reason && /Allow Writes/i.test(e.reason)),
+    "should emit non-error 'notice' event with user-visible guidance to click Allow Writes",
+  );
+  assert.equal(
+    events5.some((e) => e.type === "unavailable"),
+    false,
+    "read-only fallback should emit 'notice' rather than 'unavailable'",
+  );
   // Verify the write lock was released on fallback so a peer tab can acquire write access if needed:
   const lockFree = await navigator.locks.request(
     `neurodesk-mount-rw:${mounted5.savedId}`,
@@ -1556,27 +1570,30 @@ test("Wave U Track 1 Round 10 hardening: atomic remove guards ephemeral-only reu
   (dir1.handle as unknown as Record<string, unknown>).isSameEntry = async (other: unknown) =>
     Boolean(other && typeof other === "object" && ((other as { __tag?: string }).__tag === tag1 || (other as { __fakeId?: string }).__fakeId === tag1));
   const tab1 = new LocalMounts({ workspace: new Workspace(new LocalMemoryFs()), handleStore: s1A });
-  const m1 = await tab1.mountHandle(dir1.handle, "read");
-  const oldId1 = m1.savedId!;
-  const dur1 = await s1B.upsert({ alias: "orig10", label: "orig10", handle: clone1 });
-  await tab1.allowWrites(m1.name);
-  // Inject ephemeral-only reuse at oldId1 right after the post-unmount hasKey() lookup:
-  const origHasKey1 = s1A.hasKey.bind(s1A);
-  let hasKeyCount1 = 0;
-  s1A.hasKey = async (id: string) => {
-    const res = await origHasKey1(id);
-    if (++hasKeyCount1 === 2) {
-      // Non-cloneable handle falls back to ephemeral-only under oldId1!
-      await s1A.upsert({ alias: "repl_eph10", label: "repl_eph10", handle: replEph1.handle, existingId: oldId1 });
-    }
-    return res;
-  };
-  await tab1.forget(oldId1);
-  assert.equal(await s1A.get(oldId1), undefined, "reused ephemeral-only record at oldId1 must be deleted");
-  assert.ok(await s1B.get(dur1.id), "canonical durable record must remain intact");
-  tab1.dispose();
-  s1A.close();
-  s1B.close();
+  try {
+    const m1 = await tab1.mountHandle(dir1.handle, "read");
+    const oldId1 = m1.savedId!;
+    const dur1 = await s1B.upsert({ alias: "orig10", label: "orig10", handle: clone1 });
+    await tab1.allowWrites(m1.name);
+    // Inject ephemeral-only reuse at oldId1 right after the post-unmount hasKey() lookup:
+    const origHasKey1 = s1A.hasKey.bind(s1A);
+    let hasKeyCount1 = 0;
+    s1A.hasKey = async (id: string) => {
+      const res = await origHasKey1(id);
+      if (++hasKeyCount1 === 2) {
+        // Non-cloneable handle falls back to ephemeral-only under oldId1!
+        await s1A.upsert({ alias: "repl_eph10", label: "repl_eph10", handle: replEph1.handle, existingId: oldId1 });
+      }
+      return res;
+    };
+    await tab1.forget(oldId1);
+    assert.equal(await s1A.get(oldId1), undefined, "reused ephemeral-only record at oldId1 must be deleted");
+    assert.ok(await s1B.get(dur1.id), "canonical durable record must remain intact");
+  } finally {
+    tab1.dispose();
+    s1A.close();
+    s1B.close();
+  }
 
   // 2. Durable key reuse right after the post-unmount hasKey() lookup hits MountHandleRedirectStaleError in remove().
   const db2 = `wave-u-r10-post-lookup-${Date.now()}`;
@@ -1589,25 +1606,28 @@ test("Wave U Track 1 Round 10 hardening: atomic remove guards ephemeral-only reu
   (dir2.handle as unknown as Record<string, unknown>).isSameEntry = async (other: unknown) =>
     Boolean(other && typeof other === "object" && ((other as { __tag?: string }).__tag === tag2 || (other as { __fakeId?: string }).__fakeId === tag2));
   const tab2 = new LocalMounts({ workspace: new Workspace(new LocalMemoryFs()), handleStore: s2A });
-  const m2 = await tab2.mountHandle(dir2.handle, "read");
-  const oldId2 = m2.savedId!;
-  const dur2 = await s2B.upsert({ alias: "orig10b", label: "orig10b", handle: cloneOrig2 });
-  await tab2.allowWrites(m2.name);
-  const origHasKey2 = s2A.hasKey.bind(s2A);
-  let hasKeyCount2 = 0;
-  s2A.hasKey = async (id: string) => {
-    const res = await origHasKey2(id);
-    if (++hasKeyCount2 === 2) {
-      await s2B.upsert({ alias: "repl10b", label: "repl10b", handle: cloneRepl2, existingId: oldId2 });
-    }
-    return res;
-  };
-  await tab2.forget(oldId2);
-  assert.equal(await s2B.get(oldId2), undefined, "post-lookup reused durable record at oldId2 must be deleted");
-  assert.ok(await s2B.get(dur2.id), "canonical durable record must NOT be deleted");
-  tab2.dispose();
-  s2A.close();
-  s2B.close();
+  try {
+    const m2 = await tab2.mountHandle(dir2.handle, "read");
+    const oldId2 = m2.savedId!;
+    const dur2 = await s2B.upsert({ alias: "orig10b", label: "orig10b", handle: cloneOrig2 });
+    await tab2.allowWrites(m2.name);
+    const origHasKey2 = s2A.hasKey.bind(s2A);
+    let hasKeyCount2 = 0;
+    s2A.hasKey = async (id: string) => {
+      const res = await origHasKey2(id);
+      if (++hasKeyCount2 === 2) {
+        await s2B.upsert({ alias: "repl10b", label: "repl10b", handle: cloneRepl2, existingId: oldId2 });
+      }
+      return res;
+    };
+    await tab2.forget(oldId2);
+    assert.equal(await s2B.get(oldId2), undefined, "post-lookup reused durable record at oldId2 must be deleted");
+    assert.ok(await s2B.get(dur2.id), "canonical durable record must NOT be deleted");
+  } finally {
+    tab2.dispose();
+    s2A.close();
+    s2B.close();
+  }
 
   // 3. Aborted guard getKey(oldId) inside remove() propagates failure even when canonical record is already absent.
   const db3 = `wave-u-r10-abort-guard-${Date.now()}`;

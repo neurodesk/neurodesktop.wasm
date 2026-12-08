@@ -1,0 +1,155 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import type { KernelHandle, Mount } from "unkernel";
+import { DESKTOP_IMAGE_STAMP_OFFSET } from "../../src/desktop-layout.ts";
+import { MAX_X11_PASTE_BYTES, XServer } from "../../src/container/xserver.ts";
+import { defaultGuiAppForFile, guestPathFor } from "../../src/app/gui-apps.ts";
+import { desktopSize } from "../../src/display.ts";
+
+const VALID_ID = "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789";
+
+function makeStampedImage(size: number, imageId: string): Uint8Array {
+  const bytes = new Uint8Array(size);
+  const stamp = new TextEncoder().encode(`NDIMG1:${imageId}\n`);
+  bytes.set(stamp, DESKTOP_IMAGE_STAMP_OFFSET);
+  return bytes;
+}
+
+function rangeResponse(image: Uint8Array, start: number, end: number): Response {
+  const slice = image.subarray(start, end + 1);
+  return new Response(new Uint8Array(slice), {
+    status: 206,
+    headers: {
+      "content-type": "application/octet-stream",
+      "content-range": `bytes ${start}-${end}/${image.byteLength}`,
+    },
+  });
+}
+
+test("Wave V Track 4: XServer.stop() returns to idle, restart() reboots cleanly, and pasteText() uses base64 argv without shell interpolation", async () => {
+  const image = makeStampedImage(4096, VALID_ID);
+  const mockFetch: typeof fetch = async (input) => {
+    const url = String(input);
+    if (url.endsWith("/desktop-boot.json")) {
+      return new Response(JSON.stringify({ version: 2, imageId: VALID_ID, size: 4096 }), { status: 200 });
+    }
+    return rangeResponse(image, 0, 327);
+  };
+
+  let mountCount = 0;
+  let unmountCount = 0;
+  let bootCount = 0;
+  const capturedPasteArgs: string[][] = [];
+
+  const fakeVm = {
+    async mount(path: string): Promise<Mount> {
+      mountCount++;
+      let isMounted = true;
+      return {
+        path,
+        get mounted() {
+          return isMounted;
+        },
+        stats: { requests: 0, errors: 0, bytesRead: 0, bytesWritten: 0 },
+        async unmount() {
+          if (isMounted) {
+            isMounted = false;
+            unmountCount++;
+          }
+        },
+      };
+    },
+    async exec(cmd: string, args: string[]) {
+      const script = args[1] ?? "";
+      if (cmd === "/bin/sh" && script.includes("neurodesk-kms.conf")) {
+        bootCount++;
+        return { exitCode: 0, stdout: "", stderr: "" };
+      }
+      if (cmd === "chroot" && args.some((a) => a.includes("xdotool"))) {
+        capturedPasteArgs.push([...args]);
+        return { exitCode: 0, stdout: "", stderr: "" };
+      }
+      return { exitCode: 0, stdout: "", stderr: "" };
+    },
+  } as unknown as KernelHandle;
+
+  const x = new XServer(fakeVm, { images: ["https://pages.example/images/"], fetch: mockFetch });
+  assert.equal(x.state, "idle");
+
+  // Paste while idle must reject cleanly.
+  await assert.rejects(() => x.pasteText("hello"), /not running/i);
+
+  // Start -> running.
+  await x.start();
+  assert.equal(x.state, "running");
+  assert.equal(bootCount, 1);
+  assert.equal(mountCount, 1);
+
+  // Paste with shell metacharacters is transported as pure base64 in argv $1 (zero interpolation).
+  const tricky = `hello 'world' "$(rm -rf /)" ; \`id\`\nline2`;
+  await x.pasteText(tricky);
+  assert.equal(capturedPasteArgs.length, 1);
+  const b64Arg = capturedPasteArgs[0].at(-1)!;
+  assert.equal(Buffer.from(b64Arg, "base64").toString("utf8"), tricky);
+  assert.equal(
+    capturedPasteArgs[0].some((a) => a.includes("rm -rf")),
+    false,
+    "shell payload must never appear raw in shell command string",
+  );
+
+  // Oversized paste payload is rejected cleanly.
+  await assert.rejects(() => x.pasteText("a".repeat(MAX_X11_PASTE_BYTES + 1)), /exceeds/i);
+
+  // Non-terminal stop() returns cleanly to idle and releases mount.
+  await x.stop();
+  assert.equal(x.state, "idle");
+  assert.equal(x.running, false);
+  assert.equal(unmountCount, 1);
+
+  // Restart brings X back up from idle -> running, and restart from running stops & reboots.
+  await x.restart();
+  assert.equal(x.state, "running");
+  assert.equal(bootCount, 2);
+  assert.equal(mountCount, 2);
+
+  await x.restart();
+  assert.equal(x.state, "running");
+  assert.equal(bootCount, 3);
+  assert.equal(mountCount, 3);
+  assert.equal(unmountCount, 2);
+
+  // Terminal dispose() permanently prevents restart().
+  await x.dispose();
+  assert.equal(x.state, "stopped");
+  assert.equal(unmountCount, 3);
+  await assert.rejects(() => x.restart(), /stopped/i);
+});
+
+test("Wave V Track 4: guestPathFor validates workspace paths and defaultGuiAppForFile selects imaging viewer", () => {
+  assert.equal(guestPathFor("sub-01/anat/T1w.nii.gz"), "/data/sub-01/anat/T1w.nii.gz");
+  assert.equal(guestPathFor("/sub 01/T1w;echo$.nii.gz/"), "/data/sub 01/T1w;echo$.nii.gz");
+  assert.equal(guestPathFor(""), "/data");
+  assert.throws(() => guestPathFor("../etc/passwd"), /Invalid workspace path/);
+  assert.throws(() => guestPathFor("sub-01/\0bad"), /Invalid workspace path/);
+
+  const apps = [
+    { label: "Bet", exec: "Bet" },
+    { label: "FSLeyes", exec: "fsleyes" },
+  ];
+  assert.equal(defaultGuiAppForFile(apps, "mni152.nii.gz")?.exec, "fsleyes");
+  assert.equal(defaultGuiAppForFile(apps, "notes.txt")?.exec, "Bet");
+  assert.equal(defaultGuiAppForFile([], "mni152.nii.gz"), undefined);
+});
+
+test("Wave V Track 4: desktopSize supports Fit (1440x900 cap) and 1:1 HiDPI (2560x1600 cap)", () => {
+  const fakeEl = { clientWidth: 1200, clientHeight: 800 } as HTMLElement;
+  assert.deepEqual(desktopSize(fakeEl), { width: 1200, height: 800 });
+
+  const hugeEl = { clientWidth: 2400, clientHeight: 1600 } as HTMLElement;
+  assert.deepEqual(desktopSize(hugeEl, { scaleMode: "fit" }), { width: 1350, height: 900 });
+  assert.deepEqual(desktopSize(hugeEl, { scaleMode: "1:1" }), { width: 2400, height: 1600 });
+
+  const ultraEl = { clientWidth: 4000, clientHeight: 2000 } as HTMLElement;
+  const capped = desktopSize(ultraEl, { scaleMode: "1:1" });
+  assert.ok(capped.width <= 2560 && capped.height <= 1600, `Expected <=2560x1600, got ${capped.width}x${capped.height}`);
+});

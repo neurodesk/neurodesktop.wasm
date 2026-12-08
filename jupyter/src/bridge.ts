@@ -46,7 +46,7 @@ export interface BridgeLocalFolderEntry {
 }
 
 export interface BridgeLocalMountEvent {
-  type: "attach" | "detach" | "update" | "unavailable" | "restore" | "forget";
+  type: "attach" | "detach" | "update" | "unavailable" | "notice" | "restore" | "forget";
   name: string;
   mount?: BridgeLocalMount;
   savedId?: string;
@@ -56,6 +56,8 @@ export interface BridgeLocalMountEvent {
 export interface BridgeCopyToWorkspacePlan {
   sourcePath: string;
   destRoot: string;
+  mountName?: string;
+  mountId?: number;
   items: Array<{ sourcePath: string; destPath: string; size: number }>;
   totalBytes: number;
   skippedCount: number;
@@ -820,6 +822,11 @@ export interface NeurodeskBridge {
   planExportToMount(sourcePath: string, mountName: string, targetSubdir?: string): Promise<BridgeWriteBackPlan>;
   commitExportToMount(plan: BridgeWriteBackPlan, conflictPolicy?: "skip" | "overwrite"): Promise<BridgeWriteBackResult>;
   runNiimathQuickOp(srcPath: string, op: BridgeNiimathQuickOpId): Promise<BridgeNiimathQuickOpResult>;
+  displayAvailable(): boolean;
+  openDisplay(): Promise<{ state: string; imageMiB: number }>;
+  launchGuiApp(build: string, exec: string, args?: string[]): Promise<{ started: boolean }>;
+  stopDisplay(): Promise<void>;
+  restartDisplay(): Promise<void>;
 }
 
 /**

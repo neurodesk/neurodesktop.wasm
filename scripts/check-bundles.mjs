@@ -23,12 +23,12 @@ const logLine = (...args) => { if (!jsonOutput) console.log(...args); };
 // Upper bounds (KiB) for uncompressed static JS referenced from each HTML entry.
 // Baseline at 5f24c4f:
 //   index.html:      1586.9 KiB -> ~1268 KiB (Wave U: sql.js + node-forge deferred)
-//   jupyter.html:    1713.1 KiB -> ~114.3 KiB -> ~102 KiB (Wave U: storage/connectors/runtime-host & cache deferred)
-//   containers.html: 3378.9 KiB -> 2075.7 KiB -> ~1825 KiB (Wave U: node-forge deferred; Display/XServer lazy)
-//   vscode.html:    19522.0 KiB -> 18248.9 KiB -> ~16682 KiB (Wave T: runtime, sql.js, archive-lib & PythonKernel deferred)
+//   jupyter.html:    1713.1 KiB -> ~122.2 KiB -> ~85.9 KiB (Wave V: LocalMounts / mount-handles / FolderFs / FileListFs deferred)
+//   containers.html: 3378.9 KiB -> 2075.7 KiB -> ~1856 KiB (Wave U: node-forge deferred; Display/XServer lazy)
+//   vscode.html:    19522.0 KiB -> 18248.9 KiB -> ~16711 KiB (Wave T: runtime, sql.js, archive-lib & PythonKernel deferred)
 const BUDGETS_KB = {
   "index.html": 1450,
-  "jupyter.html": 130,
+  "jupyter.html": 100,
   "containers.html": 2000,
   "vscode.html": 17200,
 };
@@ -36,9 +36,39 @@ const BUDGETS_KB = {
 // Entries whose static startup closure must stay free of deferred runtime chunks.
 const FORBIDDEN_STATIC_PATTERNS = {
   "index.html": [/^sql-wasm-browser-/],
-  "jupyter.html": [/^core-/, /^cpus-/, /^sql-wasm-browser-/, /^cache-/],
+  "jupyter.html": [
+    /^core-/,
+    /^cpus-/,
+    /^sql-wasm-browser-/,
+    /^cache-/,
+    /^local-mounts-/,
+    /^mount-handles-/,
+    /^folder-/,
+    /^file-list-fs-/,
+    /^mount-transfer-/,
+    /^display-/,
+    /^xserver-/,
+  ],
   "vscode.html": [/^core-/, /^cpus-/, /^sql-wasm-browser-/],
 };
+
+// Content markers that MUST exist in some built `dist/assets/*.js` chunk (so the check
+// cannot go silently stale if renamed) yet MUST NOT appear in any static JS asset of the entry.
+const FORBIDDEN_STATIC_MARKERS = {
+  "jupyter.html": ["neurodesk-mount-rw:", "isSameEntry", "exceeds the workspace RAM budget", "xserver"],
+};
+
+const allDistAssetJsTexts = readdirSync(resolve(distDir, "assets"))
+  .filter((name) => name.endsWith(".js"))
+  .map((name) => readFileSync(resolve(distDir, "assets", name), "utf8"));
+for (const markers of Object.values(FORBIDDEN_STATIC_MARKERS)) {
+  for (const marker of markers) {
+    if (!allDistAssetJsTexts.some((t) => t.includes(marker))) {
+      console.error(`Stale FORBIDDEN_STATIC_MARKERS entry "${marker}" (not found in any dist/assets/*.js chunk).`);
+      process.exit(1);
+    }
+  }
+}
 
 let failed = false;
 const jsonReport = { entries: {}, checks: {} };
@@ -59,7 +89,9 @@ for (const [html, budgetKb] of Object.entries(BUDGETS_KB)) {
   let totalGzipBytes = 0;
   const rows = [];
   const forbiddenHits = [];
+  const forbiddenMarkerHits = [];
   const forbiddenPatterns = FORBIDDEN_STATIC_PATTERNS[html] ?? [];
+  const forbiddenMarkers = FORBIDDEN_STATIC_MARKERS[html] ?? [];
   for (const rel of scripts) {
     const filePath = resolve(distDir, rel.slice(2));
     const buf = readFileSync(filePath);
@@ -72,12 +104,20 @@ for (const [html, budgetKb] of Object.entries(BUDGETS_KB)) {
     if (forbiddenPatterns.some((re) => re.test(base))) {
       forbiddenHits.push(rel);
     }
+    if (forbiddenMarkers.length > 0) {
+      const text = buf.toString("utf8");
+      for (const marker of forbiddenMarkers) {
+        if (text.includes(marker)) {
+          forbiddenMarkerHits.push(`${rel} (${marker})`);
+        }
+      }
+    }
   }
   const totalKb = totalBytes / 1024;
   const totalGzipKb = totalGzipBytes / 1024;
   const headroomKb = budgetKb - totalKb;
   const overBudget = totalKb > budgetKb;
-  const hasForbidden = forbiddenHits.length > 0;
+  const hasForbidden = forbiddenHits.length > 0 || forbiddenMarkerHits.length > 0;
   const status = !overBudget && !hasForbidden ? "OK" : hasForbidden ? "FORBIDDEN" : "OVER";
   if (!reportOnly && (overBudget || hasForbidden)) failed = true;
   rows.sort((a, b) => b.bytes - a.bytes);
@@ -90,14 +130,18 @@ for (const [html, budgetKb] of Object.entries(BUDGETS_KB)) {
     headroomKib: +headroomKb.toFixed(1),
     status,
     forbiddenHits,
+    forbiddenMarkerHits,
     assets: rows,
   };
   logLine(
     `${html.padEnd(16)} ${totalKb.toFixed(1).padStart(8)} KiB / ${String(budgetKb).padStart(5)} KiB  ` +
       `(gzip ${totalGzipKb.toFixed(1).padStart(6)} KiB, headroom ${headroomKb >= 0 ? "+" : ""}${headroomKb.toFixed(1)} KiB)  [${status}]`,
   );
-  if (hasForbidden) {
+  if (forbiddenHits.length > 0) {
     console.error(`  Forbidden static runtime chunk(s) in ${html}: ${forbiddenHits.join(", ")}`);
+  }
+  if (forbiddenMarkerHits.length > 0) {
+    console.error(`  Forbidden deferred code marker(s) in static ${html} assets: ${forbiddenMarkerHits.join(", ")}`);
   }
   const displayed = showAll ? rows : rows.slice(0, 6);
   for (const r of displayed) {

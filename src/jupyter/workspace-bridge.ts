@@ -1,5 +1,6 @@
 import type { Workspace } from "../app/files.ts";
-import { outputPathFor, type LocalMounts } from "../storage/local-mounts.ts";
+import type { LocalMountsLike } from "../storage/local-mount-types.ts";
+import { outputPathFor } from "../storage/mount-paths.ts";
 import type {
   BridgeCopyToWorkspacePlan,
   BridgeCopyToWorkspaceResult,
@@ -63,7 +64,7 @@ export interface WorkspaceBridgeSlice {
 export function createWorkspaceBridge(options: {
   workspace: Workspace;
   dirMtimes: DirMtimeCache;
-  localMounts: LocalMounts;
+  localMounts: LocalMountsLike;
 }): WorkspaceBridgeSlice {
   const { workspace, dirMtimes, localMounts } = options;
 
@@ -261,12 +262,12 @@ export function createWorkspaceBridge(options: {
 
     async planCopyFromMount(sourcePath: string, destDir?: string): Promise<BridgeCopyToWorkspacePlan> {
       const { planCopyToWorkspace } = await import("../storage/mount-transfer.ts");
-      return await planCopyToWorkspace(workspace, sourcePath, { destDir });
+      return await planCopyToWorkspace(workspace, sourcePath, { destDir, localMounts });
     },
 
     async commitCopyFromMount(plan: BridgeCopyToWorkspacePlan): Promise<BridgeCopyToWorkspaceResult> {
       const { commitCopyToWorkspace } = await import("../storage/mount-transfer.ts");
-      const res = await commitCopyToWorkspace(workspace, plan);
+      const res = await commitCopyToWorkspace(workspace, plan, { localMounts });
       dirMtimes.stable(res.destRoot, Date.now());
       return res;
     },

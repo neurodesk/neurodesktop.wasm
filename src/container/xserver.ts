@@ -21,6 +21,7 @@ export { X_BINDS, X_ENV, X_SHARE, X_SHARE_SETUP, X_UNBINDS, xDisplayEnv } from "
 
 const DEFAULT_START_TIMEOUT_MS = 120_000;
 const STAMP_PROBE_END = DESKTOP_IMAGE_STAMP_OFFSET + DESKTOP_IMAGE_STAMP_LENGTH - 1; // 327 -> 328 bytes
+export const MAX_X11_PASTE_BYTES = 32 * 1024;
 
 export interface XServerOptions {
   /**
@@ -259,8 +260,10 @@ export class XServer {
   private readonly vm: KernelHandle;
   private readonly options: XServerOptions;
   private readonly lifetime = new AbortController();
+  private bootController: AbortController | undefined;
   private _state: XServerState = "idle";
   private startPromise: Promise<void> | undefined;
+  private stopPromise: Promise<void> | undefined;
   private image: RangeFileFs | undefined;
   private mountedImage: Mount | undefined;
   private readonly root = `${X_SHARE}/root`;
@@ -279,27 +282,41 @@ export class XServer {
   }
 
   /**
-   * Starts Xorg and Openbox once. Safe to call concurrently; failed attempts
-   * clean up completely so subsequent retries start cleanly.
+   * Starts Xorg and Openbox once. Safe to call concurrently; waits for any
+   * in-flight `stop()` before booting, and cleans up completely on failure
+   * so subsequent retries start cleanly.
    */
   start(): Promise<void> {
     if (this._state === "stopped") {
       return Promise.reject(new Error("The X server has been stopped."));
     }
-    if (this._state === "running") return Promise.resolve();
+    if (this._state === "running" && !this.stopPromise) return Promise.resolve();
     if (this.startPromise) return this.startPromise;
-    this._state = "starting";
-    const promise = this.boot().finally(() => {
+    const pendingStop = this.stopPromise;
+    const bootCtrl = new AbortController();
+    this.bootController = bootCtrl;
+    const promise = (async () => {
+      if (pendingStop) {
+        await pendingStop.catch(() => {});
+      }
+      if (this._state === "stopped" || this.lifetime.signal.aborted || bootCtrl.signal.aborted) {
+        throw bootCtrl.signal.reason ?? new DOMException("X server start cancelled", "AbortError");
+      }
+      if (this._state === "running") return;
+      this._state = "starting";
+      await this.boot(bootCtrl);
+    })().finally(() => {
+      if (this.bootController === bootCtrl) this.bootController = undefined;
       if (this.startPromise === promise) this.startPromise = undefined;
     });
     this.startPromise = promise;
     return promise;
   }
 
-  private async boot(): Promise<void> {
+  private async boot(bootCtrl: AbortController): Promise<void> {
     const startTimeoutMs = this.options.startTimeoutMs ?? DEFAULT_START_TIMEOUT_MS;
     const timeoutSignal = AbortSignal.timeout(startTimeoutMs);
-    const bootSignal = AbortSignal.any([this.lifetime.signal, timeoutSignal]);
+    const bootSignal = AbortSignal.any([this.lifetime.signal, bootCtrl.signal, timeoutSignal]);
     const fetchFn = this.options.fetch ?? globalThis.fetch.bind(globalThis);
     const sources = this.options.images ?? [
       typeof document !== "undefined" ? new URL("./images/", document.baseURI).href : "./images/",
@@ -331,7 +348,7 @@ export class XServer {
         etag: found.etag,
         expectedImageId: found.imageId,
         fetch: fetchFn,
-        signal: this.lifetime.signal,
+        signal: AbortSignal.any([this.lifetime.signal, bootCtrl.signal]),
       });
 
       this.mountedImage = await this.vm.mount(`${X_SHARE}/image`, this.image, {
@@ -410,8 +427,8 @@ export class XServer {
       if (result.exitCode !== 0) {
         throw new Error(`The X server did not start: ${result.stderr.trim() || `exit ${result.exitCode}`}`);
       }
-      if (this._state === "stopped" || this.lifetime.signal.aborted) {
-        throw new DOMException("X server disposed during startup", "AbortError");
+      if (this._state === "stopped" || this.lifetime.signal.aborted || bootCtrl.signal.aborted) {
+        throw bootCtrl.signal.reason ?? new DOMException("X server stopped during startup", "AbortError");
       }
 
       this._state = "running";
@@ -421,7 +438,7 @@ export class XServer {
     } catch (error) {
       if (this._state !== "stopped") this._state = "idle";
       await this.teardown().catch(() => {});
-      if (timeoutSignal.aborted && !this.lifetime.signal.aborted) {
+      if (timeoutSignal.aborted && !this.lifetime.signal.aborted && !bootCtrl.signal.aborted) {
         throw new Error(`The X server timed out after ${Math.round(startTimeoutMs / 1000)} s.`);
       }
       throw error;
@@ -542,15 +559,84 @@ export class XServer {
     }
   }
 
+  /**
+   * Stops Xorg/Openbox and releases mounts/range handles cleanly, returning to
+   * `"idle"` so `start()` or `restart()` can bring the X server back up later.
+   * Unlike `dispose()`, `stop()` is non-terminal.
+   */
+  async stop(): Promise<void> {
+    if (this._state === "stopped") return;
+    if (this.stopPromise) return this.stopPromise;
+    const run = (async () => {
+      this.bootController?.abort(new DOMException("X server stopped", "AbortError"));
+      if (this.startPromise) {
+        await this.startPromise.catch(() => {});
+      }
+      await this.teardown().catch(() => {});
+      if (this._state !== "stopped") {
+        this._state = "idle";
+      }
+    })().finally(() => {
+      if (this.stopPromise === run) this.stopPromise = undefined;
+    });
+    this.stopPromise = run;
+    return run;
+  }
+
+  /** Cleanly stops the X server (if running or starting) and starts a fresh session. */
+  async restart(): Promise<void> {
+    if (this._state === "stopped" || this.lifetime.signal.aborted) {
+      throw new Error("The X server has been stopped.");
+    }
+    await this.stop();
+    if (this.lifetime.signal.aborted) {
+      throw new Error("The X server has been stopped.");
+    }
+    await this.start();
+  }
+
   /** Stops the X server permanently, aborting any in-flight startup and releasing all resources. */
   async dispose(): Promise<void> {
     if (this._state === "stopped") return;
     this._state = "stopped";
+    this.bootController?.abort(new DOMException("X server disposed", "AbortError"));
     this.lifetime.abort(new DOMException("X server disposed", "AbortError"));
     if (this.startPromise) {
       await this.startPromise.catch(() => {});
     }
+    if (this.stopPromise) {
+      await this.stopPromise.catch(() => {});
+    }
     await this.teardown().catch(() => {});
+  }
+
+  /**
+   * Types text into the currently focused X11 window via `xdotool type --file -`
+   * using base64 argv transport (zero shell interpolation, bounded at 32 KiB).
+   */
+  async pasteText(text: string, signal?: AbortSignal): Promise<void> {
+    if (!this.running) throw new Error("The X server is not running.");
+    if (!text) return;
+    const bytes = new TextEncoder().encode(text);
+    if (bytes.byteLength > MAX_X11_PASTE_BYTES) {
+      throw new Error(`Paste payload (${bytes.byteLength} bytes) exceeds the ${MAX_X11_PASTE_BYTES} byte limit.`);
+    }
+    let binary = "";
+    for (let i = 0; i < bytes.byteLength; i++) binary += String.fromCharCode(bytes[i]);
+    const b64 = btoa(binary);
+    const result = await this.x(
+      [
+        "/bin/sh",
+        "-c",
+        'if ! command -v xdotool >/dev/null 2>&1; then echo "xdotool is not installed in the desktop image" >&2; exit 127; fi; printf "%s" "$1" | base64 -d | xdotool type --clearmodifiers --delay 12 --file -',
+        "sh",
+        b64,
+      ],
+      signal,
+    );
+    if (result.exitCode !== 0) {
+      throw new Error(result.stderr.trim() || `Paste failed (exit ${result.exitCode})`);
+    }
   }
 
   /** How much of the guest image has been downloaded, in MiB. */

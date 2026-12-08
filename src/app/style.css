@@ -433,7 +433,13 @@ dialog.ask p { margin: 0 0 16px; }
 .toast button { margin-left: 10px; padding: 2px 10px; background: var(--accent); border-color: var(--accent); color: #0b1220; font-weight: 600; }
 
 /* Display tab: the X screen of graphical apps. */
+.display-panel:fullscreen { background: #000; }
+.display-bar { flex-wrap: wrap; gap: 6px; }
+.display-status { flex: 1 1 180px; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.display-controls { display: inline-flex; align-items: center; gap: 4px; flex-wrap: wrap; }
+.display-controls button[aria-pressed="true"] { background: #22324a; border-color: var(--accent); color: var(--accent); }
 .display-host { position: relative; min-height: 0; display: grid; place-items: center; overflow: hidden; container-type: size; background: #000; }
+.display-host.scale-native { overflow: auto; place-items: start; }
 .display-screen {
   max-width: 100cqw;
   max-height: 100cqh;
@@ -442,6 +448,12 @@ dialog.ask p { margin: 0 0 16px; }
   cursor: default;
   touch-action: none;
   outline: none;
+}
+.display-host.scale-native .display-screen {
+  max-width: none;
+  max-height: none;
+  width: auto;
+  height: auto;
 }
 #tool-apps { margin: 10px 0; }
 #tool-apps .chips { margin-bottom: 6px; }

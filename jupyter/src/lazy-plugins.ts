@@ -14,6 +14,7 @@ import { DRIVE_NAME, errorMessage, getBridge } from "./bridge.ts";
 import {
   CMD_OPEN_COHORT_WORKBENCH,
   CMD_OPEN_DICOM_BIDS,
+  CMD_OPEN_DISPLAY,
   CMD_OPEN_IN_WEBAPP,
   CMD_OPEN_PIPELINE_BUILDER,
   CMD_OPEN_QC_GALLERY,
@@ -701,5 +702,48 @@ export const neurodeskDicomBidsPlugin: JupyterFrontEndPlugin<void> = {
         rank: 65,
       });
     }
+  },
+};
+
+const DISPLAY_ICON = new LabIcon({
+  name: "neurodesk:display-icon",
+  svgstr: `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="3" width="20" height="14" rx="2"/><path d="M8 21h8M12 17v4"/></svg>`,
+});
+
+export const neurodeskDisplayPlugin: JupyterFrontEndPlugin<void> = {
+  id: "@neurodesk/jupyterlite-extension:display",
+  description: "Adds lazy on-demand X11 GUI Display launcher & command via the parent shell overlay.",
+  autoStart: true,
+  optional: [ILauncher, ICommandPalette],
+  activate: (
+    app: JupyterFrontEnd,
+    launcher: ILauncher | null,
+    palette: ICommandPalette | null,
+  ) => {
+    app.commands.addCommand(CMD_OPEN_DISPLAY, {
+      label: "GUI Display (X11)",
+      caption: "Open the on-demand X11 Display overlay for graphical container apps (FSLeyes, ITK-SNAP, etc.)",
+      icon: DISPLAY_ICON,
+      isEnabled: () => {
+        try {
+          return getBridge().displayAvailable();
+        } catch {
+          return false;
+        }
+      },
+      execute: async () => {
+        try {
+          await getBridge().openDisplay();
+        } catch (err) {
+          void showErrorMessage("GUI Display Unavailable", errorMessage(err));
+        }
+      },
+    });
+    palette?.addItem({ command: CMD_OPEN_DISPLAY, category: "Neurodesk" });
+    launcher?.add({
+      command: CMD_OPEN_DISPLAY,
+      category: "Neurodesk",
+      rank: 20,
+    });
   },
 };

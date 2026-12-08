@@ -7,7 +7,7 @@
     "predev": "node scripts/pack-desktop.mjs public/images && node scripts/build-jupyter.mjs --optional",
     "dev": "vite",
     "build": "node scripts/build-jupyter.mjs && tsc --noEmit && vite build && node scripts/pack-desktop.mjs dist/images --publish",
-    "check": "tsc --noEmit",
+    "check": "tsc --noEmit && node scripts/check-import-cycles.mjs",
     "smoke:cvmfs": "node scripts/smoke-cvmfs.ts",
     "smoke:desktop-stream": "node scripts/smoke-desktop-stream.mjs",
     "smoke:guest": "node scripts/smoke-guest.ts",

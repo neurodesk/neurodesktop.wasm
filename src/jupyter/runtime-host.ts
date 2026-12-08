@@ -5,7 +5,7 @@ import type { Build, ContainerRuntime } from "../container/runtime.ts";
 import { countingFetch, type TrafficStats } from "../container/traffic.ts";
 import type { DiskCache } from "../cvmfs/cache.ts";
 import { repository } from "../repository.ts";
-import type { LocalMounts } from "../storage/local-mounts.ts";
+import type { LocalMountsLike } from "../storage/local-mount-types.ts";
 import { getContainerSourceMode } from "../storage/opfs.ts";
 
 /**
@@ -111,9 +111,11 @@ export async function loadAppsInfo(run: ContainerRuntime): Promise<Record<string
 
 export async function bootJupyterRuntime(options: {
   workspace: Workspace;
-  localMounts: LocalMounts;
+  localMounts: LocalMountsLike;
   onTraffic: (stats: TrafficStats) => void;
   isCancelled: () => boolean;
+  display?: boolean;
+  displaySize?: { width: number; height: number };
 }): Promise<{ runtime: ContainerRuntime; disk: DiskCache | undefined; tools: Map<string, Build[]> }> {
   const [
     { default: initSqlJs },
@@ -121,27 +123,37 @@ export async function bootJupyterRuntime(options: {
     { DiskCache },
     { ContainerRuntime },
     { bootContainerKernel },
+    { xImageBases },
   ] = await Promise.all([
     import("sql.js"),
     import("sql.js/dist/sql-wasm.wasm?url"),
     import("../cvmfs/cache.ts"),
     import("../container/runtime.ts"),
     import("../container/boot.ts"),
+    import("../container/x-images.ts"),
   ]);
   if (options.isCancelled()) {
     throw new Error("Container runtime was stopped during startup.");
   }
   const sqlite = await initSqlJs({ locateFile: () => sqliteWasm });
   const disk = await DiskCache.open(repository).catch(() => undefined);
+  const trackedFetch = countingFetch(options.onTraffic);
+  const wantDisplay = options.display !== false;
   let run: ContainerRuntime;
   try {
     run = await ContainerRuntime.start({
       sqlite,
       workspace: options.workspace.memory,
-      fetch: countingFetch(options.onTraffic),
+      fetch: trackedFetch,
       disk,
       containerSource: getContainerSourceMode(),
-      boot: (mounts) => bootContainerKernel({ mounts, log: () => {} }),
+      boot: (mounts) =>
+        bootContainerKernel({
+          mounts,
+          display: wantDisplay ? (options.displaySize ?? { width: 1280, height: 720 }) : undefined,
+          log: () => {},
+        }),
+      display: wantDisplay ? { images: xImageBases(), fetch: trackedFetch } : undefined,
     });
   } catch (error) {
     disk?.close();

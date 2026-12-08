@@ -57,7 +57,7 @@ import type { TrafficStats } from "../container/traffic.ts";
 import type { DiskCache } from "../cvmfs/cache.ts";
 import { ensureIsolation } from "../isolation.ts";
 import { LocalMemoryFs } from "../storage/memory-fs.ts";
-import { LocalMounts } from "../storage/local-mounts.ts";
+import { LazyLocalMounts } from "../storage/local-mounts-lazy.ts";
 import { DirMtimeCache } from "./dir-mtimes.ts";
 import { createWorkspaceBridge, normalizeBridgePath } from "./workspace-bridge.ts";
 import { installPreloadRecovery } from "../preload-recovery.ts";
@@ -70,6 +70,7 @@ import {
   OpfsPersistence,
 } from "../storage/opfs.ts";
 import type { LoadedToolRuntime } from "./tool-runner.ts";
+import type { JupyterDisplayHost } from "./display-host.ts";
 import { installTutorialNotebook, TUTORIALS } from "./tutorials.ts";
 import "./style.css";
 
@@ -101,7 +102,7 @@ addViewSwitcher(headerLeft, "jupyter", $("h1"), {
   beforeNavigate: () => opfs.beforeNavigate(),
 });
 const dirMtimes = new DirMtimeCache();
-const localMounts = new LocalMounts({ workspace });
+const localMounts = new LazyLocalMounts({ workspace });
 const workspaceBridge = createWorkspaceBridge({ workspace, dirMtimes, localMounts });
 const activeBusyPaths = new Map<string, number>();
 
@@ -123,6 +124,7 @@ const activeKernels = new Set<PythonKernel>();
 const activeTerminals = new Set<Pty>();
 
 const initialContainer = new URLSearchParams(location.search).get("container")?.trim() || DEFAULT_CONTAINER;
+const displayWanted = new URLSearchParams(location.search).get("gui") !== "0";
 let selectedContainer = initialContainer;
 let catalog: Map<string, Build[]> | undefined;
 let runtimePromise: Promise<ContainerRuntime> | undefined;
@@ -137,6 +139,37 @@ let labFrame: HTMLIFrameElement | undefined;
 let pendingPipelineDraft: BridgePendingPipeline | undefined;
 let archiveLibraryPromise: Promise<ArchiveLibrary> | undefined;
 let archiveLibraryInstance: ArchiveLibrary | undefined;
+let displayHost: JupyterDisplayHost | undefined;
+let displayHostPromise: Promise<JupyterDisplayHost> | undefined;
+
+function getDisplayHost(): Promise<JupyterDisplayHost> {
+  if (displayHost) return Promise.resolve(displayHost);
+  if (!displayHostPromise) {
+    displayHostPromise = import("./display-host.ts")
+      .then(({ createJupyterDisplayHost }) => {
+        displayHost = createJupyterDisplayHost({
+          onStatus: (text, state) => setRuntimeStatus(text, state),
+        });
+        return displayHost;
+      })
+      .catch((err) => {
+        displayHostPromise = undefined;
+        throw err;
+      });
+  }
+  return displayHostPromise;
+}
+
+function initialDisplaySize(): { width: number; height: number } {
+  const width = Math.max(1, stage.clientWidth || window.innerWidth - 24);
+  const height = Math.max(1, stage.clientHeight || window.innerHeight - 54);
+  const cap = Math.min(1440 / width, 900 / height);
+  const scale = Math.min(1, cap);
+  return {
+    width: Math.max(640, Math.round(width * scale)),
+    height: Math.max(480, Math.round(height * scale)),
+  };
+}
 
 function getArchiveLibrary(): Promise<ArchiveLibrary> {
   if (!archiveLibraryPromise) {
@@ -197,6 +230,7 @@ function reportTraffic(stats: TrafficStats): void {
 }
 
 function focusFrame(): void {
+  if (displayHost?.isOpen()) return;
   labFrame?.contentWindow?.focus();
 }
 
@@ -284,6 +318,8 @@ async function ensureRuntime(): Promise<ContainerRuntime> {
       localMounts,
       onTraffic: reportTraffic,
       isCancelled: () => epoch !== runtimeEpoch,
+      display: displayWanted,
+      displaySize: displayWanted ? initialDisplaySize() : undefined,
     });
     runningRuntime = run;
     activeDiskCache = disk;
@@ -320,6 +356,9 @@ async function stopRuntime(): Promise<void> {
   runtimePromise = undefined;
   runningRuntime = undefined;
   activeDiskCache = undefined;
+  displayHost?.dispose();
+  displayHost = undefined;
+  displayHostPromise = undefined;
   await localMounts.attachRuntime(undefined);
   moduleSystem = undefined;
   appsInfo = {};
@@ -1034,6 +1073,42 @@ const bridge: NeurodeskBridge = {
       },
     };
   },
+
+  displayAvailable(): boolean {
+    return displayWanted;
+  },
+
+  async openDisplay(): Promise<{ state: string; imageMiB: number }> {
+    if (!displayWanted) {
+      throw new Error("Display is disabled for this session (remove ?gui=0 to enable X11).");
+    }
+    const [run, host] = await Promise.all([ensureRuntime(), getDisplayHost()]);
+    return await host.openForRuntime(run);
+  },
+
+  async launchGuiApp(build: string, exec: string, args: string[] = []): Promise<{ started: boolean }> {
+    if (!displayWanted) {
+      throw new Error("Display is disabled for this session (remove ?gui=0 to enable X11).");
+    }
+    const [resolvedBuild, run, host] = await Promise.all([resolveBuild(build), ensureRuntime(), getDisplayHost()]);
+    return await host.launchApp(run, resolvedBuild, exec, args);
+  },
+
+  async stopDisplay(): Promise<void> {
+    if (displayHost) {
+      await displayHost.stopDisplay(runningRuntime);
+    } else if (runningRuntime) {
+      await runningRuntime.stopDisplay();
+    }
+  },
+
+  async restartDisplay(): Promise<void> {
+    if (!displayWanted) {
+      throw new Error("Display is disabled for this session (remove ?gui=0 to enable X11).");
+    }
+    const [run, host] = await Promise.all([ensureRuntime(), getDisplayHost()]);
+    await host.restartDisplay(run);
+  },
 };
 
 declare global {
@@ -1137,6 +1212,10 @@ async function start(): Promise<void> {
     return;
   }
 
+  // Probe IndexedDB early in parallel with OPFS restore; on cold profiles with zero
+  // remembered folders this skips loading `local-mounts.ts` completely.
+  localMounts.prewarm();
+
   await opfs.initOnStartup({
     onProgress: (msg) => {
       loadingEl.textContent = msg;
@@ -1229,6 +1308,40 @@ async function start(): Promise<void> {
   frame.allow = "clipboard-read; clipboard-write";
   labFrame = frame;
   stage.replaceChildren(frame);
+
+  const isLoopback = location.hostname === "127.0.0.1" || location.hostname === "localhost";
+  if (isLoopback && new URLSearchParams(location.search).get("e2e") === "1") {
+    (window as unknown as { __neurodeskJupyterE2E?: unknown }).__neurodeskJupyterE2E = {
+      localMountsLoaded: () => localMounts.loaded,
+      displayHostLoaded: () => Boolean(displayHost),
+      isDisplayOpen: () => Boolean(displayHost?.isOpen()),
+      async openMockDisplay() {
+        const host = await getDisplayHost();
+        const state = { running: true, state: "running" as const, stopCount: 0, restartCount: 0, pasted: [] as string[] };
+        let currentMode = { width: 800, height: 600 };
+        const fakeVm = {
+          display: { get mode() { return currentMode; } },
+          frameSeq: 1,
+          frame: (buf: Uint8ClampedArray) => { buf.fill(32); return true; },
+          requestFrame: () => {},
+          updateDisplaySize: (sz: { width: number; height: number }) => { currentMode = { ...sz }; },
+          evdev: { moveTo: () => {}, tabletButton: () => {}, tabletWheel: () => {}, key: () => {} },
+        } as unknown as import("unkernel/web").WorkerKernel;
+        const fakeX = {
+          get running() { return state.running; },
+          get state() { return state.state; },
+          imageMiB: () => (state.running ? 24 : 0),
+          resized: async () => {},
+          windows: async () => (state.running ? [{ id: "0x2", title: "MockApp" }] : []),
+          stop: async () => { state.stopCount++; state.running = false; (state as { state: string }).state = "idle"; },
+          restart: async () => { state.restartCount++; state.running = true; (state as { state: string }).state = "running"; },
+          pasteText: async (text: string) => { state.pasted.push(text); },
+        } as unknown as import("../container/xserver.ts").XServer;
+        host.openWithMock(fakeVm, fakeX);
+        return state;
+      },
+    };
+  }
 }
 
 void start();

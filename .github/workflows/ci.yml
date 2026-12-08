@@ -169,7 +169,7 @@ jobs:
         run: |
           npm ci
           npm --prefix jupyter ci
-          pip install -r jupyter/requirements.txt "playwright==${PLAYWRIGHT_VERSION}" "pytest==${PYTEST_VERSION}"
+          pip install --retries 5 --timeout 30 -r jupyter/requirements.txt "playwright==${PLAYWRIGHT_VERSION}" "pytest==${PYTEST_VERSION}"
       - name: Cache Playwright Chromium
         id: pw-cache
         uses: actions/cache@v4
@@ -177,12 +177,7 @@ jobs:
           path: ~/.cache/ms-playwright
           key: playwright-${{ runner.os }}-${{ runner.arch }}-${{ env.PLAYWRIGHT_VERSION }}
       - name: Install Playwright Chromium
-        run: |
-          if [ "${{ steps.pw-cache.outputs.cache-hit }}" != "true" ]; then
-            python -m playwright install chromium --with-deps
-          else
-            python -m playwright install-deps chromium
-          fi
+        run: bash scripts/ci/ensure-playwright-chromium.sh --cache-hit "${{ steps.pw-cache.outputs.cache-hit }}"
       - name: Cache lmLite self-hosted ML assets
         uses: actions/cache@v4
         with:

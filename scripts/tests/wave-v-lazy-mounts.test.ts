@@ -1,0 +1,301 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import "fake-indexeddb/auto";
+import { Workspace } from "../../src/app/files.ts";
+import { LocalMemoryFs } from "../../src/storage/memory-fs.ts";
+import { LazyLocalMounts } from "../../src/storage/local-mounts-lazy.ts";
+import {
+  hasSavedMountHandles,
+  MOUNT_HANDLES_CHANNEL_NAME,
+} from "../../src/storage/mount-handles-schema.ts";
+import { IdbMountHandleStore } from "../../src/storage/mount-handles.ts";
+import { LocalMounts } from "../../src/storage/local-mounts.ts";
+import {
+  commitCopyToWorkspace,
+  planCopyToWorkspace,
+} from "../../src/storage/mount-transfer.ts";
+import type { FolderPicker, MountableRuntime } from "../../src/storage/local-mount-types.ts";
+
+function makeFakeDir(name: string, id: string, files: Record<string, string> = { "README.txt": "hello" }) {
+  const fileMap = new Map(Object.entries(files));
+  const handle = {
+    kind: "directory" as const,
+    name,
+    __fakeId: id,
+    async queryPermission() {
+      return "granted" as PermissionState;
+    },
+    async requestPermission() {
+      return "granted" as PermissionState;
+    },
+    async isSameEntry(other: unknown) {
+      return Boolean(other && typeof other === "object" && (other as { __fakeId?: string }).__fakeId === id);
+    },
+    async *values(): AsyncIterableIterator<unknown> {
+      for (const [fname, content] of fileMap) {
+        const bytes = new TextEncoder().encode(content);
+        yield {
+          kind: "file",
+          name: fname,
+          async getFile() {
+            return new File([bytes], fname, { lastModified: 1700000000000 });
+          },
+        };
+      }
+    },
+    async *entries(): AsyncIterableIterator<[string, unknown]> {
+      for (const [fname, content] of fileMap) {
+        const bytes = new TextEncoder().encode(content);
+        yield [
+          fname,
+          {
+            kind: "file",
+            name: fname,
+            async getFile() {
+              return new File([bytes], fname, { lastModified: 1700000000000 });
+            },
+          },
+        ];
+      }
+    },
+    async getFileHandle(fname: string) {
+      if (!fileMap.has(fname)) throw new DOMException("Not found", "NotFoundError");
+      const bytes = new TextEncoder().encode(fileMap.get(fname)!);
+      return {
+        kind: "file",
+        name: fname,
+        async getFile() {
+          return new File([bytes], fname, { lastModified: 1700000000000 });
+        },
+      };
+    },
+    async getDirectoryHandle() {
+      throw new DOMException("Not found", "NotFoundError");
+    },
+  } as unknown as FileSystemDirectoryHandle;
+  return handle;
+}
+
+test("Wave V Track 1: hasSavedMountHandles detects empty vs populated DB without leaving empty DB behind", async () => {
+  const dbName = `wave-v-probe-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+  assert.equal(await hasSavedMountHandles(dbName), false);
+
+  const dbsAfterColdProbe = await indexedDB.databases();
+  assert.equal(
+    dbsAfterColdProbe.some((d) => d.name === dbName),
+    false,
+    "cold probe via indexedDB.databases() must not create an empty database",
+  );
+
+  const store = new IdbMountHandleStore(dbName);
+  try {
+    const cloneable = { kind: "directory", name: "bids_probe" } as unknown as FileSystemDirectoryHandle;
+    const saved = await store.upsert({ alias: "bids_probe", label: "bids_probe", handle: cloneable });
+    assert.equal(await hasSavedMountHandles(dbName), true, "probe must see newly saved handle");
+
+    await store.remove(saved.id);
+    assert.equal(await hasSavedMountHandles(dbName), false, "probe returns false once store is empty");
+  } finally {
+    store.close();
+  }
+});
+
+test("Wave V Track 1: LazyLocalMounts defers loading on cold profile, picks before import, replays runtime, retries load error, and handles BroadcastChannel", async () => {
+  const ws = new Workspace(new LocalMemoryFs());
+  const order: string[] = [];
+  let loadCalls = 0;
+  let pickResult: Awaited<ReturnType<FolderPicker["pick"]>> = undefined;
+
+  const picker: FolderPicker = {
+    capability: "fsa",
+    async pick() {
+      order.push("pick");
+      return pickResult;
+    },
+  };
+
+  let failFirstLoad = true;
+  const loader = async () => {
+    loadCalls++;
+    order.push(`load#${loadCalls}`);
+    if (failFirstLoad) {
+      failFirstLoad = false;
+      throw new Error("Transient chunk fetch error");
+    }
+    return await import("../../src/storage/local-mounts.ts");
+  };
+
+  let probeVal = false;
+  const lazy = new LazyLocalMounts(
+    { workspace: ws },
+    {
+      picker,
+      loader,
+      probe: async () => probeVal,
+      dbName: `wave-v-lazy-main-${Date.now()}`,
+    },
+  );
+
+  try {
+    // 1. Cold restore does NOT load local-mounts.ts.
+    const coldEntries = await lazy.restore();
+    assert.deepEqual(coldEntries, []);
+    assert.equal(loadCalls, 0);
+    assert.equal(lazy.loaded, false);
+
+    // 2. attachRuntime before load does NOT trigger load, and records latest runtime.
+    const mountedInVm: string[] = [];
+    const runtimeA: MountableRuntime = {
+      async mountFolder(name) {
+        mountedInVm.push(`A:${name}`);
+        return { async unmount() {} };
+      },
+      async unmountFolder() {},
+    };
+    const runtimeB: MountableRuntime = {
+      async mountFolder(name) {
+        mountedInVm.push(`B:${name}`);
+        return { async unmount() {} };
+      },
+      async unmountFolder() {},
+    };
+    await lazy.attachRuntime(runtimeA);
+    await lazy.attachRuntime(runtimeB);
+    assert.equal(loadCalls, 0, "attachRuntime must not trigger lazy module load");
+
+    // 3. Cancelled picker does NOT load local-mounts.ts.
+    pickResult = undefined;
+    const cancelled = await lazy.mount("read");
+    assert.equal(cancelled, undefined);
+    assert.deepEqual(order, ["pick"]);
+    assert.equal(loadCalls, 0, "cancelled picker must not load local-mounts.ts");
+
+    // 4. First real mount runs picker BEFORE loader; transient load error resets single-flight so retry succeeds.
+    const dirHandle = makeFakeDir("bids_lazy", "lazy-1", { "sub-01.txt": "ok" });
+    pickResult = { kind: "fsa", name: "bids_lazy", handle: dirHandle };
+    await assert.rejects(() => lazy.mount("read"), /Transient chunk fetch error/);
+    assert.deepEqual(order, ["pick", "pick", "load#1"]);
+    assert.equal(lazy.loaded, false);
+
+    // Retry succeeds and replays runtimeB (not stale runtimeA)!
+    const mounted = await lazy.mount("read");
+    assert.ok(mounted);
+    assert.equal(mounted.name, "bids_lazy");
+    assert.equal(lazy.loaded, true);
+    assert.deepEqual(order, ["pick", "pick", "load#1", "pick", "load#2"]);
+    assert.deepEqual(mountedInVm, ["B:bids_lazy"], "latest runtime must be replayed on load");
+
+    await lazy.unmount(mounted.name);
+  } finally {
+    lazy.dispose();
+  }
+
+  // 5. BroadcastChannel handoff while unloaded triggers load + restore.
+  if (typeof BroadcastChannel !== "undefined") {
+    const bcDb = `wave-v-bc-${Date.now()}`;
+    let bcLoadCalls = 0;
+    let restoreResolved!: () => void;
+    const restoredP = new Promise<void>((r) => {
+      restoreResolved = r;
+    });
+    const lazyBc = new LazyLocalMounts(
+      { workspace: new Workspace(new LocalMemoryFs()) },
+      {
+        picker: { capability: "fsa", async pick() { return undefined; } },
+        probe: async () => false,
+        dbName: bcDb,
+        loader: async () => {
+          bcLoadCalls++;
+          return await import("../../src/storage/local-mounts.ts");
+        },
+      },
+    );
+    const unsub = lazyBc.onChange((ev) => {
+      if (ev.type === "restore") restoreResolved();
+    });
+    const sender = new BroadcastChannel(MOUNT_HANDLES_CHANNEL_NAME);
+    try {
+      sender.postMessage({ dbName: bcDb, reason: "upsert" });
+      await restoredP;
+      assert.equal(bcLoadCalls, 1, "BroadcastChannel message for matching dbName should load and restore");
+      assert.equal(lazyBc.loaded, true);
+    } finally {
+      unsub();
+      sender.close();
+      lazyBc.dispose();
+    }
+  }
+});
+
+test("Wave V Track 1: CopyToWorkspacePlan binds mountId and rejects stale/swapped mounts on commit", async () => {
+  const ws = new Workspace(new LocalMemoryFs());
+  const mounts = new LocalMounts({ workspace: ws });
+  try {
+    const dirA = makeFakeDir("study", "study-a", { "a.txt": "alpha" });
+    const dirB = makeFakeDir("study", "study-b", { "a.txt": "beta" });
+
+    const mountedA = await mounts.mountHandle(dirA, "read");
+    const plan = await planCopyToWorkspace(ws, mountedA.name, { localMounts: mounts });
+    assert.equal(plan.mountName, mountedA.name);
+    assert.equal(plan.mountId, mountedA.mountId);
+
+    // Swap mount under the same alias before commit:
+    await mounts.unmount(mountedA.name);
+    const mountedB = await mounts.mountHandle(dirB, "read");
+    assert.equal(mountedB.name, mountedA.name);
+    assert.notEqual(mountedB.mountId, mountedA.mountId);
+
+    await assert.rejects(
+      () => commitCopyToWorkspace(ws, plan, { localMounts: mounts }),
+      /changed or was unmounted/i,
+      "commitCopyToWorkspace must reject when mountId changed since plan",
+    );
+
+    // Re-planning against mountedB succeeds:
+    const freshPlan = await planCopyToWorkspace(ws, mountedB.name, { localMounts: mounts });
+    const result = await commitCopyToWorkspace(ws, freshPlan, { localMounts: mounts });
+    assert.equal(result.copiedFiles.length, 1);
+    assert.equal(ws.memory.readText(`/${result.copiedFiles[0]}`), "beta");
+  } finally {
+    mounts.dispose();
+  }
+});
+
+test("Wave V Track 1: reconnect() revalidates raw key absence when supersededIds has savedId", async () => {
+  const dbName = `wave-v-reconn-revalidate-${Date.now()}`;
+  const sA = new IdbMountHandleStore(dbName);
+  const sB = new IdbMountHandleStore(dbName);
+  const origTag = "wv-reconn-orig";
+  const replTag = "wv-reconn-repl";
+  const cloneOrig = { kind: "directory", name: "orig_study", __tag: origTag } as unknown as FileSystemDirectoryHandle;
+  const cloneRepl = { kind: "directory", name: "repl_study", __tag: replTag } as unknown as FileSystemDirectoryHandle;
+  const dirOrig = makeFakeDir("orig_study", origTag, { "a.txt": "orig" });
+  (dirOrig as unknown as Record<string, unknown>).isSameEntry = async (other: unknown) =>
+    Boolean(other && typeof other === "object" && ((other as { __tag?: string }).__tag === origTag || (other as { __fakeId?: string }).__fakeId === origTag));
+
+  const tab = new LocalMounts({ workspace: new Workspace(new LocalMemoryFs()), handleStore: sA });
+  try {
+    const m = await tab.mountHandle(dirOrig, "read");
+    const oldId = m.savedId!;
+    const durOrig = await sB.upsert({ alias: "orig_study", label: "orig_study", handle: cloneOrig });
+    await tab.allowWrites(m.name);
+    assert.equal(tab.get(m.name)?.savedId, durOrig.id);
+
+    // Unmount canonical so orig_study moves to remembered under durOrig.id
+    await tab.unmount(m.name);
+
+    // Peer reuses oldId for an unrelated replacement folder!
+    await sB.upsert({ alias: "repl_study", label: "repl_study", handle: cloneRepl, existingId: oldId });
+
+    // Reconnecting oldId MUST revalidate raw key absence and target the reused repl_study
+    // record at oldId rather than following the stale redirect to durOrig.id!
+    const reconnected = await tab.reconnect(oldId);
+    assert.equal(reconnected.savedId, oldId, "reconnect(oldId) must bind to reused oldId, not durOrig.id");
+    assert.equal(reconnected.name, "repl_study", "reconnect(oldId) must mount the reused replacement folder");
+    assert.equal(tab.get("orig_study"), undefined, "stale redirect must not mount durOrig when oldId was reused");
+  } finally {
+    tab.dispose();
+    sA.close();
+    sB.close();
+  }
+});

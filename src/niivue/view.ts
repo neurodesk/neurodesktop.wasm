@@ -1,29 +1,15 @@
 import { Niivue, SLICE_TYPE } from "@niivue/niivue";
 import {
   computeDrawnRoiStats,
-  computeGlobalFmriQcAsync,
   computeMultiLabelRoiStats,
   computeRobustWindowRange,
   rasVoxelToNativeIjk,
-  sampleVoxelTimeSeries,
   spatialUnitToMm,
-  type GlobalFmriQcResult,
   type IntensityScaling,
   type NiiVueVolumeLike,
-  type PowerFdResult,
   type RobustWindowRange,
   type RoiStats,
-  type VoxelTimeSeries,
 } from "./analysis.ts";
-import {
-  findStatClustersAsync,
-  formatClustersCsv,
-  type ClusterScanSnapshot,
-  type ClusterTableResult,
-  type ClusterTailMode,
-} from "./clusters.ts";
-import { computeClusterDisplayParams } from "./cluster-export.ts";
-import type { DwiInspectionResult } from "./dwi.ts";
 import {
   checkAtlasSpaceCompatibility,
   coordinateSpaceLabel,
@@ -43,165 +29,41 @@ import {
   isRemoteUrl,
   normalizeWorkspacePath,
 } from "./layer-source.ts";
-import {
-  buildMotionScrubExport,
-  renderClustersTablePanel,
-  renderDwiBadgePanel,
-  renderFmriQcPanel,
-  renderMotionQcPanel,
-  renderRoiStatsPanel,
-  renderTimeSeriesPlotPanel,
-  type RenderedDvarsKey,
-  type RenderedMotionKey,
-} from "./panels.ts";
+import { renderRoiStatsPanel } from "./panels.ts";
 import { CrosshairSyncController } from "./sync.ts";
 import type { NiivueHostIO } from "./host-io.ts";
 import {
   collectWorkspaceVolumes,
-  gzipNiftiBytes,
-  inspectWorkspaceDwiSidecars,
-  inspectWorkspaceMotionSidecars,
   loadWorkspaceLabelAtlas,
 } from "./view-sidecars.ts";
 import {
   buildSceneBookmarkSnapshot,
   resolveBookmarkSavePath,
-  saveClusterMaskArtifacts,
 } from "./view-bookmarks.ts";
 import { buildNiivueToolbar } from "./view-toolbar.ts";
+import { createCineController } from "./view-cine.ts";
+import { createClustersSection } from "./view-clusters.ts";
+import { createDrawingSaver } from "./view-drawing.ts";
+import { createQcSection } from "./view-qc.ts";
+import {
+  COLORMAPS,
+  resolveSliceType,
+  type ClusterMaskSaveResult,
+  type NiivueController,
+  type NiivueLayerSpec,
+  type NiivueOpenSpec,
+  type NiivueState,
+} from "./view-types.ts";
 
 export { normalizeWorkspacePath };
-export type { NiivueHostIO };
-
-export interface NiivueLayerSpec {
-  path?: string;
-  url?: string;
-  name?: string;
-  colormap?: string;
-  opacity?: number;
-  cal_min?: number;
-  cal_max?: number;
-}
-
-export interface NiivueOpenSpec {
-  volumes?: NiivueLayerSpec[];
-  meshes?: NiivueLayerSpec[];
-  sliceType?: "axial" | "coronal" | "sagittal" | "multiplanar" | "render" | number;
-  showToolbar?: boolean;
-  compact?: boolean;
-}
-
-export interface NiivueState {
-  ready: boolean;
-  error?: string;
-  volumes: number;
-  meshes: number;
-  activeLayer: number;
-  colormap: string;
-  sliceType: number;
-  crosshair: string;
-  crosshairMM?: [number, number, number];
-  crosshairVox?: [number, number, number];
-  crosshairIjk?: [number, number, number];
-  calMin?: number;
-  calMax?: number;
-  hasDrawing: boolean;
-  drawingRevision: number;
-  backgroundPath?: string;
-  lastSavedRoi?: { maskPath: string; backgroundPath: string };
-  crosshairSynced: boolean;
-  drawingEnabled: boolean;
-  penValue: number;
-  frame4D: number;
-  totalFrames4D: number;
-  cinePlaying?: boolean;
-  cineFps?: number;
-  coordinateSpace?: "MNI" | "World (mm)";
-  atlasPath?: string;
-  atlasHit?: AtlasLookupResult;
-  atlasMismatch?: string;
-  dwiInspection?: DwiInspectionResult;
-  motionQc?: PowerFdResult;
-  fmriQc?: GlobalFmriQcResult;
-  clusters?: ClusterTableResult;
-}
-
-export interface ClusterMaskSaveResult {
-  niftiPath: string;
-  tsvPath: string;
-  labeledClusters: number;
-  totalClusters: number;
-  truncated: boolean;
-  exceedsCohortLabelCap: boolean;
-  geometryPreservedFromRawHeader: boolean;
-  tsvSaved: boolean;
-  addedAsOverlay: boolean;
-  warnings: string[];
-}
-
-export interface NiivueController {
-  element: HTMLElement;
-  resize: () => void;
-  dispose: () => void;
-  state: () => NiivueState;
-  subscribeState: (listener: (state: NiivueState) => void) => () => void;
-  setSliceType: (kind: "axial" | "coronal" | "sagittal" | "multiplanar" | "render") => void;
-  setColormap: (colormap: string) => void;
-  setOpacity: (opacity: number) => void;
-  setActiveLayer: (index: number) => void;
-  setWindowRange: (calMin: number, calMax: number) => void;
-  autoWindowRange: () => RobustWindowRange | undefined;
-  setFrame4D: (frame: number) => void;
-  setCinePlayback: (playing: boolean, fps?: number) => void;
-  setDrawing: (enabled: boolean, penValue?: number) => void;
-  undoDrawing: () => void;
-  drawRoiVoxel: (rx: number, ry: number, rz: number, penValue?: number) => void;
-  getRoiStats: (label?: number) => RoiStats | undefined;
-  getMultiLabelRoiStats: () => RoiStats[];
-  runQuickOp: (op: "smooth2mm" | "otsuMask" | "inm1000") => Promise<{ outputPath: string; bytes: number }>;
-  getTimeSeries: (voxRAS?: [number, number, number]) => VoxelTimeSeries | undefined;
-  computeFmriQc: () => Promise<GlobalFmriQcResult | undefined>;
-  computeClusters: (opts: {
-    threshold: number;
-    tailMode?: ClusterTailMode;
-    minVoxels?: number;
-    maxClusters?: number;
-    layerIndex?: number;
-    frame?: number;
-  }) => Promise<ClusterTableResult | undefined>;
-  applyClusterThresholdToDisplay: () => boolean;
-  saveClusterMask: (opts?: { addAsOverlay?: boolean }) => Promise<ClusterMaskSaveResult>;
-  getDwiInspection: () => DwiInspectionResult | undefined;
-  getMotionQc: () => PowerFdResult | undefined;
-  setCrosshairSync: (enabled: boolean) => void;
-  setCrosshairMM: (mm: [number, number, number]) => void;
-  setVoxel: (voxRAS: [number, number, number]) => void;
-  loadLabelAtlas: (atlasPath: string, lutPath?: string) => Promise<{ path: string; lutEntries: number }>;
-  clearLabelAtlas: () => void;
-  exportSceneBookmark: () => NiivueSceneBookmark;
-  saveSceneBookmark: (targetPath?: string) => Promise<string>;
-  loadSceneBookmark: (bookmarkPath: string) => Promise<NiivueSceneBookmark>;
-  saveDrawingToWorkspace: (targetPath?: string, opts?: { silent?: boolean }) => Promise<string>;
-  exportDrawingBytes: () => Promise<{ bytes: Uint8Array; gzipped: boolean }>;
-  addOverlay: (layer: NiivueLayerSpec) => Promise<void>;
-  saveScreenshot: (filename?: string) => void;
-}
-
-const COLORMAPS = [
-  "gray", "hot", "cool", "winter", "warm", "plasma", "viridis", "red", "green", "blue", "redyell",
-];
-
-function resolveSliceType(kind: NiivueOpenSpec["sliceType"], hasOnlyMeshes: boolean): number {
-  if (typeof kind === "number") return kind;
-  switch (kind) {
-    case "axial": return SLICE_TYPE.AXIAL;
-    case "coronal": return SLICE_TYPE.CORONAL;
-    case "sagittal": return SLICE_TYPE.SAGITTAL;
-    case "render": return SLICE_TYPE.RENDER;
-    case "multiplanar": return SLICE_TYPE.MULTIPLANAR;
-    default: return hasOnlyMeshes ? SLICE_TYPE.RENDER : SLICE_TYPE.MULTIPLANAR;
-  }
-}
+export type {
+  ClusterMaskSaveResult,
+  NiivueController,
+  NiivueHostIO,
+  NiivueLayerSpec,
+  NiivueOpenSpec,
+  NiivueState,
+};
 
 /**
  * Mounts an interactive NiiVue viewer inside `container` with layer management,
@@ -304,138 +166,6 @@ export function createNiivueViewer(
   roiStatsEl.className = "nv-roi-stats";
   roiStatsEl.hidden = true;
 
-  const tsWrap = document.createElement("div");
-  tsWrap.className = "nv-ts-wrap";
-  tsWrap.hidden = true;
-  const tsHeaderRow = document.createElement("div");
-  tsHeaderRow.style.cssText = "display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;";
-  const tsHeader = document.createElement("div");
-  tsHeader.className = "nv-ts-header";
-  const fmriQcBtn = document.createElement("button");
-  fmriQcBtn.type = "button";
-  fmriQcBtn.className = "nv-btn";
-  fmriQcBtn.textContent = "Compute fMRI QC (tSNR/DVARS)";
-  fmriQcBtn.title = "Compute global 4D foreground tSNR and DVARS spike trace on demand";
-  fmriQcBtn.setAttribute("data-testid", "nv-fmri-qc-btn");
-  tsHeaderRow.append(tsHeader, fmriQcBtn);
-  const tsPlotHost = document.createElement("div");
-  const tsQcHost = document.createElement("div");
-  tsQcHost.className = "nv-ts-qc";
-  tsQcHost.setAttribute("data-testid", "nv-fmri-qc-host");
-  tsQcHost.hidden = true;
-  const tsMotionHost = document.createElement("div");
-  tsMotionHost.className = "nv-ts-qc";
-  tsMotionHost.setAttribute("data-testid", "nv-motion-fd-host");
-  tsMotionHost.hidden = true;
-  tsWrap.append(tsHeaderRow, tsPlotHost, tsQcHost, tsMotionHost);
-
-  const dwiBadgeEl = document.createElement("div");
-  dwiBadgeEl.className = "nv-roi-stats";
-  dwiBadgeEl.setAttribute("data-testid", "nv-dwi-badge");
-  dwiBadgeEl.hidden = true;
-
-  const clustersWrap = document.createElement("div");
-  clustersWrap.className = "nv-ts-wrap";
-  clustersWrap.setAttribute("data-testid", "nv-clusters-panel");
-  clustersWrap.hidden = true;
-  const clustersCtrlRow = document.createElement("div");
-  clustersCtrlRow.style.cssText = "display:flex;align-items:center;gap:6px;flex-wrap:wrap;font-size:11px;";
-  const clustersThreshLabel = document.createElement("label");
-  clustersThreshLabel.textContent = "Thresh ";
-  const clustersThreshInput = document.createElement("input");
-  clustersThreshInput.type = "number";
-  clustersThreshInput.step = "any";
-  clustersThreshInput.min = "0.0001";
-  clustersThreshInput.value = "2.3";
-  clustersThreshInput.className = "nv-win-input";
-  clustersThreshInput.style.width = "62px";
-  clustersThreshInput.setAttribute("aria-label", "Cluster threshold");
-  clustersThreshInput.setAttribute("data-testid", "nv-clusters-thresh");
-  clustersThreshLabel.append(clustersThreshInput);
-
-  const clustersTailSelect = document.createElement("select");
-  clustersTailSelect.className = "nv-select";
-  clustersTailSelect.setAttribute("aria-label", "Cluster tail mode");
-  clustersTailSelect.setAttribute("data-testid", "nv-clusters-tail");
-  clustersTailSelect.append(
-    new Option("Two-sided (±)", "two-sided"),
-    new Option("Positive (+)", "positive"),
-    new Option("Negative (−)", "negative"),
-  );
-
-  const clustersMinLabel = document.createElement("label");
-  clustersMinLabel.textContent = "Min vox ";
-  const clustersMinInput = document.createElement("input");
-  clustersMinInput.type = "number";
-  clustersMinInput.min = "1";
-  clustersMinInput.step = "1";
-  clustersMinInput.value = "5";
-  clustersMinInput.className = "nv-win-input";
-  clustersMinInput.style.width = "54px";
-  clustersMinInput.setAttribute("aria-label", "Minimum cluster extent in voxels");
-  clustersMinInput.setAttribute("data-testid", "nv-clusters-min-vox");
-  clustersMinLabel.append(clustersMinInput);
-
-  const clustersRunBtn = document.createElement("button");
-  clustersRunBtn.type = "button";
-  clustersRunBtn.className = "nv-btn";
-  clustersRunBtn.textContent = "Find Clusters";
-  clustersRunBtn.setAttribute("data-testid", "nv-clusters-run");
-
-  const clustersCsvBtn = document.createElement("button");
-  clustersCsvBtn.type = "button";
-  clustersCsvBtn.className = "nv-btn";
-  clustersCsvBtn.textContent = "CSV";
-  clustersCsvBtn.title = "Download cluster peak table as RFC-4180 CSV";
-  clustersCsvBtn.setAttribute("data-testid", "nv-clusters-csv");
-  clustersCsvBtn.disabled = true;
-
-  const clustersApplyBtn = document.createElement("button");
-  clustersApplyBtn.type = "button";
-  clustersApplyBtn.className = "nv-btn";
-  clustersApplyBtn.textContent = "Apply to Display";
-  clustersApplyBtn.title = "Sync active cluster threshold and tail colormap to the scanned layer (below-threshold transparency applies on overlays)";
-  clustersApplyBtn.setAttribute("data-testid", "nv-clusters-apply");
-  clustersApplyBtn.disabled = true;
-
-  const clustersSaveMaskBtn = document.createElement("button");
-  clustersSaveMaskBtn.type = "button";
-  clustersSaveMaskBtn.className = "nv-btn";
-  clustersSaveMaskBtn.textContent = "Save Mask";
-  clustersSaveMaskBtn.title = "Save ranked 1..K INT16 NIfTI-1 cluster parcellation (*_clusters_dseg.nii.gz) + BIDS LUT (*_clusters_dseg.tsv) to /data";
-  clustersSaveMaskBtn.setAttribute("data-testid", "nv-clusters-save-mask");
-  clustersSaveMaskBtn.disabled = true;
-
-  const clustersOverlayLabel = document.createElement("label");
-  clustersOverlayLabel.style.cssText = "display:inline-flex;align-items:center;gap:3px;cursor:pointer;color:#b9c2d3;";
-  clustersOverlayLabel.title = "Load the saved cluster mask as a label overlay after saving";
-  const clustersOverlayChk = document.createElement("input");
-  clustersOverlayChk.type = "checkbox";
-  clustersOverlayChk.checked = true;
-  clustersOverlayChk.setAttribute("data-testid", "nv-clusters-add-overlay");
-  clustersOverlayLabel.append(clustersOverlayChk, "Overlay");
-
-  const clustersSummaryEl = document.createElement("span");
-  clustersSummaryEl.className = "nv-ts-header";
-  clustersSummaryEl.setAttribute("data-testid", "nv-clusters-summary");
-  clustersSummaryEl.textContent = "Set threshold and click Find Clusters (active layer).";
-
-  clustersCtrlRow.append(
-    clustersThreshLabel,
-    clustersTailSelect,
-    clustersMinLabel,
-    clustersRunBtn,
-    clustersApplyBtn,
-    clustersSaveMaskBtn,
-    clustersOverlayLabel,
-    clustersCsvBtn,
-    clustersSummaryEl,
-  );
-  const clustersTableHost = document.createElement("div");
-  clustersTableHost.style.cssText = "max-height:180px;overflow:auto;margin-top:6px;";
-  clustersWrap.append(clustersCtrlRow, clustersTableHost);
-
-  analysisPanel.append(dwiBadgeEl, roiStatsEl, tsWrap, clustersWrap);
   root.append(analysisPanel);
 
   const footer = document.createElement("div");
@@ -461,9 +191,6 @@ export function createNiivueViewer(
   let lastSavedRoi: { maskPath: string; backgroundPath: string } | undefined;
   let currentFrame4D = 0;
   let totalFrames4D = 1;
-  let cinePlaying = false;
-  let cineFps = 2;
-  let cineTimer: ReturnType<typeof setTimeout> | undefined;
   let loadedAtlas: LoadedLabelAtlas | undefined;
   let lastAtlasHit: AtlasLookupResult | undefined;
   let lastAtlasMismatch: string | undefined;
@@ -473,22 +200,11 @@ export function createNiivueViewer(
   let showRoiStats = false;
   let showPlot4D = false;
   let showClusters = false;
-  let lastClusters: ClusterTableResult | undefined;
-  let lastClusterSnapshot: ClusterScanSnapshot | undefined;
-  let clustersGen = 0;
-  let clustersComputing = false;
-  let clustersSaving = false;
-  let dwiInspection: DwiInspectionResult | undefined;
-  let dwiDetectGen = 0;
-  let motionQc: PowerFdResult | undefined;
-  let motionDetectGen = 0;
-  let savingScrubTsv = false;
-  let renderedMotionKey: RenderedMotionKey | undefined;
-  const fmriQcCache = new Map<string, GlobalFmriQcResult>();
-  let fmriQcGen = 0;
-  let fmriQcComputing = false;
-  let renderedDvarsKey: RenderedDvarsKey | undefined;
   const savedOpacity = new Map<string, number>();
+  const volumeScaling = new Map<string, IntensityScaling>();
+  const volumeScalingUnverified = new Set<string>();
+  const volumeXformCode = new Map<string, number>();
+  const volumeRawHeader = new Map<string, Uint8Array>();
   const layerResolver = createLayerResolver(io, {
     useQFormNotSForm: () => useQFormNotSForm(),
     onWarn: (msg) => showBanner(msg),
@@ -503,12 +219,60 @@ export function createNiivueViewer(
     dragAndDropEnabled: false,
   });
 
+  const qcSection = createQcSection({
+    nv,
+    io,
+    volumeScaling,
+    volumeScalingUnverified,
+    volumeWorkspacePaths,
+    isDisposed: () => disposed,
+    isReady: () => ready,
+    isPlot4DVisible: () => showPlot4D,
+    getCrosshairVox: () => currentCrosshairVox,
+    backgroundFrame4D: () => backgroundFrame4D(),
+    updateAnalysisVisibility: () => updateAnalysisVisibility(),
+    showBanner: (msg, isError, autoHideMs) => showBanner(msg, isError, autoHideMs),
+    emitStateChange: () => emitStateChange(),
+  });
+
+  const clustersSection = createClustersSection({
+    nv,
+    io,
+    volumeScaling,
+    volumeXformCode,
+    volumeRawHeader,
+    volumeWorkspacePaths,
+    isDisposed: () => disposed,
+    isReady: () => ready,
+    getSelectedLayer: () => selectedLayer,
+    getLoadedAtlas: () => loadedAtlas,
+    useQFormNotSForm: () => useQFormNotSForm(),
+    isVisible: () => showClusters,
+    applyWorldMMWithBounds: (mm) => applyWorldMMWithBounds(mm),
+    emitLocalMM: (mm) => syncController.emitLocalMM(mm),
+    showBanner: (msg, isError, autoHideMs) => showBanner(msg, isError, autoHideMs),
+    syncLayerControls: () => syncLayerControls(),
+    emitStateChange: () => emitStateChange(),
+    addOverlay: (layer, opts) => addOverlay(layer, opts),
+  });
+
+  analysisPanel.append(qcSection.dwiBadgeEl, roiStatsEl, qcSection.tsWrap, clustersSection.element);
+
+  clustersBtn?.addEventListener("click", () => {
+    showClusters = !showClusters;
+    updateAnalysisVisibility();
+    if (showClusters && clustersSection.getLastClusters()) {
+      clustersSection.renderTable();
+    }
+  });
+
   function updateAnalysisVisibility(): void {
+    const hasDwi = Boolean(qcSection.getDwiInspection());
     roiStatsEl.hidden = !showRoiStats;
-    tsWrap.hidden = !showPlot4D;
-    clustersWrap.hidden = !showClusters;
-    dwiBadgeEl.hidden = !dwiInspection;
-    analysisPanel.hidden = !showRoiStats && !showPlot4D && !showClusters && !dwiInspection;
+    qcSection.tsWrap.hidden = !showPlot4D;
+    clustersSection.element.hidden = !showClusters;
+    qcSection.dwiBadgeEl.hidden = !hasDwi;
+    analysisPanel.hidden = !showRoiStats && !showPlot4D && !showClusters && !hasDwi;
     if (roiStatsBtn) {
       roiStatsBtn.classList.toggle("nv-btn-active", showRoiStats);
       roiStatsBtn.setAttribute("aria-pressed", String(showRoiStats));
@@ -525,11 +289,6 @@ export function createNiivueViewer(
       try { nv.resizeListener(); } catch {}
     }
   }
-
-  const volumeScaling = new Map<string, IntensityScaling>();
-  const volumeScalingUnverified = new Set<string>();
-  const volumeXformCode = new Map<string, number>();
-  const volumeRawHeader = new Map<string, Uint8Array>();
 
   function isCoord3(val: unknown): val is ArrayLike<number> {
     return (
@@ -617,478 +376,17 @@ export function createNiivueViewer(
     });
   }
 
-  function getTimeSeries(voxRAS?: [number, number, number]): VoxelTimeSeries | undefined {
-    if (disposed || !ready || !nv.volumes.length) return undefined;
-    const bg = nv.volumes[0] as unknown as NiiVueVolumeLike;
-    const dims = bg.dimsRAS ?? bg.hdr?.dims;
-    const fallbackVox: [number, number, number] = [
-      Math.floor((dims?.[1] ?? 1) / 2),
-      Math.floor((dims?.[2] ?? 1) / 2),
-      Math.floor((dims?.[3] ?? 1) / 2),
-    ];
-    return sampleVoxelTimeSeries(bg, voxRAS ?? currentCrosshairVox ?? fallbackVox, volumeScaling.get(bg.id));
-  }
+  const getTimeSeries = (voxRAS?: [number, number, number]) => qcSection.getTimeSeries(voxRAS);
+  const resetFmriQcUi = () => qcSection.resetFmriQcUi();
+  const computeFmriQc = () => qcSection.computeFmriQc();
+  const detectDwiSidecarsForBackground = () => qcSection.detectDwiSidecarsForBackground();
+  const detectMotionSidecarForBackground = () => qcSection.detectMotionSidecarForBackground();
+  const refreshTimeSeriesPanel = () => qcSection.refreshTimeSeriesPanel();
+  const resetClustersUi = () => clustersSection.reset();
+  const computeClusters = (opts: Parameters<NiivueController["computeClusters"]>[0]) => clustersSection.computeClusters(opts);
+  const applyClusterThresholdToDisplay = () => clustersSection.applyClusterThresholdToDisplay();
+  const saveClusterMask = (opts?: { addAsOverlay?: boolean }) => clustersSection.saveClusterMask(opts);
 
-  function resetFmriQcUi(): void {
-    fmriQcGen++;
-    fmriQcCache.clear();
-    fmriQcComputing = false;
-    renderedDvarsKey = undefined;
-    fmriQcBtn.disabled = false;
-    fmriQcBtn.textContent = "Compute fMRI QC (tSNR/DVARS)";
-    tsQcHost.replaceChildren();
-    tsQcHost.hidden = true;
-  }
-
-  function renderFmriQcSection(bgId: string, bgFrame: number): void {
-    renderedDvarsKey = renderFmriQcPanel(tsQcHost, {
-      bgId,
-      bgFrame,
-      qc: fmriQcCache.get(bgId),
-      computing: fmriQcComputing,
-      renderedKey: renderedDvarsKey,
-    });
-  }
-
-  async function computeFmriQc(): Promise<GlobalFmriQcResult | undefined> {
-    if (disposed || !ready || !nv.volumes.length) return undefined;
-    const bg = nv.volumes[0] as unknown as NiiVueVolumeLike;
-    const cached = fmriQcCache.get(bg.id);
-    if (cached) {
-      renderFmriQcSection(bg.id, backgroundFrame4D());
-      return cached;
-    }
-    const gen = ++fmriQcGen;
-    fmriQcComputing = true;
-    fmriQcBtn.disabled = true;
-    fmriQcBtn.textContent = "Computing QC…";
-    renderFmriQcSection(bg.id, backgroundFrame4D());
-    try {
-      const result = await computeGlobalFmriQcAsync(bg, {
-        scalingOverride: volumeScaling.get(bg.id),
-        shouldCancel: () => disposed || gen !== fmriQcGen,
-      });
-      if (disposed || gen !== fmriQcGen || result.cancelled) return undefined;
-      fmriQcCache.set(bg.id, result);
-      renderFmriQcSection(bg.id, backgroundFrame4D());
-      emitStateChange();
-      return result;
-    } finally {
-      if (gen === fmriQcGen) {
-        fmriQcComputing = false;
-        fmriQcBtn.disabled = false;
-        fmriQcBtn.textContent = fmriQcCache.has(bg.id) ? "Recompute fMRI QC" : "Compute fMRI QC (tSNR/DVARS)";
-      }
-    }
-  }
-
-  fmriQcBtn.addEventListener("click", () => {
-    const bgId = nv.volumes[0]?.id;
-    if (bgId) fmriQcCache.delete(bgId);
-    void computeFmriQc();
-  });
-
-  function updateClusterActionButtons(res: ClusterTableResult | undefined): void {
-    const hasClusters = Boolean(res && !res.error && res.clusters.length > 0);
-    clustersCsvBtn.disabled = !hasClusters;
-    clustersApplyBtn.disabled = !hasClusters;
-    clustersSaveMaskBtn.disabled = !hasClusters || !io.writeFile || clustersSaving;
-  }
-
-  function resetClustersUi(): void {
-    clustersGen++;
-    clustersComputing = false;
-    lastClusters = undefined;
-    lastClusterSnapshot = undefined;
-    clustersRunBtn.disabled = false;
-    clustersRunBtn.textContent = "Find Clusters";
-    updateClusterActionButtons(undefined);
-    clustersSummaryEl.textContent = "Set threshold and click Find Clusters (active layer).";
-    clustersTableHost.replaceChildren();
-  }
-
-  function renderClustersTable(res: ClusterTableResult | undefined): void {
-    renderClustersTablePanel(clustersSummaryEl, clustersTableHost, {
-      res,
-      computing: clustersComputing,
-      onUpdateButtons: updateClusterActionButtons,
-      onSelectClusterPeak: (rank, peakWorldMm) => {
-        const resApply = applyWorldMMWithBounds(peakWorldMm);
-        if (resApply) {
-          syncController.emitLocalMM(resApply.applied);
-          if (resApply.clamped) {
-            showBanner(
-              `Cluster #${rank} peak (${peakWorldMm.map((v) => v.toFixed(1)).join(", ")} mm) lies outside background FOV; crosshair clamped to (${resApply.applied.map((v) => v.toFixed(1)).join(", ")} mm).`,
-              false,
-              4000,
-            );
-          }
-        }
-      },
-    });
-  }
-
-  async function computeClusters(opts: {
-    threshold: number;
-    tailMode?: ClusterTailMode;
-    minVoxels?: number;
-    maxClusters?: number;
-    layerIndex?: number;
-    frame?: number;
-  }): Promise<ClusterTableResult | undefined> {
-    if (disposed || !ready || !nv.volumes.length) return undefined;
-    const layerIdx = Math.max(0, Math.min(opts.layerIndex ?? selectedLayer, nv.volumes.length - 1));
-    const vol = nv.volumes[layerIdx] as unknown as (NiiVueVolumeLike & { id: string; name?: string }) | undefined;
-    if (!vol) return undefined;
-
-    const volFrame = opts.frame ?? (() => {
-      try {
-        const f = nv.getFrame4D(vol.id);
-        return Number.isFinite(f) ? Math.max(0, Math.floor(f)) : 0;
-      } catch {
-        return 0;
-      }
-    })();
-
-    const gen = ++clustersGen;
-    clustersComputing = true;
-    clustersRunBtn.disabled = true;
-    clustersRunBtn.textContent = "Scanning…";
-    if (showClusters) renderClustersTable(undefined);
-
-    let resolveAtlasRegion: ((worldMm: [number, number, number]) => string | undefined) | undefined;
-    if (loadedAtlas) {
-      const xform = volumeXformCode.get(vol.id);
-      const volWithSpace: BackgroundSpaceLike = xform !== undefined ? { ...vol, effectiveXformCode: xform } : vol;
-      const compat = checkAtlasSpaceCompatibility(volWithSpace, loadedAtlas, useQFormNotSForm());
-      if (compat.ok) {
-        const atlasSnap = loadedAtlas;
-        resolveAtlasRegion = (mm) => {
-          const hit = lookupAtlasLabelAtWorldMm(atlasSnap, mm);
-          return hit ? `${hit.name} (#${hit.labelId})` : undefined;
-        };
-      }
-    }
-
-    const scanScaling = volumeScaling.get(vol.id);
-    const scanImgRef = vol.img;
-    try {
-      const result = await findStatClustersAsync(vol, {
-        threshold: opts.threshold,
-        tailMode: opts.tailMode,
-        minVoxels: opts.minVoxels,
-        maxClusters: opts.maxClusters,
-        frame: volFrame,
-        scalingOverride: scanScaling,
-        resolveAtlasRegion,
-        shouldCancel: () => disposed || gen !== clustersGen,
-      });
-      if (disposed || gen !== clustersGen || result.cancelled) return undefined;
-      lastClusters = result;
-      lastClusterSnapshot = scanImgRef
-        ? {
-            volumeId: vol.id,
-            imgRef: scanImgRef,
-            frame: result.frame,
-            threshold: result.threshold,
-            tailMode: result.tailMode,
-            minVoxels: result.minVoxels,
-            maxClusters: Math.max(1, opts.maxClusters ?? 200),
-            scalingOverride: scanScaling,
-          }
-        : undefined;
-      renderClustersTable(result);
-      emitStateChange();
-      return result;
-    } finally {
-      if (gen === clustersGen) {
-        clustersComputing = false;
-        clustersRunBtn.disabled = false;
-        clustersRunBtn.textContent = "Find Clusters";
-      }
-    }
-  }
-
-  function applyClusterThresholdToDisplay(): boolean {
-    if (disposed || !ready || !lastClusters || lastClusters.error || !lastClusters.clusters.length) {
-      return false;
-    }
-    const volIdx = nv.volumes.findIndex((v) => v.id === lastClusters!.volumeId);
-    if (volIdx < 0) {
-      showBanner("Scanned cluster layer is no longer loaded; re-run Find Clusters.", true, 4000);
-      return false;
-    }
-    const vol = nv.volumes[volIdx] as unknown as NiiVueVolumeLike & {
-      id: string;
-      colormap?: string;
-      colormapNegative?: string;
-      cal_min?: number;
-      cal_max?: number;
-      cal_minNeg?: number;
-      cal_maxNeg?: number;
-      global_max?: number;
-    };
-    const params = computeClusterDisplayParams(vol, lastClusters, lastClusterSnapshot?.scalingOverride);
-    vol.cal_min = params.calMin;
-    vol.cal_max = params.calMax;
-    vol.colormapNegative = params.colormapNegative;
-    vol.cal_minNeg = params.calMinNeg;
-    vol.cal_maxNeg = params.calMaxNeg;
-    if (volIdx > 0 && (vol.colormap === "gray" || !vol.colormap) && lastClusters.tailMode !== "negative") {
-      vol.colormap = "hot";
-    }
-    nv.updateGLVolume();
-    syncLayerControls();
-    emitStateChange();
-
-    const notes: string[] = [];
-    if (volIdx === 0) {
-      notes.push("below-threshold transparency applies to overlay layers (layer > 0)");
-    }
-    const curFrame = Math.max(0, Math.floor(nv.getFrame4D(vol.id) || 0));
-    if (curFrame !== lastClusters.frame) {
-      notes.push(`clusters were scanned on frame ${lastClusters.frame} (viewing frame ${curFrame})`);
-    }
-    const noteSuffix = notes.length ? ` (${notes.join("; ")})` : "";
-    showBanner(
-      `Applied ${lastClusters.tailMode} threshold (${lastClusters.threshold}) to ${lastClusters.volumeName}${noteSuffix}.`,
-      false,
-      4500,
-    );
-    return true;
-  }
-
-  async function saveClusterMask(opts?: { addAsOverlay?: boolean }): Promise<ClusterMaskSaveResult> {
-    if (disposed || !ready) throw new Error("Viewer is not ready.");
-    if (!io.writeFile) throw new Error("Workspace writeFile bridge is not available.");
-    if (clustersSaving) {
-      throw new Error("Cluster mask save is already in progress.");
-    }
-    const clusterSnap = lastClusters;
-    const scanSnap = lastClusterSnapshot;
-    if (!clusterSnap || clusterSnap.error || !clusterSnap.clusters.length) {
-      throw new Error("Run Find Clusters first to produce non-empty clusters.");
-    }
-    const volIdx = nv.volumes.findIndex((v) => v.id === clusterSnap.volumeId);
-    if (volIdx < 0) {
-      throw new Error("Scanned cluster layer is no longer loaded; re-run Find Clusters.");
-    }
-    const vol = nv.volumes[volIdx] as unknown as NiiVueVolumeLike & {
-      id: string;
-      name?: string;
-      hdr?: NiiVueVolumeLike["hdr"] & { qform_code?: number; sform_code?: number };
-    };
-
-    clustersSaving = true;
-    clustersSaveMaskBtn.disabled = true;
-    clustersSaveMaskBtn.textContent = "Saving…";
-    try {
-      const saved = await saveClusterMaskArtifacts({
-        io,
-        vol,
-        clusterSnap,
-        scanSnap,
-        rawSourceHeader: volumeRawHeader.get(vol.id),
-        srcWsPath: volumeWorkspacePaths.get(vol.id),
-      });
-
-      const wantOverlay = opts?.addAsOverlay ?? clustersOverlayChk.checked;
-      let addedAsOverlay = false;
-      if (wantOverlay && saved.tsvSaved && !disposed) {
-        await addOverlay(
-          {
-            path: saved.niftiPath,
-            colormap: "roi_i256",
-            opacity: 0.7,
-            cal_min: 0,
-            cal_max: Math.max(1, saved.maxLabel),
-          },
-          { preserveSelectedLayer: true },
-        );
-        addedAsOverlay = true;
-      }
-
-      const warnSuffix = saved.warnings.length ? ` · ${saved.warnings.join("; ")}` : "";
-      showBanner(
-        `Saved cluster mask /data/${saved.niftiPath} (${saved.labeledClusters} label${saved.labeledClusters === 1 ? "" : "s"})${saved.tsvSaved ? ` + ${saved.tsvPath}` : ""}${warnSuffix}`,
-        !saved.tsvSaved,
-        6000,
-      );
-
-      return {
-        niftiPath: saved.niftiPath,
-        tsvPath: saved.tsvPath,
-        labeledClusters: saved.labeledClusters,
-        totalClusters: saved.totalClusters,
-        truncated: saved.truncated,
-        exceedsCohortLabelCap: saved.exceedsCohortLabelCap,
-        geometryPreservedFromRawHeader: saved.geometryPreservedFromRawHeader,
-        tsvSaved: saved.tsvSaved,
-        addedAsOverlay,
-        warnings: saved.warnings,
-      };
-    } finally {
-      clustersSaving = false;
-      clustersSaveMaskBtn.textContent = "Save Mask";
-      updateClusterActionButtons(lastClusters);
-    }
-  }
-
-  clustersBtn?.addEventListener("click", () => {
-    showClusters = !showClusters;
-    updateAnalysisVisibility();
-    if (showClusters && lastClusters) {
-      renderClustersTable(lastClusters);
-    }
-  });
-
-  clustersRunBtn.addEventListener("click", () => {
-    const threshold = Number(clustersThreshInput.value);
-    const minVoxels = Math.max(1, Math.floor(Number(clustersMinInput.value) || 1));
-    const tailMode = (clustersTailSelect.value as ClusterTailMode) || "two-sided";
-    void computeClusters({ threshold, tailMode, minVoxels });
-  });
-
-  clustersApplyBtn.addEventListener("click", () => {
-    applyClusterThresholdToDisplay();
-  });
-
-  clustersSaveMaskBtn.addEventListener("click", () => {
-    void saveClusterMask({ addAsOverlay: clustersOverlayChk.checked }).catch((err) => {
-      showBanner(`Save cluster mask failed: ${err instanceof Error ? err.message : err}`, true, 5000);
-    });
-  });
-
-  clustersCsvBtn.addEventListener("click", () => {
-    if (!lastClusters || !lastClusters.clusters.length) return;
-    const csv = formatClustersCsv(lastClusters);
-    const blob = new Blob([csv], { type: "text/csv;charset=utf-8" });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = "clusters.csv";
-    a.click();
-    setTimeout(() => URL.revokeObjectURL(url), 1000);
-  });
-
-  function renderDwiBadge(): void {
-    renderDwiBadgePanel(dwiBadgeEl, dwiInspection);
-    updateAnalysisVisibility();
-  }
-
-  async function detectDwiSidecarsForBackground(): Promise<void> {
-    const gen = ++dwiDetectGen;
-    dwiInspection = undefined;
-    renderDwiBadge();
-    if (disposed || !ready || !nv.volumes.length) return;
-    const bg = nv.volumes[0] as unknown as NiiVueVolumeLike;
-    const bgId = bg.id;
-    const bgPath = volumeWorkspacePaths.get(bgId);
-    if (!bgPath) return;
-    const bgFrames = Math.max(1, bg.nFrame4D ?? bg.hdr?.dims?.[4] ?? 1);
-    const isStale = () => disposed || gen !== dwiDetectGen || nv.volumes[0]?.id !== bgId;
-    const res = await inspectWorkspaceDwiSidecars({
-      io,
-      bgPath,
-      bgFrames,
-      isStale,
-    });
-    if (!res || isStale()) return;
-    dwiInspection = res;
-    renderDwiBadge();
-    emitStateChange();
-  }
-
-  function renderMotionQcSection(bgId: string, bgFrame: number): void {
-    renderedMotionKey = renderMotionQcPanel(tsMotionHost, {
-      bgId,
-      bgFrame,
-      motionQc,
-      renderedKey: renderedMotionKey,
-      canWriteFile: Boolean(io.writeFile),
-      savingScrubTsv,
-      bgPath: volumeWorkspacePaths.get(bgId),
-      onSaveScrub: (qcSnap, bgPathSnap, saveScrubBtn) => {
-        if (savingScrubTsv || disposed || !io.writeFile) return;
-        savingScrubTsv = true;
-        saveScrubBtn.disabled = true;
-        void (async () => {
-          try {
-            const { dir, desired, exported } = buildMotionScrubExport(qcSnap, bgPathSnap);
-            const dest = io.uniquePath ? await io.uniquePath(dir, desired) : (dir ? `${dir}/${desired}` : desired);
-            await io.writeFile!(dest, new TextEncoder().encode(exported.tsv));
-            const missNote = exported.missingFlaggedCount > 0 ? ` (incl. ${exported.missingFlaggedCount} missing-FD)` : "";
-            showBanner(
-              `Saved scrub confounds to /data/${dest} (${exported.outlierFrames.length} outlier column(s)${missNote})`,
-              false,
-              4000,
-            );
-          } catch (err) {
-            showBanner(`Scrub TSV export failed: ${err instanceof Error ? err.message : String(err)}`, true, 4500);
-          } finally {
-            savingScrubTsv = false;
-            if (!disposed) {
-              const liveBtn = tsMotionHost?.querySelector<HTMLButtonElement>('[data-testid="nv-motion-save-scrub"]');
-              if (liveBtn) liveBtn.disabled = Boolean(motionQc?.frameCountMismatch);
-              else saveScrubBtn.disabled = qcSnap.frameCountMismatch;
-            }
-          }
-        })();
-      },
-    });
-  }
-
-  async function detectMotionSidecarForBackground(): Promise<void> {
-    const gen = ++motionDetectGen;
-    motionQc = undefined;
-    renderedMotionKey = undefined;
-    tsMotionHost.replaceChildren();
-    tsMotionHost.hidden = true;
-    if (disposed || !ready || !nv.volumes.length) return;
-    const bg = nv.volumes[0] as unknown as NiiVueVolumeLike;
-    const bgId = bg.id;
-    const bgFrames = Math.max(1, bg.nFrame4D ?? bg.hdr?.dims?.[4] ?? 1);
-    const bgPath = volumeWorkspacePaths.get(bgId);
-    if (!bgPath) return;
-    const isStale = () => disposed || gen !== motionDetectGen || nv.volumes[0]?.id !== bgId;
-    const res = await inspectWorkspaceMotionSidecars({
-      io,
-      bgPath,
-      bgFrames,
-      isStale,
-    });
-    if (!res || isStale()) return;
-    motionQc = res;
-    if (showPlot4D) {
-      renderMotionQcSection(bgId, backgroundFrame4D());
-    }
-    emitStateChange();
-  }
-
-  function refreshTimeSeriesPanel(): void {
-    if (!showPlot4D || disposed || !ready) return;
-    const series = getTimeSeries();
-    tsPlotHost.replaceChildren();
-    if (!series || series.frames <= 1) {
-      tsHeader.textContent = "4D Signal: open a 4D volume to plot voxel time-series";
-      tsQcHost.hidden = true;
-      tsMotionHost.hidden = true;
-      return;
-    }
-    const bgFrame = backgroundFrame4D();
-    const bg = nv.volumes[0];
-    renderTimeSeriesPlotPanel(tsHeader, tsPlotHost, {
-      series,
-      bgFrame,
-      bgNamePrefix: nv.volumes.length > 1 && bg?.name ? `${bg.name} · ` : "",
-      scalingUnverified: Boolean(bg && volumeScalingUnverified.has(bg.id)),
-    });
-    if (bg) {
-      fmriQcBtn.textContent = fmriQcCache.has(bg.id) ? "Recompute fMRI QC" : "Compute fMRI QC (tSNR/DVARS)";
-      renderFmriQcSection(bg.id, bgFrame);
-      renderMotionQcSection(bg.id, bgFrame);
-    }
-  }
 
   function applyWorldMMWithBounds(
     mm: [number, number, number],
@@ -1210,16 +508,16 @@ export function createNiivueViewer(
       penValue: currentPenValue,
       frame4D: currentFrame4D,
       totalFrames4D,
-      cinePlaying,
-      cineFps,
+      cinePlaying: cineController.isPlaying(),
+      cineFps: cineController.getFps(),
       coordinateSpace: currentCoordSpace(),
       atlasPath: loadedAtlas?.path,
       atlasHit: lastAtlasHit,
       atlasMismatch: lastAtlasMismatch,
-      dwiInspection,
-      motionQc,
-      fmriQc: bgId ? fmriQcCache.get(bgId) : undefined,
-      clusters: lastClusters,
+      dwiInspection: qcSection.getDwiInspection(),
+      motionQc: qcSection.getMotionQc(),
+      fmriQc: qcSection.getFmriQc(bgId),
+      clusters: clustersSection.getLastClusters(),
     };
   }
 
@@ -1355,14 +653,14 @@ export function createNiivueViewer(
     if (isCoord3(loc?.mm)) {
       const scale = bgSpatialScaleMm();
       currentCrosshairMM = [loc.mm[0] * scale, loc.mm[1] * scale, loc.mm[2] * scale];
-      if (!cinePlaying) {
+      if (!cineController.isPlaying()) {
         syncController.emitLocalMM(currentCrosshairMM);
       }
     }
     const formatted = formatFooterReadout(text);
     currentCrosshair = formatted;
     footer.textContent = formatted;
-    if (!cinePlaying) {
+    if (!cineController.isPlaying()) {
       refreshTimeSeriesPanel();
       emitStateChange();
     }
@@ -1402,7 +700,8 @@ export function createNiivueViewer(
         layerSelect.value = String(selectedLayer);
       }
     }
-    if (lastClusters && (count === 0 || !nv.volumes.some((v) => v.id === lastClusters!.volumeId))) {
+    const lastClusters = clustersSection.getLastClusters();
+    if (lastClusters && (count === 0 || !nv.volumes.some((v) => v.id === lastClusters.volumeId))) {
       resetClustersUi();
     }
     const idx = activeVolumeIndex();
@@ -1530,90 +829,24 @@ export function createNiivueViewer(
     emitStateChange();
   }
 
-  function stopCinePlayback(): void {
-    cinePlaying = false;
-    if (cineTimer !== undefined) {
-      clearTimeout(cineTimer);
-      cineTimer = undefined;
-    }
-    if (cineBtn) {
-      cineBtn.textContent = "Play";
-      cineBtn.classList.remove("nv-btn-active");
-      cineBtn.setAttribute("aria-pressed", "false");
-    }
-  }
-
-  function scheduleNextCineTick(): void {
-    if (!cinePlaying || disposed || !ready) return;
-    const delayMs = Math.max(50, Math.round(1000 / Math.max(1, cineFps)));
-    cineTimer = setTimeout(() => {
-      cineTimer = undefined;
-      if (!cinePlaying || disposed || !ready) return;
-      const idx = activeVolumeIndex();
-      if (idx < 0) {
-        stopCinePlayback();
-        return;
-      }
-      const vol = nv.volumes[idx];
-      const frames = Math.max(1, (vol as unknown as { nFrame4D?: number }).nFrame4D ?? 1);
-      if (frames <= 1) {
-        stopCinePlayback();
-        return;
-      }
-      const nextFrame = (currentFrame4D + 1) % frames;
-      setFrame4D(nextFrame);
-      scheduleNextCineTick();
-    }, delayMs);
-  }
-
-  function setCinePlayback(playing: boolean, fps?: number): void {
-    if (fps !== undefined && Number.isFinite(fps) && fps >= 1 && fps <= 30) {
-      cineFps = Math.round(fps);
-      if (cineFpsSelect) cineFpsSelect.value = String(cineFps);
-    }
-    if (!playing) {
-      stopCinePlayback();
-      // Refresh suspended panels once playback pauses.
-      refreshRoiStatsPanel();
-      refreshTimeSeriesPanel();
-      emitStateChange();
-      return;
-    }
-    const idx = activeVolumeIndex();
-    if (disposed || !ready || idx < 0) return;
-    const frames = Math.max(1, (nv.volumes[idx] as unknown as { nFrame4D?: number }).nFrame4D ?? 1);
-    if (frames <= 1) return;
-    stopCinePlayback();
-    cinePlaying = true;
-    if (cineBtn) {
-      cineBtn.textContent = "Pause";
-      cineBtn.classList.add("nv-btn-active");
-      cineBtn.setAttribute("aria-pressed", "true");
-    }
-    scheduleNextCineTick();
-  }
-
-  const onVisibilityChange = () => {
-    if (document.hidden && cinePlaying) stopCinePlayback();
-  };
-  document.addEventListener("visibilitychange", onVisibilityChange);
-
-  function setFrame4D(frame: number): void {
-    const idx = activeVolumeIndex();
-    if (disposed || !ready || idx < 0) return;
-    const vol = nv.volumes[idx];
-    const frames = Math.max(1, (vol as unknown as { nFrame4D?: number }).nFrame4D ?? 1);
-    const clamped = Math.max(0, Math.min(Math.floor(frame), frames - 1));
-    currentFrame4D = clamped;
-    nv.setFrame4D(vol.id, clamped);
-    if (frameInput) frameInput.value = String(clamped);
-    if (frameLabel) frameLabel.textContent = `4D ${clamped + 1}/${frames}`;
-    if (!cinePlaying) {
-      refreshRoiStatsPanel();
-      refreshTimeSeriesPanel();
-      emitStateChange();
-    }
-  }
+  const cineController = createCineController({
+    nv,
+    cineBtn,
+    cineFpsSelect,
+    frameInput,
+    frameLabel,
+    isDisposed: () => disposed,
+    isReady: () => ready,
+    activeVolumeIndex: () => activeVolumeIndex(),
+    getCurrentFrame4D: () => currentFrame4D,
+    setCurrentFrame4D: (frame) => { currentFrame4D = frame; },
+    refreshRoiStatsPanel: () => refreshRoiStatsPanel(),
+    refreshTimeSeriesPanel: () => refreshTimeSeriesPanel(),
+    emitStateChange: () => emitStateChange(),
+  });
+  const stopCinePlayback = () => cineController.stop();
+  const setCinePlayback = (playing: boolean, fps?: number) => cineController.setCinePlayback(playing, fps);
+  const setFrame4D = (frame: number) => cineController.setFrame4D(frame);
 
   async function loadLabelAtlas(atlasPath: string, lutPath?: string): Promise<{ path: string; lutEntries: number }> {
     const { cleanAtlas, parsed } = await loadWorkspaceLabelAtlas(io, atlasPath, lutPath);
@@ -1759,10 +992,7 @@ export function createNiivueViewer(
 
     resetFmriQcUi();
     resetClustersUi();
-    dwiDetectGen++;
-    motionDetectGen++;
-    motionQc = undefined;
-    renderedMotionKey = undefined;
+    qcSection.resetSidecars();
     selectedLayer = Math.max(0, nv.volumes.length - 1);
     syncLayerControls();
     void detectDwiSidecarsForBackground();
@@ -1807,92 +1037,22 @@ export function createNiivueViewer(
     }
   }
 
-  const gzipBytes = gzipNiftiBytes;
-
-  let roiSaveQueue: Promise<unknown> = Promise.resolve();
-
-  async function saveDrawingToWorkspaceInner(
-    targetPath?: string,
-    opts?: { silent?: boolean },
-  ): Promise<string> {
-    if (disposed || !ready) throw new Error("Viewer is not ready.");
-    if (!io.writeFile) throw new Error("Workspace write bridge is unavailable.");
-    // Capture the active workspace background volume path BEFORE any async write so switching
-    // volumes mid-save cannot associate the ROI mask with a different background scan.
-    const capturedBgId = nv.volumes[0]?.id;
-    const capturedBgPath = capturedBgId ? volumeWorkspacePaths.get(capturedBgId) : undefined;
-    const raw = await nv.saveImage({ filename: "", isSaveDrawing: true, volumeByIndex: 0 });
-    if (!(raw instanceof Uint8Array) || raw.byteLength === 0) {
-      throw new Error("No ROI drawing data to save yet (paint a stroke first).");
-    }
-    const canGzip = typeof CompressionStream === "function";
-    const baseSpec = spec.volumes?.[0]?.path ?? spec.volumes?.[0]?.name ?? "drawing.nii.gz";
-    const wsBase = isRemoteUrl(baseSpec) ? baseName(baseSpec) : normalizeWorkspacePath(baseSpec);
-    const slash = wsBase.lastIndexOf("/");
-    const dir = slash >= 0 ? wsBase.slice(0, slash) : "";
-    const fileOnly = slash >= 0 ? wsBase.slice(slash + 1) : wsBase;
-    const stem = fileOnly.replace(/\.(nii(\.gz)?|mgh|mgz|nrrd|mha|mif(\.gz)?)$/i, "") || "drawing";
-
-    let dest: string;
-    if (targetPath) {
-      const normalized = normalizeWorkspacePath(targetPath);
-      dest = io.outputPathFor ? io.outputPathFor(normalized).path : normalized;
-    } else {
-      const ext = canGzip ? ".nii.gz" : ".nii";
-      const desiredName = `${stem}_roi${ext}`;
-      const rawDest = io.uniquePath ? await io.uniquePath(dir, desiredName) : (dir ? `${dir}/${desiredName}` : desiredName);
-      dest = io.outputPathFor ? io.outputPathFor(rawDest).path : rawDest;
-    }
-
-    const wantGzip = dest.toLowerCase().endsWith(".gz");
-    if (wantGzip && !canGzip) {
-      throw new Error("This browser does not support gzip CompressionStream; save with a .nii extension instead.");
-    }
-    const payload = wantGzip ? await gzipBytes(raw) : raw;
-    await io.writeFile(dest, payload);
-    if (!opts?.silent) {
-      if (capturedBgPath && !dest.startsWith(".neurodesk-niivue/")) {
-        lastSavedRoi = { maskPath: dest, backgroundPath: capturedBgPath };
-        emitStateChange();
-      }
-      showBanner(`Saved ROI mask to /data/${dest}`, false, 4000);
-    }
-    return dest;
-  }
-
-  function saveDrawingToWorkspace(
-    targetPath?: string,
-    opts?: { silent?: boolean },
-  ): Promise<string> {
-    const run = roiSaveQueue.then(
-      () => saveDrawingToWorkspaceInner(targetPath, opts),
-      () => saveDrawingToWorkspaceInner(targetPath, opts),
-    );
-    roiSaveQueue = run.catch(() => {});
-    return run;
-  }
-
-  async function exportDrawingBytesInner(): Promise<{ bytes: Uint8Array; gzipped: boolean }> {
-    if (disposed || !ready) throw new Error("Viewer is not ready.");
-    const raw = await nv.saveImage({ filename: "", isSaveDrawing: true, volumeByIndex: 0 });
-    if (!(raw instanceof Uint8Array) || raw.byteLength === 0) {
-      throw new Error("No ROI drawing data to export yet.");
-    }
-    const canGzip = typeof CompressionStream === "function";
-    if (canGzip) {
-      return { bytes: await gzipBytes(raw), gzipped: true };
-    }
-    return { bytes: raw, gzipped: false };
-  }
-
-  function exportDrawingBytes(): Promise<{ bytes: Uint8Array; gzipped: boolean }> {
-    const run = roiSaveQueue.then(
-      () => exportDrawingBytesInner(),
-      () => exportDrawingBytesInner(),
-    );
-    roiSaveQueue = run.catch(() => {});
-    return run;
-  }
+  const drawingSaver = createDrawingSaver({
+    nv,
+    io,
+    spec,
+    volumeWorkspacePaths,
+    isDisposed: () => disposed,
+    isReady: () => ready,
+    onSavedRoi: (roi) => {
+      lastSavedRoi = roi;
+      emitStateChange();
+    },
+    showBanner: (msg, isError, autoHideMs) => showBanner(msg, isError, autoHideMs),
+  });
+  const saveDrawingToWorkspace = (targetPath?: string, opts?: { silent?: boolean }) =>
+    drawingSaver.saveDrawingToWorkspace(targetPath, opts);
+  const exportDrawingBytes = () => drawingSaver.exportDrawingBytes();
 
   async function addOverlay(layer: NiivueLayerSpec, opts?: { preserveSelectedLayer?: boolean }): Promise<void> {
     if (disposed || !ready) return;
@@ -1976,14 +1136,14 @@ export function createNiivueViewer(
   });
   maxInput?.addEventListener("change", applyWindow);
   frameInput?.addEventListener("input", () => {
-    if (cinePlaying) stopCinePlayback();
+    if (cineController.isPlaying()) stopCinePlayback();
     setFrame4D(Number(frameInput!.value));
   });
   cineBtn?.addEventListener("click", () => {
-    setCinePlayback(!cinePlaying, Number(cineFpsSelect?.value ?? cineFps));
+    setCinePlayback(!cineController.isPlaying(), Number(cineFpsSelect?.value ?? cineController.getFps()));
   });
   cineFpsSelect?.addEventListener("change", () => {
-    cineFps = Math.max(1, Number(cineFpsSelect!.value) || 2);
+    cineController.setFps(Number(cineFpsSelect!.value));
   });
   atlasBtn?.addEventListener("click", () => {
     if (!io.listFiles) return;
@@ -2247,15 +1407,11 @@ export function createNiivueViewer(
     if (disposed) return;
     resetFmriQcUi();
     resetClustersUi();
-    dwiDetectGen++;
-    motionDetectGen++;
-    motionQc = undefined;
-    renderedMotionKey = undefined;
-    stopCinePlayback();
+    qcSection.resetSidecars();
+    cineController.dispose();
     disposed = true;
     ready = false;
     stateListeners.clear();
-    document.removeEventListener("visibilitychange", onVisibilityChange);
     syncController.dispose();
     resizeObserver.disconnect();
     document.removeEventListener("click", closeOverlayMenu);
@@ -2303,8 +1459,8 @@ export function createNiivueViewer(
     computeClusters,
     applyClusterThresholdToDisplay,
     saveClusterMask,
-    getDwiInspection: () => dwiInspection,
-    getMotionQc: () => motionQc,
+    getDwiInspection: () => qcSection.getDwiInspection(),
+    getMotionQc: () => qcSection.getMotionQc(),
     setCrosshairSync,
     setCrosshairMM,
     setVoxel,

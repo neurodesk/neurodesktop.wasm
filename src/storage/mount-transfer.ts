@@ -1,5 +1,5 @@
 import type { Workspace } from "../app/files.ts";
-import type { LocalMounts } from "./local-mounts.ts";
+import type { LocalMountsLike } from "./local-mount-types.ts";
 
 export const DEFAULT_COPY_TO_WORKSPACE_BUDGET_BYTES = 128 * 1024 * 1024; // 128 MiB safe in-memory ceiling
 export const DEFAULT_TRANSFER_MAX_ENTRIES = 2_000;
@@ -15,6 +15,8 @@ export interface CopyPlanItem {
 export interface CopyToWorkspacePlan {
   sourcePath: string;
   destRoot: string;
+  mountName?: string;
+  mountId?: number;
   items: CopyPlanItem[];
   totalBytes: number;
   skippedCount: number;
@@ -79,11 +81,16 @@ export async function planCopyToWorkspace(
     budgetBytes?: number;
     maxEntries?: number;
     maxDepth?: number;
+    localMounts?: LocalMountsLike;
   },
 ): Promise<CopyToWorkspacePlan> {
   const cleanSrc = cleanRel(sourcePath);
   const srcSegs = assertSafeSegments(cleanSrc);
   if (srcSegs.length === 0) throw new Error("Source path cannot be empty.");
+
+  const srcMount = options?.localMounts?.get(srcSegs[0]);
+  const mountName = srcMount?.name;
+  const mountId = srcMount?.mountId;
 
   const maxEntries = options?.maxEntries ?? DEFAULT_TRANSFER_MAX_ENTRIES;
   const maxDepth = options?.maxDepth ?? DEFAULT_TRANSFER_MAX_DEPTH;
@@ -140,6 +147,7 @@ export async function planCopyToWorkspace(
   return {
     sourcePath: cleanSrc,
     destRoot,
+    ...(mountName !== undefined && mountId !== undefined ? { mountName, mountId } : {}),
     items,
     totalBytes,
     skippedCount,
@@ -158,8 +166,17 @@ export async function commitCopyToWorkspace(
   options?: {
     signal?: AbortSignal;
     onProgress?: (copiedBytes: number, totalBytes: number, currentFile: string) => void;
+    localMounts?: LocalMountsLike;
   },
 ): Promise<CopyToWorkspaceResult> {
+  const assertMountUnchanged = () => {
+    if (!plan.mountName || plan.mountId === undefined || !options?.localMounts) return;
+    const current = options.localMounts.get(plan.mountName);
+    if (!current || current.mountId !== plan.mountId) {
+      throw new Error(`Local folder "${plan.mountName}" changed or was unmounted; please re-plan the copy.`);
+    }
+  };
+  assertMountUnchanged();
   if (plan.exceedsBudget) {
     throw new Error(
       `Copy selection (${(plan.totalBytes / (1024 * 1024)).toFixed(1)} MiB) exceeds the workspace RAM budget (${(plan.budgetBytes / (1024 * 1024)).toFixed(0)} MiB). Copy a smaller subfolder or browse directly in read-only mode.`,
@@ -183,6 +200,7 @@ export async function commitCopyToWorkspace(
   let copiedBytes = 0;
 
   for (const item of plan.items) {
+    assertMountUnchanged();
     if (options?.signal?.aborted) {
       throw new DOMException("Copy to workspace was cancelled.", "AbortError");
     }
@@ -194,6 +212,7 @@ export async function commitCopyToWorkspace(
     const buf = new Uint8Array(item.size);
     let off = 0;
     while (off < item.size) {
+      assertMountUnchanged();
       if (options?.signal?.aborted) {
         throw new DOMException("Copy to workspace was cancelled.", "AbortError");
       }
@@ -206,6 +225,7 @@ export async function commitCopyToWorkspace(
       options?.onProgress?.(copiedBytes, plan.totalBytes, item.destPath);
     }
     // Re-check abort AFTER the final chunk/progress callback before staging.
+    assertMountUnchanged();
     if (options?.signal?.aborted) {
       throw new DOMException("Copy to workspace was cancelled.", "AbortError");
     }
@@ -214,6 +234,7 @@ export async function commitCopyToWorkspace(
   }
 
   // Final synchronous ownership check + atomic commit (zero awaits between check and write).
+  assertMountUnchanged();
   if (options?.signal?.aborted) {
     throw new DOMException("Copy to workspace was cancelled.", "AbortError");
   }
@@ -235,7 +256,7 @@ export async function commitCopyToWorkspace(
  */
 export async function planWriteBack(
   workspace: Workspace,
-  localMounts: LocalMounts,
+  localMounts: LocalMountsLike,
   sourcePath: string,
   mountName: string,
   targetSubdir = "",
@@ -357,7 +378,7 @@ function serializeHostExport<T>(fn: () => Promise<T>): Promise<T> {
  */
 export async function commitWriteBack(
   workspace: Workspace,
-  localMounts: LocalMounts,
+  localMounts: LocalMountsLike,
   plan: WriteBackPlan,
   options?: {
     conflictPolicy?: "skip" | "overwrite";

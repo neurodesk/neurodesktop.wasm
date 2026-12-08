@@ -4,6 +4,10 @@ import { ask } from "./ui.ts";
 
 export interface ExplorerActions {
   open(path: string, editing?: boolean): void;
+  /** Opens a file in a graphical container app (passing `/data/<path>` as argv). */
+  openInGuiApp?: (path: string) => void;
+  /** Optional predicate controlling whether "Open in GUI App…" appears for `path`. */
+  canOpenInGuiApp?: (path: string) => boolean;
   /** Opens the terminal in a workspace directory. */
   terminalHere(dir: string): void;
   renamed(from: string, to: string): void;
@@ -275,6 +279,9 @@ export class Explorer {
     if (entry) {
       if (!entry.dir) {
         items.unshift(["Open", "Enter", () => this.actions.open(entry.path)], ["Edit as text", "", () => this.actions.open(entry.path, true)]);
+        if (this.actions.openInGuiApp && (!this.actions.canOpenInGuiApp || this.actions.canOpenInGuiApp(entry.path))) {
+          items.splice(2, 0, ["Open in GUI App…", "", () => this.actions.openInGuiApp!(entry.path)]);
+        }
         items.push(["Download", "", () => void this.download(entry)]);
       }
       items.push(["Open terminal here", "", () => this.actions.terminalHere(entry.dir ? entry.path : parentOf(entry.path))]);

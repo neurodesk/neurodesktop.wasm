@@ -10,10 +10,13 @@
  * deletion failures whenever durable absence has not been established.
  */
 
-const DB_NAME = "neurodesk-local-mounts";
-const DB_VERSION = 1;
-const STORE_NAME = "handles";
-const CHANNEL_NAME = "neurodesk-local-mounts-v1";
+import {
+  MOUNT_HANDLES_CHANNEL_NAME as CHANNEL_NAME,
+  MOUNT_HANDLES_DB_NAME as DB_NAME,
+  MOUNT_HANDLES_DB_VERSION as DB_VERSION,
+  MOUNT_HANDLES_STORE_NAME as STORE_NAME,
+  upgradeMountHandleDb,
+} from "./mount-handles-schema.ts";
 
 export interface SavedMountRecord {
   id: string;
@@ -395,10 +398,7 @@ export class IdbMountHandleStore implements MountHandleStore {
           }
         }, 5000);
         req.onupgradeneeded = () => {
-          const db = req.result;
-          if (!db.objectStoreNames.contains(STORE_NAME)) {
-            db.createObjectStore(STORE_NAME, { keyPath: "id" });
-          }
+          upgradeMountHandleDb(req.result);
         };
         req.onblocked = () => {
           if (!settled) {

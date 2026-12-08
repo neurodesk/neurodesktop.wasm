@@ -26,6 +26,8 @@ export interface LocalFolderActionAvailability {
   canAllowWrites: boolean;
   canUnmount: boolean;
   canForget: boolean;
+  canCopyToWorkspace: boolean;
+  canExportToFolder: boolean;
   badgeText: string;
 }
 
@@ -40,6 +42,8 @@ export function localFolderActions(entry: LocalFolderEntry): LocalFolderActionAv
       canAllowWrites: entry.canUpgrade,
       canUnmount: true,
       canForget: Boolean(entry.savedId),
+      canCopyToWorkspace: true,
+      canExportToFolder: entry.kind === "fsa",
       badgeText:
         entry.kind === "file-list"
           ? "Snapshot (RO)"
@@ -54,6 +58,8 @@ export function localFolderActions(entry: LocalFolderEntry): LocalFolderActionAv
       canAllowWrites: false,
       canUnmount: false,
       canForget: Boolean(entry.savedId),
+      canCopyToWorkspace: false,
+      canExportToFolder: false,
       badgeText: "Needs Permission",
     };
   }
@@ -62,6 +68,8 @@ export function localFolderActions(entry: LocalFolderEntry): LocalFolderActionAv
     canAllowWrites: false,
     canUnmount: false,
     canForget: Boolean(entry.savedId),
+    canCopyToWorkspace: false,
+    canExportToFolder: false,
     badgeText: "Unavailable",
   };
 }

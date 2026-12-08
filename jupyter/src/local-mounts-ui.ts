@@ -329,7 +329,7 @@ export function createLocalMountsSection(app: JupyterFrontEnd): {
 
   const unsubscribe = bridge.onMountEvent((ev) => {
     renderList(bridge.listLocalFolders());
-    if (ev.type === "unavailable" && ev.reason) {
+    if ((ev.type === "unavailable" || ev.type === "notice") && ev.reason) {
       statusEl.textContent = ev.reason;
     }
   });

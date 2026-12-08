@@ -1,0 +1,210 @@
+import type { WorkerKernel } from "unkernel/web";
+import type { ContainerRuntime } from "../container/runtime.ts";
+import type { XServer, XWindow } from "../container/xserver.ts";
+import { displayView, type DisplayView } from "../app/display-tab.ts";
+
+export interface JupyterDisplayHost {
+  isOpen(): boolean;
+  openForRuntime(runtime: ContainerRuntime): Promise<{ state: string; imageMiB: number }>;
+  openWithMock(vm: WorkerKernel, x: XServer): void;
+  launchApp(runtime: ContainerRuntime, build: string, exec: string, args: string[]): Promise<{ started: boolean }>;
+  stopDisplay(runtime?: ContainerRuntime): Promise<void>;
+  restartDisplay(runtime: ContainerRuntime): Promise<void>;
+  close(): void;
+  dispose(): void;
+}
+
+/**
+ * Lazy-loaded parent-page X11 Display overlay for `jupyter.html`.
+ * Reuses `displayView()` from `src/app/display-tab.ts` in the parent realm so
+ * pointer/keyboard/resize/rAF bindings work cleanly without pulling any display or
+ * XServer code into `jupyter.html`'s static startup bundle.
+ */
+export function createJupyterDisplayHost(options: {
+  onStatus: (text: string, state?: "" | "ready" | "failed") => void;
+  onVisibilityChange?: (open: boolean) => void;
+}): JupyterDisplayHost {
+  let overlay: HTMLDivElement | undefined;
+  let view: DisplayView | undefined;
+  let activeRuntime: ContainerRuntime | undefined;
+  let open = false;
+  let styleInjected = false;
+
+  const ensureOverlayStyles = () => {
+    if (styleInjected || typeof document === "undefined") return;
+    styleInjected = true;
+    const style = document.createElement("style");
+    style.id = "nd-jupyter-display-overlay-style";
+    style.textContent = `
+      .nd-display-overlay {
+        position: fixed;
+        inset: 42px 12px 12px 12px;
+        z-index: 9000;
+        display: flex;
+        flex-direction: column;
+        background: #0d1117;
+        border: 1px solid #30363d;
+        border-radius: 8px;
+        box-shadow: 0 18px 48px rgba(0, 0, 0, 0.55);
+        overflow: hidden;
+        color: #e6edf3;
+        font: 12px/1.4 system-ui, -apple-system, sans-serif;
+      }
+      .nd-display-overlay[hidden] { display: none; }
+      .nd-display-overlay .panel { display: flex; flex-direction: column; flex: 1; min-height: 0; }
+      .nd-display-overlay .panel-bar {
+        display: flex; align-items: center; flex-wrap: wrap; gap: 6px;
+        padding: 6px 10px; background: #161b22; border-bottom: 1px solid #30363d;
+      }
+      .nd-display-overlay .display-status {
+        flex: 1 1 180px; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+        font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; color: #c9d1d9;
+      }
+      .nd-display-overlay .display-controls { display: inline-flex; align-items: center; gap: 4px; flex-wrap: wrap; }
+      .nd-display-overlay .display-controls button {
+        padding: 3px 8px; border: 1px solid #30363d; border-radius: 4px;
+        background: #21262d; color: #e6edf3; cursor: pointer; font-size: 11px;
+      }
+      .nd-display-overlay .display-controls button:hover:not(:disabled) { border-color: #58a6ff; }
+      .nd-display-overlay .display-controls button:disabled { opacity: 0.45; cursor: default; }
+      .nd-display-overlay .display-controls button[aria-pressed="true"] {
+        background: #1f3354; border-color: #58a6ff; color: #79c0ff;
+      }
+      .nd-display-overlay .display-host {
+        position: relative; flex: 1; min-height: 0; display: grid; place-items: center;
+        overflow: hidden; container-type: size; background: #000;
+      }
+      .nd-display-overlay .display-host.scale-native { overflow: auto; place-items: start; }
+      .nd-display-overlay .display-screen {
+        max-width: 100cqw; max-height: 100cqh;
+        width: min(100cqw, calc(100cqh * var(--screen-aspect, 1.6)));
+        height: auto; cursor: default; touch-action: none; outline: none;
+      }
+      .nd-display-overlay .display-host.scale-native .display-screen {
+        max-width: none; max-height: none; width: auto; height: auto;
+      }
+      .nd-display-overlay .display-panel:fullscreen { background: #000; }
+    `;
+    document.head.append(style);
+  };
+
+  const setOpen = (next: boolean) => {
+    open = next;
+    if (overlay) overlay.hidden = !next;
+    if (next) view?.shown?.();
+    else view?.hidden?.();
+    options.onVisibilityChange?.(next);
+  };
+
+  const mountView = (
+    vm: WorkerKernel,
+    x: XServer,
+    callbacks: { onStop?: () => Promise<void>; onRestart?: () => Promise<void> } = {},
+  ) => {
+    ensureOverlayStyles();
+    if (view) {
+      view.dispose?.();
+      view = undefined;
+    }
+    if (!overlay) {
+      overlay = document.createElement("div");
+      overlay.className = "nd-display-overlay";
+      overlay.dataset.testid = "jupyter-display-overlay";
+      overlay.hidden = true;
+      document.body.append(overlay);
+    }
+    const handleWindows = (_windows: XWindow[]) => {};
+    view = displayView(vm, x, handleWindows, {
+      onStop: callbacks.onStop,
+      onRestart: callbacks.onRestart,
+      onNotify: (msg, kind) => options.onStatus(msg, kind === "error" ? "failed" : "ready"),
+      onClose: () => setOpen(false),
+    });
+    overlay.replaceChildren(view.element);
+    setOpen(true);
+  };
+
+  return {
+    isOpen: () => open,
+
+    openWithMock(vm: WorkerKernel, x: XServer): void {
+      activeRuntime = undefined;
+      mountView(vm, x);
+    },
+
+    async openForRuntime(runtime: ContainerRuntime): Promise<{ state: string; imageMiB: number }> {
+      if (!runtime.hasDisplay) {
+        throw new Error("Display is disabled for this session (remove ?gui=0 to enable X11).");
+      }
+      const x = await runtime.xserver();
+      if (!view || activeRuntime !== runtime) {
+        activeRuntime = runtime;
+        mountView(runtime.kernel as WorkerKernel, x, {
+          onStop: () => runtime.stopDisplay(),
+          onRestart: () => runtime.restartDisplay(),
+        });
+      } else {
+        setOpen(true);
+      }
+      if (!x.running) {
+        view?.status("Starting the X server…");
+        await x.start();
+        view?.status("");
+      }
+      view?.refreshStatus();
+      return { state: x.state, imageMiB: x.imageMiB() };
+    },
+
+    async launchApp(
+      runtime: ContainerRuntime,
+      build: string,
+      exec: string,
+      args: string[],
+    ): Promise<{ started: boolean }> {
+      await this.openForRuntime(runtime);
+      const launchEpoch = runtime.displayEpoch;
+      view?.status(`Starting ${exec}…`);
+      const { exited } = await runtime.launch(build, exec, args);
+      void exited.then(
+        (res) => {
+          if (runtime.displayEpoch !== launchEpoch) return;
+          view?.status("");
+          if (res.exitCode !== 0) {
+            options.onStatus(`GUI app "${exec}" exited with code ${res.exitCode}.`, "failed");
+          }
+        },
+        (err) => {
+          if (runtime.displayEpoch !== launchEpoch) return;
+          options.onStatus(`GUI app failed: ${err instanceof Error ? err.message : String(err)}`, "failed");
+        },
+      );
+      return { started: true };
+    },
+
+    async stopDisplay(runtime?: ContainerRuntime): Promise<void> {
+      const target = runtime ?? activeRuntime;
+      if (target) {
+        await target.stopDisplay();
+      }
+      view?.refreshStatus();
+    },
+
+    async restartDisplay(runtime: ContainerRuntime): Promise<void> {
+      await runtime.restartDisplay();
+      view?.refreshStatus();
+    },
+
+    close(): void {
+      setOpen(false);
+    },
+
+    dispose(): void {
+      setOpen(false);
+      view?.dispose?.();
+      view = undefined;
+      activeRuntime = undefined;
+      overlay?.remove();
+      overlay = undefined;
+    },
+  };
+}

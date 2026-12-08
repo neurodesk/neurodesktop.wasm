@@ -114,6 +114,7 @@ export class ContainerRuntime {
   private containerSourcePolicy: "cvmfs" | "auto";
   private xserverPromise: Promise<XServer> | undefined;
   private xserverInstance: XServer | undefined;
+  private _displayEpoch = 0;
   private stopped = false;
 
   private constructor(
@@ -160,6 +161,30 @@ export class ContainerRuntime {
       });
     }
     return this.xserverPromise;
+  }
+
+  /** Monotonically incremented whenever X11 is stopped, restarted, or the runtime stops. */
+  get displayEpoch(): number {
+    return this._displayEpoch;
+  }
+
+  /** Stops the guest X server cleanly (returning it to idle) without stopping the Linux VM. */
+  async stopDisplay(): Promise<void> {
+    this._displayEpoch++;
+    if (this.xserverInstance) {
+      await this.xserverInstance.stop();
+    } else if (this.xserverPromise) {
+      await this.xserverPromise.then((x) => x.stop(), () => {});
+    }
+  }
+
+  /** Cleanly stops and restarts the guest X server. */
+  async restartDisplay(): Promise<void> {
+    if (!this.hasDisplay) throw new Error("This runtime has no display.");
+    if (this.stopped) throw new Error("Container runtime has stopped.");
+    this._displayEpoch++;
+    const x = await this.xserver();
+    await x.restart();
   }
 
   private env(): Record<string, string> {
@@ -637,6 +662,7 @@ export class ContainerRuntime {
 
   async stop(): Promise<void> {
     this.stopped = true;
+    this._displayEpoch++;
     if (this.xserverInstance) {
       await this.xserverInstance.dispose().catch(() => {});
     } else if (this.xserverPromise) {

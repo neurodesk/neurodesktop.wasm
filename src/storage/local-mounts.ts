@@ -1,7 +1,19 @@
-import type { Fs } from "unkernel";
-import type { MountableFs, Workspace } from "../app/files.ts";
+import type { MountableFs } from "../app/files.ts";
 import { FolderFs } from "../container/folder.ts";
 import { FileListFs } from "./file-list-fs.ts";
+import { createBrowserFolderPicker } from "./folder-picker.ts";
+import type {
+  FolderPicker,
+  LocalFolderEntry,
+  LocalMountEvent,
+  LocalMountInfo,
+  LocalMountsHost,
+  LocalMountsLike,
+  MountAccess,
+  MountKind,
+  MountableRuntime,
+  PickedFolder,
+} from "./local-mount-types.ts";
 import {
   createDefaultMountHandleStore,
   handlesMatch,
@@ -10,57 +22,39 @@ import {
   type MountHandleStore,
   type SavedMountRecord,
 } from "./mount-handles.ts";
-import type { LocalFolderEntry, MountAccess, MountKind } from "./local-folder-actions.ts";
+import {
+  isDefaultReservedMountName,
+  outputPathFor,
+  sanitizeMountBaseName,
+} from "./mount-paths.ts";
+import {
+  acquireMountWriteLock,
+  detectGitAnnex,
+  ensureWritePermission,
+  isUserActivationSecurityError,
+  probeDirectoryExists,
+  withMountWriteLockExclusiveIfAvailable,
+  type PermissionCapableHandle,
+} from "./mount-permissions.ts";
 
-export type { LocalFolderEntry, MountAccess, MountKind };
-
-export interface LocalMountInfo {
-  /** Top-level mount name under `/data/<name>`. */
-  name: string;
-  /** Original host folder display name. */
-  label: string;
-  kind: MountKind;
-  access: MountAccess;
-  /** True when `allowWrites(name)` can request readwrite permission via FSAA. */
-  canUpgrade: boolean;
-  /** True when `.git/annex` was detected (DataLad/git-annex symlinks are invisible to FSAA). */
-  hasGitAnnex?: boolean;
-  /** Number of entries skipped during FileList indexing (e.g. invalid paths). */
-  skippedEntries?: number;
-  /** Unique mount generation ID to invalidate stale scans/object URLs. */
-  mountId: number;
-  /** Persistent IndexedDB handle record ID when remembered across reloads. */
-  savedId?: string;
-}
-
-export interface LocalMountEvent {
-  type: "attach" | "detach" | "update" | "unavailable" | "restore" | "forget";
-  name: string;
-  mount?: LocalMountInfo;
-  savedId?: string;
-  reason?: string;
-}
-
-export type PickedFolder =
-  | { kind: "fsa"; name: string; handle: FileSystemDirectoryHandle }
-  | { kind: "file-list"; name: string; files: readonly File[] };
-
-export interface FolderPicker {
-  readonly capability: "fsa" | "file-list" | "none";
-  pick(access: MountAccess): Promise<PickedFolder | undefined>;
-}
-
-export interface MountableRuntime {
-  mountFolder(name: string, fs: Fs, options?: { readOnly?: boolean }): Promise<{ unmount(): Promise<void> }>;
-  unmountFolder(name: string): Promise<void>;
-}
-
-export interface LocalMountsHost {
-  workspace: Workspace;
-  isReservedName?: (name: string) => boolean;
-  /** Optional persistent handle store (defaults to raw IndexedDB with memory fallback). */
-  handleStore?: MountHandleStore;
-}
+export {
+  createBrowserFolderPicker,
+  isDefaultReservedMountName,
+  outputPathFor,
+  sanitizeMountBaseName,
+};
+export type {
+  FolderPicker,
+  LocalFolderEntry,
+  LocalMountEvent,
+  LocalMountInfo,
+  LocalMountsHost,
+  LocalMountsLike,
+  MountAccess,
+  MountKind,
+  MountableRuntime,
+  PickedFolder,
+};
 
 interface InternalMountRecord {
   info: LocalMountInfo;
@@ -78,259 +72,12 @@ interface RememberedMountRecord {
   reason?: string;
 }
 
-const DEFAULT_RESERVED_NAMES = new Set([".", "..", ".neurodesk-niivue", "derivatives", "imported"]);
-
-export function isDefaultReservedMountName(name: string): boolean {
-  const lower = name.toLowerCase();
-  return (
-    !name ||
-    DEFAULT_RESERVED_NAMES.has(lower) ||
-    lower.startsWith(".neurodesk-stage-") ||
-    lower.startsWith(".neurodesk-")
-  );
-}
-
-/**
- * Produces a safe, sanitized base name BEFORE collision suffixing.
- * Critically replaces reserved prefixes (such as `.neurodesk-stage-*`) with `"folder"`
- * so suffixing can never loop infinitely on a reserved prefix.
- */
-export function sanitizeMountBaseName(
-  rawName: string,
-  isReserved?: (name: string) => boolean,
-): string {
-  const trimmed = (rawName || "").trim();
-  let safe = trimmed.replace(/[^\w.+-]/g, "_").replace(/^\.+/, (dots) => (dots.length === trimmed.length ? "" : dots));
-  if (!safe || safe === "." || safe === ".." || isDefaultReservedMountName(safe) || isReserved?.(safe)) {
-    safe = "folder";
-  }
-  return safe;
-}
-
-/**
- * Computes a writable output path for save-beside-input operations (QC ratings,
- * EEG events/channels, NiiVue ROI/cluster/bookmarks). When `wantedPath` falls inside
- * a read-only mounted folder `<mount>/<rel>`, redirects to `derivatives/<mount>/<rel>`
- * inside `/data` (in-memory/OPFS workspace) so read-only host data is never mutated.
- */
-export function outputPathFor(workspace: Workspace, wantedPath: string): { path: string; redirected: boolean; mountName?: string } {
-  const clean = wantedPath.replace(/^\/+|\/+$/g, "");
-  if (!clean) return { path: clean, redirected: false };
-  const segs = clean.split("/");
-  const top = segs[0];
-  if (!workspace.folders.has(top) || !workspace.isReadOnly(clean)) {
-    return { path: clean, redirected: false };
-  }
-  const rest = segs.slice(1).join("/");
-  // Defensive guard: never redirect into another mounted host folder even if a caller
-  // bypassed LocalMounts and registered a mount at "derivatives".
-  let prefix = "derivatives";
-  if (workspace.folders.has(prefix)) {
-    prefix = "neurodesk_derivatives";
-    let suffix = 1;
-    while (workspace.folders.has(prefix)) {
-      prefix = `neurodesk_derivatives_${suffix++}`;
-    }
-  }
-  const redirectedPath = rest ? `${prefix}/${top}/${rest}` : `${prefix}/${top}`;
-  return { path: redirectedPath, redirected: true, mountName: top };
-}
-
-type PermissionCapableHandle = FileSystemDirectoryHandle & {
-  queryPermission?: (desc?: { mode?: "read" | "readwrite" }) => Promise<PermissionState>;
-  requestPermission?: (desc?: { mode?: "read" | "readwrite" }) => Promise<PermissionState>;
-  keys?: () => AsyncIterableIterator<string>;
-};
-
-async function probeDirectoryExists(handle: PermissionCapableHandle): Promise<{ ok: boolean; reason?: string }> {
-  try {
-    if (typeof handle.keys === "function") {
-      const iter = handle.keys();
-      await iter.next();
-    } else if (typeof handle.entries === "function") {
-      const iter = handle.entries();
-      await iter.next();
-    }
-    return { ok: true };
-  } catch (error) {
-    const name = error instanceof DOMException ? error.name : "";
-    if (name === "NotFoundError" || name === "TypeMismatchError") {
-      return { ok: false, reason: "Folder was moved or deleted on disk. Click Forget or mount a new folder." };
-    }
-    if (name === "NotAllowedError" || name === "SecurityError") {
-      return { ok: false, reason: "Permission was revoked by the browser. Click Reconnect to re-authorize." };
-    }
-    return {
-      ok: false,
-      reason: `Folder is currently unavailable (${error instanceof Error ? error.message : String(error)}).`,
-    };
-  }
-}
-
-async function acquireMountWriteLock(savedId: string): Promise<(() => void) | undefined> {
-  if (typeof navigator === "undefined" || typeof navigator.locks?.request !== "function") {
-    return () => {};
-  }
-  const lockName = `neurodesk-mount-rw:${savedId}`;
-  return await new Promise<(() => void) | undefined>((resolve) => {
-    let resolved = false;
-    void navigator.locks
-      .request(lockName, { mode: "exclusive", ifAvailable: true }, (lock) => {
-        if (!lock) {
-          if (!resolved) {
-            resolved = true;
-            resolve(undefined);
-          }
-          return;
-        }
-        return new Promise<void>((release) => {
-          if (!resolved) {
-            resolved = true;
-            resolve(release);
-          } else {
-            release();
-          }
-        });
-      })
-      .catch(() => {
-        if (!resolved) {
-          resolved = true;
-          // If Web Locks is unavailable/restricted in this context, do not block writes.
-          resolve(() => {});
-        }
-      });
-  });
-}
-
-/**
- * Runs `fn` while holding `neurodesk-mount-rw:<savedId>` exclusively (non-blocking).
- * Returns `{ acquired: false }` if another tab currently holds read-write access so
- * `forget()` cannot delete the lock identity record while an active writer exists.
- */
-async function withMountWriteLockExclusiveIfAvailable<T>(
-  savedId: string,
-  fn: () => Promise<T>,
-): Promise<{ acquired: true; value: T } | { acquired: false }> {
-  if (typeof navigator === "undefined" || typeof navigator.locks?.request !== "function") {
-    return { acquired: true, value: await fn() };
-  }
-  const lockName = `neurodesk-mount-rw:${savedId}`;
-  let entered = false;
-  try {
-    return await navigator.locks.request(
-      lockName,
-      { mode: "exclusive", ifAvailable: true },
-      async (lock) => {
-        if (!lock) return { acquired: false as const };
-        entered = true;
-        return { acquired: true as const, value: await fn() };
-      },
-    );
-  } catch (err) {
-    if (entered) throw err;
-    // Web Locks restricted in this context; fall through directly.
-    return { acquired: true, value: await fn() };
-  }
-}
-
-async function detectGitAnnex(fs: MountableFs): Promise<boolean> {
-  try {
-    const st = await fs.getattr("/.git/annex");
-    return st.type === "dir";
-  } catch {
-    return false;
-  }
-}
-
-function isUserActivationSecurityError(error: unknown): boolean {
-  return (
-    (error instanceof DOMException && error.name === "SecurityError") ||
-    (error instanceof Error && error.name === "SecurityError")
-  );
-}
-
-async function ensureWritePermission(handle: PermissionCapableHandle, label: string): Promise<void> {
-  if (typeof handle.queryPermission === "function") {
-    const cur = await handle.queryPermission({ mode: "readwrite" }).catch(() => "prompt" as PermissionState);
-    if (cur !== "granted") {
-      if (typeof handle.requestPermission !== "function") {
-        throw new Error(`Browser does not support upgrading write permission for "${label}".`);
-      }
-      const granted = await handle.requestPermission({ mode: "readwrite" });
-      if (granted !== "granted") {
-        throw new Error(`Write permission was not granted for "${label}".`);
-      }
-    }
-  }
-}
-
-/**
- * Browser folder picker supporting native File System Access API (`showDirectoryPicker`)
- * with automatic `<input type="file" webkitdirectory>` fallback for Firefox/Safari.
- */
-export function createBrowserFolderPicker(): FolderPicker {
-  const getShowPicker = () =>
-    (globalThis as unknown as {
-      showDirectoryPicker?: (options?: { mode?: "read" | "readwrite" }) => Promise<FileSystemDirectoryHandle>;
-    }).showDirectoryPicker;
-
-  const hasDomInput = typeof document !== "undefined" && typeof document.createElement === "function";
-
-  return {
-    get capability(): "fsa" | "file-list" | "none" {
-      if (typeof getShowPicker() === "function") return "fsa";
-      if (hasDomInput) return "file-list";
-      return "none";
-    },
-    async pick(access: MountAccess): Promise<PickedFolder | undefined> {
-      const showPicker = getShowPicker();
-      if (typeof showPicker === "function") {
-        try {
-          const handle = await showPicker.call(globalThis, { mode: access });
-          return { kind: "fsa", name: handle.name || "folder", handle };
-        } catch (error) {
-          if (error instanceof DOMException && error.name === "AbortError") return undefined;
-          throw error;
-        }
-      }
-      if (!hasDomInput) return undefined;
-      return await new Promise<PickedFolder | undefined>((resolve) => {
-        const input = document.createElement("input");
-        input.type = "file";
-        input.multiple = true;
-        input.setAttribute("webkitdirectory", "");
-        input.setAttribute("directory", "");
-        input.style.display = "none";
-        let settled = false;
-        const finish = (result: PickedFolder | undefined) => {
-          if (settled) return;
-          settled = true;
-          input.remove();
-          resolve(result);
-        };
-        input.addEventListener("change", () => {
-          const files = input.files ? Array.from(input.files) : [];
-          if (!files.length) {
-            finish(undefined);
-            return;
-          }
-          const firstRel = ((files[0] as File & { webkitRelativePath?: string }).webkitRelativePath || "").split("/")[0];
-          finish({ kind: "file-list", name: firstRel || "local_folder", files });
-        });
-        input.addEventListener("cancel", () => finish(undefined));
-        document.body.append(input);
-        input.click();
-      });
-    },
-  };
-}
-
 /**
  * Shared local folder mount lifecycle manager for JupyterLite, Containers, and VS Code.
  * Enforces read-only by default, synchronous collision-free alias reservation, OPFS exclusion
  * ordering, explicit write-permission upgrades, and clean unmount + guest VM replay.
  */
-export class LocalMounts {
+export class LocalMounts implements LocalMountsLike {
   private readonly host: LocalMountsHost;
   private readonly picker: FolderPicker;
   private readonly handleStore: MountHandleStore;
@@ -435,16 +182,6 @@ export class LocalMounts {
         // Isolate listener failures.
       }
     }
-  }
-
-  private resolveCanonicalSavedId(savedId: string): string {
-    let cur = savedId;
-    const seen = new Set<string>();
-    while (this.supersededIds.has(cur) && !seen.has(cur)) {
-      seen.add(cur);
-      cur = this.supersededIds.get(cur)!;
-    }
-    return cur;
   }
 
   private findActiveBySavedId(savedId: string): InternalMountRecord | undefined {
@@ -768,7 +505,15 @@ export class LocalMounts {
    * Always mounts read-only; writes still require explicit `allowWrites(name)`.
    */
   reconnect(savedId: string): Promise<LocalMountInfo> {
-    const targetId = this.resolveCanonicalSavedId(savedId);
+    // Only revalidate raw key absence asynchronously when `savedId` has a superseded redirect;
+    // the common direct hydrated path stays completely synchronous to preserve user activation.
+    if (this.supersededIds.has(savedId)) {
+      return this.resolveForgetTarget(savedId).then(({ targetId }) => this.reconnectDirect(targetId));
+    }
+    return this.reconnectDirect(savedId);
+  }
+
+  private reconnectDirect(targetId: string): Promise<LocalMountInfo> {
     const inFlight = this.reconnectInFlight.get(targetId);
     if (inFlight) return inFlight;
     const promise = this.doReconnect(targetId).finally(() => {
@@ -1066,6 +811,11 @@ export class LocalMounts {
     // requested before checking exclusive write-lock contention for the chosen folder.
     const picked = await this.picker.pick("read");
     if (!picked) return undefined;
+    return await this.mountPicked(picked, access);
+  }
+
+  /** Attaches a folder already chosen via `FolderPicker.pick()` (used by `LazyLocalMounts`). */
+  async mountPicked(picked: PickedFolder, access: MountAccess = "read"): Promise<LocalMountInfo> {
     if (picked.kind === "fsa") {
       return await this.mountHandle(picked.handle, access);
     }
@@ -1208,7 +958,7 @@ export class LocalMounts {
       });
       if (downgradedForUserActivation) {
         this.emit({
-          type: "unavailable",
+          type: "notice",
           name: alias,
           mount: { ...info },
           savedId,

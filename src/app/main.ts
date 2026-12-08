@@ -8,10 +8,11 @@ import { ContainerRuntime, type Build } from "../container/runtime.ts";
 import { Explorer } from "./explorer.ts";
 import { formatSize, Workspace } from "./files.ts";
 import { toolForm, toolForms, type ToolForm } from "./form.ts";
-import { guiApps, parseArgv, type AppInfo } from "./gui-apps.ts";
+import { defaultGuiAppForFile, guestPathFor, guiApps, parseArgv, type AppInfo, type GuiAppEntry } from "./gui-apps.ts";
 import { mountLocalFoldersPanel } from "./local-folders-panel.ts";
 import type { DisplayView } from "./display-tab.ts";
 import { bootContainerKernel } from "../container/boot.ts";
+import { xImageBases } from "../container/x-images.ts";
 import { guestPath, guestUrl, serveGuest } from "../container/guest.ts";
 import { PythonKernel } from "../container/kernel.ts";
 import { ModuleSystem } from "../container/modules.ts";
@@ -309,15 +310,60 @@ function openWeb(port: number, path = "/"): void {
 // Graphical apps: the X screen in a Display tab (non-colliding internal key).
 
 const DISPLAY_TAB = "\0display";
-/** Where to read the X server (the desktop's guest image): this deployment's images dir, else the published one. */
-const X_IMAGE_BASES = [
-  new URL(`${import.meta.env.BASE_URL}images/`, document.baseURI).href,
-  "https://neurodesk.github.io/neurodesktop.wasm/images/",
-];
+const X_IMAGE_BASES = xImageBases();
 const displayWanted = new URLSearchParams(location.search).get("gui") !== "0";
 let display: DisplayView | undefined;
 let openingDisplay: Promise<DisplayView | undefined> | undefined;
 let knownWindows = new Set<string>();
+let mockGuiAppsOverride: { apps: GuiAppEntry[]; onLaunch: (app: GuiAppEntry, args: string[]) => void } | undefined;
+
+async function mountDisplayTabWith(
+  vm: WorkerKernel,
+  x: import("../container/xserver.ts").XServer,
+  callbacks: { onStop?: () => Promise<void>; onRestart?: () => Promise<void> } = {},
+): Promise<DisplayView> {
+  if (display && tabs.has(DISPLAY_TAB)) {
+    closeTab(DISPLAY_TAB);
+  }
+  const { displayView } = await import("./display-tab.ts");
+  const view = displayView(
+    vm,
+    x,
+    (windows) => {
+      const fresh = windows.filter((window) => !knownWindows.has(window.id));
+      knownWindows = new Set(windows.map((window) => window.id));
+      if (fresh.length && activeTab !== DISPLAY_TAB) {
+        toast(`${fresh[0].title || "A window"} opened on the display.`, "info", {
+          label: "Show",
+          run: () => void openDisplay(),
+        });
+      }
+    },
+    {
+      onStop: callbacks.onStop,
+      onRestart: callbacks.onRestart,
+      onNotify: (msg, kind) => toast(msg, kind),
+    },
+  );
+  display = view;
+  const tab = document.createElement("div");
+  tab.className = "tab";
+  tab.role = "tab";
+  const label = button(
+    "▣ Display",
+    "The X display of graphical apps (DISPLAY=:0 in every container)",
+    () => activate(DISPLAY_TAB),
+  );
+  label.className = "tab-label";
+  const close = button("×", "Close (apps keep running)", () => closeTab(DISPLAY_TAB));
+  close.className = "tab-close";
+  tab.append(label, close);
+  tabBar.append(tab);
+  tabPanels.append(view.element);
+  tabs.set(DISPLAY_TAB, { path: DISPLAY_TAB, tab, panel: view.element, view });
+  activate(DISPLAY_TAB);
+  return view;
+}
 
 // Computes initial virtio-gpu dimensions without statically importing `src/display.ts`
 // (which depends on `unkernel/web` input helpers and stays in the lazy display-tab chunk).
@@ -341,43 +387,22 @@ async function openDisplay(): Promise<DisplayView | undefined> {
   if (openingDisplay) return openingDisplay;
   const currentRuntime = runtime;
   openingDisplay = (async () => {
-    const [{ displayView }, x] = await Promise.all([
-      import("./display-tab.ts"),
-      currentRuntime.xserver(),
-    ]);
+    const x = await currentRuntime.xserver();
     if (runtime !== currentRuntime) return undefined;
     if (display && tabs.has(DISPLAY_TAB)) {
       activate(DISPLAY_TAB);
       return display;
     }
-    const view = displayView(currentRuntime.kernel as WorkerKernel, x, (windows) => {
-      const fresh = windows.filter((window) => !knownWindows.has(window.id));
-      knownWindows = new Set(windows.map((window) => window.id));
-      if (fresh.length && activeTab !== DISPLAY_TAB) {
-        toast(`${fresh[0].title || "A window"} opened on the display.`, "info", {
-          label: "Show",
-          run: () => void openDisplay(),
-        });
-      }
+    return await mountDisplayTabWith(currentRuntime.kernel as WorkerKernel, x, {
+      onStop: async () => {
+        knownWindows.clear();
+        await currentRuntime.stopDisplay();
+      },
+      onRestart: async () => {
+        knownWindows.clear();
+        await currentRuntime.restartDisplay();
+      },
     });
-    display = view;
-    const tab = document.createElement("div");
-    tab.className = "tab";
-    tab.role = "tab";
-    const label = button(
-      "▣ Display",
-      "The X display of graphical apps (DISPLAY=:0 in every container)",
-      () => activate(DISPLAY_TAB),
-    );
-    label.className = "tab-label";
-    const close = button("×", "Close (apps keep running)", () => closeTab(DISPLAY_TAB));
-    close.className = "tab-close";
-    tab.append(label, close);
-    tabBar.append(tab);
-    tabPanels.append(view.element);
-    tabs.set(DISPLAY_TAB, { path: DISPLAY_TAB, tab, panel: view.element, view });
-    activate(DISPLAY_TAB);
-    return view;
   })().finally(() => {
     openingDisplay = undefined;
   });
@@ -405,16 +430,18 @@ async function startDisplay(): Promise<void> {
 
 async function launchApp(build: string, label: string, exec: string, args: string[]): Promise<void> {
   if (!runtime?.hasDisplay) return;
+  const currentRuntime = runtime;
+  const launchEpoch = currentRuntime.displayEpoch;
   let view: DisplayView | undefined;
   let settled = false;
   try {
     view = await openDisplay();
-    if (!runtime?.hasDisplay) return;
-    const x = await runtime.xserver();
+    if (runtime !== currentRuntime || !currentRuntime.hasDisplay) return;
+    const x = await currentRuntime.xserver();
     view?.status(x.running ? `Starting ${label}…` : "Starting the X server…");
-    const started = runtime.launch(build, exec, args);
+    const started = currentRuntime.launch(build, exec, args);
     void x.start().then(() => {
-      if (!settled) {
+      if (!settled && currentRuntime.displayEpoch === launchEpoch) {
         view?.status(
           `Starting ${label}… The first start downloads it from CVMFS (see the counter at the top): large apps such as FSLeyes take 10 minutes or more.`,
         );
@@ -423,6 +450,7 @@ async function launchApp(build: string, label: string, exec: string, args: strin
     const { exited } = await started;
     void exited.then((result) => {
       settled = true;
+      if (currentRuntime.displayEpoch !== launchEpoch) return;
       view?.status("");
       if (result.exitCode !== 0) {
         const detail = (result.stderr || result.stdout).trim().split("\n").slice(-6).join("\n");
@@ -432,10 +460,12 @@ async function launchApp(build: string, label: string, exec: string, args: strin
       }
     }, (error) => {
       settled = true;
+      if (currentRuntime.displayEpoch !== launchEpoch) return;
       toast(`${label}: ${errorText(error)}`);
     });
   } catch (error) {
     settled = true;
+    if (currentRuntime.displayEpoch !== launchEpoch) return;
     const msg = errorText(error);
     view?.status(`Could not start ${label}: ${msg}`);
     toast(`Could not start ${label}: ${msg}`);
@@ -516,6 +546,36 @@ async function watchPorts(): Promise<void> {
 const explorer = new Explorer($("#tree"), workspace, {
   // Only a new file takes the focus, so the keyboard stays with the tree otherwise.
   open: (path, editing) => void openFile(path, editing ? "edit" : undefined, editing),
+  canOpenInGuiApp: () => {
+    if (mockGuiAppsOverride?.apps.length) return true;
+    if (!runtime?.hasDisplay || !selectedTool || !selectedBuild) return false;
+    return guiApps(apps, selectedTool, selectedBuild).length > 0;
+  },
+  openInGuiApp: (path) => {
+    let guestPath: string;
+    try {
+      guestPath = guestPathFor(path);
+    } catch (err) {
+      toast(errorText(err));
+      return;
+    }
+    if (mockGuiAppsOverride?.apps.length) {
+      const app = defaultGuiAppForFile(mockGuiAppsOverride.apps, path);
+      if (app) mockGuiAppsOverride.onLaunch(app, [guestPath]);
+      return;
+    }
+    if (!runtime?.hasDisplay || !selectedTool || !selectedBuild) {
+      toast("Select a container with a graphical app to open files on the Display.", "info");
+      return;
+    }
+    const available = guiApps(apps, selectedTool, selectedBuild);
+    const chosen = defaultGuiAppForFile(available, path);
+    if (!chosen) {
+      toast(`No graphical app is registered for ${selectedBuild}.`, "info");
+      return;
+    }
+    void launchApp(selectedBuild, chosen.label, chosen.exec, [guestPath]);
+  },
   terminalHere: (dir) => typeInTerminal(`cd '/data${dir ? `/${dir}` : ""}'\r`),
   renamed: (from, to) => {
     for (const path of [...tabs.keys()]) {
@@ -587,10 +647,12 @@ const mountButton = $<HTMLButtonElement>("#mount");
 const localMounts = new LocalMounts({ workspace });
 mountLocalFoldersPanel({
   host: $("#local-folders"),
+  workspace,
   localMounts,
   refreshExplorer: refresh,
   expandFolder: (name) => explorer.expand(name),
   notify: (msg, kind) => toast(msg, kind),
+  confirm: ask,
 });
 if (localMounts.capability === "none") {
   mountButton.disabled = true;
@@ -952,6 +1014,19 @@ void (async () => {
   syncPersistUi();
   await localMounts.restore().catch(() => {});
   await refresh();
+  const isLoopback = location.hostname === "127.0.0.1" || location.hostname === "localhost";
+  if (isLoopback && new URLSearchParams(location.search).get("e2e") === "1") {
+    const { installContainersE2EHooks } = await import("./e2e-hooks.ts");
+    installContainersE2EHooks({
+      workspace,
+      localMounts,
+      refreshExplorer: refresh,
+      openDisplayWith: (vm, x) => mountDisplayTabWith(vm, x),
+      setMockGuiApps: (list, onLaunch) => {
+        mockGuiAppsOverride = list && onLaunch ? { apps: list, onLaunch } : undefined;
+      },
+    });
+  }
   const skipBoot =
     new URLSearchParams(location.search).get("noboot") === "1" ||
     (() => {
