@@ -141,6 +141,9 @@ parse_missing_apt_packages() {
         after_install="$(printf '%s' "$line" | sed -E 's/^.*apt-get[[:space:]]+install([[:space:]]+|$)//')"
         toks=()
         read -r -a toks <<< "$after_install" || true
+        if [[ ${#toks[@]} -eq 0 ]]; then
+          continue
+        fi
         for tok in "${toks[@]}"; do
           stripped="${tok#\"}"
           stripped="${stripped#\'}"

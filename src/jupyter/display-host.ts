@@ -7,7 +7,13 @@ export interface JupyterDisplayHost {
   isOpen(): boolean;
   openForRuntime(runtime: ContainerRuntime, expectedEpoch?: number): Promise<{ state: string; imageMiB: number }>;
   openWithMock(vm: WorkerKernel, x: XServer): void;
-  launchApp(runtime: ContainerRuntime, build: string, exec: string, args: string[]): Promise<{ started: boolean }>;
+  launchApp(
+    runtime: ContainerRuntime,
+    build: string,
+    exec: string,
+    args: string[],
+    expectedEpoch?: number,
+  ): Promise<{ started: boolean }>;
   stopDisplay(runtime?: ContainerRuntime): Promise<void>;
   restartDisplay(runtime: ContainerRuntime): Promise<void>;
   close(): void;
@@ -158,7 +164,9 @@ export function createJupyterDisplayHost(options: {
         try {
           await x.start();
         } finally {
-          view?.status("");
+          if (runtime.displayEpoch === startEpoch) {
+            view?.status("");
+          }
         }
         if (runtime.displayEpoch !== startEpoch) {
           throw new DOMException("Display was stopped or restarted during startup.", "AbortError");
@@ -173,8 +181,9 @@ export function createJupyterDisplayHost(options: {
       build: string,
       exec: string,
       args: string[],
+      expectedEpoch?: number,
     ): Promise<{ started: boolean }> {
-      const launchEpoch = runtime.displayEpoch;
+      const launchEpoch = expectedEpoch ?? runtime.displayEpoch;
       await this.openForRuntime(runtime, launchEpoch);
       if (runtime.displayEpoch !== launchEpoch) {
         throw new DOMException("Display was stopped or restarted during app launch.", "AbortError");

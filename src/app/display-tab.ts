@@ -462,7 +462,10 @@ export function displayView(
         statusText = "";
         options.onNotify?.("Stopped X11 server.", "info");
       } catch (err) {
-        statusText = `Stop X11 failed: ${err instanceof Error ? err.message : String(err)}`;
+        const retryHint = Boolean((x as { hasActiveMount?: boolean }).hasActiveMount)
+          ? " — click Stop X11 to retry cleanup"
+          : "";
+        statusText = `Stop X11 failed: ${err instanceof Error ? err.message : String(err)}${retryHint}`;
         options.onNotify?.(statusText, "error");
       } finally {
         lifecycleBusy = false;

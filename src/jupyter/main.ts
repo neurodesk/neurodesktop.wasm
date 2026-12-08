@@ -141,6 +141,7 @@ let archiveLibraryPromise: Promise<ArchiveLibrary> | undefined;
 let archiveLibraryInstance: ArchiveLibrary | undefined;
 let displayHost: JupyterDisplayHost | undefined;
 let displayHostPromise: Promise<JupyterDisplayHost> | undefined;
+let displayStopGen = 0;
 
 function getDisplayHost(): Promise<JupyterDisplayHost> {
   if (displayHost) return Promise.resolve(displayHost);
@@ -1082,19 +1083,34 @@ const bridge: NeurodeskBridge = {
     if (!displayWanted) {
       throw new Error("Display is disabled for this session (remove ?gui=0 to enable X11).");
     }
+    const stopGen = displayStopGen;
+    const initialRuntime = runningRuntime;
+    const initialEpoch = initialRuntime?.displayEpoch;
     const [run, host] = await Promise.all([ensureRuntime(), getDisplayHost()]);
-    return await host.openForRuntime(run);
+    if (displayStopGen !== stopGen) {
+      throw new DOMException("Display was stopped during startup.", "AbortError");
+    }
+    const expectedEpoch = initialRuntime === run ? initialEpoch : undefined;
+    return await host.openForRuntime(run, expectedEpoch);
   },
 
   async launchGuiApp(build: string, exec: string, args: string[] = []): Promise<{ started: boolean }> {
     if (!displayWanted) {
       throw new Error("Display is disabled for this session (remove ?gui=0 to enable X11).");
     }
+    const stopGen = displayStopGen;
+    const initialRuntime = runningRuntime;
+    const initialEpoch = initialRuntime?.displayEpoch;
     const [resolvedBuild, run, host] = await Promise.all([resolveBuild(build), ensureRuntime(), getDisplayHost()]);
-    return await host.launchApp(run, resolvedBuild, exec, args);
+    if (displayStopGen !== stopGen) {
+      throw new DOMException("Display was stopped during app launch.", "AbortError");
+    }
+    const expectedEpoch = initialRuntime === run ? initialEpoch : undefined;
+    return await host.launchApp(run, resolvedBuild, exec, args, expectedEpoch);
   },
 
   async stopDisplay(): Promise<void> {
+    displayStopGen++;
     if (displayHost) {
       await displayHost.stopDisplay(runningRuntime);
     } else if (runningRuntime) {
@@ -1106,7 +1122,11 @@ const bridge: NeurodeskBridge = {
     if (!displayWanted) {
       throw new Error("Display is disabled for this session (remove ?gui=0 to enable X11).");
     }
+    const stopGen = displayStopGen;
     const [run, host] = await Promise.all([ensureRuntime(), getDisplayHost()]);
+    if (displayStopGen !== stopGen) {
+      throw new DOMException("Display restart cancelled by stop", "AbortError");
+    }
     await host.restartDisplay(run);
   },
 };
