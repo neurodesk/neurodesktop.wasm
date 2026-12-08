@@ -4,6 +4,7 @@ import { FolderFs } from "../container/folder.ts";
 import { FileListFs } from "./file-list-fs.ts";
 import {
   createDefaultMountHandleStore,
+  MountHandleNotFoundError,
   type MountHandleStore,
   type SavedMountRecord,
 } from "./mount-handles.ts";
@@ -237,6 +238,13 @@ async function detectGitAnnex(fs: MountableFs): Promise<boolean> {
   } catch {
     return false;
   }
+}
+
+function isUserActivationSecurityError(error: unknown): boolean {
+  return (
+    (error instanceof DOMException && error.name === "SecurityError") ||
+    (error instanceof Error && error.name === "SecurityError")
+  );
 }
 
 async function ensureWritePermission(handle: PermissionCapableHandle, label: string): Promise<void> {
@@ -565,6 +573,14 @@ export class LocalMounts {
         if (staleOrForgotten() || this.findActiveBySavedId(rec.id)) continue;
         if (perm === "granted") {
           const exists = await probeDirectoryExists(handle);
+          // Precompute git-annex probe BEFORE the final serialized store existence check
+          // so a peer Forget completing during the probe cannot be undone by Restore.
+          let precomputed: { folderFs: FolderFs; hasGitAnnex: boolean; alreadyPersisted: boolean } | undefined;
+          if (exists.ok && !staleOrForgotten() && !this.findActiveBySavedId(rec.id)) {
+            const folderFs = new FolderFs(rec.handle, { readOnly: true });
+            const hasGitAnnex = await detectGitAnnex(folderFs);
+            precomputed = { folderFs, hasGitAnnex, alreadyPersisted: true };
+          }
           await this.serializeSavedId(rec.id, async () => {
             if (staleOrForgotten() || this.findActiveBySavedId(rec.id)) return;
             const currentRec = await this.handleStore.get(rec.id).catch(() => undefined);
@@ -585,6 +601,7 @@ export class LocalMounts {
                 persist: false,
                 savedAt: currentRec.savedAt,
                 expectedEpoch: startEpoch,
+                precomputed,
               });
               this.remembered.delete(currentRec.id);
             } catch (error) {
@@ -754,7 +771,11 @@ export class LocalMounts {
           requireExisting: true,
         });
       } catch (err) {
-        this.remembered.delete(savedId);
+        // Only remove the remembered row on a confirmed Forget (MountHandleNotFoundError).
+        // Preserve the remembered row on transient storage/quota errors so the user can retry.
+        if (err instanceof MountHandleNotFoundError) {
+          this.remembered.delete(savedId);
+        }
         throw err;
       }
       if (isForgotten()) {
@@ -976,8 +997,10 @@ export class LocalMounts {
         // Non-fatal: mount still succeeds even when IndexedDB is blocked or unavailable.
       }
     }
+    let effectiveAccess: MountAccess = access;
+    let downgradedForUserActivation = false;
     let releaseWriteLock: (() => void) | undefined;
-    if (access === "readwrite") {
+    if (effectiveAccess === "readwrite") {
       const locked = await this.acquireVerifiedWriteLock(savedId, preferredBase, label, handle);
       savedId = locked.savedId;
       savedAt = locked.savedAt;
@@ -986,7 +1009,17 @@ export class LocalMounts {
         await ensureWritePermission(handle as PermissionCapableHandle, label);
       } catch (err) {
         releaseWriteLock();
-        throw err;
+        releaseWriteLock = undefined;
+        if (isUserActivationSecurityError(err)) {
+          // If Chromium's ~5s transient user activation expired while the user navigated
+          // the OS directory picker, fall back cleanly to a read-only mount with an
+          // upgrade button instead of failing the mount outright.
+          effectiveAccess = "read";
+          downgradedForUserActivation = true;
+          folderFs.setReadOnly(true);
+        } else {
+          throw err;
+        }
       }
     }
     const alias = this.reserveUniqueAlias(options.preferredAlias || label);
@@ -994,8 +1027,8 @@ export class LocalMounts {
       const info = await this.attachPicked(alias, {
         label,
         kind: "fsa",
-        access,
-        canUpgrade: access === "read",
+        access: effectiveAccess,
+        canUpgrade: effectiveAccess === "read",
         hasGitAnnex,
         fs: folderFs,
         folderFs,
@@ -1003,14 +1036,23 @@ export class LocalMounts {
         savedAt,
         releaseWriteLock,
       });
+      if (downgradedForUserActivation) {
+        this.emit({
+          type: "unavailable",
+          name: alias,
+          mount: { ...info },
+          savedId,
+          reason: `Mounted "/data/${alias}" read-only because browser write-permission activation expired while choosing the folder. Click "Allow Writes" to enable writes.`,
+        });
+      }
       if (savedId) {
         this.remembered.delete(savedId);
-        if (
-          options.persist !== false &&
-          alias !== preferredBase &&
-          (options.expectedEpoch === undefined ||
-            (this.savedIdEpochs.get(savedId) ?? 0) === options.expectedEpoch)
-        ) {
+        // Only compare expectedEpoch when savedId did not switch to a different canonical ID.
+        const epochStillValid =
+          options.expectedEpoch === undefined ||
+          savedId !== options.savedId ||
+          (this.savedIdEpochs.get(savedId) ?? 0) === options.expectedEpoch;
+        if (options.persist !== false && alias !== preferredBase && epochStillValid) {
           await this.handleStore
             .upsert({ alias, label, handle, existingId: savedId, requireExisting: true })
             .catch(() => {});

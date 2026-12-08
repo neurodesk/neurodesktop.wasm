@@ -643,3 +643,171 @@ test("Wave U Track 1 Round 2 hardening: write-lock identity after Forget, reconn
   assert.equal(rSecond.id, rFirst.id, "reverse b.isSameEntry(a) must still match when a.isSameEntry(b) throws");
   assert.equal((await memReverse.list()).length, 1);
 });
+
+test("Wave U Track 1 Round 3 hardening: durable-first write identity, restore probe race, fresh durable-absence delete check, quota-preserving reconnect, and SecurityError RO fallback", async () => {
+  // 1. Ephemeral fallback ID in Tab A cannot bypass a durable ID held by Tab B during allowWrites.
+  const db1 = `wave-u-r3-durfirst-${Date.now()}`;
+  const storeA = new IdbMountHandleStore(db1);
+  const storeB = new IdbMountHandleStore(db1);
+  const tag = "r3-shared-folder";
+  // Cloneable handle (stored in fake-indexeddb) + incoming handle with symmetric isSameEntry.
+  const cloneableB = { kind: "directory", name: "dur_bids", __tag: tag } as unknown as FileSystemDirectoryHandle;
+  const dirA = makeFakeDirHandle({ name: "dur_bids", id: tag, readPerm: "granted" });
+  (dirA.handle as unknown as Record<string, unknown>).isSameEntry = async (other: unknown) =>
+    Boolean(other && typeof other === "object" && ((other as { __tag?: string }).__tag === tag || (other as { __fakeId?: string }).__fakeId === tag));
+  // Tab A mounts RO (non-cloneable handle -> ephemeral ID ephA):
+  const tabA = new LocalMounts({ workspace: new Workspace(new LocalMemoryFs()), handleStore: storeA });
+  const mA = await tabA.mountHandle(dirA.handle, "read");
+  // Tab B durably saves the same folder under a durable ID and holds its exclusive write lock:
+  const durRecB = await storeB.upsert({ alias: "dur_bids", label: "dur_bids", handle: cloneableB });
+  assert.notEqual(durRecB.id, mA.savedId);
+  let releaseTabBLock!: () => void;
+  let tabBLockAcquired!: () => void;
+  const tabBLockReady = new Promise<void>((r) => {
+    tabBLockAcquired = r;
+  });
+  const tabBLockP = navigator.locks.request(`neurodesk-mount-rw:${durRecB.id}`, { mode: "exclusive" }, () => {
+    tabBLockAcquired();
+    return new Promise<void>((r) => {
+      releaseTabBLock = r;
+    });
+  });
+  await tabBLockReady;
+  try {
+    // Tab A tries to upgrade -> verifyWriteIdentity MUST resolve durRecB.id first and block on Tab B's lock!
+    await assert.rejects(() => tabA.allowWrites(mA.name), /Another Neurodesk tab already holds read-write/i);
+    assert.equal(tabA.get(mA.name)?.access, "read");
+  } finally {
+    releaseTabBLock();
+    await tabBLockP;
+    tabA.dispose();
+    storeA.close();
+    storeB.close();
+  }
+
+  // 2. Restore paused at git-annex probe while peer tab completes Forget must NOT mount the deleted entry.
+  const storeRestoreProbe = new MemoryMountHandleStore();
+  const rProbeDir = makeFakeDirHandle({ name: "restore_probe_bids", id: "rp-1", readPerm: "granted" });
+  let releaseRProbe!: () => void;
+  let rProbeEntered!: () => void;
+  const rProbeGate = new Promise<void>((r) => {
+    releaseRProbe = r;
+  });
+  const rProbeStarted = new Promise<void>((r) => {
+    rProbeEntered = r;
+  });
+  const origRGetDir = (rProbeDir.handle as unknown as { getDirectoryHandle: (n: string) => Promise<FileSystemDirectoryHandle> }).getDirectoryHandle;
+  (rProbeDir.handle as unknown as { getDirectoryHandle: (n: string) => Promise<FileSystemDirectoryHandle> }).getDirectoryHandle = async (n: string) => {
+    if (n === ".git") {
+      rProbeEntered();
+      await rProbeGate;
+    }
+    return origRGetDir(n);
+  };
+  const savedRP = await storeRestoreProbe.upsert({ alias: "restore_probe_bids", label: "restore_probe_bids", handle: rProbeDir.handle });
+  const rTabA = new LocalMounts({ workspace: new Workspace(new LocalMemoryFs()), handleStore: storeRestoreProbe });
+  const rTabB = new LocalMounts({ workspace: new Workspace(new LocalMemoryFs()), handleStore: storeRestoreProbe });
+  const restoreRP = rTabA.restore();
+  await rProbeStarted;
+  await rTabB.forget(savedRP.id);
+  releaseRProbe();
+  await restoreRP;
+  assert.equal(rTabA.list().length, 0, "restore paused at git-annex probe must not mount a peer-forgotten folder");
+  assert.equal(rTabA.entries().length, 0);
+  rTabA.dispose();
+  rTabB.dispose();
+
+  // 3. Peer durably registers an ID that this tab previously cached as ephemeral-only -> failed remove() MUST reject.
+  const db3 = `wave-u-r3-eph-peer-${Date.now()}`;
+  const s3A = new IdbMountHandleStore(db3);
+  const s3B = new IdbMountHandleStore(db3);
+  const nonClone3 = makeFakeDirHandle({ name: "peer_recreated", id: "peer-3" }).handle;
+  const ephRec3 = await s3A.upsert({ alias: "peer_recreated", label: "peer_recreated", handle: nonClone3 });
+  // Peer durably writes the exact same ID to IndexedDB:
+  const clone3 = { kind: "directory", name: "peer_recreated" } as unknown as FileSystemDirectoryHandle;
+  await s3B.upsert({ alias: "peer_recreated", label: "peer_recreated", handle: clone3, existingId: ephRec3.id });
+  // Now fail readwrite delete on s3A (while readonly get still succeeds and sees the durable record!):
+  const dbHandle3 = await (s3A as unknown as { openDb: () => Promise<IDBDatabase> }).openDb();
+  const origTx3 = dbHandle3.transaction.bind(dbHandle3);
+  (dbHandle3 as unknown as { transaction: typeof dbHandle3.transaction }).transaction = ((
+    storeNames: string | Iterable<string>,
+    mode?: IDBTransactionMode,
+  ) => {
+    if (mode === "readwrite") {
+      throw new DOMException("Injected readwrite delete failure", "QuotaExceededError");
+    }
+    return origTx3(storeNames, mode);
+  }) as typeof dbHandle3.transaction;
+  try {
+    await assert.rejects(() => s3A.remove(ephRec3.id), /Injected readwrite delete failure/);
+  } finally {
+    (dbHandle3 as unknown as { transaction: typeof dbHandle3.transaction }).transaction = origTx3;
+  }
+  assert.ok(await s3B.get(ephRec3.id), "durable record must still exist after failed delete");
+  await s3B.remove(ephRec3.id);
+  s3A.close();
+  s3B.close();
+
+  // 4. Reconnect hitting a transient QuotaExceededError preserves the remembered row (unlike confirmed Forget).
+  const backing4 = new MemoryMountHandleStore();
+  const dir4 = makeFakeDirHandle({ name: "quota_bids", id: "quota-4", readPerm: "prompt", requestReadResult: "granted" });
+  const saved4 = await backing4.upsert({ alias: "quota_bids", label: "quota_bids", handle: dir4.handle });
+  const quotaStore: MountHandleStore = {
+    persistent: true,
+    list: () => backing4.list(),
+    get: (id) => backing4.get(id),
+    upsert: async (input) => {
+      if (input.requireExisting) {
+        throw new DOMException("Quota exceeded", "QuotaExceededError");
+      }
+      return backing4.upsert(input);
+    },
+    remove: (id) => backing4.remove(id),
+    onExternalChange: () => () => {},
+    close: () => {},
+  };
+  const mounts4 = new LocalMounts({ workspace: new Workspace(new LocalMemoryFs()), handleStore: quotaStore });
+  await mounts4.restore();
+  await assert.rejects(() => mounts4.reconnect(saved4.id), /Quota exceeded/);
+  assert.ok(
+    mounts4.entries().some((e) => e.savedId === saved4.id),
+    "remembered row must be preserved when reconnect hits a transient storage/quota error",
+  );
+  mounts4.dispose();
+
+  // 5. mount("readwrite") hitting SecurityError (expired user activation after >5s picker) falls back to RO mount with canUpgrade=true.
+  const store5 = new MemoryMountHandleStore();
+  const expiredDir = makeFakeDirHandle({ name: "slow_picker_bids", id: "slow-5", readPerm: "granted" });
+  (expiredDir.handle as unknown as { requestPermission: (d?: { mode?: "read" | "readwrite" }) => Promise<PermissionState> }).requestPermission = async (desc) => {
+    if (desc?.mode === "readwrite") {
+      throw new DOMException("User activation is required to request permissions.", "SecurityError");
+    }
+    return "granted";
+  };
+  const mounts5 = new LocalMounts(
+    { workspace: new Workspace(new LocalMemoryFs()), handleStore: store5 },
+    {
+      capability: "fsa",
+      async pick() {
+        return { kind: "fsa", name: "slow_picker_bids", handle: expiredDir.handle };
+      },
+    },
+  );
+  const events5: string[] = [];
+  mounts5.onChange((ev) => {
+    if (ev.reason) events5.push(ev.reason);
+  });
+  const mounted5 = await mounts5.mount("readwrite");
+  assert.ok(mounted5);
+  assert.equal(mounted5.access, "read", "expired activation should fall back cleanly to read-only mount");
+  assert.equal(mounted5.canUpgrade, true, "fallback read-only mount must allow one-click Allow Writes");
+  assert.ok(events5.some((r) => /Allow Writes/i.test(r)), "should emit user-visible guidance to click Allow Writes");
+  // Verify the write lock was released on fallback so a peer tab can acquire write access if needed:
+  const lockFree = await navigator.locks.request(
+    `neurodesk-mount-rw:${mounted5.savedId}`,
+    { mode: "exclusive", ifAvailable: true },
+    (lock) => Boolean(lock),
+  );
+  assert.equal(lockFree, true, "write lock must be released when mount('readwrite') falls back to read-only");
+  mounts5.dispose();
+});
