@@ -679,6 +679,180 @@ ax2.legend(fontsize=8)
 plt.tight_layout()
 plt.show()`),
       ]);
+    case "bids-health-ersp-scrub":
+      return makeNotebook("python", [
+        nbCell("markdown", `# Tutorial 10: BIDS Health, EEG \`BAD_*\` / ERSP & SPM Motion Scrubbing (Pyodide)
+
+This **100% offline** Pyodide tutorial (zero Linux VM boot) demonstrates the Wave O workflows end-to-end:
+
+1. **Generate a valid BIDS dataset** in \`/data/tutorial10_bids/\` with both **EEG** (synthetic 256 Hz EDF+ recording with event-locked 10 Hz alpha desynchronization + a \`BAD_muscle\` burst in \`*_events.tsv\`) and **fMRI** (synthetic 4D BOLD \`.nii\` + SPM \`rp_*.txt\` translation-first 6-DOF motion sidecar).
+2. **Verify MNE-aligned \`BAD_*\` exclusion & Total-Power ERSP** using \`scipy.signal.spectrogram(..., detrend='constant', scaling='density', mode='psd')\` with full-support baseline frames (\`[-600, -50] ms\`).
+3. **Export BIDS/fMRIPrep motion-scrubbing confounds** (\`framewise_displacement\` + \`motion_outlier00\` one-hot spike regressors) from SPM \`rp_*.txt\`.
+4. **Inspect interactively**: open \`tutorial10_bids\` in **Local BIDS Inspector**, **EEG Viewer** (click **ERSP** & toggle **Excl. BAD**), or **NiiVue** (**4D Plot → Save Scrub TSV**).`),
+        nbCell("code", `import json, os, struct
+import numpy as np
+
+root = "/drive/tutorial10_bids" if os.path.isdir("/drive") else ("/data/tutorial10_bids" if os.path.isdir("/data") else "tutorial10_bids")
+eeg_dir = f"{root}/sub-01/eeg"
+func_dir = f"{root}/sub-01/func"
+os.makedirs(eeg_dir, exist_ok=True)
+os.makedirs(func_dir, exist_ok=True)
+
+with open(f"{root}/dataset_description.json", "w") as f:
+    json.dump({"Name": "Tutorial 10 BIDS Health & ERSP Demo", "BIDSVersion": "1.9.0"}, f, indent=2)
+with open(f"{root}/participants.tsv", "w") as f:
+    f.write("participant_id\\tage\\tgroup\\nsub-01\\t27\\tcontrol\\n")
+
+# 1. Synthetic 256 Hz, 18 s EDF+ recording on Cz with 10 Hz alpha ERD after 'stim' events + a BAD_muscle burst
+fs = 256
+n_rec = 18
+n_tot = fs * n_rec
+rng = np.random.default_rng(10)
+t = np.arange(n_tot, dtype=np.float64) / fs
+# Baseline 10 Hz alpha (12 uV) + light noise
+sig = 12.0 * np.sin(2.0 * np.pi * 10.0 * t) + rng.normal(0.0, 1.5, n_tot)
+stim_onsets = [2.0, 5.0, 8.0, 11.0, 14.0]
+for on in stim_onsets:
+    # Event-related desynchronization (alpha suppression -75% from +150..+750 ms)
+    m = (t >= on + 0.15) & (t <= on + 0.75)
+    sig[m] *= 0.25
+# Inject a massive muscle artifact burst overlapping the 3rd event (onset=8.0 s)
+bad_start, bad_dur = 7.7, 0.8
+bad_mask = (t >= bad_start) & (t < bad_start + bad_dur)
+sig[bad_mask] += 350.0 * np.sin(2.0 * np.pi * 28.0 * t[bad_mask])
+
+def write_single_ch_edf(path, data_uv, sfreq, label="Cz"):
+    pmin, pmax = -500.0, 500.0
+    dmin, dmax = -32768, 32767
+    clipped = np.clip(data_uv, pmin, pmax)
+    dig = np.round((clipped - pmin) / (pmax - pmin) * (dmax - dmin) + dmin).astype("<i2")
+    n_records = len(dig) // sfreq
+    def pad(s, n): return s.encode("ascii")[:n].ljust(n, b" ")
+    hdr = b"".join([
+        pad("0", 8), pad("sub-01", 80), pad("Startdate 01-JAN-2026", 80),
+        pad("01.01.26", 8), pad("00.00.00", 8), pad(str(256 + 256), 8),
+        pad("", 44), pad(str(n_records), 8), pad("1", 8), pad("1", 4),
+        pad(label, 16), pad("Ag/AgCl", 80), pad("uV", 8),
+        pad(f"{pmin:.1f}", 8), pad(f"{pmax:.1f}", 8),
+        pad(str(dmin), 8), pad(str(dmax), 8),
+        pad("", 80), pad(str(sfreq), 8), pad("", 32),
+    ])
+    with open(path, "wb") as f:
+        f.write(hdr)
+        f.write(dig[: n_records * sfreq].tobytes())
+
+edf_path = f"{eeg_dir}/sub-01_task-erd_eeg.edf"
+write_single_ch_edf(edf_path, sig, fs, "Cz")
+with open(f"{eeg_dir}/sub-01_task-erd_eeg.json", "w") as f:
+    json.dump({"TaskName": "erd", "SamplingFrequency": fs, "PowerLineFrequency": 50, "EEGReference": "Cz"}, f, indent=2)
+with open(f"{eeg_dir}/sub-01_task-erd_channels.tsv", "w") as f:
+    f.write("name\\ttype\\tunits\\tsampling_frequency\\tstatus\\nCz\\tEEG\\tuV\\t256\\tgood\\n")
+ev_lines = ["onset\\tduration\\ttrial_type"]
+for on in stim_onsets:
+    ev_lines.append(f"{on:.3f}\\t0.100\\tstim")
+ev_lines.append(f"{bad_start:.3f}\\t{bad_dur:.3f}\\tBAD_muscle")
+with open(f"{eeg_dir}/sub-01_task-erd_events.tsv", "w") as f:
+    f.write("\\n".join(ev_lines) + "\\n")
+
+# 2. Synthetic uncompressed 4D BOLD .nii + SPM rp_*.txt (translation-first: tx ty tz rx ry rz)
+nx, ny, nz, nt = 8, 8, 6, 20
+bold = (500.0 + rng.normal(0.0, 4.0, (nx, ny, nz, nt))).astype("<f4")
+hdr = bytearray(352)
+struct.pack_into("<i", hdr, 0, 348)
+struct.pack_into("<5h", hdr, 40, 4, nx, ny, nz, nt)
+struct.pack_into("<2h", hdr, 70, 16, 32)
+struct.pack_into("<5f", hdr, 76, 1.0, 3.0, 3.0, 3.0, 2.0)
+struct.pack_into("<f", hdr, 108, 352.0)
+struct.pack_into("<2f", hdr, 112, 1.0, 0.0)
+hdr[123] = 2  # mm
+struct.pack_into("<2h", hdr, 252, 1, 1)
+struct.pack_into("<4f", hdr, 280, 3.0, 0.0, 0.0, 0.0)
+struct.pack_into("<4f", hdr, 296, 0.0, 3.0, 0.0, 0.0)
+struct.pack_into("<4f", hdr, 312, 0.0, 0.0, 3.0, 0.0)
+hdr[344:348] = b"n+1\\x00"
+nii_path = f"{func_dir}/sub-01_task-rest_bold.nii"
+with open(nii_path, "wb") as f:
+    f.write(hdr)
+    f.write(bold.tobytes(order="F"))
+with open(f"{func_dir}/sub-01_task-rest_bold.json", "w") as f:
+    json.dump({"TaskName": "rest", "RepetitionTime": 2.0}, f, indent=2)
+
+# SPM rp_*.txt: [trans_x(mm), trans_y(mm), trans_z(mm), rot_x(rad), rot_y(rad), rot_z(rad)]
+rp = np.zeros((nt, 6), dtype=np.float64)
+rp[10, 0] = 0.85   # 0.85 mm translation jump at frame 10
+rp[10, 3] = 0.008  # + 50*0.008 = 0.40 mm rotational displacement -> FD = 1.25 mm!
+rp_path = f"{func_dir}/rp_sub-01_task-rest_bold.txt"
+np.savetxt(rp_path, rp, fmt="%.6f")
+print("Created Tutorial 10 BIDS dataset in", root)`),
+        nbCell("code", `from scipy import signal
+import matplotlib.pyplot as plt
+
+# 1. Compute ERSP on Cz rejecting BAD_muscle-overlapping epochs (matches browser computeErsp)
+W = 128  # 0.5 s periodic Hann window at 256 Hz
+half_w = W // 2
+hop = max(1, int(round(0.02 * fs)))
+pre_s, post_s = 0.6, 1.0
+n_pre, n_post = int(round(pre_s * fs)), int(round(post_s * fs))
+n_samp = n_pre + n_post + 1 + 2 * half_w
+
+epochs_clean = []
+rejected_bad = 0
+for on in stim_onsets:
+    ep_s = on - pre_s - half_w / fs
+    ep_e_incl = ep_s + n_samp / fs
+    if ep_s < bad_start + bad_dur and ep_e_incl > bad_start:
+        rejected_bad += 1
+        continue
+    i0 = int(round(ep_s * fs))
+    epochs_clean.append(sig[i0 : i0 + n_samp])
+
+spec_sum = None
+for ep in epochs_clean:
+    f_e, t_e, Sxx = signal.spectrogram(
+        ep, fs=fs, window="hann", nperseg=W, noverlap=W - hop,
+        detrend="constant", scaling="density", mode="psd",
+    )
+    spec_sum = Sxx if spec_sum is None else (spec_sum + Sxx)
+
+p_mean = spec_sum / len(epochs_clean)
+times_sec = t_e - (n_pre + half_w) / fs
+half_sec = (W / 2.0) / fs
+base_mask = ((times_sec - half_sec) >= -pre_s - 1e-9) & ((times_sec + half_sec) <= -0.05 + 1e-9)
+b_pow = np.mean(p_mean[:, base_mask], axis=1, keepdims=True)
+ersp_db = 10.0 * np.log10(np.maximum(p_mean, 1e-30) / np.maximum(b_pow, 1e-30))
+
+alpha_idx = int(np.argmin(np.abs(f_e - 10.0)))
+post_mask = (times_sec >= 0.25) & (times_sec <= 0.65)
+alpha_erd_db = float(np.mean(ersp_db[alpha_idx, post_mask]))
+print(f"ERSP accepted={len(epochs_clean)}, rejected_bad={rejected_bad}, base_frames={int(np.sum(base_mask))}, 10 Hz ERD={alpha_erd_db:.2f} dB")
+
+# 2. Compute Power (2012) FD from SPM rp_*.txt (translation-first!) and write BIDS scrub confounds TSV
+fd = np.zeros(nt, dtype=np.float64)
+d = np.abs(np.diff(rp, axis=0))
+fd[1:] = d[:, 0] + d[:, 1] + d[:, 2] + 50.0 * (d[:, 3] + d[:, 4] + d[:, 5])
+outliers = [i for i in range(1, nt) if fd[i] > 0.5]
+scrub_path = f"{func_dir}/sub-01_task-rest_bold_desc-motion_scrub.tsv"
+hdr_cols = ["framewise_displacement"] + [f"motion_outlier{k:02d}" for k in range(len(outliers))]
+rows_out = ["\\t".join(hdr_cols)]
+for i in range(nt):
+    fd_str = "n/a" if i == 0 else f"{fd[i]:.6f}"
+    flags = ["1" if outliers[k] == i else "0" for k in range(len(outliers))]
+    rows_out.append("\\t".join([fd_str] + flags))
+with open(scrub_path, "w") as f:
+    f.write("\\n".join(rows_out) + "\\n")
+print(f"SPM rp_*.txt Power FD max={np.max(fd[1:]):.2f} mm, outliers={outliers} -> saved {scrub_path}")
+
+fig, ax = plt.subplots(figsize=(7.0, 3.2))
+f_mask = f_e <= 35.0
+im = ax.pcolormesh(times_sec * 1000.0, f_e[f_mask], ersp_db[f_mask, :], shading="auto", cmap="RdBu_r", vmin=-12, vmax=12)
+ax.axvline(0.0, color="#f59e0b", ls="--", lw=1.2)
+ax.set_xlabel("Time relative to stimulus (ms)")
+ax.set_ylabel("Frequency (Hz)")
+ax.set_title(f"Total-Power ERSP (Cz, n={len(epochs_clean)}, 10 Hz ERD = {alpha_erd_db:.1f} dB)")
+fig.colorbar(im, ax=ax, label="dB rel. baseline")
+plt.tight_layout()
+plt.show()`),
+      ]);
     default:
       throw new Error(`Unknown tutorial "${id}"`);
   }

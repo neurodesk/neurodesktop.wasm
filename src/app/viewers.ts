@@ -1,4 +1,3 @@
-import { marked } from "marked";
 import type { MountedCodeEditor } from "./editor.ts";
 
 export interface View {
@@ -173,11 +172,25 @@ export function viewFor(name: string, bytes: Uint8Array): View {
   if (!TEXT.test(name) && !looksLikeText(bytes)) return binary(bytes, name);
   const content = text(bytes);
   if (/\.(md|markdown)$/i.test(name)) {
-    const body = marked.parse(content, { async: false });
-    return frame(`<!doctype html><meta charset="utf-8"><style>
+    const mdStyle = `<style>
       body{font:15px/1.6 system-ui,sans-serif;max-width:860px;margin:24px auto;padding:0 20px;color:#e6e8ec;background:#111318}
       a{color:#5aa9ff}code,pre{background:#1a1d24;border-radius:4px}pre{padding:10px;overflow:auto}code{padding:1px 4px}
-      table{border-collapse:collapse}td,th{border:1px solid #2c313b;padding:4px 8px}img{max-width:100%}</style>${body}`);
+      table{border-collapse:collapse}td,th{border:1px solid #2c313b;padding:4px 8px}img{max-width:100%}</style>`;
+    const view = frame(`<!doctype html><meta charset="utf-8">${mdStyle}<p style="color:#9aa1ad">Rendering Markdown…</p>`);
+    const iframe = view.element as HTMLIFrameElement;
+    let disposed = false;
+    void import("marked").then(({ marked }) => {
+      if (disposed) return;
+      const body = marked.parse(content, { async: false });
+      iframe.srcdoc = `<!doctype html><meta charset="utf-8">${mdStyle}${body}`;
+    }).catch(() => {
+      if (disposed) return;
+      iframe.srcdoc = `<!doctype html><meta charset="utf-8">${mdStyle}<pre>${content.replace(/&/g, "&amp;").replace(/</g, "&lt;")}</pre>`;
+    });
+    return {
+      element: iframe,
+      dispose: () => { disposed = true; },
+    };
   }
   if (/\.csv$/i.test(name)) return table(content, ",");
   if (/\.tsv$/i.test(name)) return table(content, "\t");

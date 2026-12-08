@@ -398,6 +398,8 @@ export type BridgeNotebookDiffResult =
   | { ok: true; cells: BridgeNotebookCellDiff[]; summary: BridgeNotebookDiffSummary; truncated?: boolean }
   | { ok: false; reason: string };
 
+export type BridgeToolValue = string | number | boolean | readonly string[] | undefined;
+
 export interface BridgeToolInput {
   id: string;
   name: string;
@@ -405,7 +407,14 @@ export interface BridgeToolInput {
   type: "File" | "String" | "Number" | "Flag";
   "value-key": string;
   "command-line-flag"?: string;
+  /** Boutiques 0.5 separator between command-line-flag and value (e.g. `"="` for `--othresh=path`). */
+  "command-line-flag-separator"?: string;
   optional?: boolean;
+  list?: boolean;
+  "min-list-entries"?: number;
+  "max-list-entries"?: number;
+  minimum?: number;
+  maximum?: number;
   "default-value"?: string | number | boolean;
   "value-choices"?: (string | number)[];
   accept?: string[];
@@ -495,6 +504,24 @@ export interface BridgeBidsFinding {
   path: string;
   message: string;
   inheritedFrom?: string;
+  /** Validated workspace-relative path under /data for one-click Open/Inspect actions. */
+  openPath?: string;
+}
+
+export interface BridgeBidsImagingCandidate {
+  relPath: string;
+  wsPath: string;
+  suffix: string;
+  modality: string;
+  bvalWsPath?: string;
+  bvecWsPath?: string;
+}
+
+export interface BridgeBidsEegCandidate {
+  relPath: string;
+  wsPath: string;
+  channelsWsPath?: string;
+  eventsWsPath?: string;
 }
 
 export interface BridgeBidsInspection {
@@ -503,11 +530,18 @@ export interface BridgeBidsInspection {
   bidsVersion?: string;
   fileCount: number;
   imagingCount: number;
+  eegCount?: number;
   subjects: string[];
   modalities: string[];
   partialWorkspace: boolean;
   absentNotes: string[];
   findings: BridgeBidsFinding[];
+  /** Bounded candidate lists for lazy extension-side header/sidecar integrity probes (Wave O1). */
+  candidates?: {
+    imaging: BridgeBidsImagingCandidate[];
+    eeg: BridgeBidsEegCandidate[];
+    truncated?: boolean;
+  };
 }
 
 export type BridgeKernelMessage =
@@ -657,15 +691,15 @@ export interface NeurodeskBridge {
   toolDescriptors(): BridgeToolDescriptor[];
   buildToolArgv(
     idOrName: string,
-    values: Record<string, string | number | boolean | undefined>,
+    values: Record<string, BridgeToolValue>,
   ): string[];
   resolveToolOutputs(
     idOrName: string,
-    values: Record<string, string | number | boolean | undefined>,
+    values: Record<string, BridgeToolValue>,
   ): BridgeResolvedOutput[];
   runToolDescriptor(
     idOrName: string,
-    values: Record<string, string | number | boolean | undefined>,
+    values: Record<string, BridgeToolValue>,
     onOutput?: (text: string) => void,
     registerCancel?: (cancel: () => void) => void,
     options?: { stageOutputs?: boolean },

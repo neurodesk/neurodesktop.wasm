@@ -1,4 +1,4 @@
-import type { BridgeResolvedOutput, BridgeToolDescriptor } from "./bridge";
+import type { BridgeResolvedOutput, BridgeToolDescriptor, BridgeToolValue } from "./bridge";
 import type { DraftPipelineStep } from "./pipeline-schema";
 
 export interface BidsBatchItem {
@@ -19,7 +19,7 @@ export interface CompiledBatchStep {
   descriptorId: string;
   descriptorName: string;
   image: string;
-  effectiveValues: Record<string, string | number | boolean | undefined>;
+  effectiveValues: Record<string, BridgeToolValue>;
   argv: string[];
   outputs: BridgeResolvedOutput[];
 }
@@ -51,7 +51,7 @@ const MODALITY_SET = new Set(["anat", "func", "dwi", "fmap", "perf", "eeg", "meg
 const SAFE_SEGMENT_RE = /^[A-Za-z0-9._+-]+$/;
 
 function normalizeRelPath(path: string): string {
-  return path.replace(/^\/+|\/+$/g, "");
+  return path.trim().replace(/^\/+|\/+$/g, "");
 }
 
 function stripImagingExt(filename: string): string {
@@ -251,11 +251,11 @@ export interface CompileBatchOptions {
   existingFiles?: Set<string>;
   buildToolArgv: (
     descriptorId: string,
-    values: Record<string, string | number | boolean | undefined>,
+    values: Record<string, BridgeToolValue>,
   ) => string[];
   resolveToolOutputs: (
     descriptorId: string,
-    values: Record<string, string | number | boolean | undefined>,
+    values: Record<string, BridgeToolValue>,
   ) => BridgeResolvedOutput[];
 }
 
@@ -283,20 +283,35 @@ export function compileBidsBatchPlan(opts: CompileBatchOptions): CompiledBatchPl
 
   const firstStep = opts.steps[0];
   const firstDesc = firstStep ? opts.descriptorsById.get(firstStep.descriptorId) : undefined;
-  const primaryInput = firstDesc?.inputs.find((inp) => inp.type === "File" && !inp.output);
-  if (firstStep && !primaryInput) {
+  const primaryInput = firstDesc?.inputs.find((inp) => inp.type === "File" && !inp.output && !inp.list);
+  const primaryListInput = !primaryInput
+    ? firstDesc?.inputs.find((inp) => inp.type === "File" && !inp.output && inp.list)
+    : undefined;
+  if (firstStep && !primaryInput && !primaryListInput) {
     errors.push(`Step 1 (${firstDesc?.name ?? firstStep.descriptorId}) has no File input to bind BIDS batch inputs to.`);
   }
 
   const allInputPaths = new Set(opts.items.map((item) => normalizeRelPath(item.path)));
-  for (const step of opts.steps) {
+  for (let sIdx = 0; sIdx < opts.steps.length; sIdx++) {
+    const step = opts.steps[sIdx];
     const desc = opts.descriptorsById.get(step.descriptorId);
     if (!desc) continue;
     for (const inp of desc.inputs) {
       if (inp.type === "File" && !inp.output && !step.bindings[inp.id]) {
         const val = step.values[inp.id];
         if (typeof val === "string" && val.trim()) {
+          if (sIdx === 0 && primaryInput && inp.id === primaryInput.id) continue;
           allInputPaths.add(normalizeRelPath(val));
+        } else if (Array.isArray(val)) {
+          const skipSlot0 = sIdx === 0 && primaryListInput && inp.id === primaryListInput.id && val.length >= 2;
+          for (let j = 0; j < val.length; j++) {
+            if (skipSlot0 && j === 0) continue;
+            if (step.bindings[`${inp.id}[${j}]`]) continue;
+            const itemPath = val[j];
+            if (typeof itemPath === "string" && itemPath.trim()) {
+              allInputPaths.add(normalizeRelPath(itemPath));
+            }
+          }
         }
       }
     }
@@ -326,28 +341,61 @@ export function compileBidsBatchPlan(opts: CompileBatchOptions): CompiledBatchPl
         continue;
       }
 
-      const effective: Record<string, string | number | boolean | undefined> = { ...step.values };
-
-      // Step 1 receives the matched BIDS file on its primary File input.
-      if (sIdx === 0 && primaryInput) {
-        effective[primaryInput.id] = item.path;
+      const effective: Record<string, BridgeToolValue> = { ...step.values };
+      // Normalize literal File paths (scalar and list) once so argv, collision checks, and staging agree.
+      for (const inp of desc.inputs) {
+        if (inp.type !== "File" || inp.output) continue;
+        const v = effective[inp.id];
+        if (typeof v === "string") {
+          effective[inp.id] = normalizeRelPath(v);
+        } else if (Array.isArray(v)) {
+          effective[inp.id] = v.map((entry) => (typeof entry === "string" ? normalizeRelPath(entry) : entry));
+        }
       }
 
-      // Resolve upstream bindings using this item's rewritten outputs.
-      for (const [inpId, binding] of Object.entries(step.bindings)) {
+      // Step 1 receives the matched BIDS file on its primary File input (or slot 0 of a primary list File input,
+      // preserving backward compatibility for migrated `fsl-fslmerge` batches where `input1` was the batch slot).
+      if (sIdx === 0 && primaryInput) {
+        effective[primaryInput.id] = normalizeRelPath(item.path);
+      } else if (sIdx === 0 && primaryListInput) {
+        const curList = Array.isArray(effective[primaryListInput.id])
+          ? [...(effective[primaryListInput.id] as readonly string[])]
+          : [];
+        const cleanItem = normalizeRelPath(item.path);
+        if (curList.length === 0) {
+          curList.push(cleanItem);
+        } else if (curList.length === 1 && curList[0].trim()) {
+          // Single reference entry configured: prepend batch item instead of erasing the reference!
+          curList.unshift(cleanItem);
+        } else {
+          curList[0] = cleanItem;
+        }
+        effective[primaryListInput.id] = curList;
+      }
+
+      // Resolve upstream bindings (scalar and indexed list slots) using this item's rewritten outputs.
+      for (const [inpKey, binding] of Object.entries(step.bindings)) {
         const upstream = resolvedByStep.get(binding.fromStepId);
         const match = upstream?.find((o) => o.id === binding.outputId);
+        const idxMatch = /^([A-Za-z0-9_-]+)\[(\d+)\]$/.exec(inpKey);
         if (!match || !match.path) {
           errors.push(`Item ${item.relPath} step ${sIdx + 1}: missing upstream output ${binding.fromStepId}.${binding.outputId}.`);
+        } else if (idxMatch) {
+          const baseId = idxMatch[1];
+          const slot = Number(idxMatch[2]);
+          const arr = Array.isArray(effective[baseId]) ? [...(effective[baseId] as readonly string[])] : [];
+          while (arr.length <= slot) arr.push("");
+          arr[slot] = normalizeRelPath(match.path);
+          effective[baseId] = arr;
         } else {
-          effective[inpId] = match.path;
+          effective[inpKey] = normalizeRelPath(match.path);
         }
       }
 
       // Guard per-subject sidecar / mask File inputs (e.g. dtifit bvals/bvecs/mask) so
       // multi-subject batches NEVER silently reuse one subject's gradients or mask for all subjects.
       for (const inp of desc.inputs) {
-        if (inp.type !== "File" || inp.output) continue;
+        if (inp.type !== "File" || inp.output || inp.list) continue;
         if (sIdx === 0 && primaryInput && inp.id === primaryInput.id) continue;
         if (step.bindings[inp.id]) continue;
         if (!isPerSubjectSidecarInput(inp)) continue;
@@ -369,16 +417,18 @@ export function compileBidsBatchPlan(opts: CompileBatchOptions): CompiledBatchPl
       }
 
       const hasNonStdoutSpec = desc["output-files"].some((o) => o.kind !== "stdout");
+      const hasRequiredNonStdoutSpec = desc["output-files"].some((o) => o.kind !== "stdout" && !o.when);
+      const hasStdoutSpec = desc["output-files"].some((o) => o.kind === "stdout");
       const outputInputs = desc.inputs.filter((i) => i.output);
       // Rewrite all output-marked inputs into the per-item derivatives path.
-      // When a tool declares non-stdout outputs and has a single output input (e.g. dcm2niix's
+      // When a tool declares a required non-stdout output and has a single output input (e.g. dcm2niix's
       // optional `outdir`), ALWAYS populate a derivatives path even if the user cleared it so
       // execution can never bypass staging or default to writing beside the source input.
       for (const inp of outputInputs) {
         const rawVal = effective[inp.id];
         if (typeof rawVal === "string" && rawVal.trim()) {
           effective[inp.id] = rewriteOutputValue(rawVal, itemDir, item.stem);
-        } else if (!inp.optional || (hasNonStdoutSpec && outputInputs.length === 1)) {
+        } else if (!inp.optional || (hasRequiredNonStdoutSpec && outputInputs.length === 1)) {
           const isDirOut = desc["output-files"].some(
             (o) => o.kind === "dir" && o["path-template"].includes(inp["value-key"]),
           );
@@ -402,7 +452,13 @@ export function compileBidsBatchPlan(opts: CompileBatchOptions): CompiledBatchPl
         errors.push(`Item ${item.relPath} step ${sIdx + 1} (${desc.name}): ${err instanceof Error ? err.message : String(err)}`);
       }
 
-      if (hasNonStdoutSpec && !outputs.some((o) => o.kind !== "stdout" && Boolean(o.path))) {
+      // Allow stdout-only runs (e.g. default `fsl-cluster`) when all declared file outputs are
+      // conditional (`when`) and none resolved, matching `src/jupyter/main.ts` staged execution.
+      if (
+        hasNonStdoutSpec
+        && !outputs.some((o) => o.kind !== "stdout" && Boolean(o.path))
+        && (hasRequiredNonStdoutSpec || !hasStdoutSpec)
+      ) {
         errors.push(`Item ${item.relPath} step ${sIdx + 1} (${desc.name}): no output path resolved; configure an output under /data/${derivativesRoot}.`);
       }
 

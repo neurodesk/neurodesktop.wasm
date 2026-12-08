@@ -1,3 +1,7 @@
+import type { BridgeToolValue } from "../../jupyter/src/bridge.ts";
+
+export const MAX_BOUTIQUES_LIST_ENTRIES = 64;
+
 /**
  * A subset of the Boutiques tool descriptor (https://boutiques.github.io),
  * enough to render forms, build validated argv arrays, and resolve declared
@@ -13,7 +17,14 @@ export interface Input {
   type: "File" | "String" | "Number" | "Flag";
   "value-key": string;
   "command-line-flag"?: string;
+  /** Boutiques 0.5 separator between command-line-flag and value (e.g. `"="` for `--othresh=path`). */
+  "command-line-flag-separator"?: string;
   optional?: boolean;
+  list?: boolean;
+  "min-list-entries"?: number;
+  "max-list-entries"?: number;
+  minimum?: number;
+  maximum?: number;
   "default-value"?: string | number | boolean;
   "value-choices"?: (string | number)[];
   /** Neurodesk extension: accepted file name suffixes for a File. */
@@ -59,14 +70,40 @@ export interface ResolvedOutput {
   kind: "nifti" | "file" | "dir" | "stdout";
 }
 
-export type Values = Record<string, string | number | boolean | undefined>;
+export type Values = Record<string, BridgeToolValue>;
 
 export function descriptorId(descriptor: Pick<Descriptor, "id" | "name">): string {
   return descriptor.id?.trim() || descriptor.name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "");
 }
 
 function missing(value: Values[string]): boolean {
+  if (Array.isArray(value)) return value.length === 0;
   return value === undefined || value === "" || value === false;
+}
+
+/** Validates static Boutiques descriptor invariants at registry load time. */
+export function validateDescriptor(descriptor: Descriptor): void {
+  const outKeys = outputReferencedKeys(descriptor);
+  for (const inp of descriptor.inputs) {
+    if (inp.list) {
+      if (inp.type !== "File" || inp.output) {
+        throw new Error(`Descriptor "${descriptor.name}" input "${inp.id}": list=true is only supported on non-output File inputs.`);
+      }
+      if (outKeys.has(inp["value-key"])) {
+        throw new Error(`Descriptor "${descriptor.name}" input "${inp.id}": output path-template cannot reference a list input.`);
+      }
+      const minE = inp["min-list-entries"] ?? (inp.optional ? 0 : 1);
+      const maxE = inp["max-list-entries"] ?? MAX_BOUTIQUES_LIST_ENTRIES;
+      if (!Number.isInteger(minE) || minE < 0 || !Number.isInteger(maxE) || maxE < minE || maxE > MAX_BOUTIQUES_LIST_ENTRIES) {
+        throw new Error(
+          `Descriptor "${descriptor.name}" input "${inp.id}": invalid list entry bounds [${minE}, ${maxE}] (max ${MAX_BOUTIQUES_LIST_ENTRIES}).`,
+        );
+      }
+    }
+    if (inp["command-line-flag-separator"] !== undefined && !inp["command-line-flag"]) {
+      throw new Error(`Descriptor "${descriptor.name}" input "${inp.id}": command-line-flag-separator requires command-line-flag.`);
+    }
+  }
 }
 
 export function workspacePath(text: string, name: string): string {
@@ -115,6 +152,35 @@ export function buildArgv(descriptor: Descriptor, values: Values): string[] {
       continue;
     }
 
+    if (input.list) {
+      if (!Array.isArray(value)) {
+        throw new Error(`${input.name} must be a list of workspace file paths`);
+      }
+      const minEntries = input["min-list-entries"] ?? (input.optional ? 0 : 1);
+      const maxEntries = Math.min(MAX_BOUTIQUES_LIST_ENTRIES, input["max-list-entries"] ?? MAX_BOUTIQUES_LIST_ENTRIES);
+      if (value.length < minEntries) {
+        throw new Error(`${input.name} requires at least ${minEntries} file(s)`);
+      }
+      if (value.length > maxEntries) {
+        throw new Error(`${input.name} exceeds maximum of ${maxEntries} file(s)`);
+      }
+      const validated: string[] = [];
+      for (let i = 0; i < value.length; i++) {
+        const entry = value[i];
+        if (typeof entry !== "string") {
+          throw new Error(`${input.name}[${i + 1}] must be a workspace file path string`);
+        }
+        validated.push(workspacePath(entry.trim(), `${input.name}[${i + 1}]`));
+      }
+      if (input["command-line-flag"]) argv.push(input["command-line-flag"]);
+      argv.push(...validated);
+      continue;
+    }
+
+    if (Array.isArray(value)) {
+      throw new Error(`${input.name} does not accept a list value`);
+    }
+
     if (input["value-choices"] && input["value-choices"].length > 0) {
       const matched = input["value-choices"].some((c) => String(c) === String(value));
       if (!matched) {
@@ -122,22 +188,44 @@ export function buildArgv(descriptor: Descriptor, values: Values): string[] {
       }
     }
 
-    if (input["command-line-flag"]) argv.push(input["command-line-flag"]);
-    if (input.type === "Flag") continue;
+    const flag = input["command-line-flag"];
+    const sep = input["command-line-flag-separator"];
+    const emitFlagged = (validatedToken: string) => {
+      if (flag && sep !== undefined) {
+        argv.push(`${flag}${sep}${validatedToken}`);
+      } else {
+        if (flag) argv.push(flag);
+        argv.push(validatedToken);
+      }
+    };
+
+    if (input.type === "Flag") {
+      if (flag) argv.push(flag);
+      continue;
+    }
 
     if (input.type === "File") {
-      argv.push(workspacePath(String(value), input.name));
+      emitFlagged(workspacePath(String(value).trim(), input.name));
     } else if (input.type === "String") {
       const text = String(value).trim();
       if (input.output || outputKeys.has(token)) {
-        argv.push(workspacePath(text, input.name));
+        emitFlagged(workspacePath(text, input.name));
+      } else if (flag && sep !== undefined) {
+        if (!text) {
+          if (!input.optional) throw new Error(`${input.name} is required`);
+          continue;
+        }
+        if (/\s/.test(text)) {
+          throw new Error(`${input.name} cannot contain whitespace when joined with "${sep}"`);
+        }
+        emitFlagged(text);
       } else {
         const words = text.split(/\s+/).filter(Boolean);
         if (!words.length) {
           if (!input.optional) throw new Error(`${input.name} is required`);
-          if (input["command-line-flag"]) argv.pop();
           continue;
         }
+        if (flag) argv.push(flag);
         argv.push(...words);
       }
     } else {
@@ -145,7 +233,13 @@ export function buildArgv(descriptor: Descriptor, values: Values): string[] {
       if (!Number.isFinite(num)) {
         throw new Error(`${input.name} must be a finite number`);
       }
-      argv.push(String(num));
+      if (input.minimum !== undefined && num < input.minimum) {
+        throw new Error(`${input.name} must be >= ${input.minimum}`);
+      }
+      if (input.maximum !== undefined && num > input.maximum) {
+        throw new Error(`${input.name} must be <= ${input.maximum}`);
+      }
+      emitFlagged(String(num));
     }
   }
   return argv;
@@ -181,7 +275,7 @@ export function resolveOutputs(descriptor: Descriptor, values: Values): Resolved
     const resolved = spec["path-template"].replace(/\[([A-Z0-9_]+)(?::([a-z0-9_]+))?\]/g, (_m, keyName: string, mod?: string) => {
       const input = byKey.get(`[${keyName}]`);
       const raw = input ? values[input.id] : undefined;
-      if (missing(raw)) {
+      if (missing(raw) || Array.isArray(raw)) {
         unresolved = true;
         return "";
       }

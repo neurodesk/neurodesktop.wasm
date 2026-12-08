@@ -1,3 +1,4 @@
+import { selectNiftiAffine } from "../../jupyter/src/nifti-slices.ts";
 import { spatialUnitToMm } from "./analysis.ts";
 
 export const SCENE_BOOKMARK_SCHEMA_VERSION = 1;
@@ -37,6 +38,11 @@ export interface SceneBookmarkLayer {
   opacity?: number;
   cal_min?: number;
   cal_max?: number;
+  /** Optional negative-tail colormap for two-sided statistical overlays (Wave O1). */
+  colormapNegative?: string;
+  /** Optional negative-tail display range (both finite or neither). */
+  cal_minNeg?: number;
+  cal_maxNeg?: number;
 }
 
 export interface NiivueSceneBookmark {
@@ -554,30 +560,49 @@ export async function parseLabelAtlasNifti(
     return mat;
   };
 
-  // Follow NiiVue's AffineProcessor precedence: use qform when qform_code > sform_code
-  // (or when sform is degenerate/singular and qform is present), otherwise use sform.
-  let xformCode: number;
-  let affine: Mat4;
-  if (qformCode > sformCode && qformCode > 0) {
-    xformCode = qformCode;
-    affine = readRawQform();
-  } else if (sformCode > 0) {
-    const candidate = readSform();
-    if (isNiftiAffineOK(candidate) && invert4x4Affine(candidate)) {
-      xformCode = sformCode;
-      affine = candidate;
-    } else if (qformCode > 0) {
-      xformCode = qformCode;
-      affine = readRawQform();
-    } else {
+  const mat4To3x4 = (m: Mat4): [number, number, number, number][] => [
+    [m[0], m[1], m[2], m[3]],
+    [m[4], m[5], m[6], m[7]],
+    [m[8], m[9], m[10], m[11]],
+  ];
+  const mat3x4To4 = (m: [number, number, number, number][]): Mat4 => [
+    m[0][0], m[0][1], m[0][2], m[0][3],
+    m[1][0], m[1][1], m[1][2], m[1][3],
+    m[2][0], m[2][1], m[2][2], m[2][3],
+    0, 0, 0, 1,
+  ];
+
+  // Follow unified NIfTI qform/sform precedence (`selectNiftiAffine`):
+  // Validate qform strictly (no clamping), and if the higher-coded transform is malformed,
+  // allow `selectNiftiAffine` to fall back to the other valid coded transform before throwing.
+  let qformCandidate: Mat4 | undefined;
+  let qformErr: Error | undefined;
+  if (qformCode > 0) {
+    try {
+      qformCandidate = readRawQform();
+    } catch (err) {
+      qformErr = err instanceof Error ? err : new Error(String(err));
+    }
+  }
+  const sformCandidate = sformCode > 0 ? readSform() : undefined;
+  const selected = selectNiftiAffine({
+    qformCode,
+    sformCode,
+    qform: qformCandidate ? mat4To3x4(qformCandidate) : undefined,
+    sform: sformCandidate ? mat4To3x4(sformCandidate) : undefined,
+    dims: [nx, ny, nz],
+    spatialUnits,
+    pixdim: [rawPixdim1, rawPixdim2, rawPixdim3],
+  });
+  if (!selected.affine) {
+    if (qformErr) throw qformErr;
+    if (sformCode > 0) {
       throw new Error("Label atlas has an invalid or singular sform affine and no valid qform.");
     }
-  } else if (qformCode > 0) {
-    xformCode = qformCode;
-    affine = readRawQform();
-  } else {
     throw new Error("Label atlas has no qform or sform world-coordinate affine.");
   }
+  const xformCode = selected.xformCode;
+  const affine = mat3x4To4(selected.affine);
   if (!isNiftiAffineOK(affine)) {
     throw new Error("Label atlas affine matrix is invalid (contains NaN/Infinity or a zero spatial axis).");
   }
@@ -747,6 +772,27 @@ export function parseAndValidateSceneBookmark(rawJson: string): NiivueSceneBookm
     }
     if (layer.cal_min !== undefined && layer.cal_max !== undefined && layer.cal_min >= layer.cal_max) {
       throw new Error(`volumes[${idx}].cal_min must be strictly less than cal_max.`);
+    }
+    if (v.colormapNegative !== undefined) {
+      if (typeof v.colormapNegative !== "string" || !v.colormapNegative || !VALID_COLORMAPS.has(v.colormapNegative)) {
+        throw new Error(`volumes[${idx}].colormapNegative "${String(v.colormapNegative)}" is not supported.`);
+      }
+      layer.colormapNegative = v.colormapNegative;
+    }
+    const hasMinNeg = v.cal_minNeg !== undefined;
+    const hasMaxNeg = v.cal_maxNeg !== undefined;
+    if (hasMinNeg !== hasMaxNeg) {
+      throw new Error(`volumes[${idx}].cal_minNeg and cal_maxNeg must both be provided or both omitted.`);
+    }
+    if (hasMinNeg && hasMaxNeg) {
+      if (typeof v.cal_minNeg !== "number" || !Number.isFinite(v.cal_minNeg)) {
+        throw new Error(`volumes[${idx}].cal_minNeg must be a finite number.`);
+      }
+      if (typeof v.cal_maxNeg !== "number" || !Number.isFinite(v.cal_maxNeg)) {
+        throw new Error(`volumes[${idx}].cal_maxNeg must be a finite number.`);
+      }
+      layer.cal_minNeg = v.cal_minNeg;
+      layer.cal_maxNeg = v.cal_maxNeg;
     }
     return layer;
   });

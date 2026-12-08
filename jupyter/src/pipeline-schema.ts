@@ -1,9 +1,10 @@
-import type { BridgeToolDescriptor } from "./bridge";
+import type { BridgeToolDescriptor, BridgeToolValue } from "./bridge";
 
 export const PIPELINE_SCHEMA_VERSION = 1;
 export const MAX_PIPELINE_JSON_BYTES = 256 * 1024;
 export const MAX_PIPELINE_FRAGMENT_BYTES = 32 * 1024;
 export const MAX_PIPELINE_STEPS = 32;
+const MAX_LIST_ENTRIES = 64;
 
 export interface DraftStepBinding {
   fromStepId: string;
@@ -13,7 +14,7 @@ export interface DraftStepBinding {
 export interface DraftPipelineStep {
   stepId: string;
   descriptorId: string;
-  values: Record<string, string | number | boolean | undefined>;
+  values: Record<string, BridgeToolValue>;
   bindings: Record<string, DraftStepBinding>;
 }
 
@@ -39,9 +40,11 @@ export function serializePipelineDraft(name: string, steps: DraftPipelineStep[])
     schemaVersion: PIPELINE_SCHEMA_VERSION,
     name: cleanName,
     steps: steps.map((s) => {
-      const cleanValues: Record<string, string | number | boolean> = {};
+      const cleanValues: Record<string, Exclude<BridgeToolValue, undefined>> = {};
       for (const [k, v] of Object.entries(s.values)) {
-        if (v !== undefined) cleanValues[k] = v;
+        if (v !== undefined) {
+          cleanValues[k] = Array.isArray(v) ? [...v] : v;
+        }
       }
       const cleanBindings: Record<string, DraftStepBinding> = {};
       for (const [k, b] of Object.entries(s.bindings)) {
@@ -127,72 +130,184 @@ export function parseAndValidatePipelineDraft(
     }
 
     const inputById = new Map(descriptor.inputs.map((inp) => [inp.id, inp]));
-    const cleanValues: Record<string, string | number | boolean | undefined> = {};
+    const cleanValues: Record<string, BridgeToolValue> = {};
+    const cleanBindings: Record<string, DraftStepBinding> = {};
     const rawValues = s.values;
-    if (rawValues !== undefined) {
-      if (!rawValues || typeof rawValues !== "object" || Array.isArray(rawValues)) {
-        throw new Error(`Step ${i + 1} ("${stepId}") values must be an object.`);
+    const rawBindings = s.bindings;
+    if (rawValues !== undefined && (!rawValues || typeof rawValues !== "object" || Array.isArray(rawValues))) {
+      throw new Error(`Step ${i + 1} ("${stepId}") values must be an object.`);
+    }
+    if (rawBindings !== undefined && (!rawBindings || typeof rawBindings !== "object" || Array.isArray(rawBindings))) {
+      throw new Error(`Step ${i + 1} ("${stepId}") bindings must be an object.`);
+    }
+
+    const rawValuesObj = (rawValues as Record<string, unknown> | undefined) ?? {};
+    const rawBindingsObj = (rawBindings as Record<string, unknown> | undefined) ?? {};
+    const isFslMerge = (descriptor.id ?? descriptorId) === "fsl-fslmerge" && Boolean(inputById.get("inputs")?.list);
+
+    // Backward-compatible migration for legacy saved `fsl-fslmerge` drafts using `input1`..`input8`
+    // across BOTH literal values and upstream bindings, preserving exact slot order.
+    const legacySlotNums = new Set<number>();
+    const legacyValBySlot = new Map<number, string>();
+    const legacyBindBySlot = new Map<number, unknown>();
+    const valueEntries: [string, unknown][] = [];
+    const bindingEntries: [string, unknown][] = [];
+
+    for (const [key, val] of Object.entries(rawValuesObj)) {
+      if (val === undefined || val === null) continue;
+      const legacyMatch = isFslMerge ? /^input([1-8])$/.exec(key) : null;
+      if (legacyMatch) {
+        if (typeof val !== "string" || hasUnsafeControlChars(val)) {
+          throw new Error(`Step ${i + 1} legacy fsl-fslmerge input "${key}" must be a plain string.`);
+        }
+        if (val.trim()) {
+          const slot = Number(legacyMatch[1]);
+          legacySlotNums.add(slot);
+          legacyValBySlot.set(slot, val.trim());
+        }
+        continue;
       }
-      for (const [key, val] of Object.entries(rawValues as Record<string, unknown>)) {
-        if (val === undefined || val === null) continue;
-        const inp = inputById.get(key);
-        if (!inp) {
-          throw new Error(`Step ${i + 1} ("${stepId}") has unknown input "${key}" for ${descriptor.name}.`);
-        }
-        if (inp.type === "Flag") {
-          if (typeof val !== "boolean") {
-            throw new Error(`Step ${i + 1} input "${key}" must be a boolean.`);
-          }
-          cleanValues[key] = val;
-        } else if (inp.type === "Number") {
-          if (typeof val !== "number" || !Number.isFinite(val)) {
-            throw new Error(`Step ${i + 1} input "${key}" must be a finite number.`);
-          }
-          if (inp["value-choices"]?.length && !inp["value-choices"].includes(val)) {
-            throw new Error(`Step ${i + 1} input "${key}" value ${val} is not an allowed choice.`);
-          }
-          cleanValues[key] = val;
+      valueEntries.push([key, val]);
+    }
+
+    for (const [key, bVal] of Object.entries(rawBindingsObj)) {
+      const legacyMatch = isFslMerge ? /^input([1-8])$/.exec(key) : null;
+      if (legacyMatch) {
+        const slot = Number(legacyMatch[1]);
+        legacySlotNums.add(slot);
+        legacyBindBySlot.set(slot, bVal);
+        continue;
+      }
+      bindingEntries.push([key, bVal]);
+    }
+
+    if (legacySlotNums.size > 0) {
+      if (
+        valueEntries.some(([k]) => k === "inputs")
+        || bindingEntries.some(([k]) => k === "inputs" || /^inputs\[\d+\]$/.test(k))
+      ) {
+        throw new Error(`Step ${i + 1} ("${stepId}") cannot mix legacy input1..input8 keys with "inputs".`);
+      }
+      const sortedSlots = [...legacySlotNums].sort((a, b) => a - b);
+      const migratedList: string[] = [];
+      // Preserve an empty leading slot 0 when legacy `input1` was omitted (e.g. a saved BIDS
+      // batch draft that left `input1` blank for the per-subject batch item and set `input2` as reference).
+      if (!legacySlotNums.has(1)) {
+        migratedList.push("");
+      }
+      for (const slot of sortedSlots) {
+        const idx = migratedList.length;
+        if (legacyBindBySlot.has(slot)) {
+          migratedList.push("");
+          bindingEntries.push([`inputs[${idx}]`, legacyBindBySlot.get(slot)]);
         } else {
-          if (typeof val !== "string" || hasUnsafeControlChars(val)) {
-            throw new Error(`Step ${i + 1} input "${key}" must be a plain string without control characters.`);
-          }
-          if (inp["value-choices"]?.length && !inp["value-choices"].map(String).includes(val)) {
-            throw new Error(`Step ${i + 1} input "${key}" value "${val}" is not an allowed choice.`);
-          }
-          cleanValues[key] = val;
+          migratedList.push(legacyValBySlot.get(slot) ?? "");
         }
+      }
+      valueEntries.push(["inputs", migratedList]);
+    }
+
+    for (const [key, val] of valueEntries) {
+      if (val === undefined || val === null) continue;
+      const inp = inputById.get(key);
+      if (!inp) {
+        throw new Error(`Step ${i + 1} ("${stepId}") has unknown input "${key}" for ${descriptor.name}.`);
+      }
+      if (inp.list) {
+        if (!Array.isArray(val)) {
+          throw new Error(`Step ${i + 1} list input "${key}" must be an array of file paths.`);
+        }
+        const cap = Math.min(MAX_LIST_ENTRIES, inp["max-list-entries"] ?? MAX_LIST_ENTRIES);
+        if (val.length > cap) {
+          throw new Error(`Step ${i + 1} list input "${key}" exceeds maximum of ${cap} entries.`);
+        }
+        const listClean: string[] = [];
+        for (let j = 0; j < val.length; j++) {
+          const item = val[j];
+          if (typeof item !== "string" || hasUnsafeControlChars(item)) {
+            throw new Error(`Step ${i + 1} list input "${key}[${j}]" must be a plain string without control characters.`);
+          }
+          listClean.push(item.trim());
+        }
+        cleanValues[key] = listClean;
+        continue;
+      }
+      if (Array.isArray(val)) {
+        throw new Error(`Step ${i + 1} scalar input "${key}" does not accept a list value.`);
+      }
+      if (inp.type === "Flag") {
+        if (typeof val !== "boolean") {
+          throw new Error(`Step ${i + 1} input "${key}" must be a boolean.`);
+        }
+        cleanValues[key] = val;
+      } else if (inp.type === "Number") {
+        if (typeof val !== "number" || !Number.isFinite(val)) {
+          throw new Error(`Step ${i + 1} input "${key}" must be a finite number.`);
+        }
+        if (inp["value-choices"]?.length && !inp["value-choices"].includes(val)) {
+          throw new Error(`Step ${i + 1} input "${key}" value ${val} is not an allowed choice.`);
+        }
+        if (inp.minimum !== undefined && val < inp.minimum) {
+          throw new Error(`Step ${i + 1} input "${key}" must be >= ${inp.minimum}.`);
+        }
+        if (inp.maximum !== undefined && val > inp.maximum) {
+          throw new Error(`Step ${i + 1} input "${key}" must be <= ${inp.maximum}.`);
+        }
+        cleanValues[key] = val;
+      } else {
+        if (typeof val !== "string" || hasUnsafeControlChars(val)) {
+          throw new Error(`Step ${i + 1} input "${key}" must be a plain string without control characters.`);
+        }
+        if (inp["value-choices"]?.length && !inp["value-choices"].map(String).includes(val)) {
+          throw new Error(`Step ${i + 1} input "${key}" value "${val}" is not an allowed choice.`);
+        }
+        cleanValues[key] = inp.type === "File" ? val.trim() : val;
       }
     }
 
-    const cleanBindings: Record<string, DraftStepBinding> = {};
-    const rawBindings = s.bindings;
-    if (rawBindings !== undefined) {
-      if (!rawBindings || typeof rawBindings !== "object" || Array.isArray(rawBindings)) {
-        throw new Error(`Step ${i + 1} ("${stepId}") bindings must be an object.`);
+    for (const [key, bVal] of bindingEntries) {
+      const idxMatch = /^([A-Za-z0-9_-]+)\[(\d+)\]$/.exec(key);
+      const baseId = idxMatch ? idxMatch[1] : key;
+      const slotIdx = idxMatch ? Number(idxMatch[2]) : undefined;
+      const inp = inputById.get(baseId);
+      if (!inp) {
+        throw new Error(`Step ${i + 1} ("${stepId}") binding references unknown input "${key}".`);
       }
-      for (const [key, bVal] of Object.entries(rawBindings as Record<string, unknown>)) {
-        const inp = inputById.get(key);
-        if (!inp) {
-          throw new Error(`Step ${i + 1} ("${stepId}") binding references unknown input "${key}".`);
+      if (inp.list) {
+        if (slotIdx === undefined) {
+          throw new Error(`Step ${i + 1} list input "${key}" cannot be bound to a single upstream output (use "${key}[0]", "${key}[1]", …).`);
         }
-        if (inp.type !== "File" && inp.type !== "String") {
-          throw new Error(`Step ${i + 1} input "${key}" (type ${inp.type}) cannot be bound to an upstream output.`);
+        const cap = Math.min(MAX_LIST_ENTRIES, inp["max-list-entries"] ?? MAX_LIST_ENTRIES);
+        if (!Number.isInteger(slotIdx) || slotIdx < 0 || slotIdx >= cap) {
+          throw new Error(`Step ${i + 1} list binding "${key}" index is out of bounds (max ${cap}).`);
         }
-        if (!bVal || typeof bVal !== "object" || Array.isArray(bVal)) {
-          throw new Error(`Step ${i + 1} binding for "${key}" must be an object.`);
-        }
-        const b = bVal as Record<string, unknown>;
-        const fromStepId = typeof b.fromStepId === "string" ? b.fromStepId.trim() : "";
-        const outputId = typeof b.outputId === "string" ? b.outputId.trim() : "";
-        const upstreamOutputs = earlierOutputsByStep.get(fromStepId);
-        if (!upstreamOutputs) {
-          throw new Error(`Step ${i + 1} binding for "${key}" must reference an earlier step (got "${fromStepId}").`);
-        }
-        const outKind = upstreamOutputs.get(outputId);
-        if (!outKind || outKind === "stdout") {
-          throw new Error(`Step ${i + 1} binding for "${key}" references invalid/non-file output "${outputId}" on "${fromStepId}".`);
-        }
-        cleanBindings[key] = { fromStepId, outputId };
+      } else if (slotIdx !== undefined) {
+        throw new Error(`Step ${i + 1} scalar input "${baseId}" does not accept indexed binding "${key}".`);
+      }
+      if (inp.type !== "File" && inp.type !== "String") {
+        throw new Error(`Step ${i + 1} input "${key}" (type ${inp.type}) cannot be bound to an upstream output.`);
+      }
+      if (!bVal || typeof bVal !== "object" || Array.isArray(bVal)) {
+        throw new Error(`Step ${i + 1} binding for "${key}" must be an object.`);
+      }
+      const b = bVal as Record<string, unknown>;
+      const fromStepId = typeof b.fromStepId === "string" ? b.fromStepId.trim() : "";
+      const outputId = typeof b.outputId === "string" ? b.outputId.trim() : "";
+      const upstreamOutputs = earlierOutputsByStep.get(fromStepId);
+      if (!upstreamOutputs) {
+        throw new Error(`Step ${i + 1} binding for "${key}" must reference an earlier step (got "${fromStepId}").`);
+      }
+      const outKind = upstreamOutputs.get(outputId);
+      if (!outKind || outKind === "stdout") {
+        throw new Error(`Step ${i + 1} binding for "${key}" references invalid/non-file output "${outputId}" on "${fromStepId}".`);
+      }
+      cleanBindings[key] = { fromStepId, outputId };
+      if (slotIdx !== undefined) {
+        const arr = Array.isArray(cleanValues[baseId]) ? [...(cleanValues[baseId] as readonly string[])] : [];
+        while (arr.length <= slotIdx) arr.push("");
+        arr[slotIdx] = "";
+        cleanValues[baseId] = arr;
+      } else {
         delete cleanValues[key];
       }
     }

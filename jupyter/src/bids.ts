@@ -5,6 +5,8 @@ import { Widget } from "@lumino/widgets";
 import {
   errorMessage,
   getBridge,
+  type BidsIssueSeverity,
+  type BridgeBidsFinding,
   type BridgeBidsInspection,
   type BridgeBidsListingItem,
   type BridgeBidsSubsetPlan,
@@ -15,7 +17,12 @@ import {
   type BridgeZenodoListing,
   type BridgeZenodoRecord,
 } from "./bridge";
+import { runBidsHealthProbes, type BidsHealthSummary } from "./bids-health";
 import { CMD_OPEN_QC_GALLERY } from "./command-ids";
+import { inspectDwiSidecars } from "./dwi-core";
+import { probeEegHeaderSummary } from "./eeg-parsers";
+import { deriveMotionSidecarCandidates, inspectMotionSidecarText } from "./motion-core";
+import { parseNiftiHeader } from "./nifti-slices";
 
 const BIDS_ICON = new LabIcon({
   name: "neurodesk:bids-icon",
@@ -105,6 +112,10 @@ export class NeurodeskBidsPanel extends Widget {
   private _activeCancel: (() => void) | undefined;
   private _mode: ExplorerMode = "openneuro";
   private _loadedInitial = false;
+  private _localInspectSeq = 0;
+  private _localSeverityFilter: "all" | BidsIssueSeverity = "all";
+  private _lastLocalReport: BridgeBidsInspection | undefined;
+  private _lastLocalHealth: BidsHealthSummary | undefined;
 
   constructor(app: JupyterFrontEnd) {
     super();
@@ -1076,26 +1087,83 @@ export class NeurodeskBidsPanel extends Widget {
     }
   }
 
-  private async _inspectLocal(): Promise<void> {
-    const folder = this._localFolderSelect.value;
-    this._inspectBtn.disabled = true;
-    this._statusEl.textContent = `Inspecting /data${folder ? `/${folder}` : ""}…`;
+  private async _openFindingPath(wsPath: string): Promise<void> {
+    const clean = wsPath.replace(/^\/+/, "");
+    if (!clean) return;
     try {
-      const report = await getBridge().inspectLocalBids(folder);
-      this._renderLocalReport(report);
-      const errors = report.findings.filter((f) => f.severity === "error").length;
-      const warnings = report.findings.filter((f) => f.severity === "warning").length;
-      this._statusEl.textContent = `Inspected ${report.fileCount} file(s): ${errors} error(s), ${warnings} warning(s).`;
+      if (/\.nii(\.gz)?$/i.test(clean)) {
+        await this._app.commands.execute("docmanager:open", { path: clean, factory: "NiiVue" });
+      } else if (/\.(edf|bdf|vhdr)$/i.test(clean)) {
+        await this._app.commands.execute("docmanager:open", { path: clean, factory: "Neurodesk EEG Viewer" });
+      } else {
+        await this._app.commands.execute("docmanager:open", { path: clean });
+      }
     } catch (err) {
-      this._statusEl.textContent = `Inspection failed: ${errorMessage(err)}`;
-      this._localResultsEl.replaceChildren();
-    } finally {
-      this._inspectBtn.disabled = false;
+      void showErrorMessage("Could not open file", errorMessage(err));
     }
   }
 
-  private _renderLocalReport(report: BridgeBidsInspection): void {
+  private async _inspectLocal(): Promise<void> {
+    const folder = this._localFolderSelect.value;
+    const seq = ++this._localInspectSeq;
+    this._inspectBtn.disabled = true;
+    this._localSeverityFilter = "all";
+    this._statusEl.textContent = `Inspecting /data${folder ? `/${folder}` : ""}…`;
+    try {
+      const bridge = getBridge();
+      const report = await bridge.inspectLocalBids(folder);
+      if (seq !== this._localInspectSeq) return;
+      this._lastLocalReport = report;
+      this._lastLocalHealth = undefined;
+      this._renderLocalReport(report);
+
+      const totalCandidates = (report.candidates?.imaging.length ?? 0) + (report.candidates?.eeg.length ?? 0);
+      if (totalCandidates > 0) {
+        this._statusEl.textContent = `Probing ${totalCandidates} NIfTI/DWI/Motion/EEG header(s)…`;
+        const health = await runBidsHealthProbes(
+          report,
+          bridge,
+          {
+            parseNiftiHeader,
+            inspectDwiSidecars,
+            deriveMotionSidecarCandidates,
+            inspectMotionSidecarText,
+            probeEegHeaderSummary,
+          },
+          {
+            isCancelled: () => seq !== this._localInspectSeq || this.isDisposed,
+            onProgress: (done, total) => {
+              if (seq === this._localInspectSeq && (done === total || done % 8 === 0)) {
+                this._statusEl.textContent = `Probing headers ${done}/${total}…`;
+              }
+            },
+          },
+        );
+        if (seq !== this._localInspectSeq) return;
+        this._lastLocalHealth = health;
+        this._renderLocalReport(report, health);
+        this._statusEl.textContent =
+          `Inspected ${report.fileCount} file(s) (${health.probedImaging} NIfTI, ${health.probedEeg} EEG probed): ` +
+          `${health.errorCount} error(s), ${health.warningCount} warning(s).`;
+      } else {
+        const errors = report.findings.filter((f) => f.severity === "error").length;
+        const warnings = report.findings.filter((f) => f.severity === "warning").length;
+        this._statusEl.textContent = `Inspected ${report.fileCount} file(s): ${errors} error(s), ${warnings} warning(s).`;
+      }
+    } catch (err) {
+      if (seq !== this._localInspectSeq) return;
+      this._statusEl.textContent = `Inspection failed: ${errorMessage(err)}`;
+      this._localResultsEl.replaceChildren();
+    } finally {
+      if (seq === this._localInspectSeq) {
+        this._inspectBtn.disabled = false;
+      }
+    }
+  }
+
+  private _renderLocalReport(report: BridgeBidsInspection, health?: BidsHealthSummary): void {
     this._localResultsEl.replaceChildren();
+    const allFindings: BridgeBidsFinding[] = health ? health.findings : report.findings;
 
     const summary = document.createElement("div");
     summary.style.cssText =
@@ -1106,10 +1174,12 @@ export class NeurodeskBidsPanel extends Widget {
       : `/data${report.root ? `/${report.root}` : ""}`;
     const counts = document.createElement("div");
     counts.style.cssText = "font-size:11px;color:var(--jp-ui-font-color2);";
-    counts.textContent = `${report.imagingCount} imaging file(s) · ${report.subjects.length} subject(s) · ${report.modalities.join(", ") || "no modality dirs"}`;
+    const eegPart = report.eegCount ? ` · ${report.eegCount} EEG file(s)` : "";
+    const probePart = health ? ` · probed ${health.probedImaging} NIfTI / ${health.probedEeg} EEG` : "";
+    counts.textContent = `${report.imagingCount} imaging file(s)${eegPart} · ${report.subjects.length} subject(s) · ${report.modalities.join(", ") || "no modality dirs"}${probePart}`;
 
     const actionRow = document.createElement("div");
-    actionRow.style.cssText = "display:flex;gap:6px;margin-top:4px;";
+    actionRow.style.cssText = "display:flex;flex-wrap:wrap;gap:6px;margin-top:4px;";
     const qcBtn = document.createElement("button");
     qcBtn.type = "button";
     qcBtn.textContent = "Open in QC Gallery";
@@ -1145,16 +1215,58 @@ export class NeurodeskBidsPanel extends Widget {
     }
     this._localResultsEl.append(summary);
 
-    if (!report.findings.length) {
+    if (!allFindings.length) {
       const clean = document.createElement("div");
+      clean.setAttribute("data-testid", "nd-bids-health-clean");
       clean.style.cssText = "padding:6px 8px;border:1px solid var(--jp-border-color2);border-radius:4px;color:var(--jp-success-color1, #2e7d32);font-size:11px;";
-      clean.textContent = "No BIDS metadata issues found in this local folder.";
+      clean.textContent = "No BIDS metadata or header integrity issues found in this local folder.";
       this._localResultsEl.append(clean);
       return;
     }
 
+    const errCount = allFindings.filter((f) => f.severity === "error").length;
+    const warnCount = allFindings.filter((f) => f.severity === "warning").length;
+    const infoCount = allFindings.filter((f) => f.severity === "info").length;
+
+    // Severity filter chips (applied BEFORE the 150-row display cap).
+    const filterBar = document.createElement("div");
+    filterBar.setAttribute("data-testid", "nd-bids-severity-filters");
+    filterBar.style.cssText = "display:flex;flex-wrap:wrap;gap:4px;";
+    const chips: { key: "all" | BidsIssueSeverity; label: string }[] = [
+      { key: "all", label: `All (${allFindings.length})` },
+      { key: "error", label: `Errors (${errCount})` },
+      { key: "warning", label: `Warnings (${warnCount})` },
+      { key: "info", label: `Info (${infoCount})` },
+    ];
+    for (const chip of chips) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.textContent = chip.label;
+      btn.setAttribute("data-severity", chip.key);
+      btn.style.cssText = this._localSeverityFilter === chip.key ? ACTIVE_TAB_CSS : BTN_CSS;
+      btn.addEventListener("click", () => {
+        this._localSeverityFilter = chip.key;
+        if (this._lastLocalReport) {
+          this._renderLocalReport(this._lastLocalReport, this._lastLocalHealth);
+        }
+      });
+      filterBar.append(btn);
+    }
+    this._localResultsEl.append(filterBar);
+
     const order: Record<string, number> = { error: 0, warning: 1, info: 2 };
-    const sorted = [...report.findings].sort((a, b) => (order[a.severity] ?? 3) - (order[b.severity] ?? 3));
+    const filtered = allFindings.filter(
+      (f) => this._localSeverityFilter === "all" || f.severity === this._localSeverityFilter,
+    );
+    const sorted = [...filtered].sort((a, b) => (order[a.severity] ?? 3) - (order[b.severity] ?? 3));
+
+    if (!sorted.length) {
+      const none = document.createElement("div");
+      none.style.cssText = "padding:6px 8px;font-size:11px;color:var(--jp-ui-font-color2);";
+      none.textContent = `No ${this._localSeverityFilter} findings.`;
+      this._localResultsEl.append(none);
+      return;
+    }
 
     for (const item of sorted.slice(0, 150)) {
       const row = document.createElement("div");
@@ -1174,6 +1286,17 @@ export class NeurodeskBidsPanel extends Widget {
       badge.textContent = `${item.severity} · ${item.code}`;
       topLine.append(badge);
 
+      if (item.openPath) {
+        const openBtn = document.createElement("button");
+        openBtn.type = "button";
+        openBtn.textContent = "Open";
+        openBtn.title = `Open /data/${item.openPath}`;
+        openBtn.style.cssText = "padding:1px 6px;border:1px solid var(--jp-border-color1);border-radius:3px;background:var(--jp-layout-color2);color:var(--jp-ui-font-color1);cursor:pointer;font-size:10px;";
+        const target = item.openPath;
+        openBtn.addEventListener("click", () => { void this._openFindingPath(target); });
+        topLine.append(openBtn);
+      }
+
       const pathEl = document.createElement("div");
       pathEl.style.cssText = "font-family:var(--jp-code-font-family);font-size:11px;word-break:break-all;";
       pathEl.textContent = item.path;
@@ -1184,6 +1307,13 @@ export class NeurodeskBidsPanel extends Widget {
 
       row.append(topLine, pathEl, msgEl);
       this._localResultsEl.append(row);
+    }
+
+    if (sorted.length > 150) {
+      const more = document.createElement("div");
+      more.style.cssText = "font-size:11px;color:var(--jp-ui-font-color2);padding:4px 2px;";
+      more.textContent = `Showing first 150 of ${sorted.length} matching findings.`;
+      this._localResultsEl.append(more);
     }
   }
 

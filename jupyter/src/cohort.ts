@@ -2,6 +2,7 @@ import type { JupyterFrontEnd, JupyterFrontEndPlugin } from "@jupyterlab/applica
 import { ICommandPalette, showErrorMessage } from "@jupyterlab/apputils";
 import { Widget } from "@lumino/widgets";
 import { errorMessage, getBridge } from "./bridge";
+import { runBidsHealthProbes } from "./bids-health";
 import {
   runCohortSummary,
   serializeCohortSummaryTsv,
@@ -12,13 +13,34 @@ import {
 import { buildCohortAnalysisNotebook } from "./cohort-notebook";
 import { buildCohortReportHtml } from "./cohort-report";
 import { deriveDwiSidecarPaths, inspectDwiSidecars } from "./dwi-core";
-import { probeEegHeaderSummary } from "./eeg-parsers";
+import {
+  buildFilterChain,
+  computeErpAverage,
+  extractBadIntervals,
+  filterContiguousFiniteRuns,
+  filterContextMarginSec,
+  intervalOverlapsBad,
+  isBadEventLabel,
+  parseBidsEventsTsv,
+  parseElectrodeLabel,
+  voltageScaleToUv,
+} from "./eeg-dsp";
+import { extractChannelEpochs } from "./eeg-epochs";
+import {
+  formatGrandAverageErpCsv,
+  renderGrandAverageErpSvgString,
+  runCohortGrandAverageErp,
+  type GrandAverageErpResult,
+  type GrandAverageSubjectInput,
+} from "./eeg-grand-avg";
+import { openEegRecording, probeEegHeaderSummary } from "./eeg-parsers";
 import { computeFmriQcFromFrameStream } from "./fmri-qc-core";
 import { deriveMotionSidecarCandidates, inspectMotionSidecarText } from "./motion-core";
 import {
   checkOverlayGeometry,
   classifyOverlayRule,
   computeContentFingerprint,
+  parseNiftiHeader,
   readBoundedFrame0,
   readVoxel,
   streamNiftiFrames,
@@ -71,18 +93,24 @@ export class CohortWorkbenchWidget extends Widget {
   private readonly _exclStaleCb: HTMLInputElement;
   private readonly _exclUnratedCb: HTMLInputElement;
   private readonly _runBtn: HTMLButtonElement;
+  private readonly _healthBtn: HTMLButtonElement;
   private readonly _cancelBtn: HTMLButtonElement;
   private readonly _exportTsvBtn: HTMLButtonElement;
   private readonly _exportHtmlBtn: HTMLButtonElement;
   private readonly _openNbBtn: HTMLButtonElement;
   private readonly _statusEl: HTMLDivElement;
+  private readonly _healthBannerEl: HTMLDivElement;
   private readonly _warningsEl: HTMLDivElement;
+  private readonly _grandAvgHost: HTMLDivElement;
   private readonly _tableHost: HTMLDivElement;
 
   private _runGen = 0;
+  private _healthGen = 0;
+  private _grandAvgGen = 0;
   private _cancelRequested = false;
   private _running = false;
   private _lastResult: CohortSummaryResult | undefined;
+  private _lastGrandAvg: GrandAverageErpResult | undefined;
   private _lastExportedTsvPath: string | undefined;
 
   constructor(app: JupyterFrontEnd, initialRoot?: string) {
@@ -174,6 +202,14 @@ export class CohortWorkbenchWidget extends Widget {
     this._runBtn.style.cssText = PRIMARY_CSS;
     this._runBtn.addEventListener("click", () => void this._runSummary());
 
+    this._healthBtn = document.createElement("button");
+    this._healthBtn.type = "button";
+    this._healthBtn.textContent = "BIDS Health";
+    this._healthBtn.title = "Run bounded zero-VM BIDS metadata, NIfTI/qform-sform, DWI, motion, and EEG header integrity check";
+    this._healthBtn.setAttribute("data-testid", "nd-cohort-bids-health");
+    this._healthBtn.style.cssText = BTN_CSS;
+    this._healthBtn.addEventListener("click", () => void this._runBidsHealthCheck());
+
     this._cancelBtn = document.createElement("button");
     this._cancelBtn.type = "button";
     this._cancelBtn.textContent = "Cancel";
@@ -194,6 +230,7 @@ export class CohortWorkbenchWidget extends Widget {
       document.createTextNode("Label:"),
       this._labelInput,
       this._runBtn,
+      this._healthBtn,
       this._cancelBtn,
     );
     top.append(row1);
@@ -252,16 +289,26 @@ export class CohortWorkbenchWidget extends Widget {
     this._statusEl.textContent = "Select a BIDS folder in /data and click Run Summary.";
     top.append(this._statusEl);
 
+    this._healthBannerEl = document.createElement("div");
+    this._healthBannerEl.dataset.testid = "nd-cohort-health-banner";
+    this._healthBannerEl.style.cssText =
+      "display:none;padding:6px 8px;border-radius:4px;border:1px solid var(--jp-border-color1);background:var(--jp-layout-color0);font-size:11px;";
+    top.append(this._healthBannerEl);
+
     this._warningsEl = document.createElement("div");
     this._warningsEl.style.cssText =
       "display:none;padding:6px 8px;border-radius:4px;border:1px solid var(--jp-warn-color1, #ed6c02);background:rgba(237, 108, 2, 0.12);font-size:11px;white-space:pre-line;";
     top.append(this._warningsEl);
 
+    this._grandAvgHost = document.createElement("div");
+    this._grandAvgHost.dataset.testid = "nd-cohort-grand-avg-host";
+    this._grandAvgHost.style.cssText = "display:none;padding:8px 12px;border-bottom:1px solid var(--jp-border-color2);background:var(--jp-layout-color0);";
+
     this._tableHost = document.createElement("div");
     this._tableHost.style.cssText = "flex:1 1 auto;overflow:auto;padding:10px 12px;";
     this._tableHost.textContent = "No cohort summary computed yet.";
 
-    this.node.append(top, this._tableHost);
+    this.node.append(top, this._grandAvgHost, this._tableHost);
     void this._refreshRoots(initialRoot);
   }
 
@@ -427,6 +474,7 @@ export class CohortWorkbenchWidget extends Widget {
             "Fs (Hz)",
             "Dur / Span (s)",
             "Events",
+            "BAD Segs (s)",
             "Trial Types",
             "QC",
             "Included",
@@ -496,6 +544,9 @@ export class CohortWorkbenchWidget extends Widget {
                     : fmt(r.eegRecordedDurationSec, 1))
                 : "n/a",
               r.eegEventCount !== undefined ? String(r.eegEventCount) : "n/a",
+              r.eegBadSegments !== undefined
+                ? `${r.eegBadSegments} (${fmt(r.eegBadSegmentSec ?? 0, 1)}s)`
+                : "n/a",
               r.eegTrialTypes || "—",
               r.qcStatus,
               r.included ? "yes" : "no",
@@ -540,6 +591,225 @@ export class CohortWorkbenchWidget extends Widget {
     }
     table.append(thead, tbody);
     this._tableHost.append(table);
+    this._renderGrandAverageControls(res);
+  }
+
+  private async _runBidsHealthCheck(): Promise<void> {
+    const root = this._rootSelect.value;
+    const gen = ++this._healthGen;
+    this._healthBtn.disabled = true;
+    this._healthBannerEl.style.display = "block";
+    this._healthBannerEl.textContent = `Running BIDS health & header integrity check on /data/${root || "."}…`;
+    try {
+      const bridge = getBridge();
+      const report = await bridge.inspectLocalBids(root);
+      if (gen !== this._healthGen || this.isDisposed) return;
+      const health = await runBidsHealthProbes(
+        report,
+        bridge,
+        {
+          parseNiftiHeader,
+          inspectDwiSidecars,
+          deriveMotionSidecarCandidates,
+          inspectMotionSidecarText,
+          probeEegHeaderSummary,
+        },
+        { isCancelled: () => gen !== this._healthGen || this.isDisposed },
+      );
+      if (gen !== this._healthGen || this.isDisposed) return;
+      this._healthBannerEl.replaceChildren();
+      const color = health.errorCount > 0
+        ? "var(--jp-error-color1, #d32f2f)"
+        : health.warningCount > 0
+          ? "var(--jp-warn-color1, #ed6c02)"
+          : "var(--jp-success-color1, #2e7d32)";
+      this._healthBannerEl.style.borderLeft = `3px solid ${color}`;
+      const line = document.createElement("div");
+      line.style.cssText = "display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;";
+      const msg = document.createElement("span");
+      msg.textContent =
+        `BIDS Health (/data/${root || "."}): ${health.errorCount} error(s), ${health.warningCount} warning(s), ` +
+        `${health.infoCount} info (${health.probedImaging} NIfTI, ${health.probedEeg} EEG probed).`;
+      line.append(msg);
+      const topIssues = health.findings.filter((f) => f.severity === "error" || f.severity === "warning").slice(0, 3);
+      this._healthBannerEl.append(line);
+      for (const issue of topIssues) {
+        const sub = document.createElement("div");
+        sub.style.cssText = "margin-top:3px;color:var(--jp-ui-font-color2);font-family:var(--jp-code-font-family);font-size:10px;";
+        sub.textContent = `[${issue.severity.toUpperCase()} ${issue.code}] ${issue.path}: ${issue.message}`;
+        this._healthBannerEl.append(sub);
+      }
+    } catch (err) {
+      if (gen !== this._healthGen || this.isDisposed) return;
+      this._healthBannerEl.textContent = `BIDS Health check failed: ${errorMessage(err)}`;
+    } finally {
+      if (gen === this._healthGen && !this.isDisposed) {
+        this._healthBtn.disabled = false;
+      }
+    }
+  }
+
+  private _renderGrandAverageControls(res: CohortSummaryResult): void {
+    ++this._grandAvgGen;
+    this._grandAvgHost.replaceChildren();
+    this._lastGrandAvg = undefined;
+    if (res.maskMode !== "eeg_bids_qc") {
+      this._grandAvgHost.style.display = "none";
+      return;
+    }
+    const includedRows = res.rows.filter((r) => r.included);
+    if (includedRows.length === 0) {
+      this._grandAvgHost.style.display = "none";
+      return;
+    }
+    this._grandAvgHost.style.display = "block";
+
+    const trialTypes = new Set<string>();
+    for (const r of includedRows) {
+      if (r.eegTrialTypeList && r.eegTrialTypeList.length > 0) {
+        for (const lbl of r.eegTrialTypeList) {
+          if (lbl && !isBadEventLabel(lbl)) trialTypes.add(lbl);
+        }
+      } else if (r.eegTrialTypes) {
+        for (const tok of r.eegTrialTypes.split(",")) {
+          const clean = tok.replace(/\(\+\d+\)$/, "").trim();
+          if (clean && !isBadEventLabel(clean)) trialTypes.add(clean);
+        }
+      }
+    }
+
+    const bar = document.createElement("div");
+    bar.style.cssText = "display:flex;flex-wrap:wrap;align-items:center;gap:8px;font-size:11px;";
+    const title = document.createElement("strong");
+    title.textContent = "EEG Grand-Average ERP:";
+
+    const chInput = document.createElement("input");
+    chInput.type = "text";
+    chInput.value = "Cz";
+    chInput.placeholder = "Channel (e.g. Cz, Oz)";
+    chInput.setAttribute("aria-label", "Grand-average ERP channel");
+    chInput.setAttribute("data-testid", "nd-cohort-grand-avg-channel");
+    chInput.style.cssText = `${INPUT_CSS}width:90px;`;
+
+    const evSelect = document.createElement("select");
+    evSelect.setAttribute("aria-label", "Grand-average ERP event label");
+    evSelect.setAttribute("data-testid", "nd-cohort-grand-avg-event");
+    evSelect.style.cssText = INPUT_CSS;
+    for (const t of [...trialTypes].sort()) {
+      evSelect.append(new Option(t, t));
+    }
+    if (evSelect.options.length === 0) {
+      evSelect.append(new Option("All events", ""));
+    }
+
+    const runBtn = document.createElement("button");
+    runBtn.type = "button";
+    runBtn.textContent = "Compute Grand-Average ERP";
+    runBtn.setAttribute("data-testid", "nd-cohort-grand-avg-run");
+    runBtn.style.cssText = BTN_CSS;
+
+    const csvBtn = document.createElement("button");
+    csvBtn.type = "button";
+    csvBtn.textContent = "Grand-Avg CSV";
+    csvBtn.setAttribute("data-testid", "nd-cohort-grand-avg-csv");
+    csvBtn.style.cssText = BTN_CSS;
+    csvBtn.disabled = true;
+    csvBtn.addEventListener("click", () => {
+      if (!this._lastGrandAvg || !this._lastGrandAvg.available) return;
+      const csv = formatGrandAverageErpCsv(this._lastGrandAvg);
+      const blob = new Blob([csv], { type: "text/csv;charset=utf-8" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `grand_average_erp_${this._lastGrandAvg.channelLabel.replace(/[^A-Za-z0-9._-]+/g, "_")}.csv`;
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    });
+
+    const outHost = document.createElement("div");
+    outHost.style.cssText = "margin-top:8px;";
+
+    runBtn.addEventListener("click", () => {
+      const gen = ++this._grandAvgGen;
+      const channelLabel = chInput.value.trim() || "Cz";
+      const eventLabel = evSelect.value;
+      runBtn.disabled = true;
+      csvBtn.disabled = true;
+      outHost.textContent = `Computing Grand-Average ERP for "${channelLabel}" / "${eventLabel || "all"}"…`;
+      void (async () => {
+        try {
+          const bySub = new Map<string, GrandAverageSubjectInput>();
+          for (const r of includedRows) {
+            const pid = r.participantId || r.scanPath;
+            let entry = bySub.get(pid);
+            if (!entry) {
+              entry = { participantId: pid, runs: [] };
+              bySub.set(pid, entry);
+            }
+            entry.runs.push({ scanPath: r.scanPath, eventsPath: r.eegEventsPath });
+          }
+          const bridge = getBridge();
+          const ga = await runCohortGrandAverageErp(
+            [...bySub.values()],
+            bridge,
+            {
+              openRecording: (fsLike, p) => openEegRecording(fsLike as never, p),
+              parseBidsEventsTsv,
+              extractBadIntervals,
+              isBadEventLabel,
+              parseElectrodeLabel: (lbl) => parseElectrodeLabel(lbl)?.canonical,
+              extractChannelEpochs,
+              computeErpAverage,
+              voltageScaleToUv,
+              buildFilterChain,
+              filterContextMarginSec,
+              filterContiguousFiniteRuns,
+              intervalOverlapsBad,
+            },
+            {
+              channelLabel,
+              eventLabel,
+              isCancelled: () => gen !== this._grandAvgGen || this.isDisposed,
+              onProgress: (done, total, pid) => {
+                if (gen === this._grandAvgGen) {
+                  outHost.textContent = `Computing Grand-Average ERP (${done}/${total}: ${pid})…`;
+                }
+              },
+            },
+          );
+          if (gen !== this._grandAvgGen || this.isDisposed) return;
+          this._lastGrandAvg = ga;
+          csvBtn.disabled = !ga.available;
+          outHost.replaceChildren();
+          if (!ga.available) {
+            const errEl = document.createElement("div");
+            errEl.style.color = "var(--jp-warn-color1, #ed6c02)";
+            errEl.textContent = ga.reason ?? "Grand-average ERP unavailable.";
+            outHost.append(errEl);
+            return;
+          }
+          const svgWrap = document.createElement("div");
+          svgWrap.innerHTML = renderGrandAverageErpSvgString(ga);
+          const meta = document.createElement("div");
+          meta.style.cssText = "margin-top:4px;font-size:11px;color:var(--jp-ui-font-color2);";
+          meta.textContent =
+            `Equal-subject average (SEM ddof=0): ${ga.includedSubjects}/${ga.totalSubjects} subjects, ` +
+            `${ga.totalAcceptedEpochs} total epochs @ ${ga.fs} Hz · Peak ${ga.peakAmplitudeUv.toFixed(2)} µV @ ${ga.peakLatencyMs.toFixed(0)} ms.`;
+          outHost.append(svgWrap, meta);
+        } catch (err) {
+          if (gen === this._grandAvgGen && !this.isDisposed) {
+            outHost.textContent = `Grand-average ERP failed: ${errorMessage(err)}`;
+          }
+        } finally {
+          if (gen === this._grandAvgGen && !this.isDisposed) {
+            runBtn.disabled = false;
+          }
+        }
+      })();
+    });
+
+    bar.append(title, chInput, evSelect, runBtn, csvBtn);
+    this._grandAvgHost.append(bar, outHost);
   }
 
   private async _openScanInViewer(scanPath: string, cohortRoot: string): Promise<void> {

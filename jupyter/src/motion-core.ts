@@ -24,9 +24,10 @@ export const DEFAULT_FD_SCRUB_THRESHOLD_MM = 0.5;
 export const STRICT_FD_THRESHOLD_MM = 0.2;
 export const MAX_MOTION_SIDECAR_BYTES = 32 * 1024 * 1024;
 export const MAX_MOTION_FRAMES = 100_000;
+export const MAX_SCRUB_TSV_CELLS = 2_000_000;
 const MAX_PARSE_ERRORS = 16;
 
-export type MotionSidecarFormat = "mcflirt_par" | "fmriprep_confounds";
+export type MotionSidecarFormat = "mcflirt_par" | "fmriprep_confounds" | "spm_rp";
 
 export interface MotionSidecarCandidate {
   path: string;
@@ -137,6 +138,15 @@ export function deriveMotionSidecarCandidates(niftiPath: string): MotionSidecarC
     }
   }
   push(`${stem}_desc-confounds_timeseries.tsv`, "fmriprep_confounds");
+
+  // 5. SPM realign `rp_*.txt` (translation-first `[tx, ty, tz, rx, ry, rz]`, strictly `.nii` inputs).
+  if (/\.nii$/i.test(fullPath)) {
+    push(`${dirPrefix}rp_${baseStem}.txt`, "spm_rp");
+    push(`${dirPrefix}rp_a${baseStem}.txt`, "spm_rp");
+    if (baseStem.length > 1 && baseStem[0] === "r") {
+      push(`${dirPrefix}rp_${baseStem.slice(1)}.txt`, "spm_rp");
+    }
+  }
 
   return out;
 }
@@ -351,8 +361,88 @@ export function parseBidsConfoundsTsv(
 }
 
 /**
- * Parses a motion sidecar string using explicit format or filename/header rules.
- * Explicitly rejects SPM `rp_*.txt` (which orders translations before rotations).
+ * Parses SPM Realign `rp_*.txt` text (6 whitespace-separated columns per frame in
+ * SPM's documented translation-first order: `trans_x trans_y trans_z rot_x rot_y rot_z`,
+ * translations in mm, rotations in radians).
+ */
+export function parseSpmRpText(
+  text: string,
+  opts: { byteLength?: number } = {},
+): ParsedMotionSidecar {
+  const bytes = opts.byteLength ?? text.length;
+  if (bytes > MAX_MOTION_SIDECAR_BYTES) {
+    return {
+      ok: false,
+      format: "spm_rp",
+      rows: [],
+      errors: [`Motion file exceeds maximum supported size (${MAX_MOTION_SIDECAR_BYTES} bytes).`],
+      warnings: [],
+    };
+  }
+  const clean = text.replace(/^\uFEFF/, "");
+  const rawLines = clean.split(/\r?\n/);
+  const rows: Motion6DofRow[] = [];
+  const errors: string[] = [];
+  const warnings: string[] = [];
+  let suppressed = 0;
+
+  const pushErr = (msg: string) => {
+    if (errors.length < MAX_PARSE_ERRORS) errors.push(msg);
+    else suppressed++;
+  };
+
+  for (let lineIdx = 0; lineIdx < rawLines.length; lineIdx++) {
+    const trimmed = rawLines[lineIdx].trim();
+    if (!trimmed) continue;
+    if (rows.length >= MAX_MOTION_FRAMES) {
+      pushErr(`SPM rp_*.txt exceeds maximum frame cap (${MAX_MOTION_FRAMES}).`);
+      break;
+    }
+    const cols = trimmed.split(/\s+/);
+    if (cols.length !== 6) {
+      pushErr(`Line ${lineIdx + 1}: expected 6 whitespace-separated columns, found ${cols.length}.`);
+      rows.push({
+        transX: Number.NaN,
+        transY: Number.NaN,
+        transZ: Number.NaN,
+        rotX: Number.NaN,
+        rotY: Number.NaN,
+        rotZ: Number.NaN,
+      });
+      continue;
+    }
+    const vals = cols.map(parseStrictFiniteNumber);
+    if (vals.some((v) => !Number.isFinite(v))) {
+      pushErr(`Line ${lineIdx + 1}: non-finite numeric value in SPM rp_*.txt row.`);
+    }
+    // SPM column order: translations (mm) FIRST, rotations (radians) SECOND.
+    rows.push({
+      transX: vals[0],
+      transY: vals[1],
+      transZ: vals[2],
+      rotX: vals[3],
+      rotY: vals[4],
+      rotZ: vals[5],
+    });
+  }
+
+  if (suppressed > 0) errors.push(`…and ${suppressed} more SPM rp_*.txt parse error(s).`);
+  if (rows.length === 0 && errors.length === 0) {
+    errors.push("SPM rp_*.txt file contains no motion rows.");
+  }
+
+  return {
+    ok: errors.length === 0 && rows.length > 0,
+    format: "spm_rp",
+    rows,
+    errors,
+    warnings,
+  };
+}
+
+/**
+ * Parses a motion sidecar string using explicit format or filename/header rules
+ * (NEVER guessed from numeric magnitudes).
  */
 export function parseMotionSidecarText(
   text: string,
@@ -360,21 +450,12 @@ export function parseMotionSidecarText(
 ): ParsedMotionSidecar {
   const pathLower = (opts.path ?? "").trim().toLowerCase();
   const baseName = pathLower.includes("/") ? pathLower.slice(pathLower.lastIndexOf("/") + 1) : pathLower;
-  if (!opts.format && /^rp_.*\.txt$/i.test(baseName)) {
-    return {
-      ok: false,
-      format: "mcflirt_par",
-      rows: [],
-      errors: [
-        "SPM rp_*.txt uses translation-first column order and is not supported; use FSL MCFLIRT .par or BIDS *_desc-confounds_timeseries.tsv.",
-      ],
-      warnings: [],
-    };
-  }
 
   let fmt = opts.format;
   if (!fmt) {
-    if (pathLower.endsWith(".tsv")) {
+    if (/^rp_.*\.txt$/i.test(baseName)) {
+      fmt = "spm_rp";
+    } else if (pathLower.endsWith(".tsv")) {
       fmt = "fmriprep_confounds";
     } else if (pathLower.endsWith(".par")) {
       fmt = "mcflirt_par";
@@ -388,9 +469,18 @@ export function parseMotionSidecarText(
     }
   }
 
-  return fmt === "fmriprep_confounds"
-    ? parseBidsConfoundsTsv(text, { byteLength: opts.byteLength })
-    : parseMcflirtParText(text, { byteLength: opts.byteLength });
+  switch (fmt) {
+    case "fmriprep_confounds":
+      return parseBidsConfoundsTsv(text, { byteLength: opts.byteLength });
+    case "mcflirt_par":
+      return parseMcflirtParText(text, { byteLength: opts.byteLength });
+    case "spm_rp":
+      return parseSpmRpText(text, { byteLength: opts.byteLength });
+    default: {
+      const _exhaustive: never = fmt;
+      throw new Error(`Unsupported motion sidecar format: ${String(_exhaustive)}`);
+    }
+  }
 }
 
 function rowIsFinite(r: Motion6DofRow): boolean {
@@ -497,7 +587,23 @@ export function computePowerFd(
   }
 
   const ok = errors.length === 0 && n > 0;
-  const fmtLabel = format === "fmriprep_confounds" ? "confounds TSV" : "MCFLIRT .par";
+  let fmtLabel: string;
+  switch (format) {
+    case "fmriprep_confounds":
+      fmtLabel = "confounds TSV";
+      break;
+    case "mcflirt_par":
+      fmtLabel = "MCFLIRT .par";
+      break;
+    case "spm_rp":
+      fmtLabel = "SPM rp_.txt";
+      break;
+    default: {
+      const _exhaustive: never = format;
+      fmtLabel = String(_exhaustive);
+      break;
+    }
+  }
   let summaryText: string;
   if (!ok) {
     summaryText = `Motion QC (${fmtLabel}): ${errors[0] ?? "no motion rows"}`;
@@ -563,4 +669,89 @@ export function inspectMotionSidecarText(
     parseErrors: parsed.errors,
     parseWarnings: parsed.warnings,
   });
+}
+
+export interface MotionScrubTsvResult {
+  tsv: string;
+  frames: number;
+  outlierFrames: number[];
+  missingFlaggedCount: number;
+  thresholdMm: number;
+}
+
+/**
+ * Formats a BIDS/fMRIPrep/nilearn-compatible motion-scrubbing confounds TSV:
+ * - First column: `framewise_displacement` (`n/a` at row 0 and non-finite transitions, finite mm elsewhere).
+ * - One binary indicator column (`motion_outlier00`, `motion_outlier01`, …) per scrubbed frame
+ *   (`fd[t] > thresholdMm`, AND non-finite `t >= 1` transitions which are conservatively scrubbed).
+ *
+ * Refuses export on frame-count mismatch or if `frames * (1 + outliers)` exceeds `MAX_SCRUB_TSV_CELLS`.
+ */
+export function formatMotionScrubConfoundsTsv(
+  result: PowerFdResult,
+  opts: { thresholdMm?: number; flagMissingAsOutlier?: boolean } = {},
+): MotionScrubTsvResult {
+  if (!result.ok || result.frames <= 0) {
+    throw new Error("Cannot export scrub confounds TSV from an invalid or empty motion QC result.");
+  }
+  if (result.frameCountMismatch) {
+    throw new Error(
+      `Cannot export scrub confounds TSV: motion file (${result.frames} rows) disagrees with NIfTI frames (${result.niftiFrames}).`,
+    );
+  }
+  const thresholdMm =
+    opts.thresholdMm !== undefined && Number.isFinite(opts.thresholdMm) && opts.thresholdMm > 0
+      ? opts.thresholdMm
+      : result.scrubThresholdMm;
+  const flagMissing = opts.flagMissingAsOutlier ?? true;
+
+  const outlierFrames: number[] = [];
+  let missingFlaggedCount = 0;
+  for (let t = 1; t < result.frames; t++) {
+    const val = result.fd[t];
+    if (!Number.isFinite(val)) {
+      if (flagMissing) {
+        outlierFrames.push(t);
+        missingFlaggedCount++;
+      }
+    } else if (val > thresholdMm) {
+      outlierFrames.push(t);
+    }
+  }
+
+  const totalCells = result.frames * (1 + outlierFrames.length);
+  if (totalCells > MAX_SCRUB_TSV_CELLS) {
+    throw new Error(
+      `Scrub confounds matrix (${result.frames}×${1 + outlierFrames.length} = ${totalCells} cells) exceeds cap (${MAX_SCRUB_TSV_CELLS}).`,
+    );
+  }
+
+  const padWidth = Math.max(2, String(Math.max(0, outlierFrames.length - 1)).length);
+  const headers = ["framewise_displacement"];
+  for (let k = 0; k < outlierFrames.length; k++) {
+    headers.push(`motion_outlier${String(k).padStart(padWidth, "0")}`);
+  }
+
+  const lines: string[] = [headers.join("\t")];
+  for (let t = 0; t < result.frames; t++) {
+    const fdStr = t === 0 || !Number.isFinite(result.fd[t]) ? "n/a" : result.fd[t].toFixed(6);
+    if (outlierFrames.length === 0) {
+      lines.push(fdStr);
+      continue;
+    }
+    const row = new Array<string>(1 + outlierFrames.length);
+    row[0] = fdStr;
+    for (let k = 0; k < outlierFrames.length; k++) {
+      row[k + 1] = outlierFrames[k] === t ? "1" : "0";
+    }
+    lines.push(row.join("\t"));
+  }
+
+  return {
+    tsv: lines.join("\n") + "\n",
+    frames: result.frames,
+    outlierFrames,
+    missingFlaggedCount,
+    thresholdMm,
+  };
 }

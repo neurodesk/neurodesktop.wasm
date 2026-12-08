@@ -6,6 +6,7 @@ import {
   computeRobustWindowRange,
   computeVoxelTsnr,
   deriveMotionSidecarCandidates,
+  formatMotionScrubConfoundsTsv,
   formatMultiLabelRoiCsv,
   inspectMotionSidecarText,
   MAX_MOTION_SIDECAR_BYTES,
@@ -748,6 +749,7 @@ export function createNiivueViewer(
   let dwiDetectGen = 0;
   let motionQc: PowerFdResult | undefined;
   let motionDetectGen = 0;
+  let savingScrubTsv = false;
   let renderedMotionKey: { bgId: string; qc: PowerFdResult; svg: SVGSVGElement } | undefined;
   const fmriQcCache = new Map<string, GlobalFmriQcResult>();
   let fmriQcGen = 0;
@@ -1596,6 +1598,8 @@ export function createNiivueViewer(
       return;
     }
     tsMotionHost.replaceChildren();
+    const headerRow = document.createElement("div");
+    headerRow.style.cssText = "display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;";
     const summary = document.createElement("div");
     summary.className = "nv-ts-header";
     summary.setAttribute("data-testid", "nv-motion-fd-summary");
@@ -1609,9 +1613,60 @@ export function createNiivueViewer(
     } else if (motionQc.sourcePath) {
       summary.title = `Source: /data/${motionQc.sourcePath}`;
     }
+    headerRow.append(summary);
+
+    if (io.writeFile) {
+      const saveScrubBtn = document.createElement("button");
+      saveScrubBtn.type = "button";
+      saveScrubBtn.className = "nv-btn";
+      saveScrubBtn.setAttribute("data-testid", "nv-motion-save-scrub");
+      saveScrubBtn.textContent = "Save Scrub TSV";
+      saveScrubBtn.disabled = motionQc.frameCountMismatch || savingScrubTsv;
+      saveScrubBtn.title = motionQc.frameCountMismatch
+        ? "Disabled: motion row count disagrees with NIfTI frame count"
+        : `Save BIDS scrub confounds TSV (FD > ${motionQc.scrubThresholdMm} mm + non-finite FD frames flagged as motion_outlierXX)`;
+      const qcSnap = motionQc;
+      const bgPathSnap = volumeWorkspacePaths.get(bgId);
+      saveScrubBtn.addEventListener("click", () => {
+        if (savingScrubTsv || disposed || !io.writeFile) return;
+        savingScrubTsv = true;
+        saveScrubBtn.disabled = true;
+        void (async () => {
+          try {
+            const exported = formatMotionScrubConfoundsTsv(qcSnap);
+            const base = bgPathSnap || qcSnap.sourcePath || "bold";
+            const slash = base.lastIndexOf("/");
+            const dir = slash >= 0 ? base.slice(0, slash) : "";
+            const stem = (slash >= 0 ? base.slice(slash + 1) : base)
+              .replace(/(\.nii(\.gz)?|_desc-confounds_(timeseries|regressors)\.tsv|\.par|\.txt)$/i, "") || "bold";
+            // Distinct filename so deriveMotionSidecarCandidates NEVER rediscovers it as an input!
+            const desired = `${stem}_desc-motion_scrub.tsv`;
+            const dest = io.uniquePath ? await io.uniquePath(dir, desired) : (dir ? `${dir}/${desired}` : desired);
+            await io.writeFile!(dest, new TextEncoder().encode(exported.tsv));
+            const missNote = exported.missingFlaggedCount > 0 ? ` (incl. ${exported.missingFlaggedCount} missing-FD)` : "";
+            showBanner(
+              `Saved scrub confounds to /data/${dest} (${exported.outlierFrames.length} outlier column(s)${missNote})`,
+              false,
+              4000,
+            );
+          } catch (err) {
+            showBanner(`Scrub TSV export failed: ${err instanceof Error ? err.message : String(err)}`, true, 4500);
+          } finally {
+            savingScrubTsv = false;
+            if (!disposed) {
+              const liveBtn = tsMotionHost?.querySelector<HTMLButtonElement>('[data-testid="nv-motion-save-scrub"]');
+              if (liveBtn) liveBtn.disabled = Boolean(motionQc?.frameCountMismatch);
+              else saveScrubBtn.disabled = qcSnap.frameCountMismatch;
+            }
+          }
+        })();
+      });
+      headerRow.append(saveScrubBtn);
+    }
+
     const svg = renderPowerFdSvg(motionQc, bgFrame);
     renderedMotionKey = { bgId, qc: motionQc, svg };
-    tsMotionHost.append(summary, svg);
+    tsMotionHost.append(headerRow, svg);
   }
 
   async function detectMotionSidecarForBackground(): Promise<void> {
@@ -2557,6 +2612,19 @@ export function createNiivueViewer(
         layer.cal_min = v.cal_min;
         layer.cal_max = v.cal_max;
       }
+      const negVol = v as unknown as { colormapNegative?: unknown; cal_minNeg?: unknown; cal_maxNeg?: unknown };
+      if (typeof negVol.colormapNegative === "string" && negVol.colormapNegative && COLORMAPS.includes(negVol.colormapNegative)) {
+        layer.colormapNegative = negVol.colormapNegative;
+      }
+      if (
+        typeof negVol.cal_minNeg === "number"
+        && typeof negVol.cal_maxNeg === "number"
+        && Number.isFinite(negVol.cal_minNeg)
+        && Number.isFinite(negVol.cal_maxNeg)
+      ) {
+        layer.cal_minNeg = negVol.cal_minNeg;
+        layer.cal_maxNeg = negVol.cal_maxNeg;
+      }
       return layer;
     });
     if (!volumes.length) throw new Error("No volumes loaded to bookmark.");
@@ -2629,16 +2697,34 @@ export function createNiivueViewer(
         opacity: bookmark.volumes[idx].opacity ?? (idx === 0 ? 1 : 0.65),
         ...(bookmark.volumes[idx].cal_min !== undefined ? { cal_min: bookmark.volumes[idx].cal_min } : {}),
         ...(bookmark.volumes[idx].cal_max !== undefined ? { cal_max: bookmark.volumes[idx].cal_max } : {}),
+        ...(bookmark.volumes[idx].colormapNegative ? { colormapNegative: bookmark.volumes[idx].colormapNegative } : {}),
       })));
       volumeWorkspacePaths.clear();
       volumeXformCode.clear();
       volumeRawHeader.clear();
+      let hasNegOverride = false;
       for (let idx = 0; idx < resolvedVols.length; idx++) {
         const vol = nv.volumes[idx];
         if (vol) {
           volumeWorkspacePaths.set(vol.id, bookmark.volumes[idx].path);
           recordVolumeMetadata(vol as unknown as { id: string; name?: string; hdr?: { scl_slope?: number; scl_inter?: number } }, resolvedVols[idx]);
+          // Pinned NiiVue's loadVolumes forwards colormapNegative but drops cal_minNeg/cal_maxNeg;
+          // apply them explicitly on the loaded volume and refresh GL once.
+          const layerSpec = bookmark.volumes[idx];
+          const negVol = vol as unknown as { colormapNegative?: string; cal_minNeg?: number; cal_maxNeg?: number };
+          if (layerSpec.colormapNegative) {
+            negVol.colormapNegative = layerSpec.colormapNegative;
+            hasNegOverride = true;
+          }
+          if (layerSpec.cal_minNeg !== undefined && layerSpec.cal_maxNeg !== undefined) {
+            negVol.cal_minNeg = layerSpec.cal_minNeg;
+            negVol.cal_maxNeg = layerSpec.cal_maxNeg;
+            hasNegOverride = true;
+          }
         }
+      }
+      if (hasNegOverride) {
+        nv.updateGLVolume();
       }
       meshWorkspacePaths.clear();
       if (resolvedMeshes.length) {

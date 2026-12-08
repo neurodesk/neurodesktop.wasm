@@ -22,6 +22,7 @@ export function toolForm(descriptor: Descriptor, onChange: () => void): ToolForm
   const scope = descriptorId(descriptor);
   const values: Values = {};
   const fileSelects = new Map<string, HTMLSelectElement>();
+  const fileListRefreshers = new Map<string, (choices: string[]) => void>();
   const element = document.createElement("div");
   element.className = "tool-form";
   const description = document.createElement("p");
@@ -54,7 +55,79 @@ export function toolForm(descriptor: Descriptor, onChange: () => void): ToolForm
       hint.textContent = input.description;
       wrapper.append(hint);
     }
-    if (input.type === "File" || input["value-choices"]) {
+    if (input.type === "File" && input.list) {
+      const listVal: string[] = [];
+      values[input.id] = listVal;
+      const pickerRow = document.createElement("div");
+      pickerRow.style.cssText = "display:flex;gap:6px;align-items:center;";
+      const select = document.createElement("select");
+      select.id = fieldDomId;
+      select.style.flex = "1";
+      const addBtn = document.createElement("button");
+      addBtn.type = "button";
+      addBtn.textContent = "+ Add";
+      const listEl = document.createElement("div");
+      listEl.style.cssText = "display:flex;flex-direction:column;gap:4px;margin-top:4px;";
+
+      const renderList = () => {
+        listEl.replaceChildren();
+        for (let i = 0; i < listVal.length; i++) {
+          const itemRow = document.createElement("div");
+          itemRow.style.cssText = "display:flex;align-items:center;gap:6px;font-size:12px;";
+          const nameSpan = document.createElement("span");
+          nameSpan.style.cssText = "flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;";
+          nameSpan.textContent = `${i + 1}. ${listVal[i]}`;
+          const upBtn = document.createElement("button");
+          upBtn.type = "button";
+          upBtn.textContent = "↑";
+          upBtn.disabled = i === 0;
+          upBtn.addEventListener("click", () => {
+            if (i <= 0) return;
+            [listVal[i - 1], listVal[i]] = [listVal[i], listVal[i - 1]];
+            renderList();
+            update();
+          });
+          const downBtn = document.createElement("button");
+          downBtn.type = "button";
+          downBtn.textContent = "↓";
+          downBtn.disabled = i === listVal.length - 1;
+          downBtn.addEventListener("click", () => {
+            if (i >= listVal.length - 1) return;
+            [listVal[i], listVal[i + 1]] = [listVal[i + 1], listVal[i]];
+            renderList();
+            update();
+          });
+          const rmBtn = document.createElement("button");
+          rmBtn.type = "button";
+          rmBtn.textContent = "×";
+          rmBtn.addEventListener("click", () => {
+            listVal.splice(i, 1);
+            renderList();
+            update();
+          });
+          itemRow.append(nameSpan, upBtn, downBtn, rmBtn);
+          listEl.append(itemRow);
+        }
+      };
+
+      addBtn.addEventListener("click", () => {
+        if (!select.value) return;
+        listVal.push(select.value);
+        renderList();
+        update();
+      });
+
+      fileListRefreshers.set(input.id, (choices) => {
+        const prev = select.value;
+        const placeholder = choices.length ? "Choose file to add…" : "Add matching files to the workspace";
+        select.replaceChildren(new Option(placeholder, ""), ...choices.map((f) => new Option(f, f)));
+        select.value = choices.includes(prev) ? prev : (choices[0] ?? "");
+        renderList();
+      });
+
+      pickerRow.append(select, addBtn);
+      wrapper.append(pickerRow, listEl);
+    } else if (input.type === "File" || input["value-choices"]) {
       const select = document.createElement("select");
       select.id = fieldDomId;
       if (input.type === "File") {
@@ -115,6 +188,10 @@ export function toolForm(descriptor: Descriptor, onChange: () => void): ToolForm
     element,
     setFiles(files) {
       const accepted = (input: Input) => files.filter((file) => !input.accept || input.accept.some((suffix) => file.endsWith(suffix)));
+      for (const [id, refresh] of fileListRefreshers) {
+        const input = descriptor.inputs.find((candidate) => candidate.id === id)!;
+        refresh(accepted(input));
+      }
       for (const [id, select] of fileSelects) {
         const input = descriptor.inputs.find((candidate) => candidate.id === id)!;
         const choices = accepted(input);

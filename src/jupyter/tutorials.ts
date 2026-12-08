@@ -72,6 +72,13 @@ export const TUTORIALS: TutorialSpec[] = [
     description: "Generate a synthetic 4D BOLD + MCFLIRT .par motion file + 3D z-stat map, compute Power (2012) Framewise Displacement scrubbing and INT16 cluster-mask ROI time-series offline with zero VM boot.",
     kernel: "python",
   },
+  {
+    id: "bids-health-ersp-scrub",
+    filename: "10_bids_validation_and_ersp_qc.ipynb",
+    title: "BIDS Health, EEG BAD_* / ERSP & SPM Motion Scrubbing (Pyodide)",
+    description: "Build a deterministic offline BIDS dataset with synthetic EDF+ alpha-ERD + BAD_muscle annotations and 4D BOLD + SPM rp_*.txt motion spikes, verify BAD_* exclusion & ERSP dB spectrograms in SciPy, and export BIDS motion_outlier00 scrub confounds.",
+    kernel: "python",
+  },
 ];
 
 /**

@@ -7,6 +7,8 @@ export interface EegChannelInfo {
   rawIndex: number;
   label: string;
   unit: string;
+  /** Original raw physical dimension string from the file header before any display default (e.g. `""` if blank in EDF). */
+  rawUnit?: string;
   sampleRate: number;
   /** True for EEG-compatible channels eligible for Common Average Reference (CAR). */
   isEegEligible: boolean;
@@ -316,6 +318,7 @@ export async function openEdfOrBdf(bridge: NeurodeskBridge, path: string, fileSi
     rawIndex: s.rawIndex,
     label: s.label,
     unit: s.unit || "µV",
+    rawUnit: s.unit,
     sampleRate: s.samplesPerRecord / effRecDur,
     isEegEligible: isEegChannel(s.label, s.unit),
   }));
@@ -343,6 +346,10 @@ export async function openEdfOrBdf(bridge: NeurodeskBridge, path: string, fileSi
 
   let baseOnsetSec = 0;
   let durationSec = numRecords * effRecDur;
+  let annotationsIndexedGlobally = false;
+  const MAX_GLOBAL_ANNOT_BYTES = 8 * 1024 * 1024;
+  const totalAnnotBytes = annotChannels.reduce((acc, a) => acc + a.samplesPerRecord * bytesPerSample, 0) * numRecords;
+
   if (discontinuous && annotChannels.length > 0 && numRecords > 0) {
     if (numRecords <= 4096) {
       recordOnsets = new Float64Array(numRecords);
@@ -362,6 +369,7 @@ export async function openEdfOrBdf(bridge: NeurodeskBridge, path: string, fileSi
         recordOnsets[r] = onset;
         onsetCache.set(r, onset);
       }
+      annotationsIndexedGlobally = true;
       baseOnsetSec = recordOnsets[0];
       durationSec = recordOnsets[numRecords - 1] + effRecDur;
     } else {
@@ -371,7 +379,28 @@ export async function openEdfOrBdf(bridge: NeurodeskBridge, path: string, fileSi
     }
   } else if (isPlus && annotChannels.length > 0 && numRecords > 0) {
     // EDF+C/BDF+C records are contiguous starting from record 0's subsecond onset (e.g. +0.5 s).
-    baseOnsetSec = await readRecordOnset(0);
+    // For bounded recordings (<= 4096 records, <= 8 MiB total annotation bytes), eagerly scan
+    // ONLY the annotation slices so multi-record BAD_* intervals stored in an earlier record
+    // (per EDF+ spec) are visible across all windows and epoch analyses.
+    if (numRecords <= 4096 && totalAnnotBytes <= MAX_GLOBAL_ANNOT_BYTES) {
+      for (let r = 0; r < numRecords; r++) {
+        for (let ai = 0; ai < annotChannels.length; ai++) {
+          const ann = annotChannels[ai];
+          const annLen = ann.samplesPerRecord * bytesPerSample;
+          const off = headerBytes + r * recordBytes + ann.byteOffsetInRecord;
+          const buf = await bridge.readRange(path, off, annLen);
+          const parsed = parseTalBlock(buf);
+          if (r === 0 && ai === 0 && parsed.recordOnset !== undefined) {
+            baseOnsetSec = parsed.recordOnset;
+            onsetCache.set(0, baseOnsetSec);
+          }
+          for (const m of parsed.markers) globalMarkers.push(m);
+        }
+      }
+      annotationsIndexedGlobally = true;
+    } else {
+      baseOnsetSec = await readRecordOnset(0);
+    }
     durationSec = baseOnsetSec + numRecords * effRecDur;
   }
 
@@ -496,7 +525,7 @@ export async function openEdfOrBdf(bridge: NeurodeskBridge, path: string, fileSi
 
         let recStart = recordOnsets ? recordOnsets[r] : (onsetCache.get(r) ?? (baseOnsetSec + r * effRecDur));
         // Extract EDF+/BDF+ annotations from this record if present and not already indexed globally.
-        if (annotChannels.length > 0 && !recordOnsets) {
+        if (annotChannels.length > 0 && !annotationsIndexedGlobally) {
           for (let ai = 0; ai < annotChannels.length; ai++) {
             const ann = annotChannels[ai];
             const aOff = recRelByte + ann.byteOffsetInRecord;

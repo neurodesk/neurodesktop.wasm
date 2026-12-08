@@ -30,13 +30,7 @@ import {
   type ContainerSourceMode,
 } from "../storage/opfs.ts";
 import { installPreloadRecovery } from "../preload-recovery.ts";
-import {
-  buildSanitizedDiagnosticsReport,
-  cvmfsDiagnosticsFromRuntime,
-  formatDiagnosticsLines,
-  probeWebGpuMainThread,
-  type SanitizedDiagnosticsReport,
-} from "../diagnostics.ts";
+import type { SanitizedDiagnosticsReport } from "../diagnostics.ts";
 import { ShellTerminal } from "./terminal.ts";
 import { ask, toast } from "./ui.ts";
 import { editable, editor, viewFor, type View } from "./viewers.ts";
@@ -383,6 +377,12 @@ async function refreshDiagnosticsPopover(): Promise<void> {
   const run = (async () => {
     diagnosticsOutputEl.textContent = "Collecting diagnostics…";
     try {
+      const {
+        buildSanitizedDiagnosticsReport,
+        cvmfsDiagnosticsFromRuntime,
+        formatDiagnosticsLines,
+        probeWebGpuMainThread,
+      } = await import("../diagnostics.ts");
       const [storage, webgpu] = await Promise.all([
         getStorageSummary(repository, opfs, activeDiskCache),
         probeWebGpuMainThread(),

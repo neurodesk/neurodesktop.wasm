@@ -210,7 +210,12 @@ export interface CohortRow {
   eegRecordedDurationSec?: number;
   eegTotalSpanSec?: number;
   eegEventCount?: number;
+  eegBadSegments?: number;
+  eegBadSegmentSec?: number;
   eegTrialTypes?: string;
+  /** Full un-truncated list of non-BAD trial_type labels from *_events.tsv for Grand-Average ERP selection. */
+  eegTrialTypeList?: string[];
+  eegEventsPath?: string;
   eegWarnings?: string;
   participants: Record<string, string>;
 }
@@ -312,22 +317,31 @@ function summarizeBidsChannelsTsv(
   return { badCount, warnings };
 }
 
-function summarizeBidsEventsTsv(
+export function summarizeBidsEventsTsv(
   text: string,
   totalSpanSec: number,
-): { eventCount: number; trialTypes: string; warnings: string[] } {
+  discontinuous = false,
+): {
+  eventCount: number;
+  trialTypes: string;
+  trialTypeList: string[];
+  badSegments: number;
+  badSegmentSec: number;
+  warnings: string[];
+} {
   const warnings: string[] = [];
   const cleaned = text.replace(/^\uFEFF/, "");
   const lines = cleaned.split(/\r?\n/).filter((l) => l.trim().length > 0);
   if (lines.length < 2) {
-    return { eventCount: 0, trialTypes: "", warnings };
+    return { eventCount: 0, trialTypes: "", trialTypeList: [], badSegments: 0, badSegmentSec: 0, warnings };
   }
   const cols = lines[0].split("\t").map((c) => c.trim().toLowerCase());
   const onsetIdx = cols.indexOf("onset");
   if (onsetIdx < 0) {
     warnings.push("*_events.tsv missing required 'onset' column");
-    return { eventCount: 0, trialTypes: "", warnings };
+    return { eventCount: 0, trialTypes: "", trialTypeList: [], badSegments: 0, badSegmentSec: 0, warnings };
   }
+  const durIdx = cols.indexOf("duration");
   const labelIdx =
     cols.indexOf("trial_type") >= 0
       ? cols.indexOf("trial_type")
@@ -341,7 +355,9 @@ function summarizeBidsEventsTsv(
   let naOnsets = 0;
   let outOfRange = 0;
   const types = new Set<string>();
-  const maxOnsetAllowed = Number.isFinite(totalSpanSec) && totalSpanSec > 0 ? totalSpanSec + 1e-3 : Number.POSITIVE_INFINITY;
+  const badRaw: { s: number; e: number }[] = [];
+  const hasSpan = Number.isFinite(totalSpanSec) && totalSpanSec > 0;
+  const maxOnsetAllowed = hasSpan ? totalSpanSec + 1e-3 : Number.POSITIVE_INFINITY;
 
   for (let i = 1; i < lines.length; i++) {
     const parts = lines[i].split("\t");
@@ -359,10 +375,37 @@ function summarizeBidsEventsTsv(
     if (onset < -1e-3 || onset > maxOnsetAllowed) {
       outOfRange++;
     }
-    if (labelIdx >= 0) {
-      const lbl = (parts[labelIdx] ?? "").trim();
-      if (lbl && lbl.toLowerCase() !== "n/a") types.add(lbl);
+    const lbl = labelIdx >= 0 ? (parts[labelIdx] ?? "").trim() : "";
+    const isBad = Boolean(lbl && /^bad/i.test(lbl));
+    if (isBad) {
+      const rawDur = durIdx >= 0 ? (parts[durIdx] ?? "").trim() : "";
+      const dur = rawDur && rawDur.toLowerCase() !== "n/a" ? Number(rawDur) : 0;
+      if (Number.isFinite(dur) && dur > 0) {
+        const s = Math.max(0, onset);
+        const e = hasSpan ? Math.min(totalSpanSec, onset + dur) : onset + dur;
+        if (e > s) badRaw.push({ s, e });
+      }
+    } else if (lbl && lbl.toLowerCase() !== "n/a") {
+      types.add(lbl);
     }
+  }
+
+  // Merge overlapping/adjacent BAD_* intervals into their exact union duration.
+  badRaw.sort((a, b) => a.s - b.s || a.e - b.e);
+  const badMerged: { s: number; e: number }[] = [];
+  for (const iv of badRaw) {
+    const prev = badMerged[badMerged.length - 1];
+    if (prev && iv.s <= prev.e + 1e-4) {
+      if (iv.e > prev.e) prev.e = iv.e;
+    } else {
+      badMerged.push({ ...iv });
+    }
+  }
+  let badSegmentSec = 0;
+  for (const iv of badMerged) badSegmentSec += iv.e - iv.s;
+
+  if (discontinuous && badMerged.length > 0) {
+    warnings.push("BAD_* union seconds are computed in recording span time (EDF+D gaps not subtracted)");
   }
   if (naOnsets > 0) warnings.push(`${naOnsets} n/a event onset(s)`);
   if (outOfRange > 0) warnings.push(`${outOfRange} event(s) outside recording span`);
@@ -371,7 +414,14 @@ function summarizeBidsEventsTsv(
     sortedTypes.length <= 12
       ? sortedTypes.join(", ")
       : `${sortedTypes.slice(0, 12).join(", ")} (+${sortedTypes.length - 12})`;
-  return { eventCount, trialTypes, warnings };
+  return {
+    eventCount,
+    trialTypes,
+    trialTypeList: sortedTypes,
+    badSegments: badMerged.length,
+    badSegmentSec,
+    warnings,
+  };
 }
 
 async function runEegCohort(
@@ -627,7 +677,11 @@ async function runEegCohort(
     }
 
     let eegEventCount: number | undefined;
+    let eegBadSegments: number | undefined;
+    let eegBadSegmentSec: number | undefined;
     let eegTrialTypes = "";
+    let eegTrialTypeList: string[] | undefined;
+    let resolvedEventsPath: string | undefined;
     if (eventsPath) {
       try {
         const evSt = await fs.stat(eventsPath);
@@ -636,9 +690,17 @@ async function runEegCohort(
             rowWarnings.push(`*_events.tsv exceeds ${MAX_COHORT_EEG_SIDECAR_BYTES} byte cap`);
           } else {
             const evBytes = await fs.read(eventsPath);
-            const evRes = summarizeBidsEventsTsv(new TextDecoder("utf-8").decode(evBytes), summary.totalSpanSec);
+            const evRes = summarizeBidsEventsTsv(
+              new TextDecoder("utf-8").decode(evBytes),
+              summary.totalSpanSec,
+              summary.discontinuous,
+            );
+            resolvedEventsPath = eventsPath;
             eegEventCount = evRes.eventCount;
+            eegBadSegments = evRes.badSegments;
+            eegBadSegmentSec = evRes.badSegmentSec;
             eegTrialTypes = evRes.trialTypes;
+            eegTrialTypeList = evRes.trialTypeList;
             rowWarnings.push(...evRes.warnings);
           }
         }
@@ -660,7 +722,11 @@ async function runEegCohort(
       eegRecordedDurationSec: summary.recordedDurationSec,
       eegTotalSpanSec: summary.totalSpanSec,
       eegEventCount,
+      eegBadSegments,
+      eegBadSegmentSec,
       eegTrialTypes,
+      eegTrialTypeList,
+      eegEventsPath: resolvedEventsPath,
       eegWarnings: rowWarnings.join("; "),
     }));
     await yieldTick();
@@ -2010,6 +2076,8 @@ export function serializeCohortSummaryTsv(
           "eeg_recorded_duration_s",
           "eeg_total_span_s",
           "eeg_events",
+          "eeg_bad_segments",
+          "eeg_bad_segment_s",
           "eeg_trial_types",
           "eeg_warnings",
         ]
@@ -2078,6 +2146,8 @@ export function serializeCohortSummaryTsv(
             r.eegRecordedDurationSec !== undefined ? fmtNum(r.eegRecordedDurationSec, 3) : "n/a",
             r.eegTotalSpanSec !== undefined ? fmtNum(r.eegTotalSpanSec, 3) : "n/a",
             r.eegEventCount !== undefined && Number.isFinite(r.eegEventCount) ? String(r.eegEventCount) : "n/a",
+            r.eegBadSegments !== undefined && Number.isFinite(r.eegBadSegments) ? String(r.eegBadSegments) : "n/a",
+            r.eegBadSegmentSec !== undefined ? fmtNum(r.eegBadSegmentSec, 3) : "n/a",
             tsv.escapeSpreadsheetTsvField(r.eegTrialTypes || "n/a"),
             tsv.escapeSpreadsheetTsvField(r.eegWarnings || "n/a"),
           ]

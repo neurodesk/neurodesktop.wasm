@@ -44,6 +44,23 @@ export interface NiftiMosaicResult {
   planes: [NiftiSlicePlane, NiftiSlicePlane, NiftiSlicePlane];
 }
 
+export interface NiftiAffineDiscrepancy {
+  severity: "error" | "warning" | "info";
+  maxCornerDisplacementMm: number;
+  sameSpaceCode: boolean;
+  handednessFlip: boolean;
+  axisOrderDiffers: boolean;
+  message: string;
+}
+
+export interface SelectedNiftiAffine {
+  affine?: [number, number, number, number][];
+  rasMap?: [{ axis: number; sign: 1 | -1 }, { axis: number; sign: 1 | -1 }, { axis: number; sign: 1 | -1 }];
+  affineSource: "sform" | "qform" | "none";
+  xformCode: number;
+  discrepancy?: NiftiAffineDiscrepancy;
+}
+
 export interface ParsedNiftiHeader {
   version: 1 | 2;
   headerSize: 348 | 540;
@@ -52,6 +69,10 @@ export interface ParsedNiftiHeader {
   ny: number;
   nz: number;
   nt: number;
+  /** Number of active NIfTI dimensions (`dim[0]`, 2..7). */
+  ndim?: number;
+  /** Product of all active dimensions `dim[1..ndim]` (includes `dim[5..7]` for 5D–7D images). */
+  totalVoxels?: bigint;
   datatype: number;
   bitpix: number;
   bytesPerVoxel: number;
@@ -60,6 +81,15 @@ export interface ParsedNiftiHeader {
   spatialUnits: number;
   slope: number;
   inter: number;
+  qformCode: number;
+  sformCode: number;
+  affineSource: "sform" | "qform" | "none";
+  xformCode: number;
+  qformSformDiscrepancy?: NiftiAffineDiscrepancy;
+  /** True when any spatial pixdim[1..3] was non-finite or <= 0 in the raw header. */
+  pixdimInvalid?: boolean;
+  /** True when qform is active and raw pixdim[0] (qfac) is not -1, 0, or 1. */
+  qfacInvalid?: boolean;
   /** Full 3×4 voxel-to-world affine matrix (mm/units), or undefined if qform_code == 0 and sform_code == 0. */
   affine?: [number, number, number, number][];
   /** Mapping from canonical RAS axis [R, A, S] -> { axis: 0|1|2, sign: 1|-1 }, or undefined if unoriented. */
@@ -112,6 +142,189 @@ function deriveRasMap(mat: number[][]): ParsedNiftiHeader["rasMap"] {
     { axis: bestPerm[1], sign: mat[1][bestPerm[1]] < 0 ? -1 : 1 },
     { axis: bestPerm[2], sign: mat[2][bestPerm[2]] < 0 ? -1 : 1 },
   ];
+}
+
+function niftiSpatialUnitScaleMm(spatialUnits: number): number {
+  if (spatialUnits === 1) return 1000;   // meters -> mm
+  if (spatialUnits === 3) return 0.001;  // microns -> mm
+  return 1;                              // mm or unknown
+}
+
+function affine3x3Det(mat: readonly (readonly number[])[]): number {
+  const a00 = mat[0][0], a01 = mat[0][1], a02 = mat[0][2];
+  const a10 = mat[1][0], a11 = mat[1][1], a12 = mat[1][2];
+  const a20 = mat[2][0], a21 = mat[2][1], a22 = mat[2][2];
+  return (
+    a00 * (a11 * a22 - a12 * a21)
+    - a01 * (a10 * a22 - a12 * a20)
+    + a02 * (a10 * a21 - a11 * a20)
+  );
+}
+
+function isValidNiftiAffine3x4(mat: [number, number, number, number][] | undefined): mat is [number, number, number, number][] {
+  if (!mat || mat.length !== 3) return false;
+  for (let r = 0; r < 3; r++) {
+    if (mat[r].length !== 4) return false;
+    for (let c = 0; c < 4; c++) {
+      if (!Number.isFinite(mat[r][c])) return false;
+    }
+  }
+  const det = affine3x3Det(mat);
+  return Number.isFinite(det) && Math.abs(det) > 1e-12;
+}
+
+function rasMapsEqual(
+  a: ParsedNiftiHeader["rasMap"],
+  b: ParsedNiftiHeader["rasMap"],
+): boolean {
+  if (!a || !b) return false;
+  for (let i = 0; i < 3; i++) {
+    if (a[i].axis !== b[i].axis || a[i].sign !== b[i].sign) return false;
+  }
+  return true;
+}
+
+/**
+ * Single source of truth for NIfTI qform/sform affine precedence (Wave O1).
+ *
+ * Precedence matches NiiVue (`AffineProcessor.ts`) for coded transforms:
+ * - If `qformCode > sformCode` and `qformCode > 0`: prefer valid `qform`, falling back to valid `sform` if `sformCode > 0`.
+ * - Else if `sformCode > 0`: prefer valid `sform`, falling back to valid `qform` if `qformCode > 0`.
+ * - Else if `qformCode > 0`: use valid `qform`.
+ * - If both codes are `0` (or neither coded transform is valid/invertible): returns `affineSource: "none"` and `xformCode: 0`.
+ *
+ * When both `qformCode > 0` and `sformCode > 0` have valid invertible affines, computes
+ * the maximum Euclidean displacement across all 8 voxel-center bounding-box corners in mm,
+ * checks handedness (determinant sign) and axis-order (`rasMap`) agreement, and classifies
+ * discrepancies into `error`, `warning`, or `info`.
+ */
+export function selectNiftiAffine(opts: {
+  qformCode: number;
+  sformCode: number;
+  qform?: [number, number, number, number][];
+  sform?: [number, number, number, number][];
+  dims: readonly [number, number, number];
+  spatialUnits?: number;
+  pixdim?: readonly [number, number, number];
+}): SelectedNiftiAffine {
+  const qCode = Number.isInteger(opts.qformCode) && opts.qformCode > 0 ? opts.qformCode : 0;
+  const sCode = Number.isInteger(opts.sformCode) && opts.sformCode > 0 ? opts.sformCode : 0;
+  const qValid = qCode > 0 && isValidNiftiAffine3x4(opts.qform) ? opts.qform : undefined;
+  const sValid = sCode > 0 && isValidNiftiAffine3x4(opts.sform) ? opts.sform : undefined;
+
+  let affine: [number, number, number, number][] | undefined;
+  let affineSource: "sform" | "qform" | "none" = "none";
+  let xformCode = 0;
+
+  if (qCode > sCode) {
+    if (qValid) {
+      affine = qValid;
+      affineSource = "qform";
+      xformCode = qCode;
+    } else if (sValid) {
+      affine = sValid;
+      affineSource = "sform";
+      xformCode = sCode;
+    }
+  } else if (sCode > 0) {
+    if (sValid) {
+      affine = sValid;
+      affineSource = "sform";
+      xformCode = sCode;
+    } else if (qValid) {
+      affine = qValid;
+      affineSource = "qform";
+      xformCode = qCode;
+    }
+  } else if (qValid) {
+    affine = qValid;
+    affineSource = "qform";
+    xformCode = qCode;
+  }
+
+  let discrepancy: NiftiAffineDiscrepancy | undefined;
+  if (qValid && sValid) {
+    const unitScale = niftiSpatialUnitScaleMm(opts.spatialUnits ?? 2);
+    const xs = [0, Math.max(0, opts.dims[0] - 1)];
+    const ys = [0, Math.max(0, opts.dims[1] - 1)];
+    const zs = [0, Math.max(0, opts.dims[2] - 1)];
+    let maxDispMm = 0;
+    for (const i of xs) {
+      for (const j of ys) {
+        for (const k of zs) {
+          const qx = qValid[0][0] * i + qValid[0][1] * j + qValid[0][2] * k + qValid[0][3];
+          const qy = qValid[1][0] * i + qValid[1][1] * j + qValid[1][2] * k + qValid[1][3];
+          const qz = qValid[2][0] * i + qValid[2][1] * j + qValid[2][2] * k + qValid[2][3];
+          const sx = sValid[0][0] * i + sValid[0][1] * j + sValid[0][2] * k + sValid[0][3];
+          const sy = sValid[1][0] * i + sValid[1][1] * j + sValid[1][2] * k + sValid[1][3];
+          const sz = sValid[2][0] * i + sValid[2][1] * j + sValid[2][2] * k + sValid[2][3];
+          const dMm = Math.hypot(qx - sx, qy - sy, qz - sz) * unitScale;
+          if (dMm > maxDispMm) maxDispMm = dMm;
+        }
+      }
+    }
+
+    const handednessFlip = affine3x3Det(qValid) * affine3x3Det(sValid) < 0;
+    const qRas = deriveRasMap(qValid);
+    const sRas = deriveRasMap(sValid);
+    const axisOrderDiffers = !rasMapsEqual(qRas, sRas);
+    const sameSpaceCode = qCode === sCode;
+    const maxVoxMm = opts.pixdim
+      ? Math.max(Math.abs(opts.pixdim[0]), Math.abs(opts.pixdim[1]), Math.abs(opts.pixdim[2])) * unitScale
+      : 1;
+
+    if (sameSpaceCode) {
+      if (handednessFlip || axisOrderDiffers || maxDispMm > Math.max(5.0, 2 * maxVoxMm)) {
+        const reasons: string[] = [];
+        if (handednessFlip) reasons.push("opposite handedness (L/R flip)");
+        if (axisOrderDiffers) reasons.push("different RAS axis orientation");
+        reasons.push(`max corner displacement ${maxDispMm.toFixed(2)} mm`);
+        discrepancy = {
+          severity: "error",
+          maxCornerDisplacementMm: maxDispMm,
+          sameSpaceCode,
+          handednessFlip,
+          axisOrderDiffers,
+          message: `qform (code=${qCode}) and sform (code=${sCode}) strongly disagree (${reasons.join(", ")}).`,
+        };
+      } else if (maxDispMm > 1.0) {
+        discrepancy = {
+          severity: "warning",
+          maxCornerDisplacementMm: maxDispMm,
+          sameSpaceCode,
+          handednessFlip,
+          axisOrderDiffers,
+          message: `qform (code=${qCode}) and sform (code=${sCode}) differ by up to ${maxDispMm.toFixed(2)} mm across volume corners.`,
+        };
+      }
+    } else if (handednessFlip) {
+      discrepancy = {
+        severity: "warning",
+        maxCornerDisplacementMm: maxDispMm,
+        sameSpaceCode,
+        handednessFlip,
+        axisOrderDiffers,
+        message: `qform (code=${qCode}) and sform (code=${sCode}) have opposite handedness (max corner displacement ${maxDispMm.toFixed(2)} mm).`,
+      };
+    } else if (maxDispMm > 1.0) {
+      discrepancy = {
+        severity: "info",
+        maxCornerDisplacementMm: maxDispMm,
+        sameSpaceCode,
+        handednessFlip,
+        axisOrderDiffers,
+        message: `qform (code=${qCode}) and sform (code=${sCode}) encode different spaces (max corner displacement ${maxDispMm.toFixed(2)} mm; using ${affineSource}).`,
+      };
+    }
+  }
+
+  return {
+    affine,
+    rasMap: affine ? deriveRasMap(affine) : undefined,
+    affineSource,
+    xformCode,
+    discrepancy,
+  };
 }
 
 function qformAffine(
@@ -193,6 +406,11 @@ export function parseNiftiHeader(bytes: Uint8Array): ParsedNiftiHeader {
     const ny = Math.max(1, dv.getInt16(44, le));
     const nz = ndim >= 3 ? Math.max(1, dv.getInt16(46, le)) : 1;
     const nt = ndim >= 4 ? Math.max(1, dv.getInt16(48, le)) : 1;
+    let totalVoxels = BigInt(nx) * BigInt(ny) * BigInt(nz) * BigInt(nt);
+    for (let d = 5; d <= ndim; d++) {
+      const dimVal = Math.max(1, dv.getInt16(40 + d * 2, le));
+      totalVoxels *= BigInt(dimVal);
+    }
     if (nx > 4096 || ny > 4096 || nz > 4096) {
       throw new Error(`Unreasonable NIfTI-1 dimensions (${nx}×${ny}×${nz}).`);
     }
@@ -219,9 +437,17 @@ export function parseNiftiHeader(bytes: Uint8Array): ParsedNiftiHeader {
     }
 
     const qfac = dv.getFloat32(76, le);
-    const px = Math.abs(dv.getFloat32(80, le)) || 1;
-    const py = Math.abs(dv.getFloat32(84, le)) || 1;
-    const pz = Math.abs(dv.getFloat32(88, le)) || 1;
+    const rawPx = dv.getFloat32(80, le);
+    const rawPy = dv.getFloat32(84, le);
+    const rawPz = dv.getFloat32(88, le);
+    const pixdimInvalid = (
+      !Number.isFinite(rawPx) || rawPx <= 0
+      || !Number.isFinite(rawPy) || rawPy <= 0
+      || !Number.isFinite(rawPz) || rawPz <= 0
+    );
+    const px = Number.isFinite(rawPx) && rawPx !== 0 ? Math.abs(rawPx) : 1;
+    const py = Number.isFinite(rawPy) && rawPy !== 0 ? Math.abs(rawPy) : 1;
+    const pz = Number.isFinite(rawPz) && rawPz !== 0 ? Math.abs(rawPz) : 1;
     const spatialUnits = bytes[123] & 0x07;
 
     const rawSlope = dv.getFloat32(112, le);
@@ -232,30 +458,37 @@ export function parseNiftiHeader(bytes: Uint8Array): ParsedNiftiHeader {
 
     const qformCode = dv.getInt16(252, le);
     const sformCode = dv.getInt16(254, le);
-    let affine: ParsedNiftiHeader["affine"];
-    let rasMap: ParsedNiftiHeader["rasMap"];
+    const qfacInvalid = qformCode > 0 && (qfac !== 0 && qfac !== 1 && qfac !== -1);
+    let sformMat: [number, number, number, number][] | undefined;
     if (sformCode > 0) {
-      const mat: [number, number, number, number][] = [
+      sformMat = [
         [dv.getFloat32(280, le), dv.getFloat32(284, le), dv.getFloat32(288, le), dv.getFloat32(292, le)],
         [dv.getFloat32(296, le), dv.getFloat32(300, le), dv.getFloat32(304, le), dv.getFloat32(308, le)],
         [dv.getFloat32(312, le), dv.getFloat32(316, le), dv.getFloat32(320, le), dv.getFloat32(324, le)],
       ];
-      if (mat.every((row) => row.every((v) => Number.isFinite(v)))) {
-        affine = mat;
-        rasMap = deriveRasMap(mat);
-      }
-    } else if (qformCode > 0) {
+    }
+    let qformMat: [number, number, number, number][] | undefined;
+    if (qformCode > 0 && !pixdimInvalid && !qfacInvalid) {
       const qb = dv.getFloat32(256, le);
       const qc = dv.getFloat32(260, le);
       const qd = dv.getFloat32(264, le);
       const qx = dv.getFloat32(268, le);
       const qy = dv.getFloat32(272, le);
       const qz = dv.getFloat32(276, le);
-      if ([qb, qc, qd, qx, qy, qz].every((v) => Number.isFinite(v))) {
-        affine = qformAffine(qb, qc, qd, qx, qy, qz, qfac, px, py, pz);
-        rasMap = deriveRasMap(affine);
+      const qNormSq = qb * qb + qc * qc + qd * qd;
+      if ([qb, qc, qd, qx, qy, qz].every((v) => Number.isFinite(v)) && Number.isFinite(qNormSq) && qNormSq <= 1) {
+        qformMat = qformAffine(qb, qc, qd, qx, qy, qz, qfac, px, py, pz);
       }
     }
+    const sel = selectNiftiAffine({
+      qformCode,
+      sformCode,
+      qform: qformMat,
+      sform: sformMat,
+      dims: [nx, ny, nz],
+      spatialUnits,
+      pixdim: [px, py, pz],
+    });
 
     return {
       version: 1,
@@ -265,6 +498,8 @@ export function parseNiftiHeader(bytes: Uint8Array): ParsedNiftiHeader {
       ny,
       nz,
       nt,
+      ndim,
+      totalVoxels,
       datatype,
       bitpix,
       bytesPerVoxel,
@@ -273,8 +508,15 @@ export function parseNiftiHeader(bytes: Uint8Array): ParsedNiftiHeader {
       spatialUnits,
       slope,
       inter,
-      affine,
-      rasMap,
+      qformCode,
+      sformCode,
+      affineSource: sel.affineSource,
+      xformCode: sel.xformCode,
+      qformSformDiscrepancy: sel.discrepancy,
+      pixdimInvalid: pixdimInvalid || undefined,
+      qfacInvalid: qfacInvalid || undefined,
+      affine: sel.affine,
+      rasMap: sel.rasMap,
     };
   }
 
@@ -320,6 +562,12 @@ export function parseNiftiHeader(bytes: Uint8Array): ParsedNiftiHeader {
   const ny = safeBigIntToNumber(nyBig, "dim[2]", 1n, 4096n);
   const nz = safeBigIntToNumber(nzBig, "dim[3]", 1n, 4096n);
   const nt = safeBigIntToNumber(ntBig, "dim[4]", 1n, 1_000_000n);
+  let totalVoxels = BigInt(nx) * BigInt(ny) * BigInt(nz) * BigInt(nt);
+  for (let d = 5; d <= ndim; d++) {
+    const dimBig = dv.getBigInt64(16 + d * 8, le);
+    const dimVal = safeBigIntToNumber(dimBig <= 0n ? 1n : dimBig, `dim[${d}]`, 1n, 1_000_000n);
+    totalVoxels *= BigInt(dimVal);
+  }
 
   const frameBytesBig = BigInt(nx) * BigInt(ny) * BigInt(nz) * BigInt(bytesPerVoxel);
   if (frameBytesBig <= 0n || frameBytesBig > BigInt(MAX_FRAME0_BYTES)) {
@@ -342,9 +590,17 @@ export function parseNiftiHeader(bytes: Uint8Array): ParsedNiftiHeader {
   }
 
   const qfac = dv.getFloat64(104, le);
-  const px = Math.abs(dv.getFloat64(112, le)) || 1;
-  const py = Math.abs(dv.getFloat64(120, le)) || 1;
-  const pz = Math.abs(dv.getFloat64(128, le)) || 1;
+  const rawPx = dv.getFloat64(112, le);
+  const rawPy = dv.getFloat64(120, le);
+  const rawPz = dv.getFloat64(128, le);
+  const pixdimInvalid = (
+    !Number.isFinite(rawPx) || rawPx <= 0
+    || !Number.isFinite(rawPy) || rawPy <= 0
+    || !Number.isFinite(rawPz) || rawPz <= 0
+  );
+  const px = Number.isFinite(rawPx) && rawPx !== 0 ? Math.abs(rawPx) : 1;
+  const py = Number.isFinite(rawPy) && rawPy !== 0 ? Math.abs(rawPy) : 1;
+  const pz = Number.isFinite(rawPz) && rawPz !== 0 ? Math.abs(rawPz) : 1;
   const spatialUnits = dv.getInt32(500, le) & 0x07;
 
   const rawSlope = dv.getFloat64(176, le);
@@ -355,30 +611,37 @@ export function parseNiftiHeader(bytes: Uint8Array): ParsedNiftiHeader {
 
   const qformCode = dv.getInt32(344, le);
   const sformCode = dv.getInt32(348, le);
-  let affine: ParsedNiftiHeader["affine"];
-  let rasMap: ParsedNiftiHeader["rasMap"];
+  const qfacInvalid = qformCode > 0 && (qfac !== 0 && qfac !== 1 && qfac !== -1);
+  let sformMat: [number, number, number, number][] | undefined;
   if (sformCode > 0) {
-    const mat: [number, number, number, number][] = [
+    sformMat = [
       [dv.getFloat64(400, le), dv.getFloat64(408, le), dv.getFloat64(416, le), dv.getFloat64(424, le)],
       [dv.getFloat64(432, le), dv.getFloat64(440, le), dv.getFloat64(448, le), dv.getFloat64(456, le)],
       [dv.getFloat64(464, le), dv.getFloat64(472, le), dv.getFloat64(480, le), dv.getFloat64(488, le)],
     ];
-    if (mat.every((row) => row.every((v) => Number.isFinite(v)))) {
-      affine = mat;
-      rasMap = deriveRasMap(mat);
-    }
-  } else if (qformCode > 0) {
+  }
+  let qformMat: [number, number, number, number][] | undefined;
+  if (qformCode > 0 && !pixdimInvalid && !qfacInvalid) {
     const qb = dv.getFloat64(352, le);
     const qc = dv.getFloat64(360, le);
     const qd = dv.getFloat64(368, le);
     const qx = dv.getFloat64(376, le);
     const qy = dv.getFloat64(384, le);
     const qz = dv.getFloat64(392, le);
-    if ([qb, qc, qd, qx, qy, qz].every((v) => Number.isFinite(v))) {
-      affine = qformAffine(qb, qc, qd, qx, qy, qz, qfac, px, py, pz);
-      rasMap = deriveRasMap(affine);
+    const qNormSq = qb * qb + qc * qc + qd * qd;
+    if ([qb, qc, qd, qx, qy, qz].every((v) => Number.isFinite(v)) && Number.isFinite(qNormSq) && qNormSq <= 1) {
+      qformMat = qformAffine(qb, qc, qd, qx, qy, qz, qfac, px, py, pz);
     }
   }
+  const sel = selectNiftiAffine({
+    qformCode,
+    sformCode,
+    qform: qformMat,
+    sform: sformMat,
+    dims: [nx, ny, nz],
+    spatialUnits,
+    pixdim: [px, py, pz],
+  });
 
   return {
     version: 2,
@@ -388,6 +651,8 @@ export function parseNiftiHeader(bytes: Uint8Array): ParsedNiftiHeader {
     ny,
     nz,
     nt,
+    ndim,
+    totalVoxels,
     datatype,
     bitpix,
     bytesPerVoxel,
@@ -396,8 +661,15 @@ export function parseNiftiHeader(bytes: Uint8Array): ParsedNiftiHeader {
     spatialUnits,
     slope,
     inter,
-    affine,
-    rasMap,
+    qformCode,
+    sformCode,
+    affineSource: sel.affineSource,
+    xformCode: sel.xformCode,
+    qformSformDiscrepancy: sel.discrepancy,
+    pixdimInvalid: pixdimInvalid || undefined,
+    qfacInvalid: qfacInvalid || undefined,
+    affine: sel.affine,
+    rasMap: sel.rasMap,
   };
 }
 

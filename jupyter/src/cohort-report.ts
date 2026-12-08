@@ -249,6 +249,7 @@ export function buildCohortReportHtml(
           "Fs (Hz)",
           "Dur / Span (s)",
           "Events",
+          "BAD Segs (s)",
           "Trial Types",
           "QC",
           "Included",
@@ -308,6 +309,9 @@ export function buildCohortReportHtml(
                     : fmtNum(r.eegRecordedDurationSec, 1))
                 : "n/a",
               r.eegEventCount !== undefined ? String(r.eegEventCount) : "n/a",
+              r.eegBadSegments !== undefined
+                ? `${r.eegBadSegments} (${fmtNum(r.eegBadSegmentSec ?? 0, 1)}s)`
+                : "n/a",
               r.eegTrialTypes || "—",
               r.qcStatus,
               r.included ? "yes" : "no",

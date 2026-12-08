@@ -55,7 +55,6 @@ import type { ModuleInfo, ModuleSystem } from "../container/modules.ts";
 import type { Build, ContainerRuntime } from "../container/runtime.ts";
 import { countingFetch, type TrafficStats } from "../container/traffic.ts";
 import type { DiskCache } from "../cvmfs/cache.ts";
-import { buildSanitizedDiagnosticsReport, formatDiagnosticsLines, probeWebGpuMainThread } from "../diagnostics.ts";
 import { ensureIsolation } from "../isolation.ts";
 import { LocalMemoryFs } from "../storage/memory-fs.ts";
 import { installPreloadRecovery } from "../preload-recovery.ts";
@@ -713,6 +712,7 @@ const bridge: NeurodeskBridge = {
   },
 
   async diagnostics() {
+    const { buildSanitizedDiagnosticsReport, formatDiagnosticsLines, probeWebGpuMainThread } = await import("../diagnostics.ts");
     const [storage, webgpu] = await Promise.all([
       getStorageSummary(repository, opfs, activeDiskCache),
       probeWebGpuMainThread(),
@@ -1226,10 +1226,12 @@ const bridge: NeurodeskBridge = {
     const argv = buildArgv(descriptor, values);
     const declared = resolveOutputs(descriptor, values);
     const nonStdoutDeclared = declared.filter((o) => o.kind !== "stdout" && Boolean(o.path));
+    const hasStdoutOutput = descriptor["output-files"].some((o) => o.kind === "stdout");
+    const hasUnconditionalFileOutput = descriptor["output-files"].some((o) => o.kind !== "stdout" && !o.when);
     if (
       options?.stageOutputs &&
-      descriptor["output-files"].some((o) => o.kind !== "stdout") &&
-      nonStdoutDeclared.length === 0
+      nonStdoutDeclared.length === 0 &&
+      (hasUnconditionalFileOutput || !hasStdoutOutput)
     ) {
       throw new Error(`Refusing to run unstaged batch step "${descriptor.name}" without a declared output path.`);
     }
@@ -1319,11 +1321,17 @@ const bridge: NeurodeskBridge = {
       if (inp.type !== "File") continue;
       const raw = values[inp.id];
       if (typeof raw === "string" && raw.trim()) {
-        busyReleases.push(trackBusyPath(raw));
+        busyReleases.push(trackBusyPath(normalizePath(raw.trim())));
+      } else if (Array.isArray(raw)) {
+        for (const item of raw) {
+          if (typeof item === "string" && item.trim()) {
+            busyReleases.push(trackBusyPath(normalizePath(item.trim())));
+          }
+        }
       }
     }
     for (const out of nonStdoutDeclared) {
-      if (out.path) busyReleases.push(trackBusyPath(out.path));
+      if (out.path) busyReleases.push(trackBusyPath(normalizePath(out.path.trim())));
     }
 
     try {

@@ -85,7 +85,7 @@ export function buildCohortAnalysisNotebook(rawConfig: CohortNotebookConfig): {
     "    for k in list(rec.keys()):\n",
     "        if k.startswith('p_'):\n",
     "            rec[k] = unescape_spreadsheet_field(rec[k]) if is_ss else unescape_tsv_field(rec[k])\n",
-    "    for k in ('voxel_count', 'finite_count', 'volume_mm3', 'mean', 'std', 'median', 'iqr', 'min', 'max', 'frames_4d', 'mean_tsnr', 'median_tsnr', 'dvars_median', 'dvars_iqr', 'dvars_spike_count', 'mean_fd_mm', 'max_fd_mm', 'fd_over_0_5mm_pct', 'fd_spike_count', 'dwi_b0_count', 'eeg_channels', 'eeg_bad_channels', 'eeg_sample_rate_hz', 'eeg_recorded_duration_s', 'eeg_total_span_s', 'eeg_events'):\n",
+    "    for k in ('voxel_count', 'finite_count', 'volume_mm3', 'mean', 'std', 'median', 'iqr', 'min', 'max', 'frames_4d', 'mean_tsnr', 'median_tsnr', 'dvars_median', 'dvars_iqr', 'dvars_spike_count', 'mean_fd_mm', 'max_fd_mm', 'fd_over_0_5mm_pct', 'fd_spike_count', 'dwi_b0_count', 'eeg_channels', 'eeg_bad_channels', 'eeg_sample_rate_hz', 'eeg_recorded_duration_s', 'eeg_total_span_s', 'eeg_events', 'eeg_bad_segments', 'eeg_bad_segment_s'):\n",
     "        if k in rec:\n",
     "            rec[k] = to_float(rec[k])\n",
     "    rec['included'] = rec.get('included', '0').strip() == '1'\n",

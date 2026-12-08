@@ -1,20 +1,23 @@
-import { descriptorId, type Descriptor } from "../container/descriptor.ts";
+import { descriptorId, validateDescriptor, type Descriptor } from "../container/descriptor.ts";
 import antsApplyTransformsJson from "./ants-apply-transforms.json" with { type: "json" };
 import antsN4Json from "./ants-n4.json" with { type: "json" };
 import antsSynJson from "./ants-syn.json" with { type: "json" };
 import dcm2niixJson from "./dcm2niix.json" with { type: "json" };
 import dwidenoise2Json from "./dwidenoise2.json" with { type: "json" };
 import fslBetJson from "./fsl-bet.json" with { type: "json" };
+import fslClusterJson from "./fsl-cluster.json" with { type: "json" };
 import fslDtifitJson from "./fsl-dtifit.json" with { type: "json" };
 import fslFastJson from "./fsl-fast.json" with { type: "json" };
 import fslFlirtJson from "./fsl-flirt.json" with { type: "json" };
 import fslFslmathsJson from "./fsl-fslmaths.json" with { type: "json" };
+import fslFslmeantsJson from "./fsl-fslmeants.json" with { type: "json" };
 import fslFslmergeJson from "./fsl-fslmerge.json" with { type: "json" };
 import fslFslreorient2stdJson from "./fsl-fslreorient2std.json" with { type: "json" };
 import fslFslroiJson from "./fsl-fslroi.json" with { type: "json" };
 import fslFslsplitJson from "./fsl-fslsplit.json" with { type: "json" };
 import fslFslstatsJson from "./fsl-fslstats.json" with { type: "json" };
 import fslMcflirtJson from "./fsl-mcflirt.json" with { type: "json" };
+import fslSusanJson from "./fsl-susan.json" with { type: "json" };
 import niftyregAladinJson from "./niftyreg-aladin.json" with { type: "json" };
 import niimathJson from "./niimath.json" with { type: "json" };
 import pydefaceJson from "./pydeface.json" with { type: "json" };
@@ -32,6 +35,9 @@ export const TOOL_DESCRIPTORS: readonly Descriptor[] = [
   fslFslroiJson,
   fslFslsplitJson,
   fslFslstatsJson,
+  fslFslmeantsJson,
+  fslClusterJson,
+  fslSusanJson,
   fslMcflirtJson,
   fslDtifitJson,
   synthstripJson,
@@ -44,7 +50,9 @@ export const TOOL_DESCRIPTORS: readonly Descriptor[] = [
   dcm2niixJson,
 ].map((raw) => {
   const d = raw as unknown as Descriptor;
-  return { ...d, id: descriptorId(d) };
+  const normalized: Descriptor = { ...d, id: descriptorId(d) };
+  validateDescriptor(normalized);
+  return normalized;
 });
 
 /** Lookup a descriptor by its stable `id` (or legacy display `name`). */

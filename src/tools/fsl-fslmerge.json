@@ -1,10 +1,10 @@
 {
   "id": "fsl-fslmerge",
   "name": "fsl fslmerge",
-  "description": "FSL fslmerge: concatenate 3D or 4D NIfTI volumes along time (-t), space (-x/-y/-z), or auto (-a).",
+  "description": "FSL fslmerge: concatenate an arbitrary ordered list of 3D or 4D NIfTI volumes along time (-t), space (-x/-y/-z), or auto (-a).",
   "tool-version": "latest arm64 build",
   "schema-version": "0.5",
-  "command-line": "fslmerge [AXIS] [OUTPUT] [INPUT1] [INPUT2] [INPUT3] [INPUT4] [INPUT5] [INPUT6] [INPUT7] [INPUT8]",
+  "command-line": "fslmerge [AXIS] [OUTPUT] [INPUTS]",
   "container-image": { "type": "neurodesk", "image": "fsl" },
   "inputs": [
     {
@@ -25,65 +25,14 @@
       "output": true
     },
     {
-      "id": "input1",
-      "name": "Input volume 1",
+      "id": "inputs",
+      "name": "Input volumes (ordered list)",
+      "description": "Add two or more NIfTI volumes in the exact order to concatenate.",
       "type": "File",
-      "value-key": "[INPUT1]",
-      "accept": [".nii", ".nii.gz"]
-    },
-    {
-      "id": "input2",
-      "name": "Input volume 2",
-      "type": "File",
-      "value-key": "[INPUT2]",
-      "accept": [".nii", ".nii.gz"]
-    },
-    {
-      "id": "input3",
-      "name": "Input volume 3 (optional)",
-      "type": "File",
-      "value-key": "[INPUT3]",
-      "optional": true,
-      "accept": [".nii", ".nii.gz"]
-    },
-    {
-      "id": "input4",
-      "name": "Input volume 4 (optional)",
-      "type": "File",
-      "value-key": "[INPUT4]",
-      "optional": true,
-      "accept": [".nii", ".nii.gz"]
-    },
-    {
-      "id": "input5",
-      "name": "Input volume 5 (optional)",
-      "type": "File",
-      "value-key": "[INPUT5]",
-      "optional": true,
-      "accept": [".nii", ".nii.gz"]
-    },
-    {
-      "id": "input6",
-      "name": "Input volume 6 (optional)",
-      "type": "File",
-      "value-key": "[INPUT6]",
-      "optional": true,
-      "accept": [".nii", ".nii.gz"]
-    },
-    {
-      "id": "input7",
-      "name": "Input volume 7 (optional)",
-      "type": "File",
-      "value-key": "[INPUT7]",
-      "optional": true,
-      "accept": [".nii", ".nii.gz"]
-    },
-    {
-      "id": "input8",
-      "name": "Input volume 8 (optional)",
-      "type": "File",
-      "value-key": "[INPUT8]",
-      "optional": true,
+      "value-key": "[INPUTS]",
+      "list": true,
+      "min-list-entries": 2,
+      "max-list-entries": 64,
       "accept": [".nii", ".nii.gz"]
     }
   ],

@@ -8,6 +8,7 @@ import {
   type BridgeResolvedOutput,
   type BridgeToolDescriptor,
   type BridgeToolInput,
+  type BridgeToolValue,
 } from "./bridge";
 import {
   encodePipelineFragment,
@@ -50,7 +51,7 @@ interface StepBinding {
 interface PipelineStep {
   stepId: string;
   descriptorId: string;
-  values: Record<string, string | number | boolean | undefined>;
+  values: Record<string, BridgeToolValue>;
   bindings: Record<string, StepBinding>;
   status: "idle" | "running" | "done" | "error" | "cancelled";
   lastBuild?: string;
@@ -192,7 +193,7 @@ const TEMPLATES: PipelineTemplate[] = [
 interface CompiledStep {
   step: PipelineStep;
   descriptor: BridgeToolDescriptor;
-  effectiveValues: Record<string, string | number | boolean | undefined>;
+  effectiveValues: Record<string, BridgeToolValue>;
   argv: string[];
   outputs: BridgeResolvedOutput[];
   errors: string[];
@@ -808,8 +809,39 @@ export class PipelineBuilderWidget extends Widget {
         continue;
       }
 
-      const effectiveValues: Record<string, string | number | boolean | undefined> = { ...step.values };
+      const effectiveValues: Record<string, BridgeToolValue> = { ...step.values };
       for (const inp of descriptor.inputs) {
+        if (inp.list) {
+          const baseList = Array.isArray(step.values[inp.id])
+            ? [...(step.values[inp.id] as readonly string[])]
+            : [];
+          // Resolve indexed list bindings `"<inp.id>[<idx>]"` in exact slot order.
+          let maxSlot = baseList.length - 1;
+          for (const key of Object.keys(step.bindings)) {
+            const m = new RegExp(`^${inp.id.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\[(\\d+)\\]$`).exec(key);
+            if (m) maxSlot = Math.max(maxSlot, Number(m[1]));
+          }
+          if (maxSlot >= 0) {
+            const resolvedList: string[] = [];
+            for (let slot = 0; slot <= maxSlot; slot++) {
+              const slotBinding = step.bindings[`${inp.id}[${slot}]`];
+              if (slotBinding) {
+                const priorList = upstreamOutputs.get(slotBinding.fromStepId);
+                const target = priorList?.find((o) => o.id === slotBinding.outputId && o.kind !== "stdout" && o.path);
+                if (!target) {
+                  errors.push(`Input "${inp.name}[${slot + 1}]" references unavailable output (${slotBinding.fromStepId}.${slotBinding.outputId}).`);
+                } else {
+                  resolvedList.push(target.path);
+                }
+              } else {
+                const rawItem = (baseList[slot] ?? "").trim();
+                if (rawItem) resolvedList.push(rawItem);
+              }
+            }
+            effectiveValues[inp.id] = resolvedList;
+          }
+          continue;
+        }
         const binding = step.bindings[inp.id];
         if (!binding) continue;
         const priorList = upstreamOutputs.get(binding.fromStepId);
@@ -1006,6 +1038,95 @@ export class PipelineBuilderWidget extends Widget {
       });
       wrap.append(cb, document.createTextNode(inp["command-line-flag"] || inp.name));
       box.append(wrap);
+      return box;
+    }
+
+    if (inp.type === "File" && inp.list) {
+      const currentList: string[] = Array.isArray(step.values[inp.id])
+        ? [...(step.values[inp.id] as readonly string[])]
+        : [];
+      step.values[inp.id] = currentList;
+      const compatFiles = this._workspaceItems.filter((item) => {
+        if (!inp.accept?.length) return true;
+        return !item.dir && inp.accept.some((ext) => item.path.toLowerCase().endsWith(ext.toLowerCase()));
+      });
+      const compatUpstream = upstreamPool.filter((u) => {
+        if (!inp.accept?.length) return true;
+        return inp.accept.some((ext) => u.output.path.toLowerCase().endsWith(ext.toLowerCase()));
+      });
+      const addRow = document.createElement("div");
+      addRow.style.cssText = "display:flex;gap:4px;";
+      const sel = document.createElement("select");
+      sel.setAttribute("aria-label", `${step.stepId} ${inp.name}`);
+      sel.style.cssText = `${FIELD_CSS}flex:1;`;
+      sel.disabled = this._running;
+      sel.append(new Option("— Add file or step output —", ""));
+      if (compatUpstream.length) {
+        const og = document.createElement("optgroup");
+        og.label = "From earlier step";
+        for (const u of compatUpstream) {
+          og.append(new Option(`Step ${u.stepIdx + 1} (${u.stepName}): ${u.output.name}`, `bind:${u.stepId}:${u.output.id}`));
+        }
+        sel.append(og);
+      }
+      if (compatFiles.length) {
+        const og = document.createElement("optgroup");
+        og.label = "Workspace /data";
+        for (const f of compatFiles) {
+          og.append(new Option(f.path, `file:${f.path}`));
+        }
+        sel.append(og);
+      }
+      const addBtn = document.createElement("button");
+      addBtn.type = "button";
+      addBtn.textContent = "+";
+      addBtn.disabled = this._running;
+      addBtn.style.cssText = BTN_CSS;
+      addBtn.addEventListener("click", () => {
+        if (!sel.value) return;
+        const nextIdx = currentList.length;
+        if (sel.value.startsWith("bind:")) {
+          const [, fromStepId, outputId] = sel.value.split(":");
+          currentList.push("");
+          step.bindings[`${inp.id}[${nextIdx}]`] = { fromStepId, outputId };
+        } else {
+          currentList.push(sel.value.slice(5));
+        }
+        step.values[inp.id] = [...currentList];
+        this._render();
+      });
+      addRow.append(sel, addBtn);
+      box.append(addRow);
+      for (let idx = 0; idx < currentList.length; idx++) {
+        const row = document.createElement("div");
+        row.style.cssText = "display:flex;align-items:center;gap:4px;font-size:11px;margin-top:2px;";
+        const slotBind = step.bindings[`${inp.id}[${idx}]`];
+        const sp = document.createElement("span");
+        sp.style.cssText = "flex:1;font-family:var(--jp-code-font-family);word-break:break-all;";
+        sp.textContent = slotBind
+          ? `${idx + 1}. ← ${slotBind.fromStepId}.${slotBind.outputId}`
+          : `${idx + 1}. ${currentList[idx]}`;
+        const rm = document.createElement("button");
+        rm.type = "button";
+        rm.textContent = "×";
+        rm.disabled = this._running;
+        rm.style.cssText = "padding:0 4px;cursor:pointer;font-size:11px;";
+        rm.addEventListener("click", () => {
+          currentList.splice(idx, 1);
+          // Re-index any slot bindings for this list input after removal.
+          const oldLen = currentList.length + 1;
+          for (let j = idx; j < oldLen - 1; j++) {
+            const nextB = step.bindings[`${inp.id}[${j + 1}]`];
+            if (nextB) step.bindings[`${inp.id}[${j}]`] = nextB;
+            else delete step.bindings[`${inp.id}[${j}]`];
+          }
+          delete step.bindings[`${inp.id}[${oldLen - 1}]`];
+          step.values[inp.id] = [...currentList];
+          this._render();
+        });
+        row.append(sp, rm);
+        box.append(row);
+      }
       return box;
     }
 

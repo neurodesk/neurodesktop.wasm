@@ -267,6 +267,37 @@ export function fftRadix2(re: Float64Array, im: Float64Array): void {
 }
 
 /**
+ * Determines the power-of-2 Welch `nperseg` from contiguous finite runs BEFORE optional
+ * `BAD_*` masking so toggling bad-segment exclusion never silently shifts frequency resolution `df`.
+ */
+export function chooseWelchNperseg(
+  segments: readonly Float64Array[],
+  fs: number,
+  requestedNperseg?: number,
+): number {
+  if (!(fs > 0)) return 0;
+  let maxRunLen = 0;
+  for (const seg of segments) {
+    let i = 0;
+    while (i < seg.length) {
+      if (!Number.isFinite(seg[i])) {
+        i++;
+        continue;
+      }
+      const start = i;
+      while (i < seg.length && Number.isFinite(seg[i])) i++;
+      if (i - start > maxRunLen) maxRunLen = i - start;
+    }
+  }
+  if (maxRunLen < 32) return 0;
+  const defaultTarget = Math.min(2048, Math.max(64, 1 << Math.round(Math.log2(Math.max(64, fs * 2)))));
+  const target = requestedNperseg && requestedNperseg >= 32 ? requestedNperseg : defaultTarget;
+  let nperseg = 1;
+  while ((nperseg << 1) <= Math.min(target, maxRunLen)) nperseg <<= 1;
+  return nperseg;
+}
+
+/**
  * Computes one-sided Welch power spectral density (µV²/Hz and dB) across one or more
  * disjoint signal segments, never spanning gaps or non-finite samples.
  * Matches `scipy.signal.welch(x, fs=fs, window='hann', nperseg=nperseg, noverlap=nperseg//2,
@@ -326,10 +357,41 @@ export function computeWelchPsd(
   }
 
   // Pick a power-of-2 segment length (default ~2 s of data for ~0.5 Hz resolution, clamped to [64, 2048]).
+  // When `requestedNperseg` is provided (e.g. locked pre-masking nperseg), keep nperseg fixed so Δf
+  // never shifts silently after BAD_* masking; report insufficientData if no clean run fits it.
   const defaultTarget = Math.min(2048, Math.max(64, 1 << Math.round(Math.log2(Math.max(64, fs * 2)))));
-  const target = requestedNperseg && requestedNperseg >= 32 ? requestedNperseg : defaultTarget;
   let nperseg = 1;
-  while ((nperseg << 1) <= Math.min(target, maxRunLen)) nperseg <<= 1;
+  if (requestedNperseg && requestedNperseg >= 32) {
+    while ((nperseg << 1) <= requestedNperseg) nperseg <<= 1;
+    if (maxRunLen < nperseg) {
+      return {
+        freqs: new Float64Array(0),
+        psd: new Float64Array(0),
+        db: new Float64Array(0),
+        df: 0,
+        nperseg: 0,
+        segmentCount: 0,
+        fs,
+        insufficientData: true,
+        reason: `No contiguous clean segment is long enough for locked Welch nperseg=${nperseg} (longest clean run: ${maxRunLen} samples).`,
+      };
+    }
+  } else {
+    while ((nperseg << 1) <= Math.min(defaultTarget, maxRunLen)) nperseg <<= 1;
+  }
+  if (nperseg < 32) {
+    return {
+      freqs: new Float64Array(0),
+      psd: new Float64Array(0),
+      db: new Float64Array(0),
+      df: 0,
+      nperseg: 0,
+      segmentCount: 0,
+      fs,
+      insufficientData: true,
+      reason: "No contiguous clean segment is long enough for Welch PSD.",
+    };
+  }
 
   // Periodic Hann window matching scipy.signal.get_window("hann", nperseg, fftbins=True)
   const win = new Float64Array(nperseg);
@@ -1141,7 +1203,7 @@ export class LosslessBidsEventsModel {
   readonly hadTrailingNewline: boolean;
   readonly onsetIdx: number;
   readonly durationIdx: number;
-  readonly labelIdx: number;
+  labelIdx: number;
   readonly readOnlyReason?: string;
 
   private _rows: LosslessBidsEventRow[] = [];
@@ -1326,11 +1388,29 @@ export class LosslessBidsEventsModel {
     return out;
   }
 
+  private _ensureLabelColumn(): void {
+    if (this.labelIdx >= 0) return;
+    this.labelIdx = this.headers.length;
+    this.headers.push("trial_type");
+    for (const r of this._rows) {
+      if (r.rawLine === "" && r.cols.length === 0) continue;
+      const wasRagged = r.cols.length < this.labelIdx;
+      while (r.cols.length < this.labelIdx) r.cols.push("n/a");
+      r.cols.push("n/a");
+      if (r.rawLine !== undefined) {
+        r.rawLine = wasRagged ? r.cols.join("\t") : `${r.rawLine}\tn/a`;
+      }
+    }
+  }
+
   addEvent(onsetSec: number, durationSec: number, label: string): number {
     if (!this.canSave) throw new Error(this.readOnlyReason);
     if (!Number.isFinite(onsetSec) || onsetSec < 0) throw new Error("Event onset must be a finite non-negative number.");
     const safeDur = Number.isFinite(durationSec) && durationSec >= 0 ? durationSec : 0;
     const safeLabel = sanitizeTsvCell(label);
+    if (this.labelIdx < 0 && safeLabel && safeLabel !== "n/a") {
+      this._ensureLabelColumn();
+    }
 
     const cols = new Array<string>(this.headers.length).fill("n/a");
     cols[this.onsetIdx] = Number(onsetSec.toFixed(4)).toString();
@@ -1355,6 +1435,13 @@ export class LosslessBidsEventsModel {
     if (!this.canSave) throw new Error(this.readOnlyReason);
     const row = this._rows.find((r) => r.id === id);
     if (!row || !row.editable) return false;
+
+    if (patch.label !== undefined) {
+      const lblPre = sanitizeTsvCell(patch.label);
+      if (this.labelIdx < 0 && lblPre && lblPre !== "n/a") {
+        this._ensureLabelColumn();
+      }
+    }
 
     const nextCols = row.cols.slice();
     while (nextCols.length < this.headers.length) nextCols.push("n/a");
@@ -1758,6 +1845,7 @@ export interface ErpResult {
   totalEvents: number;
   acceptedEpochs: number;
   rejectedArtifact: number;
+  rejectedBad: number;
   skippedBoundary: number;
   truncated: boolean;
   peakLatencyMs: number;
@@ -1778,7 +1866,7 @@ export interface ErpResult {
 export function computeErpAverage(
   epochs: readonly Float64Array[],
   opts: ErpOptions,
-  counts: { totalEvents?: number; skippedBoundary?: number; truncated?: boolean } = {},
+  counts: { totalEvents?: number; skippedBoundary?: number; rejectedBad?: number; truncated?: boolean } = {},
 ): ErpResult {
   const fs = opts.fs;
   const preSec = Number.isFinite(opts.preSec) && (opts.preSec ?? 0) >= 0 ? (opts.preSec ?? 0.2) : 0.2;
@@ -1789,8 +1877,12 @@ export function computeErpAverage(
   const nSamples = fs > 0 ? nPre + nPost + 1 : 0;
 
   let skippedBoundary = Math.max(0, counts.skippedBoundary ?? 0);
+  const rejectedBad = Math.max(0, counts.rejectedBad ?? 0);
   const truncated = Boolean(counts.truncated);
-  const totalEvents = Math.max(epochs.length + skippedBoundary, counts.totalEvents ?? epochs.length + skippedBoundary);
+  const totalEvents = Math.max(
+    epochs.length + skippedBoundary + rejectedBad,
+    counts.totalEvents ?? epochs.length + skippedBoundary + rejectedBad,
+  );
 
   const emptyResult = (reason: string, rejectedArtifact = 0): ErpResult => ({
     available: false,
@@ -1806,6 +1898,7 @@ export function computeErpAverage(
     totalEvents,
     acceptedEpochs: 0,
     rejectedArtifact,
+    rejectedBad,
     skippedBoundary,
     truncated,
     peakLatencyMs: 0,
@@ -1878,9 +1971,10 @@ export function computeErpAverage(
   }
 
   if (acceptedEpochs === 0) {
+    const badPart = rejectedBad > 0 ? `, ${rejectedBad} BAD-segment` : "";
     const detail = totalEvents === 0
       ? "No matching events found for ERP averaging."
-      : `0/${totalEvents} epochs accepted (${rejectedArtifact} rejected > ${rejectUv} µV, ${skippedBoundary} out-of-bounds/discontinuous).`;
+      : `0/${totalEvents} epochs accepted (${rejectedArtifact} rejected > ${rejectUv} µV${badPart}, ${skippedBoundary} out-of-bounds/discontinuous).`;
     return emptyResult(detail, rejectedArtifact);
   }
 
@@ -1919,6 +2013,7 @@ export function computeErpAverage(
     totalEvents,
     acceptedEpochs,
     rejectedArtifact,
+    rejectedBad,
     skippedBoundary,
     truncated,
     peakLatencyMs: timesMs[peakIdx] ?? 0,
@@ -2024,6 +2119,7 @@ export interface JointMultiChannelErpResult {
   totalEvents: number;
   acceptedEpochs: number;
   rejectedArtifact: number;
+  rejectedBad: number;
   skippedBoundary: number;
   truncated: boolean;
   /** Map from channel label -> averaged ERP waveform (µV) over the exact same jointly accepted epochs. */
@@ -2039,7 +2135,7 @@ export interface JointMultiChannelErpResult {
 export function computeJointMultiChannelErp(
   channelEpochs: readonly { label: string; epochs: readonly (Float64Array | undefined)[] }[],
   opts: ErpOptions,
-  counts: { totalEvents?: number; skippedBoundary?: number; truncated?: boolean } = {},
+  counts: { totalEvents?: number; skippedBoundary?: number; rejectedBad?: number; truncated?: boolean } = {},
 ): JointMultiChannelErpResult {
   const fs = opts.fs;
   const preSec = Number.isFinite(opts.preSec) && (opts.preSec ?? 0) >= 0 ? (opts.preSec ?? 0.2) : 0.2;
@@ -2051,8 +2147,12 @@ export function computeJointMultiChannelErp(
 
   const eventCount = channelEpochs.length > 0 ? channelEpochs[0].epochs.length : 0;
   let skippedBoundary = Math.max(0, counts.skippedBoundary ?? 0);
+  const rejectedBad = Math.max(0, counts.rejectedBad ?? 0);
   const truncated = Boolean(counts.truncated);
-  const totalEvents = Math.max(eventCount + skippedBoundary, counts.totalEvents ?? eventCount + skippedBoundary);
+  const totalEvents = Math.max(
+    eventCount + skippedBoundary + rejectedBad,
+    counts.totalEvents ?? eventCount + skippedBoundary + rejectedBad,
+  );
 
   const empty = (reason: string, rejectedArtifact = 0): JointMultiChannelErpResult => ({
     available: false,
@@ -2066,6 +2166,7 @@ export function computeJointMultiChannelErp(
     totalEvents,
     acceptedEpochs: 0,
     rejectedArtifact,
+    rejectedBad,
     skippedBoundary,
     truncated,
     channelMeansUv: new Map(),
@@ -2180,6 +2281,7 @@ export function computeJointMultiChannelErp(
     totalEvents,
     acceptedEpochs,
     rejectedArtifact,
+    rejectedBad,
     skippedBoundary,
     truncated,
     channelMeansUv,
@@ -2489,6 +2591,512 @@ export function formatErpCsv(
       lines.push([chField, condAField, condBField, lat, meanA, semA, meanB, semB, diffMean, diffSem].join(","));
     } else {
       lines.push([chField, condAField, lat, meanA, semA].join(","));
+    }
+  }
+  return `${lines.join("\r\n")}\r\n`;
+}
+
+// ---------------------------------------------------------------------------
+// BIDS/MNE BAD_* Artifact Interval Masking (Wave O2)
+// ---------------------------------------------------------------------------
+
+export interface BadTimeInterval {
+  startSec: number;
+  endSec: number;
+}
+
+/**
+ * Matches BIDS/MNE bad-segment annotations (`BAD`, `BAD_artifact`, `BAD_muscle`, etc., case-insensitive).
+ */
+export function isBadEventLabel(label: string): boolean {
+  return /^bad/i.test(label.trim());
+}
+
+/**
+ * Extracts and unions half-open `[onset, onset + duration)` bad intervals from events whose
+ * label matches `isBadEventLabel` and whose duration is strictly positive (`durationSec > 0`).
+ * Optionally clips to `[clipBounds.startSec, clipBounds.endSec]` and merges adjacent/overlapping
+ * intervals within `1e-4 s`.
+ */
+export function extractBadIntervals(
+  events: readonly Pick<ParsedBidsEvent, "onsetSec" | "durationSec" | "label">[],
+  clipBounds?: { startSec: number; endSec: number },
+): BadTimeInterval[] {
+  const raw: BadTimeInterval[] = [];
+  for (const ev of events) {
+    if (!isBadEventLabel(ev.label)) continue;
+    if (!Number.isFinite(ev.onsetSec) || !Number.isFinite(ev.durationSec) || ev.durationSec <= 0) continue;
+    let s = ev.onsetSec;
+    let e = ev.onsetSec + ev.durationSec;
+    if (clipBounds) {
+      s = Math.max(s, clipBounds.startSec);
+      e = Math.min(e, clipBounds.endSec);
+    }
+    if (e > s) raw.push({ startSec: s, endSec: e });
+  }
+  if (raw.length <= 1) return raw;
+  raw.sort((a, b) => a.startSec - b.startSec || a.endSec - b.endSec);
+  const merged: BadTimeInterval[] = [{ ...raw[0] }];
+  for (let i = 1; i < raw.length; i++) {
+    const prev = merged[merged.length - 1];
+    if (raw[i].startSec <= prev.endSec + 1e-4) {
+      if (raw[i].endSec > prev.endSec) prev.endSec = raw[i].endSec;
+    } else {
+      merged.push({ ...raw[i] });
+    }
+  }
+  return merged;
+}
+
+/** Total union duration (seconds) of merged `BadTimeInterval`s. */
+export function computeBadIntervalsDurationSec(intervals: readonly BadTimeInterval[]): number {
+  let total = 0;
+  for (const iv of intervals) {
+    if (Number.isFinite(iv.startSec) && Number.isFinite(iv.endSec) && iv.endSec > iv.startSec) {
+      total += iv.endSec - iv.startSec;
+    }
+  }
+  return total;
+}
+
+/**
+ * MNE-aligned post-filter masking: clones contiguous filtered segments and sets any sample
+ * whose timestamp `startSec + idx / fs` falls inside any half-open `[b.startSec, b.endSec)`
+ * bad interval to `NaN`, preserving EDF+D gaps and sample indices.
+ */
+export function maskSegmentsWithBadIntervals(
+  segments: readonly StftSegmentInput[],
+  fs: number,
+  badIntervals: readonly BadTimeInterval[],
+): { segments: StftSegmentInput[]; maskedSamples: number } {
+  if (!(fs > 0) || badIntervals.length === 0 || segments.length === 0) {
+    return { segments: segments.map((s) => ({ startSec: s.startSec, values: s.values.slice() })), maskedSamples: 0 };
+  }
+  let maskedSamples = 0;
+  const out: StftSegmentInput[] = segments.map((seg) => {
+    const vals = seg.values.slice();
+    const n = vals.length;
+    if (n === 0) return { startSec: seg.startSec, values: vals };
+    const segEnd = seg.startSec + n / fs;
+    for (const bad of badIntervals) {
+      if (bad.endSec <= seg.startSec || bad.startSec >= segEnd) continue;
+      const i0 = Math.max(0, Math.floor((bad.startSec - seg.startSec) * fs - 1e-9));
+      const i1 = Math.min(n, Math.ceil((bad.endSec - seg.startSec) * fs + 1e-9));
+      for (let i = i0; i < i1; i++) {
+        const t = seg.startSec + i / fs;
+        if (t >= bad.startSec - 1e-9 && t < bad.endSec - 1e-12) {
+          if (Number.isFinite(vals[i])) maskedSamples++;
+          vals[i] = Number.NaN;
+        }
+      }
+    }
+    return { startSec: seg.startSec, values: vals };
+  });
+  return { segments: out, maskedSamples };
+}
+
+/** Returns true iff half-open epoch span `[startSec, endSec)` overlaps any `BAD_*` interval. */
+export function intervalOverlapsBad(
+  startSec: number,
+  endSec: number,
+  badIntervals: readonly BadTimeInterval[],
+): boolean {
+  if (!(endSec > startSec) || badIntervals.length === 0) return false;
+  for (const b of badIntervals) {
+    if (b.startSec < endSec - 1e-9 && b.endSec > startSec + 1e-9) return true;
+  }
+  return false;
+}
+
+// ---------------------------------------------------------------------------
+// Event-Related Spectral Perturbation — ERSP (Wave O2)
+// ---------------------------------------------------------------------------
+
+export interface ErspOptions {
+  fs: number;
+  /** Displayed pre-stimulus duration in seconds (default 0.6 s). */
+  preSec?: number;
+  /** Displayed post-stimulus duration in seconds (default 1.0 s). */
+  postSec?: number;
+  /** Baseline start relative to onset in seconds (default -preSec). */
+  baselineStartSec?: number;
+  /** Baseline end relative to onset in seconds (default -0.05). */
+  baselineEndSec?: number;
+  /** Optional symmetric extra padding samples already prepended/appended to each epoch (`halfWin`). */
+  padSamples?: number;
+  /** Peak-to-peak rejection threshold in µV (`<= 0` disables, default 150). */
+  rejectPeakToPeakUv?: number;
+  /** Optional explicit power-of-2 window length (`nperseg`). */
+  nperseg?: number;
+  /** Maximum frequency in Hz (default 45 Hz, clamped to Nyquist). */
+  maxFreqHz?: number;
+  /** Maximum time columns (default 160, clamped to [16, 200]). */
+  maxCols?: number;
+}
+
+export interface ErspResult {
+  available: boolean;
+  reason?: string;
+  fs: number;
+  preSec: number;
+  postSec: number;
+  baselineStartSec: number;
+  baselineEndSec: number;
+  nperseg: number;
+  hopSamples: number;
+  windowSec: number;
+  dfHz: number;
+  minReliableFreqHz: number;
+  /** Center latencies in milliseconds (`length = nCols`). */
+  timesMs: Float64Array;
+  /** Frequencies in Hz (`length = nFreqs`). */
+  freqsHz: Float64Array;
+  /** Row-major `[col * nFreqs + freqIdx]` total-power ERSP in dB (`10 * log10(P_mean / B_mean)`), `NaN` when baseline <= 1e-24. */
+  erspDbGrid: Float64Array;
+  nCols: number;
+  nFreqs: number;
+  baselineFrameCount: number;
+  minDb: number;
+  maxDb: number;
+  totalEvents: number;
+  acceptedEpochs: number;
+  rejectedArtifact: number;
+  rejectedBad: number;
+  skippedBoundary: number;
+  truncated: boolean;
+}
+
+/**
+ * Chooses a power-of-2 ERSP Hann window (<= 0.5 s, clamped to `[16, 512]`) that is
+ * guaranteed to fit at least 2 full-support baseline frames inside `baselineSpanSec`
+ * across all standard EEG sampling rates (64, 100, 128, 200, 250, 256, 400, 500, 512, 1000+ Hz).
+ */
+export function chooseErspNperseg(
+  fs: number,
+  requestedNperseg?: number,
+  baselineSpanSec = 0.55,
+): number {
+  if (!(fs > 0)) return 64;
+  if (requestedNperseg && requestedNperseg >= 16) {
+    const clamped = Math.max(16, Math.min(512, requestedNperseg));
+    let w = 16;
+    while ((w << 1) <= clamped) w <<= 1;
+    return w;
+  }
+  const hopEst = Math.max(1, Math.round(0.02 * fs));
+  const baseLimit = baselineSpanSec > 0
+    ? Math.floor(baselineSpanSec * fs) - 2 * hopEst
+    : Math.floor(0.5 * fs);
+  const maxTarget = Math.min(512, Math.floor(0.5 * fs), baseLimit > 0 ? baseLimit : Math.floor(0.5 * fs));
+  const clamped = Math.max(16, maxTarget);
+  let w = 16;
+  while ((w << 1) <= clamped) w <<= 1;
+  return w;
+}
+
+/**
+ * Computes baseline-normalized Total-Power Event-Related Spectral Perturbation (ERSP, dB):
+ *   1. Validates finite epochs & peak-to-peak threshold over the full passed epoch array.
+ *   2. Computes periodic-Hann STFT density (`detrend='constant'`, `scaling='density'`) matching
+ *      `scipy.signal.spectrogram(ep, fs=fs, window='hann', nperseg=W, noverlap=W-hop, detrend='constant', scaling='density', mode='psd')`.
+ *   3. Averages linear power across accepted epochs.
+ *   4. Computes baseline power `B(f)` strictly over frames whose FULL window support lies inside
+ *      `[baselineStartSec, baselineEndSec]` (requiring >= 2 baseline frames; zero post-stimulus leakage).
+ *   5. Outputs `10 * log10(P_mean(t, f) / B(f))` with `NaN` wherever `B(f) <= 1e-24` or non-finite.
+ */
+export function computeErsp(
+  epochs: readonly Float64Array[],
+  opts: ErspOptions,
+  counts: { totalEvents?: number; skippedBoundary?: number; rejectedBad?: number; truncated?: boolean } = {},
+): ErspResult {
+  const fs = opts.fs;
+  const preSec = Number.isFinite(opts.preSec) && (opts.preSec ?? 0) > 0 ? opts.preSec! : 0.6;
+  const postSec = Number.isFinite(opts.postSec) && (opts.postSec ?? 0) > 0 ? opts.postSec! : 1.0;
+  const baseStartSec = opts.baselineStartSec !== undefined && Number.isFinite(opts.baselineStartSec)
+    ? opts.baselineStartSec
+    : -preSec;
+  const baseEndSec = opts.baselineEndSec !== undefined && Number.isFinite(opts.baselineEndSec)
+    ? opts.baselineEndSec
+    : Math.min(0, -0.05);
+  const rejectUv = Number.isFinite(opts.rejectPeakToPeakUv) ? Math.max(0, opts.rejectPeakToPeakUv ?? 150) : 150;
+  const nperseg = chooseErspNperseg(fs, opts.nperseg, Math.max(0, baseEndSec - baseStartSec));
+  const padSamples = Math.max(0, Math.floor(opts.padSamples ?? 0));
+  const nPre = fs > 0 ? Math.max(0, Math.round(preSec * fs)) : 0;
+  const nPost = fs > 0 ? Math.max(0, Math.round(postSec * fs)) : 0;
+  const nPreTotal = nPre + padSamples;
+  const expectedLen = fs > 0 ? nPre + nPost + 1 + 2 * padSamples : 0;
+  const windowSec = fs > 0 ? nperseg / fs : 0;
+  const dfHz = fs > 0 ? fs / nperseg : 0;
+  const minReliableFreqHz = windowSec > 0 ? 2 / windowSec : 0;
+
+  let skippedBoundary = Math.max(0, counts.skippedBoundary ?? 0);
+  const rejectedBad = Math.max(0, counts.rejectedBad ?? 0);
+  const truncated = Boolean(counts.truncated);
+  const totalEvents = Math.max(
+    epochs.length + skippedBoundary + rejectedBad,
+    counts.totalEvents ?? epochs.length + skippedBoundary + rejectedBad,
+  );
+
+  const empty = (reason: string, rejectedArtifact = 0, hopSamples = 1): ErspResult => ({
+    available: false,
+    reason,
+    fs,
+    preSec,
+    postSec,
+    baselineStartSec: baseStartSec,
+    baselineEndSec: baseEndSec,
+    nperseg,
+    hopSamples,
+    windowSec,
+    dfHz,
+    minReliableFreqHz,
+    timesMs: new Float64Array(0),
+    freqsHz: new Float64Array(0),
+    erspDbGrid: new Float64Array(0),
+    nCols: 0,
+    nFreqs: 0,
+    baselineFrameCount: 0,
+    minDb: -6,
+    maxDb: 6,
+    totalEvents,
+    acceptedEpochs: 0,
+    rejectedArtifact,
+    rejectedBad,
+    skippedBoundary,
+    truncated,
+  });
+
+  if (!(fs > 0) || expectedLen < nperseg) {
+    return empty(`Epoch length (${expectedLen} samples) is shorter than ERSP window (${nperseg} samples = ${windowSec.toFixed(2)} s).`);
+  }
+
+  const maxCols = Math.max(16, Math.min(200, opts.maxCols ?? 160));
+  const targetHop = Math.max(1, Math.round(0.02 * fs));
+  const availSpan = expectedLen - nperseg;
+  let hop = targetHop;
+  if (Math.floor(availSpan / hop) + 1 > maxCols) {
+    hop = Math.max(1, Math.ceil(availSpan / Math.max(1, maxCols - 1)));
+  }
+
+  const allOffsets: number[] = [];
+  const allStartsSec: number[] = [];
+  const allCentersSec: number[] = [];
+  const allEndsSec: number[] = [];
+  for (let off = 0; off + nperseg <= expectedLen; off += hop) {
+    allOffsets.push(off);
+    allStartsSec.push((off - nPreTotal) / fs);
+    allCentersSec.push((off + nperseg / 2 - nPreTotal) / fs);
+    allEndsSec.push((off + nperseg - nPreTotal) / fs);
+  }
+
+  const baselineIdx: number[] = [];
+  const displayIdx: number[] = [];
+  for (let i = 0; i < allOffsets.length; i++) {
+    if (allStartsSec[i] >= baseStartSec - 1e-9 && allEndsSec[i] <= baseEndSec + 1e-9) {
+      baselineIdx.push(i);
+    }
+    if (allCentersSec[i] >= -preSec - 1e-9 && allCentersSec[i] <= postSec + 1e-9) {
+      displayIdx.push(i);
+    }
+  }
+
+  if (baselineIdx.length < 2) {
+    const neededSec = (nperseg + hop) / fs;
+    return empty(
+      `Need at least 2 full-support baseline frames inside [${(baseStartSec * 1000).toFixed(0)}, ${(baseEndSec * 1000).toFixed(0)}] ms ` +
+      `(window ${(windowSec * 1000).toFixed(0)} ms; require >= ${(neededSec * 1000).toFixed(0)} ms baseline span).`,
+      0,
+      hop,
+    );
+  }
+  if (displayIdx.length < 2) {
+    return empty("Fewer than 2 ERSP time frames fall inside the requested display window.", 0, hop);
+  }
+
+  const maxFreq = Math.min(opts.maxFreqHz ?? 45, fs / 2);
+  const fullBins = (nperseg >> 1) + 1;
+  let nFreqs = 0;
+  for (let k = 0; k < fullBins; k++) {
+    if (k * dfHz <= maxFreq + 1e-9) nFreqs = k + 1;
+  }
+  if (nFreqs < 2) {
+    return empty("ERSP frequency axis has fewer than 2 bins.", 0, hop);
+  }
+
+  // Periodic Hann window matching scipy.signal.get_window("hann", nperseg, fftbins=True)
+  const win = new Float64Array(nperseg);
+  let winPower = 0;
+  for (let k = 0; k < nperseg; k++) {
+    const w = 0.5 * (1 - Math.cos((2 * Math.PI * k) / nperseg));
+    win[k] = w;
+    winPower += w * w;
+  }
+  const scale = 1 / (fs * winPower);
+
+  const neededSet = new Set<number>([...displayIdx, ...baselineIdx]);
+  const neededList = [...neededSet].sort((a, b) => a - b);
+  const slotByAllIdx = new Map<number, number>();
+  neededList.forEach((allIdx, slot) => slotByAllIdx.set(allIdx, slot));
+
+  const powerSum = new Float64Array(neededList.length * nFreqs);
+  const re = new Float64Array(nperseg);
+  const im = new Float64Array(nperseg);
+  let acceptedEpochs = 0;
+  let rejectedArtifact = 0;
+
+  for (const ep of epochs) {
+    if (!ep || ep.length !== expectedLen) {
+      skippedBoundary++;
+      continue;
+    }
+    let mn = Infinity;
+    let mx = -Infinity;
+    let allFinite = true;
+    for (let k = 0; k < expectedLen; k++) {
+      const v = ep[k];
+      if (!Number.isFinite(v)) {
+        allFinite = false;
+        break;
+      }
+      if (v < mn) mn = v;
+      if (v > mx) mx = v;
+    }
+    if (!allFinite) {
+      skippedBoundary++;
+      continue;
+    }
+    if (rejectUv > 0 && mx - mn > rejectUv) {
+      rejectedArtifact++;
+      continue;
+    }
+
+    for (let slot = 0; slot < neededList.length; slot++) {
+      const off = allOffsets[neededList[slot]];
+      let mean = 0;
+      for (let k = 0; k < nperseg; k++) mean += ep[off + k];
+      mean /= nperseg;
+      for (let k = 0; k < nperseg; k++) {
+        re[k] = (ep[off + k] - mean) * win[k];
+        im[k] = 0;
+      }
+      fftRadix2(re, im);
+      const base = slot * nFreqs;
+      for (let k = 0; k < nFreqs; k++) {
+        const mag2 = re[k] * re[k] + im[k] * im[k];
+        const twoSided = k === 0 || k === (nperseg >> 1) ? 1 : 2;
+        powerSum[base + k] += mag2 * scale * twoSided;
+      }
+    }
+    acceptedEpochs++;
+  }
+
+  if (acceptedEpochs === 0) {
+    const badPart = rejectedBad > 0 ? `, ${rejectedBad} BAD-segment` : "";
+    return empty(
+      totalEvents === 0
+        ? "No matching events found for ERSP."
+        : `0/${totalEvents} epochs accepted (${rejectedArtifact} rejected > ${rejectUv} µV${badPart}, ${skippedBoundary} out-of-bounds/discontinuous).`,
+      rejectedArtifact,
+      hop,
+    );
+  }
+
+  const baselinePower = new Float64Array(nFreqs);
+  for (const bIdx of baselineIdx) {
+    const slot = slotByAllIdx.get(bIdx)!;
+    const base = slot * nFreqs;
+    for (let k = 0; k < nFreqs; k++) {
+      baselinePower[k] += powerSum[base + k] / acceptedEpochs;
+    }
+  }
+  for (let k = 0; k < nFreqs; k++) {
+    baselinePower[k] /= baselineIdx.length;
+  }
+
+  const nCols = displayIdx.length;
+  const timesMs = new Float64Array(nCols);
+  const freqsHz = new Float64Array(nFreqs);
+  for (let k = 0; k < nFreqs; k++) freqsHz[k] = k * dfHz;
+
+  const erspDbGrid = new Float64Array(nCols * nFreqs);
+  let minDb = Infinity;
+  let maxDb = -Infinity;
+
+  for (let c = 0; c < nCols; c++) {
+    const allIdx = displayIdx[c];
+    timesMs[c] = allCentersSec[allIdx] * 1000;
+    const slot = slotByAllIdx.get(allIdx)!;
+    const srcBase = slot * nFreqs;
+    const dstBase = c * nFreqs;
+    for (let k = 0; k < nFreqs; k++) {
+      const bPow = baselinePower[k];
+      if (!Number.isFinite(bPow) || bPow <= 1e-24) {
+        erspDbGrid[dstBase + k] = Number.NaN;
+        continue;
+      }
+      const pMean = powerSum[srcBase + k] / acceptedEpochs;
+      const db = 10 * Math.log10(Math.max(pMean, 1e-30) / bPow);
+      erspDbGrid[dstBase + k] = db;
+      if (Number.isFinite(db)) {
+        if (db < minDb) minDb = db;
+        if (db > maxDb) maxDb = db;
+      }
+    }
+  }
+
+  if (!Number.isFinite(minDb) || !Number.isFinite(maxDb)) {
+    minDb = -6;
+    maxDb = 6;
+  }
+
+  return {
+    available: true,
+    fs,
+    preSec,
+    postSec,
+    baselineStartSec: baseStartSec,
+    baselineEndSec: baseEndSec,
+    nperseg,
+    hopSamples: hop,
+    windowSec,
+    dfHz,
+    minReliableFreqHz,
+    timesMs,
+    freqsHz,
+    erspDbGrid,
+    nCols,
+    nFreqs,
+    baselineFrameCount: baselineIdx.length,
+    minDb,
+    maxDb,
+    totalEvents,
+    acceptedEpochs,
+    rejectedArtifact,
+    rejectedBad,
+    skippedBoundary,
+    truncated,
+  };
+}
+
+/**
+ * Formats an Event-Related Spectral Perturbation (ERSP) time-frequency grid as rectangular
+ * RFC-4180 CRLF CSV (`channel,condition,time_ms,freq_hz,ersp_db,accepted_epochs,rejected_bad`).
+ */
+export function formatErspCsv(
+  ersp: ErspResult,
+  meta: { channelLabel: string; conditionLabel?: string },
+): string {
+  const chField = formatEegCsvTextField(meta.channelLabel || "EEG");
+  const condField = formatEegCsvTextField(meta.conditionLabel || "All events");
+  const lines = ["channel,condition,time_ms,freq_hz,ersp_db,accepted_epochs,rejected_bad"];
+  for (let c = 0; c < ersp.nCols; c++) {
+    const tStr = formatCsvNum(ersp.timesMs[c]);
+    const base = c * ersp.nFreqs;
+    for (let k = 0; k < ersp.nFreqs; k++) {
+      const fStr = formatCsvNum(ersp.freqsHz[k]);
+      const dbVal = ersp.erspDbGrid[base + k];
+      const dbStr = Number.isFinite(dbVal) ? formatCsvNum(dbVal) : "";
+      lines.push([chField, condField, tStr, fStr, dbStr, String(ersp.acceptedEpochs), String(ersp.rejectedBad)].join(","));
     }
   }
   return `${lines.join("\r\n")}\r\n`;

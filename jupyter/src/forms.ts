@@ -7,6 +7,7 @@ import {
   getBridge,
   type BridgeToolDescriptor,
   type BridgeToolInput,
+  type BridgeToolValue,
 } from "./bridge";
 
 import { CMD_OPEN_TOOL_FORMS } from "./command-ids";
@@ -109,7 +110,7 @@ export class ToolFormsWidget extends Widget {
   private readonly _runBtn: HTMLButtonElement;
   private readonly _cancelBtn: HTMLButtonElement;
   private _current: BridgeToolDescriptor;
-  private _values: Record<string, string | number | boolean | undefined> = {};
+  private _values: Record<string, BridgeToolValue> = {};
   private _workspaceItems: { path: string; dir: boolean }[] = [];
   private _running = false;
   private _cancelRun: (() => void) | undefined;
@@ -249,9 +250,11 @@ export class ToolFormsWidget extends Widget {
       const fileInputs = this._current.inputs.filter((inp) => inp.type === "File" && !inp.output);
       const requiredFileInputs = fileInputs.filter((inp) => !inp.optional);
       if (requiredFileInputs.length === 1) {
-        this._values[requiredFileInputs[0].id] = cleanInput;
+        const target = requiredFileInputs[0];
+        this._values[target.id] = target.list ? [cleanInput] : cleanInput;
       } else if (fileInputs.length === 1) {
-        this._values[fileInputs[0].id] = cleanInput;
+        const target = fileInputs[0];
+        this._values[target.id] = target.list ? [cleanInput] : cleanInput;
       }
     }
     this._renderFields();
@@ -339,6 +342,122 @@ export class ToolFormsWidget extends Widget {
       });
       checkLabel.append(cb, document.createTextNode(inp["command-line-flag"] || inp.name));
       wrap.append(checkLabel);
+      return wrap;
+    }
+
+    if (inp.type === "File" && inp.list) {
+      const accept = inp.accept;
+      const matching = this._workspaceItems.filter((item) => {
+        if (accept?.length) {
+          return !item.dir && accept.some((ext) => item.path.toLowerCase().endsWith(ext.toLowerCase()));
+        }
+        return true;
+      });
+      const currentList: string[] = Array.isArray(this._values[inp.id])
+        ? [...(this._values[inp.id] as readonly string[])]
+        : [];
+      this._values[inp.id] = currentList;
+
+      const addRow = document.createElement("div");
+      addRow.style.cssText = "display:flex;gap:6px;";
+      const sel = document.createElement("select");
+      sel.setAttribute("aria-label", `${inp.name} picker`);
+      sel.setAttribute("data-testid", `nd-tool-list-select-${inp.id}`);
+      sel.style.cssText = `${FIELD_CSS}flex:1;`;
+      const blank = document.createElement("option");
+      blank.value = "";
+      blank.textContent = matching.length ? "— Choose file from /data —" : "— No matching files in /data —";
+      sel.append(blank);
+      for (const m of matching) {
+        const opt = document.createElement("option");
+        opt.value = m.path;
+        opt.textContent = m.dir ? `${m.path}/` : m.path;
+        sel.append(opt);
+      }
+      const custom = document.createElement("input");
+      custom.type = "text";
+      custom.placeholder = "or /data relative path…";
+      custom.setAttribute("data-testid", `nd-tool-list-input-${inp.id}`);
+      custom.style.cssText = `${FIELD_CSS}flex:1;`;
+      const addBtn = document.createElement("button");
+      addBtn.type = "button";
+      addBtn.textContent = "+ Add";
+      addBtn.setAttribute("data-testid", `nd-tool-list-add-${inp.id}`);
+      addBtn.style.cssText = BTN_CSS;
+
+      const listHost = document.createElement("div");
+      listHost.setAttribute("data-testid", `nd-tool-list-items-${inp.id}`);
+      listHost.style.cssText = "display:flex;flex-direction:column;gap:4px;margin-top:4px;";
+
+      const renderItems = () => {
+        listHost.replaceChildren();
+        this._values[inp.id] = [...currentList];
+        if (currentList.length === 0) {
+          const empty = document.createElement("div");
+          empty.style.cssText = "font-size:11px;color:var(--jp-ui-font-color2);";
+          empty.textContent = `No files added yet (min ${inp["min-list-entries"] ?? (inp.optional ? 0 : 1)}).`;
+          listHost.append(empty);
+          return;
+        }
+        for (let idx = 0; idx < currentList.length; idx++) {
+          const rowEl = document.createElement("div");
+          rowEl.style.cssText =
+            "display:flex;align-items:center;gap:6px;padding:3px 6px;border:1px solid var(--jp-border-color2);border-radius:4px;background:var(--jp-layout-color0);font-size:11px;";
+          const labelSpan = document.createElement("span");
+          labelSpan.style.cssText = "flex:1;font-family:var(--jp-code-font-family);word-break:break-all;";
+          labelSpan.textContent = `${idx + 1}. ${currentList[idx]}`;
+          const upBtn = document.createElement("button");
+          upBtn.type = "button";
+          upBtn.textContent = "↑";
+          upBtn.disabled = idx === 0;
+          upBtn.style.cssText = "padding:1px 5px;cursor:pointer;font-size:11px;";
+          upBtn.addEventListener("click", () => {
+            if (idx <= 0) return;
+            [currentList[idx - 1], currentList[idx]] = [currentList[idx], currentList[idx - 1]];
+            renderItems();
+            this._updatePreview();
+          });
+          const downBtn = document.createElement("button");
+          downBtn.type = "button";
+          downBtn.textContent = "↓";
+          downBtn.disabled = idx === currentList.length - 1;
+          downBtn.style.cssText = "padding:1px 5px;cursor:pointer;font-size:11px;";
+          downBtn.addEventListener("click", () => {
+            if (idx >= currentList.length - 1) return;
+            [currentList[idx], currentList[idx + 1]] = [currentList[idx + 1], currentList[idx]];
+            renderItems();
+            this._updatePreview();
+          });
+          const rmBtn = document.createElement("button");
+          rmBtn.type = "button";
+          rmBtn.textContent = "×";
+          rmBtn.style.cssText = "padding:1px 5px;cursor:pointer;font-size:11px;";
+          rmBtn.addEventListener("click", () => {
+            currentList.splice(idx, 1);
+            renderItems();
+            this._updatePreview();
+          });
+          rowEl.append(labelSpan, upBtn, downBtn, rmBtn);
+          listHost.append(rowEl);
+        }
+      };
+
+      const doAdd = () => {
+        const candidate = (custom.value.trim() || sel.value).replace(/^\/+/, "");
+        if (!candidate) return;
+        currentList.push(candidate);
+        custom.value = "";
+        sel.value = "";
+        renderItems();
+        this._updatePreview();
+      };
+      addBtn.addEventListener("click", doAdd);
+      custom.addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); doAdd(); } });
+      sel.addEventListener("change", () => { if (sel.value) custom.value = sel.value; });
+
+      addRow.append(sel, custom, addBtn);
+      renderItems();
+      wrap.append(addRow, listHost);
       return wrap;
     }
 
