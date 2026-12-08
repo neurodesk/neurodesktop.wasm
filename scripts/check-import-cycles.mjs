@@ -1,15 +1,36 @@
 #!/usr/bin/env node
 /**
  * Enforces acyclic relative module graphs (covering BOTH runtime AND type-only
- * imports/exports, plus literal dynamic `import("./...")`) and `.ts` relative
- * import suffixes across `src/` and `jupyter/src/`.
+ * imports/exports, plus literal dynamic `import("./...")` and `import("./...").Type`
+ * queries) and explicit `.ts`/`.tsx`/`.mts` relative import suffixes across
+ * `src/` and `jupyter/src/`, parsed via the real TypeScript AST compiler API.
  *
  * Usage:
  *   node scripts/check-import-cycles.mjs
  */
-import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { createRequire } from "node:module";
 import { dirname, extname, relative, resolve } from "node:path";
 
+const require = createRequire(import.meta.url);
+
+function loadTypeScript() {
+  const candidates = [
+    resolve(process.cwd(), "jupyter/node_modules/typescript/lib/typescript.js"),
+    "typescript",
+  ];
+  for (const id of candidates) {
+    try {
+      const mod = require(id);
+      if (typeof mod?.createSourceFile === "function") return mod;
+    } catch {}
+  }
+  throw new Error(
+    "Could not load TypeScript AST parser (expected createSourceFile in jupyter/node_modules/typescript).",
+  );
+}
+
+const ts = loadTypeScript();
 const ROOTS = ["src", "jupyter/src"];
 const NON_TS_ASSET_EXTS = new Set([".css", ".json", ".svg", ".png", ".wasm", ".py", ".txt", ".md"]);
 
@@ -26,114 +47,50 @@ function walkTsFiles(dir, out = []) {
   return out;
 }
 
-/**
- * Strips comments and template/regex noise enough to extract all top-level and
- * expression-level relative import/export/dynamic-import specifiers accurately.
- */
-function stripComments(src) {
-  let out = "";
-  let i = 0;
-  let state = "code"; // code | sq | dq | tpl | line | block
-  while (i < src.length) {
-    const ch = src[i];
-    const next = src[i + 1];
-    if (state === "code") {
-      if (ch === "/" && next === "/") {
-        state = "line";
-        out += "  ";
-        i += 2;
-        continue;
-      }
-      if (ch === "/" && next === "*") {
-        state = "block";
-        out += "  ";
-        i += 2;
-        continue;
-      }
-      if (ch === "'") {
-        state = "sq";
-        out += ch;
-        i++;
-        continue;
-      }
-      if (ch === '"') {
-        state = "dq";
-        out += ch;
-        i++;
-        continue;
-      }
-      if (ch === "`") {
-        state = "tpl";
-        out += ch;
-        i++;
-        continue;
-      }
-      out += ch;
-      i++;
-    } else if (state === "line") {
-      if (ch === "\n") {
-        state = "code";
-        out += "\n";
-      } else {
-        out += " ";
-      }
-      i++;
-    } else if (state === "block") {
-      if (ch === "*" && next === "/") {
-        state = "code";
-        out += "  ";
-        i += 2;
-      } else {
-        out += ch === "\n" ? "\n" : " ";
-        i++;
-      }
-    } else if (state === "sq") {
-      if (ch === "\\" && i + 1 < src.length) {
-        out += ch + next;
-        i += 2;
-      } else {
-        if (ch === "'") state = "code";
-        out += ch;
-        i++;
-      }
-    } else if (state === "dq") {
-      if (ch === "\\" && i + 1 < src.length) {
-        out += ch + next;
-        i += 2;
-      } else {
-        if (ch === '"') state = "code";
-        out += ch;
-        i++;
-      }
-    } else if (state === "tpl") {
-      if (ch === "\\" && i + 1 < src.length) {
-        out += ch + next;
-        i += 2;
-      } else {
-        if (ch === "`") state = "code";
-        out += ch;
-        i++;
-      }
-    }
+function getLiteralText(node) {
+  if (!node) return undefined;
+  if (ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node)) {
+    return node.text;
   }
-  return out;
+  return undefined;
 }
 
-function extractRelativeSpecifiers(src) {
-  const clean = stripComments(src);
+function extractRelativeSpecifiers(filePath, src) {
+  const scriptKind = filePath.endsWith(".tsx") ? ts.ScriptKind.TSX : ts.ScriptKind.TS;
+  const sf = ts.createSourceFile(filePath, src, ts.ScriptTarget.Latest, true, scriptKind);
   const found = [];
-  // 1. Static imports/exports: `import ... from "..."`, `import type ... from "..."`, `export ... from "..."`
-  const fromRe = /\b(?:import|export)\s+(?:type\s+)?(?:[\s\S]*?\bfrom\s+)?["'](\.\.?\/[^"']+)["']/g;
-  for (const m of clean.matchAll(fromRe)) {
-    const raw = m[1];
-    const kind = /^\s*(?:import|export)\s+type\b/.test(m[0]) ? "type" : "static";
-    found.push({ specifier: raw, kind });
-  }
-  // 2. Dynamic literal `import("...")` and `import("./...").Foo` type queries
-  const dynRe = /\bimport\s*\(\s*["'](\.\.?\/[^"']+)["']\s*\)/g;
-  for (const m of clean.matchAll(dynRe)) {
-    found.push({ specifier: m[1], kind: "dynamic" });
-  }
+
+  const pushIfRelative = (spec, kind) => {
+    if (typeof spec === "string" && (spec.startsWith("./") || spec.startsWith("../"))) {
+      found.push({ specifier: spec, kind });
+    }
+  };
+
+  const visit = (node) => {
+    if (ts.isImportDeclaration(node)) {
+      const spec = getLiteralText(node.moduleSpecifier);
+      const kind = node.importClause?.isTypeOnly ? "type" : "static";
+      pushIfRelative(spec, kind);
+    } else if (ts.isExportDeclaration(node) && node.moduleSpecifier) {
+      const spec = getLiteralText(node.moduleSpecifier);
+      const kind = node.isTypeOnly ? "type" : "static";
+      pushIfRelative(spec, kind);
+    } else if (ts.isCallExpression(node) && node.expression.kind === ts.SyntaxKind.ImportKeyword) {
+      const spec = getLiteralText(node.arguments[0]);
+      pushIfRelative(spec, "dynamic");
+    } else if (ts.isImportTypeNode(node)) {
+      if (ts.isLiteralTypeNode(node.argument)) {
+        const spec = getLiteralText(node.argument.literal);
+        pushIfRelative(spec, "type");
+      }
+    } else if (ts.isExternalModuleReference(node)) {
+      const spec = getLiteralText(node.expression);
+      pushIfRelative(spec, "static");
+    }
+    ts.forEachChild(node, visit);
+  };
+
+  visit(sf);
   return found;
 }
 
@@ -142,15 +99,24 @@ function stripQuery(specifier) {
   return q >= 0 ? specifier.slice(0, q) : specifier;
 }
 
+function isExistingFile(p) {
+  try {
+    return existsSync(p) && statSync(p).isFile();
+  } catch {
+    return false;
+  }
+}
+
 function resolveTarget(fromFile, specifier) {
   const bare = stripQuery(specifier);
   const base = resolve(dirname(fromFile), bare);
-  if (existsSync(base)) return base;
+  if (isExistingFile(base)) return base;
   for (const ext of [".ts", ".tsx", ".mts"]) {
-    if (existsSync(base + ext)) return base + ext;
+    if (isExistingFile(base + ext)) return base + ext;
   }
   for (const idx of ["index.ts", "index.tsx", "index.mts"]) {
-    if (existsSync(resolve(base, idx))) return resolve(base, idx);
+    const candidate = resolve(base, idx);
+    if (isExistingFile(candidate)) return candidate;
   }
   return undefined;
 }
@@ -171,7 +137,7 @@ let edgeCount = 0;
 
 for (const file of files) {
   const src = readFileSync(file, "utf8");
-  const specs = extractRelativeSpecifiers(src);
+  const specs = extractRelativeSpecifiers(file, src);
   for (const { specifier, kind } of specs) {
     const bare = stripQuery(specifier);
     const ext = extname(bare);

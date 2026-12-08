@@ -49,6 +49,8 @@ export class LazyLocalMounts implements LocalMountsLike {
   private preloadChannel: BroadcastChannel | undefined;
   private currentRuntime: MountableRuntime | undefined;
   private runtimeEpoch = 0;
+  private restoreAllowed = false;
+  private pendingBroadcastRestore = false;
   private disposed = false;
 
   constructor(host: LocalMountsHost, options: LazyLocalMountsOptions = {}) {
@@ -59,7 +61,8 @@ export class LazyLocalMounts implements LocalMountsLike {
     this.probeFn = options.probe ?? (() => hasSavedMountHandles(this.dbName));
 
     // Subscribe to cross-tab updates BEFORE any startup probe so a folder saved in a
-    // sibling tab while unloaded triggers automatic load + restore without a gap.
+    // sibling tab while unloaded triggers automatic load + restore without a gap —
+    // while strictly deferring any auto-mount until startup `restore()` runs AFTER OPFS.
     if (typeof BroadcastChannel !== "undefined") {
       try {
         this.preloadChannel = new BroadcastChannel(MOUNT_HANDLES_CHANNEL_NAME);
@@ -67,6 +70,10 @@ export class LazyLocalMounts implements LocalMountsLike {
           if (this.disposed || this.instance) return;
           const data = event.data as { dbName?: string } | undefined;
           if (!data || data.dbName !== this.dbName) return;
+          if (!this.restoreAllowed) {
+            this.pendingBroadcastRestore = true;
+            return;
+          }
           void this.ensureLoaded()
             .then((mgr) => mgr.restore())
             .catch(() => {});
@@ -104,10 +111,17 @@ export class LazyLocalMounts implements LocalMountsLike {
   private runProbe(): Promise<boolean> {
     if (this.instance) return Promise.resolve(true);
     if (!this.probePromise) {
-      const p = this.probeFn().catch(() => true);
-      this.probePromise = p.finally(() => {
-        if (this.probePromise === p) this.probePromise = undefined;
-      });
+      let tracked!: Promise<boolean>;
+      tracked = (async () => {
+        try {
+          return await this.probeFn();
+        } catch {
+          return true;
+        } finally {
+          if (this.probePromise === tracked) this.probePromise = undefined;
+        }
+      })();
+      this.probePromise = tracked;
     }
     return this.probePromise;
   }
@@ -189,10 +203,13 @@ export class LazyLocalMounts implements LocalMountsLike {
 
   async restore(): Promise<LocalFolderEntry[]> {
     if (this.disposed) return [];
+    this.restoreAllowed = true;
+    const hadBroadcast = this.pendingBroadcastRestore;
+    this.pendingBroadcastRestore = false;
     if (this.instance) {
       return await this.instance.restore();
     }
-    const hasAny = await this.runProbe();
+    const hasAny = hadBroadcast || (await this.runProbe());
     if (!hasAny || this.disposed) return [];
     const mgr = await this.ensureLoaded();
     return await mgr.restore();

@@ -35,6 +35,15 @@ export interface StreamRunResult {
   aborted: boolean;
 }
 
+export interface RuntimeDisplayOptions extends XServerOptions {
+  /**
+   * Whether to export `DISPLAY=:0` in non-GUI commands (`run`, `process`, `shell`) even
+   * before X11 has started. Defaults to `true` (`containers.html` terminals); set `false`
+   * in JupyterLite so headless Python kernels and CLI tools only see `DISPLAY=:0` once X is running.
+   */
+  exportDisplayEnv?: boolean;
+}
+
 export interface RuntimeOptions {
   /** Boots a kernel with the given host mounts. Callers pick the web or Node SDK. */
   boot: (mounts: Record<string, Fs>) => Promise<KernelHandle>;
@@ -51,7 +60,7 @@ export interface RuntimeOptions {
    */
   containerSource?: "cvmfs" | "auto";
   /** Enables the on-demand X server for graphical container apps. */
-  display?: XServerOptions;
+  display?: RuntimeDisplayOptions;
 }
 
 export interface Build {
@@ -107,7 +116,7 @@ export class ContainerRuntime {
   readonly hasDisplay: boolean;
   private readonly vm: KernelHandle;
   private readonly fetcher: typeof fetch;
-  private readonly displayOptions: XServerOptions | undefined;
+  private readonly displayOptions: RuntimeDisplayOptions | undefined;
   private readonly archives: RuntimeArchives;
   private readonly prepared = new Map<string, Promise<string>>();
   private readonly sources = new Map<string, ContainerRootSource>();
@@ -123,7 +132,7 @@ export class ContainerRuntime {
     workspace: WorkspaceMemoryFs,
     fetcher: typeof fetch,
     containerSourcePolicy: "cvmfs" | "auto",
-    displayOptions: XServerOptions | undefined,
+    displayOptions: RuntimeDisplayOptions | undefined,
   ) {
     this.vm = vm;
     this.cvmfs = cvmfs;
@@ -187,8 +196,11 @@ export class ContainerRuntime {
     await x.restart();
   }
 
-  private env(): Record<string, string> {
-    return this.hasDisplay
+  private env(forceDisplay = false): Record<string, string> {
+    if (!this.hasDisplay) return { HOME: "/data" };
+    const includeDisplay =
+      forceDisplay || this.displayOptions?.exportDisplayEnv !== false || Boolean(this.xserverInstance?.running);
+    return includeDisplay
       ? { HOME: "/data", ...xDisplayEnv(this.displayOptions?.appGpu) }
       : { HOME: "/data" };
   }
@@ -598,9 +610,13 @@ export class ContainerRuntime {
     const execArgv = parseArgv(exec.trim());
     if (execArgv.length === 0) throw new Error("Graphical app command is empty.");
 
+    const launchEpoch = this._displayEpoch;
     const x = await this.xserver();
     const [root] = await Promise.all([this.root(build), x.start()]);
     if (this.stopped) throw new Error("Container runtime has stopped.");
+    if (this._displayEpoch !== launchEpoch || !x.running) {
+      throw new Error("Display was stopped or restarted during app launch.");
+    }
 
     const started = performance.now();
     const proc = await this.vm.spawn(
@@ -615,8 +631,12 @@ export class ContainerRuntime {
         ...execArgv,
         ...args,
       ],
-      { pty: false, env: this.env() },
+      { pty: false, env: this.env(true) },
     );
+    if (this.stopped || this._displayEpoch !== launchEpoch || !x.running) {
+      try { proc.kill("TERM"); } catch {}
+      throw new Error("Display was stopped or restarted during app launch.");
+    }
 
     const MAX_TAIL = 65_536;
     const drainTail = async (stream: ReadableStream<Uint8Array>): Promise<string> => {

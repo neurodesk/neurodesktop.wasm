@@ -545,7 +545,15 @@ export class LocalMounts implements LocalMountsLike {
     const handle = rec.handle as PermissionCapableHandle;
     // Call requestPermission immediately as the first await while user activation is fresh.
     if (typeof handle.requestPermission === "function") {
-      const granted = await handle.requestPermission({ mode: "read" });
+      let granted: PermissionState;
+      try {
+        granted = await handle.requestPermission({ mode: "read" });
+      } catch (err) {
+        if (isUserActivationSecurityError(err)) {
+          throw new Error(`Browser requires a fresh click to re-authorize "${rec.label}". Please click Reconnect again.`);
+        }
+        throw err;
+      }
       if (isForgotten()) {
         throw new Error(`Local folder "${rec.label}" was forgotten while reconnecting.`);
       }

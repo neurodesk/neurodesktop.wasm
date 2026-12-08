@@ -452,8 +452,8 @@ dialog.ask p { margin: 0 0 16px; }
 .display-host.scale-native .display-screen {
   max-width: none;
   max-height: none;
-  width: auto;
-  height: auto;
+  width: var(--screen-css-w, auto);
+  height: var(--screen-css-h, auto);
 }
 #tool-apps { margin: 10px 0; }
 #tool-apps .chips { margin-bottom: 6px; }

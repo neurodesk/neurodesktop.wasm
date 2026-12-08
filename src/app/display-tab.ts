@@ -164,7 +164,7 @@ function openPasteDialog(
   dialog.dataset.testid = "display-paste-dialog";
 
   const heading = document.createElement("p");
-  heading.textContent = "Paste text into the focused X11 window (typed via xdotool; max 32 KiB):";
+  heading.textContent = "Paste text into the focused X11 window (typed via xdotool; max 8 KiB):";
 
   const textarea = document.createElement("textarea");
   textarea.rows = 4;
@@ -303,17 +303,28 @@ export function displayView(
   let windows: XWindow[] = [];
   let tabActive = true;
   let lifecycleBusy = false;
+  let pasteController: AbortController | undefined;
 
   const session = new AbortController();
   const desktop = attachDesktop(vm, canvas, session.signal, {
     resized: (signal) => x.resized(signal),
     size: (h) => desktopSize(h, { scaleMode }),
+    dpr: () =>
+      scaleMode === "1:1"
+        ? Math.max(1, Math.min(2, typeof window !== "undefined" && Number.isFinite(window.devicePixelRatio) ? window.devicePixelRatio : 1))
+        : 1,
   });
 
   const syncControlStates = () => {
     const running = x.running;
     const isStopped = x.state === "stopped";
-    pasteBtn.disabled = !running || lifecycleBusy;
+    if (pasteController) {
+      pasteBtn.textContent = "Cancel Paste";
+      pasteBtn.disabled = false;
+    } else {
+      pasteBtn.textContent = "Paste…";
+      pasteBtn.disabled = !running || lifecycleBusy;
+    }
     stopBtn.disabled = (!running && x.state !== "starting") || lifecycleBusy;
     restartBtn.disabled = isStopped || lifecycleBusy;
   };
@@ -391,16 +402,36 @@ export function displayView(
   });
 
   pasteBtn.addEventListener("click", () => {
+    if (pasteController) {
+      pasteController.abort(new DOMException("Paste cancelled", "AbortError"));
+      pasteController = undefined;
+      syncControlStates();
+      options.onNotify?.("Cancelled X11 paste.", "info");
+      return;
+    }
     if (!x.running) return;
     openPasteDialog(
       async (text) => {
-        if (options.onPasteText) {
-          await options.onPasteText(text);
-        } else {
-          await x.pasteText(text, session.signal);
+        const ctrl = new AbortController();
+        pasteController = ctrl;
+        syncControlStates();
+        const combined = AbortSignal.any([session.signal, ctrl.signal]);
+        try {
+          if (options.onPasteText) {
+            await options.onPasteText(text);
+          } else {
+            await x.pasteText(text, combined);
+          }
+          if (!ctrl.signal.aborted) {
+            options.onNotify?.(`Typed ${text.length} character(s) into X11.`, "info");
+            canvas.focus();
+          }
+        } catch (err) {
+          if (!ctrl.signal.aborted) throw err;
+        } finally {
+          if (pasteController === ctrl) pasteController = undefined;
+          syncControlStates();
         }
-        options.onNotify?.(`Typed ${text.length} character(s) into X11.`, "info");
-        canvas.focus();
       },
       options.onNotify,
     );
@@ -408,6 +439,8 @@ export function displayView(
 
   stopBtn.addEventListener("click", () => {
     if (lifecycleBusy) return;
+    pasteController?.abort(new DOMException("X server stopping", "AbortError"));
+    pasteController = undefined;
     lifecycleBusy = true;
     statusText = "Stopping X11…";
     render();
@@ -431,6 +464,8 @@ export function displayView(
 
   restartBtn.addEventListener("click", () => {
     if (lifecycleBusy) return;
+    pasteController?.abort(new DOMException("X server restarting", "AbortError"));
+    pasteController = undefined;
     lifecycleBusy = true;
     statusText = "Restarting X11…";
     render();
@@ -452,6 +487,8 @@ export function displayView(
       }
     })();
   });
+
+  const unsubState = typeof x.onStateChange === "function" ? x.onStateChange(() => render()) : undefined;
 
   const syncPollMode = () => {
     if (document.hidden) poller.setMode("paused");
@@ -497,6 +534,9 @@ export function displayView(
     },
     dispose: () => {
       exitFullscreenIfActive();
+      pasteController?.abort(new DOMException("Display disposed", "AbortError"));
+      pasteController = undefined;
+      unsubState?.();
       poller.dispose();
       session.abort();
     },

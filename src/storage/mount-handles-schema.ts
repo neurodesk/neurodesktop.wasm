@@ -26,18 +26,8 @@ export function upgradeMountHandleDb(db: IDBDatabase): void {
  * - Fails open (`true`) on blocked, timeout (2 s), or indeterminate errors so remembered
  *   folders are never stranded.
  */
-export async function hasSavedMountHandles(dbName = MOUNT_HANDLES_DB_NAME): Promise<boolean> {
+export async function hasSavedMountHandles(dbName = MOUNT_HANDLES_DB_NAME, timeoutMs = 2000): Promise<boolean> {
   if (typeof indexedDB === "undefined") return false;
-  if (typeof indexedDB.databases === "function") {
-    try {
-      const dbs = await indexedDB.databases();
-      if (!dbs.some((d) => d.name === dbName)) {
-        return false;
-      }
-    } catch {
-      // Fall through to versioned open/count probe.
-    }
-  }
   return await new Promise<boolean>((resolve) => {
     let settled = false;
     let db: IDBDatabase | undefined;
@@ -51,41 +41,59 @@ export async function hasSavedMountHandles(dbName = MOUNT_HANDLES_DB_NAME): Prom
       db = undefined;
       resolve(result);
     };
-    const timer = setTimeout(() => finish(true), 2000);
-    let req: IDBOpenDBRequest;
-    try {
-      req = indexedDB.open(dbName, MOUNT_HANDLES_DB_VERSION);
-    } catch {
-      finish(true);
-      return;
-    }
-    req.onupgradeneeded = () => {
-      upgradeMountHandleDb(req.result);
-    };
-    req.onblocked = () => finish(true);
-    req.onerror = () => finish(true);
-    req.onsuccess = () => {
-      db = req.result;
-      if (settled) {
+    const timer = setTimeout(() => finish(true), timeoutMs);
+
+    void (async () => {
+      if (typeof indexedDB.databases === "function") {
         try {
-          db.close();
-        } catch {}
-        return;
-      }
-      try {
-        if (!db.objectStoreNames.contains(MOUNT_HANDLES_STORE_NAME)) {
-          finish(false);
-          return;
+          const dbs = await indexedDB.databases();
+          if (settled) return;
+          if (!dbs.some((d) => d.name === dbName)) {
+            finish(false);
+            return;
+          }
+        } catch {
+          if (settled) return;
+          // Fall through to versioned open/count probe.
         }
-        const tx = db.transaction(MOUNT_HANDLES_STORE_NAME, "readonly");
-        const countReq = tx.objectStore(MOUNT_HANDLES_STORE_NAME).count();
-        countReq.onsuccess = () => finish((countReq.result ?? 0) > 0);
-        countReq.onerror = () => finish(true);
-        tx.onabort = () => finish(true);
-        tx.onerror = () => finish(true);
+      }
+      if (settled) return;
+      let req: IDBOpenDBRequest;
+      try {
+        req = indexedDB.open(dbName, MOUNT_HANDLES_DB_VERSION);
       } catch {
         finish(true);
+        return;
       }
-    };
+      req.onupgradeneeded = () => {
+        upgradeMountHandleDb(req.result);
+      };
+      req.onblocked = () => finish(true);
+      req.onerror = () => finish(true);
+      req.onsuccess = () => {
+        db = req.result;
+        if (settled) {
+          try {
+            db.close();
+          } catch {}
+          db = undefined;
+          return;
+        }
+        try {
+          if (!db.objectStoreNames.contains(MOUNT_HANDLES_STORE_NAME)) {
+            finish(false);
+            return;
+          }
+          const tx = db.transaction(MOUNT_HANDLES_STORE_NAME, "readonly");
+          const countReq = tx.objectStore(MOUNT_HANDLES_STORE_NAME).count();
+          countReq.onsuccess = () => finish((countReq.result ?? 0) > 0);
+          countReq.onerror = () => finish(true);
+          tx.onabort = () => finish(true);
+          tx.onerror = () => finish(true);
+        } catch {
+          finish(true);
+        }
+      };
+    })();
   });
 }

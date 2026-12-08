@@ -190,7 +190,10 @@ test("Wave V Track 1: LazyLocalMounts defers loading on cold profile, picks befo
     lazy.dispose();
   }
 
-  // 5. BroadcastChannel handoff while unloaded triggers load + restore.
+  // 5. BroadcastChannel handoff:
+  //    (a) While pre-OPFS (before restore() is called), incoming broadcast is DEFERRED so OPFS
+  //        workspace restore never gets shadowed by an early host mount.
+  //    (b) Once restore() runs (post-OPFS), subsequent BroadcastChannel updates load + restore live.
   if (typeof BroadcastChannel !== "undefined") {
     const bcDb = `wave-v-bc-${Date.now()}`;
     let bcLoadCalls = 0;
@@ -198,8 +201,9 @@ test("Wave V Track 1: LazyLocalMounts defers loading on cold profile, picks befo
     const restoredP = new Promise<void>((r) => {
       restoreResolved = r;
     });
+    const wsBc = new Workspace(new LocalMemoryFs());
     const lazyBc = new LazyLocalMounts(
-      { workspace: new Workspace(new LocalMemoryFs()) },
+      { workspace: wsBc },
       {
         picker: { capability: "fsa", async pick() { return undefined; } },
         probe: async () => false,
@@ -215,15 +219,72 @@ test("Wave V Track 1: LazyLocalMounts defers loading on cold profile, picks befo
     });
     const sender = new BroadcastChannel(MOUNT_HANDLES_CHANNEL_NAME);
     try {
+      // Broadcast arrives BEFORE startup restore() -> must NOT load or mount yet!
       sender.postMessage({ dbName: bcDb, reason: "upsert" });
+      await new Promise((r) => setTimeout(r, 30));
+      assert.equal(bcLoadCalls, 0, "pre-OPFS broadcast must defer loading/mounting until restore()");
+      assert.equal(lazyBc.loaded, false);
+
+      // Simulate OPFS restoring /data/study/saved.txt before localMounts.restore():
+      wsBc.memory.mkdirp("/study");
+      wsBc.memory.writeFile("/study/saved.txt", new TextEncoder().encode("from-opfs"));
+
+      // Now startup restore() runs -> honors deferred broadcast, loads manager, preserves OPFS data!
+      await lazyBc.restore();
       await restoredP;
-      assert.equal(bcLoadCalls, 1, "BroadcastChannel message for matching dbName should load and restore");
+      assert.equal(bcLoadCalls, 1, "deferred broadcast must trigger load + restore once startup restore() runs");
       assert.equal(lazyBc.loaded, true);
+      assert.equal(wsBc.memory.readText("/study/saved.txt"), "from-opfs");
     } finally {
       unsub();
       sender.close();
       lazyBc.dispose();
     }
+  }
+
+  // 6. Negative probe result is NOT cached indefinitely: a later explicit restore() re-probes fresh.
+  let probeRuns = 0;
+  let probeReturn = false;
+  let reProbeLoads = 0;
+  const lazyReprobe = new LazyLocalMounts(
+    { workspace: new Workspace(new LocalMemoryFs()) },
+    {
+      picker: { capability: "fsa", async pick() { return undefined; } },
+      dbName: `wave-v-reprobe-${Date.now()}`,
+      probe: async () => {
+        probeRuns++;
+        return probeReturn;
+      },
+      loader: async () => {
+        reProbeLoads++;
+        return await import("../../src/storage/local-mounts.ts");
+      },
+    },
+  );
+  try {
+    assert.deepEqual(await lazyReprobe.restore(), []);
+    assert.equal(probeRuns, 1);
+    assert.equal(reProbeLoads, 0);
+
+    probeReturn = true;
+    await lazyReprobe.restore();
+    assert.equal(probeRuns, 2, "second restore() must re-probe rather than reusing cached false");
+    assert.equal(reProbeLoads, 1);
+  } finally {
+    lazyReprobe.dispose();
+  }
+
+  // 7. hasSavedMountHandles() bounds a hung indexedDB.databases() call within timeoutMs (fails open true).
+  const origDatabases = indexedDB.databases;
+  try {
+    indexedDB.databases = () => new Promise<IDBDatabaseInfo[]>(() => {});
+    const started = performance.now();
+    const res = await hasSavedMountHandles(`wave-v-hung-dbs-${Date.now()}`, 50);
+    const elapsed = performance.now() - started;
+    assert.equal(res, true, "hung indexedDB.databases() must fail open true");
+    assert.ok(elapsed < 1000, `hung indexedDB.databases() should settle promptly, took ${elapsed}ms`);
+  } finally {
+    indexedDB.databases = origDatabases;
   }
 });
 

@@ -153,7 +153,9 @@ export async function bootJupyterRuntime(options: {
           display: wantDisplay ? (options.displaySize ?? { width: 1280, height: 720 }) : undefined,
           log: () => {},
         }),
-      display: wantDisplay ? { images: xImageBases(), fetch: trackedFetch } : undefined,
+      display: wantDisplay
+        ? { images: xImageBases(), fetch: trackedFetch, exportDisplayEnv: false }
+        : undefined,
     });
   } catch (error) {
     disk?.close();

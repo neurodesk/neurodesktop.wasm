@@ -81,7 +81,7 @@ export function createJupyterDisplayHost(options: {
         height: auto; cursor: default; touch-action: none; outline: none;
       }
       .nd-display-overlay .display-host.scale-native .display-screen {
-        max-width: none; max-height: none; width: auto; height: auto;
+        max-width: none; max-height: none; width: var(--screen-css-w, auto); height: var(--screen-css-h, auto);
       }
       .nd-display-overlay .display-panel:fullscreen { background: #000; }
     `;

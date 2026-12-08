@@ -125,6 +125,95 @@ test("Wave V Track 4: XServer.stop() returns to idle, restart() reboots cleanly,
   await assert.rejects(() => x.restart(), /stopped/i);
 });
 
+test("Wave V Track 4 Round 2 hardening: stop->start->stop never boots X, busy unmount fails stop(), and onStateChange fires immediately on starting", async () => {
+  const image = makeStampedImage(4096, VALID_ID);
+  const mockFetch: typeof fetch = async (input) => {
+    const url = String(input);
+    if (url.endsWith("/desktop-boot.json")) {
+      return new Response(JSON.stringify({ version: 2, imageId: VALID_ID, size: 4096 }), { status: 200 });
+    }
+    return rangeResponse(image, 0, 327);
+  };
+
+  // 1. stop -> start -> stop sequence aborts queued start() so X never comes back up.
+  let releaseUnmount!: () => void;
+  let unmountEntered!: () => void;
+  const unmountGate = new Promise<void>((r) => { releaseUnmount = r; });
+  const unmountStarted = new Promise<void>((r) => { unmountEntered = r; });
+  let pauseFirstUnmount = false;
+  let bootCalls = 0;
+
+  const vm1 = {
+    async mount(path: string): Promise<Mount> {
+      let mounted = true;
+      return {
+        path,
+        get mounted() { return mounted; },
+        stats: { requests: 0, errors: 0, bytesRead: 0, bytesWritten: 0 },
+        async unmount() {
+          if (pauseFirstUnmount) {
+            pauseFirstUnmount = false;
+            unmountEntered();
+            await unmountGate;
+          }
+          mounted = false;
+        },
+      };
+    },
+    async exec(cmd: string, args: string[]) {
+      if (cmd === "/bin/sh" && (args[1] ?? "").includes("neurodesk-kms.conf")) {
+        bootCalls++;
+      }
+      return { exitCode: 0, stdout: "", stderr: "" };
+    },
+  } as unknown as KernelHandle;
+
+  const x1 = new XServer(vm1, { images: ["https://pages.example/images/"], fetch: mockFetch });
+  const states: string[] = [];
+  const unsub = x1.onStateChange((s) => states.push(s));
+  await x1.start();
+  assert.deepEqual(states, ["starting", "running"], "onStateChange must emit starting then running");
+
+  pauseFirstUnmount = true;
+  const stopA = x1.stop();
+  await unmountStarted;
+  const startB = x1.start();
+  const stopC = x1.stop();
+  releaseUnmount();
+  await Promise.all([stopA, stopC]);
+  await assert.rejects(() => startB, /stopped|AbortError/i, "queued start() must abort after second stop()");
+  assert.equal(x1.state, "idle");
+  assert.equal(bootCalls, 1, "X must not boot a second time after stop -> start -> stop");
+  unsub();
+  await x1.dispose();
+
+  // 2. Busy mount that never unmounts causes stop() to reject rather than reporting false idle success.
+  const mounts2 = new Map<string, Mount>();
+  const vm2 = {
+    mounts: mounts2,
+    async mount(path: string): Promise<Mount> {
+      const m: Mount = {
+        path,
+        mounted: true,
+        stats: { requests: 0, errors: 0, bytesRead: 0, bytesWritten: 0 },
+        async unmount() {
+          throw new Error("EBUSY");
+        },
+      };
+      mounts2.set(path, m);
+      return m;
+    },
+    async exec() {
+      return { exitCode: 0, stdout: "", stderr: "" };
+    },
+  } as unknown as KernelHandle;
+
+  const x2 = new XServer(vm2, { images: ["https://pages.example/images/"], fetch: mockFetch });
+  await x2.start();
+  await assert.rejects(() => x2.stop(), /still busy/i, "stop() must surface failure if image mount remains busy");
+  await x2.dispose();
+});
+
 test("Wave V Track 4: guestPathFor validates workspace paths and defaultGuiAppForFile selects imaging viewer", () => {
   assert.equal(guestPathFor("sub-01/anat/T1w.nii.gz"), "/data/sub-01/anat/T1w.nii.gz");
   assert.equal(guestPathFor("/sub 01/T1w;echo$.nii.gz/"), "/data/sub 01/T1w;echo$.nii.gz");

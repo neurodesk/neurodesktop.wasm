@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Ensures Playwright Chromium and its Linux system libraries are ready within
-# bounded timeouts, avoiding unbounded Ubuntu apt mirror hangs in GitHub Actions.
+# Ensures Playwright Chromium + required Linux shared libraries are installed and launchable
+# without hanging on flaky regional Ubuntu apt mirrors.
 #
 # Usage:
 #   bash scripts/ci/ensure-playwright-chromium.sh [--cache-hit true|false]
@@ -15,17 +15,198 @@ while [[ $# -gt 0 ]]; do
       shift 2
       ;;
     *)
-      echo "Unknown argument: $1" >&2
+      echo "Unknown option: $1" >&2
       exit 2
       ;;
   esac
 done
 
-PYTHON_BIN="${PYTHON_BIN:-python}"
-APT_CONF="$(mktemp /tmp/playwright-apt.XXXXXX.conf)"
-trap 'rm -f "$APT_CONF"' EXIT
+PYTHON_BIN_RAW="${PYTHON_BIN:-python}"
+PYTHON_BIN="$(command -v "$PYTHON_BIN_RAW" || true)"
+if [[ -z "$PYTHON_BIN" || ! -x "$PYTHON_BIN" ]]; then
+  echo "[e2e-setup] Python interpreter not found: $PYTHON_BIN_RAW" >&2
+  exit 1
+fi
 
-cat >"$APT_CONF" <<'EOF'
+APT_TMP_DIR=""
+cleanup() {
+  if [[ -n "$APT_TMP_DIR" && -d "$APT_TMP_DIR" ]]; then
+    rm -rf "$APT_TMP_DIR"
+  fi
+}
+trap cleanup EXIT
+
+run_privileged() {
+  if [[ "$(id -u)" -eq 0 ]]; then
+    "$@"
+  else
+    sudo "$@"
+  fi
+}
+
+chromium_executable_exists() {
+  "$PYTHON_BIN" - <<'PY'
+import os, sys
+from playwright.sync_api import sync_playwright
+with sync_playwright() as p:
+    exe = p.chromium.executable_path
+    sys.exit(0 if exe and os.path.isfile(exe) else 1)
+PY
+}
+
+ensure_chromium_binary() {
+  if [[ "$CACHE_HIT" == "true" ]] && chromium_executable_exists; then
+    echo "[e2e-setup] Playwright Chromium cache hit verified."
+    return 0
+  fi
+
+  local attempt
+  for attempt in 1 2 3; do
+    echo "[e2e-setup] Installing Playwright Chromium binary (attempt ${attempt}/3)…"
+    if timeout -k 10 300 "$PYTHON_BIN" -m playwright install chromium; then
+      if chromium_executable_exists; then
+        echo "[e2e-setup] Playwright Chromium binary installed."
+        return 0
+      fi
+    fi
+    echo "[e2e-setup] Playwright Chromium install attempt ${attempt} failed; retrying…" >&2
+    sleep $((attempt * 5))
+  done
+
+  echo "[e2e-setup] Failed to install Playwright Chromium binary after 3 attempts." >&2
+  return 1
+}
+
+# Parses `playwright install-deps --dry-run chromium` output (handling both Playwright >=1.5x
+# `Missing system dependencies (N):` format and legacy `apt-get install ...` format) and
+# prints missing dpkg package names (one per line), empty when all deps are installed, or
+# `__FALLBACK__` when dry-run output cannot be parsed.
+parse_missing_apt_packages() {
+  local dry_out="$1"
+  local dry_rc="$2"
+
+  if printf '%s\n' "$dry_out" | grep -qi "All system dependencies are installed"; then
+    return 0
+  fi
+
+  local pkgs=()
+  local tok stripped
+
+  if printf '%s\n' "$dry_out" | grep -qi "Missing system dependencies"; then
+    # Playwright >=1.5x prints:
+    #   Missing system dependencies (N):
+    #     pkg-a
+    #     pkg-b
+    local in_section=0 line
+    while IFS= read -r line; do
+      if [[ "$line" =~ [Mm]issing[[:space:]]+system[[:space:]]+dependencies ]]; then
+        in_section=1
+        continue
+      fi
+      if [[ "$in_section" -eq 1 ]]; then
+        if [[ "$line" =~ ^[[:space:]]+([a-z0-9][a-z0-9.+:-]*)[[:space:]]*$ ]]; then
+          pkgs+=("${BASH_REMATCH[1]}")
+        elif [[ -n "${line// /}" ]]; then
+          in_section=0
+        fi
+      fi
+    done <<< "$dry_out"
+  else
+    # Legacy Playwright prints an `apt-get install -y --no-install-recommends ...` command line
+    # (often wrapped in quotes so the last package ends with `"`).
+    local install_lines
+    install_lines="$(printf '%s\n' "$dry_out" | grep -E 'apt-get[[:space:]]+install' || true)"
+    if [[ -n "$install_lines" ]]; then
+      for tok in $install_lines; do
+        stripped="${tok#\"}"
+        stripped="${stripped#\'}"
+        stripped="${stripped%\"}"
+        stripped="${stripped%\'}"
+        stripped="${stripped%;}"
+        case "$stripped" in
+          ""|sudo|apt-get|install|-y|--no-install-recommends|"&&"|DEBIAN_FRONTEND=*|sh|-c)
+            continue
+            ;;
+          -*)
+            continue
+            ;;
+        esac
+        if [[ "$stripped" =~ ^[a-z0-9][a-z0-9.+:-]*$ ]]; then
+          pkgs+=("$stripped")
+        fi
+      done
+    fi
+  fi
+
+  if [[ ${#pkgs[@]} -eq 0 ]]; then
+    if [[ "$dry_rc" -eq 0 ]]; then
+      return 0
+    fi
+    echo "__FALLBACK__"
+    return 0
+  fi
+
+  local missing=()
+  local pkg
+  for pkg in "${pkgs[@]}"; do
+    if ! dpkg-query -W -f='${Status}\n' "$pkg" 2>/dev/null | grep -q "install ok installed"; then
+      missing+=("$pkg")
+    fi
+  done
+
+  if [[ ${#missing[@]} -gt 0 ]]; then
+    printf '%s\n' "${missing[@]}" | sort -u
+  fi
+}
+
+# Collects missing apt packages via bounded dry-run.
+detect_missing_apt_packages() {
+  local dry_out dry_rc=0
+  dry_out="$(timeout -k 10 60 "$PYTHON_BIN" -m playwright install-deps --dry-run chromium 2>&1)" || dry_rc=$?
+  parse_missing_apt_packages "$dry_out" "$dry_rc"
+}
+
+prepare_fallback_apt_sources() {
+  local src_root="$APT_TMP_DIR/etc-apt"
+  mkdir -p "$src_root/sources.list.d"
+  # Copy existing system apt source lists into a temporary directory and rewrite regional
+  # Ubuntu archive mirrors (`*.archive.ubuntu.com`) to canonical `archive.ubuntu.com`,
+  # strictly preserving the original URL scheme (`http://` vs `https://`) without mutating `/etc/apt`.
+  if [[ -f /etc/apt/sources.list ]]; then
+    sed -E 's#(https?://)[a-z0-9.-]+\.archive\.ubuntu\.com#\1archive.ubuntu.com#g' \
+      /etc/apt/sources.list > "$src_root/sources.list"
+  else
+    : > "$src_root/sources.list"
+  fi
+  if [[ -d /etc/apt/sources.list.d ]]; then
+    local f base
+    shopt -s nullglob
+    for f in /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources; do
+      base="$(basename "$f")"
+      sed -E 's#(https?://)[a-z0-9.-]+\.archive\.ubuntu\.com#\1archive.ubuntu.com#g' \
+        "$f" > "$src_root/sources.list.d/$base"
+    done
+    shopt -u nullglob
+  fi
+  echo "$src_root"
+}
+
+ensure_chromium_deps() {
+  if ! command -v dpkg-query >/dev/null 2>&1 || ! command -v apt-get >/dev/null 2>&1; then
+    echo "[e2e-setup] Non-Debian/Ubuntu environment; skipping apt dependency check."
+    return 0
+  fi
+
+  local missing_raw
+  missing_raw="$(detect_missing_apt_packages)"
+  if [[ -z "$missing_raw" ]]; then
+    echo "[e2e-setup] All Playwright Chromium system dependencies are already installed; skipping apt."
+    return 0
+  fi
+
+  APT_TMP_DIR="$(mktemp -d /tmp/playwright-apt.XXXXXX)"
+  local apt_conf="$APT_TMP_DIR/apt.conf"
+  cat >"$apt_conf" <<'EOF'
 Acquire::Retries "3";
 Acquire::http::Timeout "20";
 Acquire::https::Timeout "20";
@@ -33,133 +214,68 @@ Acquire::ForceIPv4 "true";
 DPkg::Lock::Timeout "60";
 EOF
 
-chromium_installed() {
-  "$PYTHON_BIN" - <<'PY' >/dev/null 2>&1
-import os
-from playwright.sync_api import sync_playwright
-with sync_playwright() as p:
-    exe = p.chromium.executable_path
-    assert exe and os.path.isfile(exe) and os.access(exe, os.X_OK), exe
-PY
-}
-
-# 1. Install Chromium binary on cache miss (or broken cache) with bounded retries.
-if [[ "$CACHE_HIT" != "true" ]] || ! chromium_installed; then
-  installed=false
-  for attempt in 1 2 3; do
-    echo "[e2e-setup] Installing Playwright Chromium binary (attempt $attempt/3)..."
-    if timeout -k 10 300 "$PYTHON_BIN" -m playwright install chromium; then
-      installed=true
-      break
-    fi
-    echo "[e2e-setup] playwright install chromium failed on attempt $attempt; retrying..." >&2
-    sleep 3
-  done
-  if [[ "$installed" != "true" ]]; then
-    echo "[e2e-setup] Failed to install Playwright Chromium binary after 3 attempts." >&2
-    exit 1
+  local missing_pkgs=()
+  if [[ "$missing_raw" != "__FALLBACK__" ]]; then
+    while IFS= read -r line; do
+      [[ -n "$line" ]] && missing_pkgs+=("$line")
+    done <<< "$missing_raw"
+    echo "[e2e-setup] Installing ${#missing_pkgs[@]} missing system package(s): ${missing_pkgs[*]}"
+  else
+    echo "[e2e-setup] Dry-run package list unavailable; running bounded playwright install-deps chromium…"
   fi
-fi
 
-# 2. Check missing apt packages via --dry-run + dpkg-query to skip apt completely when possible.
-collect_missing_packages() {
-  local dry_out
-  dry_out="$("$PYTHON_BIN" -m playwright install-deps --dry-run chromium 2>/dev/null || true)"
-  if [[ -z "$dry_out" ]]; then
-    echo "__FALLBACK__"
-    return 0
-  fi
-  if grep -qi "All system dependencies are installed" <<<"$dry_out"; then
-    echo ""
-    return 0
-  fi
-  local pkgs
-  pkgs="$("$PYTHON_BIN" - "$dry_out" <<'PY'
-import re, sys
-text = sys.argv[1]
-pkgs = []
-for line in text.splitlines():
-    m = re.search(r'\bapt-get\s+install\b(.*)', line)
-    if not m:
-        continue
-    rest = m.group(1)
-    for tok in rest.split():
-        if tok.startswith("-") or tok in ("&&", "\\", "||", ";"):
-            continue
-        if re.fullmatch(r'[a-z0-9][a-z0-9+.:-]+', tok):
-            pkgs.append(tok)
-seen = []
-for p in pkgs:
-    if p not in seen:
-        seen.append(p)
-print(" ".join(seen))
-PY
-)"
-  if [[ -z "$pkgs" ]]; then
-    echo "__FALLBACK__"
-    return 0
-  fi
-  local missing=()
-  for pkg in $pkgs; do
-    if ! dpkg-query -W -f='${Status}\n' "$pkg" 2>/dev/null | grep -qx "install ok installed"; then
-      missing+=("$pkg")
-    fi
-  done
-  echo "${missing[*]:-}"
-}
-
-switch_to_primary_ubuntu_mirror() {
-  echo "[e2e-setup] Switching regional Ubuntu mirror to archive.ubuntu.com..."
-  for f in /etc/apt/sources.list /etc/apt/sources.list.d/*.list /etc/apt/sources.list.d/*.sources; do
-    [[ -f "$f" ]] || continue
-    sudo sed -i -E 's|https?://[a-z0-9.-]+\.archive\.ubuntu\.com/ubuntu|http://archive.ubuntu.com/ubuntu|g' "$f" || true
-  done
-}
-
-install_deps_bounded() {
-  local missing="$1"
+  local attempt
   for attempt in 1 2; do
+    local extra_apt_opts=()
     if [[ "$attempt" -eq 2 ]]; then
-      switch_to_primary_ubuntu_mirror
+      echo "[e2e-setup] Retrying apt using temporary canonical archive.ubuntu.com sources…" >&2
+      local fallback_src_root
+      fallback_src_root="$(prepare_fallback_apt_sources)"
+      extra_apt_opts+=(
+        -o "Dir::Etc::sourcelist=${fallback_src_root}/sources.list"
+        -o "Dir::Etc::sourceparts=${fallback_src_root}/sources.list.d"
+      )
     fi
-    echo "[e2e-setup] Installing system dependencies (attempt $attempt/2)..."
-    if ! sudo DEBIAN_FRONTEND=noninteractive timeout -k 10 60 apt-get -c "$APT_CONF" update; then
-      echo "[e2e-setup] apt-get update failed on attempt $attempt." >&2
-      continue
-    fi
-    if [[ "$missing" == "__FALLBACK__" ]]; then
-      if sudo DEBIAN_FRONTEND=noninteractive APT_CONFIG="$APT_CONF" timeout -k 10 150 "$PYTHON_BIN" -m playwright install-deps chromium; then
+
+    if [[ "$missing_raw" == "__FALLBACK__" ]]; then
+      if timeout -k 10 180 run_privileged env "APT_CONFIG=$apt_conf" DEBIAN_FRONTEND=noninteractive \
+        "$PYTHON_BIN" -m playwright install-deps chromium; then
         return 0
       fi
     else
-      # shellcheck disable=SC2086
-      if sudo DEBIAN_FRONTEND=noninteractive timeout -k 10 120 apt-get -c "$APT_CONF" install -y --no-install-recommends $missing; then
+      if timeout -k 10 60 run_privileged apt-get -c "$apt_conf" "${extra_apt_opts[@]}" update -qq \
+        && timeout -k 10 120 run_privileged env DEBIAN_FRONTEND=noninteractive \
+          apt-get -c "$apt_conf" "${extra_apt_opts[@]}" install -y --no-install-recommends "${missing_pkgs[@]}"; then
         return 0
       fi
     fi
-    echo "[e2e-setup] System dependency install failed on attempt $attempt." >&2
+    echo "[e2e-setup] System dependency install attempt ${attempt} failed." >&2
+    sleep 5
   done
+
+  echo "[e2e-setup] Failed to install Playwright Chromium system dependencies after 2 attempts." >&2
   return 1
 }
 
-if command -v dpkg-query >/dev/null 2>&1 && command -v apt-get >/dev/null 2>&1; then
-  MISSING_PKGS="$(collect_missing_packages)"
-  if [[ -z "$MISSING_PKGS" ]]; then
-    echo "[e2e-setup] All Playwright Chromium system packages already installed; skipping apt."
-  else
-    echo "[e2e-setup] Missing Chromium system packages: $MISSING_PKGS"
-    install_deps_bounded "$MISSING_PKGS"
-  fi
-fi
-
-# 3. Verify Chromium launches cleanly and evaluates JS before starting pytest.
-echo "[e2e-setup] Probing headless Chromium launch..."
-timeout -k 10 60 "$PYTHON_BIN" - <<'PY'
+verify_chromium_launch() {
+  echo "[e2e-setup] Verifying headless Chromium launch probe…"
+  timeout -k 10 60 "$PYTHON_BIN" - <<'PY'
 from playwright.sync_api import sync_playwright
 with sync_playwright() as p:
     browser = p.chromium.launch(headless=True)
-    page = browser.new_page()
-    assert page.evaluate("1 + 1") == 2
-    browser.close()
+    try:
+        page = browser.new_page()
+        assert page.evaluate("1 + 1") == 2
+    finally:
+        browser.close()
 print("[e2e-setup] Headless Chromium launch probe OK.")
 PY
+}
+
+if [[ "${ENSURE_PLAYWRIGHT_SOURCE_ONLY:-0}" == "1" ]]; then
+  return 0 2>/dev/null || exit 0
+fi
+
+ensure_chromium_binary
+ensure_chromium_deps
+verify_chromium_launch

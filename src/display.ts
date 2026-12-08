@@ -39,6 +39,11 @@ export interface DesktopOptions {
   resized?: (signal: AbortSignal) => Promise<void>;
   /** Custom target display size calculator (e.g. for Fit vs 1:1 HiDPI). Defaults to `desktopSize(host)`. */
   size?: (host: HTMLElement) => { width: number; height: number };
+  /**
+   * Device pixel ratio divisor applied to CSS sizing in `"1:1"` mode so HiDPI displays
+   * render crisp 1:1 physical pixels (`mode.width / dpr` CSS px) instead of magnifying 2x.
+   */
+  dpr?: () => number;
 }
 
 export interface AttachedDesktop {
@@ -59,13 +64,27 @@ export function attachDesktop(
   const host = canvas.parentElement!;
   let frameId = 0;
   let lastFrame = -1;
+  let lastDpr = 0;
   let pixels: ImageData | undefined;
+  const currentDpr = () => {
+    const raw = options.dpr ? options.dpr() : 1;
+    return Number.isFinite(raw) && raw > 0 ? raw : 1;
+  };
+  const syncCanvasCssSize = (width: number, height: number, dpr: number) => {
+    canvas.style.setProperty("--screen-aspect", String(width / height));
+    canvas.style.setProperty("--screen-css-w", `${Math.round(width / dpr)}px`);
+    canvas.style.setProperty("--screen-css-h", `${Math.round(height / dpr)}px`);
+  };
   const draw = () => {
     const mode = vm.display?.mode;
     if (mode) {
+      const dpr = currentDpr();
       const changed = canvas.width !== mode.width || canvas.height !== mode.height;
+      if (changed || dpr !== lastDpr) {
+        lastDpr = dpr;
+        syncCanvasCssSize(mode.width, mode.height, dpr);
+      }
       if (changed) {
-        canvas.style.setProperty("--screen-aspect", String(mode.width / mode.height));
         canvas.width = mode.width;
         canvas.height = mode.height;
       }
@@ -242,6 +261,14 @@ export function attachDesktop(
   }, { once: true });
 
   return {
-    requestResize: () => scheduleResize(50),
+    requestResize: () => {
+      const mode = vm.display?.mode;
+      if (mode) {
+        const dpr = currentDpr();
+        lastDpr = dpr;
+        syncCanvasCssSize(mode.width, mode.height, dpr);
+      }
+      scheduleResize(50);
+    },
   };
 }
