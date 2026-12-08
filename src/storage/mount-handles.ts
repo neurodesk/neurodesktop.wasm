@@ -697,6 +697,12 @@ export class IdbMountHandleStore implements MountHandleStore {
         this.ephemeralOnlyIds.delete(id);
         return;
       }
+      for (const absentKey of absentChecks) {
+        if (this.ephemeralOnlyIds.has(absentKey) && this.ephemeral.has(absentKey)) {
+          throw new MountHandleRedirectStaleError(absentKey);
+        }
+      }
+      let guardChecksPassed = absentChecks.length === 0;
       try {
         const db = await this.openDb();
         const tx = db.transaction(STORE_NAME, "readwrite");
@@ -708,14 +714,15 @@ export class IdbMountHandleStore implements MountHandleStore {
             throw new MountHandleRedirectStaleError(absentKey);
           }
         }
+        guardChecksPassed = true;
         store.delete(id);
         await txDone(tx);
         this.ephemeral.delete(id);
         this.ephemeralOnlyIds.delete(id);
         this.notifyPeers();
       } catch (err) {
-        if (err instanceof MountHandleRedirectStaleError) {
-          throw err;
+        if (err instanceof MountHandleRedirectStaleError || !guardChecksPassed) {
+          throw err instanceof Error ? err : new Error(String(err));
         }
         // Only suppress a delete error if durable absence is freshly confirmed right now
         // under the database lock — never rely on a potentially stale ephemeralOnlyIds marker.

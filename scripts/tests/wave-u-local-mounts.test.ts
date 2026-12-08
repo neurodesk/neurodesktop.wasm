@@ -1465,8 +1465,8 @@ test("Wave U Track 1 Round 7 hardening: concurrent Forget on rebound ID, stale e
   s7A.close();
   s7B.close();
 
-  // 8. Two concurrent forget(oldId) calls where the first clears the redirect while the second
-  //    awaits hasKey(oldId) must both resolve cleanly without passing undefined to IndexedDB.
+  // 8. Two concurrent forget(oldId) calls with a deterministic gate holding the second lookup
+  //    paused inside hasKey(oldId) until the first call completes and clears the redirect.
   const db8 = `wave-u-r9-conc-forget-${Date.now()}`;
   const s8A = new IdbMountHandleStore(db8);
   const s8B = new IdbMountHandleStore(db8);
@@ -1480,7 +1480,32 @@ test("Wave U Track 1 Round 7 hardening: concurrent Forget on rebound ID, stale e
   const oldId8 = m8.savedId!;
   const dur8 = await s8B.upsert({ alias: "conc8", label: "conc8", handle: clone8 });
   await tab8.allowWrites(m8.name);
-  await Promise.all([tab8.forget(oldId8), tab8.forget(oldId8)]);
+  const origHasKey8 = s8A.hasKey.bind(s8A);
+  let hasKeyCalls8 = 0;
+  let releaseSecondHasKey8!: () => void;
+  let secondHasKeyEntered8!: () => void;
+  const secondHasKeyGate8 = new Promise<void>((r) => {
+    releaseSecondHasKey8 = r;
+  });
+  const secondHasKeyStarted8 = new Promise<void>((r) => {
+    secondHasKeyEntered8 = r;
+  });
+  s8A.hasKey = async (id: string) => {
+    const idx = ++hasKeyCalls8;
+    const res = await origHasKey8(id);
+    // Hold the second caller's initial hasKey() until the first forget() finishes and clears the redirect:
+    if (idx === 2) {
+      secondHasKeyEntered8();
+      await secondHasKeyGate8;
+    }
+    return res;
+  };
+  const firstForget8 = tab8.forget(oldId8);
+  const secondForget8 = tab8.forget(oldId8);
+  await secondHasKeyStarted8;
+  await firstForget8;
+  releaseSecondHasKey8();
+  await secondForget8;
   assert.equal(await s8B.get(dur8.id), undefined);
   tab8.dispose();
   s8A.close();
@@ -1517,4 +1542,129 @@ test("Wave U Track 1 Round 7 hardening: concurrent Forget on rebound ID, stale e
   tab9.dispose();
   s9A.close();
   s9B.close();
+});
+
+test("Wave U Track 1 Round 10 hardening: atomic remove guards ephemeral-only reuse, post-lookup durable reuse, and aborted guard checks", async () => {
+  // 1. Reused ephemeral-only key (DataCloneError fallback while IDB is available) aborts guarded canonical delete.
+  const db1 = `wave-u-r10-eph-guard-${Date.now()}`;
+  const s1A = new IdbMountHandleStore(db1);
+  const s1B = new IdbMountHandleStore(db1);
+  const tag1 = "r10-orig-1";
+  const clone1 = { kind: "directory", name: "orig10", __tag: tag1 } as unknown as FileSystemDirectoryHandle;
+  const dir1 = makeFakeDirHandle({ name: "orig10", id: tag1, readPerm: "granted" });
+  const replEph1 = makeFakeDirHandle({ name: "repl_eph10", id: "r10-repl-eph" });
+  (dir1.handle as unknown as Record<string, unknown>).isSameEntry = async (other: unknown) =>
+    Boolean(other && typeof other === "object" && ((other as { __tag?: string }).__tag === tag1 || (other as { __fakeId?: string }).__fakeId === tag1));
+  const tab1 = new LocalMounts({ workspace: new Workspace(new LocalMemoryFs()), handleStore: s1A });
+  const m1 = await tab1.mountHandle(dir1.handle, "read");
+  const oldId1 = m1.savedId!;
+  const dur1 = await s1B.upsert({ alias: "orig10", label: "orig10", handle: clone1 });
+  await tab1.allowWrites(m1.name);
+  // Inject ephemeral-only reuse at oldId1 right after the post-unmount hasKey() lookup:
+  const origHasKey1 = s1A.hasKey.bind(s1A);
+  let hasKeyCount1 = 0;
+  s1A.hasKey = async (id: string) => {
+    const res = await origHasKey1(id);
+    if (++hasKeyCount1 === 2) {
+      // Non-cloneable handle falls back to ephemeral-only under oldId1!
+      await s1A.upsert({ alias: "repl_eph10", label: "repl_eph10", handle: replEph1.handle, existingId: oldId1 });
+    }
+    return res;
+  };
+  await tab1.forget(oldId1);
+  assert.equal(await s1A.get(oldId1), undefined, "reused ephemeral-only record at oldId1 must be deleted");
+  assert.ok(await s1B.get(dur1.id), "canonical durable record must remain intact");
+  tab1.dispose();
+  s1A.close();
+  s1B.close();
+
+  // 2. Durable key reuse right after the post-unmount hasKey() lookup hits MountHandleRedirectStaleError in remove().
+  const db2 = `wave-u-r10-post-lookup-${Date.now()}`;
+  const s2A = new IdbMountHandleStore(db2);
+  const s2B = new IdbMountHandleStore(db2);
+  const tag2 = "r10-orig-2";
+  const cloneOrig2 = { kind: "directory", name: "orig10b", __tag: tag2 } as unknown as FileSystemDirectoryHandle;
+  const cloneRepl2 = { kind: "directory", name: "repl10b", __tag: "r10-repl-2" } as unknown as FileSystemDirectoryHandle;
+  const dir2 = makeFakeDirHandle({ name: "orig10b", id: tag2, readPerm: "granted" });
+  (dir2.handle as unknown as Record<string, unknown>).isSameEntry = async (other: unknown) =>
+    Boolean(other && typeof other === "object" && ((other as { __tag?: string }).__tag === tag2 || (other as { __fakeId?: string }).__fakeId === tag2));
+  const tab2 = new LocalMounts({ workspace: new Workspace(new LocalMemoryFs()), handleStore: s2A });
+  const m2 = await tab2.mountHandle(dir2.handle, "read");
+  const oldId2 = m2.savedId!;
+  const dur2 = await s2B.upsert({ alias: "orig10b", label: "orig10b", handle: cloneOrig2 });
+  await tab2.allowWrites(m2.name);
+  const origHasKey2 = s2A.hasKey.bind(s2A);
+  let hasKeyCount2 = 0;
+  s2A.hasKey = async (id: string) => {
+    const res = await origHasKey2(id);
+    if (++hasKeyCount2 === 2) {
+      await s2B.upsert({ alias: "repl10b", label: "repl10b", handle: cloneRepl2, existingId: oldId2 });
+    }
+    return res;
+  };
+  await tab2.forget(oldId2);
+  assert.equal(await s2B.get(oldId2), undefined, "post-lookup reused durable record at oldId2 must be deleted");
+  assert.ok(await s2B.get(dur2.id), "canonical durable record must NOT be deleted");
+  tab2.dispose();
+  s2A.close();
+  s2B.close();
+
+  // 3. Aborted guard getKey(oldId) inside remove() propagates failure even when canonical record is already absent.
+  const db3 = `wave-u-r10-abort-guard-${Date.now()}`;
+  const s3A = new IdbMountHandleStore(db3);
+  const s3B = new IdbMountHandleStore(db3);
+  const tag3 = "r10-orig-3";
+  const cloneOrig3 = { kind: "directory", name: "orig10c", __tag: tag3 } as unknown as FileSystemDirectoryHandle;
+  const cloneRepl3 = { kind: "directory", name: "repl10c", __tag: "r10-repl-3" } as unknown as FileSystemDirectoryHandle;
+  const dir3 = makeFakeDirHandle({ name: "orig10c", id: tag3, readPerm: "granted" });
+  (dir3.handle as unknown as Record<string, unknown>).isSameEntry = async (other: unknown) =>
+    Boolean(other && typeof other === "object" && ((other as { __tag?: string }).__tag === tag3 || (other as { __fakeId?: string }).__fakeId === tag3));
+  const tab3 = new LocalMounts({ workspace: new Workspace(new LocalMemoryFs()), handleStore: s3A });
+  const m3 = await tab3.mountHandle(dir3.handle, "read");
+  const oldId3 = m3.savedId!;
+  const dur3 = await s3B.upsert({ alias: "orig10c", label: "orig10c", handle: cloneOrig3 });
+  await tab3.allowWrites(m3.name);
+  const origHasKey3 = s3A.hasKey.bind(s3A);
+  let hasKeyCount3 = 0;
+  let dbHandle3: IDBDatabase | undefined;
+  let origTx3: IDBDatabase["transaction"] | undefined;
+  s3A.hasKey = async (id: string) => {
+    const res = await origHasKey3(id);
+    if (++hasKeyCount3 === 2) {
+      // Peer deletes canonical dur3 AND writes replacement at oldId3, then readwrite getKey(oldId3) aborts:
+      await s3B.remove(dur3.id);
+      await s3B.upsert({ alias: "repl10c", label: "repl10c", handle: cloneRepl3, existingId: oldId3 });
+      dbHandle3 = await (s3A as unknown as { openDb: () => Promise<IDBDatabase> }).openDb();
+      origTx3 = dbHandle3.transaction.bind(dbHandle3);
+      (dbHandle3 as unknown as { transaction: typeof dbHandle3.transaction }).transaction = ((
+        storeNames: string | Iterable<string>,
+        mode?: IDBTransactionMode,
+      ) => {
+        const tx = origTx3!(storeNames, mode);
+        if (mode === "readwrite") {
+          const origObjStore = tx.objectStore.bind(tx);
+          tx.objectStore = ((name: string) => {
+            const st = origObjStore(name);
+            st.getKey = (() => {
+              throw new DOMException("Aborted guard check", "AbortError");
+            }) as typeof st.getKey;
+            return st;
+          }) as typeof tx.objectStore;
+        }
+        return tx;
+      }) as typeof dbHandle3.transaction;
+    }
+    return res;
+  };
+  try {
+    await assert.rejects(() => tab3.forget(oldId3), /Aborted guard check/);
+    assert.ok(await s3B.get(oldId3), "replacement at oldId3 must remain and forget must not report false success");
+  } finally {
+    if (dbHandle3 && origTx3) {
+      (dbHandle3 as unknown as { transaction: typeof dbHandle3.transaction }).transaction = origTx3;
+    }
+    tab3.dispose();
+    s3A.close();
+    s3B.close();
+  }
 });
