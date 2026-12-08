@@ -22,20 +22,21 @@ const logLine = (...args) => { if (!jsonOutput) console.log(...args); };
 
 // Upper bounds (KiB) for uncompressed static JS referenced from each HTML entry.
 // Baseline at 5f24c4f:
-//   index.html:      1586.9 KiB
-//   jupyter.html:    1713.1 KiB -> 1277.8 KiB -> ~142.5 KiB -> ~114.3 KiB (Wave P4a)
-//   containers.html: 3378.9 KiB -> 2075.7 KiB (-1303.2 KiB: NiiVue + CodeMirror + Notebook deferred)
-//   vscode.html:    19522.0 KiB -> 18248.9 KiB -> ~16668 KiB (Wave T: runtime, sql.js, archive-lib & PythonKernel deferred)
+//   index.html:      1586.9 KiB -> ~1268 KiB (Wave U: sql.js + node-forge deferred)
+//   jupyter.html:    1713.1 KiB -> ~114.3 KiB -> ~102 KiB (Wave U: storage/connectors/runtime-host & cache deferred)
+//   containers.html: 3378.9 KiB -> 2075.7 KiB -> ~1825 KiB (Wave U: node-forge deferred; Display/XServer lazy)
+//   vscode.html:    19522.0 KiB -> 18248.9 KiB -> ~16682 KiB (Wave T: runtime, sql.js, archive-lib & PythonKernel deferred)
 const BUDGETS_KB = {
-  "index.html": 1700,
-  "jupyter.html": 145,
-  "containers.html": 2200,
+  "index.html": 1450,
+  "jupyter.html": 130,
+  "containers.html": 2000,
   "vscode.html": 17200,
 };
 
-// Entries whose static startup closure must stay free of VM/CVMFS runtime chunks.
+// Entries whose static startup closure must stay free of deferred runtime chunks.
 const FORBIDDEN_STATIC_PATTERNS = {
-  "jupyter.html": [/^core-/, /^cpus-/, /^sql-wasm-browser-/],
+  "index.html": [/^sql-wasm-browser-/],
+  "jupyter.html": [/^core-/, /^cpus-/, /^sql-wasm-browser-/, /^cache-/],
   "vscode.html": [/^core-/, /^cpus-/, /^sql-wasm-browser-/],
 };
 

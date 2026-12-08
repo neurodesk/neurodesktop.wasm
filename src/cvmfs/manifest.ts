@@ -1,7 +1,6 @@
 import { type CvmfsActivity, trackDownload } from "./activity.ts";
 import { sha1 } from "@noble/hashes/legacy.js";
 import { bytesToHex } from "@noble/hashes/utils.js";
-import forge from "node-forge";
 import {
   checkedHash,
   decodeObject,
@@ -10,6 +9,22 @@ import {
   isCvmfsTransportError,
   MAX_OBJECT_BYTES,
 } from "./objects.ts";
+
+type ForgeModule = typeof import("node-forge");
+let forgePromise: Promise<ForgeModule> | undefined;
+
+/** Lazily loads `node-forge` on first CVMFS signature verification so initial page bundles stay small. */
+function loadForge(): Promise<ForgeModule> {
+  if (!forgePromise) {
+    forgePromise = import("node-forge")
+      .then((mod) => (mod.default ?? mod) as ForgeModule)
+      .catch((error) => {
+        forgePromise = undefined;
+        throw error;
+      });
+  }
+  return forgePromise;
+}
 
 const ascii = new TextDecoder("utf-8", { fatal: true });
 const encoder = new TextEncoder();
@@ -62,14 +77,15 @@ export interface SnapshotBundle {
   readonly certificateObjectBytes: Uint8Array<ArrayBuffer>;
 }
 
-function verifyWhitelistBytes(
+async function verifyWhitelistBytes(
   whitelistBytes: Uint8Array<ArrayBuffer>,
   repository: string,
   masterKey: string,
   nowMs: number,
-): string[] {
+): Promise<string[]> {
+  const forge = await loadForge();
   const whitelist = signedLetter(whitelistBytes);
-  const key = forge.pki.publicKeyFromPem(masterKey) as forge.pki.rsa.PublicKey;
+  const key = forge.pki.publicKeyFromPem(masterKey) as import("node-forge").pki.rsa.PublicKey;
   // CVMFS's master key signs the printable hash with raw PKCS#1 v1.5 padding.
   if (!key.verify(whitelist.hash, forge.util.binary.raw.encode(whitelist.signature), "NONE")) {
     throw new Error("CVMFS whitelist signature did not verify");
@@ -128,12 +144,12 @@ export async function fetchSnapshotBundle(
   const fetchAndPreVerify = async (
     label: string,
     url: string,
-    verify?: (bytes: Uint8Array<ArrayBuffer>) => void,
+    verify?: (bytes: Uint8Array<ArrayBuffer>) => void | Promise<void>,
   ): Promise<Uint8Array<ArrayBuffer>> => {
     try {
       return await trackDownload(activity, label, async (receive) => {
         const bytes = await fetchBytes(url, fetcher, 64 * 1024, "no-cache", signal, receive);
-        verify?.(bytes);
+        await verify?.(bytes);
         return bytes;
       });
     } catch (err) {
@@ -154,7 +170,9 @@ export async function fetchSnapshotBundle(
       "/.cvmfswhitelist",
       `${base}/.cvmfswhitelist`,
       preVerify
-        ? (bytes) => { verifyWhitelistBytes(bytes, preVerify.repository, preVerify.masterKey, preVerify.nowMs ?? Date.now()); }
+        ? async (bytes) => {
+            await verifyWhitelistBytes(bytes, preVerify.repository, preVerify.masterKey, preVerify.nowMs ?? Date.now());
+          }
         : undefined,
     ),
   ]);
@@ -199,7 +217,10 @@ export async function verifySnapshotBundle(
   masterKey: string,
   nowMs = Date.now(),
 ): Promise<Snapshot> {
-  const fingerprints = verifyWhitelistBytes(bundle.whitelistBytes, repository, masterKey, nowMs);
+  const [forge, fingerprints] = await Promise.all([
+    loadForge(),
+    verifyWhitelistBytes(bundle.whitelistBytes, repository, masterKey, nowMs),
+  ]);
   const { manifest, revision, rootCatalog, certificateHash } = parseValidatedManifest(bundle.manifestBytes, repository);
 
   const certificateBytes = await decodeObject(bundle.certificateObjectBytes, certificateHash, 0);

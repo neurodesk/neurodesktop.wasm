@@ -1,0 +1,208 @@
+import type { NiiVueVolumeLike } from "./analysis.ts";
+import {
+  SCENE_BOOKMARK_SCHEMA_VERSION,
+  type LoadedLabelAtlas,
+  type NiivueSceneBookmark,
+} from "./atlas.ts";
+import {
+  allocateClusterDsegPaths,
+  encodeNifti1LabelVolume,
+  formatClusterDsegTsv,
+  labelStatClusters,
+} from "./cluster-export.ts";
+import type { ClusterScanSnapshot, ClusterTableResult } from "./clusters.ts";
+import { normalizeWorkspacePath } from "./layer-source.ts";
+import { gzipNiftiBytes, workspacePathExists } from "./view-sidecars.ts";
+import type { NiivueHostIO } from "./view.ts";
+
+export interface BookmarkVolumeLike {
+  id: string;
+  name?: string;
+  colormap: string;
+  opacity?: number;
+  cal_min?: number;
+  cal_max?: number;
+  colormapNegative?: unknown;
+  cal_minNeg?: unknown;
+  cal_maxNeg?: unknown;
+}
+
+export interface BookmarkMeshLike {
+  id: string;
+  opacity?: number;
+}
+
+/** Builds a workspace-only `.niivue.json` scene bookmark object from current viewer layers. */
+export function buildSceneBookmarkSnapshot(options: {
+  volumes: readonly BookmarkVolumeLike[];
+  meshes: readonly BookmarkMeshLike[];
+  volumeWorkspacePaths: ReadonlyMap<string, string>;
+  meshWorkspacePaths: ReadonlyMap<string, string>;
+  validColormaps: readonly string[];
+  sliceType: NiivueSceneBookmark["sliceType"];
+  crosshairMM?: readonly [number, number, number];
+  totalFrames4D: number;
+  currentFrame4D: number;
+  loadedAtlas?: LoadedLabelAtlas;
+}): NiivueSceneBookmark {
+  const volumes = options.volumes.map((v) => {
+    const wsPath = options.volumeWorkspacePaths.get(v.id);
+    if (!wsPath) {
+      throw new Error(
+        `Volume "${v.name}" is not a workspace file in /data and cannot be saved in a workspace-only .niivue.json scene bookmark.`,
+      );
+    }
+    const layer: NiivueSceneBookmark["volumes"][number] = {
+      path: wsPath,
+      colormap: options.validColormaps.includes(v.colormap) ? v.colormap : "gray",
+      opacity: typeof v.opacity === "number" && Number.isFinite(v.opacity) ? Math.max(0, Math.min(1, v.opacity)) : 1,
+    };
+    if (
+      typeof v.cal_min === "number" &&
+      typeof v.cal_max === "number" &&
+      Number.isFinite(v.cal_min) &&
+      Number.isFinite(v.cal_max) &&
+      v.cal_min < v.cal_max
+    ) {
+      layer.cal_min = v.cal_min;
+      layer.cal_max = v.cal_max;
+    }
+    if (
+      typeof v.colormapNegative === "string" &&
+      v.colormapNegative &&
+      options.validColormaps.includes(v.colormapNegative)
+    ) {
+      layer.colormapNegative = v.colormapNegative;
+    }
+    if (
+      typeof v.cal_minNeg === "number" &&
+      typeof v.cal_maxNeg === "number" &&
+      Number.isFinite(v.cal_minNeg) &&
+      Number.isFinite(v.cal_maxNeg)
+    ) {
+      layer.cal_minNeg = v.cal_minNeg;
+      layer.cal_maxNeg = v.cal_maxNeg;
+    }
+    return layer;
+  });
+  if (!volumes.length) throw new Error("No volumes loaded to bookmark.");
+
+  const meshes = options.meshes
+    .map((m) => {
+      const wsPath = options.meshWorkspacePaths.get(m.id);
+      return wsPath ? { path: wsPath, opacity: typeof m.opacity === "number" ? m.opacity : 1 } : undefined;
+    })
+    .filter((m): m is { path: string; opacity: number } => Boolean(m));
+
+  return {
+    schemaVersion: SCENE_BOOKMARK_SCHEMA_VERSION,
+    sliceType: options.sliceType,
+    crosshairMM: options.crosshairMM ? ([...options.crosshairMM] as [number, number, number]) : undefined,
+    frame4D: options.totalFrames4D > 1 ? options.currentFrame4D : undefined,
+    volumes,
+    meshes: meshes.length ? meshes : undefined,
+    atlasPath: options.loadedAtlas?.path,
+    atlasLutPath: options.loadedAtlas?.lutPath,
+  };
+}
+
+/** Resolves a writable destination path for saving a `.niivue.json` bookmark (respecting RO mount redirection). */
+export async function resolveBookmarkSavePath(
+  io: NiivueHostIO,
+  bookmark: NiivueSceneBookmark,
+  targetPath?: string,
+): Promise<string> {
+  if (targetPath) {
+    const normalized = normalizeWorkspacePath(targetPath);
+    return io.outputPathFor ? io.outputPathFor(normalized).path : normalized;
+  }
+  const baseVol = bookmark.volumes[0].path;
+  const slash = baseVol.lastIndexOf("/");
+  const dir = slash >= 0 ? baseVol.slice(0, slash) : "";
+  const stem = (slash >= 0 ? baseVol.slice(slash + 1) : baseVol).replace(/\.nii(\.gz)?$/i, "") || "scene";
+  const desired = `${stem}.niivue.json`;
+  const rawDest = io.uniquePath ? await io.uniquePath(dir, desired) : (dir ? `${dir}/${desired}` : desired);
+  return io.outputPathFor ? io.outputPathFor(rawDest).path : rawDest;
+}
+
+/** Encodes and writes a ranked INT16 cluster mask (`*_clusters_dseg.nii.gz`) + BIDS LUT (`*_clusters_dseg.tsv`). */
+export async function saveClusterMaskArtifacts(options: {
+  io: NiivueHostIO;
+  vol: NiiVueVolumeLike & {
+    id: string;
+    name?: string;
+    hdr?: NiiVueVolumeLike["hdr"] & { qform_code?: number; sform_code?: number };
+  };
+  clusterSnap: ClusterTableResult;
+  scanSnap: ClusterScanSnapshot | undefined;
+  rawSourceHeader: Uint8Array | undefined;
+  srcWsPath: string | undefined;
+}): Promise<{
+  niftiPath: string;
+  tsvPath: string;
+  maxLabel: number;
+  labeledClusters: number;
+  totalClusters: number;
+  truncated: boolean;
+  exceedsCohortLabelCap: boolean;
+  geometryPreservedFromRawHeader: boolean;
+  tsvSaved: boolean;
+  warnings: string[];
+}> {
+  const { io, vol, clusterSnap, scanSnap, rawSourceHeader, srcWsPath } = options;
+  if (!io.writeFile) throw new Error("Workspace writeFile bridge is not available.");
+
+  const masked = labelStatClusters(vol, clusterSnap, scanSnap);
+  const encoded = encodeNifti1LabelVolume({
+    labels: masked.labels,
+    nx: masked.nx,
+    ny: masked.ny,
+    nz: masked.nz,
+    maxLabel: masked.maxLabel,
+    rawSourceHeader,
+    fallbackHdr: vol.hdr,
+  });
+
+  const canGzip = typeof CompressionStream === "function";
+  const niftiOutBytes = canGzip ? await gzipNiftiBytes(encoded.bytes) : encoded.bytes;
+  const ext: ".nii.gz" | ".nii" = canGzip ? ".nii.gz" : ".nii";
+  const outputBasePath = srcWsPath && io.outputPathFor ? io.outputPathFor(srcWsPath).path : srcWsPath;
+  const { niftiPath, tsvPath } = await allocateClusterDsegPaths(
+    outputBasePath,
+    vol.name ?? clusterSnap.volumeName ?? "statmap",
+    (p) => workspacePathExists(io, p),
+    ext,
+  );
+
+  await io.writeFile(niftiPath, niftiOutBytes);
+  let tsvSaved = false;
+  const warnings: string[] = [];
+  if (encoded.warning) warnings.push(encoded.warning);
+  if (masked.truncated) {
+    warnings.push(`saved top ${masked.labeledClusterCount} of ${masked.totalClusters} clusters`);
+  }
+  if (masked.exceedsCohortLabelCap) {
+    warnings.push(`Cohort dseg_all_labels caps per-scan labels at 256 (exported ${masked.labeledClusterCount})`);
+  }
+
+  const tsvText = formatClusterDsegTsv(clusterSnap);
+  try {
+    await io.writeFile(tsvPath, new TextEncoder().encode(tsvText));
+    tsvSaved = true;
+  } catch (tsvErr) {
+    warnings.push(`mask saved, but LUT write failed (${tsvErr instanceof Error ? tsvErr.message : tsvErr})`);
+  }
+
+  return {
+    niftiPath,
+    tsvPath,
+    maxLabel: masked.maxLabel,
+    labeledClusters: masked.labeledClusterCount,
+    totalClusters: masked.totalClusters,
+    truncated: masked.truncated,
+    exceedsCohortLabelCap: masked.exceedsCohortLabelCap,
+    geometryPreservedFromRawHeader: encoded.geometryPreservedFromRawHeader,
+    tsvSaved,
+    warnings,
+  };
+}

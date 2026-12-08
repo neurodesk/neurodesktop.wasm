@@ -1,12 +1,4 @@
 import type { Workspace } from "../app/files.ts";
-import { clearArchiveRangeCache } from "../archives/ranges.ts";
-import {
-  getCvmfsBudgetPreset,
-  resolveBudgetBytes,
-  setCvmfsBudgetPreset,
-  type CacheBudgetPreset,
-  type PruneResult,
-} from "../cvmfs/cache.ts";
 import {
   clearOpfsData,
   copyOpfsTopLevelEntry,
@@ -39,35 +31,15 @@ import {
   type SlotMetaV2,
   type SlotName,
 } from "./opfs-slots.ts";
-import {
-  clearCvmfsDiskCache,
-  clearMlModelCache,
-  clearPyodideRuntimeCache,
-  getStorageSummary,
-  ML_MODEL_CACHE_NAMES,
-  pruneCvmfsDiskCache,
-  PYODIDE_RUNTIME_CACHE_PREFIX,
-  type OpfsSummaryReader,
-  type StorageSummary,
-} from "./storage-summary.ts";
+import type { OpfsSummaryReader, StorageSummary } from "./storage-summary.ts";
+import type { CacheBudgetPreset, PruneResult } from "../cvmfs/cache.ts";
 
 export {
-  clearArchiveRangeCache,
-  clearCvmfsDiskCache,
-  clearMlModelCache,
   clearOpfsData,
-  clearPyodideRuntimeCache,
   getContainerSourceMode,
-  getCvmfsBudgetPreset,
-  getStorageSummary,
   isOpfsSupported,
   isPersistEnabled,
-  ML_MODEL_CACHE_NAMES,
-  pruneCvmfsDiskCache,
-  PYODIDE_RUNTIME_CACHE_PREFIX,
-  resolveBudgetBytes,
   setContainerSourceMode,
-  setCvmfsBudgetPreset,
   setPersistPreference,
   type CacheBudgetPreset,
   type ContainerSourceMode,

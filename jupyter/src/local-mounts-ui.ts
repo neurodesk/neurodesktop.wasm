@@ -1,6 +1,6 @@
 import type { JupyterFrontEnd } from "@jupyterlab/application";
 import { Dialog, showDialog, showErrorMessage } from "@jupyterlab/apputils";
-import { errorMessage, getBridge, type BridgeLocalMount } from "./bridge.ts";
+import { errorMessage, getBridge, type BridgeLocalFolderEntry } from "./bridge.ts";
 
 const SECTION_CSS =
   "border:1px solid var(--jp-border-color2);border-radius:5px;padding:6px 8px;background:var(--jp-layout-color0);font-size:11px;";
@@ -65,9 +65,12 @@ export function createLocalMountsSection(app: JupyterFrontEnd): {
     mountRoBtn.disabled = true;
   }
 
-  const renderList = (mounts: BridgeLocalMount[]) => {
+  const renderList = (entries: BridgeLocalFolderEntry[]) => {
     listEl.replaceChildren();
-    if (!mounts.length) {
+    const mounted = entries.filter((e) => e.state === "mounted");
+    const remembered = entries.filter((e) => e.state !== "mounted");
+
+    if (!mounted.length && !remembered.length) {
       const empty = document.createElement("div");
       empty.style.cssText = "color:var(--jp-ui-font-color2);";
       empty.textContent = "No local folders mounted.";
@@ -75,7 +78,7 @@ export function createLocalMountsSection(app: JupyterFrontEnd): {
       return;
     }
 
-    for (const m of mounts) {
+    for (const m of mounted) {
       const card = document.createElement("div");
       card.dataset.testid = `nd-local-mount-card-${m.name}`;
       card.style.cssText =
@@ -214,8 +217,101 @@ export function createLocalMountsSection(app: JupyterFrontEnd): {
       });
       rowBtns.append(unmountBtn);
 
+      if (m.savedId) {
+        const savedId = m.savedId;
+        const forgetBtn = document.createElement("button");
+        forgetBtn.type = "button";
+        forgetBtn.dataset.testid = `nd-local-mount-forget-${m.name}`;
+        forgetBtn.textContent = "Forget";
+        forgetBtn.title = "Unmount and remove this remembered folder from browser storage (never touches host files)";
+        forgetBtn.style.cssText = BTN_CSS;
+        forgetBtn.addEventListener("click", async () => {
+          try {
+            await bridge.forgetLocalFolder(savedId);
+            statusEl.textContent = `Forgot remembered folder "${m.label}" (host files untouched).`;
+            await app.commands.execute("filebrowser:refresh").catch(() => {});
+          } catch (err) {
+            statusEl.textContent = `Forget failed: ${errorMessage(err)}`;
+          }
+        });
+        rowBtns.append(forgetBtn);
+      }
+
       card.append(rowBtns);
       listEl.append(card);
+    }
+
+    if (remembered.length) {
+      const heading = document.createElement("div");
+      heading.style.cssText = "font-size:10px;font-weight:600;color:var(--jp-ui-font-color2);margin-top:4px;";
+      heading.textContent = "Remembered Folders (Re-authorize Read-Only)";
+      listEl.append(heading);
+
+      for (const rem of remembered) {
+        if (!rem.savedId) continue;
+        const savedId = rem.savedId;
+        const card = document.createElement("div");
+        card.dataset.testid = `nd-remembered-folder-card-${rem.name}`;
+        card.dataset.savedId = savedId;
+        card.style.cssText =
+          "border:1px dashed var(--jp-border-color2);border-radius:4px;padding:5px 6px;display:flex;flex-direction:column;gap:4px;background:var(--jp-layout-color1);";
+
+        const top = document.createElement("div");
+        top.style.cssText = "display:flex;justify-content:space-between;align-items:center;gap:6px;";
+        const nameEl = document.createElement("strong");
+        nameEl.textContent = rem.label;
+        const badge = document.createElement("span");
+        badge.dataset.testid = `nd-remembered-folder-badge-${rem.name}`;
+        badge.style.cssText =
+          "font-size:10px;padding:1px 5px;border-radius:3px;border:1px solid var(--jp-border-color1);color:#b45309;";
+        badge.textContent = rem.state === "unavailable" ? "Unavailable" : "Needs Permission";
+        top.append(nameEl, badge);
+        card.append(top);
+
+        if (rem.reason) {
+          const note = document.createElement("div");
+          note.style.cssText = "font-size:10px;color:var(--jp-ui-font-color2);";
+          note.textContent = rem.reason;
+          card.append(note);
+        }
+
+        const rowBtns = document.createElement("div");
+        rowBtns.style.cssText = "display:flex;flex-wrap:wrap;gap:4px;";
+
+        const reconnectBtn = document.createElement("button");
+        reconnectBtn.type = "button";
+        reconnectBtn.dataset.testid = `nd-remembered-folder-reconnect-${rem.name}`;
+        reconnectBtn.textContent = "Reconnect (Read-Only)";
+        reconnectBtn.style.cssText = BTN_CSS;
+        reconnectBtn.addEventListener("click", async () => {
+          try {
+            const mountedFolder = await bridge.reconnectLocalFolder(savedId);
+            statusEl.textContent = `Reconnected /data/${mountedFolder.name} (read-only).`;
+            await app.commands.execute("filebrowser:refresh").catch(() => {});
+          } catch (err) {
+            statusEl.textContent = `Reconnect failed: ${errorMessage(err)}`;
+          }
+        });
+
+        const forgetBtn = document.createElement("button");
+        forgetBtn.type = "button";
+        forgetBtn.dataset.testid = `nd-remembered-folder-forget-${rem.name}`;
+        forgetBtn.textContent = "Forget";
+        forgetBtn.title = "Remove this remembered folder from browser storage (never touches host files)";
+        forgetBtn.style.cssText = BTN_CSS;
+        forgetBtn.addEventListener("click", async () => {
+          try {
+            await bridge.forgetLocalFolder(savedId);
+            statusEl.textContent = `Forgot remembered folder "${rem.label}" (host files untouched).`;
+          } catch (err) {
+            statusEl.textContent = `Forget failed: ${errorMessage(err)}`;
+          }
+        });
+
+        rowBtns.append(reconnectBtn, forgetBtn);
+        card.append(rowBtns);
+        listEl.append(card);
+      }
     }
   };
 
@@ -232,7 +328,7 @@ export function createLocalMountsSection(app: JupyterFrontEnd): {
   });
 
   const unsubscribe = bridge.onMountEvent((ev) => {
-    renderList(bridge.listLocalMounts());
+    renderList(bridge.listLocalFolders());
     if (ev.type === "unavailable" && ev.reason) {
       statusEl.textContent = ev.reason;
     }
@@ -241,7 +337,7 @@ export function createLocalMountsSection(app: JupyterFrontEnd): {
   actions.append(mountRoBtn);
   body.append(hint, actions, statusEl, listEl);
   details.append(summary, body);
-  renderList(bridge.listLocalMounts());
+  renderList(bridge.listLocalFolders());
 
   return {
     element: details,

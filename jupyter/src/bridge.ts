@@ -28,12 +28,28 @@ export interface BridgeLocalMount {
   hasGitAnnex?: boolean;
   skippedEntries?: number;
   mountId: number;
+  savedId?: string;
+}
+
+export interface BridgeLocalFolderEntry {
+  state: "mounted" | "needs-permission" | "unavailable";
+  savedId?: string;
+  name: string;
+  label: string;
+  kind: "fsa" | "file-list";
+  access: "read" | "readwrite";
+  canUpgrade: boolean;
+  hasGitAnnex?: boolean;
+  skippedEntries?: number;
+  mountId?: number;
+  reason?: string;
 }
 
 export interface BridgeLocalMountEvent {
-  type: "attach" | "detach" | "update" | "unavailable";
+  type: "attach" | "detach" | "update" | "unavailable" | "restore" | "forget";
   name: string;
   mount?: BridgeLocalMount;
+  savedId?: string;
   reason?: string;
 }
 
@@ -792,7 +808,11 @@ export interface NeurodeskBridge {
   onMountEvent(listener: (event: BridgeLocalMountEvent) => void): () => void;
   localMountCapability(): "fsa" | "file-list" | "none";
   listLocalMounts(): BridgeLocalMount[];
+  listLocalFolders(): BridgeLocalFolderEntry[];
+  restoreLocalFolders(): Promise<BridgeLocalFolderEntry[]>;
   mountLocalFolder(access?: "read" | "readwrite"): Promise<BridgeLocalMount | undefined>;
+  reconnectLocalFolder(savedId: string): Promise<BridgeLocalMount>;
+  forgetLocalFolder(savedId: string): Promise<void>;
   allowLocalMountWrites(name: string): Promise<BridgeLocalMount>;
   unmountLocalFolder(name: string): Promise<void>;
   planCopyFromMount(sourcePath: string, destDir?: string): Promise<BridgeCopyToWorkspacePlan>;

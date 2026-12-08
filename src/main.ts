@@ -10,8 +10,6 @@ import { attachDesktop, desktopSize } from "./display.ts";
 import { bootProgress } from "./boot-progress.ts";
 import { prepareCpus } from "./cpus.ts";
 import { enableFolderSharing } from "./sharing.ts";
-import initSqlJs from "sql.js";
-import sqliteWasm from "sql.js/dist/sql-wasm.wasm?url";
 import kernelWasm from "virtual:desktop-kernel";
 import { createKernel, type KernelHandle, type WorkerKernel } from "unkernel/web";
 import { Cvmfs } from "./cvmfs/filesystem.ts";
@@ -66,6 +64,10 @@ function errorText(error: unknown): string {
 async function mountRepository(vm: KernelHandle, signal: AbortSignal, menuBundle?: MenuBundle): Promise<Cvmfs | undefined> {
   let fs: Cvmfs | undefined;
   try {
+    const [{ default: initSqlJs }, { default: sqliteWasm }] = await Promise.all([
+      import("sql.js"),
+      import("sql.js/dist/sql-wasm.wasm?url"),
+    ]);
     const sqlite = await initSqlJs({ locateFile: () => sqliteWasm });
     fs = await Cvmfs.open({ repository, mirrors, masterKey, sqlite, activity, disk: await cacheManager.storage,
       onContainerLoading: build => cacheManager.containerLoading(build) });
@@ -170,6 +172,9 @@ async function boot(): Promise<void> {
 
     starting = false;
     clearTimeout(bootTimeout!);
+    // Prewarm CVMFS verification & SQLite chunks in the background while the desktop boots.
+    void import("sql.js").catch(() => {});
+    void import("node-forge").catch(() => {});
     const online = (await vm.stats()).cpus;
     document.querySelector("#memory")!.textContent = `${vm.memoryMiB} MiB RAM · ${online} vCPU${online === 1 ? "" : "s"}`;
     const canvas = document.querySelector<HTMLCanvasElement>("#screen")!;

@@ -1,8 +1,14 @@
-"""Phase 7: Wave U (Containers Display tab lazy loading, ?gui=0, non-colliding display file)."""
+"""Phase 7: Wave U (Containers Display tab + IndexedDB remembered local folder mounts)."""
 
 from __future__ import annotations
 
-from .harness import SmokeSession, close_context_safely, install_hermetic_route
+from .harness import (
+    SmokeSession,
+    close_context_safely,
+    ensure_tools_panel_open,
+    install_hermetic_route,
+    wait_for_jupyter_frame,
+)
 
 
 def _wire_aux_context(smoke: SmokeSession) -> object:
@@ -64,5 +70,145 @@ def test_21_wave_u_containers_display_smoke(smoke: SmokeSession) -> None:
         assert page.locator("#show-display").is_hidden(), "#show-display must remain hidden under ?gui=0"
 
         print("  ✓ containers.html Display controls, lazy chunk isolation, /data/display file tab, and ?gui=0 verified")
+    finally:
+        close_context_safely(ctx)
+
+
+def test_22_wave_u_remembered_local_folders(smoke: SmokeSession) -> None:
+    """Verify IndexedDB remembered local folders across reloads in jupyter.html AND
+    containers.html?noboot=1: zero background prompts on reload, one-click Reconnect
+    (always Read-Only), and Forget removes IDB record without touching host files."""
+    print("[22/22] Testing Wave U Remembered Local Folders (IDB handle persistence + Reconnect + Forget)…")
+    origin = smoke.url.rsplit("/", 1)[0]
+    ctx = _wire_aux_context(smoke)
+    try:
+        # Install a real browser OPFS FileSystemDirectoryHandle (structured-cloneable into real IndexedDB!)
+        # with controlled queryPermission / requestPermission tracking via FileSystemDirectoryHandle.prototype.
+        ctx.add_init_script(
+            """
+            (() => {
+              const STATE_KEY = '__waveU_perm_mode';
+              const REQ_COUNT_KEY = '__waveU_req_count';
+              const getPermMode = () => sessionStorage.getItem(STATE_KEY) || 'granted';
+              const incReq = () => {
+                const n = Number(sessionStorage.getItem(REQ_COUNT_KEY) || '0') + 1;
+                sessionStorage.setItem(REQ_COUNT_KEY, String(n));
+              };
+
+              const proto = window.FileSystemDirectoryHandle && window.FileSystemDirectoryHandle.prototype;
+              if (proto) {
+                const origQuery = proto.queryPermission;
+                const origReq = proto.requestPermission;
+                proto.queryPermission = async function (desc) {
+                  if (this.name === 'wave-u-remembered-bids') {
+                    if (desc && desc.mode === 'readwrite') return 'prompt';
+                    return getPermMode();
+                  }
+                  return origQuery ? origQuery.call(this, desc) : 'granted';
+                };
+                proto.requestPermission = async function (desc) {
+                  if (this.name === 'wave-u-remembered-bids') {
+                    incReq();
+                    sessionStorage.setItem(STATE_KEY, 'granted');
+                    return 'granted';
+                  }
+                  return origReq ? origReq.call(this, desc) : 'granted';
+                };
+              }
+
+              window.showDirectoryPicker = async () => {
+                const opfsRoot = await navigator.storage.getDirectory();
+                const dir = await opfsRoot.getDirectoryHandle('wave-u-remembered-bids', { create: true });
+                const fh = await dir.getFileHandle('sentinel.txt', { create: true });
+                const ws = await fh.createWritable();
+                await ws.write('HOST_FILE_SURVIVES_FORGET');
+                await ws.close();
+                return dir;
+              };
+            })();
+            """
+        )
+
+        # 1. Mount folder in jupyter.html so its handle is persisted in IndexedDB.
+        page = ctx.new_page()
+        page.goto(smoke.url, wait_until="domcontentloaded", timeout=60000)
+        lab = wait_for_jupyter_frame(page, timeout_s=60.0)
+        ensure_tools_panel_open(lab)
+
+        section = lab.locator("[data-testid='nd-local-mounts-section']").first
+        section.wait_for(state="visible", timeout=15000)
+        if not section.evaluate("el => el.open"):
+            section.locator("summary").click()
+
+        lab.locator("[data-testid='nd-local-mount-ro']").click()
+        lab.locator("[data-testid='nd-local-mount-card-wave-u-remembered-bids']").first.wait_for(
+            state="visible", timeout=15000
+        )
+
+        # 2. Simulate browser reload where permission resets to 'prompt' (no background requestPermission allowed!).
+        page.evaluate(
+            """() => {
+              sessionStorage.setItem('__waveU_perm_mode', 'prompt');
+              sessionStorage.setItem('__waveU_req_count', '0');
+            }"""
+        )
+        page.reload(wait_until="domcontentloaded", timeout=60000)
+        lab = wait_for_jupyter_frame(page, timeout_s=60.0)
+        ensure_tools_panel_open(lab)
+
+        req_after_reload = page.evaluate("() => Number(sessionStorage.getItem('__waveU_req_count') || '0')")
+        assert req_after_reload == 0, f"Background restore must NOT prompt; got {req_after_reload} requestPermission call(s)"
+
+        section = lab.locator("[data-testid='nd-local-mounts-section']").first
+        section.wait_for(state="visible", timeout=15000)
+        if not section.evaluate("el => el.open"):
+            section.locator("summary").click()
+
+        rem_card = lab.locator("[data-testid='nd-remembered-folder-card-wave-u-remembered-bids']").first
+        rem_card.wait_for(state="visible", timeout=15000)
+        rem_badge = lab.locator("[data-testid='nd-remembered-folder-badge-wave-u-remembered-bids']").inner_text()
+        assert rem_badge.strip() == "Needs Permission", f"Expected Needs Permission badge, got {rem_badge!r}"
+
+        # 3. One-click Reconnect mounts read-only and reads sentinel file.
+        lab.locator("[data-testid='nd-remembered-folder-reconnect-wave-u-remembered-bids']").click()
+        lab.locator("[data-testid='nd-local-mount-card-wave-u-remembered-bids']").first.wait_for(
+            state="visible", timeout=15000
+        )
+        reconnected = page.evaluate(
+            """async () => {
+              const b = window.__neurodesk;
+              const text = new TextDecoder().decode(await b.read('wave-u-remembered-bids/sentinel.txt'));
+              const ro = b.isReadOnly('wave-u-remembered-bids/sentinel.txt');
+              return { text, ro };
+            }"""
+        )
+        assert reconnected["text"] == "HOST_FILE_SURVIVES_FORGET", f"Unexpected content after reconnect: {reconnected}"
+        assert reconnected["ro"] is True, "Reconnected folder must remain Read-Only by default"
+
+        # 4. Open containers.html?noboot=1 (same origin, shared IndexedDB!) with perm='prompt'
+        #    to verify cross-view remembered folder UI & Forget button.
+        page.evaluate("() => sessionStorage.setItem('__waveU_perm_mode', 'prompt')")
+        page.goto(f"{origin}/containers.html?noboot=1", wait_until="domcontentloaded", timeout=60000)
+        page.locator("[data-testid='containers-remembered-folder-wave-u-remembered-bids']").wait_for(
+            state="visible", timeout=20000
+        )
+        page.locator("[data-testid='containers-local-folder-forget-wave-u-remembered-bids']").click()
+        page.locator("[data-testid='containers-remembered-folder-wave-u-remembered-bids']").wait_for(
+            state="detached", timeout=10000
+        )
+
+        # Verify Forget NEVER deleted the host folder or sentinel file, then clean up test fixture.
+        host_intact = page.evaluate(
+            """async () => {
+              const root = await navigator.storage.getDirectory();
+              const dir = await root.getDirectoryHandle('wave-u-remembered-bids');
+              const fh = await dir.getFileHandle('sentinel.txt');
+              const txt = await (await fh.getFile()).text();
+              await root.removeEntry('wave-u-remembered-bids', { recursive: true }).catch(() => {});
+              return txt;
+            }"""
+        )
+        assert host_intact == "HOST_FILE_SURVIVES_FORGET", f"Forget altered host file: {host_intact!r}"
+        print("  ✓ IndexedDB remembered local folders (reload, 0 bg prompts, Reconnect RO, containers.html parity, Forget) verified")
     finally:
         close_context_safely(ctx)

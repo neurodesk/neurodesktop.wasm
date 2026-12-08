@@ -9,6 +9,7 @@ import { Explorer } from "./explorer.ts";
 import { formatSize, Workspace } from "./files.ts";
 import { toolForm, toolForms, type ToolForm } from "./form.ts";
 import { guiApps, parseArgv, type AppInfo } from "./gui-apps.ts";
+import { mountLocalFoldersPanel } from "./local-folders-panel.ts";
 import type { DisplayView } from "./display-tab.ts";
 import { bootContainerKernel } from "../container/boot.ts";
 import { guestPath, guestUrl, serveGuest } from "../container/guest.ts";
@@ -16,24 +17,15 @@ import { PythonKernel } from "../container/kernel.ts";
 import { ModuleSystem } from "../container/modules.ts";
 import { countingFetch, type TrafficStats } from "../container/traffic.ts";
 import { ArchiveLibrary } from "../archives/library.ts";
-import { isValidArchiveBuildId } from "../archives/storage.ts";
 import { DiskCache } from "../cvmfs/cache.ts";
 import { repository } from "../repository.ts";
 import {
-  clearCvmfsDiskCache,
-  clearMlModelCache,
   getContainerSourceMode,
-  getStorageSummary,
   isOpfsSupported,
   OpfsPersistence,
-  pruneCvmfsDiskCache,
-  setContainerSourceMode,
-  setCvmfsBudgetPreset,
-  type CacheBudgetPreset,
-  type ContainerSourceMode,
 } from "../storage/opfs.ts";
 import { installPreloadRecovery } from "../preload-recovery.ts";
-import type { SanitizedDiagnosticsReport } from "../diagnostics.ts";
+import { mountStorageAndDiagnosticsPanel } from "./storage-panel.ts";
 import { ShellTerminal } from "./terminal.ts";
 import { ask, toast } from "./ui.ts";
 import { editable, editor, viewFor, type View } from "./viewers.ts";
@@ -47,14 +39,13 @@ const EXAMPLE = "https://niivue.github.io/niivue-demo-images/mni152.nii.gz";
 const $ = <T extends HTMLElement>(selector: string) => document.querySelector<T>(selector)!;
 const runtimeStatus = $("#runtime");
 const persistCheckbox = $<HTMLInputElement>("#persist-data");
-const persistNote = $("#persist-note");
-const persistReloadBtn = $<HTMLButtonElement>("#persist-reload");
 const log = $("#log");
 
 const workspace = new Workspace(new LocalMemoryFs());
+let storagePanel: ReturnType<typeof mountStorageAndDiagnosticsPanel> | undefined;
 const opfs = new OpfsPersistence(workspace, {
   onError: (msg) => toast(msg),
-  onStateChange: () => syncPersistUi(),
+  onStateChange: () => storagePanel?.syncPersistUi(),
 });
 addViewSwitcher($("header"), "containers", $("header h1"), {
   beforeNavigate: () => opfs.beforeNavigate(),
@@ -63,524 +54,26 @@ let runtime: ContainerRuntime | undefined;
 let activeDiskCache: DiskCache | undefined;
 const archiveLibrary = new ArchiveLibrary();
 
-const storageMenu = $<HTMLDetailsElement>("#storage-menu");
-const storageLockBannerEl = $("#storage-lock-banner");
-const storageReloadLockBtn = $<HTMLButtonElement>("#storage-reload-lock");
-const storageSummaryEl = $("#storage-summary");
-const storageNoteEl = $("#storage-note");
-const storageUsageTotalEl = $("#storage-usage-total");
-const storageUsageListEl = $("#storage-usage-list");
-const storageSavedListEl = $("#storage-saved-list");
-const cvmfsBudgetSelect = $<HTMLSelectElement>("#cvmfs-budget");
-const containerSourceSelect = $<HTMLSelectElement>("#container-source");
-const storageRefreshBtn = $<HTMLButtonElement>("#storage-refresh");
-const storagePruneBtn = $<HTMLButtonElement>("#storage-prune");
-const storageClearCvmfsBtn = $<HTMLButtonElement>("#storage-clear-cvmfs");
-const storageClearMlBtn = $<HTMLButtonElement>("#storage-clear-ml");
-const storageClearOpfsBtn = $<HTMLButtonElement>("#storage-clear-opfs");
-const saveArchiveBtn = $<HTMLButtonElement>("#save-archive");
-const saveArchiveProgressEl = $("#save-archive-progress");
-const diagnosticsMenu = $<HTMLDetailsElement>("#diagnostics-menu");
-const diagnosticsOutputEl = $("#diagnostics-output");
-const diagnosticsRefreshBtn = $<HTMLButtonElement>("#diagnostics-refresh");
-const diagnosticsCopyBtn = $<HTMLButtonElement>("#diagnostics-copy");
-let storageRefreshPromise: Promise<void> | undefined;
-let diagnosticsRefreshPromise: Promise<void> | undefined;
-let lastDiagnosticsReport: SanitizedDiagnosticsReport | undefined;
-
-function setStorageNote(text: string): void {
-  storageNoteEl.textContent = text;
-  storageNoteEl.hidden = !text;
-}
-
-async function handleReloadTakeLock(): Promise<void> {
-  const free = await opfs.probeWriterLockAvailable();
-  syncPersistUi();
-  if (!free) {
-    toast("Another Neurodesk tab still holds the /data OPFS write lock.");
-    return;
-  }
-  location.reload();
-}
-
-persistReloadBtn.addEventListener("click", () => {
-  void handleReloadTakeLock();
-});
-storageReloadLockBtn.addEventListener("click", () => {
-  void handleReloadTakeLock();
-});
-
-function renderWorkspaceUsageList(
-  usage: import("../storage/workspace-usage.ts").WorkspaceUsageSummary,
-): void {
-  storageUsageTotalEl.textContent = `${usage.totalFiles} file(s) · ${formatSize(usage.totalBytes)}${usage.truncated ? " (truncated)" : ""}`;
-  storageUsageListEl.replaceChildren();
-  if (usage.entries.length === 0 && usage.mountedFolders.length === 0) {
-    const empty = document.createElement("div");
-    empty.className = "muted";
-    empty.textContent = "/data is empty.";
-    storageUsageListEl.append(empty);
-    return;
-  }
-  const jobBusy = running;
-  for (const entry of usage.entries) {
-    const row = document.createElement("div");
-    row.className = "storage-saved-row";
-    const info = document.createElement("div");
-    info.className = "storage-saved-info";
-    const name = document.createElement("code");
-    name.textContent = entry.isDir ? `${entry.path}/` : entry.path;
-    const meta = document.createElement("span");
-    meta.className = "muted";
-    meta.textContent = ` · ${formatSize(entry.bytes)} (${entry.fileCount} file${entry.fileCount === 1 ? "" : "s"})`;
-    info.append(name, meta);
-
-    const actions = document.createElement("span");
-    actions.className = "storage-saved-actions";
-    const delBtn = document.createElement("button");
-    delBtn.type = "button";
-    delBtn.textContent = "Delete";
-    const canDelete = entry.deletable && !jobBusy && !opfs.isReadOnly();
-    delBtn.disabled = !canDelete;
-    if (!canDelete) {
-      delBtn.title = jobBusy
-        ? "Cannot delete /data entries while a container tool is running."
-        : (entry.reason ?? "Protected entry");
-    }
-    delBtn.addEventListener("click", () => {
-      void (async () => {
-        if (running) {
-          setStorageNote("Cannot delete /data entries while a container tool is running.");
-          return;
-        }
-        if (opfs.isReadOnly()) {
-          setStorageNote("Tab is read-only — reload to take the /data write lock first.");
-          return;
-        }
-        const label = entry.isDir ? `/data/${entry.path}/ (${entry.fileCount} files, ${formatSize(entry.bytes)})` : `/data/${entry.path} (${formatSize(entry.bytes)})`;
-        if (!await ask(`Delete ${label}? This removes it from /data${opfs.isEnabled() ? " and persisted OPFS storage" : ""}.`, { confirm: "Delete", cancel: "Cancel", danger: true })) return;
-        if (running) {
-          setStorageNote("Cannot delete /data entries while a container tool is running.");
-          return;
-        }
-        try {
-          const { deleteWorkspaceEntrySafe } = await import("../storage/workspace-usage.ts");
-          const res = await deleteWorkspaceEntrySafe(workspace, {
-            path: entry.path,
-            expectedBytes: entry.bytes,
-            expectedMtimeMs: entry.mtimeMs,
-            isReadonlyTab: opfs.isReadOnly(),
-          });
-          for (const openPath of [...tabs.keys()]) {
-            if (openPath === res.path || openPath.startsWith(`${res.path}/`)) {
-              closeTab(openPath);
-            }
-          }
-          setStorageNote(`Deleted /data/${res.path} (freed ${formatSize(res.freedBytes)}).`);
-          await refresh();
-          await refreshStoragePopover();
-        } catch (err) {
-          setStorageNote(`Delete failed: ${errorText(err)}`);
-          await refreshStoragePopover();
-        }
-      })();
-    });
-    actions.append(delBtn);
-    row.append(info, actions);
-    storageUsageListEl.append(row);
-  }
-  if (usage.mountedFolders.length > 0) {
-    const mounted = document.createElement("div");
-    mounted.className = "muted";
-    mounted.textContent = `Mounted host folders (not deleted here): ${usage.mountedFolders.join(", ")}`;
-    storageUsageListEl.append(mounted);
-  }
-}
-
-function renderSavedArchiveList(entries: Awaited<ReturnType<ArchiveLibrary["listSaved"]>>): void {
-  storageSavedListEl.replaceChildren();
-  if (entries.length === 0) {
-    const empty = document.createElement("div");
-    empty.className = "muted";
-    empty.textContent = "No locally saved .simg images.";
-    storageSavedListEl.append(empty);
-    return;
-  }
-  const canDelete = archiveLibrary.canDelete();
-  for (const entry of entries) {
-    const row = document.createElement("div");
-    row.className = "storage-saved-row";
-    const info = document.createElement("div");
-    info.className = "storage-saved-info";
-    const name = document.createElement("code");
-    name.textContent = entry.build;
-    const meta = document.createElement("span");
-    meta.className = "muted";
-    const statusLabel = entry.corrupt
-      ? `corrupt${entry.error ? `: ${entry.error}` : ""}`
-      : entry.complete
-        ? `saved · ${formatSize(entry.bytesOnDisk)}`
-        : `partial · ${formatSize(entry.bytesOnDisk)}${entry.expectedBytes > 0 ? ` / ${formatSize(entry.expectedBytes)}` : ""}`;
-    meta.textContent = ` (${statusLabel})`;
-    info.append(name, meta);
-
-    const actions = document.createElement("span");
-    actions.className = "storage-saved-actions";
-    if (!entry.complete && !entry.corrupt && isValidArchiveBuildId(entry.build)) {
-      const resumeBtn = document.createElement("button");
-      resumeBtn.type = "button";
-      resumeBtn.textContent = archiveLibrary.isSaving(entry.build) ? "Cancel" : "Resume";
-      resumeBtn.addEventListener("click", () => {
-        if (archiveLibrary.isSaving(entry.build)) {
-          archiveLibrary.cancelSave(entry.build);
-        } else {
-          void startLocalArchiveSave(entry.build);
-        }
-      });
-      actions.append(resumeBtn);
-    }
-    const delBtn = document.createElement("button");
-    delBtn.type = "button";
-    delBtn.textContent = "Delete";
-    delBtn.disabled = !canDelete;
-    if (!canDelete) delBtn.title = "Deletion requires Web Locks support.";
-    delBtn.addEventListener("click", () => {
-      void (async () => {
-        if (!await ask(`Delete locally saved archive ${entry.build}? Your /data files are unaffected.`, { confirm: "Delete image", cancel: "Cancel", danger: true })) return;
-        const res = await archiveLibrary.removeBuild(entry.build);
-        setStorageNote(res.ok ? `Deleted saved image ${entry.build}.` : res.error);
-        await refreshStoragePopover();
-      })();
-    });
-    actions.append(delBtn);
-    row.append(info, actions);
-    storageSavedListEl.append(row);
-  }
-}
-
-function updateSaveArchiveButton(): void {
-  const build = selectedBuild;
-  if (!build || !isValidArchiveBuildId(build)) {
-    saveArchiveBtn.hidden = true;
-    saveArchiveProgressEl.hidden = true;
-    return;
-  }
-  saveArchiveBtn.hidden = false;
-  const active = archiveLibrary.isSaving(build);
-  const prog = archiveLibrary.activeProgress(build);
-  saveArchiveBtn.textContent = active ? "Cancel save" : "Save locally";
-  if (active && prog) {
-    const pct = prog.total > 0 ? ` (${Math.min(100, Math.round((prog.done / prog.total) * 100))}%)` : "";
-    saveArchiveProgressEl.textContent =
-      prog.state === "verifying"
-        ? `Verifying ${build}…`
-        : prog.total > 0
-          ? `Saving ${build}: ${formatSize(prog.done)} / ${formatSize(prog.total)}${pct}`
-          : `Starting local save of ${build}…`;
-    saveArchiveProgressEl.hidden = false;
-  } else if (prog?.state === "complete") {
-    saveArchiveProgressEl.textContent = `Saved ${build} locally (${formatSize(prog.total)}). Applies to builds not yet prepared in this VM.`;
-    saveArchiveProgressEl.hidden = false;
-  } else if (prog?.state === "error" && prog.error) {
-    saveArchiveProgressEl.textContent = `Save failed: ${prog.error}`;
-    saveArchiveProgressEl.hidden = false;
-  } else {
-    saveArchiveProgressEl.hidden = true;
-  }
-}
-
-async function startLocalArchiveSave(build: string): Promise<void> {
-  try {
-    await archiveLibrary.saveBuild(build, () => {
-      updateSaveArchiveButton();
-    });
-    void runtime?.warmOfflineBuild(build).catch(() => {});
-    setStorageNote(`Saved ${build} locally. Used automatically when this build is next prepared.`);
-    await refreshStoragePopover();
-  } catch (err) {
-    if (err instanceof DOMException && err.name === "AbortError") {
-      setStorageNote(`Cancelled saving ${build}. Partial download can be resumed.`);
-    } else {
-      setStorageNote(`Save ${build} failed: ${errorText(err)}`);
-    }
-    await refreshStoragePopover();
-  } finally {
-    updateSaveArchiveButton();
-  }
-}
-
-saveArchiveBtn.addEventListener("click", () => {
-  if (!selectedBuild) return;
-  if (archiveLibrary.isSaving(selectedBuild)) {
-    archiveLibrary.cancelSave(selectedBuild);
-    return;
-  }
-  void startLocalArchiveSave(selectedBuild);
-});
-
-async function refreshStoragePopover(): Promise<void> {
-  if (storageRefreshPromise) return storageRefreshPromise;
-  const run = (async () => {
-    try {
-      const [info, saved, usageMod] = await Promise.all([
-        getStorageSummary(repository, opfs, activeDiskCache),
-        archiveLibrary.listSaved().catch(() => []),
-        import("../storage/workspace-usage.ts"),
-      ]);
-      const usage = usageMod.inspectWorkspaceUsage(workspace, {
-        maxResults: 20,
-        isReadonlyTab: opfs.isReadOnly(),
-      });
-      storageLockBannerEl.hidden = !info.writerLockAvailable;
-      cvmfsBudgetSelect.value = info.cvmfsBudgetPreset;
-      containerSourceSelect.value = info.containerSource;
-      const budgetText = info.cvmfsBudgetBytes !== undefined ? formatSize(info.cvmfsBudgetBytes) : "unlimited";
-      const savedBytes = saved.reduce((sum, item) => sum + item.bytesOnDisk, 0);
-      const lines = [
-        `OPFS /data: ${info.opfsFiles} file(s) · ${formatSize(info.opfsBytes)} (${info.opfsState})`,
-        `CVMFS cache: ${info.cvmfsObjects} object(s) · ${formatSize(info.cvmfsBytes)} (budget: ${budgetText})`,
-        `Saved .simg images: ${saved.filter((s) => s.complete).length} complete (${formatSize(savedBytes)} on disk)`,
-      ];
-      if (info.archiveRangeEntries > 0) {
-        lines.push(`Archive range cache: ${info.archiveRangeEntries} cached range(s)`);
-      }
-      const mlUnknown = info.mlCacheUnknownSizeEntries > 0 ? ` (+${info.mlCacheUnknownSizeEntries} unsized)` : "";
-      lines.push(
-        info.mlCacheError
-          ? `ML model cache: error (${info.mlCacheError})`
-          : `ML model cache: ${info.mlCacheEntries} entry(ies) · ${formatSize(info.mlCacheBytes)}${mlUnknown}`,
-      );
-      if (info.pyodideCacheEntries > 0 || info.pyodideCacheError) {
-        const pyUnknown = info.pyodideCacheUnknownSizeEntries > 0 ? ` (+${info.pyodideCacheUnknownSizeEntries} unsized)` : "";
-        lines.push(
-          info.pyodideCacheError
-            ? `Pyodide runtime cache: error (${info.pyodideCacheError})`
-            : `Pyodide runtime cache: ${info.pyodideCacheEntries} entry(ies) · ${formatSize(info.pyodideCacheBytes)}${pyUnknown}`,
-        );
-      }
-      if (info.usageBytes !== undefined && info.quotaBytes !== undefined) {
-        lines.push(`Origin quota: ${formatSize(info.usageBytes)} / ${formatSize(info.quotaBytes)}`);
-      }
-      if (info.lastError) lines.push(`Warning: ${info.lastError}`);
-      storageSummaryEl.textContent = lines.join("\n");
-      renderWorkspaceUsageList(usage);
-      renderSavedArchiveList(saved);
-    } catch (error) {
-      storageSummaryEl.textContent = `Could not inspect storage: ${errorText(error)}`;
-    }
-  })();
-  storageRefreshPromise = run;
-  run.finally(() => {
-    if (storageRefreshPromise === run) storageRefreshPromise = undefined;
-  });
-  return run;
-}
-
-storageMenu.addEventListener("toggle", () => {
-  if (storageMenu.open) {
-    setStorageNote("");
-    void refreshStoragePopover();
-  }
-});
-
-async function refreshDiagnosticsPopover(): Promise<void> {
-  if (diagnosticsRefreshPromise) return diagnosticsRefreshPromise;
-  const run = (async () => {
-    diagnosticsOutputEl.textContent = "Collecting diagnostics…";
-    try {
-      const {
-        buildSanitizedDiagnosticsReport,
-        cvmfsDiagnosticsFromRuntime,
-        formatDiagnosticsLines,
-        probeWebGpuMainThread,
-      } = await import("../diagnostics.ts");
-      const [storage, webgpu] = await Promise.all([
-        getStorageSummary(repository, opfs, activeDiskCache),
-        probeWebGpuMainThread(),
-      ]);
-      const cvmfs = cvmfsDiagnosticsFromRuntime(runtime, repository);
-      const report = buildSanitizedDiagnosticsReport({
-        view: "containers",
-        appVersion: "1.0.0",
-        webgpu,
-        cvmfs,
-        storage,
-      });
-      lastDiagnosticsReport = report;
-      diagnosticsOutputEl.textContent = formatDiagnosticsLines(report).join("\n");
-    } catch (error) {
-      diagnosticsOutputEl.textContent = `Could not collect diagnostics: ${errorText(error)}`;
-    }
-  })();
-  diagnosticsRefreshPromise = run;
-  run.finally(() => {
-    if (diagnosticsRefreshPromise === run) diagnosticsRefreshPromise = undefined;
-  });
-  return run;
-}
-
-diagnosticsMenu.addEventListener("toggle", () => {
-  if (diagnosticsMenu.open) {
-    void refreshDiagnosticsPopover();
-  }
-});
-diagnosticsRefreshBtn.addEventListener("click", () => {
-  void refreshDiagnosticsPopover();
-});
-diagnosticsCopyBtn.addEventListener("click", () => {
-  void (async () => {
-    if (!lastDiagnosticsReport) await refreshDiagnosticsPopover();
-    if (!lastDiagnosticsReport) return;
-    const payload = JSON.stringify(lastDiagnosticsReport, null, 2);
-    try {
-      await navigator.clipboard.writeText(payload);
-      toast("Copied sanitized diagnostics JSON.");
-    } catch {
-      toast("Clipboard copy unavailable — select text in the Diagnostics panel.");
-    }
-  })();
-});
-document.addEventListener("pointerdown", (event) => {
-  if (storageMenu.open && !storageMenu.contains(event.target as Node)) storageMenu.open = false;
-  if (diagnosticsMenu.open && !diagnosticsMenu.contains(event.target as Node)) diagnosticsMenu.open = false;
-});
-storageRefreshBtn.addEventListener("click", () => {
-  setStorageNote("");
-  void refreshStoragePopover();
-});
-cvmfsBudgetSelect.addEventListener("change", () => {
-  const preset = cvmfsBudgetSelect.value as CacheBudgetPreset;
-  cvmfsBudgetSelect.disabled = true;
-  void (async () => {
-    setCvmfsBudgetPreset(preset);
-    if (preset === "unlimited") {
-      setStorageNote("Budget saved: unlimited.");
-    } else {
-      try {
-        const res = await pruneCvmfsDiskCache(repository, activeDiskCache);
-        setStorageNote(
-          res.evictedCount > 0
-            ? `Budget saved. Pruned ${res.evictedCount} object(s) (${formatSize(res.evictedBytes)}).`
-            : "Budget saved. Cache is within budget.",
-        );
-      } catch (err) {
-        setStorageNote(`Budget saved, but prune failed: ${errorText(err)}`);
+storagePanel = mountStorageAndDiagnosticsPanel({
+  workspace,
+  opfs,
+  archiveLibrary,
+  getRuntime: () => runtime,
+  getActiveDiskCache: () => activeDiskCache,
+  getSelectedBuild: () => selectedBuild,
+  isJobRunning: () => running,
+  closeTabsUnderPath: (path) => {
+    for (const openPath of [...tabs.keys()]) {
+      if (openPath === path || openPath.startsWith(`${path}/`)) {
+        closeTab(openPath);
       }
     }
-    await refreshStoragePopover();
-  })().finally(() => {
-    cvmfsBudgetSelect.disabled = false;
-  });
+  },
+  refreshWorkspace: () => refresh(),
+  errorText,
 });
-containerSourceSelect.addEventListener("change", () => {
-  const mode = containerSourceSelect.value as ContainerSourceMode;
-  setContainerSourceMode(mode);
-  runtime?.setContainerSource(mode);
-  setStorageNote(
-    mode === "auto"
-      ? "Newly prepared containers will stream .simg archives (falling back to CVMFS)."
-      : "Newly prepared containers will use signed CVMFS.",
-  );
-  void refreshStoragePopover();
-});
-storagePruneBtn.addEventListener("click", () => {
-  storagePruneBtn.disabled = true;
-  void (async () => {
-    const res = await pruneCvmfsDiskCache(repository, activeDiskCache);
-    setStorageNote(
-      res.evictedCount > 0
-        ? `Pruned ${res.evictedCount} object(s) (${formatSize(res.evictedBytes)}).`
-        : "CVMFS cache is already within budget.",
-    );
-    await refreshStoragePopover();
-  })().catch((err) => setStorageNote(`Prune failed: ${errorText(err)}`))
-    .finally(() => { storagePruneBtn.disabled = false; });
-});
-storageClearCvmfsBtn.addEventListener("click", async () => {
-  if (!await ask("Clear cached CVMFS objects in IndexedDB? Your /data files are unaffected.", { confirm: "Clear CVMFS cache", cancel: "Cancel", danger: true })) return;
-  storageClearCvmfsBtn.disabled = true;
-  try {
-    await clearCvmfsDiskCache(repository, activeDiskCache);
-    setStorageNote("Cleared CVMFS cache.");
-    await refreshStoragePopover();
-  } catch (err) {
-    setStorageNote(`Clear CVMFS failed: ${errorText(err)}`);
-  } finally {
-    storageClearCvmfsBtn.disabled = false;
-  }
-});
-storageClearMlBtn.addEventListener("click", async () => {
-  if (!await ask("Clear cached browser ML / ONNX models (lmlite-onnx-models & transformers-cache)? Your /data files and CVMFS cache are unaffected.", { confirm: "Clear ML cache", cancel: "Cancel", danger: true })) return;
-  storageClearMlBtn.disabled = true;
-  try {
-    await clearMlModelCache();
-    setStorageNote("Cleared ML model cache.");
-    await refreshStoragePopover();
-  } catch (err) {
-    setStorageNote(`Clear ML cache failed: ${errorText(err)}`);
-  } finally {
-    storageClearMlBtn.disabled = false;
-  }
-});
-storageClearOpfsBtn.addEventListener("click", async () => {
-  if (!await ask("Delete all persisted /data files from browser OPFS storage? Open in-memory files stay until reload.", { confirm: "Clear OPFS data", cancel: "Cancel", danger: true })) return;
-  storageClearOpfsBtn.disabled = true;
-  try {
-    await opfs.clearStored();
-    syncPersistUi();
-    setStorageNote("Cleared persisted OPFS /data.");
-    await refreshStoragePopover();
-  } catch (err) {
-    setStorageNote(`Clear OPFS failed: ${errorText(err)}`);
-  } finally {
-    storageClearOpfsBtn.disabled = false;
-  }
-});
-
-function syncPersistUi(): void {
-  const st = opfs.state();
-  const lockFree = opfs.writerLockAvailable();
-  persistCheckbox.checked = st === "writing";
-  persistReloadBtn.hidden = !lockFree;
-  storageLockBannerEl.hidden = !lockFree;
-  if (st === "readonly") {
-    persistNote.hidden = false;
-    persistNote.textContent = lockFree
-      ? "read-only · write lock available"
-      : "read-only (not saving in this tab)";
-  } else if (st === "error") {
-    persistNote.hidden = false;
-    persistNote.textContent = "OPFS error (not saving)";
-  } else {
-    persistNote.hidden = true;
-    persistNote.textContent = "";
-  }
-}
-
-// Keep the header toggle disabled until initOnStartup() finishes restoring/locking.
-persistCheckbox.disabled = true;
-if (!isOpfsSupported()) {
-  persistCheckbox.title = "Origin Private File System (OPFS) is unavailable in this browser";
-} else {
-  persistCheckbox.addEventListener("change", () => {
-    const want = persistCheckbox.checked;
-    persistCheckbox.disabled = true;
-    void (async () => {
-      if (want) {
-        await opfs.enableAndSync();
-        await refresh();
-      } else {
-        await opfs.disable();
-      }
-      syncPersistUi();
-    })().catch((error) => {
-      toast(`Persistence toggle failed: ${errorText(error)}`);
-      syncPersistUi();
-    }).finally(() => {
-      persistCheckbox.disabled = false;
-    });
-  });
-}
+const syncPersistUi = () => storagePanel!.syncPersistUi();
+const updateSaveArchiveButton = () => storagePanel!.updateSaveArchiveButton();
 
 function appendLog(message: string): void {
   log.textContent = ((log.textContent ?? "") + message).slice(-20_000);
@@ -1092,6 +585,13 @@ $("#example").addEventListener("click", async (event) => {
 
 const mountButton = $<HTMLButtonElement>("#mount");
 const localMounts = new LocalMounts({ workspace });
+mountLocalFoldersPanel({
+  host: $("#local-folders"),
+  localMounts,
+  refreshExplorer: refresh,
+  expandFolder: (name) => explorer.expand(name),
+  notify: (msg, kind) => toast(msg, kind),
+});
 if (localMounts.capability === "none") {
   mountButton.disabled = true;
   mountButton.title = "This browser cannot share local folders.";
@@ -1450,6 +950,7 @@ void (async () => {
   });
   if (isOpfsSupported()) persistCheckbox.disabled = false;
   syncPersistUi();
+  await localMounts.restore().catch(() => {});
   await refresh();
   const skipBoot =
     new URLSearchParams(location.search).get("noboot") === "1" ||

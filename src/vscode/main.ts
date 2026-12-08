@@ -1,26 +1,27 @@
 import { ExtensionHostKind, registerExtension } from "@codingame/monaco-vscode-api/extensions";
 import { LocalMemoryFs } from "../storage/memory-fs.ts";
 import { LocalMounts } from "../storage/local-mounts.ts";
+import { localFolderActions } from "../storage/local-folder-actions.ts";
 import * as vscode from "vscode";
 import { formatSize, Workspace } from "../app/files.ts";
 import type { ContainerRuntime } from "../container/runtime.ts";
 import type { TrafficStats } from "../container/traffic.ts";
-import type { DiskCache } from "../cvmfs/cache.ts";
+import { setCvmfsBudgetPreset, type CacheBudgetPreset, type DiskCache } from "../cvmfs/cache.ts";
+import { clearArchiveRangeCache } from "../archives/ranges.ts";
 import { repository } from "../repository.ts";
 import {
-  clearArchiveRangeCache,
-  clearCvmfsDiskCache,
-  clearMlModelCache,
   getContainerSourceMode,
-  getStorageSummary,
   isOpfsSupported,
   OpfsPersistence,
-  pruneCvmfsDiskCache,
   setContainerSourceMode,
-  setCvmfsBudgetPreset,
-  type CacheBudgetPreset,
   type ContainerSourceMode,
 } from "../storage/opfs.ts";
+import {
+  clearCvmfsDiskCache,
+  clearMlModelCache,
+  getStorageSummary,
+  pruneCvmfsDiskCache,
+} from "../storage/storage-summary.ts";
 import { registerContainers, type AppInfo, type Catalogue } from "./containers.ts";
 import { WorkspaceProvider } from "./files.ts";
 import { manifest } from "./manifest.ts";
@@ -67,6 +68,7 @@ const opfs = new OpfsPersistence(workspace, {
 
 // Restore persisted /data from OPFS BEFORE starting the container runtime or workbench.
 await opfs.initOnStartup();
+await localMounts.restore().catch(() => {});
 
 // The container runtime boots lazily in a separate chunk alongside the workbench; everything that needs it waits on these.
 
@@ -676,6 +678,96 @@ vscode.commands.registerCommand("neurodesk.mountFolder", async () => {
     );
   } catch (error) {
     if (!(error instanceof DOMException && error.name === "AbortError")) void vscode.window.showErrorMessage(`Mount failed: ${errorText(error)}`);
+  }
+});
+
+vscode.commands.registerCommand("neurodesk.manageLocalFolders", async () => {
+  const entries = localMounts.entries();
+  type FolderPick = vscode.QuickPickItem & {
+    action: "mount" | "reconnect" | "upgrade" | "unmount" | "forget";
+    name?: string;
+    savedId?: string;
+    labelText?: string;
+  };
+  const items: FolderPick[] = [];
+  for (const entry of entries) {
+    const avail = localFolderActions(entry);
+    const title = entry.state === "mounted" ? `/data/${entry.name}` : entry.label;
+    if (avail.canReconnect && entry.savedId) {
+      items.push({
+        label: `$(plug) Reconnect ${title} (Read-Only)`,
+        description: avail.badgeText,
+        detail: entry.reason ?? "Re-authorize read-only access without copying files",
+        action: "reconnect",
+        savedId: entry.savedId,
+        labelText: entry.label,
+      });
+    }
+    if (avail.canAllowWrites) {
+      items.push({
+        label: `$(edit) Allow Writes on ${title}`,
+        description: avail.badgeText,
+        detail: "Upgrade this read-only mount to read-write",
+        action: "upgrade",
+        name: entry.name,
+        labelText: entry.label,
+      });
+    }
+    if (avail.canUnmount) {
+      items.push({
+        label: `$(debug-disconnect) Unmount ${title}`,
+        description: avail.badgeText,
+        detail: "Detach from /data for this session (host files untouched)",
+        action: "unmount",
+        name: entry.name,
+        labelText: entry.label,
+      });
+    }
+    if (avail.canForget && entry.savedId) {
+      items.push({
+        label: `$(trash) Forget ${title}`,
+        description: avail.badgeText,
+        detail: "Remove remembered handle from browser storage (never touches host files)",
+        action: "forget",
+        savedId: entry.savedId,
+        name: entry.name,
+        labelText: entry.label,
+      });
+    }
+  }
+  items.push({
+    label: "$(folder-library) Mount a new local folder…",
+    detail: "Select a folder from your computer to mount at /data/<folder>",
+    action: "mount",
+  });
+
+  const picked = await vscode.window.showQuickPick(items, {
+    title: "Neurodesk Local Folders",
+    placeHolder: entries.length ? "Choose an action for a local folder" : "No mounted or remembered local folders yet",
+  });
+  if (!picked) return;
+  try {
+    if (picked.action === "mount") {
+      await vscode.commands.executeCommand("neurodesk.mountFolder");
+    } else if (picked.action === "reconnect" && picked.savedId) {
+      const mounted = await localMounts.reconnect(picked.savedId);
+      files.changed(mounted.name);
+      void vscode.window.showInformationMessage(`Reconnected /data/${mounted.name} (read-only).`);
+    } else if (picked.action === "upgrade" && picked.name) {
+      await localMounts.allowWrites(picked.name);
+      files.changed(picked.name);
+      void vscode.window.showInformationMessage(`Enabled write access for /data/${picked.name}.`);
+    } else if (picked.action === "unmount" && picked.name) {
+      await localMounts.unmount(picked.name);
+      files.changed(picked.name);
+      void vscode.window.showInformationMessage(`Unmounted /data/${picked.name}.`);
+    } else if (picked.action === "forget" && picked.savedId) {
+      await localMounts.forget(picked.savedId);
+      if (picked.name) files.changed(picked.name);
+      void vscode.window.showInformationMessage(`Forgot "${picked.labelText ?? picked.savedId}" (host files untouched).`);
+    }
+  } catch (error) {
+    void vscode.window.showErrorMessage(`Local folder action failed: ${errorText(error)}`);
   }
 });
 

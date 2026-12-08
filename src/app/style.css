@@ -448,6 +448,19 @@ dialog.ask p { margin: 0 0 16px; }
 #tool-apps .launch { border-color: var(--accent); }
 #app-args { width: 100%; font-size: 12px; }
 
+/* Inline local folders panel inside explorer. */
+#local-folders { border-top: 1px solid var(--border); padding: 8px; display: flex; flex-direction: column; gap: 6px; font-size: 11px; }
+.local-folders-head { font-weight: 600; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; font-size: 10px; }
+.local-folders-list { display: flex; flex-direction: column; gap: 6px; max-height: 180px; overflow: auto; }
+.local-folder-card { border: 1px solid var(--border); border-radius: 5px; padding: 6px; display: flex; flex-direction: column; gap: 4px; background: var(--panel); }
+.local-folder-card.remembered { border-style: dashed; }
+.local-folder-top { display: flex; justify-content: space-between; align-items: center; gap: 6px; }
+.local-folder-top code { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.local-folder-badge { font-size: 10px; padding: 1px 5px; border-radius: 3px; border: 1px solid var(--border); color: var(--muted); white-space: nowrap; }
+.local-folder-note { font-size: 10px; line-height: 1.3; }
+.local-folder-actions { display: flex; flex-wrap: wrap; gap: 4px; }
+.local-folder-actions button { padding: 2px 6px; font-size: 11px; }
+
 .storage-saved-head { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--line); font-size: 12px; }
 .storage-saved-list { display: flex; flex-direction: column; gap: 6px; max-height: 180px; overflow: auto; }
 .storage-saved-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 12px; }

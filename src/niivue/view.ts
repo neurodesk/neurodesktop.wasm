@@ -4,9 +4,6 @@ import {
   computeGlobalFmriQcAsync,
   computeMultiLabelRoiStats,
   computeRobustWindowRange,
-  deriveMotionSidecarCandidates,
-  inspectMotionSidecarText,
-  MAX_MOTION_SIDECAR_BYTES,
   rasVoxelToNativeIjk,
   sampleVoxelTimeSeries,
   spatialUnitToMm,
@@ -25,33 +22,20 @@ import {
   type ClusterTableResult,
   type ClusterTailMode,
 } from "./clusters.ts";
-import {
-  allocateClusterDsegPaths,
-  computeClusterDisplayParams,
-  encodeNifti1LabelVolume,
-  formatClusterDsegTsv,
-  labelStatClusters,
-} from "./cluster-export.ts";
-import {
-  deriveDwiSidecarPaths,
-  inspectDwiSidecars,
-  MAX_DWI_SIDECAR_BYTES,
-  type DwiInspectionResult,
-} from "./dwi.ts";
+import { computeClusterDisplayParams } from "./cluster-export.ts";
+import type { DwiInspectionResult } from "./dwi.ts";
 import {
   checkAtlasSpaceCompatibility,
   coordinateSpaceLabel,
   lookupAtlasLabelAtWorldMm,
   parseAndValidateSceneBookmark,
-  parseLabelAtlasNifti,
-  SCENE_BOOKMARK_SCHEMA_VERSION,
   serializeSceneBookmark,
   type AtlasLookupResult,
   type BackgroundSpaceLike,
   type LoadedLabelAtlas,
   type NiivueSceneBookmark,
 } from "./atlas.ts";
-import { isMeshFile, isVolumeFile } from "./formats.ts";
+import { isMeshFile } from "./formats.ts";
 import {
   baseName,
   createLayerResolver,
@@ -71,6 +55,19 @@ import {
   type RenderedMotionKey,
 } from "./panels.ts";
 import { CrosshairSyncController, type CrosshairSyncBus } from "./sync.ts";
+import {
+  collectWorkspaceVolumes,
+  gzipNiftiBytes,
+  inspectWorkspaceDwiSidecars,
+  inspectWorkspaceMotionSidecars,
+  loadWorkspaceLabelAtlas,
+} from "./view-sidecars.ts";
+import {
+  buildSceneBookmarkSnapshot,
+  resolveBookmarkSavePath,
+  saveClusterMaskArtifacts,
+} from "./view-bookmarks.ts";
+import { buildNiivueToolbar } from "./view-toolbar.ts";
 
 export { normalizeWorkspacePath };
 
@@ -262,261 +259,41 @@ export function createNiivueViewer(
   let bannerEl: HTMLDivElement | undefined;
 
   if (showToolbar) {
-    const bar = document.createElement("div");
-    bar.className = "nv-toolbar";
-
-    sliceSelect = document.createElement("select");
-    sliceSelect.className = "nv-select";
-    sliceSelect.title = "View mode";
-    sliceSelect.setAttribute("aria-label", "View mode");
-    for (const [val, label] of [
-      ["multiplanar", "Multiplanar"],
-      ["axial", "Axial"],
-      ["coronal", "Coronal"],
-      ["sagittal", "Sagittal"],
-      ["render", "3D Render"],
-    ] as const) {
-      const opt = document.createElement("option");
-      opt.value = val;
-      opt.textContent = label;
-      sliceSelect.append(opt);
-    }
-    bar.append(sliceSelect);
-
-    layerSelect = document.createElement("select");
-    layerSelect.className = "nv-select nv-layer-select";
-    layerSelect.title = "Active volume layer";
-    layerSelect.setAttribute("aria-label", "Active layer");
-    layerSelect.hidden = true;
-    bar.append(layerSelect);
-
-    visBtn = document.createElement("button");
-    visBtn.type = "button";
-    visBtn.className = "nv-btn";
-    visBtn.textContent = "Hide";
-    visBtn.title = "Toggle active layer visibility";
-    visBtn.hidden = true;
-    bar.append(visBtn);
-
-    cmapSelect = document.createElement("select");
-    cmapSelect.className = "nv-select";
-    cmapSelect.title = "Colormap";
-    cmapSelect.setAttribute("aria-label", "Colormap");
-    for (const cmap of COLORMAPS) {
-      const opt = document.createElement("option");
-      opt.value = cmap;
-      opt.textContent = cmap;
-      cmapSelect.append(opt);
-    }
-    bar.append(cmapSelect);
-
-    const opWrap = document.createElement("label");
-    opWrap.className = "nv-opacity";
-    opWrap.textContent = "Opacity";
-    opacityInput = document.createElement("input");
-    opacityInput.type = "range";
-    opacityInput.min = "0";
-    opacityInput.max = "1";
-    opacityInput.step = "0.05";
-    opacityInput.value = "1";
-    opacityInput.title = "Active layer opacity";
-    opWrap.append(opacityInput);
-    bar.append(opWrap);
-
-    const winWrap = document.createElement("span");
-    winWrap.className = "nv-window";
-    winWrap.title = "Intensity window (cal_min / cal_max)";
-    minInput = document.createElement("input");
-    minInput.type = "number";
-    minInput.className = "nv-num";
-    minInput.placeholder = "min";
-    minInput.step = "any";
-    minInput.setAttribute("aria-label", "Window min");
-    maxInput = document.createElement("input");
-    maxInput.type = "number";
-    maxInput.className = "nv-num";
-    maxInput.placeholder = "max";
-    maxInput.step = "any";
-    maxInput.setAttribute("aria-label", "Window max");
-    autoWinBtn = document.createElement("button");
-    autoWinBtn.type = "button";
-    autoWinBtn.className = "nv-btn";
-    autoWinBtn.textContent = "Auto 2–98%";
-    autoWinBtn.title = "Set robust 2nd–98th percentile intensity window (excluding >30% zero background)";
-    autoWinBtn.setAttribute("data-testid", "nv-auto-window");
-    winWrap.append("Min", minInput, "Max", maxInput, autoWinBtn);
-    bar.append(winWrap);
-
-    frameWrap = document.createElement("label");
-    frameWrap.className = "nv-opacity";
-    frameWrap.hidden = true;
-    frameLabel = document.createElement("span");
-    frameLabel.textContent = "4D 0/0";
-    frameInput = document.createElement("input");
-    frameInput.type = "range";
-    frameInput.min = "0";
-    frameInput.max = "0";
-    frameInput.step = "1";
-    frameInput.value = "0";
-    frameInput.setAttribute("aria-label", "4D Frame");
-
-    cineBtn = document.createElement("button");
-    cineBtn.type = "button";
-    cineBtn.className = "nv-btn";
-    cineBtn.textContent = "Play";
-    cineBtn.title = "Play/pause 4D cine loop";
-    cineBtn.setAttribute("aria-label", "4D Cine Playback");
-    cineBtn.setAttribute("aria-pressed", "false");
-
-    cineFpsSelect = document.createElement("select");
-    cineFpsSelect.className = "nv-select";
-    cineFpsSelect.title = "4D cine frames per second";
-    cineFpsSelect.setAttribute("aria-label", "4D Cine FPS");
-    for (const fps of [1, 2, 5, 10]) {
-      const opt = new Option(`${fps} fps`, String(fps));
-      if (fps === 2) opt.selected = true;
-      cineFpsSelect.append(opt);
-    }
-    frameWrap.append(frameLabel, frameInput, cineBtn, cineFpsSelect);
-    bar.append(frameWrap);
-
-    if (io.listFiles) {
-      const ovWrap = document.createElement("div");
-      ovWrap.className = "nv-overlay-wrap";
-      overlayBtn = document.createElement("button");
-      overlayBtn.type = "button";
-      overlayBtn.className = "nv-btn";
-      overlayBtn.textContent = "+ Overlay";
-      overlayMenu = document.createElement("div");
-      overlayMenu.className = "nv-overlay-menu";
-      overlayMenu.hidden = true;
-      ovWrap.append(overlayBtn, overlayMenu);
-      bar.append(ovWrap);
-    }
-
-    drawSelect = document.createElement("select");
-    drawSelect.className = "nv-select";
-    drawSelect.title = "ROI drawing pen";
-    drawSelect.setAttribute("aria-label", "ROI Draw");
-    for (const [val, label] of [
-      ["off", "Draw: Off"],
-      ["1", "Draw: Red (1)"],
-      ["2", "Draw: Green (2)"],
-      ["3", "Draw: Blue (3)"],
-      ["0", "Draw: Erase"],
-    ] as const) {
-      const opt = document.createElement("option");
-      opt.value = val;
-      opt.textContent = label;
-      drawSelect.append(opt);
-    }
-    bar.append(drawSelect);
-
-    undoBtn = document.createElement("button");
-    undoBtn.type = "button";
-    undoBtn.className = "nv-btn";
-    undoBtn.textContent = "Undo";
-    undoBtn.title = "Undo last ROI stroke";
-    undoBtn.hidden = true;
-    bar.append(undoBtn);
-
-    if (io.writeFile) {
-      saveRoiBtn = document.createElement("button");
-      saveRoiBtn.type = "button";
-      saveRoiBtn.className = "nv-btn nv-btn-accent";
-      saveRoiBtn.textContent = "Save ROI";
-      saveRoiBtn.title = "Save drawn ROI mask to /data";
-      saveRoiBtn.hidden = true;
-      bar.append(saveRoiBtn);
-    }
-
-    roiStatsBtn = document.createElement("button");
-    roiStatsBtn.type = "button";
-    roiStatsBtn.className = "nv-btn";
-    roiStatsBtn.textContent = "ROI Stats";
-    roiStatsBtn.title = "Show drawn ROI voxel count, physical volume (mm³), and intensity statistics";
-    roiStatsBtn.setAttribute("aria-pressed", "false");
-    bar.append(roiStatsBtn);
-
-    plot4dBtn = document.createElement("button");
-    plot4dBtn.type = "button";
-    plot4dBtn.className = "nv-btn";
-    plot4dBtn.textContent = "4D Plot";
-    plot4dBtn.title = "Plot voxel signal across 4D frames";
-    plot4dBtn.setAttribute("aria-pressed", "false");
-    plot4dBtn.hidden = true;
-    bar.append(plot4dBtn);
-
-    clustersBtn = document.createElement("button");
-    clustersBtn.type = "button";
-    clustersBtn.className = "nv-btn";
-    clustersBtn.textContent = "Clusters";
-    clustersBtn.title = "Threshold active scalar layer and list 3D 26-connected cluster peaks";
-    clustersBtn.setAttribute("aria-pressed", "false");
-    clustersBtn.setAttribute("data-testid", "nv-clusters-btn");
-    bar.append(clustersBtn);
-
-    if (io.syncBus) {
-      linkBtn = document.createElement("button");
-      linkBtn.type = "button";
-      linkBtn.className = "nv-btn";
-      linkBtn.textContent = "Link";
-      linkBtn.title = "Synchronize crosshairs in world-space mm with other linked NiiVue tabs in this session";
-      linkBtn.setAttribute("aria-label", "Sync crosshairs");
-      linkBtn.setAttribute("aria-pressed", "false");
-      bar.append(linkBtn);
-    }
-
-    if (io.listFiles) {
-      atlasBtn = document.createElement("button");
-      atlasBtn.type = "button";
-      atlasBtn.className = "nv-btn";
-      atlasBtn.textContent = "Atlas";
-      atlasBtn.title = "Load or clear a workspace label atlas (.nii/.nii.gz + optional .tsv/.lut)";
-      bar.append(atlasBtn);
-    }
-
-    if (io.writeFile) {
-      saveSceneBtn = document.createElement("button");
-      saveSceneBtn.type = "button";
-      saveSceneBtn.className = "nv-btn";
-      saveSceneBtn.textContent = "Save Scene";
-      saveSceneBtn.title = "Save current layers, windowing, and crosshair to a workspace .niivue.json bookmark";
-      bar.append(saveSceneBtn);
-    }
-
-    if (io.listFiles) {
-      loadSceneBtn = document.createElement("button");
-      loadSceneBtn.type = "button";
-      loadSceneBtn.className = "nv-btn";
-      loadSceneBtn.textContent = "Load Scene";
-      loadSceneBtn.title = "Restore a workspace .niivue.json scene bookmark";
-      bar.append(loadSceneBtn);
-    }
-
-    if (io.runNiimathQuickOp) {
-      quickOpSelect = document.createElement("select");
-      quickOpSelect.className = "nv-select";
-      quickOpSelect.title = "Zero-VM WASM niimath quick op on current workspace volume";
-      quickOpSelect.setAttribute("aria-label", "WASM Quick Op");
-      quickOpSelect.setAttribute("data-testid", "nv-quick-op");
-      quickOpSelect.append(
-        new Option("WASM Op…", ""),
-        new Option("Smooth 2mm", "smooth2mm"),
-        new Option("Otsu Mask", "otsuMask"),
-        new Option("Intensity Norm (1000)", "inm1000"),
-      );
-      bar.append(quickOpSelect);
-    }
-
-    shotBtn = document.createElement("button");
-    shotBtn.type = "button";
-    shotBtn.className = "nv-btn";
-    shotBtn.textContent = "PNG";
-    shotBtn.title = "Download PNG screenshot";
-    bar.append(shotBtn);
-
-    root.append(bar);
+    const tb = buildNiivueToolbar({
+      colormaps: COLORMAPS,
+      hasListFiles: Boolean(io.listFiles),
+      hasWriteFile: Boolean(io.writeFile),
+      hasSyncBus: Boolean(io.syncBus),
+      hasQuickOp: Boolean(io.runNiimathQuickOp),
+    });
+    sliceSelect = tb.sliceSelect;
+    layerSelect = tb.layerSelect;
+    visBtn = tb.visBtn;
+    cmapSelect = tb.cmapSelect;
+    opacityInput = tb.opacityInput;
+    minInput = tb.minInput;
+    maxInput = tb.maxInput;
+    autoWinBtn = tb.autoWinBtn;
+    quickOpSelect = tb.quickOpSelect;
+    frameWrap = tb.frameWrap;
+    frameInput = tb.frameInput;
+    frameLabel = tb.frameLabel;
+    cineBtn = tb.cineBtn;
+    cineFpsSelect = tb.cineFpsSelect;
+    drawSelect = tb.drawSelect;
+    undoBtn = tb.undoBtn;
+    saveRoiBtn = tb.saveRoiBtn;
+    roiStatsBtn = tb.roiStatsBtn;
+    plot4dBtn = tb.plot4dBtn;
+    clustersBtn = tb.clustersBtn;
+    linkBtn = tb.linkBtn;
+    atlasBtn = tb.atlasBtn;
+    saveSceneBtn = tb.saveSceneBtn;
+    loadSceneBtn = tb.loadSceneBtn;
+    overlayBtn = tb.overlayBtn;
+    overlayMenu = tb.overlayMenu;
+    shotBtn = tb.shotBtn;
+    root.append(tb.bar);
   }
 
   const stage = document.createElement("div");
@@ -1094,37 +871,12 @@ export function createNiivueViewer(
     return true;
   }
 
-  async function workspacePathExists(path: string): Promise<boolean> {
-    if (io.statFile) {
-      try {
-        await io.statFile(path);
-        return true;
-      } catch {
-        return false;
-      }
-    }
-    if (io.listFiles) {
-      const slash = path.lastIndexOf("/");
-      const dir = slash >= 0 ? path.slice(0, slash) : "";
-      const name = slash >= 0 ? path.slice(slash + 1) : path;
-      try {
-        const entries = await io.listFiles(dir);
-        return entries.some((e) => e.name === name);
-      } catch {
-        return false;
-      }
-    }
-    return false;
-  }
-
   async function saveClusterMask(opts?: { addAsOverlay?: boolean }): Promise<ClusterMaskSaveResult> {
     if (disposed || !ready) throw new Error("Viewer is not ready.");
     if (!io.writeFile) throw new Error("Workspace writeFile bridge is not available.");
     if (clustersSaving) {
       throw new Error("Cluster mask save is already in progress.");
     }
-    // Capture cluster scan result and snapshot once before any await so concurrent scans
-    // cannot pair a mask from scan A with a LUT from scan B.
     const clusterSnap = lastClusters;
     const scanSnap = lastClusterSnapshot;
     if (!clusterSnap || clusterSnap.error || !clusterSnap.clusters.length) {
@@ -1144,82 +896,49 @@ export function createNiivueViewer(
     clustersSaveMaskBtn.disabled = true;
     clustersSaveMaskBtn.textContent = "Saving…";
     try {
-      const masked = labelStatClusters(vol, clusterSnap, scanSnap);
-      const encoded = encodeNifti1LabelVolume({
-        labels: masked.labels,
-        nx: masked.nx,
-        ny: masked.ny,
-        nz: masked.nz,
-        maxLabel: masked.maxLabel,
+      const saved = await saveClusterMaskArtifacts({
+        io,
+        vol,
+        clusterSnap,
+        scanSnap,
         rawSourceHeader: volumeRawHeader.get(vol.id),
-        fallbackHdr: vol.hdr,
+        srcWsPath: volumeWorkspacePaths.get(vol.id),
       });
-
-      const canGzip = typeof CompressionStream === "function";
-      const niftiOutBytes = canGzip ? await gzipBytes(encoded.bytes) : encoded.bytes;
-      const ext: ".nii.gz" | ".nii" = canGzip ? ".nii.gz" : ".nii";
-      const srcWsPath = volumeWorkspacePaths.get(vol.id);
-      const outputBasePath = srcWsPath && io.outputPathFor ? io.outputPathFor(srcWsPath).path : srcWsPath;
-      const { niftiPath, tsvPath } = await allocateClusterDsegPaths(
-        outputBasePath,
-        vol.name ?? clusterSnap.volumeName ?? "statmap",
-        workspacePathExists,
-        ext,
-      );
-
-      await io.writeFile(niftiPath, niftiOutBytes);
-      let tsvSaved = false;
-      const warnings: string[] = [];
-      if (encoded.warning) warnings.push(encoded.warning);
-      if (masked.truncated) {
-        warnings.push(`saved top ${masked.labeledClusterCount} of ${masked.totalClusters} clusters`);
-      }
-      if (masked.exceedsCohortLabelCap) {
-        warnings.push(`Cohort dseg_all_labels caps per-scan labels at 256 (exported ${masked.labeledClusterCount})`);
-      }
-
-      const tsvText = formatClusterDsegTsv(clusterSnap);
-      try {
-        await io.writeFile(tsvPath, new TextEncoder().encode(tsvText));
-        tsvSaved = true;
-      } catch (tsvErr) {
-        warnings.push(`mask saved, but LUT write failed (${tsvErr instanceof Error ? tsvErr.message : tsvErr})`);
-      }
 
       const wantOverlay = opts?.addAsOverlay ?? clustersOverlayChk.checked;
       let addedAsOverlay = false;
-      if (wantOverlay && tsvSaved && !disposed) {
+      if (wantOverlay && saved.tsvSaved && !disposed) {
         await addOverlay(
           {
-            path: niftiPath,
+            path: saved.niftiPath,
             colormap: "roi_i256",
             opacity: 0.7,
             cal_min: 0,
-            cal_max: Math.max(1, masked.maxLabel),
+            cal_max: Math.max(1, saved.maxLabel),
           },
           { preserveSelectedLayer: true },
         );
         addedAsOverlay = true;
       }
 
-      const warnSuffix = warnings.length ? ` · ${warnings.join("; ")}` : "";
+      const warnSuffix = saved.warnings.length ? ` · ${saved.warnings.join("; ")}` : "";
       showBanner(
-        `Saved cluster mask /data/${niftiPath} (${masked.labeledClusterCount} label${masked.labeledClusterCount === 1 ? "" : "s"})${tsvSaved ? ` + ${tsvPath}` : ""}${warnSuffix}`,
-        !tsvSaved,
+        `Saved cluster mask /data/${saved.niftiPath} (${saved.labeledClusters} label${saved.labeledClusters === 1 ? "" : "s"})${saved.tsvSaved ? ` + ${saved.tsvPath}` : ""}${warnSuffix}`,
+        !saved.tsvSaved,
         6000,
       );
 
       return {
-        niftiPath,
-        tsvPath,
-        labeledClusters: masked.labeledClusterCount,
-        totalClusters: masked.totalClusters,
-        truncated: masked.truncated,
-        exceedsCohortLabelCap: masked.exceedsCohortLabelCap,
-        geometryPreservedFromRawHeader: encoded.geometryPreservedFromRawHeader,
-        tsvSaved,
+        niftiPath: saved.niftiPath,
+        tsvPath: saved.tsvPath,
+        labeledClusters: saved.labeledClusters,
+        totalClusters: saved.totalClusters,
+        truncated: saved.truncated,
+        exceedsCohortLabelCap: saved.exceedsCohortLabelCap,
+        geometryPreservedFromRawHeader: saved.geometryPreservedFromRawHeader,
+        tsvSaved: saved.tsvSaved,
         addedAsOverlay,
-        warnings,
+        warnings: saved.warnings,
       };
     } finally {
       clustersSaving = false;
@@ -1279,77 +998,15 @@ export function createNiivueViewer(
     const bgId = bg.id;
     const bgPath = volumeWorkspacePaths.get(bgId);
     if (!bgPath) return;
-    const sidecars = deriveDwiSidecarPaths(bgPath);
-    if (!sidecars) return;
-
-    const isStale = () => disposed || gen !== dwiDetectGen || nv.volumes[0]?.id !== bgId;
-
-    // Pre-check sidecar byte sizes when statFile is available so > 2 MiB files are rejected before reading.
-    let bvalSize: number | undefined;
-    if (io.statFile) {
-      try {
-        const st = await io.statFile(sidecars.bvalPath);
-        if (isStale()) return;
-        bvalSize = st.size;
-      } catch {
-        return;
-      }
-    }
-
-    let bvalText = "";
-    let bvalByteLen = bvalSize ?? 0;
-    if (bvalSize !== undefined && bvalSize > MAX_DWI_SIDECAR_BYTES) {
-      bvalByteLen = bvalSize;
-    } else {
-      let bvalBytes: Uint8Array;
-      try {
-        bvalBytes = await io.readFile(sidecars.bvalPath);
-      } catch {
-        return; // No .bval sidecar — normal for structural or fMRI volumes.
-      }
-      if (isStale()) return;
-      bvalByteLen = bvalBytes.byteLength;
-      if (bvalByteLen <= MAX_DWI_SIDECAR_BYTES) {
-        bvalText = new TextDecoder("utf-8").decode(bvalBytes);
-      }
-    }
-
-    let bvecText: string | undefined;
-    let bvecByteLen: number | undefined;
-    let bvecStatFailed = false;
-    if (io.statFile) {
-      try {
-        const vst = await io.statFile(sidecars.bvecPath);
-        if (isStale()) return;
-        bvecByteLen = vst.size;
-        if (vst.size > MAX_DWI_SIDECAR_BYTES) {
-          bvecText = "";
-        }
-      } catch {
-        bvecStatFailed = true;
-      }
-    }
-    if (!bvecStatFailed && bvecText === undefined) {
-      try {
-        const bvecBytes = await io.readFile(sidecars.bvecPath);
-        if (isStale()) return;
-        bvecByteLen = bvecBytes.byteLength;
-        bvecText = bvecByteLen <= MAX_DWI_SIDECAR_BYTES ? new TextDecoder("utf-8").decode(bvecBytes) : "";
-      } catch {
-        bvecText = undefined;
-        bvecByteLen = undefined;
-      }
-    }
-    if (isStale()) return;
-
     const bgFrames = Math.max(1, bg.nFrame4D ?? bg.hdr?.dims?.[4] ?? 1);
-    dwiInspection = inspectDwiSidecars({
-      bvalText,
-      bvecText,
-      bvalBytes: bvalByteLen,
-      bvecBytes: bvecByteLen,
-      niftiFrames: bgFrames,
+    const res = await inspectWorkspaceDwiSidecars({
+      io,
+      bgPath,
+      bgFrames,
+      isStale: () => disposed || gen !== dwiDetectGen || nv.volumes[0]?.id !== bgId,
     });
+    if (!res) return;
+    dwiInspection = res;
     renderDwiBadge();
     emitStateChange();
   }
@@ -1403,74 +1060,15 @@ export function createNiivueViewer(
     const bg = nv.volumes[0] as unknown as NiiVueVolumeLike;
     const bgId = bg.id;
     const bgFrames = Math.max(1, bg.nFrame4D ?? bg.hdr?.dims?.[4] ?? 1);
-    if (bgFrames <= 1) return;
     const bgPath = volumeWorkspacePaths.get(bgId);
     if (!bgPath) return;
-    const candidates = deriveMotionSidecarCandidates(bgPath);
-    if (!candidates.length) return;
-
-    const isStale = () => disposed || gen !== motionDetectGen || nv.volumes[0]?.id !== bgId;
-
-    // Discover matching candidates in priority order; keep track if multiple exist to warn user.
-    const found: { candidate: (typeof candidates)[number]; size?: number; bytes?: Uint8Array }[] = [];
-    for (const candidate of candidates) {
-      if (isStale()) return;
-      if (io.statFile) {
-        try {
-          const st = await io.statFile(candidate.path);
-          if (isStale()) return;
-          found.push({ candidate, size: st.size });
-        } catch {
-          // Candidate does not exist.
-        }
-      } else {
-        try {
-          const bytes = await io.readFile(candidate.path);
-          if (isStale()) return;
-          found.push({ candidate, size: bytes.byteLength, bytes });
-          // Without statFile, stop at first readable candidate to avoid reading extra files.
-          break;
-        } catch {
-          // Candidate does not exist.
-        }
-      }
-    }
-    if (!found.length || isStale()) return;
-
-    const winner = found[0];
-    let text = "";
-    let byteLength = winner.size ?? 0;
-    if (winner.size !== undefined && winner.size > MAX_MOTION_SIDECAR_BYTES) {
-      byteLength = winner.size;
-    } else if (winner.bytes) {
-      byteLength = winner.bytes.byteLength;
-      if (byteLength <= MAX_MOTION_SIDECAR_BYTES) {
-        text = new TextDecoder("utf-8").decode(winner.bytes);
-      }
-    } else {
-      try {
-        const bytes = await io.readFile(winner.candidate.path);
-        if (isStale()) return;
-        byteLength = bytes.byteLength;
-        if (byteLength <= MAX_MOTION_SIDECAR_BYTES) {
-          text = new TextDecoder("utf-8").decode(bytes);
-        }
-      } catch {
-        return;
-      }
-    }
-    if (isStale()) return;
-
-    const res = inspectMotionSidecarText(text, {
-      path: winner.candidate.path,
-      format: winner.candidate.format,
-      byteLength,
-      niftiFrames: bgFrames,
+    const res = await inspectWorkspaceMotionSidecars({
+      io,
+      bgPath,
+      bgFrames,
+      isStale: () => disposed || gen !== motionDetectGen || nv.volumes[0]?.id !== bgId,
     });
-    if (found.length > 1) {
-      const others = found.slice(1).map((f) => f.candidate.path).join(", ");
-      res.warnings.push(`Multiple motion sidecars matched; using ${winner.candidate.path} (ignored: ${others}).`);
-    }
+    if (!res) return;
     motionQc = res;
     if (showPlot4D) {
       renderMotionQcSection(bgId, backgroundFrame4D());
@@ -2029,28 +1627,7 @@ export function createNiivueViewer(
   }
 
   async function loadLabelAtlas(atlasPath: string, lutPath?: string): Promise<{ path: string; lutEntries: number }> {
-    const cleanAtlas = normalizeWorkspacePath(atlasPath);
-    const bytes = await io.readFile(cleanAtlas);
-    let cleanLut: string | undefined;
-    let lutText: string | undefined;
-    if (lutPath) {
-      cleanLut = normalizeWorkspacePath(lutPath);
-      lutText = new TextDecoder("utf-8").decode(await io.readFile(cleanLut));
-    } else {
-      // Auto-discover sibling .tsv/.txt/.lut next to the atlas if present.
-      const stem = cleanAtlas.replace(/\.nii(\.gz)?$/i, "");
-      for (const ext of [".tsv", "_dseg.tsv", ".lut", ".txt"]) {
-        const candidate = ext.startsWith("_")
-          ? `${stem.replace(/_(?:dseg|labels?|atlas)$/i, "")}${ext}`
-          : `${stem}${ext}`;
-        try {
-          lutText = new TextDecoder("utf-8").decode(await io.readFile(candidate));
-          cleanLut = candidate;
-          break;
-        } catch {}
-      }
-    }
-    const parsed = await parseLabelAtlasNifti(cleanAtlas, bytes, lutText, cleanLut);
+    const { cleanAtlas, parsed } = await loadWorkspaceLabelAtlas(io, atlasPath, lutPath);
     if (disposed) return { path: cleanAtlas, lutEntries: parsed.lut.size };
     loadedAtlas = parsed;
     if (atlasBtn) {
@@ -2089,59 +1666,18 @@ export function createNiivueViewer(
       [SLICE_TYPE.MULTIPLANAR]: "multiplanar",
       [SLICE_TYPE.RENDER]: "render",
     };
-    const volumes = nv.volumes.map((v) => {
-      const wsPath = volumeWorkspacePaths.get(v.id);
-      if (!wsPath) {
-        throw new Error(`Volume "${v.name}" is not a workspace file in /data and cannot be saved in a workspace-only .niivue.json scene bookmark.`);
-      }
-      const layer: NiivueSceneBookmark["volumes"][number] = {
-        path: wsPath,
-        colormap: COLORMAPS.includes(v.colormap) ? v.colormap : "gray",
-        opacity: typeof v.opacity === "number" && Number.isFinite(v.opacity) ? Math.max(0, Math.min(1, v.opacity)) : 1,
-      };
-      if (
-        typeof v.cal_min === "number"
-        && typeof v.cal_max === "number"
-        && Number.isFinite(v.cal_min)
-        && Number.isFinite(v.cal_max)
-        && v.cal_min < v.cal_max
-      ) {
-        layer.cal_min = v.cal_min;
-        layer.cal_max = v.cal_max;
-      }
-      const negVol = v as unknown as { colormapNegative?: unknown; cal_minNeg?: unknown; cal_maxNeg?: unknown };
-      if (typeof negVol.colormapNegative === "string" && negVol.colormapNegative && COLORMAPS.includes(negVol.colormapNegative)) {
-        layer.colormapNegative = negVol.colormapNegative;
-      }
-      if (
-        typeof negVol.cal_minNeg === "number"
-        && typeof negVol.cal_maxNeg === "number"
-        && Number.isFinite(negVol.cal_minNeg)
-        && Number.isFinite(negVol.cal_maxNeg)
-      ) {
-        layer.cal_minNeg = negVol.cal_minNeg;
-        layer.cal_maxNeg = negVol.cal_maxNeg;
-      }
-      return layer;
-    });
-    if (!volumes.length) throw new Error("No volumes loaded to bookmark.");
-    const meshes = nv.meshes
-      .map((m) => {
-        const wsPath = meshWorkspacePaths.get(m.id);
-        return wsPath ? { path: wsPath, opacity: typeof m.opacity === "number" ? m.opacity : 1 } : undefined;
-      })
-      .filter((m): m is { path: string; opacity: number } => Boolean(m));
-
-    return {
-      schemaVersion: SCENE_BOOKMARK_SCHEMA_VERSION,
+    return buildSceneBookmarkSnapshot({
+      volumes: nv.volumes as unknown as Parameters<typeof buildSceneBookmarkSnapshot>[0]["volumes"],
+      meshes: nv.meshes as unknown as Parameters<typeof buildSceneBookmarkSnapshot>[0]["meshes"],
+      volumeWorkspacePaths,
+      meshWorkspacePaths,
+      validColormaps: COLORMAPS,
       sliceType: sliceMap[currentSliceType] ?? "multiplanar",
-      crosshairMM: currentCrosshairMM ? [...currentCrosshairMM] as [number, number, number] : undefined,
-      frame4D: totalFrames4D > 1 ? currentFrame4D : undefined,
-      volumes,
-      meshes: meshes.length ? meshes : undefined,
-      atlasPath: loadedAtlas?.path,
-      atlasLutPath: loadedAtlas?.lutPath,
-    };
+      crosshairMM: currentCrosshairMM,
+      totalFrames4D,
+      currentFrame4D,
+      loadedAtlas,
+    });
   }
 
   async function saveSceneBookmark(targetPath?: string): Promise<string> {
@@ -2149,19 +1685,7 @@ export function createNiivueViewer(
     if (!io.writeFile) throw new Error("Workspace is read-only; cannot save scene bookmark.");
     const bookmark = exportSceneBookmark();
     const json = serializeSceneBookmark(bookmark);
-    let dest: string;
-    if (targetPath) {
-      const normalized = normalizeWorkspacePath(targetPath);
-      dest = io.outputPathFor ? io.outputPathFor(normalized).path : normalized;
-    } else {
-      const baseVol = bookmark.volumes[0].path;
-      const slash = baseVol.lastIndexOf("/");
-      const dir = slash >= 0 ? baseVol.slice(0, slash) : "";
-      const stem = (slash >= 0 ? baseVol.slice(slash + 1) : baseVol).replace(/\.nii(\.gz)?$/i, "") || "scene";
-      const desired = `${stem}.niivue.json`;
-      const rawDest = io.uniquePath ? await io.uniquePath(dir, desired) : (dir ? `${dir}/${desired}` : desired);
-      dest = io.outputPathFor ? io.outputPathFor(rawDest).path : rawDest;
-    }
+    const dest = await resolveBookmarkSavePath(io, bookmark, targetPath);
     await io.writeFile(dest, new TextEncoder().encode(json));
     showBanner(`Saved scene bookmark to /data/${dest}`, false, 3500);
     return dest;
@@ -2294,13 +1818,7 @@ export function createNiivueViewer(
     }
   }
 
-  async function gzipBytes(bytes: Uint8Array): Promise<Uint8Array> {
-    if (bytes.byteLength >= 2 && bytes[0] === 0x1f && bytes[1] === 0x8b) return bytes;
-    const copy = new Uint8Array(bytes.byteLength);
-    copy.set(bytes);
-    const stream = new Blob([copy]).stream().pipeThrough(new CompressionStream("gzip"));
-    return new Uint8Array(await new Response(stream).arrayBuffer());
-  }
+  const gzipBytes = gzipNiftiBytes;
 
   let roiSaveQueue: Promise<unknown> = Promise.resolve();
 
@@ -2553,19 +2071,7 @@ export function createNiivueViewer(
   });
   shotBtn?.addEventListener("click", () => saveScreenshot());
 
-  async function collectVolumes(dir: string, out: string[], depth = 0): Promise<void> {
-    if (!io.listFiles || depth > 3 || out.length >= 60) return;
-    const entries = await io.listFiles(dir);
-    for (const entry of entries) {
-      if (entry.name.startsWith(".")) continue;
-      if (entry.dir) {
-        await collectVolumes(entry.path, out, depth + 1);
-      } else if (isVolumeFile(entry.name)) {
-        out.push(entry.path);
-      }
-      if (out.length >= 60) break;
-    }
-  }
+  const collectVolumes = (dir: string, out: string[], depth = 0) => collectWorkspaceVolumes(io, dir, out, depth);
 
   const closeOverlayMenu = (event: MouseEvent) => {
     if (overlayMenu && !overlayMenu.hidden && !overlayMenu.contains(event.target as Node) && event.target !== overlayBtn) {

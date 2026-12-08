@@ -1,4 +1,4 @@
-import type { HostCommandContext, Pty } from "unkernel";
+import type { Pty } from "unkernel";
 import type {
   BridgeArchiveSaveProgress,
   BridgeBidsInspection,
@@ -53,7 +53,7 @@ import { guestUrl, serveGuest } from "../container/guest.ts";
 import type { PythonKernel } from "../container/kernel.ts";
 import type { ModuleInfo, ModuleSystem } from "../container/modules.ts";
 import type { Build, ContainerRuntime } from "../container/runtime.ts";
-import { countingFetch, type TrafficStats } from "../container/traffic.ts";
+import type { TrafficStats } from "../container/traffic.ts";
 import type { DiskCache } from "../cvmfs/cache.ts";
 import { ensureIsolation } from "../isolation.ts";
 import { LocalMemoryFs } from "../storage/memory-fs.ts";
@@ -66,17 +66,8 @@ import { addViewSwitcher } from "../views.ts";
 import { pickLocalDicomFiles } from "./dicom-picker.ts";
 import { CURATED_S3_PRESETS } from "./s3-presets.ts";
 import {
-  clearArchiveRangeCache,
-  clearCvmfsDiskCache,
-  clearMlModelCache,
-  clearPyodideRuntimeCache,
-  getContainerSourceMode,
-  getStorageSummary,
   isOpfsSupported,
   OpfsPersistence,
-  pruneCvmfsDiskCache,
-  setContainerSourceMode,
-  setCvmfsBudgetPreset,
 } from "../storage/opfs.ts";
 import type { LoadedToolRuntime } from "./tool-runner.ts";
 import { installTutorialNotebook, TUTORIALS } from "./tutorials.ts";
@@ -246,87 +237,6 @@ function populateCatalog(tools: Map<string, Build[]>): void {
   }
 }
 
-async function installHostCommands(run: ContainerRuntime): Promise<void> {
-  const { dataladWorkspaceCommand, fetchCommand, planDownload } = await import("../container/fetchers.ts");
-  await run.addCommand("nd", async (ctx: HostCommandContext) => {
-    const sub = ctx.args[0];
-    if (sub === "plan") {
-      const program = ctx.args[1] ?? "";
-      return planDownload(program, ctx.args.slice(2));
-    }
-    if (sub === "fetch") {
-      return fetchCommand(ctx);
-    }
-    if (sub === "datalad") {
-      return dataladWorkspaceCommand(ctx, workspace);
-    }
-    if (sub === "git") {
-      const { runGit } = await import("../git/cli.ts");
-      const outWriter = ctx.stdout.getWriter();
-      const errWriter = ctx.stderr.getWriter();
-      try {
-        return await runGit(ctx.args.slice(1), {
-          workspace,
-          cwd: ctx.cwd,
-          env: ctx.env,
-          stdout: (text) => outWriter.write(text),
-          stderr: (text) => errWriter.write(text),
-          signal: ctx.signal,
-        });
-      } finally {
-        outWriter.releaseLock();
-        errWriter.releaseLock();
-      }
-    }
-    const errWriter = ctx.stderr.getWriter();
-    try {
-      await errWriter.write(`nd: unknown subcommand '${sub ?? ""}'\n`);
-    } finally {
-      errWriter.releaseLock();
-    }
-    return 1;
-  });
-
-  // Expose git, curl, wget, and datalad wrappers in /run/nd/bin for the Modules shell.
-  const setup = await run.system(`
-    mkdir -p /run/nd/bin
-    cat <<'EOF' > /run/nd/bin/git
-#!/bin/sh
-exec /run/kw/bin/nd git "$@"
-EOF
-    cat <<'EOF' > /run/nd/bin/curl
-#!/bin/sh
-plan=$(/run/kw/bin/nd plan curl "$@") || exit $?
-out=$(printf '%s\n' "$plan" | sed -n 1p)
-url=$(printf '%s\n' "$plan" | sed -n 2p)
-if [ "$out" = "-" ]; then exec /run/kw/bin/nd fetch "$url"; fi
-if [ "$out" = "/dev/null" ] || { [ -e "$out" ] && [ ! -f "$out" ]; }; then
-  exec /run/kw/bin/nd fetch "$url" > "$out"
-fi
-/run/kw/bin/nd fetch "$url" > "$out.part" && mv -f "$out.part" "$out"
-EOF
-    cat <<'EOF' > /run/nd/bin/wget
-#!/bin/sh
-plan=$(/run/kw/bin/nd plan wget "$@") || exit $?
-out=$(printf '%s\n' "$plan" | sed -n 1p)
-url=$(printf '%s\n' "$plan" | sed -n 2p)
-if [ "$out" = "-" ]; then exec /run/kw/bin/nd fetch "$url"; fi
-if [ "$out" = "/dev/null" ] || { [ -e "$out" ] && [ ! -f "$out" ]; }; then
-  exec /run/kw/bin/nd fetch "$url" > "$out"
-fi
-/run/kw/bin/nd fetch "$url" > "$out.part" && mv -f "$out.part" "$out"
-EOF
-    cat <<'EOF' > /run/nd/bin/datalad
-#!/bin/sh
-exec /run/kw/bin/nd datalad "$@"
-EOF
-    chmod 755 /run/nd/bin/git /run/nd/bin/curl /run/nd/bin/wget /run/nd/bin/datalad
-  `);
-  if (setup.exitCode !== 0) {
-    throw new Error(setup.stderr.trim() || "Could not install host tool wrappers");
-  }
-}
-
 let loadedToolRuntime: LoadedToolRuntime | undefined;
 let toolRuntimePromise: Promise<LoadedToolRuntime> | undefined;
 
@@ -361,16 +271,6 @@ function requireLoadedToolRuntime(): LoadedToolRuntime {
   return loadedToolRuntime;
 }
 
-async function buildKernelPrelude(build: string): Promise<string> {
-  const [{ default: preludeTemplate }, { default: ipyniivueSource }] = await Promise.all([
-    import("./prelude.py?raw"),
-    import("./ipyniivue_shim.py?raw"),
-  ]);
-  return preludeTemplate
-    .replaceAll("__NEURODESK_IPYNIIVUE_SOURCE__", () => JSON.stringify(ipyniivueSource))
-    .replaceAll("__NEURODESK_CALLER_BUILD__", () => JSON.stringify(build));
-}
-
 async function ensureRuntime(): Promise<ContainerRuntime> {
   if (runtimePromise) return runtimePromise;
   const epoch = ++runtimeEpoch;
@@ -378,69 +278,27 @@ async function ensureRuntime(): Promise<ContainerRuntime> {
   stopVmButton.hidden = false;
   const started = performance.now();
   const promise = (async () => {
-    const [
-      { default: initSqlJs },
-      { default: sqliteWasm },
-      { DiskCache },
-      { ContainerRuntime },
-      { bootContainerKernel },
-    ] = await Promise.all([
-      import("sql.js"),
-      import("sql.js/dist/sql-wasm.wasm?url"),
-      import("../cvmfs/cache.ts"),
-      import("../container/runtime.ts"),
-      import("../container/boot.ts"),
-    ]);
-    if (epoch !== runtimeEpoch) {
-      throw new Error("Container runtime was stopped during startup.");
-    }
-    const sqlite = await initSqlJs({ locateFile: () => sqliteWasm });
-    const disk = await DiskCache.open(repository).catch(() => undefined);
-    let run: ContainerRuntime;
-    try {
-      run = await ContainerRuntime.start({
-        sqlite,
-        workspace: workspace.memory,
-        fetch: countingFetch(reportTraffic),
-        disk,
-        containerSource: getContainerSourceMode(),
-        boot: (mounts) => bootContainerKernel({ mounts, log: () => {} }),
-      });
-    } catch (error) {
-      disk?.close();
-      throw error;
-    }
-    try {
-      // Register host commands BEFORE preparing any container chroot so /run/kw
-      // binds include `nd` in every container and shell.
-      await installHostCommands(run);
-      const tools = await run.tools();
-      // Replay any folders mounted while Pyodide was active or while the VM booted.
-      await localMounts.attachRuntime(run);
-      if (epoch !== runtimeEpoch) {
-        await localMounts.attachRuntime(undefined);
-        throw new Error("Container runtime was stopped during startup.");
-      }
-      runningRuntime = run;
-      activeDiskCache = disk;
-      populateCatalog(tools);
-      const elapsed = ((performance.now() - started) / 1000).toFixed(1);
-      const laggingRev = run.cvmfs.laggingMirrors[0]?.revision;
-      setRuntimeStatus(
-        run.cvmfs.mode === "offline"
-          ? `Offline (cached CVMFS r${run.cvmfs.snapshot.revision}) · ${elapsed}s`
-          : run.cvmfs.mode === "cached-lagging"
-            ? `Cached CVMFS r${run.cvmfs.snapshot.revision} (mirrors at r${laggingRev ?? "?"}) · ${elapsed}s`
-            : `Linux ready · CVMFS r${run.cvmfs.snapshot.revision} (${elapsed}s)`,
-        "ready",
-      );
-      return run;
-    } catch (error) {
-      await localMounts.attachRuntime(undefined).catch(() => {});
-      await run.stop().catch(() => {});
-      disk?.close();
-      throw error;
-    }
+    const { bootJupyterRuntime } = await import("./runtime-host.ts");
+    const { runtime: run, disk, tools } = await bootJupyterRuntime({
+      workspace,
+      localMounts,
+      onTraffic: reportTraffic,
+      isCancelled: () => epoch !== runtimeEpoch,
+    });
+    runningRuntime = run;
+    activeDiskCache = disk;
+    populateCatalog(tools);
+    const elapsed = ((performance.now() - started) / 1000).toFixed(1);
+    const laggingRev = run.cvmfs.laggingMirrors[0]?.revision;
+    setRuntimeStatus(
+      run.cvmfs.mode === "offline"
+        ? `Offline (cached CVMFS r${run.cvmfs.snapshot.revision}) · ${elapsed}s`
+        : run.cvmfs.mode === "cached-lagging"
+          ? `Cached CVMFS r${run.cvmfs.snapshot.revision} (mirrors at r${laggingRev ?? "?"}) · ${elapsed}s`
+          : `Linux ready · CVMFS r${run.cvmfs.snapshot.revision} (${elapsed}s)`,
+      "ready",
+    );
+    return run;
   })();
   runtimePromise = promise;
   promise.catch((error) => {
@@ -486,17 +344,10 @@ async function stopRuntime(): Promise<void> {
   }
 }
 
-async function loadAppsInfo(run: ContainerRuntime): Promise<Record<string, ModuleInfo>> {
-  const path = "/neurocommand/neurodesk/apps.json";
-  const size = (await run.cvmfs.getattr(path)).size ?? 0;
-  const file = await run.cvmfs.open(path, { read: true, write: false, truncate: false, append: false });
-  return JSON.parse(new TextDecoder().decode(await file.read(0, size))) as Record<string, ModuleInfo>;
-}
-
 async function getModuleSystem(run: ContainerRuntime): Promise<ModuleSystem> {
   if (!appsInfoLoaded) {
     if (!appsInfoPromise) {
-      const pending = loadAppsInfo(run);
+      const pending = import("./runtime-host.ts").then(({ loadAppsInfo }) => loadAppsInfo(run));
       appsInfoPromise = pending;
       pending.then(
         (loaded) => {
@@ -566,6 +417,23 @@ async function resolveBuild(requested?: string): Promise<string> {
   throw new Error(`Container "${target}" has no arm64 build on CVMFS.`);
 }
 
+const storageBridgeCtx = {
+  workspace,
+  opfs,
+  dirMtimes,
+  getActiveDiskCache: () => activeDiskCache,
+  getRunningRuntime: () => runningRuntime,
+  getActiveBusyPaths: () => new Set(activeBusyPaths.keys()),
+  getArchiveLibrary,
+  syncPersistUi,
+  errorText,
+};
+
+const connectorsBridgeCtx = {
+  workspace,
+  trackBusyPath,
+};
+
 const bridge: NeurodeskBridge = {
   ...workspaceBridge,
 
@@ -616,56 +484,8 @@ const bridge: NeurodeskBridge = {
   },
 
   async diagnostics() {
-    const { buildSanitizedDiagnosticsReport, formatDiagnosticsLines, probeWebGpuMainThread } = await import("../diagnostics.ts");
-    const [storage, webgpu] = await Promise.all([
-      getStorageSummary(repository, opfs, activeDiskCache),
-      probeWebGpuMainThread(),
-    ]);
-    const run = runningRuntime;
-    const cvmfs = run
-      ? {
-          initialized: true,
-          mode: run.cvmfs.mode,
-          repository,
-          revision: run.cvmfs.snapshot.revision,
-          rootCatalog: run.cvmfs.snapshot.rootCatalog,
-          mirror: run.cvmfs.mirror,
-          laggingMirrors: run.cvmfs.laggingMirrors.map((m) => ({ mirror: m.mirror, revision: m.revision })),
-        }
-      : {
-          initialized: false,
-          mode: "not-initialized" as const,
-          repository,
-          laggingMirrors: [],
-        };
-    const report = buildSanitizedDiagnosticsReport({
-      view: "jupyter",
-      appVersion: "1.0.0",
-      webgpu,
-      cvmfs,
-      storage,
-    });
-    return {
-      appVersion: report.appVersion,
-      crossOriginIsolated: report.crossOriginIsolated,
-      sharedArrayBuffer: report.sharedArrayBuffer,
-      hardwareConcurrency: report.hardwareConcurrency ?? undefined,
-      opfsState: report.opfsState,
-      persistEnabled: report.persistEnabled,
-      storagePersisted: report.storagePersisted ?? undefined,
-      cvmfs: {
-        initialized: report.cvmfs.initialized,
-        mode: report.cvmfs.mode,
-        repository: report.cvmfs.repository,
-        revision: report.cvmfs.revision ?? undefined,
-        rootCatalog: report.cvmfs.rootCatalog ?? undefined,
-        mirror: report.cvmfs.mirror ?? undefined,
-        laggingMirrors: report.cvmfs.laggingMirrors,
-      },
-      storage,
-      report: report as unknown as Record<string, unknown>,
-      formattedLines: formatDiagnosticsLines(report, webgpu.detail),
-    };
+    const mod = await import("./storage-bridge.ts");
+    return mod.runDiagnostics(storageBridgeCtx);
   },
 
   async git(
@@ -711,7 +531,8 @@ const bridge: NeurodeskBridge = {
   },
 
   async storageInfo(): Promise<BridgeStorageSummary> {
-    return getStorageSummary(repository, opfs, activeDiskCache);
+    const mod = await import("./storage-bridge.ts");
+    return mod.storageInfo(storageBridgeCtx);
   },
 
   async probeOpfsLockStatus(): Promise<{ opfsState: BridgeStorageSummary["opfsState"]; writerLockAvailable: boolean }> {
@@ -722,11 +543,8 @@ const bridge: NeurodeskBridge = {
   },
 
   async workspaceUsage(): Promise<BridgeWorkspaceUsageSummary> {
-    const { inspectWorkspaceUsage } = await import("../storage/workspace-usage.ts");
-    return inspectWorkspaceUsage(workspace, {
-      isReadonlyTab: opfs.isReadOnly(),
-      busyPaths: new Set(activeBusyPaths.keys()),
-    });
+    const mod = await import("./storage-bridge.ts");
+    return mod.workspaceUsage(storageBridgeCtx);
   },
 
   async deleteWorkspaceEntry(
@@ -734,16 +552,8 @@ const bridge: NeurodeskBridge = {
     expectedBytes: number,
     expectedMtimeMs: number,
   ): Promise<{ deleted: boolean; path: string; freedBytes: number }> {
-    const { deleteWorkspaceEntrySafe } = await import("../storage/workspace-usage.ts");
-    const res = await deleteWorkspaceEntrySafe(workspace, {
-      path,
-      expectedBytes,
-      expectedMtimeMs,
-      isReadonlyTab: opfs.isReadOnly(),
-      busyPaths: new Set(activeBusyPaths.keys()),
-    });
-    dirMtimes.delete(res.path);
-    return res;
+    const mod = await import("./storage-bridge.ts");
+    return mod.deleteWorkspaceEntry(storageBridgeCtx, path, expectedBytes, expectedMtimeMs);
   },
 
   async runNiimathQuickOp(
@@ -762,13 +572,8 @@ const bridge: NeurodeskBridge = {
   },
 
   async setPersistData(enabled: boolean): Promise<BridgeStorageSummary> {
-    if (enabled) {
-      await opfs.enableAndSync();
-    } else {
-      await opfs.disable();
-    }
-    syncPersistUi();
-    return getStorageSummary(repository, opfs, activeDiskCache);
+    const mod = await import("./storage-bridge.ts");
+    return mod.setPersistData(storageBridgeCtx, enabled);
   },
 
   async flushPersistData(): Promise<void> {
@@ -779,85 +584,56 @@ const bridge: NeurodeskBridge = {
   },
 
   async clearOpfsData(): Promise<BridgeStorageSummary> {
-    await opfs.clearStored();
-    syncPersistUi();
-    return getStorageSummary(repository, opfs, activeDiskCache);
+    const mod = await import("./storage-bridge.ts");
+    return mod.clearOpfsData(storageBridgeCtx);
   },
 
   async clearCvmfsCache(): Promise<BridgeStorageSummary> {
-    await clearCvmfsDiskCache(repository, activeDiskCache);
-    return getStorageSummary(repository, opfs, activeDiskCache);
+    const mod = await import("./storage-bridge.ts");
+    return mod.clearCvmfsCache(storageBridgeCtx);
   },
 
   async clearArchiveRanges(): Promise<BridgeStorageSummary> {
-    await clearArchiveRangeCache();
-    return getStorageSummary(repository, opfs, activeDiskCache);
+    const mod = await import("./storage-bridge.ts");
+    return mod.clearArchiveRanges(storageBridgeCtx);
   },
 
   async clearMlCache(): Promise<BridgeStorageSummary> {
-    await clearMlModelCache();
-    return getStorageSummary(repository, opfs, activeDiskCache);
+    const mod = await import("./storage-bridge.ts");
+    return mod.clearMlCache(storageBridgeCtx);
   },
 
   async clearPyodideCache(): Promise<BridgeStorageSummary> {
-    await clearPyodideRuntimeCache();
-    return getStorageSummary(repository, opfs, activeDiskCache);
+    const mod = await import("./storage-bridge.ts");
+    return mod.clearPyodideCache(storageBridgeCtx);
   },
 
   async setCvmfsBudget(preset: BridgeCacheBudgetPreset): Promise<BridgeBudgetResult> {
-    if (preset !== "auto" && preset !== "1g" && preset !== "4g" && preset !== "unlimited") {
-      throw new Error(`Invalid CVMFS budget preset: ${String(preset)}`);
-    }
-    setCvmfsBudgetPreset(preset);
-    let pruneNote = "Budget saved.";
-    if (preset === "unlimited") {
-      pruneNote = "Budget saved: unlimited.";
-    } else {
-      try {
-        const res = await pruneCvmfsDiskCache(repository, activeDiskCache);
-        pruneNote = res.evictedCount > 0
-          ? `Budget saved. Pruned ${res.evictedCount} object(s) (${formatSize(res.evictedBytes)}).`
-          : "Budget saved. Cache is within budget.";
-      } catch (err) {
-        pruneNote = `Budget saved, but immediate prune failed: ${errorText(err)}`;
-      }
-    }
-    const summary = await getStorageSummary(repository, opfs, activeDiskCache);
-    return { summary, pruneNote };
+    const mod = await import("./storage-bridge.ts");
+    return mod.setCvmfsBudget(storageBridgeCtx, preset);
   },
 
   async setContainerSource(mode: BridgeContainerSourceMode): Promise<BridgeStorageSummary> {
-    if (mode !== "cvmfs" && mode !== "auto") {
-      throw new Error(`Invalid container source mode: ${String(mode)}`);
-    }
-    setContainerSourceMode(mode);
-    runningRuntime?.setContainerSource(mode);
-    return getStorageSummary(repository, opfs, activeDiskCache);
+    const mod = await import("./storage-bridge.ts");
+    return mod.setContainerSource(storageBridgeCtx, mode);
   },
 
   async pruneCvmfsCache(): Promise<BridgePruneResult> {
-    const res = await pruneCvmfsDiskCache(repository, activeDiskCache);
-    const summary = await getStorageSummary(repository, opfs, activeDiskCache);
-    return {
-      evictedCount: res.evictedCount,
-      evictedBytes: res.evictedBytes,
-      summary,
-    };
+    const mod = await import("./storage-bridge.ts");
+    return mod.pruneCvmfsCache(storageBridgeCtx);
   },
 
   async listSavedArchives(): Promise<BridgeSavedArchive[]> {
-    const lib = await getArchiveLibrary();
-    return lib.listSaved();
+    const mod = await import("./storage-bridge.ts");
+    return mod.listSavedArchives(storageBridgeCtx);
   },
 
   async saveArchive(
     build: string,
     onProgress?: (event: BridgeArchiveSaveProgress) => void,
   ): Promise<{ build: string; size: number }> {
-    const lib = await getArchiveLibrary();
-    const res = await lib.saveBuild(build, onProgress);
-    void runningRuntime?.warmOfflineBuild(build).catch(() => {});
-    return res;
+    const mod = await import("./storage-bridge.ts");
+    return mod.saveArchive(storageBridgeCtx, build, onProgress);
   },
 
   cancelArchiveSave(build: string): boolean {
@@ -865,8 +641,8 @@ const bridge: NeurodeskBridge = {
   },
 
   async removeArchive(build: string): Promise<BridgeRemoveArchiveResult> {
-    const lib = await getArchiveLibrary();
-    return lib.removeBuild(build);
+    const mod = await import("./storage-bridge.ts");
+    return mod.removeArchive(storageBridgeCtx, build);
   },
 
   canDeleteArchives(): boolean {
@@ -892,28 +668,21 @@ const bridge: NeurodeskBridge = {
   },
 
   async convertDicomInWorkspace(path: string, outputDir?: string): Promise<BridgeDicomResult> {
-    const { convertDicomInWorkspace } = await import("./dicom.ts");
-    const releaseIn = trackBusyPath(path);
-    const releaseOut = outputDir ? trackBusyPath(outputDir) : () => {};
-    try {
-      return await convertDicomInWorkspace(workspace, path, outputDir);
-    } finally {
-      releaseOut();
-      releaseIn();
-    }
+    const mod = await import("./connectors-bridge.ts");
+    return mod.convertDicomInWorkspace(connectorsBridgeCtx, path, outputDir);
   },
 
   async pickAndConvertDicoms(folderMode = true): Promise<BridgeDicomResult | undefined> {
     // Open file picker synchronously inside user activation before lazy-importing dcm2niix converter.
     const files = await pickLocalDicomFiles(folderMode);
     if (!files.length) return undefined;
-    const { convertPickedLocalDicoms } = await import("./dicom.ts");
-    return convertPickedLocalDicoms(workspace, files);
+    const mod = await import("./connectors-bridge.ts");
+    return mod.convertPickedLocalDicoms(connectorsBridgeCtx, files);
   },
 
   async scanDicomBidsSource(sourceDir: string): Promise<BridgeDicomBidsScanResult> {
-    const { scanDicomBidsSource } = await import("./dicom-bids.ts");
-    return scanDicomBidsSource(workspace, sourceDir);
+    const mod = await import("./connectors-bridge.ts");
+    return mod.scanDicomBidsSource(connectorsBridgeCtx, sourceDir);
   },
 
   async planDicomBidsImport(
@@ -921,37 +690,13 @@ const bridge: NeurodeskBridge = {
     config: BridgeDicomBidsImportConfig,
     options: { truncated?: boolean } = {},
   ): Promise<BridgeDicomBidsPlan> {
-    const { planDicomBidsImport } = await import("./dicom-bids.ts");
-    const existing = new Set<string>();
-    const cleanDataset = config.datasetDir.replace(/^\/+|\/+$/g, "");
-    if (cleanDataset) {
-      const st = workspace.memory.stat(`/${cleanDataset}`);
-      if (st?.type === "dir") {
-        const walk = (memDir: string, relPrefix: string) => {
-          for (const entry of workspace.memory.readdir(memDir)) {
-            if (entry.name === "." || entry.name === "..") continue;
-            const childMem = `${memDir}/${entry.name}`;
-            const childRel = `${relPrefix}/${entry.name}`;
-            if (entry.type === "dir") walk(childMem, childRel);
-            else if (entry.type === "file") existing.add(childRel);
-          }
-        };
-        walk(`/${cleanDataset}`, cleanDataset);
-      }
-    }
-    return planDicomBidsImport(scanned, config, existing, new Set(workspace.folders.keys()), {
-      truncated: options.truncated,
-    });
+    const mod = await import("./connectors-bridge.ts");
+    return mod.planDicomBidsImport(connectorsBridgeCtx, scanned, config, options);
   },
 
   async commitDicomBidsImport(config: BridgeDicomBidsImportConfig): Promise<BridgeDicomBidsCommitResult> {
-    const { commitDicomBidsImport } = await import("./dicom-bids.ts");
-    const releaseDest = trackBusyPath(config.datasetDir);
-    try {
-      return await commitDicomBidsImport(workspace, config);
-    } finally {
-      releaseDest();
-    }
+    const mod = await import("./connectors-bridge.ts");
+    return mod.commitDicomBidsImport(connectorsBridgeCtx, config);
   },
 
   async listeningPorts(): Promise<number[]> {
@@ -975,13 +720,13 @@ const bridge: NeurodeskBridge = {
   },
 
   async searchOpenNeuro(query: string): Promise<BridgeOpenNeuroDataset[]> {
-    const { searchOpenNeuro } = await import("./openneuro.ts");
-    return searchOpenNeuro(query);
+    const mod = await import("./connectors-bridge.ts");
+    return mod.searchOpenNeuro(query);
   },
 
   async listOpenNeuroDataset(id: string, prefix?: string): Promise<BridgeOpenNeuroListing> {
-    const { listOpenNeuroDataset } = await import("./openneuro.ts");
-    return listOpenNeuroDataset(id, undefined, prefix);
+    const mod = await import("./connectors-bridge.ts");
+    return mod.listOpenNeuroDataset(id, prefix);
   },
 
   async downloadOpenNeuroFile(
@@ -991,18 +736,8 @@ const bridge: NeurodeskBridge = {
     onProgress?: (progress: BridgeConnectorProgress) => void,
     registerCancel?: (cancel: () => void) => void,
   ): Promise<string> {
-    const { downloadOpenNeuroFile } = await import("./openneuro.ts");
-    const controller = new AbortController();
-    registerCancel?.(() => controller.abort());
-    const releaseBusy = trackBusyPath(`${id}/${relPath}`);
-    try {
-      return await downloadOpenNeuroFile(workspace, id, relPath, s3Key, {
-        signal: controller.signal,
-        onProgress,
-      });
-    } finally {
-      releaseBusy();
-    }
+    const mod = await import("./connectors-bridge.ts");
+    return mod.downloadOpenNeuroFile(connectorsBridgeCtx, id, relPath, s3Key, onProgress, registerCancel);
   },
 
   publicS3Presets(): BridgePublicS3Preset[] {
@@ -1010,8 +745,8 @@ const bridge: NeurodeskBridge = {
   },
 
   async listPublicS3(bucketUrl: string, prefix = ""): Promise<BridgePublicS3Listing> {
-    const { listPublicS3Bucket } = await import("./connectors.ts");
-    return listPublicS3Bucket(bucketUrl, prefix);
+    const mod = await import("./connectors-bridge.ts");
+    return mod.listPublicS3(bucketUrl, prefix);
   },
 
   async downloadPublicS3File(
@@ -1021,19 +756,8 @@ const bridge: NeurodeskBridge = {
     onProgress?: (progress: BridgeConnectorProgress) => void,
     registerCancel?: (cancel: () => void) => void,
   ): Promise<string> {
-    const { downloadPublicS3File, resolvePublicS3DestPath } = await import("./connectors.ts");
-    const controller = new AbortController();
-    registerCancel?.(() => controller.abort());
-    const busyTarget = resolvePublicS3DestPath(bucketUrl, key, destPath);
-    const releaseBusy = trackBusyPath(busyTarget);
-    try {
-      return await downloadPublicS3File(workspace, bucketUrl, key, destPath, {
-        signal: controller.signal,
-        onProgress,
-      });
-    } finally {
-      releaseBusy();
-    }
+    const mod = await import("./connectors-bridge.ts");
+    return mod.downloadPublicS3File(connectorsBridgeCtx, bucketUrl, key, destPath, onProgress, registerCancel);
   },
 
   async planBidsSubset(
@@ -1041,8 +765,8 @@ const bridge: NeurodeskBridge = {
     truncated: boolean,
     filter: BridgeBidsSubsetFilter = {},
   ): Promise<BridgeBidsSubsetPlan> {
-    const { planBidsSubset } = await import("./bids-subset.ts");
-    return planBidsSubset(items, truncated, filter);
+    const mod = await import("./connectors-bridge.ts");
+    return mod.planBidsSubset(items, truncated, filter);
   },
 
   async downloadBidsSubset(
@@ -1050,28 +774,18 @@ const bridge: NeurodeskBridge = {
     onProgress?: (progress: BridgeBidsSubsetProgress) => void,
     registerCancel?: (cancel: () => void) => void,
   ): Promise<BridgeBidsSubsetDownloadResult> {
-    const { downloadBidsSubset } = await import("./bids-subset.ts");
-    const controller = new AbortController();
-    registerCancel?.(() => controller.abort());
-    const releaseBusy = trackBusyPath(request.destRoot);
-    try {
-      return await downloadBidsSubset(workspace, request, {
-        signal: controller.signal,
-        onProgress,
-      });
-    } finally {
-      releaseBusy();
-    }
+    const mod = await import("./connectors-bridge.ts");
+    return mod.downloadBidsSubset(connectorsBridgeCtx, request, onProgress, registerCancel);
   },
 
   async searchZenodo(query: string): Promise<BridgeZenodoRecord[]> {
-    const { searchZenodoRecords } = await import("./connectors.ts");
-    return searchZenodoRecords(query);
+    const mod = await import("./connectors-bridge.ts");
+    return mod.searchZenodo(query);
   },
 
   async listZenodoRecord(recordId: string): Promise<BridgeZenodoListing> {
-    const { listZenodoRecordFiles } = await import("./connectors.ts");
-    return listZenodoRecordFiles(recordId);
+    const mod = await import("./connectors-bridge.ts");
+    return mod.listZenodoRecord(recordId);
   },
 
   async downloadZenodoFile(
@@ -1081,23 +795,13 @@ const bridge: NeurodeskBridge = {
     onProgress?: (progress: BridgeConnectorProgress) => void,
     registerCancel?: (cancel: () => void) => void,
   ): Promise<string> {
-    const { downloadZenodoFile } = await import("./connectors.ts");
-    const controller = new AbortController();
-    registerCancel?.(() => controller.abort());
-    const releaseBusy = trackBusyPath(`zenodo-${recordId}/${filename}`);
-    try {
-      return await downloadZenodoFile(workspace, recordId, filename, downloadUrl, {
-        signal: controller.signal,
-        onProgress,
-      });
-    } finally {
-      releaseBusy();
-    }
+    const mod = await import("./connectors-bridge.ts");
+    return mod.downloadZenodoFile(connectorsBridgeCtx, recordId, filename, downloadUrl, onProgress, registerCancel);
   },
 
   async inspectLocalBids(dirPath: string): Promise<BridgeBidsInspection> {
-    const { inspectLocalBids } = await import("./bids-check.ts");
-    return inspectLocalBids(workspace, dirPath);
+    const mod = await import("./connectors-bridge.ts");
+    return mod.inspectLocalBids(connectorsBridgeCtx, dirPath);
   },
 
   subscribeCrosshair(listener: (msg: BridgeCrosshairSyncMessage) => void): () => void {
@@ -1210,7 +914,7 @@ const bridge: NeurodeskBridge = {
     }
     const [{ PythonKernel }, prelude] = await Promise.all([
       import("../container/kernel.ts"),
-      buildKernelPrelude(build),
+      import("./runtime-host.ts").then(({ buildKernelPrelude }) => buildKernelPrelude(build)),
     ]);
     const kernel = await PythonKernel.start(run, build, {
       cwd: normalizePath(cwd),
@@ -1485,6 +1189,9 @@ async function start(): Promise<void> {
   }
   if (isOpfsSupported()) persistCheckbox.disabled = false;
   syncPersistUi();
+  // Restore remembered local folder handles AFTER OPFS restore so preferred aliases
+  // never collide with persisted /data directories. Uses queryPermission() only (no prompts).
+  await localMounts.restore().catch(() => {});
 
   let openPath: string | undefined;
   if (location.search || location.hash) {

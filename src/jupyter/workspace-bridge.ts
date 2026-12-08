@@ -1,14 +1,9 @@
 import type { Workspace } from "../app/files.ts";
 import { outputPathFor, type LocalMounts } from "../storage/local-mounts.ts";
-import {
-  commitCopyToWorkspace,
-  commitWriteBack,
-  planCopyToWorkspace,
-  planWriteBack,
-} from "../storage/mount-transfer.ts";
 import type {
   BridgeCopyToWorkspacePlan,
   BridgeCopyToWorkspaceResult,
+  BridgeLocalFolderEntry,
   BridgeLocalMount,
   BridgeLocalMountEvent,
   BridgeWriteBackPlan,
@@ -47,7 +42,11 @@ export interface WorkspaceBridgeSlice {
   onMountEvent(listener: (event: BridgeLocalMountEvent) => void): () => void;
   localMountCapability(): "fsa" | "file-list" | "none";
   listLocalMounts(): BridgeLocalMount[];
+  listLocalFolders(): BridgeLocalFolderEntry[];
+  restoreLocalFolders(): Promise<BridgeLocalFolderEntry[]>;
   mountLocalFolder(access?: "read" | "readwrite"): Promise<BridgeLocalMount | undefined>;
+  reconnectLocalFolder(savedId: string): Promise<BridgeLocalMount>;
+  forgetLocalFolder(savedId: string): Promise<void>;
   allowLocalMountWrites(name: string): Promise<BridgeLocalMount>;
   unmountLocalFolder(name: string): Promise<void>;
   planCopyFromMount(sourcePath: string, destDir?: string): Promise<BridgeCopyToWorkspacePlan>;
@@ -221,10 +220,34 @@ export function createWorkspaceBridge(options: {
       return localMounts.list();
     },
 
+    listLocalFolders(): BridgeLocalFolderEntry[] {
+      return localMounts.entries();
+    },
+
+    async restoreLocalFolders(): Promise<BridgeLocalFolderEntry[]> {
+      const entries = await localMounts.restore();
+      for (const e of entries) {
+        if (e.state === "mounted") dirMtimes.stable(e.name, Date.now());
+      }
+      return entries;
+    },
+
     async mountLocalFolder(access: "read" | "readwrite" = "read"): Promise<BridgeLocalMount | undefined> {
       const mounted = await localMounts.mount(access);
       if (mounted) dirMtimes.stable(mounted.name, Date.now());
       return mounted;
+    },
+
+    async reconnectLocalFolder(savedId: string): Promise<BridgeLocalMount> {
+      const mounted = await localMounts.reconnect(savedId);
+      dirMtimes.stable(mounted.name, Date.now());
+      return mounted;
+    },
+
+    async forgetLocalFolder(savedId: string): Promise<void> {
+      const before = localMounts.entries().find((e) => e.savedId === savedId);
+      await localMounts.forget(savedId);
+      if (before?.state === "mounted") dirMtimes.delete(before.name);
     },
 
     async allowLocalMountWrites(name: string): Promise<BridgeLocalMount> {
@@ -237,10 +260,12 @@ export function createWorkspaceBridge(options: {
     },
 
     async planCopyFromMount(sourcePath: string, destDir?: string): Promise<BridgeCopyToWorkspacePlan> {
+      const { planCopyToWorkspace } = await import("../storage/mount-transfer.ts");
       return await planCopyToWorkspace(workspace, sourcePath, { destDir });
     },
 
     async commitCopyFromMount(plan: BridgeCopyToWorkspacePlan): Promise<BridgeCopyToWorkspaceResult> {
+      const { commitCopyToWorkspace } = await import("../storage/mount-transfer.ts");
       const res = await commitCopyToWorkspace(workspace, plan);
       dirMtimes.stable(res.destRoot, Date.now());
       return res;
@@ -251,6 +276,7 @@ export function createWorkspaceBridge(options: {
       mountName: string,
       targetSubdir?: string,
     ): Promise<BridgeWriteBackPlan> {
+      const { planWriteBack } = await import("../storage/mount-transfer.ts");
       return await planWriteBack(workspace, localMounts, sourcePath, mountName, targetSubdir);
     },
 
@@ -258,6 +284,7 @@ export function createWorkspaceBridge(options: {
       plan: BridgeWriteBackPlan,
       conflictPolicy: "skip" | "overwrite" = "skip",
     ): Promise<BridgeWriteBackResult> {
+      const { commitWriteBack } = await import("../storage/mount-transfer.ts");
       return await commitWriteBack(workspace, localMounts, plan, { conflictPolicy });
     },
   };

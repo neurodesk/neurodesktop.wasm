@@ -11,6 +11,7 @@ export const manifest: IExtensionManifest = {
     commands: [
       { command: "neurodesk.openTerminal", title: "Open terminal in container…", category: "Neurodesk", icon: "$(terminal)" },
       { command: "neurodesk.mountFolder", title: "Mount a local folder at /data/…", category: "Neurodesk", icon: "$(folder-library)" },
+      { command: "neurodesk.manageLocalFolders", title: "Manage mounted & remembered local folders…", category: "Neurodesk", icon: "$(folder-opened)" },
       { command: "neurodesk.addExample", title: "Add an example image (MNI152 template)", category: "Neurodesk", icon: "$(sparkle)" },
       { command: "neurodesk.filterContainers", title: "Filter containers…", category: "Neurodesk", icon: "$(filter)" },
       { command: "neurodesk.clearFilter", title: "Clear filter", category: "Neurodesk", icon: "$(clear-all)" },
