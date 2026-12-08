@@ -111,6 +111,7 @@ export class LazyLocalMounts implements LocalMountsLike {
   private runProbe(): Promise<boolean> {
     if (this.instance) return Promise.resolve(true);
     if (!this.probePromise) {
+      let settled = false;
       let tracked!: Promise<boolean>;
       tracked = (async () => {
         try {
@@ -118,10 +119,12 @@ export class LazyLocalMounts implements LocalMountsLike {
         } catch {
           return true;
         } finally {
+          settled = true;
           if (this.probePromise === tracked) this.probePromise = undefined;
         }
       })();
-      this.probePromise = tracked;
+      if (!settled) this.probePromise = tracked;
+      return tracked;
     }
     return this.probePromise;
   }

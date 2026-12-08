@@ -263,6 +263,7 @@ export class XServer {
   private readonly stateListeners = new Set<(state: XServerState) => void>();
   private bootController: AbortController | undefined;
   private _state: XServerState = "idle";
+  private stopSeq = 0;
   private startPromise: Promise<void> | undefined;
   private stopPromise: Promise<void> | undefined;
   private image: RangeFileFs | undefined;
@@ -580,14 +581,20 @@ export class XServer {
   /**
    * Stops Xorg/Openbox and releases mounts/range handles cleanly, returning to
    * `"idle"` so `start()` or `restart()` can bring the X server back up later.
-   * Unlike `dispose()`, `stop()` is non-terminal. Throws if the desktop image
-   * mount remains busy so callers never report false stop success.
+   * Unlike `dispose()`, `stop()` is non-terminal. Transitions state to `"idle"`
+   * as soon as guest Xorg/Openbox teardown completes, and throws if the desktop
+   * image mount remains busy so callers never report false stop success.
    */
-  async stop(): Promise<void> {
+  stop(): Promise<void> {
+    this.stopSeq++;
+    return this.stopInternal();
+  }
+
+  private stopInternal(): Promise<void> {
     // Always abort any queued/in-flight bootController immediately (even when joining
     // an existing stopPromise) so stop -> start -> stop never lets the queued start boot X.
     this.bootController?.abort(new DOMException("X server stopped", "AbortError"));
-    if (this._state === "stopped") return;
+    if (this._state === "stopped") return Promise.resolve();
     if (this.stopPromise) return this.stopPromise;
     const run = (async () => {
       this.bootController?.abort(new DOMException("X server stopped", "AbortError"));
@@ -595,12 +602,14 @@ export class XServer {
         await this.startPromise.catch(() => {});
       }
       await this.teardown();
+      // Guest Xorg & Openbox are already terminated by teardown(); never leave state === "running"
+      // even if the image unmount remained busy and throws below.
+      if (this._state !== "stopped") {
+        this.setState("idle");
+      }
       const staleMount = this.mountedImage ?? this.vm.mounts?.get(`${X_SHARE}/image`);
       if (staleMount?.mounted) {
         throw new Error(`X server image mount at ${X_SHARE}/image is still busy after stop attempts.`);
-      }
-      if (this._state !== "stopped") {
-        this.setState("idle");
       }
     })().finally(() => {
       if (this.stopPromise === run) this.stopPromise = undefined;
@@ -614,9 +623,13 @@ export class XServer {
     if (this._state === "stopped" || this.lifetime.signal.aborted) {
       throw new Error("The X server has been stopped.");
     }
-    await this.stop();
-    if (this.lifetime.signal.aborted) {
+    const myStopSeq = this.stopSeq;
+    await this.stopInternal();
+    if (this.lifetime.signal.aborted || this.state === "stopped") {
       throw new Error("The X server has been stopped.");
+    }
+    if (this.stopSeq !== myStopSeq) {
+      throw new DOMException("X server restart cancelled by stop", "AbortError");
     }
     await this.start();
   }

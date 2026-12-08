@@ -27,6 +27,17 @@ if [[ -z "$PYTHON_BIN" || ! -x "$PYTHON_BIN" ]]; then
   echo "[e2e-setup] Python interpreter not found: $PYTHON_BIN_RAW" >&2
   exit 1
 fi
+# Canonicalize to an absolute path so `sudo` never resolves a relative path against secure_path.
+PYTHON_BIN="$("$PYTHON_BIN" -c 'import os, sys; print(os.path.abspath(sys.executable))' 2>/dev/null || readlink -f "$PYTHON_BIN" 2>/dev/null || printf '%s' "$PYTHON_BIN")"
+if [[ "$PYTHON_BIN" != /* || ! -x "$PYTHON_BIN" ]]; then
+  echo "[e2e-setup] Could not resolve absolute Python executable path: $PYTHON_BIN" >&2
+  exit 1
+fi
+
+SUDO=()
+if [[ "$(id -u)" -ne 0 ]]; then
+  SUDO=(sudo)
+fi
 
 APT_TMP_DIR=""
 cleanup() {
@@ -35,14 +46,6 @@ cleanup() {
   fi
 }
 trap cleanup EXIT
-
-run_privileged() {
-  if [[ "$(id -u)" -eq 0 ]]; then
-    "$@"
-  else
-    sudo "$@"
-  fi
-}
 
 chromium_executable_exists() {
   "$PYTHON_BIN" - <<'PY'
@@ -113,35 +116,38 @@ parse_missing_apt_packages() {
     done <<< "$dry_out"
   else
     # Legacy Playwright prints an `apt-get install -y --no-install-recommends ...` command line
-    # (often wrapped in quotes so the last package ends with `"`).
-    local install_lines
+    # (often wrapped in quotes so the last package ends with `"`). Only scan tokens AFTER `install`
+    # so preceding `apt-get update &&` tokens are never misread as package names.
+    local install_lines line after_install
     install_lines="$(printf '%s\n' "$dry_out" | grep -E 'apt-get[[:space:]]+install' || true)"
     if [[ -n "$install_lines" ]]; then
-      for tok in $install_lines; do
-        stripped="${tok#\"}"
-        stripped="${stripped#\'}"
-        stripped="${stripped%\"}"
-        stripped="${stripped%\'}"
-        stripped="${stripped%;}"
-        case "$stripped" in
-          ""|sudo|apt-get|install|-y|--no-install-recommends|"&&"|DEBIAN_FRONTEND=*|sh|-c)
-            continue
-            ;;
-          -*)
-            continue
-            ;;
-        esac
-        if [[ "$stripped" =~ ^[a-z0-9][a-z0-9.+:-]*$ ]]; then
-          pkgs+=("$stripped")
-        fi
-      done
+      while IFS= read -r line; do
+        after_install="$(printf '%s' "$line" | sed -E 's/^.*apt-get[[:space:]]+install//')"
+        for tok in $after_install; do
+          stripped="${tok#\"}"
+          stripped="${stripped#\'}"
+          stripped="${stripped%\"}"
+          stripped="${stripped%\'}"
+          stripped="${stripped%;}"
+          case "$stripped" in
+            ""|sudo|apt-get|install|-y|--no-install-recommends|"&&"|DEBIAN_FRONTEND=*|sh|-c)
+              continue
+              ;;
+            -*)
+              continue
+              ;;
+          esac
+          if [[ "$stripped" =~ ^[a-z0-9][a-z0-9.+:-]*$ ]]; then
+            pkgs+=("$stripped")
+          fi
+        done
+      done <<< "$install_lines"
     fi
   fi
 
   if [[ ${#pkgs[@]} -eq 0 ]]; then
-    if [[ "$dry_rc" -eq 0 ]]; then
-      return 0
-    fi
+    # Never silently skip apt on unrecognized output unless Playwright explicitly
+    # reported "All system dependencies are installed" above.
     echo "__FALLBACK__"
     return 0
   fi
@@ -205,8 +211,8 @@ ensure_chromium_deps() {
   fi
 
   APT_TMP_DIR="$(mktemp -d /tmp/playwright-apt.XXXXXX)"
-  local apt_conf="$APT_TMP_DIR/apt.conf"
-  cat >"$apt_conf" <<'EOF'
+  local base_apt_conf="$APT_TMP_DIR/apt-base.conf"
+  cat >"$base_apt_conf" <<'EOF'
 Acquire::Retries "3";
 Acquire::http::Timeout "20";
 Acquire::https::Timeout "20";
@@ -224,28 +230,30 @@ EOF
     echo "[e2e-setup] Dry-run package list unavailable; running bounded playwright install-deps chromium…"
   fi
 
-  local attempt
+  local attempt attempt_apt_conf
   for attempt in 1 2; do
-    local extra_apt_opts=()
+    attempt_apt_conf="$base_apt_conf"
     if [[ "$attempt" -eq 2 ]]; then
       echo "[e2e-setup] Retrying apt using temporary canonical archive.ubuntu.com sources…" >&2
       local fallback_src_root
       fallback_src_root="$(prepare_fallback_apt_sources)"
-      extra_apt_opts+=(
-        -o "Dir::Etc::sourcelist=${fallback_src_root}/sources.list"
-        -o "Dir::Etc::sourceparts=${fallback_src_root}/sources.list.d"
-      )
+      attempt_apt_conf="$APT_TMP_DIR/apt-attempt2.conf"
+      cp "$base_apt_conf" "$attempt_apt_conf"
+      cat >>"$attempt_apt_conf" <<EOF
+Dir::Etc::sourcelist "${fallback_src_root}/sources.list";
+Dir::Etc::sourceparts "${fallback_src_root}/sources.list.d";
+EOF
     fi
 
     if [[ "$missing_raw" == "__FALLBACK__" ]]; then
-      if timeout -k 10 180 run_privileged env "APT_CONFIG=$apt_conf" DEBIAN_FRONTEND=noninteractive \
+      if timeout -k 10 180 "${SUDO[@]}" env "APT_CONFIG=$attempt_apt_conf" DEBIAN_FRONTEND=noninteractive \
         "$PYTHON_BIN" -m playwright install-deps chromium; then
         return 0
       fi
     else
-      if timeout -k 10 60 run_privileged apt-get -c "$apt_conf" "${extra_apt_opts[@]}" update -qq \
-        && timeout -k 10 120 run_privileged env DEBIAN_FRONTEND=noninteractive \
-          apt-get -c "$apt_conf" "${extra_apt_opts[@]}" install -y --no-install-recommends "${missing_pkgs[@]}"; then
+      if timeout -k 10 60 "${SUDO[@]}" apt-get -c "$attempt_apt_conf" update -qq \
+        && timeout -k 10 120 "${SUDO[@]}" env DEBIAN_FRONTEND=noninteractive \
+          apt-get -c "$attempt_apt_conf" install -y --no-install-recommends "${missing_pkgs[@]}"; then
         return 0
       fi
     fi

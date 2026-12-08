@@ -191,8 +191,12 @@ export class ContainerRuntime {
   async restartDisplay(): Promise<void> {
     if (!this.hasDisplay) throw new Error("This runtime has no display.");
     if (this.stopped) throw new Error("Container runtime has stopped.");
-    this._displayEpoch++;
+    const restartEpoch = ++this._displayEpoch;
     const x = await this.xserver();
+    if (this.stopped) throw new Error("Container runtime has stopped.");
+    if (this._displayEpoch !== restartEpoch) {
+      throw new DOMException("Display restart cancelled by stop", "AbortError");
+    }
     await x.restart();
   }
 
@@ -612,6 +616,10 @@ export class ContainerRuntime {
 
     const launchEpoch = this._displayEpoch;
     const x = await this.xserver();
+    if (this.stopped) throw new Error("Container runtime has stopped.");
+    if (this._displayEpoch !== launchEpoch) {
+      throw new Error("Display was stopped or restarted during app launch.");
+    }
     const [root] = await Promise.all([this.root(build), x.start()]);
     if (this.stopped) throw new Error("Container runtime has stopped.");
     if (this._displayEpoch !== launchEpoch || !x.running) {

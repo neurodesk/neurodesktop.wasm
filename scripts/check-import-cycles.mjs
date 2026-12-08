@@ -3,34 +3,18 @@
  * Enforces acyclic relative module graphs (covering BOTH runtime AND type-only
  * imports/exports, plus literal dynamic `import("./...")` and `import("./...").Type`
  * queries) and explicit `.ts`/`.tsx`/`.mts` relative import suffixes across
- * `src/` and `jupyter/src/`, parsed via the real TypeScript AST compiler API.
+ * `src/` and `jupyter/src/`.
+ *
+ * Uses Rolldown/Oxc's native TypeScript parser (`rolldown/experimental`, installed at
+ * root via Vite 8) so `npm run check` works cleanly even after a root-only `npm ci`.
  *
  * Usage:
  *   node scripts/check-import-cycles.mjs
  */
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
-import { createRequire } from "node:module";
 import { dirname, extname, relative, resolve } from "node:path";
+import { parseSync } from "rolldown/experimental";
 
-const require = createRequire(import.meta.url);
-
-function loadTypeScript() {
-  const candidates = [
-    resolve(process.cwd(), "jupyter/node_modules/typescript/lib/typescript.js"),
-    "typescript",
-  ];
-  for (const id of candidates) {
-    try {
-      const mod = require(id);
-      if (typeof mod?.createSourceFile === "function") return mod;
-    } catch {}
-  }
-  throw new Error(
-    "Could not load TypeScript AST parser (expected createSourceFile in jupyter/node_modules/typescript).",
-  );
-}
-
-const ts = loadTypeScript();
 const ROOTS = ["src", "jupyter/src"];
 const NON_TS_ASSET_EXTS = new Set([".css", ".json", ".svg", ".png", ".wasm", ".py", ".txt", ".md"]);
 
@@ -47,17 +31,32 @@ function walkTsFiles(dir, out = []) {
   return out;
 }
 
-function getLiteralText(node) {
-  if (!node) return undefined;
-  if (ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node)) {
-    return node.text;
+function getStringFromAstNode(node) {
+  if (!node || typeof node !== "object") return undefined;
+  if (node.type === "Literal" && typeof node.value === "string") {
+    return node.value;
+  }
+  if (
+    node.type === "TemplateLiteral" &&
+    Array.isArray(node.expressions) &&
+    node.expressions.length === 0 &&
+    Array.isArray(node.quasis) &&
+    node.quasis.length === 1
+  ) {
+    return node.quasis[0]?.value?.cooked ?? node.quasis[0]?.value?.raw;
+  }
+  if (node.type === "TSLiteralType") {
+    return getStringFromAstNode(node.literal);
   }
   return undefined;
 }
 
 function extractRelativeSpecifiers(filePath, src) {
-  const scriptKind = filePath.endsWith(".tsx") ? ts.ScriptKind.TSX : ts.ScriptKind.TS;
-  const sf = ts.createSourceFile(filePath, src, ts.ScriptTarget.Latest, true, scriptKind);
+  const parsed = parseSync(filePath, src);
+  if (parsed.errors && parsed.errors.length > 0) {
+    const first = parsed.errors[0];
+    throw new Error(`Parse error in ${filePath}: ${first.message ?? String(first)}`);
+  }
   const found = [];
 
   const pushIfRelative = (spec, kind) => {
@@ -67,30 +66,53 @@ function extractRelativeSpecifiers(filePath, src) {
   };
 
   const visit = (node) => {
-    if (ts.isImportDeclaration(node)) {
-      const spec = getLiteralText(node.moduleSpecifier);
-      const kind = node.importClause?.isTypeOnly ? "type" : "static";
-      pushIfRelative(spec, kind);
-    } else if (ts.isExportDeclaration(node) && node.moduleSpecifier) {
-      const spec = getLiteralText(node.moduleSpecifier);
-      const kind = node.isTypeOnly ? "type" : "static";
-      pushIfRelative(spec, kind);
-    } else if (ts.isCallExpression(node) && node.expression.kind === ts.SyntaxKind.ImportKeyword) {
-      const spec = getLiteralText(node.arguments[0]);
-      pushIfRelative(spec, "dynamic");
-    } else if (ts.isImportTypeNode(node)) {
-      if (ts.isLiteralTypeNode(node.argument)) {
-        const spec = getLiteralText(node.argument.literal);
-        pushIfRelative(spec, "type");
+    if (!node || typeof node !== "object") return;
+    switch (node.type) {
+      case "ImportDeclaration": {
+        const spec = getStringFromAstNode(node.source);
+        pushIfRelative(spec, node.importKind === "type" ? "type" : "static");
+        break;
       }
-    } else if (ts.isExternalModuleReference(node)) {
-      const spec = getLiteralText(node.expression);
-      pushIfRelative(spec, "static");
+      case "ExportNamedDeclaration":
+      case "ExportAllDeclaration": {
+        if (node.source) {
+          const spec = getStringFromAstNode(node.source);
+          pushIfRelative(spec, node.exportKind === "type" ? "type" : "static");
+        }
+        break;
+      }
+      case "ImportExpression": {
+        const spec = getStringFromAstNode(node.source);
+        pushIfRelative(spec, "dynamic");
+        break;
+      }
+      case "TSImportType": {
+        const spec = getStringFromAstNode(node.source ?? node.argument ?? node.parameter);
+        pushIfRelative(spec, "type");
+        break;
+      }
+      case "TSExternalModuleReference": {
+        const spec = getStringFromAstNode(node.expression);
+        pushIfRelative(spec, "static");
+        break;
+      }
     }
-    ts.forEachChild(node, visit);
+    for (const key of Object.keys(node)) {
+      const val = node[key];
+      if (Array.isArray(val)) {
+        for (let i = 0; i < val.length; i++) {
+          const item = val[i];
+          if (item && typeof item === "object" && typeof item.type === "string") {
+            visit(item);
+          }
+        }
+      } else if (val && typeof val === "object" && typeof val.type === "string") {
+        visit(val);
+      }
+    }
   };
 
-  visit(sf);
+  visit(parsed.program);
   return found;
 }
 

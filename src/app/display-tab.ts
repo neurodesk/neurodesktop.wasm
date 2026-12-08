@@ -16,7 +16,7 @@ export interface DisplayView extends View {
 export interface DisplayViewOptions {
   onStop?: () => Promise<void>;
   onRestart?: () => Promise<void>;
-  onPasteText?: (text: string) => Promise<void>;
+  onPasteText?: (text: string, signal?: AbortSignal) => Promise<void>;
   onNotify?: (message: string, kind?: "info" | "error") => void;
   onClose?: () => void;
 }
@@ -309,9 +309,12 @@ export function displayView(
   const desktop = attachDesktop(vm, canvas, session.signal, {
     resized: (signal) => x.resized(signal),
     size: (h) => desktopSize(h, { scaleMode }),
+    // Use the actual uncapped devicePixelRatio as CSS divisor so 1 framebuffer pixel
+    // maps to 1 physical screen pixel even on DPR 3 displays (while desktopSize caps
+    // framebuffer growth at 2x / 2560x1600).
     dpr: () =>
       scaleMode === "1:1"
-        ? Math.max(1, Math.min(2, typeof window !== "undefined" && Number.isFinite(window.devicePixelRatio) ? window.devicePixelRatio : 1))
+        ? Math.max(1, typeof window !== "undefined" && Number.isFinite(window.devicePixelRatio) ? window.devicePixelRatio : 1)
         : 1,
   });
 
@@ -418,7 +421,7 @@ export function displayView(
         const combined = AbortSignal.any([session.signal, ctrl.signal]);
         try {
           if (options.onPasteText) {
-            await options.onPasteText(text);
+            await options.onPasteText(text, combined);
           } else {
             await x.pasteText(text, combined);
           }

@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import type { KernelHandle, Mount } from "unkernel";
 import { DESKTOP_IMAGE_STAMP_OFFSET } from "../../src/desktop-layout.ts";
+import { ContainerRuntime } from "../../src/container/runtime.ts";
 import { MAX_X11_PASTE_BYTES, XServer } from "../../src/container/xserver.ts";
 import { defaultGuiAppForFile, guestPathFor } from "../../src/app/gui-apps.ts";
 import { desktopSize } from "../../src/display.ts";
@@ -211,7 +212,56 @@ test("Wave V Track 4 Round 2 hardening: stop->start->stop never boots X, busy un
   const x2 = new XServer(vm2, { images: ["https://pages.example/images/"], fetch: mockFetch });
   await x2.start();
   await assert.rejects(() => x2.stop(), /still busy/i, "stop() must surface failure if image mount remains busy");
+  assert.equal(x2.state, "idle", "state must drop to idle after guest Xorg/Openbox teardown even if unmount throws");
+  assert.equal(x2.running, false, "running must be false after guest Xorg/Openbox teardown even if unmount throws");
   await x2.dispose();
+
+  // 3. restart() followed by stop() during teardown must abort cleanly and never boot X.
+  let releaseRestartUnmount!: () => void;
+  let restartUnmountEntered!: () => void;
+  const restartUnmountGate = new Promise<void>((r) => { releaseRestartUnmount = r; });
+  const restartUnmountStarted = new Promise<void>((r) => { restartUnmountEntered = r; });
+  let pauseRestartUnmount = false;
+  let restartBootCalls = 0;
+
+  const vm3 = {
+    async mount(path: string): Promise<Mount> {
+      let mounted = true;
+      return {
+        path,
+        get mounted() { return mounted; },
+        stats: { requests: 0, errors: 0, bytesRead: 0, bytesWritten: 0 },
+        async unmount() {
+          if (pauseRestartUnmount) {
+            pauseRestartUnmount = false;
+            restartUnmountEntered();
+            await restartUnmountGate;
+          }
+          mounted = false;
+        },
+      };
+    },
+    async exec(cmd: string, args: string[]) {
+      if (cmd === "/bin/sh" && (args[1] ?? "").includes("neurodesk-kms.conf")) {
+        restartBootCalls++;
+      }
+      return { exitCode: 0, stdout: "", stderr: "" };
+    },
+  } as unknown as KernelHandle;
+
+  const x3 = new XServer(vm3, { images: ["https://pages.example/images/"], fetch: mockFetch });
+  await x3.start();
+  assert.equal(restartBootCalls, 1);
+  pauseRestartUnmount = true;
+  const restartP = x3.restart();
+  await restartUnmountStarted;
+  const stopDuringRestart = x3.stop();
+  releaseRestartUnmount();
+  await stopDuringRestart;
+  await assert.rejects(() => restartP, /cancelled|AbortError|stopped/i, "restart() must abort when stop() interrupts it");
+  assert.equal(x3.state, "idle");
+  assert.equal(restartBootCalls, 1, "X must not boot after restart() is cancelled by stop()");
+  await x3.dispose();
 });
 
 test("Wave V Track 4: guestPathFor validates workspace paths and defaultGuiAppForFile selects imaging viewer", () => {
@@ -241,4 +291,41 @@ test("Wave V Track 4: desktopSize supports Fit (1440x900 cap) and 1:1 HiDPI (256
   const ultraEl = { clientWidth: 4000, clientHeight: 2000 } as HTMLElement;
   const capped = desktopSize(ultraEl, { scaleMode: "1:1" });
   assert.ok(capped.width <= 2560 && capped.height <= 1600, `Expected <=2560x1600, got ${capped.width}x${capped.height}`);
+});
+
+test("Wave V Track 4 Round 3: launch() and restartDisplay() never call x.start()/x.restart() if stopDisplay() ran before xserver() settled", async () => {
+  let startCalls = 0;
+  let restartCalls = 0;
+  let stopCalls = 0;
+  const fakeX = {
+    running: false,
+    async start() { startCalls++; this.running = true; },
+    async restart() { restartCalls++; this.running = true; },
+    async stop() { stopCalls++; this.running = false; },
+  };
+
+  let resolveXserver!: (x: typeof fakeX) => void;
+  const xserverGate = new Promise<typeof fakeX>((r) => { resolveXserver = r; });
+
+  const rt = Object.assign(Object.create(ContainerRuntime.prototype), {
+    hasDisplay: true,
+    stopped: false,
+    _displayEpoch: 0,
+    xserverInstance: undefined,
+    xserverPromise: xserverGate,
+    xserver: () => xserverGate,
+    root: async () => "/fake-root",
+  }) as ContainerRuntime;
+
+  const launchP = rt.launch("fsl_arm64_6.0_20260101", "fsleyes", ["/data/a.nii.gz"]);
+  const restartP = rt.restartDisplay();
+  const stopP = rt.stopDisplay();
+
+  resolveXserver(fakeX);
+  await stopP;
+  await assert.rejects(() => launchP, /stopped or restarted/i);
+  await assert.rejects(() => restartP, /cancelled|AbortError/i);
+  assert.equal(startCalls, 0, "launch() must not call x.start() after stopDisplay() incremented displayEpoch");
+  assert.equal(restartCalls, 0, "restartDisplay() must not call x.restart() after stopDisplay() incremented displayEpoch");
+  assert.equal(stopCalls, 1, "stopDisplay() must still stop the resolved XServer");
 });
