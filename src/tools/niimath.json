@@ -1,4 +1,5 @@
 {
+  "id": "niimath",
   "name": "niimath",
   "description": "Math for NIfTI images, inspired by fslmaths. Operations run left to right on the input image.",
   "tool-version": "latest arm64 build",
@@ -26,7 +27,8 @@
       "name": "Output file name",
       "type": "String",
       "value-key": "[OUTPUT]",
-      "default-value": "output.nii.gz"
+      "default-value": "output.nii.gz",
+      "output": true
     },
     {
       "id": "odt",
@@ -39,7 +41,7 @@
     }
   ],
   "output-files": [
-    { "id": "result", "name": "Result", "path-template": "[OUTPUT]" }
+    { "id": "result", "name": "Result", "path-template": "[OUTPUT]", "kind": "nifti" }
   ],
   "custom": {
     "neurodesk": {

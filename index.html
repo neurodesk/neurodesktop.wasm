@@ -11,78 +11,30 @@
     <link rel="apple-touch-icon" href="/brand/apple-touch-icon.png">
   </head>
   <body>
-    <header class="topbar">
-      <div class="controls">
-        <button id="guest-menu" class="touch-control" type="button" title="Open desktop menu" aria-label="Open desktop menu" disabled>
-          <svg aria-hidden="true" viewBox="0 0 20 20" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.7"><path d="M3 5h14M3 10h14M3 15h14"/></svg>
-        </button>
-        <button id="guest-keyboard" class="touch-control" type="button" title="Keyboard" aria-label="Keyboard" aria-expanded="false" aria-controls="keyboard-tools" disabled>
-          <svg aria-hidden="true" viewBox="0 0 20 20" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.5"><rect x="1" y="4" width="18" height="12" rx="2"/><path d="M4 8h2m2 0h2m2 0h2m2 0h1M4 11h2m2 0h2m2 0h2m-7 2.5h7"/></svg>
-        </button>
-        <button id="apps-open" type="button" aria-haspopup="dialog" data-ready="false" data-downloading="false">
-          <svg aria-hidden="true" viewBox="0 0 16 16" width="16" height="16"><path d="M2 2h5v5H2V2Zm7 0h5v5H9V2ZM2 9h5v5H2V9Zm7 0h5v5H9V9Z" fill="currentColor"/></svg>
-          <span class="summary-label">Applications</span><span id="apps-open-state" class="visually-hidden"></span>
-          <span class="apps-dot" aria-hidden="true"></span>
-        </button>
-        <button id="share" type="button" hidden><svg aria-hidden="true" viewBox="0 0 20 20" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M2 6V4h6l2 2h8v10H2z"/></svg><span>Share folder</span></button>
-        <details id="transfers" name="toolbar-panel" data-active="false">
-          <summary>
-            <span class="transfer-dot" aria-hidden="true"></span>
-            <span class="transfer-label">CVMFS</span>
-            <span id="transfer-current">idle</span>
-            <span class="transfer-stats">
-              <span class="transfer-stat"><span class="transfer-stat-label">Rate</span> <span><span id="transfer-rate">0 B/s</span> · <span id="transfer-frequency">0.0 req/s</span></span></span>
-              <span class="transfer-stat"><span class="transfer-stat-label">Requests</span> <span id="transfer-requests">0 active · 0 requests</span></span>
-            </span>
-          </summary>
-          <div class="panel">
-            <button id="cache-open" type="button">Manage cache</button>
-            <h2 id="transfer-history-heading">Recent files <span class="transfer-hint">last 100 loaded</span></h2>
-            <ol id="transfer-history" aria-labelledby="transfer-history-heading"></ol>
-            <p class="transfer-empty">No CVMFS files fetched yet. Files appear here as applications read from <code>/cvmfs</code>.</p>
-          </div>
-        </details>
-        <details id="diagnostics" name="toolbar-panel">
-          <summary>
-            <svg aria-hidden="true" viewBox="0 0 16 16" width="16" height="16"><path d="M8 1.5a6.5 6.5 0 1 0 0 13 6.5 6.5 0 0 0 0-13ZM7.25 7h1.5v4.5h-1.5V7Zm.75-2.75a.9.9 0 1 1 0 1.8.9.9 0 0 1 0-1.8Z" fill="currentColor"/></svg>
-            <span class="summary-label">Session</span>
-          </summary>
-          <div class="panel">
-            <dl class="facts">
-              <div><dt>Machine</dt><dd class="architecture">Linux arm64</dd></div>
-              <div><dt>Resources</dt><dd id="memory"></dd></div>
-              <div><dt>Repository</dt><dd><span id="repository" role="status">Connecting to CVMFS</span></dd></div>
-            </dl>
-            <h2>Session log</h2>
-            <pre id="log" tabindex="0" aria-label="Session log"></pre>
-          </div>
-        </details>
-      </div>
-    </header>
     <dialog id="cache-manager" aria-labelledby="cache-heading">
       <header><h2 id="cache-heading">CVMFS cache</h2><button id="cache-close" type="button">Close</button></header>
       <section id="cache-entries">
+        <div class="cache-controls">
+          <p id="cache-total" class="muted" role="status"></p>
+          <div class="cache-budget-row">
+            <label for="cache-budget">CVMFS cache budget</label>
+            <select id="cache-budget">
+              <option value="auto">Auto (50% quota, ≥1 GiB)</option>
+              <option value="1g">1 GiB</option>
+              <option value="4g">4 GiB</option>
+              <option value="unlimited">Unlimited</option>
+            </select>
+            <button id="cache-prune" type="button">Prune now</button>
+            <button id="cache-clear" type="button">Clear CVMFS cache</button>
+          </div>
+          <p id="cache-note" class="muted" role="status" hidden></p>
+        </div>
         <label for="cache-filter">Filter by path prefix</label>
         <input id="cache-filter" type="search" placeholder="/containers/" autocomplete="off">
         <div class="cache-pagination"><span id="cache-count" role="status"></span><button id="cache-refresh" type="button">Refresh</button></div>
         <ul id="cache-list"></ul>
         <div class="cache-pagination"><button id="cache-prev" type="button">Previous</button><button id="cache-next" type="button">Next</button></div>
       </section>
-    </dialog>
-    <dialog id="touch-menu" aria-labelledby="touch-menu-title">
-      <header>
-        <button type="button" id="touch-menu-back" aria-label="Back to parent menu" hidden>←</button>
-        <h2 id="touch-menu-title" tabindex="-1">Desktop menu</h2>
-        <button type="button" id="touch-menu-close" aria-label="Close desktop menu" autofocus>Close</button>
-      </header>
-      <div class="touch-menu-filters">
-        <input id="touch-menu-search" type="search" aria-label="Search all desktop applications" placeholder="Search applications" autocomplete="off" enterkeyhint="search">
-        <select id="touch-menu-arch" aria-label="Filter by architecture">
-          <option value="">All builds</option><option value="arm64">arm64</option><option value="x86_64">x86_64</option>
-        </select>
-      </div>
-      <nav id="touch-menu-list" aria-labelledby="touch-menu-title"></nav>
-      <p id="touch-menu-status" role="status" hidden></p>
     </dialog>
     <dialog id="apps" aria-labelledby="apps-heading" data-view="list">
       <header>
@@ -92,7 +44,7 @@
       <div class="apps-layout">
         <div class="apps-browse">
           <label for="apps-search" class="visually-hidden">Search applications</label>
-          <input id="apps-search" type="search" placeholder="Search applications, versions or builds" autocomplete="off" spellcheck="false" disabled>
+          <input id="apps-search" type="search" placeholder="Search applications, versions or disciplines" autocomplete="off" spellcheck="false" disabled>
           <select id="apps-filter" aria-label="Filter applications" disabled>
             <option value="">All applications</option><option value="native">Runs here (arm64)</option>
             <option value="saved">Saved locally</option><option value="foreign">x86_64 only</option>
@@ -130,8 +82,8 @@
           <ul id="apps-commands" aria-labelledby="apps-commands-heading"></ul>
           <h4 id="apps-source-heading" tabindex="-1">Container source</h4>
           <div class="apps-download">
-            <label for="apps-mirror">Archive mirror</label>
-            <select id="apps-mirror"><option>Nectar</option><option>S3</option></select>
+            <label for="apps-mirror" hidden>Archive mirror</label>
+            <select id="apps-mirror" hidden><option>S3</option></select>
             <p id="apps-download-status" role="status"></p>
             <p id="apps-download-summary" class="muted"></p>
             <progress id="apps-progress" hidden aria-label="Container download"></progress>
@@ -142,7 +94,7 @@
               <button id="apps-cancel" type="button" hidden>Cancel</button>
             </div>
             <details id="apps-import"><summary>Use a downloaded .simg</summary>
-              <p><a id="apps-mirror-link" target="_blank" rel="noopener noreferrer">Download from mirror</a>, then select the file.</p>
+              <p><a id="apps-mirror-link" target="_blank" rel="noopener noreferrer">Download from S3</a>, then select the file.</p>
               <input id="apps-archive-file" type="file" accept=".simg" aria-label="Select this build’s .simg archive">
             </details>
           </div>
@@ -165,7 +117,7 @@
       </div>
     </dialog>
     <main id="workspace">
-      <div id="desktop"><canvas id="screen" tabindex="0" aria-label="Neurodesktop LXDE session"></canvas></div>
+      <div id="desktop"><canvas id="screen" tabindex="0" aria-label="Neurodesktop session"></canvas></div>
       <section id="boot" aria-live="polite" aria-label="Desktop startup">
         <img class="boot-mark" src="/brand/neurodesk.svg" alt="" width="96" height="96">
         <p id="status">Starting Neurodesktop…</p>
@@ -174,8 +126,84 @@
         <progress id="desktop-progress" hidden></progress>
         <button id="retry" hidden type="button">Restart desktop</button>
       </section>
+      <section id="desktop-ready" aria-labelledby="desktop-ready-heading" hidden>
+        <h2 id="desktop-ready-heading">Desktop ready</h2>
+        <div class="desktop-ready-actions">
+          <button type="button" data-desktop-launch="guest-terminal">
+            <svg aria-hidden="true" viewBox="0 0 20 20" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><rect x="1.75" y="3" width="16.5" height="14" rx="2"/><path d="m5 8 3 2.25L5 12.5M10 13h5"/></svg>
+            <span>Terminal</span>
+          </button>
+          <button type="button" data-desktop-launch="guest-files">
+            <svg aria-hidden="true" viewBox="0 0 20 20" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"><path d="M1.75 15.5V4.25h5.5l1.75 2h9.25v9.25z"/><path d="M1.75 8.5h16.5"/></svg>
+            <span>Files</span>
+          </button>
+          <button type="button" data-desktop-launch="apps-open" aria-haspopup="dialog">
+            <svg aria-hidden="true" viewBox="0 0 16 16" width="18" height="18"><path d="M2 2h5v5H2V2Zm7 0h5v5H9V2ZM2 9h5v5H2V9Zm7 0h5v5H9V9Z" fill="currentColor"/></svg>
+            <span>Applications</span>
+          </button>
+        </div>
+      </section>
+      <p id="desktop-ready-announcement" class="visually-hidden" role="status"></p>
+      <p id="guest-launch-status" role="status" hidden></p>
       <section id="notices" aria-label="Notifications" aria-live="polite"></section>
     </main>
+    <!-- The toolbar sits below the desktop (bottom of the screen); the touch
+         keyboard row follows it so it stays next to the on-screen keyboard. -->
+    <header class="topbar">
+      <div class="controls">
+        <div class="launchers" role="group" aria-label="Launch in desktop">
+          <button id="apps-open" type="button" title="Browse Neurodesk applications" aria-haspopup="dialog" data-ready="false" data-downloading="false">
+            <svg aria-hidden="true" viewBox="0 0 16 16" width="16" height="16"><path d="M2 2h5v5H2V2Zm7 0h5v5H9V2ZM2 9h5v5H2V9Zm7 0h5v5H9V9Z" fill="currentColor"/></svg>
+            <span class="summary-label">Applications</span><span id="apps-open-state" class="visually-hidden"></span>
+            <span class="apps-dot" aria-hidden="true"></span>
+          </button>
+          <button id="guest-terminal" class="launcher" type="button" title="Open a terminal" disabled>
+            <svg aria-hidden="true" viewBox="0 0 20 20" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><rect x="1.75" y="3" width="16.5" height="14" rx="2"/><path d="m5 8 3 2.25L5 12.5M10 13h5"/></svg>
+            <span class="summary-label">Terminal</span>
+          </button>
+          <button id="guest-files" class="launcher" type="button" title="Open the file manager" disabled>
+            <svg aria-hidden="true" viewBox="0 0 20 20" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"><path d="M1.75 15.5V4.25h5.5l1.75 2h9.25v9.25z"/><path d="M1.75 8.5h16.5"/></svg>
+            <span class="summary-label">Files</span>
+          </button>
+          <button id="guest-keyboard" class="touch-control" type="button" title="Keyboard" aria-label="Keyboard" aria-expanded="false" aria-controls="keyboard-tools" disabled>
+            <svg aria-hidden="true" viewBox="0 0 20 20" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.5"><rect x="1" y="4" width="18" height="12" rx="2"/><path d="M4 8h2m2 0h2m2 0h2m2 0h1M4 11h2m2 0h2m2 0h2m-7 2.5h7"/></svg>
+          </button>
+        </div>
+        <button id="share" type="button" hidden><svg aria-hidden="true" viewBox="0 0 20 20" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.5"><path d="M2 6V4h6l2 2h8v10H2z"/></svg><span>Share folder</span></button>
+        <details id="transfers" name="toolbar-panel" data-active="false">
+          <summary>
+            <span class="transfer-dot" aria-hidden="true"></span>
+            <span class="transfer-label">CVMFS</span>
+            <span id="transfer-current">idle</span>
+            <span class="transfer-stats">
+              <span class="transfer-stat"><span class="transfer-stat-label">Rate</span> <span><span id="transfer-rate">0 B/s</span> · <span id="transfer-frequency">0.0 req/s</span></span></span>
+              <span class="transfer-stat"><span class="transfer-stat-label">Requests</span> <span id="transfer-requests">0 active · 0 requests</span></span>
+            </span>
+          </summary>
+          <div class="panel">
+            <button id="cache-open" type="button">Manage cache</button>
+            <h2 id="transfer-history-heading">Recent files <span class="transfer-hint">last 100 loaded</span></h2>
+            <ol id="transfer-history" aria-labelledby="transfer-history-heading"></ol>
+            <p class="transfer-empty">No CVMFS files fetched yet. Files appear here as applications read from <code>/cvmfs</code>.</p>
+          </div>
+        </details>
+        <details id="diagnostics" name="toolbar-panel">
+          <summary>
+            <svg aria-hidden="true" viewBox="0 0 16 16" width="16" height="16"><path d="M8 1.5a6.5 6.5 0 1 0 0 13 6.5 6.5 0 0 0 0-13ZM7.25 7h1.5v4.5h-1.5V7Zm.75-2.75a.9.9 0 1 1 0 1.8.9.9 0 0 1 0-1.8Z" fill="currentColor"/></svg>
+            <span class="summary-label">Session</span>
+          </summary>
+          <div class="panel">
+            <dl class="facts">
+              <div><dt>Machine</dt><dd class="architecture">Linux arm64</dd></div>
+              <div><dt>Resources</dt><dd id="memory"></dd></div>
+              <div><dt>Repository</dt><dd><span id="repository" role="status">Connecting to CVMFS</span></dd></div>
+            </dl>
+            <h2>Session log</h2>
+            <pre id="log" tabindex="0" aria-label="Session log"></pre>
+          </div>
+        </details>
+      </div>
+    </header>
     <div id="keyboard-tools" role="group" aria-label="Desktop keyboard" hidden>
       <textarea id="guest-input" class="visually-hidden" rows="1" aria-label="Type in the focused Linux window" autocapitalize="off" autocomplete="off" autocorrect="off" spellcheck="false" enterkeyhint="enter"></textarea>
       <button type="button" data-key="Escape">Esc</button><button type="button" data-key="Tab">Tab</button>

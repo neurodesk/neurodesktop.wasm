@@ -343,7 +343,28 @@ dialog.ask p { margin: 0 0 16px; }
 .toast { padding: 10px 14px; border: 1px solid var(--line); border-radius: 8px; background: var(--panel); box-shadow: 0 6px 20px rgb(0 0 0 / 0.4); font-size: 13px; cursor: pointer; }
 .toast.error { border-color: #7a3030; }
 
-.header-status { display: flex; align-items: center; gap: 14px; font-size: 13px; }
+.header-status { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 14px; font-size: 13px; }
+.persist-toggle { display: inline-flex; align-items: center; gap: 5px; font-size: 12px; color: var(--text); cursor: pointer; user-select: none; }
+.persist-toggle input { margin: 0; accent-color: var(--accent); }
+#persist-note { font-size: 12px; }
+.persist-reload { padding: 2px 8px; font-size: 11px; background: #22324a; border-color: var(--accent); color: var(--accent); font-weight: 600; }
+.storage-lock-banner { display: flex; align-items: center; justify-content: space-between; gap: 6px; padding: 6px 8px; border: 1px solid var(--accent); border-radius: 6px; background: #182334; font-size: 11px; }
+.storage-lock-banner button { padding: 2px 7px; font-size: 11px; background: var(--accent); border-color: var(--accent); color: #0b1220; font-weight: 600; flex-shrink: 0; }
+.storage-menu { position: relative; }
+.storage-menu > summary { list-style: none; padding: 3px 9px; border: 1px solid var(--line); border-radius: 6px; background: var(--raised); color: var(--text); font-size: 12px; cursor: pointer; }
+.storage-menu > summary::-webkit-details-marker { display: none; }
+.storage-popover {
+  position: absolute; right: 0; top: calc(100% + 6px); z-index: 25; width: 300px;
+  display: flex; flex-direction: column; gap: 8px; padding: 10px 12px;
+  border: 1px solid var(--line); border-radius: 8px; background: var(--panel);
+  box-shadow: 0 8px 24px rgb(0 0 0 / .45); font-size: 12px;
+}
+#storage-summary { white-space: pre-line; line-height: 1.45; }
+#diagnostics-output { margin: 0; white-space: pre-wrap; font: 11px/1.45 var(--mono); max-height: 280px; overflow: auto; user-select: text; }
+.storage-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.storage-row select { width: auto; max-width: 175px; padding: 3px 6px; font-size: 11px; }
+.storage-actions { display: flex; flex-wrap: wrap; gap: 5px; }
+.storage-actions button { padding: 3px 8px; font-size: 11px; }
 #traffic { color: var(--muted); font-variant-numeric: tabular-nums; transition: color 0.4s; }
 #traffic::before { content: "● "; color: transparent; transition: color 0.4s; }
 #traffic.active { color: #e8c37a; }
@@ -426,3 +447,10 @@ dialog.ask p { margin: 0 0 16px; }
 #tool-apps .chips { margin-bottom: 6px; }
 #tool-apps .launch { border-color: var(--accent); }
 #app-args { width: 100%; font-size: 12px; }
+
+.storage-saved-head { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--line); font-size: 12px; }
+.storage-saved-list { display: flex; flex-direction: column; gap: 6px; max-height: 180px; overflow: auto; }
+.storage-saved-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 12px; }
+.storage-saved-info { min-width: 0; overflow-wrap: anywhere; }
+.storage-saved-actions { display: inline-flex; gap: 4px; flex-shrink: 0; }
+#save-archive-progress { font-size: 12px; margin-top: 4px; }

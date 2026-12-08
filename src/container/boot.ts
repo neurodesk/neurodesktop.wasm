@@ -46,7 +46,7 @@ export async function bootContainerKernel(options: BootOptions): Promise<KernelH
       display: options.display,
       gpu: true,
       gl: typeof WebGL2RenderingContext !== "undefined" ? { forwarder: false } : false,
-      vk: "gpu" in navigator,
+      vk: typeof navigator !== "undefined" && "gpu" in navigator,
     }),
     commands: options.commands,
   });

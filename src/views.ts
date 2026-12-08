@@ -1,8 +1,9 @@
-/** The site's interfaces to Neurodesk, which share a runtime but not a session. */
+/** The site's interfaces to Neurodesk. Containers, VS Code, and JupyterLite share persisted /data when enabled. */
 export const VIEWS = [
-  { id: "desktop", label: "Desktop", page: "index.html", title: "The full Neurodesktop: an LXDE desktop with every application" },
+  { id: "desktop", label: "Desktop", page: "index.html", title: "The Neurodesktop graphical session with applications, terminal and files" },
   { id: "containers", label: "Containers", page: "containers.html", title: "Run any Neurodesk container with a terminal, files, notebooks and viewers" },
   { id: "vscode", label: "VS Code", page: "vscode.html", title: "Neurodesk containers in a VS Code workbench" },
+  { id: "jupyter", label: "JupyterLite", page: "jupyter.html", title: "Full JupyterLab in the browser with Pyodide and Neurodesk container kernels" },
 ] as const;
 
 export type ViewId = (typeof VIEWS)[number]["id"];
@@ -30,11 +31,21 @@ const STYLE = `
 .view-links a { display: flex; align-items: center; justify-content: space-between; min-height: 44px; padding: 0 12px; border-radius: 3px; color: inherit; text-decoration: none; font: 500 14px system-ui, sans-serif; }
 .view-links a:is(:hover,:focus-visible) { background: #31353d; }
 .view-links a[aria-current="page"]::after { content: "✓"; color: #94bc61; }
-.view-links a:last-child { border-top: 1px solid #42444a; }
+.view-links a.view-link-divider { border-top: 1px solid #42444a; }
 `;
 
+export interface ViewSwitcherOptions {
+  /** Called on plain left-click navigation to another view; return false to cancel navigation. */
+  beforeNavigate?: (target: ViewId) => Promise<boolean>;
+}
+
 /** Adds the shared logo and interface navigation to the top bar. */
-export function addViewSwitcher(parent: HTMLElement, current: ViewId, before: Node | null = null): void {
+export function addViewSwitcher(
+  parent: HTMLElement,
+  current: ViewId,
+  before: Node | null = null,
+  options?: ViewSwitcherOptions,
+): void {
   if (!document.getElementById("view-switcher-style")) {
     const style = document.createElement("style");
     style.id = "view-switcher-style";
@@ -56,11 +67,18 @@ export function addViewSwitcher(parent: HTMLElement, current: ViewId, before: No
   const nav = document.createElement("nav");
   nav.className = "view-links";
   nav.setAttribute("aria-label", "Neurodesk interfaces");
+  let navigating = false;
   for (const view of VIEWS) {
     const link = document.createElement("a");
     link.href = viewUrl(view);
     link.textContent = view.label;
-    link.title = `${view.title}. Opens a new session; files in /data stay with this one.`;
+    if (view.id === "desktop") {
+      link.title = `${view.title}. Separate desktop session (does not share /data with Containers, VS Code, or JupyterLite).`;
+    } else if (current === "desktop") {
+      link.title = `${view.title}. Opens a new session (Containers, VS Code, and JupyterLite share /data when Persist /data is enabled).`;
+    } else {
+      link.title = `${view.title}. Shares /data when Persist /data is enabled.`;
+    }
     if (view.id === current) {
       link.setAttribute("aria-current", "page");
       link.addEventListener("click", event => {
@@ -69,14 +87,41 @@ export function addViewSwitcher(parent: HTMLElement, current: ViewId, before: No
         details.open = false;
         summary.focus();
       });
+    } else if (options?.beforeNavigate) {
+      const beforeNavigate = options.beforeNavigate;
+      link.addEventListener("click", event => {
+        if (event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+        event.preventDefault();
+        if (navigating) return;
+        navigating = true;
+        details.open = false;
+        void beforeNavigate(view.id)
+          .catch(() => true)
+          .then((proceed) => {
+            if (proceed) {
+              location.href = link.href;
+            } else {
+              navigating = false;
+            }
+          });
+      });
     }
     nav.append(link);
   }
+  const webapps = document.createElement("a");
+  webapps.className = "view-link-divider";
+  webapps.href = "https://webapps.neurodesk.org/";
+  webapps.textContent = "Webapps ↗";
+  webapps.title = "Client-side neuroimaging webapps on webapps.neurodesk.org (separate browser origin)";
+  webapps.target = "_blank";
+  webapps.rel = "noopener noreferrer";
+  nav.append(webapps);
+
   const home = document.createElement("a");
   home.href = "https://neurodesk.org/";
   home.textContent = "Neurodesk.org ↗";
   home.target = "_blank";
-  home.rel = "noopener";
+  home.rel = "noopener noreferrer";
   nav.append(home);
   details.append(summary, nav);
   document.addEventListener("pointerdown", event => {

@@ -1,11 +1,18 @@
 import type { SqlJsStatic } from "sql.js";
-import type { Fs, HostCommand, KernelHandle, MemoryFs, Pty, Subprocess } from "unkernel";
+import type { Fs, HostCommand, KernelHandle, Pty, Subprocess } from "unkernel";
+import type { DiskCache } from "../cvmfs/cache.ts";
 import { Cvmfs } from "../cvmfs/filesystem.ts";
 import { masterKey, mirrors, mountPath, repository } from "../repository.ts";
-import { X_BINDS, X_ENV, X_SHARE_SETUP, XServer, type XServerOptions } from "./xserver.ts";
+import type { WorkspaceMemoryFs } from "../storage/memory-fs.ts";
+import { RuntimeArchives } from "./archives.ts";
+import { installNiimathGzip, mountNiimathGzip, niimathBuild } from "./niimath-gzip.ts";
+import { parseArgv, X_BINDS, X_SHARE_SETUP, X_UNBINDS, xDisplayEnv } from "./x-env.ts";
+import type { XServer, XServerOptions } from "./xserver.ts";
 
 /** Guest directory holding the workspace; every container sees it at /data. */
 const WORK = "/work";
+
+export type ContainerRootSource = "local" | "stream" | "cvmfs";
 
 export interface RunResult {
   exitCode: number | null;
@@ -16,14 +23,34 @@ export interface RunResult {
   milliseconds: number;
 }
 
+export interface StreamRunOptions {
+  signal?: AbortSignal;
+  onStdout?: (chunk: string) => void;
+  onStderr?: (chunk: string) => void;
+}
+
+export interface StreamRunResult {
+  exitCode: number | null;
+  milliseconds: number;
+  aborted: boolean;
+}
+
 export interface RuntimeOptions {
   /** Boots a kernel with the given host mounts. Callers pick the web or Node SDK. */
   boot: (mounts: Record<string, Fs>) => Promise<KernelHandle>;
   sqlite: SqlJsStatic;
   /** The shared workspace, mounted at /data in every container. */
-  workspace: MemoryFs;
+  workspace: WorkspaceMemoryFs;
   fetch?: typeof fetch;
-  /** The kernel has a display: graphical apps get an X server on it (see XServer). */
+  /** Optional IndexedDB object cache for CVMFS. */
+  disk?: DiskCache;
+  /**
+   * Container root image source policy for newly prepared builds:
+   * - `"cvmfs"` (default): always use signed CVMFS expanded directories.
+   * - `"auto"`: prefer saved/streamed `.simg` SquashFS archives with prepare-time fallback to CVMFS.
+   */
+  containerSource?: "cvmfs" | "auto";
+  /** Enables the on-demand X server for graphical container apps. */
   display?: XServerOptions;
 }
 
@@ -54,7 +81,7 @@ export function arm64Builds(names: string[]): Map<string, Build[]> {
   return new Map([...tools].sort(([a], [b]) => a.localeCompare(b, undefined, { sensitivity: "base" })));
 }
 
-function snapshot(workspace: MemoryFs, dir = "/", into = new Map<string, string>()): Map<string, string> {
+function snapshot(workspace: WorkspaceMemoryFs, dir = "/", into = new Map<string, string>()): Map<string, string> {
   for (const name of workspace.list(dir)) {
     const path = `${dir === "/" ? "" : dir}/${name}`;
     const attr = workspace.stat(path);
@@ -68,63 +95,143 @@ function snapshot(workspace: MemoryFs, dir = "/", into = new Map<string, string>
  * Runs commands from Neurodesk containers without a desktop or Apptainer.
  *
  * The kernel boots unkernel's built-in busybox system. Each container's
- * expanded image on CVMFS becomes a chroot with /proc, /dev, a private /tmp
- * and the shared workspace at /data. Commands go through the image's
- * /.singularity.d/actions/exec, so they see the same environment as
- * `apptainer exec`.
+ * image (from signed CVMFS or an opt-in streamed `.simg` SquashFS archive)
+ * becomes an overlay chroot with /proc, /dev, a private /tmp and the shared
+ * workspace at /data. Commands go through /.singularity.d/actions/exec, so
+ * they see the same environment as `apptainer exec`.
  */
 export class ContainerRuntime {
   readonly cvmfs: Cvmfs;
-  readonly workspace: MemoryFs;
-  /** The X server for graphical apps, when the kernel has a display. It starts on first use. */
-  readonly display: XServer | undefined;
+  readonly workspace: WorkspaceMemoryFs;
+  /** True when the runtime was booted with a display for graphical apps. */
+  readonly hasDisplay: boolean;
   private readonly vm: KernelHandle;
+  private readonly fetcher: typeof fetch;
+  private readonly displayOptions: XServerOptions | undefined;
+  private readonly archives: RuntimeArchives;
   private readonly prepared = new Map<string, Promise<string>>();
+  private readonly sources = new Map<string, ContainerRootSource>();
+  private containerSourcePolicy: "cvmfs" | "auto";
+  private xserverPromise: Promise<XServer> | undefined;
+  private xserverInstance: XServer | undefined;
+  private stopped = false;
 
-  private constructor(vm: KernelHandle, cvmfs: Cvmfs, workspace: MemoryFs, display: XServer | undefined) {
+  private constructor(
+    vm: KernelHandle,
+    cvmfs: Cvmfs,
+    workspace: WorkspaceMemoryFs,
+    fetcher: typeof fetch,
+    containerSourcePolicy: "cvmfs" | "auto",
+    displayOptions: XServerOptions | undefined,
+  ) {
     this.vm = vm;
     this.cvmfs = cvmfs;
     this.workspace = workspace;
-    this.display = display;
+    this.fetcher = fetcher;
+    this.displayOptions = displayOptions;
+    this.hasDisplay = displayOptions !== undefined;
+    this.archives = new RuntimeArchives(vm, fetcher);
+    this.containerSourcePolicy = containerSourcePolicy;
   }
 
-  /** The kernel, for the page's display and input. */
+  /** The underlying browser/Node kernel handle (used by the Display tab). */
   get kernel(): KernelHandle {
     return this.vm;
   }
 
-  /** The environment of every container program. */
+  /** Returns the memoized lazy-loaded XServer controller (only loads `xserver.ts` on demand). */
+  xserver(): Promise<XServer> {
+    if (!this.displayOptions) return Promise.reject(new Error("This runtime has no display."));
+    if (this.stopped) return Promise.reject(new Error("Container runtime has stopped."));
+    if (this.xserverInstance) return Promise.resolve(this.xserverInstance);
+    if (!this.xserverPromise) {
+      const opts = this.displayOptions;
+      this.xserverPromise = import("./xserver.ts").then(async ({ XServer: XServerCtor }) => {
+        const instance = new XServerCtor(this.vm, { fetch: this.fetcher, ...opts });
+        if (this.stopped) {
+          await instance.dispose().catch(() => {});
+          throw new Error("Container runtime has stopped.");
+        }
+        this.xserverInstance = instance;
+        return instance;
+      }).catch((error) => {
+        this.xserverPromise = undefined;
+        throw error;
+      });
+    }
+    return this.xserverPromise;
+  }
+
   private env(): Record<string, string> {
-    if (!this.display) return { HOME: "/data" };
-    return { HOME: "/data", ...X_ENV, ...(this.display.appGpu ? {} : { LIBGL_ALWAYS_SOFTWARE: "1" }) };
+    return this.hasDisplay
+      ? { HOME: "/data", ...xDisplayEnv(this.displayOptions?.appGpu) }
+      : { HOME: "/data" };
   }
 
   static async start(options: RuntimeOptions): Promise<ContainerRuntime> {
-    const [vm, cvmfs] = await Promise.all([
+    const [vmRes, cvmfsRes] = await Promise.allSettled([
       options.boot({ [WORK]: options.workspace }),
-      Cvmfs.open({ repository, mirrors, masterKey, sqlite: options.sqlite, fetch: options.fetch }),
+      Cvmfs.open({ repository, mirrors, masterKey, sqlite: options.sqlite, fetch: options.fetch, disk: options.disk }),
     ]);
+    if (vmRes.status === "rejected" || cvmfsRes.status === "rejected") {
+      if (cvmfsRes.status === "fulfilled") cvmfsRes.value.close();
+      if (vmRes.status === "fulfilled") await vmRes.value.stop().catch(() => {});
+      throw vmRes.status === "rejected" ? vmRes.reason : (cvmfsRes as PromiseRejectedResult).reason;
+    }
+    const vm = vmRes.value;
+    const cvmfs = cvmfsRes.value;
     try {
       await vm.mount(mountPath, cvmfs, { readOnly: true, timeout: 60_000 });
       // Folders mounted under the workspace later reach every container's /data.
       const shared = await vm.exec("mount", ["--make-rshared", WORK]);
       if (shared.exitCode !== 0) throw new Error(`Could not share the workspace: ${shared.stderr}`);
       if (options.display) {
-        const x = await vm.exec("/bin/sh", ["-ec", X_SHARE_SETUP]);
-        if (x.exitCode !== 0) throw new Error(`Could not prepare the display: ${x.stderr}`);
+        const xShare = await vm.exec("/bin/sh", ["-ec", X_SHARE_SETUP]);
+        if (xShare.exitCode !== 0) throw new Error(`Could not prepare X11 share: ${xShare.stderr}`);
       }
     } catch (error) {
       cvmfs.close();
       await vm.stop();
       throw error;
     }
-    const display = options.display ? new XServer(vm, options.display) : undefined;
-    return new ContainerRuntime(vm, cvmfs, options.workspace, display);
+    return new ContainerRuntime(
+      vm,
+      cvmfs,
+      options.workspace,
+      options.fetch ?? fetch,
+      options.containerSource ?? "cvmfs",
+      options.display,
+    );
+  }
+
+  /** Updates the source policy for builds prepared after this call (cached roots stay immutable). */
+  setContainerSource(policy: "cvmfs" | "auto"): void {
+    this.containerSourcePolicy = policy;
+  }
+
+  /** Returns the backing image source used to prepare `build`, once prepared. */
+  source(build: string): ContainerRootSource | undefined {
+    return this.sources.get(build);
+  }
+
+  /** Returns true when CVMFS was mounted from the verified offline snapshot cache. */
+  get offline(): boolean {
+    return this.cvmfs.offline;
+  }
+
+  /** Pre-warms and pins lightweight CVMFS metadata needed to list/launch locally saved `.simg` builds offline. */
+  async warmOfflineBuild(build?: string): Promise<void> {
+    if (this.stopped || this.cvmfs.offline) return;
+    await this.cvmfs.warmOfflineMetadata(build).catch(() => {});
   }
 
   /** Every arm64 build on the mounted revision, by tool, newest first. */
   async tools(): Promise<Map<string, Build[]>> {
-    return arm64Builds((await this.cvmfs.readdir("/containers")).map((entry) => entry.name));
+    const entries = await this.cvmfs.readdir("/containers");
+    if (!this.cvmfs.offline) {
+      void this.cvmfs.warmOfflineMetadata().catch(() => {});
+    }
+    return arm64Builds(entries.map((entry) => entry.name));
   }
 
   /** The command-line programs a build publishes (its commands.txt). */
@@ -152,49 +259,115 @@ export class ContainerRuntime {
     return undefined;
   }
 
+  private readonly folderMounts = new Map<string, { unmount(): Promise<void> }>();
+
   /** Mounts a host file system at /data/`name` in every container. */
-  async mountFolder(name: string, fs: Fs): Promise<void> {
+  async mountFolder(name: string, fs: Fs, options?: { readOnly?: boolean }): Promise<{ unmount(): Promise<void> }> {
+    if (this.stopped) throw new Error("Container runtime has stopped.");
     if (!/^[^/\0]+$/.test(name) || name === "." || name === "..") throw new Error(`Invalid folder name: ${name}`);
     this.workspace.mkdirp(`/${name}`);
-    await this.vm.mount(`${WORK}/${name}`, fs, { timeout: 60_000 });
+    const mount = await this.vm.mount(`${WORK}/${name}`, fs, {
+      timeout: 60_000,
+      readOnly: options?.readOnly,
+    });
+    this.folderMounts.set(name, mount);
+    return mount;
+  }
+
+  /** Unmounts a previously mounted host folder from the guest VM. */
+  async unmountFolder(name: string): Promise<void> {
+    const mount = this.folderMounts.get(name);
+    if (!mount) return;
+    if (this.stopped) {
+      this.folderMounts.delete(name);
+      return;
+    }
+    await mount.unmount();
+    this.folderMounts.delete(name);
+  }
+
+  private async prepareOverlay(build: string, lowerdir: string, statePath: string, hostGzip: boolean): Promise<void> {
+    const result = await this.vm.exec("/bin/sh", ["-ec", `
+      image=$1 state=$2
+      if [ ! -x "$image/.singularity.d/actions/exec" ]; then
+        echo "This build has no container image at $image." >&2
+        exit 1
+      fi
+      cleanup() {
+        rc=$?
+        if [ "$rc" -ne 0 ]; then
+          root="$state/root"
+          umount -l "$root/usr/bin/kwbox" 2>/dev/null || true
+          umount -l "$root/run/kw" 2>/dev/null || true
+          ${this.hasDisplay ? X_UNBINDS : ""}
+          umount -l "$root/data" 2>/dev/null || true
+          umount -l "$root/tmp" 2>/dev/null || true
+          umount -l "$root/dev" 2>/dev/null || true
+          umount -l "$root/proc" 2>/dev/null || true
+          umount -l "$root" 2>/dev/null || true
+          umount -l "$state" 2>/dev/null || true
+        fi
+        exit "$rc"
+      }
+      trap cleanup EXIT
+      mkdir -p "$state"
+      mount -t tmpfs tmpfs "$state"
+      mkdir "$state/upper" "$state/work" "$state/root"
+      mount -t overlay overlay -o "lowerdir=$image,upperdir=$state/upper,workdir=$state/work" "$state/root"
+      root=$state/root
+      mkdir -p "$root/proc" "$root/dev" "$root/tmp" "$root/data"
+      mount -t proc proc "$root/proc"
+      mount --rbind /dev "$root/dev"
+      mount -t tmpfs tmpfs "$root/tmp"
+      mount --rbind ${WORK} "$root/data"
+      ${this.hasDisplay ? X_BINDS : ""}
+      ${hostGzip ? mountNiimathGzip : ""}
+      # Host commands (createKernel commands) are links to kwbox in /run/kw/bin.
+      if [ -d /run/kw/bin ] && [ -e /usr/bin/kwbox ]; then
+        mkdir -p "$root/run/kw" "$root/usr/bin"
+        mount --rbind /run/kw "$root/run/kw"
+        [ -e "$root/usr/bin/kwbox" ] || : > "$root/usr/bin/kwbox"
+        mount --bind /usr/bin/kwbox "$root/usr/bin/kwbox"
+      fi
+      trap - EXIT
+    `, "sh", lowerdir, statePath]);
+    if (result.exitCode !== 0) {
+      throw new Error(result.stderr.trim() || `Could not prepare ${build} (exit ${result.exitCode})`);
+    }
   }
 
   private root(build: string): Promise<string> {
+    if (this.stopped) return Promise.reject(new Error("Container runtime has stopped."));
     let root = this.prepared.get(build);
     if (!root) {
       root = (async () => {
+        if (this.stopped) throw new Error("Container runtime has stopped.");
         if (!/^[A-Za-z0-9][A-Za-z0-9_.+-]*$/.test(build)) throw new Error(`Invalid container build: ${build}`);
-        const image = `${mountPath}/containers/${build}/${build}.simg`;
-        const path = `/run/containers/${build}`;
-        // A memory layer over the read-only image, like `apptainer --writable-tmpfs`,
-        // gives every image its mount points and lets programs write where they expect.
-        const result = await this.vm.exec("/bin/sh", ["-ec", `
-          image=$1 state=$2
-          if [ ! -x "$image/.singularity.d/actions/exec" ]; then
-            echo "This build has no container image on the mounted CVMFS revision." >&2
-            exit 1
-          fi
-          mkdir -p "$state"
-          mount -t tmpfs tmpfs "$state"
-          mkdir "$state/upper" "$state/work" "$state/root"
-          mount -t overlay overlay -o "lowerdir=$image,upperdir=$state/upper,workdir=$state/work" "$state/root"
-          root=$state/root
-          mkdir -p "$root/proc" "$root/dev" "$root/tmp" "$root/data"
-          mount -t proc proc "$root/proc"
-          mount --rbind /dev "$root/dev"
-          mount -t tmpfs tmpfs "$root/tmp"
-          mount --rbind ${WORK} "$root/data"
-          # Host commands (createKernel commands) are links to kwbox in /run/kw/bin.
-          if [ -d /run/kw/bin ] && [ -e /usr/bin/kwbox ]; then
-            mkdir -p "$root/run/kw" "$root/usr/bin"
-            mount --rbind /run/kw "$root/run/kw"
-            [ -e "$root/usr/bin/kwbox" ] || : > "$root/usr/bin/kwbox"
-            mount --bind /usr/bin/kwbox "$root/usr/bin/kwbox"
-          fi
-          ${this.display ? X_BINDS : ""}
-        `, "sh", image, path]);
-        if (result.exitCode !== 0) throw new Error(result.stderr.trim() || `Could not prepare ${build} (exit ${result.exitCode})`);
-        return `${path}/root`;
+        const cvmfsImage = `${mountPath}/containers/${build}/${build}.simg`;
+        const statePath = `/run/containers/${build}`;
+        const hostGzip = build === niimathBuild && await installNiimathGzip(this.vm, "chroot");
+
+        // Prepare-time `.simg` archive path:
+        // 1) Always check locally saved OPFS `.simg` images first (under both `cvmfs` and `auto`).
+        // 2) Only stream remote `.simg` ranges when `containerSourcePolicy === "auto"`.
+        // SquashFS mounts outside `$state` at `/run/archives/<build>`; any prepare error
+        // cleanly unmounts and falls back once to signed CVMFS.
+        const mounted = await this.archives.mount(build, {
+          allowRemoteStream: this.containerSourcePolicy === "auto",
+        });
+        if (mounted) {
+          try {
+            await this.prepareOverlay(build, mounted.lowerdir, statePath, hostGzip);
+            this.sources.set(build, mounted.source);
+            return `${statePath}/root`;
+          } catch {
+            await this.archives.release(build).catch(() => {});
+          }
+        }
+
+        await this.prepareOverlay(build, cvmfsImage, statePath, hostGzip);
+        this.sources.set(build, "cvmfs");
+        return `${statePath}/root`;
       })();
       root.catch(() => this.prepared.delete(build));
       this.prepared.set(build, root);
@@ -217,7 +390,10 @@ export class ContainerRuntime {
    * a terminal. `script` is run by /bin/sh with `args`.
    */
   systemShell(cols: number, rows: number, script: string, args: string[] = [], env: Record<string, string> = {}): Promise<Pty> {
-    return this.vm.spawn("/bin/sh", ["-c", script, "sh", ...args], { cols, rows, env: { ...this.env(), ...env } });
+    const mergedEnv = this.hasDisplay
+      ? { ...xDisplayEnv(this.displayOptions?.appGpu), ...env }
+      : env;
+    return this.vm.spawn("/bin/sh", ["-c", script, "sh", ...args], { cols, rows, env: mergedEnv });
   }
 
   /** Adds a guest program, `name`, that runs `handler` on the page (an unkernel host command). */
@@ -235,6 +411,113 @@ export class ContainerRuntime {
     const changed = [...snapshot(this.workspace)].filter(([path, stamp]) => before.get(path) !== stamp).map(([path]) => path);
     return { exitCode: result.exitCode, stdout: result.stdout, stderr: result.stderr, changed,
       milliseconds: performance.now() - started };
+  }
+
+  /**
+   * Runs one command in /data with incremental stdout/stderr streaming and AbortSignal
+   * cancellation (used by JupyterLite Tool Forms and the Pipeline Builder).
+   */
+  async runStreaming(build: string, argv: string[], options: StreamRunOptions = {}): Promise<StreamRunResult> {
+    const started = performance.now();
+    const signal = options.signal;
+    const raceAbort = <T>(promise: Promise<T>): Promise<T> => {
+      if (!signal) return promise;
+      if (signal.aborted) return Promise.reject(new DOMException("Aborted", "AbortError"));
+      return new Promise<T>((resolve, reject) => {
+        const onAbort = () => reject(new DOMException("Aborted", "AbortError"));
+        signal.addEventListener("abort", onAbort, { once: true });
+        promise.then(
+          (val) => { signal.removeEventListener("abort", onAbort); resolve(val); },
+          (err) => { signal.removeEventListener("abort", onAbort); reject(err); },
+        );
+      });
+    };
+
+    if (signal?.aborted) {
+      return { exitCode: 130, milliseconds: 0, aborted: true };
+    }
+
+    let root: string;
+    try {
+      root = await raceAbort(this.root(build));
+    } catch (err) {
+      if (signal?.aborted || (err instanceof DOMException && err.name === "AbortError")) {
+        return { exitCode: 130, milliseconds: performance.now() - started, aborted: true };
+      }
+      throw err;
+    }
+
+    if (signal?.aborted) {
+      return { exitCode: 130, milliseconds: performance.now() - started, aborted: true };
+    }
+
+    const spawnPromise = this.vm.spawn(
+      "chroot",
+      [root, "/.singularity.d/actions/exec", "/bin/sh", "-c", 'cd /data && exec "$@"', "sh", ...argv],
+      { pty: false, env: this.env() },
+    );
+    let proc: Awaited<typeof spawnPromise>;
+    try {
+      proc = await raceAbort(spawnPromise);
+    } catch (err) {
+      // If spawn resolves after cancellation, immediately terminate the guest process.
+      void spawnPromise.then((lateProc) => {
+        try { lateProc.kill("KILL"); } catch {}
+      }, () => {});
+      if (signal?.aborted || (err instanceof DOMException && err.name === "AbortError")) {
+        return { exitCode: 130, milliseconds: performance.now() - started, aborted: true };
+      }
+      throw err;
+    }
+
+    let aborted = false;
+    let killEscalation: ReturnType<typeof setTimeout> | undefined;
+    const onAbort = () => {
+      aborted = true;
+      try { proc.kill("TERM"); } catch {}
+      killEscalation = setTimeout(() => {
+        try { proc.kill("KILL"); } catch {}
+      }, 2000);
+    };
+    if (signal) {
+      if (signal.aborted) {
+        onAbort();
+      } else {
+        signal.addEventListener("abort", onAbort, { once: true });
+      }
+    }
+
+    const drainStream = async (
+      stream: ReadableStream<Uint8Array>,
+      cb?: (chunk: string) => void,
+    ) => {
+      const dec = new TextDecoder("utf-8");
+      const reader = stream.getReader();
+      try {
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          const text = dec.decode(value, { stream: true });
+          if (text) cb?.(text);
+        }
+        const tail = dec.decode();
+        if (tail) cb?.(tail);
+      } catch {} finally {
+        reader.releaseLock();
+      }
+    };
+
+    try {
+      const [exitCode] = await Promise.all([
+        proc.ended.then(() => proc.exitCode, () => proc.exitCode ?? 1),
+        drainStream(proc.stdout, options.onStdout),
+        drainStream(proc.stderr, options.onStderr),
+      ]);
+      return { exitCode, milliseconds: performance.now() - started, aborted };
+    } finally {
+      if (killEscalation) clearTimeout(killEscalation);
+      signal?.removeEventListener("abort", onAbort);
+    }
   }
 
   /** Sends an HTTP request to a server listening on the guest's `port`. */
@@ -274,24 +557,92 @@ export class ContainerRuntime {
   }
 
   /**
-   * Starts a graphical app in the container, in /data, on the X server
-   * (started first if needed). `command` is a shell command line, such as
-   * an apps.json `exec` entry with arguments. Resolves once it is running;
-   * `exited` settles when it ends.
+   * Starts a graphical app in the container, in `/data`, on the X server
+   * (started first if needed). `exec` is the apps.json command prefix; `args`
+   * are passed as positional arguments without shell interpolation.
+   * Uses a spawned subprocess with bounded stdout/stderr tail capture so
+   * noisy long-lived GUI sessions do not hit `exec()`'s output limit.
    */
-  async launch(build: string, command: string): Promise<{ exited: Promise<RunResult> }> {
-    if (!this.display) throw new Error("This runtime has no display.");
-    const [root] = await Promise.all([this.root(build), this.display.start()]);
+  async launch(
+    build: string,
+    exec: string,
+    args: string[] = [],
+  ): Promise<{ exited: Promise<RunResult>; kill: () => void }> {
+    if (this.stopped) throw new Error("Container runtime has stopped.");
+    if (!this.hasDisplay) throw new Error("This runtime has no display.");
+    const execArgv = parseArgv(exec.trim());
+    if (execArgv.length === 0) throw new Error("Graphical app command is empty.");
+
+    const x = await this.xserver();
+    const [root] = await Promise.all([this.root(build), x.start()]);
+    if (this.stopped) throw new Error("Container runtime has stopped.");
+
     const started = performance.now();
-    const exited = this.vm.exec("chroot", [root, "/.singularity.d/actions/exec", "/bin/sh", "-c",
-      `cd /data && ${command}`], { env: this.env() }).then((result) => ({
-      exitCode: result.exitCode, stdout: result.stdout, stderr: result.stderr, changed: [],
+    const proc = await this.vm.spawn(
+      "chroot",
+      [
+        root,
+        "/.singularity.d/actions/exec",
+        "/bin/sh",
+        "-c",
+        'cd /data && exec "$@"',
+        "sh",
+        ...execArgv,
+        ...args,
+      ],
+      { pty: false, env: this.env() },
+    );
+
+    const MAX_TAIL = 65_536;
+    const drainTail = async (stream: ReadableStream<Uint8Array>): Promise<string> => {
+      const dec = new TextDecoder("utf-8");
+      const reader = stream.getReader();
+      let tail = "";
+      try {
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          const chunk = dec.decode(value, { stream: true });
+          if (chunk) {
+            tail = (tail + chunk).slice(-MAX_TAIL);
+          }
+        }
+        const final = dec.decode();
+        if (final) tail = (tail + final).slice(-MAX_TAIL);
+      } catch {} finally {
+        reader.releaseLock();
+      }
+      return tail;
+    };
+
+    const exited: Promise<RunResult> = Promise.all([
+      proc.ended.then(() => proc.exitCode, () => proc.exitCode ?? 1),
+      drainTail(proc.stdout),
+      drainTail(proc.stderr),
+    ]).then(([exitCode, stdout, stderr]) => ({
+      exitCode,
+      stdout,
+      stderr,
+      changed: [],
       milliseconds: performance.now() - started,
     }));
-    return { exited };
+
+    return {
+      exited,
+      kill: () => {
+        try { proc.kill("TERM"); } catch {}
+      },
+    };
   }
 
   async stop(): Promise<void> {
+    this.stopped = true;
+    if (this.xserverInstance) {
+      await this.xserverInstance.dispose().catch(() => {});
+    } else if (this.xserverPromise) {
+      await this.xserverPromise.then((x) => x.dispose()).catch(() => {});
+    }
+    this.archives.close();
     this.cvmfs.close();
     await this.vm.stop();
   }

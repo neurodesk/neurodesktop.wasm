@@ -1,15 +1,46 @@
-import type { Fs, FsAttr, MemoryFs } from "unkernel";
+import type { Fs, FsAttr } from "unkernel";
+import type { WorkspaceMemoryFs } from "../storage/memory-fs.ts";
+
+export interface MountableFs extends Fs {
+  blob?(path: string): Promise<Blob>;
+  writeFile?(path: string, bytes: Uint8Array): void | Promise<void>;
+  isReadOnly?(): boolean;
+}
 
 export interface Entry {
   name: string;
   path: string;
   dir: boolean;
+  symlink?: boolean;
   size?: number;
+  mtimeMs?: number;
   /** A folder from this computer, mounted at the workspace root. */
   mounted?: boolean;
+  /** True when the entry resides inside a read-only mounted folder. */
+  readOnly?: boolean;
 }
 
 const READ = { read: true, write: false, truncate: false, append: false };
+const LIST_STAT_CONCURRENCY = 8;
+
+function isNotFoundError(error: unknown): boolean {
+  if (!error || typeof error !== "object") return false;
+  const code = (error as { code?: unknown }).code;
+  if (code === "ENOENT") return true;
+  if (error instanceof DOMException && error.name === "NotFoundError") return true;
+  const msg = error instanceof Error ? error.message : String(error);
+  return msg.startsWith("ENOENT:");
+}
+
+function assertCleanPath(path: string): void {
+  if (path.includes("\0")) {
+    throw Object.assign(new Error(`EINVAL: ${path}`), { code: "EINVAL" });
+  }
+  const segs = path.split("/").filter(Boolean);
+  if (segs.some((s) => s === "." || s === "..")) {
+    throw Object.assign(new Error(`EINVAL: ${path}`), { code: "EINVAL" });
+  }
+}
 
 /**
  * The /data workspace as the page sees it. Mounted folders are read through
@@ -17,36 +48,83 @@ const READ = { read: true, write: false, truncate: false, append: false };
  * Paths are relative to /data, without a leading slash.
  */
 export class Workspace {
-  readonly memory: MemoryFs;
-  readonly folders = new Map<string, Fs>();
+  readonly memory: WorkspaceMemoryFs;
+  readonly folders = new Map<string, MountableFs>();
 
-  constructor(memory: MemoryFs) {
+  constructor(memory: WorkspaceMemoryFs) {
     this.memory = memory;
   }
 
-  private source(path: string): [Fs, string] {
-    const [top, ...rest] = path.split("/");
+  private source(path: string): [MountableFs | WorkspaceMemoryFs, string] {
+    assertCleanPath(path);
+    const clean = path.replace(/^\/+/, "");
+    const [top, ...rest] = clean.split("/");
+    const folder = top ? this.folders.get(top) : undefined;
+    return folder ? [folder, `/${rest.join("/")}`] : [this.memory, `/${clean}`];
+  }
+
+  /** Returns true when `path` is inside a mounted folder that is currently read-only. */
+  isReadOnly(path: string): boolean {
+    const clean = path.replace(/^\/+/, "");
+    const top = clean.split("/")[0];
+    if (!top) return false;
     const folder = this.folders.get(top);
-    return folder ? [folder, `/${rest.join("/")}`] : [this.memory, `/${path}`];
+    if (!folder) return false;
+    return folder.isReadOnly ? folder.isReadOnly() : !folder.create;
+  }
+
+  /**
+   * Returns a lazy `Blob` (disk-backed `File` for mounted folders) without copying
+   * multi-GB mounted payloads into an ArrayBuffer.
+   */
+  async blob(path: string): Promise<Blob> {
+    const [fs, inner] = this.source(path);
+    if (fs !== this.memory && "blob" in fs && fs.blob) {
+      return await fs.blob(inner);
+    }
+    const bytes = await this.read(path);
+    return new Blob([bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer]);
   }
 
   async list(path: string): Promise<Entry[]> {
-    const [fs, inner] = this.source(path);
-    const entries: Entry[] = [];
-    for (const entry of await fs.readdir(inner)) {
-      if (entry.name === "." || entry.name === "..") continue;
-      const child = path ? `${path}/${entry.name}` : entry.name;
-      const mounted = !path && this.folders.has(entry.name);
-      const dir = mounted || entry.type === "dir";
-      let size: number | undefined;
-      if (!dir) {
-        try {
-          size = (await fs.getattr(`${inner === "/" ? "" : inner}/${entry.name}`)).size;
-        } catch {}
+    const clean = path.replace(/^\/+|\/+$/g, "");
+    const [fs, inner] = this.source(clean);
+    const rawEntries = (await fs.readdir(inner)).filter((e) => e.name !== "." && e.name !== "..");
+    const results: Entry[] = new Array(rawEntries.length);
+    let cursor = 0;
+    const worker = async () => {
+      while (cursor < rawEntries.length) {
+        const idx = cursor++;
+        const entry = rawEntries[idx];
+        const child = clean ? `${clean}/${entry.name}` : entry.name;
+        const mounted = !clean && this.folders.has(entry.name);
+        const dir = mounted || entry.type === "dir";
+        const symlink = !dir && entry.type === "symlink";
+        const readOnly = this.isReadOnly(child);
+        let size: number | undefined;
+        let mtimeMs: number | undefined;
+        if (!dir) {
+          try {
+            const attr = await fs.getattr(`${inner === "/" ? "" : inner}/${entry.name}`);
+            size = attr.size;
+            mtimeMs = attr.mtimeMs;
+          } catch {}
+        }
+        results[idx] = {
+          name: entry.name,
+          path: child,
+          dir,
+          symlink: symlink || undefined,
+          size,
+          mtimeMs,
+          mounted,
+          readOnly: readOnly || undefined,
+        };
       }
-      entries.push({ name: entry.name, path: child, dir, size, mounted });
-    }
-    return entries.sort((a, b) => Number(b.dir) - Number(a.dir) || a.name.localeCompare(b.name));
+    };
+    const concurrency = Math.min(LIST_STAT_CONCURRENCY, Math.max(1, rawEntries.length));
+    await Promise.all(Array.from({ length: concurrency }, () => worker()));
+    return results.sort((a, b) => Number(b.dir) - Number(a.dir) || a.name.localeCompare(b.name));
   }
 
   async read(path: string): Promise<Uint8Array> {
@@ -60,15 +138,33 @@ export class Workspace {
     }
   }
 
-  async remove(path: string): Promise<void> {
-    if (this.folders.has(path)) throw new Error("Mounted folders stay until the page is reloaded");
+  /** Reads a bounded byte range without loading an entire file into memory. */
+  async readRange(path: string, offset: number, length: number): Promise<Uint8Array> {
+    const start = Math.max(0, Math.floor(offset));
+    const want = Math.max(0, Math.floor(length));
+    if (want === 0) return new Uint8Array(0);
     const [fs, inner] = this.source(path);
+    const size = (await fs.getattr(inner)).size ?? 0;
+    if (start >= size) return new Uint8Array(0);
+    const clamped = Math.min(want, size - start);
+    const file = await fs.open(inner, READ);
+    try {
+      return await file.read(start, clamped);
+    } finally {
+      await file.close?.();
+    }
+  }
+
+  async remove(path: string): Promise<void> {
+    const clean = path.replace(/^\/+|\/+$/g, "");
+    if (this.folders.has(clean)) throw new Error("Mounted folders must be unmounted from Local Folders rather than deleted.");
+    const [fs, inner] = this.source(clean);
     if (fs === this.memory) {
       this.memory.rm(inner, { recursive: true });
       return;
     }
     if ((await fs.getattr(inner)).type === "dir") {
-      for (const entry of await this.list(path)) await this.remove(entry.path);
+      for (const entry of await this.list(clean)) await this.remove(entry.path);
       await fs.remove?.(inner, true);
     } else {
       await fs.remove?.(inner, false);
@@ -82,7 +178,13 @@ export class Workspace {
       this.memory.writeFile(inner, bytes);
       return;
     }
-    if (!fs.create) throw new Error("This folder is read-only");
+    if (fs.writeFile) {
+      await fs.writeFile(inner, bytes);
+      return;
+    }
+    if (!fs.create || ("isReadOnly" in fs && fs.isReadOnly?.())) {
+      throw Object.assign(new Error(`EROFS: /data/${path} is read-only`), { code: "EROFS" });
+    }
     const file = await fs.create(inner, 0o644);
     try {
       if (bytes.length) await file.write?.(0, bytes);
@@ -91,14 +193,186 @@ export class Workspace {
     }
   }
 
+  /**
+   * Atomically validates and commits a batch of in-memory file outputs into
+   * `this.memory` (never touching mounted host folders). Rejects BEFORE any
+   * mutation if any destination is invalid, targets a mounted host folder,
+   * collides with an existing directory (`EISDIR`), traverses a non-directory
+   * ancestor (`ENOTDIR`), or conflicts with another path in the same batch.
+   */
+  commitStagedMemoryFiles(files: ReadonlyMap<string, Uint8Array>): string[] {
+    const normalized = new Map<string, { segs: string[]; bytes: Uint8Array }>();
+    for (const [rawPath, bytes] of files) {
+      const clean = rawPath.replace(/^\/+|\/+$/g, "");
+      if (!clean) throw new Error("Batch output path cannot be empty.");
+      const segs = clean.split("/");
+      if (segs.some((seg) => !seg || seg === "." || seg === ".." || seg.includes("\0"))) {
+        throw new Error(`Invalid batch output path "${rawPath}".`);
+      }
+      if (this.folders.has(segs[0])) {
+        throw new Error(`Refusing to write batch output into mounted host folder "${segs[0]}".`);
+      }
+      normalized.set(clean, { segs, bytes });
+    }
+    // Preflight the entire destination tree BEFORE mutating any file or directory.
+    for (const [clean, { segs }] of normalized) {
+      for (let i = 1; i < segs.length; i++) {
+        const ancestor = segs.slice(0, i).join("/");
+        if (normalized.has(ancestor)) {
+          throw new Error(`ENOTDIR: batch output "${clean}" conflicts with file output "${ancestor}".`);
+        }
+        const st = this.memory.stat(`/${ancestor}`);
+        if (st && st.type !== "dir") {
+          throw new Error(`ENOTDIR: ancestor "/data/${ancestor}" is not a directory.`);
+        }
+      }
+      const existing = this.memory.stat(`/${clean}`);
+      if (existing && existing.type === "dir") {
+        throw new Error(`EISDIR: destination "/data/${clean}" is an existing directory.`);
+      }
+    }
+    const committed: string[] = [];
+    for (const [clean, { segs, bytes }] of normalized) {
+      if (segs.length > 1) {
+        this.memory.mkdirp(`/${segs.slice(0, -1).join("/")}`);
+      }
+      this.memory.writeFile(`/${clean}`, bytes);
+      committed.push(clean);
+    }
+    return committed;
+  }
+
+  /**
+   * Atomically allocates a fresh collision-free subdirectory under `parentDir` in
+   * `this.memory` (never touching mounted host folders) and writes all files synchronously
+   * with zero async yields, so concurrent exports can never collide or overwrite each other.
+   */
+  commitUniqueMemoryBundleDir(
+    parentDir: string,
+    folderSlug: string,
+    files: ReadonlyMap<string, Uint8Array>,
+  ): { dirPath: string; fileCount: number } {
+    const cleanParent = parentDir.replace(/^\/+|\/+$/g, "");
+    const cleanSlug = folderSlug.replace(/^\/+|\/+$/g, "");
+    if (!cleanParent || !cleanSlug) {
+      throw new Error("Bundle parent directory and folder slug must be non-empty.");
+    }
+    const parentSegs = cleanParent.split("/");
+    if (parentSegs.some((seg) => !seg || seg === "." || seg === ".." || seg.includes("\0"))) {
+      throw new Error(`Invalid bundle parent directory "${parentDir}".`);
+    }
+    if (cleanSlug.includes("/") || cleanSlug === "." || cleanSlug === ".." || cleanSlug.includes("\0")) {
+      throw new Error(`Invalid bundle folder slug "${folderSlug}".`);
+    }
+    if (this.folders.has(parentSegs[0])) {
+      throw new Error(`Refusing to write bundle into mounted host folder "${parentSegs[0]}".`);
+    }
+    for (let i = 1; i <= parentSegs.length; i++) {
+      const ancestor = parentSegs.slice(0, i).join("/");
+      const st = this.memory.stat(`/${ancestor}`);
+      if (st && st.type !== "dir") {
+        throw new Error(`ENOTDIR: "/data/${ancestor}" exists and is not a directory.`);
+      }
+    }
+    const validatedFiles = new Map<string, Uint8Array>();
+    for (const [name, bytes] of files) {
+      if (!name || name.includes("/") || name === "." || name === ".." || name.includes("\0")) {
+        throw new Error(`Invalid bundle filename "${name}".`);
+      }
+      validatedFiles.set(name, bytes);
+    }
+    this.memory.mkdirp(`/${cleanParent}`);
+    let dirPath = "";
+    for (let idx = 0; ; idx++) {
+      const candidate = `${cleanParent}/${cleanSlug}${idx ? `-${idx}` : ""}`;
+      if (!this.memory.exists(`/${candidate}`)) {
+        dirPath = candidate;
+        break;
+      }
+    }
+    this.memory.mkdirp(`/${dirPath}`);
+    for (const [name, bytes] of validatedFiles) {
+      this.memory.writeFile(`/${dirPath}/${name}`, bytes);
+    }
+    return { dirPath, fileCount: validatedFiles.size };
+  }
+
+  /**
+   * Writes a file strictly inside an in-memory reserved top-level namespace (never routing
+   * into a mounted host folder, even if a folder of that name is mounted).
+   */
+  writeMemoryOnlyFile(relPath: string, bytes: Uint8Array): void {
+    const clean = relPath.replace(/^\/+|\/+$/g, "");
+    const segs = clean.split("/");
+    if (!clean || segs.some((seg) => !seg || seg === "." || seg === ".." || seg.includes("\0"))) {
+      throw new Error(`Invalid memory-only path "${relPath}".`);
+    }
+    if (this.folders.has(segs[0])) {
+      throw new Error(`Refusing to write sidecar into mounted host folder "${segs[0]}".`);
+    }
+    if (segs.length > 1) {
+      for (let i = 1; i < segs.length; i++) {
+        const ancestor = segs.slice(0, i).join("/");
+        const st = this.memory.stat(`/${ancestor}`);
+        if (st && st.type !== "dir") {
+          throw new Error(`ENOTDIR: "/data/${ancestor}" is not a directory.`);
+        }
+      }
+      this.memory.mkdirp(`/${segs.slice(0, -1).join("/")}`);
+    }
+    const existing = this.memory.stat(`/${clean}`);
+    if (existing && existing.type === "dir") {
+      throw new Error(`EISDIR: "/data/${clean}" is a directory.`);
+    }
+    this.memory.writeFile(`/${clean}`, bytes);
+  }
+
+  /**
+   * Removes a file strictly inside `this.memory` (never touching mounted host folders).
+   */
+  removeMemoryOnlyFile(relPath: string): void {
+    const clean = relPath.replace(/^\/+|\/+$/g, "");
+    const segs = clean.split("/");
+    if (!clean || segs.some((seg) => !seg || seg === "." || seg === ".." || seg.includes("\0"))) {
+      throw new Error(`Invalid memory-only path "${relPath}".`);
+    }
+    if (this.folders.has(segs[0])) {
+      throw new Error(`Refusing to remove sidecar in mounted host folder "${segs[0]}".`);
+    }
+    const existing = this.memory.stat(`/${clean}`);
+    if (!existing) return;
+    if (existing.type === "dir") {
+      throw new Error(`EISDIR: refusing to remove directory "/data/${clean}".`);
+    }
+    this.memory.rm(`/${clean}`, { force: true });
+  }
+
   async rename(from: string, to: string): Promise<void> {
     if (this.folders.has(from)) throw new Error("Mounted folders cannot be renamed");
     const [source, inner] = this.source(from);
     const [target, innerTarget] = this.source(to);
-    if (source !== target) throw new Error("Move files between mounted folders and the workspace in the terminal");
-    if (await this.exists(to)) throw new Error(`/data/${to} already exists`);
-    if (source === this.memory) this.memory.move(inner, innerTarget);
-    else if (source.rename) await source.rename(inner, innerTarget);
+    if (source !== target) throw new Error("Cannot move directly between a mounted folder and /data; copy and delete instead");
+    if (source === this.memory) {
+      // Synchronous check + move (no await in between) so concurrent renames cannot overwrite.
+      if (this.memory.exists(innerTarget)) throw new Error(`/data/${to} already exists`);
+      this.memory.move(inner, innerTarget);
+      return;
+    }
+    // Mounted folders may be case-insensitive (macOS/Windows):
+    // - For non-case-only renames, reject if the destination exists (even differing in case).
+    // - For case-only renames, reject if an exact-case entry already exists.
+    const caseOnly = from !== to && from.toLowerCase() === to.toLowerCase();
+    if (!caseOnly && await this.exists(to)) {
+      throw new Error(`/data/${to} already exists`);
+    }
+    const slash = innerTarget.lastIndexOf("/");
+    const targetDir = slash > 0 ? innerTarget.slice(0, slash) : "/";
+    const targetName = innerTarget.slice(slash + 1);
+    const entries = await Promise.resolve().then(() => source.readdir(targetDir)).catch(() => []);
+    if (entries.some((entry) => entry.name === targetName)) {
+      throw new Error(`/data/${to} already exists`);
+    }
+    if (source.rename) await source.rename(inner, innerTarget);
     else throw new Error("This folder cannot rename files");
   }
 
@@ -122,9 +396,12 @@ export class Workspace {
     try {
       await fs.getattr(inner);
       return true;
-    } catch {
-      // MemoryFs throws synchronously, so this must not be a promise chain.
-      return false;
+    } catch (error) {
+      // Only confirmed absence (ENOENT / NotFoundError) means the path is free.
+      // Permission, stale-handle, or I/O failures must propagate so callers never treat
+      // an inaccessible path as an unused destination.
+      if (isNotFoundError(error)) return false;
+      throw error;
     }
   }
 

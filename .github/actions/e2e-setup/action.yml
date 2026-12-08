@@ -1,0 +1,34 @@
+name: Setup Playwright E2E Runner
+description: Install pinned Python, Playwright, pytest, and cached Chromium browser for E2E shards.
+
+inputs:
+  playwright-version:
+    description: Pinned Playwright Python package version
+    required: true
+  pytest-version:
+    description: Pinned pytest version
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-python@v5
+      with:
+        python-version: "3.12"
+    - name: Install Playwright and pytest
+      shell: bash
+      run: pip install "playwright==${{ inputs.playwright-version }}" "pytest==${{ inputs.pytest-version }}"
+    - name: Cache Playwright Chromium
+      id: pw-cache
+      uses: actions/cache@v4
+      with:
+        path: ~/.cache/ms-playwright
+        key: playwright-${{ runner.os }}-${{ runner.arch }}-${{ inputs.playwright-version }}
+    - name: Install Playwright Chromium
+      shell: bash
+      run: |
+        if [ "${{ steps.pw-cache.outputs.cache-hit }}" != "true" ]; then
+          python -m playwright install chromium --with-deps
+        else
+          python -m playwright install-deps chromium
+        fi

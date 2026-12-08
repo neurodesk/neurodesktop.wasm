@@ -6,6 +6,57 @@ import { bytesToHex } from "@noble/hashes/utils.js";
 export const MAX_OBJECT_BYTES = 64 * 1024 * 1024;
 const CACHE_BYTES = 96 * 1024 * 1024;
 const REQUEST_TIMEOUT_MS = 10_000;
+const MIRROR_DEMOTE_BASE_MS = 30_000;
+const MIRROR_DEMOTE_MAX_MS = 120_000;
+
+/**
+ * Marks mirror transport failures (network offline, DNS/TLS/CORS failure,
+ * request timeout, or 5xx/408/429 server unavailability) as distinct from
+ * cryptographic/integrity/content errors.
+ */
+export class CvmfsTransportError extends Error {
+  readonly status?: number;
+
+  constructor(message: string, options?: { status?: number; cause?: unknown }) {
+    super(message, options?.cause === undefined ? undefined : { cause: options.cause });
+    this.name = "CvmfsTransportError";
+    this.status = options?.status;
+  }
+}
+
+export class CvmfsHttpError extends Error {
+  readonly status: number;
+
+  constructor(message: string, status: number) {
+    super(message);
+    this.name = "CvmfsHttpError";
+    this.status = status;
+  }
+}
+
+export function isCvmfsAbortError(error: unknown, signal?: AbortSignal): boolean {
+  if (signal?.aborted) return true;
+  if (error instanceof DOMException && error.name === "AbortError") return true;
+  if (error instanceof Error && error.name === "AbortError") return true;
+  return false;
+}
+
+export function isCvmfsTransportError(error: unknown): boolean {
+  const visited = new Set<unknown>();
+  const walk = (cur: unknown, depth: number): boolean => {
+    if (!cur || depth > 8 || visited.has(cur)) return false;
+    visited.add(cur);
+    if (cur instanceof CvmfsTransportError) return true;
+    if (cur instanceof AggregateError) {
+      return cur.errors.length > 0 && cur.errors.every((item) => walk(item, depth + 1));
+    }
+    if (typeof cur === "object" && "cause" in cur) {
+      return walk((cur as { cause?: unknown }).cause, depth + 1);
+    }
+    return false;
+  };
+  return walk(error, 0);
+}
 
 export function checkedHash(hash: string): string {
   if (!/^[0-9a-f]{40}$/.test(hash)) throw new Error(`Unsupported CVMFS object hash: ${hash}`);
@@ -42,17 +93,33 @@ export async function readBytes(stream: ReadableStream<Uint8Array>, limit: numbe
 
 export async function fetchBytes(url: string, fetcher: typeof fetch, limit: number, cache: RequestCache, signal?: AbortSignal, receive?: (count: number) => void): Promise<Uint8Array<ArrayBuffer>> {
   const timeout = AbortSignal.timeout(REQUEST_TIMEOUT_MS);
-  const response = await fetcher(url, {
-    cache,
-    credentials: "omit",
-    redirect: "error",
-    signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
-  });
-  if (!response.ok || !response.body) {
-    await response.body?.cancel();
-    throw new Error(`CVMFS GET ${url} returned HTTP ${response.status}`);
+  let response: Response;
+  try {
+    response = await fetcher(url, {
+      cache,
+      credentials: "omit",
+      redirect: "error",
+      signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
+    });
+  } catch (error) {
+    if (signal?.aborted) throw error;
+    throw new CvmfsTransportError(`CVMFS GET ${url} failed: ${error instanceof Error ? error.message : String(error)}`, { cause: error });
   }
-  return readBytes(response.body, limit, receive);
+  if (!response.ok || !response.body) {
+    await response.body?.cancel().catch(() => {});
+    const msg = `CVMFS GET ${url} returned HTTP ${response.status}`;
+    if (response.status === 0 || response.status === 408 || response.status === 429 || response.status >= 500) {
+      throw new CvmfsTransportError(msg, { status: response.status });
+    }
+    throw new CvmfsHttpError(msg, response.status);
+  }
+  try {
+    return await readBytes(response.body, limit, receive);
+  } catch (error) {
+    if (signal?.aborted) throw error;
+    if (error instanceof Error && error.message.startsWith("CVMFS object exceeds")) throw error;
+    throw new CvmfsTransportError(`CVMFS stream ${url} interrupted: ${error instanceof Error ? error.message : String(error)}`, { cause: error });
+  }
 }
 
 export async function fetchObject(base: string, fetcher: typeof fetch, hash: string, suffix: "" | "C" | "P" | "X", compression = 0, signal?: AbortSignal, receive?: (count: number) => void): Promise<Uint8Array<ArrayBuffer>> {
@@ -63,7 +130,7 @@ export async function fetchObject(base: string, fetcher: typeof fetch, hash: str
   return decodeObject(bytes, hash, compression);
 }
 
-async function decodeObject(bytes: Uint8Array<ArrayBuffer>, hash: string, compression: number) {
+export async function decodeObject(bytes: Uint8Array<ArrayBuffer>, hash: string, compression: number) {
   // On secure origins the browser can hash large catalog and file objects
   // off the UI thread while the desktop continues to present frames.
   const digest = globalThis.crypto?.subtle
@@ -80,8 +147,14 @@ export function objectKey(hash: string, suffix: ObjectSuffix, compression: numbe
 }
 interface Loaded { bytes: Uint8Array<ArrayBuffer>; stored: boolean }
 
+export interface MirrorHealth {
+  failures: number;
+  demotedUntilMs: number;
+}
+
 export class ObjectStore {
   private readonly mirrors: string[];
+  private readonly health = new Map<string, MirrorHealth>();
   private readonly fetcher: typeof fetch;
   private readonly abort = new AbortController();
   private readonly cache = new Map<string, Loaded>();
@@ -89,14 +162,57 @@ export class ObjectStore {
   private bytes = 0;
 
   private readonly activity?: CvmfsActivity;
+  private readonly missingIsTransport: boolean;
 
   readonly disk?: DiskCache;
 
-  constructor(mirrors: string[], fetcher: typeof fetch, activity?: CvmfsActivity, disk?: DiskCache) {
+  constructor(
+    mirrors: string[],
+    fetcher: typeof fetch,
+    activity?: CvmfsActivity,
+    disk?: DiskCache,
+    options?: { missingIsTransport?: boolean },
+  ) {
     this.disk = disk;
     this.activity = activity;
-    this.mirrors = mirrors;
+    this.missingIsTransport = Boolean(options?.missingIsTransport);
+    this.mirrors = [...new Set(mirrors)];
+    for (const mirror of this.mirrors) {
+      this.health.set(mirror, { failures: 0, demotedUntilMs: 0 });
+    }
     this.fetcher = fetcher;
+  }
+
+  /** Returns mirrors with healthy hosts first and transport-demoted hosts at the back. */
+  orderedMirrors(nowMs = Date.now()): string[] {
+    const healthy: string[] = [];
+    const demoted: string[] = [];
+    for (const mirror of this.mirrors) {
+      const h = this.health.get(mirror);
+      if (h && h.demotedUntilMs > nowMs) demoted.push(mirror);
+      else healthy.push(mirror);
+    }
+    demoted.sort((a, b) => {
+      const ha = this.health.get(a)!;
+      const hb = this.health.get(b)!;
+      return ha.demotedUntilMs - hb.demotedUntilMs || ha.failures - hb.failures;
+    });
+    return [...healthy, ...demoted];
+  }
+
+  private recordSuccess(mirror: string): void {
+    const h = this.health.get(mirror);
+    if (!h) return;
+    h.failures = 0;
+    h.demotedUntilMs = 0;
+  }
+
+  private recordTransportFailure(mirror: string, nowMs = Date.now()): void {
+    const h = this.health.get(mirror);
+    if (!h) return;
+    h.failures++;
+    const backoff = Math.min(MIRROR_DEMOTE_MAX_MS, MIRROR_DEMOTE_BASE_MS * (2 ** Math.min(h.failures - 1, 4)));
+    h.demotedUntilMs = nowMs + backoff;
   }
 
   async get(path: string, hash: string, suffix: ObjectSuffix, compression = 0, requireStored = false, onMiss?: (path: string) => void) {
@@ -106,9 +222,19 @@ export class ObjectStore {
     const key = objectKey(hash, suffix, compression);
     const cached = this.cache.get(key);
     if (cached && (!requireStored || cached.stored)) {
-      this.cache.delete(key);
-      this.cache.set(key, cached);
-      return cached.bytes;
+      if (requireStored && this.disk) {
+        // Verify durable presence because another handle or LRU eviction may have removed it.
+        const stillStored = await this.disk.has(key).catch(() => false);
+        if (!stillStored) {
+          cached.stored = false;
+        }
+      }
+      if (!requireStored || cached.stored) {
+        this.cache.delete(key);
+        this.cache.set(key, cached);
+        if (cached.stored) this.disk?.touch(key);
+        return cached.bytes;
+      }
     }
     let pending = this.pending.get(key);
     if (!pending) {
@@ -140,8 +266,11 @@ export class ObjectStore {
       } catch { /* Recover an unavailable or damaged local object from a mirror. */ }
     }
     onMiss?.(path);
+    if (!this.mirrors.length) {
+      throw new CvmfsTransportError(`CVMFS object ${hash}${suffix} is not cached locally (offline mode)`);
+    }
     const errors: unknown[] = [];
-    for (const mirror of this.mirrors) {
+    for (const mirror of this.orderedMirrors()) {
       let body: Uint8Array<ArrayBuffer>;
       let bytes: Uint8Array<ArrayBuffer>;
       try {
@@ -152,9 +281,11 @@ export class ObjectStore {
         }));
       } catch (error) {
         this.abort.signal.throwIfAborted();
+        if (isCvmfsTransportError(error)) this.recordTransportFailure(mirror);
         errors.push(error);
         continue;
       }
+      this.recordSuccess(mirror);
       if (disk) {
         try {
           await disk.write(key, path, body);
@@ -164,6 +295,16 @@ export class ObjectStore {
         }
       }
       return { bytes, stored: false };
+    }
+    if (
+      this.missingIsTransport
+      && errors.length > 0
+      && errors.every((err) => isCvmfsTransportError(err) || (err instanceof CvmfsHttpError && err.status === 404))
+    ) {
+      throw new CvmfsTransportError(
+        `CVMFS object ${hash}${suffix} is not available on lagging mirrors`,
+        { status: 404, cause: new AggregateError(errors, `CVMFS object ${hash}${suffix} failed on every lagging mirror`) },
+      );
     }
     throw new AggregateError(errors, `CVMFS object ${hash}${suffix} failed on every mirror`);
   }

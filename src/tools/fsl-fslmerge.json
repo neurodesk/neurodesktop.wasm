@@ -1,0 +1,47 @@
+{
+  "id": "fsl-fslmerge",
+  "name": "fsl fslmerge",
+  "description": "FSL fslmerge: concatenate an arbitrary ordered list of 3D or 4D NIfTI volumes along time (-t), space (-x/-y/-z), or auto (-a).",
+  "tool-version": "latest arm64 build",
+  "schema-version": "0.5",
+  "command-line": "fslmerge [AXIS] [OUTPUT] [INPUTS]",
+  "container-image": { "type": "neurodesk", "image": "fsl" },
+  "inputs": [
+    {
+      "id": "axis",
+      "name": "Merge axis",
+      "description": "-t = time (4D), -x/-y/-z = spatial axis, -a = auto (3D->4D time).",
+      "type": "String",
+      "value-key": "[AXIS]",
+      "default-value": "-t",
+      "value-choices": ["-t", "-x", "-y", "-z", "-a"]
+    },
+    {
+      "id": "output",
+      "name": "Output merged NIfTI",
+      "type": "String",
+      "value-key": "[OUTPUT]",
+      "default-value": "merged.nii.gz",
+      "output": true
+    },
+    {
+      "id": "inputs",
+      "name": "Input volumes (ordered list)",
+      "description": "Add two or more NIfTI volumes in the exact order to concatenate.",
+      "type": "File",
+      "value-key": "[INPUTS]",
+      "list": true,
+      "min-list-entries": 2,
+      "max-list-entries": 64,
+      "accept": [".nii", ".nii.gz"]
+    }
+  ],
+  "output-files": [
+    {
+      "id": "merged",
+      "name": "Merged NIfTI image",
+      "path-template": "[OUTPUT:strip_nii].nii.gz",
+      "kind": "nifti"
+    }
+  ]
+}

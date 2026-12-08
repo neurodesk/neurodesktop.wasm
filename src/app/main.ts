@@ -1,34 +1,586 @@
 import "@xterm/xterm/css/xterm.css";
 import initSqlJs from "sql.js";
 import sqliteWasm from "sql.js/dist/sql-wasm.wasm?url";
-import { MemoryFs, type WorkerKernel } from "unkernel/web";
-import { FolderFs } from "../container/folder.ts";
+import type { WorkerKernel } from "unkernel/web";
+import { LocalMemoryFs } from "../storage/memory-fs.ts";
+import { LocalMounts } from "../storage/local-mounts.ts";
 import { ContainerRuntime, type Build } from "../container/runtime.ts";
 import { Explorer } from "./explorer.ts";
 import { formatSize, Workspace } from "./files.ts";
 import { toolForm, toolForms, type ToolForm } from "./form.ts";
+import { guiApps, parseArgv, type AppInfo } from "./gui-apps.ts";
+import type { DisplayView } from "./display-tab.ts";
 import { bootContainerKernel } from "../container/boot.ts";
 import { guestPath, guestUrl, serveGuest } from "../container/guest.ts";
 import { PythonKernel } from "../container/kernel.ts";
 import { ModuleSystem } from "../container/modules.ts";
 import { countingFetch, type TrafficStats } from "../container/traffic.ts";
-import { notebookView } from "./notebook.ts";
-import { displayView, type DisplayView } from "./display.ts";
+import { ArchiveLibrary } from "../archives/library.ts";
+import { isValidArchiveBuildId } from "../archives/storage.ts";
+import { DiskCache } from "../cvmfs/cache.ts";
+import { repository } from "../repository.ts";
+import {
+  clearCvmfsDiskCache,
+  clearMlModelCache,
+  getContainerSourceMode,
+  getStorageSummary,
+  isOpfsSupported,
+  OpfsPersistence,
+  pruneCvmfsDiskCache,
+  setContainerSourceMode,
+  setCvmfsBudgetPreset,
+  type CacheBudgetPreset,
+  type ContainerSourceMode,
+} from "../storage/opfs.ts";
+import { installPreloadRecovery } from "../preload-recovery.ts";
+import type { SanitizedDiagnosticsReport } from "../diagnostics.ts";
 import { ShellTerminal } from "./terminal.ts";
 import { ask, toast } from "./ui.ts";
 import { editable, editor, viewFor, type View } from "./viewers.ts";
 import { addViewSwitcher } from "../views.ts";
 import "./style.css";
 
+installPreloadRecovery();
+
 const EXAMPLE = "https://niivue.github.io/niivue-demo-images/mni152.nii.gz";
 
 const $ = <T extends HTMLElement>(selector: string) => document.querySelector<T>(selector)!;
-addViewSwitcher($("header"), "containers", $("header h1"));
 const runtimeStatus = $("#runtime");
+const persistCheckbox = $<HTMLInputElement>("#persist-data");
+const persistNote = $("#persist-note");
+const persistReloadBtn = $<HTMLButtonElement>("#persist-reload");
 const log = $("#log");
 
-const workspace = new Workspace(new MemoryFs());
+const workspace = new Workspace(new LocalMemoryFs());
+const opfs = new OpfsPersistence(workspace, {
+  onError: (msg) => toast(msg),
+  onStateChange: () => syncPersistUi(),
+});
+addViewSwitcher($("header"), "containers", $("header h1"), {
+  beforeNavigate: () => opfs.beforeNavigate(),
+});
 let runtime: ContainerRuntime | undefined;
+let activeDiskCache: DiskCache | undefined;
+const archiveLibrary = new ArchiveLibrary();
+
+const storageMenu = $<HTMLDetailsElement>("#storage-menu");
+const storageLockBannerEl = $("#storage-lock-banner");
+const storageReloadLockBtn = $<HTMLButtonElement>("#storage-reload-lock");
+const storageSummaryEl = $("#storage-summary");
+const storageNoteEl = $("#storage-note");
+const storageUsageTotalEl = $("#storage-usage-total");
+const storageUsageListEl = $("#storage-usage-list");
+const storageSavedListEl = $("#storage-saved-list");
+const cvmfsBudgetSelect = $<HTMLSelectElement>("#cvmfs-budget");
+const containerSourceSelect = $<HTMLSelectElement>("#container-source");
+const storageRefreshBtn = $<HTMLButtonElement>("#storage-refresh");
+const storagePruneBtn = $<HTMLButtonElement>("#storage-prune");
+const storageClearCvmfsBtn = $<HTMLButtonElement>("#storage-clear-cvmfs");
+const storageClearMlBtn = $<HTMLButtonElement>("#storage-clear-ml");
+const storageClearOpfsBtn = $<HTMLButtonElement>("#storage-clear-opfs");
+const saveArchiveBtn = $<HTMLButtonElement>("#save-archive");
+const saveArchiveProgressEl = $("#save-archive-progress");
+const diagnosticsMenu = $<HTMLDetailsElement>("#diagnostics-menu");
+const diagnosticsOutputEl = $("#diagnostics-output");
+const diagnosticsRefreshBtn = $<HTMLButtonElement>("#diagnostics-refresh");
+const diagnosticsCopyBtn = $<HTMLButtonElement>("#diagnostics-copy");
+let storageRefreshPromise: Promise<void> | undefined;
+let diagnosticsRefreshPromise: Promise<void> | undefined;
+let lastDiagnosticsReport: SanitizedDiagnosticsReport | undefined;
+
+function setStorageNote(text: string): void {
+  storageNoteEl.textContent = text;
+  storageNoteEl.hidden = !text;
+}
+
+async function handleReloadTakeLock(): Promise<void> {
+  const free = await opfs.probeWriterLockAvailable();
+  syncPersistUi();
+  if (!free) {
+    toast("Another Neurodesk tab still holds the /data OPFS write lock.");
+    return;
+  }
+  location.reload();
+}
+
+persistReloadBtn.addEventListener("click", () => {
+  void handleReloadTakeLock();
+});
+storageReloadLockBtn.addEventListener("click", () => {
+  void handleReloadTakeLock();
+});
+
+function renderWorkspaceUsageList(
+  usage: import("../storage/workspace-usage.ts").WorkspaceUsageSummary,
+): void {
+  storageUsageTotalEl.textContent = `${usage.totalFiles} file(s) · ${formatSize(usage.totalBytes)}${usage.truncated ? " (truncated)" : ""}`;
+  storageUsageListEl.replaceChildren();
+  if (usage.entries.length === 0 && usage.mountedFolders.length === 0) {
+    const empty = document.createElement("div");
+    empty.className = "muted";
+    empty.textContent = "/data is empty.";
+    storageUsageListEl.append(empty);
+    return;
+  }
+  const jobBusy = running;
+  for (const entry of usage.entries) {
+    const row = document.createElement("div");
+    row.className = "storage-saved-row";
+    const info = document.createElement("div");
+    info.className = "storage-saved-info";
+    const name = document.createElement("code");
+    name.textContent = entry.isDir ? `${entry.path}/` : entry.path;
+    const meta = document.createElement("span");
+    meta.className = "muted";
+    meta.textContent = ` · ${formatSize(entry.bytes)} (${entry.fileCount} file${entry.fileCount === 1 ? "" : "s"})`;
+    info.append(name, meta);
+
+    const actions = document.createElement("span");
+    actions.className = "storage-saved-actions";
+    const delBtn = document.createElement("button");
+    delBtn.type = "button";
+    delBtn.textContent = "Delete";
+    const canDelete = entry.deletable && !jobBusy && !opfs.isReadOnly();
+    delBtn.disabled = !canDelete;
+    if (!canDelete) {
+      delBtn.title = jobBusy
+        ? "Cannot delete /data entries while a container tool is running."
+        : (entry.reason ?? "Protected entry");
+    }
+    delBtn.addEventListener("click", () => {
+      void (async () => {
+        if (running) {
+          setStorageNote("Cannot delete /data entries while a container tool is running.");
+          return;
+        }
+        if (opfs.isReadOnly()) {
+          setStorageNote("Tab is read-only — reload to take the /data write lock first.");
+          return;
+        }
+        const label = entry.isDir ? `/data/${entry.path}/ (${entry.fileCount} files, ${formatSize(entry.bytes)})` : `/data/${entry.path} (${formatSize(entry.bytes)})`;
+        if (!await ask(`Delete ${label}? This removes it from /data${opfs.isEnabled() ? " and persisted OPFS storage" : ""}.`, { confirm: "Delete", cancel: "Cancel", danger: true })) return;
+        if (running) {
+          setStorageNote("Cannot delete /data entries while a container tool is running.");
+          return;
+        }
+        try {
+          const { deleteWorkspaceEntrySafe } = await import("../storage/workspace-usage.ts");
+          const res = await deleteWorkspaceEntrySafe(workspace, {
+            path: entry.path,
+            expectedBytes: entry.bytes,
+            expectedMtimeMs: entry.mtimeMs,
+            isReadonlyTab: opfs.isReadOnly(),
+          });
+          for (const openPath of [...tabs.keys()]) {
+            if (openPath === res.path || openPath.startsWith(`${res.path}/`)) {
+              closeTab(openPath);
+            }
+          }
+          setStorageNote(`Deleted /data/${res.path} (freed ${formatSize(res.freedBytes)}).`);
+          await refresh();
+          await refreshStoragePopover();
+        } catch (err) {
+          setStorageNote(`Delete failed: ${errorText(err)}`);
+          await refreshStoragePopover();
+        }
+      })();
+    });
+    actions.append(delBtn);
+    row.append(info, actions);
+    storageUsageListEl.append(row);
+  }
+  if (usage.mountedFolders.length > 0) {
+    const mounted = document.createElement("div");
+    mounted.className = "muted";
+    mounted.textContent = `Mounted host folders (not deleted here): ${usage.mountedFolders.join(", ")}`;
+    storageUsageListEl.append(mounted);
+  }
+}
+
+function renderSavedArchiveList(entries: Awaited<ReturnType<ArchiveLibrary["listSaved"]>>): void {
+  storageSavedListEl.replaceChildren();
+  if (entries.length === 0) {
+    const empty = document.createElement("div");
+    empty.className = "muted";
+    empty.textContent = "No locally saved .simg images.";
+    storageSavedListEl.append(empty);
+    return;
+  }
+  const canDelete = archiveLibrary.canDelete();
+  for (const entry of entries) {
+    const row = document.createElement("div");
+    row.className = "storage-saved-row";
+    const info = document.createElement("div");
+    info.className = "storage-saved-info";
+    const name = document.createElement("code");
+    name.textContent = entry.build;
+    const meta = document.createElement("span");
+    meta.className = "muted";
+    const statusLabel = entry.corrupt
+      ? `corrupt${entry.error ? `: ${entry.error}` : ""}`
+      : entry.complete
+        ? `saved · ${formatSize(entry.bytesOnDisk)}`
+        : `partial · ${formatSize(entry.bytesOnDisk)}${entry.expectedBytes > 0 ? ` / ${formatSize(entry.expectedBytes)}` : ""}`;
+    meta.textContent = ` (${statusLabel})`;
+    info.append(name, meta);
+
+    const actions = document.createElement("span");
+    actions.className = "storage-saved-actions";
+    if (!entry.complete && !entry.corrupt && isValidArchiveBuildId(entry.build)) {
+      const resumeBtn = document.createElement("button");
+      resumeBtn.type = "button";
+      resumeBtn.textContent = archiveLibrary.isSaving(entry.build) ? "Cancel" : "Resume";
+      resumeBtn.addEventListener("click", () => {
+        if (archiveLibrary.isSaving(entry.build)) {
+          archiveLibrary.cancelSave(entry.build);
+        } else {
+          void startLocalArchiveSave(entry.build);
+        }
+      });
+      actions.append(resumeBtn);
+    }
+    const delBtn = document.createElement("button");
+    delBtn.type = "button";
+    delBtn.textContent = "Delete";
+    delBtn.disabled = !canDelete;
+    if (!canDelete) delBtn.title = "Deletion requires Web Locks support.";
+    delBtn.addEventListener("click", () => {
+      void (async () => {
+        if (!await ask(`Delete locally saved archive ${entry.build}? Your /data files are unaffected.`, { confirm: "Delete image", cancel: "Cancel", danger: true })) return;
+        const res = await archiveLibrary.removeBuild(entry.build);
+        setStorageNote(res.ok ? `Deleted saved image ${entry.build}.` : res.error);
+        await refreshStoragePopover();
+      })();
+    });
+    actions.append(delBtn);
+    row.append(info, actions);
+    storageSavedListEl.append(row);
+  }
+}
+
+function updateSaveArchiveButton(): void {
+  const build = selectedBuild;
+  if (!build || !isValidArchiveBuildId(build)) {
+    saveArchiveBtn.hidden = true;
+    saveArchiveProgressEl.hidden = true;
+    return;
+  }
+  saveArchiveBtn.hidden = false;
+  const active = archiveLibrary.isSaving(build);
+  const prog = archiveLibrary.activeProgress(build);
+  saveArchiveBtn.textContent = active ? "Cancel save" : "Save locally";
+  if (active && prog) {
+    const pct = prog.total > 0 ? ` (${Math.min(100, Math.round((prog.done / prog.total) * 100))}%)` : "";
+    saveArchiveProgressEl.textContent =
+      prog.state === "verifying"
+        ? `Verifying ${build}…`
+        : prog.total > 0
+          ? `Saving ${build}: ${formatSize(prog.done)} / ${formatSize(prog.total)}${pct}`
+          : `Starting local save of ${build}…`;
+    saveArchiveProgressEl.hidden = false;
+  } else if (prog?.state === "complete") {
+    saveArchiveProgressEl.textContent = `Saved ${build} locally (${formatSize(prog.total)}). Applies to builds not yet prepared in this VM.`;
+    saveArchiveProgressEl.hidden = false;
+  } else if (prog?.state === "error" && prog.error) {
+    saveArchiveProgressEl.textContent = `Save failed: ${prog.error}`;
+    saveArchiveProgressEl.hidden = false;
+  } else {
+    saveArchiveProgressEl.hidden = true;
+  }
+}
+
+async function startLocalArchiveSave(build: string): Promise<void> {
+  try {
+    await archiveLibrary.saveBuild(build, () => {
+      updateSaveArchiveButton();
+    });
+    void runtime?.warmOfflineBuild(build).catch(() => {});
+    setStorageNote(`Saved ${build} locally. Used automatically when this build is next prepared.`);
+    await refreshStoragePopover();
+  } catch (err) {
+    if (err instanceof DOMException && err.name === "AbortError") {
+      setStorageNote(`Cancelled saving ${build}. Partial download can be resumed.`);
+    } else {
+      setStorageNote(`Save ${build} failed: ${errorText(err)}`);
+    }
+    await refreshStoragePopover();
+  } finally {
+    updateSaveArchiveButton();
+  }
+}
+
+saveArchiveBtn.addEventListener("click", () => {
+  if (!selectedBuild) return;
+  if (archiveLibrary.isSaving(selectedBuild)) {
+    archiveLibrary.cancelSave(selectedBuild);
+    return;
+  }
+  void startLocalArchiveSave(selectedBuild);
+});
+
+async function refreshStoragePopover(): Promise<void> {
+  if (storageRefreshPromise) return storageRefreshPromise;
+  const run = (async () => {
+    try {
+      const [info, saved, usageMod] = await Promise.all([
+        getStorageSummary(repository, opfs, activeDiskCache),
+        archiveLibrary.listSaved().catch(() => []),
+        import("../storage/workspace-usage.ts"),
+      ]);
+      const usage = usageMod.inspectWorkspaceUsage(workspace, {
+        maxResults: 20,
+        isReadonlyTab: opfs.isReadOnly(),
+      });
+      storageLockBannerEl.hidden = !info.writerLockAvailable;
+      cvmfsBudgetSelect.value = info.cvmfsBudgetPreset;
+      containerSourceSelect.value = info.containerSource;
+      const budgetText = info.cvmfsBudgetBytes !== undefined ? formatSize(info.cvmfsBudgetBytes) : "unlimited";
+      const savedBytes = saved.reduce((sum, item) => sum + item.bytesOnDisk, 0);
+      const lines = [
+        `OPFS /data: ${info.opfsFiles} file(s) · ${formatSize(info.opfsBytes)} (${info.opfsState})`,
+        `CVMFS cache: ${info.cvmfsObjects} object(s) · ${formatSize(info.cvmfsBytes)} (budget: ${budgetText})`,
+        `Saved .simg images: ${saved.filter((s) => s.complete).length} complete (${formatSize(savedBytes)} on disk)`,
+      ];
+      if (info.archiveRangeEntries > 0) {
+        lines.push(`Archive range cache: ${info.archiveRangeEntries} cached range(s)`);
+      }
+      const mlUnknown = info.mlCacheUnknownSizeEntries > 0 ? ` (+${info.mlCacheUnknownSizeEntries} unsized)` : "";
+      lines.push(
+        info.mlCacheError
+          ? `ML model cache: error (${info.mlCacheError})`
+          : `ML model cache: ${info.mlCacheEntries} entry(ies) · ${formatSize(info.mlCacheBytes)}${mlUnknown}`,
+      );
+      if (info.pyodideCacheEntries > 0 || info.pyodideCacheError) {
+        const pyUnknown = info.pyodideCacheUnknownSizeEntries > 0 ? ` (+${info.pyodideCacheUnknownSizeEntries} unsized)` : "";
+        lines.push(
+          info.pyodideCacheError
+            ? `Pyodide runtime cache: error (${info.pyodideCacheError})`
+            : `Pyodide runtime cache: ${info.pyodideCacheEntries} entry(ies) · ${formatSize(info.pyodideCacheBytes)}${pyUnknown}`,
+        );
+      }
+      if (info.usageBytes !== undefined && info.quotaBytes !== undefined) {
+        lines.push(`Origin quota: ${formatSize(info.usageBytes)} / ${formatSize(info.quotaBytes)}`);
+      }
+      if (info.lastError) lines.push(`Warning: ${info.lastError}`);
+      storageSummaryEl.textContent = lines.join("\n");
+      renderWorkspaceUsageList(usage);
+      renderSavedArchiveList(saved);
+    } catch (error) {
+      storageSummaryEl.textContent = `Could not inspect storage: ${errorText(error)}`;
+    }
+  })();
+  storageRefreshPromise = run;
+  run.finally(() => {
+    if (storageRefreshPromise === run) storageRefreshPromise = undefined;
+  });
+  return run;
+}
+
+storageMenu.addEventListener("toggle", () => {
+  if (storageMenu.open) {
+    setStorageNote("");
+    void refreshStoragePopover();
+  }
+});
+
+async function refreshDiagnosticsPopover(): Promise<void> {
+  if (diagnosticsRefreshPromise) return diagnosticsRefreshPromise;
+  const run = (async () => {
+    diagnosticsOutputEl.textContent = "Collecting diagnostics…";
+    try {
+      const {
+        buildSanitizedDiagnosticsReport,
+        cvmfsDiagnosticsFromRuntime,
+        formatDiagnosticsLines,
+        probeWebGpuMainThread,
+      } = await import("../diagnostics.ts");
+      const [storage, webgpu] = await Promise.all([
+        getStorageSummary(repository, opfs, activeDiskCache),
+        probeWebGpuMainThread(),
+      ]);
+      const cvmfs = cvmfsDiagnosticsFromRuntime(runtime, repository);
+      const report = buildSanitizedDiagnosticsReport({
+        view: "containers",
+        appVersion: "1.0.0",
+        webgpu,
+        cvmfs,
+        storage,
+      });
+      lastDiagnosticsReport = report;
+      diagnosticsOutputEl.textContent = formatDiagnosticsLines(report).join("\n");
+    } catch (error) {
+      diagnosticsOutputEl.textContent = `Could not collect diagnostics: ${errorText(error)}`;
+    }
+  })();
+  diagnosticsRefreshPromise = run;
+  run.finally(() => {
+    if (diagnosticsRefreshPromise === run) diagnosticsRefreshPromise = undefined;
+  });
+  return run;
+}
+
+diagnosticsMenu.addEventListener("toggle", () => {
+  if (diagnosticsMenu.open) {
+    void refreshDiagnosticsPopover();
+  }
+});
+diagnosticsRefreshBtn.addEventListener("click", () => {
+  void refreshDiagnosticsPopover();
+});
+diagnosticsCopyBtn.addEventListener("click", () => {
+  void (async () => {
+    if (!lastDiagnosticsReport) await refreshDiagnosticsPopover();
+    if (!lastDiagnosticsReport) return;
+    const payload = JSON.stringify(lastDiagnosticsReport, null, 2);
+    try {
+      await navigator.clipboard.writeText(payload);
+      toast("Copied sanitized diagnostics JSON.");
+    } catch {
+      toast("Clipboard copy unavailable — select text in the Diagnostics panel.");
+    }
+  })();
+});
+document.addEventListener("pointerdown", (event) => {
+  if (storageMenu.open && !storageMenu.contains(event.target as Node)) storageMenu.open = false;
+  if (diagnosticsMenu.open && !diagnosticsMenu.contains(event.target as Node)) diagnosticsMenu.open = false;
+});
+storageRefreshBtn.addEventListener("click", () => {
+  setStorageNote("");
+  void refreshStoragePopover();
+});
+cvmfsBudgetSelect.addEventListener("change", () => {
+  const preset = cvmfsBudgetSelect.value as CacheBudgetPreset;
+  cvmfsBudgetSelect.disabled = true;
+  void (async () => {
+    setCvmfsBudgetPreset(preset);
+    if (preset === "unlimited") {
+      setStorageNote("Budget saved: unlimited.");
+    } else {
+      try {
+        const res = await pruneCvmfsDiskCache(repository, activeDiskCache);
+        setStorageNote(
+          res.evictedCount > 0
+            ? `Budget saved. Pruned ${res.evictedCount} object(s) (${formatSize(res.evictedBytes)}).`
+            : "Budget saved. Cache is within budget.",
+        );
+      } catch (err) {
+        setStorageNote(`Budget saved, but prune failed: ${errorText(err)}`);
+      }
+    }
+    await refreshStoragePopover();
+  })().finally(() => {
+    cvmfsBudgetSelect.disabled = false;
+  });
+});
+containerSourceSelect.addEventListener("change", () => {
+  const mode = containerSourceSelect.value as ContainerSourceMode;
+  setContainerSourceMode(mode);
+  runtime?.setContainerSource(mode);
+  setStorageNote(
+    mode === "auto"
+      ? "Newly prepared containers will stream .simg archives (falling back to CVMFS)."
+      : "Newly prepared containers will use signed CVMFS.",
+  );
+  void refreshStoragePopover();
+});
+storagePruneBtn.addEventListener("click", () => {
+  storagePruneBtn.disabled = true;
+  void (async () => {
+    const res = await pruneCvmfsDiskCache(repository, activeDiskCache);
+    setStorageNote(
+      res.evictedCount > 0
+        ? `Pruned ${res.evictedCount} object(s) (${formatSize(res.evictedBytes)}).`
+        : "CVMFS cache is already within budget.",
+    );
+    await refreshStoragePopover();
+  })().catch((err) => setStorageNote(`Prune failed: ${errorText(err)}`))
+    .finally(() => { storagePruneBtn.disabled = false; });
+});
+storageClearCvmfsBtn.addEventListener("click", async () => {
+  if (!await ask("Clear cached CVMFS objects in IndexedDB? Your /data files are unaffected.", { confirm: "Clear CVMFS cache", cancel: "Cancel", danger: true })) return;
+  storageClearCvmfsBtn.disabled = true;
+  try {
+    await clearCvmfsDiskCache(repository, activeDiskCache);
+    setStorageNote("Cleared CVMFS cache.");
+    await refreshStoragePopover();
+  } catch (err) {
+    setStorageNote(`Clear CVMFS failed: ${errorText(err)}`);
+  } finally {
+    storageClearCvmfsBtn.disabled = false;
+  }
+});
+storageClearMlBtn.addEventListener("click", async () => {
+  if (!await ask("Clear cached browser ML / ONNX models (lmlite-onnx-models & transformers-cache)? Your /data files and CVMFS cache are unaffected.", { confirm: "Clear ML cache", cancel: "Cancel", danger: true })) return;
+  storageClearMlBtn.disabled = true;
+  try {
+    await clearMlModelCache();
+    setStorageNote("Cleared ML model cache.");
+    await refreshStoragePopover();
+  } catch (err) {
+    setStorageNote(`Clear ML cache failed: ${errorText(err)}`);
+  } finally {
+    storageClearMlBtn.disabled = false;
+  }
+});
+storageClearOpfsBtn.addEventListener("click", async () => {
+  if (!await ask("Delete all persisted /data files from browser OPFS storage? Open in-memory files stay until reload.", { confirm: "Clear OPFS data", cancel: "Cancel", danger: true })) return;
+  storageClearOpfsBtn.disabled = true;
+  try {
+    await opfs.clearStored();
+    syncPersistUi();
+    setStorageNote("Cleared persisted OPFS /data.");
+    await refreshStoragePopover();
+  } catch (err) {
+    setStorageNote(`Clear OPFS failed: ${errorText(err)}`);
+  } finally {
+    storageClearOpfsBtn.disabled = false;
+  }
+});
+
+function syncPersistUi(): void {
+  const st = opfs.state();
+  const lockFree = opfs.writerLockAvailable();
+  persistCheckbox.checked = st === "writing";
+  persistReloadBtn.hidden = !lockFree;
+  storageLockBannerEl.hidden = !lockFree;
+  if (st === "readonly") {
+    persistNote.hidden = false;
+    persistNote.textContent = lockFree
+      ? "read-only · write lock available"
+      : "read-only (not saving in this tab)";
+  } else if (st === "error") {
+    persistNote.hidden = false;
+    persistNote.textContent = "OPFS error (not saving)";
+  } else {
+    persistNote.hidden = true;
+    persistNote.textContent = "";
+  }
+}
+
+// Keep the header toggle disabled until initOnStartup() finishes restoring/locking.
+persistCheckbox.disabled = true;
+if (!isOpfsSupported()) {
+  persistCheckbox.title = "Origin Private File System (OPFS) is unavailable in this browser";
+} else {
+  persistCheckbox.addEventListener("change", () => {
+    const want = persistCheckbox.checked;
+    persistCheckbox.disabled = true;
+    void (async () => {
+      if (want) {
+        await opfs.enableAndSync();
+        await refresh();
+      } else {
+        await opfs.disable();
+      }
+      syncPersistUi();
+    })().catch((error) => {
+      toast(`Persistence toggle failed: ${errorText(error)}`);
+      syncPersistUi();
+    }).finally(() => {
+      persistCheckbox.disabled = false;
+    });
+  });
+}
 
 function appendLog(message: string): void {
   log.textContent = ((log.textContent ?? "") + message).slice(-20_000);
@@ -58,15 +610,17 @@ const tabPanels = $("#tab-panels");
 const PREVIEW = /\.(md|markdown|csv|tsv|html?|json)$/i;
 
 function activate(path: string): void {
+  const previous = activeTab;
   activeTab = path || undefined;
   for (const [key, entry] of tabs) {
     const active = key === path;
     entry.tab.setAttribute("aria-selected", String(active));
     entry.panel.hidden = !active;
     if (active) entry.view.shown?.();
+    else if (key === previous) entry.view.hidden?.();
   }
   $("#no-tabs").hidden = tabs.size > 0;
-  explorer.highlight(activeTab);
+  explorer.highlight(activeTab && !activeTab.startsWith("\0") ? activeTab : undefined);
 }
 
 function closeTab(path: string): void {
@@ -75,6 +629,7 @@ function closeTab(path: string): void {
   kernels.get(path)?.shutdown();
   kernels.delete(path);
   entry.view.dispose?.();
+  if (path === DISPLAY_TAB) display = undefined;
   entry.tab.remove();
   entry.panel.remove();
   tabs.delete(path);
@@ -137,6 +692,7 @@ async function openFile(path: string, mode?: "edit" | "view", focus = false): Pr
   let view: View & { save?: () => void };
   if (isNotebook) {
     try {
+      const { notebookView } = await import("./notebook.ts");
       view = notebookView(bytes, {
         kernel: (restart) => notebookKernel(path, restart),
         kernelBuild: () => kernels.get(path)?.build ?? selectedBuild,
@@ -257,34 +813,69 @@ function openWeb(port: number, path = "/"): void {
   activate(key);
 }
 
-// Graphical apps: the X screen in a Display tab.
+// Graphical apps: the X screen in a Display tab (non-colliding internal key).
 
-const DISPLAY_TAB = "display";
-/** Where to read the X server (the desktop's guest image): this deployment's copy, else the published one. */
-const X_IMAGES = [
-  new URL(`${import.meta.env.BASE_URL}images/neurodesktop.erofs`, document.baseURI).href,
-  "https://neurodesk.github.io/neurodesktop.wasm/images/neurodesktop.erofs",
+const DISPLAY_TAB = "\0display";
+/** Where to read the X server (the desktop's guest image): this deployment's images dir, else the published one. */
+const X_IMAGE_BASES = [
+  new URL(`${import.meta.env.BASE_URL}images/`, document.baseURI).href,
+  "https://neurodesk.github.io/neurodesktop.wasm/images/",
 ];
 const displayWanted = new URLSearchParams(location.search).get("gui") !== "0";
 let display: DisplayView | undefined;
+let openingDisplay: Promise<DisplayView | undefined> | undefined;
 let knownWindows = new Set<string>();
 
-function openDisplay(): DisplayView | undefined {
-  const x = runtime?.display;
-  if (!runtime || !x) return undefined;
-  if (!display || !tabs.has(DISPLAY_TAB)) {
-    const view = displayView(runtime.kernel as WorkerKernel, x, (windows) => {
+// Computes initial virtio-gpu dimensions without statically importing `src/display.ts`
+// (which depends on `unkernel/web` input helpers and stays in the lazy display-tab chunk).
+function initialDisplaySize(): { width: number; height: number } {
+  const width = Math.max(1, tabPanels.clientWidth);
+  const height = Math.max(1, tabPanels.clientHeight);
+  const cap = Math.min(1440 / width, 900 / height);
+  const scale = Math.min(1, cap);
+  return {
+    width: Math.max(640, Math.round(width * scale)),
+    height: Math.max(480, Math.round(height * scale)),
+  };
+}
+
+async function openDisplay(): Promise<DisplayView | undefined> {
+  if (!runtime?.hasDisplay) return undefined;
+  if (display && tabs.has(DISPLAY_TAB)) {
+    activate(DISPLAY_TAB);
+    return display;
+  }
+  if (openingDisplay) return openingDisplay;
+  const currentRuntime = runtime;
+  openingDisplay = (async () => {
+    const [{ displayView }, x] = await Promise.all([
+      import("./display-tab.ts"),
+      currentRuntime.xserver(),
+    ]);
+    if (runtime !== currentRuntime) return undefined;
+    if (display && tabs.has(DISPLAY_TAB)) {
+      activate(DISPLAY_TAB);
+      return display;
+    }
+    const view = displayView(currentRuntime.kernel as WorkerKernel, x, (windows) => {
       const fresh = windows.filter((window) => !knownWindows.has(window.id));
       knownWindows = new Set(windows.map((window) => window.id));
       if (fresh.length && activeTab !== DISPLAY_TAB) {
-        toast(`${fresh[0].title || "A window"} opened on the display.`, "info", { label: "Show", run: () => openDisplay() });
+        toast(`${fresh[0].title || "A window"} opened on the display.`, "info", {
+          label: "Show",
+          run: () => void openDisplay(),
+        });
       }
     });
     display = view;
     const tab = document.createElement("div");
     tab.className = "tab";
     tab.role = "tab";
-    const label = button("▣ Display", "The X display of graphical apps (DISPLAY=:0 in every container)", () => activate(DISPLAY_TAB));
+    const label = button(
+      "▣ Display",
+      "The X display of graphical apps (DISPLAY=:0 in every container)",
+      () => activate(DISPLAY_TAB),
+    );
     label.className = "tab-label";
     const close = button("×", "Close (apps keep running)", () => closeTab(DISPLAY_TAB));
     close.className = "tab-close";
@@ -292,46 +883,73 @@ function openDisplay(): DisplayView | undefined {
     tabBar.append(tab);
     tabPanels.append(view.element);
     tabs.set(DISPLAY_TAB, { path: DISPLAY_TAB, tab, panel: view.element, view });
-  }
-  activate(DISPLAY_TAB);
-  return display;
+    activate(DISPLAY_TAB);
+    return view;
+  })().finally(() => {
+    openingDisplay = undefined;
+  });
+  return openingDisplay;
 }
 
 async function startDisplay(): Promise<void> {
-  const view = openDisplay();
-  if (!view || !runtime?.display) return;
-  if (runtime.display.running) return;
-  view.status("Starting the X server…");
+  if (!runtime?.hasDisplay) return;
+  let view: DisplayView | undefined;
   try {
-    await runtime.display.start();
+    view = await openDisplay();
+    if (!view || !runtime?.hasDisplay) return;
+    const x = await runtime.xserver();
+    if (x.running) return;
+    view.status("Starting the X server…");
+    await x.start();
     view.status("");
   } catch (error) {
-    view.status(`The X server failed: ${errorText(error)}`);
-    appendLog(`${errorText(error)}\n`);
+    const msg = errorText(error);
+    view?.status(`The X server failed: ${msg}`);
+    if (!view) toast(`The X server failed: ${msg}`);
+    appendLog(`${msg}\n`);
   }
 }
 
-async function launchApp(build: string, label: string, command: string): Promise<void> {
-  if (!runtime) return;
-  const view = openDisplay();
-  view?.status(runtime.display?.running ? `Starting ${label}…` : "Starting the X server…");
+async function launchApp(build: string, label: string, exec: string, args: string[]): Promise<void> {
+  if (!runtime?.hasDisplay) return;
+  let view: DisplayView | undefined;
+  let settled = false;
   try {
-    const started = runtime.launch(build, command);
-    void runtime.display?.start().then(() => view?.status(`Starting ${label}… The first start downloads it from CVMFS (see the counter at the top): large apps such as FSLeyes take 10 minutes or more.`), () => {});
+    view = await openDisplay();
+    if (!runtime?.hasDisplay) return;
+    const x = await runtime.xserver();
+    view?.status(x.running ? `Starting ${label}…` : "Starting the X server…");
+    const started = runtime.launch(build, exec, args);
+    void x.start().then(() => {
+      if (!settled) {
+        view?.status(
+          `Starting ${label}… The first start downloads it from CVMFS (see the counter at the top): large apps such as FSLeyes take 10 minutes or more.`,
+        );
+      }
+    }, () => {});
     const { exited } = await started;
     void exited.then((result) => {
+      settled = true;
       view?.status("");
       if (result.exitCode !== 0) {
         const detail = (result.stderr || result.stdout).trim().split("\n").slice(-6).join("\n");
         toast(`${label} exited with code ${result.exitCode}.${detail ? ` ${detail}` : ""}`);
-        appendLog(`$ ${command}\n${result.stdout}${result.stderr}[exit ${result.exitCode}]\n`);
+        const renderedCmd = args.length ? `${exec} ${args.join(" ")}` : exec;
+        appendLog(`$ ${renderedCmd}\n${result.stdout}${result.stderr}[exit ${result.exitCode}]\n`);
       }
-    }, (error) => toast(`${label}: ${errorText(error)}`));
+    }, (error) => {
+      settled = true;
+      toast(`${label}: ${errorText(error)}`);
+    });
   } catch (error) {
-    view?.status(`Could not start ${label}: ${errorText(error)}`);
-    toast(`Could not start ${label}: ${errorText(error)}`);
+    settled = true;
+    const msg = errorText(error);
+    view?.status(`Could not start ${label}: ${msg}`);
+    toast(`Could not start ${label}: ${msg}`);
   }
 }
+
+$("#show-display").addEventListener("click", () => void startDisplay());
 
 /** Shows a build's README, rendered as Markdown, in a tab. */
 async function openReadme(build: string): Promise<void> {
@@ -473,25 +1091,25 @@ $("#example").addEventListener("click", async (event) => {
 });
 
 const mountButton = $<HTMLButtonElement>("#mount");
-const picker = (window as unknown as { showDirectoryPicker?: (options: object) => Promise<FileSystemDirectoryHandle> }).showDirectoryPicker;
-if (!picker) {
+const localMounts = new LocalMounts({ workspace });
+if (localMounts.capability === "none") {
   mountButton.disabled = true;
-  mountButton.title = "This browser cannot share folders (try Chrome or Edge).";
+  mountButton.title = "This browser cannot share local folders.";
+} else if (localMounts.capability === "file-list") {
+  mountButton.title = "Mount a local folder (read-only snapshot; nothing is uploaded).";
+} else {
+  mountButton.title = "Mount a local folder into /data (read-only by default; Shift+click for read-write).";
 }
-async function mountHandle(handle: FileSystemDirectoryHandle): Promise<string> {
-  if (!runtime) throw new Error("Wait for the container runtime to start");
-  let name = handle.name.replace(/[^\w.+-]/g, "_") || "folder";
-  while (workspace.folders.has(name) || workspace.memory.exists(`/${name}`)) name += "_";
-  const fs = new FolderFs(handle);
-  await runtime.mountFolder(name, fs);
-  workspace.folders.set(name, fs);
-  explorer.expand(name);
-  await refresh();
-  return name;
-}
-mountButton.addEventListener("click", async () => {
+mountButton.addEventListener("click", async (event) => {
   try {
-    await mountHandle(await picker!.call(window, { mode: "readwrite" }));
+    const mode = event.shiftKey && localMounts.capability === "fsa" ? "readwrite" : "read";
+    const mounted = await localMounts.mount(mode);
+    if (!mounted) return;
+    explorer.expand(mounted.name);
+    await refresh();
+    toast(
+      `Mounted /data/${mounted.name} (${mounted.kind === "file-list" ? "read-only snapshot" : mounted.access === "readwrite" ? "read-write" : "read-only"})`,
+    );
   } catch (error) {
     if (!(error instanceof DOMException && error.name === "AbortError")) toast(`Mount failed: ${errorText(error)}`);
   }
@@ -564,19 +1182,9 @@ $("#load-module").addEventListener("click", () => {
   if (shellMode !== "modules" || !shellTerminal.running) setShellMode("modules");
   typeInTerminal(`module load ${build.tool}/${build.version}\r`);
 });
-$("#show-display").addEventListener("click", () => void startDisplay());
-
-/** The display's size at boot: the tab area, as the Display tab will show it. */
-function displaySize(): { width: number; height: number } {
-  const area = tabPanels.getBoundingClientRect();
-  const scale = Math.min(1, 1440 / Math.max(1, area.width), 900 / Math.max(1, area.height));
-  return { width: Math.max(640, Math.round(area.width * scale)), height: Math.max(480, Math.round(area.height * scale)) };
-}
 
 // Container picker and tool panel.
 
-interface AppEntry { version: string; exec: string; apptainer_args?: string[] }
-interface AppInfo { description?: string; categories?: string[]; citation?: string; apps?: Record<string, AppEntry> }
 let catalogue = new Map<string, Build[]>();
 let apps: Record<string, AppInfo> = {};
 let selectedTool: string | undefined;
@@ -612,9 +1220,12 @@ function renderToolList(): void {
 }
 search.addEventListener("input", renderToolList);
 
+let toolSelectGen = 0;
+
 async function selectTool(tool: string, build?: string): Promise<void> {
   const builds = catalogue.get(tool);
   if (!builds) return;
+  const gen = ++toolSelectGen;
   selectedTool = tool;
   history.replaceState(null, "", `?container=${encodeURIComponent(tool)}`);
   renderToolList();
@@ -623,38 +1234,66 @@ async function selectTool(tool: string, build?: string): Promise<void> {
   const info = apps[`${tool}_arm64`];
   $("#tool-description").textContent = info?.description?.replace(/\s+/g, " ").slice(0, 600) ?? "";
   buildSelect.replaceChildren(...builds.map((entry) => new Option(`${entry.version} · ${entry.date}`, entry.id)));
-  buildSelect.value = build && builds.some((entry) => entry.id === build) ? build : builds[0].id;
-  const descriptor = toolForms.get(tool);
-  form = descriptor ? toolForm(descriptor, updateRun) : undefined;
-  $("#tool-form").replaceChildren(...(form ? [form.element] : []));
-  runButton.hidden = !form;
-  output.hidden = true;
-  if (form) form.setFiles(await workspace.find(/./));
-  await selectBuild(buildSelect.value);
-}
+  const chosenBuild = build && builds.some((entry) => entry.id === build) ? build : builds[0].id;
+  buildSelect.value = chosenBuild;
+  // Start build selection immediately BEFORE awaiting file discovery so an older tool selection
+  // can never finish later and overwrite selectedBuild or a manual version change.
+  const buildPromise = selectBuild(chosenBuild);
 
-/** The graphical apps apps.json lists for `build`, as [label, exec]. */
-function guiApps(tool: string, build: string): [string, string][] {
-  const found: [string, string][] = [];
-  for (const [name, entry] of Object.entries(apps[`${tool}_arm64`]?.apps ?? {})) {
-    if (!entry.exec) continue;
-    // "fsleyesGUI-fsl_arm64 6.0.7.24" with the build date in `version`.
-    const match = /^(.*)-[^ ]*_arm64 (\S+)$/.exec(name);
-    if (!match) continue;
-    const [, label, version] = match;
-    if (build !== `${tool}_arm64_${version}_${entry.version}` && build !== `${tool}_${version}_arm64_${entry.version}`) continue;
-    found.push([label.replace(/\s*GUI$/, "") || entry.exec, entry.exec]);
+  const descriptors = toolForms.get(tool) ?? [];
+  const formHost = $("#tool-form");
+  formHost.replaceChildren();
+  let currentFiles: string[] = [];
+
+  const mountDescriptor = (idx: number) => {
+    const descriptor = descriptors[idx];
+    form = descriptor ? toolForm(descriptor, updateRun) : undefined;
+    const nodes: Node[] = [];
+    if (descriptors.length > 1) {
+      const pickerEl = document.createElement("select");
+      pickerEl.setAttribute("aria-label", "Tool form");
+      pickerEl.style.marginBottom = "8px";
+      descriptors.forEach((d, i) => pickerEl.add(new Option(d.name, String(i))));
+      pickerEl.value = String(idx);
+      pickerEl.addEventListener("change", () => mountDescriptor(Number(pickerEl.value)));
+      nodes.push(pickerEl);
+    }
+    if (form) {
+      form.setFiles(currentFiles);
+      nodes.push(form.element);
+    }
+    formHost.replaceChildren(...nodes);
+    runButton.hidden = !form;
+    updateRun();
+  };
+
+  output.hidden = true;
+  mountDescriptor(0);
+  if (descriptors.length > 0) {
+    const found = await workspace.find(/./);
+    if (gen !== toolSelectGen) return;
+    currentFiles = found;
+    if (form) form.setFiles(currentFiles);
   }
-  return found;
+  await buildPromise;
 }
 
 function renderGuiApps(build: string): void {
-  const list = selectedTool ? guiApps(selectedTool, build) : [];
-  $("#tool-apps").hidden = !list.length || !runtime?.display;
-  $("#apps").replaceChildren(...list.map(([label, exec]) => {
+  const list = selectedTool ? guiApps(apps, selectedTool, build) : [];
+  $("#tool-apps").hidden = !list.length || !runtime?.hasDisplay;
+  $("#apps").replaceChildren(...list.map(({ label, exec }) => {
     const chip = button(`▶ ${label}`, `Run ${exec} in /data on the Display tab`, () => {
-      const args = $<HTMLInputElement>("#app-args").value.trim();
-      void launchApp(build, label, args ? `${exec} ${args}` : exec);
+      const rawArgs = $<HTMLInputElement>("#app-args").value.trim();
+      let parsedArgs: string[] = [];
+      if (rawArgs) {
+        try {
+          parsedArgs = parseArgv(rawArgs);
+        } catch (error) {
+          toast(errorText(error));
+          return;
+        }
+      }
+      void launchApp(build, label, exec, parsedArgs);
     });
     chip.className = "launch";
     return chip;
@@ -663,6 +1302,7 @@ function renderGuiApps(build: string): void {
 
 async function selectBuild(build: string): Promise<void> {
   selectedBuild = build;
+  updateSaveArchiveButton();
   renderGuiApps(build);
   const commands = $("#commands");
   commands.replaceChildren();
@@ -675,7 +1315,10 @@ async function selectBuild(build: string): Promise<void> {
     return chip;
   }));
 }
-buildSelect.addEventListener("change", () => void selectBuild(buildSelect.value));
+  buildSelect.addEventListener("change", () => {
+    void selectBuild(buildSelect.value);
+    updateSaveArchiveButton();
+  });
 
 function updateRun(): void {
   let valid = false;
@@ -748,26 +1391,42 @@ function showTraffic(stats: TrafficStats): void {
 async function start(): Promise<void> {
   const started = performance.now();
   runtimeStatus.textContent = "Booting Linux and mounting CVMFS…";
+  let disk: DiskCache | undefined;
   try {
     const sqlite = await initSqlJs({ locateFile: () => sqliteWasm });
+    disk = await DiskCache.open(repository).catch(() => undefined);
+    activeDiskCache = disk;
+    const trackedFetch = countingFetch(showTraffic);
+    const appGpu = new URLSearchParams(location.search).get("appgpu") === "1";
     runtime = await ContainerRuntime.start({
       sqlite,
-      fetch: countingFetch(showTraffic),
+      fetch: trackedFetch,
       workspace: workspace.memory,
+      disk,
+      containerSource: getContainerSourceMode(),
       boot: (mounts) => bootContainerKernel({
         mounts,
         log: (message) => appendLog(`${message}\n`),
-        display: displayWanted ? displaySize() : undefined,
+        display: displayWanted ? initialDisplaySize() : undefined,
       }),
-      display: displayWanted ? { images: X_IMAGES, log: appendLog, appGpu: new URLSearchParams(location.search).get("appgpu") === "1" } : undefined,
+      display: displayWanted
+        ? { images: X_IMAGE_BASES, fetch: trackedFetch, log: appendLog, appGpu }
+        : undefined,
     });
-    $<HTMLButtonElement>("#show-display").hidden = !runtime.display;
+    $<HTMLButtonElement>("#show-display").hidden = !runtime.hasDisplay;
+    await localMounts.attachRuntime(runtime);
     [catalogue] = await Promise.all([runtime.tools(), loadApps()]);
     $("#tool-count").textContent = `· ${catalogue.size} tools`;
     search.disabled = false;
     $<HTMLButtonElement>("#restart").disabled = false;
     renderToolList();
-    runtimeStatus.textContent = `Ready · CVMFS revision ${runtime.cvmfs.snapshot.revision} · ${((performance.now() - started) / 1000).toFixed(1)} s`;
+    const elapsed = ((performance.now() - started) / 1000).toFixed(1);
+    const laggingRev = runtime.cvmfs.laggingMirrors[0]?.revision;
+    runtimeStatus.textContent = runtime.cvmfs.mode === "offline"
+      ? `Offline (cached CVMFS r${runtime.cvmfs.snapshot.revision}) · ${elapsed} s`
+      : runtime.cvmfs.mode === "cached-lagging"
+        ? `Cached CVMFS r${runtime.cvmfs.snapshot.revision} (mirrors at r${laggingRev ?? "?"}) · ${elapsed} s`
+        : `Ready · CVMFS revision ${runtime.cvmfs.snapshot.revision} · ${elapsed} s`;
     runtimeStatus.classList.add("ready");
     // Ports open at start-up belong to the base system, not to a container.
     for (const port of await runtime.listeningPorts().catch(() => [])) knownPorts.add(port);
@@ -775,6 +1434,8 @@ async function start(): Promise<void> {
     const wanted = new URLSearchParams(location.search).get("container") ?? "niimath";
     await selectTool(catalogue.has(wanted) ? wanted : catalogue.keys().next().value!);
   } catch (error) {
+    if (activeDiskCache === disk) activeDiskCache = undefined;
+    disk?.close();
     runtimeStatus.textContent = `Failed: ${errorText(error)}`;
     runtimeStatus.classList.add("failed");
     appendLog(`\n${errorText(error)}\n`);
@@ -783,5 +1444,25 @@ async function start(): Promise<void> {
 
 activate("");
 void startGuestProxy();
-void refresh();
-void start();
+void (async () => {
+  await opfs.initOnStartup({
+    onProgress: (msg) => { runtimeStatus.textContent = msg; },
+  });
+  if (isOpfsSupported()) persistCheckbox.disabled = false;
+  syncPersistUi();
+  await refresh();
+  const skipBoot =
+    new URLSearchParams(location.search).get("noboot") === "1" ||
+    (() => {
+      try {
+        return sessionStorage.getItem("neurodesk.noboot") === "1";
+      } catch {
+        return false;
+      }
+    })();
+  if (skipBoot) {
+    runtimeStatus.textContent = "Workspace restored (VM boot deferred)";
+    return;
+  }
+  await start();
+})();

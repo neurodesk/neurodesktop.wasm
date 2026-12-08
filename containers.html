@@ -9,6 +9,66 @@
     <header>
       <h1>Containers</h1>
       <span class="header-status">
+        <label class="persist-toggle" title="Persist /data files in browser OPFS across reloads and views (Containers, VS Code, JupyterLite)">
+          <input id="persist-data" type="checkbox" disabled>
+          <span>Persist /data</span>
+        </label>
+        <span id="persist-note" class="muted" hidden></span>
+        <button id="persist-reload" class="persist-reload" type="button" hidden title="Another tab released the /data OPFS write lock. Reload to take ownership and resume saving.">Reload &amp; Take Lock</button>
+        <details id="storage-menu" class="storage-menu">
+          <summary>Storage</summary>
+          <div class="storage-popover">
+            <div id="storage-lock-banner" class="storage-lock-banner" hidden>
+              <span>Another tab closed — /data write lock is free.</span>
+              <button id="storage-reload-lock" type="button">Reload &amp; Take Lock</button>
+            </div>
+            <div id="storage-summary" class="muted">Loading storage stats…</div>
+            <label class="storage-row">
+              <span>CVMFS budget</span>
+              <select id="cvmfs-budget">
+                <option value="auto">Auto (50% quota, ≥1 GiB)</option>
+                <option value="1g">1 GiB</option>
+                <option value="4g">4 GiB</option>
+                <option value="unlimited">Unlimited</option>
+              </select>
+            </label>
+            <label class="storage-row">
+              <span>Container source</span>
+              <select id="container-source" title="Applies to newly prepared unsaved container builds (locally saved .simg images are always preferred)">
+                <option value="cvmfs">CVMFS (default; saved .simg used first)</option>
+                <option value="auto">Stream .simg → CVMFS (new builds)</option>
+              </select>
+            </label>
+            <div class="storage-actions">
+              <button id="storage-refresh" type="button">Refresh</button>
+              <button id="storage-prune" type="button">Prune CVMFS</button>
+              <button id="storage-clear-cvmfs" type="button">Clear CVMFS</button>
+              <button id="storage-clear-ml" type="button">Clear ML Cache</button>
+              <button id="storage-clear-opfs" type="button">Clear /data OPFS</button>
+            </div>
+            <div id="storage-note" class="muted" hidden></div>
+            <div class="storage-saved-head">
+              <strong>/data Space Breakdown</strong>
+              <span id="storage-usage-total" class="muted"></span>
+            </div>
+            <div id="storage-usage-list" class="storage-saved-list"></div>
+            <div class="storage-saved-head">
+              <strong>Saved container images</strong>
+              <span class="muted">Used on next prepare</span>
+            </div>
+            <div id="storage-saved-list" class="storage-saved-list"></div>
+          </div>
+        </details>
+        <details id="diagnostics-menu" class="storage-menu">
+          <summary>Diagnostics</summary>
+          <div class="storage-popover">
+            <div class="storage-actions">
+              <button id="diagnostics-refresh" type="button">Refresh</button>
+              <button id="diagnostics-copy" type="button">Copy JSON</button>
+            </div>
+            <pre id="diagnostics-output" class="muted">Expand to inspect isolation, WebGPU, CVMFS, and cache status.</pre>
+          </div>
+        </details>
         <span id="traffic" hidden></span>
         <span id="runtime" role="status">Starting…</span>
       </span>
@@ -61,10 +121,12 @@
           <div class="section-head">
             <h2 id="tool-name"></h2>
             <span class="tool-actions">
+              <button id="save-archive" type="button" title="Save this build's .simg container image locally in browser OPFS (used on next container prepare)">Save locally</button>
               <button id="load-module" type="button" title="Load this build in the Modules shell">Load module</button>
               <button id="readme" type="button" title="Show this build's README">README</button>
             </span>
           </div>
+          <div id="save-archive-progress" class="muted" hidden></div>
           <select id="build" aria-label="Build"></select>
           <p id="tool-description" class="muted"></p>
           <div id="tool-form"></div>

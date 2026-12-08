@@ -4,6 +4,10 @@ export const mountPath = `/cvmfs/${repository}`;
 export const mirrors = [
   `https://s1brisbane-cvmfs.openhtc.io/cvmfs/${repository}`,
   `https://s1perth-cvmfs.openhtc.io/cvmfs/${repository}`,
+  `https://s1fnal-cvmfs.openhtc.io/cvmfs/${repository}`,
+  `https://s1bnl-cvmfs.openhtc.io/cvmfs/${repository}`,
+  `https://s1nikhef-cvmfs.openhtc.io/cvmfs/${repository}`,
+  `https://s1ral-cvmfs.openhtc.io/cvmfs/${repository}`,
 ];
 
 // The Neurodesktop repository's public trust anchor.

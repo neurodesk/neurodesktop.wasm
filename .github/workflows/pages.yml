@@ -12,10 +12,14 @@ concurrency:
   group: github-pages
   cancel-in-progress: false
 
+env:
+  PLAYWRIGHT_VERSION: "1.65.3"
+  PYTEST_VERSION: "9.2.0"
+
 jobs:
   build:
     runs-on: ubuntu-24.04-arm
-    timeout-minutes: 20
+    timeout-minutes: 25
     permissions:
       contents: read
       pages: read
@@ -27,21 +31,108 @@ jobs:
         with:
           node-version: 24
           cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            jupyter/package-lock.json
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: jupyter/requirements.txt
       - run: npm ci
+      - name: Install JupyterLite build tools
+        run: |
+          npm --prefix jupyter ci
+          pip install -r jupyter/requirements.txt "playwright==${PLAYWRIGHT_VERSION}" "pytest==${PYTEST_VERSION}"
+      - name: Typecheck, unit tests, and E2E shard partition check
+        run: |
+          npm --prefix jupyter run check
+          npm run check
+          npm run smoke:memory-fs
+          npm run smoke:cache
+          npm run smoke:archive
+          npm run smoke:eeg
+          python scripts/check-e2e-shards.py
       - name: Build the arm64 guest
         run: sh guest/build.sh
+      - name: Cache lmLite self-hosted ML assets
+        uses: actions/cache@v4
+        with:
+          path: jupyter/.cache/lmlite
+          key: lmlite-assets-${{ hashFiles('scripts/lmlite-assets.json') }}
       - name: Build the static site
         run: |
           npm run build
-          test -s dist/images/neurodesktop.erofs
-          test -s dist/images/desktop-boot.json
+          node scripts/check-bundles.mjs
+          node --input-type=module <<'JS'
+          import { existsSync, readFileSync, statSync } from "node:fs";
+          const { version, imageId, size } = JSON.parse(readFileSync("dist/images/desktop-boot.json", "utf8"));
+          if (version !== 2 || !/^[0-9a-f]{64}$/.test(imageId) || size <= 0 ||
+              statSync(`dist/images/neurodesktop-${imageId}.erofs`).size !== size) {
+            throw new Error("Missing or invalid published desktop image");
+          }
+          if (!existsSync("dist/jupyter/lab/index.html")) {
+            throw new Error("Missing published JupyterLite Lab entry point");
+          }
+          for (const sw of ["dist/jupyter/service-worker.js", "dist/jupyter/build/service-worker.js"]) {
+            if (existsSync(sw)) throw new Error(`Unexpected JupyterLite service worker in dist: ${sw}`);
+          }
+          JS
       - uses: actions/configure-pages@v5
       - uses: actions/upload-pages-artifact@v4
         with:
           path: dist
 
-  deploy:
+  verify:
     needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [shard-a, shard-b, shard-c]
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Download actual github-pages deployment tarball
+        uses: actions/download-artifact@v4
+        with:
+          name: github-pages
+          path: pages-artifact
+      - name: Extract github-pages tarball into dist
+        run: |
+          rm -rf dist
+          mkdir -p dist
+          tar -xf pages-artifact/artifact.tar -C dist
+          test -f dist/images/desktop-boot.json
+          test -f dist/jupyter/lab/index.html
+      - uses: ./.github/actions/e2e-setup
+        with:
+          playwright-version: ${{ env.PLAYWRIGHT_VERSION }}
+          pytest-version: ${{ env.PYTEST_VERSION }}
+      - name: Run subpath isolation smoke (shard-a)
+        if: matrix.shard == 'shard-a'
+        run: python scripts/smoke-isolation.py
+      - name: Run hermetic Playwright smoke shard (${{ matrix.shard }}) on packaged dist
+        run: |
+          mkdir -p "test-artifacts/pages-verify-${{ matrix.shard }}"
+          python scripts/smoke-jupyter.py --skip-vm --shard "${{ matrix.shard }}" \
+            --trace-dir "test-artifacts/pages-verify-${{ matrix.shard }}" \
+            "--junitxml=test-artifacts/pages-verify-${{ matrix.shard }}/junit.xml"
+      - name: Upload failure trace and logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pages-verify-${{ matrix.shard }}-artifacts
+          path: test-artifacts/pages-verify-${{ matrix.shard }}
+          if-no-files-found: ignore
+          retention-days: 7
+
+  deploy:
+    needs: [build, verify]
     runs-on: ubuntu-24.04
     permissions:
       pages: write

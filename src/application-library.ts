@@ -1,7 +1,7 @@
 import type { ApplicationBuild, ApplicationCatalog } from "./applications.ts";
 import { arm64Build } from "./cvmfs/filesystem.ts";
 import { hasIndexedArchive, loadArchiveIndex } from "./archives/source.ts";
-import { archiveHosts, type Mirror } from "./archives/mirrors.ts";
+import { archiveHost, type Mirror } from "./archives/mirrors.ts";
 import type { ContainerDownloads, DownloadStatus } from "./container-downloads.ts";
 import { formatBytes } from "./transfers.ts";
 
@@ -253,10 +253,13 @@ export function setupApplicationLibrary(downloads: ContainerDownloads, openCache
     const status = downloads.status(build.id);
     const busy = downloads.running(build.id);
     if (mirrorBuild !== build.id) {
-      const previous = mirror.value;
       mirror.querySelector('option[value="Indexed"]')?.remove();
-      if (hasIndexedArchive(build.id)) { mirror.add(new Option("Static archive mirror", "Indexed"), 0); mirror.value = "Indexed"; }
-      else mirror.value = previous === "S3" ? "S3" : "Nectar";
+      const indexed = hasIndexedArchive(build.id);
+      if (indexed) { mirror.add(new Option("Static archive mirror", "Indexed"), 0); mirror.value = "Indexed"; }
+      else mirror.value = "S3";
+      // S3 is the only direct mirror, so the choice only appears beside a static index.
+      mirror.hidden = !indexed;
+      for (const label of mirror.labels) label.hidden = !indexed;
       mirrorBuild = build.id;
     }
     if (status.mode === "stream" && status.mirror) mirror.value = status.mirror;
@@ -266,8 +269,7 @@ export function setupApplicationLibrary(downloads: ContainerDownloads, openCache
     detail.dataset.source = status.mode;
     mirror.disabled = busy || (status.mode === "local" || status.mode === "stream");
     filePicker.disabled = busy || (status.mode === "local" || status.mode === "stream");
-    $<HTMLAnchorElement>("apps-mirror-link").href = archiveHosts[mirror.value === "S3" ? "S3" : "Nectar"] + encodeURIComponent(build.id) + ".simg";
-    $("apps-mirror-link").textContent = "Download from " + (mirror.value === "S3" ? "S3" : "Nectar");
+    $<HTMLAnchorElement>("apps-mirror-link").href = archiveHost + encodeURIComponent(build.id) + ".simg";
     streamButton.hidden = (status.mode === "local" || status.mode === "stream") || status.saved;
     downloadButton.hidden = status.mode === "local";
     downloadButton.textContent = status.saved ? "Use saved archive" : "Save full archive";
@@ -475,7 +477,7 @@ export function setupApplicationLibrary(downloads: ContainerDownloads, openCache
       showNotice("download", status.build, {
         title: `Streaming ${display(status.build)}`, body: "Only the needed archive ranges are fetched.",
         actions: [
-          { label: "Save full archive", action: "download", primary: true, run: () => void downloads.start(status.build, "save", "Nectar") },
+          { label: "Save full archive", action: "download", primary: true, run: () => void downloads.start(status.build, "save", "S3") },
           { label: "Not now", action: "dismiss", run: () => dismissOffer(status.build, true) },
         ],
       });
@@ -563,7 +565,8 @@ export function setupApplicationLibrary(downloads: ContainerDownloads, openCache
         group.sort((a, b) => Number(runsHere(b)) - Number(runsHere(a))
           || b.date.localeCompare(a.date) || b.version.localeCompare(a.version, undefined, { numeric: true }));
         const arches = new Set(group.map(architectureOf));
-        const search = [name, ...group.flatMap(build => [build.version, build.id, ...build.launchers.map(l => l.label)]),
+        const search = [name, ...group.flatMap(build => [build.version, build.id, ...(build.categories ?? []),
+          ...build.launchers.map(l => l.label)]),
           ...(arches.has("arm64") ? ["arm64", "aarch64"] : []), ...(arches.has("x86_64") ? ["x86_64", "x86", "amd64", "x64"] : [])].join(" ").toLowerCase();
         return { name, builds: group, search };
       }).sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: "base", numeric: true }));

@@ -11,7 +11,14 @@
 
 const GUEST_PREFIX = new URL("guest/", self.registration.scope).pathname;
 const GUEST_PATH = /^([0-9a-f]{12})\/(\d{1,5})(\/.*)?$/;
-const HOP_HEADERS = new Set(["content-encoding", "content-length", "transfer-encoding", "connection", "keep-alive"]);
+const HOP_HEADERS = new Set([
+  "content-encoding",
+  "content-length",
+  "transfer-encoding",
+  "connection",
+  "keep-alive",
+  "service-worker-allowed",
+]);
 
 function guestTarget(url) {
   if (url.origin !== self.location.origin || !url.pathname.startsWith(GUEST_PREFIX)) return undefined;
@@ -22,6 +29,9 @@ function guestTarget(url) {
 function isolatedGuest(response, request) {
   if (request.mode !== "navigate" && request.destination !== "worker" && request.destination !== "sharedworker") return response;
   // A guest page inside an isolated parent must be isolated too.
+  // Note: browsers do not route subresource requests from opaque ("null") sandbox
+  // origins through a Service Worker, so on single-origin static hosting guest pages
+  // must stay on the app origin to load scripts, modules, and API calls via guest-proxy.js.
   const headers = new Headers(response.headers);
   headers.set("Cross-Origin-Opener-Policy", "same-origin");
   headers.set("Cross-Origin-Embedder-Policy", "require-corp");
@@ -31,7 +41,7 @@ function isolatedGuest(response, request) {
 async function guestPages() {
   const windows = await self.clients.matchAll({ type: "window", includeUncontrolled: true });
   const scope = new URL(self.registration.scope).pathname;
-  return windows.filter((client) => !guestTarget(new URL(client.url)) && new URL(client.url).pathname.startsWith(scope));
+  return windows.filter((client) => client.frameType === "top-level" && !guestTarget(new URL(client.url)) && new URL(client.url).pathname.startsWith(scope));
 }
 
 // Asks each page in turn. A page with guests answers at once, "mine" or

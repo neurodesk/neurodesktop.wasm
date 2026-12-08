@@ -1,16 +1,18 @@
-// Hosted alongside isolation.js. The real image stays available to any client
+// Hosted alongside isolation.js. The image stays available to any client
 // that has no controller, loses its service worker, or cannot read the bundle.
 const disks = new Map();
 self.addEventListener("message", event => {
   const m = event.data, port = event.ports[0];
   if (m?.type !== "desktop-stream" || !port) return;
   const base = new URL("images/", self.registration.scope);
-  if (!/^[0-9a-f]{64}$/.test(m.imageId) || !/^desktop-[0-9a-f]{64}\.boot$/.test(m.pack) ||
+  if ((m.version !== 1 && m.version !== 2) || !/^[0-9a-f]{64}$/.test(m.imageId) || !/^desktop-[0-9a-f]{64}\.boot$/.test(m.pack) ||
       !/^[a-f0-9-]{36}$/.test(m.session) || m.blockSize !== 16384 ||
       !Number.isSafeInteger(m.size) || m.size <= 0 || !Number.isSafeInteger(m.bytes) ||
       m.bytes <= 0 || m.bytes > Math.min(m.size, 256 * 1024 * 1024) || !Array.isArray(m.blocks)) return;
-  const url = new URL("neurodesktop.erofs?image=" + m.imageId, base);
-  const key = url.href + "&desktop=" + m.session;
+  const url = new URL(m.version === 2 ? `neurodesktop-${m.imageId}.erofs` : "neurodesktop.erofs?image=" + m.imageId, base);
+  const stream = new URL(url);
+  stream.searchParams.set("desktop", m.session);
+  const key = stream.href;
   const offsets = new Map();
   let size = 0;
   for (const id of m.blocks) {
@@ -92,7 +94,7 @@ self.addEventListener("message", event => {
     h.set("Content-Length", String(end - start + 1));
     return new Response(new Blob(parts), { status: 206, headers: h });
   });
-  port.postMessage({ ready: true });
+  port.postMessage({ ready: true, version: m.version });
   event.waitUntil((async () => {
     try {
       const pack = new URL(m.pack, base);

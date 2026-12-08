@@ -1,0 +1,50 @@
+{
+  "id": "dcm2niix",
+  "name": "dcm2niix",
+  "description": "DICOM to NIfTI converter with BIDS JSON sidecar generation (runs via WebAssembly when supported).",
+  "tool-version": "latest arm64 build",
+  "schema-version": "0.5",
+  "command-line": "dcm2niix [COMPRESS] [BIDS] [OUTDIR] [INPUT]",
+  "container-image": { "type": "neurodesk", "image": "dcm2niix" },
+  "inputs": [
+    {
+      "id": "input",
+      "name": "DICOM folder or file in /data",
+      "type": "File",
+      "value-key": "[INPUT]"
+    },
+    {
+      "id": "outdir",
+      "name": "Output directory in /data",
+      "type": "String",
+      "value-key": "[OUTDIR]",
+      "command-line-flag": "-o",
+      "optional": true,
+      "default-value": "nifti_out",
+      "output": true
+    },
+    {
+      "id": "compress",
+      "name": "Gzip output (.nii.gz)",
+      "type": "String",
+      "value-key": "[COMPRESS]",
+      "command-line-flag": "-z",
+      "optional": true,
+      "default-value": "y",
+      "value-choices": ["y", "n"]
+    },
+    {
+      "id": "bids",
+      "name": "BIDS JSON sidecar",
+      "type": "String",
+      "value-key": "[BIDS]",
+      "command-line-flag": "-b",
+      "optional": true,
+      "default-value": "y",
+      "value-choices": ["y", "n"]
+    }
+  ],
+  "output-files": [
+    { "id": "outdir", "name": "Output directory", "path-template": "[OUTDIR]", "kind": "dir" }
+  ]
+}

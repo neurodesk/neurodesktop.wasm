@@ -1,0 +1,112 @@
+import type { Workspace } from "../app/files.ts";
+
+export interface TutorialSpec {
+  id: string;
+  filename: string;
+  title: string;
+  description: string;
+  kernel: "neurodesk-python" | "python";
+}
+
+export const TUTORIALS: TutorialSpec[] = [
+  {
+    id: "niivue-niimath",
+    filename: "01_niivue_and_niimath.ipynb",
+    title: "NiiVue + niimath (WASM) Quickstart",
+    description: "Download MNI152, smooth it with WebAssembly niimath, and display a 2-layer interactive overlay inline.",
+    kernel: "neurodesk-python",
+  },
+  {
+    id: "modules-git",
+    filename: "02_modules_and_git_workflow.ipynb",
+    title: "Neurodesk Modules & Git Versioning",
+    description: "Load cross-container tools with `import module` / `%%bash` + version scripts and results with `git`.",
+    kernel: "neurodesk-python",
+  },
+  {
+    id: "openneuro-bids",
+    filename: "03_openneuro_bids_exploration.ipynb",
+    title: "OpenNeuro & BIDS with DataLad",
+    description: "Install an OpenNeuro BIDS dataset (`ds000001`), inspect participants.tsv, fetch an anatomical scan, and view it in NiiVue.",
+    kernel: "neurodesk-python",
+  },
+  {
+    id: "pipeline-qc",
+    filename: "04_pipeline_and_qc_workflow.ipynb",
+    title: "Visual Pipeline & QC Gallery Workflow",
+    description: "Generate a deterministic synthetic brain + aligned mask, smooth with niimath, inspect in QC Gallery with contour overlays, and export a shareable .neurodesk-pipeline.json draft.",
+    kernel: "neurodesk-python",
+  },
+  {
+    id: "eeg-bids",
+    filename: "05_eeg_bids_analysis.ipynb",
+    title: "EEG DSP, Welch PSD & BIDS Events (Pyodide)",
+    description: "Create a synthetic 10–20 BIDS EDF+ recording with 10 Hz alpha + 60 Hz line noise and *_events.tsv, verify Butterworth filtfilt & Welch PSD integrated power in SciPy, and inspect in the EEG Viewer.",
+    kernel: "python",
+  },
+  {
+    id: "browser-ml-lmlite",
+    filename: "06_browser_ml_lmlite.ipynb",
+    title: "In-Browser ONNX & ML with lmLite (Pyodide)",
+    description: "Run a local ONNX Runtime Web model on a synthetic 3D brain volume via lmLite (threaded WASM/WebGPU), save the output NIfTI straight to /data, and view inline with NiiVue.",
+    kernel: "python",
+  },
+  {
+    id: "bids-cohort-qc-group",
+    filename: "07_bids_cohort_qc_group.ipynb",
+    title: "BIDS Cohort QC & Group ROI Summary (Pyodide)",
+    description: "Build a deterministic offline 3-subject BIDS dataset with participants.tsv, aligned masks, and committed qc_ratings.tsv, then aggregate ROI stats and run group comparisons in SciPy.",
+    kernel: "python",
+  },
+  {
+    id: "fmri-qc-clusters",
+    filename: "08_fmri_qc_and_clusters.ipynb",
+    title: "4D fMRI QC (tSNR/DVARS) & Stat-Map Cluster Peaks (Pyodide)",
+    description: "Create a synthetic 4D BOLD fMRI run with a motion spike + a 3D z-statistic activation map, compute foreground tSNR/DVARS and 26-connected SciPy cluster peaks offline, and open both in NiiVue or Cohort 4D QC.",
+    kernel: "python",
+  },
+  {
+    id: "motion-fd-cluster-rois",
+    filename: "09_motion_fd_and_cluster_rois.ipynb",
+    title: "6-DOF Head Motion (Power FD) & Cluster ROI Masks (Pyodide)",
+    description: "Generate a synthetic 4D BOLD + MCFLIRT .par motion file + 3D z-stat map, compute Power (2012) Framewise Displacement scrubbing and INT16 cluster-mask ROI time-series offline with zero VM boot.",
+    kernel: "python",
+  },
+  {
+    id: "bids-health-ersp-scrub",
+    filename: "10_bids_validation_and_ersp_qc.ipynb",
+    title: "BIDS Health, EEG BAD_* / ERSP & SPM Motion Scrubbing (Pyodide)",
+    description: "Build a deterministic offline BIDS dataset with synthetic EDF+ alpha-ERD + BAD_muscle annotations and 4D BOLD + SPM rp_*.txt motion spikes, verify BAD_* exclusion & ERSP dB spectrograms in SciPy, and export BIDS motion_outlier00 scrub confounds.",
+    kernel: "python",
+  },
+  {
+    id: "seed-connectivity-group-stats",
+    filename: "11_seed_connectivity_and_group_stats.ipynb",
+    title: "Seed-Based fMRI Connectivity & Group FDR Statistics (Pyodide)",
+    description: "Generate a synthetic 4D resting-state BOLD volume + MCFLIRT .par motion spikes, compute Power-FD scrubbed seed Pearson r / Fisher-z stat-map NIfTI, and run 10-subject Welch t, Mann-Whitney U, Hedges' g & Benjamini-Hochberg FDR in Pyodide (zero VM boot or external data downloads).",
+    kernel: "python",
+  },
+];
+
+/**
+ * Writes the selected tutorial notebook into `/data/tutorials/<filename>` (or
+ * `/data/neurodesk_tutorials/` if a local folder named `tutorials` is mounted).
+ * If the tutorial already exists, preserves user edits and returns its path unchanged.
+ * Notebook cell bodies are lazy-loaded from `./tutorials-data.ts` to keep initial JS small.
+ */
+export async function installTutorialNotebook(workspace: Workspace, id: string): Promise<string> {
+  const spec = TUTORIALS.find((t) => t.id === id);
+  if (!spec) throw new Error(`Unknown tutorial: ${id}`);
+  const dir = workspace.folders.has("tutorials") ? "neurodesk_tutorials" : "tutorials";
+  if (!(await workspace.exists(dir))) {
+    await workspace.mkdir(dir);
+  }
+  const dest = `${dir}/${spec.filename}`;
+  if (await workspace.exists(dest)) {
+    return dest;
+  }
+  const { tutorialNotebook } = await import("./tutorials-data.ts");
+  const nb = tutorialNotebook(spec.id);
+  await workspace.write(dest, new TextEncoder().encode(JSON.stringify(nb, null, 2)));
+  return dest;
+}

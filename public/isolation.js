@@ -1,20 +1,305 @@
 importScripts("./desktop-stream.js");
 importScripts("./guest-proxy.js");
 // GitHub Pages cannot set custom response headers. Isolate this app's own
-// responses so Unkernel can share Wasm memory between its CPU workers.
+// responses so Unkernel can share Wasm memory between its CPU workers, and
+// cache-first ONLY immutable content-hashed Vite assets under `<scope>assets/`.
+const ASSET_CACHE_PREFIX = "neurodesk-vite-assets-";
+const ASSET_CACHE_NAME = `${ASSET_CACHE_PREFIX}v1`;
+const MAX_ASSET_CACHE_ENTRIES = 120;
+// Version-pinned, immutable Pyodide runtime & wheels on jsDelivr CDN.
+// Populated strictly on demand (when a user starts Pyodide); never prefetched.
+// Bucketed by Pyodide version (`neurodesk-pyodide-runtime-<version>`) so upgrading
+// Pyodide automatically purges older versions.
+const PYODIDE_CACHE_PREFIX = "neurodesk-pyodide-runtime-";
+const MAX_PYODIDE_CACHE_ENTRIES = 120;
+const PYODIDE_CDN_ORIGIN = "https://cdn.jsdelivr.net";
+// Single-segment flat basenames with known Pyodide runtime/wheel extensions only
+// (no nested paths, no percent-encoded separators, no HTML).
+const PYODIDE_PATH_RE =
+  /^\/pyodide\/(v\d+\.\d+\.\d+(?:-[A-Za-z0-9.-]+)?)\/full\/([A-Za-z0-9._-]+\.(?:mjs|js|wasm|json|zip|whl|so|data|tar))$/;
+const PYODIDE_CORE_BASENAMES = new Set([
+  "pyodide.mjs",
+  "pyodide.asm.js",
+  "pyodide.asm.wasm",
+  "python_stdlib.zip",
+  "pyodide-lock.json",
+]);
+
+let pyodideCacheGen = 0;
+let assetWriteChain = Promise.resolve();
+let pyodideWriteChain = Promise.resolve();
+
 self.addEventListener("install", event => event.waitUntil(self.skipWaiting()));
-self.addEventListener("activate", event => event.waitUntil(self.clients.claim()));
+self.addEventListener("activate", event => {
+  event.waitUntil((async () => {
+    try {
+      const names = await caches.keys();
+      await Promise.all(
+        names
+          .filter(
+            n =>
+              (n.startsWith(ASSET_CACHE_PREFIX) && n !== ASSET_CACHE_NAME) ||
+              // Retire unversioned legacy v1 bucket name if present.
+              n === `${PYODIDE_CACHE_PREFIX}v1`,
+          )
+          .map(n => caches.delete(n)),
+      );
+    } catch {}
+    await self.clients.claim();
+  })());
+});
+
+self.addEventListener("message", event => {
+  if (event.data?.type !== "neurodesk:clear-pyodide-cache") return;
+  const replyPort = event.ports?.[0];
+  // Bump generation synchronously so any in-flight Pyodide fetch that started
+  // before this clear CANNOT repopulate the cache after deletion.
+  pyodideCacheGen++;
+  const task = (pyodideWriteChain = pyodideWriteChain
+    .catch(() => {})
+    .then(async () => {
+      try {
+        const names = (await caches.keys()).filter(n => n.startsWith(PYODIDE_CACHE_PREFIX));
+        await Promise.all(names.map(n => caches.delete(n)));
+      } catch {}
+    })
+    .finally(() => {
+      try {
+        replyPort?.postMessage({ ok: true });
+      } catch {}
+    }));
+  event.waitUntil(task);
+});
+
+function isCacheableHashedAsset(request, url) {
+  if (request.method !== "GET") return false;
+  if (request.mode === "navigate") return false;
+  if (url.origin !== self.location.origin) return false;
+  if (url.search) return false;
+  if (request.headers.has("range")) return false;
+  const assetsPrefix = new URL("assets/", self.registration.scope).pathname;
+  if (!url.pathname.startsWith(assetsPrefix)) return false;
+  const rel = url.pathname.slice(assetsPrefix.length);
+  return Boolean(rel && !rel.includes("/") && !rel.endsWith(".html"));
+}
+
+function matchCacheablePyodideAsset(request, url) {
+  if (request.method !== "GET") return null;
+  if (request.mode !== "cors") return null;
+  if (request.credentials === "include") return null;
+  if (url.origin !== PYODIDE_CDN_ORIGIN) return null;
+  if (url.search) return null;
+  if (request.headers.has("range")) return null;
+  const m = PYODIDE_PATH_RE.exec(url.pathname);
+  if (!m) return null;
+  return { version: m[1], basename: m[2] };
+}
+
+function withIsolationHeaders(response) {
+  if (response.type === "opaqueredirect" || response.status === 0) return response;
+  const headers = new Headers(response.headers);
+  headers.set("Cross-Origin-Opener-Policy", "same-origin");
+  headers.set("Cross-Origin-Embedder-Policy", "require-corp");
+  return new Response(response.body, {
+    status: response.status,
+    statusText: response.statusText,
+    headers,
+  });
+}
+
+function putBoundedAsset(request, response) {
+  assetWriteChain = assetWriteChain
+    .catch(() => {})
+    .then(async () => {
+      try {
+        const cache = await caches.open(ASSET_CACHE_NAME);
+        await cache.put(request, response);
+        const keys = await cache.keys();
+        if (keys.length > MAX_ASSET_CACHE_ENTRIES) {
+          const excess = keys.length - MAX_ASSET_CACHE_ENTRIES;
+          for (let i = 0; i < excess; i++) {
+            await cache.delete(keys[i]);
+          }
+        }
+      } catch {
+        // Never fail a fetch on storage quota errors.
+      }
+    });
+  return assetWriteChain;
+}
+
+function parsePyodideSemver(ver) {
+  const m = /^v(\d+)\.(\d+)\.(\d+)(?:-([A-Za-z0-9.-]+))?$/.exec(ver);
+  if (!m) return null;
+  return { major: BigInt(m[1]), minor: BigInt(m[2]), patch: BigInt(m[3]), pre: m[4] || "" };
+}
+
+function comparePrerelease(a, b) {
+  const aParts = a.split(".");
+  const bParts = b.split(".");
+  const len = Math.max(aParts.length, bParts.length);
+  for (let i = 0; i < len; i++) {
+    if (i >= aParts.length) return -1;
+    if (i >= bParts.length) return 1;
+    const ap = aParts[i];
+    const bp = bParts[i];
+    if (ap === bp) continue;
+    const aNum = /^\d+$/.test(ap);
+    const bNum = /^\d+$/.test(bp);
+    if (aNum && bNum) {
+      const da = BigInt(ap);
+      const db = BigInt(bp);
+      if (da !== db) return da < db ? -1 : 1;
+      continue;
+    }
+    // SemVer 2.0.0: numeric identifiers always have lower precedence than non-numeric.
+    if (aNum) return -1;
+    if (bNum) return 1;
+    return ap < bp ? -1 : 1;
+  }
+  return 0;
+}
+
+function comparePyodideVersions(a, b) {
+  const pa = parsePyodideSemver(a);
+  const pb = parsePyodideSemver(b);
+  if (!pa && !pb) return 0;
+  if (!pa) return -1;
+  if (!pb) return 1;
+  if (pa.major !== pb.major) return pa.major < pb.major ? -1 : 1;
+  if (pa.minor !== pb.minor) return pa.minor < pb.minor ? -1 : 1;
+  if (pa.patch !== pb.patch) return pa.patch < pb.patch ? -1 : 1;
+  if (pa.pre === pb.pre) return 0;
+  // Release (empty pre) sorts higher than any prerelease of the same X.Y.Z.
+  if (!pa.pre) return 1;
+  if (!pb.pre) return -1;
+  return comparePrerelease(pa.pre, pb.pre);
+}
+
+function putBoundedPyodide(cacheName, version, request, response, gen) {
+  pyodideWriteChain = pyodideWriteChain
+    .catch(() => {})
+    .then(async () => {
+      if (gen !== pyodideCacheGen) return;
+      try {
+        const existingNames = (await caches.keys()).filter(n => n.startsWith(PYODIDE_CACHE_PREFIX));
+        // Never let a delayed fetch from an older Pyodide version evict or sit alongside a newer runtime.
+        for (const name of existingNames) {
+          if (name === cacheName) continue;
+          const existingVer = name.slice(PYODIDE_CACHE_PREFIX.length);
+          if (comparePyodideVersions(existingVer, version) > 0) {
+            return;
+          }
+        }
+        // Purge strictly older (or non-semver legacy) Pyodide version buckets before writing.
+        const olderNames = existingNames.filter(name => {
+          if (name === cacheName) return false;
+          const existingVer = name.slice(PYODIDE_CACHE_PREFIX.length);
+          return comparePyodideVersions(existingVer, version) < 0;
+        });
+        await Promise.all(olderNames.map(n => caches.delete(n)));
+        if (gen !== pyodideCacheGen) return;
+
+        const cache = await caches.open(cacheName);
+        await cache.put(request, response);
+        const keys = await cache.keys();
+        if (keys.length > MAX_PYODIDE_CACHE_ENTRIES) {
+          let toDrop = keys.length - MAX_PYODIDE_CACHE_ENTRIES;
+          // Prefer evicting non-core wheels before core Pyodide runtime files.
+          for (const key of keys) {
+            if (toDrop <= 0) break;
+            const base = new URL(key.url).pathname.split("/").pop() || "";
+            if (!PYODIDE_CORE_BASENAMES.has(base)) {
+              await cache.delete(key);
+              toDrop--;
+            }
+          }
+          if (toDrop > 0) {
+            const rem = await cache.keys();
+            for (let i = 0; i < Math.min(toDrop, rem.length); i++) {
+              await cache.delete(rem[i]);
+            }
+          }
+        }
+      } catch {
+        // Never fail a fetch on storage quota errors.
+      }
+    });
+  return pyodideWriteChain;
+}
+
 self.addEventListener("fetch", event => {
   const request = event.request;
-  if (request.mode !== "navigate" && request.destination !== "worker" && request.destination !== "sharedworker") return;
-  if (new URL(request.url).origin !== self.location.origin) return;
+  const url = new URL(request.url);
   if (request.cache === "only-if-cached" && request.mode !== "same-origin") return;
+
+  const pyMatch = matchCacheablePyodideAsset(request, url);
+  if (pyMatch) {
+    const cacheName = `${PYODIDE_CACHE_PREFIX}${pyMatch.version}`;
+    const gen = pyodideCacheGen;
+    event.respondWith((async () => {
+      let response;
+      try {
+        if (await caches.has(cacheName)) {
+          const cache = await caches.open(cacheName);
+          response = await cache.match(request);
+        }
+      } catch {}
+      if (!response) {
+        response = await fetch(request);
+        if (
+          gen === pyodideCacheGen &&
+          response.status === 200 &&
+          response.type === "cors" &&
+          !response.redirected
+        ) {
+          const ct = (response.headers.get("content-type") || "").toLowerCase();
+          const cc = (response.headers.get("cache-control") || "").toLowerCase();
+          if (!ct.startsWith("text/html") && !cc.includes("no-store") && !cc.includes("private")) {
+            const clone = response.clone();
+            event.waitUntil(putBoundedPyodide(cacheName, pyMatch.version, request, clone, gen));
+          }
+        }
+      }
+      return response;
+    })());
+    return;
+  }
+
+  if (url.origin !== self.location.origin) return;
+
+  const needsIsolation =
+    request.mode === "navigate" ||
+    request.destination === "worker" ||
+    request.destination === "sharedworker";
+  const cacheableAsset = isCacheableHashedAsset(request, url);
+  if (!needsIsolation && !cacheableAsset) return;
+
+  // Single unified response owner so cached hashed worker scripts STILL receive COOP/COEP!
   event.respondWith((async () => {
-    const response = await fetch(request);
-    if (response.type === "opaqueredirect" || response.status === 0) return response;
-    const headers = new Headers(response.headers);
-    headers.set("Cross-Origin-Opener-Policy", "same-origin");
-    headers.set("Cross-Origin-Embedder-Policy", "require-corp");
-    return new Response(response.body, { status: response.status, statusText: response.statusText, headers });
+    let response;
+    if (cacheableAsset) {
+      try {
+        const cache = await caches.open(ASSET_CACHE_NAME);
+        response = await cache.match(request);
+      } catch {}
+    }
+    if (!response) {
+      response = await fetch(request);
+      if (
+        cacheableAsset &&
+        response.status === 200 &&
+        response.type === "basic" &&
+        !response.redirected
+      ) {
+        const ct = (response.headers.get("content-type") || "").toLowerCase();
+        const cc = (response.headers.get("cache-control") || "").toLowerCase();
+        if (!ct.startsWith("text/html") && !cc.includes("no-store") && !cc.includes("private")) {
+          const clone = response.clone();
+          event.waitUntil(putBoundedAsset(request, clone));
+        }
+      }
+    }
+    return needsIsolation ? withIsolationHeaders(response) : response;
   })());
 });

@@ -1,0 +1,38 @@
+{
+  "id": "pydeface",
+  "name": "pydeface",
+  "description": "PyDeface: remove facial structures from anatomical MRI scans for de-identification.",
+  "tool-version": "latest arm64 build",
+  "schema-version": "0.5",
+  "command-line": "pydeface [INPUT] --outfile [OUTPUT] [FORCE]",
+  "container-image": { "type": "neurodesk", "image": "pydeface" },
+  "inputs": [
+    {
+      "id": "input",
+      "name": "Input anatomical MRI",
+      "type": "File",
+      "value-key": "[INPUT]",
+      "accept": [".nii", ".nii.gz"]
+    },
+    {
+      "id": "output",
+      "name": "Defaced output image (--outfile)",
+      "type": "String",
+      "value-key": "[OUTPUT]",
+      "default-value": "defaced.nii.gz",
+      "output": true
+    },
+    {
+      "id": "force",
+      "name": "Overwrite existing output (--force)",
+      "type": "Flag",
+      "value-key": "[FORCE]",
+      "command-line-flag": "--force",
+      "optional": true,
+      "default-value": true
+    }
+  ],
+  "output-files": [
+    { "id": "defaced", "name": "Defaced NIfTI volume", "path-template": "[OUTPUT]", "kind": "nifti" }
+  ]
+}

@@ -1,0 +1,63 @@
+{
+  "id": "fsl-fast",
+  "name": "fsl fast",
+  "description": "FSL FAST (FMRIB's Automated Segmentation Tool): segments a brain-extracted structural MRI into tissue classes (CSF, GM, WM) with bias-field correction.",
+  "tool-version": "latest arm64 build",
+  "schema-version": "0.5",
+  "command-line": "fast [IMAGE_TYPE] [CLASSES] [BIAS_CORRECTED] -o [OUT_PREFIX] [INPUT]",
+  "container-image": { "type": "neurodesk", "image": "fsl" },
+  "inputs": [
+    {
+      "id": "input",
+      "name": "Input brain-extracted volume",
+      "description": "Skull-stripped structural volume (e.g. output from FSL BET).",
+      "type": "File",
+      "value-key": "[INPUT]",
+      "accept": [".nii", ".nii.gz"]
+    },
+    {
+      "id": "out_prefix",
+      "name": "Output filename prefix (-o)",
+      "description": "FAST writes <prefix>_seg.nii.gz and partial volume maps <prefix>_pve_*.nii.gz.",
+      "type": "String",
+      "value-key": "[OUT_PREFIX]",
+      "default-value": "fast_seg",
+      "output": true
+    },
+    {
+      "id": "image_type",
+      "name": "Image contrast type (-t)",
+      "description": "1 = T1-weighted, 2 = T2-weighted, 3 = Proton Density (PD).",
+      "type": "Number",
+      "value-key": "[IMAGE_TYPE]",
+      "command-line-flag": "-t",
+      "optional": true,
+      "default-value": 1,
+      "value-choices": [1, 2, 3]
+    },
+    {
+      "id": "classes",
+      "name": "Number of tissue classes (-n)",
+      "description": "Default 3 (CSF, grey matter, white matter).",
+      "type": "Number",
+      "value-key": "[CLASSES]",
+      "command-line-flag": "-n",
+      "optional": true,
+      "default-value": 3,
+      "value-choices": [2, 3, 4]
+    },
+    {
+      "id": "bias_corrected",
+      "name": "Output bias-corrected restored image (-B)",
+      "type": "Flag",
+      "value-key": "[BIAS_CORRECTED]",
+      "command-line-flag": "-B",
+      "optional": true,
+      "default-value": false
+    }
+  ],
+  "output-files": [
+    { "id": "seg", "name": "Tissue segmentation map", "path-template": "[OUT_PREFIX]_seg.nii.gz", "kind": "nifti" },
+    { "id": "restore", "name": "Bias-corrected image", "path-template": "[OUT_PREFIX]_restore.nii.gz", "kind": "nifti", "when": { "input": "bias_corrected", "truthy": true } }
+  ]
+}

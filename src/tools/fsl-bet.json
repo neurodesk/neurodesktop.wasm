@@ -1,0 +1,49 @@
+{
+  "id": "fsl-bet",
+  "name": "fsl bet",
+  "description": "FSL Brain Extraction Tool (BET): removes non-brain tissue from an anatomical MRI volume.",
+  "tool-version": "latest arm64 build",
+  "schema-version": "0.5",
+  "command-line": "bet [INPUT] [OUTPUT] [FRACTION] [MASK]",
+  "container-image": { "type": "neurodesk", "image": "fsl" },
+  "inputs": [
+    {
+      "id": "input",
+      "name": "Input T1w image",
+      "type": "File",
+      "value-key": "[INPUT]",
+      "accept": [".nii", ".nii.gz"]
+    },
+    {
+      "id": "output",
+      "name": "Output brain image",
+      "type": "String",
+      "value-key": "[OUTPUT]",
+      "default-value": "brain.nii.gz",
+      "output": true
+    },
+    {
+      "id": "fraction",
+      "name": "Fractional intensity threshold (0–1)",
+      "description": "Smaller values give larger brain outline estimates (default 0.5).",
+      "type": "Number",
+      "value-key": "[FRACTION]",
+      "command-line-flag": "-f",
+      "optional": true,
+      "default-value": 0.5
+    },
+    {
+      "id": "mask",
+      "name": "Also write binary brain mask (-m)",
+      "type": "Flag",
+      "value-key": "[MASK]",
+      "command-line-flag": "-m",
+      "optional": true,
+      "default-value": false
+    }
+  ],
+  "output-files": [
+    { "id": "brain", "name": "Brain-extracted image", "path-template": "[OUTPUT:strip_nii].nii.gz", "kind": "nifti" },
+    { "id": "mask", "name": "Binary brain mask", "path-template": "[OUTPUT:strip_nii]_mask.nii.gz", "kind": "nifti", "when": { "input": "mask", "truthy": true } }
+  ]
+}
