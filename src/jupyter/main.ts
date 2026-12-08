@@ -150,6 +150,9 @@ function getDisplayHost(): Promise<JupyterDisplayHost> {
       .then(({ createJupyterDisplayHost }) => {
         displayHost = createJupyterDisplayHost({
           onStatus: (text, state) => setRuntimeStatus(text, state),
+          onDisplayStop: () => {
+            displayStopGen++;
+          },
         });
         return displayHost;
       })
@@ -1123,8 +1126,10 @@ const bridge: NeurodeskBridge = {
       throw new Error("Display is disabled for this session (remove ?gui=0 to enable X11).");
     }
     const stopGen = displayStopGen;
+    const initialRuntime = runningRuntime;
+    const initialStopEpoch = initialRuntime?.stopEpoch;
     const [run, host] = await Promise.all([ensureRuntime(), getDisplayHost()]);
-    if (displayStopGen !== stopGen) {
+    if (displayStopGen !== stopGen || (initialRuntime === run && run.stopEpoch !== initialStopEpoch)) {
       throw new DOMException("Display restart cancelled by stop", "AbortError");
     }
     await host.restartDisplay(run);

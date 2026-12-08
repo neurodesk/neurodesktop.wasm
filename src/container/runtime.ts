@@ -180,6 +180,11 @@ export class ContainerRuntime {
     return this._displayEpoch;
   }
 
+  /** Monotonically incremented whenever X11 or the runtime is explicitly stopped. */
+  get stopEpoch(): number {
+    return this._stopEpoch;
+  }
+
   /** Stops the guest X server cleanly (returning it to idle) without stopping the Linux VM. */
   async stopDisplay(): Promise<void> {
     this._displayEpoch++;

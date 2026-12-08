@@ -29,6 +29,7 @@ export interface JupyterDisplayHost {
 export function createJupyterDisplayHost(options: {
   onStatus: (text: string, state?: "" | "ready" | "failed") => void;
   onVisibilityChange?: (open: boolean) => void;
+  onDisplayStop?: () => void;
 }): JupyterDisplayHost {
   let overlay: HTMLDivElement | undefined;
   let view: DisplayView | undefined;
@@ -153,7 +154,10 @@ export function createJupyterDisplayHost(options: {
       if (!view || activeRuntime !== runtime) {
         activeRuntime = runtime;
         mountView(runtime.kernel as WorkerKernel, x, {
-          onStop: () => runtime.stopDisplay(),
+          onStop: () => {
+            options.onDisplayStop?.();
+            return runtime.stopDisplay();
+          },
           onRestart: () => runtime.restartDisplay(),
         });
       } else {
@@ -209,14 +213,33 @@ export function createJupyterDisplayHost(options: {
     async stopDisplay(runtime?: ContainerRuntime): Promise<void> {
       const target = runtime ?? activeRuntime;
       if (target) {
-        await target.stopDisplay();
+        const stopPromise = target.stopDisplay();
+        const stopEpoch = target.displayEpoch;
+        try {
+          await stopPromise;
+        } finally {
+          if (target.displayEpoch === stopEpoch) {
+            view?.status("");
+          }
+          view?.refreshStatus();
+        }
+        return;
       }
+      view?.status("");
       view?.refreshStatus();
     },
 
     async restartDisplay(runtime: ContainerRuntime): Promise<void> {
-      await runtime.restartDisplay();
-      view?.refreshStatus();
+      const restartPromise = runtime.restartDisplay();
+      const restartEpoch = runtime.displayEpoch;
+      try {
+        await restartPromise;
+      } finally {
+        if (runtime.displayEpoch === restartEpoch) {
+          view?.status("");
+        }
+        view?.refreshStatus();
+      }
     },
 
     close(): void {
