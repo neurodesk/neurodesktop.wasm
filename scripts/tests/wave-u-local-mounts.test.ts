@@ -784,8 +784,9 @@ test("Wave U Track 1 Round 3 hardening: durable-first write identity, restore pr
     }
     return "granted";
   };
+  const ws5 = new Workspace(new LocalMemoryFs());
   const mounts5 = new LocalMounts(
-    { workspace: new Workspace(new LocalMemoryFs()), handleStore: store5 },
+    { workspace: ws5, handleStore: store5 },
     {
       capability: "fsa",
       async pick() {
@@ -801,6 +802,8 @@ test("Wave U Track 1 Round 3 hardening: durable-first write identity, restore pr
   assert.ok(mounted5);
   assert.equal(mounted5.access, "read", "expired activation should fall back cleanly to read-only mount");
   assert.equal(mounted5.canUpgrade, true, "fallback read-only mount must allow one-click Allow Writes");
+  assert.equal(ws5.isReadOnly(`${mounted5.name}/README.txt`), true);
+  await assert.rejects(() => ws5.write(`${mounted5.name}/blocked.txt`, new TextEncoder().encode("x")), /read-only|EROFS/i);
   assert.ok(events5.some((r) => /Allow Writes/i.test(r)), "should emit user-visible guidance to click Allow Writes");
   // Verify the write lock was released on fallback so a peer tab can acquire write access if needed:
   const lockFree = await navigator.locks.request(
@@ -810,4 +813,131 @@ test("Wave U Track 1 Round 3 hardening: durable-first write identity, restore pr
   );
   assert.equal(lockFree, true, "write lock must be released when mount('readwrite') falls back to read-only");
   mounts5.dispose();
+});
+
+test("Wave U Track 1 Round 4 hardening: blocked upgrade preserves reconnect, restore rejects rebound ID, requireExisting propagates ephemeral quota error, and malformed IDB key blocks false-success delete", async () => {
+  // 1. Blocked Allow Writes after ephemeral->durable canonical switch preserves Reconnect after unmount.
+  const db1 = `wave-u-r4-reconn-${Date.now()}`;
+  const s1A = new IdbMountHandleStore(db1);
+  const s1B = new IdbMountHandleStore(db1);
+  const tag1 = "r4-reconn-tag";
+  const clone1 = { kind: "directory", name: "reconn_bids", __tag: tag1 } as unknown as FileSystemDirectoryHandle;
+  const dir1A = makeFakeDirHandle({ name: "reconn_bids", id: tag1, readPerm: "granted", requestReadResult: "granted" });
+  (dir1A.handle as unknown as Record<string, unknown>).isSameEntry = async (other: unknown) =>
+    Boolean(other && typeof other === "object" && ((other as { __tag?: string }).__tag === tag1 || (other as { __fakeId?: string }).__fakeId === tag1));
+  const tab1A = new LocalMounts({ workspace: new Workspace(new LocalMemoryFs()), handleStore: s1A });
+  const m1A = await tab1A.mountHandle(dir1A.handle, "read");
+  const dur1B = await s1B.upsert({ alias: "reconn_bids", label: "reconn_bids", handle: clone1 });
+  let releaseLock1!: () => void;
+  let lock1Ready!: () => void;
+  const lock1Gate = new Promise<void>((r) => {
+    lock1Ready = r;
+  });
+  const lock1P = navigator.locks.request(`neurodesk-mount-rw:${dur1B.id}`, { mode: "exclusive" }, () => {
+    lock1Ready();
+    return new Promise<void>((r) => {
+      releaseLock1 = r;
+    });
+  });
+  await lock1Gate;
+  try {
+    await assert.rejects(() => tab1A.allowWrites(m1A.name), /Another Neurodesk tab already holds read-write/i);
+    // Unmount and reconnect must succeed (not fail with "was forgotten")!
+    const adoptedId = tab1A.get(m1A.name)?.savedId;
+    assert.equal(adoptedId, dur1B.id, "blocked allowWrites should adopt canonical durable ID");
+    await tab1A.unmount(m1A.name);
+    const reconn = await tab1A.reconnect(adoptedId!);
+    assert.equal(reconn.access, "read");
+  } finally {
+    releaseLock1();
+    await lock1P;
+    tab1A.dispose();
+    s1A.close();
+    s1B.close();
+  }
+
+  // 2. Restore rejects a savedId rebound to a different directory handle while git-annex probe is paused.
+  const store2 = new MemoryMountHandleStore();
+  const origDir = makeFakeDirHandle({ name: "original", id: "orig-2", readPerm: "granted" });
+  const replDir = makeFakeDirHandle({ name: "replacement", id: "repl-2", readPerm: "granted" });
+  let releaseProbe2!: () => void;
+  let probe2Entered!: () => void;
+  const probe2Gate = new Promise<void>((r) => {
+    releaseProbe2 = r;
+  });
+  const probe2Started = new Promise<void>((r) => {
+    probe2Entered = r;
+  });
+  const origGetDir2 = (origDir.handle as unknown as { getDirectoryHandle: (n: string) => Promise<FileSystemDirectoryHandle> }).getDirectoryHandle;
+  (origDir.handle as unknown as { getDirectoryHandle: (n: string) => Promise<FileSystemDirectoryHandle> }).getDirectoryHandle = async (n: string) => {
+    if (n === ".git") {
+      probe2Entered();
+      await probe2Gate;
+    }
+    return origGetDir2(n);
+  };
+  const recOrig = await store2.upsert({ alias: "original", label: "original", handle: origDir.handle });
+  const mounts2 = new LocalMounts({ workspace: new Workspace(new LocalMemoryFs()), handleStore: store2 });
+  const restore2P = mounts2.restore();
+  await probe2Started;
+  // Peer rebinds recOrig.id to a completely different directory handle during the probe:
+  await store2.upsert({ alias: "replacement", label: "replacement", handle: replDir.handle, existingId: recOrig.id });
+  releaseProbe2();
+  await restore2P;
+  assert.equal(mounts2.list().length, 0, "restore must not mount original handle under replacement folder's name");
+  mounts2.dispose();
+
+  // 3. requireExisting propagates QuotaExceededError even when the record was previously saved ephemerally due to quota.
+  const db3 = `wave-u-r4-eph-quota-${Date.now()}`;
+  const s3 = new IdbMountHandleStore(db3);
+  const clone3 = { kind: "directory", name: "quota_eph" } as unknown as FileSystemDirectoryHandle;
+  const dbHandle3 = await (s3 as unknown as { openDb: () => Promise<IDBDatabase> }).openDb();
+  const origTx3 = dbHandle3.transaction.bind(dbHandle3);
+  (dbHandle3 as unknown as { transaction: typeof dbHandle3.transaction }).transaction = ((
+    storeNames: string | Iterable<string>,
+    mode?: IDBTransactionMode,
+  ) => {
+    if (mode === "readwrite") {
+      throw new DOMException("Quota exceeded", "QuotaExceededError");
+    }
+    return origTx3(storeNames, mode);
+  }) as typeof dbHandle3.transaction;
+  try {
+    const eph3 = await s3.upsert({ alias: "quota_eph", label: "quota_eph", handle: clone3 });
+    await assert.rejects(
+      () => s3.upsert({ alias: "quota_eph", label: "quota_eph", handle: clone3, existingId: eph3.id, requireExisting: true }),
+      /Quota exceeded/,
+    );
+  } finally {
+    (dbHandle3 as unknown as { transaction: typeof dbHandle3.transaction }).transaction = origTx3;
+    s3.close();
+  }
+
+  // 4. Malformed record at an IndexedDB key prevents remove() from suppressing a delete failure.
+  const db4 = `wave-u-r4-malformed-${Date.now()}`;
+  const s4 = new IdbMountHandleStore(db4);
+  const dbHandle4 = await (s4 as unknown as { openDb: () => Promise<IDBDatabase> }).openDb();
+  const malformedId = "malformed-key-1";
+  await new Promise<void>((resolve, reject) => {
+    const tx = dbHandle4.transaction("handles", "readwrite");
+    tx.objectStore("handles").put({ id: malformedId, corrupted: true });
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error);
+  });
+  const origTx4 = dbHandle4.transaction.bind(dbHandle4);
+  (dbHandle4 as unknown as { transaction: typeof dbHandle4.transaction }).transaction = ((
+    storeNames: string | Iterable<string>,
+    mode?: IDBTransactionMode,
+  ) => {
+    if (mode === "readwrite") {
+      throw new DOMException("Injected delete error", "UnknownError");
+    }
+    return origTx4(storeNames, mode);
+  }) as typeof dbHandle4.transaction;
+  try {
+    await assert.rejects(() => s4.remove(malformedId), /Injected delete error/);
+  } finally {
+    (dbHandle4 as unknown as { transaction: typeof dbHandle4.transaction }).transaction = origTx4;
+    s4.close();
+  }
 });

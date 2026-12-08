@@ -4,6 +4,7 @@ import { FolderFs } from "../container/folder.ts";
 import { FileListFs } from "./file-list-fs.ts";
 import {
   createDefaultMountHandleStore,
+  handlesMatch,
   MountHandleNotFoundError,
   type MountHandleStore,
   type SavedMountRecord,
@@ -495,6 +496,7 @@ export class LocalMounts {
     label: string,
     handle: FileSystemDirectoryHandle,
     excludeAlias?: string,
+    onCanonicalId?: (id: string, savedAt: number) => void,
   ): Promise<{ savedId: string; savedAt: number; releaseWriteLock: () => void }> {
     let savedId = initialSavedId;
     for (let attempt = 0; attempt < 4; attempt++) {
@@ -511,6 +513,7 @@ export class LocalMounts {
           }
           releaseWriteLock();
           savedId = verified.id;
+          onCanonicalId?.(verified.id, verified.savedAt);
           continue;
         }
         // Fallback for custom MountHandleStore implementations without verifyWriteIdentity.
@@ -524,6 +527,7 @@ export class LocalMounts {
         }
         releaseWriteLock();
         savedId = registered.id;
+        onCanonicalId?.(registered.id, registered.savedAt);
       } catch (err) {
         releaseWriteLock();
         throw err;
@@ -585,6 +589,13 @@ export class LocalMounts {
             if (staleOrForgotten() || this.findActiveBySavedId(rec.id)) return;
             const currentRec = await this.handleStore.get(rec.id).catch(() => undefined);
             if (!currentRec || staleOrForgotten() || this.findActiveBySavedId(rec.id)) return;
+            // Ensure the saved ID was not rebound to a different directory handle while probing.
+            if (currentRec.handle !== rec.handle) {
+              const sameDir = await handlesMatch(rec.handle, currentRec.handle);
+              if (!sameDir || staleOrForgotten() || this.findActiveBySavedId(rec.id)) return;
+              const stillCurrent = await this.handleStore.get(rec.id).catch(() => undefined);
+              if (!stillCurrent || staleOrForgotten() || this.findActiveBySavedId(rec.id)) return;
+            }
             if (!exists.ok) {
               this.remembered.set(currentRec.id, {
                 record: currentRec,
@@ -595,7 +606,7 @@ export class LocalMounts {
             }
             try {
               // Always restore read-only, even if the user previously allowed writes in an earlier session.
-              await this.mountHandleInternal(currentRec.handle, "read", {
+              await this.mountHandleInternal(rec.handle, "read", {
                 savedId: currentRec.id,
                 preferredAlias: currentRec.alias,
                 persist: false,
@@ -1184,7 +1195,17 @@ export class LocalMounts {
       }
       if (rec.info.access === "readwrite") return { ...rec.info };
       const handle = rec.folderFs.rootHandle as PermissionCapableHandle;
-      const locked = await this.acquireVerifiedWriteLock(rec.info.savedId, name, rec.info.label, handle, name);
+      const locked = await this.acquireVerifiedWriteLock(
+        rec.info.savedId,
+        name,
+        rec.info.label,
+        handle,
+        name,
+        (canonicalId, canonicalSavedAt) => {
+          rec.info = { ...rec.info, savedId: canonicalId };
+          rec.savedAt = canonicalSavedAt;
+        },
+      );
       const releaseWriteLock = locked.releaseWriteLock;
       try {
         await ensureWritePermission(handle, name);

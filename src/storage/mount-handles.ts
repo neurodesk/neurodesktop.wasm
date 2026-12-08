@@ -79,7 +79,7 @@ function generateRecordId(): string {
   return `mnt-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
 }
 
-async function handlesMatch(
+export async function handlesMatch(
   a: FileSystemDirectoryHandle | undefined,
   b: FileSystemDirectoryHandle | undefined,
 ): Promise<boolean> {
@@ -518,7 +518,7 @@ export class IdbMountHandleStore implements MountHandleStore {
           this.notifyPeers();
           return { ...next };
         } catch (err) {
-          if (input.requireExisting && existedInDurable) {
+          if (input.requireExisting && !isDataCloneError(err)) {
             throw err instanceof Error ? err : new Error(String(err));
           }
           // Keep durable records addressable even if this specific write failed
@@ -559,10 +559,6 @@ export class IdbMountHandleStore implements MountHandleStore {
       if (durableMatches.length > 0) {
         durableMatches.sort((a, b) => a.savedAt - b.savedAt || a.id.localeCompare(b.id));
         const canon = durableMatches[0];
-        if (expectedId && expectedId !== canon.id && this.ephemeralOnlyIds.has(expectedId)) {
-          this.ephemeral.delete(expectedId);
-          this.ephemeralOnlyIds.delete(expectedId);
-        }
         return {
           id: canon.id,
           matchesExpected: canon.id === expectedId,
@@ -642,9 +638,11 @@ export class IdbMountHandleStore implements MountHandleStore {
         try {
           const db = await this.openDb();
           const tx = db.transaction(STORE_NAME, "readonly");
-          const raw = await requestToPromise<unknown>(tx.objectStore(STORE_NAME).get(id));
+          const existingKey = await requestToPromise<IDBValidKey | undefined>(
+            tx.objectStore(STORE_NAME).getKey(id),
+          );
           await txDone(tx);
-          confirmedAbsent = !isValidStoredRecord(raw);
+          confirmedAbsent = existingKey === undefined;
         } catch {
           confirmedAbsent = false;
         }
