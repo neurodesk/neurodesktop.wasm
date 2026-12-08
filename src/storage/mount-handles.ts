@@ -42,8 +42,11 @@ export interface VerifyWriteIdentityResult {
   id: string;
   matchesExpected: boolean;
   savedAt: number;
-  /** True when `expectedId` was a local ephemeral-only ID superseded and deleted in favor of `id`. */
-  supersededEphemeral?: boolean;
+  /**
+   * True when `expectedId` was confirmed absent from durable storage (either an
+   * ephemeral-only ID or a previously deleted durable ID) and safely superseded by `id`.
+   */
+  expectedIdAbsent?: boolean;
 }
 
 /** Thrown by `upsert(..., { requireExisting: true })` ONLY when durable lookup confirms the record was forgotten. */
@@ -234,6 +237,7 @@ export class MemoryMountHandleStore implements MountHandleStore {
             id: existing.id,
             matchesExpected: existing.id === expectedId,
             savedAt: existing.savedAt,
+            expectedIdAbsent: Boolean(expectedId && expectedId !== existing.id && !this.records.has(expectedId)),
           };
         }
       }
@@ -572,20 +576,21 @@ export class IdbMountHandleStore implements MountHandleStore {
           durableMatches.push(existing);
         }
       }
+      const durableIds = new Set(durable.records.map((r) => r.id));
       if (durableMatches.length > 0) {
         durableMatches.sort((a, b) => a.savedAt - b.savedAt || a.id.localeCompare(b.id));
         const canon = durableMatches[0];
-        let supersededEphemeral = false;
+        const expectedIdAbsent = Boolean(expectedId && expectedId !== canon.id && !durableIds.has(expectedId));
         if (expectedId && expectedId !== canon.id && this.ephemeralOnlyIds.has(expectedId)) {
+          // Always clear local ephemeral entry (whether superseded or shadowed by a peer durable row).
           this.ephemeral.delete(expectedId);
           this.ephemeralOnlyIds.delete(expectedId);
-          supersededEphemeral = true;
         }
         return {
           id: canon.id,
           matchesExpected: canon.id === expectedId,
           savedAt: canon.savedAt,
-          supersededEphemeral,
+          expectedIdAbsent,
         };
       }
 
@@ -594,7 +599,6 @@ export class IdbMountHandleStore implements MountHandleStore {
       // lock so all tabs share one durable lock ID. Only non-cloneable handles
       // (DataCloneError, e.g. mock handles in tests/E2E) may fall back to ephemeral.
       const now = Date.now();
-      const durableIds = new Set(durable.records.map((r) => r.id));
       const id = expectedId && !durableIds.has(expectedId) ? expectedId : generateRecordId();
       const next: SavedMountRecord = {
         id,

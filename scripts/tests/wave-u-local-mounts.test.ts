@@ -1159,3 +1159,162 @@ test("Wave U Track 1 Round 4 hardening: blocked upgrade preserves reconnect, res
   s9A.close();
   s9B.close();
 });
+
+test("Wave U Track 1 Round 7 hardening: concurrent Forget on rebound ID, stale ephemeral marker on peer durable ID, queued Unmount before Forget, and sibling adoption re-check", async () => {
+  // 1. Rebound durable ID: concurrent Allow Writes on original alias + Forget on replacement's ID
+  //    deletes ONLY replacement's record and keeps original mounted & saved.
+  const store1 = new MemoryMountHandleStore();
+  const orig1 = makeFakeDirHandle({ name: "orig_r7", id: "orig-r7", readPerm: "granted" });
+  const repl1 = makeFakeDirHandle({ name: "repl_r7", id: "repl-r7", readPerm: "granted" });
+  let releaseMatch1!: () => void;
+  let match1Entered!: () => void;
+  const match1Gate = new Promise<void>((r) => {
+    releaseMatch1 = r;
+  });
+  const match1Started = new Promise<void>((r) => {
+    match1Entered = r;
+  });
+  let pauseMatch1 = false;
+  (orig1.handle as unknown as Record<string, unknown>).isSameEntry = async (other: unknown) => {
+    if (pauseMatch1) {
+      pauseMatch1 = false;
+      match1Entered();
+      await match1Gate;
+    }
+    return Boolean(other && typeof other === "object" && (other as { __fakeId?: string }).__fakeId === "orig-r7");
+  };
+  const tab1 = new LocalMounts({ workspace: new Workspace(new LocalMemoryFs()), handleStore: store1 });
+  const mOrig1 = await tab1.mountHandle(orig1.handle, "read");
+  const reboundId1 = mOrig1.savedId!;
+  await store1.upsert({ alias: "repl_r7", label: "repl_r7", handle: repl1.handle, existingId: reboundId1 });
+  pauseMatch1 = true;
+  const up1P = tab1.allowWrites(mOrig1.name);
+  await match1Started;
+  const forget1P = tab1.forget(reboundId1);
+  releaseMatch1();
+  const upgraded1 = await up1P;
+  await forget1P;
+  assert.notEqual(upgraded1.savedId, reboundId1);
+  assert.equal(await store1.get(reboundId1), undefined, "replacement record must be forgotten");
+  assert.ok(await store1.get(upgraded1.savedId!), "original record must NOT be deleted");
+  assert.ok(tab1.get(mOrig1.name), "original mount must stay attached");
+  tab1.dispose();
+
+  // 2. Stale ephemeral marker on an ID that a peer durably persisted for a DIFFERENT folder
+  //    must NOT redirect Forget away from that durable record.
+  const db2 = `wave-u-r7-stale-eph-${Date.now()}`;
+  const s2A = new IdbMountHandleStore(db2);
+  const s2B = new IdbMountHandleStore(db2);
+  const origTag2 = "r7-orig-tag";
+  const replTag2 = "r7-repl-tag";
+  const cloneOrig2 = { kind: "directory", name: "orig2", __tag: origTag2 } as unknown as FileSystemDirectoryHandle;
+  const cloneRepl2 = { kind: "directory", name: "repl2", __tag: replTag2 } as unknown as FileSystemDirectoryHandle;
+  const dirOrig2 = makeFakeDirHandle({ name: "orig2", id: origTag2, readPerm: "granted" });
+  (dirOrig2.handle as unknown as Record<string, unknown>).isSameEntry = async (other: unknown) =>
+    Boolean(other && typeof other === "object" && ((other as { __tag?: string }).__tag === origTag2 || (other as { __fakeId?: string }).__fakeId === origTag2));
+  const tab2 = new LocalMounts({ workspace: new Workspace(new LocalMemoryFs()), handleStore: s2A });
+  const mOrig2 = await tab2.mountHandle(dirOrig2.handle, "read");
+  const ephId2 = mOrig2.savedId!;
+  // Peer persists a DIFFERENT folder under ephId2 AND persists orig2 under its own durable ID:
+  await s2B.upsert({ alias: "repl2", label: "repl2", handle: cloneRepl2, existingId: ephId2 });
+  const durOrig2 = await s2B.upsert({ alias: "orig2", label: "orig2", handle: cloneOrig2 });
+  await tab2.allowWrites(mOrig2.name);
+  assert.equal(tab2.get(mOrig2.name)?.savedId, durOrig2.id);
+  // Forget on ephId2 must delete repl2 (durable row at ephId2) and leave durOrig2 intact:
+  await tab2.forget(ephId2);
+  assert.equal(await s2B.get(ephId2), undefined, "durable replacement record at ephId2 must be deleted");
+  assert.ok(await s2B.get(durOrig2.id), "original canonical record must remain intact");
+  tab2.dispose();
+  s2A.close();
+  s2B.close();
+
+  // 3. Queued Unmount during paused Allow Writes on a deleted durable ID: subsequent Forget
+  //    still follows supersededIds to the new canonical ID and rejects while peer holds RW lock.
+  const store3 = new MemoryMountHandleStore();
+  const dir3A = makeFakeDirHandle({ name: "q_unmount", id: "q-unmount-3", readPerm: "granted" });
+  const dir3B = makeFakeDirHandle({ name: "q_unmount", id: "q-unmount-3", readPerm: "granted" });
+  let releaseMatch3!: () => void;
+  let match3Entered!: () => void;
+  const match3Gate = new Promise<void>((r) => {
+    releaseMatch3 = r;
+  });
+  const match3Started = new Promise<void>((r) => {
+    match3Entered = r;
+  });
+  let pauseMatch3 = false;
+  (dir3B.handle as unknown as Record<string, unknown>).isSameEntry = async (other: unknown) => {
+    if (pauseMatch3) {
+      pauseMatch3 = false;
+      match3Entered();
+      await match3Gate;
+    }
+    return Boolean(other && typeof other === "object" && (other as { __fakeId?: string }).__fakeId === "q-unmount-3");
+  };
+  const tab3A = new LocalMounts({ workspace: new Workspace(new LocalMemoryFs()), handleStore: store3 });
+  const tab3B = new LocalMounts({ workspace: new Workspace(new LocalMemoryFs()), handleStore: store3 });
+  const m3A = await tab3A.mountHandle(dir3A.handle, "read");
+  const oldDurId3 = m3A.savedId!;
+  await tab3B.forget(oldDurId3);
+  const m3B = await tab3B.mountHandle(dir3B.handle, "readwrite");
+  assert.notEqual(m3B.savedId, oldDurId3);
+  pauseMatch3 = true;
+  const up3P = tab3A.allowWrites(m3A.name);
+  await match3Started;
+  // Queue Unmount BEFORE Forget while Allow Writes is paused:
+  const unmount3P = tab3A.unmount(m3A.name);
+  const forget3P = tab3A.forget(oldDurId3);
+  releaseMatch3();
+  await assert.rejects(() => up3P, /Another Neurodesk tab already holds read-write/i);
+  await unmount3P;
+  await assert.rejects(() => forget3P, /Another Neurodesk tab holds read-write/i);
+  assert.ok(await store3.get(m3B.savedId!));
+  tab3A.dispose();
+  tab3B.dispose();
+
+  // 4. Sibling adoption re-checks live state after async handlesMatch so a concurrently
+  //    upgraded sibling is NEVER overwritten with an older savedId.
+  const store4 = new MemoryMountHandleStore();
+  const sibA = makeFakeDirHandle({ name: "sib", id: "sib-4", readPerm: "granted" });
+  const sibB = makeFakeDirHandle({ name: "sib", id: "sib-4", readPerm: "granted" });
+  let releaseSibMatch!: () => void;
+  let sibMatchEntered!: () => void;
+  const sibMatchGate = new Promise<void>((r) => {
+    releaseSibMatch = r;
+  });
+  const sibMatchStarted = new Promise<void>((r) => {
+    sibMatchEntered = r;
+  });
+  let pauseSibMatch = false;
+  (sibB.handle as unknown as Record<string, unknown>).isSameEntry = async (other: unknown) => {
+    if (pauseSibMatch && other === sibA.handle) {
+      pauseSibMatch = false;
+      sibMatchEntered();
+      await sibMatchGate;
+    }
+    return Boolean(other && typeof other === "object" && (other as { __fakeId?: string }).__fakeId === "sib-4");
+  };
+  const tab4 = new LocalMounts({ workspace: new Workspace(new LocalMemoryFs()), handleStore: store4 });
+  const mSibA = await tab4.mountHandle(sibA.handle, "read");
+  const mSibB = await tab4.mountHandle(sibB.handle, "read");
+  const oldId4 = mSibA.savedId!;
+  assert.equal(mSibB.savedId, oldId4);
+  // Delete oldId4 and create canon1 in store4:
+  await store4.remove(oldId4);
+  const canon1 = await store4.upsert({ alias: "sib", label: "sib", handle: sibA.handle });
+  // Start allowWrites on mSibA -> discovers canon1 and pauses during adoptCanonicalSavedId's handlesMatch on mSibB:
+  pauseSibMatch = true;
+  const upSibAP = tab4.allowWrites(mSibA.name);
+  await sibMatchStarted;
+  // While mSibA's sibling check is paused, delete canon1, create canon2, and upgrade mSibB to readwrite under canon2:
+  await store4.remove(canon1.id);
+  const canon2 = await store4.upsert({ alias: "sib", label: "sib", handle: sibB.handle });
+  const upSibB = await tab4.allowWrites(mSibB.name);
+  assert.equal(upSibB.savedId, canon2.id);
+  assert.equal(upSibB.access, "readwrite");
+  // Resume mSibA's paused sibling adoption -> MUST NOT overwrite mSibB's newer canon2 savedId!
+  releaseSibMatch();
+  await assert.rejects(() => upSibAP, /already mounted read-write.*in this tab/i);
+  assert.equal(tab4.get(mSibB.name)?.savedId, canon2.id, "upgraded sibling must keep its newer canonical savedId");
+  assert.equal(tab4.get(mSibB.name)?.access, "readwrite");
+  tab4.dispose();
+});
