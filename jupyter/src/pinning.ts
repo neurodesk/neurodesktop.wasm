@@ -2,9 +2,9 @@ import type { JupyterFrontEnd, JupyterFrontEndPlugin } from "@jupyterlab/applica
 import { Dialog, ICommandPalette, showDialog, showErrorMessage } from "@jupyterlab/apputils";
 import type { Session } from "@jupyterlab/services";
 import { Widget } from "@lumino/widgets";
-import { DRIVE_NAME, errorMessage, getBridge } from "./bridge";
+import { DRIVE_NAME, errorMessage, getBridge } from "./bridge.ts";
 
-import { CMD_PIN_NOTEBOOK_CONTAINER } from "./command-ids";
+import { CMD_PIN_NOTEBOOK_CONTAINER } from "./command-ids.ts";
 export { CMD_PIN_NOTEBOOK_CONTAINER };
 
 export interface NeurodeskPinMetadata {

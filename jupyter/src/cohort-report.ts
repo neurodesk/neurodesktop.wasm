@@ -10,7 +10,7 @@
  * - Bounded table rows with explicit truncation notice.
  */
 
-import type { CohortSummaryResult } from "./cohort-engine";
+import type { CohortSummaryResult } from "./cohort-engine.ts";
 
 export const DEFAULT_COHORT_REPORT_MAX_ROWS = 500;
 

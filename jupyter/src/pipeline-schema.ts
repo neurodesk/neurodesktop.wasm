@@ -1,4 +1,4 @@
-import type { BridgeToolDescriptor, BridgeToolValue } from "./bridge";
+import type { BridgeToolDescriptor, BridgeToolValue } from "./bridge.ts";
 
 export const PIPELINE_SCHEMA_VERSION = 1;
 export const MAX_PIPELINE_JSON_BYTES = 256 * 1024;

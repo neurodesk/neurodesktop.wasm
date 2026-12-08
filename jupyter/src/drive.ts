@@ -13,7 +13,7 @@ import {
   getBridge,
   type NeurodeskBridge,
   type WorkspaceEntry,
-} from "./bridge";
+} from "./bridge.ts";
 
 const EMPTY_NOTEBOOK = {
   cells: [],

@@ -15,7 +15,8 @@
     "postinstall": "patch-package",
     "smoke:archive": "node scripts/smoke-archive.ts",
     "smoke:cache": "node scripts/smoke-cache.ts",
-    "smoke:eeg": "node scripts/smoke-eeg.ts",
+    "smoke:eeg": "node --test scripts/tests/*.test.ts",
+    "test": "node --test scripts/tests/*.test.ts",
     "smoke:memory-fs": "node scripts/smoke-memory-fs.ts",
     "smoke:isolation": "uv run --with playwright python scripts/smoke-isolation.py",
     "smoke:jupyter": "uv run --with playwright python scripts/smoke-jupyter.py"

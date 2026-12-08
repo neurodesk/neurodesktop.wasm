@@ -12,7 +12,7 @@ import {
   type BridgeStorageSummary,
   type BridgeWorkspaceUsageSummary,
   type CatalogTool,
-} from "./bridge";
+} from "./bridge.ts";
 import {
   CMD_OPEN_COHORT_WORKBENCH,
   CMD_OPEN_DICOM_BIDS,
@@ -21,8 +21,8 @@ import {
   CMD_OPEN_QC_GALLERY,
   CMD_OPEN_TOOL_FORMS,
   CMD_PIN_NOTEBOOK_CONTAINER,
-} from "./command-ids";
-import { createDiagnosticsSection } from "./diagnostics";
+} from "./command-ids.ts";
+import { createDiagnosticsSection } from "./diagnostics.ts";
 
 const NEURODESK_ICON = new LabIcon({
   name: "neurodesk:tools-icon",

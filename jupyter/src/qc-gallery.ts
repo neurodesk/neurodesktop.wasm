@@ -2,7 +2,7 @@ import type { JupyterFrontEnd, JupyterFrontEndPlugin } from "@jupyterlab/applica
 import { ICommandPalette, MainAreaWidget, showErrorMessage } from "@jupyterlab/apputils";
 import { ILauncher } from "@jupyterlab/launcher";
 import { Widget } from "@lumino/widgets";
-import { errorMessage, getBridge } from "./bridge";
+import { errorMessage, getBridge } from "./bridge.ts";
 import {
   buildQcReportHtmlFromTsv,
   escapeHtml,
@@ -11,9 +11,9 @@ import {
   QC_TSV_SPREADSHEET_FORMAT,
   unescapeSpreadsheetTsvField,
   unescapeTsvField,
-} from "./qc-report";
-import { CMD_OPEN_IN_WEBAPP, CMD_OPEN_QC_GALLERY } from "./command-ids";
-import { hasUnsavedQcDrafts } from "./qc-drafts";
+} from "./qc-report.ts";
+import { CMD_OPEN_IN_WEBAPP, CMD_OPEN_QC_GALLERY } from "./command-ids.ts";
+import { hasUnsavedQcDrafts } from "./qc-drafts.ts";
 
 export {
   buildQcReportHtmlFromTsv,
@@ -29,7 +29,7 @@ import {
   type NiftiMosaicResult,
   type NiftiSlicePlane,
   type PairComparisonResult,
-} from "./nifti-slices";
+} from "./nifti-slices.ts";
 
 const BTN_CSS =
   "padding:4px 9px;border:1px solid var(--jp-border-color1);border-radius:4px;background:var(--jp-layout-color2);color:var(--jp-ui-font-color1);cursor:pointer;font-size:12px;";

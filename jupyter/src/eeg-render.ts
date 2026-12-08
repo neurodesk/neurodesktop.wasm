@@ -21,8 +21,8 @@ import {
   type StftSpectrogramResult,
   type TopomapGridResult,
   type WelchPsdResult,
-} from "./eeg-dsp";
-import type { EegSegment } from "./eeg-parsers";
+} from "./eeg-dsp.ts";
+import type { EegSegment } from "./eeg-parsers.ts";
 
 export interface DisplayMarker {
   onsetSec: number;

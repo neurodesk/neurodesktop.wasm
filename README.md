@@ -83,7 +83,7 @@ npm run smoke:cvmfs
 npm run smoke:memory-fs
 npm run smoke:cache
 npm run smoke:archive
-npm run smoke:eeg
+npm test          # runs scripts/tests/*.test.ts via node --test (also: npm run smoke:eeg)
 npm run smoke:isolation
 npm run smoke:guest
 npm run smoke:menu

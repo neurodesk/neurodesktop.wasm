@@ -20,15 +20,15 @@
 import type {
   BridgeBidsFinding,
   BridgeBidsInspection,
-} from "./bridge";
-import type { DwiInspectionResult } from "./dwi-core";
-import type { EegHeaderProbeFs, EegHeaderSummary } from "./eeg-parsers";
+} from "./bridge.ts";
+import type { DwiInspectionResult } from "./dwi-core.ts";
+import type { EegHeaderProbeFs, EegHeaderSummary } from "./eeg-parsers.ts";
 import type {
   MotionSidecarCandidate,
   MotionSidecarFormat,
   PowerFdResult,
-} from "./motion-core";
-import type { ParsedNiftiHeader } from "./nifti-slices";
+} from "./motion-core.ts";
+import type { ParsedNiftiHeader } from "./nifti-slices.ts";
 
 export const MAX_BIDS_HEALTH_PROBES = 200;
 export const MAX_BIDS_HEALTH_TOTAL_BYTES = 64 * 1024 * 1024;

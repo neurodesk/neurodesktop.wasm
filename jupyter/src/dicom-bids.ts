@@ -10,8 +10,8 @@ import {
   type BridgeDicomBidsPlan,
   type BridgeDicomBidsSeriesOverride,
   type BridgeScannedDicomSeries,
-} from "./bridge";
-import { CMD_OPEN_DICOM_BIDS, CMD_OPEN_QC_GALLERY } from "./command-ids";
+} from "./bridge.ts";
+import { CMD_OPEN_DICOM_BIDS, CMD_OPEN_QC_GALLERY } from "./command-ids.ts";
 export { CMD_OPEN_DICOM_BIDS };
 
 const SUFFIXES_BY_DATATYPE: Record<BridgeBidsDatatype, readonly string[]> = {

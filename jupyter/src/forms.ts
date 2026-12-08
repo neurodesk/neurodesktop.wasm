@@ -8,9 +8,9 @@ import {
   type BridgeToolDescriptor,
   type BridgeToolInput,
   type BridgeToolValue,
-} from "./bridge";
+} from "./bridge.ts";
 
-import { CMD_OPEN_TOOL_FORMS } from "./command-ids";
+import { CMD_OPEN_TOOL_FORMS } from "./command-ids.ts";
 export { CMD_OPEN_TOOL_FORMS };
 
 const BTN_CSS =

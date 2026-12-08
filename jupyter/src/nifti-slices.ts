@@ -1,4 +1,4 @@
-import type { NeurodeskBridge } from "./bridge";
+import type { NeurodeskBridge } from "./bridge.ts";
 
 const MAX_FRAME0_BYTES = 128 * 1024 * 1024;
 const MAX_EXTENSION_BYTES = 16 * 1024 * 1024;

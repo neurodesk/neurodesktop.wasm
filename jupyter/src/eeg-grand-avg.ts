@@ -13,9 +13,9 @@ import type {
   ErpOptions,
   ErpResult,
   ParsedBidsEvent,
-} from "./eeg-dsp";
-import type { EpochExtractionDeps, EpochExtractionOptions, EpochExtractionResult } from "./eeg-epochs";
-import type { EegRecording } from "./eeg-parsers";
+} from "./eeg-dsp.ts";
+import type { EpochExtractionDeps, EpochExtractionOptions, EpochExtractionResult } from "./eeg-epochs.ts";
+import type { EegRecording } from "./eeg-parsers.ts";
 
 export const MAX_GRAND_AVG_SUBJECTS = 32;
 export const MAX_GRAND_AVG_TOTAL_SAMPLES = 20_000_000;

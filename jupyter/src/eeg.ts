@@ -6,8 +6,8 @@ import {
   type DocumentRegistry,
 } from "@jupyterlab/docregistry";
 import { Widget } from "@lumino/widgets";
-import { DRIVE_NAME, errorMessage, getBridge } from "./bridge";
-import { buildEegAnalysisNotebook } from "./eeg-notebook";
+import { DRIVE_NAME, errorMessage, getBridge } from "./bridge.ts";
+import { buildEegAnalysisNotebook } from "./eeg-notebook.ts";
 import {
   deriveBidsChannelsPath,
   deriveBidsEventsPath,
@@ -16,17 +16,13 @@ import {
   MAX_BIDS_CHANNELS_BYTES,
   MAX_BIDS_EVENTS_BYTES,
   type ParsedBidsEvent,
-} from "./eeg-bids-models";
+} from "./eeg-bids-models.ts";
 import {
   buildChannelDerivations,
   buildFilterChain,
-  chooseErspNperseg,
   chooseWelchNperseg,
-  computeErpAverage,
   computeErpDifference,
   computeErpTopomapGrid,
-  computeErsp,
-  computeJointMultiChannelErp,
   computeStftSpectrogram,
   computeTopomapGrid,
   computeWelchPsd,
@@ -34,10 +30,6 @@ import {
   extractBadIntervals,
   filterContiguousFiniteRuns,
   filterContextMarginSec,
-  formatErpCsv,
-  formatErspCsv,
-  formatWelchPsdCsv,
-  intervalOverlapsBad,
   isBadEventLabel,
   maskSegmentsWithBadIntervals,
   MAX_ERP_EPOCHS,
@@ -56,9 +48,8 @@ import {
   type StftSpectrogramResult,
   type TopomapGridResult,
   type WelchPsdResult,
-} from "./eeg-dsp";
-import { extractChannelEpochs } from "./eeg-epochs";
-import { openEegRecording, type EegMarker, type EegRecording, type EegSegment } from "./eeg-parsers";
+} from "./eeg-dsp.ts";
+import { openEegRecording, type EegMarker, type EegRecording, type EegSegment } from "./eeg-parsers.ts";
 import {
   renderBandTopomapCanvas,
   renderEegTracesCanvas,
@@ -67,7 +58,32 @@ import {
   renderStftCanvas,
   renderWelchPsdCanvas,
   type DisplayMarker,
-} from "./eeg-render";
+} from "./eeg-render.ts";
+import {
+  buildAnalysisCsvPayload,
+  buildErpTopomapSlice,
+  collectGoodMappedTopoChannels,
+  collectStimulusEvents,
+  computeCarPoolIndices,
+  computeConditionErpFromRecording,
+  computeConditionErspFromRecording,
+  cropSegmentToWindow,
+  extractJointMultiChannelErp,
+  filterSortedBidsEvents,
+  subtractSegments,
+  type MappedTopoChannel,
+} from "./eeg-analysis.ts";
+import {
+  readBoundedBidsSidecar,
+  renderBidsChannelsDrawer,
+  renderBidsEventsDrawer,
+  writeOptimisticBidsSidecar,
+} from "./eeg-bids-ui.ts";
+import {
+  buildEegViewerDom,
+  type AnalysisDrawerMode,
+  type MarkerSourceMode,
+} from "./eeg-viewer-dom.ts";
 
 const FACTORY_NAME = "Neurodesk EEG Viewer";
 const MODEL_NAME = "neurodesk-eeg-model";
@@ -88,11 +104,6 @@ class EegModelFactory implements DocumentRegistry.IModelFactory<DocumentRegistry
   dispose(): void { this._isDisposed = true; }
 }
 
-const BTN_CSS =
-  "padding:3px 8px;border:1px solid #3c4250;border-radius:4px;background:#242833;color:#e6e8ec;cursor:pointer;font-size:11px;";
-const SELECT_CSS =
-  "padding:3px 6px;border:1px solid #3c4250;border-radius:4px;background:#111318;color:#e6e8ec;font-size:11px;";
-
 interface RenderedChannelStats {
   id: string;
   label: string;
@@ -100,93 +111,6 @@ interface RenderedChannelStats {
   max: number;
   samples: number;
   fs: number;
-}
-
-type MarkerSourceMode = "both" | "file" | "bids";
-type AnalysisDrawerMode = "none" | "psd" | "stft" | "topomap" | "erp" | "ersp";
-
-/** Crops a segment's samples strictly to `[winStart, winEnd]` without losing sample timing. */
-function cropSegmentToWindow(seg: EegSegment, winStart: number, winEnd: number): EegSegment | undefined {
-  if (!seg.values.length || !(seg.sampleRate > 0)) return undefined;
-  const i0 = Math.max(0, Math.ceil((winStart - seg.startSec) * seg.sampleRate - 1e-9));
-  const i1 = Math.min(seg.values.length, Math.floor((winEnd - seg.startSec) * seg.sampleRate + 1e-9) + 1);
-  if (i1 <= i0) return undefined;
-  return {
-    startSec: seg.startSec + i0 / seg.sampleRate,
-    sampleRate: seg.sampleRate,
-    values: seg.values.subarray(i0, i1).slice(),
-  };
-}
-
-/** Subtracts overlapping sample runs of `negSegs` from `posSegs` at identical sample rates. */
-function subtractSegments(
-  posSegs: EegSegment[],
-  posScale: number,
-  negSegs: EegSegment[],
-  negScale: number,
-): EegSegment[] {
-  const out: EegSegment[] = [];
-  for (const p of posSegs) {
-    if (!p.values.length || !(p.sampleRate > 0)) continue;
-    const sr = p.sampleRate;
-    const pEnd = p.startSec + (p.values.length - 1) / sr;
-    for (const q of negSegs) {
-      if (!q.values.length || Math.abs(q.sampleRate - sr) >= 1e-3) continue;
-      const qEnd = q.startSec + (q.values.length - 1) / sr;
-      const ovStart = Math.max(p.startSec, q.startSec);
-      const ovEnd = Math.min(pEnd, qEnd);
-      if (ovEnd < ovStart - 0.5 / sr) continue;
-      const pi0 = Math.max(0, Math.round((ovStart - p.startSec) * sr));
-      const qi0 = Math.max(0, Math.round((ovStart - q.startSec) * sr));
-      const count = Math.min(p.values.length - pi0, q.values.length - qi0);
-      if (count <= 0) continue;
-      const vals = new Float64Array(count);
-      for (let i = 0; i < count; i++) {
-        vals[i] = p.values[pi0 + i] * posScale - q.values[qi0 + i] * negScale;
-      }
-      out.push({ startSec: p.startSec + pi0 / sr, sampleRate: sr, values: vals });
-    }
-  }
-  return out;
-}
-
-/** Binary search for first index with `arr[idx].onsetSec >= target` (or overlapping interval). */
-function filterSortedBidsEvents(events: ParsedBidsEvent[], winStart: number, winEnd: number): DisplayMarker[] {
-  if (!events.length) return [];
-  // Scan from first event whose onset <= winEnd; track long-duration events starting before winStart.
-  let lo = 0;
-  let hi = events.length;
-  while (lo < hi) {
-    const mid = (lo + hi) >> 1;
-    if (events[mid].onsetSec <= winEnd) lo = mid + 1;
-    else hi = mid;
-  }
-  const upper = lo;
-  // Find earliest potential starting point (backtrack slightly or scan bounded window if intervals exist).
-  let startIdx = 0;
-  lo = 0;
-  hi = upper;
-  while (lo < hi) {
-    const mid = (lo + hi) >> 1;
-    if (events[mid].onsetSec < winStart - 600) lo = mid + 1;
-    else hi = mid;
-  }
-  startIdx = lo;
-
-  const out: DisplayMarker[] = [];
-  for (let i = startIdx; i < upper; i++) {
-    const ev = events[i];
-    const evEnd = ev.onsetSec + Math.max(0, ev.durationSec);
-    if (evEnd >= winStart && ev.onsetSec <= winEnd) {
-      out.push({
-        onsetSec: ev.onsetSec,
-        durationSec: ev.durationSec,
-        label: ev.label,
-        source: "bids",
-      });
-    }
-  }
-  return out;
 }
 
 export class EegViewerWidget extends Widget {
@@ -297,12 +221,15 @@ export class EegViewerWidget extends Widget {
   private _lastJointErpB: JointMultiChannelErpResult | undefined;
   private _lastErpTopomap: ErpTopomapGridResult | undefined;
   private _bidsEventsRev = 0;
+  private _eventsSaving = false;
+  private _bidsEventsLastSavedContent: string | undefined;
   private _eventsEditMode = false;
   private _bidsChannelsModel: LosslessBidsChannelsModel | undefined;
   private _bidsChannelsLoadState: "loading" | "loaded" | "absent" | "error" | "non-bids" = "loading";
   private _bidsChannelsLoadError: string | undefined;
   private _bidsChannelsExistsOnDisk = false;
   private _bidsChannelsMtimeMs: number | undefined;
+  private _bidsChannelsLastSavedContent: string | undefined;
   private _bidsChannelsPath: string | undefined;
   private _badChannelNames = new Set<string>();
   private _channelsRev = 0;
@@ -317,301 +244,7 @@ export class EegViewerWidget extends Widget {
     this.node.style.cssText =
       "display:flex;flex-direction:column;width:100%;height:100%;background:#111318;color:#e6e8ec;font-family:system-ui,-apple-system,sans-serif;font-size:12px;overflow:hidden;";
 
-    const bar = document.createElement("div");
-    bar.style.cssText =
-      "display:flex;flex-wrap:wrap;align-items:center;gap:6px;padding:6px 10px;background:#1a1d24;border-bottom:1px solid #2c313b;";
-
-    const prevTime = document.createElement("button");
-    prevTime.type = "button";
-    prevTime.textContent = "◀";
-    prevTime.title = "Previous time window";
-    prevTime.style.cssText = BTN_CSS;
-    prevTime.addEventListener("click", () => this._seek(this._startSec - this._windowSec));
-
-    const nextTime = document.createElement("button");
-    nextTime.type = "button";
-    nextTime.textContent = "▶";
-    nextTime.title = "Next time window";
-    nextTime.style.cssText = BTN_CSS;
-    nextTime.addEventListener("click", () => this._seek(this._startSec + this._windowSec));
-
-    this._timeInput = document.createElement("input");
-    this._timeInput.type = "range";
-    this._timeInput.min = "0";
-    this._timeInput.max = "0";
-    this._timeInput.step = "0.1";
-    this._timeInput.value = "0";
-    this._timeInput.style.width = "120px";
-    this._timeInput.addEventListener("input", () => this._seek(Number(this._timeInput.value)));
-
-    this._windowSelect = document.createElement("select");
-    this._windowSelect.setAttribute("aria-label", "Time window");
-    this._windowSelect.style.cssText = SELECT_CSS;
-    for (const sec of [1, 5, 10, 30, 60]) {
-      const opt = new Option(`${sec} s`, String(sec));
-      if (sec === this._windowSec) opt.selected = true;
-      this._windowSelect.append(opt);
-    }
-    this._windowSelect.addEventListener("change", () => {
-      this._windowSec = Number(this._windowSelect.value);
-      void this._renderWindow();
-    });
-
-    this._scaleSelect = document.createElement("select");
-    this._scaleSelect.setAttribute("aria-label", "Amplitude scale");
-    this._scaleSelect.style.cssText = SELECT_CSS;
-    for (const uv of [20, 50, 100, 200, 500, 1000]) {
-      const opt = new Option(`±${uv} µV`, String(uv));
-      if (uv === this._uvPerDiv) opt.selected = true;
-      this._scaleSelect.append(opt);
-    }
-    this._scaleSelect.addEventListener("change", () => {
-      this._uvPerDiv = Number(this._scaleSelect.value);
-      this._drawCurrent();
-    });
-
-    this._montageSelect = document.createElement("select");
-    this._montageSelect.setAttribute("aria-label", "Montage");
-    this._montageSelect.style.cssText = SELECT_CSS;
-    this._montageSelect.append(
-      new Option("Raw", "raw"),
-      new Option("CAR (EEG avg)", "car"),
-      new Option("Bipolar (10–20)", "bipolar"),
-      new Option("Adjacent diff", "adjacent"),
-    );
-    this._montageSelect.addEventListener("change", () => {
-      this._montage = this._montageSelect.value as EegMontageMode;
-      this._chPage = 0;
-      this._rebuildDerivations();
-      void this._renderWindow();
-    });
-
-    this._hpSelect = document.createElement("select");
-    this._hpSelect.setAttribute("aria-label", "High-pass filter");
-    this._hpSelect.title = "Zero-phase 2nd-order Butterworth high-pass (filtfilt, −6 dB at cutoff)";
-    this._hpSelect.style.cssText = SELECT_CSS;
-    for (const [val, lbl] of [["0", "HP: Off"], ["0.5", "HP: 0.5 Hz"], ["1", "HP: 1 Hz"]] as const) {
-      this._hpSelect.append(new Option(lbl, val));
-    }
-    this._hpSelect.addEventListener("change", () => {
-      this._filter = { ...this._filter, highPassHz: Number(this._hpSelect.value) };
-      this._syncDemeanCheckbox();
-      void this._renderWindow();
-    });
-
-    this._lpSelect = document.createElement("select");
-    this._lpSelect.setAttribute("aria-label", "Low-pass filter");
-    this._lpSelect.title = "Zero-phase 2nd-order Butterworth low-pass (filtfilt, −6 dB at cutoff)";
-    this._lpSelect.style.cssText = SELECT_CSS;
-    for (const [val, lbl] of [["0", "LP: Off"], ["30", "LP: 30 Hz"], ["45", "LP: 45 Hz"], ["70", "LP: 70 Hz"]] as const) {
-      this._lpSelect.append(new Option(lbl, val));
-    }
-    this._lpSelect.addEventListener("change", () => {
-      this._filter = { ...this._filter, lowPassHz: Number(this._lpSelect.value) };
-      void this._renderWindow();
-    });
-
-    this._notchSelect = document.createElement("select");
-    this._notchSelect.setAttribute("aria-label", "Notch filter");
-    this._notchSelect.title = "Zero-phase IIR line-noise notch filter (Q=30)";
-    this._notchSelect.style.cssText = SELECT_CSS;
-    for (const [val, lbl] of [["0", "Notch: Off"], ["50", "Notch: 50 Hz"], ["60", "Notch: 60 Hz"]] as const) {
-      this._notchSelect.append(new Option(lbl, val));
-    }
-    this._notchSelect.addEventListener("change", () => {
-      this._filter = { ...this._filter, notchHz: Number(this._notchSelect.value) };
-      void this._renderWindow();
-    });
-
-    this._markerSourceSelect = document.createElement("select");
-    this._markerSourceSelect.setAttribute("aria-label", "Event marker source");
-    this._markerSourceSelect.title = "Choose whether to display file annotations, BIDS *_events.tsv, or both";
-    this._markerSourceSelect.style.cssText = SELECT_CSS;
-    this._markerSourceSelect.append(
-      new Option("Events: Both", "both"),
-      new Option("Events: File", "file"),
-      new Option("Events: BIDS", "bids"),
-    );
-    this._markerSourceSelect.addEventListener("change", () => {
-      this._markerSource = this._markerSourceSelect.value as MarkerSourceMode;
-      void this._renderWindow();
-    });
-
-    const demeanWrap = document.createElement("label");
-    demeanWrap.style.cssText = "display:inline-flex;align-items:center;gap:4px;font-size:11px;cursor:pointer;";
-    demeanWrap.title = "Subtract per-window mean (automatically disabled when high-pass filter is active)";
-    this._demeanCb = document.createElement("input");
-    this._demeanCb.type = "checkbox";
-    this._demeanCb.checked = this._demean;
-    this._demeanCb.addEventListener("change", () => {
-      this._demean = this._demeanCb.checked;
-      void this._renderWindow();
-    });
-    demeanWrap.append(this._demeanCb, document.createTextNode("Demean"));
-
-    this._psdToggleBtn = document.createElement("button");
-    this._psdToggleBtn.type = "button";
-    this._psdToggleBtn.textContent = "PSD";
-    this._psdToggleBtn.title = "Toggle Welch Power Spectral Density drawer";
-    this._psdToggleBtn.style.cssText = BTN_CSS;
-    this._psdToggleBtn.addEventListener("click", () => this._toggleAnalysisMode("psd"));
-
-    this._stftToggleBtn = document.createElement("button");
-    this._stftToggleBtn.type = "button";
-    this._stftToggleBtn.textContent = "STFT";
-    this._stftToggleBtn.title = "Toggle STFT time-frequency spectrogram drawer";
-    this._stftToggleBtn.style.cssText = BTN_CSS;
-    this._stftToggleBtn.addEventListener("click", () => this._toggleAnalysisMode("stft"));
-
-    this._topoToggleBtn = document.createElement("button");
-    this._topoToggleBtn.type = "button";
-    this._topoToggleBtn.textContent = "Topomap";
-    this._topoToggleBtn.title = "Toggle 2D 10–20 scalp band-power topography drawer";
-    this._topoToggleBtn.style.cssText = BTN_CSS;
-    this._topoToggleBtn.addEventListener("click", () => this._toggleAnalysisMode("topomap"));
-
-    this._erpToggleBtn = document.createElement("button");
-    this._erpToggleBtn.type = "button";
-    this._erpToggleBtn.textContent = "ERP";
-    this._erpToggleBtn.title = "Toggle event-locked ERP averaging drawer (-200..+800 ms)";
-    this._erpToggleBtn.setAttribute("data-testid", "nd-eeg-erp-toggle");
-    this._erpToggleBtn.style.cssText = BTN_CSS;
-    this._erpToggleBtn.addEventListener("click", () => this._toggleAnalysisMode("erp"));
-
-    this._erspToggleBtn = document.createElement("button");
-    this._erspToggleBtn.type = "button";
-    this._erspToggleBtn.textContent = "ERSP";
-    this._erspToggleBtn.title = "Toggle baseline-normalized Total-Power ERSP time-frequency drawer (-600..+1000 ms)";
-    this._erspToggleBtn.setAttribute("data-testid", "nd-eeg-ersp-toggle");
-    this._erspToggleBtn.style.cssText = BTN_CSS;
-    this._erspToggleBtn.addEventListener("click", () => this._toggleAnalysisMode("ersp"));
-
-    const badWrap = document.createElement("label");
-    badWrap.style.cssText = "display:inline-flex;align-items:center;gap:4px;font-size:11px;color:#cfd5e0;cursor:pointer;";
-    badWrap.title = "MNE-aligned BAD_* exclusion: filter contiguous recording segments first, then mask BAD_* intervals to NaN in PSD/STFT/Topomap and reject BAD_*-overlapping epochs in ERP/ERSP.";
-    this._excludeBadCb = document.createElement("input");
-    this._excludeBadCb.type = "checkbox";
-    this._excludeBadCb.checked = this._excludeBadSegments;
-    this._excludeBadCb.setAttribute("data-testid", "nd-eeg-exclude-bad");
-    this._excludeBadCb.addEventListener("change", () => {
-      this._excludeBadSegments = this._excludeBadCb.checked;
-      this._erpCache.clear();
-      this._erspCache.clear();
-      this._erpTopoCache.clear();
-      void this._renderWindow();
-    });
-    this._excludeBadLabel = document.createElement("span");
-    this._excludeBadLabel.textContent = "Excl. BAD";
-    badWrap.append(this._excludeBadCb, this._excludeBadLabel);
-
-    this._editEventsBtn = document.createElement("button");
-    this._editEventsBtn.type = "button";
-    this._editEventsBtn.textContent = "Edit Events";
-    this._editEventsBtn.title = "Enable lossless BIDS *_events.tsv editing mode";
-    this._editEventsBtn.style.cssText = BTN_CSS;
-    this._editEventsBtn.addEventListener("click", () => this._toggleEventsEditMode());
-
-    this._channelsBtn = document.createElement("button");
-    this._channelsBtn.type = "button";
-    this._channelsBtn.textContent = "Channels";
-    this._channelsBtn.title = "Inspect and mark bad channels in BIDS *_channels.tsv (excluded from CAR & Topomap)";
-    this._channelsBtn.setAttribute("data-testid", "nd-eeg-channels-btn");
-    this._channelsBtn.style.cssText = BTN_CSS;
-    this._channelsBtn.addEventListener("click", () => this._toggleChannelsDrawer());
-
-    const openNbBtn = document.createElement("button");
-    openNbBtn.type = "button";
-    openNbBtn.textContent = "Open in Notebook";
-    openNbBtn.title = "Generate a Pyodide analysis notebook matching the current window, montage, and filter settings";
-    openNbBtn.setAttribute("data-testid", "nd-eeg-open-notebook");
-    openNbBtn.style.cssText = BTN_CSS;
-    openNbBtn.addEventListener("click", () => void this._openInNotebook());
-
-    const prevCh = document.createElement("button");
-    prevCh.type = "button";
-    prevCh.textContent = "Ch ▲";
-    prevCh.style.cssText = BTN_CSS;
-    prevCh.addEventListener("click", () => {
-      if (this._chPage > 0) {
-        this._chPage--;
-        void this._renderWindow();
-      }
-    });
-
-    const nextCh = document.createElement("button");
-    nextCh.type = "button";
-    nextCh.textContent = "Ch ▼";
-    nextCh.style.cssText = BTN_CSS;
-    nextCh.addEventListener("click", () => {
-      if ((this._chPage + 1) * this._chPerPage < this._derivations.length) {
-        this._chPage++;
-        void this._renderWindow();
-      }
-    });
-
-    this._pageEl = document.createElement("span");
-    this._pageEl.style.cssText = "color:#9aa1ad;font-size:11px;";
-
-    bar.append(
-      prevTime,
-      nextTime,
-      this._timeInput,
-      this._windowSelect,
-      this._scaleSelect,
-      this._montageSelect,
-      this._hpSelect,
-      this._lpSelect,
-      this._notchSelect,
-      this._markerSourceSelect,
-      demeanWrap,
-      this._psdToggleBtn,
-      this._stftToggleBtn,
-      this._topoToggleBtn,
-      this._erpToggleBtn,
-      this._erspToggleBtn,
-      badWrap,
-      this._editEventsBtn,
-      this._channelsBtn,
-      openNbBtn,
-      prevCh,
-      nextCh,
-      this._pageEl,
-    );
-
-    const statusBar = document.createElement("div");
-    statusBar.style.cssText =
-      "display:flex;flex-wrap:wrap;justify-content:space-between;gap:8px;padding:4px 10px;background:#161920;border-bottom:1px solid #262b35;font-size:11px;color:#9aa1ad;";
-    this._infoEl = document.createElement("div");
-    this._infoEl.textContent = `Loading ${path}…`;
-    this._hoverEl = document.createElement("div");
-    this._hoverEl.textContent = "Hover trace to inspect";
-    statusBar.append(this._infoEl, this._hoverEl);
-
-    const canvasWrap = document.createElement("div");
-    canvasWrap.style.cssText = "flex:1 1 auto;position:relative;min-height:160px;";
-    this._canvas = document.createElement("canvas");
-    this._canvas.style.cssText = "display:block;width:100%;height:100%;";
-    this._canvas.addEventListener("mousemove", (e) => this._handleHover(e));
-    this._canvas.addEventListener("click", (e) => this._handleCanvasClick(e));
-    canvasWrap.append(this._canvas);
-
-    // Collapsible spectral / topomap analysis drawer (Welch PSD, STFT Spectrogram, 10-20 Topomap)
-    this._psdDrawer = document.createElement("div");
-    this._psdDrawer.className = "nd-eeg-psd-drawer";
-    this._psdDrawer.style.cssText =
-      "display:none;flex-direction:column;height:210px;flex-shrink:0;border-top:1px solid #2c313b;background:#14171f;";
-    const psdBar = document.createElement("div");
-    psdBar.style.cssText =
-      "display:flex;flex-wrap:wrap;align-items:center;gap:8px;padding:4px 10px;background:#1a1d24;border-bottom:1px solid #262b35;font-size:11px;";
-    this._drawerTitleEl = document.createElement("strong");
-    this._drawerTitleEl.textContent = "Welch PSD (dB µV²/Hz)";
-    this._psdChannelSelect = document.createElement("select");
-    this._psdChannelSelect.setAttribute("aria-label", "PSD channel");
-    this._psdChannelSelect.style.cssText = SELECT_CSS;
-    this._psdChannelSelect.addEventListener("change", () => {
-      this._psdChannelId = this._psdChannelSelect.value;
-      this._lastPsd = undefined;
-      this._lastPsdMeta = undefined;
+    const clearDerivedAnalysis = () => {
       this._lastErp = undefined;
       this._lastErpB = undefined;
       this._lastErpDiff = undefined;
@@ -619,267 +252,197 @@ export class EegViewerWidget extends Widget {
       this._lastErsp = undefined;
       this._lastErspMeta = undefined;
       this._syncAnalysisCsvButton();
-      void this._renderWindow();
-    });
-    this._topoBandSelect = document.createElement("select");
-    this._topoBandSelect.setAttribute("aria-label", "Topomap frequency band");
-    this._topoBandSelect.style.cssText = `${SELECT_CSS}display:none;`;
-    for (const b of TOPOMAP_BANDS) {
-      const opt = new Option(b.label, b.id);
-      if (b.id === this._topoBandId) opt.selected = true;
-      this._topoBandSelect.append(opt);
-    }
-    this._topoBandSelect.addEventListener("change", () => {
-      this._topoBandId = this._topoBandSelect.value;
-      this._updateAnalysisDrawer();
-    });
-    this._erpTrialSelect = document.createElement("select");
-    this._erpTrialSelect.setAttribute("aria-label", "ERP condition A trial type");
-    this._erpTrialSelect.setAttribute("data-testid", "nd-eeg-erp-trial");
-    this._erpTrialSelect.style.cssText = `${SELECT_CSS}display:none;`;
-    this._erpTrialSelect.append(new Option("All events", ""));
-    this._erpTrialSelect.addEventListener("change", () => {
-      this._erpTrialType = this._erpTrialSelect.value;
-      if (!this._erpTrialType || this._erpCompareTrialType === this._erpTrialType) {
-        this._erpCompareTrialType = "";
-      }
-      this._lastErp = undefined;
-      this._lastErpB = undefined;
-      this._lastErpDiff = undefined;
-      this._lastErpMeta = undefined;
-      this._lastErsp = undefined;
-      this._lastErspMeta = undefined;
-      this._syncAnalysisCsvButton();
-      this._refreshErpTrialOptions();
-      void this._renderWindow();
-    });
-    this._erpCompareSelect = document.createElement("select");
-    this._erpCompareSelect.setAttribute("aria-label", "ERP compare condition B");
-    this._erpCompareSelect.setAttribute("data-testid", "nd-eeg-erp-compare");
-    this._erpCompareSelect.style.cssText = `${SELECT_CSS}display:none;`;
-    this._erpCompareSelect.append(new Option("Compare: None", ""));
-    this._erpCompareSelect.disabled = true;
-    this._erpCompareSelect.addEventListener("change", () => {
-      this._erpCompareTrialType = this._erpCompareSelect.value;
-      this._lastErp = undefined;
-      this._lastErpB = undefined;
-      this._lastErpDiff = undefined;
-      this._lastErpMeta = undefined;
-      this._lastErsp = undefined;
-      this._lastErspMeta = undefined;
-      this._syncAnalysisCsvButton();
-      void this._renderWindow();
-    });
-    this._erpRejectSelect = document.createElement("select");
-    this._erpRejectSelect.setAttribute("aria-label", "ERP artifact rejection threshold");
-    this._erpRejectSelect.setAttribute("data-testid", "nd-eeg-erp-reject");
-    this._erpRejectSelect.style.cssText = `${SELECT_CSS}display:none;`;
-    for (const [val, label] of [
-      ["0", "Reject: Off"],
-      ["100", "Reject >100 µV"],
-      ["150", "Reject >150 µV"],
-      ["250", "Reject >250 µV"],
-      ["500", "Reject >500 µV"],
-    ]) {
-      const opt = new Option(label, val);
-      if (Number(val) === this._erpRejectUv) opt.selected = true;
-      this._erpRejectSelect.append(opt);
-    }
-    this._erpRejectSelect.addEventListener("change", () => {
-      this._erpRejectUv = Number(this._erpRejectSelect.value) || 0;
-      this._lastErp = undefined;
-      this._lastErpB = undefined;
-      this._lastErpDiff = undefined;
-      this._lastErpMeta = undefined;
-      this._lastErsp = undefined;
-      this._lastErspMeta = undefined;
-      this._syncAnalysisCsvButton();
-      void this._renderWindow();
-    });
-    this._erpTopoBtn = document.createElement("button");
-    this._erpTopoBtn.type = "button";
-    this._erpTopoBtn.textContent = "Scalp Map";
-    this._erpTopoBtn.title = "Compute joint-rejection 10-20 scalp topography at peak or scrubbed ERP latency";
-    this._erpTopoBtn.setAttribute("data-testid", "nd-eeg-erp-topo-toggle");
-    this._erpTopoBtn.style.cssText = `${BTN_CSS}display:none;`;
-    this._erpTopoBtn.addEventListener("click", () => {
-      this._erpTopoEnabled = !this._erpTopoEnabled;
-      this._erpTopoLatencyUserPinned = false;
-      this._syncErpTopoControlsVisibility();
-      this._syncAnalysisCsvButton();
-      if (this._erpTopoEnabled) {
-        void this._renderWindow();
-      } else {
-        this._lastErpTopomap = undefined;
-        this.node.dataset.eegState = JSON.stringify(this._exportState());
-        this._drawErp();
-      }
-    });
-    this._erpTopoSourceSelect = document.createElement("select");
-    this._erpTopoSourceSelect.setAttribute("aria-label", "ERP topomap condition source");
-    this._erpTopoSourceSelect.setAttribute("data-testid", "nd-eeg-erp-topo-source");
-    this._erpTopoSourceSelect.style.cssText = `${SELECT_CSS}display:none;`;
-    this._erpTopoSourceSelect.append(
-      new Option("Map: A", "a"),
-      new Option("Map: B", "b"),
-      new Option("Map: A−B", "diff"),
-    );
-    this._erpTopoSourceSelect.addEventListener("change", () => {
-      this._erpTopoSource = (this._erpTopoSourceSelect.value as "a" | "b" | "diff") || "a";
-      this._erpTopoLatencyUserPinned = false;
-      this._rebuildErpTopomapSlice();
-      this.node.dataset.eegState = JSON.stringify(this._exportState());
-      this._drawErp();
-    });
-    this._erpTopoLatencyInput = document.createElement("input");
-    this._erpTopoLatencyInput.type = "range";
-    this._erpTopoLatencyInput.min = "-200";
-    this._erpTopoLatencyInput.max = "800";
-    this._erpTopoLatencyInput.step = "5";
-    this._erpTopoLatencyInput.value = "0";
-    this._erpTopoLatencyInput.setAttribute("aria-label", "ERP topomap latency ms");
-    this._erpTopoLatencyInput.setAttribute("data-testid", "nd-eeg-erp-topo-latency");
-    this._erpTopoLatencyInput.style.cssText = "width:90px;display:none;";
-    this._erpTopoLatencyInput.addEventListener("input", () => {
-      this._erpTopoLatencyMs = Number(this._erpTopoLatencyInput.value) || 0;
-      this._erpTopoLatencyUserPinned = true;
-      this._rebuildErpTopomapSlice();
-      this.node.dataset.eegState = JSON.stringify(this._exportState());
-      this._drawErp();
-    });
-    this._erpTopoLatencyLabel = document.createElement("span");
-    this._erpTopoLatencyLabel.setAttribute("data-testid", "nd-eeg-erp-topo-latency-val");
-    this._erpTopoLatencyLabel.style.cssText = "color:#cfd5e0;font-family:ui-monospace,Menlo,monospace;display:none;";
-    this._analysisCsvBtn = document.createElement("button");
-    this._analysisCsvBtn.type = "button";
-    this._analysisCsvBtn.textContent = "Export CSV";
-    this._analysisCsvBtn.title = "Download current Welch PSD or ERP table as RFC-4180 CSV";
-    this._analysisCsvBtn.setAttribute("data-testid", "nd-eeg-analysis-csv");
-    this._analysisCsvBtn.style.cssText = `${BTN_CSS}display:none;`;
-    this._analysisCsvBtn.disabled = true;
-    this._analysisCsvBtn.addEventListener("click", () => this._downloadAnalysisCsv());
-    this._psdMetaEl = document.createElement("span");
-    this._psdMetaEl.style.cssText = "color:#9aa1ad;";
-    psdBar.append(
-      this._drawerTitleEl,
-      this._psdChannelSelect,
-      this._topoBandSelect,
-      this._erpTrialSelect,
-      this._erpCompareSelect,
-      this._erpRejectSelect,
-      this._erpTopoBtn,
-      this._erpTopoSourceSelect,
-      this._erpTopoLatencyInput,
-      this._erpTopoLatencyLabel,
-      this._analysisCsvBtn,
-      this._psdMetaEl,
+    };
+
+    const dom = buildEegViewerDom(
+      {
+        path,
+        windowSec: this._windowSec,
+        uvPerDiv: this._uvPerDiv,
+        demean: this._demean,
+        excludeBadSegments: this._excludeBadSegments,
+        topoBandId: this._topoBandId,
+        erpRejectUv: this._erpRejectUv,
+      },
+      {
+        onPrevTime: () => this._seek(this._startSec - this._windowSec),
+        onNextTime: () => this._seek(this._startSec + this._windowSec),
+        onSeek: (sec) => this._seek(sec),
+        onWindowSecChange: (sec) => {
+          this._windowSec = sec;
+          void this._renderWindow();
+        },
+        onScaleChange: (uv) => {
+          this._uvPerDiv = uv;
+          this._drawCurrent();
+        },
+        onMontageChange: (mode) => {
+          this._montage = mode;
+          this._chPage = 0;
+          this._rebuildDerivations();
+          void this._renderWindow();
+        },
+        onHighPassChange: (hz) => {
+          this._filter = { ...this._filter, highPassHz: hz };
+          this._syncDemeanCheckbox();
+          void this._renderWindow();
+        },
+        onLowPassChange: (hz) => {
+          this._filter = { ...this._filter, lowPassHz: hz };
+          void this._renderWindow();
+        },
+        onNotchChange: (hz) => {
+          this._filter = { ...this._filter, notchHz: hz };
+          void this._renderWindow();
+        },
+        onMarkerSourceChange: (mode) => {
+          this._markerSource = mode;
+          void this._renderWindow();
+        },
+        onDemeanChange: (enabled) => {
+          this._demean = enabled;
+          void this._renderWindow();
+        },
+        onToggleAnalysis: (mode) => this._toggleAnalysisMode(mode),
+        onExcludeBadChange: (enabled) => {
+          this._excludeBadSegments = enabled;
+          this._erpCache.clear();
+          this._erspCache.clear();
+          this._erpTopoCache.clear();
+          void this._renderWindow();
+        },
+        onToggleEventsEdit: () => this._toggleEventsEditMode(),
+        onToggleChannels: () => this._toggleChannelsDrawer(),
+        onOpenNotebook: () => void this._openInNotebook(),
+        onPrevCh: () => {
+          if (this._chPage > 0) {
+            this._chPage--;
+            void this._renderWindow();
+          }
+        },
+        onNextCh: () => {
+          if ((this._chPage + 1) * this._chPerPage < this._derivations.length) {
+            this._chPage++;
+            void this._renderWindow();
+          }
+        },
+        onCanvasHover: (e) => this._handleHover(e),
+        onCanvasClick: (e) => this._handleCanvasClick(e),
+        onPsdChannelChange: (channelId) => {
+          this._psdChannelId = channelId;
+          this._lastPsd = undefined;
+          this._lastPsdMeta = undefined;
+          clearDerivedAnalysis();
+          void this._renderWindow();
+        },
+        onTopoBandChange: (bandId) => {
+          this._topoBandId = bandId;
+          this._updateAnalysisDrawer();
+        },
+        onErpTrialChange: (trialType) => {
+          this._erpTrialType = trialType;
+          if (!this._erpTrialType || this._erpCompareTrialType === this._erpTrialType) {
+            this._erpCompareTrialType = "";
+          }
+          clearDerivedAnalysis();
+          this._refreshErpTrialOptions();
+          void this._renderWindow();
+        },
+        onErpCompareChange: (trialType) => {
+          this._erpCompareTrialType = trialType;
+          clearDerivedAnalysis();
+          void this._renderWindow();
+        },
+        onErpRejectChange: (uv) => {
+          this._erpRejectUv = uv;
+          clearDerivedAnalysis();
+          void this._renderWindow();
+        },
+        onErpTopoToggle: () => {
+          this._erpTopoEnabled = !this._erpTopoEnabled;
+          this._erpTopoLatencyUserPinned = false;
+          this._syncErpTopoControlsVisibility();
+          this._syncAnalysisCsvButton();
+          if (this._erpTopoEnabled) {
+            void this._renderWindow();
+          } else {
+            this._lastErpTopomap = undefined;
+            this.node.dataset.eegState = JSON.stringify(this._exportState());
+            this._drawErp();
+          }
+        },
+        onErpTopoSourceChange: (src) => {
+          this._erpTopoSource = src;
+          this._erpTopoLatencyUserPinned = false;
+          this._rebuildErpTopomapSlice();
+          this.node.dataset.eegState = JSON.stringify(this._exportState());
+          this._drawErp();
+        },
+        onErpTopoLatencyInput: (ms) => {
+          this._erpTopoLatencyMs = ms;
+          this._erpTopoLatencyUserPinned = true;
+          this._rebuildErpTopomapSlice();
+          this.node.dataset.eegState = JSON.stringify(this._exportState());
+          this._drawErp();
+        },
+        onDownloadAnalysisCsv: () => this._downloadAnalysisCsv(),
+        onAddEvent: () => this._addEventFromForm(),
+        onMarkBad: () => this._markBadFromForm(),
+        onSaveEvents: () => void this._saveBidsEvents(),
+        onSaveChannels: () => void this._saveBidsChannels(),
+      },
     );
 
-    const psdCanvasWrap = document.createElement("div");
-    psdCanvasWrap.style.cssText = "flex:1 1 auto;position:relative;min-height:110px;";
-    this._psdCanvas = document.createElement("canvas");
-    this._psdCanvas.style.cssText = "display:block;width:100%;height:100%;";
-    psdCanvasWrap.append(this._psdCanvas);
-    this._psdDrawer.append(psdBar, psdCanvasWrap);
+    this._infoEl = dom.infoEl;
+    this._hoverEl = dom.hoverEl;
+    this._windowSelect = dom.windowSelect;
+    this._scaleSelect = dom.scaleSelect;
+    this._montageSelect = dom.montageSelect;
+    this._hpSelect = dom.hpSelect;
+    this._lpSelect = dom.lpSelect;
+    this._notchSelect = dom.notchSelect;
+    this._markerSourceSelect = dom.markerSourceSelect;
+    this._psdToggleBtn = dom.psdToggleBtn;
+    this._stftToggleBtn = dom.stftToggleBtn;
+    this._topoToggleBtn = dom.topoToggleBtn;
+    this._erpToggleBtn = dom.erpToggleBtn;
+    this._erspToggleBtn = dom.erspToggleBtn;
+    this._excludeBadCb = dom.excludeBadCb;
+    this._excludeBadLabel = dom.excludeBadLabel;
+    this._editEventsBtn = dom.editEventsBtn;
+    this._channelsBtn = dom.channelsBtn;
+    this._demeanCb = dom.demeanCb;
+    this._pageEl = dom.pageEl;
+    this._timeInput = dom.timeInput;
+    this._canvas = dom.canvas;
+    this._psdDrawer = dom.psdDrawer;
+    this._drawerTitleEl = dom.drawerTitleEl;
+    this._psdChannelSelect = dom.psdChannelSelect;
+    this._topoBandSelect = dom.topoBandSelect;
+    this._erpTrialSelect = dom.erpTrialSelect;
+    this._erpCompareSelect = dom.erpCompareSelect;
+    this._erpRejectSelect = dom.erpRejectSelect;
+    this._erpTopoBtn = dom.erpTopoBtn;
+    this._erpTopoSourceSelect = dom.erpTopoSourceSelect;
+    this._erpTopoLatencyInput = dom.erpTopoLatencyInput;
+    this._erpTopoLatencyLabel = dom.erpTopoLatencyLabel;
+    this._analysisCsvBtn = dom.analysisCsvBtn;
+    this._psdMetaEl = dom.psdMetaEl;
+    this._psdCanvas = dom.psdCanvas;
+    this._eventsDrawer = dom.eventsDrawer;
+    this._eventsStatusEl = dom.eventsStatusEl;
+    this._eventOnsetInput = dom.eventOnsetInput;
+    this._eventDurInput = dom.eventDurInput;
+    this._eventLabelInput = dom.eventLabelInput;
+    this._eventsAddBtn = dom.eventsAddBtn;
+    this._eventsSaveBtn = dom.eventsSaveBtn;
+    this._eventsListEl = dom.eventsListEl;
+    this._channelsDrawer = dom.channelsDrawer;
+    this._channelsStatusEl = dom.channelsStatusEl;
+    this._channelsSaveBtn = dom.channelsSaveBtn;
+    this._channelsListEl = dom.channelsListEl;
 
-    // Collapsible lossless BIDS *_events.tsv editor drawer (only active in Edit Events mode)
-    this._eventsDrawer = document.createElement("div");
-    this._eventsDrawer.className = "nd-eeg-events-drawer";
-    this._eventsDrawer.style.cssText =
-      "display:none;flex-direction:column;max-height:185px;flex-shrink:0;border-top:1px solid #2c313b;background:#14171f;";
-    const evBar = document.createElement("div");
-    evBar.style.cssText =
-      "display:flex;flex-wrap:wrap;align-items:center;gap:6px;padding:5px 10px;background:#1a1d24;border-bottom:1px solid #262b35;font-size:11px;";
-    const evTitle = document.createElement("strong");
-    evTitle.textContent = "BIDS Events Editor";
-
-    this._eventOnsetInput = document.createElement("input");
-    this._eventOnsetInput.type = "number";
-    this._eventOnsetInput.step = "0.01";
-    this._eventOnsetInput.min = "0";
-    this._eventOnsetInput.placeholder = "onset (s)";
-    this._eventOnsetInput.setAttribute("aria-label", "Event onset seconds");
-    this._eventOnsetInput.style.cssText = `${SELECT_CSS}width:74px;`;
-
-    this._eventDurInput = document.createElement("input");
-    this._eventDurInput.type = "number";
-    this._eventDurInput.step = "0.01";
-    this._eventDurInput.min = "0";
-    this._eventDurInput.value = "0";
-    this._eventDurInput.placeholder = "dur (s)";
-    this._eventDurInput.setAttribute("aria-label", "Event duration seconds");
-    this._eventDurInput.style.cssText = `${SELECT_CSS}width:64px;`;
-
-    this._eventLabelInput = document.createElement("input");
-    this._eventLabelInput.type = "text";
-    this._eventLabelInput.placeholder = "trial_type / label";
-    this._eventLabelInput.setAttribute("aria-label", "Event label");
-    this._eventLabelInput.style.cssText = `${SELECT_CSS}width:130px;`;
-
-    this._eventsAddBtn = document.createElement("button");
-    this._eventsAddBtn.type = "button";
-    this._eventsAddBtn.textContent = "+ Add";
-    this._eventsAddBtn.style.cssText = BTN_CSS;
-    this._eventsAddBtn.addEventListener("click", () => this._addEventFromForm());
-
-    const markBadBtn = document.createElement("button");
-    markBadBtn.type = "button";
-    markBadBtn.textContent = "+ Mark BAD";
-    markBadBtn.title = "Add a BAD_artifact segment at the entered onset/duration (defaults to 1.0 s if duration is 0)";
-    markBadBtn.setAttribute("data-testid", "nd-eeg-mark-bad");
-    markBadBtn.style.cssText = `${BTN_CSS}border-color:#ef4444;color:#fca5a5;`;
-    markBadBtn.addEventListener("click", () => this._markBadFromForm());
-
-    this._eventsSaveBtn = document.createElement("button");
-    this._eventsSaveBtn.type = "button";
-    this._eventsSaveBtn.textContent = "Save *_events.tsv";
-    this._eventsSaveBtn.style.cssText = `${BTN_CSS}border-color:#5aa9ff;`;
-    this._eventsSaveBtn.addEventListener("click", () => void this._saveBidsEvents());
-
-    this._eventsStatusEl = document.createElement("span");
-    this._eventsStatusEl.style.cssText = "color:#9aa1ad;";
-    evBar.append(
-      evTitle,
-      this._eventOnsetInput,
-      this._eventDurInput,
-      this._eventLabelInput,
-      this._eventsAddBtn,
-      markBadBtn,
-      this._eventsSaveBtn,
-      this._eventsStatusEl,
-    );
-
-    this._eventsListEl = document.createElement("div");
-    this._eventsListEl.style.cssText =
-      "flex:1 1 auto;overflow-y:auto;padding:4px 10px;display:flex;flex-direction:column;gap:3px;font-size:11px;";
-    this._eventsDrawer.append(evBar, this._eventsListEl);
-
-    // Collapsible lossless BIDS *_channels.tsv bad-channel drawer
-    this._channelsDrawer = document.createElement("div");
-    this._channelsDrawer.className = "nd-eeg-channels-drawer";
-    this._channelsDrawer.style.cssText =
-      "display:none;flex-direction:column;max-height:190px;flex-shrink:0;border-top:1px solid #2c313b;background:#14171f;";
-    const chBar = document.createElement("div");
-    chBar.style.cssText =
-      "display:flex;flex-wrap:wrap;align-items:center;gap:6px;padding:5px 10px;background:#1a1d24;border-bottom:1px solid #262b35;font-size:11px;";
-    const chTitle = document.createElement("strong");
-    chTitle.textContent = "BIDS Channels (Good / Bad)";
-    this._channelsSaveBtn = document.createElement("button");
-    this._channelsSaveBtn.type = "button";
-    this._channelsSaveBtn.textContent = "Save *_channels.tsv";
-    this._channelsSaveBtn.setAttribute("data-testid", "nd-eeg-channels-save");
-    this._channelsSaveBtn.style.cssText = `${BTN_CSS}border-color:#5aa9ff;`;
-    this._channelsSaveBtn.addEventListener("click", () => void this._saveBidsChannels());
-    this._channelsStatusEl = document.createElement("span");
-    this._channelsStatusEl.setAttribute("data-testid", "nd-eeg-channels-status");
-    this._channelsStatusEl.style.cssText = "color:#9aa1ad;";
-    chBar.append(chTitle, this._channelsSaveBtn, this._channelsStatusEl);
-    this._channelsListEl = document.createElement("div");
-    this._channelsListEl.style.cssText =
-      "flex:1 1 auto;overflow-y:auto;padding:4px 10px;display:flex;flex-direction:column;gap:3px;font-size:11px;";
-    this._channelsDrawer.append(chBar, this._channelsListEl);
-
-    this.node.append(bar, statusBar, canvasWrap, this._psdDrawer, this._eventsDrawer, this._channelsDrawer);
+    this.node.append(dom.bar, dom.statusBar, dom.canvasWrap, this._psdDrawer, this._eventsDrawer, this._channelsDrawer);
 
     this._resizeObs = new ResizeObserver(() => {
       if (this._recording) {
@@ -887,8 +450,8 @@ export class EegViewerWidget extends Widget {
         if (this._analysisMode !== "none") this._drawAnalysisCanvas();
       }
     });
-    this._resizeObs.observe(canvasWrap);
-    this._resizeObs.observe(psdCanvasWrap);
+    this._resizeObs.observe(dom.canvasWrap);
+    this._resizeObs.observe(dom.psdCanvasWrap);
 
     // Expose deterministic state inspector for automated smoke verification.
     (this.node as unknown as { __ndEegState?: () => object }).__ndEegState = () => this._exportState();
@@ -1277,75 +840,26 @@ export class EegViewerWidget extends Widget {
 
   private _renderEventsEditor(): void {
     const model = this._bidsEventsModel;
-    this._eventsListEl.replaceChildren();
-    if (this._bidsEventsLoadState === "loading") {
-      this._eventsAddBtn.disabled = true;
-      this._eventsSaveBtn.disabled = true;
-      this._eventsStatusEl.textContent = "Loading sibling *_events.tsv…";
-      return;
-    }
-    if (this._bidsEventsLoadState === "error") {
-      this._eventsAddBtn.disabled = true;
-      this._eventsSaveBtn.disabled = true;
-      this._eventsStatusEl.textContent = `Read-only (load error): ${this._bidsEventsLoadError ?? "Could not read *_events.tsv"}`;
-      return;
-    }
-    if (!this._bidsEventsPath || !model) {
-      this._eventsAddBtn.disabled = true;
-      this._eventsSaveBtn.disabled = true;
-      this._eventsStatusEl.textContent = "BIDS event editing requires a BIDS *_eeg.<ext> filename.";
-      return;
-    }
-    const canSave = model.canSave;
-    this._eventsAddBtn.disabled = !canSave;
-    this._eventsSaveBtn.disabled = !canSave || !model.dirty;
-    this._eventsStatusEl.textContent = !canSave
-      ? `Read-only: ${model.readOnlyReason}`
-      : model.dirty
-        ? `Unsaved changes to /data/${this._bidsEventsPath} (click waveform to pick onset)`
-        : `/data/${this._bidsEventsPath} · click waveform to pick onset`;
-
-    const events = model.events();
-    if (!events.length) {
-      const empty = document.createElement("div");
-      empty.style.color = "#8a92a0";
-      empty.textContent = "No events yet. Click the waveform or enter onset + label above to add one.";
-      this._eventsListEl.append(empty);
-      return;
-    }
-    for (const ev of events.slice(0, 200)) {
-      const row = document.createElement("div");
-      row.style.cssText =
-        "display:flex;align-items:center;justify-content:space-between;gap:8px;padding:2px 6px;border-radius:3px;background:#1a1d24;";
-      const txt = document.createElement("span");
-      txt.style.cssText = "font-family:ui-monospace,Menlo,monospace;";
-      txt.textContent = `${ev.onsetSec.toFixed(3)}s (+${ev.durationSec.toFixed(2)}s) · ${ev.label}`;
-      const btns = document.createElement("span");
-      btns.style.cssText = "display:flex;gap:4px;";
-
-      const jumpBtn = document.createElement("button");
-      jumpBtn.type = "button";
-      jumpBtn.textContent = "Go";
-      jumpBtn.style.cssText = BTN_CSS;
-      jumpBtn.addEventListener("click", () => this._seek(Math.max(0, ev.onsetSec - this._windowSec * 0.25)));
-
-      const delBtn = document.createElement("button");
-      delBtn.type = "button";
-      delBtn.textContent = "Delete";
-      delBtn.style.cssText = BTN_CSS;
-      delBtn.disabled = !canSave;
-      delBtn.addEventListener("click", () => {
-        if (model.deleteEvent(ev.id)) {
-          this._bidsEvents = model.events(); this._bidsEventsRev++;
+    renderBidsEventsDrawer({
+      listEl: this._eventsListEl,
+      statusEl: this._eventsStatusEl,
+      addBtn: this._eventsAddBtn,
+      saveBtn: this._eventsSaveBtn,
+      loadState: this._bidsEventsLoadState,
+      loadError: this._bidsEventsLoadError,
+      saving: this._eventsSaving,
+      bidsEventsPath: this._bidsEventsPath,
+      model,
+      onJump: (onsetSec) => this._seek(Math.max(0, onsetSec - this._windowSec * 0.25)),
+      onDelete: (eventId) => {
+        if (model?.deleteEvent(eventId)) {
+          this._bidsEvents = model.events();
+          this._bidsEventsRev++;
           this._renderEventsEditor();
           void this._renderWindow();
         }
-      });
-
-      btns.append(jumpBtn, delBtn);
-      row.append(txt, btns);
-      this._eventsListEl.append(row);
-    }
+      },
+    });
   }
 
   private _addEventFromForm(): void {
@@ -1390,7 +904,7 @@ export class EegViewerWidget extends Widget {
   private async _saveBidsEvents(): Promise<void> {
     const model = this._bidsEventsModel;
     const targetPath = this._bidsEventsPath;
-    if (!model || !targetPath) return;
+    if (this._eventsSaving || !model || !targetPath) return;
     if (this._bidsEventsLoadState !== "loaded" && this._bidsEventsLoadState !== "absent") {
       this._eventsStatusEl.textContent = "Refused save: sibling *_events.tsv was not cleanly loaded.";
       return;
@@ -1399,56 +913,43 @@ export class EegViewerWidget extends Widget {
       this._eventsStatusEl.textContent = `Refused save: ${model.readOnlyReason}`;
       return;
     }
-    const bridge = getBridge();
+    this._eventsSaving = true;
+    this._eventsSaveBtn.disabled = true;
+    let revAtSerialize = this._bidsEventsRev;
     try {
-      let existing: Awaited<ReturnType<typeof bridge.stat>> | undefined;
-      let confirmedAbsent = false;
-      try {
-        existing = await bridge.stat(targetPath);
-      } catch (err) {
-        const code = (err as { code?: string })?.code;
-        const msg = errorMessage(err);
-        if (code === "ENOENT" || /ENOENT|not found|no such file/i.test(msg)) {
-          confirmedAbsent = true;
-        } else {
-          this._eventsStatusEl.textContent = `Refused save: could not verify ${targetPath} on disk (${msg}).`;
-          return;
-        }
+      const res = await writeOptimisticBidsSidecar(getBridge(), {
+        path: targetPath,
+        label: "*_events.tsv",
+        getContent: () => {
+          revAtSerialize = this._bidsEventsRev;
+          return model.serialize();
+        },
+        existedOnDisk: this._bidsEventsExistsOnDisk,
+        expectedMtimeMs: this._bidsEventsMtimeMs,
+        expectedContent: this._bidsEventsLastSavedContent,
+      });
+      if (res.status !== "saved") {
+        this._eventsStatusEl.textContent = res.status === "conflict" ? res.message : `Save failed: ${res.message}`;
+        return;
       }
-
-      if (!this._bidsEventsExistsOnDisk) {
-        if (!confirmedAbsent || existing) {
-          this._eventsStatusEl.textContent =
-            "Conflict: *_events.tsv already exists on disk. Reload before saving to avoid overwriting it.";
-          return;
-        }
-      } else {
-        if (!existing || existing.dir) {
-          this._eventsStatusEl.textContent =
-            "Conflict: *_events.tsv was deleted or replaced on disk since opened. Reload before saving.";
-          return;
-        }
-        if (
-          this._bidsEventsMtimeMs === undefined
-          || Math.abs(existing.mtimeMs - this._bidsEventsMtimeMs) > 1
-        ) {
-          this._eventsStatusEl.textContent =
-            "Conflict: *_events.tsv changed on disk since opened. Reload before saving to avoid overwriting external edits.";
-          return;
-        }
-      }
-      const serialized = model.serialize();
-      await bridge.write(targetPath, new TextEncoder().encode(serialized));
-      const updated = await bridge.stat(targetPath).catch(() => undefined);
       this._bidsEventsExistsOnDisk = true;
       this._bidsEventsLoadState = "loaded";
-      this._bidsEventsMtimeMs = updated?.mtimeMs ?? Date.now();
-      model.markSaved();
-      this._eventsStatusEl.textContent = `Saved lossless TSV to /data/${targetPath}`;
-      this._renderEventsEditor();
+      this._bidsEventsMtimeMs = res.mtimeMs;
+      this._bidsEventsLastSavedContent = res.writtenContent;
+      if (this._bidsEventsRev === revAtSerialize) {
+        model.markSaved();
+        this._renderEventsEditor();
+        this._eventsStatusEl.textContent = `Saved lossless TSV to /data/${targetPath}`;
+      } else {
+        this._renderEventsEditor();
+        this._eventsStatusEl.textContent = `Saved earlier revision of /data/${targetPath}; newer event edits remain unsaved.`;
+      }
       this.node.dataset.eegState = JSON.stringify(this._exportState());
     } catch (err) {
       this._eventsStatusEl.textContent = `Save failed: ${errorMessage(err)}`;
+    } finally {
+      this._eventsSaving = false;
+      this._eventsSaveBtn.disabled = !Boolean(this._bidsEventsPath && this._bidsEventsModel?.canSave && this._bidsEventsModel.dirty);
     }
   }
 
@@ -1550,60 +1051,40 @@ export class EegViewerWidget extends Widget {
     }
     this._bidsEventsLoadState = "loading";
     this._bidsEventsLoadError = undefined;
-    const bridge = getBridge();
-    let st;
-    try {
-      st = await bridge.stat(eventsPath);
-    } catch (err) {
-      if (gen !== this._loadGen || this.isDisposed) return;
-      const code = (err as { code?: string })?.code;
-      const msg = errorMessage(err);
-      if (code === "ENOENT" || /ENOENT|not found|no such file/i.test(msg)) {
-        this._bidsEventsLoadState = "absent";
-        this._bidsEventsExistsOnDisk = false;
-        this._bidsEventsPath = eventsPath;
-        if (this._eventsEditMode && !this._bidsEventsModel) {
-          this._bidsEventsModel = LosslessBidsEventsModel.createEmpty();
-        }
-      } else {
-        this._bidsEventsLoadState = "error";
-        this._bidsEventsLoadError = msg;
-        this._bidsEventsExistsOnDisk = true;
+    const res = await readBoundedBidsSidecar(getBridge(), eventsPath, MAX_BIDS_EVENTS_BYTES);
+    if (gen !== this._loadGen || this.isDisposed) return;
+    if (res.status === "absent") {
+      this._bidsEventsLoadState = "absent";
+      this._bidsEventsExistsOnDisk = false;
+      this._bidsEventsPath = eventsPath;
+      if (this._eventsEditMode && !this._bidsEventsModel) {
+        this._bidsEventsModel = LosslessBidsEventsModel.createEmpty();
       }
       if (this._eventsEditMode) this._renderEventsEditor();
       return;
     }
-
-    if (gen !== this._loadGen || this.isDisposed) return;
-    if (st.dir) {
+    if (res.status === "error") {
       this._bidsEventsLoadState = "error";
-      this._bidsEventsLoadError = `${eventsPath} is a directory.`;
+      this._bidsEventsLoadError = res.message;
       this._bidsEventsExistsOnDisk = true;
       if (this._eventsEditMode) this._renderEventsEditor();
       return;
     }
-
     try {
-      const toRead = Math.min(st.size, MAX_BIDS_EVENTS_BYTES);
-      const raw = toRead > 0 ? await bridge.readRange(eventsPath, 0, toRead) : new Uint8Array(0);
-      if (gen !== this._loadGen || this.isDisposed) return;
-      const byteTruncated = st.size > MAX_BIDS_EVENTS_BYTES;
-      // Preserve UTF-8 BOM verbatim; use fatal decoding for full editable files,
-      // and non-fatal only for >2 MiB truncated read-only previews where the cut may split a codepoint.
-      const text = new TextDecoder("utf-8", { ignoreBOM: true, fatal: !byteTruncated }).decode(raw);
-      const model = LosslessBidsEventsModel.parse(text, { byteTruncated });
+      const model = LosslessBidsEventsModel.parse(res.text, { byteTruncated: res.byteTruncated });
       this._bidsEventsModel = model;
-      this._bidsEventsMtimeMs = st.mtimeMs;
+      this._bidsEventsMtimeMs = res.mtimeMs;
+      this._bidsEventsLastSavedContent = undefined;
       this._bidsEventsExistsOnDisk = true;
       this._bidsEventsLoadState = "loaded";
-      this._bidsEvents = model.events(); this._bidsEventsRev++;
+      this._bidsEvents = model.events();
+      this._bidsEventsRev++;
       this._bidsEventsPath = eventsPath;
       this._bidsEventsTruncated = !model.canSave;
       this._updateInfoBar();
       if (this._eventsEditMode) this._renderEventsEditor();
       void this._renderWindow();
     } catch (err) {
-      if (gen !== this._loadGen || this.isDisposed) return;
       this._bidsEventsLoadState = "error";
       this._bidsEventsLoadError = errorMessage(err);
       this._bidsEventsExistsOnDisk = true;
@@ -1699,48 +1180,30 @@ export class EegViewerWidget extends Widget {
     }
     this._bidsChannelsLoadState = "loading";
     this._bidsChannelsLoadError = undefined;
-    const bridge = getBridge();
-    let st;
-    try {
-      st = await bridge.stat(channelsPath);
-    } catch (err) {
-      if (gen !== this._loadGen || this.isDisposed) return;
-      const code = (err as { code?: string })?.code;
-      const msg = errorMessage(err);
-      if (code === "ENOENT" || /ENOENT|not found|no such file/i.test(msg)) {
-        this._bidsChannelsLoadState = "absent";
-        this._bidsChannelsExistsOnDisk = false;
-        this._bidsChannelsPath = channelsPath;
-        if (this._channelsEditMode && !this._bidsChannelsModel && this._recording) {
-          this._bidsChannelsModel = LosslessBidsChannelsModel.createFromChannels(this._recording.channels);
-        }
-      } else {
-        this._bidsChannelsLoadState = "error";
-        this._bidsChannelsLoadError = msg;
-        this._bidsChannelsExistsOnDisk = true;
+    const res = await readBoundedBidsSidecar(getBridge(), channelsPath, MAX_BIDS_CHANNELS_BYTES);
+    if (gen !== this._loadGen || this.isDisposed) return;
+    if (res.status === "absent") {
+      this._bidsChannelsLoadState = "absent";
+      this._bidsChannelsExistsOnDisk = false;
+      this._bidsChannelsPath = channelsPath;
+      if (this._channelsEditMode && !this._bidsChannelsModel && this._recording) {
+        this._bidsChannelsModel = LosslessBidsChannelsModel.createFromChannels(this._recording.channels);
       }
       if (this._channelsEditMode) this._renderChannelsEditor();
       return;
     }
-
-    if (gen !== this._loadGen || this.isDisposed) return;
-    if (st.dir) {
+    if (res.status === "error") {
       this._bidsChannelsLoadState = "error";
-      this._bidsChannelsLoadError = `${channelsPath} is a directory.`;
+      this._bidsChannelsLoadError = res.message;
       this._bidsChannelsExistsOnDisk = true;
       if (this._channelsEditMode) this._renderChannelsEditor();
       return;
     }
-
     try {
-      const toRead = Math.min(st.size, MAX_BIDS_CHANNELS_BYTES);
-      const raw = toRead > 0 ? await bridge.readRange(channelsPath, 0, toRead) : new Uint8Array(0);
-      if (gen !== this._loadGen || this.isDisposed) return;
-      const byteTruncated = st.size > MAX_BIDS_CHANNELS_BYTES;
-      const text = new TextDecoder("utf-8", { ignoreBOM: true, fatal: !byteTruncated }).decode(raw);
-      const model = LosslessBidsChannelsModel.parse(text, { byteTruncated });
+      const model = LosslessBidsChannelsModel.parse(res.text, { byteTruncated: res.byteTruncated });
       this._bidsChannelsModel = model;
-      this._bidsChannelsMtimeMs = st.mtimeMs;
+      this._bidsChannelsMtimeMs = res.mtimeMs;
+      this._bidsChannelsLastSavedContent = undefined;
       this._bidsChannelsExistsOnDisk = true;
       this._bidsChannelsLoadState = "loaded";
       this._bidsChannelsPath = channelsPath;
@@ -1751,7 +1214,6 @@ export class EegViewerWidget extends Widget {
       this._updateInfoBar();
       if (this._channelsEditMode) this._renderChannelsEditor();
     } catch (err) {
-      if (gen !== this._loadGen || this.isDisposed) return;
       this._bidsChannelsLoadState = "error";
       this._bidsChannelsLoadError = errorMessage(err);
       this._bidsChannelsExistsOnDisk = true;
@@ -1796,38 +1258,38 @@ export class EegViewerWidget extends Widget {
 
   private async _saveBidsChannels(): Promise<void> {
     if (this._channelsSaving || !this._bidsChannelsPath || !this._bidsChannelsModel || !this._bidsChannelsModel.canSave) return;
-    const bridge = getBridge();
+    const model = this._bidsChannelsModel;
     this._channelsSaving = true;
     this._channelsSaveBtn.disabled = true;
-    const revAtSaveStart = this._channelsRev;
+    let revAtSerialize = this._channelsRev;
+    let savedBadCount = this._badChannelNames.size;
     try {
-      // Check for external modification / creation before overwriting.
-      let diskExists = false;
-      let diskMtime: number | undefined;
-      try {
-        const st = await bridge.stat(this._bidsChannelsPath);
-        diskExists = true;
-        diskMtime = st.mtimeMs;
-      } catch (err) {
-        const msg = errorMessage(err);
-        if (!/ENOENT|not found|no such file/i.test(msg)) throw err;
-      }
-      if (
-        (this._bidsChannelsExistsOnDisk && (!diskExists || (this._bidsChannelsMtimeMs !== undefined && diskMtime !== this._bidsChannelsMtimeMs))) ||
-        (!this._bidsChannelsExistsOnDisk && diskExists)
-      ) {
-        this._channelsStatusEl.textContent = `Conflict: ${this._bidsChannelsPath} changed externally. Reopen recording to reload.`;
+      const res = await writeOptimisticBidsSidecar(getBridge(), {
+        path: this._bidsChannelsPath,
+        label: this._bidsChannelsPath,
+        getContent: () => {
+          revAtSerialize = this._channelsRev;
+          savedBadCount = this._badChannelNames.size;
+          return model.serialize();
+        },
+        existedOnDisk: this._bidsChannelsExistsOnDisk,
+        expectedMtimeMs: this._bidsChannelsMtimeMs,
+        expectedContent: this._bidsChannelsLastSavedContent,
+        mtimeToleranceMs: 0,
+      });
+      if (res.status !== "saved") {
+        this._channelsStatusEl.textContent =
+          res.status === "conflict"
+            ? `Conflict: ${this._bidsChannelsPath} changed externally. Reopen recording to reload.`
+            : `Save failed (edits kept): ${res.message}`;
         return;
       }
-      const serialized = this._bidsChannelsModel.serialize();
-      const savedBadCount = this._badChannelNames.size;
-      await bridge.write(this._bidsChannelsPath, new TextEncoder().encode(serialized));
-      const newSt = await bridge.stat(this._bidsChannelsPath).catch(() => undefined);
       this._bidsChannelsExistsOnDisk = true;
-      this._bidsChannelsMtimeMs = newSt?.mtimeMs;
+      this._bidsChannelsMtimeMs = res.mtimeMs;
+      this._bidsChannelsLastSavedContent = res.writtenContent;
       this._bidsChannelsLoadState = "loaded";
-      if (this._channelsRev === revAtSaveStart) {
-        this._bidsChannelsModel.markSaved();
+      if (this._channelsRev === revAtSerialize) {
+        model.markSaved();
         this._channelsStatusEl.textContent = `Saved /data/${this._bidsChannelsPath} (${savedBadCount} bad).`;
       } else {
         this._channelsStatusEl.textContent = `Saved earlier revision of /data/${this._bidsChannelsPath}; newer channel edits remain unsaved.`;
@@ -1842,101 +1304,27 @@ export class EegViewerWidget extends Widget {
   }
 
   private _renderChannelsEditor(): void {
-    this._channelsListEl.replaceChildren();
-    const rec = this._recording;
-    if (!rec) {
-      this._channelsStatusEl.textContent = "Loading recording…";
-      this._channelsSaveBtn.disabled = true;
-      return;
-    }
-    const isLoading = this._bidsChannelsLoadState === "loading";
-    const canPersist = Boolean(!isLoading && !this._channelsSaving && this._bidsChannelsPath && this._bidsChannelsModel?.canSave);
-    this._channelsSaveBtn.disabled = !canPersist;
-    if (isLoading) {
-      this._channelsStatusEl.textContent = "Loading *_channels.tsv…";
-    } else if (!this._bidsChannelsPath) {
-      this._channelsStatusEl.textContent = "Non-BIDS filename: bad flags apply to this session only (rename *_eeg.<ext> to save *_channels.tsv).";
-    } else if (this._bidsChannelsLoadState === "error") {
-      this._channelsStatusEl.textContent = `Read-only: ${this._bidsChannelsLoadError ?? "could not read *_channels.tsv"}`;
-    } else if (this._bidsChannelsModel && !this._bidsChannelsModel.canSave) {
-      this._channelsStatusEl.textContent = `Read-only: ${this._bidsChannelsModel.readOnlyReason}`;
-    } else {
-      const dirtyStr = this._bidsChannelsModel?.dirty ? " · unsaved edits" : "";
-      this._channelsStatusEl.textContent = `${this._bidsChannelsPath} · ${this._badChannelNames.size} bad / ${rec.channels.length} ch${dirtyStr}`;
-    }
-
-    for (const ch of rec.channels) {
-      const key = ch.label.trim();
-      const isBad = this._badChannelNames.has(key);
-      const row = document.createElement("div");
-      row.style.cssText =
-        "display:flex;align-items:center;gap:8px;padding:2px 4px;border-bottom:1px solid rgba(255,255,255,0.05);";
-      const nameSpan = document.createElement("span");
-      nameSpan.style.cssText = `min-width:90px;font-family:ui-monospace,Menlo,monospace;color:${isBad ? "#f87171" : "#cfd5e0"};`;
-      nameSpan.textContent = ch.label;
-      const metaSpan = document.createElement("span");
-      metaSpan.style.cssText = "min-width:85px;color:#8a92a0;";
-      metaSpan.textContent = `${Math.round(ch.sampleRate)} Hz · ${ch.unit || "n/a"}`;
-      const toggleBtn = document.createElement("button");
-      toggleBtn.type = "button";
-      toggleBtn.disabled = isLoading;
-      toggleBtn.setAttribute("data-channel-name", key);
-      toggleBtn.setAttribute("data-channel-status", isBad ? "bad" : "good");
-      toggleBtn.textContent = isBad ? "BAD (click → good)" : "good (click → bad)";
-      toggleBtn.style.cssText = isBad
-        ? `${BTN_CSS}border-color:#f87171;color:#fca5a5;`
-        : BTN_CSS;
-      toggleBtn.addEventListener("click", () => this._toggleChannelBadStatus(key));
-      row.append(nameSpan, metaSpan, toggleBtn);
-      const desc = this._bidsChannelsModel?.getStatus(key).description;
-      if (desc) {
-        const descEl = document.createElement("span");
-        descEl.style.cssText = "color:#9aa1ad;font-style:italic;";
-        descEl.textContent = desc;
-        row.append(descEl);
-      }
-      this._channelsListEl.append(row);
-    }
+    renderBidsChannelsDrawer({
+      listEl: this._channelsListEl,
+      statusEl: this._channelsStatusEl,
+      saveBtn: this._channelsSaveBtn,
+      recording: this._recording,
+      loadState: this._bidsChannelsLoadState,
+      loadError: this._bidsChannelsLoadError,
+      saving: this._channelsSaving,
+      bidsChannelsPath: this._bidsChannelsPath,
+      model: this._bidsChannelsModel,
+      badChannelNames: this._badChannelNames,
+      onToggleBad: (key) => this._toggleChannelBadStatus(key),
+    });
   }
 
-  /**
-   * Selects the exact voltage-compatible, sample-rate-aligned, GOOD EEG-eligible channel pool
-   * for Common Average Reference (returns empty when fewer than 2 channels qualify).
-   * Bad channels from `*_channels.tsv` are filtered BEFORE selecting the anchor channel so a bad
-   * first channel never drops CAR or biases the reference.
-   */
   private _computeCarPoolIndices(rec: EegRecording): number[] {
-    const refCh = rec.channels.find((c) => c.isEegEligible && !this._isChannelBad(c.label));
-    if (!refCh) return [];
-    const refScale = voltageScaleToUv(refCh.unit);
-    const refUnit = refCh.unit.trim().toLowerCase().replace(/μ/g, "µ");
-    const refSr = refCh.sampleRate;
-    const pool = rec.channels
-      .filter((c) => {
-        if (!c.isEegEligible || this._isChannelBad(c.label) || Math.abs(c.sampleRate - refSr) >= 1e-3) return false;
-        if (refScale !== undefined) return voltageScaleToUv(c.unit) !== undefined;
-        return c.unit.trim().toLowerCase().replace(/μ/g, "µ") === refUnit;
-      })
-      .map((c) => c.index);
-    return pool.length >= 2 ? pool : [];
+    return computeCarPoolIndices(rec, (label) => this._isChannelBad(label));
   }
 
-  private _goodMappedTopoChannels(rec: EegRecording): { index: number; label: string; sampleRate: number; unit: string }[] {
-    const out: { index: number; label: string; sampleRate: number; unit: string }[] = [];
-    const seenCanonical = new Set<string>();
-    const refSr = this._derivations.find((d) => d.id === this._psdChannelId)?.sampleRate ?? rec.channels.find((c) => c.isEegEligible && !this._isChannelBad(c.label))?.sampleRate;
-    for (const c of rec.channels) {
-      if (!c.isEegEligible || this._isChannelBad(c.label)) continue;
-      if (voltageScaleToUv(c.unit) === undefined) continue;
-      if (refSr !== undefined && Math.abs(c.sampleRate - refSr) >= 1e-3) continue;
-      const parsed = parseElectrodeLabel(c.label);
-      if (!parsed || parsed.alreadyBipolar || !ELECTRODE_2D_COORDS[parsed.canonical]) continue;
-      if (seenCanonical.has(parsed.canonical)) continue;
-      seenCanonical.add(parsed.canonical);
-      out.push({ index: c.index, label: c.label, sampleRate: c.sampleRate, unit: c.unit });
-      if (out.length >= 64) break;
-    }
-    return out;
+  private _goodMappedTopoChannels(rec: EegRecording): MappedTopoChannel[] {
+    return collectGoodMappedTopoChannels(rec, this._derivations, this._psdChannelId, (label) => this._isChannelBad(label));
   }
 
   private async _renderWindow(): Promise<void> {
@@ -2261,25 +1649,7 @@ export class EegViewerWidget extends Widget {
   }
 
   private _collectStimulusEvents(rec: EegRecording, trialType: string): { onsetSec: number; label: string }[] {
-    const allEvents: { onsetSec: number; label: string }[] = [];
-    if (this._markerSource === "bids" || this._markerSource === "both") {
-      for (const ev of this._bidsEvents) {
-        if (isBadEventLabel(ev.label)) continue;
-        if (!trialType || ev.label === trialType) {
-          allEvents.push({ onsetSec: ev.onsetSec, label: ev.label });
-        }
-      }
-    }
-    if (this._markerSource === "file" || this._markerSource === "both") {
-      for (const m of rec.markers) {
-        if (isBadEventLabel(m.label)) continue;
-        if (!trialType || m.label === trialType) {
-          allEvents.push({ onsetSec: m.onsetSec, label: m.label });
-        }
-      }
-    }
-    allEvents.sort((a, b) => a.onsetSec - b.onsetSec);
-    return allEvents;
+    return collectStimulusEvents(rec, this._bidsEvents, this._markerSource, trialType);
   }
 
   private async _computeSingleConditionErp(
@@ -2293,47 +1663,18 @@ export class EegViewerWidget extends Widget {
     const cached = this._erpCache.get(cacheKey);
     if (cached) return cached;
 
-    const fs = deriv.sampleRate;
-    const preSec = 0.2;
-    const postSec = 0.8;
-    const allEvents = this._collectStimulusEvents(rec, trialType);
-    const carPool = this._montage === "car" ? this._computeCarPoolIndices(rec) : [];
-    const badIntervals = this._activeBadIntervals();
-
-    const ext = await extractChannelEpochs(
+    const erp = await computeConditionErpFromRecording({
       rec,
       deriv,
-      allEvents,
-      {
-        preSec,
-        postSec,
-        filter: this._filter,
-        carPool,
-        badIntervals,
-        excludeEmbeddedBad: this._excludeBadSegments,
-        maxEpochs: MAX_ERP_EPOCHS,
-        isCancelled: () => gen !== this._renderGen || this.isDisposed || this._analysisMode !== "erp",
-      },
-      {
-        voltageScaleToUv,
-        buildFilterChain,
-        filterContextMarginSec,
-        filterContiguousFiniteRuns,
-        intervalOverlapsBad,
-      },
-    );
-    if (ext.cancelled || gen !== this._renderGen || this.isDisposed || this._analysisMode !== "erp") return undefined;
-
-    const erp = computeErpAverage(
-      ext.epochs,
-      { fs, preSec, postSec, rejectPeakToPeakUv: this._erpRejectUv },
-      {
-        totalEvents: ext.totalEvents,
-        skippedBoundary: ext.skippedBoundary,
-        rejectedBad: ext.rejectedBad,
-        truncated: ext.truncated,
-      },
-    );
+      allEvents: this._collectStimulusEvents(rec, trialType),
+      filter: this._filter,
+      carPool: this._montage === "car" ? this._computeCarPoolIndices(rec) : [],
+      badIntervals: this._activeBadIntervals(),
+      excludeBadSegments: this._excludeBadSegments,
+      rejectPeakToPeakUv: this._erpRejectUv,
+      isCancelled: () => gen !== this._renderGen || this.isDisposed || this._analysisMode !== "erp",
+    });
+    if (!erp) return undefined;
     if (this._erpCache.size >= 16) {
       const oldest = this._erpCache.keys().next().value;
       if (oldest !== undefined) this._erpCache.delete(oldest);
@@ -2431,7 +1772,7 @@ export class EegViewerWidget extends Widget {
   private async _computeJointErpForCondition(
     gen: number,
     rec: EegRecording,
-    topoChannels: readonly { index: number; label: string; sampleRate: number; unit: string }[],
+    topoChannels: readonly MappedTopoChannel[],
     trialType: string,
     baseCacheKey: string,
   ): Promise<JointMultiChannelErpResult | undefined> {
@@ -2439,117 +1780,18 @@ export class EegViewerWidget extends Widget {
     const cached = this._erpTopoCache.get(cacheKey);
     if (cached) return cached;
 
-    const fs = topoChannels[0]?.sampleRate ?? 0;
-    const preSec = 0.2;
-    const postSec = 0.8;
-    const nPre = Math.round(preSec * fs);
-    const nPost = Math.round(postSec * fs);
-    const nSamples = nPre + nPost + 1;
-
-    const allEvents = this._collectStimulusEvents(rec, trialType);
-    const truncated = allEvents.length > MAX_ERP_EPOCHS;
-    const candidateEvents = allEvents.slice(0, MAX_ERP_EPOCHS);
-    const badIntervals = this._activeBadIntervals();
-
-    const carPool = this._montage === "car" ? this._computeCarPoolIndices(rec) : [];
-    const carPoolSet = new Set(carPool);
-    const neededRaw = new Set<number>();
-    for (const ch of topoChannels) neededRaw.add(ch.index);
-    for (const ci of carPool) neededRaw.add(ci);
-    const neededArr = [...neededRaw];
-
-    const padSec = filterContextMarginSec(this._filter);
-    const chain = buildFilterChain(this._filter, fs);
-    const perChannelEpochs: (Float64Array | undefined)[][] = topoChannels.map(() => []);
-    let skippedBoundary = 0;
-    let rejectedBad = 0;
-
-    for (const ev of candidateEvents) {
-      if (gen !== this._renderGen || this.isDisposed || this._analysisMode !== "erp") return undefined;
-      const epStart = ev.onsetSec - preSec;
-      const epEnd = ev.onsetSec + postSec;
-      if (epStart < -1e-6 || (rec.durationSec > 0 && epEnd > rec.durationSec + 1e-6)) {
-        skippedBoundary++;
-        continue;
-      }
-      const epSampleSpanEnd = fs > 0 ? epStart + nSamples / fs : epEnd;
-      if (badIntervals.length > 0 && intervalOverlapsBad(epStart, epSampleSpanEnd, badIntervals)) {
-        rejectedBad++;
-        continue;
-      }
-      const rStart = Math.max(0, epStart - padSec);
-      const rEnd = Math.min(rec.durationSec || epEnd + padSec, epEnd + padSec);
-      const rDur = Math.max(preSec + postSec + 2 / Math.max(1, fs), rEnd - rStart);
-      let win;
-      try {
-        win = await rec.readWindow(rStart, rDur, neededArr);
-      } catch {
-        skippedBoundary++;
-        continue;
-      }
-      if (gen !== this._renderGen || this.isDisposed || this._analysisMode !== "erp") return undefined;
-
-      if (this._excludeBadSegments && win.windowMarkers.length > 0) {
-        const winBad = extractBadIntervals(
-          win.windowMarkers.map((m) => ({ onsetSec: m.onsetSec, durationSec: Math.max(0, m.durationSec ?? 0), label: m.label })),
-        );
-        if (winBad.length > 0 && intervalOverlapsBad(epStart, epSampleSpanEnd, winBad)) {
-          rejectedBad++;
-          continue;
-        }
-      }
-
-      const carSegsByKey = new Map<string, { sum: Float64Array; count: number }>();
-      if (carPool.length >= 2) {
-        for (const ci of carPool) {
-          const sc = voltageScaleToUv(rec.channels[ci].unit) ?? 1;
-          for (const seg of win.segments.get(ci) ?? []) {
-            const key = `${seg.startSec.toFixed(6)}:${seg.values.length}`;
-            let acc = carSegsByKey.get(key);
-            if (!acc) {
-              acc = { sum: new Float64Array(seg.values.length), count: 0 };
-              carSegsByKey.set(key, acc);
-            }
-            for (let i = 0; i < seg.values.length; i++) acc.sum[i] += seg.values[i] * sc;
-            acc.count++;
-          }
-        }
-      }
-
-      for (let cIdx = 0; cIdx < topoChannels.length; cIdx++) {
-        const ch = topoChannels[cIdx];
-        const sc = voltageScaleToUv(ch.unit) ?? 1;
-        const segs = win.segments.get(ch.index) ?? [];
-        let matched: Float64Array | undefined;
-        for (const seg of segs) {
-          if (Math.abs(seg.sampleRate - fs) > 1e-3 || seg.values.length < nSamples) continue;
-          const vals = new Float64Array(seg.values.length);
-          for (let i = 0; i < seg.values.length; i++) vals[i] = seg.values[i] * sc;
-          if (carPoolSet.size >= 2 && carPoolSet.has(ch.index)) {
-            const key = `${seg.startSec.toFixed(6)}:${seg.values.length}`;
-            const acc = carSegsByKey.get(key);
-            if (acc && acc.count >= 2) {
-              for (let i = 0; i < vals.length; i++) vals[i] -= acc.sum[i] / acc.count;
-            }
-          }
-          const filtered = chain.length > 0 ? filterContiguousFiniteRuns(vals, chain) : vals;
-          const off = Math.round((epStart - seg.startSec) * fs);
-          if (off >= 0 && off + nSamples <= filtered.length) {
-            matched = filtered.subarray(off, off + nSamples).slice();
-            break;
-          }
-        }
-        perChannelEpochs[cIdx].push(matched);
-      }
-    }
-
-    if (gen !== this._renderGen || this.isDisposed || this._analysisMode !== "erp") return undefined;
-
-    const joint = computeJointMultiChannelErp(
-      topoChannels.map((ch, idx) => ({ label: ch.label, epochs: perChannelEpochs[idx] })),
-      { fs, preSec, postSec, rejectPeakToPeakUv: this._erpRejectUv },
-      { totalEvents: allEvents.length, skippedBoundary, rejectedBad, truncated },
-    );
+    const joint = await extractJointMultiChannelErp({
+      rec,
+      topoChannels,
+      allEvents: this._collectStimulusEvents(rec, trialType),
+      filter: this._filter,
+      carPool: this._montage === "car" ? this._computeCarPoolIndices(rec) : [],
+      badIntervals: this._activeBadIntervals(),
+      excludeBadSegments: this._excludeBadSegments,
+      rejectPeakToPeakUv: this._erpRejectUv,
+      isCancelled: () => gen !== this._renderGen || this.isDisposed || this._analysisMode !== "erp",
+    });
+    if (!joint) return undefined;
     if (this._erpTopoCache.size >= 8) {
       const oldest = this._erpTopoCache.keys().next().value;
       if (oldest !== undefined) this._erpTopoCache.delete(oldest);
@@ -2610,100 +1852,28 @@ export class EegViewerWidget extends Widget {
 
   private _rebuildErpTopomapSlice(): void {
     const jointA = this._lastJointErpA;
-    const jointB = this._lastJointErpB;
-    if (!jointA) {
-      return;
+    if (!jointA) return;
+    const res = buildErpTopomapSlice({
+      jointA,
+      jointB: this._lastJointErpB,
+      erpA: this._lastErp,
+      erpB: this._lastErpB,
+      erpDiff: this._lastErpDiff,
+      montage: this._montage,
+      trialTypeA: this._erpTrialType,
+      trialTypeB: this._erpCompareTrialType,
+      requestedSource: this._erpTopoSource,
+      requestedLatencyMs: this._erpTopoLatencyMs,
+      userPinnedLatency: this._erpTopoLatencyUserPinned,
+    });
+    this._erpTopoLatencyMs = res.snappedLatencyMs;
+    if (res.minMs !== undefined && res.maxMs !== undefined) {
+      this._erpTopoLatencyInput.min = String(res.minMs);
+      this._erpTopoLatencyInput.max = String(res.maxMs);
+      this._erpTopoLatencyInput.value = String(Math.round(res.snappedLatencyMs));
+      this._erpTopoLatencyLabel.textContent = `${Math.round(res.snappedLatencyMs)} ms`;
     }
-    const source = jointB ? this._erpTopoSource : "a";
-    if (!this._erpTopoLatencyUserPinned) {
-      const targetPeak =
-        source === "diff" && this._lastErpDiff?.available
-          ? this._lastErpDiff.peakLatencyMs
-          : source === "b" && this._lastErpB?.available
-            ? this._lastErpB.peakLatencyMs
-            : this._lastErp?.available
-              ? this._lastErp.peakLatencyMs
-              : 0;
-      this._erpTopoLatencyMs = targetPeak;
-    }
-    const times = jointA.timesMs;
-    if (times.length < 2) {
-      this._lastErpTopomap = computeErpTopomapGrid([], this._montage, {
-        latencyMs: this._erpTopoLatencyMs,
-        conditionLabel: this._erpTrialType || "all",
-        acceptedEpochs: 0,
-        rejectedArtifact: jointA.rejectedArtifact,
-        skippedBoundary: jointA.skippedBoundary,
-      });
-      return;
-    }
-    this._erpTopoLatencyInput.min = String(Math.round(times[0]));
-    this._erpTopoLatencyInput.max = String(Math.round(times[times.length - 1]));
-    let bestIdx = 0;
-    let bestDist = Infinity;
-    for (let i = 0; i < times.length; i++) {
-      const d = Math.abs(times[i] - this._erpTopoLatencyMs);
-      if (d < bestDist) {
-        bestDist = d;
-        bestIdx = i;
-      }
-    }
-    const snappedMs = times[bestIdx];
-    this._erpTopoLatencyMs = snappedMs;
-    this._erpTopoLatencyInput.value = String(Math.round(snappedMs));
-    this._erpTopoLatencyLabel.textContent = `${Math.round(snappedMs)} ms`;
-
-    const samples: { label: string; amplitudeUv: number }[] = [];
-    if (source === "diff" && jointA.available && jointB?.available && jointB.timesMs.length === times.length) {
-      for (const [label, meanA] of jointA.channelMeansUv.entries()) {
-        const meanB = jointB.channelMeansUv.get(label);
-        if (meanB) samples.push({ label, amplitudeUv: meanA[bestIdx] - meanB[bestIdx] });
-      }
-      this._lastErpTopomap = computeErpTopomapGrid(samples, this._montage, {
-        latencyMs: snappedMs,
-        conditionLabel: `${this._erpTrialType} − ${this._erpCompareTrialType}`,
-        acceptedEpochs: Math.min(jointA.acceptedEpochs, jointB.acceptedEpochs),
-        rejectedArtifact: jointA.rejectedArtifact + jointB.rejectedArtifact,
-        skippedBoundary: jointA.skippedBoundary + jointB.skippedBoundary,
-      }, 48);
-    } else if (source === "b" && jointB?.available) {
-      for (const [label, meanB] of jointB.channelMeansUv.entries()) {
-        samples.push({ label, amplitudeUv: meanB[bestIdx] });
-      }
-      this._lastErpTopomap = computeErpTopomapGrid(samples, this._montage, {
-        latencyMs: snappedMs,
-        conditionLabel: this._erpCompareTrialType,
-        acceptedEpochs: jointB.acceptedEpochs,
-        rejectedArtifact: jointB.rejectedArtifact,
-        skippedBoundary: jointB.skippedBoundary,
-      }, 48);
-    } else if (jointA.available) {
-      for (const [label, meanA] of jointA.channelMeansUv.entries()) {
-        samples.push({ label, amplitudeUv: meanA[bestIdx] });
-      }
-      this._lastErpTopomap = computeErpTopomapGrid(samples, this._montage, {
-        latencyMs: snappedMs,
-        conditionLabel: this._erpTrialType || "all",
-        acceptedEpochs: jointA.acceptedEpochs,
-        rejectedArtifact: jointA.rejectedArtifact,
-        skippedBoundary: jointA.skippedBoundary,
-      }, 48);
-    } else {
-      this._lastErpTopomap = {
-        available: false,
-        reason: jointA.reason ?? "No jointly accepted ERP epochs available for scalp topomap.",
-        gridSize: 48,
-        valuesUv: new Float64Array(0),
-        maxAbsUv: 1,
-        latencyMs: snappedMs,
-        conditionLabel: this._erpTrialType || "all",
-        acceptedEpochs: 0,
-        rejectedArtifact: jointA.rejectedArtifact,
-        skippedBoundary: jointA.skippedBoundary,
-        electrodes: [],
-        montage: this._montage,
-      };
-    }
+    this._lastErpTopomap = res.topomap;
   }
 
   private async _updateErsp(gen: number): Promise<void> {
@@ -2719,14 +1889,6 @@ export class EegViewerWidget extends Widget {
     }
 
     const trialType = this._erpTrialType;
-    const fs = deriv.sampleRate;
-    const preSec = 0.6;
-    const postSec = 1.0;
-    const baseStartSec = -preSec;
-    const baseEndSec = -0.05;
-    const nperseg = chooseErspNperseg(fs, undefined, Math.max(0, baseEndSec - baseStartSec));
-    const padSamples = nperseg >> 1;
-
     const cacheKey = [
       this._path,
       deriv.id,
@@ -2745,54 +1907,18 @@ export class EegViewerWidget extends Widget {
 
     let ersp = this._erspCache.get(cacheKey);
     if (!ersp) {
-      const allEvents = this._collectStimulusEvents(rec, trialType);
-      const carPool = this._montage === "car" ? this._computeCarPoolIndices(rec) : [];
-      const badIntervals = this._activeBadIntervals();
-      const ext = await extractChannelEpochs(
+      ersp = await computeConditionErspFromRecording({
         rec,
         deriv,
-        allEvents,
-        {
-          preSec,
-          postSec,
-          padSamples,
-          filter: this._filter,
-          carPool,
-          badIntervals,
-          excludeEmbeddedBad: this._excludeBadSegments,
-          maxEpochs: MAX_ERP_EPOCHS,
-          isCancelled: () => gen !== this._renderGen || this.isDisposed || this._analysisMode !== "ersp",
-        },
-        {
-          voltageScaleToUv,
-          buildFilterChain,
-          filterContextMarginSec,
-          filterContiguousFiniteRuns,
-          intervalOverlapsBad,
-        },
-      );
-      if (ext.cancelled || gen !== this._renderGen || this.isDisposed || this._analysisMode !== "ersp") return;
-
-      ersp = computeErsp(
-        ext.epochs,
-        {
-          fs,
-          preSec,
-          postSec,
-          baselineStartSec: baseStartSec,
-          baselineEndSec: baseEndSec,
-          padSamples,
-          nperseg,
-          rejectPeakToPeakUv: this._erpRejectUv,
-          maxFreqHz: 45,
-        },
-        {
-          totalEvents: ext.totalEvents,
-          skippedBoundary: ext.skippedBoundary,
-          rejectedBad: ext.rejectedBad,
-          truncated: ext.truncated,
-        },
-      );
+        allEvents: this._collectStimulusEvents(rec, trialType),
+        filter: this._filter,
+        carPool: this._montage === "car" ? this._computeCarPoolIndices(rec) : [],
+        badIntervals: this._activeBadIntervals(),
+        excludeBadSegments: this._excludeBadSegments,
+        rejectPeakToPeakUv: this._erpRejectUv,
+        isCancelled: () => gen !== this._renderGen || this.isDisposed || this._analysisMode !== "ersp",
+      });
+      if (!ersp) return;
       if (this._erspCache.size >= 12) {
         const oldest = this._erspCache.keys().next().value;
         if (oldest !== undefined) this._erspCache.delete(oldest);
@@ -2846,37 +1972,23 @@ export class EegViewerWidget extends Widget {
   }
 
   private _downloadAnalysisCsv(): void {
-    let csv = "";
-    let filename = "eeg_analysis.csv";
-    if (this._analysisMode === "psd" && this._lastPsd && !this._lastPsd.insufficientData) {
-      const chLabel = this._lastPsdMeta?.channelLabel || "EEG";
-      csv = formatWelchPsdCsv(this._lastPsd, { channelLabel: chLabel });
-      filename = `psd_${chLabel.replace(/[^A-Za-z0-9._-]+/g, "_")}.csv`;
-    } else if (this._analysisMode === "erp" && this._lastErp && this._lastErp.available) {
-      const chLabel = this._lastErpMeta?.channelLabel || "EEG";
-      csv = formatErpCsv(this._lastErp, {
-        channelLabel: chLabel,
-        conditionALabel: this._lastErpMeta?.conditionALabel || "All events",
-        erpB: this._lastErpB,
-        conditionBLabel: this._lastErpMeta?.conditionBLabel,
-        diff: this._lastErpDiff,
-      });
-      filename = `erp_${chLabel.replace(/[^A-Za-z0-9._-]+/g, "_")}.csv`;
-    } else if (this._analysisMode === "ersp" && this._lastErsp && this._lastErsp.available) {
-      const chLabel = this._lastErspMeta?.channelLabel || "EEG";
-      csv = formatErspCsv(this._lastErsp, {
-        channelLabel: chLabel,
-        conditionLabel: this._lastErspMeta?.conditionLabel || "All events",
-      });
-      filename = `ersp_${chLabel.replace(/[^A-Za-z0-9._-]+/g, "_")}.csv`;
-    } else {
-      return;
-    }
-    const blob = new Blob([csv], { type: "text/csv;charset=utf-8" });
+    const payload = buildAnalysisCsvPayload({
+      mode: this._analysisMode,
+      lastPsd: this._lastPsd,
+      lastPsdMeta: this._lastPsdMeta,
+      lastErp: this._lastErp,
+      lastErpB: this._lastErpB,
+      lastErpDiff: this._lastErpDiff,
+      lastErpMeta: this._lastErpMeta,
+      lastErsp: this._lastErsp,
+      lastErspMeta: this._lastErspMeta,
+    });
+    if (!payload) return;
+    const blob = new Blob([payload.csv], { type: "text/csv;charset=utf-8" });
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
     a.href = url;
-    a.download = filename;
+    a.download = payload.filename;
     a.click();
     setTimeout(() => URL.revokeObjectURL(url), 1000);
   }

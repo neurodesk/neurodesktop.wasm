@@ -1,8 +1,8 @@
 import type { JupyterFrontEndPlugin } from "@jupyterlab/application";
 import type { ServiceManagerPlugin } from "@jupyterlab/services";
-import { drivePlugin } from "./drive";
-import { neurodeskCommandsPlugin } from "./frontend";
-import { kernelClientPlugin, kernelPlugin } from "./kernel";
+import { drivePlugin } from "./drive.ts";
+import { neurodeskCommandsPlugin } from "./frontend.ts";
+import { kernelClientPlugin, kernelPlugin } from "./kernel.ts";
 import {
   neurodeskBidsPlugin,
   neurodeskCohortPlugin,
@@ -13,12 +13,12 @@ import {
   neurodeskPipelinePlugin,
   neurodeskQcGalleryPlugin,
   neurodeskWebappsPlugin,
-} from "./lazy-plugins";
-import { niivueMimePlugin, niivueViewerPlugin } from "./niivue";
-import { neurodeskPinningPlugin } from "./pinning";
-import { neurodeskPortsPlugin } from "./ports";
-import { terminalManagerPlugin, terminalRestoreGuardPlugin } from "./terminal";
-import { neurodeskToolsPlugin } from "./tools";
+} from "./lazy-plugins.ts";
+import { niivueMimePlugin, niivueViewerPlugin } from "./niivue.ts";
+import { neurodeskPinningPlugin } from "./pinning.ts";
+import { neurodeskPortsPlugin } from "./ports.ts";
+import { terminalManagerPlugin, terminalRestoreGuardPlugin } from "./terminal.ts";
+import { neurodeskToolsPlugin } from "./tools.ts";
 
 const plugins: (ServiceManagerPlugin<unknown> | JupyterFrontEndPlugin<unknown>)[] = [
   drivePlugin,

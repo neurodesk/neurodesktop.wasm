@@ -2,7 +2,7 @@ import type { JupyterFrontEnd, JupyterFrontEndPlugin } from "@jupyterlab/applica
 import { Dialog, InputDialog, showDialog, showErrorMessage } from "@jupyterlab/apputils";
 import { LabIcon } from "@jupyterlab/ui-components";
 import { Widget } from "@lumino/widgets";
-import { errorMessage, getBridge, type BridgeNotebookDiffResult } from "./bridge";
+import { errorMessage, getBridge, type BridgeNotebookDiffResult } from "./bridge.ts";
 
 const GIT_ICON = new LabIcon({
   name: "neurodesk:git-icon",

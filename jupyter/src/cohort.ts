@@ -1,19 +1,19 @@
 import type { JupyterFrontEnd, JupyterFrontEndPlugin } from "@jupyterlab/application";
 import { ICommandPalette, showErrorMessage } from "@jupyterlab/apputils";
 import { Widget } from "@lumino/widgets";
-import { errorMessage, getBridge } from "./bridge";
-import { runBidsHealthProbes } from "./bids-health";
+import { errorMessage, getBridge } from "./bridge.ts";
+import { runBidsHealthProbes } from "./bids-health.ts";
 import {
   runCohortSummary,
   serializeCohortSummaryTsv,
   type CohortMaskMode,
   type CohortRuntimeDeps,
   type CohortSummaryResult,
-} from "./cohort-engine";
-import { buildCohortAnalysisNotebook } from "./cohort-notebook";
-import { buildCohortReportHtml } from "./cohort-report";
-import { deriveDwiSidecarPaths, inspectDwiSidecars } from "./dwi-core";
-import { parseBidsEventsTsv } from "./eeg-bids-models";
+} from "./cohort-engine.ts";
+import { buildCohortAnalysisNotebook } from "./cohort-notebook.ts";
+import { buildCohortReportHtml } from "./cohort-report.ts";
+import { deriveDwiSidecarPaths, inspectDwiSidecars } from "./dwi-core.ts";
+import { parseBidsEventsTsv } from "./eeg-bids-models.ts";
 import {
   buildFilterChain,
   computeErpAverage,
@@ -24,18 +24,18 @@ import {
   isBadEventLabel,
   parseElectrodeLabel,
   voltageScaleToUv,
-} from "./eeg-dsp";
-import { extractChannelEpochs } from "./eeg-epochs";
+} from "./eeg-dsp.ts";
+import { extractChannelEpochs } from "./eeg-epochs.ts";
 import {
   formatGrandAverageErpCsv,
   renderGrandAverageErpSvgString,
   runCohortGrandAverageErp,
   type GrandAverageErpResult,
   type GrandAverageSubjectInput,
-} from "./eeg-grand-avg";
-import { openEegRecording, probeEegHeaderSummary } from "./eeg-parsers";
-import { computeFmriQcFromFrameStream } from "./fmri-qc-core";
-import { deriveMotionSidecarCandidates, inspectMotionSidecarText } from "./motion-core";
+} from "./eeg-grand-avg.ts";
+import { openEegRecording, probeEegHeaderSummary } from "./eeg-parsers.ts";
+import { computeFmriQcFromFrameStream } from "./fmri-qc-core.ts";
+import { deriveMotionSidecarCandidates, inspectMotionSidecarText } from "./motion-core.ts";
 import {
   checkOverlayGeometry,
   classifyOverlayRule,
@@ -44,15 +44,15 @@ import {
   readBoundedFrame0,
   readVoxel,
   streamNiftiFrames,
-} from "./nifti-slices";
-import { CMD_OPEN_COHORT_WORKBENCH } from "./command-ids";
-import { hasUnsavedQcDrafts } from "./qc-drafts";
+} from "./nifti-slices.ts";
+import { CMD_OPEN_COHORT_WORKBENCH } from "./command-ids.ts";
+import { hasUnsavedQcDrafts } from "./qc-drafts.ts";
 import {
   escapeSpreadsheetTsvField,
   escapeTsvField,
   unescapeSpreadsheetTsvField,
   unescapeTsvField,
-} from "./qc-report";
+} from "./qc-report.ts";
 
 const COHORT_DEPS: CohortRuntimeDeps = {
   readBoundedFrame0,

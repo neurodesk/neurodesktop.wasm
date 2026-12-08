@@ -1,9 +1,9 @@
 import type { JupyterFrontEnd, JupyterFrontEndPlugin } from "@jupyterlab/application";
 import { Dialog, ICommandPalette, InputDialog, MainAreaWidget, showDialog, showErrorMessage } from "@jupyterlab/apputils";
 import { Widget } from "@lumino/widgets";
-import { errorMessage, getBridge } from "./bridge";
+import { errorMessage, getBridge } from "./bridge.ts";
 
-import { CMD_OPEN_GUEST_PORT } from "./command-ids";
+import { CMD_OPEN_GUEST_PORT } from "./command-ids.ts";
 export { CMD_OPEN_GUEST_PORT };
 
 /** Ports explicitly confirmed by the user in this session. */

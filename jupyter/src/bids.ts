@@ -16,13 +16,13 @@ import {
   type BridgePublicS3Listing,
   type BridgeZenodoListing,
   type BridgeZenodoRecord,
-} from "./bridge";
-import { runBidsHealthProbes, type BidsHealthSummary } from "./bids-health";
-import { CMD_OPEN_QC_GALLERY } from "./command-ids";
-import { inspectDwiSidecars } from "./dwi-core";
-import { probeEegHeaderSummary } from "./eeg-parsers";
-import { deriveMotionSidecarCandidates, inspectMotionSidecarText } from "./motion-core";
-import { parseNiftiHeader } from "./nifti-slices";
+} from "./bridge.ts";
+import { runBidsHealthProbes, type BidsHealthSummary } from "./bids-health.ts";
+import { CMD_OPEN_QC_GALLERY } from "./command-ids.ts";
+import { inspectDwiSidecars } from "./dwi-core.ts";
+import { probeEegHeaderSummary } from "./eeg-parsers.ts";
+import { deriveMotionSidecarCandidates, inspectMotionSidecarText } from "./motion-core.ts";
+import { parseNiftiHeader } from "./nifti-slices.ts";
 
 const BIDS_ICON = new LabIcon({
   name: "neurodesk:bids-icon",

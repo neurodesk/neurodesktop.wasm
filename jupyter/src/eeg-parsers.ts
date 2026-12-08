@@ -1,4 +1,4 @@
-import type { NeurodeskBridge } from "./bridge";
+import type { NeurodeskBridge } from "./bridge.ts";
 
 export interface EegChannelInfo {
   /** Index within the signal-only channel array (0..N-1). */

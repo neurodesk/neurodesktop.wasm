@@ -4,10 +4,10 @@ import { IFileBrowserFactory } from "@jupyterlab/filebrowser";
 import { ILauncher } from "@jupyterlab/launcher";
 import { LabIcon } from "@jupyterlab/ui-components";
 import { Widget } from "@lumino/widgets";
-import { DRIVE_NAME, errorMessage, getBridge } from "./bridge";
-import { CMD_OPEN_IN_WEBAPP, CMD_OPEN_TOOL_FORMS, CMD_OPEN_WEBAPPS_CATALOG } from "./command-ids";
-import { BUNDLED_WEBAPPS, BUNDLED_WEBAPPS_SOURCE } from "./webapps-data";
-import { localPairingsForWebapp, localToolsForWorkspacePath } from "./webapps-local";
+import { DRIVE_NAME, errorMessage, getBridge } from "./bridge.ts";
+import { CMD_OPEN_IN_WEBAPP, CMD_OPEN_TOOL_FORMS, CMD_OPEN_WEBAPPS_CATALOG } from "./command-ids.ts";
+import { BUNDLED_WEBAPPS, BUNDLED_WEBAPPS_SOURCE } from "./webapps-data.ts";
+import { localPairingsForWebapp, localToolsForWorkspacePath } from "./webapps-local.ts";
 import {
   categoryLabel,
   compatibleWebappsForPath,
@@ -20,7 +20,7 @@ import {
   type WebappEntry,
   type WebappFilterOptions,
   type WebappsCatalogState,
-} from "./webapps-catalog";
+} from "./webapps-catalog.ts";
 
 export { CMD_OPEN_IN_WEBAPP, CMD_OPEN_WEBAPPS_CATALOG };
 

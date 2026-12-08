@@ -1,5 +1,5 @@
-import type { BridgeCvmfsDiagnostics, NeurodeskBridge } from "./bridge";
-import type { DraftPipelineStep, SerializedPipelineDraft } from "./pipeline-schema";
+import type { BridgeCvmfsDiagnostics, NeurodeskBridge } from "./bridge.ts";
+import type { DraftPipelineStep, SerializedPipelineDraft } from "./pipeline-schema.ts";
 
 export interface ProvenanceStepRecord {
   stepId: string;

@@ -10,8 +10,8 @@ import { IFileBrowserFactory } from "@jupyterlab/filebrowser";
 import { IRenderMimeRegistry } from "@jupyterlab/rendermime";
 import type { IRenderMime } from "@jupyterlab/rendermime-interfaces";
 import { Widget } from "@lumino/widgets";
-import { DRIVE_NAME, getBridge } from "./bridge";
-import { CMD_OPEN_IN_WEBAPP, CMD_OPEN_TOOL_FORMS } from "./command-ids";
+import { DRIVE_NAME, getBridge } from "./bridge.ts";
+import { CMD_OPEN_IN_WEBAPP, CMD_OPEN_TOOL_FORMS } from "./command-ids.ts";
 
 export const NIIVUE_MIME = "application/vnd.neurodesk.niivue+json";
 const FACTORY_NAME = "NiiVue";

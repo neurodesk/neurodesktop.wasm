@@ -3,7 +3,7 @@ import { Dialog, ICommandPalette, InputDialog, showDialog, showErrorMessage } fr
 import { IDefaultFileBrowser } from "@jupyterlab/filebrowser";
 import { ILauncher } from "@jupyterlab/launcher";
 import { Widget } from "@lumino/widgets";
-import { DRIVE_NAME, errorMessage, getBridge } from "./bridge";
+import { DRIVE_NAME, errorMessage, getBridge } from "./bridge.ts";
 
 const CMD_GIT_CLONE = "neurodesk:git-clone";
 const CMD_SAMPLE_MNI = "neurodesk:load-sample-mni152";

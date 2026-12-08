@@ -13,8 +13,8 @@ import {
   LiteKernelClient,
   type IKernel,
 } from "@jupyterlite/services";
-import { DRIVE_NAME, errorMessage, getBridge, type BridgeKernelHandle } from "./bridge";
-import { onNotebookPinChanged, readNotebookPin, resolveNotebookPathForKernel, resolvePinnedContainerForKernel } from "./pinning";
+import { DRIVE_NAME, errorMessage, getBridge, type BridgeKernelHandle } from "./bridge.ts";
+import { onNotebookPinChanged, readNotebookPin, resolveNotebookPathForKernel, resolvePinnedContainerForKernel } from "./pinning.ts";
 
 const KERNEL_NAME = "neurodesk-python";
 

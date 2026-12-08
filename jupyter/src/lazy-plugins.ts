@@ -10,7 +10,7 @@ import { IFileBrowserFactory } from "@jupyterlab/filebrowser";
 import { ILauncher } from "@jupyterlab/launcher";
 import { LabIcon } from "@jupyterlab/ui-components";
 import { Panel, Widget } from "@lumino/widgets";
-import { DRIVE_NAME, errorMessage, getBridge } from "./bridge";
+import { DRIVE_NAME, errorMessage, getBridge } from "./bridge.ts";
 import {
   CMD_OPEN_COHORT_WORKBENCH,
   CMD_OPEN_DICOM_BIDS,
@@ -19,7 +19,7 @@ import {
   CMD_OPEN_QC_GALLERY,
   CMD_OPEN_TOOL_FORMS,
   CMD_OPEN_WEBAPPS_CATALOG,
-} from "./command-ids";
+} from "./command-ids.ts";
 
 const EEG_FACTORY_NAME = "Neurodesk EEG Viewer";
 const EEG_MODEL_NAME = "neurodesk-eeg-model";
@@ -240,7 +240,7 @@ class LazyEegHostWidget extends Panel {
     const targetPath = stripDrivePrefix(this._context.path);
     this._setPlaceholder(makePlaceholderWidget("Loading EEG viewer…"));
     try {
-      const mod = await import(/* webpackChunkName: "nd-eeg" */ "./eeg");
+      const mod = await import(/* webpackChunkName: "nd-eeg" */ "./eeg.ts");
       if (this.isDisposed || seq !== this._loadSeq) return;
       const latestPath = stripDrivePrefix(this._context.path) || targetPath;
       const viewer = new mod.EegViewerWidget(latestPath, this._commands);
@@ -341,7 +341,7 @@ export const neurodeskBidsPlugin: JupyterFrontEndPlugin<void> = {
       caption: "OpenNeuro & BIDS Explorer",
       loadingLabel: "Loading BIDS Explorer…",
       loader: async () => {
-        const mod = await import(/* webpackChunkName: "nd-bids" */ "./bids");
+        const mod = await import(/* webpackChunkName: "nd-bids" */ "./bids.ts");
         return new mod.NeurodeskBidsPanel(app);
       },
     });
@@ -360,7 +360,7 @@ export const neurodeskGitPlugin: JupyterFrontEndPlugin<void> = {
       caption: "Neurodesk Git",
       loadingLabel: "Loading Git panel…",
       loader: async () => {
-        const mod = await import(/* webpackChunkName: "nd-git" */ "./git-panel");
+        const mod = await import(/* webpackChunkName: "nd-git" */ "./git-panel.ts");
         return new mod.NeurodeskGitPanel(app);
       },
     });
@@ -387,7 +387,7 @@ export const neurodeskWebappsPlugin: JupyterFrontEndPlugin<void> = {
       caption: "Neurodesk Webapps (webapps.neurodesk.org)",
       loadingLabel: "Loading Neurodesk Webapps…",
       loader: async () => {
-        const mod = await import(/* webpackChunkName: "nd-webapps" */ "./webapps");
+        const mod = await import(/* webpackChunkName: "nd-webapps" */ "./webapps.ts");
         return mod.createWebappsPanel(app);
       },
     });
@@ -408,7 +408,7 @@ export const neurodeskWebappsPlugin: JupyterFrontEndPlugin<void> = {
       icon: WEBAPPS_ICON,
       execute: async (args) => {
         try {
-          const mod = await import(/* webpackChunkName: "nd-webapps" */ "./webapps");
+          const mod = await import(/* webpackChunkName: "nd-webapps" */ "./webapps.ts");
           await mod.executeOpenInWebapp(app, browserFactory, args, panel.id);
         } catch (err) {
           void showErrorMessage("Open in Neurodesk Webapp Failed", errorMessage(err));
@@ -458,7 +458,7 @@ export const neurodeskFormsPlugin: JupyterFrontEndPlugin<void> = {
             }
           }
           const [mod] = await Promise.all([
-            import(/* webpackChunkName: "nd-forms" */ "./forms"),
+            import(/* webpackChunkName: "nd-forms" */ "./forms.ts"),
             getBridge().loadToolDescriptors(),
           ]);
           const content = new mod.ToolFormsWidget(app, tool, input, inputs);
@@ -501,7 +501,7 @@ export const neurodeskPipelinePlugin: JupyterFrontEndPlugin<void> = {
               }
             : undefined;
           const [mod] = await Promise.all([
-            import(/* webpackChunkName: "nd-pipeline" */ "./pipeline"),
+            import(/* webpackChunkName: "nd-pipeline" */ "./pipeline.ts"),
             getBridge().loadToolDescriptors(),
           ]);
           const draftToOpen = explicitDraft ?? getBridge().peekPendingPipeline();
@@ -553,7 +553,7 @@ export const neurodeskQcGalleryPlugin: JupyterFrontEndPlugin<void> = {
       execute: async (args) => {
         try {
           const root = typeof args.root === "string" ? args.root : "";
-          const mod = await import(/* webpackChunkName: "nd-qc-gallery" */ "./qc-gallery");
+          const mod = await import(/* webpackChunkName: "nd-qc-gallery" */ "./qc-gallery.ts");
           const content = new mod.QcGalleryWidget(app, root);
           const widget = new MainAreaWidget({ content });
           widget.id = `neurodesk-qc-gallery-${Date.now()}`;
@@ -595,7 +595,7 @@ export const neurodeskCohortPlugin: JupyterFrontEndPlugin<void> = {
           if (root !== undefined) pendingRoot = root;
           if (!opening) {
             opening = (async () => {
-              const mod = await import(/* webpackChunkName: "nd-cohort" */ "./cohort");
+              const mod = await import(/* webpackChunkName: "nd-cohort" */ "./cohort.ts");
               const initialRoot = pendingRoot;
               pendingRoot = undefined;
               const created = new mod.CohortWorkbenchWidget(app, initialRoot);
@@ -651,7 +651,7 @@ export const neurodeskDicomBidsPlugin: JupyterFrontEndPlugin<void> = {
           if (sourceDir) pendingSourceDir = sourceDir;
           if (!opening) {
             opening = (async () => {
-              const mod = await import(/* webpackChunkName: "nd-dicom-bids" */ "./dicom-bids");
+              const mod = await import(/* webpackChunkName: "nd-dicom-bids" */ "./dicom-bids.ts");
               const initialDir = pendingSourceDir;
               pendingSourceDir = undefined;
               const content = new mod.DicomBidsImporterWidget(app, initialDir);

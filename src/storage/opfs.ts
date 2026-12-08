@@ -1,42 +1,87 @@
 import type { Workspace } from "../app/files.ts";
-import { ARCHIVE_RANGES_CACHE, clearArchiveRangeCache } from "../archives/ranges.ts";
+import { clearArchiveRangeCache } from "../archives/ranges.ts";
 import {
-  DiskCache,
   getCvmfsBudgetPreset,
   resolveBudgetBytes,
   setCvmfsBudgetPreset,
   type CacheBudgetPreset,
   type PruneResult,
 } from "../cvmfs/cache.ts";
+import {
+  clearOpfsData,
+  copyOpfsTopLevelEntry,
+  ensureActiveV2Slot,
+  errorText,
+  FILES_SUBDIR,
+  getContainerDir,
+  getContainerSourceMode,
+  getDirHandle,
+  isMountedTopLevel,
+  isNotFoundError,
+  isOpfsSupported,
+  isPersistEnabled,
+  LEGACY_OPFS_DIR,
+  newRevision,
+  normalizeRel,
+  readActivePointer,
+  removeOpfsEntry,
+  resolveExistingSlot,
+  restoreSlotIntoWorkspace,
+  setContainerSourceMode,
+  setPersistPreference,
+  writeActivePointerV2,
+  writeMetaV2,
+  writeOpfsFile,
+  type ActivePointer,
+  type ContainerSourceMode,
+  type OpfsState,
+  type ResolvedSlot,
+  type SlotMetaV2,
+  type SlotName,
+} from "./opfs-slots.ts";
+import {
+  clearCvmfsDiskCache,
+  clearMlModelCache,
+  clearPyodideRuntimeCache,
+  getStorageSummary,
+  ML_MODEL_CACHE_NAMES,
+  pruneCvmfsDiskCache,
+  PYODIDE_RUNTIME_CACHE_PREFIX,
+  type OpfsSummaryReader,
+  type StorageSummary,
+} from "./storage-summary.ts";
 
 export {
   clearArchiveRangeCache,
+  clearCvmfsDiskCache,
+  clearMlModelCache,
+  clearOpfsData,
+  clearPyodideRuntimeCache,
+  getContainerSourceMode,
   getCvmfsBudgetPreset,
+  getStorageSummary,
+  isOpfsSupported,
+  isPersistEnabled,
+  ML_MODEL_CACHE_NAMES,
+  pruneCvmfsDiskCache,
+  PYODIDE_RUNTIME_CACHE_PREFIX,
   resolveBudgetBytes,
+  setContainerSourceMode,
   setCvmfsBudgetPreset,
+  setPersistPreference,
   type CacheBudgetPreset,
+  type ContainerSourceMode,
+  type OpfsState,
+  type OpfsSummaryReader,
   type PruneResult,
+  type StorageSummary,
 };
 
-const PERSIST_KEY = "neurodesk.persistData";
-const LEGACY_PERSIST_KEY = "neurodesk.jupyter.persistData";
-const CONTAINER_SOURCE_KEY = "neurodesk.containerSource";
-const OPFS_CONTAINER = "neurodesk-opfs";
-const LEGACY_OPFS_DIR = "neurodesk-data";
-const ACTIVE_POINTER_FILE = "active.txt";
-const FILES_SUBDIR = "files";
-const META_FILE = "meta.json";
-const LEGACY_SYMLINKS_FILE = ".neurodesk-symlinks.json";
 const WRITER_LOCK_NAME = "neurodesk-opfs-writer";
-const SLOTS = ["slot-a", "slot-b"] as const;
-type SlotName = (typeof SLOTS)[number];
-
 const STARTUP_LOCK_WAIT_MS = 3000;
 const FLUSH_DEBOUNCE_MS = 120;
 const MAX_BACKOFF_MS = 15_000;
-
-export type OpfsState = "disabled" | "writing" | "readonly" | "error";
-export type ContainerSourceMode = "cvmfs" | "auto";
+const OPFS_LOCK_HINT_CHANNEL = "neurodesk-opfs-lock-hint-v1";
 
 export interface OpfsInitResult {
   state: OpfsState;
@@ -51,581 +96,9 @@ export interface FlushResult {
   error?: string;
 }
 
-export const ML_MODEL_CACHE_NAMES = ["lmlite-onnx-models", "transformers-cache"] as const;
-export const PYODIDE_RUNTIME_CACHE_PREFIX = "neurodesk-pyodide-runtime-";
-const OPFS_LOCK_HINT_CHANNEL = "neurodesk-opfs-lock-hint-v1";
-
-export interface StorageSummary {
-  opfsSupported: boolean;
-  persistEnabled: boolean;
-  opfsState: OpfsState;
-  /** True only in a read-only tab once the writer lock appears released (reload required to take lock). */
-  writerLockAvailable?: boolean;
-  storagePersisted?: boolean;
-  opfsFiles: number;
-  opfsBytes: number;
-  usageBytes?: number;
-  quotaBytes?: number;
-  cvmfsObjects: number;
-  cvmfsBytes: number;
-  cvmfsBudgetPreset: CacheBudgetPreset;
-  cvmfsBudgetBytes?: number;
-  archiveRangeEntries: number;
-  mlCacheEntries: number;
-  mlCacheBytes: number;
-  mlCacheUnknownSizeEntries: number;
-  mlCacheError?: string;
-  pyodideCacheEntries: number;
-  pyodideCacheBytes: number;
-  pyodideCacheUnknownSizeEntries: number;
-  pyodideCacheError?: string;
-  assetCacheEntries: number;
-  assetCacheBytes: number;
-  containerSource: ContainerSourceMode;
-  lastError?: string;
-}
-
-interface SlotMetaV2 {
-  version: 2;
-  revision: string;
-  symlinks: Record<string, string>;
-}
-
-interface ActivePointer {
-  version: 1 | 2;
-  slot: SlotName;
-}
-
-interface ResolvedSlot {
-  layout: "v2" | "v1" | "legacy";
-  slot?: SlotName;
-  slotDir: FileSystemDirectoryHandle;
-  filesDir?: FileSystemDirectoryHandle;
-  revision: string;
-  symlinks: Record<string, string>;
-}
-
 type LockResult =
   | { acquired: true }
   | { acquired: false; reason: "busy" | "error"; error?: unknown };
-
-export function isOpfsSupported(): boolean {
-  return typeof navigator !== "undefined"
-    && typeof navigator.storage?.getDirectory === "function";
-}
-
-/**
- * Reads the shared persistence preference (`neurodesk.persistData`), migrating
- * the legacy `neurodesk.jupyter.persistData` key on first read.
- */
-export function isPersistEnabled(): boolean {
-  if (!isOpfsSupported()) return false;
-  try {
-    const raw = globalThis.localStorage?.getItem(PERSIST_KEY);
-    if (raw === "1") return true;
-    if (raw === "0") return false;
-    const legacy = globalThis.localStorage?.getItem(LEGACY_PERSIST_KEY);
-    if (legacy === "1") {
-      globalThis.localStorage?.setItem(PERSIST_KEY, "1");
-      globalThis.localStorage?.removeItem(LEGACY_PERSIST_KEY);
-      return true;
-    }
-    return false;
-  } catch {
-    return false;
-  }
-}
-
-export function setPersistPreference(enabled: boolean): void {
-  try {
-    globalThis.localStorage?.setItem(PERSIST_KEY, enabled ? "1" : "0");
-    globalThis.localStorage?.removeItem(LEGACY_PERSIST_KEY);
-  } catch {}
-}
-
-export function getContainerSourceMode(): ContainerSourceMode {
-  try {
-    const raw = globalThis.localStorage?.getItem(CONTAINER_SOURCE_KEY);
-    if (raw === "auto" || raw === "cvmfs") return raw;
-  } catch {}
-  return "cvmfs";
-}
-
-export function setContainerSourceMode(mode: ContainerSourceMode): void {
-  try {
-    globalThis.localStorage?.setItem(CONTAINER_SOURCE_KEY, mode);
-  } catch {}
-}
-
-function newRevision(): string {
-  if (typeof globalThis.crypto?.randomUUID === "function") {
-    return globalThis.crypto.randomUUID();
-  }
-  return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 12)}`;
-}
-
-function errorText(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
-}
-
-function isNotFoundError(err: unknown): boolean {
-  return err instanceof DOMException && err.name === "NotFoundError";
-}
-
-function normalizeRel(raw: string): string {
-  return raw.replace(/^\/+|\/+$/g, "");
-}
-
-function isMountedTopLevel(workspace: Workspace, relPath: string): boolean {
-  const top = relPath.split("/")[0];
-  return Boolean(top && workspace.folders.has(top));
-}
-
-async function getContainerDir(create: boolean): Promise<FileSystemDirectoryHandle | undefined> {
-  const root = await navigator.storage.getDirectory();
-  if (create) {
-    return root.getDirectoryHandle(OPFS_CONTAINER, { create: true });
-  }
-  try {
-    return await root.getDirectoryHandle(OPFS_CONTAINER, { create: false });
-  } catch (err) {
-    if (isNotFoundError(err)) return undefined;
-    throw err;
-  }
-}
-
-/**
- * Parses `active.txt` unambiguously:
- * - `"v2:slot-a"` / `"v2:slot-b"` -> v2 layout (`<slot>/files/` + `<slot>/meta.json`)
- * - `"slot-a"` / `"slot-b"` -> legacy v1 flat layout (never confused with user `files/` or `meta.json`)
- * - missing -> `undefined`
- * - anything else -> throws corruption error
- */
-async function readActivePointer(container: FileSystemDirectoryHandle): Promise<ActivePointer | undefined> {
-  let fh: FileSystemFileHandle;
-  try {
-    fh = await container.getFileHandle(ACTIVE_POINTER_FILE, { create: false });
-  } catch (err) {
-    if (isNotFoundError(err)) return undefined;
-    throw err;
-  }
-  const text = (await (await fh.getFile()).text()).trim();
-  if (text === "v2:slot-a") return { version: 2, slot: "slot-a" };
-  if (text === "v2:slot-b") return { version: 2, slot: "slot-b" };
-  if (text === "slot-a") return { version: 1, slot: "slot-a" };
-  if (text === "slot-b") return { version: 1, slot: "slot-b" };
-  throw new Error(`Corrupt OPFS active slot pointer ("${text.slice(0, 32)}").`);
-}
-
-async function writeActivePointerV2(container: FileSystemDirectoryHandle, slot: SlotName): Promise<void> {
-  const fh = await container.getFileHandle(ACTIVE_POINTER_FILE, { create: true });
-  const w = await fh.createWritable();
-  try {
-    await w.write(`v2:${slot}`);
-    await w.close();
-  } catch (err) {
-    await w.abort().catch(() => {});
-    throw err;
-  }
-}
-
-async function readMetaV2(slotDir: FileSystemDirectoryHandle): Promise<SlotMetaV2> {
-  let fh: FileSystemFileHandle;
-  try {
-    fh = await slotDir.getFileHandle(META_FILE, { create: false });
-  } catch (err) {
-    throw new Error(`Missing OPFS metadata (${META_FILE}): ${errorText(err)}`);
-  }
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(await (await fh.getFile()).text()) as unknown;
-  } catch (err) {
-    throw new Error(`Corrupt OPFS metadata (${META_FILE}): ${errorText(err)}`);
-  }
-  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-    throw new Error(`Invalid OPFS metadata (${META_FILE}): expected object.`);
-  }
-  const obj = parsed as Partial<SlotMetaV2>;
-  if (
-    obj.version !== 2
-    || typeof obj.revision !== "string"
-    || !obj.revision
-    || !obj.symlinks
-    || typeof obj.symlinks !== "object"
-    || Array.isArray(obj.symlinks)
-  ) {
-    throw new Error(`Unsupported or corrupt OPFS metadata (${META_FILE}).`);
-  }
-  const symlinks: Record<string, string> = {};
-  for (const [k, v] of Object.entries(obj.symlinks)) {
-    if (typeof v === "string") symlinks[k] = v;
-  }
-  return { version: 2, revision: obj.revision, symlinks };
-}
-
-async function writeMetaV2(
-  slotDir: FileSystemDirectoryHandle,
-  revision: string,
-  symlinks: Record<string, string>,
-): Promise<void> {
-  const payload: SlotMetaV2 = { version: 2, revision, symlinks };
-  const bytes = new TextEncoder().encode(JSON.stringify(payload));
-  await writeOpfsFile(slotDir, META_FILE, bytes);
-}
-
-async function readLegacySymlinks(slotDir: FileSystemDirectoryHandle): Promise<Record<string, string>> {
-  let fh: FileSystemFileHandle;
-  try {
-    fh = await slotDir.getFileHandle(LEGACY_SYMLINKS_FILE, { create: false });
-  } catch (err) {
-    if (isNotFoundError(err)) return {};
-    throw err;
-  }
-  const parsed = JSON.parse(await (await fh.getFile()).text()) as unknown;
-  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-    throw new Error(`Corrupt legacy OPFS symlink manifest (${LEGACY_SYMLINKS_FILE}).`);
-  }
-  const out: Record<string, string> = {};
-  for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
-    if (typeof v === "string") out[k] = v;
-  }
-  return out;
-}
-
-/**
- * Strictly read-only slot resolution (NEVER creates directories or files in OPFS).
- * Safe to call from read-only tabs and storage summaries without holding the writer lock.
- */
-async function resolveExistingSlot(): Promise<ResolvedSlot | undefined> {
-  const container = await getContainerDir(false);
-  if (container) {
-    const ptr = await readActivePointer(container);
-    if (ptr?.version === 2) {
-      let slotDir: FileSystemDirectoryHandle;
-      try {
-        slotDir = await container.getDirectoryHandle(ptr.slot, { create: false });
-      } catch (err) {
-        throw new Error(`OPFS active v2 slot "${ptr.slot}" is missing: ${errorText(err)}`);
-      }
-      const meta = await readMetaV2(slotDir);
-      let filesDir: FileSystemDirectoryHandle | undefined;
-      try {
-        filesDir = await slotDir.getDirectoryHandle(FILES_SUBDIR, { create: false });
-      } catch (err) {
-        if (!isNotFoundError(err)) throw err;
-      }
-      return {
-        layout: "v2",
-        slot: ptr.slot,
-        slotDir,
-        filesDir,
-        revision: meta.revision,
-        symlinks: meta.symlinks,
-      };
-    }
-
-    const v1SlotName: SlotName = ptr?.slot ?? "slot-a";
-    let v1Dir: FileSystemDirectoryHandle | undefined;
-    try {
-      v1Dir = await container.getDirectoryHandle(v1SlotName, { create: false });
-    } catch (err) {
-      if (!isNotFoundError(err)) throw err;
-    }
-    if (v1Dir) {
-      const symlinks = await readLegacySymlinks(v1Dir);
-      return {
-        layout: "v1",
-        slot: v1SlotName,
-        slotDir: v1Dir,
-        filesDir: v1Dir,
-        revision: `legacy-v1:${v1SlotName}`,
-        symlinks,
-      };
-    }
-  }
-
-  try {
-    const root = await navigator.storage.getDirectory();
-    const legacyDir = await root.getDirectoryHandle(LEGACY_OPFS_DIR, { create: false });
-    const symlinks = await readLegacySymlinks(legacyDir);
-    return {
-      layout: "legacy",
-      slotDir: legacyDir,
-      filesDir: legacyDir,
-      revision: "legacy-v0",
-      symlinks,
-    };
-  } catch (err) {
-    if (isNotFoundError(err)) return undefined;
-    throw err;
-  }
-}
-
-/**
- * Opens the active v2 slot for writing (caller MUST hold the exclusive writer lock).
- * Initializes a brand-new v2 slot only when `active.txt` does not exist yet; refuses
- * to write incrementally into an unmigrated v1 slot.
- */
-async function ensureActiveV2Slot(): Promise<{
-  slotDir: FileSystemDirectoryHandle;
-  filesDir: FileSystemDirectoryHandle;
-  meta: SlotMetaV2;
-}> {
-  const container = await getContainerDir(true);
-  if (!container) throw new Error("Could not open OPFS storage container.");
-  const ptr = await readActivePointer(container);
-  if (ptr?.version === 1) {
-    throw new Error("OPFS slot is still in legacy v1 format and must be migrated before incremental writes.");
-  }
-  if (!ptr) {
-    const slotDir = await container.getDirectoryHandle("slot-a", { create: true });
-    const filesDir = await slotDir.getDirectoryHandle(FILES_SUBDIR, { create: true });
-    const rev = newRevision();
-    await writeMetaV2(slotDir, rev, {});
-    await writeActivePointerV2(container, "slot-a");
-    return { slotDir, filesDir, meta: { version: 2, revision: rev, symlinks: {} } };
-  }
-  const slotDir = await container.getDirectoryHandle(ptr.slot, { create: false });
-  const meta = await readMetaV2(slotDir);
-  const filesDir = await slotDir.getDirectoryHandle(FILES_SUBDIR, { create: true });
-  return { slotDir, filesDir, meta };
-}
-
-async function getDirHandle(
-  base: FileSystemDirectoryHandle,
-  parts: string[],
-  create: boolean,
-  allowReplaceMismatch = true,
-): Promise<FileSystemDirectoryHandle> {
-  let cur = base;
-  for (const part of parts) {
-    try {
-      cur = await cur.getDirectoryHandle(part, { create });
-    } catch (err) {
-      if (create && allowReplaceMismatch && err instanceof DOMException && err.name === "TypeMismatchError") {
-        await cur.removeEntry(part, { recursive: true });
-        cur = await cur.getDirectoryHandle(part, { create: true });
-      } else {
-        throw err;
-      }
-    }
-  }
-  return cur;
-}
-
-async function writeOpfsFile(
-  base: FileSystemDirectoryHandle,
-  relPath: string,
-  bytes: Uint8Array,
-  allowReplaceMismatch = true,
-): Promise<void> {
-  const parts = relPath.split("/").filter(Boolean);
-  if (!parts.length) return;
-  const dir = await getDirHandle(base, parts.slice(0, -1), true, allowReplaceMismatch);
-  const name = parts[parts.length - 1];
-  let fileHandle: FileSystemFileHandle;
-  try {
-    fileHandle = await dir.getFileHandle(name, { create: true });
-  } catch (err) {
-    if (allowReplaceMismatch && err instanceof DOMException && err.name === "TypeMismatchError") {
-      await dir.removeEntry(name, { recursive: true });
-      fileHandle = await dir.getFileHandle(name, { create: true });
-    } else {
-      throw err;
-    }
-  }
-  const writable = await fileHandle.createWritable();
-  try {
-    const copy = new Uint8Array(bytes.byteLength);
-    copy.set(bytes);
-    await writable.write(copy);
-    await writable.close();
-  } catch (err) {
-    await writable.abort().catch(() => {});
-    throw err;
-  }
-}
-
-async function removeOpfsEntry(
-  base: FileSystemDirectoryHandle,
-  relPath: string,
-  shouldAbort?: () => boolean,
-): Promise<boolean> {
-  const parts = relPath.split("/").filter(Boolean);
-  if (!parts.length) return true;
-  try {
-    const dir = await getDirHandle(base, parts.slice(0, -1), false);
-    // Re-check synchronously right before removeEntry so a concurrent recreate during the
-    // parent-handle await cannot delete a saved entry that is about to be replaced.
-    if (shouldAbort?.()) return false;
-    await dir.removeEntry(parts[parts.length - 1], { recursive: true });
-    return true;
-  } catch (err) {
-    if (isNotFoundError(err)) return true;
-    throw err;
-  }
-}
-
-async function copyOpfsTopLevelEntry(
-  srcFilesDir: FileSystemDirectoryHandle,
-  dstFilesDir: FileSystemDirectoryHandle,
-  name: string,
-  skipLegacyManifest: boolean,
-): Promise<void> {
-  if (skipLegacyManifest && name === LEGACY_SYMLINKS_FILE) return;
-  try {
-    const srcSub = await srcFilesDir.getDirectoryHandle(name, { create: false });
-    const dstSub = await dstFilesDir.getDirectoryHandle(name, { create: true });
-    await walkOpfsDir(
-      srcSub,
-      "",
-      async (rel, file) => {
-        const bytes = new Uint8Array(await file.arrayBuffer());
-        await writeOpfsFile(dstSub, rel, bytes);
-      },
-      {
-        onDir: () => true,
-      },
-    );
-    // Preserve empty nested directories too.
-    await ensureEmptyDirs(srcSub, dstSub);
-    return;
-  } catch (err) {
-    if (!isNotFoundError(err) && !(err instanceof DOMException && err.name === "TypeMismatchError")) {
-      throw err;
-    }
-  }
-
-  try {
-    const srcFile = await srcFilesDir.getFileHandle(name, { create: false });
-    const file = await srcFile.getFile();
-    await writeOpfsFile(dstFilesDir, name, new Uint8Array(await file.arrayBuffer()));
-  } catch (err) {
-    if (isNotFoundError(err) || (err instanceof DOMException && err.name === "TypeMismatchError")) return;
-    throw err;
-  }
-}
-
-async function ensureEmptyDirs(
-  srcDir: FileSystemDirectoryHandle,
-  dstDir: FileSystemDirectoryHandle,
-): Promise<void> {
-  const entries = (srcDir as unknown as {
-    entries(): AsyncIterableIterator<[string, FileSystemHandle]>;
-  }).entries();
-  for await (const [childName, handle] of entries) {
-    if (handle.kind === "directory") {
-      const nextDst = await dstDir.getDirectoryHandle(childName, { create: true });
-      await ensureEmptyDirs(handle as FileSystemDirectoryHandle, nextDst);
-    }
-  }
-}
-
-async function walkOpfsDir(
-  dir: FileSystemDirectoryHandle,
-  prefix: string,
-  onFile: (relPath: string, file: File) => Promise<void>,
-  options: {
-    skipLegacyManifest?: boolean;
-    tolerateMissing?: boolean;
-    onDir?: (relPath: string) => boolean | void;
-  } = {},
-): Promise<void> {
-  const entries = (dir as unknown as {
-    entries(): AsyncIterableIterator<[string, FileSystemHandle]>;
-  }).entries();
-  for await (const [name, handle] of entries) {
-    if (options.skipLegacyManifest && !prefix && name === LEGACY_SYMLINKS_FILE) continue;
-    const rel = prefix ? `${prefix}/${name}` : name;
-    if (handle.kind === "directory") {
-      const descend = options.onDir?.(rel);
-      if (descend === false) continue;
-      try {
-        await walkOpfsDir(handle as FileSystemDirectoryHandle, rel, onFile, options);
-      } catch (err) {
-        if (options.tolerateMissing && isNotFoundError(err)) continue;
-        throw err;
-      }
-    } else if (handle.kind === "file") {
-      try {
-        const file = await (handle as FileSystemFileHandle).getFile();
-        await onFile(rel, file);
-      } catch (err) {
-        if (options.tolerateMissing && isNotFoundError(err)) continue;
-        throw err;
-      }
-    }
-  }
-}
-
-async function restoreSlotIntoWorkspace(
-  workspace: Workspace,
-  resolved: ResolvedSlot,
-  options: { skipExisting?: boolean; tolerateMissing?: boolean } = {},
-): Promise<{ files: number; bytes: number }> {
-  let files = 0;
-  let bytes = 0;
-  const skipExisting = Boolean(options.skipExisting);
-
-  if (resolved.filesDir) {
-    await walkOpfsDir(
-      resolved.filesDir,
-      "",
-      async (rel, file) => {
-        if (isMountedTopLevel(workspace, rel)) return;
-        const full = `/${rel}`;
-        if (skipExisting && workspace.memory.exists(full)) return;
-        const data = new Uint8Array(await file.arrayBuffer());
-        workspace.memory.writeFile(full, data);
-        files++;
-        bytes += data.byteLength;
-      },
-      {
-        skipLegacyManifest: resolved.layout !== "v2",
-        tolerateMissing: options.tolerateMissing,
-        onDir: (dirRel) => {
-          if (isMountedTopLevel(workspace, dirRel)) return false;
-          const full = `/${dirRel}`;
-          if (skipExisting) {
-            const st = workspace.memory.stat(full);
-            if (st) return st.type === "dir";
-          }
-          workspace.memory.mkdirp(full);
-          return true;
-        },
-      },
-    );
-  }
-
-  for (const [rel, target] of Object.entries(resolved.symlinks)) {
-    const clean = normalizeRel(rel);
-    if (!clean || isMountedTopLevel(workspace, clean)) continue;
-    const full = `/${clean}`;
-    if (skipExisting && workspace.memory.exists(full)) continue;
-    try {
-      workspace.memory.writeLink(full, target);
-      files++;
-    } catch {}
-  }
-
-  return { files, bytes };
-}
-
-/**
- * Clears all persisted `/data` entries from OPFS.
- */
-export async function clearOpfsData(): Promise<void> {
-  if (!isOpfsSupported()) return;
-  const root = await navigator.storage.getDirectory();
-  for (const name of [LEGACY_OPFS_DIR, OPFS_CONTAINER]) {
-    try {
-      await root.removeEntry(name, { recursive: true });
-    } catch (err) {
-      if (isNotFoundError(err)) continue;
-      throw err;
-    }
-  }
-}
 
 /**
  * Shared cross-view OPFS `/data` persistence engine used by JupyterLite,
@@ -1720,256 +1193,5 @@ export class OpfsPersistence {
         }
       }
     });
-  }
-}
-
-/**
- * Gathers live storage statistics across OPFS `/data` persistence, browser quota, and CVMFS DiskCache.
- */
-export async function getStorageSummary(
-  repository: string,
-  opfs: OpfsPersistence,
-  activeCache?: DiskCache,
-): Promise<StorageSummary> {
-  const opfsSupported = isOpfsSupported();
-  let opfsFiles = 0;
-  let opfsBytes = 0;
-  if (opfsSupported) {
-    try {
-      const resolved = await resolveExistingSlot();
-      if (resolved) {
-        if (resolved.filesDir) {
-          await walkOpfsDir(
-            resolved.filesDir,
-            "",
-            async (_rel, file) => {
-              opfsFiles++;
-              opfsBytes += file.size;
-            },
-            { skipLegacyManifest: resolved.layout !== "v2", tolerateMissing: true },
-          );
-        }
-        opfsFiles += Object.keys(resolved.symlinks).length;
-      }
-    } catch {}
-  }
-
-  let usageBytes: number | undefined;
-  let quotaBytes: number | undefined;
-  let storagePersisted: boolean | undefined;
-  try {
-    const est = await navigator.storage?.estimate?.();
-    usageBytes = est?.usage;
-    quotaBytes = est?.quota;
-    storagePersisted = await navigator.storage?.persisted?.();
-  } catch {}
-
-  let cvmfsObjects = 0;
-  let cvmfsBytes = 0;
-  try {
-    if (activeCache) {
-      const st = await activeCache.stats();
-      cvmfsObjects = st.count;
-      cvmfsBytes = st.bytes;
-    } else {
-      const cache = await DiskCache.open(repository);
-      try {
-        const st = await cache.stats();
-        cvmfsObjects = st.count;
-        cvmfsBytes = st.bytes;
-      } finally {
-        cache.close();
-      }
-    }
-  } catch {}
-
-  const cvmfsBudgetPreset = getCvmfsBudgetPreset();
-  const cvmfsBudgetBytes = await resolveBudgetBytes(cvmfsBudgetPreset);
-
-  let archiveRangeEntries = 0;
-  try {
-    if (typeof caches !== "undefined") {
-      const hasCache = await caches.has(ARCHIVE_RANGES_CACHE);
-      if (hasCache) {
-        const c = await caches.open(ARCHIVE_RANGES_CACHE);
-        archiveRangeEntries = (await c.keys()).length;
-      }
-    }
-  } catch {}
-
-  let mlCacheEntries = 0;
-  let mlCacheBytes = 0;
-  let mlCacheUnknownSizeEntries = 0;
-  let mlCacheError: string | undefined;
-  try {
-    if (typeof caches !== "undefined") {
-      for (const name of ML_MODEL_CACHE_NAMES) {
-        if (!(await caches.has(name))) continue;
-        const c = await caches.open(name);
-        const reqs = await c.keys();
-        for (const req of reqs) {
-          mlCacheEntries++;
-          // Read Content-Length header cheaply without materializing multi-hundred-MB model bodies.
-          const resp = await c.match(req);
-          const lenHeader = resp?.headers.get("content-length");
-          const parsedLen = lenHeader !== null && lenHeader !== undefined ? Number(lenHeader) : Number.NaN;
-          if (Number.isFinite(parsedLen) && parsedLen >= 0) {
-            mlCacheBytes += parsedLen;
-          } else {
-            mlCacheUnknownSizeEntries++;
-          }
-        }
-      }
-    }
-  } catch (err) {
-    mlCacheError = errorText(err);
-  }
-
-  let pyodideCacheEntries = 0;
-  let pyodideCacheBytes = 0;
-  let pyodideCacheUnknownSizeEntries = 0;
-  let pyodideCacheError: string | undefined;
-  try {
-    if (typeof caches !== "undefined") {
-      const names = (await caches.keys()).filter((n) => n.startsWith(PYODIDE_RUNTIME_CACHE_PREFIX));
-      for (const name of names) {
-        const c = await caches.open(name);
-        const reqs = await c.keys();
-        for (const req of reqs) {
-          pyodideCacheEntries++;
-          const resp = await c.match(req);
-          const lenHeader = resp?.headers.get("content-length");
-          const parsedLen = lenHeader !== null && lenHeader !== undefined ? Number(lenHeader) : Number.NaN;
-          if (Number.isFinite(parsedLen) && parsedLen >= 0) {
-            pyodideCacheBytes += parsedLen;
-          } else {
-            pyodideCacheUnknownSizeEntries++;
-          }
-        }
-      }
-    }
-  } catch (err) {
-    pyodideCacheError = errorText(err);
-  }
-
-  let assetCacheEntries = 0;
-  let assetCacheBytes = 0;
-  try {
-    if (typeof caches !== "undefined") {
-      const names = (await caches.keys()).filter((n) => n.startsWith("neurodesk-vite-assets-"));
-      for (const name of names) {
-        const c = await caches.open(name);
-        const reqs = await c.keys();
-        for (const req of reqs) {
-          assetCacheEntries++;
-          const resp = await c.match(req);
-          const lenHeader = resp?.headers.get("content-length");
-          const parsedLen = lenHeader !== null && lenHeader !== undefined ? Number(lenHeader) : Number.NaN;
-          if (Number.isFinite(parsedLen) && parsedLen >= 0) {
-            assetCacheBytes += parsedLen;
-          }
-        }
-      }
-    }
-  } catch {}
-
-  const writerLockAvailable = opfs.isReadOnly() ? await opfs.probeWriterLockAvailable() : false;
-
-  return {
-    opfsSupported,
-    persistEnabled: opfs.isEnabled(),
-    opfsState: opfs.state(),
-    writerLockAvailable,
-    storagePersisted,
-    opfsFiles,
-    opfsBytes,
-    usageBytes,
-    quotaBytes,
-    cvmfsObjects,
-    cvmfsBytes,
-    cvmfsBudgetPreset,
-    cvmfsBudgetBytes,
-    archiveRangeEntries,
-    mlCacheEntries,
-    mlCacheBytes,
-    mlCacheUnknownSizeEntries,
-    mlCacheError,
-    pyodideCacheEntries,
-    pyodideCacheBytes,
-    pyodideCacheUnknownSizeEntries,
-    pyodideCacheError,
-    assetCacheEntries,
-    assetCacheBytes,
-    containerSource: getContainerSourceMode(),
-    lastError: opfs.lastError(),
-  };
-}
-
-/**
- * Clears ONLY the exact lmLite / Transformers.js model caches without touching
- * unrelated origin caches (such as Pyodide runtime, archive ranges, CVMFS, or OPFS).
- */
-export async function clearMlModelCache(): Promise<void> {
-  if (typeof caches !== "undefined") {
-    for (const name of ML_MODEL_CACHE_NAMES) {
-      await caches.delete(name);
-    }
-  }
-}
-
-/**
- * Clears ONLY the Service Worker Pyodide runtime caches (`neurodesk-pyodide-runtime-*`)
- * without touching OPFS, CVMFS, ML models, archive ranges, or hashed Vite assets.
- * Coordinates with the active Service Worker first so any in-flight Pyodide fetch started
- * prior to this clear cannot repopulate the cache after deletion.
- */
-export async function clearPyodideRuntimeCache(): Promise<void> {
-  const sw = typeof navigator !== "undefined" ? navigator.serviceWorker?.controller : undefined;
-  if (sw && typeof MessageChannel !== "undefined") {
-    await new Promise<void>((resolve) => {
-      const ch = new MessageChannel();
-      const timer = setTimeout(resolve, 1500);
-      ch.port1.onmessage = () => {
-        clearTimeout(timer);
-        resolve();
-      };
-      try {
-        sw.postMessage({ type: "neurodesk:clear-pyodide-cache" }, [ch.port2]);
-      } catch {
-        clearTimeout(timer);
-        resolve();
-      }
-    });
-  }
-  if (typeof caches !== "undefined") {
-    const names = (await caches.keys()).filter((n) => n.startsWith(PYODIDE_RUNTIME_CACHE_PREFIX));
-    for (const name of names) {
-      await caches.delete(name);
-    }
-  }
-}
-
-export async function clearCvmfsDiskCache(repository: string, activeCache?: DiskCache): Promise<void> {
-  if (activeCache) {
-    await activeCache.clear();
-    return;
-  }
-  const cache = await DiskCache.open(repository);
-  try {
-    await cache.clear();
-  } finally {
-    cache.close();
-  }
-}
-
-export async function pruneCvmfsDiskCache(repository: string, activeCache?: DiskCache): Promise<PruneResult> {
-  if (activeCache) {
-    return activeCache.pruneToBudget(0);
-  }
-  const cache = await DiskCache.open(repository);
-  try {
-    return await cache.pruneToBudget(0);
-  } finally {
-    cache.close();
   }
 }

@@ -4,7 +4,7 @@
  * verified directly against SciPy in Node unit tests.
  */
 
-import type { ParsedBidsEvent } from "./eeg-bids-models";
+import type { ParsedBidsEvent } from "./eeg-bids-models.ts";
 export type { ParsedBidsEvent };
 
 export interface BiquadCoeffs {

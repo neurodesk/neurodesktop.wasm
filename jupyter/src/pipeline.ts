@@ -9,30 +9,35 @@ import {
   type BridgeToolDescriptor,
   type BridgeToolInput,
   type BridgeToolValue,
-} from "./bridge";
+} from "./bridge.ts";
 import {
   encodePipelineFragment,
   MAX_PIPELINE_STEPS,
   parseAndValidatePipelineDraft,
   serializePipelineDraft,
-} from "./pipeline-schema";
+} from "./pipeline-schema.ts";
 import {
   compileBidsBatchPlan,
   discoverBidsBatchItems,
   type BatchOutputTarget,
   type CompiledBatchPlan,
-} from "./pipeline-batch";
+} from "./pipeline-batch.ts";
+import type {
+  ProvenanceBatchConfig,
+  ProvenanceBatchOutcome,
+  ProvenanceRunSnapshot,
+  ProvenanceStepRecord,
+} from "./provenance.ts";
+import { CMD_OPEN_PIPELINE_BUILDER, CMD_OPEN_QC_GALLERY } from "./command-ids.ts";
 import {
-  exportBidsProvenanceToWorkspace,
-  provenanceMatchesContext,
-  type ProvenanceBatchConfig,
-  type ProvenanceBatchOutcome,
-  type ProvenanceRunSnapshot,
-  type ProvenanceStepRecord,
-} from "./provenance";
-import { CMD_OPEN_PIPELINE_BUILDER, CMD_OPEN_QC_GALLERY } from "./command-ids";
-import { hasUnsavedQcDrafts } from "./qc-drafts";
-import { buildQcReportHtmlFromTsv, unescapeTsvField } from "./qc-report";
+  compilePipelineSteps,
+  PIPELINE_TEMPLATES as TEMPLATES,
+  shellQuote,
+  type CompiledStep,
+  type PipelineStep,
+} from "./pipeline-compile.ts";
+import { buildPipelineNotebook, exportPipelineProvenance } from "./pipeline-export.ts";
+import { renderPipelineStepInput } from "./pipeline-step-ui.ts";
 
 export { CMD_OPEN_PIPELINE_BUILDER };
 
@@ -42,162 +47,6 @@ const PRIMARY_CSS =
   "padding:4px 11px;border:1px solid var(--jp-brand-color1);border-radius:4px;background:var(--jp-brand-color1);color:#fff;cursor:pointer;font-size:12px;";
 const FIELD_CSS =
   "width:100%;box-sizing:border-box;padding:4px 6px;border:1px solid var(--jp-border-color1);border-radius:4px;background:var(--jp-layout-color0);color:var(--jp-ui-font-color1);font-size:12px;";
-
-interface StepBinding {
-  fromStepId: string;
-  outputId: string;
-}
-
-interface PipelineStep {
-  stepId: string;
-  descriptorId: string;
-  values: Record<string, BridgeToolValue>;
-  bindings: Record<string, StepBinding>;
-  status: "idle" | "running" | "done" | "error" | "cancelled";
-  lastBuild?: string;
-  lastViaWasm?: boolean;
-  lastSource?: string;
-}
-
-interface PipelineTemplate {
-  id: string;
-  label: string;
-  description: string;
-  build: () => PipelineStep[];
-}
-
-function shellQuote(arg: string): string {
-  if (/^[A-Za-z0-9_./:=+-]+$/.test(arg)) return arg;
-  return `'${arg.replace(/'/g, "'\"'\"'")}'`;
-}
-
-function makeCellId(prefix: string, idx: number): string {
-  return `${prefix}-${idx}-${Math.random().toString(36).slice(2, 8)}`;
-}
-
-function makeTemplateStep(
-  stepId: string,
-  descriptorId: string,
-  values: Record<string, string | number | boolean | undefined>,
-  bindings: Record<string, StepBinding> = {},
-): PipelineStep {
-  return { stepId, descriptorId, values, bindings, status: "idle" };
-}
-
-const TEMPLATES: PipelineTemplate[] = [
-  {
-    id: "niimath-fslstats",
-    label: "Smooth & Measure (niimath → fslstats)",
-    description: "Smooth a NIfTI volume in WebAssembly, then compute intensity & volume summary stats in FSL.",
-    build: () => [
-      makeTemplateStep("step-1", "niimath", { operations: "-s 2", output: "pipe_smooth.nii.gz" }),
-      makeTemplateStep(
-        "step-2",
-        "fsl-fslstats",
-        { min_max: true, mean: true, std: true, volume: true },
-        { input: { fromStepId: "step-1", outputId: "result" } },
-      ),
-    ],
-  },
-  {
-    id: "bet-fast",
-    label: "Structural Prep (FSL BET → FSL FAST)",
-    description: "Extract brain with BET, then segment CSF/GM/WM tissues with FAST.",
-    build: () => [
-      makeTemplateStep("step-1", "fsl-bet", { output: "pipe_brain.nii.gz", fraction: 0.5, mask: true }),
-      makeTemplateStep(
-        "step-2",
-        "fsl-fast",
-        { out_prefix: "pipe_fast", image_type: 1, classes: 3, bias_corrected: true },
-        { input: { fromStepId: "step-1", outputId: "brain" } },
-      ),
-    ],
-  },
-  {
-    id: "n4-flirt",
-    label: "Bias-Correct & Register (ANTs N4 → FSL FLIRT)",
-    description: "Correct intensity non-uniformity with N4BiasFieldCorrection, then affine-register with FLIRT.",
-    build: () => [
-      makeTemplateStep("step-1", "ants-n4", { output: "pipe_n4.nii.gz", shrink: 4 }),
-      makeTemplateStep(
-        "step-2",
-        "fsl-flirt",
-        { output: "pipe_flirt.nii.gz", dof: 12, cost: "corratio", interp: "trilinear" },
-        { input: { fromStepId: "step-1", outputId: "corrected" } },
-      ),
-    ],
-  },
-  {
-    id: "reorient-synthstrip",
-    label: "Reorient & Skull-Strip (fslreorient2std → SynthStrip)",
-    description: "Reorient structural MRI to standard MNI orientation, then skull-strip with SynthStrip (arm64 CVMFS).",
-    build: () => [
-      makeTemplateStep("step-1", "fsl-fslreorient2std", { output: "pipe_reoriented.nii.gz" }),
-      makeTemplateStep(
-        "step-2",
-        "synthstrip",
-        { output: "pipe_synthstrip_brain.nii.gz", mask: "pipe_synthstrip_mask.nii.gz", border: 1, no_csf: false },
-        { input: { fromStepId: "step-1", outputId: "reoriented" } },
-      ),
-    ],
-  },
-  {
-    id: "aladin-stats",
-    label: "NiftyReg Register & Stats (reg_aladin → fslstats)",
-    description: "Register floating to reference with NiftyReg reg_aladin, then measure resampled stats.",
-    build: () => [
-      makeTemplateStep("step-1", "niftyreg-aladin", { output: "pipe_aladin.nii.gz", affine: "pipe_aladin.txt", rigid_only: false }),
-      makeTemplateStep(
-        "step-2",
-        "fsl-fslstats",
-        { min_max: true, mean: true, std: true, volume: true },
-        { input: { fromStepId: "step-1", outputId: "resampled" } },
-      ),
-    ],
-  },
-  {
-    id: "dwi-denoise-dtifit",
-    label: "DWI Denoise & Tensor Fit (dwidenoise2 → fsl dtifit)",
-    description: "MP-PCA denoise 4D DWI with dwidenoise2, then fit diffusion tensors (FA/MD/V1/L1) with FSL dtifit.",
-    build: () => [
-      makeTemplateStep("step-1", "dwidenoise2", { output: "pipe_dwi_denoised.nii.gz", extent: 5 }),
-      makeTemplateStep(
-        "step-2",
-        "fsl-dtifit",
-        { out_prefix: "pipe_dti", wls: false },
-        { dwi: { fromStepId: "step-1", outputId: "denoised" } },
-      ),
-    ],
-  },
-  {
-    id: "fmri-mcflirt-stats",
-    label: "fMRI Motion Correction & Stats (fsl mcflirt → fslstats)",
-    description: "Realign 4D BOLD fMRI with 6-DOF MCFLIRT (writing .par motion plots), then summarize intensity stats with fslstats.",
-    build: () => [
-      makeTemplateStep("step-1", "fsl-mcflirt", {
-        out_base: "pipe_bold_mcf",
-        cost: "normcorr",
-        stages: 3,
-        plots: true,
-      }),
-      makeTemplateStep(
-        "step-2",
-        "fsl-fslstats",
-        { min_max: true, mean: true, std: true, volume: true },
-        { input: { fromStepId: "step-1", outputId: "realigned" } },
-      ),
-    ],
-  },
-];
-
-interface CompiledStep {
-  step: PipelineStep;
-  descriptor: BridgeToolDescriptor;
-  effectiveValues: Record<string, BridgeToolValue>;
-  argv: string[];
-  outputs: BridgeResolvedOutput[];
-  errors: string[];
-}
 
 export class PipelineBuilderWidget extends Widget {
   private readonly _app: JupyterFrontEnd;
@@ -787,103 +636,7 @@ export class PipelineBuilderWidget extends Widget {
   }
 
   private _compile(): { compiled: CompiledStep[]; globalErrors: string[] } {
-    const bridge = getBridge();
-    const compiled: CompiledStep[] = [];
-    const globalErrors: string[] = [];
-    const upstreamOutputs = new Map<string, BridgeResolvedOutput[]>();
-    const claimedOutputPaths = new Map<string, string>();
-
-    for (let i = 0; i < this._steps.length; i++) {
-      const step = this._steps[i];
-      const descriptor = this._byId.get(step.descriptorId);
-      const errors: string[] = [];
-      if (!descriptor) {
-        compiled.push({
-          step,
-          descriptor: this._descriptors[0],
-          effectiveValues: {},
-          argv: [],
-          outputs: [],
-          errors: [`Unknown descriptor "${step.descriptorId}"`],
-        });
-        continue;
-      }
-
-      const effectiveValues: Record<string, BridgeToolValue> = { ...step.values };
-      for (const inp of descriptor.inputs) {
-        if (inp.list) {
-          const baseList = Array.isArray(step.values[inp.id])
-            ? [...(step.values[inp.id] as readonly string[])]
-            : [];
-          // Resolve indexed list bindings `"<inp.id>[<idx>]"` in exact slot order.
-          let maxSlot = baseList.length - 1;
-          for (const key of Object.keys(step.bindings)) {
-            const m = new RegExp(`^${inp.id.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\[(\\d+)\\]$`).exec(key);
-            if (m) maxSlot = Math.max(maxSlot, Number(m[1]));
-          }
-          if (maxSlot >= 0) {
-            const resolvedList: string[] = [];
-            for (let slot = 0; slot <= maxSlot; slot++) {
-              const slotBinding = step.bindings[`${inp.id}[${slot}]`];
-              if (slotBinding) {
-                const priorList = upstreamOutputs.get(slotBinding.fromStepId);
-                const target = priorList?.find((o) => o.id === slotBinding.outputId && o.kind !== "stdout" && o.path);
-                if (!target) {
-                  errors.push(`Input "${inp.name}[${slot + 1}]" references unavailable output (${slotBinding.fromStepId}.${slotBinding.outputId}).`);
-                } else {
-                  resolvedList.push(target.path);
-                }
-              } else {
-                const rawItem = (baseList[slot] ?? "").trim();
-                if (rawItem) resolvedList.push(rawItem);
-              }
-            }
-            effectiveValues[inp.id] = resolvedList;
-          }
-          continue;
-        }
-        const binding = step.bindings[inp.id];
-        if (!binding) continue;
-        const priorList = upstreamOutputs.get(binding.fromStepId);
-        const target = priorList?.find((o) => o.id === binding.outputId && o.kind !== "stdout" && o.path);
-        if (!target) {
-          errors.push(`Input "${inp.name}" references unavailable output (${binding.fromStepId}.${binding.outputId}).`);
-          effectiveValues[inp.id] = undefined;
-        } else {
-          effectiveValues[inp.id] = target.path;
-        }
-      }
-
-      let argv: string[] = [];
-      try {
-        argv = bridge.buildToolArgv(step.descriptorId, effectiveValues);
-      } catch (err) {
-        errors.push(errorMessage(err));
-      }
-
-      let outputs: BridgeResolvedOutput[] = [];
-      try {
-        outputs = bridge.resolveToolOutputs(step.descriptorId, effectiveValues);
-      } catch {}
-
-      for (const out of outputs) {
-        if (out.kind === "stdout" || !out.path) continue;
-        const prev = claimedOutputPaths.get(out.path);
-        if (prev) {
-          globalErrors.push(`Output path collision: "${out.path}" is declared by both ${prev} and Step ${i + 1}.`);
-        } else {
-          claimedOutputPaths.set(out.path, `Step ${i + 1} (${descriptor.name})`);
-        }
-      }
-
-      upstreamOutputs.set(step.stepId, outputs);
-      compiled.push({ step, descriptor, effectiveValues, argv, outputs, errors });
-    }
-
-    if (this._steps.length === 0) {
-      globalErrors.push("Add at least one step to the pipeline.");
-    }
-    return { compiled, globalErrors };
+    return compilePipelineSteps(this._steps, this._byId, this._descriptors[0], getBridge());
   }
 
   private _render(): void {
@@ -1018,235 +771,16 @@ export class PipelineBuilderWidget extends Widget {
     inp: BridgeToolInput,
     upstreamPool: { stepIdx: number; stepId: string; stepName: string; output: BridgeResolvedOutput }[],
   ): HTMLDivElement {
-    const box = document.createElement("div");
-    box.style.cssText = "display:flex;flex-direction:column;gap:3px;";
-    const label = document.createElement("label");
-    label.style.cssText = "font-size:11px;font-weight:600;";
-    label.textContent = inp.optional ? `${inp.name} (optional)` : inp.name;
-    box.append(label);
-
-    if (inp.type === "Flag") {
-      const wrap = document.createElement("label");
-      wrap.style.cssText = "display:inline-flex;align-items:center;gap:5px;font-size:12px;cursor:pointer;";
-      const cb = document.createElement("input");
-      cb.type = "checkbox";
-      cb.checked = Boolean(step.values[inp.id]);
-      cb.disabled = this._running;
-      cb.addEventListener("change", () => {
-        step.values[inp.id] = cb.checked;
-        this._render();
-      });
-      wrap.append(cb, document.createTextNode(inp["command-line-flag"] || inp.name));
-      box.append(wrap);
-      return box;
-    }
-
-    if (inp.type === "File" && inp.list) {
-      const currentList: string[] = Array.isArray(step.values[inp.id])
-        ? [...(step.values[inp.id] as readonly string[])]
-        : [];
-      step.values[inp.id] = currentList;
-      const compatFiles = this._workspaceItems.filter((item) => {
-        if (!inp.accept?.length) return true;
-        return !item.dir && inp.accept.some((ext) => item.path.toLowerCase().endsWith(ext.toLowerCase()));
-      });
-      const compatUpstream = upstreamPool.filter((u) => {
-        if (!inp.accept?.length) return true;
-        return inp.accept.some((ext) => u.output.path.toLowerCase().endsWith(ext.toLowerCase()));
-      });
-      const addRow = document.createElement("div");
-      addRow.style.cssText = "display:flex;gap:4px;";
-      const sel = document.createElement("select");
-      sel.setAttribute("aria-label", `${step.stepId} ${inp.name}`);
-      sel.style.cssText = `${FIELD_CSS}flex:1;`;
-      sel.disabled = this._running;
-      sel.append(new Option("— Add file or step output —", ""));
-      if (compatUpstream.length) {
-        const og = document.createElement("optgroup");
-        og.label = "From earlier step";
-        for (const u of compatUpstream) {
-          og.append(new Option(`Step ${u.stepIdx + 1} (${u.stepName}): ${u.output.name}`, `bind:${u.stepId}:${u.output.id}`));
-        }
-        sel.append(og);
-      }
-      if (compatFiles.length) {
-        const og = document.createElement("optgroup");
-        og.label = "Workspace /data";
-        for (const f of compatFiles) {
-          og.append(new Option(f.path, `file:${f.path}`));
-        }
-        sel.append(og);
-      }
-      const addBtn = document.createElement("button");
-      addBtn.type = "button";
-      addBtn.textContent = "+";
-      addBtn.disabled = this._running;
-      addBtn.style.cssText = BTN_CSS;
-      addBtn.addEventListener("click", () => {
-        if (!sel.value) return;
-        const nextIdx = currentList.length;
-        if (sel.value.startsWith("bind:")) {
-          const [, fromStepId, outputId] = sel.value.split(":");
-          currentList.push("");
-          step.bindings[`${inp.id}[${nextIdx}]`] = { fromStepId, outputId };
-        } else {
-          currentList.push(sel.value.slice(5));
-        }
-        step.values[inp.id] = [...currentList];
-        this._render();
-      });
-      addRow.append(sel, addBtn);
-      box.append(addRow);
-      for (let idx = 0; idx < currentList.length; idx++) {
-        const row = document.createElement("div");
-        row.style.cssText = "display:flex;align-items:center;gap:4px;font-size:11px;margin-top:2px;";
-        const slotBind = step.bindings[`${inp.id}[${idx}]`];
-        const sp = document.createElement("span");
-        sp.style.cssText = "flex:1;font-family:var(--jp-code-font-family);word-break:break-all;";
-        sp.textContent = slotBind
-          ? `${idx + 1}. ← ${slotBind.fromStepId}.${slotBind.outputId}`
-          : `${idx + 1}. ${currentList[idx]}`;
-        const rm = document.createElement("button");
-        rm.type = "button";
-        rm.textContent = "×";
-        rm.disabled = this._running;
-        rm.style.cssText = "padding:0 4px;cursor:pointer;font-size:11px;";
-        rm.addEventListener("click", () => {
-          currentList.splice(idx, 1);
-          // Re-index any slot bindings for this list input after removal.
-          const oldLen = currentList.length + 1;
-          for (let j = idx; j < oldLen - 1; j++) {
-            const nextB = step.bindings[`${inp.id}[${j + 1}]`];
-            if (nextB) step.bindings[`${inp.id}[${j}]`] = nextB;
-            else delete step.bindings[`${inp.id}[${j}]`];
-          }
-          delete step.bindings[`${inp.id}[${oldLen - 1}]`];
-          step.values[inp.id] = [...currentList];
-          this._render();
-        });
-        row.append(sp, rm);
-        box.append(row);
-      }
-      return box;
-    }
-
-    if (inp.type === "File") {
-      const sel = document.createElement("select");
-      sel.setAttribute("aria-label", `${step.stepId} ${inp.name}`);
-      sel.style.cssText = FIELD_CSS;
-      sel.disabled = this._running;
-
-      const blank = document.createElement("option");
-      blank.value = "";
-      blank.textContent = inp.optional ? "— None (optional) —" : "— Choose input —";
-      sel.append(blank);
-
-      const compatUpstream = upstreamPool.filter((u) => {
-        if (!inp.accept?.length) return true;
-        return inp.accept.some((ext) => u.output.path.toLowerCase().endsWith(ext.toLowerCase()));
-      });
-      if (compatUpstream.length) {
-        const grp = document.createElement("optgroup");
-        grp.label = "Upstream step outputs";
-        for (const u of compatUpstream) {
-          const opt = document.createElement("option");
-          opt.value = `step:${u.stepId}:${u.output.id}`;
-          opt.textContent = `Step ${u.stepIdx + 1} (${u.stepName}) → ${u.output.path}`;
-          grp.append(opt);
-        }
-        sel.append(grp);
-      }
-
-      const compatFiles = this._workspaceItems.filter((item) => {
-        if (!inp.accept?.length) return true;
-        return !item.dir && inp.accept.some((ext) => item.path.toLowerCase().endsWith(ext.toLowerCase()));
-      });
-      if (compatFiles.length) {
-        const grp = document.createElement("optgroup");
-        grp.label = "/data files";
-        for (const f of compatFiles) {
-          const opt = document.createElement("option");
-          opt.value = `file:${f.path}`;
-          opt.textContent = f.dir ? `${f.path}/` : f.path;
-          grp.append(opt);
-        }
-        sel.append(grp);
-      }
-
-      const binding = step.bindings[inp.id];
-      if (binding) {
-        const want = `step:${binding.fromStepId}:${binding.outputId}`;
-        sel.value = want;
-      } else if (typeof step.values[inp.id] === "string" && step.values[inp.id]) {
-        const want = `file:${String(step.values[inp.id])}`;
-        if ([...sel.options].some((o) => o.value === want)) sel.value = want;
-      }
-
-      const textInput = document.createElement("input");
-      textInput.type = "text";
-      textInput.placeholder = "or /data relative path…";
-      textInput.style.cssText = FIELD_CSS;
-      textInput.disabled = this._running;
-      textInput.value = binding ? "" : String(step.values[inp.id] ?? "");
-
-      sel.addEventListener("change", () => {
-        const v = sel.value;
-        if (v.startsWith("step:")) {
-          const [, fromStepId, outputId] = v.split(":");
-          step.bindings[inp.id] = { fromStepId, outputId };
-          delete step.values[inp.id];
-        } else if (v.startsWith("file:")) {
-          delete step.bindings[inp.id];
-          step.values[inp.id] = v.slice(5);
-        } else {
-          delete step.bindings[inp.id];
-          delete step.values[inp.id];
-        }
-        this._render();
-      });
-
-      textInput.addEventListener("change", () => {
-        const trimmed = textInput.value.trim();
-        delete step.bindings[inp.id];
-        step.values[inp.id] = trimmed || undefined;
-        this._render();
-      });
-
-      box.append(sel, textInput);
-      return box;
-    }
-
-    if (inp["value-choices"]?.length) {
-      const sel = document.createElement("select");
-      sel.style.cssText = FIELD_CSS;
-      sel.disabled = this._running;
-      if (inp.optional) sel.append(new Option("(default)", ""));
-      for (const ch of inp["value-choices"]) {
-        const opt = new Option(String(ch), String(ch));
-        if (String(step.values[inp.id] ?? "") === String(ch)) opt.selected = true;
-        sel.append(opt);
-      }
-      sel.addEventListener("change", () => {
-        step.values[inp.id] = sel.value || undefined;
-        this._render();
-      });
-      box.append(sel);
-      return box;
-    }
-
-    const input = document.createElement("input");
-    input.type = inp.type === "Number" ? "number" : "text";
-    if (inp.type === "Number") input.step = "any";
-    input.style.cssText = FIELD_CSS;
-    input.disabled = this._running;
-    input.value = step.values[inp.id] !== undefined ? String(step.values[inp.id]) : "";
-    input.addEventListener("change", () => {
-      const raw = input.value.trim();
-      step.values[inp.id] = raw === "" ? undefined : inp.type === "Number" ? Number(raw) : raw;
-      this._render();
+    return renderPipelineStepInput({
+      step,
+      inp,
+      upstreamPool,
+      workspaceItems: this._workspaceItems,
+      disabled: this._running,
+      btnCss: BTN_CSS,
+      fieldCss: FIELD_CSS,
+      onChange: () => this._render(),
     });
-    box.append(input);
-    return box;
   }
 
   private _appendLog(chunk: string): void {
@@ -1712,128 +1246,20 @@ export class PipelineBuilderWidget extends Widget {
   private async _exportProvenance(): Promise<void> {
     if (this._running) return;
     try {
-      const bridge = getBridge();
-      const descById = new Map<string, BridgeToolDescriptor>(this._descriptors.map((d) => [d.id ?? d.name, d]));
-      const currentDraft = parseAndValidatePipelineDraft(
-        serializePipelineDraft(this._nameInput.value, this._steps),
-        descById,
-      );
-      const currentContext = {
-        draft: currentDraft,
-        runMode: this._batchMode ? ("batch" as const) : ("single" as const),
+      const res = await exportPipelineProvenance({
+        bridge: getBridge(),
+        pipelineName: this._nameInput.value,
+        steps: this._steps,
+        descriptors: this._descriptors,
+        byId: this._byId,
+        batchMode: this._batchMode,
         batchConfig: this._batchMode ? this._currentBatchConfig() : undefined,
-      };
-      let snapshot = this._lastRunProvenance;
-      if (snapshot && !provenanceMatchesContext(snapshot, currentContext)) {
-        snapshot = undefined;
-      }
-      if (!snapshot) {
-        const diag = await bridge.diagnostics().catch(() => undefined);
-        const nowIso = new Date().toISOString();
-        snapshot = {
-          runId: `draft-${Date.now().toString(36)}`,
-          name: currentDraft.name,
-          startedAt: nowIso,
-          finishedAt: nowIso,
-          appVersion: diag?.appVersion ?? "1.0.0",
-          cvmfs: diag?.cvmfs ?? { initialized: false, mode: "not-initialized", repository: "neurodesk.ardc.edu.au", laggingMirrors: [] },
-          pipelineDraft: currentDraft,
-          runMode: currentContext.runMode,
-          batchConfig: currentContext.batchConfig,
-          steps: [],
-        };
-      }
-      let qcExtras: { qcRoot: string; ratingsTsv: string; reportHtml: string } | undefined;
-      let qcNote = "";
-      if (this._includeQcCheckbox.checked) {
-        const candidateRoots: string[] = [];
-        let singleRunPaths: Set<string> | undefined;
-        if (currentContext.runMode === "batch" && currentContext.batchConfig) {
-          const dRoot = currentContext.batchConfig.derivativesRoot.trim().replace(/^\/+|\/+$/g, "");
-          const rRoot = currentContext.batchConfig.root.trim().replace(/^\/+|\/+$/g, "");
-          if (dRoot) candidateRoots.push(dRoot);
-          if (rRoot && !candidateRoots.includes(rRoot)) candidateRoots.push(rRoot);
-        } else {
-          // Single-run mode: resolve dataset root strictly from actual File inputs (never outputs
-          // or unrelated string fields), require all inputs to agree unambiguously, AND require
-          // positive evidence inside qc_ratings.tsv (at least one row matching an input or output
-          // of this pipeline) before auto-attaching QC.
-          const resolvedInputRoots = new Set<string>();
-          singleRunPaths = new Set<string>();
-          for (const step of this._steps) {
-            const desc = this._byId.get(step.descriptorId);
-            if (!desc) continue;
-            for (const inp of desc.inputs) {
-              if (inp.type !== "File" || inp.output) continue;
-              if (step.bindings[inp.id]) continue;
-              const rawVal = step.values[inp.id];
-              if (typeof rawVal !== "string" || !rawVal.trim()) continue;
-              const clean = rawVal.trim().replace(/^\/+/, "");
-              const segs = clean.split("/").filter(Boolean);
-              if (segs.length === 0) continue;
-              singleRunPaths.add(clean);
-              const subIdx = segs.findIndex((s) => /^sub-[A-Za-z0-9]+$/.test(s));
-              if (subIdx >= 0) {
-                resolvedInputRoots.add(segs.slice(0, subIdx).join("/"));
-              } else {
-                resolvedInputRoots.add(segs.slice(0, -1).join("/"));
-              }
-            }
-          }
-          for (const rec of snapshot.steps) {
-            for (const out of rec.outputs) {
-              const clean = out.trim().replace(/^\/+/, "");
-              if (clean) singleRunPaths.add(clean);
-            }
-          }
-          if (resolvedInputRoots.size === 1) {
-            candidateRoots.push([...resolvedInputRoots][0]);
-          } else if (resolvedInputRoots.size > 1) {
-            qcNote = " (skipped QC auto-attach: single-run inputs span multiple folders)";
-          }
-        }
-
-        const tsvMatchesSingleRun = (tsvText: string, expectedPaths: ReadonlySet<string>): boolean => {
-          const lines = tsvText.replace(/\r\n/g, "\n").split("\n").filter((l) => l.trim().length > 0);
-          if (lines.length < 2) return false;
-          const headers = lines[0].split("\t").map((h) => h.trim());
-          const fileIdx = headers.indexOf("file");
-          if (fileIdx < 0) return false;
-          for (let i = 1; i < lines.length; i++) {
-            const rawCell = unescapeTsvField(lines[i].split("\t")[fileIdx] ?? "").trim().replace(/^\/+/, "");
-            if (rawCell && expectedPaths.has(rawCell)) return true;
-          }
-          return false;
-        };
-
-        for (const root of candidateRoots) {
-          const tsvPath = root ? `${root}/qc_ratings.tsv` : "qc_ratings.tsv";
-          try {
-            const bytes = await bridge.read(tsvPath);
-            const ratingsTsv = new TextDecoder("utf-8").decode(bytes);
-            if (ratingsTsv.trim().length > 0) {
-              if (singleRunPaths && !tsvMatchesSingleRun(ratingsTsv, singleRunPaths)) {
-                qcNote = ` (skipped /data/${tsvPath}: no rows match this run's input/output files)`;
-                continue;
-              }
-              qcExtras = {
-                qcRoot: root,
-                ratingsTsv,
-                reportHtml: buildQcReportHtmlFromTsv(root, ratingsTsv),
-              };
-              if (hasUnsavedQcDrafts(root)) {
-                qcNote = ` (warning: unsaved QC drafts in /data/${root || ""} were NOT included — export qc_ratings.tsv first)`;
-              }
-              break;
-            }
-          } catch {}
-        }
-      }
-
-      const res = await exportBidsProvenanceToWorkspace(bridge, snapshot, qcExtras);
+        lastRunProvenance: this._lastRunProvenance,
+        includeQc: this._includeQcCheckbox.checked,
+      });
       await this._app.commands.execute("filebrowser:refresh").catch(() => {});
       this._appendLog(
-        `\nExported BIDS Derivatives provenance bundle (${res.fileCount} files, ${res.pinned ? "pinned" : "unpinned draft"}${qcExtras ? `, +QC from /data/${qcExtras.qcRoot || ""}` : ""}): /data/${res.dirPath}${qcNote}\n`,
+        `\nExported BIDS Derivatives provenance bundle (${res.fileCount} files, ${res.pinned ? "pinned" : "unpinned draft"}${res.qcRoot !== undefined ? `, +QC from /data/${res.qcRoot || ""}` : ""}): /data/${res.dirPath}${res.qcNote}\n`,
       );
     } catch (err) {
       void showErrorMessage("Export BIDS Provenance Failed", errorMessage(err));
@@ -1849,121 +1275,11 @@ export class PipelineBuilderWidget extends Widget {
     }
 
     const bridge = getBridge();
-    const rawName = (this._nameInput.value.trim() || "neurodesk_pipeline").replace(/[^A-Za-z0-9._-]+/g, "_");
-    const baseName = rawName.endsWith(".ipynb") ? rawName : `${rawName}.ipynb`;
-
-    // Resolve concrete dated build IDs from previous runs or an already-loaded CVMFS catalog
-    // (without forcing a VM boot if the catalog is not yet loaded).
-    // Exported notebooks replay via `module.load(...)`, so every step must have a concrete
-    // dated build ID for `pinned: true` (WASM-only steps without a resolved build emit aliases).
-    const resolvedBuilds = compiled.map((c) =>
-      c.step.lastBuild ?? bridge.knownBuild(c.descriptor["container-image"].image),
-    );
-    const allPinned = resolvedBuilds.every((b) => Boolean(b));
-
-    // Primary container pin: prefer the first container-backed step (or first step's image).
-    const primaryIdx = Math.max(0, compiled.findIndex((c) => !c.step.lastViaWasm));
-    const primaryStep = compiled[primaryIdx];
-    const primaryBuild = resolvedBuilds[primaryIdx];
-    const primaryPin: Record<string, string> = {
-      tool: primaryStep.descriptor["container-image"].image,
-    };
-    if (primaryBuild) primaryPin.build = primaryBuild;
-
-    const cells: object[] = [
-      {
-        id: makeCellId("md", 0),
-        cell_type: "markdown",
-        metadata: {},
-        source: [
-          `# ${rawName.replace(/\.ipynb$/, "")}\n\n`,
-          `Generated by **Neurodesk Visual Pipeline Builder** (${compiled.length} steps, working directory \`/data\`).\n\n`,
-          ...(allPinned
-            ? []
-            : ["> **Note:** One or more steps were exported before running or loading the CVMFS catalog, so they reference tool aliases rather than immutable dated build IDs. Run the pipeline once or load the CVMFS catalog before exporting to pin exact build IDs.\n\n"]),
-          ...compiled.map((c, idx) => {
-            const pinned = resolvedBuilds[idx];
-            const backend = c.step.lastViaWasm
-              ? `${c.descriptor["container-image"].image} *(WebAssembly)*`
-              : pinned
-                ? pinned
-                : `${c.descriptor["container-image"].image} *(alias)*`;
-            return `${idx + 1}. **${c.descriptor.name}** (\`${backend}\`) — \`${c.argv.map(shellQuote).join(" ")}\`\n`;
-          }),
-        ],
-      },
-    ];
-
-    const niftiOutputs: string[] = [];
-    for (let i = 0; i < compiled.length; i++) {
-      const c = compiled[i];
-      const target = resolvedBuilds[i] || c.descriptor["container-image"].image;
-      cells.push({
-        id: makeCellId("code", i + 1),
-        cell_type: "code",
-        execution_count: null,
-        metadata: {},
-        outputs: [],
-        source: [
-          `# Step ${i + 1}: ${c.descriptor.name}\n`,
-          "import os, subprocess\n",
-          "import module\n",
-          "os.chdir('/data')\n",
-          `module.load(${JSON.stringify(target)})\n`,
-          `subprocess.run(${JSON.stringify(c.argv)}, cwd='/data', check=True)\n`,
-        ],
-      });
-      for (const out of c.outputs) {
-        if (out.kind === "nifti" && out.path) niftiOutputs.push(out.path);
-      }
-    }
-
-    if (niftiOutputs.length) {
-      const last = niftiOutputs[niftiOutputs.length - 1];
-      cells.push({
-        id: makeCellId("code", compiled.length + 1),
-        cell_type: "code",
-        execution_count: null,
-        metadata: {},
-        outputs: [],
-        source: [
-          "from ipyniivue import NiiVue\n",
-          "nv = NiiVue(height=420)\n",
-          `nv.load_volumes([{"path": ${JSON.stringify(`/data/${last}`)}}])\n`,
-          "nv\n",
-        ],
-      });
-    }
-
-    const notebook = {
-      nbformat: 4,
-      nbformat_minor: 5,
-      metadata: {
-        kernelspec: {
-          name: "neurodesk-python",
-          display_name: "Neurodesk Container (Python)",
-          language: "python",
-        },
-        language_info: { name: "python" },
-        neurodesk: primaryPin,
-        neurodesk_pipeline: {
-          version: 1,
-          cwd: "/data",
-          pinned: allPinned,
-          steps: compiled.map((c, idx) => ({
-            step: idx + 1,
-            descriptorId: c.step.descriptorId,
-            name: c.descriptor.name,
-            image: c.descriptor["container-image"].image,
-            build: resolvedBuilds[idx] ?? null,
-            viaWasm: Boolean(c.step.lastViaWasm),
-            argv: c.argv,
-            outputs: c.outputs,
-          })),
-        },
-      },
-      cells,
-    };
+    const { baseName, notebook } = buildPipelineNotebook({
+      pipelineName: this._nameInput.value,
+      compiled,
+      knownBuild: (image) => bridge.knownBuild(image),
+    });
 
     try {
       const filename = await bridge.unique("", baseName);

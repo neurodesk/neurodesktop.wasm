@@ -12,8 +12,8 @@ import type {
   BiquadCoeffs,
   ChannelDerivation,
   EegFilterConfig,
-} from "./eeg-dsp";
-import type { EegRecording, EegSegment } from "./eeg-parsers";
+} from "./eeg-dsp.ts";
+import type { EegRecording, EegSegment } from "./eeg-parsers.ts";
 
 export interface EpochExtractionDeps {
   voltageScaleToUv: (unit: string) => number | undefined;

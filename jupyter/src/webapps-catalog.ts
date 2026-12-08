@@ -1,4 +1,4 @@
-import type { WebappEntry, WebappHardware } from "./webapps-data";
+import type { WebappEntry, WebappHardware } from "./webapps-data.ts";
 
 export type { WebappEntry, WebappHardware };
 

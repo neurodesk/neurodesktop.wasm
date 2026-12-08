@@ -1,4 +1,4 @@
-import { errorMessage, getBridge } from "./bridge";
+import { errorMessage, getBridge } from "./bridge.ts";
 
 const BTN_CSS =
   "padding:3px 7px;border:1px solid var(--jp-border-color1);border-radius:4px;background:var(--jp-layout-color2);color:var(--jp-ui-font-color1);cursor:pointer;font-size:11px;";

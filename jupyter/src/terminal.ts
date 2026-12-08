@@ -6,7 +6,7 @@ import {
   type Terminal,
 } from "@jupyterlab/services";
 import { Signal, type ISignal } from "@lumino/signaling";
-import { errorMessage, getBridge, type BridgeTerminalHandle } from "./bridge";
+import { errorMessage, getBridge, type BridgeTerminalHandle } from "./bridge.ts";
 
 const SCROLLBACK_LIMIT = 32_768;
 const DEFAULT_COLS = 80;

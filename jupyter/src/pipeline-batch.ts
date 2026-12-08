@@ -1,5 +1,5 @@
-import type { BridgeResolvedOutput, BridgeToolDescriptor, BridgeToolValue } from "./bridge";
-import type { DraftPipelineStep } from "./pipeline-schema";
+import type { BridgeResolvedOutput, BridgeToolDescriptor, BridgeToolValue } from "./bridge.ts";
+import type { DraftPipelineStep } from "./pipeline-schema.ts";
 
 export interface BidsBatchItem {
   id: string;
