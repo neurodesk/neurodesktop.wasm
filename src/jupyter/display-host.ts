@@ -36,6 +36,22 @@ export function createJupyterDisplayHost(options: {
   let activeRuntime: ContainerRuntime | undefined;
   let open = false;
   let styleInjected = false;
+  const launchStatuses = new Set<{
+    view: DisplayView;
+    token: number;
+    runtime: ContainerRuntime;
+    epoch: number;
+  }>();
+
+  const clearInvalidatedLaunchStatuses = (target: ContainerRuntime | undefined) => {
+    if (!target) return;
+    for (const entry of [...launchStatuses]) {
+      if (entry.runtime === target && entry.epoch !== target.displayEpoch) {
+        entry.view.clearStatus(entry.token);
+        launchStatuses.delete(entry);
+      }
+    }
+  };
 
   const ensureOverlayStyles = () => {
     if (styleInjected || typeof document === "undefined") return;
@@ -113,6 +129,7 @@ export function createJupyterDisplayHost(options: {
       view.dispose?.();
       view = undefined;
     }
+    launchStatuses.clear();
     if (!overlay) {
       overlay = document.createElement("div");
       overlay.className = "nd-display-overlay";
@@ -164,11 +181,12 @@ export function createJupyterDisplayHost(options: {
         setOpen(true);
       }
       if (!x.running) {
-        const startToken = view?.status("Starting the X server…");
+        const startView = view;
+        const startToken = startView?.status("Starting the X server…");
         try {
           await x.start();
         } finally {
-          view?.clearStatus(startToken);
+          startView?.clearStatus(startToken);
         }
         if (runtime.displayEpoch !== startEpoch) {
           throw new DOMException("Display was stopped or restarted during startup.", "AbortError");
@@ -190,24 +208,34 @@ export function createJupyterDisplayHost(options: {
       if (runtime.displayEpoch !== launchEpoch) {
         throw new DOMException("Display was stopped or restarted during app launch.", "AbortError");
       }
-      const launchToken = view?.status(`Starting ${exec}…`);
+      const launchView = view;
+      const launchToken = launchView?.status(`Starting ${exec}…`);
+      const launchEntry =
+        launchView && launchToken !== undefined
+          ? { view: launchView, token: launchToken, runtime, epoch: launchEpoch }
+          : undefined;
+      if (launchEntry) launchStatuses.add(launchEntry);
+      const clearLaunchStatus = () => {
+        if (launchEntry) launchStatuses.delete(launchEntry);
+        launchView?.clearStatus(launchToken);
+      };
       let exited: Promise<RunResult>;
       try {
         ({ exited } = await runtime.launch(build, exec, args));
       } catch (err) {
-        view?.clearStatus(launchToken);
+        clearLaunchStatus();
         throw err;
       }
       void exited.then(
         (res) => {
-          view?.clearStatus(launchToken);
+          clearLaunchStatus();
           if (runtime.displayEpoch !== launchEpoch) return;
           if (res.exitCode !== 0) {
             options.onStatus(`GUI app "${exec}" exited with code ${res.exitCode}.`, "failed");
           }
         },
         (err) => {
-          view?.clearStatus(launchToken);
+          clearLaunchStatus();
           if (runtime.displayEpoch !== launchEpoch) return;
           options.onStatus(`GUI app failed: ${err instanceof Error ? err.message : String(err)}`, "failed");
         },
@@ -217,15 +245,23 @@ export function createJupyterDisplayHost(options: {
 
     async stopDisplay(runtime?: ContainerRuntime): Promise<void> {
       const target = runtime ?? activeRuntime;
-      if (target) {
-        await target.stopDisplay();
+      try {
+        if (target) {
+          await target.stopDisplay();
+        }
+      } finally {
+        clearInvalidatedLaunchStatuses(target);
+        view?.refreshStatus();
       }
-      view?.refreshStatus();
     },
 
     async restartDisplay(runtime: ContainerRuntime): Promise<void> {
-      await runtime.restartDisplay();
-      view?.refreshStatus();
+      try {
+        await runtime.restartDisplay();
+      } finally {
+        clearInvalidatedLaunchStatuses(runtime);
+        view?.refreshStatus();
+      }
     },
 
     close(): void {
@@ -234,6 +270,7 @@ export function createJupyterDisplayHost(options: {
 
     dispose(): void {
       setOpen(false);
+      launchStatuses.clear();
       view?.dispose?.();
       view = undefined;
       activeRuntime = undefined;
