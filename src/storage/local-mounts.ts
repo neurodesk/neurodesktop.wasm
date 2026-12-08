@@ -341,6 +341,7 @@ export class LocalMounts {
   private readonly aliasQueues = new Map<string, Promise<unknown>>();
   private readonly savedIdQueues = new Map<string, Promise<unknown>>();
   private readonly savedIdEpochs = new Map<string, number>();
+  private readonly supersededIds = new Map<string, string>();
   private readonly forgettingIds = new Set<string>();
   private readonly localWriteLockHeld = new Set<string>();
   private readonly unsubscribeExternal: () => void;
@@ -433,6 +434,16 @@ export class LocalMounts {
         // Isolate listener failures.
       }
     }
+  }
+
+  private resolveCanonicalSavedId(savedId: string): string {
+    let cur = savedId;
+    const seen = new Set<string>();
+    while (this.supersededIds.has(cur) && !seen.has(cur)) {
+      seen.add(cur);
+      cur = this.supersededIds.get(cur)!;
+    }
+    return cur;
   }
 
   private findActiveBySavedId(savedId: string): InternalMountRecord | undefined {
@@ -587,15 +598,21 @@ export class LocalMounts {
           }
           await this.serializeSavedId(rec.id, async () => {
             if (staleOrForgotten() || this.findActiveBySavedId(rec.id)) return;
-            const currentRec = await this.handleStore.get(rec.id).catch(() => undefined);
-            if (!currentRec || staleOrForgotten() || this.findActiveBySavedId(rec.id)) return;
-            // Ensure the saved ID was not rebound to a different directory handle while probing.
-            if (currentRec.handle !== rec.handle) {
-              const sameDir = await handlesMatch(rec.handle, currentRec.handle);
-              if (!sameDir || staleOrForgotten() || this.findActiveBySavedId(rec.id)) return;
-              const stillCurrent = await this.handleStore.get(rec.id).catch(() => undefined);
-              if (!stillCurrent || staleOrForgotten() || this.findActiveBySavedId(rec.id)) return;
+            // Verify inside the store's mutation lock that rec.id still exists and still
+            // maps to rec.handle (so a peer cannot rebind rec.id while isSameEntry runs).
+            let currentRec: SavedMountRecord | undefined;
+            if (typeof this.handleStore.getIfMatches === "function") {
+              currentRec = await this.handleStore.getIfMatches(rec.id, rec.handle).catch(() => undefined);
+            } else {
+              const fetched = await this.handleStore.get(rec.id).catch(() => undefined);
+              if (fetched && (fetched.handle === rec.handle || (await handlesMatch(rec.handle, fetched.handle)))) {
+                const again = await this.handleStore.get(rec.id).catch(() => undefined);
+                if (again && again.handle === fetched.handle) {
+                  currentRec = again;
+                }
+              }
             }
+            if (!currentRec || staleOrForgotten() || this.findActiveBySavedId(rec.id)) return;
             if (!exists.ok) {
               this.remembered.set(currentRec.id, {
                 record: currentRec,
@@ -684,14 +701,15 @@ export class LocalMounts {
    * Always mounts read-only; writes still require explicit `allowWrites(name)`.
    */
   reconnect(savedId: string): Promise<LocalMountInfo> {
-    const inFlight = this.reconnectInFlight.get(savedId);
+    const targetId = this.resolveCanonicalSavedId(savedId);
+    const inFlight = this.reconnectInFlight.get(targetId);
     if (inFlight) return inFlight;
-    const promise = this.doReconnect(savedId).finally(() => {
-      if (this.reconnectInFlight.get(savedId) === promise) {
-        this.reconnectInFlight.delete(savedId);
+    const promise = this.doReconnect(targetId).finally(() => {
+      if (this.reconnectInFlight.get(targetId) === promise) {
+        this.reconnectInFlight.delete(targetId);
       }
     });
-    this.reconnectInFlight.set(savedId, promise);
+    this.reconnectInFlight.set(targetId, promise);
     return promise;
   }
 
@@ -812,31 +830,39 @@ export class LocalMounts {
    * durable storage errors instead of reporting a false success. Never touches host files on disk.
    */
   async forget(savedId: string): Promise<void> {
-    this.savedIdEpochs.set(savedId, (this.savedIdEpochs.get(savedId) ?? 0) + 1);
-    this.forgettingIds.add(savedId);
+    const targetId = this.resolveCanonicalSavedId(savedId);
+    this.savedIdEpochs.set(targetId, (this.savedIdEpochs.get(targetId) ?? 0) + 1);
+    if (savedId !== targetId) {
+      this.savedIdEpochs.set(savedId, (this.savedIdEpochs.get(savedId) ?? 0) + 1);
+    }
+    this.forgettingIds.add(targetId);
     try {
-      await this.serializeSavedId(savedId, async () => {
+      await this.serializeSavedId(targetId, async () => {
         const activeAliases = Array.from(this.records.entries())
-          .filter(([, rec]) => rec.info.savedId === savedId)
+          .filter(([, rec]) => rec.info.savedId === targetId || rec.info.savedId === savedId)
           .map(([alias]) => alias);
         for (const alias of activeAliases) {
           await this.unmount(alias);
         }
-        const rem = this.remembered.get(savedId);
-        const labelName = activeAliases[0] || rem?.record.alias || savedId;
-        const lockRes = await withMountWriteLockExclusiveIfAvailable(savedId, () =>
-          this.handleStore.remove(savedId),
+        const rem = this.remembered.get(targetId) ?? this.remembered.get(savedId);
+        const labelName = activeAliases[0] || rem?.record.alias || targetId;
+        const lockRes = await withMountWriteLockExclusiveIfAvailable(targetId, () =>
+          this.handleStore.remove(targetId),
         );
         if (!lockRes.acquired) {
           throw new Error(
             `Cannot forget "${labelName}" while another Neurodesk tab holds read-write access to it. Close or unmount it in the other tab first.`,
           );
         }
-        this.remembered.delete(savedId);
-        this.emit({ type: "forget", name: labelName, savedId });
+        this.remembered.delete(targetId);
+        if (savedId !== targetId) {
+          this.remembered.delete(savedId);
+          this.supersededIds.delete(savedId);
+        }
+        this.emit({ type: "forget", name: labelName, savedId: targetId });
       });
     } finally {
-      this.forgettingIds.delete(savedId);
+      this.forgettingIds.delete(targetId);
     }
   }
 
@@ -1202,8 +1228,20 @@ export class LocalMounts {
         handle,
         name,
         (canonicalId, canonicalSavedAt) => {
+          const prevId = rec.info.savedId;
           rec.info = { ...rec.info, savedId: canonicalId };
           rec.savedAt = canonicalSavedAt;
+          if (prevId && prevId !== canonicalId) {
+            for (const other of this.records.values()) {
+              if (other !== rec && other.info.savedId === prevId) {
+                other.info = { ...other.info, savedId: canonicalId };
+                other.savedAt = canonicalSavedAt;
+              }
+            }
+            this.supersededIds.set(prevId, canonicalId);
+            this.remembered.delete(prevId);
+            this.emit({ type: "update", name, mount: { ...rec.info }, savedId: canonicalId });
+          }
         },
       );
       const releaseWriteLock = locked.releaseWriteLock;

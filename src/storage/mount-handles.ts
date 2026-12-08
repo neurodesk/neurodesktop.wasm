@@ -68,6 +68,11 @@ export interface MountHandleStore {
     expectedId: string | undefined,
     input: { alias: string; label: string; handle: FileSystemDirectoryHandle },
   ): Promise<VerifyWriteIdentityResult>;
+  /**
+   * Serialized lookup that returns the record for `id` ONLY if it still exists and
+   * matches `handle` within the store's mutation lock (preventing rebind races during `isSameEntry`).
+   */
+  getIfMatches?(id: string, handle: FileSystemDirectoryHandle): Promise<SavedMountRecord | undefined>;
   onExternalChange(listener: () => void): () => void;
   close(): void;
 }
@@ -247,6 +252,15 @@ export class MemoryMountHandleStore implements MountHandleStore {
   async remove(id: string): Promise<void> {
     await serializeKeyed(this.queues, "mem", async () => {
       this.records.delete(id);
+    });
+  }
+
+  async getIfMatches(id: string, handle: FileSystemDirectoryHandle): Promise<SavedMountRecord | undefined> {
+    return await serializeKeyed(this.queues, "mem", async () => {
+      const rec = this.records.get(id);
+      if (!rec) return undefined;
+      if (!(await handlesMatch(handle, rec.handle))) return undefined;
+      return { ...rec };
     });
   }
 
@@ -559,6 +573,10 @@ export class IdbMountHandleStore implements MountHandleStore {
       if (durableMatches.length > 0) {
         durableMatches.sort((a, b) => a.savedAt - b.savedAt || a.id.localeCompare(b.id));
         const canon = durableMatches[0];
+        if (expectedId && expectedId !== canon.id && this.ephemeralOnlyIds.has(expectedId)) {
+          this.ephemeral.delete(expectedId);
+          this.ephemeralOnlyIds.delete(expectedId);
+        }
         return {
           id: canon.id,
           matchesExpected: canon.id === expectedId,
@@ -654,6 +672,35 @@ export class IdbMountHandleStore implements MountHandleStore {
         // Durable deletion failed and absence was not confirmed: propagate error.
         throw err instanceof Error ? err : new Error(String(err));
       }
+    });
+  }
+
+  async getIfMatches(id: string, handle: FileSystemDirectoryHandle): Promise<SavedMountRecord | undefined> {
+    return await withCrossTabDbLock(this.dbName, async () => {
+      let rec: SavedMountRecord | undefined;
+      if (typeof indexedDB !== "undefined") {
+        try {
+          const db = await this.openDb();
+          const tx = db.transaction(STORE_NAME, "readonly");
+          const raw = await requestToPromise<unknown>(tx.objectStore(STORE_NAME).get(id));
+          await txDone(tx);
+          if (isValidStoredRecord(raw)) {
+            rec = { ...raw };
+          } else if (this.ephemeralOnlyIds.has(id)) {
+            const eph = this.ephemeral.get(id);
+            rec = eph ? { ...eph } : undefined;
+          }
+        } catch {
+          const eph = this.ephemeral.get(id);
+          rec = eph ? { ...eph } : undefined;
+        }
+      } else {
+        const eph = this.ephemeral.get(id);
+        rec = eph ? { ...eph } : undefined;
+      }
+      if (!rec) return undefined;
+      if (!(await handlesMatch(handle, rec.handle))) return undefined;
+      return rec;
     });
   }
 

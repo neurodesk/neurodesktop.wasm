@@ -940,4 +940,95 @@ test("Wave U Track 1 Round 4 hardening: blocked upgrade preserves reconnect, res
     (dbHandle4 as unknown as { transaction: typeof dbHandle4.transaction }).transaction = origTx4;
     s4.close();
   }
+
+  // 5. Blocked Allow Writes emits "update", clears superseded ephemeral ID so it never reappears,
+  //    and even a stale Forget closure using the old ephemeral ID targets the canonical mount/record.
+  const db5 = `wave-u-r5-superseded-${Date.now()}`;
+  const s5A = new IdbMountHandleStore(db5);
+  const s5B = new IdbMountHandleStore(db5);
+  const tag5 = "r5-superseded-tag";
+  const clone5 = { kind: "directory", name: "sup_bids", __tag: tag5 } as unknown as FileSystemDirectoryHandle;
+  const dir5A = makeFakeDirHandle({ name: "sup_bids", id: tag5, readPerm: "granted" });
+  (dir5A.handle as unknown as Record<string, unknown>).isSameEntry = async (other: unknown) =>
+    Boolean(other && typeof other === "object" && ((other as { __tag?: string }).__tag === tag5 || (other as { __fakeId?: string }).__fakeId === tag5));
+  const tab5A = new LocalMounts({ workspace: new Workspace(new LocalMemoryFs()), handleStore: s5A });
+  const events5: Array<{ type: string; savedId?: string }> = [];
+  tab5A.onChange((ev) => events5.push({ type: ev.type, savedId: ev.savedId }));
+  const m5A = await tab5A.mountHandle(dir5A.handle, "read");
+  const staleOldId = m5A.savedId!;
+  const dur5B = await s5B.upsert({ alias: "sup_bids", label: "sup_bids", handle: clone5 });
+  let releaseLock5!: () => void;
+  let lock5Ready!: () => void;
+  const lock5Gate = new Promise<void>((r) => {
+    lock5Ready = r;
+  });
+  const lock5P = navigator.locks.request(`neurodesk-mount-rw:${dur5B.id}`, { mode: "exclusive" }, () => {
+    lock5Ready();
+    return new Promise<void>((r) => {
+      releaseLock5 = r;
+    });
+  });
+  await lock5Gate;
+  try {
+    await assert.rejects(() => tab5A.allowWrites(m5A.name), /Another Neurodesk tab already holds read-write/i);
+    // "update" event was emitted with canonical ID so UI panels re-render Forget buttons:
+    assert.ok(events5.some((e) => e.type === "update" && e.savedId === dur5B.id));
+    // Superseded ephemeral ID is removed from store list:
+    const remainingIds = (await s5A.list()).map((r) => r.id);
+    assert.deepEqual(remainingIds, [dur5B.id]);
+    // Calling forget with the STALE old ID while peer holds RW lock must fail (not silently succeed):
+    await assert.rejects(() => tab5A.forget(staleOldId), /Another Neurodesk tab holds read-write/i);
+  } finally {
+    releaseLock5();
+    await lock5P;
+  }
+  // Once peer releases RW lock, forget via staleOldId detaches canonical mount AND deletes durable record,
+  // and nothing reappears after store refresh:
+  await tab5A.forget(staleOldId);
+  assert.equal(tab5A.list().length, 0);
+  assert.equal(await s5B.get(dur5B.id), undefined);
+  assert.deepEqual(await s5A.list(), []);
+  tab5A.dispose();
+  s5A.close();
+  s5B.close();
+
+  // 6. Restore's getIfMatches holds the store lock across isSameEntry so a peer cannot rebind mid-check.
+  const store6 = new MemoryMountHandleStore();
+  const dir6Orig = makeFakeDirHandle({ name: "orig6", id: "orig-6", readPerm: "granted" });
+  const dir6Copy = makeFakeDirHandle({ name: "orig6", id: "orig-6", readPerm: "granted" });
+  const dir6Repl = makeFakeDirHandle({ name: "repl6", id: "repl-6", readPerm: "granted" });
+  let releaseMatch6!: () => void;
+  let match6Entered!: () => void;
+  const match6Gate = new Promise<void>((r) => {
+    releaseMatch6 = r;
+  });
+  const match6Started = new Promise<void>((r) => {
+    match6Entered = r;
+  });
+  (dir6Orig.handle as unknown as Record<string, unknown>).isSameEntry = async (other: unknown) => {
+    match6Entered();
+    await match6Gate;
+    return Boolean(other && typeof other === "object" && (other as { __fakeId?: string }).__fakeId === "orig-6");
+  };
+  const rec6 = await store6.upsert({ alias: "orig6", label: "orig6", handle: dir6Orig.handle });
+  // Swap stored handle to a distinct object representing the same directory so getIfMatches enters isSameEntry:
+  await store6.upsert({ alias: "orig6", label: "orig6", handle: dir6Copy.handle, existingId: rec6.id });
+  const checkP = store6.getIfMatches(rec6.id, dir6Orig.handle);
+  await match6Started;
+  // Concurrent rebind MUST wait behind getIfMatches's lock (never slip in mid-isSameEntry):
+  let rebindCompleted = false;
+  const rebindP = store6
+    .upsert({ alias: "repl6", label: "repl6", handle: dir6Repl.handle, existingId: rec6.id })
+    .then(() => {
+      rebindCompleted = true;
+    });
+  await Promise.resolve();
+  assert.equal(rebindCompleted, false, "peer rebind must wait behind getIfMatches lock");
+  releaseMatch6();
+  const matchedRec = await checkP;
+  assert.equal(matchedRec?.alias, "orig6");
+  await rebindP;
+  assert.equal(rebindCompleted, true);
+  // After rebind completes, getIfMatches rejects the old handle cleanly:
+  assert.equal(await store6.getIfMatches(rec6.id, dir6Orig.handle), undefined);
 });
