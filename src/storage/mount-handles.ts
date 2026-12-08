@@ -6,7 +6,8 @@
  * helper library weight in its static startup graph, serializes cross-tab and
  * same-process identity resolution via Web Locks + per-DB queues, keeps durable
  * records addressable even after per-record write failures (e.g. `DataCloneError`),
- * and propagates durable deletion failures instead of silently claiming success.
+ * verifies canonical handle identity under write locks, and propagates durable
+ * deletion failures whenever durable absence has not been established.
  */
 
 const DB_NAME = "neurodesk-local-mounts";
@@ -30,6 +31,17 @@ export interface UpsertMountHandleInput {
   label: string;
   handle: FileSystemDirectoryHandle;
   existingId?: string;
+  /**
+   * When true, requires `existingId` to still exist in the store within the same
+   * serialized operation and throws if it was forgotten rather than recreating it.
+   */
+  requireExisting?: boolean;
+}
+
+export interface VerifyWriteIdentityResult {
+  id: string;
+  matchesExpected: boolean;
+  savedAt: number;
 }
 
 export interface MountHandleStore {
@@ -39,6 +51,15 @@ export interface MountHandleStore {
   get(id: string): Promise<SavedMountRecord | undefined>;
   upsert(input: UpsertMountHandleInput): Promise<SavedMountRecord>;
   remove(id: string): Promise<void>;
+  /**
+   * Serialized check/re-registration called while holding `neurodesk-mount-rw:<expectedId>`.
+   * Confirms `expectedId` still maps to `input.handle` in the store (or returns the
+   * canonical existing ID if another tab forgot `expectedId` and re-registered the folder).
+   */
+  verifyWriteIdentity?(
+    expectedId: string | undefined,
+    input: { alias: string; label: string; handle: FileSystemDirectoryHandle },
+  ): Promise<VerifyWriteIdentityResult>;
   onExternalChange(listener: () => void): () => void;
   close(): void;
 }
@@ -58,19 +79,26 @@ async function handlesMatch(
   if (a === b) return true;
   if (typeof a.isSameEntry === "function") {
     try {
-      return await a.isSameEntry(b);
+      if (await a.isSameEntry(b)) return true;
     } catch {
-      return false;
+      // Fall through and try the reverse direction below.
     }
   }
   if (typeof b.isSameEntry === "function") {
     try {
-      return await b.isSameEntry(a);
+      if (await b.isSameEntry(a)) return true;
     } catch {
       return false;
     }
   }
   return false;
+}
+
+function isDataCloneError(error: unknown): boolean {
+  return (
+    (error instanceof DOMException && error.name === "DataCloneError") ||
+    (error instanceof Error && error.name === "DataCloneError")
+  );
 }
 
 function sortRecords(records: SavedMountRecord[]): SavedMountRecord[] {
@@ -149,7 +177,11 @@ export class MemoryMountHandleStore implements MountHandleStore {
     return await serializeKeyed(this.queues, "mem", async () => {
       const now = Date.now();
       let matched: SavedMountRecord | undefined = input.existingId ? this.records.get(input.existingId) : undefined;
-      if (!matched) {
+      if (input.requireExisting) {
+        if (!matched) {
+          throw new Error("Remembered local folder was forgotten.");
+        }
+      } else if (!matched) {
         for (const existing of this.records.values()) {
           if (await handlesMatch(existing.handle, input.handle)) {
             matched = existing;
@@ -167,6 +199,40 @@ export class MemoryMountHandleStore implements MountHandleStore {
       };
       this.records.set(next.id, next);
       return { ...next };
+    });
+  }
+
+  async verifyWriteIdentity(
+    expectedId: string | undefined,
+    input: { alias: string; label: string; handle: FileSystemDirectoryHandle },
+  ): Promise<VerifyWriteIdentityResult> {
+    return await serializeKeyed(this.queues, "mem", async () => {
+      if (expectedId) {
+        const direct = this.records.get(expectedId);
+        if (direct && (await handlesMatch(direct.handle, input.handle))) {
+          return { id: direct.id, matchesExpected: true, savedAt: direct.savedAt };
+        }
+      }
+      for (const existing of this.records.values()) {
+        if (await handlesMatch(existing.handle, input.handle)) {
+          return {
+            id: existing.id,
+            matchesExpected: existing.id === expectedId,
+            savedAt: existing.savedAt,
+          };
+        }
+      }
+      const now = Date.now();
+      const id = expectedId && !this.records.has(expectedId) ? expectedId : generateRecordId();
+      this.records.set(id, {
+        id,
+        alias: input.alias,
+        label: input.label,
+        handle: input.handle,
+        savedAt: now,
+        lastMountedAt: now,
+      });
+      return { id, matchesExpected: id === expectedId, savedAt: now };
     });
   }
 
@@ -203,7 +269,8 @@ function txDone(tx: IDBTransaction): Promise<void> {
 /**
  * Raw IndexedDB-backed handle store with cross-tab Web Lock serialization,
  * `BroadcastChannel` refresh, per-record ephemeral fallback on non-cloneable
- * handles (`DataCloneError`), and strict error propagation on durable deletes.
+ * handles (`DataCloneError`), canonical write-identity verification, and strict
+ * error propagation on durable deletes unless durable absence is established.
  */
 export class IdbMountHandleStore implements MountHandleStore {
   private readonly dbName: string;
@@ -322,11 +389,22 @@ export class IdbMountHandleStore implements MountHandleStore {
   async list(): Promise<SavedMountRecord[]> {
     const durable = await this.readDurableAll();
     const merged = new Map<string, SavedMountRecord>();
-    for (const r of this.ephemeral.values()) {
-      merged.set(r.id, { ...r });
-    }
-    for (const r of durable.records) {
-      merged.set(r.id, { ...r });
+    if (durable.ok) {
+      for (const id of [...this.ephemeral.keys()]) {
+        if (!this.ephemeralOnlyIds.has(id)) {
+          this.ephemeral.delete(id);
+        }
+      }
+      for (const r of this.ephemeral.values()) {
+        merged.set(r.id, { ...r });
+      }
+      for (const r of durable.records) {
+        merged.set(r.id, { ...r });
+      }
+    } else {
+      for (const r of this.ephemeral.values()) {
+        merged.set(r.id, { ...r });
+      }
     }
     return sortRecords(Array.from(merged.values()));
   }
@@ -339,6 +417,12 @@ export class IdbMountHandleStore implements MountHandleStore {
         const raw = await requestToPromise<unknown>(tx.objectStore(STORE_NAME).get(id));
         await txDone(tx);
         if (isValidStoredRecord(raw)) return { ...raw };
+        // Durable lookup succeeded and confirmed the record is absent from IndexedDB.
+        // Only fall back to ephemeral if this ID was confirmed ephemeral-only.
+        if (!this.ephemeralOnlyIds.has(id)) {
+          this.ephemeral.delete(id);
+          return undefined;
+        }
       } catch {
         // Transient open/read failure: fall through to ephemeral map without disabling IDB.
       }
@@ -353,17 +437,51 @@ export class IdbMountHandleStore implements MountHandleStore {
       // (while holding the cross-tab + per-DB lock) so async FSAA promises cannot auto-commit
       // an open IndexedDB transaction AND concurrent tabs cannot mint duplicate IDs.
       const durable = await this.readDurableAll();
+      if (typeof indexedDB !== "undefined" && !durable.ok) {
+        if (input.requireExisting) {
+          throw new Error("Could not verify remembered local folder in IndexedDB.");
+        }
+        // Scan failed: do NOT write to IDB (avoid minting a duplicate durable ID) and
+        // do NOT mark ephemeralOnlyIds (durable absence has NOT been established).
+        const now = Date.now();
+        let matched = input.existingId ? this.ephemeral.get(input.existingId) : undefined;
+        if (!matched) {
+          for (const existing of this.ephemeral.values()) {
+            if (await handlesMatch(existing.handle, input.handle)) {
+              matched = existing;
+              break;
+            }
+          }
+        }
+        const next: SavedMountRecord = {
+          id: matched?.id ?? input.existingId ?? generateRecordId(),
+          alias: input.alias,
+          label: input.label,
+          handle: input.handle,
+          savedAt: matched?.savedAt ?? now,
+          lastMountedAt: now,
+        };
+        this.ephemeral.set(next.id, next);
+        return { ...next };
+      }
+
       const durableIds = new Set(durable.records.map((r) => r.id));
       const candidates: SavedMountRecord[] = [
         ...durable.records,
-        ...Array.from(this.ephemeral.values()).filter((r) => !durableIds.has(r.id)),
+        ...Array.from(this.ephemeral.values()).filter(
+          (r) => this.ephemeralOnlyIds.has(r.id) && !durableIds.has(r.id),
+        ),
       ];
 
       const now = Date.now();
       let matched: SavedMountRecord | undefined = input.existingId
         ? candidates.find((r) => r.id === input.existingId)
         : undefined;
-      if (!matched) {
+      if (input.requireExisting) {
+        if (!matched) {
+          throw new Error("Remembered local folder was forgotten.");
+        }
+      } else if (!matched) {
         for (const existing of candidates) {
           if (await handlesMatch(existing.handle, input.handle)) {
             matched = existing;
@@ -391,23 +509,103 @@ export class IdbMountHandleStore implements MountHandleStore {
           this.ephemeralOnlyIds.delete(next.id);
           this.notifyPeers();
           return { ...next };
-        } catch {
+        } catch (err) {
+          if (input.requireExisting && existedInDurable) {
+            throw err instanceof Error ? err : new Error(String(err));
+          }
           // Keep durable records addressable even if this specific write failed
           // (e.g. DataCloneError for a non-cloneable test handle or transient quota error).
+          // Only mark ephemeralOnlyIds when durable.ok proved the ID is absent from IDB.
+          if (durable.ok && !existedInDurable) {
+            this.ephemeral.set(next.id, next);
+            this.ephemeralOnlyIds.add(next.id);
+            return { ...next };
+          }
+          return { ...next };
         }
       }
 
       this.ephemeral.set(next.id, next);
-      if (!existedInDurable) {
-        this.ephemeralOnlyIds.add(next.id);
-      }
+      this.ephemeralOnlyIds.add(next.id);
       return { ...next };
+    });
+  }
+
+  async verifyWriteIdentity(
+    expectedId: string | undefined,
+    input: { alias: string; label: string; handle: FileSystemDirectoryHandle },
+  ): Promise<VerifyWriteIdentityResult> {
+    return await withCrossTabDbLock(this.dbName, async () => {
+      const durable = await this.readDurableAll();
+      if (typeof indexedDB !== "undefined" && !durable.ok) {
+        throw new Error("Could not verify local folder identity in IndexedDB before enabling writes.");
+      }
+      const durableIds = new Set(durable.records.map((r) => r.id));
+      const candidates: SavedMountRecord[] = [
+        ...durable.records,
+        ...Array.from(this.ephemeral.values()).filter(
+          (r) => this.ephemeralOnlyIds.has(r.id) && !durableIds.has(r.id),
+        ),
+      ];
+
+      if (expectedId) {
+        const direct = candidates.find((r) => r.id === expectedId);
+        if (direct && (await handlesMatch(direct.handle, input.handle))) {
+          return { id: direct.id, matchesExpected: true, savedAt: direct.savedAt };
+        }
+      }
+      for (const existing of candidates) {
+        if (await handlesMatch(existing.handle, input.handle)) {
+          return {
+            id: existing.id,
+            matchesExpected: existing.id === expectedId,
+            savedAt: existing.savedAt,
+          };
+        }
+      }
+
+      // No existing record matches this folder (e.g. another tab forgot expectedId before
+      // this tab acquired the write lock). Re-register canonically under expectedId while
+      // this tab holds the exclusive write lock so no peer tab can mint a separate ID.
+      const now = Date.now();
+      const idTakenByOther = Boolean(expectedId && candidates.some((r) => r.id === expectedId));
+      const id = expectedId && !idTakenByOther ? expectedId : generateRecordId();
+      const next: SavedMountRecord = {
+        id,
+        alias: input.alias,
+        label: input.label,
+        handle: input.handle,
+        savedAt: now,
+        lastMountedAt: now,
+      };
+      if (typeof indexedDB !== "undefined") {
+        try {
+          const db = await this.openDb();
+          const tx = db.transaction(STORE_NAME, "readwrite");
+          tx.objectStore(STORE_NAME).put(next);
+          await txDone(tx);
+          this.ephemeral.delete(id);
+          this.ephemeralOnlyIds.delete(id);
+          this.notifyPeers();
+          return { id, matchesExpected: id === expectedId, savedAt: now };
+        } catch (err) {
+          if (isDataCloneError(err)) {
+            this.ephemeral.set(id, next);
+            this.ephemeralOnlyIds.add(id);
+            return { id, matchesExpected: id === expectedId, savedAt: now };
+          }
+          throw err instanceof Error ? err : new Error(String(err));
+        }
+      }
+      this.ephemeral.set(id, next);
+      this.ephemeralOnlyIds.add(id);
+      return { id, matchesExpected: id === expectedId, savedAt: now };
     });
   }
 
   async remove(id: string): Promise<void> {
     await withCrossTabDbLock(this.dbName, async () => {
-      const wasEphemeralOnly = this.ephemeralOnlyIds.has(id);
+      const confirmedEphemeralOnly = this.ephemeralOnlyIds.has(id);
       if (typeof indexedDB === "undefined") {
         this.ephemeral.delete(id);
         this.ephemeralOnlyIds.delete(id);
@@ -422,8 +620,8 @@ export class IdbMountHandleStore implements MountHandleStore {
         this.ephemeralOnlyIds.delete(id);
         this.notifyPeers();
       } catch (err) {
-        if (wasEphemeralOnly) {
-          // Record was never persisted to IDB (e.g. DataCloneError mock stub).
+        if (confirmedEphemeralOnly) {
+          // Durable absence was established during upsert (e.g. DataCloneError mock stub).
           this.ephemeral.delete(id);
           this.ephemeralOnlyIds.delete(id);
           return;

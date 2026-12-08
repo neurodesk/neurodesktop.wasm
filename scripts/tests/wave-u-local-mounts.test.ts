@@ -223,6 +223,7 @@ test("Wave U Track 1: restore() never prompts, auto-mounts granted RO, reconnect
 
   // One-click reconnect on promptDir calls requestPermission directly on the hydrated handle
   // (0 store.get() awaits BEFORE requestPermission!) and resolves collision with OPFS `/data/bids_prompt`.
+  storeGetCallsBeforeRequest = 0;
   const [reconnectedA, reconnectedB] = await Promise.all([
     mounts2.reconnect(mPrompt.savedId!),
     mounts2.reconnect(mPrompt.savedId!),
@@ -473,4 +474,172 @@ test("Wave U Track 1 hardening: concurrent registration dedupes, DataCloneError 
     if (origLocks) Object.defineProperty(navigator, "locks", origLocks);
     else delete (navigator as unknown as Record<string, unknown>).locks;
   }
+});
+
+test("Wave U Track 1 Round 2 hardening: write-lock identity after Forget, reconnect probe race, restore snapshot invalidation, failed-scan delete propagation, mount(rw) ordering, and reverse isSameEntry", async () => {
+  // 1. Two tabs cannot both hold RW access after Forget + reselect (verified under shared store + real navigator.locks).
+  const sharedStore = new MemoryMountHandleStore();
+  const dirA = makeFakeDirHandle({ name: "shared_bids", id: "same-folder-1", readPerm: "granted" });
+  const dirB = makeFakeDirHandle({ name: "shared_bids", id: "same-folder-1", readPerm: "granted" });
+  const tabA = new LocalMounts({ workspace: new Workspace(new LocalMemoryFs()), handleStore: sharedStore });
+  const tabB = new LocalMounts({ workspace: new Workspace(new LocalMemoryFs()), handleStore: sharedStore });
+  const mountA = await tabA.mountHandle(dirA.handle, "read");
+  // Tab B forgets the saved ID, then reselects the same folder read-write under a new ID.
+  await tabB.forget(mountA.savedId!);
+  const mountB = await tabB.mountHandle(dirB.handle, "readwrite");
+  assert.notEqual(mountB.savedId, mountA.savedId);
+  // Tab A attempts to upgrade its stale RO mount -> must detect canonical ID mountB.savedId and be blocked by Tab B's lock!
+  await assert.rejects(() => tabA.allowWrites(mountA.name), /Another Neurodesk tab already holds read-write/i);
+  assert.equal(tabA.get(mountA.name)?.access, "read");
+  // Now test the opposite order: Tab B unmounts + forgets, Tab A upgrades FIRST (re-registering canonical ID under lock),
+  // then Tab B reselects the same folder read-write -> Tab B must see Tab A's canonical ID and be blocked!
+  await tabB.forget(mountB.savedId!);
+  const upgradedA = await tabA.allowWrites(mountA.name);
+  assert.equal(upgradedA.access, "readwrite");
+  await assert.rejects(() => tabB.mountHandle(dirB.handle, "readwrite"), /Another Neurodesk tab already holds read-write/i);
+  tabA.dispose();
+  tabB.dispose();
+
+  // 2. Reconnect paused at git-annex probe while another tab completes Forget must NOT recreate the record.
+  const storeProbe = new MemoryMountHandleStore();
+  const probeDir = makeFakeDirHandle({ name: "probe_bids", id: "probe-id", readPerm: "prompt", requestReadResult: "granted" });
+  let releaseGitProbe!: () => void;
+  let gitProbeEntered!: () => void;
+  const gitProbeGate = new Promise<void>((r) => {
+    releaseGitProbe = r;
+  });
+  const gitProbeStarted = new Promise<void>((r) => {
+    gitProbeEntered = r;
+  });
+  const origGetDir = (probeDir.handle as unknown as { getDirectoryHandle: (n: string) => Promise<FileSystemDirectoryHandle> }).getDirectoryHandle;
+  (probeDir.handle as unknown as { getDirectoryHandle: (n: string) => Promise<FileSystemDirectoryHandle> }).getDirectoryHandle = async (n: string) => {
+    if (n === ".git") {
+      gitProbeEntered();
+      await gitProbeGate;
+    }
+    return origGetDir(n);
+  };
+  const savedProbe = await storeProbe.upsert({ alias: "probe_bids", label: "probe_bids", handle: probeDir.handle });
+  const peerA = new LocalMounts({ workspace: new Workspace(new LocalMemoryFs()), handleStore: storeProbe });
+  const peerB = new LocalMounts({ workspace: new Workspace(new LocalMemoryFs()), handleStore: storeProbe });
+  await peerA.restore();
+  const reconnectP = peerA.reconnect(savedProbe.id);
+  await gitProbeStarted;
+  // Peer tab completes Forget while peerA is paused at the git-annex probe:
+  await peerB.forget(savedProbe.id);
+  assert.equal(await storeProbe.get(savedProbe.id), undefined);
+  releaseGitProbe();
+  await assert.rejects(() => reconnectP, /forgotten/i);
+  assert.equal(await storeProbe.get(savedProbe.id), undefined, "reconnect must not recreate a peer-forgotten record");
+  assert.equal(peerA.list().length, 0);
+  peerA.dispose();
+  peerB.dispose();
+
+  // 3. Restore paused at folder #1's queryPermission while same-tab Forget deletes folder #2.
+  const storeSnap = new MemoryMountHandleStore();
+  const f1 = makeFakeDirHandle({ name: "snap_first", id: "snap-1", readPerm: "granted" });
+  const f2 = makeFakeDirHandle({ name: "snap_second", id: "snap-2", readPerm: "granted" });
+  let releaseF1Query!: () => void;
+  let f1QueryEntered!: () => void;
+  const f1Gate = new Promise<void>((r) => {
+    releaseF1Query = r;
+  });
+  const f1Started = new Promise<void>((r) => {
+    f1QueryEntered = r;
+  });
+  const origF1Query = (f1.handle as unknown as { queryPermission: (d?: { mode?: "read" | "readwrite" }) => Promise<PermissionState> }).queryPermission;
+  (f1.handle as unknown as { queryPermission: (d?: { mode?: "read" | "readwrite" }) => Promise<PermissionState> }).queryPermission = async (desc) => {
+    f1QueryEntered();
+    await f1Gate;
+    return origF1Query(desc);
+  };
+  await storeSnap.upsert({ alias: "snap_first", label: "snap_first", handle: f1.handle });
+  const rec2 = await storeSnap.upsert({ alias: "snap_second", label: "snap_second", handle: f2.handle });
+  // Ensure f1 sorts first (higher lastMountedAt) so restore awaits f1 before reaching f2:
+  await storeSnap.upsert({ alias: "snap_first", label: "snap_first", handle: f1.handle });
+  const mountsSnap = new LocalMounts({ workspace: new Workspace(new LocalMemoryFs()), handleStore: storeSnap });
+  const restoreP = mountsSnap.restore();
+  await f1Started;
+  await mountsSnap.forget(rec2.id);
+  releaseF1Query();
+  await restoreP;
+  assert.equal(mountsSnap.get("snap_second"), undefined, "restore must not mount a folder forgotten mid-restore");
+  assert.equal(
+    mountsSnap.entries().some((e) => e.savedId === rec2.id),
+    false,
+    "restore must not display a folder forgotten mid-restore",
+  );
+  mountsSnap.dispose();
+
+  // 4. Failed IDB scan + failed upsert + failed delete on an existing durable ID must propagate delete error.
+  const failDbName = `wave-u-failed-scan-${Date.now()}`;
+  const durableConn = new IdbMountHandleStore(failDbName);
+  const durableCheckConn = new IdbMountHandleStore(failDbName);
+  const cloneable = { kind: "directory", name: "keep_on_disk" } as unknown as FileSystemDirectoryHandle;
+  const persisted = await durableConn.upsert({ alias: "keep_on_disk", label: "keep_on_disk", handle: cloneable });
+  // Close durableConn's cached dbPromise and inject failing indexedDB.open for scan, upsert, and remove:
+  durableConn.close();
+  const origOpen = indexedDB.open.bind(indexedDB);
+  (indexedDB as unknown as { open: typeof indexedDB.open }).open = (() => {
+    throw new DOMException("Injected IDB open failure", "UnknownError");
+  }) as unknown as typeof indexedDB.open;
+  try {
+    // Upsert with existingId when scan fails must NOT mark persisted.id as ephemeral-only:
+    await durableConn.upsert({ alias: "keep_on_disk", label: "keep_on_disk", handle: cloneable, existingId: persisted.id });
+    // Subsequent remove() while IDB is still failing MUST reject instead of reporting false success:
+    await assert.rejects(() => durableConn.remove(persisted.id), /Injected IDB open failure/);
+  } finally {
+    (indexedDB as unknown as { open: typeof indexedDB.open }).open = origOpen;
+  }
+  assert.ok(
+    await durableCheckConn.get(persisted.id),
+    "durable record must still exist on disk after failed remove",
+  );
+  await durableCheckConn.remove(persisted.id);
+  durableConn.close();
+  durableCheckConn.close();
+
+  // 5. mount("readwrite") picks in read mode and rejects on contended write lock BEFORE requesting write permission.
+  const storePicker = new MemoryMountHandleStore();
+  const pickerDirA = makeFakeDirHandle({ name: "rw_pick", id: "rw-pick-id", readPerm: "granted" });
+  const pickerDirB = makeFakeDirHandle({ name: "rw_pick", id: "rw-pick-id", readPerm: "granted" });
+  const pickedModes: string[] = [];
+  const holderTab = new LocalMounts({ workspace: new Workspace(new LocalMemoryFs()), handleStore: storePicker });
+  await holderTab.mountHandle(pickerDirA.handle, "readwrite");
+  const contenderTab = new LocalMounts(
+    { workspace: new Workspace(new LocalMemoryFs()), handleStore: storePicker },
+    {
+      capability: "fsa",
+      async pick(mode) {
+        pickedModes.push(mode);
+        return { kind: "fsa", name: "rw_pick", handle: pickerDirB.handle };
+      },
+    },
+  );
+  await assert.rejects(() => contenderTab.mount("readwrite"), /Another Neurodesk tab already holds read-write/i);
+  assert.deepEqual(pickedModes, ["read"], "mount('readwrite') must open picker in read mode first");
+  assert.equal(pickerDirB.requestCalls, 0, "contended mount('readwrite') must not prompt for write permission");
+  holderTab.dispose();
+  contenderTab.dispose();
+
+  // 6. Reverse isSameEntry fallback runs when a.isSameEntry(b) throws or returns false.
+  const memReverse = new MemoryMountHandleStore();
+  const throwingHandle = {
+    kind: "directory",
+    name: "rev_dir",
+    async isSameEntry() {
+      throw new Error("Transient stale handle error");
+    },
+  } as unknown as FileSystemDirectoryHandle;
+  const matchingHandle = {
+    kind: "directory",
+    name: "rev_dir",
+    async isSameEntry(other: unknown) {
+      return other === throwingHandle;
+    },
+  } as unknown as FileSystemDirectoryHandle;
+  const rFirst = await memReverse.upsert({ alias: "rev_dir", label: "rev_dir", handle: throwingHandle });
+  const rSecond = await memReverse.upsert({ alias: "rev_dir", label: "rev_dir", handle: matchingHandle });
+  assert.equal(rSecond.id, rFirst.id, "reverse b.isSameEntry(a) must still match when a.isSameEntry(b) throws");
+  assert.equal((await memReverse.list()).length, 1);
 });
