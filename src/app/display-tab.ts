@@ -6,8 +6,10 @@ import type { View } from "./viewers.ts";
 export type DisplayScaleMode = "fit" | "1:1";
 
 export interface DisplayView extends View {
-  /** Shows a line of status in the bar (empty: the window list). */
-  status(text: string): void;
+  /** Shows a line of status in the bar (empty: the window list); returns an ownership token. */
+  status(text: string): number;
+  /** Clears the status line only if `token` still owns the current status text. */
+  clearStatus(token: number | undefined): void;
   getScaleMode(): DisplayScaleMode;
   setScaleMode(mode: DisplayScaleMode): void;
   refreshStatus(): void;
@@ -300,6 +302,11 @@ export function displayView(
 
   let scaleMode: DisplayScaleMode = "fit";
   let statusText = "";
+  let statusGen = 0;
+  const setStatusText = (text: string): number => {
+    statusText = text;
+    return ++statusGen;
+  };
   let windows: XWindow[] = [];
   let tabActive = true;
   let lifecycleBusy = false;
@@ -451,7 +458,7 @@ export function displayView(
     pasteController?.abort(new DOMException("X server stopping", "AbortError"));
     pasteController = undefined;
     lifecycleBusy = true;
-    statusText = "Stopping X11…";
+    const stopToken = setStatusText("Stopping X11…");
     render();
     void (async () => {
       try {
@@ -459,13 +466,13 @@ export function displayView(
         else await x.stop();
         windows = [];
         onWindows([]);
-        statusText = "";
+        if (statusGen === stopToken) setStatusText("");
         options.onNotify?.("Stopped X11 server.", "info");
       } catch (err) {
         const retryHint = Boolean((x as { hasActiveMount?: boolean }).hasActiveMount)
           ? " — click Stop X11 to retry cleanup"
           : "";
-        statusText = `Stop X11 failed: ${err instanceof Error ? err.message : String(err)}${retryHint}`;
+        setStatusText(`Stop X11 failed: ${err instanceof Error ? err.message : String(err)}${retryHint}`);
         options.onNotify?.(statusText, "error");
       } finally {
         lifecycleBusy = false;
@@ -479,7 +486,7 @@ export function displayView(
     pasteController?.abort(new DOMException("X server restarting", "AbortError"));
     pasteController = undefined;
     lifecycleBusy = true;
-    statusText = "Restarting X11…";
+    const restartToken = setStatusText("Restarting X11…");
     render();
     void (async () => {
       try {
@@ -487,11 +494,11 @@ export function displayView(
         onWindows([]);
         if (options.onRestart) await options.onRestart();
         else await x.restart();
-        statusText = "";
+        if (statusGen === restartToken) setStatusText("");
         options.onNotify?.("Restarted X11 server.", "info");
         canvas.focus();
       } catch (err) {
-        statusText = `Restart X11 failed: ${err instanceof Error ? err.message : String(err)}`;
+        setStatusText(`Restart X11 failed: ${err instanceof Error ? err.message : String(err)}`);
         options.onNotify?.(statusText, "error");
       } finally {
         lifecycleBusy = false;
@@ -511,7 +518,7 @@ export function displayView(
     isRunning: () => x.running,
     pollWindows: (signal) => x.windows(signal),
     onChange: (now, prevCount) => {
-      if (now.length > prevCount) statusText = "";
+      if (now.length > prevCount) setStatusText("");
       windows = now;
       render();
       onWindows(now);
@@ -526,8 +533,15 @@ export function displayView(
   return {
     element,
     status(text) {
-      statusText = text;
+      const token = setStatusText(text);
       render();
+      return token;
+    },
+    clearStatus(token) {
+      if (token !== undefined && statusGen === token) {
+        setStatusText("");
+        render();
+      }
     },
     getScaleMode: () => scaleMode,
     setScaleMode,

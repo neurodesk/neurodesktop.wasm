@@ -1,5 +1,5 @@
 import type { WorkerKernel } from "unkernel/web";
-import type { ContainerRuntime } from "../container/runtime.ts";
+import type { ContainerRuntime, RunResult } from "../container/runtime.ts";
 import type { XServer, XWindow } from "../container/xserver.ts";
 import { displayView, type DisplayView } from "../app/display-tab.ts";
 
@@ -164,13 +164,11 @@ export function createJupyterDisplayHost(options: {
         setOpen(true);
       }
       if (!x.running) {
-        view?.status("Starting the X server…");
+        const startToken = view?.status("Starting the X server…");
         try {
           await x.start();
         } finally {
-          if (runtime.displayEpoch === startEpoch) {
-            view?.status("");
-          }
+          view?.clearStatus(startToken);
         }
         if (runtime.displayEpoch !== startEpoch) {
           throw new DOMException("Display was stopped or restarted during startup.", "AbortError");
@@ -192,17 +190,24 @@ export function createJupyterDisplayHost(options: {
       if (runtime.displayEpoch !== launchEpoch) {
         throw new DOMException("Display was stopped or restarted during app launch.", "AbortError");
       }
-      view?.status(`Starting ${exec}…`);
-      const { exited } = await runtime.launch(build, exec, args);
+      const launchToken = view?.status(`Starting ${exec}…`);
+      let exited: Promise<RunResult>;
+      try {
+        ({ exited } = await runtime.launch(build, exec, args));
+      } catch (err) {
+        view?.clearStatus(launchToken);
+        throw err;
+      }
       void exited.then(
         (res) => {
+          view?.clearStatus(launchToken);
           if (runtime.displayEpoch !== launchEpoch) return;
-          view?.status("");
           if (res.exitCode !== 0) {
             options.onStatus(`GUI app "${exec}" exited with code ${res.exitCode}.`, "failed");
           }
         },
         (err) => {
+          view?.clearStatus(launchToken);
           if (runtime.displayEpoch !== launchEpoch) return;
           options.onStatus(`GUI app failed: ${err instanceof Error ? err.message : String(err)}`, "failed");
         },
@@ -213,33 +218,14 @@ export function createJupyterDisplayHost(options: {
     async stopDisplay(runtime?: ContainerRuntime): Promise<void> {
       const target = runtime ?? activeRuntime;
       if (target) {
-        const stopPromise = target.stopDisplay();
-        const stopEpoch = target.displayEpoch;
-        try {
-          await stopPromise;
-        } finally {
-          if (target.displayEpoch === stopEpoch) {
-            view?.status("");
-          }
-          view?.refreshStatus();
-        }
-        return;
+        await target.stopDisplay();
       }
-      view?.status("");
       view?.refreshStatus();
     },
 
     async restartDisplay(runtime: ContainerRuntime): Promise<void> {
-      const restartPromise = runtime.restartDisplay();
-      const restartEpoch = runtime.displayEpoch;
-      try {
-        await restartPromise;
-      } finally {
-        if (runtime.displayEpoch === restartEpoch) {
-          view?.status("");
-        }
-        view?.refreshStatus();
-      }
+      await runtime.restartDisplay();
+      view?.refreshStatus();
     },
 
     close(): void {
