@@ -3,9 +3,10 @@
  * records (`neurodesk-local-mounts` / store `handles`).
  *
  * Intentionally avoids the `idb` wrapper so `jupyter.html` keeps zero IndexedDB
- * helper library weight in its static startup graph, and degrades cleanly to an
- * in-memory store whenever IndexedDB is unavailable, blocked, or cannot clone a
- * handle (e.g. private mode or Node unit tests).
+ * helper library weight in its static startup graph, serializes cross-tab and
+ * same-process identity resolution via Web Locks + per-DB queues, keeps durable
+ * records addressable even after per-record write failures (e.g. `DataCloneError`),
+ * and propagates durable deletion failures instead of silently claiming success.
  */
 
 const DB_NAME = "neurodesk-local-mounts";
@@ -62,6 +63,13 @@ async function handlesMatch(
       return false;
     }
   }
+  if (typeof b.isSameEntry === "function") {
+    try {
+      return await b.isSameEntry(a);
+    } catch {
+      return false;
+    }
+  }
   return false;
 }
 
@@ -83,10 +91,50 @@ function isValidStoredRecord(raw: unknown): raw is SavedMountRecord {
   );
 }
 
-/** Non-persistent fallback store used in Node tests or browsers where IDB is blocked. */
+/** Per-DB in-process serialization queue (covers same-process connections even when Web Locks is absent). */
+const inProcessDbQueues = new Map<string, Promise<unknown>>();
+
+function serializeKeyed<T>(queues: Map<string, Promise<unknown>>, key: string, fn: () => Promise<T>): Promise<T> {
+  const prev = queues.get(key) ?? Promise.resolve();
+  const run = prev.catch(() => {}).then(fn);
+  const tail = run.then(
+    () => {},
+    () => {},
+  ).finally(() => {
+    if (queues.get(key) === tail) queues.delete(key);
+  });
+  queues.set(key, tail);
+  return run;
+}
+
+/**
+ * Serializes directory identity resolution and durable mutations across both
+ * same-process connections and sibling browser tabs using Web Locks when available.
+ */
+async function withCrossTabDbLock<T>(dbName: string, fn: () => Promise<T>): Promise<T> {
+  return await serializeKeyed(inProcessDbQueues, dbName, async () => {
+    if (typeof navigator !== "undefined" && typeof navigator.locks?.request === "function") {
+      const lockName = `neurodesk-local-mounts-db:${dbName}`;
+      let entered = false;
+      try {
+        return await navigator.locks.request(lockName, { mode: "exclusive" }, async () => {
+          entered = true;
+          return await fn();
+        });
+      } catch (err) {
+        if (entered) throw err;
+        // Web Locks restricted in this context; fall through to the in-process serialized fn().
+      }
+    }
+    return await fn();
+  });
+}
+
+/** Non-persistent fallback store used in Node tests or browsers where IDB is unavailable. */
 export class MemoryMountHandleStore implements MountHandleStore {
   readonly persistent = false;
   private readonly records = new Map<string, SavedMountRecord>();
+  private readonly queues = new Map<string, Promise<unknown>>();
 
   async list(): Promise<SavedMountRecord[]> {
     return sortRecords(Array.from(this.records.values(), (r) => ({ ...r })));
@@ -98,30 +146,34 @@ export class MemoryMountHandleStore implements MountHandleStore {
   }
 
   async upsert(input: UpsertMountHandleInput): Promise<SavedMountRecord> {
-    const now = Date.now();
-    let matched: SavedMountRecord | undefined = input.existingId ? this.records.get(input.existingId) : undefined;
-    if (!matched) {
-      for (const existing of this.records.values()) {
-        if (await handlesMatch(existing.handle, input.handle)) {
-          matched = existing;
-          break;
+    return await serializeKeyed(this.queues, "mem", async () => {
+      const now = Date.now();
+      let matched: SavedMountRecord | undefined = input.existingId ? this.records.get(input.existingId) : undefined;
+      if (!matched) {
+        for (const existing of this.records.values()) {
+          if (await handlesMatch(existing.handle, input.handle)) {
+            matched = existing;
+            break;
+          }
         }
       }
-    }
-    const next: SavedMountRecord = {
-      id: matched?.id ?? input.existingId ?? generateRecordId(),
-      alias: input.alias,
-      label: input.label,
-      handle: input.handle,
-      savedAt: matched?.savedAt ?? now,
-      lastMountedAt: now,
-    };
-    this.records.set(next.id, next);
-    return { ...next };
+      const next: SavedMountRecord = {
+        id: matched?.id ?? input.existingId ?? generateRecordId(),
+        alias: input.alias,
+        label: input.label,
+        handle: input.handle,
+        savedAt: matched?.savedAt ?? now,
+        lastMountedAt: now,
+      };
+      this.records.set(next.id, next);
+      return { ...next };
+    });
   }
 
   async remove(id: string): Promise<void> {
-    this.records.delete(id);
+    await serializeKeyed(this.queues, "mem", async () => {
+      this.records.delete(id);
+    });
   }
 
   onExternalChange(_listener: () => void): () => void {
@@ -149,17 +201,18 @@ function txDone(tx: IDBTransaction): Promise<void> {
 }
 
 /**
- * Raw IndexedDB-backed handle store with cross-tab `BroadcastChannel` refresh
- * and graceful degradation to `MemoryMountHandleStore` on IDB errors.
+ * Raw IndexedDB-backed handle store with cross-tab Web Lock serialization,
+ * `BroadcastChannel` refresh, per-record ephemeral fallback on non-cloneable
+ * handles (`DataCloneError`), and strict error propagation on durable deletes.
  */
 export class IdbMountHandleStore implements MountHandleStore {
   private readonly dbName: string;
-  private readonly fallback = new MemoryMountHandleStore();
+  private readonly ephemeral = new Map<string, SavedMountRecord>();
+  private readonly ephemeralOnlyIds = new Set<string>();
   private readonly listeners = new Set<() => void>();
   private readonly tabId = generateRecordId();
   private channel: BroadcastChannel | undefined;
   private dbPromise: Promise<IDBDatabase> | undefined;
-  private degraded = false;
 
   constructor(dbName = DB_NAME) {
     this.dbName = dbName;
@@ -182,7 +235,7 @@ export class IdbMountHandleStore implements MountHandleStore {
   }
 
   get persistent(): boolean {
-    return !this.degraded && typeof indexedDB !== "undefined";
+    return typeof indexedDB !== "undefined";
   }
 
   private notifyPeers(): void {
@@ -192,14 +245,19 @@ export class IdbMountHandleStore implements MountHandleStore {
   }
 
   private openDb(): Promise<IDBDatabase> {
-    if (this.degraded || typeof indexedDB === "undefined") {
-      this.degraded = true;
+    if (typeof indexedDB === "undefined") {
       return Promise.reject(new Error("IndexedDB unavailable"));
     }
     if (!this.dbPromise) {
       this.dbPromise = new Promise<IDBDatabase>((resolve, reject) => {
         let settled = false;
-        const req = indexedDB.open(this.dbName, DB_VERSION);
+        let req: IDBOpenDBRequest;
+        try {
+          req = indexedDB.open(this.dbName, DB_VERSION);
+        } catch (err) {
+          reject(err);
+          return;
+        }
         const timer = setTimeout(() => {
           if (!settled) {
             settled = true;
@@ -248,95 +306,132 @@ export class IdbMountHandleStore implements MountHandleStore {
     return this.dbPromise;
   }
 
-  async list(): Promise<SavedMountRecord[]> {
-    if (this.degraded || typeof indexedDB === "undefined") {
-      return this.fallback.list();
-    }
+  private async readDurableAll(): Promise<{ ok: boolean; records: SavedMountRecord[] }> {
+    if (typeof indexedDB === "undefined") return { ok: false, records: [] };
     try {
       const db = await this.openDb();
       const tx = db.transaction(STORE_NAME, "readonly");
       const raw = await requestToPromise<unknown[]>(tx.objectStore(STORE_NAME).getAll());
       await txDone(tx);
-      const valid = raw.filter(isValidStoredRecord).map((r) => ({ ...r }));
-      return sortRecords(valid);
+      return { ok: true, records: raw.filter(isValidStoredRecord).map((r) => ({ ...r })) };
     } catch {
-      this.degraded = true;
-      return this.fallback.list();
+      return { ok: false, records: [] };
     }
+  }
+
+  async list(): Promise<SavedMountRecord[]> {
+    const durable = await this.readDurableAll();
+    const merged = new Map<string, SavedMountRecord>();
+    for (const r of this.ephemeral.values()) {
+      merged.set(r.id, { ...r });
+    }
+    for (const r of durable.records) {
+      merged.set(r.id, { ...r });
+    }
+    return sortRecords(Array.from(merged.values()));
   }
 
   async get(id: string): Promise<SavedMountRecord | undefined> {
-    if (this.degraded || typeof indexedDB === "undefined") {
-      return this.fallback.get(id);
+    if (typeof indexedDB !== "undefined") {
+      try {
+        const db = await this.openDb();
+        const tx = db.transaction(STORE_NAME, "readonly");
+        const raw = await requestToPromise<unknown>(tx.objectStore(STORE_NAME).get(id));
+        await txDone(tx);
+        if (isValidStoredRecord(raw)) return { ...raw };
+      } catch {
+        // Transient open/read failure: fall through to ephemeral map without disabling IDB.
+      }
     }
-    try {
-      const db = await this.openDb();
-      const tx = db.transaction(STORE_NAME, "readonly");
-      const raw = await requestToPromise<unknown>(tx.objectStore(STORE_NAME).get(id));
-      await txDone(tx);
-      return isValidStoredRecord(raw) ? { ...raw } : undefined;
-    } catch {
-      this.degraded = true;
-      return this.fallback.get(id);
-    }
+    const eph = this.ephemeral.get(id);
+    return eph ? { ...eph } : undefined;
   }
 
   async upsert(input: UpsertMountHandleInput): Promise<SavedMountRecord> {
-    if (this.degraded || typeof indexedDB === "undefined") {
-      return this.fallback.upsert(input);
-    }
-    // IMPORTANT: Perform `isSameEntry` deduplication OUTSIDE any active IDB transaction
-    // so async FSAA promises cannot auto-commit an open IndexedDB transaction.
-    const existingList = await this.list();
-    const now = Date.now();
-    let matched: SavedMountRecord | undefined = input.existingId
-      ? existingList.find((r) => r.id === input.existingId)
-      : undefined;
-    if (!matched) {
-      for (const existing of existingList) {
-        if (await handlesMatch(existing.handle, input.handle)) {
-          matched = existing;
-          break;
+    return await withCrossTabDbLock(this.dbName, async () => {
+      // IMPORTANT: Perform `isSameEntry` deduplication OUTSIDE any active IDB transaction
+      // (while holding the cross-tab + per-DB lock) so async FSAA promises cannot auto-commit
+      // an open IndexedDB transaction AND concurrent tabs cannot mint duplicate IDs.
+      const durable = await this.readDurableAll();
+      const durableIds = new Set(durable.records.map((r) => r.id));
+      const candidates: SavedMountRecord[] = [
+        ...durable.records,
+        ...Array.from(this.ephemeral.values()).filter((r) => !durableIds.has(r.id)),
+      ];
+
+      const now = Date.now();
+      let matched: SavedMountRecord | undefined = input.existingId
+        ? candidates.find((r) => r.id === input.existingId)
+        : undefined;
+      if (!matched) {
+        for (const existing of candidates) {
+          if (await handlesMatch(existing.handle, input.handle)) {
+            matched = existing;
+            break;
+          }
         }
       }
-    }
-    const next: SavedMountRecord = {
-      id: matched?.id ?? input.existingId ?? generateRecordId(),
-      alias: input.alias,
-      label: input.label,
-      handle: input.handle,
-      savedAt: matched?.savedAt ?? now,
-      lastMountedAt: now,
-    };
-    try {
-      const db = await this.openDb();
-      const tx = db.transaction(STORE_NAME, "readwrite");
-      tx.objectStore(STORE_NAME).put(next);
-      await txDone(tx);
-      this.notifyPeers();
+      const next: SavedMountRecord = {
+        id: matched?.id ?? input.existingId ?? generateRecordId(),
+        alias: input.alias,
+        label: input.label,
+        handle: input.handle,
+        savedAt: matched?.savedAt ?? now,
+        lastMountedAt: now,
+      };
+      const existedInDurable = durableIds.has(next.id);
+
+      if (typeof indexedDB !== "undefined") {
+        try {
+          const db = await this.openDb();
+          const tx = db.transaction(STORE_NAME, "readwrite");
+          tx.objectStore(STORE_NAME).put(next);
+          await txDone(tx);
+          this.ephemeral.delete(next.id);
+          this.ephemeralOnlyIds.delete(next.id);
+          this.notifyPeers();
+          return { ...next };
+        } catch {
+          // Keep durable records addressable even if this specific write failed
+          // (e.g. DataCloneError for a non-cloneable test handle or transient quota error).
+        }
+      }
+
+      this.ephemeral.set(next.id, next);
+      if (!existedInDurable) {
+        this.ephemeralOnlyIds.add(next.id);
+      }
       return { ...next };
-    } catch {
-      // Handle DataCloneError (e.g. non-cloneable test stub) or quota/blocked gracefully.
-      this.degraded = true;
-      return this.fallback.upsert(input);
-    }
+    });
   }
 
   async remove(id: string): Promise<void> {
-    if (this.degraded || typeof indexedDB === "undefined") {
-      await this.fallback.remove(id);
-      return;
-    }
-    try {
-      const db = await this.openDb();
-      const tx = db.transaction(STORE_NAME, "readwrite");
-      tx.objectStore(STORE_NAME).delete(id);
-      await txDone(tx);
-      this.notifyPeers();
-    } catch {
-      this.degraded = true;
-      await this.fallback.remove(id);
-    }
+    await withCrossTabDbLock(this.dbName, async () => {
+      const wasEphemeralOnly = this.ephemeralOnlyIds.has(id);
+      if (typeof indexedDB === "undefined") {
+        this.ephemeral.delete(id);
+        this.ephemeralOnlyIds.delete(id);
+        return;
+      }
+      try {
+        const db = await this.openDb();
+        const tx = db.transaction(STORE_NAME, "readwrite");
+        tx.objectStore(STORE_NAME).delete(id);
+        await txDone(tx);
+        this.ephemeral.delete(id);
+        this.ephemeralOnlyIds.delete(id);
+        this.notifyPeers();
+      } catch (err) {
+        if (wasEphemeralOnly) {
+          // Record was never persisted to IDB (e.g. DataCloneError mock stub).
+          this.ephemeral.delete(id);
+          this.ephemeralOnlyIds.delete(id);
+          return;
+        }
+        // Durable deletion failed: propagate so callers do not claim Forget succeeded.
+        throw err instanceof Error ? err : new Error(String(err));
+      }
+    });
   }
 
   onExternalChange(listener: () => void): () => void {
@@ -355,7 +450,8 @@ export class IdbMountHandleStore implements MountHandleStore {
     if (pending) {
       void pending.then((db) => db.close()).catch(() => {});
     }
-    this.fallback.close();
+    this.ephemeral.clear();
+    this.ephemeralOnlyIds.clear();
   }
 }
 

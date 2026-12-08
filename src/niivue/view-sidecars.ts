@@ -13,7 +13,7 @@ import {
 } from "./dwi.ts";
 import { isVolumeFile } from "./formats.ts";
 import { normalizeWorkspacePath } from "./layer-source.ts";
-import type { NiivueHostIO } from "./view.ts";
+import type { NiivueHostIO } from "./host-io.ts";
 
 /** Checks whether a workspace path exists using `statFile` (or fallback `listFiles`). */
 export async function workspacePathExists(io: NiivueHostIO, path: string): Promise<boolean> {

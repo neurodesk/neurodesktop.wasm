@@ -13,7 +13,7 @@ import {
 import type { ClusterScanSnapshot, ClusterTableResult } from "./clusters.ts";
 import { normalizeWorkspacePath } from "./layer-source.ts";
 import { gzipNiftiBytes, workspacePathExists } from "./view-sidecars.ts";
-import type { NiivueHostIO } from "./view.ts";
+import type { NiivueHostIO } from "./host-io.ts";
 
 export interface BookmarkVolumeLike {
   id: string;

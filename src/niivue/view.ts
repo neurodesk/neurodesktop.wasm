@@ -54,7 +54,8 @@ import {
   type RenderedDvarsKey,
   type RenderedMotionKey,
 } from "./panels.ts";
-import { CrosshairSyncController, type CrosshairSyncBus } from "./sync.ts";
+import { CrosshairSyncController } from "./sync.ts";
+import type { NiivueHostIO } from "./host-io.ts";
 import {
   collectWorkspaceVolumes,
   gzipNiftiBytes,
@@ -70,6 +71,7 @@ import {
 import { buildNiivueToolbar } from "./view-toolbar.ts";
 
 export { normalizeWorkspacePath };
+export type { NiivueHostIO };
 
 export interface NiivueLayerSpec {
   path?: string;
@@ -87,21 +89,6 @@ export interface NiivueOpenSpec {
   sliceType?: "axial" | "coronal" | "sagittal" | "multiplanar" | "render" | number;
   showToolbar?: boolean;
   compact?: boolean;
-}
-
-export interface NiivueHostIO {
-  readFile: (path: string) => Promise<Uint8Array>;
-  readBlob?: (path: string) => Promise<Blob>;
-  statFile?: (path: string) => Promise<{ size: number }>;
-  writeFile?: (path: string, bytes: Uint8Array) => Promise<void>;
-  uniquePath?: (dir: string, name: string) => Promise<string>;
-  outputPathFor?: (wantedPath: string) => { path: string; redirected: boolean; mountName?: string };
-  listFiles?: (dir: string) => Promise<{ name: string; path: string; dir: boolean }[]>;
-  runNiimathQuickOp?: (
-    srcPath: string,
-    op: "smooth2mm" | "otsuMask" | "inm1000",
-  ) => Promise<{ op: string; inputPath: string; outputPath: string; bytes: number; colormap: string; opacity: number }>;
-  syncBus?: CrosshairSyncBus;
 }
 
 export interface NiivueState {
@@ -999,13 +986,14 @@ export function createNiivueViewer(
     const bgPath = volumeWorkspacePaths.get(bgId);
     if (!bgPath) return;
     const bgFrames = Math.max(1, bg.nFrame4D ?? bg.hdr?.dims?.[4] ?? 1);
+    const isStale = () => disposed || gen !== dwiDetectGen || nv.volumes[0]?.id !== bgId;
     const res = await inspectWorkspaceDwiSidecars({
       io,
       bgPath,
       bgFrames,
-      isStale: () => disposed || gen !== dwiDetectGen || nv.volumes[0]?.id !== bgId,
+      isStale,
     });
-    if (!res) return;
+    if (!res || isStale()) return;
     dwiInspection = res;
     renderDwiBadge();
     emitStateChange();
@@ -1062,13 +1050,14 @@ export function createNiivueViewer(
     const bgFrames = Math.max(1, bg.nFrame4D ?? bg.hdr?.dims?.[4] ?? 1);
     const bgPath = volumeWorkspacePaths.get(bgId);
     if (!bgPath) return;
+    const isStale = () => disposed || gen !== motionDetectGen || nv.volumes[0]?.id !== bgId;
     const res = await inspectWorkspaceMotionSidecars({
       io,
       bgPath,
       bgFrames,
-      isStale: () => disposed || gen !== motionDetectGen || nv.volumes[0]?.id !== bgId,
+      isStale,
     });
-    if (!res) return;
+    if (!res || isStale()) return;
     motionQc = res;
     if (showPlot4D) {
       renderMotionQcSection(bgId, backgroundFrame4D());

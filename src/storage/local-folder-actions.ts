@@ -1,4 +1,5 @@
-import type { MountAccess, MountKind } from "./local-mounts.ts";
+export type MountAccess = "read" | "readwrite";
+export type MountKind = "fsa" | "file-list";
 
 export type LocalFolderEntryState = "mounted" | "needs-permission" | "unavailable";
 

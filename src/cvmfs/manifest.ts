@@ -3,6 +3,7 @@ import { sha1 } from "@noble/hashes/legacy.js";
 import { bytesToHex } from "@noble/hashes/utils.js";
 import {
   checkedHash,
+  CvmfsTransportError,
   decodeObject,
   fetchBytes,
   isCvmfsAbortError,
@@ -20,7 +21,12 @@ function loadForge(): Promise<ForgeModule> {
       .then((mod) => (mod.default ?? mod) as ForgeModule)
       .catch((error) => {
         forgePromise = undefined;
-        throw error;
+        // Classify chunk-load / network errors as transport failures rather than
+        // mirror cryptographic integrity attacks so cached snapshots remain usable.
+        throw new CvmfsTransportError(
+          `Failed to load CVMFS signature verifier module: ${error instanceof Error ? error.message : String(error)}`,
+          { cause: error },
+        );
       });
   }
   return forgePromise;

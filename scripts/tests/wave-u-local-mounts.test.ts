@@ -179,14 +179,14 @@ test("Wave U Track 1: restore() never prompts, auto-mounts granted RO, reconnect
   ws2.memory.mkdirp("/bids_prompt");
   ws2.memory.writeFile("/bids_prompt/from_opfs.txt", new TextEncoder().encode("keep me"));
 
-  let storeGetCalls = 0;
+  let storeGetCallsBeforeRequest = 0;
   const spyingStore: MountHandleStore = {
     get persistent() {
       return store.persistent;
     },
     list: () => store.list(),
     get: async (id) => {
-      storeGetCalls++;
+      if (promptDir.requestCalls === 0) storeGetCallsBeforeRequest++;
       return store.get(id);
     },
     upsert: (input) => store.upsert(input),
@@ -222,12 +222,12 @@ test("Wave U Track 1: restore() never prompts, auto-mounts granted RO, reconnect
   assert.equal(restoredMissing?.state, "unavailable");
 
   // One-click reconnect on promptDir calls requestPermission directly on the hydrated handle
-  // (0 store.get() awaits beforehand!) and resolves collision with OPFS `/data/bids_prompt`.
+  // (0 store.get() awaits BEFORE requestPermission!) and resolves collision with OPFS `/data/bids_prompt`.
   const [reconnectedA, reconnectedB] = await Promise.all([
     mounts2.reconnect(mPrompt.savedId!),
     mounts2.reconnect(mPrompt.savedId!),
   ]);
-  assert.equal(storeGetCalls, 0, "reconnect() must use hydrated handle directly to preserve user activation");
+  assert.equal(storeGetCallsBeforeRequest, 0, "reconnect() must use hydrated handle before requestPermission()");
   assert.equal(promptDir.requestCalls, 1, "concurrent reconnect() calls should single-flight");
   assert.equal(reconnectedA.name, "bids_prompt_1");
   assert.equal(reconnectedB.name, "bids_prompt_1");
@@ -300,4 +300,177 @@ test("Wave U Track 1: localFolderActions computes consistent buttons and badges 
     canForget: false,
     badgeText: "Snapshot (RO)",
   });
+});
+
+test("Wave U Track 1 hardening: concurrent registration dedupes, DataCloneError preserves durable deletes, and Forget coordinates races & multi-alias", async () => {
+  // 1. Concurrent upsert across two separate IdbMountHandleStore connections (same DB) deduplicates to one ID.
+  const dbName = `wave-u-conc-reg-${Date.now()}`;
+  const storeA = new IdbMountHandleStore(dbName);
+  const storeB = new IdbMountHandleStore(dbName);
+  const sameTag = "host-dir-shared-identity";
+  // Cloneable handle + symmetric isSameEntry on incoming handles (simulating browser structured-cloned FSAA handles).
+  const makeCloneableTagged = (name: string) => ({ kind: "directory", name, __tag: sameTag }) as unknown as FileSystemDirectoryHandle;
+  const withSymmetricMatch = (base: FileSystemDirectoryHandle) => {
+    const h = makeFakeDirHandle({ name: "shared", id: sameTag }).handle as unknown as Record<string, unknown>;
+    h.isSameEntry = async (other: unknown) =>
+      Boolean(other && typeof other === "object" && ((other as { __tag?: string }).__tag === sameTag || (other as { __fakeId?: string }).__fakeId === sameTag));
+    return { base, h: h as unknown as FileSystemDirectoryHandle };
+  };
+  // Use MemoryMountHandleStore and IdbMountHandleStore concurrent upsert tests:
+  const memConc = new MemoryMountHandleStore();
+  const h1 = makeFakeDirHandle({ name: "shared", id: sameTag });
+  const h2 = makeFakeDirHandle({ name: "shared", id: sameTag });
+  const [mRec1, mRec2] = await Promise.all([
+    memConc.upsert({ alias: "shared", label: "shared", handle: h1.handle }),
+    memConc.upsert({ alias: "shared", label: "shared", handle: h2.handle }),
+  ]);
+  assert.equal(mRec1.id, mRec2.id, "concurrent MemoryMountHandleStore upserts must share one ID");
+  assert.equal((await memConc.list()).length, 1);
+
+  // Two IDB connections racing on the same dbName: first persists durable handle, second sees it (no duplicate record).
+  const clone1 = makeCloneableTagged("shared");
+  const { h: nonCloneMatcher } = withSymmetricMatch(clone1);
+  // First verify durable + non-cloneable DataCloneError isolation:
+  const durableRec = await storeA.upsert({ alias: "durable_dir", label: "durable_dir", handle: clone1 });
+  // Trigger DataCloneError on storeA with an unrelated non-cloneable mock handle:
+  const nonCloneRec = await storeA.upsert({ alias: "ephemeral_dir", label: "ephemeral_dir", handle: h1.handle });
+  assert.notEqual(nonCloneRec.id, durableRec.id);
+  // Now delete the DURABLE record via storeA — must still delete from IndexedDB on disk!
+  await storeA.remove(durableRec.id);
+  const visibleFromB = await storeB.list();
+  assert.equal(
+    visibleFromB.some((r) => r.id === durableRec.id),
+    false,
+    "durable IDB record must remain deletable on disk after an unrelated DataCloneError",
+  );
+  // Also verify concurrent IDB upserts across two connections serialize and dedupe via existingId/isSameEntry:
+  const sharedDurable = makeCloneableTagged("shared");
+  const [c1, c2] = await Promise.all([
+    storeA.upsert({ alias: "shared", label: "shared", handle: sharedDurable }),
+    storeB.upsert({ alias: "shared", label: "shared", handle: nonCloneMatcher }),
+  ]);
+  assert.equal(c1.id, c2.id, "concurrent IDB connections must serialize identity resolution and reuse one ID");
+  storeA.close();
+  storeB.close();
+
+  // 2. Deferred reconnect raced with Forget: Forget wins, reconnect rejects and NEVER remounts or recreates record.
+  const store2 = new MemoryMountHandleStore();
+  const deferredDir = makeFakeDirHandle({ name: "race_bids", id: "race-id", readPerm: "prompt" });
+  let resolvePerm!: (s: PermissionState) => void;
+  const origReq = (deferredDir.handle as unknown as { requestPermission: (d?: { mode?: "read" | "readwrite" }) => Promise<PermissionState> }).requestPermission;
+  (deferredDir.handle as unknown as { requestPermission: (d?: { mode?: "read" | "readwrite" }) => Promise<PermissionState> }).requestPermission = (desc) => {
+    if (desc?.mode === "read") {
+      return new Promise<PermissionState>((resolve) => {
+        resolvePerm = resolve;
+      });
+    }
+    return origReq(desc);
+  };
+  const savedRace = await store2.upsert({ alias: "race_bids", label: "race_bids", handle: deferredDir.handle });
+  const wsRace = new Workspace(new LocalMemoryFs());
+  const mountsRace = new LocalMounts({ workspace: wsRace, handleStore: store2 });
+  await mountsRace.restore();
+  const reconnectPromise = mountsRace.reconnect(savedRace.id);
+  // While permission prompt is pending, Forget completes:
+  await mountsRace.forget(savedRace.id);
+  assert.equal(await store2.get(savedRace.id), undefined);
+  // Now resolve the stale permission prompt to "granted":
+  resolvePerm("granted");
+  await assert.rejects(() => reconnectPromise, /forgotten/i);
+  assert.equal(mountsRace.list().length, 0, "stale reconnect must not mount after Forget");
+  assert.equal(await store2.get(savedRace.id), undefined, "stale reconnect must not recreate forgotten record");
+  assert.equal(mountsRace.entries().length, 0, "stale reconnect must not repopulate remembered list");
+  mountsRace.dispose();
+
+  // 3. Same directory mounted under TWO aliases with the same savedId:
+  //    - allowWrites on second alias gives same-tab error without prompting permission.
+  //    - forget(savedId) detaches BOTH active aliases.
+  const store3 = new MemoryMountHandleStore();
+  const dupDir = makeFakeDirHandle({ name: "dup_bids", id: "dup-host-id", readPerm: "granted" });
+  const wsDup = new Workspace(new LocalMemoryFs());
+  const mountsDup = new LocalMounts({ workspace: wsDup, handleStore: store3 });
+  const m1 = await mountsDup.mountHandle(dupDir.handle, "read");
+  const m2 = await mountsDup.mountHandle(dupDir.handle, "read");
+  assert.equal(m1.savedId, m2.savedId);
+  assert.notEqual(m1.name, m2.name);
+  await mountsDup.allowWrites(m1.name);
+  const reqBeforeSecond = dupDir.requestCalls;
+  await assert.rejects(() => mountsDup.allowWrites(m2.name), /already mounted read-write.*in this tab/i);
+  assert.equal(dupDir.requestCalls, reqBeforeSecond, "second same-tab allowWrites must fail before prompting");
+  await mountsDup.forget(m1.savedId!);
+  assert.equal(mountsDup.list().length, 0, "forget() must detach EVERY active alias for savedId");
+  assert.equal(await store3.get(m1.savedId!), undefined);
+  mountsDup.dispose();
+
+  // 4. Durable remove() failure propagates out of forget() and retains remembered entry.
+  const failingStore: MountHandleStore = {
+    persistent: true,
+    list: () => store3.list(),
+    get: (id) => store3.get(id),
+    upsert: (input) => store3.upsert(input),
+    remove: async () => {
+      throw new Error("Simulated IndexedDB disk error");
+    },
+    onExternalChange: () => () => {},
+    close: () => {},
+  };
+  const wsFail = new Workspace(new LocalMemoryFs());
+  const mountsFail = new LocalMounts({ workspace: wsFail, handleStore: failingStore });
+  const failDir = makeFakeDirHandle({ name: "fail_forget", id: "fail-forget-id" });
+  const mFail = await mountsFail.mountHandle(failDir.handle, "read");
+  await assert.rejects(() => mountsFail.forget(mFail.savedId!), /Simulated IndexedDB disk error/);
+  assert.ok(
+    mountsFail.entries().some((e) => e.savedId === mFail.savedId),
+    "remembered entry must remain visible when durable Forget fails",
+  );
+  mountsFail.dispose();
+
+  // 5. restore() does not double-mount when the same savedId becomes active mid-restore.
+  const store5 = new MemoryMountHandleStore();
+  const slowRestoreDir = makeFakeDirHandle({ name: "slow_restore", id: "slow-restore-id", readPerm: "granted" });
+  let releaseQuery!: () => void;
+  const queryGate = new Promise<void>((r) => {
+    releaseQuery = r;
+  });
+  const origQuery = (slowRestoreDir.handle as unknown as { queryPermission: (d?: { mode?: "read" | "readwrite" }) => Promise<PermissionState> }).queryPermission;
+  (slowRestoreDir.handle as unknown as { queryPermission: (d?: { mode?: "read" | "readwrite" }) => Promise<PermissionState> }).queryPermission = async (desc) => {
+    await queryGate;
+    return origQuery(desc);
+  };
+  const savedSlow = await store5.upsert({ alias: "slow_restore", label: "slow_restore", handle: slowRestoreDir.handle });
+  const wsSlow = new Workspace(new LocalMemoryFs());
+  const mountsSlow = new LocalMounts({ workspace: wsSlow, handleStore: store5 });
+  const restorePromise = mountsSlow.restore();
+  // Mount the same folder while restore() is awaiting queryPermission:
+  await mountsSlow.mountHandle(slowRestoreDir.handle, "read", { savedId: savedSlow.id });
+  releaseQuery();
+  await restorePromise;
+  assert.equal(mountsSlow.list().length, 1, "restore() must not mount a second alias for an already-active savedId");
+  mountsSlow.dispose();
+
+  // 6. Active external write lock prevents forget() from deleting the lock identity record.
+  const store6 = new MemoryMountHandleStore();
+  const lockedDir = makeFakeDirHandle({ name: "locked_bids", id: "locked-id" });
+  const savedLocked = await store6.upsert({ alias: "locked_bids", label: "locked_bids", handle: lockedDir.handle });
+  const origLocks = Object.getOwnPropertyDescriptor(navigator, "locks");
+  Object.defineProperty(navigator, "locks", {
+    configurable: true,
+    value: {
+      request: async (_name: string, opts: { ifAvailable?: boolean }, cb: (lock: unknown) => unknown) => {
+        if (opts?.ifAvailable) return await cb(null);
+        return await cb({ name: _name });
+      },
+    },
+  });
+  try {
+    const wsLocked = new Workspace(new LocalMemoryFs());
+    const mountsLocked = new LocalMounts({ workspace: wsLocked, handleStore: store6 });
+    await mountsLocked.restore();
+    await assert.rejects(() => mountsLocked.forget(savedLocked.id), /another Neurodesk tab holds read-write/i);
+    assert.ok(await store6.get(savedLocked.id), "locked record must remain in store while another tab holds RW lock");
+    mountsLocked.dispose();
+  } finally {
+    if (origLocks) Object.defineProperty(navigator, "locks", origLocks);
+    else delete (navigator as unknown as Record<string, unknown>).locks;
+  }
 });
