@@ -19,7 +19,7 @@
     "test": "node --test scripts/tests/*.test.ts",
     "smoke:memory-fs": "node scripts/smoke-memory-fs.ts",
     "smoke:isolation": "uv run --with playwright python scripts/smoke-isolation.py",
-    "smoke:jupyter": "uv run --with playwright python scripts/smoke-jupyter.py"
+    "smoke:jupyter": "uv run --with playwright --with pytest python scripts/smoke-jupyter.py"
   },
   "type": "module",
   "dependencies": {

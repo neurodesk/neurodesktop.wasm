@@ -14,6 +14,7 @@ concurrency:
 
 env:
   PLAYWRIGHT_VERSION: "1.65.3"
+  PYTEST_VERSION: "9.2.0"
 
 jobs:
   build:
@@ -107,7 +108,7 @@ jobs:
         with:
           python-version: "3.12"
       - name: Install Playwright
-        run: pip install "playwright==${PLAYWRIGHT_VERSION}"
+        run: pip install "playwright==${PLAYWRIGHT_VERSION}" "pytest==${PYTEST_VERSION}"
       - name: Cache Playwright Chromium
         id: pw-cache
         uses: actions/cache@v4
