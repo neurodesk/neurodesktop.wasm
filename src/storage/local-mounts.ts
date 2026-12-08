@@ -501,13 +501,53 @@ export class LocalMounts {
    * peer tab forgot the old ID and re-registered the folder under a new canonical ID,
    * switches to the canonical ID and contends on its lock before granting write access.
    */
+  /**
+   * Reassigns active aliases matching `handle` (and `primaryAlias`, if provided) from `prevId`
+   * to the canonical durable `canonicalId`, emitting `"update"` so UI controls stay in sync.
+   * Only records `supersededIds` when `prevId` was a local ephemeral-only ID (never when a
+   * durable ID was rebound to a different folder).
+   */
+  private async adoptCanonicalSavedId(
+    prevId: string | undefined,
+    canonicalId: string,
+    canonicalSavedAt: number,
+    handle: FileSystemDirectoryHandle,
+    supersededEphemeral: boolean,
+    primaryAlias?: string,
+  ): Promise<void> {
+    const updated: InternalMountRecord[] = [];
+    for (const [alias, rec] of this.records) {
+      if (alias === primaryAlias) {
+        if (rec.info.savedId !== canonicalId) {
+          rec.info = { ...rec.info, savedId: canonicalId };
+          rec.savedAt = canonicalSavedAt;
+          updated.push(rec);
+        }
+        continue;
+      }
+      if (!prevId || rec.info.savedId !== prevId || !rec.folderFs) continue;
+      if (await handlesMatch(rec.folderFs.rootHandle, handle)) {
+        rec.info = { ...rec.info, savedId: canonicalId };
+        rec.savedAt = canonicalSavedAt;
+        updated.push(rec);
+      }
+    }
+    if (prevId && prevId !== canonicalId && supersededEphemeral) {
+      this.supersededIds.set(prevId, canonicalId);
+      this.remembered.delete(prevId);
+    }
+    for (const rec of updated) {
+      this.emit({ type: "update", name: rec.info.name, mount: { ...rec.info }, savedId: canonicalId });
+    }
+  }
+
   private async acquireVerifiedWriteLock(
     initialSavedId: string | undefined,
     alias: string,
     label: string,
     handle: FileSystemDirectoryHandle,
     excludeAlias?: string,
-    onCanonicalId?: (id: string, savedAt: number) => void,
+    primaryAlias?: string,
   ): Promise<{ savedId: string; savedAt: number; releaseWriteLock: () => void }> {
     let savedId = initialSavedId;
     for (let attempt = 0; attempt < 4; attempt++) {
@@ -516,6 +556,7 @@ export class LocalMounts {
         savedId = stored.id;
       }
       const releaseWriteLock = await this.acquireWriteLockForSavedId(savedId, label, excludeAlias);
+      let nextCanonical: { id: string; savedAt: number; supersededEphemeral: boolean } | undefined;
       try {
         if (typeof this.handleStore.verifyWriteIdentity === "function") {
           const verified = await this.handleStore.verifyWriteIdentity(savedId, { alias, label, handle });
@@ -523,25 +564,39 @@ export class LocalMounts {
             return { savedId: verified.id, savedAt: verified.savedAt, releaseWriteLock };
           }
           releaseWriteLock();
-          savedId = verified.id;
-          onCanonicalId?.(verified.id, verified.savedAt);
-          continue;
+          nextCanonical = {
+            id: verified.id,
+            savedAt: verified.savedAt,
+            supersededEphemeral: Boolean(verified.supersededEphemeral),
+          };
+        } else {
+          // Fallback for custom MountHandleStore implementations without verifyWriteIdentity.
+          const existing = await this.handleStore.get(savedId);
+          if (existing) {
+            return { savedId: existing.id, savedAt: existing.savedAt, releaseWriteLock };
+          }
+          const registered = await this.handleStore.upsert({ alias, label, handle, existingId: savedId });
+          if (registered.id === savedId) {
+            return { savedId: registered.id, savedAt: registered.savedAt, releaseWriteLock };
+          }
+          releaseWriteLock();
+          nextCanonical = { id: registered.id, savedAt: registered.savedAt, supersededEphemeral: false };
         }
-        // Fallback for custom MountHandleStore implementations without verifyWriteIdentity.
-        const existing = await this.handleStore.get(savedId);
-        if (existing) {
-          return { savedId: existing.id, savedAt: existing.savedAt, releaseWriteLock };
-        }
-        const registered = await this.handleStore.upsert({ alias, label, handle, existingId: savedId });
-        if (registered.id === savedId) {
-          return { savedId: registered.id, savedAt: registered.savedAt, releaseWriteLock };
-        }
-        releaseWriteLock();
-        savedId = registered.id;
-        onCanonicalId?.(registered.id, registered.savedAt);
       } catch (err) {
         releaseWriteLock();
         throw err;
+      }
+      if (nextCanonical) {
+        const prevId = savedId;
+        savedId = nextCanonical.id;
+        await this.adoptCanonicalSavedId(
+          prevId,
+          nextCanonical.id,
+          nextCanonical.savedAt,
+          handle,
+          nextCanonical.supersededEphemeral,
+          primaryAlias,
+        );
       }
     }
     throw new Error(`Could not stabilize exclusive write lock identity for "${label}". Please try again.`);
@@ -830,39 +885,55 @@ export class LocalMounts {
    * durable storage errors instead of reporting a false success. Never touches host files on disk.
    */
   async forget(savedId: string): Promise<void> {
-    const targetId = this.resolveCanonicalSavedId(savedId);
-    this.savedIdEpochs.set(targetId, (this.savedIdEpochs.get(targetId) ?? 0) + 1);
-    if (savedId !== targetId) {
-      this.savedIdEpochs.set(savedId, (this.savedIdEpochs.get(savedId) ?? 0) + 1);
-    }
-    this.forgettingIds.add(targetId);
-    try {
-      await this.serializeSavedId(targetId, async () => {
-        const activeAliases = Array.from(this.records.entries())
-          .filter(([, rec]) => rec.info.savedId === targetId || rec.info.savedId === savedId)
-          .map(([alias]) => alias);
-        for (const alias of activeAliases) {
-          await this.unmount(alias);
-        }
-        const rem = this.remembered.get(targetId) ?? this.remembered.get(savedId);
-        const labelName = activeAliases[0] || rem?.record.alias || targetId;
-        const lockRes = await withMountWriteLockExclusiveIfAvailable(targetId, () =>
-          this.handleStore.remove(targetId),
-        );
-        if (!lockRes.acquired) {
-          throw new Error(
-            `Cannot forget "${labelName}" while another Neurodesk tab holds read-write access to it. Close or unmount it in the other tab first.`,
+    let currentId = this.resolveCanonicalSavedId(savedId);
+    for (let hop = 0; hop < 4; hop++) {
+      this.savedIdEpochs.set(currentId, (this.savedIdEpochs.get(currentId) ?? 0) + 1);
+      if (savedId !== currentId) {
+        this.savedIdEpochs.set(savedId, (this.savedIdEpochs.get(savedId) ?? 0) + 1);
+      }
+      this.forgettingIds.add(currentId);
+      let redirectedTo: string | undefined;
+      try {
+        await this.serializeSavedId(currentId, async () => {
+          const activeAliases = Array.from(this.records.entries())
+            .filter(([, rec]) => rec.info.savedId === currentId || rec.info.savedId === savedId)
+            .map(([alias]) => alias);
+          for (const alias of activeAliases) {
+            const detachedSavedId = await this.unmountInternal(alias);
+            if (detachedSavedId && detachedSavedId !== currentId) {
+              redirectedTo = detachedSavedId;
+            }
+          }
+          // If an in-flight allowWrites or mountHandle("readwrite") reassigned the alias
+          // or superseded currentId with a canonical durable ID while unmount() waited on
+          // serializeAlias, re-run Forget against the canonical ID outside this queue.
+          const resolvedNow = this.resolveCanonicalSavedId(redirectedTo ?? currentId);
+          if (resolvedNow !== currentId) {
+            redirectedTo = resolvedNow;
+            return;
+          }
+          const rem = this.remembered.get(currentId) ?? this.remembered.get(savedId);
+          const labelName = activeAliases[0] || rem?.record.alias || currentId;
+          const lockRes = await withMountWriteLockExclusiveIfAvailable(currentId, () =>
+            this.handleStore.remove(currentId),
           );
-        }
-        this.remembered.delete(targetId);
-        if (savedId !== targetId) {
-          this.remembered.delete(savedId);
-          this.supersededIds.delete(savedId);
-        }
-        this.emit({ type: "forget", name: labelName, savedId: targetId });
-      });
-    } finally {
-      this.forgettingIds.delete(targetId);
+          if (!lockRes.acquired) {
+            throw new Error(
+              `Cannot forget "${labelName}" while another Neurodesk tab holds read-write access to it. Close or unmount it in the other tab first.`,
+            );
+          }
+          this.remembered.delete(currentId);
+          if (savedId !== currentId) {
+            this.remembered.delete(savedId);
+            this.supersededIds.delete(savedId);
+          }
+          this.emit({ type: "forget", name: labelName, savedId: currentId });
+        });
+      } finally {
+        this.forgettingIds.delete(currentId);
+      }
+      if (!redirectedTo) return;
+      currentId = redirectedTo;
     }
   }
 
@@ -1227,22 +1298,7 @@ export class LocalMounts {
         rec.info.label,
         handle,
         name,
-        (canonicalId, canonicalSavedAt) => {
-          const prevId = rec.info.savedId;
-          rec.info = { ...rec.info, savedId: canonicalId };
-          rec.savedAt = canonicalSavedAt;
-          if (prevId && prevId !== canonicalId) {
-            for (const other of this.records.values()) {
-              if (other !== rec && other.info.savedId === prevId) {
-                other.info = { ...other.info, savedId: canonicalId };
-                other.savedAt = canonicalSavedAt;
-              }
-            }
-            this.supersededIds.set(prevId, canonicalId);
-            this.remembered.delete(prevId);
-            this.emit({ type: "update", name, mount: { ...rec.info }, savedId: canonicalId });
-          }
-        },
+        name,
       );
       const releaseWriteLock = locked.releaseWriteLock;
       try {
@@ -1334,9 +1390,13 @@ export class LocalMounts {
    * reports `EBUSY`, ownership is retained and an actionable error is thrown.
    */
   async unmount(name: string): Promise<void> {
-    await this.serializeAlias(name, async () => {
+    await this.unmountInternal(name);
+  }
+
+  private async unmountInternal(name: string): Promise<string | undefined> {
+    return await this.serializeAlias(name, async () => {
       const rec = this.records.get(name);
-      if (!rec) return;
+      if (!rec) return undefined;
       if (rec.attachedRuntime) {
         await rec.attachedRuntime.unmountFolder(name);
         rec.attachedRuntime = undefined;
@@ -1366,6 +1426,7 @@ export class LocalMounts {
         });
       }
       this.emit({ type: "detach", name, mount: { ...rec.info }, savedId: rec.info.savedId });
+      return rec.info.savedId;
     });
   }
 

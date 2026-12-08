@@ -1022,7 +1022,8 @@ test("Wave U Track 1 Round 4 hardening: blocked upgrade preserves reconnect, res
     .then(() => {
       rebindCompleted = true;
     });
-  await Promise.resolve();
+  // Give the event loop a real timer tick so an unlocked upsert would finish while isSameEntry is paused.
+  await new Promise((r) => setTimeout(r, 25));
   assert.equal(rebindCompleted, false, "peer rebind must wait behind getIfMatches lock");
   releaseMatch6();
   const matchedRec = await checkP;
@@ -1031,4 +1032,130 @@ test("Wave U Track 1 Round 4 hardening: blocked upgrade preserves reconnect, res
   assert.equal(rebindCompleted, true);
   // After rebind completes, getIfMatches rejects the old handle cleanly:
   assert.equal(await store6.getIfMatches(rec6.id, dir6Orig.handle), undefined);
+
+  // 7. Forget started with old ID while Allow Writes is paused in isSameEntry follows the
+  //    canonical ID once Allow Writes discovers it and rejects while the peer holds the lock.
+  const db7 = `wave-u-r6-inflight-${Date.now()}`;
+  const s7A = new IdbMountHandleStore(db7);
+  const s7B = new IdbMountHandleStore(db7);
+  const tag7 = "r6-inflight-tag";
+  const clone7 = { kind: "directory", name: "race_up", __tag: tag7 } as unknown as FileSystemDirectoryHandle;
+  const dir7A = makeFakeDirHandle({ name: "race_up", id: tag7, readPerm: "granted" });
+  let releaseMatch7!: () => void;
+  let match7Entered!: () => void;
+  const match7Gate = new Promise<void>((r) => {
+    releaseMatch7 = r;
+  });
+  const match7Started = new Promise<void>((r) => {
+    match7Entered = r;
+  });
+  let pauseNextMatch7 = false;
+  (dir7A.handle as unknown as Record<string, unknown>).isSameEntry = async (other: unknown) => {
+    if (pauseNextMatch7) {
+      pauseNextMatch7 = false;
+      match7Entered();
+      await match7Gate;
+    }
+    return Boolean(other && typeof other === "object" && ((other as { __tag?: string }).__tag === tag7 || (other as { __fakeId?: string }).__fakeId === tag7));
+  };
+  const tab7A = new LocalMounts({ workspace: new Workspace(new LocalMemoryFs()), handleStore: s7A });
+  const m7A = await tab7A.mountHandle(dir7A.handle, "read");
+  const oldId7 = m7A.savedId!;
+  const dur7B = await s7B.upsert({ alias: "race_up", label: "race_up", handle: clone7 });
+  let releaseLock7!: () => void;
+  let lock7Ready!: () => void;
+  const lock7Gate = new Promise<void>((r) => {
+    lock7Ready = r;
+  });
+  const lock7P = navigator.locks.request(`neurodesk-mount-rw:${dur7B.id}`, { mode: "exclusive" }, () => {
+    lock7Ready();
+    return new Promise<void>((r) => {
+      releaseLock7 = r;
+    });
+  });
+  await lock7Gate;
+  try {
+    pauseNextMatch7 = true;
+    const upgrade7P = tab7A.allowWrites(m7A.name);
+    await match7Started;
+    // Start Forget with the old ID while Allow Writes is paused mid-isSameEntry:
+    const forget7P = tab7A.forget(oldId7);
+    releaseMatch7();
+    await assert.rejects(() => upgrade7P, /Another Neurodesk tab already holds read-write/i);
+    // Forget MUST follow the newly adopted canonical ID and reject while peer holds lock:
+    await assert.rejects(() => forget7P, /Another Neurodesk tab holds read-write/i);
+    assert.ok(await s7B.get(dur7B.id));
+  } finally {
+    releaseLock7();
+    await lock7P;
+    tab7A.dispose();
+    s7A.close();
+    s7B.close();
+  }
+
+  // 8. Canonical adoption after a rebound durable ID does NOT reassign an alias for a different folder.
+  const store8 = new MemoryMountHandleStore();
+  const orig8 = makeFakeDirHandle({ name: "orig8", id: "orig-8", readPerm: "granted" });
+  const repl8 = makeFakeDirHandle({ name: "repl8", id: "repl-8", readPerm: "granted" });
+  const tab8 = new LocalMounts({ workspace: new Workspace(new LocalMemoryFs()), handleStore: store8 });
+  const mOrig8 = await tab8.mountHandle(orig8.handle, "read");
+  const sharedReboundId = mOrig8.savedId!;
+  // Rebind sharedReboundId to a completely different folder repl8 and mount repl8 under that ID:
+  await store8.upsert({ alias: "repl8", label: "repl8", handle: repl8.handle, existingId: sharedReboundId });
+  const mRepl8 = await tab8.mountHandle(repl8.handle, "read", { savedId: sharedReboundId, persist: false });
+  // Upgrade original alias -> gets a new canonical ID for orig8 without touching mRepl8!
+  const upOrig8 = await tab8.allowWrites(mOrig8.name);
+  assert.notEqual(upOrig8.savedId, sharedReboundId);
+  assert.equal(tab8.get(mRepl8.name)?.savedId, sharedReboundId, "replacement alias must keep its rebound savedId");
+  // Forget on replacement's ID detaches ONLY replacement and deletes ONLY replacement's record:
+  await tab8.forget(sharedReboundId);
+  assert.equal(tab8.get(mRepl8.name), undefined);
+  assert.ok(tab8.get(mOrig8.name), "original mount must remain attached");
+  assert.equal(await store8.get(sharedReboundId), undefined);
+  assert.ok(await store8.get(upOrig8.savedId!), "original record must remain intact");
+  tab8.dispose();
+
+  // 9. Read-write picker adopting a canonical durable ID also updates existing same-folder RO aliases
+  //    so they can still reconnect cleanly after unmount.
+  const db9 = `wave-u-r6-picker-ro-${Date.now()}`;
+  const s9A = new IdbMountHandleStore(db9);
+  const s9B = new IdbMountHandleStore(db9);
+  const tag9 = "r6-picker-ro-tag";
+  const clone9 = { kind: "directory", name: "pick_ro", __tag: tag9 } as unknown as FileSystemDirectoryHandle;
+  const dir9A = makeFakeDirHandle({ name: "pick_ro", id: tag9, readPerm: "granted", requestReadResult: "granted" });
+  const dir9Pick = makeFakeDirHandle({ name: "pick_ro", id: tag9, readPerm: "granted", requestReadResult: "granted" });
+  for (const h of [dir9A.handle, dir9Pick.handle]) {
+    (h as unknown as Record<string, unknown>).isSameEntry = async (other: unknown) =>
+      Boolean(other && typeof other === "object" && ((other as { __tag?: string }).__tag === tag9 || (other as { __fakeId?: string }).__fakeId === tag9));
+  }
+  const tab9 = new LocalMounts(
+    { workspace: new Workspace(new LocalMemoryFs()), handleStore: s9A },
+    {
+      capability: "fsa",
+      async pick() {
+        return { kind: "fsa", name: "pick_ro", handle: dir9Pick.handle };
+      },
+    },
+  );
+  // Existing RO alias holds an ephemeral ID:
+  const existingRo9 = await tab9.mountHandle(dir9A.handle, "read");
+  // Peer registers the durable canonical record between upsert and write verification:
+  const dur9B = await s9B.upsert({ alias: "pick_ro", label: "pick_ro", handle: clone9 });
+  assert.notEqual(dur9B.id, existingRo9.savedId);
+  // Enter readwrite mount with the pre-race ephemeral ID -> verifyWriteIdentity deletes ephemeral
+  // and adopts dur9B.id for BOTH the new RW mount and existingRo9!
+  const rwPicked9 = await tab9.mountHandle(dir9Pick.handle, "readwrite", {
+    savedId: existingRo9.savedId,
+    persist: false,
+  });
+  assert.equal(rwPicked9.savedId, dur9B.id);
+  assert.equal(tab9.get(existingRo9.name)?.savedId, dur9B.id, "existing RO alias must adopt canonical durable ID");
+  // Unmount both and reconnect via existingRo9's updated ID -> succeeds!
+  await tab9.unmount(rwPicked9.name);
+  await tab9.unmount(existingRo9.name);
+  const reconn9 = await tab9.reconnect(dur9B.id);
+  assert.equal(reconn9.access, "read");
+  tab9.dispose();
+  s9A.close();
+  s9B.close();
 });

@@ -42,6 +42,8 @@ export interface VerifyWriteIdentityResult {
   id: string;
   matchesExpected: boolean;
   savedAt: number;
+  /** True when `expectedId` was a local ephemeral-only ID superseded and deleted in favor of `id`. */
+  supersededEphemeral?: boolean;
 }
 
 /** Thrown by `upsert(..., { requireExisting: true })` ONLY when durable lookup confirms the record was forgotten. */
@@ -573,14 +575,17 @@ export class IdbMountHandleStore implements MountHandleStore {
       if (durableMatches.length > 0) {
         durableMatches.sort((a, b) => a.savedAt - b.savedAt || a.id.localeCompare(b.id));
         const canon = durableMatches[0];
+        let supersededEphemeral = false;
         if (expectedId && expectedId !== canon.id && this.ephemeralOnlyIds.has(expectedId)) {
           this.ephemeral.delete(expectedId);
           this.ephemeralOnlyIds.delete(expectedId);
+          supersededEphemeral = true;
         }
         return {
           id: canon.id,
           matchesExpected: canon.id === expectedId,
           savedAt: canon.savedAt,
+          supersededEphemeral,
         };
       }
 
