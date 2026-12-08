@@ -57,13 +57,32 @@ export class MountHandleNotFoundError extends Error {
   }
 }
 
+/**
+ * Thrown by `remove(id, { ensureKeysAbsent })` when one of the redirected source keys
+ * reappeared in the store before `id` was deleted, aborting the delete atomically.
+ */
+export class MountHandleRedirectStaleError extends Error {
+  readonly reusedKey: string;
+
+  constructor(reusedKey: string) {
+    super(`Redirected local folder key "${reusedKey}" was reused before deletion.`);
+    this.name = "MountHandleRedirectStaleError";
+    this.reusedKey = reusedKey;
+  }
+}
+
+export interface RemoveMountHandleOptions {
+  /** Keys that must still be absent in the store inside the same atomic lock before deleting `id`. */
+  ensureKeysAbsent?: readonly string[];
+}
+
 export interface MountHandleStore {
   /** False when running on the in-memory fallback (handles will not survive reload). */
   readonly persistent: boolean;
   list(): Promise<SavedMountRecord[]>;
   get(id: string): Promise<SavedMountRecord | undefined>;
   upsert(input: UpsertMountHandleInput): Promise<SavedMountRecord>;
-  remove(id: string): Promise<void>;
+  remove(id: string, options?: RemoveMountHandleOptions): Promise<void>;
   /**
    * Serialized check/re-registration called while holding `neurodesk-mount-rw:<expectedId>`.
    * Confirms `expectedId` still maps to `input.handle` in the store (or returns the
@@ -260,8 +279,15 @@ export class MemoryMountHandleStore implements MountHandleStore {
     });
   }
 
-  async remove(id: string): Promise<void> {
+  async remove(id: string, options?: RemoveMountHandleOptions): Promise<void> {
     await serializeKeyed(this.queues, "mem", async () => {
+      if (options?.ensureKeysAbsent?.length) {
+        for (const absentKey of options.ensureKeysAbsent) {
+          if (absentKey !== id && this.records.has(absentKey)) {
+            throw new MountHandleRedirectStaleError(absentKey);
+          }
+        }
+      }
       this.records.delete(id);
     });
   }
@@ -658,9 +684,15 @@ export class IdbMountHandleStore implements MountHandleStore {
     });
   }
 
-  async remove(id: string): Promise<void> {
+  async remove(id: string, options?: RemoveMountHandleOptions): Promise<void> {
     await withCrossTabDbLock(this.dbName, async () => {
+      const absentChecks = (options?.ensureKeysAbsent ?? []).filter((k) => k !== id);
       if (typeof indexedDB === "undefined") {
+        for (const absentKey of absentChecks) {
+          if (this.ephemeral.has(absentKey)) {
+            throw new MountHandleRedirectStaleError(absentKey);
+          }
+        }
         this.ephemeral.delete(id);
         this.ephemeralOnlyIds.delete(id);
         return;
@@ -668,12 +700,23 @@ export class IdbMountHandleStore implements MountHandleStore {
       try {
         const db = await this.openDb();
         const tx = db.transaction(STORE_NAME, "readwrite");
-        tx.objectStore(STORE_NAME).delete(id);
+        const store = tx.objectStore(STORE_NAME);
+        for (const absentKey of absentChecks) {
+          const existingKey = await requestToPromise<IDBValidKey | undefined>(store.getKey(absentKey));
+          if (existingKey !== undefined) {
+            tx.abort();
+            throw new MountHandleRedirectStaleError(absentKey);
+          }
+        }
+        store.delete(id);
         await txDone(tx);
         this.ephemeral.delete(id);
         this.ephemeralOnlyIds.delete(id);
         this.notifyPeers();
       } catch (err) {
+        if (err instanceof MountHandleRedirectStaleError) {
+          throw err;
+        }
         // Only suppress a delete error if durable absence is freshly confirmed right now
         // under the database lock — never rely on a potentially stale ephemeralOnlyIds marker.
         let confirmedAbsent = false;

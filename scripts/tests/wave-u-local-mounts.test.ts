@@ -1395,6 +1395,14 @@ test("Wave U Track 1 Round 7 hardening: concurrent Forget on rebound ID, stale e
     tx.onerror = () => reject(tx.error);
   });
   const durValid6 = await s6B.upsert({ alias: "valid6", label: "valid6", handle: clone6 });
+  // Direct verifyWriteIdentity assertion: malformed row at malformedId6 MUST report expectedIdAbsent === false.
+  const verifyMalformed = await s6A.verifyWriteIdentity(malformedId6, {
+    alias: "valid6",
+    label: "valid6",
+    handle: dir6.handle,
+  });
+  assert.equal(verifyMalformed.id, durValid6.id);
+  assert.equal(verifyMalformed.expectedIdAbsent, false, "malformed row at expectedId must not report expectedIdAbsent=true");
   await tab6.allowWrites(m6.name);
   assert.equal(tab6.get(m6.name)?.savedId, durValid6.id);
   // Forget(malformedId6) must delete the malformed key and NOT redirect to durValid6!
@@ -1404,4 +1412,109 @@ test("Wave U Track 1 Round 7 hardening: concurrent Forget on rebound ID, stale e
   tab6.dispose();
   s6A.close();
   s6B.close();
+
+  // 7. Peer reuses oldId while Forget awaits runtime unmountFolder() on canonical mount:
+  //    Forget rechecks from savedId after unmount, deletes oldId (replacement), and preserves canonical record.
+  const db7 = `wave-u-r9-reuse-unmount-${Date.now()}`;
+  const s7A = new IdbMountHandleStore(db7);
+  const s7B = new IdbMountHandleStore(db7);
+  const origTag7 = "r9-orig-7";
+  const replTag7 = "r9-repl-7";
+  const cloneOrig7 = { kind: "directory", name: "orig7", __tag: origTag7 } as unknown as FileSystemDirectoryHandle;
+  const cloneRepl7 = { kind: "directory", name: "repl7", __tag: replTag7 } as unknown as FileSystemDirectoryHandle;
+  const dir7 = makeFakeDirHandle({ name: "orig7", id: origTag7, readPerm: "granted" });
+  (dir7.handle as unknown as Record<string, unknown>).isSameEntry = async (other: unknown) =>
+    Boolean(other && typeof other === "object" && ((other as { __tag?: string }).__tag === origTag7 || (other as { __fakeId?: string }).__fakeId === origTag7));
+  let releaseRtUnmount7!: () => void;
+  let rtUnmountEntered7!: () => void;
+  const rtUnmountGate7 = new Promise<void>((r) => {
+    releaseRtUnmount7 = r;
+  });
+  const rtUnmountStarted7 = new Promise<void>((r) => {
+    rtUnmountEntered7 = r;
+  });
+  let pauseRtUnmount7 = false;
+  const tab7 = new LocalMounts({ workspace: new Workspace(new LocalMemoryFs()), handleStore: s7A });
+  await tab7.attachRuntime({
+    async mountFolder() {
+      return { async unmount() {} };
+    },
+    async unmountFolder() {
+      if (pauseRtUnmount7) {
+        pauseRtUnmount7 = false;
+        rtUnmountEntered7();
+        await rtUnmountGate7;
+      }
+    },
+  });
+  const m7 = await tab7.mountHandle(dir7.handle, "read");
+  const oldId7 = m7.savedId!;
+  const durOrig7 = await s7B.upsert({ alias: "orig7", label: "orig7", handle: cloneOrig7 });
+  await tab7.allowWrites(m7.name);
+  assert.equal(tab7.get(m7.name)?.savedId, durOrig7.id);
+  pauseRtUnmount7 = true;
+  const forget7P = tab7.forget(oldId7);
+  await rtUnmountStarted7;
+  // Peer reuses oldId7 for replacement while runtime.unmountFolder() is paused:
+  await s7B.upsert({ alias: "repl7", label: "repl7", handle: cloneRepl7, existingId: oldId7 });
+  releaseRtUnmount7();
+  await forget7P;
+  assert.equal(await s7B.get(oldId7), undefined, "reused replacement record at oldId7 must be deleted");
+  assert.ok(await s7B.get(durOrig7.id), "canonical original record must remain intact");
+  tab7.dispose();
+  s7A.close();
+  s7B.close();
+
+  // 8. Two concurrent forget(oldId) calls where the first clears the redirect while the second
+  //    awaits hasKey(oldId) must both resolve cleanly without passing undefined to IndexedDB.
+  const db8 = `wave-u-r9-conc-forget-${Date.now()}`;
+  const s8A = new IdbMountHandleStore(db8);
+  const s8B = new IdbMountHandleStore(db8);
+  const tag8 = "r9-conc-8";
+  const clone8 = { kind: "directory", name: "conc8", __tag: tag8 } as unknown as FileSystemDirectoryHandle;
+  const dir8 = makeFakeDirHandle({ name: "conc8", id: tag8, readPerm: "granted" });
+  (dir8.handle as unknown as Record<string, unknown>).isSameEntry = async (other: unknown) =>
+    Boolean(other && typeof other === "object" && ((other as { __tag?: string }).__tag === tag8 || (other as { __fakeId?: string }).__fakeId === tag8));
+  const tab8 = new LocalMounts({ workspace: new Workspace(new LocalMemoryFs()), handleStore: s8A });
+  const m8 = await tab8.mountHandle(dir8.handle, "read");
+  const oldId8 = m8.savedId!;
+  const dur8 = await s8B.upsert({ alias: "conc8", label: "conc8", handle: clone8 });
+  await tab8.allowWrites(m8.name);
+  await Promise.all([tab8.forget(oldId8), tab8.forget(oldId8)]);
+  assert.equal(await s8B.get(dur8.id), undefined);
+  tab8.dispose();
+  s8A.close();
+  s8B.close();
+
+  // 9. One-time transient hasKey() failure propagates error and retains redirect so retry succeeds.
+  const db9 = `wave-u-r9-transient-haskey-${Date.now()}`;
+  const s9A = new IdbMountHandleStore(db9);
+  const s9B = new IdbMountHandleStore(db9);
+  const tag9 = "r9-haskey-9";
+  const clone9 = { kind: "directory", name: "retry9", __tag: tag9 } as unknown as FileSystemDirectoryHandle;
+  const dir9 = makeFakeDirHandle({ name: "retry9", id: tag9, readPerm: "granted" });
+  (dir9.handle as unknown as Record<string, unknown>).isSameEntry = async (other: unknown) =>
+    Boolean(other && typeof other === "object" && ((other as { __tag?: string }).__tag === tag9 || (other as { __fakeId?: string }).__fakeId === tag9));
+  const tab9 = new LocalMounts({ workspace: new Workspace(new LocalMemoryFs()), handleStore: s9A });
+  const m9 = await tab9.mountHandle(dir9.handle, "read");
+  const oldId9 = m9.savedId!;
+  const dur9 = await s9B.upsert({ alias: "retry9", label: "retry9", handle: clone9 });
+  await tab9.allowWrites(m9.name);
+  const origHasKey9 = s9A.hasKey.bind(s9A);
+  let failOnce9 = true;
+  s9A.hasKey = async (id: string) => {
+    if (failOnce9) {
+      failOnce9 = false;
+      throw new DOMException("Transient getKey error", "UnknownError");
+    }
+    return origHasKey9(id);
+  };
+  await assert.rejects(() => tab9.forget(oldId9), /Transient getKey error/);
+  assert.ok(await s9B.get(dur9.id), "canonical record still exists after failed forget");
+  // Retry after recovery must still follow the retained redirect and delete dur9!
+  await tab9.forget(oldId9);
+  assert.equal(await s9B.get(dur9.id), undefined, "retry after recovery must forget the canonical record");
+  tab9.dispose();
+  s9A.close();
+  s9B.close();
 });

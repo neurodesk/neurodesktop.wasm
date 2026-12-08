@@ -6,6 +6,7 @@ import {
   createDefaultMountHandleStore,
   handlesMatch,
   MountHandleNotFoundError,
+  MountHandleRedirectStaleError,
   type MountHandleStore,
   type SavedMountRecord,
 } from "./mount-handles.ts";
@@ -894,30 +895,31 @@ export class LocalMounts {
    * Resolves a `supersededIds` chain for `forget()`, revalidating raw key absence in the
    * store at every hop so a peer reusing an old ID (or a malformed row at that key) is
    * never bypassed in favor of a different folder's canonical record.
+   *
+   * Storage errors propagate without deleting the redirect so retries recover cleanly,
+   * and concurrent clearing of `supersededIds` safely stops traversal without `undefined`.
    */
   private async resolveForgetTarget(savedId: string): Promise<{ targetId: string; visited: string[] }> {
     let cur = savedId;
     const visited: string[] = [];
     const seen = new Set<string>();
     while (this.supersededIds.has(cur) && !seen.has(cur)) {
-      let existsInStore = true;
-      try {
-        if (typeof this.handleStore.hasKey === "function") {
-          existsInStore = await this.handleStore.hasKey(cur);
-        } else {
-          existsInStore = Boolean(await this.handleStore.get(cur));
-        }
-      } catch {
-        // Fail closed: if durable absence cannot be confirmed, stay on `cur`.
-        existsInStore = true;
-      }
+      const existsInStore =
+        typeof this.handleStore.hasKey === "function"
+          ? await this.handleStore.hasKey(cur)
+          : Boolean(await this.handleStore.get(cur));
       if (existsInStore) {
         this.supersededIds.delete(cur);
         break;
       }
+      const next = this.supersededIds.get(cur);
+      if (!next) {
+        // Another concurrent forget() cleared this redirect while hasKey() awaited.
+        break;
+      }
       seen.add(cur);
       visited.push(cur);
-      cur = this.supersededIds.get(cur)!;
+      cur = next;
     }
     return { targetId: cur, visited };
   }
@@ -928,16 +930,16 @@ export class LocalMounts {
    * durable storage errors instead of reporting a false success. Never touches host files on disk.
    */
   async forget(savedId: string): Promise<void> {
-    const initial = await this.resolveForgetTarget(savedId);
-    let currentId = initial.targetId;
-    const visitedRedirects = new Set<string>(initial.visited);
+    let resolved = await this.resolveForgetTarget(savedId);
     for (let hop = 0; hop < 4; hop++) {
+      const currentId = resolved.targetId;
+      const visitedRedirects = new Set<string>(resolved.visited);
       this.savedIdEpochs.set(currentId, (this.savedIdEpochs.get(currentId) ?? 0) + 1);
-      if (savedId !== currentId) {
-        this.savedIdEpochs.set(savedId, (this.savedIdEpochs.get(savedId) ?? 0) + 1);
+      for (const oldId of visitedRedirects) {
+        this.savedIdEpochs.set(oldId, (this.savedIdEpochs.get(oldId) ?? 0) + 1);
       }
       this.forgettingIds.add(currentId);
-      let redirectedTo: string | undefined;
+      let nextResolved: { targetId: string; visited: string[] } | undefined;
       try {
         await this.serializeSavedId(currentId, async () => {
           const matchIds = new Set<string>([currentId, ...visitedRedirects]);
@@ -947,20 +949,35 @@ export class LocalMounts {
           for (const alias of activeAliases) {
             await this.unmountInternal(alias, matchIds);
           }
-          // If an in-flight allowWrites or mountHandle("readwrite") superseded currentId
-          // while unmount() waited on serializeAlias, revalidate raw key absence before
-          // following the redirect outside this savedId queue.
-          const afterUnmount = await this.resolveForgetTarget(currentId);
-          for (const v of afterUnmount.visited) visitedRedirects.add(v);
+          // Re-check from the original `savedId` after unmounting: covers both an in-flight
+          // upgrade adding a redirect AND a peer reusing an old redirected key while unmount waited.
+          const afterUnmount = await this.resolveForgetTarget(savedId);
           if (afterUnmount.targetId !== currentId) {
-            redirectedTo = afterUnmount.targetId;
+            nextResolved = afterUnmount;
             return;
           }
+          for (const v of afterUnmount.visited) visitedRedirects.add(v);
           const rem = this.remembered.get(currentId) ?? this.remembered.get(savedId);
           const labelName = activeAliases[0] || rem?.record.alias || currentId;
-          const lockRes = await withMountWriteLockExclusiveIfAvailable(currentId, () =>
-            this.handleStore.remove(currentId),
-          );
+          const absentChecks = Array.from(visitedRedirects);
+          let lockRes: { acquired: true; value: void } | { acquired: false };
+          try {
+            lockRes = await withMountWriteLockExclusiveIfAvailable(currentId, () =>
+              this.handleStore.remove(
+                currentId,
+                absentChecks.length ? { ensureKeysAbsent: absentChecks } : undefined,
+              ),
+            );
+          } catch (err) {
+            if (err instanceof MountHandleRedirectStaleError) {
+              // A peer reused one of the redirected source keys atomically before deletion;
+              // drop the stale redirect and retry directly on the reused key.
+              this.supersededIds.delete(err.reusedKey);
+              nextResolved = await this.resolveForgetTarget(savedId);
+              return;
+            }
+            throw err;
+          }
           if (!lockRes.acquired) {
             throw new Error(
               `Cannot forget "${labelName}" while another Neurodesk tab holds read-write access to it. Close or unmount it in the other tab first.`,
@@ -976,8 +993,8 @@ export class LocalMounts {
       } finally {
         this.forgettingIds.delete(currentId);
       }
-      if (!redirectedTo) return;
-      currentId = redirectedTo;
+      if (!nextResolved) return;
+      resolved = nextResolved;
     }
     throw new Error(`Could not stabilize forget target for "${savedId}". Please try again.`);
   }
