@@ -102,6 +102,7 @@
           <div class="section-head">
             <h2>Terminal <span id="terminal-build" class="muted"></span></h2>
             <span id="ports" class="ports" title="Servers listening in the container"></span>
+            <button id="show-display" type="button" title="Start the X server and show it (programs in the terminal use DISPLAY=:0)" hidden>Display</button>
             <span id="shell-mode" class="segmented" role="group" aria-label="Shell">
               <span class="muted">Shell</span>
               <button type="button" data-mode="container" aria-pressed="true" title="A shell inside the selected container">Container</button>
@@ -131,6 +132,11 @@
           <div id="tool-form"></div>
           <button id="run" type="button" hidden disabled>Run</button>
           <pre id="console" hidden></pre>
+          <div id="tool-apps" hidden>
+            <h3>Graphical apps <span class="muted">· open on the Display tab</span></h3>
+            <div id="apps" class="chips"></div>
+            <input id="app-args" type="text" spellcheck="false" placeholder="Arguments, relative to /data (e.g. mni152.nii.gz)" aria-label="Arguments for the graphical app">
+          </div>
           <div id="tool-commands">
             <h3>Commands <span class="muted">· click to type in the terminal</span></h3>
             <div id="commands" class="chips"></div>

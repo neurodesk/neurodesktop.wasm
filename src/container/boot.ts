@@ -11,6 +11,13 @@ export interface BootOptions {
   log: (message: string) => void;
   /** The page's service worker, which must add cross-origin isolation headers. Default isolation.js. */
   serviceWorker?: string;
+  /**
+   * The initial size of a display for graphical apps, with a virtio-gpu on
+   * the page's WebGL2 (and Vulkan on WebGPU) where the browser has them.
+   * The devices cost nothing until a guest program opens them; the GPU
+   * renderer downloads on the first GL or Vulkan use.
+   */
+  display?: { width: number; height: number };
   /** Programs the guest can run on the page (unkernel host commands). */
   commands?: CommandsOption;
   /** A fixed vCPU count, which skips the service worker and `?cpus=N`. */
@@ -35,6 +42,12 @@ export async function bootContainerKernel(options: BootOptions): Promise<KernelH
     memoryFallbackMiB: [...MEMORY_FALLBACK_MIB],
     mounts: options.mounts,
     log: options.log,
+    ...(options.display && {
+      display: options.display,
+      gpu: true,
+      gl: typeof WebGL2RenderingContext !== "undefined" ? { forwarder: false } : false,
+      vk: typeof navigator !== "undefined" && "gpu" in navigator,
+    }),
     commands: options.commands,
   });
 }

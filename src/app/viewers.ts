@@ -5,6 +5,8 @@ export interface View {
   focus?: () => void;
   /** Called when the tab becomes visible. */
   shown?: () => void;
+  /** Called when switching away from the tab. */
+  hidden?: () => void;
   dispose?: () => void;
 }
 

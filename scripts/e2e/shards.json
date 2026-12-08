@@ -1,9 +1,9 @@
 {
   "shards": {
     "shard-a": {
-      "k": "test_phase1_core_workspace or test_phase6_wave_t",
+      "k": "test_phase1_core_workspace or test_phase6_wave_t or test_phase7_wave_u",
       "run_isolation": true,
-      "description": "Core workspace, NiiVue, BIDS, Boutiques, OPFS, Local Folder Mount & VS Code smoke"
+      "description": "Core workspace, NiiVue, BIDS, Boutiques, OPFS, Local Folder Mount, VS Code & Display smoke"
     },
     "shard-b": {
       "k": "test_phase2_waves_d_to_h or test_phase3_waves_i_to_k",

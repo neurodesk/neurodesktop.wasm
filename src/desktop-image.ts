@@ -1,6 +1,6 @@
 // The image manifest and immutable bundle are produced together by the guest build.
+import { desktopImageUrl, parseDesktopLayout } from "./desktop-layout.ts";
 import type { MenuBundle } from "./menu-bundle.ts";
-interface Layout { menu?: MenuBundle; version: number; imageId: string; pack: string; bytes: number }
 
 export async function desktopImage(label: HTMLElement, bar: HTMLProgressElement, signal: AbortSignal, activity: () => void) {
   const images = new URL("./images/", document.baseURI);
@@ -24,11 +24,13 @@ export async function desktopImage(label: HTMLElement, bar: HTMLProgressElement,
   try {
     const response = await fetch(new URL("desktop-boot.json", images), { cache: "no-cache", signal });
     if (!response.ok) return { url, close, menu };
-    const layout: Layout = await response.json();
-    if ((layout.version !== 1 && layout.version !== 2) || !/^[0-9a-f]{64}$/.test(layout.imageId)) return { url, close, menu };
-    url = layout.version === 2 ? new URL(`neurodesktop-${layout.imageId}.erofs`, images).href : raw + "?image=" + layout.imageId;
+    const rawLayout: unknown = await response.json();
+    const layout = parseDesktopLayout(rawLayout);
+    if (!layout) return { url, close, menu };
+    url = desktopImageUrl(images, layout);
     menu = layout.menu;
     if (!("serviceWorker" in navigator) || !layout.bytes) return { url, close, menu };
+    const packBytes = layout.bytes;
     await navigator.serviceWorker.register(new URL("isolation.js", document.baseURI), { scope: "./" });
     if (!navigator.serviceWorker.controller) {
       await new Promise<void>(resolve => {
@@ -54,14 +56,14 @@ export async function desktopImage(label: HTMLElement, bar: HTMLProgressElement,
           activity();
           const done = data.loaded ?? 0;
           label.hidden = bar.hidden = false;
-          bar.max = layout.bytes; bar.value = done;
-          const total = (layout.bytes / 1048576).toFixed(1);
-          bar.hidden = done === layout.bytes;
+          bar.max = packBytes; bar.value = done;
+          const total = (packBytes / 1048576).toFixed(1);
+          bar.hidden = done === packBytes;
           label.textContent = bar.hidden ? `Desktop stream loaded · ${total} MiB`
             : `Desktop stream · ${(done / 1048576).toFixed(1)} / ${total} MiB`;
         }
       };
-      worker.postMessage({ ...layout, type: "desktop-stream", session }, [channel.port2]);
+      worker.postMessage({ ...(rawLayout as Record<string, unknown>), type: "desktop-stream", session }, [channel.port2]);
     });
     if (ready) {
       const stream = new URL(url);

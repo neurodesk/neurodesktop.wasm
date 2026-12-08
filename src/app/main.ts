@@ -1,12 +1,15 @@
 import "@xterm/xterm/css/xterm.css";
 import initSqlJs from "sql.js";
 import sqliteWasm from "sql.js/dist/sql-wasm.wasm?url";
+import type { WorkerKernel } from "unkernel/web";
 import { LocalMemoryFs } from "../storage/memory-fs.ts";
 import { LocalMounts } from "../storage/local-mounts.ts";
 import { ContainerRuntime, type Build } from "../container/runtime.ts";
 import { Explorer } from "./explorer.ts";
 import { formatSize, Workspace } from "./files.ts";
 import { toolForm, toolForms, type ToolForm } from "./form.ts";
+import { guiApps, parseArgv, type AppInfo } from "./gui-apps.ts";
+import type { DisplayView } from "./display-tab.ts";
 import { bootContainerKernel } from "../container/boot.ts";
 import { guestPath, guestUrl, serveGuest } from "../container/guest.ts";
 import { PythonKernel } from "../container/kernel.ts";
@@ -607,15 +610,17 @@ const tabPanels = $("#tab-panels");
 const PREVIEW = /\.(md|markdown|csv|tsv|html?|json)$/i;
 
 function activate(path: string): void {
+  const previous = activeTab;
   activeTab = path || undefined;
   for (const [key, entry] of tabs) {
     const active = key === path;
     entry.tab.setAttribute("aria-selected", String(active));
     entry.panel.hidden = !active;
     if (active) entry.view.shown?.();
+    else if (key === previous) entry.view.hidden?.();
   }
   $("#no-tabs").hidden = tabs.size > 0;
-  explorer.highlight(activeTab);
+  explorer.highlight(activeTab && !activeTab.startsWith("\0") ? activeTab : undefined);
 }
 
 function closeTab(path: string): void {
@@ -624,6 +629,7 @@ function closeTab(path: string): void {
   kernels.get(path)?.shutdown();
   kernels.delete(path);
   entry.view.dispose?.();
+  if (path === DISPLAY_TAB) display = undefined;
   entry.tab.remove();
   entry.panel.remove();
   tabs.delete(path);
@@ -806,6 +812,144 @@ function openWeb(port: number, path = "/"): void {
   }
   activate(key);
 }
+
+// Graphical apps: the X screen in a Display tab (non-colliding internal key).
+
+const DISPLAY_TAB = "\0display";
+/** Where to read the X server (the desktop's guest image): this deployment's images dir, else the published one. */
+const X_IMAGE_BASES = [
+  new URL(`${import.meta.env.BASE_URL}images/`, document.baseURI).href,
+  "https://neurodesk.github.io/neurodesktop.wasm/images/",
+];
+const displayWanted = new URLSearchParams(location.search).get("gui") !== "0";
+let display: DisplayView | undefined;
+let openingDisplay: Promise<DisplayView | undefined> | undefined;
+let knownWindows = new Set<string>();
+
+// Computes initial virtio-gpu dimensions without statically importing `src/display.ts`
+// (which depends on `unkernel/web` input helpers and stays in the lazy display-tab chunk).
+function initialDisplaySize(): { width: number; height: number } {
+  const width = Math.max(1, tabPanels.clientWidth);
+  const height = Math.max(1, tabPanels.clientHeight);
+  const cap = Math.min(1440 / width, 900 / height);
+  const scale = Math.min(1, cap);
+  return {
+    width: Math.max(640, Math.round(width * scale)),
+    height: Math.max(480, Math.round(height * scale)),
+  };
+}
+
+async function openDisplay(): Promise<DisplayView | undefined> {
+  if (!runtime?.hasDisplay) return undefined;
+  if (display && tabs.has(DISPLAY_TAB)) {
+    activate(DISPLAY_TAB);
+    return display;
+  }
+  if (openingDisplay) return openingDisplay;
+  const currentRuntime = runtime;
+  openingDisplay = (async () => {
+    const [{ displayView }, x] = await Promise.all([
+      import("./display-tab.ts"),
+      currentRuntime.xserver(),
+    ]);
+    if (runtime !== currentRuntime) return undefined;
+    if (display && tabs.has(DISPLAY_TAB)) {
+      activate(DISPLAY_TAB);
+      return display;
+    }
+    const view = displayView(currentRuntime.kernel as WorkerKernel, x, (windows) => {
+      const fresh = windows.filter((window) => !knownWindows.has(window.id));
+      knownWindows = new Set(windows.map((window) => window.id));
+      if (fresh.length && activeTab !== DISPLAY_TAB) {
+        toast(`${fresh[0].title || "A window"} opened on the display.`, "info", {
+          label: "Show",
+          run: () => void openDisplay(),
+        });
+      }
+    });
+    display = view;
+    const tab = document.createElement("div");
+    tab.className = "tab";
+    tab.role = "tab";
+    const label = button(
+      "▣ Display",
+      "The X display of graphical apps (DISPLAY=:0 in every container)",
+      () => activate(DISPLAY_TAB),
+    );
+    label.className = "tab-label";
+    const close = button("×", "Close (apps keep running)", () => closeTab(DISPLAY_TAB));
+    close.className = "tab-close";
+    tab.append(label, close);
+    tabBar.append(tab);
+    tabPanels.append(view.element);
+    tabs.set(DISPLAY_TAB, { path: DISPLAY_TAB, tab, panel: view.element, view });
+    activate(DISPLAY_TAB);
+    return view;
+  })().finally(() => {
+    openingDisplay = undefined;
+  });
+  return openingDisplay;
+}
+
+async function startDisplay(): Promise<void> {
+  if (!runtime?.hasDisplay) return;
+  let view: DisplayView | undefined;
+  try {
+    view = await openDisplay();
+    if (!view || !runtime?.hasDisplay) return;
+    const x = await runtime.xserver();
+    if (x.running) return;
+    view.status("Starting the X server…");
+    await x.start();
+    view.status("");
+  } catch (error) {
+    const msg = errorText(error);
+    view?.status(`The X server failed: ${msg}`);
+    if (!view) toast(`The X server failed: ${msg}`);
+    appendLog(`${msg}\n`);
+  }
+}
+
+async function launchApp(build: string, label: string, exec: string, args: string[]): Promise<void> {
+  if (!runtime?.hasDisplay) return;
+  let view: DisplayView | undefined;
+  let settled = false;
+  try {
+    view = await openDisplay();
+    if (!runtime?.hasDisplay) return;
+    const x = await runtime.xserver();
+    view?.status(x.running ? `Starting ${label}…` : "Starting the X server…");
+    const started = runtime.launch(build, exec, args);
+    void x.start().then(() => {
+      if (!settled) {
+        view?.status(
+          `Starting ${label}… The first start downloads it from CVMFS (see the counter at the top): large apps such as FSLeyes take 10 minutes or more.`,
+        );
+      }
+    }, () => {});
+    const { exited } = await started;
+    void exited.then((result) => {
+      settled = true;
+      view?.status("");
+      if (result.exitCode !== 0) {
+        const detail = (result.stderr || result.stdout).trim().split("\n").slice(-6).join("\n");
+        toast(`${label} exited with code ${result.exitCode}.${detail ? ` ${detail}` : ""}`);
+        const renderedCmd = args.length ? `${exec} ${args.join(" ")}` : exec;
+        appendLog(`$ ${renderedCmd}\n${result.stdout}${result.stderr}[exit ${result.exitCode}]\n`);
+      }
+    }, (error) => {
+      settled = true;
+      toast(`${label}: ${errorText(error)}`);
+    });
+  } catch (error) {
+    settled = true;
+    const msg = errorText(error);
+    view?.status(`Could not start ${label}: ${msg}`);
+    toast(`Could not start ${label}: ${msg}`);
+  }
+}
+
+$("#show-display").addEventListener("click", () => void startDisplay());
 
 /** Shows a build's README, rendered as Markdown, in a tab. */
 async function openReadme(build: string): Promise<void> {
@@ -1041,7 +1185,6 @@ $("#load-module").addEventListener("click", () => {
 
 // Container picker and tool panel.
 
-interface AppInfo { description?: string; categories?: string[]; citation?: string }
 let catalogue = new Map<string, Build[]>();
 let apps: Record<string, AppInfo> = {};
 let selectedTool: string | undefined;
@@ -1135,9 +1278,32 @@ async function selectTool(tool: string, build?: string): Promise<void> {
   await buildPromise;
 }
 
+function renderGuiApps(build: string): void {
+  const list = selectedTool ? guiApps(apps, selectedTool, build) : [];
+  $("#tool-apps").hidden = !list.length || !runtime?.hasDisplay;
+  $("#apps").replaceChildren(...list.map(({ label, exec }) => {
+    const chip = button(`▶ ${label}`, `Run ${exec} in /data on the Display tab`, () => {
+      const rawArgs = $<HTMLInputElement>("#app-args").value.trim();
+      let parsedArgs: string[] = [];
+      if (rawArgs) {
+        try {
+          parsedArgs = parseArgv(rawArgs);
+        } catch (error) {
+          toast(errorText(error));
+          return;
+        }
+      }
+      void launchApp(build, label, exec, parsedArgs);
+    });
+    chip.className = "launch";
+    return chip;
+  }));
+}
+
 async function selectBuild(build: string): Promise<void> {
   selectedBuild = build;
   updateSaveArchiveButton();
+  renderGuiApps(build);
   const commands = $("#commands");
   commands.replaceChildren();
   if (shellMode === "container" && shellBuild !== build) void startShell(build);
@@ -1230,14 +1396,24 @@ async function start(): Promise<void> {
     const sqlite = await initSqlJs({ locateFile: () => sqliteWasm });
     disk = await DiskCache.open(repository).catch(() => undefined);
     activeDiskCache = disk;
+    const trackedFetch = countingFetch(showTraffic);
+    const appGpu = new URLSearchParams(location.search).get("appgpu") === "1";
     runtime = await ContainerRuntime.start({
       sqlite,
-      fetch: countingFetch(showTraffic),
+      fetch: trackedFetch,
       workspace: workspace.memory,
       disk,
       containerSource: getContainerSourceMode(),
-      boot: (mounts) => bootContainerKernel({ mounts, log: (message) => appendLog(`${message}\n`) }),
+      boot: (mounts) => bootContainerKernel({
+        mounts,
+        log: (message) => appendLog(`${message}\n`),
+        display: displayWanted ? initialDisplaySize() : undefined,
+      }),
+      display: displayWanted
+        ? { images: X_IMAGE_BASES, fetch: trackedFetch, log: appendLog, appGpu }
+        : undefined,
     });
+    $<HTMLButtonElement>("#show-display").hidden = !runtime.hasDisplay;
     await localMounts.attachRuntime(runtime);
     [catalogue] = await Promise.all([runtime.tools(), loadApps()]);
     $("#tool-count").textContent = `· ${catalogue.size} tools`;
