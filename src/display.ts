@@ -10,8 +10,11 @@ export interface DesktopSizeOptions {
 export function desktopSize(element: HTMLElement, options: DesktopSizeOptions = {}) {
   const width = Math.max(1, element.clientWidth), height = Math.max(1, element.clientHeight);
   if (options.scaleMode === "1:1") {
-    const rawDpr = typeof window !== "undefined" && Number.isFinite(window.devicePixelRatio) ? window.devicePixelRatio : 1;
-    const dpr = Math.max(1, Math.min(options.maxDpr ?? 2, rawDpr));
+    const rawDpr =
+      typeof window !== "undefined" && Number.isFinite(window.devicePixelRatio) && window.devicePixelRatio > 0
+        ? window.devicePixelRatio
+        : 1;
+    const dpr = Math.min(options.maxDpr ?? 3, rawDpr);
     const maxW = 2560;
     const maxH = 1600;
     const targetW = Math.round(width * dpr);
@@ -72,8 +75,8 @@ export function attachDesktop(
   };
   const syncCanvasCssSize = (width: number, height: number, dpr: number) => {
     canvas.style.setProperty("--screen-aspect", String(width / height));
-    canvas.style.setProperty("--screen-css-w", `${Math.round(width / dpr)}px`);
-    canvas.style.setProperty("--screen-css-h", `${Math.round(height / dpr)}px`);
+    canvas.style.setProperty("--screen-css-w", `${width / dpr}px`);
+    canvas.style.setProperty("--screen-css-h", `${height / dpr}px`);
   };
   const draw = () => {
     const mode = vm.display?.mode;

@@ -309,18 +309,21 @@ export function displayView(
   const desktop = attachDesktop(vm, canvas, session.signal, {
     resized: (signal) => x.resized(signal),
     size: (h) => desktopSize(h, { scaleMode }),
-    // Use the actual uncapped devicePixelRatio as CSS divisor so 1 framebuffer pixel
-    // maps to 1 physical screen pixel even on DPR 3 displays (while desktopSize caps
-    // framebuffer growth at 2x / 2560x1600).
+    // Use the actual positive devicePixelRatio as CSS divisor (including <1 zoomed-out
+    // and >2 HiDPI displays) so 1 framebuffer pixel maps to 1 physical screen pixel.
     dpr: () =>
-      scaleMode === "1:1"
-        ? Math.max(1, typeof window !== "undefined" && Number.isFinite(window.devicePixelRatio) ? window.devicePixelRatio : 1)
+      scaleMode === "1:1" &&
+      typeof window !== "undefined" &&
+      Number.isFinite(window.devicePixelRatio) &&
+      window.devicePixelRatio > 0
+        ? window.devicePixelRatio
         : 1,
   });
 
   const syncControlStates = () => {
     const running = x.running;
     const isStopped = x.state === "stopped";
+    const hasBusyMount = Boolean((x as { hasActiveMount?: boolean }).hasActiveMount);
     if (pasteController) {
       pasteBtn.textContent = "Cancel Paste";
       pasteBtn.disabled = false;
@@ -328,7 +331,7 @@ export function displayView(
       pasteBtn.textContent = "Paste…";
       pasteBtn.disabled = !running || lifecycleBusy;
     }
-    stopBtn.disabled = (!running && x.state !== "starting") || lifecycleBusy;
+    stopBtn.disabled = (!running && x.state !== "starting" && !hasBusyMount) || lifecycleBusy;
     restartBtn.disabled = isStopped || lifecycleBusy;
   };
 
@@ -336,13 +339,16 @@ export function displayView(
     syncControlStates();
     const mib = typeof x.imageMiB === "function" ? x.imageMiB() : 0;
     const mibSuffix = mib > 0 ? ` · ${mib} MiB` : "";
+    const hasBusyMount = Boolean((x as { hasActiveMount?: boolean }).hasActiveMount);
     if (statusText) {
       note.textContent = statusText;
     } else if (!x.running) {
       note.textContent =
         x.state === "starting"
           ? "Starting the X server…"
-          : "X11 idle · starts with the first graphical app or Restart X11";
+          : hasBusyMount
+            ? "X11 idle · image mount still busy — click Stop X11 to retry cleanup"
+            : "X11 idle · starts with the first graphical app or Restart X11";
     } else {
       note.textContent = windows.length
         ? `DISPLAY=:0${mibSuffix} · ${windows.map((window) => window.title || window.id).join(" · ")}`

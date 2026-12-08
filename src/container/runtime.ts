@@ -124,6 +124,9 @@ export class ContainerRuntime {
   private xserverPromise: Promise<XServer> | undefined;
   private xserverInstance: XServer | undefined;
   private _displayEpoch = 0;
+  private _stopEpoch = 0;
+  private restartDisplayPromise: Promise<void> | undefined;
+  private restartDisplayStopEpoch = -1;
   private stopped = false;
 
   private constructor(
@@ -180,6 +183,7 @@ export class ContainerRuntime {
   /** Stops the guest X server cleanly (returning it to idle) without stopping the Linux VM. */
   async stopDisplay(): Promise<void> {
     this._displayEpoch++;
+    this._stopEpoch++;
     if (this.xserverInstance) {
       await this.xserverInstance.stop();
     } else if (this.xserverPromise) {
@@ -187,17 +191,28 @@ export class ContainerRuntime {
     }
   }
 
-  /** Cleanly stops and restarts the guest X server. */
-  async restartDisplay(): Promise<void> {
-    if (!this.hasDisplay) throw new Error("This runtime has no display.");
-    if (this.stopped) throw new Error("Container runtime has stopped.");
-    const restartEpoch = ++this._displayEpoch;
-    const x = await this.xserver();
-    if (this.stopped) throw new Error("Container runtime has stopped.");
-    if (this._displayEpoch !== restartEpoch) {
-      throw new DOMException("Display restart cancelled by stop", "AbortError");
+  /** Cleanly stops and restarts the guest X server, coalescing overlapping restart calls. */
+  restartDisplay(): Promise<void> {
+    if (!this.hasDisplay) return Promise.reject(new Error("This runtime has no display."));
+    if (this.stopped) return Promise.reject(new Error("Container runtime has stopped."));
+    if (this.restartDisplayPromise && this.restartDisplayStopEpoch === this._stopEpoch) {
+      return this.restartDisplayPromise;
     }
-    await x.restart();
+    const myStopEpoch = this._stopEpoch;
+    this._displayEpoch++;
+    const run = (async () => {
+      const x = await this.xserver();
+      if (this.stopped) throw new Error("Container runtime has stopped.");
+      if (this._stopEpoch !== myStopEpoch) {
+        throw new DOMException("Display restart cancelled by stop", "AbortError");
+      }
+      await x.restart();
+    })().finally(() => {
+      if (this.restartDisplayPromise === run) this.restartDisplayPromise = undefined;
+    });
+    this.restartDisplayStopEpoch = myStopEpoch;
+    this.restartDisplayPromise = run;
+    return run;
   }
 
   private env(forceDisplay = false): Record<string, string> {
@@ -691,6 +706,7 @@ export class ContainerRuntime {
   async stop(): Promise<void> {
     this.stopped = true;
     this._displayEpoch++;
+    this._stopEpoch++;
     if (this.xserverInstance) {
       await this.xserverInstance.dispose().catch(() => {});
     } else if (this.xserverPromise) {

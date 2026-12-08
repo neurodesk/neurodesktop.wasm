@@ -360,3 +360,28 @@ test("Wave V Track 1: reconnect() revalidates raw key absence when supersededIds
     sB.close();
   }
 });
+
+test("Wave V Track 1 Round 4: LazyLocalMounts.ensureLoaded retries cleanly after synchronous loader throw", async () => {
+  let calls = 0;
+  const lazy = new LazyLocalMounts(
+    { workspace: new Workspace(new LocalMemoryFs()) },
+    {
+      loader: () => {
+        calls++;
+        if (calls === 1) throw new Error("sync loader boom");
+        return import("../../src/storage/local-mounts.ts");
+      },
+      probe: async () => false,
+      dbName: `wave-v-sync-loader-${Date.now()}`,
+    },
+  );
+  try {
+    await assert.rejects(() => lazy.ensureLoaded(), /sync loader boom/);
+    assert.equal(calls, 1);
+    const mgr = await lazy.ensureLoaded();
+    assert.equal(calls, 2, "second ensureLoaded() must retry after synchronous throw");
+    assert.ok(mgr);
+  } finally {
+    lazy.dispose();
+  }
+});

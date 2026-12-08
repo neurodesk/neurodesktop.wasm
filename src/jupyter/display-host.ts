@@ -5,7 +5,7 @@ import { displayView, type DisplayView } from "../app/display-tab.ts";
 
 export interface JupyterDisplayHost {
   isOpen(): boolean;
-  openForRuntime(runtime: ContainerRuntime): Promise<{ state: string; imageMiB: number }>;
+  openForRuntime(runtime: ContainerRuntime, expectedEpoch?: number): Promise<{ state: string; imageMiB: number }>;
   openWithMock(vm: WorkerKernel, x: XServer): void;
   launchApp(runtime: ContainerRuntime, build: string, exec: string, args: string[]): Promise<{ started: boolean }>;
   stopDisplay(runtime?: ContainerRuntime): Promise<void>;
@@ -132,11 +132,18 @@ export function createJupyterDisplayHost(options: {
       mountView(vm, x);
     },
 
-    async openForRuntime(runtime: ContainerRuntime): Promise<{ state: string; imageMiB: number }> {
+    async openForRuntime(
+      runtime: ContainerRuntime,
+      expectedEpoch?: number,
+    ): Promise<{ state: string; imageMiB: number }> {
       if (!runtime.hasDisplay) {
         throw new Error("Display is disabled for this session (remove ?gui=0 to enable X11).");
       }
+      const startEpoch = expectedEpoch ?? runtime.displayEpoch;
       const x = await runtime.xserver();
+      if (runtime.displayEpoch !== startEpoch) {
+        throw new DOMException("Display was stopped or restarted during startup.", "AbortError");
+      }
       if (!view || activeRuntime !== runtime) {
         activeRuntime = runtime;
         mountView(runtime.kernel as WorkerKernel, x, {
@@ -148,8 +155,14 @@ export function createJupyterDisplayHost(options: {
       }
       if (!x.running) {
         view?.status("Starting the X server…");
-        await x.start();
-        view?.status("");
+        try {
+          await x.start();
+        } finally {
+          view?.status("");
+        }
+        if (runtime.displayEpoch !== startEpoch) {
+          throw new DOMException("Display was stopped or restarted during startup.", "AbortError");
+        }
       }
       view?.refreshStatus();
       return { state: x.state, imageMiB: x.imageMiB() };
@@ -161,8 +174,11 @@ export function createJupyterDisplayHost(options: {
       exec: string,
       args: string[],
     ): Promise<{ started: boolean }> {
-      await this.openForRuntime(runtime);
       const launchEpoch = runtime.displayEpoch;
+      await this.openForRuntime(runtime, launchEpoch);
+      if (runtime.displayEpoch !== launchEpoch) {
+        throw new DOMException("Display was stopped or restarted during app launch.", "AbortError");
+      }
       view?.status(`Starting ${exec}…`);
       const { exited } = await runtime.launch(build, exec, args);
       void exited.then(

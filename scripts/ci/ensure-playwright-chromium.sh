@@ -86,7 +86,13 @@ ensure_chromium_binary() {
 # `__FALLBACK__` when dry-run output cannot be parsed.
 parse_missing_apt_packages() {
   local dry_out="$1"
-  local dry_rc="$2"
+  local dry_rc="${2:-0}"
+
+  # If GNU timeout killed the dry-run (124/137), output may be truncated — never install a partial list.
+  if [[ "$dry_rc" -eq 124 || "$dry_rc" -eq 137 ]]; then
+    echo "__FALLBACK__"
+    return 0
+  fi
 
   if printf '%s\n' "$dry_out" | grep -qi "All system dependencies are installed"; then
     return 0
@@ -100,9 +106,13 @@ parse_missing_apt_packages() {
     #   Missing system dependencies (N):
     #     pkg-a
     #     pkg-b
-    local in_section=0 line
+    local in_section=0 expected_count="" line
     while IFS= read -r line; do
-      if [[ "$line" =~ [Mm]issing[[:space:]]+system[[:space:]]+dependencies ]]; then
+      if [[ "$line" =~ [Mm]issing[[:space:]]+system[[:space:]]+dependencies[[:space:]]*\(([0-9]+)\) ]]; then
+        in_section=1
+        expected_count="${BASH_REMATCH[1]}"
+        continue
+      elif [[ "$line" =~ [Mm]issing[[:space:]]+system[[:space:]]+dependencies ]]; then
         in_section=1
         continue
       fi
@@ -114,16 +124,24 @@ parse_missing_apt_packages() {
         fi
       fi
     done <<< "$dry_out"
+    if [[ -n "$expected_count" && "${#pkgs[@]}" -ne "$expected_count" ]]; then
+      echo "__FALLBACK__"
+      return 0
+    fi
   else
     # Legacy Playwright prints an `apt-get install -y --no-install-recommends ...` command line
-    # (often wrapped in quotes so the last package ends with `"`). Only scan tokens AFTER `install`
-    # so preceding `apt-get update &&` tokens are never misread as package names.
+    # (often wrapped in quotes so the last package ends with `"`). Require a word boundary after
+    # `install` and split via `read -ra` so glob characters never expand and tokens like
+    # `apt-get installation failed` are rejected cleanly.
     local install_lines line after_install
-    install_lines="$(printf '%s\n' "$dry_out" | grep -E 'apt-get[[:space:]]+install' || true)"
+    local -a toks=()
+    install_lines="$(printf '%s\n' "$dry_out" | grep -E 'apt-get[[:space:]]+install([[:space:]]|$)' || true)"
     if [[ -n "$install_lines" ]]; then
       while IFS= read -r line; do
-        after_install="$(printf '%s' "$line" | sed -E 's/^.*apt-get[[:space:]]+install//')"
-        for tok in $after_install; do
+        after_install="$(printf '%s' "$line" | sed -E 's/^.*apt-get[[:space:]]+install([[:space:]]+|$)//')"
+        toks=()
+        read -r -a toks <<< "$after_install" || true
+        for tok in "${toks[@]}"; do
           stripped="${tok#\"}"
           stripped="${stripped#\'}"
           stripped="${stripped%\"}"

@@ -142,6 +142,7 @@ export class LazyLocalMounts implements LocalMountsLike {
     }
     if (this.instance) return this.instance;
     if (!this.loadPromise) {
+      let failed = false;
       let tracked!: Promise<InstanceType<LocalMountsModule["LocalMounts"]>>;
       tracked = (async () => {
         try {
@@ -171,12 +172,14 @@ export class LazyLocalMounts implements LocalMountsLike {
           }
           return mgr;
         } catch (err) {
+          failed = true;
           // Clear single-flight promise on import error so subsequent attempts retry cleanly.
           if (this.loadPromise === tracked) this.loadPromise = undefined;
           throw err;
         }
       })();
-      this.loadPromise = tracked;
+      if (!failed) this.loadPromise = tracked;
+      return await tracked;
     }
     return await this.loadPromise;
   }

@@ -266,6 +266,8 @@ export class XServer {
   private stopSeq = 0;
   private startPromise: Promise<void> | undefined;
   private stopPromise: Promise<void> | undefined;
+  private restartPromise: Promise<void> | undefined;
+  private restartStopSeq = -1;
   private image: RangeFileFs | undefined;
   private mountedImage: Mount | undefined;
   private readonly root = `${X_SHARE}/root`;
@@ -618,25 +620,42 @@ export class XServer {
     return run;
   }
 
+  /** True when the desktop image mount is still attached (e.g. after a busy unmount failure). */
+  get hasActiveMount(): boolean {
+    const mount = this.mountedImage ?? this.vm.mounts?.get(`${X_SHARE}/image`);
+    return Boolean(mount?.mounted);
+  }
+
   /** Cleanly stops the X server (if running or starting) and starts a fresh session. */
-  async restart(): Promise<void> {
+  restart(): Promise<void> {
     if (this._state === "stopped" || this.lifetime.signal.aborted) {
-      throw new Error("The X server has been stopped.");
+      return Promise.reject(new Error("The X server has been stopped."));
+    }
+    if (this.restartPromise && this.restartStopSeq === this.stopSeq) {
+      return this.restartPromise;
     }
     const myStopSeq = this.stopSeq;
-    await this.stopInternal();
-    if (this.lifetime.signal.aborted || this.state === "stopped") {
-      throw new Error("The X server has been stopped.");
-    }
-    if (this.stopSeq !== myStopSeq) {
-      throw new DOMException("X server restart cancelled by stop", "AbortError");
-    }
-    await this.start();
+    const run = (async () => {
+      await this.stopInternal();
+      if (this.lifetime.signal.aborted || this.state === "stopped") {
+        throw new Error("The X server has been stopped.");
+      }
+      if (this.stopSeq !== myStopSeq) {
+        throw new DOMException("X server restart cancelled by stop", "AbortError");
+      }
+      await this.start();
+    })().finally(() => {
+      if (this.restartPromise === run) this.restartPromise = undefined;
+    });
+    this.restartStopSeq = myStopSeq;
+    this.restartPromise = run;
+    return run;
   }
 
   /** Stops the X server permanently, aborting any in-flight startup and releasing all resources. */
   async dispose(): Promise<void> {
     if (this._state === "stopped") return;
+    this.stopSeq++;
     this.setState("stopped");
     this.bootController?.abort(new DOMException("X server disposed", "AbortError"));
     this.lifetime.abort(new DOMException("X server disposed", "AbortError"));

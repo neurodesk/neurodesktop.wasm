@@ -214,6 +214,7 @@ test("Wave V Track 4 Round 2 hardening: stop->start->stop never boots X, busy un
   await assert.rejects(() => x2.stop(), /still busy/i, "stop() must surface failure if image mount remains busy");
   assert.equal(x2.state, "idle", "state must drop to idle after guest Xorg/Openbox teardown even if unmount throws");
   assert.equal(x2.running, false, "running must be false after guest Xorg/Openbox teardown even if unmount throws");
+  assert.equal(x2.hasActiveMount, true, "hasActiveMount must remain true after busy unmount so UI keeps Stop enabled for retry");
   await x2.dispose();
 
   // 3. restart() followed by stop() during teardown must abort cleanly and never boot X.
@@ -328,4 +329,103 @@ test("Wave V Track 4 Round 3: launch() and restartDisplay() never call x.start()
   assert.equal(startCalls, 0, "launch() must not call x.start() after stopDisplay() incremented displayEpoch");
   assert.equal(restartCalls, 0, "restartDisplay() must not call x.restart() after stopDisplay() incremented displayEpoch");
   assert.equal(stopCalls, 1, "stopDisplay() must still stop the resolved XServer");
+});
+
+test("Wave V Track 4 Round 4: overlapping restart() and restartDisplay() coalesce without cancelling each other, and stop->restart succeeds", async () => {
+  const image = makeStampedImage(4096, VALID_ID);
+  const mockFetch: typeof fetch = async (input) => {
+    const url = String(input);
+    if (url.endsWith("/desktop-boot.json")) {
+      return new Response(JSON.stringify({ version: 2, imageId: VALID_ID, size: 4096 }), { status: 200 });
+    }
+    return rangeResponse(image, 0, 327);
+  };
+
+  let releaseBoot!: () => void;
+  let bootEntered!: () => void;
+  let bootGate = new Promise<void>((r) => { releaseBoot = r; });
+  let bootStarted = new Promise<void>((r) => { bootEntered = r; });
+  let pauseNextBoot = false;
+  let bootCalls = 0;
+
+  const vm = {
+    async mount(path: string): Promise<Mount> {
+      let mounted = true;
+      return {
+        path,
+        get mounted() { return mounted; },
+        stats: { requests: 0, errors: 0, bytesRead: 0, bytesWritten: 0 },
+        async unmount() { mounted = false; },
+      };
+    },
+    async exec(cmd: string, args: string[]) {
+      if (cmd === "/bin/sh" && (args[1] ?? "").includes("neurodesk-kms.conf")) {
+        bootCalls++;
+        if (pauseNextBoot) {
+          pauseNextBoot = false;
+          bootEntered();
+          await bootGate;
+        }
+      }
+      return { exitCode: 0, stdout: "", stderr: "" };
+    },
+  } as unknown as KernelHandle;
+
+  const x = new XServer(vm, { images: ["https://pages.example/images/"], fetch: mockFetch });
+  await x.start();
+  assert.equal(bootCalls, 1);
+
+  // Overlapping XServer.restart() arriving while first restart is in its start() phase must coalesce!
+  pauseNextBoot = true;
+  const r1 = x.restart();
+  await bootStarted;
+  const r2 = x.restart();
+  releaseBoot();
+  await Promise.all([r1, r2]);
+  assert.equal(bootCalls, 2, "overlapping XServer.restart() calls must coalesce into a single boot");
+  assert.equal(x.running, true);
+  await x.dispose();
+
+  // Overlapping ContainerRuntime.restartDisplay() while awaiting xserver() must coalesce (0 rejections),
+  // while restartDisplay() -> stopDisplay() -> restartDisplay() cancels the first and runs the second.
+  let rtRestartCalls = 0;
+  let rtStopCalls = 0;
+  const fakeX = {
+    running: false,
+    async restart() { rtRestartCalls++; this.running = true; },
+    async stop() { rtStopCalls++; this.running = false; },
+  };
+  let resolveX!: (v: typeof fakeX) => void;
+  const xGate = new Promise<typeof fakeX>((r) => { resolveX = r; });
+  const rt = Object.assign(Object.create(ContainerRuntime.prototype), {
+    hasDisplay: true,
+    stopped: false,
+    _displayEpoch: 0,
+    _stopEpoch: 0,
+    restartDisplayPromise: undefined,
+    restartDisplayStopEpoch: -1,
+    xserverInstance: undefined,
+    xserverPromise: xGate,
+    xserver: () => xGate,
+  }) as ContainerRuntime;
+
+  const rd1 = rt.restartDisplay();
+  const rd2 = rt.restartDisplay();
+  resolveX(fakeX);
+  await Promise.all([rd1, rd2]);
+  assert.equal(rtRestartCalls, 1, "overlapping restartDisplay() calls must coalesce into one x.restart()");
+
+  // Now test restartDisplay() -> stopDisplay() -> restartDisplay() while xserver() is pending:
+  let resolveX2!: (v: typeof fakeX) => void;
+  const xGate2 = new Promise<typeof fakeX>((r) => { resolveX2 = r; });
+  Object.assign(rt, { xserverInstance: undefined, xserverPromise: xGate2, xserver: () => xGate2 });
+  const cancelledRestart = rt.restartDisplay();
+  const stopP = rt.stopDisplay();
+  const freshRestart = rt.restartDisplay();
+  resolveX2(fakeX);
+  await stopP;
+  await assert.rejects(() => cancelledRestart, /cancelled|AbortError/i);
+  await freshRestart;
+  assert.equal(rtStopCalls, 1);
+  assert.equal(rtRestartCalls, 2, "fresh restartDisplay() after stopDisplay() must succeed");
 });

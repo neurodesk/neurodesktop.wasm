@@ -4,7 +4,7 @@ import sqliteWasm from "sql.js/dist/sql-wasm.wasm?url";
 import type { WorkerKernel } from "unkernel/web";
 import { LocalMemoryFs } from "../storage/memory-fs.ts";
 import { LocalMounts } from "../storage/local-mounts.ts";
-import { ContainerRuntime, type Build } from "../container/runtime.ts";
+import { ContainerRuntime, type Build, type RunResult } from "../container/runtime.ts";
 import { Explorer } from "./explorer.ts";
 import { formatSize, Workspace } from "./files.ts";
 import { toolForm, toolForms, type ToolForm } from "./form.ts";
@@ -411,16 +411,22 @@ async function openDisplay(): Promise<DisplayView | undefined> {
 
 async function startDisplay(): Promise<void> {
   if (!runtime?.hasDisplay) return;
+  const currentRuntime = runtime;
+  const startEpoch = currentRuntime.displayEpoch;
   let view: DisplayView | undefined;
   try {
     view = await openDisplay();
-    if (!view || !runtime?.hasDisplay) return;
-    const x = await runtime.xserver();
+    if (!view || runtime !== currentRuntime || !currentRuntime.hasDisplay) return;
+    if (currentRuntime.displayEpoch !== startEpoch) return;
+    const x = await currentRuntime.xserver();
+    if (currentRuntime.displayEpoch !== startEpoch) return;
     if (x.running) return;
     view.status("Starting the X server…");
     await x.start();
+    if (currentRuntime.displayEpoch !== startEpoch) return;
     view.status("");
   } catch (error) {
+    if (currentRuntime.displayEpoch !== startEpoch) return;
     const msg = errorText(error);
     view?.status(`The X server failed: ${msg}`);
     if (!view) toast(`The X server failed: ${msg}`);
@@ -437,17 +443,34 @@ async function launchApp(build: string, label: string, exec: string, args: strin
   try {
     view = await openDisplay();
     if (runtime !== currentRuntime || !currentRuntime.hasDisplay) return;
+    if (currentRuntime.displayEpoch !== launchEpoch) return;
     const x = await currentRuntime.xserver();
+    if (currentRuntime.displayEpoch !== launchEpoch) return;
     view?.status(x.running ? `Starting ${label}…` : "Starting the X server…");
     const started = currentRuntime.launch(build, exec, args);
-    void x.start().then(() => {
+    const updateStartingStatus = () => {
       if (!settled && currentRuntime.displayEpoch === launchEpoch) {
         view?.status(
           `Starting ${label}… The first start downloads it from CVMFS (see the counter at the top): large apps such as FSLeyes take 10 minutes or more.`,
         );
       }
-    }, () => {});
-    const { exited } = await started;
+    };
+    const unsubState = x.onStateChange((state) => {
+      if (state === "running") {
+        unsubState();
+        updateStartingStatus();
+      }
+    });
+    if (x.running) {
+      unsubState();
+      updateStartingStatus();
+    }
+    let exited: Promise<RunResult>;
+    try {
+      ({ exited } = await started);
+    } finally {
+      unsubState();
+    }
     void exited.then((result) => {
       settled = true;
       if (currentRuntime.displayEpoch !== launchEpoch) return;
