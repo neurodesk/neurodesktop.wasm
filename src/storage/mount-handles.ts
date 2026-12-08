@@ -78,6 +78,11 @@ export interface MountHandleStore {
    * matches `handle` within the store's mutation lock (preventing rebind races during `isSameEntry`).
    */
   getIfMatches?(id: string, handle: FileSystemDirectoryHandle): Promise<SavedMountRecord | undefined>;
+  /**
+   * Serialized raw key-presence check (including malformed rows) under the store lock.
+   * Used by `forget()` before following a `supersededIds` redirect.
+   */
+  hasKey?(id: string): Promise<boolean>;
   onExternalChange(listener: () => void): () => void;
   close(): void;
 }
@@ -270,6 +275,10 @@ export class MemoryMountHandleStore implements MountHandleStore {
     });
   }
 
+  async hasKey(id: string): Promise<boolean> {
+    return await serializeKeyed(this.queues, "mem", async () => this.records.has(id));
+  }
+
   onExternalChange(_listener: () => void): () => void {
     return () => {};
   }
@@ -401,16 +410,21 @@ export class IdbMountHandleStore implements MountHandleStore {
     return this.dbPromise;
   }
 
-  private async readDurableAll(): Promise<{ ok: boolean; records: SavedMountRecord[] }> {
-    if (typeof indexedDB === "undefined") return { ok: false, records: [] };
+  private async readDurableAll(): Promise<{ ok: boolean; records: SavedMountRecord[]; rawKeys: Set<string> }> {
+    if (typeof indexedDB === "undefined") return { ok: false, records: [], rawKeys: new Set() };
     try {
       const db = await this.openDb();
       const tx = db.transaction(STORE_NAME, "readonly");
-      const raw = await requestToPromise<unknown[]>(tx.objectStore(STORE_NAME).getAll());
+      const store = tx.objectStore(STORE_NAME);
+      const [raw, keys] = await Promise.all([
+        requestToPromise<unknown[]>(store.getAll()),
+        requestToPromise<IDBValidKey[]>(store.getAllKeys()),
+      ]);
       await txDone(tx);
-      return { ok: true, records: raw.filter(isValidStoredRecord).map((r) => ({ ...r })) };
+      const rawKeys = new Set<string>(keys.filter((k): k is string => typeof k === "string"));
+      return { ok: true, records: raw.filter(isValidStoredRecord).map((r) => ({ ...r })), rawKeys };
     } catch {
-      return { ok: false, records: [] };
+      return { ok: false, records: [], rawKeys: new Set() };
     }
   }
 
@@ -576,11 +590,12 @@ export class IdbMountHandleStore implements MountHandleStore {
           durableMatches.push(existing);
         }
       }
-      const durableIds = new Set(durable.records.map((r) => r.id));
+      // Use raw IndexedDB key presence (including malformed rows) to establish durable absence.
+      const durableKeys = durable.rawKeys;
       if (durableMatches.length > 0) {
         durableMatches.sort((a, b) => a.savedAt - b.savedAt || a.id.localeCompare(b.id));
         const canon = durableMatches[0];
-        const expectedIdAbsent = Boolean(expectedId && expectedId !== canon.id && !durableIds.has(expectedId));
+        const expectedIdAbsent = Boolean(expectedId && expectedId !== canon.id && !durableKeys.has(expectedId));
         if (expectedId && expectedId !== canon.id && this.ephemeralOnlyIds.has(expectedId)) {
           // Always clear local ephemeral entry (whether superseded or shadowed by a peer durable row).
           this.ephemeral.delete(expectedId);
@@ -595,11 +610,11 @@ export class IdbMountHandleStore implements MountHandleStore {
       }
 
       // No durable record matches this folder. Attempt to durably register it under
-      // expectedId (if unused by another durable record) while this tab holds the write
+      // expectedId (if unused by another durable key) while this tab holds the write
       // lock so all tabs share one durable lock ID. Only non-cloneable handles
       // (DataCloneError, e.g. mock handles in tests/E2E) may fall back to ephemeral.
       const now = Date.now();
-      const id = expectedId && !durableIds.has(expectedId) ? expectedId : generateRecordId();
+      const id = expectedId && !durableKeys.has(expectedId) ? expectedId : generateRecordId();
       const next: SavedMountRecord = {
         id,
         alias: input.alias,
@@ -710,6 +725,22 @@ export class IdbMountHandleStore implements MountHandleStore {
       if (!rec) return undefined;
       if (!(await handlesMatch(handle, rec.handle))) return undefined;
       return rec;
+    });
+  }
+
+  async hasKey(id: string): Promise<boolean> {
+    return await withCrossTabDbLock(this.dbName, async () => {
+      if (typeof indexedDB === "undefined") {
+        return this.ephemeral.has(id);
+      }
+      const db = await this.openDb();
+      const tx = db.transaction(STORE_NAME, "readonly");
+      const existingKey = await requestToPromise<IDBValidKey | undefined>(
+        tx.objectStore(STORE_NAME).getKey(id),
+      );
+      await txDone(tx);
+      if (existingKey !== undefined) return true;
+      return this.ephemeralOnlyIds.has(id) && this.ephemeral.has(id);
     });
   }
 

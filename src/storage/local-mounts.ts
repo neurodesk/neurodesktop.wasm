@@ -891,12 +891,46 @@ export class LocalMounts {
   }
 
   /**
+   * Resolves a `supersededIds` chain for `forget()`, revalidating raw key absence in the
+   * store at every hop so a peer reusing an old ID (or a malformed row at that key) is
+   * never bypassed in favor of a different folder's canonical record.
+   */
+  private async resolveForgetTarget(savedId: string): Promise<{ targetId: string; visited: string[] }> {
+    let cur = savedId;
+    const visited: string[] = [];
+    const seen = new Set<string>();
+    while (this.supersededIds.has(cur) && !seen.has(cur)) {
+      let existsInStore = true;
+      try {
+        if (typeof this.handleStore.hasKey === "function") {
+          existsInStore = await this.handleStore.hasKey(cur);
+        } else {
+          existsInStore = Boolean(await this.handleStore.get(cur));
+        }
+      } catch {
+        // Fail closed: if durable absence cannot be confirmed, stay on `cur`.
+        existsInStore = true;
+      }
+      if (existsInStore) {
+        this.supersededIds.delete(cur);
+        break;
+      }
+      seen.add(cur);
+      visited.push(cur);
+      cur = this.supersededIds.get(cur)!;
+    }
+    return { targetId: cur, visited };
+  }
+
+  /**
    * Unmounts every active alias for `savedId` and deletes the remembered IndexedDB handle record.
    * Refuses deletion if another tab actively holds read-write access to `savedId`, and propagates
    * durable storage errors instead of reporting a false success. Never touches host files on disk.
    */
   async forget(savedId: string): Promise<void> {
-    let currentId = this.resolveCanonicalSavedId(savedId);
+    const initial = await this.resolveForgetTarget(savedId);
+    let currentId = initial.targetId;
+    const visitedRedirects = new Set<string>(initial.visited);
     for (let hop = 0; hop < 4; hop++) {
       this.savedIdEpochs.set(currentId, (this.savedIdEpochs.get(currentId) ?? 0) + 1);
       if (savedId !== currentId) {
@@ -906,20 +940,20 @@ export class LocalMounts {
       let redirectedTo: string | undefined;
       try {
         await this.serializeSavedId(currentId, async () => {
+          const matchIds = new Set<string>([currentId, ...visitedRedirects]);
           const activeAliases = Array.from(this.records.entries())
-            .filter(([, rec]) => rec.info.savedId === currentId || rec.info.savedId === savedId)
+            .filter(([, rec]) => Boolean(rec.info.savedId && matchIds.has(rec.info.savedId)))
             .map(([alias]) => alias);
-          const matchIds = new Set<string>([currentId, savedId]);
           for (const alias of activeAliases) {
             await this.unmountInternal(alias, matchIds);
           }
           // If an in-flight allowWrites or mountHandle("readwrite") superseded currentId
-          // (confirmed absent from durable storage) with a canonical durable ID while
-          // unmount() waited on serializeAlias, re-run Forget against the canonical ID
-          // outside this savedId queue. Never redirect away from a live rebound durable ID.
-          const resolvedNow = this.resolveCanonicalSavedId(currentId);
-          if (resolvedNow !== currentId) {
-            redirectedTo = resolvedNow;
+          // while unmount() waited on serializeAlias, revalidate raw key absence before
+          // following the redirect outside this savedId queue.
+          const afterUnmount = await this.resolveForgetTarget(currentId);
+          for (const v of afterUnmount.visited) visitedRedirects.add(v);
+          if (afterUnmount.targetId !== currentId) {
+            redirectedTo = afterUnmount.targetId;
             return;
           }
           const rem = this.remembered.get(currentId) ?? this.remembered.get(savedId);
@@ -933,9 +967,9 @@ export class LocalMounts {
             );
           }
           this.remembered.delete(currentId);
-          if (savedId !== currentId) {
-            this.remembered.delete(savedId);
-            this.supersededIds.delete(savedId);
+          for (const oldId of visitedRedirects) {
+            this.remembered.delete(oldId);
+            this.supersededIds.delete(oldId);
           }
           this.emit({ type: "forget", name: labelName, savedId: currentId });
         });

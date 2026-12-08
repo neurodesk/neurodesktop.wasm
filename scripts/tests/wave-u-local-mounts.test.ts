@@ -1317,4 +1317,91 @@ test("Wave U Track 1 Round 7 hardening: concurrent Forget on rebound ID, stale e
   assert.equal(tab4.get(mSibB.name)?.savedId, canon2.id, "upgraded sibling must keep its newer canonical savedId");
   assert.equal(tab4.get(mSibB.name)?.access, "readwrite");
   tab4.dispose();
+
+  // 5. Peer reuses oldId while adoptCanonicalSavedId awaits sibling handlesMatch:
+  //    subsequent forget(oldId) revalidates raw key presence, drops the stale redirect,
+  //    deletes ONLY oldId (replacement), and preserves the original canonical mount & record.
+  const db5 = `wave-u-r8-reuse-adopt-${Date.now()}`;
+  const s5A = new IdbMountHandleStore(db5);
+  const s5B = new IdbMountHandleStore(db5);
+  const origTag5 = "r8-orig-5";
+  const replTag5 = "r8-repl-5";
+  const cloneOrig5 = { kind: "directory", name: "orig5", __tag: origTag5 } as unknown as FileSystemDirectoryHandle;
+  const cloneRepl5 = { kind: "directory", name: "repl5", __tag: replTag5 } as unknown as FileSystemDirectoryHandle;
+  const dir5A = makeFakeDirHandle({ name: "orig5", id: origTag5, readPerm: "granted" });
+  const dir5Sib = makeFakeDirHandle({ name: "orig5", id: origTag5, readPerm: "granted" });
+  let releaseAdopt5!: () => void;
+  let adopt5Entered!: () => void;
+  const adopt5Gate = new Promise<void>((r) => {
+    releaseAdopt5 = r;
+  });
+  const adopt5Started = new Promise<void>((r) => {
+    adopt5Entered = r;
+  });
+  let pauseAdopt5 = false;
+  (dir5A.handle as unknown as Record<string, unknown>).isSameEntry = async (other: unknown) =>
+    Boolean(other && typeof other === "object" && ((other as { __tag?: string }).__tag === origTag5 || (other as { __fakeId?: string }).__fakeId === origTag5));
+  (dir5Sib.handle as unknown as Record<string, unknown>).isSameEntry = async (other: unknown) => {
+    if (pauseAdopt5 && other === dir5A.handle) {
+      pauseAdopt5 = false;
+      adopt5Entered();
+      await adopt5Gate;
+    }
+    return Boolean(other && typeof other === "object" && ((other as { __tag?: string }).__tag === origTag5 || (other as { __fakeId?: string }).__fakeId === origTag5));
+  };
+  const tab5 = new LocalMounts({ workspace: new Workspace(new LocalMemoryFs()), handleStore: s5A });
+  const m5A = await tab5.mountHandle(dir5A.handle, "read");
+  const m5Sib = await tab5.mountHandle(dir5Sib.handle, "read");
+  const oldId5 = m5A.savedId!;
+  assert.equal(m5Sib.savedId, oldId5);
+  // Peer creates durable canonical record for orig5:
+  const durOrig5 = await s5B.upsert({ alias: "orig5", label: "orig5", handle: cloneOrig5 });
+  // Start allowWrites on m5A -> verifies oldId5 absent, then pauses during sibling handlesMatch:
+  pauseAdopt5 = true;
+  const up5P = tab5.allowWrites(m5A.name);
+  await adopt5Started;
+  // Peer reuses oldId5 for a DIFFERENT replacement folder while adoption is paused:
+  await s5B.upsert({ alias: "repl5", label: "repl5", handle: cloneRepl5, existingId: oldId5 });
+  releaseAdopt5();
+  await up5P;
+  // Forget(oldId5) must revalidate raw key presence, delete oldId5 (replacement), and preserve durOrig5!
+  await tab5.forget(oldId5);
+  assert.equal(await s5B.get(oldId5), undefined, "reused replacement record at oldId5 must be deleted");
+  assert.ok(await s5B.get(durOrig5.id), "original canonical record must remain intact");
+  assert.ok(tab5.get(m5A.name), "original mount must remain attached");
+  tab5.dispose();
+  s5A.close();
+  s5B.close();
+
+  // 6. Malformed IndexedDB row at oldId is treated as a present raw key (NOT absent),
+  //    so Forget(oldId) deletes the malformed key and preserves the valid canonical record.
+  const db6 = `wave-u-r8-malformed-key-${Date.now()}`;
+  const s6A = new IdbMountHandleStore(db6);
+  const s6B = new IdbMountHandleStore(db6);
+  const tag6 = "r8-malformed-tag";
+  const clone6 = { kind: "directory", name: "valid6", __tag: tag6 } as unknown as FileSystemDirectoryHandle;
+  const dir6 = makeFakeDirHandle({ name: "valid6", id: tag6, readPerm: "granted" });
+  (dir6.handle as unknown as Record<string, unknown>).isSameEntry = async (other: unknown) =>
+    Boolean(other && typeof other === "object" && ((other as { __tag?: string }).__tag === tag6 || (other as { __fakeId?: string }).__fakeId === tag6));
+  const tab6 = new LocalMounts({ workspace: new Workspace(new LocalMemoryFs()), handleStore: s6A });
+  const m6 = await tab6.mountHandle(dir6.handle, "read");
+  const malformedId6 = m6.savedId!;
+  // Write a malformed row directly at malformedId6 AND a valid durable record for valid6:
+  const dbHandle6 = await (s6B as unknown as { openDb: () => Promise<IDBDatabase> }).openDb();
+  await new Promise<void>((resolve, reject) => {
+    const tx = dbHandle6.transaction("handles", "readwrite");
+    tx.objectStore("handles").put({ id: malformedId6, corrupted: true });
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error);
+  });
+  const durValid6 = await s6B.upsert({ alias: "valid6", label: "valid6", handle: clone6 });
+  await tab6.allowWrites(m6.name);
+  assert.equal(tab6.get(m6.name)?.savedId, durValid6.id);
+  // Forget(malformedId6) must delete the malformed key and NOT redirect to durValid6!
+  await tab6.forget(malformedId6);
+  assert.equal(await s6B.hasKey(malformedId6), false, "malformed key must be deleted");
+  assert.ok(await s6B.get(durValid6.id), "valid canonical record must remain intact");
+  tab6.dispose();
+  s6A.close();
+  s6B.close();
 });
