@@ -434,33 +434,48 @@ export async function readGzipHeaderBytes(
   return head;
 }
 
+function isBlobLike(input: Uint8Array | Blob): input is Blob {
+  return (
+    !ArrayBuffer.isView(input) &&
+    typeof (input as Blob).slice === "function" &&
+    typeof (input as Blob).arrayBuffer === "function"
+  );
+}
+
 export async function extractNiftiMetadata(
-  bytes: Uint8Array,
+  input: Uint8Array | Blob,
   useQFormNotSForm: boolean,
 ): Promise<{ scaling?: IntensityScaling; effectiveXformCode?: number; rawHeader348?: Uint8Array }> {
   try {
     let head: Uint8Array | undefined;
-    if (bytes.byteLength >= 2 && bytes[0] === 0x1f && bytes[1] === 0x8b) {
+    if (isBlobLike(input)) {
+      const magic = new Uint8Array(await input.slice(0, Math.min(2, input.size)).arrayBuffer());
+      if (magic.byteLength >= 2 && magic[0] === 0x1f && magic[1] === 0x8b) {
+        head = await readGzipHeaderBytes(input.stream() as unknown as ReadableStream<Uint8Array<ArrayBuffer>>);
+      } else {
+        head = new Uint8Array(await input.slice(0, Math.min(input.size, 540)).arrayBuffer());
+      }
+    } else if (input.byteLength >= 2 && input[0] === 0x1f && input[1] === 0x8b) {
       // Stream 16 KiB slices through DecompressionStream until 540 uncompressed header bytes
       // are produced — handles arbitrarily large RFC 1952 gzip headers with no fixed size cap
       // and without copying or decompressing the full volume.
       let pos = 0;
       const source = new ReadableStream<Uint8Array<ArrayBuffer>>({
         pull(controller) {
-          if (pos >= bytes.byteLength) {
+          if (pos >= input.byteLength) {
             controller.close();
             return;
           }
-          const end = Math.min(pos + 16384, bytes.byteLength);
+          const end = Math.min(pos + 16384, input.byteLength);
           const slice = new Uint8Array(end - pos);
-          slice.set(bytes.subarray(pos, end));
+          slice.set(input.subarray(pos, end));
           pos = end;
           controller.enqueue(slice);
         },
       });
       head = await readGzipHeaderBytes(source);
     } else {
-      head = bytes.subarray(0, Math.min(bytes.byteLength, 540));
+      head = input.subarray(0, Math.min(input.byteLength, 540));
     }
     if (!head) return {};
     // Copy 348-byte NIfTI-1 header into an independent ArrayBuffer so the full volume buffer can be GC'd.

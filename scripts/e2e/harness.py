@@ -148,6 +148,26 @@ def wait_for_niivue_frames(page: Page, expected_count: int, timeout_s: float = 3
     raise TimeoutError(f"Timed out waiting for {expected_count} ready NiiVue frame(s).")
 
 
+def wait_for_new_niivue_frame(
+    page: Page,
+    existing_frame_ids: set[int] | list[int],
+    timeout_s: float = 30.0,
+) -> Frame:
+    existing = set(existing_frame_ids)
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        for frame in page.frames:
+            if id(frame) in existing or "niivue.html" not in frame.url:
+                continue
+            try:
+                if frame.evaluate("() => Boolean(window.ndViewer && window.ndViewer.state().ready)"):
+                    return frame
+            except Exception:
+                pass
+        page.wait_for_timeout(250)
+    raise TimeoutError("Timed out waiting for a newly opened ready NiiVue frame.")
+
+
 def write_workspace_bytes(page: Page, rel_path: str, payload: bytes) -> None:
     page.evaluate(
         """async ([path, arr]) => {

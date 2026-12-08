@@ -451,9 +451,20 @@ test("Wave R: eeg-analysis & eeg-bids-ui seams (window crop/subtract, ERP slice,
   const jupPkg = JSON.parse(readFileSync(jupPkgPath, "utf8")) as { type?: string };
   assert.equal(jupPkg.type, "module");
   const jupSrcDir = resolve(process.cwd(), "jupyter/src");
+  const collectTsFiles = (dir: string, relPrefix = ""): string[] => {
+    const out: string[] = [];
+    for (const ent of readdirSync(dir, { withFileTypes: true })) {
+      const rel = relPrefix ? `${relPrefix}/${ent.name}` : ent.name;
+      if (ent.isDirectory()) {
+        out.push(...collectTsFiles(resolve(dir, ent.name), rel));
+      } else if (ent.isFile() && ent.name.endsWith(".ts")) {
+        out.push(rel);
+      }
+    }
+    return out;
+  };
   let checkedRelativeSpecifiers = 0;
-  for (const fname of readdirSync(jupSrcDir)) {
-    if (!fname.endsWith(".ts")) continue;
+  for (const fname of collectTsFiles(jupSrcDir)) {
     const fullPath = resolve(jupSrcDir, fname);
     const parsed = parseSync(fullPath, readFileSync(fullPath, "utf8"), { lang: "ts" });
     assert.deepEqual(parsed.errors, [], `Parse errors in jupyter/src/${fname}`);

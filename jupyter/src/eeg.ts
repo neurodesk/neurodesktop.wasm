@@ -19,7 +19,6 @@ import {
 } from "./eeg-bids-models.ts";
 import {
   buildChannelDerivations,
-  buildFilterChain,
   chooseWelchNperseg,
   computeErpDifference,
   computeErpTopomapGrid,
@@ -28,14 +27,11 @@ import {
   computeWelchPsd,
   ELECTRODE_2D_COORDS,
   extractBadIntervals,
-  filterContiguousFiniteRuns,
-  filterContextMarginSec,
   isBadEventLabel,
   maskSegmentsWithBadIntervals,
   MAX_ERP_EPOCHS,
   parseElectrodeLabel,
   TOPOMAP_BANDS,
-  voltageScaleToUv,
   type BadTimeInterval,
   type ChannelDerivation,
   type EegFilterConfig,
@@ -67,12 +63,10 @@ import {
   computeCarPoolIndices,
   computeConditionErpFromRecording,
   computeConditionErspFromRecording,
-  cropSegmentToWindow,
   extractJointMultiChannelErp,
-  filterSortedBidsEvents,
-  subtractSegments,
   type MappedTopoChannel,
 } from "./eeg-analysis.ts";
+import { loadEegWindow, type RenderedChannelStats } from "./eeg-window.ts";
 import {
   readBoundedBidsSidecar,
   renderBidsChannelsDrawer,
@@ -102,15 +96,6 @@ class EegModelFactory implements DocumentRegistry.IModelFactory<DocumentRegistry
   createNew(_options?: DocumentRegistry.IModelOptions): DocumentRegistry.IModel { return new DocumentModel(); }
   preferredLanguage(): string { return ""; }
   dispose(): void { this._isDisposed = true; }
-}
-
-interface RenderedChannelStats {
-  id: string;
-  label: string;
-  min: number;
-  max: number;
-  samples: number;
-  fs: number;
 }
 
 export class EegViewerWidget extends Widget {
@@ -932,6 +917,10 @@ export class EegViewerWidget extends Widget {
         this._eventsStatusEl.textContent = res.status === "conflict" ? res.message : `Save failed: ${res.message}`;
         return;
       }
+      const savedPath = res.savedPath ?? targetPath;
+      if (res.redirected && res.savedPath) {
+        this._bidsEventsPath = res.savedPath;
+      }
       this._bidsEventsExistsOnDisk = true;
       this._bidsEventsLoadState = "loaded";
       this._bidsEventsMtimeMs = res.mtimeMs;
@@ -939,10 +928,12 @@ export class EegViewerWidget extends Widget {
       if (this._bidsEventsRev === revAtSerialize) {
         model.markSaved();
         this._renderEventsEditor();
-        this._eventsStatusEl.textContent = `Saved lossless TSV to /data/${targetPath}`;
+        this._eventsStatusEl.textContent = res.redirected
+          ? `Saved copy to /data/${savedPath} (read-only mount redirected)`
+          : `Saved lossless TSV to /data/${savedPath}`;
       } else {
         this._renderEventsEditor();
-        this._eventsStatusEl.textContent = `Saved earlier revision of /data/${targetPath}; newer event edits remain unsaved.`;
+        this._eventsStatusEl.textContent = `Saved earlier revision of /data/${savedPath}; newer event edits remain unsaved.`;
       }
       this.node.dataset.eegState = JSON.stringify(this._exportState());
     } catch (err) {
@@ -1051,12 +1042,22 @@ export class EegViewerWidget extends Widget {
     }
     this._bidsEventsLoadState = "loading";
     this._bidsEventsLoadError = undefined;
-    const res = await readBoundedBidsSidecar(getBridge(), eventsPath, MAX_BIDS_EVENTS_BYTES);
+    const bridge = getBridge();
+    const mappedEvents = bridge.outputPathFor ? bridge.outputPathFor(eventsPath) : { path: eventsPath, redirected: false };
+    let effectiveEventsPath = eventsPath;
+    let res = mappedEvents.redirected
+      ? await readBoundedBidsSidecar(bridge, mappedEvents.path, MAX_BIDS_EVENTS_BYTES)
+      : await readBoundedBidsSidecar(bridge, eventsPath, MAX_BIDS_EVENTS_BYTES);
+    if (mappedEvents.redirected && res.status === "loaded") {
+      effectiveEventsPath = mappedEvents.path;
+    } else if (mappedEvents.redirected && res.status === "absent") {
+      res = await readBoundedBidsSidecar(bridge, eventsPath, MAX_BIDS_EVENTS_BYTES);
+    }
     if (gen !== this._loadGen || this.isDisposed) return;
     if (res.status === "absent") {
       this._bidsEventsLoadState = "absent";
       this._bidsEventsExistsOnDisk = false;
-      this._bidsEventsPath = eventsPath;
+      this._bidsEventsPath = mappedEvents.redirected ? mappedEvents.path : eventsPath;
       if (this._eventsEditMode && !this._bidsEventsModel) {
         this._bidsEventsModel = LosslessBidsEventsModel.createEmpty();
       }
@@ -1079,7 +1080,7 @@ export class EegViewerWidget extends Widget {
       this._bidsEventsLoadState = "loaded";
       this._bidsEvents = model.events();
       this._bidsEventsRev++;
-      this._bidsEventsPath = eventsPath;
+      this._bidsEventsPath = effectiveEventsPath;
       this._bidsEventsTruncated = !model.canSave;
       this._updateInfoBar();
       if (this._eventsEditMode) this._renderEventsEditor();
@@ -1180,12 +1181,22 @@ export class EegViewerWidget extends Widget {
     }
     this._bidsChannelsLoadState = "loading";
     this._bidsChannelsLoadError = undefined;
-    const res = await readBoundedBidsSidecar(getBridge(), channelsPath, MAX_BIDS_CHANNELS_BYTES);
+    const bridge = getBridge();
+    const mappedChannels = bridge.outputPathFor ? bridge.outputPathFor(channelsPath) : { path: channelsPath, redirected: false };
+    let effectiveChannelsPath = channelsPath;
+    let res = mappedChannels.redirected
+      ? await readBoundedBidsSidecar(bridge, mappedChannels.path, MAX_BIDS_CHANNELS_BYTES)
+      : await readBoundedBidsSidecar(bridge, channelsPath, MAX_BIDS_CHANNELS_BYTES);
+    if (mappedChannels.redirected && res.status === "loaded") {
+      effectiveChannelsPath = mappedChannels.path;
+    } else if (mappedChannels.redirected && res.status === "absent") {
+      res = await readBoundedBidsSidecar(bridge, channelsPath, MAX_BIDS_CHANNELS_BYTES);
+    }
     if (gen !== this._loadGen || this.isDisposed) return;
     if (res.status === "absent") {
       this._bidsChannelsLoadState = "absent";
       this._bidsChannelsExistsOnDisk = false;
-      this._bidsChannelsPath = channelsPath;
+      this._bidsChannelsPath = mappedChannels.redirected ? mappedChannels.path : channelsPath;
       if (this._channelsEditMode && !this._bidsChannelsModel && this._recording) {
         this._bidsChannelsModel = LosslessBidsChannelsModel.createFromChannels(this._recording.channels);
       }
@@ -1206,7 +1217,7 @@ export class EegViewerWidget extends Widget {
       this._bidsChannelsLastSavedContent = undefined;
       this._bidsChannelsExistsOnDisk = true;
       this._bidsChannelsLoadState = "loaded";
-      this._bidsChannelsPath = channelsPath;
+      this._bidsChannelsPath = effectiveChannelsPath;
       this._badChannelNames = model.badChannelNames();
       this._channelsRev++;
       this._erpCache.clear();
@@ -1284,15 +1295,21 @@ export class EegViewerWidget extends Widget {
             : `Save failed (edits kept): ${res.message}`;
         return;
       }
+      const savedPath = res.savedPath ?? this._bidsChannelsPath;
+      if (res.redirected && res.savedPath) {
+        this._bidsChannelsPath = res.savedPath;
+      }
       this._bidsChannelsExistsOnDisk = true;
       this._bidsChannelsMtimeMs = res.mtimeMs;
       this._bidsChannelsLastSavedContent = res.writtenContent;
       this._bidsChannelsLoadState = "loaded";
       if (this._channelsRev === revAtSerialize) {
         model.markSaved();
-        this._channelsStatusEl.textContent = `Saved /data/${this._bidsChannelsPath} (${savedBadCount} bad).`;
+        this._channelsStatusEl.textContent = res.redirected
+          ? `Saved copy to /data/${savedPath} (${savedBadCount} bad; read-only mount redirected).`
+          : `Saved /data/${savedPath} (${savedBadCount} bad).`;
       } else {
-        this._channelsStatusEl.textContent = `Saved earlier revision of /data/${this._bidsChannelsPath}; newer channel edits remain unsaved.`;
+        this._channelsStatusEl.textContent = `Saved earlier revision of /data/${savedPath}; newer channel edits remain unsaved.`;
       }
       this.node.dataset.eegState = JSON.stringify(this._exportState());
     } catch (err) {
@@ -1338,189 +1355,34 @@ export class EegViewerWidget extends Widget {
       ? `Ch ${this._chPage * this._chPerPage + 1}–${this._chPage * this._chPerPage + visible.length} / ${totalDerivs}`
       : "No signal channels";
 
-    // Include off-page selected PSD/STFT channel or all 10-20 mapped electrodes when Topomap is open.
-    const activeMap = new Map<string, ChannelDerivation>();
-    for (const d of visible) activeMap.set(d.id, d);
-    if ((this._analysisMode === "psd" || this._analysisMode === "stft") && this._psdChannelId) {
-      const sel = this._derivations.find((d) => d.id === this._psdChannelId);
-      if (sel) activeMap.set(sel.id, sel);
-    } else if (this._analysisMode === "topomap") {
-      let added = 0;
-      for (const d of this._derivations) {
-        if (!d.isVoltage || !d.isEegEligible) continue;
-        const parsed = parseElectrodeLabel(d.label);
-        if (parsed && !parsed.alreadyBipolar && ELECTRODE_2D_COORDS[parsed.canonical]) {
-          activeMap.set(d.id, d);
-          if (++added >= 64) break;
-        }
-      }
-    }
-    const activeDerivs = [...activeMap.values()];
-
-    const neededRaw = new Set<number>();
-    for (const d of activeDerivs) {
-      neededRaw.add(d.posIdx);
-      if (d.negIdx !== undefined) neededRaw.add(d.negIdx);
-    }
-
-    // For CAR, read ALL voltage-compatible, sample-rate-aligned EEG-eligible channels so
-    // channel paging NEVER alters the Common Average Reference.
-    const carPool = this._montage === "car" && activeDerivs.length > 0 ? this._computeCarPoolIndices(rec) : [];
-    for (const ci of carPool) neededRaw.add(ci);
-
-    // Read bounded context margins on both sides of the viewport when filters are active so
-    // zero-phase `filtfilt` traces remain invariant while panning/scrolling!
-    const marginSec = filterContextMarginSec(this._filter);
-    const winStart = this._startSec;
-    const winEnd = this._startSec + this._windowSec;
-    const readStart = Math.max(0, winStart - marginSec);
-    const readEnd = Math.min(rec.durationSec || winEnd + marginSec, winEnd + marginSec);
-    const readDur = Math.max(this._windowSec, readEnd - readStart);
-
-    let win;
+    let loaded;
     try {
-      win = await rec.readWindow(readStart, readDur, [...neededRaw]);
+      loaded = await loadEegWindow({
+        recording: rec,
+        allDerivations: this._derivations,
+        visibleDerivations: visible,
+        analysisMode: this._analysisMode,
+        psdChannelId: this._psdChannelId,
+        montage: this._montage,
+        carPoolIndices: this._montage === "car" ? this._computeCarPoolIndices(rec) : [],
+        filter: this._filter,
+        demean: this._demean,
+        startSec: this._startSec,
+        windowSec: this._windowSec,
+        markerSource: this._markerSource,
+        bidsEvents: this._bidsEvents,
+      });
     } catch (err) {
       if (gen === this._renderGen) this._hoverEl.textContent = errorMessage(err);
       return;
     }
     if (gen !== this._renderGen || this.isDisposed) return;
 
-    // 1. Compute CAR reference across the full margin window BEFORE filtering/cropping.
-    const carSegsByKey = new Map<string, { sum: Float64Array; count: number }>();
-    if (carPool.length >= 2) {
-      for (const ci of carPool) {
-        const scale = voltageScaleToUv(rec.channels[ci].unit) ?? 1;
-        const segs = win.segments.get(ci) ?? [];
-        for (const seg of segs) {
-          const key = `${seg.startSec.toFixed(6)}:${seg.values.length}`;
-          let acc = carSegsByKey.get(key);
-          if (!acc) {
-            acc = { sum: new Float64Array(seg.values.length), count: 0 };
-            carSegsByKey.set(key, acc);
-          }
-          for (let i = 0; i < seg.values.length; i++) acc.sum[i] += seg.values[i] * scale;
-          acc.count++;
-        }
-      }
-    }
-
-    // 2. Build each derived channel, apply per-rate zero-phase filters on contiguous finite runs,
-    //    crop strictly to [winStart, winEnd], and optionally demean when HP is off.
-    const processed = new Map<string, EegSegment[]>();
-    const stats: RenderedChannelStats[] = [];
-    const applyDemean = this._demean && this._filter.highPassHz === 0;
-
-    for (const deriv of activeDerivs) {
-      const posCh = rec.channels[deriv.posIdx];
-      const posScale = voltageScaleToUv(posCh.unit) ?? 1;
-      const posSegs = win.segments.get(deriv.posIdx) ?? [];
-
-      let rawDerived: EegSegment[];
-      if (deriv.negIdx !== undefined) {
-        const negCh = rec.channels[deriv.negIdx];
-        const negScale = voltageScaleToUv(negCh.unit) ?? 1;
-        const negSegs = win.segments.get(deriv.negIdx) ?? [];
-        rawDerived = subtractSegments(posSegs, posScale, negSegs, negScale);
-      } else {
-        rawDerived = posSegs.map((seg) => {
-          const vals = new Float64Array(seg.values.length);
-          for (let i = 0; i < seg.values.length; i++) vals[i] = seg.values[i] * posScale;
-          if (carPool.includes(deriv.posIdx)) {
-            const key = `${seg.startSec.toFixed(6)}:${seg.values.length}`;
-            const acc = carSegsByKey.get(key);
-            if (acc && acc.count >= 2) {
-              for (let i = 0; i < vals.length; i++) vals[i] -= acc.sum[i] / acc.count;
-            }
-          }
-          return { startSec: seg.startSec, sampleRate: seg.sampleRate, values: vals };
-        });
-      }
-
-      // Skip filtering non-voltage / non-EEG trigger/status channels.
-      const chain = deriv.isVoltage && deriv.isEegEligible
-        ? buildFilterChain(this._filter, deriv.sampleRate)
-        : [];
-
-      const outSegs: EegSegment[] = [];
-      let chMin = Infinity;
-      let chMax = -Infinity;
-      let chSamples = 0;
-
-      for (const seg of rawDerived) {
-        const filtered = chain.length > 0 ? filterContiguousFiniteRuns(seg.values, chain) : seg.values;
-        const cropped = cropSegmentToWindow(
-          { startSec: seg.startSec, sampleRate: seg.sampleRate, values: filtered },
-          winStart,
-          winEnd,
-        );
-        if (!cropped || !cropped.values.length) continue;
-
-        if (applyDemean) {
-          let sum = 0;
-          let count = 0;
-          for (let i = 0; i < cropped.values.length; i++) {
-            const v = cropped.values[i];
-            if (Number.isFinite(v)) {
-              sum += v;
-              count++;
-            }
-          }
-          if (count > 0) {
-            const mean = sum / count;
-            for (let i = 0; i < cropped.values.length; i++) {
-              if (Number.isFinite(cropped.values[i])) cropped.values[i] -= mean;
-            }
-          }
-        }
-
-        for (let i = 0; i < cropped.values.length; i++) {
-          const v = cropped.values[i];
-          if (!Number.isFinite(v)) continue;
-          if (v < chMin) chMin = v;
-          if (v > chMax) chMax = v;
-        }
-        chSamples += cropped.values.length;
-        outSegs.push(cropped);
-      }
-
-      processed.set(deriv.id, outSegs);
-      if (visible.some((v) => v.id === deriv.id)) {
-        stats.push({
-          id: deriv.id,
-          label: deriv.label,
-          min: Number.isFinite(chMin) ? chMin : 0,
-          max: Number.isFinite(chMax) ? chMax : 0,
-          samples: chSamples,
-          fs: deriv.sampleRate,
-        });
-      }
-    }
-
-    this._lastSegments = processed;
-    this._lastCarPoolSize = carPool.length;
-    this._lastStats = stats;
-
-    // 3. Collect markers according to explicit Marker Source toggle (`file`, `bids`, `both`).
-    this._lastWindowMarkers = win.windowMarkers.slice();
-    const markers: DisplayMarker[] = [];
-    if (this._markerSource === "file" || this._markerSource === "both") {
-      const addFileMarkers = (list: readonly EegMarker[]) => {
-        for (const m of list) {
-          const dur = Math.max(0, m.durationSec ?? 0);
-          if (m.onsetSec + dur >= winStart && m.onsetSec <= winEnd) {
-            markers.push({ onsetSec: m.onsetSec, durationSec: dur, label: m.label, source: "file" });
-          }
-        }
-      };
-      addFileMarkers(rec.markers);
-      addFileMarkers(win.windowMarkers);
-    }
-    if (this._markerSource === "bids" || this._markerSource === "both") {
-      markers.push(...filterSortedBidsEvents(this._bidsEvents, winStart, winEnd));
-    }
-    markers.sort((a, b) => a.onsetSec - b.onsetSec);
-    this._lastMarkers = markers;
+    this._lastSegments = loaded.segments;
+    this._lastCarPoolSize = loaded.carPoolSize;
+    this._lastStats = loaded.stats;
+    this._lastWindowMarkers = loaded.windowMarkers;
+    this._lastMarkers = loaded.markers;
 
     this._updateBadBadge();
     if (this._analysisMode !== "none") {

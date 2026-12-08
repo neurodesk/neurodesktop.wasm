@@ -25,7 +25,7 @@ env:
   PYTEST_VERSION: "9.2.0"
 
 jobs:
-  check-and-smoke:
+  build:
     if: github.event_name != 'schedule'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
@@ -52,20 +52,7 @@ jobs:
           npm ci
           npm --prefix jupyter ci
           pip install -r jupyter/requirements.txt "playwright==${PLAYWRIGHT_VERSION}" "pytest==${PYTEST_VERSION}"
-      - name: Cache Playwright Chromium
-        id: pw-cache
-        uses: actions/cache@v4
-        with:
-          path: ~/.cache/ms-playwright
-          key: playwright-${{ runner.os }}-${{ runner.arch }}-${{ env.PLAYWRIGHT_VERSION }}
-      - name: Install Playwright Chromium
-        run: |
-          if [ "${{ steps.pw-cache.outputs.cache-hit }}" != "true" ]; then
-            python -m playwright install chromium --with-deps
-          else
-            python -m playwright install-deps chromium
-          fi
-      - name: Typecheck and unit smoke tests
+      - name: Typecheck, unit tests, and E2E shard partition check
         run: |
           npm --prefix jupyter run check
           npm run check
@@ -73,6 +60,7 @@ jobs:
           npm run smoke:cache
           npm run smoke:archive
           npm run smoke:eeg
+          python scripts/check-e2e-shards.py
       - name: Cache lmLite self-hosted ML assets
         uses: actions/cache@v4
         with:
@@ -83,18 +71,77 @@ jobs:
           npm run build:jupyter
           npx vite build
           node scripts/check-bundles.mjs
-      - name: Run hermetic Playwright smoke suite (--skip-vm + subpath isolation)
+          tar -cf ci-dist.tar -C dist .
+      - name: Upload built dist tarball for E2E shards
+        uses: actions/upload-artifact@v4
+        with:
+          name: ci-dist
+          path: ci-dist.tar
+          retention-days: 1
+
+  smoke-fast:
+    if: github.event_name != 'schedule'
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [shard-a, shard-b, shard-c]
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Download built dist tarball
+        uses: actions/download-artifact@v4
+        with:
+          name: ci-dist
+          path: ci-artifact
+      - name: Unpack dist tarball
         run: |
-          python scripts/smoke-isolation.py
-          python scripts/smoke-jupyter.py --skip-vm --trace-dir test-artifacts/smoke-fast
+          rm -rf dist
+          mkdir -p dist
+          tar -xf ci-artifact/ci-dist.tar -C dist
+          test -f dist/jupyter/lab/index.html
+      - uses: ./.github/actions/e2e-setup
+        with:
+          playwright-version: ${{ env.PLAYWRIGHT_VERSION }}
+          pytest-version: ${{ env.PYTEST_VERSION }}
+      - name: Run subpath isolation smoke (shard-a)
+        if: matrix.shard == 'shard-a'
+        run: python scripts/smoke-isolation.py
+      - name: Run hermetic Playwright smoke shard (${{ matrix.shard }})
+        run: |
+          mkdir -p "test-artifacts/smoke-${{ matrix.shard }}"
+          python scripts/smoke-jupyter.py --skip-vm --shard "${{ matrix.shard }}" \
+            --trace-dir "test-artifacts/smoke-${{ matrix.shard }}" \
+            "--junitxml=test-artifacts/smoke-${{ matrix.shard }}/junit.xml"
       - name: Upload failure trace and logs
         if: failure()
         uses: actions/upload-artifact@v4
         with:
-          name: smoke-fast-artifacts
-          path: test-artifacts/smoke-fast
+          name: smoke-fast-${{ matrix.shard }}-artifacts
+          path: test-artifacts/smoke-${{ matrix.shard }}
           if-no-files-found: ignore
           retention-days: 7
+
+  check-and-smoke:
+    if: always() && github.event_name != 'schedule'
+    needs: [build, smoke-fast]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - name: Verify build and all E2E shards succeeded
+        run: |
+          if [ "${{ needs.build.result }}" != "success" ] || [ "${{ needs.smoke-fast.result }}" != "success" ]; then
+            echo "build=${{ needs.build.result }} smoke-fast=${{ needs.smoke-fast.result }}" >&2
+            exit 1
+          fi
+          echo "All build checks and parallel E2E shards passed."
 
   smoke-live-vm:
     if: github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.run_live_vm != false)

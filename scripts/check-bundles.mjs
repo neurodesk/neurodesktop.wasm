@@ -7,27 +7,40 @@
  * Usage:
  *   node scripts/check-bundles.mjs           # report + enforce budgets
  *   node scripts/check-bundles.mjs --report  # report only
+ *   node scripts/check-bundles.mjs --all     # list every static JS asset per entry
+ *   node scripts/check-bundles.mjs --json    # emit machine-readable JSON report
  */
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { resolve } from "node:path";
+import { gzipSync } from "node:zlib";
 
 const reportOnly = process.argv.includes("--report");
+const showAll = process.argv.includes("--all");
+const jsonOutput = process.argv.includes("--json");
 const distDir = resolve(process.cwd(), "dist");
+const logLine = (...args) => { if (!jsonOutput) console.log(...args); };
 
-// Upper bounds (kB) for uncompressed static JS referenced from each HTML entry.
+// Upper bounds (KiB) for uncompressed static JS referenced from each HTML entry.
 // Baseline at 5f24c4f:
-//   index.html:      1586.9 kB
-//   jupyter.html:    1713.1 kB  -> 1277.8 kB -> ~142.5 kB -> ~114.3 kB (Wave P4a: Boutiques registry, descriptor engine, URL bootstrap & Python preludes deferred)
-//   containers.html: 3378.9 kB  -> 2075.7 kB (-1303.2 kB: NiiVue + CodeMirror + Notebook deferred)
-//   vscode.html:    19522.0 kB  -> 18259.4 kB (-1262.6 kB: NiiVue + CodeMirror deferred)
+//   index.html:      1586.9 KiB
+//   jupyter.html:    1713.1 KiB -> 1277.8 KiB -> ~142.5 KiB -> ~114.3 KiB (Wave P4a)
+//   containers.html: 3378.9 KiB -> 2075.7 KiB (-1303.2 KiB: NiiVue + CodeMirror + Notebook deferred)
+//   vscode.html:    19522.0 KiB -> 18248.9 KiB -> ~16668 KiB (Wave T: runtime, sql.js, archive-lib & PythonKernel deferred)
 const BUDGETS_KB = {
   "index.html": 1700,
   "jupyter.html": 145,
   "containers.html": 2200,
-  "vscode.html": 18500,
+  "vscode.html": 17200,
+};
+
+// Entries whose static startup closure must stay free of VM/CVMFS runtime chunks.
+const FORBIDDEN_STATIC_PATTERNS = {
+  "jupyter.html": [/^core-/, /^cpus-/, /^sql-wasm-browser-/],
+  "vscode.html": [/^core-/, /^cpus-/, /^sql-wasm-browser-/],
 };
 
 let failed = false;
+const jsonReport = { entries: {}, checks: {} };
 
 for (const [html, budgetKb] of Object.entries(BUDGETS_KB)) {
   const htmlPath = resolve(distDir, html);
@@ -37,24 +50,62 @@ for (const [html, budgetKb] of Object.entries(BUDGETS_KB)) {
   }
   const src = readFileSync(htmlPath, "utf8");
   const scripts = [...new Set([...src.matchAll(/(?:src|href)="(\.\/assets\/[^"]+\.js)"/g)].map((m) => m[1]))];
+  if (scripts.length === 0) {
+    console.error(`Empty static JS entry graph for ${html}`);
+    process.exit(1);
+  }
   let totalBytes = 0;
+  let totalGzipBytes = 0;
   const rows = [];
+  const forbiddenHits = [];
+  const forbiddenPatterns = FORBIDDEN_STATIC_PATTERNS[html] ?? [];
   for (const rel of scripts) {
     const filePath = resolve(distDir, rel.slice(2));
-    const size = statSync(filePath).size;
+    const buf = readFileSync(filePath);
+    const size = buf.byteLength;
+    const gzipSize = gzipSync(buf, { level: 6 }).byteLength;
     totalBytes += size;
-    rows.push({ rel, size });
+    totalGzipBytes += gzipSize;
+    rows.push({ rel, bytes: size, kib: +(size / 1024).toFixed(1), gzipBytes: gzipSize, gzipKib: +(gzipSize / 1024).toFixed(1) });
+    const base = rel.split("/").pop() ?? rel;
+    if (forbiddenPatterns.some((re) => re.test(base))) {
+      forbiddenHits.push(rel);
+    }
   }
   const totalKb = totalBytes / 1024;
-  const status = totalKb <= budgetKb ? "OK" : "OVER";
-  if (!reportOnly && totalKb > budgetKb) failed = true;
-  console.log(`${html.padEnd(16)} ${totalKb.toFixed(1).padStart(8)} kB / ${String(budgetKb).padStart(5)} kB  [${status}]`);
-  for (const r of rows.sort((a, b) => b.size - a.size).slice(0, 6)) {
-    console.log(`    ${(r.size / 1024).toFixed(1).padStart(8)} kB  ${r.rel}`);
+  const totalGzipKb = totalGzipBytes / 1024;
+  const headroomKb = budgetKb - totalKb;
+  const overBudget = totalKb > budgetKb;
+  const hasForbidden = forbiddenHits.length > 0;
+  const status = !overBudget && !hasForbidden ? "OK" : hasForbidden ? "FORBIDDEN" : "OVER";
+  if (!reportOnly && (overBudget || hasForbidden)) failed = true;
+  rows.sort((a, b) => b.bytes - a.bytes);
+  jsonReport.entries[html] = {
+    bytes: totalBytes,
+    kib: +totalKb.toFixed(1),
+    gzipBytes: totalGzipBytes,
+    gzipKib: +totalGzipKb.toFixed(1),
+    budgetKib: budgetKb,
+    headroomKib: +headroomKb.toFixed(1),
+    status,
+    forbiddenHits,
+    assets: rows,
+  };
+  logLine(
+    `${html.padEnd(16)} ${totalKb.toFixed(1).padStart(8)} KiB / ${String(budgetKb).padStart(5)} KiB  ` +
+      `(gzip ${totalGzipKb.toFixed(1).padStart(6)} KiB, headroom ${headroomKb >= 0 ? "+" : ""}${headroomKb.toFixed(1)} KiB)  [${status}]`,
+  );
+  if (hasForbidden) {
+    console.error(`  Forbidden static runtime chunk(s) in ${html}: ${forbiddenHits.join(", ")}`);
+  }
+  const displayed = showAll ? rows : rows.slice(0, 6);
+  for (const r of displayed) {
+    logLine(`    ${r.kib.toFixed(1).padStart(8)} KiB  ${r.rel}`);
   }
 }
 
 if (failed) {
+  if (jsonOutput) console.log(JSON.stringify(jsonReport, null, 2));
   console.error("\nBundle budget check failed. Inspect static imports above.");
   process.exit(1);
 }
@@ -80,7 +131,8 @@ for (const name of requiredPypi) {
 }
 const pypiMb = pypiBytes / (1024 * 1024);
 const pypiOk = pypiMb <= PYPI_BUDGET_MB;
-console.log(
+jsonReport.checks.pyodidePypi = { bytes: pypiBytes, mb: +pypiMb.toFixed(2), budgetMb: PYPI_BUDGET_MB, ok: pypiOk };
+logLine(
   `${"pyodide pypi".padEnd(16)} ${pypiMb.toFixed(1).padStart(8)} MB / ${String(PYPI_BUDGET_MB).padStart(5)} MB  [${pypiOk ? "OK" : "OVER"}]`,
 );
 if (!reportOnly && !pypiOk) {
@@ -102,7 +154,8 @@ for (const name of requiredVendor) {
 }
 const vendorMb = vendorBytes / (1024 * 1024);
 const vendorOk = vendorMb <= VENDOR_BUDGET_MB;
-console.log(
+jsonReport.checks.lmliteVendor = { bytes: vendorBytes, mb: +vendorMb.toFixed(2), budgetMb: VENDOR_BUDGET_MB, ok: vendorOk };
+logLine(
   `${"lmlite vendor".padEnd(16)} ${vendorMb.toFixed(1).padStart(8)} MB / ${String(VENDOR_BUDGET_MB).padStart(5)} MB  [${vendorOk ? "OK" : "OVER"}]`,
 );
 if (!reportOnly && !vendorOk) {
@@ -114,12 +167,14 @@ if (!reportOnly && !vendorOk) {
 // can safely cache-first `<scope>assets/*` without deploy-skew risk.
 const assetsDir = resolve(distDir, "assets");
 const HASHED_ASSET_RE = /-[A-Za-z0-9_-]{8}\.[a-z0-9]+(?:\.map)?$/i;
-const unhashed = readdirSync(assetsDir).filter((name) => !HASHED_ASSET_RE.test(name));
+const allAssets = readdirSync(assetsDir);
+const unhashed = allAssets.filter((name) => !HASHED_ASSET_RE.test(name));
 if (unhashed.length > 0) {
   console.error(`\nFound unhashed file(s) in dist/assets/ (unsafe for SW asset caching): ${unhashed.join(", ")}`);
   process.exit(1);
 }
-console.log(`${"dist/assets hash".padEnd(16)} ${String(readdirSync(assetsDir).length).padStart(8)} files  [OK]`);
+jsonReport.checks.hashedAssets = { count: allAssets.length, ok: true };
+logLine(`${"dist/assets hash".padEnd(16)} ${String(allAssets.length).padStart(8)} files  [OK]`);
 
 // Enforce federated JupyterLab extension chunk budgets so lazy-loaded feature plugins
 // (EEG, Pipeline Builder, QC Gallery, Cohort, BIDS, DICOM, Git, Webapps, Tool Forms)
@@ -184,11 +239,22 @@ const maxChunkKb = maxChunkBytes / 1024;
 const eagerOk = eagerKb <= EXT_EAGER_BUDGET_KB;
 const maxChunkOk = maxChunkKb <= EXT_CHUNK_MAX_KB;
 const splitOk = asyncChunks.length >= EXT_MIN_ASYNC_CHUNKS;
-console.log(
-  `${"ext eager".padEnd(16)} ${eagerKb.toFixed(1).padStart(8)} kB / ${String(EXT_EAGER_BUDGET_KB).padStart(5)} kB  [${eagerOk ? "OK" : "OVER"}] (${eagerFiles.join(" + ")})`,
+jsonReport.checks.extension = {
+  eagerBytes,
+  eagerKib: +eagerKb.toFixed(1),
+  eagerBudgetKib: EXT_EAGER_BUDGET_KB,
+  maxChunkBytes,
+  maxChunkKib: +maxChunkKb.toFixed(1),
+  maxChunkBudgetKib: EXT_CHUNK_MAX_KB,
+  maxChunkName,
+  asyncChunks: asyncChunks.length,
+  ok: eagerOk && maxChunkOk && splitOk,
+};
+logLine(
+  `${"ext eager".padEnd(16)} ${eagerKb.toFixed(1).padStart(8)} KiB / ${String(EXT_EAGER_BUDGET_KB).padStart(5)} KiB  [${eagerOk ? "OK" : "OVER"}] (${eagerFiles.join(" + ")})`,
 );
-console.log(
-  `${"ext max chunk".padEnd(16)} ${maxChunkKb.toFixed(1).padStart(8)} kB / ${String(EXT_CHUNK_MAX_KB).padStart(5)} kB  [${maxChunkOk ? "OK" : "OVER"}] (${maxChunkName}, ${asyncChunks.length} async chunks)`,
+logLine(
+  `${"ext max chunk".padEnd(16)} ${maxChunkKb.toFixed(1).padStart(8)} KiB / ${String(EXT_CHUNK_MAX_KB).padStart(5)} KiB  [${maxChunkOk ? "OK" : "OVER"}] (${maxChunkName}, ${asyncChunks.length} async chunks)`,
 );
 if (!reportOnly && (!eagerOk || !maxChunkOk || !splitOk)) {
   console.error(
@@ -287,4 +353,8 @@ for (const name of activeCoincidentFiles) {
     process.exit(1);
   }
 }
-console.log(`${"pyodide coincident".padEnd(16)} ${String(activeCoincidentFiles.size).padStart(8)} files  [OK] (waitAsync + dual Atomics.store + rehashed)`);
+jsonReport.checks.pyodideCoincident = { files: [...activeCoincidentFiles].sort(), ok: true };
+logLine(`${"pyodide coincident".padEnd(16)} ${String(activeCoincidentFiles.size).padStart(8)} files  [OK] (waitAsync + dual Atomics.store + rehashed)`);
+if (jsonOutput) {
+  console.log(JSON.stringify(jsonReport, null, 2));
+}

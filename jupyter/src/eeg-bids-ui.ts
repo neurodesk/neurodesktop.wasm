@@ -49,9 +49,12 @@ export async function readBoundedBidsSidecar(
 }
 
 export type OptimisticSidecarWriteResult =
-  | { status: "saved"; mtimeMs?: number; writtenContent: string }
+  | { status: "saved"; mtimeMs?: number; writtenContent: string; savedPath?: string; redirected?: boolean }
   | { status: "conflict"; message: string }
   | { status: "error"; message: string };
+
+export type BidsSidecarWriteBridge = Pick<NeurodeskBridge, "stat" | "write" | "readRange"> &
+  Partial<Pick<NeurodeskBridge, "mkdir" | "outputPathFor" | "writeIfAbsent">>;
 
 function bytesEqual(a: Uint8Array, b: Uint8Array): boolean {
   if (a.byteLength !== b.byteLength) return false;
@@ -61,14 +64,32 @@ function bytesEqual(a: Uint8Array, b: Uint8Array): boolean {
   return true;
 }
 
+const sidecarWriteLocks = new Map<string, Promise<unknown>>();
+
+function serializeSidecarWrite<T>(key: string, fn: () => Promise<T>): Promise<T> {
+  const prev = sidecarWriteLocks.get(key) ?? Promise.resolve();
+  const run = prev.catch(() => {}).then(fn);
+  const tail = run
+    .then(
+      () => {},
+      () => {},
+    )
+    .finally(() => {
+      if (sidecarWriteLocks.get(key) === tail) sidecarWriteLocks.delete(key);
+    });
+  sidecarWriteLocks.set(key, tail);
+  return run;
+}
+
 /**
  * Optimistic-concurrency writer for BIDS sidecar TSVs: verifies on-disk absence or
  * unchanged `mtimeMs` (falling back to byte-for-byte verification against `expectedContent`
  * if a previous post-write `stat()` failed transiently) BEFORE serializing and writing,
  * so external edits are never silently clobbered and edits made during `stat()` are preserved.
+ * Serialized per normalized destination path so concurrent first-time saves never race.
  */
 export async function writeOptimisticBidsSidecar(
-  bridge: Pick<NeurodeskBridge, "stat" | "write" | "readRange">,
+  bridge: BidsSidecarWriteBridge,
   opts: {
     path: string;
     label: string;
@@ -80,83 +101,171 @@ export async function writeOptimisticBidsSidecar(
     mtimeToleranceMs?: number;
   },
 ): Promise<OptimisticSidecarWriteResult> {
-  const { path, label, existedOnDisk, expectedMtimeMs, expectedContent, mtimeToleranceMs = 1 } = opts;
-  let existing: Awaited<ReturnType<typeof bridge.stat>> | undefined;
-  let confirmedAbsent = false;
-  try {
-    existing = await bridge.stat(path);
-  } catch (err) {
-    const code = (err as { code?: string })?.code;
-    const msg = errorMessage(err);
-    if (code === "ENOENT" || /ENOENT|not found|no such file/i.test(msg)) {
-      confirmedAbsent = true;
-    } else {
-      return { status: "error", message: `could not verify ${path} on disk (${msg}).` };
-    }
-  }
-
-  if (!existedOnDisk) {
-    if (!confirmedAbsent || existing) {
-      return {
-        status: "conflict",
-        message: `Conflict: ${label} already exists on disk. Reload before saving to avoid overwriting it.`,
-      };
-    }
-  } else {
-    if (!existing || existing.dir) {
-      return {
-        status: "conflict",
-        message: `Conflict: ${label} was deleted or replaced on disk since opened. Reload before saving.`,
-      };
-    }
-    if (expectedMtimeMs !== undefined) {
-      if (Math.abs(existing.mtimeMs - expectedMtimeMs) > mtimeToleranceMs) {
-        return {
-          status: "conflict",
-          message: `Conflict: ${label} changed on disk since opened. Reload before saving to avoid overwriting external edits.`,
-        };
-      }
-    } else if (expectedContent !== undefined) {
-      // Recover safely after a transient post-write stat() failure by verifying on-disk bytes
-      // still match our last saved payload verbatim before allowing the next write.
-      const expectedBytes = new TextEncoder().encode(expectedContent);
-      if (existing.size !== expectedBytes.byteLength) {
-        return {
-          status: "conflict",
-          message: `Conflict: ${label} changed on disk since opened. Reload before saving to avoid overwriting external edits.`,
-        };
-      }
-      try {
-        const diskBytes =
-          existing.size > 0 ? await bridge.readRange(path, 0, existing.size) : new Uint8Array(0);
-        if (!bytesEqual(diskBytes, expectedBytes)) {
-          return {
-            status: "conflict",
-            message: `Conflict: ${label} changed on disk since opened. Reload before saving to avoid overwriting external edits.`,
-          };
+  // Always hold the lock for the EXACT resolved destination path. If the mount's read/write
+  // mode changed while waiting for the lock (shifting outputPathFor), re-acquire on the new target.
+  let lockKey = (bridge.outputPathFor ? bridge.outputPathFor(opts.path).path : opts.path).replace(/^\/+|\/+$/g, "");
+  for (let attempt = 0; attempt < 4; attempt++) {
+    const outcome = await serializeSidecarWrite(
+      lockKey,
+      async (): Promise<{ retryKey?: string; result?: OptimisticSidecarWriteResult }> => {
+        const { path, label, existedOnDisk, expectedMtimeMs, expectedContent, mtimeToleranceMs = 1 } = opts;
+        const latestMapped = bridge.outputPathFor ? bridge.outputPathFor(path) : { path, redirected: false };
+        const targetPath = latestMapped.path;
+        const latestKey = targetPath.replace(/^\/+|\/+$/g, "");
+        if (latestKey !== lockKey) {
+          return { retryKey: latestKey };
         }
-      } catch (err) {
-        return {
-          status: "error",
-          message: `could not verify ${path} contents on disk (${errorMessage(err)}).`,
-        };
-      }
-    } else {
-      return {
-        status: "conflict",
-        message: `Conflict: ${label} changed on disk since opened. Reload before saving to avoid overwriting external edits.`,
-      };
-    }
-  }
 
-  const serialized = opts.getContent ? opts.getContent() : (opts.content ?? "");
-  try {
-    await bridge.write(path, new TextEncoder().encode(serialized));
-    const updated = await bridge.stat(path).catch(() => undefined);
-    return { status: "saved", mtimeMs: updated?.mtimeMs, writtenContent: serialized };
-  } catch (err) {
-    return { status: "error", message: errorMessage(err) };
+        if (latestMapped.redirected) {
+          // Redirecting a save from a read-only local mount to `/data/derivatives/<mount>/...`.
+          // Verify the derivative destination does NOT already exist on disk so a reopened or
+          // concurrent session can never silently clobber previously saved annotations.
+          let targetExisting: Awaited<ReturnType<typeof bridge.stat>> | undefined;
+          try {
+            targetExisting = await bridge.stat(targetPath);
+          } catch (err) {
+            const code = (err as { code?: string })?.code;
+            const msg = errorMessage(err);
+            if (!(code === "ENOENT" || /ENOENT|not found|no such file/i.test(msg))) {
+              return { result: { status: "error", message: `could not verify ${targetPath} on disk (${msg}).` } };
+            }
+          }
+          if (targetExisting) {
+            return {
+              result: {
+                status: "conflict",
+                message: `Conflict: saved derivative /data/${targetPath} already exists. Reload the recording to edit the existing derivative without overwriting it.`,
+              },
+            };
+          }
+        } else {
+          let existing: Awaited<ReturnType<typeof bridge.stat>> | undefined;
+          let confirmedAbsent = false;
+          try {
+            existing = await bridge.stat(path);
+          } catch (err) {
+            const code = (err as { code?: string })?.code;
+            const msg = errorMessage(err);
+            if (code === "ENOENT" || /ENOENT|not found|no such file/i.test(msg)) {
+              confirmedAbsent = true;
+            } else {
+              return { result: { status: "error", message: `could not verify ${path} on disk (${msg}).` } };
+            }
+          }
+
+          if (!existedOnDisk) {
+            if (!confirmedAbsent || existing) {
+              return {
+                result: {
+                  status: "conflict",
+                  message: `Conflict: ${label} already exists on disk. Reload before saving to avoid overwriting it.`,
+                },
+              };
+            }
+          } else {
+            if (!existing || existing.dir) {
+              return {
+                result: {
+                  status: "conflict",
+                  message: `Conflict: ${label} was deleted or replaced on disk since opened. Reload before saving.`,
+                },
+              };
+            }
+            if (expectedMtimeMs !== undefined) {
+              if (Math.abs(existing.mtimeMs - expectedMtimeMs) > mtimeToleranceMs) {
+                return {
+                  result: {
+                    status: "conflict",
+                    message: `Conflict: ${label} changed on disk since opened. Reload before saving to avoid overwriting external edits.`,
+                  },
+                };
+              }
+            } else if (expectedContent !== undefined) {
+              // Recover safely after a transient post-write stat() failure by verifying on-disk bytes
+              // still match our last saved payload verbatim before allowing the next write.
+              const expectedBytes = new TextEncoder().encode(expectedContent);
+              if (existing.size !== expectedBytes.byteLength) {
+                return {
+                  result: {
+                    status: "conflict",
+                    message: `Conflict: ${label} changed on disk since opened. Reload before saving to avoid overwriting external edits.`,
+                  },
+                };
+              }
+              try {
+                const diskBytes =
+                  existing.size > 0 ? await bridge.readRange(path, 0, existing.size) : new Uint8Array(0);
+                if (!bytesEqual(diskBytes, expectedBytes)) {
+                  return {
+                    result: {
+                      status: "conflict",
+                      message: `Conflict: ${label} changed on disk since opened. Reload before saving to avoid overwriting external edits.`,
+                    },
+                  };
+                }
+              } catch (err) {
+                return {
+                  result: {
+                    status: "error",
+                    message: `could not verify ${path} contents on disk (${errorMessage(err)}).`,
+                  },
+                };
+              }
+            } else {
+              return {
+                result: {
+                  status: "conflict",
+                  message: `Conflict: ${label} changed on disk since opened. Reload before saving to avoid overwriting external edits.`,
+                },
+              };
+            }
+          }
+        }
+
+        const serialized = opts.getContent ? opts.getContent() : (opts.content ?? "");
+        const encoded = new TextEncoder().encode(serialized);
+        try {
+          if (latestMapped.redirected && bridge.writeIfAbsent) {
+            // Atomic single-tick absence check + write in workspace memory prevents any
+            // independent workspace write between stat() and write() from being clobbered.
+            const created = await bridge.writeIfAbsent(targetPath, encoded);
+            if (!created) {
+              return {
+                result: {
+                  status: "conflict",
+                  message: `Conflict: saved derivative /data/${targetPath} already exists. Reload the recording to edit the existing derivative without overwriting it.`,
+                },
+              };
+            }
+          } else {
+            if (latestMapped.redirected && bridge.mkdir) {
+              const slash = targetPath.lastIndexOf("/");
+              if (slash > 0) await bridge.mkdir(targetPath.slice(0, slash));
+            }
+            await bridge.write(targetPath, encoded);
+          }
+          const updated = await bridge.stat(targetPath).catch(() => undefined);
+          return {
+            result: {
+              status: "saved",
+              mtimeMs: updated?.mtimeMs,
+              writtenContent: serialized,
+              savedPath: targetPath,
+              redirected: latestMapped.redirected || undefined,
+            },
+          };
+        } catch (err) {
+          return { result: { status: "error", message: errorMessage(err) } };
+        }
+      },
+    );
+    if (outcome.retryKey) {
+      lockKey = outcome.retryKey;
+      continue;
+    }
+    return outcome.result!;
   }
+  return { status: "conflict", message: "Conflict: destination mount state changed repeatedly during save; please retry." };
 }
 
 export function renderBidsEventsDrawer(opts: {

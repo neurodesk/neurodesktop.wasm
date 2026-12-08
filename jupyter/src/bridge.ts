@@ -8,6 +8,7 @@ export interface WorkspaceEntry {
   size: number;
   mtimeMs: number;
   mounted?: boolean;
+  readOnly?: boolean;
 }
 
 export interface WorkspaceStat {
@@ -15,6 +16,58 @@ export interface WorkspaceStat {
   symlink?: boolean;
   size: number;
   mtimeMs: number;
+  readOnly?: boolean;
+}
+
+export interface BridgeLocalMount {
+  name: string;
+  label: string;
+  kind: "fsa" | "file-list";
+  access: "read" | "readwrite";
+  canUpgrade: boolean;
+  hasGitAnnex?: boolean;
+  skippedEntries?: number;
+  mountId: number;
+}
+
+export interface BridgeLocalMountEvent {
+  type: "attach" | "detach" | "update" | "unavailable";
+  name: string;
+  mount?: BridgeLocalMount;
+  reason?: string;
+}
+
+export interface BridgeCopyToWorkspacePlan {
+  sourcePath: string;
+  destRoot: string;
+  items: Array<{ sourcePath: string; destPath: string; size: number }>;
+  totalBytes: number;
+  skippedCount: number;
+  budgetBytes: number;
+  exceedsBudget: boolean;
+}
+
+export interface BridgeCopyToWorkspaceResult {
+  destRoot: string;
+  copiedFiles: string[];
+  totalBytes: number;
+}
+
+export interface BridgeWriteBackPlan {
+  sourcePath: string;
+  mountName: string;
+  mountId: number;
+  targetDir: string;
+  items: Array<{ sourcePath: string; targetRelPath: string; size: number; existsOnHost: boolean }>;
+  totalBytes: number;
+  overwriteCount: number;
+  skippedSymlinks: number;
+}
+
+export interface BridgeWriteBackResult {
+  written: string[];
+  skipped: string[];
+  failed: Array<{ path: string; error: string }>;
 }
 
 export interface CatalogTool {
@@ -592,7 +645,11 @@ export interface NeurodeskBridge {
   stat(path: string): Promise<WorkspaceStat>;
   read(path: string): Promise<Uint8Array>;
   readRange(path: string, offset: number, length: number): Promise<Uint8Array>;
+  blob(path: string): Promise<Blob>;
+  isReadOnly(path: string): boolean;
+  outputPathFor(wantedPath: string): { path: string; redirected: boolean; mountName?: string };
   write(path: string, bytes: Uint8Array): Promise<void>;
+  writeIfAbsent?(path: string, bytes: Uint8Array): Promise<boolean>;
   mkdir(path: string): Promise<void>;
   remove(path: string): Promise<void>;
   rename(from: string, to: string): Promise<void>;
@@ -732,6 +789,16 @@ export interface NeurodeskBridge {
     isCancelled?: () => boolean,
   ): Promise<BridgeTerminalHandle>;
   onMountChange(listener: (folderName: string) => void): () => void;
+  onMountEvent(listener: (event: BridgeLocalMountEvent) => void): () => void;
+  localMountCapability(): "fsa" | "file-list" | "none";
+  listLocalMounts(): BridgeLocalMount[];
+  mountLocalFolder(access?: "read" | "readwrite"): Promise<BridgeLocalMount | undefined>;
+  allowLocalMountWrites(name: string): Promise<BridgeLocalMount>;
+  unmountLocalFolder(name: string): Promise<void>;
+  planCopyFromMount(sourcePath: string, destDir?: string): Promise<BridgeCopyToWorkspacePlan>;
+  commitCopyFromMount(plan: BridgeCopyToWorkspacePlan): Promise<BridgeCopyToWorkspaceResult>;
+  planExportToMount(sourcePath: string, mountName: string, targetSubdir?: string): Promise<BridgeWriteBackPlan>;
+  commitExportToMount(plan: BridgeWriteBackPlan, conflictPolicy?: "skip" | "overwrite"): Promise<BridgeWriteBackResult>;
   runNiimathQuickOp(srcPath: string, op: BridgeNiimathQuickOpId): Promise<BridgeNiimathQuickOpResult>;
 }
 

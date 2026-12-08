@@ -138,19 +138,57 @@ export class NeurodeskDrive implements Contents.IDrive {
   private readonly _listCache = new Map<string, { at: number; entries: WorkspaceEntry[] }>();
   private readonly _mountedRoots = new Set<string>();
   private readonly _reserved = new Set<string>();
-  private readonly _blobUrls: string[] = [];
+  private readonly _blobUrls: Array<{ path: string; url: string }> = [];
   private _unsubscribeMount: (() => void) | undefined;
   private _isDisposed = false;
 
   constructor(bridge: NeurodeskBridge) {
     this._bridge = bridge;
-    this._unsubscribeMount = bridge.onMountChange((folderName) => {
-      this._mountedRoots.add(folderName);
-      this._invalidate();
-      void this.get(folderName, { content: false }).then((model) => {
-        this._fileChanged.emit({ type: "new", oldValue: null, newValue: model });
-      }).catch(() => {});
-    });
+    const onEvent = bridge.onMountEvent
+      ? bridge.onMountEvent((ev) => {
+          if (ev.type === "attach") {
+            this._mountedRoots.add(ev.name);
+            this._invalidate();
+            void this.get(ev.name, { content: false }).then((model) => {
+              this._fileChanged.emit({ type: "new", oldValue: null, newValue: model });
+            }).catch(() => {});
+          } else if (ev.type === "detach") {
+            this._mountedRoots.delete(ev.name);
+            this._invalidate();
+            this._revokeBlobsForPrefix(ev.name);
+            this._fileChanged.emit({
+              type: "delete",
+              oldValue: this._metadataModel(ev.name, true, 0, Date.now(), false, true),
+              newValue: null,
+            });
+          } else {
+            this._invalidate();
+          }
+        })
+      : bridge.onMountChange((folderName) => {
+          this._mountedRoots.add(folderName);
+          this._invalidate();
+          void this.get(folderName, { content: false }).then((model) => {
+            this._fileChanged.emit({ type: "new", oldValue: null, newValue: model });
+          }).catch(() => {});
+        });
+    this._unsubscribeMount = onEvent;
+  }
+
+  private _revokeBlobs(): void {
+    for (const entry of this._blobUrls) URL.revokeObjectURL(entry.url);
+    this._blobUrls.length = 0;
+  }
+
+  private _revokeBlobsForPrefix(mountName: string): void {
+    const prefix = `${mountName}/`;
+    for (let i = this._blobUrls.length - 1; i >= 0; i--) {
+      const entry = this._blobUrls[i];
+      if (entry.path === mountName || entry.path.startsWith(prefix)) {
+        URL.revokeObjectURL(entry.url);
+        this._blobUrls.splice(i, 1);
+      }
+    }
   }
 
   get isDisposed(): boolean {
@@ -169,8 +207,7 @@ export class NeurodeskDrive implements Contents.IDrive {
     this._chunks.clear();
     this._listCache.clear();
     this._reserved.clear();
-    for (const url of this._blobUrls) URL.revokeObjectURL(url);
-    this._blobUrls.length = 0;
+    this._revokeBlobs();
     Signal.clearData(this);
   }
 
@@ -218,7 +255,14 @@ export class NeurodeskDrive implements Contents.IDrive {
     }
   }
 
-  private _metadataModel(path: string, dir: boolean, size: number, mtimeMs: number, symlink = false): Contents.IModel {
+  private _metadataModel(
+    path: string,
+    dir: boolean,
+    size: number,
+    mtimeMs: number,
+    symlink = false,
+    readOnly = false,
+  ): Contents.IModel {
     const clean = cleanPath(path);
     const { name } = splitPath(clean);
     const isNotebook = !dir && !symlink && /\.ipynb$/i.test(name);
@@ -232,7 +276,7 @@ export class NeurodeskDrive implements Contents.IDrive {
       format: null,
       mimetype: dir ? "" : guessMime(name, isNotebook),
       size: dir ? 0 : size,
-      writable: !symlink,
+      writable: !symlink && !readOnly,
       type: dir ? "directory" : isNotebook ? "notebook" : "file",
     };
   }
@@ -248,15 +292,23 @@ export class NeurodeskDrive implements Contents.IDrive {
     }
 
     const wantContent = Boolean(options?.content);
+    const readOnly = Boolean(stat.readOnly);
     if (stat.dir) {
-      const model = this._metadataModel(clean, true, 0, stat.mtimeMs);
+      const model = this._metadataModel(clean, true, 0, stat.mtimeMs, false, readOnly);
       if (!wantContent) return model;
       const entries = await this._listCached(clean);
       return {
         ...model,
         format: "json",
         content: entries.map((entry) =>
-          this._metadataModel(entry.path, entry.dir, entry.size, entry.mtimeMs, Boolean(entry.symlink)),
+          this._metadataModel(
+            entry.path,
+            entry.dir,
+            entry.size,
+            entry.mtimeMs,
+            Boolean(entry.symlink),
+            Boolean(entry.readOnly),
+          ),
         ),
       };
     }
@@ -268,6 +320,7 @@ export class NeurodeskDrive implements Contents.IDrive {
     const { name } = splitPath(clean);
     const isNotebook = !stat.symlink && (options?.type === "notebook" || (options?.type === undefined && /\.ipynb$/i.test(name)));
     const ts = isoTime(stat.mtimeMs);
+    const writable = !stat.symlink && !readOnly;
 
     if (!wantContent) {
       return {
@@ -279,9 +332,16 @@ export class NeurodeskDrive implements Contents.IDrive {
         format: null,
         mimetype: guessMime(name, isNotebook),
         size: stat.size,
-        writable: !stat.symlink,
+        writable,
         type: isNotebook ? "notebook" : "file",
       };
+    }
+
+    const MAX_DRIVE_CONTENT_BYTES = 256 * 1024 * 1024;
+    if (stat.size > MAX_DRIVE_CONTENT_BYTES) {
+      throw new Error(
+        `File "${clean}" (${(stat.size / (1024 * 1024)).toFixed(1)} MiB) exceeds the 256 MiB JupyterLite Contents API buffer limit. Open it directly in NiiVue / QC Gallery / EEG Viewer (which stream bounded ranges), access /data/${clean} from a Neurodesk Container kernel, or copy a subset into /data.`,
+      );
     }
 
     const bytes = new Uint8Array(await this._bridge.read(clean));
@@ -308,7 +368,7 @@ export class NeurodeskDrive implements Contents.IDrive {
           format: "json",
           mimetype: "application/x-ipynb+json",
           size,
-          writable: true,
+          writable,
           type: "notebook",
         };
       }
@@ -324,7 +384,7 @@ export class NeurodeskDrive implements Contents.IDrive {
         format: "text",
         mimetype: guessMime(name, false),
         size,
-        writable: true,
+        writable,
         type: "file",
       };
     }
@@ -341,7 +401,7 @@ export class NeurodeskDrive implements Contents.IDrive {
       format: "base64",
       mimetype: guessMime(name, false),
       size,
-      writable: true,
+      writable,
       type: "file",
     };
   }
@@ -545,12 +605,14 @@ export class NeurodeskDrive implements Contents.IDrive {
 
   async getDownloadUrl(localPath: string): Promise<string> {
     const clean = cleanPath(localPath);
-    const bytes = new Uint8Array(await this._bridge.read(clean));
-    const url = URL.createObjectURL(new Blob([bytes.buffer as ArrayBuffer]));
-    this._blobUrls.push(url);
+    const blob = this._bridge.blob
+      ? await this._bridge.blob(clean)
+      : new Blob([new Uint8Array(await this._bridge.read(clean)).buffer as ArrayBuffer]);
+    const url = URL.createObjectURL(blob);
+    this._blobUrls.push({ path: clean, url });
     if (this._blobUrls.length > 20) {
       const oldest = this._blobUrls.shift();
-      if (oldest) URL.revokeObjectURL(oldest);
+      if (oldest) URL.revokeObjectURL(oldest.url);
     }
     return url;
   }

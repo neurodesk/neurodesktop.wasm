@@ -43,8 +43,8 @@ jobs:
       - name: Install JupyterLite build tools
         run: |
           npm --prefix jupyter ci
-          pip install -r jupyter/requirements.txt
-      - name: Typecheck and unit smoke tests
+          pip install -r jupyter/requirements.txt "playwright==${PLAYWRIGHT_VERSION}" "pytest==${PYTEST_VERSION}"
+      - name: Typecheck, unit tests, and E2E shard partition check
         run: |
           npm --prefix jupyter run check
           npm run check
@@ -52,6 +52,7 @@ jobs:
           npm run smoke:cache
           npm run smoke:archive
           npm run smoke:eeg
+          python scripts/check-e2e-shards.py
       - name: Build the arm64 guest
         run: sh guest/build.sh
       - name: Cache lmLite self-hosted ML assets
@@ -85,9 +86,13 @@ jobs:
   verify:
     needs: build
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 12
     permissions:
       contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [shard-a, shard-b, shard-c]
     steps:
       - uses: actions/checkout@v6
         with:
@@ -104,34 +109,25 @@ jobs:
           tar -xf pages-artifact/artifact.tar -C dist
           test -f dist/images/desktop-boot.json
           test -f dist/jupyter/lab/index.html
-      - uses: actions/setup-python@v5
+      - uses: ./.github/actions/e2e-setup
         with:
-          python-version: "3.12"
-      - name: Install Playwright
-        run: pip install "playwright==${PLAYWRIGHT_VERSION}" "pytest==${PYTEST_VERSION}"
-      - name: Cache Playwright Chromium
-        id: pw-cache
-        uses: actions/cache@v4
-        with:
-          path: ~/.cache/ms-playwright
-          key: playwright-${{ runner.os }}-${{ runner.arch }}-${{ env.PLAYWRIGHT_VERSION }}
-      - name: Install Playwright Chromium
+          playwright-version: ${{ env.PLAYWRIGHT_VERSION }}
+          pytest-version: ${{ env.PYTEST_VERSION }}
+      - name: Run subpath isolation smoke (shard-a)
+        if: matrix.shard == 'shard-a'
+        run: python scripts/smoke-isolation.py
+      - name: Run hermetic Playwright smoke shard (${{ matrix.shard }}) on packaged dist
         run: |
-          if [ "${{ steps.pw-cache.outputs.cache-hit }}" != "true" ]; then
-            python -m playwright install chromium --with-deps
-          else
-            python -m playwright install-deps chromium
-          fi
-      - name: Run hermetic Playwright smoke gate on packaged dist
-        run: |
-          python scripts/smoke-isolation.py
-          python scripts/smoke-jupyter.py --skip-vm --trace-dir test-artifacts/pages-verify
+          mkdir -p "test-artifacts/pages-verify-${{ matrix.shard }}"
+          python scripts/smoke-jupyter.py --skip-vm --shard "${{ matrix.shard }}" \
+            --trace-dir "test-artifacts/pages-verify-${{ matrix.shard }}" \
+            "--junitxml=test-artifacts/pages-verify-${{ matrix.shard }}/junit.xml"
       - name: Upload failure trace and logs
         if: failure()
         uses: actions/upload-artifact@v4
         with:
-          name: pages-verify-artifacts
-          path: test-artifacts/pages-verify
+          name: pages-verify-${{ matrix.shard }}-artifacts
+          path: test-artifacts/pages-verify-${{ matrix.shard }}
           if-no-files-found: ignore
           retention-days: 7
 

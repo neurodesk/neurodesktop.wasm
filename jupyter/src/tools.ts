@@ -23,6 +23,7 @@ import {
   CMD_PIN_NOTEBOOK_CONTAINER,
 } from "./command-ids.ts";
 import { createDiagnosticsSection } from "./diagnostics.ts";
+import { createLocalMountsSection } from "./local-mounts-ui.ts";
 
 const NEURODESK_ICON = new LabIcon({
   name: "neurodesk:tools-icon",
@@ -59,6 +60,7 @@ class NeurodeskToolsPanel extends Widget {
   private _savedArchives: BridgeSavedArchive[] = [];
   private _activeArchiveSaves = new Map<string, BridgeArchiveSaveProgress>();
   private readonly _portsEl: HTMLDivElement;
+  private _disposeLocalMounts: (() => void) | undefined;
   private _tools: CatalogTool[] = [];
   private _loading = false;
   private _pollTimer: ReturnType<typeof setInterval> | undefined;
@@ -306,6 +308,10 @@ class NeurodeskToolsPanel extends Widget {
     storageDetails.append(storageSummary, storageBody);
     header.append(storageDetails);
 
+    const localMountsSection = createLocalMountsSection(this._app);
+    this._disposeLocalMounts = localMountsSection.dispose;
+    header.append(localMountsSection.element);
+
     // Collapsible Guest Web Servers / Port Forwarding section
     const portsDetails = document.createElement("details");
     portsDetails.style.cssText =
@@ -393,6 +399,8 @@ class NeurodeskToolsPanel extends Widget {
       this._pollTimer = undefined;
     }
     this._stopReadonlyMonitor();
+    this._disposeLocalMounts?.();
+    this._disposeLocalMounts = undefined;
     super.dispose();
   }
 

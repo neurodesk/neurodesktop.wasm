@@ -1,0 +1,19 @@
+{
+  "shards": {
+    "shard-a": {
+      "k": "test_phase1_core_workspace or test_phase6_wave_t",
+      "run_isolation": true,
+      "description": "Core workspace, NiiVue, BIDS, Boutiques, OPFS, Local Folder Mount & VS Code smoke"
+    },
+    "shard-b": {
+      "k": "test_phase2_waves_d_to_h or test_phase3_waves_i_to_k",
+      "run_isolation": false,
+      "description": "Waves D-K (EEG v2/v3, QC v2/v3, NiiVue v3, Connectors, lmLite, Webapps, Cohort, ROI)"
+    },
+    "shard-c": {
+      "k": "test_phase4_waves_l_to_n or test_phase5_waves_o_to_q",
+      "run_isolation": false,
+      "description": "Waves L-Q (4D QC, DWI, Clusters, Channels, ERSP, Grand-Avg ERP, Pyodide cache)"
+    }
+  }
+}

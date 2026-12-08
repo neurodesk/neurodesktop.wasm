@@ -26,7 +26,7 @@ from .harness import (
     install_hermetic_route,
     is_allowed_hermetic_url,
     wait_for_jupyter_frame,
-    wait_for_niivue_frames,
+    wait_for_new_niivue_frame,
     write_workspace_bytes,
     write_workspace_text,
 )
@@ -309,8 +309,9 @@ def _run_wave_fg_features(
     )
     ensure_filebrowser_open(lab)
     lab.locator("[title='Refresh File List'], [data-command='filebrowser:refresh']").first.click()
-    page.wait_for_timeout(400)
-    lab.locator(".jp-DirListing-item:has-text('sub-03_task-rest_eeg.edf')").first.dblclick()
+    eeg_item = lab.locator(".jp-DirListing-item:has-text('sub-03_task-rest_eeg.edf')").first
+    eeg_item.wait_for(state="visible", timeout=15000)
+    eeg_item.dblclick()
     eeg_v3 = lab.locator(".nd-eeg-viewer:visible").first
     eeg_v3.wait_for(state="visible", timeout=15000)
     page.wait_for_timeout(400)
@@ -346,11 +347,11 @@ def _run_wave_fg_features(
     write_workspace_bytes(page, "nv3_atlas.nii", make_synthetic_atlas_nifti())
     write_workspace_text(page, "nv3_atlas.tsv", "index\tname\n17\tLeft Hippocampus\n")
     lab.locator("[title='Refresh File List'], [data-command='filebrowser:refresh']").first.click()
-    page.wait_for_timeout(400)
-    existing_nv = [id(fr) for fr in page.frames if "niivue.html" in fr.url]
-    lab.locator(".jp-DirListing-item:has-text('nv3_4d.nii')").first.dblclick()
-    all_nv = wait_for_niivue_frames(page, len(existing_nv) + 1, timeout_s=30.0)
-    nv_frame = next(fr for fr in all_nv if id(fr) not in existing_nv)
+    nv_item = lab.locator(".jp-DirListing-item:has-text('nv3_4d.nii')").first
+    nv_item.wait_for(state="visible", timeout=15000)
+    existing_nv = {id(fr) for fr in page.frames if "niivue.html" in fr.url}
+    nv_item.dblclick()
+    nv_frame = wait_for_new_niivue_frame(page, existing_nv, timeout_s=30.0)
     atlas_res = nv_frame.evaluate("async () => window.ndViewer.loadLabelAtlas('nv3_atlas.nii')")
     assert atlas_res["lutEntries"] == 1, f"Atlas LUT failed: {atlas_res}"
     nv_frame.evaluate("() => window.ndViewer.setCrosshairMM([0, -2, 2])")

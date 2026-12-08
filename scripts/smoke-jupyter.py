@@ -12,10 +12,12 @@ Supports targeted wave filtering via `-k` (forwarded to pytest):
 from __future__ import annotations
 
 import argparse
+import json
 import sys
 from pathlib import Path
 
 E2E_DIR = Path(__file__).resolve().parent / "e2e"
+SHARDS_PATH = E2E_DIR / "shards.json"
 
 
 class _CallTracker:
@@ -49,7 +51,26 @@ def main(argv: list[str] | None = None) -> int:
         dest="keyword",
         help="Optional pytest -k expression to run a subset of wave tests (e.g. 'wave_q' or 'wave_o or wave_q')",
     )
+    parser.add_argument(
+        "--shard",
+        help="Optional named E2E shard from scripts/e2e/shards.json (e.g. shard-a, shard-b, shard-c)",
+    )
     args, extra = parser.parse_known_args(argv)
+
+    if args.shard and args.keyword:
+        print("ERROR: --shard and -k cannot be combined.", file=sys.stderr)
+        return 2
+
+    effective_keyword = args.keyword
+    if args.shard:
+        shards = json.loads(SHARDS_PATH.read_text(encoding="utf-8")).get("shards", {})
+        if args.shard not in shards:
+            print(
+                f"ERROR: Unknown shard {args.shard!r}. Available shards: {', '.join(sorted(shards.keys()))}",
+                file=sys.stderr,
+            )
+            return 2
+        effective_keyword = str(shards[args.shard]["k"])
 
     try:
         import pytest
@@ -69,15 +90,17 @@ def main(argv: list[str] | None = None) -> int:
         pytest_args.append("--skip-vm")
     if args.trace_dir:
         pytest_args.extend(["--trace-dir", args.trace_dir])
-    if args.keyword:
-        pytest_args.extend(["-k", args.keyword])
+    if effective_keyword:
+        pytest_args.extend(["-k", effective_keyword])
     pytest_args.extend(extra)
 
     tracker = _CallTracker()
     rc = int(pytest.main(pytest_args, plugins=[tracker]))
     if rc == 0 and tracker.executed_calls > 0:
-        if args.keyword:
-            print(f"\nSELECTED JUPYTER SMOKE CHECKS PASSED (-k {args.keyword!r}, 0 console errors, 0 page errors).")
+        if args.shard:
+            print(f"\nSHARD {args.shard!r} JUPYTER SMOKE CHECKS PASSED (-k {effective_keyword!r}, 0 console errors, 0 page errors).")
+        elif effective_keyword:
+            print(f"\nSELECTED JUPYTER SMOKE CHECKS PASSED (-k {effective_keyword!r}, 0 console errors, 0 page errors).")
         else:
             print("\nALL JUPYTER SMOKE CHECKS PASSED (0 console errors, 0 page errors).")
     return rc

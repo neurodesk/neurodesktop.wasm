@@ -206,12 +206,31 @@ export class ContainerRuntime {
     return undefined;
   }
 
+  private readonly folderMounts = new Map<string, { unmount(): Promise<void> }>();
+
   /** Mounts a host file system at /data/`name` in every container. */
-  async mountFolder(name: string, fs: Fs): Promise<void> {
+  async mountFolder(name: string, fs: Fs, options?: { readOnly?: boolean }): Promise<{ unmount(): Promise<void> }> {
     if (this.stopped) throw new Error("Container runtime has stopped.");
     if (!/^[^/\0]+$/.test(name) || name === "." || name === "..") throw new Error(`Invalid folder name: ${name}`);
     this.workspace.mkdirp(`/${name}`);
-    await this.vm.mount(`${WORK}/${name}`, fs, { timeout: 60_000 });
+    const mount = await this.vm.mount(`${WORK}/${name}`, fs, {
+      timeout: 60_000,
+      readOnly: options?.readOnly,
+    });
+    this.folderMounts.set(name, mount);
+    return mount;
+  }
+
+  /** Unmounts a previously mounted host folder from the guest VM. */
+  async unmountFolder(name: string): Promise<void> {
+    const mount = this.folderMounts.get(name);
+    if (!mount) return;
+    if (this.stopped) {
+      this.folderMounts.delete(name);
+      return;
+    }
+    await mount.unmount();
+    this.folderMounts.delete(name);
   }
 
   private async prepareOverlay(build: string, lowerdir: string, statePath: string, hostGzip: boolean): Promise<void> {

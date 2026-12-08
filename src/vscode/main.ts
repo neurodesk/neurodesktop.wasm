@@ -1,15 +1,11 @@
 import { ExtensionHostKind, registerExtension } from "@codingame/monaco-vscode-api/extensions";
-import initSqlJs from "sql.js";
-import sqliteWasm from "sql.js/dist/sql-wasm.wasm?url";
 import { LocalMemoryFs } from "../storage/memory-fs.ts";
+import { LocalMounts } from "../storage/local-mounts.ts";
 import * as vscode from "vscode";
 import { formatSize, Workspace } from "../app/files.ts";
-import { bootContainerKernel } from "../container/boot.ts";
-import { FolderFs } from "../container/folder.ts";
-import { ContainerRuntime } from "../container/runtime.ts";
-import { countingFetch, type TrafficStats } from "../container/traffic.ts";
-import { ArchiveLibrary } from "../archives/library.ts";
-import { DiskCache } from "../cvmfs/cache.ts";
+import type { ContainerRuntime } from "../container/runtime.ts";
+import type { TrafficStats } from "../container/traffic.ts";
+import type { DiskCache } from "../cvmfs/cache.ts";
 import { repository } from "../repository.ts";
 import {
   clearArchiveRangeCache,
@@ -48,6 +44,7 @@ const EXAMPLE = "https://niivue.github.io/niivue-demo-images/mni152.nii.gz";
 const DEFAULT_TOOL = "niimath";
 
 const workspace = new Workspace(new LocalMemoryFs());
+const localMounts = new LocalMounts({ workspace });
 const files = new WorkspaceProvider(workspace);
 
 function errorText(error: unknown): string {
@@ -71,35 +68,27 @@ const opfs = new OpfsPersistence(workspace, {
 // Restore persisted /data from OPFS BEFORE starting the container runtime or workbench.
 await opfs.initOnStartup();
 
-// The container runtime boots alongside the workbench; everything that needs it waits on these.
+// The container runtime boots lazily in a separate chunk alongside the workbench; everything that needs it waits on these.
 
 let reportTraffic: (stats: TrafficStats) => void = () => {};
 const log: string[] = [];
 let activeDiskCache: DiskCache | undefined;
 let readyRuntime: ContainerRuntime | undefined;
-const archiveLibrary = new ArchiveLibrary();
+const noboot = new URLSearchParams(location.search).get("noboot") === "1";
 
-const runtime = (async () => {
-  const sqlite = await initSqlJs({ locateFile: () => sqliteWasm });
-  const disk = await DiskCache.open(repository).catch(() => undefined);
-  activeDiskCache = disk;
-  try {
-    const started = await ContainerRuntime.start({
-      sqlite,
-      fetch: countingFetch((stats) => reportTraffic(stats)),
-      workspace: workspace.memory,
-      disk,
-      containerSource: getContainerSourceMode(),
-      boot: (mounts) => bootContainerKernel({ mounts, log: (message) => { log.push(message); } }),
+const runtime: Promise<ContainerRuntime> = noboot
+  ? new Promise<ContainerRuntime>(() => {})
+  : import("./runtime-host.ts").then(async ({ startVsCodeRuntime }) => {
+      const { runtime: started } = await startVsCodeRuntime({
+        workspace: workspace.memory,
+        onTraffic: (stats) => reportTraffic(stats),
+        onLog: (message) => { log.push(message); },
+        onDiskCache: (disk) => { activeDiskCache = disk; },
+      });
+      readyRuntime = started;
+      await localMounts.attachRuntime(started);
+      return started;
     });
-    readyRuntime = started;
-    return started;
-  } catch (error) {
-    if (activeDiskCache === disk) activeDiskCache = undefined;
-    disk?.close();
-    throw error;
-  }
-})();
 
 async function loadApps(started: ContainerRuntime): Promise<Record<string, AppInfo>> {
   try {
@@ -139,8 +128,11 @@ function touchedSoon(): void {
   touchTimer = setTimeout(() => files.touched(), 800);
 }
 
+// Register the built-in Neurodesk extension BEFORE initializing the workbench so
+// @codingame/monaco-vscode-api includes it in builtinExtensions and activates it cleanly.
+const neurodeskExtension = registerExtension(manifest, ExtensionHostKind.LocalProcess, { system: true });
 await startWorkbench(document.querySelector<HTMLElement>("#workbench")!, files, terminals);
-await registerExtension(manifest, ExtensionHostKind.LocalProcess, { system: true }).setAsDefaultApi();
+await neurodeskExtension.setAsDefaultApi();
 workbenchReady = true;
 
 // Status bar: the other interfaces, OPFS persistence, runtime state and CVMFS traffic.
@@ -321,7 +313,9 @@ vscode.commands.registerCommand("neurodesk.manageStorage", async () => {
   try {
     const [info, savedArchives] = await Promise.all([
       getStorageSummary(repository, opfs, activeDiskCache),
-      archiveLibrary.listSaved().catch(() => []),
+      import("../archives/library.ts")
+        .then(({ ArchiveLibrary }) => new ArchiveLibrary().listSaved())
+        .catch(() => []),
     ]);
     const budgetText = info.cvmfsBudgetBytes !== undefined ? formatSize(info.cvmfsBudgetBytes) : "unlimited";
     const savedBytes = savedArchives.reduce((sum, entry) => sum + entry.bytesOnDisk, 0);
@@ -603,7 +597,7 @@ vscode.commands.registerCommand("neurodesk.manageStorage", async () => {
 
 const status = vscode.window.createStatusBarItem("neurodesk.runtime", vscode.StatusBarAlignment.Left, 100);
 status.name = "Neurodesk runtime";
-status.text = "$(loading~spin) Booting Linux and mounting CVMFS…";
+status.text = noboot ? "$(debug-pause) Runtime paused (?noboot=1)" : "$(loading~spin) Booting Linux and mounting CVMFS…";
 status.command = "neurodesk.showLog";
 status.show();
 const traffic = vscode.window.createStatusBarItem("neurodesk.traffic", vscode.StatusBarAlignment.Left, 99);
@@ -658,33 +652,28 @@ vscode.commands.registerCommand("neurodesk.browseWebapps", () => {
 
 // Workspace commands.
 
-const picker = (window as unknown as { showDirectoryPicker?: (options: object) => Promise<FileSystemDirectoryHandle> }).showDirectoryPicker;
-
-async function mountHandle(handle: FileSystemDirectoryHandle): Promise<string> {
-  const ready = await runtime;
-  let name = handle.name.replace(/[^\w.+-]/g, "_") || "folder";
-  while (workspace.folders.has(name) || workspace.memory.exists(`/${name}`)) name += "_";
-  const fs = new FolderFs(handle);
-  // Register BEFORE mountFolder so OPFS persistence excludes the mountpoint directory.
-  workspace.folders.set(name, fs);
-  try {
-    await ready.mountFolder(name, fs);
-  } catch (error) {
-    workspace.folders.delete(name);
-    throw error;
-  }
-  files.changed(name);
-  return name;
-}
-
 vscode.commands.registerCommand("neurodesk.mountFolder", async () => {
-  if (!picker) {
-    void vscode.window.showErrorMessage("This browser cannot share folders (try Chrome or Edge).");
+  if (localMounts.capability === "none") {
+    void vscode.window.showErrorMessage("This browser cannot share local folders.");
     return;
   }
   try {
-    const name = await mountHandle(await picker.call(window, { mode: "readwrite" }));
-    void vscode.window.showInformationMessage(`Mounted at /data/${name} in every container.`);
+    const modePick = localMounts.capability === "fsa"
+      ? await vscode.window.showQuickPick(
+          [
+            { label: "$(lock) Mount Read-Only (Recommended)", detail: "Browse multi-GB datasets safely with zero copies into browser storage", access: "read" as const },
+            { label: "$(edit) Mount Read-Write", detail: "Allow tools and editors to modify files in the selected host folder", access: "readwrite" as const },
+          ],
+          { title: "Mount Local Folder into /data" },
+        )
+      : { access: "read" as const };
+    if (!modePick) return;
+    const mounted = await localMounts.mount(modePick.access);
+    if (!mounted) return;
+    files.changed(mounted.name);
+    void vscode.window.showInformationMessage(
+      `Mounted at /data/${mounted.name} (${mounted.access === "read" ? "read-only" : "read-write"}).`,
+    );
   } catch (error) {
     if (!(error instanceof DOMException && error.name === "AbortError")) void vscode.window.showErrorMessage(`Mount failed: ${errorText(error)}`);
   }

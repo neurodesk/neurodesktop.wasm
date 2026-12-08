@@ -2,7 +2,7 @@ import "@xterm/xterm/css/xterm.css";
 import initSqlJs from "sql.js";
 import sqliteWasm from "sql.js/dist/sql-wasm.wasm?url";
 import { LocalMemoryFs } from "../storage/memory-fs.ts";
-import { FolderFs } from "../container/folder.ts";
+import { LocalMounts } from "../storage/local-mounts.ts";
 import { ContainerRuntime, type Build } from "../container/runtime.ts";
 import { Explorer } from "./explorer.ts";
 import { formatSize, Workspace } from "./files.ts";
@@ -947,31 +947,25 @@ $("#example").addEventListener("click", async (event) => {
 });
 
 const mountButton = $<HTMLButtonElement>("#mount");
-const picker = (window as unknown as { showDirectoryPicker?: (options: object) => Promise<FileSystemDirectoryHandle> }).showDirectoryPicker;
-if (!picker) {
+const localMounts = new LocalMounts({ workspace });
+if (localMounts.capability === "none") {
   mountButton.disabled = true;
-  mountButton.title = "This browser cannot share folders (try Chrome or Edge).";
+  mountButton.title = "This browser cannot share local folders.";
+} else if (localMounts.capability === "file-list") {
+  mountButton.title = "Mount a local folder (read-only snapshot; nothing is uploaded).";
+} else {
+  mountButton.title = "Mount a local folder into /data (read-only by default; Shift+click for read-write).";
 }
-async function mountHandle(handle: FileSystemDirectoryHandle): Promise<string> {
-  if (!runtime) throw new Error("Wait for the container runtime to start");
-  let name = handle.name.replace(/[^\w.+-]/g, "_") || "folder";
-  while (workspace.folders.has(name) || workspace.memory.exists(`/${name}`)) name += "_";
-  const fs = new FolderFs(handle);
-  // Register BEFORE mountFolder so OPFS persistence excludes the mountpoint directory.
-  workspace.folders.set(name, fs);
+mountButton.addEventListener("click", async (event) => {
   try {
-    await runtime.mountFolder(name, fs);
-  } catch (error) {
-    workspace.folders.delete(name);
-    throw error;
-  }
-  explorer.expand(name);
-  await refresh();
-  return name;
-}
-mountButton.addEventListener("click", async () => {
-  try {
-    await mountHandle(await picker!.call(window, { mode: "readwrite" }));
+    const mode = event.shiftKey && localMounts.capability === "fsa" ? "readwrite" : "read";
+    const mounted = await localMounts.mount(mode);
+    if (!mounted) return;
+    explorer.expand(mounted.name);
+    await refresh();
+    toast(
+      `Mounted /data/${mounted.name} (${mounted.kind === "file-list" ? "read-only snapshot" : mounted.access === "readwrite" ? "read-write" : "read-only"})`,
+    );
   } catch (error) {
     if (!(error instanceof DOMException && error.name === "AbortError")) toast(`Mount failed: ${errorText(error)}`);
   }
@@ -1244,6 +1238,7 @@ async function start(): Promise<void> {
       containerSource: getContainerSourceMode(),
       boot: (mounts) => bootContainerKernel({ mounts, log: (message) => appendLog(`${message}\n`) }),
     });
+    await localMounts.attachRuntime(runtime);
     [catalogue] = await Promise.all([runtime.tools(), loadApps()]);
     $("#tool-count").textContent = `· ${catalogue.size} tools`;
     search.disabled = false;

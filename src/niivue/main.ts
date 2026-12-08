@@ -8,9 +8,11 @@ import "./style.css";
 
 interface BridgeLike extends Partial<CrosshairSyncBus> {
   read(path: string): Promise<Uint8Array>;
+  blob?(path: string): Promise<Blob>;
   stat?(path: string): Promise<{ size: number }>;
   write?(path: string, bytes: Uint8Array): Promise<void>;
   unique?(dir: string, name: string): Promise<string>;
+  outputPathFor?(wantedPath: string): { path: string; redirected: boolean; mountName?: string };
   list(path: string): Promise<{ name: string; path: string; dir: boolean }[]>;
   runNiimathQuickOp?(
     srcPath: string,
@@ -49,14 +51,26 @@ function open(spec: NiivueOpenSpec): void {
       if (!bridge) throw new Error("Neurodesk workspace bridge is not available.");
       return bridge.read(path);
     },
+    readBlob: bridge?.blob ? (path: string) => bridge.blob!(path) : undefined,
     statFile: bridge?.stat ? (path: string) => bridge.stat!(path) : undefined,
     writeFile: bridge?.write
       ? async (path: string, bytes: Uint8Array) => {
-          await bridge.write!(path, bytes);
+          const target = bridge.outputPathFor ? bridge.outputPathFor(path).path : path;
+          await bridge.write!(target, bytes);
         }
       : undefined,
+    outputPathFor: bridge?.outputPathFor ? (wanted: string) => bridge.outputPathFor!(wanted) : undefined,
     uniquePath: bridge?.unique
-      ? (dir: string, name: string) => bridge.unique!(dir, name)
+      ? (dir: string, name: string) => {
+          const mapped = bridge.outputPathFor ? bridge.outputPathFor(dir ? `${dir}/${name}` : name) : { path: dir ? `${dir}/${name}` : name, redirected: false };
+          if (mapped.redirected) {
+            const slash = mapped.path.lastIndexOf("/");
+            const nextDir = slash > 0 ? mapped.path.slice(0, slash) : "";
+            const nextName = slash >= 0 ? mapped.path.slice(slash + 1) : mapped.path;
+            return bridge.unique!(nextDir, nextName);
+          }
+          return bridge.unique!(dir, name);
+        }
       : undefined,
     listFiles: bridge ? (dir: string) => bridge.list(dir) : undefined,
     runNiimathQuickOp: bridge?.runNiimathQuickOp

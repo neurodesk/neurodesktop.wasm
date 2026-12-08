@@ -53,8 +53,14 @@ import {
 } from "./atlas.ts";
 import { isMeshFile, isVolumeFile } from "./formats.ts";
 import {
+  baseName,
+  createLayerResolver,
+  isNiftiHeaderFilename,
+  isRemoteUrl,
+  normalizeWorkspacePath,
+} from "./layer-source.ts";
+import {
   buildMotionScrubExport,
-  extractNiftiMetadata,
   renderClustersTablePanel,
   renderDwiBadgePanel,
   renderFmriQcPanel,
@@ -65,6 +71,8 @@ import {
   type RenderedMotionKey,
 } from "./panels.ts";
 import { CrosshairSyncController, type CrosshairSyncBus } from "./sync.ts";
+
+export { normalizeWorkspacePath };
 
 export interface NiivueLayerSpec {
   path?: string;
@@ -86,9 +94,11 @@ export interface NiivueOpenSpec {
 
 export interface NiivueHostIO {
   readFile: (path: string) => Promise<Uint8Array>;
+  readBlob?: (path: string) => Promise<Blob>;
   statFile?: (path: string) => Promise<{ size: number }>;
   writeFile?: (path: string, bytes: Uint8Array) => Promise<void>;
   uniquePath?: (dir: string, name: string) => Promise<string>;
+  outputPathFor?: (wantedPath: string) => { path: string; redirected: boolean; mountName?: string };
   listFiles?: (dir: string) => Promise<{ name: string; path: string; dir: boolean }[]>;
   runNiimathQuickOp?: (
     srcPath: string,
@@ -197,9 +207,6 @@ const COLORMAPS = [
   "gray", "hot", "cool", "winter", "warm", "plasma", "viridis", "red", "green", "blue", "redyell",
 ];
 
-const LARGE_FILE_WARN_BYTES = 500 * 1024 * 1024;
-const ALLOWED_PROTOCOLS = new Set(["http:", "https:"]);
-
 function resolveSliceType(kind: NiivueOpenSpec["sliceType"], hasOnlyMeshes: boolean): number {
   if (typeof kind === "number") return kind;
   switch (kind) {
@@ -210,46 +217,6 @@ function resolveSliceType(kind: NiivueOpenSpec["sliceType"], hasOnlyMeshes: bool
     case "multiplanar": return SLICE_TYPE.MULTIPLANAR;
     default: return hasOnlyMeshes ? SLICE_TYPE.RENDER : SLICE_TYPE.MULTIPLANAR;
   }
-}
-
-export function normalizeWorkspacePath(raw: string): string {
-  let clean = raw.trim();
-  if (clean.startsWith("Neurodesk:")) clean = clean.slice("Neurodesk:".length);
-  if (clean.startsWith("/data/")) clean = clean.slice("/data/".length);
-  else if (clean === "/data") clean = "";
-  else if (clean.startsWith("/drive/")) clean = clean.slice("/drive/".length);
-  else if (clean === "/drive") clean = "";
-  else if (clean.startsWith("/")) {
-    throw new Error(`Path "${raw}" is outside /data. Move or save the file in /data to open it in NiiVue.`);
-  }
-  const parts: string[] = [];
-  for (const part of clean.split("/")) {
-    if (!part || part === ".") continue;
-    if (part === "..") {
-      if (parts.length === 0) throw new Error(`Path escapes workspace: ${raw}`);
-      parts.pop();
-    } else {
-      parts.push(part);
-    }
-  }
-  return parts.join("/");
-}
-
-function validateRemoteUrl(raw: string): string {
-  const parsed = new URL(raw, location.href);
-  if (!ALLOWED_PROTOCOLS.has(parsed.protocol)) {
-    throw new Error(`Unsupported URL protocol: ${parsed.protocol}`);
-  }
-  return parsed.href;
-}
-
-function baseName(pathOrUrl: string): string {
-  const clean = pathOrUrl.split("?")[0].split("#")[0];
-  return clean.split("/").filter(Boolean).pop() ?? "volume.nii.gz";
-}
-
-function isRemoteUrl(value: string): boolean {
-  return /^[a-z][a-z0-9+.-]*:\/\//i.test(value);
 }
 
 /**
@@ -758,7 +725,13 @@ export function createNiivueViewer(
   let fmriQcComputing = false;
   let renderedDvarsKey: RenderedDvarsKey | undefined;
   const savedOpacity = new Map<string, number>();
-  const activeUrls = new Set<string>();
+  const layerResolver = createLayerResolver(io, {
+    useQFormNotSForm: () => useQFormNotSForm(),
+    onWarn: (msg) => showBanner(msg),
+  });
+  const revokeUrl = (url: string) => layerResolver.revokeUrl(url);
+  const resolveLayerUrl = (layer: NiivueLayerSpec) => layerResolver.resolveLayer(layer);
+  const resolveLayersBatch = (layers: NiivueLayerSpec[]) => layerResolver.resolveLayersBatch(layers);
 
   const nv = new Niivue({
     backColor: [0.08, 0.09, 0.11, 1],
@@ -1186,8 +1159,9 @@ export function createNiivueViewer(
       const niftiOutBytes = canGzip ? await gzipBytes(encoded.bytes) : encoded.bytes;
       const ext: ".nii.gz" | ".nii" = canGzip ? ".nii.gz" : ".nii";
       const srcWsPath = volumeWorkspacePaths.get(vol.id);
+      const outputBasePath = srcWsPath && io.outputPathFor ? io.outputPathFor(srcWsPath).path : srcWsPath;
       const { niftiPath, tsvPath } = await allocateClusterDsegPaths(
-        srcWsPath,
+        outputBasePath,
         vol.name ?? clusterSnap.volumeName ?? "statmap",
         workspacePathExists,
         ext,
@@ -1819,10 +1793,6 @@ export function createNiivueViewer(
     }
   }
 
-  function revokeUrl(url: string): void {
-    if (activeUrls.delete(url)) URL.revokeObjectURL(url);
-  }
-
   function activeVolumeIndex(): number {
     if (!nv.volumes.length) return -1;
     return Math.max(0, Math.min(selectedLayer, nv.volumes.length - 1));
@@ -1886,61 +1856,6 @@ export function createNiivueViewer(
     refreshTimeSeriesPanel();
   }
 
-  function isNiftiFilename(name: string): boolean {
-    return /\.nii(\.gz)?$/i.test(name);
-  }
-
-  function isNiftiHeaderFilename(name: string): boolean {
-    return /\.(nii(\.gz)?|hdr)$/i.test(name);
-  }
-
-  async function resolvePairedRemoteUrl(url: string): Promise<string | undefined> {
-    let baseCompanion: string;
-    let gzCompanion: string;
-    try {
-      const parsed = new URL(url);
-      if (/\.hdr$/i.test(parsed.pathname)) {
-        const isUpper = parsed.pathname.endsWith(".HDR");
-        const stem = parsed.pathname.slice(0, -4);
-        parsed.pathname = `${stem}${isUpper ? ".IMG" : ".img"}`;
-        baseCompanion = parsed.href;
-        parsed.pathname = `${stem}${isUpper ? ".IMG.gz" : ".img.gz"}`;
-        gzCompanion = parsed.href;
-      } else if (/\.head$/i.test(parsed.pathname)) {
-        const isUpper = parsed.pathname.endsWith(".HEAD");
-        const stem = parsed.pathname.slice(0, -5);
-        parsed.pathname = `${stem}${isUpper ? ".BRIK" : ".brik"}`;
-        baseCompanion = parsed.href;
-        parsed.pathname = `${stem}${isUpper ? ".BRIK.gz" : ".brik.gz"}`;
-        gzCompanion = parsed.href;
-      } else {
-        return undefined;
-      }
-    } catch {
-      return undefined;
-    }
-
-    // Probe uncompressed companion; if 404, return the `.gz` companion with `.gz` inserted
-    // on the pathname BEFORE `?query`/`#hash` (NiiVue's built-in fallback appends `.gz` after
-    // the query/fragment and only recognizes uppercase IMG/BRIK).
-    try {
-      const headRes = await fetch(baseCompanion, { method: "HEAD" });
-      if (headRes.status === 404) return gzCompanion;
-      if (!headRes.ok) {
-        // Servers that disallow HEAD (405/501) or presigned GET-only URLs (403)
-        // still answer GET; inspect status headers and abort immediately.
-        const ctrl = new AbortController();
-        try {
-          const getRes = await fetch(baseCompanion, { signal: ctrl.signal });
-          if (getRes.status === 404) return gzCompanion;
-        } finally {
-          ctrl.abort();
-        }
-      }
-    } catch {}
-    return baseCompanion;
-  }
-
   function recordVolumeMetadata(
     vol: { id: string; name?: string; hdr?: { scl_slope?: number; scl_inter?: number } } | undefined,
     meta: { scaling?: IntensityScaling; effectiveXformCode?: number; rawHeader348?: Uint8Array },
@@ -1972,94 +1887,6 @@ export function createNiivueViewer(
     ) {
       volumeScalingUnverified.add(vol.id);
     }
-  }
-
-  async function resolveRemoteUrl(
-    rawUrl: string,
-    explicitName?: string,
-  ): Promise<{ url: string; name: string; blobUrl?: string; urlImgData?: string; scaling?: IntensityScaling; effectiveXformCode?: number; rawHeader348?: Uint8Array }> {
-    const url = validateRemoteUrl(rawUrl);
-    const name = explicitName ?? baseName(url);
-    const lower = name.toLowerCase();
-    const urlImgData = await resolvePairedRemoteUrl(url);
-    // Preserve the original remote URL for paired formats (AFNI .HEAD/.BRIK, Analyze/NIfTI .hdr/.img,
-    // .mhd/.raw, .nhdr/.raw) and non-NIfTI formats/meshes, passing explicit `urlImgData` so lowercase
-    // .hdr/.head pairs resolve their companion files on the remote server cleanly.
-    if (lower.endsWith(".hdr")) {
-      let meta: { scaling?: IntensityScaling; effectiveXformCode?: number } = {};
-      try {
-        const res = await fetch(url);
-        if (res.ok) meta = await extractNiftiMetadata(new Uint8Array(await res.arrayBuffer()), useQFormNotSForm());
-      } catch {}
-      return { url, name, urlImgData, ...meta };
-    }
-    if (!isNiftiFilename(name)) {
-      return { url, name, urlImgData };
-    }
-    // Single-file remote .nii / .nii.gz: download once into bytes, extract exact raw NIfTI scaling
-    // and effective xform code BEFORE NiiVue mutates header fields, and hand NiiVue an object URL.
-    const res = await fetch(url);
-    if (!res.ok) {
-      throw new Error(`HTTP ${res.status} loading ${name}`);
-    }
-    const bytes = new Uint8Array(await res.arrayBuffer());
-    if (bytes.byteLength > LARGE_FILE_WARN_BYTES) {
-      showBanner(`Large file (${Math.round(bytes.byteLength / (1024 * 1024))} MB) — loading in browser memory…`);
-    }
-    const meta = await extractNiftiMetadata(bytes, useQFormNotSForm());
-    const blobUrl = URL.createObjectURL(new Blob([bytes]));
-    activeUrls.add(blobUrl);
-    return { url: blobUrl, name, blobUrl, ...meta };
-  }
-
-  async function resolveLayerUrl(
-    layer: NiivueLayerSpec,
-  ): Promise<{ url: string; name: string; blobUrl?: string; urlImgData?: string; scaling?: IntensityScaling; effectiveXformCode?: number; rawHeader348?: Uint8Array }> {
-    const raw = layer.path ?? layer.url ?? "";
-    if (!raw) throw new Error("Missing layer path or URL");
-    if (layer.url && !layer.path && isRemoteUrl(layer.url)) {
-      return resolveRemoteUrl(layer.url, layer.name);
-    }
-    if (isRemoteUrl(raw)) {
-      return resolveRemoteUrl(raw, layer.name);
-    }
-    const wsPath = normalizeWorkspacePath(raw);
-    const bytes = await io.readFile(wsPath);
-    if (bytes.byteLength > LARGE_FILE_WARN_BYTES) {
-      showBanner(`Large file (${Math.round(bytes.byteLength / (1024 * 1024))} MB) — loading in browser memory…`);
-    }
-    const meta = await extractNiftiMetadata(bytes, useQFormNotSForm());
-    const part: BlobPart = bytes.buffer instanceof ArrayBuffer
-      ? (bytes as Uint8Array<ArrayBuffer>)
-      : new Uint8Array(bytes);
-    const blobUrl = URL.createObjectURL(new Blob([part]));
-    activeUrls.add(blobUrl);
-    return { url: blobUrl, name: layer.name ?? baseName(wsPath), blobUrl, ...meta };
-  }
-
-  async function resolveLayersBatch(layers: NiivueLayerSpec[]) {
-    const settled = await Promise.allSettled(layers.map((layer) => resolveLayerUrl(layer)));
-    const firstRejected = settled.find((r): r is PromiseRejectedResult => r.status === "rejected");
-    if (firstRejected) {
-      for (const item of settled) {
-        if (item.status === "fulfilled" && item.value.blobUrl) revokeUrl(item.value.blobUrl);
-      }
-      throw firstRejected.reason;
-    }
-    return settled.map(
-      (r) =>
-        (
-          r as PromiseFulfilledResult<{
-            url: string;
-            name: string;
-            blobUrl?: string;
-            urlImgData?: string;
-            scaling?: IntensityScaling;
-            effectiveXformCode?: number;
-            rawHeader348?: Uint8Array;
-          }>
-        ).value,
-    );
   }
 
   function setSliceType(kind: "axial" | "coronal" | "sagittal" | "multiplanar" | "render"): void {
@@ -2324,14 +2151,16 @@ export function createNiivueViewer(
     const json = serializeSceneBookmark(bookmark);
     let dest: string;
     if (targetPath) {
-      dest = normalizeWorkspacePath(targetPath);
+      const normalized = normalizeWorkspacePath(targetPath);
+      dest = io.outputPathFor ? io.outputPathFor(normalized).path : normalized;
     } else {
       const baseVol = bookmark.volumes[0].path;
       const slash = baseVol.lastIndexOf("/");
       const dir = slash >= 0 ? baseVol.slice(0, slash) : "";
       const stem = (slash >= 0 ? baseVol.slice(slash + 1) : baseVol).replace(/\.nii(\.gz)?$/i, "") || "scene";
       const desired = `${stem}.niivue.json`;
-      dest = io.uniquePath ? await io.uniquePath(dir, desired) : (dir ? `${dir}/${desired}` : desired);
+      const rawDest = io.uniquePath ? await io.uniquePath(dir, desired) : (dir ? `${dir}/${desired}` : desired);
+      dest = io.outputPathFor ? io.outputPathFor(rawDest).path : rawDest;
     }
     await io.writeFile(dest, new TextEncoder().encode(json));
     showBanner(`Saved scene bookmark to /data/${dest}`, false, 3500);
@@ -2499,11 +2328,13 @@ export function createNiivueViewer(
 
     let dest: string;
     if (targetPath) {
-      dest = normalizeWorkspacePath(targetPath);
+      const normalized = normalizeWorkspacePath(targetPath);
+      dest = io.outputPathFor ? io.outputPathFor(normalized).path : normalized;
     } else {
       const ext = canGzip ? ".nii.gz" : ".nii";
       const desiredName = `${stem}_roi${ext}`;
-      dest = io.uniquePath ? await io.uniquePath(dir, desiredName) : (dir ? `${dir}/${desiredName}` : desiredName);
+      const rawDest = io.uniquePath ? await io.uniquePath(dir, desiredName) : (dir ? `${dir}/${desiredName}` : desiredName);
+      dest = io.outputPathFor ? io.outputPathFor(rawDest).path : rawDest;
     }
 
     const wantGzip = dest.toLowerCase().endsWith(".gz");
@@ -2933,8 +2764,7 @@ export function createNiivueViewer(
     syncController.dispose();
     resizeObserver.disconnect();
     document.removeEventListener("click", closeOverlayMenu);
-    for (const url of activeUrls) URL.revokeObjectURL(url);
-    activeUrls.clear();
+    layerResolver.dispose();
     try {
       (nv as unknown as { cleanup?: () => void }).cleanup?.();
     } catch {}

@@ -30,6 +30,18 @@ import {
   type NiftiSlicePlane,
   type PairComparisonResult,
 } from "./nifti-slices.ts";
+import {
+  findMatchingOverlay,
+  inferSubject,
+  parseBidsEntityMeta,
+  ratingColor,
+  reconcileDraftStorage,
+  type DraftRecord,
+  type OverlayDisplayMode,
+  type QcEntry,
+  type QcRating,
+} from "./qc-entries.ts";
+import { drawMosaicCanvas } from "./qc-mosaic-canvas.ts";
 
 const BTN_CSS =
   "padding:4px 9px;border:1px solid var(--jp-border-color1);border-radius:4px;background:var(--jp-layout-color2);color:var(--jp-ui-font-color1);cursor:pointer;font-size:12px;";
@@ -38,316 +50,8 @@ const PRIMARY_CSS =
 const FIELD_CSS =
   "padding:4px 7px;border:1px solid var(--jp-border-color1);border-radius:4px;background:var(--jp-layout-color0);color:var(--jp-ui-font-color1);font-size:12px;";
 
-type QcRating = "unrated" | "pass" | "warn" | "fail";
-type OverlayDisplayMode = "off" | "tint" | "contour" | "both";
-
-interface QcEntry {
-  path: string;
-  subject: string;
-  size: number;
-  mtimeMs: number;
-  rating: QcRating;
-  note: string;
-  ratedFingerprint?: string;
-  ratedOverlayPath?: string;
-  ratedOverlayFingerprint?: string;
-  ratedSize?: number;
-  ratedMtimeMs?: number;
-  updatedAt?: string;
-  draftEditedAt?: number;
-  draftEditToken?: string;
-  draftBaseTsvMtime?: number;
-  selectedOverlayPath?: string;
-  mosaic?: NiftiMosaicResult;
-  error?: string;
-}
-
-interface DraftRecord {
-  rating: QcRating;
-  note: string;
-  ratedFingerprint?: string;
-  ratedOverlayPath?: string;
-  ratedOverlayFingerprint?: string;
-  ratedSize?: number;
-  ratedMtimeMs?: number;
-  updatedAt?: string;
-  draftEditedAt: number;
-  editToken?: string;
-  baseTsvMtime?: number;
-}
-
-function reconcileDraftStorage(
-  draftKey: string,
-  exportedTokens: Map<string, string | undefined>,
-  committedTsvMtime: number,
-): void {
-  try {
-    const raw = localStorage.getItem(draftKey);
-    if (!raw) return;
-    const parsed = JSON.parse(raw) as Record<string, DraftRecord>;
-    if (!parsed || typeof parsed !== "object") return;
-    const remaining: Record<string, DraftRecord> = {};
-    for (const [path, rec] of Object.entries(parsed)) {
-      if (!rec || typeof rec !== "object") continue;
-      if (exportedTokens.has(path) && rec.editToken === exportedTokens.get(path)) {
-        continue;
-      }
-      remaining[path] = { ...rec, baseTsvMtime: committedTsvMtime };
-    }
-    if (Object.keys(remaining).length > 0) {
-      localStorage.setItem(draftKey, JSON.stringify(remaining));
-    } else {
-      localStorage.removeItem(draftKey);
-    }
-  } catch {}
-}
-
-interface BidsEntityMeta {
-  sub: string;
-  ses: string;
-  task: string;
-  run: string;
-  suffix: string;
-}
-
-/** Extracts canonical BIDS entities & suffix preserving leading zeros (e.g. `sub-01`, `ses-02`, `run-01`). */
-function parseBidsEntityMeta(path: string): BidsEntityMeta {
-  const filename = path.split("/").pop() ?? path;
-  const stem = filename.replace(/\.nii(\.gz)?$/i, "");
-  const parts = stem.split("_");
-  let sub = "";
-  let ses = "";
-  let task = "";
-  let run = "";
-  for (const part of parts) {
-    if (!sub && /^sub-[A-Za-z0-9]+$/.test(part)) sub = part;
-    else if (!ses && /^ses-[A-Za-z0-9]+$/.test(part)) ses = part;
-    else if (!task && /^task-[A-Za-z0-9]+$/.test(part)) task = part;
-    else if (!run && /^run-[A-Za-z0-9]+$/.test(part)) run = part;
-  }
-  if (!sub) {
-    const dirSub = path.split("/").find((seg) => /^sub-[A-Za-z0-9]+$/.test(seg));
-    if (dirSub) sub = dirSub;
-  }
-  if (!ses) {
-    const dirSes = path.split("/").find((seg) => /^ses-[A-Za-z0-9]+$/.test(seg));
-    if (dirSes) ses = dirSes;
-  }
-  const last = parts[parts.length - 1] ?? "";
-  const suffix = last && !last.includes("-") ? last : "";
-  return { sub, ses, task, run, suffix };
-}
-
 const MAX_REPORT_IMAGES = 60;
 const MAX_REPORT_PNG_BYTES = 6 * 1024 * 1024;
-
-function inferSubject(path: string): string {
-  const m = /(?:^|\/)(sub-[A-Za-z0-9]+)/.exec(path);
-  return m ? m[1] : "";
-}
-
-function isMaskLikeFilename(path: string): boolean {
-  const lower = path.toLowerCase();
-  return /_(?:mask|probseg|dseg|brainmask)\.nii(?:\.gz)?$/.test(lower);
-}
-
-/** Extracts BIDS key-value entities (`sub-`, `ses-`, `run-`, `acq-`, `task-`, `space-`) for safe sibling matching. */
-function extractBidsEntities(path: string): Map<string, string> {
-  const file = path.split("/").pop() ?? path;
-  const stem = file.replace(/\.nii(\.gz)?$/i, "");
-  const out = new Map<string, string>();
-  for (const part of stem.split("_")) {
-    const dash = part.indexOf("-");
-    if (dash > 0) {
-      const key = part.slice(0, dash).toLowerCase();
-      const val = part.slice(dash + 1);
-      if (key !== "desc" && key !== "label") out.set(key, val);
-    }
-  }
-  return out;
-}
-
-/**
- * Finds an unambiguous matching mask/derivative for `entryPath` in the same directory.
- * Never auto-picks if multiple candidates match equally.
- */
-function findMatchingOverlay(entryPath: string, allEntries: QcEntry[]): string | undefined {
-  if (isMaskLikeFilename(entryPath)) return undefined;
-  const dir = entryPath.includes("/") ? entryPath.slice(0, entryPath.lastIndexOf("/")) : "";
-  const baseFile = entryPath.split("/").pop() ?? entryPath;
-  const baseStem = baseFile.replace(/\.nii(\.gz)?$/i, "");
-  const baseEntities = extractBidsEntities(entryPath);
-
-  const candidates = allEntries.filter((e) => {
-    if (e.path === entryPath) return false;
-    const eDir = e.path.includes("/") ? e.path.slice(0, e.path.lastIndexOf("/")) : "";
-    if (eDir !== dir) return false;
-    return isMaskLikeFilename(e.path);
-  });
-  if (!candidates.length) return undefined;
-
-  // 1. Direct stem prefix match (`foo.nii.gz` -> `foo_mask.nii.gz` or `foo_brain_mask.nii.gz`)
-  const prefixMatches = candidates.filter((c) => {
-    const cf = (c.path.split("/").pop() ?? c.path).replace(/\.nii(\.gz)?$/i, "");
-    return cf.startsWith(`${baseStem}_`);
-  });
-  if (prefixMatches.length === 1) return prefixMatches[0].path;
-  if (prefixMatches.length > 1) return undefined;
-
-  // 2. Shared BIDS entities (every non-desc entity on base must match candidate, and vice versa)
-  if (baseEntities.size > 0) {
-    const entityMatches = candidates.filter((c) => {
-      const ce = extractBidsEntities(c.path);
-      if (ce.size === 0) return false;
-      for (const [k, v] of baseEntities) {
-        if (ce.get(k) !== v) return false;
-      }
-      for (const [k, v] of ce) {
-        if (baseEntities.get(k) !== v) return false;
-      }
-      return true;
-    });
-    if (entityMatches.length === 1) return entityMatches[0].path;
-  }
-  return undefined;
-}
-
-function ratingColor(rating: QcRating): string {
-  if (rating === "pass") return "#4cc38a";
-  if (rating === "warn") return "#f5c46b";
-  if (rating === "fail") return "#ff6b6b";
-  return "var(--jp-ui-font-color2)";
-}
-
-/**
- * Renders the 3 orthogonal slices plus optional color-blind-safe cyan/magenta overlay
- * tint and/or display-space 1px contours onto `canvas`.
- */
-function drawMosaicCanvas(
-  canvas: HTMLCanvasElement,
-  mosaic: NiftiMosaicResult,
-  overlayMode: OverlayDisplayMode,
-): void {
-  const panelW = 104;
-  const panelH = 104;
-  const gap = 4;
-  const totalW = panelW * 3 + gap * 2;
-  const totalH = panelH + 16;
-  canvas.width = totalW;
-  canvas.height = totalH;
-  canvas.style.width = "100%";
-  canvas.style.height = "auto";
-
-  const ctx = canvas.getContext("2d");
-  if (!ctx) return;
-  ctx.fillStyle = "#111318";
-  ctx.fillRect(0, 0, totalW, totalH);
-
-  const tmp = document.createElement("canvas");
-  const tmpCtx = tmp.getContext("2d");
-  if (!tmpCtx) return;
-
-  const ovTmp = document.createElement("canvas");
-  const ovTmpCtx = ovTmp.getContext("2d");
-
-  mosaic.planes.forEach((plane, idx) => {
-    tmp.width = plane.width;
-    tmp.height = plane.height;
-    const imgData = tmpCtx.createImageData(plane.width, plane.height);
-    imgData.data.set(plane.rgba);
-    tmpCtx.putImageData(imgData, 0, 0);
-
-    const x0 = idx * (panelW + gap);
-    const scale = Math.min(panelW / Math.max(1e-6, plane.aspectW), panelH / Math.max(1e-6, plane.aspectH));
-    const dw = Math.max(1, Math.round(plane.aspectW * scale));
-    const dh = Math.max(1, Math.round(plane.aspectH * scale));
-    const dx = x0 + Math.floor((panelW - dw) / 2);
-    const dy = Math.floor((panelH - dh) / 2);
-
-    ctx.imageSmoothingEnabled = true;
-    ctx.drawImage(tmp, 0, 0, plane.width, plane.height, dx, dy, dw, dh);
-
-    // Draw overlay tint and/or crisp 1px contours in display space using cyan/magenta (color-blind safe).
-    if (overlayMode !== "off" && plane.overlayLabels && ovTmpCtx) {
-      const labels = plane.overlayLabels;
-      const w = plane.width;
-      const h = plane.height;
-
-      if (overlayMode === "tint" || overlayMode === "both") {
-        ovTmp.width = w;
-        ovTmp.height = h;
-        const ovImg = ovTmpCtx.createImageData(w, h);
-        const d = ovImg.data;
-        for (let i = 0; i < labels.length; i++) {
-          const lbl = labels[i];
-          if (lbl === 0) continue;
-          const off = i * 4;
-          // Alternate cyan and magenta for multi-label dseg; cyan for single masks.
-          if (lbl % 2 === 1) {
-            d[off] = 0; d[off + 1] = 212; d[off + 2] = 255; d[off + 3] = 84;
-          } else {
-            d[off] = 255; d[off + 1] = 102; d[off + 2] = 204; d[off + 3] = 84;
-          }
-        }
-        ovTmpCtx.putImageData(ovImg, 0, 0);
-        ctx.imageSmoothingEnabled = false;
-        ctx.drawImage(ovTmp, 0, 0, w, h, dx, dy, dw, dh);
-      }
-
-      if (overlayMode === "contour" || overlayMode === "both") {
-        // Sample nearest label at each display pixel and draw 1px boundary where 4-neighbor label differs.
-        const contourImg = ctx.getImageData(dx, dy, dw, dh);
-        const out = contourImg.data;
-        const dispLabels = new Int32Array(dw * dh);
-        for (let py = 0; py < dh; py++) {
-          const sy = Math.min(h - 1, Math.floor((py / dh) * h));
-          for (let px = 0; px < dw; px++) {
-            const sx = Math.min(w - 1, Math.floor((px / dw) * w));
-            dispLabels[py * dw + px] = labels[sy * w + sx];
-          }
-        }
-        for (let py = 0; py < dh; py++) {
-          for (let px = 0; px < dw; px++) {
-            const lbl = dispLabels[py * dw + px];
-            if (lbl === 0) continue;
-            const isEdge =
-              px === 0 || px === dw - 1 || py === 0 || py === dh - 1 ||
-              dispLabels[py * dw + (px - 1)] !== lbl ||
-              dispLabels[py * dw + (px + 1)] !== lbl ||
-              dispLabels[(py - 1) * dw + px] !== lbl ||
-              dispLabels[(py + 1) * dw + px] !== lbl;
-            if (isEdge) {
-              const off = (py * dw + px) * 4;
-              if (lbl % 2 === 1) {
-                out[off] = 0; out[off + 1] = 224; out[off + 2] = 255; out[off + 3] = 255;
-              } else {
-                out[off] = 255; out[off + 1] = 112; out[off + 2] = 216; out[off + 3] = 255;
-              }
-            }
-          }
-        }
-        ctx.putImageData(contourImg, dx, dy);
-      }
-    }
-
-    if (plane.edges) {
-      ctx.fillStyle = "rgba(240, 244, 250, 0.85)";
-      ctx.font = "bold 8px system-ui, sans-serif";
-      ctx.textAlign = "left";
-      ctx.fillText(plane.edges.left, x0 + 3, panelH / 2 + 3);
-      ctx.textAlign = "right";
-      ctx.fillText(plane.edges.right, x0 + panelW - 3, panelH / 2 + 3);
-      ctx.textAlign = "center";
-      ctx.fillText(plane.edges.top, x0 + panelW / 2, 9);
-      ctx.fillText(plane.edges.bottom, x0 + panelW / 2, panelH - 3);
-    }
-
-    ctx.fillStyle = "#9aa1ad";
-    ctx.font = "9px system-ui, sans-serif";
-    ctx.textAlign = "center";
-    ctx.fillText(plane.label, x0 + panelW / 2, panelH + 12);
-  });
-}
 
 function isEditableElement(target: EventTarget | null): boolean {
   if (!(target instanceof HTMLElement)) return false;
@@ -886,14 +590,22 @@ export class QcGalleryWidget extends Widget {
     const isCancelled = () => gen !== this._scanGen || this.isDisposed;
     const bridge = getBridge();
     const root = this._rootInput.value.trim().replace(/^\/+|\/+$/g, "");
-    const tsvPath = root ? `${root}/qc_ratings.tsv` : "qc_ratings.tsv";
+    const rawTsvPath = root ? `${root}/qc_ratings.tsv` : "qc_ratings.tsv";
+    const mappedTsv = bridge.outputPathFor ? bridge.outputPathFor(rawTsvPath) : { path: rawTsvPath, redirected: false };
+    const tsvPath = mappedTsv.path;
     this._tsvPath = tsvPath;
     this._scanning = true;
     this._exportBtn.disabled = true;
     this._statusEl.textContent = `Scanning /data/${root}…`;
 
     try {
-      const { ratings: saved, mtimeMs } = await this._loadExistingRatings(tsvPath);
+      let { ratings: saved, mtimeMs } = await this._loadExistingRatings(tsvPath);
+      if (mappedTsv.redirected && saved.size === 0 && mtimeMs === undefined) {
+        const fallback = await this._loadExistingRatings(rawTsvPath);
+        if (fallback.ratings.size > 0) {
+          saved = fallback.ratings;
+        }
+      }
       if (isCancelled()) return;
       this._lastLoadedTsvMtime = mtimeMs;
       const drafts = this._loadDraft();
@@ -1305,7 +1017,11 @@ export class QcGalleryWidget extends Widget {
     const isFiltered = visible.length !== this._entries.length;
     const targetEntries = visible;
     const root = this._rootInput.value.trim().replace(/^\/+|\/+$/g, "");
-    const reportPath = root ? `${root}/qc_report.html` : "qc_report.html";
+    const rawReportPath = root ? `${root}/qc_report.html` : "qc_report.html";
+    const mappedReport = bridge.outputPathFor
+      ? bridge.outputPathFor(rawReportPath)
+      : { path: rawReportPath, redirected: false };
+    const reportPath = mappedReport.path;
 
     const counts = { pass: 0, warn: 0, fail: 0, unrated: 0 };
     for (const e of targetEntries) counts[e.rating]++;
@@ -1395,8 +1111,12 @@ ${cardHtml.join("\n")}
 
     this._exportHtmlBtn.disabled = true;
     try {
+      if (mappedReport.redirected) {
+        const slash = reportPath.lastIndexOf("/");
+        if (slash > 0) await bridge.mkdir(reportPath.slice(0, slash));
+      }
       await bridge.write(reportPath, new TextEncoder().encode(html));
-      this._statusEl.textContent = `Exported self-contained HTML QC report (${targetEntries.length} volume(s), ${embeddedCount} embedded PNG(s)) to /data/${reportPath}.`;
+      this._statusEl.textContent = `Exported self-contained HTML QC report (${targetEntries.length} volume(s), ${embeddedCount} embedded PNG(s)) to /data/${reportPath}${mappedReport.redirected ? " (read-only mount redirected)" : ""}.`;
       await this._app.commands.execute("filebrowser:refresh").catch(() => {});
     } catch (err) {
       void showErrorMessage("Export HTML Report Failed", errorMessage(err));
@@ -1432,17 +1152,28 @@ ${cardHtml.join("\n")}
 
     this._exportBtn.disabled = true;
     try {
+      const mappedWrite = bridge.outputPathFor ? bridge.outputPathFor(tsvPath) : { path: tsvPath, redirected: false };
+      const writePath = mappedWrite.path;
       try {
-        const st = await bridge.stat(tsvPath);
+        const st = await bridge.stat(writePath);
         if (scanGen !== this._scanGen || this.isDisposed) return;
         if (entries.length === 0) {
-          const ok = window.confirm(`No volumes are loaded. Overwrite existing ${tsvPath} with an empty table?`);
+          const ok = window.confirm(`No volumes are loaded. Overwrite existing ${writePath} with an empty table?`);
           if (!ok) return;
-        } else if (expectedMtime !== undefined && st.mtimeMs !== expectedMtime) {
-          const ok = window.confirm(`${tsvPath} was modified outside this QC session. Overwrite it?`);
+        } else if (expectedMtime === undefined) {
+          const ok = window.confirm(`${writePath} was created outside this QC session. Overwrite it?`);
+          if (!ok) return;
+        } else if (st.mtimeMs !== expectedMtime) {
+          const ok = window.confirm(`${writePath} was modified outside this QC session. Overwrite it?`);
           if (!ok) return;
         }
-      } catch {}
+      } catch (err) {
+        const code = (err as { code?: string })?.code;
+        const msg = errorMessage(err);
+        if (!(code === "ENOENT" || /ENOENT|not found|no such file/i.test(msg))) {
+          throw err;
+        }
+      }
 
       if (scanGen !== this._scanGen || this.isDisposed) return;
 
@@ -1469,15 +1200,18 @@ ${cardHtml.join("\n")}
         ].join("\t");
       });
 
-      await bridge.write(tsvPath, new TextEncoder().encode([header, ...rows].join("\n") + "\n"));
-      const st = await bridge.stat(tsvPath);
+      const slash = writePath.lastIndexOf("/");
+      if (slash > 0) await bridge.mkdir(writePath.slice(0, slash));
+      await bridge.write(writePath, new TextEncoder().encode([header, ...rows].join("\n") + "\n"));
+      const st = await bridge.stat(writePath);
       // Always reconcile persisted localStorage drafts for the captured TSV path after a committed
       // write, even if the gallery widget closed or started scanning another folder while pending.
       reconcileDraftStorage(draftKey, exportedDraftTokens, st.mtimeMs);
       if (scanGen === this._scanGen && !this.isDisposed) {
+        this._tsvPath = writePath;
         this._lastLoadedTsvMtime = st.mtimeMs;
         this._reconcileInMemoryDrafts(exportedDraftTokens, st.mtimeMs);
-        this._statusEl.textContent = `Saved ${rows.length} QC rating(s) to /data/${tsvPath}.`;
+        this._statusEl.textContent = `Saved ${rows.length} QC rating(s) to /data/${writePath}.`;
       }
       await this._app.commands.execute("filebrowser:refresh").catch(() => {});
     } catch (err) {

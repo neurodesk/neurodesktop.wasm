@@ -57,6 +57,9 @@ import { countingFetch, type TrafficStats } from "../container/traffic.ts";
 import type { DiskCache } from "../cvmfs/cache.ts";
 import { ensureIsolation } from "../isolation.ts";
 import { LocalMemoryFs } from "../storage/memory-fs.ts";
+import { LocalMounts } from "../storage/local-mounts.ts";
+import { DirMtimeCache } from "./dir-mtimes.ts";
+import { createWorkspaceBridge, normalizeBridgePath } from "./workspace-bridge.ts";
 import { installPreloadRecovery } from "../preload-recovery.ts";
 import { repository } from "../repository.ts";
 import { addViewSwitcher } from "../views.ts";
@@ -106,7 +109,9 @@ const opfs = new OpfsPersistence(workspace, {
 addViewSwitcher(headerLeft, "jupyter", $("h1"), {
   beforeNavigate: () => opfs.beforeNavigate(),
 });
-const dirMtimes = new Map<string, number>();
+const dirMtimes = new DirMtimeCache();
+const localMounts = new LocalMounts({ workspace });
+const workspaceBridge = createWorkspaceBridge({ workspace, dirMtimes, localMounts });
 const activeBusyPaths = new Map<string, number>();
 
 function trackBusyPath(rawPath: string): () => void {
@@ -122,7 +127,6 @@ function trackBusyPath(rawPath: string): () => void {
     else activeBusyPaths.set(clean, prev - 1);
   };
 }
-const mountListeners = new Set<(folderName: string) => void>();
 const crosshairListeners = new Set<(msg: BridgeCrosshairSyncMessage) => void>();
 const activeKernels = new Set<PythonKernel>();
 const activeTerminals = new Set<Pty>();
@@ -172,13 +176,13 @@ function syncPersistUi(): void {
 }
 
 async function ensureParentDirs(wsPath: string): Promise<void> {
-  const parts = normalizePath(wsPath).split("/").slice(0, -1);
+  const parts = normalizeBridgePath(wsPath).split("/").slice(0, -1);
   let cur = "";
   for (const part of parts) {
     cur = cur ? `${cur}/${part}` : part;
     if (!(await workspace.exists(cur))) {
       await workspace.mkdir(cur);
-      stableDirMtime(cur, Date.now());
+      dirMtimes.stable(cur, Date.now());
     }
   }
 }
@@ -187,42 +191,8 @@ function errorText(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-function normalizePath(path: string): string {
-  return path.replace(/^\/+|\/+$/g, "");
-}
-
-function stableDirMtime(path: string, mtimeMs?: number): number {
-  if (typeof mtimeMs === "number" && Number.isFinite(mtimeMs) && mtimeMs > 0) {
-    dirMtimes.set(path, mtimeMs);
-    return mtimeMs;
-  }
-  let cached = dirMtimes.get(path);
-  if (cached === undefined) {
-    cached = Date.now();
-    dirMtimes.set(path, cached);
-  }
-  return cached;
-}
-
-function renameDirMtimes(from: string, to: string): void {
-  const prefix = `${from}/`;
-  for (const [key, value] of [...dirMtimes]) {
-    if (key === from) {
-      dirMtimes.delete(key);
-      dirMtimes.set(to, value);
-    } else if (key.startsWith(prefix)) {
-      dirMtimes.delete(key);
-      dirMtimes.set(`${to}/${key.slice(prefix.length)}`, value);
-    }
-  }
-}
-
-function deleteDirMtimes(path: string): void {
-  const prefix = `${path}/`;
-  for (const key of [...dirMtimes.keys()]) {
-    if (key === path || key.startsWith(prefix)) dirMtimes.delete(key);
-  }
-}
+const normalizePath = normalizeBridgePath;
+const stableDirMtime = (path: string, mtimeMs?: number) => dirMtimes.stable(path, mtimeMs);
 
 function setRuntimeStatus(text: string, state: "" | "ready" | "failed" = ""): void {
   runtimeEl.textContent = text;
@@ -446,16 +416,9 @@ async function ensureRuntime(): Promise<ContainerRuntime> {
       await installHostCommands(run);
       const tools = await run.tools();
       // Replay any folders mounted while Pyodide was active or while the VM booted.
-      const mounted = new Set<string>();
-      while (true) {
-        const pending = [...workspace.folders].filter(([name]) => !mounted.has(name));
-        if (!pending.length) break;
-        for (const [name, fs] of pending) {
-          mounted.add(name);
-          await run.mountFolder(name, fs);
-        }
-      }
+      await localMounts.attachRuntime(run);
       if (epoch !== runtimeEpoch) {
+        await localMounts.attachRuntime(undefined);
         throw new Error("Container runtime was stopped during startup.");
       }
       runningRuntime = run;
@@ -473,6 +436,7 @@ async function ensureRuntime(): Promise<ContainerRuntime> {
       );
       return run;
     } catch (error) {
+      await localMounts.attachRuntime(undefined).catch(() => {});
       await run.stop().catch(() => {});
       disk?.close();
       throw error;
@@ -498,6 +462,7 @@ async function stopRuntime(): Promise<void> {
   runtimePromise = undefined;
   runningRuntime = undefined;
   activeDiskCache = undefined;
+  await localMounts.attachRuntime(undefined);
   moduleSystem = undefined;
   appsInfo = {};
   appsInfoLoaded = false;
@@ -602,104 +567,7 @@ async function resolveBuild(requested?: string): Promise<string> {
 }
 
 const bridge: NeurodeskBridge = {
-  async list(path: string): Promise<WorkspaceEntry[]> {
-    const clean = normalizePath(path);
-    const entries = await workspace.list(clean);
-    return entries.map((entry) => ({
-      name: entry.name,
-      path: entry.path,
-      dir: entry.dir,
-      symlink: entry.symlink,
-      size: entry.size ?? 0,
-      mtimeMs: entry.dir ? stableDirMtime(entry.path, entry.mtimeMs) : (entry.mtimeMs ?? Date.now()),
-      mounted: entry.mounted,
-    }));
-  },
-
-  async stat(path: string): Promise<WorkspaceStat> {
-    const clean = normalizePath(path);
-    if (!clean) {
-      return { dir: true, size: 0, mtimeMs: stableDirMtime("") };
-    }
-    const attr = await workspace.stat(clean);
-    const dir = attr.type === "dir" || workspace.folders.has(clean);
-    const symlink = !dir && attr.type === "symlink";
-    return {
-      dir,
-      symlink: symlink || undefined,
-      size: attr.size ?? 0,
-      mtimeMs: dir ? stableDirMtime(clean, attr.mtimeMs) : (attr.mtimeMs ?? Date.now()),
-    };
-  },
-
-  async read(path: string): Promise<Uint8Array> {
-    return workspace.read(normalizePath(path));
-  },
-
-  async readRange(path: string, offset: number, length: number): Promise<Uint8Array> {
-    return workspace.readRange(normalizePath(path), offset, length);
-  },
-
-  async write(path: string, bytes: Uint8Array): Promise<void> {
-    // Copy across iframe realm so unkernel/FolderFs sees a parent-realm Uint8Array.
-    await workspace.write(normalizePath(path), new Uint8Array(bytes));
-  },
-
-  async mkdir(path: string): Promise<void> {
-    const clean = normalizePath(path);
-    await workspace.mkdir(clean);
-    stableDirMtime(clean, Date.now());
-  },
-
-  async remove(path: string): Promise<void> {
-    const clean = normalizePath(path);
-    await workspace.remove(clean);
-    deleteDirMtimes(clean);
-  },
-
-  async rename(from: string, to: string): Promise<void> {
-    const cleanFrom = normalizePath(from);
-    const cleanTo = normalizePath(to);
-    await workspace.rename(cleanFrom, cleanTo);
-    renameDirMtimes(cleanFrom, cleanTo);
-  },
-
-  async unique(dir: string, name: string): Promise<string> {
-    return workspace.unique(normalizePath(dir), name);
-  },
-
-  async writeMemoryBundleDir(
-    parentDir: string,
-    folderSlug: string,
-    files: Record<string, string>,
-  ): Promise<{ dirPath: string; fileCount: number }> {
-    const enc = new TextEncoder();
-    const map = new Map<string, Uint8Array>();
-    for (const [name, content] of Object.entries(files)) {
-      map.set(name, enc.encode(content));
-    }
-    const res = workspace.commitUniqueMemoryBundleDir(parentDir, folderSlug, map);
-    stableDirMtime(parentDir.replace(/^\/+|\/+$/g, ""), Date.now());
-    stableDirMtime(res.dirPath, Date.now());
-    return res;
-  },
-
-  async writeNiivueSidecar(relPath: string, bytes: Uint8Array): Promise<void> {
-    const clean = normalizePath(relPath);
-    if (!clean.startsWith(".neurodesk-niivue/")) {
-      throw new Error(`Invalid NiiVue sidecar path "${relPath}".`);
-    }
-    workspace.writeMemoryOnlyFile(clean, new Uint8Array(bytes));
-    stableDirMtime(".neurodesk-niivue", Date.now());
-  },
-
-  async removeNiivueSidecar(relPath: string): Promise<void> {
-    const clean = normalizePath(relPath);
-    if (!clean.startsWith(".neurodesk-niivue/")) {
-      throw new Error(`Invalid NiiVue sidecar path "${relPath}".`);
-    }
-    workspace.removeMemoryOnlyFile(clean);
-  },
+  ...workspaceBridge,
 
   selectedContainer(): string {
     return selectedContainer;
@@ -874,7 +742,7 @@ const bridge: NeurodeskBridge = {
       isReadonlyTab: opfs.isReadOnly(),
       busyPaths: new Set(activeBusyPaths.keys()),
     });
-    deleteDirMtimes(res.path);
+    dirMtimes.delete(res.path);
     return res;
   },
 
@@ -1462,11 +1330,6 @@ const bridge: NeurodeskBridge = {
       },
     };
   },
-
-  onMountChange(listener: (folderName: string) => void): () => void {
-    mountListeners.add(listener);
-    return () => mountListeners.delete(listener);
-  },
 };
 
 declare global {
@@ -1493,38 +1356,22 @@ containerSelect.addEventListener("change", () => {
   focusFrame();
 });
 
-const picker = (window as unknown as {
-  showDirectoryPicker?: (options: object) => Promise<FileSystemDirectoryHandle>;
-}).showDirectoryPicker;
-
-if (!picker) {
+if (localMounts.capability === "none") {
   mountButton.disabled = true;
-  mountButton.title = "Mounting local folders requires Chrome or Edge";
+  mountButton.title = "Mounting local folders is unavailable in this browser";
+} else if (localMounts.capability === "file-list") {
+  mountButton.title = "Mount a local BIDS folder (read-only snapshot; nothing is uploaded)";
+} else {
+  mountButton.title = "Mount a local BIDS folder into /data (read-only by default; zero-copy browse)";
 }
 
 mountButton.addEventListener("click", async () => {
-  if (!picker) return;
   try {
-    const handle = await picker.call(window, { mode: "readwrite" });
-    let name = handle.name.replace(/[^\w.+-]/g, "_") || "folder";
-    while (
-      workspace.folders.has(name)
-      || workspace.memory.exists(`/${name}`)
-      || name === ".neurodesk-niivue"
-      || name.startsWith(".neurodesk-stage-")
-    ) name += "_";
-    const { FolderFs } = await import("../container/folder.ts");
-    const fs = new FolderFs(handle);
-    // Register in workspace.folders BEFORE creating the mountpoint dir in memory
-    // so OPFS persistence immediately recognizes it as a mounted local folder.
-    workspace.folders.set(name, fs);
-    workspace.memory.mkdirp(`/${name}`);
-    stableDirMtime(name, Date.now());
-    if (runningRuntime) {
-      await runningRuntime.mountFolder(name, fs);
-    }
-    for (const listener of mountListeners) {
-      try { listener(name); } catch {}
+    const mounted = await bridge.mountLocalFolder("read");
+    if (mounted) {
+      const modeLabel = mounted.kind === "file-list" ? "read-only snapshot" : "read-only";
+      const annexNote = mounted.hasGitAnnex ? " (git-annex detected: symlinked payloads unavailable via browser API)" : "";
+      setRuntimeStatus(`Mounted /data/${mounted.name} (${modeLabel})${annexNote}`, "ready");
     }
   } catch (error) {
     if (!(error instanceof DOMException && error.name === "AbortError")) {
