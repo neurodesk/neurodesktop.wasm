@@ -77,6 +77,9 @@ export interface DiagnosticsStorageInput {
   mlCacheEntries: number;
   mlCacheBytes: number;
   mlCacheUnknownSizeEntries: number;
+  pyodideCacheEntries?: number;
+  pyodideCacheBytes?: number;
+  pyodideCacheUnknownSizeEntries?: number;
   assetCacheEntries?: number;
   assetCacheBytes?: number;
 }
@@ -109,6 +112,9 @@ export interface SanitizedDiagnosticsReport {
     mlCacheEntries: number;
     mlCacheBytes: number;
     mlCacheUnknownSizeEntries: number;
+    pyodideCacheEntries: number;
+    pyodideCacheBytes: number;
+    pyodideCacheUnknownSizeEntries: number;
     assetCacheEntries: number;
     assetCacheBytes: number;
     opfsFiles: number;
@@ -218,6 +224,9 @@ export function buildSanitizedDiagnosticsReport(input: {
       mlCacheEntries: input.storage.mlCacheEntries,
       mlCacheBytes: input.storage.mlCacheBytes,
       mlCacheUnknownSizeEntries: input.storage.mlCacheUnknownSizeEntries,
+      pyodideCacheEntries: input.storage.pyodideCacheEntries ?? 0,
+      pyodideCacheBytes: input.storage.pyodideCacheBytes ?? 0,
+      pyodideCacheUnknownSizeEntries: input.storage.pyodideCacheUnknownSizeEntries ?? 0,
       assetCacheEntries: input.storage.assetCacheEntries ?? 0,
       assetCacheBytes: input.storage.assetCacheBytes ?? 0,
       opfsFiles: input.storage.opfsFiles,
@@ -253,6 +262,6 @@ export function formatDiagnosticsLines(report: SanitizedDiagnosticsReport, gpuDe
     `CPUs (browser): ${report.hardwareConcurrency ?? "unknown"}`,
     `CVMFS: ${cvmfsLine}`,
     `OPFS /data: ${report.opfsState} · ${report.caches.opfsFiles} file(s) (${fmtBytes(report.caches.opfsBytes)})`,
-    `Caches: CVMFS ${fmtBytes(report.caches.cvmfsBytes)} · ML ${fmtBytes(report.caches.mlCacheBytes)} (${report.caches.mlCacheEntries} entries) · Assets ${fmtBytes(report.caches.assetCacheBytes)} (${report.caches.assetCacheEntries})`,
+    `Caches: CVMFS ${fmtBytes(report.caches.cvmfsBytes)} · Pyodide ${fmtBytes(report.caches.pyodideCacheBytes)} (${report.caches.pyodideCacheEntries} entries) · ML ${fmtBytes(report.caches.mlCacheBytes)} (${report.caches.mlCacheEntries} entries) · Assets ${fmtBytes(report.caches.assetCacheBytes)} (${report.caches.assetCacheEntries})`,
   ];
 }

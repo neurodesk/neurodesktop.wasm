@@ -347,6 +347,14 @@ async function refreshStoragePopover(): Promise<void> {
           ? `ML model cache: error (${info.mlCacheError})`
           : `ML model cache: ${info.mlCacheEntries} entry(ies) · ${formatSize(info.mlCacheBytes)}${mlUnknown}`,
       );
+      if (info.pyodideCacheEntries > 0 || info.pyodideCacheError) {
+        const pyUnknown = info.pyodideCacheUnknownSizeEntries > 0 ? ` (+${info.pyodideCacheUnknownSizeEntries} unsized)` : "";
+        lines.push(
+          info.pyodideCacheError
+            ? `Pyodide runtime cache: error (${info.pyodideCacheError})`
+            : `Pyodide runtime cache: ${info.pyodideCacheEntries} entry(ies) · ${formatSize(info.pyodideCacheBytes)}${pyUnknown}`,
+        );
+      }
       if (info.usageBytes !== undefined && info.quotaBytes !== undefined) {
         lines.push(`Origin quota: ${formatSize(info.usageBytes)} / ${formatSize(info.quotaBytes)}`);
       }

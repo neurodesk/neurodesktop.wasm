@@ -13,6 +13,7 @@ import {
 import { buildCohortAnalysisNotebook } from "./cohort-notebook";
 import { buildCohortReportHtml } from "./cohort-report";
 import { deriveDwiSidecarPaths, inspectDwiSidecars } from "./dwi-core";
+import { parseBidsEventsTsv } from "./eeg-bids-models";
 import {
   buildFilterChain,
   computeErpAverage,
@@ -21,7 +22,6 @@ import {
   filterContextMarginSec,
   intervalOverlapsBad,
   isBadEventLabel,
-  parseBidsEventsTsv,
   parseElectrodeLabel,
   voltageScaleToUv,
 } from "./eeg-dsp";

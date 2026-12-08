@@ -4856,6 +4856,76 @@ def test_wave_p4_features(
         print("  ✓ P4c: Tutorial 11 (11_seed_connectivity_and_group_stats.ipynb, 11 tutorials total) install verified")
 
 
+def test_wave_q_features(
+    page: Page,
+    lab: FrameLocator,
+    url: str,
+    browser: Browser,
+    on_console: Callable[[ConsoleMessage], None],
+    page_errors: list[str],
+    skip_vm: bool,
+) -> None:
+    print("[18/18] Testing Wave Q (Q1 coincident Atomics.waitAsync hardening, Q2 Pyodide runtime cache visibility & targeted clear)…")
+    lab = wait_for_jupyter_frame(page, timeout_s=60.0)
+    if not skip_vm:
+        live_py_cache = page.evaluate(
+            "async () => { const s = await window.__neurodesk.storageInfo(); return { entries: s.pyodideCacheEntries, bytes: s.pyodideCacheBytes }; }"
+        )
+        assert live_py_cache["entries"] >= 2 and live_py_cache["bytes"] > 100_000, (
+            f"Expected isolation.js to cache live Pyodide runtime assets after Tutorial 11: {live_py_cache}"
+        )
+        print(f"  ✓ Q2 (live): isolation.js cached {live_py_cache['entries']} Pyodide runtime assets ({live_py_cache['bytes']:,} bytes)")
+
+    # 18a. Verify Pyodide runtime cache summary & targeted clearPyodideCache() preserves unrelated caches
+    py_cache_check = page.evaluate("""async () => {
+        const pyCache = await caches.open('neurodesk-pyodide-runtime-v314.0.6');
+        const dummyUrl = 'https://cdn.jsdelivr.net/pyodide/v314.0.6/full/_smoke_test_dummy.json';
+        await pyCache.put(dummyUrl, new Response('{"ok":true}', {
+            status: 200,
+            headers: { 'content-type': 'application/json', 'content-length': '11' },
+        }));
+        const keepCache = await caches.open('neurodesk-unrelated-smoke-keep');
+        await keepCache.put('https://example.invalid/keep', new Response('keep', { status: 200 }));
+
+        const before = await window.__neurodesk.storageInfo();
+        const diagBefore = await window.__neurodesk.diagnostics();
+        const after = await window.__neurodesk.clearPyodideCache();
+        const stillKept = await caches.has('neurodesk-unrelated-smoke-keep');
+        await caches.delete('neurodesk-unrelated-smoke-keep');
+        return {
+            beforeEntries: before.pyodideCacheEntries,
+            beforeBytes: before.pyodideCacheBytes,
+            diagEntries: diagBefore.report.caches.pyodideCacheEntries,
+            afterEntries: after.pyodideCacheEntries,
+            afterBytes: after.pyodideCacheBytes,
+            stillKept,
+        };
+    }""")
+    assert py_cache_check["beforeEntries"] >= 1 and py_cache_check["beforeBytes"] >= 11, (
+        f"Expected Pyodide runtime cache entry to be reported: {py_cache_check}"
+    )
+    assert py_cache_check["diagEntries"] == py_cache_check["beforeEntries"], (
+        f"Diagnostics Pyodide cache count mismatch: {py_cache_check}"
+    )
+    assert py_cache_check["afterEntries"] == 0 and py_cache_check["afterBytes"] == 0, (
+        f"clearPyodideCache() did not empty Pyodide cache: {py_cache_check}"
+    )
+    assert py_cache_check["stillKept"] is True, "clearPyodideCache() must not delete unrelated origin caches"
+
+    # 18b. Verify Storage & CVMFS Cache UI displays Pyodide runtime line and Clear Pyodide Cache button
+    if lab.locator(".nd-tools-panel:visible").count() == 0:
+        lab.locator("[title='Neurodesk Tools & Modules']").first.click()
+    storage_details = lab.locator(".nd-tools-panel details:has(summary:has-text('Storage & CVMFS Cache'))").first
+    if not storage_details.evaluate("el => el.open"):
+        storage_details.locator("summary").click()
+    storage_details.locator("button:has-text('Refresh')").click()
+    storage_details.locator(":text('Pyodide runtime:')").wait_for(state="visible", timeout=10000)
+    assert storage_details.locator("button:has-text('Clear Pyodide Cache')").count() == 1, (
+        "Expected 'Clear Pyodide Cache' button in Storage & CVMFS Cache panel"
+    )
+    print("  ✓ Q2: Pyodide runtime cache visibility, Diagnostics parity & targeted Clear Pyodide Cache verified")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Playwright smoke suite for Neurodesk JupyterLite")
     parser.add_argument("--url", help="Existing jupyter.html URL (default: serve dist/ locally)")
@@ -4941,6 +5011,7 @@ def main() -> int:
                 test_wave_n_features(page, lab, url, browser, on_console, page_errors, skip_vm=args.skip_vm)
                 test_wave_o_features(page, lab, url, browser, on_console, page_errors, skip_vm=args.skip_vm)
                 test_wave_p4_features(page, lab, url, browser, on_console, page_errors, skip_vm=args.skip_vm)
+                test_wave_q_features(page, lab, url, browser, on_console, page_errors, skip_vm=args.skip_vm)
             except BaseException as exc:
                 failed_exc = exc
                 if trace_dir:

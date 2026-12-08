@@ -68,9 +68,138 @@ function isUpToDate() {
     join(jupyterDir, "jupyter_lite_config.json"),
     join(jupyterDir, "requirements.txt"),
     join(root, "src", "jupyter", "ipyniivue_shim.py"),
+    join(root, "scripts", "build-jupyter.mjs"),
     lmliteAssetsPath,
   ];
   return newestMtime(inputs) <= builtAt;
+}
+
+/**
+ * Hardens `@jupyterlite/pyodide-kernel-extension`'s bundled `coincident` SharedArrayBuffer
+ * RPC against three upstream concurrency races (coincident in jupyterlite-pyodide-kernel 0.8.7):
+ *  1. `Atomics.waitAsync(buf, 0)` returns `{ async: false, value: "not-equal" }` (NOT a Promise)
+ *     when the worker finishes before the caller enters `waitAsync`, causing
+ *     `TypeError: A(...).value.then is not a function`. Wrapping with `Promise.resolve(...)`
+ *     normalizes both `"not-equal"` and `Promise<"ok">`.
+ *  2. Raw `buf[0] = 1` lacks release ordering relative to `buf[1] = len`; replace with
+ *     `Atomics.store(buf, 0, 1)`.
+ *  3. Copying UTF-16 payload forward (`n = 0..len-1`) makes `buf[0]` non-zero before the tail
+ *     is written, so a `"not-equal"` fast path could read zeros; write tail `t[2..len-1]` first
+ *     and publish `buf[0]` last via `Atomics.store`.
+ */
+function patchCoincidentWaitAsync() {
+  const extDir = join(outDir, "extensions", "@jupyterlite", "pyodide-kernel-extension");
+  const staticDir = join(extDir, "static");
+  if (!existsSync(staticDir)) {
+    throw new Error(`Missing pyodide-kernel-extension static directory: ${staticDir}`);
+  }
+  const COINCIDENT_UUID = "64e10b34-2bf7-4616-9668-f99de5aa046e";
+  const jsFiles = readdirSync(staticDir).filter((name) => name.endsWith(".js"));
+  const targets = jsFiles.filter((name) => readFileSync(join(staticDir, name), "utf8").includes(COINCIDENT_UUID));
+  if (targets.length < 2) {
+    throw new Error(`Expected >= 2 coincident bundles in ${staticDir}, found ${targets.length}`);
+  }
+
+  // Track oldHash -> newHash renames so browsers with warm HTTP caches can never mix
+  // unpatched upstream coincident chunks with patched ones.
+  const hashRenames = new Map();
+  const rehashFile = (fileName, newSrc) => {
+    const m = /^(.+\.)([a-f0-9]{16})(\.js)$/i.exec(fileName);
+    if (!m) {
+      throw new Error(`Expected 16-hex content-hashed filename for ${fileName}`);
+    }
+    const [, prefix, oldHash, ext] = m;
+    const cleaned = newSrc.replace(/\n?\/\/# sourceMappingURL=[^\n]+$/m, "");
+    const newHash = sha256Hex(Buffer.from(cleaned, "utf8")).slice(0, 16);
+    const nextName = `${prefix}${newHash}${ext}`;
+    rmSync(join(staticDir, fileName), { force: true });
+    writeFileSync(join(staticDir, nextName), cleaned, "utf8");
+    hashRenames.set(oldHash, newHash);
+    return { oldHash, newHash, oldName: fileName, newName: nextName };
+  };
+
+  for (const fileName of targets) {
+    const filePath = join(staticDir, fileName);
+    let src = readFileSync(filePath, "utf8");
+    const waDecl = /\{notify:[A-Za-z_$][\w$]*,wait:[A-Za-z_$][\w$]*,waitAsync:([A-Za-z_$][\w$]*)\}=Atomics/.exec(src);
+    if (!waDecl) {
+      throw new Error(`Could not locate Atomics.waitAsync destructuring in ${filePath}`);
+    }
+    const waVar = waDecl[1];
+    const waitHelperRe = new RegExp(
+      `([A-Za-z_$][\\w$]*)=\\(([A-Za-z_$][\\w$]*),([A-Za-z_$][\\w$]*)\\)=>\\2\\?${waVar}\\(\\3,0\\):`,
+      "g",
+    );
+    const waitMatches = [...src.matchAll(waitHelperRe)];
+    if (waitMatches.length !== 1) {
+      throw new Error(`Expected 1 coincident waitAsync helper in ${filePath}, found ${waitMatches.length}`);
+    }
+    src = src.replace(waitHelperRe, `$1=($2,$3)=>$2?{value:Promise.resolve(${waVar}($3,0).value)}:`);
+
+    const copyRe =
+      /([A-Za-z_$][\w$]*)\[0\]=1\}else\{let ([A-Za-z_$][\w$]*)=([A-Za-z_$][\w$]*)\.get\(([A-Za-z_$][\w$]*)\);\3\.delete\(\4\);for\(let ([A-Za-z_$][\w$]*)=new ([A-Za-z_$][\w$]*)\(\1\.buffer\),([A-Za-z_$][\w$]*)=0;\7<\2\.length;\7\+\+\)\5\[\7\]=\2\.charCodeAt\(\7\)\}/g;
+    const copyMatches = [...src.matchAll(copyRe)];
+    if (copyMatches.length !== 1) {
+      throw new Error(`Expected 1 coincident SAB payload copy block in ${filePath}, found ${copyMatches.length}`);
+    }
+    // Pack the first two UTF-16 code units into one little-endian 32-bit word (standard
+    // across all WebAssembly/browser hosts, matching upstream TextDecoder("utf-16")) and
+    // publish it last via Atomics.store so the tail is always visible before buf[0] != 0.
+    src = src.replace(
+      copyRe,
+      "Atomics.store($1,0,1)}else{let $2=$3.get($4);$3.delete($4);for(let $5=new $6($1.buffer),$7=$2.length;$7-->2;)$5[$7]=$2.charCodeAt($7);if($2.length)Atomics.store($1,0,$2.charCodeAt(0)|(($2.length>1?$2.charCodeAt(1):0)<<16))}",
+    );
+
+    rehashFile(fileName, src);
+  }
+
+  // Cascade updated hashes through referencing sibling chunks (e.g. chunk 95 referencing
+  // coincident.worker.<hash>.js) first, then remoteEntry.<hash>.js, then manifests.
+  const remainingNonRemote = readdirSync(staticDir).filter(
+    (name) => name.endsWith(".js") && !/^remoteEntry\.[a-f0-9]{16}\.js$/i.test(name),
+  );
+  for (const fileName of remainingNonRemote) {
+    let src = readFileSync(join(staticDir, fileName), "utf8");
+    let changed = false;
+    for (const [oldHash, newHash] of hashRenames) {
+      if (src.includes(oldHash)) {
+        src = src.replaceAll(oldHash, newHash);
+        changed = true;
+      }
+    }
+    if (changed) {
+      rehashFile(fileName, src);
+    }
+  }
+
+  const remoteName = readdirSync(staticDir).find((name) => /^remoteEntry\.[a-f0-9]{16}\.js$/i.test(name));
+  if (!remoteName) {
+    throw new Error(`Missing remoteEntry.*.js in ${staticDir}`);
+  }
+  let remoteSrc = readFileSync(join(staticDir, remoteName), "utf8");
+  let remoteChanged = false;
+  for (const [oldHash, newHash] of hashRenames) {
+    if (remoteSrc.includes(oldHash)) {
+      remoteSrc = remoteSrc.replaceAll(oldHash, newHash);
+      remoteChanged = true;
+    }
+  }
+  if (!remoteChanged) {
+    throw new Error(`Expected ${remoteName} to reference patched coincident chunk hashes`);
+  }
+  const remoteRenamed = rehashFile(remoteName, remoteSrc);
+
+  for (const manifestPath of [join(extDir, "package.json"), join(outDir, "jupyter-lite.json")]) {
+    const raw = readFileSync(manifestPath, "utf8");
+    if (!raw.includes(remoteRenamed.oldName)) {
+      throw new Error(`Expected ${manifestPath} to reference ${remoteRenamed.oldName}`);
+    }
+    writeFileSync(manifestPath, raw.replaceAll(remoteRenamed.oldName, remoteRenamed.newName), "utf8");
+  }
+
+  console.log(
+    `[build-jupyter] Hardened coincident Atomics.waitAsync/store in ${targets.length} Pyodide bundle(s) and rehashed ${hashRenames.size} asset(s) (entry=${remoteRenamed.newName}).`,
+  );
 }
 
 function sha256Hex(bytes) {
@@ -340,6 +469,7 @@ if (!existsSync(entry)) {
 const pythonBin = join(dirname(jupyterBin), "python3");
 buildIpniivueWheel(existsSync(pythonBin) ? pythonBin : "python3");
 await stageLmliteAssets();
+patchCoincidentWaitAsync();
 
 const liteConfig = JSON.parse(readFileSync(join(outDir, "jupyter-lite.json"), "utf8"));
 const data = liteConfig["jupyter-config-data"] ?? {};

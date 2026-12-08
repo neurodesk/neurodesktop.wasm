@@ -52,6 +52,7 @@ export interface FlushResult {
 }
 
 export const ML_MODEL_CACHE_NAMES = ["lmlite-onnx-models", "transformers-cache"] as const;
+export const PYODIDE_RUNTIME_CACHE_PREFIX = "neurodesk-pyodide-runtime-";
 const OPFS_LOCK_HINT_CHANNEL = "neurodesk-opfs-lock-hint-v1";
 
 export interface StorageSummary {
@@ -74,6 +75,10 @@ export interface StorageSummary {
   mlCacheBytes: number;
   mlCacheUnknownSizeEntries: number;
   mlCacheError?: string;
+  pyodideCacheEntries: number;
+  pyodideCacheBytes: number;
+  pyodideCacheUnknownSizeEntries: number;
+  pyodideCacheError?: string;
   assetCacheEntries: number;
   assetCacheBytes: number;
   containerSource: ContainerSourceMode;
@@ -1820,6 +1825,33 @@ export async function getStorageSummary(
     mlCacheError = errorText(err);
   }
 
+  let pyodideCacheEntries = 0;
+  let pyodideCacheBytes = 0;
+  let pyodideCacheUnknownSizeEntries = 0;
+  let pyodideCacheError: string | undefined;
+  try {
+    if (typeof caches !== "undefined") {
+      const names = (await caches.keys()).filter((n) => n.startsWith(PYODIDE_RUNTIME_CACHE_PREFIX));
+      for (const name of names) {
+        const c = await caches.open(name);
+        const reqs = await c.keys();
+        for (const req of reqs) {
+          pyodideCacheEntries++;
+          const resp = await c.match(req);
+          const lenHeader = resp?.headers.get("content-length");
+          const parsedLen = lenHeader !== null && lenHeader !== undefined ? Number(lenHeader) : Number.NaN;
+          if (Number.isFinite(parsedLen) && parsedLen >= 0) {
+            pyodideCacheBytes += parsedLen;
+          } else {
+            pyodideCacheUnknownSizeEntries++;
+          }
+        }
+      }
+    }
+  } catch (err) {
+    pyodideCacheError = errorText(err);
+  }
+
   let assetCacheEntries = 0;
   let assetCacheBytes = 0;
   try {
@@ -1862,6 +1894,10 @@ export async function getStorageSummary(
     mlCacheBytes,
     mlCacheUnknownSizeEntries,
     mlCacheError,
+    pyodideCacheEntries,
+    pyodideCacheBytes,
+    pyodideCacheUnknownSizeEntries,
+    pyodideCacheError,
     assetCacheEntries,
     assetCacheBytes,
     containerSource: getContainerSourceMode(),
@@ -1871,11 +1907,43 @@ export async function getStorageSummary(
 
 /**
  * Clears ONLY the exact lmLite / Transformers.js model caches without touching
- * unrelated origin caches (such as archive ranges, CVMFS, or OPFS).
+ * unrelated origin caches (such as Pyodide runtime, archive ranges, CVMFS, or OPFS).
  */
 export async function clearMlModelCache(): Promise<void> {
   if (typeof caches !== "undefined") {
     for (const name of ML_MODEL_CACHE_NAMES) {
+      await caches.delete(name);
+    }
+  }
+}
+
+/**
+ * Clears ONLY the Service Worker Pyodide runtime caches (`neurodesk-pyodide-runtime-*`)
+ * without touching OPFS, CVMFS, ML models, archive ranges, or hashed Vite assets.
+ * Coordinates with the active Service Worker first so any in-flight Pyodide fetch started
+ * prior to this clear cannot repopulate the cache after deletion.
+ */
+export async function clearPyodideRuntimeCache(): Promise<void> {
+  const sw = typeof navigator !== "undefined" ? navigator.serviceWorker?.controller : undefined;
+  if (sw && typeof MessageChannel !== "undefined") {
+    await new Promise<void>((resolve) => {
+      const ch = new MessageChannel();
+      const timer = setTimeout(resolve, 1500);
+      ch.port1.onmessage = () => {
+        clearTimeout(timer);
+        resolve();
+      };
+      try {
+        sw.postMessage({ type: "neurodesk:clear-pyodide-cache" }, [ch.port2]);
+      } catch {
+        clearTimeout(timer);
+        resolve();
+      }
+    });
+  }
+  if (typeof caches !== "undefined") {
+    const names = (await caches.keys()).filter((n) => n.startsWith(PYODIDE_RUNTIME_CACHE_PREFIX));
+    for (const name of names) {
       await caches.delete(name);
     }
   }

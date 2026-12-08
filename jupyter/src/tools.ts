@@ -247,13 +247,19 @@ class NeurodeskToolsPanel extends Widget {
     clearMlBtn.style.cssText = BTN_CSS;
     clearMlBtn.addEventListener("click", () => void this._clearMlCache());
 
+    const clearPyodideBtn = document.createElement("button");
+    clearPyodideBtn.type = "button";
+    clearPyodideBtn.textContent = "Clear Pyodide Cache";
+    clearPyodideBtn.style.cssText = BTN_CSS;
+    clearPyodideBtn.addEventListener("click", () => void this._clearPyodideCache());
+
     const clearOpfsBtn = document.createElement("button");
     clearOpfsBtn.type = "button";
     clearOpfsBtn.textContent = "Clear OPFS Data";
     clearOpfsBtn.style.cssText = BTN_CSS;
     clearOpfsBtn.addEventListener("click", () => void this._clearOpfs());
 
-    storageBtns.append(refreshStBtn, pruneCvmfsBtn, clearCvmfsBtn, clearRangesBtn, clearMlBtn, clearOpfsBtn);
+    storageBtns.append(refreshStBtn, pruneCvmfsBtn, clearCvmfsBtn, clearRangesBtn, clearMlBtn, clearPyodideBtn, clearOpfsBtn);
 
     const usageHead = document.createElement("div");
     usageHead.style.cssText =
@@ -479,10 +485,21 @@ class NeurodeskToolsPanel extends Widget {
         : info.mlCacheUnknownSizeEntries > 0
           ? `${info.mlCacheEntries} file(s) · ~${formatBytes(info.mlCacheBytes)} (+${info.mlCacheUnknownSizeEntries} unknown size)`
           : `${info.mlCacheEntries} file(s) · ${formatBytes(info.mlCacheBytes)}`;
+    const pyEntries = info.pyodideCacheEntries ?? 0;
+    const pyBytes = info.pyodideCacheBytes ?? 0;
+    const pyUnknown = info.pyodideCacheUnknownSizeEntries ?? 0;
+    const pySizeText = info.pyodideCacheError
+      ? `unavailable (${info.pyodideCacheError})`
+      : pyEntries === 0
+        ? "not cached yet (loads on first Python run)"
+        : pyUnknown > 0
+          ? `${pyEntries} file(s) · ~${formatBytes(pyBytes)} (+${pyUnknown} unknown size)`
+          : `${pyEntries} file(s) · ${formatBytes(pyBytes)}`;
     const lines = [
       `OPFS /data: ${info.opfsFiles} file(s) · ${formatBytes(info.opfsBytes)}${stateTag}${durability}`,
       `CVMFS cache: ${info.cvmfsObjects} object(s) · ${formatBytes(info.cvmfsBytes)} (${budgetText})`,
       `Archive ranges: ${info.archiveRangeEntries} cached block(s)`,
+      `Pyodide runtime: ${pySizeText}`,
       `ML models (lmLite): ${mlSizeText}`,
     ];
     if (info.usageBytes !== undefined && info.quotaBytes !== undefined) {
@@ -754,6 +771,15 @@ class NeurodeskToolsPanel extends Widget {
       this._renderStorage(info, "Cleared cached lmLite / Transformers.js models. Restart any running Pyodide kernel to free in-memory models.");
     } catch (err) {
       void showErrorMessage("Clear ML Cache Failed", errorMessage(err));
+    }
+  }
+
+  private async _clearPyodideCache(): Promise<void> {
+    try {
+      const info = await getBridge().clearPyodideCache();
+      this._renderStorage(info, "Cleared cached Pyodide runtime files. Next Python (Pyodide) start will re-download from CDN.");
+    } catch (err) {
+      void showErrorMessage("Clear Pyodide Cache Failed", errorMessage(err));
     }
   }
 

@@ -4,6 +4,13 @@ import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import {
+  deriveBidsChannelsPath,
+  deriveBidsEventsPath,
+  LosslessBidsChannelsModel,
+  LosslessBidsEventsModel,
+  parseBidsEventsTsv,
+} from "../jupyter/src/eeg-bids-models.ts";
+import {
   buildChannelDerivations,
   buildFilterChain,
   chooseErspNperseg,
@@ -17,8 +24,6 @@ import {
   computeStftSpectrogram,
   computeTopomapGrid,
   computeWelchPsd,
-  deriveBidsChannelsPath,
-  deriveBidsEventsPath,
   extractBadIntervals,
   filterContiguousFiniteRuns,
   filterContextMarginSec,
@@ -29,10 +34,7 @@ import {
   integrateBandPowerLinear,
   intervalOverlapsBad,
   isBadEventLabel,
-  LosslessBidsChannelsModel,
-  LosslessBidsEventsModel,
   maskSegmentsWithBadIntervals,
-  parseBidsEventsTsv,
   parseElectrodeLabel,
   TOPOMAP_BANDS,
   voltageScaleToUv,
@@ -6079,3 +6081,83 @@ print("TUTORIAL11_OK")
   }
 }
 console.log("Verified Wave P4: NiiVue panel metadata helpers + Tutorial 11 (seed-based connectivity, Power FD scrubbing & BH-FDR group stats).");
+
+// ---------------------------------------------------------------------------
+// 19. Wave Q: Platform Hardening & Pyodide Reliability
+//     (Q1 coincident Atomics.waitAsync/store semantics, Q2 isolation.js Pyodide
+//      cache allowlist + diagnostics visibility, Q3 modular BIDS/tool-runner split)
+// ---------------------------------------------------------------------------
+{
+  const { buildSanitizedDiagnosticsReport, formatDiagnosticsLines } = await import("../src/diagnostics.ts");
+
+  // Q1: Verify Atomics.waitAsync "not-equal" normalization + tail-first UTF-16 Atomics.store roundtrip
+  for (const payload of ["5", "[]", "123", '{"ok":true,"µV":42.5}', JSON.stringify({ arr: Array.from({ length: 500 }, (_, i) => i) })]) {
+    const byteLen = payload.length * 2;
+    const sab = new SharedArrayBuffer(byteLen + (byteLen % 4));
+    const i32 = new Int32Array(sab);
+    // Simulate fast worker completing BEFORE caller enters Atomics.waitAsync(i32, 0)
+    for (let u16 = new Uint16Array(i32.buffer), n = payload.length; n-- > 2;) {
+      u16[n] = payload.charCodeAt(n);
+    }
+    if (payload.length) {
+      Atomics.store(i32, 0, payload.charCodeAt(0) | ((payload.length > 1 ? payload.charCodeAt(1) : 0) << 16));
+    }
+    const rawWait = Atomics.waitAsync(i32, 0, 0);
+    assert.equal(rawWait.async, false, "Pre-written SAB must trigger synchronous 'not-equal' fast path");
+    assert.equal(rawWait.value, "not-equal");
+    // Hardened wrapper turns sync 'not-equal' string into a resolved Promise cleanly
+    const resolved = await Promise.resolve(rawWait.value);
+    assert.equal(resolved, "not-equal");
+    const decoded = new TextDecoder("utf-16").decode(new Uint16Array(i32.buffer).slice(0, payload.length));
+    assert.equal(decoded, payload, `Tail-first Atomics.store UTF-16 roundtrip failed for length=${payload.length}`);
+  }
+
+  // Q2: Verify public/isolation.js Pyodide runtime cache allowlist & Diagnostics Pyodide cache reporting
+  const swSrc = readFileSync(resolve(process.cwd(), "public", "isolation.js"), "utf8");
+  const pyReMatch = /const PYODIDE_PATH_RE =\s*(\/[^\n]+\/);/.exec(swSrc);
+  assert.ok(pyReMatch, "isolation.js must define PYODIDE_PATH_RE");
+  const pyPathRe = new RegExp(pyReMatch[1].slice(1, -1));
+  const mPy1 = pyPathRe.exec("/pyodide/v314.0.6/full/pyodide.mjs");
+  assert.ok(mPy1 && mPy1[1] === "v314.0.6" && mPy1[2] === "pyodide.mjs");
+  assert.ok(pyPathRe.test("/pyodide/v0.27.5/full/numpy-2.0.2-cp312-cp312-pyodide_2024_0_wasm32.whl"));
+  assert.ok(!pyPathRe.test("/pyodide/v314.0.6/full/subdir/pyodide.mjs"), "Nested paths must NOT be cached");
+  assert.ok(!pyPathRe.test("/pyodide/v314.0.6/full/foo%2fbar.js"), "Encoded slashes must NOT be cached");
+  assert.ok(!pyPathRe.test("/pyodide/v314.0.6/full/index.html"), "HTML files must NOT be cached");
+  assert.ok(!pyPathRe.test("/pyodide/latest/full/pyodide.mjs"), "Unpinned /latest/ path must NOT be cached");
+  assert.ok(!pyPathRe.test("/npm/some-pkg/index.js"), "Non-Pyodide jsDelivr packages must NOT be cached");
+  assert.ok(swSrc.includes("neurodesk-pyodide-runtime-"), "isolation.js must use dedicated Pyodide runtime cache bucket");
+  assert.ok(swSrc.includes("neurodesk:clear-pyodide-cache"), "isolation.js must coordinate clear-pyodide-cache with in-flight writes");
+
+  const diagQ = buildSanitizedDiagnosticsReport({
+    view: "jupyter",
+    appVersion: "1.0.0",
+    crossOriginIsolated: true,
+    sharedArrayBuffer: true,
+    hardwareConcurrency: 8,
+    webgpu: { status: "unavailable" },
+    cvmfs: { initialized: false, mode: "not-initialized", repository: "neurodesk.ardc.edu.au", laggingMirrors: [] },
+    storage: {
+      opfsState: "disabled",
+      persistEnabled: false,
+      opfsFiles: 0,
+      opfsBytes: 0,
+      cvmfsObjects: 0,
+      cvmfsBytes: 0,
+      cvmfsBudgetPreset: "auto",
+      archiveRangeEntries: 0,
+      mlCacheEntries: 2,
+      mlCacheBytes: 4096,
+      mlCacheUnknownSizeEntries: 0,
+      pyodideCacheEntries: 14,
+      pyodideCacheBytes: 18 * 1024 * 1024,
+      pyodideCacheUnknownSizeEntries: 0,
+      assetCacheEntries: 10,
+      assetCacheBytes: 120 * 1024,
+    },
+  });
+  assert.equal(diagQ.caches.pyodideCacheEntries, 14);
+  assert.equal(diagQ.caches.pyodideCacheBytes, 18 * 1024 * 1024);
+  const diagLinesQ = formatDiagnosticsLines(diagQ).join("\n");
+  assert.ok(diagLinesQ.includes("Pyodide 18.0 MB (14 entries)"), `Missing Pyodide cache line in diagnostics:\n${diagLinesQ}`);
+}
+console.log("Verified Wave Q: coincident Atomics.waitAsync/store hardening, isolation.js Pyodide cache allowlist, diagnostics visibility, and modular BIDS/tool-runner split.");

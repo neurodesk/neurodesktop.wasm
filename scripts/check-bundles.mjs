@@ -196,3 +196,95 @@ if (!reportOnly && (!eagerOk || !maxChunkOk || !splitOk)) {
   );
   process.exit(1);
 }
+
+// Verify jupyter-lite.json -> remoteEntry -> referenced chunks -> coincident worker
+// all resolve on disk and carry all three Atomics.waitAsync / Atomics.store fixes.
+const pyodideStaticDir = resolve(distDir, "jupyter", "extensions", "@jupyterlite", "pyodide-kernel-extension", "static");
+const COINCIDENT_UUID = "64e10b34-2bf7-4616-9668-f99de5aa046e";
+const WAIT_PATCH_RE = /\{value:Promise\.resolve\([A-Za-z_$][\w$]*\([A-Za-z_$][\w$]*,0\)\.value\)\}/;
+const STATUS_STORE_RE = /Atomics\.store\([A-Za-z_$][\w$]*,0,1\)/;
+const TAIL_COPY_STORE_RE =
+  /for\(let ([A-Za-z_$][\w$]*)=new [A-Za-z_$][\w$]*\(([A-Za-z_$][\w$]*)\.buffer\),([A-Za-z_$][\w$]*)=([A-Za-z_$][\w$]*)\.length;\3-->2;\)\1\[\3\]=\4\.charCodeAt\(\3\);if\(\4\.length\)Atomics\.store\(\2,0,\4\.charCodeAt\(0\)\|\(\(\4\.length>1\?\4\.charCodeAt\(1\):0\)<<16\)\)/;
+
+const builtLiteJson = JSON.parse(readFileSync(resolve(distDir, "jupyter", "jupyter-lite.json"), "utf8"));
+const pyExtEntry = (builtLiteJson["jupyter-config-data"]?.federated_extensions ?? []).find(
+  (ext) => ext?.name === "@jupyterlite/pyodide-kernel-extension",
+);
+const pyRemoteRel = pyExtEntry?.load;
+const pyRemotePath = pyRemoteRel
+  ? resolve(distDir, "jupyter", "extensions", "@jupyterlite", "pyodide-kernel-extension", pyRemoteRel)
+  : "";
+if (!pyRemotePath || !existsSync(pyRemotePath)) {
+  console.error(`Missing pyodide-kernel-extension remoteEntry referenced by jupyter-lite.json: ${pyRemoteRel}`);
+  process.exit(1);
+}
+const pyRemoteSrc = readFileSync(pyRemotePath, "utf8");
+// Extract the filename hash map directly from Rspack/Webpack's chunk URL resolver
+// (e.g. `""+e+"."+({88:"...",95:"..."})[e]+".js"`), not the trailing `?v=` query map.
+const pyFileMapMatch = /\+\s*"\."\s*\+\s*\(\{([^}]+)\}\)\[[A-Za-z_$][\w$]*\]\s*\+\s*"\.js/.exec(pyRemoteSrc);
+if (!pyFileMapMatch) {
+  console.error(`Could not locate chunk filename hash map in ${pyRemoteRel}`);
+  process.exit(1);
+}
+const pyChunkMap = new Map();
+for (const rawEntry of pyFileMapMatch[1].split(",")) {
+  if (!rawEntry.trim()) continue;
+  const em = /^\s*(?:"([^"]+)"|'([^']+)'|([A-Za-z0-9_$]+))\s*:\s*["']([^"']+)["']\s*$/.exec(rawEntry);
+  if (!em) {
+    console.error(`Unparseable chunk filename map entry in ${pyRemoteRel}: ${rawEntry.trim()}`);
+    process.exit(1);
+  }
+  const id = em[1] ?? em[2] ?? em[3];
+  const hash = em[4];
+  pyChunkMap.set(id, hash);
+}
+if (pyChunkMap.size < 2) {
+  console.error(`Expected >= 2 distinct chunk IDs in filename map of ${pyRemoteRel} (found ${pyChunkMap.size})`);
+  process.exit(1);
+}
+const referencedChunks = [...pyChunkMap.entries()].map(([id, hash]) => `${id}.${hash}.js`);
+const referencedWorkers = new Set();
+const activeCoincidentFiles = new Set();
+for (const chunkFile of referencedChunks) {
+  const chunkPath = resolve(pyodideStaticDir, chunkFile);
+  if (!existsSync(chunkPath)) {
+    console.error(`Missing chunk ${chunkFile} referenced by ${pyRemoteRel}`);
+    process.exit(1);
+  }
+  const chunkSrc = readFileSync(chunkPath, "utf8");
+  if (chunkSrc.includes(COINCIDENT_UUID)) {
+    activeCoincidentFiles.add(chunkFile);
+  }
+  for (const wm of chunkSrc.matchAll(/coincident\.worker\.[a-f0-9]{16}\.js/g)) {
+    referencedWorkers.add(wm[0]);
+  }
+}
+if (referencedWorkers.size === 0) {
+  console.error(`No coincident.worker.<hash>.js reference found in chunks selected by ${pyRemoteRel}`);
+  process.exit(1);
+}
+for (const workerFile of referencedWorkers) {
+  const workerPath = resolve(pyodideStaticDir, workerFile);
+  if (!existsSync(workerPath)) {
+    console.error(`Missing coincident worker ${workerFile} referenced by chunks of ${pyRemoteRel}`);
+    process.exit(1);
+  }
+  const workerSrc = readFileSync(workerPath, "utf8");
+  if (!workerSrc.includes(COINCIDENT_UUID)) {
+    console.error(`Referenced coincident worker ${workerFile} is missing coincident runtime`);
+    process.exit(1);
+  }
+  activeCoincidentFiles.add(workerFile);
+}
+if (activeCoincidentFiles.size < 2) {
+  console.error(`Expected >= 2 active coincident bundles reachable from ${pyRemoteRel}, found ${activeCoincidentFiles.size}`);
+  process.exit(1);
+}
+for (const name of activeCoincidentFiles) {
+  const src = readFileSync(resolve(pyodideStaticDir, name), "utf8");
+  if (!WAIT_PATCH_RE.test(src) || !STATUS_STORE_RE.test(src) || !TAIL_COPY_STORE_RE.test(src)) {
+    console.error(`Incomplete coincident Atomics.waitAsync/store hardening in ${name}`);
+    process.exit(1);
+  }
+}
+console.log(`${"pyodide coincident".padEnd(16)} ${String(activeCoincidentFiles.size).padStart(8)} files  [OK] (waitAsync + dual Atomics.store + rehashed)`);

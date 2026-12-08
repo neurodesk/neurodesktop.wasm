@@ -9,6 +9,15 @@ import { Widget } from "@lumino/widgets";
 import { DRIVE_NAME, errorMessage, getBridge } from "./bridge";
 import { buildEegAnalysisNotebook } from "./eeg-notebook";
 import {
+  deriveBidsChannelsPath,
+  deriveBidsEventsPath,
+  LosslessBidsChannelsModel,
+  LosslessBidsEventsModel,
+  MAX_BIDS_CHANNELS_BYTES,
+  MAX_BIDS_EVENTS_BYTES,
+  type ParsedBidsEvent,
+} from "./eeg-bids-models";
+import {
   buildChannelDerivations,
   buildFilterChain,
   chooseErspNperseg,
@@ -21,8 +30,6 @@ import {
   computeStftSpectrogram,
   computeTopomapGrid,
   computeWelchPsd,
-  deriveBidsChannelsPath,
-  deriveBidsEventsPath,
   ELECTRODE_2D_COORDS,
   extractBadIntervals,
   filterContiguousFiniteRuns,
@@ -32,11 +39,7 @@ import {
   formatWelchPsdCsv,
   intervalOverlapsBad,
   isBadEventLabel,
-  LosslessBidsChannelsModel,
-  LosslessBidsEventsModel,
   maskSegmentsWithBadIntervals,
-  MAX_BIDS_CHANNELS_BYTES,
-  MAX_BIDS_EVENTS_BYTES,
   MAX_ERP_EPOCHS,
   parseElectrodeLabel,
   TOPOMAP_BANDS,
@@ -50,7 +53,6 @@ import {
   type ErpTopomapGridResult,
   type ErspResult,
   type JointMultiChannelErpResult,
-  type ParsedBidsEvent,
   type StftSpectrogramResult,
   type TopomapGridResult,
   type WelchPsdResult,
