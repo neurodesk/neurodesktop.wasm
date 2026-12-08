@@ -636,6 +636,7 @@ export interface NeurodeskBridge {
   cancelArchiveSave(build: string): boolean;
   removeArchive(build: string): Promise<BridgeRemoveArchiveResult>;
   canDeleteArchives(): boolean;
+  peekPendingPipeline(): BridgePendingPipeline | undefined;
   consumePendingPipeline(): BridgePendingPipeline | undefined;
   convertDicomInWorkspace(path: string, outputDir?: string): Promise<BridgeDicomResult>;
   pickAndConvertDicoms(folderMode?: boolean): Promise<BridgeDicomResult | undefined>;
@@ -688,6 +689,8 @@ export interface NeurodeskBridge {
   inspectLocalBids(dirPath: string): Promise<BridgeBidsInspection>;
   subscribeCrosshair(listener: (msg: BridgeCrosshairSyncMessage) => void): () => void;
   broadcastCrosshair(msg: BridgeCrosshairSyncMessage): void;
+  /** Lazily loads the Boutiques tool descriptor registry chunk on first use and returns all descriptors. */
+  loadToolDescriptors(): Promise<BridgeToolDescriptor[]>;
   toolDescriptors(): BridgeToolDescriptor[];
   buildToolArgv(
     idOrName: string,

@@ -716,7 +716,8 @@ def test_local_bids_inspector(page: Page, lab: Frame) -> None:
 def test_boutiques_descriptors(page: Page) -> None:
     print("[3/7] Testing expanded Boutiques tool descriptors (9 tools, resolveToolOutputs, hardened validation)…")
     result = page.evaluate(
-        """() => {
+        """async () => {
+          await window.__neurodesk.loadToolDescriptors();
           const descs = window.__neurodesk.toolDescriptors();
           const names = descs.map(d => d.name);
           const ids = descs.map(d => d.id);
@@ -2550,7 +2551,8 @@ def test_wave_i_features(
 
     # 1. Verify the 3 new Wave I3 arm64 Boutiques descriptors (total 12)
     desc_check = page.evaluate(
-        """() => {
+        """async () => {
+          await window.__neurodesk.loadToolDescriptors();
           const ids = window.__neurodesk.toolDescriptors().map((d) => d.id);
           const fslmaths = window.__neurodesk.buildToolArgv('fsl-fslmaths', {
             input: 't1.nii.gz', threshold: 0.5, binarize: true, output: 'sm.nii.gz',
@@ -3537,6 +3539,7 @@ def test_wave_k_features(
     # 12g. Wave K3: 15 Verified arm64 Boutiques Descriptors + Tutorial 07
     k3 = page.evaluate("""async () => {
         const b = window.__neurodesk;
+        await b.loadToolDescriptors();
         const ids = b.toolDescriptors().map((d) => d.id);
         const tuts = b.tutorials().map((t) => t.id);
         const tutPath = await b.installTutorial('bids-cohort-qc-group');
@@ -3564,7 +3567,7 @@ def test_wave_l_features(
     lab = wait_for_jupyter_frame(page, timeout_s=60.0)
 
     # 13a. L2/N2/O3: 23 Verified arm64 Boutiques Descriptors (including Wave O3 fsl-cluster, fsl-fslmeants, fsl-susan)
-    desc_ids = page.evaluate("() => window.__neurodesk.toolDescriptors().map((d) => d.id)")
+    desc_ids = page.evaluate("async () => (await window.__neurodesk.loadToolDescriptors()).map((d) => d.id)")
     assert len(desc_ids) == 23, f"Expected 23 Boutiques descriptors, got {len(desc_ids)}: {desc_ids}"
     for req_id in ("fsl-dtifit", "fsl-fslroi", "fsl-mcflirt", "fsl-fslmerge", "fsl-fslsplit", "fsl-cluster", "fsl-fslmeants", "fsl-susan"):
         assert req_id in desc_ids, f"Missing expected FSL descriptor {req_id} in {desc_ids}"
@@ -4116,7 +4119,7 @@ def test_wave_m_features(
 
     # 14d. M4: Tutorial 08 (fmri-qc-clusters) presence (+ live Pyodide execution when not skip_vm)
     tut_ids = page.evaluate("() => window.__neurodesk.tutorials().map((t) => t.id)")
-    assert "fmri-qc-clusters" in tut_ids and len(tut_ids) == 10, f"Expected 10 tutorials including fmri-qc-clusters, got {tut_ids}"
+    assert "fmri-qc-clusters" in tut_ids and len(tut_ids) == 11, f"Expected 11 tutorials including fmri-qc-clusters, got {tut_ids}"
     tut08_path = page.evaluate("async () => await window.__neurodesk.installTutorial('fmri-qc-clusters')")
     assert tut08_path.endswith("08_fmri_qc_and_clusters.ipynb"), f"Unexpected Tutorial 08 path: {tut08_path}"
     if not skip_vm:
@@ -4426,7 +4429,7 @@ def test_wave_n_features(
 
     # 15c. N4: Tutorial 09 (motion-fd-cluster-rois) install (+ live Pyodide execution when not skip_vm)
     tut_ids_n = page.evaluate("() => window.__neurodesk.tutorials().map((t) => t.id)")
-    assert "motion-fd-cluster-rois" in tut_ids_n and len(tut_ids_n) == 10, f"Expected 10 tutorials including motion-fd-cluster-rois, got {tut_ids_n}"
+    assert "motion-fd-cluster-rois" in tut_ids_n and len(tut_ids_n) == 11, f"Expected 11 tutorials including motion-fd-cluster-rois, got {tut_ids_n}"
     tut09_path = page.evaluate("async () => await window.__neurodesk.installTutorial('motion-fd-cluster-rois')")
     assert tut09_path.endswith("09_motion_fd_and_cluster_rois.ipynb"), f"Unexpected Tutorial 09 path: {tut09_path}"
     if not skip_vm:
@@ -4701,8 +4704,9 @@ def test_wave_o_features(
     print("  ✓ O2: EEG Excl. BAD + ERSP + ERSP CSV + Cohort BIDS Health & Grand-Average ERP SVG verified")
 
     # 16d. O3: Tool Runner ordered multi-file list UI (fsl-fslmerge) + fsl-cluster = separator
-    args_check = page.evaluate("""() => {
+    args_check = page.evaluate("""async () => {
         const b = window.__neurodesk;
+        await b.loadToolDescriptors();
         const mergeArgv = b.buildToolArgv('fsl-fslmerge', { axis: '-t', output: 'm.nii.gz', inputs: ['a.nii.gz', 'b.nii.gz', 'c.nii.gz'] });
         const clusArgv = b.buildToolArgv('fsl-cluster', { input: 'z.nii.gz', threshold: 3.1, connectivity: 26, othresh: 'thr.nii.gz' });
         return { mergeArgv, clusArgv };
@@ -4713,7 +4717,7 @@ def test_wave_o_features(
 
     # 16e. O4: Tutorial 10 (bids-health-ersp-scrub) install (+ live Pyodide execution when not skip_vm)
     tut_ids_o = page.evaluate("() => window.__neurodesk.tutorials().map((t) => t.id)")
-    assert "bids-health-ersp-scrub" in tut_ids_o and len(tut_ids_o) == 10, f"Expected 10 tutorials including bids-health-ersp-scrub, got {tut_ids_o}"
+    assert "bids-health-ersp-scrub" in tut_ids_o and len(tut_ids_o) == 11, f"Expected 11 tutorials including bids-health-ersp-scrub, got {tut_ids_o}"
     tut10_path = page.evaluate("async () => await window.__neurodesk.installTutorial('bids-health-ersp-scrub')")
     assert tut10_path.endswith("10_bids_validation_and_ersp_qc.ipynb"), f"Unexpected Tutorial 10 path: {tut10_path}"
     if not skip_vm:
@@ -4755,7 +4759,101 @@ def test_wave_o_features(
         assert tut10_visible, "Tutorial 10 outputs must be visible to the Neurodesk /data bridge (written to /drive)"
         print("  ✓ O4: Tutorial 10 (10_bids_validation_and_ersp_qc.ipynb) + LIVE Pyodide execution & /data bridge visibility verified")
     else:
-        print("  ✓ O4: Tutorial 10 (10_bids_validation_and_ersp_qc.ipynb, 10 tutorials total) install verified")
+        print("  ✓ O4: Tutorial 10 (10_bids_validation_and_ersp_qc.ipynb, 11 tutorials total) install verified")
+
+
+def test_wave_p4_features(
+    page: Page,
+    lab: FrameLocator,
+    url: str,
+    browser: Browser,
+    on_console: Callable[[ConsoleMessage], None],
+    page_errors: list[str],
+    skip_vm: bool,
+) -> None:
+    print("[17/17] Testing Wave P4 (P4a lazy Boutiques tool runtime in jupyter.html, P4b modular renderers/panels, P4c Tutorial 11)…")
+    # 17a. P4a: Reload jupyter.html cleanly and verify the Boutiques registry is NOT eagerly loaded on boot
+    page.reload(wait_until="domcontentloaded", timeout=60000)
+    lab = wait_for_jupyter_frame(page, timeout_s=60.0)
+    cold_guard = page.evaluate("""() => {
+        try {
+            window.__neurodesk.toolDescriptors();
+            return { threw: false, msg: '' };
+        } catch (err) {
+            return { threw: true, msg: String(err) };
+        }
+    }""")
+    assert cold_guard["threw"] and "loadToolDescriptors" in cold_guard["msg"], (
+        f"Expected toolDescriptors() to be lazily deferred before loadToolDescriptors(): {cold_guard}"
+    )
+
+    # Opening Tool Forms from the sidebar must transparently lazy-load the Boutiques registry
+    if lab.locator(".nd-tools-panel:visible").count() == 0:
+        lab.locator("[title='Neurodesk Tools & Modules']").first.click()
+    lab.locator(".nd-tools-panel button:has-text('Tool Forms')").first.click()
+    lab.locator(".nd-tool-forms").first.wait_for(state="visible", timeout=15000)
+    hydrated_count = page.evaluate("() => window.__neurodesk.toolDescriptors().length")
+    assert hydrated_count == 23, f"Expected 23 descriptors hydrated after opening Tool Forms, got {hydrated_count}"
+    print("  ✓ P4a: Cold-boot lazy Boutiques deferral + transparent Tool Forms hydration (23 tools) verified")
+
+    # 17b. P4c: Tutorial 11 (seed-connectivity-group-stats) install (+ live Pyodide execution when not skip_vm)
+    tut_ids_p4 = page.evaluate("() => window.__neurodesk.tutorials().map((t) => t.id)")
+    assert "seed-connectivity-group-stats" in tut_ids_p4 and len(tut_ids_p4) == 11, (
+        f"Expected 11 tutorials including seed-connectivity-group-stats, got {tut_ids_p4}"
+    )
+    tut11_path = page.evaluate("async () => await window.__neurodesk.installTutorial('seed-connectivity-group-stats')")
+    assert tut11_path.endswith("11_seed_connectivity_and_group_stats.ipynb"), f"Unexpected Tutorial 11 path: {tut11_path}"
+    tut11_cells = page.evaluate(
+        "async (p) => JSON.parse(new TextDecoder().decode(await window.__neurodesk.read(p))).cells.length",
+        tut11_path,
+    )
+    assert tut11_cells == 4, f"Expected 4 cells in Tutorial 11, got {tut11_cells}"
+
+    if not skip_vm:
+        if lab.locator(".jp-FileBrowser:visible").count() == 0:
+            lab.locator("[data-id='filebrowser']").first.click()
+        root_crumb = lab.locator(".jp-FileBrowser-crumbs .jp-BreadCrumbs-home").first
+        if root_crumb.is_visible():
+            root_crumb.click()
+            page.wait_for_timeout(250)
+        lab.locator("[title='Refresh File List'], [data-command='filebrowser:refresh']").first.click()
+        page.wait_for_timeout(300)
+        lab.locator(".jp-DirListing-item:has-text('tutorials')").first.dblclick()
+        page.wait_for_timeout(300)
+        nb11_item = lab.locator(".jp-DirListing-item:has-text('11_seed_connectivity_and_group_stats.ipynb')").first
+        nb11_item.wait_for(state="visible", timeout=15000)
+        nb11_item.dblclick()
+        nb11 = lab.locator(".jp-NotebookPanel:visible").first
+        nb11.wait_for(state="visible", timeout=20000)
+        page.wait_for_timeout(1200)
+        lab.locator(".lm-MenuBar-itemLabel:has-text('Run')").first.click()
+        lab.locator(".lm-Menu-itemLabel:has-text('Run All Cells')").first.click()
+        nb11_out = ""
+        deadline = time.time() + 120.0
+        while time.time() < deadline:
+            nb11_out = "\n".join(nb11.locator(".jp-OutputArea-output").all_inner_texts())
+            if "Traceback (most recent call last)" in nb11_out:
+                raise AssertionError(f"Live Pyodide Tutorial 11 failed:\n{nb11_out[-800:]}")
+            if "TUTORIAL11_FDR_DONE sig=" in nb11_out:
+                break
+            page.wait_for_timeout(500)
+        assert "scrubbed 4/60 frames: [12, 27, 41, 52]" in nb11_out and "Saved Fisher-z connectivity map" in nb11_out, (
+            f"Tutorial 11 missing expected connectivity output:\n{nb11_out[-600:]}"
+        )
+        assert "TUTORIAL11_FDR_DONE sig=DMN_PCC_mPFC,DMN_DLPFC_anti" in nb11_out, (
+            f"Tutorial 11 missing expected BH-FDR group stats output:\n{nb11_out[-600:]}"
+        )
+        tut11_visible = page.evaluate("""async () => {
+            try {
+                const st1 = await window.__neurodesk.stat('tutorial11_bids/sub-01/func/sub-01_task-rest_stat-z_statmap.nii.gz');
+                const st2 = await window.__neurodesk.stat('tutorial11_bids/derivatives/connectivity_cohort_z.tsv');
+                return st1.size > 0 && st2.size > 0;
+            } catch { return false; }
+        }""")
+        assert tut11_visible, "Tutorial 11 outputs must be visible to the Neurodesk /data bridge (written to /drive)"
+        print("  ✓ P4c: Tutorial 11 (11_seed_connectivity_and_group_stats.ipynb) + LIVE Pyodide execution & /data bridge visibility verified")
+    else:
+        print("  ✓ P4c: Tutorial 11 (11_seed_connectivity_and_group_stats.ipynb, 11 tutorials total) install verified")
 
 
 def main() -> int:
@@ -4842,6 +4940,7 @@ def main() -> int:
                 test_wave_m_features(page, lab, url, browser, on_console, page_errors, skip_vm=args.skip_vm)
                 test_wave_n_features(page, lab, url, browser, on_console, page_errors, skip_vm=args.skip_vm)
                 test_wave_o_features(page, lab, url, browser, on_console, page_errors, skip_vm=args.skip_vm)
+                test_wave_p4_features(page, lab, url, browser, on_console, page_errors, skip_vm=args.skip_vm)
             except BaseException as exc:
                 failed_exc = exc
                 if trace_dir:

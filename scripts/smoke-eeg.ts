@@ -2733,7 +2733,7 @@ console.log("Verified Wave J: Streaming SHA-1 Git diff, shared diagnostics parit
   );
 
   // Tutorial 07
-  assert.equal(TUTORIALS.length, 10, `Expected 10 built-in tutorials, got ${TUTORIALS.length}`);
+  assert.equal(TUTORIALS.length, 11, `Expected 11 built-in tutorials, got ${TUTORIALS.length}`);
   const tutPath = await installTutorialNotebook(ws, "bids-cohort-qc-group");
   assert.equal(tutPath, "tutorials/07_bids_cohort_qc_group.ipynb");
   const tutJson = JSON.parse(new TextDecoder().decode(await ws.read(tutPath))) as { nbformat: number; cells: unknown[] };
@@ -5890,8 +5890,8 @@ console.log("Verified Wave N: N1 INT16 cluster mask export + geometry/LUT/Cohort
     "Migrated legacy fslmerge batch must keep reference volume in slot 1",
   );
 
-  // ---- O4: Tutorial 10 Verification (10 tutorials total + CPython execution/syntax parity) ----
-  assert.equal(TUTORIALS.length, 10, `Expected 10 tutorials, got ${TUTORIALS.length}`);
+  // ---- O4: Tutorial 10 Verification (11 tutorials total + CPython execution/syntax parity) ----
+  assert.equal(TUTORIALS.length, 11, `Expected 11 tutorials, got ${TUTORIALS.length}`);
   const tut10 = tutorialNotebook("bids-health-ersp-scrub");
   assert.equal(tut10.cells.length, 3);
   const tut10Code = tut10.cells
@@ -5945,3 +5945,137 @@ print("TUTORIAL10_OK")
   }
 }
 console.log("Verified Wave O: O1 unified qform/sform + bounded BIDS health + two-sided bookmarks, O2 BAD_* masking + ERSP + Grand-Average ERP + SPM/scrub TSV, O3 Boutiques list:true + flag-separator + 23 descriptors + fslmerge migration, and O4 Tutorial 10.");
+
+// ---------------------------------------------------------------------------
+// 18. Wave P4: Extracted NiiVue panel metadata helpers + Offline Tutorial 11
+//     (Seed-Based fMRI Connectivity + Power FD Scrubbing + Group BH-FDR)
+// ---------------------------------------------------------------------------
+{
+  const { buildMotionScrubExport, extractNiftiMetadata } = await import("../src/niivue/panels.ts");
+  const { TUTORIALS } = await import("../src/jupyter/tutorials.ts");
+  const { tutorialNotebook } = await import("../src/jupyter/tutorials-data.ts");
+  const { gzipSync } = await import("node:zlib");
+
+  // P4b: Verify extracted extractNiftiMetadata (raw + gzipped NIfTI-1) and buildMotionScrubExport
+  const rawNii = new Uint8Array(352);
+  const dv = new DataView(rawNii.buffer);
+  dv.setInt32(0, 348, true);
+  dv.setInt16(40, 3, true);
+  dv.setInt16(42, 4, true);
+  dv.setInt16(44, 4, true);
+  dv.setInt16(46, 4, true);
+  dv.setInt16(70, 16, true);
+  dv.setFloat32(76, 1.0, true);
+  dv.setFloat32(80, 2.0, true);
+  dv.setFloat32(84, 2.0, true);
+  dv.setFloat32(88, 2.0, true);
+  dv.setFloat32(112, 2.5, true);
+  dv.setFloat32(116, -10.0, true);
+  dv.setInt16(252, 2, true); // qform_code = 2
+  dv.setInt16(254, 4, true); // sform_code = 4 (MNI152)
+  dv.setFloat32(280, 2.0, true);
+  dv.setFloat32(300, 2.0, true);
+  dv.setFloat32(320, 2.0, true);
+  rawNii.set([0x6e, 0x2b, 0x31, 0x00], 344);
+
+  const metaRaw = await extractNiftiMetadata(rawNii, false);
+  assert.equal(metaRaw.scaling?.slope, 2.5);
+  assert.equal(metaRaw.scaling?.inter, -10.0);
+  assert.equal(metaRaw.effectiveXformCode, 4);
+  assert.equal(metaRaw.rawHeader348?.byteLength, 348);
+
+  const metaGzQ = await extractNiftiMetadata(new Uint8Array(gzipSync(rawNii)), true);
+  assert.equal(metaGzQ.scaling?.slope, 2.5);
+  assert.equal(metaGzQ.effectiveXformCode, 2);
+
+  const { inspectMotionSidecarText } = await import("../src/niivue/analysis.ts");
+  const mockMotionQc = inspectMotionSidecarText(
+    "0 0 0 0 0 0\n0 0 0 0.1 0 0\n0 0 0 1.3 0 0\n0 0 0 1.35 0 0\n",
+    { path: "bids/sub-01/func/sub-01_task-rest_bold.par", format: "mcflirt_par", niftiFrames: 4 },
+  );
+  const scrubExp = buildMotionScrubExport(
+    mockMotionQc,
+    "bids/sub-01/func/sub-01_task-rest_bold.nii.gz",
+  );
+  assert.equal(scrubExp.dir, "bids/sub-01/func");
+  assert.equal(scrubExp.desired, "sub-01_task-rest_bold_desc-motion_scrub.tsv");
+  assert.deepEqual(scrubExp.exported.outlierFrames, [2]);
+
+  // P4c: Tutorial 11 Verification (11 tutorials total + CPython execution/syntax parity)
+  assert.equal(TUTORIALS.length, 11, `Expected 11 tutorials, got ${TUTORIALS.length}`);
+  const tut11 = tutorialNotebook("seed-connectivity-group-stats");
+  assert.equal(tut11.cells.length, 4);
+  const tut11Code = tut11.cells
+    .filter((c) => c.cell_type === "code")
+    .map((c) => c.source.join(""))
+    .join("\n\n");
+  assert.ok(tut11Code.includes('"/drive/tutorial11_bids"'), "Tutorial 11 must write to Pyodide's /drive mount when available");
+
+  const tmpDirP4 = mkdtempSync(join(tmpdir(), "neurodesk-wave-p4-"));
+  try {
+    const pyRunnerP4 = `
+import gzip, json, os, struct, sys, types
+root_tmp = ${JSON.stringify(tmpDirP4)}
+src = ${JSON.stringify(tut11Code)}.replace(
+    'root = "/drive/tutorial11_bids" if os.path.isdir("/drive") else ("/data/tutorial11_bids" if os.path.isdir("/data") else "tutorial11_bids")',
+    f'root = {os.path.join(root_tmp, "tutorial11_bids")!r}',
+)
+compile(src, "tutorial11.py", "exec")
+try:
+    import numpy, scipy
+except ImportError:
+    print("SYNTAX_ONLY_OK")
+    sys.exit(0)
+plt_mod = types.ModuleType("matplotlib.pyplot")
+class _Ax:
+    def imshow(self, *a, **k): return object()
+    def bar(self, *a, **k): return object()
+    def axhline(self, *a, **k): pass
+    def set_xticks(self, *a, **k): pass
+    def set_xticklabels(self, *a, **k): pass
+    def set_xlabel(self, *a, **k): pass
+    def set_ylabel(self, *a, **k): pass
+    def set_title(self, *a, **k): pass
+    def legend(self, *a, **k): pass
+class _Fig:
+    def colorbar(self, *a, **k): pass
+plt_mod.subplots = lambda *a, **k: (_Fig(), [_Ax(), _Ax()])
+plt_mod.tight_layout = lambda *a, **k: None
+plt_mod.show = lambda *a, **k: None
+mpl_mod = types.ModuleType("matplotlib")
+mpl_mod.pyplot = plt_mod
+sys.modules["matplotlib"] = mpl_mod
+sys.modules["matplotlib.pyplot"] = plt_mod
+ns = {}
+exec(src, ns)
+# Validate scientific invariants & written NIfTI-1 Fisher-z output
+assert ns["scrubbed_idx"] == [12, 27, 41, 52], f"Expected exact scrubbed frames, got {ns['scrubbed_idx']}"
+assert ns["target_r"] > 0.85, f"Expected strong positive PCC->mPFC correlation, got {ns['target_r']}"
+assert ns["anti_r"] < -0.75, f"Expected strong negative PCC->DLPFC correlation, got {ns['anti_r']}"
+assert abs(ns["noise_r_raw"]) > 0.35 and abs(ns["noise_r_scrub"]) < 0.25, (
+    f"Scrubbing must suppress motion-induced correlation on noise ROI: raw={ns['noise_r_raw']}, scrub={ns['noise_r_scrub']}"
+)
+with gzip.open(ns["statmap_path"], "rb") as gz:
+    raw = gz.read()
+assert len(raw) == 352 + 16 * 16 * 12 * 4, f"Unexpected Fisher-z NIfTI byte size: {len(raw)}"
+assert struct.unpack_from("<i", raw, 0)[0] == 348 and raw[344:348] == b"n+1\\x00"
+qoff = struct.unpack_from("<3f", raw, 268)
+soff = (struct.unpack_from("<f", raw, 292)[0], struct.unpack_from("<f", raw, 308)[0], struct.unpack_from("<f", raw, 324)[0])
+assert qoff == soff == (-24.0, -24.0, -18.0), f"Expected matching qform/sform origins, got qoff={qoff}, soff={soff}"
+by_name = {r["roi"]: r for r in ns["results"]}
+assert by_name["DMN_PCC_mPFC"]["q_fdr"] < 0.01, f"DMN_PCC_mPFC should survive BH-FDR: {by_name['DMN_PCC_mPFC']}"
+assert by_name["DMN_DLPFC_anti"]["q_fdr"] < 0.05, f"DMN_DLPFC_anti should survive BH-FDR: {by_name['DMN_DLPFC_anti']}"
+assert by_name["Motor_L_R"]["q_fdr"] > 0.15, f"Null Motor_L_R should not be significant: {by_name['Motor_L_R']}"
+assert by_name["Visual_V1_V2"]["q_fdr"] > 0.15, f"Null Visual_V1_V2 should not be significant: {by_name['Visual_V1_V2']}"
+print("TUTORIAL11_OK")
+`;
+    const pyOutP4 = execFileSync("python3", ["-c", pyRunnerP4], { encoding: "utf8" });
+    assert.ok(
+      pyOutP4.includes("TUTORIAL11_OK") || pyOutP4.includes("SYNTAX_ONLY_OK"),
+      `Unexpected Tutorial 11 runner output:\n${pyOutP4}`,
+    );
+  } finally {
+    rmSync(tmpDirP4, { recursive: true, force: true });
+  }
+}
+console.log("Verified Wave P4: NiiVue panel metadata helpers + Tutorial 11 (seed-based connectivity, Power FD scrubbing & BH-FDR group stats).");

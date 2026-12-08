@@ -79,6 +79,13 @@ export const TUTORIALS: TutorialSpec[] = [
     description: "Build a deterministic offline BIDS dataset with synthetic EDF+ alpha-ERD + BAD_muscle annotations and 4D BOLD + SPM rp_*.txt motion spikes, verify BAD_* exclusion & ERSP dB spectrograms in SciPy, and export BIDS motion_outlier00 scrub confounds.",
     kernel: "python",
   },
+  {
+    id: "seed-connectivity-group-stats",
+    filename: "11_seed_connectivity_and_group_stats.ipynb",
+    title: "Seed-Based fMRI Connectivity & Group FDR Statistics (Pyodide)",
+    description: "Generate a synthetic 4D resting-state BOLD volume + MCFLIRT .par motion spikes, compute Power-FD scrubbed seed Pearson r / Fisher-z stat-map NIfTI, and run 10-subject Welch t, Mann-Whitney U, Hedges' g & Benjamini-Hochberg FDR in Pyodide (zero VM boot or external data downloads).",
+    kernel: "python",
+  },
 ];
 
 /**

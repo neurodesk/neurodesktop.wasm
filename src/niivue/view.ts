@@ -4,21 +4,12 @@ import {
   computeGlobalFmriQcAsync,
   computeMultiLabelRoiStats,
   computeRobustWindowRange,
-  computeVoxelTsnr,
   deriveMotionSidecarCandidates,
-  formatMotionScrubConfoundsTsv,
-  formatMultiLabelRoiCsv,
   inspectMotionSidecarText,
   MAX_MOTION_SIDECAR_BYTES,
-  parseRawNiftiScaling,
   rasVoxelToNativeIjk,
-  renderDvarsSvg,
-  renderPowerFdSvg,
-  renderTimeSeriesSvg,
   sampleVoxelTimeSeries,
   spatialUnitToMm,
-  updateDvarsSvgCursor,
-  updatePowerFdSvgCursor,
   type GlobalFmriQcResult,
   type IntensityScaling,
   type NiiVueVolumeLike,
@@ -53,7 +44,6 @@ import {
   lookupAtlasLabelAtWorldMm,
   parseAndValidateSceneBookmark,
   parseLabelAtlasNifti,
-  parseRawNiftiEffectiveXformCode,
   SCENE_BOOKMARK_SCHEMA_VERSION,
   serializeSceneBookmark,
   type AtlasLookupResult,
@@ -62,6 +52,18 @@ import {
   type NiivueSceneBookmark,
 } from "./atlas.ts";
 import { isMeshFile, isVolumeFile } from "./formats.ts";
+import {
+  buildMotionScrubExport,
+  extractNiftiMetadata,
+  renderClustersTablePanel,
+  renderDwiBadgePanel,
+  renderFmriQcPanel,
+  renderMotionQcPanel,
+  renderRoiStatsPanel,
+  renderTimeSeriesPlotPanel,
+  type RenderedDvarsKey,
+  type RenderedMotionKey,
+} from "./panels.ts";
 import { CrosshairSyncController, type CrosshairSyncBus } from "./sync.ts";
 
 export interface NiivueLayerSpec {
@@ -750,11 +752,11 @@ export function createNiivueViewer(
   let motionQc: PowerFdResult | undefined;
   let motionDetectGen = 0;
   let savingScrubTsv = false;
-  let renderedMotionKey: { bgId: string; qc: PowerFdResult; svg: SVGSVGElement } | undefined;
+  let renderedMotionKey: RenderedMotionKey | undefined;
   const fmriQcCache = new Map<string, GlobalFmriQcResult>();
   let fmriQcGen = 0;
   let fmriQcComputing = false;
-  let renderedDvarsKey: { bgId: string; qc: GlobalFmriQcResult; svg: SVGSVGElement } | undefined;
+  let renderedDvarsKey: RenderedDvarsKey | undefined;
   const savedOpacity = new Map<string, number>();
   const activeUrls = new Set<string>();
 
@@ -868,77 +870,14 @@ export function createNiivueViewer(
 
   function refreshRoiStatsPanel(): void {
     if (!showRoiStats || disposed || !ready) return;
-    const allRows = getMultiLabelRoiStats();
     const bg = nv.volumes[0];
-    const bgFrame = backgroundFrame4D();
-    const layerTag = nv.volumes.length > 1 && bg?.name ? ` · ${bg.name}` : "";
-    roiStatsEl.replaceChildren();
-    if (!allRows.length) {
-      const lbl = currentPenValue > 0 ? `label ${currentPenValue}` : "any label";
-      roiStatsEl.textContent = `ROI (${lbl}${layerTag}, frame ${bgFrame}): no drawn voxels yet`;
-      return;
-    }
-
-    if (allRows.length === 1) {
-      const stats = allRows[0];
-      const items = [
-        `ROI Label ${stats.label}${layerTag} (frame ${stats.frame})`,
-        `voxels: ${stats.voxelCount.toLocaleString()}`,
-        `vol: ${stats.volumeMm3.toFixed(2)} mm³`,
-      ];
-      if (stats.finiteCount > 0) {
-        items.push(
-          `mean: ${stats.mean.toPrecision(4)}`,
-          `SD: ${stats.std.toPrecision(4)}`,
-          `range: [${stats.min.toPrecision(4)}, ${stats.max.toPrecision(4)}]`,
-        );
-        if (stats.finiteCount < stats.voxelCount) {
-          items.push(`finite: ${stats.finiteCount}/${stats.voxelCount}`);
-        }
-        if (bg && volumeScalingUnverified.has(bg.id)) {
-          items.push("scaling unverified");
-        }
-      } else {
-        items.push("no finite intensity values");
-      }
-      for (const text of items) {
-        const span = document.createElement("span");
-        span.textContent = text;
-        roiStatsEl.append(span);
-      }
-    } else {
-      const wrap = document.createElement("div");
-      wrap.style.cssText = "display:flex;flex-direction:column;gap:3px;width:100%;";
-      for (const r of allRows) {
-        const row = document.createElement("div");
-        row.style.cssText = "display:flex;flex-wrap:wrap;gap:8px;font-family:ui-monospace,Menlo,monospace;font-size:11px;";
-        row.textContent =
-          `Label ${r.label}: ${r.voxelCount} vox (${r.volumeMm3.toFixed(1)} mm³) · ` +
-          (r.finiteCount > 0
-            ? `mean ${r.mean.toPrecision(4)} ± ${r.std.toPrecision(4)} [${r.min.toPrecision(4)}, ${r.max.toPrecision(4)}]`
-            : "no finite values");
-        wrap.append(row);
-      }
-      roiStatsEl.append(wrap);
-    }
-
-    const csvBtn = document.createElement("button");
-    csvBtn.type = "button";
-    csvBtn.className = "nv-btn";
-    csvBtn.textContent = "CSV";
-    csvBtn.title = "Export drawn ROI table as CSV";
-    csvBtn.setAttribute("data-testid", "nv-roi-csv");
-    csvBtn.addEventListener("click", () => {
-      const csv = formatMultiLabelRoiCsv(allRows);
-      const blob = new Blob([csv], { type: "text/csv;charset=utf-8" });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement("a");
-      a.href = url;
-      a.download = "roi_stats.csv";
-      a.click();
-      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    renderRoiStatsPanel(roiStatsEl, {
+      allRows: getMultiLabelRoiStats(),
+      currentPenValue,
+      bgFrame: backgroundFrame4D(),
+      layerTag: nv.volumes.length > 1 && bg?.name ? ` · ${bg.name}` : "",
+      scalingUnverified: Boolean(bg && volumeScalingUnverified.has(bg.id)),
     });
-    roiStatsEl.append(csvBtn);
   }
 
   function getTimeSeries(voxRAS?: [number, number, number]): VoxelTimeSeries | undefined {
@@ -965,47 +904,13 @@ export function createNiivueViewer(
   }
 
   function renderFmriQcSection(bgId: string, bgFrame: number): void {
-    const qc = fmriQcCache.get(bgId);
-    if (!qc) {
-      renderedDvarsKey = undefined;
-      tsQcHost.replaceChildren();
-      tsQcHost.hidden = !fmriQcComputing;
-      if (fmriQcComputing) {
-        const msg = document.createElement("div");
-        msg.className = "nv-ts-header";
-        msg.textContent = "Computing global 4D fMRI QC (tSNR & DVARS)…";
-        tsQcHost.append(msg);
-      }
-      return;
-    }
-    tsQcHost.hidden = false;
-    if (qc.error) {
-      renderedDvarsKey = undefined;
-      tsQcHost.replaceChildren();
-      const summary = document.createElement("div");
-      summary.className = "nv-ts-header";
-      summary.textContent = `fMRI QC: ${qc.error}`;
-      tsQcHost.append(summary);
-      return;
-    }
-    // Fast hot path: reuse the cached DVARS SVG and move ONLY the cursor line on frame/crosshair updates.
-    if (renderedDvarsKey && renderedDvarsKey.bgId === bgId && renderedDvarsKey.qc === qc && tsQcHost.contains(renderedDvarsKey.svg)) {
-      updateDvarsSvgCursor(renderedDvarsKey.svg, qc.frames, bgFrame);
-      return;
-    }
-    tsQcHost.replaceChildren();
-    const summary = document.createElement("div");
-    summary.className = "nv-ts-header";
-    const meanStr = Number.isFinite(qc.meanTsnr) ? qc.meanTsnr.toFixed(1) : "n/a";
-    const medStr = Number.isFinite(qc.medianTsnr) ? qc.medianTsnr.toFixed(1) : "n/a";
-    const dvMedStr = Number.isFinite(qc.dvarsMedian) ? qc.dvarsMedian.toPrecision(3) : "n/a";
-    const spikesStr = qc.spikeFrames.length
-      ? `${qc.spikeFrames.length} spike(s) [f=${qc.spikeFrames.slice(0, 6).join(",")}${qc.spikeFrames.length > 6 ? "…" : ""}]`
-      : "0 spikes";
-    summary.textContent = `fMRI QC · Mean tSNR: ${meanStr} (med ${medStr}) · FG: ${qc.foregroundVoxels.toLocaleString()} vox · DVARS med: ${dvMedStr} · ${spikesStr}`;
-    const svg = renderDvarsSvg(qc, bgFrame);
-    renderedDvarsKey = { bgId, qc, svg };
-    tsQcHost.append(summary, svg);
+    renderedDvarsKey = renderFmriQcPanel(tsQcHost, {
+      bgId,
+      bgFrame,
+      qc: fmriQcCache.get(bgId),
+      computing: fmriQcComputing,
+      renderedKey: renderedDvarsKey,
+    });
   }
 
   async function computeFmriQc(): Promise<GlobalFmriQcResult | undefined> {
@@ -1066,95 +971,24 @@ export function createNiivueViewer(
   }
 
   function renderClustersTable(res: ClusterTableResult | undefined): void {
-    clustersTableHost.replaceChildren();
-    if (!res) {
-      updateClusterActionButtons(undefined);
-      clustersSummaryEl.textContent = clustersComputing
-        ? "Finding 26-connected 3D clusters…"
-        : "Set threshold and click Find Clusters (active layer).";
-      return;
-    }
-    if (res.error) {
-      updateClusterActionButtons(undefined);
-      clustersSummaryEl.textContent = `Clusters error: ${res.error}`;
-      return;
-    }
-    const tailStr =
-      res.tailMode === "two-sided"
-        ? `|v| ≥ ${res.threshold}`
-        : res.tailMode === "positive"
-          ? `v ≥ ${res.threshold}`
-          : `v ≤ -${res.threshold}`;
-    const truncNote = res.truncated ? ` (showing top ${res.clusters.length} of ${res.totalClusters})` : "";
-    clustersSummaryEl.textContent =
-      `${res.volumeName} (f=${res.frame}) · ${tailStr}, k ≥ ${res.minVoxels} · ` +
-      `${res.totalClusters} cluster(s)${truncNote} · ${res.totalSupraThresholdVoxels.toLocaleString()} supra-thresh vox`;
-    updateClusterActionButtons(res);
-    if (res.clusters.length === 0) {
-      const empty = document.createElement("div");
-      empty.className = "nv-ts-header";
-      empty.textContent = "No clusters met the threshold and minimum voxel extent.";
-      clustersTableHost.append(empty);
-      return;
-    }
-
-    const table = document.createElement("table");
-    table.setAttribute("data-testid", "nv-clusters-table");
-    table.style.cssText = "width:100%;border-collapse:collapse;font-size:11px;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;";
-    const thead = document.createElement("thead");
-    const hr = document.createElement("tr");
-    for (const label of ["#", "Sign", "Voxels", "Vol mm³", "Peak", "Mean", "Peak (mm)", "Atlas"]) {
-      const th = document.createElement("th");
-      th.textContent = label;
-      th.style.cssText = "text-align:left;padding:3px 6px;border-bottom:1px solid #333a4a;color:#9aa3b2;position:sticky;top:0;background:#14171f;";
-      hr.append(th);
-    }
-    thead.append(hr);
-    table.append(thead);
-
-    const tbody = document.createElement("tbody");
-    for (const c of res.clusters) {
-      const tr = document.createElement("tr");
-      tr.setAttribute("data-cluster-rank", String(c.rank));
-      tr.style.cssText = "cursor:pointer;border-bottom:1px solid rgba(255,255,255,0.06);";
-      tr.title = `Jump crosshair to peak (${c.peakWorldMm.map((v) => v.toFixed(1)).join(", ")}) mm · native ijk=[${c.peakIjk.join(", ")}]`;
-      const cells = [
-        String(c.rank),
-        c.sign,
-        String(c.voxelCount),
-        c.volumeMm3.toFixed(1),
-        c.peakValue.toFixed(3),
-        c.meanValue.toFixed(3),
-        `${c.peakWorldMm[0].toFixed(1)}, ${c.peakWorldMm[1].toFixed(1)}, ${c.peakWorldMm[2].toFixed(1)}`,
-        c.atlasRegion ?? "—",
-      ];
-      cells.forEach((text, idx) => {
-        const td = document.createElement("td");
-        td.textContent = text;
-        td.style.cssText = "padding:3px 6px;white-space:nowrap;";
-        if (idx === 1) {
-          td.style.color = c.sign === "+" ? "#fb923c" : "#60a5fa";
-          td.style.fontWeight = "600";
-        }
-        tr.append(td);
-      });
-      tr.addEventListener("click", () => {
-        const resApply = applyWorldMMWithBounds(c.peakWorldMm);
+    renderClustersTablePanel(clustersSummaryEl, clustersTableHost, {
+      res,
+      computing: clustersComputing,
+      onUpdateButtons: updateClusterActionButtons,
+      onSelectClusterPeak: (rank, peakWorldMm) => {
+        const resApply = applyWorldMMWithBounds(peakWorldMm);
         if (resApply) {
           syncController.emitLocalMM(resApply.applied);
           if (resApply.clamped) {
             showBanner(
-              `Cluster #${c.rank} peak (${c.peakWorldMm.map((v) => v.toFixed(1)).join(", ")} mm) lies outside background FOV; crosshair clamped to (${resApply.applied.map((v) => v.toFixed(1)).join(", ")} mm).`,
+              `Cluster #${rank} peak (${peakWorldMm.map((v) => v.toFixed(1)).join(", ")} mm) lies outside background FOV; crosshair clamped to (${resApply.applied.map((v) => v.toFixed(1)).join(", ")} mm).`,
               false,
               4000,
             );
           }
         }
-      });
-      tbody.append(tr);
-    }
-    table.append(tbody);
-    clustersTableHost.append(table);
+      },
+    });
   }
 
   async function computeClusters(opts: {
@@ -1458,30 +1292,7 @@ export function createNiivueViewer(
   });
 
   function renderDwiBadge(): void {
-    dwiBadgeEl.replaceChildren();
-    if (!dwiInspection) {
-      updateAnalysisVisibility();
-      return;
-    }
-    const label = document.createElement("span");
-    label.textContent = dwiInspection.summaryText;
-    if (!dwiInspection.ok) {
-      label.style.color = "#f87171";
-    } else if (dwiInspection.warnings.length > 0) {
-      label.style.color = "#fbbf24";
-    }
-    const details = [
-      ...dwiInspection.shells.map((s) =>
-        s.isB0
-          ? `b=0 shell: ${s.count} vol(s) (range ${s.minB.toFixed(0)}..${s.maxB.toFixed(0)})`
-          : `b=${s.nominalB} shell: ${s.count} vol(s) (mean ${s.meanB.toFixed(1)}, range ${s.minB.toFixed(0)}..${s.maxB.toFixed(0)})`,
-      ),
-      ...(dwiInspection.bvecLayout ? [`.bvec layout: ${dwiInspection.bvecLayout}`] : []),
-      ...dwiInspection.warnings.map((w) => `Warning: ${w}`),
-      ...dwiInspection.errors.map((e) => `Error: ${e}`),
-    ];
-    dwiBadgeEl.title = details.join("\n");
-    dwiBadgeEl.append(label);
+    renderDwiBadgePanel(dwiBadgeEl, dwiInspection);
     updateAnalysisVisibility();
   }
 
@@ -1570,77 +1381,21 @@ export function createNiivueViewer(
   }
 
   function renderMotionQcSection(bgId: string, bgFrame: number): void {
-    if (!motionQc) {
-      renderedMotionKey = undefined;
-      tsMotionHost.replaceChildren();
-      tsMotionHost.hidden = true;
-      return;
-    }
-    tsMotionHost.hidden = false;
-    if (!motionQc.ok || motionQc.frames === 0) {
-      renderedMotionKey = undefined;
-      tsMotionHost.replaceChildren();
-      const summary = document.createElement("div");
-      summary.className = "nv-ts-header";
-      summary.style.color = "#f87171";
-      summary.textContent = motionQc.summaryText;
-      if (motionQc.errors.length > 0) summary.title = motionQc.errors.join("\n");
-      tsMotionHost.append(summary);
-      return;
-    }
-    if (
-      renderedMotionKey &&
-      renderedMotionKey.bgId === bgId &&
-      renderedMotionKey.qc === motionQc &&
-      tsMotionHost.contains(renderedMotionKey.svg)
-    ) {
-      updatePowerFdSvgCursor(renderedMotionKey.svg, motionQc.frames, bgFrame);
-      return;
-    }
-    tsMotionHost.replaceChildren();
-    const headerRow = document.createElement("div");
-    headerRow.style.cssText = "display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;";
-    const summary = document.createElement("div");
-    summary.className = "nv-ts-header";
-    summary.setAttribute("data-testid", "nv-motion-fd-summary");
-    summary.textContent = motionQc.summaryText;
-    if (motionQc.warnings.length > 0) {
-      summary.style.color = "#fbbf24";
-      summary.title = [
-        ...(motionQc.sourcePath ? [`Source: /data/${motionQc.sourcePath}`] : []),
-        ...motionQc.warnings.map((w) => `Warning: ${w}`),
-      ].join("\n");
-    } else if (motionQc.sourcePath) {
-      summary.title = `Source: /data/${motionQc.sourcePath}`;
-    }
-    headerRow.append(summary);
-
-    if (io.writeFile) {
-      const saveScrubBtn = document.createElement("button");
-      saveScrubBtn.type = "button";
-      saveScrubBtn.className = "nv-btn";
-      saveScrubBtn.setAttribute("data-testid", "nv-motion-save-scrub");
-      saveScrubBtn.textContent = "Save Scrub TSV";
-      saveScrubBtn.disabled = motionQc.frameCountMismatch || savingScrubTsv;
-      saveScrubBtn.title = motionQc.frameCountMismatch
-        ? "Disabled: motion row count disagrees with NIfTI frame count"
-        : `Save BIDS scrub confounds TSV (FD > ${motionQc.scrubThresholdMm} mm + non-finite FD frames flagged as motion_outlierXX)`;
-      const qcSnap = motionQc;
-      const bgPathSnap = volumeWorkspacePaths.get(bgId);
-      saveScrubBtn.addEventListener("click", () => {
+    renderedMotionKey = renderMotionQcPanel(tsMotionHost, {
+      bgId,
+      bgFrame,
+      motionQc,
+      renderedKey: renderedMotionKey,
+      canWriteFile: Boolean(io.writeFile),
+      savingScrubTsv,
+      bgPath: volumeWorkspacePaths.get(bgId),
+      onSaveScrub: (qcSnap, bgPathSnap, saveScrubBtn) => {
         if (savingScrubTsv || disposed || !io.writeFile) return;
         savingScrubTsv = true;
         saveScrubBtn.disabled = true;
         void (async () => {
           try {
-            const exported = formatMotionScrubConfoundsTsv(qcSnap);
-            const base = bgPathSnap || qcSnap.sourcePath || "bold";
-            const slash = base.lastIndexOf("/");
-            const dir = slash >= 0 ? base.slice(0, slash) : "";
-            const stem = (slash >= 0 ? base.slice(slash + 1) : base)
-              .replace(/(\.nii(\.gz)?|_desc-confounds_(timeseries|regressors)\.tsv|\.par|\.txt)$/i, "") || "bold";
-            // Distinct filename so deriveMotionSidecarCandidates NEVER rediscovers it as an input!
-            const desired = `${stem}_desc-motion_scrub.tsv`;
+            const { dir, desired, exported } = buildMotionScrubExport(qcSnap, bgPathSnap);
             const dest = io.uniquePath ? await io.uniquePath(dir, desired) : (dir ? `${dir}/${desired}` : desired);
             await io.writeFile!(dest, new TextEncoder().encode(exported.tsv));
             const missNote = exported.missingFlaggedCount > 0 ? ` (incl. ${exported.missingFlaggedCount} missing-FD)` : "";
@@ -1660,13 +1415,8 @@ export function createNiivueViewer(
             }
           }
         })();
-      });
-      headerRow.append(saveScrubBtn);
-    }
-
-    const svg = renderPowerFdSvg(motionQc, bgFrame);
-    renderedMotionKey = { bgId, qc: motionQc, svg };
-    tsMotionHost.append(headerRow, svg);
+      },
+    });
   }
 
   async function detectMotionSidecarForBackground(): Promise<void> {
@@ -1766,15 +1516,12 @@ export function createNiivueViewer(
     }
     const bgFrame = backgroundFrame4D();
     const bg = nv.volumes[0];
-    const bgName = nv.volumes.length > 1 && bg?.name ? `${bg.name} · ` : "";
-    const curVal = series.values[Math.max(0, Math.min(bgFrame, series.values.length - 1))];
-    const valStr = Number.isFinite(curVal) ? curVal.toPrecision(5) : "NaN";
-    const timeStr = series.trSec !== undefined ? ` (${(bgFrame * series.trSec).toFixed(2)} s)` : "";
-    const tsnr = computeVoxelTsnr(series);
-    const tsnrStr = Number.isFinite(tsnr.tsnr) ? ` · tSNR: ${tsnr.tsnr.toFixed(1)}` : " · tSNR: n/a";
-    const unverifiedNote = bg && volumeScalingUnverified.has(bg.id) ? " · scaling unverified" : "";
-    tsHeader.textContent = `${bgName}Voxel [${series.vox.join(", ")}] · Frame ${bgFrame}/${series.frames - 1}${timeStr} · Signal: ${valStr}${tsnrStr}${unverifiedNote}`;
-    tsPlotHost.append(renderTimeSeriesSvg(series, bgFrame));
+    renderTimeSeriesPlotPanel(tsHeader, tsPlotHost, {
+      series,
+      bgFrame,
+      bgNamePrefix: nv.volumes.length > 1 && bg?.name ? `${bg.name} · ` : "",
+      scalingUnverified: Boolean(bg && volumeScalingUnverified.has(bg.id)),
+    });
     if (bg) {
       fmriQcBtn.textContent = fmriQcCache.has(bg.id) ? "Recompute fMRI QC" : "Compute fMRI QC (tSNR/DVARS)";
       renderFmriQcSection(bg.id, bgFrame);
@@ -2227,83 +1974,6 @@ export function createNiivueViewer(
     }
   }
 
-  async function readGzipHeaderBytes(
-    source: ReadableStream<Uint8Array<ArrayBuffer>>,
-  ): Promise<Uint8Array | undefined> {
-    if (typeof DecompressionStream === "undefined") return undefined;
-    const reader = source.pipeThrough(new DecompressionStream("gzip")).getReader();
-    const chunks: Uint8Array[] = [];
-    let total = 0;
-    try {
-      while (total < 540) {
-        const { value, done } = await reader.read();
-        if (done || !value) break;
-        chunks.push(value);
-        total += value.byteLength;
-      }
-    } catch {
-      // Ignore trailing truncation/abort errors once we have >= 348 uncompressed header bytes.
-    } finally {
-      try { await reader.cancel(); } catch {}
-    }
-    if (total < 348) return undefined;
-    const head = new Uint8Array(Math.min(total, 540));
-    let offset = 0;
-    for (const c of chunks) {
-      const take = Math.min(c.byteLength, head.byteLength - offset);
-      head.set(c.subarray(0, take), offset);
-      offset += take;
-      if (offset >= head.byteLength) break;
-    }
-    return head;
-  }
-
-  async function extractNiftiMetadata(
-    bytes: Uint8Array,
-  ): Promise<{ scaling?: IntensityScaling; effectiveXformCode?: number; rawHeader348?: Uint8Array }> {
-    try {
-      let head: Uint8Array | undefined;
-      if (bytes.byteLength >= 2 && bytes[0] === 0x1f && bytes[1] === 0x8b) {
-        // Stream 16 KiB slices through DecompressionStream until 540 uncompressed header bytes
-        // are produced — handles arbitrarily large RFC 1952 gzip headers with no fixed size cap
-        // and without copying or decompressing the full volume.
-        let pos = 0;
-        const source = new ReadableStream<Uint8Array<ArrayBuffer>>({
-          pull(controller) {
-            if (pos >= bytes.byteLength) {
-              controller.close();
-              return;
-            }
-            const end = Math.min(pos + 16384, bytes.byteLength);
-            const slice = new Uint8Array(end - pos);
-            slice.set(bytes.subarray(pos, end));
-            pos = end;
-            controller.enqueue(slice);
-          },
-        });
-        head = await readGzipHeaderBytes(source);
-      } else {
-        head = bytes.subarray(0, Math.min(bytes.byteLength, 540));
-      }
-      if (!head) return {};
-      // Copy 348-byte NIfTI-1 header into an independent ArrayBuffer so the full volume buffer can be GC'd.
-      let rawHeader348: Uint8Array | undefined;
-      if (head.byteLength >= 348) {
-        const dv = new DataView(head.buffer, head.byteOffset, 4);
-        if (dv.getInt32(0, true) === 348 || dv.getInt32(0, false) === 348) {
-          rawHeader348 = head.slice(0, 348);
-        }
-      }
-      return {
-        scaling: parseRawNiftiScaling(head),
-        effectiveXformCode: parseRawNiftiEffectiveXformCode(head, useQFormNotSForm()),
-        rawHeader348,
-      };
-    } catch {
-      return {};
-    }
-  }
-
   async function resolveRemoteUrl(
     rawUrl: string,
     explicitName?: string,
@@ -2319,7 +1989,7 @@ export function createNiivueViewer(
       let meta: { scaling?: IntensityScaling; effectiveXformCode?: number } = {};
       try {
         const res = await fetch(url);
-        if (res.ok) meta = await extractNiftiMetadata(new Uint8Array(await res.arrayBuffer()));
+        if (res.ok) meta = await extractNiftiMetadata(new Uint8Array(await res.arrayBuffer()), useQFormNotSForm());
       } catch {}
       return { url, name, urlImgData, ...meta };
     }
@@ -2336,7 +2006,7 @@ export function createNiivueViewer(
     if (bytes.byteLength > LARGE_FILE_WARN_BYTES) {
       showBanner(`Large file (${Math.round(bytes.byteLength / (1024 * 1024))} MB) — loading in browser memory…`);
     }
-    const meta = await extractNiftiMetadata(bytes);
+    const meta = await extractNiftiMetadata(bytes, useQFormNotSForm());
     const blobUrl = URL.createObjectURL(new Blob([bytes]));
     activeUrls.add(blobUrl);
     return { url: blobUrl, name, blobUrl, ...meta };
@@ -2358,7 +2028,7 @@ export function createNiivueViewer(
     if (bytes.byteLength > LARGE_FILE_WARN_BYTES) {
       showBanner(`Large file (${Math.round(bytes.byteLength / (1024 * 1024))} MB) — loading in browser memory…`);
     }
-    const meta = await extractNiftiMetadata(bytes);
+    const meta = await extractNiftiMetadata(bytes, useQFormNotSForm());
     const part: BlobPart = bytes.buffer instanceof ArrayBuffer
       ? (bytes as Uint8Array<ArrayBuffer>)
       : new Uint8Array(bytes);

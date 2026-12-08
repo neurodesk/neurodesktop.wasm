@@ -853,6 +853,236 @@ fig.colorbar(im, ax=ax, label="dB rel. baseline")
 plt.tight_layout()
 plt.show()`),
       ]);
+    case "seed-connectivity-group-stats":
+      return makeNotebook("python", [
+        nbCell("markdown", `# Tutorial 11: Seed-Based fMRI Connectivity & Group FDR Statistics (Pyodide)
+
+This notebook runs **in-browser inside the Pyodide kernel** with **zero Linux VM boot and no external dataset downloads** (synthetic resting-state BOLD and cohort tables are generated deterministically in-memory; Pyodide loads its WebAssembly runtime once on cold start):
+
+1. Creates a deterministic BIDS dataset in \`/drive/tutorial11_bids\` (visible in NiiVue & BIDS Inspector as \`/data/tutorial11_bids\`) containing a 4D resting-state BOLD run (\`sub-01_task-rest_bold.nii.gz\`) paired with an FSL MCFLIRT 6-DOF motion file (\`sub-01_task-rest_bold.par\`, rotation-first \`[rx, ry, rz, tx, ty, tz]\`) with 4 high-motion spike frames.
+2. Demonstrates how **Power (2012) FD > 0.5 mm scrubbing** removes motion-induced spurious correlation on a noise ROI while preserving strong positive (PCC↔mPFC) and negative (PCC↔DLPFC) seed connectivity, and saves the whole-brain Fisher-$z$ stat-map (\`sub-01_task-rest_stat-z_statmap.nii.gz\`) ready for NiiVue's 3D Cluster Finder.
+3. Runs a 10-subject 2-group multi-ROI cohort analysis (Welch's $t$, Mann-Whitney $U$, small-sample Hedges' $g$, and Benjamini-Hochberg FDR $q$-values) in SciPy.`),
+        nbCell("code", `import gzip, json, os, struct
+import numpy as np
+
+root = "/drive/tutorial11_bids" if os.path.isdir("/drive") else ("/data/tutorial11_bids" if os.path.isdir("/data") else "tutorial11_bids")
+func_dir = f"{root}/sub-01/func"
+deriv_dir = f"{root}/derivatives"
+os.makedirs(func_dir, exist_ok=True)
+os.makedirs(deriv_dir, exist_ok=True)
+
+with open(f"{root}/dataset_description.json", "w") as f:
+    json.dump({"Name": "Tutorial 11 Seed Connectivity & Group Stats", "BIDSVersion": "1.9.0"}, f, indent=2)
+
+# 10-subject BIDS participants table (5 control, 5 patient)
+p_lines = ["participant_id\\tage\\tgroup"]
+for i in range(1, 11):
+    grp = "control" if i <= 5 else "patient"
+    p_lines.append(f"sub-{i:02d}\\t{24 + i}\\t{grp}")
+with open(f"{root}/participants.tsv", "w") as f:
+    f.write("\\n".join(p_lines) + "\\n")
+
+def write_nifti1_gz(path, arr, voxel_mm=(3.0, 3.0, 3.0), tr_sec=2.0):
+    data = np.asarray(arr, dtype="<f4")
+    ndim = data.ndim
+    hdr = bytearray(352)
+    struct.pack_into("<i", hdr, 0, 348)
+    dims = [ndim] + list(data.shape) + [1] * (7 - ndim)
+    struct.pack_into("<8h", hdr, 40, *dims)
+    struct.pack_into("<2h", hdr, 70, 16, 32)  # FLOAT32
+    pixdim = [1.0, float(voxel_mm[0]), float(voxel_mm[1]), float(voxel_mm[2]), float(tr_sec) if ndim >= 4 else 1.0]
+    struct.pack_into("<5f", hdr, 76, *pixdim)
+    struct.pack_into("<f", hdr, 108, 352.0)
+    struct.pack_into("<2f", hdr, 112, 1.0, 0.0)
+    hdr[123] = 2 | (8 if ndim >= 4 else 0)  # mm (+ sec for 4D)
+    ox = -float(voxel_mm[0]) * data.shape[0] * 0.5
+    oy = -float(voxel_mm[1]) * data.shape[1] * 0.5
+    oz = -float(voxel_mm[2]) * data.shape[2] * 0.5
+    struct.pack_into("<2h", hdr, 252, 1, 1)  # qform/sform = scanner anat (identical affine)
+    struct.pack_into("<3f", hdr, 268, ox, oy, oz)  # qoffset_x/y/z matching sform origin
+    struct.pack_into("<4f", hdr, 280, float(voxel_mm[0]), 0.0, 0.0, ox)
+    struct.pack_into("<4f", hdr, 296, 0.0, float(voxel_mm[1]), 0.0, oy)
+    struct.pack_into("<4f", hdr, 312, 0.0, 0.0, float(voxel_mm[2]), oz)
+    hdr[344:348] = b"n+1\\x00"
+    with gzip.open(path, "wb", compresslevel=1) as gz:
+        gz.write(hdr)
+        gz.write(data.tobytes(order="F"))
+
+# Synthetic 4D resting-state BOLD (16x16x12x60, TR=2.0s) with planted networks + 4 motion spikes
+rng = np.random.default_rng(11)
+nx, ny, nz, nt = 16, 16, 12, 60
+tr = 2.0
+t = np.arange(nt, dtype=np.float64) * tr
+
+xx, yy, zz = np.meshgrid(np.arange(nx), np.arange(ny), np.arange(nz), indexing="ij")
+brain = (((xx - 7.5) / 6.5) ** 2 + ((yy - 7.5) / 6.5) ** 2 + ((zz - 5.5) / 4.8) ** 2) <= 1.0
+seed_mask = (xx >= 6) & (xx <= 9) & (yy >= 3) & (yy <= 5) & (zz >= 4) & (zz <= 7)      # PCC-like seed
+target_mask = (xx >= 6) & (xx <= 9) & (yy >= 10) & (yy <= 12) & (zz >= 4) & (zz <= 7)  # mPFC-like (+)
+anti_mask = (xx >= 11) & (xx <= 13) & (yy >= 7) & (yy <= 9) & (zz >= 4) & (zz <= 7)    # DLPFC-like (-)
+noise_mask = (xx >= 2) & (xx <= 4) & (yy >= 7) & (yy <= 9) & (zz >= 4) & (zz <= 7)     # Motion-corrupted null ROI
+
+rsn = np.sin(2.0 * np.pi * 0.04 * t) + 0.6 * np.cos(2.0 * np.pi * 0.07 * t)
+rsn = (rsn - rsn.mean()) / rsn.std()
+
+# FSL MCFLIRT .par: [rx(rad), ry(rad), rz(rad), tx(mm), ty(mm), tz(mm)]
+par = rng.normal(0.0, 0.0005, (nt, 6))
+par[:, 3:6] = rng.normal(0.0, 0.03, (nt, 3))
+spike_frames = [12, 27, 41, 52]
+motion_artifact = np.zeros(nt, dtype=np.float64)
+for sf in spike_frames:
+    par[sf:, 3] += 0.95   # +0.95 mm step translation shift at frame sf
+    par[sf:, 0] += 0.008  # +50*0.008 = 0.40 mm rotational step -> FD > 1.3 mm strictly on frame sf
+    motion_artifact[sf] = 28.0
+
+bold = np.zeros((nx, ny, nz, nt), dtype=np.float32)
+base_noise = rng.normal(0.0, 2.0, (nx, ny, nz, nt))
+bold[brain] = (1000.0 + base_noise[brain] + motion_artifact[None, :]).astype(np.float32)
+bold[seed_mask] += (10.0 * rsn)[None, :].astype(np.float32)
+bold[target_mask] += (9.5 * rsn)[None, :].astype(np.float32)
+bold[anti_mask] += (-9.0 * rsn)[None, :].astype(np.float32)
+# noise_mask carries only baseline noise + global motion spikes (no true RSN coupling!)
+
+bold_path = f"{func_dir}/sub-01_task-rest_bold.nii.gz"
+par_path = f"{func_dir}/sub-01_task-rest_bold.par"
+write_nifti1_gz(bold_path, bold, voxel_mm=(3.0, 3.0, 3.0), tr_sec=tr)
+with open(f"{func_dir}/sub-01_task-rest_bold.json", "w") as f:
+    json.dump({"TaskName": "rest", "RepetitionTime": tr}, f, indent=2)
+np.savetxt(par_path, par, fmt="%.6f")
+
+# Deterministic 10-subject 4-ROI cohort Fisher-z table (control vs patient)
+roi_specs = [
+    ("DMN_PCC_mPFC",   0.95, 0.42, 0.09),  # strong true decrease in patients
+    ("DMN_DLPFC_anti", -0.66, -0.24, 0.10), # reduced anti-correlation in patients
+    ("Motor_L_R",      0.56, 0.54, 0.11),  # null ROI
+    ("Visual_V1_V2",   0.71, 0.69, 0.10),  # null ROI
+]
+cohort_rows = ["participant_id\\tgroup\\troi\\tfisher_z"]
+for roi_name, mu_c, mu_p, sd in roi_specs:
+    for i in range(1, 11):
+        grp = "control" if i <= 5 else "patient"
+        mu = mu_c if grp == "control" else mu_p
+        val = mu + rng.normal(0.0, sd)
+        cohort_rows.append(f"sub-{i:02d}\\t{grp}\\t{roi_name}\\t{val:.4f}")
+cohort_tsv = f"{deriv_dir}/connectivity_cohort_z.tsv"
+with open(cohort_tsv, "w") as f:
+    f.write("\\n".join(cohort_rows) + "\\n")
+
+print(f"Created Tutorial 11 BIDS dataset in {root} (4D BOLD={bold.shape}, spikes={spike_frames})")`),
+        nbCell("code", `# Part 1: Power (2012) FD motion scrubbing & whole-brain seed Pearson r / Fisher-z stat-map
+d_par = np.abs(np.diff(par, axis=0))
+fd = np.zeros(nt, dtype=np.float64)
+# MCFLIRT .par is rotation-first: cols 0..2 = rad (50 mm sphere), cols 3..5 = mm
+fd[1:] = 50.0 * (d_par[:, 0] + d_par[:, 1] + d_par[:, 2]) + (d_par[:, 3] + d_par[:, 4] + d_par[:, 5])
+keep = fd <= 0.5
+scrubbed_idx = [int(i) for i in np.where(~keep)[0]]
+
+def seed_corr_map(vol4d, mask3d, seed3d, frame_mask):
+    ts = vol4d[:, :, :, frame_mask].astype(np.float64)
+    seed_ts = ts[seed3d].mean(axis=0)
+    seed_c = seed_ts - seed_ts.mean()
+    seed_norm = np.linalg.norm(seed_c)
+    vox = ts[mask3d]
+    vox_c = vox - vox.mean(axis=1, keepdims=True)
+    vox_norm = np.linalg.norm(vox_c, axis=1)
+    r_vals = np.zeros(vox.shape[0], dtype=np.float64)
+    good = (vox_norm > 1e-12) & (seed_norm > 1e-12)
+    r_vals[good] = (vox_c[good] @ seed_c) / (vox_norm[good] * seed_norm)
+    r_map = np.zeros(vol4d.shape[:3], dtype=np.float32)
+    r_map[mask3d] = np.clip(r_vals, -0.9999, 0.9999).astype(np.float32)
+    return r_map
+
+r_unscrub = seed_corr_map(bold, brain, seed_mask, np.ones(nt, dtype=bool))
+r_scrub = seed_corr_map(bold, brain, seed_mask, keep)
+z_scrub = np.arctanh(np.clip(r_scrub.astype(np.float64), -0.9999, 0.9999)).astype(np.float32)
+
+statmap_path = f"{func_dir}/sub-01_task-rest_stat-z_statmap.nii.gz"
+write_nifti1_gz(statmap_path, z_scrub, voxel_mm=(3.0, 3.0, 3.0))
+
+target_r = float(r_scrub[target_mask].mean())
+anti_r = float(r_scrub[anti_mask].mean())
+noise_r_raw = float(r_unscrub[noise_mask].mean())
+noise_r_scrub = float(r_scrub[noise_mask].mean())
+
+print(f"Power FD max={fd.max():.2f} mm, scrubbed {len(scrubbed_idx)}/{nt} frames: {scrubbed_idx}")
+print(f"Seed PCC -> mPFC target (scrubbed):    r = {target_r:+.3f} (z = {float(z_scrub[target_mask].mean()):+.3f})")
+print(f"Seed PCC -> DLPFC anti  (scrubbed):    r = {anti_r:+.3f} (z = {float(z_scrub[anti_mask].mean()):+.3f})")
+print(f"Seed PCC -> Noise ROI (unscrub -> scrub): r = {noise_r_raw:+.3f} -> {noise_r_scrub:+.3f}")
+print(f"Saved Fisher-z connectivity map to {statmap_path}")`),
+        nbCell("code", `# Part 2: 10-subject 2-group ROI statistics (Welch t, Mann-Whitney U, Hedges' g, BH-FDR)
+from scipy import stats
+import matplotlib.pyplot as plt
+
+by_roi = {}
+with open(cohort_tsv, "r") as f:
+    f.readline()
+    for line in f:
+        pid, grp, roi, val = line.strip().split("\\t")
+        by_roi.setdefault(roi, {"control": [], "patient": []})[grp].append(float(val))
+
+roi_names = [r[0] for r in roi_specs]
+results = []
+raw_p = []
+for roi in roi_names:
+    g1 = np.asarray(by_roi[roi]["control"], dtype=np.float64)
+    g2 = np.asarray(by_roi[roi]["patient"], dtype=np.float64)
+    t_res = stats.ttest_ind(g1, g2, equal_var=False)
+    u_res = stats.mannwhitneyu(g1, g2, alternative="two-sided")
+    n1, n2 = len(g1), len(g2)
+    sp = np.sqrt(((n1 - 1) * g1.var(ddof=1) + (n2 - 1) * g2.var(ddof=1)) / (n1 + n2 - 2))
+    d = (g1.mean() - g2.mean()) / sp if sp > 0 else 0.0
+    j = 1.0 - 3.0 / (4.0 * (n1 + n2 - 2) - 1.0)  # Hedges' small-sample correction
+    g_hedges = d * j
+    p_val = float(t_res.pvalue)
+    raw_p.append(p_val)
+    results.append({
+        "roi": roi,
+        "ctrl_mean": float(g1.mean()),
+        "pat_mean": float(g2.mean()),
+        "welch_t": float(t_res.statistic),
+        "p_welch": p_val,
+        "p_mwu": float(u_res.pvalue),
+        "hedges_g": float(g_hedges),
+    })
+
+# Exact Benjamini-Hochberg FDR adjustment
+m = len(raw_p)
+order = np.argsort(raw_p)
+q_bh = np.empty(m, dtype=np.float64)
+running_min = 1.0
+for rank_rev in range(m - 1, -1, -1):
+    idx = order[rank_rev]
+    q_val = min(running_min, raw_p[idx] * m / (rank_rev + 1))
+    running_min = q_val
+    q_bh[idx] = min(1.0, q_val)
+
+print(f"{'ROI':<16} {'Ctrl z':>7} {'Pat z':>7} {'Welch t':>8} {'p_welch':>9} {'q_FDR':>9} {'p_MWU':>9} {'Hedges g':>9}")
+for i, row in enumerate(results):
+    row["q_fdr"] = float(q_bh[i])
+    sig = "*" if row["q_fdr"] < 0.05 else ""
+    print(f"{row['roi']:<16} {row['ctrl_mean']:+7.3f} {row['pat_mean']:+7.3f} {row['welch_t']:+8.2f} {row['p_welch']:9.4f} {row['q_fdr']:9.4f}{sig:<1} {row['p_mwu']:9.4f} {row['hedges_g']:+9.2f}")
+
+fig, axes = plt.subplots(1, 2, figsize=(9.2, 3.6))
+im = axes[0].imshow(z_scrub[:, :, 5].T, origin="lower", cmap="RdBu_r", vmin=-2.0, vmax=2.0)
+axes[0].set_title("Scrubbed Seed Connectivity (Fisher z, z=5)")
+axes[0].set_xlabel("X (vox)")
+axes[0].set_ylabel("Y (vox)")
+fig.colorbar(im, ax=axes[0], label="Fisher z")
+
+x = np.arange(len(results))
+w = 0.36
+axes[1].bar(x - w / 2, [r["ctrl_mean"] for r in results], w, label="Control (n=5)", color="#5aa9ff")
+axes[1].bar(x + w / 2, [r["pat_mean"] for r in results], w, label="Patient (n=5)", color="#f59e0b")
+axes[1].axhline(0.0, color="#666", lw=0.8)
+axes[1].set_xticks(x)
+axes[1].set_xticklabels([r["roi"] + (" *" if r["q_fdr"] < 0.05 else "") for r in results], rotation=18, ha="right", fontsize=8)
+axes[1].set_ylabel("Mean Fisher z")
+axes[1].set_title("Cohort Connectivity (* BH-FDR q < 0.05)")
+axes[1].legend(fontsize=8)
+plt.tight_layout()
+plt.show()
+sig_rois = [r["roi"] for r in results if r["q_fdr"] < 0.05]
+print(f"TUTORIAL11_FDR_DONE sig={','.join(sig_rois)}")`),
+      ]);
     default:
       throw new Error(`Unknown tutorial "${id}"`);
   }

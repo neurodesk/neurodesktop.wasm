@@ -17,12 +17,12 @@ const distDir = resolve(process.cwd(), "dist");
 // Upper bounds (kB) for uncompressed static JS referenced from each HTML entry.
 // Baseline at 5f24c4f:
 //   index.html:      1586.9 kB
-//   jupyter.html:    1713.1 kB  -> 1277.8 kB -> ~142.5 kB (standalone LocalMemoryFs + isolation.ts; unkernel/web deferred)
+//   jupyter.html:    1713.1 kB  -> 1277.8 kB -> ~142.5 kB -> ~114.3 kB (Wave P4a: Boutiques registry, descriptor engine, URL bootstrap & Python preludes deferred)
 //   containers.html: 3378.9 kB  -> 2075.7 kB (-1303.2 kB: NiiVue + CodeMirror + Notebook deferred)
 //   vscode.html:    19522.0 kB  -> 18259.4 kB (-1262.6 kB: NiiVue + CodeMirror deferred)
 const BUDGETS_KB = {
   "index.html": 1700,
-  "jupyter.html": 180,
+  "jupyter.html": 145,
   "containers.html": 2200,
   "vscode.html": 18500,
 };

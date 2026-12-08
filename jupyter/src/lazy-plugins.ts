@@ -457,7 +457,10 @@ export const neurodeskFormsPlugin: JupyterFrontEndPlugin<void> = {
               if (typeof v === "string") inputs[k] = v;
             }
           }
-          const mod = await import(/* webpackChunkName: "nd-forms" */ "./forms");
+          const [mod] = await Promise.all([
+            import(/* webpackChunkName: "nd-forms" */ "./forms"),
+            getBridge().loadToolDescriptors(),
+          ]);
           const content = new mod.ToolFormsWidget(app, tool, input, inputs);
           const widget = new MainAreaWidget({ content });
           widget.id = `neurodesk-tool-forms-${Date.now()}`;
@@ -491,13 +494,21 @@ export const neurodeskPipelinePlugin: JupyterFrontEndPlugin<void> = {
       caption: "Chain Neurodesk tools, import/export .neurodesk-pipeline.json drafts, and export container-pinned notebooks",
       execute: async (args) => {
         try {
-          const draftJson = typeof args?.draftJson === "string" ? args.draftJson : undefined;
-          const sourceLabel = typeof args?.sourceLabel === "string" ? args.sourceLabel : "shared link";
-          const mod = await import(/* webpackChunkName: "nd-pipeline" */ "./pipeline");
-          const content = new mod.PipelineBuilderWidget(
-            app,
-            draftJson ? { rawJson: draftJson, sourceLabel } : undefined,
-          );
+          const explicitDraft = typeof args?.draftJson === "string"
+            ? {
+                rawJson: args.draftJson,
+                sourceLabel: typeof args?.sourceLabel === "string" ? args.sourceLabel : "shared link",
+              }
+            : undefined;
+          const [mod] = await Promise.all([
+            import(/* webpackChunkName: "nd-pipeline" */ "./pipeline"),
+            getBridge().loadToolDescriptors(),
+          ]);
+          const draftToOpen = explicitDraft ?? getBridge().peekPendingPipeline();
+          const content = new mod.PipelineBuilderWidget(app, draftToOpen);
+          if (!explicitDraft && draftToOpen) {
+            getBridge().consumePendingPipeline();
+          }
           const widget = new MainAreaWidget({ content });
           widget.id = `neurodesk-pipeline-${Date.now()}`;
           widget.title.label = "Pipeline Builder";
@@ -514,14 +525,12 @@ export const neurodeskPipelinePlugin: JupyterFrontEndPlugin<void> = {
     launcher?.add({ command: CMD_OPEN_PIPELINE_BUILDER, category: "Neurodesk", rank: 4 });
 
     // One-shot handoff for `#pipeline=` or `?pipeline=` drafts loaded by jupyter.html bootstrap.
+    // The draft and URL stay intact until PipelineBuilderWidget finishes loading so transient
+    // chunk/registry import failures remain recoverable on retry or page reload.
     void app.restored.then(() => {
       try {
-        const pending = getBridge().consumePendingPipeline();
-        if (pending) {
-          void app.commands.execute(CMD_OPEN_PIPELINE_BUILDER, {
-            draftJson: pending.rawJson,
-            sourceLabel: pending.sourceLabel,
-          });
+        if (getBridge().peekPendingPipeline()) {
+          void app.commands.execute(CMD_OPEN_PIPELINE_BUILDER);
         }
       } catch {}
     });

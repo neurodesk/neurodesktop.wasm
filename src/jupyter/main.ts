@@ -48,7 +48,7 @@ import type {
 } from "../../jupyter/src/bridge.ts";
 import { formatSize, Workspace } from "../app/files.ts";
 import type { ArchiveLibrary } from "../archives/library.ts";
-import { buildArgv, resolveOutputs, type Values } from "../container/descriptor.ts";
+import type { Values } from "../container/descriptor.ts";
 import { guestUrl, serveGuest } from "../container/guest.ts";
 import type { PythonKernel } from "../container/kernel.ts";
 import type { ModuleInfo, ModuleSystem } from "../container/modules.ts";
@@ -59,11 +59,8 @@ import { ensureIsolation } from "../isolation.ts";
 import { LocalMemoryFs } from "../storage/memory-fs.ts";
 import { installPreloadRecovery } from "../preload-recovery.ts";
 import { repository } from "../repository.ts";
-import { findToolDescriptor, TOOL_DESCRIPTORS } from "../tools/registry.ts";
 import { addViewSwitcher } from "../views.ts";
-import { bootstrapFromUrl, loadSampleMni152 } from "./bootstrap.ts";
 import { pickLocalDicomFiles } from "./dicom-picker.ts";
-import ipyniivueSource from "./ipyniivue_shim.py?raw";
 import { CURATED_S3_PRESETS } from "./s3-presets.ts";
 import {
   clearArchiveRangeCache,
@@ -77,7 +74,6 @@ import {
   setContainerSourceMode,
   setCvmfsBudgetPreset,
 } from "../storage/opfs.ts";
-import preludeTemplate from "./prelude.py?raw";
 import { installTutorialNotebook, TUTORIALS } from "./tutorials.ts";
 import "./style.css";
 
@@ -359,7 +355,52 @@ EOF
   }
 }
 
-function buildKernelPrelude(build: string): string {
+interface LoadedToolRuntime {
+  TOOL_DESCRIPTORS: typeof import("../tools/registry.ts").TOOL_DESCRIPTORS;
+  findToolDescriptor: typeof import("../tools/registry.ts").findToolDescriptor;
+  buildArgv: typeof import("../container/descriptor.ts").buildArgv;
+  resolveOutputs: typeof import("../container/descriptor.ts").resolveOutputs;
+}
+
+let loadedToolRuntime: LoadedToolRuntime | undefined;
+let toolRuntimePromise: Promise<LoadedToolRuntime> | undefined;
+
+async function loadToolRuntime(): Promise<LoadedToolRuntime> {
+  if (loadedToolRuntime) return loadedToolRuntime;
+  if (!toolRuntimePromise) {
+    toolRuntimePromise = Promise.all([
+      import("../tools/registry.ts"),
+      import("../container/descriptor.ts"),
+    ])
+      .then(([reg, desc]) => {
+        loadedToolRuntime = {
+          TOOL_DESCRIPTORS: reg.TOOL_DESCRIPTORS,
+          findToolDescriptor: reg.findToolDescriptor,
+          buildArgv: desc.buildArgv,
+          resolveOutputs: desc.resolveOutputs,
+        };
+        return loadedToolRuntime;
+      })
+      .catch((err) => {
+        toolRuntimePromise = undefined;
+        throw err;
+      });
+  }
+  return toolRuntimePromise;
+}
+
+function requireLoadedToolRuntime(): LoadedToolRuntime {
+  if (!loadedToolRuntime) {
+    throw new Error("Tool descriptor registry is not loaded yet; await bridge.loadToolDescriptors() first.");
+  }
+  return loadedToolRuntime;
+}
+
+async function buildKernelPrelude(build: string): Promise<string> {
+  const [{ default: preludeTemplate }, { default: ipyniivueSource }] = await Promise.all([
+    import("./prelude.py?raw"),
+    import("./ipyniivue_shim.py?raw"),
+  ]);
   return preludeTemplate
     .replaceAll("__NEURODESK_IPYNIIVUE_SOURCE__", () => JSON.stringify(ipyniivueSource))
     .replaceAll("__NEURODESK_CALLER_BUILD__", () => JSON.stringify(build));
@@ -796,7 +837,8 @@ const bridge: NeurodeskBridge = {
     return diffNotebookInGit(workspace, guestCwd, filepath, mode);
   },
 
-  loadSampleVolume(): Promise<string> {
+  async loadSampleVolume(): Promise<string> {
+    const { loadSampleMni152 } = await import("./bootstrap.ts");
     return loadSampleMni152(workspace);
   },
 
@@ -963,9 +1005,21 @@ const bridge: NeurodeskBridge = {
     return typeof navigator !== "undefined" && typeof navigator.locks?.request === "function";
   },
 
+  peekPendingPipeline(): BridgePendingPipeline | undefined {
+    return pendingPipelineDraft;
+  },
   consumePendingPipeline(): BridgePendingPipeline | undefined {
     const draft = pendingPipelineDraft;
     pendingPipelineDraft = undefined;
+    if (draft) {
+      // Strip one-shot pipeline parameters from the address bar only after the builder has opened.
+      try {
+        const cleanUrl = new URL(location.href);
+        cleanUrl.searchParams.delete("pipeline");
+        if (cleanUrl.hash.startsWith("#pipeline=")) cleanUrl.hash = "";
+        history.replaceState(null, "", cleanUrl.href);
+      } catch {}
+    }
     return draft;
   },
 
@@ -1198,20 +1252,28 @@ const bridge: NeurodeskBridge = {
     }
   },
 
+  async loadToolDescriptors(): Promise<BridgeToolDescriptor[]> {
+    const rt = await loadToolRuntime();
+    return rt.TOOL_DESCRIPTORS.map((d) => structuredClone(d) as BridgeToolDescriptor);
+  },
+
   toolDescriptors(): BridgeToolDescriptor[] {
-    return TOOL_DESCRIPTORS.map((d) => structuredClone(d) as BridgeToolDescriptor);
+    const rt = requireLoadedToolRuntime();
+    return rt.TOOL_DESCRIPTORS.map((d) => structuredClone(d) as BridgeToolDescriptor);
   },
 
   buildToolArgv(idOrName: string, values: Values): string[] {
-    const descriptor = findToolDescriptor(idOrName);
+    const rt = requireLoadedToolRuntime();
+    const descriptor = rt.findToolDescriptor(idOrName);
     if (!descriptor) throw new Error(`Unknown tool descriptor "${idOrName}".`);
-    return buildArgv(descriptor, values);
+    return rt.buildArgv(descriptor, values);
   },
 
   resolveToolOutputs(idOrName: string, values: Values): BridgeResolvedOutput[] {
-    const descriptor = findToolDescriptor(idOrName);
+    const rt = requireLoadedToolRuntime();
+    const descriptor = rt.findToolDescriptor(idOrName);
     if (!descriptor) throw new Error(`Unknown tool descriptor "${idOrName}".`);
-    return resolveOutputs(descriptor, values);
+    return rt.resolveOutputs(descriptor, values);
   },
 
   async runToolDescriptor(
@@ -1221,10 +1283,11 @@ const bridge: NeurodeskBridge = {
     registerCancel?: (cancel: () => void) => void,
     options?: { stageOutputs?: boolean },
   ): Promise<BridgeToolRunResult> {
-    const descriptor = findToolDescriptor(idOrName);
+    const rt = await loadToolRuntime();
+    const descriptor = rt.findToolDescriptor(idOrName);
     if (!descriptor) throw new Error(`Unknown tool descriptor "${idOrName}".`);
-    const argv = buildArgv(descriptor, values);
-    const declared = resolveOutputs(descriptor, values);
+    const argv = rt.buildArgv(descriptor, values);
+    const declared = rt.resolveOutputs(descriptor, values);
     const nonStdoutDeclared = declared.filter((o) => o.kind !== "stdout" && Boolean(o.path));
     const hasStdoutOutput = descriptor["output-files"].some((o) => o.kind === "stdout");
     const hasUnconditionalFileOutput = descriptor["output-files"].some((o) => o.kind !== "stdout" && !o.when);
@@ -1273,8 +1336,8 @@ const bridge: NeurodeskBridge = {
           stagedValues[inp.id] = `${stageOutPrefix}/${normalizePath(raw)}`;
         }
       }
-      runArgv = buildArgv(descriptor, stagedValues);
-      runDeclared = resolveOutputs(descriptor, stagedValues);
+      runArgv = rt.buildArgv(descriptor, stagedValues);
+      runDeclared = rt.resolveOutputs(descriptor, stagedValues);
       const stageSlash = `${stageOutPrefix}/`;
       for (const out of runDeclared) {
         if (out.kind === "stdout" || !out.path) continue;
@@ -1808,10 +1871,13 @@ const bridge: NeurodeskBridge = {
     } catch (error) {
       console.warn(`[neurodesk] Could not pre-bind /run/modules into ${build}:`, error);
     }
-    const { PythonKernel } = await import("../container/kernel.ts");
+    const [{ PythonKernel }, prelude] = await Promise.all([
+      import("../container/kernel.ts"),
+      buildKernelPrelude(build),
+    ]);
     const kernel = await PythonKernel.start(run, build, {
       cwd: normalizePath(cwd),
-      prelude: buildKernelPrelude(build),
+      prelude,
     });
     activeKernels.add(kernel);
     kernel.onState((state) => {
@@ -2106,27 +2172,27 @@ async function start(): Promise<void> {
 
   let openPath: string | undefined;
   if (location.search || location.hash) {
-    const outcome = await bootstrapFromUrl(location.search, workspace, (msg) => {
-      loadingEl.textContent = msg;
-    }, location.hash);
-    if (outcome.container) {
-      selectedContainer = outcome.container;
-      renderInitialSelect();
-    }
-    openPath = outcome.openPath;
-    if (outcome.pendingPipeline) {
-      pendingPipelineDraft = outcome.pendingPipeline;
-      // Strip one-shot pipeline parameters from the address bar so reloads do not re-import stale drafts.
-      try {
-        const cleanUrl = new URL(location.href);
-        cleanUrl.searchParams.delete("pipeline");
-        if (cleanUrl.hash.startsWith("#pipeline=")) cleanUrl.hash = "";
-        history.replaceState(null, "", cleanUrl.href);
-      } catch {}
-    }
-    if (outcome.warnings.length) {
-      console.warn("[neurodesk bootstrap]", outcome.warnings.join("; "));
-      setRuntimeStatus(`Bootstrap warning: ${outcome.warnings[0]}`, "failed");
+    try {
+      const { bootstrapFromUrl } = await import("./bootstrap.ts");
+      const outcome = await bootstrapFromUrl(location.search, workspace, (msg) => {
+        loadingEl.textContent = msg;
+      }, location.hash);
+      if (outcome.container) {
+        selectedContainer = outcome.container;
+        renderInitialSelect();
+      }
+      openPath = outcome.openPath;
+      if (outcome.pendingPipeline) {
+        pendingPipelineDraft = outcome.pendingPipeline;
+      }
+      if (outcome.warnings.length) {
+        console.warn("[neurodesk bootstrap]", outcome.warnings.join("; "));
+        setRuntimeStatus(`Bootstrap warning: ${outcome.warnings[0]}`, "failed");
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      console.warn("[neurodesk bootstrap]", err);
+      setRuntimeStatus(`Bootstrap failed: ${msg}`, "failed");
     }
   }
 
