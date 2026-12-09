@@ -308,6 +308,9 @@ def test_28_wave_x_vscode_ui_gui_picker_and_transfer_commands(smoke: SmokeSessio
         ], f"Unexpected VS Code GUI launches: {vsc_launches}"
 
         # 5. Mid-QuickPick file replacement must be rejected cleanly with zero extra launches!
+        # Clear the 3 earlier info toasts (mount/copy/export) first so VS Code's 3-toast cap
+        # never queues this error toast in the hidden Notification Center.
+        page.evaluate("() => window.__neurodeskVscodeE2E.executeCommand('notifications.clearAll')")
         page.evaluate(
             "() => { window.__lastCmd = window.__neurodeskVscodeE2E.executeCommand('neurodesk.openInGuiApp', 'derivatives/result.txt'); }"
         )
