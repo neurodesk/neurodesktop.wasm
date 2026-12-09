@@ -85,9 +85,10 @@ export function getCvmfsBudgetPreset(): CacheBudgetPreset {
 }
 
 export function setCvmfsBudgetPreset(preset: CacheBudgetPreset): void {
-  try {
-    globalThis.localStorage?.setItem(BUDGET_PREF_KEY, preset);
-  } catch {}
+  if (typeof globalThis.localStorage === "undefined") {
+    throw new Error("Browser localStorage is unavailable.");
+  }
+  globalThis.localStorage.setItem(BUDGET_PREF_KEY, preset);
 }
 
 /** Resolves the effective CVMFS byte cap (undefined means unlimited). */

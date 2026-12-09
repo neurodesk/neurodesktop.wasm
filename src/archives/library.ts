@@ -110,9 +110,9 @@ export class ArchiveLibrary {
       this.emit(ev);
       onProgress?.(ev);
     };
-    publish({ build, done: 0, total: 0, state: "starting" });
 
     try {
+      publish({ build, done: 0, total: 0, state: "starting" });
       const storage = await this.getStorage();
       if (controller.signal.aborted) {
         throw new DOMException("Aborted", "AbortError");
@@ -171,17 +171,21 @@ export class ArchiveLibrary {
       return { build, size: saved.size };
     } catch (err) {
       if (controller.signal.aborted) {
-        publish({ build, done: this.progressMap.get(build)?.done ?? 0, total: this.progressMap.get(build)?.total ?? 0, state: "cancelled" });
+        try {
+          publish({ build, done: this.progressMap.get(build)?.done ?? 0, total: this.progressMap.get(build)?.total ?? 0, state: "cancelled" });
+        } catch {}
         throw new DOMException("Download cancelled.", "AbortError");
       }
       const message = err instanceof Error ? err.message : String(err);
-      publish({
-        build,
-        done: this.progressMap.get(build)?.done ?? 0,
-        total: this.progressMap.get(build)?.total ?? 0,
-        state: "error",
-        error: message,
-      });
+      try {
+        publish({
+          build,
+          done: this.progressMap.get(build)?.done ?? 0,
+          total: this.progressMap.get(build)?.total ?? 0,
+          state: "error",
+          error: message,
+        });
+      } catch {}
       throw err;
     } finally {
       externalSignal?.removeEventListener("abort", onExternalAbort);

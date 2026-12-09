@@ -6,8 +6,10 @@ import { join } from "node:path";
 import test from "node:test";
 import { Workspace } from "../../src/app/files.ts";
 import { ArchiveLibrary } from "../../src/archives/library.ts";
-import type { ArchiveStorage } from "../../src/archives/storage.ts";
+import { ArchiveStorage } from "../../src/archives/storage.ts";
+import type { ArchiveSource } from "../../src/archives/source.ts";
 import type { ContainerRuntime } from "../../src/container/runtime.ts";
+import { setCvmfsBudgetPreset } from "../../src/cvmfs/cache.ts";
 import { createSessionsBridge } from "../../src/jupyter/sessions-bridge.ts";
 import { LocalMounts } from "../../src/storage/local-mounts.ts";
 import type { MountableRuntime } from "../../src/storage/local-mount-types.ts";
@@ -126,6 +128,7 @@ test("Wave Y Round 3: createSessionsBridge forwards expectedStopCount and reject
   const activeKernels = new Set<never>();
   const activeTerminals = new Set<never>();
 
+  let bindCalled = false;
   const bridge = createSessionsBridge({
     ensureRuntime: async (expectedStopCount) => {
       seenStopCounts.push(expectedStopCount);
@@ -136,7 +139,9 @@ test("Wave Y Round 3: createSessionsBridge forwards expectedStopCount and reject
       // Simulate Stop VM occurring while getModuleSystem is awaiting.
       currentRun = undefined;
       return {
-        bindForCaller: async () => {},
+        bindForCaller: async () => {
+          bindCalled = true;
+        },
         shell: async () => {
           throw new Error("should not reach shell() on stopped runtime");
         },
@@ -151,6 +156,7 @@ test("Wave Y Round 3: createSessionsBridge forwards expectedStopCount and reject
     () => bridge.startKernel("fsl_arm64_6.0.7_20260101", "", 7),
     /Container runtime was stopped during kernel startup/,
   );
+  assert.equal(bindCalled, false, "startKernel must not call bindForCaller after runtime stops during getModuleSystem");
   assert.deepEqual(seenStopCounts, [7]);
   assert.equal(activeKernels.size, 0);
 
@@ -243,4 +249,149 @@ test("Wave Y Round 3: CHECK_NO_SURVIVING_PROCS_SH checks each process independen
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("Wave Y Round 4: setCvmfsBudgetPreset surfaces localStorage write failures", () => {
+  const prevDescriptor = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
+  try {
+    Object.defineProperty(globalThis, "localStorage", {
+      configurable: true,
+      value: {
+        setItem() {
+          throw new DOMException("Quota exceeded", "QuotaExceededError");
+        },
+        getItem() {
+          return null;
+        },
+      },
+    });
+    assert.throws(() => setCvmfsBudgetPreset("4g"), /Quota exceeded/);
+  } finally {
+    if (prevDescriptor) {
+      Object.defineProperty(globalThis, "localStorage", prevDescriptor);
+    } else {
+      delete (globalThis as { localStorage?: unknown }).localStorage;
+    }
+  }
+});
+
+test("Wave Y Round 4: ArchiveLibrary.saveBuild cleans up active state and listener when initial progress callback throws", async () => {
+  const lib = new ArchiveLibrary(async () => undefined);
+  const build = "niimath_arm64_1.0.0_20260101";
+  const ac = new AbortController();
+
+  await assert.rejects(
+    () =>
+      lib.saveBuild(
+        build,
+        () => {
+          throw new Error("progress UI exploded");
+        },
+        { signal: ac.signal },
+      ),
+    /progress UI exploded/,
+  );
+  assert.equal(lib.isSaving(build), false, "isSaving must be cleared even when initial progress callback throws");
+
+  // Retry must NOT fail with "Already saving".
+  await assert.rejects(
+    () => lib.saveBuild(build),
+    /OPFS.*unavailable/i,
+  );
+  assert.equal(lib.isSaving(build), false);
+});
+
+test("Wave Y Round 4: ArchiveStorage.save aborted during verification does not commit complete=true", async () => {
+  const files = new Map<string, Uint8Array>();
+  let imageGetFileCount = 0;
+  let enterVerify!: () => void;
+  const verifyEntered = new Promise<void>((r) => {
+    enterVerify = r;
+  });
+  let releaseVerify!: () => void;
+  const verifyGate = new Promise<void>((r) => {
+    releaseVerify = r;
+  });
+
+  const makeFileHandle = (name: string) => ({
+    kind: "file",
+    name,
+    async getFile() {
+      if (name === "image.simg") {
+        imageGetFileCount++;
+        if (imageGetFileCount === 2) {
+          // Second getFile() is right after writer.close() at the start of verification.
+          enterVerify();
+          await verifyGate;
+        }
+      }
+      const bytes = files.get(name) ?? new Uint8Array();
+      return new File([bytes.slice()], name);
+    },
+    async createWritable() {
+      let buf = (files.get(name) ?? new Uint8Array()).slice();
+      let pos = 0;
+      return {
+        async seek(offset: number) {
+          pos = offset;
+        },
+        async write(data: Uint8Array | string) {
+          const chunk = typeof data === "string" ? new TextEncoder().encode(data) : new Uint8Array(data);
+          const next = new Uint8Array(Math.max(buf.byteLength, pos + chunk.byteLength));
+          next.set(buf);
+          next.set(chunk, pos);
+          buf = next;
+          pos += chunk.byteLength;
+        },
+        async close() {
+          files.set(name, buf);
+        },
+        async abort() {},
+      };
+    },
+  });
+
+  const buildDir = {
+    kind: "directory",
+    name: "niimath_arm64_1.0.0_20260101",
+    async getFileHandle(name: string, opts?: { create?: boolean }) {
+      if (!opts?.create && !files.has(name)) {
+        throw new DOMException("Not found", "NotFoundError");
+      }
+      return makeFileHandle(name);
+    },
+  };
+  const rootDir = {
+    kind: "directory",
+    name: "archives",
+    async getDirectoryHandle() {
+      return buildDir;
+    },
+  } as unknown as FileSystemDirectoryHandle;
+
+  const storage = new (ArchiveStorage as unknown as new (root: FileSystemDirectoryHandle) => ArchiveStorage)(rootDir);
+  const payload = new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8]);
+  const fakeSource = {
+    key: "https://example.test/niimath.simg",
+    async fetch() {
+      return {
+        response: new Response(payload, {
+          status: 200,
+          headers: { "Content-Length": String(payload.byteLength), ETag: '"etag-1"' },
+        }),
+      };
+    },
+  } as unknown as ArchiveSource;
+
+  const ac = new AbortController();
+  const saveP = storage.save("niimath_arm64_1.0.0_20260101", fakeSource, ac.signal, () => {});
+  await verifyEntered;
+  ac.abort(new DOMException("Aborted during verification", "AbortError"));
+  releaseVerify();
+
+  await assert.rejects(saveP, (err: unknown) => err instanceof DOMException && err.name === "AbortError");
+  const metaRaw = files.get("state.json");
+  assert.ok(metaRaw, "state.json should exist");
+  const meta = JSON.parse(new TextDecoder().decode(metaRaw)) as { complete?: boolean };
+  assert.equal(meta.complete, false, "aborted verification must never commit complete=true");
 });

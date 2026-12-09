@@ -27,6 +27,7 @@ export class ShellTerminal {
   private generation = 0;
   private restart: (() => void) | undefined;
   private starting = false;
+  private disposed = false;
   private pending: string[] = [];
 
   constructor(element: HTMLElement, options: ShellTerminalOptions = {}) {
@@ -62,19 +63,31 @@ export class ShellTerminal {
   }
 
   /**
+   * Queues `terminal.reset()` behind any already-buffered xterm writes so output from
+   * a detached shell drains before the screen resets, while subsequent banner/shell
+   * writes execute strictly after the reset in xterm's FIFO write queue.
+   */
+  private queueReset(generation: number): void {
+    this.terminal.write("", () => {
+      if (this.disposed || generation !== this.generation) return;
+      this.terminal.reset();
+    });
+  }
+
+  /**
    * Synchronously detaches and terminates any active PTY (e.g. while a new shell's
    * modules are still importing, or when switching to an idle mode) so keystrokes
    * can never leak to the previous shell and queued output chunks are dropped.
    */
   detachForSwitch(statusMessage?: string, expectStart = true): void {
-    this.generation++;
+    const generation = ++this.generation;
     const previous = this.pty;
     this.pty = undefined;
     previous?.kill("HUP");
     this.restart = undefined;
     this.starting = expectStart;
     this.pending = [];
-    this.terminal.reset();
+    this.queueReset(generation);
     if (statusMessage) {
       this.terminal.writeln(`\x1b[2m${statusMessage}\x1b[0m`);
     }
@@ -96,7 +109,7 @@ export class ShellTerminal {
     this.restart = () => void this.start(label, open);
     this.starting = true;
     this.pending = [];
-    this.terminal.reset();
+    this.queueReset(generation);
     this.terminal.writeln(`\x1b[2mStarting a shell in ${label}. Your files are in /data.\x1b[0m`);
     try {
       const shell = await open(this.terminal.cols, this.terminal.rows);
@@ -127,6 +140,7 @@ export class ShellTerminal {
 
   /** Ends the shell and frees the terminal. */
   dispose(): void {
+    this.disposed = true;
     this.generation++;
     this.pty?.kill("HUP");
     this.pty = undefined;

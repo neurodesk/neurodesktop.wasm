@@ -38,12 +38,15 @@ let runtime: ContainerRuntime | undefined;
 let startPromise: Promise<ContainerRuntime> | undefined;
 let tearingDown = false;
 let releaseCancelGate: (() => void) | undefined;
-const stoppedRuntimes = new WeakSet<ContainerRuntime>();
+const stopPromises = new WeakMap<ContainerRuntime, Promise<void>>();
 
 async function stopRuntimeOnce(rt: ContainerRuntime, timeoutMs: number): Promise<void> {
-  if (stoppedRuntimes.has(rt)) return;
-  stoppedRuntimes.add(rt);
-  await withSignal(rt.stop(), AbortSignal.timeout(timeoutMs));
+  let pending = stopPromises.get(rt);
+  if (!pending) {
+    pending = rt.stop();
+    stopPromises.set(rt, pending);
+  }
+  await withSignal(pending, AbortSignal.timeout(timeoutMs));
 }
 
 try {

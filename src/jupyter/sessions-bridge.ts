@@ -29,11 +29,19 @@ export function createSessionsBridge(deps: SessionsBridgeDeps) {
       if (deps.getCurrentRuntime() !== run) {
         throw new Error("Container runtime was stopped during kernel startup.");
       }
-      try {
-        const modules = await deps.getModuleSystem(run);
-        await modules.bindForCaller(build);
-      } catch (error) {
+      const modules = await deps.getModuleSystem(run).catch((error) => {
         console.warn(`[neurodesk] Could not pre-bind /run/modules into ${build}:`, error);
+        return undefined;
+      });
+      if (deps.getCurrentRuntime() !== run) {
+        throw new Error("Container runtime was stopped during kernel startup.");
+      }
+      if (modules) {
+        try {
+          await modules.bindForCaller(build);
+        } catch (error) {
+          console.warn(`[neurodesk] Could not pre-bind /run/modules into ${build}:`, error);
+        }
       }
       if (deps.getCurrentRuntime() !== run) {
         throw new Error("Container runtime was stopped during kernel startup.");

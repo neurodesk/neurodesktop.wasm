@@ -43,7 +43,7 @@ export class ToolPanelController {
     this.host = host;
     this.search.addEventListener("input", () => this.renderToolList());
     this.buildSelect.addEventListener("change", () => {
-      void this.selectBuild(this.buildSelect.value);
+      void this.selectBuild(this.buildSelect.value).catch((err) => toast(errorText(err)));
       this.host.updateSaveArchiveButton();
     });
     this.runButton.addEventListener("click", () => void this.runCurrentForm());
@@ -66,7 +66,9 @@ export class ToolPanelController {
       const haystack = `${tool} ${info?.categories?.join(" ") ?? ""} ${info?.description ?? ""}`.toLowerCase();
       if (query && !haystack.includes(query)) continue;
       const item = document.createElement("li");
-      const pickBtn = button("", info?.description?.slice(0, 200) ?? tool, () => void this.selectTool(tool));
+      const pickBtn = button("", info?.description?.slice(0, 200) ?? tool, () => {
+        void this.selectTool(tool).catch((err) => toast(errorText(err)));
+      });
       pickBtn.className = tool === this.selectedTool ? "current" : "";
       const name = document.createElement("span");
       name.textContent = tool;

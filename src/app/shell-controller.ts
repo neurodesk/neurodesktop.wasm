@@ -87,6 +87,9 @@ export class ShellController {
             onOutput: () => this.host.refreshSoon(800),
           });
           this.shellTerminal = instance;
+          if (this.shellMode === "container" && !this.host.getSelectedBuild() && !this.awaitingShellStart) {
+            instance.detachForSwitch("Select a container to start a shell.", false);
+          }
           return instance;
         })
         .catch((err) => {

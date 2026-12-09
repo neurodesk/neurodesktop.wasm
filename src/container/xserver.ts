@@ -441,6 +441,7 @@ export class XServer {
             # Wait for Openbox to finish startup and publish _NET_CLIENT_LIST (written after
             # theme/desktop init and SubstructureRedirect setup) so the first launched GUI
             # client can never map unmanaged before Openbox enters its event loop.
+            # Reuses i from the Xorg readiness loop so both waits share max_iters.
             until chroot "$root" xprop -root _NET_CLIENT_LIST 2>/dev/null | grep -q 'window id #'; do
               i=$((i + 1))
               if [ "$i" -gt "$max_iters" ] || ! kill -0 "$xorg_pid" 2>/dev/null || ! kill -0 "$openbox_pid" 2>/dev/null; then

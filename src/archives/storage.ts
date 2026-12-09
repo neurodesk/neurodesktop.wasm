@@ -441,8 +441,11 @@ export class ArchiveStorage {
       } finally {
         reader.releaseLock();
       }
+      signal.throwIfAborted();
       const saved = await handle.getFile();
+      signal.throwIfAborted();
       await systemPartition(fileArchive(saved));
+      signal.throwIfAborted();
       // Commit completion and enablement atomically before releasing the exclusive lock.
       await record(dir, { ...state, complete: true, enabled: enableOnComplete });
       return saved;
