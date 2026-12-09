@@ -30,7 +30,7 @@ const BUDGETS_KB = {
   "index.html": 1450,
   "jupyter.html": 100,
   "containers.html": 2000,
-  "vscode.html": 17200,
+  "vscode.html": 17150,
 };
 
 // Entries whose static startup closure must stay free of deferred runtime chunks.
@@ -41,21 +41,44 @@ const FORBIDDEN_STATIC_PATTERNS = {
     /^cpus-/,
     /^sql-wasm-browser-/,
     /^cache-/,
-    /^local-mounts-/,
-    /^mount-handles-/,
+    /^local-mounts-(?!lazy-)/,
+    /^mount-handles-(?!schema-)/,
     /^folder-/,
     /^file-list-fs-/,
     /^mount-transfer-/,
-    /^display-/,
+    /^display-(?!bridge-)/,
     /^xserver-/,
   ],
-  "vscode.html": [/^core-/, /^cpus-/, /^sql-wasm-browser-/],
+  "vscode.html": [
+    /^core-/,
+    /^cpus-/,
+    /^sql-wasm-browser-/,
+    /^local-mounts-(?!lazy-)/,
+    /^mount-handles-(?!schema-)/,
+    /^folder-/,
+    /^file-list-fs-/,
+    /^mount-transfer-/,
+    /^display-(?!bridge-)/,
+    /^xserver-/,
+  ],
 };
 
 // Content markers that MUST exist in some built `dist/assets/*.js` chunk (so the check
 // cannot go silently stale if renamed) yet MUST NOT appear in any static JS asset of the entry.
 const FORBIDDEN_STATIC_MARKERS = {
-  "jupyter.html": ["neurodesk-mount-rw:", "isSameEntry", "exceeds the workspace RAM budget", "xserver"],
+  "jupyter.html": [
+    "neurodesk-mount-rw:",
+    "isSameEntry",
+    "Refusing to copy into mounted folder",
+    "xserver",
+    "!niimath /data/mni152.nii.gz -s 2 /data/mni152_smooth.nii.gz",
+  ],
+  "vscode.html": [
+    "neurodesk-mount-rw:",
+    "Refusing to copy into mounted folder",
+    "Refusing to export a workspace symlink",
+    "xserver",
+  ],
 };
 
 const allDistAssetJsTexts = readdirSync(resolve(distDir, "assets"))

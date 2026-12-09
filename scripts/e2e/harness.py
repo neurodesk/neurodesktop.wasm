@@ -452,6 +452,11 @@ def create_smoke_session(
             ("501" in text or "404" in text) and "/__smoke_zero_pair_501.img" in url_str
         ):
             return
+        # Live-VM X11 startup probes local `./images/` before falling back to the published Pages image.
+        if (not skip_vm) and "404" in text and (
+            "/images/desktop-boot.json" in url_str or "/images/neurodesktop.erofs" in url_str
+        ):
+            return
         console_errors.append(text)
 
     pw: Playwright | None = None

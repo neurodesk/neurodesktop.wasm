@@ -42,7 +42,9 @@ def test_23_wave_v_jupyter_lazy_mounts_and_display_overlay(smoke: SmokeSession) 
         assert loaded_state["display"] is False, f"Expected DisplayHost deferred on cold profile: {loaded_state}"
         eager_deferred = [
             u for u in requested_urls
-            if any(k in u for k in ("local-mounts-", "mount-handles-", "mount-transfer-", "display-host-", "display-tab-", "xserver-"))
+            if "local-mounts-lazy-" not in u
+            and "mount-handles-schema-" not in u
+            and any(k in u for k in ("local-mounts-", "mount-handles-", "mount-transfer-", "display-overlay-", "display-host-", "display-tab-", "xserver-"))
         ]
         assert not eager_deferred, f"Unexpected eager deferred chunk requests on jupyter.html: {eager_deferred}"
 

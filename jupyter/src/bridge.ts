@@ -658,6 +658,19 @@ export interface BridgeNiimathQuickOpResult {
   opacity: number;
 }
 
+export interface BridgeGuiApp {
+  build: string;
+  tool: string;
+  label: string;
+  exec: string;
+}
+
+export interface BridgeOpenGuiAppResult {
+  started: boolean;
+  app: BridgeGuiApp;
+  guestPath: string;
+}
+
 export interface NeurodeskBridge {
   list(path: string): Promise<WorkspaceEntry[]>;
   stat(path: string): Promise<WorkspaceStat>;
@@ -824,6 +837,11 @@ export interface NeurodeskBridge {
   runNiimathQuickOp(srcPath: string, op: BridgeNiimathQuickOpId): Promise<BridgeNiimathQuickOpResult>;
   displayAvailable(): boolean;
   openDisplay(): Promise<{ state: string; imageMiB: number }>;
+  listGuiApps(build?: string): Promise<BridgeGuiApp[]>;
+  openInGuiApp(
+    wsPath: string,
+    app?: Pick<BridgeGuiApp, "build" | "exec" | "label" | "tool">,
+  ): Promise<BridgeOpenGuiAppResult>;
   launchGuiApp(build: string, exec: string, args?: string[]): Promise<{ started: boolean }>;
   stopDisplay(): Promise<void>;
   restartDisplay(): Promise<void>;

@@ -1,6 +1,11 @@
 import type { HostCommandContext } from "unkernel";
 import type { Workspace } from "../app/files.ts";
-import type { ModuleInfo } from "../container/modules.ts";
+import {
+  defaultGuiAppForFile,
+  guestPathFor,
+  guiApps,
+  type AppInfo,
+} from "../app/gui-apps.ts";
 import type { Build, ContainerRuntime } from "../container/runtime.ts";
 import { countingFetch, type TrafficStats } from "../container/traffic.ts";
 import type { DiskCache } from "../cvmfs/cache.ts";
@@ -102,12 +107,112 @@ export async function buildKernelPrelude(build: string): Promise<string> {
     .replaceAll("__NEURODESK_CALLER_BUILD__", () => JSON.stringify(build));
 }
 
-export async function loadAppsInfo(run: ContainerRuntime): Promise<Record<string, ModuleInfo>> {
+export async function loadAppsInfo(run: ContainerRuntime): Promise<Record<string, AppInfo>> {
   const path = "/neurocommand/neurodesk/apps.json";
   const size = (await run.cvmfs.getattr(path)).size ?? 0;
   const file = await run.cvmfs.open(path, { read: true, write: false, truncate: false, append: false });
-  return JSON.parse(new TextDecoder().decode(await file.read(0, size))) as Record<string, ModuleInfo>;
+  const raw = JSON.parse(new TextDecoder().decode(await file.read(0, size))) as unknown;
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    throw new Error("Invalid apps.json metadata format.");
+  }
+  return raw as Record<string, AppInfo>;
 }
+
+export interface DiscoveredGuiApp {
+  build: string;
+  tool: string;
+  label: string;
+  exec: string;
+}
+
+/**
+ * Joins Neurocommand `apps.json` metadata against available arm64 builds from CVMFS.
+ * Retains distinct builds even when labels match, and distinguishes a specific build
+ * query from a full-catalog query.
+ */
+export function discoverGuiApps(
+  apps: Record<string, AppInfo>,
+  tools: Map<string, Build[]>,
+  requestedBuild?: string,
+): DiscoveredGuiApp[] {
+  const found: DiscoveredGuiApp[] = [];
+  const target = requestedBuild?.trim();
+  if (target) {
+    let matchedBuild: Build | undefined;
+    const byTool = tools.get(target);
+    if (byTool && byTool.length > 0) {
+      matchedBuild = byTool[0];
+    } else {
+      for (const builds of tools.values()) {
+        const exact = builds.find((b) => b.id === target);
+        if (exact) {
+          matchedBuild = exact;
+          break;
+        }
+      }
+    }
+    if (!matchedBuild) return [];
+    for (const entry of guiApps(apps, matchedBuild.tool, matchedBuild.id)) {
+      found.push({ build: matchedBuild.id, tool: matchedBuild.tool, label: entry.label, exec: entry.exec });
+    }
+    return found;
+  }
+
+  for (const [tool, builds] of tools) {
+    const newest = builds[0];
+    if (!newest) continue;
+    for (const entry of guiApps(apps, tool, newest.id)) {
+      found.push({ build: newest.id, tool, label: entry.label, exec: entry.exec });
+    }
+  }
+  found.sort((a, b) => a.label.localeCompare(b.label, undefined, { sensitivity: "base" }) || a.build.localeCompare(b.build));
+  return found;
+}
+
+/**
+ * Normalizes and validates a JupyterLab/workspace relative file path into a safe single
+ * guest `/data/...` argv argument, rejecting foreign drives, absolute paths, traversal,
+ * NUL bytes, and missing files.
+ */
+export async function resolveGuiGuestFileArg(
+  workspace: Workspace,
+  rawPath: string,
+): Promise<{ wsPath: string; guestPath: string }> {
+  if (typeof rawPath !== "string" || !rawPath.trim()) {
+    throw new Error("File path is empty.");
+  }
+  if (rawPath.includes("\0")) {
+    throw new Error(`Invalid workspace path "${rawPath}".`);
+  }
+  let stripped = rawPath;
+  if (stripped.startsWith("Neurodesk:")) {
+    stripped = stripped.slice("Neurodesk:".length);
+  } else {
+    // Reject foreign JupyterLab drive prefixes like `RTC:foo` or `Drive:foo` when not a real file.
+    const driveMatch = /^([A-Za-z][A-Za-z0-9_-]*):/.exec(stripped);
+    if (driveMatch && !(await workspace.exists(stripped))) {
+      throw new Error(`Unsupported drive "${driveMatch[1]}:"; only files in the Neurodesk /data workspace can be opened in a GUI app.`);
+    }
+  }
+  if (!stripped || stripped.startsWith("/")) {
+    throw new Error(`Invalid workspace path "${rawPath}": expected a relative /data path.`);
+  }
+  const clean = stripped.replace(/\/+$/g, "");
+  if (!clean) {
+    throw new Error(`Invalid workspace path "${rawPath}".`);
+  }
+  const guestPath = guestPathFor(clean);
+  if (guestPath === "/data") {
+    throw new Error(`Invalid workspace path "${rawPath}".`);
+  }
+  const exists = await workspace.exists(clean);
+  if (!exists) {
+    throw new Error(`File "/data/${clean}" was not found in the workspace.`);
+  }
+  return { wsPath: clean, guestPath };
+}
+
+export { defaultGuiAppForFile };
 
 export async function bootJupyterRuntime(options: {
   workspace: Workspace;

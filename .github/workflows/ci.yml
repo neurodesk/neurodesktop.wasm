@@ -189,6 +189,9 @@ jobs:
           npm run check
           npm run build:jupyter
           npx vite build
+      - name: Run live-VM X11 server smoke (Xorg, Openbox, xdotool paste/cancel, stop/restart)
+        run: |
+          npm run smoke:xserver
       - name: Run full live-VM Playwright smoke suite
         run: |
           python scripts/smoke-jupyter.py --trace-dir test-artifacts/smoke-live

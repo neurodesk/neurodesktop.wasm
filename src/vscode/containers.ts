@@ -2,10 +2,11 @@ import { getService } from "@codingame/monaco-vscode-api";
 import type { ITerminalInstance } from "@codingame/monaco-vscode-api/vscode/vs/workbench/contrib/terminal/browser/terminal";
 import { ITerminalService } from "@codingame/monaco-vscode-terminal-service-override";
 import * as vscode from "vscode";
+import type { AppInfo } from "../app/gui-apps.ts";
 import type { Build, ContainerRuntime } from "../container/runtime.ts";
 import { CONTAINER_VARIABLE } from "./terminal.ts";
 
-export interface AppInfo { description?: string; categories?: string[] }
+export type { AppInfo };
 
 /** The arm64 builds on CVMFS by tool (newest first), with Neurodesk's descriptions. */
 export interface Catalogue {

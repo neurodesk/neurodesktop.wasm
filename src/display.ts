@@ -248,6 +248,7 @@ export function attachDesktop(
       const code = domCodeToLinux(event.code);
       if (!code) return;
       event.preventDefault();
+      event.stopPropagation();
       if (event.repeat) return;
       if (type === "keydown") keys.add(code); else keys.delete(code);
       input.key(code, type === "keydown");

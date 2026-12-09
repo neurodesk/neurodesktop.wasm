@@ -17,6 +17,7 @@ import {
   CMD_OPEN_COHORT_WORKBENCH,
   CMD_OPEN_DICOM_BIDS,
   CMD_OPEN_GUEST_PORT,
+  CMD_OPEN_IN_GUI_APP,
   CMD_OPEN_PIPELINE_BUILDER,
   CMD_OPEN_QC_GALLERY,
   CMD_OPEN_TOOL_FORMS,
@@ -1009,6 +1010,22 @@ class NeurodeskToolsPanel extends Widget {
       saveBtn.addEventListener("click", () => void this._saveArchiveBuild(item.latestBuild));
 
       btnRow.append(nbBtn, termBtn, saveBtn);
+      let displayOk = false;
+      try {
+        displayOk = getBridge().displayAvailable();
+      } catch {}
+      if (displayOk) {
+        const guiBtn = document.createElement("button");
+        guiBtn.type = "button";
+        guiBtn.textContent = "GUI ▸";
+        guiBtn.title = `Launch a graphical desktop app from ${item.tool} (${item.latestVersion}) on the X11 Display overlay`;
+        guiBtn.style.cssText =
+          "padding:2px 7px;border:1px solid var(--jp-border-color1);border-radius:4px;background:var(--jp-layout-color2);color:var(--jp-ui-font-color1);cursor:pointer;font-size:11px;";
+        guiBtn.addEventListener("click", () => {
+          void this._app.commands.execute(CMD_OPEN_IN_GUI_APP, { build: item.latestBuild });
+        });
+        btnRow.append(guiBtn);
+      }
       card.append(btnRow);
       this._listEl.append(card);
     }

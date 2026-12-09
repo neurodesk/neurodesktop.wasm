@@ -219,18 +219,27 @@ export async function commitCopyToWorkspace(
       const chunkLen = Math.min(COPY_CHUNK_BYTES, item.size - off);
       const chunk = await workspace.readRange(item.sourcePath, off, chunkLen);
       if (chunk.byteLength === 0) break;
+      if (chunk.byteLength > item.size - off) {
+        throw new Error(
+          `Source file "${item.sourcePath}" grew during copy (expected ${item.size} bytes); please retry.`,
+        );
+      }
       buf.set(chunk, off);
       off += chunk.byteLength;
       copiedBytes += chunk.byteLength;
       options?.onProgress?.(copiedBytes, plan.totalBytes, item.destPath);
+    }
+    if (off !== item.size) {
+      throw new Error(
+        `Source file "${item.sourcePath}" changed during copy (expected ${item.size} bytes, got ${off}); please retry.`,
+      );
     }
     // Re-check abort AFTER the final chunk/progress callback before staging.
     assertMountUnchanged();
     if (options?.signal?.aborted) {
       throw new DOMException("Copy to workspace was cancelled.", "AbortError");
     }
-    const finalBytes = off === item.size ? buf : buf.subarray(0, off);
-    staged.set(item.destPath, finalBytes);
+    staged.set(item.destPath, buf);
   }
 
   // Final synchronous ownership check + atomic commit (zero awaits between check and write).
@@ -383,6 +392,7 @@ export async function commitWriteBack(
   options?: {
     conflictPolicy?: "skip" | "overwrite";
     signal?: AbortSignal;
+    onProgress?: (writtenBytes: number, totalBytes: number, currentFile: string) => void;
   },
 ): Promise<WriteBackResult> {
   return await serializeHostExport(async () => {
@@ -392,12 +402,17 @@ export async function commitWriteBack(
     const written: string[] = [];
     const skipped: string[] = [];
     const failed: Array<{ path: string; error: string }> = [];
+    let writtenBytes = 0;
+
+    const isMountValid = (): boolean => {
+      const currentMount = localMounts.get(plan.mountName);
+      return Boolean(currentMount && currentMount.mountId === plan.mountId);
+    };
 
     for (const item of plan.items) {
       if (options?.signal?.aborted) break;
       // Re-check mount identity on every file in case the mount was swapped mid-export.
-      const currentMount = localMounts.get(plan.mountName);
-      if (!currentMount || currentMount.mountId !== plan.mountId) {
+      if (!isMountValid()) {
         failed.push({
           path: item.targetRelPath,
           error: `Local folder "${plan.mountName}" changed during export; remaining files were not written.`,
@@ -418,6 +433,14 @@ export async function commitWriteBack(
       } catch (err) {
         failed.push({ path: item.targetRelPath, error: err instanceof Error ? err.message : String(err) });
         continue;
+      }
+      if (options?.signal?.aborted) break;
+      if (!isMountValid()) {
+        failed.push({
+          path: item.targetRelPath,
+          error: `Local folder "${plan.mountName}" changed during export; remaining files were not written.`,
+        });
+        break;
       }
 
       let stream: FileSystemWritableFileStream | undefined;
@@ -494,11 +517,35 @@ export async function commitWriteBack(
           }
         }
 
+        if (options?.signal?.aborted) break;
+        if (!isMountValid()) {
+          failed.push({
+            path: item.targetRelPath,
+            error: `Local folder "${plan.mountName}" changed during export; remaining files were not written.`,
+          });
+          break;
+        }
         stream = await fileHandle.createWritable({ keepExistingData: false });
         if (bytes.length) await stream.write(bytes.slice());
+        if (options?.signal?.aborted) {
+          await stream.abort().catch(() => {});
+          stream = undefined;
+          break;
+        }
+        if (!isMountValid()) {
+          await stream.abort().catch(() => {});
+          stream = undefined;
+          failed.push({
+            path: item.targetRelPath,
+            error: `Local folder "${plan.mountName}" changed during export; remaining files were not written.`,
+          });
+          break;
+        }
         await stream.close();
         stream = undefined;
         written.push(item.targetRelPath);
+        writtenBytes += bytes.byteLength;
+        options?.onProgress?.(writtenBytes, plan.totalBytes, item.targetRelPath);
       } catch (err) {
         if (stream) await stream.abort().catch(() => {});
         failed.push({ path: item.targetRelPath, error: err instanceof Error ? err.message : String(err) });

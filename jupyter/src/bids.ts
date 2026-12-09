@@ -6,7 +6,6 @@ import {
   errorMessage,
   getBridge,
   type BidsIssueSeverity,
-  type BridgeBidsFinding,
   type BridgeBidsInspection,
   type BridgeBidsListingItem,
   type BridgeBidsSubsetPlan,
@@ -18,7 +17,10 @@ import {
   type BridgeZenodoRecord,
 } from "./bridge.ts";
 import { runBidsHealthProbes, type BidsHealthSummary } from "./bids-health.ts";
-import { CMD_OPEN_QC_GALLERY } from "./command-ids.ts";
+import { renderLocalBidsReport } from "./bids-local-report.ts";
+import { renderS3Listing, renderZenodoFiles, renderZenodoRecords } from "./bids-remote.ts";
+import { ACTIVE_TAB_CSS, BTN_CSS, formatBytes, INPUT_CSS, PRIMARY_CSS } from "./bids-ui.ts";
+import { CMD_OPEN_COHORT_WORKBENCH, CMD_OPEN_IN_GUI_APP, CMD_OPEN_QC_GALLERY } from "./command-ids.ts";
 import { inspectDwiSidecars } from "./dwi-core.ts";
 import { probeEegHeaderSummary } from "./eeg-parsers.ts";
 import { deriveMotionSidecarCandidates, inspectMotionSidecarText } from "./motion-core.ts";
@@ -29,23 +31,7 @@ const BIDS_ICON = new LabIcon({
   svgstr: `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><ellipse cx="12" cy="5" rx="8" ry="3"/><path d="M4 5v14c0 1.7 3.6 3 8 3s8-1.3 8-3V5"/><path d="M4 12c0 1.7 3.6 3 8 3s8-1.3 8-3"/></svg>`,
 });
 
-const BTN_CSS =
-  "padding:3px 7px;border:1px solid var(--jp-border-color1);border-radius:4px;background:var(--jp-layout-color2);color:var(--jp-ui-font-color1);cursor:pointer;font-size:11px;";
-const ACTIVE_TAB_CSS =
-  "padding:3px 7px;border:1px solid var(--jp-brand-color1);border-radius:4px;background:var(--jp-brand-color1);color:#fff;cursor:pointer;font-size:11px;";
-const PRIMARY_CSS =
-  "padding:4px 8px;border:1px solid var(--jp-brand-color1);border-radius:4px;background:var(--jp-brand-color1);color:#fff;cursor:pointer;font-size:11px;";
-const INPUT_CSS =
-  "padding:4px 6px;border:1px solid var(--jp-border-color1);border-radius:4px;background:var(--jp-layout-color0);color:var(--jp-ui-font-color1);font-size:12px;";
-
 type ExplorerMode = "openneuro" | "s3" | "zenodo" | "local";
-
-function formatBytes(n: number): string {
-  if (n < 1024) return `${n} B`;
-  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
-  if (n < 1024 * 1024 * 1024) return `${(n / (1024 * 1024)).toFixed(1)} MB`;
-  return `${(n / (1024 * 1024 * 1024)).toFixed(2)} GB`;
-}
 
 export class NeurodeskBidsPanel extends Widget {
   private readonly _app: JupyterFrontEnd;
@@ -747,171 +733,24 @@ export class NeurodeskBidsPanel extends Widget {
   }
 
   private _renderS3Listing(): void {
-    this._s3ResultsEl.replaceChildren();
-    const listing = this._s3Listing;
-    if (!listing || !listing.files.length) {
-      const empty = document.createElement("div");
-      empty.style.color = "var(--jp-ui-font-color2)";
-      empty.textContent = "No objects matched that S3 bucket/prefix.";
-      this._s3ResultsEl.append(empty);
-      return;
-    }
-
-    const s3Items: BridgeBidsListingItem[] = listing.files.map((f) => ({
-      relPath: f.relPath,
-      remoteKey: f.key,
-      size: f.size,
-    }));
-
-    const subsetCard = document.createElement("div");
-    subsetCard.style.cssText =
-      "border:1px solid var(--jp-border-color2);border-radius:6px;padding:6px 8px;background:var(--jp-layout-color0);display:flex;flex-direction:column;gap:5px;";
-    const s3FilterRow = document.createElement("div");
-    s3FilterRow.style.cssText = "display:flex;gap:4px;";
-    const s3SubSel = document.createElement("select");
-    s3SubSel.style.cssText = `${INPUT_CSS}flex:1;min-width:0;font-size:11px;`;
-    s3SubSel.setAttribute("aria-label", "S3 BIDS subject filter");
-    const s3ModSel = document.createElement("select");
-    s3ModSel.style.cssText = `${INPUT_CSS}flex:1;min-width:0;font-size:11px;`;
-    s3ModSel.setAttribute("aria-label", "S3 BIDS modality filter");
-    const s3SufSel = document.createElement("select");
-    s3SufSel.style.cssText = `${INPUT_CSS}flex:1;min-width:0;font-size:11px;`;
-    s3SufSel.setAttribute("aria-label", "S3 BIDS suffix filter");
-    s3FilterRow.append(s3SubSel, s3ModSel, s3SufSel);
-
-    const s3ActionRow = document.createElement("div");
-    s3ActionRow.style.cssText = "display:flex;align-items:center;justify-content:space-between;gap:6px;";
-    const s3Summary = document.createElement("div");
-    s3Summary.style.cssText = "font-size:11px;color:var(--jp-ui-font-color2);flex:1;min-width:0;";
-    s3Summary.textContent = "Planning S3 BIDS subset…";
-    const s3DlBtn = document.createElement("button");
-    s3DlBtn.type = "button";
-    s3DlBtn.textContent = "Download Subset";
-    s3DlBtn.setAttribute("data-testid", "nd-s3-subset-download");
-    s3DlBtn.style.cssText = PRIMARY_CSS;
-    s3DlBtn.disabled = true;
-    s3ActionRow.append(s3Summary, s3DlBtn);
-
-    const s3Warn = document.createElement("div");
-    s3Warn.style.cssText = "font-size:10px;color:var(--jp-warn-color1, #ed6c02);line-height:1.35;display:none;";
-    const s3PostBar = document.createElement("div");
-    s3PostBar.style.cssText = "display:none;flex-wrap:wrap;gap:5px;";
-
-    subsetCard.append(s3FilterRow, s3ActionRow, s3Warn, s3PostBar);
-    this._s3ResultsEl.append(subsetCard);
-
-    let activeS3Plan: BridgeBidsSubsetPlan | undefined;
-    const refreshS3Plan = async () => {
-      const seq = ++this._s3PlanSeq;
-      const plan = await getBridge().planBidsSubset(s3Items, listing.truncated, {
-        subjects: this._s3SubFilter ? [this._s3SubFilter] : [],
-        modalities: this._s3ModFilter ? [this._s3ModFilter] : [],
-        suffixes: this._s3SuffixFilter ? [this._s3SuffixFilter] : [],
-      });
-      if (seq !== this._s3PlanSeq) return;
-      activeS3Plan = plan;
-
-      if (s3SubSel.options.length === 0) {
-        s3SubSel.append(new Option(`All subjects (${plan.subjects.length})`, ""));
-        for (const s of plan.subjects) s3SubSel.append(new Option(s, s));
-        s3SubSel.value = this._s3SubFilter;
-      }
-      if (s3ModSel.options.length === 0) {
-        s3ModSel.append(new Option(`All modalities (${plan.modalities.length})`, ""));
-        for (const m of plan.modalities) s3ModSel.append(new Option(m, m));
-        s3ModSel.value = this._s3ModFilter;
-      }
-      if (s3SufSel.options.length === 0) {
-        s3SufSel.append(new Option(`All suffixes (${plan.suffixes.length})`, ""));
-        for (const sf of plan.suffixes) s3SufSel.append(new Option(sf, sf));
-        s3SufSel.value = this._s3SuffixFilter;
-      }
-
-      s3Summary.textContent =
-        `${plan.items.length} file(s) (${plan.matchedCount} matched + ${plan.companionCount} sidecars) · ${formatBytes(plan.totalBytes)}`;
-      if (plan.truncatedBlocked) {
-        s3Warn.textContent = plan.blockReason ?? "Listing truncated — narrow the S3 prefix first.";
-        s3Warn.style.display = "block";
-        s3DlBtn.disabled = true;
-      } else if (plan.exceedsBudget) {
-        s3Warn.textContent = `Exceeds ${formatBytes(plan.budgetBytes)} batch budget — narrow your filter.`;
-        s3Warn.style.display = "block";
-        s3DlBtn.disabled = true;
-      } else if (plan.exceedsMaxFiles) {
-        s3Warn.textContent = `Exceeds ${plan.maxFiles} file limit — narrow your filter.`;
-        s3Warn.style.display = "block";
-        s3DlBtn.disabled = true;
-      } else {
-        s3Warn.style.display = "none";
-        s3DlBtn.disabled = plan.items.length === 0;
-      }
-    };
-
-    s3SubSel.addEventListener("change", () => {
-      this._s3SubFilter = s3SubSel.value;
-      void refreshS3Plan();
+    const panel = this;
+    renderS3Listing({
+      container: this._s3ResultsEl,
+      listing: this._s3Listing,
+      state: {
+        get subFilter() { return panel._s3SubFilter; },
+        set subFilter(v: string) { panel._s3SubFilter = v; },
+        get modFilter() { return panel._s3ModFilter; },
+        set modFilter(v: string) { panel._s3ModFilter = v; },
+        get suffixFilter() { return panel._s3SuffixFilter; },
+        set suffixFilter(v: string) { panel._s3SuffixFilter = v; },
+        nextPlanSeq: () => ++this._s3PlanSeq,
+        currentPlanSeq: () => this._s3PlanSeq,
+      },
+      runDownload: (dest, size, openAfter, btn, fn) => this._runDownload(dest, size, openAfter, btn, fn),
+      runSubsetDownload: (plan, source, opts, btn, postBar) =>
+        this._runSubsetDownload(plan, source, opts, btn, postBar),
     });
-    s3ModSel.addEventListener("change", () => {
-      this._s3ModFilter = s3ModSel.value;
-      void refreshS3Plan();
-    });
-    s3SufSel.addEventListener("change", () => {
-      this._s3SuffixFilter = s3SufSel.value;
-      void refreshS3Plan();
-    });
-    s3DlBtn.addEventListener("click", () => {
-      if (!activeS3Plan) return;
-      void this._runSubsetDownload(
-        activeS3Plan,
-        "s3",
-        { bucketUrl: listing.bucketUrl, destRoot: `s3-${listing.bucketName}` },
-        s3DlBtn,
-        s3PostBar,
-      );
-    });
-    void refreshS3Plan();
-    for (const file of listing.files.slice(0, 150)) {
-      const row = document.createElement("div");
-      row.style.cssText =
-        "border:1px solid var(--jp-border-color2);border-radius:4px;padding:5px 7px;background:var(--jp-layout-color0);display:flex;flex-direction:column;gap:4px;";
-      const pathEl = document.createElement("div");
-      pathEl.style.cssText = "font-family:var(--jp-code-font-family);font-size:11px;word-break:break-all;";
-      pathEl.textContent = file.relPath;
-      const footer = document.createElement("div");
-      footer.style.cssText = "display:flex;justify-content:space-between;align-items:center;gap:6px;";
-      const sizeEl = document.createElement("span");
-      sizeEl.style.cssText = "font-size:10px;color:var(--jp-ui-font-color2);";
-      sizeEl.textContent = formatBytes(file.size);
-      const btns = document.createElement("div");
-      btns.style.cssText = "display:flex;gap:4px;";
-      const dest = `s3-${listing.bucketName}/${file.relPath}`;
-
-      const dlBtn = document.createElement("button");
-      dlBtn.type = "button";
-      dlBtn.textContent = "Download";
-      dlBtn.style.cssText = BTN_CSS;
-      dlBtn.addEventListener("click", () => {
-        void this._runDownload(dest, file.size, false, dlBtn, (onProg, regCancel) =>
-          getBridge().downloadPublicS3File(listing.bucketUrl, file.key, dest, onProg, regCancel));
-      });
-      btns.append(dlBtn);
-
-      if (/\.nii(\.gz)?$/i.test(file.relPath)) {
-        const viewBtn = document.createElement("button");
-        viewBtn.type = "button";
-        viewBtn.textContent = "View";
-        viewBtn.style.cssText = ACTIVE_TAB_CSS;
-        viewBtn.addEventListener("click", () => {
-          void this._runDownload(dest, file.size, true, viewBtn, (onProg, regCancel) =>
-            getBridge().downloadPublicS3File(listing.bucketUrl, file.key, dest, onProg, regCancel));
-        });
-        btns.append(viewBtn);
-      }
-
-      footer.append(sizeEl, btns);
-      row.append(pathEl, footer);
-      this._s3ResultsEl.append(row);
-    }
   }
 
   // --- Zenodo ---
@@ -934,44 +773,11 @@ export class NeurodeskBidsPanel extends Widget {
   }
 
   private _renderZenodoRecords(): void {
-    this._zenodoResultsEl.replaceChildren();
-    if (!this._zenodoRecords.length) {
-      const empty = document.createElement("div");
-      empty.style.color = "var(--jp-ui-font-color2)";
-      empty.textContent = "No matching public Zenodo records found.";
-      this._zenodoResultsEl.append(empty);
-      return;
-    }
-    for (const rec of this._zenodoRecords) {
-      const card = document.createElement("div");
-      card.style.cssText =
-        "border:1px solid var(--jp-border-color2);border-radius:6px;padding:8px;background:var(--jp-layout-color0);display:flex;flex-direction:column;gap:4px;";
-      const topRow = document.createElement("div");
-      topRow.style.cssText = "display:flex;justify-content:space-between;align-items:center;gap:6px;";
-      const idEl = document.createElement("strong");
-      idEl.textContent = `zenodo:${rec.id}`;
-      const meta = document.createElement("span");
-      meta.style.cssText = "font-size:10px;color:var(--jp-ui-font-color2);";
-      meta.textContent = `${rec.fileCount} file(s) · ${formatBytes(rec.totalBytes)}`;
-      topRow.append(idEl, meta);
-
-      const titleEl = document.createElement("div");
-      titleEl.style.cssText = "font-size:11px;font-weight:600;line-height:1.35;";
-      titleEl.textContent = rec.title;
-
-      const descEl = document.createElement("div");
-      descEl.style.cssText = "font-size:11px;color:var(--jp-ui-font-color2);line-height:1.3;";
-      descEl.textContent = rec.description;
-
-      const openBtn = document.createElement("button");
-      openBtn.type = "button";
-      openBtn.textContent = "Browse Files";
-      openBtn.style.cssText = `${BTN_CSS}align-self:flex-start;margin-top:2px;`;
-      openBtn.addEventListener("click", () => void this._openZenodoRecord(rec.id));
-
-      card.append(topRow, titleEl, descEl, openBtn);
-      this._zenodoResultsEl.append(card);
-    }
+    renderZenodoRecords({
+      container: this._zenodoResultsEl,
+      records: this._zenodoRecords,
+      onOpenRecord: (id) => void this._openZenodoRecord(id),
+    });
   }
 
   private async _openZenodoRecord(recordId: string): Promise<void> {
@@ -987,76 +793,15 @@ export class NeurodeskBidsPanel extends Widget {
   }
 
   private _renderZenodoFiles(): void {
-    this._zenodoResultsEl.replaceChildren();
-    const listing = this._zenodoListing;
-    if (!listing) return;
-
-    const backRow = document.createElement("div");
-    backRow.style.cssText = "display:flex;align-items:center;gap:6px;";
-    const backBtn = document.createElement("button");
-    backBtn.type = "button";
-    backBtn.textContent = "← Records";
-    backBtn.style.cssText = BTN_CSS;
-    backBtn.addEventListener("click", () => {
-      this._zenodoListing = undefined;
-      this._renderZenodoRecords();
+    renderZenodoFiles({
+      container: this._zenodoResultsEl,
+      listing: this._zenodoListing,
+      onBack: () => {
+        this._zenodoListing = undefined;
+        this._renderZenodoRecords();
+      },
+      runDownload: (dest, size, openAfter, btn, fn) => this._runDownload(dest, size, openAfter, btn, fn),
     });
-    const head = document.createElement("strong");
-    head.style.cssText = "font-size:12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;";
-    head.textContent = `zenodo:${listing.id} · ${listing.title}`;
-    backRow.append(backBtn, head);
-    this._zenodoResultsEl.append(backRow);
-
-    if (!listing.files.length) {
-      const empty = document.createElement("div");
-      empty.style.color = "var(--jp-ui-font-color2)";
-      empty.textContent = "This Zenodo record has no publicly downloadable files.";
-      this._zenodoResultsEl.append(empty);
-      return;
-    }
-
-    for (const file of listing.files.slice(0, 150)) {
-      const row = document.createElement("div");
-      row.style.cssText =
-        "border:1px solid var(--jp-border-color2);border-radius:4px;padding:5px 7px;background:var(--jp-layout-color0);display:flex;flex-direction:column;gap:4px;";
-      const nameEl = document.createElement("div");
-      nameEl.style.cssText = "font-family:var(--jp-code-font-family);font-size:11px;word-break:break-all;";
-      nameEl.textContent = file.key;
-      const footer = document.createElement("div");
-      footer.style.cssText = "display:flex;justify-content:space-between;align-items:center;gap:6px;";
-      const sizeEl = document.createElement("span");
-      sizeEl.style.cssText = "font-size:10px;color:var(--jp-ui-font-color2);";
-      sizeEl.textContent = formatBytes(file.size);
-      const btns = document.createElement("div");
-      btns.style.cssText = "display:flex;gap:4px;";
-      const dest = `zenodo-${listing.id}/${file.key}`;
-
-      const dlBtn = document.createElement("button");
-      dlBtn.type = "button";
-      dlBtn.textContent = "Download";
-      dlBtn.style.cssText = BTN_CSS;
-      dlBtn.addEventListener("click", () => {
-        void this._runDownload(dest, file.size, false, dlBtn, (onProg, regCancel) =>
-          getBridge().downloadZenodoFile(listing.id, file.key, file.downloadUrl, onProg, regCancel));
-      });
-      btns.append(dlBtn);
-
-      if (/\.nii(\.gz)?$/i.test(file.key)) {
-        const viewBtn = document.createElement("button");
-        viewBtn.type = "button";
-        viewBtn.textContent = "View";
-        viewBtn.style.cssText = ACTIVE_TAB_CSS;
-        viewBtn.addEventListener("click", () => {
-          void this._runDownload(dest, file.size, true, viewBtn, (onProg, regCancel) =>
-            getBridge().downloadZenodoFile(listing.id, file.key, file.downloadUrl, onProg, regCancel));
-        });
-        btns.append(viewBtn);
-      }
-
-      footer.append(sizeEl, btns);
-      row.append(nameEl, footer);
-      this._zenodoResultsEl.append(row);
-    }
   }
 
   // --- Local BIDS ---
@@ -1162,159 +907,35 @@ export class NeurodeskBidsPanel extends Widget {
   }
 
   private _renderLocalReport(report: BridgeBidsInspection, health?: BidsHealthSummary): void {
-    this._localResultsEl.replaceChildren();
-    const allFindings: BridgeBidsFinding[] = health ? health.findings : report.findings;
-
-    const summary = document.createElement("div");
-    summary.style.cssText =
-      "border:1px solid var(--jp-border-color2);border-radius:6px;padding:8px;background:var(--jp-layout-color0);display:flex;flex-direction:column;gap:4px;";
-    const heading = document.createElement("strong");
-    heading.textContent = report.datasetName
-      ? `${report.datasetName}${report.bidsVersion ? ` (BIDS ${report.bidsVersion})` : ""}`
-      : `/data${report.root ? `/${report.root}` : ""}`;
-    const counts = document.createElement("div");
-    counts.style.cssText = "font-size:11px;color:var(--jp-ui-font-color2);";
-    const eegPart = report.eegCount ? ` · ${report.eegCount} EEG file(s)` : "";
-    const probePart = health ? ` · probed ${health.probedImaging} NIfTI / ${health.probedEeg} EEG` : "";
-    counts.textContent = `${report.imagingCount} imaging file(s)${eegPart} · ${report.subjects.length} subject(s) · ${report.modalities.join(", ") || "no modality dirs"}${probePart}`;
-
-    const actionRow = document.createElement("div");
-    actionRow.style.cssText = "display:flex;flex-wrap:wrap;gap:6px;margin-top:4px;";
-    const qcBtn = document.createElement("button");
-    qcBtn.type = "button";
-    qcBtn.textContent = "Open in QC Gallery";
-    qcBtn.style.cssText = BTN_CSS;
-    qcBtn.addEventListener("click", () => {
-      void this._app.commands.execute(CMD_OPEN_QC_GALLERY, { root: report.root });
-    });
-    const cohortBtn = document.createElement("button");
-    cohortBtn.type = "button";
-    cohortBtn.textContent = "Open in Cohort Summary";
-    cohortBtn.setAttribute("data-testid", "nd-bids-open-cohort");
-    cohortBtn.style.cssText = BTN_CSS;
-    cohortBtn.addEventListener("click", () => {
-      void this._app.commands.execute("neurodesk:open-cohort-workbench", { root: report.root });
-    });
-    actionRow.append(qcBtn, cohortBtn);
-
-    summary.append(heading, counts, actionRow);
-
-    if (report.partialWorkspace && report.absentNotes.length > 0) {
-      const noteBox = document.createElement("div");
-      noteBox.style.cssText =
-        "margin-top:4px;padding:5px 7px;border-radius:4px;background:var(--jp-layout-color2);font-size:11px;color:var(--jp-ui-font-color2);";
-      const noteTitle = document.createElement("strong");
-      noteTitle.textContent = "Absent from this local workspace:";
-      noteBox.append(noteTitle);
-      for (const note of report.absentNotes) {
-        const line = document.createElement("div");
-        line.textContent = `• ${note}`;
-        noteBox.append(line);
-      }
-      summary.append(noteBox);
-    }
-    this._localResultsEl.append(summary);
-
-    if (!allFindings.length) {
-      const clean = document.createElement("div");
-      clean.setAttribute("data-testid", "nd-bids-health-clean");
-      clean.style.cssText = "padding:6px 8px;border:1px solid var(--jp-border-color2);border-radius:4px;color:var(--jp-success-color1, #2e7d32);font-size:11px;";
-      clean.textContent = "No BIDS metadata or header integrity issues found in this local folder.";
-      this._localResultsEl.append(clean);
-      return;
-    }
-
-    const errCount = allFindings.filter((f) => f.severity === "error").length;
-    const warnCount = allFindings.filter((f) => f.severity === "warning").length;
-    const infoCount = allFindings.filter((f) => f.severity === "info").length;
-
-    // Severity filter chips (applied BEFORE the 150-row display cap).
-    const filterBar = document.createElement("div");
-    filterBar.setAttribute("data-testid", "nd-bids-severity-filters");
-    filterBar.style.cssText = "display:flex;flex-wrap:wrap;gap:4px;";
-    const chips: { key: "all" | BidsIssueSeverity; label: string }[] = [
-      { key: "all", label: `All (${allFindings.length})` },
-      { key: "error", label: `Errors (${errCount})` },
-      { key: "warning", label: `Warnings (${warnCount})` },
-      { key: "info", label: `Info (${infoCount})` },
-    ];
-    for (const chip of chips) {
-      const btn = document.createElement("button");
-      btn.type = "button";
-      btn.textContent = chip.label;
-      btn.setAttribute("data-severity", chip.key);
-      btn.style.cssText = this._localSeverityFilter === chip.key ? ACTIVE_TAB_CSS : BTN_CSS;
-      btn.addEventListener("click", () => {
-        this._localSeverityFilter = chip.key;
+    let displayAvailable = false;
+    try {
+      displayAvailable = getBridge().displayAvailable();
+    } catch {}
+    renderLocalBidsReport({
+      container: this._localResultsEl,
+      report,
+      health,
+      severityFilter: this._localSeverityFilter,
+      displayAvailable,
+      onSelectSeverity: (next) => {
+        this._localSeverityFilter = next;
         if (this._lastLocalReport) {
           this._renderLocalReport(this._lastLocalReport, this._lastLocalHealth);
         }
-      });
-      filterBar.append(btn);
-    }
-    this._localResultsEl.append(filterBar);
-
-    const order: Record<string, number> = { error: 0, warning: 1, info: 2 };
-    const filtered = allFindings.filter(
-      (f) => this._localSeverityFilter === "all" || f.severity === this._localSeverityFilter,
-    );
-    const sorted = [...filtered].sort((a, b) => (order[a.severity] ?? 3) - (order[b.severity] ?? 3));
-
-    if (!sorted.length) {
-      const none = document.createElement("div");
-      none.style.cssText = "padding:6px 8px;font-size:11px;color:var(--jp-ui-font-color2);";
-      none.textContent = `No ${this._localSeverityFilter} findings.`;
-      this._localResultsEl.append(none);
-      return;
-    }
-
-    for (const item of sorted.slice(0, 150)) {
-      const row = document.createElement("div");
-      const borderColor =
-        item.severity === "error"
-          ? "var(--jp-error-color1, #d32f2f)"
-          : item.severity === "warning"
-            ? "var(--jp-warn-color1, #ed6c02)"
-            : "var(--jp-border-color2)";
-      row.style.cssText =
-        `border:1px solid var(--jp-border-color2);border-left:3px solid ${borderColor};border-radius:4px;padding:6px 7px;background:var(--jp-layout-color0);display:flex;flex-direction:column;gap:3px;`;
-
-      const topLine = document.createElement("div");
-      topLine.style.cssText = "display:flex;justify-content:space-between;align-items:center;gap:6px;font-size:10px;";
-      const badge = document.createElement("strong");
-      badge.style.textTransform = "uppercase";
-      badge.textContent = `${item.severity} · ${item.code}`;
-      topLine.append(badge);
-
-      if (item.openPath) {
-        const openBtn = document.createElement("button");
-        openBtn.type = "button";
-        openBtn.textContent = "Open";
-        openBtn.title = `Open /data/${item.openPath}`;
-        openBtn.style.cssText = "padding:1px 6px;border:1px solid var(--jp-border-color1);border-radius:3px;background:var(--jp-layout-color2);color:var(--jp-ui-font-color1);cursor:pointer;font-size:10px;";
-        const target = item.openPath;
-        openBtn.addEventListener("click", () => { void this._openFindingPath(target); });
-        topLine.append(openBtn);
-      }
-
-      const pathEl = document.createElement("div");
-      pathEl.style.cssText = "font-family:var(--jp-code-font-family);font-size:11px;word-break:break-all;";
-      pathEl.textContent = item.path;
-
-      const msgEl = document.createElement("div");
-      msgEl.style.cssText = "font-size:11px;color:var(--jp-ui-font-color2);line-height:1.35;";
-      msgEl.textContent = item.message;
-
-      row.append(topLine, pathEl, msgEl);
-      this._localResultsEl.append(row);
-    }
-
-    if (sorted.length > 150) {
-      const more = document.createElement("div");
-      more.style.cssText = "font-size:11px;color:var(--jp-ui-font-color2);padding:4px 2px;";
-      more.textContent = `Showing first 150 of ${sorted.length} matching findings.`;
-      this._localResultsEl.append(more);
-    }
+      },
+      onOpenQcGallery: (root) => {
+        void this._app.commands.execute(CMD_OPEN_QC_GALLERY, { root });
+      },
+      onOpenCohort: (root) => {
+        void this._app.commands.execute(CMD_OPEN_COHORT_WORKBENCH, { root });
+      },
+      onOpenPath: (target) => {
+        void this._openFindingPath(target);
+      },
+      onOpenInGuiApp: (target) => {
+        void this._app.commands.execute(CMD_OPEN_IN_GUI_APP, { path: target });
+      },
+    });
   }
 
   protected override onAfterShow(): void {

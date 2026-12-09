@@ -1,7 +1,6 @@
 import { ExtensionHostKind, registerExtension } from "@codingame/monaco-vscode-api/extensions";
 import { LocalMemoryFs } from "../storage/memory-fs.ts";
-import { LocalMounts } from "../storage/local-mounts.ts";
-import { localFolderActions } from "../storage/local-folder-actions.ts";
+import { LazyLocalMounts } from "../storage/local-mounts-lazy.ts";
 import * as vscode from "vscode";
 import { formatSize, Workspace } from "../app/files.ts";
 import type { ContainerRuntime } from "../container/runtime.ts";
@@ -23,7 +22,9 @@ import {
   pruneCvmfsDiskCache,
 } from "../storage/storage-summary.ts";
 import { registerContainers, type AppInfo, type Catalogue } from "./containers.ts";
+import { registerVsCodeDisplay } from "./display.ts";
 import { WorkspaceProvider } from "./files.ts";
+import { registerVsCodeLocalFolders } from "./local-folders.ts";
 import { manifest } from "./manifest.ts";
 import { registerNiivueEditor } from "./niivue.ts";
 import { registerNotebooks } from "./notebook.ts";
@@ -45,8 +46,19 @@ const EXAMPLE = "https://niivue.github.io/niivue-demo-images/mni152.nii.gz";
 const DEFAULT_TOOL = "niimath";
 
 const workspace = new Workspace(new LocalMemoryFs());
-const localMounts = new LocalMounts({ workspace });
+const localMounts = new LazyLocalMounts({ workspace });
 const files = new WorkspaceProvider(workspace);
+
+function initialDisplaySize(): { width: number; height: number } {
+  const width = Math.max(1, window.innerWidth - 24);
+  const height = Math.max(1, window.innerHeight - 62);
+  const cap = Math.min(1440 / width, 900 / height);
+  const scale = Math.min(1, cap);
+  return {
+    width: Math.max(640, Math.round(width * scale)),
+    height: Math.max(480, Math.round(height * scale)),
+  };
+}
 
 function errorText(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
@@ -66,7 +78,11 @@ const opfs = new OpfsPersistence(workspace, {
   onStateChange: () => updatePersistStatus(),
 });
 
-// Restore persisted /data from OPFS BEFORE starting the container runtime or workbench.
+// Probe IndexedDB early in parallel with OPFS restore; on cold profiles with zero
+// remembered folders this skips loading `local-mounts.ts` completely.
+localMounts.prewarm();
+
+// Restore persisted /data from OPFS BEFORE restoring remembered mounts or starting the workbench.
 await opfs.initOnStartup();
 await localMounts.restore().catch(() => {});
 
@@ -76,7 +92,9 @@ let reportTraffic: (stats: TrafficStats) => void = () => {};
 const log: string[] = [];
 let activeDiskCache: DiskCache | undefined;
 let readyRuntime: ContainerRuntime | undefined;
-const noboot = new URLSearchParams(location.search).get("noboot") === "1";
+const queryParams = new URLSearchParams(location.search);
+const noboot = queryParams.get("noboot") === "1";
+const displayWanted = queryParams.get("gui") !== "0";
 
 const runtime: Promise<ContainerRuntime> = noboot
   ? new Promise<ContainerRuntime>(() => {})
@@ -86,6 +104,7 @@ const runtime: Promise<ContainerRuntime> = noboot
         onTraffic: (stats) => reportTraffic(stats),
         onLog: (message) => { log.push(message); },
         onDiskCache: (disk) => { activeDiskCache = disk; },
+        display: displayWanted ? initialDisplaySize() : undefined,
       });
       readyRuntime = started;
       await localMounts.attachRuntime(started);
@@ -652,123 +671,20 @@ vscode.commands.registerCommand("neurodesk.browseWebapps", () => {
   void vscode.env.openExternal(vscode.Uri.parse("https://webapps.neurodesk.org/"));
 });
 
-// Workspace commands.
+// Workspace local folders & transfer commands.
+registerVsCodeLocalFolders({ workspace, localMounts, files, errorText });
 
-vscode.commands.registerCommand("neurodesk.mountFolder", async () => {
-  if (localMounts.capability === "none") {
-    void vscode.window.showErrorMessage("This browser cannot share local folders.");
-    return;
-  }
-  try {
-    const modePick = localMounts.capability === "fsa"
-      ? await vscode.window.showQuickPick(
-          [
-            { label: "$(lock) Mount Read-Only (Recommended)", detail: "Browse multi-GB datasets safely with zero copies into browser storage", access: "read" as const },
-            { label: "$(edit) Mount Read-Write", detail: "Allow tools and editors to modify files in the selected host folder", access: "readwrite" as const },
-          ],
-          { title: "Mount Local Folder into /data" },
-        )
-      : { access: "read" as const };
-    if (!modePick) return;
-    const mounted = await localMounts.mount(modePick.access);
-    if (!mounted) return;
-    files.changed(mounted.name);
-    void vscode.window.showInformationMessage(
-      `Mounted at /data/${mounted.name} (${mounted.access === "read" ? "read-only" : "read-write"}).`,
-    );
-  } catch (error) {
-    if (!(error instanceof DOMException && error.name === "AbortError")) void vscode.window.showErrorMessage(`Mount failed: ${errorText(error)}`);
-  }
-});
-
-vscode.commands.registerCommand("neurodesk.manageLocalFolders", async () => {
-  const entries = localMounts.entries();
-  type FolderPick = vscode.QuickPickItem & {
-    action: "mount" | "reconnect" | "upgrade" | "unmount" | "forget";
-    name?: string;
-    savedId?: string;
-    labelText?: string;
-  };
-  const items: FolderPick[] = [];
-  for (const entry of entries) {
-    const avail = localFolderActions(entry);
-    const title = entry.state === "mounted" ? `/data/${entry.name}` : entry.label;
-    if (avail.canReconnect && entry.savedId) {
-      items.push({
-        label: `$(plug) Reconnect ${title} (Read-Only)`,
-        description: avail.badgeText,
-        detail: entry.reason ?? "Re-authorize read-only access without copying files",
-        action: "reconnect",
-        savedId: entry.savedId,
-        labelText: entry.label,
-      });
-    }
-    if (avail.canAllowWrites) {
-      items.push({
-        label: `$(edit) Allow Writes on ${title}`,
-        description: avail.badgeText,
-        detail: "Upgrade this read-only mount to read-write",
-        action: "upgrade",
-        name: entry.name,
-        labelText: entry.label,
-      });
-    }
-    if (avail.canUnmount) {
-      items.push({
-        label: `$(debug-disconnect) Unmount ${title}`,
-        description: avail.badgeText,
-        detail: "Detach from /data for this session (host files untouched)",
-        action: "unmount",
-        name: entry.name,
-        labelText: entry.label,
-      });
-    }
-    if (avail.canForget && entry.savedId) {
-      items.push({
-        label: `$(trash) Forget ${title}`,
-        description: avail.badgeText,
-        detail: "Remove remembered handle from browser storage (never touches host files)",
-        action: "forget",
-        savedId: entry.savedId,
-        name: entry.name,
-        labelText: entry.label,
-      });
-    }
-  }
-  items.push({
-    label: "$(folder-library) Mount a new local folder…",
-    detail: "Select a folder from your computer to mount at /data/<folder>",
-    action: "mount",
-  });
-
-  const picked = await vscode.window.showQuickPick(items, {
-    title: "Neurodesk Local Folders",
-    placeHolder: entries.length ? "Choose an action for a local folder" : "No mounted or remembered local folders yet",
-  });
-  if (!picked) return;
-  try {
-    if (picked.action === "mount") {
-      await vscode.commands.executeCommand("neurodesk.mountFolder");
-    } else if (picked.action === "reconnect" && picked.savedId) {
-      const mounted = await localMounts.reconnect(picked.savedId);
-      files.changed(mounted.name);
-      void vscode.window.showInformationMessage(`Reconnected /data/${mounted.name} (read-only).`);
-    } else if (picked.action === "upgrade" && picked.name) {
-      await localMounts.allowWrites(picked.name);
-      files.changed(picked.name);
-      void vscode.window.showInformationMessage(`Enabled write access for /data/${picked.name}.`);
-    } else if (picked.action === "unmount" && picked.name) {
-      await localMounts.unmount(picked.name);
-      files.changed(picked.name);
-      void vscode.window.showInformationMessage(`Unmounted /data/${picked.name}.`);
-    } else if (picked.action === "forget" && picked.savedId) {
-      await localMounts.forget(picked.savedId);
-      if (picked.name) files.changed(picked.name);
-      void vscode.window.showInformationMessage(`Forgot "${picked.labelText ?? picked.savedId}" (host files untouched).`);
-    }
-  } catch (error) {
-    void vscode.window.showErrorMessage(`Local folder action failed: ${errorText(error)}`);
-  }
+// Lazy X11 GUI Display overlay & "Open in GUI App…" commands.
+const vsCodeDisplay = registerVsCodeDisplay({
+  displayWanted,
+  noboot,
+  workspace,
+  localMounts,
+  getCurrentRuntime: () => readyRuntime,
+  ensureRuntime: () => runtime,
+  catalogue,
+  defaultBuild,
+  errorText,
 });
 
 vscode.commands.registerCommand("neurodesk.addExample", async () => {
@@ -785,3 +701,16 @@ registerContainers(runtime, catalogue, defaultBuild);
 registerNiivueEditor();
 registerNotebooks(runtime, catalogue);
 registerPorts(runtime);
+
+const isLoopback = location.hostname === "127.0.0.1" || location.hostname === "localhost";
+if (isLoopback && queryParams.get("e2e") === "1") {
+  void import("./e2e-hooks.ts").then(({ installVsCodeE2EHooks }) => {
+    installVsCodeE2EHooks({
+      workspace,
+      localMounts,
+      files,
+      displayBridge: vsCodeDisplay.bridge,
+      isDisplayHostLoaded: () => vsCodeDisplay.isHostLoaded(),
+    });
+  });
+}

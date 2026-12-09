@@ -13,3 +13,4 @@ export const CMD_OPEN_QC_GALLERY = "neurodesk:open-qc-gallery";
 export const CMD_OPEN_WEBAPPS_CATALOG = "neurodesk:open-webapps-catalog";
 export const CMD_OPEN_IN_WEBAPP = "neurodesk:open-in-webapp";
 export const CMD_OPEN_DISPLAY = "neurodesk:open-display";
+export const CMD_OPEN_IN_GUI_APP = "neurodesk:open-in-gui-app";

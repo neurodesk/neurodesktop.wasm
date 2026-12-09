@@ -42,16 +42,20 @@ import type {
   BridgeZenodoRecord,
   CatalogTool,
   ExportWorkspaceResult,
+  BridgeGuiApp,
+  BridgeOpenGuiAppResult,
   NeurodeskBridge,
   WorkspaceEntry,
   WorkspaceStat,
 } from "../../jupyter/src/bridge.ts";
+import { createDisplayBridge } from "../app/display-bridge.ts";
 import { formatSize, Workspace } from "../app/files.ts";
+import type { AppInfo } from "../app/gui-apps.ts";
 import type { ArchiveLibrary } from "../archives/library.ts";
 import type { Values } from "../container/descriptor.ts";
 import { guestUrl, serveGuest } from "../container/guest.ts";
 import type { PythonKernel } from "../container/kernel.ts";
-import type { ModuleInfo, ModuleSystem } from "../container/modules.ts";
+import type { ModuleSystem } from "../container/modules.ts";
 import type { Build, ContainerRuntime } from "../container/runtime.ts";
 import type { TrafficStats } from "../container/traffic.ts";
 import type { DiskCache } from "../cvmfs/cache.ts";
@@ -59,6 +63,9 @@ import { ensureIsolation } from "../isolation.ts";
 import { LocalMemoryFs } from "../storage/memory-fs.ts";
 import { LazyLocalMounts } from "../storage/local-mounts-lazy.ts";
 import { DirMtimeCache } from "./dir-mtimes.ts";
+import type { JupyterMockGuiState } from "./e2e-hooks.ts";
+import { createSessionsBridge } from "./sessions-bridge.ts";
+import { sweepStaleWorkspaceDirs } from "./startup-sweep.ts";
 import { createWorkspaceBridge, normalizeBridgePath } from "./workspace-bridge.ts";
 import { installPreloadRecovery } from "../preload-recovery.ts";
 import { repository } from "../repository.ts";
@@ -70,7 +77,6 @@ import {
   OpfsPersistence,
 } from "../storage/opfs.ts";
 import type { LoadedToolRuntime } from "./tool-runner.ts";
-import type { JupyterDisplayHost } from "./display-host.ts";
 import { installTutorialNotebook, TUTORIALS } from "./tutorials.ts";
 import "./style.css";
 
@@ -131,38 +137,33 @@ let runtimePromise: Promise<ContainerRuntime> | undefined;
 let runningRuntime: ContainerRuntime | undefined;
 let activeDiskCache: DiskCache | undefined;
 let moduleSystem: ModuleSystem | undefined;
-let appsInfo: Record<string, ModuleInfo> = {};
+let appsInfo: Record<string, AppInfo> = {};
 let appsInfoLoaded = false;
-let appsInfoPromise: Promise<Record<string, ModuleInfo>> | undefined;
+let appsInfoPromise: Promise<Record<string, AppInfo>> | undefined;
 let runtimeEpoch = 0;
 let labFrame: HTMLIFrameElement | undefined;
 let pendingPipelineDraft: BridgePendingPipeline | undefined;
 let archiveLibraryPromise: Promise<ArchiveLibrary> | undefined;
 let archiveLibraryInstance: ArchiveLibrary | undefined;
-let displayHost: JupyterDisplayHost | undefined;
-let displayHostPromise: Promise<JupyterDisplayHost> | undefined;
-let displayStopGen = 0;
+let displayHostLoaded = false;
+let mockGuiState: JupyterMockGuiState | undefined;
 
-function getDisplayHost(): Promise<JupyterDisplayHost> {
-  if (displayHost) return Promise.resolve(displayHost);
-  if (!displayHostPromise) {
-    displayHostPromise = import("./display-host.ts")
-      .then(({ createJupyterDisplayHost }) => {
-        displayHost = createJupyterDisplayHost({
-          onStatus: (text, state) => setRuntimeStatus(text, state),
-          onDisplayStop: () => {
-            displayStopGen++;
-          },
-        });
-        return displayHost;
-      })
-      .catch((err) => {
-        displayHostPromise = undefined;
-        throw err;
-      });
-  }
-  return displayHostPromise;
-}
+const displayBridge = createDisplayBridge({
+  displayWanted,
+  getCurrentRuntime: () => runningRuntime,
+  ensureRuntime: () => ensureRuntime(),
+  resolveBuild: (requested) => resolveBuild(requested),
+  loadHost: async (onDisplayStop) => {
+    const { createDisplayOverlayHost } = await import("../app/display-overlay.ts");
+    const host = createDisplayOverlayHost({
+      testId: "jupyter-display-overlay",
+      onStatus: (text, state) => setRuntimeStatus(text, state),
+      onDisplayStop,
+    });
+    displayHostLoaded = true;
+    return host;
+  },
+});
 
 function initialDisplaySize(): { width: number; height: number } {
   const width = Math.max(1, stage.clientWidth || window.innerWidth - 24);
@@ -234,7 +235,7 @@ function reportTraffic(stats: TrafficStats): void {
 }
 
 function focusFrame(): void {
-  if (displayHost?.isOpen()) return;
+  if (displayBridge.isOverlayOpen()) return;
   labFrame?.contentWindow?.focus();
 }
 
@@ -360,9 +361,8 @@ async function stopRuntime(): Promise<void> {
   runtimePromise = undefined;
   runningRuntime = undefined;
   activeDiskCache = undefined;
-  displayHost?.dispose();
-  displayHost = undefined;
-  displayHostPromise = undefined;
+  displayBridge.disposeHost();
+  displayHostLoaded = false;
   await localMounts.attachRuntime(undefined);
   moduleSystem = undefined;
   appsInfo = {};
@@ -387,32 +387,39 @@ async function stopRuntime(): Promise<void> {
   }
 }
 
+async function ensureAppsInfo(run: ContainerRuntime): Promise<Record<string, AppInfo>> {
+  if (appsInfoLoaded && runningRuntime === run) {
+    return appsInfo;
+  }
+  if (!appsInfoPromise) {
+    const pending = import("./runtime-host.ts").then(({ loadAppsInfo }) => loadAppsInfo(run));
+    appsInfoPromise = pending;
+    pending.then(
+      (loaded) => {
+        if (runningRuntime === run && appsInfoPromise === pending) {
+          appsInfo = loaded;
+          appsInfoLoaded = true;
+        }
+      },
+      () => {
+        if (appsInfoPromise === pending) appsInfoPromise = undefined;
+      },
+    );
+  }
+  const loaded = await appsInfoPromise;
+  if (runningRuntime !== run) {
+    throw new Error("Container runtime was stopped while loading application metadata.");
+  }
+  appsInfo = loaded;
+  appsInfoLoaded = true;
+  return loaded;
+}
+
 async function getModuleSystem(run: ContainerRuntime): Promise<ModuleSystem> {
-  if (!appsInfoLoaded) {
-    if (!appsInfoPromise) {
-      const pending = import("./runtime-host.ts").then(({ loadAppsInfo }) => loadAppsInfo(run));
-      appsInfoPromise = pending;
-      pending.then(
-        (loaded) => {
-          if (runningRuntime === run && appsInfoPromise === pending) {
-            appsInfo = loaded;
-            appsInfoLoaded = true;
-          }
-        },
-        () => {
-          if (appsInfoPromise === pending) appsInfoPromise = undefined;
-        },
-      );
-    }
-    try {
-      const loaded = await appsInfoPromise;
-      if (runningRuntime === run) {
-        appsInfo = loaded;
-        appsInfoLoaded = true;
-      }
-    } catch {
-      // Transient CVMFS/network error; leave appsInfoLoaded false so later calls retry.
-    }
+  try {
+    await ensureAppsInfo(run);
+  } catch {
+    // Transient CVMFS/network error; leave appsInfoLoaded false so later calls retry.
   }
   if (runningRuntime !== run) {
     throw new Error("Container runtime was stopped during terminal startup.");
@@ -476,6 +483,15 @@ const connectorsBridgeCtx = {
   workspace,
   trackBusyPath,
 };
+
+const sessionsBridge = createSessionsBridge({
+  ensureRuntime: () => ensureRuntime(),
+  getCurrentRuntime: () => runningRuntime,
+  getModuleSystem: (run) => getModuleSystem(run),
+  normalizePath,
+  activeKernels,
+  activeTerminals,
+});
 
 const bridge: NeurodeskBridge = {
   ...workspaceBridge,
@@ -947,79 +963,11 @@ const bridge: NeurodeskBridge = {
     return url.href;
   },
 
-  async startKernel(build: string, cwd: string): Promise<BridgeKernelHandle> {
-    const run = await ensureRuntime();
-    try {
-      const modules = await getModuleSystem(run);
-      await modules.bindForCaller(build);
-    } catch (error) {
-      console.warn(`[neurodesk] Could not pre-bind /run/modules into ${build}:`, error);
-    }
-    const [{ PythonKernel }, prelude] = await Promise.all([
-      import("../container/kernel.ts"),
-      import("./runtime-host.ts").then(({ buildKernelPrelude }) => buildKernelPrelude(build)),
-    ]);
-    const kernel = await PythonKernel.start(run, build, {
-      cwd: normalizePath(cwd),
-      prelude,
-    });
-    activeKernels.add(kernel);
-    kernel.onState((state) => {
-      if (state === "dead") activeKernels.delete(kernel);
-    });
-    return {
-      build: kernel.build,
-      python: kernel.python,
-      ipython: kernel.ipython,
-      isDead() {
-        return kernel.state === "dead";
-      },
-      execute(code: string, onMessage, options?: BridgeExecuteOptions) {
-        return kernel.execute(
-          code,
-          (msg) => {
-            if (msg.type === "done") return;
-            onMessage(msg);
-          },
-          options
-            ? {
-                allowStdin: options.allowStdin,
-                onInputRequest: options.onInputRequest
-                  ? (req) => options.onInputRequest!({
-                      requestId: req.requestId,
-                      prompt: req.prompt,
-                      password: req.password,
-                    })
-                  : undefined,
-              }
-            : undefined,
-        );
-      },
-      sendInputReply(requestId: string, value: string, options?: { cancelled?: boolean; eof?: boolean }) {
-        return kernel.sendInputReply(requestId, value, options);
-      },
-      async complete(code, cursorPos) {
-        const reply = await kernel.complete(code, cursorPos);
-        return {
-          matches: reply.matches,
-          cursorStart: reply.cursor_start,
-          cursorEnd: reply.cursor_end,
-        };
-      },
-      inspect(code, cursorPos, detailLevel = 0) {
-        return kernel.inspect(code, cursorPos, detailLevel);
-      },
-      interrupt() {
-        kernel.interrupt();
-      },
-      shutdown() {
-        activeKernels.delete(kernel);
-        kernel.shutdown();
-      },
-    };
+  startKernel(build: string, cwd: string): Promise<BridgeKernelHandle> {
+    return sessionsBridge.startKernel(build, cwd);
   },
 
-  async startTerminal(
+  startTerminal(
     cols: number,
     rows: number,
     cwd: string,
@@ -1027,112 +975,98 @@ const bridge: NeurodeskBridge = {
     onExit: (code: number | null) => void,
     isCancelled?: () => boolean,
   ): Promise<BridgeTerminalHandle> {
-    if (isCancelled?.()) throw new Error("Terminal closed before startup.");
-    const run = await ensureRuntime();
-    if (isCancelled?.()) throw new Error("Terminal closed during VM startup.");
-    const modules = await getModuleSystem(run);
-    if (isCancelled?.()) throw new Error("Terminal closed before shell launch.");
-    const pty = await modules.shell(cols, rows, cwd);
-    if (runningRuntime !== run || isCancelled?.()) {
-      try { pty.kill("HUP"); } catch {}
-      throw new Error(isCancelled?.() ? "Terminal closed during shell launch." : "Container runtime was stopped during terminal startup.");
-    }
-    activeTerminals.add(pty);
-    let exited = false;
-    const finish = (code: number | null) => {
-      if (exited) return;
-      exited = true;
-      activeTerminals.delete(pty);
-      try { onExit(code); } catch {}
-    };
-    const decoder = new TextDecoder("utf-8");
-    void pty.output.pipeTo(new WritableStream({
-      write: (bytes) => {
-        const text = decoder.decode(bytes, { stream: true });
-        if (text) {
-          try { onData(text); } catch {}
-        }
-      },
-      close: () => {
-        const tail = decoder.decode();
-        if (tail) {
-          try { onData(tail); } catch {}
-        }
-      },
-    })).catch(() => {}).finally(() => {
-      void pty.ended.then(() => finish(pty.exitCode ?? 0), () => finish(pty.exitCode ?? 1));
-    });
-    return {
-      write(data: string) {
-        if (!exited) void pty.write(data).catch(() => {});
-      },
-      resize(newCols: number, newRows: number) {
-        if (!exited) {
-          try { pty.resize(newCols, newRows); } catch {}
-        }
-      },
-      kill() {
-        activeTerminals.delete(pty);
-        try { pty.kill("HUP"); } catch {}
-      },
-    };
+    return sessionsBridge.startTerminal(cols, rows, cwd, onData, onExit, isCancelled);
   },
 
   displayAvailable(): boolean {
-    return displayWanted;
+    return displayBridge.displayAvailable();
   },
 
-  async openDisplay(): Promise<{ state: string; imageMiB: number }> {
+  openDisplay(): Promise<{ state: string; imageMiB: number }> {
+    return displayBridge.openDisplay();
+  },
+
+  async listGuiApps(build?: string): Promise<BridgeGuiApp[]> {
+    if (mockGuiState) {
+      const target = build?.trim();
+      if (!target) return mockGuiState.apps.map((a) => ({ ...a }));
+      return mockGuiState.apps
+        .filter((a) => a.build === target || a.tool === target)
+        .map((a) => ({ ...a }));
+    }
+    const run = await ensureRuntime();
+    const [apps, tools, { discoverGuiApps }] = await Promise.all([
+      ensureAppsInfo(run),
+      catalog ? Promise.resolve(catalog) : run.tools(),
+      import("./runtime-host.ts"),
+    ]);
+    if (!catalog) populateCatalog(tools);
+    return discoverGuiApps(apps, tools, build);
+  },
+
+  async openInGuiApp(
+    wsPath: string,
+    app?: Pick<BridgeGuiApp, "build" | "exec" | "label" | "tool">,
+  ): Promise<BridgeOpenGuiAppResult> {
     if (!displayWanted) {
       throw new Error("Display is disabled for this session (remove ?gui=0 to enable X11).");
     }
-    const stopGen = displayStopGen;
-    const initialRuntime = runningRuntime;
-    const initialEpoch = initialRuntime?.displayEpoch;
-    const [run, host] = await Promise.all([ensureRuntime(), getDisplayHost()]);
-    if (displayStopGen !== stopGen) {
-      throw new DOMException("Display was stopped during startup.", "AbortError");
+    const { defaultGuiAppForFile, resolveGuiGuestFileArg } = await import("./runtime-host.ts");
+    const { wsPath: cleanPath, guestPath } = await resolveGuiGuestFileArg(workspace, wsPath);
+    const rootSeg = cleanPath.split("/")[0] ?? "";
+    const initialMount = localMounts.get(rootSeg);
+    const initialMountId = initialMount?.mountId;
+
+    let chosen: BridgeGuiApp | undefined;
+    if (app) {
+      if (!app.build?.trim() || !app.exec?.trim()) {
+        throw new Error("Invalid GUI application selection.");
+      }
+      chosen = {
+        build: app.build.trim(),
+        tool: app.tool?.trim() || app.build.split("_")[0] || app.build.trim(),
+        label: app.label?.trim() || app.exec.trim(),
+        exec: app.exec.trim(),
+      };
+    } else {
+      const available = await bridge.listGuiApps();
+      chosen = defaultGuiAppForFile(available, cleanPath);
+      if (!chosen) {
+        throw new Error("No graphical applications are available in the CVMFS catalog.");
+      }
     }
-    const expectedEpoch = initialRuntime === run ? initialEpoch : undefined;
-    return await host.openForRuntime(run, expectedEpoch);
+
+    if (initialMountId !== undefined) {
+      const currentMount = localMounts.get(rootSeg);
+      if (!currentMount || currentMount.mountId !== initialMountId) {
+        throw new Error(`Local folder "${rootSeg}" changed or was unmounted before GUI launch.`);
+      }
+    }
+    if (!(await workspace.exists(cleanPath))) {
+      throw new Error(`File "/data/${cleanPath}" is no longer present in the workspace.`);
+    }
+
+    const res = await bridge.launchGuiApp(chosen.build, chosen.exec, [guestPath]);
+    return { started: res.started, app: chosen, guestPath };
   },
 
   async launchGuiApp(build: string, exec: string, args: string[] = []): Promise<{ started: boolean }> {
     if (!displayWanted) {
       throw new Error("Display is disabled for this session (remove ?gui=0 to enable X11).");
     }
-    const stopGen = displayStopGen;
-    const initialRuntime = runningRuntime;
-    const initialEpoch = initialRuntime?.displayEpoch;
-    const [resolvedBuild, run, host] = await Promise.all([resolveBuild(build), ensureRuntime(), getDisplayHost()]);
-    if (displayStopGen !== stopGen) {
-      throw new DOMException("Display was stopped during app launch.", "AbortError");
+    if (mockGuiState) {
+      mockGuiState.launches.push({ build, exec, args: [...args] });
+      return { started: true };
     }
-    const expectedEpoch = initialRuntime === run ? initialEpoch : undefined;
-    return await host.launchApp(run, resolvedBuild, exec, args, expectedEpoch);
+    return await displayBridge.launchGuiApp(build, exec, args);
   },
 
-  async stopDisplay(): Promise<void> {
-    displayStopGen++;
-    if (displayHost) {
-      await displayHost.stopDisplay(runningRuntime);
-    } else if (runningRuntime) {
-      await runningRuntime.stopDisplay();
-    }
+  stopDisplay(): Promise<void> {
+    return displayBridge.stopDisplay();
   },
 
-  async restartDisplay(): Promise<void> {
-    if (!displayWanted) {
-      throw new Error("Display is disabled for this session (remove ?gui=0 to enable X11).");
-    }
-    const stopGen = displayStopGen;
-    const initialRuntime = runningRuntime;
-    const initialStopEpoch = initialRuntime?.stopEpoch;
-    const [run, host] = await Promise.all([ensureRuntime(), getDisplayHost()]);
-    if (displayStopGen !== stopGen || (initialRuntime === run && run.stopEpoch !== initialStopEpoch)) {
-      throw new DOMException("Display restart cancelled by stop", "AbortError");
-    }
-    await host.restartDisplay(run);
+  restartDisplay(): Promise<void> {
+    return displayBridge.restartDisplay();
   },
 };
 
@@ -1246,51 +1180,7 @@ async function start(): Promise<void> {
       loadingEl.textContent = msg;
     },
   });
-  // Sweep any leftover `.neurodesk-stage-*` temp directories from an earlier crashed tab,
-  // strictly verifying directory kind AND our ownership sentinel file matching the nonce
-  // so no user file or directory with a similar name can ever be removed.
-  try {
-    for (const name of workspace.memory.list("/")) {
-      if (!name.startsWith(".neurodesk-stage-") || workspace.folders.has(name)) continue;
-      const dirSt = workspace.memory.stat(`/${name}`);
-      if (!dirSt || dirSt.type !== "dir") continue;
-      const markerPath = `/${name}/.neurodesk-stage-owner.json`;
-      const markerSt = workspace.memory.stat(markerPath);
-      if (!markerSt || markerSt.type !== "file") continue;
-      let owned = false;
-      try {
-        const parsed = JSON.parse(workspace.memory.readText(markerPath)) as {
-          neurodeskBatchStage?: unknown;
-          nonce?: unknown;
-        };
-        const expectedNonce = name.slice(".neurodesk-stage-".length);
-        owned =
-          parsed?.neurodeskBatchStage === 1 &&
-          typeof parsed.nonce === "string" &&
-          parsed.nonce.length > 0 &&
-          parsed.nonce === expectedNonce;
-      } catch (err) {
-        console.warn(`[neurodesk staging cleanup] ignoring unreadable marker ${markerPath}:`, err);
-        owned = false;
-      }
-      if (owned) {
-        workspace.memory.rm(`/${name}`, { recursive: true, force: true });
-      }
-    }
-  } catch (err) {
-    console.warn("[neurodesk staging cleanup]", err);
-  }
-  // Sweep stale inline ipyniivue sidecar snapshots from prior sessions.
-  try {
-    if (!workspace.folders.has(".neurodesk-niivue")) {
-      const nvDirSt = workspace.memory.stat("/.neurodesk-niivue");
-      if (nvDirSt?.type === "dir") {
-        workspace.memory.rm("/.neurodesk-niivue", { recursive: true, force: true });
-      }
-    }
-  } catch (err) {
-    console.warn("[neurodesk niivue sidecar cleanup]", err);
-  }
+  sweepStaleWorkspaceDirs(workspace);
   if (isOpfsSupported()) persistCheckbox.disabled = false;
   syncPersistUi();
   // Restore remembered local folder handles AFTER OPFS restore so preferred aliases
@@ -1336,36 +1226,15 @@ async function start(): Promise<void> {
 
   const isLoopback = location.hostname === "127.0.0.1" || location.hostname === "localhost";
   if (isLoopback && new URLSearchParams(location.search).get("e2e") === "1") {
-    (window as unknown as { __neurodeskJupyterE2E?: unknown }).__neurodeskJupyterE2E = {
-      localMountsLoaded: () => localMounts.loaded,
-      displayHostLoaded: () => Boolean(displayHost),
-      isDisplayOpen: () => Boolean(displayHost?.isOpen()),
-      async openMockDisplay() {
-        const host = await getDisplayHost();
-        const state = { running: true, state: "running" as const, stopCount: 0, restartCount: 0, pasted: [] as string[] };
-        let currentMode = { width: 800, height: 600 };
-        const fakeVm = {
-          display: { get mode() { return currentMode; } },
-          frameSeq: 1,
-          frame: (buf: Uint8ClampedArray) => { buf.fill(32); return true; },
-          requestFrame: () => {},
-          updateDisplaySize: (sz: { width: number; height: number }) => { currentMode = { ...sz }; },
-          evdev: { moveTo: () => {}, tabletButton: () => {}, tabletWheel: () => {}, key: () => {} },
-        } as unknown as import("unkernel/web").WorkerKernel;
-        const fakeX = {
-          get running() { return state.running; },
-          get state() { return state.state; },
-          imageMiB: () => (state.running ? 24 : 0),
-          resized: async () => {},
-          windows: async () => (state.running ? [{ id: "0x2", title: "MockApp" }] : []),
-          stop: async () => { state.stopCount++; state.running = false; (state as { state: string }).state = "idle"; },
-          restart: async () => { state.restartCount++; state.running = true; (state as { state: string }).state = "running"; },
-          pasteText: async (text: string) => { state.pasted.push(text); },
-        } as unknown as import("../container/xserver.ts").XServer;
-        host.openWithMock(fakeVm, fakeX);
-        return state;
+    const { installJupyterE2EHooks } = await import("./e2e-hooks.ts");
+    installJupyterE2EHooks({
+      localMounts,
+      displayBridge,
+      isDisplayHostLoaded: () => displayHostLoaded,
+      setMockGuiState: (next) => {
+        mockGuiState = next;
       },
-    };
+    });
   }
 }
 

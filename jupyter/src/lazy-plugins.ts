@@ -15,6 +15,7 @@ import {
   CMD_OPEN_COHORT_WORKBENCH,
   CMD_OPEN_DICOM_BIDS,
   CMD_OPEN_DISPLAY,
+  CMD_OPEN_IN_GUI_APP,
   CMD_OPEN_IN_WEBAPP,
   CMD_OPEN_PIPELINE_BUILDER,
   CMD_OPEN_QC_GALLERY,
@@ -710,27 +711,47 @@ const DISPLAY_ICON = new LabIcon({
   svgstr: `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="3" width="20" height="14" rx="2"/><path d="M8 21h8M12 17v4"/></svg>`,
 });
 
+function singleSelectedNeurodeskFile(browserFactory: IFileBrowserFactory | null): string | undefined {
+  const widget = browserFactory?.tracker.currentWidget;
+  if (!widget) return undefined;
+  const iter = widget.selectedItems();
+  const first = iter.next();
+  if (!first || first.done || first.value.type === "directory") return undefined;
+  const second = iter.next();
+  if (second && !second.done) return undefined;
+  const rawPath = first.value.path;
+  if (!rawPath) return undefined;
+  // Accept Neurodesk drive paths or default workspace-relative paths; reject foreign drives.
+  if (rawPath.startsWith("Neurodesk:")) return rawPath;
+  const driveMatch = /^([A-Za-z][A-Za-z0-9_-]*):/.exec(rawPath);
+  if (driveMatch) return undefined;
+  return rawPath;
+}
+
 export const neurodeskDisplayPlugin: JupyterFrontEndPlugin<void> = {
   id: "@neurodesk/jupyterlite-extension:display",
-  description: "Adds lazy on-demand X11 GUI Display launcher & command via the parent shell overlay.",
+  description: "Adds lazy on-demand X11 GUI Display launcher, File Browser action, and commands via the parent shell overlay.",
   autoStart: true,
-  optional: [ILauncher, ICommandPalette],
+  optional: [ILauncher, ICommandPalette, IFileBrowserFactory],
   activate: (
     app: JupyterFrontEnd,
     launcher: ILauncher | null,
     palette: ICommandPalette | null,
+    browserFactory: IFileBrowserFactory | null,
   ) => {
+    const isDisplayAvailable = (): boolean => {
+      try {
+        return getBridge().displayAvailable();
+      } catch {
+        return false;
+      }
+    };
+
     app.commands.addCommand(CMD_OPEN_DISPLAY, {
       label: "GUI Display (X11)",
       caption: "Open the on-demand X11 Display overlay for graphical container apps (FSLeyes, ITK-SNAP, etc.)",
       icon: DISPLAY_ICON,
-      isEnabled: () => {
-        try {
-          return getBridge().displayAvailable();
-        } catch {
-          return false;
-        }
-      },
+      isEnabled: isDisplayAvailable,
       execute: async () => {
         try {
           await getBridge().openDisplay();
@@ -739,11 +760,45 @@ export const neurodeskDisplayPlugin: JupyterFrontEndPlugin<void> = {
         }
       },
     });
+
+    app.commands.addCommand(CMD_OPEN_IN_GUI_APP, {
+      label: "Open in GUI App…",
+      caption: "Open the selected /data file or container in a Neurodesk X11 GUI app (FSLeyes, ITK-SNAP, etc.)",
+      icon: DISPLAY_ICON,
+      isVisible: (args) => {
+        if (!isDisplayAvailable()) return false;
+        if (typeof args?.path === "string" || typeof args?.build === "string") return true;
+        return Boolean(singleSelectedNeurodeskFile(browserFactory));
+      },
+      isEnabled: isDisplayAvailable,
+      execute: async (args) => {
+        const filePath =
+          typeof args?.path === "string"
+            ? args.path
+            : singleSelectedNeurodeskFile(browserFactory);
+        const build = typeof args?.build === "string" ? args.build : undefined;
+        try {
+          const mod = await import(/* webpackChunkName: "nd-gui-apps" */ "./gui-apps.ts");
+          await mod.executeOpenInGuiApp({ filePath, build });
+        } catch (err) {
+          void showErrorMessage("GUI App Launcher Failed to Load", errorMessage(err));
+        }
+      },
+    });
+
     palette?.addItem({ command: CMD_OPEN_DISPLAY, category: "Neurodesk" });
+    palette?.addItem({ command: CMD_OPEN_IN_GUI_APP, category: "Neurodesk" });
     launcher?.add({
       command: CMD_OPEN_DISPLAY,
       category: "Neurodesk",
       rank: 20,
     });
+    if (browserFactory) {
+      app.contextMenu.addItem({
+        command: CMD_OPEN_IN_GUI_APP,
+        selector: ".jp-DirListing-item[data-isdir='false']",
+        rank: 13,
+      });
+    }
   },
 };

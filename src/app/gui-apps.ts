@@ -64,8 +64,8 @@ export function guestPathFor(relPath: string): string {
 
 const IMAGE_GUI_PREFERENCE = [/fsleyes/i, /itk-?snap/i, /mrview/i, /freeview/i, /mricrogl/i, /slicer/i];
 
-/** Picks the best matching GUI app for a file path from the active build's GUI apps list. */
-export function defaultGuiAppForFile(apps: readonly GuiAppEntry[], filePath: string): GuiAppEntry | undefined {
+/** Picks the best matching GUI app for a file path from the available GUI apps list. */
+export function defaultGuiAppForFile<T extends GuiAppEntry>(apps: readonly T[], filePath: string): T | undefined {
   if (!apps.length) return undefined;
   const lower = filePath.toLowerCase();
   if (/\.(nii(\.gz)?|mgz|mgh|nrrd|mha|mhd|mif(\.gz)?|gii|trk|tck|vtk)$/.test(lower)) {

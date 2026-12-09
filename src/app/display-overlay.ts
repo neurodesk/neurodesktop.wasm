@@ -1,9 +1,9 @@
 import type { WorkerKernel } from "unkernel/web";
 import type { ContainerRuntime, RunResult } from "../container/runtime.ts";
 import type { XServer, XWindow } from "../container/xserver.ts";
-import { displayView, type DisplayView } from "../app/display-tab.ts";
+import { displayView, type DisplayView, type DisplayViewOptions } from "./display-tab.ts";
 
-export interface JupyterDisplayHost {
+export interface DisplayOverlayHost {
   isOpen(): boolean;
   openForRuntime(runtime: ContainerRuntime, expectedEpoch?: number): Promise<{ state: string; imageMiB: number }>;
   openWithMock(vm: WorkerKernel, x: XServer): void;
@@ -20,22 +20,42 @@ export interface JupyterDisplayHost {
   dispose(): void;
 }
 
-/**
- * Lazy-loaded parent-page X11 Display overlay for `jupyter.html`.
- * Reuses `displayView()` from `src/app/display-tab.ts` in the parent realm so
- * pointer/keyboard/resize/rAF bindings work cleanly without pulling any display or
- * XServer code into `jupyter.html`'s static startup bundle.
- */
-export function createJupyterDisplayHost(options: {
+export type DisplayViewFactory = (
+  vm: WorkerKernel,
+  x: XServer,
+  onWindows: (windows: XWindow[]) => void,
+  options?: DisplayViewOptions,
+) => DisplayView;
+
+export interface DisplayOverlayHostOptions {
+  /** Value for `data-testid` on the overlay container (default `"display-overlay"`). */
+  testId?: string;
+  /** CSS `inset` positioning for the floating overlay (default `"42px 12px 12px 12px"`). */
+  inset?: string;
   onStatus: (text: string, state?: "" | "ready" | "failed") => void;
   onVisibilityChange?: (open: boolean) => void;
   onDisplayStop?: () => void;
-}): JupyterDisplayHost {
+  /** Optional view factory seam for zero-DOM unit tests (defaults to `displayView`). */
+  createView?: DisplayViewFactory;
+}
+
+const STYLE_ELEMENT_ID = "nd-display-overlay-style";
+
+/**
+ * Shared lazy-loaded parent-page X11 Display overlay reused by `jupyter.html`
+ * and `vscode.html`. Renders `displayView()` in the host page so pointer,
+ * keyboard, resize, and rAF loops run cleanly without pulling display or
+ * X server code into either entry's static startup bundle.
+ */
+export function createDisplayOverlayHost(options: DisplayOverlayHostOptions): DisplayOverlayHost {
+  const viewFactory = options.createView ?? displayView;
+  const testId = options.testId ?? "display-overlay";
+  const inset = options.inset ?? "42px 12px 12px 12px";
+
   let overlay: HTMLDivElement | undefined;
   let view: DisplayView | undefined;
   let activeRuntime: ContainerRuntime | undefined;
   let open = false;
-  let styleInjected = false;
   const launchStatuses = new Set<{
     view: DisplayView;
     token: number;
@@ -54,14 +74,14 @@ export function createJupyterDisplayHost(options: {
   };
 
   const ensureOverlayStyles = () => {
-    if (styleInjected || typeof document === "undefined") return;
-    styleInjected = true;
+    if (typeof document === "undefined") return;
+    if (document.getElementById(STYLE_ELEMENT_ID)) return;
     const style = document.createElement("style");
-    style.id = "nd-jupyter-display-overlay-style";
+    style.id = STYLE_ELEMENT_ID;
     style.textContent = `
       .nd-display-overlay {
         position: fixed;
-        inset: 42px 12px 12px 12px;
+        inset: var(--nd-display-overlay-inset, 42px 12px 12px 12px);
         z-index: 9000;
         display: flex;
         flex-direction: column;
@@ -112,11 +132,12 @@ export function createJupyterDisplayHost(options: {
   };
 
   const setOpen = (next: boolean) => {
+    const changed = open !== next;
     open = next;
     if (overlay) overlay.hidden = !next;
     if (next) view?.shown?.();
     else view?.hidden?.();
-    options.onVisibilityChange?.(next);
+    if (changed) options.onVisibilityChange?.(next);
   };
 
   const mountView = (
@@ -130,25 +151,28 @@ export function createJupyterDisplayHost(options: {
       view = undefined;
     }
     launchStatuses.clear();
-    if (!overlay) {
+    if (typeof document !== "undefined" && !overlay) {
       overlay = document.createElement("div");
       overlay.className = "nd-display-overlay";
-      overlay.dataset.testid = "jupyter-display-overlay";
+      overlay.dataset.testid = testId;
+      overlay.style.setProperty("--nd-display-overlay-inset", inset);
       overlay.hidden = true;
       document.body.append(overlay);
     }
     const handleWindows = (_windows: XWindow[]) => {};
-    view = displayView(vm, x, handleWindows, {
+    view = viewFactory(vm, x, handleWindows, {
       onStop: callbacks.onStop,
       onRestart: callbacks.onRestart,
       onNotify: (msg, kind) => options.onStatus(msg, kind === "error" ? "failed" : "ready"),
       onClose: () => setOpen(false),
     });
-    overlay.replaceChildren(view.element);
+    if (overlay && view.element) {
+      overlay.replaceChildren(view.element);
+    }
     setOpen(true);
   };
 
-  return {
+  const host: DisplayOverlayHost = {
     isOpen: () => open,
 
     openWithMock(vm: WorkerKernel, x: XServer): void {
@@ -173,9 +197,9 @@ export function createJupyterDisplayHost(options: {
         mountView(runtime.kernel as WorkerKernel, x, {
           onStop: () => {
             options.onDisplayStop?.();
-            return runtime.stopDisplay();
+            return host.stopDisplay(runtime);
           },
-          onRestart: () => runtime.restartDisplay(),
+          onRestart: () => host.restartDisplay(runtime),
         });
       } else {
         setOpen(true);
@@ -204,7 +228,7 @@ export function createJupyterDisplayHost(options: {
       expectedEpoch?: number,
     ): Promise<{ started: boolean }> {
       const launchEpoch = expectedEpoch ?? runtime.displayEpoch;
-      await this.openForRuntime(runtime, launchEpoch);
+      await host.openForRuntime(runtime, launchEpoch);
       if (runtime.displayEpoch !== launchEpoch) {
         throw new DOMException("Display was stopped or restarted during app launch.", "AbortError");
       }
@@ -278,4 +302,6 @@ export function createJupyterDisplayHost(options: {
       overlay = undefined;
     },
   };
+
+  return host;
 }

@@ -5,8 +5,8 @@
  * queries) and explicit `.ts`/`.tsx`/`.mts` relative import suffixes across
  * `src/` and `jupyter/src/`.
  *
- * Uses Rolldown/Oxc's native TypeScript parser (`rolldown/experimental`, installed at
- * root via Vite 8) so `npm run check` works cleanly even after a root-only `npm ci`.
+ * Uses Rolldown/Oxc's native TypeScript parser (`rolldown/experimental`, declared in
+ * root `devDependencies`) so `npm run check` works cleanly even after a root-only `npm ci`.
  *
  * Usage:
  *   node scripts/check-import-cycles.mjs
