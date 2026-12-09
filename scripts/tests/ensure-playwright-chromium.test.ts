@@ -72,11 +72,28 @@ test("Wave X Track 1 (#11): prepare_fallback_apt_sources rewrites mirror+file an
     mkdirSync(listD, { recursive: true });
     writeFileSync(
       join(etcApt, "sources.list"),
-      "deb http://us-west-2.ec2.archive.ubuntu.com/ubuntu noble main universe\n",
+      [
+        "deb http://us-west-2.ec2.archive.ubuntu.com/ubuntu noble main universe",
+        "deb https://thirdparty.example.invalid/repo noble main",
+      ].join("\n") + "\n",
     );
     writeFileSync(
       join(listD, "ubuntu.sources"),
-      "Types: deb\nURIs: mirror+file:/etc/apt/apt-mirrors.txt\nSuites: noble noble-updates\nComponents: main universe\n",
+      [
+        "Types: deb",
+        "URIs: mirror+file:/etc/apt/apt-mirrors.txt",
+        "Suites: noble noble-updates",
+        "Components: main universe",
+        "",
+        "Types: deb",
+        "URIs: https://evil.thirdparty.example/ubuntu",
+        "Suites: noble",
+        "Components: main",
+      ].join("\n") + "\n",
+    );
+    writeFileSync(
+      join(listD, "ubuntu-thirdparty.sources"),
+      "Types: deb\nURIs: https://thirdparty-prefixed.example/apt\nSuites: stable\nComponents: main\n",
     );
     writeFileSync(
       join(listD, "thirdparty-hang.list"),
@@ -93,6 +110,7 @@ test("Wave X Track 1 (#11): prepare_fallback_apt_sources rewrites mirror+file an
         `set -euo pipefail
 ENSURE_PLAYWRIGHT_SOURCE_ONLY=1 source "${SCRIPT}"
 trap - EXIT
+APT_ARCH="amd64"
 APT_ETC_DIR="${etcApt}"
 APT_TMP_DIR="${tmpOut}"
 prepare_fallback_apt_sources`,
@@ -101,17 +119,43 @@ prepare_fallback_apt_sources`,
     ).trim();
 
     const mainList = readFileSync(join(out, "sources.list"), "utf8");
-    assert.match(mainList, /http:\/\/archive\.ubuntu\.com\/ubuntu/);
+    assert.match(mainList, /https:\/\/archive\.ubuntu\.com\/ubuntu\//);
     assert.doesNotMatch(mainList, /us-west-2\.ec2/);
+    assert.doesNotMatch(mainList, /thirdparty\.example\.invalid/);
 
     const ubuntuSources = readFileSync(join(out, "sources.list.d", "ubuntu.sources"), "utf8");
     assert.match(ubuntuSources, /URIs: https:\/\/archive\.ubuntu\.com\/ubuntu\//);
     assert.doesNotMatch(ubuntuSources, /mirror\+file/);
+    assert.doesNotMatch(ubuntuSources, /evil\.thirdparty\.example/);
 
+    assert.throws(
+      () => readFileSync(join(out, "sources.list.d", "ubuntu-thirdparty.sources")),
+      "ubuntu*-prefixed third-party apt sources must be removed",
+    );
     assert.throws(
       () => readFileSync(join(out, "sources.list.d", "thirdparty-hang.list")),
       "third-party apt sources must not be copied into fallback Ubuntu-only sources",
     );
+
+    // Verify arm64 rewrites to ports.ubuntu.com/ubuntu-ports/ rather than amd64 archive.
+    const tmpArm = join(dir, "tmp-arm");
+    mkdirSync(tmpArm);
+    const outArm = execFileSync(
+      "bash",
+      [
+        "-c",
+        `set -euo pipefail
+ENSURE_PLAYWRIGHT_SOURCE_ONLY=1 source "${SCRIPT}"
+trap - EXIT
+APT_ARCH="arm64"
+APT_ETC_DIR="${etcApt}"
+APT_TMP_DIR="${tmpArm}"
+prepare_fallback_apt_sources`,
+      ],
+      { encoding: "utf8" },
+    ).trim();
+    const armSources = readFileSync(join(outArm, "sources.list.d", "ubuntu.sources"), "utf8");
+    assert.match(armSources, /URIs: https:\/\/ports\.ubuntu\.com\/ubuntu-ports\//);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -204,6 +248,118 @@ sleep 5
     assert.match(res.stderr, /apt-get update \(attempt 1\) failed \(TIMEOUT/);
     assert.match(res.stderr, /Reading package lists from slow mirror/);
     assert.match(res.stderr, /libnss3\.so/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("Wave X Round 2 (#11): headless_shell loader error skips reinstall, failed reinstall falls through to apt, and fallback excludes fonts", () => {
+  const dir = makeTmpDir("pw-round2-");
+  try {
+    // 1. Legacy parser must NOT parse error lines (`apt-get install ... exited with code: 100`) as packages.
+    const parsedErr = execFileSync(
+      "bash",
+      [
+        "-c",
+        `set -euo pipefail
+ENSURE_PLAYWRIGHT_SOURCE_ONLY=1 source "${SCRIPT}"
+parse_missing_apt_packages "Error: Installation process 'apt-get install -y libnss3' exited with code: 100" 1`,
+      ],
+      { encoding: "utf8" },
+    ).trim();
+    assert.equal(parsedErr, "__FALLBACK__");
+
+    // 2. Shared-library failure mentioning `headless_shell` must NOT trigger Chromium download,
+    //    and __FALLBACK__ apt repair installs only missing shared libs (never optional fonts).
+    const binDir = join(dir, "bin");
+    mkdirSync(binDir);
+    const installCallsLog = join(dir, "install-calls.log");
+    const aptArgsLog = join(dir, "apt-args.log");
+    const probeState = join(dir, "probe-state");
+    writeFileSync(probeState, "0");
+
+    const fakePy = join(binDir, "python");
+    writeFileSync(
+      fakePy,
+      `#!/usr/bin/env bash
+if [[ "$1" == "-m" && "$2" == "playwright" && "$3" == "install" ]]; then
+  echo "download-called" >> "${installCallsLog}"
+  exit 1
+fi
+if [[ "$1" == "-m" && "$2" == "playwright" && "$3" == "install-deps" ]]; then
+  # Simulate unparseable dry-run output -> triggers __FALLBACK__ shared-lib repair
+  echo "Unexpected dry-run error"
+  exit 1
+fi
+if [[ "$1" == "-" ]]; then
+  body="$(cat)"
+  if [[ "$body" == *"os.path.isfile"* ]]; then
+    exit 0
+  fi
+  n="$(cat "${probeState}")"
+  if [[ "$n" == "0" ]]; then
+    echo "1" > "${probeState}"
+    echo "BrowserType.launch: Target page, context or browser has been closed" >&2
+    echo "  /root/.cache/ms-playwright/chromium_headless_shell-1234/chrome-linux/headless_shell: error while loading shared libraries: libnss3.so" >&2
+    exit 1
+  fi
+  echo "[e2e-setup] Headless Chromium launch probe OK."
+  exit 0
+fi
+exit 0
+`,
+    );
+    chmodSync(fakePy, 0o755);
+
+    const fakeDpkg = join(binDir, "dpkg-query");
+    writeFileSync(
+      fakeDpkg,
+      `#!/usr/bin/env bash
+pkg="\${@: -1}"
+if [[ "$pkg" == "libnss3" ]]; then
+  exit 1
+fi
+echo "install ok installed"
+exit 0
+`,
+    );
+    chmodSync(fakeDpkg, 0o755);
+
+    const fakeAptCache = join(binDir, "apt-cache");
+    writeFileSync(fakeAptCache, "#!/usr/bin/env bash\nexit 0\n");
+    chmodSync(fakeAptCache, 0o755);
+
+    const fakeApt = join(binDir, "apt-get");
+    writeFileSync(
+      fakeApt,
+      `#!/usr/bin/env bash
+printf '%s\n' "$*" >> "${aptArgsLog}"
+exit 0
+`,
+    );
+    chmodSync(fakeApt, 0o755);
+
+    const res = spawnSync("bash", [SCRIPT, "--cache-hit", "true"], {
+      env: {
+        ...process.env,
+        PATH: `${binDir}:${process.env.PATH ?? ""}`,
+        PYTHON_BIN: fakePy,
+        PYTHON_PRESERVE_WRAPPER: "1",
+        ENSURE_PLAYWRIGHT_NO_SUDO: "1",
+        RETRY_SLEEP_SECONDS: "0",
+      },
+      encoding: "utf8",
+      timeout: 15_000,
+    });
+
+    assert.equal(res.status, 0, `expected exit 0, got ${res.status}\nstdout:\n${res.stdout}\nstderr:\n${res.stderr}`);
+    assert.throws(
+      () => readFileSync(installCallsLog),
+      "headless_shell shared-library failure must NOT trigger playwright install chromium download",
+    );
+    const aptLog = readFileSync(aptArgsLog, "utf8");
+    assert.match(aptLog, /install -y --no-install-recommends libnss3/);
+    assert.doesNotMatch(aptLog, /fonts-ipafont-gothic|fonts-wqy-zenhei|xfonts-/);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

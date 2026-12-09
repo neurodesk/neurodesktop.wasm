@@ -152,7 +152,12 @@ parse_missing_apt_packages() {
   else
     local install_lines line after_install
     local -a toks=()
-    install_lines="$(printf '%s\n' "$dry_out" | grep -E 'apt-get[[:space:]]+install([[:space:]]|$)' || true)"
+    install_lines="$(
+      printf '%s\n' "$dry_out" \
+        | grep -E '^[[:space:]]*((sudo|env|DEBIAN_FRONTEND=[^[:space:]]+)[[:space:]]+)*apt-get[[:space:]]+install([[:space:]]|$)' \
+        | grep -viE 'exited with|exit code' \
+        || true
+    )"
     if [[ -n "$install_lines" ]]; then
       while IFS= read -r line; do
         after_install="$(printf '%s' "$line" | sed -E 's/^.*apt-get[[:space:]]+install([[:space:]]+|$)//')"
@@ -175,7 +180,7 @@ parse_missing_apt_packages() {
               continue
               ;;
           esac
-          if [[ "$stripped" =~ ^[a-z0-9][a-z0-9.+:-]*$ ]]; then
+          if [[ "$stripped" =~ ^[a-z0-9][a-z0-9.+-]+(:[a-z0-9-]+)?$ ]]; then
             pkgs+=("$stripped")
           fi
         done
@@ -211,36 +216,157 @@ detect_missing_apt_packages() {
   parse_missing_apt_packages "$dry_out" "$dry_rc"
 }
 
+canonical_ubuntu_archive_url() {
+  local arch="${APT_ARCH:-$(dpkg --print-architecture 2>/dev/null || uname -m)}"
+  case "$arch" in
+    amd64|x86_64|i386|i686)
+      echo "https://archive.ubuntu.com/ubuntu/"
+      ;;
+    *)
+      echo "https://ports.ubuntu.com/ubuntu-ports/"
+      ;;
+  esac
+}
+
 rewrite_ubuntu_mirror_urls() {
+  local canonical_url
+  canonical_url="$(canonical_ubuntu_archive_url)"
   # Rewrites BOTH Ubuntu 24.04 runner `mirror+file:/etc/apt/apt-mirrors.txt` entries AND
-  # regional `*.archive.ubuntu.com` mirrors to canonical `archive.ubuntu.com`, without
+  # regional `*.archive.ubuntu.com` mirrors to canonical Ubuntu archive/ports without
   # mutating `/etc/apt`.
   sed -E \
-    -e 's#mirror\+file:[^[:space:]]+#https://archive.ubuntu.com/ubuntu/#g' \
-    -e 's#(https?://)[a-z0-9.-]+\.archive\.ubuntu\.com#\1archive.ubuntu.com#g' \
-    "$1"
+    -e "s#mirror\\+file:[^[:space:]]+#${canonical_url}#g" \
+    -e "s#(https?://)[a-z0-9.-]+\\.archive\\.ubuntu\\.com(/ubuntu/?)?#${canonical_url}#g"
+}
+
+filter_official_ubuntu_list() {
+  # Keeps only active deb/deb-src lines pointing to official Ubuntu archive/security/ports
+  # or Ubuntu runner mirror+file lists, dropping all third-party repositories.
+  awk '
+    /^[[:space:]]*#/ || /^[[:space:]]*$/ { next }
+    /^[[:space:]]*deb(-src)?[[:space:]]+/ {
+      if ($0 ~ /(https?:\/\/([a-z0-9-]+\.)*(archive|security|ports)\.ubuntu\.com\/|mirror\+file:\/etc\/apt\/apt-mirrors\.txt)/) {
+        print
+      }
+    }
+  ' "$1" | rewrite_ubuntu_mirror_urls
+}
+
+filter_official_ubuntu_deb822() {
+  # Keeps only deb822 stanzas whose URIs refer exclusively to official Ubuntu archive/security/ports
+  # or Ubuntu runner mirror+file lists, stripping any third-party URIs or stanzas.
+  awk '
+    BEGIN { RS=""; ORS="\n\n" }
+    {
+      n = split($0, lines, "\n")
+      out = ""
+      has_official_uri = 0
+      for (i = 1; i <= n; i++) {
+        line = lines[i]
+        if (line ~ /^[[:space:]]*URIs:[[:space:]]*/) {
+          rest = line
+          sub(/^[[:space:]]*URIs:[[:space:]]*/, "", rest)
+          m = split(rest, uris, /[[:space:]]+/)
+          kept = ""
+          for (j = 1; j <= m; j++) {
+            u = uris[j]
+            if (u ~ /^(https?:\/\/([a-z0-9-]+\.)*(archive|security|ports)\.ubuntu\.com\/|mirror\+file:\/etc\/apt\/apt-mirrors\.txt)/) {
+              kept = (kept == "" ? u : kept " " u)
+            }
+          }
+          if (kept != "") {
+            has_official_uri = 1
+            out = (out == "" ? "URIs: " kept : out "\nURIs: " kept)
+          }
+        } else {
+          out = (out == "" ? line : out "\n" line)
+        }
+      }
+      if (has_official_uri) print out
+    }
+  ' "$1" | rewrite_ubuntu_mirror_urls
 }
 
 prepare_fallback_apt_sources() {
   local src_root="$APT_TMP_DIR/etc-apt"
   mkdir -p "$src_root/sources.list.d"
-  # Copy only official Ubuntu archive sources (never third-party PPAs/Microsoft/Docker lists
-  # that can stall `apt-get update`), rewriting mirror+file and regional mirrors to canonical archive.
+  # Copy only official Ubuntu archive/security/ports entries (filtering out any third-party
+  # URLs even inside `sources.list` or `ubuntu*.sources`), rewriting mirror+file and regional
+  # mirrors to canonical archive/ports.
   if [[ -f "$APT_ETC_DIR/sources.list" ]]; then
-    rewrite_ubuntu_mirror_urls "$APT_ETC_DIR/sources.list" > "$src_root/sources.list"
+    filter_official_ubuntu_list "$APT_ETC_DIR/sources.list" > "$src_root/sources.list"
   else
     : > "$src_root/sources.list"
   fi
   if [[ -d "$APT_ETC_DIR/sources.list.d" ]]; then
     local f base
     shopt -s nullglob
-    for f in "$APT_ETC_DIR"/sources.list.d/ubuntu*.sources "$APT_ETC_DIR"/sources.list.d/ubuntu*.list; do
+    for f in "$APT_ETC_DIR"/sources.list.d/*.sources; do
       base="$(basename "$f")"
-      rewrite_ubuntu_mirror_urls "$f" > "$src_root/sources.list.d/$base"
+      filter_official_ubuntu_deb822 "$f" > "$src_root/sources.list.d/$base"
+      if [[ ! -s "$src_root/sources.list.d/$base" ]]; then
+        rm -f "$src_root/sources.list.d/$base"
+      fi
+    done
+    for f in "$APT_ETC_DIR"/sources.list.d/*.list; do
+      base="$(basename "$f")"
+      filter_official_ubuntu_list "$f" > "$src_root/sources.list.d/$base"
+      if [[ ! -s "$src_root/sources.list.d/$base" ]]; then
+        rm -f "$src_root/sources.list.d/$base"
+      fi
     done
     shopt -u nullglob
   fi
   echo "$src_root"
+}
+
+# Core Chromium runtime shared libraries (zero optional font packages) used ONLY if
+# `playwright install-deps --dry-run chromium` times out or returns unparseable output.
+FALLBACK_CHROMIUM_SHARED_LIBS=(
+  libasound2t64
+  libasound2
+  libatk-bridge2.0-0
+  libatk1.0-0
+  libatspi2.0-0
+  libcairo2
+  libcups2
+  libdbus-1-3
+  libdrm2
+  libexpat1
+  libgbm1
+  libglib2.0-0
+  libnspr4
+  libnss3
+  libpango-1.0-0
+  libx11-6
+  libxcb1
+  libxcomposite1
+  libxdamage1
+  libxext6
+  libxfixes3
+  libxkbcommon0
+  libxrandr2
+)
+
+resolve_fallback_shared_libs() {
+  local apt_conf="$1"
+  local pkg
+  local resolved=()
+  for pkg in "${FALLBACK_CHROMIUM_SHARED_LIBS[@]}"; do
+    if is_optional_font_package "$pkg"; then
+      continue
+    fi
+    if dpkg-query -W -f='${Status}\n' "$pkg" 2>/dev/null | grep -q "install ok installed"; then
+      continue
+    fi
+    # Skip virtual/unavailable names (e.g. libasound2 on noble when libasound2t64 replaces it).
+    if apt-cache -c "$apt_conf" show "$pkg" >/dev/null 2>&1; then
+      resolved+=("$pkg")
+    fi
+  done
+  if [[ ${#resolved[@]} -gt 0 ]]; then
+    printf '%s\n' "${resolved[@]}" | sort -u
+  fi
 }
 
 run_logged_step() {
@@ -276,7 +402,7 @@ ensure_chromium_deps() {
   local missing_raw
   missing_raw="$(detect_missing_apt_packages)"
   if [[ -z "$missing_raw" ]]; then
-    echo "[e2e-setup] No missing required shared-library apt packages detected; running playwright install-deps fallback only if launch still fails."
+    echo "[e2e-setup] No missing required shared-library apt packages detected (only optional fonts or none missing); skipping apt repair."
     return 0
   fi
 
@@ -298,14 +424,14 @@ EOF
     done <<< "$missing_raw"
     echo "[e2e-setup] Installing ${#missing_pkgs[@]} missing required system package(s): ${missing_pkgs[*]}"
   else
-    echo "[e2e-setup] Dry-run package list unavailable; running bounded playwright install-deps chromium…"
+    echo "[e2e-setup] Dry-run package list unavailable; falling back to bounded core Chromium shared-library apt repair (excluding optional fonts)…"
   fi
 
   local attempt attempt_apt_conf step_log
   for attempt in 1 2; do
     attempt_apt_conf="$base_apt_conf"
     if [[ "$attempt" -eq 2 ]]; then
-      echo "[e2e-setup] Retrying apt using temporary canonical archive.ubuntu.com Ubuntu-only sources…" >&2
+      echo "[e2e-setup] Retrying apt using temporary canonical Ubuntu-only sources…" >&2
       local fallback_src_root
       fallback_src_root="$(prepare_fallback_apt_sources)"
       attempt_apt_conf="$APT_TMP_DIR/apt-attempt2.conf"
@@ -317,22 +443,30 @@ EOF
     fi
 
     step_log="$APT_TMP_DIR/attempt-${attempt}.log"
-    if [[ "$missing_raw" == "__FALLBACK__" ]]; then
-      if run_logged_step "playwright install-deps (attempt ${attempt})" "$APT_FALLBACK_TIMEOUT" "$step_log" \
-        "${SUDO[@]}" env "APT_CONFIG=$attempt_apt_conf" DEBIAN_FRONTEND=noninteractive \
-        "$PYTHON_BIN" -m playwright install-deps chromium; then
-        return 0
+    if run_logged_step "apt-get update (attempt ${attempt})" "$APT_UPDATE_TIMEOUT" "$step_log" \
+      "${SUDO[@]}" apt-get -c "$attempt_apt_conf" update; then
+      local install_pkgs=()
+      if [[ "$missing_raw" == "__FALLBACK__" ]]; then
+        while IFS= read -r line; do
+          [[ -n "$line" ]] && install_pkgs+=("$line")
+        done <<< "$(resolve_fallback_shared_libs "$attempt_apt_conf")"
+        if [[ ${#install_pkgs[@]} -eq 0 ]]; then
+          echo "[e2e-setup] All fallback Chromium shared-library packages are already installed."
+          return 0
+        fi
+        echo "[e2e-setup] Installing ${#install_pkgs[@]} fallback Chromium shared-library package(s): ${install_pkgs[*]}"
+      else
+        install_pkgs=("${missing_pkgs[@]}")
       fi
-    else
-      if run_logged_step "apt-get update (attempt ${attempt})" "$APT_UPDATE_TIMEOUT" "$step_log" \
-        "${SUDO[@]}" apt-get -c "$attempt_apt_conf" update \
-        && run_logged_step "apt-get install (attempt ${attempt})" "$APT_INSTALL_TIMEOUT" "$step_log" \
-          "${SUDO[@]}" env DEBIAN_FRONTEND=noninteractive \
-          apt-get -c "$attempt_apt_conf" install -y --no-install-recommends "${missing_pkgs[@]}"; then
+      if run_logged_step "apt-get install (attempt ${attempt})" "$APT_INSTALL_TIMEOUT" "$step_log" \
+        "${SUDO[@]}" env DEBIAN_FRONTEND=noninteractive \
+        apt-get -c "$attempt_apt_conf" install -y --no-install-recommends "${install_pkgs[@]}"; then
         return 0
       fi
     fi
-    sleep "$RETRY_SLEEP_SECONDS"
+    if [[ "$attempt" -lt 2 ]]; then
+      sleep "$RETRY_SLEEP_SECONDS"
+    fi
   done
 
   echo "[e2e-setup] Failed to install Playwright Chromium system dependencies after 2 attempts." >&2
@@ -378,16 +512,18 @@ fi
 echo "[e2e-setup] Initial headless Chromium launch probe failed:" >&2
 printf '%s\n' "$LAST_PROBE_OUTPUT" >&2
 
-# Case 1: Incomplete cache (e.g. chromium binary exists, but chromium_headless_shell is missing).
-if printf '%s\n' "$LAST_PROBE_OUTPUT" | grep -qiE "Executable doesn't exist|headless_shell|Failed to launch"; then
-  if printf '%s\n' "$LAST_PROBE_OUTPUT" | grep -qiE "Executable doesn't exist|headless_shell"; then
-    echo "[e2e-setup] Incomplete Chromium installation detected; re-installing pinned Chromium binary…" >&2
-    install_chromium_binary
+# Case 1: Incomplete cache (missing browser/headless_shell executable). Only match explicit
+# missing-executable diagnostics, and never abort before shared-library repair if download fails.
+if printf '%s\n' "$LAST_PROBE_OUTPUT" | grep -qiE "Executable doesn't exist|Please run the following command to download new browsers"; then
+  echo "[e2e-setup] Incomplete Chromium installation detected; re-installing pinned Chromium binary…" >&2
+  if install_chromium_binary; then
     if verify_chromium_launch; then
       exit 0
     fi
     echo "[e2e-setup] Launch probe still failed after Chromium reinstall:" >&2
     printf '%s\n' "$LAST_PROBE_OUTPUT" >&2
+  else
+    echo "[e2e-setup] Chromium reinstall failed; continuing to shared-library repair." >&2
   fi
 fi
 

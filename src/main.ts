@@ -29,14 +29,14 @@ const displayScaleButton = controls.querySelector<HTMLButtonElement>("#display-s
 const sessionPanel = controls.querySelector<HTMLElement>("#diagnostics .panel")!;
 const copyDiagnosticsButton = sessionPanel.querySelector<HTMLButtonElement>("#copy-diagnostics")!;
 const diagnosticsStatus = sessionPanel.querySelector<HTMLElement>("#diagnostics-status")!;
-const narrowToolbar = matchMedia("(max-width: 30rem)");
+const compactShareToolbar = matchMedia("(max-width: 68rem)");
 function arrangeToolbar() {
-  if (narrowToolbar.matches) sessionPanel.prepend(shareControls);
+  if (compactShareToolbar.matches) sessionPanel.prepend(shareControls);
   else {
     controls.querySelector("#transfers")!.before(shareControls);
   }
 }
-narrowToolbar.addEventListener("change", arrangeToolbar);
+compactShareToolbar.addEventListener("change", arrangeToolbar);
 arrangeToolbar();
 const desktop = document.querySelector<HTMLElement>("#desktop")!;
 const overlay = document.querySelector<HTMLElement>("#boot")!;
@@ -80,54 +80,69 @@ displayScaleButton.addEventListener("click", () => {
   screenCanvas?.focus({ preventScroll: true });
 });
 
+async function collectSanitizedDesktopDiagnosticsJson(): Promise<string> {
+  const [{ buildSanitizedDiagnosticsReport, cvmfsDiagnosticsFromRuntime, probeWebGpuMainThread }, { getCvmfsBudgetPreset }] =
+    await Promise.all([import("./diagnostics.ts"), import("./cvmfs/cache.ts")]);
+  const [webgpu, disk, estimate, persisted] = await Promise.all([
+    probeWebGpuMainThread(),
+    cacheManager.storage.catch(() => undefined),
+    navigator.storage?.estimate?.().catch(() => undefined),
+    navigator.storage?.persisted?.().catch(() => undefined),
+  ]);
+  const cvmfsStats = disk ? await disk.stats().catch(() => ({ count: 0, bytes: 0 })) : { count: 0, bytes: 0 };
+  const cvmfs = cvmfsDiagnosticsFromRuntime(
+    activeCvmfs ? { cvmfs: activeCvmfs } : undefined,
+    repository,
+  );
+  const report = buildSanitizedDiagnosticsReport({
+    view: "desktop",
+    appVersion: "1.0.0",
+    webgpu,
+    cvmfs,
+    storage: {
+      opfsState: "n/a",
+      persistEnabled: false,
+      storagePersisted: persisted,
+      opfsFiles: 0,
+      opfsBytes: 0,
+      usageBytes: estimate?.usage,
+      quotaBytes: estimate?.quota,
+      cvmfsObjects: cvmfsStats.count,
+      cvmfsBytes: cvmfsStats.bytes,
+      cvmfsBudgetPreset: getCvmfsBudgetPreset(),
+      archiveRangeEntries: 0,
+      mlCacheEntries: 0,
+      mlCacheBytes: 0,
+      mlCacheUnknownSizeEntries: 0,
+    },
+  });
+  return JSON.stringify(report, null, 2);
+}
+
 copyDiagnosticsButton.addEventListener("click", () => {
   copyDiagnosticsButton.disabled = true;
   diagnosticsStatus.textContent = "Collecting…";
-  void (async () => {
-    try {
-      const [{ buildSanitizedDiagnosticsReport, cvmfsDiagnosticsFromRuntime, probeWebGpuMainThread }, { getCvmfsBudgetPreset }] =
-        await Promise.all([import("./diagnostics.ts"), import("./cvmfs/cache.ts")]);
-      const [webgpu, disk, estimate, persisted] = await Promise.all([
-        probeWebGpuMainThread(),
-        cacheManager.storage.catch(() => undefined),
-        navigator.storage?.estimate?.().catch(() => undefined),
-        navigator.storage?.persisted?.().catch(() => undefined),
-      ]);
-      const cvmfsStats = disk ? await disk.stats().catch(() => ({ count: 0, bytes: 0 })) : { count: 0, bytes: 0 };
-      const cvmfs = cvmfsDiagnosticsFromRuntime(
-        activeCvmfs ? { cvmfs: activeCvmfs } : undefined,
-        repository,
-      );
-      const report = buildSanitizedDiagnosticsReport({
-        view: "desktop",
-        appVersion: "1.0.0",
-        webgpu,
-        cvmfs,
-        storage: {
-          opfsState: "n/a",
-          persistEnabled: false,
-          storagePersisted: persisted,
-          opfsFiles: 0,
-          opfsBytes: 0,
-          usageBytes: estimate?.usage,
-          quotaBytes: estimate?.quota,
-          cvmfsObjects: cvmfsStats.count,
-          cvmfsBytes: cvmfsStats.bytes,
-          cvmfsBudgetPreset: getCvmfsBudgetPreset(),
-          archiveRangeEntries: 0,
-          mlCacheEntries: 0,
-          mlCacheBytes: 0,
-          mlCacheUnknownSizeEntries: 0,
-        },
-      });
-      await navigator.clipboard.writeText(JSON.stringify(report, null, 2));
+  // Start clipboard write synchronously in the user click gesture using a promise-backed
+  // ClipboardItem (required by Safari/WebKit when collection awaits async probes).
+  const payloadPromise = collectSanitizedDesktopDiagnosticsJson();
+  const writePromise =
+    typeof ClipboardItem === "function" && typeof navigator.clipboard?.write === "function"
+      ? navigator.clipboard.write([
+          new ClipboardItem({
+            "text/plain": payloadPromise.then((text) => new Blob([text], { type: "text/plain" })),
+          }),
+        ])
+      : payloadPromise.then((text) => navigator.clipboard.writeText(text));
+  void writePromise
+    .then(() => {
       diagnosticsStatus.textContent = "Copied sanitized diagnostics JSON.";
-    } catch (error) {
+    })
+    .catch((error) => {
       diagnosticsStatus.textContent = `Could not copy diagnostics: ${errorText(error)}`;
-    } finally {
+    })
+    .finally(() => {
       copyDiagnosticsButton.disabled = false;
-    }
-  })();
+    });
 });
 
 function errorText(error: unknown): string {

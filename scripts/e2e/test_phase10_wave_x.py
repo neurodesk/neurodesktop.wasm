@@ -159,6 +159,7 @@ def test_27_wave_x_jupyter_ui_gui_picker_and_race(smoke: SmokeSession) -> None:
         select.select_option("0")
         dialog.locator("button.jp-mod-accept").click()
         dialog.wait_for(state="hidden", timeout=10000)
+        page.wait_for_function("() => window.__neurodeskJupyterE2E.getMockGuiLaunches().length === 1", timeout=10000)
 
         launches = page.evaluate("() => window.__neurodeskJupyterE2E.getMockGuiLaunches()")
         assert launches == [
@@ -443,9 +444,12 @@ def test_29_wave_x_containers_lazy_mounts_ui_transfer_and_gui_launch(smoke: Smok
             {"label": "FSLeyes", "exec": "fsleyes", "args": ["/data/view_me.nii.gz"]}
         ]
 
-        # Delete vanish.nii.gz WITHOUT refreshing Explorer, then click stale row -> must reject & record 0 new launches!
-        page.evaluate("() => window.__neurodeskContainersE2E.removeWorkspacePath('vanish.nii.gz', false)")
+        # Open context menu on vanish.nii.gz FIRST, then delete the file without refreshing Explorer
+        # so the debounced refresh cannot detach the row during Playwright's right-click; clicking
+        # the stale menu item must reject with a toast and record 0 new launches!
         page.locator('#tree .row[data-path="vanish.nii.gz"]').click(button="right")
+        ctx_menu.locator("button", has_text="Open in GUI App…").wait_for(state="visible", timeout=5000)
+        page.evaluate("() => window.__neurodeskContainersE2E.removeWorkspacePath('vanish.nii.gz', false)")
         ctx_menu.locator("button", has_text="Open in GUI App…").click()
         page.locator(".toast", has_text="was not found").first.wait_for(state="visible", timeout=10000)
         assert len(page.evaluate("() => window.__neurodeskContainersE2E.getGuiLaunches()")) == 1

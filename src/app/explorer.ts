@@ -5,7 +5,7 @@ import { ask } from "./ui.ts";
 export interface ExplorerActions {
   open(path: string, editing?: boolean): void;
   /** Opens a file in a graphical container app (passing `/data/<path>` as argv). */
-  openInGuiApp?: (path: string) => void;
+  openInGuiApp?: (path: string, entry?: Entry) => void;
   /** Optional predicate controlling whether "Open in GUI App…" appears for `path`. */
   canOpenInGuiApp?: (path: string) => boolean;
   /** Opens the terminal in a workspace directory. */
@@ -280,7 +280,7 @@ export class Explorer {
       if (!entry.dir) {
         items.unshift(["Open", "Enter", () => this.actions.open(entry.path)], ["Edit as text", "", () => this.actions.open(entry.path, true)]);
         if (!entry.symlink && this.actions.openInGuiApp && (!this.actions.canOpenInGuiApp || this.actions.canOpenInGuiApp(entry.path))) {
-          items.splice(2, 0, ["Open in GUI App…", "", () => this.actions.openInGuiApp!(entry.path)]);
+          items.splice(2, 0, ["Open in GUI App…", "", () => this.actions.openInGuiApp!(entry.path, entry)]);
         }
         items.push(["Download", "", () => void this.download(entry)]);
       }

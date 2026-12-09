@@ -6,7 +6,7 @@ import { LocalMemoryFs } from "../storage/memory-fs.ts";
 import { LazyLocalMounts } from "../storage/local-mounts-lazy.ts";
 import { ContainerRuntime, type Build, type LaunchOptions, type RunResult } from "../container/runtime.ts";
 import { Explorer } from "./explorer.ts";
-import { formatSize, Workspace } from "./files.ts";
+import { formatSize, Workspace, type Entry } from "./files.ts";
 import { toolForm, toolForms, type ToolForm } from "./form.ts";
 import { defaultGuiAppForFile, guiApps, parseArgv, type AppInfo, type GuiAppEntry } from "./gui-apps.ts";
 import { mountLocalFoldersPanel } from "./local-folders-panel.ts";
@@ -572,7 +572,7 @@ async function watchPorts(): Promise<void> {
 
 // Explorer.
 
-async function openFileInGuiApp(path: string): Promise<void> {
+async function openFileInGuiApp(path: string, clickedEntry?: Entry): Promise<void> {
   const mockOverride = mockGuiAppsOverride?.apps.length ? mockGuiAppsOverride : undefined;
   let mockChosen: GuiAppEntry | undefined;
   let currentRuntime: ContainerRuntime | undefined;
@@ -598,14 +598,72 @@ async function openFileInGuiApp(path: string): Promise<void> {
     }
   }
 
+  // Capture mount / in-memory file identity SYNCHRONOUSLY at click time BEFORE dynamically
+  // importing `gui-file-binding.ts`, so a file replaced while the chunk loads is rejected.
+  if (typeof path !== "string" || !path.trim()) {
+    toast("File path is empty.");
+    return;
+  }
+  if (path.includes("\0") || path.startsWith("/")) {
+    toast(`Invalid workspace path "${path}".`);
+    return;
+  }
+  const clean = path.replace(/\/+$/g, "");
+  if (!clean) {
+    toast(`Invalid workspace path "${path}".`);
+    return;
+  }
+  const rootSeg = clean.split("/")[0] ?? "";
+  const initialMount = localMounts.get(rootSeg);
+  let initialMountId: number | undefined;
+  let initialIno: number | bigint | undefined;
+  let initialSize: number | undefined;
+  let initialMtimeMs: number | undefined;
+
+  if (initialMount) {
+    initialMountId = initialMount.mountId;
+    initialSize = clickedEntry?.size;
+    initialMtimeMs = clickedEntry?.mtimeMs;
+  } else {
+    if (workspace.folders.has(rootSeg)) {
+      toast(`Workspace path "/data/${clean}" is shadowed by a mounted local folder.`);
+      return;
+    }
+    const memStat = workspace.memory.stat(`/${clean}`);
+    if (!memStat) {
+      toast(`File "/data/${clean}" was not found in the workspace.`);
+      return;
+    }
+    if (memStat.type === "dir") {
+      toast(`Cannot open directory "/data/${clean}" in a GUI app; select a regular file.`);
+      return;
+    }
+    if (memStat.type !== "file") {
+      toast(`Refusing to open non-regular entry "/data/${clean}" (${memStat.type}) in a GUI app.`);
+      return;
+    }
+    initialIno = memStat.ino;
+    initialSize = memStat.size;
+    initialMtimeMs = memStat.mtimeMs;
+  }
+
   try {
     const { buildGuiFileLaunchGuards, resolveGuiFileBinding } = await import("./gui-file-binding.ts");
     const fresh = await resolveGuiFileBinding(workspace, path, localMounts);
+    const initialBinding = {
+      wsPath: fresh.wsPath,
+      guestPath: fresh.guestPath,
+      ...(initialMountId !== undefined ? { mountId: initialMountId } : {}),
+      ...(initialIno !== undefined ? { memoryIno: initialIno } : {}),
+      fileSize: initialSize !== undefined ? initialSize : fresh.fileSize,
+      fileMtimeMs: initialMtimeMs !== undefined ? initialMtimeMs : fresh.fileMtimeMs,
+    };
     const guards = buildGuiFileLaunchGuards({
       workspace,
       localMounts,
       rawPath: path,
       fresh,
+      binding: initialBinding,
     });
     await guards.revalidateFile();
 
@@ -614,6 +672,7 @@ async function openFileInGuiApp(path: string): Promise<void> {
       return;
     }
     if (!currentRuntime || runtime !== currentRuntime || !currentRuntime.hasDisplay || !build || !chosen) {
+      toast("Container runtime changed; please retry opening in GUI app.", "info");
       return;
     }
     await launchApp(build, chosen.label, chosen.exec, [guards.guestPath], guards.launchOptions);
@@ -630,7 +689,7 @@ const explorer = new Explorer($("#tree"), workspace, {
     if (!runtime?.hasDisplay || !selectedTool || !selectedBuild) return false;
     return guiApps(apps, selectedTool, selectedBuild).length > 0;
   },
-  openInGuiApp: (path) => void openFileInGuiApp(path),
+  openInGuiApp: (path, entry) => void openFileInGuiApp(path, entry),
   terminalHere: (dir) => typeInTerminal(`cd '/data${dir ? `/${dir}` : ""}'\r`),
   renamed: (from, to) => {
     for (const path of [...tabs.keys()]) {
