@@ -490,13 +490,18 @@ test("Wave W Round 5: cancelled commitWriteBack never deletes host entries and r
     // `stream.write` must NOT report a false parent-directory creation and must keep the original intact!
     ws.memory.writeFile("/nested_over/existing.txt", new TextEncoder().encode("updated-body"));
     const ac5 = new AbortController();
+    let armedNestedOverwriteAbort = false;
+    let nestedOverwriteWriteHits = 0;
     let nestedDirCreateTrueCalls = 0;
     const hostDir5 = makeFakeDir(
       "export_nested_overwrite",
       {},
       {
         onStreamWrite(fname) {
-          if (fname === "existing.txt") ac5.abort();
+          if (armedNestedOverwriteAbort && fname === "existing.txt") {
+            nestedOverwriteWriteHits++;
+            ac5.abort();
+          }
         },
       },
     );
@@ -517,7 +522,10 @@ test("Wave W Round 5: cancelled commitWriteBack never deletes host entries and r
     const exportMount5 = await mounts.mountHandle(hostDir5, "read");
     const plan5 = await planWriteBack(ws, mounts, "nested_over", exportMount5.name, "");
     assert.equal(plan5.overwriteCount, 1);
+    assert.equal(ac5.signal.aborted, false, "abort must not fire during fixture setup");
+    armedNestedOverwriteAbort = true;
     const res5 = await commitWriteBack(ws, mounts, plan5, { conflictPolicy: "overwrite", signal: ac5.signal });
+    assert.equal(nestedOverwriteWriteHits, 1, "commitWriteBack must actually enter stream.write before aborting");
     assert.equal(ac5.signal.aborted, true);
     assert.equal(nestedDirCreateTrueCalls, 0, "existing nested parent must open with create:false");
     assert.deepEqual(res5.written, []);
