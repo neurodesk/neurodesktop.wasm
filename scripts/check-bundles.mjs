@@ -71,6 +71,8 @@ const FORBIDDEN_STATIC_PATTERNS = {
     /^mount-transfer-/,
     /^display-(?!bridge-)/,
     /^xserver-/,
+    /^sessions-bridge-/,
+    /^bridge-gui-/,
   ],
   "vscode.html": [
     /^core-/,
@@ -110,6 +112,8 @@ const FORBIDDEN_STATIC_MARKERS = {
     "xserver",
     "changed or was replaced during app selection",
     "!niimath /data/mni152.nii.gz -s 2 /data/mni152_smooth.nii.gz",
+    "Terminal closed during VM startup.",
+    "Invalid GUI application selection.",
   ],
   "vscode.html": [
     "neurodesk-mount-rw:",

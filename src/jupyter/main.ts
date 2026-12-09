@@ -1,109 +1,56 @@
-import type { Pty } from "unkernel";
 import type {
-  BridgeArchiveSaveProgress,
-  BridgeBidsInspection,
-  BridgeBidsListingItem,
-  BridgeBidsSubsetDownloadRequest,
-  BridgeBidsSubsetDownloadResult,
-  BridgeBidsSubsetFilter,
-  BridgeBidsSubsetPlan,
-  BridgeBidsSubsetProgress,
-  BridgeBudgetResult,
-  BridgeCacheBudgetPreset,
-  BridgeConnectorProgress,
-  BridgeContainerSourceMode,
   BridgeCrosshairSyncMessage,
-  BridgeDicomBidsCommitResult,
-  BridgeDicomBidsImportConfig,
-  BridgeDicomBidsPlan,
-  BridgeDicomBidsScanResult,
-  BridgeDicomResult,
-  BridgeScannedDicomSeries,
-  BridgeExecuteOptions,
-  BridgeKernelHandle,
-  BridgeNiimathQuickOpId,
-  BridgeNiimathQuickOpResult,
-  BridgeOpenNeuroDataset,
-  BridgeOpenNeuroListing,
-  BridgePendingPipeline,
-  BridgePruneResult,
-  BridgePublicS3Listing,
-  BridgePublicS3Preset,
-  BridgeRemoveArchiveResult,
-  BridgeResolvedOutput,
-  BridgeSavedArchive,
-  BridgeStorageSummary,
-  BridgeTerminalHandle,
-  BridgeToolDescriptor,
-  BridgeToolRunResult,
-  BridgeTutorial,
-  BridgeWorkspaceUsageSummary,
-  BridgeZenodoListing,
-  BridgeZenodoRecord,
-  CatalogTool,
-  ExportWorkspaceResult,
   BridgeGuiApp,
   BridgeGuiFileBinding,
+  BridgeKernelHandle,
   BridgeOpenGuiAppResult,
+  BridgePendingPipeline,
+  BridgeTerminalHandle,
+  ExportWorkspaceResult,
   NeurodeskBridge,
-  WorkspaceEntry,
-  WorkspaceStat,
 } from "../../jupyter/src/bridge.ts";
 import { createDisplayBridge } from "../app/display-bridge.ts";
-import { formatSize, Workspace } from "../app/files.ts";
-import type { AppInfo } from "../app/gui-apps.ts";
+import { Workspace } from "../app/files.ts";
 import type { ArchiveLibrary } from "../archives/library.ts";
-import type { Values } from "../container/descriptor.ts";
 import { guestUrl, serveGuest } from "../container/guest.ts";
-import type { PythonKernel } from "../container/kernel.ts";
-import type { ModuleSystem } from "../container/modules.ts";
-import type { Build, ContainerRuntime } from "../container/runtime.ts";
-import type { TrafficStats } from "../container/traffic.ts";
-import type { DiskCache } from "../cvmfs/cache.ts";
 import { ensureIsolation } from "../isolation.ts";
-import { LocalMemoryFs } from "../storage/memory-fs.ts";
+import { installPreloadRecovery } from "../preload-recovery.ts";
 import { LazyLocalMounts } from "../storage/local-mounts-lazy.ts";
+import { LocalMemoryFs } from "../storage/memory-fs.ts";
+import { isOpfsSupported, OpfsPersistence } from "../storage/opfs.ts";
+import { addViewSwitcher } from "../views.ts";
+import { createJupyterConnectorsSlice } from "./bridge-connectors.ts";
+import type { JupyterGuiBridgeContext } from "./bridge-gui.ts";
+import { createJupyterStorageSlice } from "./bridge-storage.ts";
+import { createJupyterToolsSlice } from "./bridge-tools.ts";
 import { DirMtimeCache } from "./dir-mtimes.ts";
 import type { JupyterMockGuiState } from "./e2e-hooks.ts";
-import { createSessionsBridge } from "./sessions-bridge.ts";
+import { mountJupyterHeader, type JupyterHeaderController } from "./header-ui.ts";
+import { DEFAULT_CONTAINER, JupyterRuntimeSession } from "./runtime-session.ts";
+import type { SessionsBridgeDeps } from "./sessions-bridge.ts";
 import { sweepStaleWorkspaceDirs } from "./startup-sweep.ts";
 import { createWorkspaceBridge, normalizeBridgePath } from "./workspace-bridge.ts";
-import { installPreloadRecovery } from "../preload-recovery.ts";
-import { repository } from "../repository.ts";
-import { addViewSwitcher } from "../views.ts";
-import { pickLocalDicomFiles } from "./dicom-picker.ts";
-import { CURATED_S3_PRESETS } from "./s3-presets.ts";
-import {
-  isOpfsSupported,
-  OpfsPersistence,
-} from "../storage/opfs.ts";
-import type { LoadedToolRuntime } from "./tool-runner.ts";
-import { installTutorialNotebook, TUTORIALS } from "./tutorials.ts";
 import "./style.css";
 
 installPreloadRecovery();
 
-const DEFAULT_CONTAINER = "fsl";
-const LOAD_CATALOG_VALUE = "__load_catalog__";
-
 const $ = <T extends HTMLElement>(selector: string) => document.querySelector<T>(selector)!;
 const headerLeft = $(".header-left");
-
-const containerSelect = $<HTMLSelectElement>("#container-select");
-const mountButton = $<HTMLButtonElement>("#mount-folder");
-const exportButton = $<HTMLButtonElement>("#export-workspace");
 const persistCheckbox = $<HTMLInputElement>("#persist-data");
-const workspaceNoteEl = $("#workspace-note");
-const trafficEl = $("#traffic");
 const runtimeEl = $("#runtime");
 const stopVmButton = $<HTMLButtonElement>("#stop-vm");
 const stage = $("#stage");
 const loadingEl = $("#loading");
 
+function errorText(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
 const workspace = new Workspace(new LocalMemoryFs());
+let headerUi: JupyterHeaderController | undefined;
 const opfs = new OpfsPersistence(workspace, {
-  onError: (msg) => setRuntimeStatus(msg, "failed"),
-  onStateChange: () => syncPersistUi(),
+  onError: (msg) => headerUi?.setRuntimeStatus(msg, "failed"),
+  onStateChange: () => headerUi?.syncPersistUi(),
 });
 addViewSwitcher(headerLeft, "jupyter", $("h1"), {
   beforeNavigate: () => opfs.beforeNavigate(),
@@ -126,42 +73,16 @@ function trackBusyPath(rawPath: string): () => void {
     else activeBusyPaths.set(clean, prev - 1);
   };
 }
-const crosshairListeners = new Set<(msg: BridgeCrosshairSyncMessage) => void>();
-const activeKernels = new Set<PythonKernel>();
-const activeTerminals = new Set<Pty>();
 
+const crosshairListeners = new Set<(msg: BridgeCrosshairSyncMessage) => void>();
 const initialContainer = new URLSearchParams(location.search).get("container")?.trim() || DEFAULT_CONTAINER;
 const displayWanted = new URLSearchParams(location.search).get("gui") !== "0";
-let selectedContainer = initialContainer;
-let catalog: Map<string, Build[]> | undefined;
-let runtimePromise: Promise<ContainerRuntime> | undefined;
-let runningRuntime: ContainerRuntime | undefined;
-let activeDiskCache: DiskCache | undefined;
-let moduleSystem: ModuleSystem | undefined;
-let appsInfo: Record<string, AppInfo> = {};
-let appsInfoLoaded = false;
-let appsInfoPromise: Promise<Record<string, AppInfo>> | undefined;
-let runtimeEpoch = 0;
+
 let labFrame: HTMLIFrameElement | undefined;
 let pendingPipelineDraft: BridgePendingPipeline | undefined;
 let archiveLibraryPromise: Promise<ArchiveLibrary> | undefined;
 let archiveLibraryInstance: ArchiveLibrary | undefined;
 let mockGuiState: JupyterMockGuiState | undefined;
-
-const displayBridge = createDisplayBridge({
-  displayWanted,
-  getCurrentRuntime: () => runningRuntime,
-  ensureRuntime: () => ensureRuntime(),
-  resolveBuild: (requested) => resolveBuild(requested),
-  loadHost: async (onDisplayStop) => {
-    const { createDisplayOverlayHost } = await import("../app/display-overlay.ts");
-    return createDisplayOverlayHost({
-      testId: "jupyter-display-overlay",
-      onStatus: (text, state) => setRuntimeStatus(text, state),
-      onDisplayStop,
-    });
-  },
-});
 
 function initialDisplaySize(): { width: number; height: number } {
   const width = Math.max(1, stage.clientWidth || window.innerWidth - 24);
@@ -176,31 +97,53 @@ function initialDisplaySize(): { width: number; height: number } {
 
 function getArchiveLibrary(): Promise<ArchiveLibrary> {
   if (!archiveLibraryPromise) {
-    archiveLibraryPromise = import("../archives/library.ts").then(({ ArchiveLibrary }) => {
-      archiveLibraryInstance = new ArchiveLibrary();
-      return archiveLibraryInstance;
-    });
+    archiveLibraryPromise = import("../archives/library.ts")
+      .then(({ ArchiveLibrary }) => {
+        archiveLibraryInstance = new ArchiveLibrary();
+        return archiveLibraryInstance;
+      })
+      .catch((err) => {
+        archiveLibraryPromise = undefined;
+        throw err;
+      });
   }
   return archiveLibraryPromise;
 }
 
+const session = new JupyterRuntimeSession({
+  workspace,
+  localMounts,
+  displayWanted,
+  initialContainer,
+  initialDisplaySize,
+  onTraffic: (stats) => headerUi?.reportTraffic(stats),
+  onStatus: (text, state) => headerUi?.setRuntimeStatus(text, state),
+  onStopVmVisible: (visible) => {
+    stopVmButton.hidden = !visible;
+  },
+  onCatalogLoaded: (tools, previous) => headerUi?.populateCatalogSelect(tools, previous) ?? previous,
+  onDisposeDisplayHost: () => displayBridge.disposeHost(),
+  errorText,
+});
+
+const displayBridge = createDisplayBridge({
+  displayWanted,
+  getCurrentRuntime: () => session.currentRuntime,
+  ensureRuntime: () => session.ensureRuntime(),
+  resolveBuild: (requested) => session.resolveBuild(requested),
+  loadHost: async (onDisplayStop) => {
+    const { createDisplayOverlayHost } = await import("../app/display-overlay.ts");
+    return createDisplayOverlayHost({
+      testId: "jupyter-display-overlay",
+      onStatus: (text, state) => headerUi?.setRuntimeStatus(text, state),
+      onDisplayStop,
+    });
+  },
+});
+
 // Answer guest-proxy.js immediately so other tabs don't wait 1s, and so web
 // servers started inside a container kernel are reachable from this page too.
-const guestProxyReady = serveGuest(() => runningRuntime);
-
-function syncPersistUi(): void {
-  const st = opfs.state();
-  persistCheckbox.checked = st === "writing";
-  if (st === "writing") {
-    workspaceNoteEl.textContent = "/data · persisting to browser OPFS";
-  } else if (st === "readonly") {
-    workspaceNoteEl.textContent = "/data · read-only (not saving in this tab)";
-  } else if (st === "error") {
-    workspaceNoteEl.textContent = "/data · OPFS error (not saving)";
-  } else {
-    workspaceNoteEl.textContent = "/data · session-only unless persisted";
-  }
-}
+const guestProxyReady = serveGuest(() => session.currentRuntime);
 
 async function ensureParentDirs(wsPath: string): Promise<void> {
   const parts = normalizeBridgePath(wsPath).split("/").slice(0, -1);
@@ -214,334 +157,103 @@ async function ensureParentDirs(wsPath: string): Promise<void> {
   }
 }
 
-function errorText(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
-}
-
-const normalizePath = normalizeBridgePath;
-const stableDirMtime = (path: string, mtimeMs?: number) => dirMtimes.stable(path, mtimeMs);
-
-function setRuntimeStatus(text: string, state: "" | "ready" | "failed" = ""): void {
-  runtimeEl.textContent = text;
-  runtimeEl.className = state;
-}
-
-function reportTraffic(stats: TrafficStats): void {
-  if (!stats.requests && !stats.bytes) return;
-  trafficEl.hidden = false;
-  trafficEl.textContent = `CVMFS: ${stats.requests.toLocaleString()} obj · ${formatSize(stats.bytes)}`;
-}
-
 function focusFrame(): void {
   if (displayBridge.isOverlayOpen()) return;
   labFrame?.contentWindow?.focus();
 }
 
-function renderInitialSelect(): void {
-  containerSelect.replaceChildren();
-  const def = document.createElement("option");
-  def.value = selectedContainer;
-  def.textContent = `${selectedContainer} (default)`;
-  const load = document.createElement("option");
-  load.value = LOAD_CATALOG_VALUE;
-  load.textContent = "Load all CVMFS containers…";
-  containerSelect.append(def, load);
-  containerSelect.value = selectedContainer;
-}
+const sessionsDeps: SessionsBridgeDeps = {
+  ensureRuntime: () => session.ensureRuntime(),
+  getCurrentRuntime: () => session.currentRuntime,
+  getModuleSystem: (run) => session.getModuleSystem(run),
+  normalizePath: normalizeBridgePath,
+  activeKernels: session.activeKernels,
+  activeTerminals: session.activeTerminals,
+};
 
-function populateCatalog(tools: Map<string, Build[]>): void {
-  catalog = tools;
-  const previous = selectedContainer;
-  containerSelect.replaceChildren();
-  let matched = false;
-  for (const [tool, builds] of tools) {
-    const newest = builds[0];
-    if (!newest) continue;
-    const option = document.createElement("option");
-    option.value = newest.id;
-    option.textContent = `${tool} (${newest.version})`;
-    if (previous === tool || previous === newest.id) {
-      option.selected = true;
-      selectedContainer = newest.id;
-      matched = true;
-    }
-    containerSelect.append(option);
-  }
-  if (!matched && containerSelect.options.length > 0) {
-    const fallback = tools.get(DEFAULT_CONTAINER)?.[0]?.id ?? containerSelect.options[0].value;
-    containerSelect.value = fallback;
-    selectedContainer = fallback;
-  }
-}
-
-let loadedToolRuntime: LoadedToolRuntime | undefined;
-let toolRuntimePromise: Promise<LoadedToolRuntime> | undefined;
-
-async function loadToolRuntime(): Promise<LoadedToolRuntime> {
-  if (loadedToolRuntime) return loadedToolRuntime;
-  if (!toolRuntimePromise) {
-    toolRuntimePromise = Promise.all([
-      import("../tools/registry.ts"),
-      import("../container/descriptor.ts"),
-    ])
-      .then(([reg, desc]) => {
-        loadedToolRuntime = {
-          TOOL_DESCRIPTORS: reg.TOOL_DESCRIPTORS,
-          findToolDescriptor: reg.findToolDescriptor,
-          buildArgv: desc.buildArgv,
-          resolveOutputs: desc.resolveOutputs,
-        };
-        return loadedToolRuntime;
-      })
+let sessionsBridgePromise: Promise<ReturnType<typeof import("./sessions-bridge.ts")["createSessionsBridge"]>> | undefined;
+function getSessionsBridge() {
+  if (!sessionsBridgePromise) {
+    sessionsBridgePromise = import("./sessions-bridge.ts")
+      .then(({ createSessionsBridge }) => createSessionsBridge(sessionsDeps))
       .catch((err) => {
-        toolRuntimePromise = undefined;
+        sessionsBridgePromise = undefined;
         throw err;
       });
   }
-  return toolRuntimePromise;
+  return sessionsBridgePromise;
 }
 
-function requireLoadedToolRuntime(): LoadedToolRuntime {
-  if (!loadedToolRuntime) {
-    throw new Error("Tool descriptor registry is not loaded yet; await bridge.loadToolDescriptors() first.");
-  }
-  return loadedToolRuntime;
-}
-
-async function ensureRuntime(): Promise<ContainerRuntime> {
-  if (runtimePromise) return runtimePromise;
-  const epoch = ++runtimeEpoch;
-  setRuntimeStatus("Booting Linux & CVMFS…");
-  stopVmButton.hidden = false;
-  const started = performance.now();
-  const promise = (async () => {
-    const { bootJupyterRuntime } = await import("./runtime-host.ts");
-    const { runtime: run, disk, tools } = await bootJupyterRuntime({
-      workspace,
-      localMounts,
-      onTraffic: reportTraffic,
-      isCancelled: () => epoch !== runtimeEpoch,
-      display: displayWanted,
-      displaySize: displayWanted ? initialDisplaySize() : undefined,
-    });
-    runningRuntime = run;
-    activeDiskCache = disk;
-    populateCatalog(tools);
-    const elapsed = ((performance.now() - started) / 1000).toFixed(1);
-    const laggingRev = run.cvmfs.laggingMirrors[0]?.revision;
-    setRuntimeStatus(
-      run.cvmfs.mode === "offline"
-        ? `Offline (cached CVMFS r${run.cvmfs.snapshot.revision}) · ${elapsed}s`
-        : run.cvmfs.mode === "cached-lagging"
-          ? `Cached CVMFS r${run.cvmfs.snapshot.revision} (mirrors at r${laggingRev ?? "?"}) · ${elapsed}s`
-          : `Linux ready · CVMFS r${run.cvmfs.snapshot.revision} (${elapsed}s)`,
-      "ready",
-    );
-    return run;
-  })();
-  runtimePromise = promise;
-  promise.catch((error) => {
-    if (epoch === runtimeEpoch) {
-      runtimePromise = undefined;
-      runningRuntime = undefined;
-      stopVmButton.hidden = true;
-      setRuntimeStatus(`VM failed: ${errorText(error)}`, "failed");
-    }
-  });
-  return promise;
-}
-
-async function stopRuntime(): Promise<void> {
-  const stopEpoch = ++runtimeEpoch;
-  const run = runningRuntime;
-  const disk = activeDiskCache;
-  const pending = runtimePromise;
-  runtimePromise = undefined;
-  runningRuntime = undefined;
-  activeDiskCache = undefined;
-  displayBridge.disposeHost();
-  await localMounts.attachRuntime(undefined);
-  moduleSystem = undefined;
-  appsInfo = {};
-  appsInfoLoaded = false;
-  appsInfoPromise = undefined;
-  stopVmButton.hidden = true;
-  for (const kernel of activeKernels) {
-    try { kernel.shutdown(); } catch {}
-  }
-  activeKernels.clear();
-  for (const pty of activeTerminals) {
-    try { pty.kill("HUP"); } catch {}
-  }
-  activeTerminals.clear();
-  setRuntimeStatus("Stopping Linux VM…");
-  try {
-    if (run) await run.stop();
-    else if (pending) await pending.then((r) => r.stop(), () => {});
-  } finally {
-    disk?.close();
-    if (stopEpoch === runtimeEpoch) setRuntimeStatus("Container runtime idle");
-  }
-}
-
-async function ensureAppsInfo(run: ContainerRuntime): Promise<Record<string, AppInfo>> {
-  if (appsInfoLoaded && runningRuntime === run) {
-    return appsInfo;
-  }
-  if (!appsInfoPromise) {
-    const pending = import("./runtime-host.ts").then(({ loadAppsInfo }) => loadAppsInfo(run));
-    appsInfoPromise = pending;
-    pending.then(
-      (loaded) => {
-        if (runningRuntime === run && appsInfoPromise === pending) {
-          appsInfo = loaded;
-          appsInfoLoaded = true;
-        }
-      },
-      () => {
-        if (appsInfoPromise === pending) appsInfoPromise = undefined;
-      },
-    );
-  }
-  const loaded = await appsInfoPromise;
-  if (runningRuntime !== run) {
-    throw new Error("Container runtime was stopped while loading application metadata.");
-  }
-  appsInfo = loaded;
-  appsInfoLoaded = true;
-  return loaded;
-}
-
-async function getModuleSystem(run: ContainerRuntime): Promise<ModuleSystem> {
-  try {
-    await ensureAppsInfo(run);
-  } catch {
-    // Transient CVMFS/network error; leave appsInfoLoaded false so later calls retry.
-  }
-  if (runningRuntime !== run) {
-    throw new Error("Container runtime was stopped during terminal startup.");
-  }
-  if (!moduleSystem) {
-    const { ModuleSystem } = await import("../container/modules.ts");
-    if (runningRuntime !== run) {
-      throw new Error("Container runtime was stopped during terminal startup.");
-    }
-    moduleSystem = new ModuleSystem(run, {
-      files: workspace,
-      info: (tool) => appsInfo[`${tool}_arm64`],
-    });
-  }
-  return moduleSystem;
-}
-
-function resolveKnownBuild(requested?: string): string | undefined {
-  if (!catalog) return undefined;
-  const target = requested?.trim() || selectedContainer || DEFAULT_CONTAINER;
-  if (catalog.has(target)) {
-    const builds = catalog.get(target)!;
-    if (builds.length > 0) return builds[0].id;
-  }
-  for (const builds of catalog.values()) {
-    const exact = builds.find((b) => b.id === target);
-    if (exact) return exact.id;
-  }
-  return undefined;
-}
-
-async function resolveBuild(requested?: string): Promise<string> {
-  const run = await ensureRuntime();
-  const tools = catalog ?? await run.tools();
-  if (!catalog) populateCatalog(tools);
-  const target = requested?.trim() || selectedContainer || DEFAULT_CONTAINER;
-  if (tools.has(target)) {
-    const builds = tools.get(target)!;
-    if (builds.length > 0) return builds[0].id;
-  }
-  for (const builds of tools.values()) {
-    const exact = builds.find((b) => b.id === target);
-    if (exact) return exact.id;
-  }
-  throw new Error(`Container "${target}" has no arm64 build on CVMFS.`);
-}
-
-const storageBridgeCtx = {
+const loadGuiBridge = () => import("./bridge-gui.ts");
+const guiBridgeCtx: JupyterGuiBridgeContext = {
   workspace,
-  opfs,
-  dirMtimes,
-  getActiveDiskCache: () => activeDiskCache,
-  getRunningRuntime: () => runningRuntime,
-  getActiveBusyPaths: () => new Set(activeBusyPaths.keys()),
-  getArchiveLibrary,
-  syncPersistUi,
-  errorText,
+  localMounts,
+  displayWanted,
+  displayBridge,
+  session,
+  getMockGuiState: () => mockGuiState,
 };
 
-const connectorsBridgeCtx = {
+const loadGitCli = () => import("../git/cli.ts");
+
+const storageSlice = createJupyterStorageSlice({
+  ctx: {
+    workspace,
+    opfs,
+    dirMtimes,
+    getActiveDiskCache: () => session.diskCache,
+    getRunningRuntime: () => session.currentRuntime,
+    getActiveBusyPaths: () => new Set(activeBusyPaths.keys()),
+    getArchiveLibrary,
+    syncPersistUi: () => headerUi?.syncPersistUi(),
+    errorText,
+  },
+  peekArchiveLibrary: () => archiveLibraryInstance,
+  trackBusyPath,
+});
+
+const connectorsSlice = createJupyterConnectorsSlice({
   workspace,
   trackBusyPath,
-};
+});
 
-const sessionsBridge = createSessionsBridge({
-  ensureRuntime: () => ensureRuntime(),
-  getCurrentRuntime: () => runningRuntime,
-  getModuleSystem: (run) => getModuleSystem(run),
-  normalizePath,
-  activeKernels,
-  activeTerminals,
+const toolsSlice = createJupyterToolsSlice({
+  workspace,
+  normalizePath: normalizeBridgePath,
+  ensureParentDirs,
+  stableDirMtime: (path, mtimeMs) => dirMtimes.stable(path, mtimeMs),
+  trackBusyPath,
+  statPath: (p) => bridge.stat(p),
+  resolveBuild: (requested) => session.resolveBuild(requested),
+  ensureRuntime: () => session.ensureRuntime(),
 });
 
 const bridge: NeurodeskBridge = {
   ...workspaceBridge,
+  ...storageSlice,
+  ...connectorsSlice,
+  ...toolsSlice,
 
   selectedContainer(): string {
-    return selectedContainer;
+    return session.selectedContainer;
   },
 
   selectContainer(id: string): void {
     const clean = id.trim();
     if (!clean) return;
-    selectedContainer = clean;
-    for (const opt of containerSelect.options) {
-      if (opt.value === clean) {
-        containerSelect.value = clean;
-        return;
-      }
-    }
-    if (!catalog) renderInitialSelect();
+    session.selectedContainer = clean;
+    if (headerUi?.selectOptionIfPresent(clean)) return;
+    if (!session.catalog) headerUi?.renderInitialSelect(clean);
   },
 
-  knownBuild: resolveKnownBuild,
+  knownBuild: (requested?: string) => session.resolveKnownBuild(requested),
 
-  resolveBuild,
+  resolveBuild: (requested?: string) => session.resolveBuild(requested),
 
-  async catalog(): Promise<CatalogTool[]> {
-    const run = await ensureRuntime();
-    await getModuleSystem(run);
-    const tools = catalog ?? await run.tools();
-    if (!catalog) populateCatalog(tools);
-    const list: CatalogTool[] = [];
-    for (const [tool, builds] of tools) {
-      if (!builds.length) continue;
-      const meta = appsInfo[`${tool}_arm64`];
-      list.push({
-        tool,
-        latestBuild: builds[0].id,
-        latestVersion: builds[0].version,
-        builds: builds.map((b) => ({ id: b.id, version: b.version, date: b.date })),
-        description: meta?.description?.replace(/\s+/g, " ").trim(),
-        categories: meta?.categories?.filter(Boolean) ?? [],
-      });
-    }
-    return list;
-  },
+  catalog: () => session.listCatalog(),
 
   runtimeStatus(): string {
     return runtimeEl.textContent ?? "";
-  },
-
-  async diagnostics() {
-    const mod = await import("./storage-bridge.ts");
-    return mod.runDiagnostics(storageBridgeCtx);
   },
 
   async git(
@@ -550,11 +262,13 @@ const bridge: NeurodeskBridge = {
     onOutput?: (text: string) => void,
     env?: Record<string, string>,
   ): Promise<number> {
-    const { runGit } = await import("../git/cli.ts");
-    const cleanCwd = normalizePath(cwd);
+    const { runGit } = await loadGitCli();
+    const cleanCwd = normalizeBridgePath(cwd);
     const guestCwd = cleanCwd ? `/data/${cleanCwd}` : "/data";
     const emit = (text: string) => {
-      try { onOutput?.(text); } catch {}
+      try {
+        onOutput?.(text);
+      } catch {}
     };
     return runGit(argv, {
       workspace,
@@ -570,8 +284,8 @@ const bridge: NeurodeskBridge = {
     mode: "staged" | "working" | "untracked",
     cwd = "",
   ) {
-    const { diffNotebookInGit } = await import("../git/cli.ts");
-    const cleanCwd = normalizePath(cwd);
+    const { diffNotebookInGit } = await loadGitCli();
+    const cleanCwd = normalizeBridgePath(cwd);
     const guestCwd = cleanCwd ? `/data/${cleanCwd}` : "/data";
     return diffNotebookInGit(workspace, guestCwd, filepath, mode);
   },
@@ -586,128 +300,10 @@ const bridge: NeurodeskBridge = {
     return exportWorkspaceArchive(workspace);
   },
 
-  async storageInfo(): Promise<BridgeStorageSummary> {
-    const mod = await import("./storage-bridge.ts");
-    return mod.storageInfo(storageBridgeCtx);
-  },
-
-  async probeOpfsLockStatus(): Promise<{ opfsState: BridgeStorageSummary["opfsState"]; writerLockAvailable: boolean }> {
-    const writerLockAvailable = opfs.state() === "readonly"
-      ? await opfs.probeWriterLockAvailable()
-      : false;
-    return { opfsState: opfs.state(), writerLockAvailable };
-  },
-
-  async workspaceUsage(): Promise<BridgeWorkspaceUsageSummary> {
-    const mod = await import("./storage-bridge.ts");
-    return mod.workspaceUsage(storageBridgeCtx);
-  },
-
-  async deleteWorkspaceEntry(
-    path: string,
-    expectedBytes: number,
-    expectedMtimeMs: number,
-  ): Promise<{ deleted: boolean; path: string; freedBytes: number }> {
-    const mod = await import("./storage-bridge.ts");
-    return mod.deleteWorkspaceEntry(storageBridgeCtx, path, expectedBytes, expectedMtimeMs);
-  },
-
-  async runNiimathQuickOp(
-    srcPath: string,
-    op: BridgeNiimathQuickOpId,
-  ): Promise<BridgeNiimathQuickOpResult> {
-    const { runNiimathQuickOp } = await import("./niimath-ops.ts");
-    const releaseBusy = trackBusyPath(srcPath);
-    try {
-      return await runNiimathQuickOp(workspace, srcPath, op, {
-        isReadonlyTab: opfs.isReadOnly(),
-      });
-    } finally {
-      releaseBusy();
-    }
-  },
-
-  async setPersistData(enabled: boolean): Promise<BridgeStorageSummary> {
-    const mod = await import("./storage-bridge.ts");
-    return mod.setPersistData(storageBridgeCtx, enabled);
-  },
-
-  async flushPersistData(): Promise<void> {
-    const res = await opfs.flushNow();
-    if (!res.ok) {
-      throw new Error(res.error || "Failed to flush /data changes to OPFS.");
-    }
-  },
-
-  async clearOpfsData(): Promise<BridgeStorageSummary> {
-    const mod = await import("./storage-bridge.ts");
-    return mod.clearOpfsData(storageBridgeCtx);
-  },
-
-  async clearCvmfsCache(): Promise<BridgeStorageSummary> {
-    const mod = await import("./storage-bridge.ts");
-    return mod.clearCvmfsCache(storageBridgeCtx);
-  },
-
-  async clearArchiveRanges(): Promise<BridgeStorageSummary> {
-    const mod = await import("./storage-bridge.ts");
-    return mod.clearArchiveRanges(storageBridgeCtx);
-  },
-
-  async clearMlCache(): Promise<BridgeStorageSummary> {
-    const mod = await import("./storage-bridge.ts");
-    return mod.clearMlCache(storageBridgeCtx);
-  },
-
-  async clearPyodideCache(): Promise<BridgeStorageSummary> {
-    const mod = await import("./storage-bridge.ts");
-    return mod.clearPyodideCache(storageBridgeCtx);
-  },
-
-  async setCvmfsBudget(preset: BridgeCacheBudgetPreset): Promise<BridgeBudgetResult> {
-    const mod = await import("./storage-bridge.ts");
-    return mod.setCvmfsBudget(storageBridgeCtx, preset);
-  },
-
-  async setContainerSource(mode: BridgeContainerSourceMode): Promise<BridgeStorageSummary> {
-    const mod = await import("./storage-bridge.ts");
-    return mod.setContainerSource(storageBridgeCtx, mode);
-  },
-
-  async pruneCvmfsCache(): Promise<BridgePruneResult> {
-    const mod = await import("./storage-bridge.ts");
-    return mod.pruneCvmfsCache(storageBridgeCtx);
-  },
-
-  async listSavedArchives(): Promise<BridgeSavedArchive[]> {
-    const mod = await import("./storage-bridge.ts");
-    return mod.listSavedArchives(storageBridgeCtx);
-  },
-
-  async saveArchive(
-    build: string,
-    onProgress?: (event: BridgeArchiveSaveProgress) => void,
-  ): Promise<{ build: string; size: number }> {
-    const mod = await import("./storage-bridge.ts");
-    return mod.saveArchive(storageBridgeCtx, build, onProgress);
-  },
-
-  cancelArchiveSave(build: string): boolean {
-    return archiveLibraryInstance?.cancelSave(build) ?? false;
-  },
-
-  async removeArchive(build: string): Promise<BridgeRemoveArchiveResult> {
-    const mod = await import("./storage-bridge.ts");
-    return mod.removeArchive(storageBridgeCtx, build);
-  },
-
-  canDeleteArchives(): boolean {
-    return typeof navigator !== "undefined" && typeof navigator.locks?.request === "function";
-  },
-
   peekPendingPipeline(): BridgePendingPipeline | undefined {
     return pendingPipelineDraft;
   },
+
   consumePendingPipeline(): BridgePendingPipeline | undefined {
     const draft = pendingPipelineDraft;
     pendingPipelineDraft = undefined;
@@ -723,46 +319,7 @@ const bridge: NeurodeskBridge = {
     return draft;
   },
 
-  async convertDicomInWorkspace(path: string, outputDir?: string): Promise<BridgeDicomResult> {
-    const mod = await import("./connectors-bridge.ts");
-    return mod.convertDicomInWorkspace(connectorsBridgeCtx, path, outputDir);
-  },
-
-  async pickAndConvertDicoms(folderMode = true): Promise<BridgeDicomResult | undefined> {
-    // Open file picker synchronously inside user activation before lazy-importing dcm2niix converter.
-    const files = await pickLocalDicomFiles(folderMode);
-    if (!files.length) return undefined;
-    const mod = await import("./connectors-bridge.ts");
-    return mod.convertPickedLocalDicoms(connectorsBridgeCtx, files);
-  },
-
-  async scanDicomBidsSource(sourceDir: string): Promise<BridgeDicomBidsScanResult> {
-    const mod = await import("./connectors-bridge.ts");
-    return mod.scanDicomBidsSource(connectorsBridgeCtx, sourceDir);
-  },
-
-  async planDicomBidsImport(
-    scanned: BridgeScannedDicomSeries[],
-    config: BridgeDicomBidsImportConfig,
-    options: { truncated?: boolean } = {},
-  ): Promise<BridgeDicomBidsPlan> {
-    const mod = await import("./connectors-bridge.ts");
-    return mod.planDicomBidsImport(connectorsBridgeCtx, scanned, config, options);
-  },
-
-  async commitDicomBidsImport(config: BridgeDicomBidsImportConfig): Promise<BridgeDicomBidsCommitResult> {
-    const mod = await import("./connectors-bridge.ts");
-    return mod.commitDicomBidsImport(connectorsBridgeCtx, config);
-  },
-
-  async listeningPorts(): Promise<number[]> {
-    if (!runningRuntime) return [];
-    try {
-      return await runningRuntime.listeningPorts();
-    } catch {
-      return [];
-    }
-  },
+  listeningPorts: () => session.listeningPorts(),
 
   async guestPortUrl(port: number, path = "/"): Promise<string> {
     if (!Number.isInteger(port) || port < 1 || port > 65535) {
@@ -773,91 +330,6 @@ const bridge: NeurodeskBridge = {
       throw new Error("Guest port proxy requires a Service Worker (serve over HTTPS or localhost).");
     }
     return guestUrl(port, path);
-  },
-
-  async searchOpenNeuro(query: string): Promise<BridgeOpenNeuroDataset[]> {
-    const mod = await import("./connectors-bridge.ts");
-    return mod.searchOpenNeuro(query);
-  },
-
-  async listOpenNeuroDataset(id: string, prefix?: string): Promise<BridgeOpenNeuroListing> {
-    const mod = await import("./connectors-bridge.ts");
-    return mod.listOpenNeuroDataset(id, prefix);
-  },
-
-  async downloadOpenNeuroFile(
-    id: string,
-    relPath: string,
-    s3Key?: string,
-    onProgress?: (progress: BridgeConnectorProgress) => void,
-    registerCancel?: (cancel: () => void) => void,
-  ): Promise<string> {
-    const mod = await import("./connectors-bridge.ts");
-    return mod.downloadOpenNeuroFile(connectorsBridgeCtx, id, relPath, s3Key, onProgress, registerCancel);
-  },
-
-  publicS3Presets(): BridgePublicS3Preset[] {
-    return CURATED_S3_PRESETS.map((p) => ({ ...p }));
-  },
-
-  async listPublicS3(bucketUrl: string, prefix = ""): Promise<BridgePublicS3Listing> {
-    const mod = await import("./connectors-bridge.ts");
-    return mod.listPublicS3(bucketUrl, prefix);
-  },
-
-  async downloadPublicS3File(
-    bucketUrl: string,
-    key: string,
-    destPath?: string,
-    onProgress?: (progress: BridgeConnectorProgress) => void,
-    registerCancel?: (cancel: () => void) => void,
-  ): Promise<string> {
-    const mod = await import("./connectors-bridge.ts");
-    return mod.downloadPublicS3File(connectorsBridgeCtx, bucketUrl, key, destPath, onProgress, registerCancel);
-  },
-
-  async planBidsSubset(
-    items: BridgeBidsListingItem[],
-    truncated: boolean,
-    filter: BridgeBidsSubsetFilter = {},
-  ): Promise<BridgeBidsSubsetPlan> {
-    const mod = await import("./connectors-bridge.ts");
-    return mod.planBidsSubset(items, truncated, filter);
-  },
-
-  async downloadBidsSubset(
-    request: BridgeBidsSubsetDownloadRequest,
-    onProgress?: (progress: BridgeBidsSubsetProgress) => void,
-    registerCancel?: (cancel: () => void) => void,
-  ): Promise<BridgeBidsSubsetDownloadResult> {
-    const mod = await import("./connectors-bridge.ts");
-    return mod.downloadBidsSubset(connectorsBridgeCtx, request, onProgress, registerCancel);
-  },
-
-  async searchZenodo(query: string): Promise<BridgeZenodoRecord[]> {
-    const mod = await import("./connectors-bridge.ts");
-    return mod.searchZenodo(query);
-  },
-
-  async listZenodoRecord(recordId: string): Promise<BridgeZenodoListing> {
-    const mod = await import("./connectors-bridge.ts");
-    return mod.listZenodoRecord(recordId);
-  },
-
-  async downloadZenodoFile(
-    recordId: string,
-    filename: string,
-    downloadUrl: string,
-    onProgress?: (progress: BridgeConnectorProgress) => void,
-    registerCancel?: (cancel: () => void) => void,
-  ): Promise<string> {
-    const mod = await import("./connectors-bridge.ts");
-    return mod.downloadZenodoFile(connectorsBridgeCtx, recordId, filename, downloadUrl, onProgress, registerCancel);
-  },
-
-  async inspectLocalBids(dirPath: string): Promise<BridgeBidsInspection> {
-    const mod = await import("./connectors-bridge.ts");
-    return mod.inspectLocalBids(connectorsBridgeCtx, dirPath);
   },
 
   subscribeCrosshair(listener: (msg: BridgeCrosshairSyncMessage) => void): () => void {
@@ -880,91 +352,11 @@ const bridge: NeurodeskBridge = {
     }
   },
 
-  async loadToolDescriptors(): Promise<BridgeToolDescriptor[]> {
-    const rt = await loadToolRuntime();
-    return rt.TOOL_DESCRIPTORS.map((d) => structuredClone(d) as BridgeToolDescriptor);
+  async startKernel(build: string, cwd: string): Promise<BridgeKernelHandle> {
+    return (await getSessionsBridge()).startKernel(build, cwd);
   },
 
-  toolDescriptors(): BridgeToolDescriptor[] {
-    const rt = requireLoadedToolRuntime();
-    return rt.TOOL_DESCRIPTORS.map((d) => structuredClone(d) as BridgeToolDescriptor);
-  },
-
-  buildToolArgv(idOrName: string, values: Values): string[] {
-    const rt = requireLoadedToolRuntime();
-    const descriptor = rt.findToolDescriptor(idOrName);
-    if (!descriptor) throw new Error(`Unknown tool descriptor "${idOrName}".`);
-    return rt.buildArgv(descriptor, values);
-  },
-
-  resolveToolOutputs(idOrName: string, values: Values): BridgeResolvedOutput[] {
-    const rt = requireLoadedToolRuntime();
-    const descriptor = rt.findToolDescriptor(idOrName);
-    if (!descriptor) throw new Error(`Unknown tool descriptor "${idOrName}".`);
-    return rt.resolveOutputs(descriptor, values);
-  },
-
-  async runToolDescriptor(
-    idOrName: string,
-    values: Values,
-    onOutput?: (text: string) => void,
-    registerCancel?: (cancel: () => void) => void,
-    options?: { stageOutputs?: boolean },
-  ): Promise<BridgeToolRunResult> {
-    const { executeToolDescriptor } = await import("./tool-runner.ts");
-    return executeToolDescriptor(
-      {
-        workspace,
-        loadToolRuntime,
-        normalizePath,
-        ensureParentDirs,
-        stableDirMtime,
-        trackBusyPath,
-        statPath: (p) => bridge.stat(p),
-        resolveBuild,
-        ensureRuntime,
-      },
-      idOrName,
-      values,
-      onOutput,
-      registerCancel,
-      options,
-    );
-  },
-
-  tutorials(): BridgeTutorial[] {
-    return TUTORIALS.map((t) => ({ ...t }));
-  },
-
-  installTutorial(id: string): Promise<string> {
-    return installTutorialNotebook(workspace, id);
-  },
-
-  shareUrl(params: {
-    container?: string;
-    notebook?: string;
-    data?: string;
-    repo?: string;
-    pipeline?: string;
-    pipelineFragment?: string;
-  }): string {
-    const url = new URL("./jupyter.html", location.href);
-    url.search = "";
-    url.hash = "";
-    if (params.container?.trim()) url.searchParams.set("container", params.container.trim());
-    if (params.notebook?.trim()) url.searchParams.set("notebook", params.notebook.trim());
-    if (params.data?.trim()) url.searchParams.set("data", params.data.trim());
-    if (params.repo?.trim()) url.searchParams.set("repo", params.repo.trim());
-    if (params.pipeline?.trim()) url.searchParams.set("pipeline", params.pipeline.trim());
-    if (params.pipelineFragment?.trim()) url.hash = `pipeline=${params.pipelineFragment.trim()}`;
-    return url.href;
-  },
-
-  startKernel(build: string, cwd: string): Promise<BridgeKernelHandle> {
-    return sessionsBridge.startKernel(build, cwd);
-  },
-
-  startTerminal(
+  async startTerminal(
     cols: number,
     rows: number,
     cwd: string,
@@ -972,7 +364,7 @@ const bridge: NeurodeskBridge = {
     onExit: (code: number | null) => void,
     isCancelled?: () => boolean,
   ): Promise<BridgeTerminalHandle> {
-    return sessionsBridge.startTerminal(cols, rows, cwd, onData, onExit, isCancelled);
+    return (await getSessionsBridge()).startTerminal(cols, rows, cwd, onData, onExit, isCancelled);
   },
 
   displayAvailable(): boolean {
@@ -984,29 +376,11 @@ const bridge: NeurodeskBridge = {
   },
 
   async listGuiApps(build?: string): Promise<BridgeGuiApp[]> {
-    if (mockGuiState) {
-      const target = build?.trim();
-      if (!target) return mockGuiState.apps.map((a) => ({ ...a }));
-      return mockGuiState.apps
-        .filter((a) => a.build === target || a.tool === target)
-        .map((a) => ({ ...a }));
-    }
-    const run = await ensureRuntime();
-    const [apps, tools, { discoverGuiApps }] = await Promise.all([
-      ensureAppsInfo(run),
-      catalog ? Promise.resolve(catalog) : run.tools(),
-      import("./runtime-host.ts"),
-    ]);
-    if (!catalog) populateCatalog(tools);
-    return discoverGuiApps(apps, tools, build);
+    return (await loadGuiBridge()).listGuiApps(guiBridgeCtx, build);
   },
 
   async prepareGuiFile(wsPath: string): Promise<BridgeGuiFileBinding> {
-    if (!displayWanted) {
-      throw new Error("Display is disabled for this session (remove ?gui=0 to enable X11).");
-    }
-    const { resolveGuiGuestFileArg } = await import("./runtime-host.ts");
-    return await resolveGuiGuestFileArg(workspace, wsPath, localMounts);
+    return (await loadGuiBridge()).prepareGuiFile(guiBridgeCtx, wsPath);
   },
 
   async openInGuiApp(
@@ -1014,57 +388,11 @@ const bridge: NeurodeskBridge = {
     app?: Pick<BridgeGuiApp, "build" | "exec" | "label" | "tool">,
     binding?: BridgeGuiFileBinding,
   ): Promise<BridgeOpenGuiAppResult> {
-    if (!displayWanted) {
-      throw new Error("Display is disabled for this session (remove ?gui=0 to enable X11).");
-    }
-    const { buildGuiFileLaunchGuards, defaultGuiAppForFile, resolveGuiGuestFileArg } = await import("./runtime-host.ts");
-    const fresh = await resolveGuiGuestFileArg(workspace, wsPath, localMounts);
-    const { cleanPath, guestPath, launchOptions, revalidateFile } = buildGuiFileLaunchGuards({
-      workspace,
-      localMounts,
-      rawPath: wsPath,
-      fresh,
-      binding,
-    });
-
-    let chosen: BridgeGuiApp | undefined;
-    if (app) {
-      if (!app.build?.trim() || !app.exec?.trim()) {
-        throw new Error("Invalid GUI application selection.");
-      }
-      chosen = {
-        build: app.build.trim(),
-        tool: app.tool?.trim() || app.build.split("_")[0] || app.build.trim(),
-        label: app.label?.trim() || app.exec.trim(),
-        exec: app.exec.trim(),
-      };
-    } else {
-      const available = await bridge.listGuiApps();
-      chosen = defaultGuiAppForFile(available, cleanPath);
-      if (!chosen) {
-        throw new Error("No graphical applications are available in the CVMFS catalog.");
-      }
-    }
-
-    await revalidateFile();
-
-    if (mockGuiState) {
-      mockGuiState.launches.push({ build: chosen.build, exec: chosen.exec, args: [guestPath] });
-      return { started: true, app: chosen, guestPath };
-    }
-    const res = await displayBridge.launchGuiApp(chosen.build, chosen.exec, [guestPath], launchOptions);
-    return { started: res.started, app: chosen, guestPath };
+    return (await loadGuiBridge()).openInGuiApp(guiBridgeCtx, wsPath, app, binding);
   },
 
   async launchGuiApp(build: string, exec: string, args: string[] = []): Promise<{ started: boolean }> {
-    if (!displayWanted) {
-      throw new Error("Display is disabled for this session (remove ?gui=0 to enable X11).");
-    }
-    if (mockGuiState) {
-      mockGuiState.launches.push({ build, exec, args: [...args] });
-      return { started: true };
-    }
-    return await displayBridge.launchGuiApp(build, exec, args);
+    return (await loadGuiBridge()).launchGuiApp(guiBridgeCtx, build, exec, args);
   },
 
   stopDisplay(): Promise<void> {
@@ -1084,81 +412,31 @@ declare global {
 
 window.__neurodesk = bridge;
 
-renderInitialSelect();
-
-containerSelect.addEventListener("change", () => {
-  if (containerSelect.value === LOAD_CATALOG_VALUE) {
-    containerSelect.disabled = true;
-    void ensureRuntime().catch(() => {}).finally(() => {
-      containerSelect.disabled = false;
-      if (!catalog) renderInitialSelect();
-      focusFrame();
-    });
-    return;
-  }
-  selectedContainer = containerSelect.value;
-  focusFrame();
-});
-
-if (localMounts.capability === "none") {
-  mountButton.disabled = true;
-  mountButton.title = "Mounting local folders is unavailable in this browser";
-} else if (localMounts.capability === "file-list") {
-  mountButton.title = "Mount a local BIDS folder (read-only snapshot; nothing is uploaded)";
-} else {
-  mountButton.title = "Mount a local BIDS folder into /data (read-only by default; zero-copy browse)";
-}
-
-mountButton.addEventListener("click", async () => {
-  try {
-    const mounted = await bridge.mountLocalFolder("read");
-    if (mounted) {
-      const modeLabel = mounted.kind === "file-list" ? "read-only snapshot" : "read-only";
-      const annexNote = mounted.hasGitAnnex ? " (git-annex detected: symlinked payloads unavailable via browser API)" : "";
-      setRuntimeStatus(`Mounted /data/${mounted.name} (${modeLabel})${annexNote}`, "ready");
-    }
-  } catch (error) {
-    if (!(error instanceof DOMException && error.name === "AbortError")) {
-      setRuntimeStatus(`Mount failed: ${errorText(error)}`, "failed");
-    }
-  } finally {
-    focusFrame();
-  }
-});
-
-exportButton.addEventListener("click", () => {
-  exportButton.disabled = true;
-  void import("./export.ts")
-    .then(({ exportWorkspaceArchive }) => exportWorkspaceArchive(workspace))
-    .catch((error) => setRuntimeStatus(`Export failed: ${errorText(error)}`, "failed"))
-    .finally(() => {
-      exportButton.disabled = false;
-      focusFrame();
-    });
-});
-
-// Keep the header toggle disabled until initOnStartup() finishes restoring/locking.
-persistCheckbox.disabled = true;
-if (!isOpfsSupported()) {
-  persistCheckbox.title = "Origin Private File System (OPFS) is unavailable in this browser";
-} else {
-  persistCheckbox.addEventListener("change", () => {
-    const want = persistCheckbox.checked;
-    persistCheckbox.disabled = true;
-    void bridge.setPersistData(want)
-      .catch((error) => {
-        setRuntimeStatus(`Persistence toggle failed: ${errorText(error)}`, "failed");
-        syncPersistUi();
-      })
-      .finally(() => {
-        persistCheckbox.disabled = false;
-        focusFrame();
-      });
-  });
-}
-
-stopVmButton.addEventListener("click", () => {
-  void stopRuntime().finally(focusFrame);
+headerUi = mountJupyterHeader({
+  elements: {
+    containerSelect: $<HTMLSelectElement>("#container-select"),
+    mountButton: $<HTMLButtonElement>("#mount-folder"),
+    exportButton: $<HTMLButtonElement>("#export-workspace"),
+    persistCheckbox,
+    workspaceNoteEl: $("#workspace-note"),
+    trafficEl: $("#traffic"),
+    runtimeEl,
+    stopVmButton,
+  },
+  workspace,
+  opfs,
+  localMounts,
+  getSelectedContainer: () => session.selectedContainer,
+  setSelectedContainer: (id) => {
+    session.selectedContainer = id;
+  },
+  hasCatalog: () => Boolean(session.catalog),
+  ensureRuntime: () => session.ensureRuntime(),
+  stopRuntime: () => session.stopRuntime(),
+  mountLocalFolder: () => bridge.mountLocalFolder("read"),
+  setPersistData: (want) => bridge.setPersistData(want),
+  focusFrame,
+  errorText,
 });
 
 async function start(): Promise<void> {
@@ -1188,7 +466,7 @@ async function start(): Promise<void> {
   });
   sweepStaleWorkspaceDirs(workspace);
   if (isOpfsSupported()) persistCheckbox.disabled = false;
-  syncPersistUi();
+  headerUi?.syncPersistUi();
   // Restore remembered local folder handles AFTER OPFS restore so preferred aliases
   // never collide with persisted /data directories. Uses queryPermission() only (no prompts).
   await localMounts.restore().catch(() => {});
@@ -1197,12 +475,17 @@ async function start(): Promise<void> {
   if (location.search || location.hash) {
     try {
       const { bootstrapFromUrl } = await import("./bootstrap.ts");
-      const outcome = await bootstrapFromUrl(location.search, workspace, (msg) => {
-        loadingEl.textContent = msg;
-      }, location.hash);
+      const outcome = await bootstrapFromUrl(
+        location.search,
+        workspace,
+        (msg) => {
+          loadingEl.textContent = msg;
+        },
+        location.hash,
+      );
       if (outcome.container) {
-        selectedContainer = outcome.container;
-        renderInitialSelect();
+        session.selectedContainer = outcome.container;
+        headerUi?.renderInitialSelect(outcome.container);
       }
       openPath = outcome.openPath;
       if (outcome.pendingPipeline) {
@@ -1210,12 +493,12 @@ async function start(): Promise<void> {
       }
       if (outcome.warnings.length) {
         console.warn("[neurodesk bootstrap]", outcome.warnings.join("; "));
-        setRuntimeStatus(`Bootstrap warning: ${outcome.warnings[0]}`, "failed");
+        headerUi?.setRuntimeStatus(`Bootstrap warning: ${outcome.warnings[0]}`, "failed");
       }
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
+      const msg = errorText(err);
       console.warn("[neurodesk bootstrap]", err);
-      setRuntimeStatus(`Bootstrap failed: ${msg}`, "failed");
+      headerUi?.setRuntimeStatus(`Bootstrap failed: ${msg}`, "failed");
     }
   }
 

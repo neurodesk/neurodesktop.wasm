@@ -1,0 +1,141 @@
+import type {
+  BridgeArchiveSaveProgress,
+  BridgeBudgetResult,
+  BridgeCacheBudgetPreset,
+  BridgeContainerSourceMode,
+  BridgeNiimathQuickOpId,
+  BridgeNiimathQuickOpResult,
+  BridgePruneResult,
+  BridgeRemoveArchiveResult,
+  BridgeSavedArchive,
+  BridgeStorageSummary,
+  BridgeWorkspaceUsageSummary,
+} from "../../jupyter/src/bridge.ts";
+import type { ArchiveLibrary } from "../archives/library.ts";
+import type { StorageBridgeContext } from "./storage-bridge.ts";
+
+const loadStorageBridge = () => import("./storage-bridge.ts");
+
+export interface JupyterStorageSliceDeps {
+  ctx: StorageBridgeContext;
+  peekArchiveLibrary: () => ArchiveLibrary | undefined;
+  trackBusyPath: (path: string) => () => void;
+}
+
+/**
+ * Storage, OPFS, cache, archive, diagnostics, and niimath quick-op slice of `NeurodeskBridge`.
+ * Hoists a single dynamic loader for `./storage-bridge.ts` to keep `jupyter.html`'s static
+ * entry chunk lean while preserving synchronous archive cancellation and lock checks.
+ */
+export function createJupyterStorageSlice(deps: JupyterStorageSliceDeps) {
+  const { ctx, peekArchiveLibrary, trackBusyPath } = deps;
+  return {
+    async diagnostics() {
+      return (await loadStorageBridge()).runDiagnostics(ctx);
+    },
+
+    async storageInfo(): Promise<BridgeStorageSummary> {
+      return (await loadStorageBridge()).storageInfo(ctx);
+    },
+
+    async probeOpfsLockStatus(): Promise<{ opfsState: BridgeStorageSummary["opfsState"]; writerLockAvailable: boolean }> {
+      const writerLockAvailable = ctx.opfs.state() === "readonly"
+        ? await ctx.opfs.probeWriterLockAvailable()
+        : false;
+      return { opfsState: ctx.opfs.state(), writerLockAvailable };
+    },
+
+    async workspaceUsage(): Promise<BridgeWorkspaceUsageSummary> {
+      return (await loadStorageBridge()).workspaceUsage(ctx);
+    },
+
+    async deleteWorkspaceEntry(
+      path: string,
+      expectedBytes: number,
+      expectedMtimeMs: number,
+    ): Promise<{ deleted: boolean; path: string; freedBytes: number }> {
+      return (await loadStorageBridge()).deleteWorkspaceEntry(ctx, path, expectedBytes, expectedMtimeMs);
+    },
+
+    async runNiimathQuickOp(
+      srcPath: string,
+      op: BridgeNiimathQuickOpId,
+    ): Promise<BridgeNiimathQuickOpResult> {
+      const { runNiimathQuickOp } = await import("./niimath-ops.ts");
+      const releaseBusy = trackBusyPath(srcPath);
+      try {
+        return await runNiimathQuickOp(ctx.workspace, srcPath, op, {
+          isReadonlyTab: ctx.opfs.isReadOnly(),
+        });
+      } finally {
+        releaseBusy();
+      }
+    },
+
+    async setPersistData(enabled: boolean): Promise<BridgeStorageSummary> {
+      return (await loadStorageBridge()).setPersistData(ctx, enabled);
+    },
+
+    async flushPersistData(): Promise<void> {
+      const res = await ctx.opfs.flushNow();
+      if (!res.ok) {
+        throw new Error(res.error || "Failed to flush /data changes to OPFS.");
+      }
+    },
+
+    async clearOpfsData(): Promise<BridgeStorageSummary> {
+      return (await loadStorageBridge()).clearOpfsData(ctx);
+    },
+
+    async clearCvmfsCache(): Promise<BridgeStorageSummary> {
+      return (await loadStorageBridge()).clearCvmfsCache(ctx);
+    },
+
+    async clearArchiveRanges(): Promise<BridgeStorageSummary> {
+      return (await loadStorageBridge()).clearArchiveRanges(ctx);
+    },
+
+    async clearMlCache(): Promise<BridgeStorageSummary> {
+      return (await loadStorageBridge()).clearMlCache(ctx);
+    },
+
+    async clearPyodideCache(): Promise<BridgeStorageSummary> {
+      return (await loadStorageBridge()).clearPyodideCache(ctx);
+    },
+
+    async setCvmfsBudget(preset: BridgeCacheBudgetPreset): Promise<BridgeBudgetResult> {
+      return (await loadStorageBridge()).setCvmfsBudget(ctx, preset);
+    },
+
+    async setContainerSource(mode: BridgeContainerSourceMode): Promise<BridgeStorageSummary> {
+      return (await loadStorageBridge()).setContainerSource(ctx, mode);
+    },
+
+    async pruneCvmfsCache(): Promise<BridgePruneResult> {
+      return (await loadStorageBridge()).pruneCvmfsCache(ctx);
+    },
+
+    async listSavedArchives(): Promise<BridgeSavedArchive[]> {
+      return (await loadStorageBridge()).listSavedArchives(ctx);
+    },
+
+    async saveArchive(
+      build: string,
+      onProgress?: (event: BridgeArchiveSaveProgress) => void,
+    ): Promise<{ build: string; size: number }> {
+      return (await loadStorageBridge()).saveArchive(ctx, build, onProgress);
+    },
+
+    cancelArchiveSave(build: string): boolean {
+      return peekArchiveLibrary()?.cancelSave(build) ?? false;
+    },
+
+    async removeArchive(build: string): Promise<BridgeRemoveArchiveResult> {
+      return (await loadStorageBridge()).removeArchive(ctx, build);
+    },
+
+    canDeleteArchives(): boolean {
+      return typeof navigator !== "undefined" && typeof navigator.locks?.request === "function";
+    },
+  };
+}

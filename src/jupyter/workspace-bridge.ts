@@ -261,13 +261,11 @@ export function createWorkspaceBridge(options: {
     },
 
     async planCopyFromMount(sourcePath: string, destDir?: string): Promise<BridgeCopyToWorkspacePlan> {
-      const { planCopyToWorkspace } = await import("../storage/mount-transfer.ts");
-      return await planCopyToWorkspace(workspace, sourcePath, { destDir, localMounts });
+      return await (await loadMountTransfer()).planCopyToWorkspace(workspace, sourcePath, { destDir, localMounts });
     },
 
     async commitCopyFromMount(plan: BridgeCopyToWorkspacePlan): Promise<BridgeCopyToWorkspaceResult> {
-      const { commitCopyToWorkspace } = await import("../storage/mount-transfer.ts");
-      const res = await commitCopyToWorkspace(workspace, plan, { localMounts });
+      const res = await (await loadMountTransfer()).commitCopyToWorkspace(workspace, plan, { localMounts });
       dirMtimes.stable(res.destRoot, Date.now());
       return res;
     },
@@ -277,16 +275,16 @@ export function createWorkspaceBridge(options: {
       mountName: string,
       targetSubdir?: string,
     ): Promise<BridgeWriteBackPlan> {
-      const { planWriteBack } = await import("../storage/mount-transfer.ts");
-      return await planWriteBack(workspace, localMounts, sourcePath, mountName, targetSubdir);
+      return await (await loadMountTransfer()).planWriteBack(workspace, localMounts, sourcePath, mountName, targetSubdir);
     },
 
     async commitExportToMount(
       plan: BridgeWriteBackPlan,
       conflictPolicy: "skip" | "overwrite" = "skip",
     ): Promise<BridgeWriteBackResult> {
-      const { commitWriteBack } = await import("../storage/mount-transfer.ts");
-      return await commitWriteBack(workspace, localMounts, plan, { conflictPolicy });
+      return await (await loadMountTransfer()).commitWriteBack(workspace, localMounts, plan, { conflictPolicy });
     },
   };
 }
+
+const loadMountTransfer = () => import("../storage/mount-transfer.ts");
