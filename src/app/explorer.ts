@@ -279,7 +279,7 @@ export class Explorer {
     if (entry) {
       if (!entry.dir) {
         items.unshift(["Open", "Enter", () => this.actions.open(entry.path)], ["Edit as text", "", () => this.actions.open(entry.path, true)]);
-        if (this.actions.openInGuiApp && (!this.actions.canOpenInGuiApp || this.actions.canOpenInGuiApp(entry.path))) {
+        if (!entry.symlink && this.actions.openInGuiApp && (!this.actions.canOpenInGuiApp || this.actions.canOpenInGuiApp(entry.path))) {
           items.splice(2, 0, ["Open in GUI App…", "", () => this.actions.openInGuiApp!(entry.path)]);
         }
         items.push(["Download", "", () => void this.download(entry)]);

@@ -1019,7 +1019,7 @@ const bridge: NeurodeskBridge = {
     }
     const { buildGuiFileLaunchGuards, defaultGuiAppForFile, resolveGuiGuestFileArg } = await import("./runtime-host.ts");
     const fresh = await resolveGuiGuestFileArg(workspace, wsPath, localMounts);
-    const { cleanPath, guestPath, assertFileBinding, revalidateFile } = await buildGuiFileLaunchGuards({
+    const { cleanPath, guestPath, launchOptions, revalidateFile } = buildGuiFileLaunchGuards({
       workspace,
       localMounts,
       rawPath: wsPath,
@@ -1052,11 +1052,7 @@ const bridge: NeurodeskBridge = {
       mockGuiState.launches.push({ build: chosen.build, exec: chosen.exec, args: [guestPath] });
       return { started: true, app: chosen, guestPath };
     }
-    const res = await displayBridge.launchGuiApp(chosen.build, chosen.exec, [guestPath], {
-      beforeSpawn: revalidateFile,
-      assertReady: assertFileBinding,
-      afterSpawn: revalidateFile,
-    });
+    const res = await displayBridge.launchGuiApp(chosen.build, chosen.exec, [guestPath], launchOptions);
     return { started: res.started, app: chosen, guestPath };
   },
 

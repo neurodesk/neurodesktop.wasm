@@ -42,7 +42,7 @@ jobs:
           cache-dependency-path: |
             package-lock.json
             jupyter/package-lock.json
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
           cache: pip
@@ -62,7 +62,7 @@ jobs:
           npm run smoke:eeg
           python scripts/check-e2e-shards.py
       - name: Cache lmLite self-hosted ML assets
-        uses: actions/cache@v4
+        uses: actions/cache@v5
         with:
           path: jupyter/.cache/lmlite
           key: lmlite-assets-${{ hashFiles('scripts/lmlite-assets.json') }}
@@ -73,7 +73,7 @@ jobs:
           node scripts/check-bundles.mjs
           tar -cf ci-dist.tar -C dist .
       - name: Upload built dist tarball for E2E shards
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: ci-dist
           path: ci-dist.tar
@@ -95,7 +95,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Download built dist tarball
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v7
         with:
           name: ci-dist
           path: ci-artifact
@@ -120,7 +120,7 @@ jobs:
             "--junitxml=test-artifacts/smoke-${{ matrix.shard }}/junit.xml"
       - name: Upload failure trace and logs
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: smoke-fast-${{ matrix.shard }}-artifacts
           path: test-artifacts/smoke-${{ matrix.shard }}
@@ -160,7 +160,7 @@ jobs:
           cache-dependency-path: |
             package-lock.json
             jupyter/package-lock.json
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
           cache: pip
@@ -172,14 +172,14 @@ jobs:
           pip install --retries 5 --timeout 30 -r jupyter/requirements.txt "playwright==${PLAYWRIGHT_VERSION}" "pytest==${PYTEST_VERSION}"
       - name: Cache Playwright Chromium
         id: pw-cache
-        uses: actions/cache@v4
+        uses: actions/cache@v5
         with:
           path: ~/.cache/ms-playwright
           key: playwright-${{ runner.os }}-${{ runner.arch }}-${{ env.PLAYWRIGHT_VERSION }}
       - name: Install Playwright Chromium
         run: bash scripts/ci/ensure-playwright-chromium.sh --cache-hit "${{ steps.pw-cache.outputs.cache-hit }}"
       - name: Cache lmLite self-hosted ML assets
-        uses: actions/cache@v4
+        uses: actions/cache@v5
         with:
           path: jupyter/.cache/lmlite
           key: lmlite-assets-${{ hashFiles('scripts/lmlite-assets.json') }}
@@ -197,7 +197,7 @@ jobs:
           python scripts/smoke-jupyter.py --trace-dir test-artifacts/smoke-live
       - name: Upload failure trace and logs
         if: failure()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: smoke-live-vm-artifacts
           path: test-artifacts/smoke-live

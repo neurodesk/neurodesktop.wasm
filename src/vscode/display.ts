@@ -1,10 +1,18 @@
 import * as vscode from "vscode";
 import { createDisplayBridge, type DisplayBridgeController } from "../app/display-bridge.ts";
 import type { Workspace } from "../app/files.ts";
-import type { Build, ContainerRuntime } from "../container/runtime.ts";
+import type { GuiFileBinding } from "../app/gui-file-binding.ts";
+import type { Build, ContainerRuntime, LaunchOptions } from "../container/runtime.ts";
 import type { LazyLocalMounts } from "../storage/local-mounts-lazy.ts";
 import type { Catalogue } from "./containers.ts";
 import { workspaceRelPathFromUri } from "./local-folders.ts";
+
+export interface VsCodeGuiAppCandidate {
+  build: string;
+  tool: string;
+  label: string;
+  exec: string;
+}
 
 export interface VsCodeDisplayOptions {
   displayWanted: boolean;
@@ -21,6 +29,11 @@ export interface VsCodeDisplayOptions {
 export interface VsCodeDisplayHandle {
   bridge: DisplayBridgeController;
   isHostLoaded: () => boolean;
+  /** Loopback `?e2e=1` seam to seed GUI candidates and capture UI-driven launches without booting Linux. */
+  setMockGuiApps: (
+    apps: VsCodeGuiAppCandidate[] | undefined,
+    onLaunch?: (candidate: VsCodeGuiAppCandidate, args: string[]) => void,
+  ) => void;
 }
 
 interface TreeArg {
@@ -132,100 +145,61 @@ export function registerVsCodeDisplay(options: VsCodeDisplayOptions): VsCodeDisp
     }
   });
 
+  let mockGuiOverride:
+    | { apps: VsCodeGuiAppCandidate[]; onLaunch: (candidate: VsCodeGuiAppCandidate, args: string[]) => void }
+    | undefined;
+
   vscode.commands.registerCommand("neurodesk.openInGuiApp", async (arg?: vscode.Uri | TreeArg) => {
     if (!displayWanted) {
       void vscode.window.showErrorMessage("GUI Display is disabled for this session (remove ?gui=0 to enable X11).");
       return;
     }
     try {
-      let relPath: string | undefined;
-      let guestPath: string | undefined;
-      let boundMountRoot: string | undefined;
-      let boundMountId: number | undefined;
-      let boundMemoryIno: number | bigint | undefined;
-      let boundFileSize: number | undefined;
-      let boundFileMtimeMs: number | undefined;
+      let fileBinding: GuiFileBinding | undefined;
       let scopedBuild: Build | undefined;
 
-      const { defaultGuiAppForFile, guestPathFor, guiApps } = await import("../app/gui-apps.ts");
+      const [{ defaultGuiAppForFile, guiApps }, { buildGuiFileLaunchGuards, resolveGuiFileBinding }] = await Promise.all([
+        import("../app/gui-apps.ts"),
+        import("../app/gui-file-binding.ts"),
+      ]);
 
       if (arg instanceof vscode.Uri) {
-        relPath = workspaceRelPathFromUri(arg);
-        guestPath = guestPathFor(relPath);
-        const rootSeg = relPath.split("/")[0] ?? "";
-        // Capture mount / in-memory identity BEFORE awaiting `workspace.stat`.
-        // Note: browser FSAA does not expose OS inodes (`isSameEntry` compares path only),
-        // so mounted-file revalidation checks `mountId`, regular-file type, `size`, and `mtimeMs`.
-        const mount = localMounts.get(rootSeg);
-        if (mount) {
-          boundMountRoot = rootSeg;
-          boundMountId = mount.mountId;
-        } else {
-          boundMemoryIno = workspace.memory.stat(`/${relPath}`)?.ino;
-        }
-        let st: { type: string; ino?: number | bigint; size?: number; mtimeMs?: number };
-        try {
-          st = await workspace.stat(relPath);
-        } catch (err) {
-          const code = err && typeof err === "object" ? (err as { code?: string; name?: string }).code : undefined;
-          const name = err instanceof Error ? err.name : undefined;
-          if (code === "ENOENT" || name === "NotFoundError") {
-            throw new Error(`File "/data/${relPath}" was not found in the workspace.`);
-          }
-          throw err;
-        }
-        if (st.type === "dir") {
-          throw new Error(`Cannot open directory "/data/${relPath}" in a GUI app; select a regular file.`);
-        }
-        if (st.type !== "file") {
-          throw new Error(`Refusing to open non-regular entry "/data/${relPath}" (${st.type}) in a GUI app.`);
-        }
-        boundFileSize = st.size;
-        boundFileMtimeMs = st.mtimeMs;
-        // Re-verify identity immediately after stat to reject races during the stat await.
-        if (boundMountRoot !== undefined && boundMountId !== undefined) {
-          const postMount = localMounts.get(boundMountRoot);
-          if (!postMount || postMount.mountId !== boundMountId) {
-            throw new Error(`Local folder "${boundMountRoot}" changed or was unmounted during GUI file validation.`);
-          }
-        } else {
-          if (workspace.folders.has(rootSeg)) {
-            throw new Error(`Workspace path "/data/${relPath}" is now shadowed by a mounted local folder.`);
-          }
-          const postMem = workspace.memory.stat(`/${relPath}`);
-          if (!postMem || postMem.type !== "file") {
-            throw new Error(`File "/data/${relPath}" changed during GUI file validation; please retry.`);
-          }
-          if (postMem.ino !== undefined && postMem.ino !== boundMemoryIno) {
-            throw new Error(`File "/data/${relPath}" was replaced during GUI file validation; please retry.`);
-          }
-        }
+        const relPath = workspaceRelPathFromUri(arg);
+        fileBinding = await resolveGuiFileBinding(workspace, relPath, localMounts);
       } else if (arg && typeof arg === "object") {
         if (arg.kind === "build" && arg.build) scopedBuild = arg.build;
         else if (arg.kind === "tool" && arg.builds?.[0]) scopedBuild = arg.builds[0];
       }
 
-      if (noboot) {
+      const activeMock = mockGuiOverride;
+      if (noboot && !activeMock) {
         throw new Error("Container runtime is paused (?noboot=1). Remove ?noboot=1 to discover and launch GUI apps.");
       }
 
-      const { tools, apps } = await catalogue;
-      const candidates: Array<{ build: string; tool: string; label: string; exec: string }> = [];
-      if (scopedBuild) {
-        for (const entry of guiApps(apps, scopedBuild.tool, scopedBuild.id)) {
-          candidates.push({ build: scopedBuild.id, tool: scopedBuild.tool, label: entry.label, exec: entry.exec });
-        }
+      const candidates: VsCodeGuiAppCandidate[] = [];
+      if (activeMock) {
+        const list = scopedBuild
+          ? activeMock.apps.filter((c) => c.build === scopedBuild!.id || c.tool === scopedBuild!.tool)
+          : activeMock.apps;
+        candidates.push(...list.map((c) => ({ ...c })));
       } else {
-        for (const [tool, builds] of tools) {
-          const newest = builds[0];
-          if (!newest) continue;
-          for (const entry of guiApps(apps, tool, newest.id)) {
-            candidates.push({ build: newest.id, tool, label: entry.label, exec: entry.exec });
+        const { tools, apps } = await catalogue;
+        if (scopedBuild) {
+          for (const entry of guiApps(apps, scopedBuild.tool, scopedBuild.id)) {
+            candidates.push({ build: scopedBuild.id, tool: scopedBuild.tool, label: entry.label, exec: entry.exec });
           }
+        } else {
+          for (const [tool, builds] of tools) {
+            const newest = builds[0];
+            if (!newest) continue;
+            for (const entry of guiApps(apps, tool, newest.id)) {
+              candidates.push({ build: newest.id, tool, label: entry.label, exec: entry.exec });
+            }
+          }
+          candidates.sort(
+            (a, b) => a.label.localeCompare(b.label, undefined, { sensitivity: "base" }) || a.build.localeCompare(b.build),
+          );
         }
-        candidates.sort(
-          (a, b) => a.label.localeCompare(b.label, undefined, { sensitivity: "base" }) || a.build.localeCompare(b.build),
-        );
       }
 
       if (!candidates.length) {
@@ -239,7 +213,7 @@ export function registerVsCodeDisplay(options: VsCodeDisplayOptions): VsCodeDisp
 
       let chosen = candidates[0];
       if (candidates.length > 1) {
-        const preferred = relPath ? defaultGuiAppForFile(candidates, relPath) : undefined;
+        const preferred = fileBinding ? defaultGuiAppForFile(candidates, fileBinding.wsPath) : undefined;
         const ordered = preferred
           ? [preferred, ...candidates.filter((c) => c !== preferred)]
           : candidates;
@@ -251,7 +225,7 @@ export function registerVsCodeDisplay(options: VsCodeDisplayOptions): VsCodeDisp
             candidate: c,
           })),
           {
-            title: relPath ? `Open /data/${relPath} in GUI App` : "Launch GUI App",
+            title: fileBinding ? `Open /data/${fileBinding.wsPath} in GUI App` : "Launch GUI App",
             placeHolder: "Select a graphical container application",
             matchOnDescription: true,
           },
@@ -260,67 +234,28 @@ export function registerVsCodeDisplay(options: VsCodeDisplayOptions): VsCodeDisp
         chosen = picked.candidate;
       }
 
-      const targetRel = relPath;
-      const assertFileBinding = targetRel
-        ? () => {
-            const rootSeg = targetRel.split("/")[0] ?? "";
-            if (boundMountRoot !== undefined && boundMountId !== undefined) {
-              const currentMount = localMounts.get(boundMountRoot);
-              if (!currentMount || currentMount.mountId !== boundMountId) {
-                throw new Error(`Local folder "${boundMountRoot}" changed or was unmounted before GUI launch.`);
-              }
-            } else {
-              if (workspace.folders.has(rootSeg)) {
-                throw new Error(`Workspace path "/data/${targetRel}" is now shadowed by a mounted local folder.`);
-              }
-              const st = workspace.memory.stat(`/${targetRel}`);
-              if (!st) {
-                throw new Error(`File "/data/${targetRel}" is no longer present in the workspace.`);
-              }
-              if (st.type !== "file") {
-                throw new Error(`Refusing to open non-regular entry "/data/${targetRel}" (${st.type}) in a GUI app.`);
-              }
-              if (st.ino !== undefined && st.ino !== boundMemoryIno) {
-                throw new Error(`File "/data/${targetRel}" was replaced before GUI launch; please retry.`);
-              }
-            }
-          }
-        : undefined;
-
-      const revalidateFile = targetRel
-        ? async () => {
-            assertFileBinding?.();
-            const st = await workspace.stat(targetRel).catch(() => undefined);
-            if (!st) {
-              throw new Error(`File "/data/${targetRel}" is no longer present in the workspace.`);
-            }
-            if (st.type !== "file") {
-              throw new Error(`Refusing to open non-regular entry "/data/${targetRel}" (${st.type}) in a GUI app.`);
-            }
-            if (
-              (boundFileSize !== undefined && (st.size ?? 0) !== boundFileSize) ||
-              (boundFileMtimeMs !== undefined &&
-                st.mtimeMs !== undefined &&
-                Math.trunc(st.mtimeMs) !== Math.trunc(boundFileMtimeMs))
-            ) {
-              throw new Error(`File "/data/${targetRel}" changed or was replaced before GUI launch; please retry.`);
-            }
-            assertFileBinding?.();
-          }
-        : undefined;
-
-      if (revalidateFile) {
-        await revalidateFile();
+      let guestArgs: string[] = [];
+      let launchOptions: LaunchOptions | undefined;
+      if (fileBinding) {
+        const fresh = await resolveGuiFileBinding(workspace, fileBinding.wsPath, localMounts);
+        const guards = buildGuiFileLaunchGuards({
+          workspace,
+          localMounts,
+          rawPath: fileBinding.wsPath,
+          fresh,
+          binding: fileBinding,
+        });
+        await guards.revalidateFile();
+        guestArgs = [guards.guestPath];
+        launchOptions = guards.launchOptions;
       }
 
-      await displayBridge.launchGuiApp(
-        chosen.build,
-        chosen.exec,
-        guestPath ? [guestPath] : [],
-        revalidateFile || assertFileBinding
-          ? { beforeSpawn: revalidateFile, assertReady: assertFileBinding, afterSpawn: revalidateFile }
-          : undefined,
-      );
+      if (activeMock) {
+        activeMock.onLaunch(chosen, guestArgs);
+        return;
+      }
+
+      await displayBridge.launchGuiApp(chosen.build, chosen.exec, guestArgs, launchOptions);
     } catch (error) {
       if (!(error instanceof DOMException && error.name === "AbortError")) {
         void vscode.window.showErrorMessage(`GUI app launch failed: ${errorText(error)}`);
@@ -331,5 +266,8 @@ export function registerVsCodeDisplay(options: VsCodeDisplayOptions): VsCodeDisp
   return {
     bridge: displayBridge,
     isHostLoaded: () => displayBridge.isHostLoaded(),
+    setMockGuiApps: (apps, onLaunch) => {
+      mockGuiOverride = apps && onLaunch ? { apps: apps.map((a) => ({ ...a })), onLaunch } : undefined;
+    },
   };
 }

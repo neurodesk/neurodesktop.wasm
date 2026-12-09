@@ -3,12 +3,12 @@ import initSqlJs from "sql.js";
 import sqliteWasm from "sql.js/dist/sql-wasm.wasm?url";
 import type { WorkerKernel } from "unkernel/web";
 import { LocalMemoryFs } from "../storage/memory-fs.ts";
-import { LocalMounts } from "../storage/local-mounts.ts";
-import { ContainerRuntime, type Build, type RunResult } from "../container/runtime.ts";
+import { LazyLocalMounts } from "../storage/local-mounts-lazy.ts";
+import { ContainerRuntime, type Build, type LaunchOptions, type RunResult } from "../container/runtime.ts";
 import { Explorer } from "./explorer.ts";
 import { formatSize, Workspace } from "./files.ts";
 import { toolForm, toolForms, type ToolForm } from "./form.ts";
-import { defaultGuiAppForFile, guestPathFor, guiApps, parseArgv, type AppInfo, type GuiAppEntry } from "./gui-apps.ts";
+import { defaultGuiAppForFile, guiApps, parseArgv, type AppInfo, type GuiAppEntry } from "./gui-apps.ts";
 import { mountLocalFoldersPanel } from "./local-folders-panel.ts";
 import type { DisplayView } from "./display-tab.ts";
 import { bootContainerKernel } from "../container/boot.ts";
@@ -434,7 +434,13 @@ async function startDisplay(): Promise<void> {
   }
 }
 
-async function launchApp(build: string, label: string, exec: string, args: string[]): Promise<void> {
+async function launchApp(
+  build: string,
+  label: string,
+  exec: string,
+  args: string[],
+  launchOptions?: LaunchOptions,
+): Promise<void> {
   if (!runtime?.hasDisplay) return;
   const currentRuntime = runtime;
   const launchEpoch = currentRuntime.displayEpoch;
@@ -447,7 +453,7 @@ async function launchApp(build: string, label: string, exec: string, args: strin
     const x = await currentRuntime.xserver();
     if (currentRuntime.displayEpoch !== launchEpoch) return;
     view?.status(x.running ? `Starting ${label}…` : "Starting the X server…");
-    const started = currentRuntime.launch(build, exec, args);
+    const started = currentRuntime.launch(build, exec, args, launchOptions);
     const updateStartingStatus = () => {
       if (!settled && currentRuntime.displayEpoch === launchEpoch) {
         view?.status(
@@ -566,6 +572,56 @@ async function watchPorts(): Promise<void> {
 
 // Explorer.
 
+async function openFileInGuiApp(path: string): Promise<void> {
+  const mockOverride = mockGuiAppsOverride?.apps.length ? mockGuiAppsOverride : undefined;
+  let mockChosen: GuiAppEntry | undefined;
+  let currentRuntime: ContainerRuntime | undefined;
+  let build: string | undefined;
+  let chosen: GuiAppEntry | undefined;
+
+  if (mockOverride) {
+    mockChosen = defaultGuiAppForFile(mockOverride.apps, path);
+    if (!mockChosen) return;
+  } else {
+    currentRuntime = runtime;
+    build = selectedBuild;
+    const tool = selectedTool;
+    if (!currentRuntime?.hasDisplay || !tool || !build) {
+      toast("Select a container with a graphical app to open files on the Display.", "info");
+      return;
+    }
+    const available = guiApps(apps, tool, build);
+    chosen = defaultGuiAppForFile(available, path);
+    if (!chosen) {
+      toast(`No graphical app is registered for ${build}.`, "info");
+      return;
+    }
+  }
+
+  try {
+    const { buildGuiFileLaunchGuards, resolveGuiFileBinding } = await import("./gui-file-binding.ts");
+    const fresh = await resolveGuiFileBinding(workspace, path, localMounts);
+    const guards = buildGuiFileLaunchGuards({
+      workspace,
+      localMounts,
+      rawPath: path,
+      fresh,
+    });
+    await guards.revalidateFile();
+
+    if (mockOverride && mockChosen) {
+      mockOverride.onLaunch(mockChosen, [guards.guestPath]);
+      return;
+    }
+    if (!currentRuntime || runtime !== currentRuntime || !currentRuntime.hasDisplay || !build || !chosen) {
+      return;
+    }
+    await launchApp(build, chosen.label, chosen.exec, [guards.guestPath], guards.launchOptions);
+  } catch (error) {
+    toast(errorText(error));
+  }
+}
+
 const explorer = new Explorer($("#tree"), workspace, {
   // Only a new file takes the focus, so the keyboard stays with the tree otherwise.
   open: (path, editing) => void openFile(path, editing ? "edit" : undefined, editing),
@@ -574,31 +630,7 @@ const explorer = new Explorer($("#tree"), workspace, {
     if (!runtime?.hasDisplay || !selectedTool || !selectedBuild) return false;
     return guiApps(apps, selectedTool, selectedBuild).length > 0;
   },
-  openInGuiApp: (path) => {
-    let guestPath: string;
-    try {
-      guestPath = guestPathFor(path);
-    } catch (err) {
-      toast(errorText(err));
-      return;
-    }
-    if (mockGuiAppsOverride?.apps.length) {
-      const app = defaultGuiAppForFile(mockGuiAppsOverride.apps, path);
-      if (app) mockGuiAppsOverride.onLaunch(app, [guestPath]);
-      return;
-    }
-    if (!runtime?.hasDisplay || !selectedTool || !selectedBuild) {
-      toast("Select a container with a graphical app to open files on the Display.", "info");
-      return;
-    }
-    const available = guiApps(apps, selectedTool, selectedBuild);
-    const chosen = defaultGuiAppForFile(available, path);
-    if (!chosen) {
-      toast(`No graphical app is registered for ${selectedBuild}.`, "info");
-      return;
-    }
-    void launchApp(selectedBuild, chosen.label, chosen.exec, [guestPath]);
-  },
+  openInGuiApp: (path) => void openFileInGuiApp(path),
   terminalHere: (dir) => typeInTerminal(`cd '/data${dir ? `/${dir}` : ""}'\r`),
   renamed: (from, to) => {
     for (const path of [...tabs.keys()]) {
@@ -667,7 +699,8 @@ $("#example").addEventListener("click", async (event) => {
 });
 
 const mountButton = $<HTMLButtonElement>("#mount");
-const localMounts = new LocalMounts({ workspace });
+mountButton.disabled = true;
+const localMounts = new LazyLocalMounts({ workspace });
 mountLocalFoldersPanel({
   host: $("#local-folders"),
   workspace,
@@ -678,7 +711,6 @@ mountLocalFoldersPanel({
   confirm: ask,
 });
 if (localMounts.capability === "none") {
-  mountButton.disabled = true;
   mountButton.title = "This browser cannot share local folders.";
 } else if (localMounts.capability === "file-list") {
   mountButton.title = "Mount a local folder (read-only snapshot; nothing is uploaded).";
@@ -1030,12 +1062,14 @@ async function start(): Promise<void> {
 activate("");
 void startGuestProxy();
 void (async () => {
+  localMounts.prewarm();
   await opfs.initOnStartup({
     onProgress: (msg) => { runtimeStatus.textContent = msg; },
   });
   if (isOpfsSupported()) persistCheckbox.disabled = false;
   syncPersistUi();
   await localMounts.restore().catch(() => {});
+  if (localMounts.capability !== "none") mountButton.disabled = false;
   await refresh();
   const isLoopback = location.hostname === "127.0.0.1" || location.hostname === "localhost";
   if (isLoopback && new URLSearchParams(location.search).get("e2e") === "1") {

@@ -711,6 +711,7 @@ if (isLoopback && queryParams.get("e2e") === "1") {
       files,
       displayBridge: vsCodeDisplay.bridge,
       isDisplayHostLoaded: () => vsCodeDisplay.isHostLoaded(),
+      setMockGuiApps: vsCodeDisplay.setMockGuiApps,
     });
   });
 }

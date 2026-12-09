@@ -1,8 +1,10 @@
+import * as vscode from "vscode";
 import type { WorkerKernel } from "unkernel/web";
 import type { XServer } from "../container/xserver.ts";
 import type { DisplayBridgeController } from "../app/display-bridge.ts";
 import type { Workspace } from "../app/files.ts";
 import type { LazyLocalMounts } from "../storage/local-mounts-lazy.ts";
+import type { VsCodeGuiAppCandidate } from "./display.ts";
 import type { WorkspaceProvider } from "./files.ts";
 
 /**
@@ -15,13 +17,44 @@ export function installVsCodeE2EHooks(options: {
   files: WorkspaceProvider;
   displayBridge: DisplayBridgeController;
   isDisplayHostLoaded: () => boolean;
+  setMockGuiApps?: (
+    apps: VsCodeGuiAppCandidate[] | undefined,
+    onLaunch?: (candidate: VsCodeGuiAppCandidate, args: string[]) => void,
+  ) => void;
 }): void {
+  const guiLaunches: Array<{ build: string; tool: string; label: string; exec: string; args: string[] }> = [];
+
   (window as unknown as { __neurodeskVscodeE2E?: unknown }).__neurodeskVscodeE2E = {
     localMountsLoaded: () => options.localMounts.loaded,
     displayHostLoaded: () => options.isDisplayHostLoaded(),
     displayAvailable: () => options.displayBridge.displayAvailable(),
     isDisplayOpen: () => options.displayBridge.isOverlayOpen(),
     listLocalMounts: () => options.localMounts.list(),
+    seedMockGuiApps(apps: VsCodeGuiAppCandidate[] | undefined) {
+      guiLaunches.length = 0;
+      if (!apps) {
+        options.setMockGuiApps?.(undefined);
+        return;
+      }
+      options.setMockGuiApps?.(apps, (candidate, args) => {
+        guiLaunches.push({ ...candidate, args: [...args] });
+      });
+    },
+    getMockGuiLaunches() {
+      return guiLaunches.map((l) => ({ ...l, args: [...l.args] }));
+    },
+    async executeCommand(command: string, dataRelPath?: string) {
+      if (dataRelPath !== undefined) {
+        const clean = dataRelPath.replace(/^\/+/, "");
+        return await vscode.commands.executeCommand(command, vscode.Uri.file(`/data/${clean}`));
+      }
+      return await vscode.commands.executeCommand(command);
+    },
+    async removeMemoryFile(relPath: string) {
+      const clean = relPath.replace(/^\/+/, "");
+      await options.workspace.remove(clean);
+      options.files.touched();
+    },
     async mountLocalFolder(access: "read" | "readwrite" = "read") {
       const m = await options.localMounts.mount(access);
       if (m) options.files.changed(m.name);

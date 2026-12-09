@@ -429,3 +429,44 @@ test("Wave V Track 4 Round 4: overlapping restart() and restartDisplay() coalesc
   assert.equal(rtStopCalls, 1);
   assert.equal(rtRestartCalls, 2, "fresh restartDisplay() after stopDisplay() must succeed");
 });
+
+test("Wave X Track 3: XServer.windows() skips destroyed window IDs whose xprop -id fails", async () => {
+  const image = makeStampedImage(4096, VALID_ID);
+  const mockFetch: typeof fetch = async (input) => {
+    const url = String(input);
+    if (url.endsWith("/desktop-boot.json")) {
+      return new Response(JSON.stringify({ version: 2, imageId: VALID_ID, size: 4096 }), { status: 200 });
+    }
+    return rangeResponse(image, 0, 327);
+  };
+
+  let capturedScript = "";
+  const fakeVm = {
+    async mount(path: string): Promise<Mount> {
+      return {
+        path,
+        mounted: true,
+        stats: { requests: 0, errors: 0, bytesRead: 0, bytesWritten: 0 },
+        async unmount() {},
+      };
+    },
+    async exec(cmd: string, args: string[]) {
+      if (cmd === "chroot" && args.some((a) => a.includes("_NET_CLIENT_LIST"))) {
+        capturedScript = args.at(-1) ?? "";
+        return { exitCode: 0, stdout: "0x200001\tnd-smoke-xev\n0x200002\t\n", stderr: "" };
+      }
+      return { exitCode: 0, stdout: "", stderr: "" };
+    },
+  } as unknown as KernelHandle;
+
+  const x = new XServer(fakeVm, { images: ["https://pages.example/images/"], fetch: mockFetch });
+  await x.start();
+  const wins = await x.windows();
+  assert.deepEqual(wins, [
+    { id: "0x200001", title: "nd-smoke-xev" },
+    { id: "0x200002", title: "" },
+  ]);
+  // Verify the guest shell script checks `xprop -id` exit status (`|| continue`) so destroyed windows are skipped.
+  assert.match(capturedScript, /xprop -id "\$id" _NET_WM_NAME WM_NAME 2>\/dev\/null\)\s*\|\|\s*continue/);
+  await x.dispose();
+});

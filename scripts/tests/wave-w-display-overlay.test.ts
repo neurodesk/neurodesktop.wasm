@@ -434,7 +434,7 @@ test("Wave W Round 5: GUI file launch guards detect same-mount size/mtime replac
     // 1. Replacing scan.nii inside the same mount with different mtime (same size) is rejected during app selection!
     mtime += 2000;
     const freshAfterMtime = await resolveGuiGuestFileArg(ws, `${mounted.name}/scan.nii`, mounts);
-    await assert.rejects(
+    assert.throws(
       () =>
         buildGuiFileLaunchGuards({
           workspace: ws,
@@ -447,7 +447,7 @@ test("Wave W Round 5: GUI file launch guards detect same-mount size/mtime replac
     );
 
     // 2. Replacing scan.nii with different size before spawn is rejected by revalidateFile()!
-    const guards = await buildGuiFileLaunchGuards({
+    const guards = buildGuiFileLaunchGuards({
       workspace: ws,
       localMounts: mounts,
       rawPath: `${mounted.name}/scan.nii`,

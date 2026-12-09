@@ -215,6 +215,7 @@ def test_24_wave_v_containers_transfer_parity_and_display_v2(smoke: SmokeSession
         gui_menu_item = page.locator(".context-menu button", has_text="Open in GUI App")
         gui_menu_item.wait_for(state="visible", timeout=10000)
         gui_menu_item.click()
+        page.wait_for_function("() => window.__neurodeskContainersE2E.getGuiLaunches().length === 1", timeout=10000)
         launches = page.evaluate("() => window.__neurodeskContainersE2E.getGuiLaunches()")
         assert launches == [
             {"label": "FSLeyes", "exec": "fsleyes", "args": ["/data/weird name;echo$.nii.gz"]}

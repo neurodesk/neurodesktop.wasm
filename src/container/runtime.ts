@@ -35,6 +35,15 @@ export interface StreamRunResult {
   aborted: boolean;
 }
 
+export interface LaunchOptions {
+  /** Optional async pre-spawn validation run after container root & X11 startup. */
+  beforeSpawn?: () => Promise<void> | void;
+  /** Optional synchronous check invoked immediately before/after `vm.spawn` with zero awaits between. */
+  assertReady?: () => void;
+  /** Optional async post-spawn validation (e.g. re-statting a mounted file); kills `proc` on failure. */
+  afterSpawn?: () => Promise<void> | void;
+}
+
 export interface RuntimeDisplayOptions extends XServerOptions {
   /**
    * Whether to export `DISPLAY=:0` in non-GUI commands (`run`, `process`, `shell`) even
@@ -628,14 +637,7 @@ export class ContainerRuntime {
     build: string,
     exec: string,
     args: string[] = [],
-    options?: {
-      /** Optional async pre-spawn validation run after container root & X11 startup. */
-      beforeSpawn?: () => Promise<void> | void;
-      /** Optional synchronous check invoked immediately before/after `vm.spawn` with zero awaits between. */
-      assertReady?: () => void;
-      /** Optional async post-spawn validation (e.g. re-statting a mounted file); kills `proc` on failure. */
-      afterSpawn?: () => Promise<void> | void;
-    },
+    options?: LaunchOptions,
   ): Promise<{ exited: Promise<RunResult>; kill: () => void }> {
     if (this.stopped) throw new Error("Container runtime has stopped.");
     if (!this.hasDisplay) throw new Error("This runtime has no display.");

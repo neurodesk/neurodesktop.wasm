@@ -29,13 +29,22 @@ const logLine = (...args) => { if (!jsonOutput) console.log(...args); };
 const BUDGETS_KB = {
   "index.html": 1450,
   "jupyter.html": 100,
-  "containers.html": 2000,
+  "containers.html": 1900,
   "vscode.html": 17150,
 };
 
 // Entries whose static startup closure must stay free of deferred runtime chunks.
 const FORBIDDEN_STATIC_PATTERNS = {
   "index.html": [/^sql-wasm-browser-/],
+  "containers.html": [
+    /^local-mounts-(?!lazy-)/,
+    /^mount-handles-(?!schema-)/,
+    /^folder-/,
+    /^file-list-fs-/,
+    /^mount-transfer-/,
+    /^display-(?!bridge-)/,
+    /^xserver-/,
+  ],
   "jupyter.html": [
     /^core-/,
     /^cpus-/,
@@ -66,11 +75,20 @@ const FORBIDDEN_STATIC_PATTERNS = {
 // Content markers that MUST exist in some built `dist/assets/*.js` chunk (so the check
 // cannot go silently stale if renamed) yet MUST NOT appear in any static JS asset of the entry.
 const FORBIDDEN_STATIC_MARKERS = {
+  "containers.html": [
+    "neurodesk-mount-rw:",
+    "isSameEntry",
+    "Refusing to copy into mounted folder",
+    "Refusing to export a workspace symlink",
+    "snapshot folder mount is read-only",
+    "changed or was replaced during app selection",
+  ],
   "jupyter.html": [
     "neurodesk-mount-rw:",
     "isSameEntry",
     "Refusing to copy into mounted folder",
     "xserver",
+    "changed or was replaced during app selection",
     "!niimath /data/mni152.nii.gz -s 2 /data/mni152_smooth.nii.gz",
   ],
   "vscode.html": [
@@ -78,6 +96,7 @@ const FORBIDDEN_STATIC_MARKERS = {
     "Refusing to copy into mounted folder",
     "Refusing to export a workspace symlink",
     "xserver",
+    "changed or was replaced during app selection",
   ],
 };
 

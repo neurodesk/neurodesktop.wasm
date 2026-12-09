@@ -83,12 +83,30 @@ button, summary {
 }
 button:hover, summary:hover, details[open] > summary { background: var(--slate); border-color: #6c6c6d; }
 
+.share-controls {
+  display: inline-flex;
+  align-items: center;
+  gap: .35rem;
+  min-width: 0;
+}
 #share {
   max-width: min(22rem, 40vw);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  display: block;
+}
+#display-scale[aria-pressed="true"] {
+  border-color: var(--accent);
+  background: var(--slate);
+}
+.diagnostics-actions {
+  display: flex;
+  align-items: center;
+  gap: .6rem;
+  flex-wrap: wrap;
+}
+#diagnostics-status {
+  font-size: .8125rem;
 }
 
 /* Session details disclosure */
@@ -300,6 +318,10 @@ main { position: relative; min-height: 0; background: #000; }
   overflow: hidden;
   container-type: size;
 }
+#desktop[data-scale="1:1"] {
+  overflow: auto;
+  place-items: safe center;
+}
 #screen {
   max-width: 100cqw;
   max-height: 100cqh;
@@ -308,6 +330,12 @@ main { position: relative; min-height: 0; background: #000; }
   cursor: default;
   touch-action: none;
   outline: none;
+}
+#desktop[data-scale="1:1"] #screen {
+  max-width: none;
+  max-height: none;
+  width: var(--screen-css-w, auto);
+  height: var(--screen-css-h, auto);
 }
 
 /* Boot overlay */

@@ -16,11 +16,78 @@ import { XServer } from "../src/container/xserver.ts";
  *
  * Requires Node 24 with `--experimental-wasm-jspi`.
  */
-const TIMEOUT_MS = 180_000;
+const TIMEOUT_MS = 240_000;
 const globalSignal = AbortSignal.timeout(TIMEOUT_MS);
 const imageBases = process.env.X_IMAGE_BASE
   ? [process.env.X_IMAGE_BASE]
   : xImageBases().filter((url) => /^https?:\/\//i.test(url));
+
+function sleep(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) {
+    return Promise.reject(signal.reason ?? new DOMException("Operation timed out", "AbortError"));
+  }
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(signal!.reason ?? new DOMException("Operation timed out", "AbortError"));
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+async function pollUntil<T>(
+  label: string,
+  fn: () => Promise<T | undefined>,
+  timeoutMs: number,
+  signal: AbortSignal,
+  intervalMs = 250,
+): Promise<T> {
+  const deadline = performance.now() + timeoutMs;
+  let lastError: unknown;
+  while (performance.now() < deadline) {
+    signal.throwIfAborted();
+    try {
+      const value = await fn();
+      if (value !== undefined) return value;
+      lastError = undefined;
+    } catch (err) {
+      lastError = err;
+    }
+    await sleep(intervalMs, signal);
+  }
+  throw new Error(
+    lastError
+      ? `Timed out waiting for ${label} (${timeoutMs}ms): ${String(lastError)}`
+      : `Timed out waiting for ${label} (${timeoutMs}ms)`,
+  );
+}
+
+/** Extracts the characters reported by `xev` `KeyPress` `XLookupString` lines. */
+function decodeXevKeyPressText(xevStdout: string): string {
+  const lines = xevStdout.split("\n");
+  let inKeyPress = false;
+  let out = "";
+  for (const line of lines) {
+    if (line.startsWith("KeyPress event")) {
+      inKeyPress = true;
+      continue;
+    }
+    if (line.startsWith("KeyRelease event")) {
+      inKeyPress = false;
+      continue;
+    }
+    if (!inKeyPress) continue;
+    const m = /XLookupString gives \d+ bytes: \([^)]*\) "(.*)"$/.exec(line);
+    if (m) {
+      out += m[1];
+    }
+  }
+  return out;
+}
 
 function withSignal<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
   if (signal.aborted) {
@@ -86,13 +153,124 @@ try {
     `[smoke-xserver ${elapsed()}] XServer running (${vm.display.mode.width}x${vm.display.mode.height}, ${x.imageMiB()} MiB streamed).`,
   );
 
-  // Verify xdpyinfo & xdotool exist and respond inside the X chroot.
+  // Verify xdpyinfo, xdotool, and xev exist and respond inside the X chroot.
   const probe = await vm.exec(
     "chroot",
-    ["/run/neurodesk-x/root", "/bin/sh", "-ec", "DISPLAY=:0 XAUTHORITY=/run/Xauthority xdpyinfo >/dev/null && command -v xdotool"],
+    ["/run/neurodesk-x/root", "/bin/sh", "-ec", "DISPLAY=:0 XAUTHORITY=/run/Xauthority xdpyinfo >/dev/null && command -v xdotool && command -v xev"],
     { timeout: 20_000, signal: globalSignal },
   );
-  assert.equal(probe.exitCode, 0, `xdpyinfo/xdotool check failed: ${probe.stderr}`);
+  assert.equal(probe.exitCode, 0, `xdpyinfo/xdotool/xev check failed: ${probe.stderr}`);
+
+  const spawnXev = async (title: string) => {
+    const proc = await vm.spawn(
+      "chroot",
+      ["/run/neurodesk-x/root", "xev", "-name", title, "-event", "keyboard"],
+      { pty: false, env: { DISPLAY: ":0", XAUTHORITY: "/run/Xauthority" } },
+    );
+    let stdout = "";
+    let stderr = "";
+    const decOut = new TextDecoder();
+    const decErr = new TextDecoder();
+    const outDone = proc.stdout
+      .pipeTo(
+        new WritableStream({
+          write(bytes) {
+            stdout += decOut.decode(bytes, { stream: true });
+          },
+          close() {
+            stdout += decOut.decode();
+          },
+        }),
+      )
+      .catch(() => {});
+    const errDone = proc.stderr
+      .pipeTo(
+        new WritableStream({
+          write(bytes) {
+            stderr += decErr.decode(bytes, { stream: true });
+          },
+          close() {
+            stderr += decErr.decode();
+          },
+        }),
+      )
+      .catch(() => {});
+    return {
+      proc,
+      getStdout: () => stdout,
+      getStderr: () => stderr,
+      waitExit: async (timeoutMs = 15_000) => {
+        await withSignal(proc.ended, AbortSignal.any([globalSignal, AbortSignal.timeout(timeoutMs)]));
+        await withSignal(Promise.all([outDone, errDone]), AbortSignal.any([globalSignal, AbortSignal.timeout(5_000)]));
+        return proc.exitCode;
+      },
+    };
+  };
+
+  // Verify real X11 client window mapping through Openbox -> XServer.windows() -> pasteText delivery -> close.
+  const initialWindows = await x.windows(globalSignal);
+  assert.deepEqual(initialWindows, [], `Expected 0 windows before launching X11 client, got ${JSON.stringify(initialWindows)}`);
+
+  const smokeTitle = "nd-smoke-xev";
+  console.log(`[smoke-xserver ${elapsed()}] Spawning real X11 client (xev -name ${smokeTitle})…`);
+  const xev1 = await spawnXev(smokeTitle);
+  try {
+    const mapped = await pollUntil(
+      `Openbox window "${smokeTitle}"`,
+      async () => {
+        const wins = await x!.windows(globalSignal);
+        return wins.find((w) => w.title === smokeTitle && /^0x[0-9a-f]+$/i.test(w.id));
+      },
+      60_000,
+      globalSignal,
+    );
+    console.log(`[smoke-xserver ${elapsed()}] Mapped real X11 window id=${mapped.id} title="${mapped.title}".`);
+
+    // Focus the mapped window and verify pasteText() delivers exact key events to xev.
+    const focusRes = await vm.exec(
+      "chroot",
+      ["/run/neurodesk-x/root", "xdotool", "windowactivate", "--sync", mapped.id],
+      { env: { DISPLAY: ":0", XAUTHORITY: "/run/Xauthority" }, timeout: 20_000, signal: globalSignal },
+    );
+    assert.equal(focusRes.exitCode, 0, `xdotool windowactivate failed: ${focusRes.stderr}`);
+
+    const deliveredPayload = "nd Ok;1";
+    await x.pasteText(deliveredPayload, globalSignal);
+    const decoded = await pollUntil(
+      `xev XLookupString delivery of "${deliveredPayload}"`,
+      async () => {
+        const text = decodeXevKeyPressText(xev1.getStdout());
+        return text.includes(deliveredPayload) ? text : undefined;
+      },
+      15_000,
+      globalSignal,
+      150,
+    );
+    assert.ok(
+      decoded.includes(deliveredPayload),
+      `Expected xev KeyPress stream to contain "${deliveredPayload}", got "${decoded}"`,
+    );
+    console.log(`[smoke-xserver ${elapsed()}] Verified real pasteText() -> xev key delivery ("${deliveredPayload}").`);
+
+    // Close the client while Xorg/Openbox remain running and verify windows() returns to [].
+    xev1.proc.kill("TERM");
+    await xev1.waitExit(15_000);
+    await pollUntil(
+      "empty windows() after closing xev",
+      async () => {
+        const wins = await x!.windows(globalSignal);
+        return wins.length === 0 ? true : undefined;
+      },
+      15_000,
+      globalSignal,
+      200,
+    );
+    console.log(`[smoke-xserver ${elapsed()}] Verified client close clears XServer.windows() to [].`);
+  } finally {
+    try {
+      xev1.proc.kill("TERM");
+    } catch {}
+  }
 
   // Verify real xdotool pasteText() handles spaces & shell metacharacters without shell injection.
   const payload = "nd_ok 'single' $VAR; echo ok";
@@ -129,19 +307,38 @@ try {
   }
   console.log(`[smoke-xserver ${elapsed()}] pasteText() in-flight cancellation verified.`);
 
-  // Verify stop() returns cleanly to idle, unmounts the desktop image, and terminates Xorg/Openbox.
-  console.log(`[smoke-xserver ${elapsed()}] Stopping XServer…`);
-  await withSignal(x.stop(), globalSignal);
+  // Spawn a second mapped X11 client and verify stop() tears down the client, Xorg/Openbox, and mount cleanly.
+  const xev2Title = "nd-smoke-xev-stop";
+  const xev2 = await spawnXev(xev2Title);
+  try {
+    const mapped2 = await pollUntil(
+      `Openbox window "${xev2Title}"`,
+      async () => {
+        const wins = await x!.windows(globalSignal);
+        return wins.find((w) => w.title === xev2Title && /^0x[0-9a-f]+$/i.test(w.id));
+      },
+      30_000,
+      globalSignal,
+    );
+    console.log(`[smoke-xserver ${elapsed()}] Second X11 client mapped (id=${mapped2.id}); stopping XServer…`);
+    await withSignal(x.stop(), globalSignal);
+    await xev2.waitExit(15_000);
+  } finally {
+    try {
+      xev2.proc.kill("TERM");
+    } catch {}
+  }
   assert.equal(x.state, "idle");
   assert.equal(x.running, false);
+  assert.deepEqual(await x.windows(globalSignal), []);
   assert.equal(x.hasActiveMount, false, "Desktop image mount must be unmounted after stop()");
   const alive = await vm.exec(
     "/bin/sh",
-    ["-c", "pgrep -x Xorg >/dev/null 2>&1 || pgrep -x openbox >/dev/null 2>&1"],
+    ["-c", "pgrep -x Xorg >/dev/null 2>&1 || pgrep -x openbox >/dev/null 2>&1 || pgrep -x xev >/dev/null 2>&1"],
     { timeout: 10_000, signal: globalSignal },
   );
-  assert.notEqual(alive.exitCode, 0, "Xorg/Openbox must not survive XServer.stop()");
-  console.log(`[smoke-xserver ${elapsed()}] XServer stopped cleanly (idle, unmounted, 0 X procs).`);
+  assert.notEqual(alive.exitCode, 0, "Xorg/Openbox/xev must not survive XServer.stop()");
+  console.log(`[smoke-xserver ${elapsed()}] XServer stopped cleanly (idle, unmounted, 0 X/client procs).`);
 
   // Verify restart() boots a fresh Xorg/Openbox session cleanly and accepts pasteText() again.
   console.log(`[smoke-xserver ${elapsed()}] Restarting XServer…`);

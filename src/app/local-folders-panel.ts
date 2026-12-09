@@ -139,6 +139,8 @@ export function mountLocalFoldersPanel(options: LocalFoldersPanelOptions): {
       actions.className = "local-folder-actions";
 
       if (avail.canCopyToWorkspace) {
+        const clickedMountId = entry.mountId;
+        const clickedName = entry.name;
         const btn = document.createElement("button");
         btn.type = "button";
         btn.dataset.testid = `containers-local-folder-copy-${entry.name}`;
@@ -147,10 +149,21 @@ export function mountLocalFoldersPanel(options: LocalFoldersPanelOptions): {
         btn.addEventListener("click", () => {
           void (async () => {
             try {
+              const assertSameMount = () => {
+                const current = localMounts.get(clickedName);
+                if (!current || (clickedMountId !== undefined && current.mountId !== clickedMountId)) {
+                  throw new Error(`Local folder "${clickedName}" changed or was unmounted; please retry.`);
+                }
+              };
+              assertSameMount();
               const { planCopyToWorkspace, commitCopyToWorkspace } = await import("../storage/mount-transfer.ts");
-              const plan = await planCopyToWorkspace(workspace, entry.name, { localMounts });
+              assertSameMount();
+              const plan = await planCopyToWorkspace(workspace, clickedName, { localMounts });
+              if (clickedMountId !== undefined && plan.mountId !== clickedMountId) {
+                throw new Error(`Local folder "${clickedName}" changed or was unmounted; please retry.`);
+              }
               if (plan.items.length === 0) {
-                notify(`/data/${entry.name} contains no files to copy.`, "info");
+                notify(`/data/${clickedName} contains no files to copy.`, "info");
                 return;
               }
               if (plan.exceedsBudget) {
@@ -160,10 +173,11 @@ export function mountLocalFoldersPanel(options: LocalFoldersPanelOptions): {
                 return;
               }
               const accepted = await confirm(
-                `Copy ${plan.items.length} file(s) (${formatSize(plan.totalBytes)}) from /data/${entry.name} into /data/${plan.destRoot}?`,
+                `Copy ${plan.items.length} file(s) (${formatSize(plan.totalBytes)}) from /data/${clickedName} into /data/${plan.destRoot}?`,
                 { confirm: "Copy to /data", cancel: "Cancel" },
               );
               if (!accepted) return;
+              assertSameMount();
               const res = await commitCopyToWorkspace(workspace, plan, { localMounts });
               expandFolder(res.destRoot.split("/")[0]);
               await refreshExplorer();
@@ -177,6 +191,10 @@ export function mountLocalFoldersPanel(options: LocalFoldersPanelOptions): {
       }
 
       if (avail.canExportToFolder) {
+        const clickedMountId = entry.mountId;
+        const clickedName = entry.name;
+        const clickedLabel = entry.label;
+        const clickedAccess = entry.access;
         const btn = document.createElement("button");
         btn.type = "button";
         btn.dataset.testid = `containers-local-folder-export-${entry.name}`;
@@ -185,18 +203,30 @@ export function mountLocalFoldersPanel(options: LocalFoldersPanelOptions): {
         btn.addEventListener("click", () => {
           void (async () => {
             try {
-              const defaultSrc = `derivatives/${entry.name}`;
+              const assertSameMount = () => {
+                const current = localMounts.get(clickedName);
+                if (!current || (clickedMountId !== undefined && current.mountId !== clickedMountId)) {
+                  throw new Error(`Local folder "${clickedName}" changed or was unmounted; please retry.`);
+                }
+              };
+              assertSameMount();
+              const defaultSrc = `derivatives/${clickedName}`;
               const hasDeriv = workspace.memory.exists(`/${defaultSrc}`);
               const firstMem = workspace.memory.list("/").find((name) => !workspace.folders.has(name) && !name.startsWith("."));
               const initial = hasDeriv ? defaultSrc : (firstMem ?? "");
               const srcPath = await promptText(
-                `Workspace file or folder in /data to export into local folder "${entry.label}":`,
+                `Workspace file or folder in /data to export into local folder "${clickedLabel}":`,
                 initial,
                 "Preview Export…",
               );
               if (!srcPath) return;
+              assertSameMount();
               const { planWriteBack, commitWriteBack } = await import("../storage/mount-transfer.ts");
-              const plan = await planWriteBack(workspace, localMounts, srcPath, entry.name, "neurodesk_exports");
+              assertSameMount();
+              const plan = await planWriteBack(workspace, localMounts, srcPath, clickedName, "neurodesk_exports");
+              if (clickedMountId !== undefined && plan.mountId !== clickedMountId) {
+                throw new Error(`Local folder "${clickedName}" changed or was unmounted; please retry.`);
+              }
               if (plan.items.length === 0) {
                 notify("No exportable files found at that path.", "info");
                 return;
@@ -205,14 +235,15 @@ export function mountLocalFoldersPanel(options: LocalFoldersPanelOptions): {
               const overwriteNote =
                 plan.overwriteCount > 0 ? ` (${plan.overwriteCount} existing file(s) will be overwritten)` : "";
               const accepted = await confirm(
-                `Export ${plan.items.length} file(s) (${formatSize(plan.totalBytes)}) to ${entry.label}/${plan.targetDir || ""}${overwriteNote}? Your mount stays ${entry.access === "read" ? "Read-Only" : "Read-Write"}, and existing host files are never deleted.`,
+                `Export ${plan.items.length} file(s) (${formatSize(plan.totalBytes)}) to ${clickedLabel}/${plan.targetDir || ""}${overwriteNote}? Your mount stays ${clickedAccess === "read" ? "Read-Only" : "Read-Write"}, and existing host files are never deleted.`,
                 { confirm: "Export to Disk", cancel: "Cancel" },
               );
               if (!accepted) return;
+              assertSameMount();
               const res = await commitWriteBack(workspace, localMounts, plan, { conflictPolicy });
               await refreshExplorer();
               notify(
-                `Exported ${res.written.length} file(s) to ${entry.label} (${res.skipped.length} skipped, ${res.failed.length} failed).`,
+                `Exported ${res.written.length} file(s) to ${clickedLabel} (${res.skipped.length} skipped, ${res.failed.length} failed).`,
                 res.failed.length > 0 ? "error" : "info",
               );
             } catch (err) {

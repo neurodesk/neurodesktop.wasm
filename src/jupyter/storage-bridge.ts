@@ -74,7 +74,7 @@ export async function runDiagnostics(ctx: StorageBridgeContext) {
     crossOriginIsolated: report.crossOriginIsolated,
     sharedArrayBuffer: report.sharedArrayBuffer,
     hardwareConcurrency: report.hardwareConcurrency ?? undefined,
-    opfsState: report.opfsState,
+    opfsState: storage.opfsState,
     persistEnabled: report.persistEnabled,
     storagePersisted: report.storagePersisted ?? undefined,
     cvmfs: {

@@ -7,7 +7,7 @@
  * bug reports. Opening or refreshing diagnostics never boots a VM or acquires an OPFS lock.
  */
 
-export type DiagnosticsViewName = "jupyter" | "containers" | "vscode";
+export type DiagnosticsViewName = "desktop" | "jupyter" | "containers" | "vscode";
 
 export type WebGpuStatus = "available" | "unavailable" | "unsupported" | "timeout" | "error";
 
@@ -63,7 +63,7 @@ export function cvmfsDiagnosticsFromRuntime(
 }
 
 export interface DiagnosticsStorageInput {
-  opfsState: "disabled" | "writing" | "readonly" | "error";
+  opfsState: "disabled" | "writing" | "readonly" | "error" | "n/a";
   persistEnabled: boolean;
   storagePersisted?: boolean;
   opfsFiles: number;
@@ -92,7 +92,7 @@ export interface SanitizedDiagnosticsReport {
   hardwareConcurrency: number | null;
   webgpuMainThread: WebGpuStatus;
   webgpuAdapterNote: string;
-  opfsState: "disabled" | "writing" | "readonly" | "error";
+  opfsState: "disabled" | "writing" | "readonly" | "error" | "n/a";
   persistEnabled: boolean;
   storagePersisted: boolean | null;
   cvmfs: {
@@ -255,13 +255,17 @@ export function formatDiagnosticsLines(report: SanitizedDiagnosticsReport, gpuDe
         : `Online r${report.cvmfs.revision ?? "?"} via ${safeMirrorHost(report.cvmfs.mirror)}`;
 
   const gpuLine = gpuDetail ? `${report.webgpuMainThread} (${gpuDetail})` : report.webgpuMainThread;
+  const opfsLine =
+    report.opfsState === "n/a"
+      ? "OPFS /data: n/a (Full Desktop view)"
+      : `OPFS /data: ${report.opfsState} · ${report.caches.opfsFiles} file(s) (${fmtBytes(report.caches.opfsBytes)})`;
   return [
     `View: ${report.view}`,
     `Isolation: COOP/COEP=${report.crossOriginIsolated ? "yes" : "no"} · SAB/WASM threads=${report.sharedArrayBuffer ? "yes" : "no"}`,
     `WebGPU (page): ${gpuLine} (worker may differ)`,
     `CPUs (browser): ${report.hardwareConcurrency ?? "unknown"}`,
     `CVMFS: ${cvmfsLine}`,
-    `OPFS /data: ${report.opfsState} · ${report.caches.opfsFiles} file(s) (${fmtBytes(report.caches.opfsBytes)})`,
+    opfsLine,
     `Caches: CVMFS ${fmtBytes(report.caches.cvmfsBytes)} · Pyodide ${fmtBytes(report.caches.pyodideCacheBytes)} (${report.caches.pyodideCacheEntries} entries) · ML ${fmtBytes(report.caches.mlCacheBytes)} (${report.caches.mlCacheEntries} entries) · Assets ${fmtBytes(report.caches.assetCacheBytes)} (${report.caches.assetCacheEntries})`,
   ];
 }

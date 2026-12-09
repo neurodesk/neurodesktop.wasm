@@ -11,9 +11,9 @@
       "description": "Waves D-K (EEG v2/v3, QC v2/v3, NiiVue v3, Connectors, lmLite, Webapps, Cohort, ROI)"
     },
     "shard-c": {
-      "k": "test_phase4_waves_l_to_n or test_phase5_waves_o_to_q or test_phase9_wave_w",
+      "k": "test_phase4_waves_l_to_n or test_phase5_waves_o_to_q or test_phase9_wave_w or test_phase10_wave_x",
       "run_isolation": false,
-      "description": "Waves L-Q & Wave W (4D QC, DWI, Clusters, Channels, ERSP, Grand-Avg ERP, Pyodide cache, GUI app discovery & VS Code parity)"
+      "description": "Waves L-Q, Wave W & Wave X (4D QC, DWI, Clusters, Channels, ERSP, Grand-Avg ERP, Pyodide cache, GUI app discovery, VS Code & Containers UI parity)"
     }
   }
 }

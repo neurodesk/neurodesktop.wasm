@@ -25,6 +25,8 @@ export function installJupyterE2EHooks(options: {
   isDisplayHostLoaded: () => boolean;
   setMockGuiState: (state: JupyterMockGuiState | undefined) => void;
 }): void {
+  let activeMockState: JupyterMockGuiState | undefined;
+
   (window as unknown as { __neurodeskJupyterE2E?: unknown }).__neurodeskJupyterE2E = {
     localMountsLoaded: () => options.localMounts.loaded,
     displayHostLoaded: () => options.isDisplayHostLoaded(),
@@ -34,10 +36,15 @@ export function installJupyterE2EHooks(options: {
         apps: apps.map((a) => ({ ...a })),
         launches: [],
       };
+      activeMockState = state;
       options.setMockGuiState(state);
       return state;
     },
+    getMockGuiLaunches() {
+      return activeMockState ? activeMockState.launches.map((l) => ({ ...l, args: [...l.args] })) : [];
+    },
     clearMockGuiApps() {
+      activeMockState = undefined;
       options.setMockGuiState(undefined);
     },
     async openMockDisplay() {

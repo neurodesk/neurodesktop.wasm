@@ -223,16 +223,20 @@ export class LazyLocalMounts implements LocalMountsLike {
 
   /**
    * Opens the browser folder picker synchronously in the trusted click gesture BEFORE
-   * dynamically importing `LocalMounts`, so slow/uncached chunk fetches can never expire
-   * transient user activation and cancelling the picker avoids loading the chunk at all.
+   * awaiting any chunk load, so slow/uncached chunk fetches can never expire transient
+   * user activation and cancelling a default read-only picker avoids loading the chunk.
+   * For explicit read-write mounts (e.g. Shift+click), preloads `LocalMounts` in parallel
+   * with the picker so `requestPermission({ mode: "readwrite" })` keeps user activation.
    */
   async mount(access: MountAccess = "read"): Promise<LocalMountInfo | undefined> {
     if (this.picker.capability === "none") {
       throw new Error("This browser does not support local folder selection.");
     }
+    const parallelLoad = access === "readwrite" && !this.instance ? this.ensureLoaded() : undefined;
+    parallelLoad?.catch(() => {});
     const picked = await this.picker.pick("read");
     if (!picked) return undefined;
-    const mgr = await this.ensureLoaded();
+    const mgr = await (parallelLoad ?? this.ensureLoaded());
     return await mgr.mountPicked(picked, access);
   }
 

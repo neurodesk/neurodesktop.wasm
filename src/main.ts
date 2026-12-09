@@ -6,7 +6,7 @@ import { desktopImage } from "./desktop-image.ts";
 import { restoreApplicationMenu, type MenuBundle } from "./menu-bundle.ts";
 import { enableDesktopLaunchers, enableDesktopReadyLauncher, waitForDesktop } from "./desktop-session.ts";
 import { enableTouchControls } from "./touch-controls.ts";
-import { attachDesktop, desktopSize } from "./display.ts";
+import { attachDesktop, desktopSize, type AttachedDesktop } from "./display.ts";
 import { bootProgress } from "./boot-progress.ts";
 import { prepareCpus } from "./cpus.ts";
 import { enableFolderSharing } from "./sharing.ts";
@@ -24,13 +24,16 @@ const activity = transferIndicator();
 const topbar = document.querySelector<HTMLElement>(".topbar")!;
 const controls = topbar.querySelector<HTMLElement>(".controls")!;
 addViewSwitcher(topbar, "desktop", controls);
-const share = controls.querySelector<HTMLButtonElement>("#share")!;
+const shareControls = controls.querySelector<HTMLElement>("#share-controls")!;
+const displayScaleButton = controls.querySelector<HTMLButtonElement>("#display-scale")!;
 const sessionPanel = controls.querySelector<HTMLElement>("#diagnostics .panel")!;
+const copyDiagnosticsButton = sessionPanel.querySelector<HTMLButtonElement>("#copy-diagnostics")!;
+const diagnosticsStatus = sessionPanel.querySelector<HTMLElement>("#diagnostics-status")!;
 const narrowToolbar = matchMedia("(max-width: 30rem)");
 function arrangeToolbar() {
-  if (narrowToolbar.matches) sessionPanel.prepend(share);
+  if (narrowToolbar.matches) sessionPanel.prepend(shareControls);
   else {
-    controls.querySelector("#transfers")!.before(share);
+    controls.querySelector("#transfers")!.before(shareControls);
   }
 }
 narrowToolbar.addEventListener("change", arrangeToolbar);
@@ -57,6 +60,76 @@ function appendLog(message: string): void {
 }
 diagnostics.addEventListener("toggle", () => { if (diagnostics.open) log.textContent = transcript; });
 
+let activeCvmfs: Cvmfs | undefined;
+let attachedDesktop: AttachedDesktop | undefined;
+let desktopScaleMode: "fit" | "1:1" = "fit";
+
+function currentScaleDpr(): number {
+  if (desktopScaleMode !== "1:1") return 1;
+  const raw = Number.isFinite(window.devicePixelRatio) && window.devicePixelRatio > 0 ? window.devicePixelRatio : 1;
+  return Math.min(3, raw);
+}
+
+displayScaleButton.addEventListener("click", () => {
+  desktopScaleMode = desktopScaleMode === "fit" ? "1:1" : "fit";
+  desktop.dataset.scale = desktopScaleMode;
+  displayScaleButton.textContent = desktopScaleMode === "1:1" ? "1:1" : "Fit";
+  displayScaleButton.setAttribute("aria-pressed", String(desktopScaleMode === "1:1"));
+  attachedDesktop?.requestResize();
+  const screenCanvas = document.querySelector<HTMLCanvasElement>("#screen");
+  screenCanvas?.focus({ preventScroll: true });
+});
+
+copyDiagnosticsButton.addEventListener("click", () => {
+  copyDiagnosticsButton.disabled = true;
+  diagnosticsStatus.textContent = "Collecting…";
+  void (async () => {
+    try {
+      const [{ buildSanitizedDiagnosticsReport, cvmfsDiagnosticsFromRuntime, probeWebGpuMainThread }, { getCvmfsBudgetPreset }] =
+        await Promise.all([import("./diagnostics.ts"), import("./cvmfs/cache.ts")]);
+      const [webgpu, disk, estimate, persisted] = await Promise.all([
+        probeWebGpuMainThread(),
+        cacheManager.storage.catch(() => undefined),
+        navigator.storage?.estimate?.().catch(() => undefined),
+        navigator.storage?.persisted?.().catch(() => undefined),
+      ]);
+      const cvmfsStats = disk ? await disk.stats().catch(() => ({ count: 0, bytes: 0 })) : { count: 0, bytes: 0 };
+      const cvmfs = cvmfsDiagnosticsFromRuntime(
+        activeCvmfs ? { cvmfs: activeCvmfs } : undefined,
+        repository,
+      );
+      const report = buildSanitizedDiagnosticsReport({
+        view: "desktop",
+        appVersion: "1.0.0",
+        webgpu,
+        cvmfs,
+        storage: {
+          opfsState: "n/a",
+          persistEnabled: false,
+          storagePersisted: persisted,
+          opfsFiles: 0,
+          opfsBytes: 0,
+          usageBytes: estimate?.usage,
+          quotaBytes: estimate?.quota,
+          cvmfsObjects: cvmfsStats.count,
+          cvmfsBytes: cvmfsStats.bytes,
+          cvmfsBudgetPreset: getCvmfsBudgetPreset(),
+          archiveRangeEntries: 0,
+          mlCacheEntries: 0,
+          mlCacheBytes: 0,
+          mlCacheUnknownSizeEntries: 0,
+        },
+      });
+      await navigator.clipboard.writeText(JSON.stringify(report, null, 2));
+      diagnosticsStatus.textContent = "Copied sanitized diagnostics JSON.";
+    } catch (error) {
+      diagnosticsStatus.textContent = `Could not copy diagnostics: ${errorText(error)}`;
+    } finally {
+      copyDiagnosticsButton.disabled = false;
+    }
+  })();
+});
+
 function errorText(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
@@ -77,9 +150,11 @@ async function mountRepository(vm: KernelHandle, signal: AbortSignal, menuBundle
     await vm.mount(mountPath, archiveOverlay(fs, cacheManager.resolveImage), { readOnly: true, timeout: 180_000 });
     signal.throwIfAborted();
     await cacheManager.connected(vm, fs);
+    activeCvmfs = fs;
     repoStatus.textContent = "Loading Neurodesk applications…";
   } catch (error) {
     fs?.close();
+    if (activeCvmfs === fs) activeCvmfs = undefined;
     if (signal.aborted) return;
     cacheManager.disconnected();
     repoStatus.textContent = "CVMFS unavailable";
@@ -118,6 +193,9 @@ async function boot(): Promise<void> {
   const fail = (error: unknown) => {
     if (failed) return;
     failed = true;
+    activeCvmfs = undefined;
+    attachedDesktop = undefined;
+    displayScaleButton.disabled = true;
     session.abort();
     void (vm ? vm.stop().catch(() => {}) : Promise.resolve()).finally(() => void cacheManager.vmStopped());
     status.textContent = errorText(error);
@@ -178,7 +256,12 @@ async function boot(): Promise<void> {
     const online = (await vm.stats()).cpus;
     document.querySelector("#memory")!.textContent = `${vm.memoryMiB} MiB RAM · ${online} vCPU${online === 1 ? "" : "s"}`;
     const canvas = document.querySelector<HTMLCanvasElement>("#screen")!;
-    attachDesktop(vm, canvas, session.signal);
+    desktop.dataset.scale = desktopScaleMode;
+    attachedDesktop = attachDesktop(vm, canvas, session.signal, {
+      size: (host) => desktopSize(host, { scaleMode: desktopScaleMode }),
+      dpr: currentScaleDpr,
+    });
+    displayScaleButton.disabled = false;
     // The filesystem is range-read on demand. A cold CDN boot can take
     // longer to reach the first guest command than the SDK's default 30 s.
     const ready = await vm.exec("/bin/true", [], { user: "user", timeout: 600_000, signal: session.signal });
@@ -194,7 +277,7 @@ async function boot(): Promise<void> {
     progress.finish("desktop");
     enableDesktopLaunchers(vm, canvas, session.signal, appendLog);
     enableTouchControls(vm, canvas, session.signal, appendLog);
-    enableFolderSharing(vm, appendLog);
+    enableFolderSharing(vm, appendLog, session.signal);
     image.close();
     overlay.hidden = true;
     enableDesktopReadyLauncher(vm, canvas, session.signal, appendLog);

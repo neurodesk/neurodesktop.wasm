@@ -1,13 +1,13 @@
 import type { WorkerKernel } from "unkernel/web";
 import type { XServer, XWindow } from "../container/xserver.ts";
-import type { LocalMounts } from "../storage/local-mounts.ts";
+import type { LazyLocalMounts } from "../storage/local-mounts-lazy.ts";
 import type { Workspace } from "./files.ts";
 import type { DisplayView } from "./display-tab.ts";
 import type { GuiAppEntry } from "./gui-apps.ts";
 
 export interface ContainersE2EHost {
   workspace: Workspace;
-  localMounts: LocalMounts;
+  localMounts: LazyLocalMounts;
   refreshExplorer: () => Promise<void>;
   openDisplayWith: (vm: WorkerKernel, x: XServer) => Promise<DisplayView>;
   setMockGuiApps: (apps: GuiAppEntry[] | undefined, onLaunch?: (app: GuiAppEntry, args: string[]) => void) => void;
@@ -20,10 +20,14 @@ export interface FakeHostFolderApi {
 
 function makeFakeFsaHandle(name: string, initialFiles: Record<string, string>) {
   const tree = new Map<string, Uint8Array>();
+  const mtimes = new Map<string, number>();
+  let clock = 1_700_000_000_000;
   const enc = new TextEncoder();
   const dec = new TextDecoder();
   for (const [k, v] of Object.entries(initialFiles)) {
-    tree.set(k.replace(/^\/+|\/+$/g, ""), enc.encode(v));
+    const clean = k.replace(/^\/+|\/+$/g, "");
+    tree.set(clean, enc.encode(v));
+    mtimes.set(clean, ++clock);
   }
 
   const makeDir = (prefix: string): FileSystemDirectoryHandle => {
@@ -89,7 +93,8 @@ function makeFakeFsaHandle(name: string, initialFiles: Record<string, string>) {
       name: leaf,
       async getFile() {
         const cur = tree.get(fullPath) ?? initialBytes;
-        return new File([cur.slice()], leaf, { lastModified: Date.now() });
+        const mtime = mtimes.get(fullPath) ?? clock;
+        return new File([cur.slice()], leaf, { lastModified: mtime });
       },
       async createWritable() {
         const chunks: Uint8Array[] = [];
@@ -112,6 +117,7 @@ function makeFakeFsaHandle(name: string, initialFiles: Record<string, string>) {
               off += c.byteLength;
             }
             tree.set(fullPath, merged);
+            mtimes.set(fullPath, ++clock);
           },
           async abort() {},
         };
@@ -150,12 +156,22 @@ export function installContainersE2EHooks(host: ContainersE2EHost): void {
   } | undefined;
 
   const api = {
+    localMountsLoaded: () => host.localMounts.loaded,
     async mountFakeLocalFolder(name: string, files: Record<string, string>) {
       const fake = makeFakeFsaHandle(name, files);
-      const mounted = await host.localMounts.mountHandle(fake.handle, "read", { persist: false });
+      const mgr = await host.localMounts.ensureLoaded();
+      const mounted = await mgr.mountHandle(fake.handle, "read", { persist: false });
       hostFolders.set(mounted.name, fake);
       await host.refreshExplorer();
       return mounted;
+    },
+    async removeWorkspacePath(path: string, refresh = true) {
+      await host.workspace.remove(path);
+      if (refresh) await host.refreshExplorer();
+    },
+    symlinkMemoryPath(linkPath: string, target: string) {
+      const clean = linkPath.replace(/^\/+/, "");
+      host.workspace.memory.symlink(`/${clean}`, target);
     },
     readFakeHostFile(mountName: string, relPath: string): string | undefined {
       return hostFolders.get(mountName)?.readHostFile(relPath);

@@ -726,7 +726,9 @@ export class XServer {
         "-c",
         `
           for id in $(xprop -root _NET_CLIENT_LIST | sed -n 's/.*# //p' | tr -d ,); do
-            printf '%s\\t%s\\n' "$id" "$(xprop -id "$id" _NET_WM_NAME WM_NAME 2>/dev/null | sed -n 's/^[A-Z_]*([A-Z0-9_]*) = "\\(.*\\)"$/\\1/p' | head -1)"
+            props=$(xprop -id "$id" _NET_WM_NAME WM_NAME 2>/dev/null) || continue
+            title=$(printf '%s\\n' "$props" | sed -n 's/^[A-Z_]*([A-Z0-9_]*) = "\\(.*\\)"$/\\1/p' | head -1)
+            printf '%s\\t%s\\n' "$id" "$title"
           done
         `,
       ],

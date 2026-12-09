@@ -385,3 +385,77 @@ test("Wave V Track 1 Round 4: LazyLocalMounts.ensureLoaded retries cleanly after
     lazy.dispose();
   }
 });
+
+test("Wave X Track 2: LazyLocalMounts.mount('readwrite') preloads in parallel with picker while 'read' cancel stays unloaded", async () => {
+  const ws = new Workspace(new LocalMemoryFs());
+  const events: string[] = [];
+  let loadCalls = 0;
+  let resolvePick!: (val: Awaited<ReturnType<FolderPicker["pick"]>>) => void;
+  let pickPromise = new Promise<Awaited<ReturnType<FolderPicker["pick"]>>>((r) => {
+    resolvePick = r;
+  });
+
+  const picker: FolderPicker = {
+    capability: "fsa",
+    pick() {
+      events.push("pick");
+      return pickPromise;
+    },
+  };
+
+  let failLoad = false;
+  const loader = async () => {
+    loadCalls++;
+    events.push(`load#${loadCalls}`);
+    if (failLoad) throw new Error("chunk load failed");
+    return await import("../../src/storage/local-mounts.ts");
+  };
+
+  const lazy = new LazyLocalMounts(
+    { workspace: ws },
+    {
+      picker,
+      loader,
+      probe: async () => false,
+      dbName: `wave-x-rw-preload-${Date.now()}`,
+    },
+  );
+
+  try {
+    // 1. Default read-only cancel does NOT trigger loader.
+    const roCancel = lazy.mount("read");
+    assert.equal(loadCalls, 0, "read-only mount must not preload before picker resolves");
+    resolvePick(undefined);
+    assert.equal(await roCancel, undefined);
+    assert.equal(loadCalls, 0);
+    assert.equal(lazy.loaded, false);
+
+    // 2. Shift+click readwrite starts loader in parallel with picker AND handles cancel cleanly even if load rejects.
+    failLoad = true;
+    pickPromise = new Promise((r) => {
+      resolvePick = r;
+    });
+    const rwCancel = lazy.mount("readwrite");
+    assert.equal(loadCalls, 1, "readwrite mount must start loading in parallel with picker");
+    assert.deepEqual(events.slice(-2), ["load#1", "pick"]);
+    resolvePick(undefined);
+    assert.equal(await rwCancel, undefined, "cancelled readwrite mount must resolve undefined cleanly even if parallel load failed");
+    assert.equal(lazy.loaded, false);
+
+    // 3. Subsequent readwrite mount retries loader and succeeds with readwrite access.
+    failLoad = false;
+    pickPromise = new Promise((r) => {
+      resolvePick = r;
+    });
+    const rwMount = lazy.mount("readwrite");
+    assert.equal(loadCalls, 2);
+    const dir = makeFakeDir("rw_study", "rw-1", { "a.txt": "ok" });
+    resolvePick({ kind: "fsa", name: dir.name, handle: dir });
+    const mounted = await rwMount;
+    assert.ok(mounted);
+    assert.equal(mounted.access, "readwrite");
+    assert.equal(lazy.loaded, true);
+  } finally {
+    lazy.dispose();
+  }
+});
