@@ -150,6 +150,15 @@ export function registerVsCodeDisplay(options: VsCodeDisplayOptions): VsCodeDisp
       if (arg instanceof vscode.Uri) {
         relPath = workspaceRelPathFromUri(arg);
         guestPath = guestPathFor(relPath);
+        const rootSeg = relPath.split("/")[0] ?? "";
+        // Capture mount / in-memory identity BEFORE awaiting `workspace.stat` so validation and binding match.
+        const mount = localMounts.get(rootSeg);
+        if (mount) {
+          boundMountRoot = rootSeg;
+          boundMountId = mount.mountId;
+        } else {
+          boundMemoryIno = workspace.memory.stat(`/${relPath}`)?.ino;
+        }
         let st: { type: string; ino?: number | bigint };
         try {
           st = await workspace.stat(relPath);
@@ -167,13 +176,23 @@ export function registerVsCodeDisplay(options: VsCodeDisplayOptions): VsCodeDisp
         if (st.type !== "file") {
           throw new Error(`Refusing to open non-regular entry "/data/${relPath}" (${st.type}) in a GUI app.`);
         }
-        const rootSeg = relPath.split("/")[0] ?? "";
-        const mount = localMounts.get(rootSeg);
-        if (mount) {
-          boundMountRoot = rootSeg;
-          boundMountId = mount.mountId;
+        // Re-verify identity immediately after stat to reject races during the stat await.
+        if (boundMountRoot !== undefined && boundMountId !== undefined) {
+          const postMount = localMounts.get(boundMountRoot);
+          if (!postMount || postMount.mountId !== boundMountId) {
+            throw new Error(`Local folder "${boundMountRoot}" changed or was unmounted during GUI file validation.`);
+          }
         } else {
-          boundMemoryIno = workspace.memory.stat(`/${relPath}`)?.ino;
+          if (workspace.folders.has(rootSeg)) {
+            throw new Error(`Workspace path "/data/${relPath}" is now shadowed by a mounted local folder.`);
+          }
+          const postMem = workspace.memory.stat(`/${relPath}`);
+          if (!postMem || postMem.type !== "file") {
+            throw new Error(`File "/data/${relPath}" changed during GUI file validation; please retry.`);
+          }
+          if (boundMemoryIno !== undefined && postMem.ino !== undefined && postMem.ino !== boundMemoryIno) {
+            throw new Error(`File "/data/${relPath}" was replaced during GUI file validation; please retry.`);
+          }
         }
       } else if (arg && typeof arg === "object") {
         if (arg.kind === "build" && arg.build) scopedBuild = arg.build;
@@ -285,7 +304,7 @@ export function registerVsCodeDisplay(options: VsCodeDisplayOptions): VsCodeDisp
         chosen.exec,
         guestPath ? [guestPath] : [],
         revalidateFile || assertFileBinding
-          ? { beforeSpawn: revalidateFile, assertReady: assertFileBinding }
+          ? { beforeSpawn: revalidateFile, assertReady: assertFileBinding, afterSpawn: revalidateFile }
           : undefined,
       );
     } catch (error) {

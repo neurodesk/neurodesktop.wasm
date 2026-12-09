@@ -322,4 +322,65 @@ test("Wave W Round 2: resolveGuiGuestFileArg rejects directories and symlinks", 
     () => resolveGuiGuestFileArg(ws, "sub-01/link.nii.gz"),
     /non-regular entry.*symlink/i,
   );
+
+  // If the file is replaced with a new inode WHILE workspace.stat() is awaiting, reject instead of binding the replacement!
+  const origStat = ws.stat.bind(ws);
+  let replaced = false;
+  ws.stat = async (p: string) => {
+    const res = await origStat(p);
+    if (!replaced && p === "sub-01/t1.nii.gz") {
+      replaced = true;
+      mem.rm("/sub-01/t1.nii.gz", { force: true });
+      mem.writeFile("/sub-01/t1.nii.gz", new Uint8Array([9, 9, 9]));
+    }
+    return res;
+  };
+  await assert.rejects(
+    () => resolveGuiGuestFileArg(ws, "sub-01/t1.nii.gz"),
+    /replaced during GUI file validation/i,
+  );
+  assert.equal(replaced, true);
+});
+
+test("Wave W Round 3: disposed or superseded Display view cannot emit onNotify to parent status", async () => {
+  const notifications: string[] = [];
+  const { created, factory } = makeFakeViewFactory();
+  const host = createDisplayOverlayHost({
+    onStatus: (text) => notifications.push(text),
+    createView: factory,
+  });
+
+  const fakeX = { state: "running", running: true, imageMiB: () => 5, async start() {} } as unknown as XServer;
+  const rtA = {
+    hasDisplay: true,
+    kernel: {} as WorkerKernel,
+    displayEpoch: 0,
+    async xserver() { return fakeX; },
+    async stopDisplay() {},
+    async restartDisplay() {},
+  } as unknown as ContainerRuntime;
+  const rtB = {
+    hasDisplay: true,
+    kernel: {} as WorkerKernel,
+    displayEpoch: 0,
+    async xserver() { return fakeX; },
+    async stopDisplay() {},
+    async restartDisplay() {},
+  } as unknown as ContainerRuntime;
+
+  await host.openForRuntime(rtA);
+  const viewA = created[0];
+  viewA.options?.onNotify?.("active A", "info");
+  assert.deepEqual(notifications, ["active A"]);
+
+  // Supersede viewA with viewB -> stale notifications from viewA must be ignored!
+  await host.openForRuntime(rtB);
+  const viewB = created[1];
+  viewA.options?.onNotify?.("stale A", "error");
+  assert.deepEqual(notifications, ["active A"], "superseded view must not overwrite parent status");
+
+  // Dispose host -> notifications from viewB must also be ignored!
+  host.dispose();
+  viewB.options?.onNotify?.("stale B", "error");
+  assert.deepEqual(notifications, ["active A"], "disposed view must not overwrite parent status");
 });

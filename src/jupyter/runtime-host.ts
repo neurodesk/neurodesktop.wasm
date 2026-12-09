@@ -169,15 +169,26 @@ export function discoverGuiApps(
   return found;
 }
 
+export interface GuiFileBinding {
+  wsPath: string;
+  guestPath: string;
+  mountRoot?: string;
+  mountId?: number;
+  memoryIno?: number | bigint;
+}
+
 /**
  * Normalizes and validates a JupyterLab/workspace relative file path into a safe single
  * guest `/data/...` argv argument, rejecting foreign drives, absolute paths, traversal,
- * NUL bytes, and missing files.
+ * NUL bytes, directories, symlinks, and missing files. Captures mount/inode identity
+ * BEFORE awaiting `workspace.stat` and verifies it still matches after so the validated
+ * file and bound identity are guaranteed identical.
  */
 export async function resolveGuiGuestFileArg(
   workspace: Workspace,
   rawPath: string,
-): Promise<{ wsPath: string; guestPath: string }> {
+  localMounts?: LocalMountsLike,
+): Promise<GuiFileBinding> {
   if (typeof rawPath !== "string" || !rawPath.trim()) {
     throw new Error("File path is empty.");
   }
@@ -205,6 +216,13 @@ export async function resolveGuiGuestFileArg(
   if (guestPath === "/data") {
     throw new Error(`Invalid workspace path "${rawPath}".`);
   }
+
+  const rootSeg = clean.split("/")[0] ?? "";
+  // Capture mount / in-memory identity BEFORE awaiting `workspace.stat` so validation and binding match.
+  const initialMount = localMounts?.get(rootSeg);
+  const initialMountId = initialMount?.mountId;
+  const initialIno = initialMountId === undefined ? workspace.memory.stat(`/${clean}`)?.ino : undefined;
+
   let attr: { type: string } | undefined;
   try {
     attr = await workspace.stat(clean);
@@ -222,7 +240,32 @@ export async function resolveGuiGuestFileArg(
   if (attr.type !== "file") {
     throw new Error(`Refusing to open non-regular entry "/data/${clean}" (${attr.type}) in a GUI app.`);
   }
-  return { wsPath: clean, guestPath };
+
+  // Re-verify identity immediately after stat to reject races during the stat await.
+  if (initialMountId !== undefined) {
+    const postMount = localMounts?.get(rootSeg);
+    if (!postMount || postMount.mountId !== initialMountId) {
+      throw new Error(`Local folder "${rootSeg}" changed or was unmounted during GUI file validation.`);
+    }
+  } else {
+    if (workspace.folders.has(rootSeg)) {
+      throw new Error(`Workspace path "/data/${clean}" is now shadowed by a mounted local folder.`);
+    }
+    const postMem = workspace.memory.stat(`/${clean}`);
+    if (!postMem || postMem.type !== "file") {
+      throw new Error(`File "/data/${clean}" changed during GUI file validation; please retry.`);
+    }
+    if (initialIno !== undefined && postMem.ino !== undefined && postMem.ino !== initialIno) {
+      throw new Error(`File "/data/${clean}" was replaced during GUI file validation; please retry.`);
+    }
+  }
+
+  return {
+    wsPath: clean,
+    guestPath,
+    ...(initialMountId !== undefined ? { mountRoot: rootSeg, mountId: initialMountId } : {}),
+    ...(initialIno !== undefined ? { memoryIno: initialIno } : {}),
+  };
 }
 
 export { defaultGuiAppForFile };

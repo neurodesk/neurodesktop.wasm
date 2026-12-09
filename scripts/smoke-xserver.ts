@@ -160,8 +160,16 @@ try {
   }
   process.exitCode = 1;
 } finally {
-  if (x) {
-    await x.dispose().catch(() => {});
+  // Bound cleanup so a stuck VM/X operation after the global deadline cannot hang teardown.
+  if (globalSignal.aborted) {
+    await withSignal(vm.stop(), AbortSignal.timeout(5_000)).catch(() => {});
+    if (x) {
+      await withSignal(x.dispose(), AbortSignal.timeout(3_000)).catch(() => {});
+    }
+  } else {
+    if (x) {
+      await withSignal(x.dispose(), AbortSignal.timeout(10_000)).catch(() => {});
+    }
+    await withSignal(vm.stop(), AbortSignal.timeout(10_000)).catch(() => {});
   }
-  await vm.stop().catch(() => {});
 }

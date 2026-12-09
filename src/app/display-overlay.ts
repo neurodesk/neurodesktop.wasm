@@ -8,6 +8,8 @@ export interface DisplayLaunchOptions {
   beforeSpawn?: () => Promise<void> | void;
   /** Optional synchronous guard checked right before and after `vm.spawn`. */
   assertReady?: () => void;
+  /** Optional async post-spawn validation (kills spawned process on failure). */
+  afterSpawn?: () => Promise<void> | void;
 }
 
 export interface DisplayOverlayHost {
@@ -168,12 +170,20 @@ export function createDisplayOverlayHost(options: DisplayOverlayHostOptions): Di
       document.body.append(overlay);
     }
     const handleWindows = (_windows: XWindow[]) => {};
-    view = viewFactory(vm, x, handleWindows, {
+    let mountedView: DisplayView | undefined;
+    mountedView = viewFactory(vm, x, handleWindows, {
       onStop: callbacks.onStop,
       onRestart: callbacks.onRestart,
-      onNotify: (msg, kind) => options.onStatus(msg, kind === "error" ? "failed" : "ready"),
-      onClose: () => setOpen(false),
+      onNotify: (msg, kind) => {
+        if (disposed || view !== mountedView) return;
+        options.onStatus(msg, kind === "error" ? "failed" : "ready");
+      },
+      onClose: () => {
+        if (disposed || view !== mountedView) return;
+        setOpen(false);
+      },
     });
+    view = mountedView;
     if (overlay && view.element) {
       overlay.replaceChildren(view.element);
     }
@@ -268,19 +278,22 @@ export function createDisplayOverlayHost(options: DisplayOverlayHostOptions): Di
         launchView?.clearStatus(launchToken);
       };
       let exited: Promise<RunResult>;
+      let kill: (() => void) | undefined;
       try {
-        ({ exited } = await runtime.launch(build, exec, args, {
+        ({ exited, kill } = await runtime.launch(build, exec, args, {
           beforeSpawn: launchOptions?.beforeSpawn,
           assertReady: () => {
             assertNotDisposed();
             launchOptions?.assertReady?.();
           },
+          afterSpawn: launchOptions?.afterSpawn,
         }));
       } catch (err) {
         clearLaunchStatus();
         throw err;
       }
       if (disposed) {
+        try { kill?.(); } catch {}
         clearLaunchStatus();
         throw new DOMException("Display host was disposed.", "AbortError");
       }

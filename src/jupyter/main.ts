@@ -43,6 +43,7 @@ import type {
   CatalogTool,
   ExportWorkspaceResult,
   BridgeGuiApp,
+  BridgeGuiFileBinding,
   BridgeOpenGuiAppResult,
   NeurodeskBridge,
   WorkspaceEntry,
@@ -1000,19 +1001,38 @@ const bridge: NeurodeskBridge = {
     return discoverGuiApps(apps, tools, build);
   },
 
+  async prepareGuiFile(wsPath: string): Promise<BridgeGuiFileBinding> {
+    if (!displayWanted) {
+      throw new Error("Display is disabled for this session (remove ?gui=0 to enable X11).");
+    }
+    const { resolveGuiGuestFileArg } = await import("./runtime-host.ts");
+    return await resolveGuiGuestFileArg(workspace, wsPath, localMounts);
+  },
+
   async openInGuiApp(
     wsPath: string,
     app?: Pick<BridgeGuiApp, "build" | "exec" | "label" | "tool">,
+    binding?: BridgeGuiFileBinding,
   ): Promise<BridgeOpenGuiAppResult> {
     if (!displayWanted) {
       throw new Error("Display is disabled for this session (remove ?gui=0 to enable X11).");
     }
     const { defaultGuiAppForFile, resolveGuiGuestFileArg } = await import("./runtime-host.ts");
-    const { wsPath: cleanPath, guestPath } = await resolveGuiGuestFileArg(workspace, wsPath);
+    const fresh = await resolveGuiGuestFileArg(workspace, wsPath, localMounts);
+    const resolved = binding ?? fresh;
+    if (binding) {
+      if (binding.wsPath !== fresh.wsPath || binding.guestPath !== fresh.guestPath) {
+        throw new Error(`GUI file binding mismatch for "${wsPath}"; please retry.`);
+      }
+      if (binding.mountId !== fresh.mountId || binding.memoryIno !== fresh.memoryIno) {
+        throw new Error(`File "/data/${fresh.wsPath}" changed or was remounted during app selection; please retry.`);
+      }
+    }
+    const cleanPath = resolved.wsPath;
+    const guestPath = resolved.guestPath;
     const rootSeg = cleanPath.split("/")[0] ?? "";
-    const initialMount = localMounts.get(rootSeg);
-    const initialMountId = initialMount?.mountId;
-    const initialIno = initialMountId === undefined ? workspace.memory.stat(`/${cleanPath}`)?.ino : undefined;
+    const initialMountId = resolved.mountId;
+    const initialIno = resolved.memoryIno;
 
     const assertFileBinding = () => {
       if (initialMountId !== undefined) {
@@ -1077,6 +1097,7 @@ const bridge: NeurodeskBridge = {
     const res = await displayBridge.launchGuiApp(chosen.build, chosen.exec, [guestPath], {
       beforeSpawn: revalidateFile,
       assertReady: assertFileBinding,
+      afterSpawn: revalidateFile,
     });
     return { started: res.started, app: chosen, guestPath };
   },

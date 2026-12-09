@@ -658,11 +658,22 @@ export interface BridgeNiimathQuickOpResult {
   opacity: number;
 }
 
+export const GUI_IMAGING_EXT_RE =
+  /\.(nii(\.gz)?|mgz|mgh|nrrd|mha|mhd|mif(\.gz)?|gii|trk|tck|vtk|dcm|edf|bdf|vhdr|set|fif)$/i;
+
 export interface BridgeGuiApp {
   build: string;
   tool: string;
   label: string;
   exec: string;
+}
+
+export interface BridgeGuiFileBinding {
+  wsPath: string;
+  guestPath: string;
+  mountRoot?: string;
+  mountId?: number;
+  memoryIno?: number | bigint;
 }
 
 export interface BridgeOpenGuiAppResult {
@@ -838,9 +849,11 @@ export interface NeurodeskBridge {
   displayAvailable(): boolean;
   openDisplay(): Promise<{ state: string; imageMiB: number }>;
   listGuiApps(build?: string): Promise<BridgeGuiApp[]>;
+  prepareGuiFile(wsPath: string): Promise<BridgeGuiFileBinding>;
   openInGuiApp(
     wsPath: string,
     app?: Pick<BridgeGuiApp, "build" | "exec" | "label" | "tool">,
+    binding?: BridgeGuiFileBinding,
   ): Promise<BridgeOpenGuiAppResult>;
   launchGuiApp(build: string, exec: string, args?: string[]): Promise<{ started: boolean }>;
   stopDisplay(): Promise<void>;

@@ -1,18 +1,21 @@
 import { Dialog, showDialog, showErrorMessage } from "@jupyterlab/apputils";
 import { Widget } from "@lumino/widgets";
-import { errorMessage, getBridge, type BridgeGuiApp } from "./bridge.ts";
+import {
+  errorMessage,
+  getBridge,
+  GUI_IMAGING_EXT_RE,
+  type BridgeGuiApp,
+  type BridgeGuiFileBinding,
+} from "./bridge.ts";
 
 const IMAGE_GUI_PREFERENCE = [/fsleyes/i, /itk-?snap/i, /mrview/i, /freeview/i, /mricrogl/i, /slicer/i];
 
 function pickDefaultAppIndex(apps: readonly BridgeGuiApp[], filePath?: string): number {
   if (!apps.length) return 0;
-  if (filePath) {
-    const lower = filePath.toLowerCase();
-    if (/\.(nii(\.gz)?|mgz|mgh|nrrd|mha|mhd|mif(\.gz)?|gii|trk|tck|vtk)$/.test(lower)) {
-      for (const pattern of IMAGE_GUI_PREFERENCE) {
-        const idx = apps.findIndex((a) => pattern.test(a.label) || pattern.test(a.exec));
-        if (idx >= 0) return idx;
-      }
+  if (filePath && GUI_IMAGING_EXT_RE.test(filePath)) {
+    for (const pattern of IMAGE_GUI_PREFERENCE) {
+      const idx = apps.findIndex((a) => pattern.test(a.label) || pattern.test(a.exec));
+      if (idx >= 0) return idx;
     }
   }
   return 0;
@@ -79,8 +82,21 @@ export async function executeOpenInGuiApp(options: {
     return undefined;
   }
 
-  const filePath = options.filePath?.trim() || undefined;
+  // Preserve selected filename verbatim (do not trim valid trailing whitespace in filenames).
+  const filePath = typeof options.filePath === "string" && options.filePath.length > 0 ? options.filePath : undefined;
   const build = options.build?.trim() || undefined;
+
+  // Bind and validate the target file BEFORE displaying any app picker so a remount or file
+  // replacement while the user is choosing an application is detected and rejected.
+  let fileBinding: BridgeGuiFileBinding | undefined;
+  if (filePath !== undefined) {
+    try {
+      fileBinding = await bridge.prepareGuiFile(filePath);
+    } catch (err) {
+      void showErrorMessage("Cannot Open File in GUI App", errorMessage(err));
+      return undefined;
+    }
+  }
 
   let apps: BridgeGuiApp[];
   try {
@@ -116,8 +132,8 @@ export async function executeOpenInGuiApp(options: {
   }
 
   try {
-    if (filePath) {
-      const opened = await bridge.openInGuiApp(filePath, chosen);
+    if (filePath !== undefined) {
+      const opened = await bridge.openInGuiApp(filePath, chosen, fileBinding);
       return { started: opened.started };
     }
     return await bridge.launchGuiApp(chosen.build, chosen.exec, []);

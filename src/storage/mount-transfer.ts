@@ -210,7 +210,19 @@ export async function commitCopyToWorkspace(
     if (workspace.folders.has(segs[0])) {
       throw new Error(`Refusing to copy into mounted folder "${segs[0]}".`);
     }
-    // Stream in bounded slices so huge allocations don't spike concurrently.
+    // Open a single immutable File/Blob snapshot per file so chunks can never mix two
+    // versions of a concurrently modified host file, and validate exact planned byte size.
+    const snapshot = await workspace.blob(item.sourcePath);
+    assertMountUnchanged();
+    if (options?.signal?.aborted) {
+      throw new DOMException("Copy to workspace was cancelled.", "AbortError");
+    }
+    if (snapshot.size !== item.size) {
+      throw new Error(
+        `Source file "${item.sourcePath}" changed during copy (expected ${item.size} bytes, got ${snapshot.size}); please retry.`,
+      );
+    }
+    // Stream in bounded slices from the single snapshot so huge allocations don't spike concurrently.
     const buf = new Uint8Array(item.size);
     let off = 0;
     while (off < item.size) {
@@ -219,11 +231,10 @@ export async function commitCopyToWorkspace(
         throw new DOMException("Copy to workspace was cancelled.", "AbortError");
       }
       const chunkLen = Math.min(COPY_CHUNK_BYTES, item.size - off);
-      const chunk = await workspace.readRange(item.sourcePath, off, chunkLen);
-      if (chunk.byteLength === 0) break;
-      if (chunk.byteLength > item.size - off) {
+      const chunk = new Uint8Array(await snapshot.slice(off, off + chunkLen).arrayBuffer());
+      if (chunk.byteLength !== chunkLen) {
         throw new Error(
-          `Source file "${item.sourcePath}" grew during copy (expected ${item.size} bytes); please retry.`,
+          `Source file "${item.sourcePath}" changed during copy (expected ${item.size} bytes, got ${off + chunk.byteLength}); please retry.`,
         );
       }
       buf.set(chunk, off);
@@ -231,23 +242,7 @@ export async function commitCopyToWorkspace(
       copiedBytes += chunk.byteLength;
       options?.onProgress?.(copiedBytes, plan.totalBytes, item.destPath);
     }
-    if (off !== item.size) {
-      throw new Error(
-        `Source file "${item.sourcePath}" changed during copy (expected ${item.size} bytes, got ${off}); please retry.`,
-      );
-    }
-    // Probe 1 byte past `item.size` so a file that grew after planning is never silently truncated.
-    assertMountUnchanged();
-    if (options?.signal?.aborted) {
-      throw new DOMException("Copy to workspace was cancelled.", "AbortError");
-    }
-    const trailing = await workspace.readRange(item.sourcePath, item.size, 1);
-    if (trailing.byteLength > 0) {
-      throw new Error(
-        `Source file "${item.sourcePath}" grew during copy (expected ${item.size} bytes); please retry.`,
-      );
-    }
-    // Re-check abort AFTER the final probe before staging.
+    // Re-check abort & mount identity AFTER the final slice before staging.
     assertMountUnchanged();
     if (options?.signal?.aborted) {
       throw new DOMException("Copy to workspace was cancelled.", "AbortError");
@@ -314,23 +309,35 @@ export async function planWriteBack(
   }
 
   if (rootStat.type !== "dir") {
+    if (rootStat.type !== "file") {
+      throw new Error(`Refusing to export non-regular workspace entry "/data/${cleanSrc}" (${rootStat.type}).`);
+    }
     const fileName = srcSegs[srcSegs.length - 1];
     const targetRelPath = cleanTargetDir ? `${cleanTargetDir}/${fileName}` : fileName;
+    const size = rootStat.size ?? 0;
+    const sourceIno = rootStat.ino;
     const existsOnHost = await checkHostExists(targetRelPath);
     if (existsOnHost) overwriteCount++;
-    const size = rootStat.size ?? 0;
     items.push({
       sourcePath: cleanSrc,
       targetRelPath,
       size,
       existsOnHost,
-      ...(rootStat.ino !== undefined ? { sourceIno: rootStat.ino } : {}),
+      ...(sourceIno !== undefined ? { sourceIno } : {}),
     });
     totalBytes += size;
   } else {
+    // Snapshot the entire in-memory tree synchronously FIRST so every planned entry captures
+    // its real regular-file inode with zero awaits between directory enumeration and stat.
     const folderName = srcSegs[srcSegs.length - 1];
     const baseTarget = cleanTargetDir ? `${cleanTargetDir}/${folderName}` : folderName;
-    const walkMem = async (curSrc: string, curTarget: string, depth: number): Promise<void> => {
+    const planned: Array<{
+      sourcePath: string;
+      targetRelPath: string;
+      size: number;
+      sourceIno?: number | bigint;
+    }> = [];
+    const walkMemSync = (curSrc: string, curTarget: string, depth: number): void => {
       if (depth > DEFAULT_TRANSFER_MAX_DEPTH) return;
       for (const entry of workspace.memory.readdir(`/${curSrc}`)) {
         if (entry.name === "." || entry.name === "..") continue;
@@ -341,24 +348,31 @@ export async function planWriteBack(
         const nextSrc = `${curSrc}/${entry.name}`;
         const nextTarget = `${curTarget}/${entry.name}`;
         if (entry.type === "dir") {
-          await walkMem(nextSrc, nextTarget, depth + 1);
+          walkMemSync(nextSrc, nextTarget, depth + 1);
         } else {
           const st = workspace.memory.stat(`/${nextSrc}`);
-          const size = st?.size ?? 0;
-          const existsOnHost = await checkHostExists(nextTarget);
-          if (existsOnHost) overwriteCount++;
-          items.push({
+          if (!st) continue;
+          if (st.type === "symlink") {
+            skippedSymlinks++;
+            continue;
+          }
+          if (st.type !== "file") continue;
+          planned.push({
             sourcePath: nextSrc,
             targetRelPath: nextTarget,
-            size,
-            existsOnHost,
-            ...(st?.ino !== undefined ? { sourceIno: st.ino } : {}),
+            size: st.size ?? 0,
+            ...(st.ino !== undefined ? { sourceIno: st.ino } : {}),
           });
-          totalBytes += size;
         }
       }
     };
-    await walkMem(cleanSrc, baseTarget, 0);
+    walkMemSync(cleanSrc, baseTarget, 0);
+    for (const entry of planned) {
+      const existsOnHost = await checkHostExists(entry.targetRelPath);
+      if (existsOnHost) overwriteCount++;
+      items.push({ ...entry, existsOnHost });
+      totalBytes += entry.size;
+    }
   }
 
   return {
@@ -478,10 +492,10 @@ export async function commitWriteBack(
         if (srcStat.type !== "file") {
           throw new Error(`Refusing to export non-regular workspace entry "/data/${cleanSrc}" (${srcStat.type}).`);
         }
-        if (item.sourceIno !== undefined && srcStat.ino !== undefined && srcStat.ino !== item.sourceIno) {
+        if (srcStat.ino !== undefined && item.sourceIno !== srcStat.ino) {
           throw new Error(`Source file "/data/${cleanSrc}" was replaced after export preview; please retry.`);
         }
-        bytes = workspace.memory.readFile(`/${cleanSrc}`).slice();
+        bytes = workspace.memory.readFile(`/${cleanSrc}`);
       } catch (err) {
         failed.push({ path: item.targetRelPath, error: err instanceof Error ? err.message : String(err) });
         continue;
@@ -489,6 +503,7 @@ export async function commitWriteBack(
       if (!checkCanMutate(item.targetRelPath)) break;
 
       let stream: FileSystemWritableFileStream | undefined;
+      let cleanupEmptyCreatedFile: (() => Promise<void>) | undefined;
       try {
         // Resolve parent directory first, then check leaf existence directly on `dir`
         // immediately before opening/creating the file handle.
@@ -573,23 +588,46 @@ export async function commitWriteBack(
             }
             continue;
           }
+          cleanupEmptyCreatedFile = async () => {
+            try {
+              const current = await fileHandle.getFile();
+              if (current.size === 0) {
+                await dir.removeEntry(fileName);
+              }
+            } catch {}
+          };
         }
 
-        if (!checkCanMutate(item.targetRelPath)) break;
+        if (!checkCanMutate(item.targetRelPath)) {
+          await cleanupEmptyCreatedFile?.();
+          cleanupEmptyCreatedFile = undefined;
+          break;
+        }
         stream = await fileHandle.createWritable({ keepExistingData: false });
-        if (bytes.length) await stream.write(bytes.slice());
         if (!checkCanMutate(item.targetRelPath)) {
           await stream.abort().catch(() => {});
           stream = undefined;
+          await cleanupEmptyCreatedFile?.();
+          cleanupEmptyCreatedFile = undefined;
+          break;
+        }
+        if (bytes.length) await stream.write(bytes as Uint8Array<ArrayBuffer>);
+        if (!checkCanMutate(item.targetRelPath)) {
+          await stream.abort().catch(() => {});
+          stream = undefined;
+          await cleanupEmptyCreatedFile?.();
+          cleanupEmptyCreatedFile = undefined;
           break;
         }
         await stream.close();
         stream = undefined;
+        cleanupEmptyCreatedFile = undefined;
         written.push(item.targetRelPath);
         writtenBytes += bytes.byteLength;
         options?.onProgress?.(writtenBytes, plan.totalBytes, item.targetRelPath);
       } catch (err) {
         if (stream) await stream.abort().catch(() => {});
+        await cleanupEmptyCreatedFile?.();
         failed.push({ path: item.targetRelPath, error: err instanceof Error ? err.message : String(err) });
       }
     }

@@ -1,4 +1,9 @@
-import type { BidsIssueSeverity, BridgeBidsFinding, BridgeBidsInspection } from "./bridge.ts";
+import {
+  GUI_IMAGING_EXT_RE,
+  type BidsIssueSeverity,
+  type BridgeBidsFinding,
+  type BridgeBidsInspection,
+} from "./bridge.ts";
 import type { BidsHealthSummary } from "./bids-health.ts";
 import { ACTIVE_TAB_CSS, BTN_CSS } from "./bids-ui.ts";
 
@@ -173,7 +178,7 @@ export function renderLocalBidsReport(options: LocalReportRenderOptions): void {
       openBtn.addEventListener("click", () => onOpenPath(target));
       btnGroup.append(openBtn);
 
-      if (displayAvailable && /\.(nii|nii\.gz|mgh|mgz|gii|trk|tck|dcm|edf|bdf|vhdr|set|fif)$/i.test(target)) {
+      if (displayAvailable && GUI_IMAGING_EXT_RE.test(target)) {
         const guiBtn = document.createElement("button");
         guiBtn.type = "button";
         guiBtn.textContent = "GUI…";

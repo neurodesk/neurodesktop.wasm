@@ -633,6 +633,8 @@ export class ContainerRuntime {
       beforeSpawn?: () => Promise<void> | void;
       /** Optional synchronous check invoked immediately before/after `vm.spawn` with zero awaits between. */
       assertReady?: () => void;
+      /** Optional async post-spawn validation (e.g. re-statting a mounted file); kills `proc` on failure. */
+      afterSpawn?: () => Promise<void> | void;
     },
   ): Promise<{ exited: Promise<RunResult>; kill: () => void }> {
     if (this.stopped) throw new Error("Container runtime has stopped.");
@@ -675,17 +677,21 @@ export class ContainerRuntime {
       ],
       { pty: false, env: this.env(true) },
     );
-    if (this.stopped || this._displayEpoch !== launchEpoch || !x.running) {
-      try { proc.kill("TERM"); } catch {}
-      throw new Error("Display was stopped or restarted during app launch.");
-    }
-    if (options?.assertReady) {
-      try {
-        options.assertReady();
-      } catch (err) {
-        try { proc.kill("TERM"); } catch {}
-        throw err;
+    const verifyPostSpawn = () => {
+      if (this.stopped || this._displayEpoch !== launchEpoch || !x.running) {
+        throw new Error("Display was stopped or restarted during app launch.");
       }
+      options?.assertReady?.();
+    };
+    try {
+      verifyPostSpawn();
+      if (options?.afterSpawn) {
+        await options.afterSpawn();
+        verifyPostSpawn();
+      }
+    } catch (err) {
+      try { proc.kill("TERM"); } catch {}
+      throw err;
     }
 
     const MAX_TAIL = 65_536;

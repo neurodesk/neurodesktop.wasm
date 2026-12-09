@@ -313,6 +313,9 @@ export function displayView(
   let pasteController: AbortController | undefined;
 
   const session = new AbortController();
+  const notify = (msg: string, kind?: "info" | "error") => {
+    if (!session.signal.aborted) options.onNotify?.(msg, kind);
+  };
   const desktop = attachDesktop(vm, canvas, session.signal, {
     resized: (signal) => x.resized(signal),
     size: (h) => desktopSize(h, { scaleMode }),
@@ -395,10 +398,10 @@ export function displayView(
       exitFullscreenIfActive();
     } else if (typeof element.requestFullscreen === "function") {
       void element.requestFullscreen().catch((err) => {
-        options.onNotify?.(`Fullscreen unavailable: ${err instanceof Error ? err.message : String(err)}`, "info");
+        notify(`Fullscreen unavailable: ${err instanceof Error ? err.message : String(err)}`, "info");
       });
     } else {
-      options.onNotify?.("Fullscreen is not supported in this browser.", "info");
+      notify("Fullscreen is not supported in this browser.", "info");
     }
   });
 
@@ -406,13 +409,13 @@ export function displayView(
     void (async () => {
       try {
         if (!navigator.clipboard?.writeText) {
-          options.onNotify?.("DISPLAY=:0 (clipboard API unavailable)", "info");
+          notify("DISPLAY=:0 (clipboard API unavailable)", "info");
           return;
         }
         await navigator.clipboard.writeText("DISPLAY=:0");
-        options.onNotify?.("Copied DISPLAY=:0 to clipboard.", "info");
+        notify("Copied DISPLAY=:0 to clipboard.", "info");
       } catch (err) {
-        options.onNotify?.(`Could not copy DISPLAY=:0: ${err instanceof Error ? err.message : String(err)}`, "info");
+        notify(`Could not copy DISPLAY=:0: ${err instanceof Error ? err.message : String(err)}`, "info");
       }
     })();
   });
@@ -422,7 +425,7 @@ export function displayView(
       pasteController.abort(new DOMException("Paste cancelled", "AbortError"));
       pasteController = undefined;
       syncControlStates();
-      options.onNotify?.("Cancelled X11 paste.", "info");
+      notify("Cancelled X11 paste.", "info");
       return;
     }
     if (!x.running) return;
@@ -439,7 +442,7 @@ export function displayView(
             await x.pasteText(text, combined);
           }
           if (!ctrl.signal.aborted) {
-            options.onNotify?.(`Typed ${text.length} character(s) into X11.`, "info");
+            notify(`Typed ${text.length} character(s) into X11.`, "info");
             canvas.focus();
           }
         } catch (err) {
@@ -449,7 +452,7 @@ export function displayView(
           syncControlStates();
         }
       },
-      options.onNotify,
+      notify,
     );
   });
 
@@ -467,13 +470,13 @@ export function displayView(
         windows = [];
         onWindows([]);
         if (statusGen === stopToken) setStatusText("");
-        options.onNotify?.("Stopped X11 server.", "info");
+        notify("Stopped X11 server.", "info");
       } catch (err) {
         const retryHint = Boolean((x as { hasActiveMount?: boolean }).hasActiveMount)
           ? " — click Stop X11 to retry cleanup"
           : "";
         setStatusText(`Stop X11 failed: ${err instanceof Error ? err.message : String(err)}${retryHint}`);
-        options.onNotify?.(statusText, "error");
+        notify(statusText, "error");
       } finally {
         lifecycleBusy = false;
         render();
@@ -495,11 +498,11 @@ export function displayView(
         if (options.onRestart) await options.onRestart();
         else await x.restart();
         if (statusGen === restartToken) setStatusText("");
-        options.onNotify?.("Restarted X11 server.", "info");
+        notify("Restarted X11 server.", "info");
         canvas.focus();
       } catch (err) {
         setStatusText(`Restart X11 failed: ${err instanceof Error ? err.message : String(err)}`);
-        options.onNotify?.(statusText, "error");
+        notify(statusText, "error");
       } finally {
         lifecycleBusy = false;
         render();
@@ -559,12 +562,12 @@ export function displayView(
       syncPollMode();
     },
     dispose: () => {
+      session.abort();
       exitFullscreenIfActive();
       pasteController?.abort(new DOMException("Display disposed", "AbortError"));
       pasteController = undefined;
       unsubState?.();
       poller.dispose();
-      session.abort();
     },
   };
 }
