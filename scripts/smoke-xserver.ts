@@ -3,6 +3,7 @@ import { createKernel } from "unkernel/node";
 import { X_SHARE_SETUP } from "../src/container/x-env.ts";
 import { xImageBases } from "../src/container/x-images.ts";
 import { XServer } from "../src/container/xserver.ts";
+import { pollUntil, withSignal } from "./smoke-utils.ts";
 
 /**
  * Live-VM X11 smoke test running the production `XServer` stack inside a real
@@ -21,50 +22,6 @@ const globalSignal = AbortSignal.timeout(TIMEOUT_MS);
 const imageBases = process.env.X_IMAGE_BASE
   ? [process.env.X_IMAGE_BASE]
   : xImageBases().filter((url) => /^https?:\/\//i.test(url));
-
-function sleep(ms: number, signal?: AbortSignal): Promise<void> {
-  if (signal?.aborted) {
-    return Promise.reject(signal.reason ?? new DOMException("Operation timed out", "AbortError"));
-  }
-  return new Promise((resolve, reject) => {
-    const onAbort = () => {
-      clearTimeout(timer);
-      reject(signal!.reason ?? new DOMException("Operation timed out", "AbortError"));
-    };
-    const timer = setTimeout(() => {
-      signal?.removeEventListener("abort", onAbort);
-      resolve();
-    }, ms);
-    signal?.addEventListener("abort", onAbort, { once: true });
-  });
-}
-
-async function pollUntil<T>(
-  label: string,
-  fn: () => Promise<T | undefined>,
-  timeoutMs: number,
-  signal: AbortSignal,
-  intervalMs = 250,
-): Promise<T> {
-  const deadline = performance.now() + timeoutMs;
-  let lastError: unknown;
-  while (performance.now() < deadline) {
-    signal.throwIfAborted();
-    try {
-      const value = await fn();
-      if (value !== undefined) return value;
-      lastError = undefined;
-    } catch (err) {
-      lastError = err;
-    }
-    await sleep(intervalMs, signal);
-  }
-  throw new Error(
-    lastError
-      ? `Timed out waiting for ${label} (${timeoutMs}ms): ${String(lastError)}`
-      : `Timed out waiting for ${label} (${timeoutMs}ms)`,
-  );
-}
 
 /** Extracts the characters reported by `xev` `KeyPress` `XLookupString` lines. */
 function decodeXevKeyPressText(xevStdout: string): string {
@@ -87,26 +44,6 @@ function decodeXevKeyPressText(xevStdout: string): string {
     }
   }
   return out;
-}
-
-function withSignal<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
-  if (signal.aborted) {
-    return Promise.reject(signal.reason ?? new DOMException("Operation timed out", "AbortError"));
-  }
-  return new Promise<T>((resolve, reject) => {
-    const onAbort = () => reject(signal.reason ?? new DOMException("Operation timed out", "AbortError"));
-    signal.addEventListener("abort", onAbort, { once: true });
-    promise.then(
-      (val) => {
-        signal.removeEventListener("abort", onAbort);
-        resolve(val);
-      },
-      (err) => {
-        signal.removeEventListener("abort", onAbort);
-        reject(err);
-      },
-    );
-  });
 }
 
 const t0 = performance.now();

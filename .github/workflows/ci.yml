@@ -192,6 +192,11 @@ jobs:
       - name: Run live-VM X11 server smoke (Xorg, Openbox, xdotool paste/cancel, stop/restart)
         run: |
           npm run smoke:xserver
+      - name: Run live-VM container GUI launch smoke (ContainerRuntime.launch, /data round-trip, stopDisplay cancel)
+        run: |
+          mkdir -p test-artifacts/smoke-live
+          set -o pipefail
+          npm run smoke:container-gui 2>&1 | tee test-artifacts/smoke-live/smoke-container-gui.log
       - name: Run full live-VM Playwright smoke suite
         run: |
           python scripts/smoke-jupyter.py --trace-dir test-artifacts/smoke-live

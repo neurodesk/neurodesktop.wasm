@@ -11,6 +11,7 @@
     "smoke:cvmfs": "node scripts/smoke-cvmfs.ts",
     "smoke:desktop-stream": "node scripts/smoke-desktop-stream.mjs",
     "smoke:xserver": "node --experimental-wasm-jspi scripts/smoke-xserver.ts",
+    "smoke:container-gui": "node --experimental-wasm-jspi scripts/smoke-container-gui.ts",
     "smoke:guest": "node scripts/smoke-guest.ts",
     "smoke:menu": "node scripts/smoke-menu.ts",
     "postinstall": "patch-package",
