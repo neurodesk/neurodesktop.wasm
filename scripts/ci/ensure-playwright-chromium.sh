@@ -264,29 +264,28 @@ filter_official_ubuntu_list() {
 }
 
 filter_official_ubuntu_deb822() {
-  # Unfolds RFC-822 continuation lines before filtering `URIs:` so multi-line URIs
-  # cannot smuggle third-party mirrors into the official Ubuntu-only retry sources.
+  # Unfolds ONLY `URIs:` continuation lines (case-insensitively) so multi-line third-party
+  # URIs are stripped while multi-line fields such as inline armored `Signed-By:` PGP keys
+  # keep their exact original line breaks intact.
   awk '
     BEGIN { RS=""; ORS="\n\n" }
     {
       n = split($0, raw, "\n")
-      fc = 0
-      for (i = 1; i <= n; i++) {
-        if (raw[i] ~ /^[[:space:]]*#/) continue
-        if (raw[i] ~ /^[ \t]/ && fc > 0) {
-          fields[fc] = fields[fc] " " raw[i]
-        } else if (raw[i] != "") {
-          fields[++fc] = raw[i]
-        }
-      }
       out = ""
       has_official_uri = 0
-      for (i = 1; i <= fc; i++) {
-        line = fields[i]
-        if (line ~ /^[[:space:]]*URIs:[[:space:]]*/) {
-          rest = line
-          sub(/^[[:space:]]*URIs:[[:space:]]*/, "", rest)
-          m = split(rest, uris, /[[:space:]]+/)
+      uri_buf = ""
+      in_uris = 0
+
+      for (i = 1; i <= n; i++) {
+        line = raw[i]
+        if (line ~ /^[[:space:]]*#/) continue
+        if (in_uris) {
+          if (line ~ /^[ \t]/) {
+            uri_buf = uri_buf " " line
+            continue
+          }
+          # Flush accumulated URIs field before handling the next field.
+          m = split(uri_buf, uris, /[[:space:]]+/)
           kept = ""
           for (j = 1; j <= m; j++) {
             u = uris[j]
@@ -298,10 +297,34 @@ filter_official_ubuntu_deb822() {
             has_official_uri = 1
             out = (out == "" ? "URIs: " kept : out "\nURIs: " kept)
           }
-        } else {
+          uri_buf = ""
+          in_uris = 0
+        }
+        if (tolower(line) ~ /^[[:space:]]*uris:[[:space:]]*/) {
+          rest = line
+          sub(/^[[:space:]]*[Uu][Rr][Ii][Ss]:[[:space:]]*/, "", rest)
+          uri_buf = rest
+          in_uris = 1
+        } else if (line != "") {
           out = (out == "" ? line : out "\n" line)
         }
       }
+
+      if (in_uris) {
+        m = split(uri_buf, uris, /[[:space:]]+/)
+        kept = ""
+        for (j = 1; j <= m; j++) {
+          u = uris[j]
+          if (u ~ /^(https?:\/\/([a-z0-9-]+\.)*(archive|security|ports)\.ubuntu\.com\/[^[:space:]]*|mirror\+file:\/etc\/apt\/apt-mirrors\.txt)$/) {
+            kept = (kept == "" ? u : kept " " u)
+          }
+        }
+        if (kept != "") {
+          has_official_uri = 1
+          out = (out == "" ? "URIs: " kept : out "\nURIs: " kept)
+        }
+      }
+
       if (has_official_uri) print out
     }
   ' "$1" | rewrite_ubuntu_mirror_urls
@@ -393,7 +416,7 @@ resolve_fallback_shared_libs() {
       # Require a concrete `Package: <pkg>` stanza; `apt-cache show` can exit 0 for
       # purely virtual packages (such as `libasound2` on Ubuntu 24.04) with no stanza.
       show_out="$(apt-cache -c "$apt_conf" show "$pkg" 2>/dev/null || true)"
-      if printf '%s\n' "$show_out" | grep -qx "Package: ${pkg}"; then
+      if printf '%s\n' "$show_out" | grep -qFx "Package: ${pkg}"; then
         resolved+=("$pkg")
         break
       fi

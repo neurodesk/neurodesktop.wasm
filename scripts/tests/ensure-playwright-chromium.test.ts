@@ -82,10 +82,15 @@ test("Wave X Track 1 (#11): prepare_fallback_apt_sources rewrites mirror+file an
       join(listD, "ubuntu.sources"),
       [
         "Types: deb",
-        "URIs: mirror+file:/etc/apt/apt-mirrors.txt",
+        "uris: mirror+file:/etc/apt/apt-mirrors.txt",
         "  https://continuation-smuggle.example.invalid/apt",
         "Suites: noble noble-updates",
         "Components: main universe",
+        "Signed-By:",
+        " -----BEGIN PGP PUBLIC KEY BLOCK-----",
+        " .",
+        " mQINBFtestkey==",
+        " -----END PGP PUBLIC KEY BLOCK-----",
         "",
         "Types: deb",
         "URIs: https://evil.thirdparty.example/ubuntu",
@@ -131,6 +136,11 @@ prepare_fallback_apt_sources`,
     assert.doesNotMatch(ubuntuSources, /mirror\+file/);
     assert.doesNotMatch(ubuntuSources, /evil\.thirdparty\.example/);
     assert.doesNotMatch(ubuntuSources, /continuation-smuggle\.example\.invalid/);
+    assert.match(
+      ubuntuSources,
+      /Signed-By:\n -----BEGIN PGP PUBLIC KEY BLOCK-----\n \.\n mQINBFtestkey==\n -----END PGP PUBLIC KEY BLOCK-----/,
+      "multi-line inline Signed-By PGP key must keep its exact line breaks",
+    );
 
     assert.throws(
       () => readFileSync(join(out, "sources.list.d", "ubuntu-thirdparty.sources")),
@@ -348,8 +358,10 @@ exit 0
     );
     chmodSync(fakeDpkg, 0o755);
 
-    // Simulate Ubuntu 24.04 noble: virtual `libasound2` & `libglib2.0-0` exit 0 with NO `Package:` record,
-    // while concrete `libasound2t64`, `libglib2.0-0t64`, and `libnss3` emit `Package: <name>`.
+    // Simulate Ubuntu 24.04 noble:
+    //  - `libasound2t64` is unavailable (exit 100) AND `libasound2` is purely virtual (exits 0 with NO `Package:` record)
+    //    -> MUST reach `libasound2` and reject it because no `Package: libasound2` record exists!
+    //  - `libglib2.0-0t64` and `libnss3` are concrete (`Package: <name>`) -> MUST be installed.
     const fakeAptCache = join(binDir, "apt-cache");
     writeFileSync(
       fakeAptCache,
@@ -360,7 +372,7 @@ case "$pkg" in
     echo "N: Can't select versions from package '$pkg' as it is purely virtual" >&2
     exit 0
     ;;
-  libasound2t64|libglib2.0-0t64|libnss3)
+  libglib2.0-0t64|libnss3)
     echo "Package: $pkg"
     exit 0
     ;;
@@ -401,8 +413,8 @@ exit 0
       "headless_shell shared-library failure must NOT trigger playwright install chromium download",
     );
     const aptLog = readFileSync(aptArgsLog, "utf8");
-    assert.match(aptLog, /install -y --no-install-recommends libasound2t64 libglib2\.0-0t64 libnss3/);
-    assert.doesNotMatch(aptLog, /\blibasound2\b|\blibglib2\.0-0\b|fonts-ipafont-gothic|fonts-wqy-zenhei|xfonts-/);
+    assert.match(aptLog, /install -y --no-install-recommends libglib2\.0-0t64 libnss3/);
+    assert.doesNotMatch(aptLog, /\blibasound2\b|\blibasound2t64\b|\blibglib2\.0-0\b|fonts-ipafont-gothic|fonts-wqy-zenhei|xfonts-/);
 
     // 3. Explicit missing-executable probe triggers reinstall; even if reinstall fails 3x,
     //    script MUST NOT abort before attempting apt shared-library repair!

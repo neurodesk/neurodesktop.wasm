@@ -30,13 +30,19 @@ const sessionPanel = controls.querySelector<HTMLElement>("#diagnostics .panel")!
 const copyDiagnosticsButton = sessionPanel.querySelector<HTMLButtonElement>("#copy-diagnostics")!;
 const diagnosticsStatus = sessionPanel.querySelector<HTMLElement>("#diagnostics-status")!;
 const compactShareToolbar = matchMedia("(max-width: 68rem)");
+const narrowScaleToolbar = matchMedia("(max-width: 30rem)");
 function arrangeToolbar() {
   if (compactShareToolbar.matches) sessionPanel.prepend(shareControls);
   else {
     controls.querySelector("#transfers")!.before(shareControls);
   }
+  if (narrowScaleToolbar.matches) sessionPanel.querySelector(".diagnostics-actions")!.append(displayScaleButton);
+  else {
+    controls.querySelector(".launchers")!.after(displayScaleButton);
+  }
 }
 compactShareToolbar.addEventListener("change", arrangeToolbar);
+narrowScaleToolbar.addEventListener("change", arrangeToolbar);
 arrangeToolbar();
 const desktop = document.querySelector<HTMLElement>("#desktop")!;
 const overlay = document.querySelector<HTMLElement>("#boot")!;
