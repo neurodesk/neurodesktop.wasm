@@ -251,7 +251,9 @@ export async function commitCopyToWorkspace(
       buf = new Uint8Array(await snapshot.arrayBuffer());
     } catch (err) {
       if (err instanceof DOMException && err.name === "NotReadableError") {
-        throw new Error(`Source file "${item.sourcePath}" changed during copy; please retry.`);
+        throw new Error(
+          `Source file "${item.sourcePath}" could not be read (it may have changed or lost read access); please retry.`,
+        );
       }
       throw err;
     }
@@ -487,13 +489,23 @@ export async function commitWriteBack(
       return Boolean(currentMount && currentMount.mountId === plan.mountId);
     };
 
+    const appendHint = (msg: string, hint: string): string => {
+      if (!hint) return msg;
+      const trimmed = msg.trimEnd();
+      const sep = /[.!?]$/.test(trimmed) ? " " : ". ";
+      return `${trimmed}${sep}${hint}`;
+    };
+
     /** Returns false and records mount-swap failure (if applicable) when host mutations must stop. */
-    const checkCanMutate = (targetRelPath: string): boolean => {
+    const checkCanMutate = (targetRelPath: string, hint = ""): boolean => {
       if (options?.signal?.aborted) return false;
       if (!isMountValid()) {
         failed.push({
           path: targetRelPath,
-          error: `Local folder "${plan.mountName}" changed during export; remaining files were not written.`,
+          error: appendHint(
+            `Local folder "${plan.mountName}" changed during export; remaining files were not written.`,
+            hint,
+          ),
         });
         return false;
       }
@@ -544,13 +556,14 @@ export async function commitWriteBack(
       let createdLeafFile = false;
       const leftoverHint = (): string => {
         if (createdLeafFile) {
-          return " An empty file may remain on disk (host files are never deleted automatically). Re-run with Overwrite if needed.";
+          return "An empty file may remain on disk (host files are never deleted automatically). Re-run with Overwrite if needed.";
         }
         if (createdParentDir) {
-          return " An empty parent directory may remain on disk (host entries are never deleted automatically).";
+          return "An empty parent directory may remain on disk (host entries are never deleted automatically).";
         }
         return "";
       };
+      const checkItemMutate = (): boolean => checkCanMutate(item.targetRelPath, leftoverHint());
       const reportCancelledAfterCreate = () => {
         if (!options?.signal?.aborted) return;
         if (createdLeafFile) {
@@ -567,6 +580,28 @@ export async function commitWriteBack(
           });
         }
       };
+      const ensureSubdir = async (
+        parent: FileSystemDirectoryHandle,
+        seg: string,
+      ): Promise<FileSystemDirectoryHandle | undefined> => {
+        // Always probe with `create: false` first so existing directories never set `createdParentDir`.
+        try {
+          return await parent.getDirectoryHandle(seg, { create: false });
+        } catch (err) {
+          if (!(err instanceof DOMException && err.name === "NotFoundError")) throw err;
+        }
+        if (!checkItemMutate()) {
+          reportCancelledAfterCreate();
+          return undefined;
+        }
+        createdParentDir = true;
+        const next = await parent.getDirectoryHandle(seg, { create: true });
+        if (!checkItemMutate()) {
+          reportCancelledAfterCreate();
+          return undefined;
+        }
+        return next;
+      };
       try {
         // Resolve parent directory first, then check leaf existence directly on `dir`
         // immediately before opening/creating the file handle.
@@ -575,18 +610,12 @@ export async function commitWriteBack(
         let stopExport = false;
         for (let i = 0; i < segs.length - 1; i++) {
           if (allowOverwrite) {
-            if (!checkCanMutate(item.targetRelPath)) {
-              reportCancelledAfterCreate();
+            const next = await ensureSubdir(dir, segs[i]);
+            if (!next) {
               stopExport = true;
               break;
             }
-            createdParentDir = true;
-            dir = await dir.getDirectoryHandle(segs[i], { create: true });
-            if (!checkCanMutate(item.targetRelPath)) {
-              reportCancelledAfterCreate();
-              stopExport = true;
-              break;
-            }
+            dir = next;
           } else {
             try {
               dir = await dir.getDirectoryHandle(segs[i], { create: false });
@@ -619,18 +648,12 @@ export async function commitWriteBack(
         if (parentMissing) {
           dir = rootHandle;
           for (let i = 0; i < segs.length - 1; i++) {
-            if (!checkCanMutate(item.targetRelPath)) {
-              reportCancelledAfterCreate();
+            const next = await ensureSubdir(dir, segs[i]);
+            if (!next) {
               stopExport = true;
               break;
             }
-            createdParentDir = true;
-            dir = await dir.getDirectoryHandle(segs[i], { create: true });
-            if (!checkCanMutate(item.targetRelPath)) {
-              reportCancelledAfterCreate();
-              stopExport = true;
-              break;
-            }
+            dir = next;
           }
           if (stopExport) break;
           // Re-check leaf right after creating missing parent segments in case another writer won the race.
@@ -648,7 +671,7 @@ export async function commitWriteBack(
         }
 
         // Re-check cancellation & mount identity immediately BEFORE opening/creating the host file entry.
-        if (!checkCanMutate(item.targetRelPath)) {
+        if (!checkItemMutate()) {
           reportCancelledAfterCreate();
           break;
         }
@@ -660,7 +683,7 @@ export async function commitWriteBack(
             fileHandle = await dir.getFileHandle(fileName, { create: false });
           } catch (err) {
             if (err instanceof DOMException && err.name === "NotFoundError") {
-              if (!checkCanMutate(item.targetRelPath)) {
+              if (!checkItemMutate()) {
                 reportCancelledAfterCreate();
                 break;
               }
@@ -690,19 +713,19 @@ export async function commitWriteBack(
           }
         }
 
-        if (!checkCanMutate(item.targetRelPath)) {
+        if (!checkItemMutate()) {
           reportCancelledAfterCreate();
           break;
         }
         stream = await fileHandle.createWritable({ keepExistingData: false });
-        if (!checkCanMutate(item.targetRelPath)) {
+        if (!checkItemMutate()) {
           await stream.abort().catch(() => {});
           stream = undefined;
           reportCancelledAfterCreate();
           break;
         }
         if (bytes.length) await stream.write(bytes as Uint8Array<ArrayBuffer>);
-        if (!checkCanMutate(item.targetRelPath)) {
+        if (!checkItemMutate()) {
           await stream.abort().catch(() => {});
           stream = undefined;
           reportCancelledAfterCreate();
@@ -718,7 +741,7 @@ export async function commitWriteBack(
       } catch (err) {
         if (stream) await stream.abort().catch(() => {});
         const baseMsg = err instanceof Error ? err.message : String(err);
-        failed.push({ path: item.targetRelPath, error: `${baseMsg}${leftoverHint()}` });
+        failed.push({ path: item.targetRelPath, error: appendHint(baseMsg, leftoverHint()) });
       }
     }
 

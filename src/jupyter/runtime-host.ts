@@ -183,8 +183,7 @@ export interface GuiFileBinding {
  * Normalizes and validates a JupyterLab/workspace relative file path into a safe single
  * guest `/data/...` argv argument, rejecting foreign drives, absolute paths, traversal,
  * NUL bytes, directories, symlinks, and missing files. Captures mount / in-memory identity
- * BEFORE awaiting `workspace.stat` and verifies it still matches after so the validated
- * file and bound identity are guaranteed identical.
+ * before awaiting `workspace.stat` and re-verifies after so races during validation are rejected.
  *
  * Note: For mounted FSAA/FileList folders, browser File System Access does not expose OS
  * inode numbers (`isSameEntry` compares paths only), so same-mount replacement detection is
@@ -312,8 +311,10 @@ export async function buildGuiFileLaunchGuards(options: {
       binding.mountId !== fresh.mountId ||
       binding.memoryIno !== fresh.memoryIno ||
       binding.fileSize !== fresh.fileSize ||
-      (fresh.fileMtimeMs !== undefined &&
-        (binding.fileMtimeMs === undefined || Math.trunc(binding.fileMtimeMs) !== Math.trunc(fresh.fileMtimeMs)))
+      ((binding.fileMtimeMs !== undefined || fresh.fileMtimeMs !== undefined) &&
+        (binding.fileMtimeMs === undefined ||
+          fresh.fileMtimeMs === undefined ||
+          Math.trunc(binding.fileMtimeMs) !== Math.trunc(fresh.fileMtimeMs)))
     ) {
       throw new Error(`File "/data/${fresh.wsPath}" changed or was replaced during app selection; please retry.`);
     }

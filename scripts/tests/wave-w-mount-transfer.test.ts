@@ -485,6 +485,45 @@ test("Wave W Round 5: cancelled commitWriteBack never deletes host entries and r
     assert.equal(res4.failed.length, 1, "cancellation during parent dir creation must be reported in failed");
     assert.equal(res4.failed[0].path, "nested/deep.txt");
     assert.match(res4.failed[0].error, /parent directory/i);
+
+    // Part E: cancelling an overwrite of an EXISTING nested file (`nested/existing.txt`) during
+    // `stream.write` must NOT report a false parent-directory creation and must keep the original intact!
+    ws.memory.writeFile("/nested_over/existing.txt", new TextEncoder().encode("updated-body"));
+    const ac5 = new AbortController();
+    let nestedDirCreateTrueCalls = 0;
+    const hostDir5 = makeFakeDir(
+      "export_nested_overwrite",
+      {},
+      {
+        onStreamWrite(fname) {
+          if (fname === "existing.txt") ac5.abort();
+        },
+      },
+    );
+    const preSub = await hostDir5.getDirectoryHandle("nested_over", { create: true });
+    const preFile = await preSub.getFileHandle("existing.txt", { create: true });
+    const preW = await preFile.createWritable();
+    await preW.write("keep-nested-original");
+    await preW.close();
+
+    const origGetDir5 = hostDir5.getDirectoryHandle.bind(hostDir5);
+    (hostDir5 as unknown as Record<string, unknown>).getDirectoryHandle = async (
+      dname: string,
+      opts?: { create?: boolean },
+    ) => {
+      if (opts?.create) nestedDirCreateTrueCalls++;
+      return origGetDir5(dname, opts);
+    };
+    const exportMount5 = await mounts.mountHandle(hostDir5, "read");
+    const plan5 = await planWriteBack(ws, mounts, "nested_over", exportMount5.name, "");
+    assert.equal(plan5.overwriteCount, 1);
+    const res5 = await commitWriteBack(ws, mounts, plan5, { conflictPolicy: "overwrite", signal: ac5.signal });
+    assert.equal(ac5.signal.aborted, true);
+    assert.equal(nestedDirCreateTrueCalls, 0, "existing nested parent must open with create:false");
+    assert.deepEqual(res5.written, []);
+    assert.deepEqual(res5.failed, [], "cancelling existing nested overwrite must not emit false directory failure");
+    const nestedIntact = await (await preSub.getFileHandle("existing.txt")).getFile();
+    assert.equal(await nestedIntact.text(), "keep-nested-original");
   } finally {
     mounts.dispose();
   }
