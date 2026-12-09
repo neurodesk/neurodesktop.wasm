@@ -1,8 +1,10 @@
 import { sha256 } from "@noble/hashes/sha2.js";
 import { bytesToHex } from "@noble/hashes/utils.js";
-import { arm64Build } from "../cvmfs/filesystem.ts";
+import { isValidArchiveBuildId } from "../build-id.ts";
 import type { ArchiveSource } from "./source.ts";
 import { fileArchive, systemPartition, type RemoteArchive } from "./image.ts";
+
+export { isValidArchiveBuildId };
 
 export interface ArchiveRecord {
   url: string;
@@ -36,11 +38,6 @@ export interface SaveArchiveOptions {
 type Dir = FileSystemDirectoryHandle & { keys(): AsyncIterable<string> };
 
 const LOCK_PREFIX = "neurodesk-archive:";
-
-/** Validates that a build ID matches Neurodesk's dated arm64 container build convention. */
-export function isValidArchiveBuildId(build: string): boolean {
-  return arm64Build.test(build);
-}
 
 /** Whether Web Locks coordination is available in this environment (required for safe deletion). */
 export function isArchiveLockSupported(): boolean {

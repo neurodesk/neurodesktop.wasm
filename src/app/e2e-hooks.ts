@@ -3,14 +3,14 @@ import type { XServer, XWindow } from "../container/xserver.ts";
 import type { LazyLocalMounts } from "../storage/local-mounts-lazy.ts";
 import type { Workspace } from "./files.ts";
 import type { DisplayView } from "./display-tab.ts";
-import type { GuiAppEntry } from "./gui-apps.ts";
+import type { GuiAppCandidate } from "./gui-open.ts";
 
 export interface ContainersE2EHost {
   workspace: Workspace;
   localMounts: LazyLocalMounts;
   refreshExplorer: () => Promise<void>;
   openDisplayWith: (vm: WorkerKernel, x: XServer) => Promise<DisplayView>;
-  setMockGuiApps: (apps: GuiAppEntry[] | undefined, onLaunch?: (app: GuiAppEntry, args: string[]) => void) => void;
+  setMockGuiApps: (apps: GuiAppCandidate[] | undefined, onLaunch?: (app: GuiAppCandidate, args: string[]) => void) => void;
 }
 
 export interface FakeHostFolderApi {
@@ -142,7 +142,7 @@ function makeFakeFsaHandle(name: string, initialFiles: Record<string, string>) {
  */
 export function installContainersE2EHooks(host: ContainersE2EHost): void {
   const hostFolders = new Map<string, ReturnType<typeof makeFakeFsaHandle>>();
-  const guiLaunches: Array<{ label: string; exec: string; args: string[] }> = [];
+  const guiLaunches: Array<{ label: string; exec: string; args: string[]; build?: string; tool?: string }> = [];
 
   let mockDisplayState: {
     running: boolean;
@@ -264,10 +264,16 @@ export function installContainersE2EHooks(host: ContainersE2EHost): void {
           }
         : undefined;
     },
-    seedMockGuiApps(apps: GuiAppEntry[]) {
+    seedMockGuiApps(apps: GuiAppCandidate[]) {
       guiLaunches.length = 0;
       host.setMockGuiApps(apps, (app, args) => {
-        guiLaunches.push({ label: app.label, exec: app.exec, args: [...args] });
+        guiLaunches.push({
+          label: app.label,
+          exec: app.exec,
+          args: [...args],
+          ...(app.build ? { build: app.build } : {}),
+          ...(app.tool ? { tool: app.tool } : {}),
+        });
       });
     },
     getGuiLaunches() {

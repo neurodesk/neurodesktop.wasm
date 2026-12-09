@@ -1,0 +1,191 @@
+import type { ModuleSystem } from "../container/modules.ts";
+import type { Build, ContainerRuntime } from "../container/runtime.ts";
+import { $ } from "./dom.ts";
+import type { Workspace } from "./files.ts";
+import type { AppInfo } from "./gui-apps.ts";
+import type { ShellTerminal } from "./terminal.ts";
+
+export interface ShellControllerHost {
+  workspace: Workspace;
+  getRuntime: () => ContainerRuntime | undefined;
+  getCatalogue: () => Map<string, Build[]>;
+  getApps: () => Record<string, AppInfo>;
+  getSelectedTool: () => string | undefined;
+  getSelectedBuild: () => string | undefined;
+  refreshSoon: (delay?: number) => void;
+}
+
+/**
+ * Manages `containers.html`'s shell panel with lazy-loaded `ShellTerminal` (xterm.js + CSS)
+ * and `ModuleSystem`, showing a lightweight HTML placeholder until the first shell starts.
+ * Buffers typed commands during dynamic imports and guards against stale tool/mode switches.
+ */
+export class ShellController {
+  private readonly host: ShellControllerHost;
+  private readonly containerEl = $("#terminal");
+  private readonly buildLabelEl = $("#terminal-build");
+  private shellTerminal: ShellTerminal | undefined;
+  private terminalLoading: Promise<ShellTerminal> | undefined;
+  private modules: ModuleSystem | undefined;
+  private modulesRuntime: ContainerRuntime | undefined;
+  private shellBuild: string | undefined;
+  /** The per-container shell (the default) or the Modules shell, outside the containers, with `module load`. */
+  private shellMode: "container" | "modules" = "container";
+  private shellGeneration = 0;
+  private awaitingShellStart = false;
+  private preLoadPending: string[] = [];
+
+  constructor(host: ShellControllerHost) {
+    this.host = host;
+    const placeholder = document.createElement("p");
+    placeholder.className = "terminal-placeholder";
+    placeholder.textContent = "The terminal opens once the container runtime has started.";
+    this.containerEl.replaceChildren(placeholder);
+
+    for (const toggle of document.querySelectorAll<HTMLButtonElement>("#shell-mode button")) {
+      toggle.addEventListener("click", () =>
+        this.setShellMode(toggle.dataset.mode === "modules" ? "modules" : "container"),
+      );
+    }
+    $("#restart").addEventListener("click", () => {
+      if (this.shellMode === "modules") void this.startModulesShell();
+      else {
+        const build = this.host.getSelectedBuild();
+        if (build) void this.startShell(build);
+      }
+    });
+    // Types `module load tool/version` for the selected build in the Modules shell.
+    $("#load-module").addEventListener("click", () => {
+      const runtime = this.host.getRuntime();
+      const selectedTool = this.host.getSelectedTool();
+      const selectedBuild = this.host.getSelectedBuild();
+      const build = this.host.getCatalogue().get(selectedTool ?? "")?.find((entry) => entry.id === selectedBuild);
+      if (!runtime || !build) return;
+      if (this.shellMode !== "modules" || !this.shellTerminal?.running) {
+        this.setShellMode("modules");
+      }
+      this.typeInTerminal(`module load ${build.tool}/${build.version}\r`);
+    });
+  }
+
+  get mode(): "container" | "modules" {
+    return this.shellMode;
+  }
+
+  get currentBuild(): string | undefined {
+    return this.shellBuild;
+  }
+
+  private async ensureTerminal(): Promise<ShellTerminal> {
+    if (this.shellTerminal) return this.shellTerminal;
+    if (!this.terminalLoading) {
+      this.terminalLoading = import("./terminal.ts")
+        .then(({ ShellTerminal }) => {
+          this.containerEl.replaceChildren();
+          const instance = new ShellTerminal(this.containerEl, {
+            // Pick up files the shell writes into mounted folders.
+            onOutput: () => this.host.refreshSoon(800),
+          });
+          this.shellTerminal = instance;
+          return instance;
+        })
+        .catch((err) => {
+          this.terminalLoading = undefined;
+          throw err;
+        });
+    }
+    return this.terminalLoading;
+  }
+
+  typeInTerminal(text: string): void {
+    if (this.shellTerminal && !this.awaitingShellStart) {
+      this.shellTerminal.type(text);
+    } else if (this.awaitingShellStart) {
+      this.preLoadPending.push(text);
+    }
+  }
+
+  private flushPendingToTerminal(terminal: ShellTerminal): void {
+    const queued = this.preLoadPending.splice(0);
+    for (const text of queued) {
+      terminal.type(text);
+    }
+  }
+
+  async startShell(build: string): Promise<void> {
+    const current = this.host.getRuntime();
+    if (!current) return;
+    const gen = ++this.shellGeneration;
+    this.shellBuild = build;
+    this.buildLabelEl.textContent = build;
+    this.awaitingShellStart = true;
+    this.preLoadPending = [];
+    let terminal: ShellTerminal;
+    try {
+      terminal = await this.ensureTerminal();
+    } catch {
+      if (gen === this.shellGeneration) this.awaitingShellStart = false;
+      return;
+    }
+    if (gen !== this.shellGeneration || this.host.getRuntime() !== current) return;
+    this.awaitingShellStart = false;
+    // Start drains the PTY until exit; flush queued input right after start() sets `starting = true`.
+    const runPromise = terminal.start(build, (cols, rows) => current.shell(build, cols, rows));
+    this.flushPendingToTerminal(terminal);
+    await runPromise;
+  }
+
+  async startModulesShell(): Promise<void> {
+    const current = this.host.getRuntime();
+    if (!current) return;
+    const gen = ++this.shellGeneration;
+    this.shellBuild = undefined;
+    this.buildLabelEl.textContent = "modules";
+    this.awaitingShellStart = true;
+    this.preLoadPending = [];
+    let terminal: ShellTerminal;
+    let system: ModuleSystem;
+    try {
+      const [loadedTerminal, modulesMod] = await Promise.all([
+        this.ensureTerminal(),
+        this.modules && this.modulesRuntime === current
+          ? Promise.resolve(undefined)
+          : import("../container/modules.ts"),
+      ]);
+      terminal = loadedTerminal;
+      if (gen !== this.shellGeneration || this.host.getRuntime() !== current) return;
+      if (!this.modules || this.modulesRuntime !== current) {
+        this.modules = new modulesMod!.ModuleSystem(current, {
+          files: this.host.workspace,
+          info: (tool) => this.host.getApps()[`${tool}_arm64`],
+        });
+        this.modulesRuntime = current;
+      }
+      system = this.modules;
+    } catch {
+      if (gen === this.shellGeneration) this.awaitingShellStart = false;
+      return;
+    }
+    if (gen !== this.shellGeneration || this.host.getRuntime() !== current) return;
+    this.awaitingShellStart = false;
+    const runPromise = terminal.start("the base system, outside the containers", (cols, rows) =>
+      system.shell(cols, rows),
+    );
+    this.flushPendingToTerminal(terminal);
+    await runPromise;
+  }
+
+  setShellMode(mode: "container" | "modules"): void {
+    if (!this.host.getRuntime()) return;
+    for (const toggle of document.querySelectorAll<HTMLButtonElement>("#shell-mode button")) {
+      toggle.setAttribute("aria-pressed", String(toggle.dataset.mode === mode));
+    }
+    if (mode === this.shellMode && (this.shellTerminal?.running || this.awaitingShellStart)) return;
+    this.shellMode = mode;
+    if (mode === "modules") void this.startModulesShell();
+    else {
+      const build = this.host.getSelectedBuild();
+      if (build) void this.startShell(build);
+    }
+  }
+}

@@ -2,8 +2,9 @@ import type { HostCommandContext } from "unkernel";
 import type { Workspace } from "../app/files.ts";
 import {
   defaultGuiAppForFile,
-  guiApps,
+  discoverGuiApps,
   type AppInfo,
+  type DiscoveredGuiApp,
 } from "../app/gui-apps.ts";
 import {
   buildGuiFileLaunchGuards,
@@ -122,56 +123,7 @@ export async function loadAppsInfo(run: ContainerRuntime): Promise<Record<string
   return raw as Record<string, AppInfo>;
 }
 
-export interface DiscoveredGuiApp {
-  build: string;
-  tool: string;
-  label: string;
-  exec: string;
-}
-
-/**
- * Joins Neurocommand `apps.json` metadata against available arm64 builds from CVMFS.
- * Retains distinct builds even when labels match, and distinguishes a specific build
- * query from a full-catalog query.
- */
-export function discoverGuiApps(
-  apps: Record<string, AppInfo>,
-  tools: Map<string, Build[]>,
-  requestedBuild?: string,
-): DiscoveredGuiApp[] {
-  const found: DiscoveredGuiApp[] = [];
-  const target = requestedBuild?.trim();
-  if (target) {
-    let matchedBuild: Build | undefined;
-    const byTool = tools.get(target);
-    if (byTool && byTool.length > 0) {
-      matchedBuild = byTool[0];
-    } else {
-      for (const builds of tools.values()) {
-        const exact = builds.find((b) => b.id === target);
-        if (exact) {
-          matchedBuild = exact;
-          break;
-        }
-      }
-    }
-    if (!matchedBuild) return [];
-    for (const entry of guiApps(apps, matchedBuild.tool, matchedBuild.id)) {
-      found.push({ build: matchedBuild.id, tool: matchedBuild.tool, label: entry.label, exec: entry.exec });
-    }
-    return found;
-  }
-
-  for (const [tool, builds] of tools) {
-    const newest = builds[0];
-    if (!newest) continue;
-    for (const entry of guiApps(apps, tool, newest.id)) {
-      found.push({ build: newest.id, tool, label: entry.label, exec: entry.exec });
-    }
-  }
-  found.sort((a, b) => a.label.localeCompare(b.label, undefined, { sensitivity: "base" }) || a.build.localeCompare(b.build));
-  return found;
-}
+export { discoverGuiApps, type DiscoveredGuiApp };
 
 /**
  * Normalizes and validates a JupyterLab/workspace relative file path into a safe single

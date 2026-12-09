@@ -1,28 +1,22 @@
 import type { ArchiveLibrary } from "../archives/library.ts";
-import { isValidArchiveBuildId } from "../archives/storage.ts";
-import { setCvmfsBudgetPreset, type CacheBudgetPreset, type DiskCache } from "../cvmfs/cache.ts";
+import { isValidArchiveBuildId } from "../build-id.ts";
+import type { CacheBudgetPreset, DiskCache } from "../cvmfs/cache.ts";
 import type { ContainerRuntime } from "../container/runtime.ts";
 import type { SanitizedDiagnosticsReport } from "../diagnostics.ts";
-import { repository } from "../repository.ts";
 import {
   isOpfsSupported,
   setContainerSourceMode,
   type ContainerSourceMode,
   type OpfsPersistence,
 } from "../storage/opfs.ts";
-import {
-  clearCvmfsDiskCache,
-  clearMlModelCache,
-  getStorageSummary,
-  pruneCvmfsDiskCache,
-} from "../storage/storage-summary.ts";
 import { formatSize, type Workspace } from "./files.ts";
 import { ask, toast } from "./ui.ts";
 
 export interface StoragePanelHost {
   workspace: Workspace;
   opfs: OpfsPersistence;
-  archiveLibrary: ArchiveLibrary;
+  getArchiveLibrary: () => Promise<ArchiveLibrary>;
+  peekArchiveLibrary: () => ArchiveLibrary | undefined;
   getRuntime: () => ContainerRuntime | undefined;
   getActiveDiskCache: () => DiskCache | undefined;
   getSelectedBuild: () => string | undefined;
@@ -47,7 +41,7 @@ const $ = <T extends HTMLElement>(selector: string) => document.querySelector<T>
  * images), Save Locally button, and System Diagnostics popover.
  */
 export function mountStorageAndDiagnosticsPanel(host: StoragePanelHost): StoragePanelController {
-  const { workspace, opfs, archiveLibrary, errorText } = host;
+  const { workspace, opfs, errorText } = host;
 
   const persistCheckbox = $<HTMLInputElement>("#persist-data");
   const persistNote = $("#persist-note");
@@ -212,7 +206,10 @@ export function mountStorageAndDiagnosticsPanel(host: StoragePanelHost): Storage
     }
   }
 
-  function renderSavedArchiveList(entries: Awaited<ReturnType<ArchiveLibrary["listSaved"]>>): void {
+  function renderSavedArchiveList(
+    entries: Awaited<ReturnType<ArchiveLibrary["listSaved"]>>,
+    archiveLibrary: ArchiveLibrary,
+  ): void {
     storageSavedListEl.replaceChildren();
     if (entries.length === 0) {
       const empty = document.createElement("div");
@@ -289,8 +286,9 @@ export function mountStorageAndDiagnosticsPanel(host: StoragePanelHost): Storage
       return;
     }
     saveArchiveBtn.hidden = false;
-    const active = archiveLibrary.isSaving(build);
-    const prog = archiveLibrary.activeProgress(build);
+    const lib = host.peekArchiveLibrary();
+    const active = lib?.isSaving(build) ?? false;
+    const prog = lib?.activeProgress(build);
     saveArchiveBtn.textContent = active ? "Cancel save" : "Save locally";
     if (active && prog) {
       const pct = prog.total > 0 ? ` (${Math.min(100, Math.round((prog.done / prog.total) * 100))}%)` : "";
@@ -314,6 +312,7 @@ export function mountStorageAndDiagnosticsPanel(host: StoragePanelHost): Storage
 
   async function startLocalArchiveSave(build: string): Promise<void> {
     try {
+      const archiveLibrary = await host.getArchiveLibrary();
       await archiveLibrary.saveBuild(build, () => {
         updateSaveArchiveButton();
       });
@@ -335,8 +334,9 @@ export function mountStorageAndDiagnosticsPanel(host: StoragePanelHost): Storage
   saveArchiveBtn.addEventListener("click", () => {
     const selectedBuild = host.getSelectedBuild();
     if (!selectedBuild) return;
-    if (archiveLibrary.isSaving(selectedBuild)) {
-      archiveLibrary.cancelSave(selectedBuild);
+    const lib = host.peekArchiveLibrary();
+    if (lib?.isSaving(selectedBuild)) {
+      lib.cancelSave(selectedBuild);
       return;
     }
     void startLocalArchiveSave(selectedBuild);
@@ -346,10 +346,15 @@ export function mountStorageAndDiagnosticsPanel(host: StoragePanelHost): Storage
     if (storageRefreshPromise) return storageRefreshPromise;
     const run = (async () => {
       try {
-        const [info, saved, usageMod] = await Promise.all([
+        const [{ getStorageSummary }, { repository }, usageMod, archiveLibrary] = await Promise.all([
+          import("../storage/storage-summary.ts"),
+          import("../repository.ts"),
+          import("../storage/workspace-usage.ts"),
+          host.getArchiveLibrary(),
+        ]);
+        const [info, saved] = await Promise.all([
           getStorageSummary(repository, opfs, host.getActiveDiskCache()),
           archiveLibrary.listSaved().catch(() => []),
-          import("../storage/workspace-usage.ts"),
         ]);
         const usage = usageMod.inspectWorkspaceUsage(workspace, {
           maxResults: 20,
@@ -389,7 +394,7 @@ export function mountStorageAndDiagnosticsPanel(host: StoragePanelHost): Storage
         if (info.lastError) lines.push(`Warning: ${info.lastError}`);
         storageSummaryEl.textContent = lines.join("\n");
         renderWorkspaceUsageList(usage);
-        renderSavedArchiveList(saved);
+        renderSavedArchiveList(saved, archiveLibrary);
       } catch (error) {
         storageSummaryEl.textContent = `Could not inspect storage: ${errorText(error)}`;
       }
@@ -413,12 +418,20 @@ export function mountStorageAndDiagnosticsPanel(host: StoragePanelHost): Storage
     const run = (async () => {
       diagnosticsOutputEl.textContent = "Collecting diagnostics…";
       try {
-        const {
-          buildSanitizedDiagnosticsReport,
-          cvmfsDiagnosticsFromRuntime,
-          formatDiagnosticsLines,
-          probeWebGpuMainThread,
-        } = await import("../diagnostics.ts");
+        const [
+          {
+            buildSanitizedDiagnosticsReport,
+            cvmfsDiagnosticsFromRuntime,
+            formatDiagnosticsLines,
+            probeWebGpuMainThread,
+          },
+          { getStorageSummary },
+          { repository },
+        ] = await Promise.all([
+          import("../diagnostics.ts"),
+          import("../storage/storage-summary.ts"),
+          import("../repository.ts"),
+        ]);
         const [storage, webgpu] = await Promise.all([
           getStorageSummary(repository, opfs, host.getActiveDiskCache()),
           probeWebGpuMainThread(),
@@ -477,6 +490,11 @@ export function mountStorageAndDiagnosticsPanel(host: StoragePanelHost): Storage
     const preset = cvmfsBudgetSelect.value as CacheBudgetPreset;
     cvmfsBudgetSelect.disabled = true;
     void (async () => {
+      const [{ setCvmfsBudgetPreset }, { pruneCvmfsDiskCache }, { repository }] = await Promise.all([
+        import("../cvmfs/cache.ts"),
+        import("../storage/storage-summary.ts"),
+        import("../repository.ts"),
+      ]);
       setCvmfsBudgetPreset(preset);
       if (preset === "unlimited") {
         setStorageNote("Budget saved: unlimited.");
@@ -511,6 +529,10 @@ export function mountStorageAndDiagnosticsPanel(host: StoragePanelHost): Storage
   storagePruneBtn.addEventListener("click", () => {
     storagePruneBtn.disabled = true;
     void (async () => {
+      const [{ pruneCvmfsDiskCache }, { repository }] = await Promise.all([
+        import("../storage/storage-summary.ts"),
+        import("../repository.ts"),
+      ]);
       const res = await pruneCvmfsDiskCache(repository, host.getActiveDiskCache());
       setStorageNote(
         res.evictedCount > 0
@@ -536,6 +558,10 @@ export function mountStorageAndDiagnosticsPanel(host: StoragePanelHost): Storage
     }
     storageClearCvmfsBtn.disabled = true;
     try {
+      const [{ clearCvmfsDiskCache }, { repository }] = await Promise.all([
+        import("../storage/storage-summary.ts"),
+        import("../repository.ts"),
+      ]);
       await clearCvmfsDiskCache(repository, host.getActiveDiskCache());
       setStorageNote("Cleared CVMFS cache.");
       await refreshStoragePopover();
@@ -556,6 +582,7 @@ export function mountStorageAndDiagnosticsPanel(host: StoragePanelHost): Storage
     }
     storageClearMlBtn.disabled = true;
     try {
+      const { clearMlModelCache } = await import("../storage/storage-summary.ts");
       await clearMlModelCache();
       setStorageNote("Cleared ML model cache.");
       await refreshStoragePopover();

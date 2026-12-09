@@ -19,6 +19,16 @@ export interface GuiAppEntry {
   exec: string;
 }
 
+export interface DiscoveredGuiApp extends GuiAppEntry {
+  build: string;
+  tool: string;
+}
+
+export interface GuiBuildLike {
+  id: string;
+  tool: string;
+}
+
 /**
  * Extracts the graphical apps listed in Neurocommand's `apps.json` for a
  * specific `tool` and `build` (e.g. `fsl_arm64_6.0.7.24_20250101`).
@@ -44,6 +54,50 @@ export function guiApps(
     const label = rawLabel.replace(/\s*GUI$/, "").trim() || entry.exec;
     found.push({ label, exec: entry.exec });
   }
+  return found;
+}
+
+/**
+ * Joins Neurocommand `apps.json` metadata against available arm64 builds from CVMFS.
+ * Retains distinct builds even when labels match, and distinguishes a specific build
+ * or tool query from a full-catalog query (newest build per tool).
+ */
+export function discoverGuiApps(
+  apps: Record<string, AppInfo>,
+  tools: Map<string, readonly GuiBuildLike[]>,
+  requestedBuild?: string,
+): DiscoveredGuiApp[] {
+  const found: DiscoveredGuiApp[] = [];
+  const target = requestedBuild?.trim();
+  if (target) {
+    let matchedBuild: GuiBuildLike | undefined;
+    const byTool = tools.get(target);
+    if (byTool && byTool.length > 0) {
+      matchedBuild = byTool[0];
+    } else {
+      for (const builds of tools.values()) {
+        const exact = builds.find((b) => b.id === target);
+        if (exact) {
+          matchedBuild = exact;
+          break;
+        }
+      }
+    }
+    if (!matchedBuild) return [];
+    for (const entry of guiApps(apps, matchedBuild.tool, matchedBuild.id)) {
+      found.push({ build: matchedBuild.id, tool: matchedBuild.tool, label: entry.label, exec: entry.exec });
+    }
+    return found;
+  }
+
+  for (const [tool, builds] of tools) {
+    const newest = builds[0];
+    if (!newest) continue;
+    for (const entry of guiApps(apps, tool, newest.id)) {
+      found.push({ build: newest.id, tool, label: entry.label, exec: entry.exec });
+    }
+  }
+  found.sort((a, b) => a.label.localeCompare(b.label, undefined, { sensitivity: "base" }) || a.build.localeCompare(b.build));
   return found;
 }
 
@@ -75,4 +129,30 @@ export function defaultGuiAppForFile<T extends GuiAppEntry>(apps: readonly T[], 
     }
   }
   return apps[0];
+}
+
+/**
+ * Orders GUI app candidates for a file: preferred app (from `defaultGuiAppForFile`) first,
+ * followed by apps belonging to `preferredBuild` (if any), then alphabetical by label & build.
+ * Distinct candidates with matching labels across different builds are all preserved.
+ */
+export function orderGuiAppCandidates<T extends GuiAppEntry & { build?: string }>(
+  candidates: readonly T[],
+  filePath: string,
+  preferredBuild?: string,
+): T[] {
+  if (candidates.length <= 1) return [...candidates];
+  const sorted = [...candidates].sort((a, b) => {
+    const aSel = preferredBuild && a.build === preferredBuild ? 0 : 1;
+    const bSel = preferredBuild && b.build === preferredBuild ? 0 : 1;
+    if (aSel !== bSel) return aSel - bSel;
+    return (
+      a.label.localeCompare(b.label, undefined, { sensitivity: "base" }) ||
+      (a.build ?? "").localeCompare(b.build ?? "") ||
+      a.exec.localeCompare(b.exec)
+    );
+  });
+  const preferred = defaultGuiAppForFile(sorted, filePath);
+  if (!preferred) return sorted;
+  return [preferred, ...sorted.filter((c) => c !== preferred)];
 }

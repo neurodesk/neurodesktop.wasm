@@ -368,11 +368,11 @@ def test_29_wave_x_containers_lazy_mounts_ui_transfer_and_gui_launch(smoke: Smok
         eager_forbidden = [
             u
             for u in requested_urls
-            if "local-mounts-lazy-" not in u
-            and "mount-handles-schema-" not in u
-            and any(
-                k in u
-                for k in (
+            for base in (u.split("?", 1)[0].rsplit("/", 1)[-1],)
+            if not base.startswith("local-mounts-lazy-")
+            and not base.startswith("mount-handles-schema-")
+            and base.startswith(
+                (
                     "local-mounts-",
                     "mount-handles-",
                     "folder-",

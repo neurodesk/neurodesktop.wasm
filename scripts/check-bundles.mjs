@@ -22,14 +22,14 @@ const logLine = (...args) => { if (!jsonOutput) console.log(...args); };
 
 // Upper bounds (KiB) for uncompressed static JS referenced from each HTML entry.
 // Baseline at 5f24c4f:
-//   index.html:      1586.9 KiB -> ~1268 KiB (Wave U: sql.js + node-forge deferred)
-//   jupyter.html:    1713.1 KiB -> ~122.2 KiB -> ~85.9 KiB (Wave V: LocalMounts / mount-handles / FolderFs / FileListFs deferred)
-//   containers.html: 3378.9 KiB -> 2075.7 KiB -> ~1856 KiB (Wave U: node-forge deferred; Display/XServer lazy)
-//   vscode.html:    19522.0 KiB -> 18248.9 KiB -> ~16711 KiB (Wave T: runtime, sql.js, archive-lib & PythonKernel deferred)
+//   index.html:      1586.9 KiB -> ~1275 KiB (Wave U: sql.js + node-forge deferred)
+//   jupyter.html:    1713.1 KiB -> ~122.2 KiB -> ~85 KiB (Wave V/Y: LocalMounts, sessions & GUI bridge deferred)
+//   containers.html: 3378.9 KiB -> 1826.1 KiB -> ~130 KiB (Wave Y: unkernel, sql.js, xterm, CVMFS, forms & archives deferred)
+//   vscode.html:    19522.0 KiB -> 18248.9 KiB -> ~16717 KiB (Wave T: runtime, sql.js, archive-lib & PythonKernel deferred)
 const BUDGETS_KB = {
   "index.html": 1450,
   "jupyter.html": 100,
-  "containers.html": 1900,
+  "containers.html": 160,
   "vscode.html": 17150,
 };
 
@@ -37,6 +37,20 @@ const BUDGETS_KB = {
 const FORBIDDEN_STATIC_PATTERNS = {
   "index.html": [/^sql-wasm-browser-/],
   "containers.html": [
+    /^core-/,
+    /^cpus-/,
+    /^sql-wasm-/,
+    /^cache-/,
+    /^runtime-/,
+    /^boot-/,
+    /^kernel-/,
+    /^modules-/,
+    /^terminal-/,
+    /^xterm-/,
+    /^registry-/,
+    /^form-/,
+    /^library-/,
+    /^storage-(?!panel-)/,
     /^local-mounts-(?!lazy-)/,
     /^mount-handles-(?!schema-)/,
     /^folder-/,
@@ -82,6 +96,12 @@ const FORBIDDEN_STATIC_MARKERS = {
     "Refusing to export a workspace symlink",
     "snapshot folder mount is read-only",
     "changed or was replaced during app selection",
+    "xterm-helper-textarea",
+    "sqlite3_prepare_v2",
+    "This container has no Python.",
+    "Could not set up the Modules shell",
+    "Display was stopped or restarted during app launch.",
+    "__neurodeskContainersE2E",
   ],
   "jupyter.html": [
     "neurodesk-mount-rw:",
@@ -112,6 +132,34 @@ for (const markers of Object.values(FORBIDDEN_STATIC_MARKERS)) {
   }
 }
 
+// Recursively collects the full static ES import / re-export closure from HTML root scripts,
+// excluding dynamic `import(...)` expressions so transitive static imports cannot bypass modulepreload.
+const STATIC_IMPORT_RE =
+  /(?:^|[;}\n])\s*(?:import(?:\s+[^'"()\n;]+?\s+from)?|export\s+(?:\*|\{[^}]*\})\s+from)\s*["'](\.[^"']+\.js)["']/g;
+
+function collectStaticJsClosure(initialRelPaths) {
+  const seen = new Set();
+  const queue = [...initialRelPaths];
+  while (queue.length > 0) {
+    const rel = queue.shift();
+    if (!rel || seen.has(rel)) continue;
+    seen.add(rel);
+    const filePath = resolve(distDir, rel.slice(2));
+    if (!existsSync(filePath)) continue;
+    const text = readFileSync(filePath, "utf8");
+    const parentDir = rel.slice(0, rel.lastIndexOf("/") + 1);
+    for (const match of text.matchAll(STATIC_IMPORT_RE)) {
+      const spec = match[1];
+      if (!spec.startsWith("./")) continue;
+      const nextRel = `${parentDir}${spec.slice(2)}`;
+      if (!seen.has(nextRel) && existsSync(resolve(distDir, nextRel.slice(2)))) {
+        queue.push(nextRel);
+      }
+    }
+  }
+  return [...seen];
+}
+
 let failed = false;
 const jsonReport = { entries: {}, checks: {} };
 
@@ -122,7 +170,8 @@ for (const [html, budgetKb] of Object.entries(BUDGETS_KB)) {
     process.exit(1);
   }
   const src = readFileSync(htmlPath, "utf8");
-  const scripts = [...new Set([...src.matchAll(/(?:src|href)="(\.\/assets\/[^"]+\.js)"/g)].map((m) => m[1]))];
+  const rootScripts = [...new Set([...src.matchAll(/(?:src|href)="(\.\/assets\/[^"]+\.js)"/g)].map((m) => m[1]))];
+  const scripts = collectStaticJsClosure(rootScripts);
   if (scripts.length === 0) {
     console.error(`Empty static JS entry graph for ${html}`);
     process.exit(1);

@@ -336,6 +336,16 @@ dialog.ask {
 }
 dialog.ask::backdrop { background: rgb(0 0 0 / 0.45); }
 dialog.ask p { margin: 0 0 16px; }
+dialog.ask.pick { max-width: 520px; width: min(520px, calc(100vw - 32px)); }
+dialog.ask.pick .pick-title { margin-bottom: 6px; font-weight: 600; }
+dialog.ask.pick .pick-subtitle { margin-bottom: 12px; font-size: 12px; }
+.pick-list { display: flex; flex-direction: column; gap: 6px; max-height: 300px; overflow: auto; margin-bottom: 14px; }
+.pick-item { display: flex; flex-direction: column; align-items: stretch; gap: 2px; width: 100%; padding: 8px 10px; border: 1px solid var(--line); border-radius: 6px; background: var(--raised); text-align: left; }
+.pick-item:hover, .pick-item[data-selected="true"] { border-color: var(--accent); background: #22324a; }
+.pick-item-top { display: flex; justify-content: space-between; align-items: baseline; gap: 10px; font-size: 13px; }
+.pick-item-top .muted { font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pick-item-detail { font-size: 11px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.terminal-placeholder { margin: 12px 14px; font: 13px/1.5 var(--mono); color: var(--muted); }
 .ask-buttons { display: flex; justify-content: flex-end; gap: 8px; }
 .ask-buttons .primary { background: var(--accent); border-color: var(--accent); color: #0b1220; font-weight: 600; }
 .ask-buttons .danger { background: #c94848; border-color: #c94848; color: #fff; font-weight: 600; }

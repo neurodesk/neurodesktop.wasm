@@ -158,7 +158,7 @@ export function registerVsCodeDisplay(options: VsCodeDisplayOptions): VsCodeDisp
       let fileBinding: GuiFileBinding | undefined;
       let scopedBuild: Build | undefined;
 
-      const [{ defaultGuiAppForFile, guiApps }, { buildGuiFileLaunchGuards, resolveGuiFileBinding }] = await Promise.all([
+      const [{ defaultGuiAppForFile, discoverGuiApps }, { buildGuiFileLaunchGuards, resolveGuiFileBinding }] = await Promise.all([
         import("../app/gui-apps.ts"),
         import("../app/gui-file-binding.ts"),
       ]);
@@ -184,22 +184,7 @@ export function registerVsCodeDisplay(options: VsCodeDisplayOptions): VsCodeDisp
         candidates.push(...list.map((c) => ({ ...c })));
       } else {
         const { tools, apps } = await catalogue;
-        if (scopedBuild) {
-          for (const entry of guiApps(apps, scopedBuild.tool, scopedBuild.id)) {
-            candidates.push({ build: scopedBuild.id, tool: scopedBuild.tool, label: entry.label, exec: entry.exec });
-          }
-        } else {
-          for (const [tool, builds] of tools) {
-            const newest = builds[0];
-            if (!newest) continue;
-            for (const entry of guiApps(apps, tool, newest.id)) {
-              candidates.push({ build: newest.id, tool, label: entry.label, exec: entry.exec });
-            }
-          }
-          candidates.sort(
-            (a, b) => a.label.localeCompare(b.label, undefined, { sensitivity: "base" }) || a.build.localeCompare(b.build),
-          );
-        }
+        candidates.push(...discoverGuiApps(apps, tools, scopedBuild?.id));
       }
 
       if (!candidates.length) {

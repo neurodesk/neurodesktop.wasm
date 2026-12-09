@@ -106,7 +106,8 @@ function fileChunks(db: Database, path: string, node: Entry): Chunk[] {
   return chunks;
 }
 
-export const arm64Build = /^[a-z0-9][a-z0-9_.+-]*_(?:arm64_[a-z0-9][a-z0-9.+-]*|[a-z0-9][a-z0-9.+-]*_arm64)_\d{8}$/i;
+import { arm64Build } from "../build-id.ts";
+export { arm64Build };
 
 export interface CvmfsOptions {
   repository: string;
