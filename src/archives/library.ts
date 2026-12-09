@@ -131,8 +131,15 @@ export class ArchiveLibrary {
       let lastError: unknown;
       let lastEmit = -Infinity;
 
-      for (const mirror of mirrors) {
+      for (let idx = 0; idx < mirrors.length; idx++) {
+        const mirror = mirrors[idx]!;
         controller.signal.throwIfAborted();
+        if (idx > 0) {
+          // Reset verifying/progress state before starting a fallback mirror attempt so UI
+          // re-enables cancellation immediately while the next mirror connects.
+          lastEmit = -Infinity;
+          publish({ build, done: 0, total: 0, state: "starting" });
+        }
         const source = new ArchiveSource(build, mirror);
         try {
           saved = await storage.save(

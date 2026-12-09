@@ -75,6 +75,7 @@ export function mountStorageAndDiagnosticsPanel(host: StoragePanelHost): Storage
   let lastDiagnosticsReport: SanitizedDiagnosticsReport | undefined;
   let lastSavedBudgetPreset: CacheBudgetPreset = (cvmfsBudgetSelect.value as CacheBudgetPreset) || "auto";
   const pendingSaveAborts = new Map<string, AbortController>();
+  const savedRowButtons = new Map<string, HTMLButtonElement>();
 
   function setStorageNote(text: string): void {
     storageNoteEl.textContent = text;
@@ -210,11 +211,27 @@ export function mountStorageAndDiagnosticsPanel(host: StoragePanelHost): Storage
     }
   }
 
+  function isBuildVerifying(build: string, lib = host.peekArchiveLibrary()): boolean {
+    const active = pendingSaveAborts.has(build) || (lib?.isSaving(build) ?? false);
+    return active && lib?.activeProgress(build)?.state === "verifying";
+  }
+
+  function syncSavedRowButtons(): void {
+    const lib = host.peekArchiveLibrary();
+    for (const [build, btn] of savedRowButtons) {
+      const active = pendingSaveAborts.has(build) || (lib?.isSaving(build) ?? false);
+      const verifying = isBuildVerifying(build, lib);
+      btn.disabled = verifying;
+      btn.textContent = verifying ? "Verifying…" : active ? "Cancel" : "Resume";
+    }
+  }
+
   function renderSavedArchiveList(
     entries: Awaited<ReturnType<ArchiveLibrary["listSaved"]>>,
     archiveLibrary: ArchiveLibrary,
   ): void {
     storageSavedListEl.replaceChildren();
+    savedRowButtons.clear();
     if (entries.length === 0) {
       const empty = document.createElement("div");
       empty.className = "muted";
@@ -245,14 +262,27 @@ export function mountStorageAndDiagnosticsPanel(host: StoragePanelHost): Storage
       if (!entry.complete && !entry.corrupt && isValidArchiveBuildId(entry.build)) {
         const resumeBtn = document.createElement("button");
         resumeBtn.type = "button";
-        resumeBtn.textContent = archiveLibrary.isSaving(entry.build) ? "Cancel" : "Resume";
+        const active = pendingSaveAborts.has(entry.build) || archiveLibrary.isSaving(entry.build);
+        const verifying = isBuildVerifying(entry.build, archiveLibrary);
+        resumeBtn.disabled = verifying;
+        resumeBtn.textContent = verifying ? "Verifying…" : active ? "Cancel" : "Resume";
         resumeBtn.addEventListener("click", () => {
+          if (resumeBtn.disabled || isBuildVerifying(entry.build, archiveLibrary)) return;
+          const pendingAc = pendingSaveAborts.get(entry.build);
+          if (pendingAc) {
+            pendingAc.abort(new DOMException("Aborted", "AbortError"));
+            archiveLibrary.cancelSave(entry.build);
+            updateSaveArchiveButton();
+            return;
+          }
           if (archiveLibrary.isSaving(entry.build)) {
             archiveLibrary.cancelSave(entry.build);
+            updateSaveArchiveButton();
           } else {
             void startLocalArchiveSave(entry.build);
           }
         });
+        savedRowButtons.set(entry.build, resumeBtn);
         actions.append(resumeBtn);
       }
       const delBtn = document.createElement("button");
@@ -283,6 +313,7 @@ export function mountStorageAndDiagnosticsPanel(host: StoragePanelHost): Storage
   }
 
   function updateSaveArchiveButton(): void {
+    syncSavedRowButtons();
     const build = host.getSelectedBuild();
     if (!build || !isValidArchiveBuildId(build)) {
       saveArchiveBtn.hidden = true;
@@ -293,7 +324,7 @@ export function mountStorageAndDiagnosticsPanel(host: StoragePanelHost): Storage
     const lib = host.peekArchiveLibrary();
     const active = pendingSaveAborts.has(build) || (lib?.isSaving(build) ?? false);
     const prog = lib?.activeProgress(build);
-    const verifying = active && prog?.state === "verifying";
+    const verifying = isBuildVerifying(build, lib);
     saveArchiveBtn.disabled = verifying;
     saveArchiveBtn.textContent = verifying ? "Verifying…" : active ? "Cancel save" : "Save locally";
     if (active && prog) {
@@ -372,7 +403,7 @@ export function mountStorageAndDiagnosticsPanel(host: StoragePanelHost): Storage
   saveArchiveBtn.addEventListener("click", () => {
     if (saveArchiveBtn.disabled) return;
     const selectedBuild = host.getSelectedBuild();
-    if (!selectedBuild) return;
+    if (!selectedBuild || isBuildVerifying(selectedBuild)) return;
     const pendingAc = pendingSaveAborts.get(selectedBuild);
     if (pendingAc) {
       pendingAc.abort(new DOMException("Aborted", "AbortError"));
