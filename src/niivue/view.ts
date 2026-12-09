@@ -1,58 +1,30 @@
-import { Niivue, SLICE_TYPE } from "@niivue/niivue";
-import {
-  computeDrawnRoiStats,
-  computeMultiLabelRoiStats,
-  computeRobustWindowRange,
-  rasVoxelToNativeIjk,
-  spatialUnitToMm,
-  type IntensityScaling,
-  type NiiVueVolumeLike,
-  type RobustWindowRange,
-  type RoiStats,
-} from "./analysis.ts";
-import {
-  checkAtlasSpaceCompatibility,
-  coordinateSpaceLabel,
-  lookupAtlasLabelAtWorldMm,
-  parseAndValidateSceneBookmark,
-  serializeSceneBookmark,
-  type AtlasLookupResult,
-  type BackgroundSpaceLike,
-  type LoadedLabelAtlas,
-  type NiivueSceneBookmark,
-} from "./atlas.ts";
-import { isMeshFile } from "./formats.ts";
-import {
-  baseName,
-  createLayerResolver,
-  isNiftiHeaderFilename,
-  isRemoteUrl,
-  normalizeWorkspacePath,
-} from "./layer-source.ts";
-import { renderRoiStatsPanel } from "./panels.ts";
-import { CrosshairSyncController } from "./sync.ts";
+import { Niivue } from "@niivue/niivue";
 import type { NiivueHostIO } from "./host-io.ts";
-import {
-  collectWorkspaceVolumes,
-  loadWorkspaceLabelAtlas,
-} from "./view-sidecars.ts";
-import {
-  buildSceneBookmarkSnapshot,
-  resolveBookmarkSavePath,
-} from "./view-bookmarks.ts";
-import { buildNiivueToolbar } from "./view-toolbar.ts";
+import { createLayerResolver, normalizeWorkspacePath } from "./layer-source.ts";
 import { createCineController } from "./view-cine.ts";
 import { createClustersSection } from "./view-clusters.ts";
-import { createDrawingSaver } from "./view-drawing.ts";
-import { createQcSection } from "./view-qc.ts";
 import {
-  COLORMAPS,
-  resolveSliceType,
-  type ClusterMaskSaveResult,
-  type NiivueController,
-  type NiivueLayerSpec,
-  type NiivueOpenSpec,
-  type NiivueState,
+  activeVolumeIndex,
+  backgroundFrame4D,
+  createNiivueViewState,
+  showBanner,
+  useQFormNotSForm,
+} from "./view-context.ts";
+import { createCrosshairSection } from "./view-crosshair.ts";
+import { buildNiivueDom } from "./view-dom.ts";
+import { runNiivueInit } from "./view-init.ts";
+import { createLayerControls } from "./view-layers.ts";
+import { createQcSection } from "./view-qc.ts";
+import { createRoiSection } from "./view-roi.ts";
+import { createSceneSection } from "./view-scene.ts";
+import { createStateTracker } from "./view-state.ts";
+import { wireNiivueToolbarEvents } from "./view-toolbar-events.ts";
+import type {
+  ClusterMaskSaveResult,
+  NiivueController,
+  NiivueLayerSpec,
+  NiivueOpenSpec,
+  NiivueState,
 } from "./view-types.ts";
 
 export { normalizeWorkspacePath };
@@ -74,144 +46,8 @@ export function createNiivueViewer(
   spec: NiivueOpenSpec,
   io: NiivueHostIO,
 ): NiivueController {
-  const root = document.createElement("div");
-  root.className = `nv-root${spec.compact ? " nv-compact" : ""}`;
-
-  const showToolbar = spec.showToolbar !== false;
-  let sliceSelect: HTMLSelectElement | undefined;
-  let layerSelect: HTMLSelectElement | undefined;
-  let visBtn: HTMLButtonElement | undefined;
-  let cmapSelect: HTMLSelectElement | undefined;
-  let opacityInput: HTMLInputElement | undefined;
-  let minInput: HTMLInputElement | undefined;
-  let maxInput: HTMLInputElement | undefined;
-  let autoWinBtn: HTMLButtonElement | undefined;
-  let quickOpSelect: HTMLSelectElement | undefined;
-  let frameWrap: HTMLLabelElement | undefined;
-  let frameInput: HTMLInputElement | undefined;
-  let frameLabel: HTMLSpanElement | undefined;
-  let cineBtn: HTMLButtonElement | undefined;
-  let cineFpsSelect: HTMLSelectElement | undefined;
-  let drawSelect: HTMLSelectElement | undefined;
-  let undoBtn: HTMLButtonElement | undefined;
-  let saveRoiBtn: HTMLButtonElement | undefined;
-  let roiStatsBtn: HTMLButtonElement | undefined;
-  let plot4dBtn: HTMLButtonElement | undefined;
-  let clustersBtn: HTMLButtonElement | undefined;
-  let linkBtn: HTMLButtonElement | undefined;
-  let atlasBtn: HTMLButtonElement | undefined;
-  let saveSceneBtn: HTMLButtonElement | undefined;
-  let loadSceneBtn: HTMLButtonElement | undefined;
-  let overlayBtn: HTMLButtonElement | undefined;
-  let overlayMenu: HTMLDivElement | undefined;
-  let shotBtn: HTMLButtonElement | undefined;
-  let bannerEl: HTMLDivElement | undefined;
-
-  if (showToolbar) {
-    const tb = buildNiivueToolbar({
-      colormaps: COLORMAPS,
-      hasListFiles: Boolean(io.listFiles),
-      hasWriteFile: Boolean(io.writeFile),
-      hasSyncBus: Boolean(io.syncBus),
-      hasQuickOp: Boolean(io.runNiimathQuickOp),
-    });
-    sliceSelect = tb.sliceSelect;
-    layerSelect = tb.layerSelect;
-    visBtn = tb.visBtn;
-    cmapSelect = tb.cmapSelect;
-    opacityInput = tb.opacityInput;
-    minInput = tb.minInput;
-    maxInput = tb.maxInput;
-    autoWinBtn = tb.autoWinBtn;
-    quickOpSelect = tb.quickOpSelect;
-    frameWrap = tb.frameWrap;
-    frameInput = tb.frameInput;
-    frameLabel = tb.frameLabel;
-    cineBtn = tb.cineBtn;
-    cineFpsSelect = tb.cineFpsSelect;
-    drawSelect = tb.drawSelect;
-    undoBtn = tb.undoBtn;
-    saveRoiBtn = tb.saveRoiBtn;
-    roiStatsBtn = tb.roiStatsBtn;
-    plot4dBtn = tb.plot4dBtn;
-    clustersBtn = tb.clustersBtn;
-    linkBtn = tb.linkBtn;
-    atlasBtn = tb.atlasBtn;
-    saveSceneBtn = tb.saveSceneBtn;
-    loadSceneBtn = tb.loadSceneBtn;
-    overlayBtn = tb.overlayBtn;
-    overlayMenu = tb.overlayMenu;
-    shotBtn = tb.shotBtn;
-    root.append(tb.bar);
-  }
-
-  const stage = document.createElement("div");
-  stage.className = "nv-stage";
-  const canvas = document.createElement("canvas");
-  canvas.className = "nv-canvas";
-  stage.append(canvas);
-
-  bannerEl = document.createElement("div");
-  bannerEl.className = "nv-banner";
-  bannerEl.hidden = true;
-  stage.append(bannerEl);
-
-  root.append(stage);
-
-  const analysisPanel = document.createElement("div");
-  analysisPanel.className = "nv-analysis-panel";
-  analysisPanel.hidden = true;
-
-  const roiStatsEl = document.createElement("div");
-  roiStatsEl.className = "nv-roi-stats";
-  roiStatsEl.hidden = true;
-
-  root.append(analysisPanel);
-
-  const footer = document.createElement("div");
-  footer.className = "nv-footer";
-  footer.textContent = "Loading…";
-  root.append(footer);
-
-  container.replaceChildren(root);
-
-  let disposed = false;
-  let ready = false;
-  let errorText: string | undefined;
-  let selectedLayer = 0;
-  let currentColormap = spec.volumes?.[0]?.colormap ?? "gray";
-  let currentSliceType = SLICE_TYPE.MULTIPLANAR;
-  let currentCrosshair = "";
-  let currentCrosshairMM: [number, number, number] | undefined;
-  let currentCrosshairVox: [number, number, number] | undefined;
-  let drawingEnabled = false;
-  let currentPenValue = 1;
-  let hasDrawing = false;
-  let drawingRevision = 0;
-  let lastSavedRoi: { maskPath: string; backgroundPath: string } | undefined;
-  let currentFrame4D = 0;
-  let totalFrames4D = 1;
-  let loadedAtlas: LoadedLabelAtlas | undefined;
-  let lastAtlasHit: AtlasLookupResult | undefined;
-  let lastAtlasMismatch: string | undefined;
-  const volumeWorkspacePaths = new Map<string, string>();
-  const meshWorkspacePaths = new Map<string, string>();
-  const stateListeners = new Set<(state: NiivueState) => void>();
-  let showRoiStats = false;
-  let showPlot4D = false;
-  let showClusters = false;
-  const savedOpacity = new Map<string, number>();
-  const volumeScaling = new Map<string, IntensityScaling>();
-  const volumeScalingUnverified = new Set<string>();
-  const volumeXformCode = new Map<string, number>();
-  const volumeRawHeader = new Map<string, Uint8Array>();
-  const layerResolver = createLayerResolver(io, {
-    useQFormNotSForm: () => useQFormNotSForm(),
-    onWarn: (msg) => showBanner(msg),
-  });
-  const revokeUrl = (url: string) => layerResolver.revokeUrl(url);
-  const resolveLayerUrl = (layer: NiivueLayerSpec) => layerResolver.resolveLayer(layer);
-  const resolveLayersBatch = (layers: NiivueLayerSpec[]) => layerResolver.resolveLayersBatch(layers);
+  const dom = buildNiivueDom(container, spec, io);
+  const state = createNiivueViewState(spec.volumes?.[0]?.colormap ?? "gray");
 
   const nv = new Niivue({
     backColor: [0.08, 0.09, 0.11, 1],
@@ -219,1202 +55,227 @@ export function createNiivueViewer(
     dragAndDropEnabled: false,
   });
 
+  const layerResolver = createLayerResolver(io, {
+    useQFormNotSForm: () => useQFormNotSForm(nv),
+    onWarn: (msg) => showBanner(dom, state, msg),
+  });
+
+  // Forward-declared bridges so extracted sections stay acyclic while referencing peer actions.
+  const emitStateChange = () => stateTracker.emitStateChange();
+
+  function updateAnalysisVisibility(): void {
+    const hasDwi = Boolean(qcSection.getDwiInspection());
+    dom.roiStatsEl.hidden = !state.showRoiStats;
+    qcSection.tsWrap.hidden = !state.showPlot4D;
+    clustersSection.element.hidden = !state.showClusters;
+    qcSection.dwiBadgeEl.hidden = !hasDwi;
+    dom.analysisPanel.hidden = !state.showRoiStats && !state.showPlot4D && !state.showClusters && !hasDwi;
+    if (dom.roiStatsBtn) {
+      dom.roiStatsBtn.classList.toggle("nv-btn-active", state.showRoiStats);
+      dom.roiStatsBtn.setAttribute("aria-pressed", String(state.showRoiStats));
+    }
+    if (dom.plot4dBtn) {
+      dom.plot4dBtn.classList.toggle("nv-btn-active", state.showPlot4D);
+      dom.plot4dBtn.setAttribute("aria-pressed", String(state.showPlot4D));
+    }
+    if (dom.clustersBtn) {
+      dom.clustersBtn.classList.toggle("nv-btn-active", state.showClusters);
+      dom.clustersBtn.setAttribute("aria-pressed", String(state.showClusters));
+    }
+    if (!state.disposed && state.ready) {
+      try {
+        nv.resizeListener();
+      } catch {}
+    }
+  }
+
   const qcSection = createQcSection({
     nv,
     io,
-    volumeScaling,
-    volumeScalingUnverified,
-    volumeWorkspacePaths,
-    isDisposed: () => disposed,
-    isReady: () => ready,
-    isPlot4DVisible: () => showPlot4D,
-    getCrosshairVox: () => currentCrosshairVox,
-    backgroundFrame4D: () => backgroundFrame4D(),
-    updateAnalysisVisibility: () => updateAnalysisVisibility(),
-    showBanner: (msg, isError, autoHideMs) => showBanner(msg, isError, autoHideMs),
-    emitStateChange: () => emitStateChange(),
+    volumeScaling: state.volumeScaling,
+    volumeScalingUnverified: state.volumeScalingUnverified,
+    volumeWorkspacePaths: state.volumeWorkspacePaths,
+    isDisposed: () => state.disposed,
+    isReady: () => state.ready,
+    isPlot4DVisible: () => state.showPlot4D,
+    getCrosshairVox: () => state.currentCrosshairVox,
+    backgroundFrame4D: () => backgroundFrame4D(nv),
+    updateAnalysisVisibility,
+    showBanner: (msg, isError, autoHideMs) => showBanner(dom, state, msg, isError, autoHideMs),
+    emitStateChange,
   });
 
   const clustersSection = createClustersSection({
     nv,
     io,
-    volumeScaling,
-    volumeXformCode,
-    volumeRawHeader,
-    volumeWorkspacePaths,
-    isDisposed: () => disposed,
-    isReady: () => ready,
-    getSelectedLayer: () => selectedLayer,
-    getLoadedAtlas: () => loadedAtlas,
-    useQFormNotSForm: () => useQFormNotSForm(),
-    isVisible: () => showClusters,
-    applyWorldMMWithBounds: (mm) => applyWorldMMWithBounds(mm),
-    emitLocalMM: (mm) => syncController.emitLocalMM(mm),
-    showBanner: (msg, isError, autoHideMs) => showBanner(msg, isError, autoHideMs),
-    syncLayerControls: () => syncLayerControls(),
-    emitStateChange: () => emitStateChange(),
-    addOverlay: (layer, opts) => addOverlay(layer, opts),
+    volumeScaling: state.volumeScaling,
+    volumeXformCode: state.volumeXformCode,
+    volumeRawHeader: state.volumeRawHeader,
+    volumeWorkspacePaths: state.volumeWorkspacePaths,
+    isDisposed: () => state.disposed,
+    isReady: () => state.ready,
+    getSelectedLayer: () => state.selectedLayer,
+    getLoadedAtlas: () => state.loadedAtlas,
+    useQFormNotSForm: () => useQFormNotSForm(nv),
+    isVisible: () => state.showClusters,
+    applyWorldMMWithBounds: (mm) => crosshairSection.applyWorldMMWithBounds(mm),
+    emitLocalMM: (mm) => crosshairSection.syncController.emitLocalMM(mm),
+    showBanner: (msg, isError, autoHideMs) => showBanner(dom, state, msg, isError, autoHideMs),
+    syncLayerControls: () => layerControls.syncLayerControls(),
+    emitStateChange,
+    addOverlay: (layer, opts) => layerControls.addOverlay(layer, opts),
   });
 
-  analysisPanel.append(qcSection.dwiBadgeEl, roiStatsEl, qcSection.tsWrap, clustersSection.element);
+  dom.analysisPanel.append(qcSection.dwiBadgeEl, dom.roiStatsEl, qcSection.tsWrap, clustersSection.element);
 
-  clustersBtn?.addEventListener("click", () => {
-    showClusters = !showClusters;
-    updateAnalysisVisibility();
-    if (showClusters && clustersSection.getLastClusters()) {
-      clustersSection.renderTable();
-    }
-  });
-
-  function updateAnalysisVisibility(): void {
-    const hasDwi = Boolean(qcSection.getDwiInspection());
-    roiStatsEl.hidden = !showRoiStats;
-    qcSection.tsWrap.hidden = !showPlot4D;
-    clustersSection.element.hidden = !showClusters;
-    qcSection.dwiBadgeEl.hidden = !hasDwi;
-    analysisPanel.hidden = !showRoiStats && !showPlot4D && !showClusters && !hasDwi;
-    if (roiStatsBtn) {
-      roiStatsBtn.classList.toggle("nv-btn-active", showRoiStats);
-      roiStatsBtn.setAttribute("aria-pressed", String(showRoiStats));
-    }
-    if (plot4dBtn) {
-      plot4dBtn.classList.toggle("nv-btn-active", showPlot4D);
-      plot4dBtn.setAttribute("aria-pressed", String(showPlot4D));
-    }
-    if (clustersBtn) {
-      clustersBtn.classList.toggle("nv-btn-active", showClusters);
-      clustersBtn.setAttribute("aria-pressed", String(showClusters));
-    }
-    if (!disposed && ready) {
-      try { nv.resizeListener(); } catch {}
-    }
-  }
-
-  function isCoord3(val: unknown): val is ArrayLike<number> {
-    return (
-      val !== null &&
-      typeof val === "object" &&
-      typeof (val as ArrayLike<number>).length === "number" &&
-      (val as ArrayLike<number>).length >= 3 &&
-      Number.isFinite((val as ArrayLike<number>)[0]) &&
-      Number.isFinite((val as ArrayLike<number>)[1]) &&
-      Number.isFinite((val as ArrayLike<number>)[2])
-    );
-  }
-
-  function bgSpatialScaleMm(): number {
-    const bg = nv.volumes[0] as unknown as NiiVueVolumeLike | undefined;
-    return bg ? spatialUnitToMm(bg.hdr?.xyzt_units) : 1;
-  }
-
-  function backgroundFrame4D(): number {
-    const bg = nv.volumes[0];
-    if (!bg) return 0;
-    const frames = Math.max(1, (bg as unknown as { nFrame4D?: number }).nFrame4D ?? 1);
-    return Math.max(0, Math.min(nv.getFrame4D(bg.id) || 0, frames - 1));
-  }
-
-  function getRoiStats(label?: number): RoiStats | undefined {
-    if (disposed || !ready || !nv.volumes.length) return undefined;
-    const bg = nv.volumes[0] as unknown as NiiVueVolumeLike;
-    const targetLabel = label !== undefined ? label : (currentPenValue > 0 ? currentPenValue : 0);
-    return computeDrawnRoiStats(bg, nv.drawBitmap, targetLabel, backgroundFrame4D(), volumeScaling.get(bg.id));
-  }
-
-  function getMultiLabelRoiStats(): RoiStats[] {
-    if (disposed || !ready || !nv.volumes.length) return [];
-    const bg = nv.volumes[0] as unknown as NiiVueVolumeLike;
-    return computeMultiLabelRoiStats(bg, nv.drawBitmap, backgroundFrame4D(), volumeScaling.get(bg.id));
-  }
-
-  function autoWindowRange(): RobustWindowRange | undefined {
-    if (disposed || !ready || !nv.volumes.length) return undefined;
-    const idx = activeVolumeIndex();
-    if (idx < 0) return undefined;
-    const vol = nv.volumes[idx] as unknown as NiiVueVolumeLike;
-    const frame = Math.max(0, Math.min(nv.getFrame4D(vol.id) || 0, Math.max(1, vol.nFrame4D ?? 1) - 1));
-    const range = computeRobustWindowRange(vol, frame, volumeScaling.get(vol.id));
-    if (!range) return undefined;
-    setWindowRange(range.calMin, range.calMax);
-    showBanner(
-      `Auto window (2–98%): [${range.calMin.toPrecision(4)}, ${range.calMax.toPrecision(4)}]${range.excludedZeros ? " (bg zeros excluded)" : ""}`,
-      false,
-      3000,
-    );
-    return range;
-  }
-
-  async function runQuickOp(op: "smooth2mm" | "otsuMask" | "inm1000"): Promise<{ outputPath: string; bytes: number }> {
-    if (disposed || !ready || !nv.volumes.length) throw new Error("Viewer is not ready.");
-    if (!io.runNiimathQuickOp) throw new Error("WASM niimath quick ops are unavailable in this context.");
-    const bgId = nv.volumes[0]?.id;
-    const bgPath = bgId ? volumeWorkspacePaths.get(bgId) : undefined;
-    if (!bgPath) {
-      throw new Error("WASM quick ops require a local /data workspace NIfTI volume (not a remote URL).");
-    }
-    showBanner(`Running zero-VM WASM niimath (${op}) on /data/${bgPath}…`);
-    const res = await io.runNiimathQuickOp(bgPath, op);
-    if (disposed) return { outputPath: res.outputPath, bytes: res.bytes };
-    await addOverlay({
-      path: res.outputPath,
-      colormap: res.colormap,
-      opacity: res.opacity,
-    });
-    showBanner(`WASM niimath wrote /data/${res.outputPath} (${(res.bytes / 1024).toFixed(1)} KiB) and loaded overlay.`, false, 5000);
-    return { outputPath: res.outputPath, bytes: res.bytes };
-  }
-
-  function refreshRoiStatsPanel(): void {
-    if (!showRoiStats || disposed || !ready) return;
-    const bg = nv.volumes[0];
-    renderRoiStatsPanel(roiStatsEl, {
-      allRows: getMultiLabelRoiStats(),
-      currentPenValue,
-      bgFrame: backgroundFrame4D(),
-      layerTag: nv.volumes.length > 1 && bg?.name ? ` · ${bg.name}` : "",
-      scalingUnverified: Boolean(bg && volumeScalingUnverified.has(bg.id)),
-    });
-  }
-
-  const getTimeSeries = (voxRAS?: [number, number, number]) => qcSection.getTimeSeries(voxRAS);
-  const resetFmriQcUi = () => qcSection.resetFmriQcUi();
-  const computeFmriQc = () => qcSection.computeFmriQc();
-  const detectDwiSidecarsForBackground = () => qcSection.detectDwiSidecarsForBackground();
-  const detectMotionSidecarForBackground = () => qcSection.detectMotionSidecarForBackground();
-  const refreshTimeSeriesPanel = () => qcSection.refreshTimeSeriesPanel();
-  const resetClustersUi = () => clustersSection.reset();
-  const computeClusters = (opts: Parameters<NiivueController["computeClusters"]>[0]) => clustersSection.computeClusters(opts);
-  const applyClusterThresholdToDisplay = () => clustersSection.applyClusterThresholdToDisplay();
-  const saveClusterMask = (opts?: { addAsOverlay?: boolean }) => clustersSection.saveClusterMask(opts);
-
-
-  function applyWorldMMWithBounds(
-    mm: [number, number, number],
-  ): { applied: [number, number, number]; clamped: boolean } | undefined {
-    if (disposed || !ready) return undefined;
-    const scale = bgSpatialScaleMm();
-    const volUnits: [number, number, number] = [mm[0] / scale, mm[1] / scale, mm[2] / scale];
-    const frac = nv.mm2frac(volUnits, 0, true);
-    if (!isCoord3(frac)) return undefined;
-    const clamped =
-      frac[0] < -1e-4 || frac[0] > 1 + 1e-4 ||
-      frac[1] < -1e-4 || frac[1] > 1 + 1e-4 ||
-      frac[2] < -1e-4 || frac[2] > 1 + 1e-4;
-    const bg = nv.volumes[0] as unknown as NiiVueVolumeLike | undefined;
-    const dims = bg?.dimsRAS ?? bg?.hdr?.dims;
-    const clampFracAxis = (rawF: number, axisIdx: number): number => {
-      const dim = Math.floor(dims?.[axisIdx + 1] ?? 0);
-      if (dim >= 1) {
-        if (rawF < 0 || rawF >= 1) {
-          const v = Math.max(0, Math.min(dim - 1, Math.round(rawF * dim - 0.5)));
-          return (v + 0.5) / dim;
-        }
-        return rawF;
-      }
-      return Math.max(0, Math.min(1, rawF));
-    };
-    const f3: [number, number, number] = [
-      clampFracAxis(frac[0], 0),
-      clampFracAxis(frac[1], 1),
-      clampFracAxis(frac[2], 2),
-    ];
-    nv.scene.crosshairPos = f3;
-    if (nv.volumes.length > 0) {
-      const vox = nv.frac2vox(f3, 0);
-      if (isCoord3(vox)) {
-        const clampVox = (v: number, axisIdx: number): number => {
-          const dim = Math.floor(dims?.[axisIdx + 1] ?? 0);
-          const r = Math.round(v);
-          return dim >= 1 ? Math.max(0, Math.min(dim - 1, r)) : Math.max(0, r);
-        };
-        currentCrosshairVox = [clampVox(vox[0], 0), clampVox(vox[1], 1), clampVox(vox[2], 2)];
-      }
-    }
-    const actualUnits = nv.frac2mm(f3, 0, true);
-    const actualMM: [number, number, number] = isCoord3(actualUnits)
-      ? [actualUnits[0] * scale, actualUnits[1] * scale, actualUnits[2] * scale]
-      : [mm[0], mm[1], mm[2]];
-    currentCrosshairMM = actualMM;
-    const formatted = formatFooterReadout();
-    currentCrosshair = formatted;
-    footer.textContent = formatted;
-    nv.drawScene();
-    refreshTimeSeriesPanel();
-    return { applied: actualMM, clamped };
-  }
-
-  function applyWorldMM(mm: [number, number, number]): [number, number, number] | undefined {
-    return applyWorldMMWithBounds(mm)?.applied;
-  }
-
-  const syncController = new CrosshairSyncController(io.syncBus, (mm) => {
-    try {
-      applyWorldMM(mm);
-    } catch {}
-  });
-
-  function setCrosshairSync(enabled: boolean): void {
-    syncController.setEnabled(enabled);
-    if (linkBtn) {
-      const active = syncController.isEnabled();
-      linkBtn.classList.toggle("nv-btn-active", active);
-      linkBtn.setAttribute("aria-pressed", String(active));
-    }
-  }
-
-  function computeHasDrawing(): boolean {
-    const bm = nv.drawBitmap;
-    if (!bm) return false;
-    for (let i = 0; i < bm.length; i++) {
-      if (bm[i] !== 0) return true;
-    }
-    return false;
-  }
-
-  function snapshotState(): NiivueState {
-    const idx = activeVolumeIndex();
-    const activeVol = idx >= 0 ? nv.volumes[idx] : undefined;
-    const bg = nv.volumes[0] as unknown as NiiVueVolumeLike | undefined;
-    const calMin = typeof activeVol?.cal_min === "number" && Number.isFinite(activeVol.cal_min)
-      ? activeVol.cal_min
-      : undefined;
-    const calMax = typeof activeVol?.cal_max === "number" && Number.isFinite(activeVol.cal_max)
-      ? activeVol.cal_max
-      : undefined;
-    const crosshairIjk = bg && currentCrosshairVox
-      ? rasVoxelToNativeIjk(bg, currentCrosshairVox)
-      : undefined;
-    const bgId = nv.volumes[0]?.id;
-    return {
-      ready,
-      error: errorText,
-      volumes: nv.volumes.length,
-      meshes: nv.meshes.length,
-      activeLayer: idx,
-      colormap: currentColormap,
-      sliceType: currentSliceType,
-      crosshair: currentCrosshair || footer.textContent || "",
-      crosshairMM: currentCrosshairMM ? [...currentCrosshairMM] as [number, number, number] : undefined,
-      crosshairVox: currentCrosshairVox ? [...currentCrosshairVox] as [number, number, number] : undefined,
-      crosshairIjk,
-      calMin,
-      calMax,
-      hasDrawing,
-      drawingRevision,
-      backgroundPath: bgId ? volumeWorkspacePaths.get(bgId) : undefined,
-      lastSavedRoi: lastSavedRoi ? { ...lastSavedRoi } : undefined,
-      crosshairSynced: syncController.isEnabled(),
-      drawingEnabled,
-      penValue: currentPenValue,
-      frame4D: currentFrame4D,
-      totalFrames4D,
-      cinePlaying: cineController.isPlaying(),
-      cineFps: cineController.getFps(),
-      coordinateSpace: currentCoordSpace(),
-      atlasPath: loadedAtlas?.path,
-      atlasHit: lastAtlasHit,
-      atlasMismatch: lastAtlasMismatch,
-      dwiInspection: qcSection.getDwiInspection(),
-      motionQc: qcSection.getMotionQc(),
-      fmriQc: qcSection.getFmriQc(bgId),
-      clusters: clustersSection.getLastClusters(),
-    };
-  }
-
-  function emitStateChange(): void {
-    if (disposed || stateListeners.size === 0) return;
-    const snap = snapshotState();
-    for (const listener of [...stateListeners]) {
-      try {
-        listener(snap);
-      } catch {}
-    }
-  }
-
-  function subscribeState(listener: (state: NiivueState) => void): () => void {
-    stateListeners.add(listener);
-    if (!disposed && ready) {
-      try {
-        listener(snapshotState());
-      } catch {}
-    }
-    return () => {
-      stateListeners.delete(listener);
-    };
-  }
-
-  function setCrosshairMM(mm: [number, number, number]): void {
-    const applied = applyWorldMM(mm);
-    if (applied) {
-      syncController.emitLocalMM(applied);
-      emitStateChange();
-    }
-  }
-
-  function setVoxel(voxRAS: [number, number, number]): void {
-    if (disposed || !ready || !nv.volumes.length) return;
-    const clamped: [number, number, number] = [
-      Math.round(voxRAS[0]),
-      Math.round(voxRAS[1]),
-      Math.round(voxRAS[2]),
-    ];
-    currentCrosshairVox = clamped;
-    try {
-      const frac = nv.vox2frac(clamped, 0);
-      if (isCoord3(frac)) {
-        const f3: [number, number, number] = [frac[0], frac[1], frac[2]];
-        nv.scene.crosshairPos = f3;
-        const rawMM = nv.frac2mm(f3, 0, true);
-        if (isCoord3(rawMM)) {
-          const scale = bgSpatialScaleMm();
-          currentCrosshairMM = [rawMM[0] * scale, rawMM[1] * scale, rawMM[2] * scale];
-          syncController.emitLocalMM(currentCrosshairMM);
-        }
-        nv.drawScene();
-      }
-    } catch {}
-    refreshTimeSeriesPanel();
-    emitStateChange();
-  }
-
-  function drawRoiVoxel(rx: number, ry: number, rz: number, penValue = currentPenValue): void {
-    if (disposed || !ready || !nv.volumes.length) return;
-    if (!drawingEnabled) setDrawing(true, penValue);
-    if (!nv.drawBitmap) nv.createEmptyDrawing();
-    nv.drawPt(Math.round(rx), Math.round(ry), Math.round(rz), penValue);
-    nv.refreshDrawing(true);
-    hasDrawing = penValue > 0 ? true : computeHasDrawing();
-    drawingRevision += 1;
-    refreshRoiStatsPanel();
-    emitStateChange();
-  }
-
-  nv.onDrawingChanged = () => {
-    if (disposed) return;
-    hasDrawing = computeHasDrawing();
-    drawingRevision += 1;
-    refreshRoiStatsPanel();
-    emitStateChange();
-  };
-
-  function useQFormNotSForm(): boolean {
-    return Boolean((nv.opts as { useQFormNotSForm?: boolean } | undefined)?.useQFormNotSForm);
-  }
-
-  function currentCoordSpace(): "MNI" | "World (mm)" {
-    const bg = nv.volumes[0] as unknown as (BackgroundSpaceLike & { id?: string }) | undefined;
-    const xform = bg?.id ? volumeXformCode.get(bg.id) : undefined;
-    return coordinateSpaceLabel(bg?.hdr, useQFormNotSForm(), xform);
-  }
-
-  function formatFooterReadout(rawString?: string): string {
-    const parts: string[] = [];
-    if (currentCrosshairMM) {
-      const sp = currentCoordSpace();
-      parts.push(`${sp}: (${currentCrosshairMM.map((v) => v.toFixed(1)).join(", ")})`);
-    }
-    if (rawString) parts.push(rawString);
-    if (loadedAtlas && currentCrosshairMM) {
-      const bg = nv.volumes[0] as unknown as (BackgroundSpaceLike & { id?: string }) | undefined;
-      const xform = bg?.id ? volumeXformCode.get(bg.id) : undefined;
-      const bgWithSpace: BackgroundSpaceLike | undefined = bg
-        ? (xform !== undefined ? { ...bg, effectiveXformCode: xform } : bg)
-        : undefined;
-      const compat = checkAtlasSpaceCompatibility(bgWithSpace, loadedAtlas, useQFormNotSForm());
-      if (!compat.ok) {
-        lastAtlasHit = undefined;
-        lastAtlasMismatch = compat.reason ?? "Incompatible coordinate space";
-        parts.push(`Atlas disabled (${lastAtlasMismatch})`);
-      } else {
-        lastAtlasMismatch = undefined;
-        lastAtlasHit = lookupAtlasLabelAtWorldMm(loadedAtlas, currentCrosshairMM);
-        if (lastAtlasHit) {
-          parts.push(`Atlas: ${lastAtlasHit.name} (#${lastAtlasHit.labelId})`);
-        }
-      }
-    } else {
-      lastAtlasHit = undefined;
-      lastAtlasMismatch = undefined;
-    }
-    return parts.join(" · ") || "Ready";
-  }
-
-  nv.onLocationChange = (data: unknown) => {
-    if (disposed) return;
-    const loc = data as {
-      string?: string;
-      mm?: ArrayLike<number>;
-      vox?: ArrayLike<number>;
-    } | undefined;
-    const text = loc?.string?.trim() ?? "";
-    if (isCoord3(loc?.vox)) {
-      currentCrosshairVox = [Math.round(loc.vox[0]), Math.round(loc.vox[1]), Math.round(loc.vox[2])];
-    }
-    if (isCoord3(loc?.mm)) {
-      const scale = bgSpatialScaleMm();
-      currentCrosshairMM = [loc.mm[0] * scale, loc.mm[1] * scale, loc.mm[2] * scale];
-      if (!cineController.isPlaying()) {
-        syncController.emitLocalMM(currentCrosshairMM);
-      }
-    }
-    const formatted = formatFooterReadout(text);
-    currentCrosshair = formatted;
-    footer.textContent = formatted;
-    if (!cineController.isPlaying()) {
-      refreshTimeSeriesPanel();
-      emitStateChange();
-    }
-  };
-
-  function showBanner(msg: string, isError = false, autoHideMs = 0): void {
-    if (!bannerEl) return;
-    bannerEl.textContent = msg;
-    bannerEl.className = isError ? "nv-banner nv-banner-error" : "nv-banner";
-    bannerEl.hidden = false;
-    if (autoHideMs > 0) {
-      setTimeout(() => {
-        if (!disposed && bannerEl && bannerEl.textContent === msg) bannerEl.hidden = true;
-      }, autoHideMs);
-    }
-  }
-
-  function activeVolumeIndex(): number {
-    if (!nv.volumes.length) return -1;
-    return Math.max(0, Math.min(selectedLayer, nv.volumes.length - 1));
-  }
-
-  function syncLayerControls(): void {
-    const count = nv.volumes.length;
-    if (layerSelect) {
-      layerSelect.replaceChildren();
-      for (let i = 0; i < count; i++) {
-        const vol = nv.volumes[i];
-        const opt = document.createElement("option");
-        opt.value = String(i);
-        opt.textContent = `${i + 1}: ${vol.name || `Layer ${i + 1}`}`;
-        layerSelect.append(opt);
-      }
-      layerSelect.hidden = count <= 1;
-      if (count > 0) {
-        selectedLayer = Math.max(0, Math.min(selectedLayer, count - 1));
-        layerSelect.value = String(selectedLayer);
-      }
-    }
-    const lastClusters = clustersSection.getLastClusters();
-    if (lastClusters && (count === 0 || !nv.volumes.some((v) => v.id === lastClusters.volumeId))) {
-      resetClustersUi();
-    }
-    const idx = activeVolumeIndex();
-    if (idx < 0) return;
-    const vol = nv.volumes[idx];
-    currentColormap = vol.colormap || currentColormap;
-    if (cmapSelect) cmapSelect.value = COLORMAPS.includes(currentColormap) ? currentColormap : "gray";
-    const op = typeof vol.opacity === "number" ? vol.opacity : 1;
-    if (opacityInput) opacityInput.value = String(op);
-    if (visBtn) {
-      visBtn.hidden = count <= 1;
-      visBtn.textContent = op > 0 ? "Hide" : "Show";
-    }
-    if (minInput && typeof vol.cal_min === "number" && Number.isFinite(vol.cal_min)) {
-      minInput.value = String(Number(vol.cal_min.toPrecision(4)));
-    }
-    if (maxInput && typeof vol.cal_max === "number" && Number.isFinite(vol.cal_max)) {
-      maxInput.value = String(Number(vol.cal_max.toPrecision(4)));
-    }
-    const frames = Math.max(1, (vol as unknown as { nFrame4D?: number }).nFrame4D ?? 1);
-    totalFrames4D = frames;
-    currentFrame4D = Math.max(0, Math.min(nv.getFrame4D(vol.id) || 0, frames - 1));
-    if (frameWrap && frameInput && frameLabel) {
-      frameWrap.hidden = frames <= 1;
-      frameInput.max = String(frames - 1);
-      frameInput.value = String(currentFrame4D);
-      frameLabel.textContent = `4D ${currentFrame4D + 1}/${frames}`;
-    }
-    if (plot4dBtn) {
-      const bgFrames = Math.max(1, (nv.volumes[0] as unknown as { nFrame4D?: number })?.nFrame4D ?? 1);
-      plot4dBtn.hidden = bgFrames <= 1;
-      if (bgFrames <= 1 && showPlot4D) {
-        showPlot4D = false;
-        updateAnalysisVisibility();
-      }
-    }
-    refreshRoiStatsPanel();
-    refreshTimeSeriesPanel();
-  }
-
-  function recordVolumeMetadata(
-    vol: { id: string; name?: string; hdr?: { scl_slope?: number; scl_inter?: number } } | undefined,
-    meta: { scaling?: IntensityScaling; effectiveXformCode?: number; rawHeader348?: Uint8Array },
-  ): void {
-    if (!vol) return;
-    if (meta.rawHeader348 && meta.rawHeader348.byteLength >= 348) {
-      volumeRawHeader.set(vol.id, meta.rawHeader348);
-    } else {
-      volumeRawHeader.delete(vol.id);
-    }
-    if (typeof meta.effectiveXformCode === "number") {
-      volumeXformCode.set(vol.id, meta.effectiveXformCode);
-    } else {
-      volumeXformCode.delete(vol.id);
-    }
-    if (meta.scaling) {
-      volumeScaling.set(vol.id, meta.scaling);
-      volumeScalingUnverified.delete(vol.id);
-      return;
-    }
-    const hdr = vol.hdr;
-    if (
-      isNiftiHeaderFilename(vol.name ?? "") &&
-      hdr &&
-      hdr.scl_slope === 1 &&
-      typeof hdr.scl_inter === "number" &&
-      Number.isFinite(hdr.scl_inter) &&
-      hdr.scl_inter !== 0
-    ) {
-      volumeScalingUnverified.add(vol.id);
-    }
-  }
-
-  function setSliceType(kind: "axial" | "coronal" | "sagittal" | "multiplanar" | "render"): void {
-    const code = resolveSliceType(kind, false);
-    currentSliceType = code;
-    if (sliceSelect) sliceSelect.value = kind;
-    if (!disposed && ready) {
-      nv.setSliceType(code);
-      emitStateChange();
-    }
-  }
-
-  function setActiveLayer(index: number): void {
-    if (!nv.volumes.length) return;
-    const nextLayer = Math.max(0, Math.min(Math.floor(index), nv.volumes.length - 1));
-    if (nextLayer !== selectedLayer) {
-      selectedLayer = nextLayer;
-    }
-    syncLayerControls();
-    emitStateChange();
-  }
-
-  function setColormap(colormap: string): void {
-    currentColormap = colormap;
-    if (cmapSelect) cmapSelect.value = colormap;
-    const idx = activeVolumeIndex();
-    if (!disposed && ready && idx >= 0) {
-      nv.setColormap(nv.volumes[idx].id, colormap);
-      emitStateChange();
-    }
-  }
-
-  function setOpacity(opacity: number): void {
-    const clamped = Math.max(0, Math.min(1, opacity));
-    if (opacityInput) opacityInput.value = String(clamped);
-    const idx = activeVolumeIndex();
-    if (!disposed && ready && idx >= 0) {
-      nv.setOpacity(idx, clamped);
-      if (clamped > 0) savedOpacity.set(nv.volumes[idx].id, clamped);
-      if (visBtn) visBtn.textContent = clamped > 0 ? "Hide" : "Show";
-      emitStateChange();
-    }
-  }
-
-  function setWindowRange(calMin: number, calMax: number): void {
-    const idx = activeVolumeIndex();
-    if (disposed || !ready || idx < 0) return;
-    if (!Number.isFinite(calMin) || !Number.isFinite(calMax) || calMin >= calMax) return;
-    nv.volumes[idx].cal_min = calMin;
-    nv.volumes[idx].cal_max = calMax;
-    if (minInput) minInput.value = String(Number(calMin.toPrecision(4)));
-    if (maxInput) maxInput.value = String(Number(calMax.toPrecision(4)));
-    nv.updateGLVolume();
-    emitStateChange();
-  }
-
-  const cineController = createCineController({
-    nv,
-    cineBtn,
-    cineFpsSelect,
-    frameInput,
-    frameLabel,
-    isDisposed: () => disposed,
-    isReady: () => ready,
-    activeVolumeIndex: () => activeVolumeIndex(),
-    getCurrentFrame4D: () => currentFrame4D,
-    setCurrentFrame4D: (frame) => { currentFrame4D = frame; },
-    refreshRoiStatsPanel: () => refreshRoiStatsPanel(),
-    refreshTimeSeriesPanel: () => refreshTimeSeriesPanel(),
-    emitStateChange: () => emitStateChange(),
-  });
-  const stopCinePlayback = () => cineController.stop();
-  const setCinePlayback = (playing: boolean, fps?: number) => cineController.setCinePlayback(playing, fps);
-  const setFrame4D = (frame: number) => cineController.setFrame4D(frame);
-
-  async function loadLabelAtlas(atlasPath: string, lutPath?: string): Promise<{ path: string; lutEntries: number }> {
-    const { cleanAtlas, parsed } = await loadWorkspaceLabelAtlas(io, atlasPath, lutPath);
-    if (disposed) return { path: cleanAtlas, lutEntries: parsed.lut.size };
-    loadedAtlas = parsed;
-    if (atlasBtn) {
-      atlasBtn.classList.add("nv-btn-active");
-      atlasBtn.title = `Loaded atlas: /data/${cleanAtlas} (${parsed.lut.size} LUT labels). Click to change or clear.`;
-    }
-    const formatted = formatFooterReadout();
-    currentCrosshair = formatted;
-    footer.textContent = formatted;
-    if (lastAtlasMismatch) {
-      showBanner(`Atlas loaded, but lookup is disabled: ${lastAtlasMismatch}`, true, 6000);
-    } else {
-      showBanner(`Loaded label atlas /data/${cleanAtlas} (${parsed.lut.size} named label(s)).`, false, 3500);
-    }
-    return { path: cleanAtlas, lutEntries: parsed.lut.size };
-  }
-
-  function clearLabelAtlas(): void {
-    loadedAtlas = undefined;
-    lastAtlasHit = undefined;
-    lastAtlasMismatch = undefined;
-    if (atlasBtn) {
-      atlasBtn.classList.remove("nv-btn-active");
-      atlasBtn.title = "Load or clear a workspace label atlas (.nii/.nii.gz + optional .tsv/.lut)";
-    }
-    const formatted = formatFooterReadout();
-    currentCrosshair = formatted;
-    footer.textContent = formatted;
-  }
-
-  function exportSceneBookmark(): NiivueSceneBookmark {
-    const sliceMap: Record<number, NiivueSceneBookmark["sliceType"]> = {
-      [SLICE_TYPE.AXIAL]: "axial",
-      [SLICE_TYPE.CORONAL]: "coronal",
-      [SLICE_TYPE.SAGITTAL]: "sagittal",
-      [SLICE_TYPE.MULTIPLANAR]: "multiplanar",
-      [SLICE_TYPE.RENDER]: "render",
-    };
-    return buildSceneBookmarkSnapshot({
-      volumes: nv.volumes as unknown as Parameters<typeof buildSceneBookmarkSnapshot>[0]["volumes"],
-      meshes: nv.meshes as unknown as Parameters<typeof buildSceneBookmarkSnapshot>[0]["meshes"],
-      volumeWorkspacePaths,
-      meshWorkspacePaths,
-      validColormaps: COLORMAPS,
-      sliceType: sliceMap[currentSliceType] ?? "multiplanar",
-      crosshairMM: currentCrosshairMM,
-      totalFrames4D,
-      currentFrame4D,
-      loadedAtlas,
-    });
-  }
-
-  async function saveSceneBookmark(targetPath?: string): Promise<string> {
-    if (disposed || !ready) throw new Error("Viewer is not ready.");
-    if (!io.writeFile) throw new Error("Workspace is read-only; cannot save scene bookmark.");
-    const bookmark = exportSceneBookmark();
-    const json = serializeSceneBookmark(bookmark);
-    const dest = await resolveBookmarkSavePath(io, bookmark, targetPath);
-    await io.writeFile(dest, new TextEncoder().encode(json));
-    showBanner(`Saved scene bookmark to /data/${dest}`, false, 3500);
-    return dest;
-  }
-
-  async function loadSceneBookmark(bookmarkPath: string): Promise<NiivueSceneBookmark> {
-    if (disposed || !ready) throw new Error("Viewer is not ready.");
-    const cleanPath = normalizeWorkspacePath(bookmarkPath);
-    const rawBytes = await io.readFile(cleanPath);
-    const rawJson = new TextDecoder("utf-8", { fatal: true }).decode(rawBytes);
-    const bookmark = parseAndValidateSceneBookmark(rawJson);
-
-    // Pre-resolve ALL referenced workspace files BEFORE replacing the current scene
-    // so missing/corrupt files leave the existing view intact!
-    const resolvedVols = await resolveLayersBatch(bookmark.volumes);
-    let resolvedMeshes: Awaited<ReturnType<typeof resolveLayersBatch>> = [];
-    if (bookmark.meshes?.length) {
-      try {
-        resolvedMeshes = await resolveLayersBatch(bookmark.meshes);
-      } catch (err) {
-        for (const r of resolvedVols) if (r.blobUrl) revokeUrl(r.blobUrl);
-        throw err;
-      }
-    }
-
-    stopCinePlayback();
-    try {
-      await nv.loadVolumes(resolvedVols.map((r, idx) => ({
-        url: r.url,
-        name: r.name,
-        colormap: bookmark.volumes[idx].colormap ?? (idx === 0 ? "gray" : "hot"),
-        opacity: bookmark.volumes[idx].opacity ?? (idx === 0 ? 1 : 0.65),
-        ...(bookmark.volumes[idx].cal_min !== undefined ? { cal_min: bookmark.volumes[idx].cal_min } : {}),
-        ...(bookmark.volumes[idx].cal_max !== undefined ? { cal_max: bookmark.volumes[idx].cal_max } : {}),
-        ...(bookmark.volumes[idx].colormapNegative ? { colormapNegative: bookmark.volumes[idx].colormapNegative } : {}),
-      })));
-      volumeWorkspacePaths.clear();
-      volumeXformCode.clear();
-      volumeRawHeader.clear();
-      let hasNegOverride = false;
-      for (let idx = 0; idx < resolvedVols.length; idx++) {
-        const vol = nv.volumes[idx];
-        if (vol) {
-          volumeWorkspacePaths.set(vol.id, bookmark.volumes[idx].path);
-          recordVolumeMetadata(vol as unknown as { id: string; name?: string; hdr?: { scl_slope?: number; scl_inter?: number } }, resolvedVols[idx]);
-          // Pinned NiiVue's loadVolumes forwards colormapNegative but drops cal_minNeg/cal_maxNeg;
-          // apply them explicitly on the loaded volume and refresh GL once.
-          const layerSpec = bookmark.volumes[idx];
-          const negVol = vol as unknown as { colormapNegative?: string; cal_minNeg?: number; cal_maxNeg?: number };
-          if (layerSpec.colormapNegative) {
-            negVol.colormapNegative = layerSpec.colormapNegative;
-            hasNegOverride = true;
-          }
-          if (layerSpec.cal_minNeg !== undefined && layerSpec.cal_maxNeg !== undefined) {
-            negVol.cal_minNeg = layerSpec.cal_minNeg;
-            negVol.cal_maxNeg = layerSpec.cal_maxNeg;
-            hasNegOverride = true;
-          }
-        }
-      }
-      if (hasNegOverride) {
-        nv.updateGLVolume();
-      }
-      meshWorkspacePaths.clear();
-      if (resolvedMeshes.length) {
-        await nv.loadMeshes(resolvedMeshes.map((r, idx) => ({
-          url: r.url,
-          name: r.name,
-          ...(bookmark.meshes![idx].opacity !== undefined ? { opacity: bookmark.meshes![idx].opacity } : {}),
-        })));
-        for (let idx = 0; idx < resolvedMeshes.length; idx++) {
-          const m = nv.meshes[idx];
-          if (m) meshWorkspacePaths.set(m.id, bookmark.meshes![idx].path);
-        }
-      } else if (nv.meshes.length) {
-        await nv.loadMeshes([]);
-      }
-    } finally {
-      for (const r of resolvedVols) if (r.blobUrl) revokeUrl(r.blobUrl);
-      for (const r of resolvedMeshes) if (r.blobUrl) revokeUrl(r.blobUrl);
-    }
-
-    resetFmriQcUi();
-    resetClustersUi();
-    qcSection.resetSidecars();
-    selectedLayer = Math.max(0, nv.volumes.length - 1);
-    syncLayerControls();
-    void detectDwiSidecarsForBackground();
-    void detectMotionSidecarForBackground();
-    if (bookmark.sliceType) setSliceType(bookmark.sliceType);
-    if (bookmark.frame4D !== undefined) setFrame4D(bookmark.frame4D);
-    if (bookmark.crosshairMM) applyWorldMM(bookmark.crosshairMM);
-    if (bookmark.atlasPath) {
-      await loadLabelAtlas(bookmark.atlasPath, bookmark.atlasLutPath).catch((err) => {
-        showBanner(`Scene loaded, but atlas failed: ${err instanceof Error ? err.message : err}`, true, 5000);
-      });
-    } else {
-      clearLabelAtlas();
-    }
-    showBanner(`Restored scene bookmark /data/${cleanPath}`, false, 3500);
-    hasDrawing = computeHasDrawing();
-    drawingRevision += 1;
-    emitStateChange();
-    return bookmark;
-  }
-
-  function setDrawing(enabled: boolean, penValue = currentPenValue): void {
-    drawingEnabled = enabled;
-    currentPenValue = penValue;
-    if (drawSelect) drawSelect.value = enabled ? String(penValue) : "off";
-    if (undoBtn) undoBtn.hidden = !enabled;
-    if (saveRoiBtn) saveRoiBtn.hidden = !enabled;
-    if (!disposed && ready) {
-      nv.setDrawingEnabled(enabled);
-      if (enabled) nv.setPenValue(penValue, true);
-    }
-    refreshRoiStatsPanel();
-  }
-
-  function undoDrawing(): void {
-    if (!disposed && ready && drawingEnabled) {
-      nv.drawUndo();
-      hasDrawing = computeHasDrawing();
-      drawingRevision += 1;
-      refreshRoiStatsPanel();
-      emitStateChange();
-    }
-  }
-
-  const drawingSaver = createDrawingSaver({
+  const roiSection = createRoiSection({
     nv,
     io,
     spec,
-    volumeWorkspacePaths,
-    isDisposed: () => disposed,
-    isReady: () => ready,
-    onSavedRoi: (roi) => {
-      lastSavedRoi = roi;
-      emitStateChange();
+    dom,
+    state,
+    emitStateChange,
+  });
+
+  const cineController = createCineController({
+    nv,
+    cineBtn: dom.cineBtn,
+    cineFpsSelect: dom.cineFpsSelect,
+    frameInput: dom.frameInput,
+    frameLabel: dom.frameLabel,
+    isDisposed: () => state.disposed,
+    isReady: () => state.ready,
+    activeVolumeIndex: () => activeVolumeIndex(nv, state.selectedLayer),
+    getCurrentFrame4D: () => state.currentFrame4D,
+    setCurrentFrame4D: (frame) => {
+      state.currentFrame4D = frame;
     },
-    showBanner: (msg, isError, autoHideMs) => showBanner(msg, isError, autoHideMs),
-  });
-  const saveDrawingToWorkspace = (targetPath?: string, opts?: { silent?: boolean }) =>
-    drawingSaver.saveDrawingToWorkspace(targetPath, opts);
-  const exportDrawingBytes = () => drawingSaver.exportDrawingBytes();
-
-  async function addOverlay(layer: NiivueLayerSpec, opts?: { preserveSelectedLayer?: boolean }): Promise<void> {
-    if (disposed || !ready) return;
-    const resolved = await resolveLayerUrl(layer);
-    try {
-      const cmap = layer.colormap ?? "hot";
-      const opacity = layer.opacity ?? 0.65;
-      await nv.addVolumeFromUrl({
-        url: resolved.url,
-        name: resolved.name,
-        colormap: cmap,
-        opacity,
-        ...(resolved.urlImgData ? { urlImgData: resolved.urlImgData } : {}),
-        ...(layer.cal_min !== undefined ? { cal_min: layer.cal_min } : {}),
-        ...(layer.cal_max !== undefined ? { cal_max: layer.cal_max } : {}),
-      });
-      if (!disposed) {
-        const addedIdx = nv.volumes.length - 1;
-        if (!opts?.preserveSelectedLayer) {
-          selectedLayer = addedIdx;
-        }
-        const added = nv.volumes[addedIdx];
-        if (added && layer.path && !isRemoteUrl(layer.path)) {
-          volumeWorkspacePaths.set(added.id, normalizeWorkspacePath(layer.path));
-        }
-        recordVolumeMetadata(added as unknown as { id: string; name?: string; hdr?: { scl_slope?: number; scl_inter?: number } }, resolved);
-        syncLayerControls();
-        nv.updateGLVolume();
-        emitStateChange();
-      }
-    } finally {
-      if (resolved.blobUrl) revokeUrl(resolved.blobUrl);
-    }
-  }
-
-  function saveScreenshot(filename?: string): void {
-    if (disposed || !ready) return;
-    const base = spec.volumes?.[0]?.name ?? spec.meshes?.[0]?.name ?? baseName(spec.volumes?.[0]?.path ?? spec.meshes?.[0]?.path ?? "niivue");
-    const out = filename ?? `${base.replace(/\.gz$/i, "").replace(/\.[^.]+$/, "") || "niivue"}.png`;
-    nv.saveScene(out);
-  }
-
-  sliceSelect?.addEventListener("change", () => {
-    setSliceType(sliceSelect!.value as "axial" | "coronal" | "sagittal" | "multiplanar" | "render");
-  });
-  layerSelect?.addEventListener("change", () => setActiveLayer(Number(layerSelect!.value)));
-  visBtn?.addEventListener("click", () => {
-    const idx = activeVolumeIndex();
-    if (idx < 0) return;
-    const vol = nv.volumes[idx];
-    const current = typeof vol.opacity === "number" ? vol.opacity : 1;
-    if (current > 0) {
-      savedOpacity.set(vol.id, current);
-      setOpacity(0);
-    } else {
-      setOpacity(savedOpacity.get(vol.id) ?? 1);
-    }
-  });
-  cmapSelect?.addEventListener("change", () => setColormap(cmapSelect!.value));
-  opacityInput?.addEventListener("input", () => setOpacity(Number(opacityInput!.value)));
-  const applyWindow = () => {
-    if (!minInput || !maxInput) return;
-    setWindowRange(Number(minInput.value), Number(maxInput.value));
-  };
-  minInput?.addEventListener("change", applyWindow);
-  autoWinBtn?.addEventListener("click", () => {
-    autoWindowRange();
-  });
-  quickOpSelect?.addEventListener("change", () => {
-    const op = quickOpSelect!.value as "smooth2mm" | "otsuMask" | "inm1000" | "";
-    quickOpSelect!.value = "";
-    if (!op) return;
-    quickOpSelect!.disabled = true;
-    void runQuickOp(op)
-      .catch((err) => {
-        showBanner(err instanceof Error ? err.message : String(err), true, 6000);
-      })
-      .finally(() => {
-        if (!disposed && quickOpSelect) quickOpSelect.disabled = false;
-      });
-  });
-  maxInput?.addEventListener("change", applyWindow);
-  frameInput?.addEventListener("input", () => {
-    if (cineController.isPlaying()) stopCinePlayback();
-    setFrame4D(Number(frameInput!.value));
-  });
-  cineBtn?.addEventListener("click", () => {
-    setCinePlayback(!cineController.isPlaying(), Number(cineFpsSelect?.value ?? cineController.getFps()));
-  });
-  cineFpsSelect?.addEventListener("change", () => {
-    cineController.setFps(Number(cineFpsSelect!.value));
-  });
-  atlasBtn?.addEventListener("click", () => {
-    if (!io.listFiles) return;
-    if (loadedAtlas) {
-      const clear = window.confirm(`Label atlas "/data/${loadedAtlas.path}" is loaded. Click OK to clear it, or Cancel to keep it.`);
-      if (clear) clearLabelAtlas();
-      return;
-    }
-    void (async () => {
-      const files = await io.listFiles!("").catch(() => []);
-      const niftis = files.filter((f) => !f.dir && /\.nii(\.gz)?$/i.test(f.name)).map((f) => f.path);
-      const picked = window.prompt(
-        niftis.length
-          ? `Workspace path to label atlas NIfTI (.nii / .nii.gz).\nFound: ${niftis.slice(0, 6).join(", ")}`
-          : "Workspace path to label atlas NIfTI (.nii / .nii.gz):",
-        niftis[0] ?? "",
-      );
-      if (!picked?.trim()) return;
-      await loadLabelAtlas(picked.trim());
-    })().catch((err) => {
-      showBanner(`Could not load atlas: ${err instanceof Error ? err.message : err}`, true, 5000);
-    });
-  });
-  saveSceneBtn?.addEventListener("click", () => {
-    void saveSceneBookmark().catch((err) => {
-      showBanner(`Could not save scene: ${err instanceof Error ? err.message : err}`, true, 5000);
-    });
-  });
-  loadSceneBtn?.addEventListener("click", () => {
-    if (!io.listFiles) return;
-    void (async () => {
-      const files = await io.listFiles!("").catch(() => []);
-      const scenes = files.filter((f) => !f.dir && /\.niivue\.json$/i.test(f.name)).map((f) => f.path);
-      const picked = window.prompt(
-        scenes.length
-          ? `Workspace path to .niivue.json scene bookmark.\nFound: ${scenes.slice(0, 6).join(", ")}`
-          : "Workspace path to .niivue.json scene bookmark:",
-        scenes[0] ?? "",
-      );
-      if (!picked?.trim()) return;
-      await loadSceneBookmark(picked.trim());
-    })().catch((err) => {
-      showBanner(`Could not load scene: ${err instanceof Error ? err.message : err}`, true, 5000);
-    });
-  });
-  drawSelect?.addEventListener("change", () => {
-    const val = drawSelect!.value;
-    if (val === "off") setDrawing(false);
-    else setDrawing(true, Number(val));
-  });
-  undoBtn?.addEventListener("click", () => undoDrawing());
-  saveRoiBtn?.addEventListener("click", () => {
-    if (saveRoiBtn) saveRoiBtn.disabled = true;
-    void saveDrawingToWorkspace()
-      .catch((err) => {
-        showBanner(`Could not save ROI: ${err instanceof Error ? err.message : err}`, true, 5000);
-      })
-      .finally(() => {
-        if (saveRoiBtn) saveRoiBtn.disabled = false;
-      });
-  });
-  roiStatsBtn?.addEventListener("click", () => {
-    showRoiStats = !showRoiStats;
-    updateAnalysisVisibility();
-    refreshRoiStatsPanel();
-  });
-  plot4dBtn?.addEventListener("click", () => {
-    showPlot4D = !showPlot4D;
-    updateAnalysisVisibility();
-    refreshTimeSeriesPanel();
-  });
-  linkBtn?.addEventListener("click", () => {
-    setCrosshairSync(!syncController.isEnabled());
-  });
-  shotBtn?.addEventListener("click", () => saveScreenshot());
-
-  const collectVolumes = (dir: string, out: string[], depth = 0) => collectWorkspaceVolumes(io, dir, out, depth);
-
-  const closeOverlayMenu = (event: MouseEvent) => {
-    if (overlayMenu && !overlayMenu.hidden && !overlayMenu.contains(event.target as Node) && event.target !== overlayBtn) {
-      overlayMenu.hidden = true;
-    }
-  };
-  document.addEventListener("click", closeOverlayMenu);
-
-  overlayBtn?.addEventListener("click", async () => {
-    if (!overlayMenu) return;
-    if (!overlayMenu.hidden) {
-      overlayMenu.hidden = true;
-      return;
-    }
-    overlayMenu.replaceChildren();
-    const loading = document.createElement("div");
-    loading.className = "nv-overlay-empty";
-    loading.textContent = "Scanning /data…";
-    overlayMenu.append(loading);
-    overlayMenu.hidden = false;
-    try {
-      const files: string[] = [];
-      await collectVolumes("", files);
-      if (disposed) return;
-      overlayMenu.replaceChildren();
-      if (!files.length) {
-        const empty = document.createElement("div");
-        empty.className = "nv-overlay-empty";
-        empty.textContent = "No volume files found in /data";
-        overlayMenu.append(empty);
-        return;
-      }
-      for (const path of files) {
-        const item = document.createElement("button");
-        item.type = "button";
-        item.className = "nv-overlay-item";
-        item.textContent = `/data/${path}`;
-        item.addEventListener("click", () => {
-          overlayMenu!.hidden = true;
-          void addOverlay({ path, colormap: "hot", opacity: 0.65 }).catch((err) => {
-            showBanner(`Could not load overlay ${path}: ${err instanceof Error ? err.message : err}`, true);
-          });
-        });
-        overlayMenu.append(item);
-      }
-    } catch (err) {
-      if (disposed) return;
-      overlayMenu.replaceChildren();
-      const empty = document.createElement("div");
-      empty.className = "nv-overlay-empty";
-      empty.textContent = `Could not list files: ${err instanceof Error ? err.message : err}`;
-      overlayMenu.append(empty);
-    }
+    refreshRoiStatsPanel: () => roiSection.refreshRoiStatsPanel(),
+    refreshTimeSeriesPanel: () => qcSection.refreshTimeSeriesPanel(),
+    emitStateChange,
   });
 
-  const resizeObserver = new ResizeObserver(() => {
-    if (!disposed && ready) {
-      try { nv.resizeListener(); } catch {}
-    }
+  const stateTracker = createStateTracker({
+    nv,
+    dom,
+    state,
+    isCrosshairSynced: () => crosshairSection.syncController.isEnabled(),
+    isCinePlaying: () => cineController.isPlaying(),
+    getCineFps: () => cineController.getFps(),
+    getDwiInspection: () => qcSection.getDwiInspection(),
+    getMotionQc: () => qcSection.getMotionQc(),
+    getFmriQc: (bgId) => qcSection.getFmriQc(bgId),
+    getLastClusters: () => clustersSection.getLastClusters(),
   });
-  resizeObserver.observe(stage);
 
-  // Kick off async initialization.
-  void (async () => {
-    try {
-      const volumesSpec: NiivueLayerSpec[] = [];
-      const meshesSpec: NiivueLayerSpec[] = [...(spec.meshes ?? [])];
-      for (const item of spec.volumes ?? []) {
-        const name = item.name ?? baseName(item.path ?? item.url ?? "");
-        if (isMeshFile(name)) meshesSpec.push(item);
-        else volumesSpec.push(item);
-      }
+  const crosshairSection = createCrosshairSection({
+    nv,
+    io,
+    dom,
+    state,
+    currentCoordSpace: () => stateTracker.currentCoordSpace(),
+    isCinePlaying: () => cineController.isPlaying(),
+    refreshTimeSeriesPanel: () => qcSection.refreshTimeSeriesPanel(),
+    emitStateChange,
+  });
 
-      const onlyMeshes = volumesSpec.length === 0 && meshesSpec.length > 0;
-      currentSliceType = resolveSliceType(spec.sliceType, onlyMeshes);
-      if (sliceSelect) {
-        const nameMap: Record<number, string> = {
-          [SLICE_TYPE.AXIAL]: "axial",
-          [SLICE_TYPE.CORONAL]: "coronal",
-          [SLICE_TYPE.SAGITTAL]: "sagittal",
-          [SLICE_TYPE.MULTIPLANAR]: "multiplanar",
-          [SLICE_TYPE.RENDER]: "render",
-        };
-        sliceSelect.value = nameMap[currentSliceType] ?? "multiplanar";
-      }
+  const layerControls = createLayerControls({
+    nv,
+    spec,
+    io,
+    dom,
+    state,
+    layerResolver,
+    getLastClustersVolumeId: () => clustersSection.getLastClusters()?.volumeId,
+    resetClustersUi: () => clustersSection.reset(),
+    updateAnalysisVisibility,
+    refreshRoiStatsPanel: () => roiSection.refreshRoiStatsPanel(),
+    refreshTimeSeriesPanel: () => qcSection.refreshTimeSeriesPanel(),
+    emitStateChange,
+  });
 
-      await nv.attachToCanvas(canvas);
-      if (disposed) return;
-      nv.setSliceType(currentSliceType);
+  const sceneSection = createSceneSection({
+    nv,
+    io,
+    dom,
+    state,
+    layerResolver,
+    formatFooterReadout: (raw) => crosshairSection.formatFooterReadout(raw),
+    stopCinePlayback: () => cineController.stop(),
+    resetFmriQcUi: () => qcSection.resetFmriQcUi(),
+    resetClustersUi: () => clustersSection.reset(),
+    resetSidecars: () => qcSection.resetSidecars(),
+    syncLayerControls: () => layerControls.syncLayerControls(),
+    detectDwiSidecarsForBackground: () => qcSection.detectDwiSidecarsForBackground(),
+    detectMotionSidecarForBackground: () => qcSection.detectMotionSidecarForBackground(),
+    setSliceType: (kind) => layerControls.setSliceType(kind),
+    setFrame4D: (frame) => cineController.setFrame4D(frame),
+    applyWorldMM: (mm) => crosshairSection.applyWorldMM(mm),
+    emitStateChange,
+  });
 
-      if (volumesSpec.length > 0) {
-        const resolved = await resolveLayersBatch(volumesSpec);
-        try {
-          if (disposed) return;
-          await nv.loadVolumes(resolved.map((r, idx) => ({
-            url: r.url,
-            name: r.name,
-            colormap: volumesSpec[idx].colormap ?? (idx === 0 ? "gray" : "hot"),
-            opacity: volumesSpec[idx].opacity ?? (idx === 0 ? 1 : 0.65),
-            ...(r.urlImgData ? { urlImgData: r.urlImgData } : {}),
-            ...(volumesSpec[idx].cal_min !== undefined ? { cal_min: volumesSpec[idx].cal_min } : {}),
-            ...(volumesSpec[idx].cal_max !== undefined ? { cal_max: volumesSpec[idx].cal_max } : {}),
-          })));
-          for (let idx = 0; idx < resolved.length; idx++) {
-            const vol = nv.volumes[idx];
-            if (vol && volumesSpec[idx].path && !isRemoteUrl(volumesSpec[idx].path!)) {
-              volumeWorkspacePaths.set(vol.id, normalizeWorkspacePath(volumesSpec[idx].path!));
-            }
-            recordVolumeMetadata(vol as unknown as { id: string; name?: string; hdr?: { scl_slope?: number; scl_inter?: number } }, resolved[idx]);
-          }
-          selectedLayer = volumesSpec.length - 1;
-        } finally {
-          for (const r of resolved) {
-            if (r.blobUrl) revokeUrl(r.blobUrl);
-          }
-        }
-      }
+  nv.onDrawingChanged = () => roiSection.handleDrawingChanged();
+  nv.onLocationChange = (data: unknown) => crosshairSection.handleLocationChange(data);
 
-      if (meshesSpec.length > 0 && !disposed) {
-        const resolved = await resolveLayersBatch(meshesSpec);
-        try {
-          if (disposed) return;
-          await nv.loadMeshes(resolved.map((r, idx) => ({
-            url: r.url,
-            name: r.name,
-            ...(meshesSpec[idx].opacity !== undefined ? { opacity: meshesSpec[idx].opacity } : {}),
-          })));
-          for (let idx = 0; idx < resolved.length; idx++) {
-            const m = nv.meshes[idx];
-            if (m && meshesSpec[idx].path && !isRemoteUrl(meshesSpec[idx].path!)) {
-              meshWorkspacePaths.set(m.id, normalizeWorkspacePath(meshesSpec[idx].path!));
-            }
-          }
-        } finally {
-          for (const r of resolved) {
-            if (r.blobUrl) revokeUrl(r.blobUrl);
-          }
-        }
-      }
+  const toolbarEvents = wireNiivueToolbarEvents({
+    nv,
+    io,
+    dom,
+    state,
+    setSliceType: (kind) => layerControls.setSliceType(kind),
+    setActiveLayer: (idx) => layerControls.setActiveLayer(idx),
+    setColormap: (cmap) => layerControls.setColormap(cmap),
+    setOpacity: (op) => layerControls.setOpacity(op),
+    setWindowRange: (lo, hi) => layerControls.setWindowRange(lo, hi),
+    autoWindowRange: () => layerControls.autoWindowRange(),
+    runQuickOp: (op) => layerControls.runQuickOp(op),
+    isCinePlaying: () => cineController.isPlaying(),
+    getCineFps: () => cineController.getFps(),
+    setCineFps: (fps) => cineController.setFps(fps),
+    stopCinePlayback: () => cineController.stop(),
+    setCinePlayback: (playing, fps) => cineController.setCinePlayback(playing, fps),
+    setFrame4D: (frame) => cineController.setFrame4D(frame),
+    loadLabelAtlas: (p, lut) => sceneSection.loadLabelAtlas(p, lut),
+    clearLabelAtlas: () => sceneSection.clearLabelAtlas(),
+    saveSceneBookmark: () => sceneSection.saveSceneBookmark(),
+    loadSceneBookmark: (p) => sceneSection.loadSceneBookmark(p),
+    setDrawing: (en, pen) => roiSection.setDrawing(en, pen),
+    undoDrawing: () => roiSection.undoDrawing(),
+    saveDrawingToWorkspace: () => roiSection.saveDrawingToWorkspace(),
+    updateAnalysisVisibility,
+    refreshRoiStatsPanel: () => roiSection.refreshRoiStatsPanel(),
+    refreshTimeSeriesPanel: () => qcSection.refreshTimeSeriesPanel(),
+    hasClusters: () => Boolean(clustersSection.getLastClusters()),
+    renderClustersTable: () => clustersSection.renderTable(),
+    isCrosshairSynced: () => crosshairSection.syncController.isEnabled(),
+    setCrosshairSync: (en) => crosshairSection.setCrosshairSync(en),
+    addOverlay: (layer) => layerControls.addOverlay(layer),
+    saveScreenshot: () => layerControls.saveScreenshot(),
+  });
 
-      if (disposed) return;
-      ready = true;
-      if (nv.volumes.length > 0 && isCoord3(nv.scene.crosshairPos)) {
-        const f3: [number, number, number] = [
-          nv.scene.crosshairPos[0],
-          nv.scene.crosshairPos[1],
-          nv.scene.crosshairPos[2],
-        ];
-        if (!currentCrosshairVox) {
-          const vox = nv.frac2vox(f3, 0);
-          if (isCoord3(vox)) {
-            currentCrosshairVox = [Math.round(vox[0]), Math.round(vox[1]), Math.round(vox[2])];
-          }
-        }
-        if (!currentCrosshairMM) {
-          const rawMM = nv.frac2mm(f3, 0, true);
-          if (isCoord3(rawMM)) {
-            const scale = bgSpatialScaleMm();
-            currentCrosshairMM = [rawMM[0] * scale, rawMM[1] * scale, rawMM[2] * scale];
-          }
-        }
-      }
-      syncLayerControls();
-      void detectDwiSidecarsForBackground();
-      void detectMotionSidecarForBackground();
-      if (bannerEl && !bannerEl.classList.contains("nv-banner-error")) bannerEl.hidden = true;
-      if (!currentCrosshair) {
-        const parts: string[] = [];
-        if (nv.volumes.length) parts.push(`${nv.volumes.length} volume${nv.volumes.length === 1 ? "" : "s"}`);
-        if (nv.meshes.length) parts.push(`${nv.meshes.length} mesh${nv.meshes.length === 1 ? "" : "es"}`);
-        footer.textContent = parts.length ? `Ready (${parts.join(", ")})` : "Ready";
-      }
-      nv.resizeListener();
-      emitStateChange();
-    } catch (err) {
-      if (disposed) return;
-      errorText = err instanceof Error ? err.message : String(err);
-      showBanner(`NiiVue could not open this file: ${errorText}`, true);
-      footer.textContent = "Failed to load";
-    }
-  })();
+  void runNiivueInit({
+    nv,
+    spec,
+    dom,
+    state,
+    layerResolver,
+    syncLayerControls: () => layerControls.syncLayerControls(),
+    detectDwiSidecarsForBackground: () => qcSection.detectDwiSidecarsForBackground(),
+    detectMotionSidecarForBackground: () => qcSection.detectMotionSidecarForBackground(),
+    emitStateChange,
+  });
 
   function dispose(): void {
-    if (disposed) return;
-    resetFmriQcUi();
-    resetClustersUi();
+    if (state.disposed) return;
+    qcSection.resetFmriQcUi();
+    clustersSection.reset();
     qcSection.resetSidecars();
     cineController.dispose();
-    disposed = true;
-    ready = false;
-    stateListeners.clear();
-    syncController.dispose();
-    resizeObserver.disconnect();
-    document.removeEventListener("click", closeOverlayMenu);
+    state.disposed = true;
+    state.ready = false;
+    state.stateListeners.clear();
+    crosshairSection.syncController.dispose();
+    toolbarEvents.dispose();
     layerResolver.dispose();
     try {
       (nv as unknown as { cleanup?: () => void }).cleanup?.();
@@ -1426,52 +287,54 @@ export function createNiivueViewer(
     try {
       (nv as unknown as { closeDrawing?: () => void }).closeDrawing?.();
     } catch {}
-    canvas.remove();
-    root.remove();
+    dom.canvas.remove();
+    dom.root.remove();
   }
 
   return {
-    element: root,
+    element: dom.root,
     resize: () => {
-      if (!disposed && ready) {
-        try { nv.resizeListener(); } catch {}
+      if (!state.disposed && state.ready) {
+        try {
+          nv.resizeListener();
+        } catch {}
       }
     },
     dispose,
-    state: snapshotState,
-    subscribeState,
-    setSliceType,
-    setColormap,
-    setOpacity,
-    setActiveLayer,
-    setWindowRange,
-    autoWindowRange,
-    setFrame4D,
-    setCinePlayback,
-    setDrawing,
-    undoDrawing,
-    drawRoiVoxel,
-    getRoiStats,
-    getMultiLabelRoiStats,
-    runQuickOp,
-    getTimeSeries,
-    computeFmriQc,
-    computeClusters,
-    applyClusterThresholdToDisplay,
-    saveClusterMask,
+    state: stateTracker.snapshotState,
+    subscribeState: stateTracker.subscribeState,
+    setSliceType: layerControls.setSliceType,
+    setColormap: layerControls.setColormap,
+    setOpacity: layerControls.setOpacity,
+    setActiveLayer: layerControls.setActiveLayer,
+    setWindowRange: layerControls.setWindowRange,
+    autoWindowRange: layerControls.autoWindowRange,
+    setFrame4D: (frame) => cineController.setFrame4D(frame),
+    setCinePlayback: (playing, fps) => cineController.setCinePlayback(playing, fps),
+    setDrawing: roiSection.setDrawing,
+    undoDrawing: roiSection.undoDrawing,
+    drawRoiVoxel: roiSection.drawRoiVoxel,
+    getRoiStats: roiSection.getRoiStats,
+    getMultiLabelRoiStats: roiSection.getMultiLabelRoiStats,
+    runQuickOp: layerControls.runQuickOp,
+    getTimeSeries: (voxRAS) => qcSection.getTimeSeries(voxRAS),
+    computeFmriQc: () => qcSection.computeFmriQc(),
+    computeClusters: (opts) => clustersSection.computeClusters(opts),
+    applyClusterThresholdToDisplay: () => clustersSection.applyClusterThresholdToDisplay(),
+    saveClusterMask: (opts) => clustersSection.saveClusterMask(opts),
     getDwiInspection: () => qcSection.getDwiInspection(),
     getMotionQc: () => qcSection.getMotionQc(),
-    setCrosshairSync,
-    setCrosshairMM,
-    setVoxel,
-    loadLabelAtlas,
-    clearLabelAtlas,
-    exportSceneBookmark,
-    saveSceneBookmark,
-    loadSceneBookmark,
-    saveDrawingToWorkspace,
-    exportDrawingBytes,
-    addOverlay,
-    saveScreenshot,
-  };
+    setCrosshairSync: crosshairSection.setCrosshairSync,
+    setCrosshairMM: crosshairSection.setCrosshairMM,
+    setVoxel: crosshairSection.setVoxel,
+    loadLabelAtlas: sceneSection.loadLabelAtlas,
+    clearLabelAtlas: sceneSection.clearLabelAtlas,
+    exportSceneBookmark: sceneSection.exportSceneBookmark,
+    saveSceneBookmark: sceneSection.saveSceneBookmark,
+    loadSceneBookmark: sceneSection.loadSceneBookmark,
+    saveDrawingToWorkspace: roiSection.saveDrawingToWorkspace,
+    exportDrawingBytes: roiSection.exportDrawingBytes,
+    addOverlay: layerControls.addOverlay,
+    saveScreenshot: layerControls.saveScreenshot,
+  } satisfies NiivueController;
 }
