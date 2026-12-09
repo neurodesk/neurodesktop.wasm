@@ -178,7 +178,8 @@ prepare_fallback_apt_sources`,
       { encoding: "utf8" },
     ).trim();
     const armSources = readFileSync(join(outArm, "sources.list.d", "ubuntu.sources"), "utf8");
-    assert.match(armSources, /URIs: https:\/\/ports\.ubuntu\.com\/ubuntu-ports\//);
+    assert.match(armSources, /^URIs: https:\/\/ports\.ubuntu\.com\/ubuntu-ports\/$/m);
+    assert.doesNotMatch(armSources, /^URIs:.*archive\.ubuntu\.com/m);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
