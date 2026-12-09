@@ -628,6 +628,12 @@ export class ContainerRuntime {
     build: string,
     exec: string,
     args: string[] = [],
+    options?: {
+      /** Optional async pre-spawn validation run after container root & X11 startup. */
+      beforeSpawn?: () => Promise<void> | void;
+      /** Optional synchronous check invoked immediately before/after `vm.spawn` with zero awaits between. */
+      assertReady?: () => void;
+    },
   ): Promise<{ exited: Promise<RunResult>; kill: () => void }> {
     if (this.stopped) throw new Error("Container runtime has stopped.");
     if (!this.hasDisplay) throw new Error("This runtime has no display.");
@@ -645,6 +651,14 @@ export class ContainerRuntime {
     if (this._displayEpoch !== launchEpoch || !x.running) {
       throw new Error("Display was stopped or restarted during app launch.");
     }
+    if (options?.beforeSpawn) {
+      await options.beforeSpawn();
+    }
+    if (this.stopped) throw new Error("Container runtime has stopped.");
+    if (this._displayEpoch !== launchEpoch || !x.running) {
+      throw new Error("Display was stopped or restarted during app launch.");
+    }
+    options?.assertReady?.();
 
     const started = performance.now();
     const proc = await this.vm.spawn(
@@ -664,6 +678,14 @@ export class ContainerRuntime {
     if (this.stopped || this._displayEpoch !== launchEpoch || !x.running) {
       try { proc.kill("TERM"); } catch {}
       throw new Error("Display was stopped or restarted during app launch.");
+    }
+    if (options?.assertReady) {
+      try {
+        options.assertReady();
+      } catch (err) {
+        try { proc.kill("TERM"); } catch {}
+        throw err;
+      }
     }
 
     const MAX_TAIL = 65_536;

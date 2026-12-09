@@ -47,8 +47,6 @@ export function registerVsCodeDisplay(options: VsCodeDisplayOptions): VsCodeDisp
     errorText,
   } = options;
 
-  let hostLoaded = false;
-
   const ensureBootedRuntime = async (): Promise<ContainerRuntime> => {
     if (noboot) {
       throw new Error("Container runtime is paused (?noboot=1). Remove ?noboot=1 to boot Linux and X11.");
@@ -80,7 +78,7 @@ export function registerVsCodeDisplay(options: VsCodeDisplayOptions): VsCodeDisp
     },
     loadHost: async (onDisplayStop) => {
       const { createDisplayOverlayHost } = await import("../app/display-overlay.ts");
-      const host = createDisplayOverlayHost({
+      return createDisplayOverlayHost({
         testId: "vscode-display-overlay",
         inset: "36px 12px 26px 12px",
         onStatus: (text, state) => {
@@ -92,8 +90,6 @@ export function registerVsCodeDisplay(options: VsCodeDisplayOptions): VsCodeDisp
         },
         onDisplayStop,
       });
-      hostLoaded = true;
-      return host;
     },
   });
 
@@ -146,6 +142,7 @@ export function registerVsCodeDisplay(options: VsCodeDisplayOptions): VsCodeDisp
       let guestPath: string | undefined;
       let boundMountRoot: string | undefined;
       let boundMountId: number | undefined;
+      let boundMemoryIno: number | bigint | undefined;
       let scopedBuild: Build | undefined;
 
       const { defaultGuiAppForFile, guestPathFor, guiApps } = await import("../app/gui-apps.ts");
@@ -153,14 +150,30 @@ export function registerVsCodeDisplay(options: VsCodeDisplayOptions): VsCodeDisp
       if (arg instanceof vscode.Uri) {
         relPath = workspaceRelPathFromUri(arg);
         guestPath = guestPathFor(relPath);
-        if (!(await workspace.exists(relPath))) {
-          throw new Error(`File "/data/${relPath}" was not found in the workspace.`);
+        let st: { type: string; ino?: number | bigint };
+        try {
+          st = await workspace.stat(relPath);
+        } catch (err) {
+          const code = err && typeof err === "object" ? (err as { code?: string; name?: string }).code : undefined;
+          const name = err instanceof Error ? err.name : undefined;
+          if (code === "ENOENT" || name === "NotFoundError") {
+            throw new Error(`File "/data/${relPath}" was not found in the workspace.`);
+          }
+          throw err;
+        }
+        if (st.type === "dir") {
+          throw new Error(`Cannot open directory "/data/${relPath}" in a GUI app; select a regular file.`);
+        }
+        if (st.type !== "file") {
+          throw new Error(`Refusing to open non-regular entry "/data/${relPath}" (${st.type}) in a GUI app.`);
         }
         const rootSeg = relPath.split("/")[0] ?? "";
         const mount = localMounts.get(rootSeg);
         if (mount) {
           boundMountRoot = rootSeg;
           boundMountId = mount.mountId;
+        } else {
+          boundMemoryIno = workspace.memory.stat(`/${relPath}`)?.ino;
         }
       } else if (arg && typeof arg === "object") {
         if (arg.kind === "build" && arg.build) scopedBuild = arg.build;
@@ -222,19 +235,59 @@ export function registerVsCodeDisplay(options: VsCodeDisplayOptions): VsCodeDisp
         chosen = picked.candidate;
       }
 
-      if (relPath) {
-        if (boundMountRoot !== undefined && boundMountId !== undefined) {
-          const currentMount = localMounts.get(boundMountRoot);
-          if (!currentMount || currentMount.mountId !== boundMountId) {
-            throw new Error(`Local folder "${boundMountRoot}" changed or was unmounted before GUI launch.`);
+      const targetRel = relPath;
+      const assertFileBinding = targetRel
+        ? () => {
+            const rootSeg = targetRel.split("/")[0] ?? "";
+            if (boundMountRoot !== undefined && boundMountId !== undefined) {
+              const currentMount = localMounts.get(boundMountRoot);
+              if (!currentMount || currentMount.mountId !== boundMountId) {
+                throw new Error(`Local folder "${boundMountRoot}" changed or was unmounted before GUI launch.`);
+              }
+            } else {
+              if (workspace.folders.has(rootSeg)) {
+                throw new Error(`Workspace path "/data/${targetRel}" is now shadowed by a mounted local folder.`);
+              }
+              const st = workspace.memory.stat(`/${targetRel}`);
+              if (!st) {
+                throw new Error(`File "/data/${targetRel}" is no longer present in the workspace.`);
+              }
+              if (st.type !== "file") {
+                throw new Error(`Refusing to open non-regular entry "/data/${targetRel}" (${st.type}) in a GUI app.`);
+              }
+              if (boundMemoryIno !== undefined && st.ino !== undefined && st.ino !== boundMemoryIno) {
+                throw new Error(`File "/data/${targetRel}" was replaced before GUI launch; please retry.`);
+              }
+            }
           }
-        }
-        if (!(await workspace.exists(relPath))) {
-          throw new Error(`File "/data/${relPath}" is no longer present in the workspace.`);
-        }
+        : undefined;
+
+      const revalidateFile = targetRel
+        ? async () => {
+            assertFileBinding?.();
+            const st = await workspace.stat(targetRel).catch(() => undefined);
+            if (!st) {
+              throw new Error(`File "/data/${targetRel}" is no longer present in the workspace.`);
+            }
+            if (st.type !== "file") {
+              throw new Error(`Refusing to open non-regular entry "/data/${targetRel}" (${st.type}) in a GUI app.`);
+            }
+            assertFileBinding?.();
+          }
+        : undefined;
+
+      if (revalidateFile) {
+        await revalidateFile();
       }
 
-      await displayBridge.launchGuiApp(chosen.build, chosen.exec, guestPath ? [guestPath] : []);
+      await displayBridge.launchGuiApp(
+        chosen.build,
+        chosen.exec,
+        guestPath ? [guestPath] : [],
+        revalidateFile || assertFileBinding
+          ? { beforeSpawn: revalidateFile, assertReady: assertFileBinding }
+          : undefined,
+      );
     } catch (error) {
       if (!(error instanceof DOMException && error.name === "AbortError")) {
         void vscode.window.showErrorMessage(`GUI app launch failed: ${errorText(error)}`);
@@ -244,6 +297,6 @@ export function registerVsCodeDisplay(options: VsCodeDisplayOptions): VsCodeDisp
 
   return {
     bridge: displayBridge,
-    isHostLoaded: () => hostLoaded,
+    isHostLoaded: () => displayBridge.isHostLoaded(),
   };
 }

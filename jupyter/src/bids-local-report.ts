@@ -173,7 +173,7 @@ export function renderLocalBidsReport(options: LocalReportRenderOptions): void {
       openBtn.addEventListener("click", () => onOpenPath(target));
       btnGroup.append(openBtn);
 
-      if (displayAvailable) {
+      if (displayAvailable && /\.(nii|nii\.gz|mgh|mgz|gii|trk|tck|dcm|edf|bdf|vhdr|set|fif)$/i.test(target)) {
         const guiBtn = document.createElement("button");
         guiBtn.type = "button";
         guiBtn.textContent = "GUI…";

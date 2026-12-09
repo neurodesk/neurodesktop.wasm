@@ -54,12 +54,20 @@ export function registerVsCodeLocalFolders(options: VsCodeLocalFoldersOptions): 
     files.touched();
   });
 
-  const runCopyToWorkspace = async (uriOrPath?: vscode.Uri | string): Promise<void> => {
+  interface BoundMountSelection {
+    alias: string;
+    mountId: number;
+  }
+
+  const runCopyToWorkspace = async (uriOrPreset?: vscode.Uri | BoundMountSelection): Promise<void> => {
     if (!localMounts.loaded) {
       await localMounts.restore().catch(() => {});
     }
     const mounted = localMounts.list();
     if (!mounted.length) {
+      if (uriOrPreset && !(uriOrPreset instanceof vscode.Uri)) {
+        throw new Error(`Local folder "${uriOrPreset.alias}" is no longer mounted; please re-select it.`);
+      }
       void vscode.window.showInformationMessage("Mount a local folder first to copy files into /data.");
       return;
     }
@@ -68,8 +76,8 @@ export function registerVsCodeLocalFolders(options: VsCodeLocalFoldersOptions): 
     let initialMountName: string;
     let initialMountId: number;
 
-    if (uriOrPath instanceof vscode.Uri) {
-      const rel = workspaceRelPathFromUri(uriOrPath);
+    if (uriOrPreset instanceof vscode.Uri) {
+      const rel = workspaceRelPathFromUri(uriOrPreset);
       const rootSeg = rel.split("/")[0] ?? "";
       const mount = localMounts.get(rootSeg);
       if (!mount) {
@@ -81,14 +89,13 @@ export function registerVsCodeLocalFolders(options: VsCodeLocalFoldersOptions): 
       sourcePath = rel;
       initialMountName = mount.name;
       initialMountId = mount.mountId;
-    } else if (typeof uriOrPath === "string" && uriOrPath.trim()) {
-      const rel = uriOrPath.replace(/^\/+|\/+$/g, "");
-      const rootSeg = rel.split("/")[0] ?? "";
-      const mount = localMounts.get(rootSeg);
-      if (!mount) {
-        throw new Error(`Local folder "${rootSeg}" is not mounted.`);
+    } else if (uriOrPreset) {
+      const alias = uriOrPreset.alias.replace(/^\/+|\/+$/g, "");
+      const mount = localMounts.get(alias);
+      if (!mount || mount.mountId !== uriOrPreset.mountId) {
+        throw new Error(`Local folder "${alias}" changed or was unmounted; please re-select it.`);
       }
-      sourcePath = rel;
+      sourcePath = alias;
       initialMountName = mount.name;
       initialMountId = mount.mountId;
     } else {
@@ -102,9 +109,13 @@ export function registerVsCodeLocalFolders(options: VsCodeLocalFoldersOptions): 
         { title: "Copy Local Folder to /data Workspace" },
       );
       if (!picked) return;
-      sourcePath = picked.mount.name;
-      initialMountName = picked.mount.name;
-      initialMountId = picked.mount.mountId;
+      const current = localMounts.get(picked.mount.name);
+      if (!current || current.mountId !== picked.mount.mountId) {
+        throw new Error(`Local folder "${picked.mount.name}" changed or was unmounted; please retry.`);
+      }
+      sourcePath = current.name;
+      initialMountName = current.name;
+      initialMountId = current.mountId;
     }
 
     const { planCopyToWorkspace, commitCopyToWorkspace } = await import("../storage/mount-transfer.ts");
@@ -171,12 +182,20 @@ export function registerVsCodeLocalFolders(options: VsCodeLocalFoldersOptions): 
     );
   };
 
-  const runExportToLocalFolder = async (uriOrPath?: vscode.Uri | string, presetMountName?: string): Promise<void> => {
+  const runExportToLocalFolder = async (
+    uriOrPath?: vscode.Uri | string,
+    presetMount?: BoundMountSelection,
+  ): Promise<void> => {
     if (!localMounts.loaded) {
       await localMounts.restore().catch(() => {});
     }
     const fsaMounts = localMounts.list().filter((m) => m.kind === "fsa");
-    if (!fsaMounts.length) {
+    if (presetMount) {
+      const bound = fsaMounts.find((m) => m.name === presetMount.alias && m.mountId === presetMount.mountId);
+      if (!bound) {
+        throw new Error(`Local folder "${presetMount.alias}" changed or was unmounted; please re-select it.`);
+      }
+    } else if (!fsaMounts.length) {
       void vscode.window.showInformationMessage(
         "Mount a local folder (File System Access API) first to export files from /data.",
       );
@@ -219,13 +238,26 @@ export function registerVsCodeLocalFolders(options: VsCodeLocalFoldersOptions): 
       sourcePath = pickedSrc.path;
     }
 
-    let targetMount = presetMountName ? fsaMounts.find((m) => m.name === presetMountName) : undefined;
-    if (!targetMount) {
-      if (fsaMounts.length === 1) {
-        targetMount = fsaMounts[0];
+    let targetMount: ReturnType<typeof localMounts.list>[number] | undefined;
+    if (presetMount) {
+      const freshFsa = localMounts.list().filter((m) => m.kind === "fsa");
+      targetMount = freshFsa.find((m) => m.name === presetMount.alias && m.mountId === presetMount.mountId);
+      if (!targetMount) {
+        throw new Error(`Local folder "${presetMount.alias}" changed or was unmounted; please re-select it.`);
+      }
+    } else {
+      const freshFsa = localMounts.list().filter((m) => m.kind === "fsa");
+      if (!freshFsa.length) {
+        void vscode.window.showInformationMessage(
+          "Mount a local folder (File System Access API) first to export files from /data.",
+        );
+        return;
+      }
+      if (freshFsa.length === 1) {
+        targetMount = freshFsa[0];
       } else {
         const pickedMount = await vscode.window.showQuickPick(
-          fsaMounts.map((m) => ({
+          freshFsa.map((m) => ({
             label: `$(folder) /data/${m.name}`,
             description: m.access === "readwrite" ? "Read-Write" : "Read-Only (one-shot write permission)",
             mount: m,
@@ -233,7 +265,11 @@ export function registerVsCodeLocalFolders(options: VsCodeLocalFoldersOptions): 
           { title: `Choose Destination Local Folder for /data/${sourcePath}` },
         );
         if (!pickedMount) return;
-        targetMount = pickedMount.mount;
+        const current = localMounts.get(pickedMount.mount.name);
+        if (!current || current.mountId !== pickedMount.mount.mountId || current.kind !== "fsa") {
+          throw new Error(`Local folder "${pickedMount.mount.name}" changed or was unmounted; please retry.`);
+        }
+        targetMount = current;
       }
     }
 
@@ -355,6 +391,7 @@ export function registerVsCodeLocalFolders(options: VsCodeLocalFoldersOptions): 
     type FolderPick = vscode.QuickPickItem & {
       action: "mount" | "reconnect" | "upgrade" | "copy" | "export" | "unmount" | "forget";
       name?: string;
+      mountId?: number;
       savedId?: string;
       labelText?: string;
     };
@@ -373,23 +410,29 @@ export function registerVsCodeLocalFolders(options: VsCodeLocalFoldersOptions): 
         });
       }
       if (entry.state === "mounted" && entry.name) {
-        items.push({
-          label: `$(copy) Copy ${title} to /data Workspace…`,
-          description: avail.badgeText,
-          detail: "Copy files from this mounted folder into the in-memory /data workspace",
-          action: "copy",
-          name: entry.name,
-          labelText: entry.label,
-        });
-        if (entry.kind === "fsa") {
+        const activeMount = localMounts.get(entry.name);
+        const boundMountId = activeMount?.mountId;
+        if (boundMountId !== undefined) {
           items.push({
-            label: `$(export) Export /data Files into ${title}…`,
+            label: `$(copy) Copy ${title} to /data Workspace…`,
             description: avail.badgeText,
-            detail: "Explicitly write in-memory /data outputs into this host folder (never deletes host files)",
-            action: "export",
+            detail: "Copy files from this mounted folder into the in-memory /data workspace",
+            action: "copy",
             name: entry.name,
+            mountId: boundMountId,
             labelText: entry.label,
           });
+          if (entry.kind === "fsa") {
+            items.push({
+              label: `$(export) Export /data Files into ${title}…`,
+              description: avail.badgeText,
+              detail: "Explicitly write in-memory /data outputs into this host folder (never deletes host files)",
+              action: "export",
+              name: entry.name,
+              mountId: boundMountId,
+              labelText: entry.label,
+            });
+          }
         }
       }
       if (avail.canAllowWrites) {
@@ -438,10 +481,10 @@ export function registerVsCodeLocalFolders(options: VsCodeLocalFoldersOptions): 
     try {
       if (picked.action === "mount") {
         await vscode.commands.executeCommand("neurodesk.mountFolder");
-      } else if (picked.action === "copy" && picked.name) {
-        await runCopyToWorkspace(picked.name);
-      } else if (picked.action === "export" && picked.name) {
-        await runExportToLocalFolder(undefined, picked.name);
+      } else if (picked.action === "copy" && picked.name && picked.mountId !== undefined) {
+        await runCopyToWorkspace({ alias: picked.name, mountId: picked.mountId });
+      } else if (picked.action === "export" && picked.name && picked.mountId !== undefined) {
+        await runExportToLocalFolder(undefined, { alias: picked.name, mountId: picked.mountId });
       } else if (picked.action === "reconnect" && picked.savedId) {
         const mounted = await localMounts.reconnect(picked.savedId);
         files.changed(mounted.name);

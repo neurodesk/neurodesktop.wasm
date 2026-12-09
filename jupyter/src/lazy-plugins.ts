@@ -772,11 +772,13 @@ export const neurodeskDisplayPlugin: JupyterFrontEndPlugin<void> = {
       },
       isEnabled: isDisplayAvailable,
       execute: async (args) => {
+        const build = typeof args?.build === "string" ? args.build : undefined;
         const filePath =
           typeof args?.path === "string"
             ? args.path
-            : singleSelectedNeurodeskFile(browserFactory);
-        const build = typeof args?.build === "string" ? args.build : undefined;
+            : build
+              ? undefined
+              : singleSelectedNeurodeskFile(browserFactory);
         try {
           const mod = await import(/* webpackChunkName: "nd-gui-apps" */ "./gui-apps.ts");
           await mod.executeOpenInGuiApp({ filePath, build });

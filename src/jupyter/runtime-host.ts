@@ -205,9 +205,22 @@ export async function resolveGuiGuestFileArg(
   if (guestPath === "/data") {
     throw new Error(`Invalid workspace path "${rawPath}".`);
   }
-  const exists = await workspace.exists(clean);
-  if (!exists) {
-    throw new Error(`File "/data/${clean}" was not found in the workspace.`);
+  let attr: { type: string } | undefined;
+  try {
+    attr = await workspace.stat(clean);
+  } catch (err) {
+    const code = err && typeof err === "object" ? (err as { code?: string; name?: string }).code : undefined;
+    const name = err instanceof Error ? err.name : undefined;
+    if (code === "ENOENT" || name === "NotFoundError") {
+      throw new Error(`File "/data/${clean}" was not found in the workspace.`);
+    }
+    throw err;
+  }
+  if (attr.type === "dir") {
+    throw new Error(`Cannot open directory "/data/${clean}" in a GUI app; select a regular file.`);
+  }
+  if (attr.type !== "file") {
+    throw new Error(`Refusing to open non-regular entry "/data/${clean}" (${attr.type}) in a GUI app.`);
   }
   return { wsPath: clean, guestPath };
 }

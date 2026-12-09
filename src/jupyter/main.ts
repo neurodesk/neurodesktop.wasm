@@ -145,7 +145,6 @@ let labFrame: HTMLIFrameElement | undefined;
 let pendingPipelineDraft: BridgePendingPipeline | undefined;
 let archiveLibraryPromise: Promise<ArchiveLibrary> | undefined;
 let archiveLibraryInstance: ArchiveLibrary | undefined;
-let displayHostLoaded = false;
 let mockGuiState: JupyterMockGuiState | undefined;
 
 const displayBridge = createDisplayBridge({
@@ -155,13 +154,11 @@ const displayBridge = createDisplayBridge({
   resolveBuild: (requested) => resolveBuild(requested),
   loadHost: async (onDisplayStop) => {
     const { createDisplayOverlayHost } = await import("../app/display-overlay.ts");
-    const host = createDisplayOverlayHost({
+    return createDisplayOverlayHost({
       testId: "jupyter-display-overlay",
       onStatus: (text, state) => setRuntimeStatus(text, state),
       onDisplayStop,
     });
-    displayHostLoaded = true;
-    return host;
   },
 });
 
@@ -362,7 +359,6 @@ async function stopRuntime(): Promise<void> {
   runningRuntime = undefined;
   activeDiskCache = undefined;
   displayBridge.disposeHost();
-  displayHostLoaded = false;
   await localMounts.attachRuntime(undefined);
   moduleSystem = undefined;
   appsInfo = {};
@@ -1016,6 +1012,42 @@ const bridge: NeurodeskBridge = {
     const rootSeg = cleanPath.split("/")[0] ?? "";
     const initialMount = localMounts.get(rootSeg);
     const initialMountId = initialMount?.mountId;
+    const initialIno = initialMountId === undefined ? workspace.memory.stat(`/${cleanPath}`)?.ino : undefined;
+
+    const assertFileBinding = () => {
+      if (initialMountId !== undefined) {
+        const currentMount = localMounts.get(rootSeg);
+        if (!currentMount || currentMount.mountId !== initialMountId) {
+          throw new Error(`Local folder "${rootSeg}" changed or was unmounted before GUI launch.`);
+        }
+      } else {
+        if (workspace.folders.has(rootSeg)) {
+          throw new Error(`Workspace path "/data/${cleanPath}" is now shadowed by a mounted local folder.`);
+        }
+        const st = workspace.memory.stat(`/${cleanPath}`);
+        if (!st) {
+          throw new Error(`File "/data/${cleanPath}" is no longer present in the workspace.`);
+        }
+        if (st.type !== "file") {
+          throw new Error(`Refusing to open non-regular entry "/data/${cleanPath}" (${st.type}) in a GUI app.`);
+        }
+        if (initialIno !== undefined && st.ino !== undefined && st.ino !== initialIno) {
+          throw new Error(`File "/data/${cleanPath}" was replaced before GUI launch; please retry.`);
+        }
+      }
+    };
+
+    const revalidateFile = async () => {
+      assertFileBinding();
+      const st = await workspace.stat(cleanPath).catch(() => undefined);
+      if (!st) {
+        throw new Error(`File "/data/${cleanPath}" is no longer present in the workspace.`);
+      }
+      if (st.type !== "file") {
+        throw new Error(`Refusing to open non-regular entry "/data/${cleanPath}" (${st.type}) in a GUI app.`);
+      }
+      assertFileBinding();
+    };
 
     let chosen: BridgeGuiApp | undefined;
     if (app) {
@@ -1036,17 +1068,16 @@ const bridge: NeurodeskBridge = {
       }
     }
 
-    if (initialMountId !== undefined) {
-      const currentMount = localMounts.get(rootSeg);
-      if (!currentMount || currentMount.mountId !== initialMountId) {
-        throw new Error(`Local folder "${rootSeg}" changed or was unmounted before GUI launch.`);
-      }
-    }
-    if (!(await workspace.exists(cleanPath))) {
-      throw new Error(`File "/data/${cleanPath}" is no longer present in the workspace.`);
-    }
+    await revalidateFile();
 
-    const res = await bridge.launchGuiApp(chosen.build, chosen.exec, [guestPath]);
+    if (mockGuiState) {
+      mockGuiState.launches.push({ build: chosen.build, exec: chosen.exec, args: [guestPath] });
+      return { started: true, app: chosen, guestPath };
+    }
+    const res = await displayBridge.launchGuiApp(chosen.build, chosen.exec, [guestPath], {
+      beforeSpawn: revalidateFile,
+      assertReady: assertFileBinding,
+    });
     return { started: res.started, app: chosen, guestPath };
   },
 
@@ -1230,7 +1261,7 @@ async function start(): Promise<void> {
     installJupyterE2EHooks({
       localMounts,
       displayBridge,
-      isDisplayHostLoaded: () => displayHostLoaded,
+      isDisplayHostLoaded: () => displayBridge.isHostLoaded(),
       setMockGuiState: (next) => {
         mockGuiState = next;
       },

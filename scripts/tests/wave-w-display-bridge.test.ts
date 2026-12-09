@@ -173,6 +173,7 @@ test("Wave W Track 1: createDisplayBridge handles runtime swap, loader retry, di
   lateHostGate.resolve(makeFakeHost(lateCalls));
   await assert.rejects(() => pendingOpen, /disposed while loading|stopped during startup/i);
   assert.ok(lateCalls.includes("dispose"), "late host completion after disposeHost() must be disposed immediately");
+  assert.equal(bridge2.isHostLoaded(), false, "disposed late host must never report isHostLoaded() === true");
 
   // 3. ?gui=0 rejects before any load, while stopDisplay() still stops runtime directly without loading host.
   let loadedWhenDisabled = false;

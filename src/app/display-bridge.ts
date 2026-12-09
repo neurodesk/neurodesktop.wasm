@@ -1,5 +1,5 @@
 import type { ContainerRuntime } from "../container/runtime.ts";
-import type { DisplayOverlayHost } from "./display-overlay.ts";
+import type { DisplayLaunchOptions, DisplayOverlayHost } from "./display-overlay.ts";
 
 export interface DisplayBridgeDeps {
   displayWanted: boolean;
@@ -20,10 +20,17 @@ export interface DisplayBridgeDeps {
 export interface DisplayBridgeController {
   displayAvailable(): boolean;
   isOverlayOpen(): boolean;
+  /** True only while an active (non-disposed) overlay host is currently mounted on this bridge. */
+  isHostLoaded(): boolean;
   /** Loads or returns the memoized overlay host (used by E2E mock hooks). */
   getHost(): Promise<DisplayOverlayHost>;
   openDisplay(): Promise<{ state: string; imageMiB: number }>;
-  launchGuiApp(build: string, exec: string, args?: string[]): Promise<{ started: boolean }>;
+  launchGuiApp(
+    build: string,
+    exec: string,
+    args?: string[],
+    launchOptions?: DisplayLaunchOptions,
+  ): Promise<{ started: boolean }>;
   stopDisplay(): Promise<void>;
   restartDisplay(): Promise<void>;
   /** Invalidates any in-flight host load and disposes the active overlay host. */
@@ -81,6 +88,10 @@ export function createDisplayBridge(deps: DisplayBridgeDeps): DisplayBridgeContr
       return Boolean(host?.isOpen());
     },
 
+    isHostLoaded(): boolean {
+      return host !== undefined;
+    },
+
     getHost,
 
     async openDisplay(): Promise<{ state: string; imageMiB: number }> {
@@ -88,21 +99,28 @@ export function createDisplayBridge(deps: DisplayBridgeDeps): DisplayBridgeContr
         throw new Error("Display is disabled for this session (remove ?gui=0 to enable X11).");
       }
       const stopGen = displayStopGen;
+      const session = hostSessionGen;
       const initialRuntime = deps.getCurrentRuntime();
       const initialEpoch = initialRuntime?.displayEpoch;
       const [run, overlayHost] = await Promise.all([deps.ensureRuntime(), getHost()]);
-      if (displayStopGen !== stopGen) {
+      if (displayStopGen !== stopGen || hostSessionGen !== session) {
         throw new DOMException("Display was stopped during startup.", "AbortError");
       }
       const expectedEpoch = initialRuntime === run ? initialEpoch : undefined;
       return await overlayHost.openForRuntime(run, expectedEpoch);
     },
 
-    async launchGuiApp(build: string, exec: string, args: string[] = []): Promise<{ started: boolean }> {
+    async launchGuiApp(
+      build: string,
+      exec: string,
+      args: string[] = [],
+      launchOptions?: DisplayLaunchOptions,
+    ): Promise<{ started: boolean }> {
       if (!deps.displayWanted) {
         throw new Error("Display is disabled for this session (remove ?gui=0 to enable X11).");
       }
       const stopGen = displayStopGen;
+      const session = hostSessionGen;
       const initialRuntime = deps.getCurrentRuntime();
       const initialEpoch = initialRuntime?.displayEpoch;
       const [resolvedBuild, run, overlayHost] = await Promise.all([
@@ -110,11 +128,11 @@ export function createDisplayBridge(deps: DisplayBridgeDeps): DisplayBridgeContr
         deps.ensureRuntime(),
         getHost(),
       ]);
-      if (displayStopGen !== stopGen) {
+      if (displayStopGen !== stopGen || hostSessionGen !== session) {
         throw new DOMException("Display was stopped during app launch.", "AbortError");
       }
       const expectedEpoch = initialRuntime === run ? initialEpoch : undefined;
-      return await overlayHost.launchApp(run, resolvedBuild, exec, args, expectedEpoch);
+      return await overlayHost.launchApp(run, resolvedBuild, exec, args, expectedEpoch, launchOptions);
     },
 
     async stopDisplay(): Promise<void> {
@@ -132,10 +150,15 @@ export function createDisplayBridge(deps: DisplayBridgeDeps): DisplayBridgeContr
         throw new Error("Display is disabled for this session (remove ?gui=0 to enable X11).");
       }
       const stopGen = displayStopGen;
+      const session = hostSessionGen;
       const initialRuntime = deps.getCurrentRuntime();
       const initialStopEpoch = initialRuntime?.stopEpoch;
       const [run, overlayHost] = await Promise.all([deps.ensureRuntime(), getHost()]);
-      if (displayStopGen !== stopGen || (initialRuntime === run && run.stopEpoch !== initialStopEpoch)) {
+      if (
+        displayStopGen !== stopGen ||
+        hostSessionGen !== session ||
+        (initialRuntime === run && run.stopEpoch !== initialStopEpoch)
+      ) {
         throw new DOMException("Display restart cancelled by stop", "AbortError");
       }
       await overlayHost.restartDisplay(run);

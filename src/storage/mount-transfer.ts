@@ -35,6 +35,8 @@ export interface WriteBackItem {
   targetRelPath: string;
   size: number;
   existsOnHost: boolean;
+  /** In-memory inode captured during planning so commit verifies source identity. */
+  sourceIno?: number | bigint;
 }
 
 export interface WriteBackPlan {
@@ -234,7 +236,18 @@ export async function commitCopyToWorkspace(
         `Source file "${item.sourcePath}" changed during copy (expected ${item.size} bytes, got ${off}); please retry.`,
       );
     }
-    // Re-check abort AFTER the final chunk/progress callback before staging.
+    // Probe 1 byte past `item.size` so a file that grew after planning is never silently truncated.
+    assertMountUnchanged();
+    if (options?.signal?.aborted) {
+      throw new DOMException("Copy to workspace was cancelled.", "AbortError");
+    }
+    const trailing = await workspace.readRange(item.sourcePath, item.size, 1);
+    if (trailing.byteLength > 0) {
+      throw new Error(
+        `Source file "${item.sourcePath}" grew during copy (expected ${item.size} bytes); please retry.`,
+      );
+    }
+    // Re-check abort AFTER the final probe before staging.
     assertMountUnchanged();
     if (options?.signal?.aborted) {
       throw new DOMException("Copy to workspace was cancelled.", "AbortError");
@@ -306,7 +319,13 @@ export async function planWriteBack(
     const existsOnHost = await checkHostExists(targetRelPath);
     if (existsOnHost) overwriteCount++;
     const size = rootStat.size ?? 0;
-    items.push({ sourcePath: cleanSrc, targetRelPath, size, existsOnHost });
+    items.push({
+      sourcePath: cleanSrc,
+      targetRelPath,
+      size,
+      existsOnHost,
+      ...(rootStat.ino !== undefined ? { sourceIno: rootStat.ino } : {}),
+    });
     totalBytes += size;
   } else {
     const folderName = srcSegs[srcSegs.length - 1];
@@ -328,7 +347,13 @@ export async function planWriteBack(
           const size = st?.size ?? 0;
           const existsOnHost = await checkHostExists(nextTarget);
           if (existsOnHost) overwriteCount++;
-          items.push({ sourcePath: nextSrc, targetRelPath: nextTarget, size, existsOnHost });
+          items.push({
+            sourcePath: nextSrc,
+            targetRelPath: nextTarget,
+            size,
+            existsOnHost,
+            ...(st?.ino !== undefined ? { sourceIno: st.ino } : {}),
+          });
           totalBytes += size;
         }
       }
@@ -397,11 +422,13 @@ export async function commitWriteBack(
 ): Promise<WriteBackResult> {
   return await serializeHostExport(async () => {
     const conflictPolicy = options?.conflictPolicy ?? "skip";
-    const rootHandle = await localMounts.requestExportHandle(plan.mountName, plan.mountId);
-
     const written: string[] = [];
     const skipped: string[] = [];
     const failed: Array<{ path: string; error: string }> = [];
+    if (options?.signal?.aborted) {
+      return { written, skipped, failed };
+    }
+    const rootHandle = await localMounts.requestExportHandle(plan.mountName, plan.mountId);
     let writtenBytes = 0;
 
     const isMountValid = (): boolean => {
@@ -409,39 +436,57 @@ export async function commitWriteBack(
       return Boolean(currentMount && currentMount.mountId === plan.mountId);
     };
 
-    for (const item of plan.items) {
-      if (options?.signal?.aborted) break;
-      // Re-check mount identity on every file in case the mount was swapped mid-export.
+    /** Returns false and records mount-swap failure (if applicable) when host mutations must stop. */
+    const checkCanMutate = (targetRelPath: string): boolean => {
+      if (options?.signal?.aborted) return false;
       if (!isMountValid()) {
         failed.push({
-          path: item.targetRelPath,
+          path: targetRelPath,
           error: `Local folder "${plan.mountName}" changed during export; remaining files were not written.`,
         });
-        break;
+        return false;
       }
+      return true;
+    };
+
+    for (const item of plan.items) {
+      if (!checkCanMutate(item.targetRelPath)) break;
       const segs = assertSafeSegments(item.targetRelPath);
       const fileName = segs[segs.length - 1];
       if (!fileName) continue;
 
       const allowOverwrite = conflictPolicy === "overwrite" && item.existsOnHost;
 
-      // Read source bytes BEFORE touching host handles so no workspace read sits between
-      // destination existence check and file creation.
+      // Read strictly from `workspace.memory` (never through mounted host folders) and verify
+      // the previewed source identity so a replacement mount or replaced memory entry cannot be exported.
       let bytes: Uint8Array;
       try {
-        bytes = await workspace.read(item.sourcePath);
+        const cleanSrc = cleanRel(item.sourcePath);
+        const srcSegs = assertSafeSegments(cleanSrc);
+        if (srcSegs.length === 0) {
+          throw new Error(`Invalid export source path "${item.sourcePath}".`);
+        }
+        if (workspace.folders.has(srcSegs[0])) {
+          throw new Error(
+            `Source "/data/${cleanSrc}" is now shadowed by mounted local folder "${srcSegs[0]}"; refusing to export host folder bytes.`,
+          );
+        }
+        const srcStat = workspace.memory.stat(`/${cleanSrc}`);
+        if (!srcStat) {
+          throw new Error(`ENOENT: /data/${cleanSrc}`);
+        }
+        if (srcStat.type !== "file") {
+          throw new Error(`Refusing to export non-regular workspace entry "/data/${cleanSrc}" (${srcStat.type}).`);
+        }
+        if (item.sourceIno !== undefined && srcStat.ino !== undefined && srcStat.ino !== item.sourceIno) {
+          throw new Error(`Source file "/data/${cleanSrc}" was replaced after export preview; please retry.`);
+        }
+        bytes = workspace.memory.readFile(`/${cleanSrc}`).slice();
       } catch (err) {
         failed.push({ path: item.targetRelPath, error: err instanceof Error ? err.message : String(err) });
         continue;
       }
-      if (options?.signal?.aborted) break;
-      if (!isMountValid()) {
-        failed.push({
-          path: item.targetRelPath,
-          error: `Local folder "${plan.mountName}" changed during export; remaining files were not written.`,
-        });
-        break;
-      }
+      if (!checkCanMutate(item.targetRelPath)) break;
 
       let stream: FileSystemWritableFileStream | undefined;
       try {
@@ -449,8 +494,13 @@ export async function commitWriteBack(
         // immediately before opening/creating the file handle.
         let dir = rootHandle;
         let parentMissing = false;
+        let stopExport = false;
         for (let i = 0; i < segs.length - 1; i++) {
           if (allowOverwrite) {
+            if (!checkCanMutate(item.targetRelPath)) {
+              stopExport = true;
+              break;
+            }
             dir = await dir.getDirectoryHandle(segs[i], { create: true });
           } else {
             try {
@@ -464,6 +514,7 @@ export async function commitWriteBack(
             }
           }
         }
+        if (stopExport) break;
 
         if (!allowOverwrite && !parentMissing) {
           const existsNow = await dirHasEntry(dir, fileName);
@@ -483,8 +534,13 @@ export async function commitWriteBack(
         if (parentMissing) {
           dir = rootHandle;
           for (let i = 0; i < segs.length - 1; i++) {
+            if (!checkCanMutate(item.targetRelPath)) {
+              stopExport = true;
+              break;
+            }
             dir = await dir.getDirectoryHandle(segs[i], { create: true });
           }
+          if (stopExport) break;
           // Re-check leaf right after creating missing parent segments in case another writer won the race.
           if (await dirHasEntry(dir, fileName)) {
             if (conflictPolicy === "skip") {
@@ -499,6 +555,8 @@ export async function commitWriteBack(
           }
         }
 
+        // Re-check cancellation & mount identity immediately BEFORE creating the host file entry.
+        if (!checkCanMutate(item.targetRelPath)) break;
         const fileHandle = await dir.getFileHandle(fileName, { create: true });
         if (!allowOverwrite) {
           // FSAA lacks O_EXCL; verify the opened handle does not already hold non-empty data
@@ -517,28 +575,12 @@ export async function commitWriteBack(
           }
         }
 
-        if (options?.signal?.aborted) break;
-        if (!isMountValid()) {
-          failed.push({
-            path: item.targetRelPath,
-            error: `Local folder "${plan.mountName}" changed during export; remaining files were not written.`,
-          });
-          break;
-        }
+        if (!checkCanMutate(item.targetRelPath)) break;
         stream = await fileHandle.createWritable({ keepExistingData: false });
         if (bytes.length) await stream.write(bytes.slice());
-        if (options?.signal?.aborted) {
+        if (!checkCanMutate(item.targetRelPath)) {
           await stream.abort().catch(() => {});
           stream = undefined;
-          break;
-        }
-        if (!isMountValid()) {
-          await stream.abort().catch(() => {});
-          stream = undefined;
-          failed.push({
-            path: item.targetRelPath,
-            error: `Local folder "${plan.mountName}" changed during export; remaining files were not written.`,
-          });
           break;
         }
         await stream.close();

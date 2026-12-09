@@ -57,6 +57,7 @@ export const manifest: IExtensionManifest = {
       ],
       "notebook/toolbar": [
         { command: "neurodesk.selectNotebookContainer", when: "notebookType == neurodesk-jupyter", group: "navigation/execute@10" },
+        { command: "neurodesk.restartKernel", when: "notebookType == neurodesk-jupyter", group: "navigation/execute@11" },
       ],
       "view/item/context": [
         { command: "neurodesk.openTerminal", when: "view == neurodesk.containers && viewItem =~ /^(tool|build)$/", group: "inline" },

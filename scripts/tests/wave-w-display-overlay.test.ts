@@ -268,3 +268,58 @@ test("Wave W Track 1: DisplayOverlayHost enforces token-owned status clearing, r
   host.dispose();
   assert.equal(host.isOpen(), false);
 });
+
+test("Wave W Round 2: disposed DisplayOverlayHost never reopens when pending xserver() resolves", async () => {
+  const { created, factory } = makeFakeViewFactory();
+  const host = createDisplayOverlayHost({
+    onStatus() {},
+    createView: factory,
+  });
+
+  const xGate = deferred<XServer>();
+  const fakeX = {
+    state: "running",
+    running: true,
+    imageMiB: () => 5,
+    async start() {},
+  } as unknown as XServer;
+  const rt = {
+    hasDisplay: true,
+    kernel: {} as WorkerKernel,
+    displayEpoch: 0,
+    xserver: () => xGate.promise,
+    async stopDisplay() {},
+    async restartDisplay() {},
+  } as unknown as ContainerRuntime;
+
+  const openP = host.openForRuntime(rt);
+  host.dispose();
+  xGate.resolve(fakeX);
+  await assert.rejects(() => openP, /disposed/i);
+  assert.equal(created.length, 0, "disposed host must not mount a new view when xserver() resolves");
+  assert.equal(host.isOpen(), false);
+});
+
+test("Wave W Round 2: resolveGuiGuestFileArg rejects directories and symlinks", async () => {
+  const { Workspace } = await import("../../src/app/files.ts");
+  const { LocalMemoryFs } = await import("../../src/storage/memory-fs.ts");
+  const { resolveGuiGuestFileArg } = await import("../../src/jupyter/runtime-host.ts");
+
+  const mem = new LocalMemoryFs();
+  mem.mkdirp("/sub-01");
+  mem.writeFile("/sub-01/t1.nii.gz", new Uint8Array([1, 2, 3]));
+  mem.writeLink("/sub-01/link.nii.gz", "/sub-01/t1.nii.gz");
+  const ws = new Workspace(mem);
+
+  const ok = await resolveGuiGuestFileArg(ws, "sub-01/t1.nii.gz");
+  assert.equal(ok.guestPath, "/data/sub-01/t1.nii.gz");
+
+  await assert.rejects(
+    () => resolveGuiGuestFileArg(ws, "sub-01"),
+    /Cannot open directory/i,
+  );
+  await assert.rejects(
+    () => resolveGuiGuestFileArg(ws, "sub-01/link.nii.gz"),
+    /non-regular entry.*symlink/i,
+  );
+});

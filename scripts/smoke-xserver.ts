@@ -18,7 +18,29 @@ import { XServer } from "../src/container/xserver.ts";
  */
 const TIMEOUT_MS = 180_000;
 const globalSignal = AbortSignal.timeout(TIMEOUT_MS);
-const imageBases = process.env.X_IMAGE_BASE ? [process.env.X_IMAGE_BASE] : xImageBases();
+const imageBases = process.env.X_IMAGE_BASE
+  ? [process.env.X_IMAGE_BASE]
+  : xImageBases().filter((url) => /^https?:\/\//i.test(url));
+
+function withSignal<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
+  if (signal.aborted) {
+    return Promise.reject(signal.reason ?? new DOMException("Operation timed out", "AbortError"));
+  }
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => reject(signal.reason ?? new DOMException("Operation timed out", "AbortError"));
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      (val) => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(val);
+      },
+      (err) => {
+        signal.removeEventListener("abort", onAbort);
+        reject(err);
+      },
+    );
+  });
+}
 
 const t0 = performance.now();
 const elapsed = () => `${((performance.now() - t0) / 1000).toFixed(1)}s`;
@@ -55,7 +77,7 @@ try {
   assert.equal(x.state, "idle");
 
   console.log(`[smoke-xserver ${elapsed()}] Starting XServer (Xorg + Openbox)…`);
-  await x.start();
+  await withSignal(x.start(), globalSignal);
   assert.equal(x.state, "running");
   assert.equal(x.running, true);
   assert.ok(vm.display?.mode, "Xorg did not enable the virtio-gpu scanout mode");
@@ -74,20 +96,42 @@ try {
 
   // Verify real xdotool pasteText() handles spaces & shell metacharacters without shell injection.
   const payload = "nd_ok 'single' $VAR; echo ok";
-  await x.pasteText(payload);
+  await x.pasteText(payload, globalSignal);
   console.log(`[smoke-xserver ${elapsed()}] pasteText() roundtrip succeeded.`);
 
-  // Verify in-flight pasteText() cancellation rejects cleanly without hanging.
+  // Verify in-flight pasteText() cancellation rejects specifically with the abort after abort fires.
   const cancelAc = new AbortController();
+  const cancelReason = new DOMException("smoke cancel", "AbortError");
   const largePayload = "abc123 ".repeat(300); // ~2.1 KiB (< 8 KiB cap)
-  const pasteP = x.pasteText(largePayload, cancelAc.signal);
-  setTimeout(() => cancelAc.abort(new DOMException("smoke cancel", "AbortError")), 80);
-  await assert.rejects(() => pasteP, "Cancelled pasteText() must reject");
+  let abortFired = false;
+  const pasteP = x.pasteText(largePayload, AbortSignal.any([globalSignal, cancelAc.signal]));
+  const cancelTimer = setTimeout(() => {
+    abortFired = true;
+    cancelAc.abort(cancelReason);
+  }, 80);
+  try {
+    let caught: unknown;
+    try {
+      await pasteP;
+    } catch (err) {
+      caught = err;
+    }
+    assert.ok(caught, "Cancelled pasteText() must reject");
+    assert.equal(abortFired, true, `pasteText() failed before abort fired: ${String(caught)}`);
+    const errName = caught instanceof Error ? caught.name : undefined;
+    const errMsg = caught instanceof Error ? caught.message : String(caught);
+    assert.ok(
+      caught === cancelReason || errName === "AbortError" || /\baborted\b/i.test(errMsg),
+      `Expected abort error from cancelled pasteText(), got: ${String(caught)}`,
+    );
+  } finally {
+    clearTimeout(cancelTimer);
+  }
   console.log(`[smoke-xserver ${elapsed()}] pasteText() in-flight cancellation verified.`);
 
   // Verify stop() returns cleanly to idle, unmounts the desktop image, and terminates Xorg/Openbox.
   console.log(`[smoke-xserver ${elapsed()}] Stopping XServer…`);
-  await x.stop();
+  await withSignal(x.stop(), globalSignal);
   assert.equal(x.state, "idle");
   assert.equal(x.running, false);
   assert.equal(x.hasActiveMount, false, "Desktop image mount must be unmounted after stop()");
@@ -101,11 +145,11 @@ try {
 
   // Verify restart() boots a fresh Xorg/Openbox session cleanly and accepts pasteText() again.
   console.log(`[smoke-xserver ${elapsed()}] Restarting XServer…`);
-  await x.restart();
+  await withSignal(x.restart(), globalSignal);
   assert.equal(x.state, "running");
   assert.equal(x.running, true);
   assert.ok(x.imageMiB() > 0);
-  await x.pasteText("after_restart_ok");
+  await x.pasteText("after_restart_ok", globalSignal);
   console.log(`[smoke-xserver ${elapsed()}] XServer restart + pasteText() verified.`);
 
   console.log(`[smoke-xserver ${elapsed()}] ALL LIVE X11 CHECKS PASSED.`);

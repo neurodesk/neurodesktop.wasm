@@ -3,6 +3,13 @@ import type { ContainerRuntime, RunResult } from "../container/runtime.ts";
 import type { XServer, XWindow } from "../container/xserver.ts";
 import { displayView, type DisplayView, type DisplayViewOptions } from "./display-tab.ts";
 
+export interface DisplayLaunchOptions {
+  /** Optional async pre-spawn validation (re-checked after X11 + container root boot). */
+  beforeSpawn?: () => Promise<void> | void;
+  /** Optional synchronous guard checked right before and after `vm.spawn`. */
+  assertReady?: () => void;
+}
+
 export interface DisplayOverlayHost {
   isOpen(): boolean;
   openForRuntime(runtime: ContainerRuntime, expectedEpoch?: number): Promise<{ state: string; imageMiB: number }>;
@@ -13,6 +20,7 @@ export interface DisplayOverlayHost {
     exec: string,
     args: string[],
     expectedEpoch?: number,
+    launchOptions?: DisplayLaunchOptions,
   ): Promise<{ started: boolean }>;
   stopDisplay(runtime?: ContainerRuntime): Promise<void>;
   restartDisplay(runtime: ContainerRuntime): Promise<void>;
@@ -172,10 +180,19 @@ export function createDisplayOverlayHost(options: DisplayOverlayHostOptions): Di
     setOpen(true);
   };
 
+  let disposed = false;
+
+  const assertNotDisposed = () => {
+    if (disposed) {
+      throw new DOMException("Display host was disposed.", "AbortError");
+    }
+  };
+
   const host: DisplayOverlayHost = {
-    isOpen: () => open,
+    isOpen: () => !disposed && open,
 
     openWithMock(vm: WorkerKernel, x: XServer): void {
+      if (disposed) return;
       activeRuntime = undefined;
       mountView(vm, x);
     },
@@ -184,11 +201,13 @@ export function createDisplayOverlayHost(options: DisplayOverlayHostOptions): Di
       runtime: ContainerRuntime,
       expectedEpoch?: number,
     ): Promise<{ state: string; imageMiB: number }> {
+      assertNotDisposed();
       if (!runtime.hasDisplay) {
         throw new Error("Display is disabled for this session (remove ?gui=0 to enable X11).");
       }
       const startEpoch = expectedEpoch ?? runtime.displayEpoch;
       const x = await runtime.xserver();
+      assertNotDisposed();
       if (runtime.displayEpoch !== startEpoch) {
         throw new DOMException("Display was stopped or restarted during startup.", "AbortError");
       }
@@ -212,10 +231,12 @@ export function createDisplayOverlayHost(options: DisplayOverlayHostOptions): Di
         } finally {
           startView?.clearStatus(startToken);
         }
+        assertNotDisposed();
         if (runtime.displayEpoch !== startEpoch) {
           throw new DOMException("Display was stopped or restarted during startup.", "AbortError");
         }
       }
+      assertNotDisposed();
       view?.refreshStatus();
       return { state: x.state, imageMiB: x.imageMiB() };
     },
@@ -226,9 +247,12 @@ export function createDisplayOverlayHost(options: DisplayOverlayHostOptions): Di
       exec: string,
       args: string[],
       expectedEpoch?: number,
+      launchOptions?: DisplayLaunchOptions,
     ): Promise<{ started: boolean }> {
+      assertNotDisposed();
       const launchEpoch = expectedEpoch ?? runtime.displayEpoch;
       await host.openForRuntime(runtime, launchEpoch);
+      assertNotDisposed();
       if (runtime.displayEpoch !== launchEpoch) {
         throw new DOMException("Display was stopped or restarted during app launch.", "AbortError");
       }
@@ -245,22 +269,32 @@ export function createDisplayOverlayHost(options: DisplayOverlayHostOptions): Di
       };
       let exited: Promise<RunResult>;
       try {
-        ({ exited } = await runtime.launch(build, exec, args));
+        ({ exited } = await runtime.launch(build, exec, args, {
+          beforeSpawn: launchOptions?.beforeSpawn,
+          assertReady: () => {
+            assertNotDisposed();
+            launchOptions?.assertReady?.();
+          },
+        }));
       } catch (err) {
         clearLaunchStatus();
         throw err;
       }
+      if (disposed) {
+        clearLaunchStatus();
+        throw new DOMException("Display host was disposed.", "AbortError");
+      }
       void exited.then(
         (res) => {
           clearLaunchStatus();
-          if (runtime.displayEpoch !== launchEpoch) return;
+          if (disposed || runtime.displayEpoch !== launchEpoch) return;
           if (res.exitCode !== 0) {
             options.onStatus(`GUI app "${exec}" exited with code ${res.exitCode}.`, "failed");
           }
         },
         (err) => {
           clearLaunchStatus();
-          if (runtime.displayEpoch !== launchEpoch) return;
+          if (disposed || runtime.displayEpoch !== launchEpoch) return;
           options.onStatus(`GUI app failed: ${err instanceof Error ? err.message : String(err)}`, "failed");
         },
       );
@@ -275,16 +309,17 @@ export function createDisplayOverlayHost(options: DisplayOverlayHostOptions): Di
         }
       } finally {
         clearInvalidatedLaunchStatuses(target);
-        view?.refreshStatus();
+        if (!disposed) view?.refreshStatus();
       }
     },
 
     async restartDisplay(runtime: ContainerRuntime): Promise<void> {
+      assertNotDisposed();
       try {
         await runtime.restartDisplay();
       } finally {
         clearInvalidatedLaunchStatuses(runtime);
-        view?.refreshStatus();
+        if (!disposed) view?.refreshStatus();
       }
     },
 
@@ -293,6 +328,7 @@ export function createDisplayOverlayHost(options: DisplayOverlayHostOptions): Di
     },
 
     dispose(): void {
+      disposed = true;
       setOpen(false);
       launchStatuses.clear();
       view?.dispose?.();
