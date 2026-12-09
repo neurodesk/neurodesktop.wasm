@@ -264,10 +264,28 @@ filter_official_ubuntu_list() {
 }
 
 filter_official_ubuntu_deb822() {
-  # Unfolds ONLY `URIs:` continuation lines (case-insensitively) so multi-line third-party
-  # URIs are stripped while multi-line fields such as inline armored `Signed-By:` PGP keys
-  # keep their exact original line breaks intact.
-  awk '
+  # Unfolds ONLY top-level (column-0) `URIs:` continuation lines (case-insensitively),
+  # rewrites mirrors ONLY on retained URI tokens, and preserves every other field
+  # (including inline armored `Signed-By:` PGP blocks) verbatim.
+  local canonical_url
+  canonical_url="$(canonical_ubuntu_archive_url)"
+  awk -v canonical_url="$canonical_url" '
+    function flush_uris(buf,    m, j, u, kept) {
+      m = split(buf, uris, /[[:space:]]+/)
+      kept = ""
+      for (j = 1; j <= m; j++) {
+        u = uris[j]
+        if (u ~ /^(https?:\/\/([a-z0-9-]+\.)*(archive|security|ports)\.ubuntu\.com\/[^[:space:]]*|mirror\+file:\/etc\/apt\/apt-mirrors\.txt)$/) {
+          if (u ~ /^mirror\+file:/) {
+            u = canonical_url
+          } else {
+            sub(/^https?:\/\/[a-z0-9.-]+\.archive\.ubuntu\.com(\/ubuntu\/?)?$/, canonical_url, u)
+          }
+          kept = (kept == "" ? u : kept " " u)
+        }
+      }
+      return kept
+    }
     BEGIN { RS=""; ORS="\n\n" }
     {
       n = split($0, raw, "\n")
@@ -278,21 +296,13 @@ filter_official_ubuntu_deb822() {
 
       for (i = 1; i <= n; i++) {
         line = raw[i]
-        if (line ~ /^[[:space:]]*#/) continue
+        if (line ~ /^#/) continue
         if (in_uris) {
           if (line ~ /^[ \t]/) {
             uri_buf = uri_buf " " line
             continue
           }
-          # Flush accumulated URIs field before handling the next field.
-          m = split(uri_buf, uris, /[[:space:]]+/)
-          kept = ""
-          for (j = 1; j <= m; j++) {
-            u = uris[j]
-            if (u ~ /^(https?:\/\/([a-z0-9-]+\.)*(archive|security|ports)\.ubuntu\.com\/[^[:space:]]*|mirror\+file:\/etc\/apt\/apt-mirrors\.txt)$/) {
-              kept = (kept == "" ? u : kept " " u)
-            }
-          }
+          kept = flush_uris(uri_buf)
           if (kept != "") {
             has_official_uri = 1
             out = (out == "" ? "URIs: " kept : out "\nURIs: " kept)
@@ -300,9 +310,9 @@ filter_official_ubuntu_deb822() {
           uri_buf = ""
           in_uris = 0
         }
-        if (tolower(line) ~ /^[[:space:]]*uris:[[:space:]]*/) {
+        if (tolower(line) ~ /^uris:[[:space:]]*/) {
           rest = line
-          sub(/^[[:space:]]*[Uu][Rr][Ii][Ss]:[[:space:]]*/, "", rest)
+          sub(/^[Uu][Rr][Ii][Ss]:[[:space:]]*/, "", rest)
           uri_buf = rest
           in_uris = 1
         } else if (line != "") {
@@ -311,14 +321,7 @@ filter_official_ubuntu_deb822() {
       }
 
       if (in_uris) {
-        m = split(uri_buf, uris, /[[:space:]]+/)
-        kept = ""
-        for (j = 1; j <= m; j++) {
-          u = uris[j]
-          if (u ~ /^(https?:\/\/([a-z0-9-]+\.)*(archive|security|ports)\.ubuntu\.com\/[^[:space:]]*|mirror\+file:\/etc\/apt\/apt-mirrors\.txt)$/) {
-            kept = (kept == "" ? u : kept " " u)
-          }
-        }
+        kept = flush_uris(uri_buf)
         if (kept != "") {
           has_official_uri = 1
           out = (out == "" ? "URIs: " kept : out "\nURIs: " kept)
@@ -327,7 +330,7 @@ filter_official_ubuntu_deb822() {
 
       if (has_official_uri) print out
     }
-  ' "$1" | rewrite_ubuntu_mirror_urls
+  ' "$1"
 }
 
 prepare_fallback_apt_sources() {

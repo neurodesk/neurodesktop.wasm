@@ -86,8 +86,11 @@ test("Wave X Track 1 (#11): prepare_fallback_apt_sources rewrites mirror+file an
         "  https://continuation-smuggle.example.invalid/apt",
         "Suites: noble noble-updates",
         "Components: main universe",
+        "X-Notes: mirror info",
+        " URIs: https://ports.ubuntu.com/ubuntu-ports/",
         "Signed-By:",
         " -----BEGIN PGP PUBLIC KEY BLOCK-----",
+        " Comment: http://us-west-2.ec2.archive.ubuntu.com/ubuntu",
         " .",
         " mQINBFtestkey==",
         " -----END PGP PUBLIC KEY BLOCK-----",
@@ -132,14 +135,20 @@ prepare_fallback_apt_sources`,
     assert.doesNotMatch(mainList, /comment-smuggle\.example\.invalid/);
 
     const ubuntuSources = readFileSync(join(out, "sources.list.d", "ubuntu.sources"), "utf8");
-    assert.match(ubuntuSources, /URIs: https:\/\/archive\.ubuntu\.com\/ubuntu\//);
+    assert.match(ubuntuSources, /^URIs: https:\/\/archive\.ubuntu\.com\/ubuntu\/$/m);
+    assert.doesNotMatch(ubuntuSources, /^URIs:.*ports\.ubuntu\.com/m, "indented URIs continuation in X-Notes must not become a top-level URIs field");
     assert.doesNotMatch(ubuntuSources, /mirror\+file/);
     assert.doesNotMatch(ubuntuSources, /evil\.thirdparty\.example/);
     assert.doesNotMatch(ubuntuSources, /continuation-smuggle\.example\.invalid/);
     assert.match(
       ubuntuSources,
-      /Signed-By:\n -----BEGIN PGP PUBLIC KEY BLOCK-----\n \.\n mQINBFtestkey==\n -----END PGP PUBLIC KEY BLOCK-----/,
-      "multi-line inline Signed-By PGP key must keep its exact line breaks",
+      /X-Notes: mirror info\n URIs: https:\/\/ports\.ubuntu\.com\/ubuntu-ports\//,
+      "indented continuation under X-Notes must be preserved verbatim",
+    );
+    assert.match(
+      ubuntuSources,
+      /Signed-By:\n -----BEGIN PGP PUBLIC KEY BLOCK-----\n Comment: http:\/\/us-west-2\.ec2\.archive\.ubuntu\.com\/ubuntu\n \.\n mQINBFtestkey==\n -----END PGP PUBLIC KEY BLOCK-----/,
+      "multi-line inline Signed-By PGP key and its Comment header must keep exact text and line breaks",
     );
 
     assert.throws(
@@ -360,13 +369,15 @@ exit 0
 
     // Simulate Ubuntu 24.04 noble:
     //  - `libasound2t64` is unavailable (exit 100) AND `libasound2` is purely virtual (exits 0 with NO `Package:` record)
-    //    -> MUST reach `libasound2` and reject it because no `Package: libasound2` record exists!
+    //    -> MUST query `libasound2t64` then `libasound2` and reject `libasound2` because no `Package: libasound2` record exists!
     //  - `libglib2.0-0t64` and `libnss3` are concrete (`Package: <name>`) -> MUST be installed.
+    const aptCacheQueriesLog = join(dir, "apt-cache-queries.log");
     const fakeAptCache = join(binDir, "apt-cache");
     writeFileSync(
       fakeAptCache,
       `#!/usr/bin/env bash
 pkg="\${@: -1}"
+printf '%s\n' "$pkg" >> "${aptCacheQueriesLog}"
 case "$pkg" in
   libasound2|libglib2.0-0)
     echo "N: Can't select versions from package '$pkg' as it is purely virtual" >&2
@@ -412,6 +423,10 @@ exit 0
       () => readFileSync(installCallsLog),
       "headless_shell shared-library failure must NOT trigger playwright install chromium download",
     );
+    const aptCacheQueries = readFileSync(aptCacheQueriesLog, "utf8").trim().split("\n");
+    const idxT64 = aptCacheQueries.indexOf("libasound2t64");
+    const idxVirt = aptCacheQueries.indexOf("libasound2");
+    assert.ok(idxT64 >= 0 && idxVirt === idxT64 + 1, `expected libasound2 to be queried immediately after libasound2t64, got ${JSON.stringify(aptCacheQueries)}`);
     const aptLog = readFileSync(aptArgsLog, "utf8");
     assert.match(aptLog, /install -y --no-install-recommends libglib2\.0-0t64 libnss3/);
     assert.doesNotMatch(aptLog, /\blibasound2\b|\blibasound2t64\b|\blibglib2\.0-0\b|fonts-ipafont-gothic|fonts-wqy-zenhei|xfonts-/);
