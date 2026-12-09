@@ -339,7 +339,7 @@ test("Wave W Round 3: directory planWriteBack snapshots inodes atomically so rec
   }
 });
 
-test("Wave W Round 3: cancelled commitWriteBack creates zero host entries and cleans up newly created 0-byte files", async () => {
+test("Wave W Round 5: cancelled commitWriteBack never deletes host entries and reports created dirs or files", async () => {
   const ws = new Workspace(new LocalMemoryFs());
   const mounts = new LocalMounts({ workspace: ws });
   try {
@@ -450,6 +450,41 @@ test("Wave W Round 3: cancelled commitWriteBack creates zero host entries and cl
     assert.deepEqual(res3.failed, []);
     const intact = await (await hostDir3.getFileHandle("existing.txt")).getFile();
     assert.equal(await intact.text(), "keep-me");
+
+    // Part D: abort while nested parent `getDirectoryHandle(..., { create: true })` is pending ->
+    // NEVER calls `removeEntry` AND reports the created parent directory in `res.failed`!
+    ws.memory.writeFile("/nested/deep.txt", new TextEncoder().encode("nested-data"));
+    const ac4 = new AbortController();
+    let armedDirCreateAbort = false;
+    let dirRemoveCalls = 0;
+    const hostDir4 = makeFakeDir("export_cancel_parent_dir", {});
+    const origGetDir4 = hostDir4.getDirectoryHandle.bind(hostDir4);
+    const origRemove4 = hostDir4.removeEntry.bind(hostDir4);
+    (hostDir4 as unknown as Record<string, unknown>).removeEntry = async (name: string) => {
+      dirRemoveCalls++;
+      return origRemove4(name);
+    };
+    (hostDir4 as unknown as Record<string, unknown>).getDirectoryHandle = async (
+      dname: string,
+      opts?: { create?: boolean },
+    ) => {
+      const h = await origGetDir4(dname, opts);
+      if (armedDirCreateAbort && opts?.create) {
+        armedDirCreateAbort = false;
+        ac4.abort();
+      }
+      return h;
+    };
+    const exportMount4 = await mounts.mountHandle(hostDir4, "read");
+    const plan4 = await planWriteBack(ws, mounts, "nested", exportMount4.name, "");
+    armedDirCreateAbort = true;
+    const res4 = await commitWriteBack(ws, mounts, plan4, { conflictPolicy: "skip", signal: ac4.signal });
+    assert.equal(ac4.signal.aborted, true);
+    assert.equal(dirRemoveCalls, 0, "commitWriteBack must NEVER delete host directories");
+    assert.deepEqual(res4.written, []);
+    assert.equal(res4.failed.length, 1, "cancellation during parent dir creation must be reported in failed");
+    assert.equal(res4.failed[0].path, "nested/deep.txt");
+    assert.match(res4.failed[0].error, /parent directory/i);
   } finally {
     mounts.dispose();
   }

@@ -147,8 +147,6 @@ let pendingPipelineDraft: BridgePendingPipeline | undefined;
 let archiveLibraryPromise: Promise<ArchiveLibrary> | undefined;
 let archiveLibraryInstance: ArchiveLibrary | undefined;
 let mockGuiState: JupyterMockGuiState | undefined;
-const guiFileHandleBindings = new Map<string, FileSystemFileHandle>();
-let guiFileBindingSeq = 0;
 
 const displayBridge = createDisplayBridge({
   displayWanted,
@@ -1008,26 +1006,7 @@ const bridge: NeurodeskBridge = {
       throw new Error("Display is disabled for this session (remove ?gui=0 to enable X11).");
     }
     const { resolveGuiGuestFileArg } = await import("./runtime-host.ts");
-    const bound = await resolveGuiGuestFileArg(workspace, wsPath, localMounts);
-    let bindingId: string | undefined;
-    if (bound.fileHandle) {
-      bindingId = `gf-${++guiFileBindingSeq}`;
-      guiFileHandleBindings.set(bindingId, bound.fileHandle);
-      if (guiFileHandleBindings.size > 64) {
-        const oldest = guiFileHandleBindings.keys().next().value;
-        if (oldest !== undefined) guiFileHandleBindings.delete(oldest);
-      }
-    }
-    return {
-      wsPath: bound.wsPath,
-      guestPath: bound.guestPath,
-      ...(bound.mountRoot !== undefined ? { mountRoot: bound.mountRoot } : {}),
-      ...(bound.mountId !== undefined ? { mountId: bound.mountId } : {}),
-      ...(bound.memoryIno !== undefined ? { memoryIno: bound.memoryIno } : {}),
-      ...(bound.fileSize !== undefined ? { fileSize: bound.fileSize } : {}),
-      ...(bound.fileMtimeMs !== undefined ? { fileMtimeMs: bound.fileMtimeMs } : {}),
-      ...(bindingId !== undefined ? { bindingId } : {}),
-    };
+    return await resolveGuiGuestFileArg(workspace, wsPath, localMounts);
   },
 
   async openInGuiApp(
@@ -1040,15 +1019,12 @@ const bridge: NeurodeskBridge = {
     }
     const { buildGuiFileLaunchGuards, defaultGuiAppForFile, resolveGuiGuestFileArg } = await import("./runtime-host.ts");
     const fresh = await resolveGuiGuestFileArg(workspace, wsPath, localMounts);
-    const boundHandle = binding?.bindingId ? guiFileHandleBindings.get(binding.bindingId) : fresh.fileHandle;
-    if (binding?.bindingId) guiFileHandleBindings.delete(binding.bindingId);
     const { cleanPath, guestPath, assertFileBinding, revalidateFile } = await buildGuiFileLaunchGuards({
       workspace,
       localMounts,
       rawPath: wsPath,
       fresh,
       binding,
-      boundHandle,
     });
 
     let chosen: BridgeGuiApp | undefined;

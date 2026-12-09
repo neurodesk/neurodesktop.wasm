@@ -145,23 +145,7 @@ export function registerVsCodeDisplay(options: VsCodeDisplayOptions): VsCodeDisp
       let boundMemoryIno: number | bigint | undefined;
       let boundFileSize: number | undefined;
       let boundFileMtimeMs: number | undefined;
-      let boundFileHandle: FileSystemFileHandle | undefined;
       let scopedBuild: Build | undefined;
-
-      const resolveMountedFileHandle = async (rel: string): Promise<FileSystemFileHandle | undefined> => {
-        const segs = rel.split("/").filter(Boolean);
-        if (segs.length < 2) return undefined;
-        let dir = localMounts.getHandle(segs[0]);
-        if (!dir) return undefined;
-        try {
-          for (let i = 1; i < segs.length - 1; i++) {
-            dir = await dir.getDirectoryHandle(segs[i], { create: false });
-          }
-          return await dir.getFileHandle(segs[segs.length - 1], { create: false });
-        } catch {
-          return undefined;
-        }
-      };
 
       const { defaultGuiAppForFile, guestPathFor, guiApps } = await import("../app/gui-apps.ts");
 
@@ -169,12 +153,13 @@ export function registerVsCodeDisplay(options: VsCodeDisplayOptions): VsCodeDisp
         relPath = workspaceRelPathFromUri(arg);
         guestPath = guestPathFor(relPath);
         const rootSeg = relPath.split("/")[0] ?? "";
-        // Capture mount / in-memory / FSAA handle identity BEFORE awaiting `workspace.stat`.
+        // Capture mount / in-memory identity BEFORE awaiting `workspace.stat`.
+        // Note: browser FSAA does not expose OS inodes (`isSameEntry` compares path only),
+        // so mounted-file revalidation checks `mountId`, regular-file type, `size`, and `mtimeMs`.
         const mount = localMounts.get(rootSeg);
         if (mount) {
           boundMountRoot = rootSeg;
           boundMountId = mount.mountId;
-          boundFileHandle = await resolveMountedFileHandle(relPath);
         } else {
           boundMemoryIno = workspace.memory.stat(`/${relPath}`)?.ino;
         }
@@ -202,12 +187,6 @@ export function registerVsCodeDisplay(options: VsCodeDisplayOptions): VsCodeDisp
           const postMount = localMounts.get(boundMountRoot);
           if (!postMount || postMount.mountId !== boundMountId) {
             throw new Error(`Local folder "${boundMountRoot}" changed or was unmounted during GUI file validation.`);
-          }
-          if (boundFileHandle && typeof boundFileHandle.isSameEntry === "function") {
-            const postHandle = await resolveMountedFileHandle(relPath);
-            if (!postHandle || !(await boundFileHandle.isSameEntry(postHandle))) {
-              throw new Error(`File "/data/${relPath}" was replaced during GUI file validation; please retry.`);
-            }
           }
         } else {
           if (workspace.folders.has(rootSeg)) {
@@ -325,12 +304,6 @@ export function registerVsCodeDisplay(options: VsCodeDisplayOptions): VsCodeDisp
                 Math.trunc(st.mtimeMs) !== Math.trunc(boundFileMtimeMs))
             ) {
               throw new Error(`File "/data/${targetRel}" changed or was replaced before GUI launch; please retry.`);
-            }
-            if (boundFileHandle && typeof boundFileHandle.isSameEntry === "function") {
-              const currentHandle = await resolveMountedFileHandle(targetRel);
-              if (!currentHandle || !(await boundFileHandle.isSameEntry(currentHandle))) {
-                throw new Error(`File "/data/${targetRel}" was replaced before GUI launch; please retry.`);
-              }
             }
             assertFileBinding?.();
           }

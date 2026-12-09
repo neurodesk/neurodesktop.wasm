@@ -177,39 +177,19 @@ export interface GuiFileBinding {
   memoryIno?: number | bigint;
   fileSize?: number;
   fileMtimeMs?: number;
-  /** Parent-side FSAA file handle for `isSameEntry()` verification (not sent across iframes). */
-  fileHandle?: FileSystemFileHandle;
-}
-
-/**
- * Walks an FSAA mount root handle down `relPath` (`<mountRoot>/...`) without creating entries.
- * Returns `undefined` for non-FSAA mounts, missing entries, or directories.
- */
-export async function resolveFsaaFileHandle(
-  localMounts: LocalMountsLike | undefined,
-  relPath: string,
-): Promise<FileSystemFileHandle | undefined> {
-  if (!localMounts) return undefined;
-  const segs = relPath.split("/").filter(Boolean);
-  if (segs.length < 2) return undefined;
-  let dir = localMounts.getHandle(segs[0]);
-  if (!dir) return undefined;
-  try {
-    for (let i = 1; i < segs.length - 1; i++) {
-      dir = await dir.getDirectoryHandle(segs[i], { create: false });
-    }
-    return await dir.getFileHandle(segs[segs.length - 1], { create: false });
-  } catch {
-    return undefined;
-  }
 }
 
 /**
  * Normalizes and validates a JupyterLab/workspace relative file path into a safe single
  * guest `/data/...` argv argument, rejecting foreign drives, absolute paths, traversal,
- * NUL bytes, directories, symlinks, and missing files. Captures mount/inode/handle identity
+ * NUL bytes, directories, symlinks, and missing files. Captures mount / in-memory identity
  * BEFORE awaiting `workspace.stat` and verifies it still matches after so the validated
  * file and bound identity are guaranteed identical.
+ *
+ * Note: For mounted FSAA/FileList folders, browser File System Access does not expose OS
+ * inode numbers (`isSameEntry` compares paths only), so same-mount replacement detection is
+ * based on `mountId` + regular-file type + `fileSize` + `fileMtimeMs` (best-effort against
+ * an external OS writer that replaces a file in-place while preserving exact size and mtime).
  */
 export async function resolveGuiGuestFileArg(
   workspace: Workspace,
@@ -245,13 +225,11 @@ export async function resolveGuiGuestFileArg(
   }
 
   const rootSeg = clean.split("/")[0] ?? "";
-  // Capture mount / in-memory / FSAA handle identity BEFORE awaiting `workspace.stat`.
+  // Capture mount / in-memory identity BEFORE awaiting `workspace.stat`.
   const initialMount = localMounts?.get(rootSeg);
   const initialMountId = initialMount?.mountId;
   const initialMem = initialMountId === undefined ? workspace.memory.stat(`/${clean}`) : undefined;
   const initialIno = initialMem?.ino;
-  const initialFileHandle =
-    initialMountId !== undefined ? await resolveFsaaFileHandle(localMounts, clean) : undefined;
 
   let attr: { type: string; size?: number; mtimeMs?: number } | undefined;
   try {
@@ -277,12 +255,6 @@ export async function resolveGuiGuestFileArg(
     if (!postMount || postMount.mountId !== initialMountId) {
       throw new Error(`Local folder "${rootSeg}" changed or was unmounted during GUI file validation.`);
     }
-    if (initialFileHandle && typeof initialFileHandle.isSameEntry === "function") {
-      const postHandle = await resolveFsaaFileHandle(localMounts, clean);
-      if (!postHandle || !(await initialFileHandle.isSameEntry(postHandle))) {
-        throw new Error(`File "/data/${clean}" was replaced during GUI file validation; please retry.`);
-      }
-    }
   } else {
     if (workspace.folders.has(rootSeg)) {
       throw new Error(`Workspace path "/data/${clean}" is now shadowed by a mounted local folder.`);
@@ -303,15 +275,14 @@ export async function resolveGuiGuestFileArg(
     ...(initialIno !== undefined ? { memoryIno: initialIno } : {}),
     ...(typeof attr.size === "number" ? { fileSize: attr.size } : {}),
     ...(typeof attr.mtimeMs === "number" ? { fileMtimeMs: attr.mtimeMs } : {}),
-    ...(initialFileHandle ? { fileHandle: initialFileHandle } : {}),
   };
 }
 
 /**
- * Verifies that a previously bound GUI file (`bound`) still matches `fresh` and builds
+ * Verifies that a previously bound GUI file (`binding`) still matches `fresh` and builds
  * synchronous (`assertFileBinding`) + async (`revalidateFile`) launch guards that check
- * mount identity, in-memory inode, size/mtime, and FSAA `isSameEntry()`.
- * Kept in lazy `runtime-host.ts` so `jupyter.html`'s static entry stays free of FSAA handle checks.
+ * mount identity, in-memory inode, and regular-file size/mtime across app selection,
+ * pre-spawn, and post-spawn boundaries.
  */
 export async function buildGuiFileLaunchGuards(options: {
   workspace: Workspace;
@@ -326,14 +297,13 @@ export async function buildGuiFileLaunchGuards(options: {
     fileSize?: number;
     fileMtimeMs?: number;
   };
-  boundHandle?: FileSystemFileHandle;
 }): Promise<{
   cleanPath: string;
   guestPath: string;
   assertFileBinding: () => void;
   revalidateFile: () => Promise<void>;
 }> {
-  const { workspace, localMounts, rawPath, fresh, binding, boundHandle } = options;
+  const { workspace, localMounts, rawPath, fresh, binding } = options;
   if (binding) {
     if (binding.wsPath !== fresh.wsPath || binding.guestPath !== fresh.guestPath) {
       throw new Error(`GUI file binding mismatch for "${rawPath}"; please retry.`);
@@ -341,17 +311,11 @@ export async function buildGuiFileLaunchGuards(options: {
     if (
       binding.mountId !== fresh.mountId ||
       binding.memoryIno !== fresh.memoryIno ||
-      (binding.fileSize !== undefined && binding.fileSize !== fresh.fileSize) ||
-      (binding.fileMtimeMs !== undefined &&
-        fresh.fileMtimeMs !== undefined &&
-        Math.trunc(binding.fileMtimeMs) !== Math.trunc(fresh.fileMtimeMs))
+      binding.fileSize !== fresh.fileSize ||
+      (fresh.fileMtimeMs !== undefined &&
+        (binding.fileMtimeMs === undefined || Math.trunc(binding.fileMtimeMs) !== Math.trunc(fresh.fileMtimeMs)))
     ) {
       throw new Error(`File "/data/${fresh.wsPath}" changed or was replaced during app selection; please retry.`);
-    }
-    if (boundHandle && typeof boundHandle.isSameEntry === "function") {
-      if (!fresh.fileHandle || !(await boundHandle.isSameEntry(fresh.fileHandle))) {
-        throw new Error(`File "/data/${fresh.wsPath}" was replaced during app selection; please retry.`);
-      }
     }
   }
   const resolved = binding ?? fresh;
@@ -397,17 +361,11 @@ export async function buildGuiFileLaunchGuards(options: {
     }
     if (
       (boundSize !== undefined && (st.size ?? 0) !== boundSize) ||
-      (boundMtimeMs !== undefined &&
-        st.mtimeMs !== undefined &&
+      (st.mtimeMs !== undefined &&
+        boundMtimeMs !== undefined &&
         Math.trunc(st.mtimeMs) !== Math.trunc(boundMtimeMs))
     ) {
       throw new Error(`File "/data/${cleanPath}" changed or was replaced before GUI launch; please retry.`);
-    }
-    if (boundHandle && typeof boundHandle.isSameEntry === "function") {
-      const currentHandle = await resolveFsaaFileHandle(localMounts, cleanPath);
-      if (!currentHandle || !(await boundHandle.isSameEntry(currentHandle))) {
-        throw new Error(`File "/data/${cleanPath}" was replaced before GUI launch; please retry.`);
-      }
     }
     assertFileBinding();
   };

@@ -385,40 +385,39 @@ test("Wave W Round 3: disposed or superseded Display view cannot emit onNotify t
   assert.deepEqual(notifications, ["active A"], "disposed view must not overwrite parent status");
 });
 
-test("Wave W Round 4: resolveGuiGuestFileArg detects in-place file replacement inside the same live FSAA mount", async () => {
+test("Wave W Round 5: GUI file launch guards detect same-mount size/mtime replacement and reject initially-missing memory files", async () => {
   const { Workspace } = await import("../../src/app/files.ts");
   const { LocalMemoryFs } = await import("../../src/storage/memory-fs.ts");
   const { LocalMounts } = await import("../../src/storage/local-mounts.ts");
-  const { resolveGuiGuestFileArg } = await import("../../src/jupyter/runtime-host.ts");
+  const { buildGuiFileLaunchGuards, resolveGuiGuestFileArg } = await import("../../src/jupyter/runtime-host.ts");
 
-  const ws = new Workspace(new LocalMemoryFs());
+  const mem = new LocalMemoryFs();
+  const ws = new Workspace(mem);
   const mounts = new LocalMounts({ workspace: ws });
   try {
-    let version = 1;
-    const makeHandle = (ver: number) =>
-      ({
-        kind: "file",
-        name: "scan.nii",
-        __ver: ver,
-        async getFile() {
-          return new File(["1234"], "scan.nii", { lastModified: 1_700_000_000_000 });
-        },
-        async isSameEntry(other: unknown) {
-          return Boolean(other && typeof other === "object" && (other as { __ver?: number }).__ver === ver);
-        },
-      }) as unknown as FileSystemFileHandle;
+    let content = "1234";
+    let mtime = 1_700_000_000_000;
+    const fileHandle = {
+      kind: "file",
+      name: "scan.nii",
+      async getFile() {
+        return new File([content], "scan.nii", { lastModified: mtime });
+      },
+      async isSameEntry(other: unknown) {
+        return other === fileHandle;
+      },
+    } as unknown as FileSystemFileHandle;
 
-    let currentHandle = makeHandle(1);
     const dir = {
       kind: "directory",
       name: "study",
       async queryPermission() { return "granted"; },
       async requestPermission() { return "granted"; },
       async isSameEntry(other: unknown) { return other === dir; },
-      async *entries() { yield ["scan.nii", currentHandle] as const; },
-      async *values() { yield currentHandle; },
+      async *entries() { yield ["scan.nii", fileHandle] as const; },
+      async *values() { yield fileHandle; },
       async getFileHandle(name: string) {
-        if (name === "scan.nii") return currentHandle;
+        if (name === "scan.nii") return fileHandle;
         throw new DOMException("Not found", "NotFoundError");
       },
       async getDirectoryHandle() {
@@ -427,35 +426,47 @@ test("Wave W Round 4: resolveGuiGuestFileArg detects in-place file replacement i
     } as unknown as FileSystemDirectoryHandle;
 
     const mounted = await mounts.mountHandle(dir, "read");
-    const first = await resolveGuiGuestFileArg(ws, `${mounted.name}/scan.nii`, mounts);
-    assert.equal(first.mountId, mounted.mountId);
-    assert.equal(first.fileSize, 4);
-    assert.ok(first.fileHandle, "FSAA binding must capture leaf FileSystemFileHandle");
+    const bound = await resolveGuiGuestFileArg(ws, `${mounted.name}/scan.nii`, mounts);
+    assert.equal(bound.mountId, mounted.mountId);
+    assert.equal(bound.fileSize, 4);
+    assert.equal(bound.fileMtimeMs, mtime);
 
-    // Replace scan.nii inside the SAME mount with identical size & mtime but a new handle!
-    version = 2;
-    currentHandle = makeHandle(version);
-    const second = await resolveGuiGuestFileArg(ws, `${mounted.name}/scan.nii`, mounts);
-    assert.equal(second.mountId, first.mountId);
-    assert.equal(
-      await first.fileHandle!.isSameEntry(second.fileHandle!),
-      false,
-      "same-mount file replacement must fail isSameEntry()",
+    // 1. Replacing scan.nii inside the same mount with different mtime (same size) is rejected during app selection!
+    mtime += 2000;
+    const freshAfterMtime = await resolveGuiGuestFileArg(ws, `${mounted.name}/scan.nii`, mounts);
+    await assert.rejects(
+      () =>
+        buildGuiFileLaunchGuards({
+          workspace: ws,
+          localMounts: mounts,
+          rawPath: `${mounted.name}/scan.nii`,
+          fresh: freshAfterMtime,
+          binding: bound,
+        }),
+      /changed or was replaced during app selection/i,
     );
 
-    // Also verify replacement occurring mid-stat inside resolveGuiGuestFileArg rejects immediately!
+    // 2. Replacing scan.nii with different size before spawn is rejected by revalidateFile()!
+    const guards = await buildGuiFileLaunchGuards({
+      workspace: ws,
+      localMounts: mounts,
+      rawPath: `${mounted.name}/scan.nii`,
+      fresh: freshAfterMtime,
+      binding: freshAfterMtime,
+    });
+    content = "123456";
+    await assert.rejects(() => guards.revalidateFile(), /changed or was replaced before GUI launch/i);
+
+    // 3. An initially-missing in-memory file appearing during workspace.stat() must be rejected!
     const origStat = ws.stat.bind(ws);
-    let swappedDuringStat = false;
     ws.stat = async (p: string) => {
-      const res = await origStat(p);
-      if (!swappedDuringStat && p.endsWith("scan.nii")) {
-        swappedDuringStat = true;
-        currentHandle = makeHandle(3);
+      if (p === "late.nii") {
+        mem.writeFile("/late.nii", new Uint8Array([1, 2, 3]));
       }
-      return res;
+      return origStat(p);
     };
     await assert.rejects(
-      () => resolveGuiGuestFileArg(ws, `${mounted.name}/scan.nii`, mounts),
+      () => resolveGuiGuestFileArg(ws, "late.nii", mounts),
       /replaced during GUI file validation/i,
     );
   } finally {

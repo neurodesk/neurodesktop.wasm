@@ -681,7 +681,6 @@ export interface BridgeGuiFileBinding {
   memoryIno?: number | bigint;
   fileSize?: number;
   fileMtimeMs?: number;
-  bindingId?: string;
 }
 
 export interface BridgeOpenGuiAppResult {

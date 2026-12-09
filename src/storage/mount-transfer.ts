@@ -169,8 +169,14 @@ export async function planCopyToWorkspace(
 }
 
 /**
- * Executes a `CopyToWorkspacePlan`, copying bytes into `workspace.memory` with chunked reads,
- * progress reporting, and `AbortSignal` rollback if cancelled or failed mid-way.
+ * Executes a `CopyToWorkspacePlan`, staging each budget-bounded file via a single
+ * `Blob.arrayBuffer()` read with pre/post `size` + `mtimeMs` verification, per-file
+ * progress reporting, `AbortSignal` cancellation, and atomic commit into `workspace.memory`.
+ *
+ * Note: The browser File System Access API does not expose OS-level file locks or
+ * copy-on-write snapshots, so a disk-backed `File` still reads live host storage.
+ * Protection against an external OS process mutating a mounted file in-place while
+ * preserving both byte size and `lastModified` is therefore best-effort.
  */
 export async function commitCopyToWorkspace(
   workspace: Workspace,
@@ -220,9 +226,9 @@ export async function commitCopyToWorkspace(
     if (workspace.folders.has(segs[0])) {
       throw new Error(`Refusing to copy into mounted folder "${segs[0]}".`);
     }
-    // Read the entire budget-bounded file from a single `File`/`Blob` snapshot in ONE
-    // `arrayBuffer()` call (no multi-slice `File.slice()` re-opens or JS yields mid-file)
-    // and verify size + mtime before and after reading so partial/mixed versions are rejected.
+    // Read each budget-bounded file in a single `arrayBuffer()` pass (no mid-file `File.slice()`
+    // re-opens) and verify size + mtime before and after reading (best-effort against live host
+    // edits, as browser FSAA exposes neither OS file locks nor copy-on-write snapshots).
     const snapshot = await workspace.blob(item.sourcePath);
     assertMountUnchanged();
     if (options?.signal?.aborted) {
@@ -240,7 +246,15 @@ export async function commitCopyToWorkspace(
       throw new Error(`Source file "${item.sourcePath}" was modified after copy preview; please retry.`);
     }
 
-    const buf = new Uint8Array(await snapshot.arrayBuffer());
+    let buf: Uint8Array;
+    try {
+      buf = new Uint8Array(await snapshot.arrayBuffer());
+    } catch (err) {
+      if (err instanceof DOMException && err.name === "NotReadableError") {
+        throw new Error(`Source file "${item.sourcePath}" changed during copy; please retry.`);
+      }
+      throw err;
+    }
     assertMountUnchanged();
     if (options?.signal?.aborted) {
       throw new DOMException("Copy to workspace was cancelled.", "AbortError");
@@ -526,13 +540,30 @@ export async function commitWriteBack(
       if (!checkCanMutate(item.targetRelPath)) break;
 
       let stream: FileSystemWritableFileStream | undefined;
-      let createdHostHandle = false;
+      let createdParentDir = false;
+      let createdLeafFile = false;
+      const leftoverHint = (): string => {
+        if (createdLeafFile) {
+          return " An empty file may remain on disk (host files are never deleted automatically). Re-run with Overwrite if needed.";
+        }
+        if (createdParentDir) {
+          return " An empty parent directory may remain on disk (host entries are never deleted automatically).";
+        }
+        return "";
+      };
       const reportCancelledAfterCreate = () => {
-        if (createdHostHandle && options?.signal?.aborted) {
+        if (!options?.signal?.aborted) return;
+        if (createdLeafFile) {
           failed.push({
             path: item.targetRelPath,
             error:
               "Export cancelled after opening the host target; an empty file may remain on disk (host files are never deleted automatically). Re-run with Overwrite if needed.",
+          });
+        } else if (createdParentDir) {
+          failed.push({
+            path: item.targetRelPath,
+            error:
+              "Export cancelled after creating a host parent directory; an empty parent directory may remain on disk (host entries are never deleted automatically).",
           });
         }
       };
@@ -545,10 +576,17 @@ export async function commitWriteBack(
         for (let i = 0; i < segs.length - 1; i++) {
           if (allowOverwrite) {
             if (!checkCanMutate(item.targetRelPath)) {
+              reportCancelledAfterCreate();
               stopExport = true;
               break;
             }
+            createdParentDir = true;
             dir = await dir.getDirectoryHandle(segs[i], { create: true });
+            if (!checkCanMutate(item.targetRelPath)) {
+              reportCancelledAfterCreate();
+              stopExport = true;
+              break;
+            }
           } else {
             try {
               dir = await dir.getDirectoryHandle(segs[i], { create: false });
@@ -582,10 +620,17 @@ export async function commitWriteBack(
           dir = rootHandle;
           for (let i = 0; i < segs.length - 1; i++) {
             if (!checkCanMutate(item.targetRelPath)) {
+              reportCancelledAfterCreate();
               stopExport = true;
               break;
             }
+            createdParentDir = true;
             dir = await dir.getDirectoryHandle(segs[i], { create: true });
+            if (!checkCanMutate(item.targetRelPath)) {
+              reportCancelledAfterCreate();
+              stopExport = true;
+              break;
+            }
           }
           if (stopExport) break;
           // Re-check leaf right after creating missing parent segments in case another writer won the race.
@@ -603,7 +648,10 @@ export async function commitWriteBack(
         }
 
         // Re-check cancellation & mount identity immediately BEFORE opening/creating the host file entry.
-        if (!checkCanMutate(item.targetRelPath)) break;
+        if (!checkCanMutate(item.targetRelPath)) {
+          reportCancelledAfterCreate();
+          break;
+        }
         let fileHandle: FileSystemFileHandle;
         if (allowOverwrite) {
           // For previewed overwrite targets, try opening without `create: true` first so cancelling
@@ -612,21 +660,24 @@ export async function commitWriteBack(
             fileHandle = await dir.getFileHandle(fileName, { create: false });
           } catch (err) {
             if (err instanceof DOMException && err.name === "NotFoundError") {
-              if (!checkCanMutate(item.targetRelPath)) break;
+              if (!checkCanMutate(item.targetRelPath)) {
+                reportCancelledAfterCreate();
+                break;
+              }
+              createdLeafFile = true;
               fileHandle = await dir.getFileHandle(fileName, { create: true });
-              createdHostHandle = true;
             } else {
               throw err;
             }
           }
         } else {
+          createdLeafFile = true;
           fileHandle = await dir.getFileHandle(fileName, { create: true });
-          createdHostHandle = true;
           // FSAA lacks O_EXCL; verify the opened handle does not already hold non-empty data
           // created concurrently by an external OS process between `dirHasEntry` and `create: true`.
           const currentFile = await fileHandle.getFile();
           if (currentFile.size > 0) {
-            createdHostHandle = false;
+            createdLeafFile = false;
             if (conflictPolicy === "skip") {
               skipped.push(item.targetRelPath);
             } else {
@@ -659,13 +710,15 @@ export async function commitWriteBack(
         }
         await stream.close();
         stream = undefined;
-        createdHostHandle = false;
+        createdParentDir = false;
+        createdLeafFile = false;
         written.push(item.targetRelPath);
         writtenBytes += bytes.byteLength;
         options?.onProgress?.(writtenBytes, plan.totalBytes, item.targetRelPath);
       } catch (err) {
         if (stream) await stream.abort().catch(() => {});
-        failed.push({ path: item.targetRelPath, error: err instanceof Error ? err.message : String(err) });
+        const baseMsg = err instanceof Error ? err.message : String(err);
+        failed.push({ path: item.targetRelPath, error: `${baseMsg}${leftoverHint()}` });
       }
     }
 
