@@ -346,6 +346,9 @@ export function mountLocalFoldersPanel(options: LocalFoldersPanelOptions): {
 
   const unsubscribe = localMounts.onChange((ev) => {
     render();
+    if (ev.type === "attach" || ev.type === "detach" || ev.type === "restore" || ev.type === "forget") {
+      void refreshExplorer().catch(() => {});
+    }
     if (ev.type === "unavailable" && ev.reason) {
       notify(ev.reason);
     } else if (ev.type === "notice" && ev.reason) {

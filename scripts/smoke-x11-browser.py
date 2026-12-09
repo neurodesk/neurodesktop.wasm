@@ -1,0 +1,290 @@
+#!/usr/bin/env python3
+"""Real-browser live-VM X11 canvas smoke test.
+
+Opens `containers.html?container=sigviewer` in headless Chromium against the built
+`dist/` bundle, boots the real Linux VM + signed CVMFS + virtio-gpu X11 server,
+launches `/usr/bin/xev` inside the container shell, verifies real non-trivial pixel
+changes on the browser's 2D X11 `<canvas>` and window title in `[data-testid="display-status"]`,
+then clicks Stop X11 and confirms clean teardown and post-stop X11 failure.
+"""
+
+from __future__ import annotations
+
+import argparse
+import sys
+import time
+from pathlib import Path
+
+from playwright.sync_api import Page, sync_playwright
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from scripts.e2e.harness import close_context_safely, start_dist_server  # noqa: E402
+
+SAMPLE_CANVAS_JS = """() => {
+  const canvas = document.querySelector('canvas.display-screen');
+  if (!canvas || !canvas.width || !canvas.height) return null;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return null;
+  const w = canvas.width;
+  const h = canvas.height;
+  const img = ctx.getImageData(0, 0, w, h).data;
+  const cols = 64;
+  const rows = 48;
+  const out = [];
+  for (let r = 0; r < rows; r++) {
+    const y = Math.min(h - 1, Math.floor(((r + 0.5) * h) / rows));
+    for (let c = 0; c < cols; c++) {
+      const x = Math.min(w - 1, Math.floor(((c + 0.5) * w) / cols));
+      const idx = (y * w + x) * 4;
+      out.push(img[idx], img[idx + 1], img[idx + 2]);
+    }
+  }
+  return { width: w, height: h, sample: out };
+}"""
+
+
+def _compare_canvas_samples(before: list[int], after: list[int]) -> tuple[int, float]:
+    """Returns (distinct quantized RGB buckets in after, fraction of changed sample pixels)."""
+    total = min(len(before), len(after)) // 3
+    if total <= 0:
+        return 0, 0.0
+    buckets: set[tuple[int, int, int]] = set()
+    changed = 0
+    for i in range(total):
+        o = i * 3
+        r1, g1, b1 = before[o], before[o + 1], before[o + 2]
+        r2, g2, b2 = after[o], after[o + 1], after[o + 2]
+        buckets.add((r2 >> 4, g2 >> 4, b2 >> 4))
+        if abs(r2 - r1) + abs(g2 - g1) + abs(b2 - b1) >= 24:
+            changed += 1
+    return len(buckets), changed / total
+
+
+def _type_in_xterm(page: Page, command: str) -> None:
+    ta = page.locator("#terminal .xterm-helper-textarea").first
+    ta.wait_for(state="attached", timeout=30_000)
+    page.locator("#terminal .xterm").first.click()
+    page.keyboard.type(command, delay=8)
+    page.keyboard.press("Enter")
+
+
+def _terminal_text(page: Page) -> str:
+    return page.evaluate(
+        "() => document.querySelector('#terminal .xterm-rows')?.textContent || document.querySelector('#terminal')?.textContent || ''"
+    )
+
+
+def _wait_terminal_contains(page: Page, needle: str, timeout_s: float) -> str:
+    deadline = time.monotonic() + timeout_s
+    last = ""
+    while time.monotonic() < deadline:
+        last = _terminal_text(page)
+        if needle in last:
+            return last
+        page.wait_for_timeout(400)
+    raise TimeoutError(f"Timed out after {timeout_s:.0f}s waiting for terminal text {needle!r}. Tail: {last[-400:]!r}")
+
+
+def run_smoke(*, url: str | None, trace_dir: Path | None, container: str) -> None:
+    t0 = time.monotonic()
+
+    def log(msg: str) -> None:
+        print(f"[smoke-x11-browser {time.monotonic() - t0:5.1f}s] {msg}", flush=True)
+
+    server = None
+    base_url = url
+    if not base_url:
+        server, jupyter_url = start_dist_server()
+        base_url = jupyter_url.rsplit("/", 1)[0]
+
+    target_url = f"{base_url.rstrip('/')}/containers.html?container={container}"
+    console_errors: list[str] = []
+    page_errors: list[str] = []
+
+    if trace_dir:
+        trace_dir.mkdir(parents=True, exist_ok=True)
+
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch(headless=True)
+        context = browser.new_context(viewport={"width": 1440, "height": 900})
+        context.add_init_script(
+            "try { if (location.protocol === 'http:' || location.protocol === 'https:') "
+            "localStorage.setItem('neurodesk.container.source', 'cvmfs'); } catch {}"
+        )
+
+        def on_console(msg: object) -> None:
+            if getattr(msg, "type", "") != "error":
+                return
+            text = getattr(msg, "text", "")
+            loc = getattr(msg, "location", {}) or {}
+            url_str = loc.get("url", "") if isinstance(loc, dict) else ""
+            if "404" in text and (
+                "/images/desktop-boot.json" in url_str or "/images/neurodesktop.erofs" in url_str
+            ):
+                return
+            console_errors.append(f"{text} ({url_str})")
+
+        context.on("console", on_console)
+        context.on("weberror", lambda err: page_errors.append(str(err.error)))
+        page = context.new_page()
+        try:
+            log(f"Opening {target_url}…")
+            page.goto(target_url, wait_until="domcontentloaded", timeout=60_000)
+
+            log("Waiting for container runtime + Display button + xterm shell…")
+            page.locator("#show-display").wait_for(state="visible", timeout=240_000)
+            page.locator("#terminal .xterm-helper-textarea").first.wait_for(state="attached", timeout=180_000)
+
+            # Wait until container shell is genuinely interactive inside the selected container.
+            ready_deadline = time.monotonic() + 180.0
+            shell_ok = False
+            while time.monotonic() < ready_deadline:
+                _type_in_xterm(page, "echo ND_X11_SHELL_READY")
+                try:
+                    _wait_terminal_contains(page, "ND_X11_SHELL_READY", 15.0)
+                    shell_ok = True
+                    break
+                except TimeoutError:
+                    pass
+            if not shell_ok:
+                raise TimeoutError("Container shell did not respond to readiness probe.")
+            log("Container shell ready.")
+
+            log("Clicking #show-display to boot real Xorg + Openbox on virtio-gpu…")
+            page.locator("#show-display").click()
+            status_el = page.locator('[data-testid="display-status"]').first
+            status_el.wait_for(state="visible", timeout=30_000)
+
+            x11_deadline = time.monotonic() + 240.0
+            while time.monotonic() < x11_deadline:
+                st = (status_el.text_content() or "").strip()
+                if "DISPLAY=:0" in st:
+                    break
+                if "failed" in st.lower() or "error" in st.lower():
+                    raise RuntimeError(f"X11 startup failed: {st}")
+                page.wait_for_timeout(500)
+            else:
+                raise TimeoutError(f"Timed out waiting for X11 ready; status={status_el.text_content()!r}")
+            log(f"X11 ready: {status_el.text_content()!r}")
+
+            # Wait until Openbox has painted its initial scanout frame (non-all-zero pixels)
+            # before capturing baseline so the post-xev diff measures the real mapped window.
+            base_deadline = time.monotonic() + 15.0
+            baseline = None
+            while time.monotonic() < base_deadline:
+                cand = page.evaluate(SAMPLE_CANVAS_JS)
+                if cand and cand.get("sample"):
+                    baseline = cand
+                    if any(v > 0 for v in cand["sample"]):
+                        break
+                page.wait_for_timeout(300)
+            if not baseline or not baseline.get("sample"):
+                raise RuntimeError("Display 2D canvas was not initialized or had zero dimensions.")
+            log(f"Captured baseline canvas ({baseline['width']}x{baseline['height']}).")
+
+            window_title = "nd-x11-browser-smoke"
+            log(f"Launching /usr/bin/xev ({window_title}) inside container…")
+            _type_in_xterm(
+                page,
+                f"DISPLAY=:0 /usr/bin/xev -name {window_title} -geometry 560x420+40+40 >/tmp/xev.log 2>&1 &",
+            )
+
+            paint_deadline = time.monotonic() + 90.0
+            best_colors = 0
+            best_changed = 0.0
+            saw_title = False
+            while time.monotonic() < paint_deadline:
+                st = (status_el.text_content() or "").strip()
+                if window_title in st:
+                    saw_title = True
+                snap = page.evaluate(SAMPLE_CANVAS_JS)
+                if snap and snap.get("sample"):
+                    colors, changed = _compare_canvas_samples(baseline["sample"], snap["sample"])
+                    best_colors = max(best_colors, colors)
+                    best_changed = max(best_changed, changed)
+                    if saw_title and colors >= 3 and changed >= 0.02:
+                        log(
+                            f"Mapped X11 window painted! status={st!r}, "
+                            f"colors={colors}, changed_pixels={changed * 100:.1f}%"
+                        )
+                        break
+                page.wait_for_timeout(500)
+            else:
+                raise AssertionError(
+                    f"X11 window did not paint within timeout: saw_title={saw_title}, "
+                    f"best_colors={best_colors}, best_changed={best_changed * 100:.1f}%, "
+                    f"status={status_el.text_content()!r}"
+                )
+
+            log("Clicking Stop X11…")
+            page.locator('[data-testid="display-stop"]').first.click()
+            stop_deadline = time.monotonic() + 60.0
+            while time.monotonic() < stop_deadline:
+                st = (status_el.text_content() or "").strip()
+                if "idle" in st.lower() or "stopped" in st.lower():
+                    log(f"X11 stopped cleanly: {st!r}")
+                    break
+                page.wait_for_timeout(400)
+            else:
+                raise TimeoutError(f"Timed out waiting for Stop X11; status={status_el.text_content()!r}")
+
+            log("Verifying post-stop xev fails cleanly without a running X server…")
+            _type_in_xterm(
+                page,
+                "DISPLAY=:0 /usr/bin/xev -geometry 10x10 </dev/null >/dev/null 2>&1; echo XEV_POST_STOP_RC=$?",
+            )
+            term_out = _wait_terminal_contains(page, "XEV_POST_STOP_RC=", 30.0)
+            if "XEV_POST_STOP_RC=0" in term_out:
+                raise AssertionError("Post-stop xev unexpectedly exited 0 after Stop X11!")
+            log("Confirmed post-stop xev exited non-zero.")
+
+            if console_errors or page_errors:
+                raise AssertionError(
+                    f"Browser reported errors: console={console_errors!r}, page={page_errors!r}"
+                )
+            log("PASS: real browser X11 canvas smoke succeeded with 0 errors.")
+        except BaseException:
+            if trace_dir:
+                try:
+                    page.screenshot(path=str(trace_dir / "x11-browser-failure.png"))
+                except Exception:
+                    pass
+                try:
+                    (trace_dir / "x11-browser-errors.txt").write_text(
+                        "\n".join([
+                            *(f"console.error: {e}" for e in console_errors),
+                            *(f"pageerror: {e}" for e in page_errors),
+                        ])
+                        + "\n",
+                        encoding="utf-8",
+                    )
+                except Exception:
+                    pass
+            raise
+        finally:
+            try:
+                close_context_safely(context)
+            finally:
+                browser.close()
+                if server is not None:
+                    try:
+                        server.shutdown()
+                    finally:
+                        server.server_close()
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Real-browser live-VM X11 canvas smoke test")
+    parser.add_argument("--url", default=None, help="Base URL serving dist/ (optional; starts local server if omitted)")
+    parser.add_argument("--trace-dir", type=Path, default=None, help="Directory for failure screenshots/logs")
+    parser.add_argument("--container", default="sigviewer", help="Container tool name shipping /usr/bin/xev")
+    args = parser.parse_args()
+    run_smoke(url=args.url, trace_dir=args.trace_dir, container=args.container)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

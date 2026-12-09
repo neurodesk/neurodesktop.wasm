@@ -268,6 +268,28 @@ def close_context_safely(context: BrowserContext) -> None:
         context.close()
 
 
+def wire_aux_context(
+    smoke: SmokeSession,
+    *,
+    viewport: dict[str, int] | None = None,
+    device_scale_factor: float = 1.0,
+    has_touch: bool = False,
+    is_mobile: bool = False,
+) -> BrowserContext:
+    """Creates a secondary BrowserContext wired to the SmokeSession's error/hermetic guards."""
+    ctx = smoke.browser.new_context(
+        viewport=viewport or {"width": 1440, "height": 900},
+        device_scale_factor=device_scale_factor,
+        has_touch=has_touch,
+        is_mobile=is_mobile,
+    )
+    ctx.on("console", smoke.on_console)
+    ctx.on("weberror", lambda err: smoke.page_errors.append(f"weberror: {err.error}"))
+    if smoke.skip_vm:
+        install_hermetic_route(ctx, smoke.url, smoke.blocked_external)
+    return ctx
+
+
 def ensure_filebrowser_open(lab: Frame) -> None:
     """Idempotently opens the JupyterLab File Browser sidebar without toggling it closed."""
     if lab.locator(".jp-FileBrowser:visible").count() == 0:
