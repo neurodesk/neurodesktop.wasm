@@ -198,6 +198,7 @@ export interface BridgeSavedArchive {
   etag: string;
   url: string;
   corrupt: boolean;
+  phase?: "complete" | "corrupt" | "unverified" | "partial-resumable" | "partial-restart";
   error?: string;
 }
 

@@ -15,6 +15,11 @@ export interface SessionsBridgeDeps {
   normalizePath: (path: string) => string;
   activeKernels: Set<PythonKernel>;
   activeTerminals: Set<Pty>;
+  /** Optional seam for unit tests to inject PythonKernel and prelude builder. */
+  loadKernelModules?: (build: string) => Promise<{
+    PythonKernel: Pick<typeof PythonKernel, "start">;
+    prelude: string;
+  }>;
 }
 
 /**
@@ -46,10 +51,12 @@ export function createSessionsBridge(deps: SessionsBridgeDeps) {
       if (deps.getCurrentRuntime() !== run) {
         throw new Error("Container runtime was stopped during kernel startup.");
       }
-      const [{ PythonKernel }, prelude] = await Promise.all([
-        import("../container/kernel.ts"),
-        import("./runtime-host.ts").then(({ buildKernelPrelude }) => buildKernelPrelude(build)),
-      ]);
+      const { PythonKernel, prelude } = deps.loadKernelModules
+        ? await deps.loadKernelModules(build)
+        : await Promise.all([
+            import("../container/kernel.ts"),
+            import("./runtime-host.ts").then(({ buildKernelPrelude }) => buildKernelPrelude(build)),
+          ]).then(([{ PythonKernel: PK }, p]) => ({ PythonKernel: PK, prelude: p }));
       if (deps.getCurrentRuntime() !== run) {
         throw new Error("Container runtime was stopped during kernel startup.");
       }

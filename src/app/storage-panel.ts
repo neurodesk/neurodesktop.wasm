@@ -24,13 +24,20 @@ export interface StoragePanelHost {
   closeTabsUnderPath: (path: string) => void;
   refreshWorkspace: () => Promise<void>;
   errorText: (error: unknown) => string;
+  /** Optional seam for unit tests to inject storage summary / prune helpers without IDB/Caches. */
+  loadStorageSummaryModule?: () => Promise<typeof import("../storage/storage-summary.ts")>;
+  /** Optional seam for unit tests to inject CVMFS budget persistence without browser localStorage. */
+  loadCacheModule?: () => Promise<Pick<typeof import("../cvmfs/cache.ts"), "setCvmfsBudgetPreset">>;
+  /** Optional seam for unit tests to inject workspace usage helpers. */
+  loadWorkspaceUsageModule?: () => Promise<typeof import("../storage/workspace-usage.ts")>;
 }
 
 export interface StoragePanelController {
   syncPersistUi: () => void;
   updateSaveArchiveButton: () => void;
-  refreshStoragePopover: () => Promise<void>;
+  refreshStoragePopover: (force?: boolean) => Promise<void>;
   setStorageNote: (text: string) => void;
+  attachArchiveLibrary: (lib: ArchiveLibrary) => void;
 }
 
 const $ = <T extends HTMLElement>(selector: string) => document.querySelector<T>(selector)!;
@@ -75,7 +82,32 @@ export function mountStorageAndDiagnosticsPanel(host: StoragePanelHost): Storage
   let lastDiagnosticsReport: SanitizedDiagnosticsReport | undefined;
   let lastSavedBudgetPreset: CacheBudgetPreset = (cvmfsBudgetSelect.value as CacheBudgetPreset) || "auto";
   const pendingSaveAborts = new Map<string, AbortController>();
-  const savedRowButtons = new Map<string, HTMLButtonElement>();
+  const savedRowButtons = new Map<string, { actionBtn?: HTMLButtonElement; deleteBtn: HTMLButtonElement; idleLabel: string }>();
+  const rowRefreshRequested = new Set<string>();
+  let attachedArchiveLibrary: ArchiveLibrary | undefined;
+  let unsubscribeArchiveLibrary: (() => void) | undefined;
+
+  function attachArchiveLibrary(lib: ArchiveLibrary): void {
+    if (attachedArchiveLibrary === lib) return;
+    unsubscribeArchiveLibrary?.();
+    attachedArchiveLibrary = lib;
+    unsubscribeArchiveLibrary = lib.subscribe((ev) => {
+      updateSaveArchiveButton();
+      const panelOwns = !ev.remote && pendingSaveAborts.has(ev.build);
+      if (panelOwns || !storageMenu.open) return;
+      const isTerminal = ev.state === "complete" || ev.state === "cancelled" || ev.state === "error";
+      if (isTerminal) {
+        rowRefreshRequested.delete(ev.build);
+        void refreshStoragePopover(true);
+      } else if (!savedRowButtons.has(ev.build) && !rowRefreshRequested.has(ev.build)) {
+        rowRefreshRequested.add(ev.build);
+        void refreshStoragePopover(true);
+      }
+    });
+  }
+
+  const initialArchiveLib = host.peekArchiveLibrary();
+  if (initialArchiveLib) attachArchiveLibrary(initialArchiveLib);
 
   function setStorageNote(text: string): void {
     storageNoteEl.textContent = text;
@@ -218,11 +250,22 @@ export function mountStorageAndDiagnosticsPanel(host: StoragePanelHost): Storage
 
   function syncSavedRowButtons(): void {
     const lib = host.peekArchiveLibrary();
-    for (const [build, btn] of savedRowButtons) {
-      const active = pendingSaveAborts.has(build) || (lib?.isSaving(build) ?? false);
+    const canDelete = lib?.canDelete() ?? false;
+    for (const [build, row] of savedRowButtons) {
+      const localActive = pendingSaveAborts.has(build) || (lib?.isSaving(build) ?? false);
+      const remoteActive = lib?.isSavingRemotely(build) ?? false;
       const verifying = isBuildVerifying(build, lib);
-      btn.disabled = verifying;
-      btn.textContent = verifying ? "Verifying…" : active ? "Cancel" : "Resume";
+      if (row.actionBtn) {
+        row.actionBtn.disabled = verifying || remoteActive;
+        row.actionBtn.textContent = remoteActive
+          ? "Saving in other tab…"
+          : verifying
+            ? "Verifying…"
+            : localActive
+              ? "Cancel"
+              : row.idleLabel;
+      }
+      row.deleteBtn.disabled = !canDelete || localActive || remoteActive;
     }
   }
 
@@ -232,6 +275,7 @@ export function mountStorageAndDiagnosticsPanel(host: StoragePanelHost): Storage
   ): void {
     storageSavedListEl.replaceChildren();
     savedRowButtons.clear();
+    rowRefreshRequested.clear();
     if (entries.length === 0) {
       const empty = document.createElement("div");
       empty.className = "muted";
@@ -249,25 +293,45 @@ export function mountStorageAndDiagnosticsPanel(host: StoragePanelHost): Storage
       name.textContent = entry.build;
       const meta = document.createElement("span");
       meta.className = "muted";
-      const statusLabel = entry.corrupt
-        ? `corrupt${entry.error ? `: ${entry.error}` : ""}`
-        : entry.complete
-          ? `saved · ${formatSize(entry.bytesOnDisk)}`
-          : `partial · ${formatSize(entry.bytesOnDisk)}${entry.expectedBytes > 0 ? ` / ${formatSize(entry.expectedBytes)}` : ""}`;
+      const remoteProg = archiveLibrary.remoteProgress(entry.build);
+      const remoteActive = archiveLibrary.isSavingRemotely(entry.build);
+      const remotePct =
+        remoteProg && remoteProg.total > 0
+          ? ` (${Math.min(100, Math.round((remoteProg.done / remoteProg.total) * 100))}%)`
+          : "";
+      const statusLabel = remoteActive
+        ? `saving in another tab…${remotePct}`
+        : entry.corrupt
+          ? `corrupt${entry.error ? `: ${entry.error}` : ""}`
+          : entry.complete
+            ? `saved · ${formatSize(entry.bytesOnDisk)}`
+            : entry.phase === "unverified"
+              ? `downloaded · verification pending (${formatSize(entry.bytesOnDisk)})`
+              : `partial · ${formatSize(entry.bytesOnDisk)}${entry.expectedBytes > 0 ? ` / ${formatSize(entry.expectedBytes)}` : ""}`;
       meta.textContent = ` (${statusLabel})`;
       info.append(name, meta);
 
       const actions = document.createElement("span");
       actions.className = "storage-saved-actions";
+      const idleLabel = entry.phase === "unverified" ? "Verify" : "Resume";
+      let actionBtn: HTMLButtonElement | undefined;
       if (!entry.complete && !entry.corrupt && isValidArchiveBuildId(entry.build)) {
         const resumeBtn = document.createElement("button");
         resumeBtn.type = "button";
         const active = pendingSaveAborts.has(entry.build) || archiveLibrary.isSaving(entry.build);
         const verifying = isBuildVerifying(entry.build, archiveLibrary);
-        resumeBtn.disabled = verifying;
-        resumeBtn.textContent = verifying ? "Verifying…" : active ? "Cancel" : "Resume";
+        resumeBtn.disabled = verifying || remoteActive;
+        resumeBtn.textContent = remoteActive
+          ? "Saving in other tab…"
+          : verifying
+            ? "Verifying…"
+            : active
+              ? "Cancel"
+              : idleLabel;
         resumeBtn.addEventListener("click", () => {
-          if (resumeBtn.disabled || isBuildVerifying(entry.build, archiveLibrary)) return;
+          if (resumeBtn.disabled || isBuildVerifying(entry.build, archiveLibrary) || archiveLibrary.isSavingRemotely(entry.build)) {
+            return;
+          }
           const pendingAc = pendingSaveAborts.get(entry.build);
           if (pendingAc) {
             pendingAc.abort(new DOMException("Aborted", "AbortError"));
@@ -282,13 +346,14 @@ export function mountStorageAndDiagnosticsPanel(host: StoragePanelHost): Storage
             void startLocalArchiveSave(entry.build);
           }
         });
-        savedRowButtons.set(entry.build, resumeBtn);
+        actionBtn = resumeBtn;
         actions.append(resumeBtn);
       }
       const delBtn = document.createElement("button");
       delBtn.type = "button";
       delBtn.textContent = "Delete";
-      delBtn.disabled = !canDelete;
+      const localActive = pendingSaveAborts.has(entry.build) || archiveLibrary.isSaving(entry.build);
+      delBtn.disabled = !canDelete || localActive || remoteActive;
       if (!canDelete) delBtn.title = "Deletion requires Web Locks support.";
       delBtn.addEventListener("click", () => {
         void (async () => {
@@ -303,9 +368,10 @@ export function mountStorageAndDiagnosticsPanel(host: StoragePanelHost): Storage
           }
           const res = await archiveLibrary.removeBuild(entry.build);
           setStorageNote(res.ok ? `Deleted saved image ${entry.build}.` : res.error);
-          await refreshStoragePopover();
+          await refreshStoragePopover(true);
         })();
       });
+      savedRowButtons.set(entry.build, { actionBtn, deleteBtn: delBtn, idleLabel });
       actions.append(delBtn);
       row.append(info, actions);
       storageSavedListEl.append(row);
@@ -323,11 +389,22 @@ export function mountStorageAndDiagnosticsPanel(host: StoragePanelHost): Storage
     saveArchiveBtn.hidden = false;
     const lib = host.peekArchiveLibrary();
     const active = pendingSaveAborts.has(build) || (lib?.isSaving(build) ?? false);
-    const prog = lib?.activeProgress(build);
+    const remoteActive = !active && (lib?.isSavingRemotely(build) ?? false);
+    const prog = active ? lib?.activeProgress(build) : remoteActive ? lib?.remoteProgress(build) : lib?.activeProgress(build);
     const verifying = isBuildVerifying(build, lib);
-    saveArchiveBtn.disabled = verifying;
-    saveArchiveBtn.textContent = verifying ? "Verifying…" : active ? "Cancel save" : "Save locally";
-    if (active && prog) {
+    saveArchiveBtn.disabled = verifying || remoteActive;
+    saveArchiveBtn.textContent = remoteActive
+      ? "Saving in other tab…"
+      : verifying
+        ? "Verifying…"
+        : active
+          ? "Cancel save"
+          : "Save locally";
+    if (remoteActive && prog) {
+      const pct = prog.total > 0 ? ` (${Math.min(100, Math.round((prog.done / prog.total) * 100))}%)` : "";
+      saveArchiveProgressEl.textContent = `Saving ${build} in another tab…${pct}`;
+      saveArchiveProgressEl.hidden = false;
+    } else if (active && prog) {
       const pct = prog.total > 0 ? ` (${Math.min(100, Math.round((prog.done / prog.total) * 100))}%)` : "";
       saveArchiveProgressEl.textContent =
         prog.state === "verifying"
@@ -357,37 +434,25 @@ export function mountStorageAndDiagnosticsPanel(host: StoragePanelHost): Storage
     updateSaveArchiveButton();
     try {
       const archiveLibrary = await host.getArchiveLibrary();
+      attachArchiveLibrary(archiveLibrary);
       if (ac.signal.aborted) {
         throw new DOMException("Aborted", "AbortError");
       }
-      await archiveLibrary.saveBuild(
-        build,
-        () => {
-          updateSaveArchiveButton();
-        },
-        { signal: ac.signal },
-      );
+      await archiveLibrary.saveBuild(build, undefined, { signal: ac.signal });
       void host.getRuntime()?.warmOfflineBuild(build).catch(() => {});
       setStorageNote(`Saved ${build} locally. Used automatically when this build is next prepared.`);
       await refreshStoragePopover(true);
     } catch (err) {
       if (err instanceof DOMException && err.name === "AbortError") {
         const saved = (await host.peekArchiveLibrary()?.listSaved().catch(() => [])) ?? [];
-        const resumable = saved.some(
-          (s) =>
-            s.build === build &&
-            !s.complete &&
-            !s.corrupt &&
-            Boolean(s.etag) &&
-            s.bytesOnDisk > 0 &&
-            s.expectedBytes > 0 &&
-            s.bytesOnDisk < s.expectedBytes,
-        );
-        setStorageNote(
-          resumable
-            ? `Cancelled saving ${build}. Partial download can be resumed.`
-            : `Cancelled saving ${build}.`,
-        );
+        const entry = saved.find((s) => s.build === build);
+        if (entry?.phase === "unverified") {
+          setStorageNote(`Cancelled verifying ${build}. Download is complete — verification resumes without re-downloading.`);
+        } else if (entry?.phase === "partial-resumable") {
+          setStorageNote(`Cancelled saving ${build}. Partial download can be resumed.`);
+        } else {
+          setStorageNote(`Cancelled saving ${build}.`);
+        }
       } else {
         setStorageNote(`Save ${build} failed: ${errorText(err)}`);
       }
@@ -419,6 +484,10 @@ export function mountStorageAndDiagnosticsPanel(host: StoragePanelHost): Storage
     void startLocalArchiveSave(selectedBuild);
   });
 
+  const loadSummary = () => host.loadStorageSummaryModule?.() ?? import("../storage/storage-summary.ts");
+  const loadCache = () => host.loadCacheModule?.() ?? import("../cvmfs/cache.ts");
+  const loadUsage = () => host.loadWorkspaceUsageModule?.() ?? import("../storage/workspace-usage.ts");
+
   async function refreshStoragePopover(force = false): Promise<void> {
     if (storageRefreshPromise && !force) return storageRefreshPromise;
     const refreshGen = ++storageRefreshGen;
@@ -426,11 +495,12 @@ export function mountStorageAndDiagnosticsPanel(host: StoragePanelHost): Storage
     const run = (async () => {
       try {
         const [{ getStorageSummary }, { repository }, usageMod, archiveLibrary] = await Promise.all([
-          import("../storage/storage-summary.ts"),
+          loadSummary(),
           import("../repository.ts"),
-          import("../storage/workspace-usage.ts"),
+          loadUsage(),
           host.getArchiveLibrary(),
         ]);
+        attachArchiveLibrary(archiveLibrary);
         const [info, saved] = await Promise.all([
           getStorageSummary(repository, opfs, host.getActiveDiskCache()),
           archiveLibrary.listSaved().catch(() => []),
@@ -580,8 +650,8 @@ export function mountStorageAndDiagnosticsPanel(host: StoragePanelHost): Storage
     void (async () => {
       try {
         const [{ setCvmfsBudgetPreset }, { pruneCvmfsDiskCache }, { repository }] = await Promise.all([
-          import("../cvmfs/cache.ts"),
-          import("../storage/storage-summary.ts"),
+          loadCache(),
+          loadSummary(),
           import("../repository.ts"),
         ]);
         setCvmfsBudgetPreset(preset);
@@ -740,5 +810,6 @@ export function mountStorageAndDiagnosticsPanel(host: StoragePanelHost): Storage
     updateSaveArchiveButton,
     refreshStoragePopover,
     setStorageNote,
+    attachArchiveLibrary,
   };
 }

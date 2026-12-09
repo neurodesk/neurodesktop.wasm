@@ -6,8 +6,16 @@ import { fileArchive, systemPartition, type RemoteArchive } from "./image.ts";
 
 export { isValidArchiveBuildId };
 
+export type SavedArchivePhase =
+  | "complete"
+  | "corrupt"
+  | "unverified"
+  | "partial-resumable"
+  | "partial-restart";
+
 export interface ArchiveRecord {
   url: string;
+  resolvedUrl?: string;
   etag: string;
   size: number;
   complete: boolean;
@@ -23,6 +31,7 @@ export interface SavedArchiveEntry {
   etag: string;
   url: string;
   corrupt: boolean;
+  phase: SavedArchivePhase;
   error?: string;
 }
 
@@ -132,6 +141,32 @@ async function record(dir: FileSystemDirectoryHandle, data: ArchiveRecord, signa
   await w.close();
 }
 
+function isStrongEtagValue(etag: string | null | undefined): etag is string {
+  if (!etag) return false;
+  const trimmed = etag.trim();
+  return trimmed.length > 0 && !trimmed.startsWith("W/") && !trimmed.startsWith("w/");
+}
+
+function classifySavedPhase(params: {
+  complete: boolean;
+  corrupt: boolean;
+  bytesOnDisk: number;
+  expectedBytes: number;
+  etag: string;
+  resolvedUrl?: string;
+}): SavedArchivePhase {
+  if (params.corrupt) return "corrupt";
+  if (params.complete) return "complete";
+  const hasProof =
+    isStrongEtagValue(params.etag) &&
+    (params.etag.startsWith("sha256:") || Boolean(params.resolvedUrl));
+  if (hasProof && params.expectedBytes > 0) {
+    if (params.bytesOnDisk === params.expectedBytes) return "unverified";
+    if (params.bytesOnDisk > 0 && params.bytesOnDisk < params.expectedBytes) return "partial-resumable";
+  }
+  return "partial-restart";
+}
+
 function isQuotaError(err: unknown): boolean {
   return (
     (err instanceof DOMException && (err.name === "QuotaExceededError" || err.name === "NS_ERROR_DOM_QUOTA_REACHED")) ||
@@ -200,6 +235,7 @@ export class ArchiveStorage {
             etag: state?.etag ?? "",
             url: state?.url ?? "",
             corrupt: true,
+            phase: "corrupt",
             error: stateErr ?? "Missing archive state.json metadata",
           });
           continue;
@@ -208,15 +244,24 @@ export class ArchiveStorage {
         etag = typeof state.etag === "string" ? state.etag : "";
         url = typeof state.url === "string" ? state.url : "";
         const sizeMismatch = Boolean(state.complete) && bytesOnDisk !== expectedBytes;
+        const complete = Boolean(state.complete) && !sizeMismatch;
         entries.push({
           build,
-          complete: Boolean(state.complete) && !sizeMismatch,
-          enabled: Boolean(state.enabled) && Boolean(state.complete) && !sizeMismatch,
+          complete,
+          enabled: Boolean(state.enabled) && complete,
           bytesOnDisk,
           expectedBytes,
           etag,
           url,
           corrupt: sizeMismatch,
+          phase: classifySavedPhase({
+            complete,
+            corrupt: sizeMismatch,
+            bytesOnDisk,
+            expectedBytes,
+            etag,
+            resolvedUrl: state.resolvedUrl,
+          }),
           error: sizeMismatch
             ? `Size mismatch on disk (${bytesOnDisk.toLocaleString()} vs ${expectedBytes.toLocaleString()} bytes)`
             : undefined,
@@ -231,6 +276,7 @@ export class ArchiveStorage {
           etag,
           url,
           corrupt: true,
+          phase: "corrupt",
           error: err instanceof Error ? err.message : String(err),
         });
       }
@@ -296,6 +342,124 @@ export class ArchiveStorage {
     return locked.value;
   }
 
+  private async adoptDownloaded(params: {
+    dir: FileSystemDirectoryHandle;
+    state: ArchiveRecord;
+    existing: File;
+    source: ArchiveSource;
+    pinned?: RemoteArchive;
+    url: string;
+    signal: AbortSignal;
+    progress: (n: number, total: number) => void;
+    enableOnComplete: boolean;
+  }): Promise<"adopted" | "invalid" | "not-applicable"> {
+    const { dir, state, existing, source, pinned, url, signal, progress, enableOnComplete } = params;
+    signal.throwIfAborted();
+
+    let validator: { size: number; etag: string; digest?: string; resolvedUrl?: string } | undefined;
+    if (pinned) {
+      validator = {
+        size: pinned.size,
+        etag: pinned.etag,
+        digest: pinned.source.manifest?.digest,
+        resolvedUrl: pinned.source.resolvedUrl ?? pinned.source.key,
+      };
+    } else if (source.manifest) {
+      validator = {
+        size: source.manifest.size,
+        etag: source.manifest.digest,
+        digest: source.manifest.digest,
+        resolvedUrl: source.key,
+      };
+    } else if (
+      state.url === url &&
+      isStrongEtagValue(state.etag) &&
+      Boolean(state.resolvedUrl) &&
+      state.size === existing.size
+    ) {
+      const lastByte = existing.size - 1;
+      const probed = await source.fetch(`bytes=${lastByte}-${lastByte}`, signal);
+      try {
+        const range = /^bytes (\d+)-(\d+)\/(\d+)$/.exec(probed.response.headers.get("Content-Range") ?? "");
+        const probeEtag = probed.response.headers.get("ETag");
+        if (
+          probed.response.status !== 206 ||
+          !range ||
+          Number(range[1]) !== lastByte ||
+          Number(range[2]) !== lastByte ||
+          Number(range[3]) !== existing.size ||
+          !isStrongEtagValue(probeEtag) ||
+          probed.resolvedUrl !== state.resolvedUrl
+        ) {
+          return "not-applicable";
+        }
+        validator = {
+          size: existing.size,
+          etag: probeEtag,
+          resolvedUrl: probed.resolvedUrl,
+        };
+      } finally {
+        await probed.response.body?.cancel().catch(() => {});
+      }
+    }
+
+    if (!validator || !Number.isSafeInteger(validator.size) || validator.size <= 0) {
+      return "not-applicable";
+    }
+    const ruleA = Boolean(validator.digest) && existing.size === validator.size;
+    const ruleB =
+      !validator.digest &&
+      state.url === url &&
+      Boolean(state.resolvedUrl) &&
+      validator.resolvedUrl === state.resolvedUrl &&
+      state.etag === validator.etag &&
+      state.size === validator.size &&
+      existing.size === validator.size;
+    if (!ruleA && !ruleB) {
+      return "not-applicable";
+    }
+
+    progress(validator.size, validator.size);
+    if (ruleA) {
+      const hash = sha256.create();
+      const reader = existing.stream().getReader();
+      try {
+        for (;;) {
+          signal.throwIfAborted();
+          const { done, value } = await reader.read();
+          if (done) break;
+          hash.update(value);
+        }
+      } finally {
+        reader.releaseLock();
+      }
+      if ("sha256:" + bytesToHex(hash.digest()) !== validator.digest) {
+        return "invalid";
+      }
+    }
+    signal.throwIfAborted();
+    try {
+      await systemPartition(fileArchive(existing));
+    } catch (err) {
+      if (signal.aborted) throw err;
+      return "invalid";
+    }
+    signal.throwIfAborted();
+    await record(
+      dir,
+      {
+        url,
+        resolvedUrl: validator.resolvedUrl,
+        etag: validator.etag,
+        size: validator.size,
+        complete: true,
+        enabled: enableOnComplete,
+      },
+      signal,
+    );
+    return "adopted";
+  }
+
   async save(
     build: string,
     source: ArchiveSource,
@@ -323,20 +487,56 @@ export class ArchiveStorage {
       const handle = await dir.getFileHandle("image.simg", { create: true });
       const existing = await handle.getFile();
       if (state?.complete && state.size === existing.size) {
-        if (pinned && (state.url !== url || state.etag !== pinned.etag || pinned.size !== existing.size)) {
+        if (
+          pinned &&
+          (state.url !== url ||
+            state.etag !== pinned.etag ||
+            pinned.size !== existing.size ||
+            (state.resolvedUrl && pinned.source.resolvedUrl && state.resolvedUrl !== pinned.source.resolvedUrl))
+        ) {
           throw new Error("A different copy is already saved. Delete the saved copy or switch to CVMFS first.");
         }
+        signal.throwIfAborted();
         if (enableOnComplete && !state.enabled) {
-          await record(dir, { ...state, enabled: true });
+          await record(dir, { ...state, enabled: true }, signal);
         }
         progress(existing.size, existing.size);
         return existing;
       }
-      let offset = !file && state?.url === url && state.etag && existing.size < state.size ? existing.size : 0;
+
+      if (!file && state && !state.complete && existing.size > 0) {
+        const outcome = await this.adoptDownloaded({
+          dir,
+          state,
+          existing,
+          source,
+          pinned,
+          url,
+          signal,
+          progress,
+          enableOnComplete,
+        });
+        if (outcome === "adopted") return existing;
+        if (outcome === "invalid") {
+          state = { ...state, etag: "", resolvedUrl: undefined };
+          await record(dir, state);
+          progress(0, state.size);
+        }
+      }
+
+      let offset =
+        !file &&
+        state?.url === url &&
+        isStrongEtagValue(state.etag) &&
+        (state.etag.startsWith("sha256:") || Boolean(state.resolvedUrl)) &&
+        existing.size < state.size
+          ? existing.size
+          : 0;
       let stream: ReadableStream<Uint8Array>;
       let size: number;
       let etag: string;
       let digest: string | undefined;
+      let resolvedUrl: string | undefined;
       if (file) {
         await systemPartition(fileArchive(file));
         size = file.size;
@@ -346,11 +546,18 @@ export class ArchiveStorage {
         size = pinned.size;
         etag = pinned.etag;
         digest = pinned.source.manifest?.digest;
-        if (state?.etag !== etag || state.size !== size) offset = 0;
+        resolvedUrl = pinned.source.resolvedUrl ?? pinned.source.key;
+        if (state?.etag !== etag || state.size !== size || (!digest && state.resolvedUrl !== resolvedUrl)) {
+          offset = 0;
+        }
         stream = pinned.streamFrom(offset, signal);
       } else {
-        const { response, manifest } = await source.fetch(offset ? `bytes=${offset}-` : undefined, signal);
+        const { response, manifest, resolvedUrl: fetchedUrl } = await source.fetch(
+          offset ? `bytes=${offset}-` : undefined,
+          signal,
+        );
         digest = manifest?.digest;
+        resolvedUrl = fetchedUrl;
         const range = /^bytes (\d+)-(\d+)\/(\d+)$/.exec(response.headers.get("Content-Range") ?? "");
         etag = digest ?? response.headers.get("ETag") ?? "";
         size = Number(manifest?.size ?? range?.[3] ?? response.headers.get("Content-Length"));
@@ -365,11 +572,14 @@ export class ArchiveStorage {
               offset &&
               ((range && Number(range[1]) === offset && Number(range[2]) === size - 1) || (manifest && !range)) &&
               state?.size === size &&
-              state.etag === etag)
+              state.etag === etag &&
+              (Boolean(digest) || state.resolvedUrl === resolvedUrl))
           )
         ) {
           await response.body?.cancel();
-          if (offset && response.ok && state) await record(dir, { ...state, etag: "" });
+          if (offset && response.ok && state) {
+            await record(dir, { ...state, etag: "", resolvedUrl: undefined });
+          }
           throw new Error("The mirror returned an incomplete or changed archive. Retry or select another mirror.");
         }
         stream = response.body;
@@ -394,7 +604,14 @@ export class ArchiveStorage {
         }
       }
 
-      state = { url, etag: etag.startsWith("W/") ? "" : etag, size, complete: false, enabled: false };
+      state = {
+        url,
+        resolvedUrl,
+        etag: isStrongEtagValue(etag) ? etag : "",
+        size,
+        complete: false,
+        enabled: false,
+      };
       // Discard an obsolete prefix before advertising the new validator.
       // A tab closed between metadata and data writes must never mix versions.
       if (!offset && existing.size) {
@@ -438,8 +655,16 @@ export class ArchiveStorage {
         await writer.close();
       } catch (error) {
         await reader.cancel().catch(() => {});
-        if (state.etag && !file) await writer.close().catch(() => {});
-        else await writer.abort().catch(() => {});
+        const msg = error instanceof Error ? error.message : String(error);
+        const integrityFailure = /failed its SHA-256 check|exceeded its advertised length/i.test(msg);
+        if (integrityFailure) {
+          await writer.abort().catch(() => {});
+          await record(dir, { ...state, etag: "", resolvedUrl: undefined }).catch(() => {});
+        } else if (state.etag && !file) {
+          await writer.close().catch(() => {});
+        } else {
+          await writer.abort().catch(() => {});
+        }
         if (isQuotaError(error)) {
           throw new Error(
             "Browser storage quota exceeded while saving archive. Clear caches or delete unused saved images, then resume.",
@@ -452,7 +677,14 @@ export class ArchiveStorage {
       signal.throwIfAborted();
       const saved = await handle.getFile();
       signal.throwIfAborted();
-      await systemPartition(fileArchive(saved));
+      try {
+        await systemPartition(fileArchive(saved));
+      } catch (err) {
+        if (!signal.aborted) {
+          await record(dir, { ...state, etag: "", resolvedUrl: undefined }).catch(() => {});
+        }
+        throw err;
+      }
       signal.throwIfAborted();
       // Commit completion and enablement atomically before releasing the exclusive lock.
       await record(dir, { ...state, complete: true, enabled: enableOnComplete }, signal);

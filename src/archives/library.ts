@@ -14,7 +14,12 @@ export interface ArchiveSaveProgress {
   total: number;
   state: "starting" | "downloading" | "verifying" | "complete" | "cancelled" | "error";
   error?: string;
+  /** True when the event originated from a sibling tab over BroadcastChannel. */
+  remote?: boolean;
 }
+
+const ARCHIVE_PROGRESS_CHANNEL = "neurodesk-archive-progress-v1";
+let nextTabSeq = 1;
 
 /**
  * Shared headless archive manager used by JupyterLite, Containers, and VS Code
@@ -22,14 +27,47 @@ export interface ArchiveSaveProgress {
  * images, cancelling in-flight downloads, and lock-safe deletion.
  */
 export class ArchiveLibrary {
+  private readonly tabId = `nd-arch-${Date.now()}-${nextTabSeq++}-${Math.random().toString(36).slice(2, 8)}`;
   private readonly active = new Map<string, AbortController>();
   private readonly progressMap = new Map<string, ArchiveSaveProgress>();
+  private readonly remoteProgressMap = new Map<string, ArchiveSaveProgress>();
   private readonly listeners = new Set<(event: ArchiveSaveProgress) => void>();
   private readonly openStorage?: () => Promise<ArchiveStorage | undefined>;
   private storagePromise?: Promise<ArchiveStorage | undefined>;
+  private channel?: BroadcastChannel;
+  private disposed = false;
 
   constructor(openStorage?: () => Promise<ArchiveStorage | undefined>) {
     this.openStorage = openStorage;
+  }
+
+  private ensureChannel(): void {
+    if (this.disposed || this.channel || typeof BroadcastChannel === "undefined") return;
+    try {
+      const ch = new BroadcastChannel(ARCHIVE_PROGRESS_CHANNEL);
+      ch.onmessage = (ev) => {
+        if (this.disposed) return;
+        const msg = ev.data as { v?: number; sender?: string; event?: ArchiveSaveProgress } | undefined;
+        if (!msg || msg.v !== 1 || msg.sender === this.tabId || !msg.event || typeof msg.event.build !== "string") {
+          return;
+        }
+        const incoming: ArchiveSaveProgress = { ...msg.event, remote: true };
+        if (incoming.state === "complete" || incoming.state === "cancelled" || incoming.state === "error") {
+          this.remoteProgressMap.delete(incoming.build);
+        } else {
+          this.remoteProgressMap.set(incoming.build, incoming);
+        }
+        for (const listener of [...this.listeners]) {
+          try {
+            listener(incoming);
+          } catch {}
+        }
+      };
+      (ch as unknown as { unref?: () => void }).unref?.();
+      this.channel = ch;
+    } catch {
+      this.channel = undefined;
+    }
   }
 
   private getStorage(): Promise<ArchiveStorage | undefined> {
@@ -53,20 +91,47 @@ export class ArchiveLibrary {
     return this.active.has(build);
   }
 
+  isSavingRemotely(build: string): boolean {
+    const remote = this.remoteProgressMap.get(build);
+    return Boolean(remote && (remote.state === "starting" || remote.state === "downloading" || remote.state === "verifying"));
+  }
+
+  remoteProgress(build: string): ArchiveSaveProgress | undefined {
+    return this.remoteProgressMap.get(build);
+  }
+
   activeProgress(build: string): ArchiveSaveProgress | undefined {
     return this.progressMap.get(build);
   }
 
   subscribe(listener: (event: ArchiveSaveProgress) => void): () => void {
+    this.ensureChannel();
     this.listeners.add(listener);
     return () => {
       this.listeners.delete(listener);
     };
   }
 
+  dispose(): void {
+    this.disposed = true;
+    this.listeners.clear();
+    this.remoteProgressMap.clear();
+    if (this.channel) {
+      try {
+        this.channel.close();
+      } catch {}
+      this.channel = undefined;
+    }
+  }
+
   private emit(event: ArchiveSaveProgress): void {
     this.progressMap.set(event.build, event);
-    for (const listener of this.listeners) {
+    if (this.channel && !this.disposed) {
+      try {
+        this.channel.postMessage({ v: 1, sender: this.tabId, event });
+      } catch {}
+    }
+    for (const listener of [...this.listeners]) {
       try {
         listener(event);
       } catch {}
@@ -104,6 +169,7 @@ export class ArchiveLibrary {
     }
     // Register in `this.active` synchronously BEFORE awaiting OPFS storage so Cancel Save
     // works immediately even while `getStorage()` is still initializing.
+    this.ensureChannel();
     this.active.set(build, controller);
 
     const publish = (ev: ArchiveSaveProgress) => {
@@ -148,13 +214,15 @@ export class ArchiveLibrary {
             controller.signal,
             (done, total) => {
               const now = performance.now();
-              if (done < total && now - lastEmit < 160) return;
-              lastEmit = now;
+              const isVerifying = total > 0 && done >= total;
+              if (!isVerifying && now - lastEmit < 160) return;
+              // Reset throttle after verifying so a fallback downloading event is never dropped.
+              lastEmit = isVerifying ? -Infinity : now;
               publish({
                 build,
                 done,
                 total,
-                state: total > 0 && done >= total ? "verifying" : "downloading",
+                state: isVerifying ? "verifying" : "downloading",
               });
             },
             undefined,
@@ -174,9 +242,13 @@ export class ArchiveLibrary {
       if (!saved) {
         throw lastError ?? new Error(`Could not download archive for ${build}.`);
       }
+      // Clear active ownership BEFORE publishing terminal progress so subscribers querying
+      // `isSaving(build)` immediately observe the settled state.
+      this.active.delete(build);
       publish({ build, done: saved.size, total: saved.size, state: "complete" });
       return { build, size: saved.size };
     } catch (err) {
+      this.active.delete(build);
       if (controller.signal.aborted) {
         try {
           publish({ build, done: this.progressMap.get(build)?.done ?? 0, total: this.progressMap.get(build)?.total ?? 0, state: "cancelled" });

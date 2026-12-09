@@ -54,6 +54,9 @@ export class ArchiveSource {
       this.alternate = archiveHost + "temporary-builds-new/" + name;
     }
   }
+  get resolvedUrl(): string | undefined {
+    return this.resolved;
+  }
   async fetch(range: string | undefined, signal: AbortSignal) {
     const init: RequestInit = { credentials: "omit", cache: "no-store", headers: range ? { Range: range } : {}, signal };
     let url = this.resolved ?? this.key;
@@ -64,7 +67,8 @@ export class ArchiveSource {
       url = this.alternate;
       response = await this.fetcher(url, init);
     }
-    if (response.ok) this.resolved = url;
-    return { response, manifest: this.manifest };
+    const effectiveUrl = response.url || url;
+    if (response.ok) this.resolved = effectiveUrl;
+    return { response, manifest: this.manifest, resolvedUrl: effectiveUrl };
   }
 }

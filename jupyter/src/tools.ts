@@ -616,6 +616,8 @@ class NeurodeskToolsPanel extends Widget {
         meta.textContent = `corrupt (${formatBytes(entry.bytesOnDisk)})${entry.error ? ` · ${entry.error}` : ""}`;
       } else if (entry.complete) {
         meta.textContent = `saved locally · ${formatBytes(entry.bytesOnDisk)}`;
+      } else if (entry.phase === "unverified") {
+        meta.textContent = `downloaded · verification pending (${formatBytes(entry.bytesOnDisk)})`;
       } else {
         meta.textContent = `partial · ${formatBytes(entry.bytesOnDisk)}${entry.expectedBytes > 0 ? ` / ${formatBytes(entry.expectedBytes)}` : ""}`;
       }
@@ -628,7 +630,9 @@ class NeurodeskToolsPanel extends Widget {
         const resumeBtn = document.createElement("button");
         resumeBtn.type = "button";
         resumeBtn.style.cssText = BTN_CSS;
-        resumeBtn.textContent = isSaving ? "Cancel" : "Resume";
+        const verifying = activeProg?.state === "verifying";
+        resumeBtn.disabled = verifying;
+        resumeBtn.textContent = verifying ? "Verifying…" : isSaving ? "Cancel" : entry.phase === "unverified" ? "Verify" : "Resume";
         resumeBtn.addEventListener("click", () => {
           if (this._activeArchiveSaves.has(entry.build)) {
             getBridge().cancelArchiveSave(entry.build);

@@ -76,6 +76,7 @@ function getArchiveLibrary(): Promise<ArchiveLibrary> {
     archiveLibraryLoading = import("../archives/library.ts")
       .then(({ ArchiveLibrary }) => {
         archiveLibraryInstance = new ArchiveLibrary();
+        storagePanel?.attachArchiveLibrary(archiveLibraryInstance);
         return archiveLibraryInstance;
       })
       .catch((err) => {

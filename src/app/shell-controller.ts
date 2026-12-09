@@ -13,7 +13,20 @@ export interface ShellControllerHost {
   getSelectedTool: () => string | undefined;
   getSelectedBuild: () => string | undefined;
   refreshSoon: (delay?: number) => void;
+  /** Optional seam for unit tests to inject a terminal factory without importing CSS/DOM xterm. */
+  loadTerminal?: (
+    container: HTMLElement,
+    options: { onOutput: () => void },
+  ) => Promise<Pick<ShellTerminal, "running" | "type" | "detachForSwitch" | "failStart" | "start">>;
+  /** Optional seam for unit tests to inject a ModuleSystem factory. */
+  loadModules?: (
+    runtime: ContainerRuntime,
+    options: { files: Workspace; info: (tool: string) => AppInfo | undefined },
+  ) => Promise<Pick<ModuleSystem, "shell">>;
 }
+
+type ShellTerminalLike = Pick<ShellTerminal, "running" | "type" | "detachForSwitch" | "failStart" | "start">;
+type ModuleSystemLike = Pick<ModuleSystem, "shell">;
 
 /**
  * Manages `containers.html`'s shell panel with lazy-loaded `ShellTerminal` (xterm.js + CSS)
@@ -24,9 +37,9 @@ export class ShellController {
   private readonly host: ShellControllerHost;
   private readonly containerEl = $("#terminal");
   private readonly buildLabelEl = $("#terminal-build");
-  private shellTerminal: ShellTerminal | undefined;
-  private terminalLoading: Promise<ShellTerminal> | undefined;
-  private modules: ModuleSystem | undefined;
+  private shellTerminal: ShellTerminalLike | undefined;
+  private terminalLoading: Promise<ShellTerminalLike> | undefined;
+  private modules: ModuleSystemLike | undefined;
   private modulesRuntime: ContainerRuntime | undefined;
   private shellBuild: string | undefined;
   /** The per-container shell (the default) or the Modules shell, outside the containers, with `module load`. */
@@ -76,16 +89,22 @@ export class ShellController {
     return this.shellBuild;
   }
 
-  private async ensureTerminal(): Promise<ShellTerminal> {
+  private async ensureTerminal(): Promise<ShellTerminalLike> {
     if (this.shellTerminal) return this.shellTerminal;
     if (!this.terminalLoading) {
-      this.terminalLoading = import("./terminal.ts")
-        .then(({ ShellTerminal }) => {
-          this.containerEl.replaceChildren();
-          const instance = new ShellTerminal(this.containerEl, {
-            // Pick up files the shell writes into mounted folders.
+      const loader = this.host.loadTerminal
+        ? this.host.loadTerminal(this.containerEl, {
             onOutput: () => this.host.refreshSoon(800),
+          })
+        : import("./terminal.ts").then(({ ShellTerminal }) => {
+            this.containerEl.replaceChildren();
+            return new ShellTerminal(this.containerEl, {
+              // Pick up files the shell writes into mounted folders.
+              onOutput: () => this.host.refreshSoon(800),
+            });
           });
+      this.terminalLoading = loader
+        .then((instance) => {
           this.shellTerminal = instance;
           if (this.shellMode === "container" && !this.host.getSelectedBuild() && !this.awaitingShellStart) {
             instance.detachForSwitch("Select a container to start a shell.", false);
@@ -108,7 +127,7 @@ export class ShellController {
     }
   }
 
-  private flushPendingToTerminal(terminal: ShellTerminal): void {
+  private flushPendingToTerminal(terminal: ShellTerminalLike): void {
     const queued = this.preLoadPending.splice(0);
     for (const text of queued) {
       terminal.type(text);
@@ -126,7 +145,7 @@ export class ShellController {
     // Synchronously detach any previous PTY before awaiting dynamic imports so keystrokes
     // can never reach the old shell while the new shell is loading.
     this.shellTerminal?.detachForSwitch(`Starting a shell in ${build}…`);
-    let terminal: ShellTerminal;
+    let terminal: ShellTerminalLike;
     try {
       terminal = await this.ensureTerminal();
     } catch (err) {
@@ -157,22 +176,32 @@ export class ShellController {
     // Synchronously detach any previous container PTY BEFORE importing `modules.ts` so
     // keystrokes can never be delivered to the previous container while Modules loads.
     this.shellTerminal?.detachForSwitch("Loading the Modules shell…");
-    let terminal: ShellTerminal;
-    let system: ModuleSystem;
+    let terminal: ShellTerminalLike;
+    let system: ModuleSystemLike;
     try {
-      const [loadedTerminal, modulesMod] = await Promise.all([
+      const needModules = !this.modules || this.modulesRuntime !== current;
+      const loadModulesPromise: Promise<ModuleSystemLike | undefined> = !needModules
+        ? Promise.resolve(undefined)
+        : this.host.loadModules
+          ? this.host.loadModules(current, {
+              files: this.host.workspace,
+              info: (tool) => this.host.getApps()[`${tool}_arm64`],
+            })
+          : import("../container/modules.ts").then(
+              ({ ModuleSystem }) =>
+                new ModuleSystem(current, {
+                  files: this.host.workspace,
+                  info: (tool) => this.host.getApps()[`${tool}_arm64`],
+                }),
+            );
+      const [loadedTerminal, loadedModules] = await Promise.all([
         this.ensureTerminal(),
-        this.modules && this.modulesRuntime === current
-          ? Promise.resolve(undefined)
-          : import("../container/modules.ts"),
+        loadModulesPromise,
       ]);
       terminal = loadedTerminal;
       if (gen !== this.shellGeneration || this.host.getRuntime() !== current) return;
       if (!this.modules || this.modulesRuntime !== current) {
-        this.modules = new modulesMod!.ModuleSystem(current, {
-          files: this.host.workspace,
-          info: (tool) => this.host.getApps()[`${tool}_arm64`],
-        });
+        this.modules = loadedModules!;
         this.modulesRuntime = current;
       }
       system = this.modules;

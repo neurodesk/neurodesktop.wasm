@@ -22,7 +22,8 @@ export function toast(message: string, kind: "error" | "info" = "error", action?
     item.append(button);
   }
   toasts.append(item);
-  setTimeout(() => item.remove(), action ? 15000 : kind === "error" ? 8000 : 4000);
+  const timer = setTimeout(() => item.remove(), action ? 15000 : kind === "error" ? 8000 : 4000);
+  (timer as unknown as { unref?: () => void }).unref?.();
 }
 
 export interface ConfirmOptions {
