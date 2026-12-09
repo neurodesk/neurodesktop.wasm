@@ -14,26 +14,23 @@ import type {
   MountableRuntime,
   PickedFolder,
 } from "./local-mount-types.ts";
+import { LocalMountRemembered } from "./local-mounts-remembered.ts";
 import {
-  createDefaultMountHandleStore,
-  handlesMatch,
-  MountHandleNotFoundError,
-  MountHandleRedirectStaleError,
-  type MountHandleStore,
-  type SavedMountRecord,
-} from "./mount-handles.ts";
+  LocalMountsState,
+  type InternalMountRecord,
+  type MountHandleInternalOptions,
+} from "./local-mounts-state.ts";
+import { LocalMountWriteLocks } from "./local-mounts-write-locks.ts";
+import { createDefaultMountHandleStore } from "./mount-handles.ts";
 import {
   isDefaultReservedMountName,
   outputPathFor,
   sanitizeMountBaseName,
 } from "./mount-paths.ts";
 import {
-  acquireMountWriteLock,
   detectGitAnnex,
   ensureWritePermission,
   isUserActivationSecurityError,
-  probeDirectoryExists,
-  withMountWriteLockExclusiveIfAvailable,
   type PermissionCapableHandle,
 } from "./mount-permissions.ts";
 
@@ -56,55 +53,31 @@ export type {
   PickedFolder,
 };
 
-interface InternalMountRecord {
-  info: LocalMountInfo;
-  fs: MountableFs;
-  folderFs?: FolderFs;
-  createdPlaceholder: boolean;
-  attachedRuntime?: MountableRuntime;
-  releaseWriteLock?: () => void;
-  savedAt?: number;
-}
-
-interface RememberedMountRecord {
-  record: SavedMountRecord;
-  state: "needs-permission" | "unavailable";
-  reason?: string;
-}
-
 /**
  * Shared local folder mount lifecycle manager for JupyterLite, Containers, and VS Code.
  * Enforces read-only by default, synchronous collision-free alias reservation, OPFS exclusion
  * ordering, explicit write-permission upgrades, and clean unmount + guest VM replay.
  */
 export class LocalMounts implements LocalMountsLike {
-  private readonly host: LocalMountsHost;
+  private readonly state: LocalMountsState;
+  private readonly writeLocks: LocalMountWriteLocks;
+  private readonly rememberedOps: LocalMountRemembered;
   private readonly picker: FolderPicker;
-  private readonly handleStore: MountHandleStore;
   private readonly ownsHandleStore: boolean;
-  private readonly records = new Map<string, InternalMountRecord>();
-  private readonly remembered = new Map<string, RememberedMountRecord>();
-  private readonly reservedNames = new Set<string>();
-  private readonly listeners = new Set<(event: LocalMountEvent, all: LocalMountInfo[]) => void>();
-  private readonly aliasQueues = new Map<string, Promise<unknown>>();
-  private readonly savedIdQueues = new Map<string, Promise<unknown>>();
-  private readonly savedIdEpochs = new Map<string, number>();
-  private readonly supersededIds = new Map<string, string>();
-  private readonly forgettingIds = new Set<string>();
-  private readonly localWriteLockHeld = new Set<string>();
   private readonly unsubscribeExternal: () => void;
-  private runtime: MountableRuntime | undefined;
-  private nextMountId = 1;
-  private restorePromise: Promise<LocalFolderEntry[]> | undefined;
-  private readonly reconnectInFlight = new Map<string, Promise<LocalMountInfo>>();
 
   constructor(host: LocalMountsHost, picker?: FolderPicker) {
-    this.host = host;
     this.picker = picker ?? createBrowserFolderPicker();
     this.ownsHandleStore = !host.handleStore;
-    this.handleStore = host.handleStore ?? createDefaultMountHandleStore();
-    this.unsubscribeExternal = this.handleStore.onExternalChange(() => {
-      void this.syncRememberedFromStore();
+    const handleStore = host.handleStore ?? createDefaultMountHandleStore();
+    this.state = new LocalMountsState(host, handleStore);
+    this.writeLocks = new LocalMountWriteLocks(this.state);
+    this.rememberedOps = new LocalMountRemembered(this.state, {
+      mountHandleInternal: (handle, access, options) => this.mountHandleInternal(handle, access, options),
+      unmountInternal: (name, onlyIfSavedId) => this.unmountInternal(name, onlyIfSavedId),
+    });
+    this.unsubscribeExternal = handleStore.onExternalChange(() => {
+      void this.rememberedOps.syncRememberedFromStore();
     });
   }
 
@@ -114,11 +87,11 @@ export class LocalMounts implements LocalMountsLike {
 
   /** False when IndexedDB handle storage is unavailable and fell back to memory-only. */
   get persistentHandles(): boolean {
-    return this.handleStore.persistent;
+    return this.state.handleStore.persistent;
   }
 
   list(): LocalMountInfo[] {
-    return Array.from(this.records.values(), (r) => ({ ...r.info }));
+    return this.state.list();
   }
 
   /**
@@ -126,688 +99,43 @@ export class LocalMounts implements LocalMountsLike {
    * awaiting one-click reconnect or forget.
    */
   entries(): LocalFolderEntry[] {
-    const out: LocalFolderEntry[] = [];
-    const activeSavedIds = new Set<string>();
-    for (const r of this.records.values()) {
-      if (r.info.savedId) activeSavedIds.add(r.info.savedId);
-      out.push({
-        state: "mounted",
-        savedId: r.info.savedId,
-        name: r.info.name,
-        label: r.info.label,
-        kind: r.info.kind,
-        access: r.info.access,
-        canUpgrade: r.info.canUpgrade,
-        hasGitAnnex: r.info.hasGitAnnex,
-        skippedEntries: r.info.skippedEntries,
-        mountId: r.info.mountId,
-      });
-    }
-    for (const rem of this.remembered.values()) {
-      if (activeSavedIds.has(rem.record.id)) continue;
-      out.push({
-        state: rem.state,
-        savedId: rem.record.id,
-        name: rem.record.alias,
-        label: rem.record.label,
-        kind: "fsa",
-        access: "read",
-        canUpgrade: false,
-        reason: rem.reason,
-      });
-    }
-    return out;
+    return this.state.entries();
   }
 
   get(name: string): LocalMountInfo | undefined {
-    const rec = this.records.get(name);
+    const rec = this.state.records.get(name);
     return rec ? { ...rec.info } : undefined;
   }
 
   getHandle(name: string): FileSystemDirectoryHandle | undefined {
-    return this.records.get(name)?.folderFs?.rootHandle;
+    return this.state.records.get(name)?.folderFs?.rootHandle;
   }
 
   onChange(listener: (event: LocalMountEvent, all: LocalMountInfo[]) => void): () => void {
-    this.listeners.add(listener);
-    return () => this.listeners.delete(listener);
+    this.state.listeners.add(listener);
+    return () => this.state.listeners.delete(listener);
   }
 
-  private emit(event: LocalMountEvent): void {
-    const snapshot = this.list();
-    for (const listener of this.listeners) {
-      try {
-        listener(event, snapshot);
-      } catch {
-        // Isolate listener failures.
-      }
-    }
-  }
-
-  private findActiveBySavedId(savedId: string): InternalMountRecord | undefined {
-    for (const rec of this.records.values()) {
-      if (rec.info.savedId === savedId) return rec;
-    }
-    return undefined;
-  }
-
-  private findLocalWriterBySavedId(savedId: string, excludeAlias?: string): InternalMountRecord | undefined {
-    for (const rec of this.records.values()) {
-      if (rec.info.savedId === savedId && rec.info.access === "readwrite" && rec.info.name !== excludeAlias) {
-        return rec;
-      }
-    }
-    return undefined;
-  }
-
-  private async acquireWriteLockForSavedId(savedId: string, label: string, excludeAlias?: string): Promise<() => void> {
-    const localWriter = this.findLocalWriterBySavedId(savedId, excludeAlias);
-    if (localWriter) {
-      throw new Error(
-        `Local folder "${label}" is already mounted read-write at "/data/${localWriter.info.name}" in this tab.`,
-      );
-    }
-    if (this.localWriteLockHeld.has(savedId)) {
-      throw new Error(`Local folder "${label}" already has an active or pending read-write mount in this tab.`);
-    }
-    this.localWriteLockHeld.add(savedId);
-    let released = false;
-    let releaseWebLock: (() => void) | undefined;
-    try {
-      releaseWebLock = await acquireMountWriteLock(savedId);
-      if (!releaseWebLock) {
-        this.localWriteLockHeld.delete(savedId);
-        throw new Error(
-          `Another Neurodesk tab already holds read-write access to "${label}". Close it or keep this tab read-only.`,
-        );
-      }
-    } catch (err) {
-      this.localWriteLockHeld.delete(savedId);
-      throw err;
-    }
-    return () => {
-      if (released) return;
-      released = true;
-      this.localWriteLockHeld.delete(savedId);
-      releaseWebLock?.();
-    };
-  }
-
-  /**
-   * Acquires the exclusive write lock AND verifies (while holding the lock) that the
-   * lock's `savedId` still canonically identifies `handle` in the handle store. If a
-   * peer tab forgot the old ID and re-registered the folder under a new canonical ID,
-   * switches to the canonical ID and contends on its lock before granting write access.
-   */
-  /**
-   * Reassigns active aliases matching `handle` (and `primaryAlias`, if provided) from `prevId`
-   * to the canonical durable `canonicalId`, emitting `"update"` so UI controls stay in sync.
-   * Only records `supersededIds` when `prevId` was confirmed absent from durable storage
-   * (never when `prevId` still exists as a durable record, e.g. rebound to a replacement folder).
-   */
-  private async adoptCanonicalSavedId(
-    prevId: string | undefined,
-    canonicalId: string,
-    canonicalSavedAt: number,
-    handle: FileSystemDirectoryHandle,
-    expectedIdAbsent: boolean,
-    primaryAlias?: string,
-  ): Promise<void> {
-    const updated: InternalMountRecord[] = [];
-    for (const [alias, rec] of Array.from(this.records.entries())) {
-      if (alias === primaryAlias) {
-        if (this.records.get(alias) === rec && rec.info.savedId !== canonicalId) {
-          rec.info = { ...rec.info, savedId: canonicalId };
-          rec.savedAt = canonicalSavedAt;
-          updated.push(rec);
-        }
-        continue;
-      }
-      if (!prevId || rec.info.savedId !== prevId || !rec.folderFs) continue;
-      if (rec.info.access === "readwrite" || rec.releaseWriteLock) continue;
-      if (await handlesMatch(rec.folderFs.rootHandle, handle)) {
-        // Re-check live alias state after async handlesMatch so a concurrent upgrade or
-        // unmount on this sibling cannot be overwritten with a stale canonical ID.
-        const liveRec = this.records.get(alias);
-        if (
-          liveRec === rec &&
-          liveRec.info.savedId === prevId &&
-          liveRec.info.access !== "readwrite" &&
-          !liveRec.releaseWriteLock
-        ) {
-          liveRec.info = { ...liveRec.info, savedId: canonicalId };
-          liveRec.savedAt = canonicalSavedAt;
-          updated.push(liveRec);
-        }
-      }
-    }
-    if (prevId && prevId !== canonicalId && expectedIdAbsent) {
-      this.supersededIds.set(prevId, canonicalId);
-      this.remembered.delete(prevId);
-    }
-    for (const rec of updated) {
-      this.emit({ type: "update", name: rec.info.name, mount: { ...rec.info }, savedId: canonicalId });
-    }
-  }
-
-  private async acquireVerifiedWriteLock(
-    initialSavedId: string | undefined,
-    alias: string,
-    label: string,
-    handle: FileSystemDirectoryHandle,
-    excludeAlias?: string,
-    primaryAlias?: string,
-  ): Promise<{ savedId: string; savedAt: number; releaseWriteLock: () => void }> {
-    let savedId = initialSavedId;
-    for (let attempt = 0; attempt < 4; attempt++) {
-      if (!savedId) {
-        const stored = await this.handleStore.upsert({ alias, label, handle });
-        savedId = stored.id;
-      }
-      const releaseWriteLock = await this.acquireWriteLockForSavedId(savedId, label, excludeAlias);
-      let nextCanonical: { id: string; savedAt: number; expectedIdAbsent: boolean } | undefined;
-      try {
-        if (typeof this.handleStore.verifyWriteIdentity === "function") {
-          const verified = await this.handleStore.verifyWriteIdentity(savedId, { alias, label, handle });
-          if (verified.matchesExpected) {
-            return { savedId: verified.id, savedAt: verified.savedAt, releaseWriteLock };
-          }
-          releaseWriteLock();
-          nextCanonical = {
-            id: verified.id,
-            savedAt: verified.savedAt,
-            expectedIdAbsent: Boolean(verified.expectedIdAbsent),
-          };
-        } else {
-          // Fallback for custom MountHandleStore implementations without verifyWriteIdentity.
-          const existing = await this.handleStore.get(savedId);
-          if (existing) {
-            return { savedId: existing.id, savedAt: existing.savedAt, releaseWriteLock };
-          }
-          const registered = await this.handleStore.upsert({ alias, label, handle, existingId: savedId });
-          if (registered.id === savedId) {
-            return { savedId: registered.id, savedAt: registered.savedAt, releaseWriteLock };
-          }
-          releaseWriteLock();
-          nextCanonical = { id: registered.id, savedAt: registered.savedAt, expectedIdAbsent: true };
-        }
-      } catch (err) {
-        releaseWriteLock();
-        throw err;
-      }
-      if (nextCanonical) {
-        const prevId = savedId;
-        savedId = nextCanonical.id;
-        await this.adoptCanonicalSavedId(
-          prevId,
-          nextCanonical.id,
-          nextCanonical.savedAt,
-          handle,
-          nextCanonical.expectedIdAbsent,
-          primaryAlias,
-        );
-      }
-    }
-    throw new Error(`Could not stabilize exclusive write lock identity for "${label}". Please try again.`);
-  }
-
-  private serializeSavedId<T>(savedId: string, fn: () => Promise<T>): Promise<T> {
-    const prev = this.savedIdQueues.get(savedId) ?? Promise.resolve();
-    const run = prev.catch(() => {}).then(fn);
-    const tail = run.then(
-      () => {},
-      () => {},
-    ).finally(() => {
-      if (this.savedIdQueues.get(savedId) === tail) this.savedIdQueues.delete(savedId);
-    });
-    this.savedIdQueues.set(savedId, tail);
-    return run;
-  }
-
-  /**
-   * Restores remembered FSAA folder handles from IndexedDB on startup.
-   * Calls ONLY `queryPermission({ mode: "read" })` (never prompts in the background):
-   * - Granted + existing on disk: auto-mounts **read-only** (never auto-upgrades to read-write).
-   * - Prompt/denied: hydrates the handle in memory as `"needs-permission"` so clicking
-   *   `reconnect(savedId)` calls `requestPermission({ mode: "read" })` synchronously on gesture.
-   * - Moved/deleted on disk: marks `"unavailable"`.
-   */
   restore(): Promise<LocalFolderEntry[]> {
-    if (this.restorePromise) return this.restorePromise;
-    const run = (async () => {
-      const saved = await this.handleStore.list().catch(() => [] as SavedMountRecord[]);
-      // Snapshot every record's Forget epoch upfront so a same-tab forget() on a later
-      // folder while an earlier folder awaits queryPermission() invalidates that entry.
-      const startEpochs = new Map(saved.map((rec) => [rec.id, this.savedIdEpochs.get(rec.id) ?? 0]));
-      for (const rec of saved) {
-        const startEpoch = startEpochs.get(rec.id) ?? 0;
-        const staleOrForgotten = () =>
-          (this.savedIdEpochs.get(rec.id) ?? 0) !== startEpoch || this.forgettingIds.has(rec.id);
-        if (staleOrForgotten() || this.findActiveBySavedId(rec.id)) continue;
-        const handle = rec.handle as PermissionCapableHandle;
-        let perm: PermissionState = "prompt";
-        if (typeof handle.queryPermission === "function") {
-          perm = await handle.queryPermission({ mode: "read" }).catch(() => "prompt" as PermissionState);
-        }
-        if (staleOrForgotten() || this.findActiveBySavedId(rec.id)) continue;
-        if (perm === "granted") {
-          const exists = await probeDirectoryExists(handle);
-          // Precompute git-annex probe BEFORE the final serialized store existence check
-          // so a peer Forget completing during the probe cannot be undone by Restore.
-          let precomputed: { folderFs: FolderFs; hasGitAnnex: boolean; alreadyPersisted: boolean } | undefined;
-          if (exists.ok && !staleOrForgotten() && !this.findActiveBySavedId(rec.id)) {
-            const folderFs = new FolderFs(rec.handle, { readOnly: true });
-            const hasGitAnnex = await detectGitAnnex(folderFs);
-            precomputed = { folderFs, hasGitAnnex, alreadyPersisted: true };
-          }
-          await this.serializeSavedId(rec.id, async () => {
-            if (staleOrForgotten() || this.findActiveBySavedId(rec.id)) return;
-            // Verify inside the store's mutation lock that rec.id still exists and still
-            // maps to rec.handle (so a peer cannot rebind rec.id while isSameEntry runs).
-            let currentRec: SavedMountRecord | undefined;
-            if (typeof this.handleStore.getIfMatches === "function") {
-              currentRec = await this.handleStore.getIfMatches(rec.id, rec.handle).catch(() => undefined);
-            } else {
-              const fetched = await this.handleStore.get(rec.id).catch(() => undefined);
-              if (fetched && (fetched.handle === rec.handle || (await handlesMatch(rec.handle, fetched.handle)))) {
-                const again = await this.handleStore.get(rec.id).catch(() => undefined);
-                if (again && again.handle === fetched.handle) {
-                  currentRec = again;
-                }
-              }
-            }
-            if (!currentRec || staleOrForgotten() || this.findActiveBySavedId(rec.id)) return;
-            if (!exists.ok) {
-              this.remembered.set(currentRec.id, {
-                record: currentRec,
-                state: "unavailable",
-                reason: exists.reason,
-              });
-              return;
-            }
-            try {
-              // Always restore read-only, even if the user previously allowed writes in an earlier session.
-              await this.mountHandleInternal(rec.handle, "read", {
-                savedId: currentRec.id,
-                preferredAlias: currentRec.alias,
-                persist: false,
-                savedAt: currentRec.savedAt,
-                expectedEpoch: startEpoch,
-                precomputed,
-              });
-              this.remembered.delete(currentRec.id);
-            } catch (error) {
-              if (!staleOrForgotten()) {
-                this.remembered.set(currentRec.id, {
-                  record: currentRec,
-                  state: "unavailable",
-                  reason: `Could not auto-mount "${currentRec.label}": ${error instanceof Error ? error.message : String(error)}`,
-                });
-              }
-            }
-          });
-        } else {
-          const currentRec = await this.handleStore.get(rec.id).catch(() => undefined);
-          if (!currentRec || staleOrForgotten() || this.findActiveBySavedId(rec.id)) continue;
-          this.remembered.set(currentRec.id, {
-            record: currentRec,
-            state: "needs-permission",
-            reason: "Permission required after reload. Click Reconnect to mount read-only.",
-          });
-        }
-      }
-      this.emit({ type: "restore", name: "" });
-      return this.entries();
-    })();
-    this.restorePromise = run.finally(() => {
-      if (this.restorePromise === run) this.restorePromise = undefined;
-    });
-    return this.restorePromise;
+    return this.rememberedOps.restore();
   }
 
-  /** Refreshes the in-memory remembered list when another tab adds or forgets a folder. */
-  private async syncRememberedFromStore(): Promise<void> {
-    const saved = await this.handleStore.list().catch(() => [] as SavedMountRecord[]);
-    const savedMap = new Map(saved.map((r) => [r.id, r]));
-    const activeSavedIds = new Set(
-      Array.from(this.records.values())
-        .map((r) => r.info.savedId)
-        .filter((id): id is string => Boolean(id)),
-    );
-    let changed = false;
-    for (const id of [...this.remembered.keys()]) {
-      if (this.forgettingIds.has(id)) continue;
-      if (!savedMap.has(id) || activeSavedIds.has(id)) {
-        this.remembered.delete(id);
-        changed = true;
-      }
-    }
-    for (const rec of saved) {
-      if (activeSavedIds.has(rec.id) || this.forgettingIds.has(rec.id)) continue;
-      if (!this.remembered.has(rec.id)) {
-        this.remembered.set(rec.id, {
-          record: rec,
-          state: "needs-permission",
-          reason: "Remembered from another tab. Click Reconnect to mount read-only.",
-        });
-        changed = true;
-      }
-    }
-    if (changed) {
-      this.emit({ type: "restore", name: "" });
-    }
-  }
-
-  /**
-   * Re-authorizes and mounts a remembered folder from a user click gesture.
-   * Calls `handle.requestPermission({ mode: "read" })` synchronously as the first await
-   * on the hydrated handle so browser transient user activation never expires.
-   * Always mounts read-only; writes still require explicit `allowWrites(name)`.
-   */
   reconnect(savedId: string): Promise<LocalMountInfo> {
-    // Only revalidate raw key absence asynchronously when `savedId` has a superseded redirect;
-    // the common direct hydrated path stays completely synchronous to preserve user activation.
-    if (this.supersededIds.has(savedId)) {
-      return this.resolveForgetTarget(savedId).then(({ targetId }) => this.reconnectDirect(targetId));
-    }
-    return this.reconnectDirect(savedId);
+    return this.rememberedOps.reconnect(savedId);
   }
 
-  private reconnectDirect(targetId: string): Promise<LocalMountInfo> {
-    const inFlight = this.reconnectInFlight.get(targetId);
-    if (inFlight) return inFlight;
-    const promise = this.doReconnect(targetId).finally(() => {
-      if (this.reconnectInFlight.get(targetId) === promise) {
-        this.reconnectInFlight.delete(targetId);
-      }
-    });
-    this.reconnectInFlight.set(targetId, promise);
-    return promise;
-  }
-
-  private async doReconnect(savedId: string): Promise<LocalMountInfo> {
-    const existingActive = this.findActiveBySavedId(savedId);
-    if (existingActive) {
-      return { ...existingActive.info };
-    }
-    if (this.forgettingIds.has(savedId)) {
-      throw new Error("Remembered local folder is being forgotten.");
-    }
-    const startEpoch = this.savedIdEpochs.get(savedId) ?? 0;
-    const isForgotten = () =>
-      (this.savedIdEpochs.get(savedId) ?? 0) !== startEpoch || this.forgettingIds.has(savedId);
-
-    const hydrated = this.remembered.get(savedId);
-    const rec = hydrated?.record ?? (await this.handleStore.get(savedId));
-    if (!rec) {
-      throw new Error("Remembered local folder was not found.");
-    }
-    const handle = rec.handle as PermissionCapableHandle;
-    // Call requestPermission immediately as the first await while user activation is fresh.
-    if (typeof handle.requestPermission === "function") {
-      let granted: PermissionState;
-      try {
-        granted = await handle.requestPermission({ mode: "read" });
-      } catch (err) {
-        if (isUserActivationSecurityError(err)) {
-          throw new Error(`Browser requires a fresh click to re-authorize "${rec.label}". Please click Reconnect again.`);
-        }
-        throw err;
-      }
-      if (isForgotten()) {
-        throw new Error(`Local folder "${rec.label}" was forgotten while reconnecting.`);
-      }
-      if (granted !== "granted") {
-        this.remembered.set(rec.id, {
-          record: rec,
-          state: "needs-permission",
-          reason: `Read permission was ${granted}. Click Reconnect to try again.`,
-        });
-        this.emit({ type: "unavailable", name: rec.alias, savedId: rec.id, reason: `Read permission was not granted for "${rec.label}".` });
-        throw new Error(`Read permission was not granted for "${rec.label}".`);
-      }
-    } else if (typeof handle.queryPermission === "function") {
-      const state = await handle.queryPermission({ mode: "read" }).catch(() => "denied" as PermissionState);
-      if (isForgotten()) {
-        throw new Error(`Local folder "${rec.label}" was forgotten while reconnecting.`);
-      }
-      if (state !== "granted") {
-        throw new Error(`Browser does not support re-authorizing "${rec.label}". Please mount it again.`);
-      }
-    }
-
-    const exists = await probeDirectoryExists(handle);
-    if (isForgotten()) {
-      throw new Error(`Local folder "${rec.label}" was forgotten while reconnecting.`);
-    }
-    if (!exists.ok) {
-      this.remembered.set(rec.id, {
-        record: rec,
-        state: "unavailable",
-        reason: exists.reason,
-      });
-      this.emit({ type: "unavailable", name: rec.alias, savedId: rec.id, reason: exists.reason });
-      throw new Error(exists.reason || `Local folder "${rec.label}" is no longer available on disk.`);
-    }
-
-    // Precompute git-annex probe BEFORE the serialized existence-checked update so a
-    // peer tab's Forget completing during the probe cannot be undone by reconnect's upsert.
-    const folderFs = new FolderFs(rec.handle, { readOnly: true });
-    const hasGitAnnex = await detectGitAnnex(folderFs);
-    if (isForgotten()) {
-      throw new Error(`Local folder "${rec.label}" was forgotten while reconnecting.`);
-    }
-
-    return await this.serializeSavedId(savedId, async () => {
-      if (isForgotten()) {
-        throw new Error(`Local folder "${rec.label}" was forgotten while reconnecting.`);
-      }
-      const activeNow = this.findActiveBySavedId(savedId);
-      if (activeNow) {
-        this.remembered.delete(savedId);
-        return { ...activeNow.info };
-      }
-      const preferredBase = sanitizeMountBaseName(rec.alias || rec.label, this.host.isReservedName);
-      // Require the record to still exist within the same serialized store operation so
-      // a Forget in another tab can never be recreated by reconnect.
-      let updated: SavedMountRecord;
-      try {
-        updated = await this.handleStore.upsert({
-          alias: preferredBase,
-          label: rec.label,
-          handle: rec.handle,
-          existingId: savedId,
-          requireExisting: true,
-        });
-      } catch (err) {
-        // Only remove the remembered row on a confirmed Forget (MountHandleNotFoundError).
-        // Preserve the remembered row on transient storage/quota errors so the user can retry.
-        if (err instanceof MountHandleNotFoundError) {
-          this.remembered.delete(savedId);
-        }
-        throw err;
-      }
-      if (isForgotten()) {
-        throw new Error(`Local folder "${rec.label}" was forgotten while reconnecting.`);
-      }
-      const mounted = await this.mountHandleInternal(rec.handle, "read", {
-        savedId: updated.id,
-        preferredAlias: rec.alias,
-        persist: true,
-        savedAt: updated.savedAt,
-        expectedEpoch: startEpoch,
-        requireExisting: true,
-        precomputed: { folderFs, hasGitAnnex, alreadyPersisted: true },
-      });
-      this.remembered.delete(rec.id);
-      return mounted;
-    });
-  }
-
-  /**
-   * Resolves a `supersededIds` chain for `forget()`, revalidating raw key absence in the
-   * store at every hop so a peer reusing an old ID (or a malformed row at that key) is
-   * never bypassed in favor of a different folder's canonical record.
-   *
-   * Storage errors propagate without deleting the redirect so retries recover cleanly,
-   * and concurrent clearing of `supersededIds` safely stops traversal without `undefined`.
-   */
-  private async resolveForgetTarget(savedId: string): Promise<{ targetId: string; visited: string[] }> {
-    let cur = savedId;
-    const visited: string[] = [];
-    const seen = new Set<string>();
-    while (this.supersededIds.has(cur) && !seen.has(cur)) {
-      const existsInStore =
-        typeof this.handleStore.hasKey === "function"
-          ? await this.handleStore.hasKey(cur)
-          : Boolean(await this.handleStore.get(cur));
-      if (existsInStore) {
-        this.supersededIds.delete(cur);
-        break;
-      }
-      const next = this.supersededIds.get(cur);
-      if (!next) {
-        // Another concurrent forget() cleared this redirect while hasKey() awaited.
-        break;
-      }
-      seen.add(cur);
-      visited.push(cur);
-      cur = next;
-    }
-    return { targetId: cur, visited };
-  }
-
-  /**
-   * Unmounts every active alias for `savedId` and deletes the remembered IndexedDB handle record.
-   * Refuses deletion if another tab actively holds read-write access to `savedId`, and propagates
-   * durable storage errors instead of reporting a false success. Never touches host files on disk.
-   */
-  async forget(savedId: string): Promise<void> {
-    let resolved = await this.resolveForgetTarget(savedId);
-    for (let hop = 0; hop < 4; hop++) {
-      const currentId = resolved.targetId;
-      const visitedRedirects = new Set<string>(resolved.visited);
-      this.savedIdEpochs.set(currentId, (this.savedIdEpochs.get(currentId) ?? 0) + 1);
-      for (const oldId of visitedRedirects) {
-        this.savedIdEpochs.set(oldId, (this.savedIdEpochs.get(oldId) ?? 0) + 1);
-      }
-      this.forgettingIds.add(currentId);
-      let nextResolved: { targetId: string; visited: string[] } | undefined;
-      try {
-        await this.serializeSavedId(currentId, async () => {
-          const matchIds = new Set<string>([currentId, ...visitedRedirects]);
-          const activeAliases = Array.from(this.records.entries())
-            .filter(([, rec]) => Boolean(rec.info.savedId && matchIds.has(rec.info.savedId)))
-            .map(([alias]) => alias);
-          for (const alias of activeAliases) {
-            await this.unmountInternal(alias, matchIds);
-          }
-          // Re-check from the original `savedId` after unmounting: covers both an in-flight
-          // upgrade adding a redirect AND a peer reusing an old redirected key while unmount waited.
-          const afterUnmount = await this.resolveForgetTarget(savedId);
-          if (afterUnmount.targetId !== currentId) {
-            nextResolved = afterUnmount;
-            return;
-          }
-          for (const v of afterUnmount.visited) visitedRedirects.add(v);
-          const rem = this.remembered.get(currentId) ?? this.remembered.get(savedId);
-          const labelName = activeAliases[0] || rem?.record.alias || currentId;
-          const absentChecks = Array.from(visitedRedirects);
-          let lockRes: { acquired: true; value: void } | { acquired: false };
-          try {
-            lockRes = await withMountWriteLockExclusiveIfAvailable(currentId, () =>
-              this.handleStore.remove(
-                currentId,
-                absentChecks.length ? { ensureKeysAbsent: absentChecks } : undefined,
-              ),
-            );
-          } catch (err) {
-            if (err instanceof MountHandleRedirectStaleError) {
-              // A peer reused one of the redirected source keys atomically before deletion;
-              // drop the stale redirect and retry directly on the reused key.
-              this.supersededIds.delete(err.reusedKey);
-              nextResolved = await this.resolveForgetTarget(savedId);
-              return;
-            }
-            throw err;
-          }
-          if (!lockRes.acquired) {
-            throw new Error(
-              `Cannot forget "${labelName}" while another Neurodesk tab holds read-write access to it. Close or unmount it in the other tab first.`,
-            );
-          }
-          this.remembered.delete(currentId);
-          for (const oldId of visitedRedirects) {
-            this.remembered.delete(oldId);
-            this.supersededIds.delete(oldId);
-          }
-          this.emit({ type: "forget", name: labelName, savedId: currentId });
-        });
-      } finally {
-        this.forgettingIds.delete(currentId);
-      }
-      if (!nextResolved) return;
-      resolved = nextResolved;
-    }
-    throw new Error(`Could not stabilize forget target for "${savedId}". Please try again.`);
+  forget(savedId: string): Promise<void> {
+    return this.rememberedOps.forget(savedId);
   }
 
   dispose(): void {
     this.unsubscribeExternal();
-    for (const rec of this.records.values()) {
+    for (const rec of this.state.records.values()) {
       rec.releaseWriteLock?.();
       rec.releaseWriteLock = undefined;
     }
     if (this.ownsHandleStore) {
-      this.handleStore.close();
-    }
-  }
-
-  private serializeAlias<T>(alias: string, fn: () => Promise<T>): Promise<T> {
-    const prev = this.aliasQueues.get(alias) ?? Promise.resolve();
-    const run = prev.catch(() => {}).then(fn);
-    // Attach a rejection handler on the internal queue tail so a failed alias op
-    // never triggers an unhandledrejection even when the caller handles `run`.
-    const tail = run.then(
-      () => {},
-      () => {},
-    ).finally(() => {
-      if (this.aliasQueues.get(alias) === tail) this.aliasQueues.delete(alias);
-    });
-    this.aliasQueues.set(alias, tail);
-    return run;
-  }
-
-  /** Synchronously allocates and reserves a unique top-level `/data/<name>` alias. */
-  private reserveUniqueAlias(rawName: string): string {
-    const base = sanitizeMountBaseName(rawName, this.host.isReservedName);
-    const takenLower = new Set<string>();
-    for (const k of this.host.workspace.folders.keys()) takenLower.add(k.toLowerCase());
-    for (const k of this.reservedNames) takenLower.add(k.toLowerCase());
-    for (const k of this.records.keys()) takenLower.add(k.toLowerCase());
-    // Also check existing top-level memory entries (including case-equivalent names).
-    try {
-      for (const entry of this.host.workspace.memory.readdir("/")) {
-        if (entry.name !== "." && entry.name !== "..") {
-          takenLower.add(entry.name.toLowerCase());
-        }
-      }
-    } catch {}
-
-    let candidate = base;
-    for (let suffix = 1; ; suffix++) {
-      const low = candidate.toLowerCase();
-      if (
-        !takenLower.has(low) &&
-        !this.host.workspace.folders.has(candidate) &&
-        !this.host.workspace.memory.exists(`/${candidate}`) &&
-        !isDefaultReservedMountName(candidate) &&
-        !this.host.isReservedName?.(candidate)
-      ) {
-        this.reservedNames.add(candidate);
-        return candidate;
-      }
-      candidate = `${base}_${suffix}`;
+      this.state.handleStore.close();
     }
   }
 
@@ -841,13 +169,13 @@ export class LocalMounts implements LocalMountsLike {
     // reservation, memory existence check, placeholder creation, and workspace registration
     // execute in one synchronous turn with zero TOCTOU gap.
     const hasGitAnnex = await detectGitAnnex(folderFs);
-    const preferredBase = sanitizeMountBaseName(options.preferredAlias || label, this.host.isReservedName);
-    const preUpsertEpoch = options.savedId ? (this.savedIdEpochs.get(options.savedId) ?? 0) : undefined;
+    const preferredBase = sanitizeMountBaseName(options.preferredAlias || label, this.state.host.isReservedName);
+    const preUpsertEpoch = options.savedId ? (this.state.savedIdEpochs.get(options.savedId) ?? 0) : undefined;
     let savedId = options.savedId;
     let savedAt: number | undefined;
     if (options.persist !== false) {
       try {
-        const stored = await this.handleStore.upsert({
+        const stored = await this.state.handleStore.upsert({
           alias: preferredBase,
           label,
           handle,
@@ -863,8 +191,8 @@ export class LocalMounts implements LocalMountsLike {
       const startEpoch =
         preUpsertEpoch !== undefined && savedId === options.savedId
           ? preUpsertEpoch
-          : (this.savedIdEpochs.get(savedId) ?? 0);
-      return await this.serializeSavedId(savedId, () =>
+          : (this.state.savedIdEpochs.get(savedId) ?? 0);
+      return await this.state.serializeSavedId(savedId, () =>
         this.mountHandleInternal(handle, access, {
           savedId,
           preferredAlias: options.preferredAlias,
@@ -885,33 +213,25 @@ export class LocalMounts implements LocalMountsLike {
   private async mountHandleInternal(
     handle: FileSystemDirectoryHandle,
     access: MountAccess,
-    options: {
-      savedId?: string;
-      preferredAlias?: string;
-      persist?: boolean;
-      savedAt?: number;
-      expectedEpoch?: number;
-      requireExisting?: boolean;
-      precomputed?: { folderFs: FolderFs; hasGitAnnex: boolean; alreadyPersisted: boolean };
-    },
+    options: MountHandleInternalOptions,
   ): Promise<LocalMountInfo> {
     const label = handle.name || "folder";
     if (
       options.savedId &&
       options.expectedEpoch !== undefined &&
-      ((this.savedIdEpochs.get(options.savedId) ?? 0) !== options.expectedEpoch ||
-        this.forgettingIds.has(options.savedId))
+      ((this.state.savedIdEpochs.get(options.savedId) ?? 0) !== options.expectedEpoch ||
+        this.state.forgettingIds.has(options.savedId))
     ) {
       throw new Error(`Local folder "${label}" was forgotten while mounting.`);
     }
     const folderFs = options.precomputed?.folderFs ?? new FolderFs(handle, { readOnly: access === "read" });
     const hasGitAnnex = options.precomputed?.hasGitAnnex ?? (await detectGitAnnex(folderFs));
-    const preferredBase = sanitizeMountBaseName(options.preferredAlias || label, this.host.isReservedName);
+    const preferredBase = sanitizeMountBaseName(options.preferredAlias || label, this.state.host.isReservedName);
     let savedId = options.savedId;
     let savedAt = options.savedAt;
     if (options.persist !== false && !options.precomputed?.alreadyPersisted) {
       try {
-        const stored = await this.handleStore.upsert({
+        const stored = await this.state.handleStore.upsert({
           alias: preferredBase,
           label,
           handle,
@@ -929,7 +249,7 @@ export class LocalMounts implements LocalMountsLike {
     let downgradedForUserActivation = false;
     let releaseWriteLock: (() => void) | undefined;
     if (effectiveAccess === "readwrite") {
-      const locked = await this.acquireVerifiedWriteLock(savedId, preferredBase, label, handle);
+      const locked = await this.writeLocks.acquireVerifiedWriteLock(savedId, preferredBase, label, handle);
       savedId = locked.savedId;
       savedAt = locked.savedAt;
       releaseWriteLock = locked.releaseWriteLock;
@@ -950,7 +270,7 @@ export class LocalMounts implements LocalMountsLike {
         }
       }
     }
-    const alias = this.reserveUniqueAlias(options.preferredAlias || label);
+    const alias = this.state.reserveUniqueAlias(options.preferredAlias || label);
     try {
       const info = await this.attachPicked(alias, {
         label,
@@ -965,7 +285,7 @@ export class LocalMounts implements LocalMountsLike {
         releaseWriteLock,
       });
       if (downgradedForUserActivation) {
-        this.emit({
+        this.state.emit({
           type: "notice",
           name: alias,
           mount: { ...info },
@@ -974,14 +294,14 @@ export class LocalMounts implements LocalMountsLike {
         });
       }
       if (savedId) {
-        this.remembered.delete(savedId);
+        this.state.remembered.delete(savedId);
         // Only compare expectedEpoch when savedId did not switch to a different canonical ID.
         const epochStillValid =
           options.expectedEpoch === undefined ||
           savedId !== options.savedId ||
-          (this.savedIdEpochs.get(savedId) ?? 0) === options.expectedEpoch;
+          (this.state.savedIdEpochs.get(savedId) ?? 0) === options.expectedEpoch;
         if (options.persist !== false && alias !== preferredBase && epochStillValid) {
-          await this.handleStore
+          await this.state.handleStore
             .upsert({ alias, label, handle, existingId: savedId, requireExisting: true })
             .catch(() => {});
         }
@@ -997,7 +317,7 @@ export class LocalMounts implements LocalMountsLike {
     const fs = new FileListFs(files, fallbackName);
     const label = fs.rootName || fallbackName;
     const hasGitAnnex = await detectGitAnnex(fs);
-    const alias = this.reserveUniqueAlias(label);
+    const alias = this.state.reserveUniqueAlias(label);
     return await this.attachPicked(alias, {
       label,
       kind: "file-list",
@@ -1025,13 +345,13 @@ export class LocalMounts implements LocalMountsLike {
       releaseWriteLock?: () => void;
     },
   ): Promise<LocalMountInfo> {
-    const { workspace } = this.host;
+    const { workspace } = this.state.host;
     let createdPlaceholder = false;
     let attachedRuntime: MountableRuntime | undefined;
     // Register exclusion, placeholder, and mount record synchronously BEFORE any await
     // so no concurrent workspace write can appear at `/<alias>` and get shadowed.
     if (workspace.memory.exists(`/${alias}`)) {
-      this.reservedNames.delete(alias);
+      this.state.reservedNames.delete(alias);
       throw new Error(`Workspace path "/data/${alias}" already exists; cannot mount over it.`);
     }
     workspace.folders.set(alias, spec.fs);
@@ -1048,7 +368,7 @@ export class LocalMounts implements LocalMountsLike {
         canUpgrade: spec.canUpgrade,
         hasGitAnnex: spec.hasGitAnnex || undefined,
         skippedEntries: spec.skippedEntries || undefined,
-        mountId: this.nextMountId++,
+        mountId: this.state.nextMountId++,
         savedId: spec.savedId,
       };
       record = {
@@ -1060,8 +380,8 @@ export class LocalMounts implements LocalMountsLike {
         releaseWriteLock: spec.releaseWriteLock,
         savedAt: spec.savedAt,
       };
-      this.records.set(alias, record);
-      this.reservedNames.delete(alias);
+      this.state.records.set(alias, record);
+      this.state.reservedNames.delete(alias);
     } catch (error) {
       if (createdPlaceholder) {
         try {
@@ -1069,22 +389,22 @@ export class LocalMounts implements LocalMountsLike {
         } catch {}
       }
       workspace.folders.delete(alias);
-      this.reservedNames.delete(alias);
+      this.state.reservedNames.delete(alias);
       throw error;
     }
 
-    return await this.serializeAlias(alias, async () => {
+    return await this.state.serializeAlias(alias, async () => {
       try {
-        if (this.runtime && record.attachedRuntime !== this.runtime) {
-          const rt = this.runtime;
+        if (this.state.runtime && record.attachedRuntime !== this.state.runtime) {
+          const rt = this.state.runtime;
           await rt.mountFolder(alias, spec.fs, { readOnly: spec.access === "read" });
           attachedRuntime = rt;
           record.attachedRuntime = rt;
         }
-        this.emit({ type: "attach", name: alias, mount: { ...info } });
+        this.state.emit({ type: "attach", name: alias, mount: { ...info } });
         return { ...info };
       } catch (error) {
-        this.records.delete(alias);
+        this.state.records.delete(alias);
         if (attachedRuntime) {
           await attachedRuntime.unmountFolder(alias).catch(() => {});
         }
@@ -1104,15 +424,15 @@ export class LocalMounts implements LocalMountsLike {
    * Requests browser `readwrite` permission, unlocks `FolderFs`, and remounts in the guest VM if attached.
    */
   async allowWrites(name: string): Promise<LocalMountInfo> {
-    return await this.serializeAlias(name, async () => {
-      const rec = this.records.get(name);
+    return await this.state.serializeAlias(name, async () => {
+      const rec = this.state.records.get(name);
       if (!rec) throw new Error(`Local folder "${name}" is not mounted.`);
       if (rec.info.kind !== "fsa" || !rec.folderFs) {
         throw new Error(`Local folder "${name}" is a read-only browser snapshot and cannot be upgraded to read-write.`);
       }
       if (rec.info.access === "readwrite") return { ...rec.info };
       const handle = rec.folderFs.rootHandle as PermissionCapableHandle;
-      const locked = await this.acquireVerifiedWriteLock(
+      const locked = await this.writeLocks.acquireVerifiedWriteLock(
         rec.info.savedId,
         name,
         rec.info.label,
@@ -1143,7 +463,7 @@ export class LocalMounts implements LocalMountsLike {
       rec.releaseWriteLock = releaseWriteLock;
       rec.savedAt = locked.savedAt;
       rec.info = { ...rec.info, savedId: locked.savedId, access: "readwrite", canUpgrade: false };
-      this.emit({ type: "update", name, mount: { ...rec.info } });
+      this.state.emit({ type: "update", name, mount: { ...rec.info } });
       return { ...rec.info };
     });
   }
@@ -1155,8 +475,8 @@ export class LocalMounts implements LocalMountsLike {
    * open can never write to a different host folder.
    */
   async requestExportHandle(name: string, expectedMountId?: number): Promise<FileSystemDirectoryHandle> {
-    return await this.serializeAlias(name, async () => {
-      const rec = this.records.get(name);
+    return await this.state.serializeAlias(name, async () => {
+      const rec = this.state.records.get(name);
       if (!rec) throw new Error(`Local folder "${name}" is not mounted.`);
       if (expectedMountId !== undefined && rec.info.mountId !== expectedMountId) {
         throw new Error(`Local folder "${name}" was replaced after planning; please retry the export.`);
@@ -1185,14 +505,14 @@ export class LocalMounts implements LocalMountsLike {
    * Verifies read permission on an FSAA mount; emits `unavailable` if permission was revoked.
    */
   async checkAccess(name: string): Promise<boolean> {
-    const rec = this.records.get(name);
+    const rec = this.state.records.get(name);
     if (!rec) return false;
     if (rec.folderFs) {
       const handle = rec.folderFs.rootHandle as PermissionCapableHandle;
       if (typeof handle.queryPermission === "function") {
         const state = await handle.queryPermission({ mode: rec.info.access }).catch(() => "denied" as PermissionState);
         if (state !== "granted") {
-          this.emit({
+          this.state.emit({
             type: "unavailable",
             name,
             mount: { ...rec.info },
@@ -1214,8 +534,8 @@ export class LocalMounts implements LocalMountsLike {
   }
 
   private async unmountInternal(name: string, onlyIfSavedId?: ReadonlySet<string>): Promise<void> {
-    await this.serializeAlias(name, async () => {
-      const rec = this.records.get(name);
+    await this.state.serializeAlias(name, async () => {
+      const rec = this.state.records.get(name);
       if (!rec) return;
       if (onlyIfSavedId && (!rec.info.savedId || !onlyIfSavedId.has(rec.info.savedId))) {
         return;
@@ -1229,13 +549,13 @@ export class LocalMounts implements LocalMountsLike {
       // Remove owned empty placeholder BEFORE deleting the OPFS exclusion from `workspace.folders`.
       if (rec.createdPlaceholder) {
         try {
-          this.host.workspace.memory.rm(`/${name}`, { recursive: true, force: true });
+          this.state.host.workspace.memory.rm(`/${name}`, { recursive: true, force: true });
         } catch {}
       }
-      this.host.workspace.folders.delete(name);
-      this.records.delete(name);
+      this.state.host.workspace.folders.delete(name);
+      this.state.records.delete(name);
       if (rec.info.savedId && rec.folderFs) {
-        this.remembered.set(rec.info.savedId, {
+        this.state.remembered.set(rec.info.savedId, {
           record: {
             id: rec.info.savedId,
             alias: rec.info.name,
@@ -1248,7 +568,7 @@ export class LocalMounts implements LocalMountsLike {
           reason: "Unmounted for this session. Click Reconnect to mount read-only or Forget to remove.",
         });
       }
-      this.emit({ type: "detach", name, mount: { ...rec.info }, savedId: rec.info.savedId });
+      this.state.emit({ type: "detach", name, mount: { ...rec.info }, savedId: rec.info.savedId });
     });
   }
 
@@ -1258,23 +578,23 @@ export class LocalMounts implements LocalMountsLike {
    * (emitting `unavailable`) so one stale/revoked host folder never aborts VM startup.
    */
   async attachRuntime(rt: MountableRuntime | undefined): Promise<void> {
-    this.runtime = rt;
+    this.state.runtime = rt;
     if (!rt) {
-      for (const rec of this.records.values()) {
+      for (const rec of this.state.records.values()) {
         rec.attachedRuntime = undefined;
       }
       return;
     }
-    for (const alias of Array.from(this.records.keys())) {
-      await this.serializeAlias(alias, async () => {
-        const latest = this.records.get(alias);
-        if (!latest || this.runtime !== rt) return;
+    for (const alias of Array.from(this.state.records.keys())) {
+      await this.state.serializeAlias(alias, async () => {
+        const latest = this.state.records.get(alias);
+        if (!latest || this.state.runtime !== rt) return;
         if (latest.attachedRuntime === rt) return;
         try {
           await rt.mountFolder(alias, latest.fs, { readOnly: latest.info.access === "read" });
           latest.attachedRuntime = rt;
         } catch (err) {
-          this.emit({
+          this.state.emit({
             type: "unavailable",
             name: alias,
             mount: { ...latest.info },
