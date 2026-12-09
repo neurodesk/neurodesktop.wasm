@@ -75,6 +75,7 @@ test("Wave X Track 1 (#11): prepare_fallback_apt_sources rewrites mirror+file an
       [
         "deb http://us-west-2.ec2.archive.ubuntu.com/ubuntu noble main universe",
         "deb https://thirdparty.example.invalid/repo noble main",
+        "deb https://comment-smuggle.example.invalid/repo noble main # https://archive.ubuntu.com/ubuntu/",
       ].join("\n") + "\n",
     );
     writeFileSync(
@@ -82,6 +83,7 @@ test("Wave X Track 1 (#11): prepare_fallback_apt_sources rewrites mirror+file an
       [
         "Types: deb",
         "URIs: mirror+file:/etc/apt/apt-mirrors.txt",
+        "  https://continuation-smuggle.example.invalid/apt",
         "Suites: noble noble-updates",
         "Components: main universe",
         "",
@@ -122,11 +124,13 @@ prepare_fallback_apt_sources`,
     assert.match(mainList, /https:\/\/archive\.ubuntu\.com\/ubuntu\//);
     assert.doesNotMatch(mainList, /us-west-2\.ec2/);
     assert.doesNotMatch(mainList, /thirdparty\.example\.invalid/);
+    assert.doesNotMatch(mainList, /comment-smuggle\.example\.invalid/);
 
     const ubuntuSources = readFileSync(join(out, "sources.list.d", "ubuntu.sources"), "utf8");
     assert.match(ubuntuSources, /URIs: https:\/\/archive\.ubuntu\.com\/ubuntu\//);
     assert.doesNotMatch(ubuntuSources, /mirror\+file/);
     assert.doesNotMatch(ubuntuSources, /evil\.thirdparty\.example/);
+    assert.doesNotMatch(ubuntuSources, /continuation-smuggle\.example\.invalid/);
 
     assert.throws(
       () => readFileSync(join(out, "sources.list.d", "ubuntu-thirdparty.sources")),
@@ -253,10 +257,11 @@ sleep 5
   }
 });
 
-test("Wave X Round 2 (#11): headless_shell loader error skips reinstall, failed reinstall falls through to apt, and fallback excludes fonts", () => {
-  const dir = makeTmpDir("pw-round2-");
+test("Wave X Round 3 (#11): legacy wrapper parsing, concrete noble t64 fallback, headless_shell skip, and failed-reinstall fallthrough", () => {
+  const dir = makeTmpDir("pw-round3-");
   try {
-    // 1. Legacy parser must NOT parse error lines (`apt-get install ... exited with code: 100`) as packages.
+    // 1. Legacy parser must NOT parse error lines (`apt-get install ... exited with code: 100`) as packages,
+    //    AND MUST parse all three real Playwright wrapper formats (`sudo -- sh -c`, `sh -c`, `su root -c`).
     const parsedErr = execFileSync(
       "bash",
       [
@@ -269,8 +274,27 @@ parse_missing_apt_packages "Error: Installation process 'apt-get install -y libn
     ).trim();
     assert.equal(parsedErr, "__FALLBACK__");
 
+    for (const wrapperLine of [
+      'sudo -- sh -c "apt-get update&& apt-get install -y --no-install-recommends libnss3 fonts-wqy-zenhei libgbm1"',
+      'sh -c "apt-get update&& apt-get install -y --no-install-recommends libnss3 libgbm1"',
+      'su root -c "apt-get update&& apt-get install -y --no-install-recommends libnss3 libgbm1"',
+    ]) {
+      const parsedWrapper = execFileSync(
+        "bash",
+        [
+          "-c",
+          `set -euo pipefail
+ENSURE_PLAYWRIGHT_SOURCE_ONLY=1 source "${SCRIPT}"
+dpkg-query() { return 1; }
+parse_missing_apt_packages "$WRAPPER_LINE" 0`,
+        ],
+        { encoding: "utf8", env: { ...process.env, WRAPPER_LINE: wrapperLine } },
+      ).trim();
+      assert.equal(parsedWrapper, "libgbm1\nlibnss3", `failed to parse wrapper: ${wrapperLine}`);
+    }
+
     // 2. Shared-library failure mentioning `headless_shell` must NOT trigger Chromium download,
-    //    and __FALLBACK__ apt repair installs only missing shared libs (never optional fonts).
+    //    and __FALLBACK__ resolves concrete noble t64 packages while skipping virtual names and fonts.
     const binDir = join(dir, "bin");
     mkdirSync(binDir);
     const installCallsLog = join(dir, "install-calls.log");
@@ -287,7 +311,6 @@ if [[ "$1" == "-m" && "$2" == "playwright" && "$3" == "install" ]]; then
   exit 1
 fi
 if [[ "$1" == "-m" && "$2" == "playwright" && "$3" == "install-deps" ]]; then
-  # Simulate unparseable dry-run output -> triggers __FALLBACK__ shared-lib repair
   echo "Unexpected dry-run error"
   exit 1
 fi
@@ -316,7 +339,7 @@ exit 0
       fakeDpkg,
       `#!/usr/bin/env bash
 pkg="\${@: -1}"
-if [[ "$pkg" == "libnss3" ]]; then
+if [[ "$pkg" == "libnss3" || "$pkg" == "libasound2t64" || "$pkg" == "libasound2" || "$pkg" == "libglib2.0-0t64" || "$pkg" == "libglib2.0-0" ]]; then
   exit 1
 fi
 echo "install ok installed"
@@ -325,8 +348,28 @@ exit 0
     );
     chmodSync(fakeDpkg, 0o755);
 
+    // Simulate Ubuntu 24.04 noble: virtual `libasound2` & `libglib2.0-0` exit 0 with NO `Package:` record,
+    // while concrete `libasound2t64`, `libglib2.0-0t64`, and `libnss3` emit `Package: <name>`.
     const fakeAptCache = join(binDir, "apt-cache");
-    writeFileSync(fakeAptCache, "#!/usr/bin/env bash\nexit 0\n");
+    writeFileSync(
+      fakeAptCache,
+      `#!/usr/bin/env bash
+pkg="\${@: -1}"
+case "$pkg" in
+  libasound2|libglib2.0-0)
+    echo "N: Can't select versions from package '$pkg' as it is purely virtual" >&2
+    exit 0
+    ;;
+  libasound2t64|libglib2.0-0t64|libnss3)
+    echo "Package: $pkg"
+    exit 0
+    ;;
+  *)
+    exit 100
+    ;;
+esac
+`,
+    );
     chmodSync(fakeAptCache, 0o755);
 
     const fakeApt = join(binDir, "apt-get");
@@ -358,8 +401,75 @@ exit 0
       "headless_shell shared-library failure must NOT trigger playwright install chromium download",
     );
     const aptLog = readFileSync(aptArgsLog, "utf8");
-    assert.match(aptLog, /install -y --no-install-recommends libnss3/);
-    assert.doesNotMatch(aptLog, /fonts-ipafont-gothic|fonts-wqy-zenhei|xfonts-/);
+    assert.match(aptLog, /install -y --no-install-recommends libasound2t64 libglib2\.0-0t64 libnss3/);
+    assert.doesNotMatch(aptLog, /\blibasound2\b|\blibglib2\.0-0\b|fonts-ipafont-gothic|fonts-wqy-zenhei|xfonts-/);
+
+    // 3. Explicit missing-executable probe triggers reinstall; even if reinstall fails 3x,
+    //    script MUST NOT abort before attempting apt shared-library repair!
+    const reinstallDir = makeTmpDir("pw-reinstall-fallthrough-");
+    try {
+      const rBin = join(reinstallDir, "bin");
+      mkdirSync(rBin);
+      const rInstallLog = join(reinstallDir, "install.log");
+      const rAptLog = join(reinstallDir, "apt.log");
+      const rProbe = join(reinstallDir, "probe");
+      writeFileSync(rProbe, "0");
+
+      const rPy = join(rBin, "python");
+      writeFileSync(
+        rPy,
+        `#!/usr/bin/env bash
+if [[ "$1" == "-m" && "$2" == "playwright" && "$3" == "install" ]]; then
+  echo "reinstall-attempt" >> "${rInstallLog}"
+  exit 1
+fi
+if [[ "$1" == "-m" && "$2" == "playwright" && "$3" == "install-deps" ]]; then
+  printf 'Missing system dependencies (1):\\n  libnss3\\n'
+  exit 1
+fi
+if [[ "$1" == "-" ]]; then
+  body="$(cat)"
+  if [[ "$body" == *"os.path.isfile"* ]]; then
+    exit 0
+  fi
+  n="$(cat "${rProbe}")"
+  if [[ "$n" == "0" ]]; then
+    echo "1" > "${rProbe}"
+    echo "BrowserType.launch: Executable doesn't exist at /root/.cache/ms-playwright/chromium/chrome" >&2
+    exit 1
+  fi
+  echo "[e2e-setup] Headless Chromium launch probe OK."
+  exit 0
+fi
+exit 0
+`,
+      );
+      chmodSync(rPy, 0o755);
+      writeFileSync(join(rBin, "dpkg-query"), "#!/usr/bin/env bash\nexit 1\n");
+      chmodSync(join(rBin, "dpkg-query"), 0o755);
+      writeFileSync(join(rBin, "apt-get"), `#!/usr/bin/env bash\nprintf '%s\\n' "$*" >> "${rAptLog}"\nexit 0\n`);
+      chmodSync(join(rBin, "apt-get"), 0o755);
+
+      const rRes = spawnSync("bash", [SCRIPT, "--cache-hit", "true"], {
+        env: {
+          ...process.env,
+          PATH: `${rBin}:${process.env.PATH ?? ""}`,
+          PYTHON_BIN: rPy,
+          PYTHON_PRESERVE_WRAPPER: "1",
+          ENSURE_PLAYWRIGHT_NO_SUDO: "1",
+          RETRY_SLEEP_SECONDS: "0",
+        },
+        encoding: "utf8",
+        timeout: 15_000,
+      });
+
+      assert.equal(rRes.status, 0, `expected exit 0 after apt fallthrough, got ${rRes.status}\nstderr:\n${rRes.stderr}`);
+      const rInstalls = readFileSync(rInstallLog, "utf8").trim().split("\n");
+      assert.equal(rInstalls.length, 3, "expected 3 reinstall attempts before falling through");
+      assert.match(readFileSync(rAptLog, "utf8"), /install -y --no-install-recommends libnss3/);
+    } finally {
+      rmSync(reinstallDir, { recursive: true, force: true });
+    }
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

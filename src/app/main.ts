@@ -622,8 +622,40 @@ async function openFileInGuiApp(path: string, clickedEntry?: Entry): Promise<voi
 
   if (initialMount) {
     initialMountId = initialMount.mountId;
-    initialSize = clickedEntry?.size;
-    initialMtimeMs = clickedEntry?.mtimeMs;
+    // Stat the mounted file immediately at click time BEFORE dynamically importing
+    // `gui-file-binding.ts`, so:
+    //  1) external OS edits that occurred before the user clicked don't get stuck behind stale Explorer rows, AND
+    //  2) replacements while `gui-file-binding.ts` is importing are always caught even if Explorer row metadata was absent.
+    try {
+      const preStat = await workspace.stat(clean);
+      const postMount = localMounts.get(rootSeg);
+      if (!postMount || postMount.mountId !== initialMountId) {
+        toast(`Local folder "${rootSeg}" changed or was unmounted during GUI file validation.`);
+        return;
+      }
+      if (preStat.type === "dir") {
+        toast(`Cannot open directory "/data/${clean}" in a GUI app; select a regular file.`);
+        return;
+      }
+      if (preStat.type !== "file") {
+        toast(`Refusing to open non-regular entry "/data/${clean}" (${preStat.type}) in a GUI app.`);
+        return;
+      }
+      initialSize = preStat.size;
+      initialMtimeMs = preStat.mtimeMs;
+      if (clickedEntry && (clickedEntry.size !== preStat.size || clickedEntry.mtimeMs !== preStat.mtimeMs)) {
+        refreshSoon(0);
+      }
+    } catch (err) {
+      const code = err && typeof err === "object" ? (err as { code?: string; name?: string }).code : undefined;
+      const name = err instanceof Error ? err.name : undefined;
+      toast(
+        code === "ENOENT" || name === "NotFoundError"
+          ? `File "/data/${clean}" was not found in the workspace.`
+          : errorText(err),
+      );
+      return;
+    }
   } else {
     if (workspace.folders.has(rootSeg)) {
       toast(`Workspace path "/data/${clean}" is shadowed by a mounted local folder.`);
@@ -655,8 +687,8 @@ async function openFileInGuiApp(path: string, clickedEntry?: Entry): Promise<voi
       guestPath: fresh.guestPath,
       ...(initialMountId !== undefined ? { mountId: initialMountId } : {}),
       ...(initialIno !== undefined ? { memoryIno: initialIno } : {}),
-      fileSize: initialSize !== undefined ? initialSize : fresh.fileSize,
-      fileMtimeMs: initialMtimeMs !== undefined ? initialMtimeMs : fresh.fileMtimeMs,
+      ...(typeof initialSize === "number" ? { fileSize: initialSize } : {}),
+      ...(typeof initialMtimeMs === "number" ? { fileMtimeMs: initialMtimeMs } : {}),
     };
     const guards = buildGuiFileLaunchGuards({
       workspace,

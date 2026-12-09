@@ -154,8 +154,8 @@ parse_missing_apt_packages() {
     local -a toks=()
     install_lines="$(
       printf '%s\n' "$dry_out" \
-        | grep -E '^[[:space:]]*((sudo|env|DEBIAN_FRONTEND=[^[:space:]]+)[[:space:]]+)*apt-get[[:space:]]+install([[:space:]]|$)' \
-        | grep -viE 'exited with|exit code' \
+        | grep -E '^[[:space:]]*((sudo([[:space:]]+--)?|su[[:space:]]+root|sh|env|DEBIAN_FRONTEND=[^[:space:]]+|-c|"|'"'"'|apt-get[[:space:]]+update[[:space:]]*&&)[[:space:]]*)*apt-get[[:space:]]+install([[:space:]]|$)' \
+        | grep -viE 'exited with|exit code|^[[:space:]]*Error:' \
         || true
     )"
     if [[ -n "$install_lines" ]]; then
@@ -240,29 +240,49 @@ rewrite_ubuntu_mirror_urls() {
 }
 
 filter_official_ubuntu_list() {
-  # Keeps only active deb/deb-src lines pointing to official Ubuntu archive/security/ports
-  # or Ubuntu runner mirror+file lists, dropping all third-party repositories.
+  # Strips inline `#` comments first, parses the actual apt URI token (skipping optional
+  # `[options]`), and keeps only active deb/deb-src lines pointing to official Ubuntu
+  # archive/security/ports or Ubuntu runner mirror+file lists.
   awk '
     /^[[:space:]]*#/ || /^[[:space:]]*$/ { next }
-    /^[[:space:]]*deb(-src)?[[:space:]]+/ {
-      if ($0 ~ /(https?:\/\/([a-z0-9-]+\.)*(archive|security|ports)\.ubuntu\.com\/|mirror\+file:\/etc\/apt\/apt-mirrors\.txt)/) {
-        print
+    {
+      line = $0
+      sub(/#.*$/, "", line)
+      if (line !~ /^[[:space:]]*deb(-src)?[[:space:]]+/) next
+      rest = line
+      sub(/^[[:space:]]*deb(-src)?[[:space:]]+/, "", rest)
+      if (rest ~ /^\[/) {
+        sub(/^\[[^]]*\][[:space:]]+/, "", rest)
+      }
+      split(rest, parts, /[[:space:]]+/)
+      uri = parts[1]
+      if (uri ~ /^(https?:\/\/([a-z0-9-]+\.)*(archive|security|ports)\.ubuntu\.com\/[^[:space:]]*|mirror\+file:\/etc\/apt\/apt-mirrors\.txt)$/) {
+        print line
       }
     }
   ' "$1" | rewrite_ubuntu_mirror_urls
 }
 
 filter_official_ubuntu_deb822() {
-  # Keeps only deb822 stanzas whose URIs refer exclusively to official Ubuntu archive/security/ports
-  # or Ubuntu runner mirror+file lists, stripping any third-party URIs or stanzas.
+  # Unfolds RFC-822 continuation lines before filtering `URIs:` so multi-line URIs
+  # cannot smuggle third-party mirrors into the official Ubuntu-only retry sources.
   awk '
     BEGIN { RS=""; ORS="\n\n" }
     {
-      n = split($0, lines, "\n")
+      n = split($0, raw, "\n")
+      fc = 0
+      for (i = 1; i <= n; i++) {
+        if (raw[i] ~ /^[[:space:]]*#/) continue
+        if (raw[i] ~ /^[ \t]/ && fc > 0) {
+          fields[fc] = fields[fc] " " raw[i]
+        } else if (raw[i] != "") {
+          fields[++fc] = raw[i]
+        }
+      }
       out = ""
       has_official_uri = 0
-      for (i = 1; i <= n; i++) {
-        line = lines[i]
+      for (i = 1; i <= fc; i++) {
+        line = fields[i]
         if (line ~ /^[[:space:]]*URIs:[[:space:]]*/) {
           rest = line
           sub(/^[[:space:]]*URIs:[[:space:]]*/, "", rest)
@@ -270,7 +290,7 @@ filter_official_ubuntu_deb822() {
           kept = ""
           for (j = 1; j <= m; j++) {
             u = uris[j]
-            if (u ~ /^(https?:\/\/([a-z0-9-]+\.)*(archive|security|ports)\.ubuntu\.com\/|mirror\+file:\/etc\/apt\/apt-mirrors\.txt)/) {
+            if (u ~ /^(https?:\/\/([a-z0-9-]+\.)*(archive|security|ports)\.ubuntu\.com\/[^[:space:]]*|mirror\+file:\/etc\/apt\/apt-mirrors\.txt)$/) {
               kept = (kept == "" ? u : kept " " u)
             }
           }
@@ -320,49 +340,64 @@ prepare_fallback_apt_sources() {
   echo "$src_root"
 }
 
-# Core Chromium runtime shared libraries (zero optional font packages) used ONLY if
+# Core Chromium runtime shared-library groups (zero optional font packages) used ONLY if
 # `playwright install-deps --dry-run chromium` times out or returns unparseable output.
-FALLBACK_CHROMIUM_SHARED_LIBS=(
-  libasound2t64
-  libasound2
-  libatk-bridge2.0-0
-  libatk1.0-0
-  libatspi2.0-0
-  libcairo2
-  libcups2
-  libdbus-1-3
-  libdrm2
-  libexpat1
-  libgbm1
-  libglib2.0-0
-  libnspr4
-  libnss3
-  libpango-1.0-0
-  libx11-6
-  libxcb1
-  libxcomposite1
-  libxdamage1
-  libxext6
-  libxfixes3
-  libxkbcommon0
-  libxrandr2
+# Each `|`-separated group prefers Ubuntu 24.04 (`t64`) concrete package names first and
+# falls back to pre-24.04 concrete names, skipping purely virtual packages.
+FALLBACK_CHROMIUM_SHARED_LIB_GROUPS=(
+  "libasound2t64|libasound2"
+  "libatk-bridge2.0-0t64|libatk-bridge2.0-0"
+  "libatk1.0-0t64|libatk1.0-0"
+  "libatspi2.0-0t64|libatspi2.0-0"
+  "libcairo2"
+  "libcups2t64|libcups2"
+  "libdbus-1-3"
+  "libdrm2"
+  "libexpat1"
+  "libgbm1"
+  "libglib2.0-0t64|libglib2.0-0"
+  "libnspr4"
+  "libnss3"
+  "libpango-1.0-0"
+  "libx11-6"
+  "libxcb1"
+  "libxcomposite1"
+  "libxdamage1"
+  "libxext6"
+  "libxfixes3"
+  "libxkbcommon0"
+  "libxrandr2"
 )
 
 resolve_fallback_shared_libs() {
   local apt_conf="$1"
-  local pkg
+  local group pkg installed_any show_out
+  local -a candidates=()
   local resolved=()
-  for pkg in "${FALLBACK_CHROMIUM_SHARED_LIBS[@]}"; do
-    if is_optional_font_package "$pkg"; then
+  for group in "${FALLBACK_CHROMIUM_SHARED_LIB_GROUPS[@]}"; do
+    IFS='|' read -r -a candidates <<< "$group"
+    installed_any=0
+    for pkg in "${candidates[@]}"; do
+      if dpkg-query -W -f='${Status}\n' "$pkg" 2>/dev/null | grep -q "install ok installed"; then
+        installed_any=1
+        break
+      fi
+    done
+    if [[ "$installed_any" -eq 1 ]]; then
       continue
     fi
-    if dpkg-query -W -f='${Status}\n' "$pkg" 2>/dev/null | grep -q "install ok installed"; then
-      continue
-    fi
-    # Skip virtual/unavailable names (e.g. libasound2 on noble when libasound2t64 replaces it).
-    if apt-cache -c "$apt_conf" show "$pkg" >/dev/null 2>&1; then
-      resolved+=("$pkg")
-    fi
+    for pkg in "${candidates[@]}"; do
+      if is_optional_font_package "$pkg"; then
+        continue
+      fi
+      # Require a concrete `Package: <pkg>` stanza; `apt-cache show` can exit 0 for
+      # purely virtual packages (such as `libasound2` on Ubuntu 24.04) with no stanza.
+      show_out="$(apt-cache -c "$apt_conf" show "$pkg" 2>/dev/null || true)"
+      if printf '%s\n' "$show_out" | grep -qx "Package: ${pkg}"; then
+        resolved+=("$pkg")
+        break
+      fi
+    done
   done
   if [[ ${#resolved[@]} -gt 0 ]]; then
     printf '%s\n' "${resolved[@]}" | sort -u

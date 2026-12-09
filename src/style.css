@@ -113,16 +113,17 @@ button:hover, summary:hover, details[open] > summary { background: var(--slate);
   font-size: .8125rem;
 }
 
-/* Session details disclosure */
-#diagnostics { position: relative; }
+/* Session details disclosure (static like #transfers so its panel anchors to .topbar's viewport edge) */
+#diagnostics { position: static; }
 summary { list-style: none; user-select: none; }
 summary::-webkit-details-marker { display: none; }
 
 .panel {
   position: absolute;
   bottom: calc(100% + .5rem);
-  right: 0;
+  right: var(--edge, .75rem);
   width: min(34rem, calc(100vw - 1.5rem));
+  max-width: calc(100vw - 1.5rem);
   max-height: calc(var(--desktop-viewport, 100dvh) - var(--bar) - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px) - 1.5rem);
   display: flex;
   flex-direction: column;
@@ -133,6 +134,17 @@ summary::-webkit-details-marker { display: none; }
   border: 1px solid var(--line);
   border-radius: 6px;
   box-shadow: 0 8px 24px rgb(0 0 0 / .5);
+}
+#diagnostics #share {
+  align-self: flex-start;
+  max-width: 100%;
+}
+#diagnostics #share span {
+  position: static;
+  width: auto;
+  height: auto;
+  overflow: hidden;
+  clip-path: none;
 }
 
 .facts { display: grid; gap: .4rem; margin: 0; font-size: .875rem; }
@@ -377,6 +389,11 @@ main { position: relative; min-height: 0; background: #000; }
 #retry { border-color: var(--accent); background: var(--accent); font-weight: 700; }
 #retry:hover { background: #2a5fe0; border-color: #2a5fe0; }
 
+@media (max-width: 44rem) {
+  .controls .summary-label { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+  #transfer-current { display: none; }
+  #diagnostics > summary, #transfers > summary { padding-inline: .5rem; }
+}
 @media (max-width: 30rem) {
   :root { --bar: 2.75rem; }
   .summary-label { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }

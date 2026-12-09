@@ -228,10 +228,11 @@ def test_28_wave_x_vscode_ui_gui_picker_and_transfer_commands(smoke: SmokeSessio
         assert page.evaluate("() => window.__neurodeskVscodeE2E.localMountsLoaded()") is False
 
         # 1. Invoke real VS Code command `neurodesk.mountFolder` -> choose Mount Read-Only -> lazy loads & mounts!
-        page.evaluate("() => { void window.__neurodeskVscodeE2E.executeCommand('neurodesk.mountFolder'); }")
+        page.evaluate("() => { window.__lastCmd = window.__neurodeskVscodeE2E.executeCommand('neurodesk.mountFolder'); }")
         ro_pick = page.locator(".quick-input-widget .quick-input-list-row", has_text="Mount Read-Only").first
         ro_pick.wait_for(state="visible", timeout=15000)
         ro_pick.click()
+        page.evaluate("() => window.__lastCmd")
         page.wait_for_function(
             "() => window.__neurodeskVscodeE2E.listLocalMounts().some((m) => m.name === 'bids_ui' && m.access === 'read')",
             timeout=15000,
@@ -239,7 +240,7 @@ def test_28_wave_x_vscode_ui_gui_picker_and_transfer_commands(smoke: SmokeSessio
         assert page.evaluate("() => window.__neurodeskVscodeE2E.localMountsLoaded()") is True
 
         # 2. Invoke `neurodesk.copyLocalToWorkspace` without args -> click QuickPick row -> confirm modal!
-        page.evaluate("() => { void window.__neurodeskVscodeE2E.executeCommand('neurodesk.copyLocalToWorkspace'); }")
+        page.evaluate("() => { window.__lastCmd = window.__neurodeskVscodeE2E.executeCommand('neurodesk.copyLocalToWorkspace'); }")
         qp_row = page.locator(".quick-input-widget .quick-input-list-row", has_text="/data/bids_ui").first
         qp_row.wait_for(state="visible", timeout=15000)
         qp_row.click()
@@ -247,6 +248,7 @@ def test_28_wave_x_vscode_ui_gui_picker_and_transfer_commands(smoke: SmokeSessio
         copy_modal_btn = page.locator(".monaco-dialog-box .monaco-button", has_text="Copy to /data").first
         copy_modal_btn.wait_for(state="visible", timeout=15000)
         copy_modal_btn.click()
+        page.evaluate("() => window.__lastCmd")
 
         page.wait_for_function(
             """async () => {
@@ -263,11 +265,12 @@ def test_28_wave_x_vscode_ui_gui_picker_and_transfer_commands(smoke: SmokeSessio
         # 3. Write an in-memory file and invoke `neurodesk.exportToLocalFolder` with its URI -> confirm modal!
         page.evaluate("() => window.__neurodeskVscodeE2E.writeMemoryFile('derivatives/result.txt', 'vsc-ui-export-ok')")
         page.evaluate(
-            "() => { void window.__neurodeskVscodeE2E.executeCommand('neurodesk.exportToLocalFolder', 'derivatives/result.txt'); }"
+            "() => { window.__lastCmd = window.__neurodeskVscodeE2E.executeCommand('neurodesk.exportToLocalFolder', 'derivatives/result.txt'); }"
         )
         export_modal_btn = page.locator(".monaco-dialog-box .monaco-button", has_text="Export").first
         export_modal_btn.wait_for(state="visible", timeout=15000)
         export_modal_btn.click()
+        page.evaluate("() => window.__lastCmd")
 
         page.wait_for_function(
             "() => window.__fakeHostRead('result.txt') === 'vsc-ui-export-ok'",
@@ -285,11 +288,12 @@ def test_28_wave_x_vscode_ui_gui_picker_and_transfer_commands(smoke: SmokeSessio
             ])"""
         )
         page.evaluate(
-            "() => { void window.__neurodeskVscodeE2E.executeCommand('neurodesk.openInGuiApp', 'derivatives/result.txt'); }"
+            "() => { window.__lastCmd = window.__neurodeskVscodeE2E.executeCommand('neurodesk.openInGuiApp', 'derivatives/result.txt'); }"
         )
         itk_row = page.locator(".quick-input-widget .quick-input-list-row", has_text="ITK-SNAP").first
         itk_row.wait_for(state="visible", timeout=15000)
         itk_row.click()
+        page.evaluate("() => window.__lastCmd")
 
         page.wait_for_function("() => window.__neurodeskVscodeE2E.getMockGuiLaunches().length === 1", timeout=10000)
         vsc_launches = page.evaluate("() => window.__neurodeskVscodeE2E.getMockGuiLaunches()")
@@ -305,7 +309,7 @@ def test_28_wave_x_vscode_ui_gui_picker_and_transfer_commands(smoke: SmokeSessio
 
         # 5. Mid-QuickPick file replacement must be rejected cleanly with zero extra launches!
         page.evaluate(
-            "() => { void window.__neurodeskVscodeE2E.executeCommand('neurodesk.openInGuiApp', 'derivatives/result.txt'); }"
+            "() => { window.__lastCmd = window.__neurodeskVscodeE2E.executeCommand('neurodesk.openInGuiApp', 'derivatives/result.txt'); }"
         )
         fsl_row = page.locator(".quick-input-widget .quick-input-list-row", has_text="FSLeyes").first
         fsl_row.wait_for(state="visible", timeout=15000)
@@ -316,6 +320,7 @@ def test_28_wave_x_vscode_ui_gui_picker_and_transfer_commands(smoke: SmokeSessio
             }"""
         )
         fsl_row.click()
+        page.evaluate("() => window.__lastCmd")
 
         page.locator(".notification-list-item", has_text="changed or was replaced during app selection").first.wait_for(
             state="visible", timeout=15000
@@ -328,6 +333,9 @@ def test_28_wave_x_vscode_ui_gui_picker_and_transfer_commands(smoke: SmokeSessio
             for e in smoke.console_errors
             if 'File "/data/derivatives/result.txt" changed or was replaced during app selection' not in e
         ]
+        # Clear open VS Code notification toasts before page unload so Monaco's NotificationService
+        # does not emit an unload-time `Canceled` rejection on `beforeunload`.
+        page.evaluate("() => window.__neurodeskVscodeE2E.executeCommand('notifications.clearAll')")
 
         print("  ✓ vscode.html real command QuickPicks/modals for Mount, Copy, Export, and GUI launch verified")
     finally:

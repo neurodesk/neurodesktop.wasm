@@ -124,7 +124,11 @@ copyDiagnosticsButton.addEventListener("click", () => {
   diagnosticsStatus.textContent = "Collecting…";
   // Start clipboard write synchronously in the user click gesture using a promise-backed
   // ClipboardItem (required by Safari/WebKit when collection awaits async probes).
-  const payloadPromise = collectSanitizedDesktopDiagnosticsJson();
+  let collectionError: unknown;
+  const payloadPromise = collectSanitizedDesktopDiagnosticsJson().catch((error) => {
+    collectionError = error;
+    throw error;
+  });
   const writePromise =
     typeof ClipboardItem === "function" && typeof navigator.clipboard?.write === "function"
       ? navigator.clipboard.write([
@@ -138,7 +142,7 @@ copyDiagnosticsButton.addEventListener("click", () => {
       diagnosticsStatus.textContent = "Copied sanitized diagnostics JSON.";
     })
     .catch((error) => {
-      diagnosticsStatus.textContent = `Could not copy diagnostics: ${errorText(error)}`;
+      diagnosticsStatus.textContent = `Could not copy diagnostics: ${errorText(collectionError ?? error)}`;
     })
     .finally(() => {
       copyDiagnosticsButton.disabled = false;
