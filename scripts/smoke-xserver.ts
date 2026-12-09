@@ -3,7 +3,7 @@ import { createKernel } from "unkernel/node";
 import { X_SHARE_SETUP } from "../src/container/x-env.ts";
 import { xImageBases } from "../src/container/x-images.ts";
 import { XServer } from "../src/container/xserver.ts";
-import { pollUntil, withSignal } from "./smoke-utils.ts";
+import { CHECK_NO_SURVIVING_PROCS_SH, pollUntil, withSignal } from "./smoke-utils.ts";
 
 /**
  * Live-VM X11 smoke test running the production `XServer` stack inside a real
@@ -271,13 +271,14 @@ try {
   assert.equal(x.hasActiveMount, false, "Desktop image mount must be unmounted after stop()");
   const alive = await vm.exec(
     "/bin/sh",
-    [
-      "-c",
-      "command -v pgrep >/dev/null 2>&1 || exit 99; pgrep -x Xorg >/dev/null 2>&1 || pgrep -x openbox >/dev/null 2>&1 || pgrep -x xev >/dev/null 2>&1",
-    ],
+    ["-c", CHECK_NO_SURVIVING_PROCS_SH, "check-procs", "Xorg", "openbox", "xev"],
     { timeout: 10_000, signal: globalSignal },
   );
-  assert.equal(alive.exitCode, 1, `Expected pgrep to confirm 0 surviving Xorg/Openbox/xev procs (exit 1), got ${alive.exitCode}`);
+  assert.equal(
+    alive.exitCode,
+    0,
+    `Expected pgrep to confirm 0 surviving Xorg/Openbox/xev procs (exit 0), got ${alive.exitCode}: ${alive.stderr.trim()}`,
+  );
   console.log(`[smoke-xserver ${elapsed()}] XServer stopped cleanly (idle, unmounted, 0 X/client procs).`);
 
   // Verify restart() boots a fresh Xorg/Openbox session cleanly and accepts pasteText() again.

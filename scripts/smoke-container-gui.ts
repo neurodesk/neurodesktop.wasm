@@ -4,7 +4,7 @@ import { createKernel } from "unkernel/node";
 import { ContainerRuntime } from "../src/container/runtime.ts";
 import { xImageBases } from "../src/container/x-images.ts";
 import { LocalMemoryFs } from "../src/storage/memory-fs.ts";
-import { pollUntil, withSignal } from "./smoke-utils.ts";
+import { CHECK_NO_SURVIVING_PROCS_SH, pollUntil, withSignal } from "./smoke-utils.ts";
 
 /**
  * Live-VM end-to-end container GUI launch smoke test running production `ContainerRuntime.launch()`
@@ -38,6 +38,13 @@ let runtime: ContainerRuntime | undefined;
 let startPromise: Promise<ContainerRuntime> | undefined;
 let tearingDown = false;
 let releaseCancelGate: (() => void) | undefined;
+const stoppedRuntimes = new WeakSet<ContainerRuntime>();
+
+async function stopRuntimeOnce(rt: ContainerRuntime, timeoutMs: number): Promise<void> {
+  if (stoppedRuntimes.has(rt)) return;
+  stoppedRuntimes.add(rt);
+  await withSignal(rt.stop(), AbortSignal.timeout(timeoutMs));
+}
 
 try {
   console.log(
@@ -70,7 +77,7 @@ try {
   started.then(
     (r) => {
       if (tearingDown) {
-        void r.stop().catch(() => {});
+        void stopRuntimeOnce(r, 10_000).catch(() => {});
       } else {
         runtime = r;
       }
@@ -195,22 +202,24 @@ try {
 
   const alive = await runtime.kernel.exec(
     "/bin/sh",
-    [
-      "-c",
-      "command -v pgrep >/dev/null 2>&1 || exit 99; pgrep -x Xorg >/dev/null 2>&1 || pgrep -x openbox >/dev/null 2>&1 || pgrep -x xev >/dev/null 2>&1",
-    ],
+    ["-c", CHECK_NO_SURVIVING_PROCS_SH, "check-procs", "Xorg", "openbox", "xev"],
     { timeout: 10_000, signal: globalSignal },
   );
-  assert.equal(alive.exitCode, 1, `Expected pgrep to confirm 0 surviving Xorg/Openbox/xev procs (exit 1), got ${alive.exitCode}`);
+  assert.equal(
+    alive.exitCode,
+    0,
+    `Expected pgrep to confirm 0 surviving Xorg/Openbox/xev procs (exit 0), got ${alive.exitCode}: ${alive.stderr.trim()}`,
+  );
 
   const ping = await runtime.kernel.exec("/bin/true", [], { timeout: 10_000, signal: globalSignal });
   assert.equal(ping.exitCode, 0, "Base VM must remain responsive after stopDisplay()");
   console.log(`[smoke-container-gui ${elapsed()}] Verified gated cancellation, teardown, and base VM health.`);
 
   // Stop the runtime cleanly and verify post-stop launch rejects.
-  await withSignal(runtime.stop(), AbortSignal.timeout(15_000));
   const stoppedRuntime = runtime;
   runtime = undefined;
+  startPromise = undefined;
+  await stopRuntimeOnce(stoppedRuntime, 15_000);
   await assert.rejects(
     () => stoppedRuntime.launch(PINNED_BUILD, "/bin/true", []),
     /stopped|disposed/i,
@@ -226,11 +235,14 @@ try {
   tearingDown = true;
   releaseCancelGate?.();
   if (runtime) {
-    await withSignal(runtime.stop(), AbortSignal.timeout(10_000)).catch(() => {});
+    const rt = runtime;
+    runtime = undefined;
+    startPromise = undefined;
+    await stopRuntimeOnce(rt, 10_000).catch(() => {});
   } else if (startPromise) {
     const lateRuntime = await withSignal(startPromise, AbortSignal.timeout(5_000)).catch(() => undefined);
     if (lateRuntime) {
-      await withSignal(lateRuntime.stop(), AbortSignal.timeout(10_000)).catch(() => {});
+      await stopRuntimeOnce(lateRuntime, 10_000).catch(() => {});
     }
   }
 }

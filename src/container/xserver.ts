@@ -436,7 +436,19 @@ export class XServer {
             done
             chroot "$root" xsetroot -solid '#2b2f36' || true
             chroot "$root" /usr/bin/env HOME=/root setsid openbox --config-file /etc/neurodesk-openbox.xml </dev/null >"$share/openbox.log" 2>&1 &
-            printf '%s\n' "$!" >"$share/openbox.pid"
+            openbox_pid=$!
+            printf '%s\n' "$openbox_pid" >"$share/openbox.pid"
+            # Wait for Openbox to finish startup and publish _NET_CLIENT_LIST (written after
+            # theme/desktop init and SubstructureRedirect setup) so the first launched GUI
+            # client can never map unmanaged before Openbox enters its event loop.
+            until chroot "$root" xprop -root _NET_CLIENT_LIST 2>/dev/null | grep -q 'window id #'; do
+              i=$((i + 1))
+              if [ "$i" -gt "$max_iters" ] || ! kill -0 "$xorg_pid" 2>/dev/null || ! kill -0 "$openbox_pid" 2>/dev/null; then
+                tail -40 "$share/openbox.log" "$share/Xorg.log" >&2 || true
+                exit 1
+              fi
+              sleep 0.2
+            done
           `,
           "sh",
           cookie,

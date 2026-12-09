@@ -71,8 +71,8 @@ export function mountStorageAndDiagnosticsPanel(host: StoragePanelHost): Storage
   let storageRefreshPromise: Promise<void> | undefined;
   let diagnosticsRefreshPromise: Promise<void> | undefined;
   let lastDiagnosticsReport: SanitizedDiagnosticsReport | undefined;
-  const pendingSaveBuilds = new Set<string>();
-  const pendingCancelBuilds = new Set<string>();
+  let lastSavedBudgetPreset: CacheBudgetPreset = (cvmfsBudgetSelect.value as CacheBudgetPreset) || "auto";
+  const pendingSaveAborts = new Map<string, AbortController>();
 
   function setStorageNote(text: string): void {
     storageNoteEl.textContent = text;
@@ -289,7 +289,7 @@ export function mountStorageAndDiagnosticsPanel(host: StoragePanelHost): Storage
     }
     saveArchiveBtn.hidden = false;
     const lib = host.peekArchiveLibrary();
-    const active = pendingSaveBuilds.has(build) || (lib?.isSaving(build) ?? false);
+    const active = pendingSaveAborts.has(build) || (lib?.isSaving(build) ?? false);
     const prog = lib?.activeProgress(build);
     saveArchiveBtn.textContent = active ? "Cancel save" : "Save locally";
     if (active && prog) {
@@ -316,19 +316,22 @@ export function mountStorageAndDiagnosticsPanel(host: StoragePanelHost): Storage
   }
 
   async function startLocalArchiveSave(build: string): Promise<void> {
-    if (pendingSaveBuilds.has(build)) return;
-    pendingSaveBuilds.add(build);
-    pendingCancelBuilds.delete(build);
+    if (pendingSaveAborts.has(build)) return;
+    const ac = new AbortController();
+    pendingSaveAborts.set(build, ac);
     updateSaveArchiveButton();
     try {
       const archiveLibrary = await host.getArchiveLibrary();
-      if (pendingCancelBuilds.delete(build)) {
-        setStorageNote(`Cancelled saving ${build}.`);
-        return;
+      if (ac.signal.aborted) {
+        throw new DOMException("Aborted", "AbortError");
       }
-      await archiveLibrary.saveBuild(build, () => {
-        updateSaveArchiveButton();
-      });
+      await archiveLibrary.saveBuild(
+        build,
+        () => {
+          updateSaveArchiveButton();
+        },
+        { signal: ac.signal },
+      );
       void host.getRuntime()?.warmOfflineBuild(build).catch(() => {});
       setStorageNote(`Saved ${build} locally. Used automatically when this build is next prepared.`);
       await refreshStoragePopover();
@@ -340,8 +343,9 @@ export function mountStorageAndDiagnosticsPanel(host: StoragePanelHost): Storage
       }
       await refreshStoragePopover();
     } finally {
-      pendingSaveBuilds.delete(build);
-      pendingCancelBuilds.delete(build);
+      if (pendingSaveAborts.get(build) === ac) {
+        pendingSaveAborts.delete(build);
+      }
       updateSaveArchiveButton();
     }
   }
@@ -349,14 +353,16 @@ export function mountStorageAndDiagnosticsPanel(host: StoragePanelHost): Storage
   saveArchiveBtn.addEventListener("click", () => {
     const selectedBuild = host.getSelectedBuild();
     if (!selectedBuild) return;
+    const pendingAc = pendingSaveAborts.get(selectedBuild);
+    if (pendingAc) {
+      pendingAc.abort(new DOMException("Aborted", "AbortError"));
+      host.peekArchiveLibrary()?.cancelSave(selectedBuild);
+      updateSaveArchiveButton();
+      return;
+    }
     const lib = host.peekArchiveLibrary();
     if (lib?.isSaving(selectedBuild)) {
       lib.cancelSave(selectedBuild);
-      return;
-    }
-    if (pendingSaveBuilds.has(selectedBuild)) {
-      pendingCancelBuilds.add(selectedBuild);
-      updateSaveArchiveButton();
       return;
     }
     void startLocalArchiveSave(selectedBuild);
@@ -381,6 +387,7 @@ export function mountStorageAndDiagnosticsPanel(host: StoragePanelHost): Storage
           isReadonlyTab: opfs.isReadOnly(),
         });
         storageLockBannerEl.hidden = !info.writerLockAvailable;
+        lastSavedBudgetPreset = info.cvmfsBudgetPreset;
         cvmfsBudgetSelect.value = info.cvmfsBudgetPreset;
         containerSourceSelect.value = info.containerSource;
         const budgetText = info.cvmfsBudgetBytes !== undefined ? formatSize(info.cvmfsBudgetBytes) : "unlimited";
@@ -517,6 +524,7 @@ export function mountStorageAndDiagnosticsPanel(host: StoragePanelHost): Storage
           import("../repository.ts"),
         ]);
         setCvmfsBudgetPreset(preset);
+        lastSavedBudgetPreset = preset;
         if (preset === "unlimited") {
           setStorageNote("Budget saved: unlimited.");
         } else {
@@ -532,6 +540,7 @@ export function mountStorageAndDiagnosticsPanel(host: StoragePanelHost): Storage
           }
         }
       } catch (err) {
+        cvmfsBudgetSelect.value = lastSavedBudgetPreset;
         setStorageNote(`Could not save budget: ${errorText(err)}`);
       } finally {
         await refreshStoragePopover().catch(() => {});

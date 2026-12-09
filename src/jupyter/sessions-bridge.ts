@@ -9,7 +9,7 @@ import type {
 } from "../../jupyter/src/bridge.ts";
 
 export interface SessionsBridgeDeps {
-  ensureRuntime: () => Promise<ContainerRuntime>;
+  ensureRuntime: (expectedStopCount?: number) => Promise<ContainerRuntime>;
   getCurrentRuntime: () => ContainerRuntime | undefined;
   getModuleSystem: (run: ContainerRuntime) => Promise<ModuleSystem>;
   normalizePath: (path: string) => string;
@@ -24,22 +24,37 @@ export interface SessionsBridgeDeps {
  */
 export function createSessionsBridge(deps: SessionsBridgeDeps) {
   return {
-    async startKernel(build: string, cwd: string): Promise<BridgeKernelHandle> {
-      const run = await deps.ensureRuntime();
+    async startKernel(build: string, cwd: string, expectedStopCount?: number): Promise<BridgeKernelHandle> {
+      const run = await deps.ensureRuntime(expectedStopCount);
+      if (deps.getCurrentRuntime() !== run) {
+        throw new Error("Container runtime was stopped during kernel startup.");
+      }
       try {
         const modules = await deps.getModuleSystem(run);
         await modules.bindForCaller(build);
       } catch (error) {
         console.warn(`[neurodesk] Could not pre-bind /run/modules into ${build}:`, error);
       }
+      if (deps.getCurrentRuntime() !== run) {
+        throw new Error("Container runtime was stopped during kernel startup.");
+      }
       const [{ PythonKernel }, prelude] = await Promise.all([
         import("../container/kernel.ts"),
         import("./runtime-host.ts").then(({ buildKernelPrelude }) => buildKernelPrelude(build)),
       ]);
+      if (deps.getCurrentRuntime() !== run) {
+        throw new Error("Container runtime was stopped during kernel startup.");
+      }
       const kernel = await PythonKernel.start(run, build, {
         cwd: deps.normalizePath(cwd),
         prelude,
       });
+      if (deps.getCurrentRuntime() !== run) {
+        try {
+          kernel.shutdown();
+        } catch {}
+        throw new Error("Container runtime was stopped during kernel startup.");
+      }
       deps.activeKernels.add(kernel);
       kernel.onState((state) => {
         if (state === "dead") deps.activeKernels.delete(kernel);
@@ -103,12 +118,19 @@ export function createSessionsBridge(deps: SessionsBridgeDeps) {
       onData: (text: string) => void,
       onExit: (code: number | null) => void,
       isCancelled?: () => boolean,
+      expectedStopCount?: number,
     ): Promise<BridgeTerminalHandle> {
       if (isCancelled?.()) throw new Error("Terminal closed before startup.");
-      const run = await deps.ensureRuntime();
+      const run = await deps.ensureRuntime(expectedStopCount);
       if (isCancelled?.()) throw new Error("Terminal closed during VM startup.");
+      if (deps.getCurrentRuntime() !== run) {
+        throw new Error("Container runtime was stopped during terminal startup.");
+      }
       const modules = await deps.getModuleSystem(run);
       if (isCancelled?.()) throw new Error("Terminal closed before shell launch.");
+      if (deps.getCurrentRuntime() !== run) {
+        throw new Error("Container runtime was stopped during terminal startup.");
+      }
       const pty = await modules.shell(cols, rows, cwd);
       if (deps.getCurrentRuntime() !== run || isCancelled?.()) {
         try { pty.kill("HUP"); } catch {}

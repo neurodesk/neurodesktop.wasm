@@ -25,11 +25,18 @@ export class ArchiveLibrary {
   private readonly active = new Map<string, AbortController>();
   private readonly progressMap = new Map<string, ArchiveSaveProgress>();
   private readonly listeners = new Set<(event: ArchiveSaveProgress) => void>();
+  private readonly openStorage?: () => Promise<ArchiveStorage | undefined>;
   private storagePromise?: Promise<ArchiveStorage | undefined>;
+
+  constructor(openStorage?: () => Promise<ArchiveStorage | undefined>) {
+    this.openStorage = openStorage;
+  }
 
   private getStorage(): Promise<ArchiveStorage | undefined> {
     if (!this.storagePromise) {
-      if (typeof navigator === "undefined" || typeof navigator.storage?.getDirectory !== "function") {
+      if (this.openStorage) {
+        this.storagePromise = this.openStorage();
+      } else if (typeof navigator === "undefined" || typeof navigator.storage?.getDirectory !== "function") {
         this.storagePromise = Promise.resolve(undefined);
       } else {
         this.storagePromise = ArchiveStorage.open().catch(() => undefined);
@@ -75,7 +82,7 @@ export class ArchiveLibrary {
   async saveBuild(
     build: string,
     onProgress?: (event: ArchiveSaveProgress) => void,
-    options?: { mirror?: Mirror; enableOnComplete?: boolean },
+    options?: { mirror?: Mirror; enableOnComplete?: boolean; signal?: AbortSignal },
   ): Promise<{ build: string; size: number }> {
     if (!isValidArchiveBuildId(build)) {
       throw new Error(`Invalid arm64 container build ID: ${build}`);
@@ -83,12 +90,20 @@ export class ArchiveLibrary {
     if (this.active.has(build)) {
       throw new Error(`Already saving ${build}.`);
     }
-    const storage = await this.getStorage();
-    if (!storage) {
-      throw new Error("Origin Private File System (OPFS) is unavailable in this browser.");
-    }
 
     const controller = new AbortController();
+    const externalSignal = options?.signal;
+    const onExternalAbort = () => controller.abort(externalSignal?.reason);
+    if (externalSignal) {
+      if (externalSignal.aborted) {
+        throw externalSignal.reason instanceof DOMException && externalSignal.reason.name === "AbortError"
+          ? externalSignal.reason
+          : new DOMException("Aborted", "AbortError");
+      }
+      externalSignal.addEventListener("abort", onExternalAbort, { once: true });
+    }
+    // Register in `this.active` synchronously BEFORE awaiting OPFS storage so Cancel Save
+    // works immediately even while `getStorage()` is still initializing.
     this.active.set(build, controller);
 
     const publish = (ev: ArchiveSaveProgress) => {
@@ -98,6 +113,13 @@ export class ArchiveLibrary {
     publish({ build, done: 0, total: 0, state: "starting" });
 
     try {
+      const storage = await this.getStorage();
+      if (controller.signal.aborted) {
+        throw new DOMException("Aborted", "AbortError");
+      }
+      if (!storage) {
+        throw new Error("Origin Private File System (OPFS) is unavailable in this browser.");
+      }
       await loadArchiveIndex().catch(() => {});
       const mirrors: Mirror[] = options?.mirror
         ? [options.mirror]
@@ -162,6 +184,7 @@ export class ArchiveLibrary {
       });
       throw err;
     } finally {
+      externalSignal?.removeEventListener("abort", onExternalAbort);
       this.active.delete(build);
     }
   }

@@ -1,20 +1,35 @@
 import { posix } from "node:path";
+import { parseSync } from "rolldown/experimental";
 
 /**
  * Extracts all static relative ES module import / re-export specifiers (`./...` or `../...`)
- * from a JS asset (including Vite/Rolldown minified output such as `import{a as e}from"./x.js"`,
- * `import*as a from"./y.js"`, `import"./z.js"`, `export{a}from"./w.js"`, `export*from"./v.js"`),
- * while excluding dynamic `import("...")` expressions.
+ * from a JS asset using Rolldown's OXC parser (`parseSync`), while ignoring dynamic
+ * `import("...")` expressions and string/template literals.
  */
-const STATIC_ES_SPECIFIER_RE =
-  /(?:^|[;}\n])\s*(?:import\s*(?:(?:[\w$]+\s*,\s*)?(?:\{[^}]*\}|\*\s*as\s*[\w$]+)|[\w$]+)\s*from\s*|import\s*|export\s*(?:\*(?:\s*as\s*[\w$]+)?|\{[^}]*\})\s*from\s*)["'](\.\.?\/[^"']+\.js)["']/g;
-
 export function extractStaticRelativeImports(source) {
+  const parsed = parseSync("chunk.mjs", source);
+  if (parsed.errors.length > 0) {
+    throw new SyntaxError(
+      `Failed to parse JS asset for static imports: ${parsed.errors[0].message ?? String(parsed.errors[0])}`,
+    );
+  }
   const out = [];
   const seen = new Set();
-  for (const match of source.matchAll(STATIC_ES_SPECIFIER_RE)) {
-    const spec = match[1];
-    if (spec && !seen.has(spec)) {
+  for (const stmt of parsed.program.body) {
+    if (
+      stmt.type !== "ImportDeclaration" &&
+      stmt.type !== "ExportNamedDeclaration" &&
+      stmt.type !== "ExportAllDeclaration"
+    ) {
+      continue;
+    }
+    const spec = stmt.source?.value;
+    if (
+      typeof spec === "string" &&
+      (spec.startsWith("./") || spec.startsWith("../")) &&
+      spec.endsWith(".js") &&
+      !seen.has(spec)
+    ) {
       seen.add(spec);
       out.push(spec);
     }

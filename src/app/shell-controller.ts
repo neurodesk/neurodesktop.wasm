@@ -197,10 +197,22 @@ export class ShellController {
     }
     if (mode === this.shellMode && (this.shellTerminal?.running || this.awaitingShellStart)) return;
     this.shellMode = mode;
-    if (mode === "modules") void this.startModulesShell();
-    else {
+    if (mode === "modules") {
+      void this.startModulesShell();
+    } else {
       const build = this.host.getSelectedBuild();
-      if (build) void this.startShell(build);
+      if (build) {
+        void this.startShell(build);
+      } else {
+        // Invalidate any in-flight Modules import/start so commands in Container mode can
+        // never be delivered to the base-system Modules shell while no build is selected.
+        this.shellGeneration++;
+        this.awaitingShellStart = false;
+        this.preLoadPending = [];
+        this.shellBuild = undefined;
+        this.buildLabelEl.textContent = "";
+        this.shellTerminal?.detachForSwitch("Select a container to start a shell.", false);
+      }
     }
   }
 }

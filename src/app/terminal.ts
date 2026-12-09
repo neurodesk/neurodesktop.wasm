@@ -63,15 +63,16 @@ export class ShellTerminal {
 
   /**
    * Synchronously detaches and terminates any active PTY (e.g. while a new shell's
-   * modules are still importing) so keystrokes can never leak to the previous shell.
+   * modules are still importing, or when switching to an idle mode) so keystrokes
+   * can never leak to the previous shell and queued output chunks are dropped.
    */
-  detachForSwitch(statusMessage?: string): void {
+  detachForSwitch(statusMessage?: string, expectStart = true): void {
     this.generation++;
     const previous = this.pty;
     this.pty = undefined;
     previous?.kill("HUP");
     this.restart = undefined;
-    this.starting = true;
+    this.starting = expectStart;
     this.pending = [];
     this.terminal.reset();
     if (statusMessage) {
@@ -109,6 +110,7 @@ export class ShellTerminal {
       const decoder = new TextDecoder();
       await shell.output.pipeTo(new WritableStream({
         write: (bytes) => {
+          if (generation !== this.generation) return;
           this.terminal.write(decoder.decode(bytes, { stream: true }));
           this.onOutput?.();
         },

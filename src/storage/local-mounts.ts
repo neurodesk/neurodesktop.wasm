@@ -447,15 +447,23 @@ export class LocalMounts implements LocalMountsLike {
       const releaseWriteLock = locked.releaseWriteLock;
       try {
         await ensureWritePermission(handle, name);
-        if (rec.attachedRuntime) {
-          await rec.attachedRuntime.unmountFolder(name);
+        const rt = rec.attachedRuntime;
+        if (rt && this.state.runtime === rt) {
+          await rt.unmountFolder(name);
           rec.folderFs.setReadOnly(false);
-          try {
-            await rec.attachedRuntime.mountFolder(name, rec.fs, { readOnly: false });
-          } catch (err) {
-            rec.folderFs.setReadOnly(true);
-            await rec.attachedRuntime.mountFolder(name, rec.fs, { readOnly: true }).catch(() => {});
-            throw err;
+          if (this.state.runtime === rt && rec.attachedRuntime === rt) {
+            try {
+              await rt.mountFolder(name, rec.fs, { readOnly: false });
+            } catch (err) {
+              rec.folderFs.setReadOnly(true);
+              if (this.state.runtime === rt && rec.attachedRuntime === rt) {
+                await rt.mountFolder(name, rec.fs, { readOnly: true }).catch(() => {});
+              }
+              throw err;
+            }
+            if (this.state.runtime !== rt || rec.attachedRuntime !== rt) {
+              await rt.unmountFolder(name).catch(() => {});
+            }
           }
         } else {
           rec.folderFs.setReadOnly(false);
@@ -544,9 +552,10 @@ export class LocalMounts implements LocalMountsLike {
       if (onlyIfSavedId && (!rec.info.savedId || !onlyIfSavedId.has(rec.info.savedId))) {
         return;
       }
-      if (rec.attachedRuntime) {
-        await rec.attachedRuntime.unmountFolder(name);
-        rec.attachedRuntime = undefined;
+      const rt = rec.attachedRuntime;
+      if (rt) {
+        await rt.unmountFolder(name);
+        if (rec.attachedRuntime === rt) rec.attachedRuntime = undefined;
       }
       rec.releaseWriteLock?.();
       rec.releaseWriteLock = undefined;

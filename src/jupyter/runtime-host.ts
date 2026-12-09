@@ -208,16 +208,23 @@ export async function bootJupyterRuntime(options: {
     disk?.close();
     throw error;
   }
+  let attached = false;
   try {
     await installJupyterHostCommands(run, options.workspace);
     const tools = await run.tools();
+    if (options.isCancelled()) {
+      throw new Error("Container runtime was stopped during startup.");
+    }
+    attached = true;
     await options.localMounts.attachRuntime(run);
     if (options.isCancelled()) {
       throw new Error("Container runtime was stopped during startup.");
     }
     return { runtime: run, disk, tools };
   } catch (error) {
-    await options.localMounts.attachRuntime(undefined).catch(() => {});
+    if (attached && !options.isCancelled()) {
+      await options.localMounts.attachRuntime(undefined).catch(() => {});
+    }
     await run.stop().catch(() => {});
     disk?.close();
     throw error;

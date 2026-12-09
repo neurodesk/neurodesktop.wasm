@@ -163,7 +163,7 @@ function focusFrame(): void {
 }
 
 const sessionsDeps: SessionsBridgeDeps = {
-  ensureRuntime: () => session.ensureRuntime(),
+  ensureRuntime: (expectedStopCount?: number) => session.ensureRuntime(expectedStopCount),
   getCurrentRuntime: () => session.currentRuntime,
   getModuleSystem: (run) => session.getModuleSystem(run),
   normalizePath: normalizeBridgePath,
@@ -358,7 +358,7 @@ const bridge: NeurodeskBridge = {
     if (session.stopCount !== startStopCount) {
       throw new Error("Container runtime was stopped during kernel startup.");
     }
-    return sb.startKernel(build, cwd);
+    return sb.startKernel(build, cwd, startStopCount);
   },
 
   async startTerminal(
@@ -376,7 +376,7 @@ const bridge: NeurodeskBridge = {
     if (session.stopCount !== startStopCount) {
       throw new Error("Container runtime was stopped during terminal startup.");
     }
-    return sb.startTerminal(cols, rows, cwd, onData, onExit, isCancelled);
+    return sb.startTerminal(cols, rows, cwd, onData, onExit, isCancelled, startStopCount);
   },
 
   displayAvailable(): boolean {

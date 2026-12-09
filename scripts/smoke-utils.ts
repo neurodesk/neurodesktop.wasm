@@ -65,3 +65,25 @@ export function withSignal<T>(promise: Promise<T>, signal: AbortSignal): Promise
     );
   });
 }
+
+/**
+ * POSIX `/bin/sh -c` script that takes exact process names via `"$@"` and checks
+ * `pgrep -x "$proc"` independently for each name. Exits 0 only when every `pgrep`
+ * call returns 1 (no match), 99 if `pgrep` is missing, 10 if any process is still
+ * running, or `pgrep`'s non-1 error code if `pgrep` itself fails.
+ */
+export const CHECK_NO_SURVIVING_PROCS_SH = [
+  "command -v pgrep >/dev/null 2>&1 || exit 99",
+  'for proc in "$@"; do',
+  '  pgrep -x "$proc" >/dev/null 2>&1',
+  "  rc=$?",
+  '  if [ "$rc" -eq 0 ]; then',
+  '    echo "still running: $proc" >&2',
+  "    exit 10",
+  '  elif [ "$rc" -ne 1 ]; then',
+  '    echo "pgrep failed for $proc (exit $rc)" >&2',
+  '    exit "$rc"',
+  "  fi",
+  "done",
+  "exit 0",
+].join("\n");

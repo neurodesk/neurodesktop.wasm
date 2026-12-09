@@ -96,7 +96,12 @@ export class ToolPanelController {
     this.buildSelect.value = chosenBuild;
     // Start build selection immediately BEFORE awaiting file discovery so an older tool selection
     // can never finish later and overwrite selectedBuild or a manual version change.
-    const buildPromise = this.selectBuild(chosenBuild);
+    // Attach a settlement handler immediately so a fast rejection during form/file discovery never
+    // surfaces as an unhandledrejection.
+    const settledBuild = this.selectBuild(chosenBuild).then(
+      () => ({ ok: true as const }),
+      (error: unknown) => ({ ok: false as const, error }),
+    );
 
     if (!this.formMod) {
       this.formMod = await import("./form.ts");
@@ -138,7 +143,10 @@ export class ToolPanelController {
       currentFiles = found;
       if (this.form) this.form.setFiles(currentFiles);
     }
-    await buildPromise;
+    const buildOutcome = await settledBuild;
+    if (!buildOutcome.ok && gen === this.toolSelectGen) {
+      throw buildOutcome.error;
+    }
   }
 
   renderGuiApps(build: string): void {
