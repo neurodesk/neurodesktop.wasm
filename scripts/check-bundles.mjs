@@ -91,6 +91,9 @@ const FORBIDDEN_STATIC_PATTERNS = {
 // Content markers that MUST exist in some built `dist/assets/*.js` chunk (so the check
 // cannot go silently stale if renamed) yet MUST NOT appear in any static JS asset of the entry.
 const FORBIDDEN_STATIC_MARKERS = {
+  "index.html": [
+    "__neurodeskDesktopE2E",
+  ],
   "containers.html": [
     "neurodesk-mount-rw:",
     "isSameEntry",

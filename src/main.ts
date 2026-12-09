@@ -206,6 +206,24 @@ async function mountRepository(vm: KernelHandle, signal: AbortSignal, menuBundle
   }
 }
 
+function attachDesktopDisplay(vm: WorkerKernel, signal: AbortSignal): HTMLCanvasElement {
+  const canvas = document.querySelector<HTMLCanvasElement>("#screen")!;
+  desktop.dataset.scale = desktopScaleMode;
+  attachedDesktop = attachDesktop(vm, canvas, signal, {
+    size: (host) => desktopSize(host, { scaleMode: desktopScaleMode }),
+    dpr: currentScaleDpr,
+  });
+  displayScaleButton.disabled = false;
+  return canvas;
+}
+
+function activateDesktopSessionUi(vm: WorkerKernel, canvas: HTMLCanvasElement, signal: AbortSignal): void {
+  enableTouchControls(vm, canvas, signal, appendLog);
+  enableFolderSharing(vm, appendLog, signal);
+  overlay.hidden = true;
+  if (document.activeElement === document.body) canvas.focus({ preventScroll: true });
+}
+
 const memoryFallbackMiB = Object.freeze([
   3072, 2560, 2048, 1792, 1536, 1280, 1024, 768, 512, 384, 256, 192, 128, 96, 64,
 ]);
@@ -280,13 +298,7 @@ async function boot(): Promise<void> {
     void import("node-forge").catch(() => {});
     const online = (await vm.stats()).cpus;
     document.querySelector("#memory")!.textContent = `${vm.memoryMiB} MiB RAM · ${online} vCPU${online === 1 ? "" : "s"}`;
-    const canvas = document.querySelector<HTMLCanvasElement>("#screen")!;
-    desktop.dataset.scale = desktopScaleMode;
-    attachedDesktop = attachDesktop(vm, canvas, session.signal, {
-      size: (host) => desktopSize(host, { scaleMode: desktopScaleMode }),
-      dpr: currentScaleDpr,
-    });
-    displayScaleButton.disabled = false;
+    const canvas = attachDesktopDisplay(vm, session.signal);
     // The filesystem is range-read on demand. A cold CDN boot can take
     // longer to reach the first guest command than the SDK's default 30 s.
     const ready = await vm.exec("/bin/true", [], { user: "user", timeout: 600_000, signal: session.signal });
@@ -301,12 +313,9 @@ async function boot(): Promise<void> {
     if (failed) return;
     progress.finish("desktop");
     enableDesktopLaunchers(vm, canvas, session.signal, appendLog);
-    enableTouchControls(vm, canvas, session.signal, appendLog);
-    enableFolderSharing(vm, appendLog, session.signal);
     image.close();
-    overlay.hidden = true;
+    activateDesktopSessionUi(vm, canvas, session.signal);
     enableDesktopReadyLauncher(vm, canvas, session.signal, appendLog);
-    if (document.activeElement === document.body) canvas.focus({ preventScroll: true });
     // Application discovery can finish after the desktop becomes interactive.
     const [filesystem] = await Promise.all([
       mountRepository(vm, session.signal, image.menu),
@@ -335,4 +344,19 @@ async function boot(): Promise<void> {
   }
 }
 
-void boot();
+const startupParams = new URLSearchParams(location.search);
+const isLoopback = location.hostname === "127.0.0.1" || location.hostname === "localhost";
+if (isLoopback && startupParams.get("e2e") === "1" && startupParams.get("noboot") === "1") {
+  void import("./desktop-e2e-hooks.ts").then(({ installDesktopE2EHooks }) => {
+    installDesktopE2EHooks({
+      attachDesktopDisplay,
+      activateDesktopSessionUi,
+      appendLog,
+      setMockCvmfs: (fs) => {
+        activeCvmfs = fs;
+      },
+    });
+  });
+} else {
+  void boot();
+}
