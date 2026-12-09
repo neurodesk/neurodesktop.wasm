@@ -3,7 +3,7 @@ import { Widget } from "@lumino/widgets";
 import {
   errorMessage,
   getBridge,
-  GUI_IMAGING_EXT_RE,
+  VOLUMETRIC_GUI_EXT_RE,
   type BridgeGuiApp,
   type BridgeGuiFileBinding,
 } from "./bridge.ts";
@@ -12,7 +12,7 @@ const IMAGE_GUI_PREFERENCE = [/fsleyes/i, /itk-?snap/i, /mrview/i, /freeview/i, 
 
 function pickDefaultAppIndex(apps: readonly BridgeGuiApp[], filePath?: string): number {
   if (!apps.length) return 0;
-  if (filePath && GUI_IMAGING_EXT_RE.test(filePath)) {
+  if (filePath && VOLUMETRIC_GUI_EXT_RE.test(filePath)) {
     for (const pattern of IMAGE_GUI_PREFERENCE) {
       const idx = apps.findIndex((a) => pattern.test(a.label) || pattern.test(a.exec));
       if (idx >= 0) return idx;

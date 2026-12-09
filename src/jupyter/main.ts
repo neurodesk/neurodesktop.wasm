@@ -147,6 +147,8 @@ let pendingPipelineDraft: BridgePendingPipeline | undefined;
 let archiveLibraryPromise: Promise<ArchiveLibrary> | undefined;
 let archiveLibraryInstance: ArchiveLibrary | undefined;
 let mockGuiState: JupyterMockGuiState | undefined;
+const guiFileHandleBindings = new Map<string, FileSystemFileHandle>();
+let guiFileBindingSeq = 0;
 
 const displayBridge = createDisplayBridge({
   displayWanted,
@@ -1006,7 +1008,26 @@ const bridge: NeurodeskBridge = {
       throw new Error("Display is disabled for this session (remove ?gui=0 to enable X11).");
     }
     const { resolveGuiGuestFileArg } = await import("./runtime-host.ts");
-    return await resolveGuiGuestFileArg(workspace, wsPath, localMounts);
+    const bound = await resolveGuiGuestFileArg(workspace, wsPath, localMounts);
+    let bindingId: string | undefined;
+    if (bound.fileHandle) {
+      bindingId = `gf-${++guiFileBindingSeq}`;
+      guiFileHandleBindings.set(bindingId, bound.fileHandle);
+      if (guiFileHandleBindings.size > 64) {
+        const oldest = guiFileHandleBindings.keys().next().value;
+        if (oldest !== undefined) guiFileHandleBindings.delete(oldest);
+      }
+    }
+    return {
+      wsPath: bound.wsPath,
+      guestPath: bound.guestPath,
+      ...(bound.mountRoot !== undefined ? { mountRoot: bound.mountRoot } : {}),
+      ...(bound.mountId !== undefined ? { mountId: bound.mountId } : {}),
+      ...(bound.memoryIno !== undefined ? { memoryIno: bound.memoryIno } : {}),
+      ...(bound.fileSize !== undefined ? { fileSize: bound.fileSize } : {}),
+      ...(bound.fileMtimeMs !== undefined ? { fileMtimeMs: bound.fileMtimeMs } : {}),
+      ...(bindingId !== undefined ? { bindingId } : {}),
+    };
   },
 
   async openInGuiApp(
@@ -1017,57 +1038,18 @@ const bridge: NeurodeskBridge = {
     if (!displayWanted) {
       throw new Error("Display is disabled for this session (remove ?gui=0 to enable X11).");
     }
-    const { defaultGuiAppForFile, resolveGuiGuestFileArg } = await import("./runtime-host.ts");
+    const { buildGuiFileLaunchGuards, defaultGuiAppForFile, resolveGuiGuestFileArg } = await import("./runtime-host.ts");
     const fresh = await resolveGuiGuestFileArg(workspace, wsPath, localMounts);
-    const resolved = binding ?? fresh;
-    if (binding) {
-      if (binding.wsPath !== fresh.wsPath || binding.guestPath !== fresh.guestPath) {
-        throw new Error(`GUI file binding mismatch for "${wsPath}"; please retry.`);
-      }
-      if (binding.mountId !== fresh.mountId || binding.memoryIno !== fresh.memoryIno) {
-        throw new Error(`File "/data/${fresh.wsPath}" changed or was remounted during app selection; please retry.`);
-      }
-    }
-    const cleanPath = resolved.wsPath;
-    const guestPath = resolved.guestPath;
-    const rootSeg = cleanPath.split("/")[0] ?? "";
-    const initialMountId = resolved.mountId;
-    const initialIno = resolved.memoryIno;
-
-    const assertFileBinding = () => {
-      if (initialMountId !== undefined) {
-        const currentMount = localMounts.get(rootSeg);
-        if (!currentMount || currentMount.mountId !== initialMountId) {
-          throw new Error(`Local folder "${rootSeg}" changed or was unmounted before GUI launch.`);
-        }
-      } else {
-        if (workspace.folders.has(rootSeg)) {
-          throw new Error(`Workspace path "/data/${cleanPath}" is now shadowed by a mounted local folder.`);
-        }
-        const st = workspace.memory.stat(`/${cleanPath}`);
-        if (!st) {
-          throw new Error(`File "/data/${cleanPath}" is no longer present in the workspace.`);
-        }
-        if (st.type !== "file") {
-          throw new Error(`Refusing to open non-regular entry "/data/${cleanPath}" (${st.type}) in a GUI app.`);
-        }
-        if (initialIno !== undefined && st.ino !== undefined && st.ino !== initialIno) {
-          throw new Error(`File "/data/${cleanPath}" was replaced before GUI launch; please retry.`);
-        }
-      }
-    };
-
-    const revalidateFile = async () => {
-      assertFileBinding();
-      const st = await workspace.stat(cleanPath).catch(() => undefined);
-      if (!st) {
-        throw new Error(`File "/data/${cleanPath}" is no longer present in the workspace.`);
-      }
-      if (st.type !== "file") {
-        throw new Error(`Refusing to open non-regular entry "/data/${cleanPath}" (${st.type}) in a GUI app.`);
-      }
-      assertFileBinding();
-    };
+    const boundHandle = binding?.bindingId ? guiFileHandleBindings.get(binding.bindingId) : fresh.fileHandle;
+    if (binding?.bindingId) guiFileHandleBindings.delete(binding.bindingId);
+    const { cleanPath, guestPath, assertFileBinding, revalidateFile } = await buildGuiFileLaunchGuards({
+      workspace,
+      localMounts,
+      rawPath: wsPath,
+      fresh,
+      binding,
+      boundHandle,
+    });
 
     let chosen: BridgeGuiApp | undefined;
     if (app) {

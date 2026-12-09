@@ -4,12 +4,12 @@ import type { LocalMountsLike } from "./local-mount-types.ts";
 export const DEFAULT_COPY_TO_WORKSPACE_BUDGET_BYTES = 128 * 1024 * 1024; // 128 MiB safe in-memory ceiling
 export const DEFAULT_TRANSFER_MAX_ENTRIES = 2_000;
 export const DEFAULT_TRANSFER_MAX_DEPTH = 12;
-const COPY_CHUNK_BYTES = 2 * 1024 * 1024;
 
 export interface CopyPlanItem {
   sourcePath: string;
   destPath: string;
   size: number;
+  mtimeMs?: number;
 }
 
 export interface CopyToWorkspacePlan {
@@ -115,7 +115,12 @@ export async function planCopyToWorkspace(
   const rootStat = await workspace.stat(cleanSrc);
   if (rootStat.type !== "dir") {
     const size = rootStat.size ?? 0;
-    items.push({ sourcePath: cleanSrc, destPath: destRoot, size });
+    items.push({
+      sourcePath: cleanSrc,
+      destPath: destRoot,
+      size,
+      ...(typeof rootStat.mtimeMs === "number" ? { mtimeMs: rootStat.mtimeMs } : {}),
+    });
     totalBytes = size;
   } else {
     const walk = async (curSrc: string, curDest: string, depth: number): Promise<void> => {
@@ -138,7 +143,12 @@ export async function planCopyToWorkspace(
           await walk(entry.path, nextDest, depth + 1);
         } else {
           const size = entry.size ?? 0;
-          items.push({ sourcePath: entry.path, destPath: nextDest, size });
+          items.push({
+            sourcePath: entry.path,
+            destPath: nextDest,
+            size,
+            ...(typeof entry.mtimeMs === "number" ? { mtimeMs: entry.mtimeMs } : {}),
+          });
           totalBytes += size;
         }
       }
@@ -210,8 +220,9 @@ export async function commitCopyToWorkspace(
     if (workspace.folders.has(segs[0])) {
       throw new Error(`Refusing to copy into mounted folder "${segs[0]}".`);
     }
-    // Open a single immutable File/Blob snapshot per file so chunks can never mix two
-    // versions of a concurrently modified host file, and validate exact planned byte size.
+    // Read the entire budget-bounded file from a single `File`/`Blob` snapshot in ONE
+    // `arrayBuffer()` call (no multi-slice `File.slice()` re-opens or JS yields mid-file)
+    // and verify size + mtime before and after reading so partial/mixed versions are rejected.
     const snapshot = await workspace.blob(item.sourcePath);
     assertMountUnchanged();
     if (options?.signal?.aborted) {
@@ -222,27 +233,39 @@ export async function commitCopyToWorkspace(
         `Source file "${item.sourcePath}" changed during copy (expected ${item.size} bytes, got ${snapshot.size}); please retry.`,
       );
     }
-    // Stream in bounded slices from the single snapshot so huge allocations don't spike concurrently.
-    const buf = new Uint8Array(item.size);
-    let off = 0;
-    while (off < item.size) {
-      assertMountUnchanged();
-      if (options?.signal?.aborted) {
-        throw new DOMException("Copy to workspace was cancelled.", "AbortError");
-      }
-      const chunkLen = Math.min(COPY_CHUNK_BYTES, item.size - off);
-      const chunk = new Uint8Array(await snapshot.slice(off, off + chunkLen).arrayBuffer());
-      if (chunk.byteLength !== chunkLen) {
-        throw new Error(
-          `Source file "${item.sourcePath}" changed during copy (expected ${item.size} bytes, got ${off + chunk.byteLength}); please retry.`,
-        );
-      }
-      buf.set(chunk, off);
-      off += chunk.byteLength;
-      copiedBytes += chunk.byteLength;
-      options?.onProgress?.(copiedBytes, plan.totalBytes, item.destPath);
+    const snapMtime = "lastModified" in snapshot && typeof (snapshot as File).lastModified === "number"
+      ? (snapshot as File).lastModified
+      : undefined;
+    if (item.mtimeMs !== undefined && snapMtime !== undefined && Math.trunc(snapMtime) !== Math.trunc(item.mtimeMs)) {
+      throw new Error(`Source file "${item.sourcePath}" was modified after copy preview; please retry.`);
     }
-    // Re-check abort & mount identity AFTER the final slice before staging.
+
+    const buf = new Uint8Array(await snapshot.arrayBuffer());
+    assertMountUnchanged();
+    if (options?.signal?.aborted) {
+      throw new DOMException("Copy to workspace was cancelled.", "AbortError");
+    }
+    if (buf.byteLength !== item.size) {
+      throw new Error(
+        `Source file "${item.sourcePath}" changed during copy (expected ${item.size} bytes, got ${buf.byteLength}); please retry.`,
+      );
+    }
+    const postStat = await workspace.stat(item.sourcePath);
+    if (
+      postStat.type !== "file" ||
+      (postStat.size ?? 0) !== item.size ||
+      (item.mtimeMs !== undefined &&
+        postStat.mtimeMs !== undefined &&
+        Math.trunc(postStat.mtimeMs) !== Math.trunc(item.mtimeMs)) ||
+      (snapMtime !== undefined &&
+        postStat.mtimeMs !== undefined &&
+        Math.trunc(postStat.mtimeMs) !== Math.trunc(snapMtime))
+    ) {
+      throw new Error(`Source file "${item.sourcePath}" changed during copy; please retry.`);
+    }
+    copiedBytes += buf.byteLength;
+    options?.onProgress?.(copiedBytes, plan.totalBytes, item.destPath);
+    // Re-check abort & mount identity AFTER progress callback before staging.
     assertMountUnchanged();
     if (options?.signal?.aborted) {
       throw new DOMException("Copy to workspace was cancelled.", "AbortError");
@@ -503,7 +526,16 @@ export async function commitWriteBack(
       if (!checkCanMutate(item.targetRelPath)) break;
 
       let stream: FileSystemWritableFileStream | undefined;
-      let cleanupEmptyCreatedFile: (() => Promise<void>) | undefined;
+      let createdHostHandle = false;
+      const reportCancelledAfterCreate = () => {
+        if (createdHostHandle && options?.signal?.aborted) {
+          failed.push({
+            path: item.targetRelPath,
+            error:
+              "Export cancelled after opening the host target; an empty file may remain on disk (host files are never deleted automatically). Re-run with Overwrite if needed.",
+          });
+        }
+      };
       try {
         // Resolve parent directory first, then check leaf existence directly on `dir`
         // immediately before opening/creating the file handle.
@@ -570,14 +602,31 @@ export async function commitWriteBack(
           }
         }
 
-        // Re-check cancellation & mount identity immediately BEFORE creating the host file entry.
+        // Re-check cancellation & mount identity immediately BEFORE opening/creating the host file entry.
         if (!checkCanMutate(item.targetRelPath)) break;
-        const fileHandle = await dir.getFileHandle(fileName, { create: true });
-        if (!allowOverwrite) {
+        let fileHandle: FileSystemFileHandle;
+        if (allowOverwrite) {
+          // For previewed overwrite targets, try opening without `create: true` first so cancelling
+          // before `stream.close()` leaves the pre-existing file intact without creating an empty entry.
+          try {
+            fileHandle = await dir.getFileHandle(fileName, { create: false });
+          } catch (err) {
+            if (err instanceof DOMException && err.name === "NotFoundError") {
+              if (!checkCanMutate(item.targetRelPath)) break;
+              fileHandle = await dir.getFileHandle(fileName, { create: true });
+              createdHostHandle = true;
+            } else {
+              throw err;
+            }
+          }
+        } else {
+          fileHandle = await dir.getFileHandle(fileName, { create: true });
+          createdHostHandle = true;
           // FSAA lacks O_EXCL; verify the opened handle does not already hold non-empty data
           // created concurrently by an external OS process between `dirHasEntry` and `create: true`.
           const currentFile = await fileHandle.getFile();
           if (currentFile.size > 0) {
+            createdHostHandle = false;
             if (conflictPolicy === "skip") {
               skipped.push(item.targetRelPath);
             } else {
@@ -588,46 +637,34 @@ export async function commitWriteBack(
             }
             continue;
           }
-          cleanupEmptyCreatedFile = async () => {
-            try {
-              const current = await fileHandle.getFile();
-              if (current.size === 0) {
-                await dir.removeEntry(fileName);
-              }
-            } catch {}
-          };
         }
 
         if (!checkCanMutate(item.targetRelPath)) {
-          await cleanupEmptyCreatedFile?.();
-          cleanupEmptyCreatedFile = undefined;
+          reportCancelledAfterCreate();
           break;
         }
         stream = await fileHandle.createWritable({ keepExistingData: false });
         if (!checkCanMutate(item.targetRelPath)) {
           await stream.abort().catch(() => {});
           stream = undefined;
-          await cleanupEmptyCreatedFile?.();
-          cleanupEmptyCreatedFile = undefined;
+          reportCancelledAfterCreate();
           break;
         }
         if (bytes.length) await stream.write(bytes as Uint8Array<ArrayBuffer>);
         if (!checkCanMutate(item.targetRelPath)) {
           await stream.abort().catch(() => {});
           stream = undefined;
-          await cleanupEmptyCreatedFile?.();
-          cleanupEmptyCreatedFile = undefined;
+          reportCancelledAfterCreate();
           break;
         }
         await stream.close();
         stream = undefined;
-        cleanupEmptyCreatedFile = undefined;
+        createdHostHandle = false;
         written.push(item.targetRelPath);
         writtenBytes += bytes.byteLength;
         options?.onProgress?.(writtenBytes, plan.totalBytes, item.targetRelPath);
       } catch (err) {
         if (stream) await stream.abort().catch(() => {});
-        await cleanupEmptyCreatedFile?.();
         failed.push({ path: item.targetRelPath, error: err instanceof Error ? err.message : String(err) });
       }
     }

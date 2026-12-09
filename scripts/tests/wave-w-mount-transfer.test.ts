@@ -77,7 +77,7 @@ function makeFakeDir(
       name: fname,
       async getFile() {
         const text = store.get(fname) ?? "";
-        return new File([text], fname);
+        return new File([text], fname, { lastModified: 1_700_000_000_000 });
       },
       async createWritable() {
         let pending = "";
@@ -165,7 +165,9 @@ test("Wave W Track 2: commitWriteBack reports progress and aborts stream before 
     });
 
     assert.deepEqual(res.written, ["out/a.txt"]);
-    assert.deepEqual(res.failed, []);
+    assert.equal(res.failed.length, 1, "cancelling after host file handle creation must be reported in failed");
+    assert.equal(res.failed[0].path, "out/b.txt");
+    assert.match(res.failed[0].error, /cancelled/i);
     assert.deepEqual(closedStreams, ["a.txt"]);
     assert.deepEqual(abortedStreams, ["b.txt"], "aborted file stream must be aborted before close");
     assert.deepEqual(progressEvents, [[5, 11, "out/a.txt"]]);
@@ -187,7 +189,7 @@ test("Wave W Round 2: commitCopyToWorkspace rejects when source file grows after
       return {
         ...h,
         async getFile() {
-          return new File([text], fname);
+          return new File([text], fname, { lastModified: 1_700_000_000_000 });
         },
       };
     };
@@ -209,15 +211,15 @@ test("Wave W Round 2: commitCopyToWorkspace rejects when source file grows after
   }
 });
 
-test("Wave W Round 3: commitCopyToWorkspace copies from a single snapshot (never mixes two same-size file versions)", async () => {
+test("Wave W Round 4: commitCopyToWorkspace reads each file in a single arrayBuffer() call (no multi-slice re-opens) and rejects mtime change", async () => {
   const ws = new Workspace(new LocalMemoryFs());
   const mounts = new LocalMounts({ workspace: ws });
   try {
-    const size = 2 * 1024 * 1024 + 16; // > COPY_CHUNK_BYTES (2 MiB) so copy reads 2 chunks
-    const v1 = new Uint8Array(size).fill(0x41); // 'A'
-    const v2 = new Uint8Array(size).fill(0x42); // 'B'
-    let currentBytes = v1;
-    let getFileCalls = 0;
+    const size = 2 * 1024 * 1024 + 16; // > 2 MiB
+    const v1 = new Uint8Array(size).fill(0x41);
+    let mtime = 1_700_000_000_000;
+    let sliceCalls = 0;
+    let arrayBufferCalls = 0;
 
     const dir = makeFakeDir("study", { "big.bin": "" });
     const origGetFileHandle = dir.getFileHandle.bind(dir);
@@ -226,8 +228,18 @@ test("Wave W Round 3: commitCopyToWorkspace copies from a single snapshot (never
       return {
         ...h,
         async getFile() {
-          getFileCalls++;
-          return new File([currentBytes], fname);
+          const f = new File([v1], fname, { lastModified: mtime });
+          const origSlice = f.slice.bind(f);
+          const origAb = f.arrayBuffer.bind(f);
+          f.slice = (...args: Parameters<Blob["slice"]>) => {
+            sliceCalls++;
+            return origSlice(...args);
+          };
+          f.arrayBuffer = () => {
+            arrayBufferCalls++;
+            return origAb();
+          };
+          return f;
         },
       };
     };
@@ -235,25 +247,23 @@ test("Wave W Round 3: commitCopyToWorkspace copies from a single snapshot (never
     const mounted = await mounts.mountHandle(dir, "read");
     const plan = await planCopyToWorkspace(ws, mounted.name, { localMounts: mounts });
     assert.equal(plan.items[0].size, size);
+    assert.equal(plan.items[0].mtimeMs, mtime);
 
-    const beforeCommitCalls = getFileCalls;
-    let flipped = false;
-    const copied = await commitCopyToWorkspace(ws, plan, {
-      localMounts: mounts,
-      onProgress() {
-        // Mutate the underlying host file to same-size v2 right after chunk 1 completes!
-        if (!flipped) {
-          flipped = true;
-          currentBytes = v2;
-        }
-      },
-    });
-    assert.equal(flipped, true, "onProgress must have run between chunks");
-    assert.equal(getFileCalls - beforeCommitCalls, 1, "commit must open only ONE File snapshot per source file");
+    const copied = await commitCopyToWorkspace(ws, plan, { localMounts: mounts });
+    assert.equal(sliceCalls, 0, "copy must read via a single arrayBuffer() call without multi-slice File.slice() re-opens");
+    assert.equal(arrayBufferCalls, 1, "copy must invoke arrayBuffer() exactly once per file");
     const written = ws.memory.readFile(`/${copied.copiedFiles[0]}`);
     assert.equal(written.byteLength, size);
-    assert.equal(written[0], 0x41, "chunk 1 must come from v1");
-    assert.equal(written[size - 1], 0x41, "chunk 2 must come from the SAME v1 snapshot (never mixed with v2)");
+    assert.equal(written[0], 0x41);
+    assert.equal(written[size - 1], 0x41);
+
+    // Same-size modification with updated mtime after planning must be rejected!
+    const plan2 = await planCopyToWorkspace(ws, mounted.name, { localMounts: mounts });
+    mtime += 5000;
+    await assert.rejects(
+      () => commitCopyToWorkspace(ws, plan2, { localMounts: mounts }),
+      /modified after copy preview/i,
+    );
   } finally {
     mounts.dispose();
   }
@@ -374,13 +384,19 @@ test("Wave W Round 3: cancelled commitWriteBack creates zero host entries and cl
     assert.deepEqual(createdDirs, [], "cancelled export must create zero host directories");
     assert.deepEqual(createdFiles, [], "cancelled export must create zero host files");
 
-    // Part B: abort while `getFileHandle({ create: true })` / `getFile()` is pending -> removes 0-byte created entry
-    // so a subsequent retry with conflictPolicy: "skip" writes the real output instead of skipping a 0-byte orphan!
+    // Part B: abort while `getFileHandle({ create: true })` is pending -> NEVER calls `removeEntry`
+    // (host files are never deleted!) AND explicitly reports the cancelled target in `res.failed`.
     ws.memory.writeFile("/orphan.txt", new TextEncoder().encode("real-data"));
     const ac2 = new AbortController();
     let armedCreateAbort = false;
+    let removeCalls = 0;
     const hostDir2 = makeFakeDir("export_cancel_create", {});
     const origGetFile2 = hostDir2.getFileHandle.bind(hostDir2);
+    const origRemove2 = hostDir2.removeEntry.bind(hostDir2);
+    (hostDir2 as unknown as Record<string, unknown>).removeEntry = async (name: string) => {
+      removeCalls++;
+      return origRemove2(name);
+    };
     (hostDir2 as unknown as Record<string, unknown>).getFileHandle = async (
       fname: string,
       opts?: { create?: boolean },
@@ -398,17 +414,42 @@ test("Wave W Round 3: cancelled commitWriteBack creates zero host entries and cl
     armedCreateAbort = true;
     const res2 = await commitWriteBack(ws, mounts, plan2, { conflictPolicy: "skip", signal: ac2.signal });
     assert.equal(ac2.signal.aborted, true);
+    assert.equal(removeCalls, 0, "commitWriteBack must NEVER delete host entries via removeEntry()");
     assert.deepEqual(res2.written, []);
-    assert.deepEqual(res2.failed, []);
+    assert.equal(res2.failed.length, 1, "cancellation after create:true must be reported explicitly in failed");
+    assert.equal(res2.failed[0].path, "orphan.txt");
+    assert.match(res2.failed[0].error, /cancelled after opening the host target/i);
 
-    // Confirm orphan.txt was cleaned up (NotFoundError on getFileHandle(create: false)) and retry succeeds!
-    await assert.rejects(() => hostDir2.getFileHandle("orphan.txt", { create: false }));
-    const retryPlan = await planWriteBack(ws, mounts, "orphan.txt", exportMount2.name, "");
-    assert.equal(retryPlan.overwriteCount, 0, "cleaned-up cancelled export must leave zero overwrite conflict");
-    const retryRes = await commitWriteBack(ws, mounts, retryPlan, { conflictPolicy: "skip" });
-    assert.deepEqual(retryRes.written, ["orphan.txt"]);
-    const saved = await (await hostDir2.getFileHandle("orphan.txt")).getFile();
-    assert.equal(await saved.text(), "real-data");
+    // Part C: previewed overwrite target opens with `create: false` first so cancelling leaves
+    // the pre-existing file untouched and reports no created empty file!
+    ws.memory.writeFile("/existing.txt", new TextEncoder().encode("new-version"));
+    const ac3 = new AbortController();
+    let armedOverwriteAbort = false;
+    let overwriteCreateTrueCalls = 0;
+    const hostDir3 = makeFakeDir("export_overwrite_cancel", { "existing.txt": "keep-me" });
+    const origGetFile3 = hostDir3.getFileHandle.bind(hostDir3);
+    (hostDir3 as unknown as Record<string, unknown>).getFileHandle = async (
+      fname: string,
+      opts?: { create?: boolean },
+    ) => {
+      if (armedOverwriteAbort && opts?.create) overwriteCreateTrueCalls++;
+      const h = await origGetFile3(fname, opts);
+      if (armedOverwriteAbort) {
+        armedOverwriteAbort = false;
+        ac3.abort();
+      }
+      return h;
+    };
+    const exportMount3 = await mounts.mountHandle(hostDir3, "read");
+    const plan3 = await planWriteBack(ws, mounts, "existing.txt", exportMount3.name, "");
+    assert.equal(plan3.overwriteCount, 1);
+    armedOverwriteAbort = true;
+    const res3 = await commitWriteBack(ws, mounts, plan3, { conflictPolicy: "overwrite", signal: ac3.signal });
+    assert.equal(overwriteCreateTrueCalls, 0, "existing overwrite target must open with create:false first");
+    assert.deepEqual(res3.written, []);
+    assert.deepEqual(res3.failed, []);
+    const intact = await (await hostDir3.getFileHandle("existing.txt")).getFile();
+    assert.equal(await intact.text(), "keep-me");
   } finally {
     mounts.dispose();
   }

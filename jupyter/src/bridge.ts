@@ -658,8 +658,13 @@ export interface BridgeNiimathQuickOpResult {
   opacity: number;
 }
 
+/** Broader neuroimaging & electrophysiology extensions shown with a "GUI…" button in BIDS reports. */
 export const GUI_IMAGING_EXT_RE =
   /\.(nii(\.gz)?|mgz|mgh|nrrd|mha|mhd|mif(\.gz)?|gii|trk|tck|vtk|dcm|edf|bdf|vhdr|set|fif)$/i;
+
+/** Volumetric/surface imaging extensions that prefer MRI viewers (FSLeyes/ITK-SNAP/MRview) by default. */
+export const VOLUMETRIC_GUI_EXT_RE =
+  /\.(nii(\.gz)?|mgz|mgh|nrrd|mha|mhd|mif(\.gz)?|gii|trk|tck|vtk)$/i;
 
 export interface BridgeGuiApp {
   build: string;
@@ -674,6 +679,9 @@ export interface BridgeGuiFileBinding {
   mountRoot?: string;
   mountId?: number;
   memoryIno?: number | bigint;
+  fileSize?: number;
+  fileMtimeMs?: number;
+  bindingId?: string;
 }
 
 export interface BridgeOpenGuiAppResult {

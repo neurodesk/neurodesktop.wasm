@@ -143,7 +143,25 @@ export function registerVsCodeDisplay(options: VsCodeDisplayOptions): VsCodeDisp
       let boundMountRoot: string | undefined;
       let boundMountId: number | undefined;
       let boundMemoryIno: number | bigint | undefined;
+      let boundFileSize: number | undefined;
+      let boundFileMtimeMs: number | undefined;
+      let boundFileHandle: FileSystemFileHandle | undefined;
       let scopedBuild: Build | undefined;
+
+      const resolveMountedFileHandle = async (rel: string): Promise<FileSystemFileHandle | undefined> => {
+        const segs = rel.split("/").filter(Boolean);
+        if (segs.length < 2) return undefined;
+        let dir = localMounts.getHandle(segs[0]);
+        if (!dir) return undefined;
+        try {
+          for (let i = 1; i < segs.length - 1; i++) {
+            dir = await dir.getDirectoryHandle(segs[i], { create: false });
+          }
+          return await dir.getFileHandle(segs[segs.length - 1], { create: false });
+        } catch {
+          return undefined;
+        }
+      };
 
       const { defaultGuiAppForFile, guestPathFor, guiApps } = await import("../app/gui-apps.ts");
 
@@ -151,15 +169,16 @@ export function registerVsCodeDisplay(options: VsCodeDisplayOptions): VsCodeDisp
         relPath = workspaceRelPathFromUri(arg);
         guestPath = guestPathFor(relPath);
         const rootSeg = relPath.split("/")[0] ?? "";
-        // Capture mount / in-memory identity BEFORE awaiting `workspace.stat` so validation and binding match.
+        // Capture mount / in-memory / FSAA handle identity BEFORE awaiting `workspace.stat`.
         const mount = localMounts.get(rootSeg);
         if (mount) {
           boundMountRoot = rootSeg;
           boundMountId = mount.mountId;
+          boundFileHandle = await resolveMountedFileHandle(relPath);
         } else {
           boundMemoryIno = workspace.memory.stat(`/${relPath}`)?.ino;
         }
-        let st: { type: string; ino?: number | bigint };
+        let st: { type: string; ino?: number | bigint; size?: number; mtimeMs?: number };
         try {
           st = await workspace.stat(relPath);
         } catch (err) {
@@ -176,11 +195,19 @@ export function registerVsCodeDisplay(options: VsCodeDisplayOptions): VsCodeDisp
         if (st.type !== "file") {
           throw new Error(`Refusing to open non-regular entry "/data/${relPath}" (${st.type}) in a GUI app.`);
         }
+        boundFileSize = st.size;
+        boundFileMtimeMs = st.mtimeMs;
         // Re-verify identity immediately after stat to reject races during the stat await.
         if (boundMountRoot !== undefined && boundMountId !== undefined) {
           const postMount = localMounts.get(boundMountRoot);
           if (!postMount || postMount.mountId !== boundMountId) {
             throw new Error(`Local folder "${boundMountRoot}" changed or was unmounted during GUI file validation.`);
+          }
+          if (boundFileHandle && typeof boundFileHandle.isSameEntry === "function") {
+            const postHandle = await resolveMountedFileHandle(relPath);
+            if (!postHandle || !(await boundFileHandle.isSameEntry(postHandle))) {
+              throw new Error(`File "/data/${relPath}" was replaced during GUI file validation; please retry.`);
+            }
           }
         } else {
           if (workspace.folders.has(rootSeg)) {
@@ -190,7 +217,7 @@ export function registerVsCodeDisplay(options: VsCodeDisplayOptions): VsCodeDisp
           if (!postMem || postMem.type !== "file") {
             throw new Error(`File "/data/${relPath}" changed during GUI file validation; please retry.`);
           }
-          if (boundMemoryIno !== undefined && postMem.ino !== undefined && postMem.ino !== boundMemoryIno) {
+          if (postMem.ino !== undefined && postMem.ino !== boundMemoryIno) {
             throw new Error(`File "/data/${relPath}" was replaced during GUI file validation; please retry.`);
           }
         }
@@ -274,7 +301,7 @@ export function registerVsCodeDisplay(options: VsCodeDisplayOptions): VsCodeDisp
               if (st.type !== "file") {
                 throw new Error(`Refusing to open non-regular entry "/data/${targetRel}" (${st.type}) in a GUI app.`);
               }
-              if (boundMemoryIno !== undefined && st.ino !== undefined && st.ino !== boundMemoryIno) {
+              if (st.ino !== undefined && st.ino !== boundMemoryIno) {
                 throw new Error(`File "/data/${targetRel}" was replaced before GUI launch; please retry.`);
               }
             }
@@ -290,6 +317,20 @@ export function registerVsCodeDisplay(options: VsCodeDisplayOptions): VsCodeDisp
             }
             if (st.type !== "file") {
               throw new Error(`Refusing to open non-regular entry "/data/${targetRel}" (${st.type}) in a GUI app.`);
+            }
+            if (
+              (boundFileSize !== undefined && (st.size ?? 0) !== boundFileSize) ||
+              (boundFileMtimeMs !== undefined &&
+                st.mtimeMs !== undefined &&
+                Math.trunc(st.mtimeMs) !== Math.trunc(boundFileMtimeMs))
+            ) {
+              throw new Error(`File "/data/${targetRel}" changed or was replaced before GUI launch; please retry.`);
+            }
+            if (boundFileHandle && typeof boundFileHandle.isSameEntry === "function") {
+              const currentHandle = await resolveMountedFileHandle(targetRel);
+              if (!currentHandle || !(await boundFileHandle.isSameEntry(currentHandle))) {
+                throw new Error(`File "/data/${targetRel}" was replaced before GUI launch; please retry.`);
+              }
             }
             assertFileBinding?.();
           }

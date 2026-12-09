@@ -125,7 +125,7 @@ def test_26_wave_w_vscode_parity_lazy_mounts_transfers_and_display(smoke: SmokeS
                   name,
                   async getFile() {
                     const text = hostFiles.get(name) ?? '';
-                    return new File([text], name, { type: 'text/plain' });
+                    return new File([text], name, { type: 'text/plain', lastModified: 1700000000000 });
                   },
                   async createWritable() {
                     let chunks = [];
