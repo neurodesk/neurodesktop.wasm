@@ -118,9 +118,17 @@ async function metadata(dir: FileSystemDirectoryHandle): Promise<ArchiveRecord |
   }
 }
 
-async function record(dir: FileSystemDirectoryHandle, data: ArchiveRecord) {
+async function record(dir: FileSystemDirectoryHandle, data: ArchiveRecord, signal?: AbortSignal) {
+  signal?.throwIfAborted();
   const w = await (await dir.getFileHandle("state.json", { create: true })).createWritable();
-  await w.write(JSON.stringify(data));
+  try {
+    signal?.throwIfAborted();
+    await w.write(JSON.stringify(data));
+    signal?.throwIfAborted();
+  } catch (err) {
+    await w.abort().catch(() => {});
+    throw err;
+  }
   await w.close();
 }
 
@@ -447,7 +455,7 @@ export class ArchiveStorage {
       await systemPartition(fileArchive(saved));
       signal.throwIfAborted();
       // Commit completion and enablement atomically before releasing the exclusive lock.
-      await record(dir, { ...state, complete: true, enabled: enableOnComplete });
+      await record(dir, { ...state, complete: true, enabled: enableOnComplete }, signal);
       return saved;
     });
 

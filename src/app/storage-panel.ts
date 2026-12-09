@@ -293,7 +293,9 @@ export function mountStorageAndDiagnosticsPanel(host: StoragePanelHost): Storage
     const lib = host.peekArchiveLibrary();
     const active = pendingSaveAborts.has(build) || (lib?.isSaving(build) ?? false);
     const prog = lib?.activeProgress(build);
-    saveArchiveBtn.textContent = active ? "Cancel save" : "Save locally";
+    const verifying = active && prog?.state === "verifying";
+    saveArchiveBtn.disabled = verifying;
+    saveArchiveBtn.textContent = verifying ? "Verifying…" : active ? "Cancel save" : "Save locally";
     if (active && prog) {
       const pct = prog.total > 0 ? ` (${Math.min(100, Math.round((prog.done / prog.total) * 100))}%)` : "";
       saveArchiveProgressEl.textContent =
@@ -321,7 +323,6 @@ export function mountStorageAndDiagnosticsPanel(host: StoragePanelHost): Storage
     if (pendingSaveAborts.has(build)) return;
     const ac = new AbortController();
     pendingSaveAborts.set(build, ac);
-    let receivedBytes = false;
     updateSaveArchiveButton();
     try {
       const archiveLibrary = await host.getArchiveLibrary();
@@ -330,8 +331,7 @@ export function mountStorageAndDiagnosticsPanel(host: StoragePanelHost): Storage
       }
       await archiveLibrary.saveBuild(
         build,
-        (ev) => {
-          if (ev.done > 0) receivedBytes = true;
+        () => {
           updateSaveArchiveButton();
         },
         { signal: ac.signal },
@@ -341,8 +341,19 @@ export function mountStorageAndDiagnosticsPanel(host: StoragePanelHost): Storage
       await refreshStoragePopover(true);
     } catch (err) {
       if (err instanceof DOMException && err.name === "AbortError") {
+        const saved = (await host.peekArchiveLibrary()?.listSaved().catch(() => [])) ?? [];
+        const resumable = saved.some(
+          (s) =>
+            s.build === build &&
+            !s.complete &&
+            !s.corrupt &&
+            Boolean(s.etag) &&
+            s.bytesOnDisk > 0 &&
+            s.expectedBytes > 0 &&
+            s.bytesOnDisk < s.expectedBytes,
+        );
         setStorageNote(
-          receivedBytes
+          resumable
             ? `Cancelled saving ${build}. Partial download can be resumed.`
             : `Cancelled saving ${build}.`,
         );
@@ -359,6 +370,7 @@ export function mountStorageAndDiagnosticsPanel(host: StoragePanelHost): Storage
   }
 
   saveArchiveBtn.addEventListener("click", () => {
+    if (saveArchiveBtn.disabled) return;
     const selectedBuild = host.getSelectedBuild();
     if (!selectedBuild) return;
     const pendingAc = pendingSaveAborts.get(selectedBuild);
@@ -436,6 +448,7 @@ export function mountStorageAndDiagnosticsPanel(host: StoragePanelHost): Storage
         renderWorkspaceUsageList(usage);
         renderSavedArchiveList(saved, archiveLibrary);
       } catch (error) {
+        if (refreshGen !== storageRefreshGen) return;
         storageSummaryEl.textContent = `Could not inspect storage: ${errorText(error)}`;
       }
     })();
@@ -528,6 +541,10 @@ export function mountStorageAndDiagnosticsPanel(host: StoragePanelHost): Storage
   });
   cvmfsBudgetSelect.addEventListener("change", () => {
     const preset = cvmfsBudgetSelect.value as CacheBudgetPreset;
+    // Supersede any in-flight storage refresh synchronously before the first await
+    // so an older summary can never overwrite the pending dropdown or budget text.
+    budgetMutationGen++;
+    storageRefreshGen++;
     cvmfsBudgetSelect.disabled = true;
     void (async () => {
       try {
@@ -537,7 +554,6 @@ export function mountStorageAndDiagnosticsPanel(host: StoragePanelHost): Storage
           import("../repository.ts"),
         ]);
         setCvmfsBudgetPreset(preset);
-        budgetMutationGen++;
         lastSavedBudgetPreset = preset;
         if (preset === "unlimited") {
           setStorageNote("Budget saved: unlimited.");

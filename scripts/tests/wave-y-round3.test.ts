@@ -395,3 +395,131 @@ test("Wave Y Round 4: ArchiveStorage.save aborted during verification does not c
   const meta = JSON.parse(new TextDecoder().decode(metaRaw)) as { complete?: boolean };
   assert.equal(meta.complete, false, "aborted verification must never commit complete=true");
 });
+
+function makeMinimalArm64Sif(): Uint8Array<ArrayBuffer> {
+  const start = 128;
+  const data = 1024;
+  const sqSize = 96;
+  const buf = new Uint8Array(data + sqSize);
+  const view = new DataView(buf.buffer);
+  const magic = new TextEncoder().encode("SIF_MAGIC\x0001\x0004\x00");
+  buf.set(magic, 32);
+  view.setBigUint64(88, 1n, true); // descriptor count
+  view.setBigUint64(96, BigInt(start), true); // descriptor table start
+  view.setBigUint64(112, BigInt(data), true); // data start
+  view.setBigUint64(120, BigInt(sqSize), true); // data size
+
+  // Partition descriptor at `start`
+  view.setUint32(start, 0x4004, true); // DataPartition
+  buf[start + 4] = 1; // used
+  view.setBigUint64(start + 17, BigInt(data), true); // offset
+  view.setBigUint64(start + 25, BigInt(sqSize), true); // size
+  view.setUint32(start + 201, 1, true); // SquashFS
+  view.setUint32(start + 205, 2, true); // System partition
+  buf.set(new TextEncoder().encode("04\0"), start + 209); // arm64 arch
+
+  // SquashFS v4 superblock at `data`
+  view.setUint32(data, 0x73717368, true); // hsqs magic
+  view.setUint16(data + 28, 4, true); // version 4
+  view.setBigUint64(data + 40, BigInt(sqSize), true); // bytes_used
+  return buf;
+}
+
+test("Wave Y Round 5: ArchiveStorage.save aborted during final state.json write aborts writer and leaves complete=false", async () => {
+  const files = new Map<string, Uint8Array>();
+  let stateWriteCount = 0;
+  let stateWriterAborted = false;
+  let enterFinalStateWrite!: () => void;
+  const finalWriteEntered = new Promise<void>((r) => {
+    enterFinalStateWrite = r;
+  });
+  let releaseFinalStateWrite!: () => void;
+  const finalWriteGate = new Promise<void>((r) => {
+    releaseFinalStateWrite = r;
+  });
+
+  const makeFileHandle = (name: string) => ({
+    kind: "file",
+    name,
+    async getFile() {
+      const bytes = files.get(name) ?? new Uint8Array();
+      return new File([bytes.slice()], name);
+    },
+    async createWritable() {
+      let buf = (files.get(name) ?? new Uint8Array()).slice();
+      let pos = 0;
+      return {
+        async seek(offset: number) {
+          pos = offset;
+        },
+        async write(data: Uint8Array | string) {
+          if (name === "state.json") {
+            stateWriteCount++;
+            if (stateWriteCount === 2) {
+              // Second state.json write is the `complete: true` commit after systemPartition().
+              enterFinalStateWrite();
+              await finalWriteGate;
+            }
+          }
+          const chunk = typeof data === "string" ? new TextEncoder().encode(data) : new Uint8Array(data);
+          const next = new Uint8Array(Math.max(buf.byteLength, pos + chunk.byteLength));
+          next.set(buf);
+          next.set(chunk, pos);
+          buf = next;
+          pos += chunk.byteLength;
+        },
+        async close() {
+          files.set(name, buf);
+        },
+        async abort() {
+          if (name === "state.json") stateWriterAborted = true;
+        },
+      };
+    },
+  });
+
+  const buildDir = {
+    kind: "directory",
+    name: "niimath_arm64_1.0.0_20260101",
+    async getFileHandle(name: string, opts?: { create?: boolean }) {
+      if (!opts?.create && !files.has(name)) {
+        throw new DOMException("Not found", "NotFoundError");
+      }
+      return makeFileHandle(name);
+    },
+  };
+  const rootDir = {
+    kind: "directory",
+    name: "archives",
+    async getDirectoryHandle() {
+      return buildDir;
+    },
+  } as unknown as FileSystemDirectoryHandle;
+
+  const storage = new (ArchiveStorage as unknown as new (root: FileSystemDirectoryHandle) => ArchiveStorage)(rootDir);
+  const sif = makeMinimalArm64Sif();
+  const fakeSource = {
+    key: "https://example.test/niimath.simg",
+    async fetch() {
+      return {
+        response: new Response(sif, {
+          status: 200,
+          headers: { "Content-Length": String(sif.byteLength), ETag: '"etag-sif"' },
+        }),
+      };
+    },
+  } as unknown as ArchiveSource;
+
+  const ac = new AbortController();
+  const saveP = storage.save("niimath_arm64_1.0.0_20260101", fakeSource, ac.signal, () => {});
+  await finalWriteEntered;
+  ac.abort(new DOMException("Aborted during final metadata write", "AbortError"));
+  releaseFinalStateWrite();
+
+  await assert.rejects(saveP, (err: unknown) => err instanceof DOMException && err.name === "AbortError");
+  assert.equal(stateWriterAborted, true, "state.json writer must be aborted before close()");
+  const metaRaw = files.get("state.json");
+  assert.ok(metaRaw, "initial state.json should remain intact");
+  const meta = JSON.parse(new TextDecoder().decode(metaRaw)) as { complete?: boolean };
+  assert.equal(meta.complete, false, "aborted final metadata write must never commit complete=true");
+});

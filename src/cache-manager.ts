@@ -120,6 +120,8 @@ export function setupCacheManager(repository: string) {
       } catch (err) {
         return `Budget saved, but immediate prune failed: ${err instanceof Error ? err.message : String(err)}`;
       }
+    }).finally(() => {
+      budgetSelect.value = getCvmfsBudgetPreset();
     });
   });
 
