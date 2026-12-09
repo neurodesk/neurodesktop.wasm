@@ -23,20 +23,29 @@ const logLine = (...args) => { if (!jsonOutput) console.log(...args); };
 
 // Upper bounds (KiB) for uncompressed static JS referenced from each HTML entry.
 // Baseline at 5f24c4f:
-//   index.html:      1586.9 KiB -> ~1275 KiB (Wave U: sql.js + node-forge deferred)
-//   jupyter.html:    1713.1 KiB -> ~122.2 KiB -> ~85 KiB (Wave V/Y: LocalMounts, sessions & GUI bridge deferred)
-//   containers.html: 3378.9 KiB -> 1826.1 KiB -> ~130 KiB (Wave Y: unkernel, sql.js, xterm, CVMFS, forms & archives deferred)
-//   vscode.html:    19522.0 KiB -> 18248.9 KiB -> ~16717 KiB (Wave T: runtime, sql.js, archive-lib & PythonKernel deferred)
+//   index.html:      1586.9 KiB -> 1275.7 KiB (Wave U) -> ~11 KiB (Wave Z: VM/CVMFS/desktop-boot deferred)
+//   jupyter.html:    1713.1 KiB -> ~122.2 KiB -> ~90 KiB (Wave V/Y: LocalMounts, sessions & GUI bridge deferred)
+//   containers.html: 3378.9 KiB -> 1826.1 KiB -> ~133 KiB (Wave Y: unkernel, sql.js, xterm, CVMFS, forms & archives deferred)
+//   vscode.html:    19522.0 KiB -> 16717.0 KiB (Wave T) -> ~50 KiB (Wave Z: workbench-main & storage commands deferred)
 const BUDGETS_KB = {
-  "index.html": 1450,
+  "index.html": 40,
   "jupyter.html": 100,
   "containers.html": 160,
-  "vscode.html": 17150,
+  "vscode.html": 80,
 };
 
 // Entries whose static startup closure must stay free of deferred runtime chunks.
 const FORBIDDEN_STATIC_PATTERNS = {
-  "index.html": [/^sql-wasm-browser-/],
+  "index.html": [
+    /^sql-wasm-/,
+    /^core-/,
+    /^cpus-/,
+    /^cache-/,
+    /^storage-/,
+    /^niimath-gzip-/,
+    /^display-/,
+    /^desktop-boot-/,
+  ],
   "containers.html": [
     /^core-/,
     /^cpus-/,
@@ -86,6 +95,15 @@ const FORBIDDEN_STATIC_PATTERNS = {
     /^mount-transfer-/,
     /^display-(?!bridge-)/,
     /^xserver-/,
+    /^extension\.api-/,
+    /^capabilities-/,
+    /^promptsServiceUtils-/,
+    /^workbench-main-/,
+    /^cache-/,
+    /^diagnostics-/,
+    /^storage-summary-/,
+    /^storage-commands-/,
+    /^ranges-/,
   ],
 };
 
@@ -94,6 +112,9 @@ const FORBIDDEN_STATIC_PATTERNS = {
 const FORBIDDEN_STATIC_MARKERS = {
   "index.html": [
     "__neurodeskDesktopE2E",
+    "console=hvc0 rdinit=/init",
+    "Neurodesk menu setup exited with code",
+    "No startup progress for two minutes.",
   ],
   "containers.html": [
     "neurodesk-mount-rw:",
@@ -125,6 +146,8 @@ const FORBIDDEN_STATIC_MARKERS = {
     "Refusing to export a workspace symlink",
     "xserver",
     "changed or was replaced during app selection",
+    "Neurodesk System Diagnostics",
+    "Neurodesk Storage & Cache",
   ],
 };
 

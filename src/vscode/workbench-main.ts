@@ -1,0 +1,160 @@
+import { ExtensionHostKind, registerExtension } from "@codingame/monaco-vscode-api/extensions";
+import * as vscode from "vscode";
+import { registerContainers } from "./containers.ts";
+import { registerVsCodeDisplay } from "./display.ts";
+import { WorkspaceProvider } from "./files.ts";
+import { registerVsCodeLocalFolders } from "./local-folders.ts";
+import { manifest } from "./manifest.ts";
+import { registerNiivueEditor } from "./niivue.ts";
+import { registerNotebooks } from "./notebook.ts";
+import { registerPersistStatus } from "./persist-status.ts";
+import { registerPorts } from "./ports.ts";
+import { createVsCodeRuntimeSession } from "./runtime-session.ts";
+import { registerRuntimeStatus } from "./runtime-status.ts";
+import type { VsCodeShellContext } from "./shell-context.ts";
+import type { VsCodeStorageCommandDeps } from "./storage-commands.ts";
+import { registerSwitchView } from "./switch-view.ts";
+import { ContainerTerminals } from "./terminal.ts";
+import { startWorkbench } from "./workbench.ts";
+
+const EXAMPLE = "https://niivue.github.io/niivue-demo-images/mni152.nii.gz";
+
+function errorText(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+/**
+ * Deferred VS Code workbench composition root loaded dynamically by `src/vscode/main.ts`
+ * in parallel with OPFS startup lock acquisition and remembered-folder restoration.
+ */
+export async function startVsCode(ctx: VsCodeShellContext): Promise<void> {
+  const { workspace, localMounts, opfs } = ctx;
+  const files = new WorkspaceProvider(workspace);
+
+  const queryParams = new URLSearchParams(location.search);
+  const noboot = queryParams.get("noboot") === "1";
+  const displayWanted = queryParams.get("gui") !== "0";
+
+  const session = createVsCodeRuntimeSession({ workspace, localMounts, noboot, displayWanted });
+
+  // Shells may write into mounted folders, which do not report changes themselves.
+  let touchTimer: ReturnType<typeof setTimeout> | undefined;
+  function touchedSoon(): void {
+    clearTimeout(touchTimer);
+    touchTimer = setTimeout(() => files.touched(), 800);
+  }
+
+  const terminals = new ContainerTerminals({
+    runtime: session.runtime,
+    defaultBuild: async () => {
+      await session.catalogue;
+      return session.defaultBuild.id;
+    },
+    activity: () => touchedSoon(),
+  });
+
+  // Register the built-in Neurodesk extension BEFORE initializing the workbench so
+  // @codingame/monaco-vscode-api includes it in builtinExtensions and activates it cleanly.
+  const neurodeskExtension = registerExtension(manifest, ExtensionHostKind.LocalProcess, { system: true });
+  await startWorkbench(document.querySelector<HTMLElement>("#workbench")!, files, terminals);
+  ctx.removeSplash();
+  await neurodeskExtension.setAsDefaultApi();
+
+  ctx.notices.sink = (msg) => {
+    void vscode.window.showWarningMessage(msg);
+  };
+
+  registerSwitchView(opfs);
+  const persistStatus = registerPersistStatus({ opfs, files, errorText });
+  ctx.onPersistStateChange.current = persistStatus.update;
+
+  if (ctx.notices.pending) {
+    const pending = ctx.notices.pending;
+    ctx.notices.pending = undefined;
+    ctx.notices.sink(pending);
+  }
+
+  const storageItem = vscode.window.createStatusBarItem("neurodesk.storage", vscode.StatusBarAlignment.Left, 100.2);
+  storageItem.name = "Neurodesk storage & cache";
+  storageItem.text = "$(archive) Storage";
+  storageItem.tooltip = "Inspect OPFS /data, CVMFS cache budget, container source, and saved .simg images";
+  storageItem.command = "neurodesk.manageStorage";
+  storageItem.show();
+
+  const storageDeps: VsCodeStorageCommandDeps = {
+    workspace,
+    opfs,
+    files,
+    getActiveDiskCache: () => session.getActiveDiskCache(),
+    getCurrentRuntime: () => session.getCurrentRuntime(),
+    updatePersistStatus: persistStatus.update,
+    errorText,
+  };
+
+  vscode.commands.registerCommand("neurodesk.showDiagnostics", async () => {
+    const { showVsCodeDiagnostics } = await import("./storage-commands.ts");
+    await showVsCodeDiagnostics(storageDeps);
+  });
+
+  vscode.commands.registerCommand("neurodesk.manageStorage", async () => {
+    const { manageVsCodeStorage } = await import("./storage-commands.ts");
+    await manageVsCodeStorage(storageDeps);
+  });
+
+  registerRuntimeStatus(session, { noboot, errorText });
+
+  vscode.commands.registerCommand("neurodesk.browseWebapps", () => {
+    void vscode.env.openExternal(vscode.Uri.parse("https://webapps.neurodesk.org/"));
+  });
+
+  registerVsCodeLocalFolders({ workspace, localMounts, files, errorText });
+
+  const vsCodeDisplay = registerVsCodeDisplay({
+    displayWanted,
+    noboot,
+    workspace,
+    localMounts,
+    getCurrentRuntime: () => session.getCurrentRuntime(),
+    ensureRuntime: () => session.runtime,
+    catalogue: session.catalogue,
+    defaultBuild: session.defaultBuild,
+    errorText,
+  });
+
+  vscode.commands.registerCommand("neurodesk.addExample", async () => {
+    await vscode.window
+      .withProgress(
+        { location: vscode.ProgressLocation.Notification, title: "Downloading the MNI152 template…" },
+        async () => {
+          const response = await fetch(EXAMPLE);
+          if (!response.ok) throw new Error(`HTTP ${response.status}`);
+          const path = await workspace.unique("", "mni152.nii.gz");
+          await vscode.workspace.fs.writeFile(
+            vscode.Uri.file(`/data/${path}`),
+            new Uint8Array(await response.arrayBuffer()),
+          );
+          await vscode.commands.executeCommand("vscode.open", vscode.Uri.file(`/data/${path}`));
+        },
+      )
+      .then(undefined, (error) => vscode.window.showErrorMessage(`Example failed: ${errorText(error)}`));
+  });
+
+  registerContainers(session.runtime, session.catalogue, session.defaultBuild);
+  registerNiivueEditor();
+  registerNotebooks(session.runtime, session.catalogue);
+  registerPorts(session.runtime);
+
+  const isLoopback = location.hostname === "127.0.0.1" || location.hostname === "localhost";
+  if (isLoopback && queryParams.get("e2e") === "1") {
+    void import("./e2e-hooks.ts").then(({ installVsCodeE2EHooks }) => {
+      installVsCodeE2EHooks({
+        workspace,
+        localMounts,
+        files,
+        displayBridge: vsCodeDisplay.bridge,
+        isDisplayHostLoaded: () => vsCodeDisplay.isHostLoaded(),
+        setMockGuiApps: vsCodeDisplay.setMockGuiApps,
+      });
+    });
+  }
+}
