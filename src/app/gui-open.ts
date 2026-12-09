@@ -10,7 +10,7 @@ import {
   type GuiAppEntry,
 } from "./gui-apps.ts";
 import { captureGuiFileBinding } from "./gui-file-prebind.ts";
-import { pick, toast } from "./ui.ts";
+import { pick, toast, type PickDialogOptions } from "./ui.ts";
 
 export interface GuiAppCandidate extends GuiAppEntry {
   build?: string;
@@ -39,6 +39,10 @@ export interface GuiOpenHost {
     launchOptions?: LaunchOptions,
     expectedEpoch?: number,
   ) => Promise<void>;
+  /** Optional override for modal selection (used in unit tests). */
+  pickCandidate?: (options: PickDialogOptions<GuiAppCandidate>) => Promise<GuiAppCandidate | undefined>;
+  /** Optional override for notifications (used in unit tests). */
+  notify?: (message: string, kind?: "error" | "info") => void;
 }
 
 /**
@@ -84,12 +88,14 @@ export class GuiOpenController {
   }
 
   async openFileInGuiApp(path: string, clickedEntry?: Entry): Promise<void> {
+    const notify = this.host.notify ?? toast;
+    const pickCandidate = this.host.pickCandidate ?? pick;
     const mockOverride = this.mockOverride?.apps.length ? this.mockOverride : undefined;
     const currentRuntime = mockOverride ? undefined : this.host.getRuntime();
     const initialDisplayEpoch = currentRuntime?.displayEpoch;
 
     if (!mockOverride && !currentRuntime?.hasDisplay) {
-      toast("Wait for the container runtime with Display support to open files in a GUI app.", "info");
+      notify("Wait for the container runtime with Display support to open files in a GUI app.", "info");
       return;
     }
 
@@ -98,7 +104,7 @@ export class GuiOpenController {
       : this.collectCatalogCandidates();
 
     if (!candidates.length) {
-      toast("No graphical apps were found in the CVMFS catalog.", "info");
+      notify("No graphical apps were found in the CVMFS catalog.", "info");
       return;
     }
 
@@ -108,7 +114,7 @@ export class GuiOpenController {
     try {
       initialBinding = await captureGuiFileBinding(this.host.workspace, path, this.host.localMounts);
     } catch (error) {
-      toast(errorText(error));
+      notify(errorText(error));
       return;
     }
 
@@ -123,7 +129,7 @@ export class GuiOpenController {
     const ordered = orderGuiAppCandidates(candidates, initialBinding.wsPath, this.host.getSelectedBuild());
     let chosen: GuiAppCandidate | undefined = ordered[0];
     if (ordered.length > 1) {
-      chosen = await pick<GuiAppCandidate>({
+      chosen = await pickCandidate({
         title: `Open /data/${initialBinding.wsPath} in GUI App`,
         subtitle: "Select a graphical container application",
         testId: "containers-gui-app-picker",
@@ -159,16 +165,16 @@ export class GuiOpenController {
         return;
       }
       if (!currentRuntime || this.host.getRuntime() !== currentRuntime || !currentRuntime.hasDisplay) {
-        toast("Container runtime changed; please retry opening in GUI app.", "info");
+        notify("Container runtime changed; please retry opening in GUI app.", "info");
         return;
       }
       if (currentRuntime.displayEpoch !== initialDisplayEpoch) {
-        toast("Display was stopped or restarted during app selection; please retry.", "info");
+        notify("Display was stopped or restarted during app selection; please retry.", "info");
         return;
       }
       const targetBuild = chosen.build ?? this.host.getSelectedBuild();
       if (!targetBuild) {
-        toast("Select a container build to launch this graphical app.", "info");
+        notify("Select a container build to launch this graphical app.", "info");
         return;
       }
       await this.host.launchApp(
@@ -180,7 +186,7 @@ export class GuiOpenController {
         initialDisplayEpoch,
       );
     } catch (error) {
-      toast(errorText(error));
+      notify(errorText(error));
     }
   }
 }

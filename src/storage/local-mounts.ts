@@ -398,8 +398,12 @@ export class LocalMounts implements LocalMountsLike {
         if (this.state.runtime && record.attachedRuntime !== this.state.runtime) {
           const rt = this.state.runtime;
           await rt.mountFolder(alias, spec.fs, { readOnly: spec.access === "read" });
-          attachedRuntime = rt;
-          record.attachedRuntime = rt;
+          if (this.state.runtime === rt && this.state.records.get(alias) === record) {
+            attachedRuntime = rt;
+            record.attachedRuntime = rt;
+          } else {
+            await rt.unmountFolder(alias).catch(() => {});
+          }
         }
         this.state.emit({ type: "attach", name: alias, mount: { ...info } });
         return { ...info };
@@ -592,7 +596,11 @@ export class LocalMounts implements LocalMountsLike {
         if (latest.attachedRuntime === rt) return;
         try {
           await rt.mountFolder(alias, latest.fs, { readOnly: latest.info.access === "read" });
-          latest.attachedRuntime = rt;
+          if (this.state.runtime === rt && this.state.records.get(alias) === latest) {
+            latest.attachedRuntime = rt;
+          } else {
+            await rt.unmountFolder(alias).catch(() => {});
+          }
         } catch (err) {
           this.state.emit({
             type: "unavailable",

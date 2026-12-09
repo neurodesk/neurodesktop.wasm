@@ -61,6 +61,31 @@ export class ShellTerminal {
     else if (this.starting) this.pending.push(text);
   }
 
+  /**
+   * Synchronously detaches and terminates any active PTY (e.g. while a new shell's
+   * modules are still importing) so keystrokes can never leak to the previous shell.
+   */
+  detachForSwitch(statusMessage?: string): void {
+    this.generation++;
+    const previous = this.pty;
+    this.pty = undefined;
+    previous?.kill("HUP");
+    this.restart = undefined;
+    this.starting = true;
+    this.pending = [];
+    this.terminal.reset();
+    if (statusMessage) {
+      this.terminal.writeln(`\x1b[2m${statusMessage}\x1b[0m`);
+    }
+  }
+
+  /** Marks a pending shell switch as failed without re-attaching the old PTY. */
+  failStart(message: string): void {
+    this.starting = false;
+    this.pending = [];
+    this.terminal.writeln(`\r\n\x1b[31m${message}\x1b[0m`);
+  }
+
   /** Starts a shell from `open`, replacing the current one. */
   async start(label: string, open: (cols: number, rows: number) => Promise<Pty>): Promise<void> {
     const generation = ++this.generation;

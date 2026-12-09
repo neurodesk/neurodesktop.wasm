@@ -120,11 +120,19 @@ export class ShellController {
     this.buildLabelEl.textContent = build;
     this.awaitingShellStart = true;
     this.preLoadPending = [];
+    // Synchronously detach any previous PTY before awaiting dynamic imports so keystrokes
+    // can never reach the old shell while the new shell is loading.
+    this.shellTerminal?.detachForSwitch(`Starting a shell in ${build}…`);
     let terminal: ShellTerminal;
     try {
       terminal = await this.ensureTerminal();
-    } catch {
-      if (gen === this.shellGeneration) this.awaitingShellStart = false;
+    } catch (err) {
+      if (gen === this.shellGeneration) {
+        this.awaitingShellStart = false;
+        this.shellBuild = undefined;
+        this.buildLabelEl.textContent = "shell unavailable";
+        this.shellTerminal?.failStart(err instanceof Error ? err.message : String(err));
+      }
       return;
     }
     if (gen !== this.shellGeneration || this.host.getRuntime() !== current) return;
@@ -143,6 +151,9 @@ export class ShellController {
     this.buildLabelEl.textContent = "modules";
     this.awaitingShellStart = true;
     this.preLoadPending = [];
+    // Synchronously detach any previous container PTY BEFORE importing `modules.ts` so
+    // keystrokes can never be delivered to the previous container while Modules loads.
+    this.shellTerminal?.detachForSwitch("Loading the Modules shell…");
     let terminal: ShellTerminal;
     let system: ModuleSystem;
     try {
@@ -162,8 +173,12 @@ export class ShellController {
         this.modulesRuntime = current;
       }
       system = this.modules;
-    } catch {
-      if (gen === this.shellGeneration) this.awaitingShellStart = false;
+    } catch (err) {
+      if (gen === this.shellGeneration) {
+        this.awaitingShellStart = false;
+        this.buildLabelEl.textContent = "modules unavailable";
+        this.shellTerminal?.failStart(err instanceof Error ? err.message : String(err));
+      }
       return;
     }
     if (gen !== this.shellGeneration || this.host.getRuntime() !== current) return;

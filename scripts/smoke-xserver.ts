@@ -271,10 +271,13 @@ try {
   assert.equal(x.hasActiveMount, false, "Desktop image mount must be unmounted after stop()");
   const alive = await vm.exec(
     "/bin/sh",
-    ["-c", "pgrep -x Xorg >/dev/null 2>&1 || pgrep -x openbox >/dev/null 2>&1 || pgrep -x xev >/dev/null 2>&1"],
+    [
+      "-c",
+      "command -v pgrep >/dev/null 2>&1 || exit 99; pgrep -x Xorg >/dev/null 2>&1 || pgrep -x openbox >/dev/null 2>&1 || pgrep -x xev >/dev/null 2>&1",
+    ],
     { timeout: 10_000, signal: globalSignal },
   );
-  assert.notEqual(alive.exitCode, 0, "Xorg/Openbox/xev must not survive XServer.stop()");
+  assert.equal(alive.exitCode, 1, `Expected pgrep to confirm 0 surviving Xorg/Openbox/xev procs (exit 1), got ${alive.exitCode}`);
   console.log(`[smoke-xserver ${elapsed()}] XServer stopped cleanly (idle, unmounted, 0 X/client procs).`);
 
   // Verify restart() boots a fresh Xorg/Openbox session cleanly and accepts pasteText() again.

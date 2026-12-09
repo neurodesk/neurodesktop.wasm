@@ -71,6 +71,8 @@ export function mountStorageAndDiagnosticsPanel(host: StoragePanelHost): Storage
   let storageRefreshPromise: Promise<void> | undefined;
   let diagnosticsRefreshPromise: Promise<void> | undefined;
   let lastDiagnosticsReport: SanitizedDiagnosticsReport | undefined;
+  const pendingSaveBuilds = new Set<string>();
+  const pendingCancelBuilds = new Set<string>();
 
   function setStorageNote(text: string): void {
     storageNoteEl.textContent = text;
@@ -287,7 +289,7 @@ export function mountStorageAndDiagnosticsPanel(host: StoragePanelHost): Storage
     }
     saveArchiveBtn.hidden = false;
     const lib = host.peekArchiveLibrary();
-    const active = lib?.isSaving(build) ?? false;
+    const active = pendingSaveBuilds.has(build) || (lib?.isSaving(build) ?? false);
     const prog = lib?.activeProgress(build);
     saveArchiveBtn.textContent = active ? "Cancel save" : "Save locally";
     if (active && prog) {
@@ -298,6 +300,9 @@ export function mountStorageAndDiagnosticsPanel(host: StoragePanelHost): Storage
           : prog.total > 0
             ? `Saving ${build}: ${formatSize(prog.done)} / ${formatSize(prog.total)}${pct}`
             : `Starting local save of ${build}…`;
+      saveArchiveProgressEl.hidden = false;
+    } else if (active) {
+      saveArchiveProgressEl.textContent = `Starting local save of ${build}…`;
       saveArchiveProgressEl.hidden = false;
     } else if (prog?.state === "complete") {
       saveArchiveProgressEl.textContent = `Saved ${build} locally (${formatSize(prog.total)}). Applies to builds not yet prepared in this VM.`;
@@ -311,8 +316,16 @@ export function mountStorageAndDiagnosticsPanel(host: StoragePanelHost): Storage
   }
 
   async function startLocalArchiveSave(build: string): Promise<void> {
+    if (pendingSaveBuilds.has(build)) return;
+    pendingSaveBuilds.add(build);
+    pendingCancelBuilds.delete(build);
+    updateSaveArchiveButton();
     try {
       const archiveLibrary = await host.getArchiveLibrary();
+      if (pendingCancelBuilds.delete(build)) {
+        setStorageNote(`Cancelled saving ${build}.`);
+        return;
+      }
       await archiveLibrary.saveBuild(build, () => {
         updateSaveArchiveButton();
       });
@@ -327,6 +340,8 @@ export function mountStorageAndDiagnosticsPanel(host: StoragePanelHost): Storage
       }
       await refreshStoragePopover();
     } finally {
+      pendingSaveBuilds.delete(build);
+      pendingCancelBuilds.delete(build);
       updateSaveArchiveButton();
     }
   }
@@ -337,6 +352,11 @@ export function mountStorageAndDiagnosticsPanel(host: StoragePanelHost): Storage
     const lib = host.peekArchiveLibrary();
     if (lib?.isSaving(selectedBuild)) {
       lib.cancelSave(selectedBuild);
+      return;
+    }
+    if (pendingSaveBuilds.has(selectedBuild)) {
+      pendingCancelBuilds.add(selectedBuild);
+      updateSaveArchiveButton();
       return;
     }
     void startLocalArchiveSave(selectedBuild);
@@ -490,30 +510,34 @@ export function mountStorageAndDiagnosticsPanel(host: StoragePanelHost): Storage
     const preset = cvmfsBudgetSelect.value as CacheBudgetPreset;
     cvmfsBudgetSelect.disabled = true;
     void (async () => {
-      const [{ setCvmfsBudgetPreset }, { pruneCvmfsDiskCache }, { repository }] = await Promise.all([
-        import("../cvmfs/cache.ts"),
-        import("../storage/storage-summary.ts"),
-        import("../repository.ts"),
-      ]);
-      setCvmfsBudgetPreset(preset);
-      if (preset === "unlimited") {
-        setStorageNote("Budget saved: unlimited.");
-      } else {
-        try {
-          const res = await pruneCvmfsDiskCache(repository, host.getActiveDiskCache());
-          setStorageNote(
-            res.evictedCount > 0
-              ? `Budget saved. Pruned ${res.evictedCount} object(s) (${formatSize(res.evictedBytes)}).`
-              : "Budget saved. Cache is within budget.",
-          );
-        } catch (err) {
-          setStorageNote(`Budget saved, but prune failed: ${errorText(err)}`);
+      try {
+        const [{ setCvmfsBudgetPreset }, { pruneCvmfsDiskCache }, { repository }] = await Promise.all([
+          import("../cvmfs/cache.ts"),
+          import("../storage/storage-summary.ts"),
+          import("../repository.ts"),
+        ]);
+        setCvmfsBudgetPreset(preset);
+        if (preset === "unlimited") {
+          setStorageNote("Budget saved: unlimited.");
+        } else {
+          try {
+            const res = await pruneCvmfsDiskCache(repository, host.getActiveDiskCache());
+            setStorageNote(
+              res.evictedCount > 0
+                ? `Budget saved. Pruned ${res.evictedCount} object(s) (${formatSize(res.evictedBytes)}).`
+                : "Budget saved. Cache is within budget.",
+            );
+          } catch (err) {
+            setStorageNote(`Budget saved, but prune failed: ${errorText(err)}`);
+          }
         }
+      } catch (err) {
+        setStorageNote(`Could not save budget: ${errorText(err)}`);
+      } finally {
+        await refreshStoragePopover().catch(() => {});
+        cvmfsBudgetSelect.disabled = false;
       }
-      await refreshStoragePopover();
-    })().finally(() => {
-      cvmfsBudgetSelect.disabled = false;
-    });
+    })();
   });
   containerSourceSelect.addEventListener("change", () => {
     const mode = containerSourceSelect.value as ContainerSourceMode;

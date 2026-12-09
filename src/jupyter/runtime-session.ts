@@ -46,10 +46,16 @@ export class JupyterRuntimeSession {
   private appsInfoLoaded = false;
   private appsInfoPromise: Promise<Record<string, AppInfo>> | undefined;
   private runtimeEpoch = 0;
+  private _stopCount = 0;
 
   constructor(host: JupyterRuntimeSessionHost) {
     this.host = host;
     this.selectedContainer = host.initialContainer || DEFAULT_CONTAINER;
+  }
+
+  /** Monotonic counter incremented synchronously on every `stopRuntime()` call. */
+  get stopCount(): number {
+    return this._stopCount;
   }
 
   get currentRuntime(): ContainerRuntime | undefined {
@@ -64,7 +70,10 @@ export class JupyterRuntimeSession {
     return this.appsInfo;
   }
 
-  async ensureRuntime(): Promise<ContainerRuntime> {
+  async ensureRuntime(expectedStopCount?: number): Promise<ContainerRuntime> {
+    if (expectedStopCount !== undefined && this._stopCount !== expectedStopCount) {
+      throw new Error("Container runtime was stopped during session startup.");
+    }
     if (this.runtimePromise) return this.runtimePromise;
     const epoch = ++this.runtimeEpoch;
     this.host.onStatus("Booting Linux & CVMFS…");
@@ -118,6 +127,7 @@ export class JupyterRuntimeSession {
   }
 
   async stopRuntime(): Promise<void> {
+    this._stopCount++;
     const stopEpoch = ++this.runtimeEpoch;
     const run = this.runningRuntime;
     const disk = this.activeDiskCache;

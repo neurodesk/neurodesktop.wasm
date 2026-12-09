@@ -35,6 +35,8 @@ const elapsed = () => `${((performance.now() - t0) / 1000).toFixed(1)}s`;
 let guestLog = "";
 const workspace = new LocalMemoryFs();
 let runtime: ContainerRuntime | undefined;
+let startPromise: Promise<ContainerRuntime> | undefined;
+let tearingDown = false;
 let releaseCancelGate: (() => void) | undefined;
 
 try {
@@ -42,30 +44,40 @@ try {
     `[smoke-container-gui] Booting production ContainerRuntime (build=${PINNED_BUILD}, images=${imageBases.join(", ")})…`,
   );
   const sqlite = await initSqlJs();
-  runtime = await withSignal(
-    ContainerRuntime.start({
-      sqlite,
-      workspace,
-      containerSource: "cvmfs",
-      boot: (mounts) =>
-        createKernel({
-          mounts,
-          worker: true,
-          cpus: 2,
-          gpu: true,
-          display: { width: 1024, height: 768 },
-          memoryMiB: 2048,
-          signal: globalSignal,
-        }),
-      display: {
-        images: imageBases,
-        log: (chunk) => {
-          guestLog = (guestLog + chunk).slice(-16_000);
-        },
+  const started = ContainerRuntime.start({
+    sqlite,
+    workspace,
+    containerSource: "cvmfs",
+    boot: (mounts) =>
+      createKernel({
+        mounts,
+        worker: true,
+        cpus: 2,
+        gpu: true,
+        display: { width: 1024, height: 768 },
+        memoryMiB: 2048,
+        signal: globalSignal,
+      }),
+    display: {
+      images: imageBases,
+      log: (chunk) => {
+        guestLog = (guestLog + chunk).slice(-16_000);
       },
-    }),
-    globalSignal,
+    },
+  });
+  startPromise = started;
+  // Ensure a runtime that finishes starting AFTER a timeout/abort is still stopped cleanly.
+  started.then(
+    (r) => {
+      if (tearingDown) {
+        void r.stop().catch(() => {});
+      } else {
+        runtime = r;
+      }
+    },
+    () => {},
   );
+  runtime = await withSignal(started, globalSignal);
 
   const revision = runtime.cvmfs.snapshot.revision;
   console.log(`[smoke-container-gui ${elapsed()}] ContainerRuntime ready (CVMFS r${revision}).`);
@@ -98,31 +110,35 @@ try {
   assert.equal(runtime.source(PINNED_BUILD), "cvmfs", "Expected container source to be signed CVMFS");
 
   const x = await withSignal(runtime.xserver(), globalSignal);
-  let earlyExitError: Error | undefined;
-  const earlyExitPromise = handle.exited.then(
+  const pollAc = new AbortController();
+  const earlyExitFail = handle.exited.then(
     (res) => {
-      earlyExitError = new Error(
+      const err = new Error(
         `Container GUI client exited before mapping window (code=${res.exitCode}): ${(res.stderr || res.stdout).slice(-1000)}`,
       );
-      return res;
-    },
-    (err) => {
-      earlyExitError = err instanceof Error ? err : new Error(String(err));
+      pollAc.abort(err);
       throw err;
     },
-  );
-  earlyExitPromise.catch(() => {});
-
-  const mapped = await pollUntil(
-    `mapped container window "${smokeTitle}"`,
-    async () => {
-      if (earlyExitError) throw earlyExitError;
-      const wins = await x.windows(globalSignal);
-      return wins.find((w) => w.title === smokeTitle && /^0x[0-9a-f]+$/i.test(w.id));
+    (err) => {
+      const wrapped = err instanceof Error ? err : new Error(String(err));
+      pollAc.abort(wrapped);
+      throw wrapped;
     },
-    90_000,
-    globalSignal,
   );
+  earlyExitFail.catch(() => {});
+
+  const mapped = await Promise.race([
+    pollUntil(
+      `mapped container window "${smokeTitle}"`,
+      async () => {
+        const wins = await x.windows(globalSignal);
+        return wins.find((w) => w.title === smokeTitle && /^0x[0-9a-f]+$/i.test(w.id));
+      },
+      90_000,
+      AbortSignal.any([globalSignal, pollAc.signal]),
+    ),
+    earlyExitFail,
+  ]);
   console.log(
     `[smoke-container-gui ${elapsed()}] Container window mapped (id=${mapped.id}, title="${mapped.title}", xImage=${x.imageMiB()} MiB).`,
   );
@@ -179,10 +195,13 @@ try {
 
   const alive = await runtime.kernel.exec(
     "/bin/sh",
-    ["-c", "pgrep -x Xorg >/dev/null 2>&1 || pgrep -x openbox >/dev/null 2>&1 || pgrep -x xev >/dev/null 2>&1"],
+    [
+      "-c",
+      "command -v pgrep >/dev/null 2>&1 || exit 99; pgrep -x Xorg >/dev/null 2>&1 || pgrep -x openbox >/dev/null 2>&1 || pgrep -x xev >/dev/null 2>&1",
+    ],
     { timeout: 10_000, signal: globalSignal },
   );
-  assert.notEqual(alive.exitCode, 0, "Xorg/Openbox/xev must not survive stopDisplay()");
+  assert.equal(alive.exitCode, 1, `Expected pgrep to confirm 0 surviving Xorg/Openbox/xev procs (exit 1), got ${alive.exitCode}`);
 
   const ping = await runtime.kernel.exec("/bin/true", [], { timeout: 10_000, signal: globalSignal });
   assert.equal(ping.exitCode, 0, "Base VM must remain responsive after stopDisplay()");
@@ -204,8 +223,14 @@ try {
   }
   process.exitCode = 1;
 } finally {
+  tearingDown = true;
   releaseCancelGate?.();
   if (runtime) {
     await withSignal(runtime.stop(), AbortSignal.timeout(10_000)).catch(() => {});
+  } else if (startPromise) {
+    const lateRuntime = await withSignal(startPromise, AbortSignal.timeout(5_000)).catch(() => undefined);
+    if (lateRuntime) {
+      await withSignal(lateRuntime.stop(), AbortSignal.timeout(10_000)).catch(() => {});
+    }
   }
 }

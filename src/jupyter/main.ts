@@ -353,7 +353,12 @@ const bridge: NeurodeskBridge = {
   },
 
   async startKernel(build: string, cwd: string): Promise<BridgeKernelHandle> {
-    return (await getSessionsBridge()).startKernel(build, cwd);
+    const startStopCount = session.stopCount;
+    const sb = await getSessionsBridge();
+    if (session.stopCount !== startStopCount) {
+      throw new Error("Container runtime was stopped during kernel startup.");
+    }
+    return sb.startKernel(build, cwd);
   },
 
   async startTerminal(
@@ -364,7 +369,14 @@ const bridge: NeurodeskBridge = {
     onExit: (code: number | null) => void,
     isCancelled?: () => boolean,
   ): Promise<BridgeTerminalHandle> {
-    return (await getSessionsBridge()).startTerminal(cols, rows, cwd, onData, onExit, isCancelled);
+    if (isCancelled?.()) throw new Error("Terminal closed before startup.");
+    const startStopCount = session.stopCount;
+    const sb = await getSessionsBridge();
+    if (isCancelled?.()) throw new Error("Terminal closed before startup.");
+    if (session.stopCount !== startStopCount) {
+      throw new Error("Container runtime was stopped during terminal startup.");
+    }
+    return sb.startTerminal(cols, rows, cwd, onData, onExit, isCancelled);
   },
 
   displayAvailable(): boolean {

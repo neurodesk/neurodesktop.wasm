@@ -364,9 +364,19 @@ async function start(): Promise<void> {
     // Ports open at start-up belong to the base system, not to a container.
     tabs.seedKnownPorts(await runtime.listeningPorts().catch(() => []));
     setInterval(() => void tabs.watchPorts(), 3000);
+    // Boot phase succeeded; keep the healthy VM running even if initial tool selection hits a transient CVMFS read error.
+    bootedRuntime = undefined;
+    bootedDisk = undefined;
     const wanted = searchParams.get("container") ?? "niimath";
     const firstTool = catalogue.has(wanted) ? wanted : catalogue.keys().next().value;
-    if (firstTool) await toolPanel!.selectTool(firstTool);
+    if (firstTool) {
+      try {
+        await toolPanel!.selectTool(firstTool);
+      } catch (selectErr) {
+        appendLog(`\nCould not load initial tool ${firstTool}: ${errorText(selectErr)}\n`);
+        toast(`Could not load initial tool ${firstTool}: ${errorText(selectErr)}`);
+      }
+    }
   } catch (error) {
     if (bootedRuntime) {
       await localMounts.attachRuntime(undefined).catch(() => {});
@@ -375,6 +385,9 @@ async function start(): Promise<void> {
     }
     if (activeDiskCache === bootedDisk) activeDiskCache = undefined;
     bootedDisk?.close();
+    $<HTMLButtonElement>("#show-display").hidden = true;
+    $<HTMLInputElement>("#search").disabled = true;
+    $<HTMLButtonElement>("#restart").disabled = true;
     runtimeStatus.textContent = `Failed: ${errorText(error)}`;
     runtimeStatus.classList.add("failed");
     appendLog(`\n${errorText(error)}\n`);

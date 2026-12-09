@@ -13,6 +13,7 @@
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { resolve } from "node:path";
 import { gzipSync } from "node:zlib";
+import { extractStaticRelativeImports, resolveRelativeAsset } from "./bundle-static-imports.mjs";
 
 const reportOnly = process.argv.includes("--report");
 const showAll = process.argv.includes("--all");
@@ -141,9 +142,6 @@ for (const markers of Object.values(FORBIDDEN_STATIC_MARKERS)) {
 
 // Recursively collects the full static ES import / re-export closure from HTML root scripts,
 // excluding dynamic `import(...)` expressions so transitive static imports cannot bypass modulepreload.
-const STATIC_IMPORT_RE =
-  /(?:^|[;}\n])\s*(?:import(?:\s+[^'"()\n;]+?\s+from)?|export\s+(?:\*|\{[^}]*\})\s+from)\s*["'](\.[^"']+\.js)["']/g;
-
 function collectStaticJsClosure(initialRelPaths) {
   const seen = new Set();
   const queue = [...initialRelPaths];
@@ -154,12 +152,9 @@ function collectStaticJsClosure(initialRelPaths) {
     const filePath = resolve(distDir, rel.slice(2));
     if (!existsSync(filePath)) continue;
     const text = readFileSync(filePath, "utf8");
-    const parentDir = rel.slice(0, rel.lastIndexOf("/") + 1);
-    for (const match of text.matchAll(STATIC_IMPORT_RE)) {
-      const spec = match[1];
-      if (!spec.startsWith("./")) continue;
-      const nextRel = `${parentDir}${spec.slice(2)}`;
-      if (!seen.has(nextRel) && existsSync(resolve(distDir, nextRel.slice(2)))) {
+    for (const spec of extractStaticRelativeImports(text)) {
+      const nextRel = resolveRelativeAsset(rel, spec);
+      if (!seen.has(nextRel) && nextRel.startsWith("./") && existsSync(resolve(distDir, nextRel.slice(2)))) {
         queue.push(nextRel);
       }
     }

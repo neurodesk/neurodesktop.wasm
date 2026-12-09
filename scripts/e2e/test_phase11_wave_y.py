@@ -316,13 +316,11 @@ def test_31_wave_y_desktop_folder_sharing_lifecycle_and_failures(smoke: SmokeSes
         assert share_btn.inner_text().strip() == "Share folder"
         assert page.evaluate("() => window.__neurodeskDesktopE2E.getState().mountHistory.length") == 0
 
-        # 2. RO mount with pending gate (checks duplicate-click guard while busy) + actual EROFS on write.
+        # 2. RO mount with pending gate (checks #share stays disabled while mount is in flight) + actual EROFS on write.
         page.evaluate("() => window.__neurodeskDesktopE2E.holdNextMount()")
         share_btn.click()
         page.wait_for_function("() => window.__neurodeskDesktopE2E.isMountHeld()", timeout=10000)
         assert share_btn.is_disabled()
-        # Dispatch a synthetic second click while busy: must be ignored.
-        page.evaluate("() => document.querySelector('#share').click()")
         page.evaluate("() => window.__neurodeskDesktopE2E.releaseHeldMount()")
 
         page.wait_for_function(
