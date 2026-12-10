@@ -198,12 +198,15 @@ async def run_smoke_async(*, url: str | None, trace_dir: Path | None, container:
     browser = None
     context = None
     page = None
+    smoke_failed = False
+    teardown_errors: list[str] = []
 
     try:
         try:
+            start_dl = step_deadline(60.0)
             pw = await _run_bounded(
                 pw_mgr.start(),
-                step_deadline(60.0),
+                start_dl,
                 "starting Playwright driver",
             )
             launch_dl = step_deadline(60.0)
@@ -215,17 +218,19 @@ async def run_smoke_async(*, url: str | None, trace_dir: Path | None, container:
                 launch_dl,
                 "launching Chromium",
             )
+            ctx_dl = step_deadline(60.0)
             context = await _run_bounded(
                 browser.new_context(viewport={"width": 1440, "height": 900}),
-                step_deadline(60.0),
+                ctx_dl,
                 "creating browser context",
             )
+            init_dl = step_deadline(30.0)
             await _run_bounded(
                 context.add_init_script(
                     "try { if (location.protocol === 'http:' || location.protocol === 'https:') "
                     "localStorage.setItem('neurodesk.container.source', 'cvmfs'); } catch {}"
                 ),
-                step_deadline(30.0),
+                init_dl,
                 "installing init script",
             )
 
@@ -243,9 +248,10 @@ async def run_smoke_async(*, url: str | None, trace_dir: Path | None, container:
 
             context.on("console", on_console)
             context.on("weberror", lambda err: page_errors.append(str(err.error)))
+            page_dl = step_deadline(60.0)
             page = await _run_bounded(
                 context.new_page(),
-                step_deadline(60.0),
+                page_dl,
                 "opening browser page",
             )
             log(f"Opening {target_url}…")
@@ -496,8 +502,8 @@ async def run_smoke_async(*, url: str | None, trace_dir: Path | None, container:
                 raise AssertionError(
                     f"Browser reported errors: console={console_errors!r}, page={page_errors!r}"
                 )
-            log("PASS: real browser X11 canvas smoke succeeded with 0 errors.")
         except BaseException:
+            smoke_failed = True
             if trace_dir:
                 if page is not None:
                     try:
@@ -523,29 +529,43 @@ async def run_smoke_async(*, url: str | None, trace_dir: Path | None, container:
             if context is not None:
                 try:
                     await asyncio.wait_for(context.close(), timeout=teardown_timeout)
-                except Exception:
-                    pass
+                except (asyncio.TimeoutError, TimeoutError):
+                    teardown_errors.append(f"context.close timed out after {teardown_timeout:.2f}s")
+                except Exception as exc:
+                    teardown_errors.append(f"context.close failed: {type(exc).__name__}: {exc}")
             if browser is not None:
                 try:
                     await asyncio.wait_for(browser.close(), timeout=teardown_timeout)
-                except Exception:
-                    pass
+                except (asyncio.TimeoutError, TimeoutError):
+                    teardown_errors.append(f"browser.close timed out after {teardown_timeout:.2f}s")
+                except Exception as exc:
+                    teardown_errors.append(f"browser.close failed: {type(exc).__name__}: {exc}")
             if pw is not None:
                 try:
                     await asyncio.wait_for(pw.stop(), timeout=teardown_timeout)
-                except Exception:
-                    pass
+                except (asyncio.TimeoutError, TimeoutError):
+                    teardown_errors.append(f"playwright.stop timed out after {teardown_timeout:.2f}s")
+                except Exception as exc:
+                    teardown_errors.append(f"playwright.stop failed: {type(exc).__name__}: {exc}")
             else:
                 try:
                     await asyncio.wait_for(pw_mgr.__aexit__(None, None, None), timeout=teardown_timeout)
-                except Exception:
-                    pass
+                except (asyncio.TimeoutError, TimeoutError):
+                    teardown_errors.append(f"playwright.__aexit__ timed out after {teardown_timeout:.2f}s")
+                except Exception as exc:
+                    teardown_errors.append(f"playwright.__aexit__ failed: {type(exc).__name__}: {exc}")
+            if smoke_failed and teardown_errors:
+                log(f"Teardown warnings after smoke failure: {'; '.join(teardown_errors)}")
     finally:
         if server is not None:
             try:
                 server.shutdown()
             finally:
                 server.server_close()
+
+    if teardown_errors:
+        raise RuntimeError(f"Playwright teardown failed: {'; '.join(teardown_errors)}")
+    log("PASS: real browser X11 canvas smoke succeeded with 0 errors.")
 
 
 def run_smoke(*, url: str | None, trace_dir: Path | None, container: str) -> None:
