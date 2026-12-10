@@ -1,4 +1,6 @@
 import { initialize, LogLevel, type IWorkbenchConstructionOptions } from "@codingame/monaco-vscode-api";
+import { registerServiceInitializeParticipant } from "@codingame/monaco-vscode-api/lifecycle";
+import { ILifecycleService } from "@codingame/monaco-vscode-api/services";
 import getConfigurationServiceOverride, { initUserConfiguration } from "@codingame/monaco-vscode-configuration-service-override";
 import getDialogsServiceOverride from "@codingame/monaco-vscode-dialogs-service-override";
 import getEnvironmentServiceOverride from "@codingame/monaco-vscode-environment-service-override";
@@ -92,11 +94,16 @@ const settings = {
  */
 export async function startWorkbench(container: HTMLElement, files: WorkspaceProvider, terminals: ContainerTerminals): Promise<void> {
   // Monaco's BrowserLifecycleService cancels pending workbench promises with CancellationError("Canceled")
-  // inside `onUnload()`. Register `pagehide` BEFORE `initialize()` so it runs before Monaco's `pagehide`
-  // handler (covering committed unloads after a vetoed prompt or during boot), and register `beforeunload`
-  // AFTER `initialize()` so it runs after Monaco's `beforeunload` handler and only sets `unloading` when
-  // `!event.defaultPrevented` (meaning Monaco actually called `onUnload()` rather than vetoing).
+  // inside `onUnload()`. Hook `ILifecycleService.onWillShutdown` synchronously during service startup
+  // (the same synchronous turn `ILifecycleService` is constructed, before `initialize()` awaits) so
+  // `unloading` flips true ONLY when Monaco actually commits shutdown — covering startup unloads,
+  // unvetoed beforeunload, and pagehide after a vetoed prompt, while staying false if the user chooses Stay.
   let unloading = false;
+  registerServiceInitializeParticipant(async (accessor) => {
+    accessor.get(ILifecycleService).onWillShutdown(() => {
+      unloading = true;
+    });
+  });
   window.addEventListener("pagehide", () => {
     unloading = true;
   });
@@ -152,9 +159,4 @@ export async function startWorkbench(container: HTMLElement, files: WorkspacePro
     ...getWorkbenchServiceOverride(),
     ...getQuickAccessServiceOverride({ isKeybindingConfigurationVisible: () => true, shouldUseGlobalPicker: () => true }),
   }, container, options, { userHome: vscode.Uri.file("/data") });
-  window.addEventListener("beforeunload", (event) => {
-    if (!event.defaultPrevented) {
-      unloading = true;
-    }
-  });
 }
