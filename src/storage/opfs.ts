@@ -234,11 +234,14 @@ export class OpfsPersistence {
    * releases the writer lock. Keeps `loadedRevision` so re-enabling detects external writes.
    */
   disable(): Promise<void> {
-    return this.session.runLifecycle(async () => {
-      setPersistPreference(false);
-      this.session.clearDirtyState();
-      await this.stopMirroringAsync("disabled");
-    });
+    return this.session.runLifecycle(
+      async () => {
+        setPersistPreference(false);
+        this.session.clearDirtyState();
+        await this.stopMirroringAsync("disabled");
+      },
+      { isToggle: true },
+    );
   }
 
   /**
@@ -313,7 +316,7 @@ export class OpfsPersistence {
         await this.stopMirroringAsync(isPersistEnabled() ? "error" : "disabled", msg);
         throw err;
       }
-    });
+    }, { isToggle: true });
   }
 
   /**
@@ -350,7 +353,7 @@ export class OpfsPersistence {
    * drops lock ownership. Prompts the user if pending changes could not be flushed.
    */
   async beforeNavigate(): Promise<boolean> {
-    if (this.session.lifecycleInFlightCount > 0) {
+    if (this.session.toggleInFlightCount > 0) {
       let timer: ReturnType<typeof setTimeout> | undefined;
       const settled = await Promise.race([
         this.session.lifecycleChain.then(() => true, () => true),

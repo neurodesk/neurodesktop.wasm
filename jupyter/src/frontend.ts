@@ -331,8 +331,29 @@ export const neurodeskCommandsPlugin: JupyterFrontEndPlugin<void> = {
       launcher.add({ command: CMD_DICOM_LOCAL, category: "Neurodesk", rank: 5 });
     }
 
+    type PathChangedSignal = {
+      connect: (fn: (_sender: unknown, newPath: string) => void) => void;
+      disconnect?: (fn: (_sender: unknown, newPath: string) => void) => void;
+    };
+    type DocContextLike = {
+      path?: string;
+      pathChanged?: PathChangedSignal;
+    };
+    let trackedContext: DocContextLike | undefined;
+    const onPathChanged = (_sender: unknown, newPath: string) => {
+      const clean = typeof newPath === "string" && newPath.trim() ? stripDrivePrefix(newPath) : undefined;
+      getBridge().setActiveFile?.(clean || undefined);
+    };
     const reportActiveWidget = (widget: Widget | null | undefined) => {
-      const ctxPath = (widget as { context?: { path?: string } } | null | undefined)?.context?.path;
+      if (trackedContext?.pathChanged?.disconnect) {
+        trackedContext.pathChanged.disconnect(onPathChanged);
+      }
+      const ctx = (widget as { context?: DocContextLike } | null | undefined)?.context;
+      trackedContext = ctx;
+      if (ctx?.pathChanged) {
+        ctx.pathChanged.connect(onPathChanged);
+      }
+      const ctxPath = ctx?.path;
       const clean = typeof ctxPath === "string" && ctxPath.trim() ? stripDrivePrefix(ctxPath) : undefined;
       getBridge().setActiveFile?.(clean || undefined);
     };

@@ -15,19 +15,26 @@ let nextDownloadOpSeq = 1;
 export type DownloadState = "idle" | "planning" | "downloading" | "cancelling" | "complete" | "cancelled" | "error";
 export interface DownloadStatus {
   build: string; state: DownloadState; done: number; total: number; error: string;
-  mode: Mode; saved: boolean; mirror?: Mirror;
+  mode: Mode; saved: boolean; mirror?: Mirror; remote?: boolean;
 }
+
+const DEFAULT_REMOTE_STALE_MS = 15_000;
 
 export class ContainerDownloads {
   private readonly tabId = `nd-desk-dl-${Date.now()}-${nextDownloadTabSeq++}-${Math.random().toString(36).slice(2, 8)}`;
+  private readonly staleTimeoutMs: number;
   private channel?: BroadcastChannel;
+  private staleTimer?: ReturnType<typeof setInterval>;
+  private pageHideHandler?: () => void;
   private guest?: GuestArchives;
   private sessionGen = 0;
   private readonly storage = ArchiveStorage.open().catch(() => undefined);
   private readonly remote = new Map<string, RemoteArchive>();
   private readonly readLocks = new Map<string, () => Promise<void>>();
   private readonly tasks = new Map<string, AbortController>();
+  private readonly activeSaveOps = new Map<string, { opId: string; done: number; total: number }>();
   private readonly remoteEventSeq = new Map<string, number>();
+  private readonly remoteLastSeen = new Map<string, number>();
   private readonly statuses = new Map<string, DownloadStatus>();
   private readonly listeners = new Set<(status: DownloadStatus) => void>();
 
@@ -35,8 +42,40 @@ export class ContainerDownloads {
   private readonly retryAfter = new Map<string, number>();
   private readonly preferred = new Map<string, Mirror>();
 
-  constructor() {
+  constructor(options?: { staleTimeoutMs?: number }) {
+    this.staleTimeoutMs = options?.staleTimeoutMs ?? DEFAULT_REMOTE_STALE_MS;
     this.initCrossTabChannel();
+    this.initPageHideBroadcast();
+  }
+
+  private initPageHideBroadcast(): void {
+    if (typeof window === "undefined" || typeof window.addEventListener !== "function") return;
+    this.pageHideHandler = () => {
+      for (const [build, op] of this.activeSaveOps) {
+        this.broadcastSave(op.opId, { build, done: op.done, total: op.total, state: "cancelled" });
+      }
+    };
+    window.addEventListener("pagehide", this.pageHideHandler);
+  }
+
+  private ensureStaleSweep(): void {
+    if (this.staleTimer || this.remoteLastSeen.size === 0) return;
+    const intervalMs = Math.max(25, Math.min(2000, Math.floor(this.staleTimeoutMs / 3)));
+    this.staleTimer = setInterval(() => {
+      const now = Date.now();
+      for (const [build, ts] of [...this.remoteLastSeen]) {
+        if (now - ts < this.staleTimeoutMs) continue;
+        this.remoteLastSeen.delete(build);
+        if (!this.tasks.has(build) && this.status(build).remote) {
+          this.set(build, { state: "idle", done: 0, total: 0, error: "", remote: false });
+        }
+      }
+      if (this.remoteLastSeen.size === 0 && this.staleTimer) {
+        clearInterval(this.staleTimer);
+        this.staleTimer = undefined;
+      }
+    }, intervalMs);
+    (this.staleTimer as unknown as { unref?: () => void }).unref?.();
   }
 
   private initCrossTabChannel(): void {
@@ -58,17 +97,24 @@ export class ContainerDownloads {
         const done = typeof msg.event.done === "number" ? msg.event.done : 0;
         const total = typeof msg.event.total === "number" ? msg.event.total : 0;
         if (st === "starting") {
-          this.set(build, { state: "planning", done, total, error: "" });
+          this.remoteLastSeen.set(build, Date.now());
+          this.ensureStaleSweep();
+          this.set(build, { state: "planning", done, total, error: "", remote: true });
         } else if (st === "downloading" || st === "verifying") {
-          this.set(build, { state: "downloading", done, total, error: "" });
+          this.remoteLastSeen.set(build, Date.now());
+          this.ensureStaleSweep();
+          this.set(build, { state: "downloading", done, total, error: "", remote: true });
         } else if (st === "cancelled" || st === "error") {
+          this.remoteLastSeen.delete(build);
           this.set(build, {
             state: "idle",
             done: 0,
             total: 0,
-            error: st === "error" && typeof msg.event.error === "string" ? msg.event.error : "",
+            error: "",
+            remote: false,
           });
         } else if (st === "complete") {
+          this.remoteLastSeen.delete(build);
           void this.storage.then(async (storage) => {
             if (!storage || this.tasks.has(build) || this.remoteEventSeq.get(build) !== seq) return;
             const info = await storage.info(build).catch(() => undefined);
@@ -80,7 +126,10 @@ export class ContainerDownloads {
                 done: info.file.size,
                 state: this.status(build).mode === "local" ? "complete" : "idle",
                 error: "",
+                remote: false,
               });
+            } else if (this.status(build).remote) {
+              this.set(build, { state: "idle", done: 0, total: 0, error: "", remote: false });
             }
           });
         }
@@ -109,6 +158,14 @@ export class ContainerDownloads {
   }
 
   dispose(): void {
+    if (this.staleTimer) {
+      clearInterval(this.staleTimer);
+      this.staleTimer = undefined;
+    }
+    if (this.pageHideHandler && typeof window !== "undefined") {
+      window.removeEventListener("pagehide", this.pageHideHandler);
+      this.pageHideHandler = undefined;
+    }
     if (this.channel) {
       try { this.channel.close(); } catch {}
       this.channel = undefined;
@@ -273,13 +330,15 @@ export class ContainerDownloads {
     }
     const job = new AbortController();
     this.tasks.set(build, job);
+    this.remoteLastSeen.delete(build);
     let saveOpId = action === "save" ? `desk-op-${nextDownloadOpSeq++}` : undefined;
+    if (saveOpId) this.activeSaveOps.set(build, { opId: saveOpId, done: 0, total: 0 });
     let lastSaveDone = 0;
     let lastSaveTotal = 0;
     const previous = this.status(build);
     let final: Partial<DownloadStatus>;
     try {
-      if (!automatic) this.set(build, { state: "planning", error: "" });
+      if (!automatic) this.set(build, { state: "planning", error: "", remote: false });
       if (saveOpId) this.broadcastSave(saveOpId, { build, done: 0, total: 0, state: "starting" });
       const storage = await this.storage;
       const chosen = new ArchiveSource(build, mirror);
@@ -312,10 +371,11 @@ export class ContainerDownloads {
         await storage.save(build, source?.source ?? chosen, job.signal, (done, total) => {
           lastSaveDone = done;
           lastSaveTotal = total;
+          if (saveOpId) this.activeSaveOps.set(build, { opId: saveOpId, done, total });
           const isVerifying = total > 0 && done >= total;
           if (!isVerifying && performance.now() - last < 180) return;
           last = performance.now();
-          this.set(build, { state: "downloading", done, total });
+          this.set(build, { state: "downloading", done, total, remote: false });
           if (saveOpId) {
             this.broadcastSave(saveOpId, {
               build,
@@ -325,8 +385,9 @@ export class ContainerDownloads {
             });
           }
         }, file, source, { enableOnComplete: true });
-        this.set(build, { saved: true });
+        this.set(build, { saved: true, remote: false });
         if (saveOpId) {
+          this.activeSaveOps.delete(build);
           this.broadcastSave(saveOpId, {
             build,
             done: lastSaveTotal || lastSaveDone,
@@ -384,7 +445,10 @@ export class ContainerDownloads {
       final = job.signal.aborted ? { state: "cancelled" } : { state: "error", error: error instanceof TypeError && /fetch/i.test(error.message)
         ? "The archive mirror could not be reached. Download the .simg and choose the file below."
         : (error as Error).message || String(error) };
-    } finally { this.tasks.delete(build); }
+    } finally {
+      this.tasks.delete(build);
+      this.activeSaveOps.delete(build);
+    }
     if (saveOpId) {
       if (final.state === "complete") {
         this.broadcastSave(saveOpId, {

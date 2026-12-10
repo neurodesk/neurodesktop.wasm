@@ -16,6 +16,7 @@ import argparse
 import asyncio
 import inspect
 import json
+import os
 import sys
 import threading
 import time
@@ -451,8 +452,46 @@ async def run_smoke_async(
     log("PASS: real browser Jupyter neuroimaging kernel + NiiVue smoke succeeded with 0 errors.")
 
 
-def run_smoke(*, url: str | None, trace_dir: Path | None, container: str) -> None:
-    asyncio.run(run_smoke_async(url=url, trace_dir=trace_dir, container=container))
+def run_smoke(
+    *,
+    url: str | None,
+    trace_dir: Path | None,
+    container: str,
+    budget_s: float = OVERALL_BUDGET_S,
+    teardown_timeout: float = TEARDOWN_TIMEOUT_S,
+) -> None:
+    """Runs `run_smoke_async` on a dedicated event loop with bounded task shutdown so
+    cancellation-resistant tasks cannot hang `asyncio.run()` after a deadline expires."""
+    loop = asyncio.new_event_loop()
+    asyncio.set_event_loop(loop)
+    stubborn_tasks = False
+    try:
+        loop.run_until_complete(
+            run_smoke_async(
+                url=url,
+                trace_dir=trace_dir,
+                container=container,
+                budget_s=budget_s,
+                teardown_timeout=teardown_timeout,
+            )
+        )
+    finally:
+        pending = [t for t in asyncio.all_tasks(loop) if not t.done()]
+        if pending:
+            for t in pending:
+                t.cancel()
+            try:
+                _done, still_pending = loop.run_until_complete(asyncio.wait(pending, timeout=0.25))
+                stubborn_tasks = bool(still_pending)
+            except BaseException:
+                stubborn_tasks = True
+        try:
+            loop.run_until_complete(asyncio.wait_for(loop.shutdown_asyncgens(), timeout=0.25))
+        except BaseException:
+            pass
+        asyncio.set_event_loop(None)
+        if not stubborn_tasks:
+            loop.close()
 
 
 def main() -> int:
@@ -461,8 +500,18 @@ def main() -> int:
     parser.add_argument("--trace-dir", type=Path, default=None, help="Directory for failure screenshots/logs")
     parser.add_argument("--container", default="fsl", help="Container tool to run in Neurodesk Container (Python) kernel (default: fsl)")
     args = parser.parse_args()
-    run_smoke(url=args.url, trace_dir=args.trace_dir, container=args.container)
-    return 0
+    try:
+        run_smoke(url=args.url, trace_dir=args.trace_dir, container=args.container)
+        return 0
+    except BaseException:
+        import traceback
+
+        traceback.print_exc()
+        sys.stdout.flush()
+        sys.stderr.flush()
+        # If non-cooperative tasks or daemon teardown threads survived after the deadline,
+        # exit immediately so CI never stalls waiting for Python interpreter shutdown.
+        os._exit(1)
 
 
 if __name__ == "__main__":

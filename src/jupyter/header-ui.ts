@@ -100,18 +100,38 @@ export function mountJupyterHeader(host: JupyterHeaderHost): JupyterHeaderContro
     let selected = previous;
     containerSelect.replaceChildren();
     let matched = false;
+    let prefixOption: HTMLOptionElement | undefined;
+    const prevPrefix = previous.split("_")[0];
     for (const [tool, builds] of tools) {
       const newest = builds[0];
       if (!newest) continue;
       const option = document.createElement("option");
       option.value = newest.id;
       option.textContent = `${tool} (${newest.version})`;
+      const exactBuild = builds.find((b) => b.id === previous);
       if (previous === tool || previous === newest.id) {
         option.selected = true;
         selected = newest.id;
         matched = true;
       }
       containerSelect.append(option);
+      if (exactBuild && exactBuild.id !== newest.id) {
+        const pinnedOpt = document.createElement("option");
+        pinnedOpt.value = exactBuild.id;
+        pinnedOpt.textContent = `${tool} (${exactBuild.version} · ${exactBuild.date})`;
+        pinnedOpt.selected = true;
+        containerSelect.append(pinnedOpt);
+        selected = exactBuild.id;
+        matched = true;
+      }
+      if (!matched && prevPrefix && tool === prevPrefix) {
+        prefixOption = option;
+      }
+    }
+    if (!matched && prefixOption) {
+      prefixOption.selected = true;
+      selected = prefixOption.value;
+      matched = true;
     }
     if (!matched && containerSelect.options.length > 0) {
       const fallback = tools.get(DEFAULT_CONTAINER)?.[0]?.id ?? containerSelect.options[0].value;

@@ -55,7 +55,7 @@ export class OpfsSession {
   flushing = false;
   stopRequested = false;
   opInFlightCount = 0;
-  lifecycleInFlightCount = 0;
+  toggleInFlightCount = 0;
   writerLockAvailable = false;
 
   constructor(workspace: Workspace, options?: OpfsPersistenceOptions) {
@@ -68,16 +68,18 @@ export class OpfsSession {
     }
   }
 
-  runLifecycle<T>(task: () => Promise<T>): Promise<T> {
-    this.lifecycleInFlightCount++;
+  runLifecycle<T>(task: () => Promise<T>, options?: { isToggle?: boolean }): Promise<T> {
+    if (options?.isToggle) this.toggleInFlightCount++;
     const next = this.lifecycleChain.then(task, task);
     this.lifecycleChain = next.then(
       () => {},
       () => {},
     );
-    return next.finally(() => {
-      this.lifecycleInFlightCount--;
-    });
+    return options?.isToggle
+      ? next.finally(() => {
+          this.toggleInFlightCount--;
+        })
+      : next;
   }
 
   runSerialized<T>(task: () => Promise<T>): Promise<T> {

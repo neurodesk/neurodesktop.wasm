@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { Workspace } from "../../src/app/files.ts";
+import { ContainerDownloads } from "../../src/container-downloads.ts";
 import { bootstrapFromUrl } from "../../src/jupyter/bootstrap.ts";
 import { LocalMemoryFs } from "../../src/storage/memory-fs.ts";
 import { buildStatefulViewUrl, sanitizeRelativeWorkspacePath } from "../../src/views.ts";
@@ -88,5 +89,52 @@ describe("Wave AA Track 2 — Stateful View Switching URL builder", () => {
     const traversal = await bootstrapFromUrl("?open=../secret.txt", workspace, () => {});
     assert.equal(traversal.openPath, undefined);
     assert.deepEqual(traversal.warnings, []);
+  });
+
+  it("ContainerDownloads mirrors sibling progress, clears on cancel, and expires stale remote saves", async () => {
+    if (typeof BroadcastChannel === "undefined") return;
+    const build = "niimath_arm64_1.0_20250101";
+    const dl = new ContainerDownloads({ staleTimeoutMs: 80 });
+    const sender = new BroadcastChannel("neurodesk-archive-progress-v1");
+    try {
+      sender.postMessage({
+        v: 1,
+        sender: "other-tab-1",
+        opId: "op-1",
+        event: { build, state: "downloading", done: 10, total: 100 },
+      });
+      await new Promise((r) => setTimeout(r, 20));
+      assert.equal(dl.status(build).state, "downloading");
+      assert.equal(dl.status(build).remote, true);
+      assert.equal(dl.status(build).done, 10);
+
+      // Explicit sibling cancellation returns to idle immediately.
+      sender.postMessage({
+        v: 1,
+        sender: "other-tab-1",
+        opId: "op-1",
+        event: { build, state: "cancelled", done: 10, total: 100 },
+      });
+      await new Promise((r) => setTimeout(r, 20));
+      assert.equal(dl.status(build).state, "idle");
+      assert.equal(dl.status(build).remote, false);
+
+      // Abandoned sibling progress (e.g. crashed tab) expires automatically via stale sweep.
+      sender.postMessage({
+        v: 1,
+        sender: "other-tab-2",
+        opId: "op-2",
+        event: { build, state: "downloading", done: 50, total: 100 },
+      });
+      await new Promise((r) => setTimeout(r, 20));
+      assert.equal(dl.status(build).state, "downloading");
+      assert.equal(dl.status(build).remote, true);
+      await new Promise((r) => setTimeout(r, 150));
+      assert.equal(dl.status(build).state, "idle");
+      assert.equal(dl.status(build).remote, false);
+    } finally {
+      dl.dispose();
+      sender.close();
+    }
   });
 });

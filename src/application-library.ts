@@ -291,6 +291,7 @@ export function setupApplicationLibrary(downloads: ContainerDownloads, openCache
     if (!build || !runsHere(build)) return;
     const status = downloads.status(build.id);
     const busy = downloads.running(build.id);
+    const busyOrRemote = busy || Boolean(status.remote);
     if (mirrorBuild !== build.id) {
       mirror.querySelector('option[value="Indexed"]')?.remove();
       const indexed = hasIndexedArchive(build.id);
@@ -302,18 +303,20 @@ export function setupApplicationLibrary(downloads: ContainerDownloads, openCache
       mirrorBuild = build.id;
     }
     if (status.mode === "stream" && status.mirror) mirror.value = status.mirror;
-    downloadStatus.textContent = describe(status);
+    downloadStatus.textContent = status.remote && (status.state === "planning" || status.state === "downloading")
+      ? (status.total ? `Saving in another tab (${formatBytes(status.done)} of ${formatBytes(status.total)})…` : "Saving in another tab…")
+      : describe(status);
     downloadSummary.textContent = status.total ? `${formatBytes(status.total)} compressed` : "";
     detail.dataset.download = status.state;
     detail.dataset.source = status.mode;
-    mirror.disabled = !catalog || busy || (status.mode === "local" || status.mode === "stream");
-    filePicker.disabled = !catalog || busy || (status.mode === "local" || status.mode === "stream");
+    mirror.disabled = !catalog || busyOrRemote || (status.mode === "local" || status.mode === "stream");
+    filePicker.disabled = !catalog || busyOrRemote || (status.mode === "local" || status.mode === "stream");
     $<HTMLAnchorElement>("apps-mirror-link").href = archiveHost + encodeURIComponent(build.id) + ".simg";
     streamButton.hidden = (status.mode === "local" || status.mode === "stream") || status.saved;
     downloadButton.hidden = status.mode === "local";
     downloadButton.textContent = status.saved ? "Use saved archive" : "Save full archive";
     cvmfsButton.hidden = status.mode === "CVMFS";
-    streamButton.disabled = cvmfsButton.disabled = downloadButton.disabled = !catalog || busy;
+    streamButton.disabled = cvmfsButton.disabled = downloadButton.disabled = !catalog || busyOrRemote;
     cancelButton.hidden = !busy;
     progress.hidden = status.state !== "downloading";
     if (status.total) { progress.max = status.total; progress.value = status.done; }
@@ -459,11 +462,29 @@ export function setupApplicationLibrary(downloads: ContainerDownloads, openCache
     const dismiss: NoticeAction = { label: "Dismiss", action: "dismiss", run: n => n.remove() };
     let content: NoticeContent;
     switch (status.state) {
+      case "idle":
+        existing?.remove();
+        return;
       case "planning":
       case "downloading":
       case "cancelling":
-        content = { title: name, body: describe(status), busy: true, progress: status, actions: [
-          { label: "Cancel", action: "cancel", run: () => downloads.cancel(build) }, hide] };
+        content = status.remote
+          ? {
+              title: name,
+              body: status.total
+                ? `Saving in another tab (${formatBytes(status.done)} of ${formatBytes(status.total)})…`
+                : "Saving in another tab…",
+              busy: true,
+              progress: status,
+              actions: [hide],
+            }
+          : {
+              title: name,
+              body: describe(status),
+              busy: true,
+              progress: status,
+              actions: [{ label: "Cancel", action: "cancel", run: () => downloads.cancel(build) }, hide],
+            };
         break;
       case "complete":
         content = { title: name, body: describe(status), tone: "success", actions: [dismiss] };
@@ -520,7 +541,7 @@ export function setupApplicationLibrary(downloads: ContainerDownloads, openCache
           { label: "Not now", action: "dismiss", run: () => dismissOffer(status.build, true) },
         ],
       });
-    } else renderDownloadNotice(status, status.state === "planning");
+    } else renderDownloadNotice(status, !status.remote && status.state === "planning");
     if (dialog.open && filter.value === "saved" && (status.state === "complete" || status.saved)) renderList();
     if (currentBuild()?.id === status.build) void renderDownload();
     updateOpener();
@@ -638,15 +659,11 @@ export function setupApplicationLibrary(downloads: ContainerDownloads, openCache
         placeholder.hidden = false;
         detail.hidden = true;
         if (dialog.open && !touchInput.matches && !search.disabled) search.focus();
-      } else if (dialog.open) {
+      } else {
+        // Always refresh build options even when closed so reopening never shows a removed preview build.
         const nextBuildId = selected.builds.some(b => b.id === prevBuildId) ? prevBuildId : undefined;
-        if (wasInDetail) {
-          select(selected, false, nextBuildId);
-        } else {
-          // Keep user on the list view if they had already navigated Back, while refreshing build options.
-          select(selected, false, nextBuildId);
-          dialog.dataset.view = "list";
-        }
+        select(selected, false, nextBuildId);
+        if (!wasInDetail) dialog.dataset.view = "list";
       }
     },
     setStatus(text: string) {
