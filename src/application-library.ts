@@ -457,18 +457,31 @@ export function setupApplicationLibrary(downloads: ContainerDownloads, openCache
     const { build } = status;
     const existing = findNotice("download", build);
     if (!existing && !create) return;
-    if (existing?.dataset.hidden === "true" && status.state !== "error" && status.state !== "complete") return;
+    if (status.state === "idle") {
+      if (existing && existing.dataset.offer !== "1") existing.remove();
+      return;
+    }
+    if (
+      existing?.dataset.hidden === "true" &&
+      !create &&
+      status.state !== "error" &&
+      status.state !== "complete"
+    ) {
+      return;
+    }
     const name = display(build);
     const hide: NoticeAction = { label: "Hide", action: "hide", run: n => { n.dataset.hidden = "true"; n.hidden = true; } };
     const dismiss: NoticeAction = { label: "Dismiss", action: "dismiss", run: n => n.remove() };
     let content: NoticeContent;
     switch (status.state) {
-      case "idle":
-        if (existing && existing.dataset.offer !== "1") existing.remove();
-        return;
       case "planning":
       case "downloading":
       case "cancelling":
+        if (status.remote && existing?.dataset.offer === "1") {
+          // Sibling progress temporarily replaces an active offer; allow the offer to re-appear
+          // if the sibling save cancels without completing.
+          offered.delete(build);
+        }
         content = status.remote
           ? {
               title: name,
@@ -524,6 +537,8 @@ export function setupApplicationLibrary(downloads: ContainerDownloads, openCache
         { label: "Not now", action: "dismiss", run: () => dismissOffer(build, true) },
       ],
     });
+    notice.hidden = false;
+    delete notice.dataset.hidden;
     notice.dataset.offer = "1";
   }
 
@@ -543,6 +558,8 @@ export function setupApplicationLibrary(downloads: ContainerDownloads, openCache
           { label: "Not now", action: "dismiss", run: () => dismissOffer(status.build, true) },
         ],
       });
+      notice.hidden = false;
+      delete notice.dataset.hidden;
       notice.dataset.offer = "1";
     } else renderDownloadNotice(status, !status.remote && status.state === "planning");
     if (dialog.open && filter.value === "saved" && (status.state === "complete" || status.saved)) renderList();

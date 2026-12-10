@@ -449,7 +449,6 @@ async def run_smoke_async(
 
     if teardown_errors:
         raise RuntimeError(f"Smoke teardown failed: {'; '.join(teardown_errors)}")
-    log("PASS: real browser Jupyter neuroimaging kernel + NiiVue smoke succeeded with 0 errors.")
 
 
 def run_smoke(
@@ -503,6 +502,7 @@ def run_smoke(
             loop.close()
     if stubborn_tasks:
         raise RuntimeError("Smoke shutdown timed out waiting for pending tasks or async generators.")
+    log("PASS: real browser Jupyter neuroimaging kernel + NiiVue smoke succeeded with 0 errors.")
 
 
 def main() -> int:

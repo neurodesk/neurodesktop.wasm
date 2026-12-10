@@ -6,6 +6,14 @@ import { bootstrapFromUrl } from "../../src/jupyter/bootstrap.ts";
 import { LocalMemoryFs } from "../../src/storage/memory-fs.ts";
 import { buildStatefulViewUrl, sanitizeRelativeWorkspacePath } from "../../src/views.ts";
 
+async function waitUntil(pred: () => boolean, timeoutMs = 1500): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (!pred()) {
+    if (Date.now() >= deadline) break;
+    await new Promise((r) => setTimeout(r, 10));
+  }
+}
+
 describe("Wave AA Track 2 — Stateful View Switching URL builder", () => {
   it("preserves active container across Containers, JupyterLite, and VS Code, but leaves Desktop URL clean", () => {
     const base = "https://neurodesk.github.io/neurodesktop.wasm/";
@@ -103,7 +111,7 @@ describe("Wave AA Track 2 — Stateful View Switching URL builder", () => {
         opId: "op-1",
         event: { build, state: "downloading", done: 10, total: 100 },
       });
-      await new Promise((r) => setTimeout(r, 20));
+      await waitUntil(() => dl.status(build).state === "downloading" && dl.status(build).remote === true);
       assert.equal(dl.status(build).state, "downloading");
       assert.equal(dl.status(build).remote, true);
       assert.equal(dl.status(build).done, 10);
@@ -115,7 +123,7 @@ describe("Wave AA Track 2 — Stateful View Switching URL builder", () => {
         opId: "op-1",
         event: { build, state: "cancelled", done: 10, total: 100 },
       });
-      await new Promise((r) => setTimeout(r, 20));
+      await waitUntil(() => dl.status(build).state === "idle" && dl.status(build).remote === false);
       assert.equal(dl.status(build).state, "idle");
       assert.equal(dl.status(build).remote, false);
 
@@ -126,10 +134,10 @@ describe("Wave AA Track 2 — Stateful View Switching URL builder", () => {
         opId: "op-2",
         event: { build, state: "downloading", done: 50, total: 100 },
       });
-      await new Promise((r) => setTimeout(r, 20));
+      await waitUntil(() => dl.status(build).state === "downloading" && dl.status(build).remote === true);
       assert.equal(dl.status(build).state, "downloading");
       assert.equal(dl.status(build).remote, true);
-      await new Promise((r) => setTimeout(r, 260));
+      await waitUntil(() => dl.status(build).state === "idle" && dl.status(build).remote === false);
       assert.equal(dl.status(build).state, "idle");
       assert.equal(dl.status(build).remote, false);
     } finally {
@@ -163,7 +171,7 @@ describe("Wave AA Track 2 — Stateful View Switching URL builder", () => {
         opId: "op-owner",
         event: { build, state: "downloading", done: 25, total: 100 },
       });
-      await new Promise((r) => setTimeout(r, 20));
+      await waitUntil(() => dl.status(build).remote === true && dl.status(build).done === 25);
       assert.equal(dl.status(build).remote, true);
       assert.equal(dl.status(build).done, 25);
 
@@ -174,7 +182,7 @@ describe("Wave AA Track 2 — Stateful View Switching URL builder", () => {
         opId: "op-comp",
         event: { build, state: "error", done: 0, total: 0, error: "busy" },
       });
-      await new Promise((r) => setTimeout(r, 30));
+      await new Promise((r) => setTimeout(r, 40));
       assert.equal(dl.status(build).remote, true);
       assert.equal(dl.status(build).state, "downloading");
       assert.equal(dl.status(build).done, 25);
@@ -192,7 +200,7 @@ describe("Wave AA Track 2 — Stateful View Switching URL builder", () => {
         opId: "op-owner",
         event: { build, state: "complete", done: 100, total: 100 },
       });
-      await new Promise((r) => setTimeout(r, 20));
+      await waitUntil(() => dl.status(build).remote === false && dl.status(build).state === "idle");
       assert.equal(dl.status(build).remote, false);
       assert.equal(dl.status(build).state, "idle");
     } finally {
@@ -222,10 +230,10 @@ describe("Wave AA Track 2 — Stateful View Switching URL builder", () => {
         opId: "op-a",
         event: { build: buildA, state: "downloading", done: 10, total: 100 },
       });
-      await new Promise((r) => setTimeout(r, 15));
+      await waitUntil(() => dl.status(buildA).remote === true);
       assert.equal(dl.status(buildA).remote, true);
 
-      // Wait past staleTimeoutMs (45ms) but before the 100ms sweep fires, then read buildB's remote state.
+      // Wait past staleTimeoutMs (45ms) before the 100ms sweep fires, then read buildB's remote state.
       await new Promise((r) => setTimeout(r, 55));
       const internal = (dl as unknown as {
         remoteObserver: {
@@ -237,7 +245,7 @@ describe("Wave AA Track 2 — Stateful View Switching URL builder", () => {
       assert.equal(internal.isSavingRemotely(buildA), false);
 
       // The sweep timer must still be alive and notify Desktop to clear buildA's remote flag.
-      await new Promise((r) => setTimeout(r, 150));
+      await waitUntil(() => dl.status(buildA).remote === false && dl.status(buildA).state === "idle");
       assert.equal(dl.status(buildA).remote, false);
       assert.equal(dl.status(buildA).state, "idle");
     } finally {
