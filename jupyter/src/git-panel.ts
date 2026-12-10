@@ -1,13 +1,8 @@
 import type { JupyterFrontEnd, JupyterFrontEndPlugin } from "@jupyterlab/application";
 import { Dialog, InputDialog, showDialog, showErrorMessage } from "@jupyterlab/apputils";
-import { LabIcon } from "@jupyterlab/ui-components";
 import { Widget } from "@lumino/widgets";
 import { errorMessage, getBridge, type BridgeNotebookDiffResult } from "./bridge.ts";
-
-const GIT_ICON = new LabIcon({
-  name: "neurodesk:git-icon",
-  svgstr: `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="6" cy="6" r="2.5"/><circle cx="18" cy="6" r="2.5"/><circle cx="6" cy="18" r="2.5"/><path d="M6 8.5v7M18 8.5c0 4.5-6 3.5-12 6"/></svg>`,
-});
+import { GIT_ICON } from "./icons.ts";
 
 interface StatusItem {
   path: string;

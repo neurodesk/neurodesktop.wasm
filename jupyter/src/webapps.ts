@@ -2,10 +2,10 @@ import type { JupyterFrontEnd, JupyterFrontEndPlugin } from "@jupyterlab/applica
 import { Dialog, ICommandPalette } from "@jupyterlab/apputils";
 import { IFileBrowserFactory } from "@jupyterlab/filebrowser";
 import { ILauncher } from "@jupyterlab/launcher";
-import { LabIcon } from "@jupyterlab/ui-components";
 import { Widget } from "@lumino/widgets";
 import { DRIVE_NAME, errorMessage, getBridge } from "./bridge.ts";
 import { CMD_OPEN_IN_WEBAPP, CMD_OPEN_TOOL_FORMS, CMD_OPEN_WEBAPPS_CATALOG } from "./command-ids.ts";
+import { WEBAPPS_ICON } from "./icons.ts";
 import { BUNDLED_WEBAPPS, BUNDLED_WEBAPPS_SOURCE } from "./webapps-data.ts";
 import { localPairingsForWebapp, localToolsForWorkspacePath } from "./webapps-local.ts";
 import {
@@ -25,11 +25,6 @@ import {
 export { CMD_OPEN_IN_WEBAPP, CMD_OPEN_WEBAPPS_CATALOG };
 
 const MAX_BROWSER_DOWNLOAD_BYTES = 256 * 1024 * 1024; // 256 MiB safety cap for single-shot Blob download
-
-const WEBAPPS_ICON = new LabIcon({
-  name: "neurodesk:webapps",
-  svgstr: `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M3.6 9h16.8M3.6 15h16.8"/><path d="M12 3a14.5 14.5 0 0 0 0 18M12 3a14.5 14.5 0 0 1 0 18"/></svg>`,
-});
 
 const FIELD_CSS =
   "padding:5px 7px;border:1px solid var(--jp-border-color1);border-radius:4px;background:var(--jp-layout-color0);color:var(--jp-ui-font-color1);font-size:12px;";

@@ -1,6 +1,5 @@
 import type { JupyterFrontEnd, JupyterFrontEndPlugin } from "@jupyterlab/application";
 import { Dialog, showDialog, showErrorMessage } from "@jupyterlab/apputils";
-import { LabIcon } from "@jupyterlab/ui-components";
 import { Widget } from "@lumino/widgets";
 import {
   errorMessage,
@@ -24,12 +23,8 @@ import {
   CMD_PIN_NOTEBOOK_CONTAINER,
 } from "./command-ids.ts";
 import { createDiagnosticsSection } from "./diagnostics.ts";
+import { TOOLS_ICON as NEURODESK_ICON } from "./icons.ts";
 import { createLocalMountsSection } from "./local-mounts-ui.ts";
-
-const NEURODESK_ICON = new LabIcon({
-  name: "neurodesk:tools-icon",
-  svgstr: `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M8 12h8M12 8v8"/></svg>`,
-});
 
 const BTN_CSS =
   "padding:4px 8px;border:1px solid var(--jp-border-color1);border-radius:4px;background:var(--jp-layout-color2);color:var(--jp-ui-font-color1);cursor:pointer;font-size:11px;";

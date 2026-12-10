@@ -1,7 +1,7 @@
 import type { JupyterFrontEnd, JupyterFrontEndPlugin } from "@jupyterlab/application";
 import { Dialog, showDialog, showErrorMessage } from "@jupyterlab/apputils";
-import { LabIcon } from "@jupyterlab/ui-components";
 import { Widget } from "@lumino/widgets";
+import { BIDS_ICON } from "./icons.ts";
 import {
   errorMessage,
   getBridge,
@@ -25,11 +25,6 @@ import { inspectDwiSidecars } from "./dwi-core.ts";
 import { probeEegHeaderSummary } from "./eeg-parsers.ts";
 import { deriveMotionSidecarCandidates, inspectMotionSidecarText } from "./motion-core.ts";
 import { parseNiftiHeader } from "./nifti-slices.ts";
-
-const BIDS_ICON = new LabIcon({
-  name: "neurodesk:bids-icon",
-  svgstr: `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><ellipse cx="12" cy="5" rx="8" ry="3"/><path d="M4 5v14c0 1.7 3.6 3 8 3s8-1.3 8-3V5"/><path d="M4 12c0 1.7 3.6 3 8 3s8-1.3 8-3"/></svg>`,
-});
 
 type ExplorerMode = "openneuro" | "s3" | "zenodo" | "local";
 

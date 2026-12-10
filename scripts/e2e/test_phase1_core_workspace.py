@@ -201,6 +201,41 @@ def _run_niivue_analysis_and_sync(page: Page, lab: Frame) -> None:
 
 
 def test_01_niivue_analysis_and_sync(smoke: SmokeSession) -> None:
+    # Verify every Neurodesk Launcher card renders a visible, non-zero SVG icon.
+    nd_section = smoke.lab.locator(".jp-Launcher-section").filter(
+        has=smoke.lab.locator(".jp-Launcher-sectionTitle", has_text="Neurodesk")
+    ).first
+    nd_section.wait_for(state="visible", timeout=20000)
+    launcher_icons = smoke.lab.evaluate(
+        """() => {
+            const sections = [...document.querySelectorAll('.jp-Launcher-section')];
+            const nd = sections.find(s => (s.querySelector('.jp-Launcher-sectionTitle')?.textContent || '').trim() === 'Neurodesk');
+            if (!nd) return { found: false, headerSvg: false, cards: [] };
+            const hdrSvg = nd.querySelector('.jp-Launcher-sectionHeader svg');
+            const hdrRect = hdrSvg ? hdrSvg.getBoundingClientRect() : null;
+            const cards = [...nd.querySelectorAll('.jp-LauncherCard')].map(card => {
+                const label = (card.querySelector('.jp-LauncherCard-label')?.textContent || card.getAttribute('title') || '').trim();
+                const svg = card.querySelector('.jp-LauncherCard-icon svg');
+                const rect = svg ? svg.getBoundingClientRect() : null;
+                return {
+                    label,
+                    hasSvg: Boolean(svg),
+                    width: rect ? Math.round(rect.width) : 0,
+                    height: rect ? Math.round(rect.height) : 0,
+                };
+            });
+            return {
+                found: true,
+                headerSvg: Boolean(hdrSvg && hdrRect && hdrRect.width >= 16 && hdrRect.height >= 16),
+                cards,
+            };
+        }"""
+    )
+    assert launcher_icons["found"], "Expected 'Neurodesk' section in JupyterLab Launcher"
+    assert launcher_icons["headerSvg"], "Expected visible SVG icon in Neurodesk Launcher section header"
+    assert len(launcher_icons["cards"]) >= 9, f"Expected >= 9 Neurodesk launcher cards, got {launcher_icons['cards']}"
+    missing_icons = [c for c in launcher_icons["cards"] if not c["hasSvg"] or c["width"] < 20 or c["height"] < 20]
+    assert not missing_icons, f"Neurodesk Launcher cards missing visible SVG icons: {missing_icons}"
     _run_niivue_analysis_and_sync(smoke.page, smoke.lab)
 
 

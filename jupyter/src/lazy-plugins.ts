@@ -8,7 +8,7 @@ import {
 } from "@jupyterlab/docregistry";
 import { IFileBrowserFactory } from "@jupyterlab/filebrowser";
 import { ILauncher } from "@jupyterlab/launcher";
-import { LabIcon } from "@jupyterlab/ui-components";
+import type { LabIcon } from "@jupyterlab/ui-components";
 import { Panel, Widget } from "@lumino/widgets";
 import { DRIVE_NAME, errorMessage, getBridge } from "./bridge.ts";
 import {
@@ -22,24 +22,20 @@ import {
   CMD_OPEN_TOOL_FORMS,
   CMD_OPEN_WEBAPPS_CATALOG,
 } from "./command-ids.ts";
+import {
+  BIDS_ICON,
+  COHORT_ICON,
+  DICOM_ICON,
+  DISPLAY_ICON,
+  GIT_ICON,
+  PIPELINE_ICON,
+  QC_GALLERY_ICON,
+  TOOL_FORMS_ICON,
+  WEBAPPS_ICON,
+} from "./icons.ts";
 
 const EEG_FACTORY_NAME = "Neurodesk EEG Viewer";
 const EEG_MODEL_NAME = "neurodesk-eeg-model";
-
-const BIDS_ICON = new LabIcon({
-  name: "neurodesk:bids-icon",
-  svgstr: `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><ellipse cx="12" cy="5" rx="8" ry="3"/><path d="M4 5v14c0 1.7 3.6 3 8 3s8-1.3 8-3V5"/><path d="M4 12c0 1.7 3.6 3 8 3s8-1.3 8-3"/></svg>`,
-});
-
-const GIT_ICON = new LabIcon({
-  name: "neurodesk:git-icon",
-  svgstr: `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="6" cy="6" r="2.5"/><circle cx="18" cy="6" r="2.5"/><circle cx="6" cy="18" r="2.5"/><path d="M6 8.5v7M18 8.5c0 4.5-6 3.5-12 6"/></svg>`,
-});
-
-const WEBAPPS_ICON = new LabIcon({
-  name: "neurodesk:webapps",
-  svgstr: `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M3.6 9h16.8M3.6 15h16.8"/><path d="M12 3a14.5 14.5 0 0 0 0 18M12 3a14.5 14.5 0 0 1 0 18"/></svg>`,
-});
 
 function stripDrivePrefix(path: string): string {
   const prefix = `${DRIVE_NAME}:`;
@@ -448,6 +444,7 @@ export const neurodeskFormsPlugin: JupyterFrontEndPlugin<void> = {
     app.commands.addCommand(CMD_OPEN_TOOL_FORMS, {
       label: "Tool Runner (Boutiques Forms)",
       caption: "Run neuroimaging tools via interactive Boutiques forms",
+      icon: TOOL_FORMS_ICON,
       execute: async (args) => {
         try {
           const tool = typeof args.tool === "string" ? args.tool : undefined;
@@ -467,6 +464,7 @@ export const neurodeskFormsPlugin: JupyterFrontEndPlugin<void> = {
           const widget = new MainAreaWidget({ content });
           widget.id = `neurodesk-tool-forms-${Date.now()}`;
           widget.title.label = "Tool Runner";
+          widget.title.icon = TOOL_FORMS_ICON;
           widget.title.closable = true;
           app.shell.add(widget, "main");
           app.shell.activateById(widget.id);
@@ -494,6 +492,7 @@ export const neurodeskPipelinePlugin: JupyterFrontEndPlugin<void> = {
     app.commands.addCommand(CMD_OPEN_PIPELINE_BUILDER, {
       label: "Visual Pipeline Builder",
       caption: "Chain Neurodesk tools, import/export .neurodesk-pipeline.json drafts, and export container-pinned notebooks",
+      icon: PIPELINE_ICON,
       execute: async (args) => {
         try {
           const explicitDraft = typeof args?.draftJson === "string"
@@ -514,6 +513,7 @@ export const neurodeskPipelinePlugin: JupyterFrontEndPlugin<void> = {
           const widget = new MainAreaWidget({ content });
           widget.id = `neurodesk-pipeline-${Date.now()}`;
           widget.title.label = "Pipeline Builder";
+          widget.title.icon = PIPELINE_ICON;
           widget.title.closable = true;
           app.shell.add(widget, "main");
           app.shell.activateById(widget.id);
@@ -552,6 +552,7 @@ export const neurodeskQcGalleryPlugin: JupyterFrontEndPlugin<void> = {
     app.commands.addCommand(CMD_OPEN_QC_GALLERY, {
       label: "QC Slice Mosaic Gallery",
       caption: "Inspect orthogonal NIfTI-1/2 mid-slices across /data, overlay masks, and export QC ratings TSV",
+      icon: QC_GALLERY_ICON,
       execute: async (args) => {
         try {
           const root = typeof args.root === "string" ? args.root : "";
@@ -560,6 +561,7 @@ export const neurodeskQcGalleryPlugin: JupyterFrontEndPlugin<void> = {
           const widget = new MainAreaWidget({ content });
           widget.id = `neurodesk-qc-gallery-${Date.now()}`;
           widget.title.label = root ? `QC Gallery (${root})` : "QC Gallery";
+          widget.title.icon = QC_GALLERY_ICON;
           widget.title.closable = true;
           app.shell.add(widget, "main");
           app.shell.activateById(widget.id);
@@ -586,6 +588,7 @@ export const neurodeskCohortPlugin: JupyterFrontEndPlugin<void> = {
     app.commands.addCommand(CMD_OPEN_COHORT_WORKBENCH, {
       label: "Neurodesk: BIDS Cohort & ROI Summary",
       caption: "Aggregate BIDS participants.tsv, committed QC ratings, and NIfTI ROI metrics without booting the VM",
+      icon: COHORT_ICON,
       execute: async (args?: { root?: string }) => {
         const root = typeof args?.root === "string" ? args.root : undefined;
         try {
@@ -642,6 +645,7 @@ export const neurodeskDicomBidsPlugin: JupyterFrontEndPlugin<void> = {
 
     app.commands.addCommand(CMD_OPEN_DICOM_BIDS, {
       label: "Guided DICOM → BIDS Importer",
+      icon: DICOM_ICON,
       execute: async (args) => {
         const sourceDir = typeof args?.sourceDir === "string" ? args.sourceDir : undefined;
         try {
@@ -660,6 +664,7 @@ export const neurodeskDicomBidsPlugin: JupyterFrontEndPlugin<void> = {
               const created = new MainAreaWidget({ content });
               created.id = "neurodesk-dicom-bids-main";
               created.title.label = "DICOM → BIDS";
+              created.title.icon = DICOM_ICON;
               created.title.closable = true;
               app.shell.add(created, "main");
               widget = created;
@@ -686,6 +691,7 @@ export const neurodeskDicomBidsPlugin: JupyterFrontEndPlugin<void> = {
     if (browserFactory) {
       app.commands.addCommand("neurodesk:import-folder-to-bids", {
         label: "Import Folder into BIDS…",
+        icon: DICOM_ICON,
         isVisible: () => {
           const tracker = browserFactory.tracker;
           const item = tracker.currentWidget?.selectedItems().next();
@@ -705,11 +711,6 @@ export const neurodeskDicomBidsPlugin: JupyterFrontEndPlugin<void> = {
     }
   },
 };
-
-const DISPLAY_ICON = new LabIcon({
-  name: "neurodesk:display-icon",
-  svgstr: `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="3" width="20" height="14" rx="2"/><path d="M8 21h8M12 17v4"/></svg>`,
-});
 
 function singleSelectedNeurodeskFile(browserFactory: IFileBrowserFactory | null): string | undefined {
   const widget = browserFactory?.tracker.currentWidget;

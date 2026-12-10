@@ -4,6 +4,14 @@ import { IDefaultFileBrowser } from "@jupyterlab/filebrowser";
 import { ILauncher } from "@jupyterlab/launcher";
 import { Widget } from "@lumino/widgets";
 import { DRIVE_NAME, errorMessage, getBridge } from "./bridge.ts";
+import {
+  BRAIN_ICON,
+  DICOM_ICON,
+  EXPORT_ICON,
+  GIT_ICON,
+  SHARE_ICON,
+  TUTORIALS_ICON,
+} from "./icons.ts";
 
 const CMD_GIT_CLONE = "neurodesk:git-clone";
 const CMD_SAMPLE_MNI = "neurodesk:load-sample-mni152";
@@ -100,6 +108,7 @@ export const neurodeskCommandsPlugin: JupyterFrontEndPlugin<void> = {
     commands.addCommand(CMD_GIT_CLONE, {
       label: "Git: Clone Repository…",
       caption: "Clone a Git repository into /data",
+      icon: GIT_ICON,
       execute: async (args) => {
         let url = typeof args.url === "string" ? args.url.trim() : "";
         if (!url) {
@@ -131,6 +140,7 @@ export const neurodeskCommandsPlugin: JupyterFrontEndPlugin<void> = {
     commands.addCommand(CMD_SAMPLE_MNI, {
       label: "Load Sample Brain Volume (MNI152)",
       caption: "Download MNI152 NIfTI sample into /data and open it in NiiVue",
+      icon: BRAIN_ICON,
       execute: async () => {
         try {
           const wsPath = await getBridge().loadSampleVolume();
@@ -148,6 +158,7 @@ export const neurodeskCommandsPlugin: JupyterFrontEndPlugin<void> = {
     commands.addCommand(CMD_EXPORT, {
       label: "Export Workspace (/data) as .tar.gz",
       caption: "Download all in-memory /data files as a tar.gz archive",
+      icon: EXPORT_ICON,
       execute: async () => {
         try {
           const result = await getBridge().exportWorkspace();
@@ -167,6 +178,7 @@ export const neurodeskCommandsPlugin: JupyterFrontEndPlugin<void> = {
     commands.addCommand(CMD_DICOM_LOCAL, {
       label: "DICOM → NIfTI (Pick Local Folder)…",
       caption: "Convert a local DICOM folder to BIDS NIfTI (.nii.gz + .json) using WebAssembly dcm2niix",
+      icon: DICOM_ICON,
       execute: async () => {
         try {
           const result = await getBridge().pickAndConvertDicoms(true);
@@ -195,6 +207,7 @@ export const neurodeskCommandsPlugin: JupyterFrontEndPlugin<void> = {
     commands.addCommand(CMD_DICOM_WORKSPACE, {
       label: "Convert DICOM to NIfTI (WASM)",
       caption: "Convert selected DICOM file or folder in /data via WebAssembly dcm2niix",
+      icon: DICOM_ICON,
       execute: async (args) => {
         let target = typeof args.path === "string" ? stripDrivePrefix(args.path) : "";
         if (!target && fileBrowser) {
@@ -238,6 +251,7 @@ export const neurodeskCommandsPlugin: JupyterFrontEndPlugin<void> = {
     commands.addCommand(CMD_OPEN_TUTORIAL, {
       label: "Neurodesk Tutorials…",
       caption: "Open a built-in interactive neuroimaging tutorial notebook",
+      icon: TUTORIALS_ICON,
       execute: async (args) => {
         const list = getBridge().tutorials();
         let id = typeof args.id === "string" ? args.id.trim() : "";
@@ -266,6 +280,7 @@ export const neurodeskCommandsPlugin: JupyterFrontEndPlugin<void> = {
     commands.addCommand(CMD_SHARE_SESSION, {
       label: "Share Session Link…",
       caption: "Generate a shareable jupyter.html URL with container, notebook, data, or Git repo parameters",
+      icon: SHARE_ICON,
       execute: async () => {
         const body = new ShareSessionBody();
         const result = await showDialog({
