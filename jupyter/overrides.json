@@ -16,6 +16,7 @@
       "runmenu:run-all",
       "jupyterlab-ai-commands:run-cell",
       "jupyterlab-ai-commands:execute-in-kernel",
+      "jupyterlab-ai-commands:delete-file",
       "neurodesk:git-clone",
       "neurodesk:load-sample-mni152",
       "neurodesk:export-workspace",

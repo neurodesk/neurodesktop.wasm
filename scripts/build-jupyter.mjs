@@ -68,9 +68,17 @@ function isUpToDate() {
     ...lmliteManifest.vendorFiles.map((f) => join(outDir, "vendor", "transformers", f.name)),
   ];
   if (requiredStaged.some((p) => !existsSync(p))) return false;
-  // Compare against `.build-stamp` rather than `lab/index.html`, because JupyterLite unpacks
-  // `lab/index.html` with a reproducible 1985 mtime that would always appear older than inputs.
-  const builtAt = statSync(stampPath).mtimeMs;
+  // Compare against `buildStartedAtMs` recorded in `.build-stamp` rather than `lab/index.html`
+  // (which JupyterLite unpacks with a fixed 1985 mtime) or the post-build stamp mtime (which
+  // would treat edits made mid-build as already included).
+  let builtAt = NaN;
+  try {
+    const parsed = JSON.parse(readFileSync(stampPath, "utf8"));
+    builtAt = Number(parsed?.buildStartedAtMs);
+  } catch {
+    return false;
+  }
+  if (!Number.isFinite(builtAt) || builtAt <= 0) return false;
   const inputs = [
     join(jupyterDir, "src"),
     join(jupyterDir, "package.json"),
@@ -436,6 +444,9 @@ const run = (cmd, args, cwd) => {
   execFileSync(cmd, args, { cwd, stdio: "inherit" });
 };
 
+// Capture start time BEFORE reading any build inputs so mid-build source edits
+// remain strictly newer than the recorded freshness cutoff.
+const buildStartedAtMs = Date.now();
 rmSync(join(outDir, ".build-stamp"), { force: true });
 run("npm", ["run", "build:lib"], jupyterDir);
 // Remove stale labextension artifacts so old hashed chunks never accumulate across rebuilds.
@@ -510,5 +521,22 @@ for (const extName of REQUIRED_FEDERATED) {
   }
 }
 
-writeFileSync(join(outDir, ".build-stamp"), `${new Date().toISOString()}\n`, "utf8");
+// Verify `jupyter/overrides.json` preserves every upstream default in `@jupyter-ai/agent-lite`'s
+// installed schema so dependency upgrades can never silently drop approval gates.
+const agentSchemaPath = join(jupyterDir, "node_modules", "@jupyter-ai", "agent-lite", "schema", "settings.json");
+const agentSchema = JSON.parse(readFileSync(agentSchemaPath, "utf8"));
+const upstreamApprovalDefaults = agentSchema?.properties?.commandsRequiringApproval?.default ?? [];
+const overridesConfig = JSON.parse(readFileSync(join(jupyterDir, "overrides.json"), "utf8"));
+const configuredApprovals = overridesConfig?.["@jupyter-ai/agent-lite:settings"]?.commandsRequiringApproval ?? [];
+for (const cmd of upstreamApprovalDefaults) {
+  if (!configuredApprovals.includes(cmd)) {
+    throw new Error(`jupyter/overrides.json is missing upstream commandsRequiringApproval default: ${cmd}`);
+  }
+}
+
+writeFileSync(
+  join(outDir, ".build-stamp"),
+  `${JSON.stringify({ buildStartedAtMs, builtAtIso: new Date(buildStartedAtMs).toISOString() })}\n`,
+  "utf8",
+);
 console.log(`[build-jupyter] Built JupyterLite Lab into ${outDir}`);

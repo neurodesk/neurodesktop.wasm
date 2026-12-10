@@ -209,7 +209,7 @@ def _start_mock_openai_server() -> tuple[ThreadingHTTPServer, int, list[dict[str
                                     "arguments": json.dumps(
                                         {
                                             "commandId": "jupyterlab-ai-commands:execute-in-kernel",
-                                            "args": {"code": "1 + 1"},
+                                            "args": {"kernelId": "wave-ab-test-kernel", "code": "1 + 1"},
                                         }
                                     ),
                                 },
@@ -219,7 +219,7 @@ def _start_mock_openai_server() -> tuple[ThreadingHTTPServer, int, list[dict[str
                 else:
                     exec_denied = "denied" in str(tool_by_id["call_exec_1"]).lower()
                     emit_text("chatcmpl-wave-ab-4", f"NEURODESK_EXEC_DENIED_OK denied={exec_denied}")
-            else:
+            elif len(user_msgs) == 3:
                 if "call_pin_1" not in tool_by_id:
                     emit_tool_calls(
                         "chatcmpl-wave-ab-5",
@@ -240,6 +240,30 @@ def _start_mock_openai_server() -> tuple[ThreadingHTTPServer, int, list[dict[str
                 else:
                     pin_denied = "denied" in str(tool_by_id["call_pin_1"]).lower()
                     emit_text("chatcmpl-wave-ab-6", f"NEURODESK_PIN_DENIED_OK denied={pin_denied}")
+            else:
+                if "call_del_1" not in tool_by_id:
+                    emit_tool_calls(
+                        "chatcmpl-wave-ab-7",
+                        [
+                            {
+                                "index": 0,
+                                "id": "call_del_1",
+                                "type": "function",
+                                "function": {
+                                    "name": "execute_command",
+                                    "arguments": json.dumps(
+                                        {
+                                            "commandId": "jupyterlab-ai-commands:delete-file",
+                                            "args": {"filePath": "wave_ab_probe.txt"},
+                                        }
+                                    ),
+                                },
+                            }
+                        ],
+                    )
+                else:
+                    del_denied = "denied" in str(tool_by_id["call_del_1"]).lower()
+                    emit_text("chatcmpl-wave-ab-8", f"NEURODESK_DELETE_DENIED_OK denied={del_denied}")
 
             self.wfile.write(b"data: [DONE]\n\n")
             self.wfile.flush()
@@ -378,8 +402,33 @@ def test_39_wave_ab_jupyter_ai_lite_tools_and_agent_loop(smoke: SmokeSession) ->
             f"Expected rejected neurodesk_pin_container not to modify notebook metadata, got: {nb_after}"
         )
 
+        # Turn 4: verify `jupyterlab-ai-commands:delete-file` requires explicit approval
+        # and rejecting it preserves the target file in `/data`.
+        chat_input = lab.locator('textarea:not([aria-hidden="true"]):visible').first
+        chat_input.click()
+        chat_input.fill("Delete workspace file.")
+        chat_input.press("Enter")
+
+        reject_btn = lab.locator("button.jp-ai-tool-call-permission-btn-reject-once:visible").first
+        reject_btn.wait_for(state="visible", timeout=20000)
+        reject_btn.click()
+        reject_btn.wait_for(state="detached", timeout=10000)
+        lab.get_by_text("NEURODESK_DELETE_DENIED_OK denied=True").first.wait_for(
+            state="visible", timeout=30000
+        )
+
+        probe_after = page.evaluate(
+            """async () => {
+              const raw = await window.__neurodesk.read("wave_ab_probe.txt");
+              return new TextDecoder().decode(raw);
+            }"""
+        )
+        assert probe_after == "neurodesk ai lite probe\n", (
+            f"Expected rejected delete-file to preserve wave_ab_probe.txt, got: {probe_after!r}"
+        )
+
         # Inspect transmitted tool schemas and system prompt on the first LLM request.
-        assert len(requests_seen) == 6, f"Expected 6 LLM turns across 3 prompts, saw {len(requests_seen)}"
+        assert len(requests_seen) == 8, f"Expected 8 LLM turns across 4 prompts, saw {len(requests_seen)}"
         first_body = requests_seen[0]["body"]
         tools_by_name = {
             t.get("function", {}).get("name"): t.get("function", {})

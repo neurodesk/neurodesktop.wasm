@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { describe, it } from "node:test";
 import {
@@ -7,6 +7,7 @@ import {
   filterNeurodeskTools,
   makeAiJsonSchema,
   NEURODESK_AI_SKILL,
+  NIIVUE_SUPPORTED_EXTENSIONS,
   sanitizeWorkspaceRelPath,
   walkWorkspaceEntries,
   WORKBENCH_COMMANDS,
@@ -310,10 +311,14 @@ describe("Wave AB — Neurodesk AI tools execution", () => {
     const fslcluster = JSON.parse(
       readFileSync(path.join(REPO_ROOT, "src/tools/fsl-cluster.json"), "utf8"),
     ) as BridgeToolDescriptor;
+    const fslroi = JSON.parse(
+      readFileSync(path.join(REPO_ROOT, "src/tools/fsl-fslroi.json"), "utf8"),
+    ) as BridgeToolDescriptor;
     const { byName } = buildTools({
       loadToolDescriptors: async () => [
         fslmerge,
         fslcluster,
+        fslroi,
         ...(await makeMockBridge().loadToolDescriptors()),
       ],
     });
@@ -348,6 +353,17 @@ describe("Wave AB — Neurodesk AI tools execution", () => {
       cluster.inputs.some((i) => i.flagSeparator === "="),
       "Expected flagSeparator '=' preserved in fsl-cluster",
     );
+
+    const roi = (await byName.get("neurodesk_get_tool_descriptor")!.execute({ id: "fsl-fslroi" })) as {
+      success: boolean;
+      inputs: Array<Record<string, unknown>>;
+    };
+    assert.equal(roi.success, true);
+    const tmin = roi.inputs.find((i) => i.id === "tmin");
+    const tsize = roi.inputs.find((i) => i.id === "tsize");
+    assert.equal(tmin?.integer, true);
+    assert.equal(tsize?.integer, true);
+    assert.equal(tmin?.minimum, 0);
 
     const byNameRes = (await byName.get("neurodesk_get_tool_descriptor")!.execute({ id: "FSL BET" })) as Record<string, unknown>;
     assert.equal(byNameRes.success, true);
@@ -459,25 +475,35 @@ describe("Wave AB — Packaging and approval-gate config invariants", () => {
     });
   });
 
-  it("gates all upstream defaults plus execute-in-kernel and Neurodesk side-effect commands in overrides.json", () => {
+  it("gates all expected execution, deletion, and Neurodesk side-effect commands in overrides.json", () => {
     const overrides = JSON.parse(readFileSync(path.join(REPO_ROOT, "jupyter/overrides.json"), "utf8")) as Record<
       string,
       { commandsRequiringApproval?: string[] }
     >;
     const gated = overrides["@jupyter-ai/agent-lite:settings"]?.commandsRequiringApproval ?? [];
 
-    const schemaPath = path.join(REPO_ROOT, "jupyter/node_modules/@jupyter-ai/agent-lite/schema/settings.json");
-    const schema = JSON.parse(readFileSync(schemaPath, "utf8")) as {
-      properties?: { commandsRequiringApproval?: { default?: string[] } };
-    };
-    const upstreamDefaults = schema.properties?.commandsRequiringApproval?.default ?? [];
-    assert.ok(upstreamDefaults.length > 0, "Expected upstream commandsRequiringApproval defaults");
-    for (const cmd of upstreamDefaults) {
-      assert.ok(gated.includes(cmd), `Expected upstream default ${cmd} in commandsRequiringApproval`);
-    }
-
-    for (const cmd of [
+    const requiredCommands = [
+      // Upstream @jupyter-ai/agent-lite 0.22.0 defaults (repo-owned assertion so root `npm test`
+      // runs cleanly without requiring `jupyter/node_modules`; `build-jupyter.mjs` also enforces
+      // parity against the installed schema during JupyterLite builds).
+      "notebook:restart-run-all",
+      "notebook:run-cell",
+      "notebook:run-cell-and-select-next",
+      "notebook:run-cell-and-insert-below",
+      "notebook:run-all-cells",
+      "notebook:run-all-above",
+      "notebook:run-all-below",
+      "console:execute",
+      "console:execute-forced",
+      "fileeditor:run-code",
+      "kernelmenu:run",
+      "kernelmenu:restart-and-run-all",
+      "runmenu:run-all",
+      "jupyterlab-ai-commands:run-cell",
+      // Additional execution & destructive workspace commands
       "jupyterlab-ai-commands:execute-in-kernel",
+      "jupyterlab-ai-commands:delete-file",
+      // Neurodesk side-effect commands
       "neurodesk:git-clone",
       "neurodesk:load-sample-mni152",
       "neurodesk:export-workspace",
@@ -486,8 +512,34 @@ describe("Wave AB — Packaging and approval-gate config invariants", () => {
       "neurodesk:open-display",
       "neurodesk:open-in-gui-app",
       "neurodesk:pin-notebook-container",
-    ]) {
+    ];
+    for (const cmd of requiredCommands) {
       assert.ok(gated.includes(cmd), `Expected ${cmd} in commandsRequiringApproval`);
     }
+
+    const schemaPath = path.join(REPO_ROOT, "jupyter/node_modules/@jupyter-ai/agent-lite/schema/settings.json");
+    if (existsSync(schemaPath)) {
+      const schema = JSON.parse(readFileSync(schemaPath, "utf8")) as {
+        properties?: { commandsRequiringApproval?: { default?: string[] } };
+      };
+      const upstreamDefaults = schema.properties?.commandsRequiringApproval?.default ?? [];
+      assert.ok(upstreamDefaults.length > 0, "Expected upstream commandsRequiringApproval defaults");
+      for (const cmd of upstreamDefaults) {
+        assert.ok(gated.includes(cmd), `Expected installed upstream default ${cmd} in commandsRequiringApproval`);
+      }
+    }
+  });
+
+  it("keeps NIIVUE_SUPPORTED_EXTENSIONS synchronized with jupyter/src/niivue.ts FILE_TYPES", () => {
+    const niivueSrc = readFileSync(path.join(REPO_ROOT, "jupyter/src/niivue.ts"), "utf8");
+    const blockMatch = /const FILE_TYPES:[\s\S]*?^\];/m.exec(niivueSrc);
+    assert.ok(blockMatch, "Expected FILE_TYPES array in jupyter/src/niivue.ts");
+    const registeredExts = new Set<string>();
+    for (const m of blockMatch[0].matchAll(/extensions:\s*\[([^\]]+)\]/g)) {
+      for (const extMatch of m[1].matchAll(/"([^"]+)"/g)) {
+        registeredExts.add(extMatch[1].toLowerCase());
+      }
+    }
+    assert.deepEqual(new Set(NIIVUE_SUPPORTED_EXTENSIONS), registeredExts);
   });
 });

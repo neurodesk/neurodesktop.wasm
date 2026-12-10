@@ -491,6 +491,7 @@ export interface BridgeToolInput {
   "max-list-entries"?: number;
   minimum?: number;
   maximum?: number;
+  integer?: boolean;
   "default-value"?: string | number | boolean;
   "value-choices"?: (string | number)[];
   accept?: string[];

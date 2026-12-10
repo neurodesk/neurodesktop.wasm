@@ -530,6 +530,7 @@ export function createNeurodeskAiTools(
                 ...(inp["max-list-entries"] !== undefined ? { maxListEntries: inp["max-list-entries"] } : {}),
                 ...(inp.minimum !== undefined ? { minimum: inp.minimum } : {}),
                 ...(inp.maximum !== undefined ? { maximum: inp.maximum } : {}),
+                ...(inp.integer ? { integer: true } : {}),
                 ...(inp["default-value"] !== undefined ? { defaultValue: inp["default-value"] } : {}),
                 ...(inp["value-choices"] !== undefined ? { choices: inp["value-choices"] } : {}),
                 ...(inp.accept !== undefined ? { accept: inp.accept } : {}),
