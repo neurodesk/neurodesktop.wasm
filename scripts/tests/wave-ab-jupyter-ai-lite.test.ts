@@ -645,12 +645,29 @@ describe("Wave AB — Packaging and approval-gate config invariants", () => {
         true,
         `${inspectCmd} with createWidget: false should be allowed`,
       );
+      const widgetInput = { commandId: inspectCmd, args: { notebookPath: "a.ipynb", createWidget: true } };
       assert.equal(
-        evaluateAgentCommandPolicy(inspectCmd, [], {
-          callInput: { commandId: inspectCmd, args: { notebookPath: "a.ipynb", createWidget: true } },
+        evaluateAgentCommandPolicy(inspectCmd, [], { callInput: widgetInput }).allowed,
+        false,
+        `${inspectCmd} with createWidget: true must be blocked when ungated`,
+      );
+      assert.equal(
+        evaluateAgentCommandPolicy(inspectCmd, [inspectCmd], {
+          requireApprovalProof: true,
+          callOptions: { toolCallId: "call-unapproved", messages: [] },
+          callInput: widgetInput,
         }).allowed,
         false,
-        `${inspectCmd} with createWidget: true must be blocked`,
+        `${inspectCmd} with createWidget: true must require verified approval when gated`,
+      );
+      assert.equal(
+        evaluateAgentCommandPolicy(inspectCmd, [inspectCmd], {
+          requireApprovalProof: true,
+          callOptions: approvedOpts("call-inspect-ok", widgetInput, "appr-inspect"),
+          callInput: widgetInput,
+        }).allowed,
+        true,
+        `${inspectCmd} with createWidget: true should succeed when gated AND verified-approved`,
       );
     }
 

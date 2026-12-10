@@ -272,6 +272,92 @@ function patchCoincidentWaitAsync() {
   );
 }
 
+/**
+ * Hardens `jupyterlab-chat-extension` (jupyterlab-chat 0.26.2) against an upstream React
+ * effect-cleanup race in `message-renderer.tsx` and `welcome-message`: if React unmounts
+ * or re-runs the effect while `renderer.renderModel(model)` is pending, cleanup disposes
+ * `renderer` and sets the local variable to `null`, after which the cancelled async
+ * continuation calls `disposeRenderer(null)` and throws an uncaught `TypeError` on
+ * `renderer.isDisposed`. Guarding `if (!renderer) return;` inside the dispose helper
+ * eliminates the race cleanly across both call sites.
+ */
+function patchJupyterChatRendererDispose() {
+  const extDir = join(outDir, "extensions", "jupyterlab-chat-extension");
+  const staticDir = join(extDir, "static");
+  if (!existsSync(staticDir)) {
+    throw new Error(`Missing jupyterlab-chat-extension static directory: ${staticDir}`);
+  }
+  const disposeHelperRe =
+    /function ([A-Za-z_$][\w$]*)\(([A-Za-z_$][\w$]*),([A-Za-z_$][\w$]*)=!1\)\{\2\.isDisposed\|\|\(\2\.isAttached\?\(([A-Za-z_$][\w$]*)\.MessageLoop\.sendMessage\(\2,([A-Za-z_$][\w$]*)\.Widget\.Msg\.BeforeDetach\),\3&&\2\.node\.remove\(\),\4\.MessageLoop\.sendMessage\(\2,\5\.Widget\.Msg\.AfterDetach\)\):\3&&\2\.node\.remove\(\),\2\.dispose\(\)\)\}/g;
+
+  const jsFiles = readdirSync(staticDir).filter(
+    (name) => name.endsWith(".js") && !/^remoteEntry\.[a-f0-9]{16}\.js$/i.test(name),
+  );
+  const hashRenames = new Map();
+  const rehashFile = (fileName, newSrc) => {
+    const m = /^(.+\.)([a-f0-9]{16})(\.js)$/i.exec(fileName);
+    if (!m) {
+      throw new Error(`Expected 16-hex content-hashed filename for ${fileName}`);
+    }
+    const [, prefix, oldHash, ext] = m;
+    const cleaned = newSrc.replace(/\n?\/\/# sourceMappingURL=[^\n]+$/m, "");
+    const newHash = sha256Hex(Buffer.from(cleaned, "utf8")).slice(0, 16);
+    const nextName = `${prefix}${newHash}${ext}`;
+    rmSync(join(staticDir, fileName), { force: true });
+    writeFileSync(join(staticDir, nextName), cleaned, "utf8");
+    hashRenames.set(oldHash, newHash);
+    return { oldHash, newHash, oldName: fileName, newName: nextName };
+  };
+
+  let patchedCount = 0;
+  for (const fileName of jsFiles) {
+    const src = readFileSync(join(staticDir, fileName), "utf8");
+    const matches = [...src.matchAll(disposeHelperRe)];
+    if (matches.length === 0) continue;
+    if (matches.length !== 1) {
+      throw new Error(`Expected 1 renderer-dispose helper in ${fileName}, found ${matches.length}`);
+    }
+    const nextSrc = src.replace(
+      disposeHelperRe,
+      "function $1($2,$3=!1){if(!$2)return;$2.isDisposed||($2.isAttached?($4.MessageLoop.sendMessage($2,$5.Widget.Msg.BeforeDetach),$3&&$2.node.remove(),$4.MessageLoop.sendMessage($2,$5.Widget.Msg.AfterDetach)):$3&&$2.node.remove(),$2.dispose())}",
+    );
+    rehashFile(fileName, nextSrc);
+    patchedCount++;
+  }
+  if (patchedCount !== 1) {
+    throw new Error(`Expected 1 jupyterlab-chat-extension chunk with renderer-dispose helper, patched ${patchedCount}`);
+  }
+
+  const remoteName = readdirSync(staticDir).find((name) => /^remoteEntry\.[a-f0-9]{16}\.js$/i.test(name));
+  if (!remoteName) {
+    throw new Error(`Missing remoteEntry.*.js in ${staticDir}`);
+  }
+  let remoteSrc = readFileSync(join(staticDir, remoteName), "utf8");
+  let remoteChanged = false;
+  for (const [oldHash, newHash] of hashRenames) {
+    if (remoteSrc.includes(oldHash)) {
+      remoteSrc = remoteSrc.replaceAll(oldHash, newHash);
+      remoteChanged = true;
+    }
+  }
+  if (!remoteChanged) {
+    throw new Error(`Expected ${remoteName} to reference patched jupyterlab-chat chunk hash`);
+  }
+  const remoteRenamed = rehashFile(remoteName, remoteSrc);
+
+  for (const manifestPath of [join(extDir, "package.json"), join(outDir, "jupyter-lite.json")]) {
+    const raw = readFileSync(manifestPath, "utf8");
+    if (!raw.includes(remoteRenamed.oldName)) {
+      throw new Error(`Expected ${manifestPath} to reference ${remoteRenamed.oldName}`);
+    }
+    writeFileSync(manifestPath, raw.replaceAll(remoteRenamed.oldName, remoteRenamed.newName), "utf8");
+  }
+
+  console.log(
+    `[build-jupyter] Hardened jupyterlab-chat renderer dispose guard in ${patchedCount} chunk(s) and rehashed ${hashRenames.size} asset(s) (entry=${remoteRenamed.newName}).`,
+  );
+}
+
 function sha256Hex(bytes) {
   return createHash("sha256").update(bytes).digest("hex");
 }
@@ -542,6 +628,7 @@ const pythonBin = join(dirname(jupyterBin), "python3");
 buildIpniivueWheel(existsSync(pythonBin) ? pythonBin : "python3");
 await stageLmliteAssets();
 patchCoincidentWaitAsync();
+patchJupyterChatRendererDispose();
 
 // Static empty backend-server list for `jupyter-mcp-manager` so static hosting
 // (GitHub Pages / Vite) serves 200 OK instead of a 404 console error on startup,

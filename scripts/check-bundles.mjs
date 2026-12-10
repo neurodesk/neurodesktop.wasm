@@ -519,6 +519,66 @@ for (const name of activeCoincidentFiles) {
 }
 jsonReport.checks.pyodideCoincident = { files: [...activeCoincidentFiles].sort(), ok: true };
 logLine(`${"pyodide coincident".padEnd(16)} ${String(activeCoincidentFiles.size).padStart(8)} files  [OK] (waitAsync + dual Atomics.store + rehashed)`);
+
+// Verify jupyterlab-chat-extension's active chunk carries the null-guarded renderer dispose fix.
+const chatExtEntry = (builtLiteJson["jupyter-config-data"]?.federated_extensions ?? []).find(
+  (e) => e?.name === "jupyterlab-chat-extension",
+);
+const chatStaticDir = resolve(distDir, "jupyter", "extensions", "jupyterlab-chat-extension", "static");
+const chatRemoteRel = chatExtEntry?.load;
+if (!chatRemoteRel || typeof chatRemoteRel !== "string") {
+  console.error("Missing jupyterlab-chat-extension load entry in dist/jupyter/jupyter-lite.json");
+  process.exit(1);
+}
+const chatRemotePath = resolve(distDir, "jupyter", "extensions", "jupyterlab-chat-extension", chatRemoteRel);
+if (!existsSync(chatRemotePath)) {
+  console.error(`Missing jupyterlab-chat-extension remoteEntry: ${chatRemotePath}`);
+  process.exit(1);
+}
+const chatRemoteSrc = readFileSync(chatRemotePath, "utf8");
+const chatPkgJson = JSON.parse(
+  readFileSync(resolve(distDir, "jupyter", "extensions", "jupyterlab-chat-extension", "package.json"), "utf8"),
+);
+if (chatPkgJson?.jupyterlab?._build?.load !== chatRemoteRel) {
+  console.error(
+    `jupyterlab-chat-extension package.json load (${chatPkgJson?.jupyterlab?._build?.load}) disagrees with jupyter-lite.json (${chatRemoteRel})`,
+  );
+  process.exit(1);
+}
+const chatFileMapMatch = /\+\s*"\."\s*\+\s*\(\{([^}]+)\}\)\[[A-Za-z_$][\w$]*\]\s*\+\s*"\.js/.exec(chatRemoteSrc);
+if (!chatFileMapMatch) {
+  console.error(`Could not locate chunk filename hash map in ${chatRemoteRel}`);
+  process.exit(1);
+}
+const chatReferencedChunks = [];
+for (const rawEntry of chatFileMapMatch[1].split(",")) {
+  if (!rawEntry.trim()) continue;
+  const em = /^\s*(?:"([^"]+)"|'([^']+)'|([A-Za-z0-9_$]+))\s*:\s*["']([^"']+)["']\s*$/.exec(rawEntry);
+  if (!em) {
+    console.error(`Unparseable chunk filename map entry in ${chatRemoteRel}: ${rawEntry.trim()}`);
+    process.exit(1);
+  }
+  const id = em[1] ?? em[2] ?? em[3];
+  chatReferencedChunks.push(`${id}.${em[4]}.js`);
+}
+const CHAT_DISPOSE_GUARD_RE =
+  /function [A-Za-z_$][\w$]*\(([A-Za-z_$][\w$]*),[A-Za-z_$][\w$]*=!1\)\{if\(!\1\)return;\1\.isDisposed\|\|\(/;
+const guardedChatChunks = chatReferencedChunks.filter((name) => {
+  const chunkPath = resolve(chatStaticDir, name);
+  if (!existsSync(chunkPath)) {
+    console.error(`Missing chunk ${name} referenced by ${chatRemoteRel}`);
+    process.exit(1);
+  }
+  return CHAT_DISPOSE_GUARD_RE.test(readFileSync(chunkPath, "utf8"));
+});
+if (guardedChatChunks.length !== 1) {
+  console.error(
+    `Expected 1 active rehashed jupyterlab-chat-extension chunk with null-guarded dispose helper, found ${guardedChatChunks.length}`,
+  );
+  process.exit(1);
+}
+jsonReport.checks.jupyterChatDisposeGuard = { files: guardedChatChunks, ok: true };
+logLine(`${"chat dispose guard".padEnd(16)} ${String(guardedChatChunks.length).padStart(8)} file   [OK] (null-safe dispose + rehashed)`);
 if (jsonOutput) {
   console.log(JSON.stringify(jsonReport, null, 2));
 }
