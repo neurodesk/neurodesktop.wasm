@@ -1,8 +1,12 @@
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+
+// Capture build start timestamp BEFORE reading any input file (including lmlite-assets.json)
+// so edits made at any point after inputs begin to be consumed remain strictly newer.
+const buildStartedAtMs = Date.now();
 
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const jupyterDir = join(root, "jupyter");
@@ -36,20 +40,54 @@ const REQUIRED_FEDERATED = [
   "jupyter-mcp-manager",
 ];
 
-function newestMtime(paths) {
-  let newest = 0;
-  for (const p of paths) {
-    if (!existsSync(p)) continue;
+const REQUIRED_APPROVAL_OVERRIDES = [
+  "jupyterlab-ai-commands:execute-in-kernel",
+  "jupyterlab-ai-commands:delete-file",
+  "docmanager:delete-file",
+  "console:inject",
+  "fileeditor:run-all",
+  "neurodesk:git-clone",
+  "neurodesk:load-sample-mni152",
+  "neurodesk:export-workspace",
+  "neurodesk:convert-dicom-local",
+  "neurodesk:convert-dicom-workspace",
+  "neurodesk:open-display",
+  "neurodesk:open-in-gui-app",
+  "neurodesk:pin-notebook-container",
+];
+
+const BUILD_INPUTS = [
+  join(jupyterDir, "src"),
+  join(jupyterDir, "package.json"),
+  join(jupyterDir, "package-lock.json"),
+  join(jupyterDir, "tsconfig.json"),
+  join(jupyterDir, "jupyter-lite.json"),
+  join(jupyterDir, "jupyter_lite_config.json"),
+  join(jupyterDir, "overrides.json"),
+  join(jupyterDir, "requirements.txt"),
+  join(root, "src", "jupyter", "ipyniivue_shim.py"),
+  join(root, "scripts", "build-jupyter.mjs"),
+  lmliteAssetsPath,
+];
+
+function collectInputSnapshot(paths) {
+  let maxMtimeMs = 0;
+  const files = [];
+  const visit = (p) => {
+    if (!existsSync(p)) return;
     const st = statSync(p);
+    maxMtimeMs = Math.max(maxMtimeMs, st.mtimeMs);
     if (st.isDirectory()) {
       for (const entry of readdirSync(p)) {
-        newest = Math.max(newest, newestMtime([join(p, entry)]));
+        visit(join(p, entry));
       }
     } else {
-      newest = Math.max(newest, st.mtimeMs);
+      files.push(relative(root, p));
     }
-  }
-  return newest;
+  };
+  for (const p of paths) visit(p);
+  files.sort();
+  return { maxMtimeMs, files };
 }
 
 function isUpToDate() {
@@ -68,31 +106,29 @@ function isUpToDate() {
     ...lmliteManifest.vendorFiles.map((f) => join(outDir, "vendor", "transformers", f.name)),
   ];
   if (requiredStaged.some((p) => !existsSync(p))) return false;
-  // Compare against `buildStartedAtMs` recorded in `.build-stamp` rather than `lab/index.html`
-  // (which JupyterLite unpacks with a fixed 1985 mtime) or the post-build stamp mtime (which
-  // would treat edits made mid-build as already included).
+  // Compare against `buildStartedAtMs` and `inputFiles` recorded in `.build-stamp` rather than
+  // `lab/index.html` (which JupyterLite unpacks with a fixed 1985 mtime) or the post-build stamp
+  // mtime (which would treat edits or deletions made mid-build as already included).
   let builtAt = NaN;
+  let stampedFiles = null;
   try {
     const parsed = JSON.parse(readFileSync(stampPath, "utf8"));
     builtAt = Number(parsed?.buildStartedAtMs);
+    if (Array.isArray(parsed?.inputFiles)) {
+      stampedFiles = parsed.inputFiles;
+    }
   } catch {
     return false;
   }
-  if (!Number.isFinite(builtAt) || builtAt <= 0) return false;
-  const inputs = [
-    join(jupyterDir, "src"),
-    join(jupyterDir, "package.json"),
-    join(jupyterDir, "package-lock.json"),
-    join(jupyterDir, "tsconfig.json"),
-    join(jupyterDir, "jupyter-lite.json"),
-    join(jupyterDir, "jupyter_lite_config.json"),
-    join(jupyterDir, "overrides.json"),
-    join(jupyterDir, "requirements.txt"),
-    join(root, "src", "jupyter", "ipyniivue_shim.py"),
-    join(root, "scripts", "build-jupyter.mjs"),
-    lmliteAssetsPath,
-  ];
-  return newestMtime(inputs) <= builtAt;
+  if (!Number.isFinite(builtAt) || builtAt <= 0 || !stampedFiles) return false;
+  const current = collectInputSnapshot(BUILD_INPUTS);
+  if (
+    current.files.length !== stampedFiles.length ||
+    current.files.some((f, i) => f !== stampedFiles[i])
+  ) {
+    return false;
+  }
+  return current.maxMtimeMs <= builtAt;
 }
 
 /**
@@ -444,9 +480,7 @@ const run = (cmd, args, cwd) => {
   execFileSync(cmd, args, { cwd, stdio: "inherit" });
 };
 
-// Capture start time BEFORE reading any build inputs so mid-build source edits
-// remain strictly newer than the recorded freshness cutoff.
-const buildStartedAtMs = Date.now();
+const preBuildInputs = collectInputSnapshot(BUILD_INPUTS);
 rmSync(join(outDir, ".build-stamp"), { force: true });
 run("npm", ["run", "build:lib"], jupyterDir);
 // Remove stale labextension artifacts so old hashed chunks never accumulate across rebuilds.
@@ -521,22 +555,60 @@ for (const extName of REQUIRED_FEDERATED) {
   }
 }
 
-// Verify `jupyter/overrides.json` preserves every upstream default in `@jupyter-ai/agent-lite`'s
-// installed schema so dependency upgrades can never silently drop approval gates.
-const agentSchemaPath = join(jupyterDir, "node_modules", "@jupyter-ai", "agent-lite", "schema", "settings.json");
-const agentSchema = JSON.parse(readFileSync(agentSchemaPath, "utf8"));
-const upstreamApprovalDefaults = agentSchema?.properties?.commandsRequiringApproval?.default ?? [];
-const overridesConfig = JSON.parse(readFileSync(join(jupyterDir, "overrides.json"), "utf8"));
-const configuredApprovals = overridesConfig?.["@jupyter-ai/agent-lite:settings"]?.commandsRequiringApproval ?? [];
-for (const cmd of upstreamApprovalDefaults) {
-  if (!configuredApprovals.includes(cmd)) {
-    throw new Error(`jupyter/overrides.json is missing upstream commandsRequiringApproval default: ${cmd}`);
+// Verify the PACKAGED runtime settingsOverrides (in both `jupyter-lite.json` and `overrides.json`)
+// preserve every upstream default from the PACKAGED `@jupyter-ai/agent-lite` runtime schema PLUS
+// all required Neurodesk/execution/deletion gates.
+const packagedAgentSchemaPath = join(
+  outDir,
+  "extensions",
+  "@jupyter-ai",
+  "agent-lite",
+  "schemas",
+  "@jupyter-ai",
+  "agent-lite",
+  "settings.json",
+);
+if (!existsSync(packagedAgentSchemaPath)) {
+  throw new Error(`Missing packaged @jupyter-ai/agent-lite schema at ${packagedAgentSchemaPath}`);
+}
+const packagedAgentSchema = JSON.parse(readFileSync(packagedAgentSchemaPath, "utf8"));
+const upstreamApprovalDefaults = packagedAgentSchema?.properties?.commandsRequiringApproval?.default;
+if (!Array.isArray(upstreamApprovalDefaults) || upstreamApprovalDefaults.length === 0) {
+  throw new Error("Packaged @jupyter-ai/agent-lite schema is missing non-empty commandsRequiringApproval.default");
+}
+const requiredPackagedApprovals = [...new Set([...upstreamApprovalDefaults, ...REQUIRED_APPROVAL_OVERRIDES])];
+
+const packagedConfigApprovals =
+  data.settingsOverrides?.["@jupyter-ai/agent-lite:settings"]?.commandsRequiringApproval;
+if (!Array.isArray(packagedConfigApprovals)) {
+  throw new Error("Missing packaged settingsOverrides[@jupyter-ai/agent-lite:settings].commandsRequiringApproval in jupyter-lite.json");
+}
+const packagedOverridesPath = join(outDir, "overrides.json");
+if (!existsSync(packagedOverridesPath)) {
+  throw new Error(`Missing packaged overrides.json at ${packagedOverridesPath}`);
+}
+const packagedOverridesApprovals =
+  JSON.parse(readFileSync(packagedOverridesPath, "utf8"))?.["@jupyter-ai/agent-lite:settings"]
+    ?.commandsRequiringApproval;
+if (!Array.isArray(packagedOverridesApprovals)) {
+  throw new Error("Missing @jupyter-ai/agent-lite:settings.commandsRequiringApproval in packaged overrides.json");
+}
+for (const cmd of requiredPackagedApprovals) {
+  if (!packagedConfigApprovals.includes(cmd)) {
+    throw new Error(`Packaged jupyter-lite.json settingsOverrides is missing approval gate: ${cmd}`);
+  }
+  if (!packagedOverridesApprovals.includes(cmd)) {
+    throw new Error(`Packaged overrides.json is missing approval gate: ${cmd}`);
   }
 }
 
 writeFileSync(
   join(outDir, ".build-stamp"),
-  `${JSON.stringify({ buildStartedAtMs, builtAtIso: new Date(buildStartedAtMs).toISOString() })}\n`,
+  `${JSON.stringify({
+    buildStartedAtMs,
+    buildStartedAtIso: new Date(buildStartedAtMs).toISOString(),
+    inputFiles: preBuildInputs.files,
+  })}\n`,
   "utf8",
 );
 console.log(`[build-jupyter] Built JupyterLite Lab into ${outDir}`);

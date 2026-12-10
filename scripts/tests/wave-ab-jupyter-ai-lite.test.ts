@@ -3,14 +3,20 @@ import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { describe, it } from "node:test";
 import {
+  BLOCKED_META_COMMANDS,
   createNeurodeskAiTools,
+  evaluateAgentCommandPolicy,
   filterNeurodeskTools,
+  isWrappedAgentTool,
   makeAiJsonSchema,
   NEURODESK_AI_SKILL,
   NIIVUE_SUPPORTED_EXTENSIONS,
+  SAFE_AUTO_APPROVE_COMMANDS,
   sanitizeWorkspaceRelPath,
   walkWorkspaceEntries,
   WORKBENCH_COMMANDS,
+  wrapDiscoverCommandsTool,
+  wrapExecuteCommandTool,
 } from "../../jupyter/src/ai-tools-core.ts";
 import type {
   BridgeBidsInspection,
@@ -495,7 +501,9 @@ describe("Wave AB — Packaging and approval-gate config invariants", () => {
       "notebook:run-all-below",
       "console:execute",
       "console:execute-forced",
+      "console:inject",
       "fileeditor:run-code",
+      "fileeditor:run-all",
       "kernelmenu:run",
       "kernelmenu:restart-and-run-all",
       "runmenu:run-all",
@@ -503,6 +511,7 @@ describe("Wave AB — Packaging and approval-gate config invariants", () => {
       // Additional execution & destructive workspace commands
       "jupyterlab-ai-commands:execute-in-kernel",
       "jupyterlab-ai-commands:delete-file",
+      "docmanager:delete-file",
       // Neurodesk side-effect commands
       "neurodesk:git-clone",
       "neurodesk:load-sample-mni152",
@@ -541,5 +550,76 @@ describe("Wave AB — Packaging and approval-gate config invariants", () => {
       }
     }
     assert.deepEqual(new Set(NIIVUE_SUPPORTED_EXTENSIONS), registeredExts);
+  });
+
+  it("enforces default-deny command policy and blocks meta-dispatchers in execute_command / discover_commands", async () => {
+    // Meta-dispatchers are blocked even if manually placed in commandsRequiringApproval.
+    for (const meta of BLOCKED_META_COMMANDS) {
+      const res = evaluateAgentCommandPolicy(meta, [meta]);
+      assert.equal(res.allowed, false, `Expected meta-dispatcher ${meta} to stay blocked`);
+    }
+
+    // Safe allowlisted commands are allowed; execution/deletion commands are never in the safe set.
+    assert.equal(evaluateAgentCommandPolicy("jupyterlab-ai-commands:list-directory", []).allowed, true);
+    assert.equal(SAFE_AUTO_APPROVE_COMMANDS.has("console:inject"), false);
+    assert.equal(SAFE_AUTO_APPROVE_COMMANDS.has("fileeditor:run-all"), false);
+    assert.equal(SAFE_AUTO_APPROVE_COMMANDS.has("docmanager:delete-file"), false);
+    assert.equal(SAFE_AUTO_APPROVE_COMMANDS.has("jupyterlab-ai-commands:delete-file"), false);
+    assert.equal(SAFE_AUTO_APPROVE_COMMANDS.has("jupyterlab-ai-commands:execute-in-kernel"), false);
+
+    // Unlisted commands and padded command IDs fail closed unless explicitly gated.
+    assert.equal(evaluateAgentCommandPolicy("console:inject", []).allowed, false);
+    assert.equal(evaluateAgentCommandPolicy("console:inject", ["console:inject"]).allowed, true);
+    assert.equal(evaluateAgentCommandPolicy(" console:inject ", ["console:inject"]).allowed, false);
+    assert.equal(evaluateAgentCommandPolicy("application:clear-browser-data", []).allowed, false);
+
+    // Wrapped execute_command refuses blocked commands without invoking the underlying handler.
+    const calls: string[] = [];
+    const rawExec = {
+      inputSchema: makeAiJsonSchema({ type: "object", properties: { commandId: { type: "string" } } }),
+      execute: async (input: { commandId: string }) => {
+        calls.push(input.commandId);
+        return { success: true, commandId: input.commandId };
+      },
+    };
+    const wrappedExec = wrapExecuteCommandTool(rawExec, async () => ["docmanager:delete-file"]);
+    assert.equal(isWrappedAgentTool(wrappedExec), true);
+
+    const blockedMeta = (await wrappedExec.execute!({ commandId: "apputils:run-first-enabled" })) as { success: boolean; error?: string };
+    assert.equal(blockedMeta.success, false);
+    assert.match(String(blockedMeta.error), /meta-command dispatcher/);
+
+    const blockedUnlisted = (await wrappedExec.execute!({ commandId: "filebrowser:delete" })) as { success: boolean };
+    assert.equal(blockedUnlisted.success, false);
+    assert.deepEqual(calls, []);
+
+    const allowedGated = (await wrappedExec.execute!({ commandId: "docmanager:delete-file" })) as { success: boolean };
+    assert.equal(allowedGated.success, true);
+    assert.deepEqual(calls, ["docmanager:delete-file"]);
+
+    // Wrapped discover_commands filters out blocked dispatchers and unlisted commands.
+    const rawDiscover = {
+      inputSchema: makeAiJsonSchema({ type: "object", properties: {} }),
+      execute: async (_input?: unknown) => ({
+        success: true,
+        commandCount: 4,
+        commands: [
+          { id: "jupyterlab-ai-commands:list-directory" },
+          { id: "docmanager:delete-file" },
+          { id: "apputils:run-first-enabled" },
+          { id: "application:clear-browser-data" },
+        ],
+      }),
+    };
+    const wrappedDiscover = wrapDiscoverCommandsTool(rawDiscover, async () => ["docmanager:delete-file"]);
+    const discovered = (await wrappedDiscover.execute!({})) as {
+      commandCount: number;
+      commands: Array<{ id: string }>;
+    };
+    assert.equal(discovered.commandCount, 2);
+    assert.deepEqual(
+      discovered.commands.map((c) => c.id),
+      ["jupyterlab-ai-commands:list-directory", "docmanager:delete-file"],
+    );
   });
 });

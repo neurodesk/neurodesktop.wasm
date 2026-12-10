@@ -255,6 +255,162 @@ export const WORKBENCH_COMMANDS: Record<string, { command: string; label: string
   webapps: { command: CMD_OPEN_WEBAPPS_CATALOG, label: "Neurodesk Webapps" },
 };
 
+/**
+ * Meta-command dispatchers that can invoke arbitrary nested command IDs and
+ * therefore bypass per-command approval checks. Always blocked for AI agents,
+ * even if manually added to `commandsRequiringApproval`.
+ */
+export const BLOCKED_META_COMMANDS: ReadonlySet<string> = new Set([
+  "apputils:run-first-enabled",
+  "apputils:run-all-enabled",
+]);
+
+/**
+ * Tight, explicitly audited allowlist of non-executing, non-deleting JupyterLab
+ * commands that the AI agent may invoke via `execute_command` without requiring
+ * approval. Any other command MUST be explicitly gated in `commandsRequiringApproval`
+ * (meaning Jupyternaut already obtained user approval before `execute` runs),
+ * or it is denied by default.
+ */
+export const SAFE_AUTO_APPROVE_COMMANDS: ReadonlySet<string> = new Set([
+  "jupyterlab-ai-commands:list-directory",
+  "jupyterlab-ai-commands:get-file-info",
+  "jupyterlab-ai-commands:get-notebook-info",
+  "jupyterlab-ai-commands:get-notebook-content",
+  "jupyterlab-ai-commands:get-cell-info",
+  "jupyterlab-ai-commands:list-kernels",
+  "jupyterlab-ai-commands:list-kernelspecs",
+  "jupyterlab-ai-commands:navigate-to-directory",
+  "jupyterlab-ai-commands:open-file",
+  "jupyterlab-ai-commands:create-file",
+  "jupyterlab-ai-commands:create-notebook",
+  "jupyterlab-ai-commands:add-cell",
+  "jupyterlab-ai-commands:set-cell-content",
+  "jupyterlab-ai-commands:delete-cell",
+  "jupyterlab-ai-commands:set-file-content",
+  "jupyterlab-ai-commands:save-notebook",
+  "jupyterlab-ai-commands:copy-file",
+  "jupyterlab-ai-commands:start-kernel",
+  "jupyterlab-ai-commands:shutdown-kernel",
+  "docmanager:open",
+  "filebrowser:refresh",
+  CMD_OPEN_QC_GALLERY,
+  CMD_OPEN_PIPELINE_BUILDER,
+  CMD_OPEN_TOOL_FORMS,
+  CMD_OPEN_DICOM_BIDS,
+  CMD_OPEN_COHORT_WORKBENCH,
+  CMD_OPEN_WEBAPPS_CATALOG,
+]);
+
+export type AgentCommandPolicyResult =
+  | { allowed: true }
+  | { allowed: false; reason: string };
+
+/**
+ * Default-deny policy for Jupyternaut's generic `execute_command` tool:
+ * - Meta-command dispatchers are unconditionally blocked.
+ * - Audited safe commands in `SAFE_AUTO_APPROVE_COMMANDS` are allowed.
+ * - Any other command is allowed ONLY when listed in `commandsRequiringApproval`
+ *   (so Jupyternaut's approval gate already prompted the user before execution).
+ */
+export function evaluateAgentCommandPolicy(
+  commandId: unknown,
+  commandsRequiringApproval: readonly string[],
+): AgentCommandPolicyResult {
+  if (typeof commandId !== "string" || !commandId || commandId !== commandId.trim()) {
+    return { allowed: false, reason: "Invalid commandId: expected a non-empty trimmed string." };
+  }
+  const id = commandId;
+  if (BLOCKED_META_COMMANDS.has(id)) {
+    return {
+      allowed: false,
+      reason: `Command '${id}' is a meta-command dispatcher and is blocked for AI execution.`,
+    };
+  }
+  if (SAFE_AUTO_APPROVE_COMMANDS.has(id)) {
+    return { allowed: true };
+  }
+  if (commandsRequiringApproval.includes(id)) {
+    return { allowed: true };
+  }
+  return {
+    allowed: false,
+    reason: `Command '${id}' is blocked because it is neither in the safe AI command allowlist nor gated by commandsRequiringApproval.`,
+  };
+}
+
+export interface GenericAiToolLike {
+  metadata?: Record<string, unknown>;
+  description?: unknown;
+  inputSchema: unknown;
+  execute?: (input: any, options?: any) => any;
+}
+
+const NEURODESK_WRAPPED_TOOL = Symbol("neurodesk.aiToolWrapped");
+
+export function isWrappedAgentTool(tool: unknown): boolean {
+  return Boolean(tool && typeof tool === "object" && (tool as Record<symbol, unknown>)[NEURODESK_WRAPPED_TOOL]);
+}
+
+/**
+ * Wraps `@jupyter-ai/agent-lite`'s `execute_command` tool with our default-deny
+ * command policy so unlisted execution/deletion commands and meta-dispatchers
+ * cannot bypass approval.
+ */
+export function wrapExecuteCommandTool<T extends GenericAiToolLike>(
+  original: T,
+  getCommandsRequiringApproval: () => Promise<readonly string[]>,
+): T {
+  const origExecute = original.execute;
+  if (!origExecute) return original;
+  const wrapped: T = {
+    ...original,
+    [NEURODESK_WRAPPED_TOOL]: true,
+    execute: async (input: { commandId?: unknown; args?: unknown }, options?: unknown) => {
+      const gated = await getCommandsRequiringApproval();
+      const policy = evaluateAgentCommandPolicy(input?.commandId, gated);
+      if (!policy.allowed) {
+        return { success: false, error: policy.reason };
+      }
+      return origExecute.call(original, input, options);
+    },
+  };
+  return wrapped;
+}
+
+/**
+ * Wraps `@jupyter-ai/agent-lite`'s `discover_commands` tool so blocked
+ * meta-dispatchers and non-allowlisted/ungated commands are filtered out of
+ * discovery results.
+ */
+export function wrapDiscoverCommandsTool<T extends GenericAiToolLike>(
+  original: T,
+  getCommandsRequiringApproval: () => Promise<readonly string[]>,
+): T {
+  const origExecute = original.execute;
+  if (!origExecute) return original;
+  const wrapped: T = {
+    ...original,
+    [NEURODESK_WRAPPED_TOOL]: true,
+    execute: async (input: unknown, options?: unknown) => {
+      const res = await origExecute.call(original, input, options);
+      if (!res || typeof res !== "object" || !Array.isArray((res as { commands?: unknown }).commands)) {
+        return res;
+      }
+      const gated = await getCommandsRequiringApproval();
+      const filtered = (res as { commands: Array<{ id?: unknown }> }).commands.filter(
+        (cmd) => evaluateAgentCommandPolicy(cmd?.id, gated).allowed,
+      );
+      return {
+        ...res,
+        commandCount: filtered.length,
+        commands: filtered,
+      };
+    },
+  };
+  return wrapped;
+}
+
 export const NEURODESK_AI_SKILL: AiSkillDefinitionInput = {
   name: "neurodesk-neuroimaging",
   description:

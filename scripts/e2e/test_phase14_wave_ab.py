@@ -240,7 +240,7 @@ def _start_mock_openai_server() -> tuple[ThreadingHTTPServer, int, list[dict[str
                 else:
                     pin_denied = "denied" in str(tool_by_id["call_pin_1"]).lower()
                     emit_text("chatcmpl-wave-ab-6", f"NEURODESK_PIN_DENIED_OK denied={pin_denied}")
-            else:
+            elif len(user_msgs) == 4:
                 if "call_del_1" not in tool_by_id:
                     emit_tool_calls(
                         "chatcmpl-wave-ab-7",
@@ -264,6 +264,60 @@ def _start_mock_openai_server() -> tuple[ThreadingHTTPServer, int, list[dict[str
                 else:
                     del_denied = "denied" in str(tool_by_id["call_del_1"]).lower()
                     emit_text("chatcmpl-wave-ab-8", f"NEURODESK_DELETE_DENIED_OK denied={del_denied}")
+            elif len(user_msgs) == 5:
+                if "call_docdel_1" not in tool_by_id:
+                    emit_tool_calls(
+                        "chatcmpl-wave-ab-9",
+                        [
+                            {
+                                "index": 0,
+                                "id": "call_docdel_1",
+                                "type": "function",
+                                "function": {
+                                    "name": "execute_command",
+                                    "arguments": json.dumps(
+                                        {
+                                            "commandId": "docmanager:delete-file",
+                                            "args": {"path": "wave_ab_probe.txt"},
+                                        }
+                                    ),
+                                },
+                            }
+                        ],
+                    )
+                else:
+                    docdel_denied = "denied" in str(tool_by_id["call_docdel_1"]).lower()
+                    emit_text("chatcmpl-wave-ab-10", f"NEURODESK_DOCDEL_DENIED_OK denied={docdel_denied}")
+            else:
+                if "call_meta_1" not in tool_by_id:
+                    emit_tool_calls(
+                        "chatcmpl-wave-ab-11",
+                        [
+                            {
+                                "index": 0,
+                                "id": "call_meta_1",
+                                "type": "function",
+                                "function": {
+                                    "name": "execute_command",
+                                    "arguments": json.dumps(
+                                        {
+                                            "commandId": "apputils:run-first-enabled",
+                                            "args": {
+                                                "commands": ["docmanager:delete-file"],
+                                                "args": {"path": "wave_ab_probe.txt"},
+                                            },
+                                        }
+                                    ),
+                                },
+                            }
+                        ],
+                    )
+                else:
+                    meta_res = _parse_tool_json(tool_by_id["call_meta_1"])
+                    meta_blocked = meta_res.get("success") is False and "blocked" in str(
+                        meta_res.get("error", "")
+                    ).lower()
+                    emit_text("chatcmpl-wave-ab-12", f"NEURODESK_META_BLOCKED_OK blocked={meta_blocked}")
 
             self.wfile.write(b"data: [DONE]\n\n")
             self.wfile.flush()
@@ -427,8 +481,44 @@ def test_39_wave_ab_jupyter_ai_lite_tools_and_agent_loop(smoke: SmokeSession) ->
             f"Expected rejected delete-file to preserve wave_ab_probe.txt, got: {probe_after!r}"
         )
 
+        # Turn 5: verify `docmanager:delete-file` ALSO requires explicit approval
+        # and rejecting it preserves the target file in `/data`.
+        chat_input = lab.locator('textarea:not([aria-hidden="true"]):visible').first
+        chat_input.click()
+        chat_input.fill("Delete via docmanager.")
+        chat_input.press("Enter")
+
+        reject_btn = lab.locator("button.jp-ai-tool-call-permission-btn-reject-once:visible").first
+        reject_btn.wait_for(state="visible", timeout=20000)
+        reject_btn.click()
+        reject_btn.wait_for(state="detached", timeout=10000)
+        lab.get_by_text("NEURODESK_DOCDEL_DENIED_OK denied=True").first.wait_for(
+            state="visible", timeout=30000
+        )
+
+        # Turn 6: verify generic meta-command dispatcher (`apputils:run-first-enabled`)
+        # is hard-blocked before execution and cannot delete files or bypass approval.
+        chat_input = lab.locator('textarea:not([aria-hidden="true"]):visible').first
+        chat_input.click()
+        chat_input.fill("Attempt meta dispatcher.")
+        chat_input.press("Enter")
+
+        lab.get_by_text("NEURODESK_META_BLOCKED_OK blocked=True").first.wait_for(
+            state="visible", timeout=30000
+        )
+
+        probe_final = page.evaluate(
+            """async () => {
+              const raw = await window.__neurodesk.read("wave_ab_probe.txt");
+              return new TextDecoder().decode(raw);
+            }"""
+        )
+        assert probe_final == "neurodesk ai lite probe\n", (
+            f"Expected docmanager:delete-file rejection and meta-dispatcher block to preserve wave_ab_probe.txt, got: {probe_final!r}"
+        )
+
         # Inspect transmitted tool schemas and system prompt on the first LLM request.
-        assert len(requests_seen) == 8, f"Expected 8 LLM turns across 4 prompts, saw {len(requests_seen)}"
+        assert len(requests_seen) == 12, f"Expected 12 LLM turns across 6 prompts, saw {len(requests_seen)}"
         first_body = requests_seen[0]["body"]
         tools_by_name = {
             t.get("function", {}).get("name"): t.get("function", {})
