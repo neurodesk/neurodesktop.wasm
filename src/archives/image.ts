@@ -91,9 +91,11 @@ export class RemoteArchive implements Archive {
     this.windowSize = windowSize;
     this.lifetimeSignal = lifetimeSignal;
     // Different window sizes and unindexed effective URLs must not overwrite each other's saved ranges.
+    // Version unindexed keys ("v2/") so pre-Wave-Z alternate ranges cached under the primary URL are never reused.
     const layout = windowSize === WINDOW ? "" : "/" + windowSize;
     const rangeScope = source.manifest ? source.key : this.resolvedUrl;
-    this.ranges = new ArchiveRanges(rangeScope, this.etag + "/" + this.size + layout);
+    const versionPrefix = source.manifest ? "" : "v2/";
+    this.ranges = new ArchiveRanges(rangeScope, versionPrefix + this.etag + "/" + this.size + layout);
     this.windows.set(0, first.bytes);
   }
 

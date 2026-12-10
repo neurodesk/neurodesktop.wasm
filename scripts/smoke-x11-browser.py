@@ -76,10 +76,10 @@ def _compare_canvas_samples(before: list[int], after: list[int]) -> tuple[int, f
     return len(buckets), changed / total
 
 
-def _type_in_xterm(page: Page, command: str) -> None:
+def _type_in_xterm(page: Page, command: str, timeout_ms: int) -> None:
     ta = page.locator("#terminal .xterm-helper-textarea").first
-    ta.wait_for(state="attached", timeout=30_000)
-    page.locator("#terminal .xterm").first.click()
+    ta.wait_for(state="attached", timeout=timeout_ms)
+    page.locator("#terminal .xterm").first.click(timeout=timeout_ms)
     page.keyboard.type(command, delay=8)
     page.keyboard.press("Enter")
 
@@ -168,9 +168,9 @@ def run_smoke(*, url: str | None, trace_dir: Path | None, container: str) -> Non
             ready_deadline = time.monotonic() + remaining(120.0)
             shell_ok = False
             while time.monotonic() < ready_deadline:
-                _type_in_xterm(page, "printf '%s%s\\n' ND_X11_SHELL _READY")
+                _type_in_xterm(page, "printf '%s%s\\n' ND_X11_SHELL _READY", int(remaining(30.0) * 1000))
                 try:
-                    _wait_terminal_pattern(page, ready_re, min(15.0, max(1.0, ready_deadline - time.monotonic())))
+                    _wait_terminal_pattern(page, ready_re, min(15.0, remaining(15.0)))
                     shell_ok = True
                     break
                 except TimeoutError:
@@ -180,7 +180,7 @@ def run_smoke(*, url: str | None, trace_dir: Path | None, container: str) -> Non
             log("Container shell ready.")
 
             log("Clicking #show-display to boot real Xorg + Openbox on virtio-gpu…")
-            page.locator("#show-display").click()
+            page.locator("#show-display").click(timeout=int(remaining(30.0) * 1000))
             status_el = page.locator('[data-testid="display-status"]').first
             status_el.wait_for(state="visible", timeout=int(remaining(30.0) * 1000))
 
@@ -218,6 +218,7 @@ def run_smoke(*, url: str | None, trace_dir: Path | None, container: str) -> Non
             _type_in_xterm(
                 page,
                 f"DISPLAY=:0 /usr/bin/xev -name {window_title} -geometry {gw}x{gh}+{gx}+{gy} >/tmp/xev.log 2>&1 &",
+                int(remaining(30.0) * 1000),
             )
 
             paint_deadline = time.monotonic() + remaining(75.0)
@@ -253,7 +254,7 @@ def run_smoke(*, url: str | None, trace_dir: Path | None, container: str) -> Non
                 )
 
             log("Clicking Stop X11…")
-            page.locator('[data-testid="display-stop"]').first.click()
+            page.locator('[data-testid="display-stop"]').first.click(timeout=int(remaining(30.0) * 1000))
             stop_deadline = time.monotonic() + remaining(60.0)
             while time.monotonic() < stop_deadline:
                 st = (status_el.text_content() or "").strip()
@@ -272,6 +273,7 @@ def run_smoke(*, url: str | None, trace_dir: Path | None, container: str) -> Non
             _type_in_xterm(
                 page,
                 "DISPLAY=:0 /usr/bin/xev -geometry 10x10 </dev/null >/dev/null 2>&1; printf '%s=%d\\n' XEV_POST_STOP_RC $?",
+                int(remaining(30.0) * 1000),
             )
             rc_match = _wait_terminal_pattern(page, re.compile(r"XEV_POST_STOP_RC=(\d+)"), remaining(30.0))
             rc = int(rc_match.group(1))

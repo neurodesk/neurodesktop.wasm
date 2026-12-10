@@ -220,11 +220,14 @@ export function createSceneSection(deps: SceneSectionDeps) {
     if (bookmark.crosshairMM) deps.applyWorldMM(bookmark.crosshairMM);
     if (bookmark.atlasPath) {
       await loadLabelAtlas(bookmark.atlasPath, bookmark.atlasLutPath).catch((err) => {
-        showBanner(dom, state, `Scene loaded, but atlas failed: ${err instanceof Error ? err.message : err}`, true, 5000);
+        if (!state.disposed) {
+          showBanner(dom, state, `Scene loaded, but atlas failed: ${err instanceof Error ? err.message : err}`, true, 5000);
+        }
       });
     } else {
       clearLabelAtlas();
     }
+    if (state.disposed || !state.ready) return bookmark;
     showBanner(dom, state, `Restored scene bookmark /data/${cleanPath}`, false, 3500);
     state.hasDrawing = computeHasDrawing(nv);
     state.drawingRevision += 1;

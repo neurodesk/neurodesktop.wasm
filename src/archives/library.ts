@@ -107,6 +107,10 @@ export class ArchiveLibrary {
     }
   }
 
+  private hasLockQuery(): boolean {
+    return typeof navigator !== "undefined" && typeof navigator.locks?.query === "function";
+  }
+
   private ensureStaleSweep(): void {
     if (this.disposed || this.staleSweepTimer || this.remoteProgressMap.size === 0) return;
     const intervalMs = Math.max(100, Math.min(3000, Math.floor(this.remoteStaleMs / 3)));
@@ -115,8 +119,13 @@ export class ArchiveLibrary {
         this.stopStaleSweep();
         return;
       }
-      this.evictExpiredRemote(true);
-      void this.reconcileRemote().catch(() => {});
+      if (this.hasLockQuery()) {
+        // When Web Locks query is available, always consult live lock ownership BEFORE expiring
+        // so a throttled background tab's live save is never falsely marked cancelled.
+        void this.reconcileRemote().catch(() => {});
+      } else {
+        this.evictExpiredRemote(true);
+      }
     }, intervalMs);
     (timer as unknown as { unref?: () => void }).unref?.();
     this.staleSweepTimer = timer;
@@ -253,7 +262,7 @@ export class ArchiveLibrary {
   }
 
   isSavingRemotely(build: string): boolean {
-    this.evictExpiredRemote(false);
+    if (!this.hasLockQuery()) this.evictExpiredRemote(false);
     const rec = this.remoteProgressMap.get(build);
     return Boolean(
       rec &&
@@ -264,7 +273,7 @@ export class ArchiveLibrary {
   }
 
   remoteProgress(build: string): ArchiveSaveProgress | undefined {
-    this.evictExpiredRemote(false);
+    if (!this.hasLockQuery()) this.evictExpiredRemote(false);
     return this.remoteProgressMap.get(build)?.progress;
   }
 
@@ -274,21 +283,26 @@ export class ArchiveLibrary {
 
   /**
    * Reconciles cached remote-tab progress entries against live Web Locks (`navigator.locks.query()`).
-   * Evicts any entry whose archive save lock is no longer held (e.g. sender tab crashed or closed)
-   * once past a short startup grace window, and emits a remote cancellation event so UI controls re-enable.
+   * - When the build's exclusive lock IS still held, refreshes `updatedAt` and preserves the entry
+   *   even if the sender tab's heartbeat timer was throttled in the background.
+   * - Evicts any entry whose exclusive lock is NOT held once past the startup grace window (6s to
+   *   cover `loadArchiveIndex()`'s 5s timeout before lock acquisition) and emits a remote cancellation.
+   * - Falls back to time-based expiry only when `navigator.locks.query()` is unavailable.
    */
   async reconcileRemote(build?: string): Promise<boolean> {
-    let changed = this.evictExpiredRemote(true);
+    const locks = typeof navigator !== "undefined" ? navigator.locks : undefined;
+    if (!locks || typeof locks.query !== "function") {
+      return this.evictExpiredRemote(true);
+    }
+
     const targets = build
       ? this.remoteProgressMap.has(build)
         ? [[build, this.remoteProgressMap.get(build)!] as const]
         : []
       : [...this.remoteProgressMap.entries()];
-    if (targets.length === 0) return changed;
+    if (targets.length === 0) return false;
 
-    const locks = typeof navigator !== "undefined" ? navigator.locks : undefined;
-    if (!locks || typeof locks.query !== "function") return changed;
-
+    let changed = false;
     try {
       const snap = await locks.query();
       const heldExclusive = new Set(
@@ -300,22 +314,29 @@ export class ArchiveLibrary {
       for (const [targetBuild, rec] of targets) {
         // Re-check current map entry in case a newer broadcast arrived while awaiting query().
         if (this.remoteProgressMap.get(targetBuild) !== rec) continue;
-        // Allow a brief startup window while the remote tab is still opening OPFS before acquiring the lock.
-        if (rec.progress.state === "starting" && now - rec.updatedAt < 1500) continue;
-        if (!heldExclusive.has(ARCHIVE_LOCK_PREFIX + targetBuild)) {
-          this.remoteProgressMap.delete(targetBuild);
-          changed = true;
-          this.notifyListeners({
-            build: targetBuild,
-            done: rec.progress.done,
-            total: rec.progress.total,
-            state: "cancelled",
-            remote: true,
-          });
+        if (heldExclusive.has(ARCHIVE_LOCK_PREFIX + targetBuild)) {
+          // Live exclusive lock proves the remote save is still running; keep it fresh.
+          rec.updatedAt = now;
+          continue;
         }
+        // Allow startup grace (6s > 5s loadArchiveIndex timeout, bounded by remoteStaleMs)
+        // while the remote tab is still opening OPFS before acquiring the exclusive lock.
+        const startGraceMs = Math.min(6_000, this.remoteStaleMs);
+        if (rec.progress.state === "starting" && now - rec.updatedAt < startGraceMs) continue;
+        this.remoteProgressMap.delete(targetBuild);
+        changed = true;
+        this.notifyListeners({
+          build: targetBuild,
+          done: rec.progress.done,
+          total: rec.progress.total,
+          state: "cancelled",
+          remote: true,
+        });
       }
       if (this.remoteProgressMap.size === 0) this.stopStaleSweep();
-    } catch {}
+    } catch {
+      return this.evictExpiredRemote(true);
+    }
     return changed;
   }
 

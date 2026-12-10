@@ -52,7 +52,7 @@ wireCopyDiagnostics(copyDiagnosticsButton, diagnosticsStatus, async () => {
   try {
     const runtime = await runtimePromise;
     return await runtime.collectDiagnosticsJson();
-  } catch (err) {
+  } catch {
     return JSON.stringify(
       {
         schemaVersion: 1,
@@ -62,7 +62,7 @@ wireCopyDiagnostics(copyDiagnosticsButton, diagnosticsStatus, async () => {
           crossOriginIsolated: globalThis.crossOriginIsolated === true,
           sharedArrayBuffer: typeof SharedArrayBuffer === "function",
         },
-        runtimeLoadError: err instanceof Error ? err.message : String(err),
+        runtimeLoadError: "runtime_load_failed",
       },
       null,
       2,

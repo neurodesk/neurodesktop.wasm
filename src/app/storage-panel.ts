@@ -93,11 +93,13 @@ export function mountStorageAndDiagnosticsPanel(host: StoragePanelHost): Storage
     attachedArchiveLibrary = lib;
     unsubscribeArchiveLibrary = lib.subscribe((ev) => {
       updateSaveArchiveButton();
-      const panelOwns = !ev.remote && pendingSaveAborts.has(ev.build);
-      if (panelOwns || !storageMenu.open) return;
       const isTerminal = ev.state === "complete" || ev.state === "cancelled" || ev.state === "error";
       if (isTerminal) {
         rowRefreshRequested.delete(ev.build);
+      }
+      const panelOwns = !ev.remote && pendingSaveAborts.has(ev.build);
+      if (panelOwns || !storageMenu.open) return;
+      if (isTerminal) {
         void refreshStoragePopover(true);
       } else if (savedRowButtons.has(ev.build)) {
         rowRefreshRequested.delete(ev.build);

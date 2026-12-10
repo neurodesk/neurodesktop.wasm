@@ -493,7 +493,7 @@ describe("Wave Z Track 2 — zero-waste archive adoption, resume, and cross-tab 
     );
   });
 
-  it("Round 2: legacy S3 partial without resolvedUrl resumes cleanly, and abort during quota check preserves prefix", async () => {
+  it("Round 3: legacy S3 partial without resolvedUrl restarts cleanly (no mixed bytes), and abort during truncate createWritable preserves prefix", async () => {
     const root = new MemDir("archives");
     const storage = new ArchiveStorage(root.asDirectoryHandle());
     const build = "niimath_1.0_arm64_20250109";
@@ -503,67 +503,111 @@ describe("Wave Z Track 2 — zero-waste archive adoption, resume, and cross-tab 
 
     const bdir = await root.getDirectoryHandle(build, { create: true });
     bdir.seedFile("image.simg", sif.subarray(0, half));
-    // Pre-Wave-Z state.json with strong ETag and no resolvedUrl.
+    // Pre-Wave-Z state.json with strong ETag and NO resolvedUrl: could have come from temporary-builds-new/.
     bdir.seedFile("state.json", JSON.stringify({ url, etag: '"legacy-etag"', size: sif.byteLength, complete: false, enabled: false }));
 
     const listed = await storage.listSaved();
-    assert.equal(listed[0]?.phase, "partial-resumable", "legacy S3 record without resolvedUrl must remain resumable");
+    assert.equal(listed[0]?.phase, "partial-restart", "legacy unindexed S3 record without resolvedUrl must require clean restart");
 
-    // Abort during navigator.storage.estimate() after server returns 200 (full restart) must NOT truncate prefix!
-    const prevNav = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+    // 1. Abort while the truncate `createWritable()` is pending must abort the writer and preserve existing prefix!
     const ac = new AbortController();
-    const estGate = deferred<void>();
-    Object.defineProperty(globalThis, "navigator", {
-      configurable: true,
-      writable: true,
-      value: {
-        storage: {
-          async estimate() {
-            ac.abort(new DOMException("Aborted", "AbortError"));
-            estGate.resolve();
-            return { usage: 0, quota: 1024 * 1024 * 1024 };
-          },
-        },
+    const truncateGate = bdir.gate("image.simg", "createWritable", 1);
+    const fullRestartSource = {
+      key: url,
+      manifest: undefined,
+      resolvedUrl: url,
+      async fetch() {
+        return {
+          response: new Response(sif, {
+            status: 200,
+            headers: { ETag: '"new-etag"', "Content-Length": String(sif.byteLength) },
+          }),
+          manifest: undefined,
+          resolvedUrl: url,
+        };
       },
-    });
-    try {
-      const fullRestartSource = {
-        key: url,
-        manifest: undefined,
-        resolvedUrl: url,
-        async fetch() {
-          return {
-            response: new Response(sif, {
-              status: 200,
-              headers: { ETag: '"new-etag"', "Content-Length": String(sif.byteLength) },
-            }),
-            manifest: undefined,
-            resolvedUrl: url,
-          };
-        },
-      } as unknown as ArchiveSource;
-      await assert.rejects(
-        () => storage.save(build, fullRestartSource, ac.signal, () => {}),
-        (err: unknown) => err instanceof DOMException && err.name === "AbortError",
-      );
-      await estGate.promise;
-      assert.equal(bdir.readRaw("image.simg")?.byteLength, half, "abort during quota check must not truncate existing prefix");
-    } finally {
-      if (prevNav) Object.defineProperty(globalThis, "navigator", prevNav);
-      else delete (globalThis as Record<string, unknown>).navigator;
-    }
+    } as unknown as ArchiveSource;
 
-    // Now resume normally with matching ETag -> issues range request from `half`!
+    const pAbort = storage.save(build, fullRestartSource, ac.signal, () => {});
+    await truncateGate.entered;
+    ac.abort(new DOMException("Aborted", "AbortError"));
+    truncateGate.release();
+    await assert.rejects(() => pAbort, (err: unknown) => err instanceof DOMException && err.name === "AbortError");
+    assert.equal(bdir.readRaw("image.simg")?.byteLength, half, "abort during truncate createWritable must not erase existing prefix");
+    assert.equal(bdir.stats.writerAborts.get("image.simg"), 1);
+
+    // 2. Normal save on legacy unindexed record without resolvedUrl must restart cleanly from byte 0 (no range resume!).
     const seenRanges: Array<string | undefined> = [];
-    const resumeSource = makeMockSource({
+    const freshSource = makeMockSource({
       key: url,
       bytes: sif,
       etag: '"legacy-etag"',
       onFetch: (r) => seenRanges.push(r),
     });
-    await storage.save(build, resumeSource, new AbortController().signal, () => {});
-    assert.deepEqual(seenRanges, [`bytes=${half}-`]);
+    await storage.save(build, freshSource, new AbortController().signal, () => {});
+    assert.deepEqual(seenRanges, [undefined], "legacy unindexed S3 partial without resolvedUrl must fetch from byte 0");
     assert.equal((await storage.listSaved())[0]?.complete, true);
+  });
+
+  it("Round 3: ArchiveLibrary.reconcileRemote() keeps live exclusive-lock saves alive past remoteStaleMs and evicts unheld locks", async () => {
+    const root = new MemDir("archives");
+    const storage = new ArchiveStorage(root.asDirectoryHandle());
+    const build = "niimath_1.0_arm64_20250111";
+    const hold = deferred<void>();
+    storage.save = (async (_b: string, _src: ArchiveSource, _sig: AbortSignal, progress: (n: number, t: number) => void) => {
+      progress(40, 100);
+      await hold.promise;
+      return new File([new Uint8Array(100)], "image.simg");
+    }) as unknown as ArchiveStorage["save"];
+
+    const prevNav = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+    let lockHeld = true;
+    Object.defineProperty(globalThis, "navigator", {
+      configurable: true,
+      writable: true,
+      value: {
+        locks: {
+          async query() {
+            return {
+              held: lockHeld ? [{ name: `neurodesk-archive:${build}`, mode: "exclusive" }] : [],
+              pending: [],
+            };
+          },
+        },
+      },
+    });
+
+    const libSender = new ArchiveLibrary(async () => storage, { remoteStaleMs: 80 });
+    const libObserver = new ArchiveLibrary(async () => storage, { remoteStaleMs: 80 });
+    const unsub = libObserver.subscribe(() => {});
+    try {
+      const p = libSender.saveBuild(build, undefined, { mirror: "S3" });
+      for (let i = 0; i < 30 && !libObserver.isSavingRemotely(build); i++) {
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      assert.equal(libObserver.isSavingRemotely(build), true);
+
+      // Wait longer than remoteStaleMs (80ms) while exclusive lock is STILL held -> must stay alive!
+      await new Promise((r) => setTimeout(r, 130));
+      const changedWhileHeld = await libObserver.reconcileRemote(build);
+      assert.equal(changedWhileHeld, false);
+      assert.equal(libObserver.isSavingRemotely(build), true, "live exclusive lock must prevent false expiry");
+
+      // Release exclusive lock (simulating crashed sender) -> reconcileRemote immediately clears remote state!
+      lockHeld = false;
+      const changedAfterDrop = await libObserver.reconcileRemote(build);
+      assert.equal(changedAfterDrop, true);
+      assert.equal(libObserver.isSavingRemotely(build), false, "unheld exclusive lock must evict orphaned remote save");
+
+      hold.resolve();
+      await p.catch(() => {});
+    } finally {
+      unsub();
+      libSender.dispose();
+      libObserver.dispose();
+      if (prevNav) Object.defineProperty(globalThis, "navigator", prevNav);
+      else delete (globalThis as Record<string, unknown>).navigator;
+    }
   });
 
   it("Round 2: ArchiveLibrary protects replacement saves in finally, isolates competing sender errors, and expires stale remote saves", async () => {
@@ -642,7 +686,9 @@ describe("Wave Z Track 2 — zero-waste archive adoption, resume, and cross-tab 
       }
       assert.equal(libB.isSavingRemotely(build), true);
       libDead.dispose(); // Crash/close sender without terminal broadcast!
-      await new Promise((r) => setTimeout(r, 180));
+      for (let i = 0; i < 40 && libB.isSavingRemotely(build); i++) {
+        await new Promise((r) => setTimeout(r, 15));
+      }
       assert.equal(libB.isSavingRemotely(build), false, "orphaned remote save must expire automatically");
       holdDead.resolve();
       await pDead.catch(() => {});

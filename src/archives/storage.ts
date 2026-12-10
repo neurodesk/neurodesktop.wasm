@@ -153,14 +153,15 @@ function classifySavedPhase(params: {
   bytesOnDisk: number;
   expectedBytes: number;
   etag: string;
-  url?: string;
   resolvedUrl?: string;
 }): SavedArchivePhase {
   if (params.corrupt) return "corrupt";
   if (params.complete) return "complete";
+  // Require either content-addressed SHA-256 proof or explicit resolvedUrl provenance;
+  // legacy unindexed S3 records without resolvedUrl cannot distinguish primary vs alternate URLs.
   const hasProof =
     isStrongEtagValue(params.etag) &&
-    (params.etag.startsWith("sha256:") || Boolean(params.resolvedUrl || params.url));
+    (params.etag.startsWith("sha256:") || Boolean(params.resolvedUrl));
   if (hasProof && params.expectedBytes > 0) {
     if (params.bytesOnDisk === params.expectedBytes) return "unverified";
     if (params.bytesOnDisk > 0 && params.bytesOnDisk < params.expectedBytes) return "partial-resumable";
@@ -268,7 +269,6 @@ export class ArchiveStorage {
             bytesOnDisk,
             expectedBytes,
             etag,
-            url,
             resolvedUrl: state.resolvedUrl,
           }),
           error: sizeMismatch
@@ -366,9 +366,9 @@ export class ArchiveStorage {
     signal.throwIfAborted();
 
     let validator: { size: number; etag: string; digest?: string; resolvedUrl?: string } | undefined;
-    // Treat pre-Wave-Z records without `resolvedUrl` as originating from `state.url`
-    // so existing S3 partials on the primary URL remain adoptable and resumable.
-    const stateEffectiveUrl = state.resolvedUrl || state.url;
+    // Unindexed S3 records require explicit `state.resolvedUrl` provenance (never fall back to
+    // `state.url`, because pre-Wave-Z records stored the primary URL even for alternate-URL downloads).
+    const stateResolvedUrl = state.resolvedUrl;
     if (pinned) {
       validator = {
         size: pinned.size,
@@ -386,7 +386,7 @@ export class ArchiveStorage {
     } else if (
       state.url === url &&
       isStrongEtagValue(state.etag) &&
-      Boolean(stateEffectiveUrl) &&
+      Boolean(stateResolvedUrl) &&
       state.size === existing.size
     ) {
       const lastByte = existing.size - 1;
@@ -401,7 +401,7 @@ export class ArchiveStorage {
           Number(range[2]) !== lastByte ||
           Number(range[3]) !== existing.size ||
           !isStrongEtagValue(probeEtag) ||
-          probed.resolvedUrl !== stateEffectiveUrl
+          probed.resolvedUrl !== stateResolvedUrl
         ) {
           return "not-applicable";
         }
@@ -422,8 +422,8 @@ export class ArchiveStorage {
     const ruleB =
       !validator.digest &&
       state.url === url &&
-      Boolean(stateEffectiveUrl) &&
-      validator.resolvedUrl === stateEffectiveUrl &&
+      Boolean(stateResolvedUrl) &&
+      validator.resolvedUrl === stateResolvedUrl &&
       state.etag === validator.etag &&
       state.size === validator.size &&
       existing.size === validator.size;
@@ -512,7 +512,8 @@ export class ArchiveStorage {
           (state.url !== url ||
             state.etag !== pinned.etag ||
             pinned.size !== existing.size ||
-            (state.resolvedUrl && pinned.source.resolvedUrl && state.resolvedUrl !== pinned.source.resolvedUrl))
+            (!pinned.source.manifest &&
+              (!state.resolvedUrl || state.resolvedUrl !== pinned.resolvedUrl)))
         ) {
           throw new Error("A different copy is already saved. Delete the saved copy or switch to CVMFS first.");
         }
@@ -544,12 +545,12 @@ export class ArchiveStorage {
         }
       }
 
-      const stateEffectiveUrl = state?.resolvedUrl || state?.url;
+      const stateResolvedUrl = state?.resolvedUrl;
       let offset =
         !file &&
         state?.url === url &&
         isStrongEtagValue(state.etag) &&
-        (state.etag.startsWith("sha256:") || Boolean(stateEffectiveUrl)) &&
+        (state.etag.startsWith("sha256:") || Boolean(stateResolvedUrl)) &&
         existing.size < state.size
           ? existing.size
           : 0;
@@ -568,7 +569,7 @@ export class ArchiveStorage {
         etag = pinned.etag;
         digest = pinned.source.manifest?.digest;
         resolvedUrl = pinned.resolvedUrl;
-        if (state?.etag !== etag || state.size !== size || (!digest && stateEffectiveUrl !== resolvedUrl)) {
+        if (state?.etag !== etag || state.size !== size || (!digest && stateResolvedUrl !== resolvedUrl)) {
           offset = 0;
         }
         stream = pinned.streamFrom(offset, signal);
@@ -594,7 +595,7 @@ export class ArchiveStorage {
               ((range && Number(range[1]) === offset && Number(range[2]) === size - 1) || (manifest && !range)) &&
               state?.size === size &&
               state.etag === etag &&
-              (Boolean(digest) || stateEffectiveUrl === resolvedUrl))
+              (Boolean(digest) || stateResolvedUrl === resolvedUrl))
           )
         ) {
           await response.body?.cancel();
@@ -641,9 +642,15 @@ export class ArchiveStorage {
         enabled: false,
       };
       // Discard an obsolete prefix before advertising the new validator.
-      // A tab closed between metadata and data writes must never mix versions.
+      // Re-check abort after opening the truncate writer so cancellation arriving while
+      // `createWritable()` settles aborts the writer instead of truncating the existing partial.
       if (!offset && existing.size) {
         const truncate = await handle.createWritable();
+        if (signal.aborted) {
+          await truncate.abort().catch(() => {});
+          await stream.cancel().catch(() => {});
+          signal.throwIfAborted();
+        }
         await truncate.close();
       }
       await record(dir, state);
