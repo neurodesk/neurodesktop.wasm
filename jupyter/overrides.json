@@ -1,0 +1,27 @@
+{
+  "@jupyter-ai/agent-lite:settings": {
+    "commandsRequiringApproval": [
+      "notebook:restart-run-all",
+      "notebook:run-cell",
+      "notebook:run-cell-and-select-next",
+      "notebook:run-cell-and-insert-below",
+      "notebook:run-all-cells",
+      "notebook:run-all-above",
+      "notebook:run-all-below",
+      "console:execute",
+      "console:execute-forced",
+      "fileeditor:run-code",
+      "kernelmenu:run",
+      "kernelmenu:restart-and-run-all",
+      "runmenu:run-all",
+      "jupyterlab-ai-commands:run-cell",
+      "neurodesk:git-clone",
+      "neurodesk:load-sample-mni152",
+      "neurodesk:export-workspace",
+      "neurodesk:convert-dicom-local",
+      "neurodesk:convert-dicom-workspace",
+      "neurodesk:open-display",
+      "neurodesk:open-in-gui-app"
+    ]
+  }
+}

@@ -1,0 +1,665 @@
+import {
+  DRIVE_NAME,
+  errorMessage,
+  type BridgeToolDescriptor,
+  type CatalogTool,
+  type NeurodeskBridge,
+  type WorkspaceEntry,
+} from "./bridge.ts";
+import {
+  CMD_OPEN_COHORT_WORKBENCH,
+  CMD_OPEN_DICOM_BIDS,
+  CMD_OPEN_PIPELINE_BUILDER,
+  CMD_OPEN_QC_GALLERY,
+  CMD_OPEN_TOOL_FORMS,
+  CMD_OPEN_WEBAPPS_CATALOG,
+  CMD_PIN_NOTEBOOK_CONTAINER,
+} from "./command-ids.ts";
+
+const VERCEL_AI_SCHEMA_SYMBOL = Symbol.for("vercel.ai.schema");
+
+export interface AiJsonSchema<T = Record<string, unknown>> {
+  readonly [VERCEL_AI_SCHEMA_SYMBOL]: true;
+  readonly _type?: T;
+  readonly jsonSchema: Record<string, unknown>;
+  readonly validate: undefined;
+}
+
+export interface AiToolDefinition<TArgs = Record<string, unknown>> {
+  metadata?: Record<string, unknown>;
+  description: string;
+  inputSchema: AiJsonSchema<TArgs>;
+  execute: (args: TArgs) => Promise<unknown>;
+}
+
+export interface AiSkillDefinitionInput {
+  name: string;
+  description: string;
+  instructions: string;
+  resources: string[];
+}
+
+export function makeAiJsonSchema<T = Record<string, unknown>>(
+  jsonSchema: Record<string, unknown>,
+): AiJsonSchema<T> {
+  return {
+    [VERCEL_AI_SCHEMA_SYMBOL]: true,
+    _type: undefined,
+    jsonSchema,
+    validate: undefined,
+  };
+}
+
+/**
+ * Validates and normalizes a workspace-relative path under `/data`.
+ * Accepts `Neurodesk:foo/bar`, `/data/foo/bar`, or `foo/bar`; rejects traversal
+ * (`..`), NUL bytes, backslashes, and non-`/data` absolute paths.
+ */
+export function sanitizeWorkspaceRelPath(
+  raw: unknown,
+  options: { allowRoot?: boolean } = {},
+): string | null {
+  const allowRoot = options.allowRoot === true;
+  if (raw === undefined || raw === null) {
+    return allowRoot ? "" : null;
+  }
+  if (typeof raw !== "string") return null;
+  let value = raw.trim();
+  if (!value) return allowRoot ? "" : null;
+  if (value.includes("\0") || value.includes("\\")) return null;
+
+  const drivePrefix = `${DRIVE_NAME}:`.toLowerCase();
+  if (value.toLowerCase().startsWith(drivePrefix)) {
+    value = value.slice(drivePrefix.length);
+  }
+  if (value === "/data" || value === "/data/") {
+    return allowRoot ? "" : null;
+  }
+  if (value.startsWith("/data/")) {
+    value = value.slice("/data/".length);
+  } else if (value.startsWith("/")) {
+    return null;
+  }
+
+  value = value.replace(/\/+$/g, "");
+  if (!value || value === ".") {
+    return allowRoot ? "" : null;
+  }
+
+  const parts = value.split("/");
+  const clean: string[] = [];
+  for (const part of parts) {
+    if (!part || part === ".") continue;
+    if (part === "..") return null;
+    clean.push(part);
+  }
+  if (clean.length === 0) {
+    return allowRoot ? "" : null;
+  }
+  return clean.join("/");
+}
+
+function clampInt(raw: unknown, fallback: number, min: number, max: number): number {
+  if (typeof raw !== "number" || !Number.isFinite(raw)) return fallback;
+  return Math.max(min, Math.min(max, Math.trunc(raw)));
+}
+
+export interface WorkspaceWalkResult {
+  entries: Array<{
+    path: string;
+    dir: boolean;
+    size: number;
+    mounted: boolean;
+    readOnly: boolean;
+  }>;
+  truncated: boolean;
+}
+
+export async function walkWorkspaceEntries(
+  listFn: (dir: string) => Promise<WorkspaceEntry[]>,
+  rootPath: string,
+  maxDepth: number,
+  maxEntries: number,
+): Promise<WorkspaceWalkResult> {
+  const entries: WorkspaceWalkResult["entries"] = [];
+  let truncated = false;
+
+  const visit = async (dir: string, depth: number): Promise<void> => {
+    const items = await listFn(dir);
+    for (const item of items) {
+      if (entries.length >= maxEntries) {
+        truncated = true;
+        return;
+      }
+      entries.push({
+        path: item.path,
+        dir: item.dir,
+        size: item.size,
+        mounted: Boolean(item.mounted),
+        readOnly: Boolean(item.readOnly),
+      });
+      if (item.dir && depth < maxDepth) {
+        await visit(item.path, depth + 1);
+        if (truncated) return;
+      }
+    }
+  };
+
+  await visit(rootPath, 1);
+  return { entries, truncated };
+}
+
+export function filterNeurodeskTools(
+  descriptors: BridgeToolDescriptor[],
+  catalog: CatalogTool[] | undefined,
+  query: string,
+  limit: number,
+): {
+  boutiquesTools: Array<{
+    id: string;
+    name: string;
+    description: string;
+    containerImage: string;
+    inputCount: number;
+  }>;
+  catalogContainers?: Array<{
+    tool: string;
+    latestBuild: string;
+    latestVersion: string;
+    description?: string;
+    categories: string[];
+  }>;
+} {
+  const q = query.trim().toLowerCase();
+  const matchesQuery = (fields: Array<string | undefined>): boolean =>
+    !q || fields.some((f) => typeof f === "string" && f.toLowerCase().includes(q));
+
+  const boutiquesTools = descriptors
+    .filter((d) =>
+      matchesQuery([
+        d.id,
+        d.name,
+        d.description,
+        d["container-image"]?.image,
+      ]),
+    )
+    .slice(0, limit)
+    .map((d) => ({
+      id: d.id ?? d.name,
+      name: d.name,
+      description: d.description,
+      containerImage: d["container-image"]?.image ?? "",
+      inputCount: d.inputs.length,
+    }));
+
+  if (!catalog) {
+    return { boutiquesTools };
+  }
+
+  const catalogContainers = catalog
+    .filter((c) => matchesQuery([c.tool, c.latestBuild, c.description, ...c.categories]))
+    .slice(0, limit)
+    .map((c) => ({
+      tool: c.tool,
+      latestBuild: c.latestBuild,
+      latestVersion: c.latestVersion,
+      description: c.description,
+      categories: c.categories,
+    }));
+
+  return { boutiquesTools, catalogContainers };
+}
+
+export const WORKBENCH_COMMANDS: Record<string, { command: string; label: string }> = {
+  "qc-gallery": { command: CMD_OPEN_QC_GALLERY, label: "QC Slice Mosaic Gallery" },
+  "pipeline-builder": { command: CMD_OPEN_PIPELINE_BUILDER, label: "Visual Pipeline Builder" },
+  "tool-forms": { command: CMD_OPEN_TOOL_FORMS, label: "Boutiques Tool Runner" },
+  "dicom-bids": { command: CMD_OPEN_DICOM_BIDS, label: "DICOM to BIDS Importer" },
+  "cohort-workbench": { command: CMD_OPEN_COHORT_WORKBENCH, label: "BIDS Cohort Summary" },
+  webapps: { command: CMD_OPEN_WEBAPPS_CATALOG, label: "Neurodesk Webapps" },
+};
+
+export const NEURODESK_AI_SKILL: AiSkillDefinitionInput = {
+  name: "neurodesk-neuroimaging",
+  description:
+    "How to work with Neurodesk in the browser: /data workspace, read-only local BIDS folders, arm64 neuroimaging containers, NiiVue 3D visualization, and reproducible notebook container pinning.",
+  resources: [],
+  instructions: [
+    "You are assisting a researcher inside Neurodesk JupyterLite running entirely in the browser.",
+    "",
+    "Workspace & storage rules:",
+    "- All shared files live under `/data` (JupyterLab's default workspace drive; use relative paths like `sub-01/anat/T1w.nii.gz`).",
+    "- Local host folders mounted under `/data/<mount-name>` are read-only by default. NEVER attempt to write into a read-only mount; write derived outputs to `derivatives/<mount-name>/...` instead.",
+    "- Use `neurodesk_workspace_summary` first to see `/data` files, active local mounts, selected container, and OPFS persistence status.",
+    "",
+    "Kernels & neuroimaging containers:",
+    "- Use `Python (Pyodide)` for lightweight pure-Python / NumPy / SciPy / nibabel / lmLite analysis.",
+    "- Use `Neurodesk Container (Python)` to run real Linux arm64 neuroimaging CLIs (such as `fslmaths`, `bet`, `flirt`, `niimath`, `dcm2niix`, `antsRegistrationSyNQuick.sh`, `mri_synthstrip`) via `!command` or `subprocess.run(...)`.",
+    "- Use `neurodesk_search_containers` and `neurodesk_get_tool_descriptor` to look up exact Boutiques parameters and container names before writing code.",
+    "- Use `neurodesk_pin_container` to pin a container tool/build into a `.ipynb` notebook's `metadata.neurodesk` for reproducibility.",
+    "",
+    "Visualization & BIDS QC:",
+    "- Use `neurodesk_inspect_bids` to inspect BIDS datasets under `/data`.",
+    "- Use `neurodesk_open_in_niivue` to open `.nii`/`.nii.gz` volumes or meshes directly in the embedded NiiVue 3D viewer, or generate `ipyniivue` cells inside notebooks.",
+    "- Use `neurodesk_open_tool` to open the QC Slice Mosaic Gallery, Visual Pipeline Builder, Boutiques Tool Runner, DICOM->BIDS Importer, BIDS Cohort Summary, or Neurodesk Webapps.",
+  ].join("\n"),
+};
+
+export interface NeurodeskAiToolDeps {
+  getBridge: () => NeurodeskBridge;
+  executeCommand: (id: string, args?: Record<string, string | number | boolean | null>) => Promise<unknown>;
+  hasCommand?: (id: string) => boolean;
+}
+
+export function createNeurodeskAiTools(
+  deps: NeurodeskAiToolDeps,
+): Array<{ name: string; tool: AiToolDefinition<any> }> {
+  const { getBridge: resolveBridge, executeCommand, hasCommand } = deps;
+
+  return [
+    {
+      name: "neurodesk_workspace_summary",
+      tool: {
+        metadata: { title: "Neurodesk Workspace Summary" },
+        description:
+          "Inspect the Neurodesk `/data` workspace: bounded file listing, mounted local folders (with read-only/readwrite mode and derivatives redirect paths), selected container, and OPFS persistence status.",
+        inputSchema: makeAiJsonSchema<{
+          path?: string;
+          maxDepth?: number;
+          maxEntries?: number;
+        }>({
+          type: "object",
+          properties: {
+            path: {
+              type: "string",
+              description: "Optional subdirectory relative to `/data` (default: workspace root).",
+            },
+            maxDepth: {
+              type: "integer",
+              minimum: 1,
+              maximum: 4,
+              description: "Maximum directory recursion depth (default: 2, max: 4).",
+            },
+            maxEntries: {
+              type: "integer",
+              minimum: 1,
+              maximum: 200,
+              description: "Maximum entries to return (default: 80, max: 200).",
+            },
+          },
+        }),
+        execute: async (args) => {
+          try {
+            const relPath = sanitizeWorkspaceRelPath(args?.path, { allowRoot: true });
+            if (relPath === null) {
+              return { success: false, error: "Invalid path: must be relative to /data without '..'." };
+            }
+            const bridge = resolveBridge();
+            const maxDepth = clampInt(args?.maxDepth, 2, 1, 4);
+            const maxEntries = clampInt(args?.maxEntries, 80, 1, 200);
+            const walk = await walkWorkspaceEntries(
+              (dir) => bridge.list(dir),
+              relPath,
+              maxDepth,
+              maxEntries,
+            );
+            const mounts = bridge.listLocalMounts().map((m) => ({
+              name: m.name,
+              label: m.label,
+              access: m.access,
+              kind: m.kind,
+              outputRedirectPrefix: m.access === "read" ? `derivatives/${m.name}/` : undefined,
+            }));
+            const storage = await bridge.storageInfo().catch(() => undefined);
+            return {
+              success: true,
+              root: relPath ? `/data/${relPath}` : "/data",
+              selectedContainer: bridge.selectedContainer(),
+              opfsPersistEnabled: storage?.persistEnabled ?? false,
+              opfsState: storage?.opfsState ?? "disabled",
+              mounts,
+              entries: walk.entries,
+              truncated: walk.truncated,
+            };
+          } catch (error) {
+            return { success: false, error: errorMessage(error) };
+          }
+        },
+      },
+    },
+    {
+      name: "neurodesk_inspect_bids",
+      tool: {
+        metadata: { title: "Inspect BIDS Dataset" },
+        description:
+          "Inspect a BIDS dataset directory under `/data` (including read-only mounted local BIDS folders) and return subjects, modalities, dataset metadata, and BIDS health findings.",
+        inputSchema: makeAiJsonSchema<{ path: string }>({
+          type: "object",
+          properties: {
+            path: {
+              type: "string",
+              description: "BIDS root directory path relative to `/data` (e.g. `my-bids` or `/data/my-bids`).",
+            },
+          },
+          required: ["path"],
+        }),
+        execute: async (args) => {
+          try {
+            const relPath = sanitizeWorkspaceRelPath(args?.path, { allowRoot: true });
+            if (relPath === null) {
+              return { success: false, error: "Invalid BIDS path: must be under /data without '..'." };
+            }
+            const bridge = resolveBridge();
+            const report = await bridge.inspectLocalBids(relPath);
+            return {
+              success: true,
+              path: relPath ? `/data/${relPath}` : "/data",
+              readOnly: relPath ? bridge.isReadOnly(relPath) : false,
+              datasetName: report.datasetName,
+              bidsVersion: report.bidsVersion,
+              fileCount: report.fileCount,
+              imagingCount: report.imagingCount,
+              eegCount: report.eegCount ?? 0,
+              subjectCount: report.subjects.length,
+              subjects: report.subjects.slice(0, 30),
+              subjectsTruncated: report.subjects.length > 30,
+              modalities: report.modalities,
+              partialWorkspace: report.partialWorkspace,
+              findings: report.findings.slice(0, 25),
+              findingsTruncated: report.findings.length > 25,
+            };
+          } catch (error) {
+            return { success: false, error: errorMessage(error) };
+          }
+        },
+      },
+    },
+    {
+      name: "neurodesk_search_containers",
+      tool: {
+        metadata: { title: "Search Neurodesk Containers & Tools" },
+        description:
+          "Search Neurodesk's curated Boutiques neuroimaging tool descriptors (FSL, ANTs, niimath, dcm2niix, SynthStrip, etc.) and optionally the live CVMFS arm64 container catalog.",
+        inputSchema: makeAiJsonSchema<{
+          query?: string;
+          includeCatalog?: boolean;
+          limit?: number;
+        }>({
+          type: "object",
+          properties: {
+            query: {
+              type: "string",
+              description: "Optional search substring (e.g. `bet`, `flirt`, `niimath`, `ants`, `dcm2niix`). Leave empty to list curated tools.",
+            },
+            includeCatalog: {
+              type: "boolean",
+              description: "When true, also query the live CVMFS arm64 container catalog (may take a few seconds on first call).",
+            },
+            limit: {
+              type: "integer",
+              minimum: 1,
+              maximum: 40,
+              description: "Maximum matching items per list (default: 15, max: 40).",
+            },
+          },
+        }),
+        execute: async (args) => {
+          try {
+            const bridge = resolveBridge();
+            const query = typeof args?.query === "string" ? args.query : "";
+            const limit = clampInt(args?.limit, 15, 1, 40);
+            const descriptors = await bridge.loadToolDescriptors();
+            let catalog: CatalogTool[] | undefined;
+            let catalogError: string | undefined;
+            if (args?.includeCatalog === true) {
+              try {
+                catalog = await bridge.catalog();
+              } catch (err) {
+                catalogError = errorMessage(err);
+              }
+            }
+            const filtered = filterNeurodeskTools(descriptors, catalog, query, limit);
+            return {
+              success: true,
+              query,
+              selectedContainer: bridge.selectedContainer(),
+              ...filtered,
+              ...(catalogError ? { catalogError } : {}),
+            };
+          } catch (error) {
+            return { success: false, error: errorMessage(error) };
+          }
+        },
+      },
+    },
+    {
+      name: "neurodesk_get_tool_descriptor",
+      tool: {
+        metadata: { title: "Get Boutiques Tool Descriptor" },
+        description:
+          "Fetch the full CLI template, container image, and input parameter schema for a Neurodesk Boutiques tool descriptor by ID or name.",
+        inputSchema: makeAiJsonSchema<{ id: string }>({
+          type: "object",
+          properties: {
+            id: {
+              type: "string",
+              description: "Boutiques tool descriptor ID or name (e.g. `fsl-bet`, `fsl-flirt`, `niimath`, `dcm2niix`).",
+            },
+          },
+          required: ["id"],
+        }),
+        execute: async (args) => {
+          try {
+            const id = typeof args?.id === "string" ? args.id.trim() : "";
+            if (!id) {
+              return { success: false, error: "Provide a non-empty Boutiques tool descriptor `id`." };
+            }
+            const descriptors = await resolveBridge().loadToolDescriptors();
+            const needle = id.toLowerCase();
+            const match = descriptors.find(
+              (d) => (d.id ?? "").toLowerCase() === needle || d.name.toLowerCase() === needle,
+            );
+            if (!match) {
+              return {
+                success: false,
+                error: `Unknown Boutiques descriptor "${id}". Call neurodesk_search_containers to list available descriptors.`,
+              };
+            }
+            return {
+              success: true,
+              id: match.id ?? match.name,
+              name: match.name,
+              description: match.description,
+              containerImage: match["container-image"]?.image ?? "",
+              commandLine: match["command-line"],
+              inputs: match.inputs.map((inp) => ({
+                id: inp.id,
+                name: inp.name,
+                type: inp.type,
+                flag: inp["command-line-flag"],
+                optional: Boolean(inp.optional),
+                defaultValue: inp["default-value"],
+                description: inp.description,
+              })),
+            };
+          } catch (error) {
+            return { success: false, error: errorMessage(error) };
+          }
+        },
+      },
+    },
+    {
+      name: "neurodesk_open_in_niivue",
+      tool: {
+        metadata: { title: "Open Volume in NiiVue" },
+        description:
+          "Open a neuroimaging volume or mesh file under `/data` (e.g. `.nii`, `.nii.gz`, `.mz3`, `.gii`) directly in Neurodesk's embedded NiiVue 3D viewer.",
+        inputSchema: makeAiJsonSchema<{ path: string }>({
+          type: "object",
+          properties: {
+            path: {
+              type: "string",
+              description: "File path relative to `/data` (e.g. `mni152.nii.gz` or `derivatives/sub-01/brain.nii.gz`).",
+            },
+          },
+          required: ["path"],
+        }),
+        execute: async (args) => {
+          try {
+            const relPath = sanitizeWorkspaceRelPath(args?.path);
+            if (!relPath) {
+              return { success: false, error: "Invalid file path: must be a file relative to /data." };
+            }
+            const bridge = resolveBridge();
+            const stat = await bridge.stat(relPath).catch(() => undefined);
+            if (!stat || stat.dir) {
+              return { success: false, error: `File not found in /data: ${relPath}` };
+            }
+            if (hasCommand && !hasCommand("docmanager:open")) {
+              return { success: false, error: "Command docmanager:open is not registered." };
+            }
+            await executeCommand("docmanager:open", {
+              path: relPath,
+              factory: "NiiVue",
+            });
+            return { success: true, opened: `/data/${relPath}`, viewer: "NiiVue" };
+          } catch (error) {
+            return { success: false, error: errorMessage(error) };
+          }
+        },
+      },
+    },
+    {
+      name: "neurodesk_open_tool",
+      tool: {
+        metadata: { title: "Open Neurodesk Workbench" },
+        description:
+          "Open one of Neurodesk's built-in browser neuroimaging workbenches in JupyterLab (`qc-gallery`, `pipeline-builder`, `tool-forms`, `dicom-bids`, `cohort-workbench`, `webapps`).",
+        inputSchema: makeAiJsonSchema<{ tool: string }>({
+          type: "object",
+          properties: {
+            tool: {
+              type: "string",
+              enum: Object.keys(WORKBENCH_COMMANDS),
+              description: "Which Neurodesk workbench to open.",
+            },
+          },
+          required: ["tool"],
+        }),
+        execute: async (args) => {
+          try {
+            const key = typeof args?.tool === "string" ? args.tool.trim() : "";
+            const entry = Object.prototype.hasOwnProperty.call(WORKBENCH_COMMANDS, key)
+              ? WORKBENCH_COMMANDS[key]
+              : undefined;
+            if (!entry) {
+              return {
+                success: false,
+                error: `Unknown tool "${key}". Allowed values: ${Object.keys(WORKBENCH_COMMANDS).join(", ")}.`,
+              };
+            }
+            if (hasCommand && !hasCommand(entry.command)) {
+              return { success: false, error: `Command ${entry.command} is not registered.` };
+            }
+            await executeCommand(entry.command);
+            return { success: true, tool: key, label: entry.label };
+          } catch (error) {
+            return { success: false, error: errorMessage(error) };
+          }
+        },
+      },
+    },
+    {
+      name: "neurodesk_pin_container",
+      tool: {
+        metadata: { title: "Pin Container to Notebook" },
+        description:
+          "Pin a Neurodesk arm64 container tool, version, or exact build ID into a `.ipynb` notebook's `metadata.neurodesk` (or clear an existing pin) for reproducible execution.",
+        inputSchema: makeAiJsonSchema<{
+          path: string;
+          tool?: string;
+          version?: string;
+          build?: string;
+          clear?: boolean;
+        }>({
+          type: "object",
+          properties: {
+            path: {
+              type: "string",
+              description: "Path to the `.ipynb` notebook relative to `/data`.",
+            },
+            tool: {
+              type: "string",
+              description: "Container tool name (e.g. `fsl`, `niimath`, `ants`).",
+            },
+            version: {
+              type: "string",
+              description: "Optional container version (e.g. `6.0.7.16`).",
+            },
+            build: {
+              type: "string",
+              description: "Optional exact arm64 build ID (e.g. `fsl_arm64_6.0.7.16_20250101`).",
+            },
+            clear: {
+              type: "boolean",
+              description: "When true, remove the existing container pin from the notebook.",
+            },
+          },
+          required: ["path"],
+        }),
+        execute: async (args) => {
+          try {
+            const relPath = sanitizeWorkspaceRelPath(args?.path);
+            if (!relPath || !relPath.toLowerCase().endsWith(".ipynb")) {
+              return { success: false, error: "Notebook `path` must be a `.ipynb` file relative to /data." };
+            }
+            const bridge = resolveBridge();
+            if (bridge.isReadOnly(relPath)) {
+              const redirect = bridge.outputPathFor(relPath);
+              return {
+                success: false,
+                error: `Cannot pin metadata in read-only mounted path "${relPath}". Copy it to "${redirect.path}" first.`,
+              };
+            }
+            const stat = await bridge.stat(relPath).catch(() => undefined);
+            if (!stat || stat.dir) {
+              return { success: false, error: `Notebook not found in /data: ${relPath}` };
+            }
+            const clear = args?.clear === true;
+            const tool = typeof args?.tool === "string" ? args.tool.trim() : "";
+            const version = typeof args?.version === "string" ? args.version.trim() : "";
+            const build = typeof args?.build === "string" ? args.build.trim() : "";
+            if (!clear && !tool && !build) {
+              return {
+                success: false,
+                error: "Specify at least `tool` or `build` (or set `clear: true`).",
+              };
+            }
+            if (hasCommand && !hasCommand(CMD_PIN_NOTEBOOK_CONTAINER)) {
+              return { success: false, error: `Command ${CMD_PIN_NOTEBOOK_CONTAINER} is not registered.` };
+            }
+            const result = await executeCommand(
+              CMD_PIN_NOTEBOOK_CONTAINER,
+              clear
+                ? { path: relPath, clear: true }
+                : {
+                    path: relPath,
+                    ...(tool ? { tool } : {}),
+                    ...(version ? { version } : {}),
+                    ...(build ? { build } : {}),
+                  },
+            );
+            return {
+              success: true,
+              path: `/data/${relPath}`,
+              cleared: clear,
+              result: result ?? null,
+            };
+          } catch (error) {
+            return { success: false, error: errorMessage(error) };
+          }
+        },
+      },
+    },
+  ];
+}

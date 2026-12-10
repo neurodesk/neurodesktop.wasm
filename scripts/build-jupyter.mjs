@@ -28,6 +28,14 @@ const REQUIRED_DISABLED = [
   "@jupyterlab/services-extension:terminal-manager",
 ];
 
+const REQUIRED_FEDERATED = [
+  "@neurodesk/jupyterlite-extension",
+  "@jupyter-ai/agent-lite",
+  "@jupyter-ai/jupyternaut-lite",
+  "jupyterlab-chat-extension",
+  "jupyter-mcp-manager",
+];
+
 function newestMtime(paths) {
   let newest = 0;
   for (const p of paths) {
@@ -53,6 +61,7 @@ function isUpToDate() {
     join(outDir, "pypi", "ipyniivue-0.2.0-py3-none-any.whl"),
     join(outDir, "pypi", lmliteManifest.lmlite.filename),
     join(outDir, "pypi", "all.json"),
+    join(outDir, "jupyter-mcp-manager", "servers"),
     ...(lmliteManifest.pyodideWheels ?? []).map((w) => join(outDir, "pypi", w.filename)),
     join(outDir, "vendor", "transformers", "version.txt"),
     ...lmliteManifest.vendorFiles.map((f) => join(outDir, "vendor", "transformers", f.name)),
@@ -66,6 +75,7 @@ function isUpToDate() {
     join(jupyterDir, "tsconfig.json"),
     join(jupyterDir, "jupyter-lite.json"),
     join(jupyterDir, "jupyter_lite_config.json"),
+    join(jupyterDir, "overrides.json"),
     join(jupyterDir, "requirements.txt"),
     join(root, "src", "jupyter", "ipyniivue_shim.py"),
     join(root, "scripts", "build-jupyter.mjs"),
@@ -471,6 +481,13 @@ buildIpniivueWheel(existsSync(pythonBin) ? pythonBin : "python3");
 await stageLmliteAssets();
 patchCoincidentWaitAsync();
 
+// Static empty backend-server list for `jupyter-mcp-manager` so static hosting
+// (GitHub Pages / Vite) serves 200 OK instead of a 404 console error on startup,
+// while browser-configured MCP servers remain editable in Jupyternaut Settings.
+const mcpDir = join(outDir, "jupyter-mcp-manager");
+mkdirSync(mcpDir, { recursive: true });
+writeFileSync(join(mcpDir, "servers"), '{"mcp_servers":[]}\n', "utf8");
+
 const liteConfig = JSON.parse(readFileSync(join(outDir, "jupyter-lite.json"), "utf8"));
 const data = liteConfig["jupyter-config-data"] ?? {};
 if (data.terminalsAvailable !== true) {
@@ -483,8 +500,10 @@ for (const pluginId of REQUIRED_DISABLED) {
   }
 }
 const federated = Array.isArray(data.federated_extensions) ? data.federated_extensions : [];
-if (!federated.some((ext) => ext?.name === "@neurodesk/jupyterlite-extension")) {
-  throw new Error("Missing @neurodesk/jupyterlite-extension in built jupyter-lite.json");
+for (const extName of REQUIRED_FEDERATED) {
+  if (!federated.some((ext) => ext?.name === extName)) {
+    throw new Error(`Missing ${extName} in built jupyter-lite.json`);
+  }
 }
 
 console.log(`[build-jupyter] Built JupyterLite Lab into ${outDir}`);

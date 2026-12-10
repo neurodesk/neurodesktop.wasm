@@ -11,9 +11,9 @@
       "description": "Waves D-K, Wave Y & Wave AA (EEG, QC, NiiVue, Connectors, lmLite, Webapps, Cohort, ROI, Full Desktop UI, Containers lazy boot & Theme/First-Paint audit)"
     },
     "shard-c": {
-      "k": "test_phase4_waves_l_to_n or test_phase5_waves_o_to_q or test_phase9_wave_w or test_phase10_wave_x",
+      "k": "test_phase4_waves_l_to_n or test_phase5_waves_o_to_q or test_phase9_wave_w or test_phase10_wave_x or test_phase14_wave_ab",
       "run_isolation": false,
-      "description": "Waves L-Q, Wave W & Wave X (4D QC, DWI, Clusters, Channels, ERSP, Grand-Avg ERP, Pyodide cache, GUI app discovery, VS Code & Containers UI parity)"
+      "description": "Waves L-Q, Wave W, Wave X & Wave AB (4D QC, DWI, Clusters, Channels, ERSP, Grand-Avg ERP, Pyodide cache, GUI app discovery, VS Code/Containers UI parity & Jupyter AI Lite)"
     }
   }
 }

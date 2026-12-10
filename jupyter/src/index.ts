@@ -1,5 +1,6 @@
 import type { JupyterFrontEndPlugin } from "@jupyterlab/application";
 import type { ServiceManagerPlugin } from "@jupyterlab/services";
+import { neurodeskAiToolsPlugin } from "./ai-tools.ts";
 import { drivePlugin } from "./drive.ts";
 import { neurodeskCommandsPlugin } from "./frontend.ts";
 import { kernelClientPlugin, kernelPlugin } from "./kernel.ts";
@@ -43,6 +44,7 @@ const plugins: (ServiceManagerPlugin<unknown> | JupyterFrontEndPlugin<unknown>)[
   neurodeskCohortPlugin,
   neurodeskWebappsPlugin,
   neurodeskDisplayPlugin,
+  neurodeskAiToolsPlugin,
 ];
 
 export default plugins;
