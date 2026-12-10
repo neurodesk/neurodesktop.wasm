@@ -123,13 +123,24 @@ export class ContainerDownloads {
         }
       } else if (ev.state === "cancelled" || ev.state === "error") {
         if (!this.tasks.has(build) && this.status(build).remote) {
-          this.set(build, {
-            state: "idle",
-            done: 0,
-            total: 0,
-            error: "",
-            remote: false,
-          });
+          const activeStream = this.remote.get(build);
+          if (activeStream && this.status(build).mode === "stream") {
+            this.set(build, {
+              state: "complete",
+              done: 0,
+              total: activeStream.size,
+              error: "",
+              remote: false,
+            });
+          } else {
+            this.set(build, {
+              state: "idle",
+              done: 0,
+              total: 0,
+              error: "",
+              remote: false,
+            });
+          }
         }
       } else if (ev.state === "complete") {
         if (!this.tasks.has(build) && this.status(build).remote) {

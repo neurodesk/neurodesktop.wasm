@@ -417,7 +417,7 @@ export function setupApplicationLibrary(downloads: ContainerDownloads, openCache
     }
     window.clearTimeout(Number(notice.dataset.timer));
     if (content.tone) notice.dataset.tone = content.tone; else delete notice.dataset.tone;
-    if (content.progress) notice.dataset.progress = "1"; else delete notice.dataset.progress;
+    delete notice.dataset.offer;
     notice.setAttribute("aria-busy", String(Boolean(content.busy)));
     const children: Node[] = [element("p", { className: "notice-title" }, content.title)];
     if (content.body) children.push(element("p", { className: "notice-body" }, content.body));
@@ -464,7 +464,7 @@ export function setupApplicationLibrary(downloads: ContainerDownloads, openCache
     let content: NoticeContent;
     switch (status.state) {
       case "idle":
-        if (existing?.dataset.progress === "1") existing.remove();
+        if (existing && existing.dataset.offer !== "1") existing.remove();
         return;
       case "planning":
       case "downloading":
@@ -516,7 +516,7 @@ export function setupApplicationLibrary(downloads: ContainerDownloads, openCache
     const status = downloads.status(build);
     if (downloads.running(build) || status.state === "complete") return;
     offered.add(build);
-    showNotice("download", build, {
+    const notice = showNotice("download", build, {
       title: `${display(build)} is loading on demand`,
       body: "Use a compressed .simg archive to reduce individual file requests.",
       actions: [
@@ -524,6 +524,7 @@ export function setupApplicationLibrary(downloads: ContainerDownloads, openCache
         { label: "Not now", action: "dismiss", run: () => dismissOffer(build, true) },
       ],
     });
+    notice.dataset.offer = "1";
   }
 
   function updateOpener() {
@@ -535,13 +536,14 @@ export function setupApplicationLibrary(downloads: ContainerDownloads, openCache
   downloads.subscribe(status => {
     if (status.mode === "stream" && status.state === "complete" && !offered.has(status.build) && !dismissed.has(status.build)) {
       offered.add(status.build);
-      showNotice("download", status.build, {
+      const notice = showNotice("download", status.build, {
         title: `Streaming ${display(status.build)}`, body: "Only the needed archive ranges are fetched.",
         actions: [
           { label: "Save full archive", action: "download", primary: true, run: () => void downloads.start(status.build, "save", "S3") },
           { label: "Not now", action: "dismiss", run: () => dismissOffer(status.build, true) },
         ],
       });
+      notice.dataset.offer = "1";
     } else renderDownloadNotice(status, !status.remote && status.state === "planning");
     if (dialog.open && filter.value === "saved" && (status.state === "complete" || status.saved)) renderList();
     if (currentBuild()?.id === status.build) void renderDownload();

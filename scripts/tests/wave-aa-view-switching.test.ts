@@ -205,4 +205,49 @@ describe("Wave AA Track 2 — Stateful View Switching URL builder", () => {
       }
     }
   });
+
+  it("ArchiveLibrary read-only getters do not silently evict expired sibling saves without notifying Desktop", async () => {
+    if (typeof BroadcastChannel === "undefined") return;
+    const buildA = "niimath_arm64_3.0_20250701";
+    const buildB = "fsl_arm64_6.0.7_20250701";
+    const origNav = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+    // Simulate browser without navigator.locks.query().
+    Object.defineProperty(globalThis, "navigator", { configurable: true, value: {} });
+    const dl = new ContainerDownloads({ staleTimeoutMs: 45 });
+    const sender = new BroadcastChannel("neurodesk-archive-progress-v1");
+    try {
+      sender.postMessage({
+        v: 1,
+        sender: "tab-a",
+        opId: "op-a",
+        event: { build: buildA, state: "downloading", done: 10, total: 100 },
+      });
+      await new Promise((r) => setTimeout(r, 15));
+      assert.equal(dl.status(buildA).remote, true);
+
+      // Wait past staleTimeoutMs (45ms) but before the 100ms sweep fires, then read buildB's remote state.
+      await new Promise((r) => setTimeout(r, 55));
+      const internal = (dl as unknown as {
+        remoteObserver: {
+          remoteProgress: (b: string) => unknown;
+          isSavingRemotely: (b: string) => boolean;
+        };
+      }).remoteObserver;
+      assert.equal(internal.remoteProgress(buildB), undefined);
+      assert.equal(internal.isSavingRemotely(buildA), false);
+
+      // The sweep timer must still be alive and notify Desktop to clear buildA's remote flag.
+      await new Promise((r) => setTimeout(r, 150));
+      assert.equal(dl.status(buildA).remote, false);
+      assert.equal(dl.status(buildA).state, "idle");
+    } finally {
+      dl.dispose();
+      sender.close();
+      if (origNav) {
+        Object.defineProperty(globalThis, "navigator", origNav);
+      } else {
+        delete (globalThis as Record<string, unknown>).navigator;
+      }
+    }
+  });
 });

@@ -501,6 +501,8 @@ def run_smoke(
         asyncio.set_event_loop(None)
         if not stubborn_tasks:
             loop.close()
+    if stubborn_tasks:
+        raise RuntimeError("Smoke shutdown timed out waiting for pending tasks or async generators.")
 
 
 def main() -> int:

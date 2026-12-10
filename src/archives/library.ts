@@ -376,19 +376,25 @@ export class ArchiveLibrary {
   }
 
   isSavingRemotely(build: string): boolean {
-    if (!this.hasLockQuery()) this.evictExpiredRemote(false);
     const rec = this.remoteProgressMap.get(build);
-    return Boolean(
-      rec &&
-        (rec.progress.state === "starting" ||
-          rec.progress.state === "downloading" ||
-          rec.progress.state === "verifying"),
+    if (!rec) return false;
+    if (!this.hasLockQuery() && Date.now() - rec.updatedAt > this.remoteStaleMs) {
+      return false;
+    }
+    return (
+      rec.progress.state === "starting" ||
+      rec.progress.state === "downloading" ||
+      rec.progress.state === "verifying"
     );
   }
 
   remoteProgress(build: string): ArchiveSaveProgress | undefined {
-    if (!this.hasLockQuery()) this.evictExpiredRemote(false);
-    return this.remoteProgressMap.get(build)?.progress;
+    const rec = this.remoteProgressMap.get(build);
+    if (!rec) return undefined;
+    if (!this.hasLockQuery() && Date.now() - rec.updatedAt > this.remoteStaleMs) {
+      return undefined;
+    }
+    return rec.progress;
   }
 
   activeProgress(build: string): ArchiveSaveProgress | undefined {
