@@ -284,7 +284,7 @@ def test_20_wave_t_vscode_smoke(smoke: SmokeSession) -> None:
     try:
         page = vs_ctx.new_page()
         page.goto(f"{origin}/vscode.html?noboot=1", wait_until="domcontentloaded", timeout=60000)
-        page.locator(".monaco-workbench").first.wait_for(state="visible", timeout=45000)
+        page.locator(".monaco-workbench.vs-dark").first.wait_for(state="visible", timeout=45000)
         page.locator(".part.statusbar:has-text('VS Code')").first.wait_for(state="visible", timeout=20000)
         status_text = page.locator(".part.statusbar").first.inner_text(timeout=15000)
         assert "VS Code" in status_text, f"Expected Neurodesk VS Code status bar item, got: {status_text!r}"

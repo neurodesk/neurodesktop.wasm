@@ -205,6 +205,17 @@ def test_37_wave_aa_light_and_dark_theme_visual_audit(smoke: SmokeSession) -> No
         vsc.goto(f"{origin}/vscode.html?noboot=1", wait_until="domcontentloaded", timeout=60000)
         vsc.locator(".monaco-workbench").wait_for(state="visible", timeout=60000)
         vsc.locator(".statusbar-item", has_text="VS Code").first.wait_for(state="visible", timeout=20000)
+        # Wait for Default Dark Modern theme to finish painting (initial pre-theme render uses blue #007acc).
+        vsc.wait_for_function(
+            """() => {
+                const wb = document.querySelector('.monaco-workbench');
+                const sb = document.querySelector('.monaco-workbench .part.statusbar');
+                if (!wb?.classList.contains('vs-dark') || !sb) return false;
+                const m = /rgba?\\(\\s*(\\d+)\\s*,\\s*(\\d+)\\s*,\\s*(\\d+)/.exec(getComputedStyle(sb).backgroundColor || '');
+                return Boolean(m && Number(m[1]) <= 60 && Number(m[2]) <= 60 && Number(m[3]) <= 60);
+            }""",
+            timeout=15000,
+        )
         dark_vsc = vsc.evaluate(CONTRAST_HELPER_JS)
         assert dark_vsc["overflowX"] <= 2, f"vscode.html (dark) horizontal overflow: {dark_vsc}"
         assert dark_vsc["headerVisible"], f"vscode.html (dark) workbench not visible: {dark_vsc}"

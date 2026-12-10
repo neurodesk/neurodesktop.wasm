@@ -91,6 +91,21 @@ const settings = {
  * The workspace provider and terminal backend come from the page.
  */
 export async function startWorkbench(container: HTMLElement, files: WorkspaceProvider, terminals: ContainerTerminals): Promise<void> {
+  // Monaco's LifecycleService cancels pending startup/UI promises with CancellationError("Canceled")
+  // when the tab unloads mid-boot; swallow only that exact unload-time cancellation so tab close
+  // does not report a spurious unhandled rejection while keeping runtime errors strictly visible.
+  let unloading = false;
+  const markUnloading = () => {
+    unloading = true;
+  };
+  window.addEventListener("beforeunload", markUnloading);
+  window.addEventListener("pagehide", markUnloading);
+  window.addEventListener("unhandledrejection", (event) => {
+    const reason = event.reason as { name?: unknown; message?: unknown } | undefined;
+    if (unloading && reason?.name === "Canceled" && reason?.message === "Canceled") {
+      event.preventDefault();
+    }
+  });
   window.MonacoEnvironment = {
     getWorker: (_moduleId, label) => createWorkbenchWorker(label),
   };

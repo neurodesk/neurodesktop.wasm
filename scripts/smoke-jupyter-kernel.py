@@ -37,6 +37,10 @@ OVERALL_BUDGET_S = 480.0
 TEARDOWN_TIMEOUT_S = 15.0
 T = TypeVar("T")
 
+
+def _log(t0: float, msg: str) -> None:
+    print(f"[smoke-jupyter-kernel {time.monotonic() - t0:5.1f}s] {msg}", flush=True)
+
 NOTEBOOK_CELL_CODE = """\
 import os, shutil, struct, subprocess
 
@@ -187,12 +191,13 @@ async def run_smoke_async(
     container: str,
     budget_s: float = OVERALL_BUDGET_S,
     teardown_timeout: float = TEARDOWN_TIMEOUT_S,
+    t0: float | None = None,
 ) -> None:
-    t0 = time.monotonic()
-    overall_deadline = t0 + budget_s
+    start_ts = time.monotonic() if t0 is None else t0
+    overall_deadline = start_ts + budget_s
 
     def log(msg: str) -> None:
-        print(f"[smoke-jupyter-kernel {time.monotonic() - t0:5.1f}s] {msg}", flush=True)
+        _log(start_ts, msg)
 
     def step_deadline(cap_s: float) -> float:
         return min(overall_deadline, time.monotonic() + cap_s)
@@ -461,6 +466,7 @@ def run_smoke(
 ) -> None:
     """Runs `run_smoke_async` on a dedicated event loop with bounded task shutdown so
     cancellation-resistant tasks cannot hang `asyncio.run()` after a deadline expires."""
+    t0 = time.monotonic()
     loop = asyncio.new_event_loop()
     asyncio.set_event_loop(loop)
     stubborn_tasks = False
@@ -472,6 +478,7 @@ def run_smoke(
                 container=container,
                 budget_s=budget_s,
                 teardown_timeout=teardown_timeout,
+                t0=t0,
             )
         )
     finally:
@@ -502,7 +509,7 @@ def run_smoke(
             loop.close()
     if stubborn_tasks:
         raise RuntimeError("Smoke shutdown timed out waiting for pending tasks or async generators.")
-    log("PASS: real browser Jupyter neuroimaging kernel + NiiVue smoke succeeded with 0 errors.")
+    _log(t0, "PASS: real browser Jupyter neuroimaging kernel + NiiVue smoke succeeded with 0 errors.")
 
 
 def main() -> int:
