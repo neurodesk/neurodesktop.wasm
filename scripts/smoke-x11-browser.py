@@ -555,16 +555,23 @@ async def run_smoke_async(*, url: str | None, trace_dir: Path | None, container:
                 except Exception as exc:
                     teardown_errors.append(f"playwright.__aexit__ failed: {type(exc).__name__}: {exc}")
             if smoke_failed and teardown_errors:
-                log(f"Teardown warnings after smoke failure: {'; '.join(teardown_errors)}")
+                try:
+                    log(f"Teardown warnings after smoke failure: {'; '.join(teardown_errors)}")
+                except Exception:
+                    pass
     finally:
         if server is not None:
             try:
                 server.shutdown()
-            finally:
+            except Exception as exc:
+                teardown_errors.append(f"server.shutdown failed: {type(exc).__name__}: {exc}")
+            try:
                 server.server_close()
+            except Exception as exc:
+                teardown_errors.append(f"server.server_close failed: {type(exc).__name__}: {exc}")
 
     if teardown_errors:
-        raise RuntimeError(f"Playwright teardown failed: {'; '.join(teardown_errors)}")
+        raise RuntimeError(f"Smoke teardown failed: {'; '.join(teardown_errors)}")
     log("PASS: real browser X11 canvas smoke succeeded with 0 errors.")
 
 
