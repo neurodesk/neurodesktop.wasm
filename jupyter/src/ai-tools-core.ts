@@ -266,11 +266,24 @@ export const BLOCKED_META_COMMANDS: ReadonlySet<string> = new Set([
 ]);
 
 /**
- * Tight, explicitly audited allowlist of strictly read-only and UI-navigation
- * JupyterLab commands that the AI agent may invoke via `execute_command` without
- * requiring approval. Every mutating, file-writing, cell-editing, saving,
- * deleting, kernel-lifecycle, or code-executing command MUST be explicitly gated
- * in `commandsRequiringApproval` (and carry a verified per-toolCallId approval
+ * Read-only inspection commands that support a headless no-kernel path when
+ * `args.createWidget` is omitted or `false`, but open a document widget (which
+ * can start a kernel for `.ipynb` files) when `args.createWidget` is truthy.
+ */
+export const HEADLESS_INSPECTION_COMMANDS: ReadonlySet<string> = new Set([
+  "jupyterlab-ai-commands:get-file-info",
+  "jupyterlab-ai-commands:get-notebook-info",
+  "jupyterlab-ai-commands:get-notebook-content",
+  "jupyterlab-ai-commands:get-cell-info",
+]);
+
+/**
+ * Tight, explicitly audited allowlist of strictly read-only, no-kernel, and
+ * UI-navigation JupyterLab commands that the AI agent may invoke via
+ * `execute_command` without requiring approval. Every document-opening,
+ * mutating, file-writing, cell-editing, saving, deleting, kernel-lifecycle,
+ * or code-executing command MUST be explicitly gated in
+ * `commandsRequiringApproval` (and carry a verified per-toolCallId approval
  * proof at execution time), or it is denied by default.
  */
 export const SAFE_AUTO_APPROVE_COMMANDS: ReadonlySet<string> = new Set([
@@ -282,8 +295,6 @@ export const SAFE_AUTO_APPROVE_COMMANDS: ReadonlySet<string> = new Set([
   "jupyterlab-ai-commands:list-kernels",
   "jupyterlab-ai-commands:list-kernelspecs",
   "jupyterlab-ai-commands:navigate-to-directory",
-  "jupyterlab-ai-commands:open-file",
-  "docmanager:open",
   "filebrowser:refresh",
   CMD_OPEN_QC_GALLERY,
   CMD_OPEN_PIPELINE_BUILDER,
@@ -428,10 +439,19 @@ export interface AgentCommandPolicyOptions {
   callInput?: unknown;
 }
 
+function requestsWidgetCreation(callInput: unknown): boolean {
+  if (!callInput || typeof callInput !== "object") return false;
+  const args = (callInput as { args?: unknown }).args;
+  if (!args || typeof args !== "object") return false;
+  return Boolean((args as { createWidget?: unknown }).createWidget);
+}
+
 /**
  * Default-deny policy for Jupyternaut's generic `execute_command` tool:
  * - Meta-command dispatchers are unconditionally blocked.
- * - Audited safe commands in `SAFE_AUTO_APPROVE_COMMANDS` are allowed.
+ * - Audited strictly read-only / no-kernel commands in `SAFE_AUTO_APPROVE_COMMANDS`
+ *   are allowed (with `HEADLESS_INSPECTION_COMMANDS` constrained to `createWidget`
+ *   omitted/falsy so they never open a notebook widget or start a kernel).
  * - Any other command is allowed ONLY when listed in `commandsRequiringApproval`
  *   and (at execution time) paired with a verified user approval bound to the
  *   unique `toolCallId`, `toolName`, and exact `input`.
@@ -452,6 +472,27 @@ export function evaluateAgentCommandPolicy(
     };
   }
   if (SAFE_AUTO_APPROVE_COMMANDS.has(id)) {
+    if (HEADLESS_INSPECTION_COMMANDS.has(id) && requestsWidgetCreation(policyOptions.callInput)) {
+      if (!commandsRequiringApproval.includes(id)) {
+        return {
+          allowed: false,
+          reason: `Command '${id}' with createWidget enabled can open a notebook widget and start a kernel; omit createWidget (or set createWidget: false) for headless read-only inspection.`,
+        };
+      }
+      if (
+        policyOptions.requireApprovalProof &&
+        !hasVerifiedToolCallApproval(
+          policyOptions.callOptions,
+          policyOptions.toolName ?? "execute_command",
+          policyOptions.callInput,
+        )
+      ) {
+        return {
+          allowed: false,
+          reason: `Command '${id}' with createWidget enabled requires verified user approval for this tool call before execution.`,
+        };
+      }
+    }
     return { allowed: true };
   }
   if (!commandsRequiringApproval.includes(id)) {

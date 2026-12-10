@@ -523,6 +523,8 @@ describe("Wave AB — Packaging and approval-gate config invariants", () => {
       "jupyterlab-ai-commands:delete-file",
       "jupyterlab-ai-commands:start-kernel",
       "jupyterlab-ai-commands:shutdown-kernel",
+      "jupyterlab-ai-commands:open-file",
+      "docmanager:open",
       "docmanager:delete-file",
       // Neurodesk side-effect commands
       "neurodesk:git-clone",
@@ -617,9 +619,39 @@ describe("Wave AB — Packaging and approval-gate config invariants", () => {
       "jupyterlab-ai-commands:delete-file",
       "jupyterlab-ai-commands:start-kernel",
       "jupyterlab-ai-commands:shutdown-kernel",
+      "jupyterlab-ai-commands:open-file",
+      "docmanager:open",
       "jupyterlab-ai-commands:execute-in-kernel",
     ]) {
       assert.equal(SAFE_AUTO_APPROVE_COMMANDS.has(forbidden), false, `${forbidden} must not be auto-approved`);
+    }
+
+    // Headless inspection commands are auto-approved only when createWidget is omitted/falsy.
+    for (const inspectCmd of [
+      "jupyterlab-ai-commands:get-file-info",
+      "jupyterlab-ai-commands:get-notebook-info",
+      "jupyterlab-ai-commands:get-notebook-content",
+      "jupyterlab-ai-commands:get-cell-info",
+    ]) {
+      assert.equal(
+        evaluateAgentCommandPolicy(inspectCmd, [], { callInput: { commandId: inspectCmd, args: { notebookPath: "a.ipynb" } } }).allowed,
+        true,
+        `${inspectCmd} headless call should be allowed`,
+      );
+      assert.equal(
+        evaluateAgentCommandPolicy(inspectCmd, [], {
+          callInput: { commandId: inspectCmd, args: { notebookPath: "a.ipynb", createWidget: false } },
+        }).allowed,
+        true,
+        `${inspectCmd} with createWidget: false should be allowed`,
+      );
+      assert.equal(
+        evaluateAgentCommandPolicy(inspectCmd, [], {
+          callInput: { commandId: inspectCmd, args: { notebookPath: "a.ipynb", createWidget: true } },
+        }).allowed,
+        false,
+        `${inspectCmd} with createWidget: true must be blocked`,
+      );
     }
 
     // Unlisted commands and padded command IDs fail closed unless explicitly gated.
