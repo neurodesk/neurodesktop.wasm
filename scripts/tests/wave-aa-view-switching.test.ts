@@ -31,12 +31,21 @@ function waitForStatus(
   });
 }
 
-function flushBroadcastChannel(sender: BroadcastChannel, channelName: string): Promise<void> {
-  return new Promise((resolve) => {
+function flushBroadcastChannel(
+  sender: BroadcastChannel,
+  channelName: string,
+  timeoutMs = 1500,
+): Promise<void> {
+  return new Promise((resolve, reject) => {
     const token = `flush-${Math.random().toString(36).slice(2)}`;
     const rx = new BroadcastChannel(channelName);
+    const timer = setTimeout(() => {
+      rx.close();
+      reject(new Error(`Timed out after ${timeoutMs}ms flushing BroadcastChannel ${channelName}`));
+    }, timeoutMs);
     rx.onmessage = (ev) => {
       if ((ev.data as { _flush?: string } | undefined)?._flush === token) {
+        clearTimeout(timer);
         rx.close();
         resolve();
       }
@@ -133,7 +142,20 @@ describe("Wave AA Track 2 — Stateful View Switching URL builder", () => {
   it("ContainerDownloads mirrors sibling progress and clears immediately on explicit cancel", async () => {
     if (typeof BroadcastChannel === "undefined") return;
     const build = "niimath_arm64_1.0_20250101";
-    // Long stale timeout ensures expiry cannot satisfy the explicit-cancellation check.
+    const origNav = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+    // Keep the exclusive lock held throughout so neither time-based expiry nor lock
+    // reconciliation can clear the remote save; only the explicit `cancelled` broadcast can.
+    Object.defineProperty(globalThis, "navigator", {
+      configurable: true,
+      value: {
+        locks: {
+          query: async () => ({
+            held: [{ name: `neurodesk-archive:${build}`, mode: "exclusive" }],
+            pending: [],
+          }),
+        },
+      },
+    });
     const dl = new ContainerDownloads({ staleTimeoutMs: 60_000 });
     const sender = new BroadcastChannel("neurodesk-archive-progress-v1");
     try {
@@ -153,7 +175,7 @@ describe("Wave AA Track 2 — Stateful View Switching URL builder", () => {
       assert.equal(dl.status(build).remote, true);
       assert.equal(dl.status(build).done, 10);
 
-      // Explicit sibling cancellation returns to idle immediately (long before 60s expiry).
+      // Explicit sibling cancellation returns to idle immediately even while lock query reports held.
       const gotCancelled = waitForStatus(
         dl,
         build,
@@ -171,6 +193,11 @@ describe("Wave AA Track 2 — Stateful View Switching URL builder", () => {
     } finally {
       dl.dispose();
       sender.close();
+      if (origNav) {
+        Object.defineProperty(globalThis, "navigator", origNav);
+      } else {
+        delete (globalThis as Record<string, unknown>).navigator;
+      }
     }
   });
 
@@ -197,8 +224,7 @@ describe("Wave AA Track 2 — Stateful View Switching URL builder", () => {
         opId: "op-2",
         event: { build, state: "downloading", done: 50, total: 100 },
       });
-      await gotDownloading;
-      await gotExpired;
+      await Promise.all([gotDownloading, gotExpired]);
       assert.equal(dl.status(build).state, "idle");
       assert.equal(dl.status(build).remote, false);
     } finally {
