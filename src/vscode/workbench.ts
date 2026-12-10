@@ -91,31 +91,21 @@ const settings = {
  * The workspace provider and terminal backend come from the page.
  */
 export async function startWorkbench(container: HTMLElement, files: WorkspaceProvider, terminals: ContainerTerminals): Promise<void> {
-  // Monaco's LifecycleService cancels pending startup/UI promises with CancellationError("Canceled")
-  // when the tab unloads mid-boot; swallow only that exact unload-time cancellation so tab close
-  // does not report a spurious unhandled rejection while keeping runtime errors strictly visible.
-  let committedUnload = false;
-  let beforeUnloadPending = false;
-  let beforeUnloadResetTimer: number | undefined;
-  window.addEventListener("beforeunload", () => {
-    beforeUnloadPending = true;
-    if (beforeUnloadResetTimer !== undefined) window.clearTimeout(beforeUnloadResetTimer);
-    // Timers resume only if the browser/user vetoes the unload prompt; clear immediately then.
-    beforeUnloadResetTimer = window.setTimeout(() => {
-      beforeUnloadPending = false;
-      beforeUnloadResetTimer = undefined;
-    }, 0);
-  });
+  // Monaco's BrowserLifecycleService cancels pending workbench promises with CancellationError("Canceled")
+  // inside `onUnload()`. Register `pagehide` BEFORE `initialize()` so it runs before Monaco's `pagehide`
+  // handler (covering committed unloads after a vetoed prompt or during boot), and register `beforeunload`
+  // AFTER `initialize()` so it runs after Monaco's `beforeunload` handler and only sets `unloading` when
+  // `!event.defaultPrevented` (meaning Monaco actually called `onUnload()` rather than vetoing).
+  let unloading = false;
   window.addEventListener("pagehide", () => {
-    committedUnload = true;
+    unloading = true;
   });
   window.addEventListener("pageshow", () => {
-    committedUnload = false;
-    beforeUnloadPending = false;
+    unloading = false;
   });
   window.addEventListener("unhandledrejection", (event) => {
     const reason = event.reason as { name?: unknown; message?: unknown } | undefined;
-    if ((committedUnload || beforeUnloadPending) && reason?.name === "Canceled" && reason?.message === "Canceled") {
+    if (unloading && reason?.name === "Canceled" && reason?.message === "Canceled") {
       event.preventDefault();
     }
   });
@@ -162,4 +152,9 @@ export async function startWorkbench(container: HTMLElement, files: WorkspacePro
     ...getWorkbenchServiceOverride(),
     ...getQuickAccessServiceOverride({ isKeybindingConfigurationVisible: () => true, shouldUseGlobalPicker: () => true }),
   }, container, options, { userHome: vscode.Uri.file("/data") });
+  window.addEventListener("beforeunload", (event) => {
+    if (!event.defaultPrevented) {
+      unloading = true;
+    }
+  });
 }
