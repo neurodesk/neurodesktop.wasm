@@ -824,6 +824,110 @@ describe("Wave Z Track 2 — zero-waste archive adoption, resume, and cross-tab 
     }
   });
 
+  it("Round 6: queued starting + cancelled from a third tab finishes each lock check FIFO and leaves no phantom save", async () => {
+    const build = "niimath_1.0_arm64_20250114";
+    const lockQueryGate = deferred<{ held: Array<{ name: string; mode: string }>; pending: [] }>();
+    let queryCalls = 0;
+    const prevNav = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+    Object.defineProperty(globalThis, "navigator", {
+      configurable: true,
+      writable: true,
+      value: {
+        locks: {
+          async query() {
+            queryCalls++;
+            if (queryCalls === 1) return lockQueryGate.promise;
+            return { held: [], pending: [] };
+          },
+        },
+      },
+    });
+
+    const libObserver = new ArchiveLibrary(undefined, { remoteStaleMs: 25 });
+    const seenStates: string[] = [];
+    const unsub = libObserver.subscribe((ev) => {
+      if (ev.build === build) seenStates.push(ev.state);
+    });
+    const bc = new BroadcastChannel("neurodesk-archive-progress-v1");
+    try {
+      // 1. Tab A publishes progress that goes stale (< 100ms sweep).
+      bc.postMessage({
+        v: 1,
+        sender: "tab-a",
+        opId: "op-a",
+        event: { build, done: 10, total: 100, state: "downloading" },
+      });
+      for (let i = 0; i < 20 && !libObserver.isSavingRemotely(build); i++) {
+        await new Promise((r) => setTimeout(r, 3));
+      }
+      await new Promise((r) => setTimeout(r, 30));
+
+      // 2. Tab B sends "starting" -> enters deferred locks.query().
+      bc.postMessage({
+        v: 1,
+        sender: "tab-b",
+        opId: "op-b",
+        event: { build, done: 0, total: 0, state: "starting" },
+      });
+      for (let i = 0; i < 20 && queryCalls === 0; i++) {
+        await new Promise((r) => setTimeout(r, 3));
+      }
+      assert.equal(queryCalls, 1);
+
+      // 3. While Tab B's lock query is pending, Tab A publishes newer progress (epoch -> 1)
+      // that then goes stale, and Tab C queues "starting" followed by "cancelled".
+      bc.postMessage({
+        v: 1,
+        sender: "tab-a",
+        opId: "op-a",
+        event: { build, done: 20, total: 100, state: "downloading" },
+      });
+      for (let i = 0; i < 20 && libObserver.remoteProgress(build)?.done !== 20; i++) {
+        await new Promise((r) => setTimeout(r, 3));
+      }
+      await new Promise((r) => setTimeout(r, 30));
+
+      bc.postMessage({
+        v: 1,
+        sender: "tab-c",
+        opId: "op-c",
+        event: { build, done: 0, total: 0, state: "starting" },
+      });
+      bc.postMessage({
+        v: 1,
+        sender: "tab-c",
+        opId: "op-c",
+        event: { build, done: 0, total: 0, state: "cancelled" },
+      });
+      await new Promise((r) => setTimeout(r, 10));
+      assert.equal(queryCalls, 1, "periodic sweep must not have raced before releasing lockQueryGate");
+      assert.equal(libObserver.remoteProgress(build)?.done, 20, "Tab A record must still be in map");
+
+      // 4. Release Tab B's deferred query -> queue drains FIFO: B dropped (stale epoch),
+      // C's starting runs lock check and installs C, then C's cancelled sees sameOwner=C and clears it!
+      lockQueryGate.resolve({ held: [], pending: [] });
+      for (let i = 0; i < 30 && libObserver.isSavingRemotely(build); i++) {
+        await new Promise((r) => setTimeout(r, 5));
+      }
+
+      assert.equal(
+        libObserver.isSavingRemotely(build),
+        false,
+        "C's queued cancellation must clear C's queued starting instead of leaving a phantom save",
+      );
+      assert.equal(libObserver.remoteProgress(build), undefined);
+      assert.ok(seenStates.includes("starting"), `expected C's starting to install, got ${JSON.stringify(seenStates)}`);
+      assert.ok(seenStates.includes("cancelled"), `expected C's cancellation to fire, got ${JSON.stringify(seenStates)}`);
+    } finally {
+      lockQueryGate.resolve({ held: [], pending: [] });
+      bc.close();
+      unsub();
+      libObserver.dispose();
+      if (prevNav) Object.defineProperty(globalThis, "navigator", prevNav);
+      else delete (globalThis as Record<string, unknown>).navigator;
+    }
+  });
+
   it("Round 2: ArchiveLibrary protects replacement saves in finally, isolates competing sender errors, and expires stale remote saves", async () => {
     const root = new MemDir("archives");
     const storage = new ArchiveStorage(root.asDirectoryHandle());

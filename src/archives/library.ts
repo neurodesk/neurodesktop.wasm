@@ -205,94 +205,61 @@ export class ArchiveLibrary {
     });
   }
 
-  private enqueueConflictCheck(
-    build: string,
-    expectedExisting: RemoteSaveRecord,
-    msg: ValidBroadcastEnvelope,
-    capturedEpoch: number,
-  ): void {
-    this.chainConflictWork(build, async () => {
-      if ((this.remoteEpoch.get(build) ?? 0) !== capturedEpoch) return;
-      const current = this.remoteProgressMap.get(build);
-      if (current !== expectedExisting) return;
-      if (Date.now() - current.updatedAt <= this.remoteStaleMs) return;
-
-      const held = await this.isLockHeldExclusively(build);
-      if (this.disposed) return;
-      if ((this.remoteEpoch.get(build) ?? 0) !== capturedEpoch) return;
-      if (this.remoteProgressMap.get(build) !== expectedExisting) return;
-      if (held === true) {
-        // Original sender still holds the exclusive lock (heartbeat was merely throttled):
-        // refresh the record and ignore the competing sender's "starting" or terminal event.
-        expectedExisting.updatedAt = Date.now();
-        return;
-      }
-
-      // Exclusive lock is not held (or locks.query failed): existing record is dead.
-      const incoming: ArchiveSaveProgress = { ...msg.event, remote: true };
-      if (isTerminalState(incoming.state)) {
+  private commitRemoteMessage(msg: ValidBroadcastEnvelope): void {
+    const incoming: ArchiveSaveProgress = { ...msg.event, remote: true };
+    const build = incoming.build;
+    if (isTerminalState(incoming.state)) {
+      if (this.remoteProgressMap.has(build)) {
         this.remoteProgressMap.delete(build);
         if (this.remoteProgressMap.size === 0) this.stopStaleSweep();
-      } else {
-        this.remoteProgressMap.set(build, {
-          progress: incoming,
-          sender: msg.sender,
-          opId: msg.opId,
-          updatedAt: Date.now(),
-        });
-        this.ensureStaleSweep();
       }
-      this.notifyListeners(incoming);
-    });
+    } else {
+      this.remoteProgressMap.set(build, {
+        progress: incoming,
+        sender: msg.sender,
+        opId: msg.opId,
+        updatedAt: Date.now(),
+      });
+      this.ensureStaleSweep();
+    }
+    this.notifyListeners(incoming);
   }
 
-  private applyRemoteMessage(msg: ValidBroadcastEnvelope, capturedEpoch: number): void {
+  private async applyRemoteMessageQueued(
+    msg: ValidBroadcastEnvelope,
+    capturedEpoch: number,
+  ): Promise<void> {
     if (this.disposed) return;
-    const incoming: ArchiveSaveProgress = { ...msg.event, remote: true };
-    const now = Date.now();
-    const existing = this.remoteProgressMap.get(incoming.build);
+    const build = msg.event.build;
+    if ((this.remoteEpoch.get(build) ?? 0) !== capturedEpoch) return;
+
+    const existing = this.remoteProgressMap.get(build);
     const sameOwner =
       existing !== undefined && existing.sender === msg.sender && existing.opId === msg.opId;
-    const existingFresh = existing !== undefined && now - existing.updatedAt <= this.remoteStaleMs;
+    const needsLockCheck =
+      existing !== undefined &&
+      !sameOwner &&
+      (isTerminalState(msg.event.state) || msg.event.state === "starting");
 
-    if (isTerminalState(incoming.state)) {
-      // Never let a competing tab's lock-contention error or cancellation clear an
-      // active remote save owned by a different sender/operation. When the heartbeat
-      // timestamp is stale, verify Web Lock ownership before clearing the record.
-      if (existing && !sameOwner) {
-        if (existingFresh) return;
-        if (this.hasLockQuery()) {
-          this.enqueueConflictCheck(incoming.build, existing, msg, capturedEpoch);
+    if (needsLockCheck) {
+      if (Date.now() - existing.updatedAt <= this.remoteStaleMs) return;
+      if (this.hasLockQuery()) {
+        // Complete the lock ownership check in-line before the per-build queue advances to
+        // any subsequent message (e.g., C's "starting" followed by C's "cancelled").
+        const held = await this.isLockHeldExclusively(build);
+        if (this.disposed) return;
+        if ((this.remoteEpoch.get(build) ?? 0) !== capturedEpoch) return;
+        if (this.remoteProgressMap.get(build) !== existing) return;
+        if (held === true) {
+          // Original sender still holds the exclusive lock (heartbeat was merely throttled):
+          // refresh the record and ignore the competing sender's "starting" or terminal event.
+          existing.updatedAt = Date.now();
           return;
         }
       }
-      if (existing) {
-        this.remoteProgressMap.delete(incoming.build);
-        if (this.remoteProgressMap.size === 0) this.stopStaleSweep();
-      }
-      this.notifyListeners(incoming);
-      return;
     }
 
-    // Active (non-terminal) remote progress. If another owner is already recorded for this
-    // build, ignore (or verify lock ownership before accepting) a competing tab's transient
-    // "starting" message so it cannot hijack ownership while the original lock holder runs.
-    if (existing && !sameOwner && incoming.state === "starting") {
-      if (existingFresh) return;
-      if (this.hasLockQuery()) {
-        this.enqueueConflictCheck(incoming.build, existing, msg, capturedEpoch);
-        return;
-      }
-    }
-
-    this.remoteProgressMap.set(incoming.build, {
-      progress: incoming,
-      sender: msg.sender,
-      opId: msg.opId,
-      updatedAt: now,
-    });
-    this.ensureStaleSweep();
-    this.notifyListeners(incoming);
+    this.commitRemoteMessage(msg);
   }
 
   private ensureChannel(): void {
@@ -332,20 +299,27 @@ export class ArchiveLibrary {
           // an in-flight lock query (e.g., a third tab's stale "starting" followed immediately
           // by its own "downloading" and "complete") are discarded rather than resurrecting
           // an already-completed save.
-          const epoch = this.bumpRemoteEpoch(build);
-          this.applyRemoteMessage(msg, epoch);
+          this.bumpRemoteEpoch(build);
+          this.commitRemoteMessage(msg);
           return;
         }
 
+        // Fast synchronous path when no conflict queue is active for this build and no
+        // async lock ownership verification is required.
         const capturedEpoch = this.remoteEpoch.get(build) ?? 0;
-        if (this.pendingConflictChecks.has(build)) {
-          this.chainConflictWork(build, () => {
-            if ((this.remoteEpoch.get(build) ?? 0) !== capturedEpoch) return;
-            this.applyRemoteMessage(msg, capturedEpoch);
-          });
-          return;
+        if (!this.pendingConflictChecks.has(build)) {
+          if (existing && Date.now() - existing.updatedAt <= this.remoteStaleMs) {
+            return;
+          }
+          if (!existing || !this.hasLockQuery()) {
+            this.commitRemoteMessage(msg);
+            return;
+          }
         }
-        this.applyRemoteMessage(msg, capturedEpoch);
+
+        // Serialize competing non-authoritative messages strictly FIFO so each message
+        // finishes its lock check and state update before the next queued message runs.
+        this.chainConflictWork(build, () => this.applyRemoteMessageQueued(msg, capturedEpoch));
       };
       (ch as unknown as { unref?: () => void }).unref?.();
       this.channel = ch;
