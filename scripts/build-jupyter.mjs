@@ -44,6 +44,7 @@ const REQUIRED_APPROVAL_OVERRIDES = [
   "jupyterlab-ai-commands:execute-in-kernel",
   "jupyterlab-ai-commands:delete-file",
   "jupyterlab-ai-commands:delete-cell",
+  "jupyterlab-ai-commands:set-file-content",
   "docmanager:delete-file",
   "console:inject",
   "fileeditor:run-all",

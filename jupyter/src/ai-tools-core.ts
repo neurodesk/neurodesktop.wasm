@@ -286,7 +286,6 @@ export const SAFE_AUTO_APPROVE_COMMANDS: ReadonlySet<string> = new Set([
   "jupyterlab-ai-commands:create-notebook",
   "jupyterlab-ai-commands:add-cell",
   "jupyterlab-ai-commands:set-cell-content",
-  "jupyterlab-ai-commands:set-file-content",
   "jupyterlab-ai-commands:save-notebook",
   "jupyterlab-ai-commands:copy-file",
   "jupyterlab-ai-commands:start-kernel",
@@ -305,15 +304,46 @@ export type AgentCommandPolicyResult =
   | { allowed: true }
   | { allowed: false; reason: string };
 
+function deepValueEqual(a: unknown, b: unknown, depth = 0): boolean {
+  if (Object.is(a, b)) return true;
+  if (depth > 20 || a === null || b === null || typeof a !== "object" || typeof b !== "object") {
+    return false;
+  }
+  if (Array.isArray(a) || Array.isArray(b)) {
+    if (!Array.isArray(a) || !Array.isArray(b) || a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i++) {
+      if (!deepValueEqual(a[i], b[i], depth + 1)) return false;
+    }
+    return true;
+  }
+  const objA = a as Record<string, unknown>;
+  const objB = b as Record<string, unknown>;
+  const keysA = Object.keys(objA).filter((k) => objA[k] !== undefined);
+  const keysB = Object.keys(objB).filter((k) => objB[k] !== undefined);
+  if (keysA.length !== keysB.length) return false;
+  for (const key of keysA) {
+    if (!Object.prototype.hasOwnProperty.call(objB, key)) return false;
+    if (!deepValueEqual(objA[key], objB[key], depth + 1)) return false;
+  }
+  return true;
+}
+
 /**
- * Verifies that Vercel AI SDK / Jupyternaut recorded an explicit user approval
- * (`tool-approval-request` in an assistant message paired with a trailing
- * `tool-approval-response` with `approved: true`) for THIS exact `toolCallId`.
- * Binds execution to the approval decision for that tool call, eliminating
- * TOCTOU races if `commandsRequiringApproval` changes or finishes loading
- * between Jupyternaut's approval check and tool execution.
+ * Verifies that Vercel AI SDK / Jupyternaut recorded an unambiguous, unconsumed
+ * user approval bound to THIS exact `toolCallId`, `toolName`, and `input`:
+ * - Exactly ONE `tool-call` with `toolCallId` exists in `messages` (rejects
+ *   provider-reused duplicate `toolCallId`s) and its `toolName` + `input` deep-equal
+ *   the call being executed.
+ * - Exactly ONE `tool-approval-request` exists for `toolCallId`.
+ * - No `tool-result` has already been recorded for `toolCallId`.
+ * - Exactly ONE `tool-approval-response` for that `approvalId` appears in the
+ *   trailing `tool` message, with `approved === true`.
  */
-export function hasVerifiedToolCallApproval(options: unknown): boolean {
+export function hasVerifiedToolCallApproval(
+  options: unknown,
+  expectedToolName: string,
+  expectedInput: unknown,
+): boolean {
   if (!options || typeof options !== "object") return false;
   const { toolCallId, messages } = options as { toolCallId?: unknown; messages?: unknown };
   if (typeof toolCallId !== "string" || !toolCallId || !Array.isArray(messages) || messages.length === 0) {
@@ -324,47 +354,85 @@ export function hasVerifiedToolCallApproval(options: unknown): boolean {
   const lastMsg = last as { role?: unknown; content?: unknown };
   if (lastMsg.role !== "tool" || !Array.isArray(lastMsg.content)) return false;
 
-  const approvalIds = new Set<string>();
+  let matchedToolCall: { toolName?: unknown; input?: unknown } | null = null;
+  let toolCallCount = 0;
+  let matchedApprovalId: string | null = null;
+  let approvalRequestCount = 0;
+
   for (const msg of messages) {
     if (!msg || typeof msg !== "object") continue;
     const { role, content } = msg as { role?: unknown; content?: unknown };
-    if (role !== "assistant" || !Array.isArray(content)) continue;
-    for (const part of content) {
-      if (
-        part &&
-        typeof part === "object" &&
-        (part as { type?: unknown }).type === "tool-approval-request" &&
-        (part as { toolCallId?: unknown }).toolCallId === toolCallId &&
-        typeof (part as { approvalId?: unknown }).approvalId === "string"
-      ) {
-        approvalIds.add((part as { approvalId: string }).approvalId);
+    if (!Array.isArray(content)) continue;
+
+    if (role === "assistant") {
+      for (const part of content) {
+        if (!part || typeof part !== "object") continue;
+        const p = part as {
+          type?: unknown;
+          toolCallId?: unknown;
+          toolName?: unknown;
+          input?: unknown;
+          approvalId?: unknown;
+        };
+        if (p.type === "tool-call" && p.toolCallId === toolCallId) {
+          toolCallCount++;
+          matchedToolCall = p;
+        } else if (
+          p.type === "tool-approval-request" &&
+          p.toolCallId === toolCallId &&
+          typeof p.approvalId === "string" &&
+          p.approvalId
+        ) {
+          approvalRequestCount++;
+          matchedApprovalId = p.approvalId;
+        }
+      }
+    } else if (role === "tool") {
+      for (const part of content) {
+        if (
+          part &&
+          typeof part === "object" &&
+          (part as { type?: unknown }).type === "tool-result" &&
+          (part as { toolCallId?: unknown }).toolCallId === toolCallId
+        ) {
+          return false;
+        }
       }
     }
   }
-  if (approvalIds.size === 0) return false;
 
+  if (toolCallCount !== 1 || !matchedToolCall) return false;
+  if (matchedToolCall.toolName !== expectedToolName) return false;
+  if (!deepValueEqual(matchedToolCall.input, expectedInput)) return false;
+  if (approvalRequestCount !== 1 || !matchedApprovalId) return false;
+
+  let approvalResponseCount = 0;
+  let allApproved = true;
   for (const part of lastMsg.content) {
     if (
       part &&
       typeof part === "object" &&
       (part as { type?: unknown }).type === "tool-approval-response" &&
-      (part as { approved?: unknown }).approved === true &&
-      typeof (part as { approvalId?: unknown }).approvalId === "string" &&
-      approvalIds.has((part as { approvalId: string }).approvalId)
+      (part as { approvalId?: unknown }).approvalId === matchedApprovalId
     ) {
-      return true;
+      approvalResponseCount++;
+      if ((part as { approved?: unknown }).approved !== true) {
+        allApproved = false;
+      }
     }
   }
-  return false;
+  return approvalResponseCount === 1 && allApproved;
 }
 
 export interface AgentCommandPolicyOptions {
   /**
    * When true (execution time), any non-allowlisted command MUST ALSO carry
-   * a verified per-`toolCallId` user approval in `callOptions.messages`.
+   * a verified per-`toolCallId` user approval bound to `toolName` and `callInput`.
    */
   requireApprovalProof?: boolean;
   callOptions?: unknown;
+  toolName?: string;
+  callInput?: unknown;
 }
 
 /**
@@ -372,7 +440,8 @@ export interface AgentCommandPolicyOptions {
  * - Meta-command dispatchers are unconditionally blocked.
  * - Audited safe commands in `SAFE_AUTO_APPROVE_COMMANDS` are allowed.
  * - Any other command is allowed ONLY when listed in `commandsRequiringApproval`
- *   and (at execution time) paired with a verified user approval for that toolCallId.
+ *   and (at execution time) paired with a verified user approval bound to the
+ *   unique `toolCallId`, `toolName`, and exact `input`.
  */
 export function evaluateAgentCommandPolicy(
   commandId: unknown,
@@ -398,7 +467,14 @@ export function evaluateAgentCommandPolicy(
       reason: `Command '${id}' is blocked because it is neither in the safe AI command allowlist nor gated by commandsRequiringApproval.`,
     };
   }
-  if (policyOptions.requireApprovalProof && !hasVerifiedToolCallApproval(policyOptions.callOptions)) {
+  if (
+    policyOptions.requireApprovalProof &&
+    !hasVerifiedToolCallApproval(
+      policyOptions.callOptions,
+      policyOptions.toolName ?? "execute_command",
+      policyOptions.callInput,
+    )
+  ) {
     return {
       allowed: false,
       reason: `Command '${id}' requires verified user approval for this tool call before execution.`,
@@ -423,7 +499,8 @@ export function isWrappedAgentTool(tool: unknown): boolean {
 /**
  * Wraps `@jupyter-ai/agent-lite`'s `execute_command` tool with our default-deny
  * command policy and per-toolCallId approval verification so unlisted commands,
- * meta-dispatchers, and settings-load races cannot bypass user approval.
+ * meta-dispatchers, duplicate toolCallIds, and settings-load races cannot bypass
+ * user approval.
  */
 export function wrapExecuteCommandTool<T extends GenericAiToolLike>(
   original: T,
@@ -439,6 +516,8 @@ export function wrapExecuteCommandTool<T extends GenericAiToolLike>(
       const policy = evaluateAgentCommandPolicy(input?.commandId, gated, {
         requireApprovalProof: true,
         callOptions: options,
+        toolName: "execute_command",
+        callInput: input,
       });
       if (!policy.allowed) {
         return { success: false, error: policy.reason };

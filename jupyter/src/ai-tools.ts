@@ -27,9 +27,11 @@ export const neurodeskAiToolsPlugin: JupyterFrontEndPlugin<void> = {
     if (toolRegistry) {
       let settingsReady = false;
       if (agentSettings) {
-        void agentSettings.ready.then(() => {
-          settingsReady = true;
-        });
+        void agentSettings.ready
+          .then(() => {
+            settingsReady = true;
+          })
+          .catch(() => {});
       }
 
       // Synchronous, fail-closed reader for execute_command: never awaits settings readiness

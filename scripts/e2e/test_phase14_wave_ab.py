@@ -334,7 +334,7 @@ def _start_mock_openai_server() -> tuple[ThreadingHTTPServer, int, list[dict[str
                                             "commandId": "jupyterlab-ai-commands:delete-cell",
                                             "args": {
                                                 "notebookPath": "wave_ab_pin_test.ipynb",
-                                                "cellIndex": 0,
+                                                "cellId": "wave-ab-cell-1",
                                             },
                                         }
                                     ),
@@ -414,7 +414,23 @@ def test_39_wave_ab_jupyter_ai_lite_tools_and_agent_loop(smoke: SmokeSession) ->
         write_workspace_text(
             page,
             "wave_ab_pin_test.ipynb",
-            json.dumps({"cells": [], "metadata": {}, "nbformat": 4, "nbformat_minor": 5}),
+            json.dumps(
+                {
+                    "cells": [
+                        {
+                            "cell_type": "code",
+                            "id": "wave-ab-cell-1",
+                            "metadata": {},
+                            "outputs": [],
+                            "execution_count": None,
+                            "source": ["print('keep me')\n"],
+                        }
+                    ],
+                    "metadata": {},
+                    "nbformat": 4,
+                    "nbformat_minor": 5,
+                }
+            ),
         )
 
         # Create a new chat in the main area on the Neurodesk default drive.
@@ -569,7 +585,8 @@ def test_39_wave_ab_jupyter_ai_lite_tools_and_agent_loop(smoke: SmokeSession) ->
             f"Expected docmanager:delete-file rejection and meta-dispatcher block to preserve wave_ab_probe.txt, got: {probe_final!r}"
         )
 
-        # Turn 7: verify `jupyterlab-ai-commands:delete-cell` requires explicit approval.
+        # Turn 7: verify `jupyterlab-ai-commands:delete-cell` requires explicit approval
+        # and rejecting it preserves the targeted cell (`wave-ab-cell-1`).
         chat_input = lab.locator('textarea:not([aria-hidden="true"]):visible').first
         chat_input.click()
         chat_input.fill("Delete notebook cell.")
@@ -583,8 +600,21 @@ def test_39_wave_ab_jupyter_ai_lite_tools_and_agent_loop(smoke: SmokeSession) ->
             state="visible", timeout=30000
         )
 
-        # Turn 8: verify APPROVING a gated `execute_command` passes per-toolCallId approval
-        # verification and executes cleanly (`neurodesk:pin-notebook-container` -> `niimath`).
+        nb_after_delcell = page.evaluate(
+            """async () => {
+              const raw = await window.__neurodesk.read("wave_ab_pin_test.ipynb");
+              return JSON.parse(new TextDecoder().decode(raw));
+            }"""
+        )
+        assert len(nb_after_delcell.get("cells", [])) == 1, (
+            f"Expected rejected delete-cell to preserve wave-ab-cell-1, got: {nb_after_delcell}"
+        )
+        assert nb_after_delcell["cells"][0].get("id") == "wave-ab-cell-1", (
+            f"Expected preserved cell id 'wave-ab-cell-1', got: {nb_after_delcell['cells'][0]}"
+        )
+
+        # Turn 8: verify APPROVING a gated `execute_command` passes per-toolCallId + input
+        # approval verification and executes cleanly (`neurodesk:pin-notebook-container` -> `niimath`).
         chat_input = lab.locator('textarea:not([aria-hidden="true"]):visible').first
         chat_input.click()
         chat_input.fill("Approve pinning niimath.")
@@ -606,6 +636,9 @@ def test_39_wave_ab_jupyter_ai_lite_tools_and_agent_loop(smoke: SmokeSession) ->
         )
         assert nb_pinned.get("metadata", {}).get("neurodesk", {}).get("tool") == "niimath", (
             f"Expected approved execute_command pin to update notebook metadata, got: {nb_pinned}"
+        )
+        assert len(nb_pinned.get("cells", [])) == 1 and nb_pinned["cells"][0].get("id") == "wave-ab-cell-1", (
+            f"Expected cell wave-ab-cell-1 to remain intact after pinning, got: {nb_pinned}"
         )
 
         # Inspect transmitted tool schemas and system prompt on the first LLM request.
