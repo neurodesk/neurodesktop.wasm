@@ -350,7 +350,12 @@ export class ContainerDownloads {
     await this.releaseAllReadLocks();
   }
   async blocked() { return this.guest ? "" : "The Neurodesk repository is unavailable."; }
-  subscribe(listener: (status: DownloadStatus) => void) { this.listeners.add(listener); }
+  subscribe(listener: (status: DownloadStatus) => void): () => void {
+    this.listeners.add(listener);
+    return () => {
+      this.listeners.delete(listener);
+    };
+  }
   status(build: string): DownloadStatus {
     return this.statuses.get(build) ?? { build, state: "idle", done: 0, total: 0, mode: "auto", error: "", saved: false };
   }
@@ -359,7 +364,7 @@ export class ContainerDownloads {
   private set(build: string, change: Partial<DownloadStatus>) {
     const status = { ...this.status(build), ...change };
     this.statuses.set(build, status);
-    for (const fn of this.listeners) fn(status);
+    for (const fn of [...this.listeners]) fn(status);
   }
 
   async start(build: string, action: "stream" | "save" | "cvmfs", mirror: Mirror, file?: File, automatic = false) {
