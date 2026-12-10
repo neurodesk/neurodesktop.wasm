@@ -67,8 +67,9 @@ export class ArchiveSource {
       url = this.alternate;
       response = await this.fetcher(url, init);
     }
-    const effectiveUrl = response.url || url;
-    if (response.ok) this.resolved = effectiveUrl;
-    return { response, manifest: this.manifest, resolvedUrl: effectiveUrl };
+    // Anchor provenance to the chosen candidate URL (`this.key` vs `this.alternate`) rather than
+    // `response.url` so mirrors redirecting to expiring signed URLs remain resumable and readable.
+    if (response.ok) this.resolved = url;
+    return { response, manifest: this.manifest, resolvedUrl: url };
   }
 }

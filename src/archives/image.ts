@@ -48,7 +48,7 @@ export async function systemPartition(image: Archive) {
 
 async function windowFrom(source: ArchiveSource, start: number, length: number, signal?: AbortSignal) {
   const deadline = AbortSignal.timeout(60_000);
-  const { response: result, manifest } = await source.fetch(`bytes=${start}-${start + length - 1}`, signal ? AbortSignal.any([signal, deadline]) : deadline);
+  const { response: result, manifest, resolvedUrl } = await source.fetch(`bytes=${start}-${start + length - 1}`, signal ? AbortSignal.any([signal, deadline]) : deadline);
   const range = /^bytes (\d+)-(\d+)\/(\d+)$/.exec(result.headers.get("Content-Range") ?? "");
   const etag = manifest?.digest ?? result.headers.get("ETag");
   const size = Number(manifest?.size ?? range?.[3]);
@@ -63,7 +63,7 @@ async function windowFrom(source: ArchiveSource, start: number, length: number, 
   if (manifest && bytesToHex(new Uint8Array(await crypto.subtle.digest("SHA-256", bytes))) !== manifest.blocks[start / WINDOW]) {
     throw new Error("Archive range failed its published SHA-256 check.");
   }
-  return { bytes, size, etag };
+  return { bytes, size, etag, resolvedUrl };
 }
 
 /** A loop-device backing file. Nearby kernel reads share one compressed window. */
@@ -72,6 +72,7 @@ export class RemoteArchive implements Archive {
   private readonly windows = new Map<number, Uint8Array<ArrayBuffer>>();
   readonly size: number;
   readonly etag: string;
+  readonly resolvedUrl: string;
   readonly source: ArchiveSource;
   readonly ranges: ArchiveRanges;
   private readonly windowSize: number;
@@ -86,11 +87,13 @@ export class RemoteArchive implements Archive {
     this.source = source;
     this.size = first.size;
     this.etag = first.etag;
+    this.resolvedUrl = first.resolvedUrl;
     this.windowSize = windowSize;
     this.lifetimeSignal = lifetimeSignal;
-    // Different window sizes must not overwrite each other's saved ranges.
+    // Different window sizes and unindexed effective URLs must not overwrite each other's saved ranges.
     const layout = windowSize === WINDOW ? "" : "/" + windowSize;
-    this.ranges = new ArchiveRanges(source.key, this.etag + "/" + this.size + layout);
+    const rangeScope = source.manifest ? source.key : this.resolvedUrl;
+    this.ranges = new ArchiveRanges(rangeScope, this.etag + "/" + this.size + layout);
     this.windows.set(0, first.bytes);
   }
 
@@ -112,7 +115,11 @@ export class RemoteArchive implements Archive {
       this.lifetimeSignal?.throwIfAborted();
       try {
         const result = await windowFrom(this.source, start, this.windowSize, this.lifetimeSignal);
-        if (result.size !== this.size || result.etag !== this.etag) {
+        if (
+          result.size !== this.size ||
+          result.etag !== this.etag ||
+          (!this.source.manifest && result.resolvedUrl !== this.resolvedUrl)
+        ) {
           throw new Error("Archive changed on the mirror. Reopen the image.");
         }
         return result.bytes;
@@ -163,7 +170,7 @@ export class RemoteArchive implements Archive {
   // contiguous gap. Large images never need to fit in browser memory.
   streamFrom(offset: number, signal: AbortSignal): ReadableStream<Uint8Array> {
     const retained = new Map(this.windows);
-    const { source, size, etag, ranges, windowSize } = this;
+    const { source, size, etag, resolvedUrl: pinnedUrl, ranges, windowSize } = this;
     async function* remaining() {
       let position = offset;
       const stored = (await ranges.offsets()).filter(n => Number.isSafeInteger(n) && n >= 0 && n < size && n % windowSize === 0);
@@ -176,9 +183,10 @@ export class RemoteArchive implements Archive {
         if (boundary !== size && !bytes) continue;
 
         if (position < boundary) {
-          const { response, manifest } = await source.fetch(`bytes=${position}-${boundary - 1}`, signal);
+          const { response, manifest, resolvedUrl } = await source.fetch(`bytes=${position}-${boundary - 1}`, signal);
           const range = response.headers.get("Content-Range");
           if (!response.body || response.status !== 206 || (manifest?.digest ?? response.headers.get("ETag")) !== etag ||
+              (!manifest && resolvedUrl !== pinnedUrl) ||
               (range !== `bytes ${position}-${boundary - 1}/${size}` && (range !== null || !manifest))) {
             await response.body?.cancel();
             throw new Error("The archive mirror returned a different image or byte range.");

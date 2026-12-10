@@ -2,7 +2,8 @@ import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { describe, it } from "node:test";
 import { ArchiveLibrary, type ArchiveSaveProgress } from "../../src/archives/library.ts";
-import type { ArchiveSource } from "../../src/archives/source.ts";
+import { RemoteArchive } from "../../src/archives/image.ts";
+import { ArchiveSource } from "../../src/archives/source.ts";
 import { ArchiveStorage } from "../../src/archives/storage.ts";
 import { deferred } from "./helpers/deferred.ts";
 import { makeMinimalArm64Sif, MemDir } from "./helpers/mem-opfs.ts";
@@ -86,7 +87,8 @@ describe("Wave Z Track 2 — zero-waste archive adoption, resume, and cross-tab 
     await storage.save(build, source, new AbortController().signal, (n, t) => progressEvents.push([n, t]));
 
     assert.equal(fetchCount, 0, "Rule A adoption must fetch 0 bytes over the network");
-    assert.deepEqual(progressEvents, [[sif.byteLength, sif.byteLength]]);
+    assert.deepEqual(progressEvents[0], [0, sif.byteLength], "Rule A must emit cancellable hashing start");
+    assert.deepEqual(progressEvents[progressEvents.length - 1], [sif.byteLength, sif.byteLength]);
     const saved = await storage.listSaved();
     assert.equal(saved.length, 1);
     assert.equal(saved[0]!.complete, true);
@@ -375,6 +377,281 @@ describe("Wave Z Track 2 — zero-waste archive adoption, resume, and cross-tab 
       unsubB();
       libA.dispose();
       libB.dispose();
+    }
+  });
+
+  it("Round 2: real ArchiveSource primary 404 -> temporary-builds-new fallback resumes cleanly across sessions", async () => {
+    const root = new MemDir("archives");
+    const storage = new ArchiveStorage(root.asDirectoryHandle());
+    const build = "niimath_1.0_arm64_20250107";
+    const sif = makeMinimalArm64Sif(2048);
+    const etag = '"fallback-strong"';
+    const seenUrls: string[] = [];
+    const seenRanges: Array<string | null> = [];
+
+    const makeFetcher = (abortAfterFirstChunk: boolean): typeof fetch => {
+      return (async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        const range = new Headers(init?.headers).get("Range");
+        seenUrls.push(url);
+        seenRanges.push(range);
+        if (!url.includes("temporary-builds-new/")) {
+          return new Response("not found", { status: 404 });
+        }
+        const headers = new Headers({ ETag: etag });
+        if (range) {
+          const m = /^bytes=(\d+)-(\d*)$/.exec(range)!;
+          const start = Number(m[1]);
+          const end = m[2] ? Math.min(Number(m[2]), sif.byteLength - 1) : sif.byteLength - 1;
+          const slice = sif.subarray(start, end + 1);
+          headers.set("Content-Range", `bytes ${start}-${end}/${sif.byteLength}`);
+          headers.set("Content-Length", String(slice.byteLength));
+          return new Response(slice, { status: 206, headers });
+        }
+        headers.set("Content-Length", String(sif.byteLength));
+        if (abortAfterFirstChunk) {
+          const half = Math.floor(sif.byteLength / 2);
+          const stream = new ReadableStream<Uint8Array>({
+            start(c) {
+              c.enqueue(sif.subarray(0, half));
+            },
+          });
+          return new Response(stream, { status: 200, headers });
+        }
+        return new Response(sif, { status: 200, headers });
+      }) as unknown as typeof fetch;
+    };
+
+    // Session 1: primary 404 -> falls back to temporary-builds-new/, cancel mid-download after first chunk.
+    const ac1 = new AbortController();
+    const src1 = new ArchiveSource(build, "S3", makeFetcher(true));
+    await assert.rejects(
+      () =>
+        storage.save(build, src1, ac1.signal, (n) => {
+          if (n > 0) ac1.abort(new DOMException("Aborted", "AbortError"));
+        }),
+      (err: unknown) => err instanceof DOMException && err.name === "AbortError",
+    );
+
+    const savedMid = await storage.listSaved();
+    assert.equal(savedMid[0]?.phase, "partial-resumable");
+    assert.ok(src1.resolvedUrl?.includes("temporary-builds-new/"));
+
+    // Session 2: fresh ArchiveSource resumes from offset via temporary-builds-new/ and completes!
+    seenRanges.length = 0;
+    const src2 = new ArchiveSource(build, "S3", makeFetcher(false));
+    await storage.save(build, src2, new AbortController().signal, () => {});
+    assert.ok(
+      seenRanges.some((r) => r && r.startsWith(`bytes=${Math.floor(sif.byteLength / 2)}-`)),
+      `expected range resume from half offset, got ${JSON.stringify(seenRanges)}`,
+    );
+    assert.equal((await storage.listSaved())[0]?.complete, true);
+  });
+
+  it("Round 2: pinned RemoteArchive rejects gap reads from a different resolvedUrl even with matching ETag/size", async () => {
+    const build = "niimath_1.0_arm64_20250108";
+    const size = 600 * 1024;
+    const bytesA = new Uint8Array(size).fill(0x41);
+    const bytesB = new Uint8Array(size).fill(0x42);
+    let call = 0;
+    const fakeSource = {
+      key: "https://s3.example/containers/a.simg",
+      manifest: undefined,
+      get resolvedUrl() {
+        return call <= 1 ? "https://s3.example/containers/a.simg" : "https://s3.example/temporary-builds-new/a.simg";
+      },
+      async fetch(range: string | undefined) {
+        call++;
+        const m = /^bytes=(\d+)-(\d+)$/.exec(range ?? "")!;
+        const start = Number(m[1]);
+        const end = Math.min(Number(m[2]), size - 1);
+        const body = (call === 1 ? bytesA : bytesB).subarray(start, end + 1);
+        const resolvedUrl =
+          call === 1 ? "https://s3.example/containers/a.simg" : "https://s3.example/temporary-builds-new/a.simg";
+        return {
+          response: new Response(body, {
+            status: 206,
+            headers: {
+              ETag: '"colliding-etag"',
+              "Content-Range": `bytes ${start}-${end}/${size}`,
+            },
+          }),
+          manifest: undefined,
+          resolvedUrl,
+        };
+      },
+    } as unknown as ArchiveSource;
+
+    const pinned = await RemoteArchive.open(fakeSource, new AbortController().signal);
+    assert.equal(pinned.resolvedUrl, "https://s3.example/containers/a.simg");
+
+    const root = new MemDir("archives");
+    const storage = new ArchiveStorage(root.asDirectoryHandle());
+    await assert.rejects(
+      () => storage.save(build, fakeSource, new AbortController().signal, () => {}, undefined, pinned),
+      /different image or byte range/i,
+    );
+  });
+
+  it("Round 2: legacy S3 partial without resolvedUrl resumes cleanly, and abort during quota check preserves prefix", async () => {
+    const root = new MemDir("archives");
+    const storage = new ArchiveStorage(root.asDirectoryHandle());
+    const build = "niimath_1.0_arm64_20250109";
+    const sif = makeMinimalArm64Sif(512);
+    const half = 512;
+    const url = "https://s3.example/containers/legacy.simg";
+
+    const bdir = await root.getDirectoryHandle(build, { create: true });
+    bdir.seedFile("image.simg", sif.subarray(0, half));
+    // Pre-Wave-Z state.json with strong ETag and no resolvedUrl.
+    bdir.seedFile("state.json", JSON.stringify({ url, etag: '"legacy-etag"', size: sif.byteLength, complete: false, enabled: false }));
+
+    const listed = await storage.listSaved();
+    assert.equal(listed[0]?.phase, "partial-resumable", "legacy S3 record without resolvedUrl must remain resumable");
+
+    // Abort during navigator.storage.estimate() after server returns 200 (full restart) must NOT truncate prefix!
+    const prevNav = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+    const ac = new AbortController();
+    const estGate = deferred<void>();
+    Object.defineProperty(globalThis, "navigator", {
+      configurable: true,
+      writable: true,
+      value: {
+        storage: {
+          async estimate() {
+            ac.abort(new DOMException("Aborted", "AbortError"));
+            estGate.resolve();
+            return { usage: 0, quota: 1024 * 1024 * 1024 };
+          },
+        },
+      },
+    });
+    try {
+      const fullRestartSource = {
+        key: url,
+        manifest: undefined,
+        resolvedUrl: url,
+        async fetch() {
+          return {
+            response: new Response(sif, {
+              status: 200,
+              headers: { ETag: '"new-etag"', "Content-Length": String(sif.byteLength) },
+            }),
+            manifest: undefined,
+            resolvedUrl: url,
+          };
+        },
+      } as unknown as ArchiveSource;
+      await assert.rejects(
+        () => storage.save(build, fullRestartSource, ac.signal, () => {}),
+        (err: unknown) => err instanceof DOMException && err.name === "AbortError",
+      );
+      await estGate.promise;
+      assert.equal(bdir.readRaw("image.simg")?.byteLength, half, "abort during quota check must not truncate existing prefix");
+    } finally {
+      if (prevNav) Object.defineProperty(globalThis, "navigator", prevNav);
+      else delete (globalThis as Record<string, unknown>).navigator;
+    }
+
+    // Now resume normally with matching ETag -> issues range request from `half`!
+    const seenRanges: Array<string | undefined> = [];
+    const resumeSource = makeMockSource({
+      key: url,
+      bytes: sif,
+      etag: '"legacy-etag"',
+      onFetch: (r) => seenRanges.push(r),
+    });
+    await storage.save(build, resumeSource, new AbortController().signal, () => {});
+    assert.deepEqual(seenRanges, [`bytes=${half}-`]);
+    assert.equal((await storage.listSaved())[0]?.complete, true);
+  });
+
+  it("Round 2: ArchiveLibrary protects replacement saves in finally, isolates competing sender errors, and expires stale remote saves", async () => {
+    const root = new MemDir("archives");
+    const storage = new ArchiveStorage(root.asDirectoryHandle());
+    const build = "niimath_1.0_arm64_20250110";
+
+    const hold1 = deferred<void>();
+    const hold2 = deferred<void>();
+    let saveCalls = 0;
+    storage.save = (async (_b: string, _src: ArchiveSource, _sig: AbortSignal, progress: (n: number, t: number) => void) => {
+      saveCalls++;
+      const callNum = saveCalls;
+      progress(10, 100);
+      if (callNum === 1) await hold1.promise;
+      else await hold2.promise;
+      progress(100, 100);
+      return new File([new Uint8Array(100)], "image.simg");
+    }) as unknown as ArchiveStorage["save"];
+
+    const libA = new ArchiveLibrary(async () => storage, { remoteStaleMs: 120 });
+    const libB = new ArchiveLibrary(async () => storage, { remoteStaleMs: 120 });
+    const libC = new ArchiveLibrary(
+      async () =>
+        ({
+          save: async () => {
+            throw new Error("Archive is currently mounted or being saved in another operation.");
+          },
+          listSaved: async () => [],
+        }) as unknown as ArchiveStorage,
+      { remoteStaleMs: 120 },
+    );
+
+    let replacementPromise: Promise<{ build: string; size: number }> | undefined;
+    const unsubA = libA.subscribe((ev) => {
+      if (!ev.remote && ev.state === "complete" && !replacementPromise) {
+        // Synchronously start a replacement save inside the completion listener!
+        replacementPromise = libA.saveBuild(build, undefined, { mirror: "S3" });
+      }
+    });
+    const unsubB = libB.subscribe(() => {});
+
+    try {
+      const p1 = libA.saveBuild(build, undefined, { mirror: "S3" });
+      for (let i = 0; i < 30 && !libB.isSavingRemotely(build); i++) {
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      assert.equal(libB.isSavingRemotely(build), true);
+
+      // Competing sender libC fails immediately with lock error -> must NOT clear libB's remote state for libA!
+      await assert.rejects(() => libC.saveBuild(build, undefined, { mirror: "S3" }), /another operation/i);
+      await new Promise((r) => setTimeout(r, 20));
+      assert.equal(libB.isSavingRemotely(build), true, "competing sender error must not clear owner's remote save");
+
+      // Finish p1 -> triggers synchronous replacement save in listener; p1's finally must NOT delete replacement!
+      hold1.resolve();
+      await p1;
+      assert.ok(replacementPromise, "completion listener should have started replacement save");
+      assert.equal(libA.isSaving(build), true, "replacement save must stay registered in active map");
+      assert.equal(libA.cancelSave(build), true, "cancelSave must still find replacement controller");
+      hold2.resolve();
+      await assert.rejects(() => replacementPromise!, /cancelled|Aborted/i);
+
+      // Simulate orphaned remote entry by disposing sender mid-save -> observer expires it after remoteStaleMs.
+      const libDead = new ArchiveLibrary(async () => storage, { remoteStaleMs: 120 });
+      const holdDead = deferred<void>();
+      storage.save = (async (_b: string, _src: ArchiveSource, _sig: AbortSignal, progress: (n: number, t: number) => void) => {
+        progress(50, 100);
+        await holdDead.promise;
+        return new File([new Uint8Array(100)], "image.simg");
+      }) as unknown as ArchiveStorage["save"];
+
+      const pDead = libDead.saveBuild(build, undefined, { mirror: "S3" });
+      for (let i = 0; i < 30 && !libB.isSavingRemotely(build); i++) {
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      assert.equal(libB.isSavingRemotely(build), true);
+      libDead.dispose(); // Crash/close sender without terminal broadcast!
+      await new Promise((r) => setTimeout(r, 180));
+      assert.equal(libB.isSavingRemotely(build), false, "orphaned remote save must expire automatically");
+      holdDead.resolve();
+      await pDead.catch(() => {});
+    } finally {
+      unsubA();
+      unsubB();
+      libA.dispose();
+      libB.dispose();
+      libC.dispose();
     }
   });
 });

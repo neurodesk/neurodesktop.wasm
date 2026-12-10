@@ -129,7 +129,11 @@ export class OpfsWriterLock {
     if (this.releaseLock) return { acquired: true };
     const locks = typeof navigator !== "undefined" ? navigator.locks : undefined;
     if (!locks || typeof locks.request !== "function") {
-      return { acquired: true };
+      return {
+        acquired: false,
+        reason: "error",
+        error: new Error("Web Locks API is required for single-writer OPFS persistence."),
+      };
     }
 
     if (waitMs > 0) {

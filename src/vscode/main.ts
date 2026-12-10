@@ -17,6 +17,10 @@ function removeSplash(): void {
 
 function showSplashFailure(error: unknown): void {
   const message = error instanceof Error ? error.message : String(error);
+  if (splashEl) {
+    splashEl.hidden = false;
+    if (!splashEl.isConnected) document.body.append(splashEl);
+  }
   if (splashStatusEl) {
     splashStatusEl.textContent = `Could not load VS Code: ${message}`;
   }

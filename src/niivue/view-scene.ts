@@ -109,6 +109,7 @@ export function createSceneSection(deps: SceneSectionDeps) {
     if (state.disposed || !state.ready) throw new Error("Viewer is not ready.");
     const cleanPath = normalizeWorkspacePath(bookmarkPath);
     const rawBytes = await io.readFile(cleanPath);
+    if (state.disposed || !state.ready) return parseAndValidateSceneBookmark(new TextDecoder("utf-8", { fatal: true }).decode(rawBytes));
     const rawJson = new TextDecoder("utf-8", { fatal: true }).decode(rawBytes);
     const bookmark = parseAndValidateSceneBookmark(rawJson);
 
@@ -116,6 +117,10 @@ export function createSceneSection(deps: SceneSectionDeps) {
     // so missing/corrupt files leave the existing view intact!
     const resolvedVols = await layerResolver.resolveLayersBatch(bookmark.volumes);
     let resolvedMeshes: Awaited<ReturnType<typeof layerResolver.resolveLayersBatch>> = [];
+    if (state.disposed || !state.ready) {
+      for (const r of resolvedVols) if (r.blobUrl) layerResolver.revokeUrl(r.blobUrl);
+      return bookmark;
+    }
     if (bookmark.meshes?.length) {
       try {
         resolvedMeshes = await layerResolver.resolveLayersBatch(bookmark.meshes);
@@ -125,8 +130,15 @@ export function createSceneSection(deps: SceneSectionDeps) {
       }
     }
 
+    if (state.disposed || !state.ready) {
+      for (const r of resolvedVols) if (r.blobUrl) layerResolver.revokeUrl(r.blobUrl);
+      for (const r of resolvedMeshes) if (r.blobUrl) layerResolver.revokeUrl(r.blobUrl);
+      return bookmark;
+    }
+
     deps.stopCinePlayback();
     try {
+      if (state.disposed || !state.ready) return bookmark;
       await nv.loadVolumes(
         resolvedVols.map((r, idx) => ({
           url: r.url,
@@ -138,6 +150,7 @@ export function createSceneSection(deps: SceneSectionDeps) {
           ...(bookmark.volumes[idx].colormapNegative ? { colormapNegative: bookmark.volumes[idx].colormapNegative } : {}),
         })),
       );
+      if (state.disposed || !state.ready) return bookmark;
       state.volumeWorkspacePaths.clear();
       state.volumeXformCode.clear();
       state.volumeRawHeader.clear();
@@ -171,6 +184,7 @@ export function createSceneSection(deps: SceneSectionDeps) {
       }
       state.meshWorkspacePaths.clear();
       if (resolvedMeshes.length) {
+        if (state.disposed || !state.ready) return bookmark;
         await nv.loadMeshes(
           resolvedMeshes.map((r, idx) => ({
             url: r.url,
@@ -178,17 +192,21 @@ export function createSceneSection(deps: SceneSectionDeps) {
             ...(bookmark.meshes![idx].opacity !== undefined ? { opacity: bookmark.meshes![idx].opacity } : {}),
           })),
         );
+        if (state.disposed || !state.ready) return bookmark;
         for (let idx = 0; idx < resolvedMeshes.length; idx++) {
           const m = nv.meshes[idx];
           if (m) state.meshWorkspacePaths.set(m.id, bookmark.meshes![idx].path);
         }
       } else if (nv.meshes.length) {
+        if (state.disposed || !state.ready) return bookmark;
         await nv.loadMeshes([]);
       }
     } finally {
       for (const r of resolvedVols) if (r.blobUrl) layerResolver.revokeUrl(r.blobUrl);
       for (const r of resolvedMeshes) if (r.blobUrl) layerResolver.revokeUrl(r.blobUrl);
     }
+
+    if (state.disposed || !state.ready) return bookmark;
 
     deps.resetFmriQcUi();
     deps.resetClustersUi();

@@ -57,7 +57,6 @@ export async function startVsCode(ctx: VsCodeShellContext): Promise<void> {
   // @codingame/monaco-vscode-api includes it in builtinExtensions and activates it cleanly.
   const neurodeskExtension = registerExtension(manifest, ExtensionHostKind.LocalProcess, { system: true });
   await startWorkbench(document.querySelector<HTMLElement>("#workbench")!, files, terminals);
-  ctx.removeSplash();
   await neurodeskExtension.setAsDefaultApi();
 
   ctx.notices.sink = (msg) => {
@@ -143,6 +142,7 @@ export async function startVsCode(ctx: VsCodeShellContext): Promise<void> {
   registerNiivueEditor();
   registerNotebooks(session.runtime, session.catalogue);
   registerPorts(session.runtime);
+  ctx.removeSplash();
 
   const isLoopback = location.hostname === "127.0.0.1" || location.hostname === "localhost";
   if (isLoopback && queryParams.get("e2e") === "1") {

@@ -221,6 +221,36 @@ describe("Wave Z Track 3B — NiiVue extracted seams (crosshair, layers, scene, 
       };
       await assert.rejects(() => controls.addOverlay({ path: "stat.nii.gz" }), /corrupt nifti/);
       assert.deepEqual(revoked, ["blob:overlay-1"]);
+
+      // Disposal during resolveLayer must bail before calling addVolumeFromUrl while still revoking blobUrl.
+      revoked.length = 0;
+      let calledAfterDispose = false;
+      nv.addVolumeFromUrl = async () => {
+        calledAfterDispose = true;
+      };
+      const disposingControls = createLayerControls({
+        nv: nv as never,
+        spec: { volumes: [{ path: "t1.nii.gz" }] },
+        io: {},
+        dom: { bannerEl, visBtn, opacityInput, minInput, maxInput, layerSelect },
+        state,
+        layerResolver: {
+          resolveLayer: async () => {
+            state.disposed = true;
+            return { url: "blob:disposed-1", blobUrl: "blob:disposed-1", name: "late.nii.gz" };
+          },
+          revokeUrl: (u) => revoked.push(u),
+        },
+        getLastClustersVolumeId: () => undefined,
+        resetClustersUi: () => {},
+        updateAnalysisVisibility: () => {},
+        refreshRoiStatsPanel: () => {},
+        refreshTimeSeriesPanel: () => {},
+        emitStateChange: () => {},
+      });
+      await disposingControls.addOverlay({ path: "late.nii.gz" });
+      assert.equal(calledAfterDispose, false, "must not call addVolumeFromUrl after viewer disposal");
+      assert.deepEqual(revoked, ["blob:disposed-1"]);
     } finally {
       dom.restore();
     }

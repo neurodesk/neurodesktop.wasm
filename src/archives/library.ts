@@ -18,8 +18,31 @@ export interface ArchiveSaveProgress {
   remote?: boolean;
 }
 
+interface RemoteSaveRecord {
+  progress: ArchiveSaveProgress;
+  sender: string;
+  opId: string;
+  updatedAt: number;
+}
+
+interface BroadcastEnvelope {
+  v?: number;
+  sender?: string;
+  opId?: string;
+  event?: ArchiveSaveProgress;
+}
+
 const ARCHIVE_PROGRESS_CHANNEL = "neurodesk-archive-progress-v1";
+const ARCHIVE_LOCK_PREFIX = "neurodesk-archive:";
+const HEARTBEAT_INTERVAL_MS = 5_000;
+const DEFAULT_REMOTE_STALE_MS = 15_000;
+
 let nextTabSeq = 1;
+let nextOpSeq = 1;
+
+function isTerminalState(state: ArchiveSaveProgress["state"]): boolean {
+  return state === "complete" || state === "cancelled" || state === "error";
+}
 
 /**
  * Shared headless archive manager used by JupyterLite, Containers, and VS Code
@@ -28,17 +51,104 @@ let nextTabSeq = 1;
  */
 export class ArchiveLibrary {
   private readonly tabId = `nd-arch-${Date.now()}-${nextTabSeq++}-${Math.random().toString(36).slice(2, 8)}`;
-  private readonly active = new Map<string, AbortController>();
+  private readonly active = new Map<string, { controller: AbortController; opId: string }>();
   private readonly progressMap = new Map<string, ArchiveSaveProgress>();
-  private readonly remoteProgressMap = new Map<string, ArchiveSaveProgress>();
+  private readonly remoteProgressMap = new Map<string, RemoteSaveRecord>();
   private readonly listeners = new Set<(event: ArchiveSaveProgress) => void>();
   private readonly openStorage?: () => Promise<ArchiveStorage | undefined>;
+  private readonly remoteStaleMs: number;
   private storagePromise?: Promise<ArchiveStorage | undefined>;
   private channel?: BroadcastChannel;
+  private heartbeatTimer?: ReturnType<typeof setInterval>;
+  private staleSweepTimer?: ReturnType<typeof setInterval>;
+  private pagehideListener?: () => void;
   private disposed = false;
 
-  constructor(openStorage?: () => Promise<ArchiveStorage | undefined>) {
+  constructor(
+    openStorage?: () => Promise<ArchiveStorage | undefined>,
+    options?: { remoteStaleMs?: number },
+  ) {
     this.openStorage = openStorage;
+    this.remoteStaleMs = options?.remoteStaleMs ?? DEFAULT_REMOTE_STALE_MS;
+  }
+
+  private notifyListeners(event: ArchiveSaveProgress): void {
+    for (const listener of [...this.listeners]) {
+      try {
+        listener(event);
+      } catch {}
+    }
+  }
+
+  private ensureHeartbeat(): void {
+    if (this.disposed || this.heartbeatTimer || this.active.size === 0) return;
+    const timer = setInterval(() => {
+      if (this.disposed || this.active.size === 0) {
+        this.stopHeartbeat();
+        return;
+      }
+      if (!this.channel) return;
+      for (const [build, entry] of this.active) {
+        const prog = this.progressMap.get(build);
+        if (!prog || isTerminalState(prog.state)) continue;
+        try {
+          this.channel.postMessage({ v: 1, sender: this.tabId, opId: entry.opId, event: prog });
+        } catch {}
+      }
+    }, HEARTBEAT_INTERVAL_MS);
+    (timer as unknown as { unref?: () => void }).unref?.();
+    this.heartbeatTimer = timer;
+  }
+
+  private stopHeartbeat(): void {
+    if (this.heartbeatTimer) {
+      clearInterval(this.heartbeatTimer);
+      this.heartbeatTimer = undefined;
+    }
+  }
+
+  private ensureStaleSweep(): void {
+    if (this.disposed || this.staleSweepTimer || this.remoteProgressMap.size === 0) return;
+    const intervalMs = Math.max(100, Math.min(3000, Math.floor(this.remoteStaleMs / 3)));
+    const timer = setInterval(() => {
+      if (this.disposed || this.remoteProgressMap.size === 0) {
+        this.stopStaleSweep();
+        return;
+      }
+      this.evictExpiredRemote(true);
+      void this.reconcileRemote().catch(() => {});
+    }, intervalMs);
+    (timer as unknown as { unref?: () => void }).unref?.();
+    this.staleSweepTimer = timer;
+  }
+
+  private stopStaleSweep(): void {
+    if (this.staleSweepTimer) {
+      clearInterval(this.staleSweepTimer);
+      this.staleSweepTimer = undefined;
+    }
+  }
+
+  private evictExpiredRemote(emitCancellation: boolean): boolean {
+    const now = Date.now();
+    let evicted = false;
+    for (const [build, rec] of [...this.remoteProgressMap]) {
+      if (now - rec.updatedAt > this.remoteStaleMs) {
+        this.remoteProgressMap.delete(build);
+        evicted = true;
+        if (emitCancellation) {
+          this.notifyListeners({
+            build,
+            done: rec.progress.done,
+            total: rec.progress.total,
+            state: "cancelled",
+            remote: true,
+          });
+        }
+      }
+    }
+    if (this.remoteProgressMap.size === 0) this.stopStaleSweep();
+    return evicted;
   }
 
   private ensureChannel(): void {
@@ -47,26 +157,77 @@ export class ArchiveLibrary {
       const ch = new BroadcastChannel(ARCHIVE_PROGRESS_CHANNEL);
       ch.onmessage = (ev) => {
         if (this.disposed) return;
-        const msg = ev.data as { v?: number; sender?: string; event?: ArchiveSaveProgress } | undefined;
-        if (!msg || msg.v !== 1 || msg.sender === this.tabId || !msg.event || typeof msg.event.build !== "string") {
+        const msg = ev.data as BroadcastEnvelope | undefined;
+        if (
+          !msg ||
+          msg.v !== 1 ||
+          typeof msg.sender !== "string" ||
+          msg.sender === this.tabId ||
+          typeof msg.opId !== "string" ||
+          !msg.event ||
+          typeof msg.event.build !== "string"
+        ) {
           return;
         }
         const incoming: ArchiveSaveProgress = { ...msg.event, remote: true };
-        if (incoming.state === "complete" || incoming.state === "cancelled" || incoming.state === "error") {
-          this.remoteProgressMap.delete(incoming.build);
+        const now = Date.now();
+        const existing = this.remoteProgressMap.get(incoming.build);
+        const existingAlive = existing !== undefined && now - existing.updatedAt <= this.remoteStaleMs;
+        const sameOwner = existingAlive && existing.sender === msg.sender && existing.opId === msg.opId;
+
+        if (isTerminalState(incoming.state)) {
+          // Never let a competing tab's lock-contention error or cancellation clear an
+          // active remote save owned by a different sender/operation.
+          if (existingAlive && !sameOwner) {
+            return;
+          }
+          if (existing) {
+            this.remoteProgressMap.delete(incoming.build);
+            if (this.remoteProgressMap.size === 0) this.stopStaleSweep();
+          }
         } else {
-          this.remoteProgressMap.set(incoming.build, incoming);
+          // If another owner is already active for this build and not expired, ignore a
+          // competing tab's transient "starting" message so it cannot hijack ownership.
+          if (existingAlive && !sameOwner && incoming.state === "starting") {
+            return;
+          }
+          this.remoteProgressMap.set(incoming.build, {
+            progress: incoming,
+            sender: msg.sender,
+            opId: msg.opId,
+            updatedAt: now,
+          });
+          this.ensureStaleSweep();
         }
-        for (const listener of [...this.listeners]) {
-          try {
-            listener(incoming);
-          } catch {}
-        }
+        this.notifyListeners(incoming);
       };
       (ch as unknown as { unref?: () => void }).unref?.();
       this.channel = ch;
     } catch {
       this.channel = undefined;
+    }
+
+    if (!this.pagehideListener && typeof window !== "undefined") {
+      this.pagehideListener = () => {
+        if (this.disposed || !this.channel) return;
+        for (const [build, entry] of this.active) {
+          const prog = this.progressMap.get(build);
+          try {
+            this.channel.postMessage({
+              v: 1,
+              sender: this.tabId,
+              opId: entry.opId,
+              event: {
+                build,
+                done: prog?.done ?? 0,
+                total: prog?.total ?? 0,
+                state: "cancelled",
+              } satisfies ArchiveSaveProgress,
+            });
+          } catch {}
+        }
+      };
+      window.addEventListener("pagehide", this.pagehideListener);
     }
   }
 
@@ -92,16 +253,70 @@ export class ArchiveLibrary {
   }
 
   isSavingRemotely(build: string): boolean {
-    const remote = this.remoteProgressMap.get(build);
-    return Boolean(remote && (remote.state === "starting" || remote.state === "downloading" || remote.state === "verifying"));
+    this.evictExpiredRemote(false);
+    const rec = this.remoteProgressMap.get(build);
+    return Boolean(
+      rec &&
+        (rec.progress.state === "starting" ||
+          rec.progress.state === "downloading" ||
+          rec.progress.state === "verifying"),
+    );
   }
 
   remoteProgress(build: string): ArchiveSaveProgress | undefined {
-    return this.remoteProgressMap.get(build);
+    this.evictExpiredRemote(false);
+    return this.remoteProgressMap.get(build)?.progress;
   }
 
   activeProgress(build: string): ArchiveSaveProgress | undefined {
     return this.progressMap.get(build);
+  }
+
+  /**
+   * Reconciles cached remote-tab progress entries against live Web Locks (`navigator.locks.query()`).
+   * Evicts any entry whose archive save lock is no longer held (e.g. sender tab crashed or closed)
+   * once past a short startup grace window, and emits a remote cancellation event so UI controls re-enable.
+   */
+  async reconcileRemote(build?: string): Promise<boolean> {
+    let changed = this.evictExpiredRemote(true);
+    const targets = build
+      ? this.remoteProgressMap.has(build)
+        ? [[build, this.remoteProgressMap.get(build)!] as const]
+        : []
+      : [...this.remoteProgressMap.entries()];
+    if (targets.length === 0) return changed;
+
+    const locks = typeof navigator !== "undefined" ? navigator.locks : undefined;
+    if (!locks || typeof locks.query !== "function") return changed;
+
+    try {
+      const snap = await locks.query();
+      const heldExclusive = new Set(
+        (snap.held ?? [])
+          .filter((l) => l.mode === "exclusive" && typeof l.name === "string")
+          .map((l) => l.name!),
+      );
+      const now = Date.now();
+      for (const [targetBuild, rec] of targets) {
+        // Re-check current map entry in case a newer broadcast arrived while awaiting query().
+        if (this.remoteProgressMap.get(targetBuild) !== rec) continue;
+        // Allow a brief startup window while the remote tab is still opening OPFS before acquiring the lock.
+        if (rec.progress.state === "starting" && now - rec.updatedAt < 1500) continue;
+        if (!heldExclusive.has(ARCHIVE_LOCK_PREFIX + targetBuild)) {
+          this.remoteProgressMap.delete(targetBuild);
+          changed = true;
+          this.notifyListeners({
+            build: targetBuild,
+            done: rec.progress.done,
+            total: rec.progress.total,
+            state: "cancelled",
+            remote: true,
+          });
+        }
+      }
+      if (this.remoteProgressMap.size === 0) this.stopStaleSweep();
+    } catch {}
+    return changed;
   }
 
   subscribe(listener: (event: ArchiveSaveProgress) => void): () => void {
@@ -114,6 +329,12 @@ export class ArchiveLibrary {
 
   dispose(): void {
     this.disposed = true;
+    this.stopHeartbeat();
+    this.stopStaleSweep();
+    if (this.pagehideListener && typeof window !== "undefined") {
+      window.removeEventListener("pagehide", this.pagehideListener);
+      this.pagehideListener = undefined;
+    }
     this.listeners.clear();
     this.remoteProgressMap.clear();
     if (this.channel) {
@@ -124,18 +345,14 @@ export class ArchiveLibrary {
     }
   }
 
-  private emit(event: ArchiveSaveProgress): void {
+  private emit(event: ArchiveSaveProgress, opId: string): void {
     this.progressMap.set(event.build, event);
     if (this.channel && !this.disposed) {
       try {
-        this.channel.postMessage({ v: 1, sender: this.tabId, event });
+        this.channel.postMessage({ v: 1, sender: this.tabId, opId, event });
       } catch {}
     }
-    for (const listener of [...this.listeners]) {
-      try {
-        listener(event);
-      } catch {}
-    }
+    this.notifyListeners(event);
   }
 
   async listSaved(): Promise<SavedArchiveEntry[]> {
@@ -157,6 +374,7 @@ export class ArchiveLibrary {
     }
 
     const controller = new AbortController();
+    const opId = `op-${nextOpSeq++}`;
     const externalSignal = options?.signal;
     const onExternalAbort = () => controller.abort(externalSignal?.reason);
     if (externalSignal) {
@@ -170,10 +388,18 @@ export class ArchiveLibrary {
     // Register in `this.active` synchronously BEFORE awaiting OPFS storage so Cancel Save
     // works immediately even while `getStorage()` is still initializing.
     this.ensureChannel();
-    this.active.set(build, controller);
+    this.active.set(build, { controller, opId });
+    this.ensureHeartbeat();
+
+    const releaseActiveIfMine = () => {
+      if (this.active.get(build)?.controller === controller) {
+        this.active.delete(build);
+      }
+      if (this.active.size === 0) this.stopHeartbeat();
+    };
 
     const publish = (ev: ArchiveSaveProgress) => {
-      this.emit(ev);
+      this.emit(ev, opId);
       onProgress?.(ev);
     };
 
@@ -243,15 +469,21 @@ export class ArchiveLibrary {
         throw lastError ?? new Error(`Could not download archive for ${build}.`);
       }
       // Clear active ownership BEFORE publishing terminal progress so subscribers querying
-      // `isSaving(build)` immediately observe the settled state.
-      this.active.delete(build);
+      // `isSaving(build)` immediately observe the settled state — and if a subscriber starts a
+      // replacement save synchronously, `finally` will not evict the new controller.
+      releaseActiveIfMine();
       publish({ build, done: saved.size, total: saved.size, state: "complete" });
       return { build, size: saved.size };
     } catch (err) {
-      this.active.delete(build);
+      releaseActiveIfMine();
       if (controller.signal.aborted) {
         try {
-          publish({ build, done: this.progressMap.get(build)?.done ?? 0, total: this.progressMap.get(build)?.total ?? 0, state: "cancelled" });
+          publish({
+            build,
+            done: this.progressMap.get(build)?.done ?? 0,
+            total: this.progressMap.get(build)?.total ?? 0,
+            state: "cancelled",
+          });
         } catch {}
         throw new DOMException("Download cancelled.", "AbortError");
       }
@@ -268,14 +500,14 @@ export class ArchiveLibrary {
       throw err;
     } finally {
       externalSignal?.removeEventListener("abort", onExternalAbort);
-      this.active.delete(build);
+      releaseActiveIfMine();
     }
   }
 
   cancelSave(build: string): boolean {
-    const controller = this.active.get(build);
-    if (!controller) return false;
-    controller.abort();
+    const entry = this.active.get(build);
+    if (!entry) return false;
+    entry.controller.abort();
     return true;
   }
 

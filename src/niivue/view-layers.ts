@@ -205,6 +205,7 @@ export function createLayerControls(deps: LayerControlsDeps) {
     if (state.disposed || !state.ready) return;
     const resolved = await layerResolver.resolveLayer(layer);
     try {
+      if (state.disposed || !state.ready) return;
       const cmap = layer.colormap ?? "hot";
       const opacity = layer.opacity ?? 0.65;
       await nv.addVolumeFromUrl({

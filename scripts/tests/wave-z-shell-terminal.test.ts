@@ -68,13 +68,16 @@ function flushXterm(term: import("@xterm/xterm").Terminal): Promise<void> {
 describe("Wave Z Track 2 — ShellSession with real @xterm/xterm Terminal", () => {
   it("queues reset behind pending old output so the new banner survives on buffer line 0", async () => {
     const term = new TerminalCtor({ cols: 80, rows: 24 });
-    const session = new ShellSession(term);
+    const sawOutput = deferred<void>();
+    const session = new ShellSession(term, () => sawOutput.resolve());
     try {
       const p1 = makeFakePty();
       const run1 = session.start("old-build", async () => p1.pty);
       await new Promise((r) => setTimeout(r, 10));
       p1.pushOutput("OLD_MODULES_LEAK_LINE_1\r\nOLD_MODULES_LEAK_LINE_2\r\n");
-      // Immediately detach while xterm still has pending writes queued.
+      // Wait until ShellSession has actually handed the chunk to term.write() so xterm
+      // buffers it in its internal write queue BEFORE detachForSwitch queues reset().
+      await sawOutput.promise;
       session.detachForSwitch("Switching to new container…", true);
       await flushXterm(term);
 

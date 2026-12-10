@@ -49,8 +49,25 @@ const runtimePromise = import("./desktop-boot.ts").then(({ initDesktopRuntime })
 );
 
 wireCopyDiagnostics(copyDiagnosticsButton, diagnosticsStatus, async () => {
-  const runtime = await runtimePromise;
-  return runtime.collectDiagnosticsJson();
+  try {
+    const runtime = await runtimePromise;
+    return await runtime.collectDiagnosticsJson();
+  } catch (err) {
+    return JSON.stringify(
+      {
+        schemaVersion: 1,
+        view: "desktop",
+        generatedAt: new Date().toISOString(),
+        isolation: {
+          crossOriginIsolated: globalThis.crossOriginIsolated === true,
+          sharedArrayBuffer: typeof SharedArrayBuffer === "function",
+        },
+        runtimeLoadError: err instanceof Error ? err.message : String(err),
+      },
+      null,
+      2,
+    );
+  }
 });
 
 const startupParams = new URLSearchParams(location.search);

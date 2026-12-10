@@ -101,6 +101,9 @@ function makeFakeArchiveLibrary(initialSaved: SavedArchiveEntry[]) {
     async listSaved() {
       return saved;
     },
+    async reconcileRemote() {
+      return false;
+    },
     cancelSave(b: string) {
       cancels.push(b);
     },

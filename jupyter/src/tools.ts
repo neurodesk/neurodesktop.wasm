@@ -677,7 +677,15 @@ class NeurodeskToolsPanel extends Widget {
       this._activeArchiveSaves.delete(build);
       const msg = errorMessage(err);
       if (/abort|cancel/i.test(msg)) {
-        await this._refreshStorage(`Cancelled saving ${build}. Partial download can be resumed.`);
+        const saved = await getBridge().listSavedArchives().catch(() => []);
+        const entry = saved.find((s) => s.build === build);
+        const note =
+          entry?.phase === "unverified"
+            ? `Cancelled verifying ${build}. Download is complete — verification resumes without re-downloading.`
+            : entry?.phase === "partial-resumable"
+              ? `Cancelled saving ${build}. Partial download can be resumed.`
+              : `Cancelled saving ${build}.`;
+        await this._refreshStorage(note);
       } else {
         void showErrorMessage("Save Archive Error", msg);
         await this._refreshStorage();

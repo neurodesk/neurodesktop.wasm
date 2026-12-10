@@ -99,7 +99,9 @@ export function mountStorageAndDiagnosticsPanel(host: StoragePanelHost): Storage
       if (isTerminal) {
         rowRefreshRequested.delete(ev.build);
         void refreshStoragePopover(true);
-      } else if (!savedRowButtons.has(ev.build) && !rowRefreshRequested.has(ev.build)) {
+      } else if (savedRowButtons.has(ev.build)) {
+        rowRefreshRequested.delete(ev.build);
+      } else if (!rowRefreshRequested.has(ev.build)) {
         rowRefreshRequested.add(ev.build);
         void refreshStoragePopover(true);
       }
@@ -275,7 +277,6 @@ export function mountStorageAndDiagnosticsPanel(host: StoragePanelHost): Storage
   ): void {
     storageSavedListEl.replaceChildren();
     savedRowButtons.clear();
-    rowRefreshRequested.clear();
     if (entries.length === 0) {
       const empty = document.createElement("div");
       empty.className = "muted";
@@ -501,6 +502,7 @@ export function mountStorageAndDiagnosticsPanel(host: StoragePanelHost): Storage
           host.getArchiveLibrary(),
         ]);
         attachArchiveLibrary(archiveLibrary);
+        await archiveLibrary.reconcileRemote().catch(() => {});
         const [info, saved] = await Promise.all([
           getStorageSummary(repository, opfs, host.getActiveDiskCache()),
           archiveLibrary.listSaved().catch(() => []),

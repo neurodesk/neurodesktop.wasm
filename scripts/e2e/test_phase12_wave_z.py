@@ -159,7 +159,8 @@ def test_35_wave_z_two_tab_opfs_lock_and_reload_takeover(smoke: SmokeSession) ->
 
 def test_36_wave_z_two_tab_local_mount_broadcast_and_forget(smoke: SmokeSession) -> None:
     """Verify mounting a remembered folder in Tab 1 broadcasts over BroadcastChannel and
-    lazily restores in Tab 2, and Forget removes it from both tabs cleanly."""
+    lazily restores in Tab 2, and Forget removes it from Tab 1 and clears IndexedDB so
+    reloading Tab 2 does not re-mount it (without yanking Tab 2's active session mount)."""
     print("[36/36] Testing Wave Z two-tab BroadcastChannel local-mount sync & Forget…")
     origin = smoke.url.rsplit("/", 1)[0]
     ctx = wire_aux_context(smoke, viewport={"width": 1440, "height": 900})

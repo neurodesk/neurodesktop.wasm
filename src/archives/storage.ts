@@ -153,18 +153,26 @@ function classifySavedPhase(params: {
   bytesOnDisk: number;
   expectedBytes: number;
   etag: string;
+  url?: string;
   resolvedUrl?: string;
 }): SavedArchivePhase {
   if (params.corrupt) return "corrupt";
   if (params.complete) return "complete";
   const hasProof =
     isStrongEtagValue(params.etag) &&
-    (params.etag.startsWith("sha256:") || Boolean(params.resolvedUrl));
+    (params.etag.startsWith("sha256:") || Boolean(params.resolvedUrl || params.url));
   if (hasProof && params.expectedBytes > 0) {
     if (params.bytesOnDisk === params.expectedBytes) return "unverified";
     if (params.bytesOnDisk > 0 && params.bytesOnDisk < params.expectedBytes) return "partial-resumable";
   }
   return "partial-restart";
+}
+
+class ArchiveIntegrityError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "ArchiveIntegrityError";
+  }
 }
 
 function isQuotaError(err: unknown): boolean {
@@ -260,6 +268,7 @@ export class ArchiveStorage {
             bytesOnDisk,
             expectedBytes,
             etag,
+            url,
             resolvedUrl: state.resolvedUrl,
           }),
           error: sizeMismatch
@@ -357,12 +366,15 @@ export class ArchiveStorage {
     signal.throwIfAborted();
 
     let validator: { size: number; etag: string; digest?: string; resolvedUrl?: string } | undefined;
+    // Treat pre-Wave-Z records without `resolvedUrl` as originating from `state.url`
+    // so existing S3 partials on the primary URL remain adoptable and resumable.
+    const stateEffectiveUrl = state.resolvedUrl || state.url;
     if (pinned) {
       validator = {
         size: pinned.size,
         etag: pinned.etag,
         digest: pinned.source.manifest?.digest,
-        resolvedUrl: pinned.source.resolvedUrl ?? pinned.source.key,
+        resolvedUrl: pinned.resolvedUrl,
       };
     } else if (source.manifest) {
       validator = {
@@ -374,7 +386,7 @@ export class ArchiveStorage {
     } else if (
       state.url === url &&
       isStrongEtagValue(state.etag) &&
-      Boolean(state.resolvedUrl) &&
+      Boolean(stateEffectiveUrl) &&
       state.size === existing.size
     ) {
       const lastByte = existing.size - 1;
@@ -389,7 +401,7 @@ export class ArchiveStorage {
           Number(range[2]) !== lastByte ||
           Number(range[3]) !== existing.size ||
           !isStrongEtagValue(probeEtag) ||
-          probed.resolvedUrl !== state.resolvedUrl
+          probed.resolvedUrl !== stateEffectiveUrl
         ) {
           return "not-applicable";
         }
@@ -410,8 +422,8 @@ export class ArchiveStorage {
     const ruleB =
       !validator.digest &&
       state.url === url &&
-      Boolean(state.resolvedUrl) &&
-      validator.resolvedUrl === state.resolvedUrl &&
+      Boolean(stateEffectiveUrl) &&
+      validator.resolvedUrl === stateEffectiveUrl &&
       state.etag === validator.etag &&
       state.size === validator.size &&
       existing.size === validator.size;
@@ -419,16 +431,23 @@ export class ArchiveStorage {
       return "not-applicable";
     }
 
-    progress(validator.size, validator.size);
     if (ruleA) {
       const hash = sha256.create();
       const reader = existing.stream().getReader();
+      let hashed = 0;
+      // Report incremental hashing progress (< total) so multi-GB Rule A verification
+      // remains cancellable in the UI until the final SIF + metadata commit begins.
+      progress(0, validator.size);
       try {
         for (;;) {
           signal.throwIfAborted();
           const { done, value } = await reader.read();
           if (done) break;
           hash.update(value);
+          hashed += value.byteLength;
+          if (hashed < validator.size) {
+            progress(hashed, validator.size);
+          }
         }
       } finally {
         reader.releaseLock();
@@ -438,6 +457,7 @@ export class ArchiveStorage {
       }
     }
     signal.throwIfAborted();
+    progress(validator.size, validator.size);
     try {
       await systemPartition(fileArchive(existing));
     } catch (err) {
@@ -524,11 +544,12 @@ export class ArchiveStorage {
         }
       }
 
+      const stateEffectiveUrl = state?.resolvedUrl || state?.url;
       let offset =
         !file &&
         state?.url === url &&
         isStrongEtagValue(state.etag) &&
-        (state.etag.startsWith("sha256:") || Boolean(state.resolvedUrl)) &&
+        (state.etag.startsWith("sha256:") || Boolean(stateEffectiveUrl)) &&
         existing.size < state.size
           ? existing.size
           : 0;
@@ -546,8 +567,8 @@ export class ArchiveStorage {
         size = pinned.size;
         etag = pinned.etag;
         digest = pinned.source.manifest?.digest;
-        resolvedUrl = pinned.source.resolvedUrl ?? pinned.source.key;
-        if (state?.etag !== etag || state.size !== size || (!digest && state.resolvedUrl !== resolvedUrl)) {
+        resolvedUrl = pinned.resolvedUrl;
+        if (state?.etag !== etag || state.size !== size || (!digest && stateEffectiveUrl !== resolvedUrl)) {
           offset = 0;
         }
         stream = pinned.streamFrom(offset, signal);
@@ -573,7 +594,7 @@ export class ArchiveStorage {
               ((range && Number(range[1]) === offset && Number(range[2]) === size - 1) || (manifest && !range)) &&
               state?.size === size &&
               state.etag === etag &&
-              (Boolean(digest) || state.resolvedUrl === resolvedUrl))
+              (Boolean(digest) || stateEffectiveUrl === resolvedUrl))
           )
         ) {
           await response.body?.cancel();
@@ -602,6 +623,13 @@ export class ArchiveStorage {
         } catch (err) {
           if (err instanceof Error && err.message.startsWith("Not enough browser storage quota")) throw err;
         }
+      }
+
+      // Check cancellation BEFORE any destructive truncation or metadata overwrite so
+      // cancelling during quota check never destroys a resumable existing prefix.
+      if (signal.aborted) {
+        await stream.cancel().catch(() => {});
+        signal.throwIfAborted();
       }
 
       state = {
@@ -642,7 +670,9 @@ export class ArchiveStorage {
           signal.throwIfAborted();
           const { done, value } = await reader.read();
           if (done) break;
-          if (offset + value.byteLength > size) throw new Error("Archive exceeded its advertised length.");
+          if (offset + value.byteLength > size) {
+            throw new ArchiveIntegrityError("Archive exceeded its advertised length.");
+          }
           await writer.write(value as Uint8Array<ArrayBuffer>);
           hash?.update(value);
           offset += value.byteLength;
@@ -650,14 +680,12 @@ export class ArchiveStorage {
         }
         if (size !== offset) throw new Error("Incomplete archive download.");
         if (hash && "sha256:" + bytesToHex(hash.digest()) !== digest) {
-          throw new Error("The archive failed its SHA-256 check.");
+          throw new ArchiveIntegrityError("The archive failed its SHA-256 check.");
         }
         await writer.close();
       } catch (error) {
         await reader.cancel().catch(() => {});
-        const msg = error instanceof Error ? error.message : String(error);
-        const integrityFailure = /failed its SHA-256 check|exceeded its advertised length/i.test(msg);
-        if (integrityFailure) {
+        if (error instanceof ArchiveIntegrityError) {
           await writer.abort().catch(() => {});
           await record(dir, { ...state, etag: "", resolvedUrl: undefined }).catch(() => {});
         } else if (state.etag && !file) {

@@ -4,13 +4,15 @@
 Opens `containers.html?container=sigviewer` in headless Chromium against the built
 `dist/` bundle, boots the real Linux VM + signed CVMFS + virtio-gpu X11 server,
 launches `/usr/bin/xev` inside the container shell, verifies real non-trivial pixel
-changes on the browser's 2D X11 `<canvas>` and window title in `[data-testid="display-status"]`,
-then clicks Stop X11 and confirms clean teardown and post-stop X11 failure.
+changes on the browser's 2D X11 `<canvas>` (globally and within the xev window region)
+and window title in `[data-testid="display-status"]`, then clicks Stop X11 and confirms
+clean teardown (non-busy idle status) and a verified non-zero post-stop `xev` exit code.
 """
 
 from __future__ import annotations
 
 import argparse
+import re
 import sys
 import time
 from pathlib import Path
@@ -23,7 +25,10 @@ if str(REPO_ROOT) not in sys.path:
 
 from scripts.e2e.harness import close_context_safely, start_dist_server  # noqa: E402
 
-SAMPLE_CANVAS_JS = """() => {
+OVERALL_BUDGET_S = 480.0
+XEV_GEOM = (40, 40, 560, 420)  # x, y, w, h
+
+SAMPLE_CANVAS_JS = """([rx, ry, rw, rh]) => {
   const canvas = document.querySelector('canvas.display-screen');
   if (!canvas || !canvas.width || !canvas.height) return null;
   const ctx = canvas.getContext('2d');
@@ -31,18 +36,26 @@ SAMPLE_CANVAS_JS = """() => {
   const w = canvas.width;
   const h = canvas.height;
   const img = ctx.getImageData(0, 0, w, h).data;
-  const cols = 64;
-  const rows = 48;
-  const out = [];
-  for (let r = 0; r < rows; r++) {
-    const y = Math.min(h - 1, Math.floor(((r + 0.5) * h) / rows));
-    for (let c = 0; c < cols; c++) {
-      const x = Math.min(w - 1, Math.floor(((c + 0.5) * w) / cols));
-      const idx = (y * w + x) * 4;
-      out.push(img[idx], img[idx + 1], img[idx + 2]);
+  const sampleGrid = (x0, y0, gw, gh, cols, rows) => {
+    const out = [];
+    for (let r = 0; r < rows; r++) {
+      const y = Math.min(h - 1, Math.max(0, Math.floor(y0 + ((r + 0.5) * gh) / rows)));
+      for (let c = 0; c < cols; c++) {
+        const x = Math.min(w - 1, Math.max(0, Math.floor(x0 + ((c + 0.5) * gw) / cols)));
+        const idx = (y * w + x) * 4;
+        out.push(img[idx], img[idx + 1], img[idx + 2]);
+      }
     }
-  }
-  return { width: w, height: h, sample: out };
+    return out;
+  };
+  const cw = Math.max(1, Math.min(rw, w - Math.min(rx, w - 1)));
+  const ch = Math.max(1, Math.min(rh, h - Math.min(ry, h - 1)));
+  return {
+    width: w,
+    height: h,
+    sample: sampleGrid(0, 0, w, h, 64, 48),
+    regionSample: sampleGrid(Math.min(rx, w - 1), Math.min(ry, h - 1), cw, ch, 32, 24),
+  };
 }"""
 
 
@@ -77,19 +90,29 @@ def _terminal_text(page: Page) -> str:
     )
 
 
-def _wait_terminal_contains(page: Page, needle: str, timeout_s: float) -> str:
+def _wait_terminal_pattern(page: Page, pattern: re.Pattern[str], timeout_s: float) -> re.Match[str]:
     deadline = time.monotonic() + timeout_s
     last = ""
     while time.monotonic() < deadline:
         last = _terminal_text(page)
-        if needle in last:
-            return last
+        m = pattern.search(last)
+        if m is not None:
+            return m
         page.wait_for_timeout(400)
-    raise TimeoutError(f"Timed out after {timeout_s:.0f}s waiting for terminal text {needle!r}. Tail: {last[-400:]!r}")
+    raise TimeoutError(
+        f"Timed out after {timeout_s:.0f}s waiting for terminal pattern {pattern.pattern!r}. Tail: {last[-400:]!r}"
+    )
 
 
 def run_smoke(*, url: str | None, trace_dir: Path | None, container: str) -> None:
     t0 = time.monotonic()
+    overall_deadline = t0 + OVERALL_BUDGET_S
+
+    def remaining(cap_s: float) -> float:
+        left = overall_deadline - time.monotonic()
+        if left <= 0:
+            raise TimeoutError(f"Exceeded overall {OVERALL_BUDGET_S:.0f}s smoke budget.")
+        return min(cap_s, left)
 
     def log(msg: str) -> None:
         print(f"[smoke-x11-browser {time.monotonic() - t0:5.1f}s] {msg}", flush=True)
@@ -132,33 +155,36 @@ def run_smoke(*, url: str | None, trace_dir: Path | None, container: str) -> Non
         page = context.new_page()
         try:
             log(f"Opening {target_url}…")
-            page.goto(target_url, wait_until="domcontentloaded", timeout=60_000)
+            page.goto(target_url, wait_until="domcontentloaded", timeout=int(remaining(60.0) * 1000))
 
             log("Waiting for container runtime + Display button + xterm shell…")
-            page.locator("#show-display").wait_for(state="visible", timeout=240_000)
-            page.locator("#terminal .xterm-helper-textarea").first.wait_for(state="attached", timeout=180_000)
+            page.locator("#show-display").wait_for(state="visible", timeout=int(remaining(180.0) * 1000))
+            page.locator("#terminal .xterm-helper-textarea").first.wait_for(
+                state="attached", timeout=int(remaining(120.0) * 1000)
+            )
 
-            # Wait until container shell is genuinely interactive inside the selected container.
-            ready_deadline = time.monotonic() + 180.0
+            # Echo-proof readiness probe: typed text contains split args, output concatenates them.
+            ready_re = re.compile(r"ND_X11_SHELL_READY")
+            ready_deadline = time.monotonic() + remaining(120.0)
             shell_ok = False
             while time.monotonic() < ready_deadline:
-                _type_in_xterm(page, "echo ND_X11_SHELL_READY")
+                _type_in_xterm(page, "printf '%s%s\\n' ND_X11_SHELL _READY")
                 try:
-                    _wait_terminal_contains(page, "ND_X11_SHELL_READY", 15.0)
+                    _wait_terminal_pattern(page, ready_re, min(15.0, max(1.0, ready_deadline - time.monotonic())))
                     shell_ok = True
                     break
                 except TimeoutError:
                     pass
             if not shell_ok:
-                raise TimeoutError("Container shell did not respond to readiness probe.")
+                raise TimeoutError("Container shell did not execute the readiness probe.")
             log("Container shell ready.")
 
             log("Clicking #show-display to boot real Xorg + Openbox on virtio-gpu…")
             page.locator("#show-display").click()
             status_el = page.locator('[data-testid="display-status"]').first
-            status_el.wait_for(state="visible", timeout=30_000)
+            status_el.wait_for(state="visible", timeout=int(remaining(30.0) * 1000))
 
-            x11_deadline = time.monotonic() + 240.0
+            x11_deadline = time.monotonic() + remaining(180.0)
             while time.monotonic() < x11_deadline:
                 st = (status_el.text_content() or "").strip()
                 if "DISPLAY=:0" in st:
@@ -170,45 +196,51 @@ def run_smoke(*, url: str | None, trace_dir: Path | None, container: str) -> Non
                 raise TimeoutError(f"Timed out waiting for X11 ready; status={status_el.text_content()!r}")
             log(f"X11 ready: {status_el.text_content()!r}")
 
-            # Wait until Openbox has painted its initial scanout frame (non-all-zero pixels)
-            # before capturing baseline so the post-xev diff measures the real mapped window.
-            base_deadline = time.monotonic() + 15.0
+            # Wait until Openbox paints a genuinely non-zero scanout frame; reject an all-black baseline.
+            base_deadline = time.monotonic() + remaining(20.0)
             baseline = None
+            non_zero_baseline = False
             while time.monotonic() < base_deadline:
-                cand = page.evaluate(SAMPLE_CANVAS_JS)
+                cand = page.evaluate(SAMPLE_CANVAS_JS, list(XEV_GEOM))
                 if cand and cand.get("sample"):
                     baseline = cand
                     if any(v > 0 for v in cand["sample"]):
+                        non_zero_baseline = True
                         break
                 page.wait_for_timeout(300)
-            if not baseline or not baseline.get("sample"):
-                raise RuntimeError("Display 2D canvas was not initialized or had zero dimensions.")
-            log(f"Captured baseline canvas ({baseline['width']}x{baseline['height']}).")
+            if not baseline or not baseline.get("sample") or not non_zero_baseline:
+                raise RuntimeError("Display 2D canvas remained all-black/uninitialized before launching xev.")
+            log(f"Captured non-black Openbox baseline canvas ({baseline['width']}x{baseline['height']}).")
 
             window_title = "nd-x11-browser-smoke"
+            gx, gy, gw, gh = XEV_GEOM
             log(f"Launching /usr/bin/xev ({window_title}) inside container…")
             _type_in_xterm(
                 page,
-                f"DISPLAY=:0 /usr/bin/xev -name {window_title} -geometry 560x420+40+40 >/tmp/xev.log 2>&1 &",
+                f"DISPLAY=:0 /usr/bin/xev -name {window_title} -geometry {gw}x{gh}+{gx}+{gy} >/tmp/xev.log 2>&1 &",
             )
 
-            paint_deadline = time.monotonic() + 90.0
+            paint_deadline = time.monotonic() + remaining(75.0)
             best_colors = 0
             best_changed = 0.0
+            best_region_changed = 0.0
             saw_title = False
             while time.monotonic() < paint_deadline:
                 st = (status_el.text_content() or "").strip()
                 if window_title in st:
                     saw_title = True
-                snap = page.evaluate(SAMPLE_CANVAS_JS)
-                if snap and snap.get("sample"):
+                snap = page.evaluate(SAMPLE_CANVAS_JS, list(XEV_GEOM))
+                if snap and snap.get("sample") and snap.get("regionSample"):
                     colors, changed = _compare_canvas_samples(baseline["sample"], snap["sample"])
+                    _, region_changed = _compare_canvas_samples(baseline["regionSample"], snap["regionSample"])
                     best_colors = max(best_colors, colors)
                     best_changed = max(best_changed, changed)
-                    if saw_title and colors >= 3 and changed >= 0.02:
+                    best_region_changed = max(best_region_changed, region_changed)
+                    if saw_title and colors >= 3 and changed >= 0.02 and region_changed >= 0.05:
                         log(
                             f"Mapped X11 window painted! status={st!r}, "
-                            f"colors={colors}, changed_pixels={changed * 100:.1f}%"
+                            f"colors={colors}, changed_pixels={changed * 100:.1f}%, "
+                            f"window_region_changed={region_changed * 100:.1f}%"
                         )
                         break
                 page.wait_for_timeout(500)
@@ -216,30 +248,36 @@ def run_smoke(*, url: str | None, trace_dir: Path | None, container: str) -> Non
                 raise AssertionError(
                     f"X11 window did not paint within timeout: saw_title={saw_title}, "
                     f"best_colors={best_colors}, best_changed={best_changed * 100:.1f}%, "
+                    f"best_region_changed={best_region_changed * 100:.1f}%, "
                     f"status={status_el.text_content()!r}"
                 )
 
             log("Clicking Stop X11…")
             page.locator('[data-testid="display-stop"]').first.click()
-            stop_deadline = time.monotonic() + 60.0
+            stop_deadline = time.monotonic() + remaining(60.0)
             while time.monotonic() < stop_deadline:
                 st = (status_el.text_content() or "").strip()
-                if "idle" in st.lower() or "stopped" in st.lower():
+                low = st.lower()
+                if "busy" in low:
+                    raise AssertionError(f"Stop X11 left desktop image mount busy: {st!r}")
+                if "x11 idle" in low and window_title not in st:
                     log(f"X11 stopped cleanly: {st!r}")
                     break
                 page.wait_for_timeout(400)
             else:
-                raise TimeoutError(f"Timed out waiting for Stop X11; status={status_el.text_content()!r}")
+                raise TimeoutError(f"Timed out waiting for clean Stop X11 idle status; status={status_el.text_content()!r}")
 
             log("Verifying post-stop xev fails cleanly without a running X server…")
+            # Echo-proof command: typed line contains printf format tokens, never matching `XEV_POST_STOP_RC=\d+`.
             _type_in_xterm(
                 page,
-                "DISPLAY=:0 /usr/bin/xev -geometry 10x10 </dev/null >/dev/null 2>&1; echo XEV_POST_STOP_RC=$?",
+                "DISPLAY=:0 /usr/bin/xev -geometry 10x10 </dev/null >/dev/null 2>&1; printf '%s=%d\\n' XEV_POST_STOP_RC $?",
             )
-            term_out = _wait_terminal_contains(page, "XEV_POST_STOP_RC=", 30.0)
-            if "XEV_POST_STOP_RC=0" in term_out:
+            rc_match = _wait_terminal_pattern(page, re.compile(r"XEV_POST_STOP_RC=(\d+)"), remaining(30.0))
+            rc = int(rc_match.group(1))
+            if rc == 0:
                 raise AssertionError("Post-stop xev unexpectedly exited 0 after Stop X11!")
-            log("Confirmed post-stop xev exited non-zero.")
+            log(f"Confirmed post-stop xev exited non-zero (rc={rc}).")
 
             if console_errors or page_errors:
                 raise AssertionError(

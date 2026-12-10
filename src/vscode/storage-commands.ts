@@ -81,10 +81,8 @@ export async function showVsCodeDiagnostics(deps: VsCodeStorageCommandDeps): Pro
 export async function manageVsCodeStorage(deps: VsCodeStorageCommandDeps): Promise<void> {
   const { workspace, opfs, files, getActiveDiskCache, getCurrentRuntime, updatePersistStatus, errorText } = deps;
   try {
-    const activeDiskCache = getActiveDiskCache();
-    const readyRuntime = getCurrentRuntime();
     const [info, savedArchives] = await Promise.all([
-      getStorageSummary(repository, opfs, activeDiskCache),
+      getStorageSummary(repository, opfs, getActiveDiskCache()),
       import("../archives/library.ts")
         .then(({ ArchiveLibrary }) => new ArchiveLibrary().listSaved())
         .catch(() => []),
@@ -270,7 +268,7 @@ export async function manageVsCodeStorage(deps: VsCodeStorageCommandDeps): Promi
       if (budgetPick.value === "unlimited") {
         void vscode.window.showInformationMessage("CVMFS cache budget set to unlimited.");
       } else {
-        const res = await pruneCvmfsDiskCache(repository, activeDiskCache);
+        const res = await pruneCvmfsDiskCache(repository, getActiveDiskCache());
         void vscode.window.showInformationMessage(
           res.evictedCount > 0
             ? `CVMFS budget updated. Pruned ${res.evictedCount} object(s) (${formatSize(res.evictedBytes)}).`
@@ -298,7 +296,7 @@ export async function manageVsCodeStorage(deps: VsCodeStorageCommandDeps): Promi
       );
       if (!srcPick) return;
       setContainerSourceMode(srcPick.value);
-      readyRuntime?.setContainerSource(srcPick.value);
+      getCurrentRuntime()?.setContainerSource(srcPick.value);
       void vscode.window.showInformationMessage(
         srcPick.value === "auto"
           ? "Container source set to Stream .simg → CVMFS for newly prepared builds."
@@ -308,7 +306,7 @@ export async function manageVsCodeStorage(deps: VsCodeStorageCommandDeps): Promi
     }
 
     if (picked.action === "prune") {
-      const res = await pruneCvmfsDiskCache(repository, activeDiskCache);
+      const res = await pruneCvmfsDiskCache(repository, getActiveDiskCache());
       void vscode.window.showInformationMessage(
         res.evictedCount > 0
           ? `Pruned ${res.evictedCount} CVMFS object(s) (${formatSize(res.evictedBytes)}).`
@@ -324,7 +322,7 @@ export async function manageVsCodeStorage(deps: VsCodeStorageCommandDeps): Promi
         "Clear CVMFS Cache",
       );
       if (confirm !== "Clear CVMFS Cache") return;
-      await clearCvmfsDiskCache(repository, activeDiskCache);
+      await clearCvmfsDiskCache(repository, getActiveDiskCache());
       void vscode.window.showInformationMessage("Cleared CVMFS disk cache.");
       return;
     }

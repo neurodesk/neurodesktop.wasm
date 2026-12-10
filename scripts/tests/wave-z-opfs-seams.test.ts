@@ -152,6 +152,12 @@ describe("Wave Z Track 3A — OPFS extracted seams (writer-lock, sync, drain, fa
       const errRes = await lock2.acquire(0);
       assert.equal(errRes.acquired, false);
       assert.equal(errRes.reason, "error");
+
+      // Missing navigator.locks also fails closed so two tabs can never write concurrently.
+      Object.defineProperty(navigator, "locks", { configurable: true, writable: true, value: undefined });
+      const missingLocksRes = await lock2.acquire(0);
+      assert.equal(missingLocksRes.acquired, false);
+      assert.equal(missingLocksRes.reason, "error");
     } finally {
       env.restore();
     }

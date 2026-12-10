@@ -344,10 +344,20 @@ export function mountLocalFoldersPanel(options: LocalFoldersPanelOptions): {
     host.append(list);
   };
 
+  let refreshScheduled = false;
+  const scheduleExplorerRefresh = () => {
+    if (refreshScheduled) return;
+    refreshScheduled = true;
+    queueMicrotask(() => {
+      refreshScheduled = false;
+      void refreshExplorer().catch(() => {});
+    });
+  };
+
   const unsubscribe = localMounts.onChange((ev) => {
     render();
     if (ev.type === "attach" || ev.type === "detach" || ev.type === "restore" || ev.type === "forget") {
-      void refreshExplorer().catch(() => {});
+      scheduleExplorerRefresh();
     }
     if (ev.type === "unavailable" && ev.reason) {
       notify(ev.reason);
