@@ -647,9 +647,9 @@ describe("Wave Z Track 2 — zero-waste archive adoption, resume, and cross-tab 
       },
     });
 
-    const libOwner = new ArchiveLibrary(async () => storage, { remoteStaleMs: 60 });
-    const libObserver = new ArchiveLibrary(async () => storage, { remoteStaleMs: 60 });
-    const libCompetitor = new ArchiveLibrary(async () => failingStorage, { remoteStaleMs: 60 });
+    const libOwner = new ArchiveLibrary(async () => storage, { remoteStaleMs: 40 });
+    const libObserver = new ArchiveLibrary(async () => storage, { remoteStaleMs: 40 });
+    const libCompetitor = new ArchiveLibrary(async () => failingStorage, { remoteStaleMs: 40 });
     const seenByObserver: Array<{ state: string; error?: string }> = [];
     const unsub = libObserver.subscribe((ev) => {
       if (ev.build === build) seenByObserver.push({ state: ev.state, error: ev.error });
@@ -663,14 +663,14 @@ describe("Wave Z Track 2 — zero-waste archive adoption, resume, and cross-tab 
       assert.equal(libObserver.isSavingRemotely(build), true);
       assert.equal(libObserver.remoteProgress(build)?.done, 40);
 
-      // Pause sweep interference by checking right after remoteStaleMs elapses; even if
-      // updatedAt is stale (> 60ms), the exclusive lock is still held by libOwner.
-      await new Promise((r) => setTimeout(r, 90));
+      // Wait 55ms (> remoteStaleMs=40ms, < 100ms periodic sweep interval) so updatedAt is stale
+      // while the exclusive lock is still held by libOwner.
+      await new Promise((r) => setTimeout(r, 55));
       const queriesBefore = queryCount;
 
       // Competing tab attempts save -> broadcasts "starting" then lock-contention "error".
       await assert.rejects(() => libCompetitor.saveBuild(build, undefined, { mirror: "S3" }), /another operation/i);
-      await new Promise((r) => setTimeout(r, 40));
+      await new Promise((r) => setTimeout(r, 25));
 
       assert.ok(queryCount > queriesBefore, "lock ownership check must consult navigator.locks.query");
       assert.equal(libObserver.isSavingRemotely(build), true, "throttled live owner must survive competitor lock error");
@@ -681,13 +681,40 @@ describe("Wave Z Track 2 — zero-waste archive adoption, resume, and cross-tab 
         "observer must not emit competitor lock-contention error while original owner holds lock",
       );
 
-      // Now release lock (simulating crashed owner) and wait past remoteStaleMs -> competitor can clear/replace!
+      // Now verify the unheld-lock branch directly via a fresh observer whose periodic sweep
+      // has not yet fired (< 100ms): competitor starting+error replaces and clears the dead record.
       lockHeld = false;
-      await new Promise((r) => setTimeout(r, 120));
-      // Even if sweep hasn't evicted yet, competitor error with unheld lock clears the dead record.
-      await assert.rejects(() => libCompetitor.saveBuild(build, undefined, { mirror: "S3" }), /another operation/i);
-      await new Promise((r) => setTimeout(r, 40));
-      assert.equal(libObserver.isSavingRemotely(build), false, "dead remote save with unheld lock must be cleared");
+      const libDeadCheck = new ArchiveLibrary(async () => storage, { remoteStaleMs: 30 });
+      const seenDeadCheck: string[] = [];
+      const unsubDead = libDeadCheck.subscribe((ev) => {
+        if (ev.build === build) seenDeadCheck.push(ev.state);
+      });
+      const bc = new BroadcastChannel("neurodesk-archive-progress-v1");
+      try {
+        bc.postMessage({
+          v: 1,
+          sender: "tab-crashed",
+          opId: "op-crashed",
+          event: { build, done: 50, total: 100, state: "downloading" },
+        });
+        for (let i = 0; i < 20 && !libDeadCheck.isSavingRemotely(build); i++) {
+          await new Promise((r) => setTimeout(r, 5));
+        }
+        assert.equal(libDeadCheck.isSavingRemotely(build), true);
+        // Wait 45ms (> remoteStaleMs=30ms, well before 100ms sweep interval).
+        await new Promise((r) => setTimeout(r, 45));
+        assert.equal(libDeadCheck.isSavingRemotely(build), true, "sweep should not have run yet");
+        await assert.rejects(() => libCompetitor.saveBuild(build, undefined, { mirror: "S3" }), /another operation/i);
+        for (let i = 0; i < 20 && libDeadCheck.isSavingRemotely(build); i++) {
+          await new Promise((r) => setTimeout(r, 5));
+        }
+        assert.equal(libDeadCheck.isSavingRemotely(build), false, "dead remote save with unheld lock must be cleared");
+        assert.ok(seenDeadCheck.includes("error"), `expected competitor error to clear dead record, got ${JSON.stringify(seenDeadCheck)}`);
+      } finally {
+        bc.close();
+        unsubDead();
+        libDeadCheck.dispose();
+      }
 
       hold.resolve();
       await pOwner.catch(() => {});
@@ -696,6 +723,102 @@ describe("Wave Z Track 2 — zero-waste archive adoption, resume, and cross-tab 
       libOwner.dispose();
       libObserver.dispose();
       libCompetitor.dispose();
+      if (prevNav) Object.defineProperty(globalThis, "navigator", prevNav);
+      else delete (globalThis as Record<string, unknown>).navigator;
+    }
+  });
+
+  it("Round 5: queued starting event from a third tab cannot resurrect a save that already completed", async () => {
+    const build = "niimath_1.0_arm64_20250113";
+    const lockQueryGate = deferred<{ held: Array<{ name: string; mode: string }>; pending: [] }>();
+    let queryCalls = 0;
+    const prevNav = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+    Object.defineProperty(globalThis, "navigator", {
+      configurable: true,
+      writable: true,
+      value: {
+        locks: {
+          async query() {
+            queryCalls++;
+            if (queryCalls === 1) return lockQueryGate.promise;
+            return { held: [], pending: [] };
+          },
+        },
+      },
+    });
+
+    const libObserver = new ArchiveLibrary(undefined, { remoteStaleMs: 30 });
+    const seenStates: string[] = [];
+    const unsub = libObserver.subscribe((ev) => {
+      if (ev.build === build) seenStates.push(ev.state);
+    });
+    const bc = new BroadcastChannel("neurodesk-archive-progress-v1");
+    try {
+      // 1. Tab A has an active downloading record that goes stale (> 30ms, before 100ms sweep).
+      bc.postMessage({
+        v: 1,
+        sender: "tab-a",
+        opId: "op-a",
+        event: { build, done: 10, total: 100, state: "downloading" },
+      });
+      for (let i = 0; i < 20 && !libObserver.isSavingRemotely(build); i++) {
+        await new Promise((r) => setTimeout(r, 5));
+      }
+      assert.equal(libObserver.isSavingRemotely(build), true);
+      await new Promise((r) => setTimeout(r, 45));
+
+      // 2. Tab B broadcasts "starting" -> triggers deferred navigator.locks.query() (stays pending).
+      bc.postMessage({
+        v: 1,
+        sender: "tab-b",
+        opId: "op-b",
+        event: { build, done: 0, total: 0, state: "starting" },
+      });
+      for (let i = 0; i < 20 && queryCalls === 0; i++) {
+        await new Promise((r) => setTimeout(r, 5));
+      }
+      assert.equal(queryCalls, 1, "Tab B starting must have entered deferred locks.query()");
+
+      // 3. While Tab B's lock query is pending, Tab C broadcasts starting (queued!), then
+      // downloading + complete (authoritative, run immediately!).
+      bc.postMessage({
+        v: 1,
+        sender: "tab-c",
+        opId: "op-c",
+        event: { build, done: 0, total: 0, state: "starting" },
+      });
+      bc.postMessage({
+        v: 1,
+        sender: "tab-c",
+        opId: "op-c",
+        event: { build, done: 50, total: 100, state: "downloading" },
+      });
+      bc.postMessage({
+        v: 1,
+        sender: "tab-c",
+        opId: "op-c",
+        event: { build, done: 100, total: 100, state: "complete" },
+      });
+      for (let i = 0; i < 20 && !seenStates.includes("complete"); i++) {
+        await new Promise((r) => setTimeout(r, 5));
+      }
+      assert.equal(libObserver.isSavingRemotely(build), false, "save should be cleared after Tab C complete");
+
+      // 4. Now resolve Tab B's deferred lock query and let the conflict queue drain.
+      lockQueryGate.resolve({ held: [], pending: [] });
+      await new Promise((r) => setTimeout(r, 30));
+
+      assert.equal(
+        libObserver.isSavingRemotely(build),
+        false,
+        "queued Tab C starting event must NOT resurrect an already-completed save",
+      );
+      assert.equal(libObserver.remoteProgress(build), undefined);
+    } finally {
+      lockQueryGate.resolve({ held: [], pending: [] });
+      bc.close();
+      unsub();
+      libObserver.dispose();
       if (prevNav) Object.defineProperty(globalThis, "navigator", prevNav);
       else delete (globalThis as Record<string, unknown>).navigator;
     }

@@ -62,6 +62,7 @@ export class ArchiveLibrary {
   private readonly progressMap = new Map<string, ArchiveSaveProgress>();
   private readonly remoteProgressMap = new Map<string, RemoteSaveRecord>();
   private readonly pendingConflictChecks = new Map<string, Promise<void>>();
+  private readonly remoteEpoch = new Map<string, number>();
   private readonly listeners = new Set<(event: ArchiveSaveProgress) => void>();
   private readonly openStorage?: () => Promise<ArchiveStorage | undefined>;
   private readonly remoteStaleMs: number;
@@ -180,13 +181,21 @@ export class ArchiveLibrary {
     }
   }
 
+  private bumpRemoteEpoch(build: string): number {
+    const next = (this.remoteEpoch.get(build) ?? 0) + 1;
+    this.remoteEpoch.set(build, next);
+    return next;
+  }
+
   private chainConflictWork(build: string, work: () => Promise<void> | void): void {
     const prev = this.pendingConflictChecks.get(build) ?? Promise.resolve();
     const next = prev
       .catch(() => {})
       .then(async () => {
         if (this.disposed) return;
-        await work();
+        try {
+          await work();
+        } catch {}
       });
     this.pendingConflictChecks.set(build, next);
     void next.finally(() => {
@@ -200,14 +209,17 @@ export class ArchiveLibrary {
     build: string,
     expectedExisting: RemoteSaveRecord,
     msg: ValidBroadcastEnvelope,
+    capturedEpoch: number,
   ): void {
     this.chainConflictWork(build, async () => {
+      if ((this.remoteEpoch.get(build) ?? 0) !== capturedEpoch) return;
       const current = this.remoteProgressMap.get(build);
       if (current !== expectedExisting) return;
       if (Date.now() - current.updatedAt <= this.remoteStaleMs) return;
 
       const held = await this.isLockHeldExclusively(build);
       if (this.disposed) return;
+      if ((this.remoteEpoch.get(build) ?? 0) !== capturedEpoch) return;
       if (this.remoteProgressMap.get(build) !== expectedExisting) return;
       if (held === true) {
         // Original sender still holds the exclusive lock (heartbeat was merely throttled):
@@ -234,7 +246,7 @@ export class ArchiveLibrary {
     });
   }
 
-  private applyRemoteMessage(msg: ValidBroadcastEnvelope): void {
+  private applyRemoteMessage(msg: ValidBroadcastEnvelope, capturedEpoch: number): void {
     if (this.disposed) return;
     const incoming: ArchiveSaveProgress = { ...msg.event, remote: true };
     const now = Date.now();
@@ -250,7 +262,7 @@ export class ArchiveLibrary {
       if (existing && !sameOwner) {
         if (existingFresh) return;
         if (this.hasLockQuery()) {
-          this.enqueueConflictCheck(incoming.build, existing, msg);
+          this.enqueueConflictCheck(incoming.build, existing, msg, capturedEpoch);
           return;
         }
       }
@@ -268,7 +280,7 @@ export class ArchiveLibrary {
     if (existing && !sameOwner && incoming.state === "starting") {
       if (existingFresh) return;
       if (this.hasLockQuery()) {
-        this.enqueueConflictCheck(incoming.build, existing, msg);
+        this.enqueueConflictCheck(incoming.build, existing, msg, capturedEpoch);
         return;
       }
     }
@@ -315,11 +327,25 @@ export class ArchiveLibrary {
           sameOwner ||
           (!isTerminalState(msg.event.state) && msg.event.state !== "starting");
 
-        if (!isAuthoritative && this.pendingConflictChecks.has(build)) {
-          this.chainConflictWork(build, () => this.applyRemoteMessage(msg));
+        if (isAuthoritative) {
+          // Advance the per-build epoch so any older non-authoritative events queued behind
+          // an in-flight lock query (e.g., a third tab's stale "starting" followed immediately
+          // by its own "downloading" and "complete") are discarded rather than resurrecting
+          // an already-completed save.
+          const epoch = this.bumpRemoteEpoch(build);
+          this.applyRemoteMessage(msg, epoch);
           return;
         }
-        this.applyRemoteMessage(msg);
+
+        const capturedEpoch = this.remoteEpoch.get(build) ?? 0;
+        if (this.pendingConflictChecks.has(build)) {
+          this.chainConflictWork(build, () => {
+            if ((this.remoteEpoch.get(build) ?? 0) !== capturedEpoch) return;
+            this.applyRemoteMessage(msg, capturedEpoch);
+          });
+          return;
+        }
+        this.applyRemoteMessage(msg, capturedEpoch);
       };
       (ch as unknown as { unref?: () => void }).unref?.();
       this.channel = ch;
@@ -470,6 +496,7 @@ export class ArchiveLibrary {
     this.listeners.clear();
     this.remoteProgressMap.clear();
     this.pendingConflictChecks.clear();
+    this.remoteEpoch.clear();
     if (this.channel) {
       try {
         this.channel.close();

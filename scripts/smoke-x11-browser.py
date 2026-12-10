@@ -17,7 +17,7 @@ import sys
 import time
 from pathlib import Path
 
-from playwright.sync_api import Page, sync_playwright
+from playwright.sync_api import Page, TimeoutError as PlaywrightTimeoutError, sync_playwright
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 if str(REPO_ROOT) not in sys.path:
@@ -100,11 +100,14 @@ def _type_in_xterm(page: Page, command: str, deadline: float) -> None:
         page.keyboard.type(command, delay=min(8, max_delay))
     _remaining_ms(deadline, "pressing Enter in xterm")
     page.keyboard.press("Enter")
+    if time.monotonic() > deadline:
+        raise TimeoutError("Exceeded budget while pressing Enter in xterm.")
 
 
-def _terminal_text(page: Page) -> str:
-    return page.evaluate(
-        "() => document.querySelector('#terminal .xterm-rows')?.textContent || document.querySelector('#terminal')?.textContent || ''"
+def _terminal_text(page: Page, timeout_ms: int) -> str:
+    return page.locator("#terminal").first.evaluate(
+        "(el) => el.querySelector('.xterm-rows')?.textContent || el.textContent || ''",
+        timeout=timeout_ms,
     )
 
 
@@ -112,7 +115,15 @@ def _wait_terminal_pattern(page: Page, pattern: re.Pattern[str], deadline: float
     start = time.monotonic()
     last = ""
     while time.monotonic() < deadline:
-        last = _terminal_text(page)
+        left_ms = int((deadline - time.monotonic()) * 1000)
+        if left_ms <= 0:
+            break
+        try:
+            last = _terminal_text(page, left_ms)
+        except PlaywrightTimeoutError:
+            break
+        if time.monotonic() > deadline:
+            break
         m = pattern.search(last)
         if m is not None:
             return m
@@ -214,16 +225,24 @@ def run_smoke(*, url: str | None, trace_dir: Path | None, container: str) -> Non
 
             x11_deadline = step_deadline(180.0)
             last_status = ""
+            x11_ready = False
             while time.monotonic() < x11_deadline:
-                last_status = (
-                    status_el.text_content(timeout=_remaining_ms(x11_deadline, "reading display-status")) or ""
-                ).strip()
+                left_ms = int((x11_deadline - time.monotonic()) * 1000)
+                if left_ms <= 0:
+                    break
+                try:
+                    last_status = (status_el.text_content(timeout=left_ms) or "").strip()
+                except PlaywrightTimeoutError:
+                    break
+                if time.monotonic() > x11_deadline:
+                    break
                 if "DISPLAY=:0" in last_status:
+                    x11_ready = True
                     break
                 if "failed" in last_status.lower() or "error" in last_status.lower():
                     raise RuntimeError(f"X11 startup failed: {last_status}")
                 _sleep_bounded(page, 500, x11_deadline)
-            else:
+            if not x11_ready:
                 raise TimeoutError(f"Timed out waiting for X11 ready; status={last_status!r}")
             log(f"X11 ready: {last_status!r}")
 
@@ -233,6 +252,8 @@ def run_smoke(*, url: str | None, trace_dir: Path | None, container: str) -> Non
             non_zero_baseline = False
             while time.monotonic() < base_deadline:
                 cand = page.evaluate(SAMPLE_CANVAS_JS, list(XEV_GEOM))
+                if time.monotonic() > base_deadline:
+                    break
                 if cand and cand.get("sample"):
                     baseline = cand
                     if any(v > 0 for v in cand["sample"]):
@@ -257,14 +278,23 @@ def run_smoke(*, url: str | None, trace_dir: Path | None, container: str) -> Non
             best_changed = 0.0
             best_region_changed = 0.0
             saw_title = False
+            painted = False
             last_status = ""
             while time.monotonic() < paint_deadline:
-                last_status = (
-                    status_el.text_content(timeout=_remaining_ms(paint_deadline, "reading display-status")) or ""
-                ).strip()
+                left_ms = int((paint_deadline - time.monotonic()) * 1000)
+                if left_ms <= 0:
+                    break
+                try:
+                    last_status = (status_el.text_content(timeout=left_ms) or "").strip()
+                except PlaywrightTimeoutError:
+                    break
+                if time.monotonic() > paint_deadline:
+                    break
                 if window_title in last_status:
                     saw_title = True
                 snap = page.evaluate(SAMPLE_CANVAS_JS, list(XEV_GEOM))
+                if time.monotonic() > paint_deadline:
+                    break
                 if snap and snap.get("sample") and snap.get("regionSample"):
                     colors, changed = _compare_canvas_samples(baseline["sample"], snap["sample"])
                     _, region_changed = _compare_canvas_samples(baseline["regionSample"], snap["regionSample"])
@@ -277,9 +307,10 @@ def run_smoke(*, url: str | None, trace_dir: Path | None, container: str) -> Non
                             f"colors={colors}, changed_pixels={changed * 100:.1f}%, "
                             f"window_region_changed={region_changed * 100:.1f}%"
                         )
+                        painted = True
                         break
                 _sleep_bounded(page, 500, paint_deadline)
-            else:
+            if not painted:
                 raise AssertionError(
                     f"X11 window did not paint within timeout: saw_title={saw_title}, "
                     f"best_colors={best_colors}, best_changed={best_changed * 100:.1f}%, "
@@ -293,18 +324,26 @@ def run_smoke(*, url: str | None, trace_dir: Path | None, container: str) -> Non
             )
             stop_deadline = step_deadline(60.0)
             last_status = ""
+            stopped_cleanly = False
             while time.monotonic() < stop_deadline:
-                last_status = (
-                    status_el.text_content(timeout=_remaining_ms(stop_deadline, "reading display-status")) or ""
-                ).strip()
+                left_ms = int((stop_deadline - time.monotonic()) * 1000)
+                if left_ms <= 0:
+                    break
+                try:
+                    last_status = (status_el.text_content(timeout=left_ms) or "").strip()
+                except PlaywrightTimeoutError:
+                    break
+                if time.monotonic() > stop_deadline:
+                    break
                 low = last_status.lower()
                 if "busy" in low:
                     raise AssertionError(f"Stop X11 left desktop image mount busy: {last_status!r}")
                 if "x11 idle" in low and window_title not in last_status:
                     log(f"X11 stopped cleanly: {last_status!r}")
+                    stopped_cleanly = True
                     break
                 _sleep_bounded(page, 400, stop_deadline)
-            else:
+            if not stopped_cleanly:
                 raise TimeoutError(f"Timed out waiting for clean Stop X11 idle status; status={last_status!r}")
 
             log("Verifying post-stop xev fails cleanly without a running X server…")
