@@ -63,7 +63,9 @@ export async function startVsCode(ctx: VsCodeShellContext): Promise<void> {
     void vscode.window.showWarningMessage(msg);
   };
 
-  registerSwitchView(opfs);
+  registerSwitchView(opfs, () => ({
+    container: new URLSearchParams(location.search).get("container")?.trim() || undefined,
+  }));
   const persistStatus = registerPersistStatus({ opfs, files, errorText });
   ctx.onPersistStateChange.current = persistStatus.update;
 

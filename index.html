@@ -203,6 +203,13 @@
               <div><dt>Resources</dt><dd id="memory"></dd></div>
               <div><dt>Repository</dt><dd><span id="repository" role="status">Connecting to CVMFS</span></dd></div>
             </dl>
+            <div class="persist-row">
+              <label class="persist-toggle" title="Keep /data files in browser storage across reloads (shared with JupyterLite, Containers, and VS Code)">
+                <input id="persist-data" type="checkbox" disabled>
+                <span>Persist <code>/data</code></span>
+              </label>
+              <span id="persist-status" class="muted" role="status"></span>
+            </div>
             <div class="diagnostics-actions">
               <button id="copy-diagnostics" type="button">Copy diagnostics</button>
               <span id="diagnostics-status" class="muted" role="status"></span>

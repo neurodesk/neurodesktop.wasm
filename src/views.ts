@@ -1,4 +1,4 @@
-/** The site's interfaces to Neurodesk. Containers, VS Code, and JupyterLite share persisted /data when enabled. */
+/** The site's interfaces to Neurodesk. All four interfaces share persisted /data when enabled. */
 export const VIEWS = [
   { id: "desktop", label: "Desktop", page: "index.html", title: "The Neurodesktop graphical session with applications, terminal and files" },
   { id: "containers", label: "Containers", page: "containers.html", title: "Run any Neurodesk container with a terminal, files, notebooks and viewers" },
@@ -8,9 +8,54 @@ export const VIEWS = [
 
 export type ViewId = (typeof VIEWS)[number]["id"];
 
+export interface ViewSwitchState {
+  /** Active container tool/build name (carried across Containers, JupyterLite, and VS Code). */
+  container?: string;
+  /** Active workspace-relative file path under /data (e.g. `tutorials/demo.ipynb`). */
+  file?: string;
+}
+
+const VALID_CONTAINER_RE = /^[A-Za-z0-9._+-]{1,128}$/;
+
+function sanitizeRelativeFile(raw: string | undefined): string | undefined {
+  if (!raw) return undefined;
+  let clean = raw.trim().replace(/^\/+/, "");
+  if (clean.startsWith("data/")) clean = clean.slice("data/".length);
+  if (!clean || clean.includes("..") || clean.includes("\\") || /[\0-\x1f]/.test(clean)) {
+    return undefined;
+  }
+  return clean;
+}
+
+/**
+ * Builds a stateful navigation URL for switching to `target` while carrying over
+ * the active container and/or workspace file when supported by the target view.
+ */
+export function buildStatefulViewUrl(
+  target: ViewId,
+  baseUrl: URL | string,
+  state?: ViewSwitchState,
+): string {
+  const url = new URL(typeof baseUrl === "string" ? baseUrl : baseUrl.href);
+  if (!state || target === "desktop") return url.href;
+  const container = state.container?.trim();
+  if (container && VALID_CONTAINER_RE.test(container)) {
+    url.searchParams.set("container", container);
+  }
+  const file = sanitizeRelativeFile(state.file);
+  if (file) {
+    if (target === "jupyter" && file.toLowerCase().endsWith(".ipynb")) {
+      url.searchParams.set("notebook", file);
+    } else if (target === "containers" || target === "vscode") {
+      url.searchParams.set("open", file);
+    }
+  }
+  return url.href;
+}
+
 /** The URL of `view`'s page, next to the current one. */
-export function viewUrl(view: (typeof VIEWS)[number]): string {
-  return new URL(view.page, location.href).href;
+export function viewUrl(view: (typeof VIEWS)[number], state?: ViewSwitchState): string {
+  return buildStatefulViewUrl(view.id, new URL(view.page, location.href), state);
 }
 
 const STYLE = `
@@ -37,6 +82,8 @@ const STYLE = `
 export interface ViewSwitcherOptions {
   /** Called on plain left-click navigation to another view; return false to cancel navigation. */
   beforeNavigate?: (target: ViewId) => Promise<boolean>;
+  /** Supplies live container/file context to carry into target view URLs on navigation. */
+  getState?: () => ViewSwitchState;
 }
 
 /** Adds the shared logo and interface navigation to the top bar. */
@@ -68,17 +115,18 @@ export function addViewSwitcher(
   nav.className = "view-links";
   nav.setAttribute("aria-label", "Neurodesk interfaces");
   let navigating = false;
+  const targetLinks: Array<{ view: (typeof VIEWS)[number]; link: HTMLAnchorElement }> = [];
+  const refreshLinks = () => {
+    const state = options?.getState?.();
+    for (const entry of targetLinks) {
+      entry.link.href = viewUrl(entry.view, state);
+    }
+  };
   for (const view of VIEWS) {
     const link = document.createElement("a");
-    link.href = viewUrl(view);
+    link.href = viewUrl(view, options?.getState?.());
     link.textContent = view.label;
-    if (view.id === "desktop") {
-      link.title = `${view.title}. Separate desktop session (does not share /data with Containers, VS Code, or JupyterLite).`;
-    } else if (current === "desktop") {
-      link.title = `${view.title}. Opens a new session (Containers, VS Code, and JupyterLite share /data when Persist /data is enabled).`;
-    } else {
-      link.title = `${view.title}. Shares /data when Persist /data is enabled.`;
-    }
+    link.title = `${view.title}. Shares /data when Persist /data is enabled.`;
     if (view.id === current) {
       link.setAttribute("aria-current", "page");
       link.addEventListener("click", event => {
@@ -87,27 +135,35 @@ export function addViewSwitcher(
         details.open = false;
         summary.focus();
       });
-    } else if (options?.beforeNavigate) {
-      const beforeNavigate = options.beforeNavigate;
-      link.addEventListener("click", event => {
-        if (event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
-        event.preventDefault();
-        if (navigating) return;
-        navigating = true;
-        details.open = false;
-        void beforeNavigate(view.id)
-          .catch(() => true)
-          .then((proceed) => {
-            if (proceed) {
-              location.href = link.href;
-            } else {
-              navigating = false;
-            }
-          });
-      });
+    } else {
+      targetLinks.push({ view, link });
+      if (options?.beforeNavigate) {
+        const beforeNavigate = options.beforeNavigate;
+        link.addEventListener("click", event => {
+          if (event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+          event.preventDefault();
+          if (navigating) return;
+          navigating = true;
+          details.open = false;
+          const dest = viewUrl(view, options.getState?.());
+          link.href = dest;
+          void beforeNavigate(view.id)
+            .catch(() => true)
+            .then((proceed) => {
+              if (proceed) {
+                location.href = dest;
+              } else {
+                navigating = false;
+              }
+            });
+        });
+      }
     }
     nav.append(link);
   }
+  details.addEventListener("toggle", () => {
+    if (details.open) refreshLinks();
+  });
   const webapps = document.createElement("a");
   webapps.className = "view-link-divider";
   webapps.href = "https://webapps.neurodesk.org/";

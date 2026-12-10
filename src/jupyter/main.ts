@@ -52,8 +52,12 @@ const opfs = new OpfsPersistence(workspace, {
   onError: (msg) => headerUi?.setRuntimeStatus(msg, "failed"),
   onStateChange: () => headerUi?.syncPersistUi(),
 });
+let runtimeSessionRef: { selectedContainer: string } | undefined;
 addViewSwitcher(headerLeft, "jupyter", $("h1"), {
   beforeNavigate: () => opfs.beforeNavigate(),
+  getState: () => ({
+    container: runtimeSessionRef?.selectedContainer || initialContainer,
+  }),
 });
 const dirMtimes = new DirMtimeCache();
 const localMounts = new LazyLocalMounts({ workspace });
@@ -125,6 +129,7 @@ const session = new JupyterRuntimeSession({
   onDisposeDisplayHost: () => displayBridge.disposeHost(),
   errorText,
 });
+runtimeSessionRef = session;
 
 const displayBridge = createDisplayBridge({
   displayWanted,

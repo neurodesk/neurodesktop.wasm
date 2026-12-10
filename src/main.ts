@@ -12,7 +12,6 @@ installPreloadRecovery();
 
 const topbar = document.querySelector<HTMLElement>(".topbar")!;
 const controls = topbar.querySelector<HTMLElement>(".controls")!;
-addViewSwitcher(topbar, "desktop", controls);
 
 const shareControls = controls.querySelector<HTMLElement>("#share-controls")!;
 const displayScaleButton = controls.querySelector<HTMLButtonElement>("#display-scale")!;
@@ -47,6 +46,10 @@ const earlyClicks = latchEarlyClicks(["#apps-open", "#cache-open"]);
 const runtimePromise = import("./desktop-boot.ts").then(({ initDesktopRuntime }) =>
   initDesktopRuntime({ appendLog: sessionLog.append }),
 );
+
+addViewSwitcher(topbar, "desktop", controls, {
+  beforeNavigate: async () => (await runtimePromise.catch(() => undefined))?.beforeNavigate() ?? true,
+});
 
 wireCopyDiagnostics(copyDiagnosticsButton, diagnosticsStatus, async () => {
   try {

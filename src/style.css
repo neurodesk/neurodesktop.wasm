@@ -103,6 +103,20 @@ button:hover, summary:hover, details[open] > summary { background: var(--slate);
   border-color: var(--accent);
   background: var(--slate);
 }
+.persist-row {
+  display: flex;
+  align-items: center;
+  gap: .6rem;
+  flex-wrap: wrap;
+  margin-bottom: .5rem;
+}
+.persist-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: .4rem;
+  cursor: pointer;
+  font-size: .9rem;
+}
 .diagnostics-actions {
   display: flex;
   align-items: center;

@@ -9,6 +9,9 @@ import { ArchiveSource, hasIndexedArchive, loadArchiveIndex } from "./archives/s
 import type { Mirror } from "./archives/mirrors.ts";
 type Mode = "auto" | "CVMFS" | "stream" | "local";
 const archiveRetryMs = 5 * 60_000;
+const ARCHIVE_PROGRESS_CHANNEL = "neurodesk-archive-progress-v1";
+let nextDownloadTabSeq = 1;
+let nextDownloadOpSeq = 1;
 export type DownloadState = "idle" | "planning" | "downloading" | "cancelling" | "complete" | "cancelled" | "error";
 export interface DownloadStatus {
   build: string; state: DownloadState; done: number; total: number; error: string;
@@ -16,6 +19,8 @@ export interface DownloadStatus {
 }
 
 export class ContainerDownloads {
+  private readonly tabId = `nd-desk-dl-${Date.now()}-${nextDownloadTabSeq++}-${Math.random().toString(36).slice(2, 8)}`;
+  private channel?: BroadcastChannel;
   private guest?: GuestArchives;
   private sessionGen = 0;
   private readonly storage = ArchiveStorage.open().catch(() => undefined);
@@ -28,6 +33,69 @@ export class ContainerDownloads {
   private readonly opening = new Map<string, Promise<string>>();
   private readonly retryAfter = new Map<string, number>();
   private readonly preferred = new Map<string, Mirror>();
+
+  constructor() {
+    this.initCrossTabChannel();
+  }
+
+  private initCrossTabChannel(): void {
+    if (typeof BroadcastChannel === "undefined") return;
+    try {
+      const ch = new BroadcastChannel(ARCHIVE_PROGRESS_CHANNEL);
+      ch.onmessage = (ev) => {
+        const msg = ev.data as {
+          v?: number;
+          sender?: string;
+          event?: { build?: string; state?: string; done?: number; total?: number };
+        } | undefined;
+        if (!msg || msg.v !== 1 || msg.sender === this.tabId || !msg.event?.build) return;
+        const build = msg.event.build;
+        if (!arm64Build.test(build) || this.tasks.has(build)) return;
+        if (msg.event.state === "complete") {
+          void this.storage.then(async (storage) => {
+            if (!storage || this.tasks.has(build)) return;
+            const info = await storage.info(build).catch(() => undefined);
+            if (info?.state.complete) {
+              this.set(build, {
+                saved: true,
+                total: info.file.size,
+                done: info.file.size,
+                state: this.status(build).mode === "local" ? "complete" : "idle",
+                error: "",
+              });
+            }
+          });
+        }
+      };
+      (ch as unknown as { unref?: () => void }).unref?.();
+      this.channel = ch;
+    } catch {
+      this.channel = undefined;
+    }
+  }
+
+  private broadcastSave(
+    opId: string,
+    event: {
+      build: string;
+      done: number;
+      total: number;
+      state: "starting" | "downloading" | "verifying" | "complete" | "cancelled" | "error";
+      error?: string;
+    },
+  ): void {
+    if (!this.channel) return;
+    try {
+      this.channel.postMessage({ v: 1, sender: this.tabId, opId, event });
+    } catch {}
+  }
+
+  dispose(): void {
+    if (this.channel) {
+      try { this.channel.close(); } catch {}
+      this.channel = undefined;
+    }
+  }
   prefer(build: string, mirror: Mirror) { this.preferred.set(build, mirror); }
 
   resolve(build: string): Promise<string> {
@@ -187,10 +255,14 @@ export class ContainerDownloads {
     }
     const job = new AbortController();
     this.tasks.set(build, job);
+    const saveOpId = action === "save" ? `desk-op-${nextDownloadOpSeq++}` : undefined;
+    let lastSaveDone = 0;
+    let lastSaveTotal = 0;
     const previous = this.status(build);
     let final: Partial<DownloadStatus>;
     try {
       if (!automatic) this.set(build, { state: "planning", error: "" });
+      if (saveOpId) this.broadcastSave(saveOpId, { build, done: 0, total: 0, state: "starting" });
       const storage = await this.storage;
       const chosen = new ArchiveSource(build, mirror);
       if (action === "cvmfs") {
@@ -220,9 +292,20 @@ export class ContainerDownloads {
           await this.releaseReadLock(build);
         }
         await storage.save(build, source?.source ?? chosen, job.signal, (done, total) => {
-          if (done < total && performance.now() - last < 180) return;
+          lastSaveDone = done;
+          lastSaveTotal = total;
+          const isVerifying = total > 0 && done >= total;
+          if (!isVerifying && performance.now() - last < 180) return;
           last = performance.now();
           this.set(build, { state: "downloading", done, total });
+          if (saveOpId) {
+            this.broadcastSave(saveOpId, {
+              build,
+              done,
+              total,
+              state: isVerifying ? "verifying" : "downloading",
+            });
+          }
         }, file, source, { enableOnComplete: true });
         this.set(build, { saved: true });
         if (gen !== this.sessionGen || this.guest !== guest) {
@@ -275,6 +358,26 @@ export class ContainerDownloads {
         ? "The archive mirror could not be reached. Download the .simg and choose the file below."
         : (error as Error).message || String(error) };
     } finally { this.tasks.delete(build); }
+    if (saveOpId) {
+      if (final.state === "complete") {
+        this.broadcastSave(saveOpId, {
+          build,
+          done: final.done ?? lastSaveDone,
+          total: final.total ?? lastSaveTotal,
+          state: "complete",
+        });
+      } else if (final.state === "cancelled") {
+        this.broadcastSave(saveOpId, { build, done: lastSaveDone, total: lastSaveTotal, state: "cancelled" });
+      } else if (final.state === "error") {
+        this.broadcastSave(saveOpId, {
+          build,
+          done: lastSaveDone,
+          total: lastSaveTotal,
+          state: "error",
+          error: final.error,
+        });
+      }
+    }
     if (!automatic || final.state !== "error") this.set(build, final);
   }
   cancel(build: string) { this.tasks.get(build)?.abort(); }

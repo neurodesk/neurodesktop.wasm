@@ -63,6 +63,9 @@ const opfs = new OpfsPersistence(workspace, {
 });
 addViewSwitcher($("header"), "containers", $("header h1"), {
   beforeNavigate: () => opfs.beforeNavigate(),
+  getState: () => ({
+    container: toolPanel?.selectedTool || new URLSearchParams(location.search).get("container")?.trim() || undefined,
+  }),
 });
 
 let runtime: ContainerRuntime | undefined;

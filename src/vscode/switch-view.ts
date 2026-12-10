@@ -1,8 +1,11 @@
 import * as vscode from "vscode";
 import type { OpfsPersistence } from "../storage/opfs.ts";
-import { VIEWS, viewUrl } from "../views.ts";
+import { VIEWS, viewUrl, type ViewSwitchState } from "../views.ts";
 
-export function registerSwitchView(opfs: OpfsPersistence): void {
+export function registerSwitchView(
+  opfs: OpfsPersistence,
+  getState?: () => ViewSwitchState,
+): void {
   const views = vscode.window.createStatusBarItem("neurodesk.views", vscode.StatusBarAlignment.Left, 101);
   views.name = "Neurodesk interfaces";
   views.text = "$(window) VS Code";
@@ -14,10 +17,7 @@ export function registerSwitchView(opfs: OpfsPersistence): void {
     const picked = await vscode.window.showQuickPick(
       VIEWS.filter((view) => view.id !== "vscode").map((view) => ({
         label: view.label,
-        detail:
-          view.id === "desktop"
-            ? `${view.title} (separate desktop session; does not share /data)`
-            : `${view.title} (shares /data when OPFS persistence is enabled)`,
+        detail: `${view.title} (shares /data when OPFS persistence is enabled)`,
         view,
       })),
       { title: "Switch Neurodesk interface" },
@@ -34,6 +34,12 @@ export function registerSwitchView(opfs: OpfsPersistence): void {
         if (choice !== "Leave anyway") return;
       }
     }
-    location.href = viewUrl(picked.view);
+    const baseState = getState?.() ?? {};
+    const activeUri = vscode.window.activeTextEditor?.document.uri;
+    const activeFile =
+      activeUri?.scheme === "file" && activeUri.path.startsWith("/data/")
+        ? activeUri.path.slice("/data/".length)
+        : undefined;
+    location.href = viewUrl(picked.view, { ...baseState, file: baseState.file ?? activeFile });
   });
 }

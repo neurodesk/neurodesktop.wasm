@@ -1,3 +1,4 @@
+import { Workspace } from "./app/files.ts";
 import { archiveOverlay, rawRoot } from "./archives/overlay.ts";
 import { setupCacheManager } from "./cache-manager.ts";
 import { availabilityFiles, createApplicationCatalog } from "./applications.ts";
@@ -15,6 +16,8 @@ import { attachDesktop, desktopSize, type AttachedDesktop } from "./display.ts";
 import { bootProgress } from "./boot-progress.ts";
 import { prepareCpus } from "./cpus.ts";
 import { enableFolderSharing } from "./sharing.ts";
+import { LocalMemoryFs } from "./storage/memory-fs.ts";
+import { isOpfsSupported, OpfsPersistence } from "./storage/opfs.ts";
 import kernelWasm from "virtual:desktop-kernel";
 import { createKernel, type KernelHandle, type WorkerKernel } from "unkernel/web";
 import { Cvmfs } from "./cvmfs/filesystem.ts";
@@ -29,6 +32,7 @@ export interface DesktopShellDeps {
 
 export interface DesktopRuntime {
   boot(): Promise<void>;
+  beforeNavigate(): Promise<boolean>;
   collectDiagnosticsJson(): Promise<string>;
   e2eHost: DesktopE2EHost;
 }
@@ -55,7 +59,61 @@ export function initDesktopRuntime(shell: DesktopShellDeps): DesktopRuntime {
   const progressBar = document.querySelector<HTMLProgressElement>("#boot-progress")!;
   const streamLabel = document.querySelector<HTMLElement>("#desktop-transfer")!;
   const streamBar = document.querySelector<HTMLProgressElement>("#desktop-progress")!;
+  const persistCheckbox = document.querySelector<HTMLInputElement>("#persist-data");
+  const persistStatus = document.querySelector<HTMLElement>("#persist-status");
   const progress = bootProgress(progressBar, status);
+
+  const workspace = new Workspace(new LocalMemoryFs());
+  const opfs = new OpfsPersistence(workspace, {
+    onError: (msg) => {
+      appendLog(`\nOPFS /data: ${msg}\n`);
+      syncPersistUi();
+    },
+    onStateChange: () => syncPersistUi(),
+  });
+
+  function syncPersistUi(): void {
+    if (!persistCheckbox || !persistStatus) return;
+    if (!isOpfsSupported()) {
+      persistCheckbox.checked = false;
+      persistCheckbox.disabled = true;
+      persistStatus.textContent = "OPFS unavailable in this browser";
+      return;
+    }
+    const st = opfs.state();
+    if (st === "readonly") {
+      persistCheckbox.checked = false;
+      persistCheckbox.disabled = true;
+      persistStatus.textContent = opfs.writerLockAvailable()
+        ? "Other tab closed — reload to save /data"
+        : "Read-only (another tab is saving /data)";
+      return;
+    }
+    persistCheckbox.disabled = false;
+    persistCheckbox.checked = st === "writing";
+    persistStatus.textContent =
+      st === "writing"
+        ? "Saving /data (shared with Jupyter, Containers & VS Code)"
+        : st === "error"
+          ? opfs.lastError() || "OPFS error"
+          : "In-memory only";
+  }
+
+  const opfsInitPromise = opfs.initOnStartup().catch((err) => {
+    appendLog(`\nOPFS startup: ${errorText(err)}\n`);
+  });
+  void opfsInitPromise.finally(() => syncPersistUi());
+
+  if (persistCheckbox) {
+    persistCheckbox.addEventListener("change", () => {
+      const want = persistCheckbox.checked;
+      persistCheckbox.disabled = true;
+      void (want ? opfs.enableAndSync() : opfs.disable())
+        .catch((err) => appendLog(`\nOPFS toggle failed: ${errorText(err)}\n`))
+        .finally(() => syncPersistUi());
+    });
+  }
+  syncPersistUi();
 
   let activeCvmfs: Cvmfs | undefined;
   let attachedDesktop: AttachedDesktop | undefined;
@@ -78,15 +136,15 @@ export function initDesktopRuntime(shell: DesktopShellDeps): DesktopRuntime {
   });
 
   async function collectDiagnosticsJson(): Promise<string> {
-    const [{ buildSanitizedDiagnosticsReport, cvmfsDiagnosticsFromRuntime, probeWebGpuMainThread }, { getCvmfsBudgetPreset }] =
-      await Promise.all([import("./diagnostics.ts"), import("./cvmfs/cache.ts")]);
-    const [webgpu, disk, estimate, persisted] = await Promise.all([
+    const [
+      { buildSanitizedDiagnosticsReport, cvmfsDiagnosticsFromRuntime, probeWebGpuMainThread },
+      { getStorageSummary },
+    ] = await Promise.all([import("./diagnostics.ts"), import("./storage/storage-summary.ts")]);
+    const disk = await cacheManager.storage.catch(() => undefined);
+    const [webgpu, storage] = await Promise.all([
       probeWebGpuMainThread(),
-      cacheManager.storage.catch(() => undefined),
-      navigator.storage?.estimate?.().catch(() => undefined),
-      navigator.storage?.persisted?.().catch(() => undefined),
+      getStorageSummary(repository, opfs, disk),
     ]);
-    const cvmfsStats = disk ? await disk.stats().catch(() => ({ count: 0, bytes: 0 })) : { count: 0, bytes: 0 };
     const cvmfs = cvmfsDiagnosticsFromRuntime(
       activeCvmfs ? { cvmfs: activeCvmfs } : undefined,
       repository,
@@ -96,22 +154,7 @@ export function initDesktopRuntime(shell: DesktopShellDeps): DesktopRuntime {
       appVersion: "1.0.0",
       webgpu,
       cvmfs,
-      storage: {
-        opfsState: "n/a",
-        persistEnabled: false,
-        storagePersisted: persisted,
-        opfsFiles: 0,
-        opfsBytes: 0,
-        usageBytes: estimate?.usage,
-        quotaBytes: estimate?.quota,
-        cvmfsObjects: cvmfsStats.count,
-        cvmfsBytes: cvmfsStats.bytes,
-        cvmfsBudgetPreset: getCvmfsBudgetPreset(),
-        archiveRangeEntries: 0,
-        mlCacheEntries: 0,
-        mlCacheBytes: 0,
-        mlCacheUnknownSizeEntries: 0,
-      },
+      storage,
     });
     return JSON.stringify(report, null, 2);
   }
@@ -324,6 +367,14 @@ export function initDesktopRuntime(shell: DesktopShellDeps): DesktopRuntime {
       // longer to reach the first guest command than the SDK's default 30 s.
       const ready = await vm.exec("/bin/true", [], { user: "user", timeout: 600_000, signal: session.signal });
       if (ready.exitCode) throw new Error("Guest services failed to start.");
+      // Mount shared OPFS-backed /data workspace before XFCE/apps start so files persist
+      // and stay shared across Full Desktop, JupyterLite, Containers, and VS Code.
+      await opfsInitPromise;
+      try {
+        await vm.mount("/data", workspace.memory, { readOnly: false, timeout: 60_000 });
+      } catch (err) {
+        appendLog(`\nCould not mount persistent /data workspace: ${errorText(err)}\n`);
+      }
       // Start the optional virpipe socket after the command service is available.
       // The native KMS desktop already uses the virtio-gpu render node.
       if (vm.gl) {
@@ -403,6 +454,7 @@ export function initDesktopRuntime(shell: DesktopShellDeps): DesktopRuntime {
 
   return {
     boot,
+    beforeNavigate: () => opfs.beforeNavigate(),
     collectDiagnosticsJson,
     e2eHost: {
       attachDesktopDisplay,
