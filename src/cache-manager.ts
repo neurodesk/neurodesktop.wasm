@@ -172,6 +172,8 @@ export function setupCacheManager(repository: string) {
     vmStopped() {
       return downloads.vmStopped();
     },
+    /** Live boot/CVMFS catalog loading status displayed in Applications while the catalog loads. */
+    loadingStatus(text: string) { library.setStatus(text); },
     /** The guest application catalog is ready; launching never waits for storage. */
     desktopReady(catalog: ApplicationCatalog) { library.ready(catalog); },
     /** First cache-missed guest read inside a build's Apptainer image. */

@@ -111,35 +111,52 @@ export function initDesktopRuntime(shell: DesktopShellDeps): DesktopRuntime {
     return JSON.stringify(report, null, 2);
   }
 
+  async function openCvmfs(signal: AbortSignal): Promise<Cvmfs> {
+    const [{ default: initSqlJs }, { default: sqliteWasm }] = await Promise.all([
+      import("sql.js"),
+      import("sql.js/dist/sql-wasm.wasm?url"),
+    ]);
+    signal.throwIfAborted();
+    const sqlite = await initSqlJs({ locateFile: () => sqliteWasm });
+    return Cvmfs.open({
+      repository,
+      mirrors,
+      masterKey,
+      sqlite,
+      activity,
+      disk: await cacheManager.storage,
+      signal,
+      onContainerLoading: (build) => cacheManager.containerLoading(build),
+    });
+  }
+
   async function mountRepository(
     vm: KernelHandle,
     signal: AbortSignal,
     menuBundle?: MenuBundle,
+    preopened?: Promise<Cvmfs>,
   ): Promise<Cvmfs | undefined> {
     let fs: Cvmfs | undefined;
     try {
-      const [{ default: initSqlJs }, { default: sqliteWasm }] = await Promise.all([
-        import("sql.js"),
-        import("sql.js/dist/sql-wasm.wasm?url"),
-      ]);
-      const sqlite = await initSqlJs({ locateFile: () => sqliteWasm });
-      fs = await Cvmfs.open({
-        repository,
-        mirrors,
-        masterKey,
-        sqlite,
-        activity,
-        disk: await cacheManager.storage,
-        onContainerLoading: (build) => cacheManager.containerLoading(build),
-      });
+      cacheManager.loadingStatus("Connecting to CVMFS…");
+      fs = await (preopened ?? openCvmfs(signal));
       signal.throwIfAborted();
       repoStatus.textContent = "Mounting CVMFS…";
+      cacheManager.loadingStatus("Mounting CVMFS repository…");
       await vm.mount(rawRoot, fs, { readOnly: true, timeout: 180_000 });
       await vm.mount(mountPath, archiveOverlay(fs, cacheManager.resolveImage), { readOnly: true, timeout: 180_000 });
       signal.throwIfAborted();
       await cacheManager.connected(vm, fs);
       activeCvmfs = fs;
       repoStatus.textContent = "Loading Neurodesk applications…";
+      const bundleMatches = Boolean(
+        menuBundle && menuBundle.catalog === fs.snapshot.rootCatalog && /^[a-f0-9]{64}$/.test(menuBundle.sha256),
+      );
+      cacheManager.loadingStatus(
+        bundleMatches
+          ? "Loading Neurodesk application catalog…"
+          : "Indexing Neurodesk applications from live CVMFS (this can take ~1 minute after a CVMFS update)…",
+      );
     } catch (error) {
       fs?.close();
       if (activeCvmfs === fs) activeCvmfs = undefined;
@@ -153,6 +170,7 @@ export function initDesktopRuntime(shell: DesktopShellDeps): DesktopRuntime {
       try {
         await restoreApplicationMenu(vm, fs.snapshot.rootCatalog, menuBundle, signal);
       } catch (error) {
+        cacheManager.loadingStatus("Indexing Neurodesk applications from live CVMFS…");
         appendLog(`\nLoading menu from CVMFS: ${errorText(error)}\n`);
       }
       signal.throwIfAborted();
@@ -165,6 +183,7 @@ export function initDesktopRuntime(shell: DesktopShellDeps): DesktopRuntime {
       if (menu.stderr) appendLog(`\n${menu.stderr}`);
       if (menu.exitCode !== 0) throw new Error(`Neurodesk menu setup exited with code ${menu.exitCode}`);
       repoStatus.textContent = `CVMFS · revision ${fs.snapshot.revision}`;
+      cacheManager.loadingStatus("Finalizing Neurodesk application catalog…");
       return fs;
     } catch (error) {
       if (signal.aborted) return;
@@ -296,6 +315,25 @@ export function initDesktopRuntime(shell: DesktopShellDeps): DesktopRuntime {
           .catch((error) => appendLog(errorText(error)));
       }
       progress.finish("kernel", "vm", "guest");
+      // Overlap CVMFS discovery/SQLite verification with Xorg/XFCE startup so Applications
+      // populate immediately once the desktop becomes interactive.
+      cacheManager.loadingStatus("Connecting to CVMFS while desktop starts…");
+      const preopenedCvmfs = openCvmfs(session.signal);
+      // Prevent unhandled rejection if boot aborts before mountRepository awaits preopenedCvmfs,
+      // and close any opened handle if the session aborts before mount completes.
+      void preopenedCvmfs.then(
+        (fs) => {
+          if (session.signal.aborted) fs.close();
+        },
+        () => {},
+      );
+      session.signal.addEventListener(
+        "abort",
+        () => {
+          void preopenedCvmfs.then((fs) => fs.close(), () => {});
+        },
+        { once: true },
+      );
       await waitForDesktop(vm, session.signal);
       if (failed) return;
       progress.finish("desktop");
@@ -305,7 +343,7 @@ export function initDesktopRuntime(shell: DesktopShellDeps): DesktopRuntime {
       enableDesktopReadyLauncher(vm, canvas, session.signal, appendLog);
       // Application discovery can finish after the desktop becomes interactive.
       const [filesystem] = await Promise.all([
-        mountRepository(vm, session.signal, image.menu),
+        mountRepository(vm, session.signal, image.menu, preopenedCvmfs),
         installNiimathGzip(vm, "apptainer"),
       ]);
       if (session.signal.aborted) return;

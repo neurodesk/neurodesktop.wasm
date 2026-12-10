@@ -95,6 +95,7 @@ export function setupApplicationLibrary(downloads: ContainerDownloads, openCache
   let applications: Application[] = [];
   let builds = new Map<string, ApplicationBuild>();
   let selected: Application | undefined;
+  let loading = "";
   let unavailable = "";
   const commandCache = new Map<string, Promise<string[]>>();
   const launching = new Set<string>();
@@ -109,7 +110,7 @@ export function setupApplicationLibrary(downloads: ContainerDownloads, openCache
   function renderList() {
     if (!catalog) {
       list.replaceChildren();
-      count.textContent = unavailable || "Applications appear here shortly after the desktop starts.";
+      count.textContent = unavailable || loading || "Applications appear here shortly after the desktop starts.";
       search.disabled = filter.disabled = true;
       return;
     }
@@ -556,6 +557,7 @@ export function setupApplicationLibrary(downloads: ContainerDownloads, openCache
   return {
     ready(next: ApplicationCatalog) {
       catalog = next;
+      loading = "";
       unavailable = "";
       builds = new Map(next.builds.map(build => [build.id, build]));
       const grouped = new Map<string, ApplicationBuild[]>();
@@ -578,6 +580,10 @@ export function setupApplicationLibrary(downloads: ContainerDownloads, openCache
         if (selected) select(selected);
         else if (!touchInput.matches && !search.disabled && dialog.dataset.view !== "detail") search.focus();
       }
+    },
+    setStatus(text: string) {
+      loading = text;
+      if (!catalog && !unavailable) count.textContent = loading || "Applications appear here shortly after the desktop starts.";
     },
     unavailable(reason: string) {
       unavailable = reason;
