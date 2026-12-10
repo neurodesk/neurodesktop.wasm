@@ -43,6 +43,7 @@ const REQUIRED_FEDERATED = [
 const REQUIRED_APPROVAL_OVERRIDES = [
   "jupyterlab-ai-commands:execute-in-kernel",
   "jupyterlab-ai-commands:delete-file",
+  "jupyterlab-ai-commands:delete-cell",
   "docmanager:delete-file",
   "console:inject",
   "fileeditor:run-all",

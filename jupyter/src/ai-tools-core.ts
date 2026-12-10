@@ -286,7 +286,6 @@ export const SAFE_AUTO_APPROVE_COMMANDS: ReadonlySet<string> = new Set([
   "jupyterlab-ai-commands:create-notebook",
   "jupyterlab-ai-commands:add-cell",
   "jupyterlab-ai-commands:set-cell-content",
-  "jupyterlab-ai-commands:delete-cell",
   "jupyterlab-ai-commands:set-file-content",
   "jupyterlab-ai-commands:save-notebook",
   "jupyterlab-ai-commands:copy-file",
@@ -307,15 +306,78 @@ export type AgentCommandPolicyResult =
   | { allowed: false; reason: string };
 
 /**
+ * Verifies that Vercel AI SDK / Jupyternaut recorded an explicit user approval
+ * (`tool-approval-request` in an assistant message paired with a trailing
+ * `tool-approval-response` with `approved: true`) for THIS exact `toolCallId`.
+ * Binds execution to the approval decision for that tool call, eliminating
+ * TOCTOU races if `commandsRequiringApproval` changes or finishes loading
+ * between Jupyternaut's approval check and tool execution.
+ */
+export function hasVerifiedToolCallApproval(options: unknown): boolean {
+  if (!options || typeof options !== "object") return false;
+  const { toolCallId, messages } = options as { toolCallId?: unknown; messages?: unknown };
+  if (typeof toolCallId !== "string" || !toolCallId || !Array.isArray(messages) || messages.length === 0) {
+    return false;
+  }
+  const last = messages[messages.length - 1];
+  if (!last || typeof last !== "object") return false;
+  const lastMsg = last as { role?: unknown; content?: unknown };
+  if (lastMsg.role !== "tool" || !Array.isArray(lastMsg.content)) return false;
+
+  const approvalIds = new Set<string>();
+  for (const msg of messages) {
+    if (!msg || typeof msg !== "object") continue;
+    const { role, content } = msg as { role?: unknown; content?: unknown };
+    if (role !== "assistant" || !Array.isArray(content)) continue;
+    for (const part of content) {
+      if (
+        part &&
+        typeof part === "object" &&
+        (part as { type?: unknown }).type === "tool-approval-request" &&
+        (part as { toolCallId?: unknown }).toolCallId === toolCallId &&
+        typeof (part as { approvalId?: unknown }).approvalId === "string"
+      ) {
+        approvalIds.add((part as { approvalId: string }).approvalId);
+      }
+    }
+  }
+  if (approvalIds.size === 0) return false;
+
+  for (const part of lastMsg.content) {
+    if (
+      part &&
+      typeof part === "object" &&
+      (part as { type?: unknown }).type === "tool-approval-response" &&
+      (part as { approved?: unknown }).approved === true &&
+      typeof (part as { approvalId?: unknown }).approvalId === "string" &&
+      approvalIds.has((part as { approvalId: string }).approvalId)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export interface AgentCommandPolicyOptions {
+  /**
+   * When true (execution time), any non-allowlisted command MUST ALSO carry
+   * a verified per-`toolCallId` user approval in `callOptions.messages`.
+   */
+  requireApprovalProof?: boolean;
+  callOptions?: unknown;
+}
+
+/**
  * Default-deny policy for Jupyternaut's generic `execute_command` tool:
  * - Meta-command dispatchers are unconditionally blocked.
  * - Audited safe commands in `SAFE_AUTO_APPROVE_COMMANDS` are allowed.
  * - Any other command is allowed ONLY when listed in `commandsRequiringApproval`
- *   (so Jupyternaut's approval gate already prompted the user before execution).
+ *   and (at execution time) paired with a verified user approval for that toolCallId.
  */
 export function evaluateAgentCommandPolicy(
   commandId: unknown,
   commandsRequiringApproval: readonly string[],
+  policyOptions: AgentCommandPolicyOptions = {},
 ): AgentCommandPolicyResult {
   if (typeof commandId !== "string" || !commandId || commandId !== commandId.trim()) {
     return { allowed: false, reason: "Invalid commandId: expected a non-empty trimmed string." };
@@ -330,13 +392,19 @@ export function evaluateAgentCommandPolicy(
   if (SAFE_AUTO_APPROVE_COMMANDS.has(id)) {
     return { allowed: true };
   }
-  if (commandsRequiringApproval.includes(id)) {
-    return { allowed: true };
+  if (!commandsRequiringApproval.includes(id)) {
+    return {
+      allowed: false,
+      reason: `Command '${id}' is blocked because it is neither in the safe AI command allowlist nor gated by commandsRequiringApproval.`,
+    };
   }
-  return {
-    allowed: false,
-    reason: `Command '${id}' is blocked because it is neither in the safe AI command allowlist nor gated by commandsRequiringApproval.`,
-  };
+  if (policyOptions.requireApprovalProof && !hasVerifiedToolCallApproval(policyOptions.callOptions)) {
+    return {
+      allowed: false,
+      reason: `Command '${id}' requires verified user approval for this tool call before execution.`,
+    };
+  }
+  return { allowed: true };
 }
 
 export interface GenericAiToolLike {
@@ -354,12 +422,12 @@ export function isWrappedAgentTool(tool: unknown): boolean {
 
 /**
  * Wraps `@jupyter-ai/agent-lite`'s `execute_command` tool with our default-deny
- * command policy so unlisted execution/deletion commands and meta-dispatchers
- * cannot bypass approval.
+ * command policy and per-toolCallId approval verification so unlisted commands,
+ * meta-dispatchers, and settings-load races cannot bypass user approval.
  */
 export function wrapExecuteCommandTool<T extends GenericAiToolLike>(
   original: T,
-  getCommandsRequiringApproval: () => Promise<readonly string[]>,
+  getCommandsRequiringApprovalSync: () => readonly string[],
 ): T {
   const origExecute = original.execute;
   if (!origExecute) return original;
@@ -367,8 +435,11 @@ export function wrapExecuteCommandTool<T extends GenericAiToolLike>(
     ...original,
     [NEURODESK_WRAPPED_TOOL]: true,
     execute: async (input: { commandId?: unknown; args?: unknown }, options?: unknown) => {
-      const gated = await getCommandsRequiringApproval();
-      const policy = evaluateAgentCommandPolicy(input?.commandId, gated);
+      const gated = getCommandsRequiringApprovalSync();
+      const policy = evaluateAgentCommandPolicy(input?.commandId, gated, {
+        requireApprovalProof: true,
+        callOptions: options,
+      });
       if (!policy.allowed) {
         return { success: false, error: policy.reason };
       }

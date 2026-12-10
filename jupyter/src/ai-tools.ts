@@ -25,11 +25,26 @@ export const neurodeskAiToolsPlugin: JupyterFrontEndPlugin<void> = {
     agentSettings: IAgentSettings | null,
   ) => {
     if (toolRegistry) {
-      // Fail-closed: if agentSettings is unavailable, treat the approval list as empty so only
-      // audited safe commands in SAFE_AUTO_APPROVE_COMMANDS can run through execute_command.
-      const getCommandsRequiringApproval = async (): Promise<readonly string[]> => {
+      let settingsReady = false;
+      if (agentSettings) {
+        void agentSettings.ready.then(() => {
+          settingsReady = true;
+        });
+      }
+
+      // Synchronous, fail-closed reader for execute_command: never awaits settings readiness
+      // mid-call (which would open a TOCTOU gap vs Jupyternaut's synchronous approval check),
+      // and wrapExecuteCommandTool additionally verifies the per-toolCallId approval proof.
+      const getCommandsRequiringApprovalSync = (): readonly string[] => {
+        if (!agentSettings || !settingsReady) return [];
+        const list = agentSettings.config.commandsRequiringApproval;
+        return Array.isArray(list) ? list : [];
+      };
+
+      const getCommandsRequiringApprovalAsync = async (): Promise<readonly string[]> => {
         if (!agentSettings) return [];
         await agentSettings.ready;
+        settingsReady = true;
         const list = agentSettings.config.commandsRequiringApproval;
         return Array.isArray(list) ? list : [];
       };
@@ -37,11 +52,11 @@ export const neurodeskAiToolsPlugin: JupyterFrontEndPlugin<void> = {
       const guardGenericCommandTools = () => {
         const execTool = toolRegistry.get("execute_command");
         if (execTool && !isWrappedAgentTool(execTool)) {
-          toolRegistry.add("execute_command", wrapExecuteCommandTool(execTool, getCommandsRequiringApproval));
+          toolRegistry.add("execute_command", wrapExecuteCommandTool(execTool, getCommandsRequiringApprovalSync));
         }
         const discoverTool = toolRegistry.get("discover_commands");
         if (discoverTool && !isWrappedAgentTool(discoverTool)) {
-          toolRegistry.add("discover_commands", wrapDiscoverCommandsTool(discoverTool, getCommandsRequiringApproval));
+          toolRegistry.add("discover_commands", wrapDiscoverCommandsTool(discoverTool, getCommandsRequiringApprovalAsync));
         }
       };
 

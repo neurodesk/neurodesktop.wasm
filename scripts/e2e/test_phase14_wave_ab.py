@@ -288,7 +288,7 @@ def _start_mock_openai_server() -> tuple[ThreadingHTTPServer, int, list[dict[str
                 else:
                     docdel_denied = "denied" in str(tool_by_id["call_docdel_1"]).lower()
                     emit_text("chatcmpl-wave-ab-10", f"NEURODESK_DOCDEL_DENIED_OK denied={docdel_denied}")
-            else:
+            elif len(user_msgs) == 6:
                 if "call_meta_1" not in tool_by_id:
                     emit_tool_calls(
                         "chatcmpl-wave-ab-11",
@@ -318,6 +318,58 @@ def _start_mock_openai_server() -> tuple[ThreadingHTTPServer, int, list[dict[str
                         meta_res.get("error", "")
                     ).lower()
                     emit_text("chatcmpl-wave-ab-12", f"NEURODESK_META_BLOCKED_OK blocked={meta_blocked}")
+            elif len(user_msgs) == 7:
+                if "call_delcell_1" not in tool_by_id:
+                    emit_tool_calls(
+                        "chatcmpl-wave-ab-13",
+                        [
+                            {
+                                "index": 0,
+                                "id": "call_delcell_1",
+                                "type": "function",
+                                "function": {
+                                    "name": "execute_command",
+                                    "arguments": json.dumps(
+                                        {
+                                            "commandId": "jupyterlab-ai-commands:delete-cell",
+                                            "args": {
+                                                "notebookPath": "wave_ab_pin_test.ipynb",
+                                                "cellIndex": 0,
+                                            },
+                                        }
+                                    ),
+                                },
+                            }
+                        ],
+                    )
+                else:
+                    delcell_denied = "denied" in str(tool_by_id["call_delcell_1"]).lower()
+                    emit_text("chatcmpl-wave-ab-14", f"NEURODESK_DELCELL_DENIED_OK denied={delcell_denied}")
+            else:
+                if "call_pin_approve_1" not in tool_by_id:
+                    emit_tool_calls(
+                        "chatcmpl-wave-ab-15",
+                        [
+                            {
+                                "index": 0,
+                                "id": "call_pin_approve_1",
+                                "type": "function",
+                                "function": {
+                                    "name": "execute_command",
+                                    "arguments": json.dumps(
+                                        {
+                                            "commandId": "neurodesk:pin-notebook-container",
+                                            "args": {"path": "wave_ab_pin_test.ipynb", "tool": "niimath"},
+                                        }
+                                    ),
+                                },
+                            }
+                        ],
+                    )
+                else:
+                    pin_res = _parse_tool_json(tool_by_id["call_pin_approve_1"])
+                    pin_ok = pin_res.get("success") is True and pin_res.get("commandId") == "neurodesk:pin-notebook-container"
+                    emit_text("chatcmpl-wave-ab-16", f"NEURODESK_PIN_APPROVED_OK ok={pin_ok}")
 
             self.wfile.write(b"data: [DONE]\n\n")
             self.wfile.flush()
@@ -517,8 +569,47 @@ def test_39_wave_ab_jupyter_ai_lite_tools_and_agent_loop(smoke: SmokeSession) ->
             f"Expected docmanager:delete-file rejection and meta-dispatcher block to preserve wave_ab_probe.txt, got: {probe_final!r}"
         )
 
+        # Turn 7: verify `jupyterlab-ai-commands:delete-cell` requires explicit approval.
+        chat_input = lab.locator('textarea:not([aria-hidden="true"]):visible').first
+        chat_input.click()
+        chat_input.fill("Delete notebook cell.")
+        chat_input.press("Enter")
+
+        reject_btn = lab.locator("button.jp-ai-tool-call-permission-btn-reject-once:visible").first
+        reject_btn.wait_for(state="visible", timeout=20000)
+        reject_btn.click()
+        reject_btn.wait_for(state="detached", timeout=10000)
+        lab.get_by_text("NEURODESK_DELCELL_DENIED_OK denied=True").first.wait_for(
+            state="visible", timeout=30000
+        )
+
+        # Turn 8: verify APPROVING a gated `execute_command` passes per-toolCallId approval
+        # verification and executes cleanly (`neurodesk:pin-notebook-container` -> `niimath`).
+        chat_input = lab.locator('textarea:not([aria-hidden="true"]):visible').first
+        chat_input.click()
+        chat_input.fill("Approve pinning niimath.")
+        chat_input.press("Enter")
+
+        approve_btn = lab.locator("button.jp-ai-tool-call-permission-btn-allow-once:visible").first
+        approve_btn.wait_for(state="visible", timeout=20000)
+        approve_btn.click()
+        approve_btn.wait_for(state="detached", timeout=10000)
+        lab.get_by_text("NEURODESK_PIN_APPROVED_OK ok=True").first.wait_for(
+            state="visible", timeout=30000
+        )
+
+        nb_pinned = page.evaluate(
+            """async () => {
+              const raw = await window.__neurodesk.read("wave_ab_pin_test.ipynb");
+              return JSON.parse(new TextDecoder().decode(raw));
+            }"""
+        )
+        assert nb_pinned.get("metadata", {}).get("neurodesk", {}).get("tool") == "niimath", (
+            f"Expected approved execute_command pin to update notebook metadata, got: {nb_pinned}"
+        )
+
         # Inspect transmitted tool schemas and system prompt on the first LLM request.
-        assert len(requests_seen) == 12, f"Expected 12 LLM turns across 6 prompts, saw {len(requests_seen)}"
+        assert len(requests_seen) == 16, f"Expected 16 LLM turns across 8 prompts, saw {len(requests_seen)}"
         first_body = requests_seen[0]["body"]
         tools_by_name = {
             t.get("function", {}).get("name"): t.get("function", {})

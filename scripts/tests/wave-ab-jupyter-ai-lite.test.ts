@@ -7,6 +7,7 @@ import {
   createNeurodeskAiTools,
   evaluateAgentCommandPolicy,
   filterNeurodeskTools,
+  hasVerifiedToolCallApproval,
   isWrappedAgentTool,
   makeAiJsonSchema,
   NEURODESK_AI_SKILL,
@@ -511,6 +512,7 @@ describe("Wave AB — Packaging and approval-gate config invariants", () => {
       // Additional execution & destructive workspace commands
       "jupyterlab-ai-commands:execute-in-kernel",
       "jupyterlab-ai-commands:delete-file",
+      "jupyterlab-ai-commands:delete-cell",
       "docmanager:delete-file",
       // Neurodesk side-effect commands
       "neurodesk:git-clone",
@@ -552,20 +554,42 @@ describe("Wave AB — Packaging and approval-gate config invariants", () => {
     assert.deepEqual(new Set(NIIVUE_SUPPORTED_EXTENSIONS), registeredExts);
   });
 
-  it("enforces default-deny command policy and blocks meta-dispatchers in execute_command / discover_commands", async () => {
-    // Meta-dispatchers are blocked even if manually placed in commandsRequiringApproval.
+  it("enforces default-deny command policy, per-toolCallId approval binding, and meta-dispatcher blocks", async () => {
+    const approvedOpts = (toolCallId: string, approvalId = "appr-1") => ({
+      toolCallId,
+      messages: [
+        {
+          role: "assistant",
+          content: [{ type: "tool-approval-request", approvalId, toolCallId }],
+        },
+        {
+          role: "tool",
+          content: [{ type: "tool-approval-response", approvalId, approved: true }],
+        },
+      ],
+    });
+
+    // Meta-dispatchers are blocked even if manually placed in commandsRequiringApproval AND approved.
     for (const meta of BLOCKED_META_COMMANDS) {
-      const res = evaluateAgentCommandPolicy(meta, [meta]);
+      const res = evaluateAgentCommandPolicy(meta, [meta], {
+        requireApprovalProof: true,
+        callOptions: approvedOpts("call-meta"),
+      });
       assert.equal(res.allowed, false, `Expected meta-dispatcher ${meta} to stay blocked`);
     }
 
     // Safe allowlisted commands are allowed; execution/deletion commands are never in the safe set.
     assert.equal(evaluateAgentCommandPolicy("jupyterlab-ai-commands:list-directory", []).allowed, true);
-    assert.equal(SAFE_AUTO_APPROVE_COMMANDS.has("console:inject"), false);
-    assert.equal(SAFE_AUTO_APPROVE_COMMANDS.has("fileeditor:run-all"), false);
-    assert.equal(SAFE_AUTO_APPROVE_COMMANDS.has("docmanager:delete-file"), false);
-    assert.equal(SAFE_AUTO_APPROVE_COMMANDS.has("jupyterlab-ai-commands:delete-file"), false);
-    assert.equal(SAFE_AUTO_APPROVE_COMMANDS.has("jupyterlab-ai-commands:execute-in-kernel"), false);
+    for (const forbidden of [
+      "console:inject",
+      "fileeditor:run-all",
+      "docmanager:delete-file",
+      "jupyterlab-ai-commands:delete-file",
+      "jupyterlab-ai-commands:delete-cell",
+      "jupyterlab-ai-commands:execute-in-kernel",
+    ]) {
+      assert.equal(SAFE_AUTO_APPROVE_COMMANDS.has(forbidden), false, `${forbidden} must not be auto-approved`);
+    }
 
     // Unlisted commands and padded command IDs fail closed unless explicitly gated.
     assert.equal(evaluateAgentCommandPolicy("console:inject", []).allowed, false);
@@ -573,27 +597,64 @@ describe("Wave AB — Packaging and approval-gate config invariants", () => {
     assert.equal(evaluateAgentCommandPolicy(" console:inject ", ["console:inject"]).allowed, false);
     assert.equal(evaluateAgentCommandPolicy("application:clear-browser-data", []).allowed, false);
 
-    // Wrapped execute_command refuses blocked commands without invoking the underlying handler.
+    // hasVerifiedToolCallApproval checks exact pairing in the trailing tool message.
+    assert.equal(hasVerifiedToolCallApproval(approvedOpts("call-ok", "appr-ok")), true);
+    assert.equal(hasVerifiedToolCallApproval({ toolCallId: "call-ok", messages: [] }), false);
+    assert.equal(
+      hasVerifiedToolCallApproval({
+        toolCallId: "call-ok",
+        messages: [
+          { role: "assistant", content: [{ type: "tool-approval-request", approvalId: "appr-1", toolCallId: "call-ok" }] },
+          { role: "tool", content: [{ type: "tool-approval-response", approvalId: "appr-1", approved: false }] },
+        ],
+      }),
+      false,
+    );
+    assert.equal(
+      hasVerifiedToolCallApproval({
+        toolCallId: "call-other",
+        messages: approvedOpts("call-ok", "appr-1").messages,
+      }),
+      false,
+    );
+
+    // Wrapped execute_command refuses blocked commands AND unapproved gated calls (eliminating TOCTOU races).
     const calls: string[] = [];
     const rawExec = {
       inputSchema: makeAiJsonSchema({ type: "object", properties: { commandId: { type: "string" } } }),
-      execute: async (input: { commandId: string }) => {
+      execute: async (input: { commandId: string }, _options?: unknown) => {
         calls.push(input.commandId);
         return { success: true, commandId: input.commandId };
       },
     };
-    const wrappedExec = wrapExecuteCommandTool(rawExec, async () => ["docmanager:delete-file"]);
+    const wrappedExec = wrapExecuteCommandTool(rawExec, () => ["docmanager:delete-file"]);
     assert.equal(isWrappedAgentTool(wrappedExec), true);
 
-    const blockedMeta = (await wrappedExec.execute!({ commandId: "apputils:run-first-enabled" })) as { success: boolean; error?: string };
+    const blockedMeta = (await wrappedExec.execute!(
+      { commandId: "apputils:run-first-enabled" },
+      approvedOpts("call-meta"),
+    )) as { success: boolean; error?: string };
     assert.equal(blockedMeta.success, false);
     assert.match(String(blockedMeta.error), /meta-command dispatcher/);
 
     const blockedUnlisted = (await wrappedExec.execute!({ commandId: "filebrowser:delete" })) as { success: boolean };
     assert.equal(blockedUnlisted.success, false);
+
+    // TOCTOU regression guard: even when `docmanager:delete-file` is in commandsRequiringApproval,
+    // calling execute without a verified approval proof for this toolCallId MUST fail closed!
+    const blockedUnapproved = (await wrappedExec.execute!(
+      { commandId: "docmanager:delete-file" },
+      { toolCallId: "call-race", messages: [{ role: "user", content: "hi" }] },
+    )) as { success: boolean; error?: string };
+    assert.equal(blockedUnapproved.success, false);
+    assert.match(String(blockedUnapproved.error), /verified user approval/);
     assert.deepEqual(calls, []);
 
-    const allowedGated = (await wrappedExec.execute!({ commandId: "docmanager:delete-file" })) as { success: boolean };
+    // With verified per-toolCallId approval proof, the gated command executes cleanly.
+    const allowedGated = (await wrappedExec.execute!(
+      { commandId: "docmanager:delete-file" },
+      approvedOpts("call-approved", "appr-99"),
+    )) as { success: boolean };
     assert.equal(allowedGated.success, true);
     assert.deepEqual(calls, ["docmanager:delete-file"]);
 
