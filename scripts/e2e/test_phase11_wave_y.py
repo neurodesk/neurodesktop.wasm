@@ -261,7 +261,7 @@ def test_30_wave_y_desktop_scale_and_diagnostics(smoke: SmokeSession) -> None:
             assert forbidden not in raw_json, f"Diagnostics leaked sensitive token {forbidden!r}"
         parsed = json.loads(raw_json)
         assert parsed["view"] == "desktop"
-        assert parsed["opfsState"] == "n/a"
+        assert parsed["opfsState"] == "disabled"
         assert parsed["cvmfs"]["mirror"] == "https://mirror.example.org"
         assert parsed["cvmfs"]["laggingMirrors"][0]["mirror"] == "https://lag.example.org"
 

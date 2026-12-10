@@ -1,5 +1,5 @@
 import type { JupyterFrontEnd, JupyterFrontEndPlugin } from "@jupyterlab/application";
-import { Dialog, showDialog, showErrorMessage } from "@jupyterlab/apputils";
+import { showErrorMessage } from "@jupyterlab/apputils";
 import { Widget } from "@lumino/widgets";
 import { BIDS_ICON } from "./icons.ts";
 import {
@@ -16,8 +16,10 @@ import {
   type BridgeZenodoListing,
   type BridgeZenodoRecord,
 } from "./bridge.ts";
+import { runBidsSubsetDownload, runSingleBidsDownload, type BidsDownloadContext } from "./bids-downloads.ts";
 import { runBidsHealthProbes, type BidsHealthSummary } from "./bids-health.ts";
 import { renderLocalBidsReport } from "./bids-local-report.ts";
+import { renderOpenNeuroDatasetList, renderOpenNeuroFileRows } from "./bids-openneuro.ts";
 import { renderS3Listing, renderZenodoFiles, renderZenodoRecords } from "./bids-remote.ts";
 import { ACTIVE_TAB_CSS, BTN_CSS, formatBytes, INPUT_CSS, PRIMARY_CSS } from "./bids-ui.ts";
 import { CMD_OPEN_COHORT_WORKBENCH, CMD_OPEN_IN_GUI_APP, CMD_OPEN_QC_GALLERY } from "./command-ids.ts";
@@ -430,6 +432,23 @@ export class NeurodeskBidsPanel extends Widget {
     }
   }
 
+  private _downloadCtx(): BidsDownloadContext {
+    return {
+      app: this._app,
+      statusEl: this._statusEl,
+      cancelDlBtn: this._cancelDlBtn,
+      setActiveCancel: (cancel) => {
+        this._activeCancel = cancel;
+      },
+      inspectLocalRoot: async (destRoot) => {
+        this._setMode("local");
+        await this._refreshLocalFolders();
+        this._localFolderSelect.value = destRoot;
+        await this._inspectLocal();
+      },
+    };
+  }
+
   private async _runDownload(
     dest: string,
     size: number,
@@ -440,107 +459,7 @@ export class NeurodeskBidsPanel extends Widget {
       registerCancel: (cancel: () => void) => void,
     ) => Promise<string>,
   ): Promise<void> {
-    const bridge = getBridge();
-    let alreadyExists = false;
-    try {
-      await bridge.stat(dest);
-      alreadyExists = true;
-    } catch {}
-
-    if (alreadyExists) {
-      if (openInNiivue) {
-        await this._app.commands.execute("docmanager:open", { path: dest, factory: "NiiVue" });
-        this._statusEl.textContent = `Opened existing /data/${dest}`;
-        return;
-      }
-      const confirm = await showDialog({
-        title: "Overwrite Existing File?",
-        body: `/data/${dest} already exists. Re-download and replace it?`,
-        buttons: [Dialog.cancelButton(), Dialog.warnButton({ label: "Overwrite" })],
-      });
-      if (!confirm.button.accept) return;
-    }
-
-    if (size > 100 * 1024 * 1024) {
-      const confirm = await showDialog({
-        title: "Large File Download",
-        body: `${dest} is ${formatBytes(size)}. Download it into /data?`,
-        buttons: [Dialog.cancelButton(), Dialog.okButton({ label: "Download" })],
-      });
-      if (!confirm.button.accept) return;
-    }
-
-    const prev = btn.textContent;
-    btn.disabled = true;
-    btn.textContent = "…";
-    this._cancelDlBtn.hidden = false;
-    this._statusEl.textContent = `Downloading ${dest}…`;
-    try {
-      const wsPath = await doDownload(
-        (p) => {
-          this._statusEl.textContent = p.total > 0
-            ? `Downloading ${dest}: ${formatBytes(p.loaded)} / ${formatBytes(p.total)}`
-            : `Downloading ${dest}: ${formatBytes(p.loaded)}`;
-        },
-        (cancel) => {
-          this._activeCancel = cancel;
-        },
-      );
-      await this._app.commands.execute("filebrowser:refresh").catch(() => {});
-      this._statusEl.textContent = `Saved to /data/${wsPath}`;
-      if (openInNiivue) {
-        await this._app.commands.execute("docmanager:open", { path: wsPath, factory: "NiiVue" });
-      }
-    } catch (err) {
-      if (err instanceof DOMException && err.name === "AbortError") {
-        this._statusEl.textContent = `Cancelled download of ${dest}.`;
-      } else {
-        this._statusEl.textContent = `Download failed: ${errorMessage(err)}`;
-        void showErrorMessage("Download Failed", errorMessage(err));
-      }
-    } finally {
-      this._activeCancel = undefined;
-      this._cancelDlBtn.hidden = true;
-      btn.disabled = false;
-      btn.textContent = prev;
-    }
-  }
-
-  private _renderPostSubsetActions(container: HTMLElement, destRoot: string): void {
-    container.replaceChildren();
-    container.style.display = "flex";
-
-    const inspectBtn = document.createElement("button");
-    inspectBtn.type = "button";
-    inspectBtn.textContent = "Inspect BIDS";
-    inspectBtn.style.cssText = BTN_CSS;
-    inspectBtn.addEventListener("click", () => {
-      void (async () => {
-        this._setMode("local");
-        await this._refreshLocalFolders();
-        this._localFolderSelect.value = destRoot;
-        await this._inspectLocal();
-      })();
-    });
-
-    const qcBtn = document.createElement("button");
-    qcBtn.type = "button";
-    qcBtn.textContent = "Open in QC Gallery";
-    qcBtn.style.cssText = BTN_CSS;
-    qcBtn.addEventListener("click", () => {
-      void this._app.commands.execute(CMD_OPEN_QC_GALLERY, { root: destRoot });
-    });
-
-    const cohortBtn = document.createElement("button");
-    cohortBtn.type = "button";
-    cohortBtn.textContent = "Open in Cohort Summary";
-    cohortBtn.setAttribute("data-testid", "nd-bids-open-cohort");
-    cohortBtn.style.cssText = BTN_CSS;
-    cohortBtn.addEventListener("click", () => {
-      void this._app.commands.execute("neurodesk:open-cohort-workbench", { root: destRoot });
-    });
-
-    container.append(inspectBtn, qcBtn, cohortBtn);
+    await runSingleBidsDownload(this._downloadCtx(), dest, size, openInNiivue, btn, doDownload);
   }
 
   private async _runSubsetDownload(
@@ -550,94 +469,7 @@ export class NeurodeskBidsPanel extends Widget {
     btn: HTMLButtonElement,
     postBar: HTMLElement,
   ): Promise<void> {
-    if (plan.truncatedBlocked || plan.items.length === 0) return;
-    if (plan.exceedsBudget) {
-      void showErrorMessage(
-        "BIDS Subset Exceeds Size Budget",
-        `Selected subset is ${formatBytes(plan.totalBytes)}, exceeding the ${formatBytes(plan.budgetBytes)} batch budget. Narrow the subject, modality, or suffix filter.`,
-      );
-      return;
-    }
-    if (plan.exceedsMaxFiles) {
-      void showErrorMessage(
-        "Too Many Files Selected",
-        `Selected subset has ${plan.items.length} files (max ${plan.maxFiles}). Narrow the filter first.`,
-      );
-      return;
-    }
-    if (plan.totalBytes > 50 * 1024 * 1024 || plan.items.length > 25) {
-      const confirm = await showDialog({
-        title: "Download BIDS Subset?",
-        body: `Download ${plan.items.length} file(s) (${plan.matchedCount} matched + ${plan.companionCount} BIDS sidecars/companions, ${formatBytes(plan.totalBytes)}) into /data/${target.destRoot}?`,
-        buttons: [Dialog.cancelButton(), Dialog.okButton({ label: "Download Subset" })],
-      });
-      if (!confirm.button.accept) return;
-    }
-
-    const prev = btn.textContent;
-    btn.disabled = true;
-    btn.textContent = "Downloading…";
-    postBar.style.display = "none";
-    this._cancelDlBtn.hidden = false;
-    this._statusEl.textContent = `Downloading BIDS subset (${plan.items.length} file(s))…`;
-
-    try {
-      const result = await getBridge().downloadBidsSubset(
-        {
-          source,
-          datasetId: target.datasetId,
-          bucketUrl: target.bucketUrl,
-          destRoot: target.destRoot,
-          files: plan.items.map((item) => ({
-            relPath: item.relPath,
-            remoteKey: item.remoteKey,
-            size: item.size,
-            subject: item.subject,
-            modality: item.modality,
-          })),
-          truncated: plan.truncatedBlocked,
-          budgetBytes: plan.budgetBytes,
-        },
-        (prog) => {
-          this._statusEl.textContent =
-            `Subset ${prog.completedFiles}/${prog.totalFiles} · ${formatBytes(prog.receivedBytes)} / ${formatBytes(prog.budgetBytes)}` +
-            (prog.currentFile ? ` (${prog.currentFile})` : "");
-        },
-        (cancel) => {
-          this._activeCancel = cancel;
-        },
-      );
-      await this._app.commands.execute("filebrowser:refresh").catch(() => {});
-      const parts = [
-        `${result.downloaded.length} downloaded`,
-        result.skipped.length ? `${result.skipped.length} skipped (existing)` : "",
-        result.failed.length ? `${result.failed.length} failed` : "",
-      ].filter(Boolean);
-      const suffix = result.cancelled
-        ? " (cancelled — completed files kept)"
-        : result.budgetExceeded
-          ? " (stopped at size budget)"
-          : "";
-      this._statusEl.textContent = `BIDS subset → /data/${result.destRoot}: ${parts.join(", ")}${suffix}.`;
-      if (result.downloaded.length > 0 || result.skipped.length > 0) {
-        this._renderPostSubsetActions(postBar, result.destRoot);
-      }
-      if (result.failed.length > 0 && !result.cancelled) {
-        const preview = result.failed.slice(0, 5).map((f) => `• ${f.relPath}: ${f.error}`).join("\n");
-        void showErrorMessage(
-          `BIDS Subset Completed With ${result.failed.length} Error(s)`,
-          preview + (result.failed.length > 5 ? `\n…and ${result.failed.length - 5} more.` : ""),
-        );
-      }
-    } catch (err) {
-      this._statusEl.textContent = `BIDS subset failed: ${errorMessage(err)}`;
-      void showErrorMessage("BIDS Subset Download Failed", errorMessage(err));
-    } finally {
-      this._activeCancel = undefined;
-      this._cancelDlBtn.hidden = true;
-      btn.disabled = false;
-      btn.textContent = prev;
-    }
+    await runBidsSubsetDownload(this._downloadCtx(), plan, source, target, btn, postBar);
   }
 
   private async _refreshOpenNeuroSubsetPlan(): Promise<void> {
@@ -960,47 +792,10 @@ export class NeurodeskBidsPanel extends Widget {
   }
 
   private _renderDatasets(datasets: BridgeOpenNeuroDataset[]): void {
-    this._resultsEl.replaceChildren();
-    if (!datasets.length) {
-      const empty = document.createElement("div");
-      empty.style.color = "var(--jp-ui-font-color2)";
-      empty.textContent = "No matching datasets. Try a dataset ID such as ds000001.";
-      this._resultsEl.append(empty);
-      return;
-    }
-    for (const ds of datasets) {
-      const card = document.createElement("div");
-      card.style.cssText =
-        "border:1px solid var(--jp-border-color2);border-radius:6px;padding:8px;background:var(--jp-layout-color0);display:flex;flex-direction:column;gap:4px;";
-
-      const topRow = document.createElement("div");
-      topRow.style.cssText = "display:flex;justify-content:space-between;align-items:center;gap:6px;";
-      const idEl = document.createElement("strong");
-      idEl.textContent = ds.id;
-      const meta = document.createElement("span");
-      meta.style.cssText = "font-size:10px;color:var(--jp-ui-font-color2);";
-      const parts: string[] = [];
-      if (ds.modalities.length) parts.push(ds.modalities.join(", "));
-      if (ds.subjects !== undefined) parts.push(`${ds.subjects} subj`);
-      meta.textContent = parts.join(" · ");
-      topRow.append(idEl, meta);
-
-      const nameEl = document.createElement("div");
-      nameEl.style.cssText = "font-size:11px;color:var(--jp-ui-font-color2);line-height:1.35;";
-      nameEl.textContent = ds.name;
-
-      const openBtn = document.createElement("button");
-      openBtn.type = "button";
-      openBtn.textContent = "Browse Files";
-      openBtn.style.cssText = `${BTN_CSS}align-self:flex-start;margin-top:2px;`;
-      openBtn.addEventListener("click", () => {
-        this._openNeuroPrefixInput.value = "";
-        void this._openDataset(ds.id, "");
-      });
-
-      card.append(topRow, nameEl, openBtn);
-      this._resultsEl.append(card);
-    }
+    renderOpenNeuroDatasetList(this._resultsEl, datasets, (id) => {
+      this._openNeuroPrefixInput.value = "";
+      void this._openDataset(id, "");
+    });
   }
 
   private async _openDataset(id: string, rawPrefix = ""): Promise<void> {
@@ -1066,75 +861,22 @@ export class NeurodeskBidsPanel extends Widget {
   }
 
   private _renderFiles(): void {
-    this._fileListEl.replaceChildren();
     const listing = this._listing;
-    if (!listing) return;
-    const sub = this._subSelect.value;
-    const mod = this._modSelect.value;
-    const suf = this._suffixSelect.value;
-    const q = this._fileFilter.value.trim().toLowerCase();
-
-    const filtered = listing.files.filter((f) => {
-      if (sub && f.subject !== sub) return false;
-      if (mod && f.modality !== mod) return false;
-      if (suf && !new RegExp(`_${suf.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\.`, "i").test(f.path)) return false;
-      if (q && !f.path.toLowerCase().includes(q)) return false;
-      return true;
-    });
-
-    if (!filtered.length) {
-      const none = document.createElement("div");
-      none.style.color = "var(--jp-ui-font-color2)";
-      none.textContent = "No files match the current filters.";
-      this._fileListEl.append(none);
+    if (!listing) {
+      this._fileListEl.replaceChildren();
       return;
     }
-
-    for (const file of filtered.slice(0, 150)) {
-      const row = document.createElement("div");
-      row.style.cssText =
-        "border:1px solid var(--jp-border-color2);border-radius:4px;padding:5px 7px;background:var(--jp-layout-color0);display:flex;flex-direction:column;gap:4px;";
-
-      const pathEl = document.createElement("div");
-      pathEl.style.cssText = "font-family:var(--jp-code-font-family);font-size:11px;word-break:break-all;";
-      pathEl.textContent = file.path;
-
-      const footer = document.createElement("div");
-      footer.style.cssText = "display:flex;justify-content:space-between;align-items:center;gap:6px;";
-      const sizeEl = document.createElement("span");
-      sizeEl.style.cssText = "font-size:10px;color:var(--jp-ui-font-color2);";
-      sizeEl.textContent = formatBytes(file.size);
-
-      const btns = document.createElement("div");
-      btns.style.cssText = "display:flex;gap:4px;";
-      const dest = `${listing.id}/${file.path}`;
-
-      const dlBtn = document.createElement("button");
-      dlBtn.type = "button";
-      dlBtn.textContent = "Download";
-      dlBtn.style.cssText = BTN_CSS;
-      dlBtn.addEventListener("click", () => {
-        void this._runDownload(dest, file.size, false, dlBtn, (onProg, regCancel) =>
-          getBridge().downloadOpenNeuroFile(listing.id, file.path, file.s3Key, onProg, regCancel));
-      });
-      btns.append(dlBtn);
-
-      if (/\.nii(\.gz)?$/i.test(file.path)) {
-        const viewBtn = document.createElement("button");
-        viewBtn.type = "button";
-        viewBtn.textContent = "View";
-        viewBtn.title = "Download into /data and open in NiiVue";
-        viewBtn.style.cssText = ACTIVE_TAB_CSS;
-        viewBtn.addEventListener("click", () => {
-          void this._runDownload(dest, file.size, true, viewBtn, (onProg, regCancel) =>
-            getBridge().downloadOpenNeuroFile(listing.id, file.path, file.s3Key, onProg, regCancel));
-        });
-        btns.append(viewBtn);
-      }
-
-      footer.append(sizeEl, btns);
-      row.append(pathEl, footer);
-      this._fileListEl.append(row);
-    }
+    renderOpenNeuroFileRows(
+      this._fileListEl,
+      listing,
+      {
+        subject: this._subSelect.value,
+        modality: this._modSelect.value,
+        suffix: this._suffixSelect.value,
+        query: this._fileFilter.value,
+      },
+      (dest, size, openInNiivue, btn, doDownload) =>
+        this._runDownload(dest, size, openInNiivue, btn, doDownload),
+    );
   }
 }

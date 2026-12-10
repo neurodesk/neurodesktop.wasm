@@ -1,15 +1,11 @@
 import type { JupyterFrontEnd, JupyterFrontEndPlugin } from "@jupyterlab/application";
-import { Dialog, showDialog, showErrorMessage } from "@jupyterlab/apputils";
+import { showErrorMessage } from "@jupyterlab/apputils";
 import { Widget } from "@lumino/widgets";
 import {
   errorMessage,
   getBridge,
   type BridgeArchiveSaveProgress,
-  type BridgeCacheBudgetPreset,
-  type BridgeContainerSourceMode,
   type BridgeSavedArchive,
-  type BridgeStorageSummary,
-  type BridgeWorkspaceUsageSummary,
   type CatalogTool,
 } from "./bridge.ts";
 import {
@@ -25,16 +21,24 @@ import {
 import { createDiagnosticsSection } from "./diagnostics.ts";
 import { TOOLS_ICON as NEURODESK_ICON } from "./icons.ts";
 import { createLocalMountsSection } from "./local-mounts-ui.ts";
-
-const BTN_CSS =
-  "padding:4px 8px;border:1px solid var(--jp-border-color1);border-radius:4px;background:var(--jp-layout-color2);color:var(--jp-ui-font-color1);cursor:pointer;font-size:11px;";
-
-function formatBytes(bytes: number): string {
-  if (bytes < 1024) return `${bytes} B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
-  if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
-  return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
-}
+import {
+  formatStorageBytes as formatBytes,
+  renderSavedArchivesList,
+  runChangeBudget,
+  runChangeSource,
+  runClearArchiveRanges,
+  runClearCvmfs,
+  runClearMlCache,
+  runClearOpfs,
+  runClearPyodideCache,
+  runPruneCvmfs,
+  runRefreshStorage,
+  runRemoveArchiveBuild,
+  runSaveArchiveBuild,
+  runTogglePersist,
+  TOOLS_BTN_CSS as BTN_CSS,
+  type ToolsStorageContext,
+} from "./tools-storage-ui.ts";
 
 class NeurodeskToolsPanel extends Widget {
   private readonly _app: JupyterFrontEnd;
@@ -461,384 +465,89 @@ class NeurodeskToolsPanel extends Widget {
     }
   }
 
-  private _renderStorage(info: BridgeStorageSummary, note?: string): void {
-    this._persistCb.checked = info.persistEnabled;
-    this._persistCb.disabled = !info.opfsSupported;
-    this._updateReadonlyBanner(info.opfsState === "readonly", Boolean(info.writerLockAvailable));
-    this._budgetSelect.value = info.cvmfsBudgetPreset;
-    this._sourceSelect.value = info.containerSource;
-    const durability = info.storagePersisted === undefined
-      ? ""
-      : info.storagePersisted
-        ? " (durable)"
-        : " (best-effort)";
-    const stateTag = info.opfsState === "writing"
-      ? " · saving"
-      : info.opfsState === "readonly"
-        ? " · not saving in this tab"
-        : info.opfsState === "error"
-          ? " · error"
-          : "";
-    const budgetText = info.cvmfsBudgetBytes !== undefined
-      ? `budget: ${formatBytes(info.cvmfsBudgetBytes)}`
-      : "budget: unlimited";
-    const mlSizeText = info.mlCacheError
-      ? `unavailable (${info.mlCacheError})`
-      : info.mlCacheEntries === 0
-        ? "0 cached file(s)"
-        : info.mlCacheUnknownSizeEntries > 0
-          ? `${info.mlCacheEntries} file(s) · ~${formatBytes(info.mlCacheBytes)} (+${info.mlCacheUnknownSizeEntries} unknown size)`
-          : `${info.mlCacheEntries} file(s) · ${formatBytes(info.mlCacheBytes)}`;
-    const pyEntries = info.pyodideCacheEntries ?? 0;
-    const pyBytes = info.pyodideCacheBytes ?? 0;
-    const pyUnknown = info.pyodideCacheUnknownSizeEntries ?? 0;
-    const pySizeText = info.pyodideCacheError
-      ? `unavailable (${info.pyodideCacheError})`
-      : pyEntries === 0
-        ? "not cached yet (loads on first Python run)"
-        : pyUnknown > 0
-          ? `${pyEntries} file(s) · ~${formatBytes(pyBytes)} (+${pyUnknown} unknown size)`
-          : `${pyEntries} file(s) · ${formatBytes(pyBytes)}`;
-    const lines = [
-      `OPFS /data: ${info.opfsFiles} file(s) · ${formatBytes(info.opfsBytes)}${stateTag}${durability}`,
-      `CVMFS cache: ${info.cvmfsObjects} object(s) · ${formatBytes(info.cvmfsBytes)} (${budgetText})`,
-      `Archive ranges: ${info.archiveRangeEntries} cached block(s)`,
-      `Pyodide runtime: ${pySizeText}`,
-      `ML models (lmLite): ${mlSizeText}`,
-    ];
-    if (info.usageBytes !== undefined && info.quotaBytes !== undefined) {
-      lines.push(`Browser quota: ${formatBytes(info.usageBytes)} / ${formatBytes(info.quotaBytes)}`);
-    }
-    if (note) {
-      lines.push(note);
-    }
-    if (info.lastError) {
-      lines.push(`Warning: ${info.lastError}`);
-    }
-    this._storageStatsEl.textContent = lines.join("\n");
-  }
-
-  private _renderWorkspaceUsage(usage: BridgeWorkspaceUsageSummary): void {
-    this._workspaceUsageEl.replaceChildren();
-    if (!usage.entries.length && !usage.mountedFolders.length) {
-      const empty = document.createElement("div");
-      empty.style.color = "var(--jp-ui-font-color2)";
-      empty.textContent = "No files in /data yet.";
-      this._workspaceUsageEl.append(empty);
-      return;
-    }
-    const header = document.createElement("div");
-    header.style.cssText = "font-size:10px;color:var(--jp-ui-font-color2);";
-    header.textContent =
-      `In-memory /data: ${usage.totalFiles} file(s) · ${formatBytes(usage.totalBytes)}${usage.truncated ? " (truncated scan)" : ""}`;
-    this._workspaceUsageEl.append(header);
-
-    for (const entry of usage.entries.slice(0, 12)) {
-      const row = document.createElement("div");
-      row.style.cssText = "display:flex;align-items:center;justify-content:space-between;gap:6px;font-size:11px;";
-      const left = document.createElement("span");
-      left.style.cssText = "overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1;min-width:0;";
-      left.title = entry.reason ? `${entry.path} — ${entry.reason}` : entry.path;
-      left.textContent = `${entry.isDir ? "📁" : "📄"} ${entry.path} (${formatBytes(entry.bytes)})`;
-
-      const delBtn = document.createElement("button");
-      delBtn.type = "button";
-      delBtn.textContent = "Delete";
-      delBtn.style.cssText = BTN_CSS;
-      delBtn.disabled = !entry.deletable;
-      if (entry.reason) delBtn.title = entry.reason;
-      delBtn.addEventListener("click", () => {
-        void (async () => {
-          const confirm = await showDialog({
-            title: "Delete from /data?",
-            body: `Permanently delete /data/${entry.path} (${formatBytes(entry.bytes)}, ${entry.fileCount} file(s))?`,
-            buttons: [Dialog.cancelButton(), Dialog.warnButton({ label: "Delete" })],
-          });
-          if (!confirm.button.accept) return;
-          try {
-            const res = await getBridge().deleteWorkspaceEntry(entry.path, entry.bytes, entry.mtimeMs);
-            await this._app.commands.execute("filebrowser:refresh").catch(() => {});
-            await this._refreshStorage(`Deleted /data/${res.path} (${formatBytes(res.freedBytes)}).`);
-          } catch (err) {
-            void showErrorMessage("Delete Failed", errorMessage(err));
-            await this._refreshStorage();
-          }
-        })();
-      });
-      row.append(left, delBtn);
-      this._workspaceUsageEl.append(row);
-    }
-
-    for (const mount of usage.mountedFolders) {
-      const row = document.createElement("div");
-      row.style.cssText = "font-size:10px;color:var(--jp-ui-font-color2);";
-      row.textContent = `🔗 /data/${mount} (mounted host folder — never deleted here)`;
-      this._workspaceUsageEl.append(row);
-    }
+  private _storageCtx(): ToolsStorageContext {
+    return {
+      app: this._app,
+      persistCb: this._persistCb,
+      budgetSelect: this._budgetSelect,
+      sourceSelect: this._sourceSelect,
+      storageStatsEl: this._storageStatsEl,
+      workspaceUsageEl: this._workspaceUsageEl,
+      savedArchivesEl: this._savedArchivesEl,
+      getSavedArchives: () => this._savedArchives,
+      setSavedArchives: (next) => {
+        this._savedArchives = next;
+      },
+      activeArchiveSaves: this._activeArchiveSaves,
+      updateReadonlyBanner: (ro, avail) => this._updateReadonlyBanner(ro, avail),
+      renderCatalogList: () => this._renderList(),
+    };
   }
 
   private _renderSavedArchives(): void {
-    this._savedArchivesEl.replaceChildren();
-    if (!this._savedArchives.length) {
-      const empty = document.createElement("div");
-      empty.style.cssText = "color:var(--jp-ui-font-color2);";
-      empty.textContent = "No locally saved .simg images.";
-      this._savedArchivesEl.append(empty);
-      return;
-    }
-    const canDelete = getBridge().canDeleteArchives();
-    for (const entry of this._savedArchives) {
-      const row = document.createElement("div");
-      row.style.cssText =
-        "display:flex;align-items:center;justify-content:space-between;gap:6px;padding:3px 4px;border:1px solid var(--jp-border-color2);border-radius:4px;";
-
-      const info = document.createElement("div");
-      info.style.cssText = "min-width:0;overflow-wrap:anywhere;";
-      const name = document.createElement("code");
-      name.textContent = entry.build;
-      const meta = document.createElement("span");
-      meta.style.cssText = "display:block;font-size:10px;color:var(--jp-ui-font-color2);";
-      const activeProg = this._activeArchiveSaves.get(entry.build);
-      if (activeProg && (activeProg.state === "starting" || activeProg.state === "downloading" || activeProg.state === "verifying")) {
-        const pct = activeProg.total > 0 ? ` (${Math.min(100, Math.round((activeProg.done / activeProg.total) * 100))}%)` : "";
-        meta.textContent =
-          activeProg.state === "verifying"
-            ? "verifying…"
-            : activeProg.total > 0
-              ? `saving ${formatBytes(activeProg.done)} / ${formatBytes(activeProg.total)}${pct}`
-              : "starting…";
-      } else if (entry.corrupt) {
-        meta.textContent = `corrupt (${formatBytes(entry.bytesOnDisk)})${entry.error ? ` · ${entry.error}` : ""}`;
-      } else if (entry.complete) {
-        meta.textContent = `saved locally · ${formatBytes(entry.bytesOnDisk)}`;
-      } else if (entry.phase === "unverified") {
-        meta.textContent = `downloaded · verification pending (${formatBytes(entry.bytesOnDisk)})`;
-      } else {
-        meta.textContent = `partial · ${formatBytes(entry.bytesOnDisk)}${entry.expectedBytes > 0 ? ` / ${formatBytes(entry.expectedBytes)}` : ""}`;
-      }
-      info.append(name, meta);
-
-      const btns = document.createElement("div");
-      btns.style.cssText = "display:flex;gap:4px;flex-shrink:0;";
-      const isSaving = this._activeArchiveSaves.has(entry.build);
-      if (!entry.complete && !entry.corrupt) {
-        const resumeBtn = document.createElement("button");
-        resumeBtn.type = "button";
-        resumeBtn.style.cssText = BTN_CSS;
-        const verifying = activeProg?.state === "verifying";
-        resumeBtn.disabled = verifying;
-        resumeBtn.textContent = verifying ? "Verifying…" : isSaving ? "Cancel" : entry.phase === "unverified" ? "Verify" : "Resume";
-        resumeBtn.addEventListener("click", () => {
-          if (this._activeArchiveSaves.has(entry.build)) {
-            getBridge().cancelArchiveSave(entry.build);
-          } else {
-            void this._saveArchiveBuild(entry.build);
-          }
-        });
-        btns.append(resumeBtn);
-      }
-
-      const delBtn = document.createElement("button");
-      delBtn.type = "button";
-      delBtn.style.cssText = BTN_CSS;
-      delBtn.textContent = "Delete";
-      delBtn.disabled = !canDelete || isSaving;
-      if (!canDelete) delBtn.title = "Deletion requires Web Locks support.";
-      delBtn.addEventListener("click", () => void this._removeArchiveBuild(entry.build));
-      btns.append(delBtn);
-
-      row.append(info, btns);
-      this._savedArchivesEl.append(row);
-    }
+    renderSavedArchivesList(
+      this._storageCtx(),
+      (build) => this._saveArchiveBuild(build),
+      (build) => this._removeArchiveBuild(build),
+    );
   }
 
   private async _saveArchiveBuild(build: string): Promise<void> {
-    if (this._activeArchiveSaves.has(build)) {
-      getBridge().cancelArchiveSave(build);
-      return;
-    }
-    this._activeArchiveSaves.set(build, { build, done: 0, total: 0, state: "starting" });
-    this._renderList();
-    this._renderSavedArchives();
-    try {
-      const res = await getBridge().saveArchive(build, (ev) => {
-        this._activeArchiveSaves.set(build, ev);
-        this._renderList();
-        this._renderSavedArchives();
-      });
-      this._activeArchiveSaves.delete(build);
-      await this._refreshStorage(`Saved ${res.build} locally (${formatBytes(res.size)}). Used on next prepare.`);
-    } catch (err) {
-      this._activeArchiveSaves.delete(build);
-      const msg = errorMessage(err);
-      if (/abort|cancel/i.test(msg)) {
-        const saved = await getBridge().listSavedArchives().catch(() => []);
-        const entry = saved.find((s) => s.build === build);
-        const note =
-          entry?.phase === "unverified"
-            ? `Cancelled verifying ${build}. Download is complete — verification resumes without re-downloading.`
-            : entry?.phase === "partial-resumable"
-              ? `Cancelled saving ${build}. Partial download can be resumed.`
-              : `Cancelled saving ${build}.`;
-        await this._refreshStorage(note);
-      } else {
-        void showErrorMessage("Save Archive Error", msg);
-        await this._refreshStorage();
-      }
-    } finally {
-      this._renderList();
-      this._renderSavedArchives();
-    }
+    await runSaveArchiveBuild(
+      this._storageCtx(),
+      build,
+      (note) => this._refreshStorage(note),
+      () => this._renderSavedArchives(),
+    );
   }
 
   private async _removeArchiveBuild(build: string): Promise<void> {
-    const res = await showDialog({
-      title: `Delete saved image ${build}?`,
-      body: "This removes the locally saved .simg container image from browser OPFS. Your /data files are unaffected.",
-      buttons: [Dialog.cancelButton(), Dialog.warnButton({ label: "Delete Image" })],
-    });
-    if (!res.button.accept) return;
-    try {
-      const removed = await getBridge().removeArchive(build);
-      if (!removed.ok) {
-        void showErrorMessage("Cannot Delete Saved Image", removed.error);
-      }
-      await this._refreshStorage(removed.ok ? `Deleted saved image ${build}.` : removed.error);
-      this._renderList();
-    } catch (err) {
-      void showErrorMessage("Delete Archive Error", errorMessage(err));
-    }
+    await runRemoveArchiveBuild(this._storageCtx(), build, (note) => this._refreshStorage(note));
   }
 
   private async _refreshStorage(note?: string): Promise<void> {
-    try {
-      const [info, saved, usage] = await Promise.all([
-        getBridge().storageInfo(),
-        getBridge().listSavedArchives().catch(() => [] as BridgeSavedArchive[]),
-        getBridge().workspaceUsage().catch(() => undefined),
-      ]);
-      this._savedArchives = saved;
-      this._renderStorage(info, note);
-      if (usage) this._renderWorkspaceUsage(usage);
-      this._renderSavedArchives();
-    } catch (err) {
-      this._storageStatsEl.textContent = errorMessage(err);
-    }
+    await runRefreshStorage(
+      this._storageCtx(),
+      note,
+      (build) => this._saveArchiveBuild(build),
+      (build) => this._removeArchiveBuild(build),
+    );
   }
 
   private async _togglePersist(): Promise<void> {
-    this._persistCb.disabled = true;
-    try {
-      const info = await getBridge().setPersistData(this._persistCb.checked);
-      this._renderStorage(info);
-    } catch (err) {
-      void showErrorMessage("Persistence Error", errorMessage(err));
-      await this._refreshStorage();
-    } finally {
-      this._persistCb.disabled = false;
-    }
+    await runTogglePersist(this._storageCtx(), (note) => this._refreshStorage(note));
   }
 
   private async _changeBudget(): Promise<void> {
-    const preset = this._budgetSelect.value as BridgeCacheBudgetPreset;
-    this._budgetSelect.disabled = true;
-    try {
-      const res = await getBridge().setCvmfsBudget(preset);
-      this._renderStorage(res.summary, res.pruneNote);
-    } catch (err) {
-      void showErrorMessage("CVMFS Budget Error", errorMessage(err));
-      await this._refreshStorage();
-    } finally {
-      this._budgetSelect.disabled = false;
-    }
+    await runChangeBudget(this._storageCtx(), (note) => this._refreshStorage(note));
   }
 
   private async _changeSource(): Promise<void> {
-    const mode = this._sourceSelect.value as BridgeContainerSourceMode;
-    this._sourceSelect.disabled = true;
-    try {
-      const info = await getBridge().setContainerSource(mode);
-      this._renderStorage(
-        info,
-        mode === "auto"
-          ? "Container source: stream .simg → CVMFS (applies to newly prepared builds)."
-          : "Container source: signed CVMFS (applies to newly prepared builds).",
-      );
-    } catch (err) {
-      void showErrorMessage("Container Source Error", errorMessage(err));
-      await this._refreshStorage();
-    } finally {
-      this._sourceSelect.disabled = false;
-    }
+    await runChangeSource(this._storageCtx(), (note) => this._refreshStorage(note));
   }
 
   private async _clearArchiveRanges(): Promise<void> {
-    try {
-      const info = await getBridge().clearArchiveRanges();
-      this._renderStorage(info, "Cleared cached .simg archive ranges.");
-    } catch (err) {
-      void showErrorMessage("Clear Archive Ranges Failed", errorMessage(err));
-    }
+    await runClearArchiveRanges(this._storageCtx());
   }
 
   private async _clearMlCache(): Promise<void> {
-    try {
-      const info = await getBridge().clearMlCache();
-      this._renderStorage(info, "Cleared cached lmLite / Transformers.js models. Restart any running Pyodide kernel to free in-memory models.");
-    } catch (err) {
-      void showErrorMessage("Clear ML Cache Failed", errorMessage(err));
-    }
+    await runClearMlCache(this._storageCtx());
   }
 
   private async _clearPyodideCache(): Promise<void> {
-    try {
-      const info = await getBridge().clearPyodideCache();
-      this._renderStorage(info, "Cleared cached Pyodide runtime files. Next Python (Pyodide) start will re-download from CDN.");
-    } catch (err) {
-      void showErrorMessage("Clear Pyodide Cache Failed", errorMessage(err));
-    }
+    await runClearPyodideCache(this._storageCtx());
   }
 
   private async _pruneCvmfs(): Promise<void> {
-    try {
-      const res = await getBridge().pruneCvmfsCache();
-      const note = res.evictedCount > 0
-        ? `Pruned ${res.evictedCount} object(s) (${formatBytes(res.evictedBytes)}).`
-        : "CVMFS cache is already within budget.";
-      this._renderStorage(res.summary, note);
-    } catch (err) {
-      void showErrorMessage("Prune CVMFS Cache Failed", errorMessage(err));
-    }
+    await runPruneCvmfs(this._storageCtx());
   }
 
   private async _clearCvmfs(): Promise<void> {
-    const confirm = await showDialog({
-      title: "Clear CVMFS Disk Cache?",
-      body: "Cached Neurodesk container objects will be deleted and re-downloaded on next use. Your /data files are unaffected.",
-      buttons: [Dialog.cancelButton(), Dialog.warnButton({ label: "Clear Cache" })],
-    });
-    if (!confirm.button.accept) return;
-    try {
-      const info = await getBridge().clearCvmfsCache();
-      this._renderStorage(info);
-    } catch (err) {
-      void showErrorMessage("Clear CVMFS Cache Failed", errorMessage(err));
-    }
+    await runClearCvmfs(this._storageCtx());
   }
 
   private async _clearOpfs(): Promise<void> {
-    const confirm = await showDialog({
-      title: "Clear Persisted OPFS Data?",
-      body: "Delete all persisted /data files from browser OPFS storage? Currently open in-memory files stay until reload.",
-      buttons: [Dialog.cancelButton(), Dialog.warnButton({ label: "Clear OPFS" })],
-    });
-    if (!confirm.button.accept) return;
-    try {
-      const info = await getBridge().clearOpfsData();
-      this._renderStorage(info);
-    } catch (err) {
-      void showErrorMessage("Clear OPFS Failed", errorMessage(err));
-    }
+    await runClearOpfs(this._storageCtx());
   }
 
   private async _refreshPorts(): Promise<void> {

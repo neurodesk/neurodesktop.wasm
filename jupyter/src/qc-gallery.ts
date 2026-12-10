@@ -1,18 +1,15 @@
 import type { JupyterFrontEnd, JupyterFrontEndPlugin } from "@jupyterlab/application";
-import { ICommandPalette, MainAreaWidget, showErrorMessage } from "@jupyterlab/apputils";
+import { ICommandPalette, MainAreaWidget } from "@jupyterlab/apputils";
 import { ILauncher } from "@jupyterlab/launcher";
 import { Widget } from "@lumino/widgets";
 import { errorMessage, getBridge } from "./bridge.ts";
 import {
   buildQcReportHtmlFromTsv,
-  escapeHtml,
   escapeSpreadsheetTsvField,
   escapeTsvField,
-  QC_TSV_SPREADSHEET_FORMAT,
   unescapeSpreadsheetTsvField,
-  unescapeTsvField,
 } from "./qc-report.ts";
-import { CMD_OPEN_IN_WEBAPP, CMD_OPEN_QC_GALLERY } from "./command-ids.ts";
+import { CMD_OPEN_QC_GALLERY } from "./command-ids.ts";
 import { hasUnsavedQcDrafts } from "./qc-drafts.ts";
 
 export {
@@ -26,21 +23,18 @@ export {
 import {
   renderNiftiMosaicFromWorkspace,
   renderPairComparisonFromWorkspace,
-  type NiftiMosaicResult,
-  type NiftiSlicePlane,
   type PairComparisonResult,
 } from "./nifti-slices.ts";
 import {
   parseBidsEntityMeta,
-  ratingColor,
-  reconcileDraftStorage,
   type DraftRecord,
   type OverlayDisplayMode,
   type QcEntry,
   type QcRating,
 } from "./qc-entries.ts";
 import { isQcEntryStale, loadExistingQcRatings, scanWorkspaceQcEntries } from "./qc-scan.ts";
-import { drawMosaicCanvas } from "./qc-mosaic-canvas.ts";
+import { buildQcCard, renderPairComparisonResult } from "./qc-card-ui.ts";
+import { copyQcWarnFailPaths, exportQcHtmlReport, exportQcTsv, type QcExportContext } from "./qc-export-actions.ts";
 
 const BTN_CSS =
   "padding:4px 9px;border:1px solid var(--jp-border-color1);border-radius:4px;background:var(--jp-layout-color2);color:var(--jp-ui-font-color1);cursor:pointer;font-size:12px;";
@@ -48,9 +42,6 @@ const PRIMARY_CSS =
   "padding:4px 11px;border:1px solid var(--jp-brand-color1);border-radius:4px;background:var(--jp-brand-color1);color:#fff;cursor:pointer;font-size:12px;";
 const FIELD_CSS =
   "padding:4px 7px;border:1px solid var(--jp-border-color1);border-radius:4px;background:var(--jp-layout-color0);color:var(--jp-ui-font-color1);font-size:12px;";
-
-const MAX_REPORT_IMAGES = 60;
-const MAX_REPORT_PNG_BYTES = 6 * 1024 * 1024;
 
 function isEditableElement(target: EventTarget | null): boolean {
   if (!(target instanceof HTMLElement)) return false;
@@ -635,164 +626,32 @@ export class QcGalleryWidget extends Widget {
   }
 
   private _buildCard(entry: QcEntry): HTMLDivElement {
-    const isActive = entry.path === this._activePath;
-    const card = document.createElement("div");
-    card.dataset.qcPath = entry.path;
-    card.dataset.qcActive = String(isActive);
-    card.style.cssText =
-      `border:2px solid ${isActive ? "var(--jp-brand-color1)" : "var(--jp-border-color2)"};border-radius:6px;padding:10px;background:var(--jp-layout-color0);display:flex;flex-direction:column;gap:7px;`;
-    card.addEventListener("click", (ev) => {
-      if (!isEditableElement(ev.target)) {
-        this.node.focus({ preventScroll: true });
-      }
-      if (this._activePath !== entry.path) this._setActivePath(entry.path);
+    return buildQcCard(entry, {
+      app: this._app,
+      hostNode: this.node,
+      btnCss: BTN_CSS,
+      fieldCss: FIELD_CSS,
+      entries: this._entries,
+      activePath: this._activePath,
+      overlayMode: this._overlayMode,
+      isEditableElement,
+      isStale: (e) => this._isStale(e),
+      setActivePath: (p) => this._setActivePath(p),
+      setActivePathRaw: (p) => {
+        this._activePath = p;
+      },
+      applyRating: (e, r) => this._applyRating(e, r),
+      rerenderSingleEntry: (e) => {
+        void this._renderSingleEntry(e, this._scanGen);
+      },
+      onNoteEdited: (e, value) => {
+        e.note = value;
+        e.draftEditedAt = Date.now();
+        e.draftEditToken = `${this._sessionId}:${++this._draftRevision}`;
+        e.draftBaseTsvMtime = this._lastLoadedTsvMtime;
+        this._saveDraft();
+      },
     });
-
-    const head = document.createElement("div");
-    head.style.cssText = "display:flex;align-items:center;justify-content:space-between;gap:6px;";
-    const pathEl = document.createElement("div");
-    pathEl.style.cssText = "font-weight:600;font-size:12px;word-break:break-all;";
-    pathEl.textContent = entry.path;
-
-    const badge = document.createElement("span");
-    badge.style.cssText = `font-size:10px;font-weight:700;text-transform:uppercase;color:${ratingColor(entry.rating)};white-space:nowrap;`;
-    badge.textContent = this._isStale(entry) ? `${entry.rating} (stale)` : entry.rating;
-    head.append(pathEl, badge);
-
-    const visualWrap = document.createElement("div");
-    visualWrap.style.cssText = "cursor:pointer;border-radius:4px;overflow:hidden;background:#111318;min-height:110px;display:flex;align-items:center;justify-content:center;";
-    visualWrap.title = "Double-click to open full volume in NiiVue";
-    visualWrap.addEventListener("dblclick", () => {
-      void this._app.commands.execute("docmanager:open", { path: entry.path, factory: "NiiVue" });
-    });
-
-    if (entry.mosaic) {
-      const canvas = document.createElement("canvas");
-      drawMosaicCanvas(canvas, entry.mosaic, this._overlayMode);
-      visualWrap.append(canvas);
-    } else if (entry.error) {
-      const errDiv = document.createElement("div");
-      errDiv.style.cssText = "padding:10px;font-size:11px;color:#ff6b6b;text-align:center;";
-      errDiv.textContent = entry.error;
-      visualWrap.append(errDiv);
-    } else {
-      const pending = document.createElement("div");
-      pending.style.cssText = "font-size:11px;color:#9aa1ad;";
-      pending.textContent = "Rendering…";
-      visualWrap.append(pending);
-    }
-
-    const meta = document.createElement("div");
-    meta.style.cssText = "font-size:11px;color:var(--jp-ui-font-color2);";
-    if (entry.mosaic) {
-      const m = entry.mosaic;
-      const frameTag = m.frames > 1 ? ` · ${m.frames} frames (t=0)` : "";
-      const orientTag = m.oriented ? "RAS" : "unoriented";
-      const verTag = m.version === 2 ? "NIfTI-2 · " : "";
-      const ovTag = m.overlayPath ? ` · mask: ${m.overlayPath.split("/").pop()}` : "";
-      meta.textContent = `${verTag}${m.dims.join("×")}${frameTag} · ${m.voxelMm.map((v) => v.toFixed(2)).join("×")} mm · ${orientTag}${ovTag}`;
-    } else {
-      meta.textContent = `${(entry.size / 1024).toFixed(1)} KB`;
-    }
-
-    // Per-card overlay selector (same-folder candidates + None)
-    const dir = entry.path.includes("/") ? entry.path.slice(0, entry.path.lastIndexOf("/")) : "";
-    const siblings = this._entries.filter((e) => {
-      if (e.path === entry.path) return false;
-      const eDir = e.path.includes("/") ? e.path.slice(0, e.path.lastIndexOf("/")) : "";
-      return eDir === dir;
-    });
-    const ovRow = document.createElement("div");
-    ovRow.style.cssText = "display:flex;align-items:center;gap:6px;font-size:11px;";
-    if (siblings.length > 0) {
-      const ovLbl = document.createElement("span");
-      ovLbl.style.color = "var(--jp-ui-font-color2)";
-      ovLbl.textContent = "Mask:";
-      const ovSel = document.createElement("select");
-      ovSel.setAttribute("aria-label", `Overlay mask for ${entry.path}`);
-      ovSel.style.cssText = `${FIELD_CSS}flex:1;min-width:0;font-size:11px;padding:2px 5px;`;
-      ovSel.append(new Option("None", ""));
-      for (const s of siblings) {
-        const opt = new Option(s.path.split("/").pop() ?? s.path, s.path);
-        if (s.path === entry.selectedOverlayPath) opt.selected = true;
-        ovSel.append(opt);
-      }
-      ovSel.addEventListener("change", () => {
-        entry.selectedOverlayPath = ovSel.value || undefined;
-        void this._renderSingleEntry(entry, this._scanGen);
-      });
-      ovRow.append(ovLbl, ovSel);
-    }
-
-    let ovErrEl: HTMLDivElement | undefined;
-    if (entry.mosaic?.overlayError) {
-      ovErrEl = document.createElement("div");
-      ovErrEl.className = "nd-qc-overlay-error";
-      ovErrEl.style.cssText = "font-size:11px;color:#f5c46b;";
-      ovErrEl.textContent = `Overlay refused: ${entry.mosaic.overlayError}`;
-    }
-
-    const ratingRow = document.createElement("div");
-    ratingRow.style.cssText = "display:flex;gap:4px;align-items:center;";
-    for (const [r, keyHint] of [
-      ["pass", "1"],
-      ["warn", "2"],
-      ["fail", "3"],
-      ["unrated", "0"],
-    ] as const) {
-      const btn = document.createElement("button");
-      btn.type = "button";
-      btn.textContent = r === "unrated" ? "Clear" : r[0].toUpperCase() + r.slice(1);
-      btn.title = `Shortcut: ${keyHint}`;
-      btn.style.cssText =
-        `padding:2px 7px;border:1px solid ${entry.rating === r ? ratingColor(r) : "var(--jp-border-color1)"};border-radius:4px;background:${entry.rating === r ? "var(--jp-layout-color3)" : "var(--jp-layout-color2)"};color:var(--jp-ui-font-color1);cursor:pointer;font-size:11px;`;
-      btn.addEventListener("click", (ev) => {
-        ev.stopPropagation();
-        this._activePath = entry.path;
-        this._applyRating(entry, r);
-      });
-      ratingRow.append(btn);
-    }
-
-    const openBtn = document.createElement("button");
-    openBtn.type = "button";
-    openBtn.textContent = "NiiVue";
-    openBtn.title = "Open full volume in NiiVue";
-    openBtn.style.cssText = "margin-left:auto;padding:2px 7px;border:1px solid var(--jp-border-color1);border-radius:4px;background:var(--jp-layout-color2);color:var(--jp-ui-font-color1);cursor:pointer;font-size:11px;";
-    openBtn.addEventListener("click", (ev) => {
-      ev.stopPropagation();
-      void this._app.commands.execute("docmanager:open", { path: entry.path, factory: "NiiVue" });
-    });
-
-    const webappBtn = document.createElement("button");
-    webappBtn.type = "button";
-    webappBtn.textContent = "Webapp ↗";
-    webappBtn.title = "Prepare this volume and open a compatible Neurodesk Webapp";
-    webappBtn.style.cssText = "padding:2px 7px;border:1px solid var(--jp-border-color1);border-radius:4px;background:var(--jp-layout-color2);color:var(--jp-ui-font-color1);cursor:pointer;font-size:11px;";
-    webappBtn.addEventListener("click", (ev) => {
-      ev.stopPropagation();
-      void this._app.commands.execute(CMD_OPEN_IN_WEBAPP, { path: entry.path, isDir: false });
-    });
-    ratingRow.append(openBtn, webappBtn);
-
-    const noteInput = document.createElement("input");
-    noteInput.type = "text";
-    noteInput.placeholder = "QC note (motion, artifact, crop…)";
-    noteInput.value = entry.note;
-    noteInput.style.cssText = `${FIELD_CSS}width:100%;box-sizing:border-box;font-size:11px;`;
-    noteInput.addEventListener("input", () => {
-      entry.note = noteInput.value;
-      entry.draftEditedAt = Date.now();
-      entry.draftEditToken = `${this._sessionId}:${++this._draftRevision}`;
-      entry.draftBaseTsvMtime = this._lastLoadedTsvMtime;
-      this._saveDraft();
-    });
-
-    card.append(head, visualWrap, meta);
-    if (siblings.length > 0) card.append(ovRow);
-    if (ovErrEl) card.append(ovErrEl);
-    card.append(ratingRow, noteInput);
-    return card;
   }
 
   private async _runComparison(): Promise<void> {
@@ -839,276 +698,52 @@ export class QcGalleryWidget extends Widget {
   }
 
   private _renderComparisonResult(res: PairComparisonResult): void {
-    this._comparePanel.replaceChildren();
-    const head = document.createElement("div");
-    head.style.cssText = "display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;";
-    const title = document.createElement("strong");
-    title.textContent = res.geometryMatched
-      ? `Before/After Comparison (matched geometry · shared window [${res.mosaicA.windowMin.toFixed(2)}, ${res.mosaicA.windowMax.toFixed(2)}])`
-      : "Before/After Comparison (geometry mismatch — subtraction disabled)";
-    const closeBtn = document.createElement("button");
-    closeBtn.type = "button";
-    closeBtn.textContent = "Close Comparison";
-    closeBtn.style.cssText = BTN_CSS;
-    closeBtn.addEventListener("click", () => {
+    renderPairComparisonResult(this._comparePanel, res, BTN_CSS, () => {
       this._compareGen++;
       this._comparePanel.hidden = true;
       this._comparePanel.replaceChildren();
     });
-    head.append(title, closeBtn);
-    this._comparePanel.append(head);
+  }
 
-    if (!res.geometryMatched) {
-      const warn = document.createElement("div");
-      warn.className = "nd-qc-compare-mismatch";
-      warn.style.cssText =
-        "padding:6px 8px;border:1px solid #f5c46b;border-radius:4px;background:rgba(245,196,107,0.12);color:#f5c46b;font-size:11px;";
-      warn.textContent = `Voxel subtraction disabled: ${res.mismatchReason ?? "Affines or dimensions differ."}`;
-      this._comparePanel.append(warn);
-    }
-
-    const row = document.createElement("div");
-    row.style.cssText = "display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:10px;";
-
-    const addPane = (caption: string, mosaic: NiftiMosaicResult) => {
-      const box = document.createElement("div");
-      box.style.cssText = "border:1px solid var(--jp-border-color2);border-radius:5px;padding:6px;display:flex;flex-direction:column;gap:4px;";
-      const lbl = document.createElement("div");
-      lbl.style.cssText = "font-family:var(--jp-code-font-family);font-size:11px;word-break:break-all;";
-      lbl.textContent = caption;
-      const canvas = document.createElement("canvas");
-      drawMosaicCanvas(canvas, mosaic, "off");
-      box.append(lbl, canvas);
-      row.append(box);
+  private _exportCtx(): QcExportContext {
+    return {
+      app: this._app,
+      isDisposed: () => this.isDisposed,
+      isScanning: () => this._scanning,
+      getScanGen: () => this._scanGen,
+      getRoot: () => this._rootInput.value.trim().replace(/^\/+|\/+$/g, ""),
+      getTsvPath: () => this._tsvPath,
+      setTsvPath: (p) => {
+        this._tsvPath = p;
+      },
+      getLastLoadedTsvMtime: () => this._lastLoadedTsvMtime,
+      setLastLoadedTsvMtime: (m) => {
+        this._lastLoadedTsvMtime = m;
+      },
+      getDraftKey: () => this._draftKey(),
+      getEntries: () => this._entries,
+      getVisibleEntries: () => this._visibleEntries(),
+      getOverlayMode: () => this._overlayMode,
+      reconcileInMemoryDrafts: (tokens, mtime) => this._reconcileInMemoryDrafts(tokens, mtime),
+      setStatus: (text) => {
+        this._statusEl.textContent = text;
+      },
+      exportHtmlBtn: this._exportHtmlBtn,
+      exportTsvBtn: this._exportBtn,
     };
-
-    addPane(`A (Before): ${res.pathA}`, res.mosaicA);
-    addPane(`B (After): ${res.pathB}`, res.mosaicB);
-
-    if (res.geometryMatched && res.diffPlanes) {
-      const diffMosaic: NiftiMosaicResult = {
-        ...res.mosaicA,
-        planes: res.diffPlanes as [NiftiSlicePlane, NiftiSlicePlane, NiftiSlicePlane],
-      };
-      addPane(
-        `B − A (raw scaled diff · ±${(res.diffScaleMax ?? 0).toFixed(3)} · max|Δ|=${(res.maxAbsDiff ?? 0).toFixed(3)}, mean|Δ|=${(res.meanAbsDiff ?? 0).toFixed(4)})`,
-        diffMosaic,
-      );
-    }
-
-    this._comparePanel.append(row);
   }
 
   private async _exportHtmlReport(): Promise<void> {
-    if (this._scanning) return;
-    const bridge = getBridge();
-    const visible = this._visibleEntries();
-    const isFiltered = visible.length !== this._entries.length;
-    const targetEntries = visible;
-    const root = this._rootInput.value.trim().replace(/^\/+|\/+$/g, "");
-    const rawReportPath = root ? `${root}/qc_report.html` : "qc_report.html";
-    const mappedReport = bridge.outputPathFor
-      ? bridge.outputPathFor(rawReportPath)
-      : { path: rawReportPath, redirected: false };
-    const reportPath = mappedReport.path;
-
-    const counts = { pass: 0, warn: 0, fail: 0, unrated: 0 };
-    for (const e of targetEntries) counts[e.rating]++;
-
-    let embeddedCount = 0;
-    let embeddedBytes = 0;
-    let capped = false;
-    const cardHtml: string[] = [];
-
-    for (const e of targetEntries) {
-      let imgTag = `<div class="thumb-placeholder">No thumbnail rendered</div>`;
-      if (e.mosaic && embeddedCount < MAX_REPORT_IMAGES && embeddedBytes < MAX_REPORT_PNG_BYTES) {
-        const c = document.createElement("canvas");
-        drawMosaicCanvas(c, e.mosaic, this._overlayMode);
-        const dataUrl = c.toDataURL("image/png");
-        if (embeddedBytes + dataUrl.length <= MAX_REPORT_PNG_BYTES) {
-          embeddedBytes += dataUrl.length;
-          embeddedCount++;
-          imgTag = `<img src="${dataUrl}" alt="${escapeHtml(e.path)}" />`;
-        } else {
-          capped = true;
-          imgTag = `<div class="thumb-placeholder">Thumbnail omitted (report byte cap reached)</div>`;
-        }
-      } else if (e.mosaic) {
-        capped = true;
-        imgTag = `<div class="thumb-placeholder">Thumbnail omitted (max ${MAX_REPORT_IMAGES} embedded PNGs)</div>`;
-      }
-
-      const dims = e.mosaic ? `${e.mosaic.dims.join("×")} · ${e.mosaic.voxelMm.map((v) => v.toFixed(2)).join("×")} mm` : `${(e.size / 1024).toFixed(1)} KB`;
-      cardHtml.push(
-        `<article class="card rating-${escapeHtml(e.rating)}">` +
-          `<div class="card-head"><span class="path">${escapeHtml(e.path)}</span><span class="badge badge-${escapeHtml(e.rating)}">${escapeHtml(e.rating.toUpperCase())}</span></div>` +
-          `<div class="thumb">${imgTag}</div>` +
-          `<div class="meta">${escapeHtml(e.subject || "—")} · ${escapeHtml(dims)}</div>` +
-          (e.note ? `<div class="note">${escapeHtml(e.note)}</div>` : "") +
-        `</article>`,
-      );
-    }
-
-    const scopeLabel = isFiltered
-      ? `Filtered view (${targetEntries.length} of ${this._entries.length} total volumes)`
-      : `All scanned volumes (${targetEntries.length} total)`;
-    const capNote = capped
-      ? `<p class="cap-note">Embedded PNG thumbnails were bounded to ${embeddedCount} image(s) (${(embeddedBytes / (1024 * 1024)).toFixed(2)} MB) to keep the standalone report fast to open.</p>`
-      : "";
-
-    const html = `<!DOCTYPE html>
-<html lang="en">
-<head>
-<meta charset="utf-8" />
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src data:; style-src 'unsafe-inline';" />
-<meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>Neurodesk QC Report — ${escapeHtml(root || "/data")}</title>
-<style>
-  body { margin: 0; padding: 20px; font-family: system-ui, -apple-system, sans-serif; background: #111318; color: #e6e8ec; }
-  header { margin-bottom: 18px; border-bottom: 1px solid #2c313b; padding-bottom: 12px; }
-  h1 { margin: 0 0 6px; font-size: 20px; }
-  .summary { font-size: 13px; color: #b4bcc8; }
-  .cap-note { font-size: 12px; color: #f5c46b; }
-  .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(310px, 1fr)); gap: 12px; }
-  .card { background: #181c24; border: 1px solid #2c313b; border-radius: 6px; padding: 10px; display: flex; flex-direction: column; gap: 6px; }
-  .card-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 8px; }
-  .path { font-family: ui-monospace, Menlo, monospace; font-size: 11px; word-break: break-all; }
-  .badge { font-size: 10px; font-weight: 700; padding: 2px 6px; border-radius: 3px; flex-shrink: 0; }
-  .badge-pass { background: #1c4a35; color: #4cc38a; }
-  .badge-warn { background: #4a3a18; color: #f5c46b; }
-  .badge-fail { background: #4a1e22; color: #ff6b6b; }
-  .badge-unrated { background: #262b35; color: #9aa1ad; }
-  .thumb img { width: 100%; height: auto; display: block; border-radius: 4px; }
-  .thumb-placeholder { padding: 20px; text-align: center; font-size: 11px; color: #8a92a0; background: #111318; border-radius: 4px; }
-  .meta { font-size: 11px; color: #9aa1ad; }
-  .note { font-size: 12px; color: #e6e8ec; background: #111318; padding: 5px 7px; border-radius: 4px; }
-</style>
-</head>
-<body>
-<header>
-  <h1>Neurodesk QC Report — ${escapeHtml(root ? `/data/${root}` : "/data")}</h1>
-  <div class="summary">${escapeHtml(scopeLabel)} · Pass: ${counts.pass} · Warn: ${counts.warn} · Fail: ${counts.fail} · Unrated: ${counts.unrated} · Generated: ${escapeHtml(new Date().toISOString())}</div>
-  ${capNote}
-</header>
-<section class="grid">
-${cardHtml.join("\n")}
-</section>
-</body>
-</html>
-`;
-
-    this._exportHtmlBtn.disabled = true;
-    try {
-      if (mappedReport.redirected) {
-        const slash = reportPath.lastIndexOf("/");
-        if (slash > 0) await bridge.mkdir(reportPath.slice(0, slash));
-      }
-      await bridge.write(reportPath, new TextEncoder().encode(html));
-      this._statusEl.textContent = `Exported self-contained HTML QC report (${targetEntries.length} volume(s), ${embeddedCount} embedded PNG(s)) to /data/${reportPath}${mappedReport.redirected ? " (read-only mount redirected)" : ""}.`;
-      await this._app.commands.execute("filebrowser:refresh").catch(() => {});
-    } catch (err) {
-      void showErrorMessage("Export HTML Report Failed", errorMessage(err));
-    } finally {
-      if (!this.isDisposed) this._exportHtmlBtn.disabled = false;
-    }
+    await exportQcHtmlReport(this._exportCtx());
   }
 
   private async _copyWarnFailPaths(): Promise<void> {
-    const flagged = this._entries.filter((e) => e.rating === "warn" || e.rating === "fail");
-    if (!flagged.length) {
-      this._statusEl.textContent = "No volumes are currently rated Warn or Fail.";
-      return;
-    }
-    const text = flagged.map((e) => `/data/${e.path}`).join("\n");
-    try {
-      await navigator.clipboard.writeText(text);
-      this._statusEl.textContent = `Copied ${flagged.length} Warn/Fail volume path(s) to clipboard.`;
-    } catch {
-      this._statusEl.textContent = `Warn/Fail paths (${flagged.length}): ${flagged.map((e) => e.path).join(", ")}`;
-    }
+    await copyQcWarnFailPaths(this._entries, (text) => {
+      this._statusEl.textContent = text;
+    });
   }
 
   private async _exportTsv(): Promise<void> {
-    if (this._scanning) return;
-    const bridge = getBridge();
-    const scanGen = this._scanGen;
-    const tsvPath = this._tsvPath;
-    const draftKey = this._draftKey();
-    const expectedMtime = this._lastLoadedTsvMtime;
-    const entries = this._entries.map((e) => ({ ...e }));
-    const exportedDraftTokens = new Map(entries.map((e) => [e.path, e.draftEditToken]));
-
-    this._exportBtn.disabled = true;
-    try {
-      const mappedWrite = bridge.outputPathFor ? bridge.outputPathFor(tsvPath) : { path: tsvPath, redirected: false };
-      const writePath = mappedWrite.path;
-      try {
-        const st = await bridge.stat(writePath);
-        if (scanGen !== this._scanGen || this.isDisposed) return;
-        if (entries.length === 0) {
-          const ok = window.confirm(`No volumes are loaded. Overwrite existing ${writePath} with an empty table?`);
-          if (!ok) return;
-        } else if (expectedMtime === undefined) {
-          const ok = window.confirm(`${writePath} was created outside this QC session. Overwrite it?`);
-          if (!ok) return;
-        } else if (st.mtimeMs !== expectedMtime) {
-          const ok = window.confirm(`${writePath} was modified outside this QC session. Overwrite it?`);
-          if (!ok) return;
-        }
-      } catch (err) {
-        const code = (err as { code?: string })?.code;
-        const msg = errorMessage(err);
-        if (!(code === "ENOENT" || /ENOENT|not found|no such file/i.test(msg))) {
-          throw err;
-        }
-      }
-
-      if (scanGen !== this._scanGen || this.isDisposed) return;
-
-      // Append overlay & format-marker columns at the END so legacy positional readers remain backwards-compatible.
-      const header =
-        "file\tsubject\trating\tnote\tdims\tvoxel_mm\tsize_bytes\tmtime_ms\tupdated_at\tfingerprint\toverlay_path\toverlay_fingerprint\ttsv_format";
-      const rows = entries.map((e) => {
-        const dims = e.mosaic ? e.mosaic.dims.join("x") : "";
-        const vox = e.mosaic ? e.mosaic.voxelMm.map((v) => v.toFixed(3)).join("x") : "";
-        return [
-          escapeTsvField(e.path),
-          escapeSpreadsheetTsvField(e.subject),
-          e.rating,
-          escapeSpreadsheetTsvField(e.note),
-          dims,
-          vox,
-          String(e.ratedSize ?? e.size),
-          String(Math.round(e.ratedMtimeMs ?? e.mtimeMs)),
-          e.updatedAt ?? "",
-          e.ratedFingerprint ?? e.mosaic?.fingerprint ?? "",
-          escapeTsvField(e.ratedOverlayPath ?? e.mosaic?.overlayPath ?? ""),
-          e.ratedOverlayFingerprint ?? e.mosaic?.overlayFingerprint ?? "",
-          QC_TSV_SPREADSHEET_FORMAT,
-        ].join("\t");
-      });
-
-      const slash = writePath.lastIndexOf("/");
-      if (slash > 0) await bridge.mkdir(writePath.slice(0, slash));
-      await bridge.write(writePath, new TextEncoder().encode([header, ...rows].join("\n") + "\n"));
-      const st = await bridge.stat(writePath);
-      // Always reconcile persisted localStorage drafts for the captured TSV path after a committed
-      // write, even if the gallery widget closed or started scanning another folder while pending.
-      reconcileDraftStorage(draftKey, exportedDraftTokens, st.mtimeMs);
-      if (scanGen === this._scanGen && !this.isDisposed) {
-        this._tsvPath = writePath;
-        this._lastLoadedTsvMtime = st.mtimeMs;
-        this._reconcileInMemoryDrafts(exportedDraftTokens, st.mtimeMs);
-        this._statusEl.textContent = `Saved ${rows.length} QC rating(s) to /data/${writePath}.`;
-      }
-      await this._app.commands.execute("filebrowser:refresh").catch(() => {});
-    } catch (err) {
-      void showErrorMessage("Export QC TSV Failed", errorMessage(err));
-    } finally {
-      if (!this._scanning && !this.isDisposed) {
-        this._exportBtn.disabled = false;
-      }
-    }
+    await exportQcTsv(this._exportCtx());
   }
 }

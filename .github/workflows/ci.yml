@@ -203,6 +203,12 @@ jobs:
           mkdir -p test-artifacts/smoke-live
           set -o pipefail
           python scripts/smoke-x11-browser.py --trace-dir test-artifacts/smoke-live 2>&1 | tee test-artifacts/smoke-live/smoke-x11-browser.log
+      - name: Run real-browser live-VM Jupyter neuroimaging kernel smoke
+        timeout-minutes: 10
+        run: |
+          mkdir -p test-artifacts/smoke-live
+          set -o pipefail
+          python scripts/smoke-jupyter-kernel.py --trace-dir test-artifacts/smoke-live 2>&1 | tee test-artifacts/smoke-live/smoke-jupyter-kernel.log
       - name: Run full live-VM Playwright smoke suite
         run: |
           python scripts/smoke-jupyter.py --trace-dir test-artifacts/smoke-live
