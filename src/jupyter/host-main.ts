@@ -84,6 +84,7 @@ const initialContainer = new URLSearchParams(location.search).get("container")?.
 const displayWanted = new URLSearchParams(location.search).get("gui") !== "0";
 
 let labFrame: HTMLIFrameElement | undefined;
+let activeFile: string | undefined;
 let pendingPipelineDraft: BridgePendingPipeline | undefined;
 let archiveLibraryPromise: Promise<ArchiveLibrary> | undefined;
 let archiveLibraryInstance: ArchiveLibrary | undefined;
@@ -388,6 +389,10 @@ const bridge: NeurodeskBridge = {
     return displayBridge.displayAvailable();
   },
 
+  setActiveFile(path: string | undefined): void {
+    activeFile = path || undefined;
+  },
+
   openDisplay(): Promise<{ state: string; imageMiB: number }> {
     return displayBridge.openDisplay();
   },
@@ -515,6 +520,7 @@ async function start(): Promise<void> {
 
   const labUrl = new URL("./jupyter/lab/index.html", location.href);
   if (openPath) {
+    activeFile = openPath;
     labUrl.searchParams.set("path", openPath);
   }
   const frame = document.createElement("iframe");
@@ -543,6 +549,7 @@ async function start(): Promise<void> {
     beforeNavigate: () => opfs.beforeNavigate(),
     getViewState: () => ({
       container: session.selectedContainer || initialContainer,
+      file: activeFile,
     }),
   };
 }

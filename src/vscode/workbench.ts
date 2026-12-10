@@ -45,13 +45,35 @@ import "@codingame/monaco-vscode-yaml-default-extension";
 import { DATA, type WorkspaceProvider } from "./files.ts";
 import type { ContainerTerminals } from "./terminal.ts";
 
-const workers: Record<string, URL> = {
-  editorWorkerService: new URL("monaco-editor/esm/vs/editor/editor.worker.js", import.meta.url),
-  TextMateWorker: new URL("@codingame/monaco-vscode-textmate-service-override/worker", import.meta.url),
-  OutputLinkDetectionWorker: new URL("@codingame/monaco-vscode-output-service-override/worker", import.meta.url),
-  NotebookEditorWorker: new URL("@codingame/monaco-vscode-notebook-service-override/worker", import.meta.url),
-  LocalFileSearchWorker: new URL("@codingame/monaco-vscode-search-service-override/worker", import.meta.url),
-};
+function createWorkbenchWorker(label: string): Worker {
+  switch (label) {
+    case "TextMateWorker":
+      return new Worker(
+        new URL("@codingame/monaco-vscode-textmate-service-override/worker", import.meta.url),
+        { type: "module" },
+      );
+    case "OutputLinkDetectionWorker":
+      return new Worker(
+        new URL("@codingame/monaco-vscode-output-service-override/worker", import.meta.url),
+        { type: "module" },
+      );
+    case "NotebookEditorWorker":
+      return new Worker(
+        new URL("@codingame/monaco-vscode-notebook-service-override/worker", import.meta.url),
+        { type: "module" },
+      );
+    case "LocalFileSearchWorker":
+      return new Worker(
+        new URL("@codingame/monaco-vscode-search-service-override/worker", import.meta.url),
+        { type: "module" },
+      );
+    default:
+      return new Worker(
+        new URL("monaco-editor/esm/vs/editor/editor.worker.js", import.meta.url),
+        { type: "module" },
+      );
+  }
+}
 
 const settings = {
   "workbench.colorTheme": "Default Dark Modern",
@@ -70,8 +92,7 @@ const settings = {
  */
 export async function startWorkbench(container: HTMLElement, files: WorkspaceProvider, terminals: ContainerTerminals): Promise<void> {
   window.MonacoEnvironment = {
-    getWorkerUrl: (_moduleId, label) => workers[label]?.toString() ?? "",
-    getWorkerOptions: () => ({ type: "module" }),
+    getWorker: (_moduleId, label) => createWorkbenchWorker(label),
   };
   registerFileSystemOverlay(1, files);
   await initUserConfiguration(JSON.stringify(settings, null, 2));

@@ -335,11 +335,36 @@ export class OpfsPersistence {
   }
 
   /**
+   * Detaches OPFS mirroring and releases the writer lock without clearing persisted OPFS files
+   * or changing the user's preference (used when a guest `/data` mount fails).
+   */
+  suspend(reason: string): Promise<void> {
+    return this.session.runLifecycle(() => this.stopMirroringAsync("error", reason));
+  }
+
+  /**
    * Flushes pending OPFS writes before same-tab navigation to another Neurodesk view.
+   * Waits for any in-flight enable/disable lifecycle toggle first so toggling Persist `/data`
+   * immediately before switching views never silently drops the pending snapshot.
    * Keeps the writer lock held until document teardown so a cancelled unload never
    * drops lock ownership. Prompts the user if pending changes could not be flushed.
    */
   async beforeNavigate(): Promise<boolean> {
+    if (this.session.lifecycleInFlightCount > 0) {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const settled = await Promise.race([
+        this.session.lifecycleChain.then(() => true, () => true),
+        new Promise<boolean>((resolve) => {
+          timer = setTimeout(() => resolve(false), 5000);
+        }),
+      ]);
+      clearTimeout(timer);
+      if (!settled) {
+        return window.confirm(
+          "Still updating /data persistence in browser storage. Leave anyway?",
+        );
+      }
+    }
     if (this.session.state !== "writing") return true;
     const res = await this.flushNow(5000);
     if (res.ok) return true;

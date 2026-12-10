@@ -1,5 +1,6 @@
 """Phase 13: Wave AA (Light/Dark theme visual & contrast audit across all 4 pages,
-jupyter.html instant first-paint shell, Full Desktop OPFS UI, and stateful view switching)."""
+jupyter.html instant first-paint shell + non-blocking switcher navigation, Full Desktop OPFS UI,
+and stateful view switching + ?open= handoff)."""
 
 from __future__ import annotations
 
@@ -45,19 +46,26 @@ CONTRAST_HELPER_JS = """() => {
   const headerRect = header ? header.getBoundingClientRect() : null;
   const switcher = document.querySelector('.view-switcher img');
   const switcherRect = switcher ? switcher.getBoundingClientRect() : null;
-  const textEl = document.querySelector('body > header h1, body > header #apps-open, body > header #runtime, .monaco-workbench');
+  const textEl = document.querySelector('body > header h1, body > header #apps-open, body > header #runtime, .monaco-workbench .part.statusbar [id*="neurodesk.views"] .statusbar-item-label');
   let headerContrast = null;
+  let bgLum = null;
   if (textEl) {
     const fg = parseRgb(getComputedStyle(textEl).color);
     const bg = effectiveBg(textEl);
-    if (fg && bg) headerContrast = Number(contrastRatio(fg, bg).toFixed(2));
+    if (fg && bg) {
+      headerContrast = Number(contrastRatio(fg, bg).toFixed(2));
+      bgLum = Number(relLum(bg).toFixed(3));
+    }
   }
+  const workbenchBg = header ? effectiveBg(header) : null;
   return {
     overflowX,
     headerVisible: Boolean(headerRect && headerRect.width > 100 && headerRect.height > 20),
     switcherLogoWidth: switcherRect ? Math.round(switcherRect.width) : 0,
     switcherLogoHeight: switcherRect ? Math.round(switcherRect.height) : 0,
     headerContrast,
+    bgLum,
+    workbenchBgLum: workbenchBg ? Number(relLum(workbenchBg).toFixed(3)) : null,
   };
 }"""
 
@@ -88,6 +96,27 @@ JUPYTER_LAUNCHER_AUDIT_JS = """() => {
     const l2 = relLum(bg);
     return (Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05);
   };
+  const svgPaintContrast = (svg, bg) => {
+    const shapes = [...svg.querySelectorAll('path, rect, circle, ellipse, polygon, polyline, line')];
+    const targets = shapes.length ? shapes : [svg];
+    let best = 0;
+    for (const el of targets) {
+      const st = getComputedStyle(el);
+      for (const prop of ['fill', 'stroke']) {
+        const val = st[prop];
+        if (!val || val === 'none' || val === 'transparent') continue;
+        const rgb = parseRgb(val) || (val === 'currentcolor' ? parseRgb(st.color) : null);
+        if (rgb && rgb[3] > 0.1) {
+          best = Math.max(best, contrastRatio(rgb, bg));
+        }
+      }
+    }
+    if (best === 0) {
+      const fallback = parseRgb(getComputedStyle(svg).color);
+      if (fallback) best = contrastRatio(fallback, bg);
+    }
+    return Number(best.toFixed(2));
+  };
   const sections = [...document.querySelectorAll('.jp-Launcher-section')];
   const nd = sections.find(s => (s.querySelector('.jp-Launcher-sectionTitle')?.textContent || '').trim() === 'Neurodesk');
   if (!nd) return { found: false, cards: [] };
@@ -98,14 +127,13 @@ JUPYTER_LAUNCHER_AUDIT_JS = """() => {
     const rect = svg ? svg.getBoundingClientRect() : null;
     const bg = effectiveBg(card);
     const labelFg = labelEl ? parseRgb(getComputedStyle(labelEl).color) : null;
-    const svgFg = svg ? parseRgb(getComputedStyle(svg).color) : null;
     return {
       label,
       hasSvg: Boolean(svg),
       width: rect ? Math.round(rect.width) : 0,
       height: rect ? Math.round(rect.height) : 0,
       labelContrast: labelFg ? Number(contrastRatio(labelFg, bg).toFixed(2)) : 0,
-      iconContrast: svgFg ? Number(contrastRatio(svgFg, bg).toFixed(2)) : 0,
+      iconContrast: svg ? svgPaintContrast(svg, bg) : 0,
     };
   });
   return {
@@ -117,9 +145,10 @@ JUPYTER_LAUNCHER_AUDIT_JS = """() => {
 
 
 def test_37_wave_aa_light_and_dark_theme_visual_audit(smoke: SmokeSession) -> None:
-    """Audit all 4 Neurodesk pages in both light and dark color schemes:
-    zero horizontal overflow, visible switcher/headers, Full Desktop OPFS controls,
-    and legible Neurodesk Launcher SVG icons + labels in both JupyterLab Light & Dark themes."""
+    """Audit all 4 Neurodesk pages in both light and dark themes:
+    zero horizontal overflow, visible switcher/headers, WCAG AA >= 4.5 text contrast,
+    Full Desktop OPFS controls, real VS Code Dark & Light workbench theme contrast + switcher item,
+    and legible Neurodesk Launcher SVG painted fill/stroke icons + labels in JupyterLab Light & Dark."""
     print("[37/38] Auditing light & dark themes across all 4 pages (overflow, contrast, icons, Desktop OPFS)…")
     origin = smoke.url.rsplit("/", 1)[0]
 
@@ -135,12 +164,12 @@ def test_37_wave_aa_light_and_dark_theme_visual_audit(smoke: SmokeSession) -> No
             assert desk_audit["overflowX"] <= 2, f"index.html ({scheme}) horizontal overflow: {desk_audit}"
             assert desk_audit["headerVisible"], f"index.html ({scheme}) header not visible: {desk_audit}"
             assert desk_audit["switcherLogoWidth"] >= 40, f"index.html ({scheme}) logo missing: {desk_audit}"
-            assert (desk_audit["headerContrast"] or 0) >= 3.0, f"index.html ({scheme}) low header contrast: {desk_audit}"
+            assert (desk_audit["headerContrast"] or 0) >= 4.5, f"index.html ({scheme}) low header contrast: {desk_audit}"
             # Verify Full Desktop OPFS /data persistence checkbox is mounted in Diagnostics
             desk.locator("#diagnostics summary").click()
             persist_cb = desk.locator("#persist-data")
             persist_cb.wait_for(state="visible", timeout=10000)
-            assert desk.locator("#persist-status").is_visible()
+            desk.locator("#persist-status").wait_for(state="visible", timeout=10000)
             desk.close()
 
             # 2. Containers (containers.html)
@@ -152,20 +181,10 @@ def test_37_wave_aa_light_and_dark_theme_visual_audit(smoke: SmokeSession) -> No
             assert cont_audit["overflowX"] <= 2, f"containers.html ({scheme}) horizontal overflow: {cont_audit}"
             assert cont_audit["headerVisible"], f"containers.html ({scheme}) header not visible: {cont_audit}"
             assert cont_audit["switcherLogoWidth"] >= 40, f"containers.html ({scheme}) logo missing: {cont_audit}"
-            assert (cont_audit["headerContrast"] or 0) >= 3.0, f"containers.html ({scheme}) low header contrast: {cont_audit}"
+            assert (cont_audit["headerContrast"] or 0) >= 4.5, f"containers.html ({scheme}) low header contrast: {cont_audit}"
             cont.close()
 
-            # 3. VS Code (vscode.html)
-            vsc = ctx.new_page()
-            vsc.emulate_media(color_scheme=scheme)
-            vsc.goto(f"{origin}/vscode.html?noboot=1", wait_until="domcontentloaded", timeout=60000)
-            vsc.locator(".monaco-workbench").wait_for(state="visible", timeout=60000)
-            vsc_audit = vsc.evaluate(CONTRAST_HELPER_JS)
-            assert vsc_audit["overflowX"] <= 2, f"vscode.html ({scheme}) horizontal overflow: {vsc_audit}"
-            assert vsc_audit["headerVisible"], f"vscode.html ({scheme}) workbench not visible: {vsc_audit}"
-            vsc.close()
-
-            # 4. JupyterLite host bar (jupyter.html)
+            # 3. JupyterLite host bar (jupyter.html)
             jup = ctx.new_page()
             jup.emulate_media(color_scheme=scheme)
             jup.goto(f"{origin}/jupyter.html", wait_until="domcontentloaded", timeout=60000)
@@ -174,12 +193,55 @@ def test_37_wave_aa_light_and_dark_theme_visual_audit(smoke: SmokeSession) -> No
             assert jup_audit["overflowX"] <= 2, f"jupyter.html ({scheme}) horizontal overflow: {jup_audit}"
             assert jup_audit["headerVisible"], f"jupyter.html ({scheme}) header not visible: {jup_audit}"
             assert jup_audit["switcherLogoWidth"] >= 40, f"jupyter.html ({scheme}) logo missing: {jup_audit}"
-            assert (jup_audit["headerContrast"] or 0) >= 3.0, f"jupyter.html ({scheme}) low header contrast: {jup_audit}"
+            assert (jup_audit["headerContrast"] or 0) >= 4.5, f"jupyter.html ({scheme}) low header contrast: {jup_audit}"
             jup.close()
         finally:
             close_context_safely(ctx)
 
-    # 5. JupyterLab Launcher icons & contrast in BOTH JupyterLab Light and JupyterLab Dark themes
+    # 4. VS Code (vscode.html) — audit BOTH real Dark Modern and Light Modern workbench themes + Neurodesk switcher status item
+    vsc_ctx = wire_aux_context(smoke, viewport={"width": 1440, "height": 900})
+    try:
+        vsc = vsc_ctx.new_page()
+        vsc.goto(f"{origin}/vscode.html?noboot=1", wait_until="domcontentloaded", timeout=60000)
+        vsc.locator(".monaco-workbench").wait_for(state="visible", timeout=60000)
+        vsc.locator(".statusbar-item", has_text="VS Code").first.wait_for(state="visible", timeout=20000)
+        dark_vsc = vsc.evaluate(CONTRAST_HELPER_JS)
+        assert dark_vsc["overflowX"] <= 2, f"vscode.html (dark) horizontal overflow: {dark_vsc}"
+        assert dark_vsc["headerVisible"], f"vscode.html (dark) workbench not visible: {dark_vsc}"
+        assert (dark_vsc["headerContrast"] or 0) >= 4.5, f"vscode.html (dark) low statusbar contrast: {dark_vsc}"
+
+        # Switch VS Code workbench to Light Modern via Command Palette and confirm the theme genuinely changes!
+        vsc.keyboard.press("F1")
+        quick_input = vsc.locator(".quick-input-widget input.input").first
+        quick_input.wait_for(state="visible", timeout=10000)
+        quick_input.fill(">Preferences: Color Theme")
+        theme_cmd = vsc.locator(".quick-input-list .monaco-list-row", has_text="Preferences: Color Theme").first
+        theme_cmd.wait_for(state="visible", timeout=10000)
+        theme_cmd.click()
+        light_opt = vsc.locator(".quick-input-list .monaco-list-row", has_text="Light Modern").first
+        light_opt.wait_for(state="visible", timeout=10000)
+        light_opt.click()
+        vsc.wait_for_function(
+            """() => {
+                const wb = document.querySelector('.monaco-workbench');
+                const sb = document.querySelector('.monaco-workbench .part.statusbar');
+                if (!wb?.classList.contains('vs') || !sb) return false;
+                const m = /rgba?\\(\\s*(\\d+)\\s*,\\s*(\\d+)\\s*,\\s*(\\d+)/.exec(getComputedStyle(sb).backgroundColor || '');
+                return Boolean(m && Number(m[1]) >= 200 && Number(m[2]) >= 200 && Number(m[3]) >= 200);
+            }""",
+            timeout=15000,
+        )
+        light_vsc = vsc.evaluate(CONTRAST_HELPER_JS)
+        assert light_vsc["overflowX"] <= 2, f"vscode.html (light) horizontal overflow: {light_vsc}"
+        assert (light_vsc["headerContrast"] or 0) >= 4.5, f"vscode.html (light) low statusbar contrast: {light_vsc}"
+        assert dark_vsc["workbenchBgLum"] != light_vsc["workbenchBgLum"], (
+            f"Expected VS Code dark and light themes to render distinct backgrounds: dark={dark_vsc}, light={light_vsc}"
+        )
+        vsc.close()
+    finally:
+        close_context_safely(vsc_ctx)
+
+    # 5. JupyterLab Launcher icons (real painted SVG fill/stroke) & contrast in BOTH Light and Dark themes
     nd_section = smoke.lab.locator(".jp-Launcher-section").filter(
         has=smoke.lab.locator(".jp-Launcher-sectionTitle", has_text="Neurodesk")
     ).first
@@ -188,11 +250,10 @@ def test_37_wave_aa_light_and_dark_theme_visual_audit(smoke: SmokeSession) -> No
     assert light_audit["found"] and len(light_audit["cards"]) >= 9, f"Light Launcher cards missing: {light_audit}"
     bad_light = [
         c for c in light_audit["cards"]
-        if not c["hasSvg"] or c["width"] < 20 or c["height"] < 20 or c["labelContrast"] < 3.0 or c["iconContrast"] < 3.0
+        if not c["hasSvg"] or c["width"] < 20 or c["height"] < 20 or c["labelContrast"] < 4.5 or c["iconContrast"] < 3.0
     ]
     assert not bad_light, f"JupyterLab Light Launcher icon/contrast issues: {bad_light}"
 
-    # Switch JupyterLab to Dark theme via the real Settings -> Theme menu, audit Launcher icons, then restore Light.
     def _switch_jlab_theme(theme_name: str) -> None:
         smoke.lab.locator(".lm-MenuBar-itemLabel", has_text="Settings").first.click(timeout=10000)
         smoke.lab.locator(".lm-Menu-itemLabel", has_text="Theme").first.hover(timeout=10000)
@@ -208,7 +269,7 @@ def test_37_wave_aa_light_and_dark_theme_visual_audit(smoke: SmokeSession) -> No
         assert dark_audit["found"] and len(dark_audit["cards"]) >= 9, f"Dark Launcher cards missing: {dark_audit}"
         bad_dark = [
             c for c in dark_audit["cards"]
-            if not c["hasSvg"] or c["width"] < 20 or c["height"] < 20 or c["labelContrast"] < 3.0 or c["iconContrast"] < 3.0
+            if not c["hasSvg"] or c["width"] < 20 or c["height"] < 20 or c["labelContrast"] < 4.5 or c["iconContrast"] < 3.0
         ]
         assert not bad_dark, f"JupyterLab Dark Launcher icon/contrast issues: {bad_dark}"
     finally:
@@ -221,11 +282,12 @@ def test_37_wave_aa_light_and_dark_theme_visual_audit(smoke: SmokeSession) -> No
 
 def test_38_wave_aa_jupyter_first_paint_and_stateful_view_switch(smoke: SmokeSession) -> None:
     """Verify jupyter.html paints its interactive header shell BEFORE deferred host-main-*.js loads,
-    and verify stateful view-switcher URLs carry active container and workspace file via ?open=."""
-    print("[38/38] Testing Wave AA jupyter.html first-paint shell & stateful view switching…")
+    allows immediate view-switcher navigation while host-main is still pending,
+    and carries active container and workspace file via ?open= across views."""
+    print("[38/38] Testing Wave AA jupyter.html first-paint shell, non-blocking switcher & stateful ?open= handoff…")
     origin = smoke.url.rsplit("/", 1)[0]
 
-    # Part A: jupyter.html instant first-paint shell before host-main-*.js resolves
+    # Part A: jupyter.html instant first-paint shell + release -> iframe mounts cleanly
     jup_ctx = wire_aux_context(smoke, viewport={"width": 1440, "height": 900})
     try:
         page = jup_ctx.new_page()
@@ -237,7 +299,6 @@ def test_38_wave_aa_jupyter_first_paint_and_stateful_view_switch(smoke: SmokeSes
         page.route("**/assets/host-main-*.js", hold_host_main)
         page.goto(f"{origin}/jupyter.html?container=niimath", wait_until="domcontentloaded", timeout=60000)
 
-        # Shell & view switcher must render immediately while host-main-*.js is held.
         page.wait_for_function("() => document.querySelectorAll('.view-switcher a').length >= 3", timeout=15000)
         loops = 0
         while not held_host_routes and loops < 60:
@@ -246,38 +307,46 @@ def test_38_wave_aa_jupyter_first_paint_and_stateful_view_switch(smoke: SmokeSes
         assert held_host_routes, "Expected jupyter.html to lazily request deferred host-main-*.js"
         assert page.locator("#loading").is_visible(), "#loading status must be visible before host-main loads"
 
-        # View switcher links should already carry ?container=niimath from initial shell state.
+        # Clicking Containers WHILE host-main-*.js is STILL HELD must navigate immediately without stalling!
         page.locator(".view-switcher summary").click()
-        containers_href = page.locator('.view-switcher a:has-text("Containers")').get_attribute("href") or ""
+        containers_link = page.locator('.view-switcher a:has-text("Containers")')
+        containers_href = containers_link.get_attribute("href") or ""
         assert "container=niimath" in containers_href, f"Expected container=niimath in {containers_href!r}"
-        page.locator(".view-switcher summary").click()
-
-        # Release host-main -> JupyterLab iframe mounts and initializes cleanly.
-        for r in held_host_routes:
-            r.continue_()
+        # Set sessionStorage noboot flag so destination containers.html doesn't boot live VM during hermetic E2E.
+        page.evaluate("() => sessionStorage.setItem('neurodesk.noboot', '1')")
+        containers_link.click()
+        page.wait_for_url("**/containers.html*container=niimath*", timeout=10000)
+        assert held_host_routes, "Navigation must complete while host-main-*.js is still held"
+        page.unroute("**/assets/host-main-*.js")
         held_host_routes.clear()
-        page.locator("#stage iframe").wait_for(state="attached", timeout=30000)
     finally:
         close_context_safely(jup_ctx)
 
-    # Part B: Containers stateful view switching carries container + active workspace file via ?open=
+    # Part B: Containers stateful view switching carries container + active workspace file via ?open=,
+    # and opening containers.html?open=<file> with OPFS enabled restores and opens that file tab!
     cont_ctx = wire_aux_context(smoke, viewport={"width": 1440, "height": 900})
     try:
         page = cont_ctx.new_page()
         page.goto(f"{origin}/containers.html?noboot=1&e2e=1&container=niimath", wait_until="domcontentloaded", timeout=60000)
         page.wait_for_function("() => Boolean(window.__neurodeskContainersE2E)", timeout=20000)
+        page.wait_for_function("() => !document.querySelector('#persist-data').disabled", timeout=15000)
+        persist_cb = page.locator("#persist-data")
+        if not persist_cb.is_checked():
+            persist_cb.click()
+            page.wait_for_function(
+                "() => document.querySelector('#persist-data').checked && !document.querySelector('#persist-data').disabled",
+                timeout=15000,
+            )
         page.evaluate(
             """async () => {
                 await window.__neurodeskContainersE2E.writeWorkspaceFile('wave_aa_handoff.txt', 'hello wave aa\\n');
             }"""
         )
-        # Click the file in the explorer to make it the active tab.
         file_row = page.locator('#tree [data-path="wave_aa_handoff.txt"]').first
         file_row.wait_for(state="visible", timeout=10000)
         file_row.click()
         page.locator(".tab-label", has_text="wave_aa_handoff.txt").wait_for(state="visible", timeout=10000)
 
-        # Open view switcher -> refreshLinks() updates target hrefs with container + ?open=
         page.locator(".view-switcher summary").click()
         jup_href = page.locator('.view-switcher a:has-text("JupyterLite")').get_attribute("href") or ""
         vsc_href = page.locator('.view-switcher a:has-text("VS Code")').get_attribute("href") or ""
@@ -291,5 +360,13 @@ def test_38_wave_aa_jupyter_first_paint_and_stateful_view_switch(smoke: SmokeSes
         assert vsc_q.get("container") == ["niimath"], f"VS Code link missing container: {vsc_href}"
         assert vsc_q.get("open") == ["wave_aa_handoff.txt"], f"VS Code link missing open file: {vsc_href}"
         assert desk_q == {}, f"Desktop link should remain clean without query params: {desk_href}"
+
+        # Flush OPFS by clicking JupyterLite (or navigating same-tab to containers.html?open=wave_aa_handoff.txt)
+        page.locator('.view-switcher a:has-text("JupyterLite")').click()
+        page.wait_for_url("**/jupyter.html*open=wave_aa_handoff.txt*", timeout=15000)
+        # Wait for JupyterLab to mount and verify Containers opens ?open=wave_aa_handoff.txt on navigation back!
+        page.locator("#stage iframe").wait_for(state="attached", timeout=30000)
+        page.goto(f"{origin}/containers.html?noboot=1&e2e=1&open=wave_aa_handoff.txt", wait_until="domcontentloaded", timeout=60000)
+        page.locator(".tab-label", has_text="wave_aa_handoff.txt").wait_for(state="visible", timeout=20000)
     finally:
         close_context_safely(cont_ctx)

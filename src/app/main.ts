@@ -61,20 +61,6 @@ const opfs = new OpfsPersistence(workspace, {
   onError: (msg) => toast(msg),
   onStateChange: () => storagePanel?.syncPersistUi(),
 });
-addViewSwitcher($("header"), "containers", $("header h1"), {
-  beforeNavigate: () => opfs.beforeNavigate(),
-  getState: () => {
-    const active = tabs?.activeTab;
-    const activeFile =
-      active && !active.startsWith("\0") && !active.startsWith("port:") && !active.startsWith("readme:")
-        ? active
-        : undefined;
-    return {
-      container: toolPanel?.selectedTool || new URLSearchParams(location.search).get("container")?.trim() || undefined,
-      file: activeFile,
-    };
-  },
-});
 
 let runtime: ContainerRuntime | undefined;
 let activeDiskCache: DiskCache | undefined;
@@ -120,6 +106,25 @@ displayController = new DisplayController({
 });
 
 let toolPanel: ToolPanelController | undefined;
+
+addViewSwitcher($("header"), "containers", $("header h1"), {
+  beforeNavigate: () => opfs.beforeNavigate(),
+  getState: () => {
+    const active = tabs.activeTab;
+    const activeFile =
+      active && !active.startsWith("\0") && !active.startsWith("port:") && !active.startsWith("readme:")
+        ? active
+        : undefined;
+    return {
+      container:
+        toolPanel?.selectedBuild ||
+        toolPanel?.selectedTool ||
+        new URLSearchParams(location.search).get("container")?.trim() ||
+        undefined,
+      file: activeFile,
+    };
+  },
+});
 
 async function refresh(): Promise<void> {
   if (explorer) await explorer.refresh();
@@ -379,11 +384,29 @@ async function start(): Promise<void> {
     // Boot phase succeeded; keep the healthy VM running even if initial tool selection hits a transient CVMFS read error.
     bootedRuntime = undefined;
     bootedDisk = undefined;
-    const wanted = searchParams.get("container") ?? "niimath";
-    const firstTool = catalogue.has(wanted) ? wanted : catalogue.keys().next().value;
+    const wanted = (searchParams.get("container") ?? "niimath").trim();
+    let firstTool: string | undefined;
+    let firstBuild: string | undefined;
+    if (catalogue.has(wanted)) {
+      firstTool = wanted;
+    } else if (wanted) {
+      for (const [toolName, builds] of catalogue) {
+        const matched = builds.find((b) => b.id === wanted);
+        if (matched) {
+          firstTool = toolName;
+          firstBuild = matched.id;
+          break;
+        }
+      }
+      if (!firstTool) {
+        const prefix = wanted.split("_")[0];
+        if (prefix && catalogue.has(prefix)) firstTool = prefix;
+      }
+    }
+    firstTool ??= catalogue.keys().next().value;
     if (firstTool) {
       try {
-        await toolPanel!.selectTool(firstTool);
+        await toolPanel!.selectTool(firstTool, firstBuild);
       } catch (selectErr) {
         appendLog(`\nCould not load initial tool ${firstTool}: ${errorText(selectErr)}\n`);
         toast(`Could not load initial tool ${firstTool}: ${errorText(selectErr)}`);

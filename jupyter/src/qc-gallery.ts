@@ -632,7 +632,7 @@ export class QcGalleryWidget extends Widget {
       btnCss: BTN_CSS,
       fieldCss: FIELD_CSS,
       entries: this._entries,
-      activePath: this._activePath,
+      getActivePath: () => this._activePath,
       overlayMode: this._overlayMode,
       isEditableElement,
       isStale: (e) => this._isStale(e),

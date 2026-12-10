@@ -27,6 +27,7 @@ export class ContainerDownloads {
   private readonly remote = new Map<string, RemoteArchive>();
   private readonly readLocks = new Map<string, () => Promise<void>>();
   private readonly tasks = new Map<string, AbortController>();
+  private readonly remoteEventSeq = new Map<string, number>();
   private readonly statuses = new Map<string, DownloadStatus>();
   private readonly listeners = new Set<(status: DownloadStatus) => void>();
 
@@ -46,15 +47,32 @@ export class ContainerDownloads {
         const msg = ev.data as {
           v?: number;
           sender?: string;
-          event?: { build?: string; state?: string; done?: number; total?: number };
+          event?: { build?: string; state?: string; done?: number; total?: number; error?: string };
         } | undefined;
         if (!msg || msg.v !== 1 || msg.sender === this.tabId || !msg.event?.build) return;
         const build = msg.event.build;
         if (!arm64Build.test(build) || this.tasks.has(build)) return;
-        if (msg.event.state === "complete") {
+        const seq = (this.remoteEventSeq.get(build) ?? 0) + 1;
+        this.remoteEventSeq.set(build, seq);
+        const st = msg.event.state;
+        const done = typeof msg.event.done === "number" ? msg.event.done : 0;
+        const total = typeof msg.event.total === "number" ? msg.event.total : 0;
+        if (st === "starting") {
+          this.set(build, { state: "planning", done, total, error: "" });
+        } else if (st === "downloading" || st === "verifying") {
+          this.set(build, { state: "downloading", done, total, error: "" });
+        } else if (st === "cancelled" || st === "error") {
+          this.set(build, {
+            state: "idle",
+            done: 0,
+            total: 0,
+            error: st === "error" && typeof msg.event.error === "string" ? msg.event.error : "",
+          });
+        } else if (st === "complete") {
           void this.storage.then(async (storage) => {
-            if (!storage || this.tasks.has(build)) return;
+            if (!storage || this.tasks.has(build) || this.remoteEventSeq.get(build) !== seq) return;
             const info = await storage.info(build).catch(() => undefined);
+            if (this.tasks.has(build) || this.remoteEventSeq.get(build) !== seq) return;
             if (info?.state.complete) {
               this.set(build, {
                 saved: true,
@@ -255,7 +273,7 @@ export class ContainerDownloads {
     }
     const job = new AbortController();
     this.tasks.set(build, job);
-    const saveOpId = action === "save" ? `desk-op-${nextDownloadOpSeq++}` : undefined;
+    let saveOpId = action === "save" ? `desk-op-${nextDownloadOpSeq++}` : undefined;
     let lastSaveDone = 0;
     let lastSaveTotal = 0;
     const previous = this.status(build);
@@ -308,6 +326,15 @@ export class ContainerDownloads {
           }
         }, file, source, { enableOnComplete: true });
         this.set(build, { saved: true });
+        if (saveOpId) {
+          this.broadcastSave(saveOpId, {
+            build,
+            done: lastSaveTotal || lastSaveDone,
+            total: lastSaveTotal || lastSaveDone,
+            state: "complete",
+          });
+          saveOpId = undefined;
+        }
         if (gen !== this.sessionGen || this.guest !== guest) {
           final = { state: "cancelled" };
         } else {

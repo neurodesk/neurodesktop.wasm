@@ -19,9 +19,17 @@ const VALID_CONTAINER_RE = /^[A-Za-z0-9._+-]{1,128}$/;
 
 export function sanitizeRelativeWorkspacePath(raw: string | undefined): string | undefined {
   if (!raw) return undefined;
-  let clean = raw.trim().replace(/^\/+/, "");
-  if (clean.startsWith("data/")) clean = clean.slice("data/".length);
-  if (!clean || clean.includes("..") || clean.includes("\\") || /[\0-\x1f]/.test(clean)) {
+  if (raw.includes("\\") || /[\0-\x1f]/.test(raw)) {
+    return undefined;
+  }
+  const hadLeadingSlash = raw.startsWith("/");
+  let clean = raw.replace(/^\/+/, "");
+  if (hadLeadingSlash && clean.startsWith("data/")) {
+    clean = clean.slice("data/".length);
+  }
+  if (!clean) return undefined;
+  const segs = clean.split("/");
+  if (segs.some((seg) => seg === "" || seg === "." || seg === "..")) {
     return undefined;
   }
   return clean;

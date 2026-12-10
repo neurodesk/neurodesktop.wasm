@@ -330,5 +330,19 @@ export const neurodeskCommandsPlugin: JupyterFrontEndPlugin<void> = {
       launcher.add({ command: CMD_GIT_CLONE, category: "Neurodesk", rank: 4 });
       launcher.add({ command: CMD_DICOM_LOCAL, category: "Neurodesk", rank: 5 });
     }
+
+    const reportActiveWidget = (widget: Widget | null | undefined) => {
+      const ctxPath = (widget as { context?: { path?: string } } | null | undefined)?.context?.path;
+      const clean = typeof ctxPath === "string" && ctxPath.trim() ? stripDrivePrefix(ctxPath) : undefined;
+      getBridge().setActiveFile?.(clean || undefined);
+    };
+    const shellWithSignal = app.shell as {
+      currentWidget?: Widget | null;
+      currentChanged?: { connect: (fn: (_sender: unknown, args: { newValue?: Widget | null }) => void) => void };
+    };
+    reportActiveWidget(shellWithSignal.currentWidget);
+    shellWithSignal.currentChanged?.connect((_sender, args) => {
+      reportActiveWidget(args?.newValue);
+    });
   },
 };

@@ -17,8 +17,9 @@ import asyncio
 import inspect
 import json
 import sys
+import threading
 import time
-from collections.abc import Awaitable
+from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import TypeVar
 from urllib.parse import urlencode
@@ -91,20 +92,59 @@ def _remaining_ms(deadline: float, label: str) -> int:
     return left_ms
 
 
-async def _run_bounded(coro: Awaitable[T], deadline: float, label: str) -> T:
-    """Enforces a hard wall-clock deadline outside any pending Playwright/JS browser call."""
-    left_s = deadline - time.monotonic()
-    if left_s <= 0:
+def _consume_task_exception(task: asyncio.Task[object]) -> None:
+    try:
+        task.exception()
+    except BaseException:
+        pass
+
+
+async def _await_non_cooperative(coro: Awaitable[T], timeout_s: float, label: str, cancel_grace_s: float = 0.05) -> T:
+    """Bounds an awaitable with a hard wall-clock deadline that cannot stall on slow cancellation."""
+    if timeout_s <= 0:
         if inspect.iscoroutine(coro):
             coro.close()
         raise TimeoutError(f"Exceeded budget before {label}.")
+    task = asyncio.ensure_future(coro)
+    done, _pending = await asyncio.wait({task}, timeout=timeout_s)
+    if not done:
+        task.cancel()
+        if cancel_grace_s > 0:
+            await asyncio.wait({task}, timeout=cancel_grace_s)
+        task.add_done_callback(_consume_task_exception)
+        raise TimeoutError(f"Exceeded budget during {label}.")
     try:
-        res = await asyncio.wait_for(coro, timeout=left_s)
+        return task.result()
     except (asyncio.TimeoutError, PlaywrightTimeoutError) as exc:
         raise TimeoutError(f"Exceeded budget during {label}.") from exc
+
+
+async def _run_bounded(coro: Awaitable[T], deadline: float, label: str) -> T:
+    """Enforces a hard wall-clock deadline outside any pending Playwright/JS browser call."""
+    left_s = deadline - time.monotonic()
+    res = await _await_non_cooperative(coro, left_s, label)
     if time.monotonic() > deadline:
         raise TimeoutError(f"Exceeded budget while completing {label}.")
     return res
+
+
+def _run_sync_bounded(fn: Callable[[], None], timeout_s: float, label: str) -> None:
+    """Runs a blocking cleanup call on a daemon thread so teardown cannot hang indefinitely."""
+    err_box: list[BaseException] = []
+
+    def _target() -> None:
+        try:
+            fn()
+        except BaseException as exc:
+            err_box.append(exc)
+
+    thread = threading.Thread(target=_target, daemon=True)
+    thread.start()
+    thread.join(timeout=timeout_s)
+    if thread.is_alive():
+        raise TimeoutError(f"{label} timed out after {timeout_s:.2f}s")
+    if err_box:
+        raise err_box[0]
 
 
 async def _sleep_bounded(max_s: float, deadline: float) -> None:
@@ -176,6 +216,7 @@ async def run_smoke_async(
         page_errors: list[str] = []
 
         pw_mgr = async_playwright()
+        pw_started = False
         pw = None
         browser = None
         context = None
@@ -183,6 +224,7 @@ async def run_smoke_async(
 
         try:
             setup_dl = step_deadline(45.0)
+            pw_started = True
             pw = await _run_bounded(pw_mgr.start(), setup_dl, "starting Playwright")
             browser = await _run_bounded(pw.chromium.launch(headless=True), setup_dl, "launching Chromium")
             context = await _run_bounded(
@@ -338,9 +380,10 @@ async def run_smoke_async(
             if trace_dir:
                 if page is not None:
                     try:
-                        await asyncio.wait_for(
+                        await _await_non_cooperative(
                             page.screenshot(path=str(trace_dir / "jupyter-kernel-failure.png")),
-                            timeout=teardown_timeout,
+                            teardown_timeout,
+                            "failure screenshot",
                         )
                     except Exception:
                         pass
@@ -359,28 +402,30 @@ async def run_smoke_async(
         finally:
             if context is not None:
                 try:
-                    await asyncio.wait_for(context.close(), timeout=teardown_timeout)
+                    await _await_non_cooperative(context.close(), teardown_timeout, "context.close")
                 except (asyncio.TimeoutError, TimeoutError):
                     teardown_errors.append(f"context.close timed out after {teardown_timeout:.2f}s")
                 except Exception as exc:
                     teardown_errors.append(f"context.close failed: {type(exc).__name__}: {exc}")
             if browser is not None:
                 try:
-                    await asyncio.wait_for(browser.close(), timeout=teardown_timeout)
+                    await _await_non_cooperative(browser.close(), teardown_timeout, "browser.close")
                 except (asyncio.TimeoutError, TimeoutError):
                     teardown_errors.append(f"browser.close timed out after {teardown_timeout:.2f}s")
                 except Exception as exc:
                     teardown_errors.append(f"browser.close failed: {type(exc).__name__}: {exc}")
             if pw is not None:
                 try:
-                    await asyncio.wait_for(pw.stop(), timeout=teardown_timeout)
+                    await _await_non_cooperative(pw.stop(), teardown_timeout, "playwright.stop")
                 except (asyncio.TimeoutError, TimeoutError):
                     teardown_errors.append(f"playwright.stop timed out after {teardown_timeout:.2f}s")
                 except Exception as exc:
                     teardown_errors.append(f"playwright.stop failed: {type(exc).__name__}: {exc}")
-            else:
+            elif pw_started:
                 try:
-                    await asyncio.wait_for(pw_mgr.__aexit__(None, None, None), timeout=teardown_timeout)
+                    await _await_non_cooperative(
+                        pw_mgr.__aexit__(None, None, None), teardown_timeout, "playwright.__aexit__"
+                    )
                 except (asyncio.TimeoutError, TimeoutError):
                     teardown_errors.append(f"playwright.__aexit__ timed out after {teardown_timeout:.2f}s")
                 except Exception as exc:
@@ -388,11 +433,11 @@ async def run_smoke_async(
     finally:
         if server is not None:
             try:
-                server.shutdown()
+                _run_sync_bounded(server.shutdown, teardown_timeout, "server.shutdown")
             except Exception as exc:
                 teardown_errors.append(f"server.shutdown failed: {type(exc).__name__}: {exc}")
             try:
-                server.server_close()
+                _run_sync_bounded(server.server_close, teardown_timeout, "server.server_close")
             except Exception as exc:
                 teardown_errors.append(f"server.server_close failed: {type(exc).__name__}: {exc}")
         if smoke_failed and teardown_errors:

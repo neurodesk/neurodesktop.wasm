@@ -10,7 +10,7 @@ export interface QcCardRenderCallbacks {
   btnCss: string;
   fieldCss: string;
   entries: readonly QcEntry[];
-  activePath: string | undefined;
+  getActivePath: () => string | undefined;
   overlayMode: OverlayDisplayMode;
   isEditableElement: (target: EventTarget | null) => boolean;
   isStale: (entry: QcEntry) => boolean;
@@ -22,7 +22,7 @@ export interface QcCardRenderCallbacks {
 }
 
 export function buildQcCard(entry: QcEntry, cb: QcCardRenderCallbacks): HTMLDivElement {
-  const isActive = entry.path === cb.activePath;
+  const isActive = entry.path === cb.getActivePath();
   const card = document.createElement("div");
   card.dataset.qcPath = entry.path;
   card.dataset.qcActive = String(isActive);
@@ -32,7 +32,7 @@ export function buildQcCard(entry: QcEntry, cb: QcCardRenderCallbacks): HTMLDivE
     if (!cb.isEditableElement(ev.target)) {
       cb.hostNode.focus({ preventScroll: true });
     }
-    if (cb.activePath !== entry.path) cb.setActivePath(entry.path);
+    if (cb.getActivePath() !== entry.path) cb.setActivePath(entry.path);
   });
 
   const head = document.createElement("div");

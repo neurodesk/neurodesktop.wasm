@@ -124,6 +124,18 @@ export function setupApplicationLibrary(downloads: ContainerDownloads, openCache
     return base;
   }
 
+  let lastMatchesCount = 0;
+  let lastForeignOnly = 0;
+  let lastHasFilter = false;
+
+  function updateSummaryOnly() {
+    if (!catalog && applications.length === 0) {
+      count.textContent = unavailable || loading || "Applications appear here shortly after the desktop starts.";
+      return;
+    }
+    count.textContent = formatSummary(lastMatchesCount, lastForeignOnly, lastHasFilter);
+  }
+
   function renderList() {
     if (!catalog && applications.length === 0) {
       list.replaceChildren();
@@ -141,7 +153,10 @@ export function setupApplicationLibrary(downloads: ContainerDownloads, openCache
       return true;
     });
     const foreignOnly = applications.filter(app => !runsHere(app.builds[0])).length;
-    count.textContent = formatSummary(matches.length, foreignOnly, Boolean(terms.length || filter.value));
+    lastMatchesCount = matches.length;
+    lastForeignOnly = foreignOnly;
+    lastHasFilter = Boolean(terms.length || filter.value);
+    count.textContent = formatSummary(lastMatchesCount, lastForeignOnly, lastHasFilter);
     list.replaceChildren(...matches.map(app => {
       const latest = app.builds[0];
       const native = runsHere(latest);
@@ -506,7 +521,7 @@ export function setupApplicationLibrary(downloads: ContainerDownloads, openCache
         ],
       });
     } else renderDownloadNotice(status, status.state === "planning");
-    if (dialog.open && filter.value === "saved" && status.state === "complete") renderList();
+    if (dialog.open && filter.value === "saved" && (status.state === "complete" || status.saved)) renderList();
     if (currentBuild()?.id === status.build) void renderDownload();
     updateOpener();
   });
@@ -612,20 +627,33 @@ export function setupApplicationLibrary(downloads: ContainerDownloads, openCache
       loading = "";
       unavailable = "";
       const prevBuildId = buildSelect.value;
+      const wasInDetail = dialog.dataset.view === "detail";
       populateBuilds(next.builds);
       delete opener.dataset.preview;
       opener.dataset.ready = "true";
       renderList();
-      if (dialog.open) {
-        if (selected) select(selected, false, selected.builds.some(b => b.id === prevBuildId) ? prevBuildId : undefined);
-        else if (!touchInput.matches && !search.disabled && dialog.dataset.view !== "detail") search.focus();
+      if (!selected) {
+        // Clear stale preview details when the previously selected preview app was removed/renamed.
+        dialog.dataset.view = "list";
+        placeholder.hidden = false;
+        detail.hidden = true;
+        if (dialog.open && !touchInput.matches && !search.disabled) search.focus();
+      } else if (dialog.open) {
+        const nextBuildId = selected.builds.some(b => b.id === prevBuildId) ? prevBuildId : undefined;
+        if (wasInDetail) {
+          select(selected, false, nextBuildId);
+        } else {
+          // Keep user on the list view if they had already navigated Back, while refreshing build options.
+          select(selected, false, nextBuildId);
+          dialog.dataset.view = "list";
+        }
       }
     },
     setStatus(text: string) {
       loading = text;
       if (!catalog) {
-        renderList();
-        if (selected && dialog.open) renderBuild();
+        updateSummaryOnly();
+        if (selected && dialog.open && dialog.dataset.view === "detail") renderBuild();
       }
     },
     unavailable(reason: string) {

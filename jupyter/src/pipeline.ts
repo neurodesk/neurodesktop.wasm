@@ -35,7 +35,6 @@ import {
 } from "./pipeline-compile.ts";
 import { buildPipelineNotebook, exportPipelineProvenance } from "./pipeline-export.ts";
 import {
-  executeBatchPipeline,
   executeSinglePipeline,
   renderPipelineBatchPanel,
   type BatchItemStatus,
@@ -806,10 +805,6 @@ export class PipelineBuilderWidget extends Widget {
       derivativesRoot: this._effectiveBatchDerivRoot(),
       skipExisting: this._batchSkipExisting.checked,
     };
-  }
-
-  private async _runBatchPipeline(): Promise<void> {
-    await executeBatchPipeline(this._runnerCtx());
   }
 
   private async _exportProvenance(): Promise<void> {

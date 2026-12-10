@@ -83,11 +83,33 @@ export function createVsCodeRuntimeSession(options: VsCodeRuntimeSessionOptions)
     return { tools, apps };
   });
 
-  /** The build the terminal panel's + button opens in: niimath's newest until another is picked. */
+  /** The build the terminal panel's + button opens in: ?container= (build or tool), else niimath's newest. */
+  const wantedContainer = new URLSearchParams(location.search).get("container")?.trim() || "";
   const defaultBuild = { id: "" };
   void catalogue.then(
     ({ tools }) => {
-      defaultBuild.id ||= (tools.get(DEFAULT_TOOL) ?? tools.values().next().value!)[0].id;
+      if (defaultBuild.id) return;
+      if (wantedContainer) {
+        const direct = tools.get(wantedContainer);
+        if (direct?.length) {
+          defaultBuild.id = direct[0].id;
+          return;
+        }
+        for (const builds of tools.values()) {
+          const matched = builds.find((b) => b.id === wantedContainer);
+          if (matched) {
+            defaultBuild.id = matched.id;
+            return;
+          }
+        }
+        const prefix = wantedContainer.split("_")[0];
+        const byPrefix = prefix ? tools.get(prefix) : undefined;
+        if (byPrefix?.length) {
+          defaultBuild.id = byPrefix[0].id;
+          return;
+        }
+      }
+      defaultBuild.id = (tools.get(DEFAULT_TOOL) ?? tools.values().next().value!)[0].id;
     },
     () => {},
   );

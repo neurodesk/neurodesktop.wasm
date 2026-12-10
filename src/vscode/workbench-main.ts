@@ -73,7 +73,7 @@ export async function startVsCode(ctx: VsCodeShellContext): Promise<void> {
     return undefined;
   };
   registerSwitchView(opfs, () => ({
-    container: new URLSearchParams(location.search).get("container")?.trim() || undefined,
+    container: session.defaultBuild.id || queryParams.get("container")?.trim() || undefined,
     file: activeWorkspaceFile(),
   }));
   const persistStatus = registerPersistStatus({ opfs, files, errorText });

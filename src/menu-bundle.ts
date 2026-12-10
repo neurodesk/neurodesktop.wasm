@@ -71,6 +71,7 @@ export function extractFileFromTar(tarBytes: Uint8Array, targetSuffix: string): 
     }
 
     // GNU longname entry ('L' = 76) supplies the filename for the immediately following header.
+    // Note: pack-menu.ts produces standard GNU tar archives (not pax x/g extended headers).
     if (typeFlag === 76) {
       pendingLongName = new TextDecoder().decode(tarBytes.subarray(dataStart, dataEnd)).replace(/\0+$/, "");
     } else if ((typeFlag === 0 || typeFlag === 48) && fullName === normalizedTarget) {
@@ -98,6 +99,7 @@ async function gunzipBounded(gzBytes: Uint8Array, maxBytes = MAX_MENU_TAR_BYTES)
       if (!value || value.byteLength === 0) continue;
       total += value.byteLength;
       if (total > maxBytes) {
+        await reader.cancel().catch(() => {});
         throw new Error(`Decompressed menu bundle exceeds ${maxBytes} byte limit.`);
       }
       chunks.push(value);
@@ -188,10 +190,15 @@ export async function fetchMenuBundleBytes(
   return bytes;
 }
 
+export type PrefetchedMenuBundle =
+  | { status: "ok"; bytes: Uint8Array }
+  | { status: "failed" };
+
 /**
  * Extracts a prebuilt menu bundle into the guest when its CVMFS root catalog matches.
- * Accepts optional `prefetchedBytes` (already SHA-256 verified by `fetchMenuBundleBytes`)
- * to avoid a duplicate network fetch and hash computation.
+ * Accepts optional `prefetched` bytes (already SHA-256 verified by `fetchMenuBundleBytes`)
+ * or `{ status: "failed" }` so an already-failed prefetch skips straight to live CVMFS
+ * indexing without issuing a duplicate 90-second fetch.
  * Returns `true` when the bundle matched and was restored, `false` otherwise.
  */
 export async function restoreApplicationMenu(
@@ -199,10 +206,19 @@ export async function restoreApplicationMenu(
   catalog: string,
   bundle?: MenuBundle,
   signal?: AbortSignal,
-  prefetchedBytes?: Uint8Array,
+  prefetched?: Uint8Array | PrefetchedMenuBundle,
 ): Promise<boolean> {
   if (!bundle || bundle.catalog !== catalog || !SHA256_RE.test(bundle.sha256)) return false;
-  const bytes = prefetchedBytes ?? (await fetchMenuBundleBytes(bundle, signal));
+  let bytes: Uint8Array | undefined;
+  if (prefetched instanceof Uint8Array) {
+    bytes = prefetched;
+  } else if (prefetched?.status === "ok") {
+    bytes = prefetched.bytes;
+  } else if (prefetched?.status === "failed") {
+    return false;
+  } else {
+    bytes = await fetchMenuBundleBytes(bundle, signal);
+  }
   if (!bytes) return false;
   // Publish only after the whole archive extracts. The regular installer
   // can generate the catalog from CVMFS if the bundle doesn't match.

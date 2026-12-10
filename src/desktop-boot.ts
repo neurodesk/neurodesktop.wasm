@@ -9,6 +9,7 @@ import {
   fetchMenuBundleBytes,
   restoreApplicationMenu,
   type MenuBundle,
+  type PrefetchedMenuBundle,
 } from "./menu-bundle.ts";
 import { enableDesktopLaunchers, enableDesktopReadyLauncher, waitForDesktop } from "./desktop-session.ts";
 import { enableTouchControls } from "./touch-controls.ts";
@@ -72,8 +73,16 @@ export function initDesktopRuntime(shell: DesktopShellDeps): DesktopRuntime {
     onStateChange: () => syncPersistUi(),
   });
 
+  let dataMountFailed = false;
+
   function syncPersistUi(): void {
     if (!persistCheckbox || !persistStatus) return;
+    if (dataMountFailed) {
+      persistCheckbox.checked = false;
+      persistCheckbox.disabled = true;
+      persistStatus.textContent = "Unavailable (guest /data mount failed)";
+      return;
+    }
     if (!isOpfsSupported()) {
       persistCheckbox.checked = false;
       persistCheckbox.disabled = true;
@@ -99,9 +108,15 @@ export function initDesktopRuntime(shell: DesktopShellDeps): DesktopRuntime {
           : "In-memory only";
   }
 
-  const opfsInitPromise = opfs.initOnStartup().catch((err) => {
-    appendLog(`\nOPFS startup: ${errorText(err)}\n`);
-  });
+  const opfsInitPromise = opfs
+    .initOnStartup({
+      onProgress: (msg) => {
+        if (persistStatus && !dataMountFailed) persistStatus.textContent = msg;
+      },
+    })
+    .catch((err) => {
+      appendLog(`\nOPFS startup: ${errorText(err)}\n`);
+    });
   void opfsInitPromise.finally(() => syncPersistUi());
 
   if (persistCheckbox) {
@@ -183,9 +198,10 @@ export function initDesktopRuntime(shell: DesktopShellDeps): DesktopRuntime {
     signal: AbortSignal,
     menuBundle?: MenuBundle,
     preopened?: Promise<Cvmfs>,
-    prefetchedMenu?: Promise<Uint8Array | undefined>,
+    prefetchedMenu?: Promise<PrefetchedMenuBundle>,
   ): Promise<Cvmfs | undefined> {
     let fs: Cvmfs | undefined;
+    let bundleMatches = false;
     try {
       cacheManager.loadingStatus("Connecting to CVMFS…");
       fs = await (preopened ?? openCvmfs(signal));
@@ -198,7 +214,7 @@ export function initDesktopRuntime(shell: DesktopShellDeps): DesktopRuntime {
       await cacheManager.connected(vm, fs);
       activeCvmfs = fs;
       repoStatus.textContent = "Loading Neurodesk applications…";
-      const bundleMatches = Boolean(
+      bundleMatches = Boolean(
         menuBundle && menuBundle.catalog === fs.snapshot.rootCatalog && /^[a-f0-9]{64}$/.test(menuBundle.sha256),
       );
       cacheManager.loadingStatus(
@@ -216,12 +232,16 @@ export function initDesktopRuntime(shell: DesktopShellDeps): DesktopRuntime {
       return;
     }
     try {
-      try {
-        const prefetchedBytes = prefetchedMenu ? await prefetchedMenu.catch(() => undefined) : undefined;
-        await restoreApplicationMenu(vm, fs.snapshot.rootCatalog, menuBundle, signal, prefetchedBytes);
-      } catch (error) {
-        cacheManager.loadingStatus("Indexing Neurodesk applications from live CVMFS…");
-        appendLog(`\nLoading menu from CVMFS: ${errorText(error)}\n`);
+      if (bundleMatches) {
+        try {
+          const prefetched = prefetchedMenu
+            ? await prefetchedMenu.catch((): PrefetchedMenuBundle => ({ status: "failed" }))
+            : undefined;
+          await restoreApplicationMenu(vm, fs.snapshot.rootCatalog, menuBundle, signal, prefetched);
+        } catch (error) {
+          cacheManager.loadingStatus("Indexing Neurodesk applications from live CVMFS…");
+          appendLog(`\nLoading menu from CVMFS: ${errorText(error)}\n`);
+        }
       }
       signal.throwIfAborted();
       const menu = await vm.exec("/usr/local/libexec/neurodesk-menu", [], {
@@ -302,20 +322,23 @@ export function initDesktopRuntime(shell: DesktopShellDeps): DesktopRuntime {
       );
       // Immediately fetch & preview applications.json from the SHA-256 verified menu bundle
       // while Linux boots so users can browse/search all 340+ Neurodesk apps in <1s.
-      const prefetchedMenu = image.menu
-        ? fetchMenuBundleBytes(image.menu, session.signal).then(async (bytes) => {
-            if (bytes && !session.signal.aborted) {
-              try {
-                const previewBuilds = await extractApplicationsFromMenuTarGz(bytes);
-                if (!session.signal.aborted && previewBuilds.length > 0) {
-                  cacheManager.previewCatalog(previewBuilds);
-                }
-              } catch {}
-            }
-            return bytes;
-          })
+      const prefetchedMenu: Promise<PrefetchedMenuBundle> | undefined = image.menu
+        ? fetchMenuBundleBytes(image.menu, session.signal).then(
+            async (bytes): Promise<PrefetchedMenuBundle> => {
+              if (!bytes) return { status: "failed" };
+              if (!session.signal.aborted) {
+                try {
+                  const previewBuilds = await extractApplicationsFromMenuTarGz(bytes);
+                  if (!session.signal.aborted && previewBuilds.length > 0) {
+                    cacheManager.previewCatalog(previewBuilds);
+                  }
+                } catch {}
+              }
+              return { status: "ok", bytes };
+            },
+            (): PrefetchedMenuBundle => ({ status: "failed" }),
+          )
         : undefined;
-      void prefetchedMenu?.catch(() => {});
       const touch = matchMedia("(pointer: coarse)").matches;
       vm = await createKernel({
         cpus,
@@ -372,8 +395,12 @@ export function initDesktopRuntime(shell: DesktopShellDeps): DesktopRuntime {
       await opfsInitPromise;
       try {
         await vm.mount("/data", workspace.memory, { readOnly: false, timeout: 60_000 });
+        dataMountFailed = false;
       } catch (err) {
+        dataMountFailed = true;
         appendLog(`\nCould not mount persistent /data workspace: ${errorText(err)}\n`);
+        await opfs.suspend("Guest /data mount failed").catch(() => {});
+        syncPersistUi();
       }
       // Start the optional virpipe socket after the command service is available.
       // The native KMS desktop already uses the virtio-gpu render node.

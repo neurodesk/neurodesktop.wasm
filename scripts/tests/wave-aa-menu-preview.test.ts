@@ -129,11 +129,17 @@ describe("Wave AA Track 1 — Instant Desktop Applications catalog preview from 
       throw new Error("should not fetch when prefetchedBytes provided");
     }) as unknown as typeof fetch;
     try {
-      const ok = await restoreApplicationMenu(fakeVm, "cat-1", bundle, undefined, new Uint8Array([9, 8, 7, 6]));
+      const ok = await restoreApplicationMenu(fakeVm, "cat-1", bundle, undefined, { status: "ok", bytes: new Uint8Array([9, 8, 7, 6]) });
       assert.equal(ok, true);
       assert.equal(fetchCalled, false);
       assert.equal(execCalls.length, 1);
       assert.equal(execCalls[0]!.inputLen, 4);
+
+      // Failed prefetch must NOT trigger a duplicate 90s fetch — immediately returns false.
+      const failedPrefetch = await restoreApplicationMenu(fakeVm, "cat-1", bundle, undefined, { status: "failed" });
+      assert.equal(failedPrefetch, false);
+      assert.equal(fetchCalled, false);
+      assert.equal(execCalls.length, 1);
     } finally {
       globalThis.fetch = prevFetch;
     }

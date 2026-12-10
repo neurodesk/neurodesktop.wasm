@@ -51,6 +51,18 @@ describe("Wave AA Track 2 — Stateful View Switching URL builder", () => {
     );
     assert.equal(sanitizeRelativeWorkspacePath("../etc/passwd"), undefined);
     assert.equal(sanitizeRelativeWorkspacePath("foo\\bar"), undefined);
+    // Relative data/ prefix is preserved (only leading /data/ is stripped), and legitimate .. substrings / spaces survive.
+    assert.equal(sanitizeRelativeWorkspacePath("data/notes.txt"), "data/notes.txt");
+    assert.equal(sanitizeRelativeWorkspacePath("/data/data/notes.txt"), "data/notes.txt");
+    assert.equal(sanitizeRelativeWorkspacePath("scan..v2.nii.gz"), "scan..v2.nii.gz");
+    assert.equal(sanitizeRelativeWorkspacePath("scan.txt "), "scan.txt ");
+    assert.equal(
+      buildStatefulViewUrl("vscode", `${base}vscode.html`, {
+        container: "niimath",
+        file: "data/notes.txt",
+      }),
+      `${base}vscode.html?container=niimath&open=data%2Fnotes.txt`,
+    );
     // Path traversal & invalid container IDs are stripped cleanly.
     assert.equal(
       buildStatefulViewUrl("vscode", `${base}vscode.html`, {

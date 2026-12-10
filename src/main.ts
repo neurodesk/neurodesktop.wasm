@@ -43,12 +43,15 @@ const logEl = document.querySelector<HTMLElement>("#log")!;
 const sessionLog = createSessionLog(diagnostics, logEl);
 const earlyClicks = latchEarlyClicks(["#apps-open", "#cache-open"]);
 
-const runtimePromise = import("./desktop-boot.ts").then(({ initDesktopRuntime }) =>
-  initDesktopRuntime({ appendLog: sessionLog.append }),
-);
+let runtimeRef: Awaited<typeof runtimePromise> | undefined;
+const runtimePromise = import("./desktop-boot.ts").then(({ initDesktopRuntime }) => {
+  const runtime = initDesktopRuntime({ appendLog: sessionLog.append });
+  runtimeRef = runtime;
+  return runtime;
+});
 
 addViewSwitcher(topbar, "desktop", controls, {
-  beforeNavigate: async () => (await runtimePromise.catch(() => undefined))?.beforeNavigate() ?? true,
+  beforeNavigate: async () => (runtimeRef ? runtimeRef.beforeNavigate() : true),
 });
 
 wireCopyDiagnostics(copyDiagnosticsButton, diagnosticsStatus, async () => {

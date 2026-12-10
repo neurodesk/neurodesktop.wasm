@@ -750,6 +750,7 @@ export interface NeurodeskBridge {
   canDeleteArchives(): boolean;
   peekPendingPipeline(): BridgePendingPipeline | undefined;
   consumePendingPipeline(): BridgePendingPipeline | undefined;
+  setActiveFile?(path: string | undefined): void;
   convertDicomInWorkspace(path: string, outputDir?: string): Promise<BridgeDicomResult>;
   pickAndConvertDicoms(folderMode?: boolean): Promise<BridgeDicomResult | undefined>;
   scanDicomBidsSource(sourceDir: string): Promise<BridgeDicomBidsScanResult>;
