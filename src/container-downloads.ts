@@ -5,11 +5,13 @@ import { fileArchive, RemoteArchive } from "./archives/image.ts";
 import { acquireArchiveReadLock, ArchiveStorage } from "./archives/storage.ts";
 
 import { activeImage } from "./archives/overlay.ts";
+import { ArchiveLibrary } from "./archives/library.ts";
 import { ArchiveSource, hasIndexedArchive, loadArchiveIndex } from "./archives/source.ts";
 import type { Mirror } from "./archives/mirrors.ts";
 type Mode = "auto" | "CVMFS" | "stream" | "local";
 const archiveRetryMs = 5 * 60_000;
 const ARCHIVE_PROGRESS_CHANNEL = "neurodesk-archive-progress-v1";
+const DEFAULT_HEARTBEAT_MS = 5_000;
 let nextDownloadTabSeq = 1;
 let nextDownloadOpSeq = 1;
 export type DownloadState = "idle" | "planning" | "downloading" | "cancelling" | "complete" | "cancelled" | "error";
@@ -23,8 +25,11 @@ const DEFAULT_REMOTE_STALE_MS = 15_000;
 export class ContainerDownloads {
   private readonly tabId = `nd-desk-dl-${Date.now()}-${nextDownloadTabSeq++}-${Math.random().toString(36).slice(2, 8)}`;
   private readonly staleTimeoutMs: number;
+  private readonly heartbeatIntervalMs: number;
+  private readonly remoteObserver: ArchiveLibrary;
+  private remoteUnsub?: () => void;
   private channel?: BroadcastChannel;
-  private staleTimer?: ReturnType<typeof setInterval>;
+  private heartbeatTimer?: ReturnType<typeof setInterval>;
   private pageHideHandler?: () => void;
   private guest?: GuestArchives;
   private sessionGen = 0;
@@ -32,9 +37,11 @@ export class ContainerDownloads {
   private readonly remote = new Map<string, RemoteArchive>();
   private readonly readLocks = new Map<string, () => Promise<void>>();
   private readonly tasks = new Map<string, AbortController>();
-  private readonly activeSaveOps = new Map<string, { opId: string; done: number; total: number }>();
+  private readonly activeSaveOps = new Map<
+    string,
+    { opId: string; done: number; total: number; state: "starting" | "downloading" | "verifying" }
+  >();
   private readonly remoteEventSeq = new Map<string, number>();
-  private readonly remoteLastSeen = new Map<string, number>();
   private readonly statuses = new Map<string, DownloadStatus>();
   private readonly listeners = new Set<(status: DownloadStatus) => void>();
 
@@ -42,8 +49,13 @@ export class ContainerDownloads {
   private readonly retryAfter = new Map<string, number>();
   private readonly preferred = new Map<string, Mirror>();
 
-  constructor(options?: { staleTimeoutMs?: number }) {
+  constructor(options?: { staleTimeoutMs?: number; heartbeatIntervalMs?: number }) {
     this.staleTimeoutMs = options?.staleTimeoutMs ?? DEFAULT_REMOTE_STALE_MS;
+    this.heartbeatIntervalMs = options?.heartbeatIntervalMs ?? DEFAULT_HEARTBEAT_MS;
+    this.remoteObserver = new ArchiveLibrary(() => this.storage, {
+      remoteStaleMs: this.staleTimeoutMs,
+      tabId: this.tabId,
+    });
     this.initCrossTabChannel();
     this.initPageHideBroadcast();
   }
@@ -58,54 +70,59 @@ export class ContainerDownloads {
     window.addEventListener("pagehide", this.pageHideHandler);
   }
 
-  private ensureStaleSweep(): void {
-    if (this.staleTimer || this.remoteLastSeen.size === 0) return;
-    const intervalMs = Math.max(25, Math.min(2000, Math.floor(this.staleTimeoutMs / 3)));
-    this.staleTimer = setInterval(() => {
-      const now = Date.now();
-      for (const [build, ts] of [...this.remoteLastSeen]) {
-        if (now - ts < this.staleTimeoutMs) continue;
-        this.remoteLastSeen.delete(build);
-        if (!this.tasks.has(build) && this.status(build).remote) {
-          this.set(build, { state: "idle", done: 0, total: 0, error: "", remote: false });
-        }
+  private ensureHeartbeat(): void {
+    if (this.heartbeatTimer || this.activeSaveOps.size === 0) return;
+    this.heartbeatTimer = setInterval(() => {
+      if (this.activeSaveOps.size === 0) {
+        this.stopHeartbeat();
+        return;
       }
-      if (this.remoteLastSeen.size === 0 && this.staleTimer) {
-        clearInterval(this.staleTimer);
-        this.staleTimer = undefined;
+      for (const [build, op] of this.activeSaveOps) {
+        this.broadcastSave(op.opId, {
+          build,
+          done: op.done,
+          total: op.total,
+          state: op.state,
+        });
       }
-    }, intervalMs);
-    (this.staleTimer as unknown as { unref?: () => void }).unref?.();
+    }, this.heartbeatIntervalMs);
+    (this.heartbeatTimer as unknown as { unref?: () => void }).unref?.();
+  }
+
+  private stopHeartbeat(): void {
+    if (this.heartbeatTimer) {
+      clearInterval(this.heartbeatTimer);
+      this.heartbeatTimer = undefined;
+    }
   }
 
   private initCrossTabChannel(): void {
-    if (typeof BroadcastChannel === "undefined") return;
-    try {
-      const ch = new BroadcastChannel(ARCHIVE_PROGRESS_CHANNEL);
-      ch.onmessage = (ev) => {
-        const msg = ev.data as {
-          v?: number;
-          sender?: string;
-          event?: { build?: string; state?: string; done?: number; total?: number; error?: string };
-        } | undefined;
-        if (!msg || msg.v !== 1 || msg.sender === this.tabId || !msg.event?.build) return;
-        const build = msg.event.build;
-        if (!arm64Build.test(build) || this.tasks.has(build)) return;
-        const seq = (this.remoteEventSeq.get(build) ?? 0) + 1;
-        this.remoteEventSeq.set(build, seq);
-        const st = msg.event.state;
-        const done = typeof msg.event.done === "number" ? msg.event.done : 0;
-        const total = typeof msg.event.total === "number" ? msg.event.total : 0;
-        if (st === "starting") {
-          this.remoteLastSeen.set(build, Date.now());
-          this.ensureStaleSweep();
+    if (typeof BroadcastChannel !== "undefined") {
+      try {
+        const ch = new BroadcastChannel(ARCHIVE_PROGRESS_CHANNEL);
+        (ch as unknown as { unref?: () => void }).unref?.();
+        this.channel = ch;
+      } catch {
+        this.channel = undefined;
+      }
+    }
+    this.remoteUnsub = this.remoteObserver.subscribe((ev) => {
+      const build = ev.build;
+      if (!arm64Build.test(build) || this.activeSaveOps.has(build)) return;
+      const seq = (this.remoteEventSeq.get(build) ?? 0) + 1;
+      this.remoteEventSeq.set(build, seq);
+      const done = typeof ev.done === "number" ? ev.done : 0;
+      const total = typeof ev.total === "number" ? ev.total : 0;
+      if (ev.state === "starting") {
+        if (!this.tasks.has(build)) {
           this.set(build, { state: "planning", done, total, error: "", remote: true });
-        } else if (st === "downloading" || st === "verifying") {
-          this.remoteLastSeen.set(build, Date.now());
-          this.ensureStaleSweep();
+        }
+      } else if (ev.state === "downloading" || ev.state === "verifying") {
+        if (!this.tasks.has(build)) {
           this.set(build, { state: "downloading", done, total, error: "", remote: true });
-        } else if (st === "cancelled" || st === "error") {
-          this.remoteLastSeen.delete(build);
+        }
+      } else if (ev.state === "cancelled" || ev.state === "error") {
+        if (!this.tasks.has(build) && this.status(build).remote) {
           this.set(build, {
             state: "idle",
             done: 0,
@@ -113,32 +130,44 @@ export class ContainerDownloads {
             error: "",
             remote: false,
           });
-        } else if (st === "complete") {
-          this.remoteLastSeen.delete(build);
-          void this.storage.then(async (storage) => {
-            if (!storage || this.tasks.has(build) || this.remoteEventSeq.get(build) !== seq) return;
-            const info = await storage.info(build).catch(() => undefined);
-            if (this.tasks.has(build) || this.remoteEventSeq.get(build) !== seq) return;
-            if (info?.state.complete) {
-              this.set(build, {
-                saved: true,
-                total: info.file.size,
-                done: info.file.size,
-                state: this.status(build).mode === "local" ? "complete" : "idle",
-                error: "",
-                remote: false,
-              });
-            } else if (this.status(build).remote) {
-              this.set(build, { state: "idle", done: 0, total: 0, error: "", remote: false });
-            }
+        }
+      } else if (ev.state === "complete") {
+        if (!this.tasks.has(build) && this.status(build).remote) {
+          this.set(build, {
+            state: "idle",
+            done: 0,
+            total: 0,
+            error: "",
+            remote: false,
           });
         }
-      };
-      (ch as unknown as { unref?: () => void }).unref?.();
-      this.channel = ch;
-    } catch {
-      this.channel = undefined;
-    }
+        void this.storage.then(async (storage) => {
+          if (!storage || this.activeSaveOps.has(build) || this.remoteEventSeq.get(build) !== seq) return;
+          const info = await storage.info(build).catch(() => undefined);
+          if (this.activeSaveOps.has(build) || this.remoteEventSeq.get(build) !== seq) return;
+          if (info?.state.complete) {
+            const cur = this.status(build);
+            const stillRemote = this.remoteObserver.isSavingRemotely(build);
+            this.set(build, {
+              saved: true,
+              total: info.file.size,
+              done: info.file.size,
+              state: cur.mode === "local"
+                ? "complete"
+                : this.tasks.has(build) || stillRemote
+                  ? cur.state
+                  : "idle",
+              error: "",
+              remote: stillRemote,
+            });
+          }
+        });
+      }
+    });
+  }
+
+  reconcileRemote(build?: string): Promise<boolean> {
+    return this.remoteObserver.reconcileRemote(build);
   }
 
   private broadcastSave(
@@ -158,10 +187,10 @@ export class ContainerDownloads {
   }
 
   dispose(): void {
-    if (this.staleTimer) {
-      clearInterval(this.staleTimer);
-      this.staleTimer = undefined;
-    }
+    this.stopHeartbeat();
+    this.remoteUnsub?.();
+    this.remoteUnsub = undefined;
+    this.remoteObserver.dispose();
     if (this.pageHideHandler && typeof window !== "undefined") {
       window.removeEventListener("pagehide", this.pageHideHandler);
       this.pageHideHandler = undefined;
@@ -195,7 +224,13 @@ export class ContainerDownloads {
       }
       if (!this.remote.has(build)) {
         this.retryAfter.set(build, Date.now() + archiveRetryMs);
-        this.set(build, { state: "idle", error: "Using CVMFS. Archive streaming will be checked again on a later access." });
+        if (!this.remoteObserver.isSavingRemotely(build)) {
+          this.set(build, {
+            state: "idle",
+            error: "Using CVMFS. Archive streaming will be checked again on a later access.",
+            remote: false,
+          });
+        }
       } else this.retryAfter.delete(build);
     }
     return activeImage(build);
@@ -330,9 +365,11 @@ export class ContainerDownloads {
     }
     const job = new AbortController();
     this.tasks.set(build, job);
-    this.remoteLastSeen.delete(build);
     let saveOpId = action === "save" ? `desk-op-${nextDownloadOpSeq++}` : undefined;
-    if (saveOpId) this.activeSaveOps.set(build, { opId: saveOpId, done: 0, total: 0 });
+    if (saveOpId) {
+      this.activeSaveOps.set(build, { opId: saveOpId, done: 0, total: 0, state: "starting" });
+      this.ensureHeartbeat();
+    }
     let lastSaveDone = 0;
     let lastSaveTotal = 0;
     const previous = this.status(build);
@@ -371,8 +408,9 @@ export class ContainerDownloads {
         await storage.save(build, source?.source ?? chosen, job.signal, (done, total) => {
           lastSaveDone = done;
           lastSaveTotal = total;
-          if (saveOpId) this.activeSaveOps.set(build, { opId: saveOpId, done, total });
           const isVerifying = total > 0 && done >= total;
+          const opState: "downloading" | "verifying" = isVerifying ? "verifying" : "downloading";
+          if (saveOpId) this.activeSaveOps.set(build, { opId: saveOpId, done, total, state: opState });
           if (!isVerifying && performance.now() - last < 180) return;
           last = performance.now();
           this.set(build, { state: "downloading", done, total, remote: false });
@@ -381,13 +419,14 @@ export class ContainerDownloads {
               build,
               done,
               total,
-              state: isVerifying ? "verifying" : "downloading",
+              state: opState,
             });
           }
         }, file, source, { enableOnComplete: true });
         this.set(build, { saved: true, remote: false });
         if (saveOpId) {
           this.activeSaveOps.delete(build);
+          if (this.activeSaveOps.size === 0) this.stopHeartbeat();
           this.broadcastSave(saveOpId, {
             build,
             done: lastSaveTotal || lastSaveDone,
@@ -448,6 +487,7 @@ export class ContainerDownloads {
     } finally {
       this.tasks.delete(build);
       this.activeSaveOps.delete(build);
+      if (this.activeSaveOps.size === 0) this.stopHeartbeat();
     }
     if (saveOpId) {
       if (final.state === "complete") {
@@ -469,7 +509,39 @@ export class ContainerDownloads {
         });
       }
     }
-    if (!automatic || final.state !== "error") this.set(build, final);
+    const remoteProg = this.remoteObserver.remoteProgress(build);
+    const stillRemote = Boolean(
+      remoteProg &&
+        (remoteProg.state === "starting" ||
+          remoteProg.state === "downloading" ||
+          remoteProg.state === "verifying"),
+    );
+    if (!automatic || final.state !== "error") {
+      if (stillRemote && action !== "save") {
+        this.set(build, {
+          ...final,
+          state: remoteProg!.state === "starting" ? "planning" : "downloading",
+          done: remoteProg!.done,
+          total: remoteProg!.total || final.total || 0,
+          error: "",
+          remote: true,
+        });
+      } else {
+        this.set(build, { ...final, remote: stillRemote });
+      }
+    } else if (this.status(build).remote !== stillRemote) {
+      this.set(build, {
+        state: stillRemote
+          ? remoteProg!.state === "starting"
+            ? "planning"
+            : "downloading"
+          : "idle",
+        done: stillRemote ? remoteProg!.done : 0,
+        total: stillRemote ? remoteProg!.total : 0,
+        error: "",
+        remote: stillRemote,
+      });
+    }
   }
   cancel(build: string) { this.tasks.get(build)?.abort(); }
 }

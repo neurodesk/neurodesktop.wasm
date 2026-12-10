@@ -129,12 +129,80 @@ describe("Wave AA Track 2 — Stateful View Switching URL builder", () => {
       await new Promise((r) => setTimeout(r, 20));
       assert.equal(dl.status(build).state, "downloading");
       assert.equal(dl.status(build).remote, true);
-      await new Promise((r) => setTimeout(r, 150));
+      await new Promise((r) => setTimeout(r, 260));
       assert.equal(dl.status(build).state, "idle");
       assert.equal(dl.status(build).remote, false);
     } finally {
       dl.dispose();
       sender.close();
+    }
+  });
+
+  it("ContainerDownloads ignores competing tab errors, honors exclusive Web Locks past stale timeout, and clears remote on complete", async () => {
+    if (typeof BroadcastChannel === "undefined") return;
+    const build = "niimath_arm64_2.0_20250601";
+    const origNav = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+    let lockHeld = true;
+    Object.defineProperty(globalThis, "navigator", {
+      configurable: true,
+      value: {
+        locks: {
+          query: async () => ({
+            held: lockHeld ? [{ name: `neurodesk-archive:${build}`, mode: "exclusive" }] : [],
+            pending: [],
+          }),
+        },
+      },
+    });
+    const dl = new ContainerDownloads({ staleTimeoutMs: 60 });
+    const sender = new BroadcastChannel("neurodesk-archive-progress-v1");
+    try {
+      sender.postMessage({
+        v: 1,
+        sender: "owner-tab",
+        opId: "op-owner",
+        event: { build, state: "downloading", done: 25, total: 100 },
+      });
+      await new Promise((r) => setTimeout(r, 20));
+      assert.equal(dl.status(build).remote, true);
+      assert.equal(dl.status(build).done, 25);
+
+      // A competing tab's lock-contention error must NOT clear the active owner's status.
+      sender.postMessage({
+        v: 1,
+        sender: "competitor-tab",
+        opId: "op-comp",
+        event: { build, state: "error", done: 0, total: 0, error: "busy" },
+      });
+      await new Promise((r) => setTimeout(r, 30));
+      assert.equal(dl.status(build).remote, true);
+      assert.equal(dl.status(build).state, "downloading");
+      assert.equal(dl.status(build).done, 25);
+
+      // While the exclusive lock is still held, silence past staleTimeoutMs does NOT evict the live save.
+      await new Promise((r) => setTimeout(r, 180));
+      assert.equal(dl.status(build).remote, true);
+      assert.equal(dl.status(build).state, "downloading");
+
+      // Once the owner sends complete (even without OPFS storage in Node), remote clears cleanly.
+      lockHeld = false;
+      sender.postMessage({
+        v: 1,
+        sender: "owner-tab",
+        opId: "op-owner",
+        event: { build, state: "complete", done: 100, total: 100 },
+      });
+      await new Promise((r) => setTimeout(r, 20));
+      assert.equal(dl.status(build).remote, false);
+      assert.equal(dl.status(build).state, "idle");
+    } finally {
+      dl.dispose();
+      sender.close();
+      if (origNav) {
+        Object.defineProperty(globalThis, "navigator", origNav);
+      } else {
+        delete (globalThis as Record<string, unknown>).navigator;
+      }
     }
   });
 });

@@ -101,7 +101,11 @@ export function mountJupyterHeader(host: JupyterHeaderHost): JupyterHeaderContro
     containerSelect.replaceChildren();
     let matched = false;
     let prefixOption: HTMLOptionElement | undefined;
-    const prevPrefix = previous.split("_")[0];
+    let prefixLen = -1;
+    const parsedTool =
+      /^([A-Za-z0-9][A-Za-z0-9_.+-]*)_(?:arm64_[A-Za-z0-9.+-]+|[A-Za-z0-9.+-]+_arm64)_\d{8}$/.exec(
+        previous,
+      )?.[1];
     for (const [tool, builds] of tools) {
       const newest = builds[0];
       if (!newest) continue;
@@ -124,8 +128,14 @@ export function mountJupyterHeader(host: JupyterHeaderHost): JupyterHeaderContro
         selected = exactBuild.id;
         matched = true;
       }
-      if (!matched && prevPrefix && tool === prevPrefix) {
-        prefixOption = option;
+      if (!matched) {
+        if (parsedTool && tool === parsedTool) {
+          prefixOption = option;
+          prefixLen = Number.POSITIVE_INFINITY;
+        } else if (previous.startsWith(`${tool}_`) && tool.length > prefixLen) {
+          prefixOption = option;
+          prefixLen = tool.length;
+        }
       }
     }
     if (!matched && prefixOption) {

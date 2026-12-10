@@ -57,7 +57,7 @@ function isTerminalState(state: ArchiveSaveProgress["state"]): boolean {
  * images, cancelling in-flight downloads, and lock-safe deletion.
  */
 export class ArchiveLibrary {
-  private readonly tabId = `nd-arch-${Date.now()}-${nextTabSeq++}-${Math.random().toString(36).slice(2, 8)}`;
+  private readonly tabId: string;
   private readonly active = new Map<string, { controller: AbortController; opId: string }>();
   private readonly progressMap = new Map<string, ArchiveSaveProgress>();
   private readonly remoteProgressMap = new Map<string, RemoteSaveRecord>();
@@ -75,8 +75,11 @@ export class ArchiveLibrary {
 
   constructor(
     openStorage?: () => Promise<ArchiveStorage | undefined>,
-    options?: { remoteStaleMs?: number },
+    options?: { remoteStaleMs?: number; tabId?: string },
   ) {
+    this.tabId =
+      options?.tabId ??
+      `nd-arch-${Date.now()}-${nextTabSeq++}-${Math.random().toString(36).slice(2, 8)}`;
     this.openStorage = openStorage;
     this.remoteStaleMs = options?.remoteStaleMs ?? DEFAULT_REMOTE_STALE_MS;
   }

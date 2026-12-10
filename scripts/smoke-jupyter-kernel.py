@@ -486,9 +486,18 @@ def run_smoke(
             except BaseException:
                 stubborn_tasks = True
         try:
-            loop.run_until_complete(asyncio.wait_for(loop.shutdown_asyncgens(), timeout=0.25))
+            ag_task = loop.create_task(loop.shutdown_asyncgens())
+            _ag_done, ag_pending = loop.run_until_complete(asyncio.wait({ag_task}, timeout=0.25))
+            if ag_pending:
+                ag_task.cancel()
+                stubborn_tasks = True
+            else:
+                try:
+                    ag_task.result()
+                except BaseException:
+                    pass
         except BaseException:
-            pass
+            stubborn_tasks = True
         asyncio.set_event_loop(None)
         if not stubborn_tasks:
             loop.close()
@@ -503,12 +512,17 @@ def main() -> int:
     try:
         run_smoke(url=args.url, trace_dir=args.trace_dir, container=args.container)
         return 0
+    except SystemExit:
+        raise
     except BaseException:
-        import traceback
+        try:
+            import traceback
 
-        traceback.print_exc()
-        sys.stdout.flush()
-        sys.stderr.flush()
+            traceback.print_exc()
+            sys.stdout.flush()
+            sys.stderr.flush()
+        except Exception:
+            pass
         # If non-cooperative tasks or daemon teardown threads survived after the deadline,
         # exit immediately so CI never stalls waiting for Python interpreter shutdown.
         os._exit(1)

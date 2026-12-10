@@ -417,6 +417,7 @@ export function setupApplicationLibrary(downloads: ContainerDownloads, openCache
     }
     window.clearTimeout(Number(notice.dataset.timer));
     if (content.tone) notice.dataset.tone = content.tone; else delete notice.dataset.tone;
+    if (content.progress) notice.dataset.progress = "1"; else delete notice.dataset.progress;
     notice.setAttribute("aria-busy", String(Boolean(content.busy)));
     const children: Node[] = [element("p", { className: "notice-title" }, content.title)];
     if (content.body) children.push(element("p", { className: "notice-body" }, content.body));
@@ -463,7 +464,7 @@ export function setupApplicationLibrary(downloads: ContainerDownloads, openCache
     let content: NoticeContent;
     switch (status.state) {
       case "idle":
-        existing?.remove();
+        if (existing?.dataset.progress === "1") existing.remove();
         return;
       case "planning":
       case "downloading":
