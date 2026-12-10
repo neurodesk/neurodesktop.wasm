@@ -107,8 +107,25 @@ export function setupApplicationLibrary(downloads: ContainerDownloads, openCache
 
   // ---- Catalog list --------------------------------------------------------
 
-  function renderList() {
+  function formatSummary(matchesCount: number, foreignOnly: number, hasFilter: boolean): string {
+    let base: string;
+    if (!matchesCount) {
+      base = applications.length ? "No applications match your search." : "No applications are published for this machine.";
+    } else if (hasFilter) {
+      base = `${number.format(matchesCount)} of ${number.format(applications.length)} applications`;
+    } else {
+      base = `${number.format(applications.length)} applications · ${number.format(builds.size)} builds`
+        + (foreignOnly ? ` · ${number.format(foreignOnly)} x86_64 only` : "");
+    }
     if (!catalog) {
+      const note = unavailable || loading || "Preparing desktop…";
+      return `${base} · ${note}`;
+    }
+    return base;
+  }
+
+  function renderList() {
+    if (!catalog && applications.length === 0) {
       list.replaceChildren();
       count.textContent = unavailable || loading || "Applications appear here shortly after the desktop starts.";
       search.disabled = filter.disabled = true;
@@ -124,11 +141,7 @@ export function setupApplicationLibrary(downloads: ContainerDownloads, openCache
       return true;
     });
     const foreignOnly = applications.filter(app => !runsHere(app.builds[0])).length;
-    count.textContent = terms.length || filter.value
-      ? `${number.format(matches.length)} of ${number.format(applications.length)} applications`
-      : `${number.format(applications.length)} applications · ${number.format(builds.size)} builds`
-        + (foreignOnly ? ` · ${number.format(foreignOnly)} x86_64 only` : "");
-    if (!matches.length) count.textContent = applications.length ? "No applications match your search." : "No applications are published for this machine.";
+    count.textContent = formatSummary(matches.length, foreignOnly, Boolean(terms.length || filter.value));
     list.replaceChildren(...matches.map(app => {
       const latest = app.builds[0];
       const native = runsHere(latest);
@@ -202,12 +215,16 @@ export function setupApplicationLibrary(downloads: ContainerDownloads, openCache
       if (alternative) { foreignNative.textContent = `Use arm64 build ${alternative.version}`; foreignNative.dataset.build = alternative.id; }
       return;
     }
-    shell.disabled = launching.has(build.id);
+    const launchBlocked = !catalog || launching.has(build.id);
+    const waitTitle = !catalog ? (unavailable || loading || "Waiting for desktop & CVMFS to finish connecting…") : "";
+    shell.disabled = launchBlocked;
+    shell.title = waitTitle;
     shell.classList.toggle("primary", !build.launchers.length);
     launchers.replaceChildren(...build.launchers.map(launcher => {
       const button = element("button", { type: "button", className: "launch primary" }, `Open ${launcher.label}`);
       button.dataset.launcher = launcher.id;
-      button.disabled = launching.has(build.id);
+      button.disabled = launchBlocked;
+      button.title = waitTitle;
       button.addEventListener("click", () => launch(build, launcher.id, launcher.label));
       return element("li", {}, button);
     }));
@@ -217,6 +234,12 @@ export function setupApplicationLibrary(downloads: ContainerDownloads, openCache
 
   async function renderCommands(id: string) {
     if (!runsHere(builds.get(id) ?? currentBuild()!)) return;
+    if (!catalog) {
+      commands.replaceChildren();
+      commandsStatus.textContent = unavailable || loading || "Commands load once CVMFS finishes connecting.";
+      commands.removeAttribute("aria-busy");
+      return;
+    }
     let request = commandCache.get(id);
     if (!request) {
       request = catalog!.commands(id);
@@ -268,14 +291,14 @@ export function setupApplicationLibrary(downloads: ContainerDownloads, openCache
     downloadSummary.textContent = status.total ? `${formatBytes(status.total)} compressed` : "";
     detail.dataset.download = status.state;
     detail.dataset.source = status.mode;
-    mirror.disabled = busy || (status.mode === "local" || status.mode === "stream");
-    filePicker.disabled = busy || (status.mode === "local" || status.mode === "stream");
+    mirror.disabled = !catalog || busy || (status.mode === "local" || status.mode === "stream");
+    filePicker.disabled = !catalog || busy || (status.mode === "local" || status.mode === "stream");
     $<HTMLAnchorElement>("apps-mirror-link").href = archiveHost + encodeURIComponent(build.id) + ".simg";
     streamButton.hidden = (status.mode === "local" || status.mode === "stream") || status.saved;
     downloadButton.hidden = status.mode === "local";
     downloadButton.textContent = status.saved ? "Use saved archive" : "Save full archive";
     cvmfsButton.hidden = status.mode === "CVMFS";
-    streamButton.disabled = cvmfsButton.disabled = downloadButton.disabled = busy;
+    streamButton.disabled = cvmfsButton.disabled = downloadButton.disabled = !catalog || busy;
     cancelButton.hidden = !busy;
     progress.hidden = status.state !== "downloading";
     if (status.total) { progress.max = status.total; progress.value = status.done; }
@@ -552,43 +575,63 @@ export function setupApplicationLibrary(downloads: ContainerDownloads, openCache
   });
   cancelButton.addEventListener("click", () => { const build = currentBuild(); if (build) downloads.cancel(build.id); });
 
+  function populateBuilds(nextBuilds: ApplicationBuild[]) {
+    builds = new Map(nextBuilds.map(build => [build.id, build]));
+    const grouped = new Map<string, ApplicationBuild[]>();
+    for (const build of nextBuilds) grouped.set(build.name, [...grouped.get(build.name) ?? [], build]);
+    applications = Array.from(grouped, ([name, group]) => {
+      // Prefer native arm64 builds: the first build is the default selection.
+      group.sort((a, b) => Number(runsHere(b)) - Number(runsHere(a))
+        || b.date.localeCompare(a.date) || b.version.localeCompare(a.version, undefined, { numeric: true }));
+      const arches = new Set(group.map(architectureOf));
+      const searchText = [name, ...group.flatMap(build => [build.version, build.id, ...(build.categories ?? []),
+        ...build.launchers.map(l => l.label)]),
+        ...(arches.has("arm64") ? ["arm64", "aarch64"] : []), ...(arches.has("x86_64") ? ["x86_64", "x86", "amd64", "x64"] : [])].join(" ").toLowerCase();
+      return { name, builds: group, search: searchText };
+    }).sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: "base", numeric: true }));
+    const previous = selected?.name;
+    selected = applications.find(app => app.name === previous);
+  }
+
   renderList();
 
   return {
+    /** Populates a browsable preview catalog from the prebuilt menu bundle while CVMFS boots. */
+    preview(nextBuilds: ApplicationBuild[]) {
+      if (catalog || nextBuilds.length === 0) return;
+      const prevBuildId = buildSelect.value;
+      populateBuilds(nextBuilds);
+      opener.dataset.preview = "true";
+      renderList();
+      if (selected && dialog.open) {
+        select(selected, false, selected.builds.some(b => b.id === prevBuildId) ? prevBuildId : undefined);
+      }
+    },
     ready(next: ApplicationCatalog) {
       catalog = next;
       loading = "";
       unavailable = "";
-      builds = new Map(next.builds.map(build => [build.id, build]));
-      const grouped = new Map<string, ApplicationBuild[]>();
-      for (const build of next.builds) grouped.set(build.name, [...grouped.get(build.name) ?? [], build]);
-      applications = Array.from(grouped, ([name, group]) => {
-        // Prefer native arm64 builds: the first build is the default selection.
-        group.sort((a, b) => Number(runsHere(b)) - Number(runsHere(a))
-          || b.date.localeCompare(a.date) || b.version.localeCompare(a.version, undefined, { numeric: true }));
-        const arches = new Set(group.map(architectureOf));
-        const search = [name, ...group.flatMap(build => [build.version, build.id, ...(build.categories ?? []),
-          ...build.launchers.map(l => l.label)]),
-          ...(arches.has("arm64") ? ["arm64", "aarch64"] : []), ...(arches.has("x86_64") ? ["x86_64", "x86", "amd64", "x64"] : [])].join(" ").toLowerCase();
-        return { name, builds: group, search };
-      }).sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: "base", numeric: true }));
-      const previous = selected?.name;
-      selected = applications.find(app => app.name === previous);
+      const prevBuildId = buildSelect.value;
+      populateBuilds(next.builds);
+      delete opener.dataset.preview;
       opener.dataset.ready = "true";
+      renderList();
       if (dialog.open) {
-        renderList();
-        if (selected) select(selected);
+        if (selected) select(selected, false, selected.builds.some(b => b.id === prevBuildId) ? prevBuildId : undefined);
         else if (!touchInput.matches && !search.disabled && dialog.dataset.view !== "detail") search.focus();
       }
     },
     setStatus(text: string) {
       loading = text;
-      if (!catalog && !unavailable) count.textContent = loading || "Applications appear here shortly after the desktop starts.";
+      if (!catalog) {
+        renderList();
+        if (selected && dialog.open) renderBuild();
+      }
     },
     unavailable(reason: string) {
       unavailable = reason;
-      if (dialog.open) renderList();
-      if (selected && dialog.open) void renderDownload();
+      if (dialog.open || applications.length > 0) renderList();
+      if (selected && dialog.open) renderBuild();
     },
     /** A cache-missed demand read inside a build's image: offer the rest, once. */
     containerLoading(build: string) { void downloads.blocked().then(reason => { if (!reason) offer(build); }); },

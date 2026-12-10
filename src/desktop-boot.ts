@@ -3,7 +3,12 @@ import { setupCacheManager } from "./cache-manager.ts";
 import { availabilityFiles, createApplicationCatalog } from "./applications.ts";
 import { transferIndicator } from "./transfers.ts";
 import { desktopImage } from "./desktop-image.ts";
-import { restoreApplicationMenu, type MenuBundle } from "./menu-bundle.ts";
+import {
+  extractApplicationsFromMenuTarGz,
+  fetchMenuBundleBytes,
+  restoreApplicationMenu,
+  type MenuBundle,
+} from "./menu-bundle.ts";
 import { enableDesktopLaunchers, enableDesktopReadyLauncher, waitForDesktop } from "./desktop-session.ts";
 import { enableTouchControls } from "./touch-controls.ts";
 import { attachDesktop, desktopSize, type AttachedDesktop } from "./display.ts";
@@ -135,6 +140,7 @@ export function initDesktopRuntime(shell: DesktopShellDeps): DesktopRuntime {
     signal: AbortSignal,
     menuBundle?: MenuBundle,
     preopened?: Promise<Cvmfs>,
+    prefetchedMenu?: Promise<Uint8Array | undefined>,
   ): Promise<Cvmfs | undefined> {
     let fs: Cvmfs | undefined;
     try {
@@ -168,7 +174,8 @@ export function initDesktopRuntime(shell: DesktopShellDeps): DesktopRuntime {
     }
     try {
       try {
-        await restoreApplicationMenu(vm, fs.snapshot.rootCatalog, menuBundle, signal);
+        const prefetchedBytes = prefetchedMenu ? await prefetchedMenu.catch(() => undefined) : undefined;
+        await restoreApplicationMenu(vm, fs.snapshot.rootCatalog, menuBundle, signal, prefetchedBytes);
       } catch (error) {
         cacheManager.loadingStatus("Indexing Neurodesk applications from live CVMFS…");
         appendLog(`\nLoading menu from CVMFS: ${errorText(error)}\n`);
@@ -250,6 +257,22 @@ export function initDesktopRuntime(shell: DesktopShellDeps): DesktopRuntime {
         AbortSignal.any([session.signal, bootDeadline.signal]),
         bootActivity,
       );
+      // Immediately fetch & preview applications.json from the SHA-256 verified menu bundle
+      // while Linux boots so users can browse/search all 340+ Neurodesk apps in <1s.
+      const prefetchedMenu = image.menu
+        ? fetchMenuBundleBytes(image.menu, session.signal).then(async (bytes) => {
+            if (bytes && !session.signal.aborted) {
+              try {
+                const previewBuilds = await extractApplicationsFromMenuTarGz(bytes);
+                if (!session.signal.aborted && previewBuilds.length > 0) {
+                  cacheManager.previewCatalog(previewBuilds);
+                }
+              } catch {}
+            }
+            return bytes;
+          })
+        : undefined;
+      void prefetchedMenu?.catch(() => {});
       const touch = matchMedia("(pointer: coarse)").matches;
       vm = await createKernel({
         cpus,
@@ -343,7 +366,7 @@ export function initDesktopRuntime(shell: DesktopShellDeps): DesktopRuntime {
       enableDesktopReadyLauncher(vm, canvas, session.signal, appendLog);
       // Application discovery can finish after the desktop becomes interactive.
       const [filesystem] = await Promise.all([
-        mountRepository(vm, session.signal, image.menu, preopenedCvmfs),
+        mountRepository(vm, session.signal, image.menu, preopenedCvmfs, prefetchedMenu),
         installNiimathGzip(vm, "apptainer"),
       ]);
       if (session.signal.aborted) return;

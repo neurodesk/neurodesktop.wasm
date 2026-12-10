@@ -1,5 +1,5 @@
 import type { KernelHandle } from "unkernel/web";
-import type { ApplicationCatalog } from "./applications.ts";
+import type { ApplicationBuild, ApplicationCatalog } from "./applications.ts";
 import { setupApplicationLibrary } from "./application-library.ts";
 import { ContainerDownloads } from "./container-downloads.ts";
 import {
@@ -174,6 +174,8 @@ export function setupCacheManager(repository: string) {
     },
     /** Live boot/CVMFS catalog loading status displayed in Applications while the catalog loads. */
     loadingStatus(text: string) { library.setStatus(text); },
+    /** Populates browsable Applications immediately from the verified prebuilt menu bundle. */
+    previewCatalog(builds: ApplicationBuild[]) { library.preview(builds); },
     /** The guest application catalog is ready; launching never waits for storage. */
     desktopReady(catalog: ApplicationCatalog) { library.ready(catalog); },
     /** First cache-missed guest read inside a build's Apptainer image. */
