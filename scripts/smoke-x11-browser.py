@@ -76,11 +76,29 @@ def _compare_canvas_samples(before: list[int], after: list[int]) -> tuple[int, f
     return len(buckets), changed / total
 
 
-def _type_in_xterm(page: Page, command: str, timeout_ms: int) -> None:
+def _remaining_ms(deadline: float, label: str) -> int:
+    left_ms = int((deadline - time.monotonic()) * 1000)
+    if left_ms <= 0:
+        raise TimeoutError(f"Exceeded budget before {label}.")
+    return left_ms
+
+
+def _sleep_bounded(page: Page, max_ms: int, deadline: float) -> None:
+    left_ms = int((deadline - time.monotonic()) * 1000)
+    if left_ms > 0:
+        page.wait_for_timeout(min(max_ms, left_ms))
+
+
+def _type_in_xterm(page: Page, command: str, deadline: float) -> None:
     ta = page.locator("#terminal .xterm-helper-textarea").first
-    ta.wait_for(state="attached", timeout=timeout_ms)
-    page.locator("#terminal .xterm").first.click(timeout=timeout_ms)
-    page.keyboard.type(command, delay=8)
+    ta.wait_for(state="attached", timeout=_remaining_ms(deadline, "waiting for xterm textarea"))
+    page.locator("#terminal .xterm").first.click(timeout=_remaining_ms(deadline, "clicking xterm"))
+    left_ms = _remaining_ms(deadline, "typing xterm command")
+    if command:
+        # Cap per-character typing delay so typing cannot exceed the remaining deadline.
+        max_delay = max(0, (left_ms - 25) // len(command))
+        page.keyboard.type(command, delay=min(8, max_delay))
+    _remaining_ms(deadline, "pressing Enter in xterm")
     page.keyboard.press("Enter")
 
 
@@ -90,17 +108,18 @@ def _terminal_text(page: Page) -> str:
     )
 
 
-def _wait_terminal_pattern(page: Page, pattern: re.Pattern[str], timeout_s: float) -> re.Match[str]:
-    deadline = time.monotonic() + timeout_s
+def _wait_terminal_pattern(page: Page, pattern: re.Pattern[str], deadline: float) -> re.Match[str]:
+    start = time.monotonic()
     last = ""
     while time.monotonic() < deadline:
         last = _terminal_text(page)
         m = pattern.search(last)
         if m is not None:
             return m
-        page.wait_for_timeout(400)
+        _sleep_bounded(page, 400, deadline)
+    elapsed = max(0.0, time.monotonic() - start)
     raise TimeoutError(
-        f"Timed out after {timeout_s:.0f}s waiting for terminal pattern {pattern.pattern!r}. Tail: {last[-400:]!r}"
+        f"Timed out after {elapsed:.1f}s waiting for terminal pattern {pattern.pattern!r}. Tail: {last[-400:]!r}"
     )
 
 
@@ -108,11 +127,14 @@ def run_smoke(*, url: str | None, trace_dir: Path | None, container: str) -> Non
     t0 = time.monotonic()
     overall_deadline = t0 + OVERALL_BUDGET_S
 
-    def remaining(cap_s: float) -> float:
-        left = overall_deadline - time.monotonic()
-        if left <= 0:
+    def step_deadline(cap_s: float) -> float:
+        now = time.monotonic()
+        if now >= overall_deadline:
             raise TimeoutError(f"Exceeded overall {OVERALL_BUDGET_S:.0f}s smoke budget.")
-        return min(cap_s, left)
+        return min(overall_deadline, now + cap_s)
+
+    def remaining_ms(cap_s: float, label: str) -> int:
+        return _remaining_ms(step_deadline(cap_s), label)
 
     def log(msg: str) -> None:
         print(f"[smoke-x11-browser {time.monotonic() - t0:5.1f}s] {msg}", flush=True)
@@ -155,22 +177,28 @@ def run_smoke(*, url: str | None, trace_dir: Path | None, container: str) -> Non
         page = context.new_page()
         try:
             log(f"Opening {target_url}…")
-            page.goto(target_url, wait_until="domcontentloaded", timeout=int(remaining(60.0) * 1000))
+            page.goto(target_url, wait_until="domcontentloaded", timeout=remaining_ms(60.0, "page.goto"))
 
             log("Waiting for container runtime + Display button + xterm shell…")
-            page.locator("#show-display").wait_for(state="visible", timeout=int(remaining(180.0) * 1000))
+            page.locator("#show-display").wait_for(
+                state="visible", timeout=remaining_ms(180.0, "waiting for #show-display")
+            )
             page.locator("#terminal .xterm-helper-textarea").first.wait_for(
-                state="attached", timeout=int(remaining(120.0) * 1000)
+                state="attached", timeout=remaining_ms(120.0, "waiting for xterm textarea")
             )
 
             # Echo-proof readiness probe: typed text contains split args, output concatenates them.
             ready_re = re.compile(r"ND_X11_SHELL_READY")
-            ready_deadline = time.monotonic() + remaining(120.0)
+            ready_deadline = step_deadline(120.0)
             shell_ok = False
             while time.monotonic() < ready_deadline:
-                _type_in_xterm(page, "printf '%s%s\\n' ND_X11_SHELL _READY", int(remaining(30.0) * 1000))
+                _type_in_xterm(
+                    page,
+                    "printf '%s%s\\n' ND_X11_SHELL _READY",
+                    min(ready_deadline, step_deadline(30.0)),
+                )
                 try:
-                    _wait_terminal_pattern(page, ready_re, min(15.0, remaining(15.0)))
+                    _wait_terminal_pattern(page, ready_re, min(ready_deadline, step_deadline(15.0)))
                     shell_ok = True
                     break
                 except TimeoutError:
@@ -180,24 +208,27 @@ def run_smoke(*, url: str | None, trace_dir: Path | None, container: str) -> Non
             log("Container shell ready.")
 
             log("Clicking #show-display to boot real Xorg + Openbox on virtio-gpu…")
-            page.locator("#show-display").click(timeout=int(remaining(30.0) * 1000))
+            page.locator("#show-display").click(timeout=remaining_ms(30.0, "clicking #show-display"))
             status_el = page.locator('[data-testid="display-status"]').first
-            status_el.wait_for(state="visible", timeout=int(remaining(30.0) * 1000))
+            status_el.wait_for(state="visible", timeout=remaining_ms(30.0, "waiting for display-status"))
 
-            x11_deadline = time.monotonic() + remaining(180.0)
+            x11_deadline = step_deadline(180.0)
+            last_status = ""
             while time.monotonic() < x11_deadline:
-                st = (status_el.text_content() or "").strip()
-                if "DISPLAY=:0" in st:
+                last_status = (
+                    status_el.text_content(timeout=_remaining_ms(x11_deadline, "reading display-status")) or ""
+                ).strip()
+                if "DISPLAY=:0" in last_status:
                     break
-                if "failed" in st.lower() or "error" in st.lower():
-                    raise RuntimeError(f"X11 startup failed: {st}")
-                page.wait_for_timeout(500)
+                if "failed" in last_status.lower() or "error" in last_status.lower():
+                    raise RuntimeError(f"X11 startup failed: {last_status}")
+                _sleep_bounded(page, 500, x11_deadline)
             else:
-                raise TimeoutError(f"Timed out waiting for X11 ready; status={status_el.text_content()!r}")
-            log(f"X11 ready: {status_el.text_content()!r}")
+                raise TimeoutError(f"Timed out waiting for X11 ready; status={last_status!r}")
+            log(f"X11 ready: {last_status!r}")
 
             # Wait until Openbox paints a genuinely non-zero scanout frame; reject an all-black baseline.
-            base_deadline = time.monotonic() + remaining(20.0)
+            base_deadline = step_deadline(20.0)
             baseline = None
             non_zero_baseline = False
             while time.monotonic() < base_deadline:
@@ -207,7 +238,7 @@ def run_smoke(*, url: str | None, trace_dir: Path | None, container: str) -> Non
                     if any(v > 0 for v in cand["sample"]):
                         non_zero_baseline = True
                         break
-                page.wait_for_timeout(300)
+                _sleep_bounded(page, 300, base_deadline)
             if not baseline or not baseline.get("sample") or not non_zero_baseline:
                 raise RuntimeError("Display 2D canvas remained all-black/uninitialized before launching xev.")
             log(f"Captured non-black Openbox baseline canvas ({baseline['width']}x{baseline['height']}).")
@@ -218,17 +249,20 @@ def run_smoke(*, url: str | None, trace_dir: Path | None, container: str) -> Non
             _type_in_xterm(
                 page,
                 f"DISPLAY=:0 /usr/bin/xev -name {window_title} -geometry {gw}x{gh}+{gx}+{gy} >/tmp/xev.log 2>&1 &",
-                int(remaining(30.0) * 1000),
+                step_deadline(30.0),
             )
 
-            paint_deadline = time.monotonic() + remaining(75.0)
+            paint_deadline = step_deadline(75.0)
             best_colors = 0
             best_changed = 0.0
             best_region_changed = 0.0
             saw_title = False
+            last_status = ""
             while time.monotonic() < paint_deadline:
-                st = (status_el.text_content() or "").strip()
-                if window_title in st:
+                last_status = (
+                    status_el.text_content(timeout=_remaining_ms(paint_deadline, "reading display-status")) or ""
+                ).strip()
+                if window_title in last_status:
                     saw_title = True
                 snap = page.evaluate(SAMPLE_CANVAS_JS, list(XEV_GEOM))
                 if snap and snap.get("sample") and snap.get("regionSample"):
@@ -239,43 +273,48 @@ def run_smoke(*, url: str | None, trace_dir: Path | None, container: str) -> Non
                     best_region_changed = max(best_region_changed, region_changed)
                     if saw_title and colors >= 3 and changed >= 0.02 and region_changed >= 0.05:
                         log(
-                            f"Mapped X11 window painted! status={st!r}, "
+                            f"Mapped X11 window painted! status={last_status!r}, "
                             f"colors={colors}, changed_pixels={changed * 100:.1f}%, "
                             f"window_region_changed={region_changed * 100:.1f}%"
                         )
                         break
-                page.wait_for_timeout(500)
+                _sleep_bounded(page, 500, paint_deadline)
             else:
                 raise AssertionError(
                     f"X11 window did not paint within timeout: saw_title={saw_title}, "
                     f"best_colors={best_colors}, best_changed={best_changed * 100:.1f}%, "
                     f"best_region_changed={best_region_changed * 100:.1f}%, "
-                    f"status={status_el.text_content()!r}"
+                    f"status={last_status!r}"
                 )
 
             log("Clicking Stop X11…")
-            page.locator('[data-testid="display-stop"]').first.click(timeout=int(remaining(30.0) * 1000))
-            stop_deadline = time.monotonic() + remaining(60.0)
+            page.locator('[data-testid="display-stop"]').first.click(
+                timeout=remaining_ms(30.0, "clicking Stop X11")
+            )
+            stop_deadline = step_deadline(60.0)
+            last_status = ""
             while time.monotonic() < stop_deadline:
-                st = (status_el.text_content() or "").strip()
-                low = st.lower()
+                last_status = (
+                    status_el.text_content(timeout=_remaining_ms(stop_deadline, "reading display-status")) or ""
+                ).strip()
+                low = last_status.lower()
                 if "busy" in low:
-                    raise AssertionError(f"Stop X11 left desktop image mount busy: {st!r}")
-                if "x11 idle" in low and window_title not in st:
-                    log(f"X11 stopped cleanly: {st!r}")
+                    raise AssertionError(f"Stop X11 left desktop image mount busy: {last_status!r}")
+                if "x11 idle" in low and window_title not in last_status:
+                    log(f"X11 stopped cleanly: {last_status!r}")
                     break
-                page.wait_for_timeout(400)
+                _sleep_bounded(page, 400, stop_deadline)
             else:
-                raise TimeoutError(f"Timed out waiting for clean Stop X11 idle status; status={status_el.text_content()!r}")
+                raise TimeoutError(f"Timed out waiting for clean Stop X11 idle status; status={last_status!r}")
 
             log("Verifying post-stop xev fails cleanly without a running X server…")
             # Echo-proof command: typed line contains printf format tokens, never matching `XEV_POST_STOP_RC=\d+`.
             _type_in_xterm(
                 page,
                 "DISPLAY=:0 /usr/bin/xev -geometry 10x10 </dev/null >/dev/null 2>&1; printf '%s=%d\\n' XEV_POST_STOP_RC $?",
-                int(remaining(30.0) * 1000),
+                step_deadline(30.0),
             )
-            rc_match = _wait_terminal_pattern(page, re.compile(r"XEV_POST_STOP_RC=(\d+)"), remaining(30.0))
+            rc_match = _wait_terminal_pattern(page, re.compile(r"XEV_POST_STOP_RC=(\d+)"), step_deadline(30.0))
             rc = int(rc_match.group(1))
             if rc == 0:
                 raise AssertionError("Post-stop xev unexpectedly exited 0 after Stop X11!")

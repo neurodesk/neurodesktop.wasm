@@ -32,6 +32,13 @@ interface BroadcastEnvelope {
   event?: ArchiveSaveProgress;
 }
 
+interface ValidBroadcastEnvelope {
+  v: 1;
+  sender: string;
+  opId: string;
+  event: ArchiveSaveProgress;
+}
+
 const ARCHIVE_PROGRESS_CHANNEL = "neurodesk-archive-progress-v1";
 const ARCHIVE_LOCK_PREFIX = "neurodesk-archive:";
 const HEARTBEAT_INTERVAL_MS = 5_000;
@@ -54,6 +61,7 @@ export class ArchiveLibrary {
   private readonly active = new Map<string, { controller: AbortController; opId: string }>();
   private readonly progressMap = new Map<string, ArchiveSaveProgress>();
   private readonly remoteProgressMap = new Map<string, RemoteSaveRecord>();
+  private readonly pendingConflictChecks = new Map<string, Promise<void>>();
   private readonly listeners = new Set<(event: ArchiveSaveProgress) => void>();
   private readonly openStorage?: () => Promise<ArchiveStorage | undefined>;
   private readonly remoteStaleMs: number;
@@ -160,55 +168,158 @@ export class ArchiveLibrary {
     return evicted;
   }
 
+  private async isLockHeldExclusively(build: string): Promise<boolean | undefined> {
+    const locks = typeof navigator !== "undefined" ? navigator.locks : undefined;
+    if (!locks || typeof locks.query !== "function") return undefined;
+    try {
+      const snap = await locks.query();
+      const target = ARCHIVE_LOCK_PREFIX + build;
+      return (snap.held ?? []).some((l) => l.mode === "exclusive" && l.name === target);
+    } catch {
+      return undefined;
+    }
+  }
+
+  private chainConflictWork(build: string, work: () => Promise<void> | void): void {
+    const prev = this.pendingConflictChecks.get(build) ?? Promise.resolve();
+    const next = prev
+      .catch(() => {})
+      .then(async () => {
+        if (this.disposed) return;
+        await work();
+      });
+    this.pendingConflictChecks.set(build, next);
+    void next.finally(() => {
+      if (this.pendingConflictChecks.get(build) === next) {
+        this.pendingConflictChecks.delete(build);
+      }
+    });
+  }
+
+  private enqueueConflictCheck(
+    build: string,
+    expectedExisting: RemoteSaveRecord,
+    msg: ValidBroadcastEnvelope,
+  ): void {
+    this.chainConflictWork(build, async () => {
+      const current = this.remoteProgressMap.get(build);
+      if (current !== expectedExisting) return;
+      if (Date.now() - current.updatedAt <= this.remoteStaleMs) return;
+
+      const held = await this.isLockHeldExclusively(build);
+      if (this.disposed) return;
+      if (this.remoteProgressMap.get(build) !== expectedExisting) return;
+      if (held === true) {
+        // Original sender still holds the exclusive lock (heartbeat was merely throttled):
+        // refresh the record and ignore the competing sender's "starting" or terminal event.
+        expectedExisting.updatedAt = Date.now();
+        return;
+      }
+
+      // Exclusive lock is not held (or locks.query failed): existing record is dead.
+      const incoming: ArchiveSaveProgress = { ...msg.event, remote: true };
+      if (isTerminalState(incoming.state)) {
+        this.remoteProgressMap.delete(build);
+        if (this.remoteProgressMap.size === 0) this.stopStaleSweep();
+      } else {
+        this.remoteProgressMap.set(build, {
+          progress: incoming,
+          sender: msg.sender,
+          opId: msg.opId,
+          updatedAt: Date.now(),
+        });
+        this.ensureStaleSweep();
+      }
+      this.notifyListeners(incoming);
+    });
+  }
+
+  private applyRemoteMessage(msg: ValidBroadcastEnvelope): void {
+    if (this.disposed) return;
+    const incoming: ArchiveSaveProgress = { ...msg.event, remote: true };
+    const now = Date.now();
+    const existing = this.remoteProgressMap.get(incoming.build);
+    const sameOwner =
+      existing !== undefined && existing.sender === msg.sender && existing.opId === msg.opId;
+    const existingFresh = existing !== undefined && now - existing.updatedAt <= this.remoteStaleMs;
+
+    if (isTerminalState(incoming.state)) {
+      // Never let a competing tab's lock-contention error or cancellation clear an
+      // active remote save owned by a different sender/operation. When the heartbeat
+      // timestamp is stale, verify Web Lock ownership before clearing the record.
+      if (existing && !sameOwner) {
+        if (existingFresh) return;
+        if (this.hasLockQuery()) {
+          this.enqueueConflictCheck(incoming.build, existing, msg);
+          return;
+        }
+      }
+      if (existing) {
+        this.remoteProgressMap.delete(incoming.build);
+        if (this.remoteProgressMap.size === 0) this.stopStaleSweep();
+      }
+      this.notifyListeners(incoming);
+      return;
+    }
+
+    // Active (non-terminal) remote progress. If another owner is already recorded for this
+    // build, ignore (or verify lock ownership before accepting) a competing tab's transient
+    // "starting" message so it cannot hijack ownership while the original lock holder runs.
+    if (existing && !sameOwner && incoming.state === "starting") {
+      if (existingFresh) return;
+      if (this.hasLockQuery()) {
+        this.enqueueConflictCheck(incoming.build, existing, msg);
+        return;
+      }
+    }
+
+    this.remoteProgressMap.set(incoming.build, {
+      progress: incoming,
+      sender: msg.sender,
+      opId: msg.opId,
+      updatedAt: now,
+    });
+    this.ensureStaleSweep();
+    this.notifyListeners(incoming);
+  }
+
   private ensureChannel(): void {
     if (this.disposed || this.channel || typeof BroadcastChannel === "undefined") return;
     try {
       const ch = new BroadcastChannel(ARCHIVE_PROGRESS_CHANNEL);
       ch.onmessage = (ev) => {
         if (this.disposed) return;
-        const msg = ev.data as BroadcastEnvelope | undefined;
+        const raw = ev.data as BroadcastEnvelope | undefined;
         if (
-          !msg ||
-          msg.v !== 1 ||
-          typeof msg.sender !== "string" ||
-          msg.sender === this.tabId ||
-          typeof msg.opId !== "string" ||
-          !msg.event ||
-          typeof msg.event.build !== "string"
+          !raw ||
+          raw.v !== 1 ||
+          typeof raw.sender !== "string" ||
+          raw.sender === this.tabId ||
+          typeof raw.opId !== "string" ||
+          !raw.event ||
+          typeof raw.event.build !== "string"
         ) {
           return;
         }
-        const incoming: ArchiveSaveProgress = { ...msg.event, remote: true };
-        const now = Date.now();
-        const existing = this.remoteProgressMap.get(incoming.build);
-        const existingAlive = existing !== undefined && now - existing.updatedAt <= this.remoteStaleMs;
-        const sameOwner = existingAlive && existing.sender === msg.sender && existing.opId === msg.opId;
+        const msg: ValidBroadcastEnvelope = {
+          v: 1,
+          sender: raw.sender,
+          opId: raw.opId,
+          event: raw.event,
+        };
+        const build = msg.event.build;
+        const existing = this.remoteProgressMap.get(build);
+        const sameOwner =
+          existing !== undefined && existing.sender === msg.sender && existing.opId === msg.opId;
+        const isAuthoritative =
+          sameOwner ||
+          (!isTerminalState(msg.event.state) && msg.event.state !== "starting");
 
-        if (isTerminalState(incoming.state)) {
-          // Never let a competing tab's lock-contention error or cancellation clear an
-          // active remote save owned by a different sender/operation.
-          if (existingAlive && !sameOwner) {
-            return;
-          }
-          if (existing) {
-            this.remoteProgressMap.delete(incoming.build);
-            if (this.remoteProgressMap.size === 0) this.stopStaleSweep();
-          }
-        } else {
-          // If another owner is already active for this build and not expired, ignore a
-          // competing tab's transient "starting" message so it cannot hijack ownership.
-          if (existingAlive && !sameOwner && incoming.state === "starting") {
-            return;
-          }
-          this.remoteProgressMap.set(incoming.build, {
-            progress: incoming,
-            sender: msg.sender,
-            opId: msg.opId,
-            updatedAt: now,
-          });
-          this.ensureStaleSweep();
+        if (!isAuthoritative && this.pendingConflictChecks.has(build)) {
+          this.chainConflictWork(build, () => this.applyRemoteMessage(msg));
+          return;
         }
-        this.notifyListeners(incoming);
+        this.applyRemoteMessage(msg);
       };
       (ch as unknown as { unref?: () => void }).unref?.();
       this.channel = ch;
@@ -358,6 +469,7 @@ export class ArchiveLibrary {
     }
     this.listeners.clear();
     this.remoteProgressMap.clear();
+    this.pendingConflictChecks.clear();
     if (this.channel) {
       try {
         this.channel.close();

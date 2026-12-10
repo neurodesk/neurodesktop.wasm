@@ -610,6 +610,97 @@ describe("Wave Z Track 2 — zero-waste archive adoption, resume, and cross-tab 
     }
   });
 
+  it("Round 4: competing sender starting/error cannot clear a throttled live remote save while exclusive lock is held", async () => {
+    const root = new MemDir("archives");
+    const storage = new ArchiveStorage(root.asDirectoryHandle());
+    const build = "niimath_1.0_arm64_20250112";
+    const hold = deferred<void>();
+    storage.save = (async (_b: string, _src: ArchiveSource, _sig: AbortSignal, progress: (n: number, t: number) => void) => {
+      progress(40, 100);
+      await hold.promise;
+      return new File([new Uint8Array(100)], "image.simg");
+    }) as unknown as ArchiveStorage["save"];
+
+    const failingStorage = {
+      save: async () => {
+        throw new Error("Archive is currently mounted or being saved in another operation.");
+      },
+      listSaved: async () => [],
+    } as unknown as ArchiveStorage;
+
+    const prevNav = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+    let lockHeld = true;
+    let queryCount = 0;
+    Object.defineProperty(globalThis, "navigator", {
+      configurable: true,
+      writable: true,
+      value: {
+        locks: {
+          async query() {
+            queryCount++;
+            return {
+              held: lockHeld ? [{ name: `neurodesk-archive:${build}`, mode: "exclusive" }] : [],
+              pending: [],
+            };
+          },
+        },
+      },
+    });
+
+    const libOwner = new ArchiveLibrary(async () => storage, { remoteStaleMs: 60 });
+    const libObserver = new ArchiveLibrary(async () => storage, { remoteStaleMs: 60 });
+    const libCompetitor = new ArchiveLibrary(async () => failingStorage, { remoteStaleMs: 60 });
+    const seenByObserver: Array<{ state: string; error?: string }> = [];
+    const unsub = libObserver.subscribe((ev) => {
+      if (ev.build === build) seenByObserver.push({ state: ev.state, error: ev.error });
+    });
+
+    try {
+      const pOwner = libOwner.saveBuild(build, undefined, { mirror: "S3" });
+      for (let i = 0; i < 30 && libObserver.remoteProgress(build)?.state !== "downloading"; i++) {
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      assert.equal(libObserver.isSavingRemotely(build), true);
+      assert.equal(libObserver.remoteProgress(build)?.done, 40);
+
+      // Pause sweep interference by checking right after remoteStaleMs elapses; even if
+      // updatedAt is stale (> 60ms), the exclusive lock is still held by libOwner.
+      await new Promise((r) => setTimeout(r, 90));
+      const queriesBefore = queryCount;
+
+      // Competing tab attempts save -> broadcasts "starting" then lock-contention "error".
+      await assert.rejects(() => libCompetitor.saveBuild(build, undefined, { mirror: "S3" }), /another operation/i);
+      await new Promise((r) => setTimeout(r, 40));
+
+      assert.ok(queryCount > queriesBefore, "lock ownership check must consult navigator.locks.query");
+      assert.equal(libObserver.isSavingRemotely(build), true, "throttled live owner must survive competitor lock error");
+      assert.equal(libObserver.remoteProgress(build)?.done, 40, "owner progress must not be clobbered by competitor");
+      assert.equal(
+        seenByObserver.some((e) => e.state === "error"),
+        false,
+        "observer must not emit competitor lock-contention error while original owner holds lock",
+      );
+
+      // Now release lock (simulating crashed owner) and wait past remoteStaleMs -> competitor can clear/replace!
+      lockHeld = false;
+      await new Promise((r) => setTimeout(r, 120));
+      // Even if sweep hasn't evicted yet, competitor error with unheld lock clears the dead record.
+      await assert.rejects(() => libCompetitor.saveBuild(build, undefined, { mirror: "S3" }), /another operation/i);
+      await new Promise((r) => setTimeout(r, 40));
+      assert.equal(libObserver.isSavingRemotely(build), false, "dead remote save with unheld lock must be cleared");
+
+      hold.resolve();
+      await pOwner.catch(() => {});
+    } finally {
+      unsub();
+      libOwner.dispose();
+      libObserver.dispose();
+      libCompetitor.dispose();
+      if (prevNav) Object.defineProperty(globalThis, "navigator", prevNav);
+      else delete (globalThis as Record<string, unknown>).navigator;
+    }
+  });
+
   it("Round 2: ArchiveLibrary protects replacement saves in finally, isolates competing sender errors, and expires stale remote saves", async () => {
     const root = new MemDir("archives");
     const storage = new ArchiveStorage(root.asDirectoryHandle());
