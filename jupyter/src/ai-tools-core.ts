@@ -266,11 +266,12 @@ export const BLOCKED_META_COMMANDS: ReadonlySet<string> = new Set([
 ]);
 
 /**
- * Tight, explicitly audited allowlist of non-executing, non-deleting JupyterLab
- * commands that the AI agent may invoke via `execute_command` without requiring
- * approval. Any other command MUST be explicitly gated in `commandsRequiringApproval`
- * (meaning Jupyternaut already obtained user approval before `execute` runs),
- * or it is denied by default.
+ * Tight, explicitly audited allowlist of strictly read-only and UI-navigation
+ * JupyterLab commands that the AI agent may invoke via `execute_command` without
+ * requiring approval. Every mutating, file-writing, cell-editing, saving,
+ * deleting, kernel-lifecycle, or code-executing command MUST be explicitly gated
+ * in `commandsRequiringApproval` (and carry a verified per-toolCallId approval
+ * proof at execution time), or it is denied by default.
  */
 export const SAFE_AUTO_APPROVE_COMMANDS: ReadonlySet<string> = new Set([
   "jupyterlab-ai-commands:list-directory",
@@ -282,14 +283,6 @@ export const SAFE_AUTO_APPROVE_COMMANDS: ReadonlySet<string> = new Set([
   "jupyterlab-ai-commands:list-kernelspecs",
   "jupyterlab-ai-commands:navigate-to-directory",
   "jupyterlab-ai-commands:open-file",
-  "jupyterlab-ai-commands:create-file",
-  "jupyterlab-ai-commands:create-notebook",
-  "jupyterlab-ai-commands:add-cell",
-  "jupyterlab-ai-commands:set-cell-content",
-  "jupyterlab-ai-commands:save-notebook",
-  "jupyterlab-ai-commands:copy-file",
-  "jupyterlab-ai-commands:start-kernel",
-  "jupyterlab-ai-commands:shutdown-kernel",
   "docmanager:open",
   "filebrowser:refresh",
   CMD_OPEN_QC_GALLERY,

@@ -509,11 +509,20 @@ describe("Wave AB — Packaging and approval-gate config invariants", () => {
       "kernelmenu:restart-and-run-all",
       "runmenu:run-all",
       "jupyterlab-ai-commands:run-cell",
-      // Additional execution & destructive workspace commands
+      // Additional execution, mutation & destructive workspace commands
       "jupyterlab-ai-commands:execute-in-kernel",
-      "jupyterlab-ai-commands:delete-file",
+      "jupyterlab-ai-commands:add-cell",
+      "jupyterlab-ai-commands:set-cell-content",
       "jupyterlab-ai-commands:delete-cell",
+      "jupyterlab-ai-commands:save-notebook",
+      "jupyterlab-ai-commands:create-file",
+      "jupyterlab-ai-commands:create-notebook",
+      "jupyterlab-ai-commands:copy-file",
+      "jupyterlab-ai-commands:rename-file",
       "jupyterlab-ai-commands:set-file-content",
+      "jupyterlab-ai-commands:delete-file",
+      "jupyterlab-ai-commands:start-kernel",
+      "jupyterlab-ai-commands:shutdown-kernel",
       "docmanager:delete-file",
       // Neurodesk side-effect commands
       "neurodesk:git-clone",
@@ -590,15 +599,24 @@ describe("Wave AB — Packaging and approval-gate config invariants", () => {
       assert.equal(res.allowed, false, `Expected meta-dispatcher ${meta} to stay blocked`);
     }
 
-    // Safe allowlisted commands are allowed; execution/deletion/overwrite commands are never auto-approved.
+    // Safe allowlisted commands are strictly read-only/navigation; no mutating/execution command is auto-approved.
     assert.equal(evaluateAgentCommandPolicy("jupyterlab-ai-commands:list-directory", []).allowed, true);
     for (const forbidden of [
       "console:inject",
       "fileeditor:run-all",
       "docmanager:delete-file",
-      "jupyterlab-ai-commands:delete-file",
+      "jupyterlab-ai-commands:add-cell",
+      "jupyterlab-ai-commands:set-cell-content",
       "jupyterlab-ai-commands:delete-cell",
+      "jupyterlab-ai-commands:save-notebook",
+      "jupyterlab-ai-commands:create-file",
+      "jupyterlab-ai-commands:create-notebook",
+      "jupyterlab-ai-commands:copy-file",
+      "jupyterlab-ai-commands:rename-file",
       "jupyterlab-ai-commands:set-file-content",
+      "jupyterlab-ai-commands:delete-file",
+      "jupyterlab-ai-commands:start-kernel",
+      "jupyterlab-ai-commands:shutdown-kernel",
       "jupyterlab-ai-commands:execute-in-kernel",
     ]) {
       assert.equal(SAFE_AUTO_APPROVE_COMMANDS.has(forbidden), false, `${forbidden} must not be auto-approved`);
