@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { buildStatefulViewUrl } from "../../src/views.ts";
+import { Workspace } from "../../src/app/files.ts";
+import { bootstrapFromUrl } from "../../src/jupyter/bootstrap.ts";
+import { LocalMemoryFs } from "../../src/storage/memory-fs.ts";
+import { buildStatefulViewUrl, sanitizeRelativeWorkspacePath } from "../../src/views.ts";
 
 describe("Wave AA Track 2 — Stateful View Switching URL builder", () => {
   it("preserves active container across Containers, JupyterLite, and VS Code, but leaves Desktop URL clean", () => {
@@ -23,14 +26,14 @@ describe("Wave AA Track 2 — Stateful View Switching URL builder", () => {
     );
   });
 
-  it("maps .ipynb files to ?notebook= for JupyterLite and ?open= for Containers/VS Code, rejecting path traversal", () => {
+  it("maps workspace files to ?open= across JupyterLite, Containers, and VS Code, rejecting path traversal", () => {
     const base = "https://neurodesk.github.io/neurodesktop.wasm/";
     assert.equal(
       buildStatefulViewUrl("jupyter", `${base}jupyter.html`, {
         container: "niimath",
         file: "/data/tutorials/01_intro.ipynb",
       }),
-      `${base}jupyter.html?container=niimath&notebook=tutorials%2F01_intro.ipynb`,
+      `${base}jupyter.html?container=niimath&open=tutorials%2F01_intro.ipynb`,
     );
     assert.equal(
       buildStatefulViewUrl("vscode", `${base}vscode.html`, {
@@ -39,14 +42,15 @@ describe("Wave AA Track 2 — Stateful View Switching URL builder", () => {
       }),
       `${base}vscode.html?container=niimath&open=sub-01%2Fscript.py`,
     );
-    // Non-notebook files should not become ?notebook= on JupyterLite.
     assert.equal(
       buildStatefulViewUrl("jupyter", `${base}jupyter.html`, {
         container: "niimath",
         file: "sub-01/T1w.nii.gz",
       }),
-      `${base}jupyter.html?container=niimath`,
+      `${base}jupyter.html?container=niimath&open=sub-01%2FT1w.nii.gz`,
     );
+    assert.equal(sanitizeRelativeWorkspacePath("../etc/passwd"), undefined);
+    assert.equal(sanitizeRelativeWorkspacePath("foo\\bar"), undefined);
     // Path traversal & invalid container IDs are stripped cleanly.
     assert.equal(
       buildStatefulViewUrl("vscode", `${base}vscode.html`, {
@@ -55,5 +59,22 @@ describe("Wave AA Track 2 — Stateful View Switching URL builder", () => {
       }),
       `${base}vscode.html`,
     );
+  });
+
+  it("bootstrapFromUrl opens existing workspace files via ?open= without remote fetch and ignores missing/traversal paths", async () => {
+    const workspace = new Workspace(new LocalMemoryFs());
+    await workspace.write("tutorials/demo.ipynb", new TextEncoder().encode("{}"));
+    const ok = await bootstrapFromUrl("?container=niimath&open=tutorials/demo.ipynb", workspace, () => {});
+    assert.equal(ok.container, "niimath");
+    assert.equal(ok.openPath, "tutorials/demo.ipynb");
+    assert.deepEqual(ok.warnings, []);
+
+    const missing = await bootstrapFromUrl("?open=does-not-exist.ipynb", workspace, () => {});
+    assert.equal(missing.openPath, undefined);
+    assert.deepEqual(missing.warnings, []);
+
+    const traversal = await bootstrapFromUrl("?open=../secret.txt", workspace, () => {});
+    assert.equal(traversal.openPath, undefined);
+    assert.deepEqual(traversal.warnings, []);
   });
 });

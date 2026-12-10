@@ -1,4 +1,5 @@
 import type { Workspace } from "../app/files.ts";
+import { sanitizeRelativeWorkspacePath } from "../views.ts";
 import { decodePipelineFragment, MAX_PIPELINE_JSON_BYTES } from "../../jupyter/src/pipeline-schema.ts";
 
 export const SAMPLE_MNI152_URL = "https://niivue.github.io/niivue-demo-images/mni152.nii.gz";
@@ -209,6 +210,18 @@ export async function bootstrapFromUrl(
       outcome.pendingPipeline = { rawJson, sourceLabel: pipelineUrl };
     } catch (err) {
       outcome.warnings.push(`?pipeline=${pipelineUrl}: ${err instanceof Error ? err.message : err}`);
+    }
+  }
+
+  const openParam = sanitizeRelativeWorkspacePath(params.get("open") ?? undefined);
+  if (openParam && !outcome.openPath) {
+    try {
+      const stat = await workspace.stat(openParam);
+      if (stat?.type === "file") {
+        outcome.openPath = openParam;
+      }
+    } catch {
+      // Ignore missing or unreadable ?open= paths; JupyterLab opens normally.
     }
   }
 

@@ -13,6 +13,7 @@ import { createVsCodeRuntimeSession } from "./runtime-session.ts";
 import { registerRuntimeStatus } from "./runtime-status.ts";
 import type { VsCodeShellContext } from "./shell-context.ts";
 import type { VsCodeStorageCommandDeps } from "./storage-commands.ts";
+import { sanitizeRelativeWorkspacePath } from "../views.ts";
 import { registerSwitchView } from "./switch-view.ts";
 import { ContainerTerminals } from "./terminal.ts";
 import { startWorkbench } from "./workbench.ts";
@@ -63,8 +64,17 @@ export async function startVsCode(ctx: VsCodeShellContext): Promise<void> {
     void vscode.window.showWarningMessage(msg);
   };
 
+  const activeWorkspaceFile = (): string | undefined => {
+    const activeInput = vscode.window.tabGroups.activeTabGroup?.activeTab?.input as { uri?: vscode.Uri } | undefined;
+    const uri = vscode.window.activeTextEditor?.document.uri ?? activeInput?.uri;
+    if (uri?.scheme === "file" && uri.path.startsWith("/data/")) {
+      return sanitizeRelativeWorkspacePath(uri.path.slice("/data/".length));
+    }
+    return undefined;
+  };
   registerSwitchView(opfs, () => ({
     container: new URLSearchParams(location.search).get("container")?.trim() || undefined,
+    file: activeWorkspaceFile(),
   }));
   const persistStatus = registerPersistStatus({ opfs, files, errorText });
   ctx.onPersistStateChange.current = persistStatus.update;
@@ -145,6 +155,15 @@ export async function startVsCode(ctx: VsCodeShellContext): Promise<void> {
   registerNotebooks(session.runtime, session.catalogue);
   registerPorts(session.runtime);
   ctx.removeSplash();
+
+  const initialOpen = sanitizeRelativeWorkspacePath(queryParams.get("open") ?? undefined);
+  if (initialOpen) {
+    void workspace.stat(initialOpen).then((stat) => {
+      if (stat?.type === "file") {
+        return vscode.commands.executeCommand("vscode.open", vscode.Uri.file(`/data/${initialOpen}`));
+      }
+    }).catch(() => {});
+  }
 
   const isLoopback = location.hostname === "127.0.0.1" || location.hostname === "localhost";
   if (isLoopback && queryParams.get("e2e") === "1") {

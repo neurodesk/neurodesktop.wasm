@@ -6,9 +6,9 @@
       "description": "Core workspace, NiiVue, BIDS, Boutiques, OPFS, Local Folder Mount, VS Code, Display v2 & Wave Z first-paint/multi-tab smoke"
     },
     "shard-b": {
-      "k": "test_phase2_waves_d_to_h or test_phase3_waves_i_to_k or test_phase11_wave_y",
+      "k": "test_phase2_waves_d_to_h or test_phase3_waves_i_to_k or test_phase11_wave_y or test_phase13_wave_aa",
       "run_isolation": false,
-      "description": "Waves D-K & Wave Y (EEG, QC, NiiVue, Connectors, lmLite, Webapps, Cohort, ROI, Full Desktop UI & Containers lazy boot/picker)"
+      "description": "Waves D-K, Wave Y & Wave AA (EEG, QC, NiiVue, Connectors, lmLite, Webapps, Cohort, ROI, Full Desktop UI, Containers lazy boot & Theme/First-Paint audit)"
     },
     "shard-c": {
       "k": "test_phase4_waves_l_to_n or test_phase5_waves_o_to_q or test_phase9_wave_w or test_phase10_wave_x",

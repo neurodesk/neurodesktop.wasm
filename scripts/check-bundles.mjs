@@ -24,12 +24,12 @@ const logLine = (...args) => { if (!jsonOutput) console.log(...args); };
 // Upper bounds (KiB) for uncompressed static JS referenced from each HTML entry.
 // Baseline at 5f24c4f:
 //   index.html:      1586.9 KiB -> 1275.7 KiB (Wave U) -> ~11 KiB (Wave Z: VM/CVMFS/desktop-boot deferred)
-//   jupyter.html:    1713.1 KiB -> ~122.2 KiB -> ~90 KiB (Wave V/Y: LocalMounts, sessions & GUI bridge deferred)
+//   jupyter.html:    1713.1 KiB -> ~122.2 KiB -> ~90 KiB (Wave V/Y) -> ~8.4 KiB (Wave AA: host-main deferred)
 //   containers.html: 3378.9 KiB -> 1826.1 KiB -> ~133 KiB (Wave Y: unkernel, sql.js, xterm, CVMFS, forms & archives deferred)
 //   vscode.html:    19522.0 KiB -> 16717.0 KiB (Wave T) -> ~50 KiB (Wave Z: workbench-main & storage commands deferred)
 const BUDGETS_KB = {
   "index.html": 40,
-  "jupyter.html": 100,
+  "jupyter.html": 40,
   "containers.html": 160,
   "vscode.html": 80,
 };
@@ -74,6 +74,8 @@ const FORBIDDEN_STATIC_PATTERNS = {
     /^cpus-/,
     /^sql-wasm-browser-/,
     /^cache-/,
+    /^host-main-/,
+    /^files-/,
     /^local-mounts-(?!lazy-)/,
     /^mount-handles-(?!schema-)/,
     /^folder-/,
@@ -139,6 +141,7 @@ const FORBIDDEN_STATIC_MARKERS = {
     "!niimath /data/mni152.nii.gz -s 2 /data/mni152_smooth.nii.gz",
     "Terminal closed during VM startup.",
     "Invalid GUI application selection.",
+    "Neurodesk JupyterLite",
   ],
   "vscode.html": [
     "neurodesk-mount-rw:",

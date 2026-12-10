@@ -7,7 +7,7 @@ import { installPreloadRecovery } from "../preload-recovery.ts";
 import { LazyLocalMounts } from "../storage/local-mounts-lazy.ts";
 import { LocalMemoryFs } from "../storage/memory-fs.ts";
 import { isOpfsSupported, OpfsPersistence } from "../storage/opfs.ts";
-import { addViewSwitcher } from "../views.ts";
+import { addViewSwitcher, sanitizeRelativeWorkspacePath } from "../views.ts";
 import { DisplayController } from "./display-controller.ts";
 import { $, errorText } from "./dom.ts";
 import { Explorer } from "./explorer.ts";
@@ -63,9 +63,17 @@ const opfs = new OpfsPersistence(workspace, {
 });
 addViewSwitcher($("header"), "containers", $("header h1"), {
   beforeNavigate: () => opfs.beforeNavigate(),
-  getState: () => ({
-    container: toolPanel?.selectedTool || new URLSearchParams(location.search).get("container")?.trim() || undefined,
-  }),
+  getState: () => {
+    const active = tabs?.activeTab;
+    const activeFile =
+      active && !active.startsWith("\0") && !active.startsWith("port:") && !active.startsWith("readme:")
+        ? active
+        : undefined;
+    return {
+      container: toolPanel?.selectedTool || new URLSearchParams(location.search).get("container")?.trim() || undefined,
+      file: activeFile,
+    };
+  },
 });
 
 let runtime: ContainerRuntime | undefined;
@@ -417,6 +425,17 @@ void (async () => {
   await localMounts.restore().catch(() => {});
   if (localMounts.capability !== "none") mountButton.disabled = false;
   await refresh();
+  const initialOpen = sanitizeRelativeWorkspacePath(searchParams.get("open") ?? undefined);
+  if (initialOpen) {
+    try {
+      const stat = await workspace.stat(initialOpen);
+      if (stat?.type === "file") {
+        void fileTabs!.openFile(initialOpen);
+      }
+    } catch {
+      // Ignore missing ?open= file.
+    }
+  }
   const isLoopback = location.hostname === "127.0.0.1" || location.hostname === "localhost";
   if (isLoopback && searchParams.get("e2e") === "1") {
     const { installContainersE2EHooks } = await import("./e2e-hooks.ts");

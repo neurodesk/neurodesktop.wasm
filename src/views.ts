@@ -17,7 +17,7 @@ export interface ViewSwitchState {
 
 const VALID_CONTAINER_RE = /^[A-Za-z0-9._+-]{1,128}$/;
 
-function sanitizeRelativeFile(raw: string | undefined): string | undefined {
+export function sanitizeRelativeWorkspacePath(raw: string | undefined): string | undefined {
   if (!raw) return undefined;
   let clean = raw.trim().replace(/^\/+/, "");
   if (clean.startsWith("data/")) clean = clean.slice("data/".length);
@@ -42,13 +42,9 @@ export function buildStatefulViewUrl(
   if (container && VALID_CONTAINER_RE.test(container)) {
     url.searchParams.set("container", container);
   }
-  const file = sanitizeRelativeFile(state.file);
+  const file = sanitizeRelativeWorkspacePath(state.file);
   if (file) {
-    if (target === "jupyter" && file.toLowerCase().endsWith(".ipynb")) {
-      url.searchParams.set("notebook", file);
-    } else if (target === "containers" || target === "vscode") {
-      url.searchParams.set("open", file);
-    }
+    url.searchParams.set("open", file);
   }
   return url.href;
 }
@@ -161,6 +157,8 @@ export function addViewSwitcher(
     }
     nav.append(link);
   }
+  summary.addEventListener("pointerdown", refreshLinks);
+  summary.addEventListener("click", refreshLinks);
   details.addEventListener("toggle", () => {
     if (details.open) refreshLinks();
   });
