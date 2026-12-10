@@ -41,6 +41,7 @@ T = TypeVar("T")
 def _log(t0: float, msg: str) -> None:
     print(f"[smoke-jupyter-kernel {time.monotonic() - t0:5.1f}s] {msg}", flush=True)
 
+
 NOTEBOOK_CELL_CODE = """\
 import os, shutil, struct, subprocess
 

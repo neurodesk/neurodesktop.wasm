@@ -94,15 +94,28 @@ export async function startWorkbench(container: HTMLElement, files: WorkspacePro
   // Monaco's LifecycleService cancels pending startup/UI promises with CancellationError("Canceled")
   // when the tab unloads mid-boot; swallow only that exact unload-time cancellation so tab close
   // does not report a spurious unhandled rejection while keeping runtime errors strictly visible.
-  let unloading = false;
-  const markUnloading = () => {
-    unloading = true;
-  };
-  window.addEventListener("beforeunload", markUnloading);
-  window.addEventListener("pagehide", markUnloading);
+  let committedUnload = false;
+  let beforeUnloadPending = false;
+  let beforeUnloadResetTimer: number | undefined;
+  window.addEventListener("beforeunload", () => {
+    beforeUnloadPending = true;
+    if (beforeUnloadResetTimer !== undefined) window.clearTimeout(beforeUnloadResetTimer);
+    // Timers resume only if the browser/user vetoes the unload prompt; clear immediately then.
+    beforeUnloadResetTimer = window.setTimeout(() => {
+      beforeUnloadPending = false;
+      beforeUnloadResetTimer = undefined;
+    }, 0);
+  });
+  window.addEventListener("pagehide", () => {
+    committedUnload = true;
+  });
+  window.addEventListener("pageshow", () => {
+    committedUnload = false;
+    beforeUnloadPending = false;
+  });
   window.addEventListener("unhandledrejection", (event) => {
     const reason = event.reason as { name?: unknown; message?: unknown } | undefined;
-    if (unloading && reason?.name === "Canceled" && reason?.message === "Canceled") {
+    if ((committedUnload || beforeUnloadPending) && reason?.name === "Canceled" && reason?.message === "Canceled") {
       event.preventDefault();
     }
   });

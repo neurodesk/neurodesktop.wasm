@@ -211,8 +211,9 @@ def test_37_wave_aa_light_and_dark_theme_visual_audit(smoke: SmokeSession) -> No
                 const wb = document.querySelector('.monaco-workbench');
                 const sb = document.querySelector('.monaco-workbench .part.statusbar');
                 if (!wb?.classList.contains('vs-dark') || !sb) return false;
-                const m = /rgba?\\(\\s*(\\d+)\\s*,\\s*(\\d+)\\s*,\\s*(\\d+)/.exec(getComputedStyle(sb).backgroundColor || '');
-                return Boolean(m && Number(m[1]) <= 60 && Number(m[2]) <= 60 && Number(m[3]) <= 60);
+                const m = /rgba?\\(\\s*(\\d+)\\s*,\\s*(\\d+)\\s*,\\s*(\\d+)(?:\\s*,\\s*([\\d.]+))?/.exec(getComputedStyle(sb).backgroundColor || '');
+                const alpha = m && m[4] !== undefined ? Number(m[4]) : 1;
+                return Boolean(m && alpha > 0.1 && Number(m[1]) <= 60 && Number(m[2]) <= 60 && Number(m[3]) <= 60);
             }""",
             timeout=15000,
         )
