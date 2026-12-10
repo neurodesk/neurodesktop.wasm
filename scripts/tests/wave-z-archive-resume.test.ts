@@ -844,13 +844,20 @@ describe("Wave Z Track 2 — zero-waste archive adoption, resume, and cross-tab 
     });
 
     const libObserver = new ArchiveLibrary(undefined, { remoteStaleMs: 25 });
+    // Disable periodic sweep reconciliation so only Tab C's own queued cancellation
+    // (never the 100ms stale sweep) can clear Tab C's installed remote save record.
+    let sweepCalls = 0;
+    libObserver.reconcileRemote = async () => {
+      sweepCalls++;
+      return false;
+    };
     const seenStates: string[] = [];
     const unsub = libObserver.subscribe((ev) => {
       if (ev.build === build) seenStates.push(ev.state);
     });
     const bc = new BroadcastChannel("neurodesk-archive-progress-v1");
     try {
-      // 1. Tab A publishes progress that goes stale (< 100ms sweep).
+      // 1. Tab A publishes progress that goes stale.
       bc.postMessage({
         v: 1,
         sender: "tab-a",
@@ -900,14 +907,15 @@ describe("Wave Z Track 2 — zero-waste archive adoption, resume, and cross-tab 
         event: { build, done: 0, total: 0, state: "cancelled" },
       });
       await new Promise((r) => setTimeout(r, 10));
-      assert.equal(queryCalls, 1, "periodic sweep must not have raced before releasing lockQueryGate");
+      assert.equal(queryCalls, 1, "no extra lock query should run before releasing lockQueryGate");
       assert.equal(libObserver.remoteProgress(build)?.done, 20, "Tab A record must still be in map");
 
       // 4. Release Tab B's deferred query -> queue drains FIFO: B dropped (stale epoch),
-      // C's starting runs lock check and installs C, then C's cancelled sees sameOwner=C and clears it!
+      // C's starting runs lock check (query #2) and installs C, then C's cancelled sees
+      // sameOwner=C (no query #3) and clears it directly!
       lockQueryGate.resolve({ held: [], pending: [] });
-      for (let i = 0; i < 30 && libObserver.isSavingRemotely(build); i++) {
-        await new Promise((r) => setTimeout(r, 5));
+      for (let i = 0; i < 20 && libObserver.isSavingRemotely(build); i++) {
+        await new Promise((r) => setTimeout(r, 3));
       }
 
       assert.equal(
@@ -916,8 +924,16 @@ describe("Wave Z Track 2 — zero-waste archive adoption, resume, and cross-tab 
         "C's queued cancellation must clear C's queued starting instead of leaving a phantom save",
       );
       assert.equal(libObserver.remoteProgress(build), undefined);
-      assert.ok(seenStates.includes("starting"), `expected C's starting to install, got ${JSON.stringify(seenStates)}`);
-      assert.ok(seenStates.includes("cancelled"), `expected C's cancellation to fire, got ${JSON.stringify(seenStates)}`);
+      assert.equal(
+        queryCalls,
+        2,
+        `only Tab B and Tab C starting should query locks (sweepCalls=${sweepCalls})`,
+      );
+      assert.deepEqual(
+        seenStates,
+        ["downloading", "downloading", "starting", "cancelled"],
+        `expected exact state sequence, got ${JSON.stringify(seenStates)}`,
+      );
     } finally {
       lockQueryGate.resolve({ held: [], pending: [] });
       bc.close();
