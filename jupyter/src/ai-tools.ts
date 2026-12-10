@@ -1,3 +1,6 @@
+// Consumes `@jupyter-ai/agent-lite` as a non-bundled shared singleton (see `jupyter/package.json`)
+// so Lumino matches the live `IToolRegistry`/`ISkillRegistry` tokens by object identity; build-time
+// `REQUIRED_FEDERATED` verification in `scripts/build-jupyter.mjs` ensures the provider is bundled.
 import { ISkillRegistry, IToolRegistry } from "@jupyter-ai/agent-lite";
 import type { JupyterFrontEnd, JupyterFrontEndPlugin } from "@jupyterlab/application";
 import { createNeurodeskAiTools, NEURODESK_AI_SKILL } from "./ai-tools-core.ts";

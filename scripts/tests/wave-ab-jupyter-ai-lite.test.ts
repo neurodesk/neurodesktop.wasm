@@ -267,8 +267,17 @@ describe("Wave AB — Neurodesk AI tools execution", () => {
     assert.equal(bad.success, false);
   });
 
-  it("neurodesk_inspect_bids bounds subjects/findings and flags read-only mounts", async () => {
+  it("neurodesk_inspect_bids requires explicit path, bounds subjects/findings, and flags read-only mounts", async () => {
     const { byName } = buildTools();
+    const missing = (await byName.get("neurodesk_inspect_bids")!.execute({})) as Record<string, unknown>;
+    assert.equal(missing.success, false);
+    const empty = (await byName.get("neurodesk_inspect_bids")!.execute({ path: "   " })) as Record<string, unknown>;
+    assert.equal(empty.success, false);
+
+    const explicitRoot = (await byName.get("neurodesk_inspect_bids")!.execute({ path: "/data" })) as Record<string, unknown>;
+    assert.equal(explicitRoot.success, true);
+    assert.equal(explicitRoot.path, "/data");
+
     const res = (await byName.get("neurodesk_inspect_bids")!.execute({ path: "/data/local-bids" })) as Record<string, unknown>;
     assert.equal(res.success, true);
     assert.equal(res.readOnly, true);
@@ -294,11 +303,51 @@ describe("Wave AB — Neurodesk AI tools execution", () => {
     assert.equal(res.catalogError, "offline");
   });
 
-  it("neurodesk_get_tool_descriptor resolves by id or name and rejects unknown IDs", async () => {
-    const { byName } = buildTools();
-    const byId = (await byName.get("neurodesk_get_tool_descriptor")!.execute({ id: "fsl-bet" })) as Record<string, unknown>;
-    assert.equal(byId.success, true);
-    assert.equal(byId.commandLine, "bet [INFILE] [OUTFILE] [FRAC]");
+  it("neurodesk_get_tool_descriptor preserves full Boutiques CLI constraints and output files", async () => {
+    const fslmerge = JSON.parse(
+      readFileSync(path.join(REPO_ROOT, "src/tools/fsl-fslmerge.json"), "utf8"),
+    ) as BridgeToolDescriptor;
+    const fslcluster = JSON.parse(
+      readFileSync(path.join(REPO_ROOT, "src/tools/fsl-cluster.json"), "utf8"),
+    ) as BridgeToolDescriptor;
+    const { byName } = buildTools({
+      loadToolDescriptors: async () => [
+        fslmerge,
+        fslcluster,
+        ...(await makeMockBridge().loadToolDescriptors()),
+      ],
+    });
+    const merge = (await byName.get("neurodesk_get_tool_descriptor")!.execute({ id: "fsl-fslmerge" })) as {
+      success: boolean;
+      toolVersion: string;
+      inputs: Array<Record<string, unknown>>;
+      outputFiles: Array<Record<string, unknown>>;
+    };
+    assert.equal(merge.success, true);
+    assert.equal(merge.toolVersion, fslmerge["tool-version"]);
+    const filesInput = merge.inputs.find((i) => i.id === "inputs");
+    assert.ok(filesInput, "Expected inputs in fsl-fslmerge");
+    assert.equal(filesInput.valueKey, "[INPUTS]");
+    assert.equal(filesInput.list, true);
+    assert.equal(filesInput.minListEntries, 2);
+    assert.equal(filesInput.maxListEntries, 64);
+    assert.deepEqual(filesInput.accept, [".nii", ".nii.gz"]);
+    const axisInput = merge.inputs.find((i) => i.id === "axis");
+    assert.deepEqual(axisInput?.choices, ["-t", "-x", "-y", "-z", "-a"]);
+    const outInput = merge.inputs.find((i) => i.id === "output");
+    assert.equal(outInput?.output, true);
+    assert.ok(merge.outputFiles.length > 0);
+    assert.equal(merge.outputFiles[0].pathTemplate, "[OUTPUT:strip_nii].nii.gz");
+
+    const cluster = (await byName.get("neurodesk_get_tool_descriptor")!.execute({ id: "fsl-cluster" })) as {
+      success: boolean;
+      inputs: Array<Record<string, unknown>>;
+    };
+    assert.equal(cluster.success, true);
+    assert.ok(
+      cluster.inputs.some((i) => i.flagSeparator === "="),
+      "Expected flagSeparator '=' preserved in fsl-cluster",
+    );
 
     const byNameRes = (await byName.get("neurodesk_get_tool_descriptor")!.execute({ id: "FSL BET" })) as Record<string, unknown>;
     assert.equal(byNameRes.success, true);
@@ -307,7 +356,7 @@ describe("Wave AB — Neurodesk AI tools execution", () => {
     assert.equal(miss.success, false);
   });
 
-  it("neurodesk_open_in_niivue opens with default-drive relative path and validates targets", async () => {
+  it("neurodesk_open_in_niivue opens supported volumes with relative path and rejects unsupported extensions", async () => {
     const { byName, executed } = buildTools();
     const ok = (await byName.get("neurodesk_open_in_niivue")!.execute({
       path: "Neurodesk:sub-01/T1w.nii.gz",
@@ -317,6 +366,11 @@ describe("Wave AB — Neurodesk AI tools execution", () => {
       id: "docmanager:open",
       args: { path: "sub-01/T1w.nii.gz", factory: "NiiVue" },
     });
+
+    const unsupported = (await byName.get("neurodesk_open_in_niivue")!.execute({ path: "notes.txt" })) as Record<string, unknown>;
+    assert.equal(unsupported.success, false);
+    assert.match(String(unsupported.error), /Unsupported file type/);
+    assert.equal(executed.length, 1);
 
     const missing = (await byName.get("neurodesk_open_in_niivue")!.execute({ path: "nope.nii.gz" })) as Record<string, unknown>;
     assert.equal(missing.success, false);
@@ -344,8 +398,9 @@ describe("Wave AB — Neurodesk AI tools execution", () => {
     assert.equal(missingCmd.success, false);
   });
 
-  it("neurodesk_pin_container validates .ipynb, read-only mounts, pin fields, and clear mode", async () => {
+  it("neurodesk_pin_container requires approval and validates .ipynb, read-only mounts, pin fields, and clear mode", async () => {
     const { byName, executed } = buildTools();
+    assert.equal(byName.get("neurodesk_pin_container")!.needsApproval, true);
     const pinned = (await byName.get("neurodesk_pin_container")!.execute({
       path: "/data/sub-01/analysis.ipynb",
       tool: "fsl",
@@ -404,19 +459,33 @@ describe("Wave AB — Packaging and approval-gate config invariants", () => {
     });
   });
 
-  it("gates Neurodesk side-effect commands alongside default execution commands in overrides.json", () => {
+  it("gates all upstream defaults plus execute-in-kernel and Neurodesk side-effect commands in overrides.json", () => {
     const overrides = JSON.parse(readFileSync(path.join(REPO_ROOT, "jupyter/overrides.json"), "utf8")) as Record<
       string,
       { commandsRequiringApproval?: string[] }
     >;
     const gated = overrides["@jupyter-ai/agent-lite:settings"]?.commandsRequiringApproval ?? [];
+
+    const schemaPath = path.join(REPO_ROOT, "jupyter/node_modules/@jupyter-ai/agent-lite/schema/settings.json");
+    const schema = JSON.parse(readFileSync(schemaPath, "utf8")) as {
+      properties?: { commandsRequiringApproval?: { default?: string[] } };
+    };
+    const upstreamDefaults = schema.properties?.commandsRequiringApproval?.default ?? [];
+    assert.ok(upstreamDefaults.length > 0, "Expected upstream commandsRequiringApproval defaults");
+    for (const cmd of upstreamDefaults) {
+      assert.ok(gated.includes(cmd), `Expected upstream default ${cmd} in commandsRequiringApproval`);
+    }
+
     for (const cmd of [
-      "notebook:run-cell",
-      "notebook:run-all-cells",
+      "jupyterlab-ai-commands:execute-in-kernel",
       "neurodesk:git-clone",
+      "neurodesk:load-sample-mni152",
+      "neurodesk:export-workspace",
+      "neurodesk:convert-dicom-local",
+      "neurodesk:convert-dicom-workspace",
       "neurodesk:open-display",
       "neurodesk:open-in-gui-app",
-      "neurodesk:export-workspace",
+      "neurodesk:pin-notebook-container",
     ]) {
       assert.ok(gated.includes(cmd), `Expected ${cmd} in commandsRequiringApproval`);
     }

@@ -29,7 +29,43 @@ export interface AiToolDefinition<TArgs = Record<string, unknown>> {
   metadata?: Record<string, unknown>;
   description: string;
   inputSchema: AiJsonSchema<TArgs>;
+  needsApproval?: boolean;
   execute: (args: TArgs) => Promise<unknown>;
+}
+
+/**
+ * Neuroimaging volume, surface, and tractography extensions registered by NiiVue
+ * (`jupyter/src/niivue.ts`). Checked by `neurodesk_open_in_niivue` so unsupported
+ * files like `.txt` return a structured error instead of opening a broken viewer.
+ */
+export const NIIVUE_SUPPORTED_EXTENSIONS: readonly string[] = [
+  ".nii.gz",
+  ".nii",
+  ".mif.gz",
+  ".mif",
+  ".mgz",
+  ".mgh",
+  ".nrrd",
+  ".mha",
+  ".gii",
+  ".trk",
+  ".tck",
+  ".trx",
+  ".mz3",
+  ".vtk",
+  ".stl",
+  ".ply",
+  ".obj",
+  ".pial",
+  ".white",
+  ".inflated",
+  ".sphere",
+  ".smoothwm",
+];
+
+export function isNiiVueSupportedPath(relPath: string): boolean {
+  const lower = relPath.toLowerCase();
+  return NIIVUE_SUPPORTED_EXTENSIONS.some((ext) => lower.endsWith(ext));
 }
 
 export interface AiSkillDefinitionInput {
@@ -345,7 +381,13 @@ export function createNeurodeskAiTools(
         }),
         execute: async (args) => {
           try {
-            const relPath = sanitizeWorkspaceRelPath(args?.path, { allowRoot: true });
+            if (typeof args?.path !== "string" || !args.path.trim()) {
+              return {
+                success: false,
+                error: "Provide a BIDS directory `path` under `/data` (use `/data` or `.` explicitly to inspect the workspace root).",
+              };
+            }
+            const relPath = sanitizeWorkspaceRelPath(args.path, { allowRoot: true });
             if (relPath === null) {
               return { success: false, error: "Invalid BIDS path: must be under /data without '..'." };
             }
@@ -469,6 +511,7 @@ export function createNeurodeskAiTools(
               success: true,
               id: match.id ?? match.name,
               name: match.name,
+              toolVersion: match["tool-version"],
               description: match.description,
               containerImage: match["container-image"]?.image ?? "",
               commandLine: match["command-line"],
@@ -476,10 +519,29 @@ export function createNeurodeskAiTools(
                 id: inp.id,
                 name: inp.name,
                 type: inp.type,
+                valueKey: inp["value-key"],
                 flag: inp["command-line-flag"],
+                ...(inp["command-line-flag-separator"] !== undefined
+                  ? { flagSeparator: inp["command-line-flag-separator"] }
+                  : {}),
                 optional: Boolean(inp.optional),
-                defaultValue: inp["default-value"],
+                ...(inp.list ? { list: true } : {}),
+                ...(inp["min-list-entries"] !== undefined ? { minListEntries: inp["min-list-entries"] } : {}),
+                ...(inp["max-list-entries"] !== undefined ? { maxListEntries: inp["max-list-entries"] } : {}),
+                ...(inp.minimum !== undefined ? { minimum: inp.minimum } : {}),
+                ...(inp.maximum !== undefined ? { maximum: inp.maximum } : {}),
+                ...(inp["default-value"] !== undefined ? { defaultValue: inp["default-value"] } : {}),
+                ...(inp["value-choices"] !== undefined ? { choices: inp["value-choices"] } : {}),
+                ...(inp.accept !== undefined ? { accept: inp.accept } : {}),
+                ...(inp.output ? { output: true } : {}),
                 description: inp.description,
+              })),
+              outputFiles: match["output-files"].map((out) => ({
+                id: out.id,
+                name: out.name,
+                pathTemplate: out["path-template"],
+                ...(out.kind ? { kind: out.kind } : {}),
+                ...(out.when ? { when: out.when } : {}),
               })),
             };
           } catch (error) {
@@ -509,6 +571,12 @@ export function createNeurodeskAiTools(
             const relPath = sanitizeWorkspaceRelPath(args?.path);
             if (!relPath) {
               return { success: false, error: "Invalid file path: must be a file relative to /data." };
+            }
+            if (!isNiiVueSupportedPath(relPath)) {
+              return {
+                success: false,
+                error: `Unsupported file type for NiiVue: ${relPath}. Expected a neuroimaging volume, surface, or tractography file (e.g. .nii, .nii.gz, .mgz, .gii, .mz3).`,
+              };
             }
             const bridge = resolveBridge();
             const stat = await bridge.stat(relPath).catch(() => undefined);
@@ -573,8 +641,9 @@ export function createNeurodeskAiTools(
       name: "neurodesk_pin_container",
       tool: {
         metadata: { title: "Pin Container to Notebook" },
+        needsApproval: true,
         description:
-          "Pin a Neurodesk arm64 container tool, version, or exact build ID into a `.ipynb` notebook's `metadata.neurodesk` (or clear an existing pin) for reproducible execution.",
+          "Pin a Neurodesk arm64 container tool, version, or exact build ID into a `.ipynb` notebook's `metadata.neurodesk` (or clear an existing pin) for reproducible execution. Requires user approval because it saves notebook changes to `/data` (or a read-write host mount).",
         inputSchema: makeAiJsonSchema<{
           path: string;
           tool?: string;

@@ -54,7 +54,8 @@ function newestMtime(paths) {
 
 function isUpToDate() {
   const entry = join(outDir, "lab", "index.html");
-  if (!existsSync(entry)) return false;
+  const stampPath = join(outDir, ".build-stamp");
+  if (!existsSync(entry) || !existsSync(stampPath)) return false;
   if (SERVICE_WORKERS.some((sw) => existsSync(sw))) return false;
   // Require local wheels, piplite index, and all self-hosted lmLite vendor assets to be present.
   const requiredStaged = [
@@ -67,7 +68,9 @@ function isUpToDate() {
     ...lmliteManifest.vendorFiles.map((f) => join(outDir, "vendor", "transformers", f.name)),
   ];
   if (requiredStaged.some((p) => !existsSync(p))) return false;
-  const builtAt = statSync(entry).mtimeMs;
+  // Compare against `.build-stamp` rather than `lab/index.html`, because JupyterLite unpacks
+  // `lab/index.html` with a reproducible 1985 mtime that would always appear older than inputs.
+  const builtAt = statSync(stampPath).mtimeMs;
   const inputs = [
     join(jupyterDir, "src"),
     join(jupyterDir, "package.json"),
@@ -433,6 +436,7 @@ const run = (cmd, args, cwd) => {
   execFileSync(cmd, args, { cwd, stdio: "inherit" });
 };
 
+rmSync(join(outDir, ".build-stamp"), { force: true });
 run("npm", ["run", "build:lib"], jupyterDir);
 // Remove stale labextension artifacts so old hashed chunks never accumulate across rebuilds.
 rmSync(join(jupyterDir, "labextension"), { recursive: true, force: true });
@@ -506,4 +510,5 @@ for (const extName of REQUIRED_FEDERATED) {
   }
 }
 
+writeFileSync(join(outDir, ".build-stamp"), `${new Date().toISOString()}\n`, "utf8");
 console.log(`[build-jupyter] Built JupyterLite Lab into ${outDir}`);

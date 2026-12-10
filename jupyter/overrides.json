@@ -15,13 +15,15 @@
       "kernelmenu:restart-and-run-all",
       "runmenu:run-all",
       "jupyterlab-ai-commands:run-cell",
+      "jupyterlab-ai-commands:execute-in-kernel",
       "neurodesk:git-clone",
       "neurodesk:load-sample-mni152",
       "neurodesk:export-workspace",
       "neurodesk:convert-dicom-local",
       "neurodesk:convert-dicom-workspace",
       "neurodesk:open-display",
-      "neurodesk:open-in-gui-app"
+      "neurodesk:open-in-gui-app",
+      "neurodesk:pin-notebook-container"
     ]
   }
 }
