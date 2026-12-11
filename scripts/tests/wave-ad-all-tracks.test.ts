@@ -2223,6 +2223,91 @@ test("Track 1: installZeroEgressFactoryGuard filters runtime tools and binds app
     false,
     "Retrying markRemoteMessages after a transient setItem failure must persist the grant",
   );
+
+  // Round 18 (Sol Round 17 P2): Under tight quota pressure (15,000 chars), write-once shards MUST
+  // rotate by pruning oldest shards and retrying `setItem` instead of stalling!
+  const quotaCapMap = new Map<string, string>();
+  const totalChars = () => {
+    let n = 0;
+    for (const [k, v] of quotaCapMap) n += k.length + v.length;
+    return n;
+  };
+  const quotaCapStorage = {
+    get length() { return quotaCapMap.size; },
+    key(index: number) { return [...quotaCapMap.keys()][index] ?? null; },
+    getItem(k: string) { return quotaCapMap.get(k) ?? null; },
+    setItem(k: string, v: string) {
+      const prev = quotaCapMap.get(k);
+      const delta = k.length + v.length - (prev !== undefined ? k.length + prev.length : 0);
+      if (totalChars() + delta > 15_000) {
+        throw new Error("QuotaExceededError: 15KB test cap");
+      }
+      quotaCapMap.set(k, v);
+    },
+    removeItem(k: string) { quotaCapMap.delete(k); },
+  };
+  const quotaCapStore = new LocalChatPrivacyStore(quotaCapStorage);
+  for (let i = 0; i < 200; i++) {
+    quotaCapStore.markRemoteMessages([`m-q-${i}`]);
+  }
+  const quotaCapReload = new LocalChatPrivacyStore(quotaCapStorage);
+  assert.equal(
+    quotaCapReload.isMessageLocalOnly("c", { id: "m-q-199" }, () => false),
+    false,
+    "Newest grant must persist under 15KB quota pressure by rotating oldest shards",
+  );
+  assert.equal(
+    quotaCapStore.isMessageLocalOnly("c", { id: "m-q-0" }, () => false),
+    true,
+    "Rotated-out oldest grant must also be cleared in the open tab",
+  );
+
+  // Round 18 (Sol Round 17 P3 #1): Duplicate IDs within a single markRemoteMessages batch MUST be
+  // deduplicated so distinct grants are never crowded out on reload!
+  const dupBatchMap = new Map<string, string>();
+  const dupBatchStorage = {
+    get length() { return dupBatchMap.size; },
+    key(index: number) { return [...dupBatchMap.keys()][index] ?? null; },
+    getItem(k: string) { return dupBatchMap.get(k) ?? null; },
+    setItem(k: string, v: string) { dupBatchMap.set(k, v); },
+    removeItem(k: string) { dupBatchMap.delete(k); },
+  };
+  const dupBatchStore = new LocalChatPrivacyStore(dupBatchStorage);
+  dupBatchStore.markRemoteMessages(["m-distinct-first", ...Array.from({ length: 500 }, () => "m-dup-500")]);
+  const dupBatchReload = new LocalChatPrivacyStore(dupBatchStorage);
+  assert.equal(
+    dupBatchReload.isMessageLocalOnly("c", { id: "m-distinct-first" }, () => false),
+    false,
+    "Distinct grant before 500 duplicate IDs in same batch must survive reload",
+  );
+  assert.equal(dupBatchReload.isMessageLocalOnly("c", { id: "m-dup-500" }, () => false), false);
+
+  // Round 18 (Sol Round 17 P3 #2 + Opus P3): 1 local shard + 512 single-ID remote marks MUST retain
+  // all 512 remote grants (exact boundary), and mark #513 evicts ONLY the oldest (`b-0`)!
+  const boundaryMap = new Map<string, string>();
+  const boundaryStorage = {
+    get length() { return boundaryMap.size; },
+    key(index: number) { return [...boundaryMap.keys()][index] ?? null; },
+    getItem(k: string) { return boundaryMap.get(k) ?? null; },
+    setItem(k: string, v: string) { boundaryMap.set(k, v); },
+    removeItem(k: string) { boundaryMap.delete(k); },
+  };
+  const boundaryStore = new LocalChatPrivacyStore(boundaryStorage, { maxPersistedShards: Number.NaN });
+  boundaryStore.markLocalChat("mixed.chat", ["local-anchor"]);
+  for (let i = 0; i < 512; i++) {
+    boundaryStore.markRemoteMessages([`b-${i}`]);
+  }
+  const boundaryReload512 = new LocalChatPrivacyStore(boundaryStorage);
+  assert.equal(boundaryReload512.isMessageLocalOnly("mixed.chat", { id: "b-0" }, () => false), false);
+  assert.equal(boundaryReload512.isMessageLocalOnly("mixed.chat", { id: "b-511" }, () => false), false);
+  assert.equal(boundaryReload512.isMessageLocalOnly("mixed.chat", { id: "local-anchor" }, () => false), true);
+  // Mark #513 prunes ONLY oldest (`b-0`) while retaining `b-1`..`b-512` and `local-anchor`!
+  boundaryStore.markRemoteMessages(["b-512"]);
+  const boundaryReload513 = new LocalChatPrivacyStore(boundaryStorage);
+  assert.equal(boundaryReload513.isMessageLocalOnly("mixed.chat", { id: "b-0" }, () => false), true);
+  assert.equal(boundaryReload513.isMessageLocalOnly("mixed.chat", { id: "b-1" }, () => false), false);
+  assert.equal(boundaryReload513.isMessageLocalOnly("mixed.chat", { id: "b-512" }, () => false), false);
+  assert.equal(boundaryReload513.isMessageLocalOnly("mixed.chat", { id: "local-anchor" }, () => false), true);
 });
 
 test("Track 1: allowedLocalToolNames excludes remote HTTP MCP tools from prompt and execution", async () => {
