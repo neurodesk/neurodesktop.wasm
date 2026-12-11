@@ -972,7 +972,7 @@ test("Track 1: installZeroEgressFactoryGuard filters runtime tools and binds app
     `${LOCAL_CHAT_HISTORY_STORAGE_KEY}:newer-remote`,
     JSON.stringify({ updatedAt: 5000, localChatKeys: [], localMessageIds: [], remoteMessageIds: ["m-colliding-local"] }),
   );
-  for (let i = 0; i < 32; i++) {
+  for (let i = 0; i < 64; i++) {
     pruneMap.set(
       `${LOCAL_CHAT_HISTORY_STORAGE_KEY}:mid-${i}`,
       JSON.stringify({ updatedAt: 100 + i, localChatKeys: [], localMessageIds: [], remoteMessageIds: [`r-${i}`] }),
@@ -984,8 +984,8 @@ test("Track 1: installZeroEgressFactoryGuard filters runtime tools and binds app
     (k) => k.startsWith(`${LOCAL_CHAT_HISTORY_STORAGE_KEY}:`) && !k.startsWith(`${LOCAL_CHAT_HISTORY_STORAGE_KEY}:r:`),
   );
   assert.ok(
-    sessionShardsAfterPrune.length <= 32,
-    `Excess session shards should be pruned to <= 32, saw ${sessionShardsAfterPrune.length}`,
+    sessionShardsAfterPrune.length <= 64,
+    `Excess session shards should be pruned to <= 64, saw ${sessionShardsAfterPrune.length}`,
   );
   const afterPrune = new LocalChatPrivacyStore(pruneStorage);
   assert.equal(
@@ -1214,7 +1214,7 @@ test("Track 1: installZeroEgressFactoryGuard filters runtime tools and binds app
     failingVictimKey,
     JSON.stringify({ updatedAt: 2, localChatKeys: [], localMessageIds: [], remoteMessageIds: ["m-partial-conflict"] }),
   );
-  for (let i = 0; i < 32; i++) {
+  for (let i = 0; i < 64; i++) {
     partialMap.set(
       `${LOCAL_CHAT_HISTORY_STORAGE_KEY}:s-${i}`,
       JSON.stringify({ updatedAt: 100 + i, localChatKeys: [], localMessageIds: [], remoteMessageIds: [`rs-${i}`] }),
@@ -1243,8 +1243,8 @@ test("Track 1: installZeroEgressFactoryGuard filters runtime tools and binds app
   openSourceTab.markRemoteMessages(["m-repub-revoked"]);
   const revokerTab = new LocalChatPrivacyStore(repubStorage);
   revokerTab.markLocalChat("c", ["m-repub-revoked"]);
-  // Force 35 newer tabs to prune openSourceTab's shard; immortal `:r:` shard MUST survive!
-  for (let i = 0; i < 35; i++) {
+  // Force 68 newer tabs to prune openSourceTab's shard; immortal `:r:` shard MUST survive!
+  for (let i = 0; i < 68; i++) {
     repubMap.set(
       `${LOCAL_CHAT_HISTORY_STORAGE_KEY}:s:newer-${i}`,
       JSON.stringify({ updatedAt: Date.now() + 1000 + i, localChatKeys: [], localMessageIds: [], remoteMessageIds: [`rn-${i}`] }),
@@ -1676,8 +1676,8 @@ test("Track 1: installZeroEgressFactoryGuard filters runtime tools and binds app
   };
   const openRemoteWriter = new LocalChatPrivacyStore(prunedRepubStorage);
   openRemoteWriter.markRemoteMessages(["m-pruned-old-rem"]);
-  // Prune openRemoteWriter's shard via 35 newer shards
-  for (let i = 0; i < 35; i++) {
+  // Prune openRemoteWriter's shard via 68 newer shards
+  for (let i = 0; i < 68; i++) {
     prunedRepubMap.set(
       `${LOCAL_CHAT_HISTORY_STORAGE_KEY}:s:wave1-${i}`,
       JSON.stringify({ updatedAt: Date.now() + 1000 + i, localChatKeys: [], localMessageIds: [], remoteMessageIds: [`w1-${i}`] }),
@@ -1686,8 +1686,8 @@ test("Track 1: installZeroEgressFactoryGuard filters runtime tools and binds app
   new LocalChatPrivacyStore(prunedRepubStorage).markRemoteMessages(["w1-prune"]);
   // Fresh tab marks m-pruned-old-rem local (sees no remote collision -> prunable session shard only)
   new LocalChatPrivacyStore(prunedRepubStorage).markLocalChat("c", ["m-pruned-old-rem"]);
-  // Prune that local shard too via 35 even newer shards
-  for (let i = 0; i < 35; i++) {
+  // Prune that local shard too via 68 even newer shards
+  for (let i = 0; i < 68; i++) {
     prunedRepubMap.set(
       `${LOCAL_CHAT_HISTORY_STORAGE_KEY}:s:wave2-${i}`,
       JSON.stringify({ updatedAt: Date.now() + 5000 + i, localChatKeys: [], localMessageIds: [], remoteMessageIds: [`w2-${i}`] }),
@@ -2110,45 +2110,57 @@ test("Track 1: installZeroEgressFactoryGuard filters runtime tools and binds app
     "Ambiguous implicit match must not consume Persona B's local turn before switching to remote",
   );
 
-  // Round 15 (Sol P2 #3): Repeat markRemoteMessages() when shard is pruned between refresh and write
-  // MUST NOT preserve/republish already-granted IDs!
+  // Round 15 & 16 (Sol P2 #3 / Round 15 Sol P2): Write-once remote shards + repeat-mark no-op guarantee
+  // (a) another tab's grant disappearing right after refresh is NOT copied into current tab's shard;
+  // (b) current tab's write-once shard disappearing right before next `setItem` is NEVER resurrected!
   const midPruneMap = new Map<string, string>();
-  let deleteShardOnNextCheck = false;
+  let deleteOnNextSetItem: string | undefined;
   let trackedShardKey: string | undefined;
-  let getCountOnShard = 0;
   const midPruneStorage = {
     get length() { return midPruneMap.size; },
     key(index: number) { return [...midPruneMap.keys()][index] ?? null; },
-    getItem(k: string) {
-      if (deleteShardOnNextCheck && k === trackedShardKey) {
-        getCountOnShard += 1;
-        // 1st getItem is during refreshFromDisk (returns existing shard); 2nd is inside persistOwnShards (shard pruned!)
-        if (getCountOnShard === 2) {
-          midPruneMap.delete(k);
-          deleteShardOnNextCheck = false;
-          return null;
-        }
-      }
-      return midPruneMap.get(k) ?? null;
-    },
+    getItem(k: string) { return midPruneMap.get(k) ?? null; },
     setItem(k: string, v: string) {
-      if (k.startsWith(`${LOCAL_CHAT_HISTORY_STORAGE_KEY}:s:`)) trackedShardKey = k;
+      if (deleteOnNextSetItem) {
+        midPruneMap.delete(deleteOnNextSetItem);
+        deleteOnNextSetItem = undefined;
+      }
+      if (k.startsWith(`${LOCAL_CHAT_HISTORY_STORAGE_KEY}:s:r-`)) trackedShardKey = k;
       midPruneMap.set(k, v);
     },
     removeItem(k: string) { midPruneMap.delete(k); },
   };
+  const otherTabGrantKey = `${LOCAL_CHAT_HISTORY_STORAGE_KEY}:s:other-tab-grant`;
+  midPruneMap.set(
+    otherTabGrantKey,
+    JSON.stringify({ updatedAt: 1, localChatKeys: [], localMessageIds: [], remoteMessageIds: ["m-other-tab-grant"] }),
+  );
   const repeatTab = new LocalChatPrivacyStore(midPruneStorage);
-  repeatTab.markRemoteMessages(["m-repeat-grant"]);
-  deleteShardOnNextCheck = true;
-  // Repeat-mark the already-granted ID alongside a brand-new ID while shard disappears between refresh & write:
+  // Case (a): other tab's shard disappears right when repeatTab writes; repeat-marking m-other-tab-grant
+  // MUST NOT copy it into repeatTab's write-once shard!
+  deleteOnNextSetItem = otherTabGrantKey;
+  repeatTab.markRemoteMessages(["m-other-tab-grant", "m-repeat-grant"]);
+  const afterOtherPrune = new LocalChatPrivacyStore(midPruneStorage);
+  assert.equal(
+    afterOtherPrune.isMessageLocalOnly("c", { id: "m-other-tab-grant" }, () => false),
+    true,
+    "Repeat mark must not copy another tab's pruned remote grant into the current tab's shard",
+  );
+  // Case (b): repeatTab's own first write-once shard disappears right BEFORE setItem of the next batch!
+  assert.ok(trackedShardKey, "Expected write-once remote shard key");
+  deleteOnNextSetItem = trackedShardKey;
   repeatTab.markRemoteMessages(["m-repeat-grant", "m-genuinely-new"]);
   assert.equal(
     repeatTab.isMessageLocalOnly("c", { id: "m-repeat-grant" }, () => false),
     true,
-    "Repeat markRemoteMessages must not preserve an already-granted ID whose shard disappeared between refresh and write",
+    "Write-once remote shard pruned right before next setItem must NOT be resurrected in open tab",
   );
   const afterMidPrune = new LocalChatPrivacyStore(midPruneStorage);
-  assert.equal(afterMidPrune.isMessageLocalOnly("c", { id: "m-repeat-grant" }, () => false), true);
+  assert.equal(
+    afterMidPrune.isMessageLocalOnly("c", { id: "m-repeat-grant" }, () => false),
+    true,
+    "Write-once remote shard pruned right before next setItem must NOT be resurrected on disk",
+  );
   assert.equal(afterMidPrune.isMessageLocalOnly("c", { id: "m-genuinely-new" }, () => false), false);
 });
 
