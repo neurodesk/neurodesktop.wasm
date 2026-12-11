@@ -45,6 +45,13 @@ export interface BrowserLocalModelOptions {
   generate?: LocalGenerateFn;
   /** Optional base URL override for resolving self-hosted `vendor/transformers/`. */
   baseHref?: string;
+  /**
+   * Optional allowlist of strictly browser-local tool names (e.g. from JupyterLab's
+   * local `IToolRegistry`). When provided, any tool outside this set (such as remote
+   * HTTP MCP server tools) is hidden from the model and rejected by the parser so
+   * clinical prompts/arguments can never egress over the network.
+   */
+  allowedLocalToolNames?: () => ReadonlySet<string>;
 }
 
 export interface V4FunctionTool {
@@ -224,14 +231,22 @@ function summarizeToolSchema(schema: Record<string, unknown> | undefined): strin
   return `{${entries.join(", ")}}`;
 }
 
-/** Filters `callOptions.tools` down to active function tools honoring `toolChoice`. */
+/** Filters `callOptions.tools` down to active browser-local function tools honoring `toolChoice` and `allowedLocalToolNames`. */
 export function resolveActiveLocalTools(
   tools: readonly V4FunctionTool[] | undefined,
   toolChoice?: V4ToolChoice,
+  allowedLocalToolNames?: ReadonlySet<string>,
 ): V4FunctionTool[] {
   if (!tools || tools.length === 0 || toolChoice?.type === "none") return [];
   const fnTools = tools.filter(
-    (t): t is V4FunctionTool => Boolean(t && t.type === "function" && typeof t.name === "string" && t.name.trim()),
+    (t): t is V4FunctionTool =>
+      Boolean(
+        t &&
+          t.type === "function" &&
+          typeof t.name === "string" &&
+          t.name.trim() &&
+          (!allowedLocalToolNames || allowedLocalToolNames.has(t.name)),
+      ),
   );
   if (toolChoice?.type === "tool") {
     return fnTools.filter((t) => t.name === toolChoice.toolName);
@@ -290,10 +305,48 @@ function isPlainRecord(val: unknown): val is Record<string, unknown> {
 }
 
 /**
+ * Finds the exclusive end index of a balanced JSON object starting at `startIdx` (`raw[startIdx] === "{"`).
+ * Respects JSON string literals and backslash escapes so `}` or `</tool_call>` inside strings
+ * never terminate parsing prematurely. Returns -1 if unbalanced.
+ */
+function findJsonObjectEnd(raw: string, startIdx: number): number {
+  if (raw[startIdx] !== "{") return -1;
+  let depth = 0;
+  let inString = false;
+  let escaped = false;
+  for (let i = startIdx; i < raw.length; i++) {
+    const ch = raw[i];
+    if (inString) {
+      if (escaped) {
+        escaped = false;
+      } else if (ch === "\\") {
+        escaped = true;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+    } else if (ch === "{") {
+      depth += 1;
+    } else if (ch === "}") {
+      depth -= 1;
+      if (depth === 0) return i + 1;
+    }
+  }
+  return -1;
+}
+
+const TOOL_CALL_CLOSE_TAG = "</tool_call>";
+
+/**
  * Extracts and strictly validates `<tool_call>{"name": "...", "arguments": {...}}</tool_call>`
  * blocks emitted by Qwen2.5/Hermes-style local models.
- * Unknown tool names, malformed JSON, or non-object arguments are ignored (left as text)
- * so the model can never invoke undeclared tools or pass broken payloads.
+ * Uses a JSON-aware scanner so:
+ * - `</tool_call>` literals inside JSON string arguments never truncate the call early;
+ * - malformed or incomplete `<tool_call>` prefixes recover at the next opener without swallowing valid calls;
+ * - unknown tool names, malformed JSON, or non-object arguments are left untouched as visible text.
  */
 export function parseLocalToolCalls(
   rawText: string,
@@ -305,38 +358,86 @@ export function parseLocalToolCalls(
   }
   const allowedNames = new Set(allowedTools.map((t) => t.name));
   const toolCalls: ParsedLocalToolCall[] = [];
-  const regex = /<tool_call>\s*([\s\S]*?)\s*<\/tool_call>/gi;
+  const lower = rawText.toLowerCase();
 
   let outText = "";
-  let lastIndex = 0;
-  let match: RegExpExecArray | null;
-  while ((match = regex.exec(rawText)) !== null) {
-    let inner = match[1].trim();
-    const fence = /^```(?:json)?\s*([\s\S]*?)\s*```$/i.exec(inner);
-    if (fence) inner = fence[1].trim();
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(inner);
-    } catch {
+  let lastCopied = 0;
+  let searchPos = 0;
+
+  while (searchPos < rawText.length) {
+    const openIdx = lower.indexOf(TOOL_CALL_OPEN_TAG, searchPos);
+    if (openIdx < 0) break;
+
+    let cursor = openIdx + TOOL_CALL_OPEN_TAG.length;
+    while (cursor < rawText.length && /\s/.test(rawText[cursor])) cursor++;
+
+    let hasFence = false;
+    if (rawText.startsWith("```", cursor)) {
+      hasFence = true;
+      cursor += 3;
+      if (lower.startsWith("json", cursor)) cursor += 4;
+      while (cursor < rawText.length && /\s/.test(rawText[cursor])) cursor++;
+    }
+
+    const jsonEnd = cursor < rawText.length && rawText[cursor] === "{" ? findJsonObjectEnd(rawText, cursor) : -1;
+    if (jsonEnd < 0) {
+      // Malformed/incomplete opener: advance past just this opener so later valid blocks recover.
+      searchPos = openIdx + TOOL_CALL_OPEN_TAG.length;
       continue;
     }
-    if (!isPlainRecord(parsed)) continue;
+
+    let afterJson = jsonEnd;
+    while (afterJson < rawText.length && /\s/.test(rawText[afterJson])) afterJson++;
+    if (hasFence) {
+      if (!rawText.startsWith("```", afterJson)) {
+        searchPos = openIdx + TOOL_CALL_OPEN_TAG.length;
+        continue;
+      }
+      afterJson += 3;
+      while (afterJson < rawText.length && /\s/.test(rawText[afterJson])) afterJson++;
+    }
+
+    if (!lower.startsWith(TOOL_CALL_CLOSE_TAG, afterJson)) {
+      searchPos = openIdx + TOOL_CALL_OPEN_TAG.length;
+      continue;
+    }
+    const blockEnd = afterJson + TOOL_CALL_CLOSE_TAG.length;
+
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(rawText.slice(cursor, jsonEnd));
+    } catch {
+      searchPos = openIdx + TOOL_CALL_OPEN_TAG.length;
+      continue;
+    }
+    if (!isPlainRecord(parsed)) {
+      searchPos = openIdx + TOOL_CALL_OPEN_TAG.length;
+      continue;
+    }
     const name = typeof parsed.name === "string" ? parsed.name.trim() : "";
-    if (!name || !allowedNames.has(name)) continue;
+    if (!name || !allowedNames.has(name)) {
+      searchPos = blockEnd;
+      continue;
+    }
 
     let argsRaw: unknown = "arguments" in parsed ? parsed.arguments : "input" in parsed ? parsed.input : {};
     if (typeof argsRaw === "string") {
       try {
         argsRaw = JSON.parse(argsRaw);
       } catch {
+        searchPos = blockEnd;
         continue;
       }
     }
     if (argsRaw === undefined) argsRaw = {};
-    if (!isPlainRecord(argsRaw)) continue;
+    if (!isPlainRecord(argsRaw)) {
+      searchPos = blockEnd;
+      continue;
+    }
 
-    outText += rawText.slice(lastIndex, match.index);
-    lastIndex = match.index + match[0].length;
+    outText += rawText.slice(lastCopied, openIdx);
+    lastCopied = blockEnd;
+    searchPos = blockEnd;
     localToolCallSeq += 1;
     toolCalls.push({
       toolCallId: `local-call-${localToolCallSeq}-${Date.now().toString(36)}`,
@@ -348,7 +449,7 @@ export function parseLocalToolCalls(
   if (toolCalls.length === 0) {
     return { text: rawText, toolCalls: [] };
   }
-  outText += rawText.slice(lastIndex);
+  outText += rawText.slice(lastCopied);
   const finalText = options.preserveLeadingWhitespace ? outText.trimEnd() : outText.trim();
   return { text: finalText, toolCalls };
 }
@@ -512,15 +613,22 @@ export function createTransformersLocalRunner(deps: TransformersRunnerDeps): Loc
     emitLocalLlmStatus(status);
   };
 
+  const isWeightAsset = (file: string): boolean =>
+    /\.(onnx|onnx_data|bin|safetensors|wasm)$/i.test(file);
+
   const makeProgressCallback = (modelId: string, device: "webgpu" | "wasm") => {
-    const files = new Map<string, { loaded: number; total: number }>();
-    let bestPct = 0;
+    const files = new Map<string, { loaded: number; total: number; isWeight: boolean }>();
     let lastEmitAt = 0;
 
     return (ev: TransformersProgressEvent) => {
       if (!ev || typeof ev !== "object") return;
-      const file = typeof ev.file === "string" && ev.file ? ev.file : "__model__";
-      const prev = files.get(file) ?? { loaded: 0, total: 0 };
+      const rawFile = typeof ev.file === "string" && ev.file ? ev.file : "";
+      const key = rawFile || "__model__";
+      const prev = files.get(key) ?? {
+        loaded: 0,
+        total: 0,
+        isWeight: rawFile ? isWeightAsset(rawFile) : true,
+      };
       if (typeof ev.total === "number" && Number.isFinite(ev.total) && ev.total > 0) {
         prev.total = Math.max(prev.total, ev.total);
       }
@@ -529,25 +637,31 @@ export function createTransformersLocalRunner(deps: TransformersRunnerDeps): Loc
       } else if (ev.status === "done" && prev.total > 0) {
         prev.loaded = prev.total;
       }
-      files.set(file, prev);
+      files.set(key, prev);
 
-      let sumLoaded = 0;
-      let sumTotal = 0;
+      let weightLoaded = 0;
+      let weightTotal = 0;
+      let hasWeight = false;
       for (const entry of files.values()) {
-        sumLoaded += Math.min(entry.loaded, entry.total > 0 ? entry.total : entry.loaded);
-        sumTotal += entry.total;
+        if (!entry.isWeight) continue;
+        hasWeight = true;
+        weightLoaded += Math.min(entry.loaded, entry.total > 0 ? entry.total : entry.loaded);
+        weightTotal += entry.total;
       }
 
-      let pct = bestPct;
-      if (sumTotal > 0) {
-        pct = Math.max(bestPct, Math.min(100, Math.round((sumLoaded / sumTotal) * 100)));
-      } else if (typeof ev.progress === "number" && Number.isFinite(ev.progress)) {
-        pct = Math.max(bestPct, Math.min(100, Math.round(ev.progress)));
+      // Never report 100% while still in phase="loading" (small files like config.json
+      // finish before multi-hundred-MB .onnx weights announce their Content-Length).
+      let pct: number | undefined;
+      if (hasWeight && weightTotal > 0) {
+        pct = Math.max(0, Math.min(99, Math.round((weightLoaded / weightTotal) * 100)));
+      } else if (hasWeight && typeof ev.progress === "number" && Number.isFinite(ev.progress)) {
+        pct = Math.max(0, Math.min(99, Math.round(ev.progress)));
+      } else {
+        pct = 0;
       }
-      bestPct = pct;
 
       const now = Date.now();
-      const forceEmit = ev.status === "initiate" || ev.status === "done" || ev.status === "ready" || pct === 100;
+      const forceEmit = ev.status === "initiate" || ev.status === "done" || ev.status === "ready";
       if (!forceEmit && now - lastEmitAt < 80) return;
       lastEmitAt = now;
 
@@ -556,9 +670,9 @@ export function createTransformersLocalRunner(deps: TransformersRunnerDeps): Loc
         modelId,
         device,
         progress: pct,
-        file: typeof ev.file === "string" ? ev.file : undefined,
-        loadedBytes: sumLoaded > 0 ? sumLoaded : undefined,
-        totalBytes: sumTotal > 0 ? sumTotal : undefined,
+        file: rawFile || undefined,
+        loadedBytes: weightLoaded > 0 ? weightLoaded : undefined,
+        totalBytes: weightTotal > 0 ? weightTotal : undefined,
       });
     };
   };
@@ -834,7 +948,8 @@ export function createBrowserLocalLanguageModel(
       if (callOptions.abortSignal?.aborted) {
         throw makeAbortError(callOptions.abortSignal);
       }
-      const activeTools = resolveActiveLocalTools(callOptions.tools, callOptions.toolChoice);
+      const allowedLocal = options.allowedLocalToolNames?.();
+      const activeTools = resolveActiveLocalTools(callOptions.tools, callOptions.toolChoice, allowedLocal);
       const baseMessages = extractPromptMessages(callOptions.prompt);
       const messages = injectLocalToolsPrompt(baseMessages, activeTools, callOptions.toolChoice);
       const res = await generate({
@@ -884,7 +999,8 @@ export function createBrowserLocalLanguageModel(
       if (callOptions.abortSignal?.aborted) {
         throw makeAbortError(callOptions.abortSignal);
       }
-      const activeTools = resolveActiveLocalTools(callOptions.tools, callOptions.toolChoice);
+      const allowedLocal = options.allowedLocalToolNames?.();
+      const activeTools = resolveActiveLocalTools(callOptions.tools, callOptions.toolChoice, allowedLocal);
       const baseMessages = extractPromptMessages(callOptions.prompt);
       const messages = injectLocalToolsPrompt(baseMessages, activeTools, callOptions.toolChoice);
       let cancelled = false;

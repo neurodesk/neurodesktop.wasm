@@ -6,6 +6,9 @@ importScripts("./guest-proxy.js");
 const ASSET_CACHE_PREFIX = "neurodesk-vite-assets-";
 const ASSET_CACHE_NAME = `${ASSET_CACHE_PREFIX}v1`;
 const MAX_ASSET_CACHE_ENTRIES = 120;
+const SHELL_CACHE_PREFIX = "neurodesk-shell-";
+const SHELL_CACHE_NAME = `${SHELL_CACHE_PREFIX}v1`;
+const MAX_SHELL_CACHE_ENTRIES = 16;
 // Version-pinned, immutable Pyodide runtime & wheels on jsDelivr CDN.
 // Populated strictly on demand (when a user starts Pyodide); never prefetched.
 // Bucketed by Pyodide version (`neurodesk-pyodide-runtime-<version>`) so upgrading
@@ -39,6 +42,7 @@ self.addEventListener("activate", event => {
           .filter(
             n =>
               (n.startsWith(ASSET_CACHE_PREFIX) && n !== ASSET_CACHE_NAME) ||
+              (n.startsWith(SHELL_CACHE_PREFIX) && n !== SHELL_CACHE_NAME) ||
               // Retire unversioned legacy v1 bucket name if present.
               n === `${PYODIDE_CACHE_PREFIX}v1`,
           )
@@ -274,6 +278,49 @@ self.addEventListener("fetch", event => {
     request.destination === "sharedworker";
   const cacheableAsset = isCacheableHashedAsset(request, url);
   if (!needsIsolation && !cacheableAsset) return;
+
+  // Same-origin GET HTML navigations: network-first with bounded CacheStorage fallback
+  // so reopening any Neurodesk shell offline succeeds with COOP/COEP intact.
+  if (request.mode === "navigate" && request.method === "GET") {
+    const shellKey = `${url.origin}${url.pathname}`;
+    event.respondWith((async () => {
+      try {
+        const response = await fetch(request);
+        if (response.status === 200 && response.type === "basic" && !response.redirected) {
+          const ct = (response.headers.get("content-type") || "").toLowerCase();
+          const cc = (response.headers.get("cache-control") || "").toLowerCase();
+          if (ct.includes("text/html") && !cc.includes("no-store") && !cc.includes("private")) {
+            const clone = response.clone();
+            event.waitUntil((async () => {
+              try {
+                const cache = await caches.open(SHELL_CACHE_NAME);
+                await cache.put(shellKey, clone);
+                const keys = await cache.keys();
+                if (keys.length > MAX_SHELL_CACHE_ENTRIES) {
+                  for (let i = 0; i < keys.length - MAX_SHELL_CACHE_ENTRIES; i++) {
+                    await cache.delete(keys[i]);
+                  }
+                }
+              } catch {}
+            })());
+          }
+        }
+        return withIsolationHeaders(response);
+      } catch (networkErr) {
+        try {
+          if (await caches.has(SHELL_CACHE_NAME)) {
+            const cache = await caches.open(SHELL_CACHE_NAME);
+            const cached =
+              (await cache.match(shellKey)) ||
+              (url.pathname.endsWith("/") ? await cache.match(`${shellKey}index.html`) : undefined);
+            if (cached) return withIsolationHeaders(cached);
+          }
+        } catch {}
+        throw networkErr;
+      }
+    })());
+    return;
+  }
 
   // Single unified response owner so cached hashed worker scripts STILL receive COOP/COEP!
   event.respondWith((async () => {

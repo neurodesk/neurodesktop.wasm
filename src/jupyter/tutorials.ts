@@ -96,24 +96,49 @@ export const TUTORIALS: TutorialSpec[] = [
 ];
 
 /**
- * Writes the selected tutorial notebook into `/data/tutorials/<filename>` (or
- * `/data/neurodesk_tutorials/` if a local folder named `tutorials` is mounted).
- * If the tutorial already exists, preserves user edits and returns its path unchanged.
- * Notebook cell bodies are lazy-loaded from `./tutorials-data.ts` to keep initial JS small.
+ * Picks a writable in-memory tutorials directory under `/data` that NEVER collides
+ * with any mounted host folder (even if both `tutorials` and `neurodesk_tutorials`
+ * are mounted).
+ */
+export function resolveMemoryTutorialsDir(workspace: Workspace): string {
+  const isMountedOrBlocked = (name: string): boolean => {
+    if (workspace.folders.has(name) || workspace.mountedRootFor(name) !== undefined) return true;
+    // Also skip if a regular file (not directory) occupies this top-level name in memory.
+    const st = workspace.memory.stat(`/${name}`);
+    return Boolean(st && st.type !== "dir");
+  };
+  if (!isMountedOrBlocked("tutorials")) return "tutorials";
+  if (!isMountedOrBlocked("neurodesk_tutorials")) return "neurodesk_tutorials";
+  for (let i = 2; i <= 100; i++) {
+    const candidate = `neurodesk_tutorials_${i}`;
+    if (!isMountedOrBlocked(candidate)) return candidate;
+  }
+  throw new Error("Could not find an unmounted memory directory for Neurodesk tutorials.");
+}
+
+/**
+ * Writes the selected tutorial notebook into a non-mounted memory directory under
+ * `/data` (default `/data/tutorials/<filename>`).
+ * Preloads the notebook generator BEFORE checking existence and commits via
+ * `commitStagedMemoryFiles` with `{ existed: false }` preconditions so it NEVER
+ * writes into a mounted host folder or overwrites a concurrently created notebook.
  */
 export async function installTutorialNotebook(workspace: Workspace, id: string): Promise<string> {
   const spec = TUTORIALS.find((t) => t.id === id);
   if (!spec) throw new Error(`Unknown tutorial: ${id}`);
-  const dir = workspace.folders.has("tutorials") ? "neurodesk_tutorials" : "tutorials";
-  if (!(await workspace.exists(dir))) {
-    await workspace.mkdir(dir);
-  }
-  const dest = `${dir}/${spec.filename}`;
-  if (await workspace.exists(dest)) {
-    return dest;
-  }
   const { tutorialNotebook } = await import("./tutorials-data.ts");
   const nb = tutorialNotebook(spec.id);
-  await workspace.write(dest, new TextEncoder().encode(JSON.stringify(nb, null, 2)));
+  const bytes = new TextEncoder().encode(JSON.stringify(nb, null, 2));
+
+  // Synchronous check + atomic memory-only commit with absent-file precondition.
+  const dir = resolveMemoryTutorialsDir(workspace);
+  const dest = `${dir}/${spec.filename}`;
+  if (workspace.memory.stat(`/${dest}`)) {
+    return dest;
+  }
+  workspace.commitStagedMemoryFiles(
+    new Map([[dest, bytes]]),
+    new Map([[dest, { existed: false }]]),
+  );
   return dest;
 }

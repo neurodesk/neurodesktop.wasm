@@ -8,6 +8,7 @@ from __future__ import annotations
 import gzip
 import json
 import struct
+import zipfile
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -252,14 +253,26 @@ def test_41_wave_ad_all_tracks(smoke: SmokeSession, tmp_path: Path) -> None:
             }""",
             timeout=20000,
         )
-        # Export a session bundle from Full Desktop and verify the downloaded ZIP contains tutorials
+        # Export a session bundle from Full Desktop and inspect ZIP manifest + tutorial entries
         with dpage.expect_download(timeout=20000) as dl_info:
             dpage.locator("#desktop-export-session").click()
         dl_path = tmp_path / dl_info.value.suggested_filename
         dl_info.value.save_as(str(dl_path))
         assert dl_path.name.endswith(".neurodesk-session.zip")
-        assert dl_path.stat().st_size > 500
-        print("  ✓ Track 2 & 4 (Full Desktop): Session bundle export + Offline readiness verified", flush=True)
+        with zipfile.ZipFile(dl_path, "r") as zf:
+            names = set(zf.namelist())
+            assert "neurodesk-session.json" in names
+            manifest = json.loads(zf.read("neurodesk-session.json").decode("utf-8"))
+            assert manifest["sourceView"] == "desktop"
+            assert len(manifest["files"]) >= 12
+        # Re-import into Full Desktop -> conflict dialog appears -> Cancel keeps workspace intact
+        dpage.locator("#desktop-import-session-input").set_input_files(str(dl_path))
+        ask_dialog = dpage.locator("dialog.ask[open]").first
+        ask_dialog.wait_for(state="visible", timeout=10000)
+        assert "conflict" in (ask_dialog.text_content() or "").lower()
+        ask_dialog.get_by_role("button", name="Cancel").click()
+        ask_dialog.wait_for(state="hidden", timeout=10000)
+        print("  ✓ Track 2 & 4 (Full Desktop): Session bundle ZIP verified + conflict cancel + Offline readiness verified", flush=True)
     finally:
         close_context_safely(ctx_desk)
 

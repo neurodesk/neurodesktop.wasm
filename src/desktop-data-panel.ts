@@ -2,6 +2,7 @@ import type { Fs } from "unkernel";
 import { formatSize, type Workspace } from "./app/files.ts";
 import { mountLocalFoldersPanel } from "./app/local-folders-panel.ts";
 import { ask } from "./app/ui.ts";
+import type { DiskCache } from "./cvmfs/cache.ts";
 import { errorText } from "./desktop-shell.ts";
 import type { LocalMountsLike, MountableRuntime } from "./storage/local-mount-types.ts";
 import { isOpfsSupported, type OpfsPersistence } from "./storage/opfs.ts";
@@ -78,6 +79,7 @@ export interface DesktopDataPanelOptions {
   opfs: OpfsPersistence;
   localMounts: LocalMountsLike;
   isDataMountFailed: () => boolean;
+  getActiveDiskCache?: () => Promise<DiskCache | undefined>;
   appendLog: (message: string) => void;
   reload?: () => void;
 }
@@ -433,6 +435,7 @@ export function mountDesktopDataPanel(options: DesktopDataPanelOptions): Desktop
       const res = await importSessionBundleZip(workspace, bytes, {
         conflictPolicy: policy,
         expectedPreview: preview,
+        canWrite: () => !opfs.isReadOnly() && !isDataMountFailed(),
       });
       const pins = [...new Set(res.pinnedContainers.map((p) => p.container))];
       const msg = `Imported ${res.written.length} file(s)${res.skipped.length ? `, skipped ${res.skipped.length}` : ""}${res.blocked.length ? `, blocked ${res.blocked.length}` : ""}${pins.length ? ` · pins: ${pins.join(", ")}` : ""}.`;
@@ -452,11 +455,12 @@ export function mountDesktopDataPanel(options: DesktopDataPanelOptions): Desktop
 
   async function renderDesktopOfflineReadiness(): Promise<void> {
     if (!offlinePanelEl || !offlineListEl) return;
-    const [{ inspectOfflineReadiness }, { repository }] = await Promise.all([
+    const [{ inspectOfflineReadiness }, { repository }, activeCache] = await Promise.all([
       import("./storage/offline-readiness.ts"),
       import("./repository.ts"),
+      options.getActiveDiskCache ? options.getActiveDiskCache().catch(() => undefined) : Promise.resolve(undefined),
     ]);
-    const report = await inspectOfflineReadiness({ workspace, opfs, repository });
+    const report = await inspectOfflineReadiness({ workspace, opfs, repository, activeCache });
     if (disposed) return;
     offlinePanelEl.hidden = false;
     offlineListEl.replaceChildren();
@@ -494,11 +498,12 @@ export function mountDesktopDataPanel(options: DesktopDataPanelOptions): Desktop
     }
     prepareOfflineBtn.disabled = true;
     void (async () => {
-      const [{ prepareOfflineWorkspace }, { repository }] = await Promise.all([
+      const [{ prepareOfflineWorkspace }, { repository }, activeCache] = await Promise.all([
         import("./storage/offline-readiness.ts"),
         import("./repository.ts"),
+        options.getActiveDiskCache ? options.getActiveDiskCache().catch(() => undefined) : Promise.resolve(undefined),
       ]);
-      const res = await prepareOfflineWorkspace({ workspace, opfs, repository });
+      const res = await prepareOfflineWorkspace({ workspace, opfs, repository, activeCache });
       await renderDesktopOfflineReadiness();
       if (usageDetails?.open) await refreshUsage();
       const msg = `Offline workshop prepared: installed ${res.installedPaths.length} tutorial(s)${res.skippedCount ? `, kept ${res.skippedCount} existing` : ""}${res.storagePersisted ? " · persistent storage granted" : ""}.`;

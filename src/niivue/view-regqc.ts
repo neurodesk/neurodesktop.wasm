@@ -2,12 +2,15 @@
  * Registration QC bar (`nv-regqc-bar`), 3D clip-plane controls, and Zero-VM Brain Mask
  * fast path for NiiVue:
  * - Overlay comparison modes when >= 2 volumes are loaded:
- *     - Blend (default, restores original overlay voxels & opacity)
- *     - Wipe (non-destructive horizontal curtain split slider along X)
- *     - Checkerboard (non-destructive 3D tile grid: 4x4, 8x8, or 16x16)
+ *     - Blend (default)
+ *     - Wipe (render-only WebGL2 horizontal curtain split along X — NEVER mutates `vol.img`)
+ *     - Checkerboard (render-only WebGL2 3D tile grid: 4x4, 8x8, or 16x16 — NEVER mutates `vol.img`)
  *     - Blink (periodic opacity toggle on the active overlay)
- * - 3D Clip-Plane toggle + depth/azimuth/elevation sliders (persisted in `.niivue.json`)
- * - Zero-VM Brain Mask button (Otsu + 3D LCC + interior hole fill -> overlays mask)
+ * - 3D Clip-Plane toggle + depth/azimuth/elevation sliders, synchronized bidirectionally with
+ *   NiiVue's native 3D drag/hotkeys (`scene.clipPlaneDepthAziElevs` / `onClipPlaneChange`)
+ *   and persisted in `.niivue.json` bookmarks.
+ * - Zero-VM Brain Mask button (Otsu + 3D LCC + interior hole fill -> saves & overlays mask
+ *   only if the originating scene is still active).
  */
 import type { Niivue } from "@niivue/niivue";
 import type { NiiVueVolumeLike } from "./analysis.ts";
@@ -34,82 +37,137 @@ export function normalizeClipPlane(raw: unknown): ClipPlaneTuple | undefined {
   return [depth, azimuth, elevation];
 }
 
-/**
- * Non-destructively writes a horizontal wipe (curtain) mask of `src` into `dst`:
- * voxels with `x < round(nx * fraction)` are zeroed; voxels with `x >= splitX` copy `src`.
- */
-export function applyWipeMaskToBuffer(
-  src: ArrayLike<number>,
-  dst: { [index: number]: number; length: number },
-  nx: number,
-  ny: number,
-  nz: number,
-  fraction: number,
-): void {
-  const clamped = Math.max(0, Math.min(1, Number.isFinite(fraction) ? fraction : 0.5));
-  const splitX = Math.round(nx * clamped);
-  const nVox3D = nx * ny * nz;
-  const frames = Math.max(1, Math.floor(Math.min(src.length, dst.length) / nVox3D));
-  const strideZ = nx * ny;
-  for (let f = 0; f < frames; f++) {
-    const fOff = f * nVox3D;
-    for (let z = 0; z < nz; z++) {
-      const zOff = fOff + z * strideZ;
-      for (let y = 0; y < ny; y++) {
-        const rowOff = zOff + y * nx;
-        for (let x = 0; x < nx; x++) {
-          dst[rowOff + x] = x < splitX ? 0 : src[rowOff + x];
-        }
-      }
-    }
-  }
+export interface ScissorRect {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
 }
 
 /**
- * Non-destructively writes a 3D checkerboard mask of `src` into `dst` with `tiles` cells per axis:
- * even parity tiles copy `src`; odd parity tiles are zeroed to reveal the underlying reference volume.
+ * Pure geometry helper computing the RGBA texture rectangles to clear to alpha=0
+ * on slice `z` for render-only Wipe or 3D Checkerboard Registration QC.
+ * Works purely in rendered RGBA8 texture space, so underlying voxel arrays (`vol.img`),
+ * `scl_inter`, signed display ranges, and concurrent cluster/ROI analyses are never touched.
  */
-export function applyCheckerboardMaskToBuffer(
-  src: ArrayLike<number>,
-  dst: { [index: number]: number; length: number },
+export function computeRegQcHiddenRects(
+  mode: "wipe" | "checkerboard",
   nx: number,
   ny: number,
   nz: number,
-  tiles: number,
-): void {
-  const k = Math.max(2, Math.min(32, Math.trunc(tiles)));
-  const cellX = Math.max(1, nx / k);
-  const cellY = Math.max(1, ny / k);
+  z: number,
+  opts: { wipeFraction?: number; checkerTiles?: number } = {},
+): ScissorRect[] {
+  if (nx <= 0 || ny <= 0 || nz <= 0 || z < 0 || z >= nz) return [];
+  if (mode === "wipe") {
+    const frac = Math.max(0, Math.min(1, Number.isFinite(opts.wipeFraction) ? opts.wipeFraction! : 0.5));
+    const splitX = Math.round(nx * frac);
+    return splitX > 0 ? [{ x: 0, y: 0, w: splitX, h: ny }] : [];
+  }
+  const k = Math.max(2, Math.min(32, Math.trunc(opts.checkerTiles ?? 8)));
   const cellZ = Math.max(1, nz / k);
-  const nVox3D = nx * ny * nz;
-  const frames = Math.max(1, Math.floor(Math.min(src.length, dst.length) / nVox3D));
-  const strideZ = nx * ny;
-  for (let f = 0; f < frames; f++) {
-    const fOff = f * nVox3D;
+  const cz = Math.floor(z / cellZ);
+  const rects: ScissorRect[] = [];
+  for (let cy = 0; cy < k; cy++) {
+    const y0 = Math.floor((cy * ny) / k);
+    const y1 = Math.floor(((cy + 1) * ny) / k);
+    const h = y1 - y0;
+    if (h <= 0) continue;
+    for (let cx = 0; cx < k; cx++) {
+      if (((cx + cy + cz) & 1) === 0) continue;
+      const x0 = Math.floor((cx * nx) / k);
+      const x1 = Math.floor(((cx + 1) * nx) / k);
+      const w = x1 - x0;
+      if (w > 0) rects.push({ x: x0, y: y0, w, h });
+    }
+  }
+  return rects;
+}
+
+/**
+ * Applies a render-only alpha=0 mask directly onto NiiVue's WebGL2 `overlayTexture`
+ * (`RGBA8` 3D texture) using temporary FBO layer clears with `SCISSOR_TEST`.
+ * Restores all WebGL state (`FRAMEBUFFER`, `SCISSOR_TEST`, `SCISSOR_BOX`, `VIEWPORT`,
+ * `COLOR_CLEAR_VALUE`) before returning.
+ */
+export function applyRenderOnlyOverlayTextureMask(
+  nv: unknown,
+  mode: "wipe" | "checkerboard",
+  opts: { wipeFraction: number; checkerTiles: number },
+): boolean {
+  const internal = nv as {
+    gl?: WebGL2RenderingContext;
+    overlayTexture?: WebGLTexture | null;
+    back?: { dims?: ArrayLike<number> } | null;
+  };
+  const gl = internal.gl;
+  const tex = internal.overlayTexture;
+  const dims = internal.back?.dims;
+  if (!gl || typeof gl.framebufferTextureLayer !== "function" || !tex || !dims) {
+    return false;
+  }
+  const nx = Math.floor(dims[1] ?? 0);
+  const ny = Math.floor(dims[2] ?? 0);
+  const nz = Math.floor(dims[3] ?? 0);
+  if (nx <= 0 || ny <= 0 || nz <= 0) return false;
+
+  const fb = gl.createFramebuffer();
+  if (!fb) return false;
+
+  const prevFbo = gl.getParameter(gl.FRAMEBUFFER_BINDING) as WebGLFramebuffer | null;
+  const prevScissorEnabled = gl.isEnabled(gl.SCISSOR_TEST);
+  const prevScissorBox = gl.getParameter(gl.SCISSOR_BOX) as Int32Array | null;
+  const prevViewport = gl.getParameter(gl.VIEWPORT) as Int32Array | null;
+  const prevClear = gl.getParameter(gl.COLOR_CLEAR_VALUE) as Float32Array | null;
+
+  try {
+    gl.bindFramebuffer(gl.FRAMEBUFFER, fb);
+    gl.viewport(0, 0, nx, ny);
+    gl.enable(gl.SCISSOR_TEST);
+    gl.clearColor(0, 0, 0, 0);
+
     for (let z = 0; z < nz; z++) {
-      const zOff = fOff + z * strideZ;
-      const cz = Math.floor(z / cellZ);
-      for (let y = 0; y < ny; y++) {
-        const rowOff = zOff + y * nx;
-        const cy = Math.floor(y / cellY);
-        for (let x = 0; x < nx; x++) {
-          const cx = Math.floor(x / cellX);
-          dst[rowOff + x] = ((cx + cy + cz) & 1) === 0 ? src[rowOff + x] : 0;
-        }
+      const rects = computeRegQcHiddenRects(mode, nx, ny, nz, z, opts);
+      if (rects.length === 0) continue;
+      gl.framebufferTextureLayer(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, tex, 0, z);
+      for (const r of rects) {
+        gl.scissor(r.x, r.y, r.w, r.h);
+        gl.clear(gl.COLOR_BUFFER_BIT);
       }
     }
+    return true;
+  } catch {
+    return false;
+  } finally {
+    gl.bindFramebuffer(gl.FRAMEBUFFER, prevFbo);
+    if (prevClear && prevClear.length >= 4) {
+      gl.clearColor(prevClear[0], prevClear[1], prevClear[2], prevClear[3]);
+    }
+    if (prevScissorBox && prevScissorBox.length >= 4) {
+      gl.scissor(prevScissorBox[0], prevScissorBox[1], prevScissorBox[2], prevScissorBox[3]);
+    }
+    if (!prevScissorEnabled) {
+      gl.disable(gl.SCISSOR_TEST);
+    }
+    if (prevViewport && prevViewport.length >= 4) {
+      gl.viewport(prevViewport[0], prevViewport[1], prevViewport[2], prevViewport[3]);
+    }
+    gl.deleteFramebuffer(fb);
   }
 }
 
-interface OverlayBackup {
-  volumeId: string;
-  volRef: NiiVueVolumeLike & { id: string; opacity?: number };
-  origImg: Float32Array | Float64Array | Int16Array | Uint8Array | Uint16Array | Int32Array | Uint32Array | Int8Array;
-  origOpacity: number;
+function parseFiniteInput(raw: string, fallback: number): number {
+  if (raw.trim() === "") return fallback;
+  const num = Number(raw);
+  return Number.isFinite(num) ? num : fallback;
 }
 
 export interface RegQcSectionDeps {
-  nv: Pick<Niivue, "volumes" | "setOpacity" | "updateGLVolume" | "setClipPlane">;
+  nv: Pick<Niivue, "volumes" | "setOpacity" | "updateGLVolume" | "setClipPlane"> & {
+    scene?: { clipPlaneDepthAziElevs?: number[][] };
+    onVolumeUpdated?: () => void;
+    onClipPlaneChange?: (clipPlane: number[]) => void;
+  };
   io: NiivueHostIO;
   dom: Pick<NiivueDomRefs, "bannerEl">;
   state: NiivueViewState;
@@ -125,8 +183,35 @@ export function createRegQcSection(deps: RegQcSectionDeps) {
   let checkerTiles = 8;
   let blinkTimer: number | undefined;
   let blinkVisible = true;
-  let backup: OverlayBackup | undefined;
+  let blinkTarget: { volumeId: string; origOpacity: number } | undefined;
   let clipPlane: ClipPlaneTuple | undefined;
+
+  // Hook into NiiVue's `onVolumeUpdated` lifecycle (runs right after `refreshLayers` builds
+  // `overlayTexture` and right before `drawScene()`) so render-only Wipe/Checkerboard masks
+  // survive colormap/window changes without ever mutating `vol.img`.
+  const prevOnVolumeUpdated = nv.onVolumeUpdated;
+  nv.onVolumeUpdated = () => {
+    prevOnVolumeUpdated?.();
+    if (!state.disposed && state.ready && nv.volumes.length >= 2 && (mode === "wipe" || mode === "checkerboard")) {
+      applyRenderOnlyOverlayTextureMask(nv, mode, { wipeFraction, checkerTiles });
+    }
+  };
+
+  // Sync native NiiVue 3D clip-plane drag / hotkeys back into our controls & bookmark state.
+  const prevOnClipPlaneChange = nv.onClipPlaneChange;
+  const readRendererClipPlane = (): ClipPlaneTuple | undefined => {
+    const raw = nv.scene?.clipPlaneDepthAziElevs?.[0];
+    if (raw) return normalizeClipPlane(raw);
+    return clipPlane ? ([...clipPlane] as ClipPlaneTuple) : undefined;
+  };
+
+  nv.onClipPlaneChange = (cp: number[]) => {
+    prevOnClipPlaneChange?.(cp);
+    if (state.disposed) return;
+    const live = readRendererClipPlane();
+    clipPlane = live;
+    syncUi();
+  };
 
   const bar = document.createElement("div");
   bar.className = "nv-toolbar nv-regqc-bar";
@@ -145,7 +230,7 @@ export function createRegQcSection(deps: RegQcSectionDeps) {
   const modeSelect = document.createElement("select");
   modeSelect.className = "nv-select";
   modeSelect.setAttribute("aria-label", "Registration QC comparison mode");
-  modeSelect.title = "Non-destructive overlay comparison mode (requires >= 2 volumes)";
+  modeSelect.title = "Render-only overlay comparison mode (requires >= 2 volumes; never alters voxel data)";
   modeSelect.dataset.testid = "nv-regqc-mode";
   for (const [val, text] of [
     ["blend", "Blend"],
@@ -242,33 +327,23 @@ export function createRegQcSection(deps: RegQcSectionDeps) {
 
   bar.append(compareWrap, clipWrap, maskBtn);
 
-  function stopBlinkTimer(): void {
+  function stopBlink(restoreOpacity = true): void {
     if (blinkTimer !== undefined) {
       window.clearInterval(blinkTimer);
       blinkTimer = undefined;
     }
     blinkVisible = true;
-  }
-
-  function restoreOverlayBackup(refreshGl = true): void {
-    stopBlinkTimer();
-    if (!backup) return;
-    const target = backup;
-    backup = undefined;
-    try {
-      const img = target.volRef.img as { set?: (arr: ArrayLike<number>) => void } | undefined;
-      if (img?.set && target.origImg.length === target.volRef.img?.length) {
-        img.set(target.origImg);
-      }
+    const target = blinkTarget;
+    blinkTarget = undefined;
+    if (restoreOpacity && target && !state.disposed && state.ready) {
       const liveIdx = nv.volumes.findIndex((v) => v.id === target.volumeId);
       if (liveIdx >= 0) {
-        nv.setOpacity(liveIdx, target.origOpacity);
+        try {
+          nv.setOpacity(liveIdx, target.origOpacity);
+        } catch {
+          // Best-effort opacity restore
+        }
       }
-      if (refreshGl && !state.disposed && state.ready) {
-        nv.updateGLVolume();
-      }
-    } catch {
-      // Best-effort non-destructive restore
     }
   }
 
@@ -280,87 +355,62 @@ export function createRegQcSection(deps: RegQcSectionDeps) {
     return 1;
   }
 
-  function ensureOverlayBackup(overlayIdx: number): OverlayBackup | undefined {
-    const rawVol = nv.volumes[overlayIdx] as unknown as (NiiVueVolumeLike & { id: string; opacity?: number }) | undefined;
-    if (!rawVol || !rawVol.img) return undefined;
-    if (backup && backup.volumeId === rawVol.id && backup.volRef === rawVol) {
-      return backup;
-    }
-    restoreOverlayBackup(false);
-    const sliceFn = (rawVol.img as { slice?: () => OverlayBackup["origImg"] }).slice;
-    if (typeof sliceFn !== "function") return undefined;
-    const origImg = sliceFn.call(rawVol.img);
-    backup = {
-      volumeId: rawVol.id,
-      volRef: rawVol,
-      origImg,
-      origOpacity: typeof rawVol.opacity === "number" && Number.isFinite(rawVol.opacity) ? rawVol.opacity : 0.65,
-    };
-    return backup;
-  }
-
   function applyComparison(): void {
     if (state.disposed || !state.ready) return;
+    stopBlink(true);
     const idx = targetOverlayIndex();
     if (idx < 1 || mode === "blend") {
-      restoreOverlayBackup(true);
+      try {
+        nv.updateGLVolume();
+      } catch {
+        // Ignore if GL context is unavailable
+      }
       syncUi();
       return;
     }
-
-    const bk = ensureOverlayBackup(idx);
-    if (!bk || !bk.volRef.img || !bk.volRef.hdr?.dims) {
-      mode = "blend";
-      syncUi();
-      return;
-    }
-
-    stopBlinkTimer();
 
     if (mode === "blink") {
-      // Restore full unmasked pixels first, then alternate opacity
-      const img = bk.volRef.img as { set?: (arr: ArrayLike<number>) => void };
-      if (img.set) img.set(bk.origImg);
-      nv.setOpacity(idx, bk.origOpacity);
-      nv.updateGLVolume();
+      const vol = nv.volumes[idx] as unknown as { id: string; opacity?: number } | undefined;
+      if (!vol) {
+        mode = "blend";
+        syncUi();
+        return;
+      }
+      const origOpacity = typeof vol.opacity === "number" && Number.isFinite(vol.opacity) ? vol.opacity : 0.65;
+      blinkTarget = { volumeId: vol.id, origOpacity };
+      try {
+        nv.updateGLVolume();
+        nv.setOpacity(idx, origOpacity);
+      } catch {}
       blinkVisible = true;
       blinkTimer = window.setInterval(() => {
-        if (state.disposed || !state.ready || mode !== "blink") {
-          stopBlinkTimer();
+        if (state.disposed || !state.ready || mode !== "blink" || !blinkTarget) {
+          stopBlink(true);
           return;
         }
-        const liveIdx = nv.volumes.findIndex((v) => v.id === bk.volumeId);
+        const liveIdx = nv.volumes.findIndex((v) => v.id === blinkTarget!.volumeId);
         if (liveIdx < 1) {
-          restoreOverlayBackup(true);
+          stopBlink(false);
           mode = "blend";
           syncUi();
           return;
         }
         blinkVisible = !blinkVisible;
-        nv.setOpacity(liveIdx, blinkVisible ? bk.origOpacity : 0);
+        try {
+          nv.setOpacity(liveIdx, blinkVisible ? blinkTarget.origOpacity : 0);
+        } catch {}
       }, 650);
       syncUi();
       return;
     }
 
-    const nx = Math.floor(bk.volRef.hdr.dims[1] ?? 0);
-    const ny = Math.floor(bk.volRef.hdr.dims[2] ?? 0);
-    const nz = Math.floor(bk.volRef.hdr.dims[3] ?? 0);
-    if (nx <= 0 || ny <= 0 || nz <= 0) {
-      restoreOverlayBackup(true);
-      mode = "blend";
-      syncUi();
-      return;
+    // Wipe / Checkerboard: trigger updateGLVolume(), which invokes our onVolumeUpdated hook
+    // to apply the render-only alpha=0 mask to overlayTexture right before drawScene().
+    try {
+      nv.updateGLVolume();
+    } catch {
+      // Ignore if GL context is unavailable
     }
-
-    const dst = bk.volRef.img as unknown as { [index: number]: number; length: number };
-    if (mode === "wipe") {
-      applyWipeMaskToBuffer(bk.origImg, dst, nx, ny, nz, wipeFraction);
-    } else if (mode === "checkerboard") {
-      applyCheckerboardMaskToBuffer(bk.origImg, dst, nx, ny, nz, checkerTiles);
-    }
-    nv.setOpacity(idx, Math.max(bk.origOpacity, 0.85));
-    nv.updateGLVolume();
     syncUi();
   }
 
@@ -394,7 +444,7 @@ export function createRegQcSection(deps: RegQcSectionDeps) {
     const hasVolumes = nv.volumes.length > 0;
     const hasOverlay = nv.volumes.length >= 2;
     if (!hasOverlay && mode !== "blend") {
-      restoreOverlayBackup(false);
+      stopBlink(false);
       mode = "blend";
     }
     bar.hidden = !hasVolumes;
@@ -405,14 +455,15 @@ export function createRegQcSection(deps: RegQcSectionDeps) {
     checkerSelect.hidden = !hasOverlay || mode !== "checkerboard";
     checkerSelect.value = String(checkerTiles);
 
-    const clipOn = Boolean(clipPlane);
+    const activeClip = readRendererClipPlane();
+    const clipOn = Boolean(activeClip);
     clipBtn.classList.toggle("nv-btn-active", clipOn);
     clipBtn.setAttribute("aria-pressed", String(clipOn));
     clipControls.hidden = !clipOn;
-    if (clipPlane) {
-      depthCtl.inp.value = String(clipPlane[0]);
-      aziCtl.inp.value = String(clipPlane[1]);
-      elevCtl.inp.value = String(clipPlane[2]);
+    if (activeClip) {
+      depthCtl.inp.value = String(activeClip[0]);
+      aziCtl.inp.value = String(activeClip[1]);
+      elevCtl.inp.value = String(activeClip[2]);
     }
     maskBtn.disabled = !hasVolumes || !io.writeFile;
   }
@@ -420,16 +471,12 @@ export function createRegQcSection(deps: RegQcSectionDeps) {
   async function runBrainMask(opts?: { addAsOverlay?: boolean }): Promise<BrainMaskSaveResult> {
     if (state.disposed || !state.ready) throw new Error("Viewer is not ready.");
     if (!nv.volumes.length) throw new Error("Load a 3D neuroimaging volume first.");
-    // Ensure non-destructive restore before reading volume voxels
-    const prevMode = mode;
-    if (prevMode !== "blend") {
-      restoreOverlayBackup(false);
-    }
     const vol = nv.volumes[0] as unknown as NiiVueVolumeLike & {
       id: string;
       name?: string;
       hdr?: NiiVueVolumeLike["hdr"] & { qform_code?: number; sform_code?: number };
     };
+    const sourceBgId = vol.id;
     const saved = await saveBrainMaskArtifact({
       io,
       vol,
@@ -439,24 +486,34 @@ export function createRegQcSection(deps: RegQcSectionDeps) {
       frame: state.currentFrame4D,
     });
     let addedAsOverlay = false;
-    if (opts?.addAsOverlay !== false && !state.disposed && state.ready) {
+    // Only attach the generated mask if the viewer is still showing the same source background volume.
+    if (
+      opts?.addAsOverlay !== false &&
+      !state.disposed &&
+      state.ready &&
+      nv.volumes[0]?.id === sourceBgId
+    ) {
       await deps.addOverlay({
         path: saved.maskPath,
         colormap: "green",
         opacity: 0.45,
       });
       addedAsOverlay = true;
-    } else if (prevMode !== "blend") {
-      applyComparison();
     }
-    showBanner(
-      dom,
-      state,
-      `Brain mask saved to /data/${saved.maskPath} (${saved.brainVoxels.toLocaleString()} vox · ${saved.brainVolumeMl.toFixed(1)} mL · ${saved.holesFilled} hole vox filled · zero-VM).`,
-      false,
-      4500,
-    );
-    deps.emitStateChange();
+    if (!state.disposed) {
+      const staleNote =
+        opts?.addAsOverlay !== false && !addedAsOverlay
+          ? " (scene changed during save; not overlaid)"
+          : "";
+      showBanner(
+        dom,
+        state,
+        `Brain mask saved to /data/${saved.maskPath} (${saved.brainVoxels.toLocaleString()} vox · ${saved.brainVolumeMl.toFixed(1)} mL · ${saved.holesFilled} hole vox filled · zero-VM)${staleNote}.`,
+        false,
+        4500,
+      );
+      deps.emitStateChange();
+    }
     return { ...saved, addedAsOverlay };
   }
 
@@ -464,36 +521,36 @@ export function createRegQcSection(deps: RegQcSectionDeps) {
     setComparisonMode(modeSelect.value as RegQcMode);
   });
   wipeSlider.addEventListener("input", () => {
-    wipeFraction = Number(wipeSlider.value);
+    wipeFraction = parseFiniteInput(wipeSlider.value, 0.5);
     if (mode === "wipe") {
       applyComparison();
       deps.emitStateChange();
     }
   });
   checkerSelect.addEventListener("change", () => {
-    checkerTiles = Number(checkerSelect.value);
+    checkerTiles = Math.trunc(parseFiniteInput(checkerSelect.value, 8));
     if (mode === "checkerboard") {
       applyComparison();
       deps.emitStateChange();
     }
   });
   clipBtn.addEventListener("click", () => {
-    if (clipPlane) {
+    if (readRendererClipPlane()) {
       setClipPlaneState(undefined);
     } else {
       setClipPlaneState([
-        Number(depthCtl.inp.value) || 0,
-        Number(aziCtl.inp.value) || 270,
-        Number(elevCtl.inp.value) || 0,
+        parseFiniteInput(depthCtl.inp.value, 0),
+        parseFiniteInput(aziCtl.inp.value, 270),
+        parseFiniteInput(elevCtl.inp.value, 0),
       ]);
     }
   });
   const onClipSliderInput = () => {
-    if (!clipPlane) return;
+    if (!readRendererClipPlane()) return;
     setClipPlaneState([
-      Number(depthCtl.inp.value),
-      Number(aziCtl.inp.value),
-      Number(elevCtl.inp.value),
+      parseFiniteInput(depthCtl.inp.value, 0),
+      parseFiniteInput(aziCtl.inp.value, 270),
+      parseFiniteInput(elevCtl.inp.value, 0),
     ]);
   };
   depthCtl.inp.addEventListener("input", onClipSliderInput);
@@ -516,20 +573,27 @@ export function createRegQcSection(deps: RegQcSectionDeps) {
     getMode: () => mode,
     getWipeFraction: () => wipeFraction,
     getCheckerTiles: () => checkerTiles,
-    getClipPlane: (): ClipPlaneTuple | undefined => (clipPlane ? [...clipPlane] as ClipPlaneTuple : undefined),
+    getClipPlane: (): ClipPlaneTuple | undefined => readRendererClipPlane(),
     setComparisonMode,
     setClipPlane: setClipPlaneState,
     runBrainMask,
-    restoreOverlayBackup,
     syncControls: syncUi,
     resetForSceneChange: () => {
-      restoreOverlayBackup(false);
+      const wasMasked = mode === "wipe" || mode === "checkerboard";
+      stopBlink(true);
       mode = "blend";
+      if (wasMasked && !state.disposed && state.ready) {
+        try {
+          nv.updateGLVolume();
+        } catch {}
+      }
       syncUi();
     },
     dispose: () => {
-      restoreOverlayBackup(false);
+      stopBlink(false);
       mode = "blend";
+      nv.onVolumeUpdated = prevOnVolumeUpdated;
+      nv.onClipPlaneChange = prevOnClipPlaneChange;
     },
   };
 }

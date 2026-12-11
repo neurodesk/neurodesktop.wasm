@@ -2,23 +2,44 @@
  * Offline / Air-Gapped Workshop Readiness Inspector & Preparation Service.
  *
  * Inspects all five browser-local caching layers needed for offline neuroimaging
- * workshops (App Shell/Service Worker, Pyodide runtime, built-in Tutorials 1–12,
- * OPFS `.simg` containers + CVMFS objects, and Browser-Local AI/ML weights) and
- * provides non-destructive one-click workshop preparation.
+ * workshops:
+ *   1. App Shell & Service Worker (requires controlling SW + cached launch HTML
+ *      in `neurodesk-shell-v1` + cached static shell assets)
+ *   2. Pyodide Offline Runtime (requires core `pyodide.(m)js`, `pyodide.asm.wasm`,
+ *      and `python_stdlib.zip` / `pyodide-lock.json` in `neurodesk-pyodide-runtime-*`)
+ *   3. Built-in Offline Tutorials 1–12 in non-mounted `/data` memory
+ *   4. Complete OPFS `.simg` Container Archives + CVMFS IndexedDB objects
+ *   5. Optional Browser-Local AI/ML ONNX weights
+ *
+ * `prepareOfflineWorkspace` preloads tutorial definitions before staging and commits
+ * absent files via `Workspace.commitStagedMemoryFiles` with `{ existed: false }`
+ * preconditions so it NEVER writes into mounted host folders or overwrites concurrent edits.
  */
 import { formatSize, type Workspace } from "../app/files.ts";
 import type { DiskCache } from "../cvmfs/cache.ts";
-import { installTutorialNotebook, TUTORIALS } from "../jupyter/tutorials.ts";
+import { resolveMemoryTutorialsDir, TUTORIALS } from "../jupyter/tutorials.ts";
 import {
   getStorageSummary,
+  PYODIDE_RUNTIME_CACHE_PREFIX,
   type OpfsSummaryReader,
   type StorageSummary,
 } from "./storage-summary.ts";
+
+export const SHELL_CACHE_NAME = "neurodesk-shell-v1";
 
 export interface OfflineSavedArchiveLike {
   build: string;
   complete: boolean;
   bytesOnDisk: number;
+}
+
+export interface OfflineCacheAudit {
+  /** Cached same-origin launch HTML pathnames in `neurodesk-shell-v1`. */
+  shellHtmlPaths: string[];
+  /** True when the current document's launch HTML (or at least one shell HTML outside browsers) is cached. */
+  currentShellCached: boolean;
+  /** True only when all core Pyodide runtime assets (bootstrap JS + asm.wasm + stdlib/lock) are cached. */
+  pyodideCoreComplete: boolean;
 }
 
 export type OfflineCheckStatus = "ready" | "partial" | "missing";
@@ -57,6 +78,8 @@ export interface OfflineReadinessDeps {
   hasServiceWorkerController?: () => boolean;
   /** Optional seam for unit tests. */
   isOnline?: () => boolean;
+  /** Optional seam for unit tests inspecting CacheStorage HTML shells & Pyodide core files. */
+  inspectCaches?: () => Promise<OfflineCacheAudit>;
 }
 
 function defaultHasSwController(): boolean {
@@ -78,35 +101,115 @@ async function defaultListSavedArchives(): Promise<OfflineSavedArchiveLike[]> {
   }
 }
 
+/** Verifies whether `urls` contain the required core Pyodide runtime artifacts. */
+export function hasCompletePyodideCoreFiles(urls: readonly string[]): boolean {
+  let hasBootstrapJs = false;
+  let hasWasm = false;
+  let hasStdlibOrLock = false;
+  for (const raw of urls) {
+    const lower = raw.toLowerCase();
+    const base = lower.split("?")[0].split("/").pop() ?? "";
+    if (base === "pyodide.js" || base === "pyodide.mjs" || base === "pyodide.asm.js") {
+      hasBootstrapJs = true;
+    } else if (base === "pyodide.asm.wasm") {
+      hasWasm = true;
+    } else if (base === "python_stdlib.zip" || base === "pyodide-lock.json") {
+      hasStdlibOrLock = true;
+    }
+  }
+  return hasBootstrapJs && hasWasm && hasStdlibOrLock;
+}
+
+async function defaultInspectOfflineCaches(): Promise<OfflineCacheAudit> {
+  const shellHtmlPaths: string[] = [];
+  let currentShellCached = false;
+  let pyodideCoreComplete = false;
+
+  if (typeof caches === "undefined") {
+    return { shellHtmlPaths, currentShellCached, pyodideCoreComplete };
+  }
+
+  try {
+    if (await caches.has(SHELL_CACHE_NAME)) {
+      const shellCache = await caches.open(SHELL_CACHE_NAME);
+      const keys = await shellCache.keys();
+      for (const req of keys) {
+        try {
+          shellHtmlPaths.push(new URL(req.url).pathname);
+        } catch {
+          // Ignore malformed cache key
+        }
+      }
+    }
+    const currentPath = typeof location !== "undefined" ? location.pathname : undefined;
+    if (currentPath) {
+      currentShellCached =
+        shellHtmlPaths.includes(currentPath) ||
+        (currentPath.endsWith("/") && shellHtmlPaths.includes(`${currentPath}index.html`));
+    } else {
+      currentShellCached = shellHtmlPaths.length > 0;
+    }
+  } catch {
+    // Ignore CacheStorage probe errors
+  }
+
+  try {
+    const names = await caches.keys();
+    const pyBuckets = names.filter((n) => n.startsWith(PYODIDE_RUNTIME_CACHE_PREFIX));
+    for (const bucket of pyBuckets) {
+      const c = await caches.open(bucket);
+      const reqs = await c.keys();
+      if (hasCompletePyodideCoreFiles(reqs.map((r) => r.url))) {
+        pyodideCoreComplete = true;
+        break;
+      }
+    }
+  } catch {
+    // Ignore CacheStorage probe errors
+  }
+
+  return { shellHtmlPaths, currentShellCached, pyodideCoreComplete };
+}
+
 export async function inspectOfflineReadiness(
   deps: OfflineReadinessDeps,
 ): Promise<OfflineReadinessReport> {
-  const [summary, savedArchives] = await Promise.all([
+  const [summary, savedArchives, cacheAudit] = await Promise.all([
     deps.getSummary ? deps.getSummary() : getStorageSummary(deps.repository, deps.opfs, deps.activeCache),
     deps.listSavedArchives ? deps.listSavedArchives() : defaultListSavedArchives(),
+    deps.inspectCaches ? deps.inspectCaches() : defaultInspectOfflineCaches(),
   ]);
 
   const swControlled = (deps.hasServiceWorkerController ?? defaultHasSwController)();
   const online = (deps.isOnline ?? defaultIsOnline)();
 
-  // 1. App shell / Service Worker cache
+  // 1. App shell / Service Worker + cached launch HTML + hashed assets
+  const hasShellHtml = cacheAudit.currentShellCached;
+  const hasAssets = summary.assetCacheEntries > 0;
   const appShellStatus: OfflineCheckStatus =
-    swControlled && summary.assetCacheEntries > 0
+    swControlled && hasShellHtml && hasAssets
       ? "ready"
-      : swControlled || summary.assetCacheEntries > 0
+      : swControlled || hasShellHtml || hasAssets
         ? "partial"
         : "missing";
   const appShellDetail =
     appShellStatus === "ready"
-      ? `Service Worker active · ${summary.assetCacheEntries} cached shell asset(s) (${formatSize(summary.assetCacheBytes)})`
+      ? `Service Worker active · ${cacheAudit.shellHtmlPaths.length} launch HTML + ${summary.assetCacheEntries} shell asset(s) (${formatSize(summary.assetCacheBytes)})`
       : swControlled
-        ? "Service Worker active · shell cache warming"
-        : summary.assetCacheEntries > 0
-          ? `${summary.assetCacheEntries} cached asset(s) (${formatSize(summary.assetCacheBytes)}) · reload once to activate Service Worker`
-          : "No Service Worker or cached app shell assets yet";
+        ? hasShellHtml
+          ? "Service Worker + launch HTML cached · shell JS/WASM assets still warming"
+          : `Service Worker active (${summary.assetCacheEntries} asset(s)) · reload once while online to cache launch HTML for offline reopen`
+        : hasAssets || hasShellHtml
+          ? `${summary.assetCacheEntries} cached asset(s) · reload once to activate Service Worker`
+          : "No Service Worker, launch HTML, or cached app shell assets yet";
 
-  // 2. Pyodide runtime cache
-  const pyodideStatus: OfflineCheckStatus = summary.pyodideCacheEntries > 0 ? "ready" : "missing";
+  // 2. Pyodide runtime cache (requires bootstrap JS + pyodide.asm.wasm + stdlib/lock)
+  const pyodideStatus: OfflineCheckStatus =
+    cacheAudit.pyodideCoreComplete && summary.pyodideCacheEntries > 0
+      ? "ready"
+      : summary.pyodideCacheEntries > 0
+        ? "partial"
+        : "missing";
   const pyodideUnknown =
     summary.pyodideCacheUnknownSizeEntries > 0
       ? ` (+${summary.pyodideCacheUnknownSizeEntries} unsized)`
@@ -114,15 +217,17 @@ export async function inspectOfflineReadiness(
   const pyodideDetail =
     summary.pyodideCacheError
       ? `Cache probe error: ${summary.pyodideCacheError}`
-      : summary.pyodideCacheEntries > 0
-        ? `${summary.pyodideCacheEntries} cached file(s) (${formatSize(summary.pyodideCacheBytes)}${pyodideUnknown})`
-        : "Not cached yet — open any Python (Pyodide) notebook once while online to cache locally";
+      : pyodideStatus === "ready"
+        ? `Core runtime verified (${summary.pyodideCacheEntries} file(s), ${formatSize(summary.pyodideCacheBytes)}${pyodideUnknown})`
+        : summary.pyodideCacheEntries > 0
+          ? `${summary.pyodideCacheEntries} partial file(s) cached — run a Python (Pyodide) cell once while online to complete core runtime`
+          : "Not cached yet — open any Python (Pyodide) notebook once while online to cache locally";
 
-  // 3. Built-in Tutorials 1–12 in /data
-  const tutDir = deps.workspace.folders.has("tutorials") ? "neurodesk_tutorials" : "tutorials";
+  // 3. Built-in Tutorials 1–12 in non-mounted /data memory
+  const tutDir = resolveMemoryTutorialsDir(deps.workspace);
   let tutorialsInstalled = 0;
   for (const t of TUTORIALS) {
-    if (await deps.workspace.exists(`${tutDir}/${t.filename}`)) {
+    if (deps.workspace.memory.stat(`/${tutDir}/${t.filename}`)) {
       tutorialsInstalled += 1;
     }
   }
@@ -233,9 +338,11 @@ export interface PrepareOfflineResult {
 
 /**
  * Non-destructively prepares `/data` for an offline/air-gapped workshop:
- * - Installs any missing built-in tutorials (1–12) without overwriting existing files.
- * - Requests persistent browser storage (`navigator.storage.persist()`) when supported
- *   so caches are less likely to be evicted under disk pressure.
+ * - Preloads tutorial generators BEFORE inspecting workspace state.
+ * - Atomically commits missing built-in tutorials (1–12) into a guaranteed non-mounted
+ *   memory directory with `{ existed: false }` preconditions so mounted host folders and
+ *   concurrently created user notebooks are NEVER modified.
+ * - Requests persistent browser storage (`navigator.storage.persist()`) when supported.
  */
 export async function prepareOfflineWorkspace(
   deps: OfflineReadinessDeps,
@@ -244,19 +351,34 @@ export async function prepareOfflineWorkspace(
     throw new Error("Tab is read-only — reload to take the /data OPFS write lock before preparing offline tutorials.");
   }
 
-  const tutDir = deps.workspace.folders.has("tutorials") ? "neurodesk_tutorials" : "tutorials";
-  const installedPaths: string[] = [];
+  // Load tutorial generator BEFORE synchronous existence check + atomic commit (zero TOCTOU gap).
+  const { tutorialNotebook } = await import("../jupyter/tutorials-data.ts");
+
+  if (deps.opfs.isReadOnly()) {
+    throw new Error("Tab became read-only — reload to take the /data OPFS write lock before preparing offline tutorials.");
+  }
+
+  const encoder = new TextEncoder();
+  const tutDir = resolveMemoryTutorialsDir(deps.workspace);
+  const staged = new Map<string, Uint8Array>();
+  const preconditions = new Map<string, { existed: false }>();
   let skippedCount = 0;
 
   for (const spec of TUTORIALS) {
     const dest = `${tutDir}/${spec.filename}`;
-    if (await deps.workspace.exists(dest)) {
+    if (deps.workspace.memory.stat(`/${dest}`)) {
       skippedCount += 1;
       continue;
     }
-    const written = await installTutorialNotebook(deps.workspace, spec.id);
-    installedPaths.push(written);
+    const nb = tutorialNotebook(spec.id);
+    staged.set(dest, encoder.encode(JSON.stringify(nb, null, 2)));
+    preconditions.set(dest, { existed: false });
   }
+
+  const installedPaths =
+    staged.size > 0
+      ? deps.workspace.commitStagedMemoryFiles(staged, preconditions)
+      : [];
 
   let storagePersisted: boolean | undefined;
   if (typeof navigator !== "undefined" && navigator.storage?.persist) {

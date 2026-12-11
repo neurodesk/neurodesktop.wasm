@@ -77,7 +77,7 @@ export function computeOtsuThreshold(
 
   const bins = Math.max(16, Math.min(1024, Math.trunc(numBins)));
   const hist = new Uint32Array(bins);
-  const scale = (bins - 1) / (maxVal - minVal);
+  const scale = bins / (maxVal - minVal);
 
   for (let i = 0; i < count; i++) {
     const raw = values[offset + i];
@@ -120,7 +120,8 @@ export function computeOtsuThreshold(
   }
 
   const bestBin = bestBinCount > 0 ? bestBinSum / bestBinCount : 0;
-  const threshold = minVal + ((bestBin + 0.5) / (bins - 1)) * (maxVal - minVal);
+  // Upper boundary of bestBin so every voxel in [0..bestBin] classifies as background (<= threshold).
+  const threshold = minVal + ((bestBin + 1) / bins) * (maxVal - minVal);
   return { threshold, minVal, maxVal, finiteCount };
 }
 

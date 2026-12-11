@@ -84,6 +84,7 @@ export function initDesktopRuntime(shell: DesktopShellDeps): DesktopRuntime {
     opfs,
     localMounts,
     isDataMountFailed: () => dataMountFailed,
+    getActiveDiskCache: () => cacheManager.storage.catch(() => undefined),
     appendLog,
   });
 

@@ -249,8 +249,15 @@ export async function prepareOfflineWorkspace(ctx: StorageBridgeContext) {
     activeCache: ctx.getActiveDiskCache(),
     listSavedArchives: () => ctx.getArchiveLibrary().then((lib) => lib.listSaved()).catch(() => []),
   });
+  const touchedDirs = new Set<string>([""]);
+  const now = Date.now();
   for (const p of res.installedPaths) {
     ctx.dirMtimes.delete(p);
+    const slash = p.lastIndexOf("/");
+    if (slash > 0) touchedDirs.add(p.slice(0, slash));
+  }
+  for (const dir of touchedDirs) {
+    ctx.dirMtimes.stable(dir, now);
   }
   return res;
 }

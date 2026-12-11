@@ -407,14 +407,23 @@ function pickLocalSessionZipFile(): Promise<File | undefined> {
     input.accept = ".zip,.neurodesk-session.zip";
     input.style.display = "none";
     let settled = false;
+    let focusTimer: number | undefined;
     const finish = (file: File | undefined) => {
       if (settled) return;
       settled = true;
+      if (focusTimer !== undefined) window.clearTimeout(focusTimer);
+      window.removeEventListener("focus", onWindowFocus);
       input.remove();
       resolve(file);
     };
+    const onWindowFocus = () => {
+      // Safari / older WebKit may not emit `cancel` when a file picker is dismissed.
+      if (focusTimer !== undefined) window.clearTimeout(focusTimer);
+      focusTimer = window.setTimeout(() => finish(input.files?.[0]), 400);
+    };
     input.addEventListener("change", () => finish(input.files?.[0]), { once: true });
     input.addEventListener("cancel", () => finish(undefined), { once: true });
+    window.addEventListener("focus", onWindowFocus);
     document.body.append(input);
     input.click();
   });
@@ -494,6 +503,7 @@ export async function importVsCodeSessionBundle(deps: VsCodeStorageCommandDeps):
     const res = await importSessionBundleZip(workspace, bytes, {
       conflictPolicy: policy,
       expectedPreview: preview,
+      canWrite: () => !opfs.isReadOnly(),
     });
     files.touched();
     const pins = [...new Set(res.pinnedContainers.map((p) => p.container))];

@@ -101,11 +101,13 @@ export const neurodeskAiToolsPlugin: JupyterFrontEndPlugin<void> = {
         supportsHeaders: false,
         supportsToolCalling: true,
         description:
-          "In-browser ONNX LLM via WebGPU/WASM (self-hosted Transformers.js). Prompts and clinical data never leave your browser; weights cache locally and tool calls follow the same approval policy as Ollama and cloud models.",
+          "In-browser ONNX LLM via WebGPU/WASM (self-hosted Transformers.js). Prompts and clinical data never leave your browser; weights cache locally, remote HTTP MCP tools are excluded for zero egress, and local tool calls obey the same approval policy.",
         factory: (options) =>
-          createBrowserLocalLanguageModel(options.model || BROWSER_LOCAL_MODELS[0]) as ReturnType<
-            IProviderRegistry["createChatModel"]
-          > & object,
+          createBrowserLocalLanguageModel(options.model || BROWSER_LOCAL_MODELS[0], {
+            // Restrict local-model tool calling strictly to browser-local IToolRegistry tools,
+            // excluding any configured remote HTTP MCP server tools to preserve zero egress.
+            allowedLocalToolNames: () => new Set(Object.keys(toolRegistry?.tools ?? {})),
+          }) as ReturnType<IProviderRegistry["createChatModel"]> & object,
       });
 
       const statusBadge = new Widget();

@@ -555,33 +555,38 @@ export function mountStorageAndDiagnosticsPanel(host: StoragePanelHost): Storage
         const offlineStatusEl = document.querySelector<HTMLElement>("#storage-offline-status");
         const offlineListEl = document.querySelector<HTMLElement>("#storage-offline-list");
         if (offlineStatusEl && offlineListEl) {
-          const { inspectOfflineReadiness } = await import("../storage/offline-readiness.ts");
-          const offlineReport = await inspectOfflineReadiness({
-            workspace,
-            opfs,
-            repository,
-            activeCache: host.getActiveDiskCache(),
-            getSummary: async () => info,
-            listSavedArchives: async () => saved,
-          });
-          if (refreshGen !== storageRefreshGen) return;
-          offlineStatusEl.textContent = `${offlineReport.overall.toUpperCase()} · ${offlineReport.tutorialsInstalled}/${offlineReport.tutorialsTotal} tutorials`;
-          offlineListEl.replaceChildren();
-          for (const check of offlineReport.checks) {
-            const row = document.createElement("div");
-            row.className = "storage-saved-row";
-            row.dataset.testid = `storage-offline-${check.id}`;
-            const badge = check.status === "ready" ? "✓" : check.status === "partial" ? "◐" : "○";
-            const infoSpan = document.createElement("div");
-            infoSpan.className = "storage-saved-info";
-            const strong = document.createElement("strong");
-            strong.textContent = `${badge} ${check.label}`;
-            const detail = document.createElement("span");
-            detail.className = "muted";
-            detail.textContent = ` · ${check.detail}`;
-            infoSpan.append(strong, detail);
-            row.append(infoSpan);
-            offlineListEl.append(row);
+          try {
+            const { inspectOfflineReadiness } = await import("../storage/offline-readiness.ts");
+            const offlineReport = await inspectOfflineReadiness({
+              workspace,
+              opfs,
+              repository,
+              activeCache: host.getActiveDiskCache(),
+              getSummary: async () => info,
+              listSavedArchives: async () => saved,
+            });
+            if (refreshGen !== storageRefreshGen) return;
+            offlineStatusEl.textContent = `${offlineReport.overall.toUpperCase()} · ${offlineReport.tutorialsInstalled}/${offlineReport.tutorialsTotal} tutorials`;
+            offlineListEl.replaceChildren();
+            for (const check of offlineReport.checks) {
+              const row = document.createElement("div");
+              row.className = "storage-saved-row";
+              row.dataset.testid = `storage-offline-${check.id}`;
+              const badge = check.status === "ready" ? "✓" : check.status === "partial" ? "◐" : "○";
+              const infoSpan = document.createElement("div");
+              infoSpan.className = "storage-saved-info";
+              const strong = document.createElement("strong");
+              strong.textContent = `${badge} ${check.label}`;
+              const detail = document.createElement("span");
+              detail.className = "muted";
+              detail.textContent = ` · ${check.detail}`;
+              infoSpan.append(strong, detail);
+              row.append(infoSpan);
+              offlineListEl.append(row);
+            }
+          } catch (offlineErr) {
+            if (refreshGen !== storageRefreshGen) return;
+            offlineStatusEl.textContent = `Error: ${errorText(offlineErr)}`;
           }
         }
       } catch (error) {
@@ -931,6 +936,7 @@ export function mountStorageAndDiagnosticsPanel(host: StoragePanelHost): Storage
       const res = await importSessionBundleZip(workspace, bytes, {
         conflictPolicy: policy,
         expectedPreview: preview,
+        canWrite: () => !opfs.isReadOnly(),
       });
       await host.refreshWorkspace();
       await refreshStoragePopover();

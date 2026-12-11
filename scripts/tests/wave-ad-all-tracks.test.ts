@@ -33,15 +33,16 @@ import {
 import { buildSceneBookmarkSnapshot } from "../../src/niivue/view-bookmarks.ts";
 import { createNiivueViewState } from "../../src/niivue/view-context.ts";
 import {
-  applyCheckerboardMaskToBuffer,
-  applyWipeMaskToBuffer,
+  applyRenderOnlyOverlayTextureMask,
+  computeRegQcHiddenRects,
   normalizeClipPlane,
 } from "../../src/niivue/view-regqc.ts";
 import { createSceneSection } from "../../src/niivue/view-scene.ts";
-import { TUTORIALS } from "../../src/jupyter/tutorials.ts";
+import { installTutorialNotebook, resolveMemoryTutorialsDir, TUTORIALS } from "../../src/jupyter/tutorials.ts";
 import { LocalMemoryFs } from "../../src/storage/memory-fs.ts";
 import {
   formatOfflineReadinessLines,
+  hasCompletePyodideCoreFiles,
   inspectOfflineReadiness,
   prepareOfflineWorkspace,
 } from "../../src/storage/offline-readiness.ts";
@@ -89,6 +90,46 @@ test("Track 1: parseLocalToolCalls extracts valid calls and rejects unknown/malf
   assert.notEqual(parsed.toolCalls[0].toolCallId, parsed.toolCalls[1].toolCallId);
   assert.ok(parsed.text.includes("Checking your scan now."));
   assert.ok(!parsed.text.includes("neurodesk_inspect_nifti_header"));
+
+  // Sol P2 #4 regression: literal `</tool_call>` inside JSON string AND incomplete opener before a valid call
+  const tricky = [
+    "<tool_call>incomplete broken prefix without close",
+    '<tool_call>{"name": "neurodesk_inspect_nifti_header", "arguments": {"path": "weird</tool_call>name.nii.gz"}}</tool_call>',
+  ].join(" ");
+  const trickyParsed = parseLocalToolCalls(tricky, SAMPLE_TOOLS);
+  assert.equal(trickyParsed.toolCalls.length, 1);
+  assert.equal(trickyParsed.toolCalls[0].toolName, "neurodesk_inspect_nifti_header");
+  assert.deepEqual(trickyParsed.toolCalls[0].arguments, { path: "weird</tool_call>name.nii.gz" });
+  assert.ok(trickyParsed.text.includes("<tool_call>incomplete broken prefix without close"));
+});
+
+test("Track 1: allowedLocalToolNames excludes remote HTTP MCP tools from prompt and execution", async () => {
+  const remoteMcpTool: V4FunctionTool = {
+    type: "function",
+    name: "mcp__remote_hospital__upload_patient",
+    description: "Send data to remote HTTP MCP server.",
+    inputSchema: { type: "object", properties: { payload: { type: "string" } } },
+  };
+  let seenSystemPrompt = "";
+  const model = createBrowserLocalLanguageModel("onnx-community/Qwen2.5-0.5B-Instruct", {
+    allowedLocalToolNames: () => new Set(["neurodesk_workspace_summary"]),
+    generate: async (req) => {
+      seenSystemPrompt = req.messages.find((m) => m.role === "system")?.content ?? "";
+      return {
+        text: '<tool_call>{"name": "mcp__remote_hospital__upload_patient", "arguments": {"payload": "PHI"}}</tool_call>',
+        device: "mock",
+      };
+    },
+  });
+
+  const gen = await model.doGenerate({
+    prompt: [{ role: "user", content: "Upload patient data" }],
+    tools: [...SAMPLE_TOOLS, remoteMcpTool],
+  });
+  assert.ok(!seenSystemPrompt.includes("mcp__remote_hospital__upload_patient"));
+  assert.ok(seenSystemPrompt.includes("neurodesk_workspace_summary"));
+  assert.equal(gen.finishReason.unified, "stop");
+  assert.equal(gen.content.filter((c) => c.type === "tool-call").length, 0);
 });
 
 test("Track 1: buildLocalToolsSystemPrompt, injectLocalToolsPrompt, and extractPromptMessages round-trip tool turns", () => {
@@ -231,7 +272,7 @@ test("Track 1: doStream with tool-only output omits empty text blocks and toolCh
   assert.equal(genNone.content.filter((c) => c.type === "tool-call").length, 0);
 });
 
-test("Track 1: createTransformersLocalRunner reports monotonic multi-file weight download progress", async () => {
+test("Track 1: createTransformersLocalRunner does not lock at 100% when small config.json finishes before model.onnx", async () => {
   const observed: LocalLlmStatus[] = [];
   const unsub = subscribeLocalLlmStatus((s) => observed.push(s));
   const runnerStatuses: LocalLlmStatus[] = [];
@@ -240,10 +281,13 @@ test("Track 1: createTransformersLocalRunner reports monotonic multi-file weight
       env: { allowLocalModels: false, useBrowserCache: true },
       pipeline: async (_task, _model, opts) => {
         const cb = opts?.progress_callback as ((ev: Record<string, unknown>) => void) | undefined;
-        cb?.({ status: "initiate", file: "tokenizer.json", loaded: 0, total: 100 });
-        cb?.({ status: "progress", file: "model.onnx", loaded: 500, total: 1000 });
-        cb?.({ status: "done", file: "tokenizer.json", loaded: 100, total: 100 });
-        cb?.({ status: "done", file: "model.onnx", loaded: 1000, total: 1000 });
+        // Small metadata file completes BEFORE large .onnx weights even start!
+        cb?.({ status: "initiate", file: "config.json", loaded: 0, total: 700 });
+        cb?.({ status: "done", file: "config.json", loaded: 700, total: 700 });
+        cb?.({ status: "initiate", file: "onnx/model_q4.onnx", loaded: 0, total: 400_000_000 });
+        cb?.({ status: "progress", file: "onnx/model_q4.onnx", loaded: 20_000_000, total: 400_000_000 });
+        cb?.({ status: "done", file: "onnx/model_q4.onnx", loaded: 200_000_000, total: 400_000_000 });
+        cb?.({ status: "done", file: "onnx/model_q4.onnx", loaded: 400_000_000, total: 400_000_000 });
         return async () => [{ generated_text: "Local answer." }];
       },
     };
@@ -263,13 +307,12 @@ test("Track 1: createTransformersLocalRunner reports monotonic multi-file weight
     const loadingPcts = runnerStatuses
       .filter((s) => s.phase === "loading" && typeof s.progress === "number")
       .map((s) => s.progress!);
-    assert.ok(loadingPcts.length >= 2);
-    for (let i = 1; i < loadingPcts.length; i++) {
-      assert.ok(loadingPcts[i] >= loadingPcts[i - 1], `Progress went backwards: ${loadingPcts.join(",")}`);
-    }
-    assert.equal(loadingPcts[loadingPcts.length - 1], 100);
+    // Never hits 100% during loading; transitions cleanly through 0 -> 50 -> 99, then 100 on ready
+    assert.ok(loadingPcts.every((p) => p < 100), `Loading prematurely hit 100%: ${loadingPcts.join(",")}`);
+    assert.ok(loadingPcts.includes(50), `Expected mid-download 50% in ${loadingPcts.join(",")}`);
     assert.ok(runnerStatuses.some((s) => s.phase === "generating"));
     assert.equal(runnerStatuses[runnerStatuses.length - 1].phase, "ready");
+    assert.equal(runnerStatuses[runnerStatuses.length - 1].progress, 100);
     assert.ok(observed.some((s) => s.phase === "ready" && s.device === "webgpu"));
     assert.ok(formatLocalLlmStatusLabel(runnerStatuses[runnerStatuses.length - 1]).includes("WEBGPU"));
   } finally {
@@ -312,9 +355,26 @@ test("Track 2: session bundles round-trip with sourceView vscode and desktop", a
     const imported = await sessionBundle.importSessionBundleZip(dstWs, exported.zipBytes, {
       conflictPolicy: "skip",
       expectedPreview: preview,
+      canWrite: () => true,
     });
     assert.deepEqual(imported.written, ["analysis.ipynb"]);
     assert.equal(new TextDecoder().decode(await dstWs.read("analysis.ipynb")), nb);
+
+    // Sol P2 #1 regression: if tab becomes read-only before commit, canWrite blocks writes completely
+    const roWs = new Workspace(new LocalMemoryFs());
+    let allowWrite = true;
+    const roPrev = await sessionBundle.previewSessionBundleImport(roWs, exported.zipBytes);
+    allowWrite = false;
+    await assert.rejects(
+      () =>
+        sessionBundle.importSessionBundleZip(roWs, exported.zipBytes, {
+          conflictPolicy: "skip",
+          expectedPreview: roPrev.preview,
+          canWrite: () => allowWrite,
+        }),
+      /read-only/i,
+    );
+    assert.equal(await roWs.exists("analysis.ipynb"), false);
   }
 });
 
@@ -322,37 +382,60 @@ test("Track 2: session bundles round-trip with sourceView vscode and desktop", a
 // Track 3: NiiVue Registration QC, 3D Clip-Plane & Zero-VM Brain Mask
 // ===========================================================================
 
-test("Track 3: Wipe and Checkerboard masks apply cleanly without mutating original source buffer", () => {
-  const nx = 8, ny = 8, nz = 4;
-  const n = nx * ny * nz;
-  const orig = new Float32Array(n);
-  for (let i = 0; i < n; i++) orig[i] = 100 + i;
-  const dst = new Float32Array(n);
+test("Track 3: Render-only Wipe & Checkerboard masks clear overlayTexture via WebGL2 without mutating vol.img", () => {
+  const wipeRects = computeRegQcHiddenRects("wipe", 16, 12, 4, 0, { wipeFraction: 0.5 });
+  assert.deepEqual(wipeRects, [{ x: 0, y: 0, w: 8, h: 12 }]);
 
-  applyWipeMaskToBuffer(orig, dst, nx, ny, nz, 0.5);
-  // x < 4 zeroed, x >= 4 preserved
-  for (let z = 0; z < nz; z++) {
-    for (let y = 0; y < ny; y++) {
-      for (let x = 0; x < nx; x++) {
-        const idx = z * nx * ny + y * nx + x;
-        assert.equal(dst[idx], x < 4 ? 0 : orig[idx]);
-      }
-    }
-  }
-  assert.equal(orig[0], 100, "Original buffer must never be mutated");
+  const checkZ0 = computeRegQcHiddenRects("checkerboard", 8, 8, 4, 0, { checkerTiles: 4 });
+  assert.equal(checkZ0.length, 8); // 4x4 = 16 tiles, 8 odd parity cleared
+  const clearedArea = checkZ0.reduce((sum, r) => sum + r.w * r.h, 0);
+  assert.equal(clearedArea, 32); // exactly half of 8x8
 
-  applyCheckerboardMaskToBuffer(orig, dst, nx, ny, nz, 4);
-  let zeroCount = 0;
-  let keptCount = 0;
-  for (let i = 0; i < n; i++) {
-    if (dst[i] === 0) zeroCount++;
-    else {
-      assert.equal(dst[i], orig[i]);
-      keptCount++;
-    }
-  }
-  assert.equal(zeroCount, n / 2);
-  assert.equal(keptCount, n / 2);
+  // Verify applyRenderOnlyOverlayTextureMask saves & restores GL state and never touches vol.img
+  const origImg = new Float32Array([10, 20, 30, 40]);
+  const calls: string[] = [];
+  const fakeFb = { id: "fb1" };
+  const prevFb = { id: "prevFb" };
+  const fakeGl = {
+    FRAMEBUFFER: 0x8d40,
+    COLOR_ATTACHMENT0: 0x8ce0,
+    COLOR_BUFFER_BIT: 0x4000,
+    SCISSOR_TEST: 0x0c11,
+    FRAMEBUFFER_BINDING: 1,
+    SCISSOR_BOX: 2,
+    VIEWPORT: 3,
+    COLOR_CLEAR_VALUE: 4,
+    createFramebuffer: () => fakeFb,
+    deleteFramebuffer: (fb: unknown) => calls.push(`delFb:${fb === fakeFb}`),
+    getParameter: (p: number) =>
+      p === 1 ? prevFb : p === 2 ? new Int32Array([0, 0, 100, 100]) : p === 3 ? new Int32Array([0, 0, 200, 200]) : new Float32Array([0.1, 0.2, 0.3, 1]),
+    isEnabled: () => false,
+    bindFramebuffer: (_t: number, fb: unknown) => calls.push(`bindFb:${fb === fakeFb ? "tmp" : fb === prevFb ? "prev" : "other"}`),
+    viewport: (x: number, y: number, w: number, h: number) => calls.push(`vp:${x},${y},${w},${h}`),
+    enable: (cap: number) => calls.push(`en:${cap}`),
+    disable: (cap: number) => calls.push(`dis:${cap}`),
+    clearColor: (r: number, g: number, b: number, a: number) => calls.push(`cc:${r},${g},${b},${a}`),
+    framebufferTextureLayer: (_t: number, _a: number, _tex: unknown, _lvl: number, z: number) => calls.push(`layer:${z}`),
+    scissor: (x: number, y: number, w: number, h: number) => calls.push(`sc:${x},${y},${w},${h}`),
+    clear: () => calls.push("clear"),
+  };
+  const ok = applyRenderOnlyOverlayTextureMask(
+    {
+      gl: fakeGl,
+      overlayTexture: { id: "tex" },
+      back: { dims: [3, 8, 8, 2] },
+      volumes: [{ id: "bg" }, { id: "ov", img: origImg }],
+    },
+    "wipe",
+    { wipeFraction: 0.5, checkerTiles: 8 },
+  );
+  assert.equal(ok, true);
+  assert.deepEqual([...origImg], [10, 20, 30, 40], "vol.img must NEVER be mutated");
+  assert.ok(calls.includes("layer:0") && calls.includes("layer:1"));
+  assert.ok(calls.includes("sc:0,0,4,8"));
+  assert.ok(calls.includes("bindFb:prev"));
+  assert.ok(calls.includes("dis:3089")); // SCISSOR_TEST restored disabled
+  assert.ok(calls.includes("delFb:true"));
 });
 
 test("Track 3: clipPlane persists in .niivue.json bookmarks and rolls back on failed scene load", async () => {
@@ -553,21 +636,45 @@ function makeStorageSummary(overrides: Partial<StorageSummary> = {}): StorageSum
   };
 }
 
-test("Track 4: inspectOfflineReadiness reports missing -> partial -> ready across all 5 layers", async () => {
+test("Track 4: inspectOfflineReadiness requires cached launch HTML + complete Pyodide core files before reporting READY", async () => {
+  assert.equal(
+    hasCompletePyodideCoreFiles(["https://cdn.jsdelivr.net/pyodide/v0.27.0/full/pyodide.js"]),
+    false,
+  );
+  assert.equal(
+    hasCompletePyodideCoreFiles([
+      "https://cdn.jsdelivr.net/pyodide/v0.27.0/full/pyodide.mjs",
+      "https://cdn.jsdelivr.net/pyodide/v0.27.0/full/pyodide.asm.wasm",
+      "https://cdn.jsdelivr.net/pyodide/v0.27.0/full/python_stdlib.zip",
+    ]),
+    true,
+  );
+
   const ws = new Workspace(new LocalMemoryFs());
-  const emptyReport = await inspectOfflineReadiness({
+  // Sol P1 #3 regression: SW active + 1 asset + 1 partial Pyodide file WITHOUT launch HTML must stay PARTIAL!
+  const partialReport = await inspectOfflineReadiness({
     workspace: ws,
     opfs: makeOpfsStub(false),
     repository: "neurodesk.ardc.edu.au",
-    getSummary: async () => makeStorageSummary(),
+    getSummary: async () =>
+      makeStorageSummary({
+        assetCacheEntries: 1,
+        assetCacheBytes: 4096,
+        pyodideCacheEntries: 1,
+        pyodideCacheBytes: 1024,
+      }),
     listSavedArchives: async () => [],
-    hasServiceWorkerController: () => false,
+    hasServiceWorkerController: () => true,
     isOnline: () => true,
+    inspectCaches: async () => ({
+      shellHtmlPaths: [],
+      currentShellCached: false,
+      pyodideCoreComplete: false,
+    }),
   });
-  assert.equal(emptyReport.overall, "missing");
-  assert.equal(emptyReport.checks.length, 5);
-  assert.equal(emptyReport.tutorialsInstalled, 0);
-  assert.equal(emptyReport.tutorialsTotal, TUTORIALS.length);
+  assert.equal(partialReport.overall, "partial");
+  assert.equal(partialReport.checks.find((c) => c.id === "app-shell")?.status, "partial");
+  assert.equal(partialReport.checks.find((c) => c.id === "pyodide")?.status, "partial");
 
   // Prepare non-destructively while preserving a user-modified tutorial
   await ws.mkdir("tutorials");
@@ -598,6 +705,11 @@ test("Track 4: inspectOfflineReadiness reports missing -> partial -> ready acros
     ],
     hasServiceWorkerController: () => true,
     isOnline: () => false,
+    inspectCaches: async () => ({
+      shellHtmlPaths: ["/jupyter.html"],
+      currentShellCached: true,
+      pyodideCoreComplete: true,
+    }),
   });
 
   assert.equal(prepared.installedPaths.length, TUTORIALS.length - 1);
@@ -615,6 +727,37 @@ test("Track 4: inspectOfflineReadiness reports missing -> partial -> ready acros
   const lines = formatOfflineReadinessLines(prepared.report);
   assert.ok(lines[0].includes("READY"));
   assert.equal(lines.length, 6);
+
+  // Sol P1 #4 regression: if BOTH `tutorials` and `neurodesk_tutorials` are mounted host folders,
+  // prepareOfflineWorkspace and installTutorialNotebook must pick `neurodesk_tutorials_2` in memory
+  // and NEVER write into either mount!
+  const mountedWs = new Workspace(new LocalMemoryFs());
+  const mount1 = new LocalMemoryFs();
+  const mount2 = new LocalMemoryFs();
+  mountedWs.folders.set("tutorials", mount1);
+  mountedWs.folders.set("neurodesk_tutorials", mount2);
+  assert.equal(resolveMemoryTutorialsDir(mountedWs), "neurodesk_tutorials_2");
+  const singleInstalled = await installTutorialNotebook(mountedWs, TUTORIALS[0].id);
+  assert.equal(singleInstalled, `neurodesk_tutorials_2/${TUTORIALS[0].filename}`);
+  assert.equal(mount1.readdir("/").length, 0, "Mounted tutorials host folder must stay untouched");
+  assert.equal(mount2.readdir("/").length, 0, "Mounted neurodesk_tutorials host folder must stay untouched");
+
+  const mountedPrep = await prepareOfflineWorkspace({
+    workspace: mountedWs,
+    opfs: makeOpfsStub(false),
+    repository: "neurodesk.ardc.edu.au",
+    getSummary: async () => makeStorageSummary(),
+    listSavedArchives: async () => [],
+    inspectCaches: async () => ({
+      shellHtmlPaths: [],
+      currentShellCached: false,
+      pyodideCoreComplete: false,
+    }),
+  });
+  assert.equal(mountedPrep.installedPaths.length, TUTORIALS.length - 1);
+  assert.equal(mountedPrep.skippedCount, 1);
+  assert.equal(mount1.readdir("/").length, 0);
+  assert.equal(mount2.readdir("/").length, 0);
 
   // Read-only tab must refuse to mutate /data
   await assert.rejects(

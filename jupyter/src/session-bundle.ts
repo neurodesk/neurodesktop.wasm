@@ -608,8 +608,13 @@ export async function importSessionBundleZip(
   options: {
     conflictPolicy?: SessionImportConflictPolicy;
     expectedPreview?: SessionBundlePreview;
+    /** Optional synchronous write-authority check re-evaluated immediately before commit (e.g. OPFS write lock). */
+    canWrite?: () => boolean;
   } = {},
 ): Promise<SessionBundleImportResult> {
+  if (options.canWrite && !options.canWrite()) {
+    throw new Error("Tab is read-only — reload to take the /data write lock before importing a session.");
+  }
   const policy: SessionImportConflictPolicy = options.conflictPolicy ?? "skip";
   const { preview, decodedEntries } = await previewSessionBundleImport(workspace, zipBytes);
   if (options.expectedPreview) {
@@ -687,12 +692,19 @@ export async function importSessionBundleZip(
     }
   }
 
+  if (options.canWrite && !options.canWrite()) {
+    throw new Error("Tab became read-only — reload to take the /data write lock before importing a session.");
+  }
+
   let written: string[];
   if (workspace.commitStagedMemoryFiles) {
     written = await workspace.commitStagedMemoryFiles(staged, preconditions);
   } else {
     written = [];
     for (const [dest, bytes] of staged) {
+      if (options.canWrite && !options.canWrite()) {
+        throw new Error("Tab became read-only — reload to take the /data write lock before importing a session.");
+      }
       const mountedRoot = workspace.mountedRootFor?.(dest);
       if (mountedRoot) {
         throw new Error(`Refusing to import "/data/${dest}" into mounted host folder "/data/${mountedRoot}".`);
