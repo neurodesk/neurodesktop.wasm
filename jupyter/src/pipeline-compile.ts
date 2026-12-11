@@ -203,7 +203,7 @@ export function compilePipelineSteps(
         // Resolve indexed list bindings `"<inp.id>[<idx>]"` in exact slot order.
         let maxSlot = baseList.length - 1;
         for (const key of Object.keys(step.bindings)) {
-          const m = new RegExp(`^${inp.id.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\[(\\d+)\\]$`).exec(key);
+          const m = new RegExp(`^${inp.id.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\[(0|[1-9]\\d*)\\]$`).exec(key);
           if (m) maxSlot = Math.max(maxSlot, Number(m[1]));
         }
         if (maxSlot >= 0) {

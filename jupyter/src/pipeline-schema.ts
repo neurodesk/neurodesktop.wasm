@@ -269,6 +269,11 @@ export function parseAndValidatePipelineDraft(
       const idxMatch = /^([A-Za-z0-9_-]+)\[(\d+)\]$/.exec(key);
       const baseId = idxMatch ? idxMatch[1] : key;
       const slotIdx = idxMatch ? Number(idxMatch[2]) : undefined;
+      if (idxMatch && idxMatch[2] !== String(slotIdx)) {
+        throw new Error(
+          `Step ${i + 1} list binding "${key}" must use canonical index "${baseId}[${slotIdx}]" without leading zeros.`,
+        );
+      }
       const inp = inputById.get(baseId);
       if (!inp) {
         throw new Error(`Step ${i + 1} ("${stepId}") binding references unknown input "${key}".`);

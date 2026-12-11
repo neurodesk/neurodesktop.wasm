@@ -17,6 +17,7 @@ export interface WorkspaceStat {
   size: number;
   mtimeMs: number;
   version?: number;
+  ino?: string;
   readOnly?: boolean;
 }
 
@@ -27,6 +28,7 @@ export interface BridgeMemoryFilePrecondition {
   size?: number;
   mtimeMs?: number;
   version?: number;
+  ino?: string;
 }
 
 export type BridgeCappedMemoryReadResult =

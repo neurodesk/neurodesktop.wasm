@@ -35,6 +35,14 @@ export interface SessionFilePrecondition {
   size?: number;
   mtimeMs?: number;
   version?: number;
+  ino?: string;
+}
+
+function normalizeIno(ino: number | bigint | string | undefined): string | undefined {
+  if (typeof ino === "bigint") return ino.toString();
+  if (typeof ino === "number" && Number.isFinite(ino)) return String(ino);
+  if (typeof ino === "string" && ino.length > 0) return ino;
+  return undefined;
 }
 
 export type SessionCappedReadResult =
@@ -49,7 +57,10 @@ export interface SessionBundleWorkspaceLike {
   write(path: string, data: Uint8Array): Promise<void>;
   stat(
     path: string,
-  ): Promise<{ type: string; size?: number; mtime?: number; mtimeMs?: number; version?: number } | undefined>;
+  ): Promise<
+    | { type: string; size?: number; mtime?: number; mtimeMs?: number; version?: number; ino?: number | bigint | string }
+    | undefined
+  >;
   mountedRootFor?: (path: string) => string | undefined;
   /** Optional synchronous/atomic mount-excluding capped read for export. */
   readMemoryFileCapped?: (
@@ -88,6 +99,7 @@ export interface SessionPreviewEntry {
     size?: number;
     mtime?: number;
     version?: number;
+    ino?: string;
   };
 }
 
@@ -610,8 +622,16 @@ export async function decodeZip(
     }
     seenLowerPaths.add(lowerKey);
 
-    if (isDirectoryEntry && (compSize !== 0 || uncompSize !== 0)) {
-      throw new Error(`ZIP directory entry "${rawName}" must have zero payload size.`);
+    if (isDirectoryEntry) {
+      if (compSize !== 0 || uncompSize !== 0) {
+        throw new Error(`ZIP directory entry "${rawName}" must have zero payload size.`);
+      }
+      if (method !== 0) {
+        throw new Error(`ZIP directory entry "${rawName}" must use STORE compression (got method ${method}).`);
+      }
+      if (expectedCrc !== 0) {
+        throw new Error(`ZIP directory entry "${rawName}" must have CRC-32 of 0.`);
+      }
     }
 
     if (uncompSize > maxEntryBytes) {
@@ -993,6 +1013,7 @@ export async function previewSessionBundleImport(
         size: existing.size,
         mtime,
         version: existing.version,
+        ino: normalizeIno(existing.ino),
       };
       if (existing.type === "dir") {
         blocked.push(entry.path);
@@ -1085,7 +1106,8 @@ function assertPreviewStillValid(
       exp.destSnapshot.type !== cur.destSnapshot.type ||
       exp.destSnapshot.size !== cur.destSnapshot.size ||
       exp.destSnapshot.mtime !== cur.destSnapshot.mtime ||
-      exp.destSnapshot.version !== cur.destSnapshot.version
+      exp.destSnapshot.version !== cur.destSnapshot.version ||
+      exp.destSnapshot.ino !== cur.destSnapshot.ino
     ) {
       throw new Error(
         `Destination "/data/${exp.path}" was modified after preview; aborting import before writing.`,
@@ -1153,6 +1175,7 @@ export async function importSessionBundleZip(
       size: snap.size,
       mtimeMs: snap.mtime,
       version: snap.version,
+      ino: snap.ino,
     });
   }
 
@@ -1213,15 +1236,17 @@ export function createBridgeSessionWorkspace(bridge: NeurodeskBridge): SessionBu
     return mounts.some((m) => m.name === root) ? root : undefined;
   };
 
-  const walk = async (dir: string, pattern: RegExp, out: string[], depth: number): Promise<void> => {
-    if (depth > 8 || out.length >= 2000) return;
+  const walk = async (dir: string, pattern: RegExp, out: string[], depth: number, insideMount: boolean): Promise<void> => {
+    const maxDepth = insideMount ? 3 : 8;
+    if (depth > maxDepth || out.length >= 2000) return;
     const entries = await bridge.list(dir).catch(() => []);
     for (const entry of entries) {
+      if (out.length >= 2000) return;
       if (entry.symlink) continue;
-      if (entry.mounted || liveMountedRootFor(entry.path)) continue;
+      const isMounted = insideMount || Boolean(entry.mounted) || Boolean(liveMountedRootFor(entry.path));
       if (entry.dir) {
         if (entry.name.startsWith(".")) continue;
-        await walk(entry.path, pattern, out, depth + 1);
+        await walk(entry.path, pattern, out, depth + 1, isMounted);
       } else if (pattern.test(entry.path)) {
         out.push(entry.path);
       }
@@ -1231,7 +1256,7 @@ export function createBridgeSessionWorkspace(bridge: NeurodeskBridge): SessionBu
   return {
     async find(pattern) {
       const out: string[] = [];
-      await walk("", pattern, out, 0);
+      await walk("", pattern, out, 0, false);
       return out;
     },
     read: (path) => bridge.read(path),
@@ -1253,6 +1278,7 @@ export function createBridgeSessionWorkspace(bridge: NeurodeskBridge): SessionBu
         mtime: st.mtimeMs,
         mtimeMs: st.mtimeMs,
         version: st.version,
+        ino: st.ino,
       };
     },
     mountedRootFor: liveMountedRootFor,

@@ -178,6 +178,9 @@ export function createSceneSection(deps: SceneSectionDeps) {
     const restoreCapturedInMemoryScene = () => {
       nv.volumes.splice(0, nv.volumes.length, ...prevRawVolumes);
       nv.meshes.splice(0, nv.meshes.length, ...prevRawMeshes);
+      const nvInternal = nv as unknown as { back?: unknown; overlays?: unknown[] };
+      nvInternal.back = prevRawVolumes[0] ?? null;
+      nvInternal.overlays = prevRawVolumes.slice(1);
       state.volumeWorkspacePaths.clear();
       for (const [k, v] of prevVolWs) state.volumeWorkspacePaths.set(k, v);
       state.volumeXformCode.clear();
@@ -305,11 +308,25 @@ export function createSceneSection(deps: SceneSectionDeps) {
             for (const r of rbMeshes) if (r.blobUrl) layerResolver.revokeUrl(r.blobUrl);
           }
         }
-        if (!restored && (prevRawVolumes.length > 0 || prevRawMeshes.length > 0)) {
+        if (!restored && prevRawVolumes.length === 0 && prevRawMeshes.length === 0) {
+          // Viewer started empty: clear any partially loaded incoming volumes/meshes cleanly.
+          try {
+            if (nv.volumes.length) await nv.loadVolumes([]);
+          } catch {
+            // Fall through to in-memory splice cleanup below
+          }
+          try {
+            if (nv.meshes.length) await nv.loadMeshes([]);
+          } catch {
+            // Fall through to in-memory splice cleanup below
+          }
+          restoreCapturedInMemoryScene();
+          restored = true;
+        } else if (!restored) {
           restoreCapturedInMemoryScene();
           restored = true;
         }
-        if (restored) {
+        if (restored && (prevRawVolumes.length > 0 || prevRawMeshes.length > 0)) {
           restorePriorViewState();
         } else {
           state.selectedLayer = Math.max(0, nv.volumes.length - 1);

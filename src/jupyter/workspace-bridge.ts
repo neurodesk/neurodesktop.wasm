@@ -106,6 +106,12 @@ export function createWorkspaceBridge(options: {
         size: attr.size ?? 0,
         mtimeMs: dir ? dirMtimes.stable(clean, attr.mtimeMs) : (attr.mtimeMs ?? Date.now()),
         version: typeof attr.version === "number" ? attr.version : undefined,
+        ino:
+          typeof attr.ino === "bigint"
+            ? attr.ino.toString()
+            : typeof attr.ino === "number" && Number.isFinite(attr.ino)
+              ? String(attr.ino)
+              : undefined,
         readOnly: readOnly || undefined,
       };
     },
@@ -140,6 +146,7 @@ export function createWorkspaceBridge(options: {
                 size: p.size,
                 mtimeMs: p.mtimeMs,
                 version: p.version,
+                ino: p.ino,
               },
             ]),
           )

@@ -48,6 +48,14 @@ export interface MemoryFilePrecondition {
   size?: number;
   mtimeMs?: number;
   version?: number;
+  ino?: string;
+}
+
+function normalizeIno(ino: number | bigint | string | undefined): string | undefined {
+  if (typeof ino === "bigint") return ino.toString();
+  if (typeof ino === "number" && Number.isFinite(ino)) return String(ino);
+  if (typeof ino === "string" && ino.length > 0) return ino;
+  return undefined;
 }
 
 export type CappedMemoryReadResult =
@@ -298,7 +306,8 @@ export class Workspace {
             (pre.type !== undefined && existing.type !== pre.type) ||
             (pre.size !== undefined && (existing.size ?? 0) !== pre.size) ||
             (pre.mtimeMs !== undefined && existing.mtimeMs !== pre.mtimeMs) ||
-            (pre.version !== undefined && existing.version !== pre.version)
+            (pre.version !== undefined && existing.version !== pre.version) ||
+            (pre.ino !== undefined && normalizeIno(existing.ino) !== pre.ino)
           ) {
             throw new Error(
               `Destination "/data/${clean}" was modified after preview; aborting import before writing.`,
