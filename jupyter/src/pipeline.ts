@@ -113,9 +113,6 @@ export class PipelineBuilderWidget extends Widget {
     this._nameInput.type = "text";
     this._nameInput.value = "neurodesk_pipeline";
     this._nameInput.style.cssText = `${FIELD_CSS}width:180px;`;
-    this._nameInput.addEventListener("input", () => {
-      this._lastRunProvenance = undefined;
-    });
     nameRow.append(this._nameInput);
     header.append(title, nameRow);
 
@@ -649,6 +646,7 @@ export class PipelineBuilderWidget extends Widget {
         this._steps.splice(i, 1);
         for (let j = i; j < this._steps.length; j++) {
           this._steps[j].status = "idle";
+          this._steps[j].lastProvenanceRecord = undefined;
         }
         this._lastRunProvenance = undefined;
         this._render();
@@ -773,6 +771,7 @@ export class PipelineBuilderWidget extends Widget {
         if (step.status === "done") {
           for (let j = stepIdx; j < this._steps.length; j++) {
             this._steps[j].status = "idle";
+            this._steps[j].lastProvenanceRecord = undefined;
           }
           this._lastRunProvenance = undefined;
         }

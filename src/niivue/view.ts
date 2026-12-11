@@ -157,6 +157,10 @@ export function createNiivueViewer(
     },
     refreshRoiStatsPanel: () => roiSection.refreshRoiStatsPanel(),
     refreshTimeSeriesPanel: () => qcSection.refreshTimeSeriesPanel(),
+    refreshRegQc: () => regQcSection.syncControls(),
+    refreshHistogram: () => {
+      if (histogramSection.isVisible()) histogramSection.refresh();
+    },
     emitStateChange,
   });
 
@@ -210,6 +214,7 @@ export function createNiivueViewer(
     regQcSection.resetForSceneChange();
     const added = await layerControls.addOverlay(layer, opts);
     regQcSection.syncControls();
+    if (histogramSection.isVisible()) histogramSection.refresh();
     return added;
   };
 
@@ -293,14 +298,21 @@ export function createNiivueViewer(
     setActiveLayer: (idx) => {
       regQcSection.resetForSceneChange();
       layerControls.setActiveLayer(idx);
+      if (histogramSection.isVisible()) histogramSection.refresh();
     },
     setColormap: (cmap) => layerControls.setColormap(cmap),
     setOpacity: (op) => {
       if (regQcSection.getMode() !== "blend") regQcSection.resetForSceneChange();
       layerControls.setOpacity(op);
     },
-    setWindowRange: (lo, hi) => layerControls.setWindowRange(lo, hi),
-    autoWindowRange: () => layerControls.autoWindowRange(),
+    setWindowRange: (lo, hi) => {
+      layerControls.setWindowRange(lo, hi);
+      if (histogramSection.isVisible()) histogramSection.refresh();
+    },
+    autoWindowRange: () => {
+      layerControls.autoWindowRange();
+      if (histogramSection.isVisible()) histogramSection.refresh();
+    },
     runQuickOp: (op) => {
       regQcSection.resetForSceneChange();
       return layerControls.runQuickOp(op);

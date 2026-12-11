@@ -433,18 +433,17 @@ export function computeVolumeHistogram(
   if (!Number.isFinite(lo) || !Number.isFinite(hi)) return undefined;
 
   if (hi <= lo) {
-    const eps = Math.max(1e-6, Math.abs(lo) * 1e-5);
     const bins = new Array<number>(nBins).fill(0);
     bins[0] = sampleCount;
     return {
       bins,
       maxBinCount: sampleCount,
       min: lo,
-      max: lo + eps,
+      max: lo,
       p1: lo,
       p2: lo,
-      p98: lo + eps,
-      p99: lo + eps,
+      p98: lo,
+      p99: lo,
       mean: lo,
       std: 0,
       sampleCount,
@@ -452,14 +451,20 @@ export function computeVolumeHistogram(
     };
   }
 
-  // Compute exact observed-sample percentiles (outlier-proof: never interpolates across wide empty bins)
-  // alongside the 64-bin display histogram. Samples up to 131,072 uniformly strided voxels (100% exact
-  // for volumes <= 131k foreground voxels; bounded < 1 MiB for huge volumes).
+  // Compute observed-sample percentiles (outlier-proof: never interpolates across wide empty bins)
+  // alongside the 64-bin display histogram. Uses 100% of samples up to 131,072 voxels, and
+  // deterministic Algorithm R reservoir sampling above that so periodic voxel patterns never alias.
   const MAX_QUANTILE_SAMPLES = 131_072;
-  const sampleStride = Math.max(1, Math.ceil(sampleCount / MAX_QUANTILE_SAMPLES));
-  const sampleCap = Math.min(sampleCount, Math.ceil(sampleCount / sampleStride) + 1);
+  const sampleCap = Math.min(sampleCount, MAX_QUANTILE_SAMPLES);
   const observed = new Float64Array(sampleCap);
   let obsLen = 0;
+  let rngState = 0x9e3779b9;
+  const nextRandU32 = (): number => {
+    rngState ^= rngState << 13;
+    rngState ^= rngState >>> 17;
+    rngState ^= rngState << 5;
+    return rngState >>> 0;
+  };
 
   const coarse = new Array<number>(nBins).fill(0);
   const invCoarse = nBins / (hi - lo);
@@ -473,8 +478,11 @@ export function computeVolumeHistogram(
     const val = slope * raw + inter;
     if (!Number.isFinite(val)) continue;
     if (excludedZeros && val === 0) continue;
-    if (seen % sampleStride === 0 && obsLen < sampleCap) {
+    if (obsLen < sampleCap) {
       observed[obsLen++] = val;
+    } else {
+      const slot = Math.floor((nextRandU32() / 0x100000000) * (seen + 1));
+      if (slot < sampleCap) observed[slot] = val;
     }
     seen++;
     const delta = val - mean;

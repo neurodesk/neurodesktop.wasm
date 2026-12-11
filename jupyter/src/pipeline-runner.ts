@@ -219,9 +219,12 @@ export async function executeSinglePipeline(
   let startIndex = 0;
   const runSteps: ProvenanceStepRecord[] = [];
   const producedNiftis: string[] = [];
+  const bridge = getBridge();
+  let runStartedAt = new Date().toISOString();
+  let startedExecution = false;
 
-  // Reserve the run lock BEFORE any async preflight (`allNonEmptyOutputsExist`) so the user
-  // cannot double-launch or edit steps while prior outputs are being verified.
+  // Reserve the run lock BEFORE any async preflight (`allNonEmptyOutputsExist`) and guard the
+  // entire critical section with try/finally so no throw can ever leave the pipeline locked.
   ctx.setRunning(true);
   ctx.setAbortRequested(false);
   ctx.runBtn.disabled = true;
@@ -229,88 +232,80 @@ export async function executeSinglePipeline(
   ctx.exportBtn.disabled = true;
   ctx.render();
 
-  if (opts?.resumeFromFailed) {
-    const plan = computePipelineResumePlan(compiled);
-    if (!plan.canResume) {
-      ctx.setRunning(false);
-      ctx.runBtn.disabled = false;
-      if (ctx.resumeBtn) ctx.resumeBtn.disabled = false;
-      ctx.exportBtn.disabled = false;
-      ctx.render();
-      void showErrorMessage("Cannot Resume Pipeline", "No failed or cancelled step after a completed step to resume from.");
-      return;
-    }
-    let outputsOk = true;
-    if (plan.requiredPriorOutputs.length > 0) {
-      try {
-        outputsOk = await allNonEmptyOutputsExist(plan.requiredPriorOutputs);
-      } catch {
-        outputsOk = false;
-      }
-    }
-    if (!outputsOk) {
-      ctx.setRunning(false);
-      ctx.runBtn.disabled = false;
-      if (ctx.resumeBtn) ctx.resumeBtn.disabled = false;
-      ctx.exportBtn.disabled = false;
-      ctx.render();
-      void showErrorMessage(
-        "Cannot Resume Pipeline",
-        "One or more outputs from earlier completed steps are missing from /data. Re-run the full pipeline from Step 1.",
-      );
-      return;
-    }
-    startIndex = plan.startIndex;
-    // Preserve prior completed step provenance records (synthesizing a fallback record if the
-    // earlier snapshot was cleared by an edit to later steps, so provenance never drops steps).
-    const prevSteps = ctx.getLastRunProvenance?.()?.steps ?? [];
-    const prevById = new Map(prevSteps.map((s) => [s.stepId, s]));
-    const fallbackTs = new Date().toISOString();
-    for (let i = 0; i < startIndex; i++) {
-      const item = compiled[i];
-      const priorRec = prevById.get(item.step.stepId);
-      if (priorRec) {
-        runSteps.push(priorRec);
-      } else {
-        const declaredOuts = item.outputs
-          .filter((o) => o.kind !== "stdout" && o.path)
-          .map((o) => o.path!.replace(/^\/+|\/+$/g, ""));
-        runSteps.push({
-          stepId: item.step.stepId,
-          descriptorId: item.step.descriptorId,
-          toolName: item.descriptor.name,
-          image: item.descriptor["container-image"].image,
-          argv: [...item.argv],
-          build: item.step.lastBuild,
-          source: item.step.lastSource,
-          viaWasm: item.step.lastViaWasm,
-          exitCode: 0,
-          outputs: declaredOuts,
-          startedAt: fallbackTs,
-          finishedAt: fallbackTs,
-        });
-      }
-      for (const out of item.outputs) {
-        if (out.kind === "nifti" && out.path) producedNiftis.push(out.path.replace(/^\/+|\/+$/g, ""));
-      }
-    }
-  }
-
-  ctx.cancelBtn.hidden = false;
-  for (let i = startIndex; i < compiled.length; i++) {
-    compiled[i].step.status = "idle";
-  }
-  if (startIndex > 0) {
-    ctx.appendLog(`\n--- Resuming pipeline from Step ${startIndex + 1}/${compiled.length} (keeping ${startIndex} completed step(s)) ---\n`);
-  } else {
-    ctx.logEl.textContent = `Running ${compiled.length}-step pipeline…\n`;
-  }
-  ctx.render();
-
-  const bridge = getBridge();
-  const runStartedAt = new Date().toISOString();
-
   try {
+    if (opts?.resumeFromFailed) {
+      const plan = computePipelineResumePlan(compiled);
+      if (!plan.canResume) {
+        void showErrorMessage("Cannot Resume Pipeline", "No failed or cancelled step after a completed step to resume from.");
+        return;
+      }
+      let outputsOk = true;
+      if (plan.requiredPriorOutputs.length > 0) {
+        try {
+          outputsOk = await allNonEmptyOutputsExist(plan.requiredPriorOutputs);
+        } catch {
+          outputsOk = false;
+        }
+      }
+      if (!outputsOk) {
+        void showErrorMessage(
+          "Cannot Resume Pipeline",
+          "One or more outputs from earlier completed steps are missing from /data. Re-run the full pipeline from Step 1.",
+        );
+        return;
+      }
+      startIndex = plan.startIndex;
+      // Preserve genuine execution-time provenance records for prior completed steps (preferring
+      // the step's own recorded snapshot, then lastRunProvenance). Only if neither exists, mark
+      // a reconstructed record honestly without fabricating execution timestamps.
+      const prevSteps = ctx.getLastRunProvenance?.()?.steps ?? [];
+      const prevById = new Map(prevSteps.map((s) => [s.stepId, s]));
+      for (let i = 0; i < startIndex; i++) {
+        const item = compiled[i];
+        const priorRec = item.step.lastProvenanceRecord ?? prevById.get(item.step.stepId);
+        if (priorRec) {
+          runSteps.push(priorRec);
+        } else {
+          const declaredOuts = item.outputs
+            .filter((o) => o.kind !== "stdout" && o.path)
+            .map((o) => o.path!.replace(/^\/+|\/+$/g, ""));
+          runSteps.push({
+            stepId: item.step.stepId,
+            descriptorId: item.step.descriptorId,
+            toolName: item.descriptor.name,
+            image: item.descriptor["container-image"].image,
+            argv: [...item.argv],
+            build: item.step.lastBuild,
+            source: item.step.lastSource,
+            viaWasm: item.step.lastViaWasm,
+            exitCode: 0,
+            outputs: declaredOuts,
+            startedAt: "",
+            finishedAt: "",
+            reconstructed: true,
+          });
+        }
+        for (const out of item.outputs) {
+          if (out.kind === "nifti" && out.path) producedNiftis.push(out.path.replace(/^\/+|\/+$/g, ""));
+        }
+      }
+    }
+
+    startedExecution = true;
+    ctx.cancelBtn.hidden = false;
+    for (let i = startIndex; i < compiled.length; i++) {
+      compiled[i].step.status = "idle";
+      compiled[i].step.lastProvenanceRecord = undefined;
+    }
+    if (startIndex > 0) {
+      ctx.appendLog(`\n--- Resuming pipeline from Step ${startIndex + 1}/${compiled.length} (keeping ${startIndex} completed step(s)) ---\n`);
+    } else {
+      ctx.logEl.textContent = `Running ${compiled.length}-step pipeline…\n`;
+    }
+    ctx.render();
+
+    runStartedAt = new Date().toISOString();
+
     for (let i = startIndex; i < compiled.length; i++) {
       if (ctx.isAbortRequested()) {
         compiled[i].step.status = "cancelled";
@@ -334,7 +329,7 @@ export async function executeSinglePipeline(
       item.step.lastBuild = res.build;
       item.step.lastViaWasm = res.viaWasm;
       item.step.lastSource = res.source;
-      runSteps.push({
+      const stepRecord: ProvenanceStepRecord = {
         stepId: item.step.stepId,
         descriptorId: item.step.descriptorId,
         toolName: item.descriptor.name,
@@ -347,7 +342,8 @@ export async function executeSinglePipeline(
         outputs: [...res.outputs],
         startedAt: stepStartedAt,
         finishedAt: stepFinishedAt,
-      });
+      };
+      runSteps.push(stepRecord);
 
       if (res.aborted || ctx.isAbortRequested()) {
         item.step.status = "cancelled";
@@ -378,6 +374,7 @@ export async function executeSinglePipeline(
       }
 
       item.step.status = "done";
+      item.step.lastProvenanceRecord = stepRecord;
       ctx.appendLog(`\nStep ${i + 1} completed in ${elapsedSec}s (${res.viaWasm ? "WebAssembly" : (res.build ?? item.descriptor["container-image"].image)}).\n`);
     }
 
@@ -401,18 +398,20 @@ export async function executeSinglePipeline(
       void showErrorMessage("Pipeline Error", errorMessage(err));
     }
   } finally {
-    const diag = await bridge.diagnostics().catch(() => undefined);
-    ctx.setLastRunProvenance({
-      runId: `run-${Date.now().toString(36)}`,
-      name: frozenDraft.name,
-      startedAt: runStartedAt,
-      finishedAt: new Date().toISOString(),
-      appVersion: diag?.appVersion ?? "1.0.0",
-      cvmfs: diag?.cvmfs ?? { initialized: false, mode: "not-initialized", repository: "neurodesk.ardc.edu.au", laggingMirrors: [] },
-      pipelineDraft: frozenDraft,
-      runMode: "single",
-      steps: runSteps,
-    });
+    if (startedExecution) {
+      const diag = await bridge.diagnostics().catch(() => undefined);
+      ctx.setLastRunProvenance({
+        runId: `run-${Date.now().toString(36)}`,
+        name: frozenDraft.name,
+        startedAt: runStartedAt,
+        finishedAt: new Date().toISOString(),
+        appVersion: diag?.appVersion ?? "1.0.0",
+        cvmfs: diag?.cvmfs ?? { initialized: false, mode: "not-initialized", repository: "neurodesk.ardc.edu.au", laggingMirrors: [] },
+        pipelineDraft: frozenDraft,
+        runMode: "single",
+        steps: runSteps,
+      });
+    }
     ctx.setRunning(false);
     ctx.setCancelCurrent(undefined);
     ctx.cancelBtn.hidden = true;

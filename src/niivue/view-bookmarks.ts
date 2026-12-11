@@ -53,7 +53,7 @@ export function buildSceneBookmarkSnapshot(options: {
   meshes: readonly BookmarkMeshLike[];
   volumeWorkspacePaths: ReadonlyMap<string, string>;
   meshWorkspacePaths: ReadonlyMap<string, string>;
-  meshLayerWorkspacePaths?: ReadonlyMap<object, string>;
+  meshLayerWorkspacePaths?: WeakMap<object, string> | ReadonlyMap<object, string>;
   meshShaderNames?: ReadonlyMap<string, MeshShaderName>;
   validColormaps: readonly string[];
   sliceType: NiivueSceneBookmark["sliceType"];

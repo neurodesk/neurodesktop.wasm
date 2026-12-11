@@ -199,7 +199,6 @@ export function createSceneSection(deps: SceneSectionDeps) {
     const prevVolXform = new Map(state.volumeXformCode);
     const prevVolRawHdr = new Map(state.volumeRawHeader);
     const prevMeshWs = new Map(state.meshWorkspacePaths);
-    const prevMeshLayerWs = new Map<object, string>(state.meshLayerWorkspacePaths ?? []);
     const prevMeshShaders = new Map(state.meshShaderNames);
 
     let prevBookmark: NiivueSceneBookmark | undefined;
@@ -265,10 +264,6 @@ export function createSceneSection(deps: SceneSectionDeps) {
       for (const [k, v] of prevVolRawHdr) state.volumeRawHeader.set(k, v);
       state.meshWorkspacePaths.clear();
       for (const [k, v] of prevMeshWs) state.meshWorkspacePaths.set(k, v);
-      if (state.meshLayerWorkspacePaths) {
-        state.meshLayerWorkspacePaths.clear();
-        for (const [k, v] of prevMeshLayerWs) state.meshLayerWorkspacePaths.set(k, v);
-      }
       state.meshShaderNames.clear();
       for (const [k, v] of prevMeshShaders) state.meshShaderNames.set(k, v);
       try {
@@ -341,7 +336,6 @@ export function createSceneSection(deps: SceneSectionDeps) {
         nv.updateGLVolume();
       }
       state.meshWorkspacePaths.clear();
-      state.meshLayerWorkspacePaths?.clear();
       state.meshShaderNames.clear();
       if (meshes.length) {
         if (state.disposed || !state.ready) return;

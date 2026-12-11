@@ -535,17 +535,57 @@ async function start(): Promise<void> {
   stage.replaceChildren(frame);
 
   if (pendingBundleUrl) {
+    let bundleToast: HTMLDivElement | undefined;
+    let bundleToastTimer: ReturnType<typeof setTimeout> | undefined;
+    const showBundleToast = (msg: string, kind: "info" | "done" | "error") => {
+      if (bundleToastTimer !== undefined) {
+        clearTimeout(bundleToastTimer);
+        bundleToastTimer = undefined;
+      }
+      if (!bundleToast) {
+        bundleToast = document.createElement("div");
+        bundleToast.dataset.testid = "jupyter-bundle-toast";
+        bundleToast.setAttribute("role", kind === "error" ? "alert" : "status");
+        bundleToast.style.cssText =
+          "position:fixed;right:14px;bottom:14px;z-index:2000;max-width:440px;display:flex;align-items:center;gap:10px;padding:9px 12px;border-radius:8px;font:12px/1.4 system-ui,sans-serif;box-shadow:0 6px 20px rgba(0,0,0,0.45);border:1px solid #30363d;background:#161b22;color:#e6edf3;";
+        document.body.append(bundleToast);
+      }
+      bundleToast.style.borderColor = kind === "error" ? "#f85149" : kind === "done" ? "#3fb950" : "#58a6ff";
+      const text = document.createElement("span");
+      text.textContent = msg;
+      const closeBtn = document.createElement("button");
+      closeBtn.type = "button";
+      closeBtn.textContent = "×";
+      closeBtn.setAttribute("aria-label", "Dismiss bundle notification");
+      closeBtn.style.cssText =
+        "border:0;background:transparent;color:#8b949e;cursor:pointer;font-size:15px;line-height:1;padding:0 2px;";
+      closeBtn.addEventListener("click", () => {
+        if (bundleToastTimer !== undefined) clearTimeout(bundleToastTimer);
+        bundleToast?.remove();
+        bundleToast = undefined;
+      });
+      bundleToast.replaceChildren(text, closeBtn);
+      if (kind === "done") {
+        bundleToastTimer = setTimeout(() => {
+          bundleToast?.remove();
+          bundleToast = undefined;
+        }, 6000);
+      }
+    };
+
     void import("../storage/hosted-bundle-ui.ts")
       .then(({ handleHostedBundleParam }) =>
         handleHostedBundleParam(pendingBundleUrl!, {
           workspace,
           opfs,
           onStatus: (msg, kind) => {
-            if (kind === "error") {
-              headerUi?.setRuntimeStatus(msg, "failed");
-            } else {
-              console.info("[neurodesk bundle]", msg);
-            }
+            const toastKind: "info" | "done" | "error" =
+              kind === "error"
+                ? "error"
+                : /^Imported\b|cancelled|no importable/i.test(msg)
+                  ? "done"
+                  : "info";
+            showBundleToast(msg, toastKind);
           },
           onImported: (res) => {
             const now = Date.now();
@@ -562,7 +602,7 @@ async function start(): Promise<void> {
         }),
       )
       .catch((err) => {
-        headerUi?.setRuntimeStatus(`Workshop bundle failed: ${errorText(err)}`, "failed");
+        showBundleToast(`Workshop bundle failed: ${errorText(err)}`, "error");
       });
   }
 

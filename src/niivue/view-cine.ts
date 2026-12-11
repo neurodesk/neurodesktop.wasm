@@ -13,6 +13,8 @@ export interface CineControllerHost {
   setCurrentFrame4D: (frame: number) => void;
   refreshRoiStatsPanel: () => void;
   refreshTimeSeriesPanel: () => void;
+  refreshRegQc?: () => void;
+  refreshHistogram?: () => void;
   emitStateChange: () => void;
 }
 
@@ -83,6 +85,8 @@ export function createCineController(host: CineControllerHost): CineController {
       // Refresh suspended panels once playback pauses.
       host.refreshRoiStatsPanel();
       host.refreshTimeSeriesPanel();
+      host.refreshRegQc?.();
+      host.refreshHistogram?.();
       host.emitStateChange();
       return;
     }
@@ -113,6 +117,8 @@ export function createCineController(host: CineControllerHost): CineController {
     if (!cinePlaying) {
       host.refreshRoiStatsPanel();
       host.refreshTimeSeriesPanel();
+      host.refreshRegQc?.();
+      host.refreshHistogram?.();
       host.emitStateChange();
     }
   }

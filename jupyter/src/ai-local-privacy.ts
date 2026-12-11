@@ -1,4 +1,7 @@
-import { notifyLocalPrivacyQuotaWarning } from "./ai-local-constants.ts";
+import {
+  notifyLocalPrivacyQuotaCleared,
+  notifyLocalPrivacyQuotaWarning,
+} from "./ai-local-constants.ts";
 
 export interface LocalChatStorageLike {
   getItem(key: string): string | null;
@@ -286,6 +289,7 @@ export class LocalChatPrivacyStore {
   private ownRevokedDirty = false;
   private readonly persistedRevokedIds = new Set<string>();
   private readonly ownRevokedKeys = new Set<string>();
+  private compactingInFlight = false;
   private quotaWarningEmitted = false;
   private everUsedShards = false;
   private lastDiskReadFailed = false;
@@ -610,6 +614,14 @@ export class LocalChatPrivacyStore {
       if (revokedIds === undefined && this.ownRevokedIds.every((id) => this.persistedRevokedIds.has(id))) {
         this.ownRevokedDirty = false;
       }
+      if (revokedIds === undefined && !this.compactingInFlight && this.ownRevokedKeys.size > 16) {
+        this.compactingInFlight = true;
+        void this.compactRevocationShards()
+          .catch(() => {})
+          .finally(() => {
+            this.compactingInFlight = false;
+          });
+      }
       return { ok: true, quotaError: false, writtenKey: key };
     } catch (err) {
       return { ok: false, quotaError: isQuotaExceededError(err) };
@@ -728,6 +740,7 @@ export class LocalChatPrivacyStore {
   private persistRevokedShardWithQuotaRetry(): boolean {
     if (!this.storage || this.ownRevokedIds.length === 0) return true;
     let freedAny = false;
+    let sawQuota = false;
     let lastWasQuotaError = false;
     const maxEvictRounds = 5;
     for (let attempt = 0; attempt <= maxEvictRounds; attempt++) {
@@ -737,6 +750,7 @@ export class LocalChatPrivacyStore {
         return true;
       }
       lastWasQuotaError = res.quotaError;
+      if (res.quotaError) sawQuota = true;
       if (!res.quotaError || attempt === maxEvictRounds) break;
       // Non-recursive: evict only pure-remote shards (requiring zero quota) to free space for `:r:`.
       const freed = this.pruneExcessShards(undefined, undefined, 1 << attempt);
@@ -749,13 +763,21 @@ export class LocalChatPrivacyStore {
       const removedGrants = this.removeRemoteShardsContaining(new Set(this.ownRevokedIds));
       if (removedGrants > 0) {
         freedAny = true;
-        if (this.persistRevokedShard().ok) {
+        const retryRes = this.persistRevokedShard();
+        if (retryRes.ok) {
           this.refreshFromDisk();
           return true;
         }
+        if (retryRes.quotaError) sawQuota = true;
       }
     }
     if (freedAny) this.refreshFromDisk();
+    if (sawQuota && !this.quotaWarningEmitted) {
+      this.quotaWarningEmitted = true;
+      notifyLocalPrivacyQuotaWarning(
+        "Browser storage quota is full: local-only revocation markers could not be saved across reloads (active session protection remains enforced).",
+      );
+    }
     return false;
   }
 
@@ -989,6 +1011,10 @@ export class LocalChatPrivacyStore {
         }
         return;
       }
+    }
+    if (this.quotaWarningEmitted) {
+      this.quotaWarningEmitted = false;
+      notifyLocalPrivacyQuotaCleared();
     }
     this.pruneExcessShards();
     this.refreshFromDisk();

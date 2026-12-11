@@ -269,6 +269,34 @@ export async function prepareOfflineWorkspace(ctx: StorageBridgeContext) {
   return res;
 }
 
+const inFlightBrainMaskOutputs = new WeakMap<Workspace, Set<string>>();
+
+function getInFlightBrainMaskSet(workspace: Workspace): Set<string> {
+  let set = inFlightBrainMaskOutputs.get(workspace);
+  if (!set) {
+    set = new Set<string>();
+    inFlightBrainMaskOutputs.set(workspace, set);
+  }
+  return set;
+}
+
+function normalizeBrainMaskPath(raw: string, label: string): string {
+  const trimmed = raw.trim().replace(/\\/g, "/");
+  const parts: string[] = [];
+  for (const seg of trimmed.split("/")) {
+    if (!seg || seg === ".") continue;
+    if (seg === ".." || seg.includes("\0")) {
+      throw new Error(`Invalid ${label} path: ${raw}`);
+    }
+    parts.push(seg);
+  }
+  const normalized = parts.join("/");
+  if (!normalized) {
+    throw new Error(`Invalid ${label} path: ${raw}`);
+  }
+  return normalized;
+}
+
 export async function runBrainMask(
   ctx: StorageBridgeContext,
   inputPath: string,
@@ -285,66 +313,128 @@ export async function runBrainMask(
   if (ctx.opfs.isReadOnly()) {
     throw new Error("Tab is read-only — reload to acquire the /data OPFS write lock before saving a brain mask.");
   }
-  const cleanIn = inputPath.replace(/^\/+/, "");
-  const raw = await ctx.workspace.read(cleanIn);
-  if (!raw) throw new Error(`Volume not found in /data: ${cleanIn}`);
-  const explicitOut = outputPath && outputPath.trim() ? outputPath.trim().replace(/^\/+/, "") : undefined;
+  const cleanIn = normalizeBrainMaskPath(inputPath, "input");
+  const explicitOut =
+    outputPath && outputPath.trim() ? normalizeBrainMaskPath(outputPath, "destination") : undefined;
+
+  const inFlight = getInFlightBrainMaskSet(ctx.workspace);
+  let reservedPath: string | undefined;
+
   if (explicitOut) {
     if (explicitOut === cleanIn) {
       throw new Error(`Destination path cannot overwrite the input volume: /data/${explicitOut}`);
     }
+    if (!/\.nii(\.gz)?$/i.test(explicitOut)) {
+      throw new Error(`Destination path must end with .nii or .nii.gz: /data/${explicitOut}`);
+    }
     if (ctx.workspace.isReadOnly(explicitOut)) {
       throw new Error(`Destination path is inside a read-only mounted folder: /data/${explicitOut}`);
     }
-    if (await ctx.workspace.exists(explicitOut)) {
+    if (inFlight.has(explicitOut)) {
+      throw new Error(`Destination file is already being written by another brain mask job: /data/${explicitOut}`);
+    }
+    inFlight.add(explicitOut);
+    reservedPath = explicitOut;
+  }
+
+  try {
+    if (explicitOut && (await ctx.workspace.exists(explicitOut))) {
       throw new Error(`Destination file already exists (refusing to overwrite): /data/${explicitOut}`);
     }
-  }
-  const wantGzip = explicitOut ? !/\.nii$/i.test(explicitOut) : true;
-  const { computeBrainMaskNiftiBytes } = await import("../niivue/brain-mask.ts");
-  const { bytes, gzipped, result, geometryPreservedFromRawHeader } = await computeBrainMaskNiftiBytes(raw, {
-    gzip: wantGzip,
-  });
-  const ext = gzipped ? ".nii.gz" : ".nii";
+    const raw = await ctx.workspace.read(cleanIn);
+    if (!raw) throw new Error(`Volume not found in /data: ${cleanIn}`);
 
-  let maskPath: string;
-  if (explicitOut) {
-    if (!gzipped && /\.nii\.gz$/i.test(explicitOut)) {
-      throw new Error(`Cannot write gzipped .nii.gz output because browser CompressionStream is unavailable; use a .nii path instead.`);
+    const wantGzip = explicitOut ? !/\.nii$/i.test(explicitOut) : true;
+    const { computeBrainMaskNiftiBytes } = await import("../niivue/brain-mask.ts");
+    const { bytes, gzipped, result, geometryPreservedFromRawHeader } = await computeBrainMaskNiftiBytes(raw, {
+      gzip: wantGzip,
+    });
+    const ext = gzipped ? ".nii.gz" : ".nii";
+
+    let maskPath: string;
+    if (explicitOut) {
+      if (!gzipped && /\.nii\.gz$/i.test(explicitOut)) {
+        throw new Error(
+          `Cannot write gzipped .nii.gz output because browser CompressionStream is unavailable; use a .nii path instead.`,
+        );
+      }
+      maskPath = explicitOut;
+    } else {
+      const redirected = outputPathFor(ctx.workspace, cleanIn).path;
+      const slash = redirected.lastIndexOf("/");
+      const dir = slash >= 0 ? redirected.slice(0, slash) : "derivatives";
+      const baseName = slash >= 0 ? redirected.slice(slash + 1) : redirected;
+      const stem = baseName.replace(/\.nii(\.gz)?$/i, "") || "volume";
+      let candidate = "";
+      for (let attempt = 0; attempt < 64; attempt++) {
+        const suffix = attempt === 0 ? "" : `_${attempt + 1}`;
+        const rawDest = await ctx.workspace.unique(dir, `${stem}_brainmask${suffix}${ext}`);
+        const mapped = outputPathFor(ctx.workspace, rawDest).path;
+        if (!inFlight.has(mapped)) {
+          inFlight.add(mapped);
+          reservedPath = mapped;
+          candidate = mapped;
+          break;
+        }
+      }
+      if (!candidate) {
+        throw new Error("Could not allocate a unique output path for brain mask.");
+      }
+      maskPath = candidate;
     }
-    maskPath = explicitOut;
-  } else {
-    const redirected = outputPathFor(ctx.workspace, cleanIn).path;
-    const slash = redirected.lastIndexOf("/");
-    const dir = slash >= 0 ? redirected.slice(0, slash) : "derivatives";
-    const baseName = slash >= 0 ? redirected.slice(slash + 1) : redirected;
-    const stem = baseName.replace(/\.nii(\.gz)?$/i, "") || "volume";
-    const rawDest = await ctx.workspace.unique(dir, `${stem}_brainmask${ext}`);
-    maskPath = outputPathFor(ctx.workspace, rawDest).path;
-  }
 
-  const parentParts = maskPath.split("/").slice(0, -1);
-  let curDir = "";
-  for (const part of parentParts) {
-    curDir = curDir ? `${curDir}/${part}` : part;
-    if (!(await ctx.workspace.exists(curDir))) {
-      await ctx.workspace.mkdir(curDir);
+    if (ctx.opfs.isReadOnly()) {
+      throw new Error("Tab is read-only — reload to acquire the /data OPFS write lock before saving a brain mask.");
     }
-  }
-  await ctx.workspace.write(maskPath, bytes);
-  const now = Date.now();
-  ctx.dirMtimes.delete(maskPath);
-  const parentSlash = maskPath.lastIndexOf("/");
-  ctx.dirMtimes.stable(parentSlash > 0 ? maskPath.slice(0, parentSlash) : "", now);
-  ctx.dirMtimes.stable("", now);
+    if (ctx.workspace.isReadOnly(maskPath)) {
+      throw new Error(`Destination path is inside a read-only mounted folder: /data/${maskPath}`);
+    }
 
-  return {
-    maskPath,
-    threshold: result.threshold,
-    brainVoxels: result.brainVoxels,
-    holesFilled: result.holesFilled,
-    brainVolumeMl: result.brainVolumeMl,
-    bytes: bytes.byteLength,
-    geometryPreservedFromRawHeader,
-  };
+    const isMounted = Boolean(ctx.workspace.mountedRootFor?.(maskPath));
+    if (!isMounted && typeof ctx.workspace.commitStagedMemoryFiles === "function") {
+      try {
+        ctx.workspace.commitStagedMemoryFiles(
+          new Map([[maskPath, bytes]]),
+          new Map([[maskPath, { existed: false }]]),
+        );
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        if (/created concurrently|already exists/i.test(msg)) {
+          throw new Error(`Destination file already exists (refusing to overwrite): /data/${maskPath}`);
+        }
+        throw err;
+      }
+    } else {
+      if (await ctx.workspace.exists(maskPath)) {
+        throw new Error(`Destination file already exists (refusing to overwrite): /data/${maskPath}`);
+      }
+      const parentParts = maskPath.split("/").slice(0, -1);
+      let curDir = "";
+      for (const part of parentParts) {
+        curDir = curDir ? `${curDir}/${part}` : part;
+        if (!(await ctx.workspace.exists(curDir))) {
+          await ctx.workspace.mkdir(curDir);
+        }
+      }
+      await ctx.workspace.write(maskPath, bytes);
+    }
+
+    const now = Date.now();
+    ctx.dirMtimes.delete(maskPath);
+    const parentSlash = maskPath.lastIndexOf("/");
+    ctx.dirMtimes.stable(parentSlash > 0 ? maskPath.slice(0, parentSlash) : "", now);
+    ctx.dirMtimes.stable("", now);
+
+    return {
+      maskPath,
+      threshold: result.threshold,
+      brainVoxels: result.brainVoxels,
+      holesFilled: result.holesFilled,
+      brainVolumeMl: result.brainVolumeMl,
+      bytes: bytes.byteLength,
+      geometryPreservedFromRawHeader,
+    };
+  } finally {
+    if (reservedPath) inFlight.delete(reservedPath);
+  }
 }

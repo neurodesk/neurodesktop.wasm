@@ -218,6 +218,7 @@ export function isBrowserLocalLanguageModel(model: unknown): boolean {
 
 export type LocalPrivacyQuotaWarningListener = (message: string) => void;
 const privacyQuotaWarningListeners = new Set<LocalPrivacyQuotaWarningListener>();
+const privacyQuotaClearedListeners = new Set<() => void>();
 
 export function subscribeLocalPrivacyQuotaWarning(listener: LocalPrivacyQuotaWarningListener): () => void {
   privacyQuotaWarningListeners.add(listener);
@@ -226,10 +227,27 @@ export function subscribeLocalPrivacyQuotaWarning(listener: LocalPrivacyQuotaWar
   };
 }
 
+export function subscribeLocalPrivacyQuotaCleared(listener: () => void): () => void {
+  privacyQuotaClearedListeners.add(listener);
+  return () => {
+    privacyQuotaClearedListeners.delete(listener);
+  };
+}
+
 export function notifyLocalPrivacyQuotaWarning(message: string): void {
   for (const listener of privacyQuotaWarningListeners) {
     try {
       listener(message);
+    } catch {
+      // Ignore listener errors.
+    }
+  }
+}
+
+export function notifyLocalPrivacyQuotaCleared(): void {
+  for (const listener of privacyQuotaClearedListeners) {
+    try {
+      listener();
     } catch {
       // Ignore listener errors.
     }

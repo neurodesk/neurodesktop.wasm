@@ -32,6 +32,7 @@ import {
   LOCAL_AI_OFFLINE_MODELS,
   clearLocalAiModelCache,
   detectCachedLocalAiModels,
+  inspectOfflineReadiness,
 } from "../../src/storage/offline-readiness.ts";
 import {
   parseBrainVisionPreview,
@@ -314,7 +315,7 @@ test("Wave AE Track 1: compactRevocationShards compacts >16 write-once :r:w-* sh
   }
 });
 
-test("Wave AE Track 1: subscribeLocalPrivacyQuotaWarning fires once when local shard persistence hits quota", () => {
+test("Wave AE Track 1: subscribeLocalPrivacyQuotaWarning fires once when local shard OR revocation persistence hits quota", () => {
   const storage = new MemoryStorage();
   storage.setItem("unrelated-filler", "x".repeat(400));
   storage.quotaChars = 420; // leaves no room for local shard
@@ -326,6 +327,17 @@ test("Wave AE Track 1: subscribeLocalPrivacyQuotaWarning fires once when local s
     store.markLocalChat("chat-quota-2");
     assert.equal(warnings.length, 1);
     assert.match(warnings[0], /quota/i);
+
+    // Revocation persistence hitting full quota ALSO emits quota warning before early return
+    const revStorage = new MemoryStorage();
+    const revStore = new LocalChatPrivacyStore(revStorage);
+    revStore.markRemoteMessages(["msg-rev-quota"]);
+    revStorage.setItem("unrelated-filler", "y".repeat(600));
+    revStorage.quotaChars = 610;
+    const beforeCount = warnings.length;
+    revStore.markLocalChat("chat-rev-quota", ["msg-rev-quota"]);
+    assert.equal(warnings.length, beforeCount + 1, "Failed revocation persistence at full quota must warn");
+    assert.match(warnings.at(-1)!, /quota/i);
   } finally {
     unsub();
   }
@@ -405,7 +417,20 @@ test("Wave AE Track 2: computeBrainMaskNiftiBytes & runBrainMask preserve UINT32
     errorText: (e: unknown) => String(e),
   };
   await assert.rejects(() => runBrainMask(bridgeCtx, "scan.nii", "scan.nii"), /overwrite the input/i);
+  await assert.rejects(() => runBrainMask(bridgeCtx, "scan.nii", "./scan.nii"), /overwrite the input/i);
+  await assert.rejects(() => runBrainMask(bridgeCtx, "scan.nii", "mask.txt"), /\.nii/i);
   await assert.rejects(() => runBrainMask(bridgeCtx, "scan.nii", "existing.nii.gz"), /already exists/i);
+
+  // Two concurrent runBrainMask calls targeting the same explicit destination must NOT overwrite each other
+  const [c1, c2] = await Promise.allSettled([
+    runBrainMask(bridgeCtx, "scan.nii", "race_mask.nii.gz"),
+    runBrainMask(bridgeCtx, "scan.nii", "race_mask.nii.gz"),
+  ]);
+  const fulfilled = [c1, c2].filter((r) => r.status === "fulfilled");
+  const rejected = [c1, c2].filter((r) => r.status === "rejected");
+  assert.equal(fulfilled.length, 1, "Exactly one concurrent call to the same explicit output may succeed");
+  assert.equal(rejected.length, 1, "Second concurrent call to the same explicit output must reject");
+
   const niiRes = await runBrainMask(bridgeCtx, "scan.nii", "out_mask.nii");
   assert.equal(niiRes.maskPath, "out_mask.nii");
   const savedUncompressed = await ws.read("out_mask.nii");
@@ -489,28 +514,100 @@ test("Wave AE Track 2: new AI tools (open_in_eeg, compare_volumes, run_brain_mas
   assert.deepEqual(off.localAiModelsCached, ["onnx-community/Qwen2.5-0.5B-Instruct"]);
 });
 
-test("Wave AE Track 2: LOCAL_AI_OFFLINE_MODELS matches BROWSER_LOCAL_MODELS, requires weights+meta, and clears only transformers-cache", async () => {
+test("Wave AE Track 2: LOCAL_AI_OFFLINE_MODELS matches BROWSER_LOCAL_MODELS, requires .onnx+tokenizer+config, isolates lmLite, and clears only transformers-cache", async () => {
   assert.deepEqual([...LOCAL_AI_OFFLINE_MODELS], [...BROWSER_LOCAL_MODELS]);
 
-  // Weight alone without tokenizer/config JSON is incomplete -> not reported as cached
+  // Weight alone, .onnx_data alone, or missing either tokenizer.json / config.json is incomplete
   assert.deepEqual(
     detectCachedLocalAiModels([
       "https://huggingface.co/onnx-community/Qwen2.5-0.5B-Instruct/resolve/main/onnx/model_q4.onnx",
     ]),
     [],
   );
+  assert.deepEqual(
+    detectCachedLocalAiModels([
+      "https://huggingface.co/onnx-community/Qwen2.5-0.5B-Instruct/resolve/main/onnx/model_q4.onnx_data",
+      "https://huggingface.co/onnx-community/Qwen2.5-0.5B-Instruct/resolve/main/config.json",
+      "https://huggingface.co/onnx-community/Qwen2.5-0.5B-Instruct/resolve/main/tokenizer.json",
+    ]),
+    [],
+    ".onnx_data without .onnx graph must not be reported as cached",
+  );
+  assert.deepEqual(
+    detectCachedLocalAiModels([
+      "https://huggingface.co/onnx-community/Qwen2.5-0.5B-Instruct/resolve/main/onnx/model_q4.onnx",
+      "https://huggingface.co/onnx-community/Qwen2.5-0.5B-Instruct/resolve/main/tokenizer.json",
+    ]),
+    [],
+    "Missing config.json must not be reported as cached",
+  );
 
-  // Complete SmolLM2 + Qwen2.5 (weights + tokenizer/config)
+  // Complete SmolLM2 + Qwen2.5 (.onnx graph + tokenizer.json + config.json)
   const models = detectCachedLocalAiModels([
     "https://huggingface.co/onnx-community/Qwen2.5-0.5B-Instruct/resolve/main/onnx/model_q4.onnx",
     "https://huggingface.co/onnx-community/Qwen2.5-0.5B-Instruct/resolve/main/tokenizer.json",
+    "https://huggingface.co/onnx-community/Qwen2.5-0.5B-Instruct/resolve/main/config.json",
     "https://huggingface.co/HuggingFaceTB/SmolLM2-135M-Instruct/resolve/main/onnx/model_q4.onnx",
+    "https://huggingface.co/HuggingFaceTB/SmolLM2-135M-Instruct/resolve/main/tokenizer.json",
     "https://huggingface.co/HuggingFaceTB/SmolLM2-135M-Instruct/resolve/main/config.json",
   ]);
   assert.deepEqual(models, [
     "onnx-community/Qwen2.5-0.5B-Instruct",
     "HuggingFaceTB/SmolLM2-135M-Instruct",
   ]);
+
+  // lmLite-only ML cache (summary.mlCacheEntries > 0, localAiCacheEntries = 0) must NOT mark Local AI "partial"
+  const ws = new Workspace(new LocalMemoryFs());
+  const lmLiteOnlyReport = await inspectOfflineReadiness({
+    workspace: ws,
+    opfs: {
+      state: () => "disabled",
+      isEnabled: () => false,
+      isReadOnly: () => false,
+      probeWriterLockAvailable: async () => false,
+      lastError: () => undefined,
+    },
+    repository: "neurodesk.ardc.edu.au",
+    getSummary: async () => ({
+      opfsSupported: true,
+      persistEnabled: false,
+      opfsState: "disabled",
+      opfsFiles: 0,
+      opfsBytes: 0,
+      cvmfsObjects: 0,
+      cvmfsBytes: 0,
+      cvmfsBudgetPreset: "auto",
+      archiveRangeEntries: 0,
+      mlCacheEntries: 5,
+      mlCacheBytes: 12_000_000,
+      mlCacheUnknownSizeEntries: 0,
+      pyodideCacheEntries: 0,
+      pyodideCacheBytes: 0,
+      pyodideCacheUnknownSizeEntries: 0,
+      assetCacheEntries: 0,
+      assetCacheBytes: 0,
+      containerSource: "auto",
+    }),
+    listSavedArchives: async () => [],
+    hasServiceWorkerController: () => false,
+    isOnline: () => true,
+    inspectCaches: async () => ({
+      shellHtmlPaths: [],
+      currentShellCached: false,
+      requiredShellAssets: 0,
+      cachedRequiredShellAssets: 0,
+      pyodideCoreComplete: false,
+      localAiModelsCached: [],
+      localAiCacheEntries: 0,
+      localAiCacheBytes: 0,
+      localAiCacheUnknownSizeEntries: 0,
+    }),
+  });
+  assert.equal(
+    lmLiteOnlyReport.checks.find((c) => c.id === "local-ai")?.status,
+    "missing",
+    "lmLite-only cache entries must not mark Browser-Local AI as partial",
+  );
 
   const deleted: string[] = [];
   const fakeCaches = {
@@ -542,12 +639,28 @@ test("Wave AE Track 3: computeVolumeHistogram computes accurate percentiles & ha
   assert.ok(hist.p98 >= 95 && hist.p98 <= 100, `unexpected p98=${hist.p98}`);
   assert.ok(hist.p1 <= hist.p2 && hist.p98 <= hist.p99);
 
-  // Constant volume guard (no NaN)
+  // Constant volume guard: exact stats (no synthetic epsilon) and no NaN
   const flat = new Float32Array(64).fill(7);
   const flatHist = computeVolumeHistogram({ id: "v2", img: flat, hdr: { dims: [3, 4, 4, 4] } }, 0, undefined, 32);
   assert.ok(flatHist);
   assert.equal(Number.isFinite(flatHist.mean), true);
   assert.equal(flatHist.std, 0);
+  assert.equal(flatHist.min, 7);
+  assert.equal(flatHist.max, 7);
+  assert.equal(flatHist.p1, 7);
+  assert.equal(flatHist.p2, 7);
+  assert.equal(flatHist.p98, 7);
+  assert.equal(flatHist.p99, 7);
+
+  // Periodic alternating >131k volume: reservoir sampling must not alias stride-2 populations
+  const periodic = new Float32Array(200_000);
+  for (let i = 0; i < periodic.length; i++) periodic[i] = i % 2 === 0 ? 10 : 20;
+  const perHist = computeVolumeHistogram({ id: "v-per", img: periodic, hdr: { dims: [3, 100, 100, 20] } }, 0, undefined, 64);
+  assert.ok(perHist);
+  assert.equal(perHist.p1, 10);
+  assert.equal(perHist.p2, 10);
+  assert.equal(perHist.p98, 20);
+  assert.equal(perHist.p99, 20);
 
   // Extreme outlier regression: 99 voxels at 1 and 1 outlier at 1e9 must NOT invent phantom p2/p98
   const outlier = new Float32Array(100).fill(1);
@@ -759,43 +872,50 @@ test("Wave AE Track 4: fetchHostedSessionBundle enforces allowlist, redirects, b
     /allowlist/i,
   );
 
-  // Rejects 302 redirect from trusted host to untrusted host BEFORE fetching external host
-  let redirectFetches = 0;
+  const makeRespWithUrl = (body: BodyInit | null, finalUrl: string, redirected = true): Response => {
+    const r = new Response(body, { status: 200 });
+    Object.defineProperty(r, "url", { value: finalUrl });
+    Object.defineProperty(r, "redirected", { value: redirected });
+    return r;
+  };
+
+  // Canonical OSF redirect (osf.io -> files.us.osf.io) works in browsers with redirect: "follow"
+  const osfOk = await fetchHostedSessionBundle("https://osf.io/abc12/download", {
+    fetchImpl: async (_url, init) => {
+      assert.equal(init?.redirect, "follow");
+      return makeRespWithUrl(zipBody, "https://files.us.osf.io/v1/resources/abc12/providers/osfstorage/workshop.zip");
+    },
+  });
+  assert.equal(osfOk.bytes.byteLength, zipBytes.byteLength);
+
+  // Rejects redirect from trusted host to untrusted host
   await assert.rejects(
     () =>
       fetchHostedSessionBundle("https://zenodo.org/records/1/files/a.zip", {
-        fetchImpl: async (_url, init) => {
-          redirectFetches += 1;
-          assert.equal(init?.redirect, "manual");
-          return new Response(null, {
-            status: 302,
-            headers: { Location: "https://untrusted.example/a.zip" },
-          });
-        },
+        fetchImpl: async () => makeRespWithUrl(zipBody, "https://untrusted.example/a.zip"),
       }),
     /Redirected/i,
   );
-  assert.equal(redirectFetches, 1, "Must reject unconsented redirect before contacting target host");
 
-  // Rejects 302 redirect from approved external host A to unapproved external host B
-  let crossExternalFetches = 0;
+  // Rejects redirect from approved external host A to external host B OR even to an allowlisted host
   await assert.rejects(
     () =>
       fetchHostedSessionBundle("https://host-a.example/a.zip", {
         allowUntrustedHost: true,
-        fetchImpl: async () => {
-          crossExternalFetches += 1;
-          return new Response(null, {
-            status: 302,
-            headers: { Location: "https://host-b.example/b.zip" },
-          });
-        },
+        fetchImpl: async () => makeRespWithUrl(zipBody, "https://host-b.example/b.zip"),
       }),
     /Redirected/i,
   );
-  assert.equal(crossExternalFetches, 1, "Approval for host A must never follow redirect to host B");
+  await assert.rejects(
+    () =>
+      fetchHostedSessionBundle("https://host-a.example/a.zip", {
+        allowUntrustedHost: true,
+        fetchImpl: async () => makeRespWithUrl(zipBody, "https://zenodo.org/records/1/files/a.zip"),
+      }),
+    /Redirected/i,
+  );
 
-  // Rejects opaque redirects without following
+  // Rejects opaque/unverifiable redirects
   await assert.rejects(
     () =>
       fetchHostedSessionBundle("https://zenodo.org/records/1/files/opaque.zip", {
@@ -805,7 +925,14 @@ test("Wave AE Track 4: fetchHostedSessionBundle enforces allowlist, redirects, b
           return r;
         },
       }),
-    /opaque redirect/i,
+    /unverifiable/i,
+  );
+  await assert.rejects(
+    () =>
+      fetchHostedSessionBundle("https://zenodo.org/records/1/files/empty-url.zip", {
+        fetchImpl: async () => makeRespWithUrl(zipBody, "", true),
+      }),
+    /unverifiable/i,
   );
 
   // Rejects non-ZIP payload
@@ -929,7 +1056,7 @@ test("Wave AE Track 5: parseEdfBdfPreview & parseBrainVisionPreview decode chann
   assert.equal(bv.markers[0].label, "S  1");
   assert.ok(Math.abs(bv.markers[0].onsetSec - 4 / 250) < 1e-6);
 
-  // BrainVision INT_32 exact decoding (regression: previously misdecoded as INT_16)
+  // BrainVision INT_32 & UINT_32 exact 64-bit precision decoding (>2^24 values stay distinct in Float64Array)
   const vhdr32 = [
     "[Common Infos]",
     "DataFile=i32.eeg",
@@ -943,16 +1070,28 @@ test("Wave AE Track 5: parseEdfBdfPreview & parseBrainVisionPreview decode chann
   ].join("\n");
   const i32Raw = new Uint8Array(8);
   const i32Dv = new DataView(i32Raw.buffer);
-  i32Dv.setInt32(0, 100_000, true);
-  i32Dv.setInt32(4, -100_000, true);
+  i32Dv.setInt32(0, 1_000_000_001, true);
+  i32Dv.setInt32(4, -1_000_000_002, true);
   const bv32 = await parseBrainVisionPreview(
     new TextEncoder().encode(vhdr32),
     "i32.vhdr",
     async (s) => (s === "i32.eeg" ? i32Raw : undefined),
   );
   assert.equal(bv32.channels[0].samples.length, 2);
-  assert.equal(bv32.channels[0].samples[0], 100_000);
-  assert.equal(bv32.channels[0].samples[1], -100_000);
+  assert.equal(bv32.channels[0].samples[0], 1_000_000_001);
+  assert.equal(bv32.channels[0].samples[1], -1_000_000_002);
+
+  const u32Raw = new Uint8Array(8);
+  const u32Dv = new DataView(u32Raw.buffer);
+  u32Dv.setUint32(0, 3_000_000_001, true);
+  u32Dv.setUint32(4, 3_000_000_002, true);
+  const bvU32 = await parseBrainVisionPreview(
+    new TextEncoder().encode(vhdr32.replace("INT_32", "UINT_32")),
+    "u32.vhdr",
+    async (s) => (s === "i32.eeg" ? u32Raw : undefined),
+  );
+  assert.equal(bvU32.channels[0].samples[0], 3_000_000_001);
+  assert.equal(bvU32.channels[0].samples[1], 3_000_000_002);
 
   // Unsupported BrainVision format rejected cleanly without garbage traces
   const bvBad = await parseBrainVisionPreview(

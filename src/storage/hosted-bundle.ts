@@ -135,10 +135,14 @@ export async function fetchHostedSessionBundle(
     );
   }
   const approvedExternalHost = !info.trustedHost && options?.allowUntrustedHost === true ? info.host : undefined;
+  // Policy:
+  // - If the user explicitly confirmed an external (non-allowlisted) host, pin strictly to that
+  //   exact host — never silently accept a redirect to any other host (even an allowlisted one).
+  // - If the initial URL is on the curated academic allowlist (e.g. osf.io -> files.*.osf.io or
+  //   zenodo.org /record/ -> /records/), permit redirects only within the curated trusted hosts.
   const isHostPermitted = (candidate: ValidatedHostedBundleUrl): boolean => {
-    if (candidate.trustedHost) return true;
-    if (approvedExternalHost && candidate.host === approvedExternalHost) return true;
-    return false;
+    if (approvedExternalHost) return candidate.host === approvedExternalHost;
+    return candidate.trustedHost;
   };
 
   const maxBytes = Math.max(1024, Math.min(MAX_HOSTED_BUNDLE_BYTES, Math.trunc(options?.maxBytes ?? MAX_HOSTED_BUNDLE_BYTES)));
@@ -148,48 +152,16 @@ export async function fetchHostedSessionBundle(
   const controller = typeof AbortController !== "undefined" ? new AbortController() : undefined;
   const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : undefined;
   try {
-    let currentInfo = info;
-    let resp: Response | undefined;
-    const maxRedirects = 3;
-    for (let hop = 0; hop <= maxRedirects; hop++) {
-      resp = await fetchFn(currentInfo.href, {
-        credentials: "omit",
-        redirect: "manual",
-        signal: controller?.signal,
-      });
-      if (resp.type === "opaqueredirect") {
-        await resp.body?.cancel().catch(() => {});
-        throw new Error(
-          `Hosted bundle URL from "${currentInfo.host}" returned an opaque redirect that cannot be verified before following. Use a direct final download URL.`,
-        );
-      }
-      if (resp.status >= 300 && resp.status < 400) {
-        const loc = resp.headers.get("Location");
-        await resp.body?.cancel().catch(() => {});
-        if (!loc) {
-          throw new Error(`HTTP ${resp.status} redirect from ${currentInfo.host} without a readable Location header.`);
-        }
-        if (hop === maxRedirects) {
-          throw new Error(`Hosted bundle exceeded maximum redirect limit (${maxRedirects}).`);
-        }
-        const resolvedHref = new URL(loc, currentInfo.href).href;
-        const nextInfo = validateHostedBundleUrl(resolvedHref, { allowLoopback: options?.allowLoopback });
-        if (!isHostPermitted(nextInfo)) {
-          throw new Error(
-            `Redirected bundle host "${nextInfo.host}" is not permitted without explicit consent.`,
-          );
-        }
-        currentInfo = nextInfo;
-        continue;
-      }
-      break;
-    }
-    if (!resp) {
-      throw new Error(`Failed to fetch hosted session bundle from ${info.host}.`);
-    }
-    if (!resp.ok) {
+    const resp = await fetchFn(info.href, {
+      credentials: "omit",
+      redirect: "follow",
+      signal: controller?.signal,
+    });
+    if (resp.type === "opaqueredirect" || (resp.redirected && !resp.url)) {
       await resp.body?.cancel().catch(() => {});
-      throw new Error(`HTTP ${resp.status} fetching hosted session bundle from ${currentInfo.host}`);
+      throw new Error(
+        `Hosted bundle URL from "${info.host}" redirected to an unverifiable destination and was rejected.`,
+      );
     }
     if (resp.url) {
       const finalInfo = validateHostedBundleUrl(resp.url, { allowLoopback: options?.allowLoopback });
@@ -197,6 +169,10 @@ export async function fetchHostedSessionBundle(
         await resp.body?.cancel().catch(() => {});
         throw new Error(`Redirected bundle host "${finalInfo.host}" is not permitted without explicit consent.`);
       }
+    }
+    if (!resp.ok) {
+      await resp.body?.cancel().catch(() => {});
+      throw new Error(`HTTP ${resp.status} fetching hosted session bundle from ${info.host}`);
     }
     const clHeader = resp.headers.get("Content-Length");
     if (clHeader) {

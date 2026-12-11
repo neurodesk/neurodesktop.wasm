@@ -44,17 +44,18 @@ export const LOCAL_AI_OFFLINE_MODELS: readonly string[] = [
 export const LOCAL_AI_CACHE_NAMES: readonly string[] = ["transformers-cache"];
 
 /**
- * Detects which built-in Neurodesk Local AI ONNX models have BOTH model weights (`.onnx`/`.onnx_data`)
- * AND tokenizer/config JSON (`tokenizer.json` or `config.json`) cached in browser CacheStorage URLs.
+ * Detects which built-in Neurodesk Local AI ONNX models have an ONNX graph file (`.onnx`),
+ * `tokenizer.json`, AND `config.json` all cached in browser CacheStorage URLs.
  */
 export function detectCachedLocalAiModels(urls: readonly string[]): string[] {
   const found: string[] = [];
   for (const modelId of LOCAL_AI_OFFLINE_MODELS) {
     const encoded = encodeURIComponent(modelId);
     const matching = urls.filter((u) => u.includes(modelId) || u.includes(encoded));
-    const hasWeight = matching.some((u) => /\.onnx(?:_data)?(?:[?#]|$)/i.test(u));
-    const hasMeta = matching.some((u) => /(?:^|\/)(?:tokenizer|config)\.json(?:[?#]|$)/i.test(u));
-    if (hasWeight && hasMeta) found.push(modelId);
+    const hasOnnxGraph = matching.some((u) => /\.onnx(?:[?#]|$)/i.test(u));
+    const hasTokenizer = matching.some((u) => /(?:^|\/)tokenizer\.json(?:[?#]|$)/i.test(u));
+    const hasConfig = matching.some((u) => /(?:^|\/)config\.json(?:[?#]|$)/i.test(u));
+    if (hasOnnxGraph && hasTokenizer && hasConfig) found.push(modelId);
   }
   return found;
 }
@@ -97,8 +98,16 @@ export interface OfflineCacheAudit {
   jupyterIframeUncached?: boolean;
   /** True only when the exact configured Pyodide version bucket contains all core runtime files. */
   pyodideCoreComplete: boolean;
-  /** Built-in Neurodesk Local AI model IDs whose `.onnx` weights are verified present in CacheStorage. */
+  /** Built-in Neurodesk Local AI model IDs whose `.onnx` graph, `tokenizer.json`, and `config.json` are verified cached. */
   localAiModelsCached?: string[];
+  /** Number of CacheStorage entries in Browser-Local AI buckets (`LOCAL_AI_CACHE_NAMES`, excluding lmLite). */
+  localAiCacheEntries?: number;
+  /** Sized bytes across Browser-Local AI CacheStorage entries. */
+  localAiCacheBytes?: number;
+  /** Count of Browser-Local AI CacheStorage entries without a Content-Length header. */
+  localAiCacheUnknownSizeEntries?: number;
+  /** Optional probe error encountered while inspecting Browser-Local AI caches. */
+  localAiCacheError?: string;
 }
 
 export type OfflineCheckStatus = "ready" | "partial" | "missing";
@@ -555,6 +564,10 @@ async function defaultInspectOfflineCaches(expectedPyodideVersion: string): Prom
   }
 
   let localAiModelsCached: string[] = [];
+  let localAiCacheEntries = 0;
+  let localAiCacheBytes = 0;
+  let localAiCacheUnknownSizeEntries = 0;
+  let localAiCacheError: string | undefined;
   try {
     const allowed = new Set(LOCAL_AI_CACHE_NAMES);
     const names = await caches.keys();
@@ -563,12 +576,23 @@ async function defaultInspectOfflineCaches(expectedPyodideVersion: string): Prom
       if (allowed.has(name)) {
         const c = await caches.open(name);
         const reqs = await c.keys();
-        for (const r of reqs) mlUrls.push(r.url);
+        for (const r of reqs) {
+          mlUrls.push(r.url);
+          localAiCacheEntries++;
+          const resp = await c.match(r);
+          const lenHeader = resp?.headers.get("content-length");
+          const parsedLen = lenHeader !== null && lenHeader !== undefined ? Number(lenHeader) : Number.NaN;
+          if (Number.isFinite(parsedLen) && parsedLen >= 0) {
+            localAiCacheBytes += parsedLen;
+          } else {
+            localAiCacheUnknownSizeEntries++;
+          }
+        }
       }
     }
     localAiModelsCached = detectCachedLocalAiModels(mlUrls);
-  } catch {
-    // Ignore CacheStorage probe errors
+  } catch (err) {
+    localAiCacheError = err instanceof Error ? err.message : String(err);
   }
 
   return {
@@ -579,6 +603,10 @@ async function defaultInspectOfflineCaches(expectedPyodideVersion: string): Prom
     jupyterIframeUncached,
     pyodideCoreComplete,
     localAiModelsCached,
+    localAiCacheEntries,
+    localAiCacheBytes,
+    localAiCacheUnknownSizeEntries,
+    localAiCacheError,
   };
 }
 
@@ -684,21 +712,25 @@ export async function inspectOfflineReadiness(
         ? `${summary.cvmfsObjects} cached CVMFS obj (${formatSize(summary.cvmfsBytes)}) · save full .simg archives for guaranteed air-gapped use`
         : "No saved .simg archives or cached CVMFS objects yet";
 
-  // 5. Browser-Local AI / ML ONNX cache (optional)
+  // 5. Browser-Local AI ONNX cache (optional; measured strictly from LOCAL_AI_CACHE_NAMES, never lmLite)
   const cachedModels = cacheAudit.localAiModelsCached ?? [];
+  const localAiEntries = cacheAudit.localAiCacheEntries ?? 0;
+  const localAiBytes = cacheAudit.localAiCacheBytes ?? 0;
+  const localAiUnknownCount = cacheAudit.localAiCacheUnknownSizeEntries ?? 0;
+  const localAiErr = cacheAudit.localAiCacheError;
   const mlStatus: OfflineCheckStatus =
-    cachedModels.length > 0 ? "ready" : summary.mlCacheEntries > 0 ? "partial" : "missing";
-  const mlUnknown =
-    summary.mlCacheUnknownSizeEntries > 0 ? ` (+${summary.mlCacheUnknownSizeEntries} unsized)` : "";
+    cachedModels.length > 0 ? "ready" : localAiEntries > 0 ? "partial" : "missing";
+  const mlUnknown = localAiUnknownCount > 0 ? ` (+${localAiUnknownCount} unsized)` : "";
   const shortModelNames = cachedModels.map((id) => id.split("/").pop() ?? id).join(", ");
-  const mlDetail =
-    summary.mlCacheError
-      ? `Cache probe error: ${summary.mlCacheError}`
-      : cachedModels.length > 0
-        ? `${shortModelNames} cached (${summary.mlCacheEntries} file(s), ${formatSize(summary.mlCacheBytes)}${mlUnknown})`
-        : summary.mlCacheEntries > 0
-          ? `${summary.mlCacheEntries} partial/ML cache file(s) (${formatSize(summary.mlCacheBytes)}${mlUnknown}) — no complete Local AI model verified yet`
-          : "Optional — click Cache Local AI or run Neurodesk Local once while online to cache Qwen2.5 or SmolLM2 weights";
+  const mlDetail = localAiErr
+    ? `Cache probe error: ${localAiErr}`
+    : cachedModels.length > 0
+      ? localAiEntries > 0
+        ? `${shortModelNames} cached (${localAiEntries} file(s), ${formatSize(localAiBytes)}${mlUnknown})`
+        : `${shortModelNames} cached`
+      : localAiEntries > 0
+        ? `${localAiEntries} partial Local AI cache file(s) (${formatSize(localAiBytes)}${mlUnknown}) — no complete Local AI model verified yet`
+        : "Optional — click Cache Local AI or run Neurodesk Local once while online to cache Qwen2.5 or SmolLM2 weights";
 
   const checks: OfflineReadinessCheck[] = [
     {
@@ -733,7 +765,7 @@ export async function inspectOfflineReadiness(
       label: "Browser-Local AI Weights (Optional)",
       status: mlStatus,
       detail: mlDetail,
-      bytes: summary.mlCacheBytes,
+      bytes: localAiBytes,
     },
   ];
 

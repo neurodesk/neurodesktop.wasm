@@ -21,6 +21,7 @@ import {
   isBrowserLocalLanguageModel,
   markBrowserLocalLanguageModel,
   subscribeLocalLlmStatus,
+  subscribeLocalPrivacyQuotaCleared,
   subscribeLocalPrivacyQuotaWarning,
   ZERO_EGRESS_LOCAL_TOOL_NAMES,
   type BrowserLocalModelOptions,
@@ -306,27 +307,37 @@ export const neurodeskAiToolsPlugin: JupyterFrontEndPlugin<void> = {
       statusBadge.node.style.cssText =
         "display:none;align-items:center;gap:6px;padding:2px 8px;margin:2px 6px;border-radius:999px;font-size:11px;font-weight:500;background:var(--jp-layout-color2);color:var(--jp-ui-font-color1);border:1px solid var(--jp-border-color2);white-space:nowrap;";
       let activeQuotaWarning: string | undefined;
-      const renderStatusBadge = (label: string, titleText: string) => {
-        if (!label && !activeQuotaWarning) {
+      let lastBaseLabel = "";
+      let lastBaseTitle = "";
+      const renderStatusBadge = () => {
+        if (!lastBaseLabel && !activeQuotaWarning) {
           statusBadge.node.style.display = "none";
           statusBadge.node.textContent = "";
           statusBadge.node.title = "";
+          delete statusBadge.node.dataset.quotaWarning;
+          statusBadge.node.style.borderColor = "#2d333b";
           return;
         }
         statusBadge.node.style.display = "inline-flex";
         if (activeQuotaWarning) {
           statusBadge.node.dataset.quotaWarning = "1";
           statusBadge.node.style.borderColor = "#d97706";
-          statusBadge.node.textContent = label ? `${label} · Storage quota full` : "Local AI: storage quota full";
-          statusBadge.node.title = label ? `${titleText} — ${activeQuotaWarning}` : activeQuotaWarning;
+          statusBadge.node.textContent = lastBaseLabel
+            ? `${lastBaseLabel} · Storage quota full`
+            : "Local AI: storage quota full";
+          statusBadge.node.title = lastBaseTitle
+            ? `${lastBaseTitle} — ${activeQuotaWarning}`
+            : activeQuotaWarning;
         } else {
-          statusBadge.node.textContent = label;
-          statusBadge.node.title = titleText;
+          delete statusBadge.node.dataset.quotaWarning;
+          statusBadge.node.style.borderColor = "#2d333b";
+          statusBadge.node.textContent = lastBaseLabel;
+          statusBadge.node.title = lastBaseTitle;
         }
       };
 
       const unsubscribe = subscribeLocalLlmStatus((status) => {
-        const label = formatLocalLlmStatusLabel(status);
+        lastBaseLabel = formatLocalLlmStatusLabel(status);
         statusBadge.node.dataset.phase = status.phase;
         if (status.device) statusBadge.node.dataset.device = status.device;
         if (typeof status.progress === "number") {
@@ -334,18 +345,23 @@ export const neurodeskAiToolsPlugin: JupyterFrontEndPlugin<void> = {
         } else {
           delete statusBadge.node.dataset.progress;
         }
-        const titleText = status.file ? `${label} (${status.file})` : label;
-        renderStatusBadge(label, titleText);
+        lastBaseTitle = status.file ? `${lastBaseLabel} (${status.file})` : lastBaseLabel;
+        renderStatusBadge();
       });
       const unsubQuota = subscribeLocalPrivacyQuotaWarning((msg) => {
         activeQuotaWarning = msg;
-        const current = statusBadge.node.textContent?.replace(/\s*·\s*Storage quota full$/, "") ?? "";
-        const label = current && current !== "Local AI: storage quota full" ? current : "";
-        renderStatusBadge(label, statusBadge.node.title || label);
+        renderStatusBadge();
+      });
+      const unsubQuotaCleared = subscribeLocalPrivacyQuotaCleared(() => {
+        if (activeQuotaWarning !== undefined) {
+          activeQuotaWarning = undefined;
+          renderStatusBadge();
+        }
       });
       statusBadge.disposed.connect(() => {
         unsubscribe();
         unsubQuota();
+        unsubQuotaCleared();
       });
       app.shell.add(statusBadge, "top", { rank: 950 });
     }

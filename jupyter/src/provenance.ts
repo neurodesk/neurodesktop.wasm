@@ -14,6 +14,8 @@ export interface ProvenanceStepRecord {
   outputs: string[];
   startedAt: string;
   finishedAt: string;
+  /** True only when a resumed run had to reconstruct a prior completed step without its original run snapshot. */
+  reconstructed?: boolean;
 }
 
 export interface ProvenanceBatchOutcome {

@@ -12,7 +12,7 @@ export interface EegChannelSummary {
   label: string;
   unit: string;
   sampleRateHz: number;
-  samples: Float32Array;
+  samples: Float64Array;
 }
 
 export interface EegMarkerSummary {
@@ -154,7 +154,7 @@ export function parseEdfBdfPreview(bytes: Uint8Array, filename: string): ParsedE
     const totalSamples = numRecords * spr;
     const decimate = Math.max(1, Math.ceil(totalSamples / MAX_PREVIEW_SAMPLES_PER_CH));
     const outLen = Math.ceil(totalSamples / decimate);
-    const out = new Float32Array(outLen);
+    const out = new Float64Array(outLen);
     const dSpan = digMax[sigIdx] - digMin[sigIdx];
     const scale = dSpan !== 0 ? (physMax[sigIdx] - physMin[sigIdx]) / dSpan : 1;
     const dMin = digMin[sigIdx];
@@ -307,7 +307,7 @@ export async function parseBrainVisionPreview(
       const outLen = Math.ceil(totalFrames / decimate);
       const dv = new DataView(eegBytes.buffer, eegBytes.byteOffset, eegBytes.byteLength);
       for (let c = 0; c < plotted; c++) {
-        const out = new Float32Array(outLen);
+        const out = new Float64Array(outLen);
         const res = chResolutions[c] ?? 1;
         let p = 0;
         for (let f = 0; f < totalFrames; f += decimate) {

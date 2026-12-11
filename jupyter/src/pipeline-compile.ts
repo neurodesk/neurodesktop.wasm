@@ -9,6 +9,7 @@ import {
   type BridgeToolDescriptor,
   type BridgeToolValue,
 } from "./bridge.ts";
+import type { ProvenanceStepRecord } from "./provenance.ts";
 
 export interface StepBinding {
   fromStepId: string;
@@ -24,6 +25,8 @@ export interface PipelineStep {
   lastBuild?: string;
   lastViaWasm?: boolean;
   lastSource?: string;
+  /** Recorded execution provenance for this step while it remains `done` (cleared if invalidated). */
+  lastProvenanceRecord?: ProvenanceStepRecord;
 }
 
 export interface PipelineTemplate {

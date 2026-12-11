@@ -40,9 +40,24 @@ class EegInput extends SimpleEditorInput {
 
 class EegPane extends SimpleEditorPane {
   private _renderSeq = 0;
+  private _activeDisposable: IDisposable | undefined;
+  private _disposed = false;
 
   constructor(group: IEditorGroup) {
     super(EEG_EDITOR_ID, group);
+  }
+
+  override clearInput(): void {
+    this._renderSeq++;
+    this._activeDisposable = undefined;
+    super.clearInput();
+  }
+
+  override dispose(): void {
+    this._disposed = true;
+    this._renderSeq++;
+    this._activeDisposable = undefined;
+    super.dispose();
   }
 
   initialize(): HTMLElement {
@@ -60,13 +75,15 @@ class EegPane extends SimpleEditorPane {
     token?: { isCancellationRequested?: boolean },
   ): Promise<IDisposable> {
     const seq = ++this._renderSeq;
-    const isStale = () => seq !== this._renderSeq || Boolean(token?.isCancellationRequested);
-    const noop: IDisposable = { dispose: () => {} };
+    const isStale = () => this._disposed || seq !== this._renderSeq || Boolean(token?.isCancellationRequested);
+    // Return the currently active disposable when stale so SimpleEditorPane's MutableDisposable
+    // sees `value === this._value` (no-op) and NEVER disposes a newer render's live widget!
+    const staleResult = (): IDisposable => this._activeDisposable ?? { dispose: () => {} };
 
     const resource = input.resource!;
     const name = resource.path.split("/").pop() ?? "recording.edf";
     const bytes = await vscode.workspace.fs.readFile(vscode.Uri.from(resource));
-    if (isStale()) return noop;
+    if (isStale()) return staleResult();
 
     const parentDir = resource.path.includes("/")
       ? resource.path.slice(0, resource.path.lastIndexOf("/"))
@@ -84,9 +101,9 @@ class EegPane extends SimpleEditorPane {
     };
 
     const { parseEegPreviewFile, mountEegPreviewWidget } = await import("./eeg-preview.ts");
-    if (isStale()) return noop;
+    if (isStale()) return staleResult();
     const parsed = await parseEegPreviewFile(name, bytes, readSibling);
-    if (isStale()) return noop;
+    if (isStale()) return staleResult();
 
     const relDataPath = resource.path.startsWith("/data/")
       ? resource.path.slice("/data/".length)
@@ -106,12 +123,15 @@ class EegPane extends SimpleEditorPane {
         : undefined,
     });
 
-    return {
+    const disp: IDisposable = {
       dispose: () => {
         if (seq === this._renderSeq) this._renderSeq++;
+        if (this._activeDisposable === disp) this._activeDisposable = undefined;
         handle.dispose();
       },
     };
+    this._activeDisposable = disp;
+    return disp;
   }
 }
 

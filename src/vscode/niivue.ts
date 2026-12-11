@@ -142,8 +142,25 @@ class NiivueInput extends SimpleEditorInput {
  * `.niivue.json` bookmarks, and synchronized crosshairs across split tabs).
  */
 class NiivuePane extends SimpleEditorPane {
+  private _renderSeq = 0;
+  private _activeDisposable: IDisposable | undefined;
+  private _disposed = false;
+
   constructor(group: IEditorGroup) {
     super(NIIVUE_EDITOR_ID, group);
+  }
+
+  override clearInput(): void {
+    this._renderSeq++;
+    this._activeDisposable = undefined;
+    super.clearInput();
+  }
+
+  override dispose(): void {
+    this._disposed = true;
+    this._renderSeq++;
+    this._activeDisposable = undefined;
+    super.dispose();
   }
 
   initialize(): HTMLElement {
@@ -154,7 +171,16 @@ class NiivuePane extends SimpleEditorPane {
     return element;
   }
 
-  async renderInput(input: EditorInput): Promise<IDisposable> {
+  async renderInput(
+    input: EditorInput,
+    _options?: unknown,
+    _context?: unknown,
+    token?: { isCancellationRequested?: boolean },
+  ): Promise<IDisposable> {
+    const seq = ++this._renderSeq;
+    const isStale = () => this._disposed || seq !== this._renderSeq || Boolean(token?.isCancellationRequested);
+    const staleResult = (): IDisposable => this._activeDisposable ?? { dispose: () => {} };
+
     const resource = input.resource!;
     const name = resource.path.split("/").pop() ?? "volume.nii.gz";
     const relPath = stripDataPrefix(resource.path);
@@ -167,6 +193,7 @@ class NiivuePane extends SimpleEditorPane {
       openPath = relPath;
     } else {
       const bytes = await vscode.workspace.fs.readFile(vscode.Uri.from(resource));
+      if (isStale()) return staleResult();
       openPath = name;
       io = {
         readFile: async (p) => {
@@ -177,6 +204,8 @@ class NiivuePane extends SimpleEditorPane {
         syncBus: vsCodeCrosshairBus,
       };
     }
+
+    if (isStale()) return staleResult();
 
     const isBookmark = /\.niivue\.json$/i.test(name);
     const isMesh = !isBookmark && isMeshFile(name);
@@ -227,9 +256,11 @@ class NiivuePane extends SimpleEditorPane {
     });
     resized.observe(this.container);
 
-    return {
+    const disp: IDisposable = {
       dispose: () => {
         disposed = true;
+        if (seq === this._renderSeq) this._renderSeq++;
+        if (this._activeDisposable === disp) this._activeDisposable = undefined;
         unsubReady?.();
         unsubReady = undefined;
         resized.disconnect();
@@ -239,6 +270,8 @@ class NiivuePane extends SimpleEditorPane {
         iframe.remove();
       },
     };
+    this._activeDisposable = disp;
+    return disp;
   }
 }
 
