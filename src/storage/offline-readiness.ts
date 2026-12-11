@@ -50,9 +50,8 @@ export const LOCAL_AI_OFFLINE_MODEL_DTYPES: Readonly<Record<string, { readonly w
 /** Explicit CacheStorage bucket name(s) used by Browser-Local AI (Transformers.js) model weights. */
 export const LOCAL_AI_CACHE_NAMES: readonly string[] = ["transformers-cache"];
 
-function escapeRegExp(raw: string): string {
-  return raw.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-}
+/** Exact default Hugging Face origin used by vendored `transformers.min.js` (`env.remoteHost`). */
+const LOCAL_AI_HF_ORIGIN = "https://huggingface.co";
 
 async function detectUsableWebGpu(): Promise<boolean> {
   try {
@@ -66,97 +65,37 @@ async function detectUsableWebGpu(): Promise<boolean> {
 }
 
 /**
- * Extracts `(scopeKey, relPath)` when `rawUrl` belongs to exact model ID `modelId`.
- * Enforces path-segment boundaries around `modelId` (so prefix-colliding IDs like
- * `model-Quantized` never match `model`) and groups files by `(origin, prefix, revision)` so
- * artifacts from different prefixes (`/models/...` vs `/...`), revisions, or origins never combine.
- */
-function matchLocalAiModelArtifact(
-  rawUrl: string,
-  modelId: string,
-): { scopeKey: string; relPath: string } | undefined {
-  let parsed: URL;
-  try {
-    parsed = new URL(rawUrl);
-  } catch {
-    return undefined;
-  }
-  const encodedId = encodeURIComponent(modelId);
-  const rawPath = parsed.pathname;
-  const decodedPath = (() => {
-    try {
-      return decodeURIComponent(rawPath);
-    } catch {
-      return rawPath;
-    }
-  })();
-  const candidates = decodedPath === rawPath ? [rawPath] : [rawPath, decodedPath];
-  const escapedPlain = escapeRegExp(modelId);
-  const escapedEnc = escapeRegExp(encodedId);
-  const pattern = new RegExp(`^/(models/)?(?:${escapedPlain}|${escapedEnc})/(.+)$`);
-  for (const path of candidates) {
-    const m = pattern.exec(path);
-    if (!m) continue;
-    const prefix = m[1] ?? "";
-    const afterModel = m[2];
-    let rev = "";
-    let relPath = afterModel;
-    if (afterModel.startsWith("resolve/")) {
-      const rest = afterModel.slice("resolve/".length);
-      const slash = rest.indexOf("/");
-      if (slash <= 0 || slash === rest.length - 1) continue;
-      rev = rest.slice(0, slash);
-      relPath = rest.slice(slash + 1);
-    }
-    if (!relPath) continue;
-    return {
-      scopeKey: `${parsed.origin}|${prefix}|${rev}`,
-      relPath,
-    };
-  }
-  return undefined;
-}
-
-/**
- * Detects which built-in Neurodesk Local AI ONNX models have the exact Transformers.js causal-LM
- * artifacts cached under the SAME `(origin, prefix, revision)` scope for the exact model ID:
- * - root `config.json` (not nested)
- * - root `tokenizer.json` (not nested)
- * - exact `onnx/model_<dtype>.onnx` usable on the current device (`wasm` dtype always works;
- *   `webgpu` dtype is accepted only when `opts.hasWebGpu === true`).
+ * Detects which built-in Neurodesk Local AI ONNX models have the exact, case-sensitive CacheStorage
+ * keys requested by vendored `transformers.min.js` (`remoteHost: "https://huggingface.co/"`,
+ * `remotePathTemplate: "{model}/resolve/{revision}/"`, default `revision: "main"`):
+ * - `https://huggingface.co/<modelId>/resolve/main/config.json`
+ * - `https://huggingface.co/<modelId>/resolve/main/tokenizer.json`
+ * - `https://huggingface.co/<modelId>/resolve/main/tokenizer_config.json`
+ * - `https://huggingface.co/<modelId>/resolve/main/onnx/model_<dtype>.onnx` usable on the current
+ *   device (`wasm` dtype always works; `webgpu` dtype is accepted only when `opts.hasWebGpu === true`).
  */
 export function detectCachedLocalAiModels(
   urls: readonly string[],
   opts?: { hasWebGpu?: boolean },
 ): string[] {
+  const urlSet = new Set(urls);
   const hasWebGpu = opts?.hasWebGpu === true;
   const found: string[] = [];
   for (const modelId of LOCAL_AI_OFFLINE_MODELS) {
     const dtypes = LOCAL_AI_OFFLINE_MODEL_DTYPES[modelId];
     if (!dtypes) continue;
-    const allowedGraphPaths = new Set<string>([`onnx/model_${dtypes.wasm.toLowerCase()}.onnx`]);
-    if (hasWebGpu) {
-      allowedGraphPaths.add(`onnx/model_${dtypes.webgpu.toLowerCase()}.onnx`);
+    const base = `${LOCAL_AI_HF_ORIGIN}/${modelId}/resolve/main`;
+    if (
+      !urlSet.has(`${base}/config.json`) ||
+      !urlSet.has(`${base}/tokenizer.json`) ||
+      !urlSet.has(`${base}/tokenizer_config.json`)
+    ) {
+      continue;
     }
-    const byScope = new Map<string, { hasOnnx: boolean; hasTokenizer: boolean; hasConfig: boolean }>();
-    for (const u of urls) {
-      const hit = matchLocalAiModelArtifact(u, modelId);
-      if (!hit) continue;
-      let state = byScope.get(hit.scopeKey);
-      if (!state) {
-        state = { hasOnnx: false, hasTokenizer: false, hasConfig: false };
-        byScope.set(hit.scopeKey, state);
-      }
-      const lowerRel = hit.relPath.toLowerCase();
-      if (allowedGraphPaths.has(lowerRel)) state.hasOnnx = true;
-      if (lowerRel === "tokenizer.json") state.hasTokenizer = true;
-      if (lowerRel === "config.json") state.hasConfig = true;
-    }
-    for (const state of byScope.values()) {
-      if (state.hasOnnx && state.hasTokenizer && state.hasConfig) {
-        found.push(modelId);
-        break;
-      }
+    const hasWasmGraph = urlSet.has(`${base}/onnx/model_${dtypes.wasm}.onnx`);
+    const hasWebGpuGraph = hasWebGpu && urlSet.has(`${base}/onnx/model_${dtypes.webgpu}.onnx`);
+    if (hasWasmGraph || hasWebGpuGraph) {
+      found.push(modelId);
     }
   }
   return found;

@@ -10,7 +10,7 @@ import type {
   BridgeWorkspaceUsageSummary,
 } from "../../jupyter/src/bridge.ts";
 import { formatSize, type Workspace } from "../app/files.ts";
-import { outputPathFor } from "../storage/mount-paths.ts";
+import { outputPathFor, resolveMemoryDerivativesRoot } from "../storage/mount-paths.ts";
 import type { ArchiveLibrary } from "../archives/library.ts";
 import { clearArchiveRangeCache } from "../archives/ranges.ts";
 import type { ContainerRuntime } from "../container/runtime.ts";
@@ -280,15 +280,6 @@ function getInFlightBrainMaskSet(workspace: Workspace): Set<string> {
   return set;
 }
 
-function resolveMemoryDerivativesRoot(workspace: Workspace): string {
-  if (!workspace.mountedRootFor?.("derivatives")) return "derivatives";
-  for (let i = 1; i < 64; i++) {
-    const candidate = `neurodesk-derivatives-${i}`;
-    if (!workspace.mountedRootFor?.(candidate)) return candidate;
-  }
-  return "neurodesk-derivatives";
-}
-
 function normalizeBrainMaskPath(raw: string, label: string): string {
   const trimmed = raw.trim().replace(/\\/g, "/");
   const parts: string[] = [];
@@ -338,10 +329,9 @@ export async function runBrainMask(
     }
     const mountedRoot = ctx.workspace.mountedRootFor?.(explicitOut);
     if (mountedRoot || ctx.workspace.isReadOnly(explicitOut)) {
-      const baseName = explicitOut.split("/").pop() ?? "brainmask.nii.gz";
       const safeDir = resolveMemoryDerivativesRoot(ctx.workspace);
       throw new Error(
-        `Refusing to write brain mask into mounted host folder "${mountedRoot ?? explicitOut.split("/")[0]}" — save into in-memory /data (e.g. /data/${safeDir}/${baseName}) instead.`,
+        `Refusing to write brain mask into mounted host folder "${mountedRoot ?? explicitOut.split("/")[0]}" — save into in-memory /data (e.g. /data/${safeDir}/${explicitOut}) instead.`,
       );
     }
     if (inFlight.has(explicitOut)) {
@@ -376,9 +366,10 @@ export async function runBrainMask(
     } else {
       // Generated brain masks ALWAYS save into non-mounted in-memory `/data` so commits are
       // synchronously atomic (`commitStagedMemoryFiles(..., { existed: false })`) and never mutate mounted host folders.
+      // Preserve the full `<mount>/<subpath>` dataset structure under `derivatives/` to match `outputPathFor` & BIDS layout.
       const inputMounted = Boolean(ctx.workspace.mountedRootFor?.(cleanIn));
       const baseDest = inputMounted
-        ? `${resolveMemoryDerivativesRoot(ctx.workspace)}/${cleanIn.split("/").pop() ?? "volume.nii.gz"}`
+        ? `${resolveMemoryDerivativesRoot(ctx.workspace)}/${cleanIn}`
         : outputPathFor(ctx.workspace, cleanIn).path;
       const slash = baseDest.lastIndexOf("/");
       let dir = slash >= 0 ? baseDest.slice(0, slash) : resolveMemoryDerivativesRoot(ctx.workspace);

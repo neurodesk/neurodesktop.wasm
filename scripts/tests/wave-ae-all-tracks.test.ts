@@ -476,9 +476,11 @@ test("Wave AE Track 2: computeBrainMaskNiftiBytes & runBrainMask preserve UINT32
   assert.equal(rejected.length, 1, "Second concurrent call to the same explicit output must reject");
 
   // Mounted host folders (even read-write) are ALWAYS refused for explicit runBrainMask output,
-  // and default outputs when reading from a mounted folder redirect safely into in-memory derivatives/
+  // and default outputs preserve `<mount>/<subpath>` under in-memory `derivatives/`
   const mountMem = new LocalMemoryFs();
-  mountMem.writeFile("/scan.nii", rawNii);
+  mountMem.mkdir("/sub-01", 0o755);
+  mountMem.mkdir("/sub-01/anat", 0o755);
+  mountMem.writeFile("/sub-01/anat/sub-01_T1w.nii", rawNii);
   const realWs = new Workspace(new LocalMemoryFs());
   const mountedFs = {
     isReadOnly: () => false,
@@ -488,16 +490,20 @@ test("Wave AE Track 2: computeBrainMaskNiftiBytes & runBrainMask preserve UINT32
     mkdir: (p: string) => mountMem.mkdir(p, 0o755),
     writeFile: (p: string, bytes: Uint8Array) => mountMem.writeFile(p, bytes),
   };
-  realWs.folders.set("mnt", mountedFs as never);
+  realWs.folders.set("dsA", mountedFs as never);
   const realCtx = { ...bridgeCtx, workspace: realWs };
 
   await assert.rejects(
-    () => runBrainMask(realCtx, "mnt/scan.nii", "mnt/out_mask.nii"),
+    () => runBrainMask(realCtx, "dsA/sub-01/anat/sub-01_T1w.nii", "dsA/sub-01/anat/out_mask.nii"),
     /mounted host folder/i,
   );
-  const autoRedirected = await runBrainMask(realCtx, "mnt/scan.nii");
-  assert.ok(autoRedirected.maskPath.startsWith("derivatives/"), `expected derivatives/, got ${autoRedirected.maskPath}`);
-  assert.equal(mountMem.exists("/scan_brainmask.nii.gz"), false, "Mounted host folder must remain untouched");
+  const autoRedirected = await runBrainMask(realCtx, "dsA/sub-01/anat/sub-01_T1w.nii");
+  assert.equal(
+    autoRedirected.maskPath,
+    "derivatives/dsA/sub-01/anat/sub-01_T1w_brainmask.nii.gz",
+    "Mounted default output must preserve mount name and BIDS subfolders under derivatives/",
+  );
+  assert.equal(mountMem.exists("/sub-01/anat/sub-01_T1w_brainmask.nii.gz"), false, "Mounted host folder must remain untouched");
 
   const niiRes = await runBrainMask(bridgeCtx, "scan.nii", "out_mask.nii");
   assert.equal(niiRes.maskPath, "out_mask.nii");
@@ -658,10 +664,52 @@ test("Wave AE Track 2: LOCAL_AI_OFFLINE_MODELS matches BROWSER_LOCAL_MODELS, enf
     [],
     "ONNX graph for a dtype the runner never requests (fp16) must not report model ready",
   );
+  // Missing tokenizer_config.json is incomplete (vendored Transformers.js requires it offline)
+  assert.deepEqual(
+    detectCachedLocalAiModels([
+      "https://huggingface.co/onnx-community/Qwen2.5-0.5B-Instruct/resolve/main/onnx/model_q4.onnx",
+      "https://huggingface.co/onnx-community/Qwen2.5-0.5B-Instruct/resolve/main/tokenizer.json",
+      "https://huggingface.co/onnx-community/Qwen2.5-0.5B-Instruct/resolve/main/config.json",
+    ]),
+    [],
+    "Missing tokenizer_config.json must not report model ready",
+  );
+  // Uppercase path, extra query string, or non-main revision must NOT match runner's exact CacheStorage keys
+  assert.deepEqual(
+    detectCachedLocalAiModels([
+      "https://huggingface.co/onnx-community/Qwen2.5-0.5B-Instruct/resolve/main/ONNX/model_q4.onnx",
+      "https://huggingface.co/onnx-community/Qwen2.5-0.5B-Instruct/resolve/main/tokenizer.json",
+      "https://huggingface.co/onnx-community/Qwen2.5-0.5B-Instruct/resolve/main/tokenizer_config.json",
+      "https://huggingface.co/onnx-community/Qwen2.5-0.5B-Instruct/resolve/main/config.json",
+    ]),
+    [],
+    "Case-mismatched cache key must not report model ready",
+  );
+  assert.deepEqual(
+    detectCachedLocalAiModels([
+      "https://huggingface.co/onnx-community/Qwen2.5-0.5B-Instruct/resolve/main/onnx/model_q4.onnx?download=true",
+      "https://huggingface.co/onnx-community/Qwen2.5-0.5B-Instruct/resolve/main/tokenizer.json",
+      "https://huggingface.co/onnx-community/Qwen2.5-0.5B-Instruct/resolve/main/tokenizer_config.json",
+      "https://huggingface.co/onnx-community/Qwen2.5-0.5B-Instruct/resolve/main/config.json",
+    ]),
+    [],
+    "Query-string cache key must not report model ready",
+  );
+  assert.deepEqual(
+    detectCachedLocalAiModels([
+      "https://huggingface.co/onnx-community/Qwen2.5-0.5B-Instruct/resolve/v1/onnx/model_q4.onnx",
+      "https://huggingface.co/onnx-community/Qwen2.5-0.5B-Instruct/resolve/v1/tokenizer.json",
+      "https://huggingface.co/onnx-community/Qwen2.5-0.5B-Instruct/resolve/v1/tokenizer_config.json",
+      "https://huggingface.co/onnx-community/Qwen2.5-0.5B-Instruct/resolve/v1/config.json",
+    ]),
+    [],
+    "Non-main revision cache key must not report model ready",
+  );
   // WebGPU-only q4f16 graph is NOT ready in a WASM-only browser, but IS ready when hasWebGpu=true
   const webGpuOnlyUrls = [
     "https://huggingface.co/onnx-community/Qwen2.5-0.5B-Instruct/resolve/main/onnx/model_q4f16.onnx",
     "https://huggingface.co/onnx-community/Qwen2.5-0.5B-Instruct/resolve/main/tokenizer.json",
+    "https://huggingface.co/onnx-community/Qwen2.5-0.5B-Instruct/resolve/main/tokenizer_config.json",
     "https://huggingface.co/onnx-community/Qwen2.5-0.5B-Instruct/resolve/main/config.json",
   ];
   assert.deepEqual(detectCachedLocalAiModels(webGpuOnlyUrls, { hasWebGpu: false }), []);
@@ -669,13 +717,15 @@ test("Wave AE Track 2: LOCAL_AI_OFFLINE_MODELS matches BROWSER_LOCAL_MODELS, enf
     "onnx-community/Qwen2.5-0.5B-Instruct",
   ]);
 
-  // Complete SmolLM2 + Qwen2.5 (.onnx graph + tokenizer.json + config.json)
+  // Complete SmolLM2 + Qwen2.5 (exact .onnx graph + tokenizer.json + tokenizer_config.json + config.json)
   const models = detectCachedLocalAiModels([
     "https://huggingface.co/onnx-community/Qwen2.5-0.5B-Instruct/resolve/main/onnx/model_q4.onnx",
     "https://huggingface.co/onnx-community/Qwen2.5-0.5B-Instruct/resolve/main/tokenizer.json",
+    "https://huggingface.co/onnx-community/Qwen2.5-0.5B-Instruct/resolve/main/tokenizer_config.json",
     "https://huggingface.co/onnx-community/Qwen2.5-0.5B-Instruct/resolve/main/config.json",
     "https://huggingface.co/HuggingFaceTB/SmolLM2-135M-Instruct/resolve/main/onnx/model_q4.onnx",
     "https://huggingface.co/HuggingFaceTB/SmolLM2-135M-Instruct/resolve/main/tokenizer.json",
+    "https://huggingface.co/HuggingFaceTB/SmolLM2-135M-Instruct/resolve/main/tokenizer_config.json",
     "https://huggingface.co/HuggingFaceTB/SmolLM2-135M-Instruct/resolve/main/config.json",
   ]);
   assert.deepEqual(models, [

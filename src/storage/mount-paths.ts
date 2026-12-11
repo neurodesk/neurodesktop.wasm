@@ -35,6 +35,22 @@ export function sanitizeMountBaseName(
  * a read-only mounted folder `<mount>/<rel>`, redirects to `derivatives/<mount>/<rel>`
  * inside `/data` (in-memory/OPFS workspace) so read-only host data is never mutated.
  */
+/**
+ * Resolves a non-mounted in-memory derivatives root folder (`derivatives`, falling back to
+ * `neurodesk_derivatives`, `neurodesk_derivatives_1`, … if a mount was registered there).
+ */
+export function resolveMemoryDerivativesRoot(workspace: Pick<Workspace, "folders">): string {
+  let prefix = "derivatives";
+  if (workspace.folders.has(prefix)) {
+    prefix = "neurodesk_derivatives";
+    let suffix = 1;
+    while (workspace.folders.has(prefix)) {
+      prefix = `neurodesk_derivatives_${suffix++}`;
+    }
+  }
+  return prefix;
+}
+
 export function outputPathFor(
   workspace: Workspace,
   wantedPath: string,
@@ -47,16 +63,7 @@ export function outputPathFor(
     return { path: clean, redirected: false };
   }
   const rest = segs.slice(1).join("/");
-  // Defensive guard: never redirect into another mounted host folder even if a caller
-  // bypassed LocalMounts and registered a mount at "derivatives".
-  let prefix = "derivatives";
-  if (workspace.folders.has(prefix)) {
-    prefix = "neurodesk_derivatives";
-    let suffix = 1;
-    while (workspace.folders.has(prefix)) {
-      prefix = `neurodesk_derivatives_${suffix++}`;
-    }
-  }
+  const prefix = resolveMemoryDerivativesRoot(workspace);
   const redirectedPath = rest ? `${prefix}/${top}/${rest}` : `${prefix}/${top}`;
   return { path: redirectedPath, redirected: true, mountName: top };
 }
