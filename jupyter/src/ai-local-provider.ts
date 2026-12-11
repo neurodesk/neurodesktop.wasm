@@ -40,18 +40,50 @@ export interface LocalGenerateResult {
 
 export type LocalGenerateFn = (req: LocalGenerateRequest) => Promise<LocalGenerateResult>;
 
+/**
+ * Explicitly audited set of strictly browser-local JupyterLab & Neurodesk tools
+ * permitted on the zero-egress `Neurodesk Local` provider. Excludes network tools
+ * such as `browser_fetch` and any third-party/remote MCP tools.
+ */
+export const ZERO_EGRESS_LOCAL_TOOL_NAMES: ReadonlySet<string> = new Set([
+  "neurodesk_workspace_summary",
+  "neurodesk_inspect_bids",
+  "neurodesk_inspect_nifti_header",
+  "neurodesk_inspect_eeg_header",
+  "neurodesk_search_containers",
+  "neurodesk_get_tool_descriptor",
+  "neurodesk_open_in_niivue",
+  "neurodesk_open_tool",
+  "neurodesk_pin_container",
+  "neurodesk_create_pipeline",
+  "neurodesk_run_boutiques_tool",
+  "execute_command",
+  "discover_commands",
+]);
+
 export interface BrowserLocalModelOptions {
   /** Optional custom generator seam for deterministic unit testing. */
   generate?: LocalGenerateFn;
   /** Optional base URL override for resolving self-hosted `vendor/transformers/`. */
   baseHref?: string;
   /**
-   * Optional allowlist of strictly browser-local tool names (e.g. from JupyterLab's
-   * local `IToolRegistry`). When provided, any tool outside this set (such as remote
-   * HTTP MCP server tools) is hidden from the model and rejected by the parser so
-   * clinical prompts/arguments can never egress over the network.
+   * Optional allowlist of strictly browser-local tool names. Defaults to
+   * `ZERO_EGRESS_LOCAL_TOOL_NAMES` when omitted if `enforceZeroEgressTooling` is set,
+   * or restricts to the returned set whenever provided.
    */
   allowedLocalToolNames?: () => ReadonlySet<string>;
+  /**
+   * Optional provenance verifier checking that an incoming function tool's
+   * description and schema match the local `IToolRegistry` definition (guarding
+   * against same-name shadowing by remote MCP tools).
+   */
+  verifyLocalTool?: (tool: V4FunctionTool) => boolean;
+  /**
+   * Optional async hook returning the live set of remote MCP tool names to exclude
+   * (e.g. from `IAgentManagerFactory.getMCPTools()`). If this rejects, the local
+   * provider fails closed and exposes zero tools for that turn.
+   */
+  getBlockedRemoteToolNames?: () => Promise<ReadonlySet<string>>;
 }
 
 export interface V4FunctionTool {
@@ -231,11 +263,23 @@ function summarizeToolSchema(schema: Record<string, unknown> | undefined): strin
   return `{${entries.join(", ")}}`;
 }
 
-/** Filters `callOptions.tools` down to active browser-local function tools honoring `toolChoice` and `allowedLocalToolNames`. */
+/** ASCII-only lowercase preserving exact UTF-16 code-unit length for all Unicode inputs (e.g. `İ`). */
+function toAsciiLower(raw: string): string {
+  let out = "";
+  for (let i = 0; i < raw.length; i++) {
+    const code = raw.charCodeAt(i);
+    out += code >= 0x41 && code <= 0x5a ? String.fromCharCode(code + 32) : raw[i];
+  }
+  return out;
+}
+
+/** Filters `callOptions.tools` down to active browser-local function tools honoring `toolChoice`, allowlist, MCP exclusion, and provenance verification. */
 export function resolveActiveLocalTools(
   tools: readonly V4FunctionTool[] | undefined,
   toolChoice?: V4ToolChoice,
   allowedLocalToolNames?: ReadonlySet<string>,
+  blockedRemoteToolNames?: ReadonlySet<string>,
+  verifyLocalTool?: (tool: V4FunctionTool) => boolean,
 ): V4FunctionTool[] {
   if (!tools || tools.length === 0 || toolChoice?.type === "none") return [];
   const fnTools = tools.filter(
@@ -245,7 +289,9 @@ export function resolveActiveLocalTools(
           t.type === "function" &&
           typeof t.name === "string" &&
           t.name.trim() &&
-          (!allowedLocalToolNames || allowedLocalToolNames.has(t.name)),
+          (!allowedLocalToolNames || allowedLocalToolNames.has(t.name)) &&
+          (!blockedRemoteToolNames || !blockedRemoteToolNames.has(t.name)) &&
+          (!verifyLocalTool || verifyLocalTool(t)),
       ),
   );
   if (toolChoice?.type === "tool") {
@@ -358,7 +404,7 @@ export function parseLocalToolCalls(
   }
   const allowedNames = new Set(allowedTools.map((t) => t.name));
   const toolCalls: ParsedLocalToolCall[] = [];
-  const lower = rawText.toLowerCase();
+  const lower = toAsciiLower(rawText);
 
   let outText = "";
   let lastCopied = 0;
@@ -456,9 +502,9 @@ export function parseLocalToolCalls(
 
 const TOOL_CALL_OPEN_TAG = "<tool_call>";
 
-/** Returns how many trailing characters of `buf` form a prefix of `<tool_call>` (case-insensitive). */
+/** Returns how many trailing characters of `buf` form a prefix of `<tool_call>` (ASCII case-insensitive, length-preserving). */
 function trailingToolTagPrefixLength(buf: string): number {
-  const lower = buf.toLowerCase();
+  const lower = toAsciiLower(buf);
   const maxCheck = Math.min(lower.length, TOOL_CALL_OPEN_TAG.length - 1);
   for (let len = maxCheck; len >= 1; len--) {
     if (lower.endsWith(TOOL_CALL_OPEN_TAG.slice(0, len))) {
@@ -618,6 +664,7 @@ export function createTransformersLocalRunner(deps: TransformersRunnerDeps): Loc
 
   const makeProgressCallback = (modelId: string, device: "webgpu" | "wasm") => {
     const files = new Map<string, { loaded: number; total: number; isWeight: boolean }>();
+    let bestWeightPct = 0;
     let lastEmitAt = 0;
 
     return (ev: TransformersProgressEvent) => {
@@ -650,14 +697,17 @@ export function createTransformersLocalRunner(deps: TransformersRunnerDeps): Loc
       }
 
       // Never report 100% while still in phase="loading" (small files like config.json
-      // finish before multi-hundred-MB .onnx weights announce their Content-Length).
-      let pct: number | undefined;
+      // finish before multi-hundred-MB .onnx weights announce their Content-Length),
+      // and keep weight progress monotonic within a load attempt.
+      let pct = 0;
       if (hasWeight && weightTotal > 0) {
-        pct = Math.max(0, Math.min(99, Math.round((weightLoaded / weightTotal) * 100)));
+        const rawPct = Math.max(0, Math.min(99, Math.round((weightLoaded / weightTotal) * 100)));
+        bestWeightPct = Math.max(bestWeightPct, rawPct);
+        pct = bestWeightPct;
       } else if (hasWeight && typeof ev.progress === "number" && Number.isFinite(ev.progress)) {
-        pct = Math.max(0, Math.min(99, Math.round(ev.progress)));
-      } else {
-        pct = 0;
+        const rawPct = Math.max(0, Math.min(99, Math.round(ev.progress)));
+        bestWeightPct = Math.max(bestWeightPct, rawPct);
+        pct = bestWeightPct;
       }
 
       const now = Date.now();
@@ -938,6 +988,26 @@ export function createBrowserLocalLanguageModel(
     };
   };
 
+  const resolveSafeToolsForTurn = async (callOptions: V4CallOptions): Promise<V4FunctionTool[]> => {
+    const allowedLocal = options.allowedLocalToolNames?.();
+    let blockedRemote: ReadonlySet<string> | undefined;
+    if (options.getBlockedRemoteToolNames) {
+      try {
+        blockedRemote = await options.getBlockedRemoteToolNames();
+      } catch {
+        // Fail closed: if we cannot inspect active remote MCP tools, expose zero tools for this turn.
+        return [];
+      }
+    }
+    return resolveActiveLocalTools(
+      callOptions.tools,
+      callOptions.toolChoice,
+      allowedLocal,
+      blockedRemote,
+      options.verifyLocalTool,
+    );
+  };
+
   return {
     specificationVersion: "v4" as const,
     provider: BROWSER_LOCAL_PROVIDER_ID,
@@ -948,8 +1018,7 @@ export function createBrowserLocalLanguageModel(
       if (callOptions.abortSignal?.aborted) {
         throw makeAbortError(callOptions.abortSignal);
       }
-      const allowedLocal = options.allowedLocalToolNames?.();
-      const activeTools = resolveActiveLocalTools(callOptions.tools, callOptions.toolChoice, allowedLocal);
+      const activeTools = await resolveSafeToolsForTurn(callOptions);
       const baseMessages = extractPromptMessages(callOptions.prompt);
       const messages = injectLocalToolsPrompt(baseMessages, activeTools, callOptions.toolChoice);
       const res = await generate({
@@ -999,8 +1068,7 @@ export function createBrowserLocalLanguageModel(
       if (callOptions.abortSignal?.aborted) {
         throw makeAbortError(callOptions.abortSignal);
       }
-      const allowedLocal = options.allowedLocalToolNames?.();
-      const activeTools = resolveActiveLocalTools(callOptions.tools, callOptions.toolChoice, allowedLocal);
+      const activeTools = await resolveSafeToolsForTurn(callOptions);
       const baseMessages = extractPromptMessages(callOptions.prompt);
       const messages = injectLocalToolsPrompt(baseMessages, activeTools, callOptions.toolChoice);
       let cancelled = false;
@@ -1040,7 +1108,7 @@ export function createBrowserLocalLanguageModel(
             }
             if (sawToolCallTag) return;
             pendingText += delta;
-            const lowerPending = pendingText.toLowerCase();
+            const lowerPending = toAsciiLower(pendingText);
             const openIdx = lowerPending.indexOf(TOOL_CALL_OPEN_TAG);
             if (openIdx >= 0) {
               const before = pendingText.slice(0, openIdx);

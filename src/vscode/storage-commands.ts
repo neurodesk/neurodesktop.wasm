@@ -408,22 +408,23 @@ function pickLocalSessionZipFile(): Promise<File | undefined> {
     input.style.display = "none";
     let settled = false;
     let focusTimer: number | undefined;
+    const supportsCancel = "oncancel" in input;
     const finish = (file: File | undefined) => {
       if (settled) return;
       settled = true;
       if (focusTimer !== undefined) window.clearTimeout(focusTimer);
-      window.removeEventListener("focus", onWindowFocus);
+      if (!supportsCancel) window.removeEventListener("focus", onWindowFocus);
       input.remove();
       resolve(file);
     };
     const onWindowFocus = () => {
-      // Safari / older WebKit may not emit `cancel` when a file picker is dismissed.
+      // Older Safari/WebKit without HTMLInputElement `cancel` event: wait generously so slow/cloud drives still fire `change`.
       if (focusTimer !== undefined) window.clearTimeout(focusTimer);
-      focusTimer = window.setTimeout(() => finish(input.files?.[0]), 400);
+      focusTimer = window.setTimeout(() => finish(input.files?.[0]), 1500);
     };
     input.addEventListener("change", () => finish(input.files?.[0]), { once: true });
     input.addEventListener("cancel", () => finish(undefined), { once: true });
-    window.addEventListener("focus", onWindowFocus);
+    if (!supportsCancel) window.addEventListener("focus", onWindowFocus);
     document.body.append(input);
     input.click();
   });

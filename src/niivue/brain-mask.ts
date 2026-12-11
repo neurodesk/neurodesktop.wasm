@@ -165,11 +165,12 @@ export function computeBrainMask3D(
   const { slope, inter } = scalingParams(vol, options.scalingOverride);
   const { threshold } = computeOtsuThreshold(vol.img, frameOffset, nVox, slope, inter);
 
-  // Step 1: Foreground binary mask from Otsu threshold
+  // Step 1: Foreground binary mask from Otsu threshold (threshold is the upper edge of bestBin,
+  // so values >= threshold map to bins > bestBin and classify as foreground).
   const fg = new Uint8Array(nVox);
   for (let i = 0; i < nVox; i++) {
     const v = vol.img[frameOffset + i] * slope + inter;
-    if (Number.isFinite(v) && v > threshold) {
+    if (Number.isFinite(v) && v >= threshold) {
       fg[i] = 1;
     }
   }

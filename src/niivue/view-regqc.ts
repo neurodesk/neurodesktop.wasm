@@ -1,16 +1,17 @@
 /**
  * Registration QC bar (`nv-regqc-bar`), 3D clip-plane controls, and Zero-VM Brain Mask
  * fast path for NiiVue:
- * - Overlay comparison modes when >= 2 volumes are loaded:
+ * - Per-overlay render-only comparison modes when >= 2 volumes are loaded:
  *     - Blend (default)
- *     - Wipe (render-only WebGL2 horizontal curtain split along X — NEVER mutates `vol.img`)
- *     - Checkerboard (render-only WebGL2 3D tile grid: 4x4, 8x8, or 16x16 — NEVER mutates `vol.img`)
- *     - Blink (periodic opacity toggle on the active overlay)
+ *     - Wipe (render-only WebGL2 horizontal curtain split along X on the selected overlay —
+ *       NEVER mutates `vol.img` and preserves other overlays such as reference atlases)
+ *     - Checkerboard (render-only WebGL2 3D tile grid: 4x4, 8x8, or 16x16 on the selected overlay)
+ *     - Blink (periodic opacity toggle on the selected overlay)
  * - 3D Clip-Plane toggle + depth/azimuth/elevation sliders, synchronized bidirectionally with
- *   NiiVue's native 3D drag/hotkeys (`scene.clipPlaneDepthAziElevs` / `onClipPlaneChange`)
- *   and persisted in `.niivue.json` bookmarks.
+ *   NiiVue's native 3D drag/hotkeys (`scene.clipPlaneDepthAziElevs` / `onClipPlaneChange`,
+ *   canonicalizing arbitrary spherical elevation/azimuth drags) and persisted in `.niivue.json`.
  * - Zero-VM Brain Mask button (Otsu + 3D LCC + interior hole fill -> saves & overlays mask
- *   only if the originating scene is still active).
+ *   only if the originating background volume is still active through decode completion).
  */
 import type { Niivue } from "@niivue/niivue";
 import type { NiiVueVolumeLike } from "./analysis.ts";
@@ -23,18 +24,37 @@ export type { ClipPlaneTuple, RegQcMode };
 
 export const DISABLED_CLIP_PLANE: ClipPlaneTuple = [2, 0, 0];
 
-/** Validates an active 3D clip plane tuple `[depth, azimuth, elevation]`. */
+/**
+ * Validates and canonicalizes an active 3D clip plane tuple `[depth, azimuth, elevation]`:
+ * - Rejects disabled/out-of-range depths (`depth < -1.5 || depth > 1.5`, e.g. NiiVue's `[2, 0, 0]`).
+ * - Folds arbitrary finite elevations (which NiiVue's native drag can push past ±90°) back into
+ *   `[-90, 90]` with the equivalent 180° azimuth reflection, and wraps azimuth into `[0, 360)`.
+ */
 export function normalizeClipPlane(raw: unknown): ClipPlaneTuple | undefined {
   if (!Array.isArray(raw) || raw.length !== 3) return undefined;
-  const [depth, azimuth, elevation] = raw;
+  const [depth, rawAzi, rawElev] = raw;
   if (
     typeof depth !== "number" || !Number.isFinite(depth) || depth < -1.5 || depth > 1.5 ||
-    typeof azimuth !== "number" || !Number.isFinite(azimuth) || azimuth < -360 || azimuth > 360 ||
-    typeof elevation !== "number" || !Number.isFinite(elevation) || elevation < -90 || elevation > 90
+    typeof rawAzi !== "number" || !Number.isFinite(rawAzi) ||
+    typeof rawElev !== "number" || !Number.isFinite(rawElev)
   ) {
     return undefined;
   }
-  return [depth, azimuth, elevation];
+  // Fold arbitrary finite elevation into [-90, 90] preserving exact 3D unit normal direction.
+  let elev = ((rawElev % 360) + 360) % 360; // [0, 360)
+  let azi = rawAzi;
+  if (elev > 90 && elev <= 270) {
+    elev = 180 - elev; // [-90, 90)
+    azi += 180;
+  } else if (elev > 270) {
+    elev -= 360; // (-90, 0)
+  }
+  azi = ((azi % 360) + 360) % 360;
+  // Normalize -0 to 0 for clean JSON serialization
+  const cleanDepth = Object.is(depth, -0) ? 0 : depth;
+  const cleanAzi = Object.is(azi, -0) ? 0 : azi;
+  const cleanElev = Object.is(elev, -0) ? 0 : elev;
+  return [cleanDepth, cleanAzi, cleanElev];
 }
 
 export interface ScissorRect {
@@ -45,8 +65,8 @@ export interface ScissorRect {
 }
 
 /**
- * Pure geometry helper computing the RGBA texture rectangles to clear to alpha=0
- * on slice `z` for render-only Wipe or 3D Checkerboard Registration QC.
+ * Pure geometry helper computing the RGBA texture rectangles to mask on slice `z`
+ * for render-only Wipe or 3D Checkerboard Registration QC.
  * Works purely in rendered RGBA8 texture space, so underlying voxel arrays (`vol.img`),
  * `scl_inter`, signed display ranges, and concurrent cluster/ROI analyses are never touched.
  */
@@ -85,15 +105,71 @@ export function computeRegQcHiddenRects(
 }
 
 /**
- * Applies a render-only alpha=0 mask directly onto NiiVue's WebGL2 `overlayTexture`
- * (`RGBA8` 3D texture) using temporary FBO layer clears with `SCISSOR_TEST`.
- * Restores all WebGL state (`FRAMEBUFFER`, `SCISSOR_TEST`, `SCISSOR_BOX`, `VIEWPORT`,
- * `COLOR_CLEAR_VALUE`) before returning.
+ * Snapshots NiiVue's current `overlayTexture` (`RGBA8` 3D texture, containing layers `1..layer-1`)
+ * into a temporary 3D texture so masking `layer >= 2` can restore underlying overlays verbatim
+ * inside the hidden scissor rects.
+ */
+function snapshotOverlayTexture3D(
+  gl: WebGL2RenderingContext,
+  srcTex: WebGLTexture,
+  nx: number,
+  ny: number,
+  nz: number,
+): WebGLTexture | null {
+  if (
+    typeof gl.texImage3D !== "function" ||
+    typeof gl.copyTexSubImage3D !== "function" ||
+    typeof gl.framebufferTextureLayer !== "function"
+  ) {
+    return null;
+  }
+  const copyTex = gl.createTexture();
+  const readFb = gl.createFramebuffer();
+  if (!copyTex || !readFb) {
+    if (copyTex) gl.deleteTexture(copyTex);
+    if (readFb) gl.deleteFramebuffer(readFb);
+    return null;
+  }
+  const prevReadFb = gl.getParameter(gl.READ_FRAMEBUFFER_BINDING) as WebGLFramebuffer | null;
+  const prevTex3D = gl.getParameter(gl.TEXTURE_BINDING_3D) as WebGLTexture | null;
+  try {
+    gl.bindTexture(gl.TEXTURE_3D, copyTex);
+    gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_3D, gl.TEXTURE_WRAP_R, gl.CLAMP_TO_EDGE);
+    gl.texImage3D(gl.TEXTURE_3D, 0, gl.RGBA8, nx, ny, nz, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+
+    gl.bindFramebuffer(gl.READ_FRAMEBUFFER, readFb);
+    for (let z = 0; z < nz; z++) {
+      gl.framebufferTextureLayer(gl.READ_FRAMEBUFFER, gl.COLOR_ATTACHMENT0, srcTex, 0, z);
+      gl.copyTexSubImage3D(gl.TEXTURE_3D, 0, 0, 0, z, 0, 0, nx, ny);
+    }
+    return copyTex;
+  } catch {
+    gl.deleteTexture(copyTex);
+    return null;
+  } finally {
+    gl.bindFramebuffer(gl.READ_FRAMEBUFFER, prevReadFb);
+    gl.bindTexture(gl.TEXTURE_3D, prevTex3D);
+    gl.deleteFramebuffer(readFb);
+  }
+}
+
+/**
+ * Applies a per-overlay render-only mask directly onto NiiVue's WebGL2 `overlayTexture`:
+ * - When `savedUnderlayTex` is null (`layer === 1`), clears hidden scissor rects to `(0,0,0,0)`.
+ * - When `savedUnderlayTex` is provided (`layer >= 2`), blits `savedUnderlayTex` back into the
+ *   hidden scissor rects so underlying overlays (e.g. a reference atlas) remain 100% visible!
+ * Always saves & restores all WebGL state (`FRAMEBUFFER`, `SCISSOR_TEST`, `SCISSOR_BOX`,
+ * `VIEWPORT`, `COLOR_CLEAR_VALUE`).
  */
 export function applyRenderOnlyOverlayTextureMask(
   nv: unknown,
   mode: "wipe" | "checkerboard",
   opts: { wipeFraction: number; checkerTiles: number },
+  savedUnderlayTex: WebGLTexture | null = null,
 ): boolean {
   const internal = nv as {
     gl?: WebGL2RenderingContext;
@@ -111,21 +187,47 @@ export function applyRenderOnlyOverlayTextureMask(
   const nz = Math.floor(dims[3] ?? 0);
   if (nx <= 0 || ny <= 0 || nz <= 0) return false;
 
-  const fb = gl.createFramebuffer();
-  if (!fb) return false;
+  const drawFb = gl.createFramebuffer();
+  if (!drawFb) return false;
+  const readFb = savedUnderlayTex && typeof gl.blitFramebuffer === "function" ? gl.createFramebuffer() : null;
+  const useBlit = Boolean(readFb && savedUnderlayTex);
 
-  const prevFbo = gl.getParameter(gl.FRAMEBUFFER_BINDING) as WebGLFramebuffer | null;
+  const prevDrawFb = gl.getParameter(gl.DRAW_FRAMEBUFFER_BINDING ?? gl.FRAMEBUFFER_BINDING) as WebGLFramebuffer | null;
+  const prevReadFb = useBlit
+    ? (gl.getParameter(gl.READ_FRAMEBUFFER_BINDING) as WebGLFramebuffer | null)
+    : null;
   const prevScissorEnabled = gl.isEnabled(gl.SCISSOR_TEST);
   const prevScissorBox = gl.getParameter(gl.SCISSOR_BOX) as Int32Array | null;
   const prevViewport = gl.getParameter(gl.VIEWPORT) as Int32Array | null;
   const prevClear = gl.getParameter(gl.COLOR_CLEAR_VALUE) as Float32Array | null;
 
   try {
-    gl.bindFramebuffer(gl.FRAMEBUFFER, fb);
+    if (useBlit && readFb && savedUnderlayTex) {
+      gl.bindFramebuffer(gl.READ_FRAMEBUFFER, readFb);
+      gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, drawFb);
+      gl.enable(gl.SCISSOR_TEST);
+      for (let z = 0; z < nz; z++) {
+        const rects = computeRegQcHiddenRects(mode, nx, ny, nz, z, opts);
+        if (rects.length === 0) continue;
+        gl.framebufferTextureLayer(gl.READ_FRAMEBUFFER, gl.COLOR_ATTACHMENT0, savedUnderlayTex, 0, z);
+        gl.framebufferTextureLayer(gl.DRAW_FRAMEBUFFER, gl.COLOR_ATTACHMENT0, tex, 0, z);
+        for (const r of rects) {
+          gl.scissor(r.x, r.y, r.w, r.h);
+          gl.blitFramebuffer(
+            r.x, r.y, r.x + r.w, r.y + r.h,
+            r.x, r.y, r.x + r.w, r.y + r.h,
+            gl.COLOR_BUFFER_BIT,
+            gl.NEAREST,
+          );
+        }
+      }
+      return true;
+    }
+
+    gl.bindFramebuffer(gl.FRAMEBUFFER, drawFb);
     gl.viewport(0, 0, nx, ny);
     gl.enable(gl.SCISSOR_TEST);
     gl.clearColor(0, 0, 0, 0);
-
     for (let z = 0; z < nz; z++) {
       const rects = computeRegQcHiddenRects(mode, nx, ny, nz, z, opts);
       if (rects.length === 0) continue;
@@ -139,7 +241,12 @@ export function applyRenderOnlyOverlayTextureMask(
   } catch {
     return false;
   } finally {
-    gl.bindFramebuffer(gl.FRAMEBUFFER, prevFbo);
+    if (useBlit) {
+      gl.bindFramebuffer(gl.READ_FRAMEBUFFER, prevReadFb);
+      gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, prevDrawFb);
+    } else {
+      gl.bindFramebuffer(gl.FRAMEBUFFER, prevDrawFb);
+    }
     if (prevClear && prevClear.length >= 4) {
       gl.clearColor(prevClear[0], prevClear[1], prevClear[2], prevClear[3]);
     }
@@ -152,7 +259,8 @@ export function applyRenderOnlyOverlayTextureMask(
     if (prevViewport && prevViewport.length >= 4) {
       gl.viewport(prevViewport[0], prevViewport[1], prevViewport[2], prevViewport[3]);
     }
-    gl.deleteFramebuffer(fb);
+    if (readFb) gl.deleteFramebuffer(readFb);
+    gl.deleteFramebuffer(drawFb);
   }
 }
 
@@ -163,15 +271,18 @@ function parseFiniteInput(raw: string, fallback: number): number {
 }
 
 export interface RegQcSectionDeps {
-  nv: Pick<Niivue, "volumes" | "setOpacity" | "updateGLVolume" | "setClipPlane"> & {
-    scene?: { clipPlaneDepthAziElevs?: number[][] };
-    onVolumeUpdated?: () => void;
-    onClipPlaneChange?: (clipPlane: number[]) => void;
-  };
+  nv: Pick<Niivue, "volumes" | "setOpacity" | "updateGLVolume" | "setClipPlane"> &
+    Partial<Pick<Niivue, "refreshLayers">> & {
+      scene?: { clipPlaneDepthAziElevs?: number[][] };
+      onClipPlaneChange?: (clipPlane: number[]) => void;
+    };
   io: NiivueHostIO;
   dom: Pick<NiivueDomRefs, "bannerEl">;
   state: NiivueViewState;
-  addOverlay: (layer: NiivueLayerSpec, opts?: { preserveSelectedLayer?: boolean }) => Promise<void>;
+  addOverlay: (
+    layer: NiivueLayerSpec,
+    opts?: { preserveSelectedLayer?: boolean; expectedBackgroundId?: string },
+  ) => Promise<boolean>;
   emitStateChange: () => void;
 }
 
@@ -185,19 +296,66 @@ export function createRegQcSection(deps: RegQcSectionDeps) {
   let blinkVisible = true;
   let blinkTarget: { volumeId: string; origOpacity: number } | undefined;
   let clipPlane: ClipPlaneTuple | undefined;
+  let settingClipPlaneInternally = false;
 
-  // Hook into NiiVue's `onVolumeUpdated` lifecycle (runs right after `refreshLayers` builds
-  // `overlayTexture` and right before `drawScene()`) so render-only Wipe/Checkerboard masks
-  // survive colormap/window changes without ever mutating `vol.img`.
-  const prevOnVolumeUpdated = nv.onVolumeUpdated;
-  nv.onVolumeUpdated = () => {
-    prevOnVolumeUpdated?.();
-    if (!state.disposed && state.ready && nv.volumes.length >= 2 && (mode === "wipe" || mode === "checkerboard")) {
-      applyRenderOnlyOverlayTextureMask(nv, mode, { wipeFraction, checkerTiles });
+  function targetOverlayIndex(): number {
+    if (nv.volumes.length < 2) return -1;
+    if (state.selectedLayer >= 1 && state.selectedLayer < nv.volumes.length) {
+      return state.selectedLayer;
     }
-  };
+    return 1;
+  }
 
-  // Sync native NiiVue 3D clip-plane drag / hotkeys back into our controls & bookmark state.
+  // Wrap `refreshLayers(overlayItem, layer)` so Wipe/Checkerboard masks ONLY the active
+  // comparison overlay while preserving any underlying/overlying reference overlays (e.g. atlases)
+  // AND never mutating `vol.img`.
+  const origRefreshLayers = typeof nv.refreshLayers === "function" ? nv.refreshLayers : undefined;
+  if (origRefreshLayers) {
+    nv.refreshLayers = function wrappedRefreshLayers(
+      this: typeof nv,
+      overlayItem: Parameters<NonNullable<Niivue["refreshLayers"]>>[0],
+      layer: number,
+    ) {
+      const activeMode = mode;
+      const shouldMask =
+        !state.disposed &&
+        state.ready &&
+        (activeMode === "wipe" || activeMode === "checkerboard") &&
+        layer >= 1 &&
+        nv.volumes.length >= 2 &&
+        overlayItem === nv.volumes[targetOverlayIndex()];
+
+      if (!shouldMask) {
+        return origRefreshLayers.call(this, overlayItem, layer);
+      }
+
+      const internal = nv as unknown as {
+        gl?: WebGL2RenderingContext;
+        overlayTexture?: WebGLTexture | null;
+        back?: { dims?: ArrayLike<number> } | null;
+      };
+      let savedUnderlay: WebGLTexture | null = null;
+      if (layer >= 2 && internal.gl && internal.overlayTexture && internal.back?.dims) {
+        const nx = Math.floor(internal.back.dims[1] ?? 0);
+        const ny = Math.floor(internal.back.dims[2] ?? 0);
+        const nz = Math.floor(internal.back.dims[3] ?? 0);
+        if (nx > 0 && ny > 0 && nz > 0) {
+          savedUnderlay = snapshotOverlayTexture3D(internal.gl, internal.overlayTexture, nx, ny, nz);
+        }
+      }
+      try {
+        const res = origRefreshLayers.call(this, overlayItem, layer);
+        applyRenderOnlyOverlayTextureMask(nv, activeMode, { wipeFraction, checkerTiles }, savedUnderlay);
+        return res;
+      } finally {
+        if (savedUnderlay && internal.gl) {
+          internal.gl.deleteTexture(savedUnderlay);
+        }
+      }
+    };
+  }
+
+  // Sync native NiiVue 3D clip-plane drag / hotkeys back into our controls, state subscribers & bookmarks.
   const prevOnClipPlaneChange = nv.onClipPlaneChange;
   const readRendererClipPlane = (): ClipPlaneTuple | undefined => {
     const raw = nv.scene?.clipPlaneDepthAziElevs?.[0];
@@ -211,6 +369,9 @@ export function createRegQcSection(deps: RegQcSectionDeps) {
     const live = readRendererClipPlane();
     clipPlane = live;
     syncUi();
+    if (!settingClipPlaneInternally) {
+      deps.emitStateChange();
+    }
   };
 
   const bar = document.createElement("div");
@@ -230,7 +391,7 @@ export function createRegQcSection(deps: RegQcSectionDeps) {
   const modeSelect = document.createElement("select");
   modeSelect.className = "nv-select";
   modeSelect.setAttribute("aria-label", "Registration QC comparison mode");
-  modeSelect.title = "Render-only overlay comparison mode (requires >= 2 volumes; never alters voxel data)";
+  modeSelect.title = "Render-only comparison mode on the selected overlay (never alters voxel data)";
   modeSelect.dataset.testid = "nv-regqc-mode";
   for (const [val, text] of [
     ["blend", "Blend"],
@@ -347,14 +508,6 @@ export function createRegQcSection(deps: RegQcSectionDeps) {
     }
   }
 
-  function targetOverlayIndex(): number {
-    if (nv.volumes.length < 2) return -1;
-    if (state.selectedLayer >= 1 && state.selectedLayer < nv.volumes.length) {
-      return state.selectedLayer;
-    }
-    return 1;
-  }
-
   function applyComparison(): void {
     if (state.disposed || !state.ready) return;
     stopBlink(true);
@@ -404,8 +557,7 @@ export function createRegQcSection(deps: RegQcSectionDeps) {
       return;
     }
 
-    // Wipe / Checkerboard: trigger updateGLVolume(), which invokes our onVolumeUpdated hook
-    // to apply the render-only alpha=0 mask to overlayTexture right before drawScene().
+    // Wipe / Checkerboard: trigger updateGLVolume(), which invokes our per-overlay refreshLayers wrapper.
     try {
       nv.updateGLVolume();
     } catch {
@@ -430,10 +582,13 @@ export function createRegQcSection(deps: RegQcSectionDeps) {
     const valid = next ? normalizeClipPlane(next) : undefined;
     clipPlane = valid;
     if (!state.disposed && state.ready) {
+      settingClipPlaneInternally = true;
       try {
         nv.setClipPlane(valid ? [...valid] : [...DISABLED_CLIP_PLANE]);
       } catch {
         // Ignore if 3D context is not active yet
+      } finally {
+        settingClipPlaneInternally = false;
       }
     }
     syncUi();
@@ -486,19 +641,17 @@ export function createRegQcSection(deps: RegQcSectionDeps) {
       frame: state.currentFrame4D,
     });
     let addedAsOverlay = false;
-    // Only attach the generated mask if the viewer is still showing the same source background volume.
-    if (
-      opts?.addAsOverlay !== false &&
-      !state.disposed &&
-      state.ready &&
-      nv.volumes[0]?.id === sourceBgId
-    ) {
-      await deps.addOverlay({
-        path: saved.maskPath,
-        colormap: "green",
-        opacity: 0.45,
-      });
-      addedAsOverlay = true;
+    // Pass `expectedBackgroundId` into `addOverlay` so the source scene is rechecked
+    // both before and immediately after async file resolution & NiiVue decode!
+    if (opts?.addAsOverlay !== false && !state.disposed && state.ready) {
+      addedAsOverlay = await deps.addOverlay(
+        {
+          path: saved.maskPath,
+          colormap: "green",
+          opacity: 0.45,
+        },
+        { expectedBackgroundId: sourceBgId },
+      );
     }
     if (!state.disposed) {
       const staleNote =
@@ -592,7 +745,7 @@ export function createRegQcSection(deps: RegQcSectionDeps) {
     dispose: () => {
       stopBlink(false);
       mode = "blend";
-      nv.onVolumeUpdated = prevOnVolumeUpdated;
+      if (origRefreshLayers) nv.refreshLayers = origRefreshLayers;
       nv.onClipPlaneChange = prevOnClipPlaneChange;
     },
   };

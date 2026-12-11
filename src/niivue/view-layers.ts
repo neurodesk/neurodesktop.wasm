@@ -201,13 +201,23 @@ export function createLayerControls(deps: LayerControlsDeps) {
     return range;
   }
 
-  async function addOverlay(layer: NiivueLayerSpec, opts?: { preserveSelectedLayer?: boolean }): Promise<void> {
-    if (state.disposed || !state.ready) return;
+  async function addOverlay(
+    layer: NiivueLayerSpec,
+    opts?: { preserveSelectedLayer?: boolean; expectedBackgroundId?: string },
+  ): Promise<boolean> {
+    if (state.disposed || !state.ready) return false;
+    if (opts?.expectedBackgroundId && nv.volumes[0]?.id !== opts.expectedBackgroundId) {
+      return false;
+    }
     const resolved = await layerResolver.resolveLayer(layer);
     try {
-      if (state.disposed || !state.ready) return;
+      if (state.disposed || !state.ready) return false;
+      if (opts?.expectedBackgroundId && nv.volumes[0]?.id !== opts.expectedBackgroundId) {
+        return false;
+      }
       const cmap = layer.colormap ?? "hot";
       const opacity = layer.opacity ?? 0.65;
+      const beforeCount = nv.volumes.length;
       await nv.addVolumeFromUrl({
         url: resolved.url,
         name: resolved.name,
@@ -217,24 +227,33 @@ export function createLayerControls(deps: LayerControlsDeps) {
         ...(layer.cal_min !== undefined ? { cal_min: layer.cal_min } : {}),
         ...(layer.cal_max !== undefined ? { cal_max: layer.cal_max } : {}),
       });
-      if (!state.disposed) {
-        const addedIdx = nv.volumes.length - 1;
-        if (!opts?.preserveSelectedLayer) {
-          state.selectedLayer = addedIdx;
+      if (state.disposed) return false;
+      const addedIdx = nv.volumes.length - 1;
+      const added = addedIdx >= beforeCount ? nv.volumes[addedIdx] : undefined;
+      if (opts?.expectedBackgroundId && nv.volumes[0]?.id !== opts.expectedBackgroundId) {
+        // Background scene changed while NiiVue was decoding the overlay — remove the stale overlay immediately.
+        if (added) {
+          try {
+            (nv as unknown as { removeVolume?: (v: unknown) => void }).removeVolume?.(added);
+          } catch {}
         }
-        const added = nv.volumes[addedIdx];
-        if (added && layer.path && !isRemoteUrl(layer.path)) {
-          state.volumeWorkspacePaths.set(added.id, normalizeWorkspacePath(layer.path));
-        }
-        recordVolumeMetadata(
-          state,
-          added as unknown as { id: string; name?: string; hdr?: { scl_slope?: number; scl_inter?: number } },
-          resolved,
-        );
-        syncLayerControls();
-        nv.updateGLVolume();
-        deps.emitStateChange();
+        return false;
       }
+      if (!opts?.preserveSelectedLayer) {
+        state.selectedLayer = addedIdx;
+      }
+      if (added && layer.path && !isRemoteUrl(layer.path)) {
+        state.volumeWorkspacePaths.set(added.id, normalizeWorkspacePath(layer.path));
+      }
+      recordVolumeMetadata(
+        state,
+        added as unknown as { id: string; name?: string; hdr?: { scl_slope?: number; scl_inter?: number } },
+        resolved,
+      );
+      syncLayerControls();
+      nv.updateGLVolume();
+      deps.emitStateChange();
+      return true;
     } finally {
       if (resolved.blobUrl) layerResolver.revokeUrl(resolved.blobUrl);
     }

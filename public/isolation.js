@@ -5,7 +5,7 @@ importScripts("./guest-proxy.js");
 // cache-first ONLY immutable content-hashed Vite assets under `<scope>assets/`.
 const ASSET_CACHE_PREFIX = "neurodesk-vite-assets-";
 const ASSET_CACHE_NAME = `${ASSET_CACHE_PREFIX}v1`;
-const MAX_ASSET_CACHE_ENTRIES = 120;
+const MAX_ASSET_CACHE_ENTRIES = 400;
 const SHELL_CACHE_PREFIX = "neurodesk-shell-";
 const SHELL_CACHE_NAME = `${SHELL_CACHE_PREFIX}v1`;
 const MAX_SHELL_CACHE_ENTRIES = 16;

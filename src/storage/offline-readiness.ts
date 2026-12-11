@@ -2,14 +2,18 @@
  * Offline / Air-Gapped Workshop Readiness Inspector & Preparation Service.
  *
  * Inspects all five browser-local caching layers needed for offline neuroimaging
- * workshops:
- *   1. App Shell & Service Worker (requires controlling SW + cached launch HTML
- *      in `neurodesk-shell-v1` + cached static shell assets)
- *   2. Pyodide Offline Runtime (requires core `pyodide.(m)js`, `pyodide.asm.wasm`,
- *      and `python_stdlib.zip` / `pyodide-lock.json` in `neurodesk-pyodide-runtime-*`)
- *   3. Built-in Offline Tutorials 1–12 in non-mounted `/data` memory
- *   4. Complete OPFS `.simg` Container Archives + CVMFS IndexedDB objects
- *   5. Optional Browser-Local AI/ML ONNX weights
+ * workshops with strict, honest verification:
+ *   1. App Shell & Service Worker: requires controlling SW + cached launch HTML
+ *      in `neurodesk-shell-v1` + EVERY entry `<script src>` / `<link rel="modulepreload|stylesheet" href>`
+ *      referenced by that launch HTML verified present in CacheStorage (and honestly marks
+ *      `jupyter.html` partial when its inner `/jupyter/` iframe assets are not SW-cached).
+ *   2. Pyodide Offline Runtime: verifies the EXACT configured Pyodide version bucket
+ *      (`neurodesk-pyodide-runtime-<version>`) contains `pyodide.(m)js`, `pyodide.asm.wasm`,
+ *      `python_stdlib.zip`, and `pyodide-lock.json`.
+ *   3. Built-in Offline Tutorials 1–12 in non-mounted `/data` memory + persisted via OPFS
+ *      (`opfsState === "writing"`) so they survive offline reloads.
+ *   4. Complete OPFS `.simg` Container Archives + CVMFS IndexedDB objects.
+ *   5. Optional Browser-Local AI/ML ONNX weights.
  *
  * `prepareOfflineWorkspace` preloads tutorial definitions before staging and commits
  * absent files via `Workspace.commitStagedMemoryFiles` with `{ existed: false }`
@@ -26,6 +30,9 @@ import {
 } from "./storage-summary.ts";
 
 export const SHELL_CACHE_NAME = "neurodesk-shell-v1";
+export const VITE_ASSET_CACHE_NAME = "neurodesk-vite-assets-v1";
+/** Configured Pyodide CDN version bundled by `@jupyterlite/pyodide-kernel-extension` 0.8.7. */
+export const EXPECTED_PYODIDE_VERSION = "v314.0.6";
 
 export interface OfflineSavedArchiveLike {
   build: string;
@@ -36,9 +43,15 @@ export interface OfflineSavedArchiveLike {
 export interface OfflineCacheAudit {
   /** Cached same-origin launch HTML pathnames in `neurodesk-shell-v1`. */
   shellHtmlPaths: string[];
-  /** True when the current document's launch HTML (or at least one shell HTML outside browsers) is cached. */
+  /** True when the current document's launch HTML is cached in `neurodesk-shell-v1`. */
   currentShellCached: boolean;
-  /** True only when all core Pyodide runtime assets (bootstrap JS + asm.wasm + stdlib/lock) are cached. */
+  /** Number of required entry assets referenced by the launch HTML. */
+  requiredShellAssets: number;
+  /** Number of those required entry assets verified present in CacheStorage. */
+  cachedRequiredShellAssets: number;
+  /** True on `jupyter.html` when the embedded `/jupyter/` iframe bundle is not SW-cached. */
+  jupyterIframeUncached?: boolean;
+  /** True only when the exact configured Pyodide version bucket contains all core runtime files. */
   pyodideCoreComplete: boolean;
 }
 
@@ -70,6 +83,8 @@ export interface OfflineReadinessDeps {
   opfs: OpfsSummaryReader;
   repository: string;
   activeCache?: DiskCache;
+  /** Optional override for the configured Pyodide version bucket. */
+  expectedPyodideVersion?: string;
   /** Optional seam for unit tests. */
   getSummary?: () => Promise<StorageSummary>;
   /** Optional seam for unit tests. */
@@ -101,109 +116,187 @@ async function defaultListSavedArchives(): Promise<OfflineSavedArchiveLike[]> {
   }
 }
 
-/** Verifies whether `urls` contain the required core Pyodide runtime artifacts. */
+/**
+ * Extracts all same-origin entry asset URLs (`<script src>` and `<link rel="modulepreload|stylesheet" href>`)
+ * referenced by a cached launch HTML document.
+ */
+export function extractShellAssetUrls(html: string, pageUrl: string): string[] {
+  const base = new URL(pageUrl);
+  const found = new Set<string>();
+  const scriptRe = /<script\b[^>]*\bsrc\s*=\s*(?:"([^"]+)"|'([^']+)')/gi;
+  let m: RegExpExecArray | null;
+  while ((m = scriptRe.exec(html)) !== null) {
+    const raw = (m[1] || m[2] || "").trim();
+    if (!raw) continue;
+    try {
+      const resolved = new URL(raw, base);
+      if (resolved.origin === base.origin) found.add(resolved.href);
+    } catch {}
+  }
+  const linkRe = /<link\b[^>]*>/gi;
+  while ((m = linkRe.exec(html)) !== null) {
+    const tag = m[0];
+    const relMatch = /\brel\s*=\s*(?:"([^"]+)"|'([^']+)')/i.exec(tag);
+    const rel = (relMatch?.[1] || relMatch?.[2] || "").toLowerCase();
+    if (!rel.split(/\s+/).some((tok) => tok === "modulepreload" || tok === "stylesheet")) continue;
+    const hrefMatch = /\bhref\s*=\s*(?:"([^"]+)"|'([^']+)')/i.exec(tag);
+    const raw = (hrefMatch?.[1] || hrefMatch?.[2] || "").trim();
+    if (!raw) continue;
+    try {
+      const resolved = new URL(raw, base);
+      if (resolved.origin === base.origin) found.add(resolved.href);
+    } catch {}
+  }
+  return [...found];
+}
+
+/**
+ * Verifies whether `urls` contain ALL required core Pyodide runtime artifacts:
+ * `pyodide.js`/`pyodide.mjs` (NOT `pyodide.asm.js`), `pyodide.asm.wasm`,
+ * `python_stdlib.zip`, and `pyodide-lock.json`.
+ */
 export function hasCompletePyodideCoreFiles(urls: readonly string[]): boolean {
-  let hasBootstrapJs = false;
+  let hasBootstrap = false;
   let hasWasm = false;
-  let hasStdlibOrLock = false;
+  let hasStdlib = false;
+  let hasLock = false;
   for (const raw of urls) {
     const lower = raw.toLowerCase();
     const base = lower.split("?")[0].split("/").pop() ?? "";
-    if (base === "pyodide.js" || base === "pyodide.mjs" || base === "pyodide.asm.js") {
-      hasBootstrapJs = true;
+    if (base === "pyodide.js" || base === "pyodide.mjs") {
+      hasBootstrap = true;
     } else if (base === "pyodide.asm.wasm") {
       hasWasm = true;
-    } else if (base === "python_stdlib.zip" || base === "pyodide-lock.json") {
-      hasStdlibOrLock = true;
+    } else if (base === "python_stdlib.zip") {
+      hasStdlib = true;
+    } else if (base === "pyodide-lock.json") {
+      hasLock = true;
     }
   }
-  return hasBootstrapJs && hasWasm && hasStdlibOrLock;
+  return hasBootstrap && hasWasm && hasStdlib && hasLock;
 }
 
-async function defaultInspectOfflineCaches(): Promise<OfflineCacheAudit> {
+async function defaultInspectOfflineCaches(expectedPyodideVersion: string): Promise<OfflineCacheAudit> {
   const shellHtmlPaths: string[] = [];
   let currentShellCached = false;
+  let requiredShellAssets = 0;
+  let cachedRequiredShellAssets = 0;
+  let jupyterIframeUncached = false;
   let pyodideCoreComplete = false;
 
   if (typeof caches === "undefined") {
-    return { shellHtmlPaths, currentShellCached, pyodideCoreComplete };
+    return {
+      shellHtmlPaths,
+      currentShellCached,
+      requiredShellAssets,
+      cachedRequiredShellAssets,
+      jupyterIframeUncached,
+      pyodideCoreComplete,
+    };
   }
 
   try {
+    let cachedHtmlResp: Response | undefined;
+    const currentHref = typeof location !== "undefined" ? `${location.origin}${location.pathname}` : undefined;
     if (await caches.has(SHELL_CACHE_NAME)) {
       const shellCache = await caches.open(SHELL_CACHE_NAME);
       const keys = await shellCache.keys();
       for (const req of keys) {
         try {
           shellHtmlPaths.push(new URL(req.url).pathname);
-        } catch {
-          // Ignore malformed cache key
-        }
+        } catch {}
+      }
+      if (currentHref) {
+        cachedHtmlResp =
+          (await shellCache.match(currentHref)) ||
+          (currentHref.endsWith("/") ? await shellCache.match(`${currentHref}index.html`) : undefined);
+        currentShellCached = Boolean(cachedHtmlResp);
       }
     }
-    const currentPath = typeof location !== "undefined" ? location.pathname : undefined;
-    if (currentPath) {
-      currentShellCached =
-        shellHtmlPaths.includes(currentPath) ||
-        (currentPath.endsWith("/") && shellHtmlPaths.includes(`${currentPath}index.html`));
-    } else {
-      currentShellCached = shellHtmlPaths.length > 0;
+
+    if (cachedHtmlResp && currentHref) {
+      const html = await cachedHtmlResp.clone().text();
+      const assetUrls = extractShellAssetUrls(html, currentHref);
+      requiredShellAssets = assetUrls.length;
+      if (assetUrls.length > 0 && (await caches.has(VITE_ASSET_CACHE_NAME))) {
+        const assetCache = await caches.open(VITE_ASSET_CACHE_NAME);
+        for (const assetUrl of assetUrls) {
+          if (await assetCache.match(assetUrl)) {
+            cachedRequiredShellAssets += 1;
+          }
+        }
+      }
+      // `jupyter.html` hosts an embedded JupyterLite iframe whose unhashed `/jupyter/build/`
+      // files are outside the Vite hashed-asset SW cache; report that gap honestly.
+      if (typeof location !== "undefined" && location.pathname.endsWith("/jupyter.html")) {
+        jupyterIframeUncached = true;
+      }
     }
   } catch {
     // Ignore CacheStorage probe errors
   }
 
   try {
-    const names = await caches.keys();
-    const pyBuckets = names.filter((n) => n.startsWith(PYODIDE_RUNTIME_CACHE_PREFIX));
-    for (const bucket of pyBuckets) {
-      const c = await caches.open(bucket);
+    const exactBucket = `${PYODIDE_RUNTIME_CACHE_PREFIX}${expectedPyodideVersion}`;
+    if (await caches.has(exactBucket)) {
+      const c = await caches.open(exactBucket);
       const reqs = await c.keys();
-      if (hasCompletePyodideCoreFiles(reqs.map((r) => r.url))) {
-        pyodideCoreComplete = true;
-        break;
-      }
+      pyodideCoreComplete = hasCompletePyodideCoreFiles(reqs.map((r) => r.url));
     }
   } catch {
     // Ignore CacheStorage probe errors
   }
 
-  return { shellHtmlPaths, currentShellCached, pyodideCoreComplete };
+  return {
+    shellHtmlPaths,
+    currentShellCached,
+    requiredShellAssets,
+    cachedRequiredShellAssets,
+    jupyterIframeUncached,
+    pyodideCoreComplete,
+  };
 }
 
 export async function inspectOfflineReadiness(
   deps: OfflineReadinessDeps,
 ): Promise<OfflineReadinessReport> {
+  const expectedPyodideVersion = deps.expectedPyodideVersion ?? EXPECTED_PYODIDE_VERSION;
   const [summary, savedArchives, cacheAudit] = await Promise.all([
     deps.getSummary ? deps.getSummary() : getStorageSummary(deps.repository, deps.opfs, deps.activeCache),
     deps.listSavedArchives ? deps.listSavedArchives() : defaultListSavedArchives(),
-    deps.inspectCaches ? deps.inspectCaches() : defaultInspectOfflineCaches(),
+    deps.inspectCaches ? deps.inspectCaches() : defaultInspectOfflineCaches(expectedPyodideVersion),
   ]);
 
   const swControlled = (deps.hasServiceWorkerController ?? defaultHasSwController)();
   const online = (deps.isOnline ?? defaultIsOnline)();
 
-  // 1. App shell / Service Worker + cached launch HTML + hashed assets
-  const hasShellHtml = cacheAudit.currentShellCached;
-  const hasAssets = summary.assetCacheEntries > 0;
+  // 1. App shell / Service Worker + cached launch HTML + ALL required entry assets verified
+  const allRequiredAssetsCached =
+    cacheAudit.requiredShellAssets > 0 &&
+    cacheAudit.cachedRequiredShellAssets === cacheAudit.requiredShellAssets;
   const appShellStatus: OfflineCheckStatus =
-    swControlled && hasShellHtml && hasAssets
+    swControlled &&
+    cacheAudit.currentShellCached &&
+    allRequiredAssetsCached &&
+    !cacheAudit.jupyterIframeUncached
       ? "ready"
-      : swControlled || hasShellHtml || hasAssets
+      : swControlled || cacheAudit.currentShellCached || summary.assetCacheEntries > 0
         ? "partial"
         : "missing";
   const appShellDetail =
     appShellStatus === "ready"
-      ? `Service Worker active · ${cacheAudit.shellHtmlPaths.length} launch HTML + ${summary.assetCacheEntries} shell asset(s) (${formatSize(summary.assetCacheBytes)})`
-      : swControlled
-        ? hasShellHtml
-          ? "Service Worker + launch HTML cached · shell JS/WASM assets still warming"
-          : `Service Worker active (${summary.assetCacheEntries} asset(s)) · reload once while online to cache launch HTML for offline reopen`
-        : hasAssets || hasShellHtml
-          ? `${summary.assetCacheEntries} cached asset(s) · reload once to activate Service Worker`
-          : "No Service Worker, launch HTML, or cached app shell assets yet";
+      ? `Service Worker active · launch HTML + ${cacheAudit.cachedRequiredShellAssets}/${cacheAudit.requiredShellAssets} entry asset(s) verified (${formatSize(summary.assetCacheBytes)})`
+      : cacheAudit.jupyterIframeUncached && cacheAudit.currentShellCached && allRequiredAssetsCached
+        ? `Outer shell HTML + ${cacheAudit.cachedRequiredShellAssets}/${cacheAudit.requiredShellAssets} entry asset(s) cached; inner /jupyter/ iframe assets are not SW-precached`
+        : swControlled && cacheAudit.currentShellCached
+          ? `Launch HTML cached, but only ${cacheAudit.cachedRequiredShellAssets}/${cacheAudit.requiredShellAssets} required entry asset(s) found in SW cache`
+          : swControlled
+            ? `Service Worker active (${summary.assetCacheEntries} asset(s)) · reload once while online to cache launch HTML`
+            : summary.assetCacheEntries > 0 || cacheAudit.currentShellCached
+              ? `${summary.assetCacheEntries} cached asset(s) · reload once to activate Service Worker`
+              : "No Service Worker, launch HTML, or cached app shell assets yet";
 
-  // 2. Pyodide runtime cache (requires bootstrap JS + pyodide.asm.wasm + stdlib/lock)
+  // 2. Pyodide runtime cache (exact configured version bucket + all 4 core files)
   const pyodideStatus: OfflineCheckStatus =
     cacheAudit.pyodideCoreComplete && summary.pyodideCacheEntries > 0
       ? "ready"
@@ -218,12 +311,12 @@ export async function inspectOfflineReadiness(
     summary.pyodideCacheError
       ? `Cache probe error: ${summary.pyodideCacheError}`
       : pyodideStatus === "ready"
-        ? `Core runtime verified (${summary.pyodideCacheEntries} file(s), ${formatSize(summary.pyodideCacheBytes)}${pyodideUnknown})`
+        ? `Pyodide ${expectedPyodideVersion} core runtime verified (${summary.pyodideCacheEntries} file(s), ${formatSize(summary.pyodideCacheBytes)}${pyodideUnknown})`
         : summary.pyodideCacheEntries > 0
-          ? `${summary.pyodideCacheEntries} partial file(s) cached — run a Python (Pyodide) cell once while online to complete core runtime`
-          : "Not cached yet — open any Python (Pyodide) notebook once while online to cache locally";
+          ? `Partial or older Pyodide cache (${summary.pyodideCacheEntries} file(s)) — run a Python (Pyodide) cell while online to cache ${expectedPyodideVersion}`
+          : `Not cached yet — open any Python (Pyodide) notebook once while online to cache ${expectedPyodideVersion}`;
 
-  // 3. Built-in Tutorials 1–12 in non-mounted /data memory
+  // 3. Built-in Tutorials 1–12 in non-mounted /data memory + persisted to OPFS across reloads
   const tutDir = resolveMemoryTutorialsDir(deps.workspace);
   let tutorialsInstalled = 0;
   for (const t of TUTORIALS) {
@@ -232,15 +325,18 @@ export async function inspectOfflineReadiness(
     }
   }
   const tutorialsTotal = TUTORIALS.length;
+  const opfsPersisting = summary.opfsState === "writing";
   const tutorialsStatus: OfflineCheckStatus =
-    tutorialsInstalled === tutorialsTotal
+    tutorialsInstalled === tutorialsTotal && opfsPersisting
       ? "ready"
       : tutorialsInstalled > 0
         ? "partial"
         : "missing";
   const tutorialsDetail =
     tutorialsInstalled === tutorialsTotal
-      ? `All ${tutorialsTotal} tutorials installed in /data/${tutDir}/`
+      ? opfsPersisting
+        ? `All ${tutorialsTotal} tutorials persisted in /data/${tutDir}/ (OPFS)`
+        : `All ${tutorialsTotal} tutorials in /data/${tutDir}/ (in-memory only — enable Persist /data to keep across offline reloads)`
       : `${tutorialsInstalled} / ${tutorialsTotal} tutorials installed in /data/${tutDir}/`;
 
   // 4. Saved .simg archives + CVMFS cache

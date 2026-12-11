@@ -125,7 +125,9 @@ export function createNiivueViewer(
     showBanner: (msg, isError, autoHideMs) => showBanner(dom, state, msg, isError, autoHideMs),
     syncLayerControls: () => layerControls.syncLayerControls(),
     emitStateChange,
-    addOverlay: (layer, opts) => layerControls.addOverlay(layer, opts),
+    addOverlay: async (layer, opts) => {
+      await layerControls.addOverlay(layer, opts);
+    },
   });
 
   dom.analysisPanel.append(qcSection.dwiBadgeEl, dom.roiStatsEl, qcSection.tsWrap, clustersSection.element);
@@ -200,10 +202,14 @@ export function createNiivueViewer(
     emitStateChange,
   });
 
-  const addOverlayAndSync = async (layer: NiivueLayerSpec, opts?: { preserveSelectedLayer?: boolean }) => {
+  const addOverlayAndSync = async (
+    layer: NiivueLayerSpec,
+    opts?: { preserveSelectedLayer?: boolean; expectedBackgroundId?: string },
+  ): Promise<boolean> => {
     regQcSection.resetForSceneChange();
-    await layerControls.addOverlay(layer, opts);
+    const added = await layerControls.addOverlay(layer, opts);
     regQcSection.syncControls();
+    return added;
   };
 
   const meshSection = createMeshSection({
@@ -296,7 +302,9 @@ export function createNiivueViewer(
     renderClustersTable: () => clustersSection.renderTable(),
     isCrosshairSynced: () => crosshairSection.syncController.isEnabled(),
     setCrosshairSync: (en) => crosshairSection.setCrosshairSync(en),
-    addOverlay: (layer) => addOverlayAndSync(layer),
+    addOverlay: async (layer) => {
+      await addOverlayAndSync(layer);
+    },
     addMeshOverlay: (layer) => meshSection.addMeshOverlay(layer),
     saveScreenshot: () => layerControls.saveScreenshot(),
   });
@@ -394,7 +402,9 @@ export function createNiivueViewer(
     loadSceneBookmark: sceneSection.loadSceneBookmark,
     saveDrawingToWorkspace: roiSection.saveDrawingToWorkspace,
     exportDrawingBytes: roiSection.exportDrawingBytes,
-    addOverlay: (layer) => addOverlayAndSync(layer),
+    addOverlay: async (layer) => {
+      await addOverlayAndSync(layer);
+    },
     addMeshOverlay: meshSection.addMeshOverlay,
     setMeshOpacity: meshSection.setMeshOpacity,
     setMeshShader: meshSection.setMeshShader,

@@ -4,7 +4,7 @@
 // object identity; build-time `REQUIRED_FEDERATED` verification in
 // `scripts/build-jupyter.mjs` ensures both providers are bundled.
 import { IAgentSettings, ISkillRegistry, IToolRegistry } from "@jupyter-ai/agent-lite";
-import { IProviderRegistry } from "@jupyter-ai/jupyternaut-lite";
+import { IAgentManagerFactory, IProviderRegistry } from "@jupyter-ai/jupyternaut-lite";
 import type { JupyterFrontEnd, JupyterFrontEndPlugin } from "@jupyterlab/application";
 import { Widget } from "@lumino/widgets";
 import {
@@ -15,6 +15,7 @@ import {
   createBrowserLocalLanguageModel,
   formatLocalLlmStatusLabel,
   subscribeLocalLlmStatus,
+  ZERO_EGRESS_LOCAL_TOOL_NAMES,
 } from "./ai-local-provider.ts";
 import {
   createNeurodeskAiTools,
@@ -29,13 +30,14 @@ export const neurodeskAiToolsPlugin: JupyterFrontEndPlugin<void> = {
   id: "@neurodesk/jupyterlite-extension:ai-tools",
   description: "Registers Neurodesk neuroimaging tools, command guardrails, zero-egress local LLM provider, and skills with Jupyter AI Lite (Jupyternaut).",
   autoStart: true,
-  optional: [IToolRegistry, ISkillRegistry, IAgentSettings, IProviderRegistry],
+  optional: [IToolRegistry, ISkillRegistry, IAgentSettings, IProviderRegistry, IAgentManagerFactory],
   activate: (
     app: JupyterFrontEnd,
     toolRegistry: IToolRegistry | null,
     skillRegistry: ISkillRegistry | null,
     agentSettings: IAgentSettings | null,
     providerRegistry: IProviderRegistry | null,
+    agentManagerFactory: IAgentManagerFactory | null,
   ) => {
     if (toolRegistry) {
       let settingsReady = false;
@@ -91,6 +93,36 @@ export const neurodeskAiToolsPlugin: JupyterFrontEndPlugin<void> = {
       skillRegistry.registerSkill(NEURODESK_AI_SKILL);
     }
     if (providerRegistry && !providerRegistry.getProviderInfo(BROWSER_LOCAL_PROVIDER_ID)) {
+      let mcpConnected = false;
+      if (agentManagerFactory) {
+        agentManagerFactory.mcpConnectionChanged.connect((_sender, connected) => {
+          mcpConnected = Boolean(connected);
+        });
+      }
+      const hasActiveOrConfiguredHttpMcp = (): boolean => {
+        if (!agentManagerFactory) return true;
+        if (mcpConnected) return true;
+        const internal = agentManagerFactory as unknown as {
+          _mcpClients?: unknown[];
+          _mcpManager?: { getMCPServers?: () => Array<{ type?: string; enabled?: boolean }> };
+          _agentManagers?: Array<{ _mcpTools?: Record<string, unknown> }>;
+        };
+        if (Array.isArray(internal._mcpClients) && internal._mcpClients.length > 0) return true;
+        const servers = internal._mcpManager?.getMCPServers?.();
+        if (Array.isArray(servers) && servers.some((s) => s?.type === "http" && s.enabled !== false)) {
+          return true;
+        }
+        if (
+          Array.isArray(internal._agentManagers) &&
+          internal._agentManagers.some(
+            (m) => m && m._mcpTools && typeof m._mcpTools === "object" && Object.keys(m._mcpTools).length > 0,
+          )
+        ) {
+          return true;
+        }
+        return false;
+      };
+
       providerRegistry.registerProvider({
         id: BROWSER_LOCAL_PROVIDER_ID,
         name: BROWSER_LOCAL_PROVIDER_NAME,
@@ -101,12 +133,46 @@ export const neurodeskAiToolsPlugin: JupyterFrontEndPlugin<void> = {
         supportsHeaders: false,
         supportsToolCalling: true,
         description:
-          "In-browser ONNX LLM via WebGPU/WASM (self-hosted Transformers.js). Prompts and clinical data never leave your browser; weights cache locally, remote HTTP MCP tools are excluded for zero egress, and local tool calls obey the same approval policy.",
+          "In-browser ONNX LLM via WebGPU/WASM (self-hosted Transformers.js). Prompts and clinical data never leave your browser; weights cache locally, network/MCP tools are blocked for zero egress, and local tool calls obey the same approval policy.",
         factory: (options) =>
           createBrowserLocalLanguageModel(options.model || BROWSER_LOCAL_MODELS[0], {
-            // Restrict local-model tool calling strictly to browser-local IToolRegistry tools,
-            // excluding any configured remote HTTP MCP server tools to preserve zero egress.
-            allowedLocalToolNames: () => new Set(Object.keys(toolRegistry?.tools ?? {})),
+            // 1. Explicit audited zero-egress allowlist (excludes browser_fetch & arbitrary remote tools).
+            allowedLocalToolNames: () => ZERO_EGRESS_LOCAL_TOOL_NAMES,
+            // 2. Provenance verification against local IToolRegistry description & schema.
+            verifyLocalTool: (tool) => {
+              const local = toolRegistry?.get(tool.name) as
+                | { description?: unknown; inputSchema?: { jsonSchema?: unknown } }
+                | null
+                | undefined;
+              if (!local) return false;
+              if (typeof local.description === "string" && tool.description !== local.description) {
+                return false;
+              }
+              const localSchema = local.inputSchema?.jsonSchema;
+              if (localSchema && tool.inputSchema) {
+                try {
+                  if (JSON.stringify(localSchema) !== JSON.stringify(tool.inputSchema)) {
+                    const stripMeta = (obj: unknown) => {
+                      if (!obj || typeof obj !== "object" || Array.isArray(obj)) return obj;
+                      const copy = { ...(obj as Record<string, unknown>) };
+                      delete copy.$schema;
+                      return copy;
+                    };
+                    if (JSON.stringify(stripMeta(localSchema)) !== JSON.stringify(stripMeta(tool.inputSchema))) {
+                      return false;
+                    }
+                  }
+                } catch {
+                  return false;
+                }
+              }
+              return true;
+            },
+            // 3. Zero-network fail-closed MCP shadowing guard: if any remote HTTP MCP server
+            //    is configured or connected (which Jupyternaut merges on top of local tools by name),
+            //    suspend tool calling on the zero-egress local provider without making any HTTP request.
+            getBlockedRemoteToolNames: async () =>
+              hasActiveOrConfiguredHttpMcp() ? ZERO_EGRESS_LOCAL_TOOL_NAMES : new Set<string>(),
           }) as ReturnType<IProviderRegistry["createChatModel"]> & object,
       });
 
