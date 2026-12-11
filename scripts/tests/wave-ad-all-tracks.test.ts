@@ -15,6 +15,7 @@ import {
   installZeroEgressFactoryGuard,
   installZeroEgressPersonaGuard,
   isBrowserLocalLanguageModel,
+  LOCAL_CHAT_HISTORY_STORAGE_KEY,
   LocalChatPrivacyStore,
   parseLocalToolCalls,
   subscribeLocalLlmStatus,
@@ -684,12 +685,12 @@ test("Track 1: installZeroEgressFactoryGuard filters runtime tools and binds app
   const freshAfterReload = new LocalChatPrivacyStore(storageLike);
   assert.equal(freshAfterReload.isLocalChat("newest-phi.chat"), true, "Stale tab write must not evict newest local chat");
   assert.equal(
-    freshAfterReload.isMessageLocalOnly("newest-phi.chat", { id: "newest-phi-msg" }, () => false, () => false),
+    freshAfterReload.isMessageLocalOnly("newest-phi.chat", { id: "newest-phi-msg" }, () => false),
     true,
     "Newest local message must remain local-only after stale tab write",
   );
   assert.equal(
-    tabA.isMessageLocalOnly("newest-phi.chat", { id: "newest-phi-msg" }, () => false, () => false),
+    tabA.isMessageLocalOnly("newest-phi.chat", { id: "newest-phi-msg" }, () => false),
     true,
     "Stale tab must also classify newest disk local message as local-only",
   );
@@ -707,13 +708,13 @@ test("Track 1: installZeroEgressFactoryGuard filters runtime tools and binds app
   quotaStore1.markLocalChat("phi-quota.chat", ["phi-q1"]);
   quotaStore1.markRemoteMessages(["rem-q1"]);
   assert.equal(
-    quotaStore1.isMessageLocalOnly("phi-quota.chat", { id: "rem-q1" }, () => false, () => false),
+    quotaStore1.isMessageLocalOnly("phi-quota.chat", { id: "rem-q1" }, () => false),
     false,
     "In-session remote message stays remote-eligible even after quota failure",
   );
   const quotaStoreAfterReload = new LocalChatPrivacyStore(quotaStorage);
   assert.equal(
-    quotaStoreAfterReload.isMessageLocalOnly("phi-quota.chat", { id: "phi-q1" }, () => false, () => false),
+    quotaStoreAfterReload.isMessageLocalOnly("phi-quota.chat", { id: "phi-q1" }, () => false),
     true,
     "After reload following setItem quota failure, untagged saved local message must fail closed as local-only",
   );
@@ -818,7 +819,6 @@ test("Track 1: installZeroEgressFactoryGuard filters runtime tools and binds app
       "clinical.chat",
       { id: "m-stale-local" },
       (id) => id === "local-id",
-      (id) => id === "openai-id",
     ),
     true,
     "Stale deleted provider ID must fall back to active local provider and mark prompt local",
@@ -846,7 +846,8 @@ test("Track 1: installZeroEgressFactoryGuard filters runtime tools and binds app
     "Newly appended remote prompt in reopened local chat must remain remote on subsequent rebuilds",
   );
 
-  // Round 9 (Sol P2 #4 / Opus P3 #2): O(1) snapshot reads — filtering 500 messages performs O(1) storage reads!
+  // Round 9 & 10 (Sol P2 #4 / Sol P3 #4 / Opus P3 #2): Zero-copy O(1) snapshot reads —
+  // filtering 500 messages performs O(1) storage reads AND returns the same reusable snapshot view!
   const bulk500 = Array.from({ length: 500 }, (_, i) => ({
     id: `bulk-${i}`,
     body: `msg ${i}`,
@@ -855,8 +856,202 @@ test("Track 1: installZeroEgressFactoryGuard filters runtime tools and binds app
   storageGetCalls = 0;
   await reopenedPersona._rebuildHistory!(bulk500);
   assert.ok(
-    storageGetCalls <= 4,
+    storageGetCalls <= 2,
     `History filter over 500 messages must read storage O(1) times, saw ${storageGetCalls}`,
+  );
+  assert.equal(
+    freshAfterReload.snapshot(),
+    freshAfterReload.snapshot(),
+    "snapshot() must return a reusable zero-copy lookup view without allocating per call",
+  );
+
+  // Round 10 (Sol P1 #1): Editing a provider's type (neurodesk-local -> openai) while keeping its
+  // config ID MUST NOT admit saved local prompts even after local message ID eviction!
+  const editedProviders = new Map<string, { id: string; provider: string }>([
+    ["prov-edit-1", { id: "prov-edit-1", provider: BROWSER_LOCAL_PROVIDER_ID }],
+    ["prov-remote-2", { id: "prov-remote-2", provider: "openai" }],
+  ]);
+  const editStore = new LocalChatPrivacyStore(storageLike);
+  const editMsgs: Array<{ id: string; body: string; sender: { bot: boolean }; metadata?: { model?: { id?: string } } }> = [
+    { id: "m-edited-phi", body: "Local PHI under prov-edit-1", sender: { bot: false }, metadata: { model: { id: "prov-edit-1" } } },
+    { id: "m-true-remote", body: "Public BIDS question", sender: { bot: false }, metadata: { model: { id: "prov-remote-2" } } },
+  ];
+  editStore.markLocalChat("edited-provider.chat", ["m-edited-phi"]);
+  editStore.markRemoteMessages(["m-true-remote"]);
+  // Evict "m-edited-phi" from bounded localMessageIds!
+  editStore.markLocalChat(
+    "edited-provider.chat",
+    Array.from({ length: 505 }, (_, i) => `evict-local-${i}`),
+  );
+  // Now edit "prov-edit-1" in settings from neurodesk-local -> openai keeping the exact same config ID!
+  editedProviders.set("prov-edit-1", { id: "prov-edit-1", provider: "openai" });
+  const editReloadStore = new LocalChatPrivacyStore(storageLike);
+  let editRebuilt: unknown[] = [];
+  const editMgr: GuardableAgentManager = {
+    activeProvider: "prov-edit-1",
+    _settingsModel: { getProvider: (id) => (id ? editedProviders.get(id) : undefined) },
+    _agentConfig: { model: fakeRemoteModel, providerInfo: { id: "openai" }, tools: {} },
+    _buildRuntimeTools: (o) => ({ ...(o.functionTools ?? {}) }),
+    _rebuildAgent() {},
+    setHistory(h) { editRebuilt = h; },
+  };
+  installZeroEgressFactoryGuard(
+    { _agentManagers: [editMgr], createAgent: () => editMgr },
+    { getLocalTool: () => localPinTool },
+  );
+  const editPersona: GuardablePersona = {
+    model: { name: "edited-provider.chat", messages: editMsgs },
+    agentManager: editMgr,
+    _settingsModel: editMgr._settingsModel,
+    async _rebuildHistory(msgs) {
+      editMgr.setHistory!((msgs ?? []).map((m) => ({ role: "user", content: m.body ?? "" })));
+    },
+  };
+  installZeroEgressPersonaGuard(editPersona, editReloadStore);
+  await editPersona._rebuildHistory!(editMsgs);
+  assert.deepEqual(
+    editRebuilt.map((m) => (m as { content: string }).content),
+    ["Public BIDS question"],
+    "Editing provider type from local to remote keeping config ID must NEVER expose evicted local prompts",
+  );
+
+  // Round 10 (Sol P2 #2): Disjoint per-tab shard keys prevent overlapping cross-tab writes from
+  // losing provenance, preserve local-beats-remote across concurrent conflicting writes, and
+  // promote colliding local overrides before pruning excess shards!
+  const shardMap = new Map<string, string>();
+  let onNextShardWrite: (() => void) | undefined;
+  const makeWebStorage = () => ({
+    get length() { return shardMap.size; },
+    key(index: number) { return [...shardMap.keys()][index] ?? null; },
+    getItem(k: string) { return shardMap.get(k) ?? null; },
+    setItem(k: string, v: string) {
+      if (onNextShardWrite) {
+        const hook = onNextShardWrite;
+        onNextShardWrite = undefined;
+        hook();
+      }
+      shardMap.set(k, v);
+    },
+    removeItem(k: string) { shardMap.delete(k); },
+  });
+  const webStorage = makeWebStorage();
+  const shardTabA = new LocalChatPrivacyStore(webStorage);
+  const shardTabB = new LocalChatPrivacyStore(webStorage);
+  // Interleave Tab B's writes right inside Tab A's setItem (overlapping cross-tab writes!)
+  onNextShardWrite = () => {
+    shardTabB.markLocalChat("tabB.chat", ["phi-B", "m-conflict"]);
+    shardTabB.markRemoteMessages(["rem-B"]);
+  };
+  shardTabA.markLocalChat("tabA.chat", ["phi-A"]);
+  // Tab A also tries to mark m-conflict remote concurrently -> local MUST still beat remote!
+  shardTabA.markRemoteMessages(["rem-A", "m-conflict"]);
+  const shardFresh = new LocalChatPrivacyStore(webStorage);
+  assert.equal(shardFresh.isLocalChat("tabA.chat"), true, "Tab A local chat must survive interleaved Tab B write");
+  assert.equal(shardFresh.isLocalChat("tabB.chat"), true, "Tab B local chat must survive interleaved Tab A write");
+  assert.equal(shardFresh.isMessageLocalOnly("tabA.chat", { id: "rem-A" }, () => false), false);
+  assert.equal(shardFresh.isMessageLocalOnly("tabB.chat", { id: "rem-B" }, () => false), false);
+  assert.equal(
+    shardFresh.isMessageLocalOnly("tabB.chat", { id: "m-conflict" }, () => false),
+    true,
+    "Local marker in Tab B shard must beat remote marker in Tab A shard",
+  );
+  // Shard pruning (> 16 shards): oldest shard with colliding local override must promote it before deletion!
+  const pruneMap = new Map<string, string>();
+  const pruneStorage = {
+    get length() { return pruneMap.size; },
+    key(index: number) { return [...pruneMap.keys()][index] ?? null; },
+    getItem(k: string) { return pruneMap.get(k) ?? null; },
+    setItem(k: string, v: string) { pruneMap.set(k, v); },
+    removeItem(k: string) { pruneMap.delete(k); },
+  };
+  pruneMap.set(
+    `${LOCAL_CHAT_HISTORY_STORAGE_KEY}:oldest-victim`,
+    JSON.stringify({ updatedAt: 1, localChatKeys: ["c"], localMessageIds: ["m-colliding-local"], remoteMessageIds: [] }),
+  );
+  pruneMap.set(
+    `${LOCAL_CHAT_HISTORY_STORAGE_KEY}:newer-remote`,
+    JSON.stringify({ updatedAt: 5000, localChatKeys: [], localMessageIds: [], remoteMessageIds: ["m-colliding-local"] }),
+  );
+  for (let i = 0; i < 16; i++) {
+    pruneMap.set(
+      `${LOCAL_CHAT_HISTORY_STORAGE_KEY}:mid-${i}`,
+      JSON.stringify({ updatedAt: 100 + i, localChatKeys: [], localMessageIds: [], remoteMessageIds: [`r-${i}`] }),
+    );
+  }
+  const pruner = new LocalChatPrivacyStore(pruneStorage);
+  pruner.markRemoteMessages(["r-latest"]);
+  assert.ok(pruneMap.size <= 16, `Excess shards should be pruned to <= 16, saw ${pruneMap.size}`);
+  const afterPrune = new LocalChatPrivacyStore(pruneStorage);
+  assert.equal(
+    afterPrune.isMessageLocalOnly("c", { id: "m-colliding-local" }, () => false),
+    true,
+    "Pruning oldest shard must promote colliding local override so local still beats surviving remote shard",
+  );
+
+  // Round 10 (Sol P2 #3): Corrupt or unreadable storage MUST immediately clear stale disk-derived
+  // remote permissions while preserving in-session remote provenance (both sharded and single-key)!
+  const corruptShardMap = new Map<string, string>();
+  const corruptShardStorage = {
+    get length() { return corruptShardMap.size; },
+    key(index: number) { return [...corruptShardMap.keys()][index] ?? null; },
+    getItem(k: string) { return corruptShardMap.get(k) ?? null; },
+    setItem(k: string, v: string) { corruptShardMap.set(k, v); },
+    removeItem(k: string) { corruptShardMap.delete(k); },
+  };
+  const writerForCorrupt = new LocalChatPrivacyStore(corruptShardStorage);
+  writerForCorrupt.markRemoteMessages(["disk-rem-1"]);
+  const readerForCorrupt = new LocalChatPrivacyStore(corruptShardStorage);
+  readerForCorrupt.markRemoteMessages(["sess-rem-1"]);
+  assert.equal(readerForCorrupt.isMessageLocalOnly("c", { id: "disk-rem-1" }, () => false), false);
+  // Corrupt ANY shard on disk -> stale disk-derived remote permission MUST clear immediately!
+  corruptShardMap.set(`${LOCAL_CHAT_HISTORY_STORAGE_KEY}:corrupt-shard`, "{not-valid-json");
+  assert.equal(
+    readerForCorrupt.isMessageLocalOnly("c", { id: "disk-rem-1" }, () => false),
+    true,
+    "Corrupt shard must immediately clear stale diskRemoteMsgSet permissions",
+  );
+  assert.equal(
+    readerForCorrupt.isMessageLocalOnly("c", { id: "sess-rem-1" }, () => false),
+    false,
+    "In-session remote provenance must survive corrupt disk shard",
+  );
+  // Same check for single-key fallback storage + throwing getItem + clean recovery on write!
+  let singleRaw: string | null = JSON.stringify({
+    updatedAt: 1,
+    localChatKeys: [],
+    localMessageIds: ["single-local-1"],
+    remoteMessageIds: ["single-disk-rem-1"],
+  });
+  let singleThrow = false;
+  const singleCorruptStorage = {
+    getItem: () => {
+      if (singleThrow) throw new Error("SecurityError");
+      return singleRaw;
+    },
+    setItem: (_k: string, v: string) => { singleRaw = v; },
+  };
+  const singleStore = new LocalChatPrivacyStore(singleCorruptStorage);
+  singleStore.markRemoteMessages(["single-sess-rem-1"]);
+  assert.equal(singleStore.isMessageLocalOnly("c", { id: "single-disk-rem-1" }, () => false), false);
+  singleRaw = "{corrupt";
+  assert.equal(
+    singleStore.isMessageLocalOnly("c", { id: "single-disk-rem-1" }, () => false),
+    true,
+    "Corrupt single-key JSON must immediately drop stale diskRemoteMsgSet permissions",
+  );
+  assert.equal(singleStore.isMessageLocalOnly("c", { id: "single-sess-rem-1" }, () => false), false);
+  // Subsequent write recovers clean valid JSON without exposing single-local-1 or single-disk-rem-1!
+  singleStore.markRemoteMessages(["single-recovered-rem"]);
+  const singleReloaded = new LocalChatPrivacyStore(singleCorruptStorage);
+  assert.equal(singleReloaded.isMessageLocalOnly("c", { id: "single-local-1" }, () => false), true);
+  assert.equal(singleReloaded.isMessageLocalOnly("c", { id: "single-disk-rem-1" }, () => false), true);
+  assert.equal(singleReloaded.isMessageLocalOnly("c", { id: "single-recovered-rem" }, () => false), false);
+  // Throwing getItem must also drop stale diskRemoteMsgSet immediately!
+  singleThrow = true;
+  assert.equal(
+    singleReloaded.isMessageLocalOnly("c", { id: "single-recovered-rem" }, () => false),
+    true,
+    "Unreadable storage (getItem throws) must immediately drop stale diskRemoteMsgSet permissions",
   );
 });
 
