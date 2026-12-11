@@ -13,6 +13,7 @@ import {
   formatLocalLlmStatusLabel,
   injectLocalToolsPrompt,
   installZeroEgressFactoryGuard,
+  isBrowserLocalLanguageModel,
   parseLocalToolCalls,
   subscribeLocalLlmStatus,
   ZERO_EGRESS_LOCAL_TOOL_NAMES,
@@ -54,6 +55,7 @@ import {
   hasCompletePyodideCoreFiles,
   inspectOfflineReadiness,
   prepareOfflineWorkspace,
+  resolveOfflineLaunchMode,
 } from "../../src/storage/offline-readiness.ts";
 import type { OpfsSummaryReader, StorageSummary } from "../../src/storage/storage-summary.ts";
 
@@ -403,6 +405,136 @@ test("Track 1: installZeroEgressFactoryGuard filters runtime tools and binds app
   // Round 5 (Opus P3-2): creating an unguardable manager flips hasUnguardedManager() to true (fail closed)
   factory2.createAgent!();
   assert.equal(guard2.hasUnguardedManager(), true);
+
+  // Round 6 (Sol P1 #1, P1 #2, P2 #3, P3 #6 + Opus P3 #1, #4):
+  // (a) Brand check: only models created by createBrowserLocalLanguageModel pass isBrowserLocalLanguageModel.
+  const realLocalModel = createBrowserLocalLanguageModel("onnx-community/Qwen2.5-0.5B-Instruct", {
+    generate: async () => ({ text: "local", device: "mock" }),
+  });
+  const fakeRemoteModel = { specificationVersion: "v4", provider: "openai", modelId: "gpt-4o" };
+  assert.equal(isBrowserLocalLanguageModel(realLocalModel), true);
+  assert.equal(isBrowserLocalLanguageModel(fakeRemoteModel), false);
+
+  // (b) Async rebuild mismatch (remote model mislabeled as Neurodesk Local) is blocked at stream boundary,
+  //     AND streamResult.stream getter is read EXACTLY ONCE (no unused SDK teeStream branches).
+  let streamGetterReads = 0;
+  let remoteCallsOnMismatch = 0;
+  let storedHistory: unknown[] = [];
+  let topicCalls = 0;
+  let lastRemoteMsgs: unknown[] = [];
+  const r6Mgr: GuardableAgentManager = {
+    activeProvider: "local-id",
+    _history: storedHistory,
+    _agentConfig: {
+      model: realLocalModel,
+      providerInfo: { id: BROWSER_LOCAL_PROVIDER_ID },
+      tools: { neurodesk_pin_container: localPinTool },
+    },
+    _buildRuntimeTools: (opts) => ({ ...(opts.functionTools ?? {}) }),
+    _rebuildAgent() {
+      const m = r6Mgr._agentConfig?.model;
+      r6Mgr._agent = {
+        stream: async (args) => {
+          if (m === fakeRemoteModel) {
+            remoteCallsOnMismatch++;
+            lastRemoteMsgs = args.messages ?? [];
+          }
+          return {
+            get stream() {
+              streamGetterReads++;
+              return {
+                async *[Symbol.asyncIterator]() {
+                  yield { type: "text-delta", delta: "ok" };
+                },
+              };
+            },
+          };
+        },
+      };
+    },
+    setHistory(msgs) {
+      storedHistory = [...msgs];
+      r6Mgr._history = storedHistory;
+    },
+    async generateTopic() {
+      topicCalls++;
+      return "Remote Topic";
+    },
+    async generateResponse(msg) {
+      const res = (await r6Mgr._agent!.stream!({
+        messages: [...(r6Mgr._history ?? []), { role: "user", content: msg }],
+      })) as { stream: AsyncIterable<unknown> };
+      for await (const _ of res.stream) {
+        // drain
+      }
+    },
+    stopStreaming() {},
+  };
+  r6Mgr._rebuildAgent!();
+  const r6Factory: GuardableAgentManagerFactory = {
+    _agentManagers: [r6Mgr],
+    createAgent: () => r6Mgr,
+  };
+  installZeroEgressFactoryGuard(r6Factory, {
+    getLocalTool: (name) => (name === "neurodesk_pin_container" ? localPinTool : undefined),
+  });
+
+  // Single stream getter read on normal local turn
+  await r6Mgr.generateResponse!("Local clinical prompt PHI");
+  assert.equal(streamGetterReads, 1, "streamResult.stream getter must be read exactly once");
+
+  // Remote model mislabeled as Neurodesk Local MUST be rejected at stream boundary!
+  r6Mgr._agentConfig = {
+    model: fakeRemoteModel,
+    providerInfo: { id: BROWSER_LOCAL_PROVIDER_ID },
+    tools: {},
+  };
+  r6Mgr._rebuildAgent!();
+  await assert.rejects(
+    () => r6Mgr.generateResponse!("PHI during async mismatch"),
+    /abort/i,
+  );
+  assert.equal(remoteCallsOnMismatch, 0, "Mismatched remote model labeled local must never be called");
+
+  // (c) Sol P1 #2 + Opus P3 #4: Switching to a remote provider after a local turn isolates local history
+  //     (setHistory drops local messages, generateTopic skips remote call, next remote turn gets ONLY new prompt).
+  r6Mgr._agentConfig = {
+    model: fakeRemoteModel,
+    providerInfo: { id: "openai" },
+    tools: {},
+  };
+  r6Mgr._rebuildAgent!();
+  r6Mgr.setHistory!([{ role: "user", content: "Local clinical prompt PHI" }]);
+  assert.deepEqual(storedHistory, [], "setHistory must isolate tainted local chat history from remote provider");
+  assert.equal(await r6Mgr.generateTopic!(), "");
+  assert.equal(topicCalls, 0, "generateTopic must not send tainted local history to remote provider");
+  await r6Mgr.generateResponse!("What is BIDS?");
+  assert.equal(remoteCallsOnMismatch, 1);
+  assert.deepEqual(lastRemoteMsgs, [{ role: "user", content: "What is BIDS?" }]);
+
+  // (d) Sol P2 #3: Earlier-message tool-result does NOT exempt an unbound approval in the FINAL tool message!
+  await r6Mgr._agent!.stream!({
+    messages: [
+      {
+        role: "assistant",
+        content: [{ type: "tool-approval-request", approvalId: "appr-old", toolCallId: "tc-old" }],
+      },
+      {
+        role: "tool",
+        content: [{ type: "tool-result", toolCallId: "tc-old", output: { type: "text", value: "done earlier" } }],
+      },
+      {
+        role: "tool",
+        content: [{ type: "tool-approval-response", approvalId: "appr-old", approved: true }],
+      },
+    ],
+  });
+  const finalToolPart = (lastRemoteMsgs[2] as unknown as { content: Array<{ approved: boolean }> }).content[0];
+  assert.equal(
+    finalToolPart.approved,
+    false,
+    "Result in an earlier message must NOT exempt an unbound approval in the final tool message",
+  );
 });
 
 test("Track 1: allowedLocalToolNames excludes remote HTTP MCP tools from prompt and execution", async () => {
@@ -1288,12 +1420,31 @@ test("Track 4: inspectOfflineReadiness requires cached launch HTML + complete Py
   );
   assert.deepEqual(nobootVsCode.missingUrls, []);
 
-  // Once runtime-host-333.js is cached, normal VS Code passes completely
-  partialAssets.set("https://neurodesk.github.io/neurodesktop.wasm/assets/runtime-host-333.js", "export const start=1;");
+  // Once runtime-host-333.js and its sql-wasm binary are cached, normal VS Code passes completely
+  partialAssets.set(
+    "https://neurodesk.github.io/neurodesktop.wasm/assets/runtime-host-333.js",
+    'import w from "./sql-wasm-444.js";export const start=w;',
+  );
+  partialAssets.set(
+    "https://neurodesk.github.io/neurodesktop.wasm/assets/sql-wasm-444.js",
+    'var e=new URL(`sql-wasm-555.wasm`,import.meta.url).href;export{e as default};',
+  );
+  // Round 6 regression (Sol P2 #4): omitting emitted sql-wasm-*.wasm MUST fail normal VS Code audit!
+  const missingWasm = await auditStartupAssetGraph(fakeVsCodeHtml, fakeVsCodePage, async (u) => partialAssets.get(u));
+  assert.ok(missingWasm.missingUrls.some((u) => u.endsWith("/sql-wasm-555.wasm")));
+
+  partialAssets.set("https://neurodesk.github.io/neurodesktop.wasm/assets/sql-wasm-555.wasm", "");
   const fullGraph = await auditStartupAssetGraph(fakeVsCodeHtml, fakeVsCodePage, async (u) => partialAssets.get(u));
-  assert.equal(fullGraph.required, 6);
-  assert.equal(fullGraph.cached, 6);
+  assert.equal(fullGraph.required, 8);
+  assert.equal(fullGraph.cached, 8);
   assert.deepEqual(fullGraph.missingUrls, []);
+
+  // Round 6 regression (Sol P3 #5 + Opus P3 #3): loopback ?e2e=1 alone enables E2E hooks on
+  // Containers and VS Code, while Desktop requires both e2e=1 and noboot=1.
+  assert.equal(resolveOfflineLaunchMode("http://127.0.0.1:4173/containers.html?e2e=1").e2e, true);
+  assert.equal(resolveOfflineLaunchMode("http://127.0.0.1:4173/vscode.html?e2e=1").e2e, true);
+  assert.equal(resolveOfflineLaunchMode("http://127.0.0.1:4173/index.html?e2e=1").e2e, false);
+  assert.equal(resolveOfflineLaunchMode("http://127.0.0.1:4173/index.html?e2e=1&noboot=1").e2e, true);
 
   // (b) Normal Desktop launch MUST NOT require loopback-only desktop-e2e-hooks-*.js,
   //     while loopback ?e2e=1&noboot=1 DOES require it!

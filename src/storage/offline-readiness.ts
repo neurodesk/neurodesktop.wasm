@@ -196,6 +196,19 @@ export function extractModuleStartupDeps(
     if (resolved) staticSet.add(resolved);
   }
 
+  // Emitted relative WASM asset URLs via `new URL("sql-wasm-*.wasm", import.meta.url)`
+  const wasmUrlRe = /\bnew\s+URL\s*\(\s*["'`]([^"'`]+\.wasm(?:[?#][^"'`]*)?)["'`]\s*,\s*import\.meta\.url\s*\)/g;
+  while ((m = wasmUrlRe.exec(jsSource)) !== null) {
+    const raw = m[1].trim();
+    if (!raw || raw.startsWith("/") || /^[a-z]+:/i.test(raw)) continue;
+    try {
+      const resolved = new URL(raw, base);
+      if (resolved.origin === base.origin) {
+        staticSet.add(`${resolved.origin}${resolved.pathname}`);
+      }
+    } catch {}
+  }
+
   // Dynamic imports `import("./chunk.js")` / `` import(`./chunk.js`) ``
   const dynImportRe = /\bimport\s*\(\s*["'`]([^"'`]+)["'`]\s*\)/g;
   while ((m = dynImportRe.exec(jsSource)) !== null) {
@@ -246,7 +259,13 @@ export function resolveOfflineLaunchMode(
     url.searchParams.get("noboot") === "1" ||
     Boolean(view === "containers" && opts?.containersSkipBoot);
   const isLoopback = url.hostname === "127.0.0.1" || url.hostname === "localhost";
-  const e2e = isLoopback && url.searchParams.get("e2e") === "1" && noboot;
+  const e2eParam = url.searchParams.get("e2e") === "1";
+  // Desktop only loads desktop-e2e-hooks when BOTH e2e=1 & noboot=1 are set on loopback;
+  // Containers and VS Code load their e2e-hooks whenever e2e=1 is set on loopback.
+  const e2e =
+    view === "desktop"
+      ? isLoopback && e2eParam && noboot
+      : (view === "containers" || view === "vscode") && isLoopback && e2eParam;
   return { view, noboot, e2e };
 }
 
@@ -258,6 +277,12 @@ function requiredDynamicStartupPrefixes(
   if (mode.view === "desktop") {
     if (isHtmlEntry) {
       return mode.e2e ? ["desktop-boot-", "desktop-e2e-hooks-"] : ["desktop-boot-"];
+    }
+    if (
+      !mode.e2e &&
+      (chunkBasename.startsWith("desktop-boot-") || chunkBasename === "desktop-boot.js")
+    ) {
+      return ["sql-wasm-browser-", "sql-wasm-"];
     }
     return [];
   }

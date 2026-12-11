@@ -958,6 +958,13 @@ function resolveRuntimeGenerator(options: BrowserLocalModelOptions): LocalGenera
   };
 }
 
+const browserLocalLanguageModels = new WeakSet<object>();
+
+/** Returns true ONLY for language-model instances constructed by `createBrowserLocalLanguageModel`. */
+export function isBrowserLocalLanguageModel(model: unknown): boolean {
+  return Boolean(model && typeof model === "object" && browserLocalLanguageModels.has(model));
+}
+
 /**
  * Creates a Vercel AI SDK v4 (`specificationVersion: "v4"`) LanguageModel backed
  * by Neurodesk's self-hosted Transformers.js / ONNX Runtime Web (WebGPU with WASM fallback),
@@ -1008,7 +1015,7 @@ export function createBrowserLocalLanguageModel(
     );
   };
 
-  return {
+  const model = {
     specificationVersion: "v4" as const,
     provider: BROWSER_LOCAL_PROVIDER_ID,
     modelId: effectiveModelId,
@@ -1217,12 +1224,17 @@ export function createBrowserLocalLanguageModel(
       };
     },
   };
+  browserLocalLanguageModels.add(model);
+  return model;
 }
 
 /** Structural contract for Jupyternaut `AgentManager` used by the zero-egress runtime guard. */
 export interface GuardableAgentManager {
+  activeProvider?: string;
   selectedAgentTools?: Record<string, unknown>;
+  _history?: unknown[];
   _agentConfig?: {
+    model?: unknown;
     providerInfo?: { id?: string } | null;
     tools?: Record<string, unknown>;
     shouldUseTools?: boolean;
@@ -1248,6 +1260,9 @@ export interface GuardableAgentManager {
       };
     },
   ) => Promise<void>;
+  setActiveProvider?: (provider: string) => Promise<void> | void;
+  setHistory?: (messages: unknown[]) => void;
+  generateTopic?: (...args: unknown[]) => Promise<unknown>;
   generateResponse?: (message: unknown) => Promise<unknown>;
   stopStreaming?: (reason?: string) => void;
   approveToolCall?: (toolCallId: string, reason?: string) => void;
@@ -1276,6 +1291,9 @@ const guardedAgentFactories = new WeakMap<object, ZeroEgressFactoryGuardHandle>(
 
 interface AgentBuildSnapshot {
   providerId: string | undefined;
+  model: unknown;
+  isLocalModel: boolean;
+  modelProviderMismatch: boolean;
   tools: Record<string, unknown>;
 }
 
@@ -1284,21 +1302,25 @@ interface ApprovalBinding {
   toolName: string;
   toolImpl: unknown;
   providerId: string | undefined;
+  isLocalModel: boolean;
 }
 
 /**
  * Installs runtime zero-egress enforcement, per-stream approval-implementation binding,
- * and cross-provider turn abort protection on a Jupyternaut `AgentManager`:
+ * model-identity verification, local-history isolation, and cross-provider turn abort
+ * protection on a Jupyternaut `AgentManager`:
  * 1. Filters `_buildRuntimeTools` for `Neurodesk Local` so `this._agent.tools` contains ONLY
  *    allowlisted local `IToolRegistry` implementations verified by exact object identity
  *    (excluding all remote HTTP MCP tools, `browser_fetch`, and provider web tools).
- * 2. Snapshots `{ providerId, tools }` at `this._agent` build time and binds every
- *    `tool-approval-request` emitted from `result.stream` to that stream's immutable snapshot
- *    (never reading a later rebuilt `_agentConfig`), retaining all bindings without a fixed cap
- *    until their tool result completes or the turn ends, and failing closed on unbound approvals.
- * 3. Aborts an in-flight `Neurodesk Local` turn via `stopStreaming()` and blocks `agent.stream()`
- *    if the active provider switches away from `Neurodesk Local` mid-turn so local prompts and
- *    conversation history are never forwarded to a remote provider.
+ * 2. Verifies the actual `model` instance via `isBrowserLocalLanguageModel()` (not just
+ *    `providerInfo.id`) so a remote model created during an async provider switch can never
+ *    be treated as local or receive local prompts/history.
+ * 3. Freezes `{ providerId, model, isLocalModel, tools }` at `this._agent` build time, reads
+ *    `streamResult.stream` once (avoiding unused SDK tees), binds every `tool-approval-request`
+ *    to that stream's immutable snapshot, and matches AI SDK 7.1.4's final-tool-message
+ *    completion semantics with fail-closed validation on unexecuted approvals.
+ * 4. Aborts an in-flight `Neurodesk Local` turn on provider change and isolates prior local
+ *    chat history (and `generateTopic`) from ever being sent to a remote provider.
  */
 export function installZeroEgressAgentManagerGuard(
   manager: GuardableAgentManager | null | undefined,
@@ -1318,21 +1340,47 @@ export function installZeroEgressAgentManagerGuard(
   const origApproveToolCall = manager.approveToolCall;
   const origGenerateResponse = manager.generateResponse;
   const origStopStreaming = manager.stopStreaming;
+  const origSetActiveProvider = manager.setActiveProvider;
+  const origSetHistory = manager.setHistory;
+  const origGenerateTopic = manager.generateTopic;
 
   let turnDepth = 0;
-  let activeTurnProviderId: string | undefined;
+  let activeTurnStartedLocal = false;
   let activeTurnAbortedForProviderSwitch = false;
+  // Once any turn runs or begins on Neurodesk Local in this chat, isolate prior chat history
+  // from all subsequent remote-provider requests (including reprocessed attachments & topics).
+  let localHistoryTainted = false;
   const pendingBindings = new Map<string, ApprovalBinding>();
   const approvalIdBindings = new Map<string, ApprovalBinding>();
   const toolCallBindings = new Map<string, ApprovalBinding>();
 
-  const captureCurrentSnapshot = (): AgentBuildSnapshot => ({
-    providerId: manager._agentConfig?.providerInfo?.id,
-    tools: { ...(manager._agentConfig?.tools ?? {}) },
-  });
+  const captureCurrentSnapshot = (): AgentBuildSnapshot => {
+    const providerId = manager._agentConfig?.providerInfo?.id;
+    const model = manager._agentConfig?.model;
+    const isLocalModel =
+      model !== undefined
+        ? isBrowserLocalLanguageModel(model)
+        : providerId === BROWSER_LOCAL_PROVIDER_ID;
+    const modelProviderMismatch =
+      providerId === BROWSER_LOCAL_PROVIDER_ID && model !== undefined && !isLocalModel;
+    return {
+      providerId,
+      model,
+      isLocalModel: isLocalModel && !modelProviderMismatch,
+      modelProviderMismatch,
+      tools: { ...(manager._agentConfig?.tools ?? {}) },
+    };
+  };
+
+  const isCurrentAgentStrictlyLocal = (): boolean => {
+    const snap = captureCurrentSnapshot();
+    return snap.isLocalModel && !snap.modelProviderMismatch;
+  };
 
   const matchesSnapshot = (binding: ApprovalBinding, snapshot: AgentBuildSnapshot): boolean => {
+    if (snapshot.modelProviderMismatch) return false;
     if (snapshot.providerId !== binding.providerId) return false;
+    if (snapshot.isLocalModel !== binding.isLocalModel) return false;
     const toolImpl = snapshot.tools[binding.toolName];
     return binding.toolImpl !== undefined && toolImpl === binding.toolImpl;
   };
@@ -1344,157 +1392,253 @@ export function installZeroEgressAgentManagerGuard(
     pendingBindings.clear();
     approvalIdBindings.clear();
     toolCallBindings.clear();
-    activeTurnProviderId = undefined;
+    activeTurnStartedLocal = false;
     activeTurnAbortedForProviderSwitch = false;
+  };
+
+  const abortLocalTurnForProviderChange = (): void => {
+    activeTurnAbortedForProviderSwitch = true;
+    localHistoryTainted = true;
+    if (typeof manager.stopStreaming === "function") {
+      manager.stopStreaming("Switched provider while a Neurodesk Local zero-egress turn was in progress.");
+    }
+  };
+
+  const clearRemoteHistoryIfTainted = (): void => {
+    if (!localHistoryTainted || isCurrentAgentStrictlyLocal()) return;
+    if (typeof origSetHistory === "function") {
+      origSetHistory.call(manager, []);
+    } else if (Array.isArray(manager._history)) {
+      manager._history = [];
+    }
   };
 
   const wrapAgentStreamForApprovalBinding = (): void => {
     const agent = manager._agent;
     if (!agent || typeof agent.stream !== "function") return;
     const origStream = agent.stream;
-    // Freeze the provider and executable tool map for THIS built agent instance so
-    // approvals emitted by its streams always bind to the emitting implementation.
+    // Freeze the provider, model identity, and executable tool map for THIS built agent instance
+    // so approvals emitted by its streams always bind to the emitting implementation.
     const agentSnapshot = captureCurrentSnapshot();
 
     agent.stream = async function guardedStream(
       this: typeof agent,
       args: { messages?: unknown[]; [key: string]: unknown },
     ) {
-      if (turnDepth > 0 && activeTurnProviderId === undefined) {
-        activeTurnProviderId = agentSnapshot.providerId;
+      // Never stream through a mismatched remote model mislabeled as Neurodesk Local.
+      if (agentSnapshot.modelProviderMismatch) {
+        throw makeAbortError();
+      }
+      if (turnDepth > 0 && !activeTurnStartedLocal && agentSnapshot.isLocalModel) {
+        activeTurnStartedLocal = true;
+      }
+      if (agentSnapshot.isLocalModel) {
+        localHistoryTainted = true;
       }
       if (
         activeTurnAbortedForProviderSwitch ||
-        (activeTurnProviderId === BROWSER_LOCAL_PROVIDER_ID &&
-          agentSnapshot.providerId !== BROWSER_LOCAL_PROVIDER_ID)
+        (activeTurnStartedLocal && !agentSnapshot.isLocalModel)
       ) {
         throw makeAbortError();
       }
 
       let callArgs = args;
       if (args && Array.isArray(args.messages)) {
-        // Identify historical approvals that already produced a tool result/denial so we only
-        // enforce live execution bindings on unexecuted approvals about to run in this step.
-        const completedToolCallIds = new Set<string>();
-        const approvalToToolCallId = new Map<string, string>();
-        for (const msg of args.messages) {
-          if (!msg || typeof msg !== "object") continue;
-          const content = (msg as { content?: unknown }).content;
-          if (!Array.isArray(content)) continue;
-          for (const part of content) {
-            if (!part || typeof part !== "object") continue;
-            const p = part as { type?: string; toolCallId?: string; approvalId?: string };
-            if (
-              (p.type === "tool-result" || p.type === "tool-output-denied") &&
-              typeof p.toolCallId === "string"
-            ) {
-              completedToolCallIds.add(p.toolCallId);
-            } else if (
-              p.type === "tool-approval-request" &&
-              typeof p.approvalId === "string" &&
-              typeof p.toolCallId === "string"
-            ) {
-              approvalToToolCallId.set(p.approvalId, p.toolCallId);
+        let messages = args.messages;
+
+        // Isolate tainted local history from any remote-model stream even if `setHistory` was bypassed.
+        if (localHistoryTainted && !agentSnapshot.isLocalModel) {
+          const histLen = Array.isArray(manager._history) ? manager._history.length : 0;
+          if (histLen > 0 && messages.length > histLen) {
+            let prefixMatches = true;
+            for (let i = 0; i < histLen; i++) {
+              if (messages[i] !== manager._history![i]) {
+                prefixMatches = false;
+                break;
+              }
+            }
+            if (prefixMatches) {
+              messages = messages.slice(histLen);
             }
           }
+          clearRemoteHistoryIfTainted();
         }
 
-        let modified = false;
-        const nextMessages = args.messages.map((msg) => {
-          if (!msg || typeof msg !== "object") return msg;
-          const m = msg as { role?: string; content?: unknown };
-          if (m.role !== "tool" || !Array.isArray(m.content)) return msg;
+        // Match AI SDK 7.1.4 `collectToolApprovals`: approvals are ONLY collected from the
+        // final message when `lastMessage.role === "tool"`, and ONLY tool results in that
+        // same final tool message suppress re-execution.
+        const lastIdx = messages.length - 1;
+        const lastMsg = lastIdx >= 0 ? messages[lastIdx] : undefined;
+        if (
+          lastMsg &&
+          typeof lastMsg === "object" &&
+          (lastMsg as { role?: string }).role === "tool" &&
+          Array.isArray((lastMsg as { content?: unknown }).content)
+        ) {
+          const lastContent = (lastMsg as { content: unknown[] }).content;
+          const approvalToToolCallId = new Map<string, string>();
+          for (const msg of messages) {
+            if (!msg || typeof msg !== "object") continue;
+            const m = msg as { role?: string; content?: unknown };
+            if (m.role !== "assistant" || !Array.isArray(m.content)) continue;
+            for (const part of m.content) {
+              if (!part || typeof part !== "object") continue;
+              const p = part as { type?: string; approvalId?: string; toolCallId?: string };
+              if (
+                p.type === "tool-approval-request" &&
+                typeof p.approvalId === "string" &&
+                typeof p.toolCallId === "string"
+              ) {
+                approvalToToolCallId.set(p.approvalId, p.toolCallId);
+              }
+            }
+          }
+
+          const lastMsgToolResultIds = new Set<string>();
+          for (const part of lastContent) {
+            if (!part || typeof part !== "object") continue;
+            const p = part as { type?: string; toolCallId?: string };
+            if (p.type === "tool-result" && typeof p.toolCallId === "string") {
+              lastMsgToolResultIds.add(p.toolCallId);
+            }
+          }
+
           let contentChanged = false;
-          const nextContent = m.content.map((part) => {
+          const nextLastContent = lastContent.map((part) => {
             if (!part || typeof part !== "object") return part;
             const p = part as { type?: string; approvalId?: string; approved?: boolean };
             if (p.type === "tool-approval-response" && p.approved === true) {
               const aid = typeof p.approvalId === "string" ? p.approvalId : "";
               const linkedTcId = aid ? approvalToToolCallId.get(aid) : undefined;
-              if (linkedTcId && completedToolCallIds.has(linkedTcId)) {
+              if (linkedTcId && lastMsgToolResultIds.has(linkedTcId)) {
                 return part;
               }
               const binding = aid ? approvalIdBindings.get(aid) : undefined;
-              // Fail closed: require a live binding matching this exact agent snapshot!
-              if (!binding || !matchesSnapshot(binding, agentSnapshot)) {
+              // Fail closed: require a live binding matching BOTH the exact agent snapshot
+              // AND the toolCallId resolved from assistant approval requests.
+              const toolCallMatches =
+                !linkedTcId || (binding?.toolCallId !== undefined && binding.toolCallId === linkedTcId);
+              if (!binding || !matchesSnapshot(binding, agentSnapshot) || !toolCallMatches) {
                 contentChanged = true;
-                modified = true;
                 return { ...p, approved: false };
               }
             }
             return part;
           });
-          return contentChanged ? { ...m, content: nextContent } : msg;
-        });
-        if (modified) {
-          callArgs = { ...args, messages: nextMessages };
+
+          if (contentChanged) {
+            const nextMessages = [...messages];
+            nextMessages[lastIdx] = { ...(lastMsg as object), content: nextLastContent };
+            messages = nextMessages;
+          }
+        }
+
+        if (messages !== args.messages) {
+          callArgs = { ...args, messages };
         }
       }
 
       const streamResult = await origStream.call(this, callArgs);
-      if (
-        streamResult &&
-        typeof streamResult === "object" &&
-        "stream" in streamResult &&
-        (streamResult as { stream?: unknown }).stream &&
-        typeof ((streamResult as { stream: Record<symbol, unknown> }).stream[Symbol.asyncIterator]) === "function"
-      ) {
-        const rawIterable = (streamResult as { stream: AsyncIterable<unknown> }).stream;
-        const interceptedIterable: AsyncIterable<unknown> = {
-          async *[Symbol.asyncIterator]() {
-            for await (const part of rawIterable) {
-              if (part && typeof part === "object") {
-                const p = part as {
-                  type?: string;
-                  approvalId?: string;
-                  toolCallId?: string;
-                  toolCall?: { toolCallId?: string; toolName?: string };
-                };
-                if (p.type === "tool-approval-request") {
-                  const toolName = p.toolCall?.toolName;
-                  const toolCallId = p.toolCall?.toolCallId;
-                  const approvalId = p.approvalId;
-                  if (typeof toolName === "string") {
-                    const binding: ApprovalBinding = {
-                      toolCallId,
-                      toolName,
-                      toolImpl: agentSnapshot.tools[toolName],
-                      providerId: agentSnapshot.providerId,
-                    };
-                    if (typeof approvalId === "string") {
-                      approvalIdBindings.set(approvalId, binding);
+      // Read `streamResult.stream` ONCE so AI SDK's `teeStream()` getter never creates unused branches.
+      if (streamResult && typeof streamResult === "object" && "stream" in streamResult) {
+        const rawStream = (streamResult as { stream?: unknown }).stream;
+        if (
+          rawStream &&
+          typeof rawStream === "object" &&
+          typeof (rawStream as Record<symbol, unknown>)[Symbol.asyncIterator] === "function"
+        ) {
+          const rawIterable = rawStream as AsyncIterable<unknown>;
+          const interceptedIterable: AsyncIterable<unknown> = {
+            async *[Symbol.asyncIterator]() {
+              for await (const part of rawIterable) {
+                if (part && typeof part === "object") {
+                  const p = part as {
+                    type?: string;
+                    approvalId?: string;
+                    toolCallId?: string;
+                    toolCall?: { toolCallId?: string; toolName?: string };
+                  };
+                  if (p.type === "tool-approval-request") {
+                    const toolName = p.toolCall?.toolName;
+                    const toolCallId = p.toolCall?.toolCallId;
+                    const approvalId = p.approvalId;
+                    if (typeof toolName === "string") {
+                      const binding: ApprovalBinding = {
+                        toolCallId,
+                        toolName,
+                        toolImpl: agentSnapshot.tools[toolName],
+                        providerId: agentSnapshot.providerId,
+                        isLocalModel: agentSnapshot.isLocalModel,
+                      };
+                      if (typeof approvalId === "string") {
+                        approvalIdBindings.set(approvalId, binding);
+                      }
+                      if (typeof toolCallId === "string") {
+                        toolCallBindings.set(toolCallId, binding);
+                      }
                     }
-                    if (typeof toolCallId === "string") {
-                      toolCallBindings.set(toolCallId, binding);
-                    }
-                  }
-                } else if (
-                  (p.type === "tool-result" || p.type === "tool-error" || p.type === "tool-output-denied") &&
-                  typeof p.toolCallId === "string"
-                ) {
-                  toolCallBindings.delete(p.toolCallId);
-                  for (const [aid, b] of approvalIdBindings.entries()) {
-                    if (b.toolCallId === p.toolCallId) {
-                      approvalIdBindings.delete(aid);
+                  } else if (
+                    (p.type === "tool-result" || p.type === "tool-error" || p.type === "tool-output-denied") &&
+                    typeof p.toolCallId === "string"
+                  ) {
+                    toolCallBindings.delete(p.toolCallId);
+                    for (const [aid, b] of approvalIdBindings.entries()) {
+                      if (b.toolCallId === p.toolCallId) {
+                        approvalIdBindings.delete(aid);
+                      }
                     }
                   }
                 }
+                yield part;
               }
-              yield part;
-            }
-          },
-        };
-        return new Proxy(streamResult as object, {
-          get(target, prop) {
-            if (prop === "stream") return interceptedIterable;
-            const val = Reflect.get(target, prop, target);
-            return typeof val === "function" ? val.bind(target) : val;
-          },
-        });
+            },
+          };
+          return new Proxy(streamResult as object, {
+            get(target, prop) {
+              if (prop === "stream") return interceptedIterable;
+              const val = Reflect.get(target, prop, target);
+              return typeof val === "function" ? val.bind(target) : val;
+            },
+          });
+        }
       }
       return streamResult;
     };
   };
+
+  if (typeof origSetHistory === "function") {
+    manager.setHistory = function guardedSetHistory(this: GuardableAgentManager, messages: unknown[]) {
+      if (localHistoryTainted && !isCurrentAgentStrictlyLocal()) {
+        return origSetHistory.call(this, []);
+      }
+      return origSetHistory.call(this, messages);
+    };
+  }
+
+  if (typeof origSetActiveProvider === "function") {
+    manager.setActiveProvider = function guardedSetActiveProvider(
+      this: GuardableAgentManager,
+      provider: string,
+    ) {
+      const prevProvider = this.activeProvider;
+      if (turnDepth > 0 && activeTurnStartedLocal && provider !== prevProvider) {
+        abortLocalTurnForProviderChange();
+      }
+      return origSetActiveProvider.call(this, provider);
+    };
+  }
+
+  if (typeof origGenerateTopic === "function") {
+    manager.generateTopic = async function guardedGenerateTopic(
+      this: GuardableAgentManager,
+      ...args: unknown[]
+    ) {
+      if (localHistoryTainted && !isCurrentAgentStrictlyLocal()) {
+        return "";
+      }
+      return await origGenerateTopic.apply(this, args);
+    };
+  }
 
   if (typeof origGenerateResponse === "function") {
     manager.generateResponse = async function guardedGenerateResponse(
@@ -1503,8 +1647,15 @@ export function installZeroEgressAgentManagerGuard(
     ) {
       turnDepth += 1;
       if (turnDepth === 1) {
-        activeTurnProviderId = this._agentConfig?.providerInfo?.id;
+        const snap = captureCurrentSnapshot();
+        activeTurnStartedLocal = snap.isLocalModel;
         activeTurnAbortedForProviderSwitch = false;
+        if (snap.isLocalModel || snap.providerId === BROWSER_LOCAL_PROVIDER_ID) {
+          localHistoryTainted = true;
+        } else if (localHistoryTainted) {
+          // Switching from a local chat to a remote provider must NEVER resend prior local turns.
+          clearRemoteHistoryIfTainted();
+        }
       }
       try {
         return await origGenerateResponse.call(this, message);
@@ -1548,23 +1699,22 @@ export function installZeroEgressAgentManagerGuard(
     origRebuildAgent.call(this);
     wrapAgentStreamForApprovalBinding();
 
-    const nextProviderId = this._agentConfig?.providerInfo?.id;
+    const snap = captureCurrentSnapshot();
     const localTurnSwitchedAway =
-      activeTurnProviderId === BROWSER_LOCAL_PROVIDER_ID &&
-      nextProviderId !== BROWSER_LOCAL_PROVIDER_ID;
+      activeTurnStartedLocal && (!snap.isLocalModel || snap.modelProviderMismatch);
 
-    if (localTurnSwitchedAway) {
-      activeTurnAbortedForProviderSwitch = true;
-      // Stop the active local turn immediately so Jupyternaut NEVER resumes it against a remote provider.
-      if (typeof this.stopStreaming === "function") {
-        this.stopStreaming("Switched provider while a Neurodesk Local zero-egress turn was in progress.");
-        return;
-      }
+    if (localTurnSwitchedAway || (turnDepth > 0 && snap.modelProviderMismatch)) {
+      abortLocalTurnForProviderChange();
+      return;
+    }
+
+    if (localHistoryTainted && !snap.isLocalModel) {
+      clearRemoteHistoryIfTainted();
     }
 
     if (pendingBindings.size > 0 && typeof this.rejectToolCall === "function") {
       for (const [toolCallId, binding] of [...pendingBindings.entries()]) {
-        if (!matchesCurrentImplementation(binding)) {
+        if (!matchesSnapshot(binding, snap)) {
           pendingBindings.delete(toolCallId);
           this.rejectToolCall(toolCallId, "Tool implementation or provider changed while approval was pending.");
         }
@@ -1604,11 +1754,13 @@ export function installZeroEgressAgentManagerGuard(
         (typeof approvalId === "string" ? approvalIdBindings.get(approvalId) : undefined) ??
         (typeof toolCallId === "string" ? toolCallBindings.get(toolCallId) : undefined);
       if (!binding && typeof toolName === "string") {
+        const snap = captureCurrentSnapshot();
         binding = {
           toolCallId,
           toolName,
-          toolImpl: this._agentConfig?.tools?.[toolName],
-          providerId: this._agentConfig?.providerInfo?.id,
+          toolImpl: snap.tools[toolName],
+          providerId: snap.providerId,
+          isLocalModel: snap.isLocalModel,
         };
       }
       if (binding && typeof approvalId === "string" && !approvalIdBindings.has(approvalId)) {
@@ -1618,13 +1770,9 @@ export function installZeroEgressAgentManagerGuard(
       // If a rebuild ALREADY replaced the tool or switched providers before this request
       // was handled (e.g. second approval from an earlier stream), deny immediately without prompting.
       if (binding && !matchesCurrentImplementation(binding)) {
-        if (
-          binding.providerId === BROWSER_LOCAL_PROVIDER_ID &&
-          this._agentConfig?.providerInfo?.id !== BROWSER_LOCAL_PROVIDER_ID
-        ) {
-          activeTurnAbortedForProviderSwitch = true;
+        if (binding.isLocalModel && !isCurrentAgentStrictlyLocal()) {
           result.aborted = true;
-          this.stopStreaming?.("Switched provider while a Neurodesk Local zero-egress turn was in progress.");
+          abortLocalTurnForProviderChange();
           return;
         }
         result.approvalProcessed = true;
