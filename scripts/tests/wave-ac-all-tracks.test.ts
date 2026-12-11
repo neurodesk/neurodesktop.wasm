@@ -1106,26 +1106,35 @@ describe("Wave AC Track 4 — .neurodesk-session.zip bundles & NiiVue surface/tr
     assert.deepEqual(jupExp.manifest.files.map((f) => f.path), ["local.ipynb"]);
     assert.equal(jupExp.skippedCount, 1);
 
-    // Large mount crowding + depth-3 mount limit: 2,100 mounted .nii.gz + 1 shallow .ipynb + 1 depth-4 .ipynb
-    // listed alphabetically BEFORE local `projects/analysis.ipynb` MUST NOT drop the local notebook or count depth 4!
+    // Large mount + large local raw-file crowding + depth-3 mount boundary:
+    // - 2,050 local raw .nii.gz files in `aa_local_raw/` (sorting BEFORE both mount and local notebook)
+    // - 2,100 mounted .nii.gz files in `mm_bids_mount/` + `zzz_shallow_mount.ipynb` (sorts AFTER vol_*.nii.gz)
+    //   + `d1/d2/boundary_ok.ipynb` (depth 3 = allowed) + `d1/d2/d3/too_deep.ipynb` (depth 4 = excluded)
+    // - 1 local `zz_projects/analysis.ipynb`
+    // Jupyter MUST export `["zz_projects/analysis.ipynb"]` with `skippedCount === 2` and `truncated === false`!
     const crowdWs = new Workspace(new LocalMemoryFs());
+    crowdWs.memory.mkdirp("/aa_local_raw");
+    for (let i = 0; i < 2050; i++) {
+      crowdWs.memory.writeFile(`/aa_local_raw/raw_${String(i).padStart(4, "0")}.nii.gz`, new Uint8Array([1]));
+    }
     const crowdHost = new LocalMemoryFs();
     for (let i = 0; i < 2100; i++) {
       crowdHost.writeFile(`/vol_${String(i).padStart(4, "0")}.nii.gz`, new Uint8Array([1]));
     }
-    crowdHost.writeFile("/shallow_mount.ipynb", new TextEncoder().encode(nbJson));
+    crowdHost.writeFile("/zzz_shallow_mount.ipynb", new TextEncoder().encode(nbJson));
     crowdHost.mkdirp("/d1/d2/d3");
+    crowdHost.writeFile("/d1/d2/boundary_ok.ipynb", new TextEncoder().encode(nbJson));
     crowdHost.writeFile("/d1/d2/d3/too_deep.ipynb", new TextEncoder().encode(nbJson));
-    crowdWs.memory.mkdirp("/aa_bids_mount");
-    crowdWs.folders.set("aa_bids_mount", crowdHost);
-    crowdWs.memory.mkdirp("/projects");
-    await crowdWs.write("projects/analysis.ipynb", new TextEncoder().encode(nbJson));
+    crowdWs.memory.mkdirp("/mm_bids_mount");
+    crowdWs.folders.set("mm_bids_mount", crowdHost);
+    crowdWs.memory.mkdirp("/zz_projects");
+    await crowdWs.write("zz_projects/analysis.ipynb", new TextEncoder().encode(nbJson));
     const crowdBridge = createWorkspaceBridge({
       workspace: crowdWs,
       dirMtimes: new DirMtimeCache(),
       localMounts: {
         capability: "fsa",
-        list: () => [{ name: "aa_bids_mount", label: "aa_bids_mount", kind: "fsa", access: "read", canUpgrade: false, mountId: 2 }],
+        list: () => [{ name: "mm_bids_mount", label: "mm_bids_mount", kind: "fsa", access: "read", canUpgrade: false, mountId: 2 }],
         entries: () => [],
         restore: async () => [],
         mount: async () => undefined,
@@ -1138,8 +1147,8 @@ describe("Wave AC Track 4 — .neurodesk-session.zip bundles & NiiVue surface/tr
     });
     const crowdSessionWs = createBridgeSessionWorkspace(crowdBridge as unknown as NeurodeskBridge);
     const crowdExp = await exportSessionBundleZip(crowdSessionWs, { sourceView: "jupyter" });
-    assert.deepEqual(crowdExp.manifest.files.map((f) => f.path), ["projects/analysis.ipynb"]);
-    assert.equal(crowdExp.skippedCount, 1);
+    assert.deepEqual(crowdExp.manifest.files.map((f) => f.path), ["zz_projects/analysis.ipynb"]);
+    assert.equal(crowdExp.skippedCount, 2);
     assert.equal(crowdExp.truncated, false);
 
     // Pure inode-only replacement (identical type, size, mtimeMs, AND version=1) through the REAL Jupyter bridge!
@@ -1487,6 +1496,7 @@ describe("Wave AC Track 4 — .neurodesk-session.zip bundles & NiiVue surface/tr
     ]);
 
     let emptyLoadVolumesCalls = 0;
+    let resolveLateMeshDecode: (() => void) | undefined;
     const nv = {
       volumes: [{ id: "v0", name: "orig.nii.gz", colormap: "gray", opacity: 1 }] as Array<{ id: string; name: string; colormap?: string; opacity?: number }>,
       back: { id: "v0", name: "orig.nii.gz", colormap: "gray", opacity: 1 } as { id: string; name: string; colormap?: string; opacity?: number } | null,
@@ -1506,8 +1516,12 @@ describe("Wave AC Track 4 — .neurodesk-session.zip bundles & NiiVue surface/tr
       },
       async loadMeshes(specs: Array<{ url?: string; name: string; opacity?: number }>) {
         if (specs.some((s) => s.name === "bad.obj")) {
-          // Simulate NiiVue registering a decoded mesh before a later mesh throws
-          nv.mediaUrlMap.set({ id: "leaked_mesh", name: "bad.obj" }, "blob:bad.obj");
+          const badSpec = specs.find((s) => s.name === "bad.obj")!;
+          // Simulate NiiVue registering a decoded mesh before throwing AND a late sibling Promise.all decode finishing AFTER rollback!
+          nv.mediaUrlMap.set({ id: "leaked_mesh", name: "bad.obj" }, badSpec.url ?? "blob:bad.obj");
+          resolveLateMeshDecode = () => {
+            nv.mediaUrlMap.set({ id: "late_sibling_mesh", name: "bad.obj" }, badSpec.url ?? "blob:bad.obj");
+          };
           nv.meshes = [];
           throw new Error("Corrupt mesh decode");
         }
@@ -1542,6 +1556,7 @@ describe("Wave AC Track 4 — .neurodesk-session.zip bundles & NiiVue surface/tr
     const appliedSettings: Array<{ idx: number; shader?: string; fiberColor?: string; fiberRadius?: number }> = [];
     const restoredFrames: number[] = [];
     let meshSyncCalls = 0;
+    let blobSeq = 0;
     const scene = createSceneSection({
       nv: nv as never,
       io: {
@@ -1564,11 +1579,14 @@ describe("Wave AC Track 4 — .neurodesk-session.zip bundles & NiiVue surface/tr
       state,
       layerResolver: {
         resolveLayersBatch: async (specs) =>
-          specs.map((s) => ({
-            url: `blob:${s.path ?? ""}`,
-            name: s.path ?? "layer",
-            blobUrl: `blob:${s.path ?? ""}`,
-          })),
+          specs.map((s) => {
+            const url = `blob:${s.path ?? ""}#${++blobSeq}`;
+            return {
+              url,
+              name: s.path ?? "layer",
+              blobUrl: url,
+            };
+          }),
         revokeUrl: () => {},
       },
       formatFooterReadout: () => "",
@@ -1595,30 +1613,46 @@ describe("Wave AC Track 4 — .neurodesk-session.zip bundles & NiiVue surface/tr
       emitStateChange: () => {},
     });
 
-    // 1. Corrupt mesh fails AND rolls back to original scene + 4D frame + re-syncs mesh controls
+    const assertExactLiveMediaMap = () => {
+      const live = new Set<unknown>([...nv.volumes, ...nv.meshes]);
+      assert.equal(nv.mediaUrlMap.size, live.size, `Stale entries in mediaUrlMap (size=${nv.mediaUrlMap.size}, live=${live.size})`);
+      for (const k of nv.mediaUrlMap.keys()) {
+        assert.ok(live.has(k), "Unexpected stale key in mediaUrlMap");
+      }
+    };
+
+    // 1. Corrupt mesh fails AND rolls back to original scene + 4D frame + re-syncs mesh controls + prunes mediaUrlMap
     await assert.rejects(() => scene.loadSceneBookmark("corrupt.niivue.json"), /Corrupt mesh decode/);
+    resolveLateMeshDecode?.();
     assert.equal(nv.volumes[0]?.name, "orig.nii.gz");
     assert.equal(nv.meshes[0]?.name, "orig.obj");
     assert.equal(state.meshShaderNames.get(nv.meshes[0].id), "Matte");
     assert.ok(restoredFrames.includes(3), "Expected rollback to restore saved 4D frame 3");
     assert.ok(meshSyncCalls >= 1);
+    assertExactLiveMediaMap();
 
-    // 2. Non-workspace scene (no workspace path for prior volumes) restores volumes, back, AND overlays on failure!
+    // 2. Non-workspace scene (no workspace path for prior volumes) restores volumes, back, overlays, AND prunes mediaUrlMap!
     const rem0 = { id: "remote_v0", name: "remote_mni.nii.gz", colormap: "gray", opacity: 1 };
     const rem1 = { id: "remote_v1", name: "remote_stat.nii.gz", colormap: "hot", opacity: 0.5 };
     nv.volumes = [rem0, rem1];
     nv.back = rem0;
     nv.overlays = [rem1];
     nv.meshes = [];
+    nv.mediaUrlMap.clear();
+    nv.mediaUrlMap.set(rem0, "https://example.invalid/remote_mni.nii.gz");
+    nv.mediaUrlMap.set(rem1, "https://example.invalid/remote_stat.nii.gz");
+    nv.mediaUrlMap.set({ id: "preexisting_stale" }, "blob:stale");
     state.volumeWorkspacePaths.clear();
     state.meshWorkspacePaths.clear();
     await assert.rejects(() => scene.loadSceneBookmark("corrupt.niivue.json"), /Corrupt mesh decode/);
+    resolveLateMeshDecode?.();
     assert.equal(nv.volumes[0]?.id, "remote_v0");
     assert.equal(nv.back?.id, "remote_v0");
     assert.equal(nv.overlays.length, 1);
     assert.equal(nv.overlays[0]?.id, "remote_v1");
+    assertExactLiveMediaMap();
 
-    // 3. Empty viewer starting state clears incoming volume, calls loadVolumes([]), AND prunes mediaUrlMap!
+    // 3. Empty viewer starting state clears incoming volume, calls loadVolumes([]), AND blocks late sibling mediaUrlMap repopulation!
     nv.volumes = [];
     nv.back = null;
     nv.overlays = [];
@@ -1626,12 +1660,13 @@ describe("Wave AC Track 4 — .neurodesk-session.zip bundles & NiiVue surface/tr
     nv.mediaUrlMap.clear();
     emptyLoadVolumesCalls = 0;
     await assert.rejects(() => scene.loadSceneBookmark("corrupt.niivue.json"), /Corrupt mesh decode/);
+    resolveLateMeshDecode?.();
     assert.equal(nv.volumes.length, 0);
     assert.equal(nv.back, null);
     assert.equal(nv.overlays.length, 0);
     assert.equal(nv.meshes.length, 0);
     assert.equal(emptyLoadVolumesCalls, 1, "Expected empty-scene rollback to clear via loadVolumes([])");
-    assert.equal(nv.mediaUrlMap.size, 0, "Expected rollback to prune leaked volumes/meshes from mediaUrlMap");
+    assert.equal(nv.mediaUrlMap.size, 0, "Expected rollback + aborted-URL guard to prevent late mediaUrlMap leaks");
 
     // 4. Valid bookmark restores mesh settings (shader, opacity, fiberRadius, fiberColor)
     appliedSettings.length = 0;

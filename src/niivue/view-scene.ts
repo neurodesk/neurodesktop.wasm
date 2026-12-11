@@ -39,6 +39,32 @@ export interface SceneSectionDeps {
   emitStateChange: () => void;
 }
 
+const abortedMediaUrlsByNv = new WeakMap<object, Set<string>>();
+const guardedMediaMaps = new WeakSet<Map<unknown, string>>();
+
+function getAbortedMediaUrls(nv: object): Set<string> {
+  let set = abortedMediaUrlsByNv.get(nv);
+  if (!set) {
+    set = new Set<string>();
+    abortedMediaUrlsByNv.set(nv, set);
+  }
+  return set;
+}
+
+function installAbortedMediaUrlGuard(nv: object): void {
+  const mediaMap = (nv as { mediaUrlMap?: unknown }).mediaUrlMap;
+  if (!(mediaMap instanceof Map) || guardedMediaMaps.has(mediaMap)) return;
+  const aborted = getAbortedMediaUrls(nv);
+  const origSet = mediaMap.set.bind(mediaMap);
+  mediaMap.set = (key: unknown, value: string) => {
+    if (aborted.has(value)) {
+      return mediaMap;
+    }
+    return origSet(key, value);
+  };
+  guardedMediaMaps.add(mediaMap);
+}
+
 export function createSceneSection(deps: SceneSectionDeps) {
   const { nv, io, dom, state, layerResolver } = deps;
 
@@ -176,6 +202,14 @@ export function createSceneSection(deps: SceneSectionDeps) {
       // Current scene has non-workspace layers or is empty; fallback rollback restores captured in-memory objects.
       prevBookmark = undefined;
     }
+    const incomingUrls = [
+      ...resolvedVols.map((r) => r.url),
+      ...resolvedMeshes.map((r) => r.url),
+    ];
+    const abortedUrls = getAbortedMediaUrls(nv);
+    for (const url of incomingUrls) abortedUrls.delete(url);
+    installAbortedMediaUrlGuard(nv);
+
     const prevSelectedLayer = state.selectedLayer;
     const prevSelectedMesh = state.selectedMesh;
 
@@ -310,6 +344,9 @@ export function createSceneSection(deps: SceneSectionDeps) {
     try {
       await applyResolvedScene(bookmark, resolvedVols, resolvedMeshes);
     } catch (loadErr) {
+      // Block any late sibling decodes still running inside NiiVue's `Promise.all` from
+      // repopulating `mediaUrlMap` after rollback, and immediately prune failed entries.
+      for (const url of incomingUrls) abortedUrls.add(url);
       // If decoding a volume or mesh failed mid-transition, restore the prior scene
       // (reloading workspace layers when possible, or restoring captured in-memory objects
       // for non-workspace scenes) plus view state, and always re-sync UI controls.

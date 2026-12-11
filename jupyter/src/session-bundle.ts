@@ -1236,29 +1236,29 @@ export function createBridgeSessionWorkspace(bridge: NeurodeskBridge): SessionBu
     return mounts.some((m) => m.name === root) ? root : undefined;
   };
 
-  const LOCAL_PATH_LIMIT = 2000;
+  const LOCAL_ARTIFACT_LIMIT = 2000;
   const MOUNTED_ARTIFACT_LIMIT = 2000;
 
   const walkLocal = async (
     dir: string,
     pattern: RegExp,
     out: string[],
-    mountedRoots: string[],
+    mountedRoots: Set<string>,
     depth: number,
   ): Promise<void> => {
-    if (depth > 8 || out.length >= LOCAL_PATH_LIMIT) return;
+    if (depth > 8 || out.length >= LOCAL_ARTIFACT_LIMIT) return;
     const entries = await bridge.list(dir).catch(() => []);
     for (const entry of entries) {
-      if (out.length >= LOCAL_PATH_LIMIT) return;
+      if (out.length >= LOCAL_ARTIFACT_LIMIT) return;
       if (entry.symlink) continue;
+      if (entry.dir && entry.name.startsWith(".")) continue;
       if (entry.mounted || liveMountedRootFor(entry.path)) {
-        if (entry.dir) mountedRoots.push(entry.path);
+        if (entry.dir && !entry.name.startsWith(".")) mountedRoots.add(entry.path);
         continue;
       }
       if (entry.dir) {
-        if (entry.name.startsWith(".")) continue;
         await walkLocal(entry.path, pattern, out, mountedRoots, depth + 1);
-      } else if (pattern.test(entry.path)) {
+      } else if (pattern.test(entry.path) && classifySessionArtifact(entry.path)) {
         out.push(entry.path);
       }
     }
@@ -1291,7 +1291,11 @@ export function createBridgeSessionWorkspace(bridge: NeurodeskBridge): SessionBu
   return {
     async find(pattern) {
       const localOut: string[] = [];
-      const mountedRoots: string[] = [];
+      const mountedRoots = new Set<string>();
+      // Seed mounted roots upfront so local file caps can never hide mounted roots from skip accounting.
+      for (const m of bridge.listLocalMounts?.() ?? []) {
+        if (m.name && !m.name.startsWith(".")) mountedRoots.add(m.name);
+      }
       await walkLocal("", pattern, localOut, mountedRoots, 0);
       const mountedOut: string[] = [];
       for (const root of mountedRoots) {
