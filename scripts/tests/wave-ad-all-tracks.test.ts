@@ -1053,6 +1053,219 @@ test("Track 1: installZeroEgressFactoryGuard filters runtime tools and binds app
     true,
     "Unreadable storage (getItem throws) must immediately drop stale diskRemoteMsgSet permissions",
   );
+
+  // Round 11 (Sol P1 #1): Provider switch during pre-generateResponse awaits (_syncHistory / processAttachments)
+  // MUST prevent the local prompt and its attachments from being forwarded to the remote provider!
+  let remoteForwardedPrompt: unknown = undefined;
+  const preAwaitSwitchMgr: GuardableAgentManager = {
+    activeProvider: "local-id",
+    _settingsModel: r6Mgr._settingsModel,
+    _agentConfig: { model: realLocalModel, providerInfo: { id: BROWSER_LOCAL_PROVIDER_ID }, tools: {} },
+    _buildRuntimeTools: (o) => ({ ...(o.functionTools ?? {}) }),
+    _rebuildAgent() {},
+    setHistory() {},
+    async generateResponse(msg) {
+      if (this._agentConfig?.providerInfo?.id !== BROWSER_LOCAL_PROVIDER_ID) {
+        remoteForwardedPrompt = msg;
+      }
+    },
+  };
+  installZeroEgressFactoryGuard(
+    { _agentManagers: [preAwaitSwitchMgr], createAgent: () => preAwaitSwitchMgr },
+    { getLocalTool: () => localPinTool },
+  );
+  const preAwaitStore = new LocalChatPrivacyStore(makeWebStorage());
+  const preAwaitPersona: GuardablePersona = {
+    model: { name: "pre-await-switch.chat", messages: [{ id: "m-phi-attach", body: "Secret MRI", sender: { bot: false } }] },
+    agentManager: preAwaitSwitchMgr,
+    _settingsModel: r6Mgr._settingsModel,
+    async _rebuildHistory() {
+      // Simulate user switching active provider to OpenAI during awaited _syncHistory / processAttachments!
+      preAwaitSwitchMgr.activeProvider = "openai-id";
+      preAwaitSwitchMgr._agentConfig = { model: fakeRemoteModel, providerInfo: { id: "openai" }, tools: {} };
+      preAwaitSwitchMgr._rebuildAgent!();
+    },
+    async _respond(_messageId, body, attachments) {
+      await this._rebuildHistory!();
+      await preAwaitSwitchMgr.generateResponse!({ body, attachments });
+    },
+  };
+  installZeroEgressPersonaGuard(preAwaitPersona, preAwaitStore);
+  await preAwaitPersona._respond!("m-phi-attach", "Secret MRI", [{ path: "patient_phi.nii.gz" }], "local-id");
+  assert.equal(
+    remoteForwardedPrompt,
+    undefined,
+    "Provider switch during pre-generateResponse awaits must block forwarding local prompt and attachments remotely",
+  );
+
+  // Round 11 (Sol P1 #2): Explicitly selected config edited to remote while cached agent is still local
+  // (Jupyternaut skips setActiveProvider when activeProvider === provider) MUST mark BOTH prompt AND reply local!
+  const sameIdEditProviders = new Map<string, { id: string; provider: string }>([
+    ["prov-same", { id: "prov-same", provider: "openai" }],
+  ]);
+  const sameIdStorageMap = new Map<string, string>();
+  const sameIdStorage = {
+    get length() { return sameIdStorageMap.size; },
+    key(index: number) { return [...sameIdStorageMap.keys()][index] ?? null; },
+    getItem(k: string) { return sameIdStorageMap.get(k) ?? null; },
+    setItem(k: string, v: string) { sameIdStorageMap.set(k, v); },
+    removeItem(k: string) { sameIdStorageMap.delete(k); },
+  };
+  const sameIdMsgs: Array<{ id: string; body: string; sender: { bot: boolean } }> = [
+    { id: "m-same-prompt", body: "PHI handled by cached local agent", sender: { bot: false } },
+  ];
+  const sameIdMgr: GuardableAgentManager = {
+    activeProvider: "prov-same",
+    _settingsModel: { getProvider: (id) => (id ? sameIdEditProviders.get(id) : undefined) },
+    // Cached agent is STILL local because Jupyternaut skips setActiveProvider when activeProvider === provider!
+    _agentConfig: { model: realLocalModel, providerInfo: { id: BROWSER_LOCAL_PROVIDER_ID }, tools: {} },
+    _buildRuntimeTools: (o) => ({ ...(o.functionTools ?? {}) }),
+    _rebuildAgent() {},
+    async generateResponse() {
+      sameIdMsgs.push({ id: "m-same-reply", body: "Local reply", sender: { bot: true } });
+    },
+  };
+  installZeroEgressFactoryGuard(
+    { _agentManagers: [sameIdMgr], createAgent: () => sameIdMgr },
+    { getLocalTool: () => localPinTool },
+  );
+  const sameIdStore = new LocalChatPrivacyStore(sameIdStorage);
+  const sameIdPersona: GuardablePersona = {
+    model: { name: "same-id-edit.chat", messages: sameIdMsgs },
+    agentManager: sameIdMgr,
+    _settingsModel: sameIdMgr._settingsModel,
+    async _respond(_id, body, _att, provider) {
+      // Exact Jupyternaut condition: skips setActiveProvider when activeProvider === provider!
+      if (provider && sameIdMgr.activeProvider !== provider && sameIdMgr._settingsModel?.getProvider?.(provider)) {
+        sameIdMgr.activeProvider = provider;
+      }
+      await sameIdMgr.generateResponse!(body);
+    },
+  };
+  installZeroEgressPersonaGuard(sameIdPersona, sameIdStore);
+  await sameIdPersona._respond!("m-same-prompt", "PHI handled by cached local agent", undefined, "prov-same");
+  const sameIdAfterReload = new LocalChatPrivacyStore(sameIdStorage);
+  assert.equal(
+    sameIdAfterReload.isMessageLocalOnly("same-id-edit.chat", { id: "m-same-prompt" }, () => false),
+    true,
+    "Prompt handled by cached local agent must remain local-only after reload (never retain remote provenance)",
+  );
+  assert.equal(
+    sameIdAfterReload.isMessageLocalOnly("same-id-edit.chat", { id: "m-same-reply" }, () => false),
+    true,
+    "Reply from cached local agent must also remain local-only after reload",
+  );
+
+  // Round 11 (Sol P1 #3a): 500-entry localMessageIds MRU eviction MUST NOT restore an overridden
+  // remote permission from another shard or the legacy key!
+  const evictShardMap = new Map<string, string>();
+  const evictShardStorage = {
+    get length() { return evictShardMap.size; },
+    key(index: number) { return [...evictShardMap.keys()][index] ?? null; },
+    getItem(k: string) { return evictShardMap.get(k) ?? null; },
+    setItem(k: string, v: string) { evictShardMap.set(k, v); },
+    removeItem(k: string) { evictShardMap.delete(k); },
+  };
+  evictShardMap.set(
+    LOCAL_CHAT_HISTORY_STORAGE_KEY,
+    JSON.stringify({ updatedAt: 1, localChatKeys: [], localMessageIds: [], remoteMessageIds: ["m-legacy-revoked"] }),
+  );
+  const evictTab = new LocalChatPrivacyStore(evictShardStorage);
+  // Opus P3-3: empty no-op markLocalChat(undefined, []) must NOT create a shard!
+  evictTab.markLocalChat(undefined, []);
+  assert.equal(evictShardMap.size, 1, "No-op markLocalChat(undefined, []) must not create an empty shard");
+  evictTab.markLocalChat("evict.chat", ["m-legacy-revoked"]);
+  evictTab.markLocalChat(
+    "evict.chat",
+    Array.from({ length: 505 }, (_, i) => `m-fill-${i}`),
+  );
+  const evictAfterReload = new LocalChatPrivacyStore(evictShardStorage);
+  assert.equal(
+    evictAfterReload.isMessageLocalOnly("evict.chat", { id: "m-legacy-revoked" }, () => false),
+    true,
+    "MRU eviction of localMessageIds must preserve revokedRemoteIds so legacy remote permission is never restored",
+  );
+
+  // Round 11 (Sol P1 #3b + Opus P3-1): Partial victim deletion failure during shard pruning MUST NOT
+  // restore a remote permission from a victim whose removeItem threw, AND older remote history is preserved!
+  const partialMap = new Map<string, string>();
+  const failingVictimKey = `${LOCAL_CHAT_HISTORY_STORAGE_KEY}:victim-remote-stuck`;
+  const partialStorage = {
+    get length() { return partialMap.size; },
+    key(index: number) { return [...partialMap.keys()][index] ?? null; },
+    getItem(k: string) { return partialMap.get(k) ?? null; },
+    setItem(k: string, v: string) { partialMap.set(k, v); },
+    removeItem(k: string) {
+      if (k === failingVictimKey) throw new Error("Simulated removeItem failure");
+      partialMap.delete(k);
+    },
+  };
+  partialMap.set(
+    `${LOCAL_CHAT_HISTORY_STORAGE_KEY}:victim-local-deleted`,
+    JSON.stringify({ updatedAt: 1, localChatKeys: ["c"], localMessageIds: ["m-partial-conflict"], remoteMessageIds: [] }),
+  );
+  partialMap.set(
+    failingVictimKey,
+    JSON.stringify({ updatedAt: 2, localChatKeys: [], localMessageIds: [], remoteMessageIds: ["m-partial-conflict", "r-old-preserved"] }),
+  );
+  for (let i = 0; i < 16; i++) {
+    partialMap.set(
+      `${LOCAL_CHAT_HISTORY_STORAGE_KEY}:s-${i}`,
+      JSON.stringify({ updatedAt: 100 + i, localChatKeys: [], localMessageIds: [], remoteMessageIds: [`rs-${i}`] }),
+    );
+  }
+  const partialPruner = new LocalChatPrivacyStore(partialStorage);
+  partialPruner.markRemoteMessages(["rs-new"]);
+  assert.equal(partialMap.has(failingVictimKey), true, "Stuck remote victim remained on disk");
+  const partialReload = new LocalChatPrivacyStore(partialStorage);
+  assert.equal(
+    partialReload.isMessageLocalOnly("c", { id: "m-partial-conflict" }, () => false),
+    true,
+    "Partial victim deletion failure must not restore m-partial-conflict to remote-eligible",
+  );
+  assert.equal(
+    partialReload.isMessageLocalOnly("c", { id: "r-old-preserved" }, () => false),
+    false,
+    "Pruning should preserve non-local older remote history rather than discarding it after 16 loads",
+  );
+
+  // Round 11 (Sol P2 #4): Throwing `length` getter MUST fail closed instead of falling back to legacy single-key!
+  let throwLength = false;
+  const throwLenMap = new Map<string, string>([
+    [
+      LOCAL_CHAT_HISTORY_STORAGE_KEY,
+      JSON.stringify({ updatedAt: 1, localChatKeys: [], localMessageIds: [], remoteMessageIds: ["m-len-throw"] }),
+    ],
+    [
+      `${LOCAL_CHAT_HISTORY_STORAGE_KEY}:shard-override`,
+      JSON.stringify({ updatedAt: 2, localChatKeys: [], localMessageIds: ["m-len-throw"], remoteMessageIds: [] }),
+    ],
+  ]);
+  const throwLenStorage = {
+    get length() {
+      if (throwLength) throw new Error("SecurityError: length blocked");
+      return throwLenMap.size;
+    },
+    key(index: number) { return [...throwLenMap.keys()][index] ?? null; },
+    getItem(k: string) { return throwLenMap.get(k) ?? null; },
+    setItem(k: string, v: string) { throwLenMap.set(k, v); },
+    removeItem(k: string) { throwLenMap.delete(k); },
+  };
+  const throwLenStore = new LocalChatPrivacyStore(throwLenStorage);
+  assert.equal(throwLenStore.isMessageLocalOnly("c", { id: "m-len-throw" }, () => false), true);
+  throwLength = true;
+  assert.equal(
+    throwLenStore.isMessageLocalOnly("c", { id: "m-len-throw" }, () => false),
+    true,
+    "Throwing length getter must fail closed instead of falling back to legacy key",
+  );
+  // Even a brand-new store whose length getter throws on construction must fail closed!
+  const throwLenFresh = new LocalChatPrivacyStore(throwLenStorage);
+  assert.equal(
+    throwLenFresh.isMessageLocalOnly("c", { id: "m-len-throw" }, () => false),
+    true,
+    "Fresh store encountering throwing length getter must fail closed",
+  );
 });
 
 test("Track 1: allowedLocalToolNames excludes remote HTTP MCP tools from prompt and execution", async () => {
