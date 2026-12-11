@@ -40,6 +40,13 @@ export const LOCAL_AI_OFFLINE_MODELS: readonly string[] = [
   "HuggingFaceTB/SmolLM2-135M-Instruct",
 ];
 
+/** Exact WebGPU/WASM ONNX dtypes requested by `ai-local-model.ts` (`BROWSER_LOCAL_MODEL_DTYPES`). */
+export const LOCAL_AI_OFFLINE_MODEL_DTYPES: Readonly<Record<string, readonly string[]>> = {
+  "onnx-community/Qwen2.5-0.5B-Instruct": ["q4f16", "q4"],
+  "HuggingFaceTB/SmolLM2-360M-Instruct": ["q4f16", "q4"],
+  "HuggingFaceTB/SmolLM2-135M-Instruct": ["q4f16", "q4"],
+};
+
 /** Explicit CacheStorage bucket name(s) used by Browser-Local AI (Transformers.js) model weights. */
 export const LOCAL_AI_CACHE_NAMES: readonly string[] = ["transformers-cache"];
 
@@ -50,8 +57,8 @@ function escapeRegExp(raw: string): string {
 /**
  * Extracts `(scopeKey, relPath)` when `rawUrl` belongs to exact model ID `modelId`.
  * Enforces path-segment boundaries around `modelId` (so prefix-colliding IDs like
- * `model-Quantized` never match `model`) and groups files by `(origin, revision)` so
- * artifacts from different revisions or origins are never combined.
+ * `model-Quantized` never match `model`) and groups files by `(origin, prefix, revision)` so
+ * artifacts from different prefixes (`/models/...` vs `/...`), revisions, or origins never combine.
  */
 function matchLocalAiModelArtifact(
   rawUrl: string,
@@ -75,11 +82,12 @@ function matchLocalAiModelArtifact(
   const candidates = decodedPath === rawPath ? [rawPath] : [rawPath, decodedPath];
   const escapedPlain = escapeRegExp(modelId);
   const escapedEnc = escapeRegExp(encodedId);
-  const pattern = new RegExp(`^/(?:models/)?(?:${escapedPlain}|${escapedEnc})/(.+)$`);
+  const pattern = new RegExp(`^/(models/)?(?:${escapedPlain}|${escapedEnc})/(.+)$`);
   for (const path of candidates) {
     const m = pattern.exec(path);
     if (!m) continue;
-    const afterModel = m[1];
+    const prefix = m[1] ?? "";
+    const afterModel = m[2];
     let rev = "";
     let relPath = afterModel;
     if (afterModel.startsWith("resolve/")) {
@@ -91,7 +99,7 @@ function matchLocalAiModelArtifact(
     }
     if (!relPath) continue;
     return {
-      scopeKey: `${parsed.origin}|${rev}`,
+      scopeKey: `${parsed.origin}|${prefix}|${rev}`,
       relPath,
     };
   }
@@ -99,13 +107,18 @@ function matchLocalAiModelArtifact(
 }
 
 /**
- * Detects which built-in Neurodesk Local AI ONNX models have an ONNX graph file (`.onnx`),
- * `tokenizer.json`, AND `config.json` all cached under the SAME origin, exact model ID,
- * and revision scope in browser CacheStorage URLs.
+ * Detects which built-in Neurodesk Local AI ONNX models have a runner-compatible quantized
+ * ONNX graph file (`_q4f16.onnx` or `_q4.onnx`), `tokenizer.json`, AND `config.json` all
+ * cached under the SAME `(origin, prefix, revision)` scope for the exact model ID.
  */
 export function detectCachedLocalAiModels(urls: readonly string[]): string[] {
   const found: string[] = [];
   for (const modelId of LOCAL_AI_OFFLINE_MODELS) {
+    const allowedDtypes = LOCAL_AI_OFFLINE_MODEL_DTYPES[modelId] ?? ["q4f16", "q4"];
+    const onnxGraphRe = new RegExp(
+      `(?:^|/)[^/]+_(?:${allowedDtypes.map(escapeRegExp).join("|")})\\.onnx$`,
+      "i",
+    );
     const byScope = new Map<string, { hasOnnx: boolean; hasTokenizer: boolean; hasConfig: boolean }>();
     for (const u of urls) {
       const hit = matchLocalAiModelArtifact(u, modelId);
@@ -115,7 +128,7 @@ export function detectCachedLocalAiModels(urls: readonly string[]): string[] {
         state = { hasOnnx: false, hasTokenizer: false, hasConfig: false };
         byScope.set(hit.scopeKey, state);
       }
-      if (/\.onnx$/i.test(hit.relPath)) state.hasOnnx = true;
+      if (onnxGraphRe.test(hit.relPath)) state.hasOnnx = true;
       if (/(?:^|\/)tokenizer\.json$/i.test(hit.relPath)) state.hasTokenizer = true;
       if (/(?:^|\/)config\.json$/i.test(hit.relPath)) state.hasConfig = true;
     }

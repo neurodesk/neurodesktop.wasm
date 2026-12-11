@@ -352,11 +352,7 @@ export async function runBrainMask(
   let reservedKey: string | undefined;
 
   if (explicitOut) {
-    const sameAsInput =
-      explicitOut === cleanIn ||
-      (Boolean(ctx.workspace.mountedRootFor?.(explicitOut)) &&
-        explicitOut.toLowerCase() === cleanIn.toLowerCase());
-    if (sameAsInput) {
+    if (explicitOut === cleanIn) {
       throw new Error(`Destination path cannot overwrite the input volume: /data/${explicitOut}`);
     }
     if (!/\.nii(\.gz)?$/i.test(explicitOut)) {
@@ -427,13 +423,9 @@ export async function runBrainMask(
       throw new Error(`Destination path is inside a read-only mounted folder: /data/${maskPath}`);
     }
 
-    const isMounted = Boolean(ctx.workspace.mountedRootFor?.(maskPath));
-    if (!isMounted && typeof ctx.workspace.commitStagedMemoryFiles === "function") {
+    if (typeof ctx.workspace.writeCreateOnly === "function") {
       try {
-        ctx.workspace.commitStagedMemoryFiles(
-          new Map([[maskPath, bytes]]),
-          new Map([[maskPath, { existed: false }]]),
-        );
+        await ctx.workspace.writeCreateOnly(maskPath, bytes);
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
         if (/file created|created concurrently|already exists/i.test(msg)) {
@@ -449,9 +441,7 @@ export async function runBrainMask(
         if (ctx.workspace.isReadOnly(maskPath)) {
           throw new Error(`Destination path is inside a read-only mounted folder: /data/${maskPath}`);
         }
-        if (await ctx.workspace.exists(maskPath)) {
-          throw new Error(`Destination file already exists (refusing to overwrite): /data/${maskPath}`);
-        }
+        // Create parent dirs BEFORE checking existence so no `await mkdir` sits between `exists` and `write`.
         const parentParts = maskPath.split("/").slice(0, -1);
         let curDir = "";
         for (const part of parentParts) {
@@ -459,6 +449,9 @@ export async function runBrainMask(
           if (!(await ctx.workspace.exists(curDir))) {
             await ctx.workspace.mkdir(curDir);
           }
+        }
+        if (await ctx.workspace.exists(maskPath)) {
+          throw new Error(`Destination file already exists (refusing to overwrite): /data/${maskPath}`);
         }
         await ctx.workspace.write(maskPath, bytes);
       });

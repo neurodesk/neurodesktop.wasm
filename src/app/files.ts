@@ -200,26 +200,109 @@ export class Workspace {
     }
   }
 
-  /** Creates or replaces a file. */
+  private mountedWriteQueue: Promise<void> = Promise.resolve();
+
+  private async withMountedWriteLock<T>(fn: () => Promise<T>): Promise<T> {
+    const prev = this.mountedWriteQueue;
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    this.mountedWriteQueue = prev.then(() => gate);
+    await prev;
+    try {
+      return await fn();
+    } finally {
+      release();
+    }
+  }
+
+  /** Creates or replaces a file. Mounted host writes serialize on `mountedWriteQueue`. */
   async write(path: string, bytes: Uint8Array): Promise<void> {
     const [fs, inner] = this.source(path);
     if (fs === this.memory) {
       this.memory.writeFile(inner, bytes);
       return;
     }
-    if (fs.writeFile) {
-      await fs.writeFile(inner, bytes);
+    await this.withMountedWriteLock(async () => {
+      const [liveFs, liveInner] = this.source(path);
+      if (liveFs === this.memory) {
+        this.memory.writeFile(liveInner, bytes);
+        return;
+      }
+      if (liveFs.writeFile) {
+        await liveFs.writeFile(liveInner, bytes);
+        return;
+      }
+      if (!liveFs.create || ("isReadOnly" in liveFs && liveFs.isReadOnly?.())) {
+        throw Object.assign(new Error(`EROFS: /data/${path} is read-only`), { code: "EROFS" });
+      }
+      const file = await liveFs.create(liveInner, 0o644);
+      try {
+        if (bytes.length) await file.write?.(0, bytes);
+      } finally {
+        await file.close?.();
+      }
+    });
+  }
+
+  /**
+   * Atomically creates a new file (refusing to overwrite an existing file) and creates any
+   * missing parent directories. For in-memory `/data`, uses synchronous `commitStagedMemoryFiles`;
+   * for mounted read-write folders, serializes with all `Workspace.write()` calls via
+   * `mountedWriteQueue` and checks existence AFTER `mkdir` immediately before writing.
+   */
+  async writeCreateOnly(path: string, bytes: Uint8Array): Promise<void> {
+    const clean = path.replace(/^\/+|\/+$/g, "");
+    const [fs] = this.source(clean);
+    if (fs === this.memory) {
+      this.commitStagedMemoryFiles(
+        new Map([[clean, bytes]]),
+        new Map([[clean, { existed: false }]]),
+      );
       return;
     }
-    if (!fs.create || ("isReadOnly" in fs && fs.isReadOnly?.())) {
-      throw Object.assign(new Error(`EROFS: /data/${path} is read-only`), { code: "EROFS" });
-    }
-    const file = await fs.create(inner, 0o644);
-    try {
-      if (bytes.length) await file.write?.(0, bytes);
-    } finally {
-      await file.close?.();
-    }
+    await this.withMountedWriteLock(async () => {
+      const [liveFs, liveInner] = this.source(clean);
+      if (liveFs === this.memory) {
+        this.commitStagedMemoryFiles(
+          new Map([[clean, bytes]]),
+          new Map([[clean, { existed: false }]]),
+        );
+        return;
+      }
+      if ("isReadOnly" in liveFs && liveFs.isReadOnly?.()) {
+        throw Object.assign(new Error(`EROFS: /data/${clean} is read-only`), { code: "EROFS" });
+      }
+      // Create missing parent directories FIRST so no async mkdir occurs between `exists` and `writeFile`.
+      const parentParts = clean.split("/").slice(0, -1);
+      let curDir = "";
+      for (const part of parentParts) {
+        curDir = curDir ? `${curDir}/${part}` : part;
+        if (!(await this.exists(curDir))) {
+          await this.mkdir(curDir);
+        }
+      }
+      if (await this.exists(clean)) {
+        throw Object.assign(
+          new Error(`Destination file already exists (refusing to overwrite): /data/${clean}`),
+          { code: "EEXIST" },
+        );
+      }
+      if (liveFs.writeFile) {
+        await liveFs.writeFile(liveInner, bytes);
+        return;
+      }
+      if (!liveFs.create) {
+        throw Object.assign(new Error(`EROFS: /data/${clean} is read-only`), { code: "EROFS" });
+      }
+      const file = await liveFs.create(liveInner, 0o644);
+      try {
+        if (bytes.length) await file.write?.(0, bytes);
+      } finally {
+        await file.close?.();
+      }
+    });
   }
 
   /**
@@ -443,22 +526,34 @@ export class Workspace {
       this.memory.move(inner, innerTarget);
       return;
     }
-    // Mounted folders may be case-insensitive (macOS/Windows):
-    // - For non-case-only renames, reject if the destination exists (even differing in case).
-    // - For case-only renames, reject if an exact-case entry already exists.
-    const caseOnly = from !== to && from.toLowerCase() === to.toLowerCase();
-    if (!caseOnly && await this.exists(to)) {
-      throw new Error(`/data/${to} already exists`);
-    }
-    const slash = innerTarget.lastIndexOf("/");
-    const targetDir = slash > 0 ? innerTarget.slice(0, slash) : "/";
-    const targetName = innerTarget.slice(slash + 1);
-    const entries = await Promise.resolve().then(() => source.readdir(targetDir)).catch(() => []);
-    if (entries.some((entry) => entry.name === targetName)) {
-      throw new Error(`/data/${to} already exists`);
-    }
-    if (source.rename) await source.rename(inner, innerTarget);
-    else throw new Error("This folder cannot rename files");
+    await this.withMountedWriteLock(async () => {
+      // Mounted folders may be case-insensitive (macOS/Windows):
+      // - For non-case-only renames, reject if the destination exists (even differing in case).
+      // - For case-only renames, reject if an exact-case entry already exists.
+      const [liveSource, liveInner] = this.source(from);
+      const [liveTarget, liveInnerTarget] = this.source(to);
+      if (liveSource !== liveTarget) {
+        throw new Error("Cannot move directly between a mounted folder and /data; copy and delete instead");
+      }
+      if (liveSource === this.memory) {
+        if (this.memory.exists(liveInnerTarget)) throw new Error(`/data/${to} already exists`);
+        this.memory.move(liveInner, liveInnerTarget);
+        return;
+      }
+      const caseOnly = from !== to && from.toLowerCase() === to.toLowerCase();
+      if (!caseOnly && await this.exists(to)) {
+        throw new Error(`/data/${to} already exists`);
+      }
+      const slash = liveInnerTarget.lastIndexOf("/");
+      const targetDir = slash > 0 ? liveInnerTarget.slice(0, slash) : "/";
+      const targetName = liveInnerTarget.slice(slash + 1);
+      const entries = await Promise.resolve().then(() => liveSource.readdir(targetDir)).catch(() => []);
+      if (entries.some((entry) => entry.name === targetName)) {
+        throw new Error(`/data/${to} already exists`);
+      }
+      if (liveSource.rename) await liveSource.rename(liveInner, liveInnerTarget);
+      else throw new Error("This folder cannot rename files");
+    });
   }
 
   /** `name` in `dir`, or with -1, -2… before the extension if that exists. */

@@ -1161,6 +1161,7 @@ export class LocalChatPrivacyStore {
         }
       }
     }
+    if (ownChanged) this.ownLocalDirty = true;
     if (revokedChanged) this.ownRevokedDirty = true;
 
     const mode = this.probeStorageMode();

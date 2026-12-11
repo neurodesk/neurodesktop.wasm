@@ -3,6 +3,7 @@ import test from "node:test";
 import { gzipSync, gunzipSync } from "node:zlib";
 
 import {
+  BROWSER_LOCAL_MODEL_DTYPES,
   BROWSER_LOCAL_MODELS,
   ZERO_EGRESS_LOCAL_TOOL_NAMES,
   subscribeLocalPrivacyQuotaCleared,
@@ -30,6 +31,7 @@ import {
 } from "../../src/storage/hosted-bundle.ts";
 import { LocalMemoryFs } from "../../src/storage/memory-fs.ts";
 import {
+  LOCAL_AI_OFFLINE_MODEL_DTYPES,
   LOCAL_AI_OFFLINE_MODELS,
   clearLocalAiModelCache,
   detectCachedLocalAiModels,
@@ -359,6 +361,27 @@ test("Wave AE Track 1: subscribeLocalPrivacyQuotaWarning fires once when local s
     } finally {
       unsubCleared();
     }
+
+    // Transient storage probe error on chat-only markLocalChat must still retry on next markRemoteMessages
+    const flakyStorage = new MemoryStorage();
+    let failProbe = true;
+    const flakyProxy = new Proxy(flakyStorage, {
+      get(target, prop, receiver) {
+        if (prop === "length" && failProbe) throw new Error("transient storage probe failure");
+        const val = Reflect.get(target, prop, receiver);
+        return typeof val === "function" ? val.bind(target) : val;
+      },
+    });
+    const flakyStore = new LocalChatPrivacyStore(flakyProxy);
+    flakyStore.markLocalChat("chat-transient-local");
+    failProbe = false;
+    flakyStore.markRemoteMessages(["msg-remote-after-recovery"]);
+    const reopenedFlaky = new LocalChatPrivacyStore(flakyStorage);
+    assert.equal(
+      reopenedFlaky.isLocalChat("chat-transient-local"),
+      true,
+      "Chat-only local marker from transient probe error must persist once storage recovers",
+    );
   } finally {
     unsub();
   }
@@ -473,6 +496,53 @@ test("Wave AE Track 2: computeBrainMaskNiftiBytes & runBrainMask preserve UINT32
   assert.equal([m1, m2].filter((r) => r.status === "fulfilled").length, 1);
   assert.equal([m1, m2].filter((r) => r.status === "rejected").length, 1);
 
+  // Real Workspace with writable mount:
+  // (a) Case-sensitive mount allows saving mnt/Scan.nii from mnt/scan.nii
+  // (b) Concurrent ordinary workspace.write during mkdir is serialized and never silently overwritten
+  const mountMem = new LocalMemoryFs();
+  mountMem.writeFile("/scan.nii", rawNii);
+  const realWs = new Workspace(new LocalMemoryFs());
+  let releaseMkdir!: () => void;
+  let mkdirEntered!: () => void;
+  const mkdirGate = new Promise<void>((resolve) => {
+    releaseMkdir = resolve;
+  });
+  const mkdirStarted = new Promise<void>((resolve) => {
+    mkdirEntered = resolve;
+  });
+  const mountedFs = {
+    isReadOnly: () => false,
+    getattr: (p: string) => mountMem.getattr(p),
+    readdir: (p: string) => mountMem.readdir(p),
+    open: (p: string, flags: Parameters<LocalMemoryFs["open"]>[1]) => mountMem.open(p, flags),
+    mkdir: async (p: string) => {
+      if (p === "/sub") {
+        mkdirEntered();
+        await mkdirGate;
+      }
+      mountMem.mkdir(p, 0o755);
+    },
+    writeFile: async (p: string, bytes: Uint8Array) => {
+      mountMem.writeFile(p, bytes);
+    },
+  };
+  realWs.folders.set("mnt", mountedFs as never);
+  const realCtx = { ...bridgeCtx, workspace: realWs };
+
+  // (a) Case-sensitive mount accepts mnt/Scan.nii when absent
+  const csRes = await runBrainMask(realCtx, "mnt/scan.nii", "mnt/Scan.nii");
+  assert.equal(csRes.maskPath, "mnt/Scan.nii");
+
+  // (b) Ordinary workspace.write starting while runBrainMask awaits mkdir waits on mountedWriteQueue
+  const sentinelBytes = new Uint8Array([1, 2, 3, 4]);
+  const maskJob = runBrainMask(realCtx, "mnt/scan.nii", "mnt/sub/race.nii");
+  await mkdirStarted;
+  const concurrentWrite = realWs.write("mnt/sub/race.nii", sentinelBytes);
+  releaseMkdir();
+  await Promise.all([maskJob, concurrentWrite]);
+  // Because concurrentWrite queued AFTER maskJob's writeCreateOnly, sentinelBytes is NOT clobbered by maskJob!
+  assert.deepEqual(await realWs.read("mnt/sub/race.nii"), sentinelBytes);
+
   const niiRes = await runBrainMask(bridgeCtx, "scan.nii", "out_mask.nii");
   assert.equal(niiRes.maskPath, "out_mask.nii");
   const savedUncompressed = await ws.read("out_mask.nii");
@@ -556,8 +626,13 @@ test("Wave AE Track 2: new AI tools (open_in_eeg, compare_volumes, run_brain_mas
   assert.deepEqual(off.localAiModelsCached, ["onnx-community/Qwen2.5-0.5B-Instruct"]);
 });
 
-test("Wave AE Track 2: LOCAL_AI_OFFLINE_MODELS matches BROWSER_LOCAL_MODELS, requires .onnx+tokenizer+config, isolates lmLite, and clears only transformers-cache", async () => {
+test("Wave AE Track 2: LOCAL_AI_OFFLINE_MODELS matches BROWSER_LOCAL_MODELS, enforces exact scope+dtype, isolates lmLite, and clears only transformers-cache", async () => {
   assert.deepEqual([...LOCAL_AI_OFFLINE_MODELS], [...BROWSER_LOCAL_MODELS]);
+  for (const modelId of BROWSER_LOCAL_MODELS) {
+    const runner = BROWSER_LOCAL_MODEL_DTYPES[modelId];
+    const offline = LOCAL_AI_OFFLINE_MODEL_DTYPES[modelId];
+    assert.deepEqual([...offline].sort(), [runner.webgpu, runner.wasm].sort());
+  }
 
   // Weight alone, .onnx_data alone, or missing either tokenizer.json / config.json is incomplete
   assert.deepEqual(
@@ -583,7 +658,7 @@ test("Wave AE Track 2: LOCAL_AI_OFFLINE_MODELS matches BROWSER_LOCAL_MODELS, req
     [],
     "Missing config.json must not be reported as cached",
   );
-  // Prefix-colliding model ID and split revisions must NEVER trigger false positives
+  // Prefix-colliding model ID, split revisions, split /models/ prefix, and unrequested ONNX dtypes must NEVER match
   assert.deepEqual(
     detectCachedLocalAiModels([
       "https://huggingface.co/onnx-community/Qwen2.5-0.5B-Instruct-Extra/resolve/main/onnx/model_q4.onnx",
@@ -601,6 +676,24 @@ test("Wave AE Track 2: LOCAL_AI_OFFLINE_MODELS matches BROWSER_LOCAL_MODELS, req
     ]),
     [],
     "Artifacts from different revisions must not combine to report model cached",
+  );
+  assert.deepEqual(
+    detectCachedLocalAiModels([
+      "https://huggingface.co/onnx-community/Qwen2.5-0.5B-Instruct/resolve/main/onnx/model_q4.onnx",
+      "https://huggingface.co/models/onnx-community/Qwen2.5-0.5B-Instruct/resolve/main/tokenizer.json",
+      "https://huggingface.co/models/onnx-community/Qwen2.5-0.5B-Instruct/resolve/main/config.json",
+    ]),
+    [],
+    "Artifacts split across /<model>/ and /models/<model>/ prefixes must not combine",
+  );
+  assert.deepEqual(
+    detectCachedLocalAiModels([
+      "https://huggingface.co/onnx-community/Qwen2.5-0.5B-Instruct/resolve/main/onnx/model_fp16.onnx",
+      "https://huggingface.co/onnx-community/Qwen2.5-0.5B-Instruct/resolve/main/tokenizer.json",
+      "https://huggingface.co/onnx-community/Qwen2.5-0.5B-Instruct/resolve/main/config.json",
+    ]),
+    [],
+    "ONNX graph for a dtype the runner never requests (fp16) must not report model ready",
   );
 
   // Complete SmolLM2 + Qwen2.5 (.onnx graph + tokenizer.json + config.json)
