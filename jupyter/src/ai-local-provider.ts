@@ -1262,7 +1262,7 @@ export interface GuardableAgentManager {
   ) => Promise<void>;
   setActiveProvider?: (provider: string) => Promise<void> | void;
   setHistory?: (messages: unknown[]) => void;
-  generateTopic?: (...args: unknown[]) => Promise<unknown>;
+  textResponse?: (messages: Array<{ role: string; content: unknown }>) => Promise<string>;
   generateResponse?: (message: unknown) => Promise<unknown>;
   stopStreaming?: (reason?: string) => void;
   approveToolCall?: (toolCallId: string, reason?: string) => void;
@@ -1286,8 +1286,182 @@ export interface ZeroEgressFactoryGuardHandle {
   hasUnguardedManager: () => boolean;
 }
 
+export interface LocalChatStorageLike {
+  getItem(key: string): string | null;
+  setItem(key: string, value: string): void;
+}
+
+export interface GuardableChatMessage {
+  id?: string;
+  body?: string;
+  sender?: { bot?: boolean };
+  attachments?: unknown[];
+  metadata?: { model?: { id?: string } };
+}
+
+export interface GuardablePersona {
+  model?: {
+    id?: string;
+    name?: string;
+    ready?: Promise<unknown>;
+    messages?: readonly GuardableChatMessage[];
+  };
+  agentManager?: GuardableAgentManager;
+  _agent?: GuardableAgentManager;
+  _settingsModel?: {
+    getProvider?: (id?: string) => { id?: string; provider?: string } | null | undefined;
+  };
+  _respond?: (
+    messageId: string,
+    body: string,
+    attachments?: unknown[],
+    provider?: string,
+  ) => Promise<void>;
+  _rebuildHistory?: (messages?: readonly GuardableChatMessage[]) => Promise<void>;
+}
+
+export interface GuardablePersonaRegistry {
+  personaAdded?: {
+    connect: (slot: (sender: unknown, persona: GuardablePersona) => void) => void;
+  };
+  _personas?: Map<unknown, GuardablePersona>;
+}
+
+interface ManagerPrivacyBridge {
+  markLocalTainted: () => void;
+  runWithTrustedRemoteHistory: <T>(fn: () => Promise<T>) => Promise<T>;
+}
+
 const guardedAgentManagers = new WeakSet<object>();
+const managerPrivacyBridges = new WeakMap<object, ManagerPrivacyBridge>();
 const guardedAgentFactories = new WeakMap<object, ZeroEgressFactoryGuardHandle>();
+const guardedPersonas = new WeakSet<object>();
+const guardedPersonaRegistries = new WeakSet<object>();
+
+export const LOCAL_CHAT_HISTORY_STORAGE_KEY = "neurodesk.localAiHistory.v1";
+const MAX_PERSISTED_LOCAL_IDS = 500;
+
+interface PersistedLocalChatState {
+  localChatKeys: string[];
+  localMessageIds: string[];
+  remoteMessageIds: string[];
+}
+
+function defaultChatStorage(): LocalChatStorageLike | undefined {
+  try {
+    return typeof localStorage !== "undefined" ? localStorage : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function pushBoundedUnique(list: string[], value: string, cap: number): boolean {
+  if (!value) return false;
+  const idx = list.indexOf(value);
+  if (idx >= 0) return false;
+  list.push(value);
+  if (list.length > cap) {
+    list.splice(0, list.length - cap);
+  }
+  return true;
+}
+
+/**
+ * Persistent bounded store tracking chat keys and message IDs authored under `Neurodesk Local`
+ * so reopening a saved `.chat` file and switching to a remote provider never leaks local transcripts.
+ */
+export class LocalChatPrivacyStore {
+  private readonly storage: LocalChatStorageLike | undefined;
+  private state: PersistedLocalChatState;
+
+  constructor(storage: LocalChatStorageLike | undefined = defaultChatStorage()) {
+    this.storage = storage;
+    this.state = this.load();
+  }
+
+  private load(): PersistedLocalChatState {
+    if (!this.storage) {
+      return { localChatKeys: [], localMessageIds: [], remoteMessageIds: [] };
+    }
+    try {
+      const raw = this.storage.getItem(LOCAL_CHAT_HISTORY_STORAGE_KEY);
+      if (!raw) return { localChatKeys: [], localMessageIds: [], remoteMessageIds: [] };
+      const parsed = JSON.parse(raw) as Partial<PersistedLocalChatState>;
+      return {
+        localChatKeys: Array.isArray(parsed.localChatKeys)
+          ? parsed.localChatKeys.filter((x): x is string => typeof x === "string").slice(-MAX_PERSISTED_LOCAL_IDS)
+          : [],
+        localMessageIds: Array.isArray(parsed.localMessageIds)
+          ? parsed.localMessageIds.filter((x): x is string => typeof x === "string").slice(-MAX_PERSISTED_LOCAL_IDS)
+          : [],
+        remoteMessageIds: Array.isArray(parsed.remoteMessageIds)
+          ? parsed.remoteMessageIds.filter((x): x is string => typeof x === "string").slice(-MAX_PERSISTED_LOCAL_IDS)
+          : [],
+      };
+    } catch {
+      return { localChatKeys: [], localMessageIds: [], remoteMessageIds: [] };
+    }
+  }
+
+  private save(): void {
+    if (!this.storage) return;
+    try {
+      this.storage.setItem(LOCAL_CHAT_HISTORY_STORAGE_KEY, JSON.stringify(this.state));
+    } catch {
+      // Ignore storage quota or private-mode errors
+    }
+  }
+
+  markLocalChat(chatKey: string | undefined, messageIds: readonly string[] = []): void {
+    let dirty = false;
+    if (chatKey) {
+      dirty = pushBoundedUnique(this.state.localChatKeys, chatKey, MAX_PERSISTED_LOCAL_IDS) || dirty;
+    }
+    for (const id of messageIds) {
+      if (!id) continue;
+      const rIdx = this.state.remoteMessageIds.indexOf(id);
+      if (rIdx >= 0) {
+        this.state.remoteMessageIds.splice(rIdx, 1);
+        dirty = true;
+      }
+      dirty = pushBoundedUnique(this.state.localMessageIds, id, MAX_PERSISTED_LOCAL_IDS) || dirty;
+    }
+    if (dirty) this.save();
+  }
+
+  markRemoteMessages(messageIds: readonly string[]): void {
+    let dirty = false;
+    for (const id of messageIds) {
+      if (!id || this.state.localMessageIds.includes(id)) continue;
+      dirty = pushBoundedUnique(this.state.remoteMessageIds, id, MAX_PERSISTED_LOCAL_IDS) || dirty;
+    }
+    if (dirty) this.save();
+  }
+
+  isLocalChat(chatKey: string | undefined): boolean {
+    return Boolean(chatKey && this.state.localChatKeys.includes(chatKey));
+  }
+
+  isMessageLocalOnly(
+    chatKey: string | undefined,
+    msg: GuardableChatMessage,
+    isLocalProviderConfigId: (configId: string | undefined) => boolean,
+  ): boolean {
+    const metaProviderId = msg.metadata?.model?.id;
+    if (metaProviderId && isLocalProviderConfigId(metaProviderId)) {
+      return true;
+    }
+    if (msg.id && this.state.localMessageIds.includes(msg.id)) {
+      return true;
+    }
+    if (chatKey && this.state.localChatKeys.includes(chatKey)) {
+      if (!msg.id || !this.state.remoteMessageIds.includes(msg.id)) {
+        return true;
+      }
+    }
+    return false;
+  }
+}
 
 interface AgentBuildSnapshot {
   providerId: string | undefined;
@@ -1307,20 +1481,20 @@ interface ApprovalBinding {
 
 /**
  * Installs runtime zero-egress enforcement, per-stream approval-implementation binding,
- * model-identity verification, local-history isolation, and cross-provider turn abort
- * protection on a Jupyternaut `AgentManager`:
+ * bidirectional model-identity verification, non-aborting local-history isolation, and
+ * cross-provider turn abort protection on a Jupyternaut `AgentManager`:
  * 1. Filters `_buildRuntimeTools` for `Neurodesk Local` so `this._agent.tools` contains ONLY
- *    allowlisted local `IToolRegistry` implementations verified by exact object identity
- *    (excluding all remote HTTP MCP tools, `browser_fetch`, and provider web tools).
- * 2. Verifies the actual `model` instance via `isBrowserLocalLanguageModel()` (not just
- *    `providerInfo.id`) so a remote model created during an async provider switch can never
- *    be treated as local or receive local prompts/history.
+ *    allowlisted local `IToolRegistry` implementations verified by exact object identity.
+ * 2. Verifies BOTH directions of model/provider agreement (`isBrowserLocalLanguageModel(model)`
+ *    vs `providerInfo.id === BROWSER_LOCAL_PROVIDER_ID`) so async provider-switch races never
+ *    stream through a mismatched model or MCP tool map.
  * 3. Freezes `{ providerId, model, isLocalModel, tools }` at `this._agent` build time, reads
- *    `streamResult.stream` once (avoiding unused SDK tees), binds every `tool-approval-request`
- *    to that stream's immutable snapshot, and matches AI SDK 7.1.4's final-tool-message
- *    completion semantics with fail-closed validation on unexecuted approvals.
- * 4. Aborts an in-flight `Neurodesk Local` turn on provider change and isolates prior local
- *    chat history (and `generateTopic`) from ever being sent to a remote provider.
+ *    `streamResult.stream` once (zero unused SDK tees), binds every `tool-approval-request`
+ *    to that stream's immutable snapshot, and enforces AI SDK 7.1.4's final-tool-message
+ *    completion rules with strict `toolCallId` equality (including empty-string IDs).
+ * 4. Aborts an in-flight `Neurodesk Local` turn on provider switch and isolates local-origin
+ *    messages from remote `generateResponse` / `textResponse` turns WITHOUT calling `setHistory`
+ *    mid-turn (preserving multi-turn context for post-switch remote turns).
  */
 export function installZeroEgressAgentManagerGuard(
   manager: GuardableAgentManager | null | undefined,
@@ -1342,14 +1516,15 @@ export function installZeroEgressAgentManagerGuard(
   const origStopStreaming = manager.stopStreaming;
   const origSetActiveProvider = manager.setActiveProvider;
   const origSetHistory = manager.setHistory;
-  const origGenerateTopic = manager.generateTopic;
+  const origTextResponse = manager.textResponse;
 
   let turnDepth = 0;
   let activeTurnStartedLocal = false;
   let activeTurnAbortedForProviderSwitch = false;
-  // Once any turn runs or begins on Neurodesk Local in this chat, isolate prior chat history
-  // from all subsequent remote-provider requests (including reprocessed attachments & topics).
   let localHistoryTainted = false;
+  let trustedRemoteHistoryDepth = 0;
+  const localOriginMessages = new WeakSet<object>();
+  const remoteOriginMessages = new WeakSet<object>();
   const pendingBindings = new Map<string, ApprovalBinding>();
   const approvalIdBindings = new Map<string, ApprovalBinding>();
   const toolCallBindings = new Map<string, ApprovalBinding>();
@@ -1357,16 +1532,16 @@ export function installZeroEgressAgentManagerGuard(
   const captureCurrentSnapshot = (): AgentBuildSnapshot => {
     const providerId = manager._agentConfig?.providerInfo?.id;
     const model = manager._agentConfig?.model;
+    const providerClaimsLocal = providerId === BROWSER_LOCAL_PROVIDER_ID;
+    const isBrandedLocal = model !== undefined ? isBrowserLocalLanguageModel(model) : false;
+    // Reject mismatches in BOTH directions (remote model labeled local OR local model labeled remote).
+    const modelProviderMismatch = model !== undefined && providerClaimsLocal !== isBrandedLocal;
     const isLocalModel =
-      model !== undefined
-        ? isBrowserLocalLanguageModel(model)
-        : providerId === BROWSER_LOCAL_PROVIDER_ID;
-    const modelProviderMismatch =
-      providerId === BROWSER_LOCAL_PROVIDER_ID && model !== undefined && !isLocalModel;
+      model !== undefined ? isBrandedLocal && providerClaimsLocal : providerClaimsLocal;
     return {
       providerId,
       model,
-      isLocalModel: isLocalModel && !modelProviderMismatch,
+      isLocalModel,
       modelProviderMismatch,
       tools: { ...(manager._agentConfig?.tools ?? {}) },
     };
@@ -1404,14 +1579,43 @@ export function installZeroEgressAgentManagerGuard(
     }
   };
 
-  const clearRemoteHistoryIfTainted = (): void => {
-    if (!localHistoryTainted || isCurrentAgentStrictlyLocal()) return;
-    if (typeof origSetHistory === "function") {
-      origSetHistory.call(manager, []);
-    } else if (Array.isArray(manager._history)) {
-      manager._history = [];
+  // Directly filters `_history` WITHOUT calling `setHistory()` (which calls `stopStreaming()`
+  // and would abort an active remote controller!), keeping post-switch remote messages intact.
+  const stripLocalHistoryInPlace = (): void => {
+    if (!localHistoryTainted || !Array.isArray(manager._history)) return;
+    manager._history = manager._history.filter(
+      (m) => m && typeof m === "object" && remoteOriginMessages.has(m) && !localOriginMessages.has(m),
+    );
+  };
+
+  const tagHistoryEntries = (asLocal: boolean): void => {
+    if (!Array.isArray(manager._history)) return;
+    for (const msg of manager._history) {
+      if (!msg || typeof msg !== "object") continue;
+      if (asLocal) {
+        if (!remoteOriginMessages.has(msg)) {
+          localOriginMessages.add(msg);
+        }
+      } else if (!localOriginMessages.has(msg)) {
+        remoteOriginMessages.add(msg);
+      }
     }
   };
+
+  managerPrivacyBridges.set(manager, {
+    markLocalTainted: () => {
+      localHistoryTainted = true;
+      tagHistoryEntries(true);
+    },
+    runWithTrustedRemoteHistory: async <T>(fn: () => Promise<T>): Promise<T> => {
+      trustedRemoteHistoryDepth += 1;
+      try {
+        return await fn();
+      } finally {
+        trustedRemoteHistoryDepth -= 1;
+      }
+    },
+  });
 
   const wrapAgentStreamForApprovalBinding = (): void => {
     const agent = manager._agent;
@@ -1425,7 +1629,7 @@ export function installZeroEgressAgentManagerGuard(
       this: typeof agent,
       args: { messages?: unknown[]; [key: string]: unknown },
     ) {
-      // Never stream through a mismatched remote model mislabeled as Neurodesk Local.
+      // Never stream through a mismatched model/provider pairing in either direction.
       if (agentSnapshot.modelProviderMismatch) {
         throw makeAbortError();
       }
@@ -1446,22 +1650,14 @@ export function installZeroEgressAgentManagerGuard(
       if (args && Array.isArray(args.messages)) {
         let messages = args.messages;
 
-        // Isolate tainted local history from any remote-model stream even if `setHistory` was bypassed.
+        // Strip any local-origin messages from remote streams without calling setHistory/stopStreaming.
         if (localHistoryTainted && !agentSnapshot.isLocalModel) {
-          const histLen = Array.isArray(manager._history) ? manager._history.length : 0;
-          if (histLen > 0 && messages.length > histLen) {
-            let prefixMatches = true;
-            for (let i = 0; i < histLen; i++) {
-              if (messages[i] !== manager._history![i]) {
-                prefixMatches = false;
-                break;
-              }
-            }
-            if (prefixMatches) {
-              messages = messages.slice(histLen);
-            }
+          const filtered = messages.filter(
+            (m) => !(m && typeof m === "object" && localOriginMessages.has(m)),
+          );
+          if (filtered.length !== messages.length) {
+            messages = filtered;
           }
-          clearRemoteHistoryIfTainted();
         }
 
         // Match AI SDK 7.1.4 `collectToolApprovals`: approvals are ONLY collected from the
@@ -1508,16 +1704,18 @@ export function installZeroEgressAgentManagerGuard(
             if (!part || typeof part !== "object") return part;
             const p = part as { type?: string; approvalId?: string; approved?: boolean };
             if (p.type === "tool-approval-response" && p.approved === true) {
-              const aid = typeof p.approvalId === "string" ? p.approvalId : "";
-              const linkedTcId = aid ? approvalToToolCallId.get(aid) : undefined;
-              if (linkedTcId && lastMsgToolResultIds.has(linkedTcId)) {
+              const aid = typeof p.approvalId === "string" ? p.approvalId : undefined;
+              const linkedTcId = aid !== undefined ? approvalToToolCallId.get(aid) : undefined;
+              if (linkedTcId !== undefined && lastMsgToolResultIds.has(linkedTcId)) {
                 return part;
               }
-              const binding = aid ? approvalIdBindings.get(aid) : undefined;
-              // Fail closed: require a live binding matching BOTH the exact agent snapshot
-              // AND the toolCallId resolved from assistant approval requests.
+              const binding = aid !== undefined ? approvalIdBindings.get(aid) : undefined;
+              // Fail closed: require a resolved toolCallId (even "") with exact equality against
+              // the live stream binding AND an exact snapshot match.
               const toolCallMatches =
-                !linkedTcId || (binding?.toolCallId !== undefined && binding.toolCallId === linkedTcId);
+                linkedTcId !== undefined &&
+                binding?.toolCallId !== undefined &&
+                binding.toolCallId === linkedTcId;
               if (!binding || !matchesSnapshot(binding, agentSnapshot) || !toolCallMatches) {
                 contentChanged = true;
                 return { ...p, approved: false };
@@ -1608,8 +1806,25 @@ export function installZeroEgressAgentManagerGuard(
 
   if (typeof origSetHistory === "function") {
     manager.setHistory = function guardedSetHistory(this: GuardableAgentManager, messages: unknown[]) {
+      if (trustedRemoteHistoryDepth > 0) {
+        for (const m of messages) {
+          if (m && typeof m === "object") remoteOriginMessages.add(m);
+        }
+        return origSetHistory.call(this, messages);
+      }
       if (localHistoryTainted && !isCurrentAgentStrictlyLocal()) {
-        return origSetHistory.call(this, []);
+        const remoteOnly = messages.filter(
+          (m) => m && typeof m === "object" && remoteOriginMessages.has(m) && !localOriginMessages.has(m),
+        );
+        return origSetHistory.call(this, remoteOnly);
+      }
+      if (isCurrentAgentStrictlyLocal()) {
+        localHistoryTainted = true;
+        for (const m of messages) {
+          if (m && typeof m === "object" && !remoteOriginMessages.has(m)) {
+            localOriginMessages.add(m);
+          }
+        }
       }
       return origSetHistory.call(this, messages);
     };
@@ -1628,15 +1843,20 @@ export function installZeroEgressAgentManagerGuard(
     };
   }
 
-  if (typeof origGenerateTopic === "function") {
-    manager.generateTopic = async function guardedGenerateTopic(
+  if (typeof origTextResponse === "function") {
+    manager.textResponse = async function guardedTextResponse(
       this: GuardableAgentManager,
-      ...args: unknown[]
-    ) {
-      if (localHistoryTainted && !isCurrentAgentStrictlyLocal()) {
+      messages: Array<{ role: string; content: unknown }>,
+    ): Promise<string> {
+      const snap = captureCurrentSnapshot();
+      if (snap.modelProviderMismatch) {
+        throw makeAbortError();
+      }
+      if (localHistoryTainted && !snap.isLocalModel) {
+        // Never send tainted local chat transcripts to a remote provider via transient textResponse().
         return "";
       }
-      return await origGenerateTopic.apply(this, args);
+      return await origTextResponse.call(this, messages);
     };
   }
 
@@ -1646,20 +1866,28 @@ export function installZeroEgressAgentManagerGuard(
       message: unknown,
     ) {
       turnDepth += 1;
+      let startedAsLocal = false;
       if (turnDepth === 1) {
         const snap = captureCurrentSnapshot();
+        startedAsLocal = snap.isLocalModel || snap.providerId === BROWSER_LOCAL_PROVIDER_ID;
         activeTurnStartedLocal = snap.isLocalModel;
         activeTurnAbortedForProviderSwitch = false;
-        if (snap.isLocalModel || snap.providerId === BROWSER_LOCAL_PROVIDER_ID) {
+        if (startedAsLocal) {
           localHistoryTainted = true;
+          tagHistoryEntries(true);
         } else if (localHistoryTainted) {
-          // Switching from a local chat to a remote provider must NEVER resend prior local turns.
-          clearRemoteHistoryIfTainted();
+          // Strip local-origin history directly BEFORE origGenerateResponse creates `_controller`
+          // (never via `setHistory`, which aborts streaming), while keeping post-switch remote history.
+          stripLocalHistoryInPlace();
         }
       }
       try {
         return await origGenerateResponse.call(this, message);
       } finally {
+        if (turnDepth === 1) {
+          const endedAsLocal = startedAsLocal || activeTurnStartedLocal || activeTurnAbortedForProviderSwitch;
+          tagHistoryEntries(endedAsLocal);
+        }
         turnDepth -= 1;
         if (turnDepth === 0) {
           clearTurnBindings();
@@ -1708,8 +1936,8 @@ export function installZeroEgressAgentManagerGuard(
       return;
     }
 
-    if (localHistoryTainted && !snap.isLocalModel) {
-      clearRemoteHistoryIfTainted();
+    if (localHistoryTainted && !snap.isLocalModel && turnDepth === 0) {
+      stripLocalHistoryInPlace();
     }
 
     if (pendingBindings.size > 0 && typeof this.rejectToolCall === "function") {
@@ -1809,6 +2037,142 @@ export function installZeroEgressAgentManagerGuard(
   }
 
   wrapAgentStreamForApprovalBinding();
+  return true;
+}
+
+/**
+ * Installs persistent chat-level local-history isolation on a Jupyternaut `Persona` instance:
+ * - Persists local chat keys & message IDs into `LocalChatPrivacyStore` so reopening a saved
+ *   `.chat` file and switching to a remote provider still isolates its local transcript and attachments.
+ * - Filters local-origin messages out of `_rebuildHistory()` BEFORE `processAttachments()` runs
+ *   for remote providers, while preserving post-switch remote messages for multi-turn context.
+ */
+export function installZeroEgressPersonaGuard(
+  persona: GuardablePersona | null | undefined,
+  store: LocalChatPrivacyStore,
+): boolean {
+  if (!persona || typeof persona !== "object") return false;
+  if (guardedPersonas.has(persona)) return true;
+  guardedPersonas.add(persona);
+
+  const getChatKey = (): string | undefined => persona.model?.name || persona.model?.id || undefined;
+  const getAgent = (): GuardableAgentManager | undefined => persona.agentManager ?? persona._agent;
+  const isLocalProviderConfigId = (configId: string | undefined): boolean => {
+    if (!configId) return false;
+    if (configId === BROWSER_LOCAL_PROVIDER_ID) return true;
+    const cfg = persona._settingsModel?.getProvider?.(configId);
+    return cfg?.provider === BROWSER_LOCAL_PROVIDER_ID;
+  };
+
+  // If this reopened chat already used Neurodesk Local in an earlier session (or has saved
+  // messages tagged with the local provider), taint its newly created AgentManager immediately.
+  const syncReopenedLocalTaint = (): void => {
+    const chatKey = getChatKey();
+    const msgs = persona.model?.messages ?? [];
+    const hasLocalSavedMsg =
+      store.isLocalChat(chatKey) ||
+      msgs.some((m) => store.isMessageLocalOnly(chatKey, m, isLocalProviderConfigId));
+    if (hasLocalSavedMsg) {
+      const localIds = msgs
+        .filter((m) => store.isMessageLocalOnly(chatKey, m, isLocalProviderConfigId) && typeof m.id === "string")
+        .map((m) => m.id!);
+      store.markLocalChat(chatKey, localIds);
+      const mgr = getAgent();
+      if (mgr) managerPrivacyBridges.get(mgr)?.markLocalTainted();
+    }
+  };
+  syncReopenedLocalTaint();
+  void persona.model?.ready?.then(() => syncReopenedLocalTaint()).catch(() => {});
+
+  const origRespond = persona._respond;
+  if (typeof origRespond === "function") {
+    persona._respond = async function guardedPersonaRespond(
+      this: GuardablePersona,
+      messageId: string,
+      body: string,
+      attachments?: unknown[],
+      provider?: string,
+    ) {
+      syncReopenedLocalTaint();
+      const chatKey = getChatKey();
+      const mgr = getAgent();
+      const effectiveProviderId = provider ?? mgr?.activeProvider;
+      const isLocal = isLocalProviderConfigId(effectiveProviderId);
+      const beforeIds = new Set(
+        (this.model?.messages ?? []).map((m) => m.id).filter((id): id is string => typeof id === "string"),
+      );
+
+      if (isLocal) {
+        store.markLocalChat(chatKey, messageId ? [messageId] : []);
+        if (mgr) managerPrivacyBridges.get(mgr)?.markLocalTainted();
+      } else if (messageId) {
+        store.markRemoteMessages([messageId]);
+      }
+
+      try {
+        await origRespond.call(this, messageId, body, attachments, provider);
+      } finally {
+        const afterMsgs = this.model?.messages ?? [];
+        const newIds = afterMsgs
+          .map((m) => m.id)
+          .filter((id): id is string => typeof id === "string" && !beforeIds.has(id));
+        if (isLocal) {
+          store.markLocalChat(chatKey, newIds);
+        } else if (newIds.length > 0) {
+          store.markRemoteMessages(newIds);
+        }
+      }
+    };
+  }
+
+  const origRebuildHistory = persona._rebuildHistory;
+  if (typeof origRebuildHistory === "function") {
+    persona._rebuildHistory = async function guardedRebuildHistory(
+      this: GuardablePersona,
+      messages?: readonly GuardableChatMessage[],
+    ) {
+      syncReopenedLocalTaint();
+      const source = messages ?? this.model?.messages ?? [];
+      const mgr = getAgent();
+      const isLocal = isLocalProviderConfigId(mgr?.activeProvider);
+      if (isLocal) {
+        const chatKey = getChatKey();
+        store.markLocalChat(chatKey);
+        if (mgr) managerPrivacyBridges.get(mgr)?.markLocalTainted();
+        return await origRebuildHistory.call(this, source);
+      }
+      const chatKey = getChatKey();
+      const remoteOnly = source.filter(
+        (m) => !store.isMessageLocalOnly(chatKey, m, isLocalProviderConfigId),
+      );
+      const bridge = mgr ? managerPrivacyBridges.get(mgr) : undefined;
+      if (bridge) {
+        return await bridge.runWithTrustedRemoteHistory(() => origRebuildHistory.call(this, remoteOnly));
+      }
+      return await origRebuildHistory.call(this, remoteOnly);
+    };
+  }
+
+  return true;
+}
+
+/** Connects persistent local-chat history isolation to `IPersonaRegistry` for all existing & future chats. */
+export function installZeroEgressPersonaRegistryGuard(
+  registry: GuardablePersonaRegistry | null | undefined,
+  store: LocalChatPrivacyStore = new LocalChatPrivacyStore(),
+): boolean {
+  if (!registry || typeof registry !== "object") return false;
+  if (guardedPersonaRegistries.has(registry)) return true;
+  guardedPersonaRegistries.add(registry);
+
+  if (registry._personas instanceof Map) {
+    for (const persona of registry._personas.values()) {
+      installZeroEgressPersonaGuard(persona, store);
+    }
+  }
+  registry.personaAdded?.connect((_sender, persona) => {
+    installZeroEgressPersonaGuard(persona, store);
+  });
   return true;
 }
 

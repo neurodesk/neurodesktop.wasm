@@ -13,12 +13,15 @@ import {
   formatLocalLlmStatusLabel,
   injectLocalToolsPrompt,
   installZeroEgressFactoryGuard,
+  installZeroEgressPersonaGuard,
   isBrowserLocalLanguageModel,
+  LocalChatPrivacyStore,
   parseLocalToolCalls,
   subscribeLocalLlmStatus,
   ZERO_EGRESS_LOCAL_TOOL_NAMES,
   type GuardableAgentManager,
   type GuardableAgentManagerFactory,
+  type GuardablePersona,
   type LocalLlmStatus,
   type TransformersModuleLike,
   type V4FunctionTool,
@@ -406,7 +409,7 @@ test("Track 1: installZeroEgressFactoryGuard filters runtime tools and binds app
   factory2.createAgent!();
   assert.equal(guard2.hasUnguardedManager(), true);
 
-  // Round 6 (Sol P1 #1, P1 #2, P2 #3, P3 #6 + Opus P3 #1, #4):
+  // Round 6 & 7:
   // (a) Brand check: only models created by createBrowserLocalLanguageModel pass isBrowserLocalLanguageModel.
   const realLocalModel = createBrowserLocalLanguageModel("onnx-community/Qwen2.5-0.5B-Instruct", {
     generate: async () => ({ text: "local", device: "mock" }),
@@ -415,16 +418,18 @@ test("Track 1: installZeroEgressFactoryGuard filters runtime tools and binds app
   assert.equal(isBrowserLocalLanguageModel(realLocalModel), true);
   assert.equal(isBrowserLocalLanguageModel(fakeRemoteModel), false);
 
-  // (b) Async rebuild mismatch (remote model mislabeled as Neurodesk Local) is blocked at stream boundary,
-  //     AND streamResult.stream getter is read EXACTLY ONCE (no unused SDK teeStream branches).
+  // (b) Realistic Jupyternaut AgentManager mock: `setHistory` calls `stopStreaming` which aborts `_controller`!
+  //     Tests BOTH directions of model/provider mismatch, single `result.stream` read, non-aborting remote
+  //     turns after switching away from local, multi-turn remote context preservation, `textResponse` guard,
+  //     empty-string `toolCallId` rejection, and reopened saved local chat persistence via LocalChatPrivacyStore.
   let streamGetterReads = 0;
-  let remoteCallsOnMismatch = 0;
-  let storedHistory: unknown[] = [];
-  let topicCalls = 0;
+  let remoteCalls = 0;
+  let textResponseCalls = 0;
   let lastRemoteMsgs: unknown[] = [];
+  let controller: AbortController | null = null;
   const r6Mgr: GuardableAgentManager = {
     activeProvider: "local-id",
-    _history: storedHistory,
+    _history: [],
     _agentConfig: {
       model: realLocalModel,
       providerInfo: { id: BROWSER_LOCAL_PROVIDER_ID },
@@ -435,8 +440,12 @@ test("Track 1: installZeroEgressFactoryGuard filters runtime tools and binds app
       const m = r6Mgr._agentConfig?.model;
       r6Mgr._agent = {
         stream: async (args) => {
+          const sig = args.abortSignal as AbortSignal | undefined;
+          if (sig?.aborted) {
+            throw new DOMException("Aborted", "AbortError");
+          }
           if (m === fakeRemoteModel) {
-            remoteCallsOnMismatch++;
+            remoteCalls++;
             lastRemoteMsgs = args.messages ?? [];
           }
           return {
@@ -453,22 +462,33 @@ test("Track 1: installZeroEgressFactoryGuard filters runtime tools and binds app
       };
     },
     setHistory(msgs) {
-      storedHistory = [...msgs];
-      r6Mgr._history = storedHistory;
+      // Exact Jupyternaut 0.22.0 behavior: setHistory calls stopStreaming -> aborts active controller!
+      r6Mgr.stopStreaming!("Chat history changed");
+      r6Mgr._history = [...msgs];
     },
-    async generateTopic() {
-      topicCalls++;
+    async textResponse() {
+      textResponseCalls++;
       return "Remote Topic";
     },
     async generateResponse(msg) {
-      const res = (await r6Mgr._agent!.stream!({
-        messages: [...(r6Mgr._history ?? []), { role: "user", content: msg }],
-      })) as { stream: AsyncIterable<unknown> };
-      for await (const _ of res.stream) {
-        // drain
+      controller = new AbortController();
+      try {
+        const userMsg = { role: "user", content: msg };
+        const res = (await r6Mgr._agent!.stream!({
+          messages: [...(r6Mgr._history ?? []), userMsg],
+          abortSignal: controller.signal,
+        })) as { stream: AsyncIterable<unknown> };
+        for await (const _ of res.stream) {
+          // drain
+        }
+        r6Mgr._history!.push(userMsg, { role: "assistant", content: `reply:${String(msg)}` });
+      } finally {
+        controller = null;
       }
     },
-    stopStreaming() {},
+    stopStreaming() {
+      controller?.abort();
+    },
   };
   r6Mgr._rebuildAgent!();
   const r6Factory: GuardableAgentManagerFactory = {
@@ -483,21 +503,28 @@ test("Track 1: installZeroEgressFactoryGuard filters runtime tools and binds app
   await r6Mgr.generateResponse!("Local clinical prompt PHI");
   assert.equal(streamGetterReads, 1, "streamResult.stream getter must be read exactly once");
 
-  // Remote model mislabeled as Neurodesk Local MUST be rejected at stream boundary!
+  // Direction 1 mismatch: remote model labeled Neurodesk Local MUST be rejected!
   r6Mgr._agentConfig = {
     model: fakeRemoteModel,
     providerInfo: { id: BROWSER_LOCAL_PROVIDER_ID },
     tools: {},
   };
   r6Mgr._rebuildAgent!();
-  await assert.rejects(
-    () => r6Mgr.generateResponse!("PHI during async mismatch"),
-    /abort/i,
-  );
-  assert.equal(remoteCallsOnMismatch, 0, "Mismatched remote model labeled local must never be called");
+  await assert.rejects(() => r6Mgr.generateResponse!("PHI during async mismatch 1"), /abort/i);
+  assert.equal(remoteCalls, 0);
 
-  // (c) Sol P1 #2 + Opus P3 #4: Switching to a remote provider after a local turn isolates local history
-  //     (setHistory drops local messages, generateTopic skips remote call, next remote turn gets ONLY new prompt).
+  // Direction 2 mismatch (Sol P1 #3): branded local model labeled remote ("openai") MUST ALSO be rejected!
+  r6Mgr._agentConfig = {
+    model: realLocalModel,
+    providerInfo: { id: "openai" },
+    tools: { neurodesk_pin_container: remoteMcpPinTool },
+  };
+  r6Mgr._rebuildAgent!();
+  await assert.rejects(() => r6Mgr.generateResponse!("PHI during async mismatch 2"), /abort/i);
+
+  // Switch cleanly to OpenAI: subsequent remote turns MUST NOT abort (Opus P1 / Sol P1 #1),
+  // MUST isolate prior local messages, MUST preserve multi-turn remote context (Opus P2),
+  // AND MUST guard `textResponse` (Sol P2 #4)!
   r6Mgr._agentConfig = {
     model: fakeRemoteModel,
     providerInfo: { id: "openai" },
@@ -505,19 +532,32 @@ test("Track 1: installZeroEgressFactoryGuard filters runtime tools and binds app
   };
   r6Mgr._rebuildAgent!();
   r6Mgr.setHistory!([{ role: "user", content: "Local clinical prompt PHI" }]);
-  assert.deepEqual(storedHistory, [], "setHistory must isolate tainted local chat history from remote provider");
-  assert.equal(await r6Mgr.generateTopic!(), "");
-  assert.equal(topicCalls, 0, "generateTopic must not send tainted local history to remote provider");
+  assert.deepEqual(r6Mgr._history, [], "setHistory must isolate tainted local chat history from remote provider");
+  assert.equal(await r6Mgr.textResponse!([{ role: "user", content: "Summarize PHI" }]), "");
+  assert.equal(textResponseCalls, 0, "textResponse must not send tainted local history to remote provider");
+
+  // Remote turn 1 succeeds without aborting
   await r6Mgr.generateResponse!("What is BIDS?");
-  assert.equal(remoteCallsOnMismatch, 1);
+  assert.equal(remoteCalls, 1);
   assert.deepEqual(lastRemoteMsgs, [{ role: "user", content: "What is BIDS?" }]);
 
-  // (d) Sol P2 #3: Earlier-message tool-result does NOT exempt an unbound approval in the FINAL tool message!
+  // Remote turn 2 succeeds AND retains turn 1's remote context (multi-turn remote chat works!)
+  await r6Mgr.generateResponse!("And derivatives?");
+  assert.equal(remoteCalls, 2);
+  assert.equal(lastRemoteMsgs.length, 3, "Post-switch remote turns must preserve remote multi-turn context");
+  assert.deepEqual(lastRemoteMsgs[0], { role: "user", content: "What is BIDS?" });
+  assert.deepEqual(lastRemoteMsgs[2], { role: "user", content: "And derivatives?" });
+
+  // (c) Sol P2 #3 & P2 #5: Earlier-message tool-result does NOT exempt an unbound approval in the final
+  //     tool message, AND empty-string toolCallId ("") must NOT bypass exact equality!
   await r6Mgr._agent!.stream!({
     messages: [
       {
         role: "assistant",
-        content: [{ type: "tool-approval-request", approvalId: "appr-old", toolCallId: "tc-old" }],
+        content: [
+          { type: "tool-approval-request", approvalId: "appr-old", toolCallId: "tc-old" },
+          { type: "tool-approval-request", approvalId: "appr-empty", toolCallId: "" },
+        ],
       },
       {
         role: "tool",
@@ -525,15 +565,67 @@ test("Track 1: installZeroEgressFactoryGuard filters runtime tools and binds app
       },
       {
         role: "tool",
-        content: [{ type: "tool-approval-response", approvalId: "appr-old", approved: true }],
+        content: [
+          { type: "tool-approval-response", approvalId: "appr-old", approved: true },
+          { type: "tool-approval-response", approvalId: "appr-empty", approved: true },
+        ],
       },
     ],
   });
-  const finalToolPart = (lastRemoteMsgs[2] as unknown as { content: Array<{ approved: boolean }> }).content[0];
-  assert.equal(
-    finalToolPart.approved,
-    false,
-    "Result in an earlier message must NOT exempt an unbound approval in the final tool message",
+  const finalToolContent = (lastRemoteMsgs[2] as unknown as { content: Array<{ approved: boolean }> }).content;
+  assert.equal(finalToolContent[0].approved, false, "Earlier tool-result must not exempt final-message approval");
+  assert.equal(finalToolContent[1].approved, false, "Empty-string toolCallId must not bypass binding check");
+
+  // (d) Sol P1 #2: Reopening a saved local chat in a brand-new AgentManager/Persona still isolates
+  //     saved local messages/attachments from the very first remote reply via LocalChatPrivacyStore!
+  const memStorage = new Map<string, string>();
+  const storageLike = {
+    getItem: (k: string) => memStorage.get(k) ?? null,
+    setItem: (k: string, v: string) => { memStorage.set(k, v); },
+  };
+  const store1 = new LocalChatPrivacyStore(storageLike);
+  store1.markLocalChat("clinical.chat", ["m-local-1", "m-local-2"]);
+
+  // Simulate browser reload / reopening `clinical.chat` with a brand-new store & brand-new manager/persona!
+  const store2 = new LocalChatPrivacyStore(storageLike);
+  const reopenedMgr = makeMockManager();
+  reopenedMgr.activeProvider = "openai-cfg";
+  reopenedMgr._agentConfig = { model: fakeRemoteModel, providerInfo: { id: "openai" }, tools: {} };
+  const reopenedFactory: GuardableAgentManagerFactory = {
+    _agentManagers: [reopenedMgr],
+    createAgent: () => reopenedMgr,
+  };
+  installZeroEgressFactoryGuard(reopenedFactory, {
+    getLocalTool: (name) => (name === "neurodesk_pin_container" ? localPinTool : undefined),
+  });
+  let rebuiltForRemote: readonly unknown[] = [];
+  const reopenedPersona: GuardablePersona = {
+    model: {
+      name: "clinical.chat",
+      messages: [
+        { id: "m-local-1", body: "Patient PHI scan", sender: { bot: false }, attachments: [{ path: "phi.nii.gz" }] },
+        { id: "m-local-2", body: "Local answer", sender: { bot: true } },
+        { id: "m-remote-1", body: "General BIDS question", sender: { bot: false }, metadata: { model: { id: "openai-cfg" } } },
+      ],
+    },
+    agentManager: reopenedMgr,
+    _settingsModel: {
+      getProvider: (id) =>
+        id === "local-cfg"
+          ? { id: "local-cfg", provider: BROWSER_LOCAL_PROVIDER_ID }
+          : { id: "openai-cfg", provider: "openai" },
+    },
+    async _rebuildHistory(msgs) {
+      rebuiltForRemote = msgs ?? [];
+    },
+  };
+  store2.markRemoteMessages(["m-remote-1"]);
+  installZeroEgressPersonaGuard(reopenedPersona, store2);
+  await reopenedPersona._rebuildHistory!(reopenedPersona.model!.messages);
+  assert.deepEqual(
+    rebuiltForRemote.map((m) => (m as { id: string }).id),
+    ["m-remote-1"],
+    "Reopened saved local chat must exclude local messages/attachments from remote history rebuild",
   );
 });
 
@@ -1463,13 +1555,39 @@ test("Track 4: inspectOfflineReadiness requires cached launch HTML + complete Py
   );
   assert.deepEqual(normalDesktop.missingUrls, [], "Normal Desktop must not require desktop-e2e-hooks");
 
+  // Round 7 regression (Sol P2 #6): Desktop ?e2e=1&noboot=1 MUST NOT require unkernel/virgl/sql-wasm WASM binaries
   const loopbackDesktopAssets = new Map<string, string>([
     [
       "http://127.0.0.1:4173/assets/index-aaa.js",
       'const r=import("./desktop-boot-bbb.js");if(e2e)import("./desktop-e2e-hooks-ccc.js");',
     ],
-    ["http://127.0.0.1:4173/assets/desktop-boot-bbb.js", "export const init=1;"],
+    [
+      "http://127.0.0.1:4173/assets/desktop-boot-bbb.js",
+      'import b from "./boot-111.js";import c from "./core-222.js";export const init=[b,c];',
+    ],
+    [
+      "http://127.0.0.1:4173/assets/boot-111.js",
+      'export const k=new URL(`unkernel-999.wasm`,import.meta.url).href;',
+    ],
+    [
+      "http://127.0.0.1:4173/assets/core-222.js",
+      'export const g=new URL(`virgl-888.wasm`,import.meta.url).href;',
+    ],
+    ["http://127.0.0.1:4173/assets/desktop-e2e-hooks-ccc.js", "export const h=1;"],
   ]);
+  const nobootE2eDesktop = await auditStartupAssetGraph(
+    fakeDesktopHtml,
+    "http://127.0.0.1:4173/index.html?e2e=1&noboot=1",
+    async (u) => loopbackDesktopAssets.get(u),
+  );
+  assert.deepEqual(
+    nobootE2eDesktop.missingUrls,
+    [],
+    "Desktop ?e2e=1&noboot=1 must not require unkernel/virgl WASM binaries",
+  );
+
+  // Missing desktop-e2e-hooks-ccc.js still fails loopback ?e2e=1&noboot=1
+  loopbackDesktopAssets.delete("http://127.0.0.1:4173/assets/desktop-e2e-hooks-ccc.js");
   const e2eDesktop = await auditStartupAssetGraph(
     fakeDesktopHtml,
     "http://127.0.0.1:4173/index.html?e2e=1&noboot=1",

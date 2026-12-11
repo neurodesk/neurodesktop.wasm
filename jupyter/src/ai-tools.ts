@@ -4,7 +4,7 @@
 // object identity; build-time `REQUIRED_FEDERATED` verification in
 // `scripts/build-jupyter.mjs` ensures both providers are bundled.
 import { IAgentSettings, ISkillRegistry, IToolRegistry } from "@jupyter-ai/agent-lite";
-import { IAgentManagerFactory, IProviderRegistry } from "@jupyter-ai/jupyternaut-lite";
+import { IAgentManagerFactory, IPersonaRegistry, IProviderRegistry } from "@jupyter-ai/jupyternaut-lite";
 import type { JupyterFrontEnd, JupyterFrontEndPlugin } from "@jupyterlab/application";
 import { Widget } from "@lumino/widgets";
 import {
@@ -15,9 +15,12 @@ import {
   createBrowserLocalLanguageModel,
   formatLocalLlmStatusLabel,
   installZeroEgressFactoryGuard,
+  installZeroEgressPersonaRegistryGuard,
+  isBrowserLocalLanguageModel,
   subscribeLocalLlmStatus,
   ZERO_EGRESS_LOCAL_TOOL_NAMES,
   type GuardableAgentManagerFactory,
+  type GuardablePersonaRegistry,
 } from "./ai-local-provider.ts";
 import {
   createNeurodeskAiTools,
@@ -32,7 +35,7 @@ export const neurodeskAiToolsPlugin: JupyterFrontEndPlugin<void> = {
   id: "@neurodesk/jupyterlite-extension:ai-tools",
   description: "Registers Neurodesk neuroimaging tools, command guardrails, zero-egress local LLM provider, and skills with Jupyter AI Lite (Jupyternaut).",
   autoStart: true,
-  optional: [IToolRegistry, ISkillRegistry, IAgentSettings, IProviderRegistry, IAgentManagerFactory],
+  optional: [IToolRegistry, ISkillRegistry, IAgentSettings, IProviderRegistry, IAgentManagerFactory, IPersonaRegistry],
   activate: (
     app: JupyterFrontEnd,
     toolRegistry: IToolRegistry | null,
@@ -40,6 +43,7 @@ export const neurodeskAiToolsPlugin: JupyterFrontEndPlugin<void> = {
     agentSettings: IAgentSettings | null,
     providerRegistry: IProviderRegistry | null,
     agentManagerFactory: IAgentManagerFactory | null,
+    personaRegistry: IPersonaRegistry | null,
   ) => {
     if (toolRegistry) {
       let settingsReady = false;
@@ -102,6 +106,9 @@ export const neurodeskAiToolsPlugin: JupyterFrontEndPlugin<void> = {
           allowedToolNames: ZERO_EGRESS_LOCAL_TOOL_NAMES,
         },
       );
+      installZeroEgressPersonaRegistryGuard(
+        personaRegistry as unknown as GuardablePersonaRegistry | null,
+      );
       let mcpConnected = false;
       if (agentManagerFactory) {
         agentManagerFactory.mcpConnectionChanged.connect((_sender, connected) => {
@@ -114,16 +121,27 @@ export const neurodeskAiToolsPlugin: JupyterFrontEndPlugin<void> = {
           _mcpClients?: unknown[];
           _mcpManager?: { getMCPServers?: () => Array<{ type?: string; enabled?: boolean }> };
           _agentManagers?: Array<{
-            _agentConfig?: { providerInfo?: { id?: string } | null; tools?: Record<string, unknown> } | null;
+            _agentConfig?: {
+              model?: unknown;
+              providerInfo?: { id?: string } | null;
+              tools?: Record<string, unknown>;
+            } | null;
             _mcpTools?: Record<string, unknown>;
           }>;
         };
-        // Defense-in-depth: verify every Neurodesk Local manager's executable tool map strictly
-        // matches local IToolRegistry identity (catching any unexpected upstream rebuild path).
+        // Defense-in-depth: check EVERY manager whose model OR providerInfo touches Neurodesk Local
+        // (catching mismatches in BOTH directions and any non-local tool in the executable map).
         if (Array.isArray(internal._agentManagers)) {
           for (const mgr of internal._agentManagers) {
-            if (mgr?._agentConfig?.providerInfo?.id !== BROWSER_LOCAL_PROVIDER_ID) continue;
-            const tools = mgr._agentConfig.tools ?? {};
+            const cfg = mgr?._agentConfig;
+            if (!cfg) continue;
+            const claimsLocal = cfg.providerInfo?.id === BROWSER_LOCAL_PROVIDER_ID;
+            const isLocalModel = isBrowserLocalLanguageModel(cfg.model);
+            if (!claimsLocal && !isLocalModel) continue;
+            if (cfg.model !== undefined && claimsLocal !== isLocalModel) {
+              return true;
+            }
+            const tools = cfg.tools ?? {};
             for (const [name, impl] of Object.entries(tools)) {
               if (!ZERO_EGRESS_LOCAL_TOOL_NAMES.has(name) || impl !== toolRegistry?.get(name)) {
                 return true;

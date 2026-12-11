@@ -158,10 +158,11 @@ export function extractShellAssetUrls(html: string, pageUrl: string): string[] {
 export function extractModuleStartupDeps(
   jsSource: string,
   moduleUrl: string,
-): { staticDeps: string[]; dynamicDeps: string[] } {
+): { staticDeps: string[]; dynamicDeps: string[]; wasmDeps: string[] } {
   const base = new URL(moduleUrl);
   const staticSet = new Set<string>();
   const dynamicSet = new Set<string>();
+  const wasmSet = new Set<string>();
 
   const resolveAsset = (raw: string): string | undefined => {
     const trimmed = raw.trim();
@@ -204,7 +205,7 @@ export function extractModuleStartupDeps(
     try {
       const resolved = new URL(raw, base);
       if (resolved.origin === base.origin) {
-        staticSet.add(`${resolved.origin}${resolved.pathname}`);
+        wasmSet.add(`${resolved.origin}${resolved.pathname}`);
       }
     } catch {}
   }
@@ -228,7 +229,7 @@ export function extractModuleStartupDeps(
     }
   }
 
-  return { staticDeps: [...staticSet], dynamicDeps: [...dynamicSet] };
+  return { staticDeps: [...staticSet], dynamicDeps: [...dynamicSet], wasmDeps: [...wasmSet] };
 }
 
 const MAX_STARTUP_ASSET_AUDIT = 500;
@@ -361,6 +362,18 @@ export async function auditStartupAssetGraph(
       const deps = extractModuleStartupDeps(text, url);
       for (const dep of deps.staticDeps) enqueue(dep);
       const basename = pathname.split("/").pop() ?? "";
+      // Gate emitted WASM binaries strictly on normal boot (`!mode.noboot`) and only for
+      // chunks whose WASM is unconditionally fetched on startup (`sql-wasm-*` and `boot-*`),
+      // excluding optional GPU VirGL/Vulkan shader WASM declarations in `core-*`.
+      if (
+        !mode.noboot &&
+        (basename.startsWith("sql-wasm-") ||
+          basename === "sql-wasm.js" ||
+          basename.startsWith("boot-") ||
+          basename === "boot.js")
+      ) {
+        for (const wasmUrl of deps.wasmDeps) enqueue(wasmUrl);
+      }
       const dynPrefixes = requiredDynamicStartupPrefixes(basename, htmlEntryJs.has(url), mode);
       if (dynPrefixes.length > 0) {
         for (const dep of deps.dynamicDeps) {
