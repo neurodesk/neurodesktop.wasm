@@ -1456,7 +1456,7 @@ let nextPrivacyWriterSeq = 0;
 let lastPrivacyTimestamp = 0;
 function nextPrivacyTimestamp(): number {
   const now = Date.now();
-  // Step by 1/1024 ms (exact in IEEE-754 float64 at epoch-ms scale until year 2109) when multiple
+  // Step by 1/1024 ms (exact in IEEE-754 float64 at epoch-ms scale until year 2248) when multiple
   // writes land in the same wall millisecond, keeping bursts strictly FIFO without advancing
   // ahead of real wall time relative to other tabs!
   const next = now > lastPrivacyTimestamp ? now : lastPrivacyTimestamp + 1 / 1024;
@@ -1475,7 +1475,10 @@ function isQuotaExceededError(err: unknown): boolean {
   ) {
     return true;
   }
-  return typeof e.message === "string" && /quota/i.test(e.message);
+  // Only fall back to `/quota/i` on unnamed/generic Error objects, NEVER on explicitly named
+  // non-quota DOMExceptions such as `SecurityError` or `InvalidStateError`!
+  const isGenericName = e.name === undefined || e.name === "" || e.name === "Error";
+  return isGenericName && typeof e.message === "string" && /quota/i.test(e.message);
 }
 
 function createPrivacyWriterId(): string {
@@ -1945,6 +1948,7 @@ export class LocalChatPrivacyStore {
       return removed;
     }
     const matchingPureRemote: Array<{ key: string; raw: string }> = [];
+    const matchingShrinkableRecords: Array<{ key: string; raw: string; nextRaw: string; hasLocalData: boolean }> = [];
     for (let i = 0; i < len; i++) {
       let k: string | null;
       try {
@@ -1963,18 +1967,30 @@ export class LocalChatPrivacyStore {
         }
         continue;
       }
-      if (!k.startsWith(LOCAL_CHAT_SHARD_PREFIX)) continue;
+      if (k !== LOCAL_CHAT_HISTORY_STORAGE_KEY && !k.startsWith(LOCAL_CHAT_SHARD_PREFIX)) continue;
       try {
         const raw = storage.getItem(k);
         if (raw === null) continue;
         const parsed = this.parseShard(raw);
-        if (
-          parsed.localMessageIds.length === 0 &&
-          parsed.revokedRemoteIds.length === 0 &&
-          parsed.localChatKeys.length === 0 &&
-          parsed.remoteMessageIds.some((id) => revokedIds.has(id))
-        ) {
+        if (!parsed.remoteMessageIds.some((id) => revokedIds.has(id))) continue;
+        const hasLocalData =
+          parsed.localMessageIds.length > 0 ||
+          parsed.revokedRemoteIds.length > 0 ||
+          parsed.localChatKeys.length > 0;
+        const filteredRemote = parsed.remoteMessageIds.filter((id) => !revokedIds.has(id));
+        if (!hasLocalData && (k !== LOCAL_CHAT_HISTORY_STORAGE_KEY || filteredRemote.length === 0)) {
           matchingPureRemote.push({ key: k, raw });
+        } else {
+          // Strip revoked remote IDs in place while preserving ALL local overrides and unrelated grants.
+          // Omitting zero updatedAt and empty optional arrays guarantees the rewritten JSON is strictly shorter!
+          const compact: Record<string, unknown> = {};
+          if (parsed.updatedAt !== 0) compact.updatedAt = parsed.updatedAt;
+          if (parsed.localChatKeys.length > 0) compact.localChatKeys = parsed.localChatKeys;
+          if (parsed.localMessageIds.length > 0) compact.localMessageIds = parsed.localMessageIds;
+          if (filteredRemote.length > 0) compact.remoteMessageIds = filteredRemote;
+          if (parsed.revokedRemoteIds.length > 0) compact.revokedRemoteIds = parsed.revokedRemoteIds;
+          const nextRaw = JSON.stringify(compact);
+          matchingShrinkableRecords.push({ key: k, raw, nextRaw, hasLocalData });
         }
       } catch {
         return removed;
@@ -1989,12 +2005,33 @@ export class LocalChatPrivacyStore {
         // Ignore removal errors.
       }
     }
+    for (const s of matchingShrinkableRecords) {
+      try {
+        if (storage.getItem(s.key) !== s.raw) continue;
+        storage.setItem(s.key, s.nextRaw);
+        removed += 1;
+      } catch {
+        // If a pure-remote legacy record could not be rewritten (e.g. storage already over cap),
+        // removing it still fails closed without touching any record that holds local overrides.
+        if (!s.hasLocalData) {
+          try {
+            if (storage.getItem(s.key) === s.raw) {
+              storage.removeItem!(s.key);
+              removed += 1;
+            }
+          } catch {
+            // Ignore removal errors.
+          }
+        }
+      }
+    }
     return removed;
   }
 
   private persistRevokedShardWithQuotaRetry(): boolean {
     if (!this.storage || this.ownRevokedIds.length === 0) return true;
     let freedAny = false;
+    let sawQuotaError = false;
     const maxEvictRounds = 5;
     for (let attempt = 0; attempt <= maxEvictRounds; attempt++) {
       const res = this.persistRevokedShard();
@@ -2002,20 +2039,24 @@ export class LocalChatPrivacyStore {
         if (freedAny) this.refreshFromDisk();
         return true;
       }
-      if (!res.quotaError || attempt === maxEvictRounds) break;
+      if (!res.quotaError) break;
+      sawQuotaError = true;
+      if (attempt === maxEvictRounds) break;
       // Non-recursive: evict only zero-revocation shards (requiring zero quota) to free space for `:r:`.
       const freed = this.pruneExcessShards(undefined, undefined, 1 << attempt, true);
       if (freed > 0) freedAny = true;
       else break;
     }
-    // Zero-quota fail-closed fallback: delete any pure-remote shards (own or cross-tab) that
-    // contain revoked IDs (deletion needs zero quota), then try persisting `:r:` one final time!
-    const removedGrants = this.removeRemoteShardsContaining(new Set(this.ownRevokedIds));
-    if (removedGrants > 0) {
-      freedAny = true;
-      if (this.persistRevokedShard().ok) {
-        this.refreshFromDisk();
-        return true;
+    // Zero-quota fail-closed fallback (ONLY on quota errors — never on SecurityError!):
+    // delete/shrink shards or legacy records granting revoked IDs, then retry `:r:` one final time!
+    if (sawQuotaError) {
+      const removedGrants = this.removeRemoteShardsContaining(new Set(this.ownRevokedIds));
+      if (removedGrants > 0) {
+        freedAny = true;
+        if (this.persistRevokedShard().ok) {
+          this.refreshFromDisk();
+          return true;
+        }
       }
     }
     if (freedAny) this.refreshFromDisk();
@@ -2040,6 +2081,7 @@ export class LocalChatPrivacyStore {
     }
     let anyCorrupt = false;
     let protectedRemoteCount = 0;
+    let protectedLocalCount = 0;
     const otherRemoteShards: Array<{ key: string; raw: string; state: PersistedLocalChatShard }> = [];
     const otherLocalOnlyShards: Array<{ key: string; raw: string; state: PersistedLocalChatShard }> = [];
     let legacyState: PersistedLocalChatShard | null = null;
@@ -2051,7 +2093,11 @@ export class LocalChatPrivacyStore {
         this.failClosedDiskRead();
         return 0;
       }
-      if (!k || k === this.revokedKey || k === this.localShardKey) continue;
+      if (!k || k === this.revokedKey) continue;
+      if (k === this.localShardKey) {
+        protectedLocalCount += 1;
+        continue;
+      }
       if (protectedRemoteKey && k === protectedRemoteKey) {
         protectedRemoteCount += 1;
         continue;
@@ -2098,7 +2144,7 @@ export class LocalChatPrivacyStore {
     // (capping `:s:l-*` separately at `MAX_PERSISTED_LOCAL_SHARDS`), and under quota pressure prefer
     // evicting oldest remote shards first!
     const remoteBudgetExcess = Math.max(0, otherRemoteShards.length + protectedRemoteCount - this.maxPersistedShards);
-    const localBudgetExcess = Math.max(0, otherLocalOnlyShards.length - MAX_PERSISTED_LOCAL_SHARDS);
+    const localBudgetExcess = Math.max(0, otherLocalOnlyShards.length + protectedLocalCount - MAX_PERSISTED_LOCAL_SHARDS);
     const allCandidates = [...otherRemoteShards, ...otherLocalOnlyShards];
     if (remoteBudgetExcess === 0 && localBudgetExcess === 0 && forceEvictCount <= 0) {
       return 0;

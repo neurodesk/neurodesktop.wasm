@@ -2361,9 +2361,11 @@ test("Track 1: installZeroEgressFactoryGuard filters runtime tools and binds app
     "Revocation at full storage quota must persist across reload so fill-399 is NEVER admitted remotely",
   );
 
-  // Also test cross-tab revocation at zero remaining quota (unrelated key occupies almost all space,
-  // so `:r:` cannot fit even after pruning — zero-quota fallback removes the pure-remote grant shard!).
+  // Round 20 (Sol Round 19 P3 #2): Cross-tab revocation at locked quota genuinely exercises the
+  // `removeRemoteShardsContaining` fallback AFTER all 5 ordinary eviction rounds (1+2+4+8+16 = 31 shards)
+  // fail to fit `:r:` — keeping newer padding shard `pad-39` intact while specifically removing `z-cross-rev`!
   const zeroQuotaMap = new Map<string, string>();
+  let zeroQuotaCap = Number.POSITIVE_INFINITY;
   const zeroQuotaStorage = {
     get length() { return zeroQuotaMap.size; },
     key(index: number) { return [...zeroQuotaMap.keys()][index] ?? null; },
@@ -2373,7 +2375,7 @@ test("Track 1: installZeroEgressFactoryGuard filters runtime tools and binds app
       for (const [ek, ev] of zeroQuotaMap) {
         if (ek !== k) used += ek.length + ev.length;
       }
-      if (used + k.length + v.length > 200) {
+      if (used + k.length + v.length > zeroQuotaCap) {
         const err = new Error("QuotaExceededError: locked");
         err.name = "QuotaExceededError";
         throw err;
@@ -2383,15 +2385,26 @@ test("Track 1: installZeroEgressFactoryGuard filters runtime tools and binds app
     removeItem(k: string) { zeroQuotaMap.delete(k); },
   };
   const zTabA = new LocalChatPrivacyStore(zeroQuotaStorage);
+  // Seed 40 older padding shards before the target grant so 31 ordinary evictions NEVER reach `pad-39` or `z-cross-rev`.
+  for (let i = 0; i < 40; i++) {
+    zTabA.markRemoteMessages([`pad-${i}`]);
+  }
   zTabA.markRemoteMessages(["z-cross-rev"]);
-  // Fill remaining quota with an unrelated key so `:r:` cannot fit!
-  zeroQuotaMap.set("unrelated-filler", "x".repeat(160));
+  // Add an unrelated key larger than the entire quota cap so `:r:` cannot fit even after all 31 evictions!
+  zeroQuotaMap.set("unrelated-filler", "x".repeat(10_000));
+  zeroQuotaCap = 10_000;
   const zTabB = new LocalChatPrivacyStore(zeroQuotaStorage);
   zTabB.markLocalChat("c", ["z-cross-rev"]);
+  const zReload = new LocalChatPrivacyStore(zeroQuotaStorage);
   assert.equal(
-    new LocalChatPrivacyStore(zeroQuotaStorage).isMessageLocalOnly("c", { id: "z-cross-rev" }, () => false),
+    zReload.isMessageLocalOnly("c", { id: "z-cross-rev" }, () => false),
     true,
-    "Cross-tab revocation under locked quota must still fail closed after reload",
+    "Fallback must specifically remove the revoked grant shard after ordinary eviction rounds stop",
+  );
+  assert.equal(
+    zReload.isMessageLocalOnly("c", { id: "pad-39" }, () => false),
+    false,
+    "pad-39 must still be present, proving ordinary eviction did not reach z-cross-rev and the fallback removed it",
   );
 
   // Round 19 (Sol Round 18 P2 #1): Non-quota `setItem` error (SecurityError) MUST NOT evict any saved grant!
@@ -2585,6 +2598,126 @@ test("Track 1: installZeroEgressFactoryGuard filters runtime tools and binds app
   assert.ok(
     otherTabNow > parsedBurstTs[parsedBurstTs.length - 1],
     "Another tab writing 5ms later must have a strictly newer timestamp than the 100-write burst",
+  );
+
+  // Round 20 (Sol Round 19 P1): Full-quota revocation of a grant stored in the legacy single key
+  // MUST strip ONLY the revoked grant in place while preserving the legacy record's local overrides
+  // and unrelated remote grants!
+  const legacyQuotaMap = new Map<string, string>();
+  const legacyInit = JSON.stringify({
+    updatedAt: 1000,
+    localChatKeys: ["legacy-phi.chat"],
+    localMessageIds: ["m-leg-local-override"],
+    remoteMessageIds: ["m-leg-revoke-me", "m-leg-keep-me"],
+    revokedRemoteIds: ["m-leg-prior-rev"],
+  });
+  legacyQuotaMap.set(LOCAL_CHAT_HISTORY_STORAGE_KEY, legacyInit);
+  legacyQuotaMap.set("unrelated-fill", "x".repeat(500));
+  let legacyUsed = 0;
+  for (const [k, v] of legacyQuotaMap) legacyUsed += k.length + v.length;
+  const legacyQuotaCap = legacyUsed; // 100% saturated: ZERO bytes free for a new `:r:` shard!
+  const legacyQuotaStorage = {
+    get length() { return legacyQuotaMap.size; },
+    key(index: number) { return [...legacyQuotaMap.keys()][index] ?? null; },
+    getItem(k: string) { return legacyQuotaMap.get(k) ?? null; },
+    setItem(k: string, v: string) {
+      let used = 0;
+      for (const [ek, ev] of legacyQuotaMap) {
+        if (ek !== k) used += ek.length + ev.length;
+      }
+      if (used + k.length + v.length > legacyQuotaCap) {
+        const err = new Error("QuotaExceededError: saturated");
+        err.name = "QuotaExceededError";
+        throw err;
+      }
+      legacyQuotaMap.set(k, v);
+    },
+    removeItem(k: string) { legacyQuotaMap.delete(k); },
+  };
+  const legacyQuotaStore = new LocalChatPrivacyStore(legacyQuotaStorage);
+  assert.equal(legacyQuotaStore.isMessageLocalOnly("c", { id: "m-leg-revoke-me" }, () => false), false);
+  legacyQuotaStore.markLocalChat("c", ["m-leg-revoke-me"]);
+  const legacyQuotaReload = new LocalChatPrivacyStore(legacyQuotaStorage);
+  assert.equal(
+    legacyQuotaReload.isMessageLocalOnly("c", { id: "m-leg-revoke-me" }, () => false),
+    true,
+    "Revoked legacy grant must stay local-only across reload even at 100% saturated quota",
+  );
+  assert.equal(
+    legacyQuotaReload.isMessageLocalOnly("c", { id: "m-leg-local-override" }, () => false),
+    true,
+    "Legacy localMessageIds override must be preserved when stripping a revoked grant",
+  );
+  assert.equal(
+    legacyQuotaReload.isLocalChat("legacy-phi.chat"),
+    true,
+    "Legacy localChatKeys must be preserved when stripping a revoked grant",
+  );
+  assert.equal(
+    legacyQuotaReload.isMessageLocalOnly("c", { id: "m-leg-keep-me" }, () => false),
+    false,
+    "Unrelated legacy remote grant must remain remote-eligible after in-place shrink",
+  );
+
+  // Round 20 (Sol Round 19 P2): One-shot SecurityError during revocation (even when message mentions "quota")
+  // MUST NOT delete saved shards or drop sibling grants from a multi-ID shard, and MUST flush `:r:` on recovery!
+  const secRevMap = new Map<string, string>();
+  let secRevThrowMode: "none" | "security-quota-msg" = "none";
+  const secRevStorage = {
+    get length() { return secRevMap.size; },
+    key(index: number) { return [...secRevMap.keys()][index] ?? null; },
+    getItem(k: string) { return secRevMap.get(k) ?? null; },
+    setItem(k: string, v: string) {
+      if (secRevThrowMode === "security-quota-msg") {
+        secRevThrowMode = "none";
+        const err = new Error("Security policy blocked storage quota access");
+        err.name = "SecurityError";
+        throw err;
+      }
+      secRevMap.set(k, v);
+    },
+    removeItem(k: string) { secRevMap.delete(k); },
+  };
+  const secRevStore = new LocalChatPrivacyStore(secRevStorage);
+  secRevStore.markRemoteMessages(["m-sib-revoke", "m-sib-keep"]);
+  const secRevKeysBefore = secRevMap.size;
+  secRevThrowMode = "security-quota-msg";
+  secRevStore.markLocalChat("c", ["m-sib-revoke"]);
+  assert.equal(
+    secRevMap.size,
+    secRevKeysBefore,
+    "Named SecurityError (even with 'quota' in message) must NOT delete any saved shard during revocation",
+  );
+  assert.equal(
+    new LocalChatPrivacyStore(secRevStorage).isMessageLocalOnly("c", { id: "m-sib-keep" }, () => false),
+    false,
+    "Sibling grant in the same shard must survive a one-shot SecurityError during revocation",
+  );
+  // Once SecurityError clears, the pending revocation persists on the next write without losing m-sib-keep!
+  secRevStore.markRemoteMessages(["m-after-sec-rec"]);
+  const secRevAfter = new LocalChatPrivacyStore(secRevStorage);
+  assert.equal(secRevAfter.isMessageLocalOnly("c", { id: "m-sib-revoke" }, () => false), true);
+  assert.equal(secRevAfter.isMessageLocalOnly("c", { id: "m-sib-keep" }, () => false), false);
+
+  // Round 20 (Sol Round 19 P3 #1): 33 sequential local-only writers MUST leave at most 32 `:s:l-*` shards!
+  const localCapMap = new Map<string, string>();
+  const localCapStorage = {
+    get length() { return localCapMap.size; },
+    key(index: number) { return [...localCapMap.keys()][index] ?? null; },
+    getItem(k: string) { return localCapMap.get(k) ?? null; },
+    setItem(k: string, v: string) { localCapMap.set(k, v); },
+    removeItem(k: string) { localCapMap.delete(k); },
+  };
+  for (let i = 0; i < 33; i++) {
+    new LocalChatPrivacyStore(localCapStorage).markLocalChat(`loc-cap-${i}.chat`, [`loc-cap-m-${i}`]);
+  }
+  const localOnlyShardCount = [...localCapMap.keys()].filter((k) =>
+    k.startsWith(`${LOCAL_CHAT_HISTORY_STORAGE_KEY}:s:l-`),
+  ).length;
+  assert.equal(
+    localOnlyShardCount,
+    32,
+    "33 sequential local-only writers must be capped at exactly 32 `:s:l-*` shards (counting current writer's shard)",
   );
 });
 
