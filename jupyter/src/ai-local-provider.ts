@@ -1948,7 +1948,7 @@ export class LocalChatPrivacyStore {
       return removed;
     }
     const matchingPureRemote: Array<{ key: string; raw: string }> = [];
-    const matchingShrinkableRecords: Array<{ key: string; raw: string; nextRaw: string; hasLocalData: boolean }> = [];
+    const matchingShrinkableRecords: Array<{ key: string; raw: string; nextRaw: string }> = [];
     for (let i = 0; i < len; i++) {
       let k: string | null;
       try {
@@ -1977,20 +1977,25 @@ export class LocalChatPrivacyStore {
           parsed.localMessageIds.length > 0 ||
           parsed.revokedRemoteIds.length > 0 ||
           parsed.localChatKeys.length > 0;
-        const filteredRemote = parsed.remoteMessageIds.filter((id) => !revokedIds.has(id));
-        if (!hasLocalData && (k !== LOCAL_CHAT_HISTORY_STORAGE_KEY || filteredRemote.length === 0)) {
+        if (!hasLocalData) {
           matchingPureRemote.push({ key: k, raw });
         } else {
-          // Strip revoked remote IDs in place while preserving ALL local overrides and unrelated grants.
-          // Omitting zero updatedAt and empty optional arrays guarantees the rewritten JSON is strictly shorter!
+          // Emergency zero-quota rewrite: clear ALL `remoteMessageIds` while preserving ALL local
+          // overrides (`localChatKeys`, `localMessageIds`, `revokedRemoteIds`). Writing zero remote
+          // IDs is 100% confluent across concurrent writers (a later interleaved write can never
+          // restore another writer's removed grant), and omitting `updatedAt` whenever re-serializing
+          // it (e.g. `1e12` -> `1000000000000`) would not shrink guarantees `nextRaw.length < raw.length`!
           const compact: Record<string, unknown> = {};
-          if (parsed.updatedAt !== 0) compact.updatedAt = parsed.updatedAt;
           if (parsed.localChatKeys.length > 0) compact.localChatKeys = parsed.localChatKeys;
           if (parsed.localMessageIds.length > 0) compact.localMessageIds = parsed.localMessageIds;
-          if (filteredRemote.length > 0) compact.remoteMessageIds = filteredRemote;
           if (parsed.revokedRemoteIds.length > 0) compact.revokedRemoteIds = parsed.revokedRemoteIds;
-          const nextRaw = JSON.stringify(compact);
-          matchingShrinkableRecords.push({ key: k, raw, nextRaw, hasLocalData });
+          const withoutTs = JSON.stringify(compact);
+          let nextRaw = withoutTs;
+          if (parsed.updatedAt !== 0) {
+            const withTs = JSON.stringify({ updatedAt: parsed.updatedAt, ...compact });
+            if (withTs.length < raw.length) nextRaw = withTs;
+          }
+          matchingShrinkableRecords.push({ key: k, raw, nextRaw });
         }
       } catch {
         return removed;
@@ -2011,18 +2016,7 @@ export class LocalChatPrivacyStore {
         storage.setItem(s.key, s.nextRaw);
         removed += 1;
       } catch {
-        // If a pure-remote legacy record could not be rewritten (e.g. storage already over cap),
-        // removing it still fails closed without touching any record that holds local overrides.
-        if (!s.hasLocalData) {
-          try {
-            if (storage.getItem(s.key) === s.raw) {
-              storage.removeItem!(s.key);
-              removed += 1;
-            }
-          } catch {
-            // Ignore removal errors.
-          }
-        }
+        // Never delete a record holding local overrides if `setItem` throws (e.g. SecurityError).
       }
     }
     return removed;
@@ -2031,7 +2025,7 @@ export class LocalChatPrivacyStore {
   private persistRevokedShardWithQuotaRetry(): boolean {
     if (!this.storage || this.ownRevokedIds.length === 0) return true;
     let freedAny = false;
-    let sawQuotaError = false;
+    let lastWasQuotaError = false;
     const maxEvictRounds = 5;
     for (let attempt = 0; attempt <= maxEvictRounds; attempt++) {
       const res = this.persistRevokedShard();
@@ -2039,17 +2033,16 @@ export class LocalChatPrivacyStore {
         if (freedAny) this.refreshFromDisk();
         return true;
       }
-      if (!res.quotaError) break;
-      sawQuotaError = true;
-      if (attempt === maxEvictRounds) break;
-      // Non-recursive: evict only zero-revocation shards (requiring zero quota) to free space for `:r:`.
+      lastWasQuotaError = res.quotaError;
+      if (!res.quotaError || attempt === maxEvictRounds) break;
+      // Non-recursive: evict only pure-remote shards (requiring zero quota) to free space for `:r:`.
       const freed = this.pruneExcessShards(undefined, undefined, 1 << attempt, true);
       if (freed > 0) freedAny = true;
       else break;
     }
-    // Zero-quota fail-closed fallback (ONLY on quota errors — never on SecurityError!):
-    // delete/shrink shards or legacy records granting revoked IDs, then retry `:r:` one final time!
-    if (sawQuotaError) {
+    // Zero-quota fail-closed fallback (ONLY when the final failure was a quota error — never on SecurityError!):
+    // remove pure-remote shards or clear remote grants from local-bearing records, then retry `:r:` once!
+    if (lastWasQuotaError) {
       const removedGrants = this.removeRemoteShardsContaining(new Set(this.ownRevokedIds));
       if (removedGrants > 0) {
         freedAny = true;
@@ -2183,9 +2176,15 @@ export class LocalChatPrivacyStore {
       return colliding;
     };
 
-    // Fast path for quota recovery when freeing space FOR `:r:` (zero-revocation victims only, no recursion).
+    // Fast path for quota recovery when freeing space FOR `:r:` (pure-remote victims only, no recursion,
+    // never deleting mixed or local-only shards that carry localChatKeys/localMessageIds/revokedRemoteIds).
     if (onlyZeroRevocationVictims) {
-      const zeroRevCandidates = allCandidates.filter((v) => collidingLocalIdsFor(v).length === 0);
+      const zeroRevCandidates = otherRemoteShards.filter(
+        (v) =>
+          v.state.localMessageIds.length === 0 &&
+          v.state.revokedRemoteIds.length === 0 &&
+          v.state.localChatKeys.length === 0,
+      );
       const count = Math.min(zeroRevCandidates.length, Math.max(0, forceEvictCount));
       let removed = 0;
       for (let i = 0; i < count; i++) {

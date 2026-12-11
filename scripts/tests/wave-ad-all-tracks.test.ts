@@ -2600,15 +2600,15 @@ test("Track 1: installZeroEgressFactoryGuard filters runtime tools and binds app
     "Another tab writing 5ms later must have a strictly newer timestamp than the 100-write burst",
   );
 
-  // Round 20 (Sol Round 19 P1): Full-quota revocation of a grant stored in the legacy single key
-  // MUST strip ONLY the revoked grant in place while preserving the legacy record's local overrides
-  // and unrelated remote grants!
+  // Round 20 & 21 (Sol Round 19 P1 + Round 20 P1): Full-quota revocation of a grant stored in the legacy
+  // single key MUST clear remote grants fail-closed (confluent across concurrent writers) while preserving
+  // ALL of the legacy record's local overrides (`localChatKeys`, `localMessageIds`, `revokedRemoteIds`)!
   const legacyQuotaMap = new Map<string, string>();
   const legacyInit = JSON.stringify({
     updatedAt: 1000,
     localChatKeys: ["legacy-phi.chat"],
     localMessageIds: ["m-leg-local-override"],
-    remoteMessageIds: ["m-leg-revoke-me", "m-leg-keep-me"],
+    remoteMessageIds: ["m-leg-revoke-me", "m-leg-other"],
     revokedRemoteIds: ["m-leg-prior-rev"],
   });
   legacyQuotaMap.set(LOCAL_CHAT_HISTORY_STORAGE_KEY, legacyInit);
@@ -2646,17 +2646,22 @@ test("Track 1: installZeroEgressFactoryGuard filters runtime tools and binds app
   assert.equal(
     legacyQuotaReload.isMessageLocalOnly("c", { id: "m-leg-local-override" }, () => false),
     true,
-    "Legacy localMessageIds override must be preserved when stripping a revoked grant",
+    "Legacy localMessageIds override must be preserved when clearing remote grants",
   );
   assert.equal(
     legacyQuotaReload.isLocalChat("legacy-phi.chat"),
     true,
-    "Legacy localChatKeys must be preserved when stripping a revoked grant",
+    "Legacy localChatKeys must be preserved when clearing remote grants",
+  );
+  // Also verify prior revokedRemoteIds survived (even if another shard later grants m-leg-prior-rev):
+  legacyQuotaMap.set(
+    `${LOCAL_CHAT_HISTORY_STORAGE_KEY}:s:r-other-prior`,
+    JSON.stringify({ updatedAt: 2000, remoteMessageIds: ["m-leg-prior-rev"] }),
   );
   assert.equal(
-    legacyQuotaReload.isMessageLocalOnly("c", { id: "m-leg-keep-me" }, () => false),
-    false,
-    "Unrelated legacy remote grant must remain remote-eligible after in-place shrink",
+    new LocalChatPrivacyStore(legacyQuotaStorage).isMessageLocalOnly("c", { id: "m-leg-prior-rev" }, () => false),
+    true,
+    "Legacy revokedRemoteIds must be preserved across saturated-quota fallback",
   );
 
   // Round 20 (Sol Round 19 P2): One-shot SecurityError during revocation (even when message mentions "quota")
@@ -2718,6 +2723,182 @@ test("Track 1: installZeroEgressFactoryGuard filters runtime tools and binds app
     localOnlyShardCount,
     32,
     "33 sequential local-only writers must be capped at exactly 32 `:s:l-*` shards (counting current writer's shard)",
+  );
+
+  // Round 21 (Sol Round 20 P1): Concurrent interleaved quota recovery by TWO writers revoking different IDs
+  // from the same saturated legacy record MUST NOT restore either writer's revoked ID!
+  const concLegMap = new Map<string, string>();
+  const concLegRaw = JSON.stringify({
+    updatedAt: 1000,
+    localChatKeys: ["conc-phi.chat"],
+    localMessageIds: ["m-conc-loc"],
+    remoteMessageIds: ["m-conc-A", "m-conc-B", "m-conc-C"],
+  });
+  concLegMap.set(LOCAL_CHAT_HISTORY_STORAGE_KEY, concLegRaw);
+  concLegMap.set("filler", "x".repeat(500));
+  let concLegCap = 0;
+  for (const [k, v] of concLegMap) concLegCap += k.length + v.length;
+  let interleaveWriterB = false;
+  let writerBStore!: LocalChatPrivacyStore;
+  const concLegStorage = {
+    get length() { return concLegMap.size; },
+    key(index: number) { return [...concLegMap.keys()][index] ?? null; },
+    getItem(k: string) { return concLegMap.get(k) ?? null; },
+    setItem(k: string, v: string) {
+      // Simulate Writer B interleaving its entire rewrite right between Writer A's getItem check and setItem!
+      if (interleaveWriterB && k === LOCAL_CHAT_HISTORY_STORAGE_KEY) {
+        interleaveWriterB = false;
+        writerBStore.markLocalChat("c", ["m-conc-B"]);
+      }
+      let used = 0;
+      for (const [ek, ev] of concLegMap) {
+        if (ek !== k) used += ek.length + ev.length;
+      }
+      if (used + k.length + v.length > concLegCap) {
+        const err = new Error("QuotaExceededError");
+        err.name = "QuotaExceededError";
+        throw err;
+      }
+      concLegMap.set(k, v);
+    },
+    removeItem(k: string) { concLegMap.delete(k); },
+  };
+  const writerAStore = new LocalChatPrivacyStore(concLegStorage);
+  writerBStore = new LocalChatPrivacyStore(concLegStorage);
+  interleaveWriterB = true;
+  writerAStore.markLocalChat("c", ["m-conc-A"]);
+  const concLegReload = new LocalChatPrivacyStore(concLegStorage);
+  assert.equal(concLegReload.isMessageLocalOnly("c", { id: "m-conc-A" }, () => false), true);
+  assert.equal(concLegReload.isMessageLocalOnly("c", { id: "m-conc-B" }, () => false), true);
+  assert.equal(concLegReload.isMessageLocalOnly("c", { id: "m-conc-loc" }, () => false), true);
+  assert.equal(concLegReload.isLocalChat("conc-phi.chat"), true);
+
+  // Round 21 (Sol Round 20 P2 #1): Single mixed `:s:` shard at full quota MUST NOT be deleted whole
+  // by ordinary `:r:` quota eviction — fallback shrinks it in place preserving local overrides & prior revocations!
+  const mixedQuotaMap = new Map<string, string>();
+  mixedQuotaMap.set(
+    `${LOCAL_CHAT_HISTORY_STORAGE_KEY}:s:mixed-legacy-tab`,
+    JSON.stringify({
+      updatedAt: 1000,
+      localChatKeys: ["mixed-phi.chat"],
+      localMessageIds: ["m-mixed-loc"],
+      revokedRemoteIds: ["m-mixed-prior-rev"],
+      remoteMessageIds: ["m-mixed-rev", "m-mixed-other"],
+    }),
+  );
+  mixedQuotaMap.set("filler", "x".repeat(500));
+  let mixedQuotaCap = 0;
+  for (const [k, v] of mixedQuotaMap) mixedQuotaCap += k.length + v.length;
+  const mixedQuotaStorage = {
+    get length() { return mixedQuotaMap.size; },
+    key(index: number) { return [...mixedQuotaMap.keys()][index] ?? null; },
+    getItem(k: string) { return mixedQuotaMap.get(k) ?? null; },
+    setItem(k: string, v: string) {
+      let used = 0;
+      for (const [ek, ev] of mixedQuotaMap) {
+        if (ek !== k) used += ek.length + ev.length;
+      }
+      if (used + k.length + v.length > mixedQuotaCap) {
+        const err = new Error("QuotaExceededError");
+        err.name = "QuotaExceededError";
+        throw err;
+      }
+      mixedQuotaMap.set(k, v);
+    },
+    removeItem(k: string) { mixedQuotaMap.delete(k); },
+  };
+  const mixedQuotaStore = new LocalChatPrivacyStore(mixedQuotaStorage);
+  mixedQuotaStore.markLocalChat("c", ["m-mixed-rev"]);
+  assert.ok(
+    mixedQuotaMap.has(`${LOCAL_CHAT_HISTORY_STORAGE_KEY}:s:mixed-legacy-tab`),
+    "Mixed shard carrying local overrides must be shrunk in place, NOT deleted whole",
+  );
+  const mixedQuotaReload = new LocalChatPrivacyStore(mixedQuotaStorage);
+  assert.equal(mixedQuotaReload.isMessageLocalOnly("c", { id: "m-mixed-rev" }, () => false), true);
+  assert.equal(mixedQuotaReload.isLocalChat("mixed-phi.chat"), true);
+  assert.equal(mixedQuotaReload.isMessageLocalOnly("c", { id: "m-mixed-loc" }, () => false), true);
+  mixedQuotaMap.set(
+    `${LOCAL_CHAT_HISTORY_STORAGE_KEY}:s:r-other-mixed-prior`,
+    JSON.stringify({ updatedAt: 2000, remoteMessageIds: ["m-mixed-prior-rev"] }),
+  );
+  assert.equal(
+    new LocalChatPrivacyStore(mixedQuotaStorage).isMessageLocalOnly("c", { id: "m-mixed-prior-rev" }, () => false),
+    true,
+    "Prior revokedRemoteIds in mixed shard must survive full-quota revocation",
+  );
+
+  // Round 21 (Sol Round 20 P2 #2): Scientific-notation `updatedAt: 1e12` in a saturated legacy record
+  // MUST NOT cause rewrite growth — omitting `updatedAt` when re-serializing would grow keeps it strictly shorter!
+  const sciMap = new Map<string, string>();
+  sciMap.set(LOCAL_CHAT_HISTORY_STORAGE_KEY, '{"updatedAt":1e12,"localMessageIds":["l"],"remoteMessageIds":["a","b"]}');
+  sciMap.set("filler", "x".repeat(500));
+  let sciCap = 0;
+  for (const [k, v] of sciMap) sciCap += k.length + v.length;
+  const sciStorage = {
+    get length() { return sciMap.size; },
+    key(index: number) { return [...sciMap.keys()][index] ?? null; },
+    getItem(k: string) { return sciMap.get(k) ?? null; },
+    setItem(k: string, v: string) {
+      let used = 0;
+      for (const [ek, ev] of sciMap) {
+        if (ek !== k) used += ek.length + ev.length;
+      }
+      if (used + k.length + v.length > sciCap) {
+        const err = new Error("QuotaExceededError");
+        err.name = "QuotaExceededError";
+        throw err;
+      }
+      sciMap.set(k, v);
+    },
+    removeItem(k: string) { sciMap.delete(k); },
+  };
+  const sciStore = new LocalChatPrivacyStore(sciStorage);
+  sciStore.markLocalChat("c", ["a"]);
+  const sciReload = new LocalChatPrivacyStore(sciStorage);
+  assert.equal(
+    sciReload.isMessageLocalOnly("c", { id: "a" }, () => false),
+    true,
+    "Revoking short ID 'a' from scientific-notation 1e12 legacy record at 100% quota must succeed",
+  );
+  assert.equal(sciReload.isMessageLocalOnly("c", { id: "l" }, () => false), true);
+
+  // Round 21 (Sol Round 20 P2 #3): QuotaExceededError on attempt 0 followed by SecurityError on attempt 1
+  // MUST stop immediately without invoking the destructive fallback on remaining shards!
+  const qThenSecMap = new Map<string, string>();
+  let qThenSecStep = 0;
+  let qThenSecArmed = false;
+  const qThenSecStorage = {
+    get length() { return qThenSecMap.size; },
+    key(index: number) { return [...qThenSecMap.keys()][index] ?? null; },
+    getItem(k: string) { return qThenSecMap.get(k) ?? null; },
+    setItem(k: string, v: string) {
+      if (qThenSecArmed) {
+        qThenSecStep += 1;
+        if (qThenSecStep === 1) {
+          const err = new Error("QuotaExceededError");
+          err.name = "QuotaExceededError";
+          throw err;
+        }
+        if (qThenSecStep === 2) {
+          qThenSecArmed = false;
+          const err = new Error("SecurityError on retry");
+          err.name = "SecurityError";
+          throw err;
+        }
+      }
+      qThenSecMap.set(k, v);
+    },
+    removeItem(k: string) { qThenSecMap.delete(k); },
+  };
+  const qThenSecStore = new LocalChatPrivacyStore(qThenSecStorage);
+  qThenSecStore.markRemoteMessages(["m-qts-oldest"]);
+  qThenSecStore.markRemoteMessages(["m-qts-rev", "m-qts-sib"]);
+  qThenSecArmed = true;
+  qThenSecStore.markLocalChat("c", ["m-qts-rev"]);
+  assert.equal(
+    new LocalChatPrivacyStore(qThenSecStorage).isMessageLocalOnly("c", { id: "m-qts-sib" }, () => false),
+    false,
+    "SecurityError after an initial QuotaExceededError must NOT invoke fallback to delete the target shard's sibling grant",
   );
 });
 
