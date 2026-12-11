@@ -698,8 +698,8 @@ export function createTransformersLocalRunner(deps: TransformersRunnerDeps): Loc
 
       // Never report 100% while still in phase="loading" (small files like config.json
       // finish before multi-hundred-MB .onnx weights announce their Content-Length),
-      // and keep weight progress monotonic within a load attempt.
-      let pct = 0;
+      // and keep weight progress strictly monotonic within a load attempt.
+      let pct = bestWeightPct;
       if (hasWeight && weightTotal > 0) {
         const rawPct = Math.max(0, Math.min(99, Math.round((weightLoaded / weightTotal) * 100)));
         bestWeightPct = Math.max(bestWeightPct, rawPct);
@@ -1217,4 +1217,262 @@ export function createBrowserLocalLanguageModel(
       };
     },
   };
+}
+
+/** Structural contract for Jupyternaut `AgentManager` used by the zero-egress runtime guard. */
+export interface GuardableAgentManager {
+  selectedAgentTools?: Record<string, unknown>;
+  _agentConfig?: {
+    providerInfo?: { id?: string } | null;
+    tools?: Record<string, unknown>;
+  } | null;
+  _agent?: {
+    stream?: (args: { messages?: unknown[]; [key: string]: unknown }) => Promise<unknown>;
+  } | null;
+  _buildRuntimeTools?: (options: {
+    providerInfo?: { id?: string } | null;
+    customSettings?: unknown;
+    functionTools?: Record<string, unknown>;
+    includeProviderTools?: boolean;
+  }) => Record<string, unknown>;
+  _rebuildAgent?: () => void;
+  _handleApprovalRequest?: (
+    part: { approvalId?: string; toolCall?: { toolCallId?: string; toolName?: string } },
+    result: { approvalResponse?: { role?: string; content?: Array<{ type?: string; approvalId?: string; approved?: boolean }> } },
+  ) => Promise<void>;
+  approveToolCall?: (toolCallId: string, reason?: string) => void;
+  rejectToolCall?: (toolCallId: string, reason?: string) => void;
+  initializeAgent?: (mcpTools?: Record<string, unknown>) => Promise<void>;
+}
+
+/** Structural contract for Jupyternaut `AgentManagerFactory` used by the zero-egress runtime guard. */
+export interface GuardableAgentManagerFactory {
+  createAgent?: (...args: unknown[]) => GuardableAgentManager;
+  _agentManagers?: GuardableAgentManager[];
+}
+
+export interface ZeroEgressGuardDeps {
+  getLocalTool: (name: string) => unknown;
+  allowedToolNames?: ReadonlySet<string>;
+}
+
+const guardedAgentManagers = new WeakSet<object>();
+const guardedAgentFactories = new WeakSet<object>();
+
+/**
+ * Installs runtime zero-egress enforcement and approval-implementation binding on a
+ * Jupyternaut `AgentManager`:
+ * 1. Filters `_buildRuntimeTools` for `Neurodesk Local` so `this._agent.tools` contains ONLY
+ *    allowlisted local `IToolRegistry` implementations verified by exact object identity
+ *    (excluding all remote HTTP MCP tools, `browser_fetch`, and provider web tools).
+ * 2. Binds every pending tool approval (`toolCallId` + `approvalId`) to the exact tool
+ *    implementation reference and provider active when approval was requested: if a rebuild
+ *    replaces the tool implementation or switches providers before execution resumes, the
+ *    approval is rejected and rewritten to `approved: false` before `this._agent.stream()`.
+ */
+export function installZeroEgressAgentManagerGuard(
+  manager: GuardableAgentManager | null | undefined,
+  deps: ZeroEgressGuardDeps,
+): boolean {
+  if (!manager || typeof manager !== "object") return false;
+  if (guardedAgentManagers.has(manager)) return true;
+  if (typeof manager._buildRuntimeTools !== "function" || typeof manager._rebuildAgent !== "function") {
+    return false;
+  }
+  guardedAgentManagers.add(manager);
+
+  const allowedNames = deps.allowedToolNames ?? ZERO_EGRESS_LOCAL_TOOL_NAMES;
+  const origBuildRuntimeTools = manager._buildRuntimeTools;
+  const origRebuildAgent = manager._rebuildAgent;
+  const origHandleApprovalRequest = manager._handleApprovalRequest;
+  const origApproveToolCall = manager.approveToolCall;
+
+  interface ApprovalBinding {
+    toolName: string;
+    toolImpl: unknown;
+    providerId: string | undefined;
+  }
+  const pendingBindings = new Map<string, ApprovalBinding>();
+  const approvalIdBindings = new Map<string, ApprovalBinding>();
+
+  const matchesCurrentImplementation = (binding: ApprovalBinding): boolean => {
+    const currentProviderId = manager._agentConfig?.providerInfo?.id;
+    if (currentProviderId !== binding.providerId) return false;
+    const currentToolImpl = manager._agentConfig?.tools?.[binding.toolName];
+    return binding.toolImpl !== undefined && currentToolImpl === binding.toolImpl;
+  };
+
+  const wrapAgentStreamForApprovalBinding = (): void => {
+    const agent = manager._agent;
+    if (!agent || typeof agent.stream !== "function") return;
+    const origStream = agent.stream;
+    agent.stream = function guardedStream(
+      this: typeof agent,
+      args: { messages?: unknown[]; [key: string]: unknown },
+    ) {
+      if (approvalIdBindings.size > 0 && args && Array.isArray(args.messages)) {
+        let modified = false;
+        const nextMessages = args.messages.map((msg) => {
+          if (!msg || typeof msg !== "object") return msg;
+          const m = msg as { role?: string; content?: unknown };
+          if (m.role !== "tool" || !Array.isArray(m.content)) return msg;
+          let contentChanged = false;
+          const nextContent = m.content.map((part) => {
+            if (!part || typeof part !== "object") return part;
+            const p = part as { type?: string; approvalId?: string; approved?: boolean };
+            if (p.type === "tool-approval-response" && p.approved === true && typeof p.approvalId === "string") {
+              const binding = approvalIdBindings.get(p.approvalId);
+              if (binding && !matchesCurrentImplementation(binding)) {
+                contentChanged = true;
+                modified = true;
+                return { ...p, approved: false };
+              }
+            }
+            return part;
+          });
+          return contentChanged ? { ...m, content: nextContent } : msg;
+        });
+        if (modified) {
+          return origStream.call(this, { ...args, messages: nextMessages });
+        }
+      }
+      return origStream.call(this, args);
+    };
+  };
+
+  manager._buildRuntimeTools = function guardedBuildRuntimeTools(this: GuardableAgentManager, options) {
+    if (options?.providerInfo?.id === BROWSER_LOCAL_PROVIDER_ID) {
+      const safeTools: Record<string, unknown> = {};
+      if (options.includeProviderTools !== false) {
+        const source =
+          this.selectedAgentTools && typeof this.selectedAgentTools === "object"
+            ? this.selectedAgentTools
+            : (options.functionTools ?? {});
+        for (const [name, tool] of Object.entries(source)) {
+          if (!allowedNames.has(name)) continue;
+          const localImpl = deps.getLocalTool(name);
+          if (!localImpl || tool !== localImpl) continue;
+          safeTools[name] = tool;
+        }
+      }
+      return safeTools;
+    }
+    return origBuildRuntimeTools.call(this, options);
+  };
+
+  manager._rebuildAgent = function guardedRebuildAgent(this: GuardableAgentManager) {
+    origRebuildAgent.call(this);
+    wrapAgentStreamForApprovalBinding();
+    if (pendingBindings.size > 0 && typeof this.rejectToolCall === "function") {
+      for (const [toolCallId, binding] of [...pendingBindings.entries()]) {
+        if (!matchesCurrentImplementation(binding)) {
+          pendingBindings.delete(toolCallId);
+          this.rejectToolCall(toolCallId, "Tool implementation or provider changed while approval was pending.");
+        }
+      }
+    }
+  };
+
+  if (typeof origApproveToolCall === "function") {
+    manager.approveToolCall = function guardedApproveToolCall(
+      this: GuardableAgentManager,
+      toolCallId: string,
+      reason?: string,
+    ) {
+      const binding = pendingBindings.get(toolCallId);
+      if (binding && !matchesCurrentImplementation(binding)) {
+        pendingBindings.delete(toolCallId);
+        this.rejectToolCall?.(toolCallId, "Tool implementation or provider changed while approval was pending.");
+        return;
+      }
+      return origApproveToolCall.call(this, toolCallId, reason);
+    };
+  }
+
+  if (typeof origHandleApprovalRequest === "function") {
+    manager._handleApprovalRequest = async function guardedHandleApprovalRequest(
+      this: GuardableAgentManager,
+      part,
+      result,
+    ) {
+      const toolCallId = part?.toolCall?.toolCallId;
+      const toolName = part?.toolCall?.toolName;
+      const approvalId = part?.approvalId;
+      const binding: ApprovalBinding | undefined =
+        typeof toolName === "string"
+          ? {
+              toolName,
+              toolImpl: this._agentConfig?.tools?.[toolName],
+              providerId: this._agentConfig?.providerInfo?.id,
+            }
+          : undefined;
+      if (binding && typeof toolCallId === "string") {
+        pendingBindings.set(toolCallId, binding);
+      }
+      if (binding && typeof approvalId === "string") {
+        approvalIdBindings.set(approvalId, binding);
+        if (approvalIdBindings.size > 64) {
+          const oldest = approvalIdBindings.keys().next().value;
+          if (typeof oldest === "string") approvalIdBindings.delete(oldest);
+        }
+      }
+      try {
+        await origHandleApprovalRequest.call(this, part, result);
+        if (binding && !matchesCurrentImplementation(binding) && Array.isArray(result?.approvalResponse?.content)) {
+          for (const entry of result.approvalResponse.content) {
+            if (entry && entry.type === "tool-approval-response" && entry.approvalId === approvalId) {
+              entry.approved = false;
+            }
+          }
+        }
+      } finally {
+        if (typeof toolCallId === "string") {
+          pendingBindings.delete(toolCallId);
+        }
+      }
+    };
+  }
+
+  wrapAgentStreamForApprovalBinding();
+  return true;
+}
+
+/**
+ * Installs zero-egress runtime tool filtering and approval binding across all existing
+ * and future `AgentManager` instances created by `IAgentManagerFactory`.
+ */
+export function installZeroEgressFactoryGuard(
+  factory: GuardableAgentManagerFactory | null | undefined,
+  deps: ZeroEgressGuardDeps,
+): boolean {
+  if (!factory || typeof factory !== "object" || typeof factory.createAgent !== "function") {
+    return false;
+  }
+  if (guardedAgentFactories.has(factory)) return true;
+  guardedAgentFactories.add(factory);
+
+  const origCreateAgent = factory.createAgent;
+  factory.createAgent = function guardedCreateAgent(this: GuardableAgentManagerFactory, ...args: unknown[]) {
+    const manager = origCreateAgent.apply(this, args);
+    installZeroEgressAgentManagerGuard(manager, deps);
+    return manager;
+  };
+
+  if (Array.isArray(factory._agentManagers)) {
+    for (const manager of factory._agentManagers) {
+      const ok = installZeroEgressAgentManagerGuard(manager, deps);
+      if (ok && manager._agentConfig?.providerInfo?.id === BROWSER_LOCAL_PROVIDER_ID) {
+        if (manager._agentConfig.tools) {
+          manager._agentConfig.tools = manager._buildRuntimeTools?.({
+            providerInfo: manager._agentConfig.providerInfo,
+            functionTools: manager._agentConfig.tools,
+            includeProviderTools: true,
+          });
+          manager._rebuildAgent?.();
+        }
+        void manager.initializeAgent?.();
+      }
+    }
+  }
+  return true;
 }

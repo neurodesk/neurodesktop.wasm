@@ -14,8 +14,10 @@ import {
   BROWSER_LOCAL_PROVIDER_NAME,
   createBrowserLocalLanguageModel,
   formatLocalLlmStatusLabel,
+  installZeroEgressFactoryGuard,
   subscribeLocalLlmStatus,
   ZERO_EGRESS_LOCAL_TOOL_NAMES,
+  type GuardableAgentManagerFactory,
 } from "./ai-local-provider.ts";
 import {
   createNeurodeskAiTools,
@@ -93,31 +95,48 @@ export const neurodeskAiToolsPlugin: JupyterFrontEndPlugin<void> = {
       skillRegistry.registerSkill(NEURODESK_AI_SKILL);
     }
     if (providerRegistry && !providerRegistry.getProviderInfo(BROWSER_LOCAL_PROVIDER_ID)) {
+      const factoryGuarded = installZeroEgressFactoryGuard(
+        agentManagerFactory as unknown as GuardableAgentManagerFactory | null,
+        {
+          getLocalTool: (name) => toolRegistry?.get(name) ?? undefined,
+          allowedToolNames: ZERO_EGRESS_LOCAL_TOOL_NAMES,
+        },
+      );
       let mcpConnected = false;
       if (agentManagerFactory) {
         agentManagerFactory.mcpConnectionChanged.connect((_sender, connected) => {
           mcpConnected = Boolean(connected);
         });
       }
-      const hasActiveOrConfiguredHttpMcp = (): boolean => {
-        if (!agentManagerFactory) return true;
-        if (mcpConnected) return true;
+      const hasUnguardedMcpRisk = (): boolean => {
+        if (!agentManagerFactory || !factoryGuarded) return true;
         const internal = agentManagerFactory as unknown as {
           _mcpClients?: unknown[];
           _mcpManager?: { getMCPServers?: () => Array<{ type?: string; enabled?: boolean }> };
-          _agentManagers?: Array<{ _mcpTools?: Record<string, unknown> }>;
+          _agentManagers?: Array<{
+            _agentConfig?: { providerInfo?: { id?: string } | null; tools?: Record<string, unknown> } | null;
+            _mcpTools?: Record<string, unknown>;
+          }>;
         };
-        if (Array.isArray(internal._mcpClients) && internal._mcpClients.length > 0) return true;
-        const servers = internal._mcpManager?.getMCPServers?.();
-        if (Array.isArray(servers) && servers.some((s) => s?.type === "http" && s.enabled !== false)) {
+        // Defense-in-depth: verify every Neurodesk Local manager's executable tool map strictly
+        // matches local IToolRegistry identity (catching any unexpected upstream rebuild path).
+        if (Array.isArray(internal._agentManagers)) {
+          for (const mgr of internal._agentManagers) {
+            if (mgr?._agentConfig?.providerInfo?.id !== BROWSER_LOCAL_PROVIDER_ID) continue;
+            const tools = mgr._agentConfig.tools ?? {};
+            for (const [name, impl] of Object.entries(tools)) {
+              if (!ZERO_EGRESS_LOCAL_TOOL_NAMES.has(name) || impl !== toolRegistry?.get(name)) {
+                return true;
+              }
+            }
+          }
+        }
+        // If any HTTP MCP server is active/configured and we somehow lack toolRegistry identity, fail closed.
+        if (!toolRegistry && (mcpConnected || (Array.isArray(internal._mcpClients) && internal._mcpClients.length > 0))) {
           return true;
         }
-        if (
-          Array.isArray(internal._agentManagers) &&
-          internal._agentManagers.some(
-            (m) => m && m._mcpTools && typeof m._mcpTools === "object" && Object.keys(m._mcpTools).length > 0,
-          )
-        ) {
+        const servers = internal._mcpManager?.getMCPServers?.();
+        if (!toolRegistry && Array.isArray(servers) && servers.some((s) => s?.type === "http" && s.enabled !== false)) {
           return true;
         }
         return false;
@@ -168,11 +187,11 @@ export const neurodeskAiToolsPlugin: JupyterFrontEndPlugin<void> = {
               }
               return true;
             },
-            // 3. Zero-network fail-closed MCP shadowing guard: if any remote HTTP MCP server
-            //    is configured or connected (which Jupyternaut merges on top of local tools by name),
-            //    suspend tool calling on the zero-egress local provider without making any HTTP request.
+            // 3. Defense-in-depth fail-closed guard complementing the runtime AgentManager filter:
+            //    if the factory guard could not attach or any Neurodesk Local manager contains a
+            //    tool that does not match local IToolRegistry identity, expose zero tools.
             getBlockedRemoteToolNames: async () =>
-              hasActiveOrConfiguredHttpMcp() ? ZERO_EGRESS_LOCAL_TOOL_NAMES : new Set<string>(),
+              hasUnguardedMcpRisk() ? ZERO_EGRESS_LOCAL_TOOL_NAMES : new Set<string>(),
           }) as ReturnType<IProviderRegistry["createChatModel"]> & object,
       });
 

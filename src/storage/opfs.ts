@@ -105,6 +105,18 @@ export class OpfsPersistence {
     return this.session.lastError;
   }
 
+  hasPendingWrites(): boolean {
+    return (
+      this.session.flushing ||
+      this.session.opInFlightCount > 0 ||
+      this.session.dirtyPaths.size > 0 ||
+      this.session.removedPaths.size > 0 ||
+      this.session.metaDirty ||
+      Boolean(this.session.flushTimer) ||
+      this.session.retryAttempt > 0
+    );
+  }
+
   private setState(next: OpfsState, errorMsg?: string): void {
     this.session.state = next;
     this.session.lastError = errorMsg;

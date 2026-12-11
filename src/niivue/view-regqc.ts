@@ -189,8 +189,17 @@ export function applyRenderOnlyOverlayTextureMask(
 
   const drawFb = gl.createFramebuffer();
   if (!drawFb) return false;
-  const readFb = savedUnderlayTex && typeof gl.blitFramebuffer === "function" ? gl.createFramebuffer() : null;
-  const useBlit = Boolean(readFb && savedUnderlayTex);
+  const wantsBlit = savedUnderlayTex !== null;
+  if (wantsBlit && typeof gl.blitFramebuffer !== "function") {
+    gl.deleteFramebuffer(drawFb);
+    return false;
+  }
+  const readFb = wantsBlit ? gl.createFramebuffer() : null;
+  if (wantsBlit && !readFb) {
+    gl.deleteFramebuffer(drawFb);
+    return false;
+  }
+  const useBlit = Boolean(wantsBlit && readFb && savedUnderlayTex);
 
   const prevDrawFb = gl.getParameter(gl.DRAW_FRAMEBUFFER_BINDING ?? gl.FRAMEBUFFER_BINDING) as WebGLFramebuffer | null;
   const prevReadFb = useBlit
@@ -345,7 +354,11 @@ export function createRegQcSection(deps: RegQcSectionDeps) {
       }
       try {
         const res = origRefreshLayers.call(this, overlayItem, layer);
-        applyRenderOnlyOverlayTextureMask(nv, activeMode, { wipeFraction, checkerTiles }, savedUnderlay);
+        // For layer >= 2, only apply the mask if we captured the underlay snapshot;
+        // otherwise leave the composited blend intact rather than erasing underlying overlays.
+        if (layer === 1 || savedUnderlay) {
+          applyRenderOnlyOverlayTextureMask(nv, activeMode, { wipeFraction, checkerTiles }, savedUnderlay);
+        }
         return res;
       } finally {
         if (savedUnderlay && internal.gl) {

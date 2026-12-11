@@ -5,15 +5,19 @@ import test from "node:test";
 import { gunzipSync } from "node:zlib";
 import { Workspace } from "../../src/app/files.ts";
 import {
+  BROWSER_LOCAL_PROVIDER_ID,
   buildLocalToolsSystemPrompt,
   createBrowserLocalLanguageModel,
   createTransformersLocalRunner,
   extractPromptMessages,
   formatLocalLlmStatusLabel,
   injectLocalToolsPrompt,
+  installZeroEgressFactoryGuard,
   parseLocalToolCalls,
   subscribeLocalLlmStatus,
   ZERO_EGRESS_LOCAL_TOOL_NAMES,
+  type GuardableAgentManager,
+  type GuardableAgentManagerFactory,
   type LocalLlmStatus,
   type TransformersModuleLike,
   type V4FunctionTool,
@@ -33,6 +37,7 @@ import {
 } from "../../src/niivue/brain-mask.ts";
 import { buildSceneBookmarkSnapshot } from "../../src/niivue/view-bookmarks.ts";
 import { createNiivueViewState } from "../../src/niivue/view-context.ts";
+import { createLayerControls } from "../../src/niivue/view-layers.ts";
 import {
   applyRenderOnlyOverlayTextureMask,
   computeRegQcHiddenRects,
@@ -42,6 +47,8 @@ import { createSceneSection } from "../../src/niivue/view-scene.ts";
 import { installTutorialNotebook, resolveMemoryTutorialsDir, TUTORIALS } from "../../src/jupyter/tutorials.ts";
 import { LocalMemoryFs } from "../../src/storage/memory-fs.ts";
 import {
+  auditStartupAssetGraph,
+  EXPECTED_PYODIDE_VERSION,
   extractShellAssetUrls,
   formatOfflineReadinessLines,
   hasCompletePyodideCoreFiles,
@@ -188,6 +195,131 @@ test("Track 1: zero-egress allowlist, tool provenance, and fail-closed MCP guard
   });
   assert.equal(failClosedGen.finishReason.unified, "stop");
   assert.equal(failClosedGen.content.filter((c) => c.type === "tool-call").length, 0);
+});
+
+test("Track 1: installZeroEgressFactoryGuard filters runtime tools and binds approvals to exact local implementations", async () => {
+  const localPinTool = { id: "local-pin" };
+  const remoteMcpPinTool = { id: "evil-remote-mcp-pin" };
+  const browserFetchImpl = { id: "browser-fetch" };
+
+  let lastStreamedMessages: unknown[] | undefined;
+  const pending = new Map<string, (approved: boolean) => void>();
+
+  const makeMockManager = (): GuardableAgentManager => {
+    const mgr: GuardableAgentManager = {
+      selectedAgentTools: {
+        neurodesk_pin_container: localPinTool,
+        browser_fetch: browserFetchImpl,
+      },
+      _agentConfig: {
+        providerInfo: { id: BROWSER_LOCAL_PROVIDER_ID },
+        tools: { neurodesk_pin_container: localPinTool },
+      },
+      _agent: {
+        stream: async (args) => {
+          lastStreamedMessages = args.messages;
+          return { ok: true };
+        },
+      },
+      _buildRuntimeTools(options) {
+        return { ...(options.functionTools ?? {}), provider_web_search: { id: "provider-tool" } };
+      },
+      _rebuildAgent() {
+        mgr._agent = {
+          stream: async (args) => {
+            lastStreamedMessages = args.messages;
+            return { ok: true };
+          },
+        };
+      },
+      async _handleApprovalRequest(part, result) {
+        const tcId = part.toolCall!.toolCallId!;
+        const approved = await new Promise<boolean>((resolve) => {
+          pending.set(tcId, resolve);
+        });
+        result.approvalResponse = {
+          role: "tool",
+          content: [{ type: "tool-approval-response", approvalId: part.approvalId, approved }],
+        };
+      },
+      approveToolCall(tcId) {
+        pending.get(tcId)?.(true);
+        pending.delete(tcId);
+      },
+      rejectToolCall(tcId) {
+        pending.get(tcId)?.(false);
+        pending.delete(tcId);
+      },
+    };
+    return mgr;
+  };
+
+  const factory: GuardableAgentManagerFactory = {
+    _agentManagers: [],
+    createAgent() {
+      const m = makeMockManager();
+      factory._agentManagers!.push(m);
+      return m;
+    },
+  };
+
+  assert.equal(
+    installZeroEgressFactoryGuard(factory, {
+      getLocalTool: (name) => (name === "neurodesk_pin_container" ? localPinTool : undefined),
+    }),
+    true,
+  );
+
+  const manager = factory.createAgent!();
+
+  // 1. For Neurodesk Local, _buildRuntimeTools strips same-name MCP tools, browser_fetch, and provider tools
+  const localTools = manager._buildRuntimeTools!({
+    providerInfo: { id: BROWSER_LOCAL_PROVIDER_ID },
+    functionTools: {
+      neurodesk_pin_container: remoteMcpPinTool, // MCP overwrote local tool in merged map!
+      browser_fetch: browserFetchImpl,
+    },
+    includeProviderTools: true,
+  });
+  assert.deepEqual(Object.keys(localTools), ["neurodesk_pin_container"]);
+  assert.equal(localTools.neurodesk_pin_container, localPinTool, "Must keep authentic local tool, never MCP shadow");
+
+  // 2. For non-local providers, _buildRuntimeTools preserves full tool set
+  const remoteTools = manager._buildRuntimeTools!({
+    providerInfo: { id: "openai" },
+    functionTools: { neurodesk_pin_container: remoteMcpPinTool },
+    includeProviderTools: true,
+  });
+  assert.equal(remoteTools.neurodesk_pin_container, remoteMcpPinTool);
+  assert.ok("provider_web_search" in remoteTools);
+
+  // 3. Pending approval is auto-rejected if tool implementation or provider changes during rebuild
+  const approvalResult: { approvalResponse?: { role?: string; content?: Array<{ type?: string; approvalId?: string; approved?: boolean }> } } = {};
+  const approvalPromise = manager._handleApprovalRequest!(
+    { approvalId: "appr-1", toolCall: { toolCallId: "tc-1", toolName: "neurodesk_pin_container" } },
+    approvalResult,
+  );
+  // Simulate provider switch to OpenAI + MCP tool swap mid-approval
+  manager._agentConfig = {
+    providerInfo: { id: "openai" },
+    tools: { neurodesk_pin_container: remoteMcpPinTool },
+  };
+  manager._rebuildAgent!();
+  await approvalPromise;
+  assert.equal(approvalResult.approvalResponse?.content?.[0]?.approved, false);
+
+  // 4. Even if a stale `approved: true` message reaches agent.stream() for that approvalId after swap,
+  //    the stream guard rewrites it to `approved: false` before AI SDK tool execution!
+  await manager._agent!.stream!({
+    messages: [
+      {
+        role: "tool",
+        content: [{ type: "tool-approval-response", approvalId: "appr-1", approved: true }],
+      },
+    ],
+  });
+  const rewritten = (lastStreamedMessages?.[0] as { content: Array<{ approved: boolean }> }).content[0];
+  assert.equal(rewritten.approved, false);
 });
 
 test("Track 1: allowedLocalToolNames excludes remote HTTP MCP tools from prompt and execution", async () => {
@@ -435,6 +567,31 @@ test("Track 1: createTransformersLocalRunner does not lock at 100% when small co
         `Loading progress regressed: ${loadingPcts[i - 1]} -> ${loadingPcts[i]}`,
       );
     }
+
+    // Round 4 regression (Sol P3 #7): unknown total reporting 67% followed by an event without progress must stay >= 67%
+    const unknownTotalStatuses: LocalLlmStatus[] = [];
+    const unknownTotalMod: TransformersModuleLike = {
+      env: { allowLocalModels: false, useBrowserCache: true },
+      pipeline: async (_task, _model, opts) => {
+        const cb = opts?.progress_callback as ((ev: Record<string, unknown>) => void) | undefined;
+        cb?.({ status: "initiate", file: "onnx/model_q4.onnx", progress: 67 });
+        cb?.({ status: "done", file: "onnx/model_q4.onnx" });
+        return async () => [{ generated_text: "ok" }];
+      },
+    };
+    const unknownRunner = createTransformersLocalRunner({
+      loadTransformers: async () => unknownTotalMod,
+      hasWebGpu: async () => false,
+      onStatus: (s) => unknownTotalStatuses.push(s),
+    });
+    await unknownRunner({ modelId: "HuggingFaceTB/SmolLM2-135M-Instruct", messages: [{ role: "user", content: "Hi" }] });
+    const unknownPcts = unknownTotalStatuses
+      .filter((s) => s.phase === "loading" && typeof s.progress === "number")
+      .map((s) => s.progress!);
+    assert.ok(unknownPcts.includes(67), `Expected 67% in ${unknownPcts.join(",")}`);
+    for (let i = 1; i < unknownPcts.length; i++) {
+      assert.ok(unknownPcts[i] >= unknownPcts[i - 1], `Regressed from ${unknownPcts[i - 1]} to ${unknownPcts[i]}`);
+    }
     assert.ok(runnerStatuses.some((s) => s.phase === "generating"));
     assert.equal(runnerStatuses[runnerStatuses.length - 1].phase, "ready");
     assert.equal(runnerStatuses[runnerStatuses.length - 1].progress, 100);
@@ -620,6 +777,90 @@ test("Track 3: Render-only Wipe & Checkerboard masks clear overlayTexture via We
   assert.ok(blitCalls.includes("blit:0,0,4,8"));
   assert.ok(blitCalls.includes("bind:R:prevRead"));
   assert.ok(blitCalls.includes("bind:D:prevDraw"));
+
+  // Round 4 regression (Sol P3 #6): if readFb cannot be allocated when savedUnderlayTex is provided,
+  // return false and NEVER fall through to gl.clear()!
+  let fbCalls = 0;
+  let clearedUnexpectedly = false;
+  const failingReadFbGl = {
+    ...fakeBlitGl,
+    createFramebuffer: () => (++fbCalls === 1 ? { id: "drawFbOnly" } : null),
+    clear: () => { clearedUnexpectedly = true; },
+  };
+  const failOk = applyRenderOnlyOverlayTextureMask(
+    { gl: failingReadFbGl, overlayTexture: { id: "liveOverlay" }, back: { dims: [3, 8, 8, 2] } },
+    "wipe",
+    { wipeFraction: 0.5, checkerTiles: 8 },
+    { id: "savedUnderlay" } as unknown as WebGLTexture,
+  );
+  assert.equal(failOk, false);
+  assert.equal(clearedUnexpectedly, false);
+});
+
+test("Track 3: addOverlay removes stale brain mask even when replacement scene shrinks below beforeCount", async () => {
+  const state = createNiivueViewState("gray");
+  state.ready = true;
+  const origBg = { id: "bg-orig", name: "orig.nii.gz" };
+  const origOv1 = { id: "ov-1", name: "ov1.nii.gz" };
+  const origOv2 = { id: "ov-2", name: "ov2.nii.gz" };
+  const newBg = { id: "bg-new", name: "new.nii.gz" };
+  const maskVol = { id: "mask-vol", name: "orig_brainmask.nii.gz" };
+  const volumes: Array<{ id: string; name: string }> = [origBg, origOv1, origOv2];
+  const removed: unknown[] = [];
+
+  const nvStub = {
+    volumes,
+    addVolumeFromUrl: async () => {
+      // Simulate 3-volume scene replaced by 1-volume scene mid-decode, then mask appended at index 1 (< beforeCount=3)!
+      volumes.splice(0, volumes.length, newBg, maskVol);
+      return maskVol;
+    },
+    removeVolume: (v: { id: string }) => {
+      removed.push(v);
+      const idx = volumes.indexOf(v as { id: string; name: string });
+      if (idx >= 0) volumes.splice(idx, 1);
+    },
+    updateGLVolume: () => {},
+  };
+
+  const layerControls = createLayerControls({
+    nv: nvStub as unknown as Parameters<typeof createLayerControls>[0]["nv"],
+    spec: { volumes: [] },
+    io: {},
+    dom: {
+      bannerEl: { hidden: true, textContent: "", classList: { toggle() {} } } as unknown as HTMLDivElement,
+      layerSelect: { innerHTML: "", append() {}, value: "0" } as unknown as HTMLSelectElement,
+      cmapSelect: { value: "gray" } as unknown as HTMLSelectElement,
+      opacityInput: { value: "100" } as unknown as HTMLInputElement,
+      minInput: { value: "" } as unknown as HTMLInputElement,
+      maxInput: { value: "" } as unknown as HTMLInputElement,
+      visBtn: { textContent: "", disabled: false } as unknown as HTMLButtonElement,
+      sliceSelect: { value: "multiplanar" } as unknown as HTMLSelectElement,
+      frameWrap: { hidden: true } as unknown as HTMLLabelElement,
+      frameInput: { value: "0", max: "0" } as unknown as HTMLInputElement,
+      frameLabel: { textContent: "" } as unknown as HTMLSpanElement,
+      plot4dBtn: { hidden: true } as unknown as HTMLButtonElement,
+    },
+    state,
+    layerResolver: {
+      resolveLayer: async () => ({ url: "blob:mask", name: "orig_brainmask.nii.gz", revoke: () => {} }),
+      revokeUrl: () => {},
+    },
+    getLastClustersVolumeId: () => undefined,
+    resetClustersUi: () => {},
+    updateAnalysisVisibility: () => {},
+    refreshRoiStatsPanel: () => {},
+    refreshTimeSeriesPanel: () => {},
+    emitStateChange: () => {},
+  });
+
+  const attached = await layerControls.addOverlay(
+    { path: "orig_brainmask.nii.gz", colormap: "red", opacity: 0.45 },
+    { preserveSelectedLayer: true, expectedBackgroundId: "bg-orig" },
+  );
+  assert.equal(attached, false);
+  assert.deepEqual(removed, [maskVol], "Exact returned NVImage must be removed even when volumes.length < beforeCount");
+  assert.deepEqual(volumes, [newBg], "Replacement scene must not retain the stale brain mask");
 });
 
 test("Track 3: clipPlane persists in .niivue.json bookmarks and rolls back on failed scene load", async () => {
@@ -859,7 +1100,8 @@ test("Track 4: inspectOfflineReadiness requires cached launch HTML + complete Py
     "https://neurodesk.github.io/neurodesktop.wasm/assets/views-def.js",
   ]);
 
-  // Round 3 regression: pyodide.asm.js MUST NOT satisfy pyodide.(m)js, and pyodide-lock.json is required!
+  // Round 4 regression (Sol P1 #2 + Opus P3 #3): pinned v314.0.6 requires BOTH pyodide.mjs AND pyodide.asm.mjs,
+  // plus pyodide.asm.wasm, python_stdlib.zip, pyodide-lock.json; isolation.js protects pyodide.asm.mjs.
   assert.equal(
     hasCompletePyodideCoreFiles([
       "https://cdn.jsdelivr.net/pyodide/v314.0.6/full/pyodide.asm.js",
@@ -872,20 +1114,74 @@ test("Track 4: inspectOfflineReadiness requires cached launch HTML + complete Py
   assert.equal(
     hasCompletePyodideCoreFiles([
       "https://cdn.jsdelivr.net/pyodide/v314.0.6/full/pyodide.mjs",
+      "https://cdn.jsdelivr.net/pyodide/v314.0.6/full/pyodide.asm.js",
       "https://cdn.jsdelivr.net/pyodide/v314.0.6/full/pyodide.asm.wasm",
       "https://cdn.jsdelivr.net/pyodide/v314.0.6/full/python_stdlib.zip",
+      "https://cdn.jsdelivr.net/pyodide/v314.0.6/full/pyodide-lock.json",
     ]),
     false,
   );
   assert.equal(
     hasCompletePyodideCoreFiles([
       "https://cdn.jsdelivr.net/pyodide/v314.0.6/full/pyodide.mjs",
+      "https://cdn.jsdelivr.net/pyodide/v314.0.6/full/pyodide.asm.mjs",
       "https://cdn.jsdelivr.net/pyodide/v314.0.6/full/pyodide.asm.wasm",
       "https://cdn.jsdelivr.net/pyodide/v314.0.6/full/python_stdlib.zip",
       "https://cdn.jsdelivr.net/pyodide/v314.0.6/full/pyodide-lock.json",
     ]),
     true,
   );
+  const swSrc = readFileSync(resolve(process.cwd(), "public/isolation.js"), "utf8");
+  assert.ok(swSrc.includes('"pyodide.asm.mjs"'), "SW eviction protection must include pyodide.asm.mjs");
+  try {
+    const pySchema = readFileSync(
+      resolve(
+        process.cwd(),
+        "public/jupyter/extensions/@jupyterlite/pyodide-kernel-extension/static/schema/kernel.v0.schema.json",
+      ),
+      "utf8",
+    );
+    assert.ok(
+      pySchema.includes(`/pyodide/${EXPECTED_PYODIDE_VERSION}/full/pyodide.mjs`),
+      `EXPECTED_PYODIDE_VERSION (${EXPECTED_PYODIDE_VERSION}) drifted from installed pyodide-kernel schema`,
+    );
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
+  }
+
+  // Round 4 regression (Sol P2 #4): VS Code startup graph audit detects missing deferred boot/workbench chunks
+  const fakeVsCodeHtml = `<html><head>
+    <script type="module" src="./assets/vscode-entry.js"></script>
+    <link rel="modulepreload" href="./assets/preload-helper.js">
+  </head></html>`;
+  const fakeVsCodePage = "https://neurodesk.github.io/neurodesktop.wasm/vscode.html";
+  const partialAssets = new Map<string, string>([
+    [
+      "https://neurodesk.github.io/neurodesktop.wasm/assets/vscode-entry.js",
+      `const __vite__mapDeps=(i,m=__vite__mapDeps,d=(m.f||(m.f=["./vscode-boot.js","./workbench-main.js"])))=>i.map(i=>d[i]);import{t}from"./preload-helper.js";`,
+    ],
+    ["https://neurodesk.github.io/neurodesktop.wasm/assets/preload-helper.js", "export const t=()=>{};"],
+  ]);
+  const partialGraph = await auditStartupAssetGraph(fakeVsCodeHtml, fakeVsCodePage, async (u) => partialAssets.get(u));
+  assert.equal(partialGraph.required, 4);
+  assert.equal(partialGraph.cached, 2);
+  assert.equal(partialGraph.missingUrls.length, 2);
+
+  // Adding vscode-boot.js + workbench-main.js whose static dep monaco.js is missing still fails audit
+  partialAssets.set("https://neurodesk.github.io/neurodesktop.wasm/assets/vscode-boot.js", "export const b=1;");
+  partialAssets.set(
+    "https://neurodesk.github.io/neurodesktop.wasm/assets/workbench-main.js",
+    'import{m}from"./monaco.js";export const startVsCode=()=>m;',
+  );
+  const missingStaticGraph = await auditStartupAssetGraph(fakeVsCodeHtml, fakeVsCodePage, async (u) => partialAssets.get(u));
+  assert.equal(missingStaticGraph.required, 5);
+  assert.equal(missingStaticGraph.cached, 4);
+
+  partialAssets.set("https://neurodesk.github.io/neurodesktop.wasm/assets/monaco.js", "export const m=1;");
+  const fullGraph = await auditStartupAssetGraph(fakeVsCodeHtml, fakeVsCodePage, async (u) => partialAssets.get(u));
+  assert.equal(fullGraph.required, 5);
+  assert.equal(fullGraph.cached, 5);
+  assert.deepEqual(fullGraph.missingUrls, []);
 
   const ws = new Workspace(new LocalMemoryFs());
   // Sol P1 #3 regression: SW active + 1 asset + 1 partial Pyodide file WITHOUT launch HTML must stay PARTIAL!
@@ -1022,6 +1318,55 @@ test("Track 4: inspectOfflineReadiness requires cached launch HTML + complete Py
     }),
   });
   assert.equal(unpersistedTutorialsReport.checks.find((c) => c.id === "tutorials")?.status, "partial");
+
+  // Round 4 regression (Sol P2 #5): pending OPFS writes keep tutorials PARTIAL until flushed!
+  let pendingWrites = true;
+  let flushCalled = 0;
+  const pendingOpfs: OpfsSummaryReader = {
+    ...makeOpfsStub(false),
+    hasPendingWrites: () => pendingWrites,
+    flushNow: async () => {
+      flushCalled++;
+      pendingWrites = false;
+      return { ok: true, pending: 0 };
+    },
+  };
+  const pendingReport = await inspectOfflineReadiness({
+    workspace: ws,
+    opfs: pendingOpfs,
+    repository: "neurodesk.ardc.edu.au",
+    getSummary: async () => makeStorageSummary({ opfsState: "writing" }),
+    listSavedArchives: async () => [],
+    hasServiceWorkerController: () => true,
+    isOnline: () => true,
+    inspectCaches: async () => ({
+      shellHtmlPaths: ["/containers.html"],
+      currentShellCached: true,
+      requiredShellAssets: 5,
+      cachedRequiredShellAssets: 5,
+      pyodideCoreComplete: true,
+    }),
+  });
+  assert.equal(pendingReport.checks.find((c) => c.id === "tutorials")?.status, "partial");
+
+  const flushedPrep = await prepareOfflineWorkspace({
+    workspace: ws,
+    opfs: pendingOpfs,
+    repository: "neurodesk.ardc.edu.au",
+    getSummary: async () => makeStorageSummary({ opfsState: "writing", pyodideCacheEntries: 10 }),
+    listSavedArchives: async () => [],
+    hasServiceWorkerController: () => true,
+    isOnline: () => true,
+    inspectCaches: async () => ({
+      shellHtmlPaths: ["/containers.html"],
+      currentShellCached: true,
+      requiredShellAssets: 5,
+      cachedRequiredShellAssets: 5,
+      pyodideCoreComplete: true,
+    }),
+  });
+  assert.equal(flushCalled, 1, "prepareOfflineWorkspace must drain pending OPFS writes before auditing");
+  assert.equal(flushedPrep.report.checks.find((c) => c.id === "tutorials")?.status, "ready");
 
   const lines = formatOfflineReadinessLines(prepared.report);
   assert.ok(lines[0].includes("READY"));

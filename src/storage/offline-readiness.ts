@@ -151,20 +151,140 @@ export function extractShellAssetUrls(html: string, pageUrl: string): string[] {
 }
 
 /**
- * Verifies whether `urls` contain ALL required core Pyodide runtime artifacts:
- * `pyodide.js`/`pyodide.mjs` (NOT `pyodide.asm.js`), `pyodide.asm.wasm`,
- * `python_stdlib.zip`, and `pyodide-lock.json`.
+ * Extracts same-origin relative `.js`/`.css` dependency URLs from a built Vite ES module:
+ * - `staticDeps`: static `import`/`export ... from "./..."` and bare `import "./..."`.
+ * - `dynamicDeps`: Vite `__vite__mapDeps` arrays (`["./chunk.js", ...]`) and `import("./...")`.
+ */
+export function extractModuleStartupDeps(
+  jsSource: string,
+  moduleUrl: string,
+): { staticDeps: string[]; dynamicDeps: string[] } {
+  const base = new URL(moduleUrl);
+  const staticSet = new Set<string>();
+  const dynamicSet = new Set<string>();
+
+  const resolveAsset = (raw: string): string | undefined => {
+    const trimmed = raw.trim();
+    if (!trimmed.startsWith("./") && !trimmed.startsWith("../")) return undefined;
+    if (!/\.(?:mjs|js|css)(?:[?#].*)?$/i.test(trimmed)) return undefined;
+    try {
+      const resolved = new URL(trimmed, base);
+      if (resolved.origin !== base.origin) return undefined;
+      return `${resolved.origin}${resolved.pathname}`;
+    } catch {
+      return undefined;
+    }
+  };
+
+  // Static ESM imports / re-exports (tight syntax match to avoid prose false positives)
+  const staticImportRe =
+    /\bimport(?:\s*\{[^}]*\}|\s*\*\s*as\s+[\w$]+|\s+[\w$]+(?:\s*,\s*(?:\{[^}]*\}|\*\s*as\s+[\w$]+))?)\s*from\s*["'`]([^"'`]+)["'`]/g;
+  let m: RegExpExecArray | null;
+  while ((m = staticImportRe.exec(jsSource)) !== null) {
+    const resolved = resolveAsset(m[1]);
+    if (resolved) staticSet.add(resolved);
+  }
+  const staticExportRe =
+    /\bexport(?:\s*\{[^}]*\}|\s*\*(?:\s+as\s+[\w$]+)?)\s*from\s*["'`]([^"'`]+)["'`]/g;
+  while ((m = staticExportRe.exec(jsSource)) !== null) {
+    const resolved = resolveAsset(m[1]);
+    if (resolved) staticSet.add(resolved);
+  }
+  const bareImportRe = /(?:^|[;}\n])\s*import\s*["'`]([^"'`]+)["'`]/g;
+  while ((m = bareImportRe.exec(jsSource)) !== null) {
+    const resolved = resolveAsset(m[1]);
+    if (resolved) staticSet.add(resolved);
+  }
+
+  // Dynamic imports `import("./chunk.js")` / `` import(`./chunk.js`) ``
+  const dynImportRe = /\bimport\s*\(\s*["'`]([^"'`]+)["'`]\s*\)/g;
+  while ((m = dynImportRe.exec(jsSource)) !== null) {
+    const resolved = resolveAsset(m[1]);
+    if (resolved && !staticSet.has(resolved)) dynamicSet.add(resolved);
+  }
+
+  // Vite `__vite__mapDeps` preload dependency manifest array `m.f=["./foo.js", ...]`
+  const mapDepsRe = /__vite__mapDeps[\s\S]{0,120}?\[([^\]]+)\]/g;
+  while ((m = mapDepsRe.exec(jsSource)) !== null) {
+    const listBody = m[1];
+    const strRe = /["'`]([^"'`]+)["'`]/g;
+    let sm: RegExpExecArray | null;
+    while ((sm = strRe.exec(listBody)) !== null) {
+      const resolved = resolveAsset(sm[1]);
+      if (resolved && !staticSet.has(resolved)) dynamicSet.add(resolved);
+    }
+  }
+
+  return { staticDeps: [...staticSet], dynamicDeps: [...dynamicSet] };
+}
+
+const MAX_STARTUP_ASSET_AUDIT = 500;
+
+/**
+ * Walks the startup asset graph starting from a cached launch HTML document:
+ * - Includes all HTML `<script src>` and `<link rel="modulepreload|stylesheet" href>` assets.
+ * - For each HTML entry `<script src>` module (e.g. `vscode-*.js`, `containers-*.js`,
+ *   `index-*.js`), follows BOTH static and deferred startup dynamic imports (`__vite__mapDeps`
+ *   / `import("./...")`, such as `vscode-boot-*.js` and `workbench-main-*.js`).
+ * - Recursively verifies all static ESM imports of every startup chunk up to a safe cap.
+ */
+export async function auditStartupAssetGraph(
+  html: string,
+  pageUrl: string,
+  lookupAssetText: (url: string) => Promise<string | undefined>,
+): Promise<{ required: number; cached: number; missingUrls: string[] }> {
+  const entryAssets = extractShellAssetUrls(html, pageUrl);
+  const htmlEntryJs = new Set(entryAssets.filter((u) => /\.(?:mjs|js)$/i.test(new URL(u).pathname)));
+  const seen = new Set<string>();
+  const queue: string[] = [];
+  const enqueue = (url: string) => {
+    if (seen.has(url) || seen.size >= MAX_STARTUP_ASSET_AUDIT) return;
+    seen.add(url);
+    queue.push(url);
+  };
+  for (const url of entryAssets) enqueue(url);
+
+  let cached = 0;
+  const missingUrls: string[] = [];
+
+  for (let i = 0; i < queue.length; i++) {
+    const url = queue[i];
+    const text = await lookupAssetText(url);
+    if (text === undefined) {
+      missingUrls.push(url);
+      continue;
+    }
+    cached += 1;
+    if (/\.(?:mjs|js)$/i.test(new URL(url).pathname)) {
+      const deps = extractModuleStartupDeps(text, url);
+      for (const dep of deps.staticDeps) enqueue(dep);
+      if (htmlEntryJs.has(url)) {
+        for (const dep of deps.dynamicDeps) enqueue(dep);
+      }
+    }
+  }
+
+  return { required: seen.size, cached, missingUrls };
+}
+
+/**
+ * Verifies whether `urls` contain ALL required core Pyodide v314.0.6 ESM runtime artifacts
+ * requested by `@jupyterlite/pyodide-kernel-extension`:
+ * `pyodide.mjs`, `pyodide.asm.mjs`, `pyodide.asm.wasm`, `python_stdlib.zip`, and `pyodide-lock.json`.
  */
 export function hasCompletePyodideCoreFiles(urls: readonly string[]): boolean {
-  let hasBootstrap = false;
+  let hasEntry = false;
+  let hasAsmModule = false;
   let hasWasm = false;
   let hasStdlib = false;
   let hasLock = false;
   for (const raw of urls) {
     const lower = raw.toLowerCase();
     const base = lower.split("?")[0].split("/").pop() ?? "";
-    if (base === "pyodide.js" || base === "pyodide.mjs") {
-      hasBootstrap = true;
+    if (base === "pyodide.mjs") {
+      hasEntry = true;
+    } else if (base === "pyodide.asm.mjs") {
+      hasAsmModule = true;
     } else if (base === "pyodide.asm.wasm") {
       hasWasm = true;
     } else if (base === "python_stdlib.zip") {
@@ -173,7 +293,7 @@ export function hasCompletePyodideCoreFiles(urls: readonly string[]): boolean {
       hasLock = true;
     }
   }
-  return hasBootstrap && hasWasm && hasStdlib && hasLock;
+  return hasEntry && hasAsmModule && hasWasm && hasStdlib && hasLock;
 }
 
 async function defaultInspectOfflineCaches(expectedPyodideVersion: string): Promise<OfflineCacheAudit> {
@@ -216,16 +336,17 @@ async function defaultInspectOfflineCaches(expectedPyodideVersion: string): Prom
 
     if (cachedHtmlResp && currentHref) {
       const html = await cachedHtmlResp.clone().text();
-      const assetUrls = extractShellAssetUrls(html, currentHref);
-      requiredShellAssets = assetUrls.length;
-      if (assetUrls.length > 0 && (await caches.has(VITE_ASSET_CACHE_NAME))) {
-        const assetCache = await caches.open(VITE_ASSET_CACHE_NAME);
-        for (const assetUrl of assetUrls) {
-          if (await assetCache.match(assetUrl)) {
-            cachedRequiredShellAssets += 1;
-          }
-        }
-      }
+      const assetCache = (await caches.has(VITE_ASSET_CACHE_NAME))
+        ? await caches.open(VITE_ASSET_CACHE_NAME)
+        : null;
+      const graph = await auditStartupAssetGraph(html, currentHref, async (assetUrl) => {
+        if (!assetCache) return undefined;
+        const resp = await assetCache.match(assetUrl);
+        if (!resp) return undefined;
+        return /\.(?:mjs|js)$/i.test(new URL(assetUrl).pathname) ? resp.clone().text() : "";
+      });
+      requiredShellAssets = graph.required;
+      cachedRequiredShellAssets = graph.cached;
       // `jupyter.html` hosts an embedded JupyterLite iframe whose unhashed `/jupyter/build/`
       // files are outside the Vite hashed-asset SW cache; report that gap honestly.
       if (typeof location !== "undefined" && location.pathname.endsWith("/jupyter.html")) {
@@ -316,7 +437,7 @@ export async function inspectOfflineReadiness(
           ? `Partial or older Pyodide cache (${summary.pyodideCacheEntries} file(s)) — run a Python (Pyodide) cell while online to cache ${expectedPyodideVersion}`
           : `Not cached yet — open any Python (Pyodide) notebook once while online to cache ${expectedPyodideVersion}`;
 
-  // 3. Built-in Tutorials 1–12 in non-mounted /data memory + persisted to OPFS across reloads
+  // 3. Built-in Tutorials 1–12 in non-mounted /data memory + confirmed persisted to OPFS across reloads
   const tutDir = resolveMemoryTutorialsDir(deps.workspace);
   let tutorialsInstalled = 0;
   for (const t of TUTORIALS) {
@@ -325,18 +446,22 @@ export async function inspectOfflineReadiness(
     }
   }
   const tutorialsTotal = TUTORIALS.length;
-  const opfsPersisting = summary.opfsState === "writing";
+  const opfsPending = deps.opfs.hasPendingWrites?.() ?? false;
+  const opfsErr = summary.lastError || deps.opfs.lastError();
+  const opfsPersisted = summary.opfsState === "writing" && !opfsPending && !opfsErr;
   const tutorialsStatus: OfflineCheckStatus =
-    tutorialsInstalled === tutorialsTotal && opfsPersisting
+    tutorialsInstalled === tutorialsTotal && opfsPersisted
       ? "ready"
       : tutorialsInstalled > 0
         ? "partial"
         : "missing";
   const tutorialsDetail =
     tutorialsInstalled === tutorialsTotal
-      ? opfsPersisting
-        ? `All ${tutorialsTotal} tutorials persisted in /data/${tutDir}/ (OPFS)`
-        : `All ${tutorialsTotal} tutorials in /data/${tutDir}/ (in-memory only — enable Persist /data to keep across offline reloads)`
+      ? opfsPersisted
+        ? `All ${tutorialsTotal} tutorials persisted in /data/${tutDir}/ (OPFS confirmed)`
+        : summary.opfsState === "writing"
+          ? `All ${tutorialsTotal} tutorials in /data/${tutDir}/ (OPFS sync ${opfsErr ? `retrying: ${opfsErr}` : "still pending"})`
+          : `All ${tutorialsTotal} tutorials in /data/${tutDir}/ (in-memory only — enable Persist /data to keep across offline reloads)`
       : `${tutorialsInstalled} / ${tutorialsTotal} tutorials installed in /data/${tutDir}/`;
 
   // 4. Saved .simg archives + CVMFS cache
@@ -482,6 +607,16 @@ export async function prepareOfflineWorkspace(
       storagePersisted = await navigator.storage.persist();
     } catch {
       storagePersisted = undefined;
+    }
+  }
+
+  // Drain any queued OPFS tutorial writes so the readiness report reflects confirmed
+  // on-disk persistence rather than pending/retrying asynchronous flushes.
+  if (deps.opfs.state() === "writing" && typeof deps.opfs.flushNow === "function") {
+    try {
+      await deps.opfs.flushNow(10_000);
+    } catch {
+      // Leave status inspection to reflect pending/error state honestly.
     }
   }
 

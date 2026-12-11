@@ -5,7 +5,7 @@ importScripts("./guest-proxy.js");
 // cache-first ONLY immutable content-hashed Vite assets under `<scope>assets/`.
 const ASSET_CACHE_PREFIX = "neurodesk-vite-assets-";
 const ASSET_CACHE_NAME = `${ASSET_CACHE_PREFIX}v1`;
-const MAX_ASSET_CACHE_ENTRIES = 400;
+const MAX_ASSET_CACHE_ENTRIES = 800;
 const SHELL_CACHE_PREFIX = "neurodesk-shell-";
 const SHELL_CACHE_NAME = `${SHELL_CACHE_PREFIX}v1`;
 const MAX_SHELL_CACHE_ENTRIES = 16;
@@ -22,6 +22,7 @@ const PYODIDE_PATH_RE =
   /^\/pyodide\/(v\d+\.\d+\.\d+(?:-[A-Za-z0-9.-]+)?)\/full\/([A-Za-z0-9._-]+\.(?:mjs|js|wasm|json|zip|whl|so|data|tar))$/;
 const PYODIDE_CORE_BASENAMES = new Set([
   "pyodide.mjs",
+  "pyodide.asm.mjs",
   "pyodide.asm.js",
   "pyodide.asm.wasm",
   "python_stdlib.zip",

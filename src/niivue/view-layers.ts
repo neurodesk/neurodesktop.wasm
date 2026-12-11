@@ -218,7 +218,7 @@ export function createLayerControls(deps: LayerControlsDeps) {
       const cmap = layer.colormap ?? "hot";
       const opacity = layer.opacity ?? 0.65;
       const beforeCount = nv.volumes.length;
-      await nv.addVolumeFromUrl({
+      const returned = await nv.addVolumeFromUrl({
         url: resolved.url,
         name: resolved.name,
         colormap: cmap,
@@ -227,9 +227,19 @@ export function createLayerControls(deps: LayerControlsDeps) {
         ...(layer.cal_min !== undefined ? { cal_min: layer.cal_min } : {}),
         ...(layer.cal_max !== undefined ? { cal_max: layer.cal_max } : {}),
       });
-      if (state.disposed) return false;
-      const addedIdx = nv.volumes.length - 1;
-      const added = addedIdx >= beforeCount ? nv.volumes[addedIdx] : undefined;
+      // Prefer the exact NVImage returned by NiiVue so cleanup still removes the added
+      // overlay even if the scene shrank or reset during decode.
+      const added =
+        (returned && typeof returned === "object" ? returned : undefined) ??
+        (nv.volumes.length > beforeCount ? nv.volumes[nv.volumes.length - 1] : undefined);
+      if (state.disposed) {
+        if (added) {
+          try {
+            (nv as unknown as { removeVolume?: (v: unknown) => void }).removeVolume?.(added);
+          } catch {}
+        }
+        return false;
+      }
       if (opts?.expectedBackgroundId && nv.volumes[0]?.id !== opts.expectedBackgroundId) {
         // Background scene changed while NiiVue was decoding the overlay — remove the stale overlay immediately.
         if (added) {
@@ -239,7 +249,8 @@ export function createLayerControls(deps: LayerControlsDeps) {
         }
         return false;
       }
-      if (!opts?.preserveSelectedLayer) {
+      const addedIdx = added ? nv.volumes.indexOf(added) : nv.volumes.length - 1;
+      if (!opts?.preserveSelectedLayer && addedIdx >= 0) {
         state.selectedLayer = addedIdx;
       }
       if (added && layer.path && !isRemoteUrl(layer.path)) {

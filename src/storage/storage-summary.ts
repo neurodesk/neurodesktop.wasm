@@ -25,6 +25,10 @@ export interface OpfsSummaryReader {
   isReadOnly(): boolean;
   probeWriterLockAvailable(): Promise<boolean>;
   lastError(): string | undefined;
+  /** True while OPFS writes are queued, flushing, or scheduled for retry. */
+  hasPendingWrites?(): boolean;
+  /** Drains pending OPFS writes up to `timeoutMs` before returning. */
+  flushNow?(timeoutMs?: number): Promise<{ ok: boolean; pending: number; error?: string }>;
 }
 
 export interface StorageSummary {

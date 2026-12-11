@@ -120,7 +120,7 @@ export function computeOtsuThreshold(
   }
 
   const bestBin = bestBinCount > 0 ? bestBinSum / bestBinCount : 0;
-  // Upper boundary of bestBin so every voxel in [0..bestBin] classifies as background (<= threshold).
+  // Split threshold at the mean upper bin edge so background stays < threshold and foreground is >= threshold.
   const threshold = minVal + ((bestBin + 1) / bins) * (maxVal - minVal);
   return { threshold, minVal, maxVal, finiteCount };
 }
