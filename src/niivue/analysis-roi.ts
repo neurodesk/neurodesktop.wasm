@@ -362,3 +362,156 @@ export function computeRobustWindowRange(
   }
   return { calMin, calMax, excludedZeros, sampleCount };
 }
+
+export interface VolumeHistogramResult {
+  bins: number[];
+  maxBinCount: number;
+  min: number;
+  max: number;
+  p1: number;
+  p2: number;
+  p98: number;
+  p99: number;
+  mean: number;
+  std: number;
+  sampleCount: number;
+  excludedZeros: boolean;
+}
+
+/**
+ * Computes a compact display histogram plus exact 1%, 2%, 98%, 99% quantiles and mean/SD
+ * over finite scalar voxels in `frame4D` (automatically excluding background zeros when >30%
+ * of voxels are zero, matching `computeRobustWindowRange`).
+ */
+export function computeVolumeHistogram(
+  vol: NiiVueVolumeLike,
+  frame4D = 0,
+  scalingOverride?: IntensityScaling,
+  displayBins = 64,
+): VolumeHistogramResult | undefined {
+  if (!vol.img || !vol.hdr?.dims || !isScalarVolume(vol)) return undefined;
+  const nVox3D = (vol.hdr.dims[1] || 0) * (vol.hdr.dims[2] || 0) * (vol.hdr.dims[3] || 0);
+  if (nVox3D <= 0) return undefined;
+  const frames = Math.max(1, vol.nFrame4D ?? vol.hdr.dims[4] ?? 1);
+  const clampedFrame = Math.max(0, Math.min(Math.floor(frame4D), frames - 1));
+  const frameOffset = clampedFrame * nVox3D;
+  const img = vol.img;
+  const end = Math.min(img.length, frameOffset + nVox3D);
+  if (end <= frameOffset) return undefined;
+
+  const { slope, inter } = scalingParams(vol, scalingOverride);
+  let finiteCount = 0;
+  let zeroCount = 0;
+  let allMin = Number.POSITIVE_INFINITY;
+  let allMax = Number.NEGATIVE_INFINITY;
+  let nzMin = Number.POSITIVE_INFINITY;
+  let nzMax = Number.NEGATIVE_INFINITY;
+
+  for (let i = frameOffset; i < end; i++) {
+    const raw = img[i];
+    if (!Number.isFinite(raw)) continue;
+    const val = slope * raw + inter;
+    if (!Number.isFinite(val)) continue;
+    finiteCount++;
+    if (val < allMin) allMin = val;
+    if (val > allMax) allMax = val;
+    if (val === 0) {
+      zeroCount++;
+    } else {
+      if (val < nzMin) nzMin = val;
+      if (val > nzMax) nzMax = val;
+    }
+  }
+  if (finiteCount === 0) return undefined;
+
+  const nzCount = finiteCount - zeroCount;
+  const excludedZeros = zeroCount > finiteCount * 0.3 && nzCount >= 16;
+  const sampleCount = excludedZeros ? nzCount : finiteCount;
+  const lo = excludedZeros ? nzMin : allMin;
+  const hi = excludedZeros ? nzMax : allMax;
+  const nBins = Math.max(8, Math.min(256, Math.trunc(displayBins)));
+  if (!Number.isFinite(lo) || !Number.isFinite(hi)) return undefined;
+
+  if (hi <= lo) {
+    const eps = Math.max(1e-6, Math.abs(lo) * 1e-5);
+    const bins = new Array<number>(nBins).fill(0);
+    bins[0] = sampleCount;
+    return {
+      bins,
+      maxBinCount: sampleCount,
+      min: lo,
+      max: lo + eps,
+      p1: lo,
+      p2: lo,
+      p98: lo + eps,
+      p99: lo + eps,
+      mean: lo,
+      std: 0,
+      sampleCount,
+      excludedZeros,
+    };
+  }
+
+  // High-resolution 2048-bin histogram for accurate 1/2/98/99 percentiles + downsampled display bins.
+  const fineBins = 2048;
+  const fine = new Uint32Array(fineBins);
+  const coarse = new Array<number>(nBins).fill(0);
+  const invFine = fineBins / (hi - lo);
+  const invCoarse = nBins / (hi - lo);
+  let mean = 0;
+  let m2 = 0;
+  let seen = 0;
+
+  for (let i = frameOffset; i < end; i++) {
+    const raw = img[i];
+    if (!Number.isFinite(raw)) continue;
+    const val = slope * raw + inter;
+    if (!Number.isFinite(val)) continue;
+    if (excludedZeros && val === 0) continue;
+    seen++;
+    const delta = val - mean;
+    mean += delta / seen;
+    m2 += delta * (val - mean);
+    const fb = Math.max(0, Math.min(fineBins - 1, Math.floor((val - lo) * invFine)));
+    fine[fb]++;
+    const cb = Math.max(0, Math.min(nBins - 1, Math.floor((val - lo) * invCoarse)));
+    coarse[cb]++;
+  }
+
+  const quantile = (p: number): number => {
+    const target = p * seen;
+    let cum = 0;
+    for (let b = 0; b < fineBins; b++) {
+      const next = cum + fine[b];
+      if (next >= target) {
+        const frac = fine[b] > 0 ? (target - cum) / fine[b] : 0;
+        return lo + ((b + Math.max(0, Math.min(1, frac))) / fineBins) * (hi - lo);
+      }
+      cum = next;
+    }
+    return hi;
+  };
+
+  let maxBinCount = 0;
+  for (const c of coarse) {
+    if (c > maxBinCount) maxBinCount = c;
+  }
+  const p1 = quantile(0.01);
+  const p2 = quantile(0.02);
+  const p98 = quantile(0.98);
+  const p99 = quantile(0.99);
+  return {
+    bins: coarse,
+    maxBinCount,
+    min: lo,
+    max: hi,
+    p1,
+    p2,
+    p98: p98 > p2 ? p98 : hi,
+    p99: p99 > p1 ? p99 : hi,
+    mean,
+    std: seen > 0 ? Math.sqrt(m2 / seen) : 0,
+    sampleCount: seen,
+    excludedZeros,
+  };
+}

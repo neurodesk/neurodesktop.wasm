@@ -105,6 +105,7 @@ export interface BootstrapOutcome {
   container?: string;
   openPath?: string;
   pendingPipeline?: { rawJson: string; sourceLabel: string };
+  pendingBundleUrl?: string;
   warnings: string[];
 }
 
@@ -130,6 +131,19 @@ export async function bootstrapFromUrl(
 
   const container = params.get("container")?.trim();
   if (container) outcome.container = container;
+
+  // Validate `?bundle=<https-url>` without auto-importing or writing to `/data`:
+  // callers MUST fetch + show the conflict-aware preview & confirmation dialog first!
+  const bundleUrl = params.get("bundle")?.trim();
+  if (bundleUrl) {
+    try {
+      const { validateHostedBundleUrl } = await import("../storage/hosted-bundle.ts");
+      const validated = validateHostedBundleUrl(bundleUrl);
+      outcome.pendingBundleUrl = validated.href;
+    } catch (err) {
+      outcome.warnings.push(`?bundle=${bundleUrl}: ${err instanceof Error ? err.message : err}`);
+    }
+  }
 
   const gitProxy = params.get("gitproxy")?.trim();
   // Scope `?gitproxy=` strictly to the bootstrap `?repo=` clone; never persist an untrusted URL proxy into localStorage.

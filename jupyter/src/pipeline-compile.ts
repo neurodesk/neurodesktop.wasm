@@ -278,3 +278,50 @@ export function compilePipelineSteps(
   }
   return { compiled, globalErrors };
 }
+
+export interface PipelineResumeOutputTarget {
+  path: string;
+  kind: "file" | "dir";
+}
+
+export interface PipelineResumePlan {
+  canResume: boolean;
+  startIndex: number;
+  priorCompletedStepIds: string[];
+  requiredPriorOutputs: PipelineResumeOutputTarget[];
+}
+
+/**
+ * Pure helper determining whether a partially completed single-pipeline run can resume
+ * from its first failed or cancelled step (`startIndex > 0` with all preceding steps `"done"`).
+ */
+export function computePipelineResumePlan(compiled: readonly CompiledStep[]): PipelineResumePlan {
+  if (compiled.length < 2) {
+    return { canResume: false, startIndex: 0, priorCompletedStepIds: [], requiredPriorOutputs: [] };
+  }
+  let startIndex = -1;
+  for (let i = 0; i < compiled.length; i++) {
+    const st = compiled[i].step.status;
+    if (st === "done") continue;
+    if (st === "error" || st === "cancelled") {
+      startIndex = i;
+    }
+    break;
+  }
+  if (startIndex <= 0) {
+    return { canResume: false, startIndex: 0, priorCompletedStepIds: [], requiredPriorOutputs: [] };
+  }
+  const priorCompletedStepIds: string[] = [];
+  const requiredPriorOutputs: PipelineResumeOutputTarget[] = [];
+  for (let i = 0; i < startIndex; i++) {
+    priorCompletedStepIds.push(compiled[i].step.stepId);
+    for (const out of compiled[i].outputs) {
+      if (out.kind === "stdout" || !out.path) continue;
+      requiredPriorOutputs.push({
+        path: out.path.replace(/^\/+|\/+$/g, ""),
+        kind: out.kind === "dir" ? "dir" : "file",
+      });
+    }
+  }
+  return { canResume: true, startIndex, priorCompletedStepIds, requiredPriorOutputs };
+}

@@ -153,6 +153,7 @@ export interface BridgeOfflineReadinessReport {
   savedContainerBytes: number;
   cvmfsObjects: number;
   storagePersisted?: boolean;
+  localAiModelsCached?: string[];
   checks: BridgeOfflineReadinessCheck[];
 }
 
@@ -772,6 +773,18 @@ export interface NeurodeskBridge {
   diagnostics(): Promise<BridgeDiagnostics>;
   offlineReadiness?(): Promise<BridgeOfflineReadinessReport>;
   prepareOfflineWorkspace?(): Promise<BridgePrepareOfflineResult>;
+  runBrainMask?(
+    inputPath: string,
+    outputPath?: string,
+  ): Promise<{
+    maskPath: string;
+    threshold: number;
+    brainVoxels: number;
+    holesFilled: number;
+    brainVolumeMl: number;
+    bytes: number;
+    geometryPreservedFromRawHeader: boolean;
+  }>;
   git(argv: string[], cwd?: string, onOutput?: (text: string) => void, env?: Record<string, string>): Promise<number>;
   gitNotebookDiff(filepath: string, mode: "staged" | "working" | "untracked", cwd?: string): Promise<BridgeNotebookDiffResult>;
   loadSampleVolume(): Promise<string>;

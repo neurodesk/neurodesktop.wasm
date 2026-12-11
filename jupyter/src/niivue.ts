@@ -1,5 +1,5 @@
 import type { JupyterFrontEnd, JupyterFrontEndPlugin } from "@jupyterlab/application";
-import { ICommandPalette, ToolbarButton } from "@jupyterlab/apputils";
+import { ICommandPalette, MainAreaWidget, ToolbarButton } from "@jupyterlab/apputils";
 import {
   ABCWidgetFactory,
   DocumentModel,
@@ -11,7 +11,7 @@ import { IRenderMimeRegistry } from "@jupyterlab/rendermime";
 import type { IRenderMime } from "@jupyterlab/rendermime-interfaces";
 import { Widget } from "@lumino/widgets";
 import { DRIVE_NAME, getBridge } from "./bridge.ts";
-import { CMD_OPEN_IN_WEBAPP, CMD_OPEN_TOOL_FORMS } from "./command-ids.ts";
+import { CMD_COMPARE_IN_NIIVUE, CMD_OPEN_IN_WEBAPP, CMD_OPEN_TOOL_FORMS } from "./command-ids.ts";
 
 export const NIIVUE_MIME = "application/vnd.neurodesk.niivue+json";
 const FACTORY_NAME = "NiiVue";
@@ -35,6 +35,7 @@ export interface NiivueOpenSpec {
   volumes?: NiivueLayerSpec[];
   meshes?: NiivueLayerSpec[];
   sliceType?: "axial" | "coronal" | "sagittal" | "multiplanar" | "render" | number;
+  regQcMode?: "blend" | "wipe" | "checkerboard" | "blink";
   showToolbar?: boolean;
   compact?: boolean;
   height?: number;
@@ -355,6 +356,37 @@ export const niivueViewerPlugin: JupyterFrontEndPlugin<void> = {
     });
 
     palette?.addItem({ command: OPEN_CMD, category: "Neurodesk" });
+
+    commands.addCommand(CMD_COMPARE_IN_NIIVUE, {
+      label: "Compare Volumes in NiiVue Registration QC",
+      caption: "Open two neuroimaging volumes in NiiVue Registration QC mode",
+      execute: (args) => {
+        const basePath = typeof args.basePath === "string" ? stripDrivePrefix(args.basePath).replace(/^\/+/, "") : "";
+        const overlayPath = typeof args.overlayPath === "string" ? stripDrivePrefix(args.overlayPath).replace(/^\/+/, "") : "";
+        if (!basePath || !overlayPath) return;
+        const rawMode = typeof args.mode === "string" ? args.mode : "wipe";
+        const regQcMode: "blend" | "wipe" | "checkerboard" | "blink" =
+          rawMode === "wipe" || rawMode === "checkerboard" || rawMode === "blink" || rawMode === "blend"
+            ? rawMode
+            : "wipe";
+        const colormap = typeof args.colormap === "string" && args.colormap.trim() ? args.colormap.trim() : "hot";
+        const content = new NiivueFrameWidget({
+          volumes: [
+            { path: basePath, colormap: "gray", opacity: 1 },
+            { path: overlayPath, colormap, opacity: 0.7 },
+          ],
+          regQcMode,
+          showToolbar: true,
+        });
+        const widget = new MainAreaWidget({ content });
+        const baseName = basePath.split("/").pop() || basePath;
+        const overlayName = overlayPath.split("/").pop() || overlayPath;
+        widget.title.label = `RegQC: ${baseName} vs ${overlayName}`;
+        widget.title.closable = true;
+        app.shell.add(widget, "main");
+        app.shell.activateById(widget.id);
+      },
+    });
   },
 };
 

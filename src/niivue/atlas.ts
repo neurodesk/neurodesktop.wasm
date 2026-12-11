@@ -51,12 +51,21 @@ export type MeshShaderName = (typeof MESH_SHADERS)[number];
 export const FIBER_COLOR_MODES = ["Global", "Local", "Fixed", "DPV0"] as const;
 export type FiberColorMode = (typeof FIBER_COLOR_MODES)[number];
 
+export interface SceneBookmarkMeshLayer {
+  path: string;
+  colormap?: string;
+  opacity?: number;
+  cal_min?: number;
+  cal_max?: number;
+}
+
 export interface SceneBookmarkMesh {
   path: string;
   opacity?: number;
   shader?: MeshShaderName;
   fiberRadius?: number;
   fiberColor?: FiberColorMode;
+  layers?: SceneBookmarkMeshLayer[];
 }
 
 export interface NiivueSceneBookmark {
@@ -860,6 +869,47 @@ export function parseAndValidateSceneBookmark(rawJson: string): NiivueSceneBookm
           throw new Error(`meshes[${idx}].fiberColor "${String(m.fiberColor)}" is not supported.`);
         }
         out.fiberColor = normalized as FiberColorMode;
+      }
+      if (m.layers !== undefined) {
+        if (!Array.isArray(m.layers) || m.layers.length > 8) {
+          throw new Error(`meshes[${idx}].layers must be an array of at most 8 items.`);
+        }
+        out.layers = m.layers.map((rawLayer, lIdx) => {
+          if (!rawLayer || typeof rawLayer !== "object" || Array.isArray(rawLayer)) {
+            throw new Error(`meshes[${idx}].layers[${lIdx}] must be an object.`);
+          }
+          const l = rawLayer as Record<string, unknown>;
+          const lPath = validateWorkspaceRelativePath(l.path, `meshes[${idx}].layers[${lIdx}].path`);
+          const parsedLayer: SceneBookmarkMeshLayer = { path: lPath };
+          if (l.colormap !== undefined) {
+            if (typeof l.colormap !== "string" || !VALID_COLORMAPS.has(l.colormap)) {
+              throw new Error(`meshes[${idx}].layers[${lIdx}].colormap "${String(l.colormap)}" is not supported.`);
+            }
+            parsedLayer.colormap = l.colormap;
+          }
+          if (l.opacity !== undefined) {
+            if (typeof l.opacity !== "number" || !Number.isFinite(l.opacity) || l.opacity < 0 || l.opacity > 1) {
+              throw new Error(`meshes[${idx}].layers[${lIdx}].opacity must be in [0, 1].`);
+            }
+            parsedLayer.opacity = l.opacity;
+          }
+          if (l.cal_min !== undefined) {
+            if (typeof l.cal_min !== "number" || !Number.isFinite(l.cal_min)) {
+              throw new Error(`meshes[${idx}].layers[${lIdx}].cal_min must be a finite number.`);
+            }
+            parsedLayer.cal_min = l.cal_min;
+          }
+          if (l.cal_max !== undefined) {
+            if (typeof l.cal_max !== "number" || !Number.isFinite(l.cal_max)) {
+              throw new Error(`meshes[${idx}].layers[${lIdx}].cal_max must be a finite number.`);
+            }
+            parsedLayer.cal_max = l.cal_max;
+          }
+          if (parsedLayer.cal_min !== undefined && parsedLayer.cal_max !== undefined && parsedLayer.cal_min >= parsedLayer.cal_max) {
+            throw new Error(`meshes[${idx}].layers[${lIdx}].cal_min must be strictly less than cal_max.`);
+          }
+          return parsedLayer;
+        });
       }
       return out;
     });

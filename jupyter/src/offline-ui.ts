@@ -1,8 +1,12 @@
 import { Dialog, showDialog, showErrorMessage } from "@jupyterlab/apputils";
 import { Widget } from "@lumino/widgets";
+import { BROWSER_LOCAL_MODELS } from "./ai-local-constants.ts";
 import { errorMessage, type BridgeOfflineReadinessReport, type NeurodeskBridge } from "./bridge.ts";
 
-function renderReportBody(report: BridgeOfflineReadinessReport): Widget {
+function renderReportBody(
+  report: BridgeOfflineReadinessReport,
+  bridge: NeurodeskBridge,
+): Widget {
   const body = new Widget();
   body.node.style.cssText = "display:flex;flex-direction:column;gap:8px;min-width:440px;font-size:12px;";
 
@@ -26,6 +30,71 @@ function renderReportBody(report: BridgeOfflineReadinessReport): Widget {
     detail.style.cssText = "margin-top:2px;color:var(--jp-ui-font-color2);";
     detail.textContent = check.detail;
     row.append(title, detail);
+
+    if (check.id === "local-ai") {
+      const actions = document.createElement("div");
+      actions.style.cssText = "display:flex;align-items:center;gap:6px;margin-top:6px;flex-wrap:wrap;";
+      const select = document.createElement("select");
+      select.setAttribute("aria-label", "Local AI model to cache");
+      select.dataset.testid = "jupyter-offline-local-ai-model";
+      select.style.cssText = "font-size:11px;padding:2px 6px;border-radius:4px;border:1px solid var(--jp-border-color2);background:var(--jp-layout-color1);color:var(--jp-ui-font-color1);";
+      for (const m of BROWSER_LOCAL_MODELS) {
+        const opt = document.createElement("option");
+        opt.value = m;
+        opt.textContent = m.split("/").pop() ?? m;
+        select.append(opt);
+      }
+      const cacheBtn = document.createElement("button");
+      cacheBtn.type = "button";
+      cacheBtn.textContent = "Cache Local AI";
+      cacheBtn.dataset.testid = "jupyter-offline-cache-local-ai";
+      cacheBtn.style.cssText = "font-size:11px;padding:2px 8px;border-radius:4px;border:1px solid var(--jp-border-color2);background:var(--jp-layout-color1);color:var(--jp-ui-font-color1);cursor:pointer;";
+      const clearBtn = document.createElement("button");
+      clearBtn.type = "button";
+      clearBtn.textContent = "Clear AI Cache";
+      clearBtn.dataset.testid = "jupyter-offline-clear-local-ai";
+      clearBtn.style.cssText = "font-size:11px;padding:2px 8px;border-radius:4px;border:1px solid var(--jp-border-color2);background:var(--jp-layout-color1);color:var(--jp-ui-font-color1);cursor:pointer;";
+      cacheBtn.addEventListener("click", () => {
+        const modelId = select.value || BROWSER_LOCAL_MODELS[0];
+        cacheBtn.disabled = true;
+        clearBtn.disabled = true;
+        detail.textContent = `Downloading & caching ${modelId.split("/").pop()}…`;
+        void import("./ai-local-model.ts")
+          .then(({ preloadBrowserLocalModel }) => preloadBrowserLocalModel(modelId))
+          .then(async (res) => {
+            const refreshed = bridge.offlineReadiness ? await bridge.offlineReadiness() : undefined;
+            const next = refreshed?.checks.find((c) => c.id === "local-ai");
+            detail.textContent = next?.detail ?? `${res.modelId.split("/").pop()} cached (${res.device.toUpperCase()})`;
+          })
+          .catch((err) => {
+            detail.textContent = `Cache failed: ${errorMessage(err)}`;
+          })
+          .finally(() => {
+            cacheBtn.disabled = false;
+            clearBtn.disabled = false;
+          });
+      });
+      clearBtn.addEventListener("click", () => {
+        cacheBtn.disabled = true;
+        clearBtn.disabled = true;
+        void bridge.clearMlCache()
+          .then(async () => {
+            const refreshed = bridge.offlineReadiness ? await bridge.offlineReadiness() : undefined;
+            const next = refreshed?.checks.find((c) => c.id === "local-ai");
+            detail.textContent = next?.detail ?? "Local AI cache cleared.";
+          })
+          .catch((err) => {
+            detail.textContent = `Clear failed: ${errorMessage(err)}`;
+          })
+          .finally(() => {
+            cacheBtn.disabled = false;
+            clearBtn.disabled = false;
+          });
+      });
+      actions.append(select, cacheBtn, clearBtn);
+      row.append(actions);
+    }
+
     list.append(row);
   }
   body.node.append(list);
@@ -50,7 +119,7 @@ export async function runOfflineReadinessDialog(
     const report = await bridge.offlineReadiness();
     const reply = await showDialog({
       title: "Offline / Air-Gapped Workshop Readiness",
-      body: renderReportBody(report),
+      body: renderReportBody(report, bridge),
       buttons: [
         Dialog.cancelButton({ label: "Close" }),
         Dialog.okButton({ label: "Prepare Offline Workshop" }),

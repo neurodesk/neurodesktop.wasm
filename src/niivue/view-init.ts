@@ -32,6 +32,7 @@ export interface NiivueInitDeps {
   syncLayerControls: () => void;
   syncMeshControls?: () => void;
   syncRegQcControls?: () => void;
+  setRegQcMode?: (mode: import("./view-types.ts").RegQcMode) => void;
   detectDwiSidecarsForBackground: () => Promise<void>;
   detectMotionSidecarForBackground: () => Promise<void>;
   emitStateChange: () => void;
@@ -148,6 +149,14 @@ export async function runNiivueInit(deps: NiivueInitDeps): Promise<void> {
     deps.syncLayerControls();
     deps.syncMeshControls?.();
     deps.syncRegQcControls?.();
+    if (
+      spec.regQcMode &&
+      spec.regQcMode !== "blend" &&
+      nv.volumes.length >= 2 &&
+      deps.setRegQcMode
+    ) {
+      deps.setRegQcMode(spec.regQcMode);
+    }
     void deps.detectDwiSidecarsForBackground();
     void deps.detectMotionSidecarForBackground();
     if (dom.bannerEl && !dom.bannerEl.classList.contains("nv-banner-error")) dom.bannerEl.hidden = true;

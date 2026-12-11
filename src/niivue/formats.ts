@@ -13,10 +13,19 @@ export const MESH_EXTENSIONS = [
   "trk", "tck", "trx",
 ] as const;
 
+export const SURFACE_OVERLAY_EXTENSIONS = [
+  "curv", "sulc", "thickness", "annot", "func.gii", "shape.gii", "label.gii", "mz3", "dscalar.nii",
+] as const;
+
 export const NIIVUE_VOLUME_RE = /\.(nii(\.gz)?|mgz|mgh|nrrd|nhdr|mha|mhd|head|mif(\.gz)?)$/i;
 export const NIIVUE_MESH_RE = /\.(gii|obj|stl|vtk|mz3|ply|pial|white|inflated|sphere|smoothwm|trk|tck|trx)$/i;
 export const NIIVUE_TRACT_RE = /\.(trk|tck|trx)$/i;
+export const NIIVUE_SURFACE_OVERLAY_RE = /\.(curv|sulc|thickness|annot|func\.gii|shape\.gii|label\.gii|mz3|dscalar\.nii)$/i;
 export const NIIVUE_RE = new RegExp(`${NIIVUE_VOLUME_RE.source}|${NIIVUE_MESH_RE.source}`, "i");
+
+export function isSurfaceOverlayFile(name: string): boolean {
+  return NIIVUE_SURFACE_OVERLAY_RE.test(name);
+}
 
 export function isMeshFile(name: string): boolean {
   return NIIVUE_MESH_RE.test(name);

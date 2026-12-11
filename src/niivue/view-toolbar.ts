@@ -8,6 +8,7 @@ export interface NiivueToolbarElements {
   minInput: HTMLInputElement;
   maxInput: HTMLInputElement;
   autoWinBtn: HTMLButtonElement;
+  histBtn: HTMLButtonElement;
   quickOpSelect?: HTMLSelectElement;
   frameWrap: HTMLLabelElement;
   frameInput: HTMLInputElement;
@@ -121,7 +122,14 @@ export function buildNiivueToolbar(options: NiivueToolbarOptions): NiivueToolbar
   autoWinBtn.textContent = "Auto 2–98%";
   autoWinBtn.title = "Set robust 2nd–98th percentile intensity window (excluding >30% zero background)";
   autoWinBtn.setAttribute("data-testid", "nv-auto-window");
-  winWrap.append("Min", minInput, "Max", maxInput, autoWinBtn);
+  const histBtn = document.createElement("button");
+  histBtn.type = "button";
+  histBtn.className = "nv-btn";
+  histBtn.textContent = "Hist";
+  histBtn.title = "Toggle interactive voxel intensity histogram & percentile auto-windowing (2–98% / 1–99% / Full)";
+  histBtn.setAttribute("aria-pressed", "false");
+  histBtn.setAttribute("data-testid", "nv-hist-toggle");
+  winWrap.append("Min", minInput, "Max", maxInput, autoWinBtn, histBtn);
   bar.append(winWrap);
 
   const frameWrap = document.createElement("label");
@@ -311,6 +319,7 @@ export function buildNiivueToolbar(options: NiivueToolbarOptions): NiivueToolbar
     minInput,
     maxInput,
     autoWinBtn,
+    histBtn,
     quickOpSelect,
     frameWrap,
     frameInput,

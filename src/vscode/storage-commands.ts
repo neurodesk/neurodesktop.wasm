@@ -516,6 +516,89 @@ export async function importVsCodeSessionBundle(deps: VsCodeStorageCommandDeps):
   }
 }
 
+export async function importHostedVsCodeSessionBundle(
+  rawUrl: string,
+  deps: VsCodeStorageCommandDeps,
+): Promise<void> {
+  const { workspace, opfs, files, errorText } = deps;
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return;
+  try {
+    const { fetchHostedSessionBundle, validateHostedBundleUrl } = await import("../storage/hosted-bundle.ts");
+    const info = validateHostedBundleUrl(trimmed);
+    try {
+      const clean = new URL(location.href);
+      clean.searchParams.delete("bundle");
+      history.replaceState(null, "", clean.href);
+    } catch {}
+    if (opfs.isReadOnly()) {
+      void vscode.window.showWarningMessage(
+        "This tab is read-only — reload to take the /data OPFS write lock before importing a workshop bundle.",
+      );
+      return;
+    }
+    let allowUntrustedHost = false;
+    if (!info.trustedHost) {
+      const proceed = await vscode.window.showWarningMessage(
+        `Download workshop session bundle from external host "${info.host}" (${info.href})? It is outside Neurodesk's curated academic allowlist.`,
+        { modal: true },
+        "Download & Preview",
+      );
+      if (proceed !== "Download & Preview") return;
+      allowUntrustedHost = true;
+    }
+    const downloaded = await vscode.window.withProgress(
+      { location: vscode.ProgressLocation.Notification, title: `Downloading workshop bundle from ${info.host}…` },
+      () => fetchHostedSessionBundle(info.href, { allowUntrustedHost }),
+    );
+    const { previewSessionBundleImport, importSessionBundleZip } = await import("../session-bundle.ts");
+    const { preview } = await previewSessionBundleImport(workspace, downloaded.bytes);
+    if (preview.entries.length === 0) {
+      void vscode.window.showInformationMessage("Workshop bundle contained no importable artifacts.");
+      return;
+    }
+    const conflictText =
+      preview.conflicts.length > 0
+        ? ` ${preview.conflicts.length} existing file(s) conflict (${preview.conflicts.slice(0, 4).join(", ")}${preview.conflicts.length > 4 ? "…" : ""}).`
+        : "";
+    const blockedText =
+      preview.blocked.length > 0
+        ? ` ${preview.blocked.length} path(s) targeting mounted local folders or directories will be skipped.`
+        : "";
+    let policy: "skip" | "overwrite" = "skip";
+    if (preview.conflicts.length > 0) {
+      const choice = await vscode.window.showWarningMessage(
+        `Import ${preview.entries.length} workshop file(s) (${formatSize(preview.totalBytes)}) from ${info.host} into /data?${conflictText}${blockedText}`,
+        { modal: true },
+        "Skip Conflicts",
+        "Overwrite & Import",
+      );
+      if (choice === "Overwrite & Import") policy = "overwrite";
+      else if (choice === "Skip Conflicts") policy = "skip";
+      else return;
+    } else {
+      const choice = await vscode.window.showInformationMessage(
+        `Import ${preview.entries.length} workshop file(s) (${formatSize(preview.totalBytes)}) from ${info.host} into /data?${blockedText}`,
+        { modal: true },
+        "Import Session",
+      );
+      if (choice !== "Import Session") return;
+    }
+    const res = await importSessionBundleZip(workspace, downloaded.bytes, {
+      conflictPolicy: policy,
+      expectedPreview: preview,
+      canWrite: () => !opfs.isReadOnly(),
+    });
+    files.touched();
+    const pins = [...new Set(res.pinnedContainers.map((p) => p.container))];
+    void vscode.window.showInformationMessage(
+      `Imported ${res.written.length} file(s) from ${info.filename}${res.skipped.length ? `, skipped ${res.skipped.length}` : ""}${res.blocked.length ? `, blocked ${res.blocked.length}` : ""}${pins.length ? ` · pins: ${pins.join(", ")}` : ""}.`,
+    );
+  } catch (error) {
+    void vscode.window.showErrorMessage(`Workshop bundle import failed: ${errorText(error)}`);
+  }
+}
+
 export async function showVsCodeOfflineReadiness(deps: VsCodeStorageCommandDeps): Promise<void> {
   const { workspace, opfs, files, getActiveDiskCache, errorText } = deps;
   try {

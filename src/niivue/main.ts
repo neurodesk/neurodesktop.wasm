@@ -1,7 +1,9 @@
-import type { GlobalFmriQcResult, PowerFdResult, RobustWindowRange, RoiStats, VoxelTimeSeries } from "./analysis.ts";
+import type { GlobalFmriQcResult, PowerFdResult, RobustWindowRange, RoiStats, VolumeHistogramResult, VoxelTimeSeries } from "./analysis.ts";
 import type { NiivueSceneBookmark } from "./atlas.ts";
 import type { ClusterTableResult, ClusterTailMode } from "./clusters.ts";
 import type { DwiInspectionResult } from "./dwi.ts";
+import type { NiivueHostIO } from "./host-io.ts";
+import type { RegistrationQcMetrics } from "./regqc-metrics.ts";
 import type { CrosshairSyncBus } from "./sync.ts";
 import { createNiivueViewer, type ClusterMaskSaveResult, type NiivueController, type NiivueLayerSpec, type NiivueOpenSpec, type NiivueState } from "./view.ts";
 import "./style.css";
@@ -11,6 +13,7 @@ interface BridgeLike extends Partial<CrosshairSyncBus> {
   blob?(path: string): Promise<Blob>;
   stat?(path: string): Promise<{ size: number }>;
   write?(path: string, bytes: Uint8Array): Promise<void>;
+  mkdir?(path: string): Promise<void>;
   unique?(dir: string, name: string): Promise<string>;
   outputPathFor?(wantedPath: string): { path: string; redirected: boolean; mountName?: string };
   list(path: string): Promise<{ name: string; path: string; dir: boolean }[]>;
@@ -40,13 +43,13 @@ let controller: NiivueController | undefined;
 let unsubscribeControllerState: (() => void) | undefined;
 const stateListeners = new Set<(state: NiivueState) => void>();
 
-function open(spec: NiivueOpenSpec): void {
+function open(spec: NiivueOpenSpec, customIo?: NiivueHostIO): void {
   unsubscribeControllerState?.();
   unsubscribeControllerState = undefined;
   controller?.dispose();
   controller = undefined;
   const bridge = findBridge();
-  controller = createNiivueViewer(root, spec, {
+  const io: NiivueHostIO = customIo ?? {
     readFile: async (path: string) => {
       if (!bridge) throw new Error("Neurodesk workspace bridge is not available.");
       return bridge.read(path);
@@ -56,6 +59,19 @@ function open(spec: NiivueOpenSpec): void {
     writeFile: bridge?.write
       ? async (path: string, bytes: Uint8Array) => {
           const target = bridge.outputPathFor ? bridge.outputPathFor(path).path : path;
+          if (bridge.mkdir && target.includes("/")) {
+            const parts = target.split("/").slice(0, -1);
+            let cur = "";
+            for (const part of parts) {
+              if (!part) continue;
+              cur = cur ? `${cur}/${part}` : part;
+              try {
+                await bridge.mkdir(cur);
+              } catch {
+                // Directory already exists or read-only parent handled by write below
+              }
+            }
+          }
           await bridge.write!(target, bytes);
         }
       : undefined,
@@ -83,7 +99,8 @@ function open(spec: NiivueOpenSpec): void {
             broadcastCrosshair: (m) => bridge.broadcastCrosshair!(m),
           }
         : undefined,
-  });
+  };
+  controller = createNiivueViewer(root, spec, io);
   unsubscribeControllerState = controller.subscribeState((snap) => {
     for (const listener of [...stateListeners]) {
       try {
@@ -138,7 +155,7 @@ function state(): NiivueState {
 declare global {
   interface Window {
     ndViewer?: {
-      open: (spec: NiivueOpenSpec) => void;
+      open: (spec: NiivueOpenSpec, customIo?: NiivueHostIO) => void;
       dispose: () => void;
       state: () => NiivueState;
       subscribeState: (listener: (state: NiivueState) => void) => () => void;
@@ -149,6 +166,10 @@ declare global {
       setActiveLayer: (index: number) => void;
       setWindowRange: (calMin: number, calMax: number) => void;
       autoWindowRange: () => RobustWindowRange | undefined;
+      getVolumeHistogram: () => VolumeHistogramResult | undefined;
+      getRegQcMetrics: () => RegistrationQcMetrics | undefined;
+      saveRegQcReportPng: () => Promise<{ path: string; bytes: number; metrics?: RegistrationQcMetrics }>;
+      addMeshLayerOverlay: (layer: NiivueLayerSpec, meshIndex?: number) => Promise<void>;
       setFrame4D: (frame: number) => void;
       setCinePlayback: (playing: boolean, fps?: number) => void;
       setDrawing: (enabled: boolean, penValue?: number) => void;
@@ -199,6 +220,16 @@ window.ndViewer = {
   setActiveLayer: (idx) => controller?.setActiveLayer(idx),
   setWindowRange: (min, max) => controller?.setWindowRange(min, max),
   autoWindowRange: () => controller?.autoWindowRange(),
+  getVolumeHistogram: () => controller?.getVolumeHistogram?.(),
+  getRegQcMetrics: () => controller?.getRegQcMetrics?.(),
+  saveRegQcReportPng: () => {
+    if (!controller?.saveRegQcReportPng) return Promise.reject(new Error("Viewer is not initialized."));
+    return controller.saveRegQcReportPng();
+  },
+  addMeshLayerOverlay: (layer, meshIndex) => {
+    if (!controller?.addMeshLayerOverlay) return Promise.reject(new Error("Viewer is not initialized."));
+    return controller.addMeshLayerOverlay(layer, meshIndex);
+  },
   setFrame4D: (frame) => controller?.setFrame4D(frame),
   setCinePlayback: (playing, fps) => controller?.setCinePlayback(playing, fps),
   setDrawing: (enabled, pen) => controller?.setDrawing(enabled, pen),

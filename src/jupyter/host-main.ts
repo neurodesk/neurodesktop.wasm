@@ -488,6 +488,7 @@ async function start(): Promise<void> {
   await localMounts.restore().catch(() => {});
 
   let openPath: string | undefined;
+  let pendingBundleUrl: string | undefined;
   if (location.search || location.hash) {
     try {
       const { bootstrapFromUrl } = await import("./bootstrap.ts");
@@ -506,6 +507,9 @@ async function start(): Promise<void> {
       openPath = outcome.openPath;
       if (outcome.pendingPipeline) {
         pendingPipelineDraft = outcome.pendingPipeline;
+      }
+      if (outcome.pendingBundleUrl) {
+        pendingBundleUrl = outcome.pendingBundleUrl;
       }
       if (outcome.warnings.length) {
         console.warn("[neurodesk bootstrap]", outcome.warnings.join("; "));
@@ -529,6 +533,32 @@ async function start(): Promise<void> {
   frame.allow = "clipboard-read; clipboard-write";
   labFrame = frame;
   stage.replaceChildren(frame);
+
+  if (pendingBundleUrl) {
+    void import("../storage/hosted-bundle-ui.ts")
+      .then(({ handleHostedBundleParam }) =>
+        handleHostedBundleParam(pendingBundleUrl!, {
+          workspace,
+          opfs,
+          onStatus: (msg, kind) => headerUi?.setRuntimeStatus(msg, kind === "error" ? "failed" : "ready"),
+          onImported: (res) => {
+            const now = Date.now();
+            dirMtimes.stable("", now);
+            for (const p of res.written) {
+              const parts = p.split("/").slice(0, -1);
+              let cur = "";
+              for (const seg of parts) {
+                cur = cur ? `${cur}/${seg}` : seg;
+                dirMtimes.stable(cur, now);
+              }
+            }
+          },
+        }),
+      )
+      .catch((err) => {
+        headerUi?.setRuntimeStatus(`Workshop bundle failed: ${errorText(err)}`, "failed");
+      });
+  }
 
   const isLoopback = location.hostname === "127.0.0.1" || location.hostname === "localhost";
   if (isLoopback && new URLSearchParams(location.search).get("e2e") === "1") {

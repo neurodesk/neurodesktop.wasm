@@ -28,6 +28,7 @@ export interface NiivueOpenSpec {
   volumes?: NiivueLayerSpec[];
   meshes?: NiivueLayerSpec[];
   sliceType?: "axial" | "coronal" | "sagittal" | "multiplanar" | "render" | number;
+  regQcMode?: RegQcMode;
   showToolbar?: boolean;
   compact?: boolean;
 }
@@ -135,11 +136,15 @@ export interface NiivueController {
   exportDrawingBytes: () => Promise<{ bytes: Uint8Array; gzipped: boolean }>;
   addOverlay: (layer: NiivueLayerSpec) => Promise<void>;
   addMeshOverlay: (layer: NiivueLayerSpec) => Promise<void>;
+  addMeshLayerOverlay?: (layer: NiivueLayerSpec, meshIndex?: number) => Promise<void>;
   setMeshOpacity: (opacity: number, meshIndex?: number) => void;
   setMeshShader: (shader: MeshShaderName, meshIndex?: number) => void;
   setFiberRadius: (radius: number, meshIndex?: number) => void;
   setFiberColor: (mode: FiberColorMode, meshIndex?: number) => void;
   setRegQcMode: (mode: RegQcMode, opts?: { wipeFraction?: number; checkerTiles?: number }) => void;
+  getRegQcMetrics?: () => import("./regqc-metrics.ts").RegistrationQcMetrics | undefined;
+  saveRegQcReportPng?: () => Promise<{ path: string; bytes: number; metrics?: import("./regqc-metrics.ts").RegistrationQcMetrics }>;
+  getVolumeHistogram?: () => import("./analysis.ts").VolumeHistogramResult | undefined;
   setClipPlane: (clipPlane: ClipPlaneTuple | undefined) => void;
   computeBrainMask: (opts?: { addAsOverlay?: boolean }) => Promise<BrainMaskSaveResult>;
   saveScreenshot: (filename?: string) => void;

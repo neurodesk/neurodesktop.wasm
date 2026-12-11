@@ -33,6 +33,7 @@ export function buildNiivueDom(
     refs.minInput = tb.minInput;
     refs.maxInput = tb.maxInput;
     refs.autoWinBtn = tb.autoWinBtn;
+    refs.histBtn = tb.histBtn;
     refs.quickOpSelect = tb.quickOpSelect;
     refs.frameWrap = tb.frameWrap;
     refs.frameInput = tb.frameInput;

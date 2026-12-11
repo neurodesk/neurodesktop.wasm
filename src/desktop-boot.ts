@@ -101,6 +101,19 @@ export function initDesktopRuntime(shell: DesktopShellDeps): DesktopRuntime {
       dataPanel?.syncPersistUi();
       await localMounts.restore().catch(() => {});
       dataPanel?.enableMountButton();
+      const bundleUrl = new URLSearchParams(location.search).get("bundle")?.trim();
+      if (bundleUrl) {
+        void import("./storage/hosted-bundle-ui.ts")
+          .then(({ handleHostedBundleParam }) =>
+            handleHostedBundleParam(bundleUrl, {
+              workspace,
+              opfs,
+              onStatus: (msg) => appendLog(`\nWorkshop bundle: ${msg}\n`),
+              onImported: () => dataPanel?.refreshUsage(),
+            }),
+          )
+          .catch((err) => appendLog(`\nWorkshop bundle failed: ${errorText(err)}\n`));
+      }
     });
 
   let activeCvmfs: Cvmfs | undefined;

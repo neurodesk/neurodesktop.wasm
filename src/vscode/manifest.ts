@@ -35,6 +35,8 @@ export const manifest: IExtensionManifest = {
       { command: "neurodesk.selectNotebookContainer", title: "Run notebook in container…", category: "Neurodesk", icon: "$(package)" },
       { command: "neurodesk.openPort", title: "Open a server running in the containers…", category: "Neurodesk", icon: "$(radio-tower)" },
       { command: "neurodesk.restartKernel", title: "Restart notebook kernel", category: "Neurodesk", icon: "$(debug-restart)" },
+      { command: "neurodesk.openInNiivue", title: "Open Neuroimaging File in NiiVue…", category: "Neurodesk", icon: "$(eye)" },
+      { command: "neurodesk.openInEeg", title: "Open EEG / MEG File in EEG Viewer…", category: "Neurodesk", icon: "$(pulse)" },
     ],
     notebooks: [{
       type: "neurodesk-jupyter",

@@ -2,6 +2,7 @@ import { ExtensionHostKind, registerExtension } from "@codingame/monaco-vscode-a
 import * as vscode from "vscode";
 import { registerContainers } from "./containers.ts";
 import { registerVsCodeDisplay } from "./display.ts";
+import { registerEegEditor } from "./eeg.ts";
 import { WorkspaceProvider } from "./files.ts";
 import { registerVsCodeLocalFolders } from "./local-folders.ts";
 import { manifest } from "./manifest.ts";
@@ -166,9 +167,41 @@ export async function startVsCode(ctx: VsCodeShellContext): Promise<void> {
   });
 
   registerContainers(session.runtime, session.catalogue, session.defaultBuild);
-  registerNiivueEditor();
+  registerNiivueEditor({ workspace, files, opfs });
+  registerEegEditor({ workspace, onBeforeNavigate: () => opfs.beforeNavigate() });
   registerNotebooks(session.runtime, session.catalogue);
   registerPorts(session.runtime);
+
+  vscode.commands.registerCommand("neurodesk.openInNiivue", async () => {
+    const matches = await workspace.find(/\.(nii(\.gz)?|mgz|mgh|nrrd|nhdr|mha|mhd|head|mif(\.gz)?|gii|obj|stl|vtk|mz3|ply|pial|white|inflated|sphere|smoothwm|trk|tck|trx|niivue\.json)$/i);
+    if (!matches.length) {
+      void vscode.window.showInformationMessage("No neuroimaging files or .niivue.json bookmarks found in /data.");
+      return;
+    }
+    const picked = await vscode.window.showQuickPick(matches, {
+      title: "Open in NiiVue Viewer",
+      placeHolder: "Select a volume, mesh, or .niivue.json scene bookmark in /data",
+    });
+    if (picked) {
+      await vscode.commands.executeCommand("vscode.open", vscode.Uri.file(`/data/${picked}`));
+    }
+  });
+
+  vscode.commands.registerCommand("neurodesk.openInEeg", async () => {
+    const matches = await workspace.find(/\.(edf|bdf|vhdr|fif|set)$/i);
+    if (!matches.length) {
+      void vscode.window.showInformationMessage("No EEG/MEG files (.edf, .bdf, .vhdr, .fif, .set) found in /data.");
+      return;
+    }
+    const picked = await vscode.window.showQuickPick(matches, {
+      title: "Open in EEG Viewer",
+      placeHolder: "Select an electrophysiology recording in /data",
+    });
+    if (picked) {
+      await vscode.commands.executeCommand("vscode.open", vscode.Uri.file(`/data/${picked}`));
+    }
+  });
+
   ctx.removeSplash();
 
   const initialOpen = sanitizeRelativeWorkspacePath(queryParams.get("open") ?? undefined);
@@ -178,6 +211,13 @@ export async function startVsCode(ctx: VsCodeShellContext): Promise<void> {
         return vscode.commands.executeCommand("vscode.open", vscode.Uri.file(`/data/${initialOpen}`));
       }
     }).catch(() => {});
+  }
+
+  const bundleUrl = queryParams.get("bundle")?.trim();
+  if (bundleUrl) {
+    void import("./storage-commands.ts")
+      .then(({ importHostedVsCodeSessionBundle }) => importHostedVsCodeSessionBundle(bundleUrl, storageDeps))
+      .catch((err) => void vscode.window.showErrorMessage(`Workshop bundle failed: ${errorText(err)}`));
   }
 
   const isLoopback = location.hostname === "127.0.0.1" || location.hostname === "localhost";

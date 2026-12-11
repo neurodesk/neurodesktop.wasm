@@ -24,6 +24,7 @@ export interface NiivueDomRefs {
   minInput?: HTMLInputElement;
   maxInput?: HTMLInputElement;
   autoWinBtn?: HTMLButtonElement;
+  histBtn?: HTMLButtonElement;
   quickOpSelect?: HTMLSelectElement;
   frameWrap?: HTMLLabelElement;
   frameInput?: HTMLInputElement;
@@ -71,6 +72,7 @@ export interface NiivueViewState {
   showClusters: boolean;
   readonly volumeWorkspacePaths: Map<string, string>;
   readonly meshWorkspacePaths: Map<string, string>;
+  readonly meshLayerWorkspacePaths: Map<string, string[]>;
   readonly meshShaderNames: Map<string, MeshShaderName>;
   readonly stateListeners: Set<(state: NiivueState) => void>;
   readonly savedOpacity: Map<string, number>;
@@ -107,6 +109,7 @@ export function createNiivueViewState(initialColormap = "gray"): NiivueViewState
     showClusters: false,
     volumeWorkspacePaths: new Map<string, string>(),
     meshWorkspacePaths: new Map<string, string>(),
+    meshLayerWorkspacePaths: new Map<string, string[]>(),
     meshShaderNames: new Map<string, MeshShaderName>(),
     stateListeners: new Set<(state: NiivueState) => void>(),
     savedOpacity: new Map<string, number>(),

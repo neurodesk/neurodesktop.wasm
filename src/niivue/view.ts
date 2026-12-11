@@ -12,6 +12,7 @@ import {
 } from "./view-context.ts";
 import { createCrosshairSection } from "./view-crosshair.ts";
 import { buildNiivueDom } from "./view-dom.ts";
+import { createHistogramSection } from "./view-histogram.ts";
 import { runNiivueInit } from "./view-init.ts";
 import { createLayerControls } from "./view-layers.ts";
 import { createMeshSection } from "./view-mesh.ts";
@@ -214,9 +215,16 @@ export function createNiivueViewer(
 
   const meshSection = createMeshSection({
     nv,
+    io,
     state,
     layerResolver,
     emitStateChange,
+  });
+
+  const histogramSection = createHistogramSection({
+    nv,
+    state,
+    setWindowRange: (calMin, calMax) => layerControls.setWindowRange(calMin, calMax),
   });
 
   const regQcSection = createRegQcSection({
@@ -228,8 +236,22 @@ export function createNiivueViewer(
     emitStateChange,
   });
 
+  if (dom.histBtn) {
+    dom.histBtn.addEventListener("click", () => {
+      const next = !histogramSection.isVisible();
+      histogramSection.setVisible(next);
+      dom.histBtn!.classList.toggle("nv-btn-active", next);
+      dom.histBtn!.setAttribute("aria-pressed", String(next));
+      if (!state.disposed && state.ready) {
+        try {
+          nv.resizeListener();
+        } catch {}
+      }
+    });
+  }
+
   if (spec.showToolbar !== false) {
-    dom.stage.before(meshSection.element, regQcSection.element);
+    dom.stage.before(histogramSection.element, meshSection.element, regQcSection.element);
   }
 
   const sceneSection = createSceneSection({
@@ -250,6 +272,7 @@ export function createNiivueViewer(
     getClipPlane: () => regQcSection.getClipPlane(),
     setClipPlane: (cp) => regQcSection.setClipPlane(cp),
     applyMeshBookmarkSettings: (idx, bm) => meshSection.applyMeshBookmarkSettings(idx, bm),
+    addMeshLayerOverlay: (layer, idx) => meshSection.addMeshLayerOverlay(layer, idx),
     detectDwiSidecarsForBackground: () => qcSection.detectDwiSidecarsForBackground(),
     detectMotionSidecarForBackground: () => qcSection.detectMotionSidecarForBackground(),
     setSliceType: (kind) => layerControls.setSliceType(kind),
@@ -318,6 +341,7 @@ export function createNiivueViewer(
     syncLayerControls: () => layerControls.syncLayerControls(),
     syncMeshControls: () => meshSection.syncMeshControls(),
     syncRegQcControls: () => regQcSection.syncControls(),
+    setRegQcMode: (mode) => regQcSection.setRegQcMode(mode),
     detectDwiSidecarsForBackground: () => qcSection.detectDwiSidecarsForBackground(),
     detectMotionSidecarForBackground: () => qcSection.detectMotionSidecarForBackground(),
     emitStateChange,
@@ -372,8 +396,15 @@ export function createNiivueViewer(
       regQcSection.resetForSceneChange();
       layerControls.setActiveLayer(idx);
     },
-    setWindowRange: layerControls.setWindowRange,
-    autoWindowRange: layerControls.autoWindowRange,
+    setWindowRange: (calMin, calMax) => {
+      layerControls.setWindowRange(calMin, calMax);
+      if (histogramSection.isVisible()) histogramSection.refresh();
+    },
+    autoWindowRange: () => {
+      const r = layerControls.autoWindowRange();
+      if (histogramSection.isVisible()) histogramSection.refresh();
+      return r;
+    },
     setFrame4D: (frame) => cineController.setFrame4D(frame),
     setCinePlayback: (playing, fps) => cineController.setCinePlayback(playing, fps),
     setDrawing: roiSection.setDrawing,
@@ -406,11 +437,15 @@ export function createNiivueViewer(
       await addOverlayAndSync(layer);
     },
     addMeshOverlay: meshSection.addMeshOverlay,
+    addMeshLayerOverlay: meshSection.addMeshLayerOverlay,
     setMeshOpacity: meshSection.setMeshOpacity,
     setMeshShader: meshSection.setMeshShader,
     setFiberRadius: meshSection.setFiberRadius,
     setFiberColor: meshSection.setFiberColor,
     setRegQcMode: regQcSection.setComparisonMode,
+    getRegQcMetrics: regQcSection.getMetrics,
+    saveRegQcReportPng: regQcSection.saveRegQcReportPng,
+    getVolumeHistogram: histogramSection.refresh,
     setClipPlane: regQcSection.setClipPlane,
     computeBrainMask: regQcSection.runBrainMask,
     saveScreenshot: layerControls.saveScreenshot,

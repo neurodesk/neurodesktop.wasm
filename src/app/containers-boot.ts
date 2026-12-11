@@ -447,6 +447,19 @@ export function initContainersApp(): ContainersRuntimeHandle {
         // Ignore missing ?open= file.
       }
     }
+    const bundleUrl = searchParams.get("bundle")?.trim();
+    if (bundleUrl) {
+      void import("../storage/hosted-bundle-ui.ts")
+        .then(({ handleHostedBundleParam }) =>
+          handleHostedBundleParam(bundleUrl, {
+            workspace,
+            opfs,
+            onStatus: (msg, kind) => toast(msg, kind === "error" ? "error" : undefined),
+            onImported: () => refresh(),
+          }),
+        )
+        .catch((err) => toast(`Workshop bundle failed: ${errorText(err)}`, "error"));
+    }
     const isLoopback = location.hostname === "127.0.0.1" || location.hostname === "localhost";
     if (isLoopback && searchParams.get("e2e") === "1") {
       const { installContainersE2EHooks } = await import("./e2e-hooks.ts");

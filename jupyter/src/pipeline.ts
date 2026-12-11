@@ -35,6 +35,7 @@ import {
 } from "./pipeline-compile.ts";
 import { buildPipelineNotebook, exportPipelineProvenance } from "./pipeline-export.ts";
 import {
+  computePipelineResumePlan,
   executeSinglePipeline,
   renderPipelineBatchPanel,
   type BatchItemStatus,
@@ -73,6 +74,7 @@ export class PipelineBuilderWidget extends Widget {
   private readonly _previewEl: HTMLPreElement;
   private readonly _logEl: HTMLPreElement;
   private readonly _runBtn: HTMLButtonElement;
+  private readonly _resumeBtn: HTMLButtonElement;
   private readonly _cancelBtn: HTMLButtonElement;
   private readonly _exportBtn: HTMLButtonElement;
   private readonly _includeQcCheckbox: HTMLInputElement;
@@ -307,6 +309,15 @@ export class PipelineBuilderWidget extends Widget {
     this._runBtn.style.cssText = PRIMARY_CSS;
     this._runBtn.addEventListener("click", () => void this._runPipeline());
 
+    this._resumeBtn = document.createElement("button");
+    this._resumeBtn.type = "button";
+    this._resumeBtn.textContent = "Resume from Failed Step";
+    this._resumeBtn.title = "Keep completed earlier steps (after verifying their /data outputs exist) and resume from the first failed or cancelled step";
+    this._resumeBtn.setAttribute("data-testid", "nd-pipeline-resume-btn");
+    this._resumeBtn.style.cssText = BTN_CSS;
+    this._resumeBtn.hidden = true;
+    this._resumeBtn.addEventListener("click", () => void this._resumePipeline());
+
     this._cancelBtn = document.createElement("button");
     this._cancelBtn.type = "button";
     this._cancelBtn.textContent = "Cancel";
@@ -357,6 +368,7 @@ export class PipelineBuilderWidget extends Widget {
 
     actions.append(
       this._runBtn,
+      this._resumeBtn,
       this._cancelBtn,
       this._exportBtn,
       exportJsonBtn,
@@ -635,6 +647,10 @@ export class PipelineBuilderWidget extends Widget {
       removeBtn.disabled = this._running;
       removeBtn.addEventListener("click", () => {
         this._steps.splice(i, 1);
+        for (let j = i; j < this._steps.length; j++) {
+          this._steps[j].status = "idle";
+        }
+        this._lastRunProvenance = undefined;
         this._render();
       });
       moveBtns.append(removeBtn);
@@ -645,7 +661,7 @@ export class PipelineBuilderWidget extends Widget {
       grid.style.cssText = "display:grid;grid-template-columns:repeat(auto-fill,minmax(240px,1fr));gap:8px;";
 
       for (const inp of descriptor.inputs) {
-        grid.append(this._renderStepInput(step, inp, upstreamPool));
+        grid.append(this._renderStepInput(i, step, inp, upstreamPool));
       }
       card.append(grid);
 
@@ -729,9 +745,18 @@ export class PipelineBuilderWidget extends Widget {
       }
       this._previewEl.textContent = previewLines.join("\n");
     }
+
+    const resumePlan = !this._batchMode ? computePipelineResumePlan(compiled) : undefined;
+    const showResume = Boolean(!this._running && resumePlan?.canResume);
+    this._resumeBtn.hidden = !showResume;
+    this._resumeBtn.disabled = this._running || !showResume;
+    if (resumePlan?.canResume) {
+      this._resumeBtn.textContent = `Resume from Step ${resumePlan.startIndex + 1}`;
+    }
   }
 
   private _renderStepInput(
+    stepIdx: number,
     step: PipelineStep,
     inp: BridgeToolInput,
     upstreamPool: { stepIdx: number; stepId: string; stepName: string; output: BridgeResolvedOutput }[],
@@ -744,7 +769,15 @@ export class PipelineBuilderWidget extends Widget {
       disabled: this._running,
       btnCss: BTN_CSS,
       fieldCss: FIELD_CSS,
-      onChange: () => this._render(),
+      onChange: () => {
+        if (step.status === "done") {
+          for (let j = stepIdx; j < this._steps.length; j++) {
+            this._steps[j].status = "idle";
+          }
+          this._lastRunProvenance = undefined;
+        }
+        this._render();
+      },
     });
   }
 
@@ -778,12 +811,14 @@ export class PipelineBuilderWidget extends Widget {
       setLastRunProvenance: (snap) => {
         this._lastRunProvenance = snap;
       },
+      getLastRunProvenance: () => this._lastRunProvenance,
       batchStatusByItem: this._batchStatusByItem,
       batchRootSelect: this._batchRootSelect,
       batchGlobInput: this._batchGlobInput,
       batchSkipExisting: this._batchSkipExisting,
       logEl: this._logEl,
       runBtn: this._runBtn,
+      resumeBtn: this._resumeBtn,
       cancelBtn: this._cancelBtn,
       exportBtn: this._exportBtn,
       compileSingle: () => this._compile(),
@@ -796,6 +831,10 @@ export class PipelineBuilderWidget extends Widget {
 
   private async _runPipeline(): Promise<void> {
     await executeSinglePipeline(this._runnerCtx());
+  }
+
+  private async _resumePipeline(): Promise<void> {
+    await executeSinglePipeline(this._runnerCtx(), { resumeFromFailed: true });
   }
 
   private _currentBatchConfig(): ProvenanceBatchConfig {

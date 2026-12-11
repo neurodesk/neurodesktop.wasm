@@ -1,0 +1,1523 @@
+import {
+  BROWSER_LOCAL_PROVIDER_ID,
+  isBrowserLocalLanguageModel,
+  makeAbortError,
+  ZERO_EGRESS_LOCAL_TOOL_NAMES,
+} from "./ai-local-constants.ts";
+import {
+  LocalChatPrivacyStore,
+  type GuardableChatMessage,
+  type LocalChatPrivacySnapshot,
+  type LocalChatStorageLike,
+} from "./ai-local-privacy.ts";
+
+/** Structural contract for Jupyternaut `AgentManager` used by the zero-egress runtime guard. */
+export interface GuardableAgentManager {
+  activeProvider?: string;
+  selectedAgentTools?: Record<string, unknown>;
+  _history?: unknown[];
+  _settingsModel?: {
+    getProvider?: (id?: string) => { id?: string; provider?: string } | null | undefined;
+  };
+  _agentConfig?: {
+    model?: unknown;
+    providerInfo?: { id?: string } | null;
+    tools?: Record<string, unknown>;
+    shouldUseTools?: boolean;
+  } | null;
+  _agent?: {
+    stream?: (args: { messages?: unknown[]; [key: string]: unknown }) => Promise<unknown>;
+  } | null;
+  _agentEvent?: {
+    emit?: (event: { type: string; data?: unknown }) => void;
+  } | null;
+  _createModel?: () => Promise<unknown>;
+  _buildRuntimeTools?: (options: {
+    providerInfo?: { id?: string } | null;
+    customSettings?: unknown;
+    functionTools?: Record<string, unknown>;
+    includeProviderTools?: boolean;
+  }) => Record<string, unknown>;
+  _rebuildAgent?: () => void;
+  _handleApprovalRequest?: (
+    part: { approvalId?: string; toolCall?: { toolCallId?: string; toolName?: string } },
+    result: {
+      approvalProcessed?: boolean;
+      aborted?: boolean;
+      approvalResponse?: {
+        role?: string;
+        content?: Array<{ type?: string; approvalId?: string; approved?: boolean }>;
+      };
+    },
+  ) => Promise<void>;
+  setActiveProvider?: (provider: string) => Promise<void> | void;
+  setHistory?: (messages: unknown[]) => void;
+  textResponse?: (messages: Array<{ role: string; content: unknown }>) => Promise<string>;
+  generateResponse?: (message: unknown) => Promise<unknown>;
+  stopStreaming?: (reason?: string) => void;
+  approveToolCall?: (toolCallId: string, reason?: string) => void;
+  rejectToolCall?: (toolCallId: string, reason?: string) => void;
+  initializeAgent?: (mcpTools?: Record<string, unknown>) => Promise<void>;
+}
+
+/** Structural contract for Jupyternaut `AgentManagerFactory` used by the zero-egress runtime guard. */
+export interface GuardableAgentManagerFactory {
+  createAgent?: (...args: unknown[]) => GuardableAgentManager;
+  _agentManagers?: GuardableAgentManager[];
+}
+
+export interface ZeroEgressGuardDeps {
+  getLocalTool: (name: string) => unknown;
+  allowedToolNames?: ReadonlySet<string>;
+}
+
+export interface ZeroEgressFactoryGuardHandle {
+  attached: boolean;
+  hasUnguardedManager: () => boolean;
+}
+
+
+export interface GuardableChatModel {
+  id?: string;
+  name?: string;
+  ready?: Promise<unknown>;
+  messages?: readonly GuardableChatMessage[];
+  sendMessage?: (...args: unknown[]) => Promise<string | null | undefined> | string | null | undefined;
+}
+
+export interface GuardablePersona {
+  model?: GuardableChatModel;
+  _model?: GuardableChatModel;
+  agentManager?: GuardableAgentManager;
+  _agent?: GuardableAgentManager;
+  _streamingMessage?: Map<string, { id?: string }>;
+  _settingsModel?: {
+    getProvider?: (id?: string) => { id?: string; provider?: string } | null | undefined;
+  };
+  _respond?: (
+    messageId: string,
+    body: string,
+    attachments?: unknown[],
+    provider?: string,
+  ) => Promise<void>;
+  _rebuildHistory?: (messages?: readonly GuardableChatMessage[]) => Promise<void>;
+  _handleMessageStart?: (event: { type?: string; data?: { messageId?: string } }) => Promise<void> | void;
+  _handleToolCallStart?: (event: { type?: string; data?: { callId?: string } }) => Promise<void> | void;
+  _handleToolCallComplete?: (event: { type?: string; data?: { callId?: string } }) => Promise<void> | void;
+}
+
+export interface GuardablePersonaRegistry {
+  personaAdded?: {
+    connect: (slot: (sender: unknown, persona: GuardablePersona) => void) => void;
+  };
+  _personas?: Map<unknown, GuardablePersona>;
+}
+
+interface LocalTurnGuardContext {
+  readonly body: string;
+  readonly startedLocal: boolean;
+  touchedLocal: boolean;
+  generationStarted: boolean;
+  generationBlocked: boolean;
+  usedProxy: boolean;
+  readonly onGenerationStart?: () => void;
+  readonly onGenerationEnd?: () => void;
+}
+
+interface ManagerPrivacyBridge {
+  markLocalTainted: () => void;
+  runWithTrustedRemoteHistory: <T>(fn: () => Promise<T>) => Promise<T>;
+  registerImplicitTurnCandidates: (getCandidates: () => readonly LocalTurnGuardContext[]) => void;
+  generateResponseForTurn: (turn: LocalTurnGuardContext, message: unknown) => Promise<unknown>;
+  hasEventOriginTracking: () => boolean;
+  getEventOrigin: (eventKey: string) => boolean | undefined;
+}
+
+const guardedAgentManagers = new WeakSet<object>();
+const managerPrivacyBridges = new WeakMap<object, ManagerPrivacyBridge>();
+const personaUnguardedTurnState = new WeakMap<
+  object,
+  {
+    pendingTurn: LocalTurnGuardContext | undefined;
+    candidatePools: Array<() => readonly LocalTurnGuardContext[]>;
+  }
+>();
+
+function messageMatchesTurnBody(message: unknown, body: string): boolean {
+  if (!body) return false;
+  if (typeof message === "string") return message === body;
+  if (Array.isArray(message)) {
+    return message.some(
+      (part) => part && typeof part === "object" && (part as { text?: unknown }).text === body,
+    );
+  }
+  if (message && typeof message === "object") {
+    const m = message as { body?: unknown; text?: unknown; content?: unknown };
+    if (m.body === body || m.text === body || m.content === body) return true;
+  }
+  return false;
+}
+
+function makeAmbiguousImplicitTurnGuard(
+  matchingCandidates: readonly LocalTurnGuardContext[],
+): LocalTurnGuardContext {
+  const anyLocal = matchingCandidates.some((t) => t.startedLocal);
+  let touched = false;
+  return {
+    body: "",
+    startedLocal: anyLocal,
+    get touchedLocal() {
+      return touched;
+    },
+    set touchedLocal(value: boolean) {
+      touched = value;
+      if (value) {
+        for (const c of matchingCandidates) {
+          c.touchedLocal = true;
+        }
+      }
+    },
+    generationStarted: false,
+    generationBlocked: false,
+    usedProxy: false,
+  };
+}
+
+function resolveImplicitTurnFromPools(
+  pools: ReadonlyArray<() => readonly LocalTurnGuardContext[]>,
+  message: unknown,
+): LocalTurnGuardContext | undefined {
+  const allCandidates: LocalTurnGuardContext[] = [];
+  for (const getPool of pools) {
+    for (const t of getPool()) {
+      if (!t.usedProxy && !t.generationStarted) {
+        allCandidates.push(t);
+      }
+    }
+  }
+  if (allCandidates.length === 0) return undefined;
+  const bodyMatches = allCandidates.filter((t) => messageMatchesTurnBody(message, t.body));
+  if (bodyMatches.length === 1) return bodyMatches[0];
+  if (bodyMatches.length > 1) {
+    // Ambiguous match across multiple pending turns: enforce fail-closed local guard WITHOUT
+    // consuming (`generationStarted = true`) any real persona's turn!
+    return makeAmbiguousImplicitTurnGuard(bodyMatches);
+  }
+  if (allCandidates.length === 1) return allCandidates[0];
+  // Ambiguous multi-turn fallback with no body match: fail closed WITHOUT consuming real turns!
+  return makeAmbiguousImplicitTurnGuard(allCandidates);
+}
+const guardedAgentFactories = new WeakMap<object, ZeroEgressFactoryGuardHandle>();
+const guardedPersonas = new WeakSet<object>();
+const guardedPersonaRegistries = new WeakSet<object>();
+
+
+interface AgentBuildSnapshot {
+  providerId: string | undefined;
+  model: unknown;
+  isLocalModel: boolean;
+  modelProviderMismatch: boolean;
+  tools: Record<string, unknown>;
+}
+
+interface ApprovalBinding {
+  toolCallId?: string;
+  toolName: string;
+  toolImpl: unknown;
+  providerId: string | undefined;
+  isLocalModel: boolean;
+}
+
+/**
+ * Installs runtime zero-egress enforcement, per-stream approval-implementation binding,
+ * bidirectional model-identity verification, non-aborting local-history isolation, and
+ * cross-provider turn abort protection on a Jupyternaut `AgentManager`:
+ * 1. Filters `_buildRuntimeTools` for `Neurodesk Local` so `this._agent.tools` contains ONLY
+ *    allowlisted local `IToolRegistry` implementations verified by exact object identity.
+ * 2. Verifies BOTH directions of model/provider agreement (`isBrowserLocalLanguageModel(model)`
+ *    vs `providerInfo.id === BROWSER_LOCAL_PROVIDER_ID`) so async provider-switch races never
+ *    stream through a mismatched model or MCP tool map.
+ * 3. Freezes `{ providerId, model, isLocalModel, tools }` at `this._agent` build time, reads
+ *    `streamResult.stream` once (zero unused SDK tees), binds every `tool-approval-request`
+ *    to that stream's immutable snapshot, and enforces AI SDK 7.1.4's final-tool-message
+ *    completion rules with strict `toolCallId` equality (including empty-string IDs).
+ * 4. Aborts an in-flight `Neurodesk Local` turn on provider switch and isolates local-origin
+ *    messages from remote `generateResponse` / `textResponse` turns WITHOUT calling `setHistory`
+ *    mid-turn (preserving multi-turn context for post-switch remote turns).
+ */
+export function installZeroEgressAgentManagerGuard(
+  manager: GuardableAgentManager | null | undefined,
+  deps: ZeroEgressGuardDeps,
+): boolean {
+  if (!manager || typeof manager !== "object") return false;
+  if (guardedAgentManagers.has(manager)) return true;
+  if (typeof manager._buildRuntimeTools !== "function" || typeof manager._rebuildAgent !== "function") {
+    return false;
+  }
+  guardedAgentManagers.add(manager);
+
+  const allowedNames = deps.allowedToolNames ?? ZERO_EGRESS_LOCAL_TOOL_NAMES;
+  const origBuildRuntimeTools = manager._buildRuntimeTools;
+  const origRebuildAgent = manager._rebuildAgent;
+  const origHandleApprovalRequest = manager._handleApprovalRequest;
+  const origApproveToolCall = manager.approveToolCall;
+  const origGenerateResponse = manager.generateResponse;
+  const origStopStreaming = manager.stopStreaming;
+  const origSetActiveProvider = manager.setActiveProvider;
+  const origSetHistory = manager.setHistory;
+  const origTextResponse = manager.textResponse;
+
+  let turnDepth = 0;
+  let activeTurnStartedLocal = false;
+  let activeTurnAbortedForProviderSwitch = false;
+  let localHistoryTainted = false;
+  let trustedRemoteHistoryDepth = 0;
+  let pendingExplicitTurn: LocalTurnGuardContext | undefined;
+  const implicitTurnCandidatePools: Array<() => readonly LocalTurnGuardContext[]> = [];
+  const activeGenerateTurns: LocalTurnGuardContext[] = [];
+  let liveLocalStreams = 0;
+  let lastYieldedStreamIsLocal: boolean | undefined = undefined;
+  const eventOrigins = new Map<string, boolean>();
+  const recordEventOrigin = (key: string, isLocal: boolean): void => {
+    const prev = eventOrigins.get(key);
+    eventOrigins.set(key, prev === true || isLocal);
+    if (eventOrigins.size > 2000) {
+      const oldest = eventOrigins.keys().next().value;
+      if (oldest !== undefined) eventOrigins.delete(oldest);
+    }
+  };
+  let eventOriginTrackingActive = false;
+  const localOriginMessages = new WeakSet<object>();
+  const remoteOriginMessages = new WeakSet<object>();
+  const pendingBindings = new Map<string, ApprovalBinding>();
+  const approvalIdBindings = new Map<string, ApprovalBinding>();
+  const toolCallBindings = new Map<string, ApprovalBinding>();
+
+  const captureCurrentSnapshot = (): AgentBuildSnapshot => {
+    const providerId = manager._agentConfig?.providerInfo?.id;
+    const model = manager._agentConfig?.model;
+    const providerClaimsLocal = providerId === BROWSER_LOCAL_PROVIDER_ID;
+    const isBrandedLocal = model !== undefined ? isBrowserLocalLanguageModel(model) : false;
+    // Reject mismatches in BOTH directions (remote model labeled local OR local model labeled remote).
+    const modelProviderMismatch = model !== undefined && providerClaimsLocal !== isBrandedLocal;
+    const isLocalModel =
+      model !== undefined ? isBrandedLocal && providerClaimsLocal : providerClaimsLocal;
+    return {
+      providerId,
+      model,
+      isLocalModel,
+      modelProviderMismatch,
+      tools: { ...(manager._agentConfig?.tools ?? {}) },
+    };
+  };
+
+  const isCurrentAgentStrictlyLocal = (): boolean => {
+    const snap = captureCurrentSnapshot();
+    return snap.isLocalModel && !snap.modelProviderMismatch;
+  };
+
+  const matchesSnapshot = (binding: ApprovalBinding, snapshot: AgentBuildSnapshot): boolean => {
+    if (snapshot.modelProviderMismatch) return false;
+    if (snapshot.providerId !== binding.providerId) return false;
+    if (snapshot.isLocalModel !== binding.isLocalModel) return false;
+    const toolImpl = snapshot.tools[binding.toolName];
+    return binding.toolImpl !== undefined && toolImpl === binding.toolImpl;
+  };
+
+  const matchesCurrentImplementation = (binding: ApprovalBinding): boolean =>
+    matchesSnapshot(binding, captureCurrentSnapshot());
+
+  const clearTurnBindings = (): void => {
+    pendingBindings.clear();
+    approvalIdBindings.clear();
+    toolCallBindings.clear();
+    activeTurnStartedLocal = false;
+    activeTurnAbortedForProviderSwitch = false;
+  };
+
+  const abortLocalTurnForProviderChange = (): void => {
+    activeTurnAbortedForProviderSwitch = true;
+    localHistoryTainted = true;
+    if (typeof manager.stopStreaming === "function") {
+      manager.stopStreaming("Switched provider while a Neurodesk Local zero-egress turn was in progress.");
+    }
+  };
+
+  // Directly filters `_history` WITHOUT calling `setHistory()` (which calls `stopStreaming()`
+  // and would abort an active remote controller!), keeping post-switch remote messages intact.
+  const stripLocalHistoryInPlace = (): void => {
+    if (!localHistoryTainted || !Array.isArray(manager._history)) return;
+    manager._history = manager._history.filter(
+      (m) => m && typeof m === "object" && remoteOriginMessages.has(m) && !localOriginMessages.has(m),
+    );
+  };
+
+  const tagHistoryEntries = (asLocal: boolean): void => {
+    if (!Array.isArray(manager._history)) return;
+    for (const msg of manager._history) {
+      if (!msg || typeof msg !== "object") continue;
+      if (asLocal) {
+        if (!remoteOriginMessages.has(msg)) {
+          localOriginMessages.add(msg);
+        }
+      } else if (!localOriginMessages.has(msg)) {
+        remoteOriginMessages.add(msg);
+      }
+    }
+  };
+
+  // Wrap `_agentEvent.emit` synchronously so every `message_start` / `tool_call_start` / `tool_call_complete`
+  // event carries immutable originating-generation local/remote ownership, even when `Persona._handleMessageStart`
+  // finishes awaiting `_model.sendMessage` during a subsequent remote turn!
+  const agentEventEmitter = manager._agentEvent;
+  if (agentEventEmitter && typeof agentEventEmitter.emit === "function") {
+    eventOriginTrackingActive = true;
+    const origEmit = agentEventEmitter.emit;
+    agentEventEmitter.emit = function guardedAgentEventEmit(
+      this: typeof agentEventEmitter,
+      event: { type: string; data?: unknown },
+    ) {
+      // Fail closed whenever ANY local stream is live (so a concurrent remote iterator cannot
+      // overwrite local attribution); otherwise prefer the exact `agentSnapshot.isLocalModel` of
+      // the yielding stream so rebuilding `_agentConfig` for local mid-stream does not misclassify
+      // a lone remote stream's reply!
+      const originIsLocal =
+        liveLocalStreams > 0 ||
+        (lastYieldedStreamIsLocal !== undefined
+          ? lastYieldedStreamIsLocal
+          : activeTurnStartedLocal ||
+            activeGenerateTurns.some((t) => t.startedLocal || t.touchedLocal) ||
+            isCurrentAgentStrictlyLocal());
+      const data = event?.data as { messageId?: unknown; callId?: unknown } | undefined;
+      if (event?.type === "message_start" && typeof data?.messageId === "string" && data.messageId) {
+        recordEventOrigin(`msg:${data.messageId}`, originIsLocal);
+      } else if (
+        (event?.type === "tool_call_start" || event?.type === "tool_call_complete") &&
+        typeof data?.callId === "string" &&
+        data.callId
+      ) {
+        recordEventOrigin(`tool:${data.callId}`, originIsLocal);
+      }
+      return origEmit.call(this, event);
+    };
+  }
+
+  managerPrivacyBridges.set(manager, {
+    markLocalTainted: () => {
+      localHistoryTainted = true;
+      tagHistoryEntries(true);
+    },
+    runWithTrustedRemoteHistory: async <T>(fn: () => Promise<T>): Promise<T> => {
+      trustedRemoteHistoryDepth += 1;
+      try {
+        return await fn();
+      } finally {
+        trustedRemoteHistoryDepth -= 1;
+      }
+    },
+    registerImplicitTurnCandidates: (getCandidates) => {
+      if (!implicitTurnCandidatePools.includes(getCandidates)) {
+        implicitTurnCandidatePools.push(getCandidates);
+      }
+    },
+    generateResponseForTurn: async (turn, message) => {
+      const prev = pendingExplicitTurn;
+      pendingExplicitTurn = turn;
+      try {
+        return await manager.generateResponse?.(message);
+      } finally {
+        if (pendingExplicitTurn === turn) {
+          pendingExplicitTurn = prev;
+        }
+      }
+    },
+    hasEventOriginTracking: () => eventOriginTrackingActive,
+    getEventOrigin: (eventKey: string) => eventOrigins.get(eventKey),
+  });
+
+  const wrapAgentStreamForApprovalBinding = (): void => {
+    const agent = manager._agent;
+    if (!agent || typeof agent.stream !== "function") return;
+    const origStream = agent.stream;
+    // Freeze the provider, model identity, and executable tool map for THIS built agent instance
+    // so approvals emitted by its streams always bind to the emitting implementation.
+    const agentSnapshot = captureCurrentSnapshot();
+
+    agent.stream = async function guardedStream(
+      this: typeof agent,
+      args: { messages?: unknown[]; [key: string]: unknown },
+    ) {
+      // Never stream through a mismatched model/provider pairing in either direction.
+      if (agentSnapshot.modelProviderMismatch) {
+        throw makeAbortError();
+      }
+      if (turnDepth > 0 && !activeTurnStartedLocal && agentSnapshot.isLocalModel) {
+        activeTurnStartedLocal = true;
+      }
+      if (agentSnapshot.isLocalModel) {
+        localHistoryTainted = true;
+        for (const t of activeGenerateTurns) {
+          t.touchedLocal = true;
+        }
+      }
+      if (
+        activeTurnAbortedForProviderSwitch ||
+        ((activeTurnStartedLocal || activeGenerateTurns.some((t) => t.startedLocal)) && !agentSnapshot.isLocalModel)
+      ) {
+        throw makeAbortError();
+      }
+
+      let callArgs = args;
+      if (args && Array.isArray(args.messages)) {
+        let messages = args.messages;
+
+        // Strip any local-origin messages from remote streams without calling setHistory/stopStreaming.
+        if (localHistoryTainted && !agentSnapshot.isLocalModel) {
+          const filtered = messages.filter(
+            (m) => !(m && typeof m === "object" && localOriginMessages.has(m)),
+          );
+          if (filtered.length !== messages.length) {
+            messages = filtered;
+          }
+        }
+
+        // Match AI SDK 7.1.4 `collectToolApprovals`: approvals are ONLY collected from the
+        // final message when `lastMessage.role === "tool"`, and ONLY tool results in that
+        // same final tool message suppress re-execution.
+        const lastIdx = messages.length - 1;
+        const lastMsg = lastIdx >= 0 ? messages[lastIdx] : undefined;
+        if (
+          lastMsg &&
+          typeof lastMsg === "object" &&
+          (lastMsg as { role?: string }).role === "tool" &&
+          Array.isArray((lastMsg as { content?: unknown }).content)
+        ) {
+          const lastContent = (lastMsg as { content: unknown[] }).content;
+          const approvalToToolCallId = new Map<string, string>();
+          for (const msg of messages) {
+            if (!msg || typeof msg !== "object") continue;
+            const m = msg as { role?: string; content?: unknown };
+            if (m.role !== "assistant" || !Array.isArray(m.content)) continue;
+            for (const part of m.content) {
+              if (!part || typeof part !== "object") continue;
+              const p = part as { type?: string; approvalId?: string; toolCallId?: string };
+              if (
+                p.type === "tool-approval-request" &&
+                typeof p.approvalId === "string" &&
+                typeof p.toolCallId === "string"
+              ) {
+                approvalToToolCallId.set(p.approvalId, p.toolCallId);
+              }
+            }
+          }
+
+          const lastMsgToolResultIds = new Set<string>();
+          for (const part of lastContent) {
+            if (!part || typeof part !== "object") continue;
+            const p = part as { type?: string; toolCallId?: string };
+            if (p.type === "tool-result" && typeof p.toolCallId === "string") {
+              lastMsgToolResultIds.add(p.toolCallId);
+            }
+          }
+
+          let contentChanged = false;
+          const nextLastContent = lastContent.map((part) => {
+            if (!part || typeof part !== "object") return part;
+            const p = part as { type?: string; approvalId?: string; approved?: boolean };
+            if (p.type === "tool-approval-response" && p.approved === true) {
+              const aid = typeof p.approvalId === "string" ? p.approvalId : undefined;
+              const linkedTcId = aid !== undefined ? approvalToToolCallId.get(aid) : undefined;
+              if (linkedTcId !== undefined && lastMsgToolResultIds.has(linkedTcId)) {
+                return part;
+              }
+              const binding = aid !== undefined ? approvalIdBindings.get(aid) : undefined;
+              // Fail closed: require a resolved toolCallId (even "") with exact equality against
+              // the live stream binding AND an exact snapshot match.
+              const toolCallMatches =
+                linkedTcId !== undefined &&
+                binding?.toolCallId !== undefined &&
+                binding.toolCallId === linkedTcId;
+              if (!binding || !matchesSnapshot(binding, agentSnapshot) || !toolCallMatches) {
+                contentChanged = true;
+                return { ...p, approved: false };
+              }
+            }
+            return part;
+          });
+
+          if (contentChanged) {
+            const nextMessages = [...messages];
+            nextMessages[lastIdx] = { ...(lastMsg as object), content: nextLastContent };
+            messages = nextMessages;
+          }
+        }
+
+        if (messages !== args.messages) {
+          callArgs = { ...args, messages };
+        }
+      }
+
+      const streamResult = await origStream.call(this, callArgs);
+      // Read `streamResult.stream` ONCE so AI SDK's `teeStream()` getter never creates unused branches.
+      if (streamResult && typeof streamResult === "object" && "stream" in streamResult) {
+        const rawStream = (streamResult as { stream?: unknown }).stream;
+        if (
+          rawStream &&
+          typeof rawStream === "object" &&
+          typeof (rawStream as Record<symbol, unknown>)[Symbol.asyncIterator] === "function"
+        ) {
+          const rawIterable = rawStream as AsyncIterable<unknown>;
+          const interceptedIterable: AsyncIterable<unknown> = {
+            async *[Symbol.asyncIterator]() {
+              if (agentSnapshot.isLocalModel) {
+                liveLocalStreams += 1;
+              }
+              try {
+                for await (const part of rawIterable) {
+                  if (part && typeof part === "object") {
+                    const p = part as {
+                      type?: string;
+                      approvalId?: string;
+                      toolCallId?: string;
+                      toolCall?: { toolCallId?: string; toolName?: string };
+                    };
+                    if (p.type === "tool-approval-request") {
+                      const toolName = p.toolCall?.toolName;
+                      const toolCallId = p.toolCall?.toolCallId;
+                      const approvalId = p.approvalId;
+                      if (typeof toolName === "string") {
+                        const binding: ApprovalBinding = {
+                          toolCallId,
+                          toolName,
+                          toolImpl: agentSnapshot.tools[toolName],
+                          providerId: agentSnapshot.providerId,
+                          isLocalModel: agentSnapshot.isLocalModel,
+                        };
+                        if (typeof approvalId === "string") {
+                          approvalIdBindings.set(approvalId, binding);
+                        }
+                        if (typeof toolCallId === "string") {
+                          toolCallBindings.set(toolCallId, binding);
+                        }
+                      }
+                    } else if (
+                      (p.type === "tool-result" || p.type === "tool-error" || p.type === "tool-output-denied") &&
+                      typeof p.toolCallId === "string"
+                    ) {
+                      toolCallBindings.delete(p.toolCallId);
+                      for (const [aid, b] of approvalIdBindings.entries()) {
+                        if (b.toolCallId === p.toolCallId) {
+                          approvalIdBindings.delete(aid);
+                        }
+                      }
+                    }
+                  }
+                  lastYieldedStreamIsLocal = agentSnapshot.isLocalModel;
+                  yield part;
+                }
+              } finally {
+                if (agentSnapshot.isLocalModel) {
+                  liveLocalStreams = Math.max(0, liveLocalStreams - 1);
+                }
+                if (lastYieldedStreamIsLocal === agentSnapshot.isLocalModel) {
+                  lastYieldedStreamIsLocal = undefined;
+                }
+              }
+            },
+          };
+          return new Proxy(streamResult as object, {
+            get(target, prop) {
+              if (prop === "stream") return interceptedIterable;
+              const val = Reflect.get(target, prop, target);
+              return typeof val === "function" ? val.bind(target) : val;
+            },
+          });
+        }
+      }
+      return streamResult;
+    };
+  };
+
+  if (typeof origSetHistory === "function") {
+    manager.setHistory = function guardedSetHistory(this: GuardableAgentManager, messages: unknown[]) {
+      if (trustedRemoteHistoryDepth > 0) {
+        const res = origSetHistory.call(this, messages);
+        // Tag the ACTUAL stored (post-sanitize/cloned) entries in `this._history`!
+        if (Array.isArray(this._history)) {
+          for (const m of this._history) {
+            if (m && typeof m === "object") remoteOriginMessages.add(m);
+          }
+        }
+        return res;
+      }
+      if (localHistoryTainted && !isCurrentAgentStrictlyLocal()) {
+        const remoteOnly = messages.filter(
+          (m) => m && typeof m === "object" && remoteOriginMessages.has(m) && !localOriginMessages.has(m),
+        );
+        const res = origSetHistory.call(this, remoteOnly);
+        if (Array.isArray(this._history)) {
+          for (const m of this._history) {
+            if (m && typeof m === "object") remoteOriginMessages.add(m);
+          }
+        }
+        return res;
+      }
+      const isLocal = isCurrentAgentStrictlyLocal();
+      const res = origSetHistory.call(this, messages);
+      if (isLocal) {
+        localHistoryTainted = true;
+        if (Array.isArray(this._history)) {
+          for (const m of this._history) {
+            if (m && typeof m === "object" && !remoteOriginMessages.has(m)) {
+              localOriginMessages.add(m);
+            }
+          }
+        }
+      }
+      return res;
+    };
+  }
+
+  if (typeof origSetActiveProvider === "function") {
+    manager.setActiveProvider = function guardedSetActiveProvider(
+      this: GuardableAgentManager,
+      provider: string,
+    ) {
+      const prevProvider = this.activeProvider;
+      if (turnDepth > 0 && activeTurnStartedLocal && provider !== prevProvider) {
+        abortLocalTurnForProviderChange();
+      }
+      return origSetActiveProvider.call(this, provider);
+    };
+  }
+
+  if (typeof origTextResponse === "function") {
+    const LOCAL_TEXT_RESPONSE_BLOCKED = "__NEURODESK_LOCAL_TEXT_RESPONSE_BLOCKED__";
+    manager.textResponse = async function guardedTextResponse(
+      this: GuardableAgentManager,
+      messages: Array<{ role: string; content: unknown }>,
+    ): Promise<string> {
+      const snap = captureCurrentSnapshot();
+      if (snap.modelProviderMismatch) {
+        throw makeAbortError();
+      }
+      // Check BOTH cached `_agentConfig` AND live `activeProvider` (which `_createModel()` actually uses).
+      const liveProviderCfg = this._settingsModel?.getProvider?.(this.activeProvider);
+      const liveIsLocal =
+        liveProviderCfg !== undefined
+          ? liveProviderCfg?.provider === BROWSER_LOCAL_PROVIDER_ID
+          : snap.isLocalModel;
+      if (localHistoryTainted && (!snap.isLocalModel || !liveIsLocal)) {
+        return "";
+      }
+
+      // Intercept ONLY this textResponse()'s own synchronous `_createModel()` call without touching
+      // concurrent `initializeAgent()` / `_prepareAgentConfig()` rebuilds on the same manager!
+      const savedCreateModel = this._createModel;
+      let textPromise: Promise<string>;
+      if (typeof savedCreateModel === "function") {
+        let consumed = false;
+        this._createModel = function oneShotTextResponseCreateModel(this: GuardableAgentManager) {
+          this._createModel = savedCreateModel;
+          consumed = true;
+          return savedCreateModel.call(this).then((model) => {
+            if (localHistoryTainted && !isBrowserLocalLanguageModel(model)) {
+              throw new Error(LOCAL_TEXT_RESPONSE_BLOCKED);
+            }
+            return model;
+          });
+        };
+        try {
+          textPromise = origTextResponse.call(this, messages);
+        } finally {
+          if (!consumed && this._createModel !== savedCreateModel) {
+            this._createModel = savedCreateModel;
+          }
+        }
+      } else {
+        textPromise = origTextResponse.call(this, messages);
+      }
+
+      try {
+        return await textPromise;
+      } catch (err) {
+        // Handle both direct Error and Jupyternaut's template-string rethrow (`Error while getting the topic...`).
+        if (String(err).includes(LOCAL_TEXT_RESPONSE_BLOCKED)) {
+          return "";
+        }
+        throw err;
+      }
+    };
+  }
+
+  if (typeof origGenerateResponse === "function") {
+    manager.generateResponse = async function guardedGenerateResponse(
+      this: GuardableAgentManager,
+      message: unknown,
+    ) {
+      let turn = pendingExplicitTurn;
+      if (pendingExplicitTurn === turn) {
+        pendingExplicitTurn = undefined;
+      }
+      if (!turn) {
+        turn = resolveImplicitTurnFromPools(implicitTurnCandidatePools, message);
+      }
+      // If THIS individual Persona._respond turn started under a local provider/agent and the
+      // provider switched away during pre-generateResponse awaits (_syncHistory / processAttachments),
+      // refuse to forward this local prompt and its attachments to a remote provider WITHOUT calling
+      // manager-wide `stopStreaming()` (which would abort an unrelated active remote stream)!
+      const entrySnap = captureCurrentSnapshot();
+      if (turn?.startedLocal && (!entrySnap.isLocalModel || entrySnap.modelProviderMismatch)) {
+        turn.generationBlocked = true;
+        turn.touchedLocal = true;
+        localHistoryTainted = true;
+        const reason = "Switched provider before a Neurodesk Local zero-egress prompt started.";
+        this._agentEvent?.emit?.({ type: "error", data: { error: new Error(reason) } });
+        return;
+      }
+
+      if (turn) {
+        turn.generationStarted = true;
+        if (entrySnap.isLocalModel || entrySnap.providerId === BROWSER_LOCAL_PROVIDER_ID) {
+          turn.touchedLocal = true;
+        }
+        turn.onGenerationStart?.();
+        activeGenerateTurns.push(turn);
+      }
+
+      turnDepth += 1;
+      let startedAsLocal = false;
+      if (turnDepth === 1) {
+        startedAsLocal = entrySnap.isLocalModel || entrySnap.providerId === BROWSER_LOCAL_PROVIDER_ID;
+        activeTurnStartedLocal = entrySnap.isLocalModel;
+        activeTurnAbortedForProviderSwitch = false;
+        if (startedAsLocal) {
+          localHistoryTainted = true;
+          tagHistoryEntries(true);
+        } else if (localHistoryTainted) {
+          // Strip local-origin history directly BEFORE origGenerateResponse creates `_controller`
+          // (never via `setHistory`, which aborts streaming), while keeping post-switch remote history.
+          stripLocalHistoryInPlace();
+        }
+      }
+      try {
+        return await origGenerateResponse.call(this, message);
+      } finally {
+        const endedAsLocal =
+          startedAsLocal || activeTurnStartedLocal || activeTurnAbortedForProviderSwitch;
+        if (turn) {
+          if (endedAsLocal) {
+            turn.touchedLocal = true;
+          }
+          const idx = activeGenerateTurns.lastIndexOf(turn);
+          if (idx >= 0) activeGenerateTurns.splice(idx, 1);
+          turn.onGenerationEnd?.();
+        }
+        if (turnDepth === 1) {
+          lastYieldedStreamIsLocal = undefined;
+          tagHistoryEntries(endedAsLocal);
+        }
+        turnDepth -= 1;
+        if (turnDepth === 0) {
+          clearTurnBindings();
+        }
+      }
+    };
+  }
+
+  if (typeof origStopStreaming === "function") {
+    manager.stopStreaming = function guardedStopStreaming(this: GuardableAgentManager, reason?: string) {
+      pendingBindings.clear();
+      return origStopStreaming.call(this, reason);
+    };
+  }
+
+  manager._buildRuntimeTools = function guardedBuildRuntimeTools(this: GuardableAgentManager, options) {
+    if (options?.providerInfo?.id === BROWSER_LOCAL_PROVIDER_ID) {
+      const safeTools: Record<string, unknown> = {};
+      if (options.includeProviderTools !== false) {
+        const source =
+          this.selectedAgentTools && typeof this.selectedAgentTools === "object"
+            ? this.selectedAgentTools
+            : (options.functionTools ?? {});
+        for (const [name, tool] of Object.entries(source)) {
+          if (!allowedNames.has(name)) continue;
+          const localImpl = deps.getLocalTool(name);
+          if (!localImpl || tool !== localImpl) continue;
+          safeTools[name] = tool;
+        }
+      }
+      return safeTools;
+    }
+    return origBuildRuntimeTools.call(this, options);
+  };
+
+  manager._rebuildAgent = function guardedRebuildAgent(this: GuardableAgentManager) {
+    origRebuildAgent.call(this);
+    wrapAgentStreamForApprovalBinding();
+
+    const snap = captureCurrentSnapshot();
+    const localTurnSwitchedAway =
+      (activeTurnStartedLocal || activeGenerateTurns.some((t) => t.startedLocal)) &&
+      (!snap.isLocalModel || snap.modelProviderMismatch);
+
+    if (localTurnSwitchedAway || (turnDepth > 0 && snap.modelProviderMismatch)) {
+      abortLocalTurnForProviderChange();
+      return;
+    }
+
+    if (localHistoryTainted && !snap.isLocalModel && turnDepth === 0) {
+      stripLocalHistoryInPlace();
+    }
+
+    if (pendingBindings.size > 0 && typeof this.rejectToolCall === "function") {
+      for (const [toolCallId, binding] of [...pendingBindings.entries()]) {
+        if (!matchesSnapshot(binding, snap)) {
+          pendingBindings.delete(toolCallId);
+          this.rejectToolCall(toolCallId, "Tool implementation or provider changed while approval was pending.");
+        }
+      }
+    }
+  };
+
+  if (typeof origApproveToolCall === "function") {
+    manager.approveToolCall = function guardedApproveToolCall(
+      this: GuardableAgentManager,
+      toolCallId: string,
+      reason?: string,
+    ) {
+      const binding = pendingBindings.get(toolCallId);
+      if (binding && !matchesCurrentImplementation(binding)) {
+        pendingBindings.delete(toolCallId);
+        this.rejectToolCall?.(toolCallId, "Tool implementation or provider changed while approval was pending.");
+        return;
+      }
+      return origApproveToolCall.call(this, toolCallId, reason);
+    };
+  }
+
+  if (typeof origHandleApprovalRequest === "function") {
+    manager._handleApprovalRequest = async function guardedHandleApprovalRequest(
+      this: GuardableAgentManager,
+      part,
+      result,
+    ) {
+      const toolCallId = part?.toolCall?.toolCallId;
+      const toolName = part?.toolCall?.toolName;
+      const approvalId = part?.approvalId;
+
+      // Prefer the immutable binding captured from the emitting stream; fall back to
+      // current `_agentConfig` only when invoked directly without an intercepted stream.
+      let binding: ApprovalBinding | undefined =
+        (typeof approvalId === "string" ? approvalIdBindings.get(approvalId) : undefined) ??
+        (typeof toolCallId === "string" ? toolCallBindings.get(toolCallId) : undefined);
+      if (!binding && typeof toolName === "string") {
+        const snap = captureCurrentSnapshot();
+        binding = {
+          toolCallId,
+          toolName,
+          toolImpl: snap.tools[toolName],
+          providerId: snap.providerId,
+          isLocalModel: snap.isLocalModel,
+        };
+      }
+      if (binding && typeof approvalId === "string" && !approvalIdBindings.has(approvalId)) {
+        approvalIdBindings.set(approvalId, binding);
+      }
+
+      // If a rebuild ALREADY replaced the tool or switched providers before this request
+      // was handled (e.g. second approval from an earlier stream), deny immediately without prompting.
+      if (binding && !matchesCurrentImplementation(binding)) {
+        if (binding.isLocalModel && !isCurrentAgentStrictlyLocal()) {
+          result.aborted = true;
+          abortLocalTurnForProviderChange();
+          return;
+        }
+        result.approvalProcessed = true;
+        const denied = { type: "tool-approval-response", approvalId, approved: false };
+        if (result.approvalResponse && Array.isArray(result.approvalResponse.content)) {
+          result.approvalResponse.content.push(denied);
+        } else {
+          result.approvalResponse = { role: "tool", content: [denied] };
+        }
+        return;
+      }
+
+      if (binding && typeof toolCallId === "string") {
+        pendingBindings.set(toolCallId, binding);
+      }
+      try {
+        await origHandleApprovalRequest.call(this, part, result);
+        if (activeTurnAbortedForProviderSwitch) {
+          result.aborted = true;
+        }
+        if (binding && !matchesCurrentImplementation(binding) && Array.isArray(result?.approvalResponse?.content)) {
+          for (const entry of result.approvalResponse.content) {
+            if (entry && entry.type === "tool-approval-response" && entry.approvalId === approvalId) {
+              entry.approved = false;
+            }
+          }
+        }
+      } finally {
+        if (typeof toolCallId === "string") {
+          pendingBindings.delete(toolCallId);
+        }
+      }
+    };
+  }
+
+  wrapAgentStreamForApprovalBinding();
+  return true;
+}
+
+/**
+ * Installs persistent chat-level local-history isolation on a Jupyternaut `Persona` instance:
+ * - Persists local chat keys & message IDs into `LocalChatPrivacyStore` so reopening a saved
+ *   `.chat` file and switching to a remote provider still isolates its local transcript and attachments.
+ * - Filters local-origin messages out of `_rebuildHistory()` BEFORE `processAttachments()` runs
+ *   for remote providers, while preserving post-switch remote messages for multi-turn context.
+ */
+export function installZeroEgressPersonaGuard(
+  persona: GuardablePersona | null | undefined,
+  store: LocalChatPrivacyStore,
+): boolean {
+  if (!persona || typeof persona !== "object") return false;
+  if (guardedPersonas.has(persona)) return true;
+  guardedPersonas.add(persona);
+
+  const getModel = (): GuardableChatModel | undefined => persona._model ?? persona.model;
+  const getChatKey = (): string | undefined => {
+    const m = getModel();
+    return m?.name || m?.id || undefined;
+  };
+  const getAgent = (): GuardableAgentManager | undefined => persona.agentManager ?? persona._agent;
+  const isLocalProviderConfigId = (configId: string | undefined): boolean => {
+    if (!configId) return false;
+    if (configId === BROWSER_LOCAL_PROVIDER_ID) return true;
+    const cfg = persona._settingsModel?.getProvider?.(configId);
+    return cfg?.provider === BROWSER_LOCAL_PROVIDER_ID;
+  };
+  const isKnownRemoteProviderConfigId = (configId: string | undefined): boolean => {
+    if (!configId || configId === BROWSER_LOCAL_PROVIDER_ID) return false;
+    const cfg = persona._settingsModel?.getProvider?.(configId);
+    return Boolean(cfg && cfg.provider && cfg.provider !== BROWSER_LOCAL_PROVIDER_ID);
+  };
+
+  const isAgentStrictlyLocal = (mgr: GuardableAgentManager | undefined): boolean =>
+    Boolean(
+      mgr &&
+        (mgr._agentConfig?.providerInfo?.id === BROWSER_LOCAL_PROVIDER_ID ||
+          (mgr._agentConfig?.model !== undefined && isBrowserLocalLanguageModel(mgr._agentConfig.model))),
+    );
+
+  // Per-persona turn isolation state so overlapping `_respond()` calls neither cross-block nor
+  // cross-attribute user prompts or bot replies, and in-flight remote prompts are NOT persisted
+  // to disk until the turn actually completes without touching a local model/agent.
+  const activeTurns = new Set<LocalTurnGuardContext>();
+  const inFlightRemotePromptIds = new Set<string>();
+  const knownPromptIds = new Set<string>();
+  const claimedBotIds = new Set<string>();
+
+  const getActiveTurnCandidates = (): readonly LocalTurnGuardContext[] => [...activeTurns];
+
+  const attachImplicitResolver = (mgr: GuardableAgentManager | undefined): void => {
+    if (!mgr) return;
+    const bridge = managerPrivacyBridges.get(mgr);
+    if (bridge) {
+      bridge.registerImplicitTurnCandidates(getActiveTurnCandidates);
+      return;
+    }
+    let state = personaUnguardedTurnState.get(mgr);
+    if (!state) {
+      state = { pendingTurn: undefined, candidatePools: [getActiveTurnCandidates] };
+      personaUnguardedTurnState.set(mgr, state);
+      const origMgrGenerate = mgr.generateResponse;
+      if (typeof origMgrGenerate === "function") {
+        const capturedState = state;
+        mgr.generateResponse = async function personaGuardedGenerateResponse(
+          this: GuardableAgentManager,
+          message: unknown,
+        ) {
+          const turn =
+            capturedState.pendingTurn ?? resolveImplicitTurnFromPools(capturedState.candidatePools, message);
+          if (capturedState.pendingTurn === turn) {
+            capturedState.pendingTurn = undefined;
+          }
+          const hasAgentConfig = Boolean(this._agentConfig);
+          const entryLocal = hasAgentConfig
+            ? isAgentStrictlyLocal(this) && isLocalProviderConfigId(this.activeProvider)
+            : isLocalProviderConfigId(this.activeProvider);
+          if (turn?.startedLocal && !entryLocal) {
+            turn.generationBlocked = true;
+            turn.touchedLocal = true;
+            const reason = "Switched provider before a Neurodesk Local zero-egress prompt started.";
+            this._agentEvent?.emit?.({ type: "error", data: { error: new Error(reason) } });
+            return;
+          }
+          if (turn) {
+            turn.generationStarted = true;
+            if (entryLocal || isAgentStrictlyLocal(this) || isLocalProviderConfigId(this.activeProvider)) {
+              turn.touchedLocal = true;
+            }
+            turn.onGenerationStart?.();
+          }
+          try {
+            return await origMgrGenerate.call(this, message);
+          } finally {
+            if (turn) {
+              if (isAgentStrictlyLocal(this) || isLocalProviderConfigId(this.activeProvider)) {
+                turn.touchedLocal = true;
+              }
+              turn.onGenerationEnd?.();
+            }
+          }
+        };
+      }
+    } else if (!state.candidatePools.includes(getActiveTurnCandidates)) {
+      state.candidatePools.push(getActiveTurnCandidates);
+    }
+  };
+
+  // Sync once per operation using a zero-copy O(1) snapshot so reopening a saved chat with
+  // local or unknown-provenance messages taints its AgentManager without blocking the main thread.
+  const syncReopenedLocalTaint = (): LocalChatPrivacySnapshot => {
+    const chatKey = getChatKey();
+    const msgs = getModel()?.messages ?? [];
+    const snap = store.snapshot();
+    const explicitLocalIds: string[] = [];
+    let hasLocalOrUnknownMsg = snap.isLocalChat(chatKey);
+    for (const m of msgs) {
+      if (m.metadata?.model?.id && isLocalProviderConfigId(m.metadata.model.id) && typeof m.id === "string") {
+        explicitLocalIds.push(m.id);
+      }
+      if (typeof m.id === "string" && inFlightRemotePromptIds.has(m.id)) {
+        continue;
+      }
+      if (!hasLocalOrUnknownMsg && snap.isMessageLocalOnly(chatKey, m, isLocalProviderConfigId)) {
+        hasLocalOrUnknownMsg = true;
+      }
+    }
+    if (explicitLocalIds.length > 0) {
+      store.markLocalChat(chatKey, explicitLocalIds);
+    }
+    if (hasLocalOrUnknownMsg) {
+      const mgr = getAgent();
+      if (mgr) managerPrivacyBridges.get(mgr)?.markLocalTainted();
+    }
+    return snap;
+  };
+  syncReopenedLocalTaint();
+  void getModel()?.ready?.then(() => syncReopenedLocalTaint()).catch(() => {});
+
+  // Event-based reply attribution for Jupyternaut 0.22.0 (`_handleMessageStart`, `_handleToolCallStart`,
+  // `_handleToolCallComplete`): intercepts `_model.sendMessage` per event so a local reply whose
+  // async `sendMessage` / `_waitForMessage` completes during a subsequent remote turn is STILL
+  // attributed to its originating local generation and NEVER claimed as remote history!
+  const resolveEventOriginIsLocal = (eventKey: string | undefined): boolean => {
+    const mgr = getAgent();
+    const bridge = mgr ? managerPrivacyBridges.get(mgr) : undefined;
+    if (eventKey && bridge?.hasEventOriginTracking()) {
+      const origin = bridge.getEventOrigin(eventKey);
+      // Fail closed if the manager tracks events but this event ID was never recorded as remote.
+      return origin !== false;
+    }
+    return (
+      [...activeTurns].some((t) => t.startedLocal || t.touchedLocal) ||
+      isLocalProviderConfigId(mgr?.activeProvider) ||
+      isAgentStrictlyLocal(mgr)
+    );
+  };
+
+  const recordAttributedBotMessage = (
+    chatMsgId: string | null | undefined,
+    originIsLocal: boolean,
+    allowRemoteMark: boolean,
+  ): void => {
+    if (typeof chatMsgId !== "string" || !chatMsgId) return;
+    claimedBotIds.add(chatMsgId);
+    if (originIsLocal) {
+      store.markLocalChat(getChatKey(), [chatMsgId]);
+    } else if (allowRemoteMark) {
+      store.markRemoteMessages([chatMsgId]);
+    }
+  };
+
+  const createSendMessageProxyPersona = (
+    self: GuardablePersona,
+    originIsLocal: boolean,
+    allowRemoteMark: boolean,
+    onCaptured?: (id: string) => void,
+  ): GuardablePersona =>
+    new Proxy(self, {
+      get(target, prop) {
+        if (prop === "_model" || prop === "model") {
+          const m = Reflect.get(target, prop, target) as GuardableChatModel | undefined;
+          if (!m || typeof m.sendMessage !== "function") return m;
+          return new Proxy(m, {
+            get(mTarget, mProp) {
+              if (mProp === "sendMessage") {
+                return async (...args: unknown[]) => {
+                  const chatMsgId = await mTarget.sendMessage!(...args);
+                  if (typeof chatMsgId === "string" && chatMsgId) {
+                    onCaptured?.(chatMsgId);
+                    recordAttributedBotMessage(chatMsgId, originIsLocal, allowRemoteMark);
+                  }
+                  return chatMsgId;
+                };
+              }
+              const mv = Reflect.get(mTarget, mProp, mTarget);
+              return typeof mv === "function" ? mv.bind(mTarget) : mv;
+            },
+            set(mTarget, mProp, value) {
+              return Reflect.set(mTarget, mProp, value, mTarget);
+            },
+          });
+        }
+        const v = Reflect.get(target, prop, target);
+        return typeof v === "function" ? v.bind(target) : v;
+      },
+      set(target, prop, value) {
+        return Reflect.set(target, prop, value, target);
+      },
+    });
+
+  const hasEventMessageAttribution = typeof persona._handleMessageStart === "function";
+  if (typeof persona._handleMessageStart === "function") {
+    const origHandleMessageStart = persona._handleMessageStart;
+    persona._handleMessageStart = async function guardedHandleMessageStart(
+      this: GuardablePersona,
+      event: { type?: string; data?: { messageId?: string } },
+    ) {
+      const eventMsgId = typeof event?.data?.messageId === "string" ? event.data.messageId : undefined;
+      const originIsLocal = resolveEventOriginIsLocal(eventMsgId ? `msg:${eventMsgId}` : undefined);
+      let capturedId: string | undefined;
+      const proxied = createSendMessageProxyPersona(this, originIsLocal, true, (id) => {
+        capturedId = id;
+      });
+      const res = await origHandleMessageStart.call(proxied, event);
+      if (!capturedId) {
+        const streamedId = eventMsgId ? this._streamingMessage?.get?.(eventMsgId)?.id : undefined;
+        recordAttributedBotMessage(streamedId, originIsLocal, true);
+      }
+      return res;
+    };
+  }
+  if (typeof persona._handleToolCallStart === "function") {
+    const origHandleToolCallStart = persona._handleToolCallStart;
+    persona._handleToolCallStart = async function guardedHandleToolCallStart(
+      this: GuardablePersona,
+      event: { type?: string; data?: { callId?: string } },
+    ) {
+      const callId = typeof event?.data?.callId === "string" ? event.data.callId : undefined;
+      const originIsLocal = resolveEventOriginIsLocal(callId ? `tool:${callId}` : undefined);
+      const proxied = createSendMessageProxyPersona(this, originIsLocal, false);
+      return await origHandleToolCallStart.call(proxied, event);
+    };
+  }
+  if (typeof persona._handleToolCallComplete === "function") {
+    const origHandleToolCallComplete = persona._handleToolCallComplete;
+    persona._handleToolCallComplete = async function guardedHandleToolCallComplete(
+      this: GuardablePersona,
+      event: { type?: string; data?: { callId?: string } },
+    ) {
+      const callId = typeof event?.data?.callId === "string" ? event.data.callId : undefined;
+      const originIsLocal = resolveEventOriginIsLocal(callId ? `tool:${callId}` : undefined);
+      const proxied = createSendMessageProxyPersona(this, originIsLocal, false);
+      return await origHandleToolCallComplete.call(proxied, event);
+    };
+  }
+
+  const runTurnGenerateResponse = async (
+    mgr: GuardableAgentManager,
+    turn: LocalTurnGuardContext,
+    message: unknown,
+  ): Promise<unknown> => {
+    turn.usedProxy = true;
+    const bridge = managerPrivacyBridges.get(mgr);
+    if (bridge) {
+      return await bridge.generateResponseForTurn(turn, message);
+    }
+    attachImplicitResolver(mgr);
+    const state = personaUnguardedTurnState.get(mgr);
+    if (state) {
+      const prev = state.pendingTurn;
+      state.pendingTurn = turn;
+      try {
+        return await mgr.generateResponse?.(message);
+      } finally {
+        if (state.pendingTurn === turn) {
+          state.pendingTurn = prev;
+        }
+      }
+    }
+    return await mgr.generateResponse?.(message);
+  };
+
+  const createAgentTurnProxy = (
+    mgr: GuardableAgentManager,
+    turn: LocalTurnGuardContext,
+  ): GuardableAgentManager =>
+    new Proxy(mgr, {
+      get(target, prop) {
+        if (prop === "generateResponse" && typeof target.generateResponse === "function") {
+          return (message: unknown) => runTurnGenerateResponse(target, turn, message);
+        }
+        const value = Reflect.get(target, prop, target);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+      set(target, prop, value) {
+        return Reflect.set(target, prop, value, target);
+      },
+    });
+
+  const createPersonaTurnProxy = (self: GuardablePersona, turn: LocalTurnGuardContext): GuardablePersona =>
+    new Proxy(self, {
+      get(target, prop) {
+        if (prop === "_agent" || prop === "agentManager") {
+          const mgr = Reflect.get(target, prop, target) as GuardableAgentManager | undefined;
+          return mgr ? createAgentTurnProxy(mgr, turn) : mgr;
+        }
+        const value = Reflect.get(target, prop, target);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+      set(target, prop, value) {
+        return Reflect.set(target, prop, value, target);
+      },
+    });
+
+  const origRespond = persona._respond;
+  if (typeof origRespond === "function") {
+    persona._respond = async function guardedPersonaRespond(
+      this: GuardablePersona,
+      messageId: string,
+      body: string,
+      attachments?: unknown[],
+      provider?: string,
+    ) {
+      const chatKey = getChatKey();
+      const mgr = getAgent();
+      attachImplicitResolver(mgr);
+      // Match Jupyternaut `_respond()` (`persona.js:119-123`): `setActiveProvider(provider)` is ONLY
+      // called when `provider` resolves AND differs from `this._agent.activeProvider`. If the cached
+      // agent is already local and `setActiveProvider` will be skipped, the turn still runs locally!
+      const hasValidExplicitProvider = Boolean(provider && this._settingsModel?.getProvider?.(provider));
+      const willSwitchProvider = Boolean(hasValidExplicitProvider && mgr?.activeProvider !== provider);
+      const effectiveProviderId = hasValidExplicitProvider ? provider : mgr?.activeProvider;
+      const startAgentLocal = isAgentStrictlyLocal(mgr);
+      const isLocal =
+        isLocalProviderConfigId(effectiveProviderId) || (!willSwitchProvider && startAgentLocal);
+      const isConfirmedRemote =
+        !isLocal &&
+        (isKnownRemoteProviderConfigId(effectiveProviderId) ||
+          (!this._settingsModel?.getProvider &&
+            Boolean(mgr?._agentConfig?.providerInfo?.id) &&
+            mgr?._agentConfig?.providerInfo?.id !== BROWSER_LOCAL_PROVIDER_ID &&
+            !startAgentLocal));
+
+      if (messageId) {
+        knownPromptIds.add(messageId);
+      }
+
+      // Register local turns immediately; hold remote prompt IDs in-memory (`inFlightRemotePromptIds`)
+      // and persist them to `store` ONLY in `finally` after confirming the turn never touched a local model!
+      if (isLocal) {
+        store.markLocalChat(chatKey, messageId ? [messageId] : []);
+        if (mgr) managerPrivacyBridges.get(mgr)?.markLocalTainted();
+      } else if (isConfirmedRemote && messageId) {
+        inFlightRemotePromptIds.add(messageId);
+      }
+
+      syncReopenedLocalTaint();
+      const beforeIds = new Set(
+        (getModel()?.messages ?? []).map((m) => m.id).filter((id): id is string => typeof id === "string"),
+      );
+
+      let preGenBotIds = new Set<string>();
+      const turnBotReplies: GuardableChatMessage[] = [];
+      const captureTurnBotReplies = (baselineIds: ReadonlySet<string>) => {
+        for (const m of getModel()?.messages ?? []) {
+          if (typeof m.id !== "string" || !m.id) continue;
+          if (m.sender?.bot !== true) continue;
+          if (baselineIds.has(m.id) || claimedBotIds.has(m.id) || knownPromptIds.has(m.id)) continue;
+          claimedBotIds.add(m.id);
+          turnBotReplies.push(m);
+        }
+      };
+
+      const turn: LocalTurnGuardContext = {
+        body,
+        startedLocal: isLocal,
+        touchedLocal: isLocal,
+        generationStarted: false,
+        generationBlocked: false,
+        usedProxy: false,
+        onGenerationStart: () => {
+          preGenBotIds = new Set(
+            (getModel()?.messages ?? [])
+              .filter((m) => m.sender?.bot === true && typeof m.id === "string")
+              .map((m) => m.id as string),
+          );
+        },
+        onGenerationEnd: () => {
+          if (!hasEventMessageAttribution) {
+            captureTurnBotReplies(preGenBotIds);
+          }
+        },
+      };
+
+      activeTurns.add(turn);
+      const turnProxy = createPersonaTurnProxy(this, turn);
+      try {
+        await origRespond.call(turnProxy, messageId, body, attachments, provider);
+      } finally {
+        activeTurns.delete(turn);
+        if (messageId) {
+          inFlightRemotePromptIds.delete(messageId);
+        }
+        // Only sweep trailing bot replies by time window when event-based message attribution
+        // (`_handleMessageStart`) is unavailable, this turn was NOT blocked, and no other turn is in flight.
+        if (!hasEventMessageAttribution && !turn.generationBlocked && activeTurns.size === 0) {
+          captureTurnBotReplies(beforeIds);
+        }
+        const endMgr = getAgent();
+        const endLocal =
+          turn.touchedLocal ||
+          isLocal ||
+          (!turn.generationStarted &&
+            (isLocalProviderConfigId(endMgr?.activeProvider) || isAgentStrictlyLocal(endMgr)));
+        if (endLocal) {
+          const allLocalIds: string[] = [];
+          if (messageId) allLocalIds.push(messageId);
+          for (const m of turnBotReplies) {
+            if (typeof m.id === "string") allLocalIds.push(m.id);
+          }
+          store.markLocalChat(chatKey, allLocalIds);
+        } else if (isConfirmedRemote) {
+          const localNewIds: string[] = [];
+          const remoteNewIds: string[] = [];
+          if (messageId) remoteNewIds.push(messageId);
+          // When `_handleMessageStart` is present, bot replies are attributed exclusively via their
+          // originating `message_start` event so a late local reply can never be marked remote!
+          if (!hasEventMessageAttribution) {
+            for (const m of turnBotReplies) {
+              const id = m.id as string;
+              if (m.metadata?.model?.id && isLocalProviderConfigId(m.metadata.model.id)) {
+                localNewIds.push(id);
+              } else {
+                remoteNewIds.push(id);
+              }
+            }
+          }
+          if (localNewIds.length > 0) {
+            store.markLocalChat(chatKey, localNewIds);
+          }
+          if (remoteNewIds.length > 0) {
+            store.markRemoteMessages(remoteNewIds);
+          }
+        }
+      }
+    };
+  }
+
+  const origRebuildHistory = persona._rebuildHistory;
+  if (typeof origRebuildHistory === "function") {
+    persona._rebuildHistory = async function guardedRebuildHistory(
+      this: GuardablePersona,
+      messages?: readonly GuardableChatMessage[],
+    ) {
+      const snap = syncReopenedLocalTaint();
+      const source = messages ?? getModel()?.messages ?? [];
+      const mgr = getAgent();
+      const isLocal = isLocalProviderConfigId(mgr?.activeProvider) || isAgentStrictlyLocal(mgr);
+      if (isLocal) {
+        const chatKey = getChatKey();
+        store.markLocalChat(chatKey);
+        if (mgr) managerPrivacyBridges.get(mgr)?.markLocalTainted();
+        return await origRebuildHistory.call(this, source);
+      }
+      const chatKey = getChatKey();
+      // Single zero-copy O(1) snapshot for the entire history filter pass (never per-message storage reads).
+      const remoteOnly = source.filter((m) => !snap.isMessageLocalOnly(chatKey, m, isLocalProviderConfigId));
+      const bridge = mgr ? managerPrivacyBridges.get(mgr) : undefined;
+      if (bridge) {
+        return await bridge.runWithTrustedRemoteHistory(() => origRebuildHistory.call(this, remoteOnly));
+      }
+      return await origRebuildHistory.call(this, remoteOnly);
+    };
+  }
+
+  return true;
+}
+
+/** Connects persistent local-chat history isolation to `IPersonaRegistry` for all existing & future chats. */
+export function installZeroEgressPersonaRegistryGuard(
+  registry: GuardablePersonaRegistry | null | undefined,
+  store: LocalChatPrivacyStore = new LocalChatPrivacyStore(),
+): boolean {
+  if (!registry || typeof registry !== "object") return false;
+  if (guardedPersonaRegistries.has(registry)) return true;
+  guardedPersonaRegistries.add(registry);
+
+  if (registry._personas instanceof Map) {
+    for (const persona of registry._personas.values()) {
+      installZeroEgressPersonaGuard(persona, store);
+    }
+  }
+  registry.personaAdded?.connect((_sender, persona) => {
+    installZeroEgressPersonaGuard(persona, store);
+  });
+  return true;
+}
+
+/**
+ * Installs zero-egress runtime tool filtering and approval binding across all existing
+ * and future `AgentManager` instances created by `IAgentManagerFactory`.
+ */
+export function installZeroEgressFactoryGuard(
+  factory: GuardableAgentManagerFactory | null | undefined,
+  deps: ZeroEgressGuardDeps,
+): ZeroEgressFactoryGuardHandle {
+  if (!factory || typeof factory !== "object" || typeof factory.createAgent !== "function") {
+    return { attached: false, hasUnguardedManager: () => true };
+  }
+  const existing = guardedAgentFactories.get(factory);
+  if (existing) return existing;
+
+  let unguardedManagerSeen = false;
+  const handle: ZeroEgressFactoryGuardHandle = {
+    attached: true,
+    hasUnguardedManager: () => unguardedManagerSeen,
+  };
+  guardedAgentFactories.set(factory, handle);
+
+  const origCreateAgent = factory.createAgent;
+  factory.createAgent = function guardedCreateAgent(this: GuardableAgentManagerFactory, ...args: unknown[]) {
+    const manager = origCreateAgent.apply(this, args);
+    if (!installZeroEgressAgentManagerGuard(manager, deps)) {
+      unguardedManagerSeen = true;
+    }
+    return manager;
+  };
+
+  if (Array.isArray(factory._agentManagers)) {
+    for (const manager of factory._agentManagers) {
+      const ok = installZeroEgressAgentManagerGuard(manager, deps);
+      if (!ok) {
+        unguardedManagerSeen = true;
+        continue;
+      }
+      if (manager._agentConfig?.providerInfo?.id === BROWSER_LOCAL_PROVIDER_ID) {
+        if (manager._agentConfig.tools) {
+          manager._agentConfig.tools = manager._buildRuntimeTools?.({
+            providerInfo: manager._agentConfig.providerInfo,
+            functionTools: manager._agentConfig.tools,
+            includeProviderTools: manager._agentConfig.shouldUseTools !== false,
+          });
+          manager._rebuildAgent?.();
+        }
+        void manager.initializeAgent?.();
+      }
+    }
+  }
+  return handle;
+}

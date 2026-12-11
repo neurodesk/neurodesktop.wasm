@@ -1,4 +1,4 @@
-import type { Niivue } from "@niivue/niivue";
+import { NVMesh, type Niivue } from "@niivue/niivue";
 import {
   FIBER_COLOR_MODES,
   MESH_SHADERS,
@@ -6,10 +6,19 @@ import {
   type MeshShaderName,
   type SceneBookmarkMesh,
 } from "./atlas.ts";
-import { isTractFile } from "./formats.ts";
+import { isSurfaceOverlayFile, isTractFile } from "./formats.ts";
+import type { NiivueHostIO } from "./host-io.ts";
 import { isRemoteUrl, normalizeWorkspacePath, type LayerResolver } from "./layer-source.ts";
 import type { NiivueViewState } from "./view-context.ts";
-import type { NiivueLayerSpec } from "./view-types.ts";
+import { COLORMAPS, type NiivueLayerSpec } from "./view-types.ts";
+
+export interface MeshLayerLike {
+  name?: string;
+  colormap?: string;
+  opacity?: number;
+  cal_min?: number;
+  cal_max?: number;
+}
 
 export interface MeshLike {
   id: string;
@@ -19,10 +28,13 @@ export interface MeshLike {
   fiberRadius?: number;
   fiberColor?: string;
   offsetPt0?: unknown;
+  layers?: MeshLayerLike[];
 }
 
 export interface MeshSectionDeps {
-  nv: Pick<Niivue, "meshes" | "setMeshProperty" | "setMeshShader" | "addMeshFromUrl" | "updateGLVolume">;
+  nv: Pick<Niivue, "meshes" | "setMeshProperty" | "setMeshShader" | "addMeshFromUrl" | "updateGLVolume"> &
+    Partial<Pick<Niivue, "setMeshLayerProperty" | "gl">>;
+  io?: Pick<NiivueHostIO, "listFiles">;
   state: NiivueViewState;
   layerResolver: Pick<LayerResolver, "resolveLayer" | "revokeUrl">;
   emitStateChange: () => void;
@@ -128,6 +140,45 @@ export function createMeshSection(deps: MeshSectionDeps) {
   tractWrap.append(radWrap, colorSelect);
   bar.append(tractWrap);
 
+  // Surface scalar overlay controls (FreeSurfer .curv/.sulc/.thickness/.annot & GIFTI .func.gii/.shape.gii)
+  const surfOverlayWrap = document.createElement("span");
+  surfOverlayWrap.className = "nv-tract-controls";
+  surfOverlayWrap.dataset.testid = "nv-surface-overlay-controls";
+  surfOverlayWrap.hidden = true;
+
+  const addLayerBtn = document.createElement("button");
+  addLayerBtn.type = "button";
+  addLayerBtn.className = "nv-btn";
+  addLayerBtn.textContent = "+ Surface Overlay";
+  addLayerBtn.title = "Attach a FreeSurfer (.curv, .sulc, .thickness, .annot) or GIFTI (.func.gii, .shape.gii) overlay to the active surface mesh";
+  addLayerBtn.dataset.testid = "nv-surface-overlay-add";
+
+  const layerCmapSelect = document.createElement("select");
+  layerCmapSelect.className = "nv-select";
+  layerCmapSelect.setAttribute("aria-label", "Surface overlay colormap");
+  layerCmapSelect.dataset.testid = "nv-surface-overlay-cmap";
+  layerCmapSelect.hidden = true;
+  for (const cmap of COLORMAPS) {
+    layerCmapSelect.append(new Option(cmap, cmap));
+  }
+
+  const layerOpInput = document.createElement("input");
+  layerOpInput.type = "range";
+  layerOpInput.min = "0";
+  layerOpInput.max = "1";
+  layerOpInput.step = "0.05";
+  layerOpInput.value = "0.8";
+  layerOpInput.title = "Surface overlay opacity";
+  layerOpInput.dataset.testid = "nv-surface-overlay-opacity";
+  layerOpInput.hidden = true;
+
+  const layerCountEl = document.createElement("span");
+  layerCountEl.style.cssText = "font-size:11px;color:#94a3b8;";
+  layerCountEl.dataset.testid = "nv-surface-overlay-count";
+
+  surfOverlayWrap.append(addLayerBtn, layerCmapSelect, layerOpInput, layerCountEl);
+  bar.append(surfOverlayWrap);
+
   function activeMeshIndex(): number {
     if (!nv.meshes.length) return -1;
     return Math.max(0, Math.min(state.selectedMesh, nv.meshes.length - 1));
@@ -160,6 +211,24 @@ export function createMeshSection(deps: MeshSectionDeps) {
     const wsPath = state.meshWorkspacePaths.get(mesh.id);
     const tract = isTractMesh(mesh, wsPath);
     tractWrap.hidden = !tract;
+    surfOverlayWrap.hidden = tract;
+    if (!tract) {
+      const layers = mesh.layers ?? [];
+      const hasLayers = layers.length > 0;
+      layerCmapSelect.hidden = !hasLayers;
+      layerOpInput.hidden = !hasLayers;
+      layerCountEl.textContent = hasLayers ? `${layers.length} overlay${layers.length === 1 ? "" : "s"}` : "";
+      if (hasLayers) {
+        const last = layers[layers.length - 1];
+        if (last?.colormap && COLORMAPS.includes(last.colormap)) {
+          layerCmapSelect.value = last.colormap;
+        }
+        if (typeof last?.opacity === "number" && Number.isFinite(last.opacity)) {
+          layerOpInput.value = String(last.opacity);
+        }
+      }
+      addLayerBtn.hidden = !deps.io?.listFiles;
+    }
     if (tract) {
       const rad =
         typeof mesh.fiberRadius === "number" && Number.isFinite(mesh.fiberRadius)
@@ -275,6 +344,81 @@ export function createMeshSection(deps: MeshSectionDeps) {
     }
   }
 
+  async function addMeshLayerOverlay(layer: NiivueLayerSpec, meshIndex?: number): Promise<void> {
+    const idx = resolveMeshIndex(meshIndex);
+    if (state.disposed || !state.ready || idx < 0) return;
+    const mesh = nv.meshes[idx] as unknown as NVMesh;
+    const resolved = await layerResolver.resolveLayer(layer);
+    try {
+      if (state.disposed || !state.ready || nv.meshes[idx] !== (mesh as unknown)) return;
+      const prevLayerCount = Array.isArray(mesh.layers) ? mesh.layers.length : 0;
+      await NVMesh.loadLayer(
+        {
+          url: resolved.url,
+          name: resolved.name,
+          colormap: layer.colormap ?? "hot",
+          opacity: layer.opacity ?? 0.85,
+          ...(layer.cal_min !== undefined ? { cal_min: layer.cal_min } : {}),
+          ...(layer.cal_max !== undefined ? { cal_max: layer.cal_max } : {}),
+        } as unknown as Parameters<typeof NVMesh.loadLayer>[0],
+        mesh,
+      );
+      if (state.disposed || nv.meshes[idx] !== (mesh as unknown)) return;
+      if (!Array.isArray(mesh.layers) || mesh.layers.length <= prevLayerCount) {
+        throw new Error(`Surface overlay "${resolved.name}" could not be applied to mesh "${mesh.name ?? mesh.id}".`);
+      }
+      if (nv.gl && typeof mesh.updateMesh === "function") {
+        mesh.updateMesh(nv.gl);
+      }
+      if (layer.path && !isRemoteUrl(layer.path)) {
+        const list = state.meshLayerWorkspacePaths.get(mesh.id) ?? [];
+        list.push(normalizeWorkspacePath(layer.path));
+        state.meshLayerWorkspacePaths.set(mesh.id, list);
+      }
+      syncMeshControls();
+      nv.updateGLVolume();
+      deps.emitStateChange();
+    } finally {
+      if (resolved.blobUrl) layerResolver.revokeUrl(resolved.blobUrl);
+    }
+  }
+
+  addLayerBtn.addEventListener("click", () => {
+    if (!deps.io?.listFiles) return;
+    void (async () => {
+      const entries = await deps.io!.listFiles!("");
+      const files = entries.filter((f) => !f.dir && isSurfaceOverlayFile(f.path)).map((f) => f.path);
+      if (!files.length) return;
+      const choice = typeof window !== "undefined" && typeof window.prompt === "function"
+        ? window.prompt(`Choose a surface overlay file in /data:\n${files.slice(0, 15).join("\n")}`, files[0])
+        : files[0];
+      if (!choice || !choice.trim()) return;
+      await addMeshLayerOverlay({ path: choice.trim(), colormap: "hot", opacity: 0.85 });
+    })().catch(() => {});
+  });
+
+  layerCmapSelect.addEventListener("change", () => {
+    const idx = activeMeshIndex();
+    if (idx < 0) return;
+    const mesh = nv.meshes[idx] as unknown as MeshLike;
+    const lastIdx = (mesh.layers?.length ?? 0) - 1;
+    if (lastIdx < 0) return;
+    void nv.setMeshLayerProperty?.(mesh.id, lastIdx, "colormap", layerCmapSelect.value as unknown as number);
+    nv.updateGLVolume();
+    deps.emitStateChange();
+  });
+
+  layerOpInput.addEventListener("input", () => {
+    const idx = activeMeshIndex();
+    if (idx < 0) return;
+    const mesh = nv.meshes[idx] as unknown as MeshLike;
+    const lastIdx = (mesh.layers?.length ?? 0) - 1;
+    if (lastIdx < 0) return;
+    void nv.setMeshLayerProperty?.(mesh.id, lastIdx, "opacity", Math.max(0, Math.min(1, Number(layerOpInput.value))));
+    nv.updateGLVolume();
+    deps.emitStateChange();
+  });
+
   meshSelect.addEventListener("change", () => setActiveMesh(Number(meshSelect.value)));
   opacityInput.addEventListener("input", () => setMeshOpacity(Number(opacityInput.value)));
   shaderSelect.addEventListener("change", () => setMeshShader(shaderSelect.value as MeshShaderName));
@@ -291,5 +435,6 @@ export function createMeshSection(deps: MeshSectionDeps) {
     setFiberColor,
     applyMeshBookmarkSettings,
     addMeshOverlay,
+    addMeshLayerOverlay,
   };
 }

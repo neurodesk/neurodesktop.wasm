@@ -32,11 +32,19 @@ export interface BookmarkVolumeLike {
   cal_maxNeg?: unknown;
 }
 
+export interface BookmarkMeshLayerLike {
+  colormap?: string;
+  opacity?: number;
+  cal_min?: number;
+  cal_max?: number;
+}
+
 export interface BookmarkMeshLike {
   id: string;
   opacity?: number;
   fiberRadius?: number;
   fiberColor?: string;
+  layers?: readonly BookmarkMeshLayerLike[];
 }
 
 /** Builds a workspace-only `.niivue.json` scene bookmark object from current viewer layers. */
@@ -45,6 +53,7 @@ export function buildSceneBookmarkSnapshot(options: {
   meshes: readonly BookmarkMeshLike[];
   volumeWorkspacePaths: ReadonlyMap<string, string>;
   meshWorkspacePaths: ReadonlyMap<string, string>;
+  meshLayerWorkspacePaths?: ReadonlyMap<string, readonly string[]>;
   meshShaderNames?: ReadonlyMap<string, MeshShaderName>;
   validColormaps: readonly string[];
   sliceType: NiivueSceneBookmark["sliceType"];
@@ -115,6 +124,34 @@ export function buildSceneBookmarkSnapshot(options: {
         if ((FIBER_COLOR_MODES as readonly string[]).includes(norm)) {
           entry.fiberColor = norm as FiberColorMode;
         }
+      }
+      const layerPaths = options.meshLayerWorkspacePaths?.get(m.id);
+      if (layerPaths && layerPaths.length > 0) {
+        const savedLayers: NonNullable<SceneBookmarkMesh["layers"]> = [];
+        for (let lIdx = 0; lIdx < layerPaths.length; lIdx++) {
+          const lPath = layerPaths[lIdx];
+          if (!lPath) continue;
+          const liveLayer = m.layers?.[lIdx];
+          const item: NonNullable<SceneBookmarkMesh["layers"]>[number] = { path: lPath };
+          if (liveLayer?.colormap && options.validColormaps.includes(liveLayer.colormap)) {
+            item.colormap = liveLayer.colormap;
+          }
+          if (typeof liveLayer?.opacity === "number" && Number.isFinite(liveLayer.opacity)) {
+            item.opacity = Math.max(0, Math.min(1, liveLayer.opacity));
+          }
+          if (
+            typeof liveLayer?.cal_min === "number" &&
+            typeof liveLayer?.cal_max === "number" &&
+            Number.isFinite(liveLayer.cal_min) &&
+            Number.isFinite(liveLayer.cal_max) &&
+            liveLayer.cal_min < liveLayer.cal_max
+          ) {
+            item.cal_min = liveLayer.cal_min;
+            item.cal_max = liveLayer.cal_max;
+          }
+          savedLayers.push(item);
+        }
+        if (savedLayers.length > 0) entry.layers = savedLayers;
       }
       return entry;
     })

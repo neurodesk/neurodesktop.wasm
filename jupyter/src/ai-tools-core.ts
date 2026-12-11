@@ -8,12 +8,7 @@ import {
   type WorkspaceEntry,
 } from "./bridge.ts";
 import {
-  CMD_OPEN_COHORT_WORKBENCH,
-  CMD_OPEN_DICOM_BIDS,
-  CMD_OPEN_PIPELINE_BUILDER,
-  CMD_OPEN_QC_GALLERY,
-  CMD_OPEN_TOOL_FORMS,
-  CMD_OPEN_WEBAPPS_CATALOG,
+  CMD_COMPARE_IN_NIIVUE,
   CMD_PIN_NOTEBOOK_CONTAINER,
 } from "./command-ids.ts";
 export {
@@ -29,82 +24,36 @@ export {
   type AgentCommandPolicyResult,
   type GenericAiToolLike,
 } from "./ai-command-policy.ts";
-
-const VERCEL_AI_SCHEMA_SYMBOL = Symbol.for("vercel.ai.schema");
-
-export interface AiJsonSchema<T = Record<string, unknown>> {
-  readonly [VERCEL_AI_SCHEMA_SYMBOL]: true;
-  readonly _type?: T;
-  readonly jsonSchema: Record<string, unknown>;
-  readonly validate: undefined;
-}
-
-export interface AiToolExecuteOptions {
-  abortSignal?: AbortSignal;
-  toolCallId?: string;
-  messages?: unknown[];
-}
-
-export interface AiToolDefinition<TArgs = Record<string, unknown>> {
-  metadata?: Record<string, unknown>;
-  description: string;
-  inputSchema: AiJsonSchema<TArgs>;
-  needsApproval?: boolean;
-  execute: (args: TArgs, options?: AiToolExecuteOptions) => Promise<unknown>;
-}
-
-/**
- * Neuroimaging volume, surface, and tractography extensions registered by NiiVue
- * (`jupyter/src/niivue.ts`). Checked by `neurodesk_open_in_niivue` so unsupported
- * files like `.txt` return a structured error instead of opening a broken viewer.
- */
-export const NIIVUE_SUPPORTED_EXTENSIONS: readonly string[] = [
-  ".nii.gz",
-  ".nii",
-  ".mif.gz",
-  ".mif",
-  ".mgz",
-  ".mgh",
-  ".nrrd",
-  ".mha",
-  ".gii",
-  ".trk",
-  ".tck",
-  ".trx",
-  ".mz3",
-  ".vtk",
-  ".stl",
-  ".ply",
-  ".obj",
-  ".pial",
-  ".white",
-  ".inflated",
-  ".sphere",
-  ".smoothwm",
-];
-
-export function isNiiVueSupportedPath(relPath: string): boolean {
-  const lower = relPath.toLowerCase();
-  return NIIVUE_SUPPORTED_EXTENSIONS.some((ext) => lower.endsWith(ext));
-}
-
-export interface AiSkillDefinitionInput {
-  name: string;
-  description: string;
-  instructions: string;
-  resources: string[];
-}
-
-export function makeAiJsonSchema<T = Record<string, unknown>>(
-  jsonSchema: Record<string, unknown>,
-): AiJsonSchema<T> {
-  return {
-    [VERCEL_AI_SCHEMA_SYMBOL]: true,
-    _type: undefined,
-    jsonSchema,
-    validate: undefined,
-  };
-}
+import {
+  EEG_SUPPORTED_EXTENSIONS,
+  isEegSupportedPath,
+  isNiiVueSupportedPath,
+  isNiiVueVolumePath,
+  makeAiJsonSchema,
+  NEURODESK_AI_SKILL,
+  NIIVUE_SUPPORTED_EXTENSIONS,
+  NIIVUE_VOLUME_EXTENSIONS,
+  WORKBENCH_COMMANDS,
+  type AiJsonSchema,
+  type AiSkillDefinitionInput,
+  type AiToolDefinition,
+  type AiToolExecuteOptions,
+} from "./ai-tool-specs.ts";
+export {
+  EEG_SUPPORTED_EXTENSIONS,
+  isEegSupportedPath,
+  isNiiVueSupportedPath,
+  isNiiVueVolumePath,
+  makeAiJsonSchema,
+  NEURODESK_AI_SKILL,
+  NIIVUE_SUPPORTED_EXTENSIONS,
+  NIIVUE_VOLUME_EXTENSIONS,
+  WORKBENCH_COMMANDS,
+  type AiJsonSchema,
+  type AiSkillDefinitionInput,
+  type AiToolDefinition,
+  type AiToolExecuteOptions,
+};
 
 /**
  * Validates and normalizes a workspace-relative path under `/data`.
@@ -265,46 +214,6 @@ export function filterNeurodeskTools(
 
   return { boutiquesTools, catalogContainers };
 }
-
-export const WORKBENCH_COMMANDS: Record<string, { command: string; label: string }> = {
-  "qc-gallery": { command: CMD_OPEN_QC_GALLERY, label: "QC Slice Mosaic Gallery" },
-  "pipeline-builder": { command: CMD_OPEN_PIPELINE_BUILDER, label: "Visual Pipeline Builder" },
-  "tool-forms": { command: CMD_OPEN_TOOL_FORMS, label: "Boutiques Tool Runner" },
-  "dicom-bids": { command: CMD_OPEN_DICOM_BIDS, label: "DICOM to BIDS Importer" },
-  "cohort-workbench": { command: CMD_OPEN_COHORT_WORKBENCH, label: "BIDS Cohort Summary" },
-  webapps: { command: CMD_OPEN_WEBAPPS_CATALOG, label: "Neurodesk Webapps" },
-};
-
-export const NEURODESK_AI_SKILL: AiSkillDefinitionInput = {
-  name: "neurodesk-neuroimaging",
-  description:
-    "How to work with Neurodesk in the browser: /data workspace, read-only local BIDS folders, arm64 neuroimaging containers, NiiVue 3D visualization, and reproducible notebook container pinning.",
-  resources: [],
-  instructions: [
-    "You are assisting a researcher inside Neurodesk JupyterLite running entirely in the browser.",
-    "",
-    "Workspace & storage rules:",
-    "- All shared files live under `/data` (JupyterLab's default workspace drive; use relative paths like `sub-01/anat/T1w.nii.gz`).",
-    "- Local host folders mounted under `/data/<mount-name>` are read-only by default. NEVER attempt to write into a read-only mount; write derived outputs to `derivatives/<mount-name>/...` instead.",
-    "- Use `neurodesk_workspace_summary` first to see `/data` files, active local mounts, selected container, and OPFS persistence status.",
-    "",
-    "Kernels & neuroimaging containers:",
-    "- Use `Python (Pyodide)` for lightweight pure-Python / NumPy / SciPy / nibabel / lmLite analysis.",
-    "- Use `Neurodesk Container (Python)` to run real Linux arm64 neuroimaging CLIs (such as `fslmaths`, `bet`, `flirt`, `niimath`, `dcm2niix`, `antsRegistrationSyNQuick.sh`, `mri_synthstrip`) via `!command` or `subprocess.run(...)`.",
-    "- Use `neurodesk_search_containers` and `neurodesk_get_tool_descriptor` to look up exact Boutiques parameters and container names before writing code.",
-    "- Use `neurodesk_pin_container` to pin a container tool/build into a `.ipynb` notebook's `metadata.neurodesk` for reproducibility.",
-    "",
-    "Visualization, Header Inspection & BIDS QC:",
-    "- Use `neurodesk_inspect_bids` to inspect BIDS datasets under `/data`.",
-    "- Use `neurodesk_inspect_nifti_header` to inspect `.nii`/`.nii.gz` dimensions, voxel spacing, TR, affine/coordinate space, BIDS JSON sidecars, and DWI `.bval`/`.bvec` shells without booting a VM.",
-    "- Use `neurodesk_inspect_eeg_header` to inspect `.edf`/`.bdf`/`.vhdr` EEG channels, sampling rate, duration, and BIDS `*_channels.tsv` / `*_events.tsv` sidecars without booting a VM.",
-    "- Use `neurodesk_create_pipeline` (approval-gated) to write a validated `.neurodesk-pipeline.json` multi-step neuroimaging pipeline to `/data`.",
-    "- Use `neurodesk_run_boutiques_tool` (approval-gated) to execute a validated Boutiques neuroimaging tool (uses zero-VM WebAssembly fast paths when available).",
-    "- Use `neurodesk_open_in_niivue` to open `.nii`/`.nii.gz` volumes, cortical surfaces (`.gii`, `.mz3`, `.pial`), or tractograms (`.trk`, `.tck`, `.trx`) directly in the embedded NiiVue 3D viewer, or generate `ipyniivue` cells inside notebooks.",
-    "- Use `neurodesk_open_tool` to open the QC Slice Mosaic Gallery, Visual Pipeline Builder, Boutiques Tool Runner, DICOM->BIDS Importer, BIDS Cohort Summary, or Neurodesk Webapps.",
-    "- For zero-egress privacy, users can choose the built-in **Neurodesk Local (WebGPU/WASM — Zero Egress)** provider in Jupyternaut AI Settings so prompts never leave the browser.",
-  ].join("\n"),
-};
 
 const MAX_BIDS_SIDECAR_CHARS = 4096;
 
@@ -728,6 +637,268 @@ export function createNeurodeskAiTools(
               factory: "NiiVue",
             });
             return { success: true, opened: `/data/${relPath}`, viewer: "NiiVue" };
+          } catch (error) {
+            return { success: false, error: errorMessage(error) };
+          }
+        },
+      },
+    },
+    {
+      name: "neurodesk_open_in_eeg",
+      tool: {
+        metadata: { title: "Open Recording in EEG Viewer" },
+        description:
+          "Open an EEG recording under `/data` (`.edf`, `.bdf`, `.vhdr`, `.fif`, `.set`) directly in Neurodesk's embedded EEG Viewer.",
+        inputSchema: makeAiJsonSchema<{ path: string }>({
+          type: "object",
+          properties: {
+            path: {
+              type: "string",
+              description: "EEG file path relative to `/data` (e.g. `sub-01/eeg/sub-01_task-rest_eeg.edf`).",
+            },
+          },
+          required: ["path"],
+        }),
+        execute: async (args) => {
+          try {
+            const relPath = sanitizeWorkspaceRelPath(args?.path);
+            if (!relPath) {
+              return { success: false, error: "Invalid file path: must be a file relative to /data." };
+            }
+            if (!isEegSupportedPath(relPath)) {
+              return {
+                success: false,
+                error: `Unsupported file type for EEG Viewer: ${relPath}. Expected one of: ${EEG_SUPPORTED_EXTENSIONS.join(", ")}.`,
+              };
+            }
+            const bridge = resolveBridge();
+            const stat = await bridge.stat(relPath).catch(() => undefined);
+            if (!stat || stat.dir) {
+              return { success: false, error: `File not found in /data: ${relPath}` };
+            }
+            if (hasCommand && !hasCommand("docmanager:open")) {
+              return { success: false, error: "Command docmanager:open is not registered." };
+            }
+            await executeCommand("docmanager:open", {
+              path: relPath,
+              factory: "Neurodesk EEG Viewer",
+            });
+            return { success: true, opened: `/data/${relPath}`, viewer: "Neurodesk EEG Viewer" };
+          } catch (error) {
+            return { success: false, error: errorMessage(error) };
+          }
+        },
+      },
+    },
+    {
+      name: "neurodesk_compare_volumes",
+      tool: {
+        metadata: { title: "Compare Volumes in NiiVue Registration QC" },
+        description:
+          "Open two neuroimaging volumes under `/data` together in NiiVue Registration QC (`wipe`, `checkerboard`, `blink`, or `blend`) for visual alignment inspection.",
+        inputSchema: makeAiJsonSchema<{
+          basePath: string;
+          overlayPath: string;
+          mode?: "wipe" | "checkerboard" | "blink" | "blend";
+          colormap?: string;
+        }>({
+          type: "object",
+          properties: {
+            basePath: {
+              type: "string",
+              description: "Background/reference volume path relative to `/data` (e.g. `mni152.nii.gz`).",
+            },
+            overlayPath: {
+              type: "string",
+              description: "Overlay/moving volume path relative to `/data` (e.g. `derivatives/sub-01/T1w_reg.nii.gz`).",
+            },
+            mode: {
+              type: "string",
+              enum: ["wipe", "checkerboard", "blink", "blend"],
+              description: "Initial Registration QC comparison mode (default: `wipe`).",
+            },
+            colormap: {
+              type: "string",
+              description: "Optional colormap for the overlay volume (default: `hot`).",
+            },
+          },
+          required: ["basePath", "overlayPath"],
+        }),
+        execute: async (args) => {
+          try {
+            const baseRel = sanitizeWorkspaceRelPath(args?.basePath);
+            const overlayRel = sanitizeWorkspaceRelPath(args?.overlayPath);
+            if (!baseRel || !overlayRel) {
+              return { success: false, error: "Both basePath and overlayPath must be valid file paths relative to /data." };
+            }
+            if (!isNiiVueVolumePath(baseRel) || !isNiiVueVolumePath(overlayRel)) {
+              return {
+                success: false,
+                error: `Both paths must be neuroimaging volumes (${NIIVUE_VOLUME_EXTENSIONS.join(", ")}).`,
+              };
+            }
+            const bridge = resolveBridge();
+            const [baseStat, overlayStat] = await Promise.all([
+              bridge.stat(baseRel).catch(() => undefined),
+              bridge.stat(overlayRel).catch(() => undefined),
+            ]);
+            if (!baseStat || baseStat.dir) {
+              return { success: false, error: `Base volume not found in /data: ${baseRel}` };
+            }
+            if (!overlayStat || overlayStat.dir) {
+              return { success: false, error: `Overlay volume not found in /data: ${overlayRel}` };
+            }
+            const rawMode = typeof args?.mode === "string" ? args.mode.trim() : "wipe";
+            const mode: "wipe" | "checkerboard" | "blink" | "blend" =
+              rawMode === "wipe" || rawMode === "checkerboard" || rawMode === "blink" || rawMode === "blend"
+                ? rawMode
+                : "wipe";
+            const colormap = typeof args?.colormap === "string" && args.colormap.trim() ? args.colormap.trim() : "hot";
+            if (hasCommand && !hasCommand(CMD_COMPARE_IN_NIIVUE)) {
+              return { success: false, error: `Command ${CMD_COMPARE_IN_NIIVUE} is not registered.` };
+            }
+            await executeCommand(CMD_COMPARE_IN_NIIVUE, {
+              basePath: baseRel,
+              overlayPath: overlayRel,
+              mode,
+              colormap,
+            });
+            return {
+              success: true,
+              base: `/data/${baseRel}`,
+              overlay: `/data/${overlayRel}`,
+              mode,
+              colormap,
+              viewer: "NiiVue Registration QC",
+            };
+          } catch (error) {
+            return { success: false, error: errorMessage(error) };
+          }
+        },
+      },
+    },
+    {
+      name: "neurodesk_run_brain_mask",
+      tool: {
+        metadata: { title: "Zero-VM 3D Brain Mask" },
+        needsApproval: true,
+        description:
+          "Compute an instant Zero-VM 3D brain mask (Otsu + 3D largest connected component + interior hole fill) for a `.nii`/`.nii.gz` volume under `/data`, save `*_brainmask.nii.gz` to a writable workspace path, and optionally open base + mask in NiiVue. Requires user approval.",
+        inputSchema: makeAiJsonSchema<{
+          path: string;
+          outputPath?: string;
+          openInNiivue?: boolean;
+        }>({
+          type: "object",
+          properties: {
+            path: {
+              type: "string",
+              description: "Input `.nii` or `.nii.gz` volume path relative to `/data`.",
+            },
+            outputPath: {
+              type: "string",
+              description: "Optional output `.nii.gz` path relative to `/data` (defaults to `<stem>_brainmask.nii.gz`, redirected to `derivatives/` if input is in a read-only mount).",
+            },
+            openInNiivue: {
+              type: "boolean",
+              description: "When true (default), open the input volume and generated brain mask together in NiiVue.",
+            },
+          },
+          required: ["path"],
+        }),
+        execute: async (args) => {
+          try {
+            const relPath = sanitizeWorkspaceRelPath(args?.path);
+            if (!relPath || !/\.nii(\.gz)?$/i.test(relPath)) {
+              return { success: false, error: "Input `path` must be a `.nii` or `.nii.gz` file relative to /data." };
+            }
+            const bridge = resolveBridge();
+            const stat = await bridge.stat(relPath).catch(() => undefined);
+            if (!stat || stat.dir) {
+              return { success: false, error: `Volume not found in /data: ${relPath}` };
+            }
+            let outRel: string | undefined;
+            if (args?.outputPath !== undefined && args.outputPath !== "") {
+              const cleanOut = sanitizeWorkspaceRelPath(args.outputPath);
+              if (!cleanOut || !/\.nii(\.gz)?$/i.test(cleanOut)) {
+                return { success: false, error: "Optional `outputPath` must be a `.nii` or `.nii.gz` file relative to /data." };
+              }
+              if (bridge.isReadOnly(cleanOut)) {
+                const redirect = bridge.outputPathFor(cleanOut);
+                return {
+                  success: false,
+                  error: `Destination /data/${cleanOut} is inside a read-only mounted folder. Use /data/${redirect.path} instead.`,
+                  suggestedOutputPath: redirect.path,
+                };
+              }
+              outRel = cleanOut;
+            }
+            if (typeof bridge.runBrainMask !== "function") {
+              return { success: false, error: "Host bridge does not expose Zero-VM brain mask extraction." };
+            }
+            const res = await bridge.runBrainMask(relPath, outRel);
+            let openedInNiivue = false;
+            if (args?.openInNiivue !== false && (!hasCommand || hasCommand(CMD_COMPARE_IN_NIIVUE))) {
+              try {
+                await executeCommand(CMD_COMPARE_IN_NIIVUE, {
+                  basePath: relPath,
+                  overlayPath: res.maskPath,
+                  mode: "blend",
+                  colormap: "red",
+                });
+                openedInNiivue = true;
+              } catch {
+                openedInNiivue = false;
+              }
+            }
+            return {
+              success: true,
+              inputPath: `/data/${relPath}`,
+              maskPath: `/data/${res.maskPath}`,
+              threshold: Number(res.threshold.toPrecision(4)),
+              brainVoxels: res.brainVoxels,
+              holesFilled: res.holesFilled,
+              brainVolumeMl: Number(res.brainVolumeMl.toFixed(2)),
+              bytes: res.bytes,
+              geometryPreservedFromRawHeader: res.geometryPreservedFromRawHeader,
+              openedInNiivue,
+            };
+          } catch (error) {
+            return { success: false, error: errorMessage(error) };
+          }
+        },
+      },
+    },
+    {
+      name: "neurodesk_offline_status",
+      tool: {
+        metadata: { title: "Inspect Offline Workshop Readiness" },
+        description:
+          "Inspect Neurodesk's 5 browser-local offline/air-gapped caching layers (App Shell & Service Worker, Pyodide Runtime, Offline Tutorials 1–12, OPFS Containers & CVMFS, and Browser-Local AI Weights).",
+        inputSchema: makeAiJsonSchema<Record<string, never>>({
+          type: "object",
+          properties: {},
+        }),
+        execute: async () => {
+          try {
+            const bridge = resolveBridge();
+            if (typeof bridge.offlineReadiness !== "function") {
+              return { success: false, error: "Host bridge does not expose offline readiness inspection." };
+            }
+            const report = await bridge.offlineReadiness();
+            return {
+              success: true,
+              overall: report.overall,
+              online: report.online,
+              storagePersisted: report.storagePersisted,
+              tutorialsInstalled: report.tutorialsInstalled,
+              tutorialsTotal: report.tutorialsTotal,
+              savedContainers: report.savedContainers,
+              savedContainerBytes: report.savedContainerBytes,
+              cvmfsObjects: report.cvmfsObjects,
+              localAiModelsCached: report.localAiModelsCached ?? [],
+              checks: report.checks,
+            };
           } catch (error) {
             return { success: false, error: errorMessage(error) };
           }

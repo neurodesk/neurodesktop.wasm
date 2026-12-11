@@ -17,6 +17,7 @@ import type { Niivue } from "@niivue/niivue";
 import type { NiiVueVolumeLike } from "./analysis.ts";
 import { saveBrainMaskArtifact, type BrainMaskSaveResult } from "./brain-mask.ts";
 import type { NiivueHostIO } from "./host-io.ts";
+import { computeRegistrationQcMetrics, type RegistrationQcMetrics } from "./regqc-metrics.ts";
 import { showBanner, type NiivueDomRefs, type NiivueViewState } from "./view-context.ts";
 import type { ClipPlaneTuple, NiivueLayerSpec, RegQcMode } from "./view-types.ts";
 
@@ -281,12 +282,12 @@ function parseFiniteInput(raw: string, fallback: number): number {
 
 export interface RegQcSectionDeps {
   nv: Pick<Niivue, "volumes" | "setOpacity" | "updateGLVolume" | "setClipPlane"> &
-    Partial<Pick<Niivue, "refreshLayers">> & {
+    Partial<Pick<Niivue, "refreshLayers" | "drawScene">> & {
       scene?: { clipPlaneDepthAziElevs?: number[][] };
       onClipPlaneChange?: (clipPlane: number[]) => void;
     };
   io: NiivueHostIO;
-  dom: Pick<NiivueDomRefs, "bannerEl">;
+  dom: Pick<NiivueDomRefs, "bannerEl" | "canvas">;
   state: NiivueViewState;
   addOverlay: (
     layer: NiivueLayerSpec,
@@ -445,7 +446,21 @@ export function createRegQcSection(deps: RegQcSectionDeps) {
     checkerSelect.append(opt);
   }
 
-  compareWrap.append(modeLabel, modeSelect, wipeWrap, checkerSelect);
+  const metricsPill = document.createElement("span");
+  metricsPill.dataset.testid = "nv-regqc-metrics";
+  metricsPill.style.cssText =
+    "font-size:11px;padding:1px 6px;border-radius:999px;background:#232836;color:#cbd5e1;border:1px solid #384152;white-space:nowrap;";
+  metricsPill.hidden = true;
+
+  const exportQcBtn = document.createElement("button");
+  exportQcBtn.type = "button";
+  exportQcBtn.className = "nv-btn";
+  exportQcBtn.textContent = "Save QC PNG";
+  exportQcBtn.title = "Save Registration QC canvas + NMI/Dice metrics report card PNG into /data/qc/";
+  exportQcBtn.dataset.testid = "nv-regqc-export";
+  exportQcBtn.hidden = true;
+
+  compareWrap.append(modeLabel, modeSelect, wipeWrap, checkerSelect, metricsPill, exportQcBtn);
 
   const clipWrap = document.createElement("span");
   clipWrap.className = "nv-regqc-group";
@@ -608,6 +623,85 @@ export function createRegQcSection(deps: RegQcSectionDeps) {
     deps.emitStateChange();
   }
 
+  let lastMetricsKey = "";
+  let lastMetrics: RegistrationQcMetrics | undefined;
+
+  function computeMetrics(): RegistrationQcMetrics | undefined {
+    if (nv.volumes.length < 2) {
+      lastMetricsKey = "";
+      lastMetrics = undefined;
+      return undefined;
+    }
+    const base = nv.volumes[0] as unknown as NiiVueVolumeLike & { id: string; matRAS?: ArrayLike<number> };
+    const ovIdx = targetOverlayIndex();
+    const overlay = nv.volumes[ovIdx] as unknown as NiiVueVolumeLike & { id: string; matRAS?: ArrayLike<number> };
+    if (!base || !overlay) return undefined;
+    const key = `${base.id}|${overlay.id}|${state.currentFrame4D}`;
+    if (key === lastMetricsKey) return lastMetrics;
+    lastMetricsKey = key;
+    lastMetrics = computeRegistrationQcMetrics(base, overlay, {
+      baseScaling: state.volumeScaling.get(base.id),
+      overlayScaling: state.volumeScaling.get(overlay.id),
+    });
+    return lastMetrics;
+  }
+
+  async function saveRegQcReportPng(): Promise<{ path: string; bytes: number; metrics?: RegistrationQcMetrics }> {
+    if (state.disposed || !state.ready) throw new Error("Viewer is not ready.");
+    if (nv.volumes.length < 2) throw new Error("Load at least 2 volumes to export a Registration QC report card.");
+    if (!io.writeFile) throw new Error("Workspace writeFile bridge is not available.");
+    const metrics = computeMetrics();
+    const baseName = (nv.volumes[0]?.name || "base").replace(/\.nii(\.gz)?$/i, "").replace(/[^a-zA-Z0-9._-]+/g, "_");
+    const ovIdx = targetOverlayIndex();
+    const ovName = (nv.volumes[ovIdx]?.name || "overlay").replace(/\.nii(\.gz)?$/i, "").replace(/[^a-zA-Z0-9._-]+/g, "_");
+
+    try {
+      nv.drawScene?.();
+    } catch {}
+    const srcCanvas = dom.canvas;
+    const w = Math.max(320, srcCanvas.width || 640);
+    const h = Math.max(200, srcCanvas.height || 400);
+    const headerH = 44;
+    const outCanvas = document.createElement("canvas");
+    outCanvas.width = w;
+    outCanvas.height = h + headerH;
+    const ctx = outCanvas.getContext("2d");
+    if (!ctx) throw new Error("2D canvas context unavailable for QC report export.");
+    ctx.fillStyle = "#14161c";
+    ctx.fillRect(0, 0, w, h + headerH);
+    ctx.fillStyle = "#e2e8f0";
+    ctx.font = "600 13px system-ui, -apple-system, sans-serif";
+    const metricText = metrics
+      ? `NMI: ${metrics.nmi.toFixed(3)}   Dice: ${metrics.dice.toFixed(3)}   Jaccard: ${metrics.jaccard.toFixed(3)}`
+      : "Metrics: n/a";
+    ctx.fillText(`Registration QC (${mode}) · ${baseName} vs ${ovName}`, 12, 18);
+    ctx.fillStyle = "#94a3b8";
+    ctx.font = "12px system-ui, -apple-system, sans-serif";
+    ctx.fillText(metricText, 12, 35);
+    try {
+      ctx.drawImage(srcCanvas, 0, headerH, w, h);
+    } catch {
+      // Fallback if WebGL canvas was tainted or lost
+    }
+    const blob = await new Promise<Blob | null>((resolve) => outCanvas.toBlob(resolve, "image/png"));
+    if (!blob) throw new Error("Failed to encode Registration QC PNG.");
+    const bytes = new Uint8Array(await blob.arrayBuffer());
+    const desired = `${baseName}_vs_${ovName}_regqc.png`;
+    const rawDest = io.uniquePath ? await io.uniquePath("qc", desired) : `qc/${desired}`;
+    const destPath = io.outputPathFor ? io.outputPathFor(rawDest).path : rawDest;
+    await io.writeFile(destPath, bytes);
+    if (!state.disposed) {
+      showBanner(
+        dom,
+        state,
+        `Saved Registration QC report card to /data/${destPath}${metrics ? ` (NMI ${metrics.nmi.toFixed(2)} · Dice ${metrics.dice.toFixed(2)})` : ""}.`,
+        false,
+        4000,
+      );
+    }
+    return { path: destPath, bytes: bytes.byteLength, metrics };
+  }
+
   function syncUi(): void {
     const hasVolumes = nv.volumes.length > 0;
     const hasOverlay = nv.volumes.length >= 2;
@@ -622,6 +716,17 @@ export function createRegQcSection(deps: RegQcSectionDeps) {
     wipeSlider.value = String(wipeFraction);
     checkerSelect.hidden = !hasOverlay || mode !== "checkerboard";
     checkerSelect.value = String(checkerTiles);
+
+    const metrics = hasOverlay ? computeMetrics() : undefined;
+    if (metrics) {
+      metricsPill.hidden = false;
+      metricsPill.textContent = `NMI ${metrics.nmi.toFixed(2)} · Dice ${metrics.dice.toFixed(2)}`;
+      metricsPill.title = `Normalized Mutual Information: ${metrics.nmi.toFixed(4)} · Dice: ${metrics.dice.toFixed(4)} · Jaccard: ${metrics.jaccard.toFixed(4)} (${metrics.gridMatched ? "matched grid" : metrics.usedWorldAffine ? "world affine resampled" : "overlapping box"})`;
+    } else {
+      metricsPill.hidden = true;
+      metricsPill.textContent = "";
+    }
+    exportQcBtn.hidden = !hasOverlay || !io.writeFile;
 
     const activeClip = readRendererClipPlane();
     const clipOn = Boolean(activeClip);
@@ -723,6 +828,17 @@ export function createRegQcSection(deps: RegQcSectionDeps) {
   aziCtl.inp.addEventListener("input", onClipSliderInput);
   elevCtl.inp.addEventListener("input", onClipSliderInput);
 
+  exportQcBtn.addEventListener("click", () => {
+    exportQcBtn.disabled = true;
+    void saveRegQcReportPng()
+      .catch((err) => {
+        showBanner(dom, state, `QC PNG export failed: ${err instanceof Error ? err.message : String(err)}`, true, 5000);
+      })
+      .finally(() => {
+        exportQcBtn.disabled = false;
+      });
+  });
+
   maskBtn.addEventListener("click", () => {
     maskBtn.disabled = true;
     void runBrainMask({ addAsOverlay: true })
@@ -740,8 +856,11 @@ export function createRegQcSection(deps: RegQcSectionDeps) {
     getWipeFraction: () => wipeFraction,
     getCheckerTiles: () => checkerTiles,
     getClipPlane: (): ClipPlaneTuple | undefined => readRendererClipPlane(),
+    getMetrics: () => computeMetrics(),
     setComparisonMode,
+    setRegQcMode: (nextMode: RegQcMode) => setComparisonMode(nextMode),
     setClipPlane: setClipPlaneState,
+    saveRegQcReportPng,
     runBrainMask,
     syncControls: syncUi,
     resetForSceneChange: () => {

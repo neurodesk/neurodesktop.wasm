@@ -9,7 +9,13 @@ import {
   type BatchOutputTarget,
   type CompiledBatchPlan,
 } from "./pipeline-batch.ts";
-import { type CompiledStep, type PipelineStep } from "./pipeline-compile.ts";
+import {
+  computePipelineResumePlan,
+  type CompiledStep,
+  type PipelineResumePlan,
+  type PipelineStep,
+} from "./pipeline-compile.ts";
+export { computePipelineResumePlan, type PipelineResumePlan };
 import {
   parseAndValidatePipelineDraft,
   serializePipelineDraft,
@@ -52,12 +58,14 @@ export interface PipelineRunnerContext {
   setCancelCurrent: (cancel: (() => void) | undefined) => void;
   setLastBatchDerivRoot: (root: string) => void;
   setLastRunProvenance: (snap: ProvenanceRunSnapshot) => void;
+  getLastRunProvenance?: () => ProvenanceRunSnapshot | undefined;
   batchStatusByItem: Map<string, BatchItemStatus>;
   batchRootSelect: HTMLSelectElement;
   batchGlobInput: HTMLInputElement;
   batchSkipExisting: HTMLInputElement;
   logEl: HTMLPreElement;
   runBtn: HTMLButtonElement;
+  resumeBtn?: HTMLButtonElement;
   cancelBtn: HTMLButtonElement;
   exportBtn: HTMLButtonElement;
   compileSingle: () => { compiled: CompiledStep[]; globalErrors: string[] };
@@ -180,7 +188,10 @@ async function allNonEmptyOutputsExist(outputs: BatchOutputTarget[]): Promise<bo
   return true;
 }
 
-export async function executeSinglePipeline(ctx: PipelineRunnerContext): Promise<void> {
+export async function executeSinglePipeline(
+  ctx: PipelineRunnerContext,
+  opts?: { resumeFromFailed?: boolean },
+): Promise<void> {
   if (ctx.isRunning()) return;
   if (ctx.isBatchMode()) {
     await executeBatchPipeline(ctx);
@@ -205,22 +216,57 @@ export async function executeSinglePipeline(ctx: PipelineRunnerContext): Promise
     return;
   }
 
+  let startIndex = 0;
+  const runSteps: ProvenanceStepRecord[] = [];
+  const producedNiftis: string[] = [];
+
+  if (opts?.resumeFromFailed) {
+    const plan = computePipelineResumePlan(compiled);
+    if (!plan.canResume) {
+      void showErrorMessage("Cannot Resume Pipeline", "No failed or cancelled step after a completed step to resume from.");
+      return;
+    }
+    if (plan.requiredPriorOutputs.length > 0 && !(await allNonEmptyOutputsExist(plan.requiredPriorOutputs))) {
+      void showErrorMessage(
+        "Cannot Resume Pipeline",
+        "One or more outputs from earlier completed steps are missing from /data. Re-run the full pipeline from Step 1.",
+      );
+      return;
+    }
+    startIndex = plan.startIndex;
+    // Preserve prior completed step provenance records from the previous run snapshot.
+    const prevSteps = ctx.getLastRunProvenance?.()?.steps ?? [];
+    const prevById = new Map(prevSteps.map((s) => [s.stepId, s]));
+    for (let i = 0; i < startIndex; i++) {
+      const priorRec = prevById.get(compiled[i].step.stepId);
+      if (priorRec) runSteps.push(priorRec);
+      for (const out of compiled[i].outputs) {
+        if (out.kind === "nifti" && out.path) producedNiftis.push(out.path.replace(/^\/+|\/+$/g, ""));
+      }
+    }
+  }
+
   ctx.setRunning(true);
   ctx.setAbortRequested(false);
   ctx.runBtn.disabled = true;
+  if (ctx.resumeBtn) ctx.resumeBtn.disabled = true;
   ctx.exportBtn.disabled = true;
   ctx.cancelBtn.hidden = false;
-  for (const c of compiled) c.step.status = "idle";
-  ctx.logEl.textContent = `Running ${compiled.length}-step pipeline…\n`;
+  for (let i = startIndex; i < compiled.length; i++) {
+    compiled[i].step.status = "idle";
+  }
+  if (startIndex > 0) {
+    ctx.appendLog(`\n--- Resuming pipeline from Step ${startIndex + 1}/${compiled.length} (keeping ${startIndex} completed step(s)) ---\n`);
+  } else {
+    ctx.logEl.textContent = `Running ${compiled.length}-step pipeline…\n`;
+  }
   ctx.render();
 
   const bridge = getBridge();
-  const producedNiftis: string[] = [];
   const runStartedAt = new Date().toISOString();
-  const runSteps: ProvenanceStepRecord[] = [];
 
   try {
-    for (let i = 0; i < compiled.length; i++) {
+    for (let i = startIndex; i < compiled.length; i++) {
       if (ctx.isAbortRequested()) {
         compiled[i].step.status = "cancelled";
         break;
@@ -228,6 +274,7 @@ export async function executeSinglePipeline(ctx: PipelineRunnerContext): Promise
       const item = compiled[i];
       item.step.status = "running";
       ctx.render();
+      const stepT0 = performance.now();
       ctx.appendLog(`\n=== Step ${i + 1}/${compiled.length}: ${item.descriptor.name} ===\n`);
 
       const stepStartedAt = new Date().toISOString();
@@ -238,6 +285,7 @@ export async function executeSinglePipeline(ctx: PipelineRunnerContext): Promise
         (cancel) => ctx.setCancelCurrent(cancel),
       );
       const stepFinishedAt = new Date().toISOString();
+      const elapsedSec = ((performance.now() - stepT0) / 1000).toFixed(1);
       item.step.lastBuild = res.build;
       item.step.lastViaWasm = res.viaWasm;
       item.step.lastSource = res.source;
@@ -258,12 +306,12 @@ export async function executeSinglePipeline(ctx: PipelineRunnerContext): Promise
 
       if (res.aborted || ctx.isAbortRequested()) {
         item.step.status = "cancelled";
-        ctx.appendLog(`\nStep ${i + 1} cancelled.\n`);
+        ctx.appendLog(`\nStep ${i + 1} cancelled (${elapsedSec}s).\n`);
         break;
       }
       if (res.exitCode !== 0) {
         item.step.status = "error";
-        ctx.appendLog(`\nStep ${i + 1} failed with exit code ${res.exitCode}.\n`);
+        ctx.appendLog(`\nStep ${i + 1} failed with exit code ${res.exitCode} (${elapsedSec}s). Click "Resume from Failed Step" after fixing inputs.\n`);
         break;
       }
 
@@ -280,12 +328,12 @@ export async function executeSinglePipeline(ctx: PipelineRunnerContext): Promise
       }
       if (missingOutputs.length) {
         item.step.status = "error";
-        ctx.appendLog(`\nStep ${i + 1} exited 0 but did not produce expected output(s): ${missingOutputs.join(", ")}\n`);
+        ctx.appendLog(`\nStep ${i + 1} exited 0 (${elapsedSec}s) but did not produce expected output(s): ${missingOutputs.join(", ")}\n`);
         break;
       }
 
       item.step.status = "done";
-      ctx.appendLog(`\nStep ${i + 1} completed (${res.viaWasm ? "WebAssembly" : (res.build ?? item.descriptor["container-image"].image)}).\n`);
+      ctx.appendLog(`\nStep ${i + 1} completed in ${elapsedSec}s (${res.viaWasm ? "WebAssembly" : (res.build ?? item.descriptor["container-image"].image)}).\n`);
     }
 
     await ctx.app.commands.execute("filebrowser:refresh").catch(() => {});
@@ -324,6 +372,7 @@ export async function executeSinglePipeline(ctx: PipelineRunnerContext): Promise
     ctx.setCancelCurrent(undefined);
     ctx.cancelBtn.hidden = true;
     ctx.runBtn.disabled = false;
+    if (ctx.resumeBtn) ctx.resumeBtn.disabled = false;
     ctx.exportBtn.disabled = false;
     ctx.render();
   }
@@ -571,6 +620,7 @@ export async function executeBatchPipeline(ctx: PipelineRunnerContext): Promise<
     ctx.setCancelCurrent(undefined);
     ctx.cancelBtn.hidden = true;
     ctx.runBtn.disabled = false;
+    if (ctx.resumeBtn) ctx.resumeBtn.disabled = false;
     ctx.exportBtn.disabled = false;
     ctx.render();
   }

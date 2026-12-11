@@ -42,6 +42,15 @@ export function createJupyterStorageSlice(deps: JupyterStorageSliceDeps) {
       return (await loadStorageBridge()).prepareOfflineWorkspace(ctx);
     },
 
+    async runBrainMask(inputPath: string, outputPath?: string) {
+      const releaseBusy = trackBusyPath(inputPath);
+      try {
+        return await (await loadStorageBridge()).runBrainMask(ctx, inputPath, outputPath);
+      } finally {
+        releaseBusy();
+      }
+    },
+
     async storageInfo(): Promise<BridgeStorageSummary> {
       return (await loadStorageBridge()).storageInfo(ctx);
     },

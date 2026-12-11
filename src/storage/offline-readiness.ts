@@ -33,6 +33,45 @@ export const SHELL_CACHE_NAME = "neurodesk-shell-v1";
 export const VITE_ASSET_CACHE_NAME = "neurodesk-vite-assets-v1";
 /** Configured Pyodide CDN version bundled by `@jupyterlite/pyodide-kernel-extension` 0.8.7. */
 export const EXPECTED_PYODIDE_VERSION = "v314.0.6";
+export const LOCAL_AI_OFFLINE_MODELS: readonly string[] = [
+  "onnx-community/Qwen2.5-0.5B-Instruct",
+  "onnx-community/Qwen2.5-1.5B-Instruct",
+];
+
+/**
+ * Detects which built-in Neurodesk Local AI ONNX models have cached weight/config files
+ * present in browser CacheStorage URLs (e.g. `transformers-cache` / `neurodesk-ml-*`).
+ */
+export function detectCachedLocalAiModels(urls: readonly string[]): string[] {
+  const found: string[] = [];
+  for (const modelId of LOCAL_AI_OFFLINE_MODELS) {
+    const encoded = encodeURIComponent(modelId);
+    const hasModelWeight = urls.some(
+      (u) => (u.includes(modelId) || u.includes(encoded)) && /\.onnx(?:_data)?(?:[?#]|$)/i.test(u),
+    );
+    if (hasModelWeight) found.push(modelId);
+  }
+  return found;
+}
+
+/** Clears ONLY Browser-Local AI / Transformers.js / ML CacheStorage buckets (never touches app shell, Pyodide, or OPFS). */
+export async function clearLocalAiModelCache(cacheStorage?: CacheStorage): Promise<number> {
+  const cs = cacheStorage ?? (typeof caches !== "undefined" ? caches : undefined);
+  if (!cs) return 0;
+  let deleted = 0;
+  try {
+    const names = await cs.keys();
+    for (const name of names) {
+      const lower = name.toLowerCase();
+      if (lower === "transformers-cache" || lower.includes("transformers") || lower.startsWith("neurodesk-ml")) {
+        if (await cs.delete(name)) deleted += 1;
+      }
+    }
+  } catch {
+    // Ignore CacheStorage deletion errors.
+  }
+  return deleted;
+}
 
 export interface OfflineSavedArchiveLike {
   build: string;
@@ -53,6 +92,8 @@ export interface OfflineCacheAudit {
   jupyterIframeUncached?: boolean;
   /** True only when the exact configured Pyodide version bucket contains all core runtime files. */
   pyodideCoreComplete: boolean;
+  /** Built-in Neurodesk Local AI model IDs whose `.onnx` weights are verified present in CacheStorage. */
+  localAiModelsCached?: string[];
 }
 
 export type OfflineCheckStatus = "ready" | "partial" | "missing";
@@ -75,6 +116,7 @@ export interface OfflineReadinessReport {
   savedContainerBytes: number;
   cvmfsObjects: number;
   storagePersisted?: boolean;
+  localAiModelsCached?: string[];
   checks: OfflineReadinessCheck[];
 }
 
@@ -507,6 +549,23 @@ async function defaultInspectOfflineCaches(expectedPyodideVersion: string): Prom
     // Ignore CacheStorage probe errors
   }
 
+  let localAiModelsCached: string[] = [];
+  try {
+    const names = await caches.keys();
+    const mlUrls: string[] = [];
+    for (const name of names) {
+      const lower = name.toLowerCase();
+      if (lower === "transformers-cache" || lower.includes("transformers") || lower.startsWith("neurodesk-ml")) {
+        const c = await caches.open(name);
+        const reqs = await c.keys();
+        for (const r of reqs) mlUrls.push(r.url);
+      }
+    }
+    localAiModelsCached = detectCachedLocalAiModels(mlUrls);
+  } catch {
+    // Ignore CacheStorage probe errors
+  }
+
   return {
     shellHtmlPaths,
     currentShellCached,
@@ -514,6 +573,7 @@ async function defaultInspectOfflineCaches(expectedPyodideVersion: string): Prom
     cachedRequiredShellAssets,
     jupyterIframeUncached,
     pyodideCoreComplete,
+    localAiModelsCached,
   };
 }
 
@@ -620,15 +680,19 @@ export async function inspectOfflineReadiness(
         : "No saved .simg archives or cached CVMFS objects yet";
 
   // 5. Browser-Local AI / ML ONNX cache (optional)
-  const mlStatus: OfflineCheckStatus = summary.mlCacheEntries > 0 ? "ready" : "missing";
+  const cachedModels = cacheAudit.localAiModelsCached ?? [];
+  const mlStatus: OfflineCheckStatus = summary.mlCacheEntries > 0 || cachedModels.length > 0 ? "ready" : "missing";
   const mlUnknown =
     summary.mlCacheUnknownSizeEntries > 0 ? ` (+${summary.mlCacheUnknownSizeEntries} unsized)` : "";
+  const shortModelNames = cachedModels.map((id) => id.split("/").pop() ?? id).join(", ");
   const mlDetail =
     summary.mlCacheError
       ? `Cache probe error: ${summary.mlCacheError}`
-      : summary.mlCacheEntries > 0
-        ? `${summary.mlCacheEntries} cached model file(s) (${formatSize(summary.mlCacheBytes)}${mlUnknown})`
-        : "Optional — weights cache locally on first Neurodesk Local AI or lmLite run";
+      : cachedModels.length > 0
+        ? `${shortModelNames} cached (${summary.mlCacheEntries} file(s), ${formatSize(summary.mlCacheBytes)}${mlUnknown})`
+        : summary.mlCacheEntries > 0
+          ? `${summary.mlCacheEntries} cached model file(s) (${formatSize(summary.mlCacheBytes)}${mlUnknown})`
+          : "Optional — click Cache Local AI or run Neurodesk Local once while online to cache Qwen2.5 weights";
 
   const checks: OfflineReadinessCheck[] = [
     {
@@ -685,6 +749,7 @@ export async function inspectOfflineReadiness(
     savedContainerBytes,
     cvmfsObjects: summary.cvmfsObjects,
     storagePersisted: summary.storagePersisted,
+    localAiModelsCached: cachedModels,
     checks,
   };
 }

@@ -8,28 +8,82 @@ import { IAgentManagerFactory, IPersonaRegistry, IProviderRegistry } from "@jupy
 import type { JupyterFrontEnd, JupyterFrontEndPlugin } from "@jupyterlab/application";
 import { Widget } from "@lumino/widgets";
 import {
+  isWrappedAgentTool,
+  wrapDiscoverCommandsTool,
+  wrapExecuteCommandTool,
+} from "./ai-command-policy.ts";
+import {
   BROWSER_LOCAL_MODEL_INFO,
   BROWSER_LOCAL_MODELS,
   BROWSER_LOCAL_PROVIDER_ID,
   BROWSER_LOCAL_PROVIDER_NAME,
-  createBrowserLocalLanguageModel,
   formatLocalLlmStatusLabel,
+  isBrowserLocalLanguageModel,
+  markBrowserLocalLanguageModel,
+  subscribeLocalLlmStatus,
+  subscribeLocalPrivacyQuotaWarning,
+  ZERO_EGRESS_LOCAL_TOOL_NAMES,
+  type BrowserLocalModelOptions,
+  type V4CallOptions,
+} from "./ai-local-constants.ts";
+import {
   installZeroEgressFactoryGuard,
   installZeroEgressPersonaRegistryGuard,
-  isBrowserLocalLanguageModel,
-  subscribeLocalLlmStatus,
-  ZERO_EGRESS_LOCAL_TOOL_NAMES,
   type GuardableAgentManagerFactory,
   type GuardablePersonaRegistry,
-} from "./ai-local-provider.ts";
+} from "./ai-local-guards.ts";
+import { LocalChatPrivacyStore } from "./ai-local-privacy.ts";
 import {
-  createNeurodeskAiTools,
-  isWrappedAgentTool,
   NEURODESK_AI_SKILL,
-  wrapDiscoverCommandsTool,
-  wrapExecuteCommandTool,
-} from "./ai-tools-core.ts";
+  NEURODESK_AI_TOOL_SPECS,
+  type AiToolDefinition,
+  type AiToolExecuteOptions,
+} from "./ai-tool-specs.ts";
 import { getBridge } from "./bridge.ts";
+
+/**
+ * Creates a lightweight, synchronously branded Vercel AI SDK v4 LanguageModel proxy
+ * that dynamically loads `ai-local-model.ts` (Transformers.js runtime + `<tool_call>` parser)
+ * on first `doGenerate`/`doStream` invocation to keep the eager JupyterLab startup chunk small.
+ */
+function createLazyBrowserLocalLanguageModel(
+  modelId: string = BROWSER_LOCAL_MODELS[0],
+  options: BrowserLocalModelOptions = {},
+) {
+  const effectiveModelId = modelId.trim() || BROWSER_LOCAL_MODELS[0];
+  let realModelPromise:
+    | Promise<{
+        doGenerate: (callOptions: V4CallOptions) => Promise<unknown>;
+        doStream: (callOptions: V4CallOptions) => Promise<unknown>;
+      }>
+    | undefined;
+
+  const ensureModel = () => {
+    if (!realModelPromise) {
+      realModelPromise = import("./ai-local-model.ts").then(({ createBrowserLocalLanguageModel }) =>
+        createBrowserLocalLanguageModel(effectiveModelId, options),
+      );
+    }
+    return realModelPromise;
+  };
+
+  const proxy = {
+    specificationVersion: "v4" as const,
+    provider: BROWSER_LOCAL_PROVIDER_ID,
+    modelId: effectiveModelId,
+    supportedUrls: {} as Record<string, RegExp[]>,
+    async doGenerate(callOptions: V4CallOptions) {
+      const real = await ensureModel();
+      return real.doGenerate(callOptions);
+    },
+    async doStream(callOptions: V4CallOptions) {
+      const real = await ensureModel();
+      return real.doStream(callOptions);
+    },
+  };
+  markBrowserLocalLanguageModel(proxy);
+  return proxy;
+}
 
 export const neurodeskAiToolsPlugin: JupyterFrontEndPlugin<void> = {
   id: "@neurodesk/jupyterlite-extension:ai-tools",
@@ -86,19 +140,49 @@ export const neurodeskAiToolsPlugin: JupyterFrontEndPlugin<void> = {
       guardGenericCommandTools();
       toolRegistry.toolsChanged.connect(guardGenericCommandTools);
 
-      const tools = createNeurodeskAiTools({
-        getBridge,
-        executeCommand: (id, args) => app.commands.execute(id, args),
-        hasCommand: (id) => app.commands.hasCommand(id),
-      });
-      for (const { name, tool } of tools) {
-        toolRegistry.add(name, tool);
+      // Lazily load `ai-tools-core.ts` on first tool invocation while registering exact schemas,
+      // descriptions, and approval flags synchronously at startup for immediate `verifyLocalTool` identity.
+      let loadedHandlersPromise: Promise<Map<string, AiToolDefinition<any>>> | undefined;
+      const loadHandlers = () => {
+        if (!loadedHandlersPromise) {
+          loadedHandlersPromise = import("./ai-tools-core.ts").then(({ createNeurodeskAiTools }) => {
+            const list = createNeurodeskAiTools({
+              getBridge,
+              executeCommand: (id, args) => app.commands.execute(id, args),
+              hasCommand: (id) => app.commands.hasCommand(id),
+            });
+            return new Map(list.map((entry) => [entry.name, entry.tool]));
+          });
+        }
+        return loadedHandlersPromise;
+      };
+
+      for (const spec of NEURODESK_AI_TOOL_SPECS) {
+        const tool: AiToolDefinition<any> = {
+          metadata: spec.metadata,
+          description: spec.description,
+          inputSchema: spec.inputSchema,
+          ...(spec.needsApproval ? { needsApproval: true } : {}),
+          execute: async (args: Record<string, unknown>, options?: AiToolExecuteOptions) => {
+            const handlers = await loadHandlers();
+            const impl = handlers.get(spec.name);
+            if (!impl) {
+              return { success: false, error: `Tool handler not found: ${spec.name}` };
+            }
+            return impl.execute(args, options);
+          },
+        };
+        toolRegistry.add(spec.name, tool);
       }
     }
     if (skillRegistry) {
       skillRegistry.registerSkill(NEURODESK_AI_SKILL);
     }
     if (providerRegistry && !providerRegistry.getProviderInfo(BROWSER_LOCAL_PROVIDER_ID)) {
+      const privacyStore = new LocalChatPrivacyStore();
+      // Non-blocking background compaction of accumulated `:r:*` revocation shards under Web Lock.
+      void privacyStore.compactRevocationShards().catch(() => {});
+
       const factoryGuard = installZeroEgressFactoryGuard(
         agentManagerFactory as unknown as GuardableAgentManagerFactory | null,
         {
@@ -108,6 +192,7 @@ export const neurodeskAiToolsPlugin: JupyterFrontEndPlugin<void> = {
       );
       installZeroEgressPersonaRegistryGuard(
         personaRegistry as unknown as GuardablePersonaRegistry | null,
+        privacyStore,
       );
       let mcpConnected = false;
       if (agentManagerFactory) {
@@ -129,8 +214,6 @@ export const neurodeskAiToolsPlugin: JupyterFrontEndPlugin<void> = {
             _mcpTools?: Record<string, unknown>;
           }>;
         };
-        // Defense-in-depth: check EVERY manager whose model OR providerInfo touches Neurodesk Local
-        // (catching mismatches in BOTH directions and any non-local tool in the executable map).
         if (Array.isArray(internal._agentManagers)) {
           for (const mgr of internal._agentManagers) {
             const cfg = mgr?._agentConfig;
@@ -149,7 +232,6 @@ export const neurodeskAiToolsPlugin: JupyterFrontEndPlugin<void> = {
             }
           }
         }
-        // If any HTTP MCP server is active/configured and we somehow lack toolRegistry identity, fail closed.
         if (!toolRegistry && (mcpConnected || (Array.isArray(internal._mcpClients) && internal._mcpClients.length > 0))) {
           return true;
         }
@@ -172,10 +254,8 @@ export const neurodeskAiToolsPlugin: JupyterFrontEndPlugin<void> = {
         description:
           "In-browser ONNX LLM via WebGPU/WASM (self-hosted Transformers.js). Prompts and clinical data never leave your browser; weights cache locally, network/MCP tools are blocked for zero egress, and local tool calls obey the same approval policy.",
         factory: (options) =>
-          createBrowserLocalLanguageModel(options.model || BROWSER_LOCAL_MODELS[0], {
-            // 1. Explicit audited zero-egress allowlist (excludes browser_fetch & arbitrary remote tools).
+          createLazyBrowserLocalLanguageModel(options.model || BROWSER_LOCAL_MODELS[0], {
             allowedLocalToolNames: () => ZERO_EGRESS_LOCAL_TOOL_NAMES,
-            // 2. Provenance verification against local IToolRegistry description & schema.
             verifyLocalTool: (tool) => {
               const local = toolRegistry?.get(tool.name) as
                 | { description?: unknown; inputSchema?: { jsonSchema?: unknown } }
@@ -205,9 +285,6 @@ export const neurodeskAiToolsPlugin: JupyterFrontEndPlugin<void> = {
               }
               return true;
             },
-            // 3. Defense-in-depth fail-closed guard complementing the runtime AgentManager filter:
-            //    if the factory guard could not attach or any Neurodesk Local manager contains a
-            //    tool that does not match local IToolRegistry identity, expose zero tools.
             getBlockedRemoteToolNames: async () =>
               hasUnguardedMcpRisk() ? ZERO_EGRESS_LOCAL_TOOL_NAMES : new Set<string>(),
           }) as ReturnType<IProviderRegistry["createChatModel"]> & object,
@@ -236,7 +313,17 @@ export const neurodeskAiToolsPlugin: JupyterFrontEndPlugin<void> = {
         statusBadge.node.textContent = label;
         statusBadge.node.title = status.file ? `${label} (${status.file})` : label;
       });
-      statusBadge.disposed.connect(() => unsubscribe());
+      const unsubQuota = subscribeLocalPrivacyQuotaWarning((msg) => {
+        statusBadge.node.dataset.quotaWarning = "1";
+        statusBadge.node.style.display = "inline-flex";
+        statusBadge.node.style.borderColor = "#d97706";
+        statusBadge.node.textContent = "Local AI: storage quota full";
+        statusBadge.node.title = msg;
+      });
+      statusBadge.disposed.connect(() => {
+        unsubscribe();
+        unsubQuota();
+      });
       app.shell.add(statusBadge, "top", { rank: 950 });
     }
   },

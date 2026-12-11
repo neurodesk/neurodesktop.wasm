@@ -368,3 +368,175 @@ export async function saveBrainMaskArtifact(options: {
     geometryPreservedFromRawHeader: encoded.geometryPreservedFromRawHeader,
   };
 }
+
+async function gunzipIfNeeded(bytes: Uint8Array): Promise<Uint8Array> {
+  if (bytes.byteLength < 2 || bytes[0] !== 0x1f || bytes[1] !== 0x8b) {
+    return bytes;
+  }
+  if (typeof DecompressionStream !== "function") {
+    throw new Error("Browser DecompressionStream('gzip') is unavailable for .nii.gz decoding.");
+  }
+  const ds = new DecompressionStream("gzip");
+  const writer = ds.writable.getWriter();
+  const copy = new Uint8Array(bytes.byteLength);
+  copy.set(bytes);
+  void writer.write(copy).then(() => writer.close()).catch(() => {});
+  const reader = ds.readable.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  const maxUncompressed = 512 * 1024 * 1024;
+  while (true) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    if (value) {
+      total += value.byteLength;
+      if (total > maxUncompressed) {
+        await reader.cancel().catch(() => {});
+        throw new Error("Decompressed NIfTI exceeds 512 MiB browser brain-mask safety limit.");
+      }
+      chunks.push(value);
+    }
+  }
+  const out = new Uint8Array(total);
+  let off = 0;
+  for (const c of chunks) {
+    out.set(c, off);
+    off += c.byteLength;
+  }
+  return out;
+}
+
+function decodeNifti1Volume(rawBytes: Uint8Array): {
+  vol: NiiVueVolumeLike & { hdr: NonNullable<NiiVueVolumeLike["hdr"]> & { qform_code?: number; sform_code?: number } };
+  rawHeader: Uint8Array;
+} {
+  if (rawBytes.byteLength < 348) {
+    throw new Error("File is too short to be a valid NIfTI-1 volume (< 348 bytes).");
+  }
+  const dv = new DataView(rawBytes.buffer, rawBytes.byteOffset, rawBytes.byteLength);
+  const leSize = dv.getInt32(0, true);
+  const beSize = dv.getInt32(0, false);
+  let le: boolean;
+  if (leSize === 348) {
+    le = true;
+  } else if (beSize === 348) {
+    le = false;
+  } else {
+    throw new Error("Only NIfTI-1 volumes (sizeof_hdr = 348) are supported by the Zero-VM brain-mask fast path.");
+  }
+
+  const ndim = dv.getInt16(40, le);
+  const nx = dv.getInt16(42, le);
+  const ny = dv.getInt16(44, le);
+  const nz = dv.getInt16(46, le);
+  const nt = ndim >= 4 ? Math.max(1, dv.getInt16(48, le)) : 1;
+  if (nx <= 0 || ny <= 0 || nz <= 0) {
+    throw new Error(`Invalid NIfTI-1 dimensions: ${nx}x${ny}x${nz}.`);
+  }
+  const nVox = nx * ny * nz;
+  if (nVox > MAX_BRAIN_MASK_VOXELS) {
+    throw new Error(`Volume has ${nVox.toLocaleString()} voxels, exceeding browser limit.`);
+  }
+
+  const datatype = dv.getInt16(70, le);
+  const pixDims = [
+    dv.getFloat32(76, le),
+    dv.getFloat32(80, le),
+    dv.getFloat32(84, le),
+    dv.getFloat32(88, le),
+    dv.getFloat32(92, le),
+  ];
+  const voxOffset = Math.max(348, Math.trunc(dv.getFloat32(108, le) || 352));
+  const sclSlope = dv.getFloat32(112, le);
+  const sclInter = dv.getFloat32(116, le);
+  const xyztUnits = dv.getUint8(123);
+  const qformCode = dv.getInt16(252, le);
+  const sformCode = dv.getInt16(254, le);
+
+  const bytesPerVoxel: Record<number, number> = {
+    2: 1,
+    4: 2,
+    8: 4,
+    16: 4,
+    64: 8,
+    256: 1,
+    512: 2,
+    768: 4,
+  };
+  const bpv = bytesPerVoxel[datatype];
+  if (!bpv) {
+    throw new Error(`Unsupported NIfTI-1 scalar datatype code: ${datatype}.`);
+  }
+  const needBytes = voxOffset + nVox * bpv;
+  if (rawBytes.byteLength < needBytes) {
+    throw new Error(`Truncated NIfTI-1 voxel data (expected >= ${needBytes} bytes, got ${rawBytes.byteLength}).`);
+  }
+
+  const img = new Float32Array(nVox);
+  for (let i = 0; i < nVox; i++) {
+    const off = voxOffset + i * bpv;
+    switch (datatype) {
+      case 2: img[i] = dv.getUint8(off); break;
+      case 256: img[i] = dv.getInt8(off); break;
+      case 4: img[i] = dv.getInt16(off, le); break;
+      case 512: img[i] = dv.getUint16(off, le); break;
+      case 8: img[i] = dv.getInt32(off, le); break;
+      case 768: img[i] = dv.getUint32(off, le); break;
+      case 16: img[i] = dv.getFloat32(off, le); break;
+      case 64: img[i] = dv.getFloat64(off, le); break;
+    }
+  }
+
+  const rawHeader = new Uint8Array(348);
+  rawHeader.set(rawBytes.subarray(0, 348));
+  return {
+    vol: {
+      id: "headless-brain-mask",
+      img,
+      nFrame4D: 1,
+      hdr: {
+        dims: [ndim, nx, ny, nz, nt],
+        pixDims,
+        datatypeCode: 16,
+        scl_slope: Number.isFinite(sclSlope) && sclSlope !== 0 ? sclSlope : 1,
+        scl_inter: Number.isFinite(sclInter) ? sclInter : 0,
+        xyzt_units: xyztUnits,
+        qform_code: qformCode,
+        sform_code: sformCode,
+      },
+    },
+    rawHeader,
+  };
+}
+
+/**
+ * Headless Zero-VM 3D brain-mask extraction directly from raw `.nii` or `.nii.gz` bytes
+ * (used by Jupyternaut `neurodesk_run_brain_mask` without requiring an open NiiVue canvas).
+ */
+export async function computeBrainMaskNiftiBytes(rawBytes: Uint8Array): Promise<{
+  bytes: Uint8Array;
+  gzipped: boolean;
+  result: BrainMaskResult;
+  geometryPreservedFromRawHeader: boolean;
+}> {
+  const unpacked = await gunzipIfNeeded(rawBytes);
+  const { vol, rawHeader } = decodeNifti1Volume(unpacked);
+  const result = computeBrainMask3D(vol, { frame: 0, fillHoles: true });
+  const encoded = encodeNifti1LabelVolume({
+    labels: result.mask,
+    nx: result.nx,
+    ny: result.ny,
+    nz: result.nz,
+    maxLabel: 1,
+    rawSourceHeader: rawHeader,
+    fallbackHdr: vol.hdr,
+  });
+  const canGzip = typeof CompressionStream === "function";
+  const bytes = canGzip ? await gzipNiftiBytes(encoded.bytes) : encoded.bytes;
+  return {
+    bytes,
+    gzipped: canGzip,
+    result,
+    geometryPreservedFromRawHeader: encoded.geometryPreservedFromRawHeader,
+  };
+}

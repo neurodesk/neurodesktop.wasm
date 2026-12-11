@@ -14,3 +14,5 @@ export const CMD_OPEN_WEBAPPS_CATALOG = "neurodesk:open-webapps-catalog";
 export const CMD_OPEN_IN_WEBAPP = "neurodesk:open-in-webapp";
 export const CMD_OPEN_DISPLAY = "neurodesk:open-display";
 export const CMD_OPEN_IN_GUI_APP = "neurodesk:open-in-gui-app";
+export const CMD_COMPARE_IN_NIIVUE = "neurodesk:compare-in-niivue";
+export const CMD_OPEN_IN_EEG = "neurodesk:open-in-eeg";

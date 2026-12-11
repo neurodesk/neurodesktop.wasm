@@ -30,9 +30,11 @@ export {
   computeDrawnRoiStats,
   computeMultiLabelRoiStats,
   computeRobustWindowRange,
+  computeVolumeHistogram,
   formatMultiLabelRoiCsv,
   sampleVoxelTimeSeries,
   type RobustWindowRange,
+  type VolumeHistogramResult,
 } from "./analysis-roi.ts";
 
 export {

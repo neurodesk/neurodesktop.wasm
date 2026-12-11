@@ -80,6 +80,11 @@ export function installVsCodeE2EHooks(options: {
       await options.workspace.write(clean, new TextEncoder().encode(text));
       options.files.touched();
     },
+    async writeMemoryBytes(relPath: string, bytes: number[]) {
+      const clean = relPath.replace(/^\/+/, "");
+      await options.workspace.write(clean, new Uint8Array(bytes));
+      options.files.touched();
+    },
     async readMemoryFile(relPath: string) {
       const clean = relPath.replace(/^\/+/, "");
       return new TextDecoder().decode(await options.workspace.read(clean));

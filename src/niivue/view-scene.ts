@@ -35,6 +35,7 @@ export interface SceneSectionDeps {
   getClipPlane?: () => [number, number, number] | undefined;
   setClipPlane?: (clipPlane: [number, number, number] | undefined) => void;
   applyMeshBookmarkSettings?: (idx: number, bm: NonNullable<NiivueSceneBookmark["meshes"]>[number]) => void;
+  addMeshLayerOverlay?: (layer: import("./view-types.ts").NiivueLayerSpec, meshIndex?: number) => Promise<void>;
   detectDwiSidecarsForBackground: () => Promise<void>;
   detectMotionSidecarForBackground: () => Promise<void>;
   setSliceType: (kind: "axial" | "coronal" | "sagittal" | "multiplanar" | "render") => void;
@@ -117,6 +118,7 @@ export function createSceneSection(deps: SceneSectionDeps) {
       meshes: nv.meshes as unknown as Parameters<typeof buildSceneBookmarkSnapshot>[0]["meshes"],
       volumeWorkspacePaths: state.volumeWorkspacePaths,
       meshWorkspacePaths: state.meshWorkspacePaths,
+      meshLayerWorkspacePaths: state.meshLayerWorkspacePaths,
       meshShaderNames: state.meshShaderNames,
       validColormaps: COLORMAPS,
       sliceType: sliceMap[state.currentSliceType] ?? "multiplanar",
@@ -197,6 +199,11 @@ export function createSceneSection(deps: SceneSectionDeps) {
     const prevVolXform = new Map(state.volumeXformCode);
     const prevVolRawHdr = new Map(state.volumeRawHeader);
     const prevMeshWs = new Map(state.meshWorkspacePaths);
+    const prevMeshLayerWs = new Map<string, string[]>(
+      state.meshLayerWorkspacePaths
+        ? [...state.meshLayerWorkspacePaths.entries()].map(([k, v]) => [k, [...v]])
+        : [],
+    );
     const prevMeshShaders = new Map(state.meshShaderNames);
 
     let prevBookmark: NiivueSceneBookmark | undefined;
@@ -255,6 +262,10 @@ export function createSceneSection(deps: SceneSectionDeps) {
       for (const [k, v] of prevVolRawHdr) state.volumeRawHeader.set(k, v);
       state.meshWorkspacePaths.clear();
       for (const [k, v] of prevMeshWs) state.meshWorkspacePaths.set(k, v);
+      if (state.meshLayerWorkspacePaths) {
+        state.meshLayerWorkspacePaths.clear();
+        for (const [k, v] of prevMeshLayerWs) state.meshLayerWorkspacePaths.set(k, [...v]);
+      }
       state.meshShaderNames.clear();
       for (const [k, v] of prevMeshShaders) state.meshShaderNames.set(k, v);
       try {
@@ -327,6 +338,7 @@ export function createSceneSection(deps: SceneSectionDeps) {
         nv.updateGLVolume();
       }
       state.meshWorkspacePaths.clear();
+      state.meshLayerWorkspacePaths?.clear();
       state.meshShaderNames.clear();
       if (meshes.length) {
         if (state.disposed || !state.ready) return;
@@ -343,6 +355,12 @@ export function createSceneSection(deps: SceneSectionDeps) {
           if (m) {
             state.meshWorkspacePaths.set(m.id, targetBookmark.meshes![idx].path);
             deps.applyMeshBookmarkSettings?.(idx, targetBookmark.meshes![idx]);
+            const savedLayers = targetBookmark.meshes![idx].layers;
+            if (savedLayers && savedLayers.length > 0 && deps.addMeshLayerOverlay) {
+              for (const lSpec of savedLayers) {
+                await deps.addMeshLayerOverlay(lSpec, idx);
+              }
+            }
           }
         }
       } else if (nv.meshes.length) {

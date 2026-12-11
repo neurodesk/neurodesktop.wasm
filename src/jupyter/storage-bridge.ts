@@ -10,6 +10,7 @@ import type {
   BridgeWorkspaceUsageSummary,
 } from "../../jupyter/src/bridge.ts";
 import { formatSize, type Workspace } from "../app/files.ts";
+import { outputPathFor } from "../storage/mount-paths.ts";
 import type { ArchiveLibrary } from "../archives/library.ts";
 import { clearArchiveRangeCache } from "../archives/ranges.ts";
 import type { ContainerRuntime } from "../container/runtime.ts";
@@ -260,4 +261,70 @@ export async function prepareOfflineWorkspace(ctx: StorageBridgeContext) {
     ctx.dirMtimes.stable(dir, now);
   }
   return res;
+}
+
+export async function runBrainMask(
+  ctx: StorageBridgeContext,
+  inputPath: string,
+  outputPath?: string,
+): Promise<{
+  maskPath: string;
+  threshold: number;
+  brainVoxels: number;
+  holesFilled: number;
+  brainVolumeMl: number;
+  bytes: number;
+  geometryPreservedFromRawHeader: boolean;
+}> {
+  if (ctx.opfs.isReadOnly()) {
+    throw new Error("Tab is read-only — reload to acquire the /data OPFS write lock before saving a brain mask.");
+  }
+  const cleanIn = inputPath.replace(/^\/+/, "");
+  const raw = await ctx.workspace.read(cleanIn);
+  if (!raw) throw new Error(`Volume not found in /data: ${cleanIn}`);
+  const { computeBrainMaskNiftiBytes } = await import("../niivue/brain-mask.ts");
+  const { bytes, gzipped, result, geometryPreservedFromRawHeader } = await computeBrainMaskNiftiBytes(raw);
+  const ext = gzipped ? ".nii.gz" : ".nii";
+
+  let maskPath: string;
+  if (outputPath && outputPath.trim()) {
+    const cleanOut = outputPath.trim().replace(/^\/+/, "");
+    if (ctx.workspace.isReadOnly(cleanOut)) {
+      throw new Error(`Destination path is inside a read-only mounted folder: /data/${cleanOut}`);
+    }
+    maskPath = cleanOut;
+  } else {
+    const redirected = outputPathFor(ctx.workspace, cleanIn).path;
+    const slash = redirected.lastIndexOf("/");
+    const dir = slash >= 0 ? redirected.slice(0, slash) : "derivatives";
+    const baseName = slash >= 0 ? redirected.slice(slash + 1) : redirected;
+    const stem = baseName.replace(/\.nii(\.gz)?$/i, "") || "volume";
+    const rawDest = await ctx.workspace.unique(dir, `${stem}_brainmask${ext}`);
+    maskPath = outputPathFor(ctx.workspace, rawDest).path;
+  }
+
+  const parentParts = maskPath.split("/").slice(0, -1);
+  let curDir = "";
+  for (const part of parentParts) {
+    curDir = curDir ? `${curDir}/${part}` : part;
+    if (!(await ctx.workspace.exists(curDir))) {
+      await ctx.workspace.mkdir(curDir);
+    }
+  }
+  await ctx.workspace.write(maskPath, bytes);
+  const now = Date.now();
+  ctx.dirMtimes.delete(maskPath);
+  const parentSlash = maskPath.lastIndexOf("/");
+  ctx.dirMtimes.stable(parentSlash > 0 ? maskPath.slice(0, parentSlash) : "", now);
+  ctx.dirMtimes.stable("", now);
+
+  return {
+    maskPath,
+    threshold: result.threshold,
+    brainVoxels: result.brainVoxels,
+    holesFilled: result.holesFilled,
+    brainVolumeMl: result.brainVolumeMl,
+    bytes: bytes.byteLength,
+    geometryPreservedFromRawHeader,
+  };
 }
