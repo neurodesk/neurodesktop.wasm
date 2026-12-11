@@ -1448,7 +1448,7 @@ const LOCAL_CHAT_SHARD_PREFIX = `${LOCAL_CHAT_HISTORY_STORAGE_KEY}:`;
 const LOCAL_CHAT_SESSION_PREFIX = `${LOCAL_CHAT_SHARD_PREFIX}s:`;
 const LOCAL_CHAT_REVOKED_PREFIX = `${LOCAL_CHAT_SHARD_PREFIX}r:`;
 const MAX_PERSISTED_LOCAL_IDS = 500;
-const MAX_PERSISTED_SHARDS = 64;
+const MAX_PERSISTED_SHARDS = 512;
 
 let nextPrivacyWriterSeq = 0;
 function createPrivacyWriterId(): string {
@@ -1467,6 +1467,17 @@ interface PersistedLocalChatShard {
   remoteMessageIds: string[];
   /** Legacy/inline revocation field (still accepted on read); dedicated `:r:` shards are immortal. */
   revokedRemoteIds: string[];
+}
+
+interface PersistedLocalOnlyShard {
+  updatedAt: number;
+  localChatKeys: string[];
+  localMessageIds: string[];
+}
+
+interface PersistedWriteOnceRemoteShard {
+  updatedAt: number;
+  remoteMessageIds: string[];
 }
 
 interface PersistedRevokedShard {
@@ -1557,6 +1568,7 @@ export interface LocalChatPrivacySnapshot {
  */
 export class LocalChatPrivacyStore {
   private readonly storage: LocalChatStorageLike | undefined;
+  private readonly maxPersistedShards: number;
   private readonly writerId: string;
   private readonly localShardKey: string;
   private readonly revokedKey: string;
@@ -1565,17 +1577,17 @@ export class LocalChatPrivacyStore {
   private hasOwnRevokedWrites = false;
   private everUsedShards = false;
   private lastDiskReadFailed = false;
-  private readonly ownLocalState: PersistedLocalChatShard = {
+  private readonly ownLocalState: PersistedLocalOnlyShard = {
     updatedAt: 0,
     localChatKeys: [],
     localMessageIds: [],
-    remoteMessageIds: [],
-    revokedRemoteIds: [],
   };
   private readonly ownRevokedIds: string[] = [];
   // Tracks each successfully persisted write-once remote shard (`key -> grantedIds`) so pruning
   // any of them immediately clears those IDs from `sessionRemoteMsgSet` too.
   private readonly ownRemoteShards = new Map<string, string[]>();
+  // Populated ONLY after `setItem` succeeds so transient write failures can retry on recovery,
+  // while already-persisted grants remain strict no-ops and can never be resurrected.
   private readonly seenGrantedRemoteMsgSet = new Set<string>();
   private lastSingleRaw: string | null | undefined = undefined;
   private lastShardRaws = new Map<string, string | null>();
@@ -1616,8 +1628,12 @@ export class LocalChatPrivacyStore {
     },
   };
 
-  constructor(storage: LocalChatStorageLike | undefined = defaultChatStorage()) {
+  constructor(
+    storage: LocalChatStorageLike | undefined = defaultChatStorage(),
+    options?: { maxPersistedShards?: number },
+  ) {
     this.storage = storage;
+    this.maxPersistedShards = Math.max(1, Math.floor(options?.maxPersistedShards ?? MAX_PERSISTED_SHARDS));
     this.writerId = createPrivacyWriterId();
     this.localShardKey = `${LOCAL_CHAT_SESSION_PREFIX}l-${this.writerId}`;
     this.revokedKey = `${LOCAL_CHAT_REVOKED_PREFIX}${this.writerId}`;
@@ -1917,9 +1933,9 @@ export class LocalChatPrivacyStore {
     }
     const totalSessionShards = otherShards.length + protectedCount;
     // Never delete shards while any shard is corrupt so fail-closed state & overrides stay intact.
-    if (anyCorrupt || totalSessionShards <= MAX_PERSISTED_SHARDS) return;
+    if (anyCorrupt || totalSessionShards <= this.maxPersistedShards) return;
     otherShards.sort((a, b) => a.state.updatedAt - b.state.updatedAt);
-    const excessCount = totalSessionShards - MAX_PERSISTED_SHARDS;
+    const excessCount = totalSessionShards - this.maxPersistedShards;
     const victims = otherShards.slice(0, excessCount);
     const survivors = otherShards.slice(excessCount);
 
@@ -2031,18 +2047,19 @@ export class LocalChatPrivacyStore {
 
     this.remoteWriteSeq += 1;
     const remoteKey = `${LOCAL_CHAT_SESSION_PREFIX}r-${this.writerId}-${this.remoteWriteSeq}`;
-    const payload: PersistedLocalChatShard = {
+    const payload: PersistedWriteOnceRemoteShard = {
       updatedAt: Date.now(),
-      localChatKeys: [],
-      localMessageIds: [],
       remoteMessageIds: safeNewIds,
-      revokedRemoteIds: [],
     };
     try {
       this.storage.setItem(remoteKey, JSON.stringify(payload));
       this.ownRemoteShards.set(remoteKey, [...safeNewIds]);
+      for (const id of safeNewIds) {
+        this.seenGrantedRemoteMsgSet.add(id);
+      }
     } catch {
-      // Quota/write failure still fails closed on reload while preserving in-session remote state.
+      // Quota/write failure still fails closed on reload while preserving in-session remote state
+      // and allowing a subsequent retry once storage recovers.
       return;
     }
     this.pruneExcessShards(remoteKey, safeNewIds);
@@ -2085,6 +2102,7 @@ export class LocalChatPrivacyStore {
       this.diskLocalMsgSet = new Set([...latest.localMessageIds, ...latest.revokedRemoteIds]);
       this.diskRemoteMsgSet = new Set(latest.remoteMessageIds);
       this.diskRawRemoteMsgSet = new Set(latest.remoteMessageIds);
+      for (const m of latest.remoteMessageIds) this.seenGrantedRemoteMsgSet.add(m);
       this.lastSingleRaw = serialized;
       this.lastDiskReadFailed = false;
     } catch {
@@ -2211,17 +2229,16 @@ export class LocalChatPrivacyStore {
         this.sessionLocalMsgSet.add(id);
         continue;
       }
-      // Repeat marks for IDs already granted on this tab or observed on disk are strict no-ops so
-      // another tab's pruned grant or our own pruned write-once shard can NEVER be resurrected!
+      // Repeat marks for IDs already persisted on this tab or observed on disk are strict no-ops so
+      // another tab's pruned grant or our own pruned write-once shard can NEVER be resurrected.
+      // (IDs that failed a transient `setItem` are NOT in `seenGrantedRemoteMsgSet` and can retry!)
       if (
-        this.sessionRemoteMsgSet.has(id) ||
         this.seenGrantedRemoteMsgSet.has(id) ||
         this.diskRawRemoteMsgSet.has(id) ||
         this.seenDiskRemoteMsgSet.has(id)
       ) {
         continue;
       }
-      this.seenGrantedRemoteMsgSet.add(id);
       this.sessionRemoteMsgSet.add(id);
       brandNewRemoteIds.push(id);
     }

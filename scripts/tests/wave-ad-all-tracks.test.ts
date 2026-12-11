@@ -978,7 +978,7 @@ test("Track 1: installZeroEgressFactoryGuard filters runtime tools and binds app
       JSON.stringify({ updatedAt: 100 + i, localChatKeys: [], localMessageIds: [], remoteMessageIds: [`r-${i}`] }),
     );
   }
-  const pruner = new LocalChatPrivacyStore(pruneStorage);
+  const pruner = new LocalChatPrivacyStore(pruneStorage, { maxPersistedShards: 64 });
   pruner.markRemoteMessages(["r-latest"]);
   const sessionShardsAfterPrune = [...pruneMap.keys()].filter(
     (k) => k.startsWith(`${LOCAL_CHAT_HISTORY_STORAGE_KEY}:`) && !k.startsWith(`${LOCAL_CHAT_HISTORY_STORAGE_KEY}:r:`),
@@ -1220,7 +1220,7 @@ test("Track 1: installZeroEgressFactoryGuard filters runtime tools and binds app
       JSON.stringify({ updatedAt: 100 + i, localChatKeys: [], localMessageIds: [], remoteMessageIds: [`rs-${i}`] }),
     );
   }
-  const partialPruner = new LocalChatPrivacyStore(partialStorage);
+  const partialPruner = new LocalChatPrivacyStore(partialStorage, { maxPersistedShards: 64 });
   partialPruner.markRemoteMessages(["rs-new"]);
   assert.equal(partialMap.has(failingVictimKey), true, "Stuck remote victim remained on disk");
   const partialReload = new LocalChatPrivacyStore(partialStorage);
@@ -1250,7 +1250,7 @@ test("Track 1: installZeroEgressFactoryGuard filters runtime tools and binds app
       JSON.stringify({ updatedAt: Date.now() + 1000 + i, localChatKeys: [], localMessageIds: [], remoteMessageIds: [`rn-${i}`] }),
     );
   }
-  const compactorTab = new LocalChatPrivacyStore(repubStorage);
+  const compactorTab = new LocalChatPrivacyStore(repubStorage, { maxPersistedShards: 64 });
   compactorTab.markRemoteMessages(["rn-trigger"]);
   // Now the still-open source tab writes a new remote message (attempting to republish its in-memory ownState)!
   openSourceTab.markRemoteMessages(["rn-from-open-source"]);
@@ -1683,9 +1683,9 @@ test("Track 1: installZeroEgressFactoryGuard filters runtime tools and binds app
       JSON.stringify({ updatedAt: Date.now() + 1000 + i, localChatKeys: [], localMessageIds: [], remoteMessageIds: [`w1-${i}`] }),
     );
   }
-  new LocalChatPrivacyStore(prunedRepubStorage).markRemoteMessages(["w1-prune"]);
+  new LocalChatPrivacyStore(prunedRepubStorage, { maxPersistedShards: 64 }).markRemoteMessages(["w1-prune"]);
   // Fresh tab marks m-pruned-old-rem local (sees no remote collision -> prunable session shard only)
-  new LocalChatPrivacyStore(prunedRepubStorage).markLocalChat("c", ["m-pruned-old-rem"]);
+  new LocalChatPrivacyStore(prunedRepubStorage, { maxPersistedShards: 64 }).markLocalChat("c", ["m-pruned-old-rem"]);
   // Prune that local shard too via 68 even newer shards
   for (let i = 0; i < 68; i++) {
     prunedRepubMap.set(
@@ -1693,7 +1693,7 @@ test("Track 1: installZeroEgressFactoryGuard filters runtime tools and binds app
       JSON.stringify({ updatedAt: Date.now() + 5000 + i, localChatKeys: [], localMessageIds: [], remoteMessageIds: [`w2-${i}`] }),
     );
   }
-  new LocalChatPrivacyStore(prunedRepubStorage).markRemoteMessages(["w2-prune"]);
+  new LocalChatPrivacyStore(prunedRepubStorage, { maxPersistedShards: 64 }).markRemoteMessages(["w2-prune"]);
   // Original still-open tab now writes a brand-new remote message: MUST NOT admit or republish m-pruned-old-rem!
   assert.equal(
     openRemoteWriter.isMessageLocalOnly("c", { id: "m-pruned-old-rem" }, () => false),
@@ -2162,6 +2162,67 @@ test("Track 1: installZeroEgressFactoryGuard filters runtime tools and binds app
     "Write-once remote shard pruned right before next setItem must NOT be resurrected on disk",
   );
   assert.equal(afterMidPrune.isMessageLocalOnly("c", { id: "m-genuinely-new" }, () => false), false);
+
+  // Round 17 (Opus & Sol Round 16 P2): Realistic single-ID mark retention — 60 full remote turns
+  // (120 single-ID markRemoteMessages calls) MUST retain Turn 1 in both the open tab and after reload!
+  const retentionMap = new Map<string, string>();
+  const retentionStorage = {
+    get length() { return retentionMap.size; },
+    key(index: number) { return [...retentionMap.keys()][index] ?? null; },
+    getItem(k: string) { return retentionMap.get(k) ?? null; },
+    setItem(k: string, v: string) { retentionMap.set(k, v); },
+    removeItem(k: string) { retentionMap.delete(k); },
+  };
+  const retentionStore = new LocalChatPrivacyStore(retentionStorage);
+  for (let turnIdx = 0; turnIdx < 60; turnIdx++) {
+    retentionStore.markRemoteMessages([`u-${turnIdx}`]);
+    retentionStore.markRemoteMessages([`a-${turnIdx}`]);
+  }
+  assert.equal(
+    retentionStore.isMessageLocalOnly("remote.chat", { id: "u-0" }, () => false),
+    false,
+    "Turn 1 prompt must remain remote-eligible after 60 remote turns in the open tab",
+  );
+  const retentionReload = new LocalChatPrivacyStore(retentionStorage);
+  assert.equal(
+    retentionReload.isMessageLocalOnly("remote.chat", { id: "u-0" }, () => false),
+    false,
+    "Turn 1 prompt must remain remote-eligible after 60 remote turns and reload",
+  );
+  assert.equal(
+    retentionReload.isMessageLocalOnly("remote.chat", { id: "a-0" }, () => false),
+    false,
+    "Turn 1 reply must remain remote-eligible after 60 remote turns and reload",
+  );
+  assert.equal(retentionReload.isMessageLocalOnly("remote.chat", { id: "u-59" }, () => false), false);
+
+  // Round 17 (Sol Round 16 P3): Transient setItem failure on markRemoteMessages MUST allow retry after recovery!
+  const retryMap = new Map<string, string>();
+  let failNextSetItem = true;
+  const retryStorage = {
+    get length() { return retryMap.size; },
+    key(index: number) { return [...retryMap.keys()][index] ?? null; },
+    getItem(k: string) { return retryMap.get(k) ?? null; },
+    setItem(k: string, v: string) {
+      if (failNextSetItem) {
+        failNextSetItem = false;
+        throw new Error("Transient QuotaExceededError");
+      }
+      retryMap.set(k, v);
+    },
+    removeItem(k: string) { retryMap.delete(k); },
+  };
+  const retryStore = new LocalChatPrivacyStore(retryStorage);
+  retryStore.markRemoteMessages(["m-retry-grant"]);
+  assert.equal(retryStore.isMessageLocalOnly("c", { id: "m-retry-grant" }, () => false), false);
+  assert.equal(new LocalChatPrivacyStore(retryStorage).isMessageLocalOnly("c", { id: "m-retry-grant" }, () => false), true);
+  // Now storage has recovered; repeating the mark persists it cleanly!
+  retryStore.markRemoteMessages(["m-retry-grant"]);
+  assert.equal(
+    new LocalChatPrivacyStore(retryStorage).isMessageLocalOnly("c", { id: "m-retry-grant" }, () => false),
+    false,
+    "Retrying markRemoteMessages after a transient setItem failure must persist the grant",
+  );
 });
 
 test("Track 1: allowedLocalToolNames excludes remote HTTP MCP tools from prompt and execution", async () => {
