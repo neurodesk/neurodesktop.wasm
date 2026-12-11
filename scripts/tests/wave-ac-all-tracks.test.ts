@@ -9,11 +9,14 @@ import {
   BROWSER_LOCAL_MODELS,
   BROWSER_LOCAL_PROVIDER_ID,
   createBrowserLocalLanguageModel,
+  createTransformersLocalRunner,
   extractPromptMessages,
   resolveTransformersVendorUrls,
+  type TransformersModuleLike,
 } from "../../jupyter/src/ai-local-provider.ts";
-import { createNeurodeskAiTools } from "../../jupyter/src/ai-tools-core.ts";
+import { createNeurodeskAiTools, extractNiftiTrSec } from "../../jupyter/src/ai-tools-core.ts";
 import type { BridgeToolDescriptor, NeurodeskBridge } from "../../jupyter/src/bridge.ts";
+import { parseAndValidatePipelineDraft } from "../../jupyter/src/pipeline-schema.ts";
 import {
   classifySessionArtifact,
   crc32,
@@ -38,11 +41,21 @@ import {
 } from "../../src/niivue/atlas.ts";
 import { isTractFile } from "../../src/niivue/formats.ts";
 import { buildSceneBookmarkSnapshot } from "../../src/niivue/view-bookmarks.ts";
+import { createSceneSection } from "../../src/niivue/view-scene.ts";
+import type { NiivueViewState } from "../../src/niivue/view-context.ts";
 import { LocalMemoryFs } from "../../src/storage/memory-fs.ts";
 
 const REPO_ROOT = process.cwd();
 
-function makeSyntheticNifti1Bytes(opts?: { nx?: number; ny?: number; nz?: number; nt?: number; tr?: number; sformCode?: number }): Uint8Array {
+function makeSyntheticNifti1Bytes(opts?: {
+  nx?: number;
+  ny?: number;
+  nz?: number;
+  nt?: number;
+  tr?: number;
+  xyztUnits?: number;
+  sformCode?: number;
+}): Uint8Array {
   const nx = opts?.nx ?? 8;
   const ny = opts?.ny ?? 8;
   const nz = opts?.nz ?? 6;
@@ -67,7 +80,7 @@ function makeSyntheticNifti1Bytes(opts?: { nx?: number; ny?: number; nz?: number
   dv.setFloat32(92, tr, true);
   dv.setFloat32(108, 352, true);
   dv.setFloat32(112, 1, true);
-  buf[123] = 2 | 8; // mm + sec
+  buf[123] = opts?.xyztUnits ?? (2 | 8); // mm + sec by default
   dv.setInt16(254, sformCode, true);
   dv.setFloat32(280, 2.0, true);
   dv.setFloat32(292, -8.0, true);
@@ -240,6 +253,93 @@ describe("Wave AC Track 1 — Zero-egress Browser-Local LLM provider + 4 new AI 
       bundled: false,
       singleton: true,
     });
+    assert.ok(!BROWSER_LOCAL_MODELS.includes("onnx-community/Llama-3.2-1B-Instruct-q4f16" as never));
+  });
+
+  it("serializes ONNX local inference, propagates AbortSignal/stream cancel to stopping_criteria, and disposes evicted pipelines", async () => {
+    let activeCalls = 0;
+    let maxConcurrent = 0;
+    const disposedModels: string[] = [];
+    const interruptedFlags: boolean[] = [];
+
+    class FakeStoppingCriteria {
+      interrupted = false;
+      interrupt() {
+        this.interrupted = true;
+      }
+    }
+    class FakeTextStreamer {
+      cb?: (t: string) => void;
+      constructor(_tok: unknown, opts?: { callback_function?: (t: string) => void }) {
+        this.cb = opts?.callback_function;
+      }
+    }
+
+    const fakeTransformers: TransformersModuleLike = {
+      env: { allowLocalModels: false, useBrowserCache: true },
+      InterruptableStoppingCriteria: FakeStoppingCriteria,
+      TextStreamer: FakeTextStreamer,
+      async pipeline(_task, modelId) {
+        const pipe = Object.assign(
+          async (_msgs: unknown, opts?: Record<string, unknown>) => {
+            activeCalls++;
+            maxConcurrent = Math.max(maxConcurrent, activeCalls);
+            const streamer = opts?.streamer as FakeTextStreamer | undefined;
+            const criteria = (opts?.stopping_criteria as FakeStoppingCriteria[] | undefined)?.[0];
+            try {
+              for (let i = 0; i < 6; i++) {
+                await new Promise((r) => setTimeout(r, 8));
+                if (criteria?.interrupted) {
+                  interruptedFlags.push(true);
+                  break;
+                }
+                streamer?.cb?.(`tok${i} `);
+              }
+              return [{ generated_text: `done-${modelId}` }];
+            } finally {
+              activeCalls--;
+            }
+          },
+          {
+            tokenizer: {},
+            async dispose() {
+              disposedModels.push(modelId);
+            },
+          },
+        );
+        return pipe;
+      },
+    };
+
+    const runner = createTransformersLocalRunner({
+      loadTransformers: async () => fakeTransformers,
+      hasWebGpu: async () => false,
+    });
+
+    // 1. Concurrent calls serialize (maxConcurrent === 1)
+    const [r1, r2] = await Promise.all([
+      runner({ modelId: BROWSER_LOCAL_MODELS[0], messages: [{ role: "user", content: "a" }] }),
+      runner({ modelId: BROWSER_LOCAL_MODELS[0], messages: [{ role: "user", content: "b" }] }),
+    ]);
+    assert.equal(maxConcurrent, 1);
+    assert.equal(r1.device, "wasm");
+    assert.equal(r2.device, "wasm");
+
+    // 2. Mid-stream reader.cancel() triggers AbortSignal -> InterruptableStoppingCriteria.interrupt()
+    const streamModel = createBrowserLocalLanguageModel(BROWSER_LOCAL_MODELS[0], { generate: runner });
+    const streamed = await streamModel.doStream({ prompt: [{ role: "user", content: "cancel me" }] });
+    const reader = streamed.stream.getReader();
+    await reader.read(); // stream-start
+    await reader.read(); // text-start
+    await reader.read(); // first token
+    await reader.cancel();
+    // Wait for pipe iteration to notice interrupt
+    await new Promise((r) => setTimeout(r, 30));
+    assert.ok(interruptedFlags.length >= 1, "Expected stream cancel to interrupt stopping_criteria");
+
+    // 3. Switching models disposes the evicted pipeline
+    await runner({ modelId: BROWSER_LOCAL_MODELS[1], messages: [{ role: "user", content: "switch" }] });
+    assert.deepEqual(disposedModels, [BROWSER_LOCAL_MODELS[0]]);
   });
 
   it("executes neurodesk_inspect_nifti_header, neurodesk_inspect_eeg_header, neurodesk_create_pipeline, and neurodesk_run_boutiques_tool with safety guards", async () => {
@@ -393,6 +493,112 @@ describe("Wave AC Track 1 — Zero-egress Browser-Local LLM provider + 4 new AI 
     assert.equal(okRun.success, true);
     assert.equal(okRun.viaWasm, true);
     assert.equal(lastRun?.id, "niimath");
+
+    // 5. NIfTI xyzt_units temporal unit scaling (sec=8, msec=16, usec=24, unknown=0 omitted)
+    assert.equal(extractNiftiTrSec(makeSyntheticNifti1Bytes({ nt: 4, tr: 2.5, xyztUnits: 2 | 8 }), 1, true, 4), 2.5);
+    assert.equal(extractNiftiTrSec(makeSyntheticNifti1Bytes({ nt: 4, tr: 2000, xyztUnits: 2 | 16 }), 1, true, 4), 2.0);
+    assert.equal(extractNiftiTrSec(makeSyntheticNifti1Bytes({ nt: 4, tr: 1_500_000, xyztUnits: 2 | 24 }), 1, true, 4), 1.5);
+    assert.equal(extractNiftiTrSec(makeSyntheticNifti1Bytes({ nt: 4, tr: 2000, xyztUnits: 2 }), 1, true, 4), undefined);
+  });
+
+  it("blocks String-typed Boutiques outputs and dcm2niix implicit RO outputs, and forwards abortSignal to runToolDescriptor cancel()", async () => {
+    const realNiimath = JSON.parse(
+      readFileSync(path.join(REPO_ROOT, "src/tools/niimath.json"), "utf8"),
+    ) as BridgeToolDescriptor;
+    const realDcm2niix = JSON.parse(
+      readFileSync(path.join(REPO_ROOT, "src/tools/dcm2niix.json"), "utf8"),
+    ) as BridgeToolDescriptor;
+
+    let cancelInvoked = false;
+    const mockBridge = {
+      async write() {},
+      isReadOnly(p: string) {
+        return p === "ro_mount" || p.startsWith("ro_mount/");
+      },
+      outputPathFor(p: string) {
+        return { path: `derivatives/${p}`, redirected: p.startsWith("ro_mount/") };
+      },
+      async loadToolDescriptors() {
+        return [realNiimath, realDcm2niix];
+      },
+      buildToolArgv(_id: string, _vals: Record<string, unknown>) {
+        return ["tool"];
+      },
+      resolveToolOutputs(id: string, vals: Record<string, unknown>) {
+        if (id === "niimath") {
+          return [{ id: "result", name: "Result", path: String(vals.output ?? ""), kind: "nifti" }];
+        }
+        return vals.outdir
+          ? [{ id: "outdir", name: "Output directory", path: String(vals.outdir), kind: "dir" }]
+          : [];
+      },
+      async runToolDescriptor(
+        _id: string,
+        _vals: Record<string, unknown>,
+        _onOut?: (t: string) => void,
+        registerCancel?: (fn: () => void) => void,
+      ) {
+        return await new Promise((resolve) => {
+          registerCancel?.(() => {
+            cancelInvoked = true;
+            resolve({ exitCode: 130, argv: ["niimath"], outputs: [], resolvedOutputs: [], viaWasm: true });
+          });
+        });
+      },
+    } as unknown as NeurodeskBridge;
+
+    const tools = new Map(
+      createNeurodeskAiTools({
+        getBridge: () => mockBridge,
+        executeCommand: async () => undefined,
+      }).map((t) => [t.name, t.tool]),
+    );
+
+    const pipeTool = tools.get("neurodesk_create_pipeline")!;
+    const runTool = tools.get("neurodesk_run_boutiques_tool")!;
+
+    // Real niimath.json has output: { type: "String", output: true } — MUST reject RO mount & traversal!
+    const roNiimathPipe = (await pipeTool.execute({
+      name: "bad_ro",
+      steps: [{ descriptorId: "niimath", values: { input: "ro_mount/t1.nii.gz", operations: "-s 2", output: "ro_mount/out.nii.gz" } }],
+    })) as Record<string, unknown>;
+    assert.equal(roNiimathPipe.success, false);
+    assert.match(String(roNiimathPipe.error), /read-only/i);
+
+    const traversalNiimathPipe = (await pipeTool.execute({
+      name: "bad_trav",
+      steps: [{ descriptorId: "niimath", values: { input: "t1.nii.gz", operations: "-s 2", output: "../escape.nii.gz" } }],
+    })) as Record<string, unknown>;
+    assert.equal(traversalNiimathPipe.success, false);
+
+    // Real dcm2niix.json with omitted outdir writes beside RO input — MUST reject in both tools!
+    const roDcmRun = (await runTool.execute({
+      descriptorId: "dcm2niix",
+      values: { input: "ro_mount/dicoms" },
+    })) as Record<string, unknown>;
+    assert.equal(roDcmRun.success, false);
+    assert.match(String(roDcmRun.error), /outdir/i);
+
+    const roDcmPipe = (await pipeTool.execute({
+      name: "bad_dcm",
+      steps: [{ descriptorId: "dcm2niix", values: { input: "ro_mount/dicoms" } }],
+    })) as Record<string, unknown>;
+    assert.equal(roDcmPipe.success, false);
+
+    // AbortSignal forwarded to registerCancel
+    const ac = new AbortController();
+    const runPromise = runTool.execute(
+      {
+        descriptorId: "niimath",
+        values: { input: "t1.nii.gz", operations: "-s 2", output: "derivatives/out.nii.gz" },
+      },
+      { abortSignal: ac.signal },
+    ) as Promise<Record<string, unknown>>;
+    setTimeout(() => ac.abort(), 10);
+    const cancelledRes = await runPromise;
+    assert.equal(cancelInvoked, true);
+    assert.equal(cancelledRes.success, false);
+    assert.equal(cancelledRes.cancelled, true);
   });
 
   it("registers Tutorial 12 (12 total) and its Python cells run cleanly in CPython", async () => {
@@ -413,12 +619,23 @@ describe("Wave AC Track 1 — Zero-egress Browser-Local LLM provider + 4 new AI 
 
     const scratch = mkdtempSync(path.join(tmpdir(), "neurodesk-tut12-"));
     try {
-      const script = codeCells.join("\n\n").replaceAll("/data/", `${scratch}/`);
+      const script = codeCells
+        .join("\n\n")
+        .replaceAll('workspace_root = "/drive" if os.path.isdir("/drive") else "/data"', `workspace_root = ${JSON.stringify(scratch)}`);
       const scriptFile = path.join(scratch, "run_tut12.py");
       writeFileSync(scriptFile, script, "utf8");
       const stdout = execFileSync("python3", [scriptFile], { encoding: "utf8", timeout: 15_000 });
       assert.match(stdout, /TUTORIAL12_DEMO_DATA_READY/);
       assert.match(stdout, /TUTORIAL12_ARTIFACTS_READY/);
+
+      // Validate the generated .neurodesk-pipeline.json against the REAL niimath Boutiques descriptor
+      const realNiimath = JSON.parse(
+        readFileSync(path.join(REPO_ROOT, "src/tools/niimath.json"), "utf8"),
+      ) as BridgeToolDescriptor;
+      const pipeRaw = readFileSync(path.join(scratch, "ai_demo_bids/ai_demo_smooth.neurodesk-pipeline.json"), "utf8");
+      const validated = parseAndValidatePipelineDraft(pipeRaw, new Map([["niimath", realNiimath]]));
+      assert.equal(validated.steps.length, 1);
+      assert.equal(validated.steps[0].values.operations, "-s 2");
     } finally {
       rmSync(scratch, { recursive: true, force: true });
     }
@@ -469,6 +686,29 @@ describe("Wave AC Track 3 — Full Desktop /data mount runtime adapter", () => {
     await rt.unmountFolder("bids_study");
     assert.equal(mounted[1].unmounted, true);
 
+    // Failed guest unmount (e.g. EBUSY) must retain the handle so retry still unmounts it
+    let busyOnce = true;
+    let retryUnmounted = false;
+    const busyVm = {
+      async mount(mountPath: string) {
+        return {
+          async unmount() {
+            if (busyOnce) {
+              busyOnce = false;
+              throw new Error(`EBUSY: ${mountPath} is busy`);
+            }
+            retryUnmounted = true;
+          },
+        };
+      },
+    };
+    const rtBusy = createDesktopMountableRuntime(busyVm, ws, ac.signal);
+    await rtBusy.mountFolder("busy_study", {} as never, { readOnly: true });
+    await assert.rejects(() => rtBusy.unmountFolder("busy_study"), /EBUSY/);
+    assert.equal(retryUnmounted, false);
+    await rtBusy.unmountFolder("busy_study");
+    assert.equal(retryUnmounted, true);
+
     ac.abort();
     await assert.rejects(() => rt.mountFolder("after_stop", {} as never), /stopped/);
   });
@@ -499,7 +739,7 @@ describe("Wave AC Track 4 — .neurodesk-session.zip bundles & NiiVue surface/tr
     await assert.rejects(() => decodeZip(zip, { maxEntryBytes: 100 }), /exceeds 100 byte/);
 
     // Reject path traversal & absolute paths
-    assert.throws(() => sanitizeSessionEntryPath("../evil.ipynb"), /traversal/i);
+    assert.throws(() => sanitizeSessionEntryPath("../evil.ipynb"), /Unsafe|traversal/i);
     assert.throws(() => sanitizeSessionEntryPath("/etc/passwd"), /Unsafe/);
     assert.throws(() => sanitizeSessionEntryPath("a\\b.ipynb"), /Unsafe/);
 
@@ -578,9 +818,9 @@ describe("Wave AC Track 4 — .neurodesk-session.zip bundles & NiiVue surface/tr
     assert.ok(ovRes.written.includes("analysis.ipynb"));
     assert.equal(new TextDecoder().decode(dstStore.get("analysis.ipynb")!), nbJson);
 
-    // Manifest SHA-256 tamper detection
+    // Manifest size mismatch AND same-length SHA-256 tamper detection
     const entries = await decodeZip(zipBytes);
-    const tampered = await encodeZip(
+    const sizeTampered = await encodeZip(
       entries.map((e) =>
         e.path === "qc_ratings.tsv"
           ? { path: e.path, bytes: new TextEncoder().encode("tampered!") }
@@ -588,7 +828,120 @@ describe("Wave AC Track 4 — .neurodesk-session.zip bundles & NiiVue surface/tr
       ),
     );
     assert.ok(entries.some((e) => e.path === SESSION_MANIFEST_FILENAME));
-    await assert.rejects(() => previewSessionBundleImport(dstWs, tampered), /SHA-256 digest mismatch/);
+    await assert.rejects(() => previewSessionBundleImport(dstWs, sizeTampered), /Size mismatch/);
+
+    const hashTampered = await encodeZip(
+      entries.map((e) => {
+        if (e.path !== "qc_ratings.tsv") return { path: e.path, bytes: e.bytes };
+        const mutated = e.bytes.slice();
+        mutated[0] ^= 0x01;
+        return { path: e.path, bytes: mutated };
+      }),
+    );
+    await assert.rejects(() => previewSessionBundleImport(dstWs, hashTampered), /SHA-256 digest mismatch/);
+
+    // Mandatory manifest enforcement: missing manifest & unlisted files rejected
+    const noManifest = await encodeZip([{ path: "analysis.ipynb", bytes: new TextEncoder().encode(nbJson) }]);
+    await assert.rejects(() => previewSessionBundleImport(dstWs, noManifest), /missing required "neurodesk-session\.json"/i);
+
+    const unlisted = await encodeZip([
+      ...entries.map((e) => ({ path: e.path, bytes: e.bytes })),
+      { path: "sneaky.ipynb", bytes: new TextEncoder().encode(nbJson) },
+    ]);
+    await assert.rejects(() => previewSessionBundleImport(dstWs, unlisted), /unlisted file|not declared in neurodesk-session\.json/i);
+
+    // Real Workspace host-folder boundary: export skips mounted host folder AND import blocks writes into RW mounts!
+    const realWs = new Workspace(new LocalMemoryFs());
+    await realWs.write("local.ipynb", new TextEncoder().encode(nbJson));
+    const hostFs = new LocalMemoryFs();
+    hostFs.writeFile("/host.ipynb", new TextEncoder().encode(nbJson));
+    realWs.folders.set("rw_host", hostFs);
+    assert.equal(realWs.mountedRootFor("rw_host/host.ipynb"), "rw_host");
+    assert.equal(realWs.mountedRootFor("local.ipynb"), undefined);
+
+    const realExp = await exportSessionBundleZip(realWs, { sourceView: "containers" });
+    assert.deepEqual(realExp.manifest.files.map((f) => f.path), ["local.ipynb"]);
+
+    const hostWriteAttempt = await exportSessionBundleZip(
+      makeMemorySessionWorkspace({ "rw_host/pwn.ipynb": nbJson }).ws,
+      { sourceView: "containers" },
+    );
+    const blockedPrev = await previewSessionBundleImport(realWs, hostWriteAttempt.zipBytes);
+    assert.deepEqual(blockedPrev.preview.blocked, ["rw_host/pwn.ipynb"]);
+    const blockedImp = await importSessionBundleZip(realWs, hostWriteAttempt.zipBytes, {
+      conflictPolicy: "overwrite",
+      expectedPreview: blockedPrev.preview,
+    });
+    assert.deepEqual(blockedImp.blocked, ["rw_host/pwn.ipynb"]);
+    assert.equal(hostFs.exists("/pwn.ipynb"), false);
+
+    // TOCTOU expectedPreview drift aborts before writing anything
+    const { ws: toctouWs, store: toctouStore } = makeMemorySessionWorkspace({});
+    const cleanPrev = await previewSessionBundleImport(toctouWs, zipBytes);
+    toctouStore.set("analysis.ipynb", new TextEncoder().encode('{"created_after_preview":true}'));
+    await assert.rejects(
+      () =>
+        importSessionBundleZip(toctouWs, zipBytes, {
+          conflictPolicy: "overwrite",
+          expectedPreview: cleanPrev.preview,
+        }),
+      /Workspace state changed/i,
+    );
+    assert.equal(toctouStore.has("demo.neurodesk-pipeline.json"), false);
+
+    // Strict ZIP decoder: rejects local/CD header mismatch, data-descriptor flag, case-insensitive duplicates, and whitespace
+    const badLocal = zipBytes.slice();
+    const ldv = new DataView(badLocal.buffer);
+    ldv.setUint32(14, (ldv.getUint32(14, true) ^ 0x12345678) >>> 0, true);
+    await assert.rejects(() => decodeZip(badLocal), /disagrees with Central Directory/i);
+
+    const ddZip = (await encodeZip([{ path: "a.txt", bytes: new TextEncoder().encode("hi") }])).slice();
+    const ddv = new DataView(ddZip.buffer);
+    ddv.setUint16(6, 0x0008, true);
+    await assert.rejects(() => decodeZip(ddZip), /data-descriptor|disagrees with Central Directory/i);
+
+    assert.throws(() => sanitizeSessionEntryPath(" leading.ipynb"), /leading\/trailing whitespace/i);
+    await assert.rejects(
+      () =>
+        encodeZip([
+          { path: "Note.ipynb", bytes: new TextEncoder().encode("{}") },
+          { path: "note.ipynb", bytes: new TextEncoder().encode("{}") },
+        ]),
+      /Duplicate ZIP entry/i,
+    );
+    // Craft a ZIP with colliding case ("Note.ipynb" vs "note.ipynb") to test decodeZip directly
+    const twoEntry = (
+      await encodeZip([
+        { path: "Note.ipynb", bytes: new TextEncoder().encode("{}") },
+        { path: "xote.ipynb", bytes: new TextEncoder().encode("{}") },
+      ])
+    ).slice();
+    const xoteBytes = new TextEncoder().encode("xote.ipynb");
+    for (let i = 0; i <= twoEntry.length - xoteBytes.length; i++) {
+      let match = true;
+      for (let j = 0; j < xoteBytes.length; j++) {
+        if (twoEntry[i + j] !== xoteBytes[j]) {
+          match = false;
+          break;
+        }
+      }
+      if (match) twoEntry[i] = "n".charCodeAt(0);
+    }
+    await assert.rejects(() => decodeZip(twoEntry), /Duplicate|case-insensitive/i);
+
+    // Same-batch rename collision: bundle contains both `analysis.ipynb` AND `analysis-imported-1.ipynb`
+    const dualBundle = await exportSessionBundleZip(
+      makeMemorySessionWorkspace({
+        "analysis.ipynb": '{"v":1}',
+        "analysis-imported-1.ipynb": '{"v":2}',
+      }).ws,
+      { sourceView: "containers" },
+    );
+    const { ws: colWs, store: colStore } = makeMemorySessionWorkspace({ "analysis.ipynb": '{"orig":true}' });
+    const colRes = await importSessionBundleZip(colWs, dualBundle.zipBytes, { conflictPolicy: "rename" });
+    assert.ok(colRes.renamed.some((r) => r.from === "analysis.ipynb" && r.to === "analysis-imported-2.ipynb"));
+    assert.equal(new TextDecoder().decode(colStore.get("analysis-imported-1.ipynb")!), '{"v":2}');
+    assert.equal(new TextDecoder().decode(colStore.get("analysis-imported-2.ipynb")!), '{"v":1}');
   });
 
   it("round-trips and validates NiiVue surface/mesh shaders and tractography fields in .niivue.json bookmarks", () => {
@@ -664,5 +1017,134 @@ describe("Wave AC Track 4 — .neurodesk-session.zip bundles & NiiVue surface/tr
         ),
       /fiberColor/,
     );
+  });
+
+  it("restores mesh bookmark settings and rolls back cleanly if nv.loadMeshes throws mid-load", async () => {
+    const files = new Map<string, Uint8Array>([
+      ["orig.nii.gz", new Uint8Array([1])],
+      ["orig.obj", new Uint8Array([2])],
+      ["bad.obj", new Uint8Array([3])],
+      [
+        "good.niivue.json",
+        new TextEncoder().encode(
+          JSON.stringify({
+            schemaVersion: 1,
+            volumes: [{ path: "orig.nii.gz" }],
+            meshes: [{ path: "orig.obj", shader: "Toon", opacity: 0.7, fiberRadius: 1.2, fiberColor: "Local" }],
+          }),
+        ),
+      ],
+      [
+        "corrupt.niivue.json",
+        new TextEncoder().encode(
+          JSON.stringify({
+            schemaVersion: 1,
+            volumes: [{ path: "orig.nii.gz" }],
+            meshes: [{ path: "bad.obj", shader: "Rim" }],
+          }),
+        ),
+      ],
+    ]);
+
+    const nv = {
+      volumes: [{ id: "v0", name: "orig.nii.gz", colormap: "gray", opacity: 1 }] as Array<{ id: string; name: string; colormap?: string; opacity?: number }>,
+      meshes: [{ id: "m0", name: "orig.obj", opacity: 0.9 }] as Array<{ id: string; name: string; opacity?: number }>,
+      drawBitmap: null,
+      async loadVolumes(specs: Array<{ name: string; colormap?: string; opacity?: number }>) {
+        nv.volumes = specs.map((s, i) => ({ id: `v_${s.name}_${i}`, name: s.name, colormap: s.colormap, opacity: s.opacity }));
+      },
+      async loadMeshes(specs: Array<{ name: string; opacity?: number }>) {
+        if (specs.some((s) => s.name === "bad.obj")) {
+          nv.meshes = [];
+          throw new Error("Corrupt mesh decode");
+        }
+        nv.meshes = specs.map((s, i) => ({ id: `m_${s.name}_${i}`, name: s.name, opacity: s.opacity }));
+      },
+      updateGLVolume() {},
+    };
+
+    const state = {
+      disposed: false,
+      ready: true,
+      selectedLayer: 0,
+      selectedMesh: 0,
+      currentSliceType: 3,
+      totalFrames4D: 1,
+      currentFrame4D: 0,
+      hasDrawing: false,
+      drawingRevision: 0,
+      volumeWorkspacePaths: new Map([["v0", "orig.nii.gz"]]),
+      volumeXformCode: new Map(),
+      volumeRawHeader: new Map(),
+      meshWorkspacePaths: new Map([["m0", "orig.obj"]]),
+      meshShaderNames: new Map([["m0", "Matte"]]),
+    } as unknown as NiivueViewState;
+
+    const appliedSettings: Array<{ idx: number; shader?: string; fiberColor?: string; fiberRadius?: number }> = [];
+    let meshSyncCalls = 0;
+    const scene = createSceneSection({
+      nv: nv as never,
+      io: {
+        readFile: async (p) => {
+          const b = files.get(p);
+          if (!b) throw new Error(`ENOENT ${p}`);
+          return b;
+        },
+        statFile: async (p) => {
+          const b = files.get(p);
+          if (!b) throw new Error(`ENOENT ${p}`);
+          return { dir: false, size: b.byteLength, mtimeMs: 0 };
+        },
+        listFiles: async () => [],
+      },
+      dom: {
+        bannerEl: { textContent: "", hidden: true, classList: { toggle() {} } } as never,
+        footer: { textContent: "" } as never,
+      },
+      state,
+      layerResolver: {
+        resolveLayersBatch: async (specs) =>
+          specs.map((s) => ({
+            url: `blob:${s.path ?? ""}`,
+            name: s.path ?? "layer",
+            blobUrl: `blob:${s.path ?? ""}`,
+          })),
+        revokeUrl: () => {},
+      },
+      formatFooterReadout: () => "",
+      stopCinePlayback: () => {},
+      resetFmriQcUi: () => {},
+      resetClustersUi: () => {},
+      resetSidecars: () => {},
+      syncLayerControls: () => {},
+      syncMeshControls: () => {
+        meshSyncCalls++;
+      },
+      applyMeshBookmarkSettings: (idx, bm) => {
+        appliedSettings.push({ idx, shader: bm.shader, fiberColor: bm.fiberColor, fiberRadius: bm.fiberRadius });
+        if (bm.shader && nv.meshes[idx]) state.meshShaderNames.set(nv.meshes[idx].id, bm.shader);
+      },
+      detectDwiSidecarsForBackground: async () => {},
+      detectMotionSidecarForBackground: async () => {},
+      setSliceType: () => {},
+      setFrame4D: () => {},
+      applyWorldMM: () => undefined,
+      emitStateChange: () => {},
+    });
+
+    // 1. Corrupt mesh fails AND rolls back to original scene + re-syncs mesh controls
+    await assert.rejects(() => scene.loadSceneBookmark("corrupt.niivue.json"), /Corrupt mesh decode/);
+    assert.equal(nv.volumes[0]?.name, "orig.nii.gz");
+    assert.equal(nv.meshes[0]?.name, "orig.obj");
+    assert.equal(state.meshShaderNames.get(nv.meshes[0].id), "Matte");
+    assert.ok(meshSyncCalls >= 1);
+
+    // 2. Valid bookmark restores mesh settings (shader, opacity, fiberRadius, fiberColor)
+    appliedSettings.length = 0;
+    await scene.loadSceneBookmark("good.niivue.json");
+    assert.equal(appliedSettings.length, 1);
+    assert.equal(appliedSettings[0].shader, "Toon");
+    assert.equal(appliedSettings[0].fiberColor, "Local");
+    assert.equal(appliedSettings[0].fiberRadius, 1.2);
   });
 });

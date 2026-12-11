@@ -161,23 +161,34 @@ export function createMeshSection(deps: MeshSectionDeps) {
     const tract = isTractMesh(mesh, wsPath);
     tractWrap.hidden = !tract;
     if (tract) {
-      const rad = typeof mesh.fiberRadius === "number" && Number.isFinite(mesh.fiberRadius) ? mesh.fiberRadius : 0;
-      radiusInput.value = String(Math.max(0, Math.min(2, rad)));
+      const rad =
+        typeof mesh.fiberRadius === "number" && Number.isFinite(mesh.fiberRadius)
+          ? Math.max(0, Math.min(10, mesh.fiberRadius))
+          : 0;
+      radiusInput.max = String(Math.max(2, Math.ceil(rad)));
+      radiusInput.value = String(rad);
       const rawColor = mesh.fiberColor === "DPV" ? "DPV0" : (mesh.fiberColor ?? "Global");
       colorSelect.value = (FIBER_COLOR_MODES as readonly string[]).includes(rawColor) ? rawColor : "Global";
     }
   }
 
+  function resolveMeshIndex(meshIndex?: number): number {
+    if (!nv.meshes.length) return -1;
+    if (meshIndex === undefined) return activeMeshIndex();
+    if (!Number.isFinite(meshIndex)) return -1;
+    return Math.max(0, Math.min(Math.trunc(meshIndex), nv.meshes.length - 1));
+  }
+
   function setActiveMesh(index: number): void {
-    if (!nv.meshes.length) return;
-    state.selectedMesh = Math.max(0, Math.min(Math.floor(index), nv.meshes.length - 1));
+    if (!nv.meshes.length || !Number.isFinite(index)) return;
+    state.selectedMesh = Math.max(0, Math.min(Math.trunc(index), nv.meshes.length - 1));
     syncMeshControls();
     deps.emitStateChange();
   }
 
   function setMeshOpacity(opacity: number, meshIndex?: number): void {
-    const idx = meshIndex !== undefined ? Math.max(0, Math.min(meshIndex, nv.meshes.length - 1)) : activeMeshIndex();
-    if (state.disposed || !state.ready || idx < 0) return;
+    const idx = resolveMeshIndex(meshIndex);
+    if (state.disposed || !state.ready || idx < 0 || !Number.isFinite(opacity)) return;
     const clamped = Math.max(0, Math.min(1, opacity));
     nv.setMeshProperty(idx, "opacity", clamped);
     if (idx === activeMeshIndex()) opacityInput.value = String(clamped);
@@ -185,7 +196,7 @@ export function createMeshSection(deps: MeshSectionDeps) {
   }
 
   function setMeshShader(shader: MeshShaderName, meshIndex?: number): void {
-    const idx = meshIndex !== undefined ? Math.max(0, Math.min(meshIndex, nv.meshes.length - 1)) : activeMeshIndex();
+    const idx = resolveMeshIndex(meshIndex);
     if (state.disposed || !state.ready || idx < 0) return;
     if (!(MESH_SHADERS as readonly string[]).includes(shader)) return;
     const mesh = nv.meshes[idx] as unknown as MeshLike;
@@ -196,17 +207,19 @@ export function createMeshSection(deps: MeshSectionDeps) {
   }
 
   function setFiberRadius(radius: number, meshIndex?: number): void {
-    const idx = meshIndex !== undefined ? Math.max(0, Math.min(meshIndex, nv.meshes.length - 1)) : activeMeshIndex();
-    if (state.disposed || !state.ready || idx < 0) return;
-    if (!Number.isFinite(radius)) return;
+    const idx = resolveMeshIndex(meshIndex);
+    if (state.disposed || !state.ready || idx < 0 || !Number.isFinite(radius)) return;
     const clamped = Math.max(0, Math.min(10, radius));
     nv.setMeshProperty(idx, "fiberRadius", clamped);
-    if (idx === activeMeshIndex()) radiusInput.value = String(Math.min(2, clamped));
+    if (idx === activeMeshIndex()) {
+      radiusInput.max = String(Math.max(2, Math.ceil(clamped)));
+      radiusInput.value = String(clamped);
+    }
     deps.emitStateChange();
   }
 
   function setFiberColor(mode: FiberColorMode, meshIndex?: number): void {
-    const idx = meshIndex !== undefined ? Math.max(0, Math.min(meshIndex, nv.meshes.length - 1)) : activeMeshIndex();
+    const idx = resolveMeshIndex(meshIndex);
     if (state.disposed || !state.ready || idx < 0) return;
     const normalized = (mode as string) === "DPV" ? "DPV0" : mode;
     if (!(FIBER_COLOR_MODES as readonly string[]).includes(normalized)) return;
@@ -218,13 +231,22 @@ export function createMeshSection(deps: MeshSectionDeps) {
   function applyMeshBookmarkSettings(idx: number, bm: SceneBookmarkMesh): void {
     const mesh = nv.meshes[idx] as unknown as MeshLike | undefined;
     if (!mesh) return;
-    if (bm.opacity !== undefined) nv.setMeshProperty(idx, "opacity", bm.opacity);
-    if (bm.shader) {
+    if (typeof bm.opacity === "number" && Number.isFinite(bm.opacity)) {
+      nv.setMeshProperty(idx, "opacity", Math.max(0, Math.min(1, bm.opacity)));
+    }
+    if (bm.shader && (MESH_SHADERS as readonly string[]).includes(bm.shader)) {
       nv.setMeshShader(idx, bm.shader);
       state.meshShaderNames.set(mesh.id, bm.shader);
     }
-    if (bm.fiberRadius !== undefined) nv.setMeshProperty(idx, "fiberRadius", bm.fiberRadius);
-    if (bm.fiberColor) nv.setMeshProperty(idx, "fiberColor", bm.fiberColor);
+    if (typeof bm.fiberRadius === "number" && Number.isFinite(bm.fiberRadius)) {
+      nv.setMeshProperty(idx, "fiberRadius", Math.max(0, Math.min(10, bm.fiberRadius)));
+    }
+    if (bm.fiberColor) {
+      const normalized = (bm.fiberColor as string) === "DPV" ? "DPV0" : bm.fiberColor;
+      if ((FIBER_COLOR_MODES as readonly string[]).includes(normalized)) {
+        nv.setMeshProperty(idx, "fiberColor", normalized);
+      }
+    }
   }
 
   async function addMeshOverlay(layer: NiivueLayerSpec): Promise<void> {

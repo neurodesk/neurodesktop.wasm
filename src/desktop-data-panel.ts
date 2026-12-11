@@ -33,8 +33,8 @@ export function createDesktopMountableRuntime(
       }
       const existing = folderMounts.get(name);
       if (existing) {
-        folderMounts.delete(name);
-        await existing.unmount().catch(() => {});
+        // Propagate unmount failure (e.g. EBUSY) and keep the handle tracked so a later retry still unmounts it.
+        await existing.unmount();
       }
       if (signal?.aborted) throw new Error("Desktop VM session has stopped.");
       workspace.memory.mkdirp(`/${name}`);
@@ -48,10 +48,12 @@ export function createDesktopMountableRuntime(
       }
       const wrapped = {
         async unmount() {
+          if (!signal?.aborted) {
+            await handle.unmount();
+          }
           if (folderMounts.get(name) === wrapped) {
             folderMounts.delete(name);
           }
-          await handle.unmount();
         },
       };
       folderMounts.set(name, wrapped);
@@ -61,8 +63,11 @@ export function createDesktopMountableRuntime(
     async unmountFolder(name) {
       const mount = folderMounts.get(name);
       if (!mount) return;
-      folderMounts.delete(name);
-      if (signal?.aborted) return;
+      if (signal?.aborted) {
+        folderMounts.delete(name);
+        return;
+      }
+      // Retain handle until guest unmount succeeds so an EBUSY error is never masked on retry.
       await mount.unmount();
     },
   };

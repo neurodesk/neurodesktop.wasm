@@ -98,7 +98,7 @@ export const neurodeskAiToolsPlugin: JupyterFrontEndPlugin<void> = {
         supportsHeaders: false,
         supportsToolCalling: false,
         description:
-          "100% in-browser ONNX LLM via WebGPU/WASM (self-hosted Transformers.js). Prompts and clinical data never leave your browser; weights download once into local browser cache.",
+          "In-browser ONNX LLM via WebGPU/WASM (self-hosted Transformers.js). Prompts and clinical data never leave your browser; model weights download once from Hugging Face Hub into local browser cache (chat Q&A only; use Ollama or Cloud for automatic tool calling).",
         factory: (options) =>
           createBrowserLocalLanguageModel(options.model || BROWSER_LOCAL_MODELS[0]) as ReturnType<
             IProviderRegistry["createChatModel"]

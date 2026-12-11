@@ -24,10 +24,7 @@ const bootPromise = import("./containers-boot.ts")
   });
 
 addViewSwitcher($("header"), "containers", $("header h1"), {
-  beforeNavigate: async () => {
-    const app = appHandle ?? (await bootPromise);
-    return app ? app.beforeNavigate() : true;
-  },
+  beforeNavigate: () => (appHandle ? appHandle.beforeNavigate() : Promise.resolve(true)),
   getState: () => {
     if (appHandle) return appHandle.getViewState();
     const params = new URLSearchParams(location.search);

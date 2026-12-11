@@ -33,6 +33,8 @@ export interface SessionBundleWorkspaceLike {
   write(path: string, data: Uint8Array): Promise<void>;
   stat(path: string): Promise<{ type: string; size?: number; mtime?: number } | undefined>;
   mountedRootFor?: (path: string) => string | undefined;
+  /** Optional atomic memory-only batch commit (never touches mounted host folders). */
+  commitStagedMemoryFiles?: (files: ReadonlyMap<string, Uint8Array>) => string[];
 }
 
 export interface ZipEntryInput {
@@ -47,15 +49,24 @@ export interface ZipEntryDecoded {
   crc32: number;
 }
 
+export interface SessionPreviewEntry {
+  path: string;
+  category: SessionFileCategory;
+  sizeBytes: number;
+  status: "create" | "overwrite" | "blocked";
+  reason?: string;
+  /** Destination snapshot captured at preview time for TOCTOU revalidation on commit. */
+  destSnapshot: {
+    existed: boolean;
+    type?: string;
+    size?: number;
+    mtime?: number;
+  };
+}
+
 export interface SessionBundlePreview {
-  manifest: SessionBundleManifest | undefined;
-  entries: Array<{
-    path: string;
-    category: SessionFileCategory;
-    sizeBytes: number;
-    status: "create" | "overwrite" | "blocked";
-    reason?: string;
-  }>;
+  manifest: SessionBundleManifest;
+  entries: SessionPreviewEntry[];
   conflicts: string[];
   blocked: string[];
   pinnedContainers: SessionPinnedContainer[];
@@ -68,7 +79,7 @@ export interface SessionBundleImportResult {
   skipped: string[];
   blocked: string[];
   pinnedContainers: SessionPinnedContainer[];
-  manifest?: SessionBundleManifest;
+  manifest: SessionBundleManifest;
 }
 
 export type SessionImportConflictPolicy = "skip" | "overwrite" | "rename";
@@ -152,21 +163,23 @@ export async function sha256Hex(bytes: Uint8Array): Promise<string> {
 // Strict workspace path sanitization & artifact classification
 // ---------------------------------------------------------------------------
 
-/** Sanitizes a relative archive/workspace path; throws on traversal, absolute, NUL, or control chars. */
+/** Sanitizes a relative archive/workspace path; rejects traversal, absolute, whitespace padding, NUL, or control chars. */
 export function sanitizeSessionEntryPath(raw: string): string {
   if (typeof raw !== "string") throw new Error("Archive path must be a string.");
-  const trimmed = raw.trim();
-  if (!trimmed) throw new Error("Archive path cannot be empty.");
-  if (trimmed.startsWith("/") || trimmed.includes("\\") || trimmed.includes("\0")) {
+  if (!raw || raw !== raw.trim()) {
+    throw new Error(`Archive path cannot be empty or have leading/trailing whitespace: "${raw}".`);
+  }
+  if (raw.startsWith("/") || raw.endsWith("/") || raw.includes("\\") || raw.includes("\0")) {
     throw new Error(`Unsafe archive path "${raw}".`);
   }
-  if (/^[a-z][a-z0-9+.-]*:/i.test(trimmed)) {
+  if (/^[a-z][a-z0-9+.-]*:/i.test(raw)) {
     throw new Error(`URI-like archive path is disallowed: "${raw}".`);
   }
   const segs: string[] = [];
-  for (const part of trimmed.split("/")) {
-    if (!part || part === ".") continue;
-    if (part === "..") throw new Error(`Path traversal is disallowed: "${raw}".`);
+  for (const part of raw.split("/")) {
+    if (!part || part === "." || part === "..") {
+      throw new Error(`Unsafe or non-canonical path segment in "${raw}".`);
+    }
     for (let i = 0; i < part.length; i++) {
       const code = part.charCodeAt(i);
       if (code < 0x20 || code === 0x7f) {
@@ -270,6 +283,26 @@ export function crc32(bytes: Uint8Array): number {
   return (c ^ 0xffffffff) >>> 0;
 }
 
+function bytesEqual(a: Uint8Array, b: Uint8Array): boolean {
+  if (a.byteLength !== b.byteLength) return false;
+  for (let i = 0; i < a.byteLength; i++) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
+function hasZip64ExtraField(extra: Uint8Array): boolean {
+  const dv = new DataView(extra.buffer, extra.byteOffset, extra.byteLength);
+  let pos = 0;
+  while (pos + 4 <= extra.byteLength) {
+    const headerId = dv.getUint16(pos, true);
+    const dataSize = dv.getUint16(pos + 2, true);
+    if (headerId === 0x0001) return true;
+    pos += 4 + dataSize;
+  }
+  return false;
+}
+
 async function compressDeflateRaw(bytes: Uint8Array): Promise<Uint8Array | undefined> {
   if (typeof CompressionStream === "undefined" || bytes.byteLength < 64) return undefined;
   try {
@@ -326,15 +359,16 @@ export async function encodeZip(entries: readonly ZipEntryInput[]): Promise<Uint
     throw new Error(`Session bundle cannot exceed ${MAX_SESSION_ENTRIES} files.`);
   }
   const encoder = new TextEncoder();
-  const seen = new Set<string>();
+  const seenLower = new Set<string>();
   const localParts: Uint8Array[] = [];
   const centralParts: Uint8Array[] = [];
   let offset = 0;
 
   for (const rawEntry of entries) {
     const cleanPath = sanitizeSessionEntryPath(rawEntry.path);
-    if (seen.has(cleanPath)) throw new Error(`Duplicate ZIP entry path "${cleanPath}".`);
-    seen.add(cleanPath);
+    const lowerKey = cleanPath.toLowerCase();
+    if (seenLower.has(lowerKey)) throw new Error(`Duplicate ZIP entry path "${cleanPath}".`);
+    seenLower.add(lowerKey);
     if (rawEntry.bytes.byteLength > MAX_SESSION_ENTRY_BYTES) {
       throw new Error(`File "${cleanPath}" exceeds ${MAX_SESSION_ENTRY_BYTES} byte entry limit.`);
     }
@@ -418,9 +452,10 @@ export async function encodeZip(entries: readonly ZipEntryInput[]): Promise<Uint
 }
 
 /**
- * Strictly decodes a PKZIP archive, verifying Central Directory, local headers,
- * CRC-32, exact uncompressed size, path safety, no symlinks, no encryption,
- * and bounded entry/total byte limits.
+ * Strictly decodes a PKZIP archive, verifying Central Directory, exact CD consumption,
+ * local/CD header parity (flags, method, CRC-32, sizes, filename), rejecting ZIP64,
+ * data descriptors, encryption, symlinks, traversal, case-insensitive duplicates, and
+ * zip bombs.
  */
 export async function decodeZip(
   zipBytes: Uint8Array,
@@ -460,20 +495,32 @@ export async function decodeZip(
   if (diskNum !== 0 || cdDisk !== 0) {
     throw new Error("Multi-disk ZIP archives are not supported.");
   }
+  const diskEntries = dv.getUint16(eocdPos + 8, true);
   const entryCount = dv.getUint16(eocdPos + 10, true);
   const cdSize = dv.getUint32(eocdPos + 12, true);
   const cdOffset = dv.getUint32(eocdPos + 16, true);
 
+  if (
+    diskEntries === 0xffff ||
+    entryCount === 0xffff ||
+    cdSize === 0xffffffff ||
+    cdOffset === 0xffffffff
+  ) {
+    throw new Error("ZIP64 archives are not supported.");
+  }
+  if (diskEntries !== entryCount) {
+    throw new Error("Invalid ZIP archive: inconsistent Central Directory entry counts.");
+  }
   if (entryCount > maxEntries) {
     throw new Error(`ZIP archive contains ${entryCount} entries (limit ${maxEntries}).`);
   }
-  if (cdOffset + cdSize > eocdPos) {
-    throw new Error("Invalid ZIP archive: Central Directory extends past EOCD.");
+  if (cdOffset + cdSize !== eocdPos) {
+    throw new Error("Invalid ZIP archive: Central Directory bounds do not align with EOCD.");
   }
 
   const decoder = new TextDecoder("utf-8", { fatal: true });
   const results: ZipEntryDecoded[] = [];
-  const seenPaths = new Set<string>();
+  const seenLowerPaths = new Set<string>();
   let totalUncompressed = 0;
   let pos = cdOffset;
 
@@ -496,14 +543,32 @@ export async function decodeZip(
     const externalAttrs = dv.getUint32(pos + 38, true);
     const localOffset = dv.getUint32(pos + 42, true);
 
+    if (
+      compSize === 0xffffffff ||
+      uncompSize === 0xffffffff ||
+      localOffset === 0xffffffff
+    ) {
+      throw new Error("ZIP64 entry sizes/offsets are not supported.");
+    }
     if (pos + 46 + nameLen + extraLen + commentLen > cdOffset + cdSize) {
       throw new Error("Invalid ZIP archive: Central Directory entry out of bounds.");
     }
-    const rawName = decoder.decode(zipBytes.subarray(pos + 46, pos + 46 + nameLen));
+    const cdNameBytes = zipBytes.subarray(pos + 46, pos + 46 + nameLen);
+    const cdExtraBytes = zipBytes.subarray(pos + 46 + nameLen, pos + 46 + nameLen + extraLen);
+    if (hasZip64ExtraField(cdExtraBytes)) {
+      throw new Error("ZIP64 extra field is not supported.");
+    }
+    const rawName = decoder.decode(cdNameBytes);
     pos += 46 + nameLen + extraLen + commentLen;
 
     if ((flags & 0x0001) !== 0) {
       throw new Error(`Encrypted ZIP entry "${rawName}" is not supported.`);
+    }
+    if ((flags & 0x0008) !== 0) {
+      throw new Error(`Streaming data-descriptor ZIP entry "${rawName}" is not supported.`);
+    }
+    if ((flags & ~0x0806) !== 0) {
+      throw new Error(`Unsupported ZIP general-purpose flags (0x${flags.toString(16)}) for "${rawName}".`);
     }
     const creatorHost = versionMadeBy >>> 8;
     const unixMode = (externalAttrs >>> 16) & 0o170000;
@@ -516,10 +581,11 @@ export async function decodeZip(
     }
 
     const cleanPath = sanitizeSessionEntryPath(rawName);
-    if (seenPaths.has(cleanPath)) {
-      throw new Error(`Duplicate archive path "${cleanPath}".`);
+    const lowerKey = cleanPath.toLowerCase();
+    if (seenLowerPaths.has(lowerKey)) {
+      throw new Error(`Duplicate or case-colliding archive path "${cleanPath}".`);
     }
-    seenPaths.add(cleanPath);
+    seenLowerPaths.add(lowerKey);
 
     if (uncompSize > maxEntryBytes) {
       throw new Error(`Entry "${cleanPath}" (${uncompSize} bytes) exceeds ${maxEntryBytes} byte cap.`);
@@ -534,6 +600,11 @@ export async function decodeZip(
     if (dv.getUint32(localOffset, true) !== 0x04034b50) {
       throw new Error(`Invalid ZIP local header signature for "${cleanPath}".`);
     }
+    const localFlags = dv.getUint16(localOffset + 6, true);
+    const localMethod = dv.getUint16(localOffset + 8, true);
+    const localCrc = dv.getUint32(localOffset + 14, true);
+    const localCompSize = dv.getUint32(localOffset + 18, true);
+    const localUncompSize = dv.getUint32(localOffset + 22, true);
     const localNameLen = dv.getUint16(localOffset + 26, true);
     const localExtraLen = dv.getUint16(localOffset + 28, true);
     const dataStart = localOffset + 30 + localNameLen + localExtraLen;
@@ -541,6 +612,25 @@ export async function decodeZip(
     if (dataEnd > cdOffset) {
       throw new Error(`ZIP entry payload out of bounds for "${cleanPath}".`);
     }
+    const localNameBytes = zipBytes.subarray(localOffset + 30, localOffset + 30 + localNameLen);
+    const localExtraBytes = zipBytes.subarray(
+      localOffset + 30 + localNameLen,
+      localOffset + 30 + localNameLen + localExtraLen,
+    );
+    if (hasZip64ExtraField(localExtraBytes)) {
+      throw new Error(`ZIP64 local extra field is not supported for "${cleanPath}".`);
+    }
+    if (
+      localFlags !== flags ||
+      localMethod !== method ||
+      localCrc !== expectedCrc ||
+      localCompSize !== compSize ||
+      localUncompSize !== uncompSize ||
+      !bytesEqual(localNameBytes, cdNameBytes)
+    ) {
+      throw new Error(`ZIP local header disagrees with Central Directory for "${cleanPath}".`);
+    }
+
     const compressedPayload = zipBytes.subarray(dataStart, dataEnd);
 
     let decoded: Uint8Array;
@@ -550,7 +640,8 @@ export async function decodeZip(
       }
       decoded = compressedPayload.slice();
     } else if (method === 8) {
-      const cap = Math.min(maxEntryBytes, maxTotalBytes - totalUncompressed);
+      // Tighten DEFLATE cap to the exact declared uncompressed size (never letting a lying entry inflate past uncompSize).
+      const cap = Math.min(uncompSize, maxEntryBytes, maxTotalBytes - totalUncompressed);
       decoded = await decompressDeflateRaw(compressedPayload, cap);
       if (decoded.byteLength !== uncompSize) {
         throw new Error(`Corrupt DEFLATE entry "${cleanPath}": uncompressed size mismatch.`);
@@ -572,6 +663,10 @@ export async function decodeZip(
     });
   }
 
+  if (pos !== cdOffset + cdSize) {
+    throw new Error("Invalid ZIP archive: trailing unconsumed bytes in Central Directory.");
+  }
+
   return results;
 }
 
@@ -586,7 +681,13 @@ export async function exportSessionBundleZip(
     sourceView: "jupyter" | "containers" | "desktop";
     includePaths?: readonly string[];
   },
-): Promise<{ zipBytes: Uint8Array; manifest: SessionBundleManifest; filename: string }> {
+): Promise<{
+  zipBytes: Uint8Array;
+  manifest: SessionBundleManifest;
+  filename: string;
+  skippedCount: number;
+  truncated: boolean;
+}> {
   const allPaths = options.includePaths
     ? [...options.includePaths]
     : (await workspace.find(/./)).sort();
@@ -594,7 +695,11 @@ export async function exportSessionBundleZip(
   const entries: ZipEntryInput[] = [];
   const manifestFiles: SessionManifestFile[] = [];
   const pinMap = new Map<string, SessionPinnedContainer>();
+  // Reserve 512 KiB of the uncompressed cap for the manifest JSON itself.
+  const maxPayloadBytes = MAX_SESSION_UNCOMPRESSED_BYTES - 512 * 1024;
   let totalBytes = 0;
+  let skippedCount = 0;
+  let truncated = false;
 
   for (const rawPath of allPaths) {
     let clean: string;
@@ -603,10 +708,30 @@ export async function exportSessionBundleZip(
     } catch {
       continue;
     }
-    if (!options.includePaths && workspace.mountedRootFor?.(clean)) continue;
+    // Never include files from mounted host folders in portable session bundles.
+    if (workspace.mountedRootFor?.(clean)) {
+      skippedCount++;
+      continue;
+    }
     const category = classifySessionArtifact(clean);
     if (!category) continue;
-    if (entries.length >= MAX_SESSION_ENTRIES - 1) break;
+    if (entries.length >= MAX_SESSION_ENTRIES - 1) {
+      truncated = true;
+      break;
+    }
+
+    // Check file size BEFORE reading bytes into memory.
+    const st = await workspace.stat(clean).catch(() => undefined);
+    if (!st || st.type === "dir" || st.type === "symlink") continue;
+    if (typeof st.size === "number" && st.size > MAX_SESSION_ENTRY_BYTES) {
+      skippedCount++;
+      continue;
+    }
+    if (typeof st.size === "number" && totalBytes + st.size > maxPayloadBytes) {
+      truncated = true;
+      skippedCount++;
+      continue;
+    }
 
     let bytes: Uint8Array;
     try {
@@ -614,9 +739,14 @@ export async function exportSessionBundleZip(
     } catch {
       continue;
     }
-    if (bytes.byteLength > MAX_SESSION_ENTRY_BYTES) continue;
-    if (totalBytes + bytes.byteLength > MAX_SESSION_UNCOMPRESSED_BYTES) {
-      throw new Error("Session artifacts exceed the 64 MiB bundle size limit.");
+    if (bytes.byteLength > MAX_SESSION_ENTRY_BYTES) {
+      skippedCount++;
+      continue;
+    }
+    if (totalBytes + bytes.byteLength > maxPayloadBytes) {
+      truncated = true;
+      skippedCount++;
+      continue;
     }
     totalBytes += bytes.byteLength;
 
@@ -642,16 +772,24 @@ export async function exportSessionBundleZip(
   };
 
   const manifestBytes = new TextEncoder().encode(JSON.stringify(manifest, null, 2) + "\n");
+  if (totalBytes + manifestBytes.byteLength > MAX_SESSION_UNCOMPRESSED_BYTES) {
+    throw new Error("Session bundle exceeds the 64 MiB uncompressed safety limit.");
+  }
   const zipBytes = await encodeZip([
     { path: SESSION_MANIFEST_FILENAME, bytes: manifestBytes },
     ...entries,
   ]);
+  if (zipBytes.byteLength > MAX_SESSION_ZIP_BYTES) {
+    throw new Error("Encoded session bundle exceeds the 64 MiB ZIP size limit.");
+  }
 
   const stamp = manifest.createdAt.slice(0, 10);
   return {
     zipBytes,
     manifest,
     filename: `neurodesk-session-${stamp}.neurodesk-session.zip`,
+    skippedCount,
+    truncated,
   };
 }
 
@@ -663,7 +801,45 @@ function parseManifest(bytes: Uint8Array): SessionBundleManifest {
   if (parsed.schemaVersion !== SESSION_BUNDLE_SCHEMA_VERSION) {
     throw new Error(`Unsupported session bundle schemaVersion "${String(parsed.schemaVersion)}".`);
   }
-  const files = Array.isArray(parsed.files) ? (parsed.files as SessionManifestFile[]) : [];
+  if (!Array.isArray(parsed.files)) {
+    throw new Error("Session manifest is missing required files array.");
+  }
+  const seenLower = new Set<string>();
+  const files: SessionManifestFile[] = [];
+  for (let i = 0; i < parsed.files.length; i++) {
+    const raw = parsed.files[i];
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+      throw new Error(`Manifest files[${i}] must be an object.`);
+    }
+    const f = raw as Record<string, unknown>;
+    const clean = sanitizeSessionEntryPath(f.path as string);
+    const lowerKey = clean.toLowerCase();
+    if (seenLower.has(lowerKey)) {
+      throw new Error(`Manifest contains duplicate path "${clean}".`);
+    }
+    seenLower.add(lowerKey);
+    const expectedCategory = classifySessionArtifact(clean);
+    if (!expectedCategory || f.category !== expectedCategory) {
+      throw new Error(`Manifest files[${i}] ("${clean}") has invalid category "${String(f.category)}".`);
+    }
+    if (
+      typeof f.sizeBytes !== "number" ||
+      !Number.isInteger(f.sizeBytes) ||
+      f.sizeBytes < 0 ||
+      f.sizeBytes > MAX_SESSION_ENTRY_BYTES
+    ) {
+      throw new Error(`Manifest files[${i}] ("${clean}") has invalid sizeBytes.`);
+    }
+    if (typeof f.sha256 !== "string" || !/^[a-f0-9]{64}$/i.test(f.sha256)) {
+      throw new Error(`Manifest files[${i}] ("${clean}") is missing a valid 64-hex sha256 digest.`);
+    }
+    files.push({
+      path: clean,
+      category: expectedCategory,
+      sizeBytes: f.sizeBytes,
+      sha256: f.sha256.toLowerCase(),
+    });
+  }
   const pinnedContainers = Array.isArray(parsed.pinnedContainers)
     ? (parsed.pinnedContainers as SessionPinnedContainer[]).filter(
         (p) => p && typeof p.container === "string" && typeof p.source === "string",
@@ -681,7 +857,7 @@ function parseManifest(bytes: Uint8Array): SessionBundleManifest {
   };
 }
 
-/** Validates a `.neurodesk-session.zip` archive and previews creates, overwrites, and blocked mounts. */
+/** Validates a `.neurodesk-session.zip` archive (requiring strict manifest bijection + SHA-256 + sizes) and previews creates, overwrites, and blocked mounts. */
 export async function previewSessionBundleImport(
   workspace: SessionBundleWorkspaceLike,
   zipBytes: Uint8Array,
@@ -708,27 +884,37 @@ export async function previewSessionBundleImport(
     }
   }
 
-  if (manifest) {
-    const byPath = new Map(dataEntries.map((e) => [e.path, e]));
-    for (const mf of manifest.files) {
-      const clean = sanitizeSessionEntryPath(mf.path);
-      const found = byPath.get(clean);
-      if (!found) {
-        throw new Error(`Manifest lists "${clean}", but it is missing from the ZIP archive.`);
-      }
-      if (typeof mf.sha256 === "string" && /^[a-f0-9]{64}$/i.test(mf.sha256)) {
-        const actual = await sha256Hex(found.bytes);
-        if (actual.toLowerCase() !== mf.sha256.toLowerCase()) {
-          throw new Error(`SHA-256 digest mismatch for "${clean}" in session bundle.`);
-        }
-      }
-    }
-    for (const pin of manifest.pinnedContainers) {
-      pinMap.set(`${pin.container}\0${pin.source}`, pin);
-    }
+  if (!manifest) {
+    throw new Error(`Session bundle is missing required "${SESSION_MANIFEST_FILENAME}" manifest.`);
   }
 
-  const previewEntries: SessionBundlePreview["entries"] = [];
+  // Enforce strict 1-to-1 bijection + exact size + SHA-256 digest for EVERY archive entry.
+  const byPath = new Map(dataEntries.map((e) => [e.path, e]));
+  const manifestPaths = new Set<string>();
+  for (const mf of manifest.files) {
+    manifestPaths.add(mf.path);
+    const found = byPath.get(mf.path);
+    if (!found) {
+      throw new Error(`Manifest lists "${mf.path}", but it is missing from the ZIP archive.`);
+    }
+    if (found.bytes.byteLength !== mf.sizeBytes) {
+      throw new Error(`Size mismatch for "${mf.path}" (manifest=${mf.sizeBytes}, actual=${found.bytes.byteLength}).`);
+    }
+    const actual = await sha256Hex(found.bytes);
+    if (actual !== mf.sha256) {
+      throw new Error(`SHA-256 digest mismatch for "${mf.path}" in session bundle.`);
+    }
+  }
+  for (const entry of dataEntries) {
+    if (!manifestPaths.has(entry.path)) {
+      throw new Error(`Archive contains unlisted file "${entry.path}" not declared in ${SESSION_MANIFEST_FILENAME}.`);
+    }
+  }
+  for (const pin of manifest.pinnedContainers) {
+    pinMap.set(`${pin.container}\0${pin.source}`, pin);
+  }
+
+  const previewEntries: SessionPreviewEntry[] = [];
   const conflicts: string[] = [];
   const blocked: string[] = [];
   let totalBytes = 0;
@@ -745,17 +931,31 @@ export async function previewSessionBundleImport(
         sizeBytes: entry.bytes.byteLength,
         status: "blocked",
         reason: `Targets mounted local folder /data/${mountedRoot}`,
+        destSnapshot: { existed: false },
       });
       continue;
     }
     const existing = await workspace.stat(entry.path).catch(() => undefined);
     if (existing) {
+      if (existing.type === "dir") {
+        blocked.push(entry.path);
+        previewEntries.push({
+          path: entry.path,
+          category,
+          sizeBytes: entry.bytes.byteLength,
+          status: "blocked",
+          reason: `Destination /data/${entry.path} is an existing directory`,
+          destSnapshot: { existed: true, type: existing.type, size: existing.size, mtime: existing.mtime },
+        });
+        continue;
+      }
       conflicts.push(entry.path);
       previewEntries.push({
         path: entry.path,
         category,
         sizeBytes: entry.bytes.byteLength,
         status: "overwrite",
+        destSnapshot: { existed: true, type: existing.type, size: existing.size, mtime: existing.mtime },
       });
     } else {
       previewEntries.push({
@@ -763,6 +963,7 @@ export async function previewSessionBundleImport(
         category,
         sizeBytes: entry.bytes.byteLength,
         status: "create",
+        destSnapshot: { existed: false },
       });
     }
   }
@@ -783,6 +984,7 @@ export async function previewSessionBundleImport(
 async function allocateNonConflictingPath(
   workspace: SessionBundleWorkspaceLike,
   origPath: string,
+  reservedLower: ReadonlySet<string>,
 ): Promise<string> {
   const slash = origPath.lastIndexOf("/");
   const dir = slash >= 0 ? origPath.slice(0, slash) : "";
@@ -792,24 +994,70 @@ async function allocateNonConflictingPath(
   const ext = dot > 0 ? file.slice(dot) : "";
   for (let n = 1; n <= 999; n++) {
     const candidate = `${dir ? `${dir}/` : ""}${stem}-imported-${n}${ext}`;
-    if (!workspace.mountedRootFor?.(candidate) && !(await workspace.stat(candidate).catch(() => undefined))) {
+    if (
+      !reservedLower.has(candidate.toLowerCase()) &&
+      !workspace.mountedRootFor?.(candidate) &&
+      !(await workspace.stat(candidate).catch(() => undefined))
+    ) {
       return candidate;
     }
   }
   throw new Error(`Could not allocate non-conflicting path for "${origPath}".`);
 }
 
-/** Imports validated session bundle artifacts into `/data` according to `conflictPolicy`. */
+function assertPreviewStillValid(
+  expected: SessionBundlePreview,
+  live: SessionBundlePreview,
+): void {
+  const liveByPath = new Map(live.entries.map((e) => [e.path, e]));
+  if (expected.entries.length !== live.entries.length) {
+    throw new Error("Session archive contents changed since preview; please retry import.");
+  }
+  for (const exp of expected.entries) {
+    const cur = liveByPath.get(exp.path);
+    if (!cur) {
+      throw new Error(`Session entry "${exp.path}" missing on commit; please retry import.`);
+    }
+    if (exp.status !== cur.status) {
+      throw new Error(
+        `Workspace state changed for "/data/${exp.path}" since preview (${exp.status} -> ${cur.status}); aborting import before writing.`,
+      );
+    }
+    if (
+      exp.destSnapshot.existed !== cur.destSnapshot.existed ||
+      exp.destSnapshot.type !== cur.destSnapshot.type ||
+      exp.destSnapshot.size !== cur.destSnapshot.size ||
+      exp.destSnapshot.mtime !== cur.destSnapshot.mtime
+    ) {
+      throw new Error(
+        `Destination "/data/${exp.path}" was modified after preview; aborting import before writing.`,
+      );
+    }
+  }
+}
+
+/** Imports validated session bundle artifacts into `/data` with TOCTOU revalidation and atomic memory commit when available. */
 export async function importSessionBundleZip(
   workspace: SessionBundleWorkspaceLike,
   zipBytes: Uint8Array,
-  options: { conflictPolicy?: SessionImportConflictPolicy } = {},
+  options: {
+    conflictPolicy?: SessionImportConflictPolicy;
+    expectedPreview?: SessionBundlePreview;
+  } = {},
 ): Promise<SessionBundleImportResult> {
   const policy: SessionImportConflictPolicy = options.conflictPolicy ?? "skip";
   const { preview, decodedEntries } = await previewSessionBundleImport(workspace, zipBytes);
+  if (options.expectedPreview) {
+    assertPreviewStillValid(options.expectedPreview, preview);
+  }
   const byPath = new Map(decodedEntries.map((e) => [e.path, e]));
 
-  const written: string[] = [];
+  // Reserve all incoming non-skipped target paths first so `rename` never collides with another entry in the same bundle.
+  const reservedLower = new Set<string>(
+    preview.entries.filter((e) => e.status !== "blocked").map((e) => e.path.toLowerCase()),
+  );
+
+  const staged = new Map<string, Uint8Array>();
   const renamed: Array<{ from: string; to: string }> = [];
   const skipped: string[] = [];
   const blocked: string[] = [];
@@ -827,15 +1075,52 @@ export async function importSessionBundleZip(
         continue;
       }
       if (policy === "rename") {
-        const dest = await allocateNonConflictingPath(workspace, item.path);
-        await workspace.write(dest, entry.bytes);
+        const dest = await allocateNonConflictingPath(workspace, item.path, reservedLower);
+        reservedLower.add(dest.toLowerCase());
+        staged.set(dest, entry.bytes);
         renamed.push({ from: item.path, to: dest });
-        written.push(dest);
         continue;
       }
     }
-    await workspace.write(item.path, entry.bytes);
-    written.push(item.path);
+    staged.set(item.path, entry.bytes);
+  }
+
+  // Preflight every staged destination against mounted roots and ancestor/target type collisions BEFORE any write.
+  for (const dest of staged.keys()) {
+    const mountedRoot = workspace.mountedRootFor?.(dest);
+    if (mountedRoot) {
+      throw new Error(`Refusing to import "/data/${dest}" into mounted host folder "/data/${mountedRoot}".`);
+    }
+    const segs = dest.split("/");
+    for (let i = 1; i < segs.length; i++) {
+      const ancestor = segs.slice(0, i).join("/");
+      if (staged.has(ancestor)) {
+        throw new Error(`ENOTDIR: bundle path "${dest}" conflicts with file "${ancestor}".`);
+      }
+      const st = await workspace.stat(ancestor).catch(() => undefined);
+      if (st && st.type !== "dir") {
+        throw new Error(`ENOTDIR: ancestor "/data/${ancestor}" is not a directory.`);
+      }
+    }
+    const existing = await workspace.stat(dest).catch(() => undefined);
+    if (existing && existing.type === "dir") {
+      throw new Error(`EISDIR: destination "/data/${dest}" is an existing directory.`);
+    }
+  }
+
+  let written: string[];
+  if (workspace.commitStagedMemoryFiles) {
+    written = workspace.commitStagedMemoryFiles(staged);
+  } else {
+    written = [];
+    for (const [dest, bytes] of staged) {
+      const mountedRoot = workspace.mountedRootFor?.(dest);
+      if (mountedRoot) {
+        throw new Error(`Refusing to import "/data/${dest}" into mounted host folder "/data/${mountedRoot}".`);
+      }
+      await workspace.write(dest, bytes);
+      written.push(dest);
+    }
   }
 
   return {

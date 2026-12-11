@@ -786,11 +786,56 @@ export function mountStorageAndDiagnosticsPanel(host: StoragePanelHost): Storage
   const importSessionBtn = document.querySelector<HTMLButtonElement>("#storage-import-session");
   const importSessionInput = document.querySelector<HTMLInputElement>("#storage-import-session-input");
 
+  /** 3-button modal conflict choice so Cancel / Escape / backdrop NEVER silently falls through to import. */
+  function askSessionConflictAction(message: string): Promise<"cancel" | "skip" | "overwrite"> {
+    return new Promise((resolve) => {
+      const dialog = document.createElement("dialog");
+      dialog.className = "ask";
+      const text = document.createElement("p");
+      text.textContent = message;
+      const buttons = document.createElement("div");
+      buttons.className = "ask-buttons";
+      const cancelBtn = document.createElement("button");
+      cancelBtn.type = "button";
+      cancelBtn.textContent = "Cancel";
+      const skipBtn = document.createElement("button");
+      skipBtn.type = "button";
+      skipBtn.textContent = "Skip Conflicts";
+      const overwriteBtn = document.createElement("button");
+      overwriteBtn.type = "button";
+      overwriteBtn.className = "danger";
+      overwriteBtn.textContent = "Overwrite & Import";
+      buttons.append(cancelBtn, skipBtn, overwriteBtn);
+      dialog.append(text, buttons);
+      document.body.append(dialog);
+      let settled = false;
+      const finish = (choice: "cancel" | "skip" | "overwrite") => {
+        if (settled) return;
+        settled = true;
+        dialog.close();
+        dialog.remove();
+        resolve(choice);
+      };
+      cancelBtn.addEventListener("click", () => finish("cancel"));
+      skipBtn.addEventListener("click", () => finish("skip"));
+      overwriteBtn.addEventListener("click", () => finish("overwrite"));
+      dialog.addEventListener("cancel", (event) => {
+        event.preventDefault();
+        finish("cancel");
+      });
+      dialog.addEventListener("click", (event) => {
+        if (event.target === dialog) finish("cancel");
+      });
+      dialog.showModal();
+      cancelBtn.focus();
+    });
+  }
+
   exportSessionBtn?.addEventListener("click", () => {
     exportSessionBtn.disabled = true;
     void (async () => {
       const { exportSessionBundleZip } = await import("../session-bundle.ts");
-      const { zipBytes, manifest, filename } = await exportSessionBundleZip(workspace, {
+      const { zipBytes, manifest, filename, skippedCount, truncated } = await exportSessionBundleZip(workspace, {
         sourceView: "containers",
       });
       const copy = new Uint8Array(zipBytes.byteLength);
@@ -807,8 +852,9 @@ export function mountStorageAndDiagnosticsPanel(host: StoragePanelHost): Storage
         URL.revokeObjectURL(url);
       }, 1500);
       const pins = [...new Set(manifest.pinnedContainers.map((p) => p.container))];
+      const skipNote = skippedCount > 0 || truncated ? ` · ${skippedCount} skipped` : "";
       setStorageNote(
-        `Exported ${manifest.files.length} artifact(s) into ${filename} (${formatSize(zipBytes.byteLength)})${pins.length ? ` · pins: ${pins.join(", ")}` : ""}.`,
+        `Exported ${manifest.files.length} artifact(s) into ${filename} (${formatSize(zipBytes.byteLength)})${skipNote}${pins.length ? ` · pins: ${pins.join(", ")}` : ""}.`,
       );
     })()
       .catch((err) => setStorageNote(`Session export failed: ${errorText(err)}`))
@@ -831,8 +877,15 @@ export function mountStorageAndDiagnosticsPanel(host: StoragePanelHost): Storage
     if (!file) return;
     if (importSessionBtn) importSessionBtn.disabled = true;
     void (async () => {
+      const { MAX_SESSION_ZIP_BYTES, previewSessionBundleImport, importSessionBundleZip } = await import(
+        "../session-bundle.ts"
+      );
+      if (file.size > MAX_SESSION_ZIP_BYTES) {
+        throw new Error(
+          `Session archive is ${formatSize(file.size)} (limit ${formatSize(MAX_SESSION_ZIP_BYTES)}).`,
+        );
+      }
       const bytes = new Uint8Array(await file.arrayBuffer());
-      const { previewSessionBundleImport, importSessionBundleZip } = await import("../session-bundle.ts");
       const { preview } = await previewSessionBundleImport(workspace, bytes);
       if (preview.entries.length === 0) {
         setStorageNote("Session bundle contained no importable artifacts.");
@@ -844,23 +897,32 @@ export function mountStorageAndDiagnosticsPanel(host: StoragePanelHost): Storage
           : "";
       const blockedText =
         preview.blocked.length > 0
-          ? ` ${preview.blocked.length} path(s) targeting mounted local folders will be skipped.`
+          ? ` ${preview.blocked.length} path(s) targeting mounted local folders or directories will be skipped.`
           : "";
       let policy: "skip" | "overwrite" = "skip";
       if (preview.conflicts.length > 0) {
-        const overwrite = await ask(
-          `Import ${preview.entries.length} session file(s) (${formatSize(preview.totalBytes)})?${conflictText}${blockedText} Overwrite existing conflicting files, or cancel to keep existing files?`,
-          { confirm: "Overwrite & Import", cancel: "Skip Conflicts", danger: true },
+        const choice = await askSessionConflictAction(
+          `Import ${preview.entries.length} session file(s) (${formatSize(preview.totalBytes)})?${conflictText}${blockedText}`,
         );
-        policy = overwrite ? "overwrite" : "skip";
+        if (choice === "cancel") {
+          setStorageNote("Session import cancelled.");
+          return;
+        }
+        policy = choice;
       } else {
         const ok = await ask(
           `Import ${preview.entries.length} session file(s) (${formatSize(preview.totalBytes)}) into /data?${blockedText}`,
           { confirm: "Import Session", cancel: "Cancel" },
         );
-        if (!ok) return;
+        if (!ok) {
+          setStorageNote("Session import cancelled.");
+          return;
+        }
       }
-      const res = await importSessionBundleZip(workspace, bytes, { conflictPolicy: policy });
+      const res = await importSessionBundleZip(workspace, bytes, {
+        conflictPolicy: policy,
+        expectedPreview: preview,
+      });
       await host.refreshWorkspace();
       await refreshStoragePopover();
       const pins = [...new Set(res.pinnedContainers.map((p) => p.container))];

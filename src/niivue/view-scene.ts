@@ -139,39 +139,58 @@ export function createSceneSection(deps: SceneSectionDeps) {
       return bookmark;
     }
 
-    deps.stopCinePlayback();
+    let prevBookmark: NiivueSceneBookmark | undefined;
     try {
-      if (state.disposed || !state.ready) return bookmark;
-      if (resolvedVols.length || nv.volumes.length) {
+      const candidate = exportSceneBookmark();
+      if (
+        candidate.volumes.length === nv.volumes.length &&
+        (candidate.meshes?.length ?? 0) === nv.meshes.length
+      ) {
+        prevBookmark = candidate;
+      }
+    } catch {
+      // Current scene has non-workspace layers or is empty; cannot snapshot for rollback.
+      prevBookmark = undefined;
+    }
+    const prevSelectedLayer = state.selectedLayer;
+    const prevSelectedMesh = state.selectedMesh;
+
+    const applyResolvedScene = async (
+      targetBookmark: NiivueSceneBookmark,
+      vols: Awaited<ReturnType<typeof layerResolver.resolveLayersBatch>>,
+      meshes: Awaited<ReturnType<typeof layerResolver.resolveLayersBatch>>,
+    ) => {
+      if (state.disposed || !state.ready) return;
+      if (vols.length || nv.volumes.length) {
         await nv.loadVolumes(
-          resolvedVols.map((r, idx) => ({
+          vols.map((r, idx) => ({
             url: r.url,
             name: r.name,
-            colormap: bookmark.volumes[idx].colormap ?? (idx === 0 ? "gray" : "hot"),
-            opacity: bookmark.volumes[idx].opacity ?? (idx === 0 ? 1 : 0.65),
-            ...(bookmark.volumes[idx].cal_min !== undefined ? { cal_min: bookmark.volumes[idx].cal_min } : {}),
-            ...(bookmark.volumes[idx].cal_max !== undefined ? { cal_max: bookmark.volumes[idx].cal_max } : {}),
-            ...(bookmark.volumes[idx].colormapNegative ? { colormapNegative: bookmark.volumes[idx].colormapNegative } : {}),
+            colormap: targetBookmark.volumes[idx].colormap ?? (idx === 0 ? "gray" : "hot"),
+            opacity: targetBookmark.volumes[idx].opacity ?? (idx === 0 ? 1 : 0.65),
+            ...(targetBookmark.volumes[idx].cal_min !== undefined ? { cal_min: targetBookmark.volumes[idx].cal_min } : {}),
+            ...(targetBookmark.volumes[idx].cal_max !== undefined ? { cal_max: targetBookmark.volumes[idx].cal_max } : {}),
+            ...(targetBookmark.volumes[idx].colormapNegative ? { colormapNegative: targetBookmark.volumes[idx].colormapNegative } : {}),
           })),
         );
       }
-      if (state.disposed || !state.ready) return bookmark;
+      if (state.disposed || !state.ready) return;
       state.volumeWorkspacePaths.clear();
       state.volumeXformCode.clear();
       state.volumeRawHeader.clear();
       let hasNegOverride = false;
-      for (let idx = 0; idx < resolvedVols.length; idx++) {
+      for (let idx = 0; idx < vols.length; idx++) {
         const vol = nv.volumes[idx];
         if (vol) {
-          state.volumeWorkspacePaths.set(vol.id, bookmark.volumes[idx].path);
+          state.volumeWorkspacePaths.set(vol.id, targetBookmark.volumes[idx].path);
           recordVolumeMetadata(
             state,
             vol as unknown as { id: string; name?: string; hdr?: { scl_slope?: number; scl_inter?: number } },
-            resolvedVols[idx],
+            vols[idx],
           );
           // Pinned NiiVue's loadVolumes forwards colormapNegative but drops cal_minNeg/cal_maxNeg;
           // apply them explicitly on the loaded volume and refresh GL once.
-          const layerSpec = bookmark.volumes[idx];
+          const layerSpec = targetBookmark.volumes[idx];
           const negVol = vol as unknown as { colormapNegative?: string; cal_minNeg?: number; cal_maxNeg?: number };
           if (layerSpec.colormapNegative) {
             negVol.colormapNegative = layerSpec.colormapNegative;
@@ -189,27 +208,61 @@ export function createSceneSection(deps: SceneSectionDeps) {
       }
       state.meshWorkspacePaths.clear();
       state.meshShaderNames.clear();
-      if (resolvedMeshes.length) {
-        if (state.disposed || !state.ready) return bookmark;
+      if (meshes.length) {
+        if (state.disposed || !state.ready) return;
         await nv.loadMeshes(
-          resolvedMeshes.map((r, idx) => ({
+          meshes.map((r, idx) => ({
             url: r.url,
             name: r.name,
-            ...(bookmark.meshes![idx].opacity !== undefined ? { opacity: bookmark.meshes![idx].opacity } : {}),
+            ...(targetBookmark.meshes![idx].opacity !== undefined ? { opacity: targetBookmark.meshes![idx].opacity } : {}),
           })),
         );
-        if (state.disposed || !state.ready) return bookmark;
-        for (let idx = 0; idx < resolvedMeshes.length; idx++) {
+        if (state.disposed || !state.ready) return;
+        for (let idx = 0; idx < meshes.length; idx++) {
           const m = nv.meshes[idx];
           if (m) {
-            state.meshWorkspacePaths.set(m.id, bookmark.meshes![idx].path);
-            deps.applyMeshBookmarkSettings?.(idx, bookmark.meshes![idx]);
+            state.meshWorkspacePaths.set(m.id, targetBookmark.meshes![idx].path);
+            deps.applyMeshBookmarkSettings?.(idx, targetBookmark.meshes![idx]);
           }
         }
       } else if (nv.meshes.length) {
-        if (state.disposed || !state.ready) return bookmark;
+        if (state.disposed || !state.ready) return;
         await nv.loadMeshes([]);
       }
+    };
+
+    deps.stopCinePlayback();
+    try {
+      await applyResolvedScene(bookmark, resolvedVols, resolvedMeshes);
+    } catch (loadErr) {
+      // If decoding a volume or mesh failed mid-transition, attempt to restore the prior
+      // workspace-backed scene and always re-sync UI controls with actual NiiVue state.
+      if (prevBookmark && !state.disposed && state.ready) {
+        let rbVols: Awaited<ReturnType<typeof layerResolver.resolveLayersBatch>> = [];
+        let rbMeshes: Awaited<ReturnType<typeof layerResolver.resolveLayersBatch>> = [];
+        try {
+          rbVols = prevBookmark.volumes.length ? await layerResolver.resolveLayersBatch(prevBookmark.volumes) : [];
+          rbMeshes = prevBookmark.meshes?.length ? await layerResolver.resolveLayersBatch(prevBookmark.meshes) : [];
+          await applyResolvedScene(prevBookmark, rbVols, rbMeshes);
+          state.selectedLayer = Math.max(0, Math.min(prevSelectedLayer, nv.volumes.length - 1));
+          state.selectedMesh = Math.max(0, Math.min(prevSelectedMesh, nv.meshes.length - 1));
+        } catch {
+          state.selectedLayer = Math.max(0, nv.volumes.length - 1);
+          state.selectedMesh = Math.max(0, nv.meshes.length - 1);
+        } finally {
+          for (const r of rbVols) if (r.blobUrl) layerResolver.revokeUrl(r.blobUrl);
+          for (const r of rbMeshes) if (r.blobUrl) layerResolver.revokeUrl(r.blobUrl);
+        }
+      } else {
+        state.selectedLayer = Math.max(0, nv.volumes.length - 1);
+        state.selectedMesh = Math.max(0, nv.meshes.length - 1);
+      }
+      if (!state.disposed && state.ready) {
+        deps.syncLayerControls();
+        deps.syncMeshControls?.();
+        deps.emitStateChange();
+      }
+      throw loadErr;
     } finally {
       for (const r of resolvedVols) if (r.blobUrl) layerResolver.revokeUrl(r.blobUrl);
       for (const r of resolvedMeshes) if (r.blobUrl) layerResolver.revokeUrl(r.blobUrl);

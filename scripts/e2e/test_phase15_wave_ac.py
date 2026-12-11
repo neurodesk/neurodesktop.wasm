@@ -221,7 +221,28 @@ def test_40_wave_ac_all_tracks(smoke: SmokeSession, tmp_path: Path) -> None:
             }""",
             timeout=10000,
         )
-        print("  ✓ Track 4B: NiiVue surface shader/opacity + tract fiber controls & .niivue.json persistence verified", flush=True)
+        # Restore saved scene bookmarks via loadSceneBookmark and verify both surface & tract controls round-trip
+        tract_frame.evaluate("async () => window.ndViewer.loadSceneBookmark('surf_demo.niivue.json')")
+        tract_frame.wait_for_function(
+            """() => {
+              const sh = document.querySelector('[data-testid="nv-mesh-shader"]');
+              const op = document.querySelector('[data-testid="nv-mesh-opacity"]');
+              const tc = document.querySelector('[data-testid="nv-tract-controls"]');
+              return sh?.value === "Toon" && Math.abs(Number(op?.value ?? 0) - 0.65) < 0.02 && tc?.hidden === true;
+            }""",
+            timeout=15000,
+        )
+        tract_frame.evaluate("async () => window.ndViewer.loadSceneBookmark('tract_demo.niivue.json')")
+        tract_frame.wait_for_function(
+            """() => {
+              const fc = document.querySelector('[data-testid="nv-fiber-color"]');
+              const fr = document.querySelector('[data-testid="nv-fiber-radius"]');
+              const tc = document.querySelector('[data-testid="nv-tract-controls"]');
+              return tc?.hidden === false && fc?.value === "Local" && Math.abs(Number(fr?.value ?? 0) - 0.8) < 0.02;
+            }""",
+            timeout=15000,
+        )
+        print("  ✓ Track 4B: NiiVue surface shader/opacity + tract fiber controls & .niivue.json save/restore verified", flush=True)
     finally:
         close_context_safely(ctx_jup)
 
@@ -283,7 +304,8 @@ def test_40_wave_ac_all_tracks(smoke: SmokeSession, tmp_path: Path) -> None:
             assert manifest["schemaVersion"] == 1
             assert any(p["container"] == "fsl_arm64_6.0.7_20250101" for p in manifest["pinnedContainers"])
 
-        # Modify one file and delete another, then import with conflict dialog -> Overwrite & Import
+        # Modify one file and delete another:
+        # 1) First click Cancel on conflict dialog -> verify zero writes (modified file intact, deleted file stays absent)
         page.evaluate(
             """async () => {
               const api = window.__neurodeskContainersE2E;
@@ -295,6 +317,24 @@ def test_40_wave_ac_all_tracks(smoke: SmokeSession, tmp_path: Path) -> None:
         ask_dialog = page.locator("dialog.ask[open]").first
         ask_dialog.wait_for(state="visible", timeout=10000)
         assert "conflict" in (ask_dialog.text_content() or "").lower()
+        ask_dialog.get_by_role("button", name="Cancel").click()
+        ask_dialog.wait_for(state="hidden", timeout=10000)
+        after_cancel = page.evaluate(
+            """async () => {
+              const api = window.__neurodeskContainersE2E;
+              const nb = await api.readWorkspaceText("wave_ac.ipynb");
+              let qcExists = true;
+              try { await api.readWorkspaceText("qc_ratings.tsv"); } catch { qcExists = false; }
+              return { nb, qcExists };
+            }"""
+        )
+        assert after_cancel["nb"] == '{"modified":true}', f"Cancel mutated notebook: {after_cancel}"
+        assert after_cancel["qcExists"] is False, f"Cancel unexpectedly wrote non-conflicting file: {after_cancel}"
+
+        # 2) Re-import and choose Overwrite & Import -> verify full restore
+        page.locator("#storage-import-session-input").set_input_files(str(bundle_path))
+        ask_dialog = page.locator("dialog.ask[open]").first
+        ask_dialog.wait_for(state="visible", timeout=10000)
         ask_dialog.get_by_role("button", name="Overwrite & Import").click()
         ask_dialog.wait_for(state="hidden", timeout=10000)
 
@@ -361,6 +401,16 @@ def test_40_wave_ac_all_tracks(smoke: SmokeSession, tmp_path: Path) -> None:
 
         tab1.close()
         tab2.locator("#persist-reload").wait_for(state="visible", timeout=15000)
+        # Click Reload & Take Lock -> verify Tab 2 reloads and actually acquires the OPFS write lock!
+        with tab2.expect_navigation(wait_until="domcontentloaded", timeout=20000):
+            tab2.locator("#persist-reload").click()
+        tab2.wait_for_function("() => Boolean(window.__neurodeskDesktopE2E)", timeout=20000)
+        tab2.locator("#diagnostics > summary").click()
+        tab2.evaluate("() => window.__neurodeskDesktopE2E.waitOpfsReady()")
+        tab2.wait_for_function(
+            "() => (document.querySelector('#persist-status')?.textContent || '').includes('Saving /data')",
+            timeout=15000,
+        )
         print("  ✓ Track 3: Full Desktop /data Space Breakdown delete + OPFS Reload & Take Lock handoff verified", flush=True)
     finally:
         close_context_safely(ctx_desk)

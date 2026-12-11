@@ -4,13 +4,19 @@ export const BROWSER_LOCAL_PROVIDER_NAME = "Neurodesk Local (WebGPU/WASM — Zer
 export const BROWSER_LOCAL_MODELS = [
   "onnx-community/Qwen2.5-0.5B-Instruct",
   "HuggingFaceTB/SmolLM2-360M-Instruct",
-  "onnx-community/Llama-3.2-1B-Instruct-q4f16",
+  "HuggingFaceTB/SmolLM2-135M-Instruct",
 ] as const;
 
 export const BROWSER_LOCAL_MODEL_INFO: Record<string, { contextWindow: number }> = {
   "onnx-community/Qwen2.5-0.5B-Instruct": { contextWindow: 8192 },
   "HuggingFaceTB/SmolLM2-360M-Instruct": { contextWindow: 4096 },
-  "onnx-community/Llama-3.2-1B-Instruct-q4f16": { contextWindow: 8192 },
+  "HuggingFaceTB/SmolLM2-135M-Instruct": { contextWindow: 4096 },
+};
+
+export const BROWSER_LOCAL_MODEL_DTYPES: Record<string, { webgpu: string; wasm: string }> = {
+  "onnx-community/Qwen2.5-0.5B-Instruct": { webgpu: "q4f16", wasm: "q4" },
+  "HuggingFaceTB/SmolLM2-360M-Instruct": { webgpu: "q4f16", wasm: "q4" },
+  "HuggingFaceTB/SmolLM2-135M-Instruct": { webgpu: "q4f16", wasm: "q4" },
 };
 
 export interface LocalChatMessage {
@@ -122,7 +128,22 @@ function isLoopbackHost(): boolean {
   return location.hostname === "127.0.0.1" || location.hostname === "localhost";
 }
 
-interface TransformersModuleLike {
+export interface InterruptableStoppingCriteriaLike {
+  interrupted?: boolean;
+  interrupt(): void;
+  reset?(): void;
+}
+
+export interface TransformersPipelineLike {
+  (
+    messages: LocalChatMessage[],
+    opts?: Record<string, unknown>,
+  ): Promise<Array<{ generated_text?: unknown }>>;
+  tokenizer?: unknown;
+  dispose?: () => Promise<void> | void;
+}
+
+export interface TransformersModuleLike {
   env: {
     allowLocalModels: boolean;
     useBrowserCache: boolean;
@@ -138,30 +159,22 @@ interface TransformersModuleLike {
     task: string,
     model: string,
     opts?: Record<string, unknown>,
-  ) => Promise<
-    ((
-      messages: LocalChatMessage[],
-      opts?: Record<string, unknown>,
-    ) => Promise<Array<{ generated_text?: unknown }>>) & {
-      tokenizer?: unknown;
-    }
-  >;
+  ) => Promise<TransformersPipelineLike>;
   TextStreamer?: new (
     tokenizer: unknown,
     opts?: { skip_prompt?: boolean; skip_special_tokens?: boolean; callback_function?: (text: string) => void },
   ) => unknown;
+  InterruptableStoppingCriteria?: new () => InterruptableStoppingCriteriaLike;
 }
 
 interface CachedPipelineEntry {
   key: string;
   device: "webgpu" | "wasm";
-  pipe: Awaited<ReturnType<TransformersModuleLike["pipeline"]>>;
+  pipe: TransformersPipelineLike;
   transformers: TransformersModuleLike;
 }
 
 let cachedTransformersPromise: Promise<TransformersModuleLike> | undefined;
-let cachedPipeline: CachedPipelineEntry | undefined;
-let loadingPipeline: Promise<CachedPipelineEntry> | undefined;
 
 async function loadSelfHostedTransformers(baseHref?: string): Promise<TransformersModuleLike> {
   if (!cachedTransformersPromise) {
@@ -197,86 +210,202 @@ async function hasUsableWebGpu(): Promise<boolean> {
   }
 }
 
-async function ensureLocalPipeline(modelId: string, baseHref?: string): Promise<CachedPipelineEntry> {
-  if (cachedPipeline && cachedPipeline.key === modelId) return cachedPipeline;
-  if (loadingPipeline) {
-    const current = await loadingPipeline;
-    if (current.key === modelId) return current;
-  }
-  loadingPipeline = (async () => {
-    const transformers = await loadSelfHostedTransformers(baseHref);
-    const tryWebGpu = await hasUsableWebGpu();
-    if (tryWebGpu) {
-      try {
+export interface TransformersRunnerDeps {
+  loadTransformers: () => Promise<TransformersModuleLike>;
+  hasWebGpu?: () => Promise<boolean>;
+}
+
+/**
+ * Creates a serialized, abort-aware Transformers.js local generator runner:
+ * - Serializes ONNX pipeline execution so concurrent prompts never race on the same session.
+ * - Deduplicates concurrent loads per `modelId` and disposes evicted pipelines after use.
+ * - Connects `req.abortSignal` to Transformers.js `InterruptableStoppingCriteria` for true mid-stream cancellation.
+ */
+export function createTransformersLocalRunner(deps: TransformersRunnerDeps): LocalGenerateFn {
+  let cachedPipeline: CachedPipelineEntry | undefined;
+  const loadingPipelines = new Map<string, Promise<CachedPipelineEntry>>();
+  let inferenceQueue: Promise<void> = Promise.resolve();
+
+  const ensureLocalPipeline = async (modelId: string): Promise<CachedPipelineEntry> => {
+    if (cachedPipeline && cachedPipeline.key === modelId) return cachedPipeline;
+    const inflight = loadingPipelines.get(modelId);
+    if (inflight) return inflight;
+
+    const loadPromise = (async () => {
+      const transformers = await deps.loadTransformers();
+      const dtypes = BROWSER_LOCAL_MODEL_DTYPES[modelId] ?? { webgpu: "q4f16", wasm: "q4" };
+      const tryWebGpu = await (deps.hasWebGpu ?? hasUsableWebGpu)();
+      let next: CachedPipelineEntry | undefined;
+      if (tryWebGpu) {
+        try {
+          const pipe = await transformers.pipeline("text-generation", modelId, {
+            device: "webgpu",
+            dtype: dtypes.webgpu,
+          });
+          next = { key: modelId, device: "webgpu", pipe, transformers };
+        } catch {
+          // Fall back to WASM below
+        }
+      }
+      if (!next) {
         const pipe = await transformers.pipeline("text-generation", modelId, {
-          device: "webgpu",
-          dtype: "q4f16",
+          device: "wasm",
+          dtype: dtypes.wasm,
         });
-        cachedPipeline = { key: modelId, device: "webgpu", pipe, transformers };
-        return cachedPipeline;
-      } catch {
-        // Fall back to WASM below
+        next = { key: modelId, device: "wasm", pipe, transformers };
+      }
+      const prev = cachedPipeline;
+      cachedPipeline = next;
+      if (prev && prev !== next) {
+        try {
+          await prev.pipe.dispose?.();
+        } catch {
+          // Best-effort GPU/WASM session cleanup
+        }
+      }
+      return next;
+    })();
+
+    loadingPipelines.set(modelId, loadPromise);
+    try {
+      return await loadPromise;
+    } finally {
+      if (loadingPipelines.get(modelId) === loadPromise) {
+        loadingPipelines.delete(modelId);
       }
     }
-    const pipe = await transformers.pipeline("text-generation", modelId, {
-      device: "wasm",
-      dtype: "q4",
+  };
+
+  const executeOnce = async (req: LocalGenerateRequest): Promise<LocalGenerateResult> => {
+    if (req.abortSignal?.aborted) throw makeAbortError(req.abortSignal);
+    const { pipe, device, transformers } = await ensureLocalPipeline(req.modelId);
+    if (req.abortSignal?.aborted) throw makeAbortError(req.abortSignal);
+
+    const stoppingCriteria = transformers.InterruptableStoppingCriteria
+      ? new transformers.InterruptableStoppingCriteria()
+      : undefined;
+    const onAbort = () => {
+      stoppingCriteria?.interrupt();
+    };
+    if (req.abortSignal) {
+      if (req.abortSignal.aborted) {
+        onAbort();
+        throw makeAbortError(req.abortSignal);
+      }
+      req.abortSignal.addEventListener("abort", onAbort, { once: true });
+    }
+
+    let streamed = "";
+    const streamer =
+      req.onToken && transformers.TextStreamer && pipe.tokenizer
+        ? new transformers.TextStreamer(pipe.tokenizer, {
+            skip_prompt: true,
+            skip_special_tokens: true,
+            callback_function: (delta: string) => {
+              if (req.abortSignal?.aborted) {
+                stoppingCriteria?.interrupt();
+                return;
+              }
+              if (delta) {
+                streamed += delta;
+                req.onToken?.(delta);
+              }
+            },
+          })
+        : undefined;
+
+    const maxNewTokens = Math.max(16, Math.min(2048, req.maxOutputTokens ?? 512));
+    const temperature = req.temperature ?? 0.4;
+    let output: Array<{ generated_text?: unknown }>;
+    try {
+      output = await pipe(req.messages, {
+        max_new_tokens: maxNewTokens,
+        do_sample: temperature > 0.05,
+        ...(temperature > 0.05 ? { temperature } : {}),
+        ...(streamer ? { streamer } : {}),
+        ...(stoppingCriteria ? { stopping_criteria: [stoppingCriteria] } : {}),
+      });
+    } finally {
+      req.abortSignal?.removeEventListener("abort", onAbort);
+    }
+    if (req.abortSignal?.aborted) throw makeAbortError(req.abortSignal);
+
+    const first = output?.[0]?.generated_text;
+    let text = streamed;
+    if (!text) {
+      if (typeof first === "string") {
+        text = first;
+      } else if (Array.isArray(first)) {
+        const lastMsg = first[first.length - 1] as { content?: unknown } | undefined;
+        text = typeof lastMsg?.content === "string" ? lastMsg.content : "";
+      }
+      if (text && req.onToken) req.onToken(text);
+    }
+    return { text, device };
+  };
+
+  return (req: LocalGenerateRequest): Promise<LocalGenerateResult> => {
+    if (req.abortSignal?.aborted) {
+      return Promise.reject(makeAbortError(req.abortSignal));
+    }
+    let abortedEarly = false;
+    const prevTurn = inferenceQueue;
+    let releaseTurn!: () => void;
+    inferenceQueue = new Promise<void>((resolve) => {
+      releaseTurn = resolve;
     });
-    cachedPipeline = { key: modelId, device: "wasm", pipe, transformers };
-    return cachedPipeline;
-  })();
-  try {
-    return await loadingPipeline;
-  } finally {
-    loadingPipeline = undefined;
-  }
+    const runPromise = (async () => {
+      try {
+        await prevTurn;
+        if (abortedEarly || req.abortSignal?.aborted) {
+          throw makeAbortError(req.abortSignal);
+        }
+        return await executeOnce(req);
+      } finally {
+        releaseTurn();
+      }
+    })();
+    if (!req.abortSignal) return runPromise;
+    return new Promise<LocalGenerateResult>((resolve, reject) => {
+      const signal = req.abortSignal!;
+      const onAbort = () => {
+        abortedEarly = true;
+        reject(makeAbortError(signal));
+      };
+      if (signal.aborted) {
+        onAbort();
+        return;
+      }
+      signal.addEventListener("abort", onAbort, { once: true });
+      runPromise.then(
+        (res) => {
+          signal.removeEventListener("abort", onAbort);
+          resolve(res);
+        },
+        (err) => {
+          signal.removeEventListener("abort", onAbort);
+          reject(err);
+        },
+      );
+    });
+  };
 }
+
+let defaultRunner: LocalGenerateFn | undefined;
+let defaultRunnerBaseHref: string | undefined;
 
 async function runTransformersLocalGenerate(
   req: LocalGenerateRequest,
   baseHref?: string,
 ): Promise<LocalGenerateResult> {
-  if (req.abortSignal?.aborted) throw makeAbortError(req.abortSignal);
-  const { pipe, device, transformers } = await ensureLocalPipeline(req.modelId, baseHref);
-  if (req.abortSignal?.aborted) throw makeAbortError(req.abortSignal);
-
-  let streamed = "";
-  const streamer =
-    req.onToken && transformers.TextStreamer && pipe.tokenizer
-      ? new transformers.TextStreamer(pipe.tokenizer, {
-          skip_prompt: true,
-          skip_special_tokens: true,
-          callback_function: (delta: string) => {
-            if (!req.abortSignal?.aborted && delta) {
-              streamed += delta;
-              req.onToken?.(delta);
-            }
-          },
-        })
-      : undefined;
-
-  const maxNewTokens = Math.max(16, Math.min(2048, req.maxOutputTokens ?? 512));
-  const temperature = req.temperature ?? 0.4;
-  const output = await pipe(req.messages, {
-    max_new_tokens: maxNewTokens,
-    do_sample: temperature > 0.05,
-    ...(temperature > 0.05 ? { temperature } : {}),
-    ...(streamer ? { streamer } : {}),
-  });
-  if (req.abortSignal?.aborted) throw makeAbortError(req.abortSignal);
-
-  const first = output?.[0]?.generated_text;
-  let text = streamed;
-  if (!text) {
-    if (typeof first === "string") {
-      text = first;
-    } else if (Array.isArray(first)) {
-      const lastMsg = first[first.length - 1] as { content?: unknown } | undefined;
-      text = typeof lastMsg?.content === "string" ? lastMsg.content : "";
-    }
-    if (text && req.onToken) req.onToken(text);
+  if (!defaultRunner || defaultRunnerBaseHref !== baseHref) {
+    defaultRunnerBaseHref = baseHref;
+    defaultRunner = createTransformersLocalRunner({
+      loadTransformers: () => loadSelfHostedTransformers(baseHref),
+      hasWebGpu: hasUsableWebGpu,
+    });
   }
-  return { text, device };
+  return defaultRunner(req);
 }
 
 function resolveRuntimeGenerator(options: BrowserLocalModelOptions): LocalGenerateFn {
@@ -364,12 +493,21 @@ export function createBrowserLocalLanguageModel(
       }
       const messages = extractPromptMessages(callOptions.prompt);
       let cancelled = false;
+      const streamAbort = new AbortController();
+      const forwardAbort = () => {
+        if (!streamAbort.signal.aborted) {
+          streamAbort.abort(makeAbortError(callOptions.abortSignal));
+        }
+      };
+      if (callOptions.abortSignal) {
+        callOptions.abortSignal.addEventListener("abort", forwardAbort, { once: true });
+      }
       const stream = new ReadableStream({
         async start(controller) {
           let startedText = false;
           let accumulated = "";
           const emitDelta = (delta: string) => {
-            if (cancelled || callOptions.abortSignal?.aborted || !delta) return;
+            if (cancelled || streamAbort.signal.aborted || !delta) return;
             if (!startedText) {
               controller.enqueue({ type: "text-start", id: "0" });
               startedText = true;
@@ -384,11 +522,13 @@ export function createBrowserLocalLanguageModel(
               messages,
               maxOutputTokens: callOptions.maxOutputTokens,
               temperature: callOptions.temperature,
-              abortSignal: callOptions.abortSignal,
+              abortSignal: streamAbort.signal,
               onToken: emitDelta,
             });
-            if (cancelled || callOptions.abortSignal?.aborted) {
-              controller.error(makeAbortError(callOptions.abortSignal));
+            if (cancelled || streamAbort.signal.aborted) {
+              if (!cancelled) {
+                controller.error(makeAbortError(streamAbort.signal));
+              }
               return;
             }
             if (!accumulated && res.text) {
@@ -409,10 +549,16 @@ export function createBrowserLocalLanguageModel(
             if (!cancelled) {
               controller.error(err);
             }
+          } finally {
+            callOptions.abortSignal?.removeEventListener("abort", forwardAbort);
           }
         },
         cancel() {
           cancelled = true;
+          callOptions.abortSignal?.removeEventListener("abort", forwardAbort);
+          if (!streamAbort.signal.aborted) {
+            streamAbort.abort(makeAbortError());
+          }
         },
       });
 

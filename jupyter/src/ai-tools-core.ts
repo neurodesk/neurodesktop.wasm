@@ -26,12 +26,18 @@ export interface AiJsonSchema<T = Record<string, unknown>> {
   readonly validate: undefined;
 }
 
+export interface AiToolExecuteOptions {
+  abortSignal?: AbortSignal;
+  toolCallId?: string;
+  messages?: unknown[];
+}
+
 export interface AiToolDefinition<TArgs = Record<string, unknown>> {
   metadata?: Record<string, unknown>;
   description: string;
   inputSchema: AiJsonSchema<TArgs>;
   needsApproval?: boolean;
-  execute: (args: TArgs) => Promise<unknown>;
+  execute: (args: TArgs, options?: AiToolExecuteOptions) => Promise<unknown>;
 }
 
 /**
@@ -627,6 +633,117 @@ export const NEURODESK_AI_SKILL: AiSkillDefinitionInput = {
   ].join("\n"),
 };
 
+const MAX_BIDS_SIDECAR_CHARS = 4096;
+
+/**
+ * Extracts repetition time (TR) in seconds from a NIfTI-1 or NIfTI-2 header,
+ * honoring `xyzt_units` temporal bits (`xyzt_units & 0x38`):
+ * - `8`  (NIFTI_UNITS_SEC)  -> seconds
+ * - `16` (NIFTI_UNITS_MSEC) -> milliseconds / 1000
+ * - `24` (NIFTI_UNITS_USEC) -> microseconds / 1e6
+ * Unknown (`0`) or non-temporal units (Hz/ppm/rad/s) return `undefined` so
+ * unscaled raw `pixdim[4]` values are never misreported as seconds.
+ */
+export function extractNiftiTrSec(
+  headBytes: Uint8Array,
+  version: 1 | 2,
+  littleEndian: boolean,
+  nt: number,
+): number | undefined {
+  if (nt <= 1) return undefined;
+  const dv = new DataView(headBytes.buffer, headBytes.byteOffset, headBytes.byteLength);
+  let rawTr: number;
+  let xyztUnits: number;
+  if (version === 1) {
+    if (headBytes.byteLength < 124) return undefined;
+    rawTr = dv.getFloat32(92, littleEndian);
+    xyztUnits = dv.getUint8(123);
+  } else {
+    if (headBytes.byteLength < 504) return undefined;
+    rawTr = dv.getFloat64(136, littleEndian);
+    xyztUnits = dv.getInt32(500, littleEndian);
+  }
+  if (!Number.isFinite(rawTr) || rawTr <= 0) return undefined;
+  const timeUnits = xyztUnits & 0x38;
+  if (timeUnits === 8) return rawTr;
+  if (timeUnits === 16) return rawTr / 1000;
+  if (timeUnits === 24) return rawTr / 1_000_000;
+  return undefined;
+}
+
+function summarizeBidsSidecar(
+  raw: Record<string, unknown>,
+  maxChars: number = MAX_BIDS_SIDECAR_CHARS,
+): { sidecar: Record<string, unknown>; truncated: boolean } {
+  const full = JSON.stringify(raw);
+  if (full.length <= maxChars) {
+    return { sidecar: raw, truncated: false };
+  }
+  const out: Record<string, unknown> = {};
+  let used = 2;
+  for (const [k, v] of Object.entries(raw)) {
+    const entryJson = `${JSON.stringify(k)}:${JSON.stringify(v)},`;
+    if (used + entryJson.length <= maxChars) {
+      out[k] = v;
+      used += entryJson.length;
+    } else if (Array.isArray(v)) {
+      const placeholder = `[array(${v.length}) omitted]`;
+      const pJson = `${JSON.stringify(k)}:${JSON.stringify(placeholder)},`;
+      if (used + pJson.length <= maxChars) {
+        out[k] = placeholder;
+        used += pJson.length;
+      }
+    }
+  }
+  return { sidecar: out, truncated: true };
+}
+
+function validateBoutiquesPaths(
+  descriptor: BridgeToolDescriptor,
+  values: Record<string, BridgeToolValue>,
+  bridge: NeurodeskBridge,
+  options: { stepPrefix?: string; boundInputIds?: ReadonlySet<string> } = {},
+): string | null {
+  const prefix = options.stepPrefix ? `${options.stepPrefix} ` : "";
+  const bound = options.boundInputIds;
+  for (const inp of descriptor.inputs) {
+    if (inp.type !== "File" && !inp.output) continue;
+    if (bound?.has(inp.id)) continue;
+    const val = values[inp.id];
+    const paths = typeof val === "string" ? [val] : Array.isArray(val) ? val : [];
+    for (const p of paths) {
+      if (typeof p !== "string" || !p.trim()) continue;
+      const clean = sanitizeWorkspaceRelPath(p);
+      if (!clean) {
+        return `${prefix}Input "${inp.id}" has unsafe path "${p}" (must be relative to /data).`;
+      }
+      if (inp.output && bridge.isReadOnly(clean)) {
+        const redir = bridge.outputPathFor(clean);
+        return `${prefix}Output "${inp.id}" targets read-only mount "${clean}". Redirect to "${redir.path}".`;
+      }
+    }
+  }
+
+  // `dcm2niix` writes NIfTI outputs beside `input` whenever `outdir` is omitted/empty
+  // (see `src/container/wasm.ts`). Reject when that implicit destination is read-only.
+  const canonicalId = (descriptor.id ?? descriptor.name).toLowerCase();
+  if (canonicalId === "dcm2niix" && !bound?.has("outdir")) {
+    const rawOutdir = values.outdir;
+    const hasExplicitOutdir = typeof rawOutdir === "string" && rawOutdir.trim().length > 0;
+    if (!hasExplicitOutdir && !bound?.has("input")) {
+      const rawInput = values.input;
+      if (typeof rawInput === "string" && rawInput.trim()) {
+        const cleanInput = sanitizeWorkspaceRelPath(rawInput);
+        if (cleanInput && bridge.isReadOnly(cleanInput)) {
+          const redir = bridge.outputPathFor(cleanInput);
+          return `${prefix}dcm2niix without an explicit "outdir" writes beside read-only input "${cleanInput}". Specify a writable "outdir" such as "${redir.path}".`;
+        }
+      }
+    }
+  }
+  return null;
+}
+
 export interface NeurodeskAiToolDeps {
   getBridge: () => NeurodeskBridge;
   executeCommand: (id: string, args?: Record<string, string | number | boolean | null>) => Promise<unknown>;
@@ -1153,17 +1270,7 @@ export function createNeurodeskAiTools(
               import("./dwi-core.ts"),
             ]);
             const hdr = parseNiftiHeader(headBytes);
-            let trSec: number | undefined;
-            if (hdr.nt > 1) {
-              const dv = new DataView(headBytes.buffer, headBytes.byteOffset, headBytes.byteLength);
-              const rawTr =
-                hdr.version === 1 && headBytes.byteLength >= 96
-                  ? dv.getFloat32(92, hdr.littleEndian)
-                  : hdr.version === 2 && headBytes.byteLength >= 144
-                    ? dv.getFloat64(136, hdr.littleEndian)
-                    : Number.NaN;
-              if (Number.isFinite(rawTr) && rawTr > 0) trSec = rawTr;
-            }
+            const trSec = extractNiftiTrSec(headBytes, hdr.version, hdr.littleEndian, hdr.nt);
 
             const xformSpace =
               hdr.xformCode === 4
@@ -1178,15 +1285,18 @@ export function createNeurodeskAiTools(
                         ? "Template"
                         : "Unknown";
 
-            // Optional sibling BIDS JSON sidecar (<= 256 KiB)
+            // Optional sibling BIDS JSON sidecar (<= 256 KiB on disk, bounded summary returned to LLM)
             let bidsSidecar: Record<string, unknown> | undefined;
+            let bidsSidecarTruncated = false;
             const jsonPath = relPath.replace(/\.nii(\.gz)?$/i, ".json");
             const jsonStat = await bridge.stat(jsonPath).catch(() => undefined);
             if (jsonStat && !jsonStat.dir && jsonStat.size > 0 && jsonStat.size <= 256 * 1024) {
               try {
                 const parsed = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(await bridge.read(jsonPath)));
                 if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-                  bidsSidecar = parsed as Record<string, unknown>;
+                  const summarized = summarizeBidsSidecar(parsed as Record<string, unknown>);
+                  bidsSidecar = summarized.sidecar;
+                  bidsSidecarTruncated = summarized.truncated;
                 }
               } catch {
                 // Ignore invalid optional sidecar
@@ -1248,6 +1358,7 @@ export function createNeurodeskAiTools(
               affine: hdr.affine,
               ...(hdr.qformSformDiscrepancy ? { affineDiscrepancy: hdr.qformSformDiscrepancy } : {}),
               ...(bidsSidecar ? { bidsSidecar } : {}),
+              ...(bidsSidecarTruncated ? { bidsSidecarTruncated: true } : {}),
               ...(dwiSummary ? { dwi: dwiSummary } : {}),
             };
           } catch (error) {
@@ -1358,13 +1469,16 @@ export function createNeurodeskAiTools(
 
             // Optional sibling BIDS .json sidecar
             let bidsSidecar: Record<string, unknown> | undefined;
+            let bidsSidecarTruncated = false;
             const jsonPath = relPath.replace(/\.(edf|bdf|vhdr)$/i, ".json");
             const jsonStat = await bridge.stat(jsonPath).catch(() => undefined);
             if (jsonStat && !jsonStat.dir && jsonStat.size > 0 && jsonStat.size <= 256 * 1024) {
               try {
                 const parsed = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(await bridge.read(jsonPath)));
                 if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-                  bidsSidecar = parsed as Record<string, unknown>;
+                  const summarized = summarizeBidsSidecar(parsed as Record<string, unknown>);
+                  bidsSidecar = summarized.sidecar;
+                  bidsSidecarTruncated = summarized.truncated;
                 }
               } catch {
                 // Ignore malformed optional sidecar
@@ -1389,6 +1503,7 @@ export function createNeurodeskAiTools(
               ...(bidsChannels ? { bidsChannels } : {}),
               ...(bidsEvents ? { bidsEvents } : {}),
               ...(bidsSidecar ? { bidsSidecar } : {}),
+              ...(bidsSidecarTruncated ? { bidsSidecarTruncated: true } : {}),
             };
           } catch (error) {
             return { success: false, error: errorMessage(error) };
@@ -1510,28 +1625,39 @@ export function createNeurodeskAiTools(
             });
             const validated = schemaMod.parseAndValidatePipelineDraft(draftRaw, byId);
 
-            // Ensure any File input paths do not escape `/data` and output file inputs do not target RO mounts.
+            // Validate File inputs, all output inputs (including String outputs like niimath.output
+            // and dcm2niix.outdir), dcm2niix implicit destinations, and resolved output templates.
             for (const step of validated.steps) {
               const desc = byId.get(step.descriptorId);
               if (!desc) continue;
-              for (const inp of desc.inputs) {
-                if (inp.type !== "File") continue;
-                const val = step.values[inp.id];
-                const paths = typeof val === "string" ? [val] : Array.isArray(val) ? val : [];
-                for (const p of paths) {
-                  if (typeof p !== "string" || !p.trim()) continue;
-                  const clean = sanitizeWorkspaceRelPath(p);
+              const boundIds = new Set(Object.keys(step.bindings ?? {}));
+              const pathErr = validateBoutiquesPaths(desc, step.values, bridge, {
+                stepPrefix: `Step "${step.stepId}"`,
+                boundInputIds: boundIds,
+              });
+              if (pathErr) {
+                return { success: false, error: pathErr };
+              }
+              const canonicalId = desc.id ?? desc.name;
+              if (boundIds.size === 0 && typeof bridge.buildToolArgv === "function") {
+                bridge.buildToolArgv(canonicalId, step.values);
+              }
+              if (typeof bridge.resolveToolOutputs === "function") {
+                const resolved = bridge.resolveToolOutputs(canonicalId, step.values);
+                for (const out of resolved) {
+                  if (out.kind === "stdout" || !out.path || out.path.includes("[")) continue;
+                  const clean = sanitizeWorkspaceRelPath(out.path);
                   if (!clean) {
                     return {
                       success: false,
-                      error: `Step "${step.stepId}" input "${inp.id}" has unsafe path "${p}" (must be relative to /data).`,
+                      error: `Step "${step.stepId}" resolved output "${out.path}" escapes /data.`,
                     };
                   }
-                  if (inp.output && bridge.isReadOnly(clean)) {
+                  if (bridge.isReadOnly(clean)) {
                     const redir = bridge.outputPathFor(clean);
                     return {
                       success: false,
-                      error: `Step "${step.stepId}" output "${inp.id}" targets read-only mount "${clean}". Redirect to "${redir.path}".`,
+                      error: `Step "${step.stepId}" resolved output "${clean}" targets read-only mount. Redirect to "${redir.path}".`,
                     };
                   }
                 }
@@ -1577,8 +1703,11 @@ export function createNeurodeskAiTools(
           },
           required: ["descriptorId", "values"],
         }),
-        execute: async (args) => {
+        execute: async (args, options) => {
           try {
+            if (options?.abortSignal?.aborted) {
+              return { success: false, cancelled: true, error: "Tool run aborted before launch." };
+            }
             const rawId = typeof args?.descriptorId === "string" ? args.descriptorId.trim() : "";
             if (!rawId) {
               return { success: false, error: "Provide a non-empty Boutiques `descriptorId`." };
@@ -1599,28 +1728,10 @@ export function createNeurodeskAiTools(
               };
             }
 
-            // Validate workspace File paths & block outputs targeting read-only local mounts.
-            for (const inp of descriptor.inputs) {
-              if (inp.type !== "File") continue;
-              const val = args.values[inp.id];
-              const paths = typeof val === "string" ? [val] : Array.isArray(val) ? val : [];
-              for (const p of paths) {
-                if (typeof p !== "string" || !p.trim()) continue;
-                const clean = sanitizeWorkspaceRelPath(p);
-                if (!clean) {
-                  return {
-                    success: false,
-                    error: `Input "${inp.id}" has unsafe path "${p}" (must be relative to /data).`,
-                  };
-                }
-                if (inp.output && bridge.isReadOnly(clean)) {
-                  const redir = bridge.outputPathFor(clean);
-                  return {
-                    success: false,
-                    error: `Output "${inp.id}" targets read-only mount "${clean}". Write to "${redir.path}" instead.`,
-                  };
-                }
-              }
+            // Validate File inputs, all output inputs (File + String), and implicit destinations.
+            const pathErr = validateBoutiquesPaths(descriptor, args.values, bridge);
+            if (pathErr) {
+              return { success: false, error: pathErr };
             }
 
             const canonicalId = descriptor.id ?? descriptor.name;
@@ -1628,8 +1739,15 @@ export function createNeurodeskAiTools(
 
             const resolvedOutputs = bridge.resolveToolOutputs(canonicalId, args.values);
             for (const out of resolvedOutputs) {
+              if (out.kind === "stdout") continue;
               const clean = sanitizeWorkspaceRelPath(out.path);
-              if (clean && bridge.isReadOnly(clean)) {
+              if (!clean) {
+                return {
+                  success: false,
+                  error: `Resolved output "${out.path}" escapes /data.`,
+                };
+              }
+              if (bridge.isReadOnly(clean)) {
                 const redir = bridge.outputPathFor(clean);
                 return {
                   success: false,
@@ -1638,21 +1756,55 @@ export function createNeurodeskAiTools(
               }
             }
 
+            if (options?.abortSignal?.aborted) {
+              return { success: false, cancelled: true, error: "Tool run aborted before launch." };
+            }
+
             let outputLog = "";
-            const res = await bridge.runToolDescriptor(canonicalId, args.values, (chunk) => {
-              outputLog = (outputLog + chunk).slice(-4000);
-            });
-            return {
-              success: res.exitCode === 0,
-              descriptorId: canonicalId,
-              exitCode: res.exitCode,
-              argv: res.argv,
-              viaWasm: Boolean(res.viaWasm),
-              ...(res.build ? { build: res.build } : {}),
-              outputs: res.outputs,
-              outputTail: outputLog.slice(-2000),
+            let cancelRun: (() => void) | undefined;
+            const onAbort = () => {
+              cancelRun?.();
             };
+            options?.abortSignal?.addEventListener("abort", onAbort, { once: true });
+            try {
+              const res = await bridge.runToolDescriptor(
+                canonicalId,
+                args.values,
+                (chunk) => {
+                  outputLog = (outputLog + chunk).slice(-4000);
+                },
+                (cancel) => {
+                  cancelRun = cancel;
+                  if (options?.abortSignal?.aborted) cancel();
+                },
+              );
+              if (options?.abortSignal?.aborted) {
+                return {
+                  success: false,
+                  cancelled: true,
+                  descriptorId: canonicalId,
+                  exitCode: res.exitCode,
+                  outputTail: outputLog.slice(-2000),
+                  error: "Tool run cancelled.",
+                };
+              }
+              return {
+                success: res.exitCode === 0,
+                descriptorId: canonicalId,
+                exitCode: res.exitCode,
+                argv: res.argv,
+                viaWasm: Boolean(res.viaWasm),
+                ...(res.build ? { build: res.build } : {}),
+                outputs: res.outputs,
+                outputTail: outputLog.slice(-2000),
+              };
+            } finally {
+              options?.abortSignal?.removeEventListener("abort", onAbort);
+            }
           } catch (error) {
+            if (options?.abortSignal?.aborted) {
+              return { success: false, cancelled: true, error: "Tool run cancelled." };
+            }
             return { success: false, error: errorMessage(error) };
           }
         },

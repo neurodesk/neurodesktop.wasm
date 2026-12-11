@@ -63,6 +63,13 @@ export class Workspace {
     return folder ? [folder, `/${rest.join("/")}`] : [this.memory, `/${clean}`];
   }
 
+  /** Returns the top-level mounted host folder name if `path` resides inside one, else undefined. */
+  mountedRootFor(path: string): string | undefined {
+    const clean = path.replace(/^\/+/, "");
+    const top = clean.split("/")[0];
+    return top && this.folders.has(top) ? top : undefined;
+  }
+
   /** Returns true when `path` is inside a mounted folder that is currently read-only. */
   isReadOnly(path: string): boolean {
     const clean = path.replace(/^\/+/, "");

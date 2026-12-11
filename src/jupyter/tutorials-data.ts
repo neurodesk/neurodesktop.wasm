@@ -1092,9 +1092,9 @@ print(f"TUTORIAL11_FDR_DONE sig={','.join(sig_rois)}")`),
             "",
             "Neurodesk JupyterLite ships with **Jupyternaut (Jupyter AI Lite)** wired to **11 Neurodesk neuroimaging AI tools** and three privacy tiers:",
             "",
-            "1. **Neurodesk Local (WebGPU/WASM — Zero Egress)**: Runs compact ONNX instruct models (`Qwen2.5-0.5B-Instruct`, `SmolLM2-360M-Instruct`, `Llama-3.2-1B-Instruct`) directly inside your browser via self-hosted Transformers.js + ONNX Runtime Web. **Zero API key, zero prompt egress** — weights cache locally in browser storage (`Storage → Clear ML Cache`).",
-            "2. **Local Ollama**: Connect to `http://localhost:11434` on your own workstation.",
-            "3. **Cloud Providers (OpenAI / Anthropic / Google / OpenRouter)**: Bring your own API key in **AI Settings**.",
+            "1. **Neurodesk Local (WebGPU/WASM — Zero Egress)**: Runs compact ONNX instruct models (`Qwen2.5-0.5B-Instruct`, `SmolLM2-360M-Instruct`, `SmolLM2-135M-Instruct`) directly inside your browser via self-hosted Transformers.js + ONNX Runtime Web. **Zero API key, zero prompt egress** — weights download once from Hugging Face Hub into local browser storage (`Storage → Clear ML Cache`). Intended for zero-egress chat Q&A and code generation (`supportsToolCalling: false`).",
+            "2. **Local Ollama**: Connect to `http://localhost:11434` on your own workstation (supports automatic tool calling across all 11 Neurodesk tools with tool-capable models).",
+            "3. **Cloud Providers (OpenAI / Anthropic / Google / OpenRouter)**: Bring your own API key in **AI Settings** (supports automatic tool calling across all 11 Neurodesk tools).",
             "",
             "All mutating tools (`neurodesk_pin_container`, `neurodesk_create_pipeline`, `neurodesk_run_boutiques_tool`) and mutating JupyterLab commands are **approval-gated by default**.",
           ].join("\n"),
@@ -1104,7 +1104,9 @@ print(f"TUTORIAL11_FDR_DONE sig={','.join(sig_rois)}")`),
           `import gzip, json, os, struct
 import numpy as np
 
-root = "/data/ai_demo_bids"
+# Pyodide mounts Neurodesk's shared /data workspace at /drive; container kernels mount it at /data.
+workspace_root = "/drive" if os.path.isdir("/drive") else "/data"
+root = os.path.join(workspace_root, "ai_demo_bids")
 anat_dir = os.path.join(root, "sub-01", "anat")
 eeg_dir = os.path.join(root, "sub-01", "eeg")
 os.makedirs(anat_dir, exist_ok=True)
@@ -1188,7 +1190,9 @@ print(f"TUTORIAL12_DEMO_DATA_READY t1={t1_path} eeg={eeg_path}")`),
           `import gzip, json, os, struct
 
 # Verify NIfTI header geometry and write a reproducible .neurodesk-pipeline.json + .niivue.json bookmark
-t1_path = "/data/ai_demo_bids/sub-01/anat/sub-01_T1w.nii.gz"
+workspace_root = "/drive" if os.path.isdir("/drive") else "/data"
+root = os.path.join(workspace_root, "ai_demo_bids")
+t1_path = os.path.join(root, "sub-01", "anat", "sub-01_T1w.nii.gz")
 with gzip.open(t1_path, "rb") as f:
     head = f.read(352)
 
@@ -1207,14 +1211,14 @@ pipeline = {
             "descriptorId": "niimath",
             "values": {
                 "input": "ai_demo_bids/sub-01/anat/sub-01_T1w.nii.gz",
-                "smooth": 2,
+                "operations": "-s 2",
                 "output": "derivatives/ai_demo/sub-01_T1w_smooth2mm.nii.gz",
             },
             "bindings": {},
         }
     ],
 }
-pipe_path = "/data/ai_demo_bids/ai_demo_smooth.neurodesk-pipeline.json"
+pipe_path = os.path.join(root, "ai_demo_smooth.neurodesk-pipeline.json")
 with open(pipe_path, "w", encoding="utf-8") as f:
     json.dump(pipeline, f, indent=2)
 
@@ -1224,7 +1228,7 @@ bookmark = {
     "crosshairMM": [0.0, 0.0, 0.0],
     "volumes": [{"path": "ai_demo_bids/sub-01/anat/sub-01_T1w.nii.gz", "colormap": "gray", "opacity": 1.0}],
 }
-bm_path = "/data/ai_demo_bids/sub-01_T1w.niivue.json"
+bm_path = os.path.join(root, "sub-01_T1w.niivue.json")
 with open(bm_path, "w", encoding="utf-8") as f:
     json.dump(bookmark, f, indent=2)
 
@@ -1234,7 +1238,7 @@ print(f"TUTORIAL12_ARTIFACTS_READY dims={dims[1:4]} pixdim={tuple(round(v, 1) fo
           [
             "## Try Jupyternaut Prompts on This Dataset",
             "",
-            "Open the **Jupyternaut** chat sidebar on the left and ask:",
+            "Open the **Jupyternaut** chat sidebar on the left (with a tool-calling provider such as Ollama or Cloud) and ask:",
             "- *\"Inspect `/data/ai_demo_bids/sub-01/anat/sub-01_T1w.nii.gz` and tell me its voxel size, coordinate space, and BIDS TR/TE.\"* (calls `neurodesk_inspect_nifti_header`)",
             "- *\"Inspect `/data/ai_demo_bids/sub-01/eeg/sub-01_task-rest_eeg.edf` and list channels and events.\"* (calls `neurodesk_inspect_eeg_header`)",
             "- *\"Open `ai_demo_bids/sub-01/anat/sub-01_T1w.nii.gz` in NiiVue.\"* (calls `neurodesk_open_in_niivue`)",
