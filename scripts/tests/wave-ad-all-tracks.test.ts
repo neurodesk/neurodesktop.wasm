@@ -1927,6 +1927,229 @@ test("Track 1: installZeroEgressFactoryGuard filters runtime tools and binds app
     false,
     "Remote prompt whose stream ran strictly remotely must remain remote-eligible",
   );
+
+  // Round 15 (Opus P1 / Sol P1 #1): Concurrent interleaved local + remote streams on the SAME manager
+  // MUST keep the local stream's `message_start` attributed as local-only even when the remote iterator
+  // yields right between the local stream's yield and `message_start` emit!
+  const interleaveMap = new Map<string, string>();
+  const interleaveStorage = {
+    get length() { return interleaveMap.size; },
+    key(index: number) { return [...interleaveMap.keys()][index] ?? null; },
+    getItem(k: string) { return interleaveMap.get(k) ?? null; },
+    setItem(k: string, v: string) { interleaveMap.set(k, v); },
+    removeItem(k: string) { interleaveMap.delete(k); },
+  };
+  const interleaveListeners: Array<(ev: { type: string; data?: unknown }) => void> = [];
+  const interleaveReplies: Promise<void>[] = [];
+  let releaseRemoteInterleaveYield!: () => void;
+  const remoteInterleaveGate = new Promise<void>((r) => { releaseRemoteInterleaveYield = r; });
+  let remoteYieldedBetweenLocal!: () => void;
+  const remoteYieldedBetweenLocalP = new Promise<void>((r) => { remoteYieldedBetweenLocal = r; });
+  const interleaveMgr: GuardableAgentManager = {
+    activeProvider: "openai-id",
+    _settingsModel: r6Mgr._settingsModel,
+    _agentConfig: { model: fakeRemoteModel, providerInfo: { id: "openai" }, tools: {} },
+    _agentEvent: { emit(ev) { for (const fn of interleaveListeners) fn(ev); } },
+    _agent: {
+      async stream() {
+        return {
+          stream: (async function* () {
+            await remoteInterleaveGate;
+            yield { type: "text-delta", text: "remote" };
+          })(),
+        };
+      },
+    },
+    _buildRuntimeTools: (o) => ({ ...(o.functionTools ?? {}) }),
+    _rebuildAgent() {
+      const isLoc = this._agentConfig?.providerInfo?.id === BROWSER_LOCAL_PROVIDER_ID;
+      this._agent = {
+        async stream() {
+          return {
+            stream: (async function* () {
+              if (!isLoc) {
+                await remoteInterleaveGate;
+                yield { type: "text-delta", text: "remote" };
+              } else {
+                yield { type: "text-delta", text: "local-phi" };
+              }
+            })(),
+          };
+        },
+      };
+    },
+  };
+  installZeroEgressFactoryGuard(
+    { _agentManagers: [interleaveMgr], createAgent: () => interleaveMgr },
+    { getLocalTool: () => localPinTool },
+  );
+  const interleaveStore = new LocalChatPrivacyStore(interleaveStorage);
+  let ilSeq = 0;
+  const interleaveModel = {
+    name: "interleave.chat",
+    messages: [] as Array<{ id: string; body: string; sender: { bot: boolean } }>,
+    async sendMessage(msg: unknown) {
+      ilSeq += 1;
+      const id = `chat-il-${ilSeq}`;
+      void msg;
+      return id;
+    },
+  };
+  const interleavePersona: GuardablePersona = {
+    model: interleaveModel,
+    _model: interleaveModel,
+    _agent: interleaveMgr,
+    _settingsModel: r6Mgr._settingsModel,
+    async _handleMessageStart() {
+      await this._model!.sendMessage!({ body: "" });
+    },
+  };
+  installZeroEgressPersonaGuard(interleavePersona, interleaveStore);
+  const msgIdToChatId = new Map<string, string>();
+  interleaveListeners.push((ev) => {
+    if (ev.type === "message_start") {
+      const evId = (ev.data as { messageId: string }).messageId;
+      const expectedSeq = ilSeq + 1;
+      msgIdToChatId.set(evId, `chat-il-${expectedSeq}`);
+      interleaveReplies.push(
+        Promise.resolve(interleavePersona._handleMessageStart!(ev as { type: string; data: { messageId: string } })),
+      );
+    }
+  });
+  // Start remote stream first, then rebuild agent to local and start local stream concurrently!
+  const remoteStreamRes = (await interleaveMgr._agent!.stream!({ messages: [{ role: "user", content: "rem" }] })) as {
+    stream: AsyncIterable<{ type: string }>;
+  };
+  interleaveMgr.activeProvider = "local-id";
+  interleaveMgr._agentConfig = { model: realLocalModel, providerInfo: { id: BROWSER_LOCAL_PROVIDER_ID }, tools: {} };
+  interleaveMgr._rebuildAgent!();
+  const localStreamRes = (await interleaveMgr._agent!.stream!({ messages: [{ role: "user", content: "loc" }] })) as {
+    stream: AsyncIterable<{ type: string }>;
+  };
+  await Promise.all([
+    (async () => {
+      for await (const _p of remoteStreamRes.stream) {
+        remoteYieldedBetweenLocal();
+        interleaveMgr._agentEvent!.emit!({ type: "message_start", data: { messageId: "ev-il-remote" } });
+      }
+    })(),
+    (async () => {
+      for await (const _p of localStreamRes.stream) {
+        // Let the remote iterator yield RIGHT between local's yield and local's message_start emit!
+        releaseRemoteInterleaveYield();
+        await remoteYieldedBetweenLocalP;
+        interleaveMgr._agentEvent!.emit!({ type: "message_start", data: { messageId: "ev-il-local" } });
+      }
+    })(),
+  ]);
+  await Promise.all(interleaveReplies);
+  const localIlChatId = msgIdToChatId.get("ev-il-local")!;
+  const interleaveReload = new LocalChatPrivacyStore(interleaveStorage);
+  assert.equal(
+    interleaveReload.isMessageLocalOnly("interleave.chat", { id: localIlChatId }, () => false),
+    true,
+    "Concurrent remote iterator yield between local yield and message_start must NEVER mark local reply as remote",
+  );
+
+  // Round 15 (Sol P2 #2 / Opus P3): Ambiguous identical-body implicit match MUST NOT consume another
+  // persona's local turn, so its subsequent call after switching to remote is STILL blocked!
+  let ambigForwarded: unknown = undefined;
+  let releaseAmbigA!: () => void;
+  let releaseAmbigB!: () => void;
+  const ambigMgr: GuardableAgentManager = {
+    activeProvider: "local-id",
+    _settingsModel: r6Mgr._settingsModel,
+    _agentConfig: { model: realLocalModel, providerInfo: { id: BROWSER_LOCAL_PROVIDER_ID }, tools: {} },
+    _buildRuntimeTools: (o) => ({ ...(o.functionTools ?? {}) }),
+    _rebuildAgent() {},
+    async generateResponse(msg) {
+      if (this._agentConfig?.providerInfo?.id !== BROWSER_LOCAL_PROVIDER_ID) {
+        ambigForwarded = msg;
+      }
+    },
+  };
+  installZeroEgressFactoryGuard(
+    { _agentManagers: [ambigMgr], createAgent: () => ambigMgr },
+    { getLocalTool: () => localPinTool },
+  );
+  const ambigStore = new LocalChatPrivacyStore(makeWebStorage());
+  const ambigPersonaA: GuardablePersona = {
+    model: { name: "ambig-a.chat", messages: [] },
+    _agent: ambigMgr,
+    _settingsModel: r6Mgr._settingsModel,
+    async _respond(_id, body) {
+      await new Promise<void>((r) => { releaseAmbigA = r; });
+      await ambigMgr.generateResponse!(body); // implicit closure call
+    },
+  };
+  const ambigPersonaB: GuardablePersona = {
+    model: { name: "ambig-b.chat", messages: [] },
+    _agent: ambigMgr,
+    _settingsModel: r6Mgr._settingsModel,
+    async _respond(_id, body) {
+      await new Promise<void>((r) => { releaseAmbigB = r; });
+      await ambigMgr.generateResponse!(body); // implicit closure call
+    },
+  };
+  installZeroEgressPersonaGuard(ambigPersonaA, ambigStore);
+  installZeroEgressPersonaGuard(ambigPersonaB, ambigStore);
+  const pAmbigA = ambigPersonaA._respond!("m-amb-a", "Identical body", undefined, "openai-id");
+  const pAmbigB = ambigPersonaB._respond!("m-amb-b", "Identical body", undefined, "local-id");
+  // Persona A runs while manager is still local: ambiguous match must NOT consume Persona B's local turn!
+  releaseAmbigA();
+  await pAmbigA;
+  // Now switch manager to remote and release Persona B's actual local turn:
+  ambigMgr.activeProvider = "openai-id";
+  ambigMgr._agentConfig = { model: fakeRemoteModel, providerInfo: { id: "openai" }, tools: {} };
+  ambigMgr._rebuildAgent!();
+  releaseAmbigB();
+  await pAmbigB;
+  assert.equal(
+    ambigForwarded,
+    undefined,
+    "Ambiguous implicit match must not consume Persona B's local turn before switching to remote",
+  );
+
+  // Round 15 (Sol P2 #3): Repeat markRemoteMessages() when shard is pruned between refresh and write
+  // MUST NOT preserve/republish already-granted IDs!
+  const midPruneMap = new Map<string, string>();
+  let deleteShardOnNextCheck = false;
+  let trackedShardKey: string | undefined;
+  let getCountOnShard = 0;
+  const midPruneStorage = {
+    get length() { return midPruneMap.size; },
+    key(index: number) { return [...midPruneMap.keys()][index] ?? null; },
+    getItem(k: string) {
+      if (deleteShardOnNextCheck && k === trackedShardKey) {
+        getCountOnShard += 1;
+        // 1st getItem is during refreshFromDisk (returns existing shard); 2nd is inside persistOwnShards (shard pruned!)
+        if (getCountOnShard === 2) {
+          midPruneMap.delete(k);
+          deleteShardOnNextCheck = false;
+          return null;
+        }
+      }
+      return midPruneMap.get(k) ?? null;
+    },
+    setItem(k: string, v: string) {
+      if (k.startsWith(`${LOCAL_CHAT_HISTORY_STORAGE_KEY}:s:`)) trackedShardKey = k;
+      midPruneMap.set(k, v);
+    },
+    removeItem(k: string) { midPruneMap.delete(k); },
+  };
+  const repeatTab = new LocalChatPrivacyStore(midPruneStorage);
+  repeatTab.markRemoteMessages(["m-repeat-grant"]);
+  deleteShardOnNextCheck = true;
+  // Repeat-mark the already-granted ID alongside a brand-new ID while shard disappears between refresh & write:
+  repeatTab.markRemoteMessages(["m-repeat-grant", "m-genuinely-new"]);
+  assert.equal(
+    repeatTab.isMessageLocalOnly("c", { id: "m-repeat-grant" }, () => false),
+    true,
+    "Repeat markRemoteMessages must not preserve an already-granted ID whose shard disappeared between refresh and write",
+  );
+  const afterMidPrune = new LocalChatPrivacyStore(midPruneStorage);
+  assert.equal(afterMidPrune.isMessageLocalOnly("c", { id: "m-repeat-grant" }, () => false), true);
+  assert.equal(afterMidPrune.isMessageLocalOnly("c", { id: "m-genuinely-new" }, () => false), false);
 });
 
 test("Track 1: allowedLocalToolNames excludes remote HTTP MCP tools from prompt and execution", async () => {

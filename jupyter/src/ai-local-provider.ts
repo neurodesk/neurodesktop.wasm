@@ -1390,6 +1390,31 @@ function messageMatchesTurnBody(message: unknown, body: string): boolean {
   return false;
 }
 
+function makeAmbiguousImplicitTurnGuard(
+  matchingCandidates: readonly LocalTurnGuardContext[],
+): LocalTurnGuardContext {
+  const anyLocal = matchingCandidates.some((t) => t.startedLocal);
+  let touched = false;
+  return {
+    body: "",
+    startedLocal: anyLocal,
+    get touchedLocal() {
+      return touched;
+    },
+    set touchedLocal(value: boolean) {
+      touched = value;
+      if (value) {
+        for (const c of matchingCandidates) {
+          c.touchedLocal = true;
+        }
+      }
+    },
+    generationStarted: false,
+    generationBlocked: false,
+    usedProxy: false,
+  };
+}
+
 function resolveImplicitTurnFromPools(
   pools: ReadonlyArray<() => readonly LocalTurnGuardContext[]>,
   message: unknown,
@@ -1406,11 +1431,13 @@ function resolveImplicitTurnFromPools(
   const bodyMatches = allCandidates.filter((t) => messageMatchesTurnBody(message, t.body));
   if (bodyMatches.length === 1) return bodyMatches[0];
   if (bodyMatches.length > 1) {
-    return bodyMatches.find((t) => t.startedLocal) ?? bodyMatches[0];
+    // Ambiguous match across multiple pending turns: enforce fail-closed local guard WITHOUT
+    // consuming (`generationStarted = true`) any real persona's turn!
+    return makeAmbiguousImplicitTurnGuard(bodyMatches);
   }
   if (allCandidates.length === 1) return allCandidates[0];
-  // Ambiguous multi-persona fallback with no body match: fail closed toward any pending local turn.
-  return allCandidates.find((t) => t.startedLocal) ?? allCandidates[0];
+  // Ambiguous multi-turn fallback with no body match: fail closed WITHOUT consuming real turns!
+  return makeAmbiguousImplicitTurnGuard(allCandidates);
 }
 const guardedAgentFactories = new WeakMap<object, ZeroEgressFactoryGuardHandle>();
 const guardedPersonas = new WeakSet<object>();
@@ -2175,6 +2202,7 @@ export class LocalChatPrivacyStore {
   markRemoteMessages(messageIds: readonly string[]): void {
     this.refreshFromDisk();
     const eligible: string[] = [];
+    const brandNewRemoteIds: string[] = [];
     for (const id of messageIds) {
       if (!id) continue;
       if (this.prunedRemoteMsgSet.has(id)) {
@@ -2186,8 +2214,16 @@ export class LocalChatPrivacyStore {
         this.sessionLocalMsgSet.add(id);
         continue;
       }
+      const alreadyGranted =
+        this.sessionRemoteMsgSet.has(id) ||
+        this.ownState.remoteMessageIds.includes(id) ||
+        this.diskRawRemoteMsgSet.has(id) ||
+        this.seenDiskRemoteMsgSet.has(id);
       this.sessionRemoteMsgSet.add(id);
       eligible.push(id);
+      if (!alreadyGranted) {
+        brandNewRemoteIds.push(id);
+      }
     }
     if (eligible.length === 0) return;
     const mode = this.probeStorageMode();
@@ -2208,7 +2244,7 @@ export class LocalChatPrivacyStore {
       const needsRevokedWrite =
         this.ownRevokedIds.length > 0 && (!this.hasOwnRevokedWrites || !this.lastShardRaws.has(this.revokedKey));
       if (needsSessionWrite || needsRevokedWrite) {
-        this.persistOwnShards(eligible);
+        this.persistOwnShards(brandNewRemoteIds);
       }
       return;
     }
@@ -2321,6 +2357,7 @@ export function installZeroEgressAgentManagerGuard(
   let pendingExplicitTurn: LocalTurnGuardContext | undefined;
   const implicitTurnCandidatePools: Array<() => readonly LocalTurnGuardContext[]> = [];
   const activeGenerateTurns: LocalTurnGuardContext[] = [];
+  let liveLocalStreams = 0;
   let lastYieldedStreamIsLocal: boolean | undefined = undefined;
   const eventOrigins = new Map<string, boolean>();
   const recordEventOrigin = (key: string, isLocal: boolean): void => {
@@ -2422,15 +2459,17 @@ export function installZeroEgressAgentManagerGuard(
       this: typeof agentEventEmitter,
       event: { type: string; data?: unknown },
     ) {
-      // Prefer the exact `agentSnapshot.isLocalModel` of the stream that yielded the event-triggering
-      // part so rebuilding `_agentConfig` for a local provider mid-stream cannot misclassify an active
-      // remote stream's reply as local-only!
+      // Fail closed whenever ANY local stream is live (so a concurrent remote iterator cannot
+      // overwrite local attribution); otherwise prefer the exact `agentSnapshot.isLocalModel` of
+      // the yielding stream so rebuilding `_agentConfig` for local mid-stream does not misclassify
+      // a lone remote stream's reply!
       const originIsLocal =
-        lastYieldedStreamIsLocal !== undefined
+        liveLocalStreams > 0 ||
+        (lastYieldedStreamIsLocal !== undefined
           ? lastYieldedStreamIsLocal
           : activeTurnStartedLocal ||
             activeGenerateTurns.some((t) => t.startedLocal || t.touchedLocal) ||
-            isCurrentAgentStrictlyLocal();
+            isCurrentAgentStrictlyLocal());
       const data = event?.data as { messageId?: unknown; callId?: unknown } | undefined;
       if (event?.type === "message_start" && typeof data?.messageId === "string" && data.messageId) {
         recordEventOrigin(`msg:${data.messageId}`, originIsLocal);
@@ -2612,6 +2651,9 @@ export function installZeroEgressAgentManagerGuard(
           const rawIterable = rawStream as AsyncIterable<unknown>;
           const interceptedIterable: AsyncIterable<unknown> = {
             async *[Symbol.asyncIterator]() {
+              if (agentSnapshot.isLocalModel) {
+                liveLocalStreams += 1;
+              }
               try {
                 for await (const part of rawIterable) {
                   if (part && typeof part === "object") {
@@ -2656,6 +2698,9 @@ export function installZeroEgressAgentManagerGuard(
                   yield part;
                 }
               } finally {
+                if (agentSnapshot.isLocalModel) {
+                  liveLocalStreams = Math.max(0, liveLocalStreams - 1);
+                }
                 if (lastYieldedStreamIsLocal === agentSnapshot.isLocalModel) {
                   lastYieldedStreamIsLocal = undefined;
                 }
