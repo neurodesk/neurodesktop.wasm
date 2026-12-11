@@ -220,19 +220,95 @@ export function extractModuleStartupDeps(
 
 const MAX_STARTUP_ASSET_AUDIT = 500;
 
+export interface OfflineLaunchMode {
+  view: "desktop" | "containers" | "vscode" | "jupyter" | "other";
+  noboot: boolean;
+  e2e: boolean;
+}
+
+/** Resolves the Neurodesk view and startup launch mode (`noboot`, loopback `e2e`) from `pageUrl`. */
+export function resolveOfflineLaunchMode(
+  pageUrl: string,
+  opts?: { containersSkipBoot?: boolean },
+): OfflineLaunchMode {
+  const url = new URL(pageUrl);
+  const path = url.pathname;
+  const view: OfflineLaunchMode["view"] = path.endsWith("/vscode.html")
+    ? "vscode"
+    : path.endsWith("/containers.html")
+      ? "containers"
+      : path.endsWith("/jupyter.html")
+        ? "jupyter"
+        : path.endsWith("/index.html") || path.endsWith("/")
+          ? "desktop"
+          : "other";
+  const noboot =
+    url.searchParams.get("noboot") === "1" ||
+    Boolean(view === "containers" && opts?.containersSkipBoot);
+  const isLoopback = url.hostname === "127.0.0.1" || url.hostname === "localhost";
+  const e2e = isLoopback && url.searchParams.get("e2e") === "1" && noboot;
+  return { view, noboot, e2e };
+}
+
+function requiredDynamicStartupPrefixes(
+  chunkBasename: string,
+  isHtmlEntry: boolean,
+  mode: OfflineLaunchMode,
+): readonly string[] {
+  if (mode.view === "desktop") {
+    if (isHtmlEntry) {
+      return mode.e2e ? ["desktop-boot-", "desktop-e2e-hooks-"] : ["desktop-boot-"];
+    }
+    return [];
+  }
+  if (mode.view === "containers") {
+    if (isHtmlEntry) return ["containers-boot-"];
+    if (chunkBasename.startsWith("containers-boot-") || chunkBasename === "containers-boot.js") {
+      return [
+        ...(!mode.noboot ? ["runtime-boot-", "form-"] : []),
+        ...(mode.e2e ? ["e2e-hooks-"] : []),
+      ];
+    }
+    return [];
+  }
+  if (mode.view === "vscode") {
+    if (isHtmlEntry) return ["vscode-boot-", "workbench-main-"];
+    if (chunkBasename.startsWith("workbench-main-") || chunkBasename === "workbench-main.js") {
+      return [
+        ...(!mode.noboot ? ["runtime-host-"] : []),
+        ...(mode.e2e ? ["e2e-hooks-"] : []),
+      ];
+    }
+    return [];
+  }
+  return [];
+}
+
+function matchesChunkPrefix(url: string, prefixes: readonly string[]): boolean {
+  const base = new URL(url).pathname.split("/").pop() ?? "";
+  return prefixes.some(
+    (prefix) =>
+      base.startsWith(prefix) ||
+      (prefix.endsWith("-") && base === `${prefix.slice(0, -1)}.js`),
+  );
+}
+
 /**
- * Walks the startup asset graph starting from a cached launch HTML document:
+ * Walks the explicit launch-mode-aware startup asset graph from a cached launch HTML document:
  * - Includes all HTML `<script src>` and `<link rel="modulepreload|stylesheet" href>` assets.
- * - For each HTML entry `<script src>` module (e.g. `vscode-*.js`, `containers-*.js`,
- *   `index-*.js`), follows BOTH static and deferred startup dynamic imports (`__vite__mapDeps`
- *   / `import("./...")`, such as `vscode-boot-*.js` and `workbench-main-*.js`).
- * - Recursively verifies all static ESM imports of every startup chunk up to a safe cap.
+ * - Follows ONLY the view's explicit startup dynamic imports for the active launch mode
+ *   (e.g. `desktop-boot-*` on normal Desktop without loopback-only `desktop-e2e-hooks-*`;
+ *   `vscode-boot-*`, `workbench-main-*`, and `runtime-host-*` on normal VS Code;
+ *   `containers-boot-*`, `runtime-boot-*`, and `form-*` on normal Containers).
+ * - Recursively verifies all static ESM imports of every visited startup chunk.
  */
 export async function auditStartupAssetGraph(
   html: string,
   pageUrl: string,
   lookupAssetText: (url: string) => Promise<string | undefined>,
+  launchMode?: OfflineLaunchMode,
 ): Promise<{ required: number; cached: number; missingUrls: string[] }> {
+  const mode = launchMode ?? resolveOfflineLaunchMode(pageUrl);
   const entryAssets = extractShellAssetUrls(html, pageUrl);
   const htmlEntryJs = new Set(entryAssets.filter((u) => /\.(?:mjs|js)$/i.test(new URL(u).pathname)));
   const seen = new Set<string>();
@@ -255,11 +331,18 @@ export async function auditStartupAssetGraph(
       continue;
     }
     cached += 1;
-    if (/\.(?:mjs|js)$/i.test(new URL(url).pathname)) {
+    const pathname = new URL(url).pathname;
+    if (/\.(?:mjs|js)$/i.test(pathname)) {
       const deps = extractModuleStartupDeps(text, url);
       for (const dep of deps.staticDeps) enqueue(dep);
-      if (htmlEntryJs.has(url)) {
-        for (const dep of deps.dynamicDeps) enqueue(dep);
+      const basename = pathname.split("/").pop() ?? "";
+      const dynPrefixes = requiredDynamicStartupPrefixes(basename, htmlEntryJs.has(url), mode);
+      if (dynPrefixes.length > 0) {
+        for (const dep of deps.dynamicDeps) {
+          if (matchesChunkPrefix(dep, dynPrefixes)) {
+            enqueue(dep);
+          }
+        }
       }
     }
   }
@@ -339,17 +422,28 @@ async function defaultInspectOfflineCaches(expectedPyodideVersion: string): Prom
       const assetCache = (await caches.has(VITE_ASSET_CACHE_NAME))
         ? await caches.open(VITE_ASSET_CACHE_NAME)
         : null;
-      const graph = await auditStartupAssetGraph(html, currentHref, async (assetUrl) => {
-        if (!assetCache) return undefined;
-        const resp = await assetCache.match(assetUrl);
-        if (!resp) return undefined;
-        return /\.(?:mjs|js)$/i.test(new URL(assetUrl).pathname) ? resp.clone().text() : "";
-      });
+      let containersSkipBoot = false;
+      try {
+        containersSkipBoot = typeof sessionStorage !== "undefined" && sessionStorage.getItem("neurodesk.noboot") === "1";
+      } catch {}
+      const fullPageUrl = typeof location !== "undefined" ? location.href : currentHref;
+      const launchMode = resolveOfflineLaunchMode(fullPageUrl, { containersSkipBoot });
+      const graph = await auditStartupAssetGraph(
+        html,
+        fullPageUrl,
+        async (assetUrl) => {
+          if (!assetCache) return undefined;
+          const resp = await assetCache.match(assetUrl);
+          if (!resp) return undefined;
+          return /\.(?:mjs|js)$/i.test(new URL(assetUrl).pathname) ? resp.clone().text() : "";
+        },
+        launchMode,
+      );
       requiredShellAssets = graph.required;
       cachedRequiredShellAssets = graph.cached;
       // `jupyter.html` hosts an embedded JupyterLite iframe whose unhashed `/jupyter/build/`
       // files are outside the Vite hashed-asset SW cache; report that gap honestly.
-      if (typeof location !== "undefined" && location.pathname.endsWith("/jupyter.html")) {
+      if (launchMode.view === "jupyter") {
         jupyterIframeUncached = true;
       }
     }

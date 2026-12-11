@@ -95,7 +95,7 @@ export const neurodeskAiToolsPlugin: JupyterFrontEndPlugin<void> = {
       skillRegistry.registerSkill(NEURODESK_AI_SKILL);
     }
     if (providerRegistry && !providerRegistry.getProviderInfo(BROWSER_LOCAL_PROVIDER_ID)) {
-      const factoryGuarded = installZeroEgressFactoryGuard(
+      const factoryGuard = installZeroEgressFactoryGuard(
         agentManagerFactory as unknown as GuardableAgentManagerFactory | null,
         {
           getLocalTool: (name) => toolRegistry?.get(name) ?? undefined,
@@ -109,7 +109,7 @@ export const neurodeskAiToolsPlugin: JupyterFrontEndPlugin<void> = {
         });
       }
       const hasUnguardedMcpRisk = (): boolean => {
-        if (!agentManagerFactory || !factoryGuarded) return true;
+        if (!agentManagerFactory || !factoryGuard.attached || factoryGuard.hasUnguardedManager()) return true;
         const internal = agentManagerFactory as unknown as {
           _mcpClients?: unknown[];
           _mcpManager?: { getMCPServers?: () => Array<{ type?: string; enabled?: boolean }> };

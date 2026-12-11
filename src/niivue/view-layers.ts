@@ -233,7 +233,7 @@ export function createLayerControls(deps: LayerControlsDeps) {
         (returned && typeof returned === "object" ? returned : undefined) ??
         (nv.volumes.length > beforeCount ? nv.volumes[nv.volumes.length - 1] : undefined);
       if (state.disposed) {
-        if (added) {
+        if (added && nv.volumes.includes(added)) {
           try {
             (nv as unknown as { removeVolume?: (v: unknown) => void }).removeVolume?.(added);
           } catch {}
@@ -242,7 +242,7 @@ export function createLayerControls(deps: LayerControlsDeps) {
       }
       if (opts?.expectedBackgroundId && nv.volumes[0]?.id !== opts.expectedBackgroundId) {
         // Background scene changed while NiiVue was decoding the overlay — remove the stale overlay immediately.
-        if (added) {
+        if (added && nv.volumes.includes(added)) {
           try {
             (nv as unknown as { removeVolume?: (v: unknown) => void }).removeVolume?.(added);
           } catch {}

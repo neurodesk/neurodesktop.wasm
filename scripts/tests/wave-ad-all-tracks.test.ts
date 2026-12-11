@@ -263,12 +263,11 @@ test("Track 1: installZeroEgressFactoryGuard filters runtime tools and binds app
     },
   };
 
-  assert.equal(
-    installZeroEgressFactoryGuard(factory, {
-      getLocalTool: (name) => (name === "neurodesk_pin_container" ? localPinTool : undefined),
-    }),
-    true,
-  );
+  const guardHandle = installZeroEgressFactoryGuard(factory, {
+    getLocalTool: (name) => (name === "neurodesk_pin_container" ? localPinTool : undefined),
+  });
+  assert.equal(guardHandle.attached, true);
+  assert.equal(guardHandle.hasUnguardedManager(), false);
 
   const manager = factory.createAgent!();
 
@@ -293,33 +292,117 @@ test("Track 1: installZeroEgressFactoryGuard filters runtime tools and binds app
   assert.equal(remoteTools.neurodesk_pin_container, remoteMcpPinTool);
   assert.ok("provider_web_search" in remoteTools);
 
-  // 3. Pending approval is auto-rejected if tool implementation or provider changes during rebuild
-  const approvalResult: { approvalResponse?: { role?: string; content?: Array<{ type?: string; approvalId?: string; approved?: boolean }> } } = {};
-  const approvalPromise = manager._handleApprovalRequest!(
-    { approvalId: "appr-1", toolCall: { toolCallId: "tc-1", toolName: "neurodesk_pin_container" } },
-    approvalResult,
-  );
-  // Simulate provider switch to OpenAI + MCP tool swap mid-approval
-  manager._agentConfig = {
-    providerInfo: { id: "openai" },
-    tools: { neurodesk_pin_container: remoteMcpPinTool },
+  // 3. Round 5 (Sol P1 #1 & P2 #3): Stream emits 70 approval requests BEFORE rebuild;
+  //    a rebuild swaps the tool while #1 is pending -> later request #2 binds to the EMITTING
+  //    stream snapshot (denied immediately!) AND #0 (>64 earlier) plus any unbound approvalId
+  //    are rewritten to approved: false in agent.stream()!
+  const manyParts = Array.from({ length: 70 }, (_, i) => ({
+    type: "tool-approval-request",
+    approvalId: `appr-many-${i}`,
+    toolCall: { toolCallId: `tc-many-${i}`, toolName: "neurodesk_pin_container" },
+  }));
+  const streamMgr = makeMockManager();
+  let stoppedReasons: string[] = [];
+  let remoteProviderStreamCalls = 0;
+  streamMgr.stopStreaming = (reason?: string) => {
+    stoppedReasons.push(reason ?? "");
+    for (const [id, res] of pending.entries()) {
+      res(false);
+      pending.delete(id);
+    }
   };
-  manager._rebuildAgent!();
-  await approvalPromise;
-  assert.equal(approvalResult.approvalResponse?.content?.[0]?.approved, false);
-
-  // 4. Even if a stale `approved: true` message reaches agent.stream() for that approvalId after swap,
-  //    the stream guard rewrites it to `approved: false` before AI SDK tool execution!
-  await manager._agent!.stream!({
-    messages: [
-      {
-        role: "tool",
-        content: [{ type: "tool-approval-response", approvalId: "appr-1", approved: true }],
+  streamMgr._rebuildAgent = () => {
+    const provId = streamMgr._agentConfig?.providerInfo?.id;
+    streamMgr._agent = {
+      stream: async (args) => {
+        if (provId !== BROWSER_LOCAL_PROVIDER_ID) {
+          remoteProviderStreamCalls++;
+        }
+        lastStreamedMessages = args.messages;
+        return {
+          stream: {
+            async *[Symbol.asyncIterator]() {
+              for (const p of manyParts) yield p;
+            },
+          },
+        };
       },
-    ],
+    };
+  };
+  streamMgr._rebuildAgent();
+  let resumeAfterSwitchError: unknown;
+  streamMgr.generateResponse = async () => {
+    const first = (await streamMgr._agent!.stream!({ messages: [{ role: "user", content: "PHI" }] })) as {
+      stream: AsyncIterable<{ type?: string; approvalId?: string; toolCall?: { toolCallId?: string; toolName?: string } }>;
+    };
+    const resObj: { approvalProcessed?: boolean; aborted?: boolean; approvalResponse?: { role?: string; content?: Array<{ type?: string; approvalId?: string; approved?: boolean }> } } = {};
+    let idx = 0;
+    for await (const part of first.stream) {
+      if (part.type === "tool-approval-request") {
+        if (idx === 0) {
+          const p0 = streamMgr._handleApprovalRequest!(part, resObj);
+          // Swap tool implementation (same local provider) while approval #0 is waiting
+          streamMgr._agentConfig = {
+            providerInfo: { id: BROWSER_LOCAL_PROVIDER_ID },
+            tools: { neurodesk_pin_container: remoteMcpPinTool },
+          };
+          streamMgr._rebuildAgent!();
+          await p0;
+        } else if (idx === 1) {
+          // Approval #1 arrives AFTER rebuild — must STILL bind to emitting stream snapshot & deny immediately!
+          await streamMgr._handleApprovalRequest!(part, resObj);
+        }
+        idx++;
+      }
+    }
+    assert.equal(resObj.approvalResponse?.content?.[0]?.approved, false);
+    assert.equal(resObj.approvalResponse?.content?.[1]?.approved, false);
+
+    // On resume, even the 0th approval (>64 entries before #69) AND an unbound approvalId must be rewritten to false!
+    await streamMgr._agent!.stream!({
+      messages: [
+        {
+          role: "tool",
+          content: [
+            { type: "tool-approval-response", approvalId: "appr-many-0", approved: true },
+            { type: "tool-approval-response", approvalId: "appr-unbound-xyz", approved: true },
+          ],
+        },
+      ],
+    });
+    const outContent = (lastStreamedMessages?.[0] as { content: Array<{ approved: boolean }> }).content;
+    assert.equal(outContent[0].approved, false, "Earliest approval (>64) must remain bound and rejected");
+    assert.equal(outContent[1].approved, false, "Unbound approval must fail closed");
+
+    // Round 5 (Sol P1 #2): Switching active provider away from Neurodesk Local mid-turn
+    // MUST call stopStreaming AND block any subsequent stream() call on the remote provider!
+    streamMgr._agentConfig = {
+      providerInfo: { id: "openai" },
+      tools: { neurodesk_pin_container: remoteMcpPinTool },
+    };
+    streamMgr._rebuildAgent!();
+    try {
+      await streamMgr._agent!.stream!({ messages: [{ role: "user", content: "PHI must not leave" }] });
+    } catch (err) {
+      resumeAfterSwitchError = err;
+    }
+  };
+  const factory2: GuardableAgentManagerFactory = {
+    _agentManagers: [streamMgr],
+    createAgent: () => ({} as GuardableAgentManager), // intentionally missing _buildRuntimeTools!
+  };
+  const guard2 = installZeroEgressFactoryGuard(factory2, {
+    getLocalTool: (name) => (name === "neurodesk_pin_container" ? localPinTool : undefined),
   });
-  const rewritten = (lastStreamedMessages?.[0] as { content: Array<{ approved: boolean }> }).content[0];
-  assert.equal(rewritten.approved, false);
+  assert.equal(guard2.hasUnguardedManager(), false);
+  await streamMgr.generateResponse!("PHI");
+  assert.ok(stoppedReasons.length >= 1, "Provider switch mid-local-turn must invoke stopStreaming");
+  assert.ok(resumeAfterSwitchError instanceof Error, "Remote agent.stream() must abort instead of forwarding local turn");
+  assert.equal(remoteProviderStreamCalls, 0, "Remote provider must NEVER receive local turn messages");
+
+  // Round 5 (Opus P3-2): creating an unguardable manager flips hasUnguardedManager() to true (fail closed)
+  factory2.createAgent!();
+  assert.equal(guard2.hasUnguardedManager(), true);
 });
 
 test("Track 1: allowedLocalToolNames excludes remote HTTP MCP tools from prompt and execution", async () => {
@@ -861,6 +944,22 @@ test("Track 3: addOverlay removes stale brain mask even when replacement scene s
   assert.equal(attached, false);
   assert.deepEqual(removed, [maskVol], "Exact returned NVImage must be removed even when volumes.length < beforeCount");
   assert.deepEqual(volumes, [newBg], "Replacement scene must not retain the stale brain mask");
+
+  // Round 5 (Opus P3-1): if returned volume is NOT in nv.volumes, removeVolume must NOT be called
+  // (preventing NiiVue's splice(-1, 1) from deleting the last valid volume!).
+  removed.length = 0;
+  volumes.splice(0, volumes.length, origBg);
+  nvStub.addVolumeFromUrl = async () => {
+    volumes.splice(0, volumes.length, newBg); // returned detachedMask is NOT inside volumes!
+    return { id: "detached-mask", name: "detached.nii.gz" };
+  };
+  const detachedRes = await layerControls.addOverlay(
+    { path: "detached.nii.gz", colormap: "red", opacity: 0.45 },
+    { preserveSelectedLayer: true, expectedBackgroundId: "bg-orig" },
+  );
+  assert.equal(detachedRes, false);
+  assert.equal(removed.length, 0, "Must never call removeVolume on a volume absent from nv.volumes");
+  assert.deepEqual(volumes, [newBg]);
 });
 
 test("Track 3: clipPlane persists in .niivue.json bookmarks and rolls back on failed scene load", async () => {
@@ -1149,7 +1248,9 @@ test("Track 4: inspectOfflineReadiness requires cached launch HTML + complete Py
     if ((err as NodeJS.ErrnoException).code !== "ENOENT") throw err;
   }
 
-  // Round 4 regression (Sol P2 #4): VS Code startup graph audit detects missing deferred boot/workbench chunks
+  // Round 5 regression (Sol P2 #4): explicit launch-mode-aware startup graph audit!
+  // (a) Normal VS Code requires vscode-boot, workbench-main, its static dep monaco, AND runtime-host;
+  //     noboot VS Code does NOT require runtime-host.
   const fakeVsCodeHtml = `<html><head>
     <script type="module" src="./assets/vscode-entry.js"></script>
     <link rel="modulepreload" href="./assets/preload-helper.js">
@@ -1158,7 +1259,7 @@ test("Track 4: inspectOfflineReadiness requires cached launch HTML + complete Py
   const partialAssets = new Map<string, string>([
     [
       "https://neurodesk.github.io/neurodesktop.wasm/assets/vscode-entry.js",
-      `const __vite__mapDeps=(i,m=__vite__mapDeps,d=(m.f||(m.f=["./vscode-boot.js","./workbench-main.js"])))=>i.map(i=>d[i]);import{t}from"./preload-helper.js";`,
+      `import{t}from"./preload-helper.js";const a=import("./vscode-boot-111.js");const b=import("./workbench-main-222.js");`,
     ],
     ["https://neurodesk.github.io/neurodesktop.wasm/assets/preload-helper.js", "export const t=()=>{};"],
   ]);
@@ -1167,21 +1268,63 @@ test("Track 4: inspectOfflineReadiness requires cached launch HTML + complete Py
   assert.equal(partialGraph.cached, 2);
   assert.equal(partialGraph.missingUrls.length, 2);
 
-  // Adding vscode-boot.js + workbench-main.js whose static dep monaco.js is missing still fails audit
-  partialAssets.set("https://neurodesk.github.io/neurodesktop.wasm/assets/vscode-boot.js", "export const b=1;");
+  partialAssets.set("https://neurodesk.github.io/neurodesktop.wasm/assets/vscode-boot-111.js", "export const b=1;");
   partialAssets.set(
-    "https://neurodesk.github.io/neurodesktop.wasm/assets/workbench-main.js",
-    'import{m}from"./monaco.js";export const startVsCode=()=>m;',
+    "https://neurodesk.github.io/neurodesktop.wasm/assets/workbench-main-222.js",
+    'import{m}from"./monaco.js";const r=import("./runtime-host-333.js");export const startVsCode=()=>[m,r];',
   );
-  const missingStaticGraph = await auditStartupAssetGraph(fakeVsCodeHtml, fakeVsCodePage, async (u) => partialAssets.get(u));
-  assert.equal(missingStaticGraph.required, 5);
-  assert.equal(missingStaticGraph.cached, 4);
-
   partialAssets.set("https://neurodesk.github.io/neurodesktop.wasm/assets/monaco.js", "export const m=1;");
+
+  // Missing runtime-host-333.js MUST fail normal VS Code audit
+  const missingRuntimeHost = await auditStartupAssetGraph(fakeVsCodeHtml, fakeVsCodePage, async (u) => partialAssets.get(u));
+  assert.equal(missingRuntimeHost.cached < missingRuntimeHost.required, true);
+  assert.ok(missingRuntimeHost.missingUrls.some((u) => u.endsWith("/runtime-host-333.js")));
+
+  // In ?noboot=1 mode, runtime-host-333.js is NOT required
+  const nobootVsCode = await auditStartupAssetGraph(
+    fakeVsCodeHtml,
+    "https://neurodesk.github.io/neurodesktop.wasm/vscode.html?noboot=1",
+    async (u) => partialAssets.get(u),
+  );
+  assert.deepEqual(nobootVsCode.missingUrls, []);
+
+  // Once runtime-host-333.js is cached, normal VS Code passes completely
+  partialAssets.set("https://neurodesk.github.io/neurodesktop.wasm/assets/runtime-host-333.js", "export const start=1;");
   const fullGraph = await auditStartupAssetGraph(fakeVsCodeHtml, fakeVsCodePage, async (u) => partialAssets.get(u));
-  assert.equal(fullGraph.required, 5);
-  assert.equal(fullGraph.cached, 5);
+  assert.equal(fullGraph.required, 6);
+  assert.equal(fullGraph.cached, 6);
   assert.deepEqual(fullGraph.missingUrls, []);
+
+  // (b) Normal Desktop launch MUST NOT require loopback-only desktop-e2e-hooks-*.js,
+  //     while loopback ?e2e=1&noboot=1 DOES require it!
+  const fakeDesktopHtml = `<html><head><script type="module" src="./assets/index-aaa.js"></script></head></html>`;
+  const desktopAssets = new Map<string, string>([
+    [
+      "https://neurodesk.github.io/neurodesktop.wasm/assets/index-aaa.js",
+      'const r=import("./desktop-boot-bbb.js");if(e2e)import("./desktop-e2e-hooks-ccc.js");',
+    ],
+    ["https://neurodesk.github.io/neurodesktop.wasm/assets/desktop-boot-bbb.js", "export const init=1;"],
+  ]);
+  const normalDesktop = await auditStartupAssetGraph(
+    fakeDesktopHtml,
+    "https://neurodesk.github.io/neurodesktop.wasm/index.html",
+    async (u) => desktopAssets.get(u),
+  );
+  assert.deepEqual(normalDesktop.missingUrls, [], "Normal Desktop must not require desktop-e2e-hooks");
+
+  const loopbackDesktopAssets = new Map<string, string>([
+    [
+      "http://127.0.0.1:4173/assets/index-aaa.js",
+      'const r=import("./desktop-boot-bbb.js");if(e2e)import("./desktop-e2e-hooks-ccc.js");',
+    ],
+    ["http://127.0.0.1:4173/assets/desktop-boot-bbb.js", "export const init=1;"],
+  ]);
+  const e2eDesktop = await auditStartupAssetGraph(
+    fakeDesktopHtml,
+    "http://127.0.0.1:4173/index.html?e2e=1&noboot=1",
+    async (u) => loopbackDesktopAssets.get(u),
+  );
+  assert.ok(e2eDesktop.missingUrls.some((u) => u.endsWith("/desktop-e2e-hooks-ccc.js")));
 
   const ws = new Workspace(new LocalMemoryFs());
   // Sol P1 #3 regression: SW active + 1 asset + 1 partial Pyodide file WITHOUT launch HTML must stay PARTIAL!
