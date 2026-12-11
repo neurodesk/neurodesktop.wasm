@@ -40,7 +40,9 @@
       "neurodesk:convert-dicom-workspace",
       "neurodesk:open-display",
       "neurodesk:open-in-gui-app",
-      "neurodesk:pin-notebook-container"
+      "neurodesk:pin-notebook-container",
+      "neurodesk:export-session-bundle",
+      "neurodesk:import-session-bundle"
     ]
   }
 }

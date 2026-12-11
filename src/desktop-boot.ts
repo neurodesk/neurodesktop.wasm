@@ -17,8 +17,10 @@ import { attachDesktop, desktopSize, type AttachedDesktop } from "./display.ts";
 import { bootProgress } from "./boot-progress.ts";
 import { prepareCpus } from "./cpus.ts";
 import { enableFolderSharing } from "./sharing.ts";
+import { createDesktopMountableRuntime, mountDesktopDataPanel } from "./desktop-data-panel.ts";
+import { LazyLocalMounts } from "./storage/local-mounts-lazy.ts";
 import { LocalMemoryFs } from "./storage/memory-fs.ts";
-import { isOpfsSupported, OpfsPersistence } from "./storage/opfs.ts";
+import { OpfsPersistence } from "./storage/opfs.ts";
 import kernelWasm from "virtual:desktop-kernel";
 import { createKernel, type KernelHandle, type WorkerKernel } from "unkernel/web";
 import { Cvmfs } from "./cvmfs/filesystem.ts";
@@ -60,53 +62,30 @@ export function initDesktopRuntime(shell: DesktopShellDeps): DesktopRuntime {
   const progressBar = document.querySelector<HTMLProgressElement>("#boot-progress")!;
   const streamLabel = document.querySelector<HTMLElement>("#desktop-transfer")!;
   const streamBar = document.querySelector<HTMLProgressElement>("#desktop-progress")!;
-  const persistCheckbox = document.querySelector<HTMLInputElement>("#persist-data");
   const persistStatus = document.querySelector<HTMLElement>("#persist-status");
   const progress = bootProgress(progressBar, status);
 
   const workspace = new Workspace(new LocalMemoryFs());
+  const localMounts = new LazyLocalMounts({ workspace });
+  localMounts.prewarm();
+
+  let dataMountFailed = false;
+  let dataPanel: ReturnType<typeof mountDesktopDataPanel> | undefined;
   const opfs = new OpfsPersistence(workspace, {
     onError: (msg) => {
       appendLog(`\nOPFS /data: ${msg}\n`);
-      syncPersistUi();
+      dataPanel?.syncPersistUi();
     },
-    onStateChange: () => syncPersistUi(),
+    onStateChange: () => dataPanel?.syncPersistUi(),
   });
 
-  let dataMountFailed = false;
-
-  function syncPersistUi(): void {
-    if (!persistCheckbox || !persistStatus) return;
-    if (dataMountFailed) {
-      persistCheckbox.checked = false;
-      persistCheckbox.disabled = true;
-      persistStatus.textContent = "Unavailable (guest /data mount failed)";
-      return;
-    }
-    if (!isOpfsSupported()) {
-      persistCheckbox.checked = false;
-      persistCheckbox.disabled = true;
-      persistStatus.textContent = "OPFS unavailable in this browser";
-      return;
-    }
-    const st = opfs.state();
-    if (st === "readonly") {
-      persistCheckbox.checked = false;
-      persistCheckbox.disabled = true;
-      persistStatus.textContent = opfs.writerLockAvailable()
-        ? "Other tab closed — reload to save /data"
-        : "Read-only (another tab is saving /data)";
-      return;
-    }
-    persistCheckbox.disabled = false;
-    persistCheckbox.checked = st === "writing";
-    persistStatus.textContent =
-      st === "writing"
-        ? "Saving /data (shared with Jupyter, Containers & VS Code)"
-        : st === "error"
-          ? opfs.lastError() || "OPFS error"
-          : "In-memory only";
-  }
+  dataPanel = mountDesktopDataPanel({
+    workspace,
+    opfs,
+    localMounts,
+    isDataMountFailed: () => dataMountFailed,
+    appendLog,
+  });
 
   const opfsInitPromise = opfs
     .initOnStartup({
@@ -116,19 +95,12 @@ export function initDesktopRuntime(shell: DesktopShellDeps): DesktopRuntime {
     })
     .catch((err) => {
       appendLog(`\nOPFS startup: ${errorText(err)}\n`);
+    })
+    .finally(async () => {
+      dataPanel?.syncPersistUi();
+      await localMounts.restore().catch(() => {});
+      dataPanel?.enableMountButton();
     });
-  void opfsInitPromise.finally(() => syncPersistUi());
-
-  if (persistCheckbox) {
-    persistCheckbox.addEventListener("change", () => {
-      const want = persistCheckbox.checked;
-      persistCheckbox.disabled = true;
-      void (want ? opfs.enableAndSync() : opfs.disable())
-        .catch((err) => appendLog(`\nOPFS toggle failed: ${errorText(err)}\n`))
-        .finally(() => syncPersistUi());
-    });
-  }
-  syncPersistUi();
 
   let activeCvmfs: Cvmfs | undefined;
   let attachedDesktop: AttachedDesktop | undefined;
@@ -292,6 +264,7 @@ export function initDesktopRuntime(shell: DesktopShellDeps): DesktopRuntime {
       attachedDesktop = undefined;
       displayScaleButton.disabled = true;
       session.abort();
+      void localMounts.attachRuntime(undefined).catch(() => {});
       void (vm ? vm.stop().catch(() => {}) : Promise.resolve()).finally(() => void cacheManager.vmStopped());
       status.textContent = errorText(error);
       appendLog(`\n${errorText(error)}\n`);
@@ -396,11 +369,14 @@ export function initDesktopRuntime(shell: DesktopShellDeps): DesktopRuntime {
       try {
         await vm.mount("/data", workspace.memory, { readOnly: false, timeout: 60_000 });
         dataMountFailed = false;
+        await localMounts.attachRuntime(createDesktopMountableRuntime(vm, workspace, session.signal)).catch((err) => {
+          appendLog(`\nCould not attach local /data folders to desktop VM: ${errorText(err)}\n`);
+        });
       } catch (err) {
         dataMountFailed = true;
         appendLog(`\nCould not mount persistent /data workspace: ${errorText(err)}\n`);
         await opfs.suspend("Guest /data mount failed").catch(() => {});
-        syncPersistUi();
+        dataPanel?.syncPersistUi();
       }
       // Start the optional virpipe socket after the command service is available.
       // The native KMS desktop already uses the virtio-gpu render node.
@@ -490,6 +466,13 @@ export function initDesktopRuntime(shell: DesktopShellDeps): DesktopRuntime {
       setMockCvmfs: (fs) => {
         activeCvmfs = fs;
       },
+      workspace,
+      localMounts,
+      attachDataMountRuntime: (vm, signal) =>
+        localMounts.attachRuntime(createDesktopMountableRuntime(vm, workspace, signal)),
+      detachDataMountRuntime: () => localMounts.attachRuntime(undefined),
+      refreshDataUsage: () => dataPanel?.refreshUsage() ?? Promise.resolve(),
+      waitOpfsReady: () => opfsInitPromise.then(() => undefined),
     },
   };
 }

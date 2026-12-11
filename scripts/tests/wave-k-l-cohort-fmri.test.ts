@@ -785,7 +785,7 @@ test("Wave K: Storage breakdown/safe delete, OpenNeuro prefix narrowing, EEG ERP
     );
 
     // Tutorial 07
-    assert.equal(TUTORIALS.length, 11, `Expected 11 built-in tutorials, got ${TUTORIALS.length}`);
+    assert.equal(TUTORIALS.length, 12, `Expected 12 built-in tutorials, got ${TUTORIALS.length}`);
     const tutPath = await installTutorialNotebook(ws, "bids-cohort-qc-group");
     assert.equal(tutPath, "tutorials/07_bids_cohort_qc_group.ipynb");
     const tutJson = JSON.parse(new TextDecoder().decode(await ws.read(tutPath))) as { nbformat: number; cells: unknown[] };

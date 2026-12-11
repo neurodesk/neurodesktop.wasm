@@ -14,6 +14,7 @@ import { createCrosshairSection } from "./view-crosshair.ts";
 import { buildNiivueDom } from "./view-dom.ts";
 import { runNiivueInit } from "./view-init.ts";
 import { createLayerControls } from "./view-layers.ts";
+import { createMeshSection } from "./view-mesh.ts";
 import { createQcSection } from "./view-qc.ts";
 import { createRoiSection } from "./view-roi.ts";
 import { createSceneSection } from "./view-scene.ts";
@@ -194,6 +195,16 @@ export function createNiivueViewer(
     emitStateChange,
   });
 
+  const meshSection = createMeshSection({
+    nv,
+    state,
+    layerResolver,
+    emitStateChange,
+  });
+  if (spec.showToolbar !== false) {
+    dom.stage.before(meshSection.element);
+  }
+
   const sceneSection = createSceneSection({
     nv,
     io,
@@ -206,6 +217,8 @@ export function createNiivueViewer(
     resetClustersUi: () => clustersSection.reset(),
     resetSidecars: () => qcSection.resetSidecars(),
     syncLayerControls: () => layerControls.syncLayerControls(),
+    syncMeshControls: () => meshSection.syncMeshControls(),
+    applyMeshBookmarkSettings: (idx, bm) => meshSection.applyMeshBookmarkSettings(idx, bm),
     detectDwiSidecarsForBackground: () => qcSection.detectDwiSidecarsForBackground(),
     detectMotionSidecarForBackground: () => qcSection.detectMotionSidecarForBackground(),
     setSliceType: (kind) => layerControls.setSliceType(kind),
@@ -250,6 +263,7 @@ export function createNiivueViewer(
     isCrosshairSynced: () => crosshairSection.syncController.isEnabled(),
     setCrosshairSync: (en) => crosshairSection.setCrosshairSync(en),
     addOverlay: (layer) => layerControls.addOverlay(layer),
+    addMeshOverlay: (layer) => meshSection.addMeshOverlay(layer),
     saveScreenshot: () => layerControls.saveScreenshot(),
   });
 
@@ -260,6 +274,7 @@ export function createNiivueViewer(
     state,
     layerResolver,
     syncLayerControls: () => layerControls.syncLayerControls(),
+    syncMeshControls: () => meshSection.syncMeshControls(),
     detectDwiSidecarsForBackground: () => qcSection.detectDwiSidecarsForBackground(),
     detectMotionSidecarForBackground: () => qcSection.detectMotionSidecarForBackground(),
     emitStateChange,
@@ -335,6 +350,11 @@ export function createNiivueViewer(
     saveDrawingToWorkspace: roiSection.saveDrawingToWorkspace,
     exportDrawingBytes: roiSection.exportDrawingBytes,
     addOverlay: layerControls.addOverlay,
+    addMeshOverlay: meshSection.addMeshOverlay,
+    setMeshOpacity: meshSection.setMeshOpacity,
+    setMeshShader: meshSection.setMeshShader,
+    setFiberRadius: meshSection.setFiberRadius,
+    setFiberColor: meshSection.setFiberColor,
     saveScreenshot: layerControls.saveScreenshot,
   } satisfies NiivueController;
 }

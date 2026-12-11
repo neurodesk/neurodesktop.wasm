@@ -11,7 +11,7 @@ import {
   MAX_DWI_SIDECAR_BYTES,
   type DwiInspectionResult,
 } from "./dwi.ts";
-import { isVolumeFile } from "./formats.ts";
+import { isMeshFile, isVolumeFile } from "./formats.ts";
 import { normalizeWorkspacePath } from "./layer-source.ts";
 import type { NiivueHostIO } from "./host-io.ts";
 
@@ -48,7 +48,7 @@ export async function gzipNiftiBytes(bytes: Uint8Array): Promise<Uint8Array> {
   return new Uint8Array(await new Response(stream).arrayBuffer());
 }
 
-/** Recursively collects up to 60 workspace volume paths (up to depth 3) for the overlay picker. */
+/** Recursively collects up to 60 workspace volume and mesh paths (up to depth 3) for the overlay picker. */
 export async function collectWorkspaceVolumes(
   io: NiivueHostIO,
   dir: string,
@@ -61,7 +61,7 @@ export async function collectWorkspaceVolumes(
     if (entry.name.startsWith(".")) continue;
     if (entry.dir) {
       await collectWorkspaceVolumes(io, entry.path, out, depth + 1);
-    } else if (isVolumeFile(entry.name)) {
+    } else if (isVolumeFile(entry.name) || isMeshFile(entry.name)) {
       out.push(entry.path);
     }
     if (out.length >= 60) break;

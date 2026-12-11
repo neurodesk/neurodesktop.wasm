@@ -1,9 +1,18 @@
-// Consumes `@jupyter-ai/agent-lite` as a non-bundled shared singleton (see `jupyter/package.json`)
-// so Lumino matches the live `IToolRegistry`/`ISkillRegistry`/`IAgentSettings` tokens by object
-// identity; build-time `REQUIRED_FEDERATED` verification in `scripts/build-jupyter.mjs` ensures
-// the provider is bundled.
+// Consumes `@jupyter-ai/agent-lite` and `@jupyter-ai/jupyternaut-lite` as non-bundled
+// shared singletons (see `jupyter/package.json`) so Lumino matches the live
+// `IToolRegistry`/`ISkillRegistry`/`IAgentSettings`/`IProviderRegistry` tokens by
+// object identity; build-time `REQUIRED_FEDERATED` verification in
+// `scripts/build-jupyter.mjs` ensures both providers are bundled.
 import { IAgentSettings, ISkillRegistry, IToolRegistry } from "@jupyter-ai/agent-lite";
+import { IProviderRegistry } from "@jupyter-ai/jupyternaut-lite";
 import type { JupyterFrontEnd, JupyterFrontEndPlugin } from "@jupyterlab/application";
+import {
+  BROWSER_LOCAL_MODEL_INFO,
+  BROWSER_LOCAL_MODELS,
+  BROWSER_LOCAL_PROVIDER_ID,
+  BROWSER_LOCAL_PROVIDER_NAME,
+  createBrowserLocalLanguageModel,
+} from "./ai-local-provider.ts";
 import {
   createNeurodeskAiTools,
   isWrappedAgentTool,
@@ -15,14 +24,15 @@ import { getBridge } from "./bridge.ts";
 
 export const neurodeskAiToolsPlugin: JupyterFrontEndPlugin<void> = {
   id: "@neurodesk/jupyterlite-extension:ai-tools",
-  description: "Registers Neurodesk neuroimaging tools, command guardrails, and skills with Jupyter AI Lite (Jupyternaut).",
+  description: "Registers Neurodesk neuroimaging tools, command guardrails, zero-egress local LLM provider, and skills with Jupyter AI Lite (Jupyternaut).",
   autoStart: true,
-  optional: [IToolRegistry, ISkillRegistry, IAgentSettings],
+  optional: [IToolRegistry, ISkillRegistry, IAgentSettings, IProviderRegistry],
   activate: (
     app: JupyterFrontEnd,
     toolRegistry: IToolRegistry | null,
     skillRegistry: ISkillRegistry | null,
     agentSettings: IAgentSettings | null,
+    providerRegistry: IProviderRegistry | null,
   ) => {
     if (toolRegistry) {
       let settingsReady = false;
@@ -76,6 +86,24 @@ export const neurodeskAiToolsPlugin: JupyterFrontEndPlugin<void> = {
     }
     if (skillRegistry) {
       skillRegistry.registerSkill(NEURODESK_AI_SKILL);
+    }
+    if (providerRegistry && !providerRegistry.getProviderInfo(BROWSER_LOCAL_PROVIDER_ID)) {
+      providerRegistry.registerProvider({
+        id: BROWSER_LOCAL_PROVIDER_ID,
+        name: BROWSER_LOCAL_PROVIDER_NAME,
+        apiKeyRequirement: "none",
+        defaultModels: [...BROWSER_LOCAL_MODELS],
+        modelInfo: { ...BROWSER_LOCAL_MODEL_INFO },
+        supportsBaseURL: false,
+        supportsHeaders: false,
+        supportsToolCalling: false,
+        description:
+          "100% in-browser ONNX LLM via WebGPU/WASM (self-hosted Transformers.js). Prompts and clinical data never leave your browser; weights download once into local browser cache.",
+        factory: (options) =>
+          createBrowserLocalLanguageModel(options.model || BROWSER_LOCAL_MODELS[0]) as ReturnType<
+            IProviderRegistry["createChatModel"]
+          > & object,
+      });
     }
   },
 };

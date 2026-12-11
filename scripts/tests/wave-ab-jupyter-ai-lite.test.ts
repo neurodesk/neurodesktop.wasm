@@ -246,7 +246,7 @@ describe("Wave AB — Neurodesk AI tools execution", () => {
     return { byName, executed, registeredCommands };
   }
 
-  it("registers exactly 7 Neurodesk tools", () => {
+  it("registers all 11 Neurodesk tools", () => {
     const { byName } = buildTools();
     assert.deepEqual([...byName.keys()], [
       "neurodesk_workspace_summary",
@@ -256,6 +256,10 @@ describe("Wave AB — Neurodesk AI tools execution", () => {
       "neurodesk_open_in_niivue",
       "neurodesk_open_tool",
       "neurodesk_pin_container",
+      "neurodesk_inspect_nifti_header",
+      "neurodesk_inspect_eeg_header",
+      "neurodesk_create_pipeline",
+      "neurodesk_run_boutiques_tool",
     ]);
   });
 
@@ -535,6 +539,8 @@ describe("Wave AB — Packaging and approval-gate config invariants", () => {
       "neurodesk:open-display",
       "neurodesk:open-in-gui-app",
       "neurodesk:pin-notebook-container",
+      "neurodesk:export-session-bundle",
+      "neurodesk:import-session-bundle",
     ];
     for (const cmd of requiredCommands) {
       assert.ok(gated.includes(cmd), `Expected ${cmd} in commandsRequiringApproval`);

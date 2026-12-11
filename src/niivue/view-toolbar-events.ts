@@ -1,4 +1,5 @@
 import type { Niivue } from "@niivue/niivue";
+import { isMeshFile, isTractFile } from "./formats.ts";
 import type { NiivueHostIO } from "./host-io.ts";
 import { activeVolumeIndex, showBanner, type NiivueDomRefs, type NiivueViewState } from "./view-context.ts";
 import { collectWorkspaceVolumes } from "./view-sidecars.ts";
@@ -37,6 +38,7 @@ export interface ToolbarEventsDeps {
   isCrosshairSynced: () => boolean;
   setCrosshairSync: (enabled: boolean) => void;
   addOverlay: (layer: NiivueLayerSpec) => Promise<void>;
+  addMeshOverlay: (layer: NiivueLayerSpec) => Promise<void>;
   saveScreenshot: () => void;
 }
 
@@ -220,10 +222,15 @@ export function wireNiivueToolbarEvents(deps: ToolbarEventsDeps): { dispose: () 
         const item = document.createElement("button");
         item.type = "button";
         item.className = "nv-overlay-item";
-        item.textContent = `/data/${path}`;
+        const isMesh = isMeshFile(path);
+        const tag = isTractFile(path) ? " [tract]" : isMesh ? " [mesh]" : "";
+        item.textContent = `/data/${path}${tag}`;
         item.addEventListener("click", () => {
           dom.overlayMenu!.hidden = true;
-          void deps.addOverlay({ path, colormap: "hot", opacity: 0.65 }).catch((err) => {
+          const op = isMesh
+            ? deps.addMeshOverlay({ path, opacity: 0.85 })
+            : deps.addOverlay({ path, colormap: "hot", opacity: 0.65 });
+          void op.catch((err) => {
             showBanner(dom, state, `Could not load overlay ${path}: ${err instanceof Error ? err.message : err}`, true);
           });
         });

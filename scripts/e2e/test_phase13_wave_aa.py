@@ -166,7 +166,7 @@ def test_37_wave_aa_light_and_dark_theme_visual_audit(smoke: SmokeSession) -> No
             assert desk_audit["switcherLogoWidth"] >= 40, f"index.html ({scheme}) logo missing: {desk_audit}"
             assert (desk_audit["headerContrast"] or 0) >= 4.5, f"index.html ({scheme}) low header contrast: {desk_audit}"
             # Verify Full Desktop OPFS /data persistence checkbox is mounted in Diagnostics
-            desk.locator("#diagnostics summary").click()
+            desk.locator("#diagnostics > summary").click()
             persist_cb = desk.locator("#persist-data")
             persist_cb.wait_for(state="visible", timeout=10000)
             desk.locator("#persist-status").wait_for(state="visible", timeout=10000)

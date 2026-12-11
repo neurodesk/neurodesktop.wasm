@@ -28,6 +28,10 @@ EXPECTED_NEURODESK_TOOL_SCHEMAS: dict[str, tuple[set[str], set[str]]] = {
     "neurodesk_open_in_niivue": ({"path"}, {"path"}),
     "neurodesk_open_tool": ({"tool"}, {"tool"}),
     "neurodesk_pin_container": ({"path", "tool", "version", "build", "clear"}, {"path"}),
+    "neurodesk_inspect_nifti_header": ({"path"}, {"path"}),
+    "neurodesk_inspect_eeg_header": ({"path"}, {"path"}),
+    "neurodesk_create_pipeline": ({"name", "outputPath", "steps"}, {"name", "steps"}),
+    "neurodesk_run_boutiques_tool": ({"descriptorId", "values"}, {"descriptorId", "values"}),
 }
 
 
@@ -435,10 +439,11 @@ def test_39_wave_ab_jupyter_ai_lite_tools_and_agent_loop(smoke: SmokeSession) ->
 
         # Create a new chat in the main area on the Neurodesk default drive.
         chat_card.click()
-        tools_btn = lab.locator('button[aria-label*="Tools ("]:visible').first
+        # Wait for the React effect to auto-select all 16 tools (5 built-in + 11 Neurodesk).
+        tools_btn = lab.locator('button[aria-label*="16/16"]:visible').first
         tools_btn.wait_for(state="visible", timeout=20000)
         aria = tools_btn.get_attribute("aria-label") or ""
-        assert "12/12" in aria, f"Expected 12/12 tools selected (5 built-in + 7 Neurodesk), got: {aria!r}"
+        assert "16/16" in aria, f"Expected 16/16 tools selected (5 built-in + 11 Neurodesk), got: {aria!r}"
 
         # Open Tools selector popover and assert all 7 Neurodesk tool IDs are listed.
         tools_btn.click()

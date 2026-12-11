@@ -1,8 +1,13 @@
 import type { NiiVueVolumeLike } from "./analysis.ts";
 import {
+  FIBER_COLOR_MODES,
+  MESH_SHADERS,
   SCENE_BOOKMARK_SCHEMA_VERSION,
+  type FiberColorMode,
   type LoadedLabelAtlas,
+  type MeshShaderName,
   type NiivueSceneBookmark,
+  type SceneBookmarkMesh,
 } from "./atlas.ts";
 import {
   allocateClusterDsegPaths,
@@ -30,6 +35,8 @@ export interface BookmarkVolumeLike {
 export interface BookmarkMeshLike {
   id: string;
   opacity?: number;
+  fiberRadius?: number;
+  fiberColor?: string;
 }
 
 /** Builds a workspace-only `.niivue.json` scene bookmark object from current viewer layers. */
@@ -38,6 +45,7 @@ export function buildSceneBookmarkSnapshot(options: {
   meshes: readonly BookmarkMeshLike[];
   volumeWorkspacePaths: ReadonlyMap<string, string>;
   meshWorkspacePaths: ReadonlyMap<string, string>;
+  meshShaderNames?: ReadonlyMap<string, MeshShaderName>;
   validColormaps: readonly string[];
   sliceType: NiivueSceneBookmark["sliceType"];
   crosshairMM?: readonly [number, number, number];
@@ -85,14 +93,33 @@ export function buildSceneBookmarkSnapshot(options: {
     }
     return layer;
   });
-  if (!volumes.length) throw new Error("No volumes loaded to bookmark.");
 
-  const meshes = options.meshes
-    .map((m) => {
+  const meshes: SceneBookmarkMesh[] = options.meshes
+    .map((m): SceneBookmarkMesh | undefined => {
       const wsPath = options.meshWorkspacePaths.get(m.id);
-      return wsPath ? { path: wsPath, opacity: typeof m.opacity === "number" ? m.opacity : 1 } : undefined;
+      if (!wsPath) return undefined;
+      const entry: SceneBookmarkMesh = {
+        path: wsPath,
+        opacity: typeof m.opacity === "number" && Number.isFinite(m.opacity) ? Math.max(0, Math.min(1, m.opacity)) : 1,
+      };
+      const shader = options.meshShaderNames?.get(m.id);
+      if (shader && (MESH_SHADERS as readonly string[]).includes(shader)) {
+        entry.shader = shader;
+      }
+      if (typeof m.fiberRadius === "number" && Number.isFinite(m.fiberRadius) && m.fiberRadius >= 0 && m.fiberRadius <= 10) {
+        entry.fiberRadius = m.fiberRadius;
+      }
+      if (typeof m.fiberColor === "string") {
+        const norm = m.fiberColor === "DPV" ? "DPV0" : m.fiberColor;
+        if ((FIBER_COLOR_MODES as readonly string[]).includes(norm)) {
+          entry.fiberColor = norm as FiberColorMode;
+        }
+      }
+      return entry;
     })
-    .filter((m): m is { path: string; opacity: number } => Boolean(m));
+    .filter((m): m is SceneBookmarkMesh => Boolean(m));
+
+  if (!volumes.length && !meshes.length) throw new Error("No volumes or meshes loaded to bookmark.");
 
   return {
     schemaVersion: SCENE_BOOKMARK_SCHEMA_VERSION,
@@ -116,10 +143,14 @@ export async function resolveBookmarkSavePath(
     const normalized = normalizeWorkspacePath(targetPath);
     return io.outputPathFor ? io.outputPathFor(normalized).path : normalized;
   }
-  const baseVol = bookmark.volumes[0].path;
-  const slash = baseVol.lastIndexOf("/");
-  const dir = slash >= 0 ? baseVol.slice(0, slash) : "";
-  const stem = (slash >= 0 ? baseVol.slice(slash + 1) : baseVol).replace(/\.nii(\.gz)?$/i, "") || "scene";
+  const basePath = bookmark.volumes[0]?.path ?? bookmark.meshes?.[0]?.path ?? "scene";
+  const slash = basePath.lastIndexOf("/");
+  const dir = slash >= 0 ? basePath.slice(0, slash) : "";
+  const stem =
+    (slash >= 0 ? basePath.slice(slash + 1) : basePath).replace(
+      /\.(nii(\.gz)?|gii|mz3|trk|tck|trx|pial|white|inflated|stl|obj|vtk|ply)$/i,
+      "",
+    ) || "scene";
   const desired = `${stem}.niivue.json`;
   const rawDest = io.uniquePath ? await io.uniquePath(dir, desired) : (dir ? `${dir}/${desired}` : desired);
   return io.outputPathFor ? io.outputPathFor(rawDest).path : rawDest;

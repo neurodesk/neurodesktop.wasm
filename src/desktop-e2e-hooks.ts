@@ -1,11 +1,20 @@
 import type { WorkerKernel } from "unkernel/web";
+import type { Workspace } from "./app/files.ts";
 import type { Cvmfs } from "./cvmfs/filesystem.ts";
+import type { DesktopVmMountLike } from "./desktop-data-panel.ts";
+import type { LocalMountsLike } from "./storage/local-mount-types.ts";
 
 export interface DesktopE2EHost {
   attachDesktopDisplay: (vm: WorkerKernel, signal: AbortSignal) => HTMLCanvasElement;
   activateDesktopSessionUi: (vm: WorkerKernel, canvas: HTMLCanvasElement, signal: AbortSignal) => void;
   appendLog: (message: string) => void;
   setMockCvmfs: (fs: Cvmfs | undefined) => void;
+  workspace: Workspace;
+  localMounts: LocalMountsLike;
+  attachDataMountRuntime: (vm: DesktopVmMountLike, signal: AbortSignal) => Promise<void>;
+  detachDataMountRuntime: () => Promise<void>;
+  refreshDataUsage: () => Promise<void>;
+  waitOpfsReady: () => Promise<void>;
 }
 
 interface MountFsLike {
@@ -98,6 +107,7 @@ export function installDesktopE2EHooks(host: DesktopE2EHost): void {
 
   const canvas = host.attachDesktopDisplay(fakeVm, session.signal);
   host.activateDesktopSessionUi(fakeVm, canvas, session.signal);
+  void host.attachDataMountRuntime(fakeVm, session.signal).catch(() => {});
 
   const api = {
     getState() {
@@ -107,7 +117,23 @@ export function installDesktopE2EHooks(host: DesktopE2EHost): void {
         execCalls: execCalls.map((c) => ({ program: c.program, args: [...c.args] })),
         mountHistory: mountHistory.map((m) => ({ ...m })),
         activeMount: activeMount ? { path: activeMount.path, readOnly: activeMount.readOnly } : null,
+        localDataMounts: host.localMounts.entries(),
       };
+    },
+    async writeDataFile(relPath: string, text: string) {
+      await host.waitOpfsReady();
+      await host.workspace.write(relPath, new TextEncoder().encode(text));
+      await host.refreshDataUsage();
+    },
+    async listDataFiles(): Promise<string[]> {
+      await host.waitOpfsReady();
+      return host.workspace.find(/./);
+    },
+    async waitOpfsReady(): Promise<void> {
+      await host.waitOpfsReady();
+    },
+    async refreshDataUsage(): Promise<void> {
+      await host.refreshDataUsage();
     },
     queueMountOutcomes(errors: Array<string | null>) {
       queuedMountErrors.push(...errors);
@@ -166,6 +192,7 @@ export function installDesktopE2EHooks(host: DesktopE2EHost): void {
     },
     dispose() {
       session.abort();
+      void host.detachDataMountRuntime().catch(() => {});
     },
   };
 

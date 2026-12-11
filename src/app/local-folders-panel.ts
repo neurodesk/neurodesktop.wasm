@@ -12,6 +12,8 @@ export interface LocalFoldersPanelOptions {
   notify: (message: string, kind?: "info" | "error") => void;
   confirm?: (message: string, options?: ConfirmOptions) => Promise<boolean>;
   promptText?: (message: string, defaultValue?: string, confirmLabel?: string) => Promise<string | undefined>;
+  /** Prefix for `data-testid` attributes (defaults to `"containers"`). */
+  testIdPrefix?: string;
 }
 
 function errorText(error: unknown): string {
@@ -89,6 +91,7 @@ export function mountLocalFoldersPanel(options: LocalFoldersPanelOptions): {
     notify,
     confirm = ask,
     promptText = defaultPromptText,
+    testIdPrefix = "containers",
   } = options;
 
   const render = () => {
@@ -114,8 +117,8 @@ export function mountLocalFoldersPanel(options: LocalFoldersPanelOptions): {
       card.className = `local-folder-card${entry.state !== "mounted" ? " remembered" : ""}`;
       card.dataset.testid =
         entry.state === "mounted"
-          ? `containers-local-folder-${entry.name}`
-          : `containers-remembered-folder-${entry.name}`;
+          ? `${testIdPrefix}-local-folder-${entry.name}`
+          : `${testIdPrefix}-remembered-folder-${entry.name}`;
 
       const top = document.createElement("div");
       top.className = "local-folder-top";
@@ -123,7 +126,7 @@ export function mountLocalFoldersPanel(options: LocalFoldersPanelOptions): {
       title.textContent = entry.state === "mounted" ? `/data/${entry.name}` : entry.label;
       const badge = document.createElement("span");
       badge.className = "local-folder-badge";
-      badge.dataset.testid = `containers-local-folder-badge-${entry.name}`;
+      badge.dataset.testid = `${testIdPrefix}-local-folder-badge-${entry.name}`;
       badge.textContent = avail.badgeText;
       top.append(title, badge);
       card.append(top);
@@ -143,7 +146,7 @@ export function mountLocalFoldersPanel(options: LocalFoldersPanelOptions): {
         const clickedName = entry.name;
         const btn = document.createElement("button");
         btn.type = "button";
-        btn.dataset.testid = `containers-local-folder-copy-${entry.name}`;
+        btn.dataset.testid = `${testIdPrefix}-local-folder-copy-${entry.name}`;
         btn.textContent = "Copy to /data…";
         btn.title = "Copy files from this local mount into the in-memory /data workspace";
         btn.addEventListener("click", () => {
@@ -197,7 +200,7 @@ export function mountLocalFoldersPanel(options: LocalFoldersPanelOptions): {
         const clickedAccess = entry.access;
         const btn = document.createElement("button");
         btn.type = "button";
-        btn.dataset.testid = `containers-local-folder-export-${entry.name}`;
+        btn.dataset.testid = `${testIdPrefix}-local-folder-export-${entry.name}`;
         btn.textContent = "Export /data → Folder…";
         btn.title = "Explicitly export in-memory /data outputs to this local host folder (never deletes host files)";
         btn.addEventListener("click", () => {
@@ -258,7 +261,7 @@ export function mountLocalFoldersPanel(options: LocalFoldersPanelOptions): {
         const savedId = entry.savedId;
         const btn = document.createElement("button");
         btn.type = "button";
-        btn.dataset.testid = `containers-local-folder-reconnect-${entry.name}`;
+        btn.dataset.testid = `${testIdPrefix}-local-folder-reconnect-${entry.name}`;
         btn.textContent = "Reconnect";
         btn.title = "Grant read-only access to mount this remembered folder at /data";
         btn.addEventListener("click", () => {
@@ -279,7 +282,7 @@ export function mountLocalFoldersPanel(options: LocalFoldersPanelOptions): {
       if (avail.canAllowWrites) {
         const btn = document.createElement("button");
         btn.type = "button";
-        btn.dataset.testid = `containers-local-folder-upgrade-${entry.name}`;
+        btn.dataset.testid = `${testIdPrefix}-local-folder-upgrade-${entry.name}`;
         btn.textContent = "Allow Writes";
         btn.title = "Upgrade this read-only mount to read-write";
         btn.addEventListener("click", () => {
@@ -299,7 +302,7 @@ export function mountLocalFoldersPanel(options: LocalFoldersPanelOptions): {
       if (avail.canUnmount) {
         const btn = document.createElement("button");
         btn.type = "button";
-        btn.dataset.testid = `containers-local-folder-unmount-${entry.name}`;
+        btn.dataset.testid = `${testIdPrefix}-local-folder-unmount-${entry.name}`;
         btn.textContent = "Unmount";
         btn.title = "Detach this local folder for the current session";
         btn.addEventListener("click", () => {
@@ -320,7 +323,7 @@ export function mountLocalFoldersPanel(options: LocalFoldersPanelOptions): {
         const savedId = entry.savedId;
         const btn = document.createElement("button");
         btn.type = "button";
-        btn.dataset.testid = `containers-local-folder-forget-${entry.name}`;
+        btn.dataset.testid = `${testIdPrefix}-local-folder-forget-${entry.name}`;
         btn.textContent = "Forget";
         btn.title = "Remove this remembered folder from browser storage (never touches host files)";
         btn.addEventListener("click", () => {

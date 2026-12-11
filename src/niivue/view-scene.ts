@@ -29,6 +29,8 @@ export interface SceneSectionDeps {
   resetClustersUi: () => void;
   resetSidecars: () => void;
   syncLayerControls: () => void;
+  syncMeshControls?: () => void;
+  applyMeshBookmarkSettings?: (idx: number, bm: NonNullable<NiivueSceneBookmark["meshes"]>[number]) => void;
   detectDwiSidecarsForBackground: () => Promise<void>;
   detectMotionSidecarForBackground: () => Promise<void>;
   setSliceType: (kind: "axial" | "coronal" | "sagittal" | "multiplanar" | "render") => void;
@@ -85,6 +87,7 @@ export function createSceneSection(deps: SceneSectionDeps) {
       meshes: nv.meshes as unknown as Parameters<typeof buildSceneBookmarkSnapshot>[0]["meshes"],
       volumeWorkspacePaths: state.volumeWorkspacePaths,
       meshWorkspacePaths: state.meshWorkspacePaths,
+      meshShaderNames: state.meshShaderNames,
       validColormaps: COLORMAPS,
       sliceType: sliceMap[state.currentSliceType] ?? "multiplanar",
       crosshairMM: state.currentCrosshairMM,
@@ -139,17 +142,19 @@ export function createSceneSection(deps: SceneSectionDeps) {
     deps.stopCinePlayback();
     try {
       if (state.disposed || !state.ready) return bookmark;
-      await nv.loadVolumes(
-        resolvedVols.map((r, idx) => ({
-          url: r.url,
-          name: r.name,
-          colormap: bookmark.volumes[idx].colormap ?? (idx === 0 ? "gray" : "hot"),
-          opacity: bookmark.volumes[idx].opacity ?? (idx === 0 ? 1 : 0.65),
-          ...(bookmark.volumes[idx].cal_min !== undefined ? { cal_min: bookmark.volumes[idx].cal_min } : {}),
-          ...(bookmark.volumes[idx].cal_max !== undefined ? { cal_max: bookmark.volumes[idx].cal_max } : {}),
-          ...(bookmark.volumes[idx].colormapNegative ? { colormapNegative: bookmark.volumes[idx].colormapNegative } : {}),
-        })),
-      );
+      if (resolvedVols.length || nv.volumes.length) {
+        await nv.loadVolumes(
+          resolvedVols.map((r, idx) => ({
+            url: r.url,
+            name: r.name,
+            colormap: bookmark.volumes[idx].colormap ?? (idx === 0 ? "gray" : "hot"),
+            opacity: bookmark.volumes[idx].opacity ?? (idx === 0 ? 1 : 0.65),
+            ...(bookmark.volumes[idx].cal_min !== undefined ? { cal_min: bookmark.volumes[idx].cal_min } : {}),
+            ...(bookmark.volumes[idx].cal_max !== undefined ? { cal_max: bookmark.volumes[idx].cal_max } : {}),
+            ...(bookmark.volumes[idx].colormapNegative ? { colormapNegative: bookmark.volumes[idx].colormapNegative } : {}),
+          })),
+        );
+      }
       if (state.disposed || !state.ready) return bookmark;
       state.volumeWorkspacePaths.clear();
       state.volumeXformCode.clear();
@@ -183,6 +188,7 @@ export function createSceneSection(deps: SceneSectionDeps) {
         nv.updateGLVolume();
       }
       state.meshWorkspacePaths.clear();
+      state.meshShaderNames.clear();
       if (resolvedMeshes.length) {
         if (state.disposed || !state.ready) return bookmark;
         await nv.loadMeshes(
@@ -195,7 +201,10 @@ export function createSceneSection(deps: SceneSectionDeps) {
         if (state.disposed || !state.ready) return bookmark;
         for (let idx = 0; idx < resolvedMeshes.length; idx++) {
           const m = nv.meshes[idx];
-          if (m) state.meshWorkspacePaths.set(m.id, bookmark.meshes![idx].path);
+          if (m) {
+            state.meshWorkspacePaths.set(m.id, bookmark.meshes![idx].path);
+            deps.applyMeshBookmarkSettings?.(idx, bookmark.meshes![idx]);
+          }
         }
       } else if (nv.meshes.length) {
         if (state.disposed || !state.ready) return bookmark;
@@ -212,7 +221,9 @@ export function createSceneSection(deps: SceneSectionDeps) {
     deps.resetClustersUi();
     deps.resetSidecars();
     state.selectedLayer = Math.max(0, nv.volumes.length - 1);
+    state.selectedMesh = Math.max(0, nv.meshes.length - 1);
     deps.syncLayerControls();
+    deps.syncMeshControls?.();
     void deps.detectDwiSidecarsForBackground();
     void deps.detectMotionSidecarForBackground();
     if (bookmark.sliceType) deps.setSliceType(bookmark.sliceType);

@@ -1,0 +1,340 @@
+import type { Fs } from "unkernel";
+import { formatSize, type Workspace } from "./app/files.ts";
+import { mountLocalFoldersPanel } from "./app/local-folders-panel.ts";
+import { ask } from "./app/ui.ts";
+import { errorText } from "./desktop-shell.ts";
+import type { LocalMountsLike, MountableRuntime } from "./storage/local-mount-types.ts";
+import { isOpfsSupported, type OpfsPersistence } from "./storage/opfs.ts";
+
+export interface DesktopVmMountLike {
+  mount(
+    path: string,
+    fs: Fs,
+    options?: { readOnly?: boolean; timeout?: number },
+  ): Promise<{ unmount(): Promise<void> }>;
+}
+
+/**
+ * Adapts Full Desktop's `WorkerKernel` into the `MountableRuntime` contract used by
+ * `LocalMounts` / `LazyLocalMounts`, mounting each remembered local folder at `/data/<name>`.
+ */
+export function createDesktopMountableRuntime(
+  vm: DesktopVmMountLike,
+  workspace: Pick<Workspace, "memory">,
+  signal?: AbortSignal,
+): MountableRuntime {
+  const folderMounts = new Map<string, { unmount(): Promise<void> }>();
+
+  return {
+    async mountFolder(name, fs, options) {
+      if (signal?.aborted) throw new Error("Desktop VM session has stopped.");
+      if (!/^[^/\0]+$/.test(name) || name === "." || name === "..") {
+        throw new Error(`Invalid folder name: ${name}`);
+      }
+      const existing = folderMounts.get(name);
+      if (existing) {
+        folderMounts.delete(name);
+        await existing.unmount().catch(() => {});
+      }
+      if (signal?.aborted) throw new Error("Desktop VM session has stopped.");
+      workspace.memory.mkdirp(`/${name}`);
+      const handle = await vm.mount(`/data/${name}`, fs, {
+        readOnly: options?.readOnly,
+        timeout: 60_000,
+      });
+      if (signal?.aborted) {
+        await handle.unmount().catch(() => {});
+        throw new Error("Desktop VM session has stopped.");
+      }
+      const wrapped = {
+        async unmount() {
+          if (folderMounts.get(name) === wrapped) {
+            folderMounts.delete(name);
+          }
+          await handle.unmount();
+        },
+      };
+      folderMounts.set(name, wrapped);
+      return wrapped;
+    },
+
+    async unmountFolder(name) {
+      const mount = folderMounts.get(name);
+      if (!mount) return;
+      folderMounts.delete(name);
+      if (signal?.aborted) return;
+      await mount.unmount();
+    },
+  };
+}
+
+export interface DesktopDataPanelOptions {
+  workspace: Workspace;
+  opfs: OpfsPersistence;
+  localMounts: LocalMountsLike;
+  isDataMountFailed: () => boolean;
+  appendLog: (message: string) => void;
+  reload?: () => void;
+}
+
+export interface DesktopDataPanelController {
+  syncPersistUi: () => void;
+  refreshUsage: () => Promise<void>;
+  enableMountButton: () => void;
+  dispose: () => void;
+}
+
+/**
+ * Wires Full Desktop's Session panel `/data` parity controls:
+ * - OPFS Persist toggle + live "Reload & Take Lock" handoff when a sibling writer tab closes
+ * - `/data` Space Breakdown with safe targeted delete (`deleteWorkspaceEntrySafe`)
+ * - Remembered FSAA `/data/<mount>` Local Folders (`mountLocalFoldersPanel`)
+ */
+export function mountDesktopDataPanel(options: DesktopDataPanelOptions): DesktopDataPanelController {
+  const { workspace, opfs, localMounts, isDataMountFailed, appendLog } = options;
+  const reload = options.reload ?? (() => location.reload());
+
+  const persistCheckbox = document.querySelector<HTMLInputElement>("#persist-data");
+  const persistStatus = document.querySelector<HTMLElement>("#persist-status");
+  const persistReloadBtn = document.querySelector<HTMLButtonElement>("#persist-reload");
+  const usageDetails = document.querySelector<HTMLDetailsElement>("#desktop-data-storage");
+  const usageTotalEl = document.querySelector<HTMLElement>("#desktop-usage-total");
+  const usageRefreshBtn = document.querySelector<HTMLButtonElement>("#desktop-usage-refresh");
+  const usageNoteEl = document.querySelector<HTMLElement>("#desktop-usage-note");
+  const usageListEl = document.querySelector<HTMLElement>("#desktop-usage-list");
+  const mountFolderBtn = document.querySelector<HTMLButtonElement>("#desktop-mount-folder");
+  const localFoldersHost = document.querySelector<HTMLElement>("#desktop-local-folders");
+
+  let disposed = false;
+  let usageRefreshGen = 0;
+
+  function setUsageNote(text: string): void {
+    if (!usageNoteEl) return;
+    usageNoteEl.textContent = text;
+    usageNoteEl.hidden = !text;
+  }
+
+  function syncPersistUi(): void {
+    if (!persistCheckbox || !persistStatus) return;
+    if (isDataMountFailed()) {
+      persistCheckbox.checked = false;
+      persistCheckbox.disabled = true;
+      if (persistReloadBtn) persistReloadBtn.hidden = true;
+      persistStatus.textContent = "Unavailable (guest /data mount failed)";
+      return;
+    }
+    if (!isOpfsSupported()) {
+      persistCheckbox.checked = false;
+      persistCheckbox.disabled = true;
+      if (persistReloadBtn) persistReloadBtn.hidden = true;
+      persistStatus.textContent = "OPFS unavailable in this browser";
+      return;
+    }
+    const st = opfs.state();
+    const lockFree = st === "readonly" && opfs.writerLockAvailable();
+    if (persistReloadBtn) persistReloadBtn.hidden = !lockFree;
+    if (st === "readonly") {
+      persistCheckbox.checked = false;
+      persistCheckbox.disabled = true;
+      persistStatus.textContent = lockFree
+        ? "Other tab closed — reload to save /data"
+        : "Read-only (another tab is saving /data)";
+      return;
+    }
+    persistCheckbox.disabled = false;
+    persistCheckbox.checked = st === "writing";
+    persistStatus.textContent =
+      st === "writing"
+        ? "Saving /data (shared with Jupyter, Containers & VS Code)"
+        : st === "error"
+          ? opfs.lastError() || "OPFS error"
+          : "In-memory only";
+  }
+
+  if (persistCheckbox) {
+    persistCheckbox.addEventListener("change", () => {
+      const want = persistCheckbox.checked;
+      persistCheckbox.disabled = true;
+      void (want ? opfs.enableAndSync() : opfs.disable())
+        .catch((err) => appendLog(`\nOPFS toggle failed: ${errorText(err)}\n`))
+        .finally(() => {
+          syncPersistUi();
+          if (usageDetails?.open) void refreshUsage();
+        });
+    });
+  }
+
+  if (persistReloadBtn) {
+    persistReloadBtn.addEventListener("click", () => {
+      void (async () => {
+        const free = await opfs.probeWriterLockAvailable();
+        syncPersistUi();
+        if (!free) {
+          if (persistStatus) {
+            persistStatus.textContent = "Another Neurodesk tab still holds the /data OPFS write lock.";
+          }
+          return;
+        }
+        reload();
+      })();
+    });
+  }
+
+  async function refreshUsage(): Promise<void> {
+    if (disposed || !usageListEl || !usageTotalEl) return;
+    const gen = ++usageRefreshGen;
+    try {
+      const { inspectWorkspaceUsage, deleteWorkspaceEntrySafe } = await import("./storage/workspace-usage.ts");
+      const usage = inspectWorkspaceUsage(workspace);
+      if (disposed || gen !== usageRefreshGen) return;
+      usageTotalEl.textContent = `${usage.totalFiles} file(s) · ${formatSize(usage.totalBytes)}${usage.truncated ? " (truncated)" : ""}`;
+      usageListEl.replaceChildren();
+      if (usage.entries.length === 0 && usage.mountedFolders.length === 0) {
+        const empty = document.createElement("div");
+        empty.className = "muted";
+        empty.textContent = "/data is empty.";
+        usageListEl.append(empty);
+        return;
+      }
+      for (const entry of usage.entries) {
+        const row = document.createElement("div");
+        row.className = "desktop-usage-row";
+        row.dataset.testid = `desktop-usage-entry-${entry.path}`;
+
+        const info = document.createElement("div");
+        info.className = "desktop-usage-info";
+        const name = document.createElement("code");
+        name.textContent = entry.isDir ? `${entry.path}/` : entry.path;
+        const meta = document.createElement("span");
+        meta.className = "muted";
+        meta.textContent = ` · ${formatSize(entry.bytes)} (${entry.fileCount} file${entry.fileCount === 1 ? "" : "s"})`;
+        info.append(name, meta);
+
+        const delBtn = document.createElement("button");
+        delBtn.type = "button";
+        delBtn.textContent = "Delete";
+        delBtn.dataset.testid = `desktop-usage-delete-${entry.path}`;
+        const canDelete = entry.deletable && !opfs.isReadOnly() && !isDataMountFailed();
+        delBtn.disabled = !canDelete;
+        if (!canDelete) {
+          delBtn.title = opfs.isReadOnly()
+            ? "Tab is read-only — reload to take the /data write lock first."
+            : isDataMountFailed()
+              ? "Guest /data mount is unavailable."
+              : (entry.reason ?? "Protected entry");
+        }
+        delBtn.addEventListener("click", () => {
+          void (async () => {
+            if (opfs.isReadOnly()) {
+              setUsageNote("Tab is read-only — reload to take the /data write lock first.");
+              return;
+            }
+            const label = entry.isDir
+              ? `/data/${entry.path}/ (${entry.fileCount} files, ${formatSize(entry.bytes)})`
+              : `/data/${entry.path} (${formatSize(entry.bytes)})`;
+            const ok = await ask(
+              `Delete ${label}? This removes it from /data${opfs.isEnabled() ? " and persisted OPFS storage" : ""}.`,
+              { confirm: "Delete", cancel: "Cancel", danger: true },
+            );
+            if (!ok) return;
+            try {
+              const res = await deleteWorkspaceEntrySafe(workspace, {
+                path: entry.path,
+                expectedBytes: entry.bytes,
+                expectedMtimeMs: entry.mtimeMs,
+                isReadonlyTab: opfs.isReadOnly(),
+              });
+              setUsageNote(`Deleted /data/${res.path} (freed ${formatSize(res.freedBytes)}).`);
+              await refreshUsage();
+            } catch (err) {
+              setUsageNote(`Delete failed: ${errorText(err)}`);
+              await refreshUsage();
+            }
+          })();
+        });
+
+        row.append(info, delBtn);
+        usageListEl.append(row);
+      }
+      if (usage.mountedFolders.length > 0) {
+        const mounted = document.createElement("div");
+        mounted.className = "muted";
+        mounted.textContent = `Mounted host folders (not deleted here): ${usage.mountedFolders.join(", ")}`;
+        usageListEl.append(mounted);
+      }
+    } catch (err) {
+      if (!disposed) setUsageNote(`Could not inspect /data usage: ${errorText(err)}`);
+    }
+  }
+
+  usageDetails?.addEventListener("toggle", () => {
+    if (usageDetails.open) void refreshUsage();
+  });
+  usageRefreshBtn?.addEventListener("click", () => {
+    setUsageNote("");
+    void refreshUsage();
+  });
+
+  let localPanel: { render: () => void; dispose: () => void } | undefined;
+  if (localFoldersHost) {
+    localPanel = mountLocalFoldersPanel({
+      host: localFoldersHost,
+      workspace,
+      localMounts,
+      refreshExplorer: async () => {
+        if (usageDetails?.open) await refreshUsage();
+      },
+      expandFolder: () => {},
+      notify: (msg) => {
+        setUsageNote(msg);
+        appendLog(`\nLocal /data folder: ${msg}\n`);
+      },
+      confirm: ask,
+      testIdPrefix: "desktop",
+    });
+  }
+
+  function enableMountButton(): void {
+    if (!mountFolderBtn) return;
+    mountFolderBtn.disabled = localMounts.capability === "none";
+    if (localMounts.capability === "none") {
+      mountFolderBtn.title = "This browser cannot mount local folders into /data.";
+    } else if (localMounts.capability === "file-list") {
+      mountFolderBtn.title = "Mount a local folder into /data (read-only snapshot; nothing is uploaded).";
+    } else {
+      mountFolderBtn.title = "Mount a local folder into /data (read-only by default; Shift+click for read-write).";
+    }
+  }
+
+  mountFolderBtn?.addEventListener("click", (event) => {
+    void (async () => {
+      try {
+        const mode = event.shiftKey && localMounts.capability === "fsa" ? "readwrite" : "read";
+        const mounted = await localMounts.mount(mode);
+        if (!mounted) return;
+        const msg = `Mounted /data/${mounted.name} (${mounted.kind === "file-list" ? "read-only snapshot" : mounted.access === "readwrite" ? "read-write" : "read-only"}).`;
+        setUsageNote(msg);
+        appendLog(`\n${msg}\n`);
+        if (usageDetails?.open) await refreshUsage();
+      } catch (err) {
+        if (!(err instanceof DOMException && err.name === "AbortError")) {
+          const msg = `Mount failed: ${errorText(err)}`;
+          setUsageNote(msg);
+          appendLog(`\n${msg}\n`);
+        }
+      }
+    })();
+  });
+
+  syncPersistUi();
+
+  return {
+    syncPersistUi,
+    refreshUsage,
+    enableMountButton,
+    dispose: () => {
+      disposed = true;
+      localPanel?.dispose();
+    },
+  };
+}

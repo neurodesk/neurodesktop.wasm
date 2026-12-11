@@ -209,7 +209,23 @@
                 <span>Persist <code>/data</code></span>
               </label>
               <span id="persist-status" class="muted" role="status"></span>
+              <button id="persist-reload" type="button" hidden title="Another tab released the /data OPFS write lock. Reload to take ownership and resume saving.">Reload &amp; Take Lock</button>
             </div>
+            <details id="desktop-data-storage" class="desktop-data-storage">
+              <summary>
+                <span>Workspace <code>/data</code> storage</span>
+                <span id="desktop-usage-total" class="muted"></span>
+              </summary>
+              <div class="desktop-data-storage-body">
+                <div class="desktop-data-actions">
+                  <button id="desktop-usage-refresh" type="button">Refresh usage</button>
+                  <button id="desktop-mount-folder" type="button" disabled title="Mount a remembered local folder into /data (read-only by default; Shift+click for read-write)">Mount folder to <code>/data</code></button>
+                </div>
+                <p id="desktop-usage-note" class="muted" role="status" hidden></p>
+                <div id="desktop-usage-list" class="desktop-usage-list"></div>
+                <div id="desktop-local-folders" class="desktop-local-folders" aria-label="Local mounted and remembered /data folders" hidden></div>
+              </div>
+            </details>
             <div class="diagnostics-actions">
               <button id="copy-diagnostics" type="button">Copy diagnostics</button>
               <span id="diagnostics-status" class="muted" role="status"></span>

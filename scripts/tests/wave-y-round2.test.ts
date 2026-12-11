@@ -56,13 +56,19 @@ test("Wave Y Round 2: extractStaticRelativeImports matches Vite minified imports
   assert.equal(resolveRelativeAsset("./assets/containers-12345678.js", "./opfs-B3iISFR-.js"), "./assets/opfs-B3iISFR-.js");
   assert.equal(resolveRelativeAsset("./assets/containers-12345678.js", "../shared/leaf-12345678.js"), "./shared/leaf-12345678.js");
 
-  // If dist/ is already built, verify the real built containers entry yields >1 static imports.
+  // If dist/ is already built, verify the real built containers shell yields >=2 static imports
+  // and the deferred containers-boot chunk yields >=8 static imports.
   const assetsDir = resolve(process.cwd(), "dist", "assets");
   if (existsSync(assetsDir)) {
     const entry = readdirSync(assetsDir).find((f) => /^containers-[A-Za-z0-9_-]{8}\.js$/.test(f));
     if (entry) {
       const realImports = extractStaticRelativeImports(readFileSync(resolve(assetsDir, entry), "utf8"));
-      assert.ok(realImports.length >= 8, `Expected >=8 static imports in built ${entry}, got ${realImports.length}: ${realImports}`);
+      assert.ok(realImports.length >= 2, `Expected >=2 static imports in built ${entry}, got ${realImports.length}: ${realImports}`);
+    }
+    const bootChunk = readdirSync(assetsDir).find((f) => /^containers-boot-[A-Za-z0-9_-]{8}\.js$/.test(f));
+    if (bootChunk) {
+      const bootImports = extractStaticRelativeImports(readFileSync(resolve(assetsDir, bootChunk), "utf8"));
+      assert.ok(bootImports.length >= 8, `Expected >=8 static imports in built ${bootChunk}, got ${bootImports.length}: ${bootImports}`);
     }
   }
 });

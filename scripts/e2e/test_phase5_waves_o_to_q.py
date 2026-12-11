@@ -265,7 +265,7 @@ def _run_wave_o_features(
 
     # 16e. O4: Tutorial 10 (bids-health-ersp-scrub) install (+ live Pyodide execution when not skip_vm)
     tut_ids_o = page.evaluate("() => window.__neurodesk.tutorials().map((t) => t.id)")
-    assert "bids-health-ersp-scrub" in tut_ids_o and len(tut_ids_o) == 11, f"Expected 11 tutorials including bids-health-ersp-scrub, got {tut_ids_o}"
+    assert "bids-health-ersp-scrub" in tut_ids_o and len(tut_ids_o) == 12, f"Expected 12 tutorials including bids-health-ersp-scrub, got {tut_ids_o}"
     tut10_path = page.evaluate("async () => await window.__neurodesk.installTutorial('bids-health-ersp-scrub')")
     assert tut10_path.endswith("10_bids_validation_and_ersp_qc.ipynb"), f"Unexpected Tutorial 10 path: {tut10_path}"
     if not skip_vm:
@@ -354,8 +354,8 @@ def _run_wave_p4_features(
 
     # 17b. P4c: Tutorial 11 (seed-connectivity-group-stats) install (+ live Pyodide execution when not skip_vm)
     tut_ids_p4 = page.evaluate("() => window.__neurodesk.tutorials().map((t) => t.id)")
-    assert "seed-connectivity-group-stats" in tut_ids_p4 and len(tut_ids_p4) == 11, (
-        f"Expected 11 tutorials including seed-connectivity-group-stats, got {tut_ids_p4}"
+    assert "seed-connectivity-group-stats" in tut_ids_p4 and len(tut_ids_p4) == 12, (
+        f"Expected 12 tutorials including seed-connectivity-group-stats, got {tut_ids_p4}"
     )
     tut11_path = page.evaluate("async () => await window.__neurodesk.installTutorial('seed-connectivity-group-stats')")
     assert tut11_path.endswith("11_seed_connectivity_and_group_stats.ipynb"), f"Unexpected Tutorial 11 path: {tut11_path}"

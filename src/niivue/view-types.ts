@@ -6,7 +6,7 @@ import type {
   RoiStats,
   VoxelTimeSeries,
 } from "./analysis.ts";
-import type { AtlasLookupResult, NiivueSceneBookmark } from "./atlas.ts";
+import type { AtlasLookupResult, FiberColorMode, MeshShaderName, NiivueSceneBookmark } from "./atlas.ts";
 import type { ClusterTableResult, ClusterTailMode } from "./clusters.ts";
 import type { DwiInspectionResult } from "./dwi.ts";
 
@@ -34,6 +34,11 @@ export interface NiivueState {
   volumes: number;
   meshes: number;
   activeLayer: number;
+  activeMesh?: number;
+  meshShader?: MeshShaderName;
+  meshOpacity?: number;
+  fiberRadius?: number;
+  fiberColor?: string;
   colormap: string;
   sliceType: number;
   crosshair: string;
@@ -121,6 +126,11 @@ export interface NiivueController {
   saveDrawingToWorkspace: (targetPath?: string, opts?: { silent?: boolean }) => Promise<string>;
   exportDrawingBytes: () => Promise<{ bytes: Uint8Array; gzipped: boolean }>;
   addOverlay: (layer: NiivueLayerSpec) => Promise<void>;
+  addMeshOverlay: (layer: NiivueLayerSpec) => Promise<void>;
+  setMeshOpacity: (opacity: number, meshIndex?: number) => void;
+  setMeshShader: (shader: MeshShaderName, meshIndex?: number) => void;
+  setFiberRadius: (radius: number, meshIndex?: number) => void;
+  setFiberColor: (mode: FiberColorMode, meshIndex?: number) => void;
   saveScreenshot: (filename?: string) => void;
 }
 

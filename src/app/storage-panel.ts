@@ -782,6 +782,98 @@ export function mountStorageAndDiagnosticsPanel(host: StoragePanelHost): Storage
     }
   });
 
+  const exportSessionBtn = document.querySelector<HTMLButtonElement>("#storage-export-session");
+  const importSessionBtn = document.querySelector<HTMLButtonElement>("#storage-import-session");
+  const importSessionInput = document.querySelector<HTMLInputElement>("#storage-import-session-input");
+
+  exportSessionBtn?.addEventListener("click", () => {
+    exportSessionBtn.disabled = true;
+    void (async () => {
+      const { exportSessionBundleZip } = await import("../session-bundle.ts");
+      const { zipBytes, manifest, filename } = await exportSessionBundleZip(workspace, {
+        sourceView: "containers",
+      });
+      const copy = new Uint8Array(zipBytes.byteLength);
+      copy.set(zipBytes);
+      const url = URL.createObjectURL(new Blob([copy], { type: "application/zip" }));
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = filename;
+      a.style.display = "none";
+      document.body.append(a);
+      a.click();
+      setTimeout(() => {
+        a.remove();
+        URL.revokeObjectURL(url);
+      }, 1500);
+      const pins = [...new Set(manifest.pinnedContainers.map((p) => p.container))];
+      setStorageNote(
+        `Exported ${manifest.files.length} artifact(s) into ${filename} (${formatSize(zipBytes.byteLength)})${pins.length ? ` · pins: ${pins.join(", ")}` : ""}.`,
+      );
+    })()
+      .catch((err) => setStorageNote(`Session export failed: ${errorText(err)}`))
+      .finally(() => {
+        exportSessionBtn.disabled = false;
+      });
+  });
+
+  importSessionBtn?.addEventListener("click", () => {
+    if (opfs.isReadOnly()) {
+      setStorageNote("Tab is read-only — reload to take the /data write lock before importing a session.");
+      return;
+    }
+    importSessionInput?.click();
+  });
+
+  importSessionInput?.addEventListener("change", () => {
+    const file = importSessionInput.files?.[0];
+    importSessionInput.value = "";
+    if (!file) return;
+    if (importSessionBtn) importSessionBtn.disabled = true;
+    void (async () => {
+      const bytes = new Uint8Array(await file.arrayBuffer());
+      const { previewSessionBundleImport, importSessionBundleZip } = await import("../session-bundle.ts");
+      const { preview } = await previewSessionBundleImport(workspace, bytes);
+      if (preview.entries.length === 0) {
+        setStorageNote("Session bundle contained no importable artifacts.");
+        return;
+      }
+      const conflictText =
+        preview.conflicts.length > 0
+          ? ` ${preview.conflicts.length} existing file(s) conflict (${preview.conflicts.slice(0, 4).join(", ")}${preview.conflicts.length > 4 ? "…" : ""}).`
+          : "";
+      const blockedText =
+        preview.blocked.length > 0
+          ? ` ${preview.blocked.length} path(s) targeting mounted local folders will be skipped.`
+          : "";
+      let policy: "skip" | "overwrite" = "skip";
+      if (preview.conflicts.length > 0) {
+        const overwrite = await ask(
+          `Import ${preview.entries.length} session file(s) (${formatSize(preview.totalBytes)})?${conflictText}${blockedText} Overwrite existing conflicting files, or cancel to keep existing files?`,
+          { confirm: "Overwrite & Import", cancel: "Skip Conflicts", danger: true },
+        );
+        policy = overwrite ? "overwrite" : "skip";
+      } else {
+        const ok = await ask(
+          `Import ${preview.entries.length} session file(s) (${formatSize(preview.totalBytes)}) into /data?${blockedText}`,
+          { confirm: "Import Session", cancel: "Cancel" },
+        );
+        if (!ok) return;
+      }
+      const res = await importSessionBundleZip(workspace, bytes, { conflictPolicy: policy });
+      await host.refreshWorkspace();
+      await refreshStoragePopover();
+      const pins = [...new Set(res.pinnedContainers.map((p) => p.container))];
+      setStorageNote(
+        `Imported ${res.written.length} file(s) (${res.skipped.length} skipped, ${res.blocked.length} blocked)${pins.length ? ` · pins: ${pins.join(", ")}` : ""}.`,
+      );
+    })()
+      .catch((err) => setStorageNote(`Session import failed: ${errorText(err)}`))
+      .finally(() => {
+        if (importSessionBtn) importSessionBtn.disabled = false;
+      });
+  });
+
   // Keep the header toggle disabled until initOnStartup() finishes restoring/locking.
   persistCheckbox.disabled = true;
   if (!isOpfsSupported()) {

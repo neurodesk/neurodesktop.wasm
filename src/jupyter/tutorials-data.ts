@@ -1083,6 +1083,166 @@ plt.show()
 sig_rois = [r["roi"] for r in results if r["q_fdr"] < 0.05]
 print(f"TUTORIAL11_FDR_DONE sig={','.join(sig_rois)}")`),
       ]);
+    case "ai-assisted-neuroimaging":
+      return makeNotebook("python", [
+        nbCell(
+          "markdown",
+          [
+            "# Tutorial 12: AI-Assisted Neuroimaging with Jupyternaut",
+            "",
+            "Neurodesk JupyterLite ships with **Jupyternaut (Jupyter AI Lite)** wired to **11 Neurodesk neuroimaging AI tools** and three privacy tiers:",
+            "",
+            "1. **Neurodesk Local (WebGPU/WASM — Zero Egress)**: Runs compact ONNX instruct models (`Qwen2.5-0.5B-Instruct`, `SmolLM2-360M-Instruct`, `Llama-3.2-1B-Instruct`) directly inside your browser via self-hosted Transformers.js + ONNX Runtime Web. **Zero API key, zero prompt egress** — weights cache locally in browser storage (`Storage → Clear ML Cache`).",
+            "2. **Local Ollama**: Connect to `http://localhost:11434` on your own workstation.",
+            "3. **Cloud Providers (OpenAI / Anthropic / Google / OpenRouter)**: Bring your own API key in **AI Settings**.",
+            "",
+            "All mutating tools (`neurodesk_pin_container`, `neurodesk_create_pipeline`, `neurodesk_run_boutiques_tool`) and mutating JupyterLab commands are **approval-gated by default**.",
+          ].join("\n"),
+        ),
+        nbCell(
+          "code",
+          `import gzip, json, os, struct
+import numpy as np
+
+root = "/data/ai_demo_bids"
+anat_dir = os.path.join(root, "sub-01", "anat")
+eeg_dir = os.path.join(root, "sub-01", "eeg")
+os.makedirs(anat_dir, exist_ok=True)
+os.makedirs(eeg_dir, exist_ok=True)
+
+with open(os.path.join(root, "dataset_description.json"), "w", encoding="utf-8") as f:
+    json.dump({"Name": "Neurodesk AI Demo BIDS", "BIDSVersion": "1.9.0", "DatasetType": "raw"}, f, indent=2)
+
+# 1. Deterministic synthetic MNI-space NIfTI-1 T1w phantom + BIDS JSON sidecar
+nx, ny, nz = 24, 24, 20
+x, y, z = np.ogrid[-12:12, -12:12, -10:10]
+r2 = x * x + y * y + z * z
+vol = np.where(r2 <= 8 * 8, 120.0 + 30.0 * np.exp(-r2 / 36.0), 0.0).astype("<f4")
+
+hdr = bytearray(352)
+struct.pack_into("<i", hdr, 0, 348)
+struct.pack_into("<8h", hdr, 40, 3, nx, ny, nz, 1, 1, 1, 1)
+struct.pack_into("<h", hdr, 70, 16)  # FLOAT32
+struct.pack_into("<h", hdr, 72, 32)
+struct.pack_into("<8f", hdr, 76, 1.0, 2.0, 2.0, 2.0, 0.0, 0.0, 0.0, 0.0)
+struct.pack_into("<f", hdr, 108, 352.0)
+struct.pack_into("<f", hdr, 112, 1.0)
+struct.pack_into("<B", hdr, 123, 2)  # mm
+struct.pack_into("<h", hdr, 254, 4)  # sform_code = 4 (MNI-152)
+struct.pack_into("<4f", hdr, 280, 2.0, 0.0, 0.0, -24.0)
+struct.pack_into("<4f", hdr, 296, 0.0, 2.0, 0.0, -24.0)
+struct.pack_into("<4f", hdr, 312, 0.0, 0.0, 2.0, -20.0)
+hdr[344:348] = b"n+1\\x00"
+
+t1_path = os.path.join(anat_dir, "sub-01_T1w.nii.gz")
+with gzip.open(t1_path, "wb") as f:
+    f.write(hdr)
+    f.write(np.asfortranarray(vol).tobytes(order="F"))
+
+with open(os.path.join(anat_dir, "sub-01_T1w.json"), "w", encoding="utf-8") as f:
+    json.dump({"Modality": "MR", "MagneticFieldStrength": 3.0, "EchoTime": 0.003, "RepetitionTime": 2.3}, f, indent=2)
+
+# 2. Deterministic synthetic 2-channel EDF + BIDS channels/events TSV sidecars
+n_ch, fs, n_rec = 2, 100, 2
+header_bytes = 256 + n_ch * 256
+edf = bytearray()
+edf.extend(b"0       ")
+edf.extend(b"sub-01".ljust(80))
+edf.extend(b"Startdate 01-JAN-2026 neurodesk".ljust(80))
+edf.extend(b"01.01.26")
+edf.extend(b"00.00.00")
+edf.extend(str(header_bytes).ljust(8).encode("ascii"))
+edf.extend(b"".ljust(44))
+edf.extend(str(n_rec).ljust(8).encode("ascii"))
+edf.extend(b"1       ")
+edf.extend(str(n_ch).ljust(4).encode("ascii"))
+for vals, width in [
+    (["Fp1", "Oz"], 16),
+    (["EEG", "EEG"], 80),
+    (["uV", "uV"], 8),
+    (["-100", "-100"], 8),
+    (["100", "100"], 8),
+    (["-32768", "-32768"], 8),
+    (["32767", "32767"], 8),
+    (["HP:0.1Hz", "HP:0.1Hz"], 80),
+    ([str(fs), str(fs)], 8),
+    (["", ""], 32),
+]:
+    for v in vals:
+        edf.extend(v.ljust(width).encode("ascii"))
+for _ in range(n_rec * n_ch * fs):
+    edf.extend(struct.pack("<h", 0))
+
+eeg_path = os.path.join(eeg_dir, "sub-01_task-rest_eeg.edf")
+with open(eeg_path, "wb") as f:
+    f.write(edf)
+
+with open(os.path.join(eeg_dir, "sub-01_task-rest_channels.tsv"), "w", encoding="utf-8") as f:
+    f.write("name\\ttype\\tunits\\tstatus\\nFp1\\tEEG\\tuV\\tgood\\nOz\\tEEG\\tuV\\tgood\\n")
+with open(os.path.join(eeg_dir, "sub-01_task-rest_events.tsv"), "w", encoding="utf-8") as f:
+    f.write("onset\\tduration\\ttrial_type\\n0.5\\t0.2\\teyes_closed\\n")
+
+print(f"TUTORIAL12_DEMO_DATA_READY t1={t1_path} eeg={eeg_path}")`),
+        nbCell(
+          "code",
+          `import gzip, json, os, struct
+
+# Verify NIfTI header geometry and write a reproducible .neurodesk-pipeline.json + .niivue.json bookmark
+t1_path = "/data/ai_demo_bids/sub-01/anat/sub-01_T1w.nii.gz"
+with gzip.open(t1_path, "rb") as f:
+    head = f.read(352)
+
+dims = struct.unpack_from("<8h", head, 40)
+pixdim = struct.unpack_from("<8f", head, 76)
+sform_code = struct.unpack_from("<h", head, 254)[0]
+assert dims[1:4] == (24, 24, 20), f"Unexpected dims {dims}"
+assert sform_code == 4, f"Expected MNI-152 sform_code=4, got {sform_code}"
+
+pipeline = {
+    "schemaVersion": 1,
+    "name": "ai_demo_smooth",
+    "steps": [
+        {
+            "stepId": "step_1",
+            "descriptorId": "niimath",
+            "values": {
+                "input": "ai_demo_bids/sub-01/anat/sub-01_T1w.nii.gz",
+                "smooth": 2,
+                "output": "derivatives/ai_demo/sub-01_T1w_smooth2mm.nii.gz",
+            },
+            "bindings": {},
+        }
+    ],
+}
+pipe_path = "/data/ai_demo_bids/ai_demo_smooth.neurodesk-pipeline.json"
+with open(pipe_path, "w", encoding="utf-8") as f:
+    json.dump(pipeline, f, indent=2)
+
+bookmark = {
+    "schemaVersion": 1,
+    "sliceType": "multiplanar",
+    "crosshairMM": [0.0, 0.0, 0.0],
+    "volumes": [{"path": "ai_demo_bids/sub-01/anat/sub-01_T1w.nii.gz", "colormap": "gray", "opacity": 1.0}],
+}
+bm_path = "/data/ai_demo_bids/sub-01_T1w.niivue.json"
+with open(bm_path, "w", encoding="utf-8") as f:
+    json.dump(bookmark, f, indent=2)
+
+print(f"TUTORIAL12_ARTIFACTS_READY dims={dims[1:4]} pixdim={tuple(round(v, 1) for v in pixdim[1:4])} pipeline={pipe_path}")`),
+        nbCell(
+          "markdown",
+          [
+            "## Try Jupyternaut Prompts on This Dataset",
+            "",
+            "Open the **Jupyternaut** chat sidebar on the left and ask:",
+            "- *\"Inspect `/data/ai_demo_bids/sub-01/anat/sub-01_T1w.nii.gz` and tell me its voxel size, coordinate space, and BIDS TR/TE.\"* (calls `neurodesk_inspect_nifti_header`)",
+            "- *\"Inspect `/data/ai_demo_bids/sub-01/eeg/sub-01_task-rest_eeg.edf` and list channels and events.\"* (calls `neurodesk_inspect_eeg_header`)",
+            "- *\"Open `ai_demo_bids/sub-01/anat/sub-01_T1w.nii.gz` in NiiVue.\"* (calls `neurodesk_open_in_niivue`)",
+            "- *\"Create a 2-step smoothing pipeline in `/data/ai_demo_bids/my_pipe.neurodesk-pipeline.json`.\"* (approval-gated `neurodesk_create_pipeline`)",
+            "- Use **Neurodesk → Export Session Bundle (.neurodesk-session.zip)** from the command palette to package your notebook, pipeline, and NiiVue bookmark into a single reproducible ZIP.",
+          ].join("\n"),
+        ),
+      ]);
     default:
       throw new Error(`Unknown tutorial "${id}"`);
   }

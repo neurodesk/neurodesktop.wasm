@@ -67,6 +67,8 @@ const REQUIRED_APPROVAL_OVERRIDES = [
   "neurodesk:open-display",
   "neurodesk:open-in-gui-app",
   "neurodesk:pin-notebook-container",
+  "neurodesk:export-session-bundle",
+  "neurodesk:import-session-bundle",
 ];
 
 const BUILD_INPUTS = [

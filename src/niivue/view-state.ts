@@ -48,12 +48,19 @@ export function createStateTracker(deps: StateTrackerDeps) {
         ? rasVoxelToNativeIjk(bg, state.currentCrosshairVox)
         : undefined;
     const bgId = nv.volumes[0]?.id;
+    const meshIdx = nv.meshes.length > 0 ? Math.max(0, Math.min(state.selectedMesh, nv.meshes.length - 1)) : -1;
+    const activeMeshObj = meshIdx >= 0 ? (nv.meshes[meshIdx] as unknown as { id: string; opacity?: number; fiberRadius?: number; fiberColor?: string }) : undefined;
     return {
       ready: state.ready,
       error: state.errorText,
       volumes: nv.volumes.length,
       meshes: nv.meshes.length,
       activeLayer: idx,
+      activeMesh: meshIdx >= 0 ? meshIdx : undefined,
+      meshShader: activeMeshObj ? (state.meshShaderNames.get(activeMeshObj.id) ?? "Phong") : undefined,
+      meshOpacity: activeMeshObj && typeof activeMeshObj.opacity === "number" ? activeMeshObj.opacity : undefined,
+      fiberRadius: activeMeshObj && typeof activeMeshObj.fiberRadius === "number" ? activeMeshObj.fiberRadius : undefined,
+      fiberColor: activeMeshObj && typeof activeMeshObj.fiberColor === "string" ? activeMeshObj.fiberColor : undefined,
       colormap: state.currentColormap,
       sliceType: state.currentSliceType,
       crosshair: state.currentCrosshair || dom.footer.textContent || "",

@@ -45,6 +45,9 @@
               <button id="storage-clear-cvmfs" type="button">Clear CVMFS</button>
               <button id="storage-clear-ml" type="button">Clear ML Cache</button>
               <button id="storage-clear-opfs" type="button">Clear /data OPFS</button>
+              <button id="storage-export-session" type="button" title="Export reproducible notebooks, pipelines, NiiVue bookmarks, and QC reports as a portable .neurodesk-session.zip">Export Session (.zip)</button>
+              <button id="storage-import-session" type="button" title="Import a portable .neurodesk-session.zip bundle into /data with conflict preview">Import Session (.zip)</button>
+              <input id="storage-import-session-input" type="file" accept=".zip,.neurodesk-session.zip,application/zip" hidden>
             </div>
             <div id="storage-note" class="muted" hidden></div>
             <div class="storage-saved-head">

@@ -20,6 +20,8 @@ const CMD_DICOM_LOCAL = "neurodesk:convert-dicom-local";
 const CMD_DICOM_WORKSPACE = "neurodesk:convert-dicom-workspace";
 const CMD_OPEN_TUTORIAL = "neurodesk:open-tutorial";
 const CMD_SHARE_SESSION = "neurodesk:share-session";
+const CMD_EXPORT_SESSION_BUNDLE = "neurodesk:export-session-bundle";
+const CMD_IMPORT_SESSION_BUNDLE = "neurodesk:import-session-bundle";
 
 function stripDrivePrefix(raw: string): string {
   const prefix = `${DRIVE_NAME}:`;
@@ -306,6 +308,28 @@ export const neurodeskCommandsPlugin: JupyterFrontEndPlugin<void> = {
       },
     });
 
+    commands.addCommand(CMD_EXPORT_SESSION_BUNDLE, {
+      label: "Export Session Bundle (.neurodesk-session.zip)",
+      caption: "Download reproducible notebooks, pipelines, NiiVue scene bookmarks, and QC reports as a portable ZIP",
+      icon: EXPORT_ICON,
+      execute: async () => {
+        const { runExportSessionBundleDialog } = await import("./session-bundle-ui.ts");
+        await runExportSessionBundleDialog(getBridge());
+      },
+    });
+
+    commands.addCommand(CMD_IMPORT_SESSION_BUNDLE, {
+      label: "Import Session Bundle (.neurodesk-session.zip)…",
+      caption: "Validate and import a portable .neurodesk-session.zip bundle into /data with conflict preview",
+      icon: EXPORT_ICON,
+      execute: async () => {
+        const { runImportSessionBundleDialog } = await import("./session-bundle-ui.ts");
+        await runImportSessionBundleDialog(getBridge(), () =>
+          commands.execute("filebrowser:refresh").then(() => undefined, () => undefined),
+        );
+      },
+    });
+
     app.contextMenu.addItem({
       command: CMD_DICOM_WORKSPACE,
       selector: ".jp-DirListing-item",
@@ -319,6 +343,8 @@ export const neurodeskCommandsPlugin: JupyterFrontEndPlugin<void> = {
       CMD_DICOM_WORKSPACE,
       CMD_OPEN_TUTORIAL,
       CMD_SHARE_SESSION,
+      CMD_EXPORT_SESSION_BUNDLE,
+      CMD_IMPORT_SESSION_BUNDLE,
       CMD_EXPORT,
     ]) {
       palette?.addItem({ command, category: "Neurodesk" });

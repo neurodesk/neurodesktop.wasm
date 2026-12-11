@@ -45,13 +45,27 @@ export interface SceneBookmarkLayer {
   cal_maxNeg?: number;
 }
 
+export const MESH_SHADERS = ["Phong", "Matte", "Toon", "Outline", "Rim"] as const;
+export type MeshShaderName = (typeof MESH_SHADERS)[number];
+
+export const FIBER_COLOR_MODES = ["Global", "Local", "Fixed", "DPV0"] as const;
+export type FiberColorMode = (typeof FIBER_COLOR_MODES)[number];
+
+export interface SceneBookmarkMesh {
+  path: string;
+  opacity?: number;
+  shader?: MeshShaderName;
+  fiberRadius?: number;
+  fiberColor?: FiberColorMode;
+}
+
 export interface NiivueSceneBookmark {
   schemaVersion: 1;
   sliceType?: "axial" | "coronal" | "sagittal" | "multiplanar" | "render";
   crosshairMM?: [number, number, number];
   frame4D?: number;
   volumes: SceneBookmarkLayer[];
-  meshes?: { path: string; opacity?: number }[];
+  meshes?: SceneBookmarkMesh[];
   atlasPath?: string;
   atlasLutPath?: string;
 }
@@ -60,6 +74,8 @@ const VALID_SLICE_TYPES = new Set(["axial", "coronal", "sagittal", "multiplanar"
 const VALID_COLORMAPS = new Set([
   "gray", "hot", "cool", "winter", "warm", "plasma", "viridis", "red", "green", "blue", "redyell",
 ]);
+const VALID_MESH_SHADERS = new Set<string>(MESH_SHADERS);
+const VALID_FIBER_COLOR_MODES = new Set<string>(FIBER_COLOR_MODES);
 
 export interface XformCodeHeader {
   sform_code?: number;
@@ -736,8 +752,12 @@ export function parseAndValidateSceneBookmark(rawJson: string): NiivueSceneBookm
     frame4D = obj.frame4D;
   }
 
-  if (!Array.isArray(obj.volumes) || obj.volumes.length === 0 || obj.volumes.length > 16) {
-    throw new Error("Scene bookmark must list between 1 and 16 volumes.");
+  if (!Array.isArray(obj.volumes) || obj.volumes.length > 16) {
+    throw new Error("Scene bookmark volumes must be an array of at most 16 items.");
+  }
+  const hasMeshes = Array.isArray(obj.meshes) && obj.meshes.length > 0;
+  if (obj.volumes.length === 0 && !hasMeshes) {
+    throw new Error("Scene bookmark must list at least 1 volume or mesh.");
   }
   const volumes: SceneBookmarkLayer[] = obj.volumes.map((rawVol, idx) => {
     if (!rawVol || typeof rawVol !== "object" || Array.isArray(rawVol)) {
@@ -797,7 +817,7 @@ export function parseAndValidateSceneBookmark(rawJson: string): NiivueSceneBookm
     return layer;
   });
 
-  let meshes: { path: string; opacity?: number }[] | undefined;
+  let meshes: SceneBookmarkMesh[] | undefined;
   if (obj.meshes !== undefined) {
     if (!Array.isArray(obj.meshes) || obj.meshes.length > 16) {
       throw new Error("meshes must be an array of at most 16 items.");
@@ -808,12 +828,36 @@ export function parseAndValidateSceneBookmark(rawJson: string): NiivueSceneBookm
       }
       const m = rawMesh as Record<string, unknown>;
       const path = validateWorkspaceRelativePath(m.path, `meshes[${idx}].path`);
-      const out: { path: string; opacity?: number } = { path };
+      const out: SceneBookmarkMesh = { path };
       if (m.opacity !== undefined) {
         if (typeof m.opacity !== "number" || !Number.isFinite(m.opacity) || m.opacity < 0 || m.opacity > 1) {
           throw new Error(`meshes[${idx}].opacity must be in [0, 1].`);
         }
         out.opacity = m.opacity;
+      }
+      if (m.shader !== undefined) {
+        if (typeof m.shader !== "string" || !VALID_MESH_SHADERS.has(m.shader)) {
+          throw new Error(`meshes[${idx}].shader "${String(m.shader)}" is not supported.`);
+        }
+        out.shader = m.shader as MeshShaderName;
+      }
+      if (m.fiberRadius !== undefined) {
+        if (
+          typeof m.fiberRadius !== "number" ||
+          !Number.isFinite(m.fiberRadius) ||
+          m.fiberRadius < 0 ||
+          m.fiberRadius > 10
+        ) {
+          throw new Error(`meshes[${idx}].fiberRadius must be in [0, 10].`);
+        }
+        out.fiberRadius = m.fiberRadius;
+      }
+      if (m.fiberColor !== undefined) {
+        const normalized = m.fiberColor === "DPV" ? "DPV0" : m.fiberColor;
+        if (typeof normalized !== "string" || !VALID_FIBER_COLOR_MODES.has(normalized)) {
+          throw new Error(`meshes[${idx}].fiberColor "${String(m.fiberColor)}" is not supported.`);
+        }
+        out.fiberColor = normalized as FiberColorMode;
       }
       return out;
     });

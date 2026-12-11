@@ -25,12 +25,12 @@ const logLine = (...args) => { if (!jsonOutput) console.log(...args); };
 // Baseline at 5f24c4f:
 //   index.html:      1586.9 KiB -> 1275.7 KiB (Wave U) -> ~11 KiB (Wave Z: VM/CVMFS/desktop-boot deferred)
 //   jupyter.html:    1713.1 KiB -> ~122.2 KiB -> ~90 KiB (Wave V/Y) -> ~8.4 KiB (Wave AA: host-main deferred)
-//   containers.html: 3378.9 KiB -> 1826.1 KiB -> ~133 KiB (Wave Y: unkernel, sql.js, xterm, CVMFS, forms & archives deferred)
+//   containers.html: 3378.9 KiB -> 1826.1 KiB -> ~133 KiB (Wave Y) -> ~10 KiB (Wave AC: containers-boot deferred)
 //   vscode.html:    19522.0 KiB -> 16717.0 KiB (Wave T) -> ~50 KiB (Wave Z: workbench-main & storage commands deferred)
 const BUDGETS_KB = {
   "index.html": 40,
   "jupyter.html": 40,
-  "containers.html": 160,
+  "containers.html": 45,
   "vscode.html": 80,
 };
 
@@ -47,6 +47,7 @@ const FORBIDDEN_STATIC_PATTERNS = {
     /^desktop-boot-/,
   ],
   "containers.html": [
+    /^containers-boot-/,
     /^core-/,
     /^cpus-/,
     /^sql-wasm-/,

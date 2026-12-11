@@ -588,7 +588,7 @@ def _run_wave_m_features(
 
     # 14d. M4: Tutorial 08 (fmri-qc-clusters) presence (+ live Pyodide execution when not skip_vm)
     tut_ids = page.evaluate("() => window.__neurodesk.tutorials().map((t) => t.id)")
-    assert "fmri-qc-clusters" in tut_ids and len(tut_ids) == 11, f"Expected 11 tutorials including fmri-qc-clusters, got {tut_ids}"
+    assert "fmri-qc-clusters" in tut_ids and len(tut_ids) == 12, f"Expected 12 tutorials including fmri-qc-clusters, got {tut_ids}"
     tut08_path = page.evaluate("async () => await window.__neurodesk.installTutorial('fmri-qc-clusters')")
     assert tut08_path.endswith("08_fmri_qc_and_clusters.ipynb"), f"Unexpected Tutorial 08 path: {tut08_path}"
     if not skip_vm:
@@ -906,7 +906,7 @@ def _run_wave_n_features(
 
     # 15c. N4: Tutorial 09 (motion-fd-cluster-rois) install (+ live Pyodide execution when not skip_vm)
     tut_ids_n = page.evaluate("() => window.__neurodesk.tutorials().map((t) => t.id)")
-    assert "motion-fd-cluster-rois" in tut_ids_n and len(tut_ids_n) == 11, f"Expected 11 tutorials including motion-fd-cluster-rois, got {tut_ids_n}"
+    assert "motion-fd-cluster-rois" in tut_ids_n and len(tut_ids_n) == 12, f"Expected 12 tutorials including motion-fd-cluster-rois, got {tut_ids_n}"
     tut09_path = page.evaluate("async () => await window.__neurodesk.installTutorial('motion-fd-cluster-rois')")
     assert tut09_path.endswith("09_motion_fd_and_cluster_rois.ipynb"), f"Unexpected Tutorial 09 path: {tut09_path}"
     if not skip_vm:

@@ -15,6 +15,7 @@
   },
   "dependencies": {
     "@jupyter-ai/agent-lite": "0.22.0",
+    "@jupyter-ai/jupyternaut-lite": "0.22.0",
     "@jupyterlab/application": "4.6.5",
     "@jupyterlab/apputils": "4.7.5",
     "@jupyterlab/coreutils": "6.6.5",
@@ -39,6 +40,10 @@
     "outputDir": "labextension",
     "sharedPackages": {
       "@jupyter-ai/agent-lite": {
+        "bundled": false,
+        "singleton": true
+      },
+      "@jupyter-ai/jupyternaut-lite": {
         "bundled": false,
         "singleton": true
       },

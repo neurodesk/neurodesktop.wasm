@@ -126,6 +126,127 @@ button:hover, summary:hover, details[open] > summary { background: var(--slate);
 #diagnostics-status {
   font-size: .8125rem;
 }
+#persist-reload {
+  font-size: .8125rem;
+  border-color: var(--accent);
+}
+.desktop-data-storage {
+  border: 1px solid var(--slate);
+  border-radius: 5px;
+  padding: .45rem .65rem;
+  background: rgba(255, 255, 255, .02);
+}
+.desktop-data-storage > summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: .5rem;
+  cursor: pointer;
+  font-size: .875rem;
+  font-weight: 500;
+}
+.desktop-data-storage-body {
+  display: flex;
+  flex-direction: column;
+  gap: .5rem;
+  margin-top: .55rem;
+}
+.desktop-data-actions {
+  display: flex;
+  align-items: center;
+  gap: .45rem;
+  flex-wrap: wrap;
+}
+.desktop-data-actions button {
+  font-size: .8125rem;
+}
+#desktop-usage-note {
+  margin: 0;
+  font-size: .8125rem;
+}
+.desktop-usage-list {
+  display: flex;
+  flex-direction: column;
+  gap: .3rem;
+  font-size: .8125rem;
+}
+.desktop-usage-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: .5rem;
+  padding: .25rem .4rem;
+  border-radius: 4px;
+  background: rgba(255, 255, 255, .03);
+}
+.desktop-usage-info {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.desktop-local-folders .local-folders-head {
+  font-size: .78rem;
+  font-weight: 600;
+  color: var(--muted);
+  margin-bottom: .3rem;
+}
+.desktop-local-folders .local-folders-list {
+  display: flex;
+  flex-direction: column;
+  gap: .35rem;
+}
+.desktop-local-folders .local-folder-card {
+  display: flex;
+  flex-direction: column;
+  gap: .3rem;
+  padding: .4rem .5rem;
+  border: 1px solid var(--slate);
+  border-radius: 4px;
+  font-size: .8rem;
+}
+.desktop-local-folders .local-folder-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: .4rem;
+}
+.desktop-local-folders .local-folder-badge {
+  font-size: .72rem;
+  padding: .1rem .35rem;
+  border-radius: 3px;
+  background: var(--slate);
+  color: var(--text);
+}
+.desktop-local-folders .local-folder-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: .3rem;
+}
+.desktop-local-folders .local-folder-actions button {
+  font-size: .75rem;
+  padding: .2rem .45rem;
+}
+dialog.ask {
+  max-width: min(26rem, calc(100vw - 2rem));
+  padding: 1rem 1.15rem;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: var(--ink);
+  color: var(--text);
+}
+dialog.ask::backdrop {
+  background: rgb(0 0 0 / .6);
+}
+dialog.ask .ask-buttons {
+  display: flex;
+  justify-content: flex-end;
+  gap: .5rem;
+  margin-top: .85rem;
+}
+dialog.ask .ask-buttons button.danger {
+  border-color: #c94b4b;
+  background: #8c2626;
+  color: #fff;
+}
 
 /* Session details disclosure (static like #transfers so its panel anchors to .topbar's viewport edge) */
 #diagnostics { position: static; }

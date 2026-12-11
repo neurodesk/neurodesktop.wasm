@@ -183,6 +183,10 @@ export function installContainersE2EHooks(host: ContainersE2EHost): void {
       await host.workspace.write(path, new TextEncoder().encode(text));
       await host.refreshExplorer();
     },
+    async writeWorkspaceBytes(path: string, bytes: number[]) {
+      await host.workspace.write(path, new Uint8Array(bytes));
+      await host.refreshExplorer();
+    },
     async readWorkspaceText(path: string): Promise<string> {
       return new TextDecoder().decode(await host.workspace.read(path));
     },

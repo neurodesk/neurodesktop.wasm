@@ -4,7 +4,7 @@ import {
   type IntensityScaling,
   type NiiVueVolumeLike,
 } from "./analysis.ts";
-import type { AtlasLookupResult, LoadedLabelAtlas } from "./atlas.ts";
+import type { AtlasLookupResult, LoadedLabelAtlas, MeshShaderName } from "./atlas.ts";
 import { isNiftiHeaderFilename } from "./layer-source.ts";
 import type { NiivueState } from "./view-types.ts";
 
@@ -50,6 +50,7 @@ export interface NiivueViewState {
   ready: boolean;
   errorText: string | undefined;
   selectedLayer: number;
+  selectedMesh: number;
   currentColormap: string;
   currentSliceType: number;
   currentCrosshair: string;
@@ -70,6 +71,7 @@ export interface NiivueViewState {
   showClusters: boolean;
   readonly volumeWorkspacePaths: Map<string, string>;
   readonly meshWorkspacePaths: Map<string, string>;
+  readonly meshShaderNames: Map<string, MeshShaderName>;
   readonly stateListeners: Set<(state: NiivueState) => void>;
   readonly savedOpacity: Map<string, number>;
   readonly volumeScaling: Map<string, IntensityScaling>;
@@ -84,6 +86,7 @@ export function createNiivueViewState(initialColormap = "gray"): NiivueViewState
     ready: false,
     errorText: undefined,
     selectedLayer: 0,
+    selectedMesh: 0,
     currentColormap: initialColormap,
     currentSliceType: SLICE_TYPE.MULTIPLANAR,
     currentCrosshair: "",
@@ -104,6 +107,7 @@ export function createNiivueViewState(initialColormap = "gray"): NiivueViewState
     showClusters: false,
     volumeWorkspacePaths: new Map<string, string>(),
     meshWorkspacePaths: new Map<string, string>(),
+    meshShaderNames: new Map<string, MeshShaderName>(),
     stateListeners: new Set<(state: NiivueState) => void>(),
     savedOpacity: new Map<string, number>(),
     volumeScaling: new Map<string, IntensityScaling>(),

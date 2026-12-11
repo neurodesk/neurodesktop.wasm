@@ -86,6 +86,13 @@ export const TUTORIALS: TutorialSpec[] = [
     description: "Generate a synthetic 4D resting-state BOLD volume + MCFLIRT .par motion spikes, compute Power-FD scrubbed seed Pearson r / Fisher-z stat-map NIfTI, and run 10-subject Welch t, Mann-Whitney U, Hedges' g & Benjamini-Hochberg FDR in Pyodide (zero VM boot or external data downloads).",
     kernel: "python",
   },
+  {
+    id: "ai-assisted-neuroimaging",
+    filename: "12_ai_assisted_neuroimaging.ipynb",
+    title: "AI-Assisted Neuroimaging with Jupyternaut (Zero-Egress Local / Ollama / Cloud)",
+    description: "Build a deterministic offline BIDS dataset (NIfTI + JSON sidecar + EDF + channels/events TSV) and a validated .neurodesk-pipeline.json draft ready for Jupyternaut's 11 Neurodesk AI tools and zero-egress WebGPU/WASM local LLM.",
+    kernel: "python",
+  },
 ];
 
 /**

@@ -889,8 +889,8 @@ test("Wave O: O1 unified qform/sform + bounded BIDS health + two-sided bookmarks
       "Migrated legacy fslmerge batch must keep reference volume in slot 1",
     );
 
-    // ---- O4: Tutorial 10 Verification (11 tutorials total + CPython execution/syntax parity) ----
-    assert.equal(TUTORIALS.length, 11, `Expected 11 tutorials, got ${TUTORIALS.length}`);
+    // ---- O4: Tutorial 10 Verification (12 tutorials total + CPython execution/syntax parity) ----
+    assert.equal(TUTORIALS.length, 12, `Expected 12 tutorials, got ${TUTORIALS.length}`);
     const tut10 = tutorialNotebook("bids-health-ersp-scrub");
     assert.equal(tut10.cells.length, 3);
     const tut10Code = tut10.cells
@@ -1001,8 +1001,8 @@ test("Wave P4: NiiVue panel metadata helpers + Tutorial 11 (seed-based connectiv
     assert.equal(scrubExp.desired, "sub-01_task-rest_bold_desc-motion_scrub.tsv");
     assert.deepEqual(scrubExp.exported.outlierFrames, [2]);
 
-    // P4c: Tutorial 11 Verification (11 tutorials total + CPython execution/syntax parity)
-    assert.equal(TUTORIALS.length, 11, `Expected 11 tutorials, got ${TUTORIALS.length}`);
+    // P4c: Tutorial 11 Verification (12 tutorials total + CPython execution/syntax parity)
+    assert.equal(TUTORIALS.length, 12, `Expected 12 tutorials, got ${TUTORIALS.length}`);
     const tut11 = tutorialNotebook("seed-connectivity-group-stats");
     assert.equal(tut11.cells.length, 4);
     const tut11Code = tut11.cells

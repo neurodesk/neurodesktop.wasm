@@ -1,0 +1,668 @@
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { describe, it } from "node:test";
+import { gzipSync } from "node:zlib";
+import {
+  BROWSER_LOCAL_MODELS,
+  BROWSER_LOCAL_PROVIDER_ID,
+  createBrowserLocalLanguageModel,
+  extractPromptMessages,
+  resolveTransformersVendorUrls,
+} from "../../jupyter/src/ai-local-provider.ts";
+import { createNeurodeskAiTools } from "../../jupyter/src/ai-tools-core.ts";
+import type { BridgeToolDescriptor, NeurodeskBridge } from "../../jupyter/src/bridge.ts";
+import {
+  classifySessionArtifact,
+  crc32,
+  decodeZip,
+  encodeZip,
+  exportSessionBundleZip,
+  importSessionBundleZip,
+  previewSessionBundleImport,
+  sanitizeSessionEntryPath,
+  SESSION_MANIFEST_FILENAME,
+  type SessionBundleWorkspaceLike,
+} from "../../jupyter/src/session-bundle.ts";
+import { Workspace } from "../../src/app/files.ts";
+import { createDesktopMountableRuntime } from "../../src/desktop-data-panel.ts";
+import { tutorialNotebook } from "../../src/jupyter/tutorials-data.ts";
+import { installTutorialNotebook, TUTORIALS } from "../../src/jupyter/tutorials.ts";
+import {
+  FIBER_COLOR_MODES,
+  MESH_SHADERS,
+  parseAndValidateSceneBookmark,
+  serializeSceneBookmark,
+} from "../../src/niivue/atlas.ts";
+import { isTractFile } from "../../src/niivue/formats.ts";
+import { buildSceneBookmarkSnapshot } from "../../src/niivue/view-bookmarks.ts";
+import { LocalMemoryFs } from "../../src/storage/memory-fs.ts";
+
+const REPO_ROOT = process.cwd();
+
+function makeSyntheticNifti1Bytes(opts?: { nx?: number; ny?: number; nz?: number; nt?: number; tr?: number; sformCode?: number }): Uint8Array {
+  const nx = opts?.nx ?? 8;
+  const ny = opts?.ny ?? 8;
+  const nz = opts?.nz ?? 6;
+  const nt = opts?.nt ?? 3;
+  const tr = opts?.tr ?? 2.0;
+  const sformCode = opts?.sformCode ?? 4;
+  const totalVoxels = nx * ny * nz * nt;
+  const buf = new Uint8Array(352 + totalVoxels * 4);
+  const dv = new DataView(buf.buffer);
+  dv.setInt32(0, 348, true);
+  dv.setInt16(40, nt > 1 ? 4 : 3, true);
+  dv.setInt16(42, nx, true);
+  dv.setInt16(44, ny, true);
+  dv.setInt16(46, nz, true);
+  dv.setInt16(48, nt, true);
+  dv.setInt16(70, 16, true); // FLOAT32
+  dv.setInt16(72, 32, true);
+  dv.setFloat32(76, 1, true);
+  dv.setFloat32(80, 2.0, true);
+  dv.setFloat32(84, 2.0, true);
+  dv.setFloat32(88, 2.5, true);
+  dv.setFloat32(92, tr, true);
+  dv.setFloat32(108, 352, true);
+  dv.setFloat32(112, 1, true);
+  buf[123] = 2 | 8; // mm + sec
+  dv.setInt16(254, sformCode, true);
+  dv.setFloat32(280, 2.0, true);
+  dv.setFloat32(292, -8.0, true);
+  dv.setFloat32(300, 2.0, true);
+  dv.setFloat32(308, -8.0, true);
+  dv.setFloat32(320, 2.5, true);
+  dv.setFloat32(324, -7.5, true);
+  buf[344] = 0x6e; // n
+  buf[345] = 0x2b; // +
+  buf[346] = 0x31; // 1
+  return buf;
+}
+
+function makeSyntheticEdfBytes(channels = ["Fp1", "Oz"], fs = 100, numRecords = 2): Uint8Array {
+  const nCh = channels.length;
+  const headerBytes = 256 + nCh * 256;
+  const totalBytes = headerBytes + numRecords * nCh * fs * 2;
+  const out = new Uint8Array(totalBytes);
+  const enc = new TextEncoder();
+  let off = 0;
+  const put = (text: string, width: number) => {
+    const padded = text.slice(0, width).padEnd(width, " ");
+    out.set(enc.encode(padded), off);
+    off += width;
+  };
+  put("0", 8);
+  put("sub-01", 80);
+  put("Startdate 01-JAN-2026 neurodesk", 80);
+  put("01.01.26", 8);
+  put("00.00.00", 8);
+  put(String(headerBytes), 8);
+  put("", 44);
+  put(String(numRecords), 8);
+  put("1", 8);
+  put(String(nCh), 4);
+  const fields: Array<[string[], number]> = [
+    [channels, 16],
+    [channels.map(() => "EEG"), 80],
+    [channels.map(() => "uV"), 8],
+    [channels.map(() => "-100"), 8],
+    [channels.map(() => "100"), 8],
+    [channels.map(() => "-32768"), 8],
+    [channels.map(() => "32767"), 8],
+    [channels.map(() => "HP:0.1Hz"), 80],
+    [channels.map(() => String(fs)), 8],
+    [channels.map(() => ""), 32],
+  ];
+  for (const [vals, w] of fields) {
+    for (const v of vals) put(v, w);
+  }
+  return out;
+}
+
+function makeMemorySessionWorkspace(
+  files: Record<string, Uint8Array | string>,
+  mountedRoots: string[] = [],
+): { ws: SessionBundleWorkspaceLike; store: Map<string, Uint8Array> } {
+  const store = new Map<string, Uint8Array>();
+  const enc = new TextEncoder();
+  for (const [k, v] of Object.entries(files)) {
+    store.set(k, typeof v === "string" ? enc.encode(v) : v);
+  }
+  const mounts = new Set(mountedRoots);
+  const ws: SessionBundleWorkspaceLike = {
+    async find(pattern) {
+      return [...store.keys()].filter((k) => pattern.test(k)).sort();
+    },
+    async read(p) {
+      const b = store.get(p);
+      if (!b) throw new Error(`ENOENT: ${p}`);
+      return b;
+    },
+    async write(p, data) {
+      store.set(p, new Uint8Array(data));
+    },
+    async stat(p) {
+      const b = store.get(p);
+      if (!b) return undefined;
+      return { type: "file", size: b.byteLength, mtime: Date.now() };
+    },
+    mountedRootFor(p) {
+      const root = p.split("/")[0] ?? "";
+      return mounts.has(root) ? root : undefined;
+    },
+  };
+  return { ws, store };
+}
+
+describe("Wave AC Track 1 — Zero-egress Browser-Local LLM provider + 4 new AI tools + Tutorial 12", () => {
+  it("conforms to Vercel AI SDK v4 (doGenerate, doStream, AbortSignal, prompt flattening, vendor URLs)", async () => {
+    const tokens = ["Zero-", "egress ", "reply!"];
+    const seenPrompts: unknown[] = [];
+    const model = createBrowserLocalLanguageModel(BROWSER_LOCAL_MODELS[0], {
+      generate: async (req) => {
+        seenPrompts.push(req.messages);
+        for (const tok of tokens) {
+          req.onToken?.(tok);
+        }
+        return { text: tokens.join(""), device: "mock" };
+      },
+    });
+
+    assert.equal(model.specificationVersion, "v4");
+    assert.equal(model.provider, BROWSER_LOCAL_PROVIDER_ID);
+
+    const gen = await model.doGenerate({
+      prompt: [
+        { role: "system", content: "You are helpful." },
+        { role: "user", content: [{ type: "text", text: "Check TR" }] },
+      ],
+    });
+    assert.equal(gen.content[0].text, "Zero-egress reply!");
+    assert.equal(gen.finishReason.unified, "stop");
+    assert.ok(gen.usage.inputTokens.total > 0);
+    assert.ok(gen.usage.outputTokens.total > 0);
+    assert.deepEqual(seenPrompts[0], [
+      { role: "system", content: "You are helpful." },
+      { role: "user", content: "Check TR" },
+    ]);
+
+    // Streaming contract: stream-start -> text-start -> text-delta* -> text-end -> finish
+    const streamed = await model.doStream({
+      prompt: [{ role: "user", content: "Stream test" }],
+    });
+    const reader = streamed.stream.getReader();
+    const parts: Array<{ type: string; delta?: string; finishReason?: { unified: string } }> = [];
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      parts.push(value);
+    }
+    assert.equal(parts[0].type, "stream-start");
+    assert.equal(parts[1].type, "text-start");
+    const deltas = parts.filter((p) => p.type === "text-delta").map((p) => p.delta);
+    assert.deepEqual(deltas, tokens);
+    assert.equal(parts[parts.length - 2].type, "text-end");
+    assert.equal(parts[parts.length - 1].type, "finish");
+    assert.equal(parts[parts.length - 1].finishReason?.unified, "stop");
+
+    // Pre-aborted signal rejects cleanly
+    const ac = new AbortController();
+    ac.abort();
+    await assert.rejects(() => model.doGenerate({ prompt: [{ role: "user", content: "x" }], abortSignal: ac.signal }), {
+      name: "AbortError",
+    });
+
+    // Prompt flattening & vendor URL resolution on root and subpath deploys
+    assert.deepEqual(
+      extractPromptMessages([
+        { role: "tool", content: [{ type: "tool-result", output: { ok: true } }] },
+      ]),
+      [{ role: "user", content: '{"ok":true}' }],
+    );
+    assert.equal(
+      resolveTransformersVendorUrls("https://neurodesk.github.io/neurodesktop.wasm/jupyter/lab/index.html").moduleUrl,
+      "https://neurodesk.github.io/neurodesktop.wasm/jupyter/vendor/transformers/transformers.min.js",
+    );
+    assert.equal(
+      resolveTransformersVendorUrls("http://127.0.0.1:4173/jupyter/lab/index.html").wasmDir,
+      "http://127.0.0.1:4173/jupyter/vendor/transformers/",
+    );
+
+    // Packaging check: @jupyter-ai/jupyternaut-lite shared as non-bundled singleton
+    const pkg = JSON.parse(readFileSync(path.join(REPO_ROOT, "jupyter/package.json"), "utf8")) as {
+      dependencies?: Record<string, string>;
+      jupyterlab?: { sharedPackages?: Record<string, { bundled?: boolean; singleton?: boolean }> };
+    };
+    assert.equal(pkg.dependencies?.["@jupyter-ai/jupyternaut-lite"], "0.22.0");
+    assert.deepEqual(pkg.jupyterlab?.sharedPackages?.["@jupyter-ai/jupyternaut-lite"], {
+      bundled: false,
+      singleton: true,
+    });
+  });
+
+  it("executes neurodesk_inspect_nifti_header, neurodesk_inspect_eeg_header, neurodesk_create_pipeline, and neurodesk_run_boutiques_tool with safety guards", async () => {
+    const files = new Map<string, Uint8Array>();
+    const enc = new TextEncoder();
+    const niiGz = new Uint8Array(gzipSync(makeSyntheticNifti1Bytes({ nx: 8, ny: 8, nz: 6, nt: 3, tr: 2.5, sformCode: 4 })));
+    files.set("sub-01/dwi/sub-01_dwi.nii.gz", niiGz);
+    files.set("sub-01/dwi/sub-01_dwi.json", enc.encode(JSON.stringify({ RepetitionTime: 2.5, EchoTime: 0.08 })));
+    files.set("sub-01/dwi/sub-01_dwi.bval", enc.encode("0 1000 1000\n"));
+    files.set("sub-01/dwi/sub-01_dwi.bvec", enc.encode("0 1 0\n0 0 1\n0 0 0\n"));
+
+    files.set("sub-01/eeg/sub-01_task-rest_eeg.edf", makeSyntheticEdfBytes(["Fp1", "Oz"], 100, 2));
+    files.set(
+      "sub-01/eeg/sub-01_task-rest_channels.tsv",
+      enc.encode("name\ttype\tunits\tstatus\nFp1\tEEG\tuV\tgood\nOz\tEEG\tuV\tbad\n"),
+    );
+    files.set(
+      "sub-01/eeg/sub-01_task-rest_events.tsv",
+      enc.encode("onset\tduration\ttrial_type\n0.5\t0.2\tstim_A\n1.0\t0.2\tstim_B\n"),
+    );
+    files.set("sub-01/eeg/sub-01_task-rest_eeg.json", enc.encode(JSON.stringify({ SamplingFrequency: 100, PowerLineFrequency: 50 })));
+
+    const niimathDesc: BridgeToolDescriptor = {
+      id: "niimath",
+      name: "niimath",
+      description: "Smooth a NIfTI volume",
+      "tool-version": "1.0.0",
+      "schema-version": "0.5",
+      "command-line": "niimath [INPUT] -s [SIGMA] [OUTPUT]",
+      "container-image": { type: "neurodesk", image: "niimath_1.0.0" },
+      inputs: [
+        { id: "input", name: "Input", type: "File", "value-key": "[INPUT]" },
+        { id: "sigma", name: "Sigma", type: "Number", "value-key": "[SIGMA]", optional: true },
+        { id: "output", name: "Output", type: "File", "value-key": "[OUTPUT]", output: true },
+      ],
+      "output-files": [{ id: "out_vol", name: "Output", "path-template": "[OUTPUT]" }],
+    };
+
+    let lastRun: { id: string; values: Record<string, unknown> } | undefined;
+    const mockBridge = {
+      async stat(p: string) {
+        const b = files.get(p);
+        if (!b) return undefined;
+        return { dir: false, size: b.byteLength, mtimeMs: 1000, readOnly: p.startsWith("ro_mount/") };
+      },
+      async read(p: string) {
+        const b = files.get(p);
+        if (!b) throw new Error(`ENOENT ${p}`);
+        return b;
+      },
+      async readRange(p: string, off: number, len: number) {
+        const b = files.get(p);
+        if (!b) throw new Error(`ENOENT ${p}`);
+        return b.subarray(off, off + len);
+      },
+      async write(p: string, data: Uint8Array) {
+        files.set(p, new Uint8Array(data));
+      },
+      isReadOnly(p: string) {
+        return p === "ro_mount" || p.startsWith("ro_mount/");
+      },
+      outputPathFor(p: string) {
+        return { path: `derivatives/${p}`, redirected: p.startsWith("ro_mount/") };
+      },
+      async loadToolDescriptors() {
+        return [niimathDesc];
+      },
+      buildToolArgv(_id: string, vals: Record<string, unknown>) {
+        if (!vals.input || !vals.output) throw new Error("Missing required input/output");
+        return ["niimath", String(vals.input), "-s", String(vals.sigma ?? 2), String(vals.output)];
+      },
+      resolveToolOutputs(_id: string, vals: Record<string, unknown>) {
+        return [{ id: "out_vol", name: "Output", path: String(vals.output ?? "") }];
+      },
+      async runToolDescriptor(id: string, vals: Record<string, unknown>, onOut?: (t: string) => void) {
+        lastRun = { id, values: vals };
+        onOut?.("niimath smoothed ok\n");
+        return {
+          exitCode: 0,
+          argv: ["niimath", String(vals.input), String(vals.output)],
+          outputs: [String(vals.output)],
+          resolvedOutputs: [{ id: "out_vol", name: "Output", path: String(vals.output) }],
+          viaWasm: true,
+        };
+      },
+    } as unknown as NeurodeskBridge;
+
+    const tools = new Map(
+      createNeurodeskAiTools({
+        getBridge: () => mockBridge,
+        executeCommand: async () => undefined,
+      }).map((t) => [t.name, t.tool]),
+    );
+
+    // 1. NIfTI header + BIDS JSON + DWI sidecars
+    const niiRes = (await tools.get("neurodesk_inspect_nifti_header")!.execute({
+      path: "/data/sub-01/dwi/sub-01_dwi.nii.gz",
+    })) as Record<string, unknown>;
+    assert.equal(niiRes.success, true);
+    assert.deepEqual(niiRes.dims, [8, 8, 6, 3]);
+    assert.equal(niiRes.tr, 2.5);
+    assert.equal(niiRes.coordinateSpace, "MNI-152");
+    assert.equal((niiRes.bidsSidecar as Record<string, unknown>).EchoTime, 0.08);
+    assert.equal((niiRes.dwi as Record<string, unknown>).b0Count, 1);
+    assert.equal((niiRes.dwi as Record<string, unknown>).volumeCount, 3);
+    const badNii = (await tools.get("neurodesk_inspect_nifti_header")!.execute({ path: "../secret.nii.gz" })) as Record<string, unknown>;
+    assert.equal(badNii.success, false);
+
+    // 2. EEG header + channels/events/json sidecars
+    const eegRes = (await tools.get("neurodesk_inspect_eeg_header")!.execute({
+      path: "sub-01/eeg/sub-01_task-rest_eeg.edf",
+    })) as Record<string, unknown>;
+    assert.equal(eegRes.success, true);
+    assert.equal(eegRes.format, "EDF");
+    assert.equal(eegRes.channelCount, 2);
+    assert.equal(eegRes.sampleRateHz, 100);
+    assert.deepEqual((eegRes.bidsChannels as { badChannels: string[] }).badChannels, ["Oz"]);
+    assert.equal((eegRes.bidsEvents as { eventCount: number }).eventCount, 2);
+    assert.equal((eegRes.bidsSidecar as Record<string, unknown>).PowerLineFrequency, 50);
+
+    // 3. Create pipeline (needsApproval: true + validates descriptor & RO mounts)
+    const pipeTool = tools.get("neurodesk_create_pipeline")!;
+    assert.equal(pipeTool.needsApproval, true);
+    const roPipe = (await pipeTool.execute({
+      name: "ro_test",
+      outputPath: "ro_mount/test.neurodesk-pipeline.json",
+      steps: [{ descriptorId: "niimath", values: { input: "a.nii.gz", output: "b.nii.gz" } }],
+    })) as Record<string, unknown>;
+    assert.equal(roPipe.success, false);
+    const okPipe = (await pipeTool.execute({
+      name: "smooth_pipe",
+      outputPath: "pipelines/smooth.neurodesk-pipeline.json",
+      steps: [{ descriptorId: "niimath", values: { input: "sub-01/dwi/sub-01_dwi.nii.gz", sigma: 2, output: "derivatives/smooth.nii.gz" } }],
+    })) as Record<string, unknown>;
+    assert.equal(okPipe.success, true);
+    assert.equal(okPipe.path, "/data/pipelines/smooth.neurodesk-pipeline.json");
+    assert.ok(files.has("pipelines/smooth.neurodesk-pipeline.json"));
+
+    // 4. Run Boutiques tool (needsApproval: true + blocks RO output + executes WASM fast path)
+    const runTool = tools.get("neurodesk_run_boutiques_tool")!;
+    assert.equal(runTool.needsApproval, true);
+    const roRun = (await runTool.execute({
+      descriptorId: "niimath",
+      values: { input: "sub-01/dwi/sub-01_dwi.nii.gz", output: "ro_mount/out.nii.gz" },
+    })) as Record<string, unknown>;
+    assert.equal(roRun.success, false);
+    const okRun = (await runTool.execute({
+      descriptorId: "niimath",
+      values: { input: "sub-01/dwi/sub-01_dwi.nii.gz", sigma: 2, output: "derivatives/out.nii.gz" },
+    })) as Record<string, unknown>;
+    assert.equal(okRun.success, true);
+    assert.equal(okRun.viaWasm, true);
+    assert.equal(lastRun?.id, "niimath");
+  });
+
+  it("registers Tutorial 12 (12 total) and its Python cells run cleanly in CPython", async () => {
+    assert.equal(TUTORIALS.length, 12);
+    const t12 = TUTORIALS.find((t) => t.id === "ai-assisted-neuroimaging");
+    assert.ok(t12, "Tutorial 12 missing from TUTORIALS");
+    assert.equal(t12.filename, "12_ai_assisted_neuroimaging.ipynb");
+
+    const ws = new Workspace(new LocalMemoryFs());
+    const installedPath = await installTutorialNotebook(ws, "ai-assisted-neuroimaging");
+    assert.equal(installedPath, "tutorials/12_ai_assisted_neuroimaging.ipynb");
+
+    const nb = tutorialNotebook("ai-assisted-neuroimaging");
+    const codeCells = nb.cells
+      .filter((c) => c.cell_type === "code")
+      .map((c) => (Array.isArray(c.source) ? c.source.join("") : String(c.source)));
+    assert.ok(codeCells.length >= 2);
+
+    const scratch = mkdtempSync(path.join(tmpdir(), "neurodesk-tut12-"));
+    try {
+      const script = codeCells.join("\n\n").replaceAll("/data/", `${scratch}/`);
+      const scriptFile = path.join(scratch, "run_tut12.py");
+      writeFileSync(scriptFile, script, "utf8");
+      const stdout = execFileSync("python3", [scriptFile], { encoding: "utf8", timeout: 15_000 });
+      assert.match(stdout, /TUTORIAL12_DEMO_DATA_READY/);
+      assert.match(stdout, /TUTORIAL12_ARTIFACTS_READY/);
+    } finally {
+      rmSync(scratch, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("Wave AC Track 2 — containers.html instant first-paint shell", () => {
+  it("keeps src/app/main.ts free of static imports of heavy runtime and storage modules", () => {
+    const src = readFileSync(path.join(REPO_ROOT, "src/app/main.ts"), "utf8");
+    assert.match(src, /import\("\.\/containers-boot\.ts"\)/);
+    assert.doesNotMatch(src, /import\s+\{[^}]*\}\s+from\s+["']\.\/(explorer|tabs|storage-panel|tool-panel|shell-controller|display-controller)/);
+    assert.doesNotMatch(src, /from\s+["']\.\.\/storage\/(opfs|local-mounts)/);
+  });
+});
+
+describe("Wave AC Track 3 — Full Desktop /data mount runtime adapter", () => {
+  it("mounts/unmounts folders at /data/<name>, creates mountpoints, and rejects invalid names or aborted sessions", async () => {
+    const ws = new Workspace(new LocalMemoryFs());
+    const mounted: Array<{ path: string; readOnly?: boolean; unmounted: boolean }> = [];
+    const fakeVm = {
+      async mount(mountPath: string, _fs: unknown, opts?: { readOnly?: boolean }) {
+        const rec = { path: mountPath, readOnly: opts?.readOnly, unmounted: false };
+        mounted.push(rec);
+        return {
+          async unmount() {
+            rec.unmounted = true;
+          },
+        };
+      },
+    };
+    const ac = new AbortController();
+    const rt = createDesktopMountableRuntime(fakeVm, ws, ac.signal);
+
+    await assert.rejects(() => rt.mountFolder("../escape", {} as never), /Invalid folder name/);
+    await assert.rejects(() => rt.mountFolder("a/b", {} as never), /Invalid folder name/);
+
+    await rt.mountFolder("bids_study", {} as never, { readOnly: true });
+    assert.equal(ws.memory.exists("/bids_study"), true);
+    assert.equal(mounted.length, 1);
+    assert.equal(mounted[0].path, "/data/bids_study");
+    assert.equal(mounted[0].readOnly, true);
+
+    // Re-mounting same name unmounts prior handle first
+    await rt.mountFolder("bids_study", {} as never, { readOnly: false });
+    assert.equal(mounted[0].unmounted, true);
+    assert.equal(mounted[1].readOnly, false);
+
+    await rt.unmountFolder("bids_study");
+    assert.equal(mounted[1].unmounted, true);
+
+    ac.abort();
+    await assert.rejects(() => rt.mountFolder("after_stop", {} as never), /stopped/);
+  });
+});
+
+describe("Wave AC Track 4 — .neurodesk-session.zip bundles & NiiVue surface/tract upgrades", () => {
+  it("round-trips ZIP (STORE + DEFLATE), verifies CRC-32, and rejects traversal/symlinks/corruption/caps", async () => {
+    const small = new TextEncoder().encode("hello");
+    const big = new TextEncoder().encode("Neurodesk reproducible session payload! ".repeat(200));
+    const zip = await encodeZip([
+      { path: "a.txt", bytes: small },
+      { path: "sub/big.json", bytes: big },
+    ]);
+    const decoded = await decodeZip(zip);
+    assert.equal(decoded.length, 2);
+    assert.equal(decoded[0].path, "a.txt");
+    assert.deepEqual(decoded[0].bytes, small);
+    assert.equal(decoded[1].path, "sub/big.json");
+    assert.deepEqual(decoded[1].bytes, big);
+    assert.equal(decoded[1].crc32, crc32(big));
+
+    // Bit-flip payload -> CRC-32 mismatch
+    const corrupted = zip.slice();
+    corrupted[36] ^= 0xff;
+    await assert.rejects(() => decodeZip(corrupted), /CRC-32|Corrupt|Decompression/i);
+
+    // Enforce size cap
+    await assert.rejects(() => decodeZip(zip, { maxEntryBytes: 100 }), /exceeds 100 byte/);
+
+    // Reject path traversal & absolute paths
+    assert.throws(() => sanitizeSessionEntryPath("../evil.ipynb"), /traversal/i);
+    assert.throws(() => sanitizeSessionEntryPath("/etc/passwd"), /Unsafe/);
+    assert.throws(() => sanitizeSessionEntryPath("a\\b.ipynb"), /Unsafe/);
+
+    // Reject Unix symlink in Central Directory
+    const symZip = (await encodeZip([{ path: "link.ipynb", bytes: small }])).slice();
+    const dv = new DataView(symZip.buffer);
+    // Find Central Directory header signature 0x02014b50 and set Unix mode to 0120777 (symlink)
+    let cdPos = -1;
+    for (let i = 0; i <= symZip.byteLength - 46; i++) {
+      if (dv.getUint32(i, true) === 0x02014b50) {
+        cdPos = i;
+        break;
+      }
+    }
+    assert.ok(cdPos >= 0);
+    dv.setUint32(cdPos + 38, 0o120777 << 16, true);
+    await assert.rejects(() => decodeZip(symZip), /Symbolic link/);
+  });
+
+  it("exports, previews conflicts/blocked mounts, verifies SHA-256, and imports session bundles", async () => {
+    const nbJson = JSON.stringify({
+      nbformat: 4,
+      nbformat_minor: 5,
+      metadata: { neurodesk: { build: "fsl_arm64_6.0.7_20250101" } },
+      cells: [],
+    });
+    const pipeJson = JSON.stringify({
+      schemaVersion: 1,
+      name: "demo",
+      steps: [{ stepId: "s1", descriptorId: "niimath", values: {}, bindings: {} }],
+    });
+    const bmJson = JSON.stringify({ schemaVersion: 1, volumes: [{ path: "mni152.nii.gz" }] });
+
+    const { ws: srcWs } = makeMemorySessionWorkspace(
+      {
+        "analysis.ipynb": nbJson,
+        "demo.neurodesk-pipeline.json": pipeJson,
+        "scene.niivue.json": bmJson,
+        "qc_ratings.tsv": "subject\tstatus\nsub-01\tpass\n",
+        ".git/config": "[core]\n",
+        "mounted_host/ignored.ipynb": nbJson,
+        "large_volume.nii.gz": new Uint8Array([1, 2, 3, 4]),
+      },
+      ["mounted_host"],
+    );
+
+    assert.equal(classifySessionArtifact(".git/config"), undefined);
+    assert.equal(classifySessionArtifact("analysis.ipynb"), "notebook");
+
+    const { zipBytes, manifest, filename } = await exportSessionBundleZip(srcWs, { sourceView: "jupyter" });
+    assert.match(filename, /\.neurodesk-session\.zip$/);
+    assert.equal(manifest.files.length, 4);
+    assert.ok(manifest.pinnedContainers.some((p) => p.container === "fsl_arm64_6.0.7_20250101"));
+
+    // Import into destination with one existing conflict and one blocked mounted root
+    const { ws: dstWs, store: dstStore } = makeMemorySessionWorkspace(
+      { "analysis.ipynb": '{"old":true}' },
+      ["blocked_mount"],
+    );
+    const { preview } = await previewSessionBundleImport(dstWs, zipBytes);
+    assert.deepEqual(preview.conflicts, ["analysis.ipynb"]);
+    assert.equal(preview.entries.length, 4);
+
+    // Skip policy preserves existing conflict
+    const skipRes = await importSessionBundleZip(dstWs, zipBytes, { conflictPolicy: "skip" });
+    assert.deepEqual(skipRes.skipped, ["analysis.ipynb"]);
+    assert.equal(new TextDecoder().decode(dstStore.get("analysis.ipynb")!), '{"old":true}');
+    assert.ok(dstStore.has("demo.neurodesk-pipeline.json"));
+
+    // Rename policy writes non-conflicting copy
+    const renameRes = await importSessionBundleZip(dstWs, zipBytes, { conflictPolicy: "rename" });
+    assert.ok(renameRes.renamed.some((r) => r.from === "analysis.ipynb" && r.to === "analysis-imported-1.ipynb"));
+
+    // Overwrite policy replaces conflict
+    const ovRes = await importSessionBundleZip(dstWs, zipBytes, { conflictPolicy: "overwrite" });
+    assert.ok(ovRes.written.includes("analysis.ipynb"));
+    assert.equal(new TextDecoder().decode(dstStore.get("analysis.ipynb")!), nbJson);
+
+    // Manifest SHA-256 tamper detection
+    const entries = await decodeZip(zipBytes);
+    const tampered = await encodeZip(
+      entries.map((e) =>
+        e.path === "qc_ratings.tsv"
+          ? { path: e.path, bytes: new TextEncoder().encode("tampered!") }
+          : { path: e.path, bytes: e.bytes },
+      ),
+    );
+    assert.ok(entries.some((e) => e.path === SESSION_MANIFEST_FILENAME));
+    await assert.rejects(() => previewSessionBundleImport(dstWs, tampered), /SHA-256 digest mismatch/);
+  });
+
+  it("round-trips and validates NiiVue surface/mesh shaders and tractography fields in .niivue.json bookmarks", () => {
+    assert.equal(isTractFile("bundles/cst.trk"), true);
+    assert.equal(isTractFile("bundles/af.tck"), true);
+    assert.equal(isTractFile("bundles/whole.trx"), true);
+    assert.equal(isTractFile("surf/lh.pial"), false);
+    assert.ok(MESH_SHADERS.includes("Toon"));
+    assert.ok(FIBER_COLOR_MODES.includes("Local"));
+
+    const snap = buildSceneBookmarkSnapshot({
+      volumes: [],
+      meshes: [
+        { id: "m1", opacity: 0.75 },
+        { id: "m2", opacity: 0.9, fiberRadius: 0.6, fiberColor: "Local" },
+      ],
+      volumeWorkspacePaths: new Map(),
+      meshWorkspacePaths: new Map([
+        ["m1", "surf/lh.pial"],
+        ["m2", "tracts/cst.trk"],
+      ]),
+      meshShaderNames: new Map([
+        ["m1", "Toon"],
+        ["m2", "Rim"],
+      ]),
+      validColormaps: ["gray", "hot"],
+      sliceType: "render",
+      totalFrames4D: 1,
+      currentFrame4D: 0,
+    });
+    const parsed = parseAndValidateSceneBookmark(serializeSceneBookmark(snap));
+    assert.equal(parsed.volumes.length, 0);
+    assert.equal(parsed.meshes?.length, 2);
+    assert.equal(parsed.meshes?.[0].shader, "Toon");
+    assert.equal(parsed.meshes?.[0].opacity, 0.75);
+    assert.equal(parsed.meshes?.[1].shader, "Rim");
+    assert.equal(parsed.meshes?.[1].fiberRadius, 0.6);
+    assert.equal(parsed.meshes?.[1].fiberColor, "Local");
+
+    // Alias "DPV" normalizes to "DPV0"
+    const dpvBm = parseAndValidateSceneBookmark(
+      JSON.stringify({
+        schemaVersion: 1,
+        volumes: [],
+        meshes: [{ path: "tracts/cst.trk", fiberColor: "DPV" }],
+      }),
+    );
+    assert.equal(dpvBm.meshes?.[0].fiberColor, "DPV0");
+
+    // Rejects invalid shader, out-of-range fiberRadius, invalid fiberColor, and empty scene
+    assert.throws(
+      () => parseAndValidateSceneBookmark(JSON.stringify({ schemaVersion: 1, volumes: [], meshes: [] })),
+      /at least 1 volume or mesh/,
+    );
+    assert.throws(
+      () =>
+        parseAndValidateSceneBookmark(
+          JSON.stringify({ schemaVersion: 1, volumes: [], meshes: [{ path: "a.gii", shader: "Bogus" }] }),
+        ),
+      /shader/,
+    );
+    assert.throws(
+      () =>
+        parseAndValidateSceneBookmark(
+          JSON.stringify({ schemaVersion: 1, volumes: [], meshes: [{ path: "a.trk", fiberRadius: 99 }] }),
+        ),
+      /fiberRadius/,
+    );
+    assert.throws(
+      () =>
+        parseAndValidateSceneBookmark(
+          JSON.stringify({ schemaVersion: 1, volumes: [], meshes: [{ path: "a.trk", fiberColor: "Rainbow" }] }),
+        ),
+      /fiberColor/,
+    );
+  });
+});
