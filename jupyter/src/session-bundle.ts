@@ -1236,18 +1236,53 @@ export function createBridgeSessionWorkspace(bridge: NeurodeskBridge): SessionBu
     return mounts.some((m) => m.name === root) ? root : undefined;
   };
 
-  const walk = async (dir: string, pattern: RegExp, out: string[], depth: number, insideMount: boolean): Promise<void> => {
-    const maxDepth = insideMount ? 3 : 8;
-    if (depth > maxDepth || out.length >= 2000) return;
+  const LOCAL_PATH_LIMIT = 2000;
+  const MOUNTED_ARTIFACT_LIMIT = 2000;
+
+  const walkLocal = async (
+    dir: string,
+    pattern: RegExp,
+    out: string[],
+    mountedRoots: string[],
+    depth: number,
+  ): Promise<void> => {
+    if (depth > 8 || out.length >= LOCAL_PATH_LIMIT) return;
     const entries = await bridge.list(dir).catch(() => []);
     for (const entry of entries) {
-      if (out.length >= 2000) return;
+      if (out.length >= LOCAL_PATH_LIMIT) return;
       if (entry.symlink) continue;
-      const isMounted = insideMount || Boolean(entry.mounted) || Boolean(liveMountedRootFor(entry.path));
+      if (entry.mounted || liveMountedRootFor(entry.path)) {
+        if (entry.dir) mountedRoots.push(entry.path);
+        continue;
+      }
       if (entry.dir) {
         if (entry.name.startsWith(".")) continue;
-        await walk(entry.path, pattern, out, depth + 1, isMounted);
+        await walkLocal(entry.path, pattern, out, mountedRoots, depth + 1);
       } else if (pattern.test(entry.path)) {
+        out.push(entry.path);
+      }
+    }
+  };
+
+  const walkMountedArtifacts = async (
+    dir: string,
+    pattern: RegExp,
+    out: string[],
+    depth: number,
+  ): Promise<void> => {
+    // Match `Workspace.find` depth limit (`depth < 3` => top-level mount dir at depth 1, up to depth 3)
+    // and only collect session artifacts so huge raw-imaging mounts never crowd out local workspace files.
+    if (depth > 3 || out.length >= MOUNTED_ARTIFACT_LIMIT) return;
+    const entries = await bridge.list(dir).catch(() => []);
+    for (const entry of entries) {
+      if (out.length >= MOUNTED_ARTIFACT_LIMIT) return;
+      if (entry.symlink) continue;
+      if (entry.dir) {
+        if (entry.name.startsWith(".")) continue;
+        if (depth < 3) {
+          await walkMountedArtifacts(entry.path, pattern, out, depth + 1);
+        }
+      } else if (pattern.test(entry.path) && classifySessionArtifact(entry.path)) {
         out.push(entry.path);
       }
     }
@@ -1255,9 +1290,15 @@ export function createBridgeSessionWorkspace(bridge: NeurodeskBridge): SessionBu
 
   return {
     async find(pattern) {
-      const out: string[] = [];
-      await walk("", pattern, out, 0, false);
-      return out;
+      const localOut: string[] = [];
+      const mountedRoots: string[] = [];
+      await walkLocal("", pattern, localOut, mountedRoots, 0);
+      const mountedOut: string[] = [];
+      for (const root of mountedRoots) {
+        if (mountedOut.length >= MOUNTED_ARTIFACT_LIMIT) break;
+        await walkMountedArtifacts(root, pattern, mountedOut, 1);
+      }
+      return [...localOut, ...mountedOut];
     },
     read: (path) => bridge.read(path),
     write: (path, data) => {

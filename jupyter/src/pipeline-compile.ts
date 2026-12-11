@@ -200,11 +200,19 @@ export function compilePipelineSteps(
         const baseList = Array.isArray(step.values[inp.id])
           ? [...(step.values[inp.id] as readonly string[])]
           : [];
-        // Resolve indexed list bindings `"<inp.id>[<idx>]"` in exact slot order.
+        // Resolve indexed list bindings `"<inp.id>[<idx>]"` in exact slot order, rejecting non-canonical keys like `inputs[00]`.
         let maxSlot = baseList.length - 1;
+        const escapedId = inp.id.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+        const anySlotRe = new RegExp(`^${escapedId}\\[(\\d+)\\]$`);
         for (const key of Object.keys(step.bindings)) {
-          const m = new RegExp(`^${inp.id.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\[(0|[1-9]\\d*)\\]$`).exec(key);
-          if (m) maxSlot = Math.max(maxSlot, Number(m[1]));
+          const m = anySlotRe.exec(key);
+          if (!m) continue;
+          const idx = Number(m[1]);
+          if (m[1] !== String(idx)) {
+            errors.push(`Input "${inp.name}" binding "${key}" must use canonical index "${inp.id}[${idx}]".`);
+            continue;
+          }
+          maxSlot = Math.max(maxSlot, idx);
         }
         if (maxSlot >= 0) {
           const resolvedList: string[] = [];

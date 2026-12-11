@@ -153,6 +153,10 @@ export function createSceneSection(deps: SceneSectionDeps) {
       : undefined;
     const prevRawVolumes = [...nv.volumes];
     const prevRawMeshes = [...nv.meshes];
+    const prevMediaEntries =
+      (nv as unknown as { mediaUrlMap?: unknown }).mediaUrlMap instanceof Map
+        ? new Map((nv as unknown as { mediaUrlMap: Map<unknown, string> }).mediaUrlMap)
+        : undefined;
     const prevVolWs = new Map(state.volumeWorkspacePaths);
     const prevVolXform = new Map(state.volumeXformCode);
     const prevVolRawHdr = new Map(state.volumeRawHeader);
@@ -175,12 +179,30 @@ export function createSceneSection(deps: SceneSectionDeps) {
     const prevSelectedLayer = state.selectedLayer;
     const prevSelectedMesh = state.selectedMesh;
 
+    const pruneMediaUrlMap = () => {
+      const mediaMap = (nv as unknown as { mediaUrlMap?: unknown }).mediaUrlMap;
+      if (!(mediaMap instanceof Map)) return;
+      const live = new Set<unknown>([...nv.volumes, ...nv.meshes]);
+      for (const key of [...mediaMap.keys()]) {
+        if (!live.has(key)) mediaMap.delete(key);
+      }
+    };
+
     const restoreCapturedInMemoryScene = () => {
       nv.volumes.splice(0, nv.volumes.length, ...prevRawVolumes);
       nv.meshes.splice(0, nv.meshes.length, ...prevRawMeshes);
-      const nvInternal = nv as unknown as { back?: unknown; overlays?: unknown[] };
+      const nvInternal = nv as unknown as {
+        back?: unknown;
+        overlays?: unknown[];
+        mediaUrlMap?: Map<unknown, string>;
+      };
       nvInternal.back = prevRawVolumes[0] ?? null;
       nvInternal.overlays = prevRawVolumes.slice(1);
+      if (nvInternal.mediaUrlMap instanceof Map && prevMediaEntries) {
+        nvInternal.mediaUrlMap.clear();
+        for (const [k, v] of prevMediaEntries) nvInternal.mediaUrlMap.set(k, v);
+      }
+      pruneMediaUrlMap();
       state.volumeWorkspacePaths.clear();
       for (const [k, v] of prevVolWs) state.volumeWorkspacePaths.set(k, v);
       state.volumeXformCode.clear();
@@ -300,6 +322,7 @@ export function createSceneSection(deps: SceneSectionDeps) {
             rbVols = prevBookmark.volumes.length ? await layerResolver.resolveLayersBatch(prevBookmark.volumes) : [];
             rbMeshes = prevBookmark.meshes?.length ? await layerResolver.resolveLayersBatch(prevBookmark.meshes) : [];
             await applyResolvedScene(prevBookmark, rbVols, rbMeshes);
+            pruneMediaUrlMap();
             restored = true;
           } catch {
             restored = false;

@@ -16,6 +16,7 @@ import {
 } from "../../jupyter/src/ai-local-provider.ts";
 import { createNeurodeskAiTools, extractNiftiTrSec } from "../../jupyter/src/ai-tools-core.ts";
 import type { BridgeToolDescriptor, NeurodeskBridge } from "../../jupyter/src/bridge.ts";
+import { compilePipelineSteps } from "../../jupyter/src/pipeline-compile.ts";
 import { parseAndValidatePipelineDraft } from "../../jupyter/src/pipeline-schema.ts";
 import {
   classifySessionArtifact,
@@ -716,6 +717,36 @@ describe("Wave AC Track 1 — Zero-egress Browser-Local LLM provider + 4 new AI 
     })) as Record<string, unknown>;
     assert.equal(badListKey.success, false);
     assert.match(String(badListKey.error), /canonical index/i);
+
+    // Direct compilePipelineSteps call MUST also report an error for `inputs[00]` (never silently drop it!)
+    const directCompile = compilePipelineSteps(
+      [
+        {
+          stepId: "s1",
+          descriptorId: "niimath",
+          values: { input: "t1.nii.gz", operations: "-s 2", output: "derivatives/a.nii.gz" },
+          bindings: {},
+          status: "idle",
+        },
+        {
+          stepId: "s2",
+          descriptorId: "fsl-fslmerge",
+          values: { axis: "-t", output: "derivatives/merged.nii.gz", inputs: ["x.nii.gz", "y.nii.gz"] },
+          bindings: { "inputs[00]": { fromStepId: "s1", outputId: "result" } },
+          status: "idle",
+        },
+      ],
+      new Map(mergeDescs.map((d) => [d.id ?? d.name, d as unknown as BridgeToolDescriptor])),
+      mergeDescs[0] as unknown as BridgeToolDescriptor,
+      {
+        buildToolArgv: (id, vals) => buildArgv(mergeById.get(id)!, vals as never),
+        resolveToolOutputs: (id, vals) => resolveOutputs(mergeById.get(id)!, vals as never),
+      },
+    );
+    assert.ok(
+      directCompile.compiled[1].errors.some((e) => /canonical index/i.test(e)),
+      `Expected compilePipelineSteps to reject inputs[00], got: ${JSON.stringify(directCompile.compiled[1].errors)}`,
+    );
   });
 
   it("registers Tutorial 12 (12 total) and its Python cells run cleanly in CPython", async () => {
@@ -1075,6 +1106,116 @@ describe("Wave AC Track 4 — .neurodesk-session.zip bundles & NiiVue surface/tr
     assert.deepEqual(jupExp.manifest.files.map((f) => f.path), ["local.ipynb"]);
     assert.equal(jupExp.skippedCount, 1);
 
+    // Large mount crowding + depth-3 mount limit: 2,100 mounted .nii.gz + 1 shallow .ipynb + 1 depth-4 .ipynb
+    // listed alphabetically BEFORE local `projects/analysis.ipynb` MUST NOT drop the local notebook or count depth 4!
+    const crowdWs = new Workspace(new LocalMemoryFs());
+    const crowdHost = new LocalMemoryFs();
+    for (let i = 0; i < 2100; i++) {
+      crowdHost.writeFile(`/vol_${String(i).padStart(4, "0")}.nii.gz`, new Uint8Array([1]));
+    }
+    crowdHost.writeFile("/shallow_mount.ipynb", new TextEncoder().encode(nbJson));
+    crowdHost.mkdirp("/d1/d2/d3");
+    crowdHost.writeFile("/d1/d2/d3/too_deep.ipynb", new TextEncoder().encode(nbJson));
+    crowdWs.memory.mkdirp("/aa_bids_mount");
+    crowdWs.folders.set("aa_bids_mount", crowdHost);
+    crowdWs.memory.mkdirp("/projects");
+    await crowdWs.write("projects/analysis.ipynb", new TextEncoder().encode(nbJson));
+    const crowdBridge = createWorkspaceBridge({
+      workspace: crowdWs,
+      dirMtimes: new DirMtimeCache(),
+      localMounts: {
+        capability: "fsa",
+        list: () => [{ name: "aa_bids_mount", label: "aa_bids_mount", kind: "fsa", access: "read", canUpgrade: false, mountId: 2 }],
+        entries: () => [],
+        restore: async () => [],
+        mount: async () => undefined,
+        reconnect: async () => { throw new Error("unused"); },
+        forget: async () => {},
+        allowWrites: async () => { throw new Error("unused"); },
+        unmount: async () => {},
+        onChange: () => () => {},
+      } as never,
+    });
+    const crowdSessionWs = createBridgeSessionWorkspace(crowdBridge as unknown as NeurodeskBridge);
+    const crowdExp = await exportSessionBundleZip(crowdSessionWs, { sourceView: "jupyter" });
+    assert.deepEqual(crowdExp.manifest.files.map((f) => f.path), ["projects/analysis.ipynb"]);
+    assert.equal(crowdExp.skippedCount, 1);
+    assert.equal(crowdExp.truncated, false);
+
+    // Pure inode-only replacement (identical type, size, mtimeMs, AND version=1) through the REAL Jupyter bridge!
+    const realNow = Date.now;
+    const frozenMs = 1_770_000_000_000;
+    try {
+      Date.now = () => frozenMs;
+      const inoJupBacking = new Workspace(new LocalMemoryFs());
+      const inoJupBridge = createWorkspaceBridge({
+        workspace: inoJupBacking,
+        dirMtimes: new DirMtimeCache(),
+        localMounts: {
+          capability: "none",
+          list: () => [],
+          entries: () => [],
+          restore: async () => [],
+          mount: async () => undefined,
+          reconnect: async () => { throw new Error("unused"); },
+          forget: async () => {},
+          allowWrites: async () => { throw new Error("unused"); },
+          unmount: async () => {},
+          onChange: () => () => {},
+        } as never,
+      });
+      const inoJupWs = createBridgeSessionWorkspace(inoJupBridge as unknown as NeurodeskBridge);
+      await inoJupBacking.write("analysis.ipynb", new TextEncoder().encode('{"v":1}'));
+      const bSt1 = await inoJupBridge.stat("analysis.ipynb");
+      const bPrev = await previewSessionBundleImport(inoJupWs, zipBytes);
+
+      // (a) Preview-time inode check: replace with same size, same frozen mtimeMs, same version=1 -> caught BEFORE commit!
+      await inoJupBacking.remove("analysis.ipynb");
+      await inoJupBacking.write("analysis.ipynb", new TextEncoder().encode('{"v":2}'));
+      const bSt2 = await inoJupBridge.stat("analysis.ipynb");
+      assert.equal(bSt1.size, bSt2.size);
+      assert.equal(bSt1.mtimeMs, bSt2.mtimeMs);
+      assert.equal(bSt1.version, bSt2.version);
+      assert.notEqual(bSt1.ino, bSt2.ino);
+      let bridgeCommitCalls = 0;
+      const spyPreviewWs: SessionBundleWorkspaceLike = {
+        ...inoJupWs,
+        commitStagedMemoryFiles(files, pre) {
+          bridgeCommitCalls++;
+          return inoJupWs.commitStagedMemoryFiles!(files, pre);
+        },
+      };
+      await assert.rejects(
+        () => importSessionBundleZip(spyPreviewWs, zipBytes, { conflictPolicy: "overwrite", expectedPreview: bPrev.preview }),
+        /modified after preview/i,
+      );
+      assert.equal(bridgeCommitCalls, 0, "Expected assertPreviewStillValid to reject inode mismatch before commit");
+
+      // (b) Commit-time inode race through the REAL Jupyter bridge: replace AFTER re-preview, immediately before bridge commit!
+      const bPrev2 = await previewSessionBundleImport(inoJupWs, zipBytes);
+      let inoRaceInjected = false;
+      const inoRaceWs: SessionBundleWorkspaceLike = {
+        ...inoJupWs,
+        async commitStagedMemoryFiles(files, pre) {
+          if (!inoRaceInjected) {
+            inoRaceInjected = true;
+            await inoJupBacking.remove("analysis.ipynb");
+            await inoJupBacking.write("analysis.ipynb", new TextEncoder().encode('{"v":3}'));
+          }
+          return inoJupWs.commitStagedMemoryFiles!(files, pre);
+        },
+      };
+      await assert.rejects(
+        () => importSessionBundleZip(inoRaceWs, zipBytes, { conflictPolicy: "overwrite", expectedPreview: bPrev2.preview }),
+        /modified after preview/i,
+      );
+      assert.equal(inoRaceInjected, true);
+      assert.equal(await inoJupBacking.exists("demo.neurodesk-pipeline.json"), false);
+      assert.equal(new TextDecoder().decode(await inoJupBacking.read("analysis.ipynb")), '{"v":3}');
+    } finally {
+      Date.now = realNow;
+    }
+
     // Commit-time race: create `analysis-imported-1.ipynb` AFTER preflight, right before bridge commit!
     await jupBackingWs.write("analysis.ipynb", new TextEncoder().encode('{"v":1}'));
     const origBridgeCommit = jupSessionWs.commitStagedMemoryFiles!;
@@ -1205,6 +1346,29 @@ describe("Wave AC Track 4 — .neurodesk-session.zip bundles & NiiVue surface/tr
     }
     await assert.rejects(() => decodeZip(badDirCrc), /CRC-32 of 0/i);
 
+    // ZIP directory entry with non-STORE compression method (e.g. DEFLATE = 8) must be rejected
+    const badDirMethod = (await encodeZip([{ path: "sub/d", bytes: new Uint8Array(0) }])).slice();
+    for (let i = 0; i <= badDirMethod.length - subD.length; i++) {
+      let match = true;
+      for (let j = 0; j < subD.length; j++) {
+        if (badDirMethod[i + j] !== subD[j]) {
+          match = false;
+          break;
+        }
+      }
+      if (match) badDirMethod.set(subDir, i);
+    }
+    const mdvDir = new DataView(badDirMethod.buffer);
+    // Set matching method=8 in both local header (+8) and CD header (+10)
+    mdvDir.setUint16(8, 8, true);
+    for (let i = 0; i <= badDirMethod.length - 46; i++) {
+      if (mdvDir.getUint32(i, true) === 0x02014b50) {
+        mdvDir.setUint16(i + 10, 8, true);
+        break;
+      }
+    }
+    await assert.rejects(() => decodeZip(badDirMethod), /STORE compression/i);
+
     // Same-batch rename collision: bundle contains both `analysis.ipynb` AND `analysis-imported-1.ipynb`
     const dualBundle = await exportSessionBundleZip(
       makeMemorySessionWorkspace({
@@ -1322,26 +1486,41 @@ describe("Wave AC Track 4 — .neurodesk-session.zip bundles & NiiVue surface/tr
       ],
     ]);
 
+    let emptyLoadVolumesCalls = 0;
     const nv = {
       volumes: [{ id: "v0", name: "orig.nii.gz", colormap: "gray", opacity: 1 }] as Array<{ id: string; name: string; colormap?: string; opacity?: number }>,
       back: { id: "v0", name: "orig.nii.gz", colormap: "gray", opacity: 1 } as { id: string; name: string; colormap?: string; opacity?: number } | null,
       overlays: [] as Array<{ id: string; name: string; colormap?: string; opacity?: number }>,
       meshes: [{ id: "m0", name: "orig.obj", opacity: 0.9 }] as Array<{ id: string; name: string; opacity?: number }>,
+      mediaUrlMap: new Map<unknown, string>(),
       drawBitmap: null,
-      async loadVolumes(specs: Array<{ name: string; colormap?: string; opacity?: number }>) {
-        nv.volumes = specs.map((s, i) => ({ id: `v_${s.name}_${i}`, name: s.name, colormap: s.colormap, opacity: s.opacity }));
+      async loadVolumes(specs: Array<{ url?: string; name: string; colormap?: string; opacity?: number }>) {
+        if (specs.length === 0) emptyLoadVolumesCalls++;
+        nv.volumes = specs.map((s, i) => {
+          const v = { id: `v_${s.name}_${i}`, name: s.name, colormap: s.colormap, opacity: s.opacity };
+          nv.mediaUrlMap.set(v, s.url ?? s.name);
+          return v;
+        });
         nv.back = nv.volumes[0] ?? null;
         nv.overlays = nv.volumes.slice(1);
       },
-      async loadMeshes(specs: Array<{ name: string; opacity?: number }>) {
+      async loadMeshes(specs: Array<{ url?: string; name: string; opacity?: number }>) {
         if (specs.some((s) => s.name === "bad.obj")) {
+          // Simulate NiiVue registering a decoded mesh before a later mesh throws
+          nv.mediaUrlMap.set({ id: "leaked_mesh", name: "bad.obj" }, "blob:bad.obj");
           nv.meshes = [];
           throw new Error("Corrupt mesh decode");
         }
-        nv.meshes = specs.map((s, i) => ({ id: `m_${s.name}_${i}`, name: s.name, opacity: s.opacity }));
+        nv.meshes = specs.map((s, i) => {
+          const m = { id: `m_${s.name}_${i}`, name: s.name, opacity: s.opacity };
+          nv.mediaUrlMap.set(m, s.url ?? s.name);
+          return m;
+        });
       },
       updateGLVolume() {},
     };
+    nv.mediaUrlMap.set(nv.volumes[0], "blob:orig.nii.gz");
+    nv.mediaUrlMap.set(nv.meshes[0], "blob:orig.obj");
 
     const state = {
       disposed: false,
@@ -1439,16 +1618,20 @@ describe("Wave AC Track 4 — .neurodesk-session.zip bundles & NiiVue surface/tr
     assert.equal(nv.overlays.length, 1);
     assert.equal(nv.overlays[0]?.id, "remote_v1");
 
-    // 3. Empty viewer starting state clears partially loaded incoming volume when mesh decode throws!
+    // 3. Empty viewer starting state clears incoming volume, calls loadVolumes([]), AND prunes mediaUrlMap!
     nv.volumes = [];
     nv.back = null;
     nv.overlays = [];
     nv.meshes = [];
+    nv.mediaUrlMap.clear();
+    emptyLoadVolumesCalls = 0;
     await assert.rejects(() => scene.loadSceneBookmark("corrupt.niivue.json"), /Corrupt mesh decode/);
     assert.equal(nv.volumes.length, 0);
     assert.equal(nv.back, null);
     assert.equal(nv.overlays.length, 0);
     assert.equal(nv.meshes.length, 0);
+    assert.equal(emptyLoadVolumesCalls, 1, "Expected empty-scene rollback to clear via loadVolumes([])");
+    assert.equal(nv.mediaUrlMap.size, 0, "Expected rollback to prune leaked volumes/meshes from mediaUrlMap");
 
     // 4. Valid bookmark restores mesh settings (shader, opacity, fiberRadius, fiberColor)
     appliedSettings.length = 0;
