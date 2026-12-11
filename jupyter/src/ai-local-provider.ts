@@ -1446,16 +1446,36 @@ const guardedPersonaRegistries = new WeakSet<object>();
 export const LOCAL_CHAT_HISTORY_STORAGE_KEY = "neurodesk.localAiHistory.v1";
 const LOCAL_CHAT_SHARD_PREFIX = `${LOCAL_CHAT_HISTORY_STORAGE_KEY}:`;
 const LOCAL_CHAT_SESSION_PREFIX = `${LOCAL_CHAT_SHARD_PREFIX}s:`;
+const LOCAL_CHAT_LOCAL_PREFIX = `${LOCAL_CHAT_SESSION_PREFIX}l-`;
 const LOCAL_CHAT_REVOKED_PREFIX = `${LOCAL_CHAT_SHARD_PREFIX}r:`;
 const MAX_PERSISTED_LOCAL_IDS = 500;
 const MAX_PERSISTED_SHARDS = 512;
+const MAX_PERSISTED_LOCAL_SHARDS = 32;
 
 let nextPrivacyWriterSeq = 0;
 let lastPrivacyTimestamp = 0;
 function nextPrivacyTimestamp(): number {
   const now = Date.now();
-  lastPrivacyTimestamp = now > lastPrivacyTimestamp ? now : lastPrivacyTimestamp + 1;
-  return lastPrivacyTimestamp;
+  // Step by 1/1024 ms (exact in IEEE-754 float64 at epoch-ms scale until year 2109) when multiple
+  // writes land in the same wall millisecond, keeping bursts strictly FIFO without advancing
+  // ahead of real wall time relative to other tabs!
+  const next = now > lastPrivacyTimestamp ? now : lastPrivacyTimestamp + 1 / 1024;
+  lastPrivacyTimestamp = next;
+  return next;
+}
+
+function isQuotaExceededError(err: unknown): boolean {
+  if (!err || typeof err !== "object") return false;
+  const e = err as { name?: unknown; code?: unknown; message?: unknown };
+  if (
+    e.name === "QuotaExceededError" ||
+    e.name === "NS_ERROR_DOM_QUOTA_REACHED" ||
+    e.code === 22 ||
+    e.code === 1014
+  ) {
+    return true;
+  }
+  return typeof e.message === "string" && /quota/i.test(e.message);
 }
 
 function createPrivacyWriterId(): string {
@@ -1582,6 +1602,7 @@ export class LocalChatPrivacyStore {
   private remoteWriteSeq = 0;
   private hasOwnLocalShardWrites = false;
   private hasOwnRevokedWrites = false;
+  private ownRevokedDirty = false;
   private everUsedShards = false;
   private lastDiskReadFailed = false;
   private readonly ownLocalState: PersistedLocalOnlyShard = {
@@ -1869,25 +1890,143 @@ export class LocalChatPrivacyStore {
     }
   }
 
-  private persistRevokedShard(): boolean {
-    if (!this.storage || this.ownRevokedIds.length === 0) return true;
+  private needsRevokedPersist(): boolean {
+    return (
+      this.ownRevokedIds.length > 0 &&
+      (this.ownRevokedDirty || !this.hasOwnRevokedWrites || !this.lastShardRaws.has(this.revokedKey))
+    );
+  }
+
+  private persistRevokedShard(revokedIds: readonly string[] = this.ownRevokedIds): { ok: boolean; quotaError: boolean } {
+    if (!this.storage || revokedIds.length === 0) return { ok: true, quotaError: false };
     const payload: PersistedRevokedShard = {
       updatedAt: nextPrivacyTimestamp(),
-      revokedRemoteIds: this.ownRevokedIds,
+      revokedRemoteIds: [...revokedIds],
     };
     try {
       this.storage.setItem(this.revokedKey, JSON.stringify(payload));
       this.hasOwnRevokedWrites = true;
-      return true;
-    } catch {
-      return false;
+      if (revokedIds === this.ownRevokedIds) {
+        this.ownRevokedDirty = false;
+      }
+      return { ok: true, quotaError: false };
+    } catch (err) {
+      return { ok: false, quotaError: isQuotaExceededError(err) };
     }
+  }
+
+  private removeRemoteShardsContaining(revokedIds: ReadonlySet<string>): number {
+    if (!this.storage || typeof this.storage.removeItem !== "function" || revokedIds.size === 0) return 0;
+    let removed = 0;
+    // First remove any of this tab's own write-once remote shards containing a revoked ID.
+    for (const [key, ids] of [...this.ownRemoteShards.entries()]) {
+      if (!ids.some((id) => revokedIds.has(id))) continue;
+      try {
+        this.storage.removeItem(key);
+        this.ownRemoteShards.delete(key);
+        for (const id of ids) {
+          this.sessionRemoteMsgSet.delete(id);
+          this.prunedRemoteMsgSet.add(id);
+        }
+        removed += 1;
+      } catch {
+        // Ignore removal errors.
+      }
+    }
+    // Also remove any disk pure-remote shard (even from another tab) granting a revoked ID,
+    // without touching shards that carry local overrides or when any shard is corrupt.
+    if (this.probeStorageMode() !== "sharded") return removed;
+    const storage = this.storage;
+    let len: number;
+    try {
+      len = storage.length!;
+    } catch {
+      this.failClosedDiskRead();
+      return removed;
+    }
+    const matchingPureRemote: Array<{ key: string; raw: string }> = [];
+    for (let i = 0; i < len; i++) {
+      let k: string | null;
+      try {
+        k = storage.key!(i);
+      } catch {
+        this.failClosedDiskRead();
+        return removed;
+      }
+      if (!k || k === this.revokedKey || k === this.localShardKey) continue;
+      if (k.startsWith(LOCAL_CHAT_REVOKED_PREFIX)) {
+        try {
+          const raw = storage.getItem(k);
+          if (raw !== null) this.parseRevokedShard(raw);
+        } catch {
+          return removed;
+        }
+        continue;
+      }
+      if (!k.startsWith(LOCAL_CHAT_SHARD_PREFIX)) continue;
+      try {
+        const raw = storage.getItem(k);
+        if (raw === null) continue;
+        const parsed = this.parseShard(raw);
+        if (
+          parsed.localMessageIds.length === 0 &&
+          parsed.revokedRemoteIds.length === 0 &&
+          parsed.localChatKeys.length === 0 &&
+          parsed.remoteMessageIds.some((id) => revokedIds.has(id))
+        ) {
+          matchingPureRemote.push({ key: k, raw });
+        }
+      } catch {
+        return removed;
+      }
+    }
+    for (const m of matchingPureRemote) {
+      try {
+        if (storage.getItem(m.key) !== m.raw) continue;
+        storage.removeItem!(m.key);
+        removed += 1;
+      } catch {
+        // Ignore removal errors.
+      }
+    }
+    return removed;
+  }
+
+  private persistRevokedShardWithQuotaRetry(): boolean {
+    if (!this.storage || this.ownRevokedIds.length === 0) return true;
+    let freedAny = false;
+    const maxEvictRounds = 5;
+    for (let attempt = 0; attempt <= maxEvictRounds; attempt++) {
+      const res = this.persistRevokedShard();
+      if (res.ok) {
+        if (freedAny) this.refreshFromDisk();
+        return true;
+      }
+      if (!res.quotaError || attempt === maxEvictRounds) break;
+      // Non-recursive: evict only zero-revocation shards (requiring zero quota) to free space for `:r:`.
+      const freed = this.pruneExcessShards(undefined, undefined, 1 << attempt, true);
+      if (freed > 0) freedAny = true;
+      else break;
+    }
+    // Zero-quota fail-closed fallback: delete any pure-remote shards (own or cross-tab) that
+    // contain revoked IDs (deletion needs zero quota), then try persisting `:r:` one final time!
+    const removedGrants = this.removeRemoteShardsContaining(new Set(this.ownRevokedIds));
+    if (removedGrants > 0) {
+      freedAny = true;
+      if (this.persistRevokedShard().ok) {
+        this.refreshFromDisk();
+        return true;
+      }
+    }
+    if (freedAny) this.refreshFromDisk();
+    return false;
   }
 
   private pruneExcessShards(
     protectedRemoteKey?: string,
     protectedRemoteIds?: readonly string[],
     forceEvictCount = 0,
+    onlyZeroRevocationVictims = false,
   ): number {
     const mode = this.probeStorageMode();
     const storage = this.storage;
@@ -1901,7 +2040,8 @@ export class LocalChatPrivacyStore {
     }
     let anyCorrupt = false;
     let protectedRemoteCount = 0;
-    const otherShards: Array<{ key: string; raw: string; state: PersistedLocalChatShard }> = [];
+    const otherRemoteShards: Array<{ key: string; raw: string; state: PersistedLocalChatShard }> = [];
+    const otherLocalOnlyShards: Array<{ key: string; raw: string; state: PersistedLocalChatShard }> = [];
     let legacyState: PersistedLocalChatShard | null = null;
     for (let i = 0; i < len; i++) {
       let k: string | null;
@@ -1938,23 +2078,33 @@ export class LocalChatPrivacyStore {
       try {
         const raw = storage.getItem(k);
         if (raw === null) continue;
-        otherShards.push({ key: k, raw, state: this.parseShard(raw) });
+        const parsed = this.parseShard(raw);
+        if (k.startsWith(LOCAL_CHAT_LOCAL_PREFIX) && parsed.remoteMessageIds.length === 0) {
+          otherLocalOnlyShards.push({ key: k, raw, state: parsed });
+        } else {
+          otherRemoteShards.push({ key: k, raw, state: parsed });
+        }
       } catch {
         anyCorrupt = true;
       }
     }
-    const totalCountedShards = otherShards.length + protectedRemoteCount;
-    const budgetExcess = Math.max(0, totalCountedShards - this.maxPersistedShards);
-    const targetEvict = Math.min(otherShards.length, Math.max(budgetExcess, Math.max(0, forceEvictCount)));
     // Never delete shards while any shard is corrupt so fail-closed state & overrides stay intact.
-    if (anyCorrupt || targetEvict <= 0) return 0;
-    otherShards.sort((a, b) => a.state.updatedAt - b.state.updatedAt);
-    const victims = otherShards.slice(0, targetEvict);
-    const survivors = otherShards.slice(targetEvict);
+    if (anyCorrupt) return 0;
 
-    // Map EVERY remote ID across protectedRemoteKey, legacy, survivors, AND all victims to its source keys.
-    // We NEVER copy `remoteMessageIds` out of victims (pruning is strictly fail-closed/shrinking),
-    // and we promote every colliding local/revoked ID into our IMMORTAL `:r:` shard BEFORE deleting any victim!
+    otherRemoteShards.sort((a, b) => a.state.updatedAt - b.state.updatedAt);
+    otherLocalOnlyShards.sort((a, b) => a.state.updatedAt - b.state.updatedAt);
+
+    // Count remote shards against `maxPersistedShards` independently of other tabs' `:s:l-*` local shards
+    // (capping `:s:l-*` separately at `MAX_PERSISTED_LOCAL_SHARDS`), and under quota pressure prefer
+    // evicting oldest remote shards first!
+    const remoteBudgetExcess = Math.max(0, otherRemoteShards.length + protectedRemoteCount - this.maxPersistedShards);
+    const localBudgetExcess = Math.max(0, otherLocalOnlyShards.length - MAX_PERSISTED_LOCAL_SHARDS);
+    const allCandidates = [...otherRemoteShards, ...otherLocalOnlyShards];
+    if (remoteBudgetExcess === 0 && localBudgetExcess === 0 && forceEvictCount <= 0) {
+      return 0;
+    }
+
+    // Map EVERY remote ID across protectedRemoteKey, legacy, and all candidates to its source keys.
     const remoteIdSources = new Map<string, Set<string>>();
     const addRemoteSources = (key: string, ids: readonly string[]) => {
       for (const id of ids) {
@@ -1970,49 +2120,81 @@ export class LocalChatPrivacyStore {
       addRemoteSources(protectedRemoteKey, protectedRemoteIds);
     }
     if (legacyState) addRemoteSources(LOCAL_CHAT_HISTORY_STORAGE_KEY, legacyState.remoteMessageIds);
-    for (const s of survivors) addRemoteSources(s.key, s.state.remoteMessageIds);
-    for (const v of victims) addRemoteSources(v.key, v.state.remoteMessageIds);
+    for (const c of allCandidates) addRemoteSources(c.key, c.state.remoteMessageIds);
 
-    let revokedUpdated = false;
-    for (const v of victims) {
-      for (const localId of [...v.state.localMessageIds, ...v.state.revokedRemoteIds]) {
-        const sources = remoteIdSources.get(localId);
-        let collidesWithOtherShard = false;
-        if (sources) {
-          for (const srcKey of sources) {
-            if (srcKey !== v.key) {
-              collidesWithOtherShard = true;
-              break;
-            }
-          }
-        }
-        if (collidesWithOtherShard) {
-          revokedUpdated = addUnique(this.ownRevokedIds, localId) || revokedUpdated;
-        }
-      }
-    }
-
-    if (revokedUpdated && !this.persistRevokedShard()) {
-      // Do not delete victims if we could not persist immortal revocations first.
-      return 0;
-    }
-
-    let removedCount = 0;
-    const retainedRevoked = new Set(this.ownRevokedIds);
-    for (const v of victims) {
-      let hasUnretainedCollision = false;
+    const collidingLocalIdsFor = (v: { key: string; state: PersistedLocalChatShard }): string[] => {
+      const colliding: string[] = [];
       for (const localId of [...v.state.localMessageIds, ...v.state.revokedRemoteIds]) {
         const sources = remoteIdSources.get(localId);
         if (!sources) continue;
         for (const srcKey of sources) {
-          if (srcKey !== v.key && !retainedRevoked.has(localId)) {
-            hasUnretainedCollision = true;
+          if (srcKey !== v.key) {
+            colliding.push(localId);
             break;
           }
         }
-        if (hasUnretainedCollision) break;
       }
-      if (hasUnretainedCollision) continue;
+      return colliding;
+    };
+
+    // Fast path for quota recovery when freeing space FOR `:r:` (zero-revocation victims only, no recursion).
+    if (onlyZeroRevocationVictims) {
+      const zeroRevCandidates = allCandidates.filter((v) => collidingLocalIdsFor(v).length === 0);
+      const count = Math.min(zeroRevCandidates.length, Math.max(0, forceEvictCount));
+      let removed = 0;
+      for (let i = 0; i < count; i++) {
+        const v = zeroRevCandidates[i];
+        try {
+          if (storage.getItem(v.key) !== v.raw) continue;
+          storage.removeItem(v.key);
+          removed += 1;
+        } catch {
+          // Ignore removal errors.
+        }
+      }
+      return removed;
+    }
+
+    // Select budget victims (oldest remote excess + oldest local excess), plus additional oldest
+    // candidates when `forceEvictCount > 0` under quota pressure.
+    const victimSet = new Set<{ key: string; raw: string; state: PersistedLocalChatShard }>();
+    for (let i = 0; i < Math.min(remoteBudgetExcess, otherRemoteShards.length); i++) {
+      victimSet.add(otherRemoteShards[i]);
+    }
+    for (let i = 0; i < Math.min(localBudgetExcess, otherLocalOnlyShards.length); i++) {
+      victimSet.add(otherLocalOnlyShards[i]);
+    }
+    const targetCount = Math.max(victimSet.size, Math.min(allCandidates.length, Math.max(0, forceEvictCount)));
+    for (const c of allCandidates) {
+      if (victimSet.size >= targetCount) break;
+      victimSet.add(c);
+    }
+    const victims = [...victimSet];
+
+    const candidatePromotions: string[] = [];
+    for (const v of victims) {
+      for (const localId of collidingLocalIdsFor(v)) {
+        if (!this.ownRevokedIds.includes(localId) && !candidatePromotions.includes(localId)) {
+          candidatePromotions.push(localId);
+        }
+      }
+    }
+
+    // Persist promotions WITHOUT mutating `this.ownRevokedIds` on failure, so a quota-blocked
+    // promotion on one shard never stalls deleting other zero-revocation shards or future grants!
+    if (candidatePromotions.length > 0) {
+      const nextRevoked = [...this.ownRevokedIds, ...candidatePromotions];
+      if (this.persistRevokedShard(nextRevoked).ok) {
+        for (const id of candidatePromotions) addUnique(this.ownRevokedIds, id);
+        this.ownRevokedDirty = false;
+      }
+    }
+
+    const retainedRevoked = new Set(this.ownRevokedIds);
+    let removedCount = 0;
+    for (const v of victims) {
+      const unretained = collidingLocalIdsFor(v).some((id) => !retainedRevoked.has(id));
+      if (unretained) continue;
       try {
         // Skip deletion if the owning tab concurrently modified this victim shard since inspection.
         if (storage.getItem(v.key) !== v.raw) continue;
@@ -2022,13 +2204,32 @@ export class LocalChatPrivacyStore {
         // Ignore removal errors; immortal revocations are already persisted in `:r:`.
       }
     }
+
+    // Under quota pressure (`forceEvictCount > 0`), if protected/colliding oldest victims prevented
+    // reaching `forceEvictCount`, fall back to removing later zero-revocation shards so quota recovery
+    // never stalls behind a single protected shard!
+    if (forceEvictCount > 0 && removedCount < forceEvictCount) {
+      for (const c of allCandidates) {
+        if (removedCount >= forceEvictCount) break;
+        if (victimSet.has(c)) continue;
+        if (collidingLocalIdsFor(c).length > 0) continue;
+        try {
+          if (storage.getItem(c.key) !== c.raw) continue;
+          storage.removeItem(c.key);
+          removedCount += 1;
+        } catch {
+          // Ignore removal errors.
+        }
+      }
+    }
     return removedCount;
   }
 
   private persistLocalAndRevokedShards(): void {
     if (!this.storage) return;
-    // Always persist immortal revocations FIRST so a quota failure on local shard never drops revocations.
-    if (this.ownRevokedIds.length > 0 && !this.persistRevokedShard()) {
+    // Always persist pending immortal revocations FIRST (with bounded quota retry & zero-quota fallback)
+    // so revocations are never lost at full quota!
+    if (this.needsRevokedPersist() && !this.persistRevokedShardWithQuotaRetry()) {
       return;
     }
     if (this.hasOwnLocalData()) {
@@ -2036,13 +2237,15 @@ export class LocalChatPrivacyStore {
       const serialized = JSON.stringify(this.ownLocalState);
       let wrote = false;
       let freedAny = false;
-      for (let attempt = 0; attempt < 4; attempt++) {
+      const maxEvictRounds = 4;
+      for (let attempt = 0; attempt <= maxEvictRounds; attempt++) {
         try {
           this.storage.setItem(this.localShardKey, serialized);
           this.hasOwnLocalShardWrites = true;
           wrote = true;
           break;
-        } catch {
+        } catch (err) {
+          if (!isQuotaExceededError(err) || attempt === maxEvictRounds) break;
           const freed = this.pruneExcessShards(undefined, undefined, 1 << attempt);
           if (freed > 0) freedAny = true;
           else break;
@@ -2059,7 +2262,7 @@ export class LocalChatPrivacyStore {
 
   private persistWriteOnceRemoteShard(brandNewRemoteIds: readonly string[]): void {
     if (!this.storage || brandNewRemoteIds.length === 0) return;
-    if (this.ownRevokedIds.length > 0 && !this.persistRevokedShard()) {
+    if (this.needsRevokedPersist() && !this.persistRevokedShardWithQuotaRetry()) {
       return;
     }
     const blocked = new Set<string>([
@@ -2081,7 +2284,8 @@ export class LocalChatPrivacyStore {
     const serialized = JSON.stringify(payload);
     let wrote = false;
     let freedAny = false;
-    for (let attempt = 0; attempt < 4; attempt++) {
+    const maxEvictRounds = 4;
+    for (let attempt = 0; attempt <= maxEvictRounds; attempt++) {
       try {
         this.storage.setItem(remoteKey, serialized);
         this.ownRemoteShards.set(remoteKey, [...safeNewIds]);
@@ -2090,9 +2294,9 @@ export class LocalChatPrivacyStore {
         }
         wrote = true;
         break;
-      } catch {
-        // Under quota pressure, safely prune oldest shards (promoting any colliding local overrides
-        // first) and retry so new grants keep rotating instead of stalling!
+      } catch (err) {
+        // Evict oldest shards ONLY on quota errors, and NEVER evict after the final attempt!
+        if (!isQuotaExceededError(err) || attempt === maxEvictRounds) break;
         const freed = this.pruneExcessShards(remoteKey, safeNewIds, 1 << attempt);
         if (freed > 0) freedAny = true;
         else break;
@@ -2188,6 +2392,7 @@ export class LocalChatPrivacyStore {
         }
       }
     }
+    if (revokedChanged) this.ownRevokedDirty = true;
 
     const mode = this.probeStorageMode();
     if (mode === "none") return;
@@ -2195,10 +2400,10 @@ export class LocalChatPrivacyStore {
       // Storage probe failed: record all affected IDs in `ownRevokedIds` so the next successful write
       // persists their revocations, and clear disk-derived remote permissions.
       for (const id of messageIds) {
-        if (id) addUnique(this.ownRevokedIds, id);
+        if (id && addUnique(this.ownRevokedIds, id)) this.ownRevokedDirty = true;
       }
       for (const evictedId of evictedIds) {
-        if (evictedId) addUnique(this.ownRevokedIds, evictedId);
+        if (evictedId && addUnique(this.ownRevokedIds, evictedId)) this.ownRevokedDirty = true;
       }
       this.failClosedDiskRead();
       return;
@@ -2218,12 +2423,11 @@ export class LocalChatPrivacyStore {
           revokedChanged = addUnique(this.ownRevokedIds, evictedId) || revokedChanged;
         }
       }
+      if (revokedChanged) this.ownRevokedDirty = true;
       const needsLocalWrite =
         this.hasOwnLocalData() &&
         (ownChanged || !this.hasOwnLocalShardWrites || !this.lastShardRaws.has(this.localShardKey));
-      const needsRevokedWrite =
-        this.ownRevokedIds.length > 0 &&
-        (revokedChanged || !this.hasOwnRevokedWrites || !this.lastShardRaws.has(this.revokedKey));
+      const needsRevokedWrite = this.needsRevokedPersist();
       if (needsLocalWrite || needsRevokedWrite) {
         this.persistLocalAndRevokedShards();
       }
@@ -2285,10 +2489,8 @@ export class LocalChatPrivacyStore {
       brandNewRemoteIds.push(id);
     }
     if (brandNewRemoteIds.length === 0) {
-      if (this.ownRevokedIds.length > 0 && this.probeStorageMode() === "sharded") {
-        if (!this.hasOwnRevokedWrites || !this.lastShardRaws.has(this.revokedKey)) {
-          this.persistRevokedShard();
-        }
+      if (this.needsRevokedPersist() && this.probeStorageMode() === "sharded") {
+        this.persistRevokedShardWithQuotaRetry();
       }
       return;
     }

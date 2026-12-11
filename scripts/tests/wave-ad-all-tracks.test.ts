@@ -1686,7 +1686,13 @@ test("Track 1: installZeroEgressFactoryGuard filters runtime tools and binds app
   new LocalChatPrivacyStore(prunedRepubStorage, { maxPersistedShards: 64 }).markRemoteMessages(["w1-prune"]);
   // Fresh tab marks m-pruned-old-rem local (sees no remote collision -> prunable session shard only)
   new LocalChatPrivacyStore(prunedRepubStorage, { maxPersistedShards: 64 }).markLocalChat("c", ["m-pruned-old-rem"]);
-  // Prune that local shard too via 68 even newer shards
+  // Prune that local shard too via 34 newer local shards + 68 newer remote shards
+  for (let i = 0; i < 34; i++) {
+    prunedRepubMap.set(
+      `${LOCAL_CHAT_HISTORY_STORAGE_KEY}:s:l-wave2-${i}`,
+      JSON.stringify({ updatedAt: Date.now() + 4000 + i, localChatKeys: [], localMessageIds: [`lw2-${i}`] }),
+    );
+  }
   for (let i = 0; i < 68; i++) {
     prunedRepubMap.set(
       `${LOCAL_CHAT_HISTORY_STORAGE_KEY}:s:wave2-${i}`,
@@ -2308,6 +2314,278 @@ test("Track 1: installZeroEgressFactoryGuard filters runtime tools and binds app
   assert.equal(boundaryReload513.isMessageLocalOnly("mixed.chat", { id: "b-1" }, () => false), false);
   assert.equal(boundaryReload513.isMessageLocalOnly("mixed.chat", { id: "b-512" }, () => false), false);
   assert.equal(boundaryReload513.isMessageLocalOnly("mixed.chat", { id: "local-anchor" }, () => false), true);
+
+  // Round 19 (Opus Round 18 P2): Revoking a remote grant at FULL storage quota MUST persist the
+  // `:r:` revocation (or remove the grant shard at zero quota) so reload NEVER admits the revoked ID!
+  const fullQuotaRevMap = new Map<string, string>();
+  const fullQuotaChars = () => {
+    let n = 0;
+    for (const [k, v] of fullQuotaRevMap) n += k.length + v.length;
+    return n;
+  };
+  const fullQuotaRevStorage = {
+    get length() { return fullQuotaRevMap.size; },
+    key(index: number) { return [...fullQuotaRevMap.keys()][index] ?? null; },
+    getItem(k: string) { return fullQuotaRevMap.get(k) ?? null; },
+    setItem(k: string, v: string) {
+      const prev = fullQuotaRevMap.get(k);
+      const delta = k.length + v.length - (prev !== undefined ? k.length + prev.length : 0);
+      if (fullQuotaChars() + delta > 15_000) {
+        const err = new Error("QuotaExceededError: 15KB cap");
+        err.name = "QuotaExceededError";
+        throw err;
+      }
+      fullQuotaRevMap.set(k, v);
+    },
+    removeItem(k: string) { fullQuotaRevMap.delete(k); },
+  };
+  const fullQuotaStore = new LocalChatPrivacyStore(fullQuotaRevStorage);
+  for (let i = 0; i < 400; i++) {
+    fullQuotaStore.markRemoteMessages([`fill-${i}`]);
+  }
+  assert.equal(
+    new LocalChatPrivacyStore(fullQuotaRevStorage).isMessageLocalOnly("c", { id: "fill-399" }, () => false),
+    false,
+    "fill-399 should be remote-eligible right before revocation at full quota",
+  );
+  // Revoke fill-399 while quota is completely saturated!
+  fullQuotaStore.markLocalChat("c", ["fill-399"]);
+  assert.equal(
+    fullQuotaStore.isMessageLocalOnly("c", { id: "fill-399" }, () => false),
+    true,
+    "Revoked ID must be local-only in the open tab",
+  );
+  assert.equal(
+    new LocalChatPrivacyStore(fullQuotaRevStorage).isMessageLocalOnly("c", { id: "fill-399" }, () => false),
+    true,
+    "Revocation at full storage quota must persist across reload so fill-399 is NEVER admitted remotely",
+  );
+
+  // Also test cross-tab revocation at zero remaining quota (unrelated key occupies almost all space,
+  // so `:r:` cannot fit even after pruning — zero-quota fallback removes the pure-remote grant shard!).
+  const zeroQuotaMap = new Map<string, string>();
+  const zeroQuotaStorage = {
+    get length() { return zeroQuotaMap.size; },
+    key(index: number) { return [...zeroQuotaMap.keys()][index] ?? null; },
+    getItem(k: string) { return zeroQuotaMap.get(k) ?? null; },
+    setItem(k: string, v: string) {
+      let used = 0;
+      for (const [ek, ev] of zeroQuotaMap) {
+        if (ek !== k) used += ek.length + ev.length;
+      }
+      if (used + k.length + v.length > 200) {
+        const err = new Error("QuotaExceededError: locked");
+        err.name = "QuotaExceededError";
+        throw err;
+      }
+      zeroQuotaMap.set(k, v);
+    },
+    removeItem(k: string) { zeroQuotaMap.delete(k); },
+  };
+  const zTabA = new LocalChatPrivacyStore(zeroQuotaStorage);
+  zTabA.markRemoteMessages(["z-cross-rev"]);
+  // Fill remaining quota with an unrelated key so `:r:` cannot fit!
+  zeroQuotaMap.set("unrelated-filler", "x".repeat(160));
+  const zTabB = new LocalChatPrivacyStore(zeroQuotaStorage);
+  zTabB.markLocalChat("c", ["z-cross-rev"]);
+  assert.equal(
+    new LocalChatPrivacyStore(zeroQuotaStorage).isMessageLocalOnly("c", { id: "z-cross-rev" }, () => false),
+    true,
+    "Cross-tab revocation under locked quota must still fail closed after reload",
+  );
+
+  // Round 19 (Sol Round 18 P2 #1): Non-quota `setItem` error (SecurityError) MUST NOT evict any saved grant!
+  const secErrMap = new Map<string, string>();
+  let throwSecErrOnce = false;
+  const secErrStorage = {
+    get length() { return secErrMap.size; },
+    key(index: number) { return [...secErrMap.keys()][index] ?? null; },
+    getItem(k: string) { return secErrMap.get(k) ?? null; },
+    setItem(k: string, v: string) {
+      if (throwSecErrOnce) {
+        throwSecErrOnce = false;
+        const err = new Error("The operation is insecure.");
+        err.name = "SecurityError";
+        throw err;
+      }
+      secErrMap.set(k, v);
+    },
+    removeItem(k: string) { secErrMap.delete(k); },
+  };
+  const secErrStore = new LocalChatPrivacyStore(secErrStorage);
+  secErrStore.markRemoteMessages(["m-sec-saved-1"]);
+  secErrStore.markRemoteMessages(["m-sec-saved-2"]);
+  const keysBeforeSecErr = secErrMap.size;
+  throwSecErrOnce = true;
+  secErrStore.markRemoteMessages(["m-sec-transient"]);
+  assert.equal(secErrMap.size, keysBeforeSecErr, "One-shot SecurityError must not evict any existing grant shard");
+  assert.equal(
+    new LocalChatPrivacyStore(secErrStorage).isMessageLocalOnly("c", { id: "m-sec-saved-1" }, () => false),
+    false,
+    "Existing saved grant must survive a one-shot SecurityError untouched",
+  );
+  // Subsequent retry succeeds cleanly!
+  secErrStore.markRemoteMessages(["m-sec-transient"]);
+  assert.equal(
+    new LocalChatPrivacyStore(secErrStorage).isMessageLocalOnly("c", { id: "m-sec-transient" }, () => false),
+    false,
+    "Transient SecurityError grant must persist on next retry",
+  );
+
+  // Round 19 (Sol Round 18 P2 #2): Every quota eviction round MUST be followed by a write retry (no trailing
+  // un-retried eviction). When the 4th eviction round (1+2+4+8 = 15 shards) frees enough room, the batch
+  // MUST persist within the SAME `markRemoteMessages` call!
+  const exact4Map = new Map<string, string>();
+  let exact4Removals = 0;
+  let exact4Cap = Number.POSITIVE_INFINITY;
+  const exact4Storage = {
+    get length() { return exact4Map.size; },
+    key(index: number) { return [...exact4Map.keys()][index] ?? null; },
+    getItem(k: string) { return exact4Map.get(k) ?? null; },
+    setItem(k: string, v: string) {
+      let used = 0;
+      for (const [ek, ev] of exact4Map) {
+        if (ek !== k) used += ek.length + ev.length;
+      }
+      if (used + k.length + v.length > exact4Cap) {
+        const err = new Error("QuotaExceededError");
+        err.name = "QuotaExceededError";
+        throw err;
+      }
+      exact4Map.set(k, v);
+    },
+    removeItem(k: string) {
+      if (exact4Map.delete(k)) exact4Removals += 1;
+    },
+  };
+  const exact4Store = new LocalChatPrivacyStore(exact4Storage);
+  for (let i = 0; i < 20; i++) {
+    exact4Store.markRemoteMessages([`e4-${i}`]);
+  }
+  // Set cap so that after evicting 1+2+4=7 shards the big batch STILL fails, but after evicting
+  // 1+2+4+8=15 shards it fits cleanly!
+  const bigBatchIds = Array.from({ length: 120 }, (_, i) => `big-e4-${i}`);
+  const estBigPayloadLen = JSON.stringify({ updatedAt: Date.now(), remoteMessageIds: bigBatchIds }).length + 70;
+  const existingSizes = [...exact4Map.entries()].map(([k, v]) => k.length + v.length);
+  const remaining5Chars = existingSizes.slice(15).reduce((a, b) => a + b, 0);
+  exact4Cap = remaining5Chars + estBigPayloadLen + 50;
+  exact4Removals = 0;
+  exact4Store.markRemoteMessages(bigBatchIds);
+  assert.equal(exact4Removals, 15, "Should evict exactly 1+2+4+8=15 shards across 4 rounds");
+  assert.equal(
+    new LocalChatPrivacyStore(exact4Storage).isMessageLocalOnly("c", { id: "big-e4-119" }, () => false),
+    false,
+    "4th eviction round MUST be followed by a retry so the batch persists in the SAME call",
+  );
+
+  // Round 19 (Sol Round 18 P2 #3): A quota-blocked promotion on an oldest colliding shard MUST NOT mutate
+  // `ownRevokedIds` or stall quota recovery when removable pure-remote shards exist!
+  const stallMap = new Map<string, string>();
+  let stallCap = Number.POSITIVE_INFINITY;
+  const stallStorage = {
+    get length() { return stallMap.size; },
+    key(index: number) { return [...stallMap.keys()][index] ?? null; },
+    getItem(k: string) { return stallMap.get(k) ?? null; },
+    setItem(k: string, v: string) {
+      let used = 0;
+      for (const [ek, ev] of stallMap) {
+        if (ek !== k) used += ek.length + ev.length;
+      }
+      if (used + k.length + v.length > stallCap) {
+        const err = new Error("QuotaExceededError");
+        err.name = "QuotaExceededError";
+        throw err;
+      }
+      stallMap.set(k, v);
+    },
+    removeItem(k: string) { stallMap.delete(k); },
+  };
+  // Oldest shard has a colliding local override for "m-collide" (which is also granted by a newer remote shard).
+  stallMap.set(
+    `${LOCAL_CHAT_HISTORY_STORAGE_KEY}:s:oldest-collider`,
+    JSON.stringify({ updatedAt: 100, localChatKeys: [], localMessageIds: ["m-collide"], remoteMessageIds: [] }),
+  );
+  stallMap.set(
+    `${LOCAL_CHAT_HISTORY_STORAGE_KEY}:s:r-other-1`,
+    JSON.stringify({ updatedAt: 200, remoteMessageIds: ["m-rem-1"] }),
+  );
+  stallMap.set(
+    `${LOCAL_CHAT_HISTORY_STORAGE_KEY}:s:r-other-2`,
+    JSON.stringify({ updatedAt: 300, remoteMessageIds: ["m-rem-2"] }),
+  );
+  stallMap.set(
+    `${LOCAL_CHAT_HISTORY_STORAGE_KEY}:s:r-other-collide`,
+    JSON.stringify({ updatedAt: 400, remoteMessageIds: ["m-collide"] }),
+  );
+  let stallUsed = 0;
+  for (const [k, v] of stallMap) stallUsed += k.length + v.length;
+  stallCap = stallUsed; // Completely full: promoting `:r:` fails, so oldest-collider stays protected!
+  const stallStore = new LocalChatPrivacyStore(stallStorage);
+  stallStore.markRemoteMessages(["m-after-protected"]);
+  const stallReload = new LocalChatPrivacyStore(stallStorage);
+  assert.equal(
+    stallReload.isMessageLocalOnly("c", { id: "m-collide" }, () => false),
+    true,
+    "Protected colliding shard must remain intact when `:r:` promotion cannot fit",
+  );
+  assert.equal(
+    stallReload.isMessageLocalOnly("c", { id: "m-after-protected" }, () => false),
+    false,
+    "Quota recovery must skip protected shard, evict removable remote shard, and persist the new grant",
+  );
+
+  // Round 19 (Sol Round 18 P3 #1): Another tab's `:s:l-*` local shard MUST NOT reduce this tab's remote shard budget!
+  const sepCapMap = new Map<string, string>();
+  const sepCapStorage = {
+    get length() { return sepCapMap.size; },
+    key(index: number) { return [...sepCapMap.keys()][index] ?? null; },
+    getItem(k: string) { return sepCapMap.get(k) ?? null; },
+    setItem(k: string, v: string) { sepCapMap.set(k, v); },
+    removeItem(k: string) { sepCapMap.delete(k); },
+  };
+  const sepTabA = new LocalChatPrivacyStore(sepCapStorage, { maxPersistedShards: 2 });
+  sepTabA.markRemoteMessages(["sep-a-rem"]);
+  sepTabA.markLocalChat("sep.chat", ["sep-a-loc"]);
+  const sepTabB = new LocalChatPrivacyStore(sepCapStorage, { maxPersistedShards: 2 });
+  sepTabB.markRemoteMessages(["sep-b-rem"]);
+  const sepReload = new LocalChatPrivacyStore(sepCapStorage, { maxPersistedShards: 2 });
+  assert.equal(
+    sepReload.isMessageLocalOnly("sep.chat", { id: "sep-a-rem" }, () => false),
+    false,
+    "Tab A's remote grant must not be evicted because of Tab A's separate `:s:l-*` local shard",
+  );
+  assert.equal(sepReload.isMessageLocalOnly("sep.chat", { id: "sep-b-rem" }, () => false), false);
+  assert.equal(sepReload.isMessageLocalOnly("sep.chat", { id: "sep-a-loc" }, () => false), true);
+
+  // Round 19 (Sol Round 18 P3 #2): Same-millisecond burst writes MUST stay strictly FIFO without drifting
+  // ahead of wall time relative to other tabs!
+  const tsMap = new Map<string, string>();
+  const tsStorage = {
+    get length() { return tsMap.size; },
+    key(index: number) { return [...tsMap.keys()][index] ?? null; },
+    getItem(k: string) { return tsMap.get(k) ?? null; },
+    setItem(k: string, v: string) { tsMap.set(k, v); },
+    removeItem(k: string) { tsMap.delete(k); },
+  };
+  const tsBurstStore = new LocalChatPrivacyStore(tsStorage);
+  for (let i = 0; i < 100; i++) {
+    tsBurstStore.markRemoteMessages([`ts-burst-${i}`]);
+  }
+  const tAfterBurst = Date.now();
+  const parsedBurstTs = [...tsMap.values()].map((v) => (JSON.parse(v) as { updatedAt: number }).updatedAt);
+  for (let i = 1; i < parsedBurstTs.length; i++) {
+    assert.ok(parsedBurstTs[i] > parsedBurstTs[i - 1], "Same-ms burst timestamps must remain strictly FIFO");
+  }
+  assert.ok(
+    parsedBurstTs[parsedBurstTs.length - 1] < tAfterBurst + 1,
+    "100-write burst must stay within <1ms of wall time instead of drifting +100ms into the future",
+  );
+  await new Promise((r) => setTimeout(r, 5));
+  const otherTabNow = Date.now();
+  assert.ok(
+    otherTabNow > parsedBurstTs[parsedBurstTs.length - 1],
+    "Another tab writing 5ms later must have a strictly newer timestamp than the 100-write burst",
+  );
 });
 
 test("Track 1: allowedLocalToolNames excludes remote HTTP MCP tools from prompt and execution", async () => {
