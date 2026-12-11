@@ -2145,7 +2145,7 @@ export class LocalChatPrivacyStore {
       lastWasQuotaError = res.quotaError;
       if (!res.quotaError || attempt === maxEvictRounds) break;
       // Non-recursive: evict only pure-remote shards (requiring zero quota) to free space for `:r:`.
-      const freed = this.pruneExcessShards(undefined, undefined, 1 << attempt, true);
+      const freed = this.pruneExcessShards(undefined, undefined, 1 << attempt);
       if (freed > 0) freedAny = true;
       else break;
     }
@@ -2169,7 +2169,6 @@ export class LocalChatPrivacyStore {
     protectedRemoteKey?: string,
     protectedRemoteIds?: readonly string[],
     forceEvictCount = 0,
-    onlyZeroRevocationVictims = false,
   ): number {
     const mode = this.probeStorageMode();
     const storage = this.storage;
@@ -2291,10 +2290,10 @@ export class LocalChatPrivacyStore {
       v.state.localChatKeys.length === 0;
     const pureRemoteCandidates = otherRemoteShards.filter(isPureRemoteShard);
 
-    // Fast path for quota recovery when freeing space FOR `:r:` (pure-remote victims only, no recursion,
-    // never deleting mixed or local-only shards that carry localChatKeys/localMessageIds/revokedRemoteIds).
-    if (onlyZeroRevocationVictims) {
-      const count = Math.min(pureRemoteCandidates.length, Math.max(0, forceEvictCount));
+    // Quota-pressure eviction path (`forceEvictCount > 0`): evict ONLY pure-remote shards (non-recursive,
+    // never touching mixed or local-only shards or running budget-excess deletions during a quota retry!).
+    if (forceEvictCount > 0) {
+      const count = Math.min(pureRemoteCandidates.length, forceEvictCount);
       let removed = 0;
       for (let i = 0; i < count; i++) {
         const v = pureRemoteCandidates[i];
@@ -2309,23 +2308,14 @@ export class LocalChatPrivacyStore {
       return removed;
     }
 
-    // Select budget victims (oldest remote excess + oldest local excess), plus ONLY pure-remote
-    // candidates when `forceEvictCount > 0` under quota pressure (so quota recovery never deletes
-    // mixed or local-only shards carrying `localChatKeys`/`localMessageIds`/`revokedRemoteIds`).
+    // Post-write budget pruning (`forceEvictCount === 0`): enforce independent 512 remote / 32 local caps,
+    // promoting any colliding local overrides to immortal `:r:` shards before deleting their source shard.
     const victimSet = new Set<{ key: string; raw: string; state: PersistedLocalChatShard }>();
     for (let i = 0; i < Math.min(remoteBudgetExcess, otherRemoteShards.length); i++) {
       victimSet.add(otherRemoteShards[i]);
     }
     for (let i = 0; i < Math.min(localBudgetExcess, otherLocalOnlyShards.length); i++) {
       victimSet.add(otherLocalOnlyShards[i]);
-    }
-    const targetCount = Math.max(
-      victimSet.size,
-      Math.min(victimSet.size + pureRemoteCandidates.length, Math.max(0, forceEvictCount)),
-    );
-    for (const c of pureRemoteCandidates) {
-      if (victimSet.size >= targetCount) break;
-      victimSet.add(c);
     }
     const victims = [...victimSet];
 
@@ -2339,7 +2329,7 @@ export class LocalChatPrivacyStore {
     }
 
     // Persist promotions WITHOUT mutating `this.ownRevokedIds` on failure, so a quota-blocked
-    // promotion on one shard never stalls deleting other pure-remote shards or future grants!
+    // promotion on one shard never stalls deleting other zero-collision budget victims!
     if (candidatePromotions.length > 0) {
       const nextRevoked = [...this.ownRevokedIds, ...candidatePromotions];
       if (this.persistRevokedShard(nextRevoked).ok) {
@@ -2360,23 +2350,6 @@ export class LocalChatPrivacyStore {
         removedCount += 1;
       } catch {
         // Ignore removal errors; immortal revocations are already persisted in `:r:`.
-      }
-    }
-
-    // Under quota pressure (`forceEvictCount > 0`), if protected/colliding oldest victims prevented
-    // reaching `forceEvictCount`, fall back to removing later pure-remote shards so quota recovery
-    // never stalls behind a single protected shard and never deletes local-bearing shards!
-    if (forceEvictCount > 0 && removedCount < forceEvictCount) {
-      for (const c of pureRemoteCandidates) {
-        if (removedCount >= forceEvictCount) break;
-        if (victimSet.has(c)) continue;
-        try {
-          if (storage.getItem(c.key) !== c.raw) continue;
-          storage.removeItem(c.key);
-          removedCount += 1;
-        } catch {
-          // Ignore removal errors.
-        }
       }
     }
     return removedCount;

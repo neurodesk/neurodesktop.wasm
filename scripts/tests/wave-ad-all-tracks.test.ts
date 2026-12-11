@@ -3011,10 +3011,92 @@ test("Track 1: installZeroEgressFactoryGuard filters runtime tools and binds app
     true,
     "Literal unpaired surrogate localMessageId must be preserved across surgical stripping",
   );
+  const surrStoredRaw = surrMap.get(LOCAL_CHAT_HISTORY_STORAGE_KEY);
+  assert.ok(typeof surrStoredRaw === "string", "Stripped legacy record must remain in storage");
   assert.ok(
-    (surrMap.get(LOCAL_CHAT_HISTORY_STORAGE_KEY)?.length ?? Infinity) < surrRaw.length,
+    surrStoredRaw.length < surrRaw.length,
     "Stripped legacy record must be strictly shorter than original raw JSON",
   );
+  // Round 23 (Sol Round 22 P3): Explicitly assert stored JSON retains the literal surrogate ID (not `{}`)!
+  const surrStoredParsed = JSON.parse(surrStoredRaw) as {
+    localMessageIds?: string[];
+    remoteMessageIds?: string[];
+  };
+  assert.deepEqual(
+    surrStoredParsed.localMessageIds,
+    [loneSurrogates],
+    "Stored JSON must preserve the exact literal unpaired surrogate localMessageId",
+  );
+  assert.equal(
+    surrStoredParsed.remoteMessageIds,
+    undefined,
+    "Stored JSON must strip remoteMessageIds completely",
+  );
+
+  // Round 23 (Sol Round 22 P2): With 32 existing `:s:l-*` local-only shards AND 1 mixed `:s:l-*` shard
+  // (oldest updatedAt), clearing its remote IDs moves it into the local-only bucket (33 total); when `:r:`
+  // succeeds and the subsequent `localShardKey` write hits quota, the quota retry MUST NOT delete the
+  // rewritten mixed shard via `localBudgetExcess`!
+  const localBudgetMixedMap = new Map<string, string>();
+  const mixedLocalPrefixKey = `${LOCAL_CHAT_HISTORY_STORAGE_KEY}:s:l-mixed-oldest`;
+  localBudgetMixedMap.set(
+    mixedLocalPrefixKey,
+    JSON.stringify({
+      updatedAt: 1000,
+      localChatKeys: ["mixed-l-phi.chat"],
+      localMessageIds: ["m-mixed-l-loc"],
+      remoteMessageIds: [
+        "m-mixed-l-rev",
+        "m-mixed-l-pad-0000000000000000000000000000000000000000",
+        "m-mixed-l-pad-1111111111111111111111111111111111111111",
+        "m-mixed-l-pad-2222222222222222222222222222222222222222",
+      ],
+    }),
+  );
+  for (let i = 0; i < 32; i++) {
+    localBudgetMixedMap.set(
+      `${LOCAL_CHAT_HISTORY_STORAGE_KEY}:s:l-existing-${i}`,
+      JSON.stringify({ updatedAt: 2000 + i, localChatKeys: [`loc-${i}.chat`], localMessageIds: [`ml-${i}`] }),
+    );
+  }
+  localBudgetMixedMap.set("filler", "x".repeat(500));
+  let localBudgetMixedCap = 0;
+  for (const [k, v] of localBudgetMixedMap) localBudgetMixedCap += k.length + v.length;
+  const localBudgetMixedStorage = {
+    get length() { return localBudgetMixedMap.size; },
+    key(index: number) { return [...localBudgetMixedMap.keys()][index] ?? null; },
+    getItem(k: string) { return localBudgetMixedMap.get(k) ?? null; },
+    setItem(k: string, v: string) {
+      let used = 0;
+      for (const [ek, ev] of localBudgetMixedMap) {
+        if (ek !== k) used += ek.length + ev.length;
+      }
+      if (used + k.length + v.length > localBudgetMixedCap) {
+        const err = new Error("QuotaExceededError");
+        err.name = "QuotaExceededError";
+        throw err;
+      }
+      localBudgetMixedMap.set(k, v);
+    },
+    removeItem(k: string) { localBudgetMixedMap.delete(k); },
+  };
+  const localBudgetMixedStore = new LocalChatPrivacyStore(localBudgetMixedStorage);
+  localBudgetMixedStore.markLocalChat("brand-new.chat", ["m-mixed-l-rev"]);
+  assert.ok(
+    [...localBudgetMixedMap.keys()].some((k) => k.startsWith(`${LOCAL_CHAT_HISTORY_STORAGE_KEY}:r:`)),
+    "Fallback shrink should free room for `:r:` to persist",
+  );
+  assert.ok(
+    localBudgetMixedMap.has(mixedLocalPrefixKey),
+    "Quota retry for localShardKey must NOT delete the rewritten `:s:l-*` mixed shard via localBudgetExcess",
+  );
+  const localBudgetMixedReload = new LocalChatPrivacyStore(localBudgetMixedStorage);
+  assert.equal(
+    localBudgetMixedReload.isLocalChat("mixed-l-phi.chat"),
+    true,
+    "Rewritten `:s:l-*` mixed shard's localChatKeys must survive reload when localShardKey hits quota",
+  );
+  assert.equal(localBudgetMixedReload.isMessageLocalOnly("c", { id: "m-mixed-l-rev" }, () => false), true);
 });
 
 test("Track 1: allowedLocalToolNames excludes remote HTTP MCP tools from prompt and execution", async () => {
