@@ -344,8 +344,8 @@ export function createSceneSection(deps: SceneSectionDeps) {
     try {
       await applyResolvedScene(bookmark, resolvedVols, resolvedMeshes);
     } catch (loadErr) {
-      // Block any late sibling decodes still running inside NiiVue's `Promise.all` from
-      // repopulating `mediaUrlMap` after rollback, and immediately prune failed entries.
+      // Mark incoming URLs as aborted so late sibling decodes still running inside NiiVue's
+      // `Promise.all` cannot repopulate `mediaUrlMap` after the rollback paths prune it.
       for (const url of incomingUrls) abortedUrls.add(url);
       // If decoding a volume or mesh failed mid-transition, restore the prior scene
       // (reloading workspace layers when possible, or restoring captured in-memory objects
@@ -358,10 +358,15 @@ export function createSceneSection(deps: SceneSectionDeps) {
           try {
             rbVols = prevBookmark.volumes.length ? await layerResolver.resolveLayersBatch(prevBookmark.volumes) : [];
             rbMeshes = prevBookmark.meshes?.length ? await layerResolver.resolveLayersBatch(prevBookmark.meshes) : [];
+            for (const r of rbVols) abortedUrls.delete(r.url);
+            for (const r of rbMeshes) abortedUrls.delete(r.url);
             await applyResolvedScene(prevBookmark, rbVols, rbMeshes);
             pruneMediaUrlMap();
             restored = true;
           } catch {
+            // Also block any late sibling decodes from the failed rollback batch before restoring captured objects.
+            for (const r of rbVols) abortedUrls.add(r.url);
+            for (const r of rbMeshes) abortedUrls.add(r.url);
             restored = false;
           } finally {
             for (const r of rbVols) if (r.blobUrl) layerResolver.revokeUrl(r.blobUrl);

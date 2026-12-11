@@ -1151,6 +1151,37 @@ describe("Wave AC Track 4 — .neurodesk-session.zip bundles & NiiVue surface/tr
     assert.equal(crowdExp.skippedCount, 2);
     assert.equal(crowdExp.truncated, false);
 
+    // Upfront mount seeding: even when >2,000 real local `.ipynb` artifacts hit LOCAL_ARTIFACT_LIMIT
+    // BEFORE walkLocal reaches `zz_mount`, upfront seeding still discovers the mount and counts its skipped artifact!
+    const seedWs = new Workspace(new LocalMemoryFs());
+    seedWs.memory.mkdirp("/aa_many_nbs");
+    const tinyNbBytes = new TextEncoder().encode('{"cells":[]}');
+    for (let i = 0; i < 2005; i++) {
+      seedWs.memory.writeFile(`/aa_many_nbs/nb_${String(i).padStart(4, "0")}.ipynb`, tinyNbBytes);
+    }
+    const seedHost = new LocalMemoryFs();
+    seedHost.writeFile("/mounted_nb.ipynb", tinyNbBytes);
+    seedWs.memory.mkdirp("/zz_mount");
+    seedWs.folders.set("zz_mount", seedHost);
+    const seedBridge = createWorkspaceBridge({
+      workspace: seedWs,
+      dirMtimes: new DirMtimeCache(),
+      localMounts: {
+        capability: "fsa",
+        list: () => [{ name: "zz_mount", label: "zz_mount", kind: "fsa", access: "read", canUpgrade: false, mountId: 3 }],
+        entries: () => [],
+        restore: async () => [],
+        mount: async () => undefined,
+        reconnect: async () => { throw new Error("unused"); },
+        forget: async () => {},
+        allowWrites: async () => { throw new Error("unused"); },
+        unmount: async () => {},
+        onChange: () => () => {},
+      } as never,
+    });
+    const seedFound = await createBridgeSessionWorkspace(seedBridge as unknown as NeurodeskBridge).find(/./);
+    assert.ok(seedFound.includes("zz_mount/mounted_nb.ipynb"), "Expected upfront mount seeding to find mount past 2,000 local artifacts");
+
     // Pure inode-only replacement (identical type, size, mtimeMs, AND version=1) through the REAL Jupyter bridge!
     const realNow = Date.now;
     const frozenMs = 1_770_000_000_000;
@@ -1496,7 +1527,9 @@ describe("Wave AC Track 4 — .neurodesk-session.zip bundles & NiiVue surface/tr
     ]);
 
     let emptyLoadVolumesCalls = 0;
+    let failRollbackMeshOnce = false;
     let resolveLateMeshDecode: (() => void) | undefined;
+    let resolveLateRollbackMeshDecode: (() => void) | undefined;
     const nv = {
       volumes: [{ id: "v0", name: "orig.nii.gz", colormap: "gray", opacity: 1 }] as Array<{ id: string; name: string; colormap?: string; opacity?: number }>,
       back: { id: "v0", name: "orig.nii.gz", colormap: "gray", opacity: 1 } as { id: string; name: string; colormap?: string; opacity?: number } | null,
@@ -1524,6 +1557,15 @@ describe("Wave AC Track 4 — .neurodesk-session.zip bundles & NiiVue surface/tr
           };
           nv.meshes = [];
           throw new Error("Corrupt mesh decode");
+        }
+        if (failRollbackMeshOnce && specs.some((s) => s.name === "orig.obj")) {
+          failRollbackMeshOnce = false;
+          const rbSpec = specs.find((s) => s.name === "orig.obj")!;
+          resolveLateRollbackMeshDecode = () => {
+            nv.mediaUrlMap.set({ id: "late_rollback_mesh", name: "orig.obj" }, rbSpec.url ?? "blob:orig.obj");
+          };
+          nv.meshes = [];
+          throw new Error("Rollback mesh reload failed");
         }
         nv.meshes = specs.map((s, i) => {
           const m = { id: `m_${s.name}_${i}`, name: s.name, opacity: s.opacity };
@@ -1629,6 +1671,17 @@ describe("Wave AC Track 4 — .neurodesk-session.zip bundles & NiiVue surface/tr
     assert.equal(state.meshShaderNames.get(nv.meshes[0].id), "Matte");
     assert.ok(restoredFrames.includes(3), "Expected rollback to restore saved 4D frame 3");
     assert.ok(meshSyncCalls >= 1);
+    assertExactLiveMediaMap();
+
+    // 1b. If the rollback workspace reload ALSO fails, fallback restores captured objects AND blocks late rollback-batch URLs!
+    failRollbackMeshOnce = true;
+    resolveLateRollbackMeshDecode = undefined;
+    await assert.rejects(() => scene.loadSceneBookmark("corrupt.niivue.json"), /Corrupt mesh decode/);
+    const lateRb = resolveLateRollbackMeshDecode as (() => void) | undefined;
+    assert.ok(lateRb, "Expected rollback mesh reload to fail and register a late sibling callback");
+    lateRb();
+    assert.equal(nv.volumes[0]?.name, "orig.nii.gz");
+    assert.equal(nv.meshes[0]?.name, "orig.obj");
     assertExactLiveMediaMap();
 
     // 2. Non-workspace scene (no workspace path for prior volumes) restores volumes, back, overlays, AND prunes mediaUrlMap!
