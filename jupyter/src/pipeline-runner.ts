@@ -223,16 +223,16 @@ export async function executeSinglePipeline(
   let runStartedAt = new Date().toISOString();
   let startedExecution = false;
 
-  // Reserve the run lock BEFORE any async preflight (`allNonEmptyOutputsExist`) and guard the
-  // entire critical section with try/finally so no throw can ever leave the pipeline locked.
+  // Reserve the run lock BEFORE any UI update or async preflight and enter `try` immediately
+  // so no throw (including in `ctx.render()` or provenance finalization) can leave the lock held.
   ctx.setRunning(true);
-  ctx.setAbortRequested(false);
-  ctx.runBtn.disabled = true;
-  if (ctx.resumeBtn) ctx.resumeBtn.disabled = true;
-  ctx.exportBtn.disabled = true;
-  ctx.render();
-
   try {
+    ctx.setAbortRequested(false);
+    ctx.runBtn.disabled = true;
+    if (ctx.resumeBtn) ctx.resumeBtn.disabled = true;
+    ctx.exportBtn.disabled = true;
+    ctx.render();
+
     if (opts?.resumeFromFailed) {
       const plan = computePipelineResumePlan(compiled);
       if (!plan.canResume) {
@@ -399,18 +399,22 @@ export async function executeSinglePipeline(
     }
   } finally {
     if (startedExecution) {
-      const diag = await bridge.diagnostics().catch(() => undefined);
-      ctx.setLastRunProvenance({
-        runId: `run-${Date.now().toString(36)}`,
-        name: frozenDraft.name,
-        startedAt: runStartedAt,
-        finishedAt: new Date().toISOString(),
-        appVersion: diag?.appVersion ?? "1.0.0",
-        cvmfs: diag?.cvmfs ?? { initialized: false, mode: "not-initialized", repository: "neurodesk.ardc.edu.au", laggingMirrors: [] },
-        pipelineDraft: frozenDraft,
-        runMode: "single",
-        steps: runSteps,
-      });
+      try {
+        const diag = await bridge.diagnostics().catch(() => undefined);
+        ctx.setLastRunProvenance({
+          runId: `run-${Date.now().toString(36)}`,
+          name: frozenDraft.name,
+          startedAt: runStartedAt,
+          finishedAt: new Date().toISOString(),
+          appVersion: diag?.appVersion ?? "1.0.0",
+          cvmfs: diag?.cvmfs ?? { initialized: false, mode: "not-initialized", repository: "neurodesk.ardc.edu.au", laggingMirrors: [] },
+          pipelineDraft: frozenDraft,
+          runMode: "single",
+          steps: runSteps,
+        });
+      } catch {
+        // Never allow provenance finalization failures to skip releasing the run lock.
+      }
     }
     ctx.setRunning(false);
     ctx.setCancelCurrent(undefined);
@@ -418,7 +422,11 @@ export async function executeSinglePipeline(
     ctx.runBtn.disabled = false;
     if (ctx.resumeBtn) ctx.resumeBtn.disabled = false;
     ctx.exportBtn.disabled = false;
-    ctx.render();
+    try {
+      ctx.render();
+    } catch {
+      // Lock and buttons are already restored even if UI render throws.
+    }
   }
 }
 

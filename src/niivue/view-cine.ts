@@ -25,6 +25,7 @@ export interface CineController {
   stop: () => void;
   setCinePlayback: (playing: boolean, fps?: number) => void;
   setFrame4D: (frame: number) => void;
+  handleNativeFrameChange: (volume: { id?: string; nFrame4D?: number } | undefined, frame: number) => void;
   dispose: () => void;
 }
 
@@ -38,6 +39,7 @@ export function createCineController(host: CineControllerHost): CineController {
   let cinePlaying = false;
   let cineFps = 2;
   let cineTimer: ReturnType<typeof setTimeout> | undefined;
+  let insideSetFrame4D = false;
 
   function stop(): void {
     cinePlaying = false;
@@ -111,7 +113,12 @@ export function createCineController(host: CineControllerHost): CineController {
     const frames = Math.max(1, (vol as unknown as { nFrame4D?: number }).nFrame4D ?? 1);
     const clamped = Math.max(0, Math.min(Math.floor(frame), frames - 1));
     host.setCurrentFrame4D(clamped);
-    nv.setFrame4D(vol.id, clamped);
+    insideSetFrame4D = true;
+    try {
+      nv.setFrame4D(vol.id, clamped);
+    } finally {
+      insideSetFrame4D = false;
+    }
     if (frameInput) frameInput.value = String(clamped);
     if (frameLabel) frameLabel.textContent = `4D ${clamped + 1}/${frames}`;
     if (!cinePlaying) {
@@ -123,8 +130,28 @@ export function createCineController(host: CineControllerHost): CineController {
     }
   }
 
+  function handleNativeFrameChange(volume: { id?: string; nFrame4D?: number } | undefined, frame: number): void {
+    if (insideSetFrame4D || host.isDisposed() || !host.isReady()) return;
+    const idx = host.activeVolumeIndex();
+    const activeVol = idx >= 0 ? nv.volumes[idx] : undefined;
+    if (activeVol && volume?.id === activeVol.id) {
+      const frames = Math.max(1, (activeVol as unknown as { nFrame4D?: number }).nFrame4D ?? 1);
+      const clamped = Math.max(0, Math.min(Math.floor(frame), frames - 1));
+      host.setCurrentFrame4D(clamped);
+      if (frameInput) frameInput.value = String(clamped);
+      if (frameLabel) frameLabel.textContent = `4D ${clamped + 1}/${frames}`;
+    }
+    if (!cinePlaying) {
+      host.refreshRoiStatsPanel();
+      host.refreshTimeSeriesPanel();
+      host.refreshRegQc?.();
+      host.refreshHistogram?.();
+      host.emitStateChange();
+    }
+  }
+
   const onVisibilityChange = () => {
-    if (document.hidden && cinePlaying) stop();
+    if (document.hidden && cinePlaying) setCinePlayback(false);
   };
   document.addEventListener("visibilitychange", onVisibilityChange);
 
@@ -137,6 +164,7 @@ export function createCineController(host: CineControllerHost): CineController {
     stop,
     setCinePlayback,
     setFrame4D,
+    handleNativeFrameChange,
     dispose: () => {
       stop();
       document.removeEventListener("visibilitychange", onVisibilityChange);

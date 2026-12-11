@@ -545,11 +545,11 @@ async function start(): Promise<void> {
       if (!bundleToast) {
         bundleToast = document.createElement("div");
         bundleToast.dataset.testid = "jupyter-bundle-toast";
-        bundleToast.setAttribute("role", kind === "error" ? "alert" : "status");
         bundleToast.style.cssText =
           "position:fixed;right:14px;bottom:14px;z-index:2000;max-width:440px;display:flex;align-items:center;gap:10px;padding:9px 12px;border-radius:8px;font:12px/1.4 system-ui,sans-serif;box-shadow:0 6px 20px rgba(0,0,0,0.45);border:1px solid #30363d;background:#161b22;color:#e6edf3;";
         document.body.append(bundleToast);
       }
+      bundleToast.setAttribute("role", kind === "error" ? "alert" : "status");
       bundleToast.style.borderColor = kind === "error" ? "#f85149" : kind === "done" ? "#3fb950" : "#58a6ff";
       const text = document.createElement("span");
       text.textContent = msg;

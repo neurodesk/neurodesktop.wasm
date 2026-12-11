@@ -285,6 +285,7 @@ export class LocalChatPrivacyStore {
   private remoteWriteSeq = 0;
   private revokedWriteSeq = 0;
   private hasOwnLocalShardWrites = false;
+  private ownLocalDirty = false;
   private hasOwnRevokedWrites = false;
   private ownRevokedDirty = false;
   private readonly persistedRevokedIds = new Set<string>();
@@ -737,6 +738,13 @@ export class LocalChatPrivacyStore {
     return removed;
   }
 
+  private maybeClearQuotaWarning(): void {
+    if (this.quotaWarningEmitted && !this.needsRevokedPersist() && !this.ownLocalDirty) {
+      this.quotaWarningEmitted = false;
+      notifyLocalPrivacyQuotaCleared();
+    }
+  }
+
   private persistRevokedShardWithQuotaRetry(): boolean {
     if (!this.storage || this.ownRevokedIds.length === 0) return true;
     let freedAny = false;
@@ -747,6 +755,7 @@ export class LocalChatPrivacyStore {
       const res = this.persistRevokedShard();
       if (res.ok) {
         if (freedAny) this.refreshFromDisk();
+        this.maybeClearQuotaWarning();
         return true;
       }
       lastWasQuotaError = res.quotaError;
@@ -766,6 +775,7 @@ export class LocalChatPrivacyStore {
         const retryRes = this.persistRevokedShard();
         if (retryRes.ok) {
           this.refreshFromDisk();
+          this.maybeClearQuotaWarning();
           return true;
         }
         if (retryRes.quotaError) sawQuota = true;
@@ -990,6 +1000,7 @@ export class LocalChatPrivacyStore {
         try {
           this.storage.setItem(this.localShardKey, serialized);
           this.hasOwnLocalShardWrites = true;
+          this.ownLocalDirty = false;
           wrote = true;
           break;
         } catch (err) {
@@ -1012,18 +1023,16 @@ export class LocalChatPrivacyStore {
         return;
       }
     }
-    if (this.quotaWarningEmitted) {
-      this.quotaWarningEmitted = false;
-      notifyLocalPrivacyQuotaCleared();
-    }
+    this.maybeClearQuotaWarning();
     this.pruneExcessShards();
     this.refreshFromDisk();
   }
 
   private persistWriteOnceRemoteShard(brandNewRemoteIds: readonly string[]): void {
     if (!this.storage || brandNewRemoteIds.length === 0) return;
-    if (this.needsRevokedPersist() && !this.persistRevokedShardWithQuotaRetry()) {
-      return;
+    if (this.needsRevokedPersist() || this.ownLocalDirty) {
+      this.persistLocalAndRevokedShards();
+      if (this.needsRevokedPersist()) return;
     }
     const blocked = new Set<string>([
       ...this.sessionLocalMsgSet,
@@ -1186,7 +1195,8 @@ export class LocalChatPrivacyStore {
       if (revokedChanged) this.ownRevokedDirty = true;
       const needsLocalWrite =
         this.hasOwnLocalData() &&
-        (ownChanged || !this.hasOwnLocalShardWrites || !this.lastShardRaws.has(this.localShardKey));
+        (ownChanged || this.ownLocalDirty || !this.hasOwnLocalShardWrites || !this.lastShardRaws.has(this.localShardKey));
+      if (needsLocalWrite) this.ownLocalDirty = true;
       const needsRevokedWrite = this.needsRevokedPersist();
       if (needsLocalWrite || needsRevokedWrite) {
         this.persistLocalAndRevokedShards();
@@ -1249,8 +1259,8 @@ export class LocalChatPrivacyStore {
       brandNewRemoteIds.push(id);
     }
     if (brandNewRemoteIds.length === 0) {
-      if (this.needsRevokedPersist() && this.probeStorageMode() === "sharded") {
-        this.persistRevokedShardWithQuotaRetry();
+      if ((this.needsRevokedPersist() || this.ownLocalDirty) && this.probeStorageMode() === "sharded") {
+        this.persistLocalAndRevokedShards();
       }
       return;
     }

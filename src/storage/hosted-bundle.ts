@@ -135,11 +135,15 @@ export async function fetchHostedSessionBundle(
     );
   }
   const approvedExternalHost = !info.trustedHost && options?.allowUntrustedHost === true ? info.host : undefined;
-  // Policy:
-  // - If the user explicitly confirmed an external (non-allowlisted) host, pin strictly to that
-  //   exact host — never silently accept a redirect to any other host (even an allowlisted one).
-  // - If the initial URL is on the curated academic allowlist (e.g. osf.io -> files.*.osf.io or
-  //   zenodo.org /record/ -> /records/), permit redirects only within the curated trusted hosts.
+  // Redirect policy:
+  // - Curated academic hosts (e.g. osf.io -> files.*.osf.io, zenodo.org /record/ -> /records/)
+  //   use `redirect: "follow"` with `credentials: "omit"` and `referrerPolicy: "no-referrer"` so
+  //   canonical repository redirects work in browsers, then verify the final `resp.url` is still
+  //   on the curated academic allowlist before reading any bytes.
+  // - Explicitly confirmed external hosts use `redirect: "manual"` so Fetch NEVER contacts an
+  //   unapproved third-party host (even in an A -> evil -> A redirect chain): any browser opaque
+  //   redirect is rejected immediately, and readable 3xx hops are allowed only on the exact same
+  //   `approvedExternalHost`.
   const isHostPermitted = (candidate: ValidatedHostedBundleUrl): boolean => {
     if (approvedExternalHost) return candidate.host === approvedExternalHost;
     return candidate.trustedHost;
@@ -152,11 +156,53 @@ export async function fetchHostedSessionBundle(
   const controller = typeof AbortController !== "undefined" ? new AbortController() : undefined;
   const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : undefined;
   try {
-    const resp = await fetchFn(info.href, {
-      credentials: "omit",
-      redirect: "follow",
-      signal: controller?.signal,
-    });
+    let resp: Response | undefined;
+    if (approvedExternalHost) {
+      let currentInfo = info;
+      const maxSameHostRedirects = 3;
+      for (let hop = 0; hop <= maxSameHostRedirects; hop++) {
+        resp = await fetchFn(currentInfo.href, {
+          credentials: "omit",
+          referrerPolicy: "no-referrer",
+          redirect: "manual",
+          signal: controller?.signal,
+        });
+        if (resp.type === "opaqueredirect" || (resp.redirected && !resp.url)) {
+          await resp.body?.cancel().catch(() => {});
+          throw new Error(
+            `External bundle host "${approvedExternalHost}" returned a redirect that cannot be verified before following. Use a direct non-redirecting HTTPS URL.`,
+          );
+        }
+        if (resp.status >= 300 && resp.status < 400) {
+          const loc = resp.headers.get("Location");
+          await resp.body?.cancel().catch(() => {});
+          if (!loc) {
+            throw new Error(`HTTP ${resp.status} redirect from "${approvedExternalHost}" without a readable Location header.`);
+          }
+          if (hop === maxSameHostRedirects) {
+            throw new Error(`Hosted bundle exceeded maximum redirect limit (${maxSameHostRedirects}).`);
+          }
+          const resolvedHref = new URL(loc, currentInfo.href).href;
+          const nextInfo = validateHostedBundleUrl(resolvedHref, { allowLoopback: options?.allowLoopback });
+          if (!isHostPermitted(nextInfo)) {
+            throw new Error(`Redirected bundle host "${nextInfo.host}" is not permitted without explicit consent.`);
+          }
+          currentInfo = nextInfo;
+          continue;
+        }
+        break;
+      }
+    } else {
+      resp = await fetchFn(info.href, {
+        credentials: "omit",
+        referrerPolicy: "no-referrer",
+        redirect: "follow",
+        signal: controller?.signal,
+      });
+    }
+    if (!resp) {
+      throw new Error(`Failed to fetch hosted session bundle from ${info.host}.`);
+    }
     if (resp.type === "opaqueredirect" || (resp.redirected && !resp.url)) {
       await resp.body?.cancel().catch(() => {});
       throw new Error(

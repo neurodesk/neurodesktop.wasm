@@ -288,6 +288,9 @@ export function createNiivueViewer(
 
   nv.onDrawingChanged = () => roiSection.handleDrawingChanged();
   nv.onLocationChange = (data: unknown) => crosshairSection.handleLocationChange(data);
+  nv.onFrameChange = (vol, frame) => {
+    cineController.handleNativeFrameChange(vol as unknown as { id?: string; nFrame4D?: number }, frame);
+  };
 
   const toolbarEvents = wireNiivueToolbarEvents({
     nv,

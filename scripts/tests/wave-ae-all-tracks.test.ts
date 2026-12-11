@@ -5,6 +5,7 @@ import { gzipSync, gunzipSync } from "node:zlib";
 import {
   BROWSER_LOCAL_MODELS,
   ZERO_EGRESS_LOCAL_TOOL_NAMES,
+  subscribeLocalPrivacyQuotaCleared,
   subscribeLocalPrivacyQuotaWarning,
 } from "../../jupyter/src/ai-local-constants.ts";
 import { LocalChatPrivacyStore } from "../../jupyter/src/ai-local-privacy.ts";
@@ -328,16 +329,36 @@ test("Wave AE Track 1: subscribeLocalPrivacyQuotaWarning fires once when local s
     assert.equal(warnings.length, 1);
     assert.match(warnings[0], /quota/i);
 
-    // Revocation persistence hitting full quota ALSO emits quota warning before early return
+    // Revocation persistence hitting full quota ALSO emits quota warning before early return,
+    // and recovering quota + calling markRemoteMessages() persists pending revocation AND clears warning!
     const revStorage = new MemoryStorage();
     const revStore = new LocalChatPrivacyStore(revStorage);
     revStore.markRemoteMessages(["msg-rev-quota"]);
     revStorage.setItem("unrelated-filler", "y".repeat(600));
     revStorage.quotaChars = 610;
-    const beforeCount = warnings.length;
-    revStore.markLocalChat("chat-rev-quota", ["msg-rev-quota"]);
-    assert.equal(warnings.length, beforeCount + 1, "Failed revocation persistence at full quota must warn");
-    assert.match(warnings.at(-1)!, /quota/i);
+    let clearedCount = 0;
+    const unsubCleared = subscribeLocalPrivacyQuotaCleared(() => {
+      clearedCount += 1;
+    });
+    try {
+      const beforeCount = warnings.length;
+      revStore.markLocalChat("chat-rev-quota", ["msg-rev-quota"]);
+      assert.equal(warnings.length, beforeCount + 1, "Failed revocation persistence at full quota must warn");
+      assert.match(warnings.at(-1)!, /quota/i);
+      assert.equal(clearedCount, 0);
+
+      // Free quota and trigger retry via markRemoteMessages (even with no brand-new remote IDs)
+      revStorage.quotaChars = undefined;
+      revStore.markRemoteMessages([]);
+      assert.equal(clearedCount, 1, "Successful revocation + local retry via markRemoteMessages must clear quota warning");
+      const reloaded = new LocalChatPrivacyStore(revStorage);
+      assert.equal(
+        reloaded.isMessageLocalOnly("chat-rev-quota", { id: "msg-rev-quota", sender: { bot: false } }, () => false),
+        true,
+      );
+    } finally {
+      unsubCleared();
+    }
   } finally {
     unsub();
   }
@@ -430,6 +451,27 @@ test("Wave AE Track 2: computeBrainMaskNiftiBytes & runBrainMask preserve UINT32
   const rejected = [c1, c2].filter((r) => r.status === "rejected");
   assert.equal(fulfilled.length, 1, "Exactly one concurrent call to the same explicit output may succeed");
   assert.equal(rejected.length, 1, "Second concurrent call to the same explicit output must reject");
+
+  // Case-insensitive mounted folder: Mask.nii and mask.nii must collide on reservation and never overwrite
+  const ciFiles = new Map<string, Uint8Array>([["mnt/scan.nii", rawNii]]);
+  const ciWorkspace = {
+    mountedRootFor: (p: string) => (p.startsWith("mnt/") ? "mnt" : undefined),
+    isReadOnly: () => false,
+    exists: async (p: string) => ciFiles.has(p.toLowerCase()),
+    read: async (p: string) => ciFiles.get(p.toLowerCase()) ?? null,
+    mkdir: async () => {},
+    write: async (p: string, bytes: Uint8Array) => {
+      ciFiles.set(p.toLowerCase(), new Uint8Array(bytes));
+    },
+    unique: async (d: string, n: string) => (d ? `${d}/${n}` : n),
+  } as unknown as Workspace;
+  const ciCtx = { ...bridgeCtx, workspace: ciWorkspace };
+  const [m1, m2] = await Promise.allSettled([
+    runBrainMask(ciCtx, "mnt/scan.nii", "mnt/Mask.nii"),
+    runBrainMask(ciCtx, "mnt/scan.nii", "mnt/mask.nii"),
+  ]);
+  assert.equal([m1, m2].filter((r) => r.status === "fulfilled").length, 1);
+  assert.equal([m1, m2].filter((r) => r.status === "rejected").length, 1);
 
   const niiRes = await runBrainMask(bridgeCtx, "scan.nii", "out_mask.nii");
   assert.equal(niiRes.maskPath, "out_mask.nii");
@@ -540,6 +582,25 @@ test("Wave AE Track 2: LOCAL_AI_OFFLINE_MODELS matches BROWSER_LOCAL_MODELS, req
     ]),
     [],
     "Missing config.json must not be reported as cached",
+  );
+  // Prefix-colliding model ID and split revisions must NEVER trigger false positives
+  assert.deepEqual(
+    detectCachedLocalAiModels([
+      "https://huggingface.co/onnx-community/Qwen2.5-0.5B-Instruct-Extra/resolve/main/onnx/model_q4.onnx",
+      "https://huggingface.co/onnx-community/Qwen2.5-0.5B-Instruct-Extra/resolve/main/tokenizer.json",
+      "https://huggingface.co/onnx-community/Qwen2.5-0.5B-Instruct-Extra/resolve/main/config.json",
+    ]),
+    [],
+    "Prefix-colliding model ID must not match base model",
+  );
+  assert.deepEqual(
+    detectCachedLocalAiModels([
+      "https://huggingface.co/onnx-community/Qwen2.5-0.5B-Instruct/resolve/rev-a/onnx/model_q4.onnx",
+      "https://huggingface.co/onnx-community/Qwen2.5-0.5B-Instruct/resolve/rev-b/tokenizer.json",
+      "https://huggingface.co/onnx-community/Qwen2.5-0.5B-Instruct/resolve/rev-b/config.json",
+    ]),
+    [],
+    "Artifacts from different revisions must not combine to report model cached",
   );
 
   // Complete SmolLM2 + Qwen2.5 (.onnx graph + tokenizer.json + config.json)
@@ -897,22 +958,45 @@ test("Wave AE Track 4: fetchHostedSessionBundle enforces allowlist, redirects, b
     /Redirected/i,
   );
 
-  // Rejects redirect from approved external host A to external host B OR even to an allowlisted host
+  // Explicitly approved external host uses redirect: "manual" so Fetch never contacts unapproved hosts
+  let extCalls = 0;
   await assert.rejects(
     () =>
       fetchHostedSessionBundle("https://host-a.example/a.zip", {
         allowUntrustedHost: true,
-        fetchImpl: async () => makeRespWithUrl(zipBody, "https://host-b.example/b.zip"),
+        fetchImpl: async (_url, init) => {
+          extCalls += 1;
+          assert.equal(init?.redirect, "manual");
+          assert.equal(init?.referrerPolicy, "no-referrer");
+          return new Response(null, { status: 302, headers: { Location: "https://host-b.example/b.zip" } });
+        },
       }),
     /Redirected/i,
   );
+  assert.equal(extCalls, 1, "External host redirect to host B must be rejected before contacting host B");
+
   await assert.rejects(
     () =>
       fetchHostedSessionBundle("https://host-a.example/a.zip", {
         allowUntrustedHost: true,
-        fetchImpl: async () => makeRespWithUrl(zipBody, "https://zenodo.org/records/1/files/a.zip"),
+        fetchImpl: async () => new Response(null, { status: 302, headers: { Location: "https://zenodo.org/records/1/files/a.zip" } }),
       }),
     /Redirected/i,
+  );
+
+  // External host browser opaqueredirect is rejected immediately without following
+  await assert.rejects(
+    () =>
+      fetchHostedSessionBundle("https://host-a.example/bounce.zip", {
+        allowUntrustedHost: true,
+        fetchImpl: async (_url, init) => {
+          assert.equal(init?.redirect, "manual");
+          const r = new Response(null, { status: 200 });
+          Object.defineProperty(r, "type", { value: "opaqueredirect" });
+          return r;
+        },
+      }),
+    /cannot be verified before following/i,
   );
 
   // Rejects opaque/unverifiable redirects

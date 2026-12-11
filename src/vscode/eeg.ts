@@ -49,14 +49,18 @@ class EegPane extends SimpleEditorPane {
 
   override clearInput(): void {
     this._renderSeq++;
+    const active = this._activeDisposable;
     this._activeDisposable = undefined;
+    active?.dispose();
     super.clearInput();
   }
 
   override dispose(): void {
     this._disposed = true;
     this._renderSeq++;
+    const active = this._activeDisposable;
     this._activeDisposable = undefined;
+    active?.dispose();
     super.dispose();
   }
 
@@ -123,8 +127,11 @@ class EegPane extends SimpleEditorPane {
         : undefined,
     });
 
+    let handleDisposed = false;
     const disp: IDisposable = {
       dispose: () => {
+        if (handleDisposed) return;
+        handleDisposed = true;
         if (seq === this._renderSeq) this._renderSeq++;
         if (this._activeDisposable === disp) this._activeDisposable = undefined;
         handle.dispose();

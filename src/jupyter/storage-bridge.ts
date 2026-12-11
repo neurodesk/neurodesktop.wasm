@@ -270,6 +270,7 @@ export async function prepareOfflineWorkspace(ctx: StorageBridgeContext) {
 }
 
 const inFlightBrainMaskOutputs = new WeakMap<Workspace, Set<string>>();
+const mountedBrainMaskQueues = new WeakMap<Workspace, Promise<void>>();
 
 function getInFlightBrainMaskSet(workspace: Workspace): Set<string> {
   let set = inFlightBrainMaskOutputs.get(workspace);
@@ -278,6 +279,36 @@ function getInFlightBrainMaskSet(workspace: Workspace): Set<string> {
     inFlightBrainMaskOutputs.set(workspace, set);
   }
   return set;
+}
+
+/**
+ * Serializes mounted-folder `exists` + `mkdir` + `write` commits per workspace so two
+ * concurrent brain-mask jobs cannot interleave existence checks with writes on host folders
+ * (including case-insensitive or Unicode-normalized macOS/Windows filesystems).
+ */
+async function withMountedBrainMaskLock<T>(workspace: Workspace, fn: () => Promise<T>): Promise<T> {
+  const prev = mountedBrainMaskQueues.get(workspace) ?? Promise.resolve();
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const next = prev.then(() => gate);
+  mountedBrainMaskQueues.set(workspace, next);
+  await prev;
+  try {
+    return await fn();
+  } finally {
+    release();
+    if (mountedBrainMaskQueues.get(workspace) === next) {
+      mountedBrainMaskQueues.delete(workspace);
+    }
+  }
+}
+
+/** Case-folded reservation key so `Mask.nii` and `mask.nii` collide on case-insensitive mounts. */
+function brainMaskReservationKey(workspace: Workspace, path: string): string {
+  const mountedRoot = workspace.mountedRootFor?.(path);
+  return mountedRoot ? path.toLowerCase() : path;
 }
 
 function normalizeBrainMaskPath(raw: string, label: string): string {
@@ -318,10 +349,14 @@ export async function runBrainMask(
     outputPath && outputPath.trim() ? normalizeBrainMaskPath(outputPath, "destination") : undefined;
 
   const inFlight = getInFlightBrainMaskSet(ctx.workspace);
-  let reservedPath: string | undefined;
+  let reservedKey: string | undefined;
 
   if (explicitOut) {
-    if (explicitOut === cleanIn) {
+    const sameAsInput =
+      explicitOut === cleanIn ||
+      (Boolean(ctx.workspace.mountedRootFor?.(explicitOut)) &&
+        explicitOut.toLowerCase() === cleanIn.toLowerCase());
+    if (sameAsInput) {
       throw new Error(`Destination path cannot overwrite the input volume: /data/${explicitOut}`);
     }
     if (!/\.nii(\.gz)?$/i.test(explicitOut)) {
@@ -330,11 +365,12 @@ export async function runBrainMask(
     if (ctx.workspace.isReadOnly(explicitOut)) {
       throw new Error(`Destination path is inside a read-only mounted folder: /data/${explicitOut}`);
     }
-    if (inFlight.has(explicitOut)) {
+    const resKey = brainMaskReservationKey(ctx.workspace, explicitOut);
+    if (inFlight.has(resKey)) {
       throw new Error(`Destination file is already being written by another brain mask job: /data/${explicitOut}`);
     }
-    inFlight.add(explicitOut);
-    reservedPath = explicitOut;
+    inFlight.add(resKey);
+    reservedKey = resKey;
   }
 
   try {
@@ -370,9 +406,10 @@ export async function runBrainMask(
         const suffix = attempt === 0 ? "" : `_${attempt + 1}`;
         const rawDest = await ctx.workspace.unique(dir, `${stem}_brainmask${suffix}${ext}`);
         const mapped = outputPathFor(ctx.workspace, rawDest).path;
-        if (!inFlight.has(mapped)) {
-          inFlight.add(mapped);
-          reservedPath = mapped;
+        const mappedKey = brainMaskReservationKey(ctx.workspace, mapped);
+        if (!inFlight.has(mappedKey)) {
+          inFlight.add(mappedKey);
+          reservedKey = mappedKey;
           candidate = mapped;
           break;
         }
@@ -399,24 +436,32 @@ export async function runBrainMask(
         );
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
-        if (/created concurrently|already exists/i.test(msg)) {
+        if (/file created|created concurrently|already exists/i.test(msg)) {
           throw new Error(`Destination file already exists (refusing to overwrite): /data/${maskPath}`);
         }
         throw err;
       }
     } else {
-      if (await ctx.workspace.exists(maskPath)) {
-        throw new Error(`Destination file already exists (refusing to overwrite): /data/${maskPath}`);
-      }
-      const parentParts = maskPath.split("/").slice(0, -1);
-      let curDir = "";
-      for (const part of parentParts) {
-        curDir = curDir ? `${curDir}/${part}` : part;
-        if (!(await ctx.workspace.exists(curDir))) {
-          await ctx.workspace.mkdir(curDir);
+      await withMountedBrainMaskLock(ctx.workspace, async () => {
+        if (ctx.opfs.isReadOnly()) {
+          throw new Error("Tab is read-only — reload to acquire the /data OPFS write lock before saving a brain mask.");
         }
-      }
-      await ctx.workspace.write(maskPath, bytes);
+        if (ctx.workspace.isReadOnly(maskPath)) {
+          throw new Error(`Destination path is inside a read-only mounted folder: /data/${maskPath}`);
+        }
+        if (await ctx.workspace.exists(maskPath)) {
+          throw new Error(`Destination file already exists (refusing to overwrite): /data/${maskPath}`);
+        }
+        const parentParts = maskPath.split("/").slice(0, -1);
+        let curDir = "";
+        for (const part of parentParts) {
+          curDir = curDir ? `${curDir}/${part}` : part;
+          if (!(await ctx.workspace.exists(curDir))) {
+            await ctx.workspace.mkdir(curDir);
+          }
+        }
+        await ctx.workspace.write(maskPath, bytes);
+      });
     }
 
     const now = Date.now();
@@ -435,6 +480,6 @@ export async function runBrainMask(
       geometryPreservedFromRawHeader,
     };
   } finally {
-    if (reservedPath) inFlight.delete(reservedPath);
+    if (reservedKey) inFlight.delete(reservedKey);
   }
 }
