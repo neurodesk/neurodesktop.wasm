@@ -30,6 +30,10 @@ export interface SceneSectionDeps {
   resetSidecars: () => void;
   syncLayerControls: () => void;
   syncMeshControls?: () => void;
+  syncRegQcControls?: () => void;
+  resetRegQc?: () => void;
+  getClipPlane?: () => [number, number, number] | undefined;
+  setClipPlane?: (clipPlane: [number, number, number] | undefined) => void;
   applyMeshBookmarkSettings?: (idx: number, bm: NonNullable<NiivueSceneBookmark["meshes"]>[number]) => void;
   detectDwiSidecarsForBackground: () => Promise<void>;
   detectMotionSidecarForBackground: () => Promise<void>;
@@ -117,6 +121,7 @@ export function createSceneSection(deps: SceneSectionDeps) {
       validColormaps: COLORMAPS,
       sliceType: sliceMap[state.currentSliceType] ?? "multiplanar",
       crosshairMM: state.currentCrosshairMM,
+      clipPlane: deps.getClipPlane?.(),
       totalFrames4D: state.totalFrames4D,
       currentFrame4D: state.currentFrame4D,
       loadedAtlas: state.loadedAtlas,
@@ -126,6 +131,8 @@ export function createSceneSection(deps: SceneSectionDeps) {
   async function saveSceneBookmark(targetPath?: string): Promise<string> {
     if (state.disposed || !state.ready) throw new Error("Viewer is not ready.");
     if (!io.writeFile) throw new Error("Workspace is read-only; cannot save scene bookmark.");
+    // Restore original overlay opacity/voxels if Blink/Wipe/Checkerboard was active so bookmarks record true layer opacities.
+    deps.resetRegQc?.();
     const bookmark = exportSceneBookmark();
     const json = serializeSceneBookmark(bookmark);
     const dest = await resolveBookmarkSavePath(io, bookmark, targetPath);
@@ -172,8 +179,11 @@ export function createSceneSection(deps: SceneSectionDeps) {
       [SLICE_TYPE.MULTIPLANAR]: "multiplanar",
       [SLICE_TYPE.RENDER]: "render",
     };
+    // Restore any active Registration QC overlay modification before snapshotting prior state.
+    deps.resetRegQc?.();
     const prevSliceType = sliceMap[state.currentSliceType];
     const prevFrame4D = state.currentFrame4D;
+    const prevClipPlane = deps.getClipPlane?.();
     const prevCrosshairMM = state.currentCrosshairMM
       ? ([...state.currentCrosshairMM] as [number, number, number])
       : undefined;
@@ -262,6 +272,7 @@ export function createSceneSection(deps: SceneSectionDeps) {
         deps.setFrame4D(prevFrame4D);
       }
       if (prevCrosshairMM) deps.applyWorldMM(prevCrosshairMM);
+      deps.setClipPlane?.(prevClipPlane);
     };
 
     const applyResolvedScene = async (
@@ -399,6 +410,7 @@ export function createSceneSection(deps: SceneSectionDeps) {
         }
         deps.syncLayerControls();
         deps.syncMeshControls?.();
+        deps.syncRegQcControls?.();
         deps.emitStateChange();
       }
       throw loadErr;
@@ -412,15 +424,18 @@ export function createSceneSection(deps: SceneSectionDeps) {
     deps.resetFmriQcUi();
     deps.resetClustersUi();
     deps.resetSidecars();
+    deps.resetRegQc?.();
     state.selectedLayer = Math.max(0, nv.volumes.length - 1);
     state.selectedMesh = Math.max(0, nv.meshes.length - 1);
     deps.syncLayerControls();
     deps.syncMeshControls?.();
+    deps.syncRegQcControls?.();
     void deps.detectDwiSidecarsForBackground();
     void deps.detectMotionSidecarForBackground();
     if (bookmark.sliceType) deps.setSliceType(bookmark.sliceType);
     if (bookmark.frame4D !== undefined) deps.setFrame4D(bookmark.frame4D);
     if (bookmark.crosshairMM) deps.applyWorldMM(bookmark.crosshairMM);
+    deps.setClipPlane?.(bookmark.clipPlane);
     if (bookmark.atlasPath) {
       await loadLabelAtlas(bookmark.atlasPath, bookmark.atlasLutPath).catch((err) => {
         if (!state.disposed) {

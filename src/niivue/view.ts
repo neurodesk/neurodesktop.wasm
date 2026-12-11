@@ -16,6 +16,7 @@ import { runNiivueInit } from "./view-init.ts";
 import { createLayerControls } from "./view-layers.ts";
 import { createMeshSection } from "./view-mesh.ts";
 import { createQcSection } from "./view-qc.ts";
+import { createRegQcSection } from "./view-regqc.ts";
 import { createRoiSection } from "./view-roi.ts";
 import { createSceneSection } from "./view-scene.ts";
 import { createStateTracker } from "./view-state.ts";
@@ -167,6 +168,10 @@ export function createNiivueViewer(
     getMotionQc: () => qcSection.getMotionQc(),
     getFmriQc: (bgId) => qcSection.getFmriQc(bgId),
     getLastClusters: () => clustersSection.getLastClusters(),
+    getRegQcMode: () => regQcSection.getMode(),
+    getRegQcWipe: () => regQcSection.getWipeFraction(),
+    getRegQcTiles: () => regQcSection.getCheckerTiles(),
+    getClipPlane: () => regQcSection.getClipPlane(),
   });
 
   const crosshairSection = createCrosshairSection({
@@ -195,14 +200,30 @@ export function createNiivueViewer(
     emitStateChange,
   });
 
+  const addOverlayAndSync = async (layer: NiivueLayerSpec, opts?: { preserveSelectedLayer?: boolean }) => {
+    regQcSection.resetForSceneChange();
+    await layerControls.addOverlay(layer, opts);
+    regQcSection.syncControls();
+  };
+
   const meshSection = createMeshSection({
     nv,
     state,
     layerResolver,
     emitStateChange,
   });
+
+  const regQcSection = createRegQcSection({
+    nv,
+    io,
+    dom,
+    state,
+    addOverlay: addOverlayAndSync,
+    emitStateChange,
+  });
+
   if (spec.showToolbar !== false) {
-    dom.stage.before(meshSection.element);
+    dom.stage.before(meshSection.element, regQcSection.element);
   }
 
   const sceneSection = createSceneSection({
@@ -218,6 +239,10 @@ export function createNiivueViewer(
     resetSidecars: () => qcSection.resetSidecars(),
     syncLayerControls: () => layerControls.syncLayerControls(),
     syncMeshControls: () => meshSection.syncMeshControls(),
+    syncRegQcControls: () => regQcSection.syncControls(),
+    resetRegQc: () => regQcSection.resetForSceneChange(),
+    getClipPlane: () => regQcSection.getClipPlane(),
+    setClipPlane: (cp) => regQcSection.setClipPlane(cp),
     applyMeshBookmarkSettings: (idx, bm) => meshSection.applyMeshBookmarkSettings(idx, bm),
     detectDwiSidecarsForBackground: () => qcSection.detectDwiSidecarsForBackground(),
     detectMotionSidecarForBackground: () => qcSection.detectMotionSidecarForBackground(),
@@ -236,12 +261,21 @@ export function createNiivueViewer(
     dom,
     state,
     setSliceType: (kind) => layerControls.setSliceType(kind),
-    setActiveLayer: (idx) => layerControls.setActiveLayer(idx),
+    setActiveLayer: (idx) => {
+      regQcSection.resetForSceneChange();
+      layerControls.setActiveLayer(idx);
+    },
     setColormap: (cmap) => layerControls.setColormap(cmap),
-    setOpacity: (op) => layerControls.setOpacity(op),
+    setOpacity: (op) => {
+      if (regQcSection.getMode() !== "blend") regQcSection.resetForSceneChange();
+      layerControls.setOpacity(op);
+    },
     setWindowRange: (lo, hi) => layerControls.setWindowRange(lo, hi),
     autoWindowRange: () => layerControls.autoWindowRange(),
-    runQuickOp: (op) => layerControls.runQuickOp(op),
+    runQuickOp: (op) => {
+      regQcSection.resetForSceneChange();
+      return layerControls.runQuickOp(op);
+    },
     isCinePlaying: () => cineController.isPlaying(),
     getCineFps: () => cineController.getFps(),
     setCineFps: (fps) => cineController.setFps(fps),
@@ -262,7 +296,7 @@ export function createNiivueViewer(
     renderClustersTable: () => clustersSection.renderTable(),
     isCrosshairSynced: () => crosshairSection.syncController.isEnabled(),
     setCrosshairSync: (en) => crosshairSection.setCrosshairSync(en),
-    addOverlay: (layer) => layerControls.addOverlay(layer),
+    addOverlay: (layer) => addOverlayAndSync(layer),
     addMeshOverlay: (layer) => meshSection.addMeshOverlay(layer),
     saveScreenshot: () => layerControls.saveScreenshot(),
   });
@@ -275,6 +309,7 @@ export function createNiivueViewer(
     layerResolver,
     syncLayerControls: () => layerControls.syncLayerControls(),
     syncMeshControls: () => meshSection.syncMeshControls(),
+    syncRegQcControls: () => regQcSection.syncControls(),
     detectDwiSidecarsForBackground: () => qcSection.detectDwiSidecarsForBackground(),
     detectMotionSidecarForBackground: () => qcSection.detectMotionSidecarForBackground(),
     emitStateChange,
@@ -282,6 +317,7 @@ export function createNiivueViewer(
 
   function dispose(): void {
     if (state.disposed) return;
+    regQcSection.dispose();
     qcSection.resetFmriQcUi();
     clustersSection.reset();
     qcSection.resetSidecars();
@@ -320,8 +356,14 @@ export function createNiivueViewer(
     subscribeState: stateTracker.subscribeState,
     setSliceType: layerControls.setSliceType,
     setColormap: layerControls.setColormap,
-    setOpacity: layerControls.setOpacity,
-    setActiveLayer: layerControls.setActiveLayer,
+    setOpacity: (op) => {
+      if (regQcSection.getMode() !== "blend") regQcSection.resetForSceneChange();
+      layerControls.setOpacity(op);
+    },
+    setActiveLayer: (idx) => {
+      regQcSection.resetForSceneChange();
+      layerControls.setActiveLayer(idx);
+    },
     setWindowRange: layerControls.setWindowRange,
     autoWindowRange: layerControls.autoWindowRange,
     setFrame4D: (frame) => cineController.setFrame4D(frame),
@@ -331,7 +373,10 @@ export function createNiivueViewer(
     drawRoiVoxel: roiSection.drawRoiVoxel,
     getRoiStats: roiSection.getRoiStats,
     getMultiLabelRoiStats: roiSection.getMultiLabelRoiStats,
-    runQuickOp: layerControls.runQuickOp,
+    runQuickOp: (op) => {
+      regQcSection.resetForSceneChange();
+      return layerControls.runQuickOp(op);
+    },
     getTimeSeries: (voxRAS) => qcSection.getTimeSeries(voxRAS),
     computeFmriQc: () => qcSection.computeFmriQc(),
     computeClusters: (opts) => clustersSection.computeClusters(opts),
@@ -349,12 +394,15 @@ export function createNiivueViewer(
     loadSceneBookmark: sceneSection.loadSceneBookmark,
     saveDrawingToWorkspace: roiSection.saveDrawingToWorkspace,
     exportDrawingBytes: roiSection.exportDrawingBytes,
-    addOverlay: layerControls.addOverlay,
+    addOverlay: (layer) => addOverlayAndSync(layer),
     addMeshOverlay: meshSection.addMeshOverlay,
     setMeshOpacity: meshSection.setMeshOpacity,
     setMeshShader: meshSection.setMeshShader,
     setFiberRadius: meshSection.setFiberRadius,
     setFiberColor: meshSection.setFiberColor,
+    setRegQcMode: regQcSection.setComparisonMode,
+    setClipPlane: regQcSection.setClipPlane,
+    computeBrainMask: regQcSection.runBrainMask,
     saveScreenshot: layerControls.saveScreenshot,
   } satisfies NiivueController;
 }

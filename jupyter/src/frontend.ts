@@ -22,6 +22,7 @@ const CMD_OPEN_TUTORIAL = "neurodesk:open-tutorial";
 const CMD_SHARE_SESSION = "neurodesk:share-session";
 const CMD_EXPORT_SESSION_BUNDLE = "neurodesk:export-session-bundle";
 const CMD_IMPORT_SESSION_BUNDLE = "neurodesk:import-session-bundle";
+const CMD_OFFLINE_READINESS = "neurodesk:offline-readiness";
 
 function stripDrivePrefix(raw: string): string {
   const prefix = `${DRIVE_NAME}:`;
@@ -330,6 +331,18 @@ export const neurodeskCommandsPlugin: JupyterFrontEndPlugin<void> = {
       },
     });
 
+    commands.addCommand(CMD_OFFLINE_READINESS, {
+      label: "Offline / Air-Gapped Workshop Readiness…",
+      caption: "Inspect browser-local offline caches (App Shell, Pyodide, Tutorials, .simg/CVMFS, Local AI) and prepare workshop tutorials",
+      icon: TUTORIALS_ICON,
+      execute: async () => {
+        const { runOfflineReadinessDialog } = await import("./offline-ui.ts");
+        await runOfflineReadinessDialog(getBridge(), () =>
+          commands.execute("filebrowser:refresh").then(() => undefined, () => undefined),
+        );
+      },
+    });
+
     app.contextMenu.addItem({
       command: CMD_DICOM_WORKSPACE,
       selector: ".jp-DirListing-item",
@@ -345,6 +358,7 @@ export const neurodeskCommandsPlugin: JupyterFrontEndPlugin<void> = {
       CMD_SHARE_SESSION,
       CMD_EXPORT_SESSION_BUNDLE,
       CMD_IMPORT_SESSION_BUNDLE,
+      CMD_OFFLINE_READINESS,
       CMD_EXPORT,
     ]) {
       palette?.addItem({ command, category: "Neurodesk" });

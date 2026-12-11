@@ -20,6 +20,10 @@ export interface StateTrackerDeps {
   getMotionQc: () => NiivueState["motionQc"];
   getFmriQc: (bgId: string | undefined) => NiivueState["fmriQc"];
   getLastClusters: () => NiivueState["clusters"];
+  getRegQcMode?: () => NiivueState["regQcMode"];
+  getRegQcWipe?: () => number;
+  getRegQcTiles?: () => number;
+  getClipPlane?: () => NiivueState["clipPlane"];
 }
 
 export function createStateTracker(deps: StateTrackerDeps) {
@@ -92,6 +96,10 @@ export function createStateTracker(deps: StateTrackerDeps) {
       motionQc: deps.getMotionQc(),
       fmriQc: deps.getFmriQc(bgId),
       clusters: deps.getLastClusters(),
+      regQcMode: deps.getRegQcMode?.(),
+      regQcWipe: deps.getRegQcWipe?.(),
+      regQcTiles: deps.getRegQcTiles?.(),
+      clipPlane: deps.getClipPlane?.(),
     };
   }
 

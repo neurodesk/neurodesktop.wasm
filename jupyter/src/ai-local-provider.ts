@@ -47,10 +47,25 @@ export interface BrowserLocalModelOptions {
   baseHref?: string;
 }
 
+export interface V4FunctionTool {
+  type: "function" | string;
+  name: string;
+  description?: string;
+  inputSchema?: Record<string, unknown>;
+}
+
+export type V4ToolChoice =
+  | { type: "auto" }
+  | { type: "none" }
+  | { type: "required" }
+  | { type: "tool"; toolName: string };
+
 interface V4PromptPart {
   type?: string;
   text?: string;
+  toolCallId?: string;
   toolName?: string;
+  input?: unknown;
   output?: unknown;
 }
 
@@ -61,9 +76,94 @@ interface V4PromptMessage {
 
 export interface V4CallOptions {
   prompt: readonly V4PromptMessage[];
+  tools?: readonly V4FunctionTool[];
+  toolChoice?: V4ToolChoice;
   maxOutputTokens?: number;
   temperature?: number;
   abortSignal?: AbortSignal;
+}
+
+export interface ParsedLocalToolCall {
+  toolCallId: string;
+  toolName: string;
+  arguments: Record<string, unknown>;
+}
+
+export interface LocalLlmStatus {
+  phase: "idle" | "loading" | "ready" | "generating" | "error";
+  modelId?: string;
+  device?: "webgpu" | "wasm" | "mock";
+  /** Monotonic 0–100 download progress percentage during weight loading. */
+  progress?: number;
+  file?: string;
+  loadedBytes?: number;
+  totalBytes?: number;
+  message?: string;
+}
+
+export type LocalLlmStatusListener = (status: LocalLlmStatus) => void;
+
+let currentLocalLlmStatus: LocalLlmStatus = { phase: "idle" };
+const localLlmStatusListeners = new Set<LocalLlmStatusListener>();
+
+export function getLocalLlmStatus(): LocalLlmStatus {
+  return { ...currentLocalLlmStatus };
+}
+
+export function subscribeLocalLlmStatus(listener: LocalLlmStatusListener): () => void {
+  localLlmStatusListeners.add(listener);
+  try {
+    listener({ ...currentLocalLlmStatus });
+  } catch {
+    // Ignore observer failures
+  }
+  return () => {
+    localLlmStatusListeners.delete(listener);
+  };
+}
+
+function emitLocalLlmStatus(next: LocalLlmStatus): void {
+  currentLocalLlmStatus = { ...next };
+  for (const listener of [...localLlmStatusListeners]) {
+    try {
+      listener({ ...currentLocalLlmStatus });
+    } catch {
+      // Never let a UI subscriber abort model loading or inference
+    }
+  }
+}
+
+/** Formats a compact status label for JupyterLab's Local AI badge. */
+export function formatLocalLlmStatusLabel(status: LocalLlmStatus): string {
+  const shortModel = status.modelId ? status.modelId.split("/").pop() ?? status.modelId : "Local AI";
+  const dev = status.device ? status.device.toUpperCase() : "";
+  switch (status.phase) {
+    case "idle":
+      return "";
+    case "loading": {
+      const pct = typeof status.progress === "number" ? ` ${status.progress}%` : "";
+      return `Local AI${dev ? ` (${dev})` : ""}: loading ${shortModel}${pct}`;
+    }
+    case "generating":
+      return `Local AI${dev ? ` (${dev})` : ""}: generating…`;
+    case "ready":
+      return `Local AI${dev ? ` (${dev})` : ""}: ${shortModel} ready`;
+    case "error":
+      return `Local AI: ${status.message || "error"}`;
+  }
+}
+
+function unwrapToolOutput(output: unknown): unknown {
+  if (output && typeof output === "object" && !Array.isArray(output)) {
+    const obj = output as { type?: unknown; value?: unknown };
+    if (
+      (obj.type === "json" || obj.type === "text" || obj.type === "error-json" || obj.type === "error-text") &&
+      "value" in obj
+    ) {
+      return obj.value;
+    }
+  }
+  return output;
 }
 
 /** Converts Vercel AI SDK v4 prompt messages into flat chat messages for Transformers.js. */
@@ -79,8 +179,23 @@ export function extractPromptMessages(prompt: readonly V4PromptMessage[]): Local
         if (!p || typeof p !== "object") continue;
         if (typeof p.text === "string" && p.text) {
           parts.push(p.text);
+        } else if (p.type === "tool-call" && typeof p.toolName === "string" && p.toolName) {
+          let parsedArgs: unknown = p.input ?? {};
+          if (typeof parsedArgs === "string") {
+            try {
+              parsedArgs = JSON.parse(parsedArgs);
+            } catch {
+              // Keep raw string if unparseable
+            }
+          }
+          parts.push(`<tool_call>${JSON.stringify({ name: p.toolName, arguments: parsedArgs })}</tool_call>`);
         } else if (p.type === "tool-result" && p.output !== undefined) {
-          parts.push(typeof p.output === "string" ? p.output : JSON.stringify(p.output));
+          const val = unwrapToolOutput(p.output);
+          if (typeof p.toolName === "string" && p.toolName) {
+            parts.push(`<tool_response>${JSON.stringify({ name: p.toolName, result: val })}</tool_response>`);
+          } else {
+            parts.push(typeof val === "string" ? val : JSON.stringify(val));
+          }
         }
       }
       text = parts.join("\n");
@@ -95,13 +210,169 @@ export function extractPromptMessages(prompt: readonly V4PromptMessage[]): Local
   return out;
 }
 
+function summarizeToolSchema(schema: Record<string, unknown> | undefined): string {
+  if (!schema || typeof schema !== "object") return "{}";
+  const props = schema.properties;
+  if (!props || typeof props !== "object" || Array.isArray(props)) return "{}";
+  const reqSet = new Set(Array.isArray(schema.required) ? (schema.required as unknown[]).filter((x): x is string => typeof x === "string") : []);
+  const entries: string[] = [];
+  for (const [key, rawDef] of Object.entries(props as Record<string, unknown>).slice(0, 12)) {
+    const def = rawDef && typeof rawDef === "object" ? (rawDef as { type?: unknown }) : undefined;
+    const t = typeof def?.type === "string" ? def.type : "any";
+    entries.push(`${key}${reqSet.has(key) ? "*" : ""}:${t}`);
+  }
+  return `{${entries.join(", ")}}`;
+}
+
+/** Filters `callOptions.tools` down to active function tools honoring `toolChoice`. */
+export function resolveActiveLocalTools(
+  tools: readonly V4FunctionTool[] | undefined,
+  toolChoice?: V4ToolChoice,
+): V4FunctionTool[] {
+  if (!tools || tools.length === 0 || toolChoice?.type === "none") return [];
+  const fnTools = tools.filter(
+    (t): t is V4FunctionTool => Boolean(t && t.type === "function" && typeof t.name === "string" && t.name.trim()),
+  );
+  if (toolChoice?.type === "tool") {
+    return fnTools.filter((t) => t.name === toolChoice.toolName);
+  }
+  return fnTools;
+}
+
+/** Builds a compact Qwen2.5/Hermes `<tool_call>` instruction block suitable for 4K–8K browser-local models. */
+export function buildLocalToolsSystemPrompt(
+  tools: readonly V4FunctionTool[],
+  toolChoice?: V4ToolChoice,
+): string {
+  if (tools.length === 0) return "";
+  const lines = [
+    "You have access to Neurodesk tools. When a tool is needed, respond with one or more blocks in this exact format:",
+    '<tool_call>{"name": "<tool_name>", "arguments": {<valid_json_arguments>}}</tool_call>',
+    "Rules: call ONLY tools listed below; arguments MUST be a valid JSON object; do not invent tool results.",
+  ];
+  if (toolChoice?.type === "required" || toolChoice?.type === "tool") {
+    lines.push("You MUST call a listed tool in this turn.");
+  }
+  lines.push("Available tools (* = required parameter):");
+  for (const tool of tools.slice(0, 24)) {
+    const desc = (tool.description ?? "").replace(/\s+/g, " ").trim().slice(0, 140);
+    const params = summarizeToolSchema(tool.inputSchema);
+    lines.push(`- ${tool.name}${params !== "{}" ? ` ${params}` : ""}${desc ? `: ${desc}` : ""}`);
+  }
+  return lines.join("\n");
+}
+
+/** Injects tool definitions into the system prompt without mutating the input array. */
+export function injectLocalToolsPrompt(
+  messages: readonly LocalChatMessage[],
+  tools: readonly V4FunctionTool[],
+  toolChoice?: V4ToolChoice,
+): LocalChatMessage[] {
+  const block = buildLocalToolsSystemPrompt(tools, toolChoice);
+  if (!block) return [...messages];
+  const copy = messages.map((m) => ({ ...m }));
+  const sysIdx = copy.findIndex((m) => m.role === "system");
+  if (sysIdx >= 0) {
+    copy[sysIdx] = {
+      role: "system",
+      content: `${copy[sysIdx].content}\n\n${block}`,
+    };
+  } else {
+    copy.unshift({ role: "system", content: block });
+  }
+  return copy;
+}
+
+let localToolCallSeq = 0;
+
+function isPlainRecord(val: unknown): val is Record<string, unknown> {
+  return Boolean(val && typeof val === "object" && !Array.isArray(val));
+}
+
+/**
+ * Extracts and strictly validates `<tool_call>{"name": "...", "arguments": {...}}</tool_call>`
+ * blocks emitted by Qwen2.5/Hermes-style local models.
+ * Unknown tool names, malformed JSON, or non-object arguments are ignored (left as text)
+ * so the model can never invoke undeclared tools or pass broken payloads.
+ */
+export function parseLocalToolCalls(
+  rawText: string,
+  allowedTools: readonly V4FunctionTool[],
+  options: { preserveLeadingWhitespace?: boolean } = {},
+): { text: string; toolCalls: ParsedLocalToolCall[] } {
+  if (!rawText || allowedTools.length === 0) {
+    return { text: rawText, toolCalls: [] };
+  }
+  const allowedNames = new Set(allowedTools.map((t) => t.name));
+  const toolCalls: ParsedLocalToolCall[] = [];
+  const regex = /<tool_call>\s*([\s\S]*?)\s*<\/tool_call>/gi;
+
+  let outText = "";
+  let lastIndex = 0;
+  let match: RegExpExecArray | null;
+  while ((match = regex.exec(rawText)) !== null) {
+    let inner = match[1].trim();
+    const fence = /^```(?:json)?\s*([\s\S]*?)\s*```$/i.exec(inner);
+    if (fence) inner = fence[1].trim();
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(inner);
+    } catch {
+      continue;
+    }
+    if (!isPlainRecord(parsed)) continue;
+    const name = typeof parsed.name === "string" ? parsed.name.trim() : "";
+    if (!name || !allowedNames.has(name)) continue;
+
+    let argsRaw: unknown = "arguments" in parsed ? parsed.arguments : "input" in parsed ? parsed.input : {};
+    if (typeof argsRaw === "string") {
+      try {
+        argsRaw = JSON.parse(argsRaw);
+      } catch {
+        continue;
+      }
+    }
+    if (argsRaw === undefined) argsRaw = {};
+    if (!isPlainRecord(argsRaw)) continue;
+
+    outText += rawText.slice(lastIndex, match.index);
+    lastIndex = match.index + match[0].length;
+    localToolCallSeq += 1;
+    toolCalls.push({
+      toolCallId: `local-call-${localToolCallSeq}-${Date.now().toString(36)}`,
+      toolName: name,
+      arguments: argsRaw,
+    });
+  }
+
+  if (toolCalls.length === 0) {
+    return { text: rawText, toolCalls: [] };
+  }
+  outText += rawText.slice(lastIndex);
+  const finalText = options.preserveLeadingWhitespace ? outText.trimEnd() : outText.trim();
+  return { text: finalText, toolCalls };
+}
+
+const TOOL_CALL_OPEN_TAG = "<tool_call>";
+
+/** Returns how many trailing characters of `buf` form a prefix of `<tool_call>` (case-insensitive). */
+function trailingToolTagPrefixLength(buf: string): number {
+  const lower = buf.toLowerCase();
+  const maxCheck = Math.min(lower.length, TOOL_CALL_OPEN_TAG.length - 1);
+  for (let len = maxCheck; len >= 1; len--) {
+    if (lower.endsWith(TOOL_CALL_OPEN_TAG.slice(0, len))) {
+      return len;
+    }
+  }
+  return 0;
+}
+
 /** Resolves the self-hosted `vendor/transformers/` URLs relative to JupyterLab's URL. */
 export function resolveTransformersVendorUrls(baseHref?: string): {
   moduleUrl: string;
   wasmDir: string;
 } {
   const href = baseHref ?? (typeof location !== "undefined" ? location.href : "http://localhost/jupyter/lab/index.html");
-  // Inside JupyterLab (`.../jupyter/lab/index.html` or `.../jupyter/index.html`), vendor sits at `.../jupyter/vendor/transformers/`.
   const parsed = new URL(href);
   const idx = parsed.pathname.indexOf("/jupyter/");
   const jupyterRoot = idx >= 0 ? `${parsed.origin}${parsed.pathname.slice(0, idx)}/jupyter/` : new URL("../", parsed).href;
@@ -132,6 +403,14 @@ export interface InterruptableStoppingCriteriaLike {
   interrupted?: boolean;
   interrupt(): void;
   reset?(): void;
+}
+
+export interface TransformersProgressEvent {
+  status?: string;
+  file?: string;
+  progress?: number;
+  loaded?: number;
+  total?: number;
 }
 
 export interface TransformersPipelineLike {
@@ -213,12 +492,14 @@ async function hasUsableWebGpu(): Promise<boolean> {
 export interface TransformersRunnerDeps {
   loadTransformers: () => Promise<TransformersModuleLike>;
   hasWebGpu?: () => Promise<boolean>;
+  onStatus?: LocalLlmStatusListener;
 }
 
 /**
  * Creates a serialized, abort-aware Transformers.js local generator runner:
  * - Serializes ONNX pipeline execution so concurrent prompts never race on the same session.
- * - Deduplicates concurrent loads per `modelId` and disposes evicted pipelines after use.
+ * - Deduplicates concurrent loads per `modelId`, reports monotonic multi-file weight download
+ *   progress via `onStatus` (and the module-level status bus), and disposes evicted pipelines.
  * - Connects `req.abortSignal` to Transformers.js `InterruptableStoppingCriteria` for true mid-stream cancellation.
  */
 export function createTransformersLocalRunner(deps: TransformersRunnerDeps): LocalGenerateFn {
@@ -226,44 +507,114 @@ export function createTransformersLocalRunner(deps: TransformersRunnerDeps): Loc
   const loadingPipelines = new Map<string, Promise<CachedPipelineEntry>>();
   let inferenceQueue: Promise<void> = Promise.resolve();
 
+  const reportStatus = (status: LocalLlmStatus) => {
+    deps.onStatus?.(status);
+    emitLocalLlmStatus(status);
+  };
+
+  const makeProgressCallback = (modelId: string, device: "webgpu" | "wasm") => {
+    const files = new Map<string, { loaded: number; total: number }>();
+    let bestPct = 0;
+    let lastEmitAt = 0;
+
+    return (ev: TransformersProgressEvent) => {
+      if (!ev || typeof ev !== "object") return;
+      const file = typeof ev.file === "string" && ev.file ? ev.file : "__model__";
+      const prev = files.get(file) ?? { loaded: 0, total: 0 };
+      if (typeof ev.total === "number" && Number.isFinite(ev.total) && ev.total > 0) {
+        prev.total = Math.max(prev.total, ev.total);
+      }
+      if (typeof ev.loaded === "number" && Number.isFinite(ev.loaded) && ev.loaded >= 0) {
+        prev.loaded = Math.max(prev.loaded, ev.loaded);
+      } else if (ev.status === "done" && prev.total > 0) {
+        prev.loaded = prev.total;
+      }
+      files.set(file, prev);
+
+      let sumLoaded = 0;
+      let sumTotal = 0;
+      for (const entry of files.values()) {
+        sumLoaded += Math.min(entry.loaded, entry.total > 0 ? entry.total : entry.loaded);
+        sumTotal += entry.total;
+      }
+
+      let pct = bestPct;
+      if (sumTotal > 0) {
+        pct = Math.max(bestPct, Math.min(100, Math.round((sumLoaded / sumTotal) * 100)));
+      } else if (typeof ev.progress === "number" && Number.isFinite(ev.progress)) {
+        pct = Math.max(bestPct, Math.min(100, Math.round(ev.progress)));
+      }
+      bestPct = pct;
+
+      const now = Date.now();
+      const forceEmit = ev.status === "initiate" || ev.status === "done" || ev.status === "ready" || pct === 100;
+      if (!forceEmit && now - lastEmitAt < 80) return;
+      lastEmitAt = now;
+
+      reportStatus({
+        phase: "loading",
+        modelId,
+        device,
+        progress: pct,
+        file: typeof ev.file === "string" ? ev.file : undefined,
+        loadedBytes: sumLoaded > 0 ? sumLoaded : undefined,
+        totalBytes: sumTotal > 0 ? sumTotal : undefined,
+      });
+    };
+  };
+
   const ensureLocalPipeline = async (modelId: string): Promise<CachedPipelineEntry> => {
     if (cachedPipeline && cachedPipeline.key === modelId) return cachedPipeline;
     const inflight = loadingPipelines.get(modelId);
     if (inflight) return inflight;
 
     const loadPromise = (async () => {
-      const transformers = await deps.loadTransformers();
-      const dtypes = BROWSER_LOCAL_MODEL_DTYPES[modelId] ?? { webgpu: "q4f16", wasm: "q4" };
-      const tryWebGpu = await (deps.hasWebGpu ?? hasUsableWebGpu)();
-      let next: CachedPipelineEntry | undefined;
-      if (tryWebGpu) {
-        try {
+      try {
+        const transformers = await deps.loadTransformers();
+        const dtypes = BROWSER_LOCAL_MODEL_DTYPES[modelId] ?? { webgpu: "q4f16", wasm: "q4" };
+        const tryWebGpu = await (deps.hasWebGpu ?? hasUsableWebGpu)();
+        let next: CachedPipelineEntry | undefined;
+        if (tryWebGpu) {
+          reportStatus({ phase: "loading", modelId, device: "webgpu", progress: 0 });
+          try {
+            const pipe = await transformers.pipeline("text-generation", modelId, {
+              device: "webgpu",
+              dtype: dtypes.webgpu,
+              progress_callback: makeProgressCallback(modelId, "webgpu"),
+            });
+            next = { key: modelId, device: "webgpu", pipe, transformers };
+          } catch {
+            // Fall back to WASM below
+          }
+        }
+        if (!next) {
+          reportStatus({ phase: "loading", modelId, device: "wasm", progress: 0 });
           const pipe = await transformers.pipeline("text-generation", modelId, {
-            device: "webgpu",
-            dtype: dtypes.webgpu,
+            device: "wasm",
+            dtype: dtypes.wasm,
+            progress_callback: makeProgressCallback(modelId, "wasm"),
           });
-          next = { key: modelId, device: "webgpu", pipe, transformers };
-        } catch {
-          // Fall back to WASM below
+          next = { key: modelId, device: "wasm", pipe, transformers };
         }
-      }
-      if (!next) {
-        const pipe = await transformers.pipeline("text-generation", modelId, {
-          device: "wasm",
-          dtype: dtypes.wasm,
+        const prev = cachedPipeline;
+        cachedPipeline = next;
+        reportStatus({ phase: "ready", modelId, device: next.device, progress: 100 });
+        if (prev && prev !== next) {
+          try {
+            await prev.pipe.dispose?.();
+          } catch {
+            // Best-effort GPU/WASM session cleanup
+          }
+        }
+        return next;
+      } catch (err) {
+        reportStatus({
+          phase: "error",
+          modelId,
+          message: err instanceof Error ? err.message : String(err),
         });
-        next = { key: modelId, device: "wasm", pipe, transformers };
+        throw err;
       }
-      const prev = cachedPipeline;
-      cachedPipeline = next;
-      if (prev && prev !== next) {
-        try {
-          await prev.pipe.dispose?.();
-        } catch {
-          // Best-effort GPU/WASM session cleanup
-        }
-      }
-      return next;
     })();
 
     loadingPipelines.set(modelId, loadPromise);
@@ -280,6 +631,8 @@ export function createTransformersLocalRunner(deps: TransformersRunnerDeps): Loc
     if (req.abortSignal?.aborted) throw makeAbortError(req.abortSignal);
     const { pipe, device, transformers } = await ensureLocalPipeline(req.modelId);
     if (req.abortSignal?.aborted) throw makeAbortError(req.abortSignal);
+
+    reportStatus({ phase: "generating", modelId: req.modelId, device, progress: 100 });
 
     const stoppingCriteria = transformers.InterruptableStoppingCriteria
       ? new transformers.InterruptableStoppingCriteria()
@@ -327,6 +680,7 @@ export function createTransformersLocalRunner(deps: TransformersRunnerDeps): Loc
       });
     } finally {
       req.abortSignal?.removeEventListener("abort", onAbort);
+      reportStatus({ phase: "ready", modelId: req.modelId, device, progress: 100 });
     }
     if (req.abortSignal?.aborted) throw makeAbortError(req.abortSignal);
 
@@ -412,11 +766,28 @@ function resolveRuntimeGenerator(options: BrowserLocalModelOptions): LocalGenera
   if (options.generate) return options.generate;
   return async (req) => {
     // Allow loopback-only E2E tests (`127.0.0.1` / `localhost`) to inject a deterministic zero-network
-    // responder so Playwright can verify the full Jupyternaut provider registry + streaming UI.
+    // responder so Playwright can verify the full Jupyternaut provider registry + tool-calling + streaming UI.
     if (isLoopbackHost()) {
       const hook = (globalThis as { __neurodeskLocalLlmGenerate?: LocalGenerateFn }).__neurodeskLocalLlmGenerate;
       if (typeof hook === "function") {
-        return await hook(req);
+        emitLocalLlmStatus({ phase: "generating", modelId: req.modelId, device: "mock", progress: 100 });
+        try {
+          const out = await hook(req);
+          emitLocalLlmStatus({
+            phase: "ready",
+            modelId: req.modelId,
+            device: out.device ?? "mock",
+            progress: 100,
+          });
+          return out;
+        } catch (err) {
+          emitLocalLlmStatus({
+            phase: "error",
+            modelId: req.modelId,
+            message: err instanceof Error ? err.message : String(err),
+          });
+          throw err;
+        }
       }
     }
     return await runTransformersLocalGenerate(req, options.baseHref);
@@ -425,7 +796,8 @@ function resolveRuntimeGenerator(options: BrowserLocalModelOptions): LocalGenera
 
 /**
  * Creates a Vercel AI SDK v4 (`specificationVersion: "v4"`) LanguageModel backed
- * by Neurodesk's self-hosted Transformers.js / ONNX Runtime Web (WebGPU with WASM fallback).
+ * by Neurodesk's self-hosted Transformers.js / ONNX Runtime Web (WebGPU with WASM fallback),
+ * with Qwen2.5/Hermes `<tool_call>` tool-calling support validated against declared tools.
  */
 export function createBrowserLocalLanguageModel(
   modelId: string = BROWSER_LOCAL_MODELS[0],
@@ -462,7 +834,9 @@ export function createBrowserLocalLanguageModel(
       if (callOptions.abortSignal?.aborted) {
         throw makeAbortError(callOptions.abortSignal);
       }
-      const messages = extractPromptMessages(callOptions.prompt);
+      const activeTools = resolveActiveLocalTools(callOptions.tools, callOptions.toolChoice);
+      const baseMessages = extractPromptMessages(callOptions.prompt);
+      const messages = injectLocalToolsPrompt(baseMessages, activeTools, callOptions.toolChoice);
       const res = await generate({
         modelId: effectiveModelId,
         messages,
@@ -473,9 +847,28 @@ export function createBrowserLocalLanguageModel(
       if (callOptions.abortSignal?.aborted) {
         throw makeAbortError(callOptions.abortSignal);
       }
+      const parsed = parseLocalToolCalls(res.text, activeTools);
+      const content: Array<
+        | { type: "text"; text: string }
+        | { type: "tool-call"; toolCallId: string; toolName: string; input: string }
+      > = [];
+      if (parsed.text || parsed.toolCalls.length === 0) {
+        content.push({ type: "text", text: parsed.text });
+      }
+      for (const tc of parsed.toolCalls) {
+        content.push({
+          type: "tool-call",
+          toolCallId: tc.toolCallId,
+          toolName: tc.toolName,
+          input: JSON.stringify(tc.arguments),
+        });
+      }
+      const hasCalls = parsed.toolCalls.length > 0;
       return {
-        content: [{ type: "text" as const, text: res.text }],
-        finishReason: { unified: "stop" as const, raw: "stop" },
+        content,
+        finishReason: hasCalls
+          ? { unified: "tool-calls" as const, raw: "tool_calls" }
+          : { unified: "stop" as const, raw: "stop" },
         usage: buildUsage(messages, res.text),
         request: { body: { model: effectiveModelId, messages } },
         response: {
@@ -491,7 +884,9 @@ export function createBrowserLocalLanguageModel(
       if (callOptions.abortSignal?.aborted) {
         throw makeAbortError(callOptions.abortSignal);
       }
-      const messages = extractPromptMessages(callOptions.prompt);
+      const activeTools = resolveActiveLocalTools(callOptions.tools, callOptions.toolChoice);
+      const baseMessages = extractPromptMessages(callOptions.prompt);
+      const messages = injectLocalToolsPrompt(baseMessages, activeTools, callOptions.toolChoice);
       let cancelled = false;
       const streamAbort = new AbortController();
       const forwardAbort = () => {
@@ -505,16 +900,47 @@ export function createBrowserLocalLanguageModel(
       const stream = new ReadableStream({
         async start(controller) {
           let startedText = false;
-          let accumulated = "";
-          const emitDelta = (delta: string) => {
-            if (cancelled || streamAbort.signal.aborted || !delta) return;
+          let emittedText = "";
+          let rawAccumulated = "";
+          let pendingText = "";
+          let sawToolCallTag = false;
+
+          const enqueueText = (chunk: string) => {
+            if (!chunk || cancelled || streamAbort.signal.aborted) return;
             if (!startedText) {
               controller.enqueue({ type: "text-start", id: "0" });
               startedText = true;
             }
-            accumulated += delta;
-            controller.enqueue({ type: "text-delta", id: "0", delta });
+            emittedText += chunk;
+            controller.enqueue({ type: "text-delta", id: "0", delta: chunk });
           };
+
+          const emitDelta = (delta: string) => {
+            if (cancelled || streamAbort.signal.aborted || !delta) return;
+            rawAccumulated += delta;
+            if (activeTools.length === 0) {
+              enqueueText(delta);
+              return;
+            }
+            if (sawToolCallTag) return;
+            pendingText += delta;
+            const lowerPending = pendingText.toLowerCase();
+            const openIdx = lowerPending.indexOf(TOOL_CALL_OPEN_TAG);
+            if (openIdx >= 0) {
+              const before = pendingText.slice(0, openIdx);
+              if (before) enqueueText(before);
+              pendingText = "";
+              sawToolCallTag = true;
+              return;
+            }
+            const holdLen = trailingToolTagPrefixLength(pendingText);
+            const flushable = pendingText.slice(0, pendingText.length - holdLen);
+            if (flushable) {
+              enqueueText(flushable);
+              pendingText = pendingText.slice(flushable.length);
+            }
+          };
+
           try {
             controller.enqueue({ type: "stream-start", warnings: [] });
             const res = await generate({
@@ -531,18 +957,56 @@ export function createBrowserLocalLanguageModel(
               }
               return;
             }
-            if (!accumulated && res.text) {
-              emitDelta(res.text);
+            const fullRaw = rawAccumulated || res.text || "";
+            const parsed = parseLocalToolCalls(fullRaw, activeTools, {
+              preserveLeadingWhitespace: emittedText.length > 0,
+            });
+
+            if (parsed.toolCalls.length === 0) {
+              if (pendingText) {
+                enqueueText(pendingText);
+                pendingText = "";
+              }
+              if (fullRaw.length > emittedText.length && fullRaw.startsWith(emittedText)) {
+                enqueueText(fullRaw.slice(emittedText.length));
+              } else if (!emittedText && fullRaw) {
+                enqueueText(fullRaw);
+              }
+              if (!startedText) {
+                controller.enqueue({ type: "text-start", id: "0" });
+                startedText = true;
+              }
+              controller.enqueue({ type: "text-end", id: "0" });
+              controller.enqueue({
+                type: "finish",
+                finishReason: { unified: "stop", raw: "stop" },
+                usage: buildUsage(messages, fullRaw),
+              });
+              controller.close();
+              return;
             }
-            if (!startedText) {
-              controller.enqueue({ type: "text-start", id: "0" });
-              startedText = true;
+
+            // Flush any clean text after valid `<tool_call>` blocks without duplicating already-emitted text.
+            if (parsed.text.startsWith(emittedText) && parsed.text.length > emittedText.length) {
+              enqueueText(parsed.text.slice(emittedText.length));
+            } else if (!emittedText && parsed.text) {
+              enqueueText(parsed.text);
             }
-            controller.enqueue({ type: "text-end", id: "0" });
+            if (startedText) {
+              controller.enqueue({ type: "text-end", id: "0" });
+            }
+            for (const tc of parsed.toolCalls) {
+              controller.enqueue({
+                type: "tool-call",
+                toolCallId: tc.toolCallId,
+                toolName: tc.toolName,
+                input: JSON.stringify(tc.arguments),
+              });
+            }
             controller.enqueue({
               type: "finish",
-              finishReason: { unified: "stop", raw: "stop" },
-              usage: buildUsage(messages, accumulated || res.text),
+              finishReason: { unified: "tool-calls", raw: "tool_calls" },
+              usage: buildUsage(messages, fullRaw),
             });
             controller.close();
           } catch (err) {

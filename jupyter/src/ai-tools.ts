@@ -6,12 +6,15 @@
 import { IAgentSettings, ISkillRegistry, IToolRegistry } from "@jupyter-ai/agent-lite";
 import { IProviderRegistry } from "@jupyter-ai/jupyternaut-lite";
 import type { JupyterFrontEnd, JupyterFrontEndPlugin } from "@jupyterlab/application";
+import { Widget } from "@lumino/widgets";
 import {
   BROWSER_LOCAL_MODEL_INFO,
   BROWSER_LOCAL_MODELS,
   BROWSER_LOCAL_PROVIDER_ID,
   BROWSER_LOCAL_PROVIDER_NAME,
   createBrowserLocalLanguageModel,
+  formatLocalLlmStatusLabel,
+  subscribeLocalLlmStatus,
 } from "./ai-local-provider.ts";
 import {
   createNeurodeskAiTools,
@@ -96,14 +99,40 @@ export const neurodeskAiToolsPlugin: JupyterFrontEndPlugin<void> = {
         modelInfo: { ...BROWSER_LOCAL_MODEL_INFO },
         supportsBaseURL: false,
         supportsHeaders: false,
-        supportsToolCalling: false,
+        supportsToolCalling: true,
         description:
-          "In-browser ONNX LLM via WebGPU/WASM (self-hosted Transformers.js). Prompts and clinical data never leave your browser; model weights download once from Hugging Face Hub into local browser cache (chat Q&A only; use Ollama or Cloud for automatic tool calling).",
+          "In-browser ONNX LLM via WebGPU/WASM (self-hosted Transformers.js). Prompts and clinical data never leave your browser; weights cache locally and tool calls follow the same approval policy as Ollama and cloud models.",
         factory: (options) =>
           createBrowserLocalLanguageModel(options.model || BROWSER_LOCAL_MODELS[0]) as ReturnType<
             IProviderRegistry["createChatModel"]
           > & object,
       });
+
+      const statusBadge = new Widget();
+      statusBadge.id = "neurodesk-local-ai-status";
+      statusBadge.node.dataset.testid = "nd-local-ai-status";
+      statusBadge.node.style.cssText =
+        "display:none;align-items:center;gap:6px;padding:2px 8px;margin:2px 6px;border-radius:999px;font-size:11px;font-weight:500;background:var(--jp-layout-color2);color:var(--jp-ui-font-color1);border:1px solid var(--jp-border-color2);white-space:nowrap;";
+      const unsubscribe = subscribeLocalLlmStatus((status) => {
+        const label = formatLocalLlmStatusLabel(status);
+        statusBadge.node.dataset.phase = status.phase;
+        if (status.device) statusBadge.node.dataset.device = status.device;
+        if (typeof status.progress === "number") {
+          statusBadge.node.dataset.progress = String(status.progress);
+        } else {
+          delete statusBadge.node.dataset.progress;
+        }
+        if (!label) {
+          statusBadge.node.style.display = "none";
+          statusBadge.node.textContent = "";
+          return;
+        }
+        statusBadge.node.style.display = "inline-flex";
+        statusBadge.node.textContent = label;
+        statusBadge.node.title = status.file ? `${label} (${status.file})` : label;
+      });
+      statusBadge.disposed.connect(() => unsubscribe());
+      app.shell.add(statusBadge, "top", { rank: 950 });
     }
   },
 };

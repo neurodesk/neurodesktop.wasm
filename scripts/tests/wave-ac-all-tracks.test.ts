@@ -197,7 +197,7 @@ describe("Wave AC Track 1 — Zero-egress Browser-Local LLM provider + 4 new AI 
         { role: "user", content: [{ type: "text", text: "Check TR" }] },
       ],
     });
-    assert.equal(gen.content[0].text, "Zero-egress reply!");
+    assert.deepEqual(gen.content[0], { type: "text", text: "Zero-egress reply!" });
     assert.equal(gen.finishReason.unified, "stop");
     assert.ok(gen.usage.inputTokens.total > 0);
     assert.ok(gen.usage.outputTokens.total > 0);

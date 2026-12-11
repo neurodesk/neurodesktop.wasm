@@ -7,8 +7,12 @@ import type {
   VoxelTimeSeries,
 } from "./analysis.ts";
 import type { AtlasLookupResult, FiberColorMode, MeshShaderName, NiivueSceneBookmark } from "./atlas.ts";
+import type { BrainMaskSaveResult } from "./brain-mask.ts";
 import type { ClusterTableResult, ClusterTailMode } from "./clusters.ts";
 import type { DwiInspectionResult } from "./dwi.ts";
+
+export type RegQcMode = "blend" | "wipe" | "checkerboard" | "blink";
+export type ClipPlaneTuple = [number, number, number];
 
 export interface NiivueLayerSpec {
   path?: string;
@@ -66,6 +70,10 @@ export interface NiivueState {
   motionQc?: PowerFdResult;
   fmriQc?: GlobalFmriQcResult;
   clusters?: ClusterTableResult;
+  regQcMode?: RegQcMode;
+  regQcWipe?: number;
+  regQcTiles?: number;
+  clipPlane?: ClipPlaneTuple;
 }
 
 export interface ClusterMaskSaveResult {
@@ -131,6 +139,9 @@ export interface NiivueController {
   setMeshShader: (shader: MeshShaderName, meshIndex?: number) => void;
   setFiberRadius: (radius: number, meshIndex?: number) => void;
   setFiberColor: (mode: FiberColorMode, meshIndex?: number) => void;
+  setRegQcMode: (mode: RegQcMode, opts?: { wipeFraction?: number; checkerTiles?: number }) => void;
+  setClipPlane: (clipPlane: ClipPlaneTuple | undefined) => void;
+  computeBrainMask: (opts?: { addAsOverlay?: boolean }) => Promise<BrainMaskSaveResult>;
   saveScreenshot: (filename?: string) => void;
 }
 

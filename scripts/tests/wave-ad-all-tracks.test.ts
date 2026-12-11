@@ -1,0 +1,649 @@
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
+import test from "node:test";
+import { gunzipSync } from "node:zlib";
+import { Workspace } from "../../src/app/files.ts";
+import {
+  buildLocalToolsSystemPrompt,
+  createBrowserLocalLanguageModel,
+  createTransformersLocalRunner,
+  extractPromptMessages,
+  formatLocalLlmStatusLabel,
+  injectLocalToolsPrompt,
+  parseLocalToolCalls,
+  subscribeLocalLlmStatus,
+  type LocalLlmStatus,
+  type TransformersModuleLike,
+  type V4FunctionTool,
+} from "../../jupyter/src/ai-local-provider.ts";
+import * as aiPolicy from "../../jupyter/src/ai-command-policy.ts";
+import * as aiCore from "../../jupyter/src/ai-tools-core.ts";
+import * as sessionBundle from "../../jupyter/src/session-bundle.ts";
+import * as zipCodec from "../../jupyter/src/zip-codec.ts";
+import {
+  parseAndValidateSceneBookmark,
+  serializeSceneBookmark,
+} from "../../src/niivue/atlas.ts";
+import {
+  computeBrainMask3D,
+  computeOtsuThreshold,
+  saveBrainMaskArtifact,
+} from "../../src/niivue/brain-mask.ts";
+import { buildSceneBookmarkSnapshot } from "../../src/niivue/view-bookmarks.ts";
+import { createNiivueViewState } from "../../src/niivue/view-context.ts";
+import {
+  applyCheckerboardMaskToBuffer,
+  applyWipeMaskToBuffer,
+  normalizeClipPlane,
+} from "../../src/niivue/view-regqc.ts";
+import { createSceneSection } from "../../src/niivue/view-scene.ts";
+import { TUTORIALS } from "../../src/jupyter/tutorials.ts";
+import { LocalMemoryFs } from "../../src/storage/memory-fs.ts";
+import {
+  formatOfflineReadinessLines,
+  inspectOfflineReadiness,
+  prepareOfflineWorkspace,
+} from "../../src/storage/offline-readiness.ts";
+import type { OpfsSummaryReader, StorageSummary } from "../../src/storage/storage-summary.ts";
+
+// ===========================================================================
+// Track 1: Local AI v2 — Tool Calling + Weight Download Progress Telemetry
+// ===========================================================================
+
+const SAMPLE_TOOLS: V4FunctionTool[] = [
+  {
+    type: "function",
+    name: "neurodesk_workspace_summary",
+    description: "Summarize /data files, mounts, and selected container.",
+    inputSchema: { type: "object", properties: { maxDepth: { type: "number" } } },
+  },
+  {
+    type: "function",
+    name: "neurodesk_inspect_nifti_header",
+    description: "Read NIfTI-1/2 header fields for a workspace file.",
+    inputSchema: {
+      type: "object",
+      properties: { path: { type: "string" } },
+      required: ["path"],
+    },
+  },
+];
+
+test("Track 1: parseLocalToolCalls extracts valid calls and rejects unknown/malformed blocks", () => {
+  const raw = [
+    "Checking your scan now.",
+    '<tool_call>{"name": "neurodesk_inspect_nifti_header", "arguments": {"path": "sub-01/anat/T1w.nii.gz"}}</tool_call>',
+    '<tool_call>```json\n{"name": "neurodesk_workspace_summary", "arguments": {"maxDepth": 2}}\n```</tool_call>',
+    '<tool_call>{"name": "undeclared_evil_tool", "arguments": {}}</tool_call>',
+    '<tool_call>{"name": "neurodesk_workspace_summary", "arguments": [1, 2, 3]}</tool_call>',
+    "<tool_call>not valid json</tool_call>",
+  ].join("\n");
+
+  const parsed = parseLocalToolCalls(raw, SAMPLE_TOOLS);
+  assert.equal(parsed.toolCalls.length, 2);
+  assert.equal(parsed.toolCalls[0].toolName, "neurodesk_inspect_nifti_header");
+  assert.deepEqual(parsed.toolCalls[0].arguments, { path: "sub-01/anat/T1w.nii.gz" });
+  assert.equal(parsed.toolCalls[1].toolName, "neurodesk_workspace_summary");
+  assert.deepEqual(parsed.toolCalls[1].arguments, { maxDepth: 2 });
+  assert.notEqual(parsed.toolCalls[0].toolCallId, parsed.toolCalls[1].toolCallId);
+  assert.ok(parsed.text.includes("Checking your scan now."));
+  assert.ok(!parsed.text.includes("neurodesk_inspect_nifti_header"));
+});
+
+test("Track 1: buildLocalToolsSystemPrompt, injectLocalToolsPrompt, and extractPromptMessages round-trip tool turns", () => {
+  const promptText = buildLocalToolsSystemPrompt(SAMPLE_TOOLS, { type: "required" });
+  assert.ok(promptText.includes("neurodesk_workspace_summary"));
+  assert.ok(promptText.includes("path*:string"));
+  assert.ok(promptText.includes("MUST call a listed tool"));
+
+  const injected = injectLocalToolsPrompt(
+    [
+      { role: "system", content: "Base instructions." },
+      { role: "user", content: "Inspect T1w." },
+    ],
+    SAMPLE_TOOLS,
+  );
+  assert.equal(injected.length, 2);
+  assert.ok(injected[0].content.startsWith("Base instructions."));
+  assert.ok(injected[0].content.includes("<tool_call>"));
+
+  const multiTurn = extractPromptMessages([
+    { role: "user", content: "Check T1w" },
+    {
+      role: "assistant",
+      content: [
+        { type: "text", text: "Inspecting..." },
+        {
+          type: "tool-call",
+          toolCallId: "tc-1",
+          toolName: "neurodesk_inspect_nifti_header",
+          input: JSON.stringify({ path: "T1w.nii.gz" }),
+        },
+      ],
+    },
+    {
+      role: "tool",
+      content: [
+        {
+          type: "tool-result",
+          toolCallId: "tc-1",
+          toolName: "neurodesk_inspect_nifti_header",
+          output: { type: "json", value: { dims: [24, 24, 20] } },
+        },
+      ],
+    },
+  ]);
+  assert.equal(multiTurn.length, 3);
+  assert.ok(multiTurn[1].content.includes("<tool_call>"));
+  assert.ok(multiTurn[1].content.includes("neurodesk_inspect_nifti_header"));
+  assert.ok(multiTurn[2].content.includes("<tool_response>"));
+  assert.ok(multiTurn[2].content.includes("[24,24,20]"));
+});
+
+test("Track 1: doGenerate and doStream emit Vercel AI SDK v4 tool-call parts without leaking <tool_call> XML", async () => {
+  let receivedMessages: Array<{ role: string; content: string }> = [];
+  const model = createBrowserLocalLanguageModel("onnx-community/Qwen2.5-0.5B-Instruct", {
+    generate: async (req) => {
+      receivedMessages = req.messages;
+      const full =
+        'Let me inspect that.\n<tool_call>{"name": "neurodesk_inspect_nifti_header", "arguments": {"path": "mni.nii.gz"}}</tool_call>';
+      if (req.onToken) {
+        // Drip 3 chars at a time to stress-test `<tool_call>` prefix holdback across chunk boundaries
+        for (let i = 0; i < full.length; i += 3) {
+          req.onToken(full.slice(i, i + 3));
+        }
+      }
+      return { text: full, device: "mock" };
+    },
+  });
+
+  const gen = await model.doGenerate({
+    prompt: [{ role: "user", content: "Inspect mni.nii.gz" }],
+    tools: SAMPLE_TOOLS,
+  });
+  assert.equal(gen.finishReason.unified, "tool-calls");
+  assert.equal(gen.content.length, 2);
+  assert.deepEqual(gen.content[0], { type: "text", text: "Let me inspect that." });
+  assert.equal(gen.content[1].type, "tool-call");
+  if (gen.content[1].type === "tool-call") {
+    assert.equal(gen.content[1].toolName, "neurodesk_inspect_nifti_header");
+    assert.deepEqual(JSON.parse(gen.content[1].input), { path: "mni.nii.gz" });
+  }
+  assert.ok(receivedMessages[0].role === "system" && receivedMessages[0].content.includes("neurodesk_inspect_nifti_header"));
+
+  const { stream } = await model.doStream({
+    prompt: [{ role: "user", content: "Inspect mni.nii.gz" }],
+    tools: SAMPLE_TOOLS,
+  });
+  const reader = stream.getReader();
+  const events: Array<Record<string, unknown>> = [];
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    events.push(value as Record<string, unknown>);
+  }
+  const streamedText = events
+    .filter((e) => e.type === "text-delta")
+    .map((e) => String(e.delta))
+    .join("");
+  assert.ok(streamedText.includes("Let me inspect that."));
+  assert.ok(!streamedText.includes("<tool_call"), `Raw <tool_call leaked into streamed text: ${streamedText}`);
+  const tcEvents = events.filter((e) => e.type === "tool-call");
+  assert.equal(tcEvents.length, 1);
+  assert.equal(tcEvents[0].toolName, "neurodesk_inspect_nifti_header");
+  assert.deepEqual(JSON.parse(String(tcEvents[0].input)), { path: "mni.nii.gz" });
+  const finish = events.find((e) => e.type === "finish") as { finishReason?: { unified?: string } } | undefined;
+  assert.equal(finish?.finishReason?.unified, "tool-calls");
+});
+
+test("Track 1: doStream with tool-only output omits empty text blocks and toolChoice=none disables tools", async () => {
+  const model = createBrowserLocalLanguageModel("onnx-community/Qwen2.5-0.5B-Instruct", {
+    generate: async (req) => {
+      const text = '<tool_call>{"name": "neurodesk_workspace_summary", "arguments": {}}</tool_call>';
+      req.onToken?.(text);
+      return { text, device: "mock" };
+    },
+  });
+
+  // Tool-only stream
+  const { stream } = await model.doStream({
+    prompt: [{ role: "user", content: "Summarize" }],
+    tools: SAMPLE_TOOLS,
+  });
+  const reader = stream.getReader();
+  const events: Array<Record<string, unknown>> = [];
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    events.push(value as Record<string, unknown>);
+  }
+  assert.equal(events.filter((e) => e.type === "text-start").length, 0);
+  assert.equal(events.filter((e) => e.type === "tool-call").length, 1);
+
+  // toolChoice = none keeps text literal and finishReason = stop
+  const genNone = await model.doGenerate({
+    prompt: [{ role: "user", content: "Summarize" }],
+    tools: SAMPLE_TOOLS,
+    toolChoice: { type: "none" },
+  });
+  assert.equal(genNone.finishReason.unified, "stop");
+  assert.equal(genNone.content.filter((c) => c.type === "tool-call").length, 0);
+});
+
+test("Track 1: createTransformersLocalRunner reports monotonic multi-file weight download progress", async () => {
+  const observed: LocalLlmStatus[] = [];
+  const unsub = subscribeLocalLlmStatus((s) => observed.push(s));
+  const runnerStatuses: LocalLlmStatus[] = [];
+  try {
+    const fakeMod: TransformersModuleLike = {
+      env: { allowLocalModels: false, useBrowserCache: true },
+      pipeline: async (_task, _model, opts) => {
+        const cb = opts?.progress_callback as ((ev: Record<string, unknown>) => void) | undefined;
+        cb?.({ status: "initiate", file: "tokenizer.json", loaded: 0, total: 100 });
+        cb?.({ status: "progress", file: "model.onnx", loaded: 500, total: 1000 });
+        cb?.({ status: "done", file: "tokenizer.json", loaded: 100, total: 100 });
+        cb?.({ status: "done", file: "model.onnx", loaded: 1000, total: 1000 });
+        return async () => [{ generated_text: "Local answer." }];
+      },
+    };
+    const runner = createTransformersLocalRunner({
+      loadTransformers: async () => fakeMod,
+      hasWebGpu: async () => true,
+      onStatus: (s) => runnerStatuses.push(s),
+    });
+
+    const out = await runner({
+      modelId: "onnx-community/Qwen2.5-0.5B-Instruct",
+      messages: [{ role: "user", content: "Hi" }],
+    });
+    assert.equal(out.text, "Local answer.");
+    assert.equal(out.device, "webgpu");
+
+    const loadingPcts = runnerStatuses
+      .filter((s) => s.phase === "loading" && typeof s.progress === "number")
+      .map((s) => s.progress!);
+    assert.ok(loadingPcts.length >= 2);
+    for (let i = 1; i < loadingPcts.length; i++) {
+      assert.ok(loadingPcts[i] >= loadingPcts[i - 1], `Progress went backwards: ${loadingPcts.join(",")}`);
+    }
+    assert.equal(loadingPcts[loadingPcts.length - 1], 100);
+    assert.ok(runnerStatuses.some((s) => s.phase === "generating"));
+    assert.equal(runnerStatuses[runnerStatuses.length - 1].phase, "ready");
+    assert.ok(observed.some((s) => s.phase === "ready" && s.device === "webgpu"));
+    assert.ok(formatLocalLlmStatusLabel(runnerStatuses[runnerStatuses.length - 1]).includes("WEBGPU"));
+  } finally {
+    unsub();
+  }
+});
+
+// ===========================================================================
+// Track 2: vscode.html Instant Shell + 4-View Session Bundles
+// ===========================================================================
+
+test("Track 2: src/vscode/main.ts stays an instant first-paint shell with zero static OPFS/workbench imports", () => {
+  const mainSrc = readFileSync(resolve(process.cwd(), "src/vscode/main.ts"), "utf8");
+  assert.ok(!mainSrc.includes('from "../storage/opfs.ts"'));
+  assert.ok(!mainSrc.includes('from "../app/files.ts"'));
+  assert.ok(!mainSrc.includes('from "./workbench-main.ts"'));
+  assert.ok(mainSrc.includes('import("./vscode-boot.ts")'));
+  assert.ok(mainSrc.includes('import("./workbench-main.ts")'));
+});
+
+test("Track 2: session bundles round-trip with sourceView vscode and desktop", async () => {
+  for (const view of ["vscode", "desktop"] as const) {
+    const srcWs = new Workspace(new LocalMemoryFs());
+    const nb = JSON.stringify({
+      nbformat: 4,
+      nbformat_minor: 5,
+      metadata: { neurodesk: { container: "fsl_6.0.7.24_20260101" } },
+      cells: [],
+    });
+    await srcWs.write("analysis.ipynb", new TextEncoder().encode(nb));
+
+    const exported = await sessionBundle.exportSessionBundleZip(srcWs, { sourceView: view });
+    assert.equal(exported.manifest.sourceView, view);
+    assert.equal(exported.manifest.files.length, 1);
+    assert.equal(exported.manifest.pinnedContainers[0]?.container, "fsl_6.0.7.24_20260101");
+
+    const dstWs = new Workspace(new LocalMemoryFs());
+    const { preview } = await sessionBundle.previewSessionBundleImport(dstWs, exported.zipBytes);
+    assert.equal(preview.manifest.sourceView, view);
+    const imported = await sessionBundle.importSessionBundleZip(dstWs, exported.zipBytes, {
+      conflictPolicy: "skip",
+      expectedPreview: preview,
+    });
+    assert.deepEqual(imported.written, ["analysis.ipynb"]);
+    assert.equal(new TextDecoder().decode(await dstWs.read("analysis.ipynb")), nb);
+  }
+});
+
+// ===========================================================================
+// Track 3: NiiVue Registration QC, 3D Clip-Plane & Zero-VM Brain Mask
+// ===========================================================================
+
+test("Track 3: Wipe and Checkerboard masks apply cleanly without mutating original source buffer", () => {
+  const nx = 8, ny = 8, nz = 4;
+  const n = nx * ny * nz;
+  const orig = new Float32Array(n);
+  for (let i = 0; i < n; i++) orig[i] = 100 + i;
+  const dst = new Float32Array(n);
+
+  applyWipeMaskToBuffer(orig, dst, nx, ny, nz, 0.5);
+  // x < 4 zeroed, x >= 4 preserved
+  for (let z = 0; z < nz; z++) {
+    for (let y = 0; y < ny; y++) {
+      for (let x = 0; x < nx; x++) {
+        const idx = z * nx * ny + y * nx + x;
+        assert.equal(dst[idx], x < 4 ? 0 : orig[idx]);
+      }
+    }
+  }
+  assert.equal(orig[0], 100, "Original buffer must never be mutated");
+
+  applyCheckerboardMaskToBuffer(orig, dst, nx, ny, nz, 4);
+  let zeroCount = 0;
+  let keptCount = 0;
+  for (let i = 0; i < n; i++) {
+    if (dst[i] === 0) zeroCount++;
+    else {
+      assert.equal(dst[i], orig[i]);
+      keptCount++;
+    }
+  }
+  assert.equal(zeroCount, n / 2);
+  assert.equal(keptCount, n / 2);
+});
+
+test("Track 3: clipPlane persists in .niivue.json bookmarks and rolls back on failed scene load", async () => {
+  assert.deepEqual(normalizeClipPlane([0.25, 270, -15]), [0.25, 270, -15]);
+  assert.equal(normalizeClipPlane([2, 0, 0]), undefined);
+  assert.equal(normalizeClipPlane([0, 999, 0]), undefined);
+
+  const bm = buildSceneBookmarkSnapshot({
+    volumes: [{ id: "v1", name: "t1.nii.gz", colormap: "gray", opacity: 1 }],
+    meshes: [],
+    volumeWorkspacePaths: new Map([["v1", "t1.nii.gz"]]),
+    meshWorkspacePaths: new Map(),
+    validColormaps: ["gray", "hot"],
+    sliceType: "render",
+    clipPlane: [0.1, 180, 20],
+    totalFrames4D: 1,
+    currentFrame4D: 0,
+  });
+  const parsed = parseAndValidateSceneBookmark(serializeSceneBookmark(bm));
+  assert.deepEqual(parsed.clipPlane, [0.1, 180, 20]);
+  assert.throws(() =>
+    parseAndValidateSceneBookmark(JSON.stringify({ ...bm, clipPlane: [5, 0, 0] })),
+  );
+
+  // Verify rollback restores prior clipPlane when target bookmark volume fails to decode
+  let currentClip: [number, number, number] | undefined = [0.2, 240, 10];
+  let regQcResetCount = 0;
+  const state = createNiivueViewState("gray");
+  state.ready = true;
+  const origVol = { id: "v0", name: "orig.nii.gz", colormap: "gray", opacity: 1 };
+  state.volumeWorkspacePaths.set("v0", "orig.nii.gz");
+  const nvStub = {
+    volumes: [origVol] as unknown as Parameters<typeof createSceneSection>[0]["nv"]["volumes"],
+    meshes: [] as unknown as Parameters<typeof createSceneSection>[0]["nv"]["meshes"],
+    drawBitmap: null,
+    loadVolumes: async (items: Array<{ url: string }>) => {
+      if (items.some((it) => it.url.includes("broken"))) {
+        throw new Error("Simulated corrupt NIfTI decode");
+      }
+    },
+    loadMeshes: async () => {},
+    updateGLVolume: () => {},
+  };
+  const badBookmark = serializeSceneBookmark({
+    schemaVersion: 1,
+    sliceType: "render",
+    clipPlane: [-0.4, 90, 30],
+    volumes: [{ path: "broken.nii.gz", colormap: "gray", opacity: 1 }],
+  });
+  const scene = createSceneSection({
+    nv: nvStub as unknown as Parameters<typeof createSceneSection>[0]["nv"],
+    io: {
+      readFile: async (p) => {
+        if (p === "bad.niivue.json") return new TextEncoder().encode(badBookmark);
+        return new Uint8Array([1, 2, 3, 4]);
+      },
+    },
+    dom: {
+      bannerEl: { hidden: true, textContent: "", classList: { toggle() {} } } as unknown as HTMLDivElement,
+      footer: { textContent: "" } as unknown as HTMLDivElement,
+    },
+    state,
+    layerResolver: {
+      resolveLayersBatch: async (layers) =>
+        layers.map((l) => ({
+          url: `blob:${l.path}`,
+          name: l.path ?? "vol",
+        })),
+      revokeUrl: () => {},
+    },
+    formatFooterReadout: () => "",
+    stopCinePlayback: () => {},
+    resetFmriQcUi: () => {},
+    resetClustersUi: () => {},
+    resetSidecars: () => {},
+    syncLayerControls: () => {},
+    resetRegQc: () => { regQcResetCount++; },
+    getClipPlane: () => (currentClip ? [...currentClip] as [number, number, number] : undefined),
+    setClipPlane: (cp) => { currentClip = cp ? [...cp] as [number, number, number] : undefined; },
+    detectDwiSidecarsForBackground: async () => {},
+    detectMotionSidecarForBackground: async () => {},
+    setSliceType: () => {},
+    setFrame4D: () => {},
+    applyWorldMM: () => undefined,
+    emitStateChange: () => {},
+  });
+
+  await assert.rejects(() => scene.loadSceneBookmark("bad.niivue.json"), /Simulated corrupt NIfTI decode/);
+  assert.deepEqual(currentClip, [0.2, 240, 10], "Rollback must restore prior clipPlane");
+  assert.ok(regQcResetCount >= 1);
+});
+
+test("Track 3: Zero-VM 3D brain mask removes exterior noise and fills enclosed interior ventricle holes", async () => {
+  const nx = 20, ny = 20, nz = 20;
+  const img = new Float32Array(nx * ny * nz);
+  const idxOf = (x: number, y: number, z: number) => z * nx * ny + y * nx + x;
+
+  // Brain sphere centered at (10,10,10) with radius 6 (intensity 120),
+  // plus an enclosed interior dark ventricle cavity at radius <= 2 (intensity 5),
+  // plus a detached bright noise speck at (1,1,1) (intensity 150).
+  for (let z = 0; z < nz; z++) {
+    for (let y = 0; y < ny; y++) {
+      for (let x = 0; x < nx; x++) {
+        const dx = x - 10, dy = y - 10, dz = z - 10;
+        const r2 = dx * dx + dy * dy + dz * dz;
+        if (r2 <= 36) {
+          img[idxOf(x, y, z)] = r2 <= 4 ? 5 : 120;
+        }
+      }
+    }
+  }
+  img[idxOf(1, 1, 1)] = 150;
+  img[idxOf(2, 1, 1)] = 150;
+
+  const vol = {
+    id: "phantom",
+    name: "sub-01_T1w.nii.gz",
+    img,
+    hdr: {
+      dims: [3, nx, ny, nz, 1, 1, 1, 1],
+      pixDims: [1, 2, 2, 2, 1, 1, 1, 1],
+      scl_slope: 1,
+      scl_inter: 0,
+      xyzt_units: 2,
+      datatypeCode: 16,
+    },
+  };
+
+  const otsu = computeOtsuThreshold(img, 0, img.length, 1, 0);
+  assert.ok(otsu.threshold > 10 && otsu.threshold < 115, `Unexpected Otsu threshold ${otsu.threshold}`);
+
+  const res = computeBrainMask3D(vol);
+  // Detached noise speck must be excluded by 3D largest connected component
+  assert.equal(res.mask[idxOf(1, 1, 1)], 0);
+  assert.equal(res.mask[idxOf(2, 1, 1)], 0);
+  // Brain shell must be included
+  assert.equal(res.mask[idxOf(15, 10, 10)], 1);
+  // Enclosed interior ventricle at (10,10,10) must be filled!
+  assert.equal(res.mask[idxOf(10, 10, 10)], 1);
+  assert.ok(res.holesFilled >= 19, `Expected interior hole fill, got ${res.holesFilled}`);
+  assert.ok(res.brainVolumeMl > 0);
+
+  // Verify saveBrainMaskArtifact writes valid NIfTI-1 and respects RO mount redirection
+  const written = new Map<string, Uint8Array>();
+  const saved = await saveBrainMaskArtifact({
+    io: {
+      readFile: async () => new Uint8Array(),
+      writeFile: async (p, data) => { written.set(p, data); },
+      outputPathFor: (p) => ({ path: `derivatives/ro_mount/${p}`, redirected: true }),
+    },
+    vol,
+    srcWsPath: "sub-01/anat/sub-01_T1w.nii.gz",
+  });
+  assert.equal(saved.maskPath, "derivatives/ro_mount/sub-01/anat/sub-01_T1w_brainmask.nii.gz");
+  const outBuf = written.get(saved.maskPath)!;
+  assert.ok(outBuf && outBuf.byteLength > 20);
+  const rawNifti = saved.maskPath.endsWith(".gz") ? gunzipSync(outBuf) : outBuf;
+  assert.equal(rawNifti.byteLength, 352 + nx * ny * nz * 2);
+  assert.equal(new TextDecoder().decode(rawNifti.subarray(344, 348)), "n+1\0");
+});
+
+// ===========================================================================
+// Track 4: Offline / Air-Gapped Workshop Readiness
+// ===========================================================================
+
+function makeOpfsStub(readonly = false): OpfsSummaryReader {
+  return {
+    state: () => (readonly ? "readonly" : "writing"),
+    isEnabled: () => !readonly,
+    isReadOnly: () => readonly,
+    probeWriterLockAvailable: async () => false,
+    lastError: () => undefined,
+  };
+}
+
+function makeStorageSummary(overrides: Partial<StorageSummary> = {}): StorageSummary {
+  return {
+    opfsSupported: true,
+    persistEnabled: true,
+    opfsState: "writing",
+    storagePersisted: true,
+    opfsFiles: 0,
+    opfsBytes: 0,
+    cvmfsObjects: 0,
+    cvmfsBytes: 0,
+    cvmfsBudgetPreset: "auto",
+    archiveRangeEntries: 0,
+    mlCacheEntries: 0,
+    mlCacheBytes: 0,
+    mlCacheUnknownSizeEntries: 0,
+    pyodideCacheEntries: 0,
+    pyodideCacheBytes: 0,
+    pyodideCacheUnknownSizeEntries: 0,
+    assetCacheEntries: 0,
+    assetCacheBytes: 0,
+    containerSource: "cvmfs",
+    ...overrides,
+  };
+}
+
+test("Track 4: inspectOfflineReadiness reports missing -> partial -> ready across all 5 layers", async () => {
+  const ws = new Workspace(new LocalMemoryFs());
+  const emptyReport = await inspectOfflineReadiness({
+    workspace: ws,
+    opfs: makeOpfsStub(false),
+    repository: "neurodesk.ardc.edu.au",
+    getSummary: async () => makeStorageSummary(),
+    listSavedArchives: async () => [],
+    hasServiceWorkerController: () => false,
+    isOnline: () => true,
+  });
+  assert.equal(emptyReport.overall, "missing");
+  assert.equal(emptyReport.checks.length, 5);
+  assert.equal(emptyReport.tutorialsInstalled, 0);
+  assert.equal(emptyReport.tutorialsTotal, TUTORIALS.length);
+
+  // Prepare non-destructively while preserving a user-modified tutorial
+  await ws.mkdir("tutorials");
+  const customContent = JSON.stringify({ customUserEdit: true });
+  await ws.write(`tutorials/${TUTORIALS[0].filename}`, new TextEncoder().encode(customContent));
+
+  const prepared = await prepareOfflineWorkspace({
+    workspace: ws,
+    opfs: makeOpfsStub(false),
+    repository: "neurodesk.ardc.edu.au",
+    getSummary: async () =>
+      makeStorageSummary({
+        assetCacheEntries: 42,
+        assetCacheBytes: 8_000_000,
+        pyodideCacheEntries: 18,
+        pyodideCacheBytes: 24_000_000,
+        mlCacheEntries: 4,
+        mlCacheBytes: 300_000_000,
+      }),
+    listSavedArchives: async () => [
+      {
+        build: "niimath_1.0.20261016_20261114",
+        complete: true,
+        bytesOnDisk: 12_000_000,
+        totalBytes: 12_000_000,
+        updatedAt: Date.now(),
+      },
+    ],
+    hasServiceWorkerController: () => true,
+    isOnline: () => false,
+  });
+
+  assert.equal(prepared.installedPaths.length, TUTORIALS.length - 1);
+  assert.equal(prepared.skippedCount, 1);
+  assert.equal(
+    new TextDecoder().decode(await ws.read(`tutorials/${TUTORIALS[0].filename}`)),
+    customContent,
+    "User-edited tutorial must never be overwritten",
+  );
+  assert.equal(prepared.report.overall, "ready");
+  assert.equal(prepared.report.tutorialsInstalled, TUTORIALS.length);
+  assert.equal(prepared.report.savedContainers, 1);
+  assert.ok(prepared.report.checks.every((c) => c.status === "ready"));
+
+  const lines = formatOfflineReadinessLines(prepared.report);
+  assert.ok(lines[0].includes("READY"));
+  assert.equal(lines.length, 6);
+
+  // Read-only tab must refuse to mutate /data
+  await assert.rejects(
+    () =>
+      prepareOfflineWorkspace({
+        workspace: ws,
+        opfs: makeOpfsStub(true),
+        repository: "neurodesk.ardc.edu.au",
+        getSummary: async () => makeStorageSummary(),
+        listSavedArchives: async () => [],
+      }),
+    /read-only/i,
+  );
+});
+
+// ===========================================================================
+// Track 5: Structural Hygiene — Re-export Identity
+// ===========================================================================
+
+test("Track 5: extracted zip-codec and ai-command-policy modules preserve exact re-export identity", () => {
+  assert.equal(sessionBundle.encodeZip, zipCodec.encodeZip);
+  assert.equal(sessionBundle.decodeZip, zipCodec.decodeZip);
+  assert.equal(sessionBundle.crc32, zipCodec.crc32);
+  assert.equal(sessionBundle.sha256Hex, zipCodec.sha256Hex);
+  assert.equal(sessionBundle.sanitizeSessionEntryPath, zipCodec.sanitizeSessionEntryPath);
+
+  assert.equal(aiCore.evaluateAgentCommandPolicy, aiPolicy.evaluateAgentCommandPolicy);
+  assert.equal(aiCore.hasVerifiedToolCallApproval, aiPolicy.hasVerifiedToolCallApproval);
+  assert.equal(aiCore.wrapExecuteCommandTool, aiPolicy.wrapExecuteCommandTool);
+  assert.equal(aiCore.wrapDiscoverCommandsTool, aiPolicy.wrapDiscoverCommandsTool);
+  assert.equal(aiCore.SAFE_AUTO_APPROVE_COMMANDS, aiPolicy.SAFE_AUTO_APPROVE_COMMANDS);
+});

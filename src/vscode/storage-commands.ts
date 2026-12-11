@@ -124,6 +124,24 @@ export async function manageVsCodeStorage(deps: VsCodeStorageCommandDeps): Promi
         action: "usage",
       },
       {
+        label: "$(cloud-download) Export Reproducible Session Bundle (.zip)",
+        description: "Notebooks, pipelines, NiiVue bookmarks & QC",
+        detail: "Packs portable /data artifacts with SHA-256 manifest and container pins (excludes host mounts).",
+        action: "export-session",
+      },
+      {
+        label: "$(cloud-upload) Import Reproducible Session Bundle (.zip)…",
+        description: opfs.isReadOnly() ? "Read-only tab" : "Preview conflicts before writing",
+        detail: "Validates manifest & SHA-256 digests and previews overwrites before writing into /data.",
+        action: "import-session",
+      },
+      {
+        label: "$(shield) Offline / Air-Gapped Workshop Readiness…",
+        description: "Inspect 5 cache layers & install tutorials",
+        detail: "Check App Shell, Pyodide, Tutorials 1–12, OPFS .simg / CVMFS, and Local AI weights.",
+        action: "offline-readiness",
+      },
+      {
         label: "$(gear) Set CVMFS LRU Cache Budget…",
         description: `Current: ${info.cvmfsBudgetPreset} (${budgetText})`,
         detail: "Choose auto (50% quota), 1 GiB, 4 GiB, or unlimited CVMFS cache size.",
@@ -175,6 +193,21 @@ export async function manageVsCodeStorage(deps: VsCodeStorageCommandDeps): Promi
 
     if (picked.action === "reload-lock") {
       await vscode.commands.executeCommand("neurodesk.reloadTakeOpfsLock");
+      return;
+    }
+
+    if (picked.action === "export-session") {
+      await exportVsCodeSessionBundle(deps);
+      return;
+    }
+
+    if (picked.action === "import-session") {
+      await importVsCodeSessionBundle(deps);
+      return;
+    }
+
+    if (picked.action === "offline-readiness") {
+      await showVsCodeOfflineReadiness(deps);
       return;
     }
 
@@ -364,5 +397,159 @@ export async function manageVsCodeStorage(deps: VsCodeStorageCommandDeps): Promi
     }
   } catch (error) {
     void vscode.window.showErrorMessage(`Storage action failed: ${errorText(error)}`);
+  }
+}
+
+function pickLocalSessionZipFile(): Promise<File | undefined> {
+  return new Promise((resolve) => {
+    const input = document.createElement("input");
+    input.type = "file";
+    input.accept = ".zip,.neurodesk-session.zip";
+    input.style.display = "none";
+    let settled = false;
+    const finish = (file: File | undefined) => {
+      if (settled) return;
+      settled = true;
+      input.remove();
+      resolve(file);
+    };
+    input.addEventListener("change", () => finish(input.files?.[0]), { once: true });
+    input.addEventListener("cancel", () => finish(undefined), { once: true });
+    document.body.append(input);
+    input.click();
+  });
+}
+
+export async function exportVsCodeSessionBundle(deps: VsCodeStorageCommandDeps): Promise<void> {
+  const { workspace, errorText } = deps;
+  try {
+    const [{ exportSessionBundleZip }, { triggerZipDownload }] = await Promise.all([
+      import("../session-bundle.ts"),
+      import("../app/session-dialog.ts"),
+    ]);
+    const { zipBytes, manifest, filename, skippedCount, truncated } = await exportSessionBundleZip(workspace, {
+      sourceView: "vscode",
+    });
+    triggerZipDownload(zipBytes, filename);
+    const pins = [...new Set(manifest.pinnedContainers.map((p) => p.container))];
+    const skipNote = skippedCount > 0 || truncated ? ` · ${skippedCount} skipped` : "";
+    void vscode.window.showInformationMessage(
+      `Exported ${manifest.files.length} artifact(s) into ${filename} (${formatSize(zipBytes.byteLength)})${skipNote}${pins.length ? ` · pins: ${pins.join(", ")}` : ""}.`,
+    );
+  } catch (error) {
+    void vscode.window.showErrorMessage(`Session export failed: ${errorText(error)}`);
+  }
+}
+
+export async function importVsCodeSessionBundle(deps: VsCodeStorageCommandDeps): Promise<void> {
+  const { workspace, opfs, files, errorText } = deps;
+  if (opfs.isReadOnly()) {
+    void vscode.window.showWarningMessage(
+      "This tab is read-only — reload to take the /data OPFS write lock before importing a session bundle.",
+    );
+    return;
+  }
+  try {
+    const file = await pickLocalSessionZipFile();
+    if (!file) return;
+    const { MAX_SESSION_ZIP_BYTES, previewSessionBundleImport, importSessionBundleZip } = await import(
+      "../session-bundle.ts"
+    );
+    if (file.size > MAX_SESSION_ZIP_BYTES) {
+      throw new Error(`Session archive is ${formatSize(file.size)} (limit ${formatSize(MAX_SESSION_ZIP_BYTES)}).`);
+    }
+    const bytes = new Uint8Array(await file.arrayBuffer());
+    const { preview } = await previewSessionBundleImport(workspace, bytes);
+    if (preview.entries.length === 0) {
+      void vscode.window.showInformationMessage("Session bundle contained no importable artifacts.");
+      return;
+    }
+    const conflictText =
+      preview.conflicts.length > 0
+        ? ` ${preview.conflicts.length} existing file(s) conflict (${preview.conflicts.slice(0, 4).join(", ")}${preview.conflicts.length > 4 ? "…" : ""}).`
+        : "";
+    const blockedText =
+      preview.blocked.length > 0
+        ? ` ${preview.blocked.length} path(s) targeting mounted local folders or directories will be skipped.`
+        : "";
+    let policy: "skip" | "overwrite" = "skip";
+    if (preview.conflicts.length > 0) {
+      const choice = await vscode.window.showWarningMessage(
+        `Import ${preview.entries.length} session file(s) (${formatSize(preview.totalBytes)}) into /data?${conflictText}${blockedText}`,
+        { modal: true },
+        "Skip Conflicts",
+        "Overwrite & Import",
+      );
+      if (choice === "Overwrite & Import") policy = "overwrite";
+      else if (choice === "Skip Conflicts") policy = "skip";
+      else return;
+    } else {
+      const choice = await vscode.window.showInformationMessage(
+        `Import ${preview.entries.length} session file(s) (${formatSize(preview.totalBytes)}) into /data?${blockedText}`,
+        { modal: true },
+        "Import Session",
+      );
+      if (choice !== "Import Session") return;
+    }
+    const res = await importSessionBundleZip(workspace, bytes, {
+      conflictPolicy: policy,
+      expectedPreview: preview,
+    });
+    files.touched();
+    const pins = [...new Set(res.pinnedContainers.map((p) => p.container))];
+    void vscode.window.showInformationMessage(
+      `Imported ${res.written.length} file(s)${res.skipped.length ? `, skipped ${res.skipped.length}` : ""}${res.blocked.length ? `, blocked ${res.blocked.length}` : ""}${pins.length ? ` · pins: ${pins.join(", ")}` : ""}.`,
+    );
+  } catch (error) {
+    void vscode.window.showErrorMessage(`Session import failed: ${errorText(error)}`);
+  }
+}
+
+export async function showVsCodeOfflineReadiness(deps: VsCodeStorageCommandDeps): Promise<void> {
+  const { workspace, opfs, files, getActiveDiskCache, errorText } = deps;
+  try {
+    const { inspectOfflineReadiness, prepareOfflineWorkspace } = await import("../storage/offline-readiness.ts");
+    const offlineDeps = {
+      workspace,
+      opfs,
+      repository,
+      activeCache: getActiveDiskCache(),
+    };
+    const report = await inspectOfflineReadiness(offlineDeps);
+    const items: (vscode.QuickPickItem & { action: string })[] = [
+      {
+        label: "$(cloud-download) Prepare Offline Workshop",
+        description: opfs.isReadOnly()
+          ? "Read-only tab"
+          : `${report.tutorialsInstalled}/${report.tutorialsTotal} tutorials installed`,
+        detail: "Non-destructively installs all 12 built-in offline tutorials into /data and requests persistent browser storage.",
+        action: "prepare",
+      },
+      ...report.checks.map((c) => ({
+        label: `${c.status === "ready" ? "$(check)" : c.status === "partial" ? "$(circle-large-outline)" : "$(warning)"} ${c.label}`,
+        description: c.status.toUpperCase(),
+        detail: c.detail,
+        action: "info",
+      })),
+    ];
+    const picked = await vscode.window.showQuickPick(items, {
+      title: `Neurodesk Offline Readiness: ${report.overall.toUpperCase()}`,
+      placeHolder: report.online ? "Online — ready to cache assets before going offline" : "Offline mode detected",
+    });
+    if (picked?.action === "prepare") {
+      if (opfs.isReadOnly()) {
+        void vscode.window.showWarningMessage(
+          "This tab is read-only — reload to take the /data OPFS write lock before preparing offline tutorials.",
+        );
+        return;
+      }
+      const res = await prepareOfflineWorkspace(offlineDeps);
+      files.touched();
+      void vscode.window.showInformationMessage(
+        `Offline workshop prepared: installed ${res.installedPaths.length} tutorial(s)${res.skippedCount ? `, kept ${res.skippedCount} existing` : ""}${res.storagePersisted ? " · persistent storage granted" : ""}.`,
+      );
+    }
+  } catch (error) {
+    void vscode.window.showErrorMessage(`Offline readiness check failed: ${errorText(error)}`);
   }
 }

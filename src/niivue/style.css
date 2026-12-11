@@ -245,7 +245,8 @@ html, body, #app {
   display: block;
 }
 
-.nv-mesh-bar {
+.nv-mesh-bar,
+.nv-regqc-bar {
   background: #141821;
   border-top: 1px solid #262c3a;
   font-size: 11px;
@@ -257,13 +258,16 @@ html, body, #app {
   margin-right: 4px;
 }
 
-.nv-tract-controls {
+.nv-tract-controls,
+.nv-regqc-group {
   display: inline-flex;
   align-items: center;
   gap: 6px;
 }
 
 .nv-mesh-bar[hidden],
-.nv-tract-controls[hidden] {
+.nv-regqc-bar[hidden],
+.nv-tract-controls[hidden],
+.nv-regqc-group[hidden] {
   display: none;
 }

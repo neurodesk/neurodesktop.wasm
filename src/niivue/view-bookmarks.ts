@@ -49,6 +49,7 @@ export function buildSceneBookmarkSnapshot(options: {
   validColormaps: readonly string[];
   sliceType: NiivueSceneBookmark["sliceType"];
   crosshairMM?: readonly [number, number, number];
+  clipPlane?: readonly [number, number, number];
   totalFrames4D: number;
   currentFrame4D: number;
   loadedAtlas?: LoadedLabelAtlas;
@@ -125,6 +126,7 @@ export function buildSceneBookmarkSnapshot(options: {
     schemaVersion: SCENE_BOOKMARK_SCHEMA_VERSION,
     sliceType: options.sliceType,
     crosshairMM: options.crosshairMM ? ([...options.crosshairMM] as [number, number, number]) : undefined,
+    clipPlane: options.clipPlane ? ([...options.clipPlane] as [number, number, number]) : undefined,
     frame4D: options.totalFrames4D > 1 ? options.currentFrame4D : undefined,
     volumes,
     meshes: meshes.length ? meshes : undefined,

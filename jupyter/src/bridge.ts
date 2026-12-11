@@ -135,6 +135,34 @@ export interface BridgeCvmfsDiagnostics {
   laggingMirrors: { mirror: string; revision: number }[];
 }
 
+export interface BridgeOfflineReadinessCheck {
+  id: "app-shell" | "pyodide" | "tutorials" | "containers" | "local-ai";
+  label: string;
+  status: "ready" | "partial" | "missing";
+  detail: string;
+  bytes?: number;
+}
+
+export interface BridgeOfflineReadinessReport {
+  generatedAt: string;
+  online: boolean;
+  overall: "ready" | "partial" | "missing";
+  tutorialsInstalled: number;
+  tutorialsTotal: number;
+  savedContainers: number;
+  savedContainerBytes: number;
+  cvmfsObjects: number;
+  storagePersisted?: boolean;
+  checks: BridgeOfflineReadinessCheck[];
+}
+
+export interface BridgePrepareOfflineResult {
+  installedPaths: string[];
+  skippedCount: number;
+  storagePersisted?: boolean;
+  report: BridgeOfflineReadinessReport;
+}
+
 export interface BridgeDiagnostics {
   appVersion: string;
   crossOriginIsolated: boolean;
@@ -742,6 +770,8 @@ export interface NeurodeskBridge {
   catalog(): Promise<CatalogTool[]>;
   runtimeStatus(): string;
   diagnostics(): Promise<BridgeDiagnostics>;
+  offlineReadiness?(): Promise<BridgeOfflineReadinessReport>;
+  prepareOfflineWorkspace?(): Promise<BridgePrepareOfflineResult>;
   git(argv: string[], cwd?: string, onOutput?: (text: string) => void, env?: Record<string, string>): Promise<number>;
   gitNotebookDiff(filepath: string, mode: "staged" | "working" | "untracked", cwd?: string): Promise<BridgeNotebookDiffResult>;
   loadSampleVolume(): Promise<string>;

@@ -34,6 +34,14 @@ export function createJupyterStorageSlice(deps: JupyterStorageSliceDeps) {
       return (await loadStorageBridge()).runDiagnostics(ctx);
     },
 
+    async offlineReadiness() {
+      return (await loadStorageBridge()).offlineReadiness(ctx);
+    },
+
+    async prepareOfflineWorkspace() {
+      return (await loadStorageBridge()).prepareOfflineWorkspace(ctx);
+    },
+
     async storageInfo(): Promise<BridgeStorageSummary> {
       return (await loadStorageBridge()).storageInfo(ctx);
     },

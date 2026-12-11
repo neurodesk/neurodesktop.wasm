@@ -31,6 +31,7 @@ export interface NiivueInitDeps {
   layerResolver: Pick<LayerResolver, "resolveLayersBatch" | "revokeUrl">;
   syncLayerControls: () => void;
   syncMeshControls?: () => void;
+  syncRegQcControls?: () => void;
   detectDwiSidecarsForBackground: () => Promise<void>;
   detectMotionSidecarForBackground: () => Promise<void>;
   emitStateChange: () => void;
@@ -146,6 +147,7 @@ export async function runNiivueInit(deps: NiivueInitDeps): Promise<void> {
     }
     deps.syncLayerControls();
     deps.syncMeshControls?.();
+    deps.syncRegQcControls?.();
     void deps.detectDwiSidecarsForBackground();
     void deps.detectMotionSidecarForBackground();
     if (dom.bannerEl && !dom.bannerEl.classList.contains("nv-banner-error")) dom.bannerEl.hidden = true;

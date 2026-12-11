@@ -112,6 +112,21 @@ export async function startVsCode(ctx: VsCodeShellContext): Promise<void> {
     await manageVsCodeStorage(storageDeps);
   });
 
+  vscode.commands.registerCommand("neurodesk.exportSessionBundle", async () => {
+    const { exportVsCodeSessionBundle } = await import("./storage-commands.ts");
+    await exportVsCodeSessionBundle(storageDeps);
+  });
+
+  vscode.commands.registerCommand("neurodesk.importSessionBundle", async () => {
+    const { importVsCodeSessionBundle } = await import("./storage-commands.ts");
+    await importVsCodeSessionBundle(storageDeps);
+  });
+
+  vscode.commands.registerCommand("neurodesk.offlineReadiness", async () => {
+    const { showVsCodeOfflineReadiness } = await import("./storage-commands.ts");
+    await showVsCodeOfflineReadiness(storageDeps);
+  });
+
   registerRuntimeStatus(session, { noboot, errorText });
 
   vscode.commands.registerCommand("neurodesk.browseWebapps", () => {

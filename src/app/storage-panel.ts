@@ -552,6 +552,38 @@ export function mountStorageAndDiagnosticsPanel(host: StoragePanelHost): Storage
         storageSummaryEl.textContent = lines.join("\n");
         renderWorkspaceUsageList(usage);
         renderSavedArchiveList(saved, archiveLibrary);
+        const offlineStatusEl = document.querySelector<HTMLElement>("#storage-offline-status");
+        const offlineListEl = document.querySelector<HTMLElement>("#storage-offline-list");
+        if (offlineStatusEl && offlineListEl) {
+          const { inspectOfflineReadiness } = await import("../storage/offline-readiness.ts");
+          const offlineReport = await inspectOfflineReadiness({
+            workspace,
+            opfs,
+            repository,
+            activeCache: host.getActiveDiskCache(),
+            getSummary: async () => info,
+            listSavedArchives: async () => saved,
+          });
+          if (refreshGen !== storageRefreshGen) return;
+          offlineStatusEl.textContent = `${offlineReport.overall.toUpperCase()} · ${offlineReport.tutorialsInstalled}/${offlineReport.tutorialsTotal} tutorials`;
+          offlineListEl.replaceChildren();
+          for (const check of offlineReport.checks) {
+            const row = document.createElement("div");
+            row.className = "storage-saved-row";
+            row.dataset.testid = `storage-offline-${check.id}`;
+            const badge = check.status === "ready" ? "✓" : check.status === "partial" ? "◐" : "○";
+            const infoSpan = document.createElement("div");
+            infoSpan.className = "storage-saved-info";
+            const strong = document.createElement("strong");
+            strong.textContent = `${badge} ${check.label}`;
+            const detail = document.createElement("span");
+            detail.className = "muted";
+            detail.textContent = ` · ${check.detail}`;
+            infoSpan.append(strong, detail);
+            row.append(infoSpan);
+            offlineListEl.append(row);
+          }
+        }
       } catch (error) {
         if (refreshGen !== storageRefreshGen) return;
         storageSummaryEl.textContent = `Could not inspect storage: ${errorText(error)}`;
@@ -785,72 +817,50 @@ export function mountStorageAndDiagnosticsPanel(host: StoragePanelHost): Storage
   const exportSessionBtn = document.querySelector<HTMLButtonElement>("#storage-export-session");
   const importSessionBtn = document.querySelector<HTMLButtonElement>("#storage-import-session");
   const importSessionInput = document.querySelector<HTMLInputElement>("#storage-import-session-input");
+  const prepareOfflineBtn = document.querySelector<HTMLButtonElement>("#storage-prepare-offline");
 
-  /** 3-button modal conflict choice so Cancel / Escape / backdrop NEVER silently falls through to import. */
-  function askSessionConflictAction(message: string): Promise<"cancel" | "skip" | "overwrite"> {
-    return new Promise((resolve) => {
-      const dialog = document.createElement("dialog");
-      dialog.className = "ask";
-      const text = document.createElement("p");
-      text.textContent = message;
-      const buttons = document.createElement("div");
-      buttons.className = "ask-buttons";
-      const cancelBtn = document.createElement("button");
-      cancelBtn.type = "button";
-      cancelBtn.textContent = "Cancel";
-      const skipBtn = document.createElement("button");
-      skipBtn.type = "button";
-      skipBtn.textContent = "Skip Conflicts";
-      const overwriteBtn = document.createElement("button");
-      overwriteBtn.type = "button";
-      overwriteBtn.className = "danger";
-      overwriteBtn.textContent = "Overwrite & Import";
-      buttons.append(cancelBtn, skipBtn, overwriteBtn);
-      dialog.append(text, buttons);
-      document.body.append(dialog);
-      let settled = false;
-      const finish = (choice: "cancel" | "skip" | "overwrite") => {
-        if (settled) return;
-        settled = true;
-        dialog.close();
-        dialog.remove();
-        resolve(choice);
-      };
-      cancelBtn.addEventListener("click", () => finish("cancel"));
-      skipBtn.addEventListener("click", () => finish("skip"));
-      overwriteBtn.addEventListener("click", () => finish("overwrite"));
-      dialog.addEventListener("cancel", (event) => {
-        event.preventDefault();
-        finish("cancel");
+  prepareOfflineBtn?.addEventListener("click", () => {
+    if (opfs.isReadOnly()) {
+      setStorageNote("Tab is read-only — reload to take the /data write lock before preparing offline tutorials.");
+      return;
+    }
+    prepareOfflineBtn.disabled = true;
+    void (async () => {
+      const [{ prepareOfflineWorkspace }, { repository }, archiveLibrary] = await Promise.all([
+        import("../storage/offline-readiness.ts"),
+        import("../repository.ts"),
+        host.getArchiveLibrary(),
+      ]);
+      const res = await prepareOfflineWorkspace({
+        workspace,
+        opfs,
+        repository,
+        activeCache: host.getActiveDiskCache(),
+        listSavedArchives: () => archiveLibrary.listSaved().catch(() => []),
       });
-      dialog.addEventListener("click", (event) => {
-        if (event.target === dialog) finish("cancel");
+      await host.refreshWorkspace();
+      await refreshStoragePopover(true);
+      setStorageNote(
+        `Offline workshop ready: installed ${res.installedPaths.length} tutorial(s)${res.skippedCount ? `, kept ${res.skippedCount} existing` : ""}${res.storagePersisted ? " · persistent storage granted" : ""}.`,
+      );
+    })()
+      .catch((err) => setStorageNote(`Offline prep failed: ${errorText(err)}`))
+      .finally(() => {
+        prepareOfflineBtn.disabled = false;
       });
-      dialog.showModal();
-      cancelBtn.focus();
-    });
-  }
+  });
 
   exportSessionBtn?.addEventListener("click", () => {
     exportSessionBtn.disabled = true;
     void (async () => {
-      const { exportSessionBundleZip } = await import("../session-bundle.ts");
+      const [{ exportSessionBundleZip }, { triggerZipDownload }] = await Promise.all([
+        import("../session-bundle.ts"),
+        import("./session-dialog.ts"),
+      ]);
       const { zipBytes, manifest, filename, skippedCount, truncated } = await exportSessionBundleZip(workspace, {
         sourceView: "containers",
       });
-      const copy = new Uint8Array(zipBytes.byteLength);
-      copy.set(zipBytes);
-      const url = URL.createObjectURL(new Blob([copy], { type: "application/zip" }));
-      const a = document.createElement("a");
-      a.href = url;
-      a.download = filename;
-      a.style.display = "none";
-      document.body.append(a);
-      a.click();
-      setTimeout(() => {
-        a.remove();
-        URL.revokeObjectURL(url);
-      }, 1500);
+      triggerZipDownload(zipBytes, filename);
       const pins = [...new Set(manifest.pinnedContainers.map((p) => p.container))];
       const skipNote = skippedCount > 0 || truncated ? ` · ${skippedCount} skipped` : "";
       setStorageNote(
@@ -877,9 +887,8 @@ export function mountStorageAndDiagnosticsPanel(host: StoragePanelHost): Storage
     if (!file) return;
     if (importSessionBtn) importSessionBtn.disabled = true;
     void (async () => {
-      const { MAX_SESSION_ZIP_BYTES, previewSessionBundleImport, importSessionBundleZip } = await import(
-        "../session-bundle.ts"
-      );
+      const [{ MAX_SESSION_ZIP_BYTES, previewSessionBundleImport, importSessionBundleZip }, { askSessionConflictAction }] =
+        await Promise.all([import("../session-bundle.ts"), import("./session-dialog.ts")]);
       if (file.size > MAX_SESSION_ZIP_BYTES) {
         throw new Error(
           `Session archive is ${formatSize(file.size)} (limit ${formatSize(MAX_SESSION_ZIP_BYTES)}).`,

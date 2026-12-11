@@ -220,8 +220,18 @@
                 <div class="desktop-data-actions">
                   <button id="desktop-usage-refresh" type="button">Refresh usage</button>
                   <button id="desktop-mount-folder" type="button" disabled title="Mount a remembered local folder into /data (read-only by default; Shift+click for read-write)">Mount folder to <code>/data</code></button>
+                  <button id="desktop-export-session" type="button" title="Export notebooks, pipelines, NiiVue bookmarks and QC summaries as a portable .neurodesk-session.zip">Export session (.zip)</button>
+                  <button id="desktop-import-session" type="button" title="Import a .neurodesk-session.zip into /data with conflict preview">Import session…</button>
+                  <input id="desktop-import-session-input" type="file" accept=".zip,.neurodesk-session.zip" hidden aria-label="Import session bundle zip">
+                  <button id="desktop-offline-readiness" type="button" title="Inspect offline / air-gapped workshop readiness and install built-in tutorials">Offline readiness</button>
                 </div>
                 <p id="desktop-usage-note" class="muted" role="status" hidden></p>
+                <div id="desktop-offline-panel" class="desktop-offline-panel" hidden>
+                  <div id="desktop-offline-list" class="desktop-usage-list"></div>
+                  <div class="desktop-data-actions">
+                    <button id="desktop-prepare-offline" type="button">Prepare Offline Workshop</button>
+                  </div>
+                </div>
                 <div id="desktop-usage-list" class="desktop-usage-list"></div>
                 <div id="desktop-local-folders" class="desktop-local-folders" aria-label="Local mounted and remembered /data folders" hidden></div>
               </div>

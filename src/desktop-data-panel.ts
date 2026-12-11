@@ -109,6 +109,13 @@ export function mountDesktopDataPanel(options: DesktopDataPanelOptions): Desktop
   const usageListEl = document.querySelector<HTMLElement>("#desktop-usage-list");
   const mountFolderBtn = document.querySelector<HTMLButtonElement>("#desktop-mount-folder");
   const localFoldersHost = document.querySelector<HTMLElement>("#desktop-local-folders");
+  const exportSessionBtn = document.querySelector<HTMLButtonElement>("#desktop-export-session");
+  const importSessionBtn = document.querySelector<HTMLButtonElement>("#desktop-import-session");
+  const importSessionInput = document.querySelector<HTMLInputElement>("#desktop-import-session-input");
+  const offlineReadinessBtn = document.querySelector<HTMLButtonElement>("#desktop-offline-readiness");
+  const offlinePanelEl = document.querySelector<HTMLElement>("#desktop-offline-panel");
+  const offlineListEl = document.querySelector<HTMLElement>("#desktop-offline-list");
+  const prepareOfflineBtn = document.querySelector<HTMLButtonElement>("#desktop-prepare-offline");
 
   let disposed = false;
   let usageRefreshGen = 0;
@@ -329,6 +336,179 @@ export function mountDesktopDataPanel(options: DesktopDataPanelOptions): Desktop
         }
       }
     })();
+  });
+
+  exportSessionBtn?.addEventListener("click", () => {
+    exportSessionBtn.disabled = true;
+    void (async () => {
+      const [{ exportSessionBundleZip }, { triggerZipDownload }] = await Promise.all([
+        import("./session-bundle.ts"),
+        import("./app/session-dialog.ts"),
+      ]);
+      const { zipBytes, manifest, filename, skippedCount, truncated } = await exportSessionBundleZip(workspace, {
+        sourceView: "desktop",
+      });
+      triggerZipDownload(zipBytes, filename);
+      const pins = [...new Set(manifest.pinnedContainers.map((p) => p.container))];
+      const skipNote = skippedCount > 0 || truncated ? ` · ${skippedCount} skipped` : "";
+      const msg = `Exported ${manifest.files.length} artifact(s) into ${filename} (${formatSize(zipBytes.byteLength)})${skipNote}${pins.length ? ` · pins: ${pins.join(", ")}` : ""}.`;
+      setUsageNote(msg);
+      appendLog(`\n${msg}\n`);
+    })()
+      .catch((err) => {
+        const msg = `Session export failed: ${errorText(err)}`;
+        setUsageNote(msg);
+        appendLog(`\n${msg}\n`);
+      })
+      .finally(() => {
+        exportSessionBtn.disabled = false;
+      });
+  });
+
+  importSessionBtn?.addEventListener("click", () => {
+    if (isDataMountFailed()) {
+      setUsageNote("Guest /data mount is unavailable — restart desktop before importing a session.");
+      return;
+    }
+    if (opfs.isReadOnly()) {
+      setUsageNote("Tab is read-only — reload to take the /data write lock before importing a session.");
+      return;
+    }
+    importSessionInput?.click();
+  });
+
+  importSessionInput?.addEventListener("change", () => {
+    const file = importSessionInput.files?.[0];
+    importSessionInput.value = "";
+    if (!file) return;
+    if (importSessionBtn) importSessionBtn.disabled = true;
+    void (async () => {
+      if (isDataMountFailed()) {
+        setUsageNote("Guest /data mount is unavailable — restart desktop before importing a session.");
+        return;
+      }
+      if (opfs.isReadOnly()) {
+        setUsageNote("Tab is read-only — reload to take the /data write lock before importing a session.");
+        return;
+      }
+      const [{ MAX_SESSION_ZIP_BYTES, previewSessionBundleImport, importSessionBundleZip }, { askSessionConflictAction }] =
+        await Promise.all([import("./session-bundle.ts"), import("./app/session-dialog.ts")]);
+      if (file.size > MAX_SESSION_ZIP_BYTES) {
+        throw new Error(`Session archive is ${formatSize(file.size)} (limit ${formatSize(MAX_SESSION_ZIP_BYTES)}).`);
+      }
+      const bytes = new Uint8Array(await file.arrayBuffer());
+      const { preview } = await previewSessionBundleImport(workspace, bytes);
+      if (preview.entries.length === 0) {
+        setUsageNote("Session bundle contained no importable artifacts.");
+        return;
+      }
+      const conflictText =
+        preview.conflicts.length > 0
+          ? ` ${preview.conflicts.length} existing file(s) conflict (${preview.conflicts.slice(0, 4).join(", ")}${preview.conflicts.length > 4 ? "…" : ""}).`
+          : "";
+      const blockedText =
+        preview.blocked.length > 0
+          ? ` ${preview.blocked.length} path(s) targeting mounted local folders or directories will be skipped.`
+          : "";
+      let policy: "skip" | "overwrite" = "skip";
+      if (preview.conflicts.length > 0) {
+        const choice = await askSessionConflictAction(
+          `Import ${preview.entries.length} session file(s) (${formatSize(preview.totalBytes)}) into /data?${conflictText}${blockedText}`,
+        );
+        if (choice === "cancel") {
+          setUsageNote("Session import cancelled.");
+          return;
+        }
+        policy = choice;
+      } else {
+        const ok = await ask(
+          `Import ${preview.entries.length} session file(s) (${formatSize(preview.totalBytes)}) into /data?${blockedText}`,
+          { confirm: "Import Session", cancel: "Cancel" },
+        );
+        if (!ok) {
+          setUsageNote("Session import cancelled.");
+          return;
+        }
+      }
+      const res = await importSessionBundleZip(workspace, bytes, {
+        conflictPolicy: policy,
+        expectedPreview: preview,
+      });
+      const pins = [...new Set(res.pinnedContainers.map((p) => p.container))];
+      const msg = `Imported ${res.written.length} file(s)${res.skipped.length ? `, skipped ${res.skipped.length}` : ""}${res.blocked.length ? `, blocked ${res.blocked.length}` : ""}${pins.length ? ` · pins: ${pins.join(", ")}` : ""}.`;
+      setUsageNote(msg);
+      appendLog(`\n${msg}\n`);
+      if (usageDetails?.open) await refreshUsage();
+    })()
+      .catch((err) => {
+        const msg = `Session import failed: ${errorText(err)}`;
+        setUsageNote(msg);
+        appendLog(`\n${msg}\n`);
+      })
+      .finally(() => {
+        if (importSessionBtn) importSessionBtn.disabled = false;
+      });
+  });
+
+  async function renderDesktopOfflineReadiness(): Promise<void> {
+    if (!offlinePanelEl || !offlineListEl) return;
+    const [{ inspectOfflineReadiness }, { repository }] = await Promise.all([
+      import("./storage/offline-readiness.ts"),
+      import("./repository.ts"),
+    ]);
+    const report = await inspectOfflineReadiness({ workspace, opfs, repository });
+    if (disposed) return;
+    offlinePanelEl.hidden = false;
+    offlineListEl.replaceChildren();
+    const head = document.createElement("div");
+    head.className = "muted";
+    head.textContent = `Offline readiness: ${report.overall.toUpperCase()} (${report.tutorialsInstalled}/${report.tutorialsTotal} tutorials · ${report.savedContainers} saved .simg)`;
+    offlineListEl.append(head);
+    for (const check of report.checks) {
+      const row = document.createElement("div");
+      row.className = "desktop-usage-row";
+      row.dataset.testid = `desktop-offline-${check.id}`;
+      const badge = check.status === "ready" ? "✓" : check.status === "partial" ? "◐" : "○";
+      row.textContent = `${badge} ${check.label}: ${check.detail}`;
+      offlineListEl.append(row);
+    }
+  }
+
+  offlineReadinessBtn?.addEventListener("click", () => {
+    offlineReadinessBtn.disabled = true;
+    void renderDesktopOfflineReadiness()
+      .catch((err) => setUsageNote(`Offline readiness check failed: ${errorText(err)}`))
+      .finally(() => {
+        offlineReadinessBtn.disabled = false;
+      });
+  });
+
+  prepareOfflineBtn?.addEventListener("click", () => {
+    if (isDataMountFailed()) {
+      setUsageNote("Guest /data mount is unavailable — restart desktop first.");
+      return;
+    }
+    if (opfs.isReadOnly()) {
+      setUsageNote("Tab is read-only — reload to take the /data write lock before preparing offline tutorials.");
+      return;
+    }
+    prepareOfflineBtn.disabled = true;
+    void (async () => {
+      const [{ prepareOfflineWorkspace }, { repository }] = await Promise.all([
+        import("./storage/offline-readiness.ts"),
+        import("./repository.ts"),
+      ]);
+      const res = await prepareOfflineWorkspace({ workspace, opfs, repository });
+      await renderDesktopOfflineReadiness();
+      if (usageDetails?.open) await refreshUsage();
+      const msg = `Offline workshop prepared: installed ${res.installedPaths.length} tutorial(s)${res.skippedCount ? `, kept ${res.skippedCount} existing` : ""}${res.storagePersisted ? " · persistent storage granted" : ""}.`;
+      setUsageNote(msg);
+      appendLog(`\n${msg}\n`);
+    })()
+      .catch((err) => setUsageNote(`Offline prep failed: ${errorText(err)}`))
+      .finally(() => {
+        prepareOfflineBtn.disabled = false;
+      });
   });
 
   syncPersistUi();

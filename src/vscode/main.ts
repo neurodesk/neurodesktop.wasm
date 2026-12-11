@@ -1,9 +1,4 @@
-import { Workspace } from "../app/files.ts";
 import { installPreloadRecovery } from "../preload-recovery.ts";
-import { LazyLocalMounts } from "../storage/local-mounts-lazy.ts";
-import { LocalMemoryFs } from "../storage/memory-fs.ts";
-import { OpfsPersistence } from "../storage/opfs.ts";
-import type { VsCodeShellContext } from "./shell-context.ts";
 
 installPreloadRecovery();
 
@@ -30,38 +25,15 @@ function showSplashFailure(error: unknown): void {
   }
 }
 
-const workspace = new Workspace(new LocalMemoryFs());
-const localMounts = new LazyLocalMounts({ workspace });
-const notices: VsCodeShellContext["notices"] = {};
-const onPersistStateChange: VsCodeShellContext["onPersistStateChange"] = {
-  current: () => {},
-};
+// Fetch the deferred OPFS/workspace bootstrap and the Monaco/VS Code workbench
+// in parallel so `vscode.html`'s initial JS stays an instant first-paint shell.
+const bootPromise = import("./vscode-boot.ts").then(({ bootVsCodeShellContext }) =>
+  bootVsCodeShellContext({ removeSplash }),
+);
+const workbenchPromise = import("./workbench-main.ts");
 
-const opfs = new OpfsPersistence(workspace, {
-  onError: (msg) => {
-    if (notices.sink) notices.sink(msg);
-    else notices.pending = msg;
-  },
-  onStateChange: () => onPersistStateChange.current(),
-});
-
-// Probe IndexedDB and restore OPFS /data in parallel with downloading the deferred
-// Monaco/VS Code workbench chunk, keeping strict OPFS -> localMounts.restore ordering.
-localMounts.prewarm();
-const restored = opfs.initOnStartup().then(() => localMounts.restore().catch(() => {}));
-const workbenchModule = import("./workbench-main.ts");
-
-const ctx: VsCodeShellContext = {
-  workspace,
-  localMounts,
-  opfs,
-  notices,
-  onPersistStateChange,
-  removeSplash,
-};
-
-void Promise.all([restored, workbenchModule])
-  .then(([, { startVsCode }]) => startVsCode(ctx))
+void Promise.all([bootPromise, workbenchPromise])
+  .then(([ctx, { startVsCode }]) => startVsCode(ctx))
   .catch((error) => {
     showSplashFailure(error);
   });

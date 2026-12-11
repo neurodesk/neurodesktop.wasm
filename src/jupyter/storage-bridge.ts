@@ -228,3 +228,29 @@ export async function removeArchive(
   const lib = await ctx.getArchiveLibrary();
   return lib.removeBuild(build);
 }
+
+export async function offlineReadiness(ctx: StorageBridgeContext) {
+  const { inspectOfflineReadiness } = await import("../storage/offline-readiness.ts");
+  return inspectOfflineReadiness({
+    workspace: ctx.workspace,
+    opfs: ctx.opfs,
+    repository,
+    activeCache: ctx.getActiveDiskCache(),
+    listSavedArchives: () => ctx.getArchiveLibrary().then((lib) => lib.listSaved()).catch(() => []),
+  });
+}
+
+export async function prepareOfflineWorkspace(ctx: StorageBridgeContext) {
+  const { prepareOfflineWorkspace: prepare } = await import("../storage/offline-readiness.ts");
+  const res = await prepare({
+    workspace: ctx.workspace,
+    opfs: ctx.opfs,
+    repository,
+    activeCache: ctx.getActiveDiskCache(),
+    listSavedArchives: () => ctx.getArchiveLibrary().then((lib) => lib.listSaved()).catch(() => []),
+  });
+  for (const p of res.installedPaths) {
+    ctx.dirMtimes.delete(p);
+  }
+  return res;
+}

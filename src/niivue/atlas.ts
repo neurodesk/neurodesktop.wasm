@@ -63,6 +63,8 @@ export interface NiivueSceneBookmark {
   schemaVersion: 1;
   sliceType?: "axial" | "coronal" | "sagittal" | "multiplanar" | "render";
   crosshairMM?: [number, number, number];
+  /** Optional 3D clip plane `[depth, azimuth, elevation]` (depth in [-1.5, 1.5], azimuth in [-360, 360], elevation in [-90, 90]). */
+  clipPlane?: [number, number, number];
   frame4D?: number;
   volumes: SceneBookmarkLayer[];
   meshes?: SceneBookmarkMesh[];
@@ -863,6 +865,22 @@ export function parseAndValidateSceneBookmark(rawJson: string): NiivueSceneBookm
     });
   }
 
+  let clipPlane: [number, number, number] | undefined;
+  if (obj.clipPlane !== undefined) {
+    if (
+      !Array.isArray(obj.clipPlane) ||
+      obj.clipPlane.length !== 3 ||
+      !obj.clipPlane.every((n) => typeof n === "number" && Number.isFinite(n))
+    ) {
+      throw new Error("clipPlane must be a [depth, azimuth, elevation] tuple of finite numbers.");
+    }
+    const [depth, azi, elev] = obj.clipPlane as [number, number, number];
+    if (depth < -1.5 || depth > 1.5 || azi < -360 || azi > 360 || elev < -90 || elev > 90) {
+      throw new Error("clipPlane values out of range (depth [-1.5,1.5], azimuth [-360,360], elevation [-90,90]).");
+    }
+    clipPlane = [depth, azi, elev];
+  }
+
   const atlasPath = obj.atlasPath !== undefined ? validateWorkspaceRelativePath(obj.atlasPath, "atlasPath") : undefined;
   const atlasLutPath = obj.atlasLutPath !== undefined ? validateWorkspaceRelativePath(obj.atlasLutPath, "atlasLutPath") : undefined;
 
@@ -870,6 +888,7 @@ export function parseAndValidateSceneBookmark(rawJson: string): NiivueSceneBookm
     schemaVersion: SCENE_BOOKMARK_SCHEMA_VERSION,
     sliceType,
     crosshairMM,
+    clipPlane,
     frame4D,
     volumes,
     meshes,
