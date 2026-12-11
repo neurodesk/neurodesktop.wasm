@@ -1694,8 +1694,19 @@ test("Track 1: installZeroEgressFactoryGuard filters runtime tools and binds app
     );
   }
   new LocalChatPrivacyStore(prunedRepubStorage).markRemoteMessages(["w2-prune"]);
-  // Original still-open tab now writes a brand-new remote message: MUST NOT republish m-pruned-old-rem!
-  openRemoteWriter.markRemoteMessages(["m-brand-new-rem"]);
+  // Original still-open tab now writes a brand-new remote message: MUST NOT admit or republish m-pruned-old-rem!
+  assert.equal(
+    openRemoteWriter.isMessageLocalOnly("c", { id: "m-pruned-old-rem" }, () => false),
+    true,
+    "Open tab itself must clear sessionRemoteMsgSet when its shard is pruned",
+  );
+  // Attempting to re-mark the pruned ID remote must ALSO be ignored (both in-memory and on disk)!
+  openRemoteWriter.markRemoteMessages(["m-pruned-old-rem", "m-brand-new-rem"]);
+  assert.equal(
+    openRemoteWriter.isMessageLocalOnly("c", { id: "m-pruned-old-rem" }, () => false),
+    true,
+    "Re-marking a pruned ID remote must not restore it in the open tab",
+  );
   const afterDoublePrune = new LocalChatPrivacyStore(prunedRepubStorage);
   assert.equal(
     afterDoublePrune.isMessageLocalOnly("c", { id: "m-pruned-old-rem" }, () => false),
@@ -1769,6 +1780,153 @@ test("Track 1: installZeroEgressFactoryGuard filters runtime tools and binds app
   releaseActiveRemoteStream();
   await actRemoteP;
   assert.equal(activeRemoteCompleted, true, "Unrelated active remote stream must finish cleanly");
+
+  // Round 14 (Sol P2 #2): Two personas sharing a manager via implicit fallback — Persona A's pending
+  // remote turn MUST NOT claim Persona B's local prompt when bodies differ!
+  let sharedMgrForwarded: unknown = undefined;
+  let releasePersonaARemote!: () => void;
+  let releasePersonaBLocal!: () => void;
+  const sharedMgr: GuardableAgentManager = {
+    activeProvider: "openai-id",
+    _settingsModel: r6Mgr._settingsModel,
+    _agentConfig: { model: fakeRemoteModel, providerInfo: { id: "openai" }, tools: {} },
+    _buildRuntimeTools: (o) => ({ ...(o.functionTools ?? {}) }),
+    _rebuildAgent() {},
+    async generateResponse(msg) {
+      sharedMgrForwarded = msg;
+    },
+  };
+  installZeroEgressFactoryGuard(
+    { _agentManagers: [sharedMgr], createAgent: () => sharedMgr },
+    { getLocalTool: () => localPinTool },
+  );
+  const sharedStore = new LocalChatPrivacyStore(makeWebStorage());
+  const personaA: GuardablePersona = {
+    model: { name: "shared-a.chat", messages: [] },
+    _agent: sharedMgr,
+    _settingsModel: r6Mgr._settingsModel,
+    async _respond(_id, body) {
+      await new Promise<void>((r) => { releasePersonaARemote = r; });
+      await sharedMgr.generateResponse!(body); // implicit closure call
+    },
+  };
+  const personaB: GuardablePersona = {
+    model: { name: "shared-b.chat", messages: [] },
+    _agent: sharedMgr,
+    _settingsModel: r6Mgr._settingsModel,
+    async _respond(_id, body) {
+      await new Promise<void>((r) => { releasePersonaBLocal = r; });
+      await sharedMgr.generateResponse!(body); // implicit closure call
+    },
+  };
+  installZeroEgressPersonaGuard(personaA, sharedStore);
+  installZeroEgressPersonaGuard(personaB, sharedStore);
+  const pARemote = personaA._respond!("m-sh-a", "Remote question A", undefined, "openai-id");
+  const pBLocal = personaB._respond!("m-sh-b", "Local PHI B", undefined, "local-id");
+  // Release Persona B's local prompt while Persona A's remote turn is STILL pending on the same manager:
+  releasePersonaBLocal();
+  await pBLocal;
+  assert.equal(
+    sharedMgrForwarded,
+    undefined,
+    "Persona A's pending remote turn must NOT steal Persona B's local prompt and forward it remotely",
+  );
+  releasePersonaARemote();
+  await pARemote;
+  assert.equal(sharedMgrForwarded, "Remote question A", "Persona A's own remote turn still runs cleanly");
+
+  // Round 14 (Sol P2 #3): A remote stream emitting its first `message_start` AFTER the manager rebuilds
+  // `_agentConfig` for a local provider MUST still attribute its reply as remote (stream's own provider)!
+  const midRebuildMap = new Map<string, string>();
+  const midRebuildStorage = {
+    get length() { return midRebuildMap.size; },
+    key(index: number) { return [...midRebuildMap.keys()][index] ?? null; },
+    getItem(k: string) { return midRebuildMap.get(k) ?? null; },
+    setItem(k: string, v: string) { midRebuildMap.set(k, v); },
+    removeItem(k: string) { midRebuildMap.delete(k); },
+  };
+  const midRebuildMsgs: Array<{ id: string; body: string; sender: { bot: boolean } }> = [
+    { id: "m-mr-remote-prompt", body: "Public BIDS question", sender: { bot: false } },
+  ];
+  const midRebuildListeners: Array<(ev: { type: string; data?: unknown }) => void> = [];
+  let midRebuildReplyPromise: Promise<void> | undefined;
+  const midRebuildMgr: GuardableAgentManager = {
+    activeProvider: "openai-id",
+    _settingsModel: r6Mgr._settingsModel,
+    _agentConfig: { model: fakeRemoteModel, providerInfo: { id: "openai" }, tools: {} },
+    _agentEvent: { emit(ev) { for (const fn of midRebuildListeners) fn(ev); } },
+    _agent: {
+      async stream() {
+        return {
+          stream: (async function* () {
+            // Rebuild manager to Local BEFORE the remote stream yields its first text-delta!
+            midRebuildMgr.activeProvider = "local-id";
+            midRebuildMgr._agentConfig = { model: realLocalModel, providerInfo: { id: BROWSER_LOCAL_PROVIDER_ID }, tools: {} };
+            midRebuildMgr._rebuildAgent!();
+            yield { type: "text-delta", text: "Remote answer" };
+          })(),
+        };
+      },
+    },
+    _buildRuntimeTools: (o) => ({ ...(o.functionTools ?? {}) }),
+    _rebuildAgent() {},
+    async generateResponse() {
+      const res = (await this._agent!.stream!({ messages: [{ role: "user", content: "Public BIDS question" }] })) as {
+        stream: AsyncIterable<{ type: string }>;
+      };
+      for await (const part of res.stream) {
+        if (part.type === "text-delta") {
+          this._agentEvent!.emit!({ type: "message_start", data: { messageId: "ev-remote-after-local-rebuild" } });
+        }
+      }
+    },
+  };
+  installZeroEgressFactoryGuard(
+    { _agentManagers: [midRebuildMgr], createAgent: () => midRebuildMgr },
+    { getLocalTool: () => localPinTool },
+  );
+  const midRebuildStore = new LocalChatPrivacyStore(midRebuildStorage);
+  const midRebuildModel = {
+    name: "mid-rebuild.chat",
+    messages: midRebuildMsgs,
+    async sendMessage() {
+      midRebuildMsgs.push({ id: "chat-remote-after-local-rebuild", body: "Remote answer", sender: { bot: true } });
+      return "chat-remote-after-local-rebuild";
+    },
+  };
+  const midRebuildPersona: GuardablePersona = {
+    model: midRebuildModel,
+    _model: midRebuildModel,
+    _agent: midRebuildMgr,
+    _settingsModel: r6Mgr._settingsModel,
+    async _handleMessageStart() {
+      await this._model!.sendMessage!({ body: "" });
+    },
+    async _respond(_id, body) {
+      await this._agent!.generateResponse!(body);
+      await midRebuildReplyPromise;
+    },
+  };
+  installZeroEgressPersonaGuard(midRebuildPersona, midRebuildStore);
+  midRebuildListeners.push((ev) => {
+    if (ev.type === "message_start") {
+      midRebuildReplyPromise = Promise.resolve(
+        midRebuildPersona._handleMessageStart!(ev as { type: string; data: { messageId: string } }),
+      );
+    }
+  });
+  await midRebuildPersona._respond!("m-mr-remote-prompt", "Public BIDS question", undefined, "openai-id");
+  const midRebuildReload = new LocalChatPrivacyStore(midRebuildStorage);
+  assert.equal(
+    midRebuildReload.isMessageLocalOnly("mid-rebuild.chat", { id: "chat-remote-after-local-rebuild" }, () => false),
+    false,
+    "Remote stream emitting message_start after manager rebuilds for local must still classify reply as remote",
+  );
+  assert.equal(
+    midRebuildReload.isMessageLocalOnly("mid-rebuild.chat", { id: "m-mr-remote-prompt" }, () => false),
+    false,
+    "Remote prompt whose stream ran strictly remotely must remain remote-eligible",
+  );
 });
 
 test("Track 1: allowedLocalToolNames excludes remote HTTP MCP tools from prompt and execution", async () => {

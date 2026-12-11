@@ -1359,7 +1359,7 @@ interface LocalTurnGuardContext {
 interface ManagerPrivacyBridge {
   markLocalTainted: () => void;
   runWithTrustedRemoteHistory: <T>(fn: () => Promise<T>) => Promise<T>;
-  registerImplicitTurnResolver: (resolver: (message: unknown) => LocalTurnGuardContext | undefined) => void;
+  registerImplicitTurnCandidates: (getCandidates: () => readonly LocalTurnGuardContext[]) => void;
   generateResponseForTurn: (turn: LocalTurnGuardContext, message: unknown) => Promise<unknown>;
   hasEventOriginTracking: () => boolean;
   getEventOrigin: (eventKey: string) => boolean | undefined;
@@ -1371,9 +1371,47 @@ const personaUnguardedTurnState = new WeakMap<
   object,
   {
     pendingTurn: LocalTurnGuardContext | undefined;
-    resolveImplicitTurn?: (message: unknown) => LocalTurnGuardContext | undefined;
+    candidatePools: Array<() => readonly LocalTurnGuardContext[]>;
   }
 >();
+
+function messageMatchesTurnBody(message: unknown, body: string): boolean {
+  if (!body) return false;
+  if (typeof message === "string") return message === body;
+  if (Array.isArray(message)) {
+    return message.some(
+      (part) => part && typeof part === "object" && (part as { text?: unknown }).text === body,
+    );
+  }
+  if (message && typeof message === "object") {
+    const m = message as { body?: unknown; text?: unknown; content?: unknown };
+    if (m.body === body || m.text === body || m.content === body) return true;
+  }
+  return false;
+}
+
+function resolveImplicitTurnFromPools(
+  pools: ReadonlyArray<() => readonly LocalTurnGuardContext[]>,
+  message: unknown,
+): LocalTurnGuardContext | undefined {
+  const allCandidates: LocalTurnGuardContext[] = [];
+  for (const getPool of pools) {
+    for (const t of getPool()) {
+      if (!t.usedProxy && !t.generationStarted) {
+        allCandidates.push(t);
+      }
+    }
+  }
+  if (allCandidates.length === 0) return undefined;
+  const bodyMatches = allCandidates.filter((t) => messageMatchesTurnBody(message, t.body));
+  if (bodyMatches.length === 1) return bodyMatches[0];
+  if (bodyMatches.length > 1) {
+    return bodyMatches.find((t) => t.startedLocal) ?? bodyMatches[0];
+  }
+  if (allCandidates.length === 1) return allCandidates[0];
+  // Ambiguous multi-persona fallback with no body match: fail closed toward any pending local turn.
+  return allCandidates.find((t) => t.startedLocal) ?? allCandidates[0];
+}
 const guardedAgentFactories = new WeakMap<object, ZeroEgressFactoryGuardHandle>();
 const guardedPersonas = new WeakSet<object>();
 const guardedPersonaRegistries = new WeakSet<object>();
@@ -1516,6 +1554,8 @@ export class LocalChatPrivacyStore {
   private readonly sessionLocalChatSet = new Set<string>();
   private readonly sessionLocalMsgSet = new Set<string>();
   private readonly sessionRemoteMsgSet = new Set<string>();
+  // IDs whose persisted session shard was pruned/cleared from disk: never admitted or re-marked remote.
+  private readonly prunedRemoteMsgSet = new Set<string>();
 
   private readonly boundSnapshot: LocalChatPrivacySnapshot = {
     isLocalChat: (chatKey) =>
@@ -1639,6 +1679,22 @@ export class LocalChatPrivacyStore {
     return { updatedAt, revokedRemoteIds };
   }
 
+  private clearPrunedRemotePermissions(keepIds?: ReadonlySet<string>): void {
+    for (const id of this.ownState.remoteMessageIds) {
+      if (keepIds?.has(id)) continue;
+      this.sessionRemoteMsgSet.delete(id);
+      this.prunedRemoteMsgSet.add(id);
+    }
+    for (const id of [...this.sessionRemoteMsgSet]) {
+      if (keepIds?.has(id)) continue;
+      this.sessionRemoteMsgSet.delete(id);
+      this.prunedRemoteMsgSet.add(id);
+    }
+    this.ownState.remoteMessageIds = keepIds
+      ? this.ownState.remoteMessageIds.filter((id) => keepIds.has(id))
+      : [];
+  }
+
   private failClosedDiskRead(): void {
     this.diskRemoteMsgSet = new Set();
     this.lastShardRaws = new Map();
@@ -1729,9 +1785,9 @@ export class LocalChatPrivacyStore {
       this.lastShardSnapshotInitialized = true;
       if (this.hasOwnShardWrites && !currentRaws.has(this.shardKey)) {
         // Our session shard was pruned or cleared from disk while this tab remained open:
-        // drop historical `ownState.remoteMessageIds` so this tab can never republish pruned
-        // remote permissions that a newer tab may have since revoked and pruned.
-        this.ownState.remoteMessageIds = [];
+        // drop historical `ownState.remoteMessageIds` AND `sessionRemoteMsgSet` (and remember them
+        // in `prunedRemoteMsgSet`) so this tab neither admits nor republishes pruned permissions.
+        this.clearPrunedRemotePermissions();
       }
       return;
     }
@@ -1930,13 +1986,12 @@ export class LocalChatPrivacyStore {
 
   private persistOwnShards(newlyAddedRemoteIds?: readonly string[]): void {
     if (!this.storage) return;
-    // If our session shard disappeared from disk between refresh and write, keep ONLY newly-added
-    // remote IDs from this call so pruned historical remote permissions are never republished!
-    if (this.hasOwnShardWrites && this.ownState.remoteMessageIds.length > 0) {
+    // If our session shard disappeared from disk between refresh and write, clear all pruned
+    // remote permissions (keeping ONLY newly-added remote IDs from this call)!
+    if (this.hasOwnShardWrites && (this.ownState.remoteMessageIds.length > 0 || this.sessionRemoteMsgSet.size > 0)) {
       try {
         if (this.storage.getItem(this.shardKey) === null) {
-          const keep = new Set(newlyAddedRemoteIds ?? []);
-          this.ownState.remoteMessageIds = this.ownState.remoteMessageIds.filter((id) => keep.has(id));
+          this.clearPrunedRemotePermissions(new Set(newlyAddedRemoteIds ?? []));
         }
       } catch {
         this.failClosedDiskRead();
@@ -2122,6 +2177,10 @@ export class LocalChatPrivacyStore {
     const eligible: string[] = [];
     for (const id of messageIds) {
       if (!id) continue;
+      if (this.prunedRemoteMsgSet.has(id)) {
+        this.sessionRemoteMsgSet.delete(id);
+        continue;
+      }
       if (this.sessionLocalMsgSet.has(id) || this.diskLocalMsgSet.has(id) || this.ownRevokedIds.includes(id)) {
         this.sessionRemoteMsgSet.delete(id);
         this.sessionLocalMsgSet.add(id);
@@ -2260,8 +2319,9 @@ export function installZeroEgressAgentManagerGuard(
   let localHistoryTainted = false;
   let trustedRemoteHistoryDepth = 0;
   let pendingExplicitTurn: LocalTurnGuardContext | undefined;
-  const implicitTurnResolvers: Array<(message: unknown) => LocalTurnGuardContext | undefined> = [];
+  const implicitTurnCandidatePools: Array<() => readonly LocalTurnGuardContext[]> = [];
   const activeGenerateTurns: LocalTurnGuardContext[] = [];
+  let lastYieldedStreamIsLocal: boolean | undefined = undefined;
   const eventOrigins = new Map<string, boolean>();
   const recordEventOrigin = (key: string, isLocal: boolean): void => {
     const prev = eventOrigins.get(key);
@@ -2362,10 +2422,15 @@ export function installZeroEgressAgentManagerGuard(
       this: typeof agentEventEmitter,
       event: { type: string; data?: unknown },
     ) {
+      // Prefer the exact `agentSnapshot.isLocalModel` of the stream that yielded the event-triggering
+      // part so rebuilding `_agentConfig` for a local provider mid-stream cannot misclassify an active
+      // remote stream's reply as local-only!
       const originIsLocal =
-        activeTurnStartedLocal ||
-        activeGenerateTurns.some((t) => t.startedLocal || t.touchedLocal) ||
-        isCurrentAgentStrictlyLocal();
+        lastYieldedStreamIsLocal !== undefined
+          ? lastYieldedStreamIsLocal
+          : activeTurnStartedLocal ||
+            activeGenerateTurns.some((t) => t.startedLocal || t.touchedLocal) ||
+            isCurrentAgentStrictlyLocal();
       const data = event?.data as { messageId?: unknown; callId?: unknown } | undefined;
       if (event?.type === "message_start" && typeof data?.messageId === "string" && data.messageId) {
         recordEventOrigin(`msg:${data.messageId}`, originIsLocal);
@@ -2393,9 +2458,9 @@ export function installZeroEgressAgentManagerGuard(
         trustedRemoteHistoryDepth -= 1;
       }
     },
-    registerImplicitTurnResolver: (resolver) => {
-      if (!implicitTurnResolvers.includes(resolver)) {
-        implicitTurnResolvers.push(resolver);
+    registerImplicitTurnCandidates: (getCandidates) => {
+      if (!implicitTurnCandidatePools.includes(getCandidates)) {
+        implicitTurnCandidatePools.push(getCandidates);
       }
     },
     generateResponseForTurn: async (turn, message) => {
@@ -2547,46 +2612,53 @@ export function installZeroEgressAgentManagerGuard(
           const rawIterable = rawStream as AsyncIterable<unknown>;
           const interceptedIterable: AsyncIterable<unknown> = {
             async *[Symbol.asyncIterator]() {
-              for await (const part of rawIterable) {
-                if (part && typeof part === "object") {
-                  const p = part as {
-                    type?: string;
-                    approvalId?: string;
-                    toolCallId?: string;
-                    toolCall?: { toolCallId?: string; toolName?: string };
-                  };
-                  if (p.type === "tool-approval-request") {
-                    const toolName = p.toolCall?.toolName;
-                    const toolCallId = p.toolCall?.toolCallId;
-                    const approvalId = p.approvalId;
-                    if (typeof toolName === "string") {
-                      const binding: ApprovalBinding = {
-                        toolCallId,
-                        toolName,
-                        toolImpl: agentSnapshot.tools[toolName],
-                        providerId: agentSnapshot.providerId,
-                        isLocalModel: agentSnapshot.isLocalModel,
-                      };
-                      if (typeof approvalId === "string") {
-                        approvalIdBindings.set(approvalId, binding);
+              try {
+                for await (const part of rawIterable) {
+                  if (part && typeof part === "object") {
+                    const p = part as {
+                      type?: string;
+                      approvalId?: string;
+                      toolCallId?: string;
+                      toolCall?: { toolCallId?: string; toolName?: string };
+                    };
+                    if (p.type === "tool-approval-request") {
+                      const toolName = p.toolCall?.toolName;
+                      const toolCallId = p.toolCall?.toolCallId;
+                      const approvalId = p.approvalId;
+                      if (typeof toolName === "string") {
+                        const binding: ApprovalBinding = {
+                          toolCallId,
+                          toolName,
+                          toolImpl: agentSnapshot.tools[toolName],
+                          providerId: agentSnapshot.providerId,
+                          isLocalModel: agentSnapshot.isLocalModel,
+                        };
+                        if (typeof approvalId === "string") {
+                          approvalIdBindings.set(approvalId, binding);
+                        }
+                        if (typeof toolCallId === "string") {
+                          toolCallBindings.set(toolCallId, binding);
+                        }
                       }
-                      if (typeof toolCallId === "string") {
-                        toolCallBindings.set(toolCallId, binding);
-                      }
-                    }
-                  } else if (
-                    (p.type === "tool-result" || p.type === "tool-error" || p.type === "tool-output-denied") &&
-                    typeof p.toolCallId === "string"
-                  ) {
-                    toolCallBindings.delete(p.toolCallId);
-                    for (const [aid, b] of approvalIdBindings.entries()) {
-                      if (b.toolCallId === p.toolCallId) {
-                        approvalIdBindings.delete(aid);
+                    } else if (
+                      (p.type === "tool-result" || p.type === "tool-error" || p.type === "tool-output-denied") &&
+                      typeof p.toolCallId === "string"
+                    ) {
+                      toolCallBindings.delete(p.toolCallId);
+                      for (const [aid, b] of approvalIdBindings.entries()) {
+                        if (b.toolCallId === p.toolCallId) {
+                          approvalIdBindings.delete(aid);
+                        }
                       }
                     }
                   }
+                  lastYieldedStreamIsLocal = agentSnapshot.isLocalModel;
+                  yield part;
                 }
-                yield part;
+              } finally {
+                if (lastYieldedStreamIsLocal === agentSnapshot.isLocalModel) {
+                  lastYieldedStreamIsLocal = undefined;
+                }
               }
             },
           };
@@ -2725,13 +2797,7 @@ export function installZeroEgressAgentManagerGuard(
         pendingExplicitTurn = undefined;
       }
       if (!turn) {
-        for (const resolver of implicitTurnResolvers) {
-          const resolved = resolver(message);
-          if (resolved) {
-            turn = resolved;
-            break;
-          }
-        }
+        turn = resolveImplicitTurnFromPools(implicitTurnCandidatePools, message);
       }
       // If THIS individual Persona._respond turn started under a local provider/agent and the
       // provider switched away during pre-generateResponse awaits (_syncHistory / processAttachments),
@@ -2774,13 +2840,8 @@ export function installZeroEgressAgentManagerGuard(
       try {
         return await origGenerateResponse.call(this, message);
       } finally {
-        const endSnap = captureCurrentSnapshot();
         const endedAsLocal =
-          startedAsLocal ||
-          activeTurnStartedLocal ||
-          activeTurnAbortedForProviderSwitch ||
-          endSnap.isLocalModel ||
-          endSnap.providerId === BROWSER_LOCAL_PROVIDER_ID;
+          startedAsLocal || activeTurnStartedLocal || activeTurnAbortedForProviderSwitch;
         if (turn) {
           if (endedAsLocal) {
             turn.touchedLocal = true;
@@ -2790,6 +2851,7 @@ export function installZeroEgressAgentManagerGuard(
           turn.onGenerationEnd?.();
         }
         if (turnDepth === 1) {
+          lastYieldedStreamIsLocal = undefined;
           tagHistoryEntries(endedAsLocal);
         }
         turnDepth -= 1;
@@ -2832,11 +2894,6 @@ export function installZeroEgressAgentManagerGuard(
     wrapAgentStreamForApprovalBinding();
 
     const snap = captureCurrentSnapshot();
-    if (snap.isLocalModel) {
-      for (const t of activeGenerateTurns) {
-        t.touchedLocal = true;
-      }
-    }
     const localTurnSwitchedAway =
       (activeTurnStartedLocal || activeGenerateTurns.some((t) => t.startedLocal)) &&
       (!snap.isLocalModel || snap.modelProviderMismatch);
@@ -2998,40 +3055,18 @@ export function installZeroEgressPersonaGuard(
   const knownPromptIds = new Set<string>();
   const claimedBotIds = new Set<string>();
 
-  const messageMatchesBody = (message: unknown, body: string): boolean => {
-    if (!body) return false;
-    if (typeof message === "string") return message === body;
-    if (Array.isArray(message)) {
-      return message.some(
-        (part) => part && typeof part === "object" && (part as { text?: unknown }).text === body,
-      );
-    }
-    if (message && typeof message === "object") {
-      const m = message as { body?: unknown; text?: unknown; content?: unknown };
-      if (m.body === body || m.text === body || m.content === body) return true;
-    }
-    return false;
-  };
-
-  const resolveImplicitTurn = (message: unknown): LocalTurnGuardContext | undefined => {
-    const candidates = [...activeTurns].filter((t) => !t.usedProxy && !t.generationStarted);
-    if (candidates.length === 0) return undefined;
-    const bodyMatches = candidates.filter((t) => messageMatchesBody(message, t.body));
-    if (bodyMatches.length === 1) return bodyMatches[0];
-    if (candidates.length === 1) return candidates[0];
-    return candidates.find((t) => t.startedLocal) ?? candidates[0];
-  };
+  const getActiveTurnCandidates = (): readonly LocalTurnGuardContext[] => [...activeTurns];
 
   const attachImplicitResolver = (mgr: GuardableAgentManager | undefined): void => {
     if (!mgr) return;
     const bridge = managerPrivacyBridges.get(mgr);
     if (bridge) {
-      bridge.registerImplicitTurnResolver(resolveImplicitTurn);
+      bridge.registerImplicitTurnCandidates(getActiveTurnCandidates);
       return;
     }
     let state = personaUnguardedTurnState.get(mgr);
     if (!state) {
-      state = { pendingTurn: undefined, resolveImplicitTurn };
+      state = { pendingTurn: undefined, candidatePools: [getActiveTurnCandidates] };
       personaUnguardedTurnState.set(mgr, state);
       const origMgrGenerate = mgr.generateResponse;
       if (typeof origMgrGenerate === "function") {
@@ -3040,7 +3075,8 @@ export function installZeroEgressPersonaGuard(
           this: GuardableAgentManager,
           message: unknown,
         ) {
-          const turn = capturedState.pendingTurn ?? capturedState.resolveImplicitTurn?.(message);
+          const turn =
+            capturedState.pendingTurn ?? resolveImplicitTurnFromPools(capturedState.candidatePools, message);
           if (capturedState.pendingTurn === turn) {
             capturedState.pendingTurn = undefined;
           }
@@ -3074,8 +3110,8 @@ export function installZeroEgressPersonaGuard(
           }
         };
       }
-    } else {
-      state.resolveImplicitTurn = resolveImplicitTurn;
+    } else if (!state.candidatePools.includes(getActiveTurnCandidates)) {
+      state.candidatePools.push(getActiveTurnCandidates);
     }
   };
 
@@ -3122,7 +3158,11 @@ export function installZeroEgressPersonaGuard(
       // Fail closed if the manager tracks events but this event ID was never recorded as remote.
       return origin !== false;
     }
-    return isLocalProviderConfigId(mgr?.activeProvider) || isAgentStrictlyLocal(mgr);
+    return (
+      [...activeTurns].some((t) => t.startedLocal || t.touchedLocal) ||
+      isLocalProviderConfigId(mgr?.activeProvider) ||
+      isAgentStrictlyLocal(mgr)
+    );
   };
 
   const recordAttributedBotMessage = (
@@ -3192,8 +3232,10 @@ export function installZeroEgressPersonaGuard(
         capturedId = id;
       });
       const res = await origHandleMessageStart.call(proxied, event);
-      const streamedId = eventMsgId ? this._streamingMessage?.get?.(eventMsgId)?.id : undefined;
-      recordAttributedBotMessage(capturedId ?? streamedId, originIsLocal, true);
+      if (!capturedId) {
+        const streamedId = eventMsgId ? this._streamingMessage?.get?.(eventMsgId)?.id : undefined;
+        recordAttributedBotMessage(streamedId, originIsLocal, true);
+      }
       return res;
     };
   }
