@@ -1309,15 +1309,20 @@ export interface GuardableChatMessage {
   metadata?: { model?: { id?: string } };
 }
 
+export interface GuardableChatModel {
+  id?: string;
+  name?: string;
+  ready?: Promise<unknown>;
+  messages?: readonly GuardableChatMessage[];
+  sendMessage?: (...args: unknown[]) => Promise<string | null | undefined> | string | null | undefined;
+}
+
 export interface GuardablePersona {
-  model?: {
-    id?: string;
-    name?: string;
-    ready?: Promise<unknown>;
-    messages?: readonly GuardableChatMessage[];
-  };
+  model?: GuardableChatModel;
+  _model?: GuardableChatModel;
   agentManager?: GuardableAgentManager;
   _agent?: GuardableAgentManager;
+  _streamingMessage?: Map<string, { id?: string }>;
   _settingsModel?: {
     getProvider?: (id?: string) => { id?: string; provider?: string } | null | undefined;
   };
@@ -1328,6 +1333,9 @@ export interface GuardablePersona {
     provider?: string,
   ) => Promise<void>;
   _rebuildHistory?: (messages?: readonly GuardableChatMessage[]) => Promise<void>;
+  _handleMessageStart?: (event: { type?: string; data?: { messageId?: string } }) => Promise<void> | void;
+  _handleToolCallStart?: (event: { type?: string; data?: { callId?: string } }) => Promise<void> | void;
+  _handleToolCallComplete?: (event: { type?: string; data?: { callId?: string } }) => Promise<void> | void;
 }
 
 export interface GuardablePersonaRegistry {
@@ -1353,6 +1361,8 @@ interface ManagerPrivacyBridge {
   runWithTrustedRemoteHistory: <T>(fn: () => Promise<T>) => Promise<T>;
   registerImplicitTurnResolver: (resolver: (message: unknown) => LocalTurnGuardContext | undefined) => void;
   generateResponseForTurn: (turn: LocalTurnGuardContext, message: unknown) => Promise<unknown>;
+  hasEventOriginTracking: () => boolean;
+  getEventOrigin: (eventKey: string) => boolean | undefined;
 }
 
 const guardedAgentManagers = new WeakSet<object>();
@@ -1717,6 +1727,12 @@ export class LocalChatPrivacyStore {
       }
       this.lastShardRaws = currentRaws;
       this.lastShardSnapshotInitialized = true;
+      if (this.hasOwnShardWrites && !currentRaws.has(this.shardKey)) {
+        // Our session shard was pruned or cleared from disk while this tab remained open:
+        // drop historical `ownState.remoteMessageIds` so this tab can never republish pruned
+        // remote permissions that a newer tab may have since revoked and pruned.
+        this.ownState.remoteMessageIds = [];
+      }
       return;
     }
 
@@ -1912,8 +1928,21 @@ export class LocalChatPrivacyStore {
     }
   }
 
-  private persistOwnShards(): void {
+  private persistOwnShards(newlyAddedRemoteIds?: readonly string[]): void {
     if (!this.storage) return;
+    // If our session shard disappeared from disk between refresh and write, keep ONLY newly-added
+    // remote IDs from this call so pruned historical remote permissions are never republished!
+    if (this.hasOwnShardWrites && this.ownState.remoteMessageIds.length > 0) {
+      try {
+        if (this.storage.getItem(this.shardKey) === null) {
+          const keep = new Set(newlyAddedRemoteIds ?? []);
+          this.ownState.remoteMessageIds = this.ownState.remoteMessageIds.filter((id) => keep.has(id));
+        }
+      } catch {
+        this.failClosedDiskRead();
+        return;
+      }
+    }
     // Strip any IDs known local locally or on disk BEFORE serializing so an open tab can never
     // republish a stale remote permission from memory!
     this.scrubOwnRemoteIds();
@@ -2120,7 +2149,7 @@ export class LocalChatPrivacyStore {
       const needsRevokedWrite =
         this.ownRevokedIds.length > 0 && (!this.hasOwnRevokedWrites || !this.lastShardRaws.has(this.revokedKey));
       if (needsSessionWrite || needsRevokedWrite) {
-        this.persistOwnShards();
+        this.persistOwnShards(eligible);
       }
       return;
     }
@@ -2231,8 +2260,18 @@ export function installZeroEgressAgentManagerGuard(
   let localHistoryTainted = false;
   let trustedRemoteHistoryDepth = 0;
   let pendingExplicitTurn: LocalTurnGuardContext | undefined;
-  let implicitTurnResolver: ((message: unknown) => LocalTurnGuardContext | undefined) | undefined;
+  const implicitTurnResolvers: Array<(message: unknown) => LocalTurnGuardContext | undefined> = [];
   const activeGenerateTurns: LocalTurnGuardContext[] = [];
+  const eventOrigins = new Map<string, boolean>();
+  const recordEventOrigin = (key: string, isLocal: boolean): void => {
+    const prev = eventOrigins.get(key);
+    eventOrigins.set(key, prev === true || isLocal);
+    if (eventOrigins.size > 2000) {
+      const oldest = eventOrigins.keys().next().value;
+      if (oldest !== undefined) eventOrigins.delete(oldest);
+    }
+  };
+  let eventOriginTrackingActive = false;
   const localOriginMessages = new WeakSet<object>();
   const remoteOriginMessages = new WeakSet<object>();
   const pendingBindings = new Map<string, ApprovalBinding>();
@@ -2312,6 +2351,35 @@ export function installZeroEgressAgentManagerGuard(
     }
   };
 
+  // Wrap `_agentEvent.emit` synchronously so every `message_start` / `tool_call_start` / `tool_call_complete`
+  // event carries immutable originating-generation local/remote ownership, even when `Persona._handleMessageStart`
+  // finishes awaiting `_model.sendMessage` during a subsequent remote turn!
+  const agentEventEmitter = manager._agentEvent;
+  if (agentEventEmitter && typeof agentEventEmitter.emit === "function") {
+    eventOriginTrackingActive = true;
+    const origEmit = agentEventEmitter.emit;
+    agentEventEmitter.emit = function guardedAgentEventEmit(
+      this: typeof agentEventEmitter,
+      event: { type: string; data?: unknown },
+    ) {
+      const originIsLocal =
+        activeTurnStartedLocal ||
+        activeGenerateTurns.some((t) => t.startedLocal || t.touchedLocal) ||
+        isCurrentAgentStrictlyLocal();
+      const data = event?.data as { messageId?: unknown; callId?: unknown } | undefined;
+      if (event?.type === "message_start" && typeof data?.messageId === "string" && data.messageId) {
+        recordEventOrigin(`msg:${data.messageId}`, originIsLocal);
+      } else if (
+        (event?.type === "tool_call_start" || event?.type === "tool_call_complete") &&
+        typeof data?.callId === "string" &&
+        data.callId
+      ) {
+        recordEventOrigin(`tool:${data.callId}`, originIsLocal);
+      }
+      return origEmit.call(this, event);
+    };
+  }
+
   managerPrivacyBridges.set(manager, {
     markLocalTainted: () => {
       localHistoryTainted = true;
@@ -2326,7 +2394,9 @@ export function installZeroEgressAgentManagerGuard(
       }
     },
     registerImplicitTurnResolver: (resolver) => {
-      implicitTurnResolver = resolver;
+      if (!implicitTurnResolvers.includes(resolver)) {
+        implicitTurnResolvers.push(resolver);
+      }
     },
     generateResponseForTurn: async (turn, message) => {
       const prev = pendingExplicitTurn;
@@ -2339,6 +2409,8 @@ export function installZeroEgressAgentManagerGuard(
         }
       }
     },
+    hasEventOriginTracking: () => eventOriginTrackingActive,
+    getEventOrigin: (eventKey: string) => eventOrigins.get(eventKey),
   });
 
   const wrapAgentStreamForApprovalBinding = (): void => {
@@ -2648,23 +2720,29 @@ export function installZeroEgressAgentManagerGuard(
       this: GuardableAgentManager,
       message: unknown,
     ) {
-      const turn = pendingExplicitTurn ?? implicitTurnResolver?.(message);
+      let turn = pendingExplicitTurn;
       if (pendingExplicitTurn === turn) {
         pendingExplicitTurn = undefined;
       }
+      if (!turn) {
+        for (const resolver of implicitTurnResolvers) {
+          const resolved = resolver(message);
+          if (resolved) {
+            turn = resolved;
+            break;
+          }
+        }
+      }
       // If THIS individual Persona._respond turn started under a local provider/agent and the
       // provider switched away during pre-generateResponse awaits (_syncHistory / processAttachments),
-      // refuse to forward this local prompt and its attachments to a remote provider without
-      // interfering with other concurrent remote turns!
+      // refuse to forward this local prompt and its attachments to a remote provider WITHOUT calling
+      // manager-wide `stopStreaming()` (which would abort an unrelated active remote stream)!
       const entrySnap = captureCurrentSnapshot();
       if (turn?.startedLocal && (!entrySnap.isLocalModel || entrySnap.modelProviderMismatch)) {
         turn.generationBlocked = true;
         turn.touchedLocal = true;
         localHistoryTainted = true;
         const reason = "Switched provider before a Neurodesk Local zero-egress prompt started.";
-        if (typeof this.stopStreaming === "function") {
-          this.stopStreaming(reason);
-        }
         this._agentEvent?.emit?.({ type: "error", data: { error: new Error(reason) } });
         return;
       }
@@ -2887,7 +2965,11 @@ export function installZeroEgressPersonaGuard(
   if (guardedPersonas.has(persona)) return true;
   guardedPersonas.add(persona);
 
-  const getChatKey = (): string | undefined => persona.model?.name || persona.model?.id || undefined;
+  const getModel = (): GuardableChatModel | undefined => persona._model ?? persona.model;
+  const getChatKey = (): string | undefined => {
+    const m = getModel();
+    return m?.name || m?.id || undefined;
+  };
   const getAgent = (): GuardableAgentManager | undefined => persona.agentManager ?? persona._agent;
   const isLocalProviderConfigId = (configId: string | undefined): boolean => {
     if (!configId) return false;
@@ -2970,7 +3052,6 @@ export function installZeroEgressPersonaGuard(
             turn.generationBlocked = true;
             turn.touchedLocal = true;
             const reason = "Switched provider before a Neurodesk Local zero-egress prompt started.";
-            this.stopStreaming?.(reason);
             this._agentEvent?.emit?.({ type: "error", data: { error: new Error(reason) } });
             return;
           }
@@ -3002,7 +3083,7 @@ export function installZeroEgressPersonaGuard(
   // local or unknown-provenance messages taints its AgentManager without blocking the main thread.
   const syncReopenedLocalTaint = (): LocalChatPrivacySnapshot => {
     const chatKey = getChatKey();
-    const msgs = persona.model?.messages ?? [];
+    const msgs = getModel()?.messages ?? [];
     const snap = store.snapshot();
     const explicitLocalIds: string[] = [];
     let hasLocalOrUnknownMsg = snap.isLocalChat(chatKey);
@@ -3027,7 +3108,119 @@ export function installZeroEgressPersonaGuard(
     return snap;
   };
   syncReopenedLocalTaint();
-  void persona.model?.ready?.then(() => syncReopenedLocalTaint()).catch(() => {});
+  void getModel()?.ready?.then(() => syncReopenedLocalTaint()).catch(() => {});
+
+  // Event-based reply attribution for Jupyternaut 0.22.0 (`_handleMessageStart`, `_handleToolCallStart`,
+  // `_handleToolCallComplete`): intercepts `_model.sendMessage` per event so a local reply whose
+  // async `sendMessage` / `_waitForMessage` completes during a subsequent remote turn is STILL
+  // attributed to its originating local generation and NEVER claimed as remote history!
+  const resolveEventOriginIsLocal = (eventKey: string | undefined): boolean => {
+    const mgr = getAgent();
+    const bridge = mgr ? managerPrivacyBridges.get(mgr) : undefined;
+    if (eventKey && bridge?.hasEventOriginTracking()) {
+      const origin = bridge.getEventOrigin(eventKey);
+      // Fail closed if the manager tracks events but this event ID was never recorded as remote.
+      return origin !== false;
+    }
+    return isLocalProviderConfigId(mgr?.activeProvider) || isAgentStrictlyLocal(mgr);
+  };
+
+  const recordAttributedBotMessage = (
+    chatMsgId: string | null | undefined,
+    originIsLocal: boolean,
+    allowRemoteMark: boolean,
+  ): void => {
+    if (typeof chatMsgId !== "string" || !chatMsgId) return;
+    claimedBotIds.add(chatMsgId);
+    if (originIsLocal) {
+      store.markLocalChat(getChatKey(), [chatMsgId]);
+    } else if (allowRemoteMark) {
+      store.markRemoteMessages([chatMsgId]);
+    }
+  };
+
+  const createSendMessageProxyPersona = (
+    self: GuardablePersona,
+    originIsLocal: boolean,
+    allowRemoteMark: boolean,
+    onCaptured?: (id: string) => void,
+  ): GuardablePersona =>
+    new Proxy(self, {
+      get(target, prop) {
+        if (prop === "_model" || prop === "model") {
+          const m = Reflect.get(target, prop, target) as GuardableChatModel | undefined;
+          if (!m || typeof m.sendMessage !== "function") return m;
+          return new Proxy(m, {
+            get(mTarget, mProp) {
+              if (mProp === "sendMessage") {
+                return async (...args: unknown[]) => {
+                  const chatMsgId = await mTarget.sendMessage!(...args);
+                  if (typeof chatMsgId === "string" && chatMsgId) {
+                    onCaptured?.(chatMsgId);
+                    recordAttributedBotMessage(chatMsgId, originIsLocal, allowRemoteMark);
+                  }
+                  return chatMsgId;
+                };
+              }
+              const mv = Reflect.get(mTarget, mProp, mTarget);
+              return typeof mv === "function" ? mv.bind(mTarget) : mv;
+            },
+            set(mTarget, mProp, value) {
+              return Reflect.set(mTarget, mProp, value, mTarget);
+            },
+          });
+        }
+        const v = Reflect.get(target, prop, target);
+        return typeof v === "function" ? v.bind(target) : v;
+      },
+      set(target, prop, value) {
+        return Reflect.set(target, prop, value, target);
+      },
+    });
+
+  const hasEventMessageAttribution = typeof persona._handleMessageStart === "function";
+  if (typeof persona._handleMessageStart === "function") {
+    const origHandleMessageStart = persona._handleMessageStart;
+    persona._handleMessageStart = async function guardedHandleMessageStart(
+      this: GuardablePersona,
+      event: { type?: string; data?: { messageId?: string } },
+    ) {
+      const eventMsgId = typeof event?.data?.messageId === "string" ? event.data.messageId : undefined;
+      const originIsLocal = resolveEventOriginIsLocal(eventMsgId ? `msg:${eventMsgId}` : undefined);
+      let capturedId: string | undefined;
+      const proxied = createSendMessageProxyPersona(this, originIsLocal, true, (id) => {
+        capturedId = id;
+      });
+      const res = await origHandleMessageStart.call(proxied, event);
+      const streamedId = eventMsgId ? this._streamingMessage?.get?.(eventMsgId)?.id : undefined;
+      recordAttributedBotMessage(capturedId ?? streamedId, originIsLocal, true);
+      return res;
+    };
+  }
+  if (typeof persona._handleToolCallStart === "function") {
+    const origHandleToolCallStart = persona._handleToolCallStart;
+    persona._handleToolCallStart = async function guardedHandleToolCallStart(
+      this: GuardablePersona,
+      event: { type?: string; data?: { callId?: string } },
+    ) {
+      const callId = typeof event?.data?.callId === "string" ? event.data.callId : undefined;
+      const originIsLocal = resolveEventOriginIsLocal(callId ? `tool:${callId}` : undefined);
+      const proxied = createSendMessageProxyPersona(this, originIsLocal, false);
+      return await origHandleToolCallStart.call(proxied, event);
+    };
+  }
+  if (typeof persona._handleToolCallComplete === "function") {
+    const origHandleToolCallComplete = persona._handleToolCallComplete;
+    persona._handleToolCallComplete = async function guardedHandleToolCallComplete(
+      this: GuardablePersona,
+      event: { type?: string; data?: { callId?: string } },
+    ) {
+      const callId = typeof event?.data?.callId === "string" ? event.data.callId : undefined;
+      const originIsLocal = resolveEventOriginIsLocal(callId ? `tool:${callId}` : undefined);
+      const proxied = createSendMessageProxyPersona(this, originIsLocal, false);
+      return await origHandleToolCallComplete.call(proxied, event);
+    };
+  }
 
   const runTurnGenerateResponse = async (
     mgr: GuardableAgentManager,
@@ -3131,13 +3324,13 @@ export function installZeroEgressPersonaGuard(
 
       syncReopenedLocalTaint();
       const beforeIds = new Set(
-        (this.model?.messages ?? []).map((m) => m.id).filter((id): id is string => typeof id === "string"),
+        (getModel()?.messages ?? []).map((m) => m.id).filter((id): id is string => typeof id === "string"),
       );
 
       let preGenBotIds = new Set<string>();
       const turnBotReplies: GuardableChatMessage[] = [];
       const captureTurnBotReplies = (baselineIds: ReadonlySet<string>) => {
-        for (const m of this.model?.messages ?? []) {
+        for (const m of getModel()?.messages ?? []) {
           if (typeof m.id !== "string" || !m.id) continue;
           if (m.sender?.bot !== true) continue;
           if (baselineIds.has(m.id) || claimedBotIds.has(m.id) || knownPromptIds.has(m.id)) continue;
@@ -3155,13 +3348,15 @@ export function installZeroEgressPersonaGuard(
         usedProxy: false,
         onGenerationStart: () => {
           preGenBotIds = new Set(
-            (this.model?.messages ?? [])
+            (getModel()?.messages ?? [])
               .filter((m) => m.sender?.bot === true && typeof m.id === "string")
               .map((m) => m.id as string),
           );
         },
         onGenerationEnd: () => {
-          captureTurnBotReplies(preGenBotIds);
+          if (!hasEventMessageAttribution) {
+            captureTurnBotReplies(preGenBotIds);
+          }
         },
       };
 
@@ -3174,9 +3369,9 @@ export function installZeroEgressPersonaGuard(
         if (messageId) {
           inFlightRemotePromptIds.delete(messageId);
         }
-        // Only sweep trailing bot replies outside `generateResponse` when this turn was NOT blocked
-        // and no other turn is concurrently in flight (never claiming another turn's prompt or reply!).
-        if (!turn.generationBlocked && activeTurns.size === 0) {
+        // Only sweep trailing bot replies by time window when event-based message attribution
+        // (`_handleMessageStart`) is unavailable, this turn was NOT blocked, and no other turn is in flight.
+        if (!hasEventMessageAttribution && !turn.generationBlocked && activeTurns.size === 0) {
           captureTurnBotReplies(beforeIds);
         }
         const endMgr = getAgent();
@@ -3196,12 +3391,16 @@ export function installZeroEgressPersonaGuard(
           const localNewIds: string[] = [];
           const remoteNewIds: string[] = [];
           if (messageId) remoteNewIds.push(messageId);
-          for (const m of turnBotReplies) {
-            const id = m.id as string;
-            if (m.metadata?.model?.id && isLocalProviderConfigId(m.metadata.model.id)) {
-              localNewIds.push(id);
-            } else {
-              remoteNewIds.push(id);
+          // When `_handleMessageStart` is present, bot replies are attributed exclusively via their
+          // originating `message_start` event so a late local reply can never be marked remote!
+          if (!hasEventMessageAttribution) {
+            for (const m of turnBotReplies) {
+              const id = m.id as string;
+              if (m.metadata?.model?.id && isLocalProviderConfigId(m.metadata.model.id)) {
+                localNewIds.push(id);
+              } else {
+                remoteNewIds.push(id);
+              }
             }
           }
           if (localNewIds.length > 0) {
@@ -3222,7 +3421,7 @@ export function installZeroEgressPersonaGuard(
       messages?: readonly GuardableChatMessage[],
     ) {
       const snap = syncReopenedLocalTaint();
-      const source = messages ?? this.model?.messages ?? [];
+      const source = messages ?? getModel()?.messages ?? [];
       const mgr = getAgent();
       const isLocal = isLocalProviderConfigId(mgr?.activeProvider) || isAgentStrictlyLocal(mgr);
       if (isLocal) {

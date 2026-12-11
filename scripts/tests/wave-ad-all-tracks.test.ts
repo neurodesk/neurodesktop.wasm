@@ -1556,6 +1556,219 @@ test("Track 1: installZeroEgressFactoryGuard filters runtime tools and binds app
   await delayedPersona._respond!("m-gap", "PHI", undefined, "local-id");
   assert.equal(delayedStopCalled, true, "Delayed rebuild from local to remote mid-turn must trigger abort");
   assert.equal(delayedRemoteStreamCalled, false, "Delayed rebuild to remote must never invoke remote stream");
+
+  // Round 13 (Sol P1 #1): Late local reply via Jupyternaut `_handleMessageStart` appearing during
+  // the NEXT remote turn MUST remain local-only (attributed by originating `message_start` event)!
+  const lateMap = new Map<string, string>();
+  const lateStorage = {
+    get length() { return lateMap.size; },
+    key(index: number) { return [...lateMap.keys()][index] ?? null; },
+    getItem(k: string) { return lateMap.get(k) ?? null; },
+    setItem(k: string, v: string) { lateMap.set(k, v); },
+    removeItem(k: string) { lateMap.delete(k); },
+  };
+  const lateMsgs: Array<{ id: string; body: string; sender: { bot: boolean } }> = [];
+  let releaseLateLocalSend!: () => void;
+  let sendCount = 0;
+  const lateListeners: Array<(ev: { type: string; data?: unknown }) => void> = [];
+  const lateMgr: GuardableAgentManager = {
+    activeProvider: "local-id",
+    _settingsModel: r6Mgr._settingsModel,
+    _agentConfig: { model: realLocalModel, providerInfo: { id: BROWSER_LOCAL_PROVIDER_ID }, tools: {} },
+    _agentEvent: {
+      emit(ev) {
+        for (const fn of lateListeners) fn(ev);
+      },
+    },
+    _buildRuntimeTools: (o) => ({ ...(o.functionTools ?? {}) }),
+    _rebuildAgent() {},
+    async setActiveProvider(p) {
+      this.activeProvider = p;
+      this._agentConfig =
+        p === "local-id"
+          ? { model: realLocalModel, providerInfo: { id: BROWSER_LOCAL_PROVIDER_ID }, tools: {} }
+          : { model: fakeRemoteModel, providerInfo: { id: "openai" }, tools: {} };
+      this._rebuildAgent!();
+    },
+    async generateResponse() {
+      const isLoc = this._agentConfig?.providerInfo?.id === BROWSER_LOCAL_PROVIDER_ID;
+      this._agentEvent!.emit!({
+        type: "message_start",
+        data: { messageId: isLoc ? "ev-local-late" : "ev-remote-next" },
+      });
+    },
+  };
+  installZeroEgressFactoryGuard(
+    { _agentManagers: [lateMgr], createAgent: () => lateMgr },
+    { getLocalTool: () => localPinTool },
+  );
+  const lateStore = new LocalChatPrivacyStore(lateStorage);
+  let lateLocalSendPromise: Promise<void> | undefined;
+  const lateModel = {
+    name: "late-reply.chat",
+    messages: lateMsgs,
+    async sendMessage() {
+      sendCount += 1;
+      if (sendCount === 1) {
+        // First sendMessage (from local generation!) resolves LATE — during the next remote turn!
+        await new Promise<void>((resolve) => { releaseLateLocalSend = resolve; });
+        lateMsgs.push({ id: "chat-late-local-reply", body: "Late local PHI answer", sender: { bot: true } });
+        return "chat-late-local-reply";
+      }
+      lateMsgs.push({ id: "chat-next-remote-reply", body: "Remote BIDS answer", sender: { bot: true } });
+      return "chat-next-remote-reply";
+    },
+  };
+  const latePersona: GuardablePersona = {
+    model: lateModel,
+    _model: lateModel,
+    _agent: lateMgr,
+    _settingsModel: r6Mgr._settingsModel,
+    async _handleMessageStart() {
+      await this._model!.sendMessage!({ body: "" });
+    },
+    async _respond(_id, body, _att, provider) {
+      if (provider && this._agent!.activeProvider !== provider && this._settingsModel?.getProvider?.(provider)) {
+        await this._agent!.setActiveProvider!(provider);
+      }
+      await this._agent!.generateResponse!(body);
+      if (provider === "openai-id") {
+        // Trigger late local reply appearance right inside the remote turn!
+        releaseLateLocalSend();
+        await lateLocalSendPromise;
+      }
+    },
+  };
+  installZeroEgressPersonaGuard(latePersona, lateStore);
+  lateListeners.push((ev) => {
+    if (ev.type === "message_start") {
+      const p = Promise.resolve(latePersona._handleMessageStart!(ev as { type: string; data: { messageId: string } }));
+      if ((ev.data as { messageId: string }).messageId === "ev-local-late") {
+        lateLocalSendPromise = p;
+      }
+    }
+  });
+  lateMsgs.push({ id: "m-late-local-prompt", body: "Local PHI", sender: { bot: false } });
+  await latePersona._respond!("m-late-local-prompt", "Local PHI", undefined, "local-id");
+  lateMsgs.push({ id: "m-late-remote-prompt", body: "Public BIDS", sender: { bot: false } });
+  await latePersona._respond!("m-late-remote-prompt", "Public BIDS", undefined, "openai-id");
+  const lateReload = new LocalChatPrivacyStore(lateStorage);
+  assert.equal(
+    lateReload.isMessageLocalOnly("late-reply.chat", { id: "chat-late-local-reply" }, () => false),
+    true,
+    "Late local reply appearing during subsequent remote turn must remain local-only after reload",
+  );
+  assert.equal(
+    lateReload.isMessageLocalOnly("late-reply.chat", { id: "chat-next-remote-reply" }, () => false),
+    false,
+    "Remote turn's own reply attributed via message_start event must remain remote-eligible",
+  );
+
+  // Round 13 (Sol P1 #2): Open tab whose session shard was pruned MUST NOT republish historical
+  // remoteMessageIds after a newer tab marked the ID local and was subsequently pruned!
+  const prunedRepubMap = new Map<string, string>();
+  const prunedRepubStorage = {
+    get length() { return prunedRepubMap.size; },
+    key(index: number) { return [...prunedRepubMap.keys()][index] ?? null; },
+    getItem(k: string) { return prunedRepubMap.get(k) ?? null; },
+    setItem(k: string, v: string) { prunedRepubMap.set(k, v); },
+    removeItem(k: string) { prunedRepubMap.delete(k); },
+  };
+  const openRemoteWriter = new LocalChatPrivacyStore(prunedRepubStorage);
+  openRemoteWriter.markRemoteMessages(["m-pruned-old-rem"]);
+  // Prune openRemoteWriter's shard via 35 newer shards
+  for (let i = 0; i < 35; i++) {
+    prunedRepubMap.set(
+      `${LOCAL_CHAT_HISTORY_STORAGE_KEY}:s:wave1-${i}`,
+      JSON.stringify({ updatedAt: Date.now() + 1000 + i, localChatKeys: [], localMessageIds: [], remoteMessageIds: [`w1-${i}`] }),
+    );
+  }
+  new LocalChatPrivacyStore(prunedRepubStorage).markRemoteMessages(["w1-prune"]);
+  // Fresh tab marks m-pruned-old-rem local (sees no remote collision -> prunable session shard only)
+  new LocalChatPrivacyStore(prunedRepubStorage).markLocalChat("c", ["m-pruned-old-rem"]);
+  // Prune that local shard too via 35 even newer shards
+  for (let i = 0; i < 35; i++) {
+    prunedRepubMap.set(
+      `${LOCAL_CHAT_HISTORY_STORAGE_KEY}:s:wave2-${i}`,
+      JSON.stringify({ updatedAt: Date.now() + 5000 + i, localChatKeys: [], localMessageIds: [], remoteMessageIds: [`w2-${i}`] }),
+    );
+  }
+  new LocalChatPrivacyStore(prunedRepubStorage).markRemoteMessages(["w2-prune"]);
+  // Original still-open tab now writes a brand-new remote message: MUST NOT republish m-pruned-old-rem!
+  openRemoteWriter.markRemoteMessages(["m-brand-new-rem"]);
+  const afterDoublePrune = new LocalChatPrivacyStore(prunedRepubStorage);
+  assert.equal(
+    afterDoublePrune.isMessageLocalOnly("c", { id: "m-pruned-old-rem" }, () => false),
+    true,
+    "Open tab whose shard was pruned must never republish historical remoteMessageIds from memory",
+  );
+  assert.equal(
+    afterDoublePrune.isMessageLocalOnly("c", { id: "m-brand-new-rem" }, () => false),
+    false,
+    "Brand-new remote message from that tab must still persist cleanly",
+  );
+
+  // Round 13 (Sol P2 #3): Refusing a local prompt while a concurrent remote turn is ACTIVELY streaming
+  // MUST emit an error event WITHOUT calling manager-wide `stopStreaming()`!
+  let activeRemoteStopCalled = false;
+  let activeRemoteCompleted = false;
+  let releaseLocalBeforeGen!: () => void;
+  let releaseActiveRemoteStream!: () => void;
+  let activeRemoteStarted!: () => void;
+  const activeRemoteStartedPromise = new Promise<void>((r) => { activeRemoteStarted = r; });
+  const activeOverlapErrors: unknown[] = [];
+  const activeOverlapMgr: GuardableAgentManager = {
+    activeProvider: "local-id",
+    _settingsModel: r6Mgr._settingsModel,
+    _agentConfig: { model: realLocalModel, providerInfo: { id: BROWSER_LOCAL_PROVIDER_ID }, tools: {} },
+    _agentEvent: { emit: (ev) => { if (ev.type === "error") activeOverlapErrors.push(ev); } },
+    _buildRuntimeTools: (o) => ({ ...(o.functionTools ?? {}) }),
+    _rebuildAgent() {},
+    stopStreaming() { activeRemoteStopCalled = true; },
+    async setActiveProvider(p) {
+      this.activeProvider = p;
+      this._agentConfig =
+        p === "local-id"
+          ? { model: realLocalModel, providerInfo: { id: BROWSER_LOCAL_PROVIDER_ID }, tools: {} }
+          : { model: fakeRemoteModel, providerInfo: { id: "openai" }, tools: {} };
+      this._rebuildAgent!();
+    },
+    async generateResponse() {
+      activeRemoteStarted();
+      await new Promise<void>((resolve) => { releaseActiveRemoteStream = resolve; });
+      if (!activeRemoteStopCalled) activeRemoteCompleted = true;
+    },
+  };
+  installZeroEgressFactoryGuard(
+    { _agentManagers: [activeOverlapMgr], createAgent: () => activeOverlapMgr },
+    { getLocalTool: () => localPinTool },
+  );
+  const activeOverlapPersona: GuardablePersona = {
+    model: { name: "active-overlap.chat", messages: [] },
+    _agent: activeOverlapMgr,
+    _settingsModel: r6Mgr._settingsModel,
+    async _respond(id, body, _att, provider) {
+      if (provider && this._agent!.activeProvider !== provider && this._settingsModel?.getProvider?.(provider)) {
+        await this._agent!.setActiveProvider!(provider);
+      }
+      if (id === "m-act-local") {
+        await new Promise<void>((resolve) => { releaseLocalBeforeGen = resolve; });
+      }
+      await this._agent!.generateResponse!(body);
+    },
+  };
+  installZeroEgressPersonaGuard(activeOverlapPersona, new LocalChatPrivacyStore(makeWebStorage()));
+  const actLocalP = activeOverlapPersona._respond!("m-act-local", "PHI", undefined, "local-id");
+  const actRemoteP = activeOverlapPersona._respond!("m-act-remote", "Public", undefined, "openai-id");
+  // Wait until the remote stream is ACTIVELY in progress, THEN release the local prompt so it gets refused!
+  await activeRemoteStartedPromise;
+  releaseLocalBeforeGen();
+  await actLocalP;
+  assert.equal(activeRemoteStopCalled, false, "Refusing a local prompt before generation must NOT cancel active remote stream");
+  assert.equal(activeOverlapErrors.length, 1, "Refused local prompt still emits an error event");
+  releaseActiveRemoteStream();
+  await actRemoteP;
+  assert.equal(activeRemoteCompleted, true, "Unrelated active remote stream must finish cleanly");
 });
 
 test("Track 1: allowedLocalToolNames excludes remote HTTP MCP tools from prompt and execution", async () => {
