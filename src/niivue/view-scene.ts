@@ -139,6 +139,26 @@ export function createSceneSection(deps: SceneSectionDeps) {
       return bookmark;
     }
 
+    const sliceMap: Record<number, NiivueSceneBookmark["sliceType"]> = {
+      [SLICE_TYPE.AXIAL]: "axial",
+      [SLICE_TYPE.CORONAL]: "coronal",
+      [SLICE_TYPE.SAGITTAL]: "sagittal",
+      [SLICE_TYPE.MULTIPLANAR]: "multiplanar",
+      [SLICE_TYPE.RENDER]: "render",
+    };
+    const prevSliceType = sliceMap[state.currentSliceType];
+    const prevFrame4D = state.currentFrame4D;
+    const prevCrosshairMM = state.currentCrosshairMM
+      ? ([...state.currentCrosshairMM] as [number, number, number])
+      : undefined;
+    const prevRawVolumes = [...nv.volumes];
+    const prevRawMeshes = [...nv.meshes];
+    const prevVolWs = new Map(state.volumeWorkspacePaths);
+    const prevVolXform = new Map(state.volumeXformCode);
+    const prevVolRawHdr = new Map(state.volumeRawHeader);
+    const prevMeshWs = new Map(state.meshWorkspacePaths);
+    const prevMeshShaders = new Map(state.meshShaderNames);
+
     let prevBookmark: NiivueSceneBookmark | undefined;
     try {
       const candidate = exportSceneBookmark();
@@ -149,11 +169,41 @@ export function createSceneSection(deps: SceneSectionDeps) {
         prevBookmark = candidate;
       }
     } catch {
-      // Current scene has non-workspace layers or is empty; cannot snapshot for rollback.
+      // Current scene has non-workspace layers or is empty; fallback rollback restores captured in-memory objects.
       prevBookmark = undefined;
     }
     const prevSelectedLayer = state.selectedLayer;
     const prevSelectedMesh = state.selectedMesh;
+
+    const restoreCapturedInMemoryScene = () => {
+      nv.volumes.splice(0, nv.volumes.length, ...prevRawVolumes);
+      nv.meshes.splice(0, nv.meshes.length, ...prevRawMeshes);
+      state.volumeWorkspacePaths.clear();
+      for (const [k, v] of prevVolWs) state.volumeWorkspacePaths.set(k, v);
+      state.volumeXformCode.clear();
+      for (const [k, v] of prevVolXform) state.volumeXformCode.set(k, v);
+      state.volumeRawHeader.clear();
+      for (const [k, v] of prevVolRawHdr) state.volumeRawHeader.set(k, v);
+      state.meshWorkspacePaths.clear();
+      for (const [k, v] of prevMeshWs) state.meshWorkspacePaths.set(k, v);
+      state.meshShaderNames.clear();
+      for (const [k, v] of prevMeshShaders) state.meshShaderNames.set(k, v);
+      try {
+        nv.updateGLVolume();
+      } catch {
+        // Best-effort WebGL refresh during rollback
+      }
+    };
+
+    const restorePriorViewState = () => {
+      state.selectedLayer = Math.max(0, Math.min(prevSelectedLayer, nv.volumes.length - 1));
+      state.selectedMesh = Math.max(0, Math.min(prevSelectedMesh, nv.meshes.length - 1));
+      if (prevSliceType) deps.setSliceType(prevSliceType);
+      if (prevFrame4D > 0 || state.currentFrame4D !== prevFrame4D) {
+        deps.setFrame4D(prevFrame4D);
+      }
+      if (prevCrosshairMM) deps.applyWorldMM(prevCrosshairMM);
+    };
 
     const applyResolvedScene = async (
       targetBookmark: NiivueSceneBookmark,
@@ -235,29 +285,36 @@ export function createSceneSection(deps: SceneSectionDeps) {
     try {
       await applyResolvedScene(bookmark, resolvedVols, resolvedMeshes);
     } catch (loadErr) {
-      // If decoding a volume or mesh failed mid-transition, attempt to restore the prior
-      // workspace-backed scene and always re-sync UI controls with actual NiiVue state.
-      if (prevBookmark && !state.disposed && state.ready) {
-        let rbVols: Awaited<ReturnType<typeof layerResolver.resolveLayersBatch>> = [];
-        let rbMeshes: Awaited<ReturnType<typeof layerResolver.resolveLayersBatch>> = [];
-        try {
-          rbVols = prevBookmark.volumes.length ? await layerResolver.resolveLayersBatch(prevBookmark.volumes) : [];
-          rbMeshes = prevBookmark.meshes?.length ? await layerResolver.resolveLayersBatch(prevBookmark.meshes) : [];
-          await applyResolvedScene(prevBookmark, rbVols, rbMeshes);
-          state.selectedLayer = Math.max(0, Math.min(prevSelectedLayer, nv.volumes.length - 1));
-          state.selectedMesh = Math.max(0, Math.min(prevSelectedMesh, nv.meshes.length - 1));
-        } catch {
+      // If decoding a volume or mesh failed mid-transition, restore the prior scene
+      // (reloading workspace layers when possible, or restoring captured in-memory objects
+      // for non-workspace scenes) plus view state, and always re-sync UI controls.
+      if (!state.disposed && state.ready) {
+        let restored = false;
+        if (prevBookmark) {
+          let rbVols: Awaited<ReturnType<typeof layerResolver.resolveLayersBatch>> = [];
+          let rbMeshes: Awaited<ReturnType<typeof layerResolver.resolveLayersBatch>> = [];
+          try {
+            rbVols = prevBookmark.volumes.length ? await layerResolver.resolveLayersBatch(prevBookmark.volumes) : [];
+            rbMeshes = prevBookmark.meshes?.length ? await layerResolver.resolveLayersBatch(prevBookmark.meshes) : [];
+            await applyResolvedScene(prevBookmark, rbVols, rbMeshes);
+            restored = true;
+          } catch {
+            restored = false;
+          } finally {
+            for (const r of rbVols) if (r.blobUrl) layerResolver.revokeUrl(r.blobUrl);
+            for (const r of rbMeshes) if (r.blobUrl) layerResolver.revokeUrl(r.blobUrl);
+          }
+        }
+        if (!restored && (prevRawVolumes.length > 0 || prevRawMeshes.length > 0)) {
+          restoreCapturedInMemoryScene();
+          restored = true;
+        }
+        if (restored) {
+          restorePriorViewState();
+        } else {
           state.selectedLayer = Math.max(0, nv.volumes.length - 1);
           state.selectedMesh = Math.max(0, nv.meshes.length - 1);
-        } finally {
-          for (const r of rbVols) if (r.blobUrl) layerResolver.revokeUrl(r.blobUrl);
-          for (const r of rbMeshes) if (r.blobUrl) layerResolver.revokeUrl(r.blobUrl);
         }
-      } else {
-        state.selectedLayer = Math.max(0, nv.volumes.length - 1);
-        state.selectedMesh = Math.max(0, nv.meshes.length - 1);
-      }
-      if (!state.disposed && state.ready) {
         deps.syncLayerControls();
         deps.syncMeshControls?.();
         deps.emitStateChange();

@@ -42,6 +42,20 @@ function assertCleanPath(path: string): void {
   }
 }
 
+export interface MemoryFilePrecondition {
+  existed: boolean;
+  type?: string;
+  size?: number;
+  mtimeMs?: number;
+  version?: number;
+}
+
+export type CappedMemoryReadResult =
+  | { status: "ok"; bytes: Uint8Array }
+  | { status: "mounted"; mountRoot: string }
+  | { status: "too-large"; size: number }
+  | { status: "missing" };
+
 /**
  * The /data workspace as the page sees it. Mounted folders are read through
  * their own file system, since the workspace only holds their mount points.
@@ -201,13 +215,42 @@ export class Workspace {
   }
 
   /**
+   * Synchronously reads a single in-memory file (never touching mounted host folders)
+   * with an atomic byte cap so neither concurrent mounts nor file growth can bypass the limit.
+   */
+  readMemoryFileCapped(path: string, maxBytes: number): CappedMemoryReadResult {
+    assertCleanPath(path);
+    const clean = path.replace(/^\/+|\/+$/g, "");
+    if (!clean) return { status: "missing" };
+    const top = clean.split("/")[0];
+    if (top && this.folders.has(top)) {
+      return { status: "mounted", mountRoot: top };
+    }
+    const st = this.memory.stat(`/${clean}`);
+    if (!st || st.type !== "file") return { status: "missing" };
+    const declaredSize = st.size ?? 0;
+    if (declaredSize > maxBytes) {
+      return { status: "too-large", size: declaredSize };
+    }
+    const bytes = this.memory.readFile(`/${clean}`);
+    if (bytes.byteLength > maxBytes) {
+      return { status: "too-large", size: bytes.byteLength };
+    }
+    return { status: "ok", bytes };
+  }
+
+  /**
    * Atomically validates and commits a batch of in-memory file outputs into
    * `this.memory` (never touching mounted host folders). Rejects BEFORE any
    * mutation if any destination is invalid, targets a mounted host folder,
    * collides with an existing directory (`EISDIR`), traverses a non-directory
-   * ancestor (`ENOTDIR`), or conflicts with another path in the same batch.
+   * ancestor (`ENOTDIR`), conflicts with another path in the same batch, or
+   * violates an optional preview-time `MemoryFilePrecondition`.
    */
-  commitStagedMemoryFiles(files: ReadonlyMap<string, Uint8Array>): string[] {
+  commitStagedMemoryFiles(
+    files: ReadonlyMap<string, Uint8Array>,
+    preconditions?: ReadonlyMap<string, MemoryFilePrecondition>,
+  ): string[] {
     const normalized = new Map<string, { segs: string[]; bytes: Uint8Array }>();
     for (const [rawPath, bytes] of files) {
       const clean = rawPath.replace(/^\/+|\/+$/g, "");
@@ -221,7 +264,7 @@ export class Workspace {
       }
       normalized.set(clean, { segs, bytes });
     }
-    // Preflight the entire destination tree BEFORE mutating any file or directory.
+    // Preflight the entire destination tree AND optional preconditions BEFORE mutating any file or directory.
     for (const [clean, { segs }] of normalized) {
       for (let i = 1; i < segs.length; i++) {
         const ancestor = segs.slice(0, i).join("/");
@@ -236,6 +279,32 @@ export class Workspace {
       const existing = this.memory.stat(`/${clean}`);
       if (existing && existing.type === "dir") {
         throw new Error(`EISDIR: destination "/data/${clean}" is an existing directory.`);
+      }
+      const pre = preconditions?.get(clean);
+      if (pre) {
+        if (!pre.existed) {
+          if (existing) {
+            throw new Error(
+              `Workspace state changed for "/data/${clean}" since preview (file created); aborting import before writing.`,
+            );
+          }
+        } else {
+          if (!existing) {
+            throw new Error(
+              `Workspace state changed for "/data/${clean}" since preview (file deleted); aborting import before writing.`,
+            );
+          }
+          if (
+            (pre.type !== undefined && existing.type !== pre.type) ||
+            (pre.size !== undefined && (existing.size ?? 0) !== pre.size) ||
+            (pre.mtimeMs !== undefined && existing.mtimeMs !== pre.mtimeMs) ||
+            (pre.version !== undefined && existing.version !== pre.version)
+          ) {
+            throw new Error(
+              `Destination "/data/${clean}" was modified after preview; aborting import before writing.`,
+            );
+          }
+        }
       }
     }
     const committed: string[] = [];

@@ -2,11 +2,13 @@ import type { Workspace } from "../app/files.ts";
 import type { LocalMountsLike } from "../storage/local-mount-types.ts";
 import { outputPathFor } from "../storage/mount-paths.ts";
 import type {
+  BridgeCappedMemoryReadResult,
   BridgeCopyToWorkspacePlan,
   BridgeCopyToWorkspaceResult,
   BridgeLocalFolderEntry,
   BridgeLocalMount,
   BridgeLocalMountEvent,
+  BridgeMemoryFilePrecondition,
   BridgeWriteBackPlan,
   BridgeWriteBackResult,
   WorkspaceEntry,
@@ -23,6 +25,11 @@ export interface WorkspaceBridgeSlice {
   stat(path: string): Promise<WorkspaceStat>;
   read(path: string): Promise<Uint8Array>;
   readRange(path: string, offset: number, length: number): Promise<Uint8Array>;
+  readMemoryFileCapped(path: string, maxBytes: number): Promise<BridgeCappedMemoryReadResult>;
+  commitStagedMemoryFiles(
+    files: Array<{ path: string; bytes: Uint8Array }>,
+    preconditions?: BridgeMemoryFilePrecondition[],
+  ): Promise<string[]>;
   blob(path: string): Promise<Blob>;
   isReadOnly(path: string): boolean;
   outputPathFor(wantedPath: string): { path: string; redirected: boolean; mountName?: string };
@@ -98,6 +105,7 @@ export function createWorkspaceBridge(options: {
         symlink: symlink || undefined,
         size: attr.size ?? 0,
         mtimeMs: dir ? dirMtimes.stable(clean, attr.mtimeMs) : (attr.mtimeMs ?? Date.now()),
+        version: typeof attr.version === "number" ? attr.version : undefined,
         readOnly: readOnly || undefined,
       };
     },
@@ -108,6 +116,41 @@ export function createWorkspaceBridge(options: {
 
     async readRange(path: string, offset: number, length: number): Promise<Uint8Array> {
       return workspace.readRange(normalizeBridgePath(path), offset, length);
+    },
+
+    async readMemoryFileCapped(path: string, maxBytes: number): Promise<BridgeCappedMemoryReadResult> {
+      return workspace.readMemoryFileCapped(normalizeBridgePath(path), maxBytes);
+    },
+
+    async commitStagedMemoryFiles(
+      files: Array<{ path: string; bytes: Uint8Array }>,
+      preconditions?: BridgeMemoryFilePrecondition[],
+    ): Promise<string[]> {
+      const staged = new Map<string, Uint8Array>();
+      for (const item of files) {
+        staged.set(normalizeBridgePath(item.path), new Uint8Array(item.bytes));
+      }
+      const preMap = preconditions
+        ? new Map(
+            preconditions.map((p) => [
+              normalizeBridgePath(p.path),
+              {
+                existed: p.existed,
+                type: p.type,
+                size: p.size,
+                mtimeMs: p.mtimeMs,
+                version: p.version,
+              },
+            ]),
+          )
+        : undefined;
+      const committed = workspace.commitStagedMemoryFiles(staged, preMap);
+      const now = Date.now();
+      for (const p of committed) {
+        const slash = p.lastIndexOf("/");
+        if (slash > 0) dirMtimes.stable(p.slice(0, slash), now);
+      }
+      return committed;
     },
 
     async blob(path: string): Promise<Blob> {

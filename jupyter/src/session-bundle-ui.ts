@@ -1,13 +1,15 @@
 import { Dialog, showDialog, showErrorMessage } from "@jupyterlab/apputils";
 import type { NeurodeskBridge } from "./bridge.ts";
 import {
+  createBridgeSessionWorkspace,
   exportSessionBundleZip,
   importSessionBundleZip,
   MAX_SESSION_ZIP_BYTES,
   previewSessionBundleImport,
-  type SessionBundleWorkspaceLike,
   type SessionImportConflictPolicy,
 } from "./session-bundle.ts";
+
+export { createBridgeSessionWorkspace };
 
 function errorMessage(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
@@ -28,59 +30,6 @@ function triggerZipDownload(bytes: Uint8Array, filename: string): void {
     a.remove();
     URL.revokeObjectURL(url);
   }, 1500);
-}
-
-/** Adapts `NeurodeskBridge` into `SessionBundleWorkspaceLike` with LIVE host-mount checks. */
-export function createBridgeSessionWorkspace(bridge: NeurodeskBridge): SessionBundleWorkspaceLike {
-  const liveMountedRootFor = (path: string): string | undefined => {
-    const root = path.replace(/^\/+/, "").split("/")[0] ?? "";
-    if (!root) return undefined;
-    const mounts = bridge.listLocalMounts?.() ?? [];
-    return mounts.some((m) => m.name === root) ? root : undefined;
-  };
-
-  const walk = async (dir: string, pattern: RegExp, out: string[], depth: number): Promise<void> => {
-    if (depth > 8 || out.length >= 2000) return;
-    const entries = await bridge.list(dir).catch(() => []);
-    for (const entry of entries) {
-      if (entry.symlink) continue;
-      if (entry.mounted || liveMountedRootFor(entry.path)) continue;
-      if (entry.dir) {
-        if (entry.name.startsWith(".")) continue;
-        await walk(entry.path, pattern, out, depth + 1);
-      } else if (pattern.test(entry.path)) {
-        out.push(entry.path);
-      }
-    }
-  };
-
-  return {
-    async find(pattern) {
-      const out: string[] = [];
-      await walk("", pattern, out, 0);
-      return out;
-    },
-    read: (path) => bridge.read(path),
-    write: (path, data) => {
-      const mountedRoot = liveMountedRootFor(path);
-      if (mountedRoot) {
-        return Promise.reject(
-          new Error(`Refusing to write session file into mounted host folder "/data/${mountedRoot}".`),
-        );
-      }
-      return bridge.write(path, data);
-    },
-    async stat(path) {
-      const st = await bridge.stat(path);
-      if (!st) return undefined;
-      return {
-        type: st.symlink ? "symlink" : st.dir ? "dir" : "file",
-        size: st.size,
-        mtime: st.mtimeMs,
-      };
-    },
-    mountedRootFor: liveMountedRootFor,
-  };
 }
 
 export async function runExportSessionBundleDialog(bridge: NeurodeskBridge): Promise<void> {

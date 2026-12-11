@@ -20,6 +20,7 @@ import { parseAndValidatePipelineDraft } from "../../jupyter/src/pipeline-schema
 import {
   classifySessionArtifact,
   crc32,
+  createBridgeSessionWorkspace,
   decodeZip,
   encodeZip,
   exportSessionBundleZip,
@@ -30,7 +31,10 @@ import {
   type SessionBundleWorkspaceLike,
 } from "../../jupyter/src/session-bundle.ts";
 import { Workspace } from "../../src/app/files.ts";
+import { buildArgv, resolveOutputs, type Descriptor } from "../../src/container/descriptor.ts";
 import { createDesktopMountableRuntime } from "../../src/desktop-data-panel.ts";
+import { DirMtimeCache } from "../../src/jupyter/dir-mtimes.ts";
+import { createWorkspaceBridge } from "../../src/jupyter/workspace-bridge.ts";
 import { tutorialNotebook } from "../../src/jupyter/tutorials-data.ts";
 import { installTutorialNotebook, TUTORIALS } from "../../src/jupyter/tutorials.ts";
 import {
@@ -599,6 +603,78 @@ describe("Wave AC Track 1 — Zero-egress Browser-Local LLM provider + 4 new AI 
     assert.equal(cancelInvoked, true);
     assert.equal(cancelledRes.success, false);
     assert.equal(cancelledRes.cancelled, true);
+
+    // 2-step bound pipeline validation via compilePipelineSteps (real niimath + fsl-flirt descriptors!)
+    const realFlirt = JSON.parse(
+      readFileSync(path.join(REPO_ROOT, "src/tools/fsl-flirt.json"), "utf8"),
+    ) as Descriptor;
+    const realDescs = [realNiimath as unknown as Descriptor, realFlirt];
+    const descById = new Map(realDescs.map((d) => [d.id ?? d.name, d]));
+    const boundWritten = new Map<string, Uint8Array>();
+    const boundBridge = {
+      async write(p: string, data: Uint8Array) {
+        boundWritten.set(p, data);
+      },
+      isReadOnly(p: string) {
+        return p === "ro_mount" || p.startsWith("ro_mount/");
+      },
+      outputPathFor(p: string) {
+        return { path: `derivatives/${p}`, redirected: p.startsWith("ro_mount/") };
+      },
+      async loadToolDescriptors() {
+        return realDescs as unknown as BridgeToolDescriptor[];
+      },
+      buildToolArgv(id: string, vals: Record<string, unknown>) {
+        return buildArgv(descById.get(id)!, vals as never);
+      },
+      resolveToolOutputs(id: string, vals: Record<string, unknown>) {
+        return resolveOutputs(descById.get(id)!, vals as never);
+      },
+    } as unknown as NeurodeskBridge;
+    const boundPipeTool = createNeurodeskAiTools({
+      getBridge: () => boundBridge,
+      executeCommand: async () => undefined,
+    }).find((t) => t.name === "neurodesk_create_pipeline")!.tool;
+
+    // Missing required `reference` on bound FLIRT step MUST fail!
+    const badBound = (await boundPipeTool.execute({
+      name: "missing_ref",
+      steps: [
+        {
+          stepId: "s1",
+          descriptorId: "niimath",
+          values: { input: "t1.nii.gz", operations: "-s 2", output: "derivatives/smooth.nii.gz" },
+        },
+        {
+          stepId: "s2",
+          descriptorId: "fsl-flirt",
+          values: { output: "derivatives/reg.nii.gz" },
+          bindings: { input: { fromStepId: "s1", outputId: "result" } },
+        },
+      ],
+    })) as Record<string, unknown>;
+    assert.equal(badBound.success, false);
+    assert.equal(boundWritten.size, 0);
+
+    // Providing required `reference` passes full bound compilation & saves!
+    const okBound = (await boundPipeTool.execute({
+      name: "valid_reg",
+      steps: [
+        {
+          stepId: "s1",
+          descriptorId: "niimath",
+          values: { input: "t1.nii.gz", operations: "-s 2", output: "derivatives/smooth.nii.gz" },
+        },
+        {
+          stepId: "s2",
+          descriptorId: "fsl-flirt",
+          values: { reference: "mni152.nii.gz", output: "derivatives/reg.nii.gz" },
+          bindings: { input: { fromStepId: "s1", outputId: "result" } },
+        },
+      ],
+    })) as Record<string, unknown>;
+    assert.equal(okBound.success, true);
+    assert.equal(boundWritten.size, 1);
   });
 
   it("registers Tutorial 12 (12 total) and its Python cells run cleanly in CPython", async () => {
@@ -855,12 +931,71 @@ describe("Wave AC Track 4 — .neurodesk-session.zip bundles & NiiVue surface/tr
     await realWs.write("local.ipynb", new TextEncoder().encode(nbJson));
     const hostFs = new LocalMemoryFs();
     hostFs.writeFile("/host.ipynb", new TextEncoder().encode(nbJson));
+    hostFs.writeFile("/ignored_volume.nii.gz", new Uint8Array([1, 2, 3]));
+    realWs.memory.mkdirp("/rw_host");
     realWs.folders.set("rw_host", hostFs);
     assert.equal(realWs.mountedRootFor("rw_host/host.ipynb"), "rw_host");
     assert.equal(realWs.mountedRootFor("local.ipynb"), undefined);
 
+    // Atomic capped memory read enforces mount exclusion & byte limit synchronously
+    assert.equal(realWs.readMemoryFileCapped("rw_host/host.ipynb", 1024).status, "mounted");
+    assert.equal(realWs.readMemoryFileCapped("local.ipynb", 4).status, "too-large");
+    assert.equal(realWs.readMemoryFileCapped("local.ipynb", 1024 * 1024).status, "ok");
+
     const realExp = await exportSessionBundleZip(realWs, { sourceView: "containers" });
     assert.deepEqual(realExp.manifest.files.map((f) => f.path), ["local.ipynb"]);
+    // Non-session files (like .nii.gz) in mounted folders must NOT inflate skippedCount
+    assert.equal(realExp.skippedCount, 1);
+
+    // Same-size post-preview edit on real Workspace (same byte length, different version/mtimeMs) MUST abort!
+    const sameSizeWs = new Workspace(new LocalMemoryFs());
+    await sameSizeWs.write("analysis.ipynb", new TextEncoder().encode('{"v":1}'));
+    const sameSizePrev = await previewSessionBundleImport(sameSizeWs, zipBytes);
+    await sameSizeWs.write("analysis.ipynb", new TextEncoder().encode('{"v":2}'));
+    await assert.rejects(
+      () =>
+        importSessionBundleZip(sameSizeWs, zipBytes, {
+          conflictPolicy: "overwrite",
+          expectedPreview: sameSizePrev.preview,
+        }),
+      /modified after preview/i,
+    );
+    assert.equal(new TextDecoder().decode(await sameSizeWs.read("analysis.ipynb")), '{"v":2}');
+    assert.equal(await sameSizeWs.exists("demo.neurodesk-pipeline.json"), false);
+
+    // Jupyter bridge adapter uses atomic commitStagedMemoryFiles (0 partial writes on late failure)
+    const jupBackingWs = new Workspace(new LocalMemoryFs());
+    const jupBridgeSlice = createWorkspaceBridge({
+      workspace: jupBackingWs,
+      dirMtimes: new DirMtimeCache(),
+      localMounts: {
+        capability: "none",
+        list: () => [],
+        entries: () => [],
+        restore: async () => [],
+        mount: async () => undefined,
+        reconnect: async () => { throw new Error("unused"); },
+        forget: async () => {},
+        allowWrites: async () => { throw new Error("unused"); },
+        unmount: async () => {},
+        onChange: () => () => {},
+      } as never,
+    });
+    const jupSessionWs = createBridgeSessionWorkspace(jupBridgeSlice as unknown as NeurodeskBridge);
+    await jupBackingWs.write("analysis.ipynb", new TextEncoder().encode('{"v":1}'));
+    const jupPrev = await previewSessionBundleImport(jupSessionWs, zipBytes);
+    // Mutate same-size file after preview -> atomic bridge commit rejects and leaves ALL other files unwritten
+    await jupBackingWs.write("analysis.ipynb", new TextEncoder().encode('{"v":9}'));
+    await assert.rejects(
+      () =>
+        importSessionBundleZip(jupSessionWs, zipBytes, {
+          conflictPolicy: "overwrite",
+          expectedPreview: jupPrev.preview,
+        }),
+      /modified after preview/i,
+    );
+    assert.equal(await jupBackingWs.exists("demo.neurodesk-pipeline.json"), false);
+    assert.equal(new TextDecoder().decode(await jupBackingWs.read("analysis.ipynb")), '{"v":9}');
 
     const hostWriteAttempt = await exportSessionBundleZip(
       makeMemorySessionWorkspace({ "rw_host/pwn.ipynb": nbJson }).ws,
@@ -928,6 +1063,22 @@ describe("Wave AC Track 4 — .neurodesk-session.zip bundles & NiiVue surface/tr
       if (match) twoEntry[i] = "n".charCodeAt(0);
     }
     await assert.rejects(() => decodeZip(twoEntry), /Duplicate|case-insensitive/i);
+
+    // ZIP directory entry with non-zero payload must be rejected (no silent bypass)
+    const dirZip = (await encodeZip([{ path: "sub/a.txt", bytes: new TextEncoder().encode("hi") }])).slice();
+    const subABytes = new TextEncoder().encode("sub/a.txt");
+    const subDirBytes = new TextEncoder().encode("sub/a.tx/");
+    for (let i = 0; i <= dirZip.length - subABytes.length; i++) {
+      let match = true;
+      for (let j = 0; j < subABytes.length; j++) {
+        if (dirZip[i + j] !== subABytes[j]) {
+          match = false;
+          break;
+        }
+      }
+      if (match) dirZip.set(subDirBytes, i);
+    }
+    await assert.rejects(() => decodeZip(dirZip), /zero payload size/i);
 
     // Same-batch rename collision: bundle contains both `analysis.ipynb` AND `analysis-imported-1.ipynb`
     const dualBundle = await exportSessionBundleZip(
@@ -1069,8 +1220,8 @@ describe("Wave AC Track 4 — .neurodesk-session.zip bundles & NiiVue surface/tr
       selectedLayer: 0,
       selectedMesh: 0,
       currentSliceType: 3,
-      totalFrames4D: 1,
-      currentFrame4D: 0,
+      totalFrames4D: 5,
+      currentFrame4D: 3,
       hasDrawing: false,
       drawingRevision: 0,
       volumeWorkspacePaths: new Map([["v0", "orig.nii.gz"]]),
@@ -1081,6 +1232,7 @@ describe("Wave AC Track 4 — .neurodesk-session.zip bundles & NiiVue surface/tr
     } as unknown as NiivueViewState;
 
     const appliedSettings: Array<{ idx: number; shader?: string; fiberColor?: string; fiberRadius?: number }> = [];
+    const restoredFrames: number[] = [];
     let meshSyncCalls = 0;
     const scene = createSceneSection({
       nv: nv as never,
@@ -1127,19 +1279,32 @@ describe("Wave AC Track 4 — .neurodesk-session.zip bundles & NiiVue surface/tr
       detectDwiSidecarsForBackground: async () => {},
       detectMotionSidecarForBackground: async () => {},
       setSliceType: () => {},
-      setFrame4D: () => {},
+      setFrame4D: (f) => {
+        restoredFrames.push(f);
+        state.currentFrame4D = f;
+      },
       applyWorldMM: () => undefined,
       emitStateChange: () => {},
     });
 
-    // 1. Corrupt mesh fails AND rolls back to original scene + re-syncs mesh controls
+    // 1. Corrupt mesh fails AND rolls back to original scene + 4D frame + re-syncs mesh controls
     await assert.rejects(() => scene.loadSceneBookmark("corrupt.niivue.json"), /Corrupt mesh decode/);
     assert.equal(nv.volumes[0]?.name, "orig.nii.gz");
     assert.equal(nv.meshes[0]?.name, "orig.obj");
     assert.equal(state.meshShaderNames.get(nv.meshes[0].id), "Matte");
+    assert.ok(restoredFrames.includes(3), "Expected rollback to restore saved 4D frame 3");
     assert.ok(meshSyncCalls >= 1);
 
-    // 2. Valid bookmark restores mesh settings (shader, opacity, fiberRadius, fiberColor)
+    // 2. Non-workspace scene (no workspace path for prior volume) is ALSO preserved when corrupt mesh throws!
+    nv.volumes = [{ id: "remote_v0", name: "remote_mni.nii.gz", colormap: "gray", opacity: 1 }];
+    nv.meshes = [];
+    state.volumeWorkspacePaths.clear();
+    state.meshWorkspacePaths.clear();
+    await assert.rejects(() => scene.loadSceneBookmark("corrupt.niivue.json"), /Corrupt mesh decode/);
+    assert.equal(nv.volumes[0]?.id, "remote_v0");
+    assert.equal(nv.volumes[0]?.name, "remote_mni.nii.gz");
+
+    // 3. Valid bookmark restores mesh settings (shader, opacity, fiberRadius, fiberColor)
     appliedSettings.length = 0;
     await scene.loadSceneBookmark("good.niivue.json");
     assert.equal(appliedSettings.length, 1);

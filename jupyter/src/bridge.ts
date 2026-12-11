@@ -16,8 +16,24 @@ export interface WorkspaceStat {
   symlink?: boolean;
   size: number;
   mtimeMs: number;
+  version?: number;
   readOnly?: boolean;
 }
+
+export interface BridgeMemoryFilePrecondition {
+  path: string;
+  existed: boolean;
+  type?: string;
+  size?: number;
+  mtimeMs?: number;
+  version?: number;
+}
+
+export type BridgeCappedMemoryReadResult =
+  | { status: "ok"; bytes: Uint8Array }
+  | { status: "mounted"; mountRoot: string }
+  | { status: "too-large"; size: number }
+  | { status: "missing" };
 
 export interface BridgeLocalMount {
   name: string;
@@ -696,6 +712,11 @@ export interface NeurodeskBridge {
   stat(path: string): Promise<WorkspaceStat>;
   read(path: string): Promise<Uint8Array>;
   readRange(path: string, offset: number, length: number): Promise<Uint8Array>;
+  readMemoryFileCapped?(path: string, maxBytes: number): Promise<BridgeCappedMemoryReadResult>;
+  commitStagedMemoryFiles?(
+    files: Array<{ path: string; bytes: Uint8Array }>,
+    preconditions?: BridgeMemoryFilePrecondition[],
+  ): Promise<string[]>;
   blob(path: string): Promise<Blob>;
   isReadOnly(path: string): boolean;
   outputPathFor(wantedPath: string): { path: string; redirected: boolean; mountName?: string };

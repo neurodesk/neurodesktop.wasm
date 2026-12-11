@@ -1,3 +1,5 @@
+import type { NeurodeskBridge } from "./bridge.ts";
+
 export const SESSION_BUNDLE_SCHEMA_VERSION = 1;
 export const SESSION_MANIFEST_FILENAME = "neurodesk-session.json";
 export const MAX_SESSION_ZIP_BYTES = 64 * 1024 * 1024;
@@ -27,14 +29,38 @@ export interface SessionBundleManifest {
   files: SessionManifestFile[];
 }
 
+export interface SessionFilePrecondition {
+  existed: boolean;
+  type?: string;
+  size?: number;
+  mtimeMs?: number;
+  version?: number;
+}
+
+export type SessionCappedReadResult =
+  | { status: "ok"; bytes: Uint8Array }
+  | { status: "mounted"; mountRoot: string }
+  | { status: "too-large"; size: number }
+  | { status: "missing" };
+
 export interface SessionBundleWorkspaceLike {
   find(pattern: RegExp): Promise<string[]>;
   read(path: string): Promise<Uint8Array>;
   write(path: string, data: Uint8Array): Promise<void>;
-  stat(path: string): Promise<{ type: string; size?: number; mtime?: number } | undefined>;
+  stat(
+    path: string,
+  ): Promise<{ type: string; size?: number; mtime?: number; mtimeMs?: number; version?: number } | undefined>;
   mountedRootFor?: (path: string) => string | undefined;
-  /** Optional atomic memory-only batch commit (never touches mounted host folders). */
-  commitStagedMemoryFiles?: (files: ReadonlyMap<string, Uint8Array>) => string[];
+  /** Optional synchronous/atomic mount-excluding capped read for export. */
+  readMemoryFileCapped?: (
+    path: string,
+    maxBytes: number,
+  ) => SessionCappedReadResult | Promise<SessionCappedReadResult>;
+  /** Optional atomic memory-only batch commit with synchronous preconditions (never touches mounted host folders). */
+  commitStagedMemoryFiles?: (
+    files: ReadonlyMap<string, Uint8Array>,
+    preconditions?: ReadonlyMap<string, SessionFilePrecondition>,
+  ) => string[] | Promise<string[]>;
 }
 
 export interface ZipEntryInput {
@@ -61,6 +87,7 @@ export interface SessionPreviewEntry {
     type?: string;
     size?: number;
     mtime?: number;
+    version?: number;
   };
 }
 
@@ -575,17 +602,17 @@ export async function decodeZip(
     if (creatorHost === 3 && unixMode === 0o120000) {
       throw new Error(`Symbolic link entry "${rawName}" is forbidden in session bundles.`);
     }
-    if (rawName.endsWith("/")) {
-      sanitizeSessionEntryPath(rawName.slice(0, -1));
-      continue;
-    }
-
-    const cleanPath = sanitizeSessionEntryPath(rawName);
+    const isDirectoryEntry = rawName.endsWith("/");
+    const cleanPath = sanitizeSessionEntryPath(isDirectoryEntry ? rawName.slice(0, -1) : rawName);
     const lowerKey = cleanPath.toLowerCase();
     if (seenLowerPaths.has(lowerKey)) {
       throw new Error(`Duplicate or case-colliding archive path "${cleanPath}".`);
     }
     seenLowerPaths.add(lowerKey);
+
+    if (isDirectoryEntry && (compSize !== 0 || uncompSize !== 0)) {
+      throw new Error(`ZIP directory entry "${rawName}" must have zero payload size.`);
+    }
 
     if (uncompSize > maxEntryBytes) {
       throw new Error(`Entry "${cleanPath}" (${uncompSize} bytes) exceeds ${maxEntryBytes} byte cap.`);
@@ -629,6 +656,9 @@ export async function decodeZip(
       !bytesEqual(localNameBytes, cdNameBytes)
     ) {
       throw new Error(`ZIP local header disagrees with Central Directory for "${cleanPath}".`);
+    }
+    if (isDirectoryEntry) {
+      continue;
     }
 
     const compressedPayload = zipBytes.subarray(dataStart, dataEnd);
@@ -708,45 +738,64 @@ export async function exportSessionBundleZip(
     } catch {
       continue;
     }
+    const category = classifySessionArtifact(clean);
+    if (!category) continue;
     // Never include files from mounted host folders in portable session bundles.
     if (workspace.mountedRootFor?.(clean)) {
       skippedCount++;
       continue;
     }
-    const category = classifySessionArtifact(clean);
-    if (!category) continue;
     if (entries.length >= MAX_SESSION_ENTRIES - 1) {
       truncated = true;
       break;
     }
 
-    // Check file size BEFORE reading bytes into memory.
-    const st = await workspace.stat(clean).catch(() => undefined);
-    if (!st || st.type === "dir" || st.type === "symlink") continue;
-    if (typeof st.size === "number" && st.size > MAX_SESSION_ENTRY_BYTES) {
-      skippedCount++;
-      continue;
-    }
-    if (typeof st.size === "number" && totalBytes + st.size > maxPayloadBytes) {
-      truncated = true;
-      skippedCount++;
-      continue;
-    }
-
+    const remainingBudget = maxPayloadBytes - totalBytes;
+    const entryCap = Math.min(MAX_SESSION_ENTRY_BYTES, remainingBudget);
     let bytes: Uint8Array;
-    try {
-      bytes = await workspace.read(clean);
-    } catch {
-      continue;
-    }
-    if (bytes.byteLength > MAX_SESSION_ENTRY_BYTES) {
-      skippedCount++;
-      continue;
-    }
-    if (totalBytes + bytes.byteLength > maxPayloadBytes) {
-      truncated = true;
-      skippedCount++;
-      continue;
+    if (workspace.readMemoryFileCapped) {
+      // Atomic mount-excluding capped read eliminates TOCTOU between stat() and read().
+      const readRes = await workspace.readMemoryFileCapped(clean, entryCap);
+      if (readRes.status === "missing") continue;
+      if (readRes.status === "mounted") {
+        skippedCount++;
+        continue;
+      }
+      if (readRes.status === "too-large") {
+        if (readRes.size <= MAX_SESSION_ENTRY_BYTES && readRes.size > remainingBudget) {
+          truncated = true;
+        }
+        skippedCount++;
+        continue;
+      }
+      bytes = readRes.bytes;
+    } else {
+      // Fallback for custom workspace adapters: check stat BEFORE reading bytes into memory.
+      const st = await workspace.stat(clean).catch(() => undefined);
+      if (!st || st.type === "dir" || st.type === "symlink") continue;
+      if (typeof st.size === "number" && st.size > MAX_SESSION_ENTRY_BYTES) {
+        skippedCount++;
+        continue;
+      }
+      if (typeof st.size === "number" && st.size > remainingBudget) {
+        truncated = true;
+        skippedCount++;
+        continue;
+      }
+      try {
+        bytes = await workspace.read(clean);
+      } catch {
+        continue;
+      }
+      if (bytes.byteLength > MAX_SESSION_ENTRY_BYTES) {
+        skippedCount++;
+        continue;
+      }
+      if (bytes.byteLength > remainingBudget) {
+        truncated = true;
+        skippedCount++;
+        continue;
+      }
     }
     totalBytes += bytes.byteLength;
 
@@ -937,6 +986,14 @@ export async function previewSessionBundleImport(
     }
     const existing = await workspace.stat(entry.path).catch(() => undefined);
     if (existing) {
+      const mtime = existing.mtime ?? existing.mtimeMs;
+      const snapshot = {
+        existed: true,
+        type: existing.type,
+        size: existing.size,
+        mtime,
+        version: existing.version,
+      };
       if (existing.type === "dir") {
         blocked.push(entry.path);
         previewEntries.push({
@@ -945,7 +1002,7 @@ export async function previewSessionBundleImport(
           sizeBytes: entry.bytes.byteLength,
           status: "blocked",
           reason: `Destination /data/${entry.path} is an existing directory`,
-          destSnapshot: { existed: true, type: existing.type, size: existing.size, mtime: existing.mtime },
+          destSnapshot: snapshot,
         });
         continue;
       }
@@ -955,7 +1012,7 @@ export async function previewSessionBundleImport(
         category,
         sizeBytes: entry.bytes.byteLength,
         status: "overwrite",
-        destSnapshot: { existed: true, type: existing.type, size: existing.size, mtime: existing.mtime },
+        destSnapshot: snapshot,
       });
     } else {
       previewEntries.push({
@@ -1027,7 +1084,8 @@ function assertPreviewStillValid(
       exp.destSnapshot.existed !== cur.destSnapshot.existed ||
       exp.destSnapshot.type !== cur.destSnapshot.type ||
       exp.destSnapshot.size !== cur.destSnapshot.size ||
-      exp.destSnapshot.mtime !== cur.destSnapshot.mtime
+      exp.destSnapshot.mtime !== cur.destSnapshot.mtime ||
+      exp.destSnapshot.version !== cur.destSnapshot.version
     ) {
       throw new Error(
         `Destination "/data/${exp.path}" was modified after preview; aborting import before writing.`,
@@ -1051,6 +1109,9 @@ export async function importSessionBundleZip(
     assertPreviewStillValid(options.expectedPreview, preview);
   }
   const byPath = new Map(decodedEntries.map((e) => [e.path, e]));
+  const expectedByPath = options.expectedPreview
+    ? new Map(options.expectedPreview.entries.map((e) => [e.path, e]))
+    : undefined;
 
   // Reserve all incoming non-skipped target paths first so `rename` never collides with another entry in the same bundle.
   const reservedLower = new Set<string>(
@@ -1058,6 +1119,7 @@ export async function importSessionBundleZip(
   );
 
   const staged = new Map<string, Uint8Array>();
+  const preconditions = new Map<string, SessionFilePrecondition>();
   const renamed: Array<{ from: string; to: string }> = [];
   const skipped: string[] = [];
   const blocked: string[] = [];
@@ -1078,11 +1140,20 @@ export async function importSessionBundleZip(
         const dest = await allocateNonConflictingPath(workspace, item.path, reservedLower);
         reservedLower.add(dest.toLowerCase());
         staged.set(dest, entry.bytes);
+        preconditions.set(dest, { existed: false });
         renamed.push({ from: item.path, to: dest });
         continue;
       }
     }
+    const snap = expectedByPath?.get(item.path)?.destSnapshot ?? item.destSnapshot;
     staged.set(item.path, entry.bytes);
+    preconditions.set(item.path, {
+      existed: snap.existed,
+      type: snap.type,
+      size: snap.size,
+      mtimeMs: snap.mtime,
+      version: snap.version,
+    });
   }
 
   // Preflight every staged destination against mounted roots and ancestor/target type collisions BEFORE any write.
@@ -1110,7 +1181,7 @@ export async function importSessionBundleZip(
 
   let written: string[];
   if (workspace.commitStagedMemoryFiles) {
-    written = workspace.commitStagedMemoryFiles(staged);
+    written = await workspace.commitStagedMemoryFiles(staged, preconditions);
   } else {
     written = [];
     for (const [dest, bytes] of staged) {
@@ -1130,5 +1201,80 @@ export async function importSessionBundleZip(
     blocked,
     pinnedContainers: preview.pinnedContainers,
     manifest: preview.manifest,
+  };
+}
+
+/** Adapts `NeurodeskBridge` into `SessionBundleWorkspaceLike` with LIVE host-mount checks & atomic commit. */
+export function createBridgeSessionWorkspace(bridge: NeurodeskBridge): SessionBundleWorkspaceLike {
+  const liveMountedRootFor = (path: string): string | undefined => {
+    const root = path.replace(/^\/+/, "").split("/")[0] ?? "";
+    if (!root) return undefined;
+    const mounts = bridge.listLocalMounts?.() ?? [];
+    return mounts.some((m) => m.name === root) ? root : undefined;
+  };
+
+  const walk = async (dir: string, pattern: RegExp, out: string[], depth: number): Promise<void> => {
+    if (depth > 8 || out.length >= 2000) return;
+    const entries = await bridge.list(dir).catch(() => []);
+    for (const entry of entries) {
+      if (entry.symlink) continue;
+      if (entry.mounted || liveMountedRootFor(entry.path)) continue;
+      if (entry.dir) {
+        if (entry.name.startsWith(".")) continue;
+        await walk(entry.path, pattern, out, depth + 1);
+      } else if (pattern.test(entry.path)) {
+        out.push(entry.path);
+      }
+    }
+  };
+
+  return {
+    async find(pattern) {
+      const out: string[] = [];
+      await walk("", pattern, out, 0);
+      return out;
+    },
+    read: (path) => bridge.read(path),
+    write: (path, data) => {
+      const mountedRoot = liveMountedRootFor(path);
+      if (mountedRoot) {
+        return Promise.reject(
+          new Error(`Refusing to write session file into mounted host folder "/data/${mountedRoot}".`),
+        );
+      }
+      return bridge.write(path, data);
+    },
+    async stat(path) {
+      const st = await bridge.stat(path);
+      if (!st) return undefined;
+      return {
+        type: st.symlink ? "symlink" : st.dir ? "dir" : "file",
+        size: st.size,
+        mtime: st.mtimeMs,
+        mtimeMs: st.mtimeMs,
+        version: st.version,
+      };
+    },
+    mountedRootFor: liveMountedRootFor,
+    ...(typeof bridge.readMemoryFileCapped === "function"
+      ? {
+          readMemoryFileCapped: (path: string, maxBytes: number) =>
+            bridge.readMemoryFileCapped!(path, maxBytes),
+        }
+      : {}),
+    ...(typeof bridge.commitStagedMemoryFiles === "function"
+      ? {
+          commitStagedMemoryFiles: (
+            files: ReadonlyMap<string, Uint8Array>,
+            preconditions?: ReadonlyMap<string, SessionFilePrecondition>,
+          ) => {
+            const fileArr = [...files.entries()].map(([path, bytes]) => ({ path, bytes }));
+            const preArr = preconditions
+              ? [...preconditions.entries()].map(([path, pre]) => ({ path, ...pre }))
+              : undefined;
+            return bridge.commitStagedMemoryFiles!(fileArr, preArr);
+          },
+        }
+      : {}),
   };
 }

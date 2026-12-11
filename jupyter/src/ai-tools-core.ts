@@ -1587,9 +1587,10 @@ export function createNeurodeskAiTools(
               };
             }
 
-            const [descriptors, schemaMod] = await Promise.all([
+            const [descriptors, schemaMod, compileMod] = await Promise.all([
               bridge.loadToolDescriptors(),
               import("./pipeline-schema.ts"),
+              import("./pipeline-compile.ts"),
             ]);
             const byId = new Map<string, BridgeToolDescriptor>();
             for (const d of descriptors) {
@@ -1625,41 +1626,53 @@ export function createNeurodeskAiTools(
             });
             const validated = schemaMod.parseAndValidatePipelineDraft(draftRaw, byId);
 
-            // Validate File inputs, all output inputs (including String outputs like niimath.output
-            // and dcm2niix.outdir), dcm2niix implicit destinations, and resolved output templates.
-            for (const step of validated.steps) {
-              const desc = byId.get(step.descriptorId);
-              if (!desc) continue;
-              const boundIds = new Set(Object.keys(step.bindings ?? {}));
-              const pathErr = validateBoutiquesPaths(desc, step.values, bridge, {
-                stepPrefix: `Step "${step.stepId}"`,
-                boundInputIds: boundIds,
+            // Compile the full pipeline with upstream binding resolution so EVERY step (bound or
+            // unbound) undergoes argv validation, output-collision checks, and effective-value path
+            // & read-only mount validation before the file is written.
+            const fallbackDesc = descriptors[0];
+            if (!fallbackDesc) {
+              return { success: false, error: "No Boutiques tool descriptors are available." };
+            }
+            const { compiled, globalErrors } = compileMod.compilePipelineSteps(
+              validated.steps.map((s) => ({ ...s, status: "idle" as const })),
+              byId,
+              fallbackDesc,
+              {
+                buildToolArgv: (id, vals) => bridge.buildToolArgv(id, vals),
+                resolveToolOutputs: (id, vals) => bridge.resolveToolOutputs(id, vals),
+              },
+            );
+            if (globalErrors.length > 0) {
+              return { success: false, error: globalErrors.join(" ") };
+            }
+            for (const cs of compiled) {
+              if (cs.errors.length > 0) {
+                return {
+                  success: false,
+                  error: `Step "${cs.step.stepId}" (${cs.step.descriptorId}) failed validation: ${cs.errors.join("; ")}`,
+                };
+              }
+              const pathErr = validateBoutiquesPaths(cs.descriptor, cs.effectiveValues, bridge, {
+                stepPrefix: `Step "${cs.step.stepId}"`,
               });
               if (pathErr) {
                 return { success: false, error: pathErr };
               }
-              const canonicalId = desc.id ?? desc.name;
-              if (boundIds.size === 0 && typeof bridge.buildToolArgv === "function") {
-                bridge.buildToolArgv(canonicalId, step.values);
-              }
-              if (typeof bridge.resolveToolOutputs === "function") {
-                const resolved = bridge.resolveToolOutputs(canonicalId, step.values);
-                for (const out of resolved) {
-                  if (out.kind === "stdout" || !out.path || out.path.includes("[")) continue;
-                  const clean = sanitizeWorkspaceRelPath(out.path);
-                  if (!clean) {
-                    return {
-                      success: false,
-                      error: `Step "${step.stepId}" resolved output "${out.path}" escapes /data.`,
-                    };
-                  }
-                  if (bridge.isReadOnly(clean)) {
-                    const redir = bridge.outputPathFor(clean);
-                    return {
-                      success: false,
-                      error: `Step "${step.stepId}" resolved output "${clean}" targets read-only mount. Redirect to "${redir.path}".`,
-                    };
-                  }
+              for (const out of cs.outputs) {
+                if (out.kind === "stdout" || !out.path || out.path.includes("[")) continue;
+                const clean = sanitizeWorkspaceRelPath(out.path);
+                if (!clean) {
+                  return {
+                    success: false,
+                    error: `Step "${cs.step.stepId}" resolved output "${out.path}" escapes /data.`,
+                  };
+                }
+                if (bridge.isReadOnly(clean)) {
+                  const redir = bridge.outputPathFor(clean);
+                  return {
+                    success: false,
+                    error: `Step "${cs.step.stepId}" resolved output "${clean}" targets read-only mount. Redirect to "${redir.path}".`,
+                  };
                 }
               }
             }
