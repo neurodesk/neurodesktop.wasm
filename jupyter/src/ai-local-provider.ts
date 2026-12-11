@@ -1233,6 +1233,9 @@ export interface GuardableAgentManager {
   activeProvider?: string;
   selectedAgentTools?: Record<string, unknown>;
   _history?: unknown[];
+  _settingsModel?: {
+    getProvider?: (id?: string) => { id?: string; provider?: string } | null | undefined;
+  };
   _agentConfig?: {
     model?: unknown;
     providerInfo?: { id?: string } | null;
@@ -1242,6 +1245,7 @@ export interface GuardableAgentManager {
   _agent?: {
     stream?: (args: { messages?: unknown[]; [key: string]: unknown }) => Promise<unknown>;
   } | null;
+  _createModel?: () => Promise<unknown>;
   _buildRuntimeTools?: (options: {
     providerInfo?: { id?: string } | null;
     customSettings?: unknown;
@@ -1355,10 +1359,13 @@ function defaultChatStorage(): LocalChatStorageLike | undefined {
   }
 }
 
-function pushBoundedUnique(list: string[], value: string, cap: number): boolean {
+function pushBoundedMru(list: string[], value: string, cap: number): boolean {
   if (!value) return false;
   const idx = list.indexOf(value);
-  if (idx >= 0) return false;
+  if (idx >= 0 && idx === list.length - 1) return false;
+  if (idx >= 0) {
+    list.splice(idx, 1);
+  }
   list.push(value);
   if (list.length > cap) {
     list.splice(0, list.length - cap);
@@ -1366,21 +1373,60 @@ function pushBoundedUnique(list: string[], value: string, cap: number): boolean 
   return true;
 }
 
+function mergePrivacyStates(
+  base: PersistedLocalChatState,
+  incoming: PersistedLocalChatState,
+): PersistedLocalChatState {
+  const localChatKeys: string[] = [];
+  for (const k of [...base.localChatKeys, ...incoming.localChatKeys]) {
+    pushBoundedMru(localChatKeys, k, MAX_PERSISTED_LOCAL_IDS);
+  }
+  const localMessageIds: string[] = [];
+  for (const id of [...base.localMessageIds, ...incoming.localMessageIds]) {
+    pushBoundedMru(localMessageIds, id, MAX_PERSISTED_LOCAL_IDS);
+  }
+  const localIdSet = new Set(localMessageIds);
+  const remoteMessageIds: string[] = [];
+  // Local provenance always wins over remote when merging across tabs.
+  for (const id of [...base.remoteMessageIds, ...incoming.remoteMessageIds]) {
+    if (!localIdSet.has(id)) {
+      pushBoundedMru(remoteMessageIds, id, MAX_PERSISTED_LOCAL_IDS);
+    }
+  }
+  return { localChatKeys, localMessageIds, remoteMessageIds };
+}
+
 /**
- * Persistent bounded store tracking chat keys and message IDs authored under `Neurodesk Local`
- * so reopening a saved `.chat` file and switching to a remote provider never leaks local transcripts.
+ * Cross-tab-safe persistent bounded store tracking chat keys and message IDs authored under
+ * `Neurodesk Local` so reopening a saved `.chat` file and switching to a remote provider never
+ * leaks local transcripts. Re-reads and merges storage on every read/write so concurrent tabs
+ * cannot clobber each other's local records, and fails closed when storage cannot be recovered.
  */
 export class LocalChatPrivacyStore {
   private readonly storage: LocalChatStorageLike | undefined;
   private state: PersistedLocalChatState;
+  private storageUnavailable = false;
 
   constructor(storage: LocalChatStorageLike | undefined = defaultChatStorage()) {
     this.storage = storage;
-    this.state = this.load();
+    this.state = this.readFromStorage();
+    if (
+      typeof window !== "undefined" &&
+      typeof window.addEventListener === "function" &&
+      storage &&
+      storage === defaultChatStorage()
+    ) {
+      window.addEventListener("storage", (ev) => {
+        if (ev.key === LOCAL_CHAT_HISTORY_STORAGE_KEY) {
+          this.syncFromStorage();
+        }
+      });
+    }
   }
 
-  private load(): PersistedLocalChatState {
+  private readFromStorage(): PersistedLocalChatState {
     if (!this.storage) {
+      this.storageUnavailable = true;
       return { localChatKeys: [], localMessageIds: [], remoteMessageIds: [] };
     }
     try {
@@ -1399,46 +1445,62 @@ export class LocalChatPrivacyStore {
           : [],
       };
     } catch {
+      this.storageUnavailable = true;
       return { localChatKeys: [], localMessageIds: [], remoteMessageIds: [] };
     }
   }
 
-  private save(): void {
-    if (!this.storage) return;
+  private syncFromStorage(): void {
+    if (!this.storage) {
+      this.storageUnavailable = true;
+      return;
+    }
+    const disk = this.readFromStorage();
+    this.state = mergePrivacyStates(disk, this.state);
+  }
+
+  private saveMerged(): void {
+    if (!this.storage) {
+      this.storageUnavailable = true;
+      return;
+    }
+    const disk = this.readFromStorage();
+    this.state = mergePrivacyStates(disk, this.state);
     try {
       this.storage.setItem(LOCAL_CHAT_HISTORY_STORAGE_KEY, JSON.stringify(this.state));
     } catch {
-      // Ignore storage quota or private-mode errors
+      this.storageUnavailable = true;
     }
   }
 
   markLocalChat(chatKey: string | undefined, messageIds: readonly string[] = []): void {
-    let dirty = false;
+    this.syncFromStorage();
     if (chatKey) {
-      dirty = pushBoundedUnique(this.state.localChatKeys, chatKey, MAX_PERSISTED_LOCAL_IDS) || dirty;
+      pushBoundedMru(this.state.localChatKeys, chatKey, MAX_PERSISTED_LOCAL_IDS);
     }
     for (const id of messageIds) {
       if (!id) continue;
       const rIdx = this.state.remoteMessageIds.indexOf(id);
       if (rIdx >= 0) {
         this.state.remoteMessageIds.splice(rIdx, 1);
-        dirty = true;
       }
-      dirty = pushBoundedUnique(this.state.localMessageIds, id, MAX_PERSISTED_LOCAL_IDS) || dirty;
+      pushBoundedMru(this.state.localMessageIds, id, MAX_PERSISTED_LOCAL_IDS);
     }
-    if (dirty) this.save();
+    this.saveMerged();
   }
 
   markRemoteMessages(messageIds: readonly string[]): void {
-    let dirty = false;
+    this.syncFromStorage();
+    let changed = false;
     for (const id of messageIds) {
       if (!id || this.state.localMessageIds.includes(id)) continue;
-      dirty = pushBoundedUnique(this.state.remoteMessageIds, id, MAX_PERSISTED_LOCAL_IDS) || dirty;
+      changed = pushBoundedMru(this.state.remoteMessageIds, id, MAX_PERSISTED_LOCAL_IDS) || changed;
     }
-    if (dirty) this.save();
+    if (changed) this.saveMerged();
   }
 
   isLocalChat(chatKey: string | undefined): boolean {
+    this.syncFromStorage();
     return Boolean(chatKey && this.state.localChatKeys.includes(chatKey));
   }
 
@@ -1446,12 +1508,22 @@ export class LocalChatPrivacyStore {
     chatKey: string | undefined,
     msg: GuardableChatMessage,
     isLocalProviderConfigId: (configId: string | undefined) => boolean,
+    isKnownRemoteProviderConfigId?: (configId: string | undefined) => boolean,
   ): boolean {
+    this.syncFromStorage();
     const metaProviderId = msg.metadata?.model?.id;
     if (metaProviderId && isLocalProviderConfigId(metaProviderId)) {
       return true;
     }
     if (msg.id && this.state.localMessageIds.includes(msg.id)) {
+      return true;
+    }
+    if (this.storageUnavailable) {
+      // Fail closed when persistent provenance cannot be recovered unless the saved message
+      // carries a resolvable non-local provider tag.
+      if (metaProviderId && isKnownRemoteProviderConfigId?.(metaProviderId)) {
+        return false;
+      }
       return true;
     }
     if (chatKey && this.state.localChatKeys.includes(chatKey)) {
@@ -1517,8 +1589,10 @@ export function installZeroEgressAgentManagerGuard(
   const origSetActiveProvider = manager.setActiveProvider;
   const origSetHistory = manager.setHistory;
   const origTextResponse = manager.textResponse;
+  const origCreateModel = manager._createModel;
 
   let turnDepth = 0;
+  let textResponseDepth = 0;
   let activeTurnStartedLocal = false;
   let activeTurnAbortedForProviderSwitch = false;
   let localHistoryTainted = false;
@@ -1807,26 +1881,40 @@ export function installZeroEgressAgentManagerGuard(
   if (typeof origSetHistory === "function") {
     manager.setHistory = function guardedSetHistory(this: GuardableAgentManager, messages: unknown[]) {
       if (trustedRemoteHistoryDepth > 0) {
-        for (const m of messages) {
-          if (m && typeof m === "object") remoteOriginMessages.add(m);
+        const res = origSetHistory.call(this, messages);
+        // Tag the ACTUAL stored (post-sanitize/cloned) entries in `this._history`!
+        if (Array.isArray(this._history)) {
+          for (const m of this._history) {
+            if (m && typeof m === "object") remoteOriginMessages.add(m);
+          }
         }
-        return origSetHistory.call(this, messages);
+        return res;
       }
       if (localHistoryTainted && !isCurrentAgentStrictlyLocal()) {
         const remoteOnly = messages.filter(
           (m) => m && typeof m === "object" && remoteOriginMessages.has(m) && !localOriginMessages.has(m),
         );
-        return origSetHistory.call(this, remoteOnly);
+        const res = origSetHistory.call(this, remoteOnly);
+        if (Array.isArray(this._history)) {
+          for (const m of this._history) {
+            if (m && typeof m === "object") remoteOriginMessages.add(m);
+          }
+        }
+        return res;
       }
-      if (isCurrentAgentStrictlyLocal()) {
+      const isLocal = isCurrentAgentStrictlyLocal();
+      const res = origSetHistory.call(this, messages);
+      if (isLocal) {
         localHistoryTainted = true;
-        for (const m of messages) {
-          if (m && typeof m === "object" && !remoteOriginMessages.has(m)) {
-            localOriginMessages.add(m);
+        if (Array.isArray(this._history)) {
+          for (const m of this._history) {
+            if (m && typeof m === "object" && !remoteOriginMessages.has(m)) {
+              localOriginMessages.add(m);
+            }
           }
         }
       }
-      return origSetHistory.call(this, messages);
+      return res;
     };
   }
 
@@ -1843,6 +1931,17 @@ export function installZeroEgressAgentManagerGuard(
     };
   }
 
+  if (typeof origCreateModel === "function") {
+    manager._createModel = async function guardedCreateModel(this: GuardableAgentManager) {
+      const model = await origCreateModel.call(this);
+      // Guard transient textResponse() against provider switches that occur before `_agentConfig` rebuilds.
+      if (textResponseDepth > 0 && localHistoryTainted && !isBrowserLocalLanguageModel(model)) {
+        throw makeAbortError();
+      }
+      return model;
+    };
+  }
+
   if (typeof origTextResponse === "function") {
     manager.textResponse = async function guardedTextResponse(
       this: GuardableAgentManager,
@@ -1852,11 +1951,26 @@ export function installZeroEgressAgentManagerGuard(
       if (snap.modelProviderMismatch) {
         throw makeAbortError();
       }
-      if (localHistoryTainted && !snap.isLocalModel) {
-        // Never send tainted local chat transcripts to a remote provider via transient textResponse().
+      // Check BOTH cached `_agentConfig` AND live `activeProvider` (which `_createModel()` actually uses).
+      const liveProviderCfg = this._settingsModel?.getProvider?.(this.activeProvider);
+      const liveIsLocal =
+        liveProviderCfg !== undefined
+          ? liveProviderCfg?.provider === BROWSER_LOCAL_PROVIDER_ID
+          : snap.isLocalModel;
+      if (localHistoryTainted && (!snap.isLocalModel || !liveIsLocal)) {
         return "";
       }
-      return await origTextResponse.call(this, messages);
+      textResponseDepth += 1;
+      try {
+        return await origTextResponse.call(this, messages);
+      } catch (err) {
+        if (err instanceof Error && err.name === "AbortError" && localHistoryTainted) {
+          return "";
+        }
+        throw err;
+      } finally {
+        textResponseDepth -= 1;
+      }
     };
   }
 
@@ -2063,6 +2177,11 @@ export function installZeroEgressPersonaGuard(
     const cfg = persona._settingsModel?.getProvider?.(configId);
     return cfg?.provider === BROWSER_LOCAL_PROVIDER_ID;
   };
+  const isKnownRemoteProviderConfigId = (configId: string | undefined): boolean => {
+    if (!configId || configId === BROWSER_LOCAL_PROVIDER_ID) return false;
+    const cfg = persona._settingsModel?.getProvider?.(configId);
+    return Boolean(cfg && cfg.provider && cfg.provider !== BROWSER_LOCAL_PROVIDER_ID);
+  };
 
   // If this reopened chat already used Neurodesk Local in an earlier session (or has saved
   // messages tagged with the local provider), taint its newly created AgentManager immediately.
@@ -2071,10 +2190,16 @@ export function installZeroEgressPersonaGuard(
     const msgs = persona.model?.messages ?? [];
     const hasLocalSavedMsg =
       store.isLocalChat(chatKey) ||
-      msgs.some((m) => store.isMessageLocalOnly(chatKey, m, isLocalProviderConfigId));
+      msgs.some((m) =>
+        store.isMessageLocalOnly(chatKey, m, isLocalProviderConfigId, isKnownRemoteProviderConfigId),
+      );
     if (hasLocalSavedMsg) {
       const localIds = msgs
-        .filter((m) => store.isMessageLocalOnly(chatKey, m, isLocalProviderConfigId) && typeof m.id === "string")
+        .filter(
+          (m) =>
+            store.isMessageLocalOnly(chatKey, m, isLocalProviderConfigId, isKnownRemoteProviderConfigId) &&
+            typeof m.id === "string",
+        )
         .map((m) => m.id!);
       store.markLocalChat(chatKey, localIds);
       const mgr = getAgent();
@@ -2093,21 +2218,26 @@ export function installZeroEgressPersonaGuard(
       attachments?: unknown[],
       provider?: string,
     ) {
-      syncReopenedLocalTaint();
       const chatKey = getChatKey();
       const mgr = getAgent();
-      const effectiveProviderId = provider ?? mgr?.activeProvider;
+      // Match Jupyternaut `_respond()` fallback: only use `provider` if `_settingsModel.getProvider(provider)` resolves!
+      const hasValidExplicitProvider = Boolean(provider && this._settingsModel?.getProvider?.(provider));
+      const effectiveProviderId = hasValidExplicitProvider ? provider : mgr?.activeProvider;
       const isLocal = isLocalProviderConfigId(effectiveProviderId);
-      const beforeIds = new Set(
-        (this.model?.messages ?? []).map((m) => m.id).filter((id): id is string => typeof id === "string"),
-      );
 
+      // Register the incoming prompt's provenance BEFORE `syncReopenedLocalTaint()` so a newly
+      // appended remote prompt in a reopened local chat is never misclassified as local!
       if (isLocal) {
         store.markLocalChat(chatKey, messageId ? [messageId] : []);
         if (mgr) managerPrivacyBridges.get(mgr)?.markLocalTainted();
       } else if (messageId) {
         store.markRemoteMessages([messageId]);
       }
+
+      syncReopenedLocalTaint();
+      const beforeIds = new Set(
+        (this.model?.messages ?? []).map((m) => m.id).filter((id): id is string => typeof id === "string"),
+      );
 
       try {
         await origRespond.call(this, messageId, body, attachments, provider);
@@ -2143,7 +2273,7 @@ export function installZeroEgressPersonaGuard(
       }
       const chatKey = getChatKey();
       const remoteOnly = source.filter(
-        (m) => !store.isMessageLocalOnly(chatKey, m, isLocalProviderConfigId),
+        (m) => !store.isMessageLocalOnly(chatKey, m, isLocalProviderConfigId, isKnownRemoteProviderConfigId),
       );
       const bridge = mgr ? managerPrivacyBridges.get(mgr) : undefined;
       if (bridge) {

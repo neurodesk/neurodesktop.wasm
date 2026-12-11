@@ -462,12 +462,28 @@ test("Track 1: installZeroEgressFactoryGuard filters runtime tools and binds app
       };
     },
     setHistory(msgs) {
-      // Exact Jupyternaut 0.22.0 behavior: setHistory calls stopStreaming -> aborts active controller!
+      // Exact Jupyternaut 0.22.0 behavior: setHistory calls stopStreaming -> aborts active controller,
+      // AND Private.sanitizeModelMessages JSON-clones assistant and tool messages!
       r6Mgr.stopStreaming!("Chat history changed");
-      r6Mgr._history = [...msgs];
+      r6Mgr._history = msgs.map((m) => {
+        const msg = m as { role?: string };
+        return msg.role === "assistant" || msg.role === "tool" ? JSON.parse(JSON.stringify(m)) : m;
+      });
+    },
+    _settingsModel: {
+      getProvider: (id) =>
+        id === "local-id"
+          ? { id: "local-id", provider: BROWSER_LOCAL_PROVIDER_ID }
+          : id === "openai-id"
+            ? { id: "openai-id", provider: "openai" }
+            : undefined,
+    },
+    async _createModel() {
+      return r6Mgr.activeProvider === "local-id" ? realLocalModel : fakeRemoteModel;
     },
     async textResponse() {
-      textResponseCalls++;
+      const m = await r6Mgr._createModel!();
+      if (m === fakeRemoteModel) textResponseCalls++;
       return "Remote Topic";
     },
     async generateResponse(msg) {
@@ -502,6 +518,13 @@ test("Track 1: installZeroEgressFactoryGuard filters runtime tools and binds app
   // Single stream getter read on normal local turn
   await r6Mgr.generateResponse!("Local clinical prompt PHI");
   assert.equal(streamGetterReads, 1, "streamResult.stream getter must be read exactly once");
+
+  // Round 8 (Sol P1 #1 / Opus P3 #2): textResponse() during a pending provider switch
+  // (activeProvider already changed to openai-id BEFORE _agentConfig rebuilt!) MUST NOT send to remote model!
+  r6Mgr.activeProvider = "openai-id";
+  assert.equal(await r6Mgr.textResponse!([{ role: "user", content: "Summarize PHI mid-switch" }]), "");
+  assert.equal(textResponseCalls, 0, "textResponse must check live activeProvider & _createModel()");
+  r6Mgr.activeProvider = "local-id";
 
   // Direction 1 mismatch: remote model labeled Neurodesk Local MUST be rejected!
   r6Mgr._agentConfig = {
@@ -548,15 +571,69 @@ test("Track 1: installZeroEgressFactoryGuard filters runtime tools and binds app
   assert.deepEqual(lastRemoteMsgs[0], { role: "user", content: "What is BIDS?" });
   assert.deepEqual(lastRemoteMsgs[2], { role: "user", content: "And derivatives?" });
 
-  // (c) Sol P2 #3 & P2 #5: Earlier-message tool-result does NOT exempt an unbound approval in the final
-  //     tool message, AND empty-string toolCallId ("") must NOT bypass exact equality!
-  await r6Mgr._agent!.stream!({
+  // (c) Sol P2 #3 & P2 #5 & P3 #6: Earlier-message tool-result does NOT exempt an unbound approval in
+  //     the final tool message, AND a LIVE binding with toolCallId="tc-real-1" MUST reject an empty
+  //     string linked toolCallId ("")!
+  const prevStream = r6Mgr._agent!.stream!;
+  r6Mgr._agentConfig = {
+    model: fakeRemoteModel,
+    providerInfo: { id: "openai" },
+    tools: { neurodesk_pin_container: localPinTool },
+  };
+  let emitLiveApproval = true;
+  const origRebuild = r6Mgr._rebuildAgent!;
+  r6Mgr._rebuildAgent = () => {
+    origRebuild();
+  };
+  // Establish a REAL live binding via an intercepted stream emitting `appr-live-empty` for `tc-real-1`
+  const liveBindMgr: GuardableAgentManager = {
+    _agentConfig: {
+      model: fakeRemoteModel,
+      providerInfo: { id: "openai" },
+      tools: { neurodesk_pin_container: localPinTool },
+    },
+    _buildRuntimeTools: (o) => ({ ...(o.functionTools ?? {}) }),
+    _rebuildAgent() {
+      liveBindMgr._agent = {
+        stream: async (args) => {
+          lastRemoteMsgs = args.messages ?? [];
+          if (emitLiveApproval) {
+            emitLiveApproval = false;
+            return {
+              stream: {
+                async *[Symbol.asyncIterator]() {
+                  yield {
+                    type: "tool-approval-request",
+                    approvalId: "appr-live-empty",
+                    toolCall: { toolCallId: "tc-real-1", toolName: "neurodesk_pin_container" },
+                  };
+                },
+              },
+            };
+          }
+          return { stream: { async *[Symbol.asyncIterator]() {} } };
+        },
+      };
+    },
+  };
+  liveBindMgr._rebuildAgent!();
+  installZeroEgressFactoryGuard(
+    { _agentManagers: [liveBindMgr], createAgent: () => liveBindMgr },
+    { getLocalTool: () => localPinTool },
+  );
+  const firstStep = (await liveBindMgr._agent!.stream!({ messages: [{ role: "user", content: "go" }] })) as {
+    stream: AsyncIterable<unknown>;
+  };
+  for await (const _ of firstStep.stream) {
+    // binds appr-live-empty -> tc-real-1
+  }
+  await liveBindMgr._agent!.stream!({
     messages: [
       {
         role: "assistant",
         content: [
           { type: "tool-approval-request", approvalId: "appr-old", toolCallId: "tc-old" },
-          { type: "tool-approval-request", approvalId: "appr-empty", toolCallId: "" },
+          { type: "tool-approval-request", approvalId: "appr-live-empty", toolCallId: "" },
         ],
       },
       {
@@ -567,65 +644,120 @@ test("Track 1: installZeroEgressFactoryGuard filters runtime tools and binds app
         role: "tool",
         content: [
           { type: "tool-approval-response", approvalId: "appr-old", approved: true },
-          { type: "tool-approval-response", approvalId: "appr-empty", approved: true },
+          { type: "tool-approval-response", approvalId: "appr-live-empty", approved: true },
         ],
       },
     ],
   });
+  void prevStream;
   const finalToolContent = (lastRemoteMsgs[2] as unknown as { content: Array<{ approved: boolean }> }).content;
   assert.equal(finalToolContent[0].approved, false, "Earlier tool-result must not exempt final-message approval");
-  assert.equal(finalToolContent[1].approved, false, "Empty-string toolCallId must not bypass binding check");
+  assert.equal(
+    finalToolContent[1].approved,
+    false,
+    "Live binding (tc-real-1) MUST reject empty-string linked toolCallId ('')",
+  );
 
-  // (d) Sol P1 #2: Reopening a saved local chat in a brand-new AgentManager/Persona still isolates
-  //     saved local messages/attachments from the very first remote reply via LocalChatPrivacyStore!
+  // (d) Round 8 (Opus P1 / Sol P1 #3): Cross-tab LocalChatPrivacyStore concurrency & fail-closed storage!
   const memStorage = new Map<string, string>();
   const storageLike = {
     getItem: (k: string) => memStorage.get(k) ?? null,
     setItem: (k: string, v: string) => { memStorage.set(k, v); },
   };
-  const store1 = new LocalChatPrivacyStore(storageLike);
-  store1.markLocalChat("clinical.chat", ["m-local-1", "m-local-2"]);
+  const tabA = new LocalChatPrivacyStore(storageLike);
+  const tabB = new LocalChatPrivacyStore(storageLike);
+  tabA.markLocalChat("clinical.chat", ["m-local-1", "m-local-2"]);
+  // Tab B (which opened before Tab A's write) saves a remote message — MUST NOT overwrite Tab A's local record!
+  tabB.markRemoteMessages(["r-other-tab"]);
+  const freshAfterReload = new LocalChatPrivacyStore(storageLike);
+  assert.equal(freshAfterReload.isLocalChat("clinical.chat"), true, "Cross-tab write must not erase local chat marker");
 
-  // Simulate browser reload / reopening `clinical.chat` with a brand-new store & brand-new manager/persona!
-  const store2 = new LocalChatPrivacyStore(storageLike);
-  const reopenedMgr = makeMockManager();
-  reopenedMgr.activeProvider = "openai-cfg";
-  reopenedMgr._agentConfig = { model: fakeRemoteModel, providerInfo: { id: "openai" }, tools: {} };
-  const reopenedFactory: GuardableAgentManagerFactory = {
-    _agentManagers: [reopenedMgr],
-    createAgent: () => reopenedMgr,
-  };
-  installZeroEgressFactoryGuard(reopenedFactory, {
-    getLocalTool: (name) => (name === "neurodesk_pin_container" ? localPinTool : undefined),
+  // Unavailable/throwing storage fails closed for untagged messages
+  const brokenStore = new LocalChatPrivacyStore({
+    getItem: () => { throw new Error("storage blocked"); },
+    setItem: () => { throw new Error("storage blocked"); },
   });
-  let rebuiltForRemote: readonly unknown[] = [];
+  assert.equal(
+    brokenStore.isMessageLocalOnly("any.chat", { id: "u1" }, () => false, () => false),
+    true,
+    "Unavailable storage must fail closed for untagged messages",
+  );
+
+  // (e) Round 8 (Opus P2 / Sol P1 #2 / Sol P2 #4): Reopened mixed chat with REAL assistant-cloning setHistory,
+  //     stale deleted provider ID fallback, and multi-turn remote assistant reply preservation!
+  const reopenedMgr = r6Mgr;
+  reopenedMgr.activeProvider = "local-id";
+  reopenedMgr._agentConfig = { model: realLocalModel, providerInfo: { id: BROWSER_LOCAL_PROVIDER_ID }, tools: {} };
+  reopenedMgr._rebuildAgent!();
+  const chatMessages: Array<{
+    id: string;
+    body: string;
+    sender: { bot: boolean };
+    attachments?: unknown[];
+    metadata?: { model?: { id?: string } };
+  }> = [
+    { id: "m-local-1", body: "Patient PHI scan", sender: { bot: false }, attachments: [{ path: "phi.nii.gz" }] },
+    { id: "m-local-2", body: "Local answer", sender: { bot: true } },
+    { id: "m-remote-1", body: "General BIDS question", sender: { bot: false }, metadata: { model: { id: "openai-id" } } },
+    { id: "m-remote-2", body: "BIDS reply from OpenAI", sender: { bot: true } },
+  ];
+  freshAfterReload.markRemoteMessages(["m-remote-1", "m-remote-2"]);
   const reopenedPersona: GuardablePersona = {
-    model: {
-      name: "clinical.chat",
-      messages: [
-        { id: "m-local-1", body: "Patient PHI scan", sender: { bot: false }, attachments: [{ path: "phi.nii.gz" }] },
-        { id: "m-local-2", body: "Local answer", sender: { bot: true } },
-        { id: "m-remote-1", body: "General BIDS question", sender: { bot: false }, metadata: { model: { id: "openai-cfg" } } },
-      ],
-    },
+    model: { name: "clinical.chat", messages: chatMessages },
     agentManager: reopenedMgr,
-    _settingsModel: {
-      getProvider: (id) =>
-        id === "local-cfg"
-          ? { id: "local-cfg", provider: BROWSER_LOCAL_PROVIDER_ID }
-          : { id: "openai-cfg", provider: "openai" },
-    },
+    _settingsModel: reopenedMgr._settingsModel,
     async _rebuildHistory(msgs) {
-      rebuiltForRemote = msgs ?? [];
+      const modelMsgs = (msgs ?? []).map((m) => ({
+        role: m.sender?.bot ? "assistant" : "user",
+        content: m.body ?? "",
+      }));
+      reopenedMgr.setHistory!(modelMsgs);
+    },
+    async _respond(messageId, body, _attachments, provider) {
+      if (provider && reopenedMgr._settingsModel?.getProvider?.(provider)) {
+        reopenedMgr.activeProvider = provider;
+      }
+      const idx = chatMessages.findIndex((m) => m.id === messageId);
+      await reopenedPersona._rebuildHistory!(idx >= 0 ? chatMessages.slice(0, idx) : chatMessages);
+      await reopenedMgr.generateResponse!(body);
     },
   };
-  store2.markRemoteMessages(["m-remote-1"]);
-  installZeroEgressPersonaGuard(reopenedPersona, store2);
-  await reopenedPersona._rebuildHistory!(reopenedPersona.model!.messages);
+  installZeroEgressPersonaGuard(reopenedPersona, freshAfterReload);
+
+  // Stale/deleted provider ID while Local is active MUST record prompt as LOCAL (Sol P1 #2 / Opus P3 #1)!
+  chatMessages.push({ id: "m-stale-local", body: "Secret PHI with stale provider id", sender: { bot: false } });
+  await reopenedPersona._respond!("m-stale-local", "Secret PHI with stale provider id", undefined, "deleted-provider-999");
+  assert.equal(
+    freshAfterReload.isMessageLocalOnly(
+      "clinical.chat",
+      { id: "m-stale-local" },
+      (id) => id === "local-id",
+      (id) => id === "openai-id",
+    ),
+    true,
+    "Stale deleted provider ID must fall back to active local provider and mark prompt local",
+  );
+
+  // Now switch to OpenAI and send a brand-new remote prompt:
+  // - Must exclude m-local-1, m-local-2, AND m-stale-local
+  // - Must preserve BOTH m-remote-1 (user) AND m-remote-2 (cloned assistant reply!)
+  // - Must record the new remote prompt as remote BEFORE syncReopenedLocalTaint!
+  reopenedMgr.activeProvider = "openai-id";
+  reopenedMgr._agentConfig = { model: fakeRemoteModel, providerInfo: { id: "openai" }, tools: {} };
+  reopenedMgr._rebuildAgent!();
+  chatMessages.push({ id: "m-remote-3", body: "Follow up on BIDS", sender: { bot: false } });
+  await reopenedPersona._respond!("m-remote-3", "Follow up on BIDS", undefined, "openai-id");
   assert.deepEqual(
-    rebuiltForRemote.map((m) => (m as { id: string }).id),
-    ["m-remote-1"],
-    "Reopened saved local chat must exclude local messages/attachments from remote history rebuild",
+    lastRemoteMsgs.map((m) => (m as { content: string }).content),
+    ["General BIDS question", "BIDS reply from OpenAI", "Follow up on BIDS"],
+    "Mixed chat remote rebuild must preserve cloned remote assistant replies while excluding all local prompts",
+  );
+  // Follow-up remote turn must ALSO retain m-remote-3 (not misclassified as local!)
+  chatMessages.push({ id: "m-remote-4", body: "One more BIDS question", sender: { bot: false } });
+  await reopenedPersona._respond!("m-remote-4", "One more BIDS question", undefined, "openai-id");
+  assert.ok(
+    lastRemoteMsgs.some((m) => (m as { content: string }).content === "Follow up on BIDS"),
+    "Newly appended remote prompt in reopened local chat must remain remote on subsequent rebuilds",
   );
 });
 
@@ -1555,7 +1687,9 @@ test("Track 4: inspectOfflineReadiness requires cached launch HTML + complete Py
   );
   assert.deepEqual(normalDesktop.missingUrls, [], "Normal Desktop must not require desktop-e2e-hooks");
 
-  // Round 7 regression (Sol P2 #6): Desktop ?e2e=1&noboot=1 MUST NOT require unkernel/virgl/sql-wasm WASM binaries
+  // Round 7 & 8 regression (Sol P2 #5 & #6): Desktop ?e2e=1&noboot=1 MUST NOT require unkernel/virgl/sql-wasm
+  // WASM binaries, whereas normal Desktop AND Desktop ?noboot=1 (without loopback e2e=1) MUST require
+  // `unkernel.wasm-*.gz` from `desktop-boot-*`!
   const loopbackDesktopAssets = new Map<string, string>([
     [
       "http://127.0.0.1:4173/assets/index-aaa.js",
@@ -1563,14 +1697,14 @@ test("Track 4: inspectOfflineReadiness requires cached launch HTML + complete Py
     ],
     [
       "http://127.0.0.1:4173/assets/desktop-boot-bbb.js",
-      'import b from "./boot-111.js";import c from "./core-222.js";export const init=[b,c];',
+      'import b from "./boot-111.js";import c from "./cpus-222.js";export const k=new URL(`unkernel.wasm-777.gz`,import.meta.url).href;export const init=[b,c,k];',
     ],
     [
       "http://127.0.0.1:4173/assets/boot-111.js",
       'export const k=new URL(`unkernel-999.wasm`,import.meta.url).href;',
     ],
     [
-      "http://127.0.0.1:4173/assets/core-222.js",
+      "http://127.0.0.1:4173/assets/cpus-222.js",
       'export const g=new URL(`virgl-888.wasm`,import.meta.url).href;',
     ],
     ["http://127.0.0.1:4173/assets/desktop-e2e-hooks-ccc.js", "export const h=1;"],
@@ -1584,6 +1718,16 @@ test("Track 4: inspectOfflineReadiness requires cached launch HTML + complete Py
     nobootE2eDesktop.missingUrls,
     [],
     "Desktop ?e2e=1&noboot=1 must not require unkernel/virgl WASM binaries",
+  );
+  // Desktop ?noboot=1 WITHOUT e2e=1 STILL boots the VM and MUST require unkernel.wasm-777.gz!
+  const nobootOnlyDesktop = await auditStartupAssetGraph(
+    fakeDesktopHtml,
+    "http://127.0.0.1:4173/index.html?noboot=1",
+    async (u) => loopbackDesktopAssets.get(u),
+  );
+  assert.ok(
+    nobootOnlyDesktop.missingUrls.some((u) => u.endsWith("/unkernel.wasm-777.gz")),
+    "Desktop ?noboot=1 without e2e=1 still boots VM and must require compressed unkernel.wasm-*.gz",
   );
 
   // Missing desktop-e2e-hooks-ccc.js still fails loopback ?e2e=1&noboot=1

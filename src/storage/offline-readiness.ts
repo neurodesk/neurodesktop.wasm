@@ -197,8 +197,10 @@ export function extractModuleStartupDeps(
     if (resolved) staticSet.add(resolved);
   }
 
-  // Emitted relative WASM asset URLs via `new URL("sql-wasm-*.wasm", import.meta.url)`
-  const wasmUrlRe = /\bnew\s+URL\s*\(\s*["'`]([^"'`]+\.wasm(?:[?#][^"'`]*)?)["'`]\s*,\s*import\.meta\.url\s*\)/g;
+  // Emitted relative WASM/compressed-WASM asset URLs via `new URL("sql-wasm-*.wasm", import.meta.url)`
+  // or `new URL("unkernel.wasm-*.gz", import.meta.url)`
+  const wasmUrlRe =
+    /\bnew\s+URL\s*\(\s*["'`]([^"'`]+(?:\.wasm|\.wasm-[A-Za-z0-9_-]+\.gz)(?:[?#][^"'`]*)?)["'`]\s*,\s*import\.meta\.url\s*\)/g;
   while ((m = wasmUrlRe.exec(jsSource)) !== null) {
     const raw = m[1].trim();
     if (!raw || raw.startsWith("/") || /^[a-z]+:/i.test(raw)) continue;
@@ -362,15 +364,20 @@ export async function auditStartupAssetGraph(
       const deps = extractModuleStartupDeps(text, url);
       for (const dep of deps.staticDeps) enqueue(dep);
       const basename = pathname.split("/").pop() ?? "";
-      // Gate emitted WASM binaries strictly on normal boot (`!mode.noboot`) and only for
-      // chunks whose WASM is unconditionally fetched on startup (`sql-wasm-*` and `boot-*`),
-      // excluding optional GPU VirGL/Vulkan shader WASM declarations in `core-*`.
+      // Gate emitted WASM binaries strictly on launches that boot the VM/SQLite:
+      // Desktop only skips boot on loopback `?e2e=1&noboot=1` (`!mode.e2e`), while Containers
+      // and VS Code skip boot on `?noboot=1` (`!mode.noboot`). Only inspect chunks whose WASM
+      // is unconditionally fetched at boot (`sql-wasm-*`, `boot-*`, `desktop-boot-*`), excluding
+      // optional GPU VirGL/Vulkan shader WASM declarations in `cpus-*`.
+      const bootsVm = mode.view === "desktop" ? !mode.e2e : !mode.noboot;
       if (
-        !mode.noboot &&
+        bootsVm &&
         (basename.startsWith("sql-wasm-") ||
           basename === "sql-wasm.js" ||
           basename.startsWith("boot-") ||
-          basename === "boot.js")
+          basename === "boot.js" ||
+          basename.startsWith("desktop-boot-") ||
+          basename === "desktop-boot.js")
       ) {
         for (const wasmUrl of deps.wasmDeps) enqueue(wasmUrl);
       }
