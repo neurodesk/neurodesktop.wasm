@@ -772,7 +772,8 @@ describe("Wave AC Track 1 — Zero-egress Browser-Local LLM provider + 4 new AI 
         .replaceAll('workspace_root = "/drive" if os.path.isdir("/drive") else "/data"', `workspace_root = ${JSON.stringify(scratch)}`);
       const scriptFile = path.join(scratch, "run_tut12.py");
       writeFileSync(scriptFile, script, "utf8");
-      const stdout = execFileSync("python3", [scriptFile], { encoding: "utf8", timeout: 15_000 });
+      // Run with `-S -I` (isolated stdlib-only mode, no site/dist-packages) so bare CI runners without numpy always pass!
+      const stdout = execFileSync("python3", ["-S", "-I", scriptFile], { encoding: "utf8", timeout: 15_000 });
       assert.match(stdout, /TUTORIAL12_DEMO_DATA_READY/);
       assert.match(stdout, /TUTORIAL12_ARTIFACTS_READY/);
 

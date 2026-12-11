@@ -1101,8 +1101,7 @@ print(f"TUTORIAL11_FDR_DONE sig={','.join(sig_rois)}")`),
         ),
         nbCell(
           "code",
-          `import gzip, json, os, struct
-import numpy as np
+          `import array, gzip, json, math, os, struct
 
 # Pyodide mounts Neurodesk's shared /data workspace at /drive; container kernels mount it at /data.
 workspace_root = "/drive" if os.path.isdir("/drive") else "/data"
@@ -1115,11 +1114,19 @@ os.makedirs(eeg_dir, exist_ok=True)
 with open(os.path.join(root, "dataset_description.json"), "w", encoding="utf-8") as f:
     json.dump({"Name": "Neurodesk AI Demo BIDS", "BIDSVersion": "1.9.0", "DatasetType": "raw"}, f, indent=2)
 
-# 1. Deterministic synthetic MNI-space NIfTI-1 T1w phantom + BIDS JSON sidecar
+# 1. Deterministic synthetic MNI-space NIfTI-1 T1w phantom + BIDS JSON sidecar (pure stdlib)
 nx, ny, nz = 24, 24, 20
-x, y, z = np.ogrid[-12:12, -12:12, -10:10]
-r2 = x * x + y * y + z * z
-vol = np.where(r2 <= 8 * 8, 120.0 + 30.0 * np.exp(-r2 / 36.0), 0.0).astype("<f4")
+voxels = array.array("f")
+for zi in range(nz):
+    dz = zi - 10
+    for yi in range(ny):
+        dy = yi - 12
+        for xi in range(nx):
+            dx = xi - 12
+            r2 = dx * dx + dy * dy + dz * dz
+            voxels.append(120.0 + 30.0 * math.exp(-r2 / 36.0) if r2 <= 64 else 0.0)
+if struct.pack("=H", 1) != struct.pack("<H", 1):
+    voxels.byteswap()
 
 hdr = bytearray(352)
 struct.pack_into("<i", hdr, 0, 348)
@@ -1139,7 +1146,7 @@ hdr[344:348] = b"n+1\\x00"
 t1_path = os.path.join(anat_dir, "sub-01_T1w.nii.gz")
 with gzip.open(t1_path, "wb") as f:
     f.write(hdr)
-    f.write(np.asfortranarray(vol).tobytes(order="F"))
+    f.write(voxels.tobytes())
 
 with open(os.path.join(anat_dir, "sub-01_T1w.json"), "w", encoding="utf-8") as f:
     json.dump({"Modality": "MR", "MagneticFieldStrength": 3.0, "EchoTime": 0.003, "RepetitionTime": 2.3}, f, indent=2)
