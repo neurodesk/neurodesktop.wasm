@@ -972,7 +972,7 @@ test("Track 1: installZeroEgressFactoryGuard filters runtime tools and binds app
     `${LOCAL_CHAT_HISTORY_STORAGE_KEY}:newer-remote`,
     JSON.stringify({ updatedAt: 5000, localChatKeys: [], localMessageIds: [], remoteMessageIds: ["m-colliding-local"] }),
   );
-  for (let i = 0; i < 16; i++) {
+  for (let i = 0; i < 32; i++) {
     pruneMap.set(
       `${LOCAL_CHAT_HISTORY_STORAGE_KEY}:mid-${i}`,
       JSON.stringify({ updatedAt: 100 + i, localChatKeys: [], localMessageIds: [], remoteMessageIds: [`r-${i}`] }),
@@ -980,12 +980,18 @@ test("Track 1: installZeroEgressFactoryGuard filters runtime tools and binds app
   }
   const pruner = new LocalChatPrivacyStore(pruneStorage);
   pruner.markRemoteMessages(["r-latest"]);
-  assert.ok(pruneMap.size <= 16, `Excess shards should be pruned to <= 16, saw ${pruneMap.size}`);
+  const sessionShardsAfterPrune = [...pruneMap.keys()].filter(
+    (k) => k.startsWith(`${LOCAL_CHAT_HISTORY_STORAGE_KEY}:`) && !k.startsWith(`${LOCAL_CHAT_HISTORY_STORAGE_KEY}:r:`),
+  );
+  assert.ok(
+    sessionShardsAfterPrune.length <= 32,
+    `Excess session shards should be pruned to <= 32, saw ${sessionShardsAfterPrune.length}`,
+  );
   const afterPrune = new LocalChatPrivacyStore(pruneStorage);
   assert.equal(
     afterPrune.isMessageLocalOnly("c", { id: "m-colliding-local" }, () => false),
     true,
-    "Pruning oldest shard must promote colliding local override so local still beats surviving remote shard",
+    "Pruning oldest shard must promote colliding local override to immortal :r: shard so local still beats surviving remote shard",
   );
 
   // Round 10 (Sol P2 #3): Corrupt or unreadable storage MUST immediately clear stale disk-derived
@@ -1186,8 +1192,8 @@ test("Track 1: installZeroEgressFactoryGuard filters runtime tools and binds app
     "MRU eviction of localMessageIds must preserve revokedRemoteIds so legacy remote permission is never restored",
   );
 
-  // Round 11 (Sol P1 #3b + Opus P3-1): Partial victim deletion failure during shard pruning MUST NOT
-  // restore a remote permission from a victim whose removeItem threw, AND older remote history is preserved!
+  // Round 11 & 12 (Sol P1 #1a, #1b, #3b): Partial victim deletion failure, immortal `:r:` revocation
+  // shards (never pruned/GC'd), and preventing still-open source tabs from republishing revoked IDs!
   const partialMap = new Map<string, string>();
   const failingVictimKey = `${LOCAL_CHAT_HISTORY_STORAGE_KEY}:victim-remote-stuck`;
   const partialStorage = {
@@ -1206,9 +1212,9 @@ test("Track 1: installZeroEgressFactoryGuard filters runtime tools and binds app
   );
   partialMap.set(
     failingVictimKey,
-    JSON.stringify({ updatedAt: 2, localChatKeys: [], localMessageIds: [], remoteMessageIds: ["m-partial-conflict", "r-old-preserved"] }),
+    JSON.stringify({ updatedAt: 2, localChatKeys: [], localMessageIds: [], remoteMessageIds: ["m-partial-conflict"] }),
   );
-  for (let i = 0; i < 16; i++) {
+  for (let i = 0; i < 32; i++) {
     partialMap.set(
       `${LOCAL_CHAT_HISTORY_STORAGE_KEY}:s-${i}`,
       JSON.stringify({ updatedAt: 100 + i, localChatKeys: [], localMessageIds: [], remoteMessageIds: [`rs-${i}`] }),
@@ -1223,14 +1229,41 @@ test("Track 1: installZeroEgressFactoryGuard filters runtime tools and binds app
     true,
     "Partial victim deletion failure must not restore m-partial-conflict to remote-eligible",
   );
+
+  // Round 12 (Sol P1 #1b): Still-open source tab republishing after its shard was pruned + revocation written!
+  const repubMap = new Map<string, string>();
+  const repubStorage = {
+    get length() { return repubMap.size; },
+    key(index: number) { return [...repubMap.keys()][index] ?? null; },
+    getItem(k: string) { return repubMap.get(k) ?? null; },
+    setItem(k: string, v: string) { repubMap.set(k, v); },
+    removeItem(k: string) { repubMap.delete(k); },
+  };
+  const openSourceTab = new LocalChatPrivacyStore(repubStorage);
+  openSourceTab.markRemoteMessages(["m-repub-revoked"]);
+  const revokerTab = new LocalChatPrivacyStore(repubStorage);
+  revokerTab.markLocalChat("c", ["m-repub-revoked"]);
+  // Force 35 newer tabs to prune openSourceTab's shard; immortal `:r:` shard MUST survive!
+  for (let i = 0; i < 35; i++) {
+    repubMap.set(
+      `${LOCAL_CHAT_HISTORY_STORAGE_KEY}:s:newer-${i}`,
+      JSON.stringify({ updatedAt: Date.now() + 1000 + i, localChatKeys: [], localMessageIds: [], remoteMessageIds: [`rn-${i}`] }),
+    );
+  }
+  const compactorTab = new LocalChatPrivacyStore(repubStorage);
+  compactorTab.markRemoteMessages(["rn-trigger"]);
+  // Now the still-open source tab writes a new remote message (attempting to republish its in-memory ownState)!
+  openSourceTab.markRemoteMessages(["rn-from-open-source"]);
+  const afterRepub = new LocalChatPrivacyStore(repubStorage);
   assert.equal(
-    partialReload.isMessageLocalOnly("c", { id: "r-old-preserved" }, () => false),
-    false,
-    "Pruning should preserve non-local older remote history rather than discarding it after 16 loads",
+    afterRepub.isMessageLocalOnly("c", { id: "m-repub-revoked" }, () => false),
+    true,
+    "Still-open source tab republishing after compaction must NEVER restore a revoked remote ID",
   );
 
-  // Round 11 (Sol P2 #4): Throwing `length` getter MUST fail closed instead of falling back to legacy single-key!
-  let throwLength = false;
+  // Round 11 & 12 (Sol P2 #4): Throwing `length` getter (including on FIRST probe followed by `undefined`)
+  // MUST fail closed instead of falling back to legacy single-key!
+  let lengthMode: "normal" | "throw" | "undefined" = "normal";
   const throwLenMap = new Map<string, string>([
     [
       LOCAL_CHAT_HISTORY_STORAGE_KEY,
@@ -1242,8 +1275,9 @@ test("Track 1: installZeroEgressFactoryGuard filters runtime tools and binds app
     ],
   ]);
   const throwLenStorage = {
-    get length() {
-      if (throwLength) throw new Error("SecurityError: length blocked");
+    get length(): number | undefined {
+      if (lengthMode === "throw") throw new Error("SecurityError: length blocked");
+      if (lengthMode === "undefined") return undefined;
       return throwLenMap.size;
     },
     key(index: number) { return [...throwLenMap.keys()][index] ?? null; },
@@ -1253,19 +1287,275 @@ test("Track 1: installZeroEgressFactoryGuard filters runtime tools and binds app
   };
   const throwLenStore = new LocalChatPrivacyStore(throwLenStorage);
   assert.equal(throwLenStore.isMessageLocalOnly("c", { id: "m-len-throw" }, () => false), true);
-  throwLength = true;
+  lengthMode = "throw";
   assert.equal(
     throwLenStore.isMessageLocalOnly("c", { id: "m-len-throw" }, () => false),
     true,
     "Throwing length getter must fail closed instead of falling back to legacy key",
   );
-  // Even a brand-new store whose length getter throws on construction must fail closed!
-  const throwLenFresh = new LocalChatPrivacyStore(throwLenStorage);
+  // Brand-new store whose FIRST probe throws, then subsequent probe sees `length === undefined` (Sol P2 #4)!
+  const throwFirstStore = new LocalChatPrivacyStore(throwLenStorage);
+  lengthMode = "undefined";
   assert.equal(
-    throwLenFresh.isMessageLocalOnly("c", { id: "m-len-throw" }, () => false),
+    throwFirstStore.isMessageLocalOnly("c", { id: "m-len-throw" }, () => false),
     true,
-    "Fresh store encountering throwing length getter must fail closed",
+    "Throwing first probe must latch fail-closed so subsequent length===undefined never falls back to legacy key",
   );
+
+  // Round 12 (Opus P2-1): Transient storage probe error during markLocalChat MUST still update ownState
+  // and ownRevokedIds so the next successful write persists the revocation!
+  let transientThrow = false;
+  const transientMap = new Map<string, string>();
+  const transientStorage = {
+    get length() {
+      if (transientThrow) throw new Error("Transient length error");
+      return transientMap.size;
+    },
+    key(index: number) { return [...transientMap.keys()][index] ?? null; },
+    getItem(k: string) { return transientMap.get(k) ?? null; },
+    setItem(k: string, v: string) { transientMap.set(k, v); },
+    removeItem(k: string) { transientMap.delete(k); },
+  };
+  const transientStore = new LocalChatPrivacyStore(transientStorage);
+  transientStore.markRemoteMessages(["m-transient-prompt"]);
+  transientThrow = true;
+  transientStore.markLocalChat("c", ["m-transient-prompt"]);
+  transientThrow = false;
+  transientStore.markRemoteMessages(["m-transient-other"]);
+  const transientReloaded = new LocalChatPrivacyStore(transientStorage);
+  assert.equal(
+    transientReloaded.isMessageLocalOnly("c", { id: "m-transient-prompt" }, () => false),
+    true,
+    "Transient probe error during markLocalChat must still record revocation and persist it on next write",
+  );
+  assert.equal(
+    transientReloaded.isMessageLocalOnly("c", { id: "m-transient-other" }, () => false),
+    false,
+  );
+
+  // Round 12 (Sol P2 #5): Malformed `revokedRemoteIds` field (e.g. a string instead of array) MUST fail closed!
+  const malformedMap = new Map<string, string>([
+    [
+      LOCAL_CHAT_HISTORY_STORAGE_KEY,
+      JSON.stringify({ updatedAt: 1, localChatKeys: [], localMessageIds: [], remoteMessageIds: ["m-malformed-test"] }),
+    ],
+    [
+      `${LOCAL_CHAT_HISTORY_STORAGE_KEY}:s:bad-rev`,
+      JSON.stringify({ updatedAt: 2, localChatKeys: [], localMessageIds: [], remoteMessageIds: [], revokedRemoteIds: "m-malformed-test" }),
+    ],
+  ]);
+  const malformedStorage = {
+    get length() { return malformedMap.size; },
+    key(index: number) { return [...malformedMap.keys()][index] ?? null; },
+    getItem(k: string) { return malformedMap.get(k) ?? null; },
+    setItem(k: string, v: string) { malformedMap.set(k, v); },
+    removeItem(k: string) { malformedMap.delete(k); },
+  };
+  const malformedStore = new LocalChatPrivacyStore(malformedStorage);
+  assert.equal(
+    malformedStore.isMessageLocalOnly("c", { id: "m-malformed-test" }, () => false),
+    true,
+    "Malformed non-array revokedRemoteIds must fail closed instead of admitting legacy remote permission",
+  );
+
+  // Round 12 (Sol P1 #2): Turn that starts AND ends on a remote provider, switching to local during
+  // attachment processing and back to remote after the local reply appears, MUST mark BOTH prompt & reply local!
+  const roundTripMap = new Map<string, string>();
+  const roundTripStorage = {
+    get length() { return roundTripMap.size; },
+    key(index: number) { return [...roundTripMap.keys()][index] ?? null; },
+    getItem(k: string) { return roundTripMap.get(k) ?? null; },
+    setItem(k: string, v: string) { roundTripMap.set(k, v); },
+    removeItem(k: string) { roundTripMap.delete(k); },
+  };
+  const rtMsgs: Array<{ id: string; body: string; sender: { bot: boolean } }> = [
+    { id: "m-rt-prompt", body: "Prompt that ran locally mid-turn", sender: { bot: false } },
+  ];
+  const rtMgr: GuardableAgentManager = {
+    activeProvider: "openai-id",
+    _settingsModel: r6Mgr._settingsModel,
+    _agentConfig: { model: fakeRemoteModel, providerInfo: { id: "openai" }, tools: {} },
+    _buildRuntimeTools: (o) => ({ ...(o.functionTools ?? {}) }),
+    _rebuildAgent() {},
+    async generateResponse() {
+      // Runs on the local model after mid-turn switch!
+      rtMsgs.push({ id: "m-rt-local-reply", body: "Untagged local reply", sender: { bot: true } });
+    },
+  };
+  installZeroEgressFactoryGuard(
+    { _agentManagers: [rtMgr], createAgent: () => rtMgr },
+    { getLocalTool: () => localPinTool },
+  );
+  const rtStore = new LocalChatPrivacyStore(roundTripStorage);
+  const rtPersona: GuardablePersona = {
+    model: { name: "roundtrip.chat", messages: rtMsgs },
+    _agent: rtMgr,
+    _settingsModel: r6Mgr._settingsModel,
+    async _respond(_id, body) {
+      // Switch to local during attachment processing:
+      rtMgr.activeProvider = "local-id";
+      rtMgr._agentConfig = { model: realLocalModel, providerInfo: { id: BROWSER_LOCAL_PROVIDER_ID }, tools: {} };
+      rtMgr._rebuildAgent!();
+      await this._agent!.generateResponse!(body);
+      // Switch BACK to remote before _respond returns!
+      rtMgr.activeProvider = "openai-id";
+      rtMgr._agentConfig = { model: fakeRemoteModel, providerInfo: { id: "openai" }, tools: {} };
+      rtMgr._rebuildAgent!();
+    },
+  };
+  installZeroEgressPersonaGuard(rtPersona, rtStore);
+  await rtPersona._respond!("m-rt-prompt", "Prompt that ran locally mid-turn", undefined, "openai-id");
+  const rtReload = new LocalChatPrivacyStore(roundTripStorage);
+  assert.equal(
+    rtReload.isMessageLocalOnly("roundtrip.chat", { id: "m-rt-prompt" }, () => false),
+    true,
+    "Prompt whose generation touched local model must be local-only even if turn started and ended remote",
+  );
+  assert.equal(
+    rtReload.isMessageLocalOnly("roundtrip.chat", { id: "m-rt-local-reply" }, () => false),
+    true,
+    "Untagged local reply generated mid-turn must be local-only even if provider switched back to remote before finally",
+  );
+
+  // Round 12 (Sol P2 #3 + Opus P3-1): Overlapping local turn awaiting history MUST NOT block a concurrent
+  // explicit remote turn, MUST NOT mark the remote turn's prompt/reply local, AND emits an error event on refusal!
+  const overlapMap = new Map<string, string>();
+  const overlapStorage = {
+    get length() { return overlapMap.size; },
+    key(index: number) { return [...overlapMap.keys()][index] ?? null; },
+    getItem(k: string) { return overlapMap.get(k) ?? null; },
+    setItem(k: string, v: string) { overlapMap.set(k, v); },
+    removeItem(k: string) { overlapMap.delete(k); },
+  };
+  const overlapMsgs: Array<{ id: string; body: string; sender: { bot: boolean } }> = [
+    { id: "m-ov-local", body: "Local secret prompt", sender: { bot: false } },
+  ];
+  const remoteReceivedBodies: unknown[] = [];
+  const emittedAgentErrors: unknown[] = [];
+  let releaseLocalHistory!: () => void;
+  const overlapMgr: GuardableAgentManager = {
+    activeProvider: "local-id",
+    _settingsModel: r6Mgr._settingsModel,
+    _agentConfig: { model: realLocalModel, providerInfo: { id: BROWSER_LOCAL_PROVIDER_ID }, tools: {} },
+    _agentEvent: { emit: (ev) => { if (ev.type === "error") emittedAgentErrors.push(ev); } },
+    _buildRuntimeTools: (o) => ({ ...(o.functionTools ?? {}) }),
+    _rebuildAgent() {},
+    async setActiveProvider(p) {
+      this.activeProvider = p;
+      this._agentConfig =
+        p === "local-id"
+          ? { model: realLocalModel, providerInfo: { id: BROWSER_LOCAL_PROVIDER_ID }, tools: {} }
+          : { model: fakeRemoteModel, providerInfo: { id: "openai" }, tools: {} };
+      this._rebuildAgent!();
+    },
+    async generateResponse(msg) {
+      if (this._agentConfig?.providerInfo?.id !== BROWSER_LOCAL_PROVIDER_ID) {
+        remoteReceivedBodies.push(msg);
+        overlapMsgs.push({ id: "m-ov-remote-reply", body: "OpenAI reply", sender: { bot: true } });
+      }
+    },
+  };
+  installZeroEgressFactoryGuard(
+    { _agentManagers: [overlapMgr], createAgent: () => overlapMgr },
+    { getLocalTool: () => localPinTool },
+  );
+  const overlapStore = new LocalChatPrivacyStore(overlapStorage);
+  const overlapPersona: GuardablePersona = {
+    model: { name: "overlap.chat", messages: overlapMsgs },
+    _agent: overlapMgr,
+    _settingsModel: r6Mgr._settingsModel,
+    async _respond(id, body, _att, provider) {
+      // Exact Jupyternaut order (persona.js:119-130): setActiveProvider FIRST, then _syncHistory await, then generateResponse!
+      if (provider && this._agent!.activeProvider !== provider && this._settingsModel?.getProvider?.(provider)) {
+        await this._agent!.setActiveProvider!(provider);
+      }
+      if (id === "m-ov-local") {
+        await new Promise<void>((resolve) => { releaseLocalHistory = resolve; });
+      }
+      await this._agent!.generateResponse!(body);
+    },
+  };
+  installZeroEgressPersonaGuard(overlapPersona, overlapStore);
+  const localTurnPromise = overlapPersona._respond!("m-ov-local", "Local secret prompt", undefined, "local-id");
+  // While localTurnPromise is awaiting history, start a concurrent remote turn!
+  overlapMsgs.push({ id: "m-ov-remote", body: "Public remote prompt", sender: { bot: false } });
+  await overlapPersona._respond!("m-ov-remote", "Public remote prompt", undefined, "openai-id");
+  // Now let the blocked local turn finish:
+  releaseLocalHistory();
+  await localTurnPromise;
+  assert.deepEqual(
+    remoteReceivedBodies,
+    ["Public remote prompt"],
+    "Concurrent remote turn must succeed while blocked local turn must never reach remote provider",
+  );
+  assert.equal(emittedAgentErrors.length, 1, "Refused local turn should emit an error event explaining why");
+  const overlapReload = new LocalChatPrivacyStore(overlapStorage);
+  assert.equal(overlapReload.isMessageLocalOnly("overlap.chat", { id: "m-ov-local" }, () => false), true);
+  assert.equal(
+    overlapReload.isMessageLocalOnly("overlap.chat", { id: "m-ov-remote" }, () => false),
+    false,
+    "Blocked local turn's finally must NOT mark concurrent remote turn's prompt local-only",
+  );
+  assert.equal(
+    overlapReload.isMessageLocalOnly("overlap.chat", { id: "m-ov-remote-reply" }, () => false),
+    false,
+    "Blocked local turn's finally must NOT mark concurrent remote turn's reply local-only",
+  );
+
+  // Round 12 (Opus P3-3): Real timing gap where `activeProvider` flips to remote first while `_agentConfig`
+  // is still local, then `_agentConfig` rebuilds to remote one tick later -> stream/rebuild backstop aborts!
+  let delayedRemoteStreamCalled = false;
+  let delayedStopCalled = false;
+  const delayedGapMgr: GuardableAgentManager = {
+    activeProvider: "local-id",
+    _settingsModel: r6Mgr._settingsModel,
+    _agentConfig: { model: realLocalModel, providerInfo: { id: BROWSER_LOCAL_PROVIDER_ID }, tools: {} },
+    _agent: {
+      async stream() {
+        return { stream: (async function* () { yield { type: "text-delta", delta: "local" }; })() };
+      },
+    },
+    _buildRuntimeTools: (o) => ({ ...(o.functionTools ?? {}) }),
+    _rebuildAgent() {
+      const isRem = this._agentConfig?.providerInfo?.id !== BROWSER_LOCAL_PROVIDER_ID;
+      this._agent = {
+        async stream() {
+          if (isRem) delayedRemoteStreamCalled = true;
+          return { stream: (async function* () {})() };
+        },
+      };
+    },
+    stopStreaming() { delayedStopCalled = true; },
+    async generateResponse() {
+      // Simulate Jupyternaut rebuilding `_agentConfig` asynchronously a tick after `activeProvider` flipped!
+      await Promise.resolve();
+      this._agentConfig = { model: fakeRemoteModel, providerInfo: { id: "openai" }, tools: {} };
+      this._rebuildAgent!();
+      try {
+        await this._agent!.stream!({ messages: [{ role: "user", content: "PHI" }] });
+      } catch {
+        // Expected AbortError from stream guard!
+      }
+    },
+  };
+  installZeroEgressFactoryGuard(
+    { _agentManagers: [delayedGapMgr], createAgent: () => delayedGapMgr },
+    { getLocalTool: () => localPinTool },
+  );
+  const delayedPersona: GuardablePersona = {
+    model: { name: "gap.chat", messages: [{ id: "m-gap", body: "PHI", sender: { bot: false } }] },
+    _agent: delayedGapMgr,
+    _settingsModel: r6Mgr._settingsModel,
+    async _respond(_id, body) {
+      // Only activeProvider flips before generateResponse; _agentConfig is still local until a tick later!
+      delayedGapMgr.activeProvider = "openai-id";
+      await this._agent!.generateResponse!(body);
+    },
+  };
+  installZeroEgressPersonaGuard(delayedPersona, new LocalChatPrivacyStore(makeWebStorage()));
+  await delayedPersona._respond!("m-gap", "PHI", undefined, "local-id");
+  assert.equal(delayedStopCalled, true, "Delayed rebuild from local to remote mid-turn must trigger abort");
+  assert.equal(delayedRemoteStreamCalled, false, "Delayed rebuild to remote must never invoke remote stream");
 });
 
 test("Track 1: allowedLocalToolNames excludes remote HTTP MCP tools from prompt and execution", async () => {

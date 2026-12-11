@@ -1245,6 +1245,9 @@ export interface GuardableAgentManager {
   _agent?: {
     stream?: (args: { messages?: unknown[]; [key: string]: unknown }) => Promise<unknown>;
   } | null;
+  _agentEvent?: {
+    emit?: (event: { type: string; data?: unknown }) => void;
+  } | null;
   _createModel?: () => Promise<unknown>;
   _buildRuntimeTools?: (options: {
     providerInfo?: { id?: string } | null;
@@ -1334,23 +1337,43 @@ export interface GuardablePersonaRegistry {
   _personas?: Map<unknown, GuardablePersona>;
 }
 
+interface LocalTurnGuardContext {
+  readonly body: string;
+  readonly startedLocal: boolean;
+  touchedLocal: boolean;
+  generationStarted: boolean;
+  generationBlocked: boolean;
+  usedProxy: boolean;
+  readonly onGenerationStart?: () => void;
+  readonly onGenerationEnd?: () => void;
+}
+
 interface ManagerPrivacyBridge {
   markLocalTainted: () => void;
   runWithTrustedRemoteHistory: <T>(fn: () => Promise<T>) => Promise<T>;
-  runWithLocalPromptScope: <T>(fn: () => Promise<T>) => Promise<T>;
+  registerImplicitTurnResolver: (resolver: (message: unknown) => LocalTurnGuardContext | undefined) => void;
+  generateResponseForTurn: (turn: LocalTurnGuardContext, message: unknown) => Promise<unknown>;
 }
 
 const guardedAgentManagers = new WeakSet<object>();
 const managerPrivacyBridges = new WeakMap<object, ManagerPrivacyBridge>();
-const personaLocalPromptScopes = new WeakMap<object, { depth: number }>();
+const personaUnguardedTurnState = new WeakMap<
+  object,
+  {
+    pendingTurn: LocalTurnGuardContext | undefined;
+    resolveImplicitTurn?: (message: unknown) => LocalTurnGuardContext | undefined;
+  }
+>();
 const guardedAgentFactories = new WeakMap<object, ZeroEgressFactoryGuardHandle>();
 const guardedPersonas = new WeakSet<object>();
 const guardedPersonaRegistries = new WeakSet<object>();
 
 export const LOCAL_CHAT_HISTORY_STORAGE_KEY = "neurodesk.localAiHistory.v1";
 const LOCAL_CHAT_SHARD_PREFIX = `${LOCAL_CHAT_HISTORY_STORAGE_KEY}:`;
+const LOCAL_CHAT_SESSION_PREFIX = `${LOCAL_CHAT_SHARD_PREFIX}s:`;
+const LOCAL_CHAT_REVOKED_PREFIX = `${LOCAL_CHAT_SHARD_PREFIX}r:`;
 const MAX_PERSISTED_LOCAL_IDS = 500;
-const MAX_PERSISTED_SHARDS = 16;
+const MAX_PERSISTED_SHARDS = 32;
 
 let nextPrivacyWriterSeq = 0;
 function createPrivacyWriterId(): string {
@@ -1367,7 +1390,12 @@ interface PersistedLocalChatShard {
   localChatKeys: string[];
   localMessageIds: string[];
   remoteMessageIds: string[];
-  /** Local overrides for IDs also present in another shard/legacy `remoteMessageIds`; never evicted while present on disk. */
+  /** Legacy/inline revocation field (still accepted on read); dedicated `:r:` shards are immortal. */
+  revokedRemoteIds: string[];
+}
+
+interface PersistedRevokedShard {
+  updatedAt: number;
   revokedRemoteIds: string[];
 }
 
@@ -1402,26 +1430,23 @@ function pushBoundedMruWithEviction(
   return { changed: true, evicted };
 }
 
-function prependBoundedOlder(target: string[], older: readonly string[], cap: number): boolean {
-  if (older.length === 0 || target.length >= cap) return false;
-  const existing = new Set(target);
-  const toPrepend: string[] = [];
-  for (const id of older) {
-    if (!id || existing.has(id)) continue;
-    existing.add(id);
-    toPrepend.push(id);
-  }
-  if (toPrepend.length === 0) return false;
-  const room = cap - target.length;
-  const keptOlder = toPrepend.length > room ? toPrepend.slice(toPrepend.length - room) : toPrepend;
-  target.unshift(...keptOlder);
-  return true;
-}
-
 function addUnique(list: string[], value: string): boolean {
   if (!value || list.includes(value)) return false;
   list.push(value);
   return true;
+}
+
+function parseStrictStringArrayField(value: unknown, fieldName: string): string[] {
+  if (value === undefined) return [];
+  if (!Array.isArray(value)) {
+    throw new Error(`Malformed persisted local chat field: ${fieldName}`);
+  }
+  for (const item of value) {
+    if (typeof item !== "string") {
+      throw new Error(`Malformed persisted local chat entry in ${fieldName}`);
+    }
+  }
+  return value;
 }
 
 type StorageModeProbe = "none" | "sharded" | "single" | "error";
@@ -1442,22 +1467,23 @@ export interface LocalChatPrivacySnapshot {
  *   is NOT marked local (and its `metadata.model.id` does not resolve to a local provider).
  *   Mutable `metadata.model.id` alone can NEVER admit a message, so editing a provider's type
  *   while keeping its config ID can never expose saved local prompts.
- * - Lock-free cross-tab disjoint shards: when the backing `Storage` exposes `length` + `key(i)`
- *   (all browser `localStorage`), each tab writes exclusively to its own shard key
- *   `${LOCAL_CHAT_HISTORY_STORAGE_KEY}:<writerId>`, eliminating overlapping read-modify-write
- *   races across tabs; reads compute the union across all shards with local always beating remote.
- *   Any local ID colliding with another shard's/legacy key's `remoteMessageIds` is preserved in
- *   `revokedRemoteIds` so MRU eviction or partial shard deletion can never restore a revoked remote ID.
- * - Corrupt/unreadable storage fails closed: any read, `length`/`key` probe, or parse error
- *   immediately clears all disk-derived remote permissions without falling back to legacy keys,
- *   while preserving known local markers and in-session provenance.
+ * - Lock-free cross-tab disjoint shards + immortal revocation shards:
+ *   - Session shards (`:s:<writerId>`) are written exclusively by their owning tab and pruned
+ *     oldest-first without EVER copying `remoteMessageIds` from victims (strictly shrinking).
+ *   - Immortal revocation shards (`:r:<writerId>`) store local overrides for any ID ever seen as
+ *     remote, are NEVER pruned or garbage-collected, and are persisted BEFORE deleting any victim.
+ * - Corrupt/unreadable/malformed storage fails closed: any read error, `length`/`key` throw,
+ *   corrupt JSON, or malformed field immediately clears all disk-derived remote permissions
+ *   without downgrading to the legacy single key.
  * - Zero-copy O(1) snapshots: `snapshot()` skips JSON parsing when raw storage strings are
  *   unchanged and returns a reusable zero-allocation lookup view over the backing `Set`s.
  */
 export class LocalChatPrivacyStore {
   private readonly storage: LocalChatStorageLike | undefined;
   private readonly shardKey: string;
-  private hasOwnWrites = false;
+  private readonly revokedKey: string;
+  private hasOwnShardWrites = false;
+  private hasOwnRevokedWrites = false;
   private everUsedShards = false;
   private lastDiskReadFailed = false;
   private readonly ownState: PersistedLocalChatShard = {
@@ -1467,14 +1493,13 @@ export class LocalChatPrivacyStore {
     remoteMessageIds: [],
     revokedRemoteIds: [],
   };
+  private readonly ownRevokedIds: string[] = [];
   private lastSingleRaw: string | null | undefined = undefined;
   private lastShardRaws = new Map<string, string | null>();
   private lastShardSnapshotInitialized = false;
   private diskLocalChatSet = new Set<string>();
   private diskLocalMsgSet = new Set<string>();
   private diskRemoteMsgSet = new Set<string>();
-  // Raw union of all disk shards' `remoteMessageIds` (before subtracting local IDs) so MRU eviction
-  // and markLocalChat know when an ID must be retained in `revokedRemoteIds`.
   private diskRawRemoteMsgSet = new Set<string>();
   private readonly seenDiskRemoteMsgSet = new Set<string>();
   // In-session provenance survives even when localStorage is unavailable or quota-exceeded.
@@ -1508,7 +1533,9 @@ export class LocalChatPrivacyStore {
 
   constructor(storage: LocalChatStorageLike | undefined = defaultChatStorage()) {
     this.storage = storage;
-    this.shardKey = `${LOCAL_CHAT_SHARD_PREFIX}${createPrivacyWriterId()}`;
+    const writerId = createPrivacyWriterId();
+    this.shardKey = `${LOCAL_CHAT_SESSION_PREFIX}${writerId}`;
+    this.revokedKey = `${LOCAL_CHAT_REVOKED_PREFIX}${writerId}`;
     this.refreshFromDisk();
     if (
       typeof window !== "undefined" &&
@@ -1537,21 +1564,22 @@ export class LocalChatPrivacyStore {
         this.everUsedShards = true;
         return "sharded";
       }
-      // Once sharded mode has been observed, NEVER downgrade to single-key fallback!
+      // Once sharded mode (or a throwing getter) has been observed, NEVER downgrade to single-key fallback!
       if (this.everUsedShards) return "error";
       return "single";
     } catch {
-      // A throwing `length`/`key` getter MUST fail closed instead of falling back to the legacy key!
+      // Latch `everUsedShards = true` even on a throwing first probe so a subsequent `length === undefined`
+      // can never downgrade to the legacy single key and bypass shard overrides.
+      this.everUsedShards = true;
       return "error";
     }
   }
 
-  private hasOwnData(): boolean {
+  private hasOwnSessionData(): boolean {
     return (
       this.ownState.localChatKeys.length > 0 ||
       this.ownState.localMessageIds.length > 0 ||
-      this.ownState.remoteMessageIds.length > 0 ||
-      this.ownState.revokedRemoteIds.length > 0
+      this.ownState.remoteMessageIds.length > 0
     );
   }
 
@@ -1563,24 +1591,42 @@ export class LocalChatPrivacyStore {
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
       throw new Error("Invalid persisted local chat state");
     }
-    const obj = parsed as Partial<PersistedLocalChatShard>;
-    const updatedAt = typeof obj.updatedAt === "number" && Number.isFinite(obj.updatedAt) ? obj.updatedAt : 0;
-    const localChatKeys = Array.isArray(obj.localChatKeys)
-      ? obj.localChatKeys.filter((x): x is string => typeof x === "string").slice(-MAX_PERSISTED_LOCAL_IDS)
-      : [];
-    const localMessageIds = Array.isArray(obj.localMessageIds)
-      ? obj.localMessageIds.filter((x): x is string => typeof x === "string").slice(-MAX_PERSISTED_LOCAL_IDS)
-      : [];
-    const revokedRemoteIds = Array.isArray(obj.revokedRemoteIds)
-      ? [...new Set(obj.revokedRemoteIds.filter((x): x is string => typeof x === "string" && x.length > 0))]
-      : [];
+    const obj = parsed as Record<string, unknown>;
+    if (obj.updatedAt !== undefined && (typeof obj.updatedAt !== "number" || !Number.isFinite(obj.updatedAt))) {
+      throw new Error("Malformed persisted local chat updatedAt");
+    }
+    const updatedAt = typeof obj.updatedAt === "number" ? obj.updatedAt : 0;
+    const localChatKeys = parseStrictStringArrayField(obj.localChatKeys, "localChatKeys").slice(
+      -MAX_PERSISTED_LOCAL_IDS,
+    );
+    const localMessageIds = parseStrictStringArrayField(obj.localMessageIds, "localMessageIds").slice(
+      -MAX_PERSISTED_LOCAL_IDS,
+    );
+    const revokedRemoteIds = [
+      ...new Set(parseStrictStringArrayField(obj.revokedRemoteIds, "revokedRemoteIds").filter((x) => x.length > 0)),
+    ];
     const localIdSet = new Set<string>([...localMessageIds, ...revokedRemoteIds]);
-    const remoteMessageIds = Array.isArray(obj.remoteMessageIds)
-      ? obj.remoteMessageIds
-          .filter((x): x is string => typeof x === "string" && !localIdSet.has(x))
-          .slice(-MAX_PERSISTED_LOCAL_IDS)
-      : [];
+    const remoteMessageIds = parseStrictStringArrayField(obj.remoteMessageIds, "remoteMessageIds")
+      .filter((x) => !localIdSet.has(x))
+      .slice(-MAX_PERSISTED_LOCAL_IDS);
     return { updatedAt, localChatKeys, localMessageIds, remoteMessageIds, revokedRemoteIds };
+  }
+
+  private parseRevokedShard(raw: string | null): PersistedRevokedShard {
+    if (raw === null) return { updatedAt: 0, revokedRemoteIds: [] };
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      throw new Error("Invalid persisted revocation shard");
+    }
+    const obj = parsed as Record<string, unknown>;
+    if (obj.updatedAt !== undefined && (typeof obj.updatedAt !== "number" || !Number.isFinite(obj.updatedAt))) {
+      throw new Error("Malformed persisted revocation updatedAt");
+    }
+    const updatedAt = typeof obj.updatedAt === "number" ? obj.updatedAt : 0;
+    const revokedRemoteIds = [
+      ...new Set(parseStrictStringArrayField(obj.revokedRemoteIds, "revokedRemoteIds").filter((x) => x.length > 0)),
+    ];
+    return { updatedAt, revokedRemoteIds };
   }
 
   private failClosedDiskRead(): void {
@@ -1630,16 +1676,21 @@ export class LocalChatPrivacyStore {
       const nextLocalChats = new Set<string>();
       const nextLocalMsgs = new Set<string>();
       const candidateRemoteMsgs = new Set<string>();
-      for (const raw of currentRaws.values()) {
+      for (const [key, raw] of currentRaws.entries()) {
         if (raw === null) continue;
         try {
-          const shard = this.parseShard(raw);
-          for (const c of shard.localChatKeys) nextLocalChats.add(c);
-          for (const m of shard.localMessageIds) nextLocalMsgs.add(m);
-          for (const m of shard.revokedRemoteIds) nextLocalMsgs.add(m);
-          for (const m of shard.remoteMessageIds) {
-            candidateRemoteMsgs.add(m);
-            this.seenDiskRemoteMsgSet.add(m);
+          if (key.startsWith(LOCAL_CHAT_REVOKED_PREFIX)) {
+            const rev = this.parseRevokedShard(raw);
+            for (const m of rev.revokedRemoteIds) nextLocalMsgs.add(m);
+          } else {
+            const shard = this.parseShard(raw);
+            for (const c of shard.localChatKeys) nextLocalChats.add(c);
+            for (const m of shard.localMessageIds) nextLocalMsgs.add(m);
+            for (const m of shard.revokedRemoteIds) nextLocalMsgs.add(m);
+            for (const m of shard.remoteMessageIds) {
+              candidateRemoteMsgs.add(m);
+              this.seenDiskRemoteMsgSet.add(m);
+            }
           }
         } catch {
           anyCorrupt = true;
@@ -1651,7 +1702,7 @@ export class LocalChatPrivacyStore {
         for (const m of this.diskLocalMsgSet) nextLocalMsgs.add(m);
         this.diskLocalChatSet = nextLocalChats;
         this.diskLocalMsgSet = nextLocalMsgs;
-        // Any unreadable/corrupt shard could have held local overrides: clear ALL disk remote permissions.
+        // Any unreadable/corrupt/malformed shard could have held local overrides: clear ALL disk remote permissions.
         this.diskRemoteMsgSet = new Set();
         this.lastDiskReadFailed = true;
       } else {
@@ -1689,11 +1740,37 @@ export class LocalChatPrivacyStore {
       this.lastSingleRaw = raw;
       this.lastDiskReadFailed = false;
     } catch {
-      // Corrupt persisted payload: clear disk-derived remote permissions (fail closed).
+      // Corrupt/malformed persisted payload: clear disk-derived remote permissions (fail closed).
       this.diskRemoteMsgSet = new Set();
       this.lastSingleRaw = raw;
       this.lastDiskReadFailed = true;
     }
+  }
+
+  private persistRevokedShard(): boolean {
+    if (!this.storage || this.ownRevokedIds.length === 0) return true;
+    const payload: PersistedRevokedShard = {
+      updatedAt: Date.now(),
+      revokedRemoteIds: this.ownRevokedIds,
+    };
+    try {
+      this.storage.setItem(this.revokedKey, JSON.stringify(payload));
+      this.hasOwnRevokedWrites = true;
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  private scrubOwnRemoteIds(): void {
+    if (this.ownState.remoteMessageIds.length === 0) return;
+    const blocked = new Set<string>([
+      ...this.sessionLocalMsgSet,
+      ...this.diskLocalMsgSet,
+      ...this.ownState.localMessageIds,
+      ...this.ownRevokedIds,
+    ]);
+    this.ownState.remoteMessageIds = this.ownState.remoteMessageIds.filter((id) => !blocked.has(id));
   }
 
   private pruneExcessShards(): void {
@@ -1708,7 +1785,7 @@ export class LocalChatPrivacyStore {
       return;
     }
     let anyCorrupt = false;
-    const otherShards: Array<{ key: string; state: PersistedLocalChatShard }> = [];
+    const otherShards: Array<{ key: string; raw: string; state: PersistedLocalChatShard }> = [];
     let legacyState: PersistedLocalChatShard | null = null;
     for (let i = 0; i < len; i++) {
       let k: string | null;
@@ -1718,7 +1795,17 @@ export class LocalChatPrivacyStore {
         this.failClosedDiskRead();
         return;
       }
-      if (!k || k === this.shardKey) continue;
+      if (!k || k === this.shardKey || k === this.revokedKey) continue;
+      // Immortal revocation shards (`:r:*`) are NEVER pruned or deleted.
+      if (k.startsWith(LOCAL_CHAT_REVOKED_PREFIX)) {
+        try {
+          const raw = storage.getItem(k);
+          if (raw !== null) this.parseRevokedShard(raw);
+        } catch {
+          anyCorrupt = true;
+        }
+        continue;
+      }
       if (k === LOCAL_CHAT_HISTORY_STORAGE_KEY) {
         try {
           legacyState = this.parseShard(storage.getItem(k));
@@ -1731,7 +1818,7 @@ export class LocalChatPrivacyStore {
       try {
         const raw = storage.getItem(k);
         if (raw === null) continue;
-        otherShards.push({ key: k, state: this.parseShard(raw) });
+        otherShards.push({ key: k, raw, state: this.parseShard(raw) });
       } catch {
         anyCorrupt = true;
       }
@@ -1743,9 +1830,9 @@ export class LocalChatPrivacyStore {
     const victims = otherShards.slice(0, excessCount);
     const survivors = otherShards.slice(excessCount);
 
-    // Map EVERY remote ID across ownState, legacy, survivors, AND all victims to its source keys
-    // so even if deleting one victim throws after another victim was deleted, every local override
-    // has ALREADY been persisted in `this.ownState.revokedRemoteIds`!
+    // Map EVERY remote ID across ownState, legacy, survivors, AND all victims to its source keys.
+    // We NEVER copy `remoteMessageIds` out of victims (pruning is strictly fail-closed/shrinking),
+    // and we promote every colliding local/revoked ID into our IMMORTAL `:r:` shard BEFORE deleting any victim!
     const remoteIdSources = new Map<string, Set<string>>();
     const addRemoteSources = (key: string, ids: readonly string[]) => {
       for (const id of ids) {
@@ -1762,34 +1849,9 @@ export class LocalChatPrivacyStore {
     for (const s of survivors) addRemoteSources(s.key, s.state.remoteMessageIds);
     for (const v of victims) addRemoteSources(v.key, v.state.remoteMessageIds);
 
-    const allLocalIds = new Set<string>([
-      ...this.sessionLocalMsgSet,
-      ...this.ownState.localMessageIds,
-      ...this.ownState.revokedRemoteIds,
-    ]);
-    if (legacyState) {
-      for (const id of legacyState.localMessageIds) allLocalIds.add(id);
-      for (const id of legacyState.revokedRemoteIds) allLocalIds.add(id);
-    }
-    for (const s of survivors) {
-      for (const id of s.state.localMessageIds) allLocalIds.add(id);
-      for (const id of s.state.revokedRemoteIds) allLocalIds.add(id);
-    }
+    let revokedUpdated = false;
+    let ownShardUpdated = false;
     for (const v of victims) {
-      for (const id of v.state.localMessageIds) allLocalIds.add(id);
-      for (const id of v.state.revokedRemoteIds) allLocalIds.add(id);
-    }
-
-    let ownUpdated = false;
-    const olderChats: string[] = [];
-    const olderLocals: string[] = [];
-    const olderRemotes: string[] = [];
-    for (const v of victims) {
-      for (const c of v.state.localChatKeys) olderChats.push(c);
-      for (const id of v.state.localMessageIds) olderLocals.push(id);
-      for (const id of v.state.remoteMessageIds) {
-        if (!allLocalIds.has(id)) olderRemotes.push(id);
-      }
       for (const localId of [...v.state.localMessageIds, ...v.state.revokedRemoteIds]) {
         const sources = remoteIdSources.get(localId);
         let collidesWithOtherShard = false;
@@ -1805,27 +1867,27 @@ export class LocalChatPrivacyStore {
           const rIdx = this.ownState.remoteMessageIds.indexOf(localId);
           if (rIdx >= 0) {
             this.ownState.remoteMessageIds.splice(rIdx, 1);
-            ownUpdated = true;
+            ownShardUpdated = true;
           }
-          ownUpdated = addUnique(this.ownState.revokedRemoteIds, localId) || ownUpdated;
+          revokedUpdated = addUnique(this.ownRevokedIds, localId) || revokedUpdated;
         }
       }
     }
-    // Preserve older history in this shard behind newer entries so routine page loads don't drop it.
-    ownUpdated = prependBoundedOlder(this.ownState.localChatKeys, olderChats, MAX_PERSISTED_LOCAL_IDS) || ownUpdated;
-    ownUpdated = prependBoundedOlder(this.ownState.localMessageIds, olderLocals, MAX_PERSISTED_LOCAL_IDS) || ownUpdated;
-    ownUpdated = prependBoundedOlder(this.ownState.remoteMessageIds, olderRemotes, MAX_PERSISTED_LOCAL_IDS) || ownUpdated;
 
-    if (ownUpdated) {
+    if (revokedUpdated && !this.persistRevokedShard()) {
+      // Do not delete victims if we could not persist immortal revocations first.
+      return;
+    }
+    if (ownShardUpdated) {
       this.ownState.updatedAt = Date.now();
       try {
         storage.setItem(this.shardKey, JSON.stringify(this.ownState));
       } catch {
-        // Do not delete victims if we could not persist promoted local overrides & merged history.
         return;
       }
     }
-    const retainedRevoked = new Set(this.ownState.revokedRemoteIds);
+
+    const retainedRevoked = new Set(this.ownRevokedIds);
     for (const v of victims) {
       let hasUnretainedCollision = false;
       for (const localId of [...v.state.localMessageIds, ...v.state.revokedRemoteIds]) {
@@ -1841,28 +1903,34 @@ export class LocalChatPrivacyStore {
       }
       if (hasUnretainedCollision) continue;
       try {
+        // Skip deletion if the owning tab concurrently modified this victim shard since inspection.
+        if (storage.getItem(v.key) !== v.raw) continue;
         storage.removeItem(v.key);
       } catch {
-        // Ignore removal errors; promoted overrides are already persisted in ownState.revokedRemoteIds.
+        // Ignore removal errors; immortal revocations are already persisted in `:r:`.
       }
     }
   }
 
-  private persistOwnShard(): void {
+  private persistOwnShards(): void {
     if (!this.storage) return;
-    if (!this.lastDiskReadFailed && this.ownState.revokedRemoteIds.length > MAX_PERSISTED_LOCAL_IDS) {
-      // Garbage-collect revoked overrides only when they no longer appear in any disk shard's remoteMessageIds.
-      this.ownState.revokedRemoteIds = this.ownState.revokedRemoteIds.filter((id) =>
-        this.diskRawRemoteMsgSet.has(id),
-      );
-    }
-    this.ownState.updatedAt = Date.now();
-    const serialized = JSON.stringify(this.ownState);
-    try {
-      this.storage.setItem(this.shardKey, serialized);
-    } catch {
-      // Quota/write failure still fails closed because unknown provenance defaults to local-only.
+    // Strip any IDs known local locally or on disk BEFORE serializing so an open tab can never
+    // republish a stale remote permission from memory!
+    this.scrubOwnRemoteIds();
+    // Always persist immortal revocations FIRST so a quota failure on session shard never drops revocations.
+    if (this.ownRevokedIds.length > 0 && !this.persistRevokedShard()) {
       return;
+    }
+    if (this.hasOwnSessionData()) {
+      this.ownState.updatedAt = Date.now();
+      const serialized = JSON.stringify(this.ownState);
+      try {
+        this.storage.setItem(this.shardKey, serialized);
+        this.hasOwnShardWrites = true;
+      } catch {
+        // Quota/write failure still fails closed because unknown provenance defaults to local-only.
+        return;
+      }
     }
     this.pruneExcessShards();
     this.refreshFromDisk();
@@ -1887,7 +1955,7 @@ export class LocalChatPrivacyStore {
           -MAX_PERSISTED_LOCAL_IDS,
         ),
         remoteMessageIds: [],
-        revokedRemoteIds: [],
+        revokedRemoteIds: [...this.ownRevokedIds],
       };
     }
     if (!mutate(latest)) {
@@ -1912,48 +1980,85 @@ export class LocalChatPrivacyStore {
   }
 
   markLocalChat(chatKey: string | undefined, messageIds: readonly string[] = []): void {
+    // Update in-memory session state, ownState, AND ownRevokedIds BEFORE probing storage so even
+    // a transient storage probe error never leaves stale remote entries in `ownState`!
+    let ownChanged = false;
+    let revokedChanged = false;
+    const evictedIds: string[] = [];
+
     if (chatKey) {
       this.sessionLocalChatSet.add(chatKey);
+      ownChanged = pushBoundedMru(this.ownState.localChatKeys, chatKey, MAX_PERSISTED_LOCAL_IDS) || ownChanged;
     }
     for (const id of messageIds) {
       if (!id) continue;
-      this.sessionRemoteMsgSet.delete(id);
+      const wasSessionRemote = this.sessionRemoteMsgSet.delete(id);
       this.sessionLocalMsgSet.add(id);
+      const rIdx = this.ownState.remoteMessageIds.indexOf(id);
+      const wasOwnRemote = rIdx >= 0;
+      if (wasOwnRemote) {
+        this.ownState.remoteMessageIds.splice(rIdx, 1);
+        ownChanged = true;
+      }
+      if (
+        wasSessionRemote ||
+        wasOwnRemote ||
+        this.diskRawRemoteMsgSet.has(id) ||
+        this.seenDiskRemoteMsgSet.has(id) ||
+        this.lastDiskReadFailed
+      ) {
+        revokedChanged = addUnique(this.ownRevokedIds, id) || revokedChanged;
+      }
+      const res = pushBoundedMruWithEviction(this.ownState.localMessageIds, id, MAX_PERSISTED_LOCAL_IDS);
+      if (res.changed) ownChanged = true;
+      for (const evictedId of res.evicted) {
+        evictedIds.push(evictedId);
+        if (
+          this.diskRawRemoteMsgSet.has(evictedId) ||
+          this.seenDiskRemoteMsgSet.has(evictedId) ||
+          this.lastDiskReadFailed
+        ) {
+          revokedChanged = addUnique(this.ownRevokedIds, evictedId) || revokedChanged;
+        }
+      }
     }
+
     const mode = this.probeStorageMode();
     if (mode === "none") return;
     if (mode === "error") {
+      // Storage probe failed: record all affected IDs in `ownRevokedIds` so the next successful write
+      // persists their revocations, and clear disk-derived remote permissions.
+      for (const id of messageIds) {
+        if (id) addUnique(this.ownRevokedIds, id);
+      }
+      for (const evictedId of evictedIds) {
+        if (evictedId) addUnique(this.ownRevokedIds, evictedId);
+      }
       this.failClosedDiskRead();
       return;
     }
     if (mode === "sharded") {
       this.refreshFromDisk();
-      let changed = false;
-      if (chatKey) {
-        changed = pushBoundedMru(this.ownState.localChatKeys, chatKey, MAX_PERSISTED_LOCAL_IDS) || changed;
-      }
       for (const id of messageIds) {
-        if (!id) continue;
-        const rIdx = this.ownState.remoteMessageIds.indexOf(id);
-        if (rIdx >= 0) {
-          this.ownState.remoteMessageIds.splice(rIdx, 1);
-          changed = true;
-        }
-        if (this.diskRawRemoteMsgSet.has(id) || this.seenDiskRemoteMsgSet.has(id)) {
-          changed = addUnique(this.ownState.revokedRemoteIds, id) || changed;
-        }
-        const res = pushBoundedMruWithEviction(this.ownState.localMessageIds, id, MAX_PERSISTED_LOCAL_IDS);
-        if (res.changed) changed = true;
-        for (const evictedId of res.evicted) {
-          // Never let MRU eviction drop a local override for an ID still allowed by another shard/legacy key!
-          if (this.diskRawRemoteMsgSet.has(evictedId) || this.seenDiskRemoteMsgSet.has(evictedId)) {
-            changed = addUnique(this.ownState.revokedRemoteIds, evictedId) || changed;
-          }
+        if (id && (this.diskRawRemoteMsgSet.has(id) || this.seenDiskRemoteMsgSet.has(id) || this.lastDiskReadFailed)) {
+          revokedChanged = addUnique(this.ownRevokedIds, id) || revokedChanged;
         }
       }
-      if (this.hasOwnData() && (changed || !this.hasOwnWrites || !this.lastShardRaws.has(this.shardKey))) {
-        this.hasOwnWrites = true;
-        this.persistOwnShard();
+      for (const evictedId of evictedIds) {
+        if (
+          evictedId &&
+          (this.diskRawRemoteMsgSet.has(evictedId) || this.seenDiskRemoteMsgSet.has(evictedId) || this.lastDiskReadFailed)
+        ) {
+          revokedChanged = addUnique(this.ownRevokedIds, evictedId) || revokedChanged;
+        }
+      }
+      const needsSessionWrite =
+        this.hasOwnSessionData() && (ownChanged || !this.hasOwnShardWrites || !this.lastShardRaws.has(this.shardKey));
+      const needsRevokedWrite =
+        this.ownRevokedIds.length > 0 &&
+        (revokedChanged || !this.hasOwnRevokedWrites || !this.lastShardRaws.has(this.revokedKey));
+      if (needsSessionWrite || needsRevokedWrite) {
+        this.persistOwnShards();
       }
       return;
     }
@@ -1971,6 +2076,14 @@ export class LocalChatPrivacyStore {
         }
         changed = pushBoundedMru(latest.localMessageIds, id, MAX_PERSISTED_LOCAL_IDS) || changed;
       }
+      for (const revId of this.ownRevokedIds) {
+        const rIdx = latest.remoteMessageIds.indexOf(revId);
+        if (rIdx >= 0) {
+          latest.remoteMessageIds.splice(rIdx, 1);
+          changed = true;
+        }
+        changed = addUnique(latest.revokedRemoteIds, revId) || changed;
+      }
       return changed;
     });
   }
@@ -1980,7 +2093,7 @@ export class LocalChatPrivacyStore {
     const eligible: string[] = [];
     for (const id of messageIds) {
       if (!id) continue;
-      if (this.sessionLocalMsgSet.has(id) || this.diskLocalMsgSet.has(id)) {
+      if (this.sessionLocalMsgSet.has(id) || this.diskLocalMsgSet.has(id) || this.ownRevokedIds.includes(id)) {
         this.sessionRemoteMsgSet.delete(id);
         this.sessionLocalMsgSet.add(id);
         continue;
@@ -1996,21 +2109,36 @@ export class LocalChatPrivacyStore {
       return;
     }
     if (mode === "sharded") {
-      const ownLocal = new Set<string>([...this.ownState.localMessageIds, ...this.ownState.revokedRemoteIds]);
+      const ownLocal = new Set<string>([...this.ownState.localMessageIds, ...this.ownRevokedIds]);
       let changed = false;
       for (const id of eligible) {
         if (ownLocal.has(id)) continue;
         changed = pushBoundedMru(this.ownState.remoteMessageIds, id, MAX_PERSISTED_LOCAL_IDS) || changed;
       }
-      if (this.hasOwnData() && (changed || !this.hasOwnWrites || !this.lastShardRaws.has(this.shardKey))) {
-        this.hasOwnWrites = true;
-        this.persistOwnShard();
+      const needsSessionWrite =
+        this.hasOwnSessionData() && (changed || !this.hasOwnShardWrites || !this.lastShardRaws.has(this.shardKey));
+      const needsRevokedWrite =
+        this.ownRevokedIds.length > 0 && (!this.hasOwnRevokedWrites || !this.lastShardRaws.has(this.revokedKey));
+      if (needsSessionWrite || needsRevokedWrite) {
+        this.persistOwnShards();
       }
       return;
     }
     this.commitSingleKeyDelta((latest) => {
-      const latestLocal = new Set<string>([...latest.localMessageIds, ...latest.revokedRemoteIds]);
+      const latestLocal = new Set<string>([
+        ...latest.localMessageIds,
+        ...latest.revokedRemoteIds,
+        ...this.ownRevokedIds,
+      ]);
       let changed = false;
+      for (const revId of this.ownRevokedIds) {
+        const rIdx = latest.remoteMessageIds.indexOf(revId);
+        if (rIdx >= 0) {
+          latest.remoteMessageIds.splice(rIdx, 1);
+          changed = true;
+        }
+        changed = addUnique(latest.revokedRemoteIds, revId) || changed;
+      }
       for (const id of eligible) {
         if (latestLocal.has(id)) {
           this.sessionRemoteMsgSet.delete(id);
@@ -2102,7 +2230,9 @@ export function installZeroEgressAgentManagerGuard(
   let activeTurnAbortedForProviderSwitch = false;
   let localHistoryTainted = false;
   let trustedRemoteHistoryDepth = 0;
-  let localPromptScopeDepth = 0;
+  let pendingExplicitTurn: LocalTurnGuardContext | undefined;
+  let implicitTurnResolver: ((message: unknown) => LocalTurnGuardContext | undefined) | undefined;
+  const activeGenerateTurns: LocalTurnGuardContext[] = [];
   const localOriginMessages = new WeakSet<object>();
   const remoteOriginMessages = new WeakSet<object>();
   const pendingBindings = new Map<string, ApprovalBinding>();
@@ -2195,12 +2325,18 @@ export function installZeroEgressAgentManagerGuard(
         trustedRemoteHistoryDepth -= 1;
       }
     },
-    runWithLocalPromptScope: async <T>(fn: () => Promise<T>): Promise<T> => {
-      localPromptScopeDepth += 1;
+    registerImplicitTurnResolver: (resolver) => {
+      implicitTurnResolver = resolver;
+    },
+    generateResponseForTurn: async (turn, message) => {
+      const prev = pendingExplicitTurn;
+      pendingExplicitTurn = turn;
       try {
-        return await fn();
+        return await manager.generateResponse?.(message);
       } finally {
-        localPromptScopeDepth -= 1;
+        if (pendingExplicitTurn === turn) {
+          pendingExplicitTurn = prev;
+        }
       }
     },
   });
@@ -2226,10 +2362,13 @@ export function installZeroEgressAgentManagerGuard(
       }
       if (agentSnapshot.isLocalModel) {
         localHistoryTainted = true;
+        for (const t of activeGenerateTurns) {
+          t.touchedLocal = true;
+        }
       }
       if (
         activeTurnAbortedForProviderSwitch ||
-        ((activeTurnStartedLocal || localPromptScopeDepth > 0) && !agentSnapshot.isLocalModel)
+        ((activeTurnStartedLocal || activeGenerateTurns.some((t) => t.startedLocal)) && !agentSnapshot.isLocalModel)
       ) {
         throw makeAbortError();
       }
@@ -2509,25 +2648,41 @@ export function installZeroEgressAgentManagerGuard(
       this: GuardableAgentManager,
       message: unknown,
     ) {
-      // If Persona._respond started this prompt under a local provider/agent and the provider
-      // switched away during pre-generateResponse awaits (_syncHistory / processAttachments),
-      // refuse to forward the local prompt and its attachments to a remote provider!
-      if (localPromptScopeDepth > 0) {
-        const snap = captureCurrentSnapshot();
-        if (!snap.isLocalModel || snap.modelProviderMismatch) {
-          localHistoryTainted = true;
-          if (typeof this.stopStreaming === "function") {
-            this.stopStreaming("Switched provider before a Neurodesk Local zero-egress prompt started.");
-          }
-          return;
-        }
+      const turn = pendingExplicitTurn ?? implicitTurnResolver?.(message);
+      if (pendingExplicitTurn === turn) {
+        pendingExplicitTurn = undefined;
       }
+      // If THIS individual Persona._respond turn started under a local provider/agent and the
+      // provider switched away during pre-generateResponse awaits (_syncHistory / processAttachments),
+      // refuse to forward this local prompt and its attachments to a remote provider without
+      // interfering with other concurrent remote turns!
+      const entrySnap = captureCurrentSnapshot();
+      if (turn?.startedLocal && (!entrySnap.isLocalModel || entrySnap.modelProviderMismatch)) {
+        turn.generationBlocked = true;
+        turn.touchedLocal = true;
+        localHistoryTainted = true;
+        const reason = "Switched provider before a Neurodesk Local zero-egress prompt started.";
+        if (typeof this.stopStreaming === "function") {
+          this.stopStreaming(reason);
+        }
+        this._agentEvent?.emit?.({ type: "error", data: { error: new Error(reason) } });
+        return;
+      }
+
+      if (turn) {
+        turn.generationStarted = true;
+        if (entrySnap.isLocalModel || entrySnap.providerId === BROWSER_LOCAL_PROVIDER_ID) {
+          turn.touchedLocal = true;
+        }
+        turn.onGenerationStart?.();
+        activeGenerateTurns.push(turn);
+      }
+
       turnDepth += 1;
       let startedAsLocal = false;
       if (turnDepth === 1) {
-        const snap = captureCurrentSnapshot();
-        startedAsLocal = snap.isLocalModel || snap.providerId === BROWSER_LOCAL_PROVIDER_ID;
-        activeTurnStartedLocal = snap.isLocalModel;
+        startedAsLocal = entrySnap.isLocalModel || entrySnap.providerId === BROWSER_LOCAL_PROVIDER_ID;
+        activeTurnStartedLocal = entrySnap.isLocalModel;
         activeTurnAbortedForProviderSwitch = false;
         if (startedAsLocal) {
           localHistoryTainted = true;
@@ -2541,8 +2696,22 @@ export function installZeroEgressAgentManagerGuard(
       try {
         return await origGenerateResponse.call(this, message);
       } finally {
+        const endSnap = captureCurrentSnapshot();
+        const endedAsLocal =
+          startedAsLocal ||
+          activeTurnStartedLocal ||
+          activeTurnAbortedForProviderSwitch ||
+          endSnap.isLocalModel ||
+          endSnap.providerId === BROWSER_LOCAL_PROVIDER_ID;
+        if (turn) {
+          if (endedAsLocal) {
+            turn.touchedLocal = true;
+          }
+          const idx = activeGenerateTurns.lastIndexOf(turn);
+          if (idx >= 0) activeGenerateTurns.splice(idx, 1);
+          turn.onGenerationEnd?.();
+        }
         if (turnDepth === 1) {
-          const endedAsLocal = startedAsLocal || activeTurnStartedLocal || activeTurnAbortedForProviderSwitch;
           tagHistoryEntries(endedAsLocal);
         }
         turnDepth -= 1;
@@ -2585,8 +2754,14 @@ export function installZeroEgressAgentManagerGuard(
     wrapAgentStreamForApprovalBinding();
 
     const snap = captureCurrentSnapshot();
+    if (snap.isLocalModel) {
+      for (const t of activeGenerateTurns) {
+        t.touchedLocal = true;
+      }
+    }
     const localTurnSwitchedAway =
-      activeTurnStartedLocal && (!snap.isLocalModel || snap.modelProviderMismatch);
+      (activeTurnStartedLocal || activeGenerateTurns.some((t) => t.startedLocal)) &&
+      (!snap.isLocalModel || snap.modelProviderMismatch);
 
     if (localTurnSwitchedAway || (turnDepth > 0 && snap.modelProviderMismatch)) {
       abortLocalTurnForProviderChange();
@@ -2733,6 +2908,96 @@ export function installZeroEgressPersonaGuard(
           (mgr._agentConfig?.model !== undefined && isBrowserLocalLanguageModel(mgr._agentConfig.model))),
     );
 
+  // Per-persona turn isolation state so overlapping `_respond()` calls neither cross-block nor
+  // cross-attribute user prompts or bot replies, and in-flight remote prompts are NOT persisted
+  // to disk until the turn actually completes without touching a local model/agent.
+  const activeTurns = new Set<LocalTurnGuardContext>();
+  const inFlightRemotePromptIds = new Set<string>();
+  const knownPromptIds = new Set<string>();
+  const claimedBotIds = new Set<string>();
+
+  const messageMatchesBody = (message: unknown, body: string): boolean => {
+    if (!body) return false;
+    if (typeof message === "string") return message === body;
+    if (Array.isArray(message)) {
+      return message.some(
+        (part) => part && typeof part === "object" && (part as { text?: unknown }).text === body,
+      );
+    }
+    if (message && typeof message === "object") {
+      const m = message as { body?: unknown; text?: unknown; content?: unknown };
+      if (m.body === body || m.text === body || m.content === body) return true;
+    }
+    return false;
+  };
+
+  const resolveImplicitTurn = (message: unknown): LocalTurnGuardContext | undefined => {
+    const candidates = [...activeTurns].filter((t) => !t.usedProxy && !t.generationStarted);
+    if (candidates.length === 0) return undefined;
+    const bodyMatches = candidates.filter((t) => messageMatchesBody(message, t.body));
+    if (bodyMatches.length === 1) return bodyMatches[0];
+    if (candidates.length === 1) return candidates[0];
+    return candidates.find((t) => t.startedLocal) ?? candidates[0];
+  };
+
+  const attachImplicitResolver = (mgr: GuardableAgentManager | undefined): void => {
+    if (!mgr) return;
+    const bridge = managerPrivacyBridges.get(mgr);
+    if (bridge) {
+      bridge.registerImplicitTurnResolver(resolveImplicitTurn);
+      return;
+    }
+    let state = personaUnguardedTurnState.get(mgr);
+    if (!state) {
+      state = { pendingTurn: undefined, resolveImplicitTurn };
+      personaUnguardedTurnState.set(mgr, state);
+      const origMgrGenerate = mgr.generateResponse;
+      if (typeof origMgrGenerate === "function") {
+        const capturedState = state;
+        mgr.generateResponse = async function personaGuardedGenerateResponse(
+          this: GuardableAgentManager,
+          message: unknown,
+        ) {
+          const turn = capturedState.pendingTurn ?? capturedState.resolveImplicitTurn?.(message);
+          if (capturedState.pendingTurn === turn) {
+            capturedState.pendingTurn = undefined;
+          }
+          const hasAgentConfig = Boolean(this._agentConfig);
+          const entryLocal = hasAgentConfig
+            ? isAgentStrictlyLocal(this) && isLocalProviderConfigId(this.activeProvider)
+            : isLocalProviderConfigId(this.activeProvider);
+          if (turn?.startedLocal && !entryLocal) {
+            turn.generationBlocked = true;
+            turn.touchedLocal = true;
+            const reason = "Switched provider before a Neurodesk Local zero-egress prompt started.";
+            this.stopStreaming?.(reason);
+            this._agentEvent?.emit?.({ type: "error", data: { error: new Error(reason) } });
+            return;
+          }
+          if (turn) {
+            turn.generationStarted = true;
+            if (entryLocal || isAgentStrictlyLocal(this) || isLocalProviderConfigId(this.activeProvider)) {
+              turn.touchedLocal = true;
+            }
+            turn.onGenerationStart?.();
+          }
+          try {
+            return await origMgrGenerate.call(this, message);
+          } finally {
+            if (turn) {
+              if (isAgentStrictlyLocal(this) || isLocalProviderConfigId(this.activeProvider)) {
+                turn.touchedLocal = true;
+              }
+              turn.onGenerationEnd?.();
+            }
+          }
+        };
+      }
+    } else {
+      state.resolveImplicitTurn = resolveImplicitTurn;
+    }
+  };
+
   // Sync once per operation using a zero-copy O(1) snapshot so reopening a saved chat with
   // local or unknown-provenance messages taints its AgentManager without blocking the main thread.
   const syncReopenedLocalTaint = (): LocalChatPrivacySnapshot => {
@@ -2744,6 +3009,9 @@ export function installZeroEgressPersonaGuard(
     for (const m of msgs) {
       if (m.metadata?.model?.id && isLocalProviderConfigId(m.metadata.model.id) && typeof m.id === "string") {
         explicitLocalIds.push(m.id);
+      }
+      if (typeof m.id === "string" && inFlightRemotePromptIds.has(m.id)) {
+        continue;
       }
       if (!hasLocalOrUnknownMsg && snap.isMessageLocalOnly(chatKey, m, isLocalProviderConfigId)) {
         hasLocalOrUnknownMsg = true;
@@ -2761,30 +3029,63 @@ export function installZeroEgressPersonaGuard(
   syncReopenedLocalTaint();
   void persona.model?.ready?.then(() => syncReopenedLocalTaint()).catch(() => {});
 
-  const ensureUnguardedManagerLocalPromptScope = (
-    mgr: GuardableAgentManager | undefined,
-  ): { depth: number } | undefined => {
-    if (!mgr || managerPrivacyBridges.has(mgr)) return undefined;
-    let scope = personaLocalPromptScopes.get(mgr);
-    if (!scope) {
-      scope = { depth: 0 };
-      personaLocalPromptScopes.set(mgr, scope);
-      const origMgrGenerate = mgr.generateResponse;
-      if (typeof origMgrGenerate === "function") {
-        const capturedScope = scope;
-        mgr.generateResponse = async function personaGuardedGenerateResponse(
-          this: GuardableAgentManager,
-          message: unknown,
-        ) {
-          if (capturedScope.depth > 0 && !(isLocalProviderConfigId(this.activeProvider) || isAgentStrictlyLocal(this))) {
-            return;
-          }
-          return await origMgrGenerate.call(this, message);
-        };
+  const runTurnGenerateResponse = async (
+    mgr: GuardableAgentManager,
+    turn: LocalTurnGuardContext,
+    message: unknown,
+  ): Promise<unknown> => {
+    turn.usedProxy = true;
+    const bridge = managerPrivacyBridges.get(mgr);
+    if (bridge) {
+      return await bridge.generateResponseForTurn(turn, message);
+    }
+    attachImplicitResolver(mgr);
+    const state = personaUnguardedTurnState.get(mgr);
+    if (state) {
+      const prev = state.pendingTurn;
+      state.pendingTurn = turn;
+      try {
+        return await mgr.generateResponse?.(message);
+      } finally {
+        if (state.pendingTurn === turn) {
+          state.pendingTurn = prev;
+        }
       }
     }
-    return scope;
+    return await mgr.generateResponse?.(message);
   };
+
+  const createAgentTurnProxy = (
+    mgr: GuardableAgentManager,
+    turn: LocalTurnGuardContext,
+  ): GuardableAgentManager =>
+    new Proxy(mgr, {
+      get(target, prop) {
+        if (prop === "generateResponse" && typeof target.generateResponse === "function") {
+          return (message: unknown) => runTurnGenerateResponse(target, turn, message);
+        }
+        const value = Reflect.get(target, prop, target);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+      set(target, prop, value) {
+        return Reflect.set(target, prop, value, target);
+      },
+    });
+
+  const createPersonaTurnProxy = (self: GuardablePersona, turn: LocalTurnGuardContext): GuardablePersona =>
+    new Proxy(self, {
+      get(target, prop) {
+        if (prop === "_agent" || prop === "agentManager") {
+          const mgr = Reflect.get(target, prop, target) as GuardableAgentManager | undefined;
+          return mgr ? createAgentTurnProxy(mgr, turn) : mgr;
+        }
+        const value = Reflect.get(target, prop, target);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+      set(target, prop, value) {
+        return Reflect.set(target, prop, value, target);
+      },
+    });
 
   const origRespond = persona._respond;
   if (typeof origRespond === "function") {
@@ -2797,6 +3098,7 @@ export function installZeroEgressPersonaGuard(
     ) {
       const chatKey = getChatKey();
       const mgr = getAgent();
+      attachImplicitResolver(mgr);
       // Match Jupyternaut `_respond()` (`persona.js:119-123`): `setActiveProvider(provider)` is ONLY
       // called when `provider` resolves AND differs from `this._agent.activeProvider`. If the cached
       // agent is already local and `setActiveProvider` will be skipped, the turn still runs locally!
@@ -2814,13 +3116,17 @@ export function installZeroEgressPersonaGuard(
             mgr?._agentConfig?.providerInfo?.id !== BROWSER_LOCAL_PROVIDER_ID &&
             !startAgentLocal));
 
-      // Register the incoming prompt's authorship-time provenance BEFORE `syncReopenedLocalTaint()`
-      // so a newly appended remote prompt in a reopened local chat is never misclassified as local!
+      if (messageId) {
+        knownPromptIds.add(messageId);
+      }
+
+      // Register local turns immediately; hold remote prompt IDs in-memory (`inFlightRemotePromptIds`)
+      // and persist them to `store` ONLY in `finally` after confirming the turn never touched a local model!
       if (isLocal) {
         store.markLocalChat(chatKey, messageId ? [messageId] : []);
         if (mgr) managerPrivacyBridges.get(mgr)?.markLocalTainted();
       } else if (isConfirmedRemote && messageId) {
-        store.markRemoteMessages([messageId]);
+        inFlightRemotePromptIds.add(messageId);
       }
 
       syncReopenedLocalTaint();
@@ -2828,46 +3134,69 @@ export function installZeroEgressPersonaGuard(
         (this.model?.messages ?? []).map((m) => m.id).filter((id): id is string => typeof id === "string"),
       );
 
-      const invokeOrigRespond = async () => {
-        if (!isLocal) {
-          await origRespond.call(this, messageId, body, attachments, provider);
-          return;
+      let preGenBotIds = new Set<string>();
+      const turnBotReplies: GuardableChatMessage[] = [];
+      const captureTurnBotReplies = (baselineIds: ReadonlySet<string>) => {
+        for (const m of this.model?.messages ?? []) {
+          if (typeof m.id !== "string" || !m.id) continue;
+          if (m.sender?.bot !== true) continue;
+          if (baselineIds.has(m.id) || claimedBotIds.has(m.id) || knownPromptIds.has(m.id)) continue;
+          claimedBotIds.add(m.id);
+          turnBotReplies.push(m);
         }
-        const bridge = mgr ? managerPrivacyBridges.get(mgr) : undefined;
-        if (bridge) {
-          await bridge.runWithLocalPromptScope(() => origRespond.call(this, messageId, body, attachments, provider));
-          return;
-        }
-        const fallbackScope = ensureUnguardedManagerLocalPromptScope(mgr);
-        if (fallbackScope) {
-          fallbackScope.depth += 1;
-          try {
-            await origRespond.call(this, messageId, body, attachments, provider);
-          } finally {
-            fallbackScope.depth -= 1;
-          }
-          return;
-        }
-        await origRespond.call(this, messageId, body, attachments, provider);
       };
 
+      const turn: LocalTurnGuardContext = {
+        body,
+        startedLocal: isLocal,
+        touchedLocal: isLocal,
+        generationStarted: false,
+        generationBlocked: false,
+        usedProxy: false,
+        onGenerationStart: () => {
+          preGenBotIds = new Set(
+            (this.model?.messages ?? [])
+              .filter((m) => m.sender?.bot === true && typeof m.id === "string")
+              .map((m) => m.id as string),
+          );
+        },
+        onGenerationEnd: () => {
+          captureTurnBotReplies(preGenBotIds);
+        },
+      };
+
+      activeTurns.add(turn);
+      const turnProxy = createPersonaTurnProxy(this, turn);
       try {
-        await invokeOrigRespond();
+        await origRespond.call(turnProxy, messageId, body, attachments, provider);
       } finally {
-        const afterMsgs = this.model?.messages ?? [];
-        const newMsgs = afterMsgs.filter((m) => typeof m.id === "string" && !beforeIds.has(m.id));
-        const newIds = newMsgs.map((m) => m.id as string);
+        activeTurns.delete(turn);
+        if (messageId) {
+          inFlightRemotePromptIds.delete(messageId);
+        }
+        // Only sweep trailing bot replies outside `generateResponse` when this turn was NOT blocked
+        // and no other turn is concurrently in flight (never claiming another turn's prompt or reply!).
+        if (!turn.generationBlocked && activeTurns.size === 0) {
+          captureTurnBotReplies(beforeIds);
+        }
         const endMgr = getAgent();
-        const endLocal = isLocal || isLocalProviderConfigId(endMgr?.activeProvider) || isAgentStrictlyLocal(endMgr);
+        const endLocal =
+          turn.touchedLocal ||
+          isLocal ||
+          (!turn.generationStarted &&
+            (isLocalProviderConfigId(endMgr?.activeProvider) || isAgentStrictlyLocal(endMgr)));
         if (endLocal) {
-          // Include `messageId` as well as `newIds` so a prompt handled by a local agent can
-          // never retain remote provenance even if a switch failed or provider changed mid-turn.
-          const allLocalIds = messageId ? [messageId, ...newIds] : newIds;
+          const allLocalIds: string[] = [];
+          if (messageId) allLocalIds.push(messageId);
+          for (const m of turnBotReplies) {
+            if (typeof m.id === "string") allLocalIds.push(m.id);
+          }
           store.markLocalChat(chatKey, allLocalIds);
-        } else if (isConfirmedRemote && newMsgs.length > 0) {
+        } else if (isConfirmedRemote) {
           const localNewIds: string[] = [];
           const remoteNewIds: string[] = [];
-          for (const m of newMsgs) {
+          if (messageId) remoteNewIds.push(messageId);
+          for (const m of turnBotReplies) {
             const id = m.id as string;
             if (m.metadata?.model?.id && isLocalProviderConfigId(m.metadata.model.id)) {
               localNewIds.push(id);
