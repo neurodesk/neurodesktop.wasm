@@ -41,10 +41,10 @@ export const LOCAL_AI_OFFLINE_MODELS: readonly string[] = [
 ];
 
 /** Exact WebGPU/WASM ONNX dtypes requested by `ai-local-model.ts` (`BROWSER_LOCAL_MODEL_DTYPES`). */
-export const LOCAL_AI_OFFLINE_MODEL_DTYPES: Readonly<Record<string, readonly string[]>> = {
-  "onnx-community/Qwen2.5-0.5B-Instruct": ["q4f16", "q4"],
-  "HuggingFaceTB/SmolLM2-360M-Instruct": ["q4f16", "q4"],
-  "HuggingFaceTB/SmolLM2-135M-Instruct": ["q4f16", "q4"],
+export const LOCAL_AI_OFFLINE_MODEL_DTYPES: Readonly<Record<string, { readonly webgpu: string; readonly wasm: string }>> = {
+  "onnx-community/Qwen2.5-0.5B-Instruct": { webgpu: "q4f16", wasm: "q4" },
+  "HuggingFaceTB/SmolLM2-360M-Instruct": { webgpu: "q4f16", wasm: "q4" },
+  "HuggingFaceTB/SmolLM2-135M-Instruct": { webgpu: "q4f16", wasm: "q4" },
 };
 
 /** Explicit CacheStorage bucket name(s) used by Browser-Local AI (Transformers.js) model weights. */
@@ -52,6 +52,17 @@ export const LOCAL_AI_CACHE_NAMES: readonly string[] = ["transformers-cache"];
 
 function escapeRegExp(raw: string): string {
   return raw.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+async function detectUsableWebGpu(): Promise<boolean> {
+  try {
+    if (typeof navigator === "undefined" || !("gpu" in navigator)) return false;
+    const gpu = (navigator as unknown as { gpu?: { requestAdapter?: () => Promise<unknown | null> } }).gpu;
+    if (!gpu || typeof gpu.requestAdapter !== "function") return false;
+    return Boolean(await gpu.requestAdapter());
+  } catch {
+    return false;
+  }
 }
 
 /**
@@ -107,18 +118,26 @@ function matchLocalAiModelArtifact(
 }
 
 /**
- * Detects which built-in Neurodesk Local AI ONNX models have a runner-compatible quantized
- * ONNX graph file (`_q4f16.onnx` or `_q4.onnx`), `tokenizer.json`, AND `config.json` all
- * cached under the SAME `(origin, prefix, revision)` scope for the exact model ID.
+ * Detects which built-in Neurodesk Local AI ONNX models have the exact Transformers.js causal-LM
+ * artifacts cached under the SAME `(origin, prefix, revision)` scope for the exact model ID:
+ * - root `config.json` (not nested)
+ * - root `tokenizer.json` (not nested)
+ * - exact `onnx/model_<dtype>.onnx` usable on the current device (`wasm` dtype always works;
+ *   `webgpu` dtype is accepted only when `opts.hasWebGpu === true`).
  */
-export function detectCachedLocalAiModels(urls: readonly string[]): string[] {
+export function detectCachedLocalAiModels(
+  urls: readonly string[],
+  opts?: { hasWebGpu?: boolean },
+): string[] {
+  const hasWebGpu = opts?.hasWebGpu === true;
   const found: string[] = [];
   for (const modelId of LOCAL_AI_OFFLINE_MODELS) {
-    const allowedDtypes = LOCAL_AI_OFFLINE_MODEL_DTYPES[modelId] ?? ["q4f16", "q4"];
-    const onnxGraphRe = new RegExp(
-      `(?:^|/)[^/]+_(?:${allowedDtypes.map(escapeRegExp).join("|")})\\.onnx$`,
-      "i",
-    );
+    const dtypes = LOCAL_AI_OFFLINE_MODEL_DTYPES[modelId];
+    if (!dtypes) continue;
+    const allowedGraphPaths = new Set<string>([`onnx/model_${dtypes.wasm.toLowerCase()}.onnx`]);
+    if (hasWebGpu) {
+      allowedGraphPaths.add(`onnx/model_${dtypes.webgpu.toLowerCase()}.onnx`);
+    }
     const byScope = new Map<string, { hasOnnx: boolean; hasTokenizer: boolean; hasConfig: boolean }>();
     for (const u of urls) {
       const hit = matchLocalAiModelArtifact(u, modelId);
@@ -128,9 +147,10 @@ export function detectCachedLocalAiModels(urls: readonly string[]): string[] {
         state = { hasOnnx: false, hasTokenizer: false, hasConfig: false };
         byScope.set(hit.scopeKey, state);
       }
-      if (onnxGraphRe.test(hit.relPath)) state.hasOnnx = true;
-      if (/(?:^|\/)tokenizer\.json$/i.test(hit.relPath)) state.hasTokenizer = true;
-      if (/(?:^|\/)config\.json$/i.test(hit.relPath)) state.hasConfig = true;
+      const lowerRel = hit.relPath.toLowerCase();
+      if (allowedGraphPaths.has(lowerRel)) state.hasOnnx = true;
+      if (lowerRel === "tokenizer.json") state.hasTokenizer = true;
+      if (lowerRel === "config.json") state.hasConfig = true;
     }
     for (const state of byScope.values()) {
       if (state.hasOnnx && state.hasTokenizer && state.hasConfig) {
@@ -672,7 +692,8 @@ async function defaultInspectOfflineCaches(expectedPyodideVersion: string): Prom
         }
       }
     }
-    localAiModelsCached = detectCachedLocalAiModels(mlUrls);
+    const hasWebGpu = await detectUsableWebGpu();
+    localAiModelsCached = detectCachedLocalAiModels(mlUrls, { hasWebGpu });
   } catch (err) {
     localAiCacheError = err instanceof Error ? err.message : String(err);
   }
