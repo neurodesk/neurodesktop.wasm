@@ -1565,6 +1565,110 @@ function parseStrictStringArrayField(value: unknown, fieldName: string): string[
   return value;
 }
 
+/**
+ * Surgically removes every top-level member matching `fieldName` from a valid JSON object string
+ * without re-escaping remaining members (preserving literal unpaired surrogates or scientific-notation
+ * numbers verbatim so the output is strictly shorter than `raw`).
+ */
+function stripJsonTopLevelField(raw: string, fieldName: string): string | null {
+  const n = raw.length;
+  let i = 0;
+  const skipWs = () => {
+    while (i < n && (raw[i] === " " || raw[i] === "\t" || raw[i] === "\n" || raw[i] === "\r")) i += 1;
+  };
+  const scanString = (): number => {
+    i += 1;
+    while (i < n) {
+      const ch = raw[i];
+      if (ch === "\\") {
+        i += 2;
+      } else if (ch === '"') {
+        i += 1;
+        return i;
+      } else {
+        i += 1;
+      }
+    }
+    return n;
+  };
+  const scanValue = (): void => {
+    skipWs();
+    if (i >= n) return;
+    const ch = raw[i];
+    if (ch === '"') {
+      scanString();
+      return;
+    }
+    if (ch === "{" || ch === "[") {
+      let depth = 1;
+      i += 1;
+      while (i < n && depth > 0) {
+        const c = raw[i];
+        if (c === '"') {
+          scanString();
+        } else if (c === "{" || c === "[") {
+          depth += 1;
+          i += 1;
+        } else if (c === "}" || c === "]") {
+          depth -= 1;
+          i += 1;
+        } else {
+          i += 1;
+        }
+      }
+      return;
+    }
+    while (i < n && raw[i] !== "," && raw[i] !== "}" && raw[i] !== "]" && !/\s/.test(raw[i])) {
+      i += 1;
+    }
+  };
+
+  skipWs();
+  if (raw[i] !== "{") return null;
+  i += 1;
+  const keptMembers: string[] = [];
+  let removedAny = false;
+  while (i < n) {
+    skipWs();
+    if (raw[i] === "}") {
+      i += 1;
+      break;
+    }
+    const memberStart = i;
+    if (raw[i] !== '"') return null;
+    const keyStart = i;
+    const keyEnd = scanString();
+    let parsedKey: unknown;
+    try {
+      parsedKey = JSON.parse(raw.slice(keyStart, keyEnd));
+    } catch {
+      return null;
+    }
+    skipWs();
+    if (raw[i] !== ":") return null;
+    i += 1;
+    scanValue();
+    const memberEnd = i;
+    if (parsedKey === fieldName) {
+      removedAny = true;
+    } else {
+      keptMembers.push(raw.slice(memberStart, memberEnd));
+    }
+    skipWs();
+    if (raw[i] === ",") {
+      i += 1;
+    } else if (raw[i] === "}") {
+      i += 1;
+      break;
+    } else {
+      return null;
+    }
+  }
+  if (!removedAny) return null;
+  const result = `{${keptMembers.join(",")}}`;
+  return result.length < raw.length ? result : null;
+}
+
 type StorageModeProbe = "none" | "sharded" | "single" | "error";
 
 export interface LocalChatPrivacySnapshot {
@@ -1983,8 +2087,9 @@ export class LocalChatPrivacyStore {
           // Emergency zero-quota rewrite: clear ALL `remoteMessageIds` while preserving ALL local
           // overrides (`localChatKeys`, `localMessageIds`, `revokedRemoteIds`). Writing zero remote
           // IDs is 100% confluent across concurrent writers (a later interleaved write can never
-          // restore another writer's removed grant), and omitting `updatedAt` whenever re-serializing
-          // it (e.g. `1e12` -> `1000000000000`) would not shrink guarantees `nextRaw.length < raw.length`!
+          // restore another writer's removed grant). If JSON.stringify would not shrink (for example,
+          // literal unpaired surrogates in local IDs escaping to `\uD800`), fall back to surgical
+          // top-level JSON member stripping so `nextRaw.length < raw.length` ALWAYS holds!
           const compact: Record<string, unknown> = {};
           if (parsed.localChatKeys.length > 0) compact.localChatKeys = parsed.localChatKeys;
           if (parsed.localMessageIds.length > 0) compact.localMessageIds = parsed.localMessageIds;
@@ -1994,6 +2099,10 @@ export class LocalChatPrivacyStore {
           if (parsed.updatedAt !== 0) {
             const withTs = JSON.stringify({ updatedAt: parsed.updatedAt, ...compact });
             if (withTs.length < raw.length) nextRaw = withTs;
+          }
+          if (nextRaw.length >= raw.length) {
+            const stripped = stripJsonTopLevelField(raw, "remoteMessageIds");
+            if (stripped !== null) nextRaw = stripped;
           }
           matchingShrinkableRecords.push({ key: k, raw, nextRaw });
         }
@@ -2176,19 +2285,19 @@ export class LocalChatPrivacyStore {
       return colliding;
     };
 
+    const isPureRemoteShard = (v: { state: PersistedLocalChatShard }): boolean =>
+      v.state.localMessageIds.length === 0 &&
+      v.state.revokedRemoteIds.length === 0 &&
+      v.state.localChatKeys.length === 0;
+    const pureRemoteCandidates = otherRemoteShards.filter(isPureRemoteShard);
+
     // Fast path for quota recovery when freeing space FOR `:r:` (pure-remote victims only, no recursion,
     // never deleting mixed or local-only shards that carry localChatKeys/localMessageIds/revokedRemoteIds).
     if (onlyZeroRevocationVictims) {
-      const zeroRevCandidates = otherRemoteShards.filter(
-        (v) =>
-          v.state.localMessageIds.length === 0 &&
-          v.state.revokedRemoteIds.length === 0 &&
-          v.state.localChatKeys.length === 0,
-      );
-      const count = Math.min(zeroRevCandidates.length, Math.max(0, forceEvictCount));
+      const count = Math.min(pureRemoteCandidates.length, Math.max(0, forceEvictCount));
       let removed = 0;
       for (let i = 0; i < count; i++) {
-        const v = zeroRevCandidates[i];
+        const v = pureRemoteCandidates[i];
         try {
           if (storage.getItem(v.key) !== v.raw) continue;
           storage.removeItem(v.key);
@@ -2200,8 +2309,9 @@ export class LocalChatPrivacyStore {
       return removed;
     }
 
-    // Select budget victims (oldest remote excess + oldest local excess), plus additional oldest
-    // candidates when `forceEvictCount > 0` under quota pressure.
+    // Select budget victims (oldest remote excess + oldest local excess), plus ONLY pure-remote
+    // candidates when `forceEvictCount > 0` under quota pressure (so quota recovery never deletes
+    // mixed or local-only shards carrying `localChatKeys`/`localMessageIds`/`revokedRemoteIds`).
     const victimSet = new Set<{ key: string; raw: string; state: PersistedLocalChatShard }>();
     for (let i = 0; i < Math.min(remoteBudgetExcess, otherRemoteShards.length); i++) {
       victimSet.add(otherRemoteShards[i]);
@@ -2209,8 +2319,11 @@ export class LocalChatPrivacyStore {
     for (let i = 0; i < Math.min(localBudgetExcess, otherLocalOnlyShards.length); i++) {
       victimSet.add(otherLocalOnlyShards[i]);
     }
-    const targetCount = Math.max(victimSet.size, Math.min(allCandidates.length, Math.max(0, forceEvictCount)));
-    for (const c of allCandidates) {
+    const targetCount = Math.max(
+      victimSet.size,
+      Math.min(victimSet.size + pureRemoteCandidates.length, Math.max(0, forceEvictCount)),
+    );
+    for (const c of pureRemoteCandidates) {
       if (victimSet.size >= targetCount) break;
       victimSet.add(c);
     }
@@ -2226,7 +2339,7 @@ export class LocalChatPrivacyStore {
     }
 
     // Persist promotions WITHOUT mutating `this.ownRevokedIds` on failure, so a quota-blocked
-    // promotion on one shard never stalls deleting other zero-revocation shards or future grants!
+    // promotion on one shard never stalls deleting other pure-remote shards or future grants!
     if (candidatePromotions.length > 0) {
       const nextRevoked = [...this.ownRevokedIds, ...candidatePromotions];
       if (this.persistRevokedShard(nextRevoked).ok) {
@@ -2251,13 +2364,12 @@ export class LocalChatPrivacyStore {
     }
 
     // Under quota pressure (`forceEvictCount > 0`), if protected/colliding oldest victims prevented
-    // reaching `forceEvictCount`, fall back to removing later zero-revocation shards so quota recovery
-    // never stalls behind a single protected shard!
+    // reaching `forceEvictCount`, fall back to removing later pure-remote shards so quota recovery
+    // never stalls behind a single protected shard and never deletes local-bearing shards!
     if (forceEvictCount > 0 && removedCount < forceEvictCount) {
-      for (const c of allCandidates) {
+      for (const c of pureRemoteCandidates) {
         if (removedCount >= forceEvictCount) break;
         if (victimSet.has(c)) continue;
-        if (collidingLocalIdsFor(c).length > 0) continue;
         try {
           if (storage.getItem(c.key) !== c.raw) continue;
           storage.removeItem(c.key);

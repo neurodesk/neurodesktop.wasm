@@ -2900,6 +2900,121 @@ test("Track 1: installZeroEgressFactoryGuard filters runtime tools and binds app
     false,
     "SecurityError after an initial QuotaExceededError must NOT invoke fallback to delete the target shard's sibling grant",
   );
+
+  // Round 22 (Sol Round 21 P2 #1): When fallback shrinks a mixed shard and frees JUST enough room for `:r:`
+  // (leaving too little room for the subsequent `localShardKey` write), the general quota retry in
+  // `persistLocalAndRevokedShards` MUST NOT delete the rewritten mixed shard or lose its `localChatKeys`!
+  const tightMixedMap = new Map<string, string>();
+  const tightMixedKey = `${LOCAL_CHAT_HISTORY_STORAGE_KEY}:s:mixed-tight-tab`;
+  tightMixedMap.set(
+    tightMixedKey,
+    JSON.stringify({
+      updatedAt: 1000,
+      localChatKeys: ["tight-phi.chat"],
+      localMessageIds: ["m-tight-loc"],
+      revokedRemoteIds: ["m-tight-prior"],
+      // Large remote array (~160 chars) so shrinking frees enough room for `:r:` (~115 chars)
+      // while leaving too little room for `this.localShardKey` (~130 chars)!
+      remoteMessageIds: [
+        "m-tight-rev",
+        "m-tight-pad-0000000000000000000000000000000000000000",
+        "m-tight-pad-1111111111111111111111111111111111111111",
+        "m-tight-pad-2222222222222222222222222222222222222222",
+      ],
+    }),
+  );
+  tightMixedMap.set("filler", "x".repeat(500));
+  let tightMixedCap = 0;
+  for (const [k, v] of tightMixedMap) tightMixedCap += k.length + v.length;
+  const tightMixedStorage = {
+    get length() { return tightMixedMap.size; },
+    key(index: number) { return [...tightMixedMap.keys()][index] ?? null; },
+    getItem(k: string) { return tightMixedMap.get(k) ?? null; },
+    setItem(k: string, v: string) {
+      let used = 0;
+      for (const [ek, ev] of tightMixedMap) {
+        if (ek !== k) used += ek.length + ev.length;
+      }
+      if (used + k.length + v.length > tightMixedCap) {
+        const err = new Error("QuotaExceededError");
+        err.name = "QuotaExceededError";
+        throw err;
+      }
+      tightMixedMap.set(k, v);
+    },
+    removeItem(k: string) { tightMixedMap.delete(k); },
+  };
+  const tightMixedStore = new LocalChatPrivacyStore(tightMixedStorage);
+  tightMixedStore.markLocalChat("new-turn.chat", ["m-tight-rev"]);
+  // Verify `:r:` WAS written (triggering the subsequent `localShardKey` quota retry!)
+  assert.ok(
+    [...tightMixedMap.keys()].some((k) => k.startsWith(`${LOCAL_CHAT_HISTORY_STORAGE_KEY}:r:`)),
+    "Fallback shrink should free enough room for `:r:` to persist",
+  );
+  // Verify the rewritten mixed shard STILL exists and preserved its `localChatKeys`!
+  assert.ok(
+    tightMixedMap.has(tightMixedKey),
+    "General quota retry for localShardKey must NOT delete the rewritten mixed shard",
+  );
+  const tightMixedReload = new LocalChatPrivacyStore(tightMixedStorage);
+  assert.equal(
+    tightMixedReload.isLocalChat("tight-phi.chat"),
+    true,
+    "Rewritten mixed shard's localChatKeys must survive reload even when localShardKey hits quota",
+  );
+  assert.equal(tightMixedReload.isMessageLocalOnly("c", { id: "m-tight-rev" }, () => false), true);
+  assert.equal(tightMixedReload.isMessageLocalOnly("c", { id: "m-tight-loc" }, () => false), true);
+
+  // Round 22 (Sol Round 21 P2 #2): Literal unpaired surrogates in a saturated legacy record where
+  // `JSON.stringify` would GROW the payload MUST fall back to surgical JSON member stripping so
+  // the rewrite strictly shrinks, fits at 100% quota, preserves local IDs, and revokes the grant!
+  const surrMap = new Map<string, string>();
+  const loneSurrogates = "\uD800\uD800\uD800\uD800\uD800\uD800"; // 6 literal UTF-16 code units -> 36 chars if JSON.stringified!
+  const surrRaw = `{"localMessageIds":["${loneSurrogates}"],"remoteMessageIds":["a"]}`;
+  assert.ok(
+    JSON.stringify({ localMessageIds: [loneSurrogates] }).length > surrRaw.length,
+    "Fixture must trigger JSON.stringify growth from literal unpaired surrogates",
+  );
+  surrMap.set(LOCAL_CHAT_HISTORY_STORAGE_KEY, surrRaw);
+  surrMap.set("filler", "x".repeat(500));
+  let surrCap = 0;
+  for (const [k, v] of surrMap) surrCap += k.length + v.length;
+  const surrStorage = {
+    get length() { return surrMap.size; },
+    key(index: number) { return [...surrMap.keys()][index] ?? null; },
+    getItem(k: string) { return surrMap.get(k) ?? null; },
+    setItem(k: string, v: string) {
+      let used = 0;
+      for (const [ek, ev] of surrMap) {
+        if (ek !== k) used += ek.length + ev.length;
+      }
+      if (used + k.length + v.length > surrCap) {
+        const err = new Error("QuotaExceededError");
+        err.name = "QuotaExceededError";
+        throw err;
+      }
+      surrMap.set(k, v);
+    },
+    removeItem(k: string) { surrMap.delete(k); },
+  };
+  const surrStore = new LocalChatPrivacyStore(surrStorage);
+  assert.equal(surrStore.isMessageLocalOnly("c", { id: "a" }, () => false), false);
+  surrStore.markLocalChat("c", ["a"]);
+  const surrReload = new LocalChatPrivacyStore(surrStorage);
+  assert.equal(
+    surrReload.isMessageLocalOnly("c", { id: "a" }, () => false),
+    true,
+    "Revoking 'a' from a saturated legacy record with literal unpaired surrogates must persist across reload",
+  );
+  assert.equal(
+    surrReload.isMessageLocalOnly("c", { id: loneSurrogates }, () => false),
+    true,
+    "Literal unpaired surrogate localMessageId must be preserved across surgical stripping",
+  );
+  assert.ok(
+    (surrMap.get(LOCAL_CHAT_HISTORY_STORAGE_KEY)?.length ?? Infinity) < surrRaw.length,
+    "Stripped legacy record must be strictly shorter than original raw JSON",
+  );
 });
 
 test("Track 1: allowedLocalToolNames excludes remote HTTP MCP tools from prompt and execution", async () => {
