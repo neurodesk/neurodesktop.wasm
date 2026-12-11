@@ -658,30 +658,116 @@ test("Track 1: installZeroEgressFactoryGuard filters runtime tools and binds app
     "Live binding (tc-real-1) MUST reject empty-string linked toolCallId ('')",
   );
 
-  // (d) Round 8 (Opus P1 / Sol P1 #3): Cross-tab LocalChatPrivacyStore concurrency & fail-closed storage!
+  // (d) Round 8 & 9 (Opus P1 / Sol P1 #1, #2, #3 / Opus P3 #1, #2 / Sol P2 #3, #4):
+  //     Cross-tab 500-entry capacity delta writes, quota-failure fail-closed on reload,
+  //     in-session remote preservation under quota failure, O(1) snapshot reads, and
+  //     non-interfering concurrent `_createModel()` during pending `textResponse()`!
+  let storageGetCalls = 0;
   const memStorage = new Map<string, string>();
   const storageLike = {
-    getItem: (k: string) => memStorage.get(k) ?? null,
+    getItem: (k: string) => {
+      storageGetCalls++;
+      return memStorage.get(k) ?? null;
+    },
     setItem: (k: string, v: string) => { memStorage.set(k, v); },
   };
   const tabA = new LocalChatPrivacyStore(storageLike);
   const tabB = new LocalChatPrivacyStore(storageLike);
   tabA.markLocalChat("clinical.chat", ["m-local-1", "m-local-2"]);
-  // Tab B (which opened before Tab A's write) saves a remote message — MUST NOT overwrite Tab A's local record!
-  tabB.markRemoteMessages(["r-other-tab"]);
+  // Fill 500 entries on Tab A, then 500 newer entries on Tab B including "newest-phi-msg",
+  // then trigger a write from stale Tab A: newer disk entries MUST NOT be evicted!
+  const oldBatch = Array.from({ length: 500 }, (_, i) => `old-local-${i}`);
+  tabA.markLocalChat("old.chat", oldBatch);
+  const newBatch = Array.from({ length: 500 }, (_, i) => `new-local-${i}`);
+  tabB.markLocalChat("newest-phi.chat", [...newBatch, "newest-phi-msg"]);
+  tabA.markRemoteMessages(["r-other-tab"]);
   const freshAfterReload = new LocalChatPrivacyStore(storageLike);
-  assert.equal(freshAfterReload.isLocalChat("clinical.chat"), true, "Cross-tab write must not erase local chat marker");
-
-  // Unavailable/throwing storage fails closed for untagged messages
-  const brokenStore = new LocalChatPrivacyStore({
-    getItem: () => { throw new Error("storage blocked"); },
-    setItem: () => { throw new Error("storage blocked"); },
-  });
+  assert.equal(freshAfterReload.isLocalChat("newest-phi.chat"), true, "Stale tab write must not evict newest local chat");
   assert.equal(
-    brokenStore.isMessageLocalOnly("any.chat", { id: "u1" }, () => false, () => false),
+    freshAfterReload.isMessageLocalOnly("newest-phi.chat", { id: "newest-phi-msg" }, () => false, () => false),
     true,
-    "Unavailable storage must fail closed for untagged messages",
+    "Newest local message must remain local-only after stale tab write",
   );
+  assert.equal(
+    tabA.isMessageLocalOnly("newest-phi.chat", { id: "newest-phi-msg" }, () => false, () => false),
+    true,
+    "Stale tab must also classify newest disk local message as local-only",
+  );
+  // Restore clinical.chat local markers for mixed-chat persona test below
+  freshAfterReload.markLocalChat("clinical.chat", ["m-local-1", "m-local-2"]);
+
+  // Simulated quota failure: setItem() throws while getItem() succeeds ->
+  // (1) Fresh store after reload reading empty storage MUST fail closed for untagged local messages (Sol P1 #2)!
+  // (2) Same tab's in-session remote messages STILL remain remote-eligible (Opus P3 #1)!
+  const quotaStorage = {
+    getItem: () => null,
+    setItem: () => { throw new Error("QuotaExceededError"); },
+  };
+  const quotaStore1 = new LocalChatPrivacyStore(quotaStorage);
+  quotaStore1.markLocalChat("phi-quota.chat", ["phi-q1"]);
+  quotaStore1.markRemoteMessages(["rem-q1"]);
+  assert.equal(
+    quotaStore1.isMessageLocalOnly("phi-quota.chat", { id: "rem-q1" }, () => false, () => false),
+    false,
+    "In-session remote message stays remote-eligible even after quota failure",
+  );
+  const quotaStoreAfterReload = new LocalChatPrivacyStore(quotaStorage);
+  assert.equal(
+    quotaStoreAfterReload.isMessageLocalOnly("phi-quota.chat", { id: "phi-q1" }, () => false, () => false),
+    true,
+    "After reload following setItem quota failure, untagged saved local message must fail closed as local-only",
+  );
+
+  // Round 9 (Sol P2 #3 / Opus P3 #3 & #4): Pending local textResponse() MUST NOT break concurrent
+  // `_createModel()` for a provider switch, AND must catch Jupyternaut's stringified rethrow!
+  let resolvePendingCreate!: (m: unknown) => void;
+  let concurrentSwitchModel: unknown;
+  let remoteGenerateTextRan = false;
+  const trMgr2: GuardableAgentManager = {
+    activeProvider: "local-id",
+    _settingsModel: r6Mgr._settingsModel,
+    _agentConfig: { model: realLocalModel, providerInfo: { id: BROWSER_LOCAL_PROVIDER_ID }, tools: {} },
+    _buildRuntimeTools: (o) => ({ ...(o.functionTools ?? {}) }),
+    _rebuildAgent() {},
+    async generateResponse() {},
+    async _createModel() {
+      if (this.activeProvider === "openai-id") {
+        return fakeRemoteModel;
+      }
+      return await new Promise((resolve) => {
+        resolvePendingCreate = resolve;
+      });
+    },
+    async textResponse() {
+      try {
+        const m = await this._createModel!();
+        if (m === fakeRemoteModel) remoteGenerateTextRan = true;
+        return "topic";
+      } catch (e) {
+        // Exact Jupyternaut 0.22.0 rethrow shape (template string, not Error!)
+        throw `Error while getting the topic of the chat\n${e}`;
+      }
+    },
+  };
+  installZeroEgressFactoryGuard(
+    { _agentManagers: [trMgr2], createAgent: () => trMgr2 },
+    { getLocalTool: () => localPinTool },
+  );
+  await trMgr2.generateResponse!("local PHI");
+  const pendingTopic = trMgr2.textResponse!([{ role: "user", content: "topic" }]);
+  // While pendingTopic is awaiting its _createModel(), switch provider & run concurrent _createModel()!
+  trMgr2.activeProvider = "openai-id";
+  concurrentSwitchModel = await trMgr2._createModel!();
+  assert.equal(
+    concurrentSwitchModel,
+    fakeRemoteModel,
+    "Concurrent _createModel() during provider switch must NOT be blocked by a pending textResponse()",
+  );
+  // Even if pendingTopic's own _createModel() resolves to fakeRemoteModel, textResponse blocks generateText
+  // and cleanly catches Jupyternaut's stringified rethrow returning ""!
+  resolvePendingCreate(fakeRemoteModel);
+  assert.equal(await pendingTopic, "");
+  assert.equal(remoteGenerateTextRan, false);
 
   // (e) Round 8 (Opus P2 / Sol P1 #2 / Sol P2 #4): Reopened mixed chat with REAL assistant-cloning setHistory,
   //     stale deleted provider ID fallback, and multi-turn remote assistant reply preservation!
@@ -758,6 +844,19 @@ test("Track 1: installZeroEgressFactoryGuard filters runtime tools and binds app
   assert.ok(
     lastRemoteMsgs.some((m) => (m as { content: string }).content === "Follow up on BIDS"),
     "Newly appended remote prompt in reopened local chat must remain remote on subsequent rebuilds",
+  );
+
+  // Round 9 (Sol P2 #4 / Opus P3 #2): O(1) snapshot reads — filtering 500 messages performs O(1) storage reads!
+  const bulk500 = Array.from({ length: 500 }, (_, i) => ({
+    id: `bulk-${i}`,
+    body: `msg ${i}`,
+    sender: { bot: i % 2 === 1 },
+  }));
+  storageGetCalls = 0;
+  await reopenedPersona._rebuildHistory!(bulk500);
+  assert.ok(
+    storageGetCalls <= 4,
+    `History filter over 500 messages must read storage O(1) times, saw ${storageGetCalls}`,
   );
 });
 
