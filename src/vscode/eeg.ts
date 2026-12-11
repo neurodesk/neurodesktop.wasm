@@ -39,6 +39,8 @@ class EegInput extends SimpleEditorInput {
 }
 
 class EegPane extends SimpleEditorPane {
+  private _renderSeq = 0;
+
   constructor(group: IEditorGroup) {
     super(EEG_EDITOR_ID, group);
   }
@@ -51,15 +53,26 @@ class EegPane extends SimpleEditorPane {
     return element;
   }
 
-  async renderInput(input: EditorInput): Promise<IDisposable> {
+  async renderInput(
+    input: EditorInput,
+    _options?: unknown,
+    _context?: unknown,
+    token?: { isCancellationRequested?: boolean },
+  ): Promise<IDisposable> {
+    const seq = ++this._renderSeq;
+    const isStale = () => seq !== this._renderSeq || Boolean(token?.isCancellationRequested);
+    const noop: IDisposable = { dispose: () => {} };
+
     const resource = input.resource!;
     const name = resource.path.split("/").pop() ?? "recording.edf";
     const bytes = await vscode.workspace.fs.readFile(vscode.Uri.from(resource));
+    if (isStale()) return noop;
 
     const parentDir = resource.path.includes("/")
       ? resource.path.slice(0, resource.path.lastIndexOf("/"))
       : "";
     const readSibling = async (siblingName: string): Promise<Uint8Array | undefined> => {
+      if (isStale()) return undefined;
       const cleanSibling = siblingName.replace(/\\/g, "/").split("/").pop();
       if (!cleanSibling) return undefined;
       const siblingPath = parentDir ? `${parentDir}/${cleanSibling}` : `/${cleanSibling}`;
@@ -71,7 +84,9 @@ class EegPane extends SimpleEditorPane {
     };
 
     const { parseEegPreviewFile, mountEegPreviewWidget } = await import("./eeg-preview.ts");
+    if (isStale()) return noop;
     const parsed = await parseEegPreviewFile(name, bytes, readSibling);
+    if (isStale()) return noop;
 
     const relDataPath = resource.path.startsWith("/data/")
       ? resource.path.slice("/data/".length)
@@ -93,6 +108,7 @@ class EegPane extends SimpleEditorPane {
 
     return {
       dispose: () => {
+        if (seq === this._renderSeq) this._renderSeq++;
         handle.dispose();
       },
     };

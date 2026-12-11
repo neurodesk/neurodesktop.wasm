@@ -24,8 +24,7 @@ export function createHistogramSection(deps: HistogramSectionDeps) {
   panel.className = "nv-toolbar nv-hist-panel";
   panel.dataset.testid = "nv-hist-panel";
   panel.hidden = true;
-  panel.style.cssText =
-    "display:flex;align-items:center;gap:10px;padding:4px 10px;background:#171a22;border-bottom:1px solid #2b2f3a;flex-wrap:wrap;";
+  panel.style.display = "none";
 
   const canvas = document.createElement("canvas");
   canvas.width = 220;
@@ -53,9 +52,18 @@ export function createHistogramSection(deps: HistogramSectionDeps) {
   const applyPreset = (kind: "p2-98" | "p1-99" | "full"): VolumeHistogramResult | undefined => {
     const h = refresh();
     if (!h) return undefined;
-    if (kind === "p2-98") deps.setWindowRange(h.p2, h.p98);
-    else if (kind === "p1-99") deps.setWindowRange(h.p1, h.p99);
-    else deps.setWindowRange(h.min, h.max);
+    const ensureSpan = (lo: number, hi: number): [number, number] =>
+      hi > lo ? [lo, hi] : [lo, lo + Math.max(1e-6, Math.abs(lo) * 1e-5)];
+    if (kind === "p2-98") {
+      const [a, b] = ensureSpan(h.p2, h.p98);
+      deps.setWindowRange(a, b);
+    } else if (kind === "p1-99") {
+      const [a, b] = ensureSpan(h.p1, h.p99);
+      deps.setWindowRange(a, b);
+    } else {
+      const [a, b] = ensureSpan(h.min, h.max);
+      deps.setWindowRange(a, b);
+    }
     draw(h);
     return h;
   };
@@ -156,6 +164,7 @@ export function createHistogramSection(deps: HistogramSectionDeps) {
     isVisible: () => !panel.hidden,
     setVisible: (visible: boolean) => {
       panel.hidden = !visible;
+      panel.style.display = visible ? "flex" : "none";
       if (visible) refresh();
     },
     refresh,

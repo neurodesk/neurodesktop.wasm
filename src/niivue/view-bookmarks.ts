@@ -53,7 +53,7 @@ export function buildSceneBookmarkSnapshot(options: {
   meshes: readonly BookmarkMeshLike[];
   volumeWorkspacePaths: ReadonlyMap<string, string>;
   meshWorkspacePaths: ReadonlyMap<string, string>;
-  meshLayerWorkspacePaths?: ReadonlyMap<string, readonly string[]>;
+  meshLayerWorkspacePaths?: ReadonlyMap<object, string>;
   meshShaderNames?: ReadonlyMap<string, MeshShaderName>;
   validColormaps: readonly string[];
   sliceType: NiivueSceneBookmark["sliceType"];
@@ -125,23 +125,21 @@ export function buildSceneBookmarkSnapshot(options: {
           entry.fiberColor = norm as FiberColorMode;
         }
       }
-      const layerPaths = options.meshLayerWorkspacePaths?.get(m.id);
-      if (layerPaths && layerPaths.length > 0) {
+      if (m.layers && m.layers.length > 0 && options.meshLayerWorkspacePaths) {
         const savedLayers: NonNullable<SceneBookmarkMesh["layers"]> = [];
-        for (let lIdx = 0; lIdx < layerPaths.length; lIdx++) {
-          const lPath = layerPaths[lIdx];
+        for (const liveLayer of m.layers) {
+          const lPath = options.meshLayerWorkspacePaths.get(liveLayer as object);
           if (!lPath) continue;
-          const liveLayer = m.layers?.[lIdx];
           const item: NonNullable<SceneBookmarkMesh["layers"]>[number] = { path: lPath };
-          if (liveLayer?.colormap && options.validColormaps.includes(liveLayer.colormap)) {
+          if (liveLayer.colormap && options.validColormaps.includes(liveLayer.colormap)) {
             item.colormap = liveLayer.colormap;
           }
-          if (typeof liveLayer?.opacity === "number" && Number.isFinite(liveLayer.opacity)) {
+          if (typeof liveLayer.opacity === "number" && Number.isFinite(liveLayer.opacity)) {
             item.opacity = Math.max(0, Math.min(1, liveLayer.opacity));
           }
           if (
-            typeof liveLayer?.cal_min === "number" &&
-            typeof liveLayer?.cal_max === "number" &&
+            typeof liveLayer.cal_min === "number" &&
+            typeof liveLayer.cal_max === "number" &&
             Number.isFinite(liveLayer.cal_min) &&
             Number.isFinite(liveLayer.cal_max) &&
             liveLayer.cal_min < liveLayer.cal_max

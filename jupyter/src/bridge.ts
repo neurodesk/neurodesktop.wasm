@@ -803,6 +803,7 @@ export interface NeurodeskBridge {
   clearCvmfsCache(): Promise<BridgeStorageSummary>;
   clearArchiveRanges(): Promise<BridgeStorageSummary>;
   clearMlCache(): Promise<BridgeStorageSummary>;
+  clearLocalAiCache?(): Promise<BridgeStorageSummary>;
   clearPyodideCache(): Promise<BridgeStorageSummary>;
   setCvmfsBudget(preset: BridgeCacheBudgetPreset): Promise<BridgeBudgetResult>;
   setContainerSource(mode: BridgeContainerSourceMode): Promise<BridgeStorageSummary>;

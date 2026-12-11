@@ -526,17 +526,17 @@ export async function importHostedVsCodeSessionBundle(
   try {
     const { fetchHostedSessionBundle, validateHostedBundleUrl } = await import("../storage/hosted-bundle.ts");
     const info = validateHostedBundleUrl(trimmed);
-    try {
-      const clean = new URL(location.href);
-      clean.searchParams.delete("bundle");
-      history.replaceState(null, "", clean.href);
-    } catch {}
     if (opfs.isReadOnly()) {
       void vscode.window.showWarningMessage(
         "This tab is read-only — reload to take the /data OPFS write lock before importing a workshop bundle.",
       );
       return;
     }
+    try {
+      const clean = new URL(location.href);
+      clean.searchParams.delete("bundle");
+      history.replaceState(null, "", clean.href);
+    } catch {}
     let allowUntrustedHost = false;
     if (!info.trustedHost) {
       const proceed = await vscode.window.showWarningMessage(

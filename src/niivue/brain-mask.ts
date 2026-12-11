@@ -425,6 +425,14 @@ function decodeNifti1Volume(rawBytes: Uint8Array): {
     throw new Error("Only NIfTI-1 volumes (sizeof_hdr = 348) are supported by the Zero-VM brain-mask fast path.");
   }
 
+  const magic = String.fromCharCode(rawBytes[344], rawBytes[345], rawBytes[346], rawBytes[347]);
+  if (magic === "ni1\0") {
+    throw new Error("Dual-file NIfTI-1 (.hdr/.img with magic 'ni1') is not supported by headless brain-mask extraction; convert to single-file .nii/.nii.gz first.");
+  }
+  if (magic !== "n+1\0") {
+    throw new Error(`Invalid NIfTI-1 single-file magic (expected 'n+1\\0').`);
+  }
+
   const ndim = dv.getInt16(40, le);
   const nx = dv.getInt16(42, le);
   const ny = dv.getInt16(44, le);
@@ -472,7 +480,8 @@ function decodeNifti1Volume(rawBytes: Uint8Array): {
     throw new Error(`Truncated NIfTI-1 voxel data (expected >= ${needBytes} bytes, got ${rawBytes.byteLength}).`);
   }
 
-  const img = new Float32Array(nVox);
+  // Preserve full precision for UINT32, INT32, and FLOAT64 without Float32 narrowing.
+  const img = new Float64Array(nVox);
   for (let i = 0; i < nVox; i++) {
     const off = voxOffset + i * bpv;
     switch (datatype) {
@@ -489,6 +498,8 @@ function decodeNifti1Volume(rawBytes: Uint8Array): {
 
   const rawHeader = new Uint8Array(348);
   rawHeader.set(rawBytes.subarray(0, 348));
+  // Per NIfTI-1 spec, scl_slope === 0 disables BOTH slope and intercept scaling.
+  const hasScaling = Number.isFinite(sclSlope) && sclSlope !== 0;
   return {
     vol: {
       id: "headless-brain-mask",
@@ -497,9 +508,9 @@ function decodeNifti1Volume(rawBytes: Uint8Array): {
       hdr: {
         dims: [ndim, nx, ny, nz, nt],
         pixDims,
-        datatypeCode: 16,
-        scl_slope: Number.isFinite(sclSlope) && sclSlope !== 0 ? sclSlope : 1,
-        scl_inter: Number.isFinite(sclInter) ? sclInter : 0,
+        datatypeCode: 64,
+        scl_slope: hasScaling ? sclSlope : 0,
+        scl_inter: hasScaling && Number.isFinite(sclInter) ? sclInter : 0,
         xyzt_units: xyztUnits,
         qform_code: qformCode,
         sform_code: sformCode,
@@ -513,7 +524,10 @@ function decodeNifti1Volume(rawBytes: Uint8Array): {
  * Headless Zero-VM 3D brain-mask extraction directly from raw `.nii` or `.nii.gz` bytes
  * (used by Jupyternaut `neurodesk_run_brain_mask` without requiring an open NiiVue canvas).
  */
-export async function computeBrainMaskNiftiBytes(rawBytes: Uint8Array): Promise<{
+export async function computeBrainMaskNiftiBytes(
+  rawBytes: Uint8Array,
+  options?: { gzip?: boolean },
+): Promise<{
   bytes: Uint8Array;
   gzipped: boolean;
   result: BrainMaskResult;
@@ -531,7 +545,8 @@ export async function computeBrainMaskNiftiBytes(rawBytes: Uint8Array): Promise<
     rawSourceHeader: rawHeader,
     fallbackHdr: vol.hdr,
   });
-  const canGzip = typeof CompressionStream === "function";
+  const wantGzip = options?.gzip !== false;
+  const canGzip = wantGzip && typeof CompressionStream === "function";
   const bytes = canGzip ? await gzipNiftiBytes(encoded.bytes) : encoded.bytes;
   return {
     bytes,

@@ -540,7 +540,13 @@ async function start(): Promise<void> {
         handleHostedBundleParam(pendingBundleUrl!, {
           workspace,
           opfs,
-          onStatus: (msg, kind) => headerUi?.setRuntimeStatus(msg, kind === "error" ? "failed" : "ready"),
+          onStatus: (msg, kind) => {
+            if (kind === "error") {
+              headerUi?.setRuntimeStatus(msg, "failed");
+            } else {
+              console.info("[neurodesk bundle]", msg);
+            }
+          },
           onImported: (res) => {
             const now = Date.now();
             dirMtimes.stable("", now);

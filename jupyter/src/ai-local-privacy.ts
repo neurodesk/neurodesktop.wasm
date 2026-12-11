@@ -279,11 +279,13 @@ export class LocalChatPrivacyStore {
   private readonly maxPersistedShards: number;
   private readonly writerId: string;
   private readonly localShardKey: string;
-  private readonly revokedKey: string;
   private remoteWriteSeq = 0;
+  private revokedWriteSeq = 0;
   private hasOwnLocalShardWrites = false;
   private hasOwnRevokedWrites = false;
   private ownRevokedDirty = false;
+  private readonly persistedRevokedIds = new Set<string>();
+  private readonly ownRevokedKeys = new Set<string>();
   private quotaWarningEmitted = false;
   private everUsedShards = false;
   private lastDiskReadFailed = false;
@@ -350,7 +352,6 @@ export class LocalChatPrivacyStore {
         : MAX_PERSISTED_SHARDS;
     this.writerId = createPrivacyWriterId();
     this.localShardKey = `${LOCAL_CHAT_SESSION_PREFIX}l-${this.writerId}`;
-    this.revokedKey = `${LOCAL_CHAT_REVOKED_PREFIX}${this.writerId}`;
     this.refreshFromDisk();
     if (
       typeof window !== "undefined" &&
@@ -573,25 +574,43 @@ export class LocalChatPrivacyStore {
   }
 
   private needsRevokedPersist(): boolean {
-    return (
-      this.ownRevokedIds.length > 0 &&
-      (this.ownRevokedDirty || !this.hasOwnRevokedWrites || !this.lastShardRaws.has(this.revokedKey))
-    );
+    if (this.ownRevokedIds.length === 0) return false;
+    if (this.ownRevokedDirty || !this.hasOwnRevokedWrites) return true;
+    return this.ownRevokedIds.some((id) => !this.persistedRevokedIds.has(id) || !this.diskLocalMsgSet.has(id));
   }
 
-  private persistRevokedShard(revokedIds: readonly string[] = this.ownRevokedIds): { ok: boolean; quotaError: boolean } {
-    if (!this.storage || revokedIds.length === 0) return { ok: true, quotaError: false };
+  /**
+   * Persists revocations to a brand-new **write-once immutable** `:r:w-<writerId>-<seq>` shard.
+   * Because writers never mutate an existing `:r:w-*` key after creation, background compaction
+   * can merge & delete older `:r:w-*` shards without any possibility of racing a concurrent write.
+   */
+  private persistRevokedShard(revokedIds?: readonly string[]): { ok: boolean; quotaError: boolean; writtenKey?: string } {
+    if (!this.storage) return { ok: true, quotaError: false };
+    const idsToWrite =
+      revokedIds !== undefined
+        ? [...new Set(revokedIds)]
+        : this.ownRevokedIds.filter((id) => !this.persistedRevokedIds.has(id) || !this.diskLocalMsgSet.has(id));
+    if (idsToWrite.length === 0) {
+      if (revokedIds === undefined) this.ownRevokedDirty = false;
+      return { ok: true, quotaError: false };
+    }
+    const key = `${LOCAL_CHAT_REVOKED_PREFIX}w-${this.writerId}-${++this.revokedWriteSeq}`;
     const payload: PersistedRevokedShard = {
       updatedAt: nextPrivacyTimestamp(),
-      revokedRemoteIds: [...revokedIds],
+      revokedRemoteIds: idsToWrite,
     };
     try {
-      this.storage.setItem(this.revokedKey, JSON.stringify(payload));
+      this.storage.setItem(key, JSON.stringify(payload));
+      this.ownRevokedKeys.add(key);
       this.hasOwnRevokedWrites = true;
-      if (revokedIds === this.ownRevokedIds) {
+      for (const id of idsToWrite) {
+        this.persistedRevokedIds.add(id);
+        this.diskLocalMsgSet.add(id);
+      }
+      if (revokedIds === undefined && this.ownRevokedIds.every((id) => this.persistedRevokedIds.has(id))) {
         this.ownRevokedDirty = false;
       }
-      return { ok: true, quotaError: false };
+      return { ok: true, quotaError: false, writtenKey: key };
     } catch (err) {
       return { ok: false, quotaError: isQuotaExceededError(err) };
     }
@@ -636,7 +655,7 @@ export class LocalChatPrivacyStore {
         this.failClosedDiskRead();
         return removed;
       }
-      if (!k || k === this.revokedKey || k === this.localShardKey) continue;
+      if (!k || k === this.localShardKey) continue;
       if (k.startsWith(LOCAL_CHAT_REVOKED_PREFIX)) {
         try {
           const raw = storage.getItem(k);
@@ -769,7 +788,7 @@ export class LocalChatPrivacyStore {
         this.failClosedDiskRead();
         return 0;
       }
-      if (!k || k === this.revokedKey) continue;
+      if (!k) continue;
       if (k === this.localShardKey) {
         protectedLocalCount += 1;
         continue;
@@ -906,10 +925,11 @@ export class LocalChatPrivacyStore {
     // Persist promotions WITHOUT mutating `this.ownRevokedIds` on failure, so a quota-blocked
     // promotion on one shard never stalls deleting other zero-collision budget victims!
     if (candidatePromotions.length > 0) {
-      const nextRevoked = [...this.ownRevokedIds, ...candidatePromotions];
-      if (this.persistRevokedShard(nextRevoked).ok) {
+      if (this.persistRevokedShard(candidatePromotions).ok) {
         for (const id of candidatePromotions) addUnique(this.ownRevokedIds, id);
-        this.ownRevokedDirty = false;
+        if (this.ownRevokedIds.every((id) => this.persistedRevokedIds.has(id))) {
+          this.ownRevokedDirty = false;
+        }
       }
     }
 
@@ -1246,13 +1266,13 @@ export class LocalChatPrivacyStore {
   }
 
   /**
-   * Safely compacts multiple accumulated `:r:*` revocation shards into this tab's `:r:<writerId>`
-   * shard while holding an exclusive Web Lock (`neurodesk.localAiHistory.compact-revoked`).
+   * Safely compacts accumulated write-once `:r:w-*` revocation shards into a brand-new immutable
+   * `:r:w-<writerId>-<seq>` shard while holding an exclusive Web Lock (`neurodesk.localAiHistory.compact-revoked`).
    * - Never runs if Web Locks are unavailable or another tab holds the compaction lock.
    * - Aborts cleanly without deleting anything if ANY shard on disk is corrupt/unreadable.
-   * - Persists the full union of revoked IDs to `this.revokedKey` BEFORE removing any source shard,
-   *   and verifies `storage.getItem(k) === raw` right before each deletion so concurrent revocations
-   *   from other tabs are never lost.
+   * - Because revocation writers NEVER mutate an existing `:r:w-*` key after creation (and legacy
+   *   mutable `:r:<non-w>` shards are merged without ever being deleted), concurrent revocations in
+   *   other tabs always land on fresh keys outside the snapshot and cannot be lost during compaction.
    */
   async compactRevocationShards(opts?: {
     minShardCount?: number;
@@ -1278,6 +1298,7 @@ export class LocalChatPrivacyStore {
       return { compacted: 0, retainedIds: this.ownRevokedIds.length, skippedReason: "no-web-locks" };
     }
     const minShardCount = Math.max(2, Math.trunc(opts?.minShardCount ?? 16));
+    const writeOncePrefix = `${LOCAL_CHAT_REVOKED_PREFIX}w-`;
     return await lockManager.request(
       "neurodesk.localAiHistory.compact-revoked",
       { mode: "exclusive", ifAvailable: true },
@@ -1292,8 +1313,8 @@ export class LocalChatPrivacyStore {
           this.failClosedDiskRead();
           return { compacted: 0, retainedIds: this.ownRevokedIds.length, skippedReason: "corrupt-or-error" };
         }
-        const otherRevoked: Array<{ key: string; raw: string; ids: string[] }> = [];
-        let hasOwnOnDisk = false;
+        const writeOnceRevoked: Array<{ key: string; raw: string; ids: string[] }> = [];
+        const legacyRevokedIds: string[] = [];
         for (let i = 0; i < len; i++) {
           let k: string | null;
           try {
@@ -1318,10 +1339,11 @@ export class LocalChatPrivacyStore {
               const raw = storage.getItem(k);
               if (raw === null) continue;
               const parsed = this.parseRevokedShard(raw);
-              if (k === this.revokedKey) {
-                hasOwnOnDisk = true;
+              if (k.startsWith(writeOncePrefix)) {
+                writeOnceRevoked.push({ key: k, raw, ids: parsed.revokedRemoteIds });
               } else {
-                otherRevoked.push({ key: k, raw, ids: parsed.revokedRemoteIds });
+                // Legacy mutable `:r:<writer>` shard: include its IDs in the compacted shard, never delete it.
+                for (const id of parsed.revokedRemoteIds) addUnique(legacyRevokedIds, id);
               }
             } catch {
               return { compacted: 0, retainedIds: this.ownRevokedIds.length, skippedReason: "corrupt-or-error" };
@@ -1335,21 +1357,21 @@ export class LocalChatPrivacyStore {
             return { compacted: 0, retainedIds: this.ownRevokedIds.length, skippedReason: "corrupt-or-error" };
           }
         }
-        const totalRevokedShards = otherRevoked.length + (hasOwnOnDisk ? 1 : 0);
-        if (totalRevokedShards <= minShardCount || otherRevoked.length === 0) {
+        if (writeOnceRevoked.length <= minShardCount) {
           return { compacted: 0, retainedIds: this.ownRevokedIds.length, skippedReason: "below-threshold" };
         }
         const mergedIds = [...this.ownRevokedIds];
-        for (const r of otherRevoked) {
+        for (const id of legacyRevokedIds) addUnique(mergedIds, id);
+        for (const r of writeOnceRevoked) {
           for (const id of r.ids) addUnique(mergedIds, id);
         }
         if (mergedIds.length === 0) {
-          // Only empty `:r:` shards existed — safe to remove them directly.
           let removed = 0;
-          for (const r of otherRevoked) {
+          for (const r of writeOnceRevoked) {
             try {
               if (storage.getItem(r.key) !== r.raw) continue;
               storage.removeItem!(r.key);
+              this.ownRevokedKeys.delete(r.key);
               removed += 1;
             } catch {}
           }
@@ -1357,23 +1379,25 @@ export class LocalChatPrivacyStore {
           return { compacted: removed, retainedIds: 0 };
         }
         const writeRes = this.persistRevokedShard(mergedIds);
-        if (!writeRes.ok) {
+        if (!writeRes.ok || !writeRes.writtenKey) {
           return { compacted: 0, retainedIds: this.ownRevokedIds.length, skippedReason: "write-failed" };
         }
         for (const id of mergedIds) addUnique(this.ownRevokedIds, id);
         this.ownRevokedDirty = false;
         let removed = 0;
-        for (const r of otherRevoked) {
+        for (const r of writeOnceRevoked) {
+          if (r.key === writeRes.writtenKey) continue;
           try {
             if (storage.getItem(r.key) !== r.raw) continue;
             storage.removeItem!(r.key);
+            this.ownRevokedKeys.delete(r.key);
             removed += 1;
           } catch {
-            // Keep source shard if removal fails; merged shard already contains all IDs.
+            // Keep source shard if removal fails; merged write-once shard already contains all IDs.
           }
         }
         this.refreshFromDisk();
-        return { compacted: removed, retainedIds: this.ownRevokedIds.length };
+        return { compacted: removed, retainedIds: mergedIds.length };
       },
     );
   }

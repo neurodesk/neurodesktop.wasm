@@ -370,10 +370,9 @@ export function createMeshSection(deps: MeshSectionDeps) {
       if (nv.gl && typeof mesh.updateMesh === "function") {
         mesh.updateMesh(nv.gl);
       }
-      if (layer.path && !isRemoteUrl(layer.path)) {
-        const list = state.meshLayerWorkspacePaths.get(mesh.id) ?? [];
-        list.push(normalizeWorkspacePath(layer.path));
-        state.meshLayerWorkspacePaths.set(mesh.id, list);
+      const addedLayer = mesh.layers[mesh.layers.length - 1];
+      if (addedLayer && layer.path && !isRemoteUrl(layer.path)) {
+        state.meshLayerWorkspacePaths.set(addedLayer as object, normalizeWorkspacePath(layer.path));
       }
       syncMeshControls();
       nv.updateGLVolume();

@@ -50,8 +50,14 @@ function invertAffine4x4(m: ArrayLike<number>): Float64Array | undefined {
   return out;
 }
 
-function extractAffine4x4(vol: NiiVueVolumeLike & { matRAS?: ArrayLike<number> }): Float64Array | undefined {
-  const mat = vol.matRAS ?? (vol.hdr as { affine?: number[][] } | undefined)?.affine;
+/**
+ * Extracts the 4x4 voxel-to-world affine matching `vol.img`'s native voxel order.
+ * Always prefers `vol.hdr.affine` (native voxel -> mm); `vol.matRAS` describes NiiVue's
+ * RAS-reoriented texture grid rather than native `vol.img` indices and is used only as
+ * a fallback when `hdr.affine` is absent.
+ */
+function extractNativeAffine4x4(vol: NiiVueVolumeLike & { matRAS?: ArrayLike<number> }): Float64Array | undefined {
+  const mat = (vol.hdr as { affine?: number[][] | ArrayLike<number> } | undefined)?.affine ?? vol.matRAS;
   if (!mat) return undefined;
   if (Array.isArray(mat) && mat.length >= 4 && Array.isArray(mat[0])) {
     const flat = new Float64Array(16);
@@ -69,6 +75,15 @@ function extractAffine4x4(vol: NiiVueVolumeLike & { matRAS?: ArrayLike<number> }
     return flat;
   }
   return undefined;
+}
+
+function affinesMatch(a: Float64Array, b: Float64Array, tol = 1e-3): boolean {
+  for (let i = 0; i < 16; i++) {
+    if (!Number.isFinite(a[i]) || !Number.isFinite(b[i]) || Math.abs(a[i] - b[i]) > tol) {
+      return false;
+    }
+  }
+  return true;
 }
 
 function foregroundThreshold(
@@ -116,6 +131,8 @@ export function computeRegistrationQcMetrics(
   opts?: {
     baseScaling?: IntensityScaling;
     overlayScaling?: IntensityScaling;
+    baseFrame4D?: number;
+    overlayFrame4D?: number;
     bins?: number;
     maxSamples?: number;
   },
@@ -133,21 +150,33 @@ export function computeRegistrationQcMetrics(
   const ovVox = onx * ony * onz;
   if (baseVox <= 0 || ovVox <= 0) return undefined;
 
+  const baseFrames = Math.max(1, baseVol.nFrame4D ?? baseVol.hdr.dims[4] ?? 1);
+  const ovFrames = Math.max(1, overlayVol.nFrame4D ?? overlayVol.hdr.dims[4] ?? 1);
+  const bFrame = Math.max(0, Math.min(Math.floor(opts?.baseFrame4D ?? 0), baseFrames - 1));
+  const oFrame = Math.max(0, Math.min(Math.floor(opts?.overlayFrame4D ?? 0), ovFrames - 1));
+  const bFrameOff = bFrame * baseVox;
+  const oFrameOff = oFrame * ovVox;
+  const bAvail = Math.max(0, Math.min(baseVox, baseVol.img.length - bFrameOff));
+  const oAvail = Math.max(0, Math.min(ovVox, overlayVol.img.length - oFrameOff));
+  if (bAvail <= 0 || oAvail <= 0) return undefined;
+
   const baseScale = scalingParams(baseVol, opts?.baseScaling);
   const ovScale = scalingParams(overlayVol, opts?.overlayScaling);
-  const gridMatched = bnx === onx && bny === ony && bnz === onz;
+
+  const baseAff = extractNativeAffine4x4(baseVol);
+  const ovAff = extractNativeAffine4x4(overlayVol);
+  const sameDims = bnx === onx && bny === ony && bnz === onz;
+  const gridMatched = sameDims && (!baseAff || !ovAff || affinesMatch(baseAff, ovAff));
 
   const maxSamples = Math.max(4096, Math.trunc(opts?.maxSamples ?? 250_000));
   const stride = Math.max(1, Math.ceil(Math.cbrt(baseVox / maxSamples)));
 
-  const baseAff = !gridMatched ? extractAffine4x4(baseVol) : undefined;
-  const ovAff = !gridMatched ? extractAffine4x4(overlayVol) : undefined;
-  const invOvAff = ovAff ? invertAffine4x4(ovAff) : undefined;
+  const invOvAff = !gridMatched && ovAff ? invertAffine4x4(ovAff) : undefined;
   const usedWorldAffine = Boolean(!gridMatched && baseAff && invOvAff);
 
   // First pass: collect sampled pairs (a, b) + min/max for joint histogram + foreground thresholds.
-  const bThresh = foregroundThreshold(baseVol.img, 0, Math.min(baseVox, baseVol.img.length), baseScale.slope, baseScale.inter);
-  const oThresh = foregroundThreshold(overlayVol.img, 0, Math.min(ovVox, overlayVol.img.length), ovScale.slope, ovScale.inter);
+  const bThresh = foregroundThreshold(baseVol.img, bFrameOff, bAvail, baseScale.slope, baseScale.inter);
+  const oThresh = foregroundThreshold(overlayVol.img, oFrameOff, oAvail, ovScale.slope, ovScale.inter);
 
   const estCap = Math.ceil(bnx / stride) * Math.ceil(bny / stride) * Math.ceil(bnz / stride);
   const aVals = new Float32Array(estCap);
@@ -168,7 +197,7 @@ export function computeRegistrationQcMetrics(
 
   for (let z = 0; z < bnz; z += stride) {
     for (let y = 0; y < bny; y += stride) {
-      const bRow = z * bPlane + y * bnx;
+      const bRow = bFrameOff + z * bPlane + y * bnx;
       for (let x = 0; x < bnx; x += stride) {
         const bIdx = bRow + x;
         if (bIdx >= bImg.length) continue;
@@ -197,7 +226,7 @@ export function computeRegistrationQcMetrics(
           oz = z;
         }
         if (ox < 0 || ox >= onx || oy < 0 || oy >= ony || oz < 0 || oz >= onz) continue;
-        const oIdx = oz * oPlane + oy * onx + ox;
+        const oIdx = oFrameOff + oz * oPlane + oy * onx + ox;
         if (oIdx >= oImg.length) continue;
         const rawB = oImg[oIdx];
         if (!Number.isFinite(rawB)) continue;

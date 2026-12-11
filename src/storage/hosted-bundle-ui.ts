@@ -148,8 +148,6 @@ export async function handleHostedBundleParam(
     return undefined;
   }
 
-  stripBundleParamFromUrl();
-
   if (opfs.isReadOnly()) {
     onStatus?.(
       "This tab is read-only — reload to take the /data OPFS write lock before importing a workshop bundle.",
@@ -158,13 +156,15 @@ export async function handleHostedBundleParam(
     return undefined;
   }
 
+  stripBundleParamFromUrl();
+
   let allowUntrustedHost = false;
   if (!info.trustedHost) {
     const proceed = await showStyledModal({
       testId: "hosted-bundle-untrusted-dialog",
       title: "Download Workshop Session Bundle from Unverified Host?",
       subtitle: info.href,
-      warning: `Host "${info.host}" is outside Neurodesk's curated academic allowlist (Zenodo, GitHub, OSF, OpenNeuro, Neurodesk).`,
+      warning: `Host "${info.host}" is outside Neurodesk's curated academic allowlist (Zenodo, OSF, OpenNeuro, Neurodesk).`,
       lines: [
         "Neurodesk will download and inspect the ZIP manifest before writing anything to /data.",
         "Continue only if you trust the workshop author who shared this link.",

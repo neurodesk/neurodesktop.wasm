@@ -164,13 +164,17 @@ def test_42_wave_ae_all_tracks(smoke: SmokeSession, tmp_path: Path) -> None:
         nv = nv_frames[0]
         nv.wait_for_function("() => window.ndViewer && window.ndViewer.state().ready === true", timeout=30000)
 
-        # Track 3A: Interactive Voxel Histogram + Percentile Auto-Windowing
+        # Track 3A: Interactive Voxel Histogram + Percentile Auto-Windowing (starts hidden, toggles cleanly)
+        hist_panel = nv.locator('[data-testid="nv-hist-panel"]')
+        assert not hist_panel.is_visible(), "Histogram panel must be hidden until Hist toggle is clicked"
         nv.locator('[data-testid="nv-hist-toggle"]').click()
-        nv.locator('[data-testid="nv-hist-panel"]').wait_for(state="visible", timeout=10000)
+        hist_panel.wait_for(state="visible", timeout=10000)
         nv.locator('[data-testid="nv-hist-p1-99"]').click()
         hist = nv.evaluate("() => window.ndViewer.getVolumeHistogram()")
         assert hist and len(hist["bins"]) == 64, f"Expected 64-bin histogram, got: {hist}"
         assert hist["sampleCount"] > 50
+        nv.locator('[data-testid="nv-hist-toggle"]').click()
+        hist_panel.wait_for(state="hidden", timeout=10000)
 
         # Track 3B: Quantitative Registration QC (NMI + Dice) + Save QC PNG Report Card
         nv.evaluate("() => window.ndViewer.addOverlay({ path: 'ae_overlay.nii.gz', colormap: 'hot', opacity: 0.6 })")
@@ -246,6 +250,23 @@ def test_42_wave_ae_all_tracks(smoke: SmokeSession, tmp_path: Path) -> None:
         dlg.wait_for(state="hidden", timeout=10000)
         page_c.locator("#tree", has_text="dataset_description.json").wait_for(state="visible", timeout=15000)
         assert "bundle=" not in page_c.url
+
+        # Enable OPFS /data persistence so dataset_description.json survives reload, then re-open ?bundle= -> conflict preview
+        persist_cb = page_c.locator("#persist-data")
+        if not persist_cb.is_checked():
+            persist_cb.check()
+        page_c.wait_for_function(
+            "() => { const cb = document.querySelector('#persist-data'); return Boolean(cb && cb.checked && !cb.disabled); }",
+            timeout=15000,
+        )
+        page_c.wait_for_timeout(500)
+        page_c.goto(f"{base_url}/containers.html?noboot=1&bundle={quote(bundle_url, safe='')}", wait_until="domcontentloaded")
+        dlg2 = page_c.locator('[data-testid="hosted-bundle-dialog"]')
+        dlg2.wait_for(state="visible", timeout=20000)
+        assert "Conflicts:" in dlg2.inner_text()
+        assert dlg2.locator('button[data-action="overwrite"]').is_visible()
+        dlg2.locator('button[data-action="skip"]').click()
+        dlg2.wait_for(state="hidden", timeout=10000)
     finally:
         close_context_safely(ctx_bundle)
         server.shutdown()
@@ -289,4 +310,8 @@ def test_42_wave_ae_all_tracks(smoke: SmokeSession, tmp_path: Path) -> None:
     finally:
         close_context_safely(ctx_vsc)
 
-    print("[42/42] PASS: Wave AE all 5 tracks verified end-to-end.", flush=True)
+    print(
+        "[42/42] PASS: Wave AE browser flows verified (NiiVue v5 Histogram/RegQC/PNG, "
+        "Offline Local AI Cache UI, ?bundle= fresh & conflict-skip import, VS Code EEG & NiiVue v5).",
+        flush=True,
+    )

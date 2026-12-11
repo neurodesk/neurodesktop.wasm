@@ -116,6 +116,10 @@ export function createJupyterStorageSlice(deps: JupyterStorageSliceDeps) {
       return (await loadStorageBridge()).clearMlCache(ctx);
     },
 
+    async clearLocalAiCache(): Promise<BridgeStorageSummary> {
+      return (await loadStorageBridge()).clearLocalAiCache(ctx);
+    },
+
     async clearPyodideCache(): Promise<BridgeStorageSummary> {
       return (await loadStorageBridge()).clearPyodideCache(ctx);
     },

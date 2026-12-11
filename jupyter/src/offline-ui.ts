@@ -77,7 +77,10 @@ function renderReportBody(
       clearBtn.addEventListener("click", () => {
         cacheBtn.disabled = true;
         clearBtn.disabled = true;
-        void bridge.clearMlCache()
+        const doClear = bridge.clearLocalAiCache
+          ? bridge.clearLocalAiCache()
+          : bridge.clearMlCache();
+        void doClear
           .then(async () => {
             const refreshed = bridge.offlineReadiness ? await bridge.offlineReadiness() : undefined;
             const next = refreshed?.checks.find((c) => c.id === "local-ai");

@@ -62,6 +62,8 @@ export function parseEdfBdfPreview(bytes: Uint8Array, filename: string): ParsedE
   const recording = readAscii(bytes, 88, 80) || undefined;
   const startDate = `${readAscii(bytes, 168, 8)} ${readAscii(bytes, 176, 8)}`.trim() || undefined;
   const headerBytes = Math.trunc(parseNumber(readAscii(bytes, 184, 8), 0));
+  const reservedField = readAscii(bytes, 192, 44);
+  const isDiscontinuous = /^(EDF|BDF)\+D(?:\b|$)/i.test(reservedField);
   let numRecords = Math.trunc(parseNumber(readAscii(bytes, 236, 8), -1));
   const recordDurationSec = parseNumber(readAscii(bytes, 244, 8), 1);
   const numSignals = Math.trunc(parseNumber(readAscii(bytes, 252, 4), 0));
@@ -107,6 +109,29 @@ export function parseEdfBdfPreview(bytes: Uint8Array, filename: string): ParsedE
     if (samplesPerRec[i] <= 0) continue;
     signalIndices.push(i);
   }
+
+  // Discontinuous EDF+D / BDF+D recordings carry non-contiguous TAL record onsets:
+  // never flatten gaps onto a uniform timeline; direct users to the full JupyterLite EEG Viewer.
+  if (isDiscontinuous) {
+    const primaryRate = signalIndices.length > 0 ? samplesPerRec[signalIndices[0]] / safeRecordDur : 0;
+    return {
+      format,
+      filename,
+      subject,
+      recording,
+      startDate,
+      sampleRateHz: primaryRate,
+      durationSec,
+      totalChannels: signalIndices.length,
+      channels: [],
+      markers: [],
+      notes: [
+        `Discontinuous ${format}+D recording detected (${numRecords} data records).`,
+        "Open in JupyterLite EEG Viewer for full gap-aware TAL timeline and annotation rendering.",
+      ],
+    };
+  }
+
   const plottedIndices = signalIndices.slice(0, MAX_PREVIEW_CHANNELS);
   const notes: string[] = [];
   if (signalIndices.length > plottedIndices.length) {
@@ -258,8 +283,19 @@ export async function parseBrainVisionPreview(
       notes.push(`Companion data file "${dataFile}" not found alongside ${filename}.`);
     } else if (dataOrientation !== "MULTIPLEXED") {
       notes.push(`DataOrientation "${dataOrientation}" preview is available in the full JupyterLite EEG Viewer.`);
+    } else if (
+      binaryFormat !== "INT_16" &&
+      binaryFormat !== "UINT_16" &&
+      binaryFormat !== "INT_32" &&
+      binaryFormat !== "UINT_32" &&
+      binaryFormat !== "IEEE_FLOAT_32"
+    ) {
+      notes.push(
+        `Unsupported BrainVision BinaryFormat "${binaryFormat}" — open in JupyterLite EEG Viewer or inspect with MNE-Python.`,
+      );
     } else {
-      const bps = binaryFormat === "IEEE_FLOAT_32" ? 4 : 2;
+      const bps =
+        binaryFormat === "IEEE_FLOAT_32" || binaryFormat === "INT_32" || binaryFormat === "UINT_32" ? 4 : 2;
       const frameBytes = totalChannels * bps;
       const totalFrames = frameBytes > 0 ? Math.floor(eegBytes.byteLength / frameBytes) : 0;
       durationSec = totalFrames / sampleRateHz;
@@ -277,12 +313,12 @@ export async function parseBrainVisionPreview(
         for (let f = 0; f < totalFrames; f += decimate) {
           const off = f * frameBytes + c * bps;
           if (off + bps > eegBytes.byteLength) break;
-          const raw =
-            binaryFormat === "IEEE_FLOAT_32"
-              ? dv.getFloat32(off, true)
-              : binaryFormat === "UINT_16"
-                ? dv.getUint16(off, true)
-                : dv.getInt16(off, true);
+          let raw: number;
+          if (binaryFormat === "IEEE_FLOAT_32") raw = dv.getFloat32(off, true);
+          else if (binaryFormat === "INT_32") raw = dv.getInt32(off, true);
+          else if (binaryFormat === "UINT_32") raw = dv.getUint32(off, true);
+          else if (binaryFormat === "UINT_16") raw = dv.getUint16(off, true);
+          else raw = dv.getInt16(off, true);
           out[p++] = raw * res;
         }
         channels.push({

@@ -154,6 +154,12 @@ export async function clearMlCache(ctx: StorageBridgeContext): Promise<BridgeSto
   return getStorageSummary(repository, ctx.opfs, ctx.getActiveDiskCache());
 }
 
+export async function clearLocalAiCache(ctx: StorageBridgeContext): Promise<BridgeStorageSummary> {
+  const { clearLocalAiModelCache } = await import("../storage/offline-readiness.ts");
+  await clearLocalAiModelCache();
+  return getStorageSummary(repository, ctx.opfs, ctx.getActiveDiskCache());
+}
+
 export async function clearPyodideCache(ctx: StorageBridgeContext): Promise<BridgeStorageSummary> {
   await clearPyodideRuntimeCache();
   return getStorageSummary(repository, ctx.opfs, ctx.getActiveDiskCache());
@@ -282,17 +288,31 @@ export async function runBrainMask(
   const cleanIn = inputPath.replace(/^\/+/, "");
   const raw = await ctx.workspace.read(cleanIn);
   if (!raw) throw new Error(`Volume not found in /data: ${cleanIn}`);
+  const explicitOut = outputPath && outputPath.trim() ? outputPath.trim().replace(/^\/+/, "") : undefined;
+  if (explicitOut) {
+    if (explicitOut === cleanIn) {
+      throw new Error(`Destination path cannot overwrite the input volume: /data/${explicitOut}`);
+    }
+    if (ctx.workspace.isReadOnly(explicitOut)) {
+      throw new Error(`Destination path is inside a read-only mounted folder: /data/${explicitOut}`);
+    }
+    if (await ctx.workspace.exists(explicitOut)) {
+      throw new Error(`Destination file already exists (refusing to overwrite): /data/${explicitOut}`);
+    }
+  }
+  const wantGzip = explicitOut ? !/\.nii$/i.test(explicitOut) : true;
   const { computeBrainMaskNiftiBytes } = await import("../niivue/brain-mask.ts");
-  const { bytes, gzipped, result, geometryPreservedFromRawHeader } = await computeBrainMaskNiftiBytes(raw);
+  const { bytes, gzipped, result, geometryPreservedFromRawHeader } = await computeBrainMaskNiftiBytes(raw, {
+    gzip: wantGzip,
+  });
   const ext = gzipped ? ".nii.gz" : ".nii";
 
   let maskPath: string;
-  if (outputPath && outputPath.trim()) {
-    const cleanOut = outputPath.trim().replace(/^\/+/, "");
-    if (ctx.workspace.isReadOnly(cleanOut)) {
-      throw new Error(`Destination path is inside a read-only mounted folder: /data/${cleanOut}`);
+  if (explicitOut) {
+    if (!gzipped && /\.nii\.gz$/i.test(explicitOut)) {
+      throw new Error(`Cannot write gzipped .nii.gz output because browser CompressionStream is unavailable; use a .nii path instead.`);
     }
-    maskPath = cleanOut;
+    maskPath = explicitOut;
   } else {
     const redirected = outputPathFor(ctx.workspace, cleanIn).path;
     const slash = redirected.lastIndexOf("/");

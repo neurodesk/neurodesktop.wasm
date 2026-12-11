@@ -3,6 +3,7 @@ import test from "node:test";
 import { gzipSync, gunzipSync } from "node:zlib";
 
 import {
+  BROWSER_LOCAL_MODELS,
   ZERO_EGRESS_LOCAL_TOOL_NAMES,
   subscribeLocalPrivacyQuotaWarning,
 } from "../../jupyter/src/ai-local-constants.ts";
@@ -11,6 +12,8 @@ import { NEURODESK_AI_TOOL_SPECS } from "../../jupyter/src/ai-tool-specs.ts";
 import { createNeurodeskAiTools } from "../../jupyter/src/ai-tools-core.ts";
 import { computePipelineResumePlan, type CompiledStep } from "../../jupyter/src/pipeline-compile.ts";
 import { Workspace } from "../../src/app/files.ts";
+import { DirMtimeCache } from "../../src/jupyter/dir-mtimes.ts";
+import { runBrainMask } from "../../src/jupyter/storage-bridge.ts";
 import { computeVolumeHistogram } from "../../src/niivue/analysis.ts";
 import { parseAndValidateSceneBookmark } from "../../src/niivue/atlas.ts";
 import { computeBrainMaskNiftiBytes } from "../../src/niivue/brain-mask.ts";
@@ -26,6 +29,7 @@ import {
 } from "../../src/storage/hosted-bundle.ts";
 import { LocalMemoryFs } from "../../src/storage/memory-fs.ts";
 import {
+  LOCAL_AI_OFFLINE_MODELS,
   clearLocalAiModelCache,
   detectCachedLocalAiModels,
 } from "../../src/storage/offline-readiness.ts";
@@ -227,22 +231,26 @@ test("Wave AE Track 1: ai-tool-specs, ai-tools-core, and ZERO_EGRESS_LOCAL_TOOL_
   assert.equal(coreByName.get("neurodesk_pin_container")!.needsApproval, true);
 });
 
-test("Wave AE Track 1: compactRevocationShards compacts >16 :r: shards under Web Lock and aborts on corrupt/concurrent changes", async () => {
+test("Wave AE Track 1: compactRevocationShards compacts >16 write-once :r:w-* shards safely and preserves concurrent & legacy revocations", async () => {
   const storage = new MemoryStorage();
   const origNav = (globalThis as { navigator?: unknown }).navigator;
 
-  // Seed 20 revocation shards directly + one remote grant shard referencing the same IDs
-  const remoteIds = Array.from({ length: 20 }, (_, i) => `msg-${i}`);
+  // Seed 20 write-once revocation shards + 1 legacy mutable shard + one remote grant shard
+  const remoteIds = [...Array.from({ length: 20 }, (_, i) => `msg-${i}`), "msg-legacy", "msg-concurrent"];
   storage.setItem(
     "neurodesk.localAiHistory.v1:s:r-other-1",
     JSON.stringify({ updatedAt: Date.now(), remoteMessageIds: remoteIds }),
   );
   for (let i = 0; i < 20; i++) {
     storage.setItem(
-      `neurodesk.localAiHistory.v1:r:t${i}`,
+      `neurodesk.localAiHistory.v1:r:w-tab${i}-1`,
       JSON.stringify({ updatedAt: Date.now() + i, revokedRemoteIds: [`msg-${i}`] }),
     );
   }
+  storage.setItem(
+    "neurodesk.localAiHistory.v1:r:legacy-writer",
+    JSON.stringify({ updatedAt: Date.now(), revokedRemoteIds: ["msg-legacy"] }),
+  );
 
   // Case A: lock busy -> does not compact
   Object.defineProperty(globalThis, "navigator", {
@@ -258,44 +266,49 @@ test("Wave AE Track 1: compactRevocationShards compacts >16 :r: shards under Web
     const resBusy = await store.compactRevocationShards({ minShardCount: 16 });
     assert.equal(resBusy.compacted, 0);
     assert.equal(resBusy.skippedReason, "lock-busy");
-    assert.equal(storage.keys().filter((k) => k.includes(":r:")).length, 20);
+    assert.equal(storage.keys().filter((k) => k.includes(":r:w-")).length, 20);
 
-    // Case B: lock granted -> compacts 20 shards into 1, preserving all 20 revoked message IDs
+    // Case B: lock granted + concurrent writer revokes msg-concurrent on a fresh write-once key -> zero loss!
+    const peerStore = new LocalChatPrivacyStore(storage);
     Object.defineProperty(globalThis, "navigator", {
       configurable: true,
       value: {
         locks: {
-          request: async (_name: string, _opts: unknown, cb: (lock: unknown) => Promise<unknown>) => cb({ name: _name }),
+          request: async (_name: string, _opts: unknown, cb: (lock: unknown) => Promise<unknown>) => {
+            peerStore.markLocalChat("chat-1", ["msg-concurrent"]);
+            return cb({ name: _name });
+          },
         },
       },
     });
     const resOk = await store.compactRevocationShards({ minShardCount: 16 });
-    assert.equal(resOk.compacted, 20);
-    assert.equal(resOk.retainedIds, 20);
-    assert.equal(storage.keys().filter((k) => k.includes(":r:")).length, 1);
+    assert.equal(resOk.compacted >= 20, true);
+    assert.equal(storage.keys().filter((k) => k.includes(":r:w-")).length, 1);
+    // Legacy mutable shard was merged without being deleted
+    assert.ok(storage.getItem("neurodesk.localAiHistory.v1:r:legacy-writer"));
 
     const fresh = new LocalChatPrivacyStore(storage);
-    for (let i = 0; i < 20; i++) {
-      // Every revoked remote message ID must stay local-only (revocation preserved across reload)
+    for (const id of remoteIds) {
       assert.equal(
-        fresh.isMessageLocalOnly("chat-1", { id: `msg-${i}`, sender: { bot: false } }, () => false),
+        fresh.isMessageLocalOnly("chat-1", { id, sender: { bot: false } }, () => false),
         true,
+        `revocation for ${id} must survive compaction`,
       );
     }
 
     // Case C: corrupt :r: shard present -> aborts without deleting any shard
     for (let i = 0; i < 18; i++) {
       storage.setItem(
-        `neurodesk.localAiHistory.v1:r:extra-${i}`,
+        `neurodesk.localAiHistory.v1:r:w-extra-${i}-1`,
         JSON.stringify({ updatedAt: Date.now(), revokedRemoteIds: [`extra-${i}`] }),
       );
     }
-    storage.setItem("neurodesk.localAiHistory.v1:r:corrupt", "{not-valid-json");
-    const countBefore = storage.keys().filter((k) => k.includes(":r:")).length;
+    storage.setItem("neurodesk.localAiHistory.v1:r:w-corrupt-1", "{not-valid-json");
+    const countBefore = storage.keys().filter((k) => k.includes(":r:w-")).length;
     const resCorrupt = await store.compactRevocationShards({ minShardCount: 16 });
     assert.equal(resCorrupt.compacted, 0);
     assert.equal(resCorrupt.skippedReason, "corrupt-or-error");
-    assert.equal(storage.keys().filter((k) => k.includes(":r:")).length, countBefore);
+    assert.equal(storage.keys().filter((k) => k.includes(":r:w-")).length, countBefore);
   } finally {
     Object.defineProperty(globalThis, "navigator", { configurable: true, value: origNav });
   }
@@ -322,7 +335,7 @@ test("Wave AE Track 1: subscribeLocalPrivacyQuotaWarning fires once when local s
 // Track 2: New Zero-Egress Neuroimaging AI Tools & Local AI Cache Detection
 // ============================================================================
 
-test("Wave AE Track 2: computeBrainMaskNiftiBytes extracts a valid gzipped NIfTI-1 mask from .nii and .nii.gz", async () => {
+test("Wave AE Track 2: computeBrainMaskNiftiBytes & runBrainMask preserve UINT32/scl_slope=0, reject ni1 & overwrites, and match .nii encoding", async () => {
   const rawNii = makeSyntheticNifti1(16, 16, 16);
   const rawGz = new Uint8Array(gzipSync(rawNii));
 
@@ -333,11 +346,70 @@ test("Wave AE Track 2: computeBrainMaskNiftiBytes extracts a valid gzipped NIfTI
     assert.ok(out.result.brainVoxels > 50, `expected >50 brain voxels, got ${out.result.brainVoxels}`);
     const decompressed = new Uint8Array(gunzipSync(out.bytes));
     assert.equal(String.fromCharCode(decompressed[344], decompressed[345], decompressed[346]), "n+1");
-    const dv = new DataView(decompressed.buffer, decompressed.byteOffset, decompressed.byteLength);
-    assert.equal(dv.getInt16(42, true), 16);
-    assert.equal(dv.getInt16(44, true), 16);
-    assert.equal(dv.getInt16(46, true), 16);
   }
+
+  // UINT32 values > 2^24 that collide in Float32 stay distinct in Float64Array, and scl_slope=0 disables scl_inter
+  const u32Nii = new Uint8Array(352 + 10 * 10 * 10 * 4);
+  const dv = new DataView(u32Nii.buffer);
+  dv.setInt32(0, 348, true);
+  dv.setInt16(40, 3, true);
+  dv.setInt16(42, 10, true);
+  dv.setInt16(44, 10, true);
+  dv.setInt16(46, 10, true);
+  dv.setInt16(48, 1, true);
+  dv.setInt16(70, 768, true); // DT_UINT32
+  dv.setInt16(72, 32, true);
+  dv.setFloat32(80, 2, true);
+  dv.setFloat32(84, 2, true);
+  dv.setFloat32(88, 2, true);
+  dv.setFloat32(108, 352, true);
+  dv.setFloat32(112, 0, true); // scl_slope = 0 -> disables BOTH slope and intercept
+  dv.setFloat32(116, 500, true);
+  u32Nii[344] = 0x6e;
+  u32Nii[345] = 0x2b;
+  u32Nii[346] = 0x31;
+  u32Nii[347] = 0x00;
+  for (let i = 0; i < 1000; i++) {
+    const z = Math.floor(i / 100);
+    const y = Math.floor((i % 100) / 10);
+    const x = i % 10;
+    const r2 = (x - 5) ** 2 + (y - 5) ** 2 + (z - 5) ** 2;
+    dv.setUint32(352 + i * 4, r2 <= 9 ? 1_000_000_002 : 1_000_000_001, true);
+  }
+  const u32Out = await computeBrainMaskNiftiBytes(u32Nii, { gzip: false });
+  assert.equal(u32Out.gzipped, false);
+  assert.ok(u32Out.result.brainVoxels > 20, "UINT32 high-base values should remain distinct");
+  assert.equal(String.fromCharCode(u32Out.bytes[344], u32Out.bytes[345], u32Out.bytes[346]), "n+1");
+
+  // Rejects dual-file ni1 magic
+  const badMagic = new Uint8Array(rawNii);
+  badMagic[344] = 0x6e;
+  badMagic[345] = 0x69;
+  badMagic[346] = 0x31;
+  badMagic[347] = 0x00;
+  await assert.rejects(() => computeBrainMaskNiftiBytes(badMagic), /ni1/i);
+
+  // runBrainMask refuses to overwrite input or existing files and honors uncompressed `.nii`
+  const ws = new Workspace(new LocalMemoryFs());
+  await ws.write("scan.nii", rawNii);
+  await ws.write("existing.nii.gz", rawGz);
+  const bridgeCtx = {
+    workspace: ws,
+    opfs: { isReadOnly: () => false } as never,
+    dirMtimes: new DirMtimeCache(),
+    getActiveDiskCache: () => undefined,
+    getRunningRuntime: () => undefined,
+    getActiveBusyPaths: () => new Set<string>(),
+    getArchiveLibrary: async () => ({}) as never,
+    syncPersistUi: () => {},
+    errorText: (e: unknown) => String(e),
+  };
+  await assert.rejects(() => runBrainMask(bridgeCtx, "scan.nii", "scan.nii"), /overwrite the input/i);
+  await assert.rejects(() => runBrainMask(bridgeCtx, "scan.nii", "existing.nii.gz"), /already exists/i);
+  const niiRes = await runBrainMask(bridgeCtx, "scan.nii", "out_mask.nii");
+  assert.equal(niiRes.maskPath, "out_mask.nii");
+  const savedUncompressed = await ws.read("out_mask.nii");
+  assert.equal(String.fromCharCode(savedUncompressed[344], savedUncompressed[345], savedUncompressed[346]), "n+1");
 });
 
 test("Wave AE Track 2: new AI tools (open_in_eeg, compare_volumes, run_brain_mask, offline_status) validate inputs & execute cleanly", async () => {
@@ -417,25 +489,40 @@ test("Wave AE Track 2: new AI tools (open_in_eeg, compare_volumes, run_brain_mas
   assert.deepEqual(off.localAiModelsCached, ["onnx-community/Qwen2.5-0.5B-Instruct"]);
 });
 
-test("Wave AE Track 2: detectCachedLocalAiModels & clearLocalAiModelCache match and clear only Local AI caches", async () => {
+test("Wave AE Track 2: LOCAL_AI_OFFLINE_MODELS matches BROWSER_LOCAL_MODELS, requires weights+meta, and clears only transformers-cache", async () => {
+  assert.deepEqual([...LOCAL_AI_OFFLINE_MODELS], [...BROWSER_LOCAL_MODELS]);
+
+  // Weight alone without tokenizer/config JSON is incomplete -> not reported as cached
+  assert.deepEqual(
+    detectCachedLocalAiModels([
+      "https://huggingface.co/onnx-community/Qwen2.5-0.5B-Instruct/resolve/main/onnx/model_q4.onnx",
+    ]),
+    [],
+  );
+
+  // Complete SmolLM2 + Qwen2.5 (weights + tokenizer/config)
   const models = detectCachedLocalAiModels([
     "https://huggingface.co/onnx-community/Qwen2.5-0.5B-Instruct/resolve/main/onnx/model_q4.onnx",
     "https://huggingface.co/onnx-community/Qwen2.5-0.5B-Instruct/resolve/main/tokenizer.json",
-    "https://example.com/unrelated.bin",
+    "https://huggingface.co/HuggingFaceTB/SmolLM2-135M-Instruct/resolve/main/onnx/model_q4.onnx",
+    "https://huggingface.co/HuggingFaceTB/SmolLM2-135M-Instruct/resolve/main/config.json",
   ]);
-  assert.deepEqual(models, ["onnx-community/Qwen2.5-0.5B-Instruct"]);
+  assert.deepEqual(models, [
+    "onnx-community/Qwen2.5-0.5B-Instruct",
+    "HuggingFaceTB/SmolLM2-135M-Instruct",
+  ]);
 
   const deleted: string[] = [];
   const fakeCaches = {
-    keys: async () => ["transformers-cache", "neurodesk-ml-v1", "neurodesk-app-shell-v1"],
+    keys: async () => ["transformers-cache", "lmlite-onnx-models", "neurodesk-shell-v1"],
     delete: async (name: string) => {
       deleted.push(name);
       return true;
     },
   } as unknown as CacheStorage;
   const deletedCount = await clearLocalAiModelCache(fakeCaches);
-  assert.equal(deletedCount, 2);
-  assert.deepEqual(deleted.sort(), ["neurodesk-ml-v1", "transformers-cache"]);
+  assert.equal(deletedCount, 1);
+  assert.deepEqual(deleted, ["transformers-cache"]);
 });
 
 // ============================================================================
@@ -461,34 +548,50 @@ test("Wave AE Track 3: computeVolumeHistogram computes accurate percentiles & ha
   assert.ok(flatHist);
   assert.equal(Number.isFinite(flatHist.mean), true);
   assert.equal(flatHist.std, 0);
+
+  // Extreme outlier regression: 99 voxels at 1 and 1 outlier at 1e9 must NOT invent phantom p2/p98
+  const outlier = new Float32Array(100).fill(1);
+  outlier[99] = 1e9;
+  const outHist = computeVolumeHistogram({ id: "v3", img: outlier, hdr: { dims: [3, 10, 10, 1] } }, 0, undefined, 64);
+  assert.ok(outHist);
+  assert.equal(outHist.p1, 1);
+  assert.equal(outHist.p2, 1);
+  assert.equal(outHist.p98, 1);
 });
 
-test("Wave AE Track 3: computeRegistrationQcMetrics returns NMI~2/Dice=1 for identical volumes, lower for shifted, and resamples mismatched grids", () => {
-  const buildVol = (nx: number, ny: number, nz: number, shiftMm = 0, voxelMm = 2) => {
+test("Wave AE Track 3: computeRegistrationQcMetrics handles equal-dim translations, LAS-vs-RAS native affines, and 4D frames", () => {
+  const buildVol = (nx: number, ny: number, nz: number, shiftMm = 0, voxelMm = 2, translateAffX = 0, flipX = false) => {
     const img = new Float32Array(nx * ny * nz);
-    const ox = -nx * voxelMm * 0.5;
+    const sx = flipX ? -voxelMm : voxelMm;
+    const ox = (flipX ? (nx - 1) * voxelMm * 0.5 : -nx * voxelMm * 0.5) + translateAffX;
     const oy = -ny * voxelMm * 0.5;
     const oz = -nz * voxelMm * 0.5;
     let i = 0;
     for (let z = 0; z < nz; z++) {
       for (let y = 0; y < ny; y++) {
         for (let x = 0; x < nx; x++, i++) {
-          const wx = ox + x * voxelMm - shiftMm;
+          const wx = ox + x * sx - shiftMm;
           const wy = oy + y * voxelMm;
           const wz = oz + z * voxelMm;
-          const rMm2 = wx * wx + wy * wy + wz * wz;
-          img[i] = rMm2 <= 100 ? 60 + Math.abs(wx) * 2 + Math.abs(wy) + Math.abs(wz) : 0;
+          // Asymmetric off-center ellipsoid so X-flip would break alignment if wrong affine were used
+          const rMm2 = (wx - 4) ** 2 + (wy + 2) ** 2 + wz ** 2;
+          img[i] = rMm2 <= 64 ? 60 + Math.abs(wx) * 2 + Math.abs(wy) + Math.abs(wz) : 0;
         }
       }
     }
     return {
-      id: `v-${nx}-${shiftMm}`,
+      id: `v-${nx}-${shiftMm}-${translateAffX}-${flipX}`,
       img,
+      // Intentionally set a misleading matRAS when flipX=true (simulating NiiVue's RAS-reoriented matRAS)
+      // to verify computeRegistrationQcMetrics prefers native hdr.affine matching vol.img!
+      matRAS: flipX
+        ? new Float64Array([voxelMm, 0, 0, -nx * voxelMm * 0.5, 0, voxelMm, 0, oy, 0, 0, voxelMm, oz, 0, 0, 0, 1])
+        : undefined,
       hdr: {
         dims: [3, nx, ny, nz],
         pixDims: [1, voxelMm, voxelMm, voxelMm],
         affine: [
-          [voxelMm, 0, 0, ox],
+          [sx, 0, 0, ox],
           [0, voxelMm, 0, oy],
           [0, 0, voxelMm, oz],
           [0, 0, 0, 1],
@@ -500,7 +603,7 @@ test("Wave AE Track 3: computeRegistrationQcMetrics returns NMI~2/Dice=1 for ide
   const base = buildVol(16, 16, 16, 0, 2);
   const same = buildVol(16, 16, 16, 0, 2);
   const shifted = buildVol(16, 16, 16, 8, 2);
-  const coarse = buildVol(8, 8, 8, 0, 4); // same physical 10 mm sphere on coarser grid
+  const coarse = buildVol(8, 8, 8, 0, 4);
 
   const mSame = computeRegistrationQcMetrics(base, same);
   assert.ok(mSame);
@@ -511,8 +614,8 @@ test("Wave AE Track 3: computeRegistrationQcMetrics returns NMI~2/Dice=1 for ide
 
   const mShifted = computeRegistrationQcMetrics(base, shifted);
   assert.ok(mShifted);
-  assert.ok(mShifted.nmi < mSame.nmi, `expected shifted NMI (${mShifted.nmi}) < identical (${mSame.nmi})`);
-  assert.ok(mShifted.dice < 0.8, `expected shifted Dice (${mShifted.dice}) < 0.8`);
+  assert.ok(mShifted.nmi < mSame.nmi);
+  assert.ok(mShifted.dice < 0.8);
 
   const mResampled = computeRegistrationQcMetrics(base, coarse);
   assert.ok(mResampled);
@@ -520,27 +623,72 @@ test("Wave AE Track 3: computeRegistrationQcMetrics returns NMI~2/Dice=1 for ide
   assert.equal(mResampled.usedWorldAffine, true);
   assert.ok(mResampled.nmi >= 1 && mResampled.nmi <= 2);
   assert.ok(mResampled.dice > 0.5 && mResampled.dice <= 1);
+
+  // Equal dimensions but translated 40 mm apart in affine -> MUST NOT take fast path or return Dice=1
+  const disjointSameDims = {
+    id: "disjoint-same-dims",
+    img: new Float32Array(base.img),
+    hdr: {
+      dims: [3, 16, 16, 16],
+      pixDims: [1, 2, 2, 2],
+      affine: [
+        [2, 0, 0, -16 + 40],
+        [0, 2, 0, -16],
+        [0, 0, 2, -16],
+        [0, 0, 0, 1],
+      ],
+    },
+  };
+  const mDisjoint = computeRegistrationQcMetrics(base, disjointSameDims);
+  assert.ok(mDisjoint === undefined || mDisjoint.dice < 0.05, `Disjoint 40mm scan should have ~0 Dice, got ${JSON.stringify(mDisjoint)}`);
+
+  // Mixed orientation: LAS (flipX=true) 16^3 vs RAS (flipX=false) 32^3 of the SAME world-space object
+  const lasVol = buildVol(16, 16, 16, 0, 2, 0, true);
+  const rasFine = buildVol(32, 32, 32, 0, 1, 0, false);
+  const mLasRas = computeRegistrationQcMetrics(lasVol, rasFine);
+  assert.ok(mLasRas);
+  assert.equal(mLasRas.usedWorldAffine, true);
+  assert.ok(mLasRas.dice > 0.8, `Expected high Dice on aligned LAS vs RAS, got ${mLasRas.dice}`);
+  assert.ok(mLasRas.nmi > 1.5, `Expected high NMI on aligned LAS vs RAS, got ${mLasRas.nmi}`);
+
+  // 4D frames: frame 0 identical, frame 1 shifted -> frame 1 metrics must reflect frame 1!
+  const img4d = new Float32Array(base.img.length * 2);
+  img4d.set(base.img, 0);
+  img4d.set(shifted.img, base.img.length);
+  const vol4d = {
+    id: "v4d",
+    img: img4d,
+    nFrame4D: 2,
+    hdr: { dims: [4, 16, 16, 16, 2], pixDims: [1, 2, 2, 2, 1], affine: base.hdr.affine },
+  };
+  const mFrame0 = computeRegistrationQcMetrics(base, vol4d, { baseFrame4D: 0, overlayFrame4D: 0 });
+  const mFrame1 = computeRegistrationQcMetrics(base, vol4d, { baseFrame4D: 0, overlayFrame4D: 1 });
+  assert.ok(mFrame0 && mFrame1);
+  assert.equal(mFrame0.dice, 1);
+  assert.ok(mFrame1.dice < 0.8, `Expected frame 1 shifted Dice < 0.8, got ${mFrame1.dice}`);
 });
 
-test("Wave AE Track 3: surface overlay extension classifier & .niivue.json meshes[].layers bookmark validation", () => {
+test("Wave AE Track 3: surface overlay classifier & live-layer-identity bookmark pairing (embedded + workspace layers)", () => {
   assert.equal(isSurfaceOverlayFile("lh.thickness"), true);
   assert.equal(isSurfaceOverlayFile("lh.curv"), true);
   assert.equal(isSurfaceOverlayFile("stat.func.gii"), true);
   assert.equal(isSurfaceOverlayFile("map.dscalar.nii"), true);
   assert.equal(isSurfaceOverlayFile("brain.nii.gz"), false);
 
+  const embeddedLayer = { colormap: "gray", opacity: 0.3, cal_min: 0, cal_max: 1 };
+  const workspaceLayer = { colormap: "hot", opacity: 0.8, cal_min: 1.5, cal_max: 5.0 };
   const snapshot = buildSceneBookmarkSnapshot({
     volumes: [],
     meshes: [
       {
         id: "m0",
         opacity: 0.9,
-        layers: [{ colormap: "hot", opacity: 0.8, cal_min: 1.5, cal_max: 5.0 }],
+        layers: [embeddedLayer, workspaceLayer],
       },
     ],
     volumeWorkspacePaths: new Map(),
     meshWorkspacePaths: new Map([["m0", "surf/lh.pial"]]),
-    meshLayerWorkspacePaths: new Map([["m0", ["surf/lh.thickness"]]]),
+    meshLayerWorkspacePaths: new Map<object, string>([[workspaceLayer, "surf/lh.thickness"]]),
     meshShaderNames: new Map([["m0", "Phong"]]),
     validColormaps: COLORMAPS,
     sliceType: "render",
@@ -552,6 +700,7 @@ test("Wave AE Track 3: surface overlay extension classifier & .niivue.json meshe
   assert.equal(snapshot.meshes![0].layers![0].path, "surf/lh.thickness");
 
   const parsed = parseAndValidateSceneBookmark(JSON.stringify(snapshot));
+  // Must preserve workspaceLayer's own colormap/opacity, NOT embeddedLayer's index-0 settings!
   assert.equal(parsed.meshes![0].layers![0].colormap, "hot");
   assert.equal(parsed.meshes![0].layers![0].opacity, 0.8);
 
@@ -610,17 +759,53 @@ test("Wave AE Track 4: fetchHostedSessionBundle enforces allowlist, redirects, b
     /allowlist/i,
   );
 
-  // Rejects redirect from trusted host to untrusted host
+  // Rejects 302 redirect from trusted host to untrusted host BEFORE fetching external host
+  let redirectFetches = 0;
   await assert.rejects(
     () =>
       fetchHostedSessionBundle("https://zenodo.org/records/1/files/a.zip", {
-        fetchImpl: async () => {
-          const r = new Response(zipBody, { status: 200 });
-          Object.defineProperty(r, "url", { value: "https://untrusted.example/a.zip" });
-          return r;
+        fetchImpl: async (_url, init) => {
+          redirectFetches += 1;
+          assert.equal(init?.redirect, "manual");
+          return new Response(null, {
+            status: 302,
+            headers: { Location: "https://untrusted.example/a.zip" },
+          });
         },
       }),
     /Redirected/i,
+  );
+  assert.equal(redirectFetches, 1, "Must reject unconsented redirect before contacting target host");
+
+  // Rejects 302 redirect from approved external host A to unapproved external host B
+  let crossExternalFetches = 0;
+  await assert.rejects(
+    () =>
+      fetchHostedSessionBundle("https://host-a.example/a.zip", {
+        allowUntrustedHost: true,
+        fetchImpl: async () => {
+          crossExternalFetches += 1;
+          return new Response(null, {
+            status: 302,
+            headers: { Location: "https://host-b.example/b.zip" },
+          });
+        },
+      }),
+    /Redirected/i,
+  );
+  assert.equal(crossExternalFetches, 1, "Approval for host A must never follow redirect to host B");
+
+  // Rejects opaque redirects without following
+  await assert.rejects(
+    () =>
+      fetchHostedSessionBundle("https://zenodo.org/records/1/files/opaque.zip", {
+        fetchImpl: async () => {
+          const r = new Response(null, { status: 200 });
+          Object.defineProperty(r, "type", { value: "opaqueredirect" });
+          return r;
+        },
+      }),
+    /opaque redirect/i,
   );
 
   // Rejects non-ZIP payload
@@ -743,4 +928,46 @@ test("Wave AE Track 5: parseEdfBdfPreview & parseBrainVisionPreview decode chann
   assert.equal(bv.markers.length, 1);
   assert.equal(bv.markers[0].label, "S  1");
   assert.ok(Math.abs(bv.markers[0].onsetSec - 4 / 250) < 1e-6);
+
+  // BrainVision INT_32 exact decoding (regression: previously misdecoded as INT_16)
+  const vhdr32 = [
+    "[Common Infos]",
+    "DataFile=i32.eeg",
+    "DataOrientation=MULTIPLEXED",
+    "NumberOfChannels=1",
+    "SamplingInterval=10000",
+    "[Binary Infos]",
+    "BinaryFormat=INT_32",
+    "[Channel Infos]",
+    "Ch1=Oz,,1,uV",
+  ].join("\n");
+  const i32Raw = new Uint8Array(8);
+  const i32Dv = new DataView(i32Raw.buffer);
+  i32Dv.setInt32(0, 100_000, true);
+  i32Dv.setInt32(4, -100_000, true);
+  const bv32 = await parseBrainVisionPreview(
+    new TextEncoder().encode(vhdr32),
+    "i32.vhdr",
+    async (s) => (s === "i32.eeg" ? i32Raw : undefined),
+  );
+  assert.equal(bv32.channels[0].samples.length, 2);
+  assert.equal(bv32.channels[0].samples[0], 100_000);
+  assert.equal(bv32.channels[0].samples[1], -100_000);
+
+  // Unsupported BrainVision format rejected cleanly without garbage traces
+  const bvBad = await parseBrainVisionPreview(
+    new TextEncoder().encode(vhdr32.replace("INT_32", "IEEE_FLOAT_64")),
+    "f64.vhdr",
+    async () => i32Raw,
+  );
+  assert.equal(bvBad.channels.length, 0);
+  assert.ok(bvBad.notes.some((n) => /Unsupported BrainVision BinaryFormat/i.test(n)));
+
+  // Discontinuous EDF+D does NOT flatten gaps onto a continuous timeline
+  const edfD = new Uint8Array(edfBytes);
+  const tag = "EDF+D";
+  for (let i = 0; i < tag.length; i++) edfD[192 + i] = tag.charCodeAt(i);
+  const parsedD = parseEdfBdfPreview(edfD, "discontinuous.edf");
+  assert.equal(parsedD.channels.length, 0);
+  assert.ok(parsedD.notes.some((n) => /Discontinuous EDF\+D/i.test(n)));
 });

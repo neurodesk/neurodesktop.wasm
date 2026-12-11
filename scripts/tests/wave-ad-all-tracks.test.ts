@@ -4179,6 +4179,7 @@ test("Track 4: inspectOfflineReadiness requires cached launch HTML + complete Py
       requiredShellAssets: 5,
       cachedRequiredShellAssets: 5,
       pyodideCoreComplete: true,
+      localAiModelsCached: ["onnx-community/Qwen2.5-0.5B-Instruct"],
     }),
   });
 
@@ -4209,6 +4210,7 @@ test("Track 4: inspectOfflineReadiness requires cached launch HTML + complete Py
       requiredShellAssets: 5,
       cachedRequiredShellAssets: 5,
       pyodideCoreComplete: true,
+      localAiModelsCached: ["onnx-community/Qwen2.5-0.5B-Instruct"],
     }),
   });
   assert.equal(unpersistedTutorialsReport.checks.find((c) => c.id === "tutorials")?.status, "partial");
@@ -4239,6 +4241,7 @@ test("Track 4: inspectOfflineReadiness requires cached launch HTML + complete Py
       requiredShellAssets: 5,
       cachedRequiredShellAssets: 5,
       pyodideCoreComplete: true,
+      localAiModelsCached: ["onnx-community/Qwen2.5-0.5B-Instruct"],
     }),
   });
   assert.equal(pendingReport.checks.find((c) => c.id === "tutorials")?.status, "partial");
@@ -4257,6 +4260,7 @@ test("Track 4: inspectOfflineReadiness requires cached launch HTML + complete Py
       requiredShellAssets: 5,
       cachedRequiredShellAssets: 5,
       pyodideCoreComplete: true,
+      localAiModelsCached: ["onnx-community/Qwen2.5-0.5B-Instruct"],
     }),
   });
   assert.equal(flushCalled, 1, "prepareOfflineWorkspace must drain pending OPFS writes before auditing");

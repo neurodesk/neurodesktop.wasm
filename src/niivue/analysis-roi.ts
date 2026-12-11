@@ -452,11 +452,16 @@ export function computeVolumeHistogram(
     };
   }
 
-  // High-resolution 2048-bin histogram for accurate 1/2/98/99 percentiles + downsampled display bins.
-  const fineBins = 2048;
-  const fine = new Uint32Array(fineBins);
+  // Compute exact observed-sample percentiles (outlier-proof: never interpolates across wide empty bins)
+  // alongside the 64-bin display histogram. Samples up to 131,072 uniformly strided voxels (100% exact
+  // for volumes <= 131k foreground voxels; bounded < 1 MiB for huge volumes).
+  const MAX_QUANTILE_SAMPLES = 131_072;
+  const sampleStride = Math.max(1, Math.ceil(sampleCount / MAX_QUANTILE_SAMPLES));
+  const sampleCap = Math.min(sampleCount, Math.ceil(sampleCount / sampleStride) + 1);
+  const observed = new Float64Array(sampleCap);
+  let obsLen = 0;
+
   const coarse = new Array<number>(nBins).fill(0);
-  const invFine = fineBins / (hi - lo);
   const invCoarse = nBins / (hi - lo);
   let mean = 0;
   let m2 = 0;
@@ -468,28 +473,23 @@ export function computeVolumeHistogram(
     const val = slope * raw + inter;
     if (!Number.isFinite(val)) continue;
     if (excludedZeros && val === 0) continue;
+    if (seen % sampleStride === 0 && obsLen < sampleCap) {
+      observed[obsLen++] = val;
+    }
     seen++;
     const delta = val - mean;
     mean += delta / seen;
     m2 += delta * (val - mean);
-    const fb = Math.max(0, Math.min(fineBins - 1, Math.floor((val - lo) * invFine)));
-    fine[fb]++;
     const cb = Math.max(0, Math.min(nBins - 1, Math.floor((val - lo) * invCoarse)));
     coarse[cb]++;
   }
 
+  const sorted = observed.subarray(0, obsLen);
+  sorted.sort();
   const quantile = (p: number): number => {
-    const target = p * seen;
-    let cum = 0;
-    for (let b = 0; b < fineBins; b++) {
-      const next = cum + fine[b];
-      if (next >= target) {
-        const frac = fine[b] > 0 ? (target - cum) / fine[b] : 0;
-        return lo + ((b + Math.max(0, Math.min(1, frac))) / fineBins) * (hi - lo);
-      }
-      cum = next;
-    }
-    return hi;
+    if (sorted.length === 0) return lo;
+    const idx = Math.max(0, Math.min(sorted.length - 1, Math.floor(p * (sorted.length - 1))));
+    return sorted[idx];
   };
 
   let maxBinCount = 0;
@@ -507,8 +507,8 @@ export function computeVolumeHistogram(
     max: hi,
     p1,
     p2,
-    p98: p98 > p2 ? p98 : hi,
-    p99: p99 > p1 ? p99 : hi,
+    p98: p98 >= p2 ? p98 : p2,
+    p99: p99 >= p1 ? p99 : p1,
     mean,
     std: seen > 0 ? Math.sqrt(m2 / seen) : 0,
     sampleCount: seen,

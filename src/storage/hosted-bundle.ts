@@ -18,10 +18,6 @@ export const DEFAULT_HOSTED_BUNDLE_TIMEOUT_MS = 60_000;
 
 export const TRUSTED_BUNDLE_HOST_SUFFIXES: readonly string[] = [
   "zenodo.org",
-  "github.com",
-  "raw.githubusercontent.com",
-  "objects.githubusercontent.com",
-  "release-assets.githubusercontent.com",
   "osf.io",
   "openneuro.org",
   "neurodesk.org",
@@ -135,9 +131,16 @@ export async function fetchHostedSessionBundle(
   const info = validateHostedBundleUrl(rawUrl, { allowLoopback: options?.allowLoopback });
   if (!info.trustedHost && options?.allowUntrustedHost !== true) {
     throw new Error(
-      `Bundle host "${info.host}" is outside the curated academic allowlist (Zenodo, GitHub, OSF, OpenNeuro, Neurodesk). Explicit confirmation is required.`,
+      `Bundle host "${info.host}" is outside the curated academic allowlist (Zenodo, OSF, OpenNeuro, Neurodesk). Explicit confirmation is required.`,
     );
   }
+  const approvedExternalHost = !info.trustedHost && options?.allowUntrustedHost === true ? info.host : undefined;
+  const isHostPermitted = (candidate: ValidatedHostedBundleUrl): boolean => {
+    if (candidate.trustedHost) return true;
+    if (approvedExternalHost && candidate.host === approvedExternalHost) return true;
+    return false;
+  };
+
   const maxBytes = Math.max(1024, Math.min(MAX_HOSTED_BUNDLE_BYTES, Math.trunc(options?.maxBytes ?? MAX_HOSTED_BUNDLE_BYTES)));
   const timeoutMs = Math.max(1000, Math.trunc(options?.timeoutMs ?? DEFAULT_HOSTED_BUNDLE_TIMEOUT_MS));
   const fetchFn = options?.fetchImpl ?? fetch;
@@ -145,19 +148,54 @@ export async function fetchHostedSessionBundle(
   const controller = typeof AbortController !== "undefined" ? new AbortController() : undefined;
   const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : undefined;
   try {
-    const resp = await fetchFn(info.href, {
-      credentials: "omit",
-      redirect: "follow",
-      signal: controller?.signal,
-    });
+    let currentInfo = info;
+    let resp: Response | undefined;
+    const maxRedirects = 3;
+    for (let hop = 0; hop <= maxRedirects; hop++) {
+      resp = await fetchFn(currentInfo.href, {
+        credentials: "omit",
+        redirect: "manual",
+        signal: controller?.signal,
+      });
+      if (resp.type === "opaqueredirect") {
+        await resp.body?.cancel().catch(() => {});
+        throw new Error(
+          `Hosted bundle URL from "${currentInfo.host}" returned an opaque redirect that cannot be verified before following. Use a direct final download URL.`,
+        );
+      }
+      if (resp.status >= 300 && resp.status < 400) {
+        const loc = resp.headers.get("Location");
+        await resp.body?.cancel().catch(() => {});
+        if (!loc) {
+          throw new Error(`HTTP ${resp.status} redirect from ${currentInfo.host} without a readable Location header.`);
+        }
+        if (hop === maxRedirects) {
+          throw new Error(`Hosted bundle exceeded maximum redirect limit (${maxRedirects}).`);
+        }
+        const resolvedHref = new URL(loc, currentInfo.href).href;
+        const nextInfo = validateHostedBundleUrl(resolvedHref, { allowLoopback: options?.allowLoopback });
+        if (!isHostPermitted(nextInfo)) {
+          throw new Error(
+            `Redirected bundle host "${nextInfo.host}" is not permitted without explicit consent.`,
+          );
+        }
+        currentInfo = nextInfo;
+        continue;
+      }
+      break;
+    }
+    if (!resp) {
+      throw new Error(`Failed to fetch hosted session bundle from ${info.host}.`);
+    }
     if (!resp.ok) {
-      throw new Error(`HTTP ${resp.status} fetching hosted session bundle from ${info.host}`);
+      await resp.body?.cancel().catch(() => {});
+      throw new Error(`HTTP ${resp.status} fetching hosted session bundle from ${currentInfo.host}`);
     }
     if (resp.url) {
       const finalInfo = validateHostedBundleUrl(resp.url, { allowLoopback: options?.allowLoopback });
-      if (!finalInfo.trustedHost && options?.allowUntrustedHost !== true) {
+      if (!isHostPermitted(finalInfo)) {
         await resp.body?.cancel().catch(() => {});
-        throw new Error(`Redirected bundle host "${finalInfo.host}" is not in the curated allowlist.`);
+        throw new Error(`Redirected bundle host "${finalInfo.host}" is not permitted without explicit consent.`);
       }
     }
     const clHeader = resp.headers.get("Content-Length");

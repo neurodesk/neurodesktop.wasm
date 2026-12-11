@@ -791,45 +791,57 @@ export async function preloadBrowserLocalModel(
   if (options.signal?.aborted) throw makeAbortError(options.signal);
   const tf = await loadSelfHostedTransformers(options.baseHref);
   if (options.signal?.aborted) throw makeAbortError(options.signal);
-  const device: "webgpu" | "wasm" = (await hasUsableWebGpu()) ? "webgpu" : "wasm";
-  const dtype =
-    BROWSER_LOCAL_MODEL_DTYPES[effectiveModelId]?.[device] ?? (device === "webgpu" ? "q4f16" : "q4");
-  emitLocalLlmStatus({ phase: "loading", modelId: effectiveModelId, device, progress: 0 });
-  try {
-    const pipe = await tf.pipeline("text-generation", effectiveModelId, {
-      device,
-      dtype,
-      progress_callback: (ev: TransformersProgressEvent) => {
-        if (options.signal?.aborted) return;
-        const pct =
-          typeof ev.progress === "number" && Number.isFinite(ev.progress)
-            ? Math.max(0, Math.min(100, Math.round(ev.progress)))
-            : ev.loaded && ev.total && ev.total > 0
-              ? Math.max(0, Math.min(100, Math.round((ev.loaded / ev.total) * 100)))
-              : undefined;
+  const initialDevice: "webgpu" | "wasm" = (await hasUsableWebGpu()) ? "webgpu" : "wasm";
+  const tryDevices: Array<"webgpu" | "wasm"> =
+    initialDevice === "webgpu" ? ["webgpu", "wasm"] : ["wasm"];
+
+  let lastErr: unknown;
+  for (const device of tryDevices) {
+    if (options.signal?.aborted) throw makeAbortError(options.signal);
+    const dtype =
+      BROWSER_LOCAL_MODEL_DTYPES[effectiveModelId]?.[device] ?? (device === "webgpu" ? "q4f16" : "q4");
+    emitLocalLlmStatus({ phase: "loading", modelId: effectiveModelId, device, progress: 0 });
+    try {
+      const pipe = await tf.pipeline("text-generation", effectiveModelId, {
+        device,
+        dtype,
+        progress_callback: (ev: TransformersProgressEvent) => {
+          if (options.signal?.aborted) return;
+          const pct =
+            typeof ev.progress === "number" && Number.isFinite(ev.progress)
+              ? Math.max(0, Math.min(100, Math.round(ev.progress)))
+              : ev.loaded && ev.total && ev.total > 0
+                ? Math.max(0, Math.min(100, Math.round((ev.loaded / ev.total) * 100)))
+                : undefined;
+          emitLocalLlmStatus({
+            phase: ev.status === "ready" ? "ready" : "loading",
+            modelId: effectiveModelId,
+            device,
+            progress: pct,
+            file: ev.file,
+          });
+        },
+      });
+      try {
+        await pipe.dispose?.();
+      } catch {}
+      emitLocalLlmStatus({ phase: "ready", modelId: effectiveModelId, device, progress: 100 });
+      return { modelId: effectiveModelId, device };
+    } catch (err) {
+      lastErr = err;
+      if (options.signal?.aborted || device === "wasm") {
         emitLocalLlmStatus({
-          phase: ev.status === "ready" ? "ready" : "loading",
+          phase: "error",
           modelId: effectiveModelId,
           device,
-          progress: pct,
-          file: ev.file,
+          message: err instanceof Error ? err.message : String(err),
         });
-      },
-    });
-    try {
-      await pipe.dispose?.();
-    } catch {}
-    emitLocalLlmStatus({ phase: "ready", modelId: effectiveModelId, device, progress: 100 });
-    return { modelId: effectiveModelId, device };
-  } catch (err) {
-    emitLocalLlmStatus({
-      phase: "error",
-      modelId: effectiveModelId,
-      device,
-      message: err instanceof Error ? err.message : String(err),
-    });
-    throw err;
+        throw err;
+      }
+      // Fall through from WebGPU failure to WASM fallback (matching inference runner).
+    }
   }
+  throw lastErr;
 }
 
 /**

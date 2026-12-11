@@ -282,7 +282,7 @@ function parseFiniteInput(raw: string, fallback: number): number {
 
 export interface RegQcSectionDeps {
   nv: Pick<Niivue, "volumes" | "setOpacity" | "updateGLVolume" | "setClipPlane"> &
-    Partial<Pick<Niivue, "refreshLayers" | "drawScene">> & {
+    Partial<Pick<Niivue, "refreshLayers" | "drawScene" | "getFrame4D">> & {
       scene?: { clipPlaneDepthAziElevs?: number[][] };
       onClipPlaneChange?: (clipPlane: number[]) => void;
     };
@@ -636,12 +636,16 @@ export function createRegQcSection(deps: RegQcSectionDeps) {
     const ovIdx = targetOverlayIndex();
     const overlay = nv.volumes[ovIdx] as unknown as NiiVueVolumeLike & { id: string; matRAS?: ArrayLike<number> };
     if (!base || !overlay) return undefined;
-    const key = `${base.id}|${overlay.id}|${state.currentFrame4D}`;
+    const baseFrame = Math.max(0, nv.getFrame4D?.(base.id) ?? state.currentFrame4D);
+    const ovFrame = Math.max(0, nv.getFrame4D?.(overlay.id) ?? 0);
+    const key = `${base.id}@${baseFrame}|${overlay.id}@${ovFrame}`;
     if (key === lastMetricsKey) return lastMetrics;
     lastMetricsKey = key;
     lastMetrics = computeRegistrationQcMetrics(base, overlay, {
       baseScaling: state.volumeScaling.get(base.id),
       overlayScaling: state.volumeScaling.get(overlay.id),
+      baseFrame4D: baseFrame,
+      overlayFrame4D: ovFrame,
     });
     return lastMetrics;
   }

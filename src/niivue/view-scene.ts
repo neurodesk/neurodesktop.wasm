@@ -199,19 +199,22 @@ export function createSceneSection(deps: SceneSectionDeps) {
     const prevVolXform = new Map(state.volumeXformCode);
     const prevVolRawHdr = new Map(state.volumeRawHeader);
     const prevMeshWs = new Map(state.meshWorkspacePaths);
-    const prevMeshLayerWs = new Map<string, string[]>(
-      state.meshLayerWorkspacePaths
-        ? [...state.meshLayerWorkspacePaths.entries()].map(([k, v]) => [k, [...v]])
-        : [],
-    );
+    const prevMeshLayerWs = new Map<object, string>(state.meshLayerWorkspacePaths ?? []);
     const prevMeshShaders = new Map(state.meshShaderNames);
 
     let prevBookmark: NiivueSceneBookmark | undefined;
     try {
       const candidate = exportSceneBookmark();
+      const allMeshLayersIncluded = nv.meshes.every((m, idx) => {
+        const liveLayers = (m as unknown as { layers?: unknown[] }).layers;
+        const liveCount = Array.isArray(liveLayers) ? liveLayers.length : 0;
+        const savedCount = candidate.meshes?.[idx]?.layers?.length ?? 0;
+        return savedCount === liveCount;
+      });
       if (
         candidate.volumes.length === nv.volumes.length &&
-        (candidate.meshes?.length ?? 0) === nv.meshes.length
+        (candidate.meshes?.length ?? 0) === nv.meshes.length &&
+        allMeshLayersIncluded
       ) {
         prevBookmark = candidate;
       }
@@ -264,7 +267,7 @@ export function createSceneSection(deps: SceneSectionDeps) {
       for (const [k, v] of prevMeshWs) state.meshWorkspacePaths.set(k, v);
       if (state.meshLayerWorkspacePaths) {
         state.meshLayerWorkspacePaths.clear();
-        for (const [k, v] of prevMeshLayerWs) state.meshLayerWorkspacePaths.set(k, [...v]);
+        for (const [k, v] of prevMeshLayerWs) state.meshLayerWorkspacePaths.set(k, v);
       }
       state.meshShaderNames.clear();
       for (const [k, v] of prevMeshShaders) state.meshShaderNames.set(k, v);

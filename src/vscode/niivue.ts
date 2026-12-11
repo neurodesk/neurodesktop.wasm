@@ -10,6 +10,7 @@ import { isMeshFile } from "../niivue/formats.ts";
 import type { NiivueHostIO } from "../niivue/host-io.ts";
 import type { CrosshairSyncBus, CrosshairSyncMessage } from "../niivue/sync.ts";
 import type { NiivueOpenSpec } from "../niivue/view-types.ts";
+import { outputPathFor } from "../storage/mount-paths.ts";
 import type { OpfsPersistence } from "../storage/opfs.ts";
 import type { WorkspaceProvider } from "./files.ts";
 
@@ -71,7 +72,9 @@ function stripDataPrefix(rawPath: string): string | undefined {
 
 function createWorkspaceHostIo(deps: VsCodeNiivueDeps): NiivueHostIO {
   const { workspace, files, opfs } = deps;
-  const normalize = (p: string) => p.replace(/^\/+/, "").replace(/^data\//, "");
+  // Paths entering NiivueHostIO are already workspace-relative (URI `/data/` prefix is stripped
+  // once at `stripDataPrefix`), so only trim leading slashes and preserve legitimate `data/` folders.
+  const normalize = (p: string) => p.replace(/^\/+/, "");
 
   return {
     readFile: (path) => workspace.read(normalize(path)),
@@ -79,11 +82,12 @@ function createWorkspaceHostIo(deps: VsCodeNiivueDeps): NiivueHostIO {
       const st = await workspace.stat(normalize(path));
       return { size: st?.size ?? 0 };
     },
+    outputPathFor: (wanted) => outputPathFor(workspace, normalize(wanted)),
     writeFile: async (path, bytes) => {
       if (opfs?.isReadOnly()) {
         throw new Error("This tab is read-only — reload to acquire the /data OPFS write lock before saving.");
       }
-      const clean = normalize(path);
+      const clean = outputPathFor(workspace, normalize(path)).path;
       const parts = clean.split("/").slice(0, -1);
       let cur = "";
       for (const part of parts) {
@@ -95,7 +99,18 @@ function createWorkspaceHostIo(deps: VsCodeNiivueDeps): NiivueHostIO {
       await workspace.write(clean, bytes);
       files.touched();
     },
-    uniquePath: (dir, name) => workspace.unique(normalize(dir), name),
+    uniquePath: (dir, name) => {
+      const cleanDir = normalize(dir);
+      const wanted = cleanDir ? `${cleanDir}/${name}` : name;
+      const mapped = outputPathFor(workspace, wanted);
+      if (mapped.redirected) {
+        const slash = mapped.path.lastIndexOf("/");
+        const nextDir = slash > 0 ? mapped.path.slice(0, slash) : "";
+        const nextName = slash >= 0 ? mapped.path.slice(slash + 1) : mapped.path;
+        return workspace.unique(nextDir, nextName);
+      }
+      return workspace.unique(cleanDir, name);
+    },
     listFiles: async (dir) => {
       const cleanDir = normalize(dir);
       const entries = await workspace.list(cleanDir);
