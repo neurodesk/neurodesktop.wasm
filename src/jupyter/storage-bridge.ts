@@ -160,6 +160,23 @@ export async function clearLocalAiCache(ctx: StorageBridgeContext): Promise<Brid
   return getStorageSummary(repository, ctx.opfs, ctx.getActiveDiskCache());
 }
 
+export async function cacheJupyterShell(
+  ctx: StorageBridgeContext,
+  onProgress?: (done: number, total: number) => void,
+) {
+  const { cacheJupyterLiteShell } = await import("../storage/offline-readiness.ts");
+  const res = await cacheJupyterLiteShell({ onProgress });
+  const report = await offlineReadiness(ctx);
+  return { ...res, report };
+}
+
+export async function clearJupyterShellCache(ctx: StorageBridgeContext) {
+  const { clearJupyterLiteShellCache } = await import("../storage/offline-readiness.ts");
+  const cleared = await clearJupyterLiteShellCache();
+  const report = await offlineReadiness(ctx);
+  return { cleared, report };
+}
+
 export async function clearPyodideCache(ctx: StorageBridgeContext): Promise<BridgeStorageSummary> {
   await clearPyodideRuntimeCache();
   return getStorageSummary(repository, ctx.opfs, ctx.getActiveDiskCache());
@@ -435,6 +452,238 @@ export async function runBrainMask(
       brainVolumeMl: result.brainVolumeMl,
       bytes: bytes.byteLength,
       geometryPreservedFromRawHeader,
+    };
+  } finally {
+    if (reservedPath) inFlight.delete(reservedPath);
+  }
+}
+
+export async function runAtlasVolumetry(
+  ctx: StorageBridgeContext,
+  options: {
+    volumePath: string;
+    labelPath: string;
+    lutPath?: string;
+    frame?: number;
+  },
+) {
+  const cleanVol = normalizeBrainMaskPath(options.volumePath, "volume");
+  const cleanLabel = normalizeBrainMaskPath(options.labelPath, "label");
+  const cleanLut = options.lutPath && options.lutPath.trim()
+    ? normalizeBrainMaskPath(options.lutPath, "LUT")
+    : undefined;
+
+  const [volBytes, labelBytes] = await Promise.all([
+    ctx.workspace.read(cleanVol),
+    ctx.workspace.read(cleanLabel),
+  ]);
+  if (!volBytes) throw new Error(`Volume not found in /data: ${cleanVol}`);
+  if (!labelBytes) throw new Error(`Label/atlas volume not found in /data: ${cleanLabel}`);
+
+  let lutText: string | undefined;
+  let resolvedLutPath: string | undefined;
+  if (cleanLut) {
+    const rawLut = await ctx.workspace.read(cleanLut);
+    if (!rawLut) throw new Error(`LUT file not found in /data: ${cleanLut}`);
+    lutText = new TextDecoder("utf-8").decode(rawLut);
+    resolvedLutPath = cleanLut;
+  } else {
+    // Auto-discover BIDS sibling *_dseg.tsv / .lut / .txt beside the label volume if present.
+    const stem = cleanLabel.replace(/\.nii(\.gz)?$/i, "");
+    for (const cand of [`${stem}.tsv`, `${stem}.lut`, `${stem}.txt`]) {
+      const rawLut = await ctx.workspace.read(cand).catch(() => undefined);
+      if (rawLut && rawLut.byteLength > 0 && rawLut.byteLength <= 2 * 1024 * 1024) {
+        lutText = new TextDecoder("utf-8").decode(rawLut);
+        resolvedLutPath = cand;
+        break;
+      }
+    }
+  }
+
+  const { computeVolumetryFromNiftiBytes, formatVolumetryTsv } = await import("../niivue/volumetry.ts");
+  const result = await computeVolumetryFromNiftiBytes(volBytes, labelBytes, {
+    labelPath: cleanLabel,
+    lutText,
+    frame: options.frame,
+  });
+  return {
+    volumePath: cleanVol,
+    labelPath: cleanLabel,
+    lutPath: resolvedLutPath,
+    result,
+    tsv: formatVolumetryTsv(result),
+  };
+}
+
+export async function runVolumeMath(
+  ctx: StorageBridgeContext,
+  options: {
+    op: string;
+    inputPath: string;
+    secondPath?: string;
+    outputPath?: string;
+    radius?: number;
+    maskNonZero?: boolean;
+    frame?: number;
+  },
+) {
+  if (ctx.opfs.isReadOnly()) {
+    throw new Error("Tab is read-only — reload to acquire the /data OPFS write lock before saving volume math output.");
+  }
+  const { computeVolumeMathNiftiBytes, DUAL_VOLUME_MATH_OPS, isVolumeMathOp } = await import(
+    "../niivue/volume-math.ts"
+  );
+  if (!isVolumeMathOp(options.op)) {
+    throw new Error(
+      `Unsupported volume math op "${String(options.op)}". Expected one of: erode, dilate, intersect, union, subtract, apply-mask, zscore, minmax.`,
+    );
+  }
+  const cleanIn = normalizeBrainMaskPath(options.inputPath, "input");
+  const cleanSecond =
+    options.secondPath && options.secondPath.trim()
+      ? normalizeBrainMaskPath(options.secondPath, "secondary input")
+      : undefined;
+  if (DUAL_VOLUME_MATH_OPS.has(options.op) && !cleanSecond) {
+    throw new Error(`Volume math operation "${options.op}" requires a secondPath volume under /data.`);
+  }
+
+  // Capture mount status BEFORE any await so unmounting mid-read cannot bypass derivatives/ redirection.
+  const inputWasMounted = Boolean(ctx.workspace.mountedRootFor?.(cleanIn));
+  const explicitOut =
+    options.outputPath && options.outputPath.trim()
+      ? normalizeBrainMaskPath(options.outputPath, "destination")
+      : undefined;
+
+  const inFlight = getInFlightBrainMaskSet(ctx.workspace);
+  let reservedPath: string | undefined;
+
+  if (explicitOut) {
+    if (explicitOut === cleanIn || (cleanSecond && explicitOut === cleanSecond)) {
+      throw new Error(`Destination path cannot overwrite an input volume: /data/${explicitOut}`);
+    }
+    if (!/\.nii(\.gz)?$/i.test(explicitOut)) {
+      throw new Error(`Destination path must end with .nii or .nii.gz: /data/${explicitOut}`);
+    }
+    const mountedRoot = ctx.workspace.mountedRootFor?.(explicitOut);
+    if (mountedRoot || ctx.workspace.isReadOnly(explicitOut)) {
+      const safeDir = resolveMemoryDerivativesRoot(ctx.workspace);
+      throw new Error(
+        `Refusing to write volume math output into mounted host folder "${mountedRoot ?? explicitOut.split("/")[0]}" — save into in-memory /data (e.g. /data/${safeDir}/${explicitOut}) instead.`,
+      );
+    }
+    if (inFlight.has(explicitOut)) {
+      throw new Error(`Destination file is already being written by another job: /data/${explicitOut}`);
+    }
+    inFlight.add(explicitOut);
+    reservedPath = explicitOut;
+  }
+
+  try {
+    if (explicitOut && (await ctx.workspace.exists(explicitOut))) {
+      throw new Error(`Destination file already exists (refusing to overwrite): /data/${explicitOut}`);
+    }
+    const [primaryBytes, secondaryBytes] = await Promise.all([
+      ctx.workspace.read(cleanIn),
+      cleanSecond ? ctx.workspace.read(cleanSecond) : Promise.resolve(undefined),
+    ]);
+    if (!primaryBytes) throw new Error(`Input volume not found in /data: ${cleanIn}`);
+    if (cleanSecond && !secondaryBytes) {
+      throw new Error(`Secondary volume not found in /data: ${cleanSecond}`);
+    }
+
+    const wantGzip = explicitOut ? !/\.nii$/i.test(explicitOut) : true;
+    const computed = await computeVolumeMathNiftiBytes({
+      op: options.op,
+      primaryBytes,
+      secondaryBytes,
+      radius: options.radius,
+      maskNonZero: options.maskNonZero,
+      frame: options.frame,
+      gzip: wantGzip,
+    });
+    const ext = computed.gzipped ? ".nii.gz" : ".nii";
+
+    let outPath: string;
+    if (explicitOut) {
+      if (!computed.gzipped && /\.nii\.gz$/i.test(explicitOut)) {
+        throw new Error(
+          "Cannot write gzipped .nii.gz output because browser CompressionStream is unavailable; use a .nii path instead.",
+        );
+      }
+      outPath = explicitOut;
+    } else {
+      const inputMounted = inputWasMounted || Boolean(ctx.workspace.mountedRootFor?.(cleanIn));
+      const baseDest = inputMounted
+        ? `${resolveMemoryDerivativesRoot(ctx.workspace)}/${cleanIn}`
+        : outputPathFor(ctx.workspace, cleanIn).path;
+      const slash = baseDest.lastIndexOf("/");
+      let dir = slash >= 0 ? baseDest.slice(0, slash) : resolveMemoryDerivativesRoot(ctx.workspace);
+      if (ctx.workspace.mountedRootFor?.(dir)) {
+        dir = resolveMemoryDerivativesRoot(ctx.workspace);
+      }
+      const baseName = slash >= 0 ? baseDest.slice(slash + 1) : baseDest;
+      const stem = baseName.replace(/\.nii(\.gz)?$/i, "") || "volume";
+      const opTag = options.op.replace(/[^a-z0-9]+/gi, "");
+      let candidate = "";
+      for (let attempt = 0; attempt < 64; attempt++) {
+        const suffix = attempt === 0 ? "" : `_${attempt + 1}`;
+        const rawDest = await ctx.workspace.unique(dir, `${stem}_${opTag}${suffix}${ext}`);
+        if (!ctx.workspace.mountedRootFor?.(rawDest) && !inFlight.has(rawDest)) {
+          inFlight.add(rawDest);
+          reservedPath = rawDest;
+          candidate = rawDest;
+          break;
+        }
+      }
+      if (!candidate) {
+        throw new Error("Could not allocate a unique in-memory output path for volume math.");
+      }
+      outPath = candidate;
+    }
+
+    if (ctx.opfs.isReadOnly()) {
+      throw new Error("Tab is read-only — reload to acquire the /data OPFS write lock before saving volume math output.");
+    }
+    const liveMountedRoot = ctx.workspace.mountedRootFor?.(outPath);
+    if (liveMountedRoot || ctx.workspace.isReadOnly(outPath)) {
+      throw new Error(
+        `Refusing to write volume math output into mounted host folder "${liveMountedRoot ?? outPath.split("/")[0]}".`,
+      );
+    }
+
+    try {
+      ctx.workspace.commitStagedMemoryFiles(
+        new Map([[outPath, computed.bytes]]),
+        new Map([[outPath, { existed: false }]]),
+      );
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (/file created|created concurrently|already exists/i.test(msg)) {
+        throw new Error(`Destination file already exists (refusing to overwrite): /data/${outPath}`);
+      }
+      throw err;
+    }
+
+    const now = Date.now();
+    ctx.dirMtimes.delete(outPath);
+    const parentSlash = outPath.lastIndexOf("/");
+    ctx.dirMtimes.stable(parentSlash > 0 ? outPath.slice(0, parentSlash) : "", now);
+    ctx.dirMtimes.stable("", now);
+
+    return {
+      outputPath: outPath,
+      op: computed.op,
+      dims: computed.dims,
+      voxelVolumeMm3: computed.voxelVolumeMm3,
+      nonzeroVoxels: computed.nonzeroVoxels,
+      nonzeroVolumeMl: computed.nonzeroVolumeMl,
+      min: computed.min,
+      max: computed.max,
+      mean: computed.mean,
+      std: computed.std,
+      datatype: computed.datatype,
+      bytes: computed.bytes.byteLength,
+      geometryPreservedFromRawHeader: computed.geometryPreservedFromRawHeader,
     };
   } finally {
     if (reservedPath) inFlight.delete(reservedPath);

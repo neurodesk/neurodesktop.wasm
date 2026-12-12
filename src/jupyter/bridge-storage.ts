@@ -42,12 +42,50 @@ export function createJupyterStorageSlice(deps: JupyterStorageSliceDeps) {
       return (await loadStorageBridge()).prepareOfflineWorkspace(ctx);
     },
 
+    async cacheJupyterShell(onProgress?: (done: number, total: number) => void) {
+      return (await loadStorageBridge()).cacheJupyterShell(ctx, onProgress);
+    },
+
+    async clearJupyterShellCache() {
+      return (await loadStorageBridge()).clearJupyterShellCache(ctx);
+    },
+
     async runBrainMask(inputPath: string, outputPath?: string) {
       const releaseBusy = trackBusyPath(inputPath);
       try {
         return await (await loadStorageBridge()).runBrainMask(ctx, inputPath, outputPath);
       } finally {
         releaseBusy();
+      }
+    },
+
+    async runAtlasVolumetry(options: { volumePath: string; labelPath: string; lutPath?: string; frame?: number }) {
+      const relVol = trackBusyPath(options.volumePath);
+      const relLab = trackBusyPath(options.labelPath);
+      try {
+        return await (await loadStorageBridge()).runAtlasVolumetry(ctx, options);
+      } finally {
+        relVol();
+        relLab();
+      }
+    },
+
+    async runVolumeMath(options: {
+      op: string;
+      inputPath: string;
+      secondPath?: string;
+      outputPath?: string;
+      radius?: number;
+      maskNonZero?: boolean;
+      frame?: number;
+    }) {
+      const relIn = trackBusyPath(options.inputPath);
+      const relSecond = options.secondPath ? trackBusyPath(options.secondPath) : () => {};
+      try {
+        return await (await loadStorageBridge()).runVolumeMath(ctx, options);
+      } finally {
+        relIn();
+        relSecond();
       }
     },
 

@@ -246,7 +246,7 @@ describe("Wave AB — Neurodesk AI tools execution", () => {
     return { byName, executed, registeredCommands };
   }
 
-  it("registers all 15 Neurodesk tools", () => {
+  it("registers all 20 Neurodesk tools", () => {
     const { byName } = buildTools();
     assert.deepEqual([...byName.keys()], [
       "neurodesk_workspace_summary",
@@ -264,6 +264,11 @@ describe("Wave AB — Neurodesk AI tools execution", () => {
       "neurodesk_inspect_eeg_header",
       "neurodesk_create_pipeline",
       "neurodesk_run_boutiques_tool",
+      "neurodesk_atlas_volumetry",
+      "neurodesk_volume_math",
+      "neurodesk_fmri_qc",
+      "neurodesk_dwi_inspect",
+      "neurodesk_eeg_bandpower",
     ]);
   });
 

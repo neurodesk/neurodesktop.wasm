@@ -450,3 +450,106 @@ export function computeStftSpectrogram(
     insufficientData: false,
   };
 }
+
+export const EEG_CANONICAL_BANDS = [
+  { name: "delta", loHz: 0.5, hiHz: 4 },
+  { name: "theta", loHz: 4, hiHz: 8 },
+  { name: "alpha", loHz: 8, hiHz: 13 },
+  { name: "beta", loHz: 13, hiHz: 30 },
+  { name: "gamma", loHz: 30, hiHz: 45 },
+] as const;
+
+export type EegBandName = (typeof EEG_CANONICAL_BANDS)[number]["name"];
+
+export interface EegBandPowerSummary {
+  totalPowerUv2: number;
+  peakAlphaHz: number | null;
+  bands: Record<
+    EegBandName,
+    {
+      loHz: number;
+      hiHz: number;
+      powerUv2: number;
+      relativePct: number;
+    }
+  >;
+}
+
+/**
+ * Integrates one-sided Welch PSD (µV²/Hz) over `[loHz, hiHz]` using exact piecewise-linear
+ * trapezoidal integration across FFT bin segments.
+ */
+export function integratePsdBand(
+  freqs: ArrayLike<number>,
+  psd: ArrayLike<number>,
+  loHz: number,
+  hiHz: number,
+): number {
+  const n = Math.min(freqs.length, psd.length);
+  if (n < 2 || !(hiHz > loHz)) return 0;
+  let power = 0;
+  for (let k = 0; k < n - 1; k++) {
+    const f0 = freqs[k];
+    const f1 = freqs[k + 1];
+    if (!(f1 > f0)) continue;
+    const a = Math.max(f0, loHz);
+    const b = Math.min(f1, hiHz);
+    if (!(b > a)) continue;
+    const p0 = psd[k];
+    const p1 = psd[k + 1];
+    if (!Number.isFinite(p0) || !Number.isFinite(p1)) continue;
+    const span = f1 - f0;
+    const pa = p0 + ((a - f0) / span) * (p1 - p0);
+    const pb = p0 + ((b - f0) / span) * (p1 - p0);
+    power += 0.5 * (pa + pb) * (b - a);
+  }
+  return power;
+}
+
+/**
+ * Computes canonical EEG band powers (µV² and relative %) plus Peak Alpha Frequency (8–13 Hz)
+ * directly from a `WelchPsdResult`.
+ */
+export function computeEegBandPowerFromPsd(result: WelchPsdResult): EegBandPowerSummary {
+  const rawPowers: Record<EegBandName, number> = {
+    delta: 0,
+    theta: 0,
+    alpha: 0,
+    beta: 0,
+    gamma: 0,
+  };
+  let totalPowerUv2 = 0;
+  for (const band of EEG_CANONICAL_BANDS) {
+    const p = integratePsdBand(result.freqs, result.psd, band.loHz, band.hiHz);
+    rawPowers[band.name] = p;
+    totalPowerUv2 += p;
+  }
+
+  let peakAlphaHz: number | null = null;
+  let peakAlphaVal = -1;
+  for (let k = 0; k < result.freqs.length; k++) {
+    const f = result.freqs[k];
+    if (f < 8 || f > 13) continue;
+    const p = result.psd[k];
+    if (Number.isFinite(p) && p > peakAlphaVal) {
+      peakAlphaVal = p;
+      peakAlphaHz = f;
+    }
+  }
+
+  const bands = {} as EegBandPowerSummary["bands"];
+  for (const band of EEG_CANONICAL_BANDS) {
+    const p = rawPowers[band.name];
+    bands[band.name] = {
+      loHz: band.loHz,
+      hiHz: band.hiHz,
+      powerUv2: p,
+      relativePct: totalPowerUv2 > 0 ? (p / totalPowerUv2) * 100 : 0,
+    };
+  }
+  return {
+    totalPowerUv2,
+    peakAlphaHz,
+    bands,
+  };
+}

@@ -188,6 +188,23 @@ async function allNonEmptyOutputsExist(outputs: BatchOutputTarget[]): Promise<bo
   return true;
 }
 
+async function boundedDiagnostics(
+  bridge: ReturnType<typeof getBridge>,
+  timeoutMs = 2000,
+) {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      bridge.diagnostics().catch(() => undefined),
+      new Promise<undefined>((resolve) => {
+        timer = setTimeout(() => resolve(undefined), timeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
+
 export async function executeSinglePipeline(
   ctx: PipelineRunnerContext,
   opts?: { resumeFromFailed?: boolean },
@@ -400,7 +417,7 @@ export async function executeSinglePipeline(
   } finally {
     if (startedExecution) {
       try {
-        const diag = await bridge.diagnostics().catch(() => undefined);
+        const diag = await boundedDiagnostics(bridge);
         ctx.setLastRunProvenance({
           runId: `run-${Date.now().toString(36)}`,
           name: frozenDraft.name,
@@ -412,8 +429,12 @@ export async function executeSinglePipeline(
           runMode: "single",
           steps: runSteps,
         });
-      } catch {
-        // Never allow provenance finalization failures to skip releasing the run lock.
+      } catch (provErr) {
+        try {
+          ctx.appendLog(`\n[provenance warning] Failed to record run provenance: ${errorMessage(provErr)}\n`);
+        } catch {
+          // Never allow provenance finalization failures to skip releasing the run lock.
+        }
       }
     }
     ctx.setRunning(false);
@@ -654,26 +675,38 @@ export async function executeBatchPipeline(ctx: PipelineRunnerContext): Promise<
     await ctx.app.commands.execute("filebrowser:refresh").catch(() => {});
     await ctx.refreshWorkspaceFiles();
   } finally {
-    const diag = await bridge.diagnostics().catch(() => undefined);
-    ctx.setLastRunProvenance({
-      runId: `batch-${Date.now().toString(36)}`,
-      name: batchFrozenDraft.name,
-      startedAt: batchStartedAt,
-      finishedAt: new Date().toISOString(),
-      appVersion: diag?.appVersion ?? "1.0.0",
-      cvmfs: diag?.cvmfs ?? { initialized: false, mode: "not-initialized", repository: "neurodesk.ardc.edu.au", laggingMirrors: [] },
-      pipelineDraft: batchFrozenDraft,
-      runMode: "batch",
-      batchConfig: frozenBatchConfig,
-      steps: batchStepRecords,
-      batchOutcomes,
-    });
+    try {
+      const diag = await boundedDiagnostics(bridge);
+      ctx.setLastRunProvenance({
+        runId: `batch-${Date.now().toString(36)}`,
+        name: batchFrozenDraft.name,
+        startedAt: batchStartedAt,
+        finishedAt: new Date().toISOString(),
+        appVersion: diag?.appVersion ?? "1.0.0",
+        cvmfs: diag?.cvmfs ?? { initialized: false, mode: "not-initialized", repository: "neurodesk.ardc.edu.au", laggingMirrors: [] },
+        pipelineDraft: batchFrozenDraft,
+        runMode: "batch",
+        batchConfig: frozenBatchConfig,
+        steps: batchStepRecords,
+        batchOutcomes,
+      });
+    } catch (provErr) {
+      try {
+        ctx.appendLog(`\n[provenance warning] Failed to record batch provenance: ${errorMessage(provErr)}\n`);
+      } catch {
+        // Never allow provenance finalization failures to skip releasing the run lock.
+      }
+    }
     ctx.setRunning(false);
     ctx.setCancelCurrent(undefined);
     ctx.cancelBtn.hidden = true;
     ctx.runBtn.disabled = false;
     if (ctx.resumeBtn) ctx.resumeBtn.disabled = false;
     ctx.exportBtn.disabled = false;
-    ctx.render();
+    try {
+      ctx.render();
+    } catch {
+      // Lock and buttons are already restored even if UI render throws.
+    }
   }
 }

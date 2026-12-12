@@ -13,6 +13,10 @@ interface BridgeLike extends Partial<CrosshairSyncBus> {
   blob?(path: string): Promise<Blob>;
   stat?(path: string): Promise<{ size: number }>;
   write?(path: string, bytes: Uint8Array): Promise<void>;
+  commitStagedMemoryFiles?(
+    files: Array<{ path: string; bytes: Uint8Array }>,
+    preconditions?: Array<{ path: string; existed: boolean }>,
+  ): Promise<string[]>;
   mkdir?(path: string): Promise<void>;
   unique?(dir: string, name: string): Promise<string>;
   outputPathFor?(wantedPath: string): { path: string; redirected: boolean; mountName?: string };
@@ -73,6 +77,18 @@ function open(spec: NiivueOpenSpec, customIo?: NiivueHostIO): void {
             }
           }
           await bridge.write!(target, bytes);
+        }
+      : undefined,
+    commitMemoryFile: bridge?.commitStagedMemoryFiles
+      ? async (path: string, bytes: Uint8Array) => {
+          const mapped = bridge.outputPathFor ? bridge.outputPathFor(path) : { path, redirected: false };
+          if (mapped.redirected) {
+            throw new Error(`Refusing to write into mounted host folder "${mapped.mountName ?? path.split("/")[0]}".`);
+          }
+          await bridge.commitStagedMemoryFiles!(
+            [{ path: mapped.path, bytes }],
+            [{ path: mapped.path, existed: false }],
+          );
         }
       : undefined,
     outputPathFor: bridge?.outputPathFor ? (wanted: string) => bridge.outputPathFor!(wanted) : undefined,
@@ -169,6 +185,8 @@ declare global {
       getVolumeHistogram: () => VolumeHistogramResult | undefined;
       getRegQcMetrics: () => RegistrationQcMetrics | undefined;
       saveRegQcReportPng: () => Promise<{ path: string; bytes: number; metrics?: RegistrationQcMetrics }>;
+      computeAtlasVolumetry: () => import("./volumetry.ts").AtlasVolumetryResult | undefined;
+      saveAtlasVolumetryTsv: () => Promise<{ path: string; bytes: number; result: import("./volumetry.ts").AtlasVolumetryResult }>;
       addMeshLayerOverlay: (layer: NiivueLayerSpec, meshIndex?: number) => Promise<void>;
       setFrame4D: (frame: number) => void;
       setCinePlayback: (playing: boolean, fps?: number) => void;
@@ -225,6 +243,11 @@ window.ndViewer = {
   saveRegQcReportPng: () => {
     if (!controller?.saveRegQcReportPng) return Promise.reject(new Error("Viewer is not initialized."));
     return controller.saveRegQcReportPng();
+  },
+  computeAtlasVolumetry: () => controller?.computeAtlasVolumetry?.(),
+  saveAtlasVolumetryTsv: () => {
+    if (!controller?.saveAtlasVolumetryTsv) return Promise.reject(new Error("Viewer is not initialized."));
+    return controller.saveAtlasVolumetryTsv();
   },
   addMeshLayerOverlay: (layer, meshIndex) => {
     if (!controller?.addMeshLayerOverlay) return Promise.reject(new Error("Viewer is not initialized."));

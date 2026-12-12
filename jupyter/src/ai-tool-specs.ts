@@ -160,6 +160,11 @@ export const NEURODESK_AI_SKILL: AiSkillDefinitionInput = {
     "- Use `neurodesk_inspect_nifti_header` to inspect `.nii`/`.nii.gz` dimensions, voxel spacing, TR, affine/coordinate space, BIDS JSON sidecars, and DWI `.bval`/`.bvec` shells without booting a VM.",
     "- Use `neurodesk_inspect_eeg_header` to inspect `.edf`/`.bdf`/`.vhdr` EEG channels, sampling rate, duration, and BIDS `*_channels.tsv` / `*_events.tsv` sidecars without booting a VM.",
     "- Use `neurodesk_run_brain_mask` (approval-gated) to compute an instant Zero-VM 3D Otsu + LCC + hole-fill brain mask (`*_brainmask.nii.gz`) and optionally overlay it in NiiVue.",
+    "- Use `neurodesk_atlas_volumetry` to compute Zero-VM per-label volumetry (voxel count, mm³, mL, mean, std, median, min, max) from a scalar volume and an atlas or multi-label segmentation mask.",
+    "- Use `neurodesk_volume_math` (approval-gated) to run Zero-VM 3D morphological `erode`/`dilate`, mask `intersect`/`union`/`subtract`/`apply-mask`, or `zscore`/`minmax` normalization saved atomically to non-mounted `/data`.",
+    "- Use `neurodesk_fmri_qc` to compute Zero-VM streaming 4D fMRI tSNR, DVARS, and spike-frame QC without booting a VM.",
+    "- Use `neurodesk_dwi_inspect` to audit DWI `.bval`/`.bvec` shell structure, b0 counts, frame count alignment, and gradient unit-norm integrity.",
+    "- Use `neurodesk_eeg_bandpower` to compute Zero-VM Welch PSD canonical EEG band power (Delta/Theta/Alpha/Beta/Gamma) and Peak Alpha Frequency from `.edf`/`.bdf`/`.vhdr` recordings.",
     "- Use `neurodesk_compare_volumes` to open two volumes side-by-side in NiiVue Registration QC (`wipe`, `checkerboard`, `blink`, or `blend`).",
     "- Use `neurodesk_open_in_niivue` to open `.nii`/`.nii.gz` volumes, cortical surfaces (`.gii`, `.mz3`, `.pial`), or tractograms (`.trk`, `.tck`, `.trx`) directly in the embedded NiiVue 3D viewer, or generate `ipyniivue` cells inside notebooks.",
     "- Use `neurodesk_open_in_eeg` to open `.edf`, `.bdf`, `.vhdr`, `.fif`, or `.set` recordings in the embedded Neurodesk EEG Viewer.",
@@ -490,6 +495,149 @@ export const NEURODESK_AI_TOOL_SPECS: readonly AiToolSpec[] = [
         },
       },
       required: ["descriptorId", "values"],
+    }),
+  },
+  {
+    name: "neurodesk_atlas_volumetry",
+    metadata: { title: "Zero-VM Multi-Label Atlas Volumetry" },
+    description:
+      "Compute Zero-VM per-label volumetry (voxel count, volume in mm³ and mL, mean, std, median, min, max) over a scalar `.nii`/`.nii.gz` volume and a label atlas or multi-label segmentation mask under `/data` (auto-discovers sibling BIDS `*_dseg.tsv`/`.lut` labels).",
+    inputSchema: makeAiJsonSchema({
+      type: "object",
+      properties: {
+        volumePath: {
+          type: "string",
+          description: "Scalar `.nii` or `.nii.gz` volume path relative to `/data`.",
+        },
+        labelPath: {
+          type: "string",
+          description: "Multi-label atlas or segmentation mask `.nii`/`.nii.gz` path relative to `/data`.",
+        },
+        lutPath: {
+          type: "string",
+          description: "Optional BIDS `*_dseg.tsv` or FreeSurfer `.lut`/`.txt` label lookup table path relative to `/data`.",
+        },
+        frame: {
+          type: "integer",
+          minimum: 0,
+          description: "Optional 0-based 4D volume frame index (default: 0).",
+        },
+        maxRows: {
+          type: "integer",
+          minimum: 1,
+          maximum: 200,
+          description: "Maximum label rows returned in the summary (default: 50, max: 200).",
+        },
+      },
+      required: ["volumePath", "labelPath"],
+    }),
+  },
+  {
+    name: "neurodesk_volume_math",
+    metadata: { title: "Zero-VM 3D Volume & Mask Math" },
+    needsApproval: true,
+    description:
+      "Execute Zero-VM 3D volume/mask algebra (`erode`, `dilate`, `intersect`, `union`, `subtract`, `apply-mask`, `zscore`, `minmax`) on `.nii`/`.nii.gz` files under `/data`, saving a geometry-preserving NIfTI-1 output atomically into non-mounted in-memory `/data` (mounted inputs auto-redirect to `derivatives/<mount>/<subpath>/`; explicit mounted destinations are refused). Requires user approval.",
+    inputSchema: makeAiJsonSchema({
+      type: "object",
+      properties: {
+        op: {
+          type: "string",
+          enum: ["erode", "dilate", "intersect", "union", "subtract", "apply-mask", "zscore", "minmax"],
+          description: "3D volume/mask operation to run.",
+        },
+        inputPath: {
+          type: "string",
+          description: "Primary input `.nii` or `.nii.gz` path relative to `/data`.",
+        },
+        secondPath: {
+          type: "string",
+          description: "Secondary mask/volume `.nii` or `.nii.gz` path (required for `intersect`, `union`, `subtract`, `apply-mask`).",
+        },
+        outputPath: {
+          type: "string",
+          description: "Optional non-mounted in-memory `.nii`/`.nii.gz` destination path relative to `/data`.",
+        },
+        radius: {
+          type: "integer",
+          minimum: 1,
+          maximum: 5,
+          description: "Spherical morphological radius in voxels for `erode`/`dilate` (default: 1, max: 5).",
+        },
+        maskNonZero: {
+          type: "boolean",
+          description: "For `zscore`, compute mean/std only over non-zero voxels (default: true).",
+        },
+        openInNiivue: {
+          type: "boolean",
+          description: "When true (default), open the resulting volume in NiiVue.",
+        },
+      },
+      required: ["op", "inputPath"],
+    }),
+  },
+  {
+    name: "neurodesk_fmri_qc",
+    metadata: { title: "Zero-VM 4D fMRI QC (tSNR & DVARS)" },
+    description:
+      "Run Zero-VM streaming 4D fMRI quality control on a `.nii`/`.nii.gz` BOLD series under `/data`, returning foreground tSNR (mean/median), frame-to-frame DVARS median & IQR, and outlier spike frames.",
+    inputSchema: makeAiJsonSchema({
+      type: "object",
+      properties: {
+        path: {
+          type: "string",
+          description: "Path to a 4D `.nii` or `.nii.gz` BOLD volume relative to `/data`.",
+        },
+      },
+      required: ["path"],
+    }),
+  },
+  {
+    name: "neurodesk_dwi_inspect",
+    metadata: { title: "Zero-VM DWI Shell & Gradient Inspection" },
+    description:
+      "Inspect a diffusion MRI volume (`.nii`/`.nii.gz`) or `.bval` sidecar under `/data` together with its paired `.bval`/`.bvec` files, auditing b-value shell clusters, b=0 count, 4D frame alignment, and gradient unit-norm integrity.",
+    inputSchema: makeAiJsonSchema({
+      type: "object",
+      properties: {
+        path: {
+          type: "string",
+          description: "Path to a DWI `.nii`, `.nii.gz`, or `.bval` file relative to `/data`.",
+        },
+      },
+      required: ["path"],
+    }),
+  },
+  {
+    name: "neurodesk_eeg_bandpower",
+    metadata: { title: "Zero-VM EEG Welch Band Power" },
+    description:
+      "Compute Zero-VM Welch PSD canonical EEG band power (Delta 0.5–4 Hz, Theta 4–8 Hz, Alpha 8–13 Hz, Beta 13–30 Hz, Gamma 30–45 Hz) and Peak Alpha Frequency across EEG channels of an `.edf`, `.bdf`, or BrainVision `.vhdr` file under `/data`.",
+    inputSchema: makeAiJsonSchema({
+      type: "object",
+      properties: {
+        path: {
+          type: "string",
+          description: "Path to an `.edf`, `.bdf`, or `.vhdr` recording relative to `/data`.",
+        },
+        startSec: {
+          type: "number",
+          minimum: 0,
+          description: "Window start offset in seconds (default: 0).",
+        },
+        durationSec: {
+          type: "number",
+          minimum: 1,
+          maximum: 60,
+          description: "Window duration in seconds (default: 10, clamped to [1, 60]).",
+        },
+        channels: {
+          type: "array",
+          items: { type: "string" },
+          description: "Optional list of channel labels to analyze (defaults to first 8 EEG-eligible channels, max 16).",
+        },
+      },
+      required: ["path"],
     }),
   },
 ];

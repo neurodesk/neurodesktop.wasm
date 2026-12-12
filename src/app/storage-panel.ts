@@ -821,6 +821,7 @@ export function mountStorageAndDiagnosticsPanel(host: StoragePanelHost): Storage
 
   const exportSessionBtn = document.querySelector<HTMLButtonElement>("#storage-export-session");
   const importSessionBtn = document.querySelector<HTMLButtonElement>("#storage-import-session");
+  const shareWorkshopBtn = document.querySelector<HTMLButtonElement>("#storage-share-workshop");
   const importSessionInput = document.querySelector<HTMLInputElement>("#storage-import-session-input");
   const prepareOfflineBtn = document.querySelector<HTMLButtonElement>("#storage-prepare-offline");
 
@@ -884,6 +885,27 @@ export function mountStorageAndDiagnosticsPanel(host: StoragePanelHost): Storage
       return;
     }
     importSessionInput?.click();
+  });
+
+  shareWorkshopBtn?.addEventListener("click", () => {
+    void import("../storage/workshop-link-dialog.ts")
+      .then(({ openWorkshopLinkDialog }) =>
+        openWorkshopLinkDialog({
+          defaultView: "containers",
+          onExportSession: async () => {
+            const [{ exportSessionBundleZip }, { triggerZipDownload }] = await Promise.all([
+              import("../session-bundle.ts"),
+              import("./session-dialog.ts"),
+            ]);
+            const { zipBytes, manifest, filename } = await exportSessionBundleZip(workspace, {
+              sourceView: "containers",
+            });
+            triggerZipDownload(zipBytes, filename);
+            return `Exported ${manifest.files.length} file(s) → ${filename} (${formatSize(zipBytes.byteLength)})`;
+          },
+        }),
+      )
+      .catch((err) => setStorageNote(`Workshop link builder failed: ${errorText(err)}`));
   });
 
   importSessionInput?.addEventListener("change", () => {

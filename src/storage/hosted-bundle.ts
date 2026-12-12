@@ -13,95 +13,35 @@
  *   callers MUST pass the downloaded ZIP into the conflict-aware preview & confirmation dialog!
  */
 
+import {
+  buildWorkshopShareLink,
+  isTrustedBundleHost,
+  resolveNeurodeskAppRootUrl,
+  rewriteHostedBundleUrl,
+  TRUSTED_BUNDLE_HOST_SUFFIXES,
+  validateHostedBundleUrl,
+  type ValidatedHostedBundleUrl,
+  type WorkshopShareLinkResult,
+  type WorkshopShareTargetView,
+} from "../../jupyter/src/workshop-link.ts";
+
+export {
+  buildWorkshopShareLink,
+  isTrustedBundleHost,
+  resolveNeurodeskAppRootUrl,
+  rewriteHostedBundleUrl,
+  TRUSTED_BUNDLE_HOST_SUFFIXES,
+  validateHostedBundleUrl,
+  type ValidatedHostedBundleUrl,
+  type WorkshopShareLinkResult,
+  type WorkshopShareTargetView,
+};
+
 export const MAX_HOSTED_BUNDLE_BYTES = 100 * 1024 * 1024;
 export const DEFAULT_HOSTED_BUNDLE_TIMEOUT_MS = 60_000;
 
-export const TRUSTED_BUNDLE_HOST_SUFFIXES: readonly string[] = [
-  "zenodo.org",
-  "osf.io",
-  "openneuro.org",
-  "neurodesk.org",
-  "neurodesktop.github.io",
-];
-
-export interface ValidatedHostedBundleUrl {
-  href: string;
-  host: string;
-  trustedHost: boolean;
-  isLoopback: boolean;
-  filename: string;
-}
-
 export interface HostedBundleDownloadResult extends ValidatedHostedBundleUrl {
   bytes: Uint8Array;
-}
-
-export function isTrustedBundleHost(hostname: string): boolean {
-  const lower = hostname.trim().toLowerCase().replace(/\.$/, "");
-  if (!lower) return false;
-  return TRUSTED_BUNDLE_HOST_SUFFIXES.some((suffix) => lower === suffix || lower.endsWith(`.${suffix}`));
-}
-
-export function rewriteHostedBundleUrl(raw: string): string {
-  const trimmed = raw.trim();
-  const ghBlob = /^https:\/\/github\.com\/([^/]+)\/([^/]+)\/blob\/([^/]+)\/(.+)$/i.exec(trimmed);
-  if (ghBlob) {
-    const [, owner, repo, ref, path] = ghBlob;
-    return `https://raw.githubusercontent.com/${owner}/${repo}/${ref}/${path}`;
-  }
-  return trimmed;
-}
-
-function isLoopbackHost(hostname: string): boolean {
-  const host = hostname.trim().toLowerCase();
-  return host === "127.0.0.1" || host === "localhost" || host === "::1" || host === "[::1]";
-}
-
-function isCurrentOriginLoopback(): boolean {
-  if (typeof location === "undefined") return false;
-  return isLoopbackHost(location.hostname);
-}
-
-export function validateHostedBundleUrl(
-  rawUrl: string,
-  options?: { allowLoopback?: boolean },
-): ValidatedHostedBundleUrl {
-  const trimmed = rawUrl.trim();
-  if (!trimmed) {
-    throw new Error("Bundle URL is empty.");
-  }
-  const rewritten = rewriteHostedBundleUrl(trimmed);
-  let parsed: URL;
-  try {
-    parsed = new URL(rewritten);
-  } catch {
-    throw new Error(`Invalid bundle URL: ${trimmed}`);
-  }
-  if (parsed.username || parsed.password) {
-    throw new Error("Bundle URL must not contain embedded credentials.");
-  }
-  const host = parsed.hostname.toLowerCase();
-  const isLoopback = isLoopbackHost(host);
-  const loopbackAllowed = options?.allowLoopback ?? isCurrentOriginLoopback();
-  if (parsed.protocol !== "https:" && !(parsed.protocol === "http:" && isLoopback && loopbackAllowed)) {
-    throw new Error(`Bundle URL must use HTTPS (got ${parsed.protocol}).`);
-  }
-  const lastSeg = parsed.pathname.split("/").pop() ?? "";
-  let rawName = lastSeg;
-  try {
-    rawName = decodeURIComponent(lastSeg);
-  } catch {
-    rawName = lastSeg;
-  }
-  const cleanName = rawName.replace(/[^A-Za-z0-9._-]/g, "_").replace(/^\.+/, "");
-  const filename = cleanName || "workshop.neurodesk-session.zip";
-  return {
-    href: parsed.href,
-    host,
-    trustedHost: (isLoopback && loopbackAllowed) || isTrustedBundleHost(host),
-    isLoopback,
-    filename,
-  };
 }
 
 export function hasZipMagicBytes(bytes: Uint8Array): boolean {

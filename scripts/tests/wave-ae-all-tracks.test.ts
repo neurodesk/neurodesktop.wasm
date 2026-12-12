@@ -212,7 +212,7 @@ function makeSyntheticEdf(numRecords = 2, samplesPerRec = 100): Uint8Array {
 // Track 1: Eager-Bundle Spec Parity, :r: Shard Compaction & Quota Warning
 // ============================================================================
 
-test("Wave AE Track 1: ai-tool-specs, ai-tools-core, and ZERO_EGRESS_LOCAL_TOOL_NAMES stay in exact 15-tool parity", () => {
+test("Wave AE Track 1: ai-tool-specs, ai-tools-core, and ZERO_EGRESS_LOCAL_TOOL_NAMES stay in exact 20-tool parity", () => {
   const coreTools = createNeurodeskAiTools({
     getBridge: () => ({}) as never,
     executeCommand: async () => ({}),
@@ -221,7 +221,7 @@ test("Wave AE Track 1: ai-tool-specs, ai-tools-core, and ZERO_EGRESS_LOCAL_TOOL_
   const coreNames = coreTools.map((t) => t.name).sort();
   const allowNames = [...ZERO_EGRESS_LOCAL_TOOL_NAMES].sort();
 
-  assert.equal(specNames.length, 15);
+  assert.equal(specNames.length, 20);
   assert.deepEqual(coreNames, specNames);
   assert.deepEqual(allowNames, ["discover_commands", "execute_command", ...specNames].sort());
 
@@ -673,6 +673,27 @@ test("Wave AE Track 2: LOCAL_AI_OFFLINE_MODELS matches BROWSER_LOCAL_MODELS, enf
     detectCachedLocalAiModels(makeFullModelUrls(qwenId, { revision: "v1" }), { hasWebGpu: true }),
     [],
     "Non-main revision cache keys must not report model ready",
+  );
+  // Single-URL split-revision & split-/models/ cases (only 1 of the 5 files altered):
+  assert.deepEqual(
+    detectCachedLocalAiModels(
+      qwenFull.map((u) => (u.endsWith("/config.json") ? u.replace("/resolve/main/", "/resolve/v1/") : u)),
+      { hasWebGpu: true },
+    ),
+    [],
+    "Single-URL split revision (config.json on v1, others on main) must not report model ready",
+  );
+  assert.deepEqual(
+    detectCachedLocalAiModels(
+      qwenFull.map((u) =>
+        u.endsWith("/tokenizer.json")
+          ? u.replace(`https://huggingface.co/${qwenId}/`, `https://huggingface.co/models/${qwenId}/`)
+          : u,
+      ),
+      { hasWebGpu: true },
+    ),
+    [],
+    "Single-URL /models/ prefix mismatch must not report model ready",
   );
   assert.deepEqual(
     detectCachedLocalAiModels(makeFullModelUrls(qwenId, { prefix: "models/" }), { hasWebGpu: true }),

@@ -582,6 +582,44 @@ if (guardedChatChunks.length !== 1) {
 }
 jsonReport.checks.jupyterChatDisposeGuard = { files: guardedChatChunks, ok: true };
 logLine(`${"chat dispose guard".padEnd(16)} ${String(guardedChatChunks.length).padStart(8)} file   [OK] (null-safe dispose + rehashed)`);
+
+// Verify dist/jupyter/precache-manifest.json exists and every listed file resolves inside dist/jupyter/.
+const jupyterPrecachePath = resolve(distDir, "jupyter", "precache-manifest.json");
+if (!existsSync(jupyterPrecachePath)) {
+  console.error(`Missing JupyterLite offline precache manifest: ${jupyterPrecachePath}`);
+  process.exit(1);
+}
+const jupyterPrecache = JSON.parse(readFileSync(jupyterPrecachePath, "utf8"));
+if (
+  jupyterPrecache?.schemaVersion !== 1 ||
+  typeof jupyterPrecache?.version !== "string" ||
+  !Array.isArray(jupyterPrecache?.files) ||
+  jupyterPrecache.files.length === 0
+) {
+  console.error(`Invalid JupyterLite precache manifest structure: ${jupyterPrecachePath}`);
+  process.exit(1);
+}
+for (const entry of jupyterPrecache.files) {
+  if (
+    !entry ||
+    typeof entry.path !== "string" ||
+    entry.path.startsWith("/") ||
+    entry.path.includes("..") ||
+    !existsSync(resolve(distDir, "jupyter", entry.path))
+  ) {
+    console.error(`Invalid or missing precache manifest entry: ${entry?.path}`);
+    process.exit(1);
+  }
+}
+jsonReport.checks.jupyterPrecache = {
+  version: jupyterPrecache.version,
+  files: jupyterPrecache.files.length,
+  totalBytes: jupyterPrecache.totalBytes,
+  ok: true,
+};
+logLine(
+  `${"jupyter precache".padEnd(16)} ${String(jupyterPrecache.files.length).padStart(8)} files  [OK] (v=${jupyterPrecache.version}, ${(jupyterPrecache.totalBytes / (1024 * 1024)).toFixed(1)} MiB)`,
+);
 if (jsonOutput) {
   console.log(JSON.stringify(jsonReport, null, 2));
 }

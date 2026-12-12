@@ -147,6 +147,8 @@ export interface NiivueController {
   getVolumeHistogram?: () => import("./analysis.ts").VolumeHistogramResult | undefined;
   setClipPlane: (clipPlane: ClipPlaneTuple | undefined) => void;
   computeBrainMask: (opts?: { addAsOverlay?: boolean }) => Promise<BrainMaskSaveResult>;
+  computeAtlasVolumetry?: () => import("./volumetry.ts").AtlasVolumetryResult | undefined;
+  saveAtlasVolumetryTsv?: () => Promise<{ path: string; bytes: number; result: import("./volumetry.ts").AtlasVolumetryResult }>;
   saveScreenshot: (filename?: string) => void;
 }
 

@@ -9,6 +9,10 @@ const MAX_ASSET_CACHE_ENTRIES = 800;
 const SHELL_CACHE_PREFIX = "neurodesk-shell-";
 const SHELL_CACHE_NAME = `${SHELL_CACHE_PREFIX}v1`;
 const MAX_SHELL_CACHE_ENTRIES = 16;
+// Explicit opt-in precache bucket for the embedded `/jupyter/` JupyterLite Lab runtime
+// (populated by `cacheJupyterLiteShell()`, never auto-populated on normal online browsing).
+const JUPYTER_SHELL_CACHE_PREFIX = "neurodesk-jupyter-shell-";
+const JUPYTER_SHELL_CACHE_NAME = `${JUPYTER_SHELL_CACHE_PREFIX}v1`;
 // Version-pinned, immutable Pyodide runtime & wheels on jsDelivr CDN.
 // Populated strictly on demand (when a user starts Pyodide); never prefetched.
 // Bucketed by Pyodide version (`neurodesk-pyodide-runtime-<version>`) so upgrading
@@ -44,6 +48,7 @@ self.addEventListener("activate", event => {
             n =>
               (n.startsWith(ASSET_CACHE_PREFIX) && n !== ASSET_CACHE_NAME) ||
               (n.startsWith(SHELL_CACHE_PREFIX) && n !== SHELL_CACHE_NAME) ||
+              (n.startsWith(JUPYTER_SHELL_CACHE_PREFIX) && n !== JUPYTER_SHELL_CACHE_NAME) ||
               // Retire unversioned legacy v1 bucket name if present.
               n === `${PYODIDE_CACHE_PREFIX}v1`,
           )
@@ -86,6 +91,14 @@ function isCacheableHashedAsset(request, url) {
   if (!url.pathname.startsWith(assetsPrefix)) return false;
   const rel = url.pathname.slice(assetsPrefix.length);
   return Boolean(rel && !rel.includes("/") && !rel.endsWith(".html"));
+}
+
+function isJupyterShellRequest(request, url) {
+  if (request.method !== "GET") return false;
+  if (url.origin !== self.location.origin) return false;
+  if (request.headers.has("range")) return false;
+  const jupyterPrefix = new URL("jupyter/", self.registration.scope).pathname;
+  return url.pathname.startsWith(jupyterPrefix);
 }
 
 function matchCacheablePyodideAsset(request, url) {
@@ -278,10 +291,12 @@ self.addEventListener("fetch", event => {
     request.destination === "worker" ||
     request.destination === "sharedworker";
   const cacheableAsset = isCacheableHashedAsset(request, url);
-  if (!needsIsolation && !cacheableAsset) return;
+  const jupyterShellAsset = isJupyterShellRequest(request, url);
+  if (!needsIsolation && !cacheableAsset && !jupyterShellAsset) return;
 
   // Same-origin GET HTML navigations: network-first with bounded CacheStorage fallback
-  // so reopening any Neurodesk shell offline succeeds with COOP/COEP intact.
+  // so reopening any Neurodesk shell (or precached `/jupyter/lab/index.html`) offline
+  // succeeds with COOP/COEP intact.
   if (request.mode === "navigate" && request.method === "GET") {
     const shellKey = `${url.origin}${url.pathname}`;
     event.respondWith((async () => {
@@ -315,6 +330,40 @@ self.addEventListener("fetch", event => {
               (await cache.match(shellKey)) ||
               (url.pathname.endsWith("/") ? await cache.match(`${shellKey}index.html`) : undefined);
             if (cached) return withIsolationHeaders(cached);
+          }
+          if (jupyterShellAsset && (await caches.has(JUPYTER_SHELL_CACHE_NAME))) {
+            const jCache = await caches.open(JUPYTER_SHELL_CACHE_NAME);
+            const cached =
+              (await jCache.match(shellKey)) ||
+              (url.pathname.endsWith("/") ? await jCache.match(`${shellKey}index.html`) : undefined);
+            if (cached) return withIsolationHeaders(cached);
+          }
+        } catch {}
+        throw networkErr;
+      }
+    })());
+    return;
+  }
+
+  // Same-origin GET requests under `<scope>jupyter/`: network-first (zero online staleness)
+  // with offline fallback to the explicit `neurodesk-jupyter-shell-v1` precache bucket,
+  // preserving COOP/COEP headers on JupyterLite/Pyodide workers.
+  if (jupyterShellAsset) {
+    const canonicalKey = `${url.origin}${url.pathname}`;
+    event.respondWith((async () => {
+      try {
+        const response = await fetch(request);
+        return needsIsolation ? withIsolationHeaders(response) : response;
+      } catch (networkErr) {
+        try {
+          if (await caches.has(JUPYTER_SHELL_CACHE_NAME)) {
+            const jCache = await caches.open(JUPYTER_SHELL_CACHE_NAME);
+            const cached =
+              (await jCache.match(request)) ||
+              (url.search ? await jCache.match(canonicalKey) : undefined);
+            if (cached) {
+              return needsIsolation ? withIsolationHeaders(cached) : cached;
+            }
           }
         } catch {}
         throw networkErr;

@@ -773,6 +773,18 @@ export interface NeurodeskBridge {
   diagnostics(): Promise<BridgeDiagnostics>;
   offlineReadiness?(): Promise<BridgeOfflineReadinessReport>;
   prepareOfflineWorkspace?(): Promise<BridgePrepareOfflineResult>;
+  cacheJupyterShell?(
+    onProgress?: (done: number, total: number) => void,
+  ): Promise<{
+    version: string;
+    cachedFiles: number;
+    totalBytes: number;
+    report: BridgeOfflineReadinessReport;
+  }>;
+  clearJupyterShellCache?(): Promise<{
+    cleared: boolean;
+    report: BridgeOfflineReadinessReport;
+  }>;
   runBrainMask?(
     inputPath: string,
     outputPath?: string,
@@ -782,6 +794,64 @@ export interface NeurodeskBridge {
     brainVoxels: number;
     holesFilled: number;
     brainVolumeMl: number;
+    bytes: number;
+    geometryPreservedFromRawHeader: boolean;
+  }>;
+  runAtlasVolumetry?(options: {
+    volumePath: string;
+    labelPath: string;
+    lutPath?: string;
+    frame?: number;
+  }): Promise<{
+    volumePath: string;
+    labelPath: string;
+    lutPath?: string;
+    result: {
+      volumeDims: [number, number, number];
+      labelDims: [number, number, number];
+      voxelVolumeMm3: number;
+      gridMatched: boolean;
+      usedWorldAffine: boolean;
+      totalLabeledVoxels: number;
+      totalLabeledVolumeMl: number;
+      labelCount: number;
+      truncated: boolean;
+      rows: Array<{
+        labelId: number;
+        name: string;
+        voxelCount: number;
+        finiteCount: number;
+        volumeMm3: number;
+        volumeMl: number;
+        mean: number;
+        std: number;
+        median: number;
+        min: number;
+        max: number;
+      }>;
+    };
+    tsv: string;
+  }>;
+  runVolumeMath?(options: {
+    op: string;
+    inputPath: string;
+    secondPath?: string;
+    outputPath?: string;
+    radius?: number;
+    maskNonZero?: boolean;
+    frame?: number;
+  }): Promise<{
+    outputPath: string;
+    op: string;
+    dims: [number, number, number];
+    voxelVolumeMm3: number;
+    nonzeroVoxels: number;
+    nonzeroVolumeMl: number;
+    min: number;
+    max: number;
+    mean: number;
+    std: number;
+    datatype: "int16" | "float32";
     bytes: number;
     geometryPreservedFromRawHeader: boolean;
   }>;

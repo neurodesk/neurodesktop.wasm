@@ -208,7 +208,7 @@ export function labelStatClusters(
  * byte-swapping all numeric header fields if the source header was big-endian.
  * Returns `undefined` if `raw` is not a valid 348-byte NIfTI-1 header.
  */
-function normalizeRawNifti1HeaderToLittleEndian(raw: Uint8Array | undefined): Uint8Array | undefined {
+export function normalizeRawNifti1HeaderToLittleEndian(raw: Uint8Array | undefined): Uint8Array | undefined {
   if (!raw || raw.byteLength < 348) return undefined;
   const srcDv = new DataView(raw.buffer, raw.byteOffset, 348);
   const leSize = srcDv.getInt32(0, true);

@@ -17,6 +17,7 @@ import inspect
 import re
 import sys
 import time
+import urllib.parse
 from collections.abc import Awaitable
 from pathlib import Path
 from typing import TypeVar
@@ -63,6 +64,35 @@ SAMPLE_CANVAS_JS = """([rx, ry, rw, rh]) => {
     regionSample: sampleGrid(Math.min(rx, w - 1), Math.min(ry, h - 1), cw, ch, 32, 24),
   };
 }"""
+
+
+_HTTP_5XX_RE = re.compile(r"\bstatus of 5\d\d\b", re.IGNORECASE)
+_CVMFS_MIRROR_HOST_RE = re.compile(
+    r"(?:^|\.)(?:openhtc\.io|cvmfs-s1[^.]*\.[a-z0-9.-]+|cern\.ch|gridpp\.rl\.ac\.uk|ardc\.edu\.au)$",
+    re.IGNORECASE,
+)
+
+
+def is_benign_console_error(text: str, url: str) -> bool:
+    """Returns True only for known benign console.error noise during live-VM smoke tests:
+    1. Optional local desktop boot image 404 probes when running `containers.html`.
+    2. Transient HTTP 5xx responses (e.g. Cloudflare 521) from a single external HTTPS
+       CVMFS Stratum-1 mirror when multi-mirror failover succeeds.
+    Never suppresses same-origin/loopback errors, JS exceptions, or HTTP 4xx errors.
+    """
+    if "404" in text and (
+        "/images/desktop-boot.json" in url or "/images/neurodesktop.erofs" in url
+    ):
+        return True
+    if not _HTTP_5XX_RE.search(text) or not url:
+        return False
+    parsed = urllib.parse.urlsplit(url)
+    if parsed.scheme != "https":
+        return False
+    host = (parsed.hostname or "").lower()
+    if not host or host in ("127.0.0.1", "localhost", "::1"):
+        return False
+    return bool("/cvmfs/" in parsed.path or _CVMFS_MIRROR_HOST_RE.search(host))
 
 
 def _compare_canvas_samples(before: list[int], after: list[int]) -> tuple[int, float]:
@@ -240,9 +270,9 @@ async def run_smoke_async(*, url: str | None, trace_dir: Path | None, container:
                 text = getattr(msg, "text", "")
                 loc = getattr(msg, "location", {}) or {}
                 url_str = loc.get("url", "") if isinstance(loc, dict) else ""
-                if "404" in text and (
-                    "/images/desktop-boot.json" in url_str or "/images/neurodesktop.erofs" in url_str
-                ):
+                if is_benign_console_error(text, url_str):
+                    if _HTTP_5XX_RE.search(text):
+                        log(f"Ignoring transient external CVMFS mirror 5xx (failover active): {text} ({url_str})")
                     return
                 console_errors.append(f"{text} ({url_str})")
 

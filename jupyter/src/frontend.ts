@@ -22,6 +22,7 @@ const CMD_OPEN_TUTORIAL = "neurodesk:open-tutorial";
 const CMD_SHARE_SESSION = "neurodesk:share-session";
 const CMD_EXPORT_SESSION_BUNDLE = "neurodesk:export-session-bundle";
 const CMD_IMPORT_SESSION_BUNDLE = "neurodesk:import-session-bundle";
+const CMD_SHARE_WORKSHOP_LINK = "neurodesk:share-workshop-link";
 const CMD_OFFLINE_READINESS = "neurodesk:offline-readiness";
 
 function stripDrivePrefix(raw: string): string {
@@ -331,6 +332,16 @@ export const neurodeskCommandsPlugin: JupyterFrontEndPlugin<void> = {
       },
     });
 
+    commands.addCommand(CMD_SHARE_WORKSHOP_LINK, {
+      label: "Share Workshop Link (?bundle=…)…",
+      caption: "Export a .neurodesk-session.zip and build a validated ?bundle= share link for Zenodo, OSF, OpenNeuro, or GitHub",
+      icon: SHARE_ICON,
+      execute: async () => {
+        const { runShareWorkshopLinkDialog } = await import("./session-bundle-ui.ts");
+        await runShareWorkshopLinkDialog(getBridge());
+      },
+    });
+
     commands.addCommand(CMD_OFFLINE_READINESS, {
       label: "Offline / Air-Gapped Workshop Readiness…",
       caption: "Inspect browser-local offline caches (App Shell, Pyodide, Tutorials, .simg/CVMFS, Local AI) and prepare workshop tutorials",
@@ -358,6 +369,7 @@ export const neurodeskCommandsPlugin: JupyterFrontEndPlugin<void> = {
       CMD_SHARE_SESSION,
       CMD_EXPORT_SESSION_BUNDLE,
       CMD_IMPORT_SESSION_BUNDLE,
+      CMD_SHARE_WORKSHOP_LINK,
       CMD_OFFLINE_READINESS,
       CMD_EXPORT,
     ]) {

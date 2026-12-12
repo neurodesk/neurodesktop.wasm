@@ -31,6 +31,8 @@ import {
 
 export const SHELL_CACHE_NAME = "neurodesk-shell-v1";
 export const VITE_ASSET_CACHE_NAME = "neurodesk-vite-assets-v1";
+export const JUPYTER_SHELL_CACHE_NAME = "neurodesk-jupyter-shell-v1";
+export const JUPYTER_PRECACHE_MANIFEST_REL = "jupyter/precache-manifest.json";
 /** Configured Pyodide CDN version bundled by `@jupyterlite/pyodide-kernel-extension` 0.8.7. */
 export const EXPECTED_PYODIDE_VERSION = "v314.0.6";
 /** Exact built-in Browser-Local AI model catalog (kept in 1:1 parity with `BROWSER_LOCAL_MODELS`). */
@@ -128,6 +130,271 @@ export interface OfflineSavedArchiveLike {
   bytesOnDisk: number;
 }
 
+export interface JupyterPrecacheManifestFile {
+  path: string;
+  bytes: number;
+  sha256?: string;
+}
+
+export interface JupyterPrecacheManifest {
+  schemaVersion: 1;
+  version: string;
+  totalBytes: number;
+  files: JupyterPrecacheManifestFile[];
+}
+
+export interface JupyterShellCacheAudit {
+  manifestCached: boolean;
+  version?: string;
+  manifestFiles: number;
+  cachedFiles: number;
+  totalBytes: number;
+  complete: boolean;
+  missingPaths: string[];
+}
+
+export interface CacheJupyterShellResult {
+  version: string;
+  cachedFiles: number;
+  totalBytes: number;
+}
+
+function isSafeRelativeManifestPath(raw: unknown): raw is string {
+  if (typeof raw !== "string") return false;
+  const s = raw.trim();
+  if (!s || s !== raw) return false;
+  if (s.startsWith("/") || s.includes("\\") || s.includes("\0") || s.includes("?") || s.includes("#")) return false;
+  if (/^[a-z][a-z0-9+.-]*:/i.test(s)) return false;
+  const parts = s.split("/");
+  return parts.every((p) => p.length > 0 && p !== "." && p !== "..");
+}
+
+/** Validates a build-time `/jupyter/precache-manifest.json` payload. */
+export function parseJupyterPrecacheManifest(raw: unknown): JupyterPrecacheManifest {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    throw new Error("Invalid JupyterLite precache manifest: expected JSON object.");
+  }
+  const obj = raw as Record<string, unknown>;
+  if (obj.schemaVersion !== 1) {
+    throw new Error(`Unsupported JupyterLite precache manifest schemaVersion: ${String(obj.schemaVersion)}`);
+  }
+  if (typeof obj.version !== "string" || !obj.version.trim()) {
+    throw new Error("Invalid JupyterLite precache manifest: missing version.");
+  }
+  if (!Array.isArray(obj.files) || obj.files.length === 0) {
+    throw new Error("Invalid JupyterLite precache manifest: files list is empty.");
+  }
+  const files: JupyterPrecacheManifestFile[] = [];
+  const seen = new Set<string>();
+  let computedTotal = 0;
+  for (const item of obj.files) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) {
+      throw new Error("Invalid JupyterLite precache manifest file entry.");
+    }
+    const rec = item as Record<string, unknown>;
+    if (!isSafeRelativeManifestPath(rec.path)) {
+      throw new Error(`Unsafe JupyterLite precache manifest path: ${String(rec.path)}`);
+    }
+    if (seen.has(rec.path)) continue;
+    seen.add(rec.path);
+    const bytes = typeof rec.bytes === "number" && Number.isFinite(rec.bytes) && rec.bytes >= 0 ? Math.trunc(rec.bytes) : 0;
+    computedTotal += bytes;
+    files.push({
+      path: rec.path,
+      bytes,
+      ...(typeof rec.sha256 === "string" ? { sha256: rec.sha256 } : {}),
+    });
+  }
+  if (!seen.has("lab/index.html") || !seen.has("jupyter-lite.json")) {
+    throw new Error("Invalid JupyterLite precache manifest: missing required entrypoints (lab/index.html or jupyter-lite.json).");
+  }
+  const totalBytes =
+    typeof obj.totalBytes === "number" && Number.isFinite(obj.totalBytes) && obj.totalBytes >= 0
+      ? Math.trunc(obj.totalBytes)
+      : computedTotal;
+  return {
+    schemaVersion: 1,
+    version: obj.version.trim(),
+    totalBytes,
+    files,
+  };
+}
+
+/**
+ * Audits whether every asset listed in the cached `/jupyter/precache-manifest.json`
+ * is present in `neurodesk-jupyter-shell-v1`.
+ */
+export async function auditJupyterShellCache(
+  baseHref: string,
+  cacheStorage?: CacheStorage,
+): Promise<JupyterShellCacheAudit> {
+  const cs = cacheStorage ?? (typeof caches !== "undefined" ? caches : undefined);
+  if (!cs) {
+    return { manifestCached: false, manifestFiles: 0, cachedFiles: 0, totalBytes: 0, complete: false, missingPaths: [] };
+  }
+  try {
+    if (!(await cs.has(JUPYTER_SHELL_CACHE_NAME))) {
+      return { manifestCached: false, manifestFiles: 0, cachedFiles: 0, totalBytes: 0, complete: false, missingPaths: [] };
+    }
+    const cache = await cs.open(JUPYTER_SHELL_CACHE_NAME);
+    const manifestUrl = new URL(`./${JUPYTER_PRECACHE_MANIFEST_REL}`, baseHref).href;
+    const manifestResp = await cache.match(manifestUrl);
+    if (!manifestResp) {
+      const keys = await cache.keys();
+      return {
+        manifestCached: false,
+        manifestFiles: 0,
+        cachedFiles: keys.length,
+        totalBytes: 0,
+        complete: false,
+        missingPaths: [],
+      };
+    }
+    const manifest = parseJupyterPrecacheManifest(await manifestResp.clone().json());
+    const keys = await cache.keys();
+    const cachedSet = new Set(keys.map((req) => req.url));
+    const jupyterBase = new URL("./jupyter/", baseHref).href;
+    let cachedFiles = 0;
+    const missingPaths: string[] = [];
+    for (const file of manifest.files) {
+      const fileUrl = new URL(file.path, jupyterBase).href;
+      if (cachedSet.has(fileUrl)) {
+        cachedFiles += 1;
+      } else {
+        missingPaths.push(file.path);
+      }
+    }
+    return {
+      manifestCached: true,
+      version: manifest.version,
+      manifestFiles: manifest.files.length,
+      cachedFiles,
+      totalBytes: manifest.totalBytes,
+      complete: manifest.files.length > 0 && cachedFiles === manifest.files.length,
+      missingPaths,
+    };
+  } catch {
+    return { manifestCached: false, manifestFiles: 0, cachedFiles: 0, totalBytes: 0, complete: false, missingPaths: [] };
+  }
+}
+
+/**
+ * Fetches `/jupyter/precache-manifest.json` and precaches every listed JupyterLite runtime asset
+ * into `neurodesk-jupyter-shell-v1` (served offline by `public/isolation.js` with COOP/COEP intact).
+ * Removes any stale manifest before writing and commits the new manifest ONLY after every asset succeeds.
+ */
+export async function cacheJupyterLiteShell(opts?: {
+  baseHref?: string;
+  fetchImpl?: typeof fetch;
+  cacheStorage?: CacheStorage;
+  concurrency?: number;
+  onProgress?: (done: number, total: number) => void;
+  signal?: AbortSignal;
+}): Promise<CacheJupyterShellResult> {
+  const cs = opts?.cacheStorage ?? (typeof caches !== "undefined" ? caches : undefined);
+  if (!cs) {
+    throw new Error("CacheStorage API is unavailable in this browser.");
+  }
+  const baseHref = opts?.baseHref ?? (typeof location !== "undefined" ? location.href : "");
+  if (!baseHref) {
+    throw new Error("Cannot determine base URL for JupyterLite precache manifest.");
+  }
+  const fetchFn = opts?.fetchImpl ?? fetch;
+  const manifestUrl = new URL(`./${JUPYTER_PRECACHE_MANIFEST_REL}`, baseHref).href;
+  const jupyterBase = new URL("./jupyter/", baseHref).href;
+
+  const manifestResp = await fetchFn(manifestUrl, {
+    cache: "no-store",
+    credentials: "same-origin",
+    signal: opts?.signal,
+  });
+  if (!manifestResp.ok) {
+    throw new Error(`Failed to fetch JupyterLite precache manifest (HTTP ${manifestResp.status}).`);
+  }
+  const manifestRawText = await manifestResp.text();
+  let manifestJson: unknown;
+  try {
+    manifestJson = JSON.parse(manifestRawText);
+  } catch (err) {
+    throw new Error(`Invalid JupyterLite precache manifest JSON: ${err instanceof Error ? err.message : String(err)}`);
+  }
+  const manifest = parseJupyterPrecacheManifest(manifestJson);
+
+  const cache = await cs.open(JUPYTER_SHELL_CACHE_NAME);
+  // Remove previous manifest commit marker before populating so partial failures never read as complete.
+  await cache.delete(manifestUrl).catch(() => {});
+
+  const total = manifest.files.length;
+  let done = 0;
+  let cursor = 0;
+  const concurrency = Math.max(1, Math.min(12, Math.trunc(opts?.concurrency ?? 8)));
+  const expectedUrls = new Set<string>([manifestUrl]);
+  for (const f of manifest.files) {
+    expectedUrls.add(new URL(f.path, jupyterBase).href);
+  }
+
+  const worker = async (): Promise<void> => {
+    for (;;) {
+      if (opts?.signal?.aborted) {
+        throw new DOMException("JupyterLite precache aborted.", "AbortError");
+      }
+      const idx = cursor++;
+      if (idx >= total) return;
+      const entry = manifest.files[idx];
+      const fileUrl = new URL(entry.path, jupyterBase).href;
+      const resp = await fetchFn(fileUrl, {
+        credentials: "same-origin",
+        signal: opts?.signal,
+      });
+      if (!resp.ok || resp.redirected) {
+        throw new Error(`Failed to precache /jupyter/${entry.path} (HTTP ${resp.status}${resp.redirected ? ", redirected" : ""}).`);
+      }
+      const ct = (resp.headers.get("content-type") || "").toLowerCase();
+      if (!entry.path.endsWith(".html") && ct.startsWith("text/html")) {
+        throw new Error(`Refusing to cache HTML fallback response for /jupyter/${entry.path}.`);
+      }
+      await cache.put(fileUrl, resp);
+      done += 1;
+      opts?.onProgress?.(done, total);
+    }
+  };
+
+  await Promise.all(Array.from({ length: Math.min(concurrency, total) }, () => worker()));
+
+  // Prune stale entries from older deployments before committing the new manifest marker.
+  const existingKeys = await cache.keys();
+  for (const req of existingKeys) {
+    if (!expectedUrls.has(req.url)) {
+      await cache.delete(req).catch(() => {});
+    }
+  }
+
+  await cache.put(
+    manifestUrl,
+    new Response(manifestRawText, {
+      status: 200,
+      headers: { "Content-Type": "application/json; charset=utf-8" },
+    }),
+  );
+
+  return {
+    version: manifest.version,
+    cachedFiles: total,
+    totalBytes: manifest.totalBytes,
+  };
+}
+
+/** Clears ONLY the opt-in JupyterLite shell cache (`neurodesk-jupyter-shell-v1`). */
+export async function clearJupyterLiteShellCache(cacheStorage?: CacheStorage): Promise<boolean> {
+  const cs = cacheStorage ?? (typeof caches !== "undefined" ? caches : undefined);
+  if (!cs) return false;
+  try {
+    return await cs.delete(JUPYTER_SHELL_CACHE_NAME);
+  } catch {
+    return false;
+  }
+}
+
 export interface OfflineCacheAudit {
   /** Cached same-origin launch HTML pathnames in `neurodesk-shell-v1`. */
   shellHtmlPaths: string[];
@@ -139,9 +406,21 @@ export interface OfflineCacheAudit {
   cachedRequiredShellAssets: number;
   /** True on `jupyter.html` when the embedded `/jupyter/` iframe bundle is not SW-cached. */
   jupyterIframeUncached?: boolean;
+  /** Total files listed in the cached `/jupyter/precache-manifest.json` (when on `jupyter.html`). */
+  jupyterShellManifestFiles?: number;
+  /** Count of `/jupyter/` manifest files verified present in `neurodesk-jupyter-shell-v1`. */
+  jupyterShellCachedFiles?: number;
+  /** Total bytes of the verified `/jupyter/` precache manifest. */
+  jupyterShellCacheBytes?: number;
+  /** Build version hash of the cached `/jupyter/precache-manifest.json`. */
+  jupyterShellVersion?: string;
   /** True only when the exact configured Pyodide version bucket contains all core runtime files. */
   pyodideCoreComplete: boolean;
-  /** Built-in Neurodesk Local AI model IDs whose `.onnx` graph, `tokenizer.json`, and `config.json` are verified cached. */
+  /**
+   * Built-in Neurodesk Local AI model IDs whose 5 exact CacheStorage files
+   * (`config.json`, `tokenizer.json`, `tokenizer_config.json`, `generation_config.json`,
+   * and `onnx/model_<dtype>.onnx`) are verified cached.
+   */
   localAiModelsCached?: string[];
   /** Number of CacheStorage entries in Browser-Local AI buckets (`LOCAL_AI_CACHE_NAMES`, excluding lmLite). */
   localAiCacheEntries?: number;
@@ -529,6 +808,10 @@ async function defaultInspectOfflineCaches(expectedPyodideVersion: string): Prom
   let requiredShellAssets = 0;
   let cachedRequiredShellAssets = 0;
   let jupyterIframeUncached = false;
+  let jupyterShellManifestFiles: number | undefined;
+  let jupyterShellCachedFiles: number | undefined;
+  let jupyterShellCacheBytes: number | undefined;
+  let jupyterShellVersion: string | undefined;
   let pyodideCoreComplete = false;
 
   if (typeof caches === "undefined") {
@@ -561,17 +844,18 @@ async function defaultInspectOfflineCaches(expectedPyodideVersion: string): Prom
       }
     }
 
-    if (cachedHtmlResp && currentHref) {
+    const fullPageUrl = typeof location !== "undefined" ? location.href : currentHref;
+    let containersSkipBoot = false;
+    try {
+      containersSkipBoot = typeof sessionStorage !== "undefined" && sessionStorage.getItem("neurodesk.noboot") === "1";
+    } catch {}
+    const launchMode = fullPageUrl ? resolveOfflineLaunchMode(fullPageUrl, { containersSkipBoot }) : undefined;
+
+    if (cachedHtmlResp && currentHref && fullPageUrl && launchMode) {
       const html = await cachedHtmlResp.clone().text();
       const assetCache = (await caches.has(VITE_ASSET_CACHE_NAME))
         ? await caches.open(VITE_ASSET_CACHE_NAME)
         : null;
-      let containersSkipBoot = false;
-      try {
-        containersSkipBoot = typeof sessionStorage !== "undefined" && sessionStorage.getItem("neurodesk.noboot") === "1";
-      } catch {}
-      const fullPageUrl = typeof location !== "undefined" ? location.href : currentHref;
-      const launchMode = resolveOfflineLaunchMode(fullPageUrl, { containersSkipBoot });
       const graph = await auditStartupAssetGraph(
         html,
         fullPageUrl,
@@ -585,11 +869,17 @@ async function defaultInspectOfflineCaches(expectedPyodideVersion: string): Prom
       );
       requiredShellAssets = graph.required;
       cachedRequiredShellAssets = graph.cached;
-      // `jupyter.html` hosts an embedded JupyterLite iframe whose unhashed `/jupyter/build/`
-      // files are outside the Vite hashed-asset SW cache; report that gap honestly.
-      if (launchMode.view === "jupyter") {
-        jupyterIframeUncached = true;
-      }
+    }
+
+    // On `jupyter.html`, ALWAYS audit `neurodesk-jupyter-shell-v1` against `/jupyter/precache-manifest.json`
+    // regardless of whether `neurodesk-shell-v1` has cached the outer HTML yet.
+    if (launchMode?.view === "jupyter" && fullPageUrl) {
+      const jAudit = await auditJupyterShellCache(fullPageUrl);
+      jupyterShellManifestFiles = jAudit.manifestFiles;
+      jupyterShellCachedFiles = jAudit.cachedFiles;
+      jupyterShellCacheBytes = jAudit.totalBytes;
+      jupyterShellVersion = jAudit.version;
+      jupyterIframeUncached = !jAudit.complete;
     }
   } catch {
     // Ignore CacheStorage probe errors
@@ -645,6 +935,10 @@ async function defaultInspectOfflineCaches(expectedPyodideVersion: string): Prom
     requiredShellAssets,
     cachedRequiredShellAssets,
     jupyterIframeUncached,
+    jupyterShellManifestFiles,
+    jupyterShellCachedFiles,
+    jupyterShellCacheBytes,
+    jupyterShellVersion,
     pyodideCoreComplete,
     localAiModelsCached,
     localAiCacheEntries,
@@ -671,27 +965,38 @@ export async function inspectOfflineReadiness(
   const allRequiredAssetsCached =
     cacheAudit.requiredShellAssets > 0 &&
     cacheAudit.cachedRequiredShellAssets === cacheAudit.requiredShellAssets;
+  const hasVerifiedJupyterShell =
+    typeof cacheAudit.jupyterShellManifestFiles === "number" &&
+    cacheAudit.jupyterShellManifestFiles > 0 &&
+    !cacheAudit.jupyterIframeUncached;
   const appShellStatus: OfflineCheckStatus =
     swControlled &&
     cacheAudit.currentShellCached &&
     allRequiredAssetsCached &&
     !cacheAudit.jupyterIframeUncached
       ? "ready"
-      : swControlled || cacheAudit.currentShellCached || summary.assetCacheEntries > 0
+      : swControlled || cacheAudit.currentShellCached || summary.assetCacheEntries > 0 || hasVerifiedJupyterShell
         ? "partial"
         : "missing";
+  const jupyterShellSuffix = hasVerifiedJupyterShell
+    ? ` · JupyterLite shell verified (${cacheAudit.jupyterShellCachedFiles ?? cacheAudit.jupyterShellManifestFiles}/${cacheAudit.jupyterShellManifestFiles} files${cacheAudit.jupyterShellCacheBytes ? `, ${formatSize(cacheAudit.jupyterShellCacheBytes)}` : ""})`
+    : "";
   const appShellDetail =
     appShellStatus === "ready"
-      ? `Service Worker active · launch HTML + ${cacheAudit.cachedRequiredShellAssets}/${cacheAudit.requiredShellAssets} entry asset(s) verified (${formatSize(summary.assetCacheBytes)})`
+      ? `Service Worker active · launch HTML + ${cacheAudit.cachedRequiredShellAssets}/${cacheAudit.requiredShellAssets} entry asset(s) verified (${formatSize(summary.assetCacheBytes)})${jupyterShellSuffix}`
       : cacheAudit.jupyterIframeUncached && cacheAudit.currentShellCached && allRequiredAssetsCached
-        ? `Outer shell HTML + ${cacheAudit.cachedRequiredShellAssets}/${cacheAudit.requiredShellAssets} entry asset(s) cached; inner /jupyter/ iframe assets are not SW-precached`
+        ? cacheAudit.jupyterShellManifestFiles && cacheAudit.jupyterShellManifestFiles > 0
+          ? `Outer shell cached, but JupyterLite shell is incomplete (${cacheAudit.jupyterShellCachedFiles ?? 0}/${cacheAudit.jupyterShellManifestFiles} files) — click Cache JupyterLite Shell`
+          : `Outer shell HTML + ${cacheAudit.cachedRequiredShellAssets}/${cacheAudit.requiredShellAssets} entry asset(s) cached; click Cache JupyterLite Shell to cache /jupyter/ for air-gapped use`
         : swControlled && cacheAudit.currentShellCached
-          ? `Launch HTML cached, but only ${cacheAudit.cachedRequiredShellAssets}/${cacheAudit.requiredShellAssets} required entry asset(s) found in SW cache`
+          ? `Launch HTML cached, but only ${cacheAudit.cachedRequiredShellAssets}/${cacheAudit.requiredShellAssets} required entry asset(s) found in SW cache${jupyterShellSuffix}`
           : swControlled
-            ? `Service Worker active (${summary.assetCacheEntries} asset(s)) · reload once while online to cache launch HTML`
-            : summary.assetCacheEntries > 0 || cacheAudit.currentShellCached
-              ? `${summary.assetCacheEntries} cached asset(s) · reload once to activate Service Worker`
-              : "No Service Worker, launch HTML, or cached app shell assets yet";
+            ? `Service Worker active (${summary.assetCacheEntries} asset(s)) · reload once while online to cache launch HTML${jupyterShellSuffix}`
+            : hasVerifiedJupyterShell
+              ? `JupyterLite shell verified (${cacheAudit.jupyterShellCachedFiles ?? cacheAudit.jupyterShellManifestFiles}/${cacheAudit.jupyterShellManifestFiles} files${cacheAudit.jupyterShellCacheBytes ? `, ${formatSize(cacheAudit.jupyterShellCacheBytes)}` : ""}) · reload with Service Worker to cache launch HTML`
+              : summary.assetCacheEntries > 0 || cacheAudit.currentShellCached
+                ? `${summary.assetCacheEntries} cached asset(s) · reload once to activate Service Worker`
+                : "No Service Worker, launch HTML, or cached app shell assets yet";
 
   // 2. Pyodide runtime cache (exact configured version bucket + all 4 core files)
   const pyodideStatus: OfflineCheckStatus =

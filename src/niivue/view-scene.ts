@@ -89,6 +89,7 @@ export function createSceneSection(deps: SceneSectionDeps) {
     } else {
       showBanner(dom, state, `Loaded label atlas /data/${cleanAtlas} (${parsed.lut.size} named label(s)).`, false, 3500);
     }
+    deps.syncRegQcControls?.();
     return { path: cleanAtlas, lutEntries: parsed.lut.size };
   }
 
@@ -103,6 +104,7 @@ export function createSceneSection(deps: SceneSectionDeps) {
     const formatted = deps.formatFooterReadout();
     state.currentCrosshair = formatted;
     dom.footer.textContent = formatted;
+    deps.syncRegQcControls?.();
   }
 
   function exportSceneBookmark(): NiivueSceneBookmark {

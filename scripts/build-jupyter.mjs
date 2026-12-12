@@ -116,6 +116,7 @@ function isUpToDate() {
     join(outDir, "pypi", lmliteManifest.lmlite.filename),
     join(outDir, "pypi", "all.json"),
     join(outDir, "jupyter-mcp-manager", "servers"),
+    join(outDir, "precache-manifest.json"),
     ...(lmliteManifest.pyodideWheels ?? []).map((w) => join(outDir, "pypi", w.filename)),
     join(outDir, "vendor", "transformers", "version.txt"),
     ...lmliteManifest.vendorFiles.map((f) => join(outDir, "vendor", "transformers", f.name)),
@@ -703,6 +704,85 @@ for (const cmd of requiredPackagedApprovals) {
     throw new Error(`Packaged overrides.json is missing approval gate: ${cmd}`);
   }
 }
+
+/**
+ * Emits `/jupyter/precache-manifest.json` enumerating every runtime file under `public/jupyter/`
+ * required for true air-gapped offline JupyterLite Lab startup (HTML, configs, build chunks,
+ * federated extensions, local Pyodide wheels, translations, and static icons), excluding
+ * build metadata, source maps, and the optional 40 MB Transformers.js vendor directory.
+ */
+function writeJupyterPrecacheManifest() {
+  const includedRoots = [
+    "lab",
+    "build",
+    "extensions",
+    "pypi",
+    "api",
+    "static",
+    "jupyter-mcp-manager",
+  ];
+  const includedTopFiles = [
+    "jupyter-lite.json",
+    "overrides.json",
+    "config-utils.js",
+    "bootstrap.js",
+    "manifest.webmanifest",
+    "icon-120x120.png",
+    "icon-512x512.png",
+  ];
+  const files = [];
+  const addFile = (absPath) => {
+    const rel = relative(outDir, absPath).split("\\").join("/");
+    if (!rel || rel.startsWith(".") || rel.endsWith(".map") || rel === "precache-manifest.json") return;
+    if (rel.endsWith(".ipynb") || rel.endsWith("/package.json") && !rel.startsWith("extensions/")) return;
+    const raw = readFileSync(absPath);
+    files.push({
+      path: rel,
+      bytes: raw.byteLength,
+      sha256: sha256Hex(raw),
+    });
+  };
+  const walk = (dir) => {
+    if (!existsSync(dir)) return;
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      const full = join(dir, entry.name);
+      if (entry.isDirectory()) {
+        walk(full);
+      } else if (entry.isFile()) {
+        addFile(full);
+      }
+    }
+  };
+  for (const name of includedTopFiles) {
+    const p = join(outDir, name);
+    if (existsSync(p) && statSync(p).isFile()) addFile(p);
+  }
+  for (const dirName of includedRoots) {
+    walk(join(outDir, dirName));
+  }
+  files.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
+  if (!files.some((f) => f.path === "lab/index.html") || !files.some((f) => f.path === "jupyter-lite.json")) {
+    throw new Error("Precache manifest is missing required JupyterLite entrypoints (lab/index.html or jupyter-lite.json).");
+  }
+  const versionHash = createHash("sha256");
+  let totalBytes = 0;
+  for (const f of files) {
+    totalBytes += f.bytes;
+    versionHash.update(`${f.path}\0${f.bytes}\0${f.sha256}\n`);
+  }
+  const manifest = {
+    schemaVersion: 1,
+    version: versionHash.digest("hex").slice(0, 16),
+    totalBytes,
+    files,
+  };
+  writeFileSync(join(outDir, "precache-manifest.json"), `${JSON.stringify(manifest)}\n`, "utf8");
+  console.log(
+    `[build-jupyter] Emitted precache-manifest.json (v=${manifest.version}, ${files.length} files, ${(totalBytes / (1024 * 1024)).toFixed(1)} MiB).`,
+  );
+}
+
+writeJupyterPrecacheManifest();
 
 writeFileSync(
   join(outDir, ".build-stamp"),
