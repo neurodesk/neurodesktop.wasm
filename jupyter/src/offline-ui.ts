@@ -13,6 +13,7 @@ import {
   hasLocalAiSettingsActivator,
   isLocalAiChatActive,
   setActiveBrowserLocalModelId,
+  subscribeLocalAiSettingsChange,
   subscribeLocalLlmStatus,
 } from "./ai-local-constants.ts";
 import {
@@ -358,8 +359,16 @@ function renderReportBody(
         clearBtn.disabled = disabled;
       };
 
+      const unsubSettingsChange = subscribeLocalAiSettingsChange(() => {
+        if (body.isDisposed) return;
+        renderActiveChatStatus();
+        syncActivateBtnLabel?.();
+        renderModelBadges?.(currentReport.localAiModelsCached ?? [], currentReport.localAiRuntimeCached === true);
+      });
+
       body.disposed.connect(() => {
         unsubLiveStatus();
+        unsubSettingsChange();
         preloadAbort?.abort();
         preloadAbort = null;
       });

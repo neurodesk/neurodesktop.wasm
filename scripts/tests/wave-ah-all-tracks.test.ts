@@ -11,6 +11,7 @@ import {
   BROWSER_LOCAL_MODELS,
   BROWSER_LOCAL_PROVIDER_ID,
   BROWSER_LOCAL_PROVIDER_NAME,
+  emitLocalAiSettingsChange,
   getActiveBrowserLocalModelFromSettings,
   getActiveBrowserLocalModelId,
   getActiveLocalAiChatModelId,
@@ -22,7 +23,9 @@ import {
   markBrowserLocalLanguageModel,
   registerLocalAiSettingsActivator,
   setActiveBrowserLocalModelId,
+  subscribeLocalAiSettingsChange,
   subscribeLocalLlmStatus,
+  syncActiveLocalModelToSettings,
   type GuardableCompletionManagerLike,
   type GuardableInlineCompletionProviderLike,
   type GuardableProviderRegistryLike,
@@ -2580,4 +2583,194 @@ print("R8_PY_OK")
 `;
   const pyR8Out = execFileSync("python3", ["-c", pyR8Probe], { cwd: REPO_ROOT, encoding: "utf8" });
   assert.ok(pyR8Out.includes("R8_PY_OK"));
+});
+
+test("Wave AH Round 9 regressions: ECGI/EKGII/EOGH/EOGV/Trigger/Stimulus/ECGaVR aux rejection, singleton ddof=1 NaN SD parity, syncActiveLocalModelToSettings rollback & change bus, generation staleness guard, Python lambda/genexpr PEP 709", async () => {
+  // 1. P1 #1: ECGI, EKGII, EOGH, EOGV, Trigger (uV and blank unit), Stimulus, ECGaVR all fail automatic EEG selection
+  const auxWs = new Workspace(new LocalMemoryFs());
+  const samples = new Float32Array(512);
+  for (let i = 0; i < samples.length; i++) samples[i] = 20 * Math.sin(2 * Math.PI * 10 * (i / 128));
+  const rawBytes = new Uint8Array(samples.buffer);
+  const auxCases: Array<[string, string]> = [
+    ["ECGI", "uV"],
+    ["EKGII", "uV"],
+    ["EOGH", "uV"],
+    ["EOGV", "uV"],
+    ["Trigger", "uV"],
+    ["Trigger", ""],
+    ["Stimulus", "uV"],
+    ["ECGaVR", "uV"],
+  ];
+  for (let i = 0; i < auxCases.length; i++) {
+    const [label, unit] = auxCases[i];
+    const sub = `sub-${String(i + 1).padStart(2, "0")}`;
+    const vhdr = [
+      "Brain Vision Data Exchange Header File Version 1.0",
+      "[Common Infos]",
+      `DataFile=${sub}_task-rest_eeg.eeg`,
+      "DataFormat=BINARY",
+      "DataOrientation=MULTIPLEXED",
+      "NumberOfChannels=1",
+      "SamplingInterval=7812.5",
+      "[Binary Infos]",
+      "BinaryFormat=IEEE_FLOAT_32",
+      "[Channel Infos]",
+      `Ch1=${label},,1,${unit}`,
+    ].join("\n");
+    await auxWs.write(`aux9/${sub}/eeg/${sub}_task-rest_eeg.vhdr`, new TextEncoder().encode(vhdr));
+    await auxWs.write(`aux9/${sub}/eeg/${sub}_task-rest_eeg.eeg`, rawBytes);
+  }
+  const auxBridge = makeBridgeFromWorkspace(auxWs);
+  const auxRes = await runBatchEegBandpower(
+    { listDir: (dir) => auxBridge.list(dir), fs: auxBridge },
+    { root: "aux9", durationSec: 4 },
+  );
+  assert.equal(auxRes.succeededRecordings, 0, "ECGI/EKGII/EOGH/EOGV/Trigger/Stimulus/ECGaVR must not succeed auto EEG selection");
+  assert.equal(auxRes.failedRecordings, auxCases.length);
+
+  // 2. P2 #5: Singleton sample SD (ddof=1) is NaN in TS, null in AI tool output, and "(SD n/a)" in generated Python notebook
+  const sWs = new Workspace(new LocalMemoryFs());
+  const makeBv = (sub: string, unit: string) =>
+    [
+      "Brain Vision Data Exchange Header File Version 1.0",
+      "[Common Infos]",
+      `DataFile=${sub}_task-rest_eeg.eeg`,
+      "DataFormat=BINARY",
+      "DataOrientation=MULTIPLEXED",
+      "NumberOfChannels=1",
+      "SamplingInterval=7812.5",
+      "[Binary Infos]",
+      "BinaryFormat=IEEE_FLOAT_32",
+      "[Channel Infos]",
+      `Ch1=Oz,,1,${unit}`,
+    ].join("\n");
+  // Two subjects, only ONE has a verified voltage unit -> rel% has n=2 (finite SD), verified power has n=1 (NaN SD!)
+  await sWs.write("sd1/sub-01/eeg/sub-01_task-rest_eeg.vhdr", new TextEncoder().encode(makeBv("sub-01", "uV")));
+  await sWs.write("sd1/sub-01/eeg/sub-01_task-rest_eeg.eeg", rawBytes);
+  await sWs.write("sd1/sub-02/eeg/sub-02_task-rest_eeg.vhdr", new TextEncoder().encode(makeBv("sub-02", "")));
+  await sWs.write("sd1/sub-02/eeg/sub-02_task-rest_eeg.eeg", rawBytes);
+  const sBridge = makeBridgeFromWorkspace(sWs);
+  const sRes = await runBatchEegBandpower(
+    { listDir: (dir) => sBridge.list(dir), fs: sBridge },
+    { root: "sd1", durationSec: 4 },
+  );
+  const sAlpha = sRes.groupSummary.find((g) => g.band === "alpha")!;
+  assert.equal(sAlpha.subjectCount, 2);
+  assert.equal(sAlpha.verifiedPowerSubjectCount, 1);
+  assert.equal(Number.isFinite(sAlpha.sdRelPct), true);
+  assert.equal(Number.isNaN(sAlpha.sdPowerUv2), true, "Singleton verified absolute power SD (ddof=1) must be NaN, not 0");
+
+  // Single-subject cohort: sdRelPct, sdPowerUv2, and peakAlphaSummary.sdHz must ALL be NaN (and null in AI tool, SD n/a in Python)
+  const oneWs = new Workspace(new LocalMemoryFs());
+  await oneWs.write("one/sub-01/eeg/sub-01_task-rest_eeg.vhdr", new TextEncoder().encode(makeBv("sub-01", "uV")));
+  await oneWs.write("one/sub-01/eeg/sub-01_task-rest_eeg.eeg", rawBytes);
+  const oneBridge = makeBridgeFromWorkspace(oneWs);
+  const oneRes = await runBatchEegBandpower(
+    { listDir: (dir) => oneBridge.list(dir), fs: oneBridge },
+    { root: "one", durationSec: 4 },
+  );
+  const oneAlpha = oneRes.groupSummary.find((g) => g.band === "alpha")!;
+  assert.equal(Number.isNaN(oneAlpha.sdRelPct), true, "Singleton sdRelPct must be NaN");
+  assert.equal(Number.isNaN(oneAlpha.sdPowerUv2), true, "Singleton sdPowerUv2 must be NaN");
+  assert.equal(Number.isNaN(oneRes.peakAlphaSummary.sdHz), true, "Singleton peakAlphaSummary.sdHz must be NaN");
+
+  const oneTools = new Map(
+    createNeurodeskAiTools({ getBridge: () => oneBridge, executeCommand: async () => undefined }).map((d) => [
+      d.name,
+      d.tool,
+    ]),
+  );
+  const aiOne = (await oneTools.get("neurodesk_cohort_eeg_bandpower")!.execute({
+    root: "one",
+    durationSec: 4,
+  })) as {
+    success: boolean;
+    groupSummary: Array<{ band: string; sdRelPct: number | null; sdPowerUv2: number | null }>;
+    peakAlphaSummary: { sdHz: number | null };
+  };
+  assert.equal(aiOne.success, true);
+  assert.equal(aiOne.groupSummary.find((g) => g.band === "alpha")!.sdRelPct, null);
+  assert.equal(aiOne.groupSummary.find((g) => g.band === "alpha")!.sdPowerUv2, null);
+  assert.equal(aiOne.peakAlphaSummary.sdHz, null);
+
+  const oneTmp = fs.mkdtempSync(path.join(os.tmpdir(), "wave-ah-sd1-"));
+  try {
+    fs.writeFileSync(path.join(oneTmp, "cohort_eeg_bandpower_long.tsv"), formatCohortEegLongTsv(oneRes), "utf8");
+    const nb = JSON.parse(
+      buildCohortEegNotebook({
+        root: "one",
+        longTsvPath: "cohort_eeg_bandpower_long.tsv",
+        wideTsvPath: "cohort_eeg_bandpower_wide.tsv",
+        scannedRecordings: oneRes.scannedRecordings,
+        succeededRecordings: oneRes.succeededRecordings,
+      }),
+    ) as { cells: Array<{ cell_type: string; source: string[] }> };
+    const pyCode = nb.cells.find((c) => c.cell_type === "code")!.source.join("");
+    const pyOut = execFileSync("python3", ["-c", pyCode], { cwd: oneTmp, encoding: "utf8" });
+    assert.ok(pyOut.includes("n_subjects=1") && pyOut.includes("(SD n/a)"), `Expected (SD n/a) in singleton notebook output:\n${pyOut}`);
+  } finally {
+    fs.rmSync(oneTmp, { recursive: true, force: true });
+  }
+
+  // 3. P2 #3: syncActiveLocalModelToSettings rolls back on rejected _settings.set & subscribeLocalAiSettingsChange fires
+  const qwenId = BROWSER_LOCAL_MODELS[0];
+  const smolId = BROWSER_LOCAL_MODELS[1];
+  const syncProv: LocalModelProviderConfigLike = {
+    id: "local-1",
+    name: BROWSER_LOCAL_PROVIDER_NAME,
+    provider: BROWSER_LOCAL_PROVIDER_ID,
+    model: qwenId,
+  };
+  const syncArr = [syncProv];
+  const syncSettings: LocalModelSettingsModelLike = {
+    config: { defaultProvider: "local-1", providers: syncArr },
+    _settings: {
+      composite: { defaultProvider: "local-1", providers: syncArr },
+      set: async () => {
+        throw new Error("Disk full");
+      },
+    },
+    updateProvider: async (id, updates) => {
+      const target = syncArr.find((p) => p.id === id);
+      if (target) Object.assign(target, updates);
+      try {
+        await syncSettings._settings!.set!("providers", syncArr);
+      } catch {}
+    },
+  };
+  await assert.rejects(() => syncActiveLocalModelToSettings(syncSettings, smolId), /Failed to persist/);
+  assert.equal(syncProv.model, qwenId, "Failed Use/sync persistence must roll back shared provider object to Qwen");
+
+  let notified = 0;
+  const unsubChange = subscribeLocalAiSettingsChange(() => {
+    notified += 1;
+  });
+  emitLocalAiSettingsChange();
+  unsubChange();
+  emitLocalAiSettingsChange();
+  assert.equal(notified, 1);
+
+  // 4. P2 #2: cohort-batch-panels.ts checks operation generation (`runGen !== eegGen` / `voluGen`) across export & notebook awaits
+  const panelSrc = fs.readFileSync(path.join(REPO_ROOT, "jupyter/src/cohort-batch-panels.ts"), "utf8");
+  assert.ok(panelSrc.includes("runGen !== eegGen") && panelSrc.includes("runGen !== voluGen"));
+
+  // 5. P2 #4: Python PEP 709 allows lambda parameters & genexpr targets shadowed by inner comprehensions while still catching undefineds
+  const pyR9Probe = `
+import importlib.util
+spec = importlib.util.spec_from_file_location("chk", "scripts/check-python-scripts.py")
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+cases = [
+    ("lambda_param_comp_ok", "f = lambda items: [items for items in items]\\n", 0),
+    ("genexpr_nested_comp_ok", "def g():\\n    return ([i for i in i] for i in [[1, 2]])\\n", 0),
+    ("genexpr_nested_undef_bad", "def g():\\n    return ([k for k in k] for i in [[1, 2]])\\n", 1),
+    ("fn_reused_comp_undef_still_bad", "def f():\\n    xs = [i for i in range(3)]\\n    return [i for j in xs]\\n", 1),
+]
+for name, src, exp in cases:
+    errs = mod.check_source(src, f"{name}.py")
+    assert len(errs) == exp, f"{name}: expected {exp}, got {errs}"
+print("R9_PY_OK")
+`;
+  const pyR9Out = execFileSync("python3", ["-c", pyR9Probe], { cwd: REPO_ROOT, encoding: "utf8" });
+  assert.ok(pyR9Out.includes("R9_PY_OK"));
 });

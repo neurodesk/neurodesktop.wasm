@@ -25,6 +25,7 @@ import {
   BROWSER_LOCAL_MODELS,
   BROWSER_LOCAL_PROVIDER_ID,
   BROWSER_LOCAL_PROVIDER_NAME,
+  emitLocalAiSettingsChange,
   formatLocalLlmStatusLabel,
   getActiveBrowserLocalModelId,
   getActiveBrowserLocalModelFromSettings,
@@ -34,6 +35,7 @@ import {
   isBrowserLocalLanguageModel,
   markBrowserLocalLanguageModel,
   registerLocalAiSettingsActivator,
+  setActiveBrowserLocalModelId,
   subscribeActiveBrowserLocalModel,
   subscribeLocalLlmStatus,
   subscribeLocalPrivacyQuotaCleared,
@@ -333,44 +335,79 @@ export const neurodeskAiToolsPlugin: JupyterFrontEndPlugin<void> = {
           }) as ReturnType<IProviderRegistry["createChatModel"]> & object,
       });
 
+      const collectLiveManagers = (): LocalChatManagerLike[] => {
+        const seen = new Set<LocalChatManagerLike>();
+        const factory = agentManagerFactory as unknown as GuardableAgentManagerFactory | null;
+        if (Array.isArray(factory?._agentManagers)) {
+          for (const m of factory._agentManagers) {
+            if (m && typeof m === "object") seen.add(m as LocalChatManagerLike);
+          }
+        }
+        const personas = (personaRegistry as unknown as GuardablePersonaRegistry | null)?._personas;
+        if (personas && typeof personas.values === "function") {
+          for (const p of personas.values()) {
+            const mgr = p?.agentManager ?? p?._agent;
+            if (mgr && typeof mgr === "object") seen.add(mgr as LocalChatManagerLike);
+          }
+        }
+        return [...seen];
+      };
+
       // Keep Jupyternaut's configured Neurodesk Local provider(s) synced via `IAISettingsModel`
       // whenever the user switches active local models from the Offline Readiness dialog.
       // `IAISettingsModel.updateProvider` emits `stateChanged`, which causes Jupyternaut's
       // `AgentManagerFactory` to reinitialize active chats with the newly selected local model.
       let modelSyncSeq = 0;
       let modelSyncChain: Promise<void> = Promise.resolve();
+      let suppressNextModelSync = false;
       subscribeActiveBrowserLocalModel((nextModelId) => {
         if (!aiSettingsModel) return;
+        if (suppressNextModelSync) {
+          suppressNextModelSync = false;
+          return;
+        }
         const seq = ++modelSyncSeq;
         modelSyncChain = modelSyncChain
           .catch(() => {})
           .then(async () => {
             if (seq !== modelSyncSeq) return;
-            await syncActiveLocalModelToSettings(aiSettingsModel, nextModelId);
+            try {
+              const updated = await syncActiveLocalModelToSettings(
+                aiSettingsModel as unknown as LocalModelSettingsModelLike,
+                nextModelId,
+              );
+              if (updated > 0) {
+                for (const mgr of collectLiveManagers()) {
+                  const cfgModel = mgr._agentConfig?.model as { modelId?: unknown } | undefined;
+                  if (cfgModel && isBrowserLocalLanguageModel(cfgModel) && cfgModel.modelId !== nextModelId) {
+                    try {
+                      await mgr.initializeAgent?.();
+                    } catch {}
+                  }
+                }
+              }
+            } catch {
+              // Durable persistence failed and `syncActiveLocalModelToSettings` rolled back
+              // the shared provider object; roll back the local preference too without looping.
+              const durableModel = getActiveBrowserLocalModelFromSettings(
+                aiSettingsModel as unknown as LocalModelSettingsModelLike,
+              );
+              if (durableModel && durableModel !== nextModelId) {
+                suppressNextModelSync = true;
+                setActiveBrowserLocalModelId(durableModel);
+              }
+            } finally {
+              emitLocalAiSettingsChange();
+            }
           })
           .catch(() => {});
       });
 
       if (aiSettingsModel) {
+        (aiSettingsModel as unknown as { stateChanged?: { connect?: (fn: () => void) => void } }).stateChanged?.connect?.(() => {
+          emitLocalAiSettingsChange();
+        });
         let localActivationBarrierDepth = 0;
-
-        const collectLiveManagers = (): LocalChatManagerLike[] => {
-          const seen = new Set<LocalChatManagerLike>();
-          const factory = agentManagerFactory as unknown as GuardableAgentManagerFactory | null;
-          if (Array.isArray(factory?._agentManagers)) {
-            for (const m of factory._agentManagers) {
-              if (m && typeof m === "object") seen.add(m as LocalChatManagerLike);
-            }
-          }
-          const personas = (personaRegistry as unknown as GuardablePersonaRegistry | null)?._personas;
-          if (personas && typeof personas.values === "function") {
-            for (const p of personas.values()) {
-              const mgr = p?.agentManager ?? p?._agent;
-              if (mgr && typeof mgr === "object") seen.add(mgr as LocalChatManagerLike);
-            }
-          }
-          return [...seen];
-        };
 
         const completionGuard = installZeroEgressCompletionManagerGuard(
           completionManager as unknown as GuardableCompletionManagerLike | null,
@@ -418,6 +455,7 @@ export const neurodeskAiToolsPlugin: JupyterFrontEndPlugin<void> = {
               )
               .finally(() => {
                 queuedBarrier.release();
+                emitLocalAiSettingsChange();
               });
             modelSyncChain = task.then(
               () => undefined,

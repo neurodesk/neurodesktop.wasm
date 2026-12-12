@@ -333,6 +333,14 @@ def _collect_scoped_metadata(
                 if d is not None:
                     walk_node(d, key, shadowed)
             lam_key = ("function", "lambda", node.lineno)
+            lam_params: set[str] = {
+                arg.arg for arg in (*node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs)
+            }
+            if node.args.vararg:
+                lam_params.add(node.args.vararg.arg)
+            if node.args.kwarg:
+                lam_params.add(node.args.kwarg.arg)
+            scope_runtime.setdefault(lam_key, set()).update(lam_params)
             walk_node(node.body, lam_key)
             return
         if isinstance(node, ast.AugAssign):
@@ -377,10 +385,12 @@ def _collect_scoped_metadata(
                 walk_node(node.generators[0].iter, key, shadowed)
             if is_gen or not inlined_comps:
                 comp_key = ("function", comp_name, node.lineno)
+                comp_runtime = scope_runtime.setdefault(comp_key, set())
                 for idx, gen in enumerate(node.generators):
                     if idx > 0:
                         walk_node(gen.iter, comp_key)
                     walk_node(gen.target, comp_key)
+                    _extract_target_names(gen.target, comp_runtime)
                     for cond in gen.ifs:
                         walk_node(cond, comp_key)
                 if isinstance(node, ast.DictComp):

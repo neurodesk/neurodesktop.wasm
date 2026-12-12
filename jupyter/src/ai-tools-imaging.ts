@@ -927,7 +927,7 @@ export function createImagingQuantAiTools(
                 verifiedPowerSubjectCount: g.verifiedPowerSubjectCount,
                 verifiedPowerScanCount: g.verifiedPowerScanCount,
                 meanRelPct: Number(g.meanRelPct.toFixed(2)),
-                sdRelPct: Number(g.sdRelPct.toFixed(2)),
+                sdRelPct: Number.isFinite(g.sdRelPct) ? Number(g.sdRelPct.toFixed(2)) : null,
                 minRelPct: Number(g.minRelPct.toFixed(2)),
                 maxRelPct: Number(g.maxRelPct.toFixed(2)),
                 meanPowerUv2: Number.isFinite(g.meanPowerUv2) ? Number(g.meanPowerUv2.toFixed(4)) : null,

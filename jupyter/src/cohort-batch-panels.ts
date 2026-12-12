@@ -293,8 +293,10 @@ export function createCohortBatchPanels(host: CohortBatchPanelsHost): CohortBatc
 
   async function exportVolumetryTsv(
     targetResult: CohortVolumetryResult | undefined = lastVolumetryResult,
+    expectedGen: number = voluGen,
   ): Promise<{ longPath: string; widePath: string } | undefined> {
     if (!targetResult) return undefined;
+    const isStale = () => host.isDisposed() || targetResult !== lastVolumetryResult || expectedGen !== voluGen;
     try {
       const longTsv = formatCohortVolumetryLongTsv(targetResult);
       const wideTsv = formatCohortVolumetryWideTsv(targetResult);
@@ -302,12 +304,12 @@ export function createCohortBatchPanels(host: CohortBatchPanelsHost): CohortBatc
       const widePath = await commitMemoryText("derivatives/cohort_volumetry_wide.tsv", wideTsv);
       voluExportPaths.set(targetResult, { longPath, widePath });
       await host.app.commands.execute("filebrowser:refresh").catch(() => {});
-      if (!host.isDisposed() && targetResult === lastVolumetryResult) {
+      if (!isStale()) {
         host.setStatus(`Exported cohort volumetry TSVs to /data/${longPath} & /data/${widePath}.`);
       }
       return { longPath, widePath };
     } catch (err) {
-      if (!host.isDisposed() && targetResult === lastVolumetryResult) {
+      if (!isStale()) {
         void showErrorMessage("Export Volumetry TSV Failed", errorMessage(err));
       }
       return undefined;
@@ -316,11 +318,13 @@ export function createCohortBatchPanels(host: CohortBatchPanelsHost): CohortBatc
 
   async function openVolumetryNotebook(): Promise<void> {
     const res = lastVolumetryResult;
+    const runGen = voluGen;
     if (!res) return;
+    const isStale = () => host.isDisposed() || res !== lastVolumetryResult || runGen !== voluGen;
     let paths = voluExportPaths.get(res);
     if (!paths) {
-      paths = await exportVolumetryTsv(res);
-      if (!paths || host.isDisposed() || res !== lastVolumetryResult) return;
+      paths = await exportVolumetryTsv(res, runGen);
+      if (!paths || isStale()) return;
     }
     try {
       const nbJson = buildCohortVolumetryNotebook({
@@ -331,14 +335,14 @@ export function createCohortBatchPanels(host: CohortBatchPanelsHost): CohortBatc
         roiCount: res.groupSummary.length,
       });
       const nbPath = await commitMemoryText("derivatives/cohort_volumetry_stats.ipynb", nbJson);
-      if (host.isDisposed() || res !== lastVolumetryResult) return;
+      if (isStale()) return;
       await host.app.commands.execute("filebrowser:refresh").catch(() => {});
-      if (host.isDisposed() || res !== lastVolumetryResult) return;
+      if (isStale()) return;
       await host.app.commands.execute("docmanager:open", { path: nbPath });
-      if (host.isDisposed() || res !== lastVolumetryResult) return;
+      if (isStale()) return;
       host.setStatus(`Opened Cohort Volumetry stats notebook: /data/${nbPath}`);
     } catch (err) {
-      if (!host.isDisposed() && res === lastVolumetryResult) {
+      if (!isStale()) {
         void showErrorMessage("Create Volumetry Notebook Failed", errorMessage(err));
       }
     }
@@ -473,15 +477,16 @@ export function createCohortBatchPanels(host: CohortBatchPanelsHost): CohortBatc
       const tr = document.createElement("tr");
       const countCell =
         g.scanCount !== g.subjectCount ? `${g.subjectCount} (${g.scanCount} scans)` : String(g.subjectCount);
+      const sdRelCell = Number.isFinite(g.sdRelPct) ? `${g.sdRelPct.toFixed(2)}%` : "n/a";
       const powerCell = Number.isFinite(g.meanPowerUv2)
-        ? `${g.meanPowerUv2.toFixed(2)} ± ${g.sdPowerUv2.toFixed(2)}${g.verifiedPowerSubjectCount !== g.subjectCount ? ` (n=${g.verifiedPowerSubjectCount})` : ""}`
+        ? `${g.meanPowerUv2.toFixed(2)}${Number.isFinite(g.sdPowerUv2) ? ` ± ${g.sdPowerUv2.toFixed(2)}` : ""}${g.verifiedPowerSubjectCount !== g.subjectCount ? ` (n=${g.verifiedPowerSubjectCount})` : ""}`
         : "n/a";
       const cells = [
         g.band[0].toUpperCase() + g.band.slice(1),
         `${g.loHz}–${g.hiHz} Hz`,
         countCell,
         `${g.meanRelPct.toFixed(2)}%`,
-        `${g.sdRelPct.toFixed(2)}%`,
+        sdRelCell,
         `${g.minRelPct.toFixed(1)}% – ${g.maxRelPct.toFixed(1)}%`,
         powerCell,
         g.outlierSubjects.length > 0 ? g.outlierSubjects.join(", ") : "none",
@@ -504,7 +509,7 @@ export function createCohortBatchPanels(host: CohortBatchPanelsHost): CohortBatc
         "8–13 Hz",
         countCell,
         `${paf.meanHz.toFixed(2)} Hz`,
-        `${paf.sdHz.toFixed(2)} Hz`,
+        Number.isFinite(paf.sdHz) ? `${paf.sdHz.toFixed(2)} Hz` : "n/a",
         `${paf.minHz.toFixed(2)} – ${paf.maxHz.toFixed(2)} Hz`,
         "—",
         paf.outlierSubjects.length > 0 ? paf.outlierSubjects.join(", ") : "none",
@@ -597,8 +602,10 @@ export function createCohortBatchPanels(host: CohortBatchPanelsHost): CohortBatc
 
   async function exportEegTsv(
     targetResult: CohortEegBandpowerResult | undefined = lastEegResult,
+    expectedGen: number = eegGen,
   ): Promise<{ longPath: string; widePath: string } | undefined> {
     if (!targetResult) return undefined;
+    const isStale = () => host.isDisposed() || targetResult !== lastEegResult || expectedGen !== eegGen;
     try {
       const longTsv = formatCohortEegLongTsv(targetResult);
       const wideTsv = formatCohortEegWideTsv(targetResult);
@@ -606,12 +613,12 @@ export function createCohortBatchPanels(host: CohortBatchPanelsHost): CohortBatc
       const widePath = await commitMemoryText("derivatives/cohort_eeg_bandpower_wide.tsv", wideTsv);
       eegExportPaths.set(targetResult, { longPath, widePath });
       await host.app.commands.execute("filebrowser:refresh").catch(() => {});
-      if (!host.isDisposed() && targetResult === lastEegResult) {
+      if (!isStale()) {
         host.setStatus(`Exported cohort EEG bandpower TSVs to /data/${longPath} & /data/${widePath}.`);
       }
       return { longPath, widePath };
     } catch (err) {
-      if (!host.isDisposed() && targetResult === lastEegResult) {
+      if (!isStale()) {
         void showErrorMessage("Export EEG Bandpower TSV Failed", errorMessage(err));
       }
       return undefined;
@@ -620,11 +627,13 @@ export function createCohortBatchPanels(host: CohortBatchPanelsHost): CohortBatc
 
   async function openEegNotebook(): Promise<void> {
     const res = lastEegResult;
+    const runGen = eegGen;
     if (!res) return;
+    const isStale = () => host.isDisposed() || res !== lastEegResult || runGen !== eegGen;
     let paths = eegExportPaths.get(res);
     if (!paths) {
-      paths = await exportEegTsv(res);
-      if (!paths || host.isDisposed() || res !== lastEegResult) return;
+      paths = await exportEegTsv(res, runGen);
+      if (!paths || isStale()) return;
     }
     try {
       const nbJson = buildCohortEegNotebook({
@@ -635,14 +644,14 @@ export function createCohortBatchPanels(host: CohortBatchPanelsHost): CohortBatc
         succeededRecordings: res.succeededRecordings,
       });
       const nbPath = await commitMemoryText("derivatives/cohort_eeg_bandpower_stats.ipynb", nbJson);
-      if (host.isDisposed() || res !== lastEegResult) return;
+      if (isStale()) return;
       await host.app.commands.execute("filebrowser:refresh").catch(() => {});
-      if (host.isDisposed() || res !== lastEegResult) return;
+      if (isStale()) return;
       await host.app.commands.execute("docmanager:open", { path: nbPath });
-      if (host.isDisposed() || res !== lastEegResult) return;
+      if (isStale()) return;
       host.setStatus(`Opened Cohort EEG Bandpower stats notebook: /data/${nbPath}`);
     } catch (err) {
-      if (!host.isDisposed() && res === lastEegResult) {
+      if (!isStale()) {
         void showErrorMessage("Create EEG Bandpower Notebook Failed", errorMessage(err));
       }
     }

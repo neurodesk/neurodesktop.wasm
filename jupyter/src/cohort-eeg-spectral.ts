@@ -700,7 +700,7 @@ export async function runBatchEegBandpower(
       const d = it.value - meanRelPct;
       varRel += d * d;
     }
-    const sdRelPct = n > 1 ? Math.sqrt(varRel / (n - 1)) : 0;
+    const sdRelPct = n > 1 ? Math.sqrt(varRel / (n - 1)) : Number.NaN;
 
     let meanPowerUv2 = Number.NaN;
     let sdPowerUv2 = Number.NaN;
@@ -709,8 +709,6 @@ export async function runBatchEegBandpower(
       if (uvVals.length > 1) {
         const varUv = uvVals.reduce((acc, v) => acc + (v - meanPowerUv2) ** 2, 0);
         sdPowerUv2 = Math.sqrt(varUv / (uvVals.length - 1));
-      } else {
-        sdPowerUv2 = 0;
       }
     }
 
@@ -770,7 +768,7 @@ export async function runBatchEegBandpower(
     }
     const meanHz = sumPaf / pafN;
     const varPaf = pafItems.reduce((acc, it) => acc + (it.value - meanHz) ** 2, 0);
-    const sdHz = pafN > 1 ? Math.sqrt(varPaf / (pafN - 1)) : 0;
+    const sdHz = pafN > 1 ? Math.sqrt(varPaf / (pafN - 1)) : Number.NaN;
     peakAlphaSummary = {
       subjectCount: pafN,
       scanCount: pafScanCount,
@@ -1082,7 +1080,7 @@ export function buildCohortEegNotebook(opts: {
           "        return 0, float('nan'), float('nan'), []\n",
           "    vals = [v for _, v in items]\n",
           "    mean = sum(vals) / n\n",
-          "    sd = math.sqrt(sum((v - mean) ** 2 for v in vals) / (n - 1)) if n > 1 else 0.0\n",
+          "    sd = math.sqrt(sum((v - mean) ** 2 for v in vals) / (n - 1)) if n > 1 else float('nan')\n",
           "    outliers = []\n",
           "    if n >= 4:\n",
           "        for i, (s, v) in enumerate(items):\n",
@@ -1099,10 +1097,12 @@ export function buildCohortEegNotebook(opts: {
           "for b in BANDS:\n",
           "    n, mean, sd, outliers = summarize_subject_metric(scan_band_rel[b])\n",
           "    if n > 0:\n",
-          "        print(f'  {b.capitalize():>5s} rel%: n_subjects={n}, mean={mean:.2f} ± {sd:.2f}%, outliers={outliers}')\n",
+          "        sd_str = f' ± {sd:.2f}%' if not math.isnan(sd) else '% (SD n/a)'\n",
+          "        print(f'  {b.capitalize():>5s} rel%: n_subjects={n}, mean={mean:.2f}{sd_str}, outliers={outliers}')\n",
           "n_paf, m_paf, sd_paf, out_paf = summarize_subject_metric(scan_paf)\n",
           "if n_paf > 0:\n",
-          "    print(f'  Peak Alpha Hz: n_subjects={n_paf}, mean={m_paf:.2f} ± {sd_paf:.2f} Hz, outliers={out_paf}')\n",
+          "    sd_paf_str = f' ± {sd_paf:.2f} Hz' if not math.isnan(sd_paf) else ' Hz (SD n/a)'\n",
+          "    print(f'  Peak Alpha Hz: n_subjects={n_paf}, mean={m_paf:.2f}{sd_paf_str}, outliers={out_paf}')\n",
         ],
       },
     ],

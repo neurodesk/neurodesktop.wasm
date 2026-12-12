@@ -52,7 +52,7 @@ export interface EegRecording {
 }
 
 const NON_EEG_RE =
-  /(?:^|[^a-z0-9])(?:[hvrl]?eog[lr]?|emg|ecg(?:ii|iii|iv|v)?|ekg|resp|sti|stim|trig|status|annot|misc|aux|acc|gyro|temp|pulse|spo2)\d*(?:$|[^a-z0-9])/i;
+  /(?:^|[^a-z0-9])(?:[hvrl]?eog\d*[hvrl]?|emg\d*[lr]?|e[ck]g(?:a?v[rlf]|i{1,3}|iv|v|[lr])?|resp(?:iration)?|stim(?:ulus)?|sti|trig(?:ger)?|status|annot(?:ation)?s?|misc|aux(?:iliary)?|acc(?:el)?|gyro|temp(?:erature)?|pulse|spo2)\d*(?:$|[^a-z0-9])/i;
 
 /** Returns true if a channel's declared physical unit string is blank or a recognized voltage unit. */
 export function isRecognizedVoltageUnit(unit: string | undefined): boolean {

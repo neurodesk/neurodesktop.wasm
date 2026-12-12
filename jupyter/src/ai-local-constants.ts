@@ -859,12 +859,60 @@ export async function syncActiveLocalModelToSettings(
 ): Promise<number> {
   if (!settingsModel || typeof settingsModel.updateProvider !== "function") return 0;
   const list = getSettingsProviders(settingsModel);
+  const targets = list.filter(
+    (p): p is LocalModelProviderConfigLike & { id: string } =>
+      Boolean(p?.provider === BROWSER_LOCAL_PROVIDER_ID && p.id && p.model !== nextModelId),
+  );
+  if (targets.length === 0) return 0;
+
+  const prevModels = new Map<LocalModelProviderConfigLike, string | undefined>();
+  for (const p of targets) {
+    prevModels.set(p, p.model);
+  }
+
+  const rawSettings = settingsModel._settings as
+    | { composite?: Record<string, unknown>; set?: (key: string, value: unknown) => Promise<void> }
+    | null
+    | undefined;
+  const hasObservableSet = Boolean(rawSettings && typeof rawSettings.set === "function");
+  const origSet = hasObservableSet ? rawSettings!.set : undefined;
+  const saveFailures: Array<{ key: string; message: string }> = [];
+  if (hasObservableSet && origSet) {
+    rawSettings!.set = async (key: string, value: unknown) => {
+      try {
+        return await origSet.call(rawSettings, key, value);
+      } catch (err) {
+        saveFailures.push({
+          key,
+          message: err instanceof Error ? err.message : String(err),
+        });
+        throw err;
+      }
+    };
+  }
+
   let updated = 0;
-  for (const p of list) {
-    if (p?.provider === BROWSER_LOCAL_PROVIDER_ID && p.id && p.model !== nextModelId) {
+  try {
+    for (const p of targets) {
       await settingsModel.updateProvider(p.id, { ...p, model: nextModelId });
       updated += 1;
     }
+  } finally {
+    if (hasObservableSet && origSet && rawSettings) {
+      rawSettings.set = origSet;
+    }
+  }
+
+  if (saveFailures.length > 0) {
+    for (const [providerObj, prevModel] of prevModels.entries()) {
+      try {
+        providerObj.model = prevModel;
+      } catch {}
+    }
+    const first = saveFailures[0];
+    throw new Error(
+      `Failed to persist Jupyternaut setting "${first.key}" to durable storage: ${first.message}`,
+    );
   }
   return updated;
 }
@@ -1407,6 +1455,26 @@ export type LocalAiChatActivator = (modelId: string) => Promise<ActivateBrowserL
 let registeredLocalAiActivator: LocalAiChatActivator | null = null;
 let registeredLocalAiActiveChecker: (() => boolean) | null = null;
 let registeredLocalAiActiveModelGetter: (() => string | null) | null = null;
+const localAiSettingsChangeListeners = new Set<() => void>();
+
+/** Subscribes to Jupyternaut local-AI settings synchronization & activation state changes. */
+export function subscribeLocalAiSettingsChange(listener: () => void): () => void {
+  localAiSettingsChangeListeners.add(listener);
+  return () => {
+    localAiSettingsChangeListeners.delete(listener);
+  };
+}
+
+/** Notifies UI observers (e.g. Offline Readiness dialog) that Jupyternaut local AI settings settled. */
+export function emitLocalAiSettingsChange(): void {
+  for (const listener of [...localAiSettingsChangeListeners]) {
+    try {
+      listener();
+    } catch {
+      // Never let a UI observer interrupt settings synchronization
+    }
+  }
+}
 
 /** Registers the live Jupyternaut `IAISettingsModel` activator (called from `ai-tools.ts`). */
 export function registerLocalAiSettingsActivator(
