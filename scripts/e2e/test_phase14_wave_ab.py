@@ -439,11 +439,11 @@ def test_39_wave_ab_jupyter_ai_lite_tools_and_agent_loop(smoke: SmokeSession) ->
 
         # Create a new chat in the main area on the Neurodesk default drive.
         chat_card.click()
-        # Wait for the React effect to auto-select all 16 tools (5 built-in + 11 Neurodesk).
-        tools_btn = lab.locator('button[aria-label*="16/16"]:visible').first
+        # Wait for the React effect to auto-select all 20 tools (5 built-in + 15 Neurodesk).
+        tools_btn = lab.locator('button[aria-label*="20/20"]:visible').first
         tools_btn.wait_for(state="visible", timeout=20000)
         aria = tools_btn.get_attribute("aria-label") or ""
-        assert "16/16" in aria, f"Expected 16/16 tools selected (5 built-in + 11 Neurodesk), got: {aria!r}"
+        assert "20/20" in aria, f"Expected 20/20 tools selected (5 built-in + 15 Neurodesk), got: {aria!r}"
 
         # Open Tools selector popover and assert all 7 Neurodesk tool IDs are listed.
         tools_btn.click()

@@ -256,7 +256,9 @@ export function createNiivueViewer(
   }
 
   if (spec.showToolbar !== false) {
-    dom.stage.before(histogramSection.element, meshSection.element, regQcSection.element);
+    dom.stage.before(meshSection.element, regQcSection.element);
+    // Keep histogram panel AFTER `dom.stage` so the main NiiVue WebGL `<canvas>` remains the first `<canvas>` in DOM order.
+    dom.stage.after(histogramSection.element);
   }
 
   const sceneSection = createSceneSection({
