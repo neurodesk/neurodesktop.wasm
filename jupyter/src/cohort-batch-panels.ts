@@ -185,6 +185,10 @@ export function createCohortBatchPanels(host: CohortBatchPanelsHost): CohortBatc
   }
 
   async function runBatchVolumetry(): Promise<void> {
+    if (voluAbort) {
+      voluAbort.abort();
+      return;
+    }
     const bridge = getBridge();
     if (!bridge.runAtlasVolumetry) {
       void showErrorMessage("Batch Volumetry Unavailable", "Host bridge does not expose Zero-VM atlas volumetry.");
@@ -215,15 +219,15 @@ export function createCohortBatchPanels(host: CohortBatchPanelsHost): CohortBatc
       return;
     }
 
-    voluAbort?.abort();
     eegGen++;
     eegAbort?.abort();
     eegAbort = undefined;
+    runEegBtn.textContent = "Run Batch EEG Bandpower";
     runEegBtn.disabled = false;
     const ac = new AbortController();
     voluAbort = ac;
     const gen = ++voluGen;
-    runVoluBtn.disabled = true;
+    runVoluBtn.textContent = "Cancel Batch Volumetry";
     exportVoluBtn.disabled = true;
     openVoluNbBtn.disabled = true;
     host.setStatus(`Running Zero-VM batch atlas volumetry with /data/${atlasPath}…`);
@@ -270,6 +274,7 @@ export function createCohortBatchPanels(host: CohortBatchPanelsHost): CohortBatc
     } finally {
       if (voluAbort === ac) voluAbort = undefined;
       if (!host.isDisposed() && gen === voluGen) {
+        runVoluBtn.textContent = "Run Batch Volumetry";
         runVoluBtn.disabled = false;
       }
     }
@@ -446,6 +451,10 @@ export function createCohortBatchPanels(host: CohortBatchPanelsHost): CohortBatc
   }
 
   async function runBatchEeg(): Promise<void> {
+    if (eegAbort) {
+      eegAbort.abort();
+      return;
+    }
     const bridge = getBridge();
     const root = host.getRoot();
     const rawChannels = eegChannelsInput.value
@@ -453,15 +462,15 @@ export function createCohortBatchPanels(host: CohortBatchPanelsHost): CohortBatc
       .map((s) => s.trim())
       .filter((s) => s.length > 0);
 
-    eegAbort?.abort();
     voluGen++;
     voluAbort?.abort();
     voluAbort = undefined;
+    runVoluBtn.textContent = "Run Batch Volumetry";
     runVoluBtn.disabled = false;
     const ac = new AbortController();
     eegAbort = ac;
     const gen = ++eegGen;
-    runEegBtn.disabled = true;
+    runEegBtn.textContent = "Cancel Batch EEG";
     exportEegBtn.disabled = true;
     openEegNbBtn.disabled = true;
     host.setStatus(`Running Zero-VM batch EEG Welch bandpower under /data/${root || ""}…`);
@@ -474,7 +483,6 @@ export function createCohortBatchPanels(host: CohortBatchPanelsHost): CohortBatc
         },
         {
           root,
-          suffixFilter: host.getSuffixFilter() || undefined,
           channels: rawChannels.length > 0 ? rawChannels : undefined,
           signal: ac.signal,
           onProgress: (done, total, cur) => {
@@ -508,6 +516,7 @@ export function createCohortBatchPanels(host: CohortBatchPanelsHost): CohortBatc
     } finally {
       if (eegAbort === ac) eegAbort = undefined;
       if (!host.isDisposed() && gen === eegGen) {
+        runEegBtn.textContent = "Run Batch EEG Bandpower";
         runEegBtn.disabled = false;
       }
     }
@@ -569,7 +578,9 @@ export function createCohortBatchPanels(host: CohortBatchPanelsHost): CohortBatc
     eegGen++;
     eegAbort?.abort();
     eegAbort = undefined;
+    runVoluBtn.textContent = "Run Batch Volumetry";
     runVoluBtn.disabled = false;
+    runEegBtn.textContent = "Run Batch EEG Bandpower";
     runEegBtn.disabled = false;
   };
 

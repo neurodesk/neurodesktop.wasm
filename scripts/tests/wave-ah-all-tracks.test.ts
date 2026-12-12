@@ -281,7 +281,9 @@ test("Wave AH Track 1A: Zero-VM BIDS EEG cohort Welch bandpower collapses repeat
 
   // Spreadsheet-safe TSV + executable Python stats notebook round-trip (with formula/quote/backslash fields!)
   const trickyRes = structuredClone(res);
-  trickyRes.rows[0].subject = '=SUM("A1")+sub-01\\tab';
+  for (const r of trickyRes.rows) {
+    if (r.subject === "sub-01") r.subject = '=SUM("A1")+sub-01\\tab';
+  }
   const longTsv = formatCohortEegLongTsv(trickyRes);
   const wideTsv = formatCohortEegWideTsv(trickyRes);
   assert.ok(longTsv.includes("'=SUM(\"A1\")+sub-01\\\\tab"));
@@ -309,7 +311,7 @@ test("Wave AH Track 1A: Zero-VM BIDS EEG cohort Welch bandpower collapses repeat
       cwd: tmpDir,
       encoding: "utf8",
     });
-    assert.match(pyOut, /Alpha rel%: n_subjects=5|Alpha rel%: n_subjects=4/);
+    assert.match(pyOut, /Alpha rel%: n_subjects=4/);
     assert.match(pyOut, /outliers=\['sub-04'\]/);
     assert.match(pyOut, /Peak Alpha Hz:/);
   } finally {
@@ -418,7 +420,7 @@ test("Wave AH Track 1B: neurodesk_cohort_volumetry & neurodesk_cohort_eeg_bandpo
   assert.ok(alpha && (alpha.meanRelPct as number) > 90, `Expected >90% alpha, got ${JSON.stringify(alpha)}`);
 });
 
-test("Wave AH Track 2: Desktop index.html and desktop-data-panel.ts expose full air-gapped offline & workshop share parity with cancellation", () => {
+test("Wave AH Track 2: Desktop index.html, desktop-data-panel.ts, and host precache config cover full air-gapped offline & workshop parity", () => {
   const html = fs.readFileSync(path.join(REPO_ROOT, "index.html"), "utf8");
   for (const id of [
     "desktop-share-workshop",
@@ -435,9 +437,42 @@ test("Wave AH Track 2: Desktop index.html and desktop-data-panel.ts expose full 
   assert.ok(panelSrc.includes("cacheJupyterLiteShell"), "Desktop data panel must wire cacheJupyterLiteShell");
   assert.ok(panelSrc.includes("shellPrecacheAbort?.abort()"), "Desktop data panel must abort shell precache on dispose");
   assert.ok(panelSrc.includes("jupyterPrecacheAbort?.abort()"), "Desktop data panel must abort Jupyter precache on dispose");
+
+  const precacheSrc = fs.readFileSync(path.join(REPO_ROOT, "scripts/build-host-precache.mjs"), "utf8");
+  for (const prefix of [
+    "workspace-usage-",
+    "offline-readiness-",
+    "workshop-link-dialog-",
+    "session-bundle-",
+    "session-dialog-",
+    "tutorials-data-",
+  ]) {
+    assert.ok(precacheSrc.includes(`"${prefix}"`), `build-host-precache.mjs missing required offline prefix ${prefix}`);
+  }
+
+  // When dist/ is built, verify the generated app-precache-manifest.json actually includes the offline action chunks
+  // (guarded with existsSync so pre-build CI stays green).
+  const manifestPath = path.join(REPO_ROOT, "dist/app-precache-manifest.json");
+  if (fs.existsSync(manifestPath)) {
+    const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8")) as { files: Array<{ path: string }> };
+    const paths = manifest.files.map((f) => f.path);
+    for (const prefix of [
+      "assets/workspace-usage-",
+      "assets/offline-readiness-",
+      "assets/workshop-link-dialog-",
+      "assets/session-bundle-",
+      "assets/session-dialog-",
+      "assets/tutorials-data-",
+    ]) {
+      assert.ok(
+        paths.some((p) => p.startsWith(prefix)),
+        `dist/app-precache-manifest.json missing chunk starting with ${prefix}`,
+      );
+    }
+  }
 });
 
-test("Wave AH Track 3: activateBrowserLocalInSettings handles Jupyternaut 0.22.0 destructive updateProvider, creates/activates local provider, and preserves remote providers", async () => {
+test("Wave AH Track 3: activateBrowserLocalInSettings handles Jupyternaut 0.22.0 destructive updateProvider, switches remote inline completers for true zero egress, and preserves remote providers", async () => {
   // Faithful mock of Jupyternaut 0.22.0 AISettingsModel where updateProvider deletes omitted keys
   let nextId = 1;
   const providers: LocalModelProviderConfigLike[] = [
@@ -449,9 +484,16 @@ test("Wave AH Track 3: activateBrowserLocalInSettings handles Jupyternaut 0.22.0
       apiKey: "sk-keep-me",
     },
   ];
-  const config = {
+  const config: {
+    providers: LocalModelProviderConfigLike[];
+    defaultProvider: string;
+    activeCompleterProvider?: string;
+    useSameProviderForChatAndCompleter: boolean;
+  } = {
     providers,
     defaultProvider: "openai-1",
+    activeCompleterProvider: "openai-1",
+    useSameProviderForChatAndCompleter: false,
   };
   const settingsModel: LocalModelSettingsModelLike = {
     get providers() {
@@ -478,16 +520,22 @@ test("Wave AH Track 3: activateBrowserLocalInSettings handles Jupyternaut 0.22.0
       assert.ok(config.providers.some((p) => p.id === id), `Cannot activate unknown provider ${id}`);
       config.defaultProvider = id;
     },
+    async setActiveCompleterProvider(id) {
+      config.activeCompleterProvider = id;
+    },
   };
 
   assert.equal(isBrowserLocalActiveInSettings(settingsModel), false);
 
-  // 1) First click creates & activates local provider without touching OpenAI
+  // 1) First click creates & activates local provider AND switches decoupled remote completer for true zero egress
   const res1 = await activateBrowserLocalInSettings(settingsModel, BROWSER_LOCAL_MODELS[0]);
   assert.equal(res1.action, "created-and-activated");
   assert.equal(res1.providerId, "local-1");
   assert.equal(res1.modelId, BROWSER_LOCAL_MODELS[0]);
+  assert.equal(res1.completerSwitched, true);
+  assert.equal(res1.completerRemainsRemote, false);
   assert.equal(config.defaultProvider, "local-1");
+  assert.equal(config.activeCompleterProvider, "local-1");
   assert.equal(isBrowserLocalActiveInSettings(settingsModel), true);
   assert.equal(config.providers.length, 2);
   assert.deepEqual(config.providers[0], {
@@ -499,6 +547,21 @@ test("Wave AH Track 3: activateBrowserLocalInSettings handles Jupyternaut 0.22.0
   });
   assert.equal(config.providers[1].name, BROWSER_LOCAL_PROVIDER_NAME);
   assert.equal(config.providers[1].provider, BROWSER_LOCAL_PROVIDER_ID);
+
+  // 1b) If completer is later pointed back at OpenAI, isBrowserLocalActiveInSettings MUST report false!
+  config.activeCompleterProvider = "openai-1";
+  assert.equal(isBrowserLocalActiveInSettings(settingsModel), false);
+  // And if a model lacks setActiveCompleterProvider, activation honestly reports completerRemainsRemote: true
+  const partialModel: LocalModelSettingsModelLike = {
+    providers: config.providers,
+    config,
+    updateProvider: settingsModel.updateProvider,
+    setActiveProvider: settingsModel.setActiveProvider,
+  };
+  const resPartial = await activateBrowserLocalInSettings(partialModel, BROWSER_LOCAL_MODELS[0]);
+  assert.equal(resPartial.completerSwitched, false);
+  assert.equal(resPartial.completerRemainsRemote, true);
+  config.activeCompleterProvider = "local-1";
 
   // 2) Add extra custom settings to local provider, switch default back to OpenAI, then activate a different local model
   config.providers[1].customSettings = { temperature: 0.2 };
@@ -537,7 +600,7 @@ test("Wave AH Track 3: activateBrowserLocalInSettings handles Jupyternaut 0.22.0
   assert.equal(hasLocalAiSettingsActivator(), false);
 });
 
-test("Wave AH Track 4: modularized monoliths stay below 950 lines and eeg-viewer-notebook lazy-loads eeg-notebook into nd-eeg-nb", () => {
+test("Wave AH Track 4: modularized monoliths stay below 950 lines, workbench-main imports imaging-commands directly, and eeg-viewer-notebook lazy-loads nd-eeg-nb", () => {
   const storagePanelLines = fs.readFileSync(path.join(REPO_ROOT, "src/app/storage-panel.ts"), "utf8").split("\n").length;
   const cohortLines = fs.readFileSync(path.join(REPO_ROOT, "jupyter/src/cohort.ts"), "utf8").split("\n").length;
   const vscodeCmdLines = fs
@@ -548,26 +611,36 @@ test("Wave AH Track 4: modularized monoliths stay below 950 lines and eeg-viewer
   assert.ok(cohortLines < 950, `cohort.ts too large: ${cohortLines}`);
   assert.ok(vscodeCmdLines < 800, `storage-commands.ts too large: ${vscodeCmdLines}`);
 
-  const vscodeCmdSrc = fs.readFileSync(path.join(REPO_ROOT, "src/vscode/storage-commands.ts"), "utf8");
-  assert.ok(vscodeCmdSrc.includes('from "./imaging-commands.ts"'), "storage-commands.ts should re-export imaging-commands.ts");
+  const wbSrc = fs.readFileSync(path.join(REPO_ROOT, "src/vscode/workbench-main.ts"), "utf8");
+  assert.ok(wbSrc.includes('import("./imaging-commands.ts")'), "workbench-main.ts should import imaging-commands.ts directly");
 
   const eegNbCaller = fs.readFileSync(path.join(REPO_ROOT, "jupyter/src/eeg-viewer-notebook.ts"), "utf8");
   assert.ok(!eegNbCaller.includes('from "./eeg-notebook.ts"'), "eeg-viewer-notebook.ts must not statically import eeg-notebook.ts");
   assert.ok(eegNbCaller.includes('webpackChunkName: "nd-eeg-nb"'), "eeg-viewer-notebook.ts must lazy-load nd-eeg-nb chunk");
 });
 
-test("Wave AH Track 5: scripts/check-python-scripts.py passes repo scripts and catches F821 undefined names & syntax errors", () => {
+test("Wave AH Track 5: scripts/check-python-scripts.py passes repo scripts, handles PEP 649/709, and reports exact per-scope F821 lines", () => {
   const checker = path.join(REPO_ROOT, "scripts/check-python-scripts.py");
   const okOut = execFileSync("python3", [checker], { cwd: REPO_ROOT, encoding: "utf8" });
   assert.match(okOut, /0 syntax errors, 0 undefined names \(F821\) \[OK\]/);
 
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "wave-ah-pycheck-"));
   try {
-    // 1. Synthetic undefined name (like Wave AG's missing _HTTP_5XX_RE)
+    // 1. Exact per-scope line numbers & duplicate undefined names across two functions (plus shadowed local in fn_ok)
     const badF821 = path.join(tmpDir, "bad_f821.py");
     fs.writeFileSync(
       badF821,
-      "def handler(msg: str) -> bool:\n    return bool(_MISSING_REGEX.search(msg))\n",
+      [
+        "def fn_ok():",
+        "    foo = 1",
+        "    return foo",
+        "",
+        "def fn_bad_1():",
+        "    return foo",
+        "",
+        "def fn_bad_2():",
+        "    return foo + _MISSING_REGEX.search('x')",
+      ].join("\n") + "\n",
       "utf8",
     );
     let failed = false;
@@ -577,16 +650,23 @@ test("Wave AH Track 5: scripts/check-python-scripts.py passes repo scripts and c
       failed = true;
       const e = err as { stderr?: string; stdout?: string; status?: number };
       assert.notEqual(e.status, 0);
-      assert.match(`${e.stdout ?? ""}${e.stderr ?? ""}`, /undefined name '_MISSING_REGEX' \(F821\)/);
+      const combined = `${e.stdout ?? ""}${e.stderr ?? ""}`;
+      assert.match(combined, /bad_f821\.py:6: undefined name 'foo' \(F821\)/);
+      assert.match(combined, /bad_f821\.py:9: undefined name 'foo' \(F821\)/);
+      assert.match(combined, /bad_f821\.py:9: undefined name '_MISSING_REGEX' \(F821\)/);
     }
-    assert.equal(failed, true, "Expected check-python-scripts.py to fail on undefined name");
+    assert.equal(failed, true, "Expected check-python-scripts.py to fail on undefined names");
 
-    // 2. Valid modern Python constructs produce zero false positives
+    // 2. Valid modern Python constructs (module-level walrus inside comprehension + conditional annotations) produce zero false positives
     const validPy = path.join(tmpDir, "valid_modern.py");
     fs.writeFileSync(
       validPy,
       [
         "from __future__ import annotations",
+        "if True:",
+        "    cond_val: int = 42",
+        "_ = [w := i for i in range(3)]",
+        "print(w, cond_val)",
         "class Foo:",
         "    x: int = 1",
         "    def bar(self, items: list[int]) -> list[int]:",

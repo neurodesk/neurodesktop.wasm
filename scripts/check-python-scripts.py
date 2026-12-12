@@ -3,6 +3,8 @@
 
 Runs during `npm run check` (pre-build in CI and Pages) so undefined symbols like a stale
 regex reference in live-VM smoke scripts fail immediately instead of 10 minutes into CI.
+Compatible with Python 3.10 through 3.15+ (including PEP 649 conditional annotations and
+PEP 709 inlined comprehensions).
 """
 
 from __future__ import annotations
@@ -16,16 +18,26 @@ from pathlib import Path
 _BUILTINS_AND_DUNDERS: frozenset[str] = frozenset(dir(builtins)) | frozenset(
     {
         "__annotations__",
+        "__annotate__",
+        "__annotate_func__",
         "__builtins__",
         "__cached__",
         "__class__",
+        "__classcell__",
+        "__classdict__",
+        "__classdictcell__",
+        "__conditional_annotations__",
         "__doc__",
         "__file__",
+        "__firstlineno__",
         "__loader__",
         "__name__",
+        "__orig_bases__",
         "__package__",
         "__path__",
         "__spec__",
+        "__static_attributes__",
+        "__type_params__",
     }
 )
 
@@ -38,12 +50,135 @@ def _has_star_import(tree: ast.AST) -> bool:
     return False
 
 
-def _collect_load_lines(tree: ast.AST) -> dict[str, list[int]]:
-    lines: dict[str, list[int]] = {}
-    for node in ast.walk(tree):
+def _collect_module_walrus_bindings(tree: ast.Module) -> set[str]:
+    """Collect module-level walrus (`:=`) targets, including inside PEP 709 comprehensions."""
+    bound: set[str] = set()
+
+    def visit(node: ast.AST) -> None:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+            # Only expressions evaluated in the enclosing module scope can bind module walrus targets.
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                for dec in node.decorator_list:
+                    visit(dec)
+                for d in node.args.defaults:
+                    visit(d)
+                for d in node.args.kw_defaults:
+                    if d is not None:
+                        visit(d)
+            elif isinstance(node, ast.ClassDef):
+                for dec in node.decorator_list:
+                    visit(dec)
+                for base in node.bases:
+                    visit(base)
+                for kw in node.keywords:
+                    visit(kw.value)
+            elif isinstance(node, ast.Lambda):
+                for d in node.args.defaults:
+                    visit(d)
+                for d in node.args.kw_defaults:
+                    if d is not None:
+                        visit(d)
+            return
+        if isinstance(node, ast.NamedExpr) and isinstance(node.target, ast.Name):
+            bound.add(node.target.id)
+        for child in ast.iter_child_nodes(node):
+            visit(child)
+
+    for stmt in tree.body:
+        visit(stmt)
+    return bound
+
+
+def _collect_scoped_load_lines(tree: ast.Module) -> dict[tuple[str, str, int], dict[str, list[int]]]:
+    """Collect `ast.Name(Load)` line numbers grouped by `(scope_type, scope_name, scope_lineno)`."""
+    scoped: dict[tuple[str, str, int], dict[str, list[int]]] = {}
+
+    def record(key: tuple[str, str, int], name: str, lineno: int) -> None:
+        scoped.setdefault(key, {}).setdefault(name, []).append(lineno)
+
+    def walk_expr_or_stmt(node: ast.AST, key: tuple[str, str, int]) -> None:
         if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
-            lines.setdefault(node.id, []).append(node.lineno)
-    return lines
+            record(key, node.id, node.lineno)
+            return
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            for dec in node.decorator_list:
+                walk_expr_or_stmt(dec, key)
+            for d in node.args.defaults:
+                walk_expr_or_stmt(d, key)
+            for d in node.args.kw_defaults:
+                if d is not None:
+                    walk_expr_or_stmt(d, key)
+            for arg in (*node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs):
+                if arg.annotation is not None:
+                    walk_expr_or_stmt(arg.annotation, key)
+            if node.args.vararg and node.args.vararg.annotation is not None:
+                walk_expr_or_stmt(node.args.vararg.annotation, key)
+            if node.args.kwarg and node.args.kwarg.annotation is not None:
+                walk_expr_or_stmt(node.args.kwarg.annotation, key)
+            if node.returns is not None:
+                walk_expr_or_stmt(node.returns, key)
+            fn_key = ("function", node.name, node.lineno)
+            for stmt in node.body:
+                walk_expr_or_stmt(stmt, fn_key)
+            return
+        if isinstance(node, ast.ClassDef):
+            for dec in node.decorator_list:
+                walk_expr_or_stmt(dec, key)
+            for base in node.bases:
+                walk_expr_or_stmt(base, key)
+            for kw in node.keywords:
+                walk_expr_or_stmt(kw.value, key)
+            cls_key = ("class", node.name, node.lineno)
+            for stmt in node.body:
+                walk_expr_or_stmt(stmt, cls_key)
+            return
+        if isinstance(node, ast.Lambda):
+            for d in node.args.defaults:
+                walk_expr_or_stmt(d, key)
+            for d in node.args.kw_defaults:
+                if d is not None:
+                    walk_expr_or_stmt(d, key)
+            lam_key = ("function", "lambda", node.lineno)
+            walk_expr_or_stmt(node.body, lam_key)
+            return
+        if isinstance(node, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
+            # First generator's iter is evaluated in enclosing scope; inner expressions may live in
+            # a child comprehension scope (Python <3.12 or GeneratorExp) or enclosing scope (PEP 709).
+            comp_name = (
+                "genexpr"
+                if isinstance(node, ast.GeneratorExp)
+                else "listcomp"
+                if isinstance(node, ast.ListComp)
+                else "setcomp"
+                if isinstance(node, ast.SetComp)
+                else "dictcomp"
+            )
+            comp_key = ("function", comp_name, node.lineno)
+            if node.generators:
+                walk_expr_or_stmt(node.generators[0].iter, key)
+            for idx, gen in enumerate(node.generators):
+                if idx > 0:
+                    walk_expr_or_stmt(gen.iter, comp_key)
+                    walk_expr_or_stmt(gen.iter, key)
+                for cond in gen.ifs:
+                    walk_expr_or_stmt(cond, comp_key)
+                    walk_expr_or_stmt(cond, key)
+            if isinstance(node, ast.DictComp):
+                walk_expr_or_stmt(node.key, comp_key)
+                walk_expr_or_stmt(node.value, comp_key)
+                walk_expr_or_stmt(node.key, key)
+                walk_expr_or_stmt(node.value, key)
+            else:
+                walk_expr_or_stmt(node.elt, comp_key)
+                walk_expr_or_stmt(node.elt, key)
+            return
+        for child in ast.iter_child_nodes(node):
+            walk_expr_or_stmt(child, key)
+
+    mod_key = ("module", "top", 0)
+    for stmt in tree.body:
+        walk_expr_or_stmt(stmt, mod_key)
+    return scoped
 
 
 def _collect_all_global_bindings(table: symtable.SymbolTable, out: set[str]) -> None:
@@ -74,11 +209,15 @@ def check_source(src: str, filename: str) -> list[str]:
     table = symtable.symtable(src, filename, "exec")
     module_defined: set[str] = set()
     _collect_all_global_bindings(table, module_defined)
-    load_lines = _collect_load_lines(tree)
+    module_defined.update(_collect_module_walrus_bindings(tree))
+    scoped_loads = _collect_scoped_load_lines(tree)
     reported: set[tuple[str, int]] = set()
 
     def walk_scope(scope: symtable.SymbolTable) -> None:
-        is_top = scope.get_type() == "module"
+        scope_type = scope.get_type()
+        is_top = scope_type == "module"
+        scope_key = (scope_type, scope.get_name(), 0 if is_top else (scope.get_lineno() or 1))
+        scope_load_map = scoped_loads.get(scope_key, {})
         for sym in scope.get_symbols():
             name = sym.get_name()
             if not sym.is_referenced():
@@ -98,11 +237,12 @@ def check_source(src: str, filename: str) -> list[str]:
                     and not sym.is_free()
                 )
             if is_unbound:
-                line = (load_lines.get(name) or [scope.get_lineno() or 1])[0]
-                key = (name, line)
-                if key not in reported:
-                    reported.add(key)
-                    errors.append(f"{filename}:{line}: undefined name '{name}' (F821)")
+                lines = scope_load_map.get(name) or [scope.get_lineno() or 1]
+                for line in lines:
+                    key = (name, line)
+                    if key not in reported:
+                        reported.add(key)
+                        errors.append(f"{filename}:{line}: undefined name '{name}' (F821)")
         for child in scope.get_children():
             walk_scope(child)
 

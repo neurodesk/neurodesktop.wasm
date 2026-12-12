@@ -356,6 +356,8 @@ export interface LocalModelSettingsModelLike {
   readonly config?: {
     providers?: ReadonlyArray<LocalModelProviderConfigLike>;
     defaultProvider?: string;
+    activeCompleterProvider?: string;
+    useSameProviderForChatAndCompleter?: boolean;
   };
   addProvider?: (providerConfig: Omit<LocalModelProviderConfigLike, "id"> & {
     name: string;
@@ -364,6 +366,7 @@ export interface LocalModelSettingsModelLike {
   }) => Promise<string>;
   updateProvider?: (id: string, updates: LocalModelProviderConfigLike) => Promise<void>;
   setActiveProvider?: (id: string) => Promise<void>;
+  setActiveCompleterProvider?: (id: string | undefined) => Promise<void>;
 }
 
 export interface ActivateBrowserLocalResult {
@@ -371,6 +374,10 @@ export interface ActivateBrowserLocalResult {
   providerId: string;
   modelId: string;
   updatedCount: number;
+  /** True if a separate remote inline-completion provider was also switched to Neurodesk Local. */
+  completerSwitched: boolean;
+  /** True if a separate remote inline-completion provider could not be switched (API unavailable). */
+  completerRemainsRemote: boolean;
 }
 
 /**
@@ -400,8 +407,9 @@ export async function syncActiveLocalModelToSettings(
 }
 
 /**
- * Returns true if Jupyternaut's active `defaultProvider` currently points to a
- * `neurodesk-browser-local` provider configuration.
+ * Returns true ONLY when Jupyternaut's active `defaultProvider` points to a
+ * `neurodesk-browser-local` provider AND inline completions are NOT routed to a
+ * separate remote provider (i.e. true zero egress across chat and completer).
  */
 export function isBrowserLocalActiveInSettings(
   settingsModel: LocalModelSettingsModelLike | null | undefined,
@@ -414,7 +422,15 @@ export function isBrowserLocalActiveInSettings(
     : Array.isArray(settingsModel.config?.providers)
       ? settingsModel.config.providers
       : [];
-  return list.some((p) => p?.id === activeId && p?.provider === BROWSER_LOCAL_PROVIDER_ID);
+  const chatIsLocal = list.some((p) => p?.id === activeId && p?.provider === BROWSER_LOCAL_PROVIDER_ID);
+  if (!chatIsLocal) return false;
+  if (settingsModel.config?.useSameProviderForChatAndCompleter === false) {
+    const compId = settingsModel.config.activeCompleterProvider;
+    if (compId && !list.some((p) => p?.id === compId && p?.provider === BROWSER_LOCAL_PROVIDER_ID)) {
+      return false;
+    }
+  }
+  return true;
 }
 
 /**
@@ -424,6 +440,9 @@ export function isBrowserLocalActiveInSettings(
  *   destructive `updateProvider`) and activates it via `setActiveProvider(existing.id)`.
  * - If none exists, creates one with `addProvider` and activates the returned ID via
  *   `setActiveProvider`.
+ * - If inline completions are decoupled (`useSameProviderForChatAndCompleter === false`)
+ *   and currently point to a remote provider, also switches `activeCompleterProvider`
+ *   to Neurodesk Local so notebook code cannot leak to a remote completer.
  * - Never mutates or removes any remote provider entries.
  */
 export async function activateBrowserLocalInSettings(
@@ -450,10 +469,13 @@ export async function activateBrowserLocalInSettings(
       Boolean(p && p.provider === BROWSER_LOCAL_PROVIDER_ID && typeof p.id === "string" && p.id.length > 0),
   );
 
+  let action: ActivateBrowserLocalResult["action"];
+  let providerId: string;
+  let updatedCount = 0;
+
   if (localProviders.length > 0) {
     const activeDefault = settingsModel.config?.defaultProvider;
     const chosen = localProviders.find((p) => p.id === activeDefault) ?? localProviders[0];
-    let updatedCount = 0;
     if (typeof settingsModel.updateProvider === "function") {
       for (const p of localProviders) {
         if (p.model !== clean) {
@@ -463,31 +485,55 @@ export async function activateBrowserLocalInSettings(
       }
     }
     await settingsModel.setActiveProvider(chosen.id);
-    return {
-      action: "activated-existing",
-      providerId: chosen.id,
-      modelId: clean,
-      updatedCount,
-    };
+    action = "activated-existing";
+    providerId = chosen.id;
+  } else {
+    if (typeof settingsModel.addProvider !== "function") {
+      throw new Error("Jupyternaut AI settings model does not support addProvider.");
+    }
+    const createdId = await settingsModel.addProvider({
+      name: BROWSER_LOCAL_PROVIDER_NAME,
+      provider: BROWSER_LOCAL_PROVIDER_ID,
+      model: clean,
+    });
+    if (!createdId) {
+      throw new Error("Jupyternaut addProvider did not return a provider ID.");
+    }
+    await settingsModel.setActiveProvider(createdId);
+    action = "created-and-activated";
+    providerId = createdId;
   }
 
-  if (typeof settingsModel.addProvider !== "function") {
-    throw new Error("Jupyternaut AI settings model does not support addProvider.");
+  let completerSwitched = false;
+  let completerRemainsRemote = false;
+  if (settingsModel.config?.useSameProviderForChatAndCompleter === false) {
+    const compId = settingsModel.config.activeCompleterProvider;
+    const latestList = Array.isArray(settingsModel.providers)
+      ? settingsModel.providers
+      : Array.isArray(settingsModel.config?.providers)
+        ? settingsModel.config.providers
+        : [];
+    const compIsLocal =
+      !compId ||
+      compId === providerId ||
+      latestList.some((p) => p?.id === compId && p?.provider === BROWSER_LOCAL_PROVIDER_ID);
+    if (!compIsLocal) {
+      if (typeof settingsModel.setActiveCompleterProvider === "function") {
+        await settingsModel.setActiveCompleterProvider(providerId);
+        completerSwitched = true;
+      } else {
+        completerRemainsRemote = true;
+      }
+    }
   }
-  const createdId = await settingsModel.addProvider({
-    name: BROWSER_LOCAL_PROVIDER_NAME,
-    provider: BROWSER_LOCAL_PROVIDER_ID,
-    model: clean,
-  });
-  if (!createdId) {
-    throw new Error("Jupyternaut addProvider did not return a provider ID.");
-  }
-  await settingsModel.setActiveProvider(createdId);
+
   return {
-    action: "created-and-activated",
-    providerId: createdId,
+    action,
+    providerId,
     modelId: clean,
-    updatedCount: 0,
+    updatedCount,
+    completerSwitched,
+    completerRemainsRemote,
   };
 }
 

@@ -342,15 +342,11 @@ export const neurodeskAiToolsPlugin: JupyterFrontEndPlugin<void> = {
       if (aiSettingsModel) {
         registerLocalAiSettingsActivator(
           (targetModelId) => {
-            const seq = ++modelSyncSeq;
+            // Supersede any queued subscriber model syncs before explicit activation.
+            ++modelSyncSeq;
             const task = modelSyncChain
               .catch(() => {})
-              .then(() => {
-                // Always run explicit activation even if another subscriber tick queued earlier;
-                // supersede stale subscriber syncs by advancing `modelSyncSeq`.
-                void seq;
-                return activateBrowserLocalInSettings(aiSettingsModel, targetModelId);
-              });
+              .then(() => activateBrowserLocalInSettings(aiSettingsModel, targetModelId));
             modelSyncChain = task.then(
               () => undefined,
               () => undefined,

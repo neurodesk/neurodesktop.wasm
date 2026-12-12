@@ -43,6 +43,13 @@ function requiredDynamicPrefixesForChunk(basename, isHtmlEntry) {
       "workspace-usage-",
       "offline-readiness-",
       "workshop-link-dialog-",
+      "session-bundle-",
+      "session-dialog-",
+      "hosted-bundle-ui-",
+      "hosted-bundle-",
+      "diagnostics-",
+      "storage-summary-",
+      "repository-",
     ];
   }
   if (basename.startsWith("containers-boot-") || basename === "containers-boot.js") {
@@ -52,7 +59,18 @@ function requiredDynamicPrefixesForChunk(basename, isHtmlEntry) {
       "workspace-usage-",
       "offline-readiness-",
       "workshop-link-dialog-",
+      "session-bundle-",
+      "session-dialog-",
+      "hosted-bundle-ui-",
+      "hosted-bundle-",
+      "diagnostics-",
+      "storage-summary-",
+      "repository-",
+      "library-",
     ];
+  }
+  if (basename.startsWith("offline-readiness-") || basename === "offline-readiness.js") {
+    return ["tutorials-data-", "library-"];
   }
   return [];
 }

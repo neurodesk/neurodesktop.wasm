@@ -708,10 +708,3 @@ export async function openVsCodeWorkshopLinkBuilder(deps: VsCodeStorageCommandDe
     void vscode.window.showErrorMessage(`Share Workshop Link failed: ${deps.errorText(error)}`);
   }
 }
-
-export {
-  listWorkspaceNiftiFiles,
-  runVsCodeAtlasVolumetry,
-  runVsCodeVolumeMath,
-  type VsCodeImagingCommandDeps,
-} from "./imaging-commands.ts";

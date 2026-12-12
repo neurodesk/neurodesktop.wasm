@@ -79,7 +79,7 @@ The S3 bucket permits any origin to make GET and HEAD requests with a Range head
 The driver implements the SHA-1 catalog format used by Neurodesk, including nested catalogs, symlinks, and chunked files. The guest uses Neurocommand’s published desktop entry renderer, visibility flags, terminal settings, icons, and supported MIME associations. Lmod exposes the signed arm64 modulefiles and adds compatibility entries for historical builds and short tool names. The current Unkernel build has Linux kernel module loading disabled. The guest uses the drivers built into the kernel.
 
 ```sh
-npm run check                  # tsc --noEmit + scripts/check-import-cycles.mjs (0 cycles)
+npm run check                  # tsc --noEmit + scripts/check-import-cycles.mjs (0 cycles) + scripts/check-python-scripts.py (F821)
 node scripts/check-bundles.mjs # static JS closure budgets & forbidden deferred-chunk/marker gates
 npm run smoke:desktop-stream
 npm run smoke:cvmfs

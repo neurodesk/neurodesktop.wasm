@@ -361,12 +361,19 @@ function renderReportBody(
             select.value = res.modelId;
             updateMemWarning();
             renderModelBadges?.(currentReport.localAiModelsCached ?? [], currentReport.localAiRuntimeCached === true);
-            activateBtn.textContent = "Active in AI Chat ✓";
+            activateBtn.textContent = res.completerRemainsRemote ? "Activate in AI Chat" : "Active in AI Chat ✓";
             const actionLabel =
               res.action === "created-and-activated" ? "Created & activated" : "Activated";
-            renderActiveChatStatus(
-              `✓ ${actionLabel} Neurodesk Local (${short}) in Jupyternaut AI Chat (zero egress; remote providers untouched).`,
-            );
+            if (res.completerRemainsRemote) {
+              renderActiveChatStatus(
+                `◐ ${actionLabel} Neurodesk Local (${short}) for AI chat, but inline completions still use a separate remote provider in AI Settings.`,
+              );
+            } else {
+              const scope = res.completerSwitched ? "chat & inline completions" : "Jupyternaut AI Chat";
+              renderActiveChatStatus(
+                `✓ ${actionLabel} Neurodesk Local (${short}) in ${scope} (zero egress; remote providers untouched).`,
+              );
+            }
           })
           .catch((err) => {
             renderActiveChatStatus(`Activation failed: ${errorMessage(err)}`);

@@ -134,12 +134,12 @@ export async function startVsCode(ctx: VsCodeShellContext): Promise<void> {
   });
 
   vscode.commands.registerCommand("neurodesk.runAtlasVolumetry", async () => {
-    const { runVsCodeAtlasVolumetry } = await import("./storage-commands.ts");
+    const { runVsCodeAtlasVolumetry } = await import("./imaging-commands.ts");
     await runVsCodeAtlasVolumetry(storageDeps);
   });
 
   vscode.commands.registerCommand("neurodesk.runVolumeMath", async () => {
-    const { runVsCodeVolumeMath } = await import("./storage-commands.ts");
+    const { runVsCodeVolumeMath } = await import("./imaging-commands.ts");
     await runVsCodeVolumeMath(storageDeps);
   });
 

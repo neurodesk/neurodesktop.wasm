@@ -277,8 +277,21 @@ def test_45_wave_ah_eeg_cohort_local_ai_activation_desktop_offline(smoke: SmokeS
         page_d.locator("#diagnostics > summary").click()
         page_d.locator("#desktop-data-storage > summary").click()
         page_d.locator("#desktop-share-workshop").wait_for(state="visible", timeout=10000)
-        assert page_d.evaluate("() => Boolean(document.querySelector('#desktop-offline-cache-shells'))"), (
-            "Expected Desktop offline controls present after air-gapped offline reload"
+        # Exercise offline Desktop actions end-to-end: Share Workshop Export + Offline Readiness + Prepare Offline Workshop!
+        page_d.locator("#desktop-share-workshop").click()
+        off_dlg = page_d.locator('[data-testid="workshop-link-dialog"]')
+        off_dlg.wait_for(state="visible", timeout=10000)
+        off_dlg.locator('[data-testid="workshop-link-export-btn"]').click()
+        off_dlg.get_by_text("Exported ", exact=False).first.wait_for(state="visible", timeout=15000)
+        off_dlg.get_by_role("button", name="Close").first.click()
+        off_dlg.wait_for(state="hidden", timeout=5000)
+
+        page_d.locator("#desktop-offline-readiness").click()
+        page_d.locator("#desktop-prepare-offline").wait_for(state="visible", timeout=10000)
+        page_d.locator("#desktop-prepare-offline").click()
+        page_d.locator("#desktop-usage-note", has_text="Offline workshop prepared:").wait_for(
+            state="visible",
+            timeout=15000,
         )
         assert not off_errors, f"Unexpected pageerror(s) during air-gapped Desktop reload: {off_errors!r}"
         assert not off_origin_failures, (

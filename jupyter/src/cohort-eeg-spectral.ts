@@ -218,8 +218,9 @@ async function defaultAnalyzeRecording(
   }
   selectedChannels = selectedChannels.slice(0, opts.maxChannels);
 
-  const startSec = Math.min(opts.startSec, Math.max(0, rec.durationSec - 1));
-  const durationSec = Math.min(opts.durationSec, Math.max(1, rec.durationSec - startSec));
+  const maxStart = rec.durationSec > 1 ? rec.durationSec - 1 : 0;
+  const startSec = Math.min(opts.startSec, maxStart);
+  const durationSec = Math.min(opts.durationSec, Math.max(0, rec.durationSec - startSec));
   const win = await rec.readWindow(
     startSec,
     durationSec,
@@ -357,8 +358,7 @@ export async function runBatchEegBandpower(
       }
       if (!isEegRecordingPath(rel)) continue;
       if (suffixFilter) {
-        const base = e.name.toLowerCase();
-        if (!base.includes(`_${suffixFilter}.`) && !base.includes(suffixFilter)) continue;
+        if (!e.name.toLowerCase().includes(suffixFilter)) continue;
       }
       if (scanPaths.length >= maxScans) {
         truncated = true;
