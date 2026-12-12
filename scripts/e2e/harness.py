@@ -26,6 +26,33 @@ from .fixtures import (
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 DIST_DIR = REPO_ROOT / "dist"
 
+_HTTP_5XX_RE = re.compile(r"\bstatus of 5\d\d\b", re.IGNORECASE)
+# Exact configured Neurodesk CVMFS Stratum-1 mirror hostnames (kept in 1:1 parity with `src/repository.ts`).
+_CVMFS_MIRROR_HOSTS = frozenset({
+    "s1brisbane-cvmfs.openhtc.io",
+    "s1perth-cvmfs.openhtc.io",
+    "s1fnal-cvmfs.openhtc.io",
+    "s1bnl-cvmfs.openhtc.io",
+    "s1nikhef-cvmfs.openhtc.io",
+    "s1ral-cvmfs.openhtc.io",
+})
+_CVMFS_REPO_PATH_PREFIX = "/cvmfs/neurodesk.ardc.edu.au/"
+
+
+def is_benign_cvmfs_mirror_5xx(text: str, url: str) -> bool:
+    """Returns True only for transient HTTP 5xx responses (e.g. Cloudflare 521) from one of
+    the configured HTTPS CVMFS Stratum-1 mirror origins under `/cvmfs/neurodesk.ardc.edu.au/`
+    when live-VM multi-mirror failover succeeds.
+    Never suppresses loopback, non-mirror, non-repository-path, JS exception, or HTTP 4xx errors.
+    """
+    if not _HTTP_5XX_RE.search(text) or not url:
+        return False
+    parsed = urllib.parse.urlsplit(url)
+    if parsed.scheme != "https" or parsed.port is not None:
+        return False
+    host = (parsed.hostname or "").lower()
+    return host in _CVMFS_MIRROR_HOSTS and parsed.path.startswith(_CVMFS_REPO_PATH_PREFIX)
+
 
 class QuietStaticHandler(http.server.SimpleHTTPRequestHandler):
     extensions_map = {
@@ -478,6 +505,10 @@ def create_smoke_session(
         if (not skip_vm) and "404" in text and (
             "/images/desktop-boot.json" in url_str or "/images/neurodesktop.erofs" in url_str
         ):
+            return
+        # Live-VM CVMFS Stratum-1 multi-mirror failover can log transient HTTPS 5xx (e.g. Cloudflare 521)
+        # from one mirror before automatically succeeding on a healthy mirror.
+        if (not skip_vm) and is_benign_cvmfs_mirror_5xx(text, url_str):
             return
         console_errors.append(text)
 

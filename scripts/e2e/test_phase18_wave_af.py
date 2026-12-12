@@ -67,153 +67,163 @@ def _make_nifti_gz(is_label: bool = False) -> bytes:
 def test_43_wave_af_offline_volumetry_math_workshop_links(smoke: SmokeSession) -> None:
     """Wave AF end-to-end: JupyterLite air-gapped shell precache + Multi-Model Local AI Manager,
     NiiVue Multi-Label Atlas Volumetry + TSV export + Zero-VM 3D Volume Math, and Workshop Link Builder."""
-    page = smoke.page
-    lab = wait_for_jupyter_frame(page)
+    # Isolate parts 1-4 in a dedicated BrowserContext (matching phases 10-17) so opening
+    # NiiVue tabs or populating CacheStorage never disturbs the shared `smoke.page` Launcher
+    # or frame count when pytest collects `test_phase18` before `test_phase1`.
+    ctx_jup = wire_aux_context(smoke)
+    try:
+        page = ctx_jup.new_page()
+        target_url = f"{smoke.url}?skip-welcome=1" if "?" not in smoke.url else f"{smoke.url}&skip-welcome=1"
+        page.goto(target_url, wait_until="domcontentloaded")
+        lab = wait_for_jupyter_frame(page, timeout_s=60.0)
+        lab.locator(".jp-Launcher").first.wait_for(state="visible", timeout=30000)
 
-    # 1. Seed synthetic T1w + 2-label atlas + LUT TSV in /data
-    write_workspace_bytes(page, "af_t1.nii.gz", _make_nifti_gz(is_label=False))
-    write_workspace_bytes(page, "af_atlas_dseg.nii.gz", _make_nifti_gz(is_label=True))
-    write_workspace_bytes(
-        page,
-        "af_atlas_dseg.tsv",
-        b"index\tname\n1\tLeft_ROI\n2\tRight_ROI\n",
-    )
-
-    # 2. Verify host bridge runAtlasVolumetry & runVolumeMath (Zero-VM, atomic /data)
-    bridge_res = page.evaluate(
-        """async () => {
-            const b = window.__neurodesk;
-            const volu = await b.runAtlasVolumetry({
-                volumePath: "af_t1.nii.gz",
-                labelPath: "af_atlas_dseg.nii.gz",
-            });
-            const dilated = await b.runVolumeMath({
-                op: "dilate",
-                inputPath: "af_atlas_dseg.nii.gz",
-                radius: 1,
-            });
-            const zscored = await b.runVolumeMath({
-                op: "zscore",
-                inputPath: "af_t1.nii.gz",
-            });
-            return { volu, dilated, zscored };
-        }"""
-    )
-    assert bridge_res["volu"]["lutPath"] == "af_atlas_dseg.tsv"
-    assert bridge_res["volu"]["result"]["labelCount"] == 2
-    rows = bridge_res["volu"]["result"]["rows"]
-    assert rows[0]["name"] == "Left_ROI" and rows[0]["voxelCount"] == 27
-    assert rows[1]["name"] == "Right_ROI" and rows[1]["voxelCount"] == 8
-    assert bridge_res["dilated"]["nonzeroVoxels"] > 35
-    assert bridge_res["dilated"]["datatype"] == "int16"
-    assert bridge_res["zscored"]["datatype"] == "float32"
-
-    # 3. Open NiiVue on af_t1.nii.gz, add af_atlas_dseg.nii.gz overlay, run Atlas Volumetry UI + Save Volumetry TSV
-    lab.locator(".jp-DirListing-item", has_text="af_t1.nii.gz").first.wait_for(state="visible", timeout=15000)
-    lab.locator(".jp-DirListing-item", has_text="af_t1.nii.gz").first.dblclick()
-    nv = None
-    nv_deadline = time.monotonic() + 30.0
-    while time.monotonic() < nv_deadline:
-        for frame in page.frames:
-            if "niivue.html" not in (frame.url or ""):
-                continue
-            try:
-                st = frame.evaluate("() => window.ndViewer ? window.ndViewer.state() : null")
-                if st and st.get("ready") and st.get("backgroundPath") == "af_t1.nii.gz":
-                    nv = frame
-                    break
-            except Exception:
-                pass
-        if nv is not None:
-            break
-        page.wait_for_timeout(250)
-    assert nv is not None, "Timed out waiting for NiiVue viewer frame for af_t1.nii.gz"
-    nv.evaluate('() => window.ndViewer.addOverlay({ path: "af_atlas_dseg.nii.gz", colormap: "hot", opacity: 0.5 })')
-    nv.locator('[data-testid="nv-volumetry"]').wait_for(state="visible", timeout=15000)
-    nv.locator('[data-testid="nv-volumetry"]').click()
-    nv.locator('[data-testid="nv-volumetry-panel"]').wait_for(state="visible", timeout=10000)
-    panel_text = nv.locator('[data-testid="nv-volumetry-panel"]').text_content() or ""
-    assert "2 label(s)" in panel_text, f"Expected 2 labels in volumetry panel, got: {panel_text!r}"
-
-    nv.locator('[data-testid="nv-volumetry-export"]').click()
-    # Poll synchronously via Python + page.evaluate (wait_for_function does not await async predicates).
-    tsv_path = "derivatives/af_t1_volumetry.tsv"
-    deadline = time.monotonic() + 15.0
-    tsv_text = ""
-    while time.monotonic() < deadline:
-        probe = page.evaluate(
-            """async (p) => {
-                try {
-                    const st = await window.__neurodesk.stat(p);
-                    if (!st || st.dir || !(st.size > 40)) return null;
-                    const raw = await window.__neurodesk.read(p);
-                    return new TextDecoder().decode(raw);
-                } catch {
-                    return null;
-                }
-            }""",
-            tsv_path,
+        # 1. Seed synthetic T1w + 2-label atlas + LUT TSV in /data
+        write_workspace_bytes(page, "af_t1.nii.gz", _make_nifti_gz(is_label=False))
+        write_workspace_bytes(page, "af_atlas_dseg.nii.gz", _make_nifti_gz(is_label=True))
+        write_workspace_bytes(
+            page,
+            "af_atlas_dseg.tsv",
+            b"index\tname\n1\tLeft_ROI\n2\tRight_ROI\n",
         )
-        if probe:
-            tsv_text = probe
-            break
-        time.sleep(0.25)
-    assert tsv_text, f"Expected exported volumetry TSV at /data/{tsv_path}"
-    assert (
-        "label_id\tlabel_name\tvoxel_count\tvolume_mm3" in tsv_text
-        and "\t27\t216\t" in tsv_text
-        and "\t8\t64\t" in tsv_text
-    ), f"Unexpected exported volumetry TSV content: {tsv_text!r}"
 
-    # 4. Open Offline Readiness dialog -> verify Multi-Model Local AI Manager + Cache JupyterLite Shell
-    lab.locator("#jp-top-panel").first.click()
-    page.keyboard.press("Control+Shift+C")
-    pal = lab.locator(".lm-CommandPalette-input").first
-    pal.wait_for(state="visible", timeout=10000)
-    pal.fill("Offline / Air-Gapped Workshop Readiness")
-    lab.locator(".lm-CommandPalette-item", has_text="Offline / Air-Gapped Workshop Readiness").first.click()
-    lab.locator('[data-testid="jupyter-offline-cache-shell"]').wait_for(state="visible", timeout=15000)
-    lab.locator('[data-testid="jupyter-offline-local-ai-hw"]').wait_for(state="visible", timeout=10000)
-    lab.locator('[data-testid="jupyter-offline-model-Qwen2.5-0.5B-Instruct"]').wait_for(state="visible", timeout=10000)
-    lab.locator('[data-testid="jupyter-offline-model-SmolLM2-360M-Instruct"]').wait_for(state="visible", timeout=10000)
-    lab.locator('[data-testid="jupyter-offline-model-SmolLM2-135M-Instruct"]').wait_for(state="visible", timeout=10000)
+        # 2. Verify host bridge runAtlasVolumetry & runVolumeMath (Zero-VM, atomic /data)
+        bridge_res = page.evaluate(
+            """async () => {
+                const b = window.__neurodesk;
+                const volu = await b.runAtlasVolumetry({
+                    volumePath: "af_t1.nii.gz",
+                    labelPath: "af_atlas_dseg.nii.gz",
+                });
+                const dilated = await b.runVolumeMath({
+                    op: "dilate",
+                    inputPath: "af_atlas_dseg.nii.gz",
+                    radius: 1,
+                });
+                const zscored = await b.runVolumeMath({
+                    op: "zscore",
+                    inputPath: "af_t1.nii.gz",
+                });
+                return { volu, dilated, zscored };
+            }"""
+        )
+        assert bridge_res["volu"]["lutPath"] == "af_atlas_dseg.tsv"
+        assert bridge_res["volu"]["result"]["labelCount"] == 2
+        rows = bridge_res["volu"]["result"]["rows"]
+        assert rows[0]["name"] == "Left_ROI" and rows[0]["voxelCount"] == 27
+        assert rows[1]["name"] == "Right_ROI" and rows[1]["voxelCount"] == 8
+        assert bridge_res["dilated"]["nonzeroVoxels"] > 35
+        assert bridge_res["dilated"]["datatype"] == "int16"
+        assert bridge_res["zscored"]["datatype"] == "float32"
 
-    # Cache JupyterLite Shell -> verifies real precache-manifest.json download into atomic generation cache!
-    lab.locator('[data-testid="jupyter-offline-cache-shell"]').click()
-    lab.locator('[data-testid="jupyter-offline-app-shell"]', has_text="JupyterLite shell verified").wait_for(
-        state="visible",
-        timeout=45000,
-    )
-    app_shell_text = lab.locator('[data-testid="jupyter-offline-app-shell"]').text_content() or ""
-    assert "JupyterLite shell verified" in app_shell_text, f"Expected verified shell text, got: {app_shell_text!r}"
-    cache_info = page.evaluate(
-        """async () => {
-            const ptrCache = await caches.open("neurodesk-jupyter-shell-active-v1");
-            const ptrUrl = new URL("./jupyter/precache-active.json", location.href).href;
-            const reqs = (await ptrCache.keys()).filter(
-                (r) => r.url === ptrUrl || r.url.startsWith(`${ptrUrl}?gen=`),
-            );
-            if (!reqs.length) return { count: 0, hasIndex: false, hasLabIndex: false, cacheName: null };
-            const ptrResp = await ptrCache.match(reqs[reqs.length - 1]);
-            if (!ptrResp) return { count: 0, hasIndex: false, hasLabIndex: false, cacheName: null };
-            const ptr = await ptrResp.json();
-            const c = await caches.open(ptr.cacheName);
-            const urls = (await c.keys()).map((r) => new URL(r.url).pathname);
-            return {
-                count: urls.length,
-                cacheName: ptr.cacheName,
-                hasIndex: urls.some((u) => u.endsWith("/jupyter/index.html")),
-                hasLabIndex: urls.some((u) => u.endsWith("/jupyter/lab/index.html")),
-            };
-        }"""
-    )
-    assert cache_info["count"] >= 600, f"Expected >=600 precached JupyterLite files in active gen cache, got {cache_info}"
-    assert cache_info["hasIndex"] and cache_info["hasLabIndex"], (
-        f"Active JupyterLite precache generation must include index.html & lab/index.html: {cache_info}"
-    )
+        # 3. Open NiiVue on af_t1.nii.gz, add af_atlas_dseg.nii.gz overlay, run Atlas Volumetry UI + Save Volumetry TSV
+        lab.locator(".jp-DirListing-item", has_text="af_t1.nii.gz").first.wait_for(state="visible", timeout=15000)
+        lab.locator(".jp-DirListing-item", has_text="af_t1.nii.gz").first.dblclick()
+        nv = None
+        nv_deadline = time.monotonic() + 30.0
+        while time.monotonic() < nv_deadline:
+            for frame in page.frames:
+                if "niivue.html" not in (frame.url or ""):
+                    continue
+                try:
+                    st = frame.evaluate("() => window.ndViewer ? window.ndViewer.state() : null")
+                    if st and st.get("ready") and st.get("backgroundPath") == "af_t1.nii.gz":
+                        nv = frame
+                        break
+                except Exception:
+                    pass
+            if nv is not None:
+                break
+            page.wait_for_timeout(250)
+        assert nv is not None, "Timed out waiting for NiiVue viewer frame for af_t1.nii.gz"
+        nv.evaluate('() => window.ndViewer.addOverlay({ path: "af_atlas_dseg.nii.gz", colormap: "hot", opacity: 0.5 })')
+        nv.locator('[data-testid="nv-volumetry"]').wait_for(state="visible", timeout=15000)
+        nv.locator('[data-testid="nv-volumetry"]').click()
+        nv.locator('[data-testid="nv-volumetry-panel"]').wait_for(state="visible", timeout=10000)
+        panel_text = nv.locator('[data-testid="nv-volumetry-panel"]').text_content() or ""
+        assert "2 label(s)" in panel_text, f"Expected 2 labels in volumetry panel, got: {panel_text!r}"
 
-    # Close offline dialog cleanly
-    lab.locator(".jp-Dialog-button", has_text="Close").first.click()
+        nv.locator('[data-testid="nv-volumetry-export"]').click()
+        # Poll synchronously via Python + page.evaluate (wait_for_function does not await async predicates).
+        tsv_path = "derivatives/af_t1_volumetry.tsv"
+        deadline = time.monotonic() + 15.0
+        tsv_text = ""
+        while time.monotonic() < deadline:
+            probe = page.evaluate(
+                """async (p) => {
+                    try {
+                        const st = await window.__neurodesk.stat(p);
+                        if (!st || st.dir || !(st.size > 40)) return null;
+                        const raw = await window.__neurodesk.read(p);
+                        return new TextDecoder().decode(raw);
+                    } catch {
+                        return null;
+                    }
+                }""",
+                tsv_path,
+            )
+            if probe:
+                tsv_text = probe
+                break
+            time.sleep(0.25)
+        assert tsv_text, f"Expected exported volumetry TSV at /data/{tsv_path}"
+        assert (
+            "label_id\tlabel_name\tvoxel_count\tvolume_mm3" in tsv_text
+            and "\t27\t216\t" in tsv_text
+            and "\t8\t64\t" in tsv_text
+        ), f"Unexpected exported volumetry TSV content: {tsv_text!r}"
+
+        # 4. Open Offline Readiness dialog -> verify Multi-Model Local AI Manager + Cache JupyterLite Shell
+        lab.locator("#jp-top-panel").first.click()
+        page.keyboard.press("Control+Shift+C")
+        pal = lab.locator(".lm-CommandPalette-input").first
+        pal.wait_for(state="visible", timeout=10000)
+        pal.fill("Offline / Air-Gapped Workshop Readiness")
+        lab.locator(".lm-CommandPalette-item", has_text="Offline / Air-Gapped Workshop Readiness").first.click()
+        lab.locator('[data-testid="jupyter-offline-cache-shell"]').wait_for(state="visible", timeout=15000)
+        lab.locator('[data-testid="jupyter-offline-local-ai-hw"]').wait_for(state="visible", timeout=10000)
+        lab.locator('[data-testid="jupyter-offline-model-Qwen2.5-0.5B-Instruct"]').wait_for(state="visible", timeout=10000)
+        lab.locator('[data-testid="jupyter-offline-model-SmolLM2-360M-Instruct"]').wait_for(state="visible", timeout=10000)
+        lab.locator('[data-testid="jupyter-offline-model-SmolLM2-135M-Instruct"]').wait_for(state="visible", timeout=10000)
+
+        # Cache JupyterLite Shell -> verifies real precache-manifest.json download into atomic generation cache!
+        lab.locator('[data-testid="jupyter-offline-cache-shell"]').click()
+        lab.locator('[data-testid="jupyter-offline-app-shell"]', has_text="JupyterLite shell verified").wait_for(
+            state="visible",
+            timeout=45000,
+        )
+        app_shell_text = lab.locator('[data-testid="jupyter-offline-app-shell"]').text_content() or ""
+        assert "JupyterLite shell verified" in app_shell_text, f"Expected verified shell text, got: {app_shell_text!r}"
+        cache_info = page.evaluate(
+            """async () => {
+                const ptrCache = await caches.open("neurodesk-jupyter-shell-active-v1");
+                const ptrUrl = new URL("./jupyter/precache-active.json", location.href).href;
+                const reqs = (await ptrCache.keys()).filter(
+                    (r) => r.url === ptrUrl || r.url.startsWith(`${ptrUrl}?gen=`),
+                );
+                if (!reqs.length) return { count: 0, hasIndex: false, hasLabIndex: false, cacheName: null };
+                const ptrResp = await ptrCache.match(reqs[reqs.length - 1]);
+                if (!ptrResp) return { count: 0, hasIndex: false, hasLabIndex: false, cacheName: null };
+                const ptr = await ptrResp.json();
+                const c = await caches.open(ptr.cacheName);
+                const urls = (await c.keys()).map((r) => new URL(r.url).pathname);
+                return {
+                    count: urls.length,
+                    cacheName: ptr.cacheName,
+                    hasIndex: urls.some((u) => u.endsWith("/jupyter/index.html")),
+                    hasLabIndex: urls.some((u) => u.endsWith("/jupyter/lab/index.html")),
+                };
+            }"""
+        )
+        assert cache_info["count"] >= 600, f"Expected >=600 precached JupyterLite files in active gen cache, got {cache_info}"
+        assert cache_info["hasIndex"] and cache_info["hasLabIndex"], (
+            f"Active JupyterLite precache generation must include index.html & lab/index.html: {cache_info}"
+        )
+
+        # Close offline dialog cleanly
+        lab.locator(".jp-Dialog-button", has_text="Close").first.click()
+    finally:
+        close_context_safely(ctx_jup)
 
     # 4b. Verify REAL air-gapped offline reload in an isolated BrowserContext against a
     #     cacheable static server (no `Cache-Control: no-store`, no COOP/COEP headers — exact

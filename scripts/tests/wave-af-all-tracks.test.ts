@@ -971,6 +971,47 @@ print(json.dumps(cases))
   assert.equal(casesK.mirror_wrong_path_503, false);
   assert.equal(casesK.random_ext_500, false);
   assert.equal(casesK.js_typeerror, false);
+
+  // Verify scripts/e2e/harness.py enforces the exact same strict CVMFS Stratum-1 5xx mirror filter
+  const pyHarnessCode = `
+import json, sys, types
+pw = types.ModuleType("playwright")
+pw.__path__ = []
+pw_sync = types.ModuleType("playwright.sync_api")
+for name in ("Browser", "BrowserContext", "Frame", "Page", "Playwright", "sync_playwright"):
+    setattr(pw_sync, name, object)
+sys.modules["playwright"] = pw
+sys.modules["playwright.sync_api"] = pw_sync
+sys.path.insert(0, sys.argv[1])
+from scripts.e2e.harness import is_benign_cvmfs_mirror_5xx as fn
+cases = {
+    "cvmfs_521_openhtc": fn("Failed to load resource: the server responded with a status of 521 ()", "https://s1bnl-cvmfs.openhtc.io/cvmfs/neurodesk.ardc.edu.au/.cvmfspublished"),
+    "cvmfs_503_brisbane": fn("Failed to load resource: the server responded with a status of 503 ()", "https://s1brisbane-cvmfs.openhtc.io/cvmfs/neurodesk.ardc.edu.au/data/ab/cd"),
+    "desktop_img_404": fn("Failed to load resource: the server responded with a status of 404 (Not Found)", "http://127.0.0.1:4173/images/desktop-boot.json"),
+    "local_500": fn("Failed to load resource: the server responded with a status of 500 ()", "http://127.0.0.1:4173/containers.html"),
+    "local_404": fn("Failed to load resource: the server responded with a status of 404 ()", "http://127.0.0.1:4173/assets/missing.js"),
+    "cvmfs_404": fn("Failed to load resource: the server responded with a status of 404 ()", "https://s1bnl-cvmfs.openhtc.io/cvmfs/neurodesk.ardc.edu.au/missing"),
+    "ardc_app_503": fn("Failed to load resource: the server responded with a status of 503 ()", "https://neurodesk.ardc.edu.au/assets/app.js"),
+    "other_host_cvmfs_503": fn("Failed to load resource: the server responded with a status of 503 ()", "https://evil.example/cvmfs/neurodesk.ardc.edu.au/foo"),
+    "mirror_wrong_path_503": fn("Failed to load resource: the server responded with a status of 503 ()", "https://s1bnl-cvmfs.openhtc.io/other-repo/foo"),
+    "random_ext_500": fn("Failed to load resource: the server responded with a status of 500 ()", "https://example.com/api/foo"),
+    "js_typeerror": fn("TypeError: Cannot read properties of null", "https://s1bnl-cvmfs.openhtc.io/cvmfs/neurodesk.ardc.edu.au/foo"),
+}
+print(json.dumps(cases))
+`;
+  const rawH = execFileSync("python3", ["-c", pyHarnessCode, process.cwd()], { encoding: "utf8", timeout: 10_000 });
+  const casesH = JSON.parse(rawH) as Record<string, boolean>;
+  assert.equal(casesH.cvmfs_521_openhtc, true);
+  assert.equal(casesH.cvmfs_503_brisbane, true);
+  assert.equal(casesH.desktop_img_404, false);
+  assert.equal(casesH.local_500, false);
+  assert.equal(casesH.local_404, false);
+  assert.equal(casesH.cvmfs_404, false);
+  assert.equal(casesH.ardc_app_503, false);
+  assert.equal(casesH.other_host_cvmfs_503, false);
+  assert.equal(casesH.mirror_wrong_path_503, false);
+  assert.equal(casesH.random_ext_500, false);
+  assert.equal(casesH.js_typeerror, false);
 });
 
 // ============================================================================
