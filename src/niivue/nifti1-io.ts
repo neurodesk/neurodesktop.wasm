@@ -417,10 +417,39 @@ export function encodeNifti1Float32Volume(opts: {
     dv.setFloat32(88, pz, true);
     out[123] = typeof fallbackHdr?.xyzt_units === "number" ? (fallbackHdr.xyzt_units & 0x07) : 2;
     dv.setInt16(252, 0, true);
-    dv.setInt16(254, 1, true);
-    dv.setFloat32(280, px, true);
-    dv.setFloat32(300, py, true);
-    dv.setFloat32(320, pz, true);
+    const rawAffine = fallbackHdr?.affine;
+    const hasAffine =
+      Array.isArray(rawAffine) &&
+      rawAffine.length >= 3 &&
+      rawAffine.slice(0, 3).every(
+        (row) => Array.isArray(row) && row.length >= 4 && row.slice(0, 4).every((v) => typeof v === "number" && Number.isFinite(v)),
+      );
+    const rawS = fallbackHdr?.sform_code;
+    const rawQ = fallbackHdr?.qform_code;
+    const validCode = (c: unknown): number | undefined =>
+      typeof c === "number" && Number.isInteger(c) && c >= 0 && c <= 5 ? c : undefined;
+    const sCode = validCode(rawS);
+    const qCode = validCode(rawQ);
+    const effectiveSformCode =
+      sCode !== undefined && sCode > 0
+        ? sCode
+        : qCode !== undefined && qCode > 0
+          ? qCode
+          : sCode === 0 && (qCode === undefined || qCode === 0)
+            ? 0
+            : 1;
+    dv.setInt16(254, effectiveSformCode, true);
+    if (hasAffine) {
+      for (let r = 0; r < 3; r++) {
+        for (let c = 0; c < 4; c++) {
+          dv.setFloat32(280 + (r * 4 + c) * 4, rawAffine[r][c], true);
+        }
+      }
+    } else {
+      dv.setFloat32(280, px, true);
+      dv.setFloat32(300, py, true);
+      dv.setFloat32(320, pz, true);
+    }
   }
 
   dv.setInt32(0, 348, true);

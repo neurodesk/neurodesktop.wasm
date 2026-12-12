@@ -15,6 +15,7 @@ import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { resolve } from "node:path";
 import { gzipSync } from "node:zlib";
 import { extractStaticRelativeImports, resolveRelativeAsset } from "./bundle-static-imports.mjs";
+import { auditStartupAssetGraph, resolveOfflineLaunchMode } from "../src/storage/offline-readiness.ts";
 
 const reportOnly = process.argv.includes("--report");
 const showAll = process.argv.includes("--all");
@@ -738,6 +739,28 @@ const requiredHostStartupPatterns = [
 for (const pat of requiredHostStartupPatterns) {
   if (![...hostManifestPaths].some((p) => pat.re.test(p))) {
     console.error(`Host precache manifest missing required default-boot startup asset matching ${pat.label}`);
+    process.exit(1);
+  }
+}
+// Verify the built host precache covers 100% of default-boot startup graphs (zero missing URLs).
+for (const bootPage of requiredHostBootFiles) {
+  const html = readFileSync(resolve(distDir, bootPage), "utf8");
+  const pageUrl = `https://neurodesk.example/deploy/${bootPage}`;
+  const mode = resolveOfflineLaunchMode(pageUrl);
+  const graph = await auditStartupAssetGraph(
+    html,
+    pageUrl,
+    async (assetUrl) => {
+      const rel = new URL(assetUrl).pathname.replace(/^\/deploy\//, "");
+      if (!hostManifestPaths.has(rel)) return undefined;
+      return /\.(?:mjs|js)$/i.test(rel) ? readFileSync(resolve(distDir, rel), "utf8") : "";
+    },
+    mode,
+  );
+  if (graph.required === 0 || graph.missingUrls.length > 0) {
+    console.error(
+      `Host precache manifest incomplete for default-boot ${bootPage}: missing ${graph.missingUrls.join(", ")}`,
+    );
     process.exit(1);
   }
 }

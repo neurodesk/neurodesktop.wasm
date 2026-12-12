@@ -325,12 +325,18 @@ async function publishGenerationAndCleanup(opts: {
   manifestUrl: string;
   previousActiveName: string | undefined;
   heldExclusiveLock: boolean;
+  signal?: AbortSignal;
 }): Promise<void> {
-  const { cfg, cs, baseHref, genCacheName, version, manifestUrl, previousActiveName, heldExclusiveLock } = opts;
+  const { cfg, cs, baseHref, genCacheName, version, manifestUrl, previousActiveName, heldExclusiveLock, signal } = opts;
   const activePtrUrl = new URL(`./${cfg.activePtrRel}`, baseHref).href;
   const myPtrUrl = `${activePtrUrl}?gen=${encodeURIComponent(genCacheName)}`;
   const publishedAtMs = Date.now();
   const ptrCache = await cs.open(cfg.activeCacheName);
+  // Check cancellation AFTER the final await before writing the active pointer so an abort
+  // firing while opening the pointer cache can NEVER publish the staged generation.
+  if (signal?.aborted) {
+    throw new DOMException(`${cfg.label} precache aborted.`, "AbortError");
+  }
   const ptrPayload = JSON.stringify({
     schemaVersion: 1,
     cacheName: genCacheName,
@@ -587,6 +593,7 @@ async function runStagedManifestPrecache(
         manifestUrl,
         previousActiveName,
         heldExclusiveLock,
+        signal: internalAc.signal,
       });
 
       return {
@@ -978,6 +985,7 @@ export async function cacheLocalAiRuntime(opts?: {
         manifestUrl: new URL(`./${LOCAL_AI_RUNTIME_ACTIVE_REL}`, baseHref).href,
         previousActiveName,
         heldExclusiveLock,
+        signal: opts?.signal,
       });
 
       return {

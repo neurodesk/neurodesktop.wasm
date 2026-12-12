@@ -134,6 +134,7 @@ export function createVolumeMathSection(deps: VolumeMathSectionDeps) {
   let activeAbort: AbortController | undefined;
   let runSeq = 0;
   let addingOwnOverlayDepth = 0;
+  let activeOverlayBgId: string | undefined;
 
   function updateInputVisibility(): void {
     const op = opSelect.value as VolumeMathOp;
@@ -302,14 +303,27 @@ export function createVolumeMathSection(deps: VolumeMathSectionDeps) {
       const rawDest = io.uniquePath ? await io.uniquePath(dir, desired) : (dir ? `${dir}/${desired}` : desired);
       const destPath = !redirectedInfo?.redirected && !mappedDir?.redirected && mapOut ? mapOut(rawDest).path : rawDest;
 
-      if (controller.signal.aborted || state.disposed || seq !== runSeq) {
+      if (
+        controller.signal.aborted ||
+        state.disposed ||
+        seq !== runSeq ||
+        nv.volumes[0]?.id !== sourceBgId
+      ) {
         throw new DOMException("Volume math cancelled.", "AbortError");
       }
       await writer(destPath, computed.bytes);
 
       let addedAsOverlay = false;
-      if (opts?.addAsOverlay !== false && !state.disposed && state.ready && seq === runSeq && !controller.signal.aborted) {
+      if (
+        opts?.addAsOverlay !== false &&
+        !state.disposed &&
+        state.ready &&
+        seq === runSeq &&
+        !controller.signal.aborted &&
+        nv.volumes[0]?.id === sourceBgId
+      ) {
         addingOwnOverlayDepth += 1;
+        activeOverlayBgId = sourceBgId;
         try {
           addedAsOverlay = await deps.addOverlay(
             {
@@ -324,6 +338,7 @@ export function createVolumeMathSection(deps: VolumeMathSectionDeps) {
           );
         } finally {
           addingOwnOverlayDepth = Math.max(0, addingOwnOverlayDepth - 1);
+          if (addingOwnOverlayDepth === 0) activeOverlayBgId = undefined;
         }
       }
 
@@ -399,7 +414,11 @@ export function createVolumeMathSection(deps: VolumeMathSectionDeps) {
   }
 
   function reset(): void {
-    if (addingOwnOverlayDepth > 0) return;
+    // Only suppress reset while attaching our own overlay to the STILL-ACTIVE background;
+    // a genuine background scene change MUST always cancel and invalidate any in-flight run.
+    if (addingOwnOverlayDepth > 0 && activeOverlayBgId && nv.volumes[0]?.id === activeOverlayBgId) {
+      return;
+    }
     activeAbort?.abort();
     activeAbort = undefined;
     runSeq++;

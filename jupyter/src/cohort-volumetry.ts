@@ -122,9 +122,9 @@ function checkAbort(signal?: AbortSignal): void {
 }
 
 const NON_ATLAS_SCAN_SUFFIX_RE =
-  /_(?:t1w|t2w|flair|pd|pdw|bold|dwi|sbref|epi|mag|magnitude\d*|phase\d*|phasediff|fieldmap|angio|inplanet1|inplanet2|defacemask)\.nii(?:\.gz)?$/i;
+  /_(?:t1w|t2w|t2starw|t2star|flair|pd|pdw|t1map|t2map|t1rho|mtr|mtsat|unit1|bold|cbv|dwi|sbref|epi|asl|m0scan|mag|magnitude\d*|phase\d*|phasediff|fieldmap|angio|tof|inplanet1|inplanet2|defacemask|probseg)\.nii(?:\.gz)?$/i;
 const ATLAS_BASENAME_TOKEN_RE =
-  /(?:^|[_\-.])(?:dseg|atlas|parcellation|parc|aseg|aparc|labels?|seg)(?:[_\-.]|\.nii)/i;
+  /(?:^|[_\-.+])(?:dseg|atlas|parcellation|parc|aseg|aparc|wmparc|labels?|seg)(?:[_\-.+]|\.nii)/i;
 
 function isSubjectScopedPath(relPath: string): boolean {
   return /(?:^|\/)sub-[a-z0-9]+(?:\/|_)/i.test(relPath);
@@ -260,7 +260,11 @@ export async function runBatchAtlasVolumetry(
   for (let i = 0; i < scanPaths.length; i++) {
     checkAbort(opts.signal);
     const scanPath = scanPaths[i];
-    const subject = extractSubject(scanPath) || scanPath.split("/").pop()?.replace(/\.nii(\.gz)?$/i, "") || `scan_${i + 1}`;
+    const relFromRoot = root && scanPath.startsWith(`${root}/`) ? scanPath.slice(root.length + 1) : scanPath;
+    const subject =
+      extractSubject(scanPath) ||
+      relFromRoot.replace(/\.nii(?:\.gz)?$/i, "") ||
+      `scan_${i + 1}`;
     const session = extractSession(scanPath) || "";
     opts.onProgress?.(i, scanPaths.length, scanPath);
 

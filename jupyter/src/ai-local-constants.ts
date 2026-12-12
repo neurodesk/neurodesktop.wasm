@@ -341,15 +341,25 @@ export function notifyLocalPrivacyQuotaCleared(): void {
   }
 }
 
+export interface LocalModelProviderConfigLike {
+  id?: string;
+  name?: string;
+  provider?: string;
+  model?: string;
+  [key: string]: unknown;
+}
+
 export interface LocalModelSettingsModelLike {
-  readonly providers?: ReadonlyArray<{ id?: string; provider?: string; model?: string }>;
-  readonly config?: { providers?: ReadonlyArray<{ id?: string; provider?: string; model?: string }> };
-  updateProvider?: (id: string, updates: { model: string }) => Promise<void>;
+  readonly providers?: ReadonlyArray<LocalModelProviderConfigLike>;
+  readonly config?: { providers?: ReadonlyArray<LocalModelProviderConfigLike> };
+  updateProvider?: (id: string, updates: LocalModelProviderConfigLike) => Promise<void>;
 }
 
 /**
  * Syncs an active browser-local model switch into Jupyternaut's `IAISettingsModel`
  * so configured `neurodesk-local` chat providers immediately rebuild with the new model.
+ * Passes the full spread provider object `{ ...p, model: nextModelId }` because
+ * Jupyternaut 0.22.0's `updateProvider` deletes any omitted key where `updates[k] === undefined`.
  */
 export async function syncActiveLocalModelToSettings(
   settingsModel: LocalModelSettingsModelLike | null | undefined,
@@ -364,7 +374,7 @@ export async function syncActiveLocalModelToSettings(
   let updated = 0;
   for (const p of list) {
     if (p?.provider === BROWSER_LOCAL_PROVIDER_ID && p.id && p.model !== nextModelId) {
-      await settingsModel.updateProvider(p.id, { model: nextModelId });
+      await settingsModel.updateProvider(p.id, { ...p, model: nextModelId });
       updated += 1;
     }
   }

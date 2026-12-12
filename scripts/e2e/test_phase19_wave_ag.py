@@ -229,12 +229,19 @@ def test_44_wave_ag_math_ui_cohort_volumetry_local_ai_host_offline(smoke: SmokeS
         page_c = ctx_off.new_page()
         off_errors: list[str] = []
         off_origin_failures: list[str] = []
+        off_origin_ok_urls: list[str] = []
         off_origin = f"http://127.0.0.1:{off_port}/"
         page_c.on("pageerror", lambda exc: off_errors.append(str(exc)))
         page_c.on(
             "requestfailed",
             lambda req: off_origin_failures.append(f"{req.url} ({req.failure})")
             if req.url.startswith(off_origin)
+            else None,
+        )
+        page_c.on(
+            "response",
+            lambda resp: off_origin_ok_urls.append(resp.url)
+            if resp.url.startswith(off_origin) and resp.status == 200
             else None,
         )
         page_c.goto(f"http://127.0.0.1:{off_port}/containers.html?noboot=1", wait_until="domcontentloaded", timeout=30000)
@@ -275,14 +282,33 @@ def test_44_wave_ag_math_ui_cohort_volumetry_local_ai_host_offline(smoke: SmokeS
         )
 
         # Also verify DEFAULT (non-noboot) containers.html loads its dynamic startup modules
-        # (`runtime-boot-*`, `form-*`, `sql-wasm-*`, `unkernel-*.wasm`) strictly from the verified
-        # `neurodesk-host-shell-gen-*` cache while completely offline with zero module-load failures!
+        # (`runtime-boot-*`, `form-*`, `sql-wasm-*`) strictly from the verified
+        # `neurodesk-host-shell-gen-*` cache while completely offline with positive HTTP 200 proof!
+        off_origin_ok_urls.clear()
         page_c.goto(f"http://127.0.0.1:{off_port}/containers.html", wait_until="domcontentloaded", timeout=30000)
         page_c.wait_for_function("() => window.crossOriginIsolated === true", timeout=20000)
         page_c.locator("#storage-menu > summary").wait_for(state="visible", timeout=20000)
-        # Wait for containers-boot's prewarmRuntime (`import("./runtime-boot.ts"), import("./form.ts")`)
-        # and SQLite WASM initialization to resolve from CacheStorage while offline.
-        page_c.wait_for_timeout(2000)
+        boot_deadline = time.monotonic() + 15.0
+        while time.monotonic() < boot_deadline:
+            has_rb = any("/assets/runtime-boot-" in u for u in off_origin_ok_urls)
+            has_form = any("/assets/form-" in u for u in off_origin_ok_urls)
+            has_sql_wasm = any("/assets/sql-wasm-" in u and u.endswith(".wasm") for u in off_origin_ok_urls)
+            if has_rb and has_form and has_sql_wasm:
+                break
+            page_c.wait_for_timeout(150)
+        assert any("/assets/runtime-boot-" in u for u in off_origin_ok_urls), (
+            f"Expected default offline containers.html to serve runtime-boot-* with HTTP 200; got: {off_origin_ok_urls!r}"
+        )
+        assert any("/assets/form-" in u for u in off_origin_ok_urls), (
+            f"Expected default offline containers.html to serve form-* with HTTP 200; got: {off_origin_ok_urls!r}"
+        )
+        assert any("/assets/sql-wasm-" in u and u.endswith(".wasm") for u in off_origin_ok_urls), (
+            f"Expected default offline containers.html to serve sql-wasm-*.wasm with HTTP 200; got: {off_origin_ok_urls!r}"
+        )
+        runtime_txt = page_c.locator("#runtime").text_content() or ""
+        assert "Failed to load" not in runtime_txt and "dynamically imported module" not in runtime_txt, (
+            f"Unexpected module load failure in #runtime during offline containers.html boot: {runtime_txt!r}"
+        )
         assert not off_errors, f"Unexpected pageerror(s) during air-gapped default containers.html boot: {off_errors}"
         assert not off_origin_failures, (
             f"Same-origin startup asset(s) failed during air-gapped default containers.html boot: {off_origin_failures}"
