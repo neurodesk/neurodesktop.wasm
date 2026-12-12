@@ -127,7 +127,7 @@ export function createNiivueViewer(
     syncLayerControls: () => layerControls.syncLayerControls(),
     emitStateChange,
     addOverlay: async (layer, opts) => {
-      await layerControls.addOverlay(layer, opts);
+      await addOverlayAndSync(layer, opts);
     },
   });
 
@@ -204,6 +204,14 @@ export function createNiivueViewer(
     updateAnalysisVisibility,
     refreshRoiStatsPanel: () => roiSection.refreshRoiStatsPanel(),
     refreshTimeSeriesPanel: () => qcSection.refreshTimeSeriesPanel(),
+    onOverlayAttached: (opts) => {
+      // Invalidate any in-flight Volume Math run whenever an unrelated overlay attaches
+      // (including delayed Quick Ops, Cluster-mask previews, or async regular overlays).
+      // Only the math run's own preview attachment passes `skipMathReset: true`.
+      if (!opts?.skipMathReset) {
+        regQcSection.resetForSceneChange();
+      }
+    },
     emitStateChange,
   });
 

@@ -21,7 +21,11 @@ import {
 } from "../../src/storage/offline-readiness.ts";
 import type { OpfsSummaryReader, StorageSummary } from "../../src/storage/storage-summary.ts";
 import { decodeNifti1Volume, encodeNifti1Float32Volume } from "../../src/niivue/nifti1-io.ts";
+import { createNiivueViewState } from "../../src/niivue/view-context.ts";
+import { createLayerControls } from "../../src/niivue/view-layers.ts";
+import { createVolumeMathSection } from "../../src/niivue/view-volume-math.ts";
 import { computeVolumeMathNiftiBytes } from "../../src/niivue/volume-math.ts";
+import { installMiniDom, MiniElement } from "./helpers/mini-dom.ts";
 import { manifest as vscodeManifest } from "../../src/vscode/manifest.ts";
 import {
   BROWSER_LOCAL_MODELS,
@@ -1155,4 +1159,138 @@ test("Wave AG Round 4: .mha zero-xform fallback writes positive sform_code, batc
     resolveOfflineLaunchMode(jUrl),
   );
   assert.deepEqual(jGraphMissing.missingUrls, ["https://neurodesk.example/deploy/assets/host-main-87654321.js"]);
+});
+
+test("Wave AG Round 5: unrelated delayed overlay attachment cancels in-flight Volume Math before write, while self-overlay attach succeeds", async () => {
+  const miniDom = installMiniDom();
+  try {
+    const state = createNiivueViewState();
+    state.ready = true;
+    const bgBytes = makeNifti1Float32([4, 4, 4], (x) => (x + 1) * 30);
+    const bgVol = {
+      id: "bg-1",
+      name: "t1.nii.gz",
+      hdr: { dims: [3, 4, 4, 4], pixDims: [1, 2, 2, 2], xyzt_units: 2, sform_code: 4 },
+      img: new Float32Array(64).fill(100),
+    };
+    const volumes: Array<Record<string, unknown>> = [bgVol];
+    state.volumeWorkspacePaths.set("bg-1", "t1.nii.gz");
+
+    const nv = {
+      volumes,
+      getFrame4D: () => 0,
+      setSliceType: () => {},
+      setColormap: () => {},
+      setOpacity: () => {},
+      updateGLVolume: () => {},
+      saveScene: () => {},
+      async addVolumeFromUrl(spec: { name: string }) {
+        const added = { id: `ov-${volumes.length}`, name: spec.name };
+        volumes.push(added);
+        return added;
+      },
+      removeVolume(v: unknown) {
+        const idx = volumes.indexOf(v as Record<string, unknown>);
+        if (idx >= 0) volumes.splice(idx, 1);
+      },
+    };
+
+    const mk = (tag: string) => new MiniElement(tag) as unknown as HTMLElement;
+    const dom = {
+      bannerEl: mk("div") as unknown as HTMLDivElement,
+      sliceSelect: mk("select") as unknown as HTMLSelectElement,
+      layerSelect: mk("select") as unknown as HTMLSelectElement,
+      visBtn: mk("button") as unknown as HTMLButtonElement,
+      cmapSelect: mk("select") as unknown as HTMLSelectElement,
+      opacityInput: mk("input") as unknown as HTMLInputElement,
+      minInput: mk("input") as unknown as HTMLInputElement,
+      maxInput: mk("input") as unknown as HTMLInputElement,
+      frameWrap: mk("label") as unknown as HTMLLabelElement,
+      frameInput: mk("input") as unknown as HTMLInputElement,
+      frameLabel: mk("span") as unknown as HTMLSpanElement,
+      plot4dBtn: mk("button") as unknown as HTMLButtonElement,
+    };
+
+    let mathSection: ReturnType<typeof createVolumeMathSection> | undefined;
+    const writtenPaths: string[] = [];
+    let releaseUnique: (() => void) | undefined;
+    let blockUnique = false;
+
+    const layerControls = createLayerControls({
+      nv: nv as unknown as Parameters<typeof createLayerControls>[0]["nv"],
+      spec: { volumes: [{ path: "t1.nii.gz" }] },
+      io: {},
+      dom,
+      state,
+      layerResolver: {
+        resolveLayer: async (layer) => ({
+          url: `blob:${layer.path ?? "ov"}`,
+          name: layer.path ?? "ov.nii.gz",
+          rawBytes: bgBytes,
+        }),
+        revokeUrl: () => {},
+      },
+      getLastClustersVolumeId: () => undefined,
+      resetClustersUi: () => {},
+      updateAnalysisVisibility: () => {},
+      refreshRoiStatsPanel: () => {},
+      refreshTimeSeriesPanel: () => {},
+      onOverlayAttached: (opts) => {
+        if (!opts?.skipMathReset) {
+          mathSection?.reset();
+        }
+      },
+      emitStateChange: () => {},
+    });
+
+    mathSection = createVolumeMathSection({
+      nv: nv as unknown as Parameters<typeof createVolumeMathSection>[0]["nv"],
+      io: {
+        readFile: async () => bgBytes,
+        uniquePath: async (dir, name) => {
+          if (blockUnique) {
+            await new Promise<void>((r) => {
+              releaseUnique = r;
+            });
+          }
+          return `${dir}/${name}`;
+        },
+        writeFile: async (path) => {
+          writtenPaths.push(path);
+        },
+      },
+      dom,
+      state,
+      targetOverlayIndex: () => 1,
+      addOverlay: async (layer, opts) => {
+        if (!opts?.skipMathReset) mathSection?.reset();
+        return layerControls.addOverlay(layer, opts);
+      },
+      emitStateChange: () => {},
+    });
+
+    // 1) Delayed unrelated overlay (e.g. Quick Op / Cluster Mask) attaches while Volume Math awaits uniquePath
+    blockUnique = true;
+    const mathPromise = mathSection.runVolumeMath({ op: "binarize", minThreshold: 60, addAsOverlay: true });
+    // Wait until mathPromise reaches uniquePath
+    for (let i = 0; i < 20 && !releaseUnique; i++) {
+      await new Promise((r) => setTimeout(r, 5));
+    }
+    assert.ok(releaseUnique, "Expected math run to pause inside uniquePath");
+    // Unrelated overlay finishes and attaches through layerControls.addOverlay (no skipMathReset)
+    await layerControls.addOverlay({ path: "derivatives/quickop_otsu.nii.gz" });
+    releaseUnique!();
+    await assert.rejects(mathPromise, (err: unknown) => err instanceof DOMException && err.name === "AbortError");
+    assert.deepEqual(writtenPaths, [], "Cancelled math run must NOT write output after unrelated overlay attaches");
+    assert.equal(volumes.length, 2, "Only background + unrelated overlay should be present");
+
+    // 2) Undisturbed Volume Math run attaches its OWN preview overlay (`skipMathReset: true`) without cancelling itself
+    blockUnique = false;
+    const okRes = await mathSection.runVolumeMath({ op: "binarize", minThreshold: 60, addAsOverlay: true });
+    assert.equal(okRes.addedAsOverlay, true);
+    assert.equal(writtenPaths.length, 1);
+    assert.equal(volumes.length, 3);
+  } finally {
+    miniDom.restore();
+  }
 });

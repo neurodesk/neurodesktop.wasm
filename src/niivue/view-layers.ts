@@ -61,6 +61,7 @@ export interface LayerControlsDeps {
   updateAnalysisVisibility: () => void;
   refreshRoiStatsPanel: () => void;
   refreshTimeSeriesPanel: () => void;
+  onOverlayAttached?: (opts?: { skipMathReset?: boolean }) => void;
   emitStateChange: () => void;
 }
 
@@ -203,7 +204,12 @@ export function createLayerControls(deps: LayerControlsDeps) {
 
   async function addOverlay(
     layer: NiivueLayerSpec,
-    opts?: { preserveSelectedLayer?: boolean; expectedBackgroundId?: string; shouldAbort?: () => boolean },
+    opts?: {
+      preserveSelectedLayer?: boolean;
+      expectedBackgroundId?: string;
+      shouldAbort?: () => boolean;
+      skipMathReset?: boolean;
+    },
   ): Promise<boolean> {
     if (state.disposed || !state.ready || opts?.shouldAbort?.()) return false;
     if (opts?.expectedBackgroundId && nv.volumes[0]?.id !== opts.expectedBackgroundId) {
@@ -258,6 +264,7 @@ export function createLayerControls(deps: LayerControlsDeps) {
         added as unknown as { id: string; name?: string; hdr?: { scl_slope?: number; scl_inter?: number } },
         resolved,
       );
+      deps.onOverlayAttached?.({ skipMathReset: opts?.skipMathReset });
       syncLayerControls();
       nv.updateGLVolume();
       deps.emitStateChange();
