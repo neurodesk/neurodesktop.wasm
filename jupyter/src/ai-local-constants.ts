@@ -858,7 +858,9 @@ interface ObservableRawSettings {
     reload?: (pluginId: string) => Promise<unknown>;
     set?: (pluginId: string, key: string, value: unknown) => Promise<void>;
     remove?: (pluginId: string, key: string) => Promise<void>;
+    upload?: (pluginId: string, raw: string) => Promise<void>;
     plugins?: Record<string, { raw?: string }>;
+    _saveQueue?: Map<string, Promise<unknown>>;
   } | null;
   set?: (key: string, value: unknown) => Promise<void>;
   remove?: (key: string) => Promise<void>;
@@ -867,29 +869,38 @@ interface ObservableRawSettings {
 interface ObservedSettingsWrites {
   readonly hasObservableSet: boolean;
   readonly saveFailures: ReadonlyArray<{ key: string; message: string }>;
-  restoreSet: () => void;
+  quiesceAndCheckpoint: () => Promise<void>;
+  drainQueuedWrites: () => Promise<void>;
   rollback: () => Promise<void>;
+  finish: () => void;
 }
 
-const SETTINGS_WRITE_QUEUES = new WeakMap<object, Promise<void>>();
-const OBSERVED_LOCAL_SETTINGS_KEYS = new Set([
-  "providers",
-  "defaultProvider",
-  "activeCompleterProvider",
-]);
-
-function enqueueSerializedSettingsOp<T>(queueKey: object, fn: () => Promise<T>): Promise<T> {
-  const prev = SETTINGS_WRITE_QUEUES.get(queueKey) ?? Promise.resolve();
-  const next = prev.catch(() => {}).then(fn);
-  SETTINGS_WRITE_QUEUES.set(
-    queueKey,
-    next.then(
-      () => undefined,
-      () => undefined,
-    ),
-  );
-  return next;
+interface ObservedWriteSession {
+  readonly dependentKeys: ReadonlySet<string>;
+  readonly saveFailures: Array<{ key: string; message: string }>;
 }
+
+interface PluginSettingsController {
+  readonly hasObservableSet: boolean;
+  readonly activeSessions: Set<ObservedWriteSession>;
+  queue: Promise<void>;
+  syncedWithDurable: boolean;
+  latestSettingsModel: LocalModelSettingsModelLike;
+  latestRawSettings: ObservableRawSettings | null | undefined;
+  lastDurableRaw: string | undefined;
+  lastDurableProviders: LocalModelProviderConfigLike[];
+  lastDurableDefaultProvider: string | undefined;
+  lastDurableCompleterProvider: string | undefined;
+  readonly lastDurableModelsById: Map<string, string | undefined>;
+  readonly trackedObjectsById: Map<string, Set<LocalModelProviderConfigLike>>;
+  enqueue: <T>(fn: () => Promise<T>) => Promise<T>;
+  quiesceAndCheckpoint: (settingsModel: LocalModelSettingsModelLike) => Promise<void>;
+  drainQueuedWrites: () => Promise<void>;
+  rollback: (settingsModel: LocalModelSettingsModelLike) => Promise<void>;
+}
+
+const REGISTRY_CONTROLLERS = new WeakMap<object, Map<string, PluginSettingsController>>();
+const RAW_SETTINGS_CONTROLLERS = new WeakMap<object, PluginSettingsController>();
 
 function cloneProviderEntry(p: LocalModelProviderConfigLike): LocalModelProviderConfigLike {
   try {
@@ -899,37 +910,100 @@ function cloneProviderEntry(p: LocalModelProviderConfigLike): LocalModelProvider
   }
 }
 
+function restoreProvidersInPlace(
+  arr: LocalModelProviderConfigLike[],
+  durable: ReadonlyArray<LocalModelProviderConfigLike>,
+): void {
+  const existingById = new Map<string, LocalModelProviderConfigLike>();
+  for (const item of arr) {
+    if (item && typeof item.id === "string" && item.id) {
+      existingById.set(item.id, item);
+    }
+  }
+  const rebuilt = durable.map((entry) => {
+    const cloned = cloneProviderEntry(entry);
+    const existing = entry.id ? existingById.get(entry.id) : undefined;
+    if (existing) {
+      for (const k of Object.keys(existing)) {
+        if (!(k in cloned)) delete existing[k];
+      }
+      Object.assign(existing, cloned);
+      return existing;
+    }
+    return cloned;
+  });
+  arr.splice(0, arr.length, ...rebuilt);
+}
+
 /**
- * Observes and serializes JupyterLab `SettingRegistry` writes across Jupyternaut 0.22.0 mutations:
- * 1. Serializes overlapping writes for the settings plugin BEFORE `SettingRegistry.set()` captures
- *    its `plugins[id].raw` snapshot, preventing a concurrent unrelated save (e.g. `toolsEnabled`)
- *    from resurrecting a rejected model write.
- * 2. Aborts subsequent dependent activation/sync writes (`providers`, `defaultProvider`,
- *    `activeCompleterProvider`) immediately once an earlier save fails, preventing Jupyternaut's
- *    two-write `addProvider()` from persisting a dangling `defaultProvider` after `providers` fails.
- * 3. Reverts `plugins[id].raw` synchronously on failure and restores full durable state via
- *    `registry.reload(id)` or deep provider-list/config checkpoint fallback if reload also fails.
+ * Installs a single idempotent, persistent FIFO write controller per `(SettingRegistry, pluginId)`
+ * (or per lightweight mock `_settings` object):
+ * - Never double-wraps `registry.set` (eliminating nested-observer deadlocks on concurrent calls).
+ * - Serializes `set`, `remove`, and `upload` for the target plugin BEFORE `SettingRegistry` captures
+ *   its `plugins[id].raw` snapshot, reverting `raw` synchronously on failure so concurrent unrelated
+ *   writes (`toolsEnabled`, independent `setActiveProvider`) never resurrect rejected changes.
+ * - Quiesces pre-existing `registry._saveQueue` writes and reloads on failure before taking a clean
+ *   durable checkpoint, and drains all accepted writes before final zero-egress verification.
  */
-function beginObservedSettingsWrites(
+function ensurePluginSettingsController(
   settingsModel: LocalModelSettingsModelLike,
-): ObservedSettingsWrites {
+): PluginSettingsController {
   const rawSettings = settingsModel._settings as ObservableRawSettings | null | undefined;
   const pluginId = rawSettings?.id ?? rawSettings?.plugin?.id;
   const registry = rawSettings?.registry ?? null;
-  const wrapRegistrySet = Boolean(pluginId && registry && typeof registry.set === "function");
-  const wrapRawSet = !wrapRegistrySet && Boolean(rawSettings && typeof rawSettings.set === "function");
-  const hasObservableSet = wrapRegistrySet || wrapRawSet;
-  const origRegistrySet = wrapRegistrySet ? registry!.set : undefined;
-  const origRegistryRemove =
-    wrapRegistrySet && typeof registry?.remove === "function" ? registry.remove : undefined;
-  const origRawSet = wrapRawSet ? rawSettings!.set : undefined;
-  const origRawRemove =
-    wrapRawSet && typeof rawSettings?.remove === "function" ? rawSettings.remove : undefined;
-  const queueKey: object = (registry ?? rawSettings ?? settingsModel) as object;
-  const saveFailures: Array<{ key: string; message: string }> = [];
+  const wrapRegistry = Boolean(pluginId && registry && typeof registry.set === "function");
+  const wrapRaw = !wrapRegistry && Boolean(rawSettings && typeof rawSettings.set === "function");
+
+  if (wrapRegistry && registry && pluginId) {
+    let byPlugin = REGISTRY_CONTROLLERS.get(registry);
+    if (!byPlugin) {
+      byPlugin = new Map<string, PluginSettingsController>();
+      REGISTRY_CONTROLLERS.set(registry, byPlugin);
+    }
+    const existing = byPlugin.get(pluginId);
+    if (existing) {
+      existing.latestSettingsModel = settingsModel;
+      existing.latestRawSettings = rawSettings;
+      return existing;
+    }
+  } else if (wrapRaw && rawSettings) {
+    const existing = RAW_SETTINGS_CONTROLLERS.get(rawSettings);
+    if (existing) {
+      existing.latestSettingsModel = settingsModel;
+      existing.latestRawSettings = rawSettings;
+      return existing;
+    }
+  }
+
+  const controller: PluginSettingsController = {
+    hasObservableSet: wrapRegistry || wrapRaw,
+    activeSessions: new Set<ObservedWriteSession>(),
+    queue: Promise.resolve(),
+    syncedWithDurable: false,
+    latestSettingsModel: settingsModel,
+    latestRawSettings: rawSettings,
+    lastDurableRaw: undefined,
+    lastDurableProviders: [],
+    lastDurableDefaultProvider: undefined,
+    lastDurableCompleterProvider: undefined,
+    lastDurableModelsById: new Map<string, string | undefined>(),
+    trackedObjectsById: new Map<string, Set<LocalModelProviderConfigLike>>(),
+    enqueue<T>(fn: () => Promise<T>): Promise<T> {
+      const next = controller.queue.catch(() => {}).then(fn);
+      controller.queue = next.then(
+        () => undefined,
+        () => undefined,
+      );
+      return next;
+    },
+    quiesceAndCheckpoint: async () => {},
+    drainQueuedWrites: async () => {},
+    rollback: async () => {},
+  };
 
   const readRawText = (): string | undefined => {
-    if (typeof rawSettings?.plugin?.raw === "string") return rawSettings.plugin.raw;
+    const rs = controller.latestRawSettings;
+    if (typeof rs?.plugin?.raw === "string") return rs.plugin.raw;
     if (pluginId && typeof registry?.plugins?.[pluginId]?.raw === "string") {
       return registry.plugins[pluginId].raw;
     }
@@ -937,20 +1011,14 @@ function beginObservedSettingsWrites(
   };
 
   const writeRawText = (raw: string): void => {
-    if (rawSettings?.plugin && typeof rawSettings.plugin === "object") {
-      rawSettings.plugin.raw = raw;
+    const rs = controller.latestRawSettings;
+    if (rs?.plugin && typeof rs.plugin === "object") {
+      rs.plugin.raw = raw;
     }
     if (pluginId && registry?.plugins?.[pluginId]) {
       registry.plugins[pluginId].raw = raw;
     }
   };
-
-  let lastDurableRaw: string | undefined;
-  let lastDurableProviders: LocalModelProviderConfigLike[] = [];
-  let lastDurableDefaultProvider: string | undefined;
-  let lastDurableCompleterProvider: string | undefined;
-  const lastDurableModelsById = new Map<string, string | undefined>();
-  const trackedObjectsById = new Map<string, Set<LocalModelProviderConfigLike>>();
 
   const trackProviderList = (
     list: ReadonlyArray<LocalModelProviderConfigLike> | undefined,
@@ -960,113 +1028,211 @@ function beginObservedSettingsWrites(
     for (const p of list) {
       if (!p || typeof p.id !== "string" || !p.id) continue;
       if (updateModels) {
-        lastDurableModelsById.set(p.id, p.model);
+        controller.lastDurableModelsById.set(p.id, p.model);
       }
-      let bucket = trackedObjectsById.get(p.id);
+      let bucket = controller.trackedObjectsById.get(p.id);
       if (!bucket) {
         bucket = new Set<LocalModelProviderConfigLike>();
-        trackedObjectsById.set(p.id, bucket);
+        controller.trackedObjectsById.set(p.id, bucket);
       }
       bucket.add(p);
     }
   };
 
-  const captureDurableSnapshot = (): void => {
+  const captureDurableSnapshot = (
+    model: LocalModelSettingsModelLike,
+    updatedKey?: string,
+  ): void => {
+    const rs = (model._settings as ObservableRawSettings | null | undefined) ?? controller.latestRawSettings;
     const raw = readRawText();
     if (typeof raw === "string") {
-      lastDurableRaw = raw;
+      controller.lastDurableRaw = raw;
     }
-    const compositeProviders = Array.isArray(rawSettings?.composite?.providers)
-      ? (rawSettings.composite.providers as ReadonlyArray<LocalModelProviderConfigLike>)
-      : undefined;
-    const modelProviders = getSettingsProviders(settingsModel);
-    const sourceProviders = compositeProviders ?? modelProviders;
-    lastDurableProviders = sourceProviders.map(cloneProviderEntry);
-    lastDurableDefaultProvider =
-      typeof rawSettings?.composite?.defaultProvider === "string"
-        ? rawSettings.composite.defaultProvider
-        : settingsModel.config?.defaultProvider;
-    lastDurableCompleterProvider =
-      typeof rawSettings?.composite?.activeCompleterProvider === "string"
-        ? rawSettings.composite.activeCompleterProvider
-        : settingsModel.config?.activeCompleterProvider;
-    lastDurableModelsById.clear();
-    trackProviderList(modelProviders, true);
-    if (compositeProviders) {
-      trackProviderList(compositeProviders, true);
+    const captureAll = !updatedKey || updatedKey === "__upload__";
+    if (captureAll || updatedKey === "providers") {
+      const compositeProviders = Array.isArray(rs?.composite?.providers)
+        ? (rs.composite.providers as ReadonlyArray<LocalModelProviderConfigLike>)
+        : undefined;
+      const modelProviders = getSettingsProviders(model);
+      const sourceProviders = compositeProviders ?? modelProviders;
+      controller.lastDurableProviders = sourceProviders.map(cloneProviderEntry);
+      controller.lastDurableModelsById.clear();
+      trackProviderList(modelProviders, true);
+      if (compositeProviders) {
+        trackProviderList(compositeProviders, true);
+      }
+    }
+    if (captureAll || updatedKey === "defaultProvider") {
+      controller.lastDurableDefaultProvider =
+        typeof rs?.composite?.defaultProvider === "string"
+          ? rs.composite.defaultProvider
+          : model.config?.defaultProvider;
+    }
+    if (captureAll || updatedKey === "activeCompleterProvider") {
+      controller.lastDurableCompleterProvider =
+        typeof rs?.composite?.activeCompleterProvider === "string"
+          ? rs.composite.activeCompleterProvider
+          : model.config?.activeCompleterProvider;
     }
   };
 
-  captureDurableSnapshot();
+  captureDurableSnapshot(settingsModel);
 
-  const runObservedWrite = (key: string, invoke: () => Promise<void>): Promise<void> =>
-    enqueueSerializedSettingsOp(queueKey, async () => {
-      if (saveFailures.length > 0 && OBSERVED_LOCAL_SETTINGS_KEYS.has(key)) {
+  const runSerializedWrite = (
+    key: string,
+    value: unknown,
+    invoke: () => Promise<void>,
+  ): Promise<void> => {
+    // Capture at invocation time whether any active session has ALREADY failed for this dependent key.
+    // Independent writes queued BEFORE a failure (e.g. concurrent `setActiveProvider` or `toolsEnabled`)
+    // are NOT aborted; post-failure dependent follow-ups (e.g. Jupyternaut `addProvider`'s second
+    // `_saveSetting('defaultProvider', newId)` after `providers` already rejected) ARE aborted.
+    let failedSessionAtCall: ObservedWriteSession | undefined;
+    for (const session of controller.activeSessions) {
+      if (session.saveFailures.length > 0 && session.dependentKeys.has(key)) {
+        failedSessionAtCall = session;
+        break;
+      }
+    }
+
+    return controller.enqueue(async () => {
+      if (failedSessionAtCall && controller.activeSessions.has(failedSessionAtCall)) {
         throw new Error(
-          `Aborted subsequent Jupyternaut setting write "${key}" after earlier save failure on "${saveFailures[0].key}".`,
+          `Aborted subsequent Jupyternaut setting write "${key}" after earlier save failure on "${failedSessionAtCall.saveFailures[0].key}".`,
         );
       }
+      // Also guard against persisting a dangling default/completer provider ID whose creation failed.
+      if (
+        (key === "defaultProvider" || key === "activeCompleterProvider") &&
+        typeof value === "string" &&
+        value.length > 0 &&
+        !controller.lastDurableProviders.some((p) => p?.id === value)
+      ) {
+        for (const session of controller.activeSessions) {
+          if (session.saveFailures.some((f) => f.key === "providers")) {
+            throw new Error(
+              `Aborted dangling "${key}" write for unpersisted provider "${value}" after providers save failure.`,
+            );
+          }
+        }
+      }
+
       try {
         await invoke();
-        captureDurableSnapshot();
+        captureDurableSnapshot(controller.latestSettingsModel, key);
       } catch (err) {
-        if (typeof lastDurableRaw === "string") {
+        if (typeof controller.lastDurableRaw === "string") {
           try {
-            writeRawText(lastDurableRaw);
+            writeRawText(controller.lastDurableRaw);
           } catch {}
         }
-        if (OBSERVED_LOCAL_SETTINGS_KEYS.has(key)) {
-          saveFailures.push({
-            key,
-            message: err instanceof Error ? err.message : String(err),
-          });
+        const msg = err instanceof Error ? err.message : String(err);
+        for (const session of controller.activeSessions) {
+          if (session.dependentKeys.has(key)) {
+            session.saveFailures.push({ key, message: msg });
+          }
         }
         throw err;
       }
     });
+  };
 
-  if (wrapRegistrySet && origRegistrySet && registry && pluginId) {
+  if (wrapRegistry && registry && pluginId) {
+    const origSet = registry.set!;
     registry.set = (targetPlugin: string, key: string, value: unknown) => {
       if (targetPlugin !== pluginId) {
-        return origRegistrySet.call(registry, targetPlugin, key, value);
+        return origSet.call(registry, targetPlugin, key, value);
       }
-      return runObservedWrite(key, () => origRegistrySet.call(registry, targetPlugin, key, value));
+      return runSerializedWrite(key, value, () => origSet.call(registry, targetPlugin, key, value));
     };
-    if (origRegistryRemove) {
+    if (typeof registry.remove === "function") {
+      const origRemove = registry.remove;
       registry.remove = (targetPlugin: string, key: string) => {
         if (targetPlugin !== pluginId) {
-          return origRegistryRemove.call(registry, targetPlugin, key);
+          return origRemove.call(registry, targetPlugin, key);
         }
-        return runObservedWrite(key, () => origRegistryRemove.call(registry, targetPlugin, key));
+        return runSerializedWrite(key, undefined, () => origRemove.call(registry, targetPlugin, key));
       };
     }
-  } else if (wrapRawSet && origRawSet && rawSettings) {
-    rawSettings.set = (key: string, value: unknown) =>
-      runObservedWrite(key, () => origRawSet.call(rawSettings, key, value));
-    if (origRawRemove) {
-      rawSettings.remove = (key: string) =>
-        runObservedWrite(key, () => origRawRemove.call(rawSettings, key));
+    if (typeof registry.upload === "function") {
+      const origUpload = registry.upload;
+      registry.upload = (targetPlugin: string, raw: string) => {
+        if (targetPlugin !== pluginId) {
+          return origUpload.call(registry, targetPlugin, raw);
+        }
+        return runSerializedWrite("__upload__", raw, () => origUpload.call(registry, targetPlugin, raw));
+      };
     }
+    REGISTRY_CONTROLLERS.get(registry)!.set(pluginId, controller);
+  } else if (wrapRaw && rawSettings) {
+    const origSet = rawSettings.set!;
+    rawSettings.set = (key: string, value: unknown) =>
+      runSerializedWrite(key, value, () => origSet.call(rawSettings, key, value));
+    if (typeof rawSettings.remove === "function") {
+      const origRemove = rawSettings.remove;
+      rawSettings.remove = (key: string) =>
+        runSerializedWrite(key, undefined, () => origRemove.call(rawSettings, key));
+    }
+    RAW_SETTINGS_CONTROLLERS.set(rawSettings, controller);
   }
 
-  let restored = false;
-  const restoreSet = (): void => {
-    if (restored) return;
-    restored = true;
-    if (wrapRegistrySet && origRegistrySet && registry) {
-      registry.set = origRegistrySet;
-      if (origRegistryRemove) registry.remove = origRegistryRemove;
-    } else if (wrapRawSet && origRawSet && rawSettings) {
-      rawSettings.set = origRawSet;
-      if (origRawRemove) rawSettings.remove = origRawRemove;
+  controller.quiesceAndCheckpoint = async (model: LocalModelSettingsModelLike): Promise<void> => {
+    controller.latestSettingsModel = model;
+    controller.latestRawSettings = model._settings as ObservableRawSettings | null | undefined;
+    await controller.enqueue(async () => {
+      let preExistingRejected = false;
+      if (pluginId && registry?._saveQueue) {
+        while (true) {
+          const pendingReg = registry._saveQueue.get(pluginId);
+          if (!pendingReg) break;
+          try {
+            await pendingReg;
+          } catch {
+            preExistingRejected = true;
+          }
+          if (registry._saveQueue.get(pluginId) === pendingReg) break;
+        }
+      }
+      if (
+        (preExistingRejected || !controller.syncedWithDurable) &&
+        pluginId &&
+        registry &&
+        typeof registry.reload === "function"
+      ) {
+        try {
+          const reloaded = await registry.reload(pluginId);
+          if (reloaded && typeof (reloaded as { dispose?: unknown }).dispose === "function") {
+            (reloaded as { dispose: () => void }).dispose();
+          }
+          controller.syncedWithDurable = true;
+        } catch {}
+      }
+      captureDurableSnapshot(model);
+    });
+  };
+
+  controller.drainQueuedWrites = async (): Promise<void> => {
+    while (true) {
+      const q = controller.queue;
+      const pendingReg = pluginId ? registry?._saveQueue?.get(pluginId) : undefined;
+      await q.catch(() => {});
+      if (pendingReg) {
+        await pendingReg.catch(() => {});
+      }
+      const nextPendingReg = pluginId ? registry?._saveQueue?.get(pluginId) : undefined;
+      if (controller.queue === q && (!nextPendingReg || nextPendingReg === pendingReg)) {
+        break;
+      }
     }
   };
 
-  const rollback = async (): Promise<void> => {
-    await enqueueSerializedSettingsOp(queueKey, async () => {
-      if (typeof lastDurableRaw === "string") {
+  controller.rollback = async (model: LocalModelSettingsModelLike): Promise<void> => {
+    controller.latestSettingsModel = model;
+    controller.latestRawSettings = model._settings as ObservableRawSettings | null | undefined;
+    await controller.enqueue(async () => {
+      if (typeof controller.lastDurableRaw === "string") {
         try {
-          writeRawText(lastDurableRaw);
+          writeRawText(controller.lastDurableRaw);
         } catch {}
       }
       if (pluginId && registry && typeof registry.reload === "function") {
@@ -1075,82 +1241,57 @@ function beginObservedSettingsWrites(
           if (reloaded && typeof (reloaded as { dispose?: unknown }).dispose === "function") {
             (reloaded as { dispose: () => void }).dispose();
           }
+          captureDurableSnapshot(model);
           return;
         } catch {
           // Fall through to full durable-checkpoint restoration if reload also fails.
         }
       }
 
-      const restoreProvidersInPlace = (
-        arr: LocalModelProviderConfigLike[],
-        durable: ReadonlyArray<LocalModelProviderConfigLike>,
-      ): void => {
-        const existingById = new Map<string, LocalModelProviderConfigLike>();
-        for (const item of arr) {
-          if (item && typeof item.id === "string" && item.id) {
-            existingById.set(item.id, item);
-          }
-        }
-        const rebuilt = durable.map((entry) => {
-          const cloned = cloneProviderEntry(entry);
-          const existing = entry.id ? existingById.get(entry.id) : undefined;
-          if (existing) {
-            for (const k of Object.keys(existing)) {
-              if (!(k in cloned)) delete existing[k];
-            }
-            Object.assign(existing, cloned);
-            return existing;
-          }
-          return cloned;
-        });
-        arr.splice(0, arr.length, ...rebuilt);
-      };
-
-      // Restore provider array membership and scalar fields on both composite and model config.
-      const composite = rawSettings?.composite;
+      const rs = model._settings as ObservableRawSettings | null | undefined;
+      const composite = rs?.composite;
       if (composite && typeof composite === "object") {
         if (Array.isArray(composite.providers)) {
           restoreProvidersInPlace(
             composite.providers as LocalModelProviderConfigLike[],
-            lastDurableProviders,
+            controller.lastDurableProviders,
           );
         } else {
-          composite.providers = lastDurableProviders.map(cloneProviderEntry);
+          composite.providers = controller.lastDurableProviders.map(cloneProviderEntry);
         }
-        if (lastDurableDefaultProvider !== undefined) {
-          composite.defaultProvider = lastDurableDefaultProvider;
+        if (controller.lastDurableDefaultProvider !== undefined) {
+          composite.defaultProvider = controller.lastDurableDefaultProvider;
         }
-        if ("activeCompleterProvider" in composite || lastDurableCompleterProvider !== undefined) {
-          composite.activeCompleterProvider = lastDurableCompleterProvider;
+        if ("activeCompleterProvider" in composite || controller.lastDurableCompleterProvider !== undefined) {
+          composite.activeCompleterProvider = controller.lastDurableCompleterProvider;
         }
       }
 
-      const internalCfg = (settingsModel as { _config?: Record<string, unknown> })._config;
+      const internalCfg = (model as { _config?: Record<string, unknown> })._config;
       const mutableCfg =
         internalCfg && typeof internalCfg === "object"
           ? internalCfg
-          : (settingsModel.config as Record<string, unknown> | undefined);
+          : (model.config as Record<string, unknown> | undefined);
       if (mutableCfg && typeof mutableCfg === "object") {
         if (Array.isArray(mutableCfg.providers)) {
           if (!composite || mutableCfg.providers !== composite.providers) {
             restoreProvidersInPlace(
               mutableCfg.providers as LocalModelProviderConfigLike[],
-              lastDurableProviders,
+              controller.lastDurableProviders,
             );
           }
         }
-        if (lastDurableDefaultProvider !== undefined) {
-          mutableCfg.defaultProvider = lastDurableDefaultProvider;
+        if (controller.lastDurableDefaultProvider !== undefined) {
+          mutableCfg.defaultProvider = controller.lastDurableDefaultProvider;
         }
-        if ("activeCompleterProvider" in mutableCfg || lastDurableCompleterProvider !== undefined) {
-          mutableCfg.activeCompleterProvider = lastDurableCompleterProvider;
+        if ("activeCompleterProvider" in mutableCfg || controller.lastDurableCompleterProvider !== undefined) {
+          mutableCfg.activeCompleterProvider = controller.lastDurableCompleterProvider;
         }
       }
 
-      // Also restore `.model` on any previously observed provider object references.
-      for (const [id, objs] of trackedObjectsById.entries()) {
-        if (!lastDurableModelsById.has(id)) continue;
-        const prevModel = lastDurableModelsById.get(id);
+      for (const [id, objs] of controller.trackedObjectsById.entries()) {
+        if (!controller.lastDurableModelsById.has(id)) continue;
+        const prevModel = controller.lastDurableModelsById.get(id);
         for (const obj of objs) {
           try {
             obj.model = prevModel;
@@ -1158,22 +1299,47 @@ function beginObservedSettingsWrites(
         }
       }
 
-      const loadFromSettings = (settingsModel as { _loadFromSettings?: () => void })._loadFromSettings;
+      const loadFromSettings = (model as { _loadFromSettings?: () => void })._loadFromSettings;
       if (typeof loadFromSettings === "function") {
         try {
-          loadFromSettings.call(settingsModel);
+          loadFromSettings.call(model);
         } catch {}
       }
     });
   };
 
+  return controller;
+}
+
+function beginObservedSettingsWrites(
+  settingsModel: LocalModelSettingsModelLike,
+  dependentKeys: ReadonlySet<string>,
+): ObservedSettingsWrites {
+  const controller = ensurePluginSettingsController(settingsModel);
+  const session: ObservedWriteSession = {
+    dependentKeys,
+    saveFailures: [],
+  };
+  controller.activeSessions.add(session);
+
   return {
-    hasObservableSet,
-    saveFailures,
-    restoreSet,
-    rollback,
+    hasObservableSet: controller.hasObservableSet,
+    saveFailures: session.saveFailures,
+    quiesceAndCheckpoint: () => controller.quiesceAndCheckpoint(settingsModel),
+    drainQueuedWrites: () => controller.drainQueuedWrites(),
+    rollback: () => controller.rollback(settingsModel),
+    finish: () => {
+      controller.activeSessions.delete(session);
+    },
   };
 }
+
+const SYNC_DEPENDENT_SETTINGS_KEYS = new Set(["providers"]);
+const ACTIVATION_DEPENDENT_SETTINGS_KEYS = new Set([
+  "providers",
+  "defaultProvider",
+  "activeCompleterProvider",
+]);
 
 /**
  * Syncs an active browser-local model switch into Jupyternaut's `IAISettingsModel`
@@ -1186,18 +1352,20 @@ export async function syncActiveLocalModelToSettings(
   nextModelId: string,
 ): Promise<number> {
   if (!settingsModel || typeof settingsModel.updateProvider !== "function") return 0;
-  const list = getSettingsProviders(settingsModel);
-  const targetIds = list
-    .filter(
-      (p): p is LocalModelProviderConfigLike & { id: string } =>
-        Boolean(p?.provider === BROWSER_LOCAL_PROVIDER_ID && p.id && p.model !== nextModelId),
-    )
-    .map((p) => p.id);
-  if (targetIds.length === 0) return 0;
 
-  const observed = beginObservedSettingsWrites(settingsModel);
+  const observed = beginObservedSettingsWrites(settingsModel, SYNC_DEPENDENT_SETTINGS_KEYS);
   let updated = 0;
   try {
+    await observed.quiesceAndCheckpoint();
+    const list = getSettingsProviders(settingsModel);
+    const targetIds = list
+      .filter(
+        (p): p is LocalModelProviderConfigLike & { id: string } =>
+          Boolean(p?.provider === BROWSER_LOCAL_PROVIDER_ID && p.id && p.model !== nextModelId),
+      )
+      .map((p) => p.id);
+    if (targetIds.length === 0) return 0;
+
     for (const id of targetIds) {
       const current = getSettingsProviders(settingsModel).find((p) => p?.id === id);
       if (!current || current.provider !== BROWSER_LOCAL_PROVIDER_ID || current.model === nextModelId) {
@@ -1216,7 +1384,7 @@ export async function syncActiveLocalModelToSettings(
     }
     return updated;
   } finally {
-    observed.restoreSet();
+    observed.finish();
   }
 }
 
@@ -1492,9 +1660,10 @@ export async function activateBrowserLocalInSettings(
   const barrierHandle = beginZeroEgressActivationBarrier(settingsModel, runtime);
   const assertActivationChatAllowed = barrierHandle.assertChatAllowed;
 
-  const observed = beginObservedSettingsWrites(settingsModel);
+  const observed = beginObservedSettingsWrites(settingsModel, ACTIVATION_DEPENDENT_SETTINGS_KEYS);
 
   try {
+    await observed.quiesceAndCheckpoint();
     const list = getSettingsProviders(settingsModel);
     const localProviders = list.filter(
       (p): p is LocalModelProviderConfigLike & { id: string } =>
@@ -1580,7 +1749,7 @@ export async function activateBrowserLocalInSettings(
         `Failed to persist Jupyternaut setting "${first.key}" to durable storage: ${first.message}`,
       );
     }
-    observed.restoreSet();
+    await observed.drainQueuedWrites();
 
     // Verify effective AND persisted settings (catches swallowed _saveSetting failures and reverts).
     const postList = getSettingsProviders(settingsModel);
@@ -1692,6 +1861,9 @@ export async function activateBrowserLocalInSettings(
     if (runtime?.hasUntrackedManagers?.()) {
       unswitchedChatCount += 1;
     }
+
+    // Drain any accepted writes queued during manager convergence BEFORE final verification & barrier release.
+    await observed.drainQueuedWrites();
 
     // Re-validate BOTH in-memory AND persisted settings immediately before returning so a
     // concurrent switch back to a remote provider, a different model, or missing persisted
@@ -1810,7 +1982,7 @@ export async function activateBrowserLocalInSettings(
       unswitchedChatCount,
     };
   } finally {
-    observed.restoreSet();
+    observed.finish();
     barrierHandle.release();
   }
 }

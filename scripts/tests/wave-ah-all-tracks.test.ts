@@ -2958,8 +2958,12 @@ test("Wave AH Round 10 regressions: descriptive aux EDF rejection, SettingRegist
     failOnSaveCall: 1,
   });
   await assert.rejects(() => syncActiveLocalModelToSettings(singleEnv.model, smol135Id), /Failed to persist/);
-  assert.equal(singleEnv.getReloadCalls(), 1, "Failed save must reload durable state from registry");
-  assert.equal(singleEnv.getDisposedReloads(), 1, "Temporary reloaded Settings handle must be disposed");
+  assert.ok(singleEnv.getReloadCalls() >= 1, "Failed save must reload durable state from registry");
+  assert.equal(
+    singleEnv.getDisposedReloads(),
+    singleEnv.getReloadCalls(),
+    "Every temporary reloaded Settings handle must be disposed",
+  );
   assert.equal((JSON.parse(singleEnv.rawSettings.plugin.raw).providers as Array<{ model: string }>)[0].model, qwenId);
   // Now save an unrelated setting (`toolsEnabled = false`): the failed SmolLM2-135M model MUST NOT resurface!
   await singleEnv.rawSettings.set("toolsEnabled", false);
@@ -3500,4 +3504,259 @@ test("Wave AH Round 11 regressions: first-provider abort on save failure, serial
     registerLocalAiSettingsActivator(null, null, null);
     setActiveBrowserLocalModelId(qwenId);
   }
+});
+
+test("Wave AH Round 12 regressions: quiesce pre-existing SettingRegistry saves, preserve independent setActiveProvider across failed sync, drain queued remote switches before activation returns, and non-deadlocking overlapping observers", async () => {
+  const [qwenId, smol360Id, smol135Id] = BROWSER_LOCAL_MODELS;
+  const pluginId = "@jupyter-ai/jupyternaut-lite:settings-model";
+
+  function createFullRegistryHarness(opts: {
+    initialProviders: LocalModelProviderConfigLike[];
+    defaultProvider: string;
+    onSave: (callNum: number, snapshotRaw: string) => Promise<void>;
+  }) {
+    let durableData: Record<string, unknown> = {
+      defaultProvider: opts.defaultProvider,
+      providers: structuredClone(opts.initialProviders),
+      toolsEnabled: true,
+    };
+    let saveCalls = 0;
+    const plugin = {
+      id: pluginId,
+      raw: JSON.stringify(durableData, null, 2),
+      data: {
+        composite: structuredClone(durableData),
+        user: structuredClone(durableData),
+      },
+    };
+    const plugins: Record<string, typeof plugin> = { [pluginId]: plugin };
+    const _saveQueue = new Map<string, Promise<unknown>>();
+
+    const _config: {
+      defaultProvider: string;
+      providers: LocalModelProviderConfigLike[];
+      toolsEnabled: boolean;
+    } = {
+      defaultProvider: opts.defaultProvider,
+      providers: plugin.data.composite.providers as LocalModelProviderConfigLike[],
+      toolsEnabled: true,
+    };
+
+    const _loadFromSettings = () => {
+      _config.defaultProvider = String(plugin.data.composite.defaultProvider ?? "");
+      _config.providers = plugin.data.composite.providers as LocalModelProviderConfigLike[];
+      _config.toolsEnabled = Boolean(plugin.data.composite.toolsEnabled);
+    };
+
+    const registry = {
+      plugins,
+      _saveQueue,
+      reload: async (id: string) => {
+        const fresh = structuredClone(durableData);
+        plugins[id].raw = JSON.stringify(fresh, null, 2);
+        plugins[id].data = { composite: fresh, user: structuredClone(fresh) };
+        _loadFromSettings();
+        return { dispose: () => {} };
+      },
+      set: (id: string, key: string, value: unknown): Promise<void> => {
+        const parsed = JSON.parse(plugins[id].raw) as Record<string, unknown>;
+        parsed[key] = structuredClone(value);
+        plugins[id].raw = JSON.stringify(parsed, null, 2);
+        const snapshot = plugins[id].raw;
+        const prev = _saveQueue.get(id) ?? Promise.resolve();
+        const queued: Promise<void> = prev
+          .catch(() => {})
+          .then(async () => {
+            saveCalls += 1;
+            await opts.onSave(saveCalls, snapshot);
+            durableData = JSON.parse(snapshot) as Record<string, unknown>;
+            const fresh = structuredClone(durableData);
+            plugins[id].raw = JSON.stringify(fresh, null, 2);
+            plugins[id].data = { composite: fresh, user: structuredClone(fresh) };
+            _loadFromSettings();
+          });
+        _saveQueue.set(id, queued);
+        return queued.finally(() => {
+          if (_saveQueue.get(id) === queued) _saveQueue.delete(id);
+        });
+      },
+    };
+
+    const rawSettings = {
+      id: pluginId,
+      registry,
+      get plugin() {
+        return plugins[pluginId];
+      },
+      get composite() {
+        return plugins[pluginId].data.composite;
+      },
+      set: (key: string, value: unknown) => registry.set(pluginId, key, value),
+    };
+
+    const _saveSetting = async (key: string, value: unknown) => {
+      try {
+        await rawSettings.set(key, value);
+      } catch {
+        // Swallowed like Jupyternaut 0.22.0 `_saveSetting()`
+      }
+    };
+
+    const model: LocalModelSettingsModelLike & {
+      _config: typeof _config;
+      _loadFromSettings: () => void;
+    } = {
+      _config,
+      _loadFromSettings,
+      get config() {
+        return { ..._config };
+      },
+      get providers() {
+        return [..._config.providers];
+      },
+      _settings: rawSettings,
+      updateProvider: async (id, updates) => {
+        const target = _config.providers.find((p) => p?.id === id);
+        if (target) Object.assign(target, updates);
+        await _saveSetting("providers", _config.providers);
+      },
+      setActiveProvider: async (id) => {
+        if (_config.providers.some((p) => p?.id === id)) {
+          _config.defaultProvider = id;
+          await _saveSetting("defaultProvider", id);
+        }
+      },
+    };
+    return { model, rawSettings, getDurable: () => durableData };
+  }
+
+  // 1. P2 #1: Pre-existing paused toolsEnabled=false save rejects -> activation MUST NOT resurrect toolsEnabled=false
+  let enteredPre!: () => void;
+  const preEntered = new Promise<void>((r) => {
+    enteredPre = r;
+  });
+  let releasePre!: () => void;
+  const preGate = new Promise<void>((r) => {
+    releasePre = r;
+  });
+  const h1 = createFullRegistryHarness({
+    initialProviders: [
+      { id: "openai-1", name: "OpenAI", provider: "openai", model: "gpt-5" },
+      { id: "local-1", name: BROWSER_LOCAL_PROVIDER_NAME, provider: BROWSER_LOCAL_PROVIDER_ID, model: qwenId },
+    ],
+    defaultProvider: "openai-1",
+    onSave: async (callNum) => {
+      if (callNum === 1) {
+        enteredPre();
+        await preGate;
+        throw new Error("Pre-existing toolsEnabled write failed");
+      }
+    },
+  });
+  // Start toolsEnabled=false BEFORE activation installs the controller:
+  const preSave = h1.rawSettings.set("toolsEnabled", false);
+  await preEntered;
+  const act1 = activateBrowserLocalInSettings(h1.model, smol360Id);
+  releasePre();
+  await assert.rejects(() => preSave, /Pre-existing toolsEnabled write failed/);
+  await act1;
+  assert.equal(h1.getDurable().toolsEnabled, true, "Activation must not resurrect rejected pre-existing toolsEnabled=false");
+  assert.equal(h1.getDurable().defaultProvider, "local-1");
+  assert.equal((h1.getDurable().providers as LocalModelProviderConfigLike[]).find((p) => p.id === "local-1")?.model, smol360Id);
+
+  // 2. P2 #2: Remote default, pause model sync, independently call setActiveProvider("local-1"), reject sync -> local-1 stays active
+  let enteredSync2!: () => void;
+  const sync2Entered = new Promise<void>((r) => {
+    enteredSync2 = r;
+  });
+  let releaseSync2!: () => void;
+  const sync2Gate = new Promise<void>((r) => {
+    releaseSync2 = r;
+  });
+  const h2 = createFullRegistryHarness({
+    initialProviders: [
+      { id: "openai-1", name: "OpenAI", provider: "openai", model: "gpt-5" },
+      { id: "local-1", name: BROWSER_LOCAL_PROVIDER_NAME, provider: BROWSER_LOCAL_PROVIDER_ID, model: qwenId },
+    ],
+    defaultProvider: "openai-1",
+    onSave: async (callNum) => {
+      if (callNum === 1) {
+        enteredSync2();
+        await sync2Gate;
+        throw new Error("Paused model sync rejected");
+      }
+    },
+  });
+  const sync2 = syncActiveLocalModelToSettings(h2.model, smol135Id);
+  await sync2Entered;
+  const indepSelect = h2.model.setActiveProvider!("local-1");
+  releaseSync2();
+  await assert.rejects(() => sync2, /Failed to persist/);
+  await indepSelect;
+  assert.equal(h2.getDurable().defaultProvider, "local-1", "Independent setActiveProvider must persist local-1 after failed sync");
+  assert.equal(h2.model.config!.defaultProvider, "local-1", "Live config must keep independent local-1 selection");
+  assert.equal((h2.getDurable().providers as LocalModelProviderConfigLike[]).find((p) => p.id === "local-1")?.model, qwenId);
+
+  // 3. P2 #3: Pause activation default-provider save, queue remote selection, release activation while remote save paused -> activation waits and fails
+  let enteredAct3!: () => void;
+  const act3Entered = new Promise<void>((r) => {
+    enteredAct3 = r;
+  });
+  let releaseAct3!: () => void;
+  const act3Gate = new Promise<void>((r) => {
+    releaseAct3 = r;
+  });
+  let enteredRemote3!: () => void;
+  const remote3Entered = new Promise<void>((r) => {
+    enteredRemote3 = r;
+  });
+  let releaseRemote3!: () => void;
+  const remote3Gate = new Promise<void>((r) => {
+    releaseRemote3 = r;
+  });
+  const h3 = createFullRegistryHarness({
+    initialProviders: [
+      { id: "openai-1", name: "OpenAI", provider: "openai", model: "gpt-5" },
+      { id: "local-1", name: BROWSER_LOCAL_PROVIDER_NAME, provider: BROWSER_LOCAL_PROVIDER_ID, model: qwenId },
+    ],
+    defaultProvider: "openai-1",
+    onSave: async (callNum) => {
+      if (callNum === 2) {
+        enteredAct3();
+        await act3Gate;
+      } else if (callNum === 3) {
+        enteredRemote3();
+        await remote3Gate;
+      }
+    },
+  });
+  let act3Settled = false;
+  const act3 = activateBrowserLocalInSettings(h3.model, qwenId).finally(() => {
+    act3Settled = true;
+  });
+  await act3Entered;
+  const queuedRemote = h3.model.setActiveProvider!("openai-1");
+  releaseAct3();
+  await remote3Entered;
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(act3Settled, false, "Activation must drain queued remote switch before returning");
+  releaseRemote3();
+  await queuedRemote;
+  await assert.rejects(() => act3, /Failed to persist|changed away|Zero-egress/i);
+
+  // 4. Opus P3 #1 & Codex P3: Overlapping direct calls to sync and activate settle cleanly without deadlocking
+  const h4 = createFullRegistryHarness({
+    initialProviders: [
+      { id: "local-1", name: BROWSER_LOCAL_PROVIDER_NAME, provider: BROWSER_LOCAL_PROVIDER_ID, model: qwenId },
+    ],
+    defaultProvider: "local-1",
+    onSave: async () => {
+      await new Promise((r) => setTimeout(r, 5));
+    },
+  });
+  const settled = await Promise.allSettled([
+    syncActiveLocalModelToSettings(h4.model, smol360Id),
+    activateBrowserLocalInSettings(h4.model, smol135Id),
+  ]);
+  assert.equal(settled.length, 2, "Overlapping direct sync and activate must settle without deadlocking");
 });
