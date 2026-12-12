@@ -48,6 +48,8 @@ export function getLocalModelMemoryWarning(modelId: string, deviceMemoryGb?: num
 
 const ACTIVE_LOCAL_MODEL_STORAGE_KEY = "neurodesk.localAi.activeModel";
 let activeBrowserLocalModelId: string | undefined;
+let activeBrowserLocalModelEpoch = 0;
+let activeLocalActivationSeq = 0;
 const activeModelListeners = new Set<(modelId: string) => void>();
 
 export function getActiveBrowserLocalModelId(): string {
@@ -72,6 +74,7 @@ export function setActiveBrowserLocalModelId(modelId: string): string {
     throw new Error(`Unsupported local AI model: ${modelId}`);
   }
   activeBrowserLocalModelId = clean;
+  activeBrowserLocalModelEpoch += 1;
   try {
     if (typeof localStorage !== "undefined") {
       localStorage.setItem(ACTIVE_LOCAL_MODEL_STORAGE_KEY, clean);
@@ -853,9 +856,12 @@ interface ObservableRawSettings {
   plugin?: { id?: string; raw?: string } | null;
   registry?: {
     reload?: (pluginId: string) => Promise<unknown>;
+    set?: (pluginId: string, key: string, value: unknown) => Promise<void>;
+    remove?: (pluginId: string, key: string) => Promise<void>;
     plugins?: Record<string, { raw?: string }>;
   } | null;
   set?: (key: string, value: unknown) => Promise<void>;
+  remove?: (key: string) => Promise<void>;
 }
 
 interface ObservedSettingsWrites {
@@ -865,29 +871,67 @@ interface ObservedSettingsWrites {
   rollback: () => Promise<void>;
 }
 
+const SETTINGS_WRITE_QUEUES = new WeakMap<object, Promise<void>>();
+const OBSERVED_LOCAL_SETTINGS_KEYS = new Set([
+  "providers",
+  "defaultProvider",
+  "activeCompleterProvider",
+]);
+
+function enqueueSerializedSettingsOp<T>(queueKey: object, fn: () => Promise<T>): Promise<T> {
+  const prev = SETTINGS_WRITE_QUEUES.get(queueKey) ?? Promise.resolve();
+  const next = prev.catch(() => {}).then(fn);
+  SETTINGS_WRITE_QUEUES.set(
+    queueKey,
+    next.then(
+      () => undefined,
+      () => undefined,
+    ),
+  );
+  return next;
+}
+
+function cloneProviderEntry(p: LocalModelProviderConfigLike): LocalModelProviderConfigLike {
+  try {
+    return structuredClone(p);
+  } catch {
+    return { ...p };
+  }
+}
+
 /**
- * Observes `settingsModel._settings.set` across Jupyternaut 0.22.0 writes.
- * Jupyternaut shallow-copies `_settings.composite` into `_config`, mutates provider objects
- * in place, and catches/swallows `_settings.set` rejections in `_saveSetting()`. Meanwhile,
- * JupyterLab's `SettingRegistry.set()` mutates `plugins[id].raw` BEFORE awaiting `connector.save()`,
- * leaving dirty `raw` state behind on failure that a later unrelated save (e.g. `toolsEnabled`)
- * would otherwise persist. This observer tracks durable checkpoints after each successful write,
- * immediately reverts `plugins[id].raw` on rejection, and restores from `registry.reload(id)`
- * (or the latest durable snapshot by provider ID) on rollback.
+ * Observes and serializes JupyterLab `SettingRegistry` writes across Jupyternaut 0.22.0 mutations:
+ * 1. Serializes overlapping writes for the settings plugin BEFORE `SettingRegistry.set()` captures
+ *    its `plugins[id].raw` snapshot, preventing a concurrent unrelated save (e.g. `toolsEnabled`)
+ *    from resurrecting a rejected model write.
+ * 2. Aborts subsequent dependent activation/sync writes (`providers`, `defaultProvider`,
+ *    `activeCompleterProvider`) immediately once an earlier save fails, preventing Jupyternaut's
+ *    two-write `addProvider()` from persisting a dangling `defaultProvider` after `providers` fails.
+ * 3. Reverts `plugins[id].raw` synchronously on failure and restores full durable state via
+ *    `registry.reload(id)` or deep provider-list/config checkpoint fallback if reload also fails.
  */
 function beginObservedSettingsWrites(
   settingsModel: LocalModelSettingsModelLike,
 ): ObservedSettingsWrites {
   const rawSettings = settingsModel._settings as ObservableRawSettings | null | undefined;
-  const hasObservableSet = Boolean(rawSettings && typeof rawSettings.set === "function");
-  const origSet = hasObservableSet ? rawSettings!.set : undefined;
+  const pluginId = rawSettings?.id ?? rawSettings?.plugin?.id;
+  const registry = rawSettings?.registry ?? null;
+  const wrapRegistrySet = Boolean(pluginId && registry && typeof registry.set === "function");
+  const wrapRawSet = !wrapRegistrySet && Boolean(rawSettings && typeof rawSettings.set === "function");
+  const hasObservableSet = wrapRegistrySet || wrapRawSet;
+  const origRegistrySet = wrapRegistrySet ? registry!.set : undefined;
+  const origRegistryRemove =
+    wrapRegistrySet && typeof registry?.remove === "function" ? registry.remove : undefined;
+  const origRawSet = wrapRawSet ? rawSettings!.set : undefined;
+  const origRawRemove =
+    wrapRawSet && typeof rawSettings?.remove === "function" ? rawSettings.remove : undefined;
+  const queueKey: object = (registry ?? rawSettings ?? settingsModel) as object;
   const saveFailures: Array<{ key: string; message: string }> = [];
 
   const readRawText = (): string | undefined => {
     if (typeof rawSettings?.plugin?.raw === "string") return rawSettings.plugin.raw;
-    const id = rawSettings?.id;
-    if (id && typeof rawSettings?.registry?.plugins?.[id]?.raw === "string") {
-      return rawSettings.registry.plugins[id].raw;
+    if (pluginId && typeof registry?.plugins?.[pluginId]?.raw === "string") {
+      return registry.plugins[pluginId].raw;
     }
     return undefined;
   };
@@ -896,13 +940,15 @@ function beginObservedSettingsWrites(
     if (rawSettings?.plugin && typeof rawSettings.plugin === "object") {
       rawSettings.plugin.raw = raw;
     }
-    const id = rawSettings?.id ?? rawSettings?.plugin?.id;
-    if (id && rawSettings?.registry?.plugins?.[id]) {
-      rawSettings.registry.plugins[id].raw = raw;
+    if (pluginId && registry?.plugins?.[pluginId]) {
+      registry.plugins[pluginId].raw = raw;
     }
   };
 
   let lastDurableRaw: string | undefined;
+  let lastDurableProviders: LocalModelProviderConfigLike[] = [];
+  let lastDurableDefaultProvider: string | undefined;
+  let lastDurableCompleterProvider: string | undefined;
   const lastDurableModelsById = new Map<string, string | undefined>();
   const trackedObjectsById = new Map<string, Set<LocalModelProviderConfigLike>>();
 
@@ -930,88 +976,195 @@ function beginObservedSettingsWrites(
     if (typeof raw === "string") {
       lastDurableRaw = raw;
     }
+    const compositeProviders = Array.isArray(rawSettings?.composite?.providers)
+      ? (rawSettings.composite.providers as ReadonlyArray<LocalModelProviderConfigLike>)
+      : undefined;
+    const modelProviders = getSettingsProviders(settingsModel);
+    const sourceProviders = compositeProviders ?? modelProviders;
+    lastDurableProviders = sourceProviders.map(cloneProviderEntry);
+    lastDurableDefaultProvider =
+      typeof rawSettings?.composite?.defaultProvider === "string"
+        ? rawSettings.composite.defaultProvider
+        : settingsModel.config?.defaultProvider;
+    lastDurableCompleterProvider =
+      typeof rawSettings?.composite?.activeCompleterProvider === "string"
+        ? rawSettings.composite.activeCompleterProvider
+        : settingsModel.config?.activeCompleterProvider;
     lastDurableModelsById.clear();
-    trackProviderList(getSettingsProviders(settingsModel), true);
-    if (Array.isArray(rawSettings?.composite?.providers)) {
-      trackProviderList(
-        rawSettings.composite.providers as ReadonlyArray<LocalModelProviderConfigLike>,
-        true,
-      );
+    trackProviderList(modelProviders, true);
+    if (compositeProviders) {
+      trackProviderList(compositeProviders, true);
     }
   };
 
   captureDurableSnapshot();
 
-  if (hasObservableSet && origSet && rawSettings) {
-    rawSettings.set = async (key: string, value: unknown) => {
+  const runObservedWrite = (key: string, invoke: () => Promise<void>): Promise<void> =>
+    enqueueSerializedSettingsOp(queueKey, async () => {
+      if (saveFailures.length > 0 && OBSERVED_LOCAL_SETTINGS_KEYS.has(key)) {
+        throw new Error(
+          `Aborted subsequent Jupyternaut setting write "${key}" after earlier save failure on "${saveFailures[0].key}".`,
+        );
+      }
       try {
-        const res = await origSet.call(rawSettings, key, value);
+        await invoke();
         captureDurableSnapshot();
-        return res;
       } catch (err) {
         if (typeof lastDurableRaw === "string") {
           try {
             writeRawText(lastDurableRaw);
           } catch {}
         }
-        saveFailures.push({
-          key,
-          message: err instanceof Error ? err.message : String(err),
-        });
+        if (OBSERVED_LOCAL_SETTINGS_KEYS.has(key)) {
+          saveFailures.push({
+            key,
+            message: err instanceof Error ? err.message : String(err),
+          });
+        }
         throw err;
       }
+    });
+
+  if (wrapRegistrySet && origRegistrySet && registry && pluginId) {
+    registry.set = (targetPlugin: string, key: string, value: unknown) => {
+      if (targetPlugin !== pluginId) {
+        return origRegistrySet.call(registry, targetPlugin, key, value);
+      }
+      return runObservedWrite(key, () => origRegistrySet.call(registry, targetPlugin, key, value));
     };
+    if (origRegistryRemove) {
+      registry.remove = (targetPlugin: string, key: string) => {
+        if (targetPlugin !== pluginId) {
+          return origRegistryRemove.call(registry, targetPlugin, key);
+        }
+        return runObservedWrite(key, () => origRegistryRemove.call(registry, targetPlugin, key));
+      };
+    }
+  } else if (wrapRawSet && origRawSet && rawSettings) {
+    rawSettings.set = (key: string, value: unknown) =>
+      runObservedWrite(key, () => origRawSet.call(rawSettings, key, value));
+    if (origRawRemove) {
+      rawSettings.remove = (key: string) =>
+        runObservedWrite(key, () => origRawRemove.call(rawSettings, key));
+    }
   }
 
   let restored = false;
   const restoreSet = (): void => {
     if (restored) return;
     restored = true;
-    if (hasObservableSet && origSet && rawSettings) {
-      rawSettings.set = origSet;
+    if (wrapRegistrySet && origRegistrySet && registry) {
+      registry.set = origRegistrySet;
+      if (origRegistryRemove) registry.remove = origRegistryRemove;
+    } else if (wrapRawSet && origRawSet && rawSettings) {
+      rawSettings.set = origRawSet;
+      if (origRawRemove) rawSettings.remove = origRawRemove;
     }
   };
 
   const rollback = async (): Promise<void> => {
-    if (typeof lastDurableRaw === "string") {
-      try {
-        writeRawText(lastDurableRaw);
-      } catch {}
-    }
-    const pluginId = rawSettings?.id ?? rawSettings?.plugin?.id;
-    if (pluginId && rawSettings?.registry && typeof rawSettings.registry.reload === "function") {
-      try {
-        const reloaded = await rawSettings.registry.reload(pluginId);
-        if (reloaded && typeof (reloaded as { dispose?: unknown }).dispose === "function") {
-          (reloaded as { dispose: () => void }).dispose();
-        }
-        return;
-      } catch {
-        // Fall through to snapshot-based restoration if durable reload also fails.
-      }
-    }
-    trackProviderList(getSettingsProviders(settingsModel), false);
-    if (Array.isArray(rawSettings?.composite?.providers)) {
-      trackProviderList(
-        rawSettings.composite.providers as ReadonlyArray<LocalModelProviderConfigLike>,
-        false,
-      );
-    }
-    for (const [id, objs] of trackedObjectsById.entries()) {
-      if (!lastDurableModelsById.has(id)) continue;
-      const prevModel = lastDurableModelsById.get(id);
-      for (const obj of objs) {
+    await enqueueSerializedSettingsOp(queueKey, async () => {
+      if (typeof lastDurableRaw === "string") {
         try {
-          obj.model = prevModel;
+          writeRawText(lastDurableRaw);
         } catch {}
       }
-    }
-    const loadFromSettings = (settingsModel as { _loadFromSettings?: () => void })._loadFromSettings;
-    if (typeof loadFromSettings === "function") {
-      try {
-        loadFromSettings.call(settingsModel);
-      } catch {}
-    }
+      if (pluginId && registry && typeof registry.reload === "function") {
+        try {
+          const reloaded = await registry.reload(pluginId);
+          if (reloaded && typeof (reloaded as { dispose?: unknown }).dispose === "function") {
+            (reloaded as { dispose: () => void }).dispose();
+          }
+          return;
+        } catch {
+          // Fall through to full durable-checkpoint restoration if reload also fails.
+        }
+      }
+
+      const restoreProvidersInPlace = (
+        arr: LocalModelProviderConfigLike[],
+        durable: ReadonlyArray<LocalModelProviderConfigLike>,
+      ): void => {
+        const existingById = new Map<string, LocalModelProviderConfigLike>();
+        for (const item of arr) {
+          if (item && typeof item.id === "string" && item.id) {
+            existingById.set(item.id, item);
+          }
+        }
+        const rebuilt = durable.map((entry) => {
+          const cloned = cloneProviderEntry(entry);
+          const existing = entry.id ? existingById.get(entry.id) : undefined;
+          if (existing) {
+            for (const k of Object.keys(existing)) {
+              if (!(k in cloned)) delete existing[k];
+            }
+            Object.assign(existing, cloned);
+            return existing;
+          }
+          return cloned;
+        });
+        arr.splice(0, arr.length, ...rebuilt);
+      };
+
+      // Restore provider array membership and scalar fields on both composite and model config.
+      const composite = rawSettings?.composite;
+      if (composite && typeof composite === "object") {
+        if (Array.isArray(composite.providers)) {
+          restoreProvidersInPlace(
+            composite.providers as LocalModelProviderConfigLike[],
+            lastDurableProviders,
+          );
+        } else {
+          composite.providers = lastDurableProviders.map(cloneProviderEntry);
+        }
+        if (lastDurableDefaultProvider !== undefined) {
+          composite.defaultProvider = lastDurableDefaultProvider;
+        }
+        if ("activeCompleterProvider" in composite || lastDurableCompleterProvider !== undefined) {
+          composite.activeCompleterProvider = lastDurableCompleterProvider;
+        }
+      }
+
+      const internalCfg = (settingsModel as { _config?: Record<string, unknown> })._config;
+      const mutableCfg =
+        internalCfg && typeof internalCfg === "object"
+          ? internalCfg
+          : (settingsModel.config as Record<string, unknown> | undefined);
+      if (mutableCfg && typeof mutableCfg === "object") {
+        if (Array.isArray(mutableCfg.providers)) {
+          if (!composite || mutableCfg.providers !== composite.providers) {
+            restoreProvidersInPlace(
+              mutableCfg.providers as LocalModelProviderConfigLike[],
+              lastDurableProviders,
+            );
+          }
+        }
+        if (lastDurableDefaultProvider !== undefined) {
+          mutableCfg.defaultProvider = lastDurableDefaultProvider;
+        }
+        if ("activeCompleterProvider" in mutableCfg || lastDurableCompleterProvider !== undefined) {
+          mutableCfg.activeCompleterProvider = lastDurableCompleterProvider;
+        }
+      }
+
+      // Also restore `.model` on any previously observed provider object references.
+      for (const [id, objs] of trackedObjectsById.entries()) {
+        if (!lastDurableModelsById.has(id)) continue;
+        const prevModel = lastDurableModelsById.get(id);
+        for (const obj of objs) {
+          try {
+            obj.model = prevModel;
+          } catch {}
+        }
+      }
+
+      const loadFromSettings = (settingsModel as { _loadFromSettings?: () => void })._loadFromSettings;
+      if (typeof loadFromSettings === "function") {
+        try {
+          loadFromSettings.call(settingsModel);
+        } catch {}
+      }
+    });
   };
 
   return {
@@ -1054,18 +1207,17 @@ export async function syncActiveLocalModelToSettings(
       if (observed.saveFailures.length > 0) break;
       updated += 1;
     }
+    if (observed.saveFailures.length > 0) {
+      await observed.rollback();
+      const first = observed.saveFailures[0];
+      throw new Error(
+        `Failed to persist Jupyternaut setting "${first.key}" to durable storage: ${first.message}`,
+      );
+    }
+    return updated;
   } finally {
     observed.restoreSet();
   }
-
-  if (observed.saveFailures.length > 0) {
-    await observed.rollback();
-    const first = observed.saveFailures[0];
-    throw new Error(
-      `Failed to persist Jupyternaut setting "${first.key}" to durable storage: ${first.message}`,
-    );
-  }
-  return updated;
 }
 
 export interface BrowserLocalModelSyncCoordinator {
@@ -1421,7 +1573,6 @@ export async function activateBrowserLocalInSettings(
       }
     }
 
-    observed.restoreSet();
     if (observed.saveFailures.length > 0) {
       await observed.rollback();
       const first = observed.saveFailures[0];
@@ -1429,6 +1580,7 @@ export async function activateBrowserLocalInSettings(
         `Failed to persist Jupyternaut setting "${first.key}" to durable storage: ${first.message}`,
       );
     }
+    observed.restoreSet();
 
     // Verify effective AND persisted settings (catches swallowed _saveSetting failures and reverts).
     const postList = getSettingsProviders(settingsModel);
@@ -1725,7 +1877,8 @@ export function getActiveLocalAiChatModelId(): string | null {
 
 /**
  * Activates Neurodesk Local with `modelId` as the active Jupyternaut AI chat provider in one click,
- * updating the selected local model preference only after durable settings persistence succeeds.
+ * updating the selected local model preference only after durable settings persistence succeeds
+ * and only if no newer model selection or activation superseded it while in flight.
  */
 export async function activateBrowserLocalChatModel(
   modelId: string = getActiveBrowserLocalModelId(),
@@ -1737,7 +1890,11 @@ export async function activateBrowserLocalChatModel(
   if (!registeredLocalAiActivator) {
     throw new Error("Jupyternaut AI chat settings are not loaded in this session.");
   }
+  const startEpoch = activeBrowserLocalModelEpoch;
+  const activationSeq = ++activeLocalActivationSeq;
   const res = await registeredLocalAiActivator(clean);
-  setActiveBrowserLocalModelId(res.modelId);
+  if (activeBrowserLocalModelEpoch === startEpoch && activationSeq === activeLocalActivationSeq) {
+    setActiveBrowserLocalModelId(res.modelId);
+  }
   return res;
 }

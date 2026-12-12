@@ -243,6 +243,7 @@ function renderReportBody(
       select.addEventListener("change", updateMemWarning);
       updateMemWarning();
 
+      let modelSelectionLocked = false;
       renderModelBadges = (cachedIds: readonly string[], runtimeCached = false) => {
         const cachedSet = new Set(cachedIds);
         const activeId = getActiveBrowserLocalModelId();
@@ -282,11 +283,12 @@ function renderReportBody(
           useBtn.type = "button";
           useBtn.dataset.testid = `jupyter-offline-use-${short}`;
           useBtn.textContent = isActive ? "Active" : "Use";
-          useBtn.disabled = isActive;
+          useBtn.disabled = isActive || modelSelectionLocked;
           useBtn.style.cssText = isActive
             ? "font-size:10px;padding:1px 5px;border-radius:4px;border:1px solid var(--jp-brand-color1);background:var(--jp-brand-color1);color:#fff;font-weight:600;"
             : "font-size:10px;padding:1px 5px;border-radius:4px;border:1px solid var(--jp-border-color2);background:var(--jp-layout-color1);color:var(--jp-ui-font-color1);cursor:pointer;";
           useBtn.addEventListener("click", () => {
+            if (modelSelectionLocked) return;
             setActiveBrowserLocalModelId(modelId);
             select.value = modelId;
             updateMemWarning();
@@ -376,11 +378,16 @@ function renderReportBody(
       activateBtn.addEventListener("click", () => {
         const modelId = select.value || getActiveBrowserLocalModelId();
         const short = modelId.split("/").pop() ?? modelId;
+        modelSelectionLocked = true;
+        select.disabled = true;
         setButtonsDisabled(true);
+        renderModelBadges?.(currentReport.localAiModelsCached ?? [], currentReport.localAiRuntimeCached === true);
         renderActiveChatStatus(`Activating Neurodesk Local (${short}) in Jupyternaut AI Chat…`);
         void activateBrowserLocalChatModel(modelId)
           .then((res) => {
-            select.value = res.modelId;
+            if (getActiveBrowserLocalModelId() === res.modelId) {
+              select.value = res.modelId;
+            }
             updateMemWarning();
             renderModelBadges?.(currentReport.localAiModelsCached ?? [], currentReport.localAiRuntimeCached === true);
             const fullyZeroEgress = !res.completerRemainsRemote && res.unswitchedChatCount === 0;
@@ -410,7 +417,12 @@ function renderReportBody(
             renderActiveChatStatus(`Activation failed: ${errorMessage(err)}`);
           })
           .finally(() => {
+            modelSelectionLocked = false;
+            select.disabled = false;
             setButtonsDisabled(false);
+            if (!body.isDisposed) {
+              renderModelBadges?.(currentReport.localAiModelsCached ?? [], currentReport.localAiRuntimeCached === true);
+            }
           });
       });
 
