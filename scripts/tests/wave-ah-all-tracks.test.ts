@@ -4030,7 +4030,10 @@ test("Wave AH Round 13 regressions: drain concurrent addProvider during checkpoi
     "Rejected post-session remote model edit must not be persisted by subsequent sync",
   );
 
-  // 5. P2 #5: Microtask-injected direct remote switch right as drain finishes MUST be drained and fail activation
+  // 5. P2 #5 (and Codex R13 P3): Inject a direct remote switch in the EXACT microtask between
+  // `drainQueuedWrites()` breaking/returning and `activateBrowserLocalInSettings`'s continuation resuming.
+  let postWritesEntered = false;
+  let drainGetsAfterWrites = 0;
   let injectedRemote = false;
   let remoteWrite: Promise<void> | undefined;
   const h5 = createHarness({
@@ -4040,18 +4043,295 @@ test("Wave AH Round 13 regressions: drain concurrent addProvider during checkpoi
     ],
     defaultProvider: "openai-1",
     onSave: async (callNum) => {
-      if (callNum === 2 && !injectedRemote) {
+      if (callNum === 2) {
+        postWritesEntered = true;
+      }
+    },
+  });
+  const origSaveQueueGet = h5.registry._saveQueue.get.bind(h5.registry._saveQueue);
+  h5.registry._saveQueue.get = (k: string) => {
+    const val = origSaveQueueGet(k);
+    if (postWritesEntered && !injectedRemote && val === undefined) {
+      drainGetsAfterWrites += 1;
+      // The 2nd post-write `undefined` lookup is `nextPendingReg` right before `drainQueuedWrites`
+      // breaks and resolves; queueing a microtask here fires BEFORE activation's continuation runs.
+      if (drainGetsAfterWrites === 2) {
         injectedRemote = true;
         queueMicrotask(() => {
           remoteWrite = h5.registry.set(pluginId, "defaultProvider", "openai-1");
         });
       }
-    },
-  });
+    }
+    return val;
+  };
   await assert.rejects(
     () => activateBrowserLocalInSettings(h5.model, qwenId),
     /default provider|changed away|Zero-egress/i,
-    "Microtask-queued remote switch must be drained before final verification & barrier release",
+    "Microtask-queued remote switch right after drain return must be caught by synchronous continuation recheck",
   );
+  assert.equal(injectedRemote, true, "Test must have triggered the post-drain microtask injection");
   await remoteWrite;
+});
+
+test("Wave AH Round 14 regressions: multi-provider activation preserves concurrent addProvider, multiple queued edits rebase cleanly across failed sync, persistent raw contamination blocks subsequent activation & writes, and deliberate retries persist", async () => {
+  const [qwenId, smol360Id, smol135Id] = BROWSER_LOCAL_MODELS;
+  const pluginId = "@jupyter-ai/jupyternaut-lite:settings-model";
+
+  function createHarness(opts: {
+    initialProviders: LocalModelProviderConfigLike[];
+    defaultProvider: string;
+    onSave?: (callNum: number, snapshotRaw: string) => Promise<void>;
+    onReload?: (callNum: number) => Promise<void>;
+  }) {
+    let durableData: Record<string, unknown> = {
+      defaultProvider: opts.defaultProvider,
+      providers: structuredClone(opts.initialProviders),
+      toolsEnabled: true,
+    };
+    let saveCalls = 0;
+    let reloadCalls = 0;
+    const plugin = {
+      id: pluginId,
+      raw: JSON.stringify(durableData, null, 2),
+      data: { composite: structuredClone(durableData), user: structuredClone(durableData) },
+    };
+    const plugins: Record<string, typeof plugin> = { [pluginId]: plugin };
+    const _saveQueue = new Map<string, Promise<unknown>>();
+    const _config: { defaultProvider: string; providers: LocalModelProviderConfigLike[]; toolsEnabled: boolean } = {
+      defaultProvider: opts.defaultProvider,
+      providers: plugin.data.composite.providers as LocalModelProviderConfigLike[],
+      toolsEnabled: true,
+    };
+    const _loadFromSettings = () => {
+      _config.defaultProvider = String(plugin.data.composite.defaultProvider ?? "");
+      _config.providers = plugin.data.composite.providers as LocalModelProviderConfigLike[];
+      _config.toolsEnabled = Boolean(plugin.data.composite.toolsEnabled);
+    };
+    const registry = {
+      plugins,
+      _saveQueue,
+      reload: async (id: string) => {
+        reloadCalls += 1;
+        await opts.onReload?.(reloadCalls);
+        const fresh = structuredClone(durableData);
+        plugins[id].raw = JSON.stringify(fresh, null, 2);
+        plugins[id].data = { composite: fresh, user: structuredClone(fresh) };
+        _loadFromSettings();
+        return { dispose: () => {} };
+      },
+      set: (id: string, key: string, value: unknown): Promise<void> => {
+        const parsed = JSON.parse(plugins[id].raw) as Record<string, unknown>;
+        parsed[key] = structuredClone(value);
+        plugins[id].raw = JSON.stringify(parsed, null, 2);
+        const snapshot = plugins[id].raw;
+        const prev = _saveQueue.get(id) ?? Promise.resolve();
+        const queued: Promise<void> = prev
+          .catch(() => {})
+          .then(async () => {
+            saveCalls += 1;
+            await opts.onSave?.(saveCalls, snapshot);
+            durableData = JSON.parse(snapshot) as Record<string, unknown>;
+            const fresh = structuredClone(durableData);
+            plugins[id].raw = JSON.stringify(fresh, null, 2);
+            plugins[id].data = { composite: fresh, user: structuredClone(fresh) };
+            _loadFromSettings();
+          });
+        _saveQueue.set(id, queued);
+        return queued.finally(() => {
+          if (_saveQueue.get(id) === queued) _saveQueue.delete(id);
+        });
+      },
+    };
+    const rawSettings = {
+      id: pluginId,
+      registry,
+      get plugin() {
+        return plugins[pluginId];
+      },
+      get composite() {
+        return plugins[pluginId].data.composite;
+      },
+      set: (key: string, value: unknown) => registry.set(pluginId, key, value),
+    };
+    const _saveSetting = async (key: string, value: unknown) => {
+      try {
+        await rawSettings.set(key, value);
+      } catch {}
+    };
+    const model: LocalModelSettingsModelLike & {
+      _config: typeof _config;
+      _loadFromSettings: () => void;
+    } = {
+      _config,
+      _loadFromSettings,
+      get config() {
+        return { ..._config };
+      },
+      get providers() {
+        return [..._config.providers];
+      },
+      _settings: rawSettings,
+      addProvider: async (cfg) => {
+        const id = `${cfg.provider}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+        _config.providers.push({ id, ...cfg });
+        await _saveSetting("providers", _config.providers);
+        return id;
+      },
+      updateProvider: async (id, updates) => {
+        const target = _config.providers.find((p) => p?.id === id);
+        if (target) Object.assign(target, updates);
+        await _saveSetting("providers", _config.providers);
+      },
+      setActiveProvider: async (id) => {
+        if (_config.providers.some((p) => p?.id === id)) {
+          _config.defaultProvider = id;
+          await _saveSetting("defaultProvider", id);
+        }
+      },
+    };
+    return { model, registry, rawSettings, getDurable: () => durableData };
+  }
+
+  // 1. P2 #1: Two local providers — pause first model update, add remote provider, resume -> remote addition survives!
+  let enteredFirstUpd!: () => void;
+  const firstUpdEntered = new Promise<void>((r) => {
+    enteredFirstUpd = r;
+  });
+  let releaseFirstUpd!: () => void;
+  const firstUpdGate = new Promise<void>((r) => {
+    releaseFirstUpd = r;
+  });
+  const h1 = createHarness({
+    initialProviders: [
+      { id: "local-1", name: "Local 1", provider: BROWSER_LOCAL_PROVIDER_ID, model: qwenId },
+      { id: "local-2", name: "Local 2", provider: BROWSER_LOCAL_PROVIDER_ID, model: qwenId },
+    ],
+    defaultProvider: "local-1",
+    onSave: async (callNum) => {
+      if (callNum === 1) {
+        enteredFirstUpd();
+        await firstUpdGate;
+      }
+    },
+  });
+  const act1 = activateBrowserLocalInSettings(h1.model, smol360Id);
+  await firstUpdEntered;
+  const added1 = h1.model.addProvider!({ name: "Concurrent Remote", provider: "openai", model: "gpt-5" });
+  releaseFirstUpd();
+  await added1;
+  await act1;
+  const h1Provs = h1.getDurable().providers as LocalModelProviderConfigLike[];
+  assert.equal(h1Provs.length, 3, "Concurrent remote provider added during 2-local-provider activation must survive");
+  assert.ok(h1Provs.some((p) => p.name === "Concurrent Remote"));
+  assert.equal(h1Provs.find((p) => p.id === "local-1")?.model, smol360Id);
+  assert.equal(h1Provs.find((p) => p.id === "local-2")?.model, smol360Id);
+
+  // 2. P2 #2: Pause local model sync, queue TWO remote edits, reject sync -> NEITHER remote edit resurrects rejected local model
+  let enteredSync2!: () => void;
+  const sync2Entered = new Promise<void>((r) => {
+    enteredSync2 = r;
+  });
+  let releaseSync2!: () => void;
+  const sync2Gate = new Promise<void>((r) => {
+    releaseSync2 = r;
+  });
+  const h2 = createHarness({
+    initialProviders: [
+      { id: "openai-1", name: "OpenAI", provider: "openai", model: "gpt-5" },
+      { id: "local-1", name: "Local", provider: BROWSER_LOCAL_PROVIDER_ID, model: qwenId },
+    ],
+    defaultProvider: "openai-1",
+    onSave: async (callNum) => {
+      if (callNum === 1) {
+        enteredSync2();
+        await sync2Gate;
+        throw new Error("Paused model sync rejected");
+      }
+    },
+  });
+  const sync2 = syncActiveLocalModelToSettings(h2.model, smol135Id);
+  await sync2Entered;
+  const edit2a = h2.model.updateProvider!("openai-1", { ...h2.model.providers![0], name: "OpenAI v1" });
+  const edit2b = h2.model.updateProvider!("openai-1", { ...h2.model.providers![0], name: "OpenAI v2" });
+  releaseSync2();
+  await assert.rejects(() => sync2, /Failed to persist/);
+  await edit2a;
+  await edit2b;
+  const h2Provs = h2.getDurable().providers as LocalModelProviderConfigLike[];
+  assert.equal(h2Provs.find((p) => p.id === "openai-1")?.name, "OpenAI v2");
+  assert.equal(
+    h2Provs.find((p) => p.id === "local-1")?.model,
+    qwenId,
+    "Second queued edit must NOT resurrect rejected SmolLM2-135M",
+  );
+
+  // 3. P2 #3: Failed mandatory recovery persists contamination -> 2nd activation AND ordinary switch both abort until reload recovers
+  let enteredPre3!: () => void;
+  const pre3Entered = new Promise<void>((r) => {
+    enteredPre3 = r;
+  });
+  let releasePre3!: () => void;
+  const pre3Gate = new Promise<void>((r) => {
+    releasePre3 = r;
+  });
+  let failReload3 = true;
+  const h3 = createHarness({
+    initialProviders: [
+      { id: "openai-1", name: "OpenAI", provider: "openai", model: "gpt-5" },
+      { id: "local-1", name: "Local", provider: BROWSER_LOCAL_PROVIDER_ID, model: qwenId },
+    ],
+    defaultProvider: "openai-1",
+    onSave: async (callNum) => {
+      if (callNum === 1) {
+        enteredPre3();
+        await pre3Gate;
+        throw new Error("Pre-existing toolsEnabled failed");
+      }
+    },
+    onReload: async () => {
+      if (failReload3) throw new Error("Reload unavailable");
+    },
+  });
+  const pre3 = h3.rawSettings.set("toolsEnabled", false);
+  await pre3Entered;
+  const act3a = activateBrowserLocalInSettings(h3.model, smol360Id);
+  releasePre3();
+  await assert.rejects(() => pre3, /Pre-existing toolsEnabled failed/);
+  await assert.rejects(() => act3a, /Failed to reload durable Jupyternaut settings/);
+  await assert.rejects(() => activateBrowserLocalInSettings(h3.model, smol360Id), /Failed to reload durable Jupyternaut settings/);
+  await assert.rejects(() => h3.rawSettings.set("defaultProvider", "local-1"), /could not be recovered/);
+  assert.equal(h3.getDurable().toolsEnabled, true, "Contaminated raw must not be persisted by 2nd activation or ordinary switch");
+  failReload3 = false;
+  await activateBrowserLocalInSettings(h3.model, smol360Id);
+  assert.equal(h3.getDurable().toolsEnabled, true);
+  assert.equal(h3.getDurable().defaultProvider, "local-1");
+
+  // 4. P2 #4 + Opus P2: Deliberate retry of a failed remote edit (both after unrelated save AND immediately) persists!
+  let failSave4 = false;
+  const h4 = createHarness({
+    initialProviders: [
+      { id: "openai-1", name: "OpenAI", provider: "openai", model: "gpt-5" },
+      { id: "local-1", name: "Local", provider: BROWSER_LOCAL_PROVIDER_ID, model: qwenId },
+    ],
+    defaultProvider: "local-1",
+    onSave: async () => {
+      if (failSave4) throw new Error("Temporary write failure");
+    },
+  });
+  await activateBrowserLocalInSettings(h4.model, qwenId);
+  failSave4 = true;
+  await h4.model.updateProvider!("openai-1", { ...h4.model.providers![0], model: "gpt-6", name: "OpenAI Renamed" });
+  failSave4 = false;
+  await h4.rawSettings.set("toolsEnabled", false);
+  await h4.model.updateProvider!("openai-1", { ...h4.model.providers![0], model: "gpt-6", name: "OpenAI Renamed" });
+  let h4Provs = h4.getDurable().providers as LocalModelProviderConfigLike[];
+  assert.equal(h4Provs.find((p) => p.id === "openai-1")?.model, "gpt-6", "Deliberate retry after unrelated save must persist gpt-6");
+  assert.equal(h4Provs.find((p) => p.id === "openai-1")?.name, "OpenAI Renamed");
+
+  failSave4 = true;
+  await h4.model.updateProvider!("openai-1", { ...h4.model.providers![0], model: "gpt-7" });
+  failSave4 = false;
+  await h4.model.updateProvider!("openai-1", { ...h4.model.providers![0], model: "gpt-7" });
+  h4Provs = h4.getDurable().providers as LocalModelProviderConfigLike[];
+  assert.equal(h4Provs.find((p) => p.id === "openai-1")?.model, "gpt-7", "Immediate deliberate retry must also persist gpt-7");
 });

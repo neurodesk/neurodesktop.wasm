@@ -896,9 +896,14 @@ interface PluginSettingsController {
   queue: Promise<void>;
   pendingWrites: number;
   writeEpoch: number;
+  providerWriteSeq: number;
+  readonly inFlightProviderWriteSeqs: Set<number>;
+  readonly unreloadedFailedProviderSeqs: Set<number>;
+  readonly inheritedRefCount: Map<number, number>;
+  readonly rejectedDiffBySeq: Map<number, RejectedProviderDiff>;
   syncedWithDurable: boolean;
   dirtyAfterFailure: boolean;
-  readonly pendingRejectedDiffs: RejectedProviderDiff[];
+  rawContaminated: boolean;
   latestSettingsModel: LocalModelSettingsModelLike;
   latestRawSettings: ObservableRawSettings | null | undefined;
   lastDurableRaw: string | undefined;
@@ -1104,9 +1109,14 @@ function ensurePluginSettingsController(
     queue: Promise.resolve(),
     pendingWrites: 0,
     writeEpoch: 0,
+    providerWriteSeq: 0,
+    inFlightProviderWriteSeqs: new Set<number>(),
+    unreloadedFailedProviderSeqs: new Set<number>(),
+    inheritedRefCount: new Map<number, number>(),
+    rejectedDiffBySeq: new Map<number, RejectedProviderDiff>(),
     syncedWithDurable: false,
     dirtyAfterFailure: false,
-    pendingRejectedDiffs: [],
+    rawContaminated: false,
     latestSettingsModel: settingsModel,
     latestRawSettings: rawSettings,
     lastDurableRaw: undefined,
@@ -1268,6 +1278,15 @@ function ensurePluginSettingsController(
     }
   };
 
+  const markMemoryReloaded = (): void => {
+    for (const seq of controller.unreloadedFailedProviderSeqs) {
+      if ((controller.inheritedRefCount.get(seq) ?? 0) === 0 && !controller.inFlightProviderWriteSeqs.has(seq)) {
+        controller.rejectedDiffBySeq.delete(seq);
+      }
+    }
+    controller.unreloadedFailedProviderSeqs.clear();
+  };
+
   captureDurableSnapshot(settingsModel);
 
   const runSerializedWrite = (
@@ -1283,7 +1302,9 @@ function ensurePluginSettingsController(
 
     // Capture synchronously at call time:
     // 1. Whether any active session already failed for this dependent key (post-failure follow-ups abort).
-    // 2. Whether another write was already in flight or unreconciled (so concurrent provider edits rebase).
+    // 2. Which in-flight (or still-draining unreloaded failed) `providers` writes this write inherited
+    //    in `_config.providers`, ref-counted so every queued edit rebases accurately without ever
+    //    discarding deliberate retries after the queue has settled or memory reloaded.
     // 3. A deep snapshot of `providers` so later in-place rollbacks don't mutate our queued payload.
     let failedSessionAtCall: ObservedWriteSession | undefined;
     for (const session of controller.activeSessions) {
@@ -1292,13 +1313,27 @@ function ensurePluginSettingsController(
         break;
       }
     }
-    const needsRebaseIfPriorFails =
-      key === "providers" &&
-      (controller.pendingWrites > 0 || controller.pendingRejectedDiffs.length > 0);
-    const submittedValue =
-      key === "providers" && Array.isArray(value)
-        ? (value as LocalModelProviderConfigLike[]).map(cloneProviderEntry)
-        : value;
+    const isProvidersWrite = key === "providers" && Array.isArray(value);
+    const submittedValue = isProvidersWrite
+      ? (value as LocalModelProviderConfigLike[]).map(cloneProviderEntry)
+      : value;
+
+    let myProviderSeq: number | undefined;
+    let myInheritedSeqs: number[] = [];
+    if (isProvidersWrite) {
+      myProviderSeq = ++controller.providerWriteSeq;
+      const inherited = new Set<number>(controller.inFlightProviderWriteSeqs);
+      if (controller.pendingWrites > 0) {
+        for (const seq of controller.unreloadedFailedProviderSeqs) {
+          inherited.add(seq);
+        }
+      }
+      myInheritedSeqs = [...inherited];
+      controller.inFlightProviderWriteSeqs.add(myProviderSeq);
+      for (const seq of myInheritedSeqs) {
+        controller.inheritedRefCount.set(seq, (controller.inheritedRefCount.get(seq) ?? 0) + 1);
+      }
+    }
 
     controller.pendingWrites += 1;
     controller.writeEpoch += 1;
@@ -1325,15 +1360,48 @@ function ensurePluginSettingsController(
           }
         }
 
+        // If `plugins[id].raw` is contaminated from an unrecovered pre-existing failure,
+        // refuse to merge/save against it until durable reload succeeds.
+        if (controller.rawContaminated && key !== "__upload__") {
+          if (pluginId && registry && typeof registry.reload === "function") {
+            try {
+              const reloaded = await registry.reload(pluginId);
+              if (reloaded && typeof (reloaded as { dispose?: unknown }).dispose === "function") {
+                (reloaded as { dispose: () => void }).dispose();
+              }
+              controller.rawContaminated = false;
+              controller.dirtyAfterFailure = false;
+              controller.syncedWithDurable = true;
+              markMemoryReloaded();
+              captureDurableSnapshot(controller.latestSettingsModel);
+            } catch (err) {
+              throw new Error(
+                `Aborted Jupyternaut setting write "${key}" because durable settings could not be recovered after an earlier save failure: ${
+                  err instanceof Error ? err.message : String(err)
+                }`,
+              );
+            }
+          } else {
+            throw new Error(
+              `Aborted Jupyternaut setting write "${key}" while raw settings remain contaminated after an earlier save failure.`,
+            );
+          }
+        }
+
         let effectiveValue = submittedValue;
         let attemptedProvidersDiff: RejectedProviderDiff | null = null;
-        if (key === "providers" && Array.isArray(submittedValue)) {
+        if (isProvidersWrite) {
+          const applicableDiffs: RejectedProviderDiff[] = [];
+          for (const seq of myInheritedSeqs) {
+            const diff = controller.rejectedDiffBySeq.get(seq);
+            if (diff) applicableDiffs.push(diff);
+          }
           const effectiveProviders =
-            needsRebaseIfPriorFails && controller.pendingRejectedDiffs.length > 0
+            applicableDiffs.length > 0
               ? rebaseProvidersAgainstRejectedDiffs(
                   submittedValue as LocalModelProviderConfigLike[],
                   controller.lastDurableProviders,
-                  controller.pendingRejectedDiffs,
+                  applicableDiffs,
                 )
               : (submittedValue as LocalModelProviderConfigLike[]);
           effectiveValue = effectiveProviders;
@@ -1345,25 +1413,32 @@ function ensurePluginSettingsController(
 
         try {
           await invoke(effectiveValue);
-          if (key === "providers" || key === "__upload__") {
-            controller.pendingRejectedDiffs.length = 0;
+          if (key === "__upload__") {
+            controller.rawContaminated = false;
           }
           if (wrapRegistry) {
             // SettingRegistry._save reloaded the full plugin from durable storage on success.
             controller.dirtyAfterFailure = false;
             controller.syncedWithDurable = true;
+            controller.rawContaminated = false;
+            markMemoryReloaded();
           }
           captureDurableSnapshot(controller.latestSettingsModel, key);
         } catch (err) {
           controller.syncedWithDurable = false;
           controller.dirtyAfterFailure = true;
-          if (attemptedProvidersDiff) {
-            controller.pendingRejectedDiffs.push(attemptedProvidersDiff);
+          if (myProviderSeq !== undefined && attemptedProvidersDiff) {
+            controller.unreloadedFailedProviderSeqs.add(myProviderSeq);
+            controller.rejectedDiffBySeq.set(myProviderSeq, attemptedProvidersDiff);
           }
           if (typeof controller.lastDurableRaw === "string") {
             try {
               writeRawText(controller.lastDurableRaw);
-            } catch {}
+            } catch {
+              controller.rawContaminated = true;
+            }
+          } else if (typeof readRawText() === "string") {
+            controller.rawContaminated = true;
           }
           const msg = err instanceof Error ? err.message : String(err);
           for (const session of controller.activeSessions) {
@@ -1374,6 +1449,29 @@ function ensurePluginSettingsController(
           throw err;
         }
       } finally {
+        if (myProviderSeq !== undefined) {
+          controller.inFlightProviderWriteSeqs.delete(myProviderSeq);
+          if (
+            (controller.inheritedRefCount.get(myProviderSeq) ?? 0) === 0 &&
+            !controller.unreloadedFailedProviderSeqs.has(myProviderSeq)
+          ) {
+            controller.rejectedDiffBySeq.delete(myProviderSeq);
+          }
+          for (const seq of myInheritedSeqs) {
+            const remaining = (controller.inheritedRefCount.get(seq) ?? 1) - 1;
+            if (remaining <= 0) {
+              controller.inheritedRefCount.delete(seq);
+              if (
+                !controller.inFlightProviderWriteSeqs.has(seq) &&
+                !controller.unreloadedFailedProviderSeqs.has(seq)
+              ) {
+                controller.rejectedDiffBySeq.delete(seq);
+              }
+            } else {
+              controller.inheritedRefCount.set(seq, remaining);
+            }
+          }
+        }
         controller.pendingWrites = Math.max(0, controller.pendingWrites - 1);
       }
     });
@@ -1442,7 +1540,13 @@ function ensurePluginSettingsController(
             if (registry._saveQueue.get(pluginId) === pendingReg) break;
           }
         }
-        const recoveryMandatory = preExistingRejected || controller.dirtyAfterFailure;
+        if (preExistingRejected) {
+          controller.rawContaminated = true;
+          controller.dirtyAfterFailure = true;
+          controller.syncedWithDurable = false;
+        }
+        const recoveryMandatory =
+          preExistingRejected || controller.dirtyAfterFailure || controller.rawContaminated;
         const shouldReload = recoveryMandatory || !controller.syncedWithDurable;
         if (shouldReload) {
           if (pluginId && registry && typeof registry.reload === "function") {
@@ -1453,7 +1557,8 @@ function ensurePluginSettingsController(
               }
               controller.syncedWithDurable = true;
               controller.dirtyAfterFailure = false;
-              controller.pendingRejectedDiffs.length = 0;
+              controller.rawContaminated = false;
+              markMemoryReloaded();
             } catch (err) {
               if (recoveryMandatory) {
                 // Never promote dirty `raw` after a known rejected save into a durable checkpoint!
@@ -1464,7 +1569,7 @@ function ensurePluginSettingsController(
                 );
               }
             }
-          } else if (controller.dirtyAfterFailure) {
+          } else if (controller.dirtyAfterFailure && !controller.rawContaminated) {
             // Lightweight mock without `registry.reload`: restore composite & config from our last
             // durable checkpoint before taking any new mutations.
             if (typeof controller.lastDurableRaw === "string") {
@@ -1474,9 +1579,9 @@ function ensurePluginSettingsController(
             }
             restoreMemoryFromDurableCheckpoint(model);
             controller.dirtyAfterFailure = false;
-            controller.pendingRejectedDiffs.length = 0;
             controller.syncedWithDurable = true;
-          } else if (preExistingRejected) {
+            markMemoryReloaded();
+          } else if (preExistingRejected || controller.rawContaminated) {
             throw new Error(
               "Cannot recover durable Jupyternaut settings after an earlier rejected save (SettingRegistry.reload unavailable).",
             );
@@ -1530,7 +1635,8 @@ function ensurePluginSettingsController(
           }
           controller.syncedWithDurable = true;
           controller.dirtyAfterFailure = false;
-          controller.pendingRejectedDiffs.length = 0;
+          controller.rawContaminated = false;
+          markMemoryReloaded();
           captureDurableSnapshot(model);
           return;
         } catch {
@@ -1539,8 +1645,10 @@ function ensurePluginSettingsController(
       }
 
       restoreMemoryFromDurableCheckpoint(model);
-      controller.pendingRejectedDiffs.length = 0;
-      controller.dirtyAfterFailure = false;
+      markMemoryReloaded();
+      if (!controller.rawContaminated) {
+        controller.dirtyAfterFailure = false;
+      }
     });
   };
 
@@ -1604,6 +1712,9 @@ export async function syncActiveLocalModelToSettings(
     if (targetIds.length === 0) return 0;
 
     for (const id of targetIds) {
+      if (observed.hasPendingWrites()) {
+        await observed.quiesceAndCheckpoint();
+      }
       const current = getSettingsProviders(settingsModel).find((p) => p?.id === id);
       if (!current || current.provider !== BROWSER_LOCAL_PROVIDER_ID || current.model === nextModelId) {
         continue;
@@ -1918,6 +2029,9 @@ export async function activateBrowserLocalInSettings(
       if (typeof settingsModel.updateProvider === "function") {
         let persistedChosen = false;
         for (const id of localProviderIds) {
+          if (observed.hasPendingWrites()) {
+            await observed.quiesceAndCheckpoint();
+          }
           const current = getSettingsProviders(settingsModel).find((p) => p?.id === id);
           if (!current || current.provider !== BROWSER_LOCAL_PROVIDER_ID) continue;
           if (current.model !== clean) {
@@ -1930,6 +2044,9 @@ export async function activateBrowserLocalInSettings(
         // When `_settings.set` is observable, re-persist the target local provider even if its
         // in-memory `model` already matches `clean` (e.g. after an earlier failed in-place mutation).
         if (observed.saveFailures.length === 0 && observed.hasObservableSet && !persistedChosen) {
+          if (observed.hasPendingWrites()) {
+            await observed.quiesceAndCheckpoint();
+          }
           const currentChosen = getSettingsProviders(settingsModel).find((p) => p?.id === chosenId);
           if (currentChosen) {
             await settingsModel.updateProvider(chosenId, { ...currentChosen, model: clean });
