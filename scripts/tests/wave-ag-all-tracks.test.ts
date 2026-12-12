@@ -622,6 +622,12 @@ print(json.dumps({
   assert.equal(pyOut.desktop_404_skip_true, false, "skip_vm=True must NEVER suppress desktop-boot.json 404");
   assert.equal(pyOut.desktop_404_skip_false, true);
   assert.equal(pyOut.explicit_port_false, false);
+
+  // Verify smoke-x11-browser.py & smoke-jupyter-kernel.py have no stale `_HTTP_5XX_RE` NameError
+  const x11Src = readFileSync(resolve(process.cwd(), "scripts", "smoke-x11-browser.py"), "utf8");
+  const jupSrc = readFileSync(resolve(process.cwd(), "scripts", "smoke-jupyter-kernel.py"), "utf8");
+  assert.ok(!x11Src.includes("_HTTP_5XX_RE"), "smoke-x11-browser.py must use is_benign_cvmfs_mirror_5xx, not undefined _HTTP_5XX_RE");
+  assert.ok(!jupSrc.includes("_HTTP_5XX_RE"), "smoke-jupyter-kernel.py must not reference undefined _HTTP_5XX_RE");
 });
 
 // ============================================================================

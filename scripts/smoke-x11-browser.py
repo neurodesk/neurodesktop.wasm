@@ -268,7 +268,7 @@ async def run_smoke_async(*, url: str | None, trace_dir: Path | None, container:
                 loc = getattr(msg, "location", {}) or {}
                 url_str = loc.get("url", "") if isinstance(loc, dict) else ""
                 if is_benign_console_error(text, url_str):
-                    if _HTTP_5XX_RE.search(text):
+                    if is_benign_cvmfs_mirror_5xx(text, url_str):
                         log(f"Ignoring transient external CVMFS mirror 5xx (failover active): {text} ({url_str})")
                     return
                 console_errors.append(f"{text} ({url_str})")
