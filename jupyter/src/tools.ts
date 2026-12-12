@@ -1,4 +1,4 @@
-import type { JupyterFrontEnd, JupyterFrontEndPlugin } from "@jupyterlab/application";
+import type { JupyterFrontEnd } from "@jupyterlab/application";
 import { showErrorMessage } from "@jupyterlab/apputils";
 import { Widget } from "@lumino/widgets";
 import {
@@ -40,7 +40,7 @@ import {
   type ToolsStorageContext,
 } from "./tools-storage-ui.ts";
 
-class NeurodeskToolsPanel extends Widget {
+export class NeurodeskToolsPanel extends Widget {
   private readonly _app: JupyterFrontEnd;
   private readonly _statusEl: HTMLDivElement;
   private readonly _filterInput: HTMLInputElement;
@@ -747,13 +747,3 @@ class NeurodeskToolsPanel extends Widget {
     }
   }
 }
-
-export const neurodeskToolsPlugin: JupyterFrontEndPlugin<void> = {
-  id: "@neurodesk/jupyterlite-extension:tools-sidebar",
-  description: "Adds a Neurodesk Tools & Modules explorer sidebar to JupyterLab.",
-  autoStart: true,
-  activate: (app: JupyterFrontEnd) => {
-    const panel = new NeurodeskToolsPanel(app);
-    app.shell.add(panel, "left", { rank: 350 });
-  },
-};

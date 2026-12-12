@@ -17,6 +17,29 @@ const JUPYTER_SHELL_CACHE_PREFIX = "neurodesk-jupyter-shell-";
 const JUPYTER_SHELL_LEGACY_CACHE_NAME = `${JUPYTER_SHELL_CACHE_PREFIX}v1`;
 const JUPYTER_SHELL_ACTIVE_CACHE_NAME = `${JUPYTER_SHELL_CACHE_PREFIX}active-v1`;
 const JUPYTER_SHELL_GEN_PREFIX = `${JUPYTER_SHELL_CACHE_PREFIX}gen-`;
+const HOST_SHELL_ACTIVE_CACHE_NAME = "neurodesk-host-shell-active-v1";
+const HOST_SHELL_GEN_PREFIX = "neurodesk-host-shell-gen-";
+const LOCAL_AI_RUNTIME_ACTIVE_CACHE_NAME = "neurodesk-local-ai-runtime-v1";
+const LOCAL_AI_RUNTIME_GEN_PREFIX = "neurodesk-local-ai-runtime-gen-";
+
+const JUPYTER_GEN_CFG = {
+  activeCacheName: JUPYTER_SHELL_ACTIVE_CACHE_NAME,
+  genPrefix: JUPYTER_SHELL_GEN_PREFIX,
+  ptrRel: "jupyter/precache-active.json",
+  legacyCacheName: JUPYTER_SHELL_LEGACY_CACHE_NAME,
+};
+const HOST_GEN_CFG = {
+  activeCacheName: HOST_SHELL_ACTIVE_CACHE_NAME,
+  genPrefix: HOST_SHELL_GEN_PREFIX,
+  ptrRel: "app-precache-active.json",
+  legacyCacheName: null,
+};
+const LOCAL_AI_RUNTIME_GEN_CFG = {
+  activeCacheName: LOCAL_AI_RUNTIME_ACTIVE_CACHE_NAME,
+  genPrefix: LOCAL_AI_RUNTIME_GEN_PREFIX,
+  ptrRel: "jupyter/vendor/transformers/runtime-active.json",
+  legacyCacheName: null,
+};
 // Version-pinned, immutable Pyodide runtime & wheels on jsDelivr CDN.
 // Populated strictly on demand (when a user starts Pyodide); never prefetched.
 // Bucketed by Pyodide version (`neurodesk-pyodide-runtime-<version>`) so upgrading
@@ -41,12 +64,12 @@ let pyodideCacheGen = 0;
 let assetWriteChain = Promise.resolve();
 let pyodideWriteChain = Promise.resolve();
 
-async function listScopedActiveJupyterPointers() {
-  if (!(await caches.has(JUPYTER_SHELL_ACTIVE_CACHE_NAME))) {
+async function listScopedActiveGenPointers(cfg) {
+  if (!(await caches.has(cfg.activeCacheName))) {
     return { candidates: [], sawVanishedPointer: false };
   }
-  const ptrCache = await caches.open(JUPYTER_SHELL_ACTIVE_CACHE_NAME);
-  const exactPtrUrl = new URL("jupyter/precache-active.json", self.registration.scope).href;
+  const ptrCache = await caches.open(cfg.activeCacheName);
+  const exactPtrUrl = new URL(cfg.ptrRel, self.registration.scope).href;
   const scopedPrefix = `${exactPtrUrl}?gen=`;
   const reqs = await ptrCache.keys();
   const candidates = [];
@@ -54,13 +77,13 @@ async function listScopedActiveJupyterPointers() {
   for (const req of reqs) {
     if (req.url !== exactPtrUrl && !req.url.startsWith(scopedPrefix)) continue;
     try {
-      const resp = await caches.match(req, { cacheName: JUPYTER_SHELL_ACTIVE_CACHE_NAME });
+      const resp = await caches.match(req, { cacheName: cfg.activeCacheName });
       if (!resp) {
         sawVanishedPointer = true;
         continue;
       }
       const data = await resp.clone().json();
-      if (data && typeof data.cacheName === "string" && data.cacheName.startsWith(JUPYTER_SHELL_GEN_PREFIX)) {
+      if (data && typeof data.cacheName === "string" && data.cacheName.startsWith(cfg.genPrefix)) {
         const ts = typeof data.publishedAtMs === "number" && Number.isFinite(data.publishedAtMs) ? data.publishedAtMs : 0;
         candidates.push({ cacheName: data.cacheName, publishedAtMs: ts });
       }
@@ -78,12 +101,12 @@ async function listScopedActiveJupyterPointers() {
   return { candidates, sawVanishedPointer };
 }
 
-async function resolveActiveJupyterShellCacheName() {
+async function resolveActiveGenCacheName(cfg) {
   try {
     // Re-scan once BEFORE returning any surviving older candidate if a pointer vanished
     // between keys()/match() OR a higher-precedence generation vanished at caches.has().
     for (let pass = 0; pass < 2; pass++) {
-      const { candidates, sawVanishedPointer } = await listScopedActiveJupyterPointers();
+      const { candidates, sawVanishedPointer } = await listScopedActiveGenPointers(cfg);
       if (sawVanishedPointer && pass === 0) {
         continue;
       }
@@ -99,22 +122,22 @@ async function resolveActiveJupyterShellCacheName() {
       }
       if (!sawMissing) break;
     }
-    if (await caches.has(JUPYTER_SHELL_LEGACY_CACHE_NAME)) {
-      return JUPYTER_SHELL_LEGACY_CACHE_NAME;
+    if (cfg.legacyCacheName && (await caches.has(cfg.legacyCacheName))) {
+      return cfg.legacyCacheName;
     }
   } catch {}
   return null;
 }
 
 /**
- * Looks up a request against the active verified JupyterLite precache generation using
+ * Looks up a request against an active verified precache generation using
  * `caches.match(..., { cacheName })` (so a concurrently retired cache is NEVER recreated empty)
  * and retries once if a refresh switched the active pointer mid-lookup.
  */
-async function matchActiveJupyterShell(keys) {
+async function matchActiveGenCache(cfg, keys) {
   let prevActive = null;
   for (let attempt = 0; attempt < 2; attempt++) {
-    const activeName = await resolveActiveJupyterShellCacheName();
+    const activeName = await resolveActiveGenCacheName(cfg);
     if (!activeName || activeName === prevActive) return undefined;
     prevActive = activeName;
     for (const key of keys) {
@@ -124,6 +147,10 @@ async function matchActiveJupyterShell(keys) {
     }
   }
   return undefined;
+}
+
+function matchActiveJupyterShell(keys) {
+  return matchActiveGenCache(JUPYTER_GEN_CFG, keys);
 }
 
 self.addEventListener("install", event => event.waitUntil(self.skipWaiting()));
@@ -438,12 +465,19 @@ self.addEventListener("fetch", event => {
             ]);
             if (cached) return withIsolationHeaders(cached);
           }
-          if (!jupyterShellAsset && (await caches.has(SHELL_CACHE_NAME))) {
-            const cache = await caches.open(SHELL_CACHE_NAME);
-            const cached =
-              (await cache.match(shellKey)) ||
-              (url.pathname.endsWith("/") ? await cache.match(`${shellKey}index.html`) : undefined);
-            if (cached) return withIsolationHeaders(cached);
+          if (!jupyterShellAsset) {
+            const hostCached = await matchActiveGenCache(HOST_GEN_CFG, [
+              shellKey,
+              url.pathname.endsWith("/") ? `${shellKey}index.html` : null,
+            ]);
+            if (hostCached) return withIsolationHeaders(hostCached);
+            if (await caches.has(SHELL_CACHE_NAME)) {
+              const cache = await caches.open(SHELL_CACHE_NAME);
+              const cached =
+                (await cache.match(shellKey)) ||
+                (url.pathname.endsWith("/") ? await cache.match(`${shellKey}index.html`) : undefined);
+              if (cached) return withIsolationHeaders(cached);
+            }
           }
         } catch {}
         throw networkErr;
@@ -481,6 +515,8 @@ self.addEventListener("fetch", event => {
         return response;
       } catch (networkErr) {
         try {
+          const hostBrand = await matchActiveGenCache(HOST_GEN_CFG, [brandKey]);
+          if (hostBrand) return hostBrand;
           if (await caches.has(SHELL_CACHE_NAME)) {
             const cache = await caches.open(SHELL_CACHE_NAME);
             const cached = await cache.match(brandKey);
@@ -504,11 +540,17 @@ self.addEventListener("fetch", event => {
         return needsIsolation ? withIsolationHeaders(response) : response;
       } catch (networkErr) {
         try {
-          const cached = await matchActiveJupyterShell([
-            request,
-            url.search ? canonicalKey : null,
-            url.pathname.endsWith("/") ? `${canonicalKey}index.html` : null,
-          ]);
+          const localAiRuntimePrefix = new URL("jupyter/vendor/transformers/", self.registration.scope).pathname;
+          const isLocalAiRuntimeAsset = url.pathname.startsWith(localAiRuntimePrefix);
+          const cached =
+            (isLocalAiRuntimeAsset
+              ? await matchActiveGenCache(LOCAL_AI_RUNTIME_GEN_CFG, [request, url.search ? canonicalKey : null])
+              : undefined) ||
+            (await matchActiveJupyterShell([
+              request,
+              url.search ? canonicalKey : null,
+              url.pathname.endsWith("/") ? `${canonicalKey}index.html` : null,
+            ]));
           if (cached) {
             return needsIsolation ? withIsolationHeaders(cached) : cached;
           }
@@ -529,8 +571,19 @@ self.addEventListener("fetch", event => {
       } catch {}
     }
     if (!response) {
-      response = await fetch(request);
+      let fromNetwork = false;
+      try {
+        response = await fetch(request);
+        fromNetwork = true;
+      } catch (networkErr) {
+        if (cacheableAsset) {
+          const canonicalKey = `${url.origin}${url.pathname}`;
+          response = await matchActiveGenCache(HOST_GEN_CFG, [request, url.search ? canonicalKey : null]);
+        }
+        if (!response) throw networkErr;
+      }
       if (
+        fromNetwork &&
         cacheableAsset &&
         response.status === 200 &&
         response.type === "basic" &&

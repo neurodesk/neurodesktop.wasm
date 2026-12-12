@@ -155,9 +155,44 @@ export async function clearMlCache(ctx: StorageBridgeContext): Promise<BridgeSto
 }
 
 export async function clearLocalAiCache(ctx: StorageBridgeContext): Promise<BridgeStorageSummary> {
-  const { clearLocalAiModelCache } = await import("../storage/offline-readiness.ts");
+  const { clearLocalAiModelCache, clearLocalAiRuntimeCache } = await import("../storage/offline-readiness.ts");
   await clearLocalAiModelCache();
+  await clearLocalAiRuntimeCache();
   return getStorageSummary(repository, ctx.opfs, ctx.getActiveDiskCache());
+}
+
+export async function cacheLocalAiRuntime(
+  ctx: StorageBridgeContext,
+  onProgress?: (done: number, total: number, fileName?: string) => void,
+) {
+  const { cacheLocalAiRuntime: cacheRt } = await import("../storage/offline-readiness.ts");
+  const res = await cacheRt({ onProgress });
+  const report = await offlineReadiness(ctx);
+  return { ...res, report };
+}
+
+export async function clearLocalAiRuntimeCacheBridge(ctx: StorageBridgeContext) {
+  const { clearLocalAiRuntimeCache } = await import("../storage/offline-readiness.ts");
+  const cleared = await clearLocalAiRuntimeCache();
+  const report = await offlineReadiness(ctx);
+  return { cleared, report };
+}
+
+export async function cacheHostShells(
+  ctx: StorageBridgeContext,
+  onProgress?: (done: number, total: number) => void,
+) {
+  const { cacheHostAppShells } = await import("../storage/offline-readiness.ts");
+  const res = await cacheHostAppShells({ onProgress });
+  const report = await offlineReadiness(ctx);
+  return { ...res, report };
+}
+
+export async function clearHostShellsCache(ctx: StorageBridgeContext) {
+  const { clearHostAppShellsCache } = await import("../storage/offline-readiness.ts");
+  const cleared = await clearHostAppShellsCache();
+  const report = await offlineReadiness(ctx);
+  return { cleared, report };
 }
 
 export async function cacheJupyterShell(
@@ -523,6 +558,8 @@ export async function runVolumeMath(
     secondPath?: string;
     outputPath?: string;
     radius?: number;
+    minThreshold?: number;
+    maxThreshold?: number;
     maskNonZero?: boolean;
     frame?: number;
     signal?: AbortSignal;
@@ -542,7 +579,7 @@ export async function runVolumeMath(
   );
   if (!isVolumeMathOp(options.op)) {
     throw new Error(
-      `Unsupported volume math op "${String(options.op)}". Expected one of: erode, dilate, intersect, union, subtract, apply-mask, zscore, minmax.`,
+      `Unsupported volume math op "${String(options.op)}". Expected one of: threshold, binarize, erode, dilate, intersect, union, subtract, apply-mask, zscore, minmax.`,
     );
   }
   const cleanIn = normalizeBrainMaskPath(options.inputPath, "input");
@@ -605,6 +642,8 @@ export async function runVolumeMath(
       primaryBytes,
       secondaryBytes,
       radius: options.radius,
+      minThreshold: options.minThreshold,
+      maxThreshold: options.maxThreshold,
       maskNonZero: options.maskNonZero,
       frame: options.frame,
       gzip: wantGzip,

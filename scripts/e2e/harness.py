@@ -26,32 +26,45 @@ from .fixtures import (
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 DIST_DIR = REPO_ROOT / "dist"
 
-_HTTP_5XX_RE = re.compile(r"\bstatus of 5\d\d\b", re.IGNORECASE)
-# Exact configured Neurodesk CVMFS Stratum-1 mirror hostnames (kept in 1:1 parity with `src/repository.ts`).
-_CVMFS_MIRROR_HOSTS = frozenset({
-    "s1brisbane-cvmfs.openhtc.io",
-    "s1perth-cvmfs.openhtc.io",
-    "s1fnal-cvmfs.openhtc.io",
-    "s1bnl-cvmfs.openhtc.io",
-    "s1nikhef-cvmfs.openhtc.io",
-    "s1ral-cvmfs.openhtc.io",
-})
-_CVMFS_REPO_PATH_PREFIX = "/cvmfs/neurodesk.ardc.edu.au/"
+try:
+    from scripts.cvmfs_mirrors import (
+        CVMFS_MIRROR_HOSTS as _CVMFS_MIRROR_HOSTS,
+        CVMFS_REPO_PATH_PREFIX as _CVMFS_REPO_PATH_PREFIX,
+        is_benign_cvmfs_mirror_5xx,
+    )
+except ImportError:
+    import sys as _sys
+
+    _scripts_dir = str(Path(__file__).resolve().parent.parent)
+    if _scripts_dir not in _sys.path:
+        _sys.path.insert(0, _scripts_dir)
+    from cvmfs_mirrors import (
+        CVMFS_MIRROR_HOSTS as _CVMFS_MIRROR_HOSTS,
+        CVMFS_REPO_PATH_PREFIX as _CVMFS_REPO_PATH_PREFIX,
+        is_benign_cvmfs_mirror_5xx,
+    )
 
 
-def is_benign_cvmfs_mirror_5xx(text: str, url: str) -> bool:
-    """Returns True only for transient HTTP 5xx responses (e.g. Cloudflare 521) from one of
-    the configured HTTPS CVMFS Stratum-1 mirror origins under `/cvmfs/neurodesk.ardc.edu.au/`
-    when live-VM multi-mirror failover succeeds.
-    Never suppresses loopback, non-mirror, non-repository-path, JS exception, or HTTP 4xx errors.
+def should_ignore_console_error(text: str, url_str: str, *, skip_vm: bool) -> bool:
+    """Central console.error filter used by `create_smoke_session`'s `on_console` handler.
+
+    - Paired-companion `.img` -> `.img.gz` smoke probes intentionally trigger expected 404/501.
+    - Only when `skip_vm=False` (live-VM mode), allows expected local `./images/` desktop 404 probes
+      and transient HTTPS 5xx failover responses from the 6 configured CVMFS Stratum-1 mirrors.
+    - When `skip_vm=True` (hermetic mode), CVMFS 5xx and desktop-boot 404 errors are NEVER ignored.
     """
-    if not _HTTP_5XX_RE.search(text) or not url:
-        return False
-    parsed = urllib.parse.urlsplit(url)
-    if parsed.scheme != "https" or parsed.port is not None:
-        return False
-    host = (parsed.hostname or "").lower()
-    return host in _CVMFS_MIRROR_HOSTS and parsed.path.startswith(_CVMFS_REPO_PATH_PREFIX)
+    if ("404" in text and "/__smoke_zero_pair_gz.img" in url_str) or (
+        ("501" in text or "404" in text) and "/__smoke_zero_pair_501.img" in url_str
+    ):
+        return True
+    if not skip_vm:
+        if "404" in text and (
+            "/images/desktop-boot.json" in url_str or "/images/neurodesktop.erofs" in url_str
+        ):
+            return True
+        if is_benign_cvmfs_mirror_5xx(text, url_str):
+            return True
+    return False
 
 
 class QuietStaticHandler(http.server.SimpleHTTPRequestHandler):
@@ -495,20 +508,7 @@ def create_smoke_session(
         text = getattr(msg, "text", "")
         loc = getattr(msg, "location", {}) or {}
         url_str = loc.get("url", "") if isinstance(loc, dict) else ""
-        # Paired-companion `.img` -> `.img.gz` probes intentionally trigger expected 404/501
-        # statuses on the missing uncompressed `.img` before falling back to `.img.gz`.
-        if ("404" in text and "/__smoke_zero_pair_gz.img" in url_str) or (
-            ("501" in text or "404" in text) and "/__smoke_zero_pair_501.img" in url_str
-        ):
-            return
-        # Live-VM X11 startup probes local `./images/` before falling back to the published Pages image.
-        if (not skip_vm) and "404" in text and (
-            "/images/desktop-boot.json" in url_str or "/images/neurodesktop.erofs" in url_str
-        ):
-            return
-        # Live-VM CVMFS Stratum-1 multi-mirror failover can log transient HTTPS 5xx (e.g. Cloudflare 521)
-        # from one mirror before automatically succeeding on a healthy mirror.
-        if (not skip_vm) and is_benign_cvmfs_mirror_5xx(text, url_str):
+        if should_ignore_console_error(text, url_str, skip_vm=skip_vm):
             return
         console_errors.append(text)
 

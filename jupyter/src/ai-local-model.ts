@@ -3,6 +3,8 @@ import {
   BROWSER_LOCAL_MODELS,
   BROWSER_LOCAL_PROVIDER_ID,
   emitLocalLlmStatus,
+  getActiveBrowserLocalModelId,
+  getLocalModelMemoryWarning,
   makeAbortError,
   markBrowserLocalLanguageModel,
   type BrowserLocalModelOptions,
@@ -653,7 +655,9 @@ export function createTransformersLocalRunner(deps: TransformersRunnerDeps): Loc
 
     const maxNewTokens = Math.max(16, Math.min(2048, req.maxOutputTokens ?? 512));
     const temperature = req.temperature ?? 0.4;
+    const t0 = typeof performance !== "undefined" ? performance.now() : Date.now();
     let output: Array<{ generated_text?: unknown }>;
+    let finalText = "";
     try {
       output = await pipe(req.messages, {
         max_new_tokens: maxNewTokens,
@@ -662,23 +666,37 @@ export function createTransformersLocalRunner(deps: TransformersRunnerDeps): Loc
         ...(streamer ? { streamer } : {}),
         ...(stoppingCriteria ? { stopping_criteria: [stoppingCriteria] } : {}),
       });
+      const firstOut = output?.[0]?.generated_text;
+      finalText = streamed;
+      if (!finalText) {
+        if (typeof firstOut === "string") {
+          finalText = firstOut;
+        } else if (Array.isArray(firstOut)) {
+          const lastMsg = firstOut[firstOut.length - 1] as { content?: unknown } | undefined;
+          finalText = typeof lastMsg?.content === "string" ? lastMsg.content : "";
+        }
+      }
     } finally {
       req.abortSignal?.removeEventListener("abort", onAbort);
-      reportStatus({ phase: "ready", modelId: req.modelId, device, progress: 100 });
+      const elapsedSec = Math.max(
+        0.001,
+        ((typeof performance !== "undefined" ? performance.now() : Date.now()) - t0) / 1000,
+      );
+      const outTokens = finalText ? approxTokens(finalText) : 0;
+      const tokensPerSec = outTokens > 0 ? Math.round((outTokens / elapsedSec) * 10) / 10 : undefined;
+      reportStatus({
+        phase: "ready",
+        modelId: req.modelId,
+        device,
+        progress: 100,
+        ...(tokensPerSec !== undefined ? { tokensPerSec } : {}),
+        memoryWarning: getLocalModelMemoryWarning(req.modelId),
+      });
     }
     if (req.abortSignal?.aborted) throw makeAbortError(req.abortSignal);
 
-    const first = output?.[0]?.generated_text;
-    let text = streamed;
-    if (!text) {
-      if (typeof first === "string") {
-        text = first;
-      } else if (Array.isArray(first)) {
-        const lastMsg = first[first.length - 1] as { content?: unknown } | undefined;
-        text = typeof lastMsg?.content === "string" ? lastMsg.content : "";
-      }
-      if (text && req.onToken) req.onToken(text);
-    }
+    const text = finalText;
+    if (text && !streamed && req.onToken) req.onToken(text);
     return { text, device };
   };
 
@@ -850,7 +868,7 @@ export async function preloadBrowserLocalModel(
  * with Qwen2.5/Hermes `<tool_call>` tool-calling support validated against declared tools.
  */
 export function createBrowserLocalLanguageModel(
-  modelId: string = BROWSER_LOCAL_MODELS[0],
+  modelId: string = getActiveBrowserLocalModelId(),
   options: BrowserLocalModelOptions = {},
 ) {
   const effectiveModelId = modelId.trim() || BROWSER_LOCAL_MODELS[0];

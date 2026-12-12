@@ -537,13 +537,24 @@ export const NEURODESK_AI_TOOL_SPECS: readonly AiToolSpec[] = [
     metadata: { title: "Zero-VM 3D Volume & Mask Math" },
     needsApproval: true,
     description:
-      "Execute Zero-VM 3D volume/mask algebra (`erode`, `dilate`, `intersect`, `union`, `subtract`, `apply-mask`, `zscore`, `minmax`) on `.nii`/`.nii.gz` files under `/data`, saving a geometry-preserving NIfTI-1 output atomically into non-mounted in-memory `/data` (mounted inputs auto-redirect to `derivatives/<mount>/<subpath>/`; explicit mounted destinations are refused). Requires user approval.",
+      "Execute Zero-VM 3D volume/mask algebra (`threshold`, `binarize`, `erode`, `dilate`, `intersect`, `union`, `subtract`, `apply-mask`, `zscore`, `minmax`) on `.nii`/`.nii.gz` files under `/data`, saving a geometry-preserving NIfTI-1 output atomically into non-mounted in-memory `/data` (mounted inputs auto-redirect to `derivatives/<mount>/<subpath>/`; explicit mounted destinations are refused). Requires user approval.",
     inputSchema: makeAiJsonSchema({
       type: "object",
       properties: {
         op: {
           type: "string",
-          enum: ["erode", "dilate", "intersect", "union", "subtract", "apply-mask", "zscore", "minmax"],
+          enum: [
+            "threshold",
+            "binarize",
+            "erode",
+            "dilate",
+            "intersect",
+            "union",
+            "subtract",
+            "apply-mask",
+            "zscore",
+            "minmax",
+          ],
           description: "3D volume/mask operation to run.",
         },
         inputPath: {
@@ -563,6 +574,14 @@ export const NEURODESK_AI_TOOL_SPECS: readonly AiToolSpec[] = [
           minimum: 1,
           maximum: 5,
           description: "Spherical morphological radius in voxels for `erode`/`dilate` (default: 1, max: 5).",
+        },
+        minThreshold: {
+          type: "number",
+          description: "Lower intensity bound for `threshold` or `binarize`.",
+        },
+        maxThreshold: {
+          type: "number",
+          description: "Upper intensity bound for `threshold` or `binarize`.",
         },
         maskNonZero: {
           type: "boolean",

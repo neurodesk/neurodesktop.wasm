@@ -824,6 +824,51 @@ export function mountStorageAndDiagnosticsPanel(host: StoragePanelHost): Storage
   const shareWorkshopBtn = document.querySelector<HTMLButtonElement>("#storage-share-workshop");
   const importSessionInput = document.querySelector<HTMLInputElement>("#storage-import-session-input");
   const prepareOfflineBtn = document.querySelector<HTMLButtonElement>("#storage-prepare-offline");
+  const cacheHostShellsBtn = document.querySelector<HTMLButtonElement>("#storage-offline-cache-shells");
+  const clearHostShellsBtn = document.querySelector<HTMLButtonElement>("#storage-offline-clear-shells");
+
+  cacheHostShellsBtn?.addEventListener("click", () => {
+    cacheHostShellsBtn.disabled = true;
+    if (clearHostShellsBtn) clearHostShellsBtn.disabled = true;
+    setStorageNote("Precaching host app shells for air-gapped offline boot…");
+    void (async () => {
+      const { cacheHostAppShells } = await import("../storage/offline-readiness.ts");
+      const res = await cacheHostAppShells({
+        onProgress: (done, total) => {
+          setStorageNote(`Precaching host app shells (${done}/${total} files)…`);
+        },
+      });
+      setStorageNote(
+        `Cached ${res.cachedFiles} host app shell file(s) (${formatSize(res.totalBytes)}, v${res.version}) for offline boot.`,
+      );
+      await refreshStoragePopover();
+    })()
+      .catch((err) => {
+        setStorageNote(`Cache App Shells failed: ${errorText(err)}`);
+      })
+      .finally(() => {
+        cacheHostShellsBtn.disabled = false;
+        if (clearHostShellsBtn) clearHostShellsBtn.disabled = false;
+      });
+  });
+
+  clearHostShellsBtn?.addEventListener("click", () => {
+    clearHostShellsBtn.disabled = true;
+    if (cacheHostShellsBtn) cacheHostShellsBtn.disabled = true;
+    void (async () => {
+      const { clearHostAppShellsCache } = await import("../storage/offline-readiness.ts");
+      await clearHostAppShellsCache();
+      setStorageNote("Cleared opt-in Host App Shell offline cache.");
+      await refreshStoragePopover();
+    })()
+      .catch((err) => {
+        setStorageNote(`Clear Shell Cache failed: ${errorText(err)}`);
+      })
+      .finally(() => {
+        clearHostShellsBtn.disabled = false;
+        if (cacheHostShellsBtn) cacheHostShellsBtn.disabled = false;
+      });
+  });
 
   prepareOfflineBtn?.addEventListener("click", () => {
     if (opfs.isReadOnly()) {

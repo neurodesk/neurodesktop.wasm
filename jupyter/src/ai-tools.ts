@@ -18,8 +18,10 @@ import {
   BROWSER_LOCAL_PROVIDER_ID,
   BROWSER_LOCAL_PROVIDER_NAME,
   formatLocalLlmStatusLabel,
+  getActiveBrowserLocalModelId,
   isBrowserLocalLanguageModel,
   markBrowserLocalLanguageModel,
+  subscribeActiveBrowserLocalModel,
   subscribeLocalLlmStatus,
   subscribeLocalPrivacyQuotaCleared,
   subscribeLocalPrivacyQuotaWarning,
@@ -265,7 +267,7 @@ export const neurodeskAiToolsPlugin: JupyterFrontEndPlugin<void> = {
         description:
           "In-browser ONNX LLM via WebGPU/WASM (self-hosted Transformers.js). Prompts and clinical data never leave your browser; weights cache locally, network/MCP tools are blocked for zero egress, and local tool calls obey the same approval policy.",
         factory: (options) =>
-          createLazyBrowserLocalLanguageModel(options.model || BROWSER_LOCAL_MODELS[0], {
+          createLazyBrowserLocalLanguageModel(options.model || getActiveBrowserLocalModelId(), {
             allowedLocalToolNames: () => ZERO_EGRESS_LOCAL_TOOL_NAMES,
             verifyLocalTool: (tool) => {
               const local = toolRegistry?.get(tool.name) as
@@ -299,6 +301,30 @@ export const neurodeskAiToolsPlugin: JupyterFrontEndPlugin<void> = {
             getBlockedRemoteToolNames: async () =>
               hasUnguardedMcpRisk() ? ZERO_EGRESS_LOCAL_TOOL_NAMES : new Set<string>(),
           }) as ReturnType<IProviderRegistry["createChatModel"]> & object,
+      });
+
+      // Keep Jupyternaut's configured Neurodesk Local provider synced when the user switches
+      // active local models from the Offline Readiness / Multi-Model Manager dialog.
+      subscribeActiveBrowserLocalModel((nextModelId) => {
+        if (!agentSettings) return;
+        void agentSettings.ready
+          .then(async () => {
+            const cfg = agentSettings.config as unknown as {
+              providers?: Array<{ id?: string; provider?: string; model?: string }>;
+            };
+            const updateProvider = (
+              agentSettings as unknown as {
+                updateProvider?: (id: string, patch: { model: string }) => Promise<void>;
+              }
+            ).updateProvider;
+            if (!Array.isArray(cfg?.providers) || typeof updateProvider !== "function") return;
+            for (const p of cfg.providers) {
+              if (p?.provider === BROWSER_LOCAL_PROVIDER_ID && p.id && p.model !== nextModelId) {
+                await updateProvider.call(agentSettings, p.id, { model: nextModelId }).catch(() => {});
+              }
+            }
+          })
+          .catch(() => {});
       });
 
       const statusBadge = new Widget();

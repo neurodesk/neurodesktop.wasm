@@ -50,6 +50,22 @@ export function createJupyterStorageSlice(deps: JupyterStorageSliceDeps) {
       return (await loadStorageBridge()).clearJupyterShellCache(ctx);
     },
 
+    async cacheHostAppShells(onProgress?: (done: number, total: number) => void) {
+      return (await loadStorageBridge()).cacheHostShells(ctx, onProgress);
+    },
+
+    async clearHostAppShellsCache() {
+      return (await loadStorageBridge()).clearHostShellsCache(ctx);
+    },
+
+    async cacheLocalAiRuntime(onProgress?: (done: number, total: number, fileName?: string) => void) {
+      return (await loadStorageBridge()).cacheLocalAiRuntime(ctx, onProgress);
+    },
+
+    async clearLocalAiRuntimeCache() {
+      return (await loadStorageBridge()).clearLocalAiRuntimeCacheBridge(ctx);
+    },
+
     async runBrainMask(inputPath: string, outputPath?: string) {
       const releaseBusy = trackBusyPath(inputPath);
       try {
@@ -76,6 +92,8 @@ export function createJupyterStorageSlice(deps: JupyterStorageSliceDeps) {
       secondPath?: string;
       outputPath?: string;
       radius?: number;
+      minThreshold?: number;
+      maxThreshold?: number;
       maskNonZero?: boolean;
       frame?: number;
       signal?: AbortSignal;

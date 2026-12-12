@@ -90,6 +90,18 @@ export interface ClusterMaskSaveResult {
   warnings: string[];
 }
 
+export interface VolumeMathRunResult {
+  path: string;
+  bytes: number;
+  op: import("./volume-math.ts").VolumeMathOp;
+  datatype: "int16" | "float32";
+  nonzeroVoxels: number;
+  nonzeroVolumeMl: number;
+  min: number;
+  max: number;
+  addedAsOverlay: boolean;
+}
+
 export interface NiivueController {
   element: HTMLElement;
   resize: () => void;
@@ -149,6 +161,13 @@ export interface NiivueController {
   computeBrainMask: (opts?: { addAsOverlay?: boolean }) => Promise<BrainMaskSaveResult>;
   computeAtlasVolumetry?: () => import("./volumetry.ts").AtlasVolumetryResult | undefined;
   saveAtlasVolumetryTsv?: () => Promise<{ path: string; bytes: number; result: import("./volumetry.ts").AtlasVolumetryResult }>;
+  runVolumeMath?: (opts?: {
+    op?: import("./volume-math.ts").VolumeMathOp;
+    minThreshold?: number;
+    maxThreshold?: number;
+    radius?: number;
+    addAsOverlay?: boolean;
+  }) => Promise<VolumeMathRunResult>;
   saveScreenshot: (filename?: string) => void;
 }
 

@@ -19,6 +19,81 @@ export const BROWSER_LOCAL_MODEL_DTYPES: Record<string, { webgpu: string; wasm: 
   "HuggingFaceTB/SmolLM2-135M-Instruct": { webgpu: "q4f16", wasm: "q4" },
 };
 
+/** Recommended minimum device RAM (GiB) per built-in local ONNX model. */
+export const BROWSER_LOCAL_MODEL_MEMORY_GB: Record<string, number> = {
+  "onnx-community/Qwen2.5-0.5B-Instruct": 4,
+  "HuggingFaceTB/SmolLM2-360M-Instruct": 3,
+  "HuggingFaceTB/SmolLM2-135M-Instruct": 2,
+};
+
+/**
+ * Returns a non-blocking memory advisory if the device reports less RAM (`navigator.deviceMemory`)
+ * than recommended for `modelId` (recommends SmolLM2-135M on constrained devices).
+ */
+export function getLocalModelMemoryWarning(modelId: string, deviceMemoryGb?: number): string | undefined {
+  const reported =
+    typeof deviceMemoryGb === "number"
+      ? deviceMemoryGb
+      : typeof navigator !== "undefined"
+        ? (navigator as unknown as { deviceMemory?: number }).deviceMemory
+        : undefined;
+  if (typeof reported !== "number" || !Number.isFinite(reported) || reported <= 0) return undefined;
+  const required = BROWSER_LOCAL_MODEL_MEMORY_GB[modelId] ?? 4;
+  if (reported < required) {
+    const short = modelId.split("/").pop() ?? modelId;
+    return `Device reports ~${reported} GiB RAM (${short} recommends ≥${required} GiB; SmolLM2-135M-Instruct uses less memory).`;
+  }
+  return undefined;
+}
+
+const ACTIVE_LOCAL_MODEL_STORAGE_KEY = "neurodesk.localAi.activeModel";
+let activeBrowserLocalModelId: string | undefined;
+const activeModelListeners = new Set<(modelId: string) => void>();
+
+export function getActiveBrowserLocalModelId(): string {
+  if (activeBrowserLocalModelId && (BROWSER_LOCAL_MODELS as readonly string[]).includes(activeBrowserLocalModelId)) {
+    return activeBrowserLocalModelId;
+  }
+  try {
+    const stored = typeof localStorage !== "undefined" ? localStorage.getItem(ACTIVE_LOCAL_MODEL_STORAGE_KEY) : null;
+    if (stored && (BROWSER_LOCAL_MODELS as readonly string[]).includes(stored)) {
+      activeBrowserLocalModelId = stored;
+      return stored;
+    }
+  } catch {
+    // Ignore storage read errors in private/restricted tabs
+  }
+  return BROWSER_LOCAL_MODELS[0];
+}
+
+export function setActiveBrowserLocalModelId(modelId: string): string {
+  const clean = modelId.trim();
+  if (!(BROWSER_LOCAL_MODELS as readonly string[]).includes(clean)) {
+    throw new Error(`Unsupported local AI model: ${modelId}`);
+  }
+  activeBrowserLocalModelId = clean;
+  try {
+    if (typeof localStorage !== "undefined") {
+      localStorage.setItem(ACTIVE_LOCAL_MODEL_STORAGE_KEY, clean);
+    }
+  } catch {
+    // Ignore storage quota/security errors
+  }
+  for (const listener of [...activeModelListeners]) {
+    try {
+      listener(clean);
+    } catch {}
+  }
+  return clean;
+}
+
+export function subscribeActiveBrowserLocalModel(listener: (modelId: string) => void): () => void {
+  activeModelListeners.add(listener);
+  return () => {
+    activeModelListeners.delete(listener);
+  };
+}
+
 export interface LocalChatMessage {
   role: "system" | "user" | "assistant";
   content: string;
@@ -146,6 +221,8 @@ export interface LocalLlmStatus {
   file?: string;
   loadedBytes?: number;
   totalBytes?: number;
+  tokensPerSec?: number;
+  memoryWarning?: string;
   message?: string;
 }
 
@@ -201,8 +278,13 @@ export function formatLocalLlmStatusLabel(status: LocalLlmStatus): string {
     }
     case "generating":
       return `Local AI${dev ? ` (${dev})` : ""}: generating…`;
-    case "ready":
-      return `Local AI${dev ? ` (${dev})` : ""}: ${shortModel} ready`;
+    case "ready": {
+      const tps =
+        typeof status.tokensPerSec === "number" && Number.isFinite(status.tokensPerSec) && status.tokensPerSec > 0
+          ? ` · ${status.tokensPerSec.toFixed(1)} tok/s`
+          : "";
+      return `Local AI${dev ? ` (${dev})` : ""}: ${shortModel} ready${tps}`;
+    }
     case "error":
       return `Local AI: ${status.message || "error"}`;
   }

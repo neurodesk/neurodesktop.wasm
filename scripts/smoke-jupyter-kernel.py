@@ -38,17 +38,15 @@ OVERALL_BUDGET_S = 480.0
 TEARDOWN_TIMEOUT_S = 15.0
 T = TypeVar("T")
 
-_HTTP_5XX_RE = re.compile(r"\bstatus of 5\d\d\b", re.IGNORECASE)
-# Exact configured Neurodesk CVMFS Stratum-1 mirror hostnames (kept in 1:1 parity with `src/repository.ts`).
-_CVMFS_MIRROR_HOSTS = frozenset({
-    "s1brisbane-cvmfs.openhtc.io",
-    "s1perth-cvmfs.openhtc.io",
-    "s1fnal-cvmfs.openhtc.io",
-    "s1bnl-cvmfs.openhtc.io",
-    "s1nikhef-cvmfs.openhtc.io",
-    "s1ral-cvmfs.openhtc.io",
-})
-_CVMFS_REPO_PATH_PREFIX = "/cvmfs/neurodesk.ardc.edu.au/"
+_SCRIPTS_DIR = str(Path(__file__).resolve().parent)
+if _SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPTS_DIR)
+
+from cvmfs_mirrors import (  # noqa: E402
+    CVMFS_MIRROR_HOSTS as _CVMFS_MIRROR_HOSTS,
+    CVMFS_REPO_PATH_PREFIX as _CVMFS_REPO_PATH_PREFIX,
+    is_benign_cvmfs_mirror_5xx,
+)
 
 
 def is_benign_console_error(text: str, url: str) -> bool:
@@ -57,13 +55,7 @@ def is_benign_console_error(text: str, url: str) -> bool:
     when multi-mirror failover succeeds.
     Never suppresses loopback, non-mirror, non-repository-path, JS exception, or HTTP 4xx errors.
     """
-    if not _HTTP_5XX_RE.search(text) or not url:
-        return False
-    parsed = urlsplit(url)
-    if parsed.scheme != "https" or parsed.port is not None:
-        return False
-    host = (parsed.hostname or "").lower()
-    return host in _CVMFS_MIRROR_HOSTS and parsed.path.startswith(_CVMFS_REPO_PATH_PREFIX)
+    return is_benign_cvmfs_mirror_5xx(text, url)
 
 
 def _log(t0: float, msg: str) -> None:

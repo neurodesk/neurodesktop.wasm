@@ -10,7 +10,7 @@ import { isMeshFile } from "../niivue/formats.ts";
 import type { NiivueHostIO } from "../niivue/host-io.ts";
 import type { CrosshairSyncBus, CrosshairSyncMessage } from "../niivue/sync.ts";
 import type { NiivueOpenSpec } from "../niivue/view-types.ts";
-import { outputPathFor } from "../storage/mount-paths.ts";
+import { memoryOutputPathFor, outputPathFor } from "../storage/mount-paths.ts";
 import type { OpfsPersistence } from "../storage/opfs.ts";
 import type { WorkspaceProvider } from "./files.ts";
 
@@ -83,6 +83,21 @@ function createWorkspaceHostIo(deps: VsCodeNiivueDeps): NiivueHostIO {
       return { size: st?.size ?? 0 };
     },
     outputPathFor: (wanted) => outputPathFor(workspace, normalize(wanted)),
+    memoryOutputPathFor: (wanted) => memoryOutputPathFor(workspace, normalize(wanted)),
+    commitMemoryFile: async (path, bytes) => {
+      if (opfs?.isReadOnly()) {
+        throw new Error("This tab is read-only — reload to acquire the /data OPFS write lock before saving.");
+      }
+      const mapped = memoryOutputPathFor(workspace, normalize(path));
+      if (mapped.redirected) {
+        throw new Error(`Refusing to write into mounted host folder "${mapped.mountName ?? path.split("/")[0]}".`);
+      }
+      workspace.commitStagedMemoryFiles(
+        new Map([[mapped.path, bytes]]),
+        new Map([[mapped.path, { existed: false }]]),
+      );
+      files.touched();
+    },
     writeFile: async (path, bytes) => {
       if (opfs?.isReadOnly()) {
         throw new Error("This tab is read-only — reload to acquire the /data OPFS write lock before saving.");

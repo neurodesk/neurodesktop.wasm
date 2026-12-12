@@ -10,6 +10,14 @@ import {
   type CohortRuntimeDeps,
   type CohortSummaryResult,
 } from "./cohort-engine.ts";
+import {
+  buildCohortVolumetryNotebook,
+  discoverAtlasCandidates,
+  formatCohortVolumetryLongTsv,
+  formatCohortVolumetryWideTsv,
+  runBatchAtlasVolumetry,
+  type CohortVolumetryResult,
+} from "./cohort-volumetry.ts";
 import { buildCohortAnalysisNotebook } from "./cohort-notebook.ts";
 import { buildCohortReportHtml } from "./cohort-report.ts";
 import { deriveDwiSidecarPaths, inspectDwiSidecars } from "./dwi-core.ts";
@@ -98,6 +106,10 @@ export class CohortWorkbenchWidget extends Widget {
   private readonly _exportTsvBtn: HTMLButtonElement;
   private readonly _exportHtmlBtn: HTMLButtonElement;
   private readonly _openNbBtn: HTMLButtonElement;
+  private readonly _atlasInput: HTMLInputElement;
+  private readonly _runVoluBtn: HTMLButtonElement;
+  private readonly _exportVoluBtn: HTMLButtonElement;
+  private readonly _openVoluNbBtn: HTMLButtonElement;
   private readonly _statusEl: HTMLDivElement;
   private readonly _healthBannerEl: HTMLDivElement;
   private readonly _warningsEl: HTMLDivElement;
@@ -107,9 +119,14 @@ export class CohortWorkbenchWidget extends Widget {
   private _runGen = 0;
   private _healthGen = 0;
   private _grandAvgGen = 0;
+  private _voluGen = 0;
+  private _voluAbort: AbortController | undefined;
   private _cancelRequested = false;
   private _running = false;
   private _lastResult: CohortSummaryResult | undefined;
+  private _lastVolumetryResult: CohortVolumetryResult | undefined;
+  private _lastVoluLongTsvPath: string | undefined;
+  private _lastVoluWideTsvPath: string | undefined;
   private _lastGrandAvg: GrandAverageErpResult | undefined;
   private _lastExportedTsvPath: string | undefined;
 
@@ -283,6 +300,48 @@ export class CohortWorkbenchWidget extends Widget {
     row2.append(this._exportTsvBtn, this._exportHtmlBtn, this._openNbBtn);
     top.append(row2);
 
+    const voluRow = document.createElement("div");
+    voluRow.dataset.testid = "nd-cohort-volumetry-bar";
+    voluRow.style.cssText =
+      "display:flex;flex-wrap:wrap;align-items:center;gap:6px;padding-top:4px;border-top:1px dashed var(--jp-border-color2);font-size:11px;";
+
+    const atlasLabel = document.createElement("span");
+    atlasLabel.style.fontWeight = "600";
+    atlasLabel.textContent = "Batch Atlas Volumetry:";
+
+    this._atlasInput = document.createElement("input");
+    this._atlasInput.type = "text";
+    this._atlasInput.placeholder = "Atlas .nii.gz path (e.g. atlas_dseg.nii.gz)";
+    this._atlasInput.setAttribute("aria-label", "Atlas NIfTI path for batch cohort volumetry");
+    this._atlasInput.dataset.testid = "nd-cohort-atlas-path";
+    this._atlasInput.style.cssText = `${INPUT_CSS}min-width:210px;`;
+
+    this._runVoluBtn = document.createElement("button");
+    this._runVoluBtn.type = "button";
+    this._runVoluBtn.textContent = "Run Batch Volumetry";
+    this._runVoluBtn.dataset.testid = "cohort-run-volumetry";
+    this._runVoluBtn.style.cssText = BTN_CSS;
+    this._runVoluBtn.addEventListener("click", () => void this._runBatchVolumetry());
+
+    this._exportVoluBtn = document.createElement("button");
+    this._exportVoluBtn.type = "button";
+    this._exportVoluBtn.textContent = "Export Volumetry TSV";
+    this._exportVoluBtn.dataset.testid = "cohort-export-volumetry";
+    this._exportVoluBtn.style.cssText = BTN_CSS;
+    this._exportVoluBtn.disabled = true;
+    this._exportVoluBtn.addEventListener("click", () => void this._exportVolumetryTsv());
+
+    this._openVoluNbBtn = document.createElement("button");
+    this._openVoluNbBtn.type = "button";
+    this._openVoluNbBtn.textContent = "Volumetry Stats Notebook";
+    this._openVoluNbBtn.dataset.testid = "cohort-volumetry-notebook";
+    this._openVoluNbBtn.style.cssText = BTN_CSS;
+    this._openVoluNbBtn.disabled = true;
+    this._openVoluNbBtn.addEventListener("click", () => void this._openVolumetryNotebook());
+
+    voluRow.append(atlasLabel, this._atlasInput, this._runVoluBtn, this._exportVoluBtn, this._openVoluNbBtn);
+    top.append(voluRow);
+
     this._statusEl = document.createElement("div");
     this._statusEl.dataset.testid = "nd-cohort-status";
     this._statusEl.style.cssText = "font-size:11px;color:var(--jp-ui-font-color2);";
@@ -318,6 +377,9 @@ export class CohortWorkbenchWidget extends Widget {
 
   override dispose(): void {
     this._runGen++;
+    this._voluGen++;
+    this._voluAbort?.abort();
+    this._voluAbort = undefined;
     super.dispose();
   }
 
@@ -893,6 +955,207 @@ export class CohortWorkbenchWidget extends Widget {
       this._statusEl.textContent = `Opened Pyodide group analysis notebook: /data/${nbPath}`;
     } catch (err) {
       void showErrorMessage("Create Group Notebook Failed", errorMessage(err));
+    }
+  }
+
+  private async _commitMemoryText(relPath: string, text: string): Promise<string> {
+    const bridge = getBridge();
+    const bytes = new TextEncoder().encode(text);
+    const mapper = bridge.memoryOutputPathFor ?? bridge.outputPathFor;
+    const mapped = mapper ? mapper(relPath) : { path: relPath, redirected: false };
+    const slash = mapped.path.lastIndexOf("/");
+    const dir = slash >= 0 ? mapped.path.slice(0, slash) : "derivatives";
+    const file = slash >= 0 ? mapped.path.slice(slash + 1) : mapped.path;
+    const uniqueTarget = bridge.unique ? await bridge.unique(dir, file) : mapped.path;
+    if (bridge.commitStagedMemoryFiles) {
+      await bridge.commitStagedMemoryFiles(
+        [{ path: uniqueTarget, bytes }],
+        [{ path: uniqueTarget, existed: false }],
+      );
+      return uniqueTarget;
+    }
+    if (uniqueTarget.includes("/")) {
+      const parts = uniqueTarget.split("/").slice(0, -1);
+      let cur = "";
+      for (const p of parts) {
+        cur = cur ? `${cur}/${p}` : p;
+        try {
+          await bridge.mkdir(cur);
+        } catch {}
+      }
+    }
+    await bridge.write(uniqueTarget, bytes);
+    return uniqueTarget;
+  }
+
+  private async _runBatchVolumetry(): Promise<void> {
+    const bridge = getBridge();
+    if (!bridge.runAtlasVolumetry) {
+      void showErrorMessage("Batch Volumetry Unavailable", "Host bridge does not expose Zero-VM atlas volumetry.");
+      return;
+    }
+    const root = this._rootSelect.value;
+    let atlasPath = this._atlasInput.value.trim().replace(/^\/+/, "");
+    if (!atlasPath) {
+      const discovered = await discoverAtlasCandidates((dir) => bridge.list(dir), root);
+      if (discovered.length > 0) {
+        atlasPath = discovered[0];
+        this._atlasInput.value = atlasPath;
+      }
+    }
+    if (!atlasPath) {
+      void showErrorMessage(
+        "Atlas Required",
+        "Enter or place a label atlas (.nii / .nii.gz, e.g. *_dseg.nii.gz) under /data first.",
+      );
+      return;
+    }
+
+    this._voluAbort?.abort();
+    const ac = new AbortController();
+    this._voluAbort = ac;
+    const gen = ++this._voluGen;
+    this._runVoluBtn.disabled = true;
+    this._exportVoluBtn.disabled = true;
+    this._openVoluNbBtn.disabled = true;
+    this._statusEl.textContent = `Running Zero-VM batch atlas volumetry with /data/${atlasPath}…`;
+
+    try {
+      const res = await runBatchAtlasVolumetry(
+        {
+          listDir: (dir) => bridge.list(dir),
+          runAtlasVolumetry: (opts) => bridge.runAtlasVolumetry!(opts),
+        },
+        {
+          root,
+          atlasPath,
+          suffixFilter: this._suffixInput.value.trim() || undefined,
+          signal: ac.signal,
+          onProgress: (done, total, cur) => {
+            if (gen === this._voluGen && !this.isDisposed) {
+              this._statusEl.textContent = `Batch atlas volumetry (${done}/${total}): ${cur}`;
+            }
+          },
+        },
+      );
+      if (gen !== this._voluGen || this.isDisposed) return;
+      this._lastVolumetryResult = res;
+      this._lastVoluLongTsvPath = undefined;
+      this._lastVoluWideTsvPath = undefined;
+      this._exportVoluBtn.disabled = res.rows.length === 0;
+      this._openVoluNbBtn.disabled = res.rows.length === 0;
+      this._renderBatchVolumetryTable(res);
+      this._statusEl.textContent =
+        `Batch atlas volumetry complete: ${res.succeededSubjects}/${res.scannedSubjects} scan(s) succeeded, ` +
+        `${res.groupSummary.length} ROI(s) summarized` +
+        (res.failedSubjects > 0 ? ` (${res.failedSubjects} failed)` : "") +
+        ".";
+    } catch (err) {
+      if (gen !== this._voluGen || this.isDisposed) return;
+      if (err instanceof DOMException && err.name === "AbortError") {
+        this._statusEl.textContent = "Batch atlas volumetry cancelled.";
+        return;
+      }
+      this._statusEl.textContent = `Batch atlas volumetry failed: ${errorMessage(err)}`;
+      void showErrorMessage("Batch Atlas Volumetry Failed", errorMessage(err));
+    } finally {
+      if (this._voluAbort === ac) this._voluAbort = undefined;
+      if (!this.isDisposed && gen === this._voluGen) {
+        this._runVoluBtn.disabled = false;
+      }
+    }
+  }
+
+  private _renderBatchVolumetryTable(res: CohortVolumetryResult): void {
+    this._tableHost.replaceChildren();
+    if (res.groupSummary.length === 0) {
+      const empty = document.createElement("div");
+      empty.textContent =
+        res.failedSubjects > 0
+          ? `All ${res.failedSubjects} scan(s) failed atlas volumetry. Check space/affine alignment or export TSV for per-scan errors.`
+          : "No overlapping ROI labels found across scanned volumes.";
+      this._tableHost.append(empty);
+      return;
+    }
+    const table = document.createElement("table");
+    table.dataset.testid = "cohort-volumetry-table";
+    table.style.cssText = "width:100%;border-collapse:collapse;font-size:11px;";
+    const thead = document.createElement("thead");
+    const hr = document.createElement("tr");
+    for (const col of ["ROI ID", "Label", "N", "Mean Vol (mm³)", "SD (mm³)", "Min–Max (mm³)", "Mean Intensity", "Outliers (|z|>2.5)"]) {
+      const th = document.createElement("th");
+      th.textContent = col;
+      th.style.cssText = "text-align:left;padding:4px 7px;border-bottom:1px solid var(--jp-border-color1);";
+      hr.append(th);
+    }
+    thead.append(hr);
+    const tbody = document.createElement("tbody");
+    for (const g of res.groupSummary) {
+      const tr = document.createElement("tr");
+      const cells = [
+        String(g.labelId),
+        g.labelName,
+        String(g.subjectCount),
+        g.meanVolumeMm3.toFixed(1),
+        g.sdVolumeMm3.toFixed(1),
+        `${g.minVolumeMm3.toFixed(1)} – ${g.maxVolumeMm3.toFixed(1)}`,
+        Number.isFinite(g.meanIntensity) ? g.meanIntensity.toFixed(3) : "n/a",
+        g.outlierSubjects.length > 0 ? g.outlierSubjects.join(", ") : "none",
+      ];
+      for (const c of cells) {
+        const td = document.createElement("td");
+        td.textContent = c;
+        td.style.cssText = "padding:4px 7px;border-bottom:1px solid var(--jp-border-color2);white-space:nowrap;";
+        tr.append(td);
+      }
+      tbody.append(tr);
+    }
+    table.append(thead, tbody);
+    this._tableHost.append(table);
+  }
+
+  private async _exportVolumetryTsv(): Promise<{ longPath: string; widePath: string } | undefined> {
+    if (!this._lastVolumetryResult) return undefined;
+    try {
+      const longTsv = formatCohortVolumetryLongTsv(this._lastVolumetryResult);
+      const wideTsv = formatCohortVolumetryWideTsv(this._lastVolumetryResult);
+      const longPath = await this._commitMemoryText("derivatives/cohort_volumetry.tsv", longTsv);
+      const widePath = await this._commitMemoryText("derivatives/cohort_volumetry_wide.tsv", wideTsv);
+      this._lastVoluLongTsvPath = longPath;
+      this._lastVoluWideTsvPath = widePath;
+      await this._app.commands.execute("filebrowser:refresh").catch(() => {});
+      this._statusEl.textContent = `Exported cohort volumetry TSVs to /data/${longPath} & /data/${widePath}.`;
+      return { longPath, widePath };
+    } catch (err) {
+      void showErrorMessage("Export Volumetry TSV Failed", errorMessage(err));
+      return undefined;
+    }
+  }
+
+  private async _openVolumetryNotebook(): Promise<void> {
+    if (!this._lastVolumetryResult) return;
+    let longPath = this._lastVoluLongTsvPath;
+    let widePath = this._lastVoluWideTsvPath;
+    if (!longPath || !widePath) {
+      const exported = await this._exportVolumetryTsv();
+      if (!exported) return;
+      longPath = exported.longPath;
+      widePath = exported.widePath;
+    }
+    try {
+      const nbJson = buildCohortVolumetryNotebook({
+        longTsvPath: longPath,
+        wideTsvPath: widePath,
+        atlasPath: this._lastVolumetryResult.atlasPath,
+        scannedSubjects: this._lastVolumetryResult.scannedSubjects,
+        roiCount: this._lastVolumetryResult.groupSummary.length,
+      });
+      const nbPath = await this._commitMemoryText("derivatives/cohort_volumetry_stats.ipynb", nbJson);
+      await this._app.commands.execute("filebrowser:refresh").catch(() => {});
+      await this._app.commands.execute("docmanager:open", { path: nbPath });
+      this._statusEl.textContent = `Opened Cohort Volumetry stats notebook: /data/${nbPath}`;
+    } catch (err) {
+      void showErrorMessage("Create Volumetry Notebook Failed", errorMessage(err));
     }
   }
 }

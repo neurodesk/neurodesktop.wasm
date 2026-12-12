@@ -28,22 +28,90 @@ import {
   type OpfsSummaryReader,
   type StorageSummary,
 } from "./storage-summary.ts";
+import {
+  HOST_PRECACHE_ACTIVE_REL,
+  HOST_PRECACHE_MANIFEST_REL,
+  HOST_SHELL_ACTIVE_CACHE_NAME,
+  HOST_SHELL_GEN_PREFIX,
+  isSafeRelativeManifestPath,
+  JUPYTER_PRECACHE_ACTIVE_REL,
+  JUPYTER_PRECACHE_MANIFEST_REL,
+  JUPYTER_SHELL_ACTIVE_CACHE_NAME,
+  JUPYTER_SHELL_CACHE_NAME,
+  JUPYTER_SHELL_GEN_PREFIX,
+  LOCAL_AI_RUNTIME_ACTIVE_REL,
+  LOCAL_AI_RUNTIME_CACHE_NAME,
+  LOCAL_AI_RUNTIME_FILES,
+  LOCAL_AI_RUNTIME_GEN_PREFIX,
+  parseHostPrecacheManifest,
+  parseJupyterPrecacheManifest,
+  REQUIRED_HOST_BOOT_FILES,
+  REQUIRED_JUPYTER_BOOT_FILES,
+  SHELL_CACHE_NAME,
+  VITE_ASSET_CACHE_NAME,
+  type CacheJupyterShellResult,
+  type JupyterPrecacheManifest,
+  type JupyterPrecacheManifestFile,
+  type JupyterShellCacheAudit,
+  type LocalAiRuntimeCacheAudit,
+  type PinnedRuntimeFile,
+} from "./precache-manifest.ts";
+import {
+  auditHostShellCache,
+  auditJupyterShellCache,
+  auditLocalAiRuntimeCache,
+  cacheHostAppShells,
+  cacheJupyterLiteShell,
+  cacheLocalAiRuntime,
+  clearHostAppShellsCache,
+  clearJupyterLiteShellCache,
+  clearLocalAiRuntimeCache,
+  resolveActiveHostShellCacheName,
+  resolveActiveJupyterShellCacheName,
+  resolveActiveLocalAiRuntimeCacheName,
+} from "./precache-store.ts";
 
-export const SHELL_CACHE_NAME = "neurodesk-shell-v1";
-export const VITE_ASSET_CACHE_NAME = "neurodesk-vite-assets-v1";
-export const JUPYTER_SHELL_CACHE_NAME = "neurodesk-jupyter-shell-v1";
-export const JUPYTER_SHELL_ACTIVE_CACHE_NAME = "neurodesk-jupyter-shell-active-v1";
-export const JUPYTER_SHELL_GEN_PREFIX = "neurodesk-jupyter-shell-gen-";
-export const JUPYTER_PRECACHE_MANIFEST_REL = "jupyter/precache-manifest.json";
-export const JUPYTER_PRECACHE_ACTIVE_REL = "jupyter/precache-active.json";
-export const REQUIRED_JUPYTER_BOOT_FILES: readonly string[] = [
-  "index.html",
-  "lab/index.html",
-  "jupyter-lite.json",
-  "overrides.json",
-  "config-utils.js",
-  "bootstrap.js",
-];
+export {
+  auditHostShellCache,
+  auditJupyterShellCache,
+  auditLocalAiRuntimeCache,
+  cacheHostAppShells,
+  cacheJupyterLiteShell,
+  cacheLocalAiRuntime,
+  clearHostAppShellsCache,
+  clearJupyterLiteShellCache,
+  clearLocalAiRuntimeCache,
+  HOST_PRECACHE_ACTIVE_REL,
+  HOST_PRECACHE_MANIFEST_REL,
+  HOST_SHELL_ACTIVE_CACHE_NAME,
+  HOST_SHELL_GEN_PREFIX,
+  isSafeRelativeManifestPath,
+  JUPYTER_PRECACHE_ACTIVE_REL,
+  JUPYTER_PRECACHE_MANIFEST_REL,
+  JUPYTER_SHELL_ACTIVE_CACHE_NAME,
+  JUPYTER_SHELL_CACHE_NAME,
+  JUPYTER_SHELL_GEN_PREFIX,
+  LOCAL_AI_RUNTIME_ACTIVE_REL,
+  LOCAL_AI_RUNTIME_CACHE_NAME,
+  LOCAL_AI_RUNTIME_FILES,
+  LOCAL_AI_RUNTIME_GEN_PREFIX,
+  parseHostPrecacheManifest,
+  parseJupyterPrecacheManifest,
+  REQUIRED_HOST_BOOT_FILES,
+  REQUIRED_JUPYTER_BOOT_FILES,
+  resolveActiveHostShellCacheName,
+  resolveActiveJupyterShellCacheName,
+  resolveActiveLocalAiRuntimeCacheName,
+  SHELL_CACHE_NAME,
+  VITE_ASSET_CACHE_NAME,
+  type CacheJupyterShellResult,
+  type JupyterPrecacheManifest,
+  type JupyterPrecacheManifestFile,
+  type JupyterShellCacheAudit,
+  type LocalAiRuntimeCacheAudit,
+  type PinnedRuntimeFile,
+};
+
 /** Configured Pyodide CDN version bundled by `@jupyterlite/pyodide-kernel-extension` 0.8.7. */
 export const EXPECTED_PYODIDE_VERSION = "v314.0.6";
 /** Exact built-in Browser-Local AI model catalog (kept in 1:1 parity with `BROWSER_LOCAL_MODELS`). */
@@ -141,790 +209,6 @@ export interface OfflineSavedArchiveLike {
   bytesOnDisk: number;
 }
 
-export interface JupyterPrecacheManifestFile {
-  path: string;
-  bytes: number;
-  sha256: string;
-}
-
-export interface JupyterPrecacheManifest {
-  schemaVersion: 1;
-  version: string;
-  totalBytes: number;
-  files: JupyterPrecacheManifestFile[];
-}
-
-export interface JupyterShellCacheAudit {
-  manifestCached: boolean;
-  version?: string;
-  deployedVersion?: string;
-  stale?: boolean;
-  activeCacheName?: string;
-  manifestFiles: number;
-  cachedFiles: number;
-  totalBytes: number;
-  complete: boolean;
-  missingPaths: string[];
-}
-
-export interface CacheJupyterShellResult {
-  version: string;
-  cacheName: string;
-  cachedFiles: number;
-  totalBytes: number;
-}
-
-function isSafeRelativeManifestPath(raw: unknown): raw is string {
-  if (typeof raw !== "string") return false;
-  const s = raw.trim();
-  if (!s || s !== raw) return false;
-  if (s.startsWith("/") || s.includes("\\") || s.includes("\0") || s.includes("?") || s.includes("#")) return false;
-  if (/^[a-z][a-z0-9+.-]*:/i.test(s)) return false;
-  const parts = s.split("/");
-  for (const p of parts) {
-    if (!p || p === "." || p === "..") return false;
-    let decoded = p;
-    try {
-      decoded = decodeURIComponent(p);
-    } catch {
-      return false;
-    }
-    if (
-      !decoded ||
-      decoded === "." ||
-      decoded === ".." ||
-      decoded.includes("/") ||
-      decoded.includes("\\") ||
-      decoded.includes("\0")
-    ) {
-      return false;
-    }
-  }
-  return true;
-}
-
-async function sha256HexBuffer(buf: ArrayBuffer): Promise<string> {
-  if (typeof crypto === "undefined" || !crypto.subtle) {
-    throw new Error("WebCrypto SHA-256 is unavailable to verify JupyterLite precache assets.");
-  }
-  const digest = await crypto.subtle.digest("SHA-256", buf);
-  const bytes = new Uint8Array(digest);
-  let hex = "";
-  for (let i = 0; i < bytes.length; i++) {
-    hex += bytes[i].toString(16).padStart(2, "0");
-  }
-  return hex;
-}
-
-/** Validates a build-time `/jupyter/precache-manifest.json` payload. */
-export function parseJupyterPrecacheManifest(raw: unknown): JupyterPrecacheManifest {
-  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
-    throw new Error("Invalid JupyterLite precache manifest: expected JSON object.");
-  }
-  const obj = raw as Record<string, unknown>;
-  if (obj.schemaVersion !== 1) {
-    throw new Error(`Unsupported JupyterLite precache manifest schemaVersion: ${String(obj.schemaVersion)}`);
-  }
-  if (typeof obj.version !== "string" || !obj.version.trim()) {
-    throw new Error("Invalid JupyterLite precache manifest: missing version.");
-  }
-  if (!Array.isArray(obj.files) || obj.files.length === 0) {
-    throw new Error("Invalid JupyterLite precache manifest: files list is empty.");
-  }
-  const files: JupyterPrecacheManifestFile[] = [];
-  const seen = new Set<string>();
-  const seenNormalizedUrls = new Set<string>();
-  let computedTotal = 0;
-  for (const item of obj.files) {
-    if (!item || typeof item !== "object" || Array.isArray(item)) {
-      throw new Error("Invalid JupyterLite precache manifest file entry.");
-    }
-    const rec = item as Record<string, unknown>;
-    if (!isSafeRelativeManifestPath(rec.path)) {
-      throw new Error(`Unsafe JupyterLite precache manifest path: ${String(rec.path)}`);
-    }
-    const sentinelPrefix = "/_s1/_s2/jupyter/";
-    const normalizedPathname = new URL(rec.path, `https://precache.local${sentinelPrefix}`).pathname;
-    if (!normalizedPathname.startsWith(sentinelPrefix) || normalizedPathname === sentinelPrefix) {
-      throw new Error(`Unsafe JupyterLite precache manifest path: ${rec.path}`);
-    }
-    if (seen.has(rec.path) || seenNormalizedUrls.has(normalizedPathname)) {
-      throw new Error(`Duplicate JupyterLite precache manifest path: ${rec.path}`);
-    }
-    seen.add(rec.path);
-    seenNormalizedUrls.add(normalizedPathname);
-    if (typeof rec.bytes !== "number" || !Number.isInteger(rec.bytes) || rec.bytes < 0) {
-      throw new Error(`Invalid byte length in JupyterLite precache manifest for ${rec.path}.`);
-    }
-    if (typeof rec.sha256 !== "string" || !/^[0-9a-f]{64}$/i.test(rec.sha256)) {
-      throw new Error(`Missing or invalid sha256 digest in JupyterLite precache manifest for ${rec.path}.`);
-    }
-    const sha256 = rec.sha256.toLowerCase();
-    computedTotal += rec.bytes;
-    files.push({
-      path: rec.path,
-      bytes: rec.bytes,
-      sha256,
-    });
-  }
-  const missingBoot = REQUIRED_JUPYTER_BOOT_FILES.filter((p) => !seen.has(p));
-  if (missingBoot.length > 0) {
-    throw new Error(
-      `Invalid JupyterLite precache manifest: missing required boot file(s): ${missingBoot.join(", ")}.`,
-    );
-  }
-  const totalBytes =
-    typeof obj.totalBytes === "number" && Number.isInteger(obj.totalBytes) && obj.totalBytes >= 0
-      ? obj.totalBytes
-      : computedTotal;
-  return {
-    schemaVersion: 1,
-    version: obj.version.trim(),
-    totalBytes,
-    files,
-  };
-}
-
-interface ActivePointerCandidate {
-  ptrUrl: string;
-  cacheName: string;
-  publishedAtMs: number;
-}
-
-function comparePointerPrecedence(
-  a: { publishedAtMs: number; cacheName: string },
-  b: { publishedAtMs: number; cacheName: string },
-): number {
-  if (a.publishedAtMs !== b.publishedAtMs) {
-    return a.publishedAtMs - b.publishedAtMs;
-  }
-  return a.cacheName < b.cacheName ? -1 : a.cacheName > b.cacheName ? 1 : 0;
-}
-
-async function listScopedActivePointers(
-  baseHref: string,
-  cs: CacheStorage,
-): Promise<{ candidates: ActivePointerCandidate[]; sawVanishedPointer: boolean }> {
-  if (!(await cs.has(JUPYTER_SHELL_ACTIVE_CACHE_NAME))) {
-    return { candidates: [], sawVanishedPointer: false };
-  }
-  const ptrCache = await cs.open(JUPYTER_SHELL_ACTIVE_CACHE_NAME);
-  const exactBasePtrUrl = new URL(`./${JUPYTER_PRECACHE_ACTIVE_REL}`, baseHref).href;
-  const scopedPrefix = `${exactBasePtrUrl}?gen=`;
-  const reqs = await ptrCache.keys();
-  const candidates: ActivePointerCandidate[] = [];
-  let sawVanishedPointer = false;
-  for (const req of reqs) {
-    if (req.url !== exactBasePtrUrl && !req.url.startsWith(scopedPrefix)) continue;
-    try {
-      const resp = await ptrCache.match(req);
-      if (!resp) {
-        sawVanishedPointer = true;
-        continue;
-      }
-      const data = (await resp.clone().json()) as {
-        cacheName?: unknown;
-        publishedAtMs?: unknown;
-      };
-      if (
-        typeof data?.cacheName === "string" &&
-        data.cacheName.startsWith(JUPYTER_SHELL_GEN_PREFIX)
-      ) {
-        const ts =
-          typeof data.publishedAtMs === "number" && Number.isFinite(data.publishedAtMs)
-            ? data.publishedAtMs
-            : 0;
-        candidates.push({ ptrUrl: req.url, cacheName: data.cacheName, publishedAtMs: ts });
-      }
-    } catch {
-      // Ignore malformed pointer entry
-    }
-  }
-  candidates.sort((a, b) => comparePointerPrecedence(b, a));
-  return { candidates, sawVanishedPointer };
-}
-
-/** Resolves the currently active verified JupyterLite precache bucket name. */
-export async function resolveActiveJupyterShellCacheName(
-  baseHref: string,
-  cacheStorage?: CacheStorage,
-): Promise<string | undefined> {
-  const cs = cacheStorage ?? (typeof caches !== "undefined" ? caches : undefined);
-  if (!cs) return undefined;
-  try {
-    for (let pass = 0; pass < 2; pass++) {
-      const { candidates, sawVanishedPointer } = await listScopedActivePointers(baseHref, cs);
-      if (sawVanishedPointer && pass === 0) {
-        // A pointer vanished between keys() and match() (live refresh in progress):
-        // re-scan before returning any surviving older candidate.
-        continue;
-      }
-      let sawMissing = false;
-      for (const c of candidates) {
-        if (await cs.has(c.cacheName)) {
-          if (sawMissing && pass === 0) {
-            // A higher-precedence generation vanished at has(): re-scan once before accepting an older candidate.
-            break;
-          }
-          return c.cacheName;
-        }
-        sawMissing = true;
-      }
-      if (!sawMissing) break;
-    }
-    if (await cs.has(JUPYTER_SHELL_CACHE_NAME)) {
-      return JUPYTER_SHELL_CACHE_NAME;
-    }
-  } catch {
-    // Ignore pointer probe errors
-  }
-  return undefined;
-}
-
-/**
- * Audits whether every asset listed in the cached `/jupyter/precache-manifest.json`
- * is present (with matching byte length) in the active JupyterLite shell generation cache.
- */
-export async function auditJupyterShellCache(
-  baseHref: string,
-  cacheStorage?: CacheStorage,
-  opts?: { deployedVersion?: string },
-): Promise<JupyterShellCacheAudit> {
-  const cs = cacheStorage ?? (typeof caches !== "undefined" ? caches : undefined);
-  if (!cs) {
-    return { manifestCached: false, manifestFiles: 0, cachedFiles: 0, totalBytes: 0, complete: false, missingPaths: [] };
-  }
-  try {
-    const activeCacheName = await resolveActiveJupyterShellCacheName(baseHref, cs);
-    if (!activeCacheName) {
-      return { manifestCached: false, manifestFiles: 0, cachedFiles: 0, totalBytes: 0, complete: false, missingPaths: [] };
-    }
-    const cache = await cs.open(activeCacheName);
-    const manifestUrl = new URL(`./${JUPYTER_PRECACHE_MANIFEST_REL}`, baseHref).href;
-    const manifestResp = await cache.match(manifestUrl);
-    if (!manifestResp) {
-      const keys = await cache.keys();
-      return {
-        manifestCached: false,
-        activeCacheName,
-        manifestFiles: 0,
-        cachedFiles: keys.length,
-        totalBytes: 0,
-        complete: false,
-        missingPaths: [],
-      };
-    }
-    const manifest = parseJupyterPrecacheManifest(await manifestResp.clone().json());
-    const keys = await cache.keys();
-    const cachedSet = new Set(keys.map((req) => req.url));
-    const jupyterBase = new URL("./jupyter/", baseHref).href;
-    let cachedFiles = 0;
-    const missingPaths: string[] = [];
-    for (const file of manifest.files) {
-      const fileUrl = new URL(file.path, jupyterBase).href;
-      if (!cachedSet.has(fileUrl)) {
-        missingPaths.push(file.path);
-        continue;
-      }
-      const resp = await cache.match(fileUrl);
-      const lenHdr = resp?.headers.get("content-length");
-      if (lenHdr !== null && lenHdr !== undefined) {
-        const len = Number(lenHdr);
-        if (!Number.isFinite(len) || len !== file.bytes) {
-          missingPaths.push(file.path);
-          continue;
-        }
-      }
-      cachedFiles += 1;
-    }
-    const stale = Boolean(opts?.deployedVersion && opts.deployedVersion !== manifest.version);
-    return {
-      manifestCached: true,
-      version: manifest.version,
-      ...(opts?.deployedVersion ? { deployedVersion: opts.deployedVersion } : {}),
-      stale,
-      activeCacheName,
-      manifestFiles: manifest.files.length,
-      cachedFiles,
-      totalBytes: manifest.totalBytes,
-      complete: !stale && manifest.files.length > 0 && cachedFiles === manifest.files.length,
-      missingPaths,
-    };
-  } catch {
-    return { manifestCached: false, manifestFiles: 0, cachedFiles: 0, totalBytes: 0, complete: false, missingPaths: [] };
-  }
-}
-
-interface ActivePrecacheRun {
-  promise: Promise<CacheJupyterShellResult>;
-  ac: AbortController;
-  listeners: Set<(done: number, total: number) => void>;
-  subscribers: number;
-  lastDone: number;
-  lastTotal: number;
-}
-
-const activePrecacheRuns = new WeakMap<object, Map<string, ActivePrecacheRun>>();
-
-function getRunMap(cs: CacheStorage): Map<string, ActivePrecacheRun> {
-  let map = activePrecacheRuns.get(cs);
-  if (!map) {
-    map = new Map();
-    activePrecacheRuns.set(cs, map);
-  }
-  return map;
-}
-
-const JUPYTER_PRECACHE_LOCK_NAME = "neurodesk-jupyter-precache-v1";
-
-async function withOptionalPrecacheLock<T>(
-  signal: AbortSignal | undefined,
-  fn: (heldExclusiveLock: boolean) => Promise<T>,
-): Promise<T> {
-  const locks =
-    typeof navigator !== "undefined"
-      ? (navigator as unknown as {
-          locks?: {
-            request?: <R>(
-              name: string,
-              options: { mode: "exclusive"; signal?: AbortSignal },
-              cb: () => Promise<R>,
-            ) => Promise<R>;
-          };
-        }).locks
-      : undefined;
-  if (locks && typeof locks.request === "function") {
-    return await locks.request(
-      JUPYTER_PRECACHE_LOCK_NAME,
-      signal ? { mode: "exclusive", signal } : { mode: "exclusive" },
-      () => fn(true),
-    );
-  }
-  return await fn(false);
-}
-
-async function runStagedJupyterPrecache(
-  cs: CacheStorage,
-  baseHref: string,
-  fetchFn: typeof fetch,
-  concurrency: number,
-  internalAc: AbortController,
-  emitProgress: (done: number, total: number) => void,
-): Promise<CacheJupyterShellResult> {
-  return await withOptionalPrecacheLock(internalAc.signal, async (heldExclusiveLock) => {
-    const manifestUrl = new URL(`./${JUPYTER_PRECACHE_MANIFEST_REL}`, baseHref).href;
-    const activePtrUrl = new URL(`./${JUPYTER_PRECACHE_ACTIVE_REL}`, baseHref).href;
-    const jupyterBase = new URL("./jupyter/", baseHref).href;
-    const previousActiveName = await resolveActiveJupyterShellCacheName(baseHref, cs);
-
-    const manifestResp = await fetchFn(manifestUrl, {
-      cache: "no-store",
-      credentials: "same-origin",
-      signal: internalAc.signal,
-    });
-    if (!manifestResp.ok) {
-      throw new Error(`Failed to fetch JupyterLite precache manifest (HTTP ${manifestResp.status}).`);
-    }
-    const manifestRawText = await manifestResp.text();
-    let manifestJson: unknown;
-    try {
-      manifestJson = JSON.parse(manifestRawText);
-    } catch (err) {
-      throw new Error(`Invalid JupyterLite precache manifest JSON: ${err instanceof Error ? err.message : String(err)}`);
-    }
-    const manifest = parseJupyterPrecacheManifest(manifestJson);
-
-    const safeVer = manifest.version.replace(/[^a-zA-Z0-9._-]/g, "_").slice(0, 32) || "v1";
-    const nonce = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
-    const genCacheName = `${JUPYTER_SHELL_GEN_PREFIX}${safeVer}-${nonce}`;
-    const genCache = await cs.open(genCacheName);
-
-    const total = manifest.files.length;
-    let done = 0;
-    let cursor = 0;
-    let firstError: unknown;
-
-    try {
-      const worker = async (): Promise<void> => {
-        for (;;) {
-          if (internalAc.signal.aborted) {
-            throw firstError ?? new DOMException("JupyterLite precache aborted.", "AbortError");
-          }
-          const idx = cursor++;
-          if (idx >= total) return;
-          const entry = manifest.files[idx];
-          const fileUrl = new URL(entry.path, jupyterBase).href;
-          if (!fileUrl.startsWith(jupyterBase)) {
-            throw new Error(`Refusing to precache path escaping deployment root: ${entry.path}`);
-          }
-          try {
-            const resp = await fetchFn(fileUrl, {
-              cache: "no-cache",
-              credentials: "same-origin",
-              signal: internalAc.signal,
-            });
-            if (!resp.ok || resp.redirected) {
-              throw new Error(
-                `Failed to precache /jupyter/${entry.path} (HTTP ${resp.status}${resp.redirected ? ", redirected" : ""}).`,
-              );
-            }
-            const ct = (resp.headers.get("content-type") || "").toLowerCase();
-            if (!entry.path.endsWith(".html") && ct.startsWith("text/html")) {
-              throw new Error(`Refusing to cache HTML fallback response for /jupyter/${entry.path}.`);
-            }
-            const buf = await resp.arrayBuffer();
-            if (buf.byteLength !== entry.bytes) {
-              throw new Error(
-                `Precache byte-length mismatch for /jupyter/${entry.path}: expected ${entry.bytes}, got ${buf.byteLength}.`,
-              );
-            }
-            const actualSha = await sha256HexBuffer(buf);
-            if (actualSha !== entry.sha256) {
-              throw new Error(
-                `Precache SHA-256 mismatch for /jupyter/${entry.path}: expected ${entry.sha256.slice(0, 12)}…, got ${actualSha.slice(0, 12)}….`,
-              );
-            }
-            const headers = new Headers();
-            const respCt = resp.headers.get("content-type");
-            if (respCt) headers.set("Content-Type", respCt);
-            headers.set("Content-Length", String(buf.byteLength));
-            await genCache.put(
-              fileUrl,
-              new Response(buf, {
-                status: 200,
-                statusText: "OK",
-                headers,
-              }),
-            );
-            done += 1;
-            emitProgress(done, total);
-          } catch (err) {
-            if (firstError === undefined) {
-              firstError = err;
-              internalAc.abort();
-            }
-            throw err;
-          }
-        }
-      };
-
-      await Promise.all(Array.from({ length: Math.min(concurrency, total) }, () => worker()));
-
-      if (internalAc.signal.aborted) {
-        throw firstError ?? new DOMException("JupyterLite precache aborted.", "AbortError");
-      }
-
-      await genCache.put(
-        manifestUrl,
-        new Response(manifestRawText, {
-          status: 200,
-          headers: {
-            "Content-Type": "application/json; charset=utf-8",
-            "Content-Length": String(new TextEncoder().encode(manifestRawText).byteLength),
-          },
-        }),
-      );
-
-      // Verify our staged generation bucket still exists before switching the active pointer.
-      if (!(await cs.has(genCacheName)) || !(await genCache.match(manifestUrl))) {
-        throw new Error("Staged JupyterLite precache generation was removed before publication.");
-      }
-
-      // Atomically publish this generation under its OWN unique pointer key (`precache-active.json?gen=...`)
-      // so rollback cleanup on concurrent clear can NEVER delete another publisher's pointer entry.
-      const myPtrUrl = `${activePtrUrl}?gen=${encodeURIComponent(genCacheName)}`;
-      const publishedAtMs = Date.now();
-      const ptrCache = await cs.open(JUPYTER_SHELL_ACTIVE_CACHE_NAME);
-      const ptrPayload = JSON.stringify({
-        schemaVersion: 1,
-        cacheName: genCacheName,
-        publishedAtMs,
-        version: manifest.version,
-        manifestUrl,
-        cachedAt: new Date(publishedAtMs).toISOString(),
-      });
-      await ptrCache.put(
-        myPtrUrl,
-        new Response(ptrPayload, {
-          status: 200,
-          headers: { "Content-Type": "application/json; charset=utf-8" },
-        }),
-      );
-
-      // Re-verify AFTER pointer write: if cleared concurrently without Web Locks, delete ONLY
-      // `myPtrUrl` (unique to `genCacheName`, never touching any peer publisher's pointer!) and fail.
-      if (!(await cs.has(genCacheName))) {
-        try {
-          if (await cs.has(JUPYTER_SHELL_ACTIVE_CACHE_NAME)) {
-            const livePtr = await cs.open(JUPYTER_SHELL_ACTIVE_CACHE_NAME);
-            await livePtr.delete(myPtrUrl).catch(() => false);
-          }
-        } catch {}
-        throw new Error("Staged JupyterLite precache generation was cleared concurrently during publication.");
-      }
-
-      // Best-effort cleanup AFTER publish:
-      // 1. Retire older pointer keys belonging strictly to THIS deployment (`activePtrUrl`),
-      //    never touching pointers belonging to other deployment paths on the same origin.
-      // 2. Collect ALL remaining live generation names referenced across ALL deployments
-      //    into `protectedCaches` before sweeping superseded `gen-*` buckets.
-      try {
-        if (await cs.has(JUPYTER_SHELL_ACTIVE_CACHE_NAME)) {
-          const livePtrCache = await cs.open(JUPYTER_SHELL_ACTIVE_CACHE_NAME);
-          const scopedPrefix = `${activePtrUrl}?gen=`;
-          const allPtrReqs = await livePtrCache.keys();
-          const myRank = { publishedAtMs, cacheName: genCacheName };
-          const retiredGenNames = new Set<string>();
-          if (previousActiveName && previousActiveName !== genCacheName && previousActiveName.startsWith(JUPYTER_SHELL_GEN_PREFIX)) {
-            retiredGenNames.add(previousActiveName);
-          }
-
-          if (heldExclusiveLock) {
-            for (const req of allPtrReqs) {
-              if (req.url === myPtrUrl) continue;
-              if (req.url === activePtrUrl || req.url.startsWith(scopedPrefix)) {
-                await livePtrCache.delete(req).catch(() => false);
-              }
-            }
-          } else {
-            // Without Web Locks, retire EVERY strictly superseded pointer belonging to THIS
-            // deployment (lower precedence than our newly published `(publishedAtMs, genCacheName)`)
-            // and queue only those retired pointers' generation buckets for deletion, preserving
-            // newer peer publishers, still-staging peers, and other deployments on the origin.
-            for (const req of allPtrReqs) {
-              if (req.url === myPtrUrl) continue;
-              if (req.url !== activePtrUrl && !req.url.startsWith(scopedPrefix)) continue;
-              try {
-                const resp = await livePtrCache.match(req);
-                if (!resp) continue;
-                const data = (await resp.clone().json()) as { cacheName?: unknown; publishedAtMs?: unknown };
-                const otherName = typeof data?.cacheName === "string" ? data.cacheName : "";
-                const otherTs =
-                  typeof data?.publishedAtMs === "number" && Number.isFinite(data.publishedAtMs)
-                    ? data.publishedAtMs
-                    : 0;
-                if (
-                  otherName !== genCacheName &&
-                  comparePointerPrecedence({ publishedAtMs: otherTs, cacheName: otherName }, myRank) < 0
-                ) {
-                  await livePtrCache.delete(req).catch(() => false);
-                  if (otherName.startsWith(JUPYTER_SHELL_GEN_PREFIX)) {
-                    retiredGenNames.add(otherName);
-                  }
-                }
-              } catch {
-                // Ignore malformed pointer entry
-              }
-            }
-          }
-
-          const protectedCaches = new Set<string>([genCacheName]);
-          const remainingReqs = await livePtrCache.keys();
-          for (const req of remainingReqs) {
-            try {
-              const resp = await livePtrCache.match(req);
-              if (!resp) continue;
-              const data = (await resp.clone().json()) as { cacheName?: unknown };
-              if (typeof data?.cacheName === "string" && data.cacheName.startsWith(JUPYTER_SHELL_GEN_PREFIX)) {
-                protectedCaches.add(data.cacheName);
-              }
-            } catch {}
-          }
-          if (heldExclusiveLock) {
-            const names = await cs.keys();
-            await Promise.all(
-              names
-                .filter(
-                  (n) =>
-                    (n.startsWith(JUPYTER_SHELL_GEN_PREFIX) && !protectedCaches.has(n)) ||
-                    n === JUPYTER_SHELL_CACHE_NAME,
-                )
-                .map((n) => cs.delete(n).catch(() => false)),
-            );
-          } else {
-            await Promise.all(
-              [...retiredGenNames]
-                .filter((n) => !protectedCaches.has(n))
-                .map((n) => cs.delete(n).catch(() => false)),
-            );
-            if (await cs.has(JUPYTER_SHELL_CACHE_NAME)) {
-              await cs.delete(JUPYTER_SHELL_CACHE_NAME).catch(() => false);
-            }
-          }
-        }
-      } catch {
-        // Never fail after successful atomic publish.
-      }
-
-      return {
-        version: manifest.version,
-        cacheName: genCacheName,
-        cachedFiles: total,
-        totalBytes: manifest.totalBytes,
-      };
-    } catch (err) {
-      internalAc.abort();
-      // Delete ONLY the failed staging generation so any previously verified offline cache stays intact.
-      await cs.delete(genCacheName).catch(() => {});
-      throw firstError ?? err;
-    }
-  });
-}
-
-/**
- * Fetches `/jupyter/precache-manifest.json`, stages every listed JupyterLite runtime asset
- * into an isolated generation cache with `cache: "no-cache"`, exact byte-length + SHA-256
- * verification, and fail-fast sibling abort, then atomically switches the active cache
- * pointer (`neurodesk-jupyter-shell-active-v1`) so a failed or concurrent refresh NEVER
- * corrupts a previously working offline installation.
- */
-export async function cacheJupyterLiteShell(opts?: {
-  baseHref?: string;
-  fetchImpl?: typeof fetch;
-  cacheStorage?: CacheStorage;
-  concurrency?: number;
-  onProgress?: (done: number, total: number) => void;
-  signal?: AbortSignal;
-}): Promise<CacheJupyterShellResult> {
-  const cs = opts?.cacheStorage ?? (typeof caches !== "undefined" ? caches : undefined);
-  if (!cs) {
-    throw new Error("CacheStorage API is unavailable in this browser.");
-  }
-  const baseHref = opts?.baseHref ?? (typeof location !== "undefined" ? location.href : "");
-  if (!baseHref) {
-    throw new Error("Cannot determine base URL for JupyterLite precache manifest.");
-  }
-  if (opts?.signal?.aborted) {
-    throw new DOMException("JupyterLite precache aborted.", "AbortError");
-  }
-
-  const fetchFn = opts?.fetchImpl ?? fetch;
-  const concurrency = Math.max(1, Math.min(12, Math.trunc(opts?.concurrency ?? 8)));
-  const runKey = new URL("./jupyter/", baseHref).href;
-  const runMap = getRunMap(cs);
-  let run = runMap.get(runKey);
-
-  if (!run) {
-    const ac = new AbortController();
-    const listeners = new Set<(done: number, total: number) => void>();
-    const active: ActivePrecacheRun = {
-      promise: Promise.resolve({ version: "", cacheName: "", cachedFiles: 0, totalBytes: 0 }),
-      ac,
-      listeners,
-      subscribers: 0,
-      lastDone: 0,
-      lastTotal: 0,
-    };
-    const emitProgress = (done: number, total: number) => {
-      active.lastDone = done;
-      active.lastTotal = total;
-      for (const fn of [...active.listeners]) {
-        try {
-          fn(done, total);
-        } catch {}
-      }
-    };
-    active.promise = runStagedJupyterPrecache(cs, baseHref, fetchFn, concurrency, ac, emitProgress).finally(() => {
-      if (runMap.get(runKey) === active) {
-        runMap.delete(runKey);
-      }
-    });
-    run = active;
-    runMap.set(runKey, run);
-  }
-
-  run.subscribers += 1;
-  if (opts?.onProgress) {
-    run.listeners.add(opts.onProgress);
-    if (run.lastTotal > 0) {
-      try {
-        opts.onProgress(run.lastDone, run.lastTotal);
-      } catch {}
-    }
-  }
-
-  const cleanupSubscriber = () => {
-    if (opts?.onProgress) run!.listeners.delete(opts.onProgress);
-    run!.subscribers = Math.max(0, run!.subscribers - 1);
-    if (run!.subscribers === 0 && !run!.ac.signal.aborted) {
-      run!.ac.abort();
-    }
-  };
-
-  if (!opts?.signal) {
-    try {
-      return await run.promise;
-    } finally {
-      cleanupSubscriber();
-    }
-  }
-
-  const sig = opts.signal;
-  return await new Promise<CacheJupyterShellResult>((resolve, reject) => {
-    let settled = false;
-    const onAbort = () => {
-      if (settled) return;
-      settled = true;
-      cleanupSubscriber();
-      reject(new DOMException("JupyterLite precache aborted.", "AbortError"));
-    };
-    if (sig.aborted) {
-      onAbort();
-      return;
-    }
-    sig.addEventListener("abort", onAbort, { once: true });
-    run!.promise.then(
-      (res) => {
-        if (settled) return;
-        settled = true;
-        sig.removeEventListener("abort", onAbort);
-        cleanupSubscriber();
-        resolve(res);
-      },
-      (err) => {
-        if (settled) return;
-        settled = true;
-        sig.removeEventListener("abort", onAbort);
-        cleanupSubscriber();
-        reject(err);
-      },
-    );
-  });
-}
-
-/** Clears ONLY the opt-in JupyterLite shell caches (active pointer, versioned generations, and legacy v1). */
-export async function clearJupyterLiteShellCache(cacheStorage?: CacheStorage): Promise<boolean> {
-  const cs = cacheStorage ?? (typeof caches !== "undefined" ? caches : undefined);
-  if (!cs) return false;
-  // Cancel any in-tab precache runs immediately so Clear doesn't stall waiting for a 26 MiB download.
-  const runMap = activePrecacheRuns.get(cs);
-  if (runMap) {
-    for (const run of runMap.values()) {
-      try {
-        run.ac.abort();
-      } catch {}
-    }
-  }
-  return await withOptionalPrecacheLock(undefined, async () => {
-    let deletedAny = false;
-    try {
-      const names = await cs.keys();
-      for (const name of names) {
-        if (
-          name === JUPYTER_SHELL_ACTIVE_CACHE_NAME ||
-          name === JUPYTER_SHELL_CACHE_NAME ||
-          name.startsWith(JUPYTER_SHELL_GEN_PREFIX)
-        ) {
-          if (await cs.delete(name)) deletedAny = true;
-        }
-      }
-    } catch {
-      // Ignore CacheStorage deletion errors.
-    }
-    return deletedAny;
-  });
-}
-
 export interface OfflineCacheAudit {
   /** Cached same-origin launch HTML pathnames in `neurodesk-shell-v1`. */
   shellHtmlPaths: string[];
@@ -964,6 +248,16 @@ export interface OfflineCacheAudit {
   localAiCacheUnknownSizeEntries?: number;
   /** Optional probe error encountered while inspecting Browser-Local AI caches. */
   localAiCacheError?: string;
+  /** True only when all 6 pinned Local AI runtime files (`transformers.min.js` + ORT Web) are verified cached. */
+  localAiRuntimeCached?: boolean;
+  /** Total bytes of verified cached Local AI runtime assets. */
+  localAiRuntimeBytes?: number;
+  /** True when `/app-precache-manifest.json` host app shells (`index.html`, `containers.html`, `niivue.html`, `jupyter.html`) are verified cached. */
+  hostShellComplete?: boolean;
+  /** Count of cached files in the active Host App Shell generation. */
+  hostShellCachedFiles?: number;
+  /** Total files listed in the cached `/app-precache-manifest.json`. */
+  hostShellManifestFiles?: number;
 }
 
 export type OfflineCheckStatus = "ready" | "partial" | "missing";
@@ -987,6 +281,8 @@ export interface OfflineReadinessReport {
   cvmfsObjects: number;
   storagePersisted?: boolean;
   localAiModelsCached?: string[];
+  localAiRuntimeCached?: boolean;
+  hostShellComplete?: boolean;
   checks: OfflineReadinessCheck[];
 }
 
@@ -1467,6 +763,11 @@ async function defaultInspectOfflineCaches(expectedPyodideVersion: string): Prom
   let localAiCacheBytes = 0;
   let localAiCacheUnknownSizeEntries = 0;
   let localAiCacheError: string | undefined;
+  let localAiRuntimeCached = false;
+  let localAiRuntimeBytes = 0;
+  let hostShellComplete = false;
+  let hostShellCachedFiles = 0;
+  let hostShellManifestFiles = 0;
   try {
     const allowed = new Set(LOCAL_AI_CACHE_NAMES);
     const names = await caches.keys();
@@ -1491,6 +792,23 @@ async function defaultInspectOfflineCaches(expectedPyodideVersion: string): Prom
     }
     const hasWebGpu = await detectUsableWebGpu();
     localAiModelsCached = detectCachedLocalAiModels(mlUrls, { hasWebGpu });
+    const fullPageHref = typeof location !== "undefined" ? location.href : undefined;
+    if (fullPageHref) {
+      const rtAudit = await auditLocalAiRuntimeCache(fullPageHref);
+      localAiRuntimeCached = rtAudit.complete;
+      localAiRuntimeBytes = rtAudit.totalBytes;
+      const hostAudit = await auditHostShellCache(fullPageHref);
+      hostShellComplete = hostAudit.complete;
+      hostShellCachedFiles = hostAudit.cachedFiles;
+      hostShellManifestFiles = hostAudit.manifestFiles;
+      if (hostAudit.complete && !currentShellCached) {
+        currentShellCached = true;
+      }
+      if (hostAudit.complete && requiredShellAssets === 0) {
+        requiredShellAssets = hostAudit.manifestFiles;
+        cachedRequiredShellAssets = hostAudit.cachedFiles;
+      }
+    }
   } catch (err) {
     localAiCacheError = err instanceof Error ? err.message : String(err);
   }
@@ -1513,6 +831,11 @@ async function defaultInspectOfflineCaches(expectedPyodideVersion: string): Prom
     localAiCacheBytes,
     localAiCacheUnknownSizeEntries,
     localAiCacheError,
+    localAiRuntimeCached,
+    localAiRuntimeBytes,
+    hostShellComplete,
+    hostShellCachedFiles,
+    hostShellManifestFiles,
   };
 }
 
@@ -1631,25 +954,40 @@ export async function inspectOfflineReadiness(
         ? `${summary.cvmfsObjects} cached CVMFS obj (${formatSize(summary.cvmfsBytes)}) · save full .simg archives for guaranteed air-gapped use`
         : "No saved .simg archives or cached CVMFS objects yet";
 
-  // 5. Browser-Local AI ONNX cache (optional; measured strictly from LOCAL_AI_CACHE_NAMES, never lmLite)
+  // 5. Browser-Local AI ONNX weights + Transformers.js/ORT runtime (optional)
   const cachedModels = cacheAudit.localAiModelsCached ?? [];
   const localAiEntries = cacheAudit.localAiCacheEntries ?? 0;
-  const localAiBytes = cacheAudit.localAiCacheBytes ?? 0;
+  const localAiBytes = (cacheAudit.localAiCacheBytes ?? 0) + (cacheAudit.localAiRuntimeBytes ?? 0);
   const localAiUnknownCount = cacheAudit.localAiCacheUnknownSizeEntries ?? 0;
   const localAiErr = cacheAudit.localAiCacheError;
-  const mlStatus: OfflineCheckStatus =
-    cachedModels.length > 0 ? "ready" : localAiEntries > 0 ? "partial" : "missing";
+  const runtimeAudited = typeof cacheAudit.localAiRuntimeCached === "boolean";
+  const runtimeCached = cacheAudit.localAiRuntimeCached === true;
+  const mlStatus: OfflineCheckStatus = runtimeAudited
+    ? cachedModels.length > 0 && runtimeCached
+      ? "ready"
+      : cachedModels.length > 0 || runtimeCached || localAiEntries > 0
+        ? "partial"
+        : "missing"
+    : cachedModels.length > 0
+      ? "ready"
+      : localAiEntries > 0
+        ? "partial"
+        : "missing";
   const mlUnknown = localAiUnknownCount > 0 ? ` (+${localAiUnknownCount} unsized)` : "";
   const shortModelNames = cachedModels.map((id) => id.split("/").pop() ?? id).join(", ");
   const mlDetail = localAiErr
     ? `Cache probe error: ${localAiErr}`
-    : cachedModels.length > 0
-      ? localAiEntries > 0
-        ? `${shortModelNames} ONNX weights cached (${localAiEntries} file(s), ${formatSize(localAiBytes)}${mlUnknown}; Transformers.js/ORT runtime loads on demand while online)`
-        : `${shortModelNames} ONNX weights cached (Transformers.js/ORT runtime loads on demand while online)`
-      : localAiEntries > 0
-        ? `${localAiEntries} partial Local AI weight file(s) (${formatSize(localAiBytes)}${mlUnknown}) — no complete Local AI weight set verified yet`
-        : "Optional — click Cache Selected Model or run Neurodesk Local once while online to cache Qwen2.5 or SmolLM2 ONNX weights (weights only; runtime loads on demand)";
+    : cachedModels.length > 0 && runtimeCached
+      ? `${shortModelNames} offline ready (weights + Transformers.js/ORT runtime verified, ${formatSize(localAiBytes)}${mlUnknown})`
+      : cachedModels.length > 0
+        ? localAiEntries > 0
+          ? `${shortModelNames} ONNX weights cached (${localAiEntries} file(s), ${formatSize(localAiBytes)}${mlUnknown}) — click Cache AI Runtime for air-gapped offline inference`
+          : `${shortModelNames} ONNX weights cached — click Cache AI Runtime for air-gapped offline inference`
+        : runtimeCached
+          ? `Local AI runtime verified (${formatSize(cacheAudit.localAiRuntimeBytes ?? 0)}) — click Cache Selected Model to download ONNX weights`
+          : localAiEntries > 0
+            ? `${localAiEntries} partial Local AI weight file(s) (${formatSize(localAiBytes)}${mlUnknown}) — no complete Local AI weight set verified yet`
+            : "Optional — click Cache AI Runtime + Cache Selected Model for 100% air-gapped Qwen2.5 or SmolLM2 inference";
 
   const checks: OfflineReadinessCheck[] = [
     {
@@ -1681,7 +1019,7 @@ export async function inspectOfflineReadiness(
     },
     {
       id: "local-ai",
-      label: "Browser-Local AI Weights (Optional)",
+      label: "Browser-Local AI (Optional)",
       status: mlStatus,
       detail: mlDetail,
       bytes: localAiBytes,
@@ -1707,6 +1045,8 @@ export async function inspectOfflineReadiness(
     cvmfsObjects: summary.cvmfsObjects,
     storagePersisted: summary.storagePersisted,
     localAiModelsCached: cachedModels,
+    localAiRuntimeCached: runtimeCached,
+    hostShellComplete: Boolean(cacheAudit.hostShellComplete),
     checks,
   };
 }

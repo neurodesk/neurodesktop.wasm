@@ -6,9 +6,9 @@
       "description": "Core workspace, NiiVue, BIDS, Boutiques, OPFS, Local Folder Mount, VS Code, Display v2 & Wave Z first-paint/multi-tab smoke"
     },
     "shard-b": {
-      "k": "test_phase2_waves_d_to_h or test_phase3_waves_i_to_k or test_phase11_wave_y or test_phase13_wave_aa or test_phase15_wave_ac or test_phase17_wave_ae",
+      "k": "test_phase2_waves_d_to_h or test_phase3_waves_i_to_k or test_phase11_wave_y or test_phase13_wave_aa or test_phase15_wave_ac or test_phase17_wave_ae or test_phase19_wave_ag",
       "run_isolation": false,
-      "description": "Waves D-K, Wave Y, Wave AA, Wave AC & Wave AE (EEG, QC, NiiVue v5, Connectors, lmLite, Webapps, Cohort, ROI, Full Desktop UI & /data parity, Containers shell + Hosted Session Bundles, Browser-Local LLM, VS Code EEG/NiiVue parity)"
+      "description": "Waves D-K, Wave Y, Wave AA, Wave AC, Wave AE & Wave AG (EEG, QC, NiiVue v5, Connectors, lmLite, Webapps, Cohort, ROI, Full Desktop UI & /data parity, Containers shell + Hosted Session Bundles, Browser-Local LLM, VS Code parity, Volume Math UI, Batch Cohort Volumetry, Offline Host Shells)"
     },
     "shard-c": {
       "k": "test_phase4_waves_l_to_n or test_phase5_waves_o_to_q or test_phase9_wave_w or test_phase10_wave_x or test_phase14_wave_ab or test_phase16_wave_ad or test_phase18_wave_af",

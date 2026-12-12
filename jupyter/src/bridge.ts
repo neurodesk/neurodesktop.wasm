@@ -154,6 +154,8 @@ export interface BridgeOfflineReadinessReport {
   cvmfsObjects: number;
   storagePersisted?: boolean;
   localAiModelsCached?: string[];
+  localAiRuntimeCached?: boolean;
+  hostShellComplete?: boolean;
   checks: BridgeOfflineReadinessCheck[];
 }
 
@@ -751,6 +753,11 @@ export interface NeurodeskBridge {
   blob(path: string): Promise<Blob>;
   isReadOnly(path: string): boolean;
   outputPathFor(wantedPath: string): { path: string; redirected: boolean; mountName?: string };
+  memoryOutputPathFor?(wantedPath: string): { path: string; redirected: boolean; mountName?: string };
+  commitStagedMemoryFiles?(
+    files: Array<{ path: string; bytes: Uint8Array }>,
+    preconditions?: Array<{ path: string; existed: boolean }>,
+  ): Promise<string[]>;
   write(path: string, bytes: Uint8Array): Promise<void>;
   writeIfAbsent?(path: string, bytes: Uint8Array): Promise<boolean>;
   mkdir(path: string): Promise<void>;
@@ -782,6 +789,32 @@ export interface NeurodeskBridge {
     report: BridgeOfflineReadinessReport;
   }>;
   clearJupyterShellCache?(): Promise<{
+    cleared: boolean;
+    report: BridgeOfflineReadinessReport;
+  }>;
+  cacheHostAppShells?(
+    onProgress?: (done: number, total: number) => void,
+  ): Promise<{
+    version: string;
+    cacheName: string;
+    cachedFiles: number;
+    totalBytes: number;
+    report: BridgeOfflineReadinessReport;
+  }>;
+  clearHostAppShellsCache?(): Promise<{
+    cleared: boolean;
+    report: BridgeOfflineReadinessReport;
+  }>;
+  cacheLocalAiRuntime?(
+    onProgress?: (done: number, total: number, fileName?: string) => void,
+  ): Promise<{
+    version: string;
+    cacheName: string;
+    cachedFiles: number;
+    totalBytes: number;
+    report: BridgeOfflineReadinessReport;
+  }>;
+  clearLocalAiRuntimeCache?(): Promise<{
     cleared: boolean;
     report: BridgeOfflineReadinessReport;
   }>;
@@ -838,6 +871,8 @@ export interface NeurodeskBridge {
     secondPath?: string;
     outputPath?: string;
     radius?: number;
+    minThreshold?: number;
+    maxThreshold?: number;
     maskNonZero?: boolean;
     frame?: number;
     signal?: AbortSignal;

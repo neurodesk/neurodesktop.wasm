@@ -123,9 +123,24 @@ export async function startVsCode(ctx: VsCodeShellContext): Promise<void> {
     await importVsCodeSessionBundle(storageDeps);
   });
 
+  vscode.commands.registerCommand("neurodesk.shareWorkshopLink", async () => {
+    const { openVsCodeWorkshopLinkBuilder } = await import("./storage-commands.ts");
+    await openVsCodeWorkshopLinkBuilder(storageDeps);
+  });
+
   vscode.commands.registerCommand("neurodesk.offlineReadiness", async () => {
     const { showVsCodeOfflineReadiness } = await import("./storage-commands.ts");
     await showVsCodeOfflineReadiness(storageDeps);
+  });
+
+  vscode.commands.registerCommand("neurodesk.runAtlasVolumetry", async () => {
+    const { runVsCodeAtlasVolumetry } = await import("./storage-commands.ts");
+    await runVsCodeAtlasVolumetry(storageDeps);
+  });
+
+  vscode.commands.registerCommand("neurodesk.runVolumeMath", async () => {
+    const { runVsCodeVolumeMath } = await import("./storage-commands.ts");
+    await runVsCodeVolumeMath(storageDeps);
   });
 
   registerRuntimeStatus(session, { noboot, errorText });

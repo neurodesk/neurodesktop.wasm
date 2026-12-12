@@ -14,13 +14,13 @@ import {
   neurodeskGitPlugin,
   neurodeskPipelinePlugin,
   neurodeskQcGalleryPlugin,
+  neurodeskToolsPlugin,
   neurodeskWebappsPlugin,
 } from "./lazy-plugins.ts";
 import { niivueMimePlugin, niivueViewerPlugin } from "./niivue.ts";
 import { neurodeskPinningPlugin } from "./pinning.ts";
 import { neurodeskPortsPlugin } from "./ports.ts";
 import { terminalManagerPlugin, terminalRestoreGuardPlugin } from "./terminal.ts";
-import { neurodeskToolsPlugin } from "./tools.ts";
 
 const plugins: (ServiceManagerPlugin<unknown> | JupyterFrontEndPlugin<unknown>)[] = [
   drivePlugin,

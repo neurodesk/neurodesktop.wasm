@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { gzipSync } from "node:zlib";
 import { defineConfig } from "vite";
+import { buildHostPrecacheManifest } from "./scripts/build-host-precache.mjs";
 
 export default defineConfig(({ command }) => ({
   base: "./",
@@ -60,6 +61,12 @@ export default defineConfig(({ command }) => ({
       const bytes = readFileSync(fileURLToPath(import.meta.resolve("unkernel/unkernel.wasm")));
       const asset = this.emitFile({ type: "asset", name: "unkernel.wasm.gz", source: gzipSync(bytes, { level: 9 }) });
       return `export default import.meta.ROLLUP_FILE_URL_${asset}`;
+    },
+  }, {
+    name: "host-app-precache-manifest",
+    apply: "build",
+    closeBundle() {
+      buildHostPrecacheManifest(join(process.cwd(), "dist"));
     },
   }],
   optimizeDeps: {

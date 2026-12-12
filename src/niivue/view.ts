@@ -257,8 +257,8 @@ export function createNiivueViewer(
 
   if (spec.showToolbar !== false) {
     dom.stage.before(meshSection.element, regQcSection.element);
-    // Keep histogram and volumetry panels AFTER `dom.stage` so the main NiiVue WebGL `<canvas>` remains the first `<canvas>` in DOM order.
-    dom.stage.after(histogramSection.element, regQcSection.volumetryElement);
+    // Keep histogram, volumetry, and math panels AFTER `dom.stage` so the main NiiVue WebGL `<canvas>` remains the first `<canvas>` in DOM order.
+    dom.stage.after(histogramSection.element, regQcSection.volumetryElement, regQcSection.mathElement);
   }
 
   const sceneSection = createSceneSection({
@@ -467,6 +467,7 @@ export function createNiivueViewer(
     computeBrainMask: regQcSection.runBrainMask,
     computeAtlasVolumetry: regQcSection.computeAtlasVolumetry,
     saveAtlasVolumetryTsv: regQcSection.saveAtlasVolumetryTsv,
+    runVolumeMath: regQcSection.runVolumeMath,
     saveScreenshot: layerControls.saveScreenshot,
   } satisfies NiivueController;
 }

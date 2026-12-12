@@ -669,6 +669,78 @@ jsonReport.checks.jupyterPrecache = {
 logLine(
   `${"jupyter precache".padEnd(16)} ${String(jupyterPrecache.files.length).padStart(8)} files  [OK] (v=${jupyterPrecache.version}, ${(jupyterPrecache.totalBytes / (1024 * 1024)).toFixed(1)} MiB)`,
 );
+
+// Verify dist/app-precache-manifest.json exists and matches disk bytes + SHA-256 digests.
+const hostPrecachePath = resolve(distDir, "app-precache-manifest.json");
+if (!existsSync(hostPrecachePath)) {
+  console.error(`Missing Host App Shell offline precache manifest: ${hostPrecachePath}`);
+  process.exit(1);
+}
+const hostPrecache = JSON.parse(readFileSync(hostPrecachePath, "utf8"));
+if (
+  hostPrecache?.schemaVersion !== 1 ||
+  typeof hostPrecache?.version !== "string" ||
+  !Array.isArray(hostPrecache?.files) ||
+  hostPrecache.files.length === 0
+) {
+  console.error(`Invalid Host App Shell precache manifest structure: ${hostPrecachePath}`);
+  process.exit(1);
+}
+const requiredHostBootFiles = ["index.html", "containers.html", "niivue.html", "jupyter.html"];
+const hostManifestPaths = new Set();
+let computedHostBytes = 0;
+for (const entry of hostPrecache.files) {
+  if (
+    !entry ||
+    typeof entry.path !== "string" ||
+    entry.path.startsWith("/") ||
+    entry.path.includes("..") ||
+    typeof entry.bytes !== "number" ||
+    !Number.isInteger(entry.bytes) ||
+    entry.bytes < 0 ||
+    typeof entry.sha256 !== "string" ||
+    !/^[0-9a-f]{64}$/i.test(entry.sha256)
+  ) {
+    console.error(`Invalid host precache manifest entry: ${entry?.path}`);
+    process.exit(1);
+  }
+  const absPath = resolve(distDir, entry.path);
+  if (!existsSync(absPath)) {
+    console.error(`Missing host precache file on disk: ${entry.path}`);
+    process.exit(1);
+  }
+  const raw = readFileSync(absPath);
+  if (raw.byteLength !== entry.bytes) {
+    console.error(`Host precache byte mismatch for ${entry.path}: manifest=${entry.bytes}, disk=${raw.byteLength}`);
+    process.exit(1);
+  }
+  const actualSha = createHash("sha256").update(raw).digest("hex");
+  if (actualSha !== entry.sha256.toLowerCase()) {
+    console.error(`Host precache SHA-256 mismatch for ${entry.path}`);
+    process.exit(1);
+  }
+  hostManifestPaths.add(entry.path);
+  computedHostBytes += raw.byteLength;
+}
+for (const reqPath of requiredHostBootFiles) {
+  if (!hostManifestPaths.has(reqPath)) {
+    console.error(`Host precache manifest missing required boot file: ${reqPath}`);
+    process.exit(1);
+  }
+}
+if (computedHostBytes !== hostPrecache.totalBytes) {
+  console.error(`Host precache totalBytes mismatch: manifest=${hostPrecache.totalBytes}, sum=${computedHostBytes}`);
+  process.exit(1);
+}
+jsonReport.checks.hostPrecache = {
+  version: hostPrecache.version,
+  files: hostPrecache.files.length,
+  totalBytes: hostPrecache.totalBytes,
+  ok: true,
+};
+logLine(
+  `${"host precache".padEnd(16)} ${String(hostPrecache.files.length).padStart(8)} files  [OK] (v=${hostPrecache.version}, ${(hostPrecache.totalBytes / (1024 * 1024)).toFixed(1)} MiB)`,
+);
 if (jsonOutput) {
   console.log(JSON.stringify(jsonReport, null, 2));
 }

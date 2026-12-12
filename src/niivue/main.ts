@@ -226,6 +226,7 @@ declare global {
       addOverlay: (layer: NiivueLayerSpec) => Promise<void>;
       saveDrawingToWorkspace: (targetPath?: string, opts?: { silent?: boolean }) => Promise<string>;
       exportDrawingBytes: () => Promise<{ bytes: Uint8Array; gzipped: boolean }>;
+      runVolumeMath: (opts?: Parameters<NonNullable<NiivueController["runVolumeMath"]>>[0]) => Promise<import("./view-volume-math.ts").VolumeMathRunResult>;
       saveScreenshot: (filename?: string) => void;
     };
   }
@@ -316,6 +317,10 @@ window.ndViewer = {
   exportDrawingBytes: () => {
     if (!controller) return Promise.reject(new Error("Viewer is not initialized."));
     return controller.exportDrawingBytes();
+  },
+  runVolumeMath: (opts?: Parameters<NonNullable<NiivueController["runVolumeMath"]>>[0]) => {
+    if (!controller?.runVolumeMath) return Promise.reject(new Error("Viewer is not initialized."));
+    return controller.runVolumeMath(opts);
   },
   saveScreenshot: (fn) => controller?.saveScreenshot(fn),
 };

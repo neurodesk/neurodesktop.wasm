@@ -31,6 +31,7 @@ import {
   PIPELINE_ICON,
   QC_GALLERY_ICON,
   TOOL_FORMS_ICON,
+  TOOLS_ICON,
   WEBAPPS_ICON,
 } from "./icons.ts";
 
@@ -344,6 +345,25 @@ export const neurodeskBidsPlugin: JupyterFrontEndPlugin<void> = {
       },
     });
     app.shell.add(panel, "left", { rank: 370 });
+  },
+};
+
+export const neurodeskToolsPlugin: JupyterFrontEndPlugin<void> = {
+  id: "@neurodesk/jupyterlite-extension:tools-sidebar",
+  description: "Adds a Neurodesk Tools & Modules explorer sidebar to JupyterLab.",
+  autoStart: true,
+  activate: (app: JupyterFrontEnd) => {
+    const panel = new LazySidebarPanel({
+      id: "neurodesk-tools-panel",
+      icon: TOOLS_ICON,
+      caption: "Neurodesk Tools & Modules",
+      loadingLabel: "Loading Neurodesk Tools…",
+      loader: async () => {
+        const mod = await import(/* webpackChunkName: "nd-tools" */ "./tools.ts");
+        return new mod.NeurodeskToolsPanel(app);
+      },
+    });
+    app.shell.add(panel, "left", { rank: 350 });
   },
 };
 

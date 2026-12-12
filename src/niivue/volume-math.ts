@@ -18,6 +18,8 @@ import {
 import { gzipNiftiBytes } from "./view-sidecars.ts";
 
 export const VOLUME_MATH_OPS = [
+  "threshold",
+  "binarize",
   "erode",
   "dilate",
   "intersect",
@@ -132,6 +134,8 @@ export async function computeVolumeMathNiftiBytes(options: {
   primaryBytes: Uint8Array;
   secondaryBytes?: Uint8Array;
   radius?: number;
+  minThreshold?: number;
+  maxThreshold?: number;
   maskNonZero?: boolean;
   frame?: number;
   gzip?: boolean;
@@ -141,6 +145,22 @@ export async function computeVolumeMathNiftiBytes(options: {
   checkAbort(signal);
   if (!isVolumeMathOp(op)) {
     throw new Error(`Unsupported volume math operation: ${String(op)}`);
+  }
+  const hasMinThr = options.minThreshold !== undefined;
+  const hasMaxThr = options.maxThreshold !== undefined;
+  if (hasMinThr && (typeof options.minThreshold !== "number" || !Number.isFinite(options.minThreshold))) {
+    throw new Error(`Invalid minThreshold for "${op}": expected a finite number.`);
+  }
+  if (hasMaxThr && (typeof options.maxThreshold !== "number" || !Number.isFinite(options.maxThreshold))) {
+    throw new Error(`Invalid maxThreshold for "${op}": expected a finite number.`);
+  }
+  if (hasMinThr && hasMaxThr && options.minThreshold! > options.maxThreshold!) {
+    throw new Error(
+      `Invalid threshold bounds for "${op}": minThreshold (${options.minThreshold}) exceeds maxThreshold (${options.maxThreshold}).`,
+    );
+  }
+  if (op === "threshold" && !hasMinThr && !hasMaxThr) {
+    throw new Error('Volume math operation "threshold" requires minThreshold and/or maxThreshold.');
   }
   const needsSecond = DUAL_VOLUME_MATH_OPS.has(op);
   if (needsSecond && !options.secondaryBytes) {
@@ -207,9 +227,25 @@ export async function computeVolumeMathNiftiBytes(options: {
   const canGzip = wantGzip && typeof CompressionStream === "function";
 
   // Binary INT16 mask operations
-  if (op === "erode" || op === "dilate" || op === "intersect" || op === "union" || op === "subtract") {
+  if (
+    op === "binarize" ||
+    op === "erode" ||
+    op === "dilate" ||
+    op === "intersect" ||
+    op === "union" ||
+    op === "subtract"
+  ) {
     const outMask = new Int16Array(nVox);
-    if (op === "erode" || op === "dilate") {
+    if (op === "binarize") {
+      const lo = hasMinThr ? options.minThreshold! : Number.NEGATIVE_INFINITY;
+      const hi = hasMaxThr ? options.maxThreshold! : Number.POSITIVE_INFINITY;
+      const useRange = hasMinThr || hasMaxThr;
+      for (let i = 0; i < nVox; i++) {
+        const v = scaledA[i];
+        if (!Number.isFinite(v)) continue;
+        if (useRange ? v >= lo && v <= hi : v !== 0) outMask[i] = 1;
+      }
+    } else if (op === "erode" || op === "dilate") {
       const offsets = buildSphericalKernelOffsets(options.radius ?? 1);
       const work = nVox * offsets.length;
       if (work > MAX_MORPHOLOGY_WORK) {
@@ -330,9 +366,16 @@ export async function computeVolumeMathNiftiBytes(options: {
     };
   }
 
-  // Continuous FLOAT32 operations: apply-mask, zscore, minmax
+  // Continuous FLOAT32 operations: threshold, apply-mask, zscore, minmax
   const outFloat = new Float32Array(nVox);
-  if (op === "apply-mask") {
+  if (op === "threshold") {
+    const lo = hasMinThr ? options.minThreshold! : Number.NEGATIVE_INFINITY;
+    const hi = hasMaxThr ? options.maxThreshold! : Number.POSITIVE_INFINITY;
+    for (let i = 0; i < nVox; i++) {
+      const v = scaledA[i];
+      outFloat[i] = Number.isFinite(v) && v >= lo && v <= hi ? v : 0;
+    }
+  } else if (op === "apply-mask") {
     for (let i = 0; i < nVox; i++) {
       const a = scaledA[i];
       const b = scaledB![i];
