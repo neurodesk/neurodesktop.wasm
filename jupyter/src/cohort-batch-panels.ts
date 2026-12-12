@@ -132,8 +132,8 @@ export function createCohortBatchPanels(host: CohortBatchPanelsHost): CohortBatc
     if (res.groupSummary.length === 0) {
       const empty = document.createElement("div");
       empty.textContent =
-        res.failedSubjects > 0
-          ? `All ${res.failedSubjects} scan(s) failed atlas volumetry. Check space/affine alignment or export TSV for per-scan errors.`
+        res.failedScans > 0
+          ? `All ${res.failedScans} scan(s) failed atlas volumetry. Check space/affine alignment or export TSV for per-scan errors.`
           : "No overlapping ROI labels found across scanned volumes.";
       host.tableHost.append(empty);
       return;

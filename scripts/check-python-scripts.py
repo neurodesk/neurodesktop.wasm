@@ -358,6 +358,29 @@ def _collect_explicit_global_bindings(table: symtable.SymbolTable, out: set[str]
         _collect_explicit_global_bindings(child, out)
 
 
+def _collect_nonlocal_bindings(scope: symtable.SymbolTable) -> set[str]:
+    """Collect names assigned via `nonlocal` in nested scopes that resolve to `scope`."""
+    bound: set[str] = set()
+
+    def visit(child: symtable.SymbolTable, shadowed: frozenset[str]) -> None:
+        next_shadowed = set(shadowed)
+        for sym in child.get_symbols():
+            name = sym.get_name()
+            if name in shadowed:
+                continue
+            if sym.is_free() and (sym.is_assigned() or sym.is_imported()):
+                bound.add(name)
+            elif sym.is_local() or sym.is_parameter():
+                next_shadowed.add(name)
+        frozen = frozenset(next_shadowed)
+        for grandchild in child.get_children():
+            visit(grandchild, frozen)
+
+    for child in scope.get_children():
+        visit(child, frozenset())
+    return bound
+
+
 def check_source(src: str, filename: str) -> list[str]:
     """Return a list of syntax or undefined-name (F821) error strings for Python source `src`."""
     errors: list[str] = []
@@ -380,6 +403,7 @@ def check_source(src: str, filename: str) -> list[str]:
     def walk_scope(scope: symtable.SymbolTable, parent_lineno: int = 0) -> None:
         scope_type = scope.get_type()
         is_top = scope_type == "module"
+        is_class = scope_type == "class"
         is_annotation = scope_type == "annotation"
         scope_line = 0 if is_top else (scope.get_lineno() or parent_lineno or 1)
         scope_key = (scope_type, scope.get_name(), scope_line)
@@ -389,6 +413,7 @@ def check_source(src: str, filename: str) -> list[str]:
             else scoped_loads.get(scope_key, {})
         )
         ann_only_here = scope_ann_only.get(scope_key, set())
+        nonlocal_bound = _collect_nonlocal_bindings(scope) if scope_type == "function" else set()
 
         for sym in scope.get_symbols():
             name = sym.get_name()
@@ -396,11 +421,23 @@ def check_source(src: str, filename: str) -> list[str]:
                 continue
             if name in _BUILTINS_AND_DUNDERS:
                 continue
-            if name in module_defined and name not in ann_only_here:
+            # Module and class bodies fall back to module globals when a name is only annotated
+            # (`x: int`), whereas function bodies treat `x: int` as an unbound local unless bound
+            # via `nonlocal x` in a nested scope.
+            if name in module_defined and (is_top or is_class or name not in ann_only_here):
                 continue
             if name in ann_only_here:
+                if name in nonlocal_bound:
+                    continue
+                if name not in scope_load_map:
+                    continue
                 is_unbound = True
             elif is_top:
+                # Under Python 3.12+ (PEP 709), inlined module-level comprehensions introduce
+                # their loop target into the module symtable even though it is scoped to the
+                # comprehension. Only flag module-level loads outside shadowed comprehensions.
+                if name not in scope_load_map:
+                    continue
                 is_unbound = name not in module_defined
             else:
                 is_unbound = (

@@ -14,6 +14,7 @@ import {
   installZeroEgressProviderRegistryGuard,
   isBrowserLocalActiveInSettings,
   isLocalAiChatActive,
+  markBrowserLocalLanguageModel,
   registerLocalAiSettingsActivator,
   subscribeLocalLlmStatus,
   type GuardableProviderRegistryLike,
@@ -1124,4 +1125,455 @@ test("Wave AH Round 3 P1 & P2: EEG window cropping, out-of-range rejection, non-
       "dist/app-precache-manifest.json must include storage-bridge-* for cold offline Jupyter Offline Readiness",
     );
   }
+});
+
+test("Wave AH Round 4 regressions: cached remote dispatch, pre-init settings, mid-switch managers, EEG cropping/DC/LOO, preload serialization, Python 3.12+ F821", async () => {
+  // 1. Cached remote completer & chat models are blocked once barrier starts or Neurodesk Local is active
+  let remoteGenCalls = 0;
+  let remoteStreamCalls = 0;
+  let barrier = false;
+  const r4Providers: LocalModelProviderConfigLike[] = [
+    { id: "openai-1", name: "OpenAI", provider: "openai", model: "gpt-5" },
+  ];
+  const r4Settings: LocalModelSettingsModelLike = {
+    config: {
+      defaultProvider: "openai-1",
+      activeCompleterProvider: "openai-1",
+      useSameProviderForChatAndCompleter: false,
+      providers: r4Providers,
+    },
+    _settings: {
+      composite: {
+        defaultProvider: "openai-1",
+        activeCompleterProvider: "openai-1",
+        useSameProviderForChatAndCompleter: false,
+        providers: r4Providers,
+      },
+    },
+    addProvider: async (cfg) => {
+      const id = `local-${r4Providers.length}`;
+      const entry = { ...cfg, id };
+      r4Providers.push(entry);
+      return id;
+    },
+    updateProvider: async (id, updates) => {
+      const idx = r4Providers.findIndex((p) => p.id === id);
+      if (idx >= 0) r4Providers[idx] = { ...r4Providers[idx], ...updates, id };
+    },
+    setActiveProvider: async (id) => {
+      r4Settings.config!.defaultProvider = id;
+      r4Settings._settings!.composite!.defaultProvider = id;
+    },
+    setActiveCompleterProvider: async (id) => {
+      r4Settings.config!.activeCompleterProvider = id;
+      r4Settings._settings!.composite!.activeCompleterProvider = id;
+    },
+  };
+  const r4Registry: GuardableProviderRegistryLike = {
+    createCompletionModel: (id) => ({
+      provider: id,
+      doGenerate: async () => {
+        remoteGenCalls += 1;
+        return { text: "remote" };
+      },
+      doStream: async () => {
+        remoteStreamCalls += 1;
+        return { stream: null };
+      },
+    }),
+    createChatModel: (id) => ({
+      provider: id,
+      doGenerate: async () => {
+        remoteGenCalls += 1;
+        return { text: "remote" };
+      },
+      doStream: async () => {
+        remoteStreamCalls += 1;
+        return { stream: null };
+      },
+    }),
+  };
+  const liveManagers: LocalChatManagerLike[] = [];
+  const runtime: LocalAiActivationRuntime = {
+    setActivationBarrier: (active) => {
+      barrier = active;
+    },
+    getLiveManagers: () => liveManagers,
+  };
+  installZeroEgressProviderRegistryGuard(r4Registry, r4Settings, () => barrier, runtime);
+
+  // Create cached remote models while remote is still legitimately active
+  const cachedRemoteCompleter = r4Registry.createCompletionModel!("openai", { model: "gpt-5" }) as {
+    doGenerate: () => Promise<unknown>;
+    doStream: () => Promise<unknown>;
+  };
+  const cachedRemoteChat = r4Registry.createChatModel!("openai", { model: "gpt-5" }) as {
+    doGenerate: () => Promise<unknown>;
+    doStream: () => Promise<unknown>;
+  };
+  await cachedRemoteCompleter.doGenerate();
+  await cachedRemoteChat.doStream();
+  assert.equal(remoteGenCalls, 1);
+  assert.equal(remoteStreamCalls, 1);
+
+  // During barrier, BOTH cached remote clients must reject immediately before touching network
+  barrier = true;
+  await assert.rejects(() => cachedRemoteCompleter.doGenerate(), /Blocked remote completion dispatch/);
+  await assert.rejects(() => cachedRemoteChat.doStream(), /Blocked remote chat dispatch/);
+  barrier = false;
+
+  // 2. Uninitialized AISettingsModel (_settings: null) must fail closed in both helpers
+  const uninitSettings: LocalModelSettingsModelLike = {
+    config: {
+      defaultProvider: "local-0",
+      providers: [{ id: "local-0", name: "Neurodesk", provider: BROWSER_LOCAL_PROVIDER_ID, model: BROWSER_LOCAL_MODELS[0] }],
+    },
+    _settings: null,
+    setActiveProvider: async () => {},
+  };
+  assert.equal(isBrowserLocalActiveInSettings(uninitSettings), false);
+  await assert.rejects(
+    () => activateBrowserLocalInSettings(uninitSettings, BROWSER_LOCAL_MODELS[0]),
+    /not finished initializing/,
+  );
+
+  // 3. Mid-activation late-joining manager AND stale remote _agentConfig.model convergence
+  const makeMarkedLocalModel = () => {
+    const m = { provider: BROWSER_LOCAL_PROVIDER_ID, modelId: BROWSER_LOCAL_MODELS[0] };
+    markBrowserLocalLanguageModel(m);
+    return m;
+  };
+  const lateManager: LocalChatManagerLike & { activeProvider: string; _agentConfig: { model: unknown } } = {
+    activeProvider: "openai-1",
+    _agentConfig: { model: cachedRemoteChat },
+    setActiveProvider: async (id) => {
+      lateManager.activeProvider = id;
+      lateManager._agentConfig = { model: makeMarkedLocalModel() };
+    },
+  };
+  const mgr1: LocalChatManagerLike & { activeProvider: string; _agentConfig: { model: unknown } } = {
+    activeProvider: "openai-1",
+    _agentConfig: { model: cachedRemoteChat },
+    setActiveProvider: async (id) => {
+      mgr1.activeProvider = id;
+      // Simulate a chat opened while mgr1 is switching, AND mgr1 initially retaining a stale remote model
+      if (!liveManagers.includes(lateManager)) liveManagers.push(lateManager);
+    },
+    initializeAgent: async () => {
+      mgr1._agentConfig = { model: makeMarkedLocalModel() };
+    },
+  };
+  liveManagers.push(mgr1);
+
+  const act = await activateBrowserLocalInSettings(r4Settings, BROWSER_LOCAL_MODELS[0], runtime);
+  assert.equal(act.switchedChatCount, 2, "Convergence loop must switch both mgr1 and mid-switch lateManager");
+  assert.equal(isBrowserLocalActiveInSettings(r4Settings, runtime), true);
+  // Cached remote models must STILL be blocked now that Neurodesk Local is active!
+  await assert.rejects(() => cachedRemoteCompleter.doGenerate(), /Blocked remote completion dispatch/);
+  await assert.rejects(() => cachedRemoteChat.doStream(), /Blocked remote chat dispatch/);
+  assert.equal(remoteGenCalls, 1, "No extra remote completion dispatches after local activation");
+  assert.equal(remoteStreamCalls, 1, "No extra remote chat dispatches after local activation");
+
+  // If a manager's _agentConfig.model is stale remote despite activeProvider being local, active check is false AND cached remote chat is still blocked
+  mgr1._agentConfig.model = { provider: "openai", modelId: "gpt-5" };
+  assert.equal(isBrowserLocalActiveInSettings(r4Settings, runtime), false);
+  await assert.rejects(() => cachedRemoteChat.doGenerate(), /Blocked remote chat dispatch/);
+
+  // 4. Fractional EEG start window [0.001, 1.001) at 128 Hz strictly excludes impulse at t=0.0
+  // Build a 4s 128Hz EDF with a huge spike ONLY at sample i=0 (t=0.0) and a clean 10 Hz sine thereafter
+  const makeImpulseEdf = (): Uint8Array => {
+    const sr = 128;
+    const numRecords = 4;
+    const headerBytes = 256 + 256;
+    const totalSamples = numRecords * sr;
+    const bytes = new Uint8Array(headerBytes + totalSamples * 2);
+    const enc = new TextEncoder();
+    const put = (off: number, text: string, len: number) => bytes.set(enc.encode(padAscii(text, len)), off);
+    put(0, "0", 8);
+    put(8, "X", 80);
+    put(88, "X", 80);
+    put(168, "01.01.25", 8);
+    put(176, "00.00.00", 8);
+    put(184, String(headerBytes), 8);
+    put(192, "", 44);
+    put(236, String(numRecords), 8);
+    put(244, "1", 8);
+    put(252, "1", 4);
+    let o = 256;
+    put(o, "Oz", 16); o += 16;
+    put(o, "EEG", 80); o += 80;
+    put(o, "uV", 8); o += 8;
+    put(o, "-5000", 8); o += 8;
+    put(o, "5000", 8); o += 8;
+    put(o, "-32768", 8); o += 8;
+    put(o, "32767", 8); o += 8;
+    put(o, "", 80); o += 80;
+    put(o, String(sr), 8); o += 8;
+    put(o, "", 32);
+    const dv = new DataView(bytes.buffer);
+    for (let i = 0; i < totalSamples; i++) {
+      const uv = i === 0 ? 4900 : 0.5 * Math.sin(2 * Math.PI * 10 * (i / sr));
+      const dig = Math.max(-32768, Math.min(32767, Math.round((uv / 5000) * 32767)));
+      dv.setInt16(headerBytes + i * 2, dig, true);
+    }
+    return bytes;
+  };
+  const cropWs = new Workspace(new LocalMemoryFs());
+  await cropWs.write("crop/sub-01/eeg/sub-01_task-rest_eeg.edf", makeImpulseEdf());
+  const cropBridge = makeBridgeFromWorkspace(cropWs);
+  const winIncludingT0 = await runBatchEegBandpower(
+    { listDir: (dir) => cropBridge.list(dir), fs: cropBridge },
+    { root: "crop", startSec: 0, durationSec: 2 },
+  );
+  const winExcludingT0 = await runBatchEegBandpower(
+    { listDir: (dir) => cropBridge.list(dir), fs: cropBridge },
+    { root: "crop", startSec: 0.001, durationSec: 2 },
+  );
+  assert.equal(winIncludingT0.rows.length, 1);
+  assert.equal(winExcludingT0.rows.length, 1);
+  assert.ok(
+    (winExcludingT0.rows[0].alphaRelPct ?? 0) > 90,
+    `[0.001, 2.001) must exclude the t=0.0 impulse (got alpha=${(winExcludingT0.rows[0].alphaRelPct ?? 0).toFixed(1)}%)`,
+  );
+  assert.ok(
+    (winIncludingT0.rows[0].totalPowerUv2 ?? 0) > (winExcludingT0.rows[0].totalPowerUv2 ?? 0) * 10,
+    "Window starting at t=0.0 includes the spike while [0.001, 2.001) excludes it",
+  );
+
+  // 5. Nonzero constant DC signal (0.1 uV) must be excluded before Welch PSD
+  const makeConstEdf = (dcUv: number): Uint8Array => {
+    const sr = 128;
+    const numRecords = 4;
+    const headerBytes = 256 + 256;
+    const totalSamples = numRecords * sr;
+    const bytes = new Uint8Array(headerBytes + totalSamples * 2);
+    const enc = new TextEncoder();
+    const put = (off: number, text: string, len: number) => bytes.set(enc.encode(padAscii(text, len)), off);
+    put(0, "0", 8);
+    put(8, "X", 80);
+    put(88, "X", 80);
+    put(168, "01.01.25", 8);
+    put(176, "00.00.00", 8);
+    put(184, String(headerBytes), 8);
+    put(192, "", 44);
+    put(236, String(numRecords), 8);
+    put(244, "1", 8);
+    put(252, "1", 4);
+    let o = 256;
+    put(o, "Oz", 16); o += 16;
+    put(o, "EEG", 80); o += 80;
+    put(o, "uV", 8); o += 8;
+    put(o, "-100", 8); o += 8;
+    put(o, "100", 8); o += 8;
+    put(o, "-32768", 8); o += 8;
+    put(o, "32767", 8); o += 8;
+    put(o, "", 80); o += 80;
+    put(o, String(sr), 8); o += 8;
+    put(o, "", 32);
+    const dv = new DataView(bytes.buffer);
+    const dig = Math.round((dcUv / 100) * 32767);
+    for (let i = 0; i < totalSamples; i++) {
+      dv.setInt16(headerBytes + i * 2, dig, true);
+    }
+    return bytes;
+  };
+  const dcWs = new Workspace(new LocalMemoryFs());
+  await dcWs.write("dc/sub-01/eeg/sub-01_task-rest_eeg.edf", makeConstEdf(0.1));
+  const dcBridge = makeBridgeFromWorkspace(dcWs);
+  const dcRes = await runBatchEegBandpower(
+    { listDir: (dir) => dcBridge.list(dir), fs: dcBridge },
+    { root: "dc", durationSec: 4 },
+  );
+  assert.equal(
+    dcRes.rows.filter((r) => r.status === "ok").length,
+    0,
+    "Nonzero constant DC EEG channel must be excluded",
+  );
+  assert.equal(dcRes.succeededRecordings, 0, "Recording with only flat/constant channel must not count as succeeded");
+  assert.ok(
+    dcRes.warnings.some((w) => w.includes("flat/constant signal")),
+    `Expected flat/constant signal warning, got: ${dcRes.warnings.join("; ")}`,
+  );
+
+  // 6. Leave-one-out outlier precision parity between TS and generated Python notebook
+  // Reproducer: [99.01230005222182 x 3, 98.82373176713614] must NOT flag sub-04 as an outlier in TS or Python
+  const looVals = [99.01230005222182, 99.01230005222182, 99.01230005222182, 98.82373176713614];
+  const looWs = new Workspace(new LocalMemoryFs());
+  for (let i = 0; i < 4; i++) {
+    await looWs.write(`loo/sub-0${i + 1}/eeg/sub-0${i + 1}_task-rest_eeg.edf`, new Uint8Array([1]));
+  }
+  const looBridge = makeBridgeFromWorkspace(looWs);
+  const looRes = await runBatchEegBandpower(
+    {
+      listDir: (dir) => looBridge.list(dir),
+      fs: looBridge,
+      analyzeRecording: async ({ path: recPath }) => {
+        const idx = Number(recPath.match(/sub-0(\d)/)![1]) - 1;
+        const alphaRel = looVals[idx];
+        const rem = (100 - alphaRel) / 4;
+        return {
+          channels: [
+            {
+              channel: "Oz",
+              sampleRateHz: 256,
+              unit: "uV",
+              unitNormalizedToUv: true,
+              unitProvenance: "verified_uv",
+              totalPowerUv2: 100,
+              peakAlphaHz: 10.0,
+              bands: {
+                delta: { powerUv2: rem, relativePct: rem },
+                theta: { powerUv2: rem, relativePct: rem },
+                alpha: { powerUv2: alphaRel, relativePct: alphaRel },
+                beta: { powerUv2: rem, relativePct: rem },
+                gamma: { powerUv2: rem, relativePct: rem },
+              },
+            },
+          ],
+          warnings: [],
+        };
+      },
+    },
+    { root: "loo" },
+  );
+  const alphaGroup = looRes.groupSummary.find((g) => g.band === "alpha")!;
+  assert.deepEqual(alphaGroup.outlierSubjects, [], "Identical peers must not trigger FP cancellation outlier in TS");
+  const looTmp = fs.mkdtempSync(path.join(os.tmpdir(), "wave-ah-loo-"));
+  try {
+    const longTsvPath = path.join(looTmp, "cohort_eeg_bandpower_long.tsv");
+    fs.writeFileSync(longTsvPath, formatCohortEegLongTsv(looRes), "utf8");
+    const nb = JSON.parse(
+      buildCohortEegNotebook({
+        root: "loo",
+        longTsvPath: "cohort_eeg_bandpower_long.tsv",
+        wideTsvPath: "cohort_eeg_bandpower_wide.tsv",
+        scannedRecordings: looRes.scannedRecordings,
+        succeededRecordings: looRes.succeededRecordings,
+      }),
+    ) as { cells: Array<{ cell_type: string; source: string[] }> };
+    const pyCode = nb.cells.find((c) => c.cell_type === "code")!.source.join("");
+    const pyOut = execFileSync("python3", ["-c", pyCode], { cwd: looTmp, encoding: "utf8" });
+    assert.ok(pyOut.includes("Alpha rel%: n_subjects=4") && pyOut.includes("outliers=[]"), `Python LOO mismatch:\n${pyOut}`);
+  } finally {
+    fs.rmSync(looTmp, { recursive: true, force: true });
+  }
+
+  // 7. runner.preload(B) is serialized behind active generation on A, AND cancelling preload(B) restores ready for A
+  let releaseGenA!: () => void;
+  const genAStarted = new Promise<void>((resolve) => {
+    releaseGenA = resolve;
+  });
+  let finishGenA!: () => void;
+  const genADoneGate = new Promise<void>((resolve) => {
+    finishGenA = resolve;
+  });
+  let genARunning = false;
+  let disposedADuringGen = false;
+  let disposedA = false;
+  let releaseLoadB!: () => void;
+  const loadBGate = new Promise<void>((resolve) => {
+    releaseLoadB = resolve;
+  });
+  let loadBStarted!: () => void;
+  const loadBStartedP = new Promise<void>((resolve) => {
+    loadBStarted = resolve;
+  });
+  let disposedOrphanB = false;
+  const r4Statuses: LocalLlmStatus[] = [];
+
+  const serRunner = createTransformersLocalRunner({
+    hasWebGpu: async () => false,
+    onStatus: (s) => r4Statuses.push(s),
+    loadTransformers: async () => ({
+      env: { allowLocalModels: false, useBrowserCache: true },
+      pipeline: async (_task, modelId) => {
+        if (modelId === BROWSER_LOCAL_MODELS[0]) {
+          const fn = async () => {
+            genARunning = true;
+            releaseGenA();
+            await genADoneGate;
+            genARunning = false;
+            return [{ generated_text: "hello from A" }];
+          };
+          return Object.assign(fn, {
+            dispose: () => {
+              if (genARunning) disposedADuringGen = true;
+              disposedA = true;
+            },
+          });
+        }
+        loadBStarted();
+        await loadBGate;
+        const fnB = async () => [{ generated_text: "hello from B" }];
+        return Object.assign(fnB, {
+          dispose: () => {
+            disposedOrphanB = true;
+          },
+        });
+      },
+    }),
+  });
+
+  // Start generation on A (loads A, enters pipe(A))
+  const genAPromise = serRunner({ modelId: BROWSER_LOCAL_MODELS[0], messages: [{ role: "user", content: "hi" }] });
+  await genAStarted;
+
+  // Trigger preload(B) while generation on A is actively running
+  const cancelB = new AbortController();
+  const preloadBP = serRunner.preload(BROWSER_LOCAL_MODELS[1], cancelB.signal);
+
+  // Give preloadB a chance to start if it were NOT serialized
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(disposedADuringGen, false, "preload(B) must NEVER dispose A while A is actively generating");
+  assert.equal(disposedA, false, "preload(B) must wait behind active generation on A");
+
+  // Finish generation on A; now preload(B) starts loading B
+  finishGenA();
+  const genARes = await genAPromise;
+  assert.equal(genARes.text, "hello from A");
+  await loadBStartedP;
+
+  // Cancel preload(B) mid-load while A is still the cached pipeline → status must return to ready for A (not stuck on loading)
+  cancelB.abort();
+  await assert.rejects(() => preloadBP, (err: unknown) => err instanceof Error && err.name === "AbortError");
+  const lastStatusAfterCancel = r4Statuses[r4Statuses.length - 1];
+  assert.equal(lastStatusAfterCancel?.phase, "ready", "Cancelling preload(B) while A is cached must restore phase='ready'");
+  assert.equal(lastStatusAfterCancel?.modelId, BROWSER_LOCAL_MODELS[0]);
+
+  // Let orphaned B settle and verify it disposes without clobbering A
+  releaseLoadB();
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(disposedOrphanB, true, "Orphaned cancelled preload(B) pipe must dispose on late resolution");
+  assert.equal(disposedA, false, "Cached pipeline A must remain intact after cancelled preload(B)");
+
+  // 8. cohort-batch-panels.ts empty failure copy uses failedScans (not failedSubjects)
+  const batchPanelsSrc = fs.readFileSync(path.join(REPO_ROOT, "jupyter/src/cohort-batch-panels.ts"), "utf8");
+  assert.ok(batchPanelsSrc.includes("res.failedScans > 0") && batchPanelsSrc.includes("All ${res.failedScans} scan(s) failed"));
+
+  // 9. Python F821 checker handles PEP 709 module comprehensions, class ann-only global fallback, and global/nonlocal bindings
+  const pyCheckProbe = `
+import importlib.util
+spec = importlib.util.spec_from_file_location("chk", "scripts/check-python-scripts.py")
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+cases = [
+    ("top_comp_ok", "import sys\\nARGS = [a.lower() for a in sys.argv[1:]]\\n", 0),
+    ("top_comp_self_bad", "Y = [x for x in x]\\n", 1),
+    ("top_comp_leak_top_bad", "[x for x in range(2)]\\nprint(x)\\n", 1),
+    ("top_comp_leak_fn_bad", "[x for x in range(2)]\\ndef f():\\n    return x\\n", 1),
+    ("cls_ann_glob_ok", "x = 1\\nclass A:\\n    x: int\\n    print(x)\\n", 0),
+    ("cls_ann_undef_bad", "class A:\\n    x: int\\n    print(x)\\n", 1),
+    ("fn_ann_glob_bad", "x = 1\\ndef f():\\n    x: int\\n    return x\\n", 1),
+    ("fn_ann_nonlocal_ok", "def outer():\\n    x: int\\n    def inner():\\n        nonlocal x\\n        x = 1\\n    inner()\\n    return x\\n", 0),
+    ("fn_ann_nonlocal_shadow_bad", "def outer():\\n    x: int\\n    def mid():\\n        x = 0\\n        def inner():\\n            nonlocal x\\n            x = 1\\n        inner()\\n        return x\\n    return x\\n", 1),
+    ("mod_ann_glob_ok", "x: int\\ndef init():\\n    global x\\n    x = 1\\nprint(x)\\n", 0),
+    ("mod_ann_undef_bad", "x: int\\nprint(x)\\n", 1),
+]
+for name, src, expected in cases:
+    errs = mod.check_source(src, f"{name}.py")
+    assert len(errs) == expected, f"{name}: expected {expected}, got {errs}"
+print("ALL_OK")
+`;
+  const pyCheckOut = execFileSync("python3", ["-c", pyCheckProbe], { cwd: REPO_ROOT, encoding: "utf8" });
+  assert.ok(pyCheckOut.includes("ALL_OK"));
 });

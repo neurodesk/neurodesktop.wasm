@@ -280,11 +280,12 @@ async function defaultAnalyzeRecording(
       );
     }
 
-    // Crop every overlapping EDF/BDF/BrainVision segment strictly to [winStartSec, winEndSec].
+    // Crop every overlapping EDF/BDF/BrainVision segment strictly to half-open [winStartSec, winEndSec)
+    // based on sample timestamps t_i = seg.startSec + i / sampleRate.
     const croppedScaledSegs: Float64Array[] = [];
     for (const seg of segs) {
-      const lo = Math.max(0, Math.round((winStartSec - seg.startSec) * ch.sampleRate));
-      const hi = Math.min(seg.values.length, Math.round((winEndSec - seg.startSec) * ch.sampleRate));
+      const lo = Math.max(0, Math.ceil((winStartSec - seg.startSec) * ch.sampleRate - 1e-9));
+      const hi = Math.min(seg.values.length, Math.ceil((winEndSec - seg.startSec) * ch.sampleRate - 1e-9));
       if (hi <= lo) continue;
       if (unitInfo.scale === 1) {
         croppedScaledSegs.push(seg.values.subarray(lo, hi));
@@ -301,6 +302,25 @@ async function defaultAnalyzeRecording(
     const psd = computeWelchPsd(croppedScaledSegs, ch.sampleRate);
     if (psd.insufficientData) {
       warnings.push(`${opts.path} [${ch.label}]: ${psd.reason ?? "insufficient data for Welch PSD"}`);
+      continue;
+    }
+
+    // Exclude constant/flat signals (including nonzero DC offsets whose Welch FFT leaves ~1e-32 floating-point dust).
+    let finiteCount = 0;
+    let minVal = Number.POSITIVE_INFINITY;
+    let maxVal = Number.NEGATIVE_INFINITY;
+    for (const seg of croppedScaledSegs) {
+      for (let i = 0; i < seg.length; i++) {
+        const v = seg[i];
+        if (!Number.isFinite(v)) continue;
+        finiteCount += 1;
+        if (v < minVal) minVal = v;
+        if (v > maxVal) maxVal = v;
+      }
+    }
+    const flatTol = 1e-12 * Math.max(1, Math.abs(minVal), Math.abs(maxVal));
+    if (finiteCount === 0 || maxVal - minVal <= flatTol) {
+      warnings.push(`${opts.path} [${ch.label}]: flat/constant signal excluded from bandpower statistics.`);
       continue;
     }
     const bp = computeEegBandPowerFromPsd(psd);
@@ -363,20 +383,32 @@ function computeLeaveOneOutOutliers(
 ): string[] {
   const n = items.length;
   if (n < 4) return [];
-  let sum = 0;
-  for (const it of items) sum += it.value;
   const outliers: string[] = [];
   for (let idx = 0; idx < n; idx++) {
     const it = items[idx];
     const otherN = n - 1;
-    const otherMean = (sum - it.value) / otherN;
+    let otherSum = 0;
+    let otherMin = Number.POSITIVE_INFINITY;
+    let otherMax = Number.NEGATIVE_INFINITY;
+    for (let j = 0; j < n; j++) {
+      if (j === idx) continue;
+      const ov = items[j].value;
+      otherSum += ov;
+      if (ov < otherMin) otherMin = ov;
+      if (ov > otherMax) otherMax = ov;
+    }
+    const otherMean = otherSum / otherN;
     let otherVarSum = 0;
     for (let j = 0; j < n; j++) {
       if (j === idx) continue;
       const d = items[j].value - otherMean;
       otherVarSum += d * d;
     }
-    const otherSd = Math.sqrt(otherVarSum / (otherN - 1));
+    const rawOtherSd = Math.sqrt(otherVarSum / (otherN - 1));
+    const otherSd =
+      otherMin === otherMax || rawOtherSd <= 1e-12 * Math.max(1, Math.abs(otherMean))
+        ? 0
+        : rawOtherSd;
     const denom = otherSd > 0 ? otherSd : Math.max(Math.abs(otherMean) * 0.05, 1e-9);
     if (Math.abs(it.value - otherMean) / denom > EEG_COHORT_OUTLIER_Z_THRESHOLD) {
       outliers.push(it.subjectKey);
@@ -1031,7 +1063,8 @@ export function buildCohortEegNotebook(opts: {
           "        for i, (s, v) in enumerate(items):\n",
           "            others = [ov for j, (_, ov) in enumerate(items) if j != i]\n",
           "            om = sum(others) / len(others)\n",
-          "            osd = math.sqrt(sum((ov - om) ** 2 for ov in others) / (len(others) - 1))\n",
+          "            raw_osd = math.sqrt(sum((ov - om) ** 2 for ov in others) / (len(others) - 1))\n",
+          "            osd = 0.0 if (min(others) == max(others) or raw_osd <= 1e-12 * max(1.0, abs(om))) else raw_osd\n",
           "            denom = osd if osd > 0 else max(abs(om) * 0.05, 1e-9)\n",
           "            if abs(v - om) / denom > 2.5:\n",
           "                outliers.append(s)\n",

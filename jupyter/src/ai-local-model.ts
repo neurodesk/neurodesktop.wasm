@@ -482,13 +482,27 @@ export function createTransformersLocalRunner(deps: TransformersRunnerDeps): Tra
   let cachedPipeline: CachedPipelineEntry | undefined;
   const loadingPipelines = new Map<
     string,
-    { promise: Promise<CachedPipelineEntry>; activeWaiters: number }
+    { promise: Promise<CachedPipelineEntry>; activeWaiters: number; cancelled: boolean }
   >();
   let inferenceQueue: Promise<void> = Promise.resolve();
 
   const reportStatus = (status: LocalLlmStatus) => {
     deps.onStatus?.(status);
     emitLocalLlmStatus(status);
+  };
+
+  const reportIdleOrCachedReady = () => {
+    if (cachedPipeline) {
+      reportStatus({
+        phase: "ready",
+        modelId: cachedPipeline.key,
+        device: cachedPipeline.device,
+        progress: 100,
+        memoryWarning: getLocalModelMemoryWarning(cachedPipeline.key),
+      });
+    } else {
+      reportStatus({ phase: "idle" });
+    }
   };
 
   const isWeightAsset = (file: string): boolean =>
@@ -567,18 +581,23 @@ export function createTransformersLocalRunner(deps: TransformersRunnerDeps): Tra
     if (cachedPipeline && cachedPipeline.key === modelId) return cachedPipeline;
 
     let entry = loadingPipelines.get(modelId);
+    if (entry?.cancelled) {
+      entry = undefined;
+    }
     if (!entry) {
       const state = {
         promise: null as unknown as Promise<CachedPipelineEntry>,
         activeWaiters: 0,
+        cancelled: false,
       };
+      const isCancelled = () => state.cancelled || state.activeWaiters <= 0;
       state.promise = (async () => {
         try {
           const transformers = await deps.loadTransformers();
-          if (state.activeWaiters <= 0) throw makeAbortError();
+          if (isCancelled()) throw makeAbortError();
           const dtypes = BROWSER_LOCAL_MODEL_DTYPES[modelId] ?? { webgpu: "q4f16", wasm: "q4" };
           const tryWebGpu = await (deps.hasWebGpu ?? hasUsableWebGpu)();
-          if (state.activeWaiters <= 0) throw makeAbortError();
+          if (isCancelled()) throw makeAbortError();
           let next: CachedPipelineEntry | undefined;
           if (tryWebGpu) {
             reportStatus({ phase: "loading", modelId, device: "webgpu", progress: 0 });
@@ -588,10 +607,10 @@ export function createTransformersLocalRunner(deps: TransformersRunnerDeps): Tra
                 device: "webgpu",
                 dtype: dtypes.webgpu,
                 progress_callback: (ev: TransformersProgressEvent) => {
-                  if (state.activeWaiters > 0) progressCb(ev);
+                  if (!isCancelled()) progressCb(ev);
                 },
               });
-              if (state.activeWaiters <= 0) {
+              if (isCancelled()) {
                 try {
                   await pipe.dispose?.();
                 } catch {}
@@ -604,17 +623,17 @@ export function createTransformersLocalRunner(deps: TransformersRunnerDeps): Tra
             }
           }
           if (!next) {
-            if (state.activeWaiters <= 0) throw makeAbortError();
+            if (isCancelled()) throw makeAbortError();
             reportStatus({ phase: "loading", modelId, device: "wasm", progress: 0 });
             const progressCb = makeProgressCallback(modelId, "wasm");
             const pipe = await transformers.pipeline("text-generation", modelId, {
               device: "wasm",
               dtype: dtypes.wasm,
               progress_callback: (ev: TransformersProgressEvent) => {
-                if (state.activeWaiters > 0) progressCb(ev);
+                if (!isCancelled()) progressCb(ev);
               },
             });
-            if (state.activeWaiters <= 0) {
+            if (isCancelled()) {
               try {
                 await pipe.dispose?.();
               } catch {}
@@ -622,7 +641,7 @@ export function createTransformersLocalRunner(deps: TransformersRunnerDeps): Tra
             }
             next = { key: modelId, device: "wasm", pipe, transformers };
           }
-          if (state.activeWaiters <= 0) {
+          if (isCancelled()) {
             try {
               await next.pipe.dispose?.();
             } catch {}
@@ -630,7 +649,13 @@ export function createTransformersLocalRunner(deps: TransformersRunnerDeps): Tra
           }
           const prev = cachedPipeline;
           cachedPipeline = next;
-          reportStatus({ phase: "ready", modelId, device: next.device, progress: 100 });
+          reportStatus({
+            phase: "ready",
+            modelId,
+            device: next.device,
+            progress: 100,
+            memoryWarning: getLocalModelMemoryWarning(modelId),
+          });
           if (prev && prev !== next) {
             try {
               await prev.pipe.dispose?.();
@@ -640,10 +665,12 @@ export function createTransformersLocalRunner(deps: TransformersRunnerDeps): Tra
           }
           return next;
         } catch (err) {
+          if (state.cancelled) {
+            // Status was already restored synchronously in onAbort; never clobber a newer turn.
+            throw err;
+          }
           if (err instanceof Error && err.name === "AbortError") {
-            if (!cachedPipeline) {
-              reportStatus({ phase: "idle" });
-            }
+            reportIdleOrCachedReady();
             throw err;
           }
           reportStatus({
@@ -683,8 +710,12 @@ export function createTransformersLocalRunner(deps: TransformersRunnerDeps): Tra
     return await new Promise<CachedPipelineEntry>((resolve, reject) => {
       const onAbort = () => {
         releaseWaiter();
-        if (entry!.activeWaiters === 0 && !cachedPipeline) {
-          reportStatus({ phase: "idle" });
+        if (entry!.activeWaiters === 0 && !entry!.cancelled) {
+          entry!.cancelled = true;
+          if (loadingPipelines.get(modelId) === entry) {
+            loadingPipelines.delete(modelId);
+          }
+          reportIdleOrCachedReady();
         }
         reject(makeAbortError(signal));
       };
@@ -803,58 +834,64 @@ export function createTransformersLocalRunner(deps: TransformersRunnerDeps): Tra
     return { text, device };
   };
 
-  const runner: TransformersLocalRunner = Object.assign(
-    (req: LocalGenerateRequest): Promise<LocalGenerateResult> => {
-      if (req.abortSignal?.aborted) {
-        return Promise.reject(makeAbortError(req.abortSignal));
+  const enqueueSerialized = <T>(
+    signal: AbortSignal | undefined,
+    task: () => Promise<T>,
+  ): Promise<T> => {
+    if (signal?.aborted) {
+      return Promise.reject(makeAbortError(signal));
+    }
+    let abortedEarly = false;
+    const prevTurn = inferenceQueue;
+    let releaseTurn!: () => void;
+    inferenceQueue = new Promise<void>((resolve) => {
+      releaseTurn = resolve;
+    });
+    const runPromise = (async () => {
+      try {
+        await prevTurn;
+        if (abortedEarly || signal?.aborted) {
+          throw makeAbortError(signal);
+        }
+        return await task();
+      } finally {
+        releaseTurn();
       }
-      let abortedEarly = false;
-      const prevTurn = inferenceQueue;
-      let releaseTurn!: () => void;
-      inferenceQueue = new Promise<void>((resolve) => {
-        releaseTurn = resolve;
-      });
-      const runPromise = (async () => {
-        try {
-          await prevTurn;
-          if (abortedEarly || req.abortSignal?.aborted) {
-            throw makeAbortError(req.abortSignal);
-          }
-          return await executeOnce(req);
-        } finally {
-          releaseTurn();
-        }
-      })();
-      if (!req.abortSignal) return runPromise;
-      return new Promise<LocalGenerateResult>((resolve, reject) => {
-        const signal = req.abortSignal!;
-        const onAbort = () => {
-          abortedEarly = true;
-          reject(makeAbortError(signal));
-        };
-        if (signal.aborted) {
-          onAbort();
-          return;
-        }
-        signal.addEventListener("abort", onAbort, { once: true });
-        runPromise.then(
-          (res) => {
-            signal.removeEventListener("abort", onAbort);
-            resolve(res);
-          },
-          (err) => {
-            signal.removeEventListener("abort", onAbort);
-            reject(err);
-          },
-        );
-      });
-    },
+    })();
+    if (!signal) return runPromise;
+    return new Promise<T>((resolve, reject) => {
+      const onAbort = () => {
+        abortedEarly = true;
+        reject(makeAbortError(signal));
+      };
+      if (signal.aborted) {
+        onAbort();
+        return;
+      }
+      signal.addEventListener("abort", onAbort, { once: true });
+      runPromise.then(
+        (res) => {
+          signal.removeEventListener("abort", onAbort);
+          resolve(res);
+        },
+        (err) => {
+          signal.removeEventListener("abort", onAbort);
+          reject(err);
+        },
+      );
+    });
+  };
+
+  const runner: TransformersLocalRunner = Object.assign(
+    (req: LocalGenerateRequest): Promise<LocalGenerateResult> =>
+      enqueueSerialized(req.abortSignal, () => executeOnce(req)),
     {
-      preload: async (modelId: string, signal?: AbortSignal) => {
-        const entry = await ensureLocalPipeline(modelId, signal);
-        if (signal?.aborted) throw makeAbortError(signal);
-        return { modelId, device: entry.device };
-      },
+      preload: (modelId: string, signal?: AbortSignal) =>
+        enqueueSerialized(signal, async () => {
+          const entry = await ensureLocalPipeline(modelId, signal);
+          if (signal?.aborted) throw makeAbortError(signal);
+          return { modelId, device: entry.device };
+        }),
     },
   );
   return runner;
