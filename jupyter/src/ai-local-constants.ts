@@ -445,6 +445,21 @@ function getSettingsProviders(
   return [];
 }
 
+function findUniqueProviderById(
+  providers: ReadonlyArray<LocalModelProviderConfigLike>,
+  id: string | undefined,
+): LocalModelProviderConfigLike | undefined {
+  if (!id) return undefined;
+  let match: LocalModelProviderConfigLike | undefined;
+  for (const p of providers) {
+    if (p?.id === id) {
+      if (match) return undefined; // Ambiguous duplicate provider ID -> fail closed
+      match = p;
+    }
+  }
+  return match;
+}
+
 function resolveEffectiveCompleterProvider(
   settingsModel: LocalModelSettingsModelLike | null | undefined,
 ): LocalModelProviderConfigLike | undefined {
@@ -744,8 +759,10 @@ function isLocalConfiguredForAllChats(
   const activeId = settingsModel.config?.defaultProvider;
   if (!activeId) return false;
   const list = getSettingsProviders(settingsModel);
-  const isLocalId = (id: string | undefined): boolean =>
-    Boolean(id && list.some((p) => p?.id === id && p?.provider === BROWSER_LOCAL_PROVIDER_ID));
+  const isLocalId = (id: string | undefined): boolean => {
+    const match = findUniqueProviderById(list, id);
+    return Boolean(match && match.provider === BROWSER_LOCAL_PROVIDER_ID);
+  };
   if (!isLocalId(activeId)) return false;
   if (runtime?.hasUntrackedManagers?.()) return false;
   const managers = runtime?.getLiveManagers?.() ?? [];
@@ -858,13 +875,14 @@ interface PluginDataSnapshot {
 interface ObservableRawSettings {
   id?: string;
   composite?: Record<string, unknown>;
-  plugin?: { id?: string; raw?: string; data?: PluginDataSnapshot } | null;
+  schema?: Record<string, unknown>;
+  plugin?: { id?: string; raw?: string; data?: PluginDataSnapshot; schema?: Record<string, unknown> } | null;
   registry?: {
     reload?: (pluginId: string) => Promise<unknown>;
     set?: (pluginId: string, key: string, value: unknown) => Promise<void>;
     remove?: (pluginId: string, key: string) => Promise<void>;
     upload?: (pluginId: string, raw: string) => Promise<void>;
-    plugins?: Record<string, { raw?: string; data?: PluginDataSnapshot }>;
+    plugins?: Record<string, { raw?: string; data?: PluginDataSnapshot; schema?: Record<string, unknown> }>;
     _saveQueue?: Map<string, Promise<unknown>>;
     pluginChanged?: { connect?: (slot: (sender: unknown, pluginId: string) => void) => boolean };
   } | null;
@@ -915,9 +933,12 @@ interface PluginSettingsController {
   latestSettingsModel: LocalModelSettingsModelLike;
   latestRawSettings: ObservableRawSettings | null | undefined;
   lastSeenPluginData: PluginDataSnapshot | undefined;
+  lastSeenModelCompositeProviders: unknown;
   lastDurableRaw: string | undefined;
   lastDurableProviders: LocalModelProviderConfigLike[];
   lastModelMemoryProviders: LocalModelProviderConfigLike[];
+  lastDirectSubmittedProviders: LocalModelProviderConfigLike[] | undefined;
+  unverifiedBaselineProviders: LocalModelProviderConfigLike[];
   lastDurableDefaultProvider: string | undefined;
   lastDurableCompleterProvider: string | undefined;
   readonly lastDurableModelsById: Map<string, string | undefined>;
@@ -961,6 +982,53 @@ function isPlainRecord(v: unknown): v is Record<string, unknown> {
   if (typeof v !== "object" || v === null || Array.isArray(v)) return false;
   const proto = Object.getPrototypeOf(v);
   return proto === Object.prototype || proto === null;
+}
+
+function applyJsonSchemaDefaults(value: unknown, schema: Record<string, unknown> | undefined): unknown {
+  if (!schema || typeof schema !== "object") return value;
+  if (Array.isArray(value)) {
+    const itemSchema = schema.items;
+    if (itemSchema && typeof itemSchema === "object" && !Array.isArray(itemSchema)) {
+      return value.map((item) => applyJsonSchemaDefaults(item, itemSchema as Record<string, unknown>));
+    }
+    return value;
+  }
+  if (isPlainRecord(value)) {
+    const props = schema.properties;
+    if (props && typeof props === "object" && !Array.isArray(props)) {
+      const out: Record<string, unknown> = { ...value };
+      for (const [k, propSchema] of Object.entries(props as Record<string, unknown>)) {
+        if (!propSchema || typeof propSchema !== "object") continue;
+        const ps = propSchema as Record<string, unknown>;
+        if (out[k] === undefined) {
+          if ("default" in ps && ps.default !== undefined) {
+            out[k] = cloneJsonValue(ps.default);
+          }
+        } else {
+          out[k] = applyJsonSchemaDefaults(out[k], ps);
+        }
+      }
+      return out;
+    }
+  }
+  return value;
+}
+
+function getInstalledPluginSettingsController(
+  settingsModel: LocalModelSettingsModelLike | null | undefined,
+): PluginSettingsController | undefined {
+  if (!settingsModel) return undefined;
+  const rawSettings = settingsModel._settings as ObservableRawSettings | null | undefined;
+  const pluginId = rawSettings?.id ?? rawSettings?.plugin?.id;
+  const registry = rawSettings?.registry ?? null;
+  if (pluginId && registry) {
+    const found = REGISTRY_CONTROLLERS.get(registry)?.get(pluginId);
+    if (found) return found;
+  }
+  if (rawSettings) {
+    return RAW_SETTINGS_CONTROLLERS.get(rawSettings);
+  }
+  return undefined;
 }
 
 function computeObjectPatch(
@@ -1026,6 +1094,7 @@ function computeProviderDelta(
   const nextById = new Map<string, LocalModelProviderConfigLike>();
   const nextIds: string[] = [];
   const added: LocalModelProviderConfigLike[] = [];
+  const addedIds: string[] = [];
   const modifiedFields = new Map<string, Map<string, FieldPatch>>();
 
   for (const nextEntry of next) {
@@ -1039,6 +1108,7 @@ function computeProviderDelta(
     const prevEntry = prevById.get(id);
     if (!prevEntry) {
       added.push(cloneProviderEntry(nextEntry));
+      addedIds.push(id);
       continue;
     }
     const patches = computeObjectPatch(
@@ -1059,10 +1129,10 @@ function computeProviderDelta(
   }
 
   const prevCommonIds = prevIds.filter((id) => nextById.has(id));
-  const nextCommonIds = nextIds.filter((id) => prevById.has(id));
+  const expectedDefaultOrder = [...prevCommonIds, ...addedIds];
   const orderChanged =
-    prevCommonIds.length === nextCommonIds.length &&
-    prevCommonIds.some((id, idx) => id !== nextCommonIds[idx]);
+    nextIds.length === expectedDefaultOrder.length &&
+    nextIds.some((id, idx) => id !== expectedDefaultOrder[idx]);
 
   return {
     added,
@@ -1207,6 +1277,36 @@ function ensurePluginSettingsController(
     return undefined;
   };
 
+  const readProvidersSchema = (
+    rs: ObservableRawSettings | null | undefined,
+  ): Record<string, unknown> | undefined => {
+    const rootSchema =
+      rs?.schema ??
+      rs?.plugin?.schema ??
+      (pluginId ? registry?.plugins?.[pluginId]?.schema : undefined);
+    const props = rootSchema?.properties;
+    if (props && typeof props === "object" && !Array.isArray(props)) {
+      const ps = (props as Record<string, unknown>).providers;
+      if (ps && typeof ps === "object" && !Array.isArray(ps)) {
+        return ps as Record<string, unknown>;
+      }
+    }
+    return undefined;
+  };
+
+  const composeProvidersWithSchemaDefaults = (
+    providers: ReadonlyArray<LocalModelProviderConfigLike>,
+    rs: ObservableRawSettings | null | undefined,
+  ): LocalModelProviderConfigLike[] => {
+    const cloned = providers.map(cloneProviderEntry);
+    const providersSchema = readProvidersSchema(rs);
+    if (!providersSchema) return cloned;
+    const composed = applyJsonSchemaDefaults(cloned, providersSchema);
+    return Array.isArray(composed) ? (composed as LocalModelProviderConfigLike[]) : cloned;
+  };
+
+  const initialMemoryProviders = getSettingsProviders(settingsModel).map(cloneProviderEntry);
+  const initialPluginData = canReload ? readPluginData(rawSettings) : undefined;
   const controller: PluginSettingsController = {
     hasObservableSet: wrapRegistry || wrapRaw,
     activeSessions: new Set<ObservedWriteSession>(),
@@ -1221,10 +1321,13 @@ function ensurePluginSettingsController(
     latestRawSettings: rawSettings,
     // Record any pre-existing unverified plugin.data object so `syncFromImmutablePluginData`
     // only triggers on a brand-new `SettingRegistry._load()` result (or explicit `force`).
-    lastSeenPluginData: canReload ? readPluginData(rawSettings) : undefined,
+    lastSeenPluginData: initialPluginData,
+    lastSeenModelCompositeProviders: initialPluginData?.composite?.providers,
     lastDurableRaw: undefined,
     lastDurableProviders: [],
-    lastModelMemoryProviders: getSettingsProviders(settingsModel).map(cloneProviderEntry),
+    lastModelMemoryProviders: initialMemoryProviders,
+    lastDirectSubmittedProviders: undefined,
+    unverifiedBaselineProviders: initialMemoryProviders.map(cloneProviderEntry),
     lastDurableDefaultProvider: undefined,
     lastDurableCompleterProvider: undefined,
     lastDurableModelsById: new Map<string, string | undefined>(),
@@ -1290,11 +1393,31 @@ function ensurePluginSettingsController(
     }
   };
 
+  const restoreUnverifiedMemoryProviders = (model: LocalModelSettingsModelLike): void => {
+    const baseline = controller.unverifiedBaselineProviders;
+    const rs = model._settings as ObservableRawSettings | null | undefined;
+    const composite = rs?.composite;
+    if (composite && typeof composite === "object" && Array.isArray(composite.providers)) {
+      restoreProvidersInPlace(composite.providers as LocalModelProviderConfigLike[], baseline);
+    }
+    const internalCfg = (model as { _config?: Record<string, unknown> })._config;
+    if (
+      internalCfg &&
+      typeof internalCfg === "object" &&
+      Array.isArray(internalCfg.providers) &&
+      (!composite || internalCfg.providers !== composite.providers)
+    ) {
+      restoreProvidersInPlace(internalCfg.providers as LocalModelProviderConfigLike[], baseline);
+    }
+    controller.lastModelMemoryProviders = baseline.map(cloneProviderEntry);
+  };
+
   /**
    * Derives durable checkpoints from immutable persisted `plugin.data.user` whenever
-   * `SettingRegistry._load()` replaces `plugins[pluginId].data`. Because `AISettingsModel` only
-   * mutates `composite` / `_config` and never `plugin.data.user`, synchronous or microtask
-   * `stateChanged` edits cannot contaminate the durable snapshot or memory baseline.
+   * `SettingRegistry._load()` replaces `plugins[pluginId].data`, and composes schema defaults
+   * (e.g. `parameters.temperature`, `parameters.maxTurns`) into `lastModelMemoryProviders` ONLY
+   * when `_config.providers` has actually swapped to `currentData.composite.providers` (or on an
+   * explicit `force` reload with no intervening writes).
    */
   const syncFromImmutablePluginData = (
     model: LocalModelSettingsModelLike,
@@ -1303,41 +1426,60 @@ function ensurePluginSettingsController(
     const rs = (model._settings as ObservableRawSettings | null | undefined) ?? controller.latestRawSettings;
     const currentData = readPluginData(rs);
     if (!currentData) return false;
-    if (!force && currentData === controller.lastSeenPluginData) return false;
 
-    controller.lastSeenPluginData = currentData;
-    controller.hasVerifiedDurableSnapshot = true;
-    const raw = readRawText();
-    if (typeof raw === "string") {
-      controller.lastDurableRaw = raw;
-    }
+    const dataIsNew = currentData !== controller.lastSeenPluginData;
     const hasImmutableUser = Boolean(currentData.user && typeof currentData.user === "object");
     const durableSource = hasImmutableUser ? currentData.user! : currentData.composite;
     const sourceProviders = Array.isArray(durableSource?.providers)
       ? (durableSource.providers as ReadonlyArray<LocalModelProviderConfigLike>)
       : [];
-    controller.lastDurableProviders = sourceProviders.map(cloneProviderEntry);
-    controller.lastModelMemoryProviders = sourceProviders.map(cloneProviderEntry);
-    controller.lastDurableDefaultProvider =
-      typeof durableSource?.defaultProvider === "string" ? durableSource.defaultProvider : "";
-    controller.lastDurableCompleterProvider =
-      typeof durableSource?.activeCompleterProvider === "string"
-        ? durableSource.activeCompleterProvider
-        : undefined;
 
-    controller.lastDurableModelsById.clear();
-    controller.trackedObjectsById.clear();
-    for (const p of controller.lastDurableProviders) {
-      if (p?.id) controller.lastDurableModelsById.set(p.id, p.model);
+    if (force || dataIsNew) {
+      controller.lastSeenPluginData = currentData;
+      controller.hasVerifiedDurableSnapshot = true;
+      const raw = readRawText();
+      if (typeof raw === "string") {
+        controller.lastDurableRaw = raw;
+      }
+      controller.lastDurableProviders = sourceProviders.map(cloneProviderEntry);
+      controller.lastDurableDefaultProvider =
+        typeof durableSource?.defaultProvider === "string" ? durableSource.defaultProvider : "";
+      controller.lastDurableCompleterProvider =
+        typeof durableSource?.activeCompleterProvider === "string"
+          ? durableSource.activeCompleterProvider
+          : undefined;
+
+      controller.lastDurableModelsById.clear();
+      controller.trackedObjectsById.clear();
+      for (const p of controller.lastDurableProviders) {
+        if (p?.id) controller.lastDurableModelsById.set(p.id, p.model);
+      }
+      const compositeProviders = Array.isArray(rs?.composite?.providers)
+        ? (rs.composite.providers as ReadonlyArray<LocalModelProviderConfigLike>)
+        : undefined;
+      trackProviderList(getSettingsProviders(model), false);
+      if (compositeProviders) {
+        trackProviderList(compositeProviders, false);
+      }
     }
-    const compositeProviders = Array.isArray(rs?.composite?.providers)
-      ? (rs.composite.providers as ReadonlyArray<LocalModelProviderConfigLike>)
-      : undefined;
-    trackProviderList(getSettingsProviders(model), false);
-    if (compositeProviders) {
-      trackProviderList(compositeProviders, false);
+
+    const currentCompositeProviders = currentData.composite?.providers;
+    const internalCfg = (model as { _config?: { providers?: unknown } })._config;
+    const modelIsOnCurrentComposite =
+      !internalCfg ||
+      currentCompositeProviders === undefined ||
+      internalCfg.providers === currentCompositeProviders;
+    const compositeIsNewForMemory =
+      currentCompositeProviders !== undefined &&
+      currentCompositeProviders !== controller.lastSeenModelCompositeProviders;
+
+    if (force || (modelIsOnCurrentComposite && compositeIsNewForMemory)) {
+      controller.lastSeenModelCompositeProviders = currentCompositeProviders;
+      controller.lastModelMemoryProviders = composeProvidersWithSchemaDefaults(sourceProviders, rs);
+      return true;
     }
-    return true;
+
+    return dataIsNew;
   };
 
   const captureDurableSnapshotFromMutable = (
@@ -1358,7 +1500,7 @@ function ensurePluginSettingsController(
       const modelProviders = getSettingsProviders(model);
       const sourceProviders = compositeProviders ?? modelProviders;
       controller.lastDurableProviders = sourceProviders.map(cloneProviderEntry);
-      controller.lastModelMemoryProviders = sourceProviders.map(cloneProviderEntry);
+      controller.lastModelMemoryProviders = composeProvidersWithSchemaDefaults(sourceProviders, rs);
       controller.lastDurableModelsById.clear();
       // Prune historical provider object references on every full/providers durable snapshot
       // so old provider configurations/credentials are never retained indefinitely.
@@ -1397,15 +1539,19 @@ function ensurePluginSettingsController(
 
   const restoreMemoryFromDurableCheckpoint = (model: LocalModelSettingsModelLike): void => {
     const rs = model._settings as ObservableRawSettings | null | undefined;
+    const composedDurableProviders = composeProvidersWithSchemaDefaults(
+      controller.lastDurableProviders,
+      rs,
+    );
     const composite = rs?.composite;
     if (composite && typeof composite === "object") {
       if (Array.isArray(composite.providers)) {
         restoreProvidersInPlace(
           composite.providers as LocalModelProviderConfigLike[],
-          controller.lastDurableProviders,
+          composedDurableProviders,
         );
       } else {
-        composite.providers = controller.lastDurableProviders.map(cloneProviderEntry);
+        composite.providers = composedDurableProviders.map(cloneProviderEntry);
       }
       if (controller.lastDurableDefaultProvider !== undefined) {
         composite.defaultProvider = controller.lastDurableDefaultProvider;
@@ -1425,7 +1571,7 @@ function ensurePluginSettingsController(
         if (!composite || mutableCfg.providers !== composite.providers) {
           restoreProvidersInPlace(
             mutableCfg.providers as LocalModelProviderConfigLike[],
-            controller.lastDurableProviders,
+            composedDurableProviders,
           );
         }
       }
@@ -1454,7 +1600,8 @@ function ensurePluginSettingsController(
       } catch {}
     }
 
-    controller.lastModelMemoryProviders = controller.lastDurableProviders.map(cloneProviderEntry);
+    controller.lastModelMemoryProviders = composedDurableProviders.map(cloneProviderEntry);
+    controller.lastDirectSubmittedProviders = undefined;
   };
 
   if (!canReload) {
@@ -1491,9 +1638,10 @@ function ensurePluginSettingsController(
     // Capture synchronously at call time:
     // 1. Whether any active session already failed for this dependent key (post-failure follow-ups abort).
     // 2. For `providers` writes, compute the exact intended delta (recursive nested-object patches +
-    //    reordering). Distinguish in-place `AISettingsModel` array writes (diffed against
+    //    placement/reordering). Distinguish in-place `AISettingsModel` array writes (diffed against
     //    `lastModelMemoryProviders`) from independent direct `registry.set("providers", ...)` calls
-    //    (diffed against durable providers without mutating `lastModelMemoryProviders`).
+    //    (diffed against `lastDirectSubmittedProviders ?? lastDurableProviders` so consecutive direct
+    //    reversions preserve ordering without disturbing `lastModelMemoryProviders`).
     let failedSessionAtCall: ObservedWriteSession | undefined;
     for (const session of controller.activeSessions) {
       if (session.saveFailures.length > 0 && session.dependentKeys.has(key)) {
@@ -1520,10 +1668,13 @@ function ensurePluginSettingsController(
         );
         controller.lastModelMemoryProviders = submittedProviders;
       } else {
-        const directBase = controller.hasVerifiedDurableSnapshot
-          ? controller.lastDurableProviders
-          : controller.lastModelMemoryProviders;
+        const directBase =
+          controller.lastDirectSubmittedProviders ??
+          (controller.hasVerifiedDurableSnapshot
+            ? controller.lastDurableProviders
+            : controller.lastModelMemoryProviders);
         intendedProviderDelta = computeProviderDelta(directBase, submittedProviders);
+        controller.lastDirectSubmittedProviders = submittedProviders;
       }
       submittedValue = submittedProviders;
     }
@@ -1568,6 +1719,7 @@ function ensurePluginSettingsController(
           key !== "__upload__"
         ) {
           if (canReload && pluginId && registry && typeof registry.reload === "function") {
+            const epochBeforeReload = controller.writeEpoch;
             try {
               const reloaded = await registry.reload(pluginId);
               if (reloaded && typeof (reloaded as { dispose?: unknown }).dispose === "function") {
@@ -1576,11 +1728,18 @@ function ensurePluginSettingsController(
               controller.rawContaminated = false;
               controller.dirtyAfterFailure = false;
               controller.syncedWithDurable = true;
-              captureDurableSnapshot(controller.latestSettingsModel, undefined, true);
+              captureDurableSnapshot(
+                controller.latestSettingsModel,
+                undefined,
+                controller.writeEpoch === epochBeforeReload,
+              );
             } catch (err) {
               controller.rawContaminated = true;
+              controller.lastDirectSubmittedProviders = undefined;
               if (controller.hasVerifiedDurableSnapshot) {
                 restoreMemoryFromDurableCheckpoint(controller.latestSettingsModel);
+              } else if (controller.pendingWrites === 1) {
+                restoreUnverifiedMemoryProviders(controller.latestSettingsModel);
               }
               const errMsg = `Aborted Jupyternaut setting write "${key}" because durable settings could not be recovered after an earlier save failure: ${
                 err instanceof Error ? err.message : String(err)
@@ -1589,8 +1748,11 @@ function ensurePluginSettingsController(
               throw new Error(errMsg);
             }
           } else {
+            controller.lastDirectSubmittedProviders = undefined;
             if (controller.hasVerifiedDurableSnapshot) {
               restoreMemoryFromDurableCheckpoint(controller.latestSettingsModel);
+            } else if (controller.pendingWrites === 1) {
+              restoreUnverifiedMemoryProviders(controller.latestSettingsModel);
             }
             const errMsg = `Aborted Jupyternaut setting write "${key}" while raw settings remain contaminated after an earlier save failure.`;
             recordDependentFailure(key, errMsg);
@@ -1609,8 +1771,9 @@ function ensurePluginSettingsController(
           for (const session of controller.activeSessions) {
             const prefix = session.blockNonLocalDefaultForPrefix;
             if (prefix && submittedValue.startsWith(prefix)) {
-              const durableTarget = controller.lastDurableProviders.find(
-                (p) => p?.id === submittedValue,
+              const durableTarget = findUniqueProviderById(
+                controller.lastDurableProviders,
+                submittedValue,
               );
               if (!durableTarget || durableTarget.provider !== BROWSER_LOCAL_PROVIDER_ID) {
                 restoreMemoryFromDurableCheckpoint(controller.latestSettingsModel);
@@ -1642,6 +1805,7 @@ function ensurePluginSettingsController(
         } catch (err) {
           controller.syncedWithDurable = false;
           controller.dirtyAfterFailure = true;
+          controller.lastDirectSubmittedProviders = undefined;
           if (controller.hasVerifiedDurableSnapshot && typeof controller.lastDurableRaw === "string") {
             try {
               writeRawText(controller.lastDurableRaw);
@@ -1655,6 +1819,8 @@ function ensurePluginSettingsController(
             // Immediately restore in-memory composite/_config and memory baseline so subsequent
             // edits or deliberate retries never inherit rejected mutations.
             restoreMemoryFromDurableCheckpoint(controller.latestSettingsModel);
+          } else if (controller.pendingWrites === 1) {
+            restoreUnverifiedMemoryProviders(controller.latestSettingsModel);
           }
           const msg = err instanceof Error ? err.message : String(err);
           recordDependentFailure(key, msg);
@@ -1662,6 +1828,9 @@ function ensurePluginSettingsController(
         }
       } finally {
         controller.pendingWrites = Math.max(0, controller.pendingWrites - 1);
+        if (controller.pendingWrites === 0) {
+          controller.lastDirectSubmittedProviders = undefined;
+        }
       }
     });
   };
@@ -1741,6 +1910,7 @@ function ensurePluginSettingsController(
           (canReload && !controller.syncedWithDurable);
         if (recoveryMandatory) {
           if (canReload && pluginId && registry && typeof registry.reload === "function") {
+            const epochBeforeReload = controller.writeEpoch;
             try {
               const reloaded = await registry.reload(pluginId);
               if (reloaded && typeof (reloaded as { dispose?: unknown }).dispose === "function") {
@@ -1749,7 +1919,11 @@ function ensurePluginSettingsController(
               controller.syncedWithDurable = true;
               controller.dirtyAfterFailure = false;
               controller.rawContaminated = false;
-              captureDurableSnapshot(model, undefined, true);
+              captureDurableSnapshot(
+                model,
+                undefined,
+                controller.writeEpoch === epochBeforeReload,
+              );
             } catch (err) {
               // Never promote unverified or dirty `raw` into a durable checkpoint when durable
               // reload fails (protects against already-settled pre-existing failures as well).
@@ -1827,6 +2001,7 @@ function ensurePluginSettingsController(
         } catch {}
       }
       if (canReload && pluginId && registry && typeof registry.reload === "function") {
+        const epochBeforeReload = controller.writeEpoch;
         try {
           const reloaded = await registry.reload(pluginId);
           if (reloaded && typeof (reloaded as { dispose?: unknown }).dispose === "function") {
@@ -1835,7 +2010,11 @@ function ensurePluginSettingsController(
           controller.syncedWithDurable = true;
           controller.dirtyAfterFailure = false;
           controller.rawContaminated = false;
-          captureDurableSnapshot(model, undefined, true);
+          captureDurableSnapshot(
+            model,
+            undefined,
+            controller.writeEpoch === epochBeforeReload,
+          );
           return;
         } catch {
           // Fall through to full durable-checkpoint restoration if reload also fails.
@@ -1846,6 +2025,7 @@ function ensurePluginSettingsController(
         restoreMemoryFromDurableCheckpoint(model);
         if (!controller.rawContaminated && !canReload) {
           controller.dirtyAfterFailure = false;
+          controller.syncedWithDurable = true;
         }
       }
     });
@@ -2047,11 +2227,25 @@ export function isBrowserLocalActiveInSettings(
   runtime?: LocalAiActivationRuntime,
 ): boolean {
   if (!settingsModel) return false;
+  // Fail closed whenever an installed write controller reports unverified or dirty durable state
+  // (e.g. a concurrent write succeeded on save but failed post-save fetch).
+  const existingController = getInstalledPluginSettingsController(settingsModel);
+  if (
+    existingController &&
+    (!existingController.syncedWithDurable ||
+      existingController.dirtyAfterFailure ||
+      existingController.rawContaminated)
+  ) {
+    return false;
+  }
+
   const activeId = settingsModel.config?.defaultProvider;
   if (!activeId) return false;
   const list = getSettingsProviders(settingsModel);
-  const isLocalId = (id: string | undefined, providers: ReadonlyArray<LocalModelProviderConfigLike>): boolean =>
-    Boolean(id && providers.some((p) => p?.id === id && p?.provider === BROWSER_LOCAL_PROVIDER_ID));
+  const isLocalId = (id: string | undefined, providers: ReadonlyArray<LocalModelProviderConfigLike>): boolean => {
+    const match = findUniqueProviderById(providers, id);
+    return Boolean(match && match.provider === BROWSER_LOCAL_PROVIDER_ID);
+  };
 
   if (!isLocalId(activeId, list)) return false;
   if (settingsModel.config?.useSameProviderForChatAndCompleter === false) {
@@ -2085,8 +2279,8 @@ export function isBrowserLocalActiveInSettings(
   const managers = runtime?.getLiveManagers?.() ?? [];
   for (const mgr of managers) {
     const effectiveId = mgr.activeProvider || activeId;
-    const effectiveProvider = list.find((p) => p?.id === effectiveId && p?.provider === BROWSER_LOCAL_PROVIDER_ID);
-    if (!effectiveProvider) return false;
+    const effectiveProvider = findUniqueProviderById(list, effectiveId);
+    if (!effectiveProvider || effectiveProvider.provider !== BROWSER_LOCAL_PROVIDER_ID) return false;
     const expectedModel = typeof effectiveProvider.model === "string" && effectiveProvider.model.length > 0
       ? effectiveProvider.model
       : undefined;
@@ -2119,8 +2313,9 @@ export function getActiveBrowserLocalModelFromSettings(
   if (!settingsModel || !isBrowserLocalActiveInSettings(settingsModel, runtime)) return null;
   const activeId = settingsModel.config?.defaultProvider;
   const list = getSettingsProviders(settingsModel);
-  const entry = list.find((p) => p?.id === activeId && p?.provider === BROWSER_LOCAL_PROVIDER_ID);
-  return typeof entry?.model === "string" && entry.model.length > 0 ? entry.model : null;
+  const entry = findUniqueProviderById(list, activeId);
+  if (!entry || entry.provider !== BROWSER_LOCAL_PROVIDER_ID) return null;
+  return typeof entry.model === "string" && entry.model.length > 0 ? entry.model : null;
 }
 
 /**
@@ -2251,7 +2446,7 @@ export async function activateBrowserLocalInSettings(
           if (observed.hasPendingWrites()) {
             await observed.quiesceAndCheckpoint();
           }
-          const currentChosen = getSettingsProviders(settingsModel).find((p) => p?.id === chosenId);
+          const currentChosen = findUniqueProviderById(getSettingsProviders(settingsModel), chosenId);
           if (!currentChosen || currentChosen.provider !== BROWSER_LOCAL_PROVIDER_ID) {
             throw new Error(
               `Aborted Neurodesk Local activation because provider "${chosenId}" is no longer a Neurodesk Local provider.`,
@@ -2264,7 +2459,7 @@ export async function activateBrowserLocalInSettings(
         if (observed.hasPendingWrites()) {
           await observed.quiesceAndCheckpoint();
         }
-        const verifiedChosen = getSettingsProviders(settingsModel).find((p) => p?.id === chosenId);
+        const verifiedChosen = findUniqueProviderById(getSettingsProviders(settingsModel), chosenId);
         if (!verifiedChosen || verifiedChosen.provider !== BROWSER_LOCAL_PROVIDER_ID) {
           throw new Error(
             `Aborted Neurodesk Local activation because provider "${chosenId}" is no longer a Neurodesk Local provider.`,
@@ -2296,7 +2491,7 @@ export async function activateBrowserLocalInSettings(
         if (observed.hasPendingWrites()) {
           await observed.quiesceAndCheckpoint();
         }
-        const verifiedCreated = getSettingsProviders(settingsModel).find((p) => p?.id === createdId);
+        const verifiedCreated = findUniqueProviderById(getSettingsProviders(settingsModel), createdId);
         if (!verifiedCreated || verifiedCreated.provider !== BROWSER_LOCAL_PROVIDER_ID) {
           throw new Error(
             `Aborted Neurodesk Local activation because created provider "${createdId}" is no longer a Neurodesk Local provider.`,
@@ -2316,15 +2511,13 @@ export async function activateBrowserLocalInSettings(
       }
       const compId = settingsModel.config.activeCompleterProvider;
       const latestList = getSettingsProviders(settingsModel);
+      const compEntry = compId ? findUniqueProviderById(latestList, compId) : undefined;
       const compIsLocal =
         !compId ||
-        compId === providerId ||
-        latestList.some((p) => p?.id === compId && p?.provider === BROWSER_LOCAL_PROVIDER_ID);
+        Boolean(compEntry && compEntry.provider === BROWSER_LOCAL_PROVIDER_ID);
       if (!compIsLocal) {
-        const verifiedTarget = latestList.find(
-          (p) => p?.id === providerId && p?.provider === BROWSER_LOCAL_PROVIDER_ID,
-        );
-        if (!verifiedTarget) {
+        const verifiedTarget = findUniqueProviderById(latestList, providerId);
+        if (!verifiedTarget || verifiedTarget.provider !== BROWSER_LOCAL_PROVIDER_ID) {
           throw new Error(
             `Aborted Neurodesk Local activation because provider "${providerId}" is no longer a Neurodesk Local provider.`,
           );
@@ -2361,10 +2554,13 @@ export async function activateBrowserLocalInSettings(
       if (!observed.hasPendingWrites()) break;
     }
     const postList = getSettingsProviders(settingsModel);
-    const postLocal = postList.find(
-      (p) => p?.id === providerId && p?.provider === BROWSER_LOCAL_PROVIDER_ID && p?.model === clean,
-    );
-    if (!postLocal || settingsModel.config?.defaultProvider !== providerId) {
+    const postLocal = findUniqueProviderById(postList, providerId);
+    if (
+      !postLocal ||
+      postLocal.provider !== BROWSER_LOCAL_PROVIDER_ID ||
+      postLocal.model !== clean ||
+      settingsModel.config?.defaultProvider !== providerId
+    ) {
       throw new Error(
         "Failed to persist Neurodesk Local as active Jupyternaut default provider (settings reverted or storage failed).",
       );
@@ -2384,10 +2580,13 @@ export async function activateBrowserLocalInSettings(
       const persistedProviders = Array.isArray(composite.providers)
         ? (composite.providers as ReadonlyArray<LocalModelProviderConfigLike>)
         : [];
-      const persistedLocal = persistedProviders.find(
-        (p) => p?.id === providerId && p?.provider === BROWSER_LOCAL_PROVIDER_ID && p?.model === clean,
-      );
-      if (!persistedLocal || composite.defaultProvider !== providerId) {
+      const persistedLocal = findUniqueProviderById(persistedProviders, providerId);
+      if (
+        !persistedLocal ||
+        persistedLocal.provider !== BROWSER_LOCAL_PROVIDER_ID ||
+        persistedLocal.model !== clean ||
+        composite.defaultProvider !== providerId
+      ) {
         throw new Error(
           "Jupyternaut settings storage did not persist Neurodesk Local as the active default provider.",
         );
@@ -2476,6 +2675,7 @@ export async function activateBrowserLocalInSettings(
     while (true) {
       await observed.drainQueuedWrites();
       if (observed.saveFailures.length > 0) {
+        await observed.quiesceAndCheckpoint().catch(() => {});
         const first = observed.saveFailures[0];
         throw new Error(
           `Failed to verify durable Jupyternaut settings after late save failure on "${first.key}": ${first.message}`,
@@ -2489,20 +2689,17 @@ export async function activateBrowserLocalInSettings(
     }
 
     // Re-validate BOTH in-memory AND persisted settings immediately before returning so a
-    // concurrent switch back to a remote provider, a different model, or missing persisted
-    // providers during manager convergence can never be reported as successful activation.
+    // concurrent switch back to a remote provider, a different model, duplicate provider IDs,
+    // or missing persisted providers during manager convergence can never report success.
     const postProviders = getSettingsProviders(settingsModel);
     const isExactRequestedLocalProvider = (
       id: string | undefined,
       providers: ReadonlyArray<LocalModelProviderConfigLike>,
-    ): boolean =>
-      Boolean(
-        id &&
-          id === providerId &&
-          providers.some(
-            (p) => p?.id === id && p?.provider === BROWSER_LOCAL_PROVIDER_ID && p?.model === clean,
-          ),
-      );
+    ): boolean => {
+      if (!id || id !== providerId) return false;
+      const match = findUniqueProviderById(providers, id);
+      return Boolean(match && match.provider === BROWSER_LOCAL_PROVIDER_ID && match.model === clean);
+    };
 
     const postDefaultId = settingsModel.config?.defaultProvider;
     if (!isExactRequestedLocalProvider(postDefaultId, postProviders)) {
@@ -2557,7 +2754,7 @@ export async function activateBrowserLocalInSettings(
             ? postComposite.activeCompleterProvider
             : "";
         if (postPersistedComp) {
-          const persistedCompEntry = postPersistedProviders.find((p) => p?.id === postPersistedComp);
+          const persistedCompEntry = findUniqueProviderById(postPersistedProviders, postPersistedComp);
           if (!persistedCompEntry || persistedCompEntry.provider !== BROWSER_LOCAL_PROVIDER_ID) {
             postCompleterRemainsRemote = true;
           } else if (completerSwitched && !isExactRequestedLocalProvider(postPersistedComp, postPersistedProviders)) {
