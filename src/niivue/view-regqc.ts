@@ -293,7 +293,12 @@ export interface RegQcSectionDeps {
   state: NiivueViewState;
   addOverlay: (
     layer: NiivueLayerSpec,
-    opts?: { preserveSelectedLayer?: boolean; expectedBackgroundId?: string; shouldAbort?: () => boolean },
+    opts?: {
+      preserveSelectedLayer?: boolean;
+      expectedBackgroundId?: string;
+      shouldAbort?: () => boolean;
+      skipMathReset?: boolean;
+    },
   ) => Promise<boolean>;
   emitStateChange: () => void;
 }
@@ -903,12 +908,14 @@ export function createRegQcSection(deps: RegQcSectionDeps) {
     saveAtlasVolumetryTsv: volumetrySection.saveAtlasVolumetryTsv,
     runVolumeMath: volumeMathSection.runVolumeMath,
     syncControls: syncUi,
-    resetForSceneChange: () => {
+    resetForSceneChange: (opts?: { skipVolumeMath?: boolean }) => {
       const wasMasked = mode === "wipe" || mode === "checkerboard";
       stopBlink(true);
       mode = "blend";
       volumetrySection.reset();
-      volumeMathSection.reset();
+      if (!opts?.skipVolumeMath) {
+        volumeMathSection.reset();
+      }
       if (wasMasked && !state.disposed && state.ready) {
         try {
           nv.updateGLVolume();

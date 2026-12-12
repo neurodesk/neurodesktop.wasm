@@ -517,6 +517,10 @@ function requiredDynamicStartupPrefixes(
     }
     return [];
   }
+  if (mode.view === "jupyter") {
+    if (isHtmlEntry) return ["host-main-"];
+    return [];
+  }
   return [];
 }
 

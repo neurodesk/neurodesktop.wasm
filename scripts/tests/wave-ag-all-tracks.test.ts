@@ -1059,3 +1059,100 @@ test("Wave AG Round 2: neurodesk_volume_math rejects non-numeric string threshol
   assert.match(res.error ?? "", /minThreshold must be a finite number/i);
   assert.equal(called, false);
 });
+
+test("Wave AG Round 4: .mha zero-xform fallback writes positive sform_code, batch volumetry skips alternate atlases, and jupyter.html startup audit follows host-main", async () => {
+  // 1) Non-NIfTI `.mha` loaded via NiiVue has valid rotated/translated affine + sform_code=0, qform_code=0
+  const mhaAffine = [
+    [0, 1.5, 0, -10.5],
+    [-1.5, 0, 0, 22.0],
+    [0, 0, 2.0, 5.25],
+    [0, 0, 0, 1],
+  ];
+  const mhaEncoded = encodeNifti1Float32Volume({
+    data: new Float32Array(8).fill(2),
+    nx: 2,
+    ny: 2,
+    nz: 2,
+    fallbackHdr: {
+      dims: [3, 2, 2, 2],
+      pixDims: [1, 1.5, 1.5, 2],
+      xyzt_units: 2,
+      sform_code: 0,
+      qform_code: 0,
+      affine: mhaAffine,
+    },
+  });
+  const mhaDecoded = decodeNifti1Volume(mhaEncoded.bytes);
+  assert.equal(mhaDecoded.xformCode, 1, "Fallback encoder must write positive sform_code for valid affine");
+  assert.ok(mhaDecoded.affineMm);
+  assert.equal(mhaDecoded.affineMm[1], 1.5);
+  assert.equal(mhaDecoded.affineMm[3], -10.5);
+  assert.equal(mhaDecoded.affineMm[4], -1.5);
+  assert.equal(mhaDecoded.affineMm[7], 22.0);
+  assert.equal(mhaDecoded.affineMm[10], 2.0);
+  assert.equal(mhaDecoded.affineMm[11], 5.25);
+
+  // 2) Batch volumetry with blank suffixFilter skips alternate atlases like wmparc.nii.gz
+  const tree: Record<string, Array<{ name: string; path: string; dir: boolean }>> = {
+    study: [
+      { name: "aparc+aseg.nii.gz", path: "study/aparc+aseg.nii.gz", dir: false },
+      { name: "wmparc.nii.gz", path: "study/wmparc.nii.gz", dir: false },
+      { name: "sub-01_T1w.nii.gz", path: "study/sub-01_T1w.nii.gz", dir: false },
+      { name: "sub-02_T1w.nii.gz", path: "study/sub-02_T1w.nii.gz", dir: false },
+    ],
+  };
+  const scanned: string[] = [];
+  const batchRes = await runBatchAtlasVolumetry(
+    {
+      listDir: async (dir) => tree[dir] ?? [],
+      runAtlasVolumetry: async ({ volumePath, labelPath }) => {
+        scanned.push(volumePath);
+        return {
+          volumePath,
+          labelPath,
+          result: {
+            labelCount: 1,
+            totalLabeledVoxels: 10,
+            totalLabeledVolumeMl: 0.08,
+            voxelVolumeMm3: 8,
+            gridMatched: true,
+            usedWorldAffine: false,
+            truncated: false,
+            rows: [
+              {
+                labelId: 1,
+                name: "ROI1",
+                voxelCount: 10,
+                volumeMm3: 80,
+                volumeMl: 0.08,
+                mean: 100,
+                std: 1,
+                median: 100,
+                min: 98,
+                max: 102,
+              },
+            ],
+          },
+        };
+      },
+    },
+    { root: "study", atlasPath: "study/aparc+aseg.nii.gz" },
+  );
+  assert.deepEqual(scanned, ["study/sub-01_T1w.nii.gz", "study/sub-02_T1w.nii.gz"]);
+  assert.equal(batchRes.groupSummary[0].subjectCount, 2);
+
+  // 3) jupyter.html startup audit follows dynamic `host-main-*.js` and detects when it is missing
+  const jHtml = '<script type="module" src="./assets/jupyter-12345678.js"></script>';
+  const jUrl = "https://neurodesk.example/deploy/jupyter.html";
+  const jGraphMissing = await auditStartupAssetGraph(
+    jHtml,
+    jUrl,
+    async (u) => {
+      const rel = new URL(u).pathname.replace(/^\/deploy\//, "");
+      if (rel === "assets/jupyter-12345678.js") return 'import("./host-main-87654321.js");';
+      return undefined;
+    },
+    resolveOfflineLaunchMode(jUrl),
+  );
+  assert.deepEqual(jGraphMissing.missingUrls, ["https://neurodesk.example/deploy/assets/host-main-87654321.js"]);
+});

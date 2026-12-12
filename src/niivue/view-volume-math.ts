@@ -28,7 +28,12 @@ export interface VolumeMathSectionDeps {
   targetOverlayIndex: () => number;
   addOverlay: (
     layer: NiivueLayerSpec,
-    opts?: { preserveSelectedLayer?: boolean; expectedBackgroundId?: string; shouldAbort?: () => boolean },
+    opts?: {
+      preserveSelectedLayer?: boolean;
+      expectedBackgroundId?: string;
+      shouldAbort?: () => boolean;
+      skipMathReset?: boolean;
+    },
   ) => Promise<boolean>;
   emitStateChange: () => void;
 }
@@ -133,8 +138,6 @@ export function createVolumeMathSection(deps: VolumeMathSectionDeps) {
 
   let activeAbort: AbortController | undefined;
   let runSeq = 0;
-  let addingOwnOverlayDepth = 0;
-  let activeOverlayBgId: string | undefined;
 
   function updateInputVisibility(): void {
     const op = opSelect.value as VolumeMathOp;
@@ -322,24 +325,18 @@ export function createVolumeMathSection(deps: VolumeMathSectionDeps) {
         !controller.signal.aborted &&
         nv.volumes[0]?.id === sourceBgId
       ) {
-        addingOwnOverlayDepth += 1;
-        activeOverlayBgId = sourceBgId;
-        try {
-          addedAsOverlay = await deps.addOverlay(
-            {
-              path: destPath,
-              colormap: computed.datatype === "int16" ? "green" : "warm",
-              opacity: 0.5,
-            },
-            {
-              expectedBackgroundId: sourceBgId,
-              shouldAbort: () => state.disposed || seq !== runSeq || controller.signal.aborted,
-            },
-          );
-        } finally {
-          addingOwnOverlayDepth = Math.max(0, addingOwnOverlayDepth - 1);
-          if (addingOwnOverlayDepth === 0) activeOverlayBgId = undefined;
-        }
+        addedAsOverlay = await deps.addOverlay(
+          {
+            path: destPath,
+            colormap: computed.datatype === "int16" ? "green" : "warm",
+            opacity: 0.5,
+          },
+          {
+            expectedBackgroundId: sourceBgId,
+            shouldAbort: () => state.disposed || seq !== runSeq || controller.signal.aborted,
+            skipMathReset: true,
+          },
+        );
       }
 
       if (!state.disposed && seq === runSeq) {
@@ -414,11 +411,6 @@ export function createVolumeMathSection(deps: VolumeMathSectionDeps) {
   }
 
   function reset(): void {
-    // Only suppress reset while attaching our own overlay to the STILL-ACTIVE background;
-    // a genuine background scene change MUST always cancel and invalidate any in-flight run.
-    if (addingOwnOverlayDepth > 0 && activeOverlayBgId && nv.volumes[0]?.id === activeOverlayBgId) {
-      return;
-    }
     activeAbort?.abort();
     activeAbort = undefined;
     runSeq++;

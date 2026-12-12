@@ -435,9 +435,11 @@ export function encodeNifti1Float32Volume(opts: {
         ? sCode
         : qCode !== undefined && qCode > 0
           ? qCode
-          : sCode === 0 && (qCode === undefined || qCode === 0)
-            ? 0
-            : 1;
+          : hasAffine
+            ? 1
+            : sCode === 0 && (qCode === undefined || qCode === 0)
+              ? 0
+              : 1;
     dv.setInt16(254, effectiveSformCode, true);
     if (hasAffine) {
       for (let r = 0; r < 3; r++) {

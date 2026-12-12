@@ -228,7 +228,7 @@ export async function runBatchAtlasVolumetry(
       }
       if (!isNiftiPath(rel)) continue;
       if (rel === atlasPath) continue;
-      if (isMaskOrSegPath(rel)) continue;
+      if (isMaskOrSegPath(rel) || isAtlasCandidatePath(rel)) continue;
       if (suffixFilter) {
         const base = e.name.toLowerCase();
         if (!base.includes(`_${suffixFilter}.nii`) && !base.includes(suffixFilter)) continue;

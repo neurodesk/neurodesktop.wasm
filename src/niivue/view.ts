@@ -209,9 +209,14 @@ export function createNiivueViewer(
 
   const addOverlayAndSync = async (
     layer: NiivueLayerSpec,
-    opts?: { preserveSelectedLayer?: boolean; expectedBackgroundId?: string },
+    opts?: {
+      preserveSelectedLayer?: boolean;
+      expectedBackgroundId?: string;
+      shouldAbort?: () => boolean;
+      skipMathReset?: boolean;
+    },
   ): Promise<boolean> => {
-    regQcSection.resetForSceneChange();
+    regQcSection.resetForSceneChange({ skipVolumeMath: opts?.skipMathReset });
     const added = await layerControls.addOverlay(layer, opts);
     regQcSection.syncControls();
     if (histogramSection.isVisible()) histogramSection.refresh();
