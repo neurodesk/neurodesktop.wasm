@@ -70,18 +70,18 @@ self.addEventListener("install", event => event.waitUntil(self.skipWaiting()));
 self.addEventListener("activate", event => {
   event.waitUntil((async () => {
     try {
-      const activeJupyterCache = await resolveActiveJupyterShellCacheName();
       const names = await caches.keys();
+      // Never sweep `neurodesk-jupyter-shell-gen-*` or `neurodesk-jupyter-shell-active-v1`
+      // on SW activation: an open tab may be actively staging or switching a generation.
+      // Generation lifecycle and cleanup are coordinated by `cacheJupyterLiteShell()`
+      // (under Web Locks) and explicit `clearJupyterLiteShellCache()`.
       await Promise.all(
         names
           .filter(
             n =>
               (n.startsWith(ASSET_CACHE_PREFIX) && n !== ASSET_CACHE_NAME) ||
               (n.startsWith(SHELL_CACHE_PREFIX) && n !== SHELL_CACHE_NAME) ||
-              (n.startsWith(JUPYTER_SHELL_CACHE_PREFIX) &&
-                n !== JUPYTER_SHELL_ACTIVE_CACHE_NAME &&
-                n !== activeJupyterCache) ||
-              // Retire unversioned legacy v1 bucket name if present.
+              // Retire unversioned legacy v1 Pyodide bucket name if present.
               n === `${PYODIDE_CACHE_PREFIX}v1`,
           )
           .map(n => caches.delete(n)),

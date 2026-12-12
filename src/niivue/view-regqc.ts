@@ -19,7 +19,7 @@ import { invert4x4Affine, type LoadedLabelAtlas, type Mat4 } from "./atlas.ts";
 import { saveBrainMaskArtifact, type BrainMaskSaveResult } from "./brain-mask.ts";
 import type { NiivueHostIO } from "./host-io.ts";
 import { computeRegistrationQcMetrics, type RegistrationQcMetrics } from "./regqc-metrics.ts";
-import { showBanner, type NiivueDomRefs, type NiivueViewState } from "./view-context.ts";
+import { backgroundFrame4D, showBanner, type NiivueDomRefs, type NiivueViewState } from "./view-context.ts";
 import type { ClipPlaneTuple, NiivueLayerSpec, RegQcMode } from "./view-types.ts";
 import {
   computeMultiLabelVolumetry,
@@ -866,7 +866,7 @@ export function createRegQcSection(deps: RegQcSectionDeps) {
     const bg = nv.volumes[0] as unknown as NiiVueVolumeLike & { id: string };
     const atlas = state.loadedAtlas ?? buildOverlayAtlasFallback();
     if (!atlas) throw new Error("Load a label atlas or label overlay volume first.");
-    const bgFrame = Math.max(0, nv.getFrame4D?.(bg.id) ?? 0);
+    const bgFrame = backgroundFrame4D(nv);
     const res = computeMultiLabelVolumetry({
       vol: bg,
       atlas,
@@ -925,7 +925,7 @@ export function createRegQcSection(deps: RegQcSectionDeps) {
       hdr?: NiiVueVolumeLike["hdr"] & { qform_code?: number; sform_code?: number };
     };
     const sourceBgId = vol.id;
-    const bgFrame = Math.max(0, nv.getFrame4D?.(vol.id) ?? 0);
+    const bgFrame = backgroundFrame4D(nv);
     const saved = await saveBrainMaskArtifact({
       io,
       vol,

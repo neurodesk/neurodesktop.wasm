@@ -88,8 +88,17 @@ function affineDet3x3(m: Mat4): number {
 
 function isValidSpatialAffine(m: Mat4 | undefined): m is Mat4 {
   if (!m || !isNiftiAffineOK(m)) return false;
+  const c0 = Math.hypot(m[0], m[4], m[8]);
+  const c1 = Math.hypot(m[1], m[5], m[9]);
+  const c2 = Math.hypot(m[2], m[6], m[10]);
+  if (!Number.isFinite(c0) || !Number.isFinite(c1) || !Number.isFinite(c2) || c0 <= 0 || c1 <= 0 || c2 <= 0) {
+    return false;
+  }
   const det = affineDet3x3(m);
-  return Number.isFinite(det) && Math.abs(det) > 1e-12;
+  // Scale-independent singularity check (dimensionless ratio |det(A)| / (||c0||*||c1||*||c2||))
+  // so valid sub-millimetre affines encoded in metres are never misclassified as singular.
+  const normalizedDet = Math.abs(det) / (c0 * c1 * c2);
+  return Number.isFinite(normalizedDet) && normalizedDet > 1e-7;
 }
 
 /**
@@ -103,7 +112,7 @@ export function computeAffineVoxelVolumeMm3(
 ): number {
   if (affineMm) {
     const det = Math.abs(affineDet3x3(affineMm));
-    if (Number.isFinite(det) && det > 1e-12) return det;
+    if (Number.isFinite(det) && det > 0) return det;
   }
   return Math.abs(pixDimsMm[0]) * Math.abs(pixDimsMm[1]) * Math.abs(pixDimsMm[2]);
 }

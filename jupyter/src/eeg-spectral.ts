@@ -525,20 +525,20 @@ export function computeEegBandPowerFromPsd(result: WelchPsdResult): EegBandPower
     totalPowerUv2 += p;
   }
 
-  // Require positive alpha power and a genuine local spectral peak within 8–13 Hz
-  // (strictly greater than at least one adjacent bin and >= both neighbors) so all-zero
-  // signals and pure 1/f monotonic decay spectra return `null` instead of the 8 Hz band edge.
+  // Require positive alpha power and a genuine interior local spectral peak within 8–13 Hz
+  // with two measured finite neighbors (k in 1..nBins-2, p >= prev && p >= next && strictly > at least one)
+  // so all-zero signals, pure 1/f monotonic decay, and rising Nyquist-edge spectra return `null`.
   let peakAlphaHz: number | null = null;
   let peakAlphaVal = 0;
   if (rawPowers.alpha > 0) {
     const nBins = result.freqs.length;
-    for (let k = 0; k < nBins; k++) {
+    for (let k = 1; k < nBins - 1; k++) {
       const f = result.freqs[k];
       if (f < 8 || f > 13) continue;
       const p = result.psd[k];
-      if (!Number.isFinite(p) || p <= 0) continue;
-      const prev = k > 0 ? result.psd[k - 1] : Number.NEGATIVE_INFINITY;
-      const next = k + 1 < nBins ? result.psd[k + 1] : Number.NEGATIVE_INFINITY;
+      const prev = result.psd[k - 1];
+      const next = result.psd[k + 1];
+      if (!Number.isFinite(p) || p <= 0 || !Number.isFinite(prev) || !Number.isFinite(next)) continue;
       const isLocalPeak = p >= prev && p >= next && (p > prev || p > next);
       if (isLocalPeak && p > peakAlphaVal) {
         peakAlphaVal = p;

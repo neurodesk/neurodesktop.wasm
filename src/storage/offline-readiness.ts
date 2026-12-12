@@ -144,7 +144,7 @@ export interface OfflineSavedArchiveLike {
 export interface JupyterPrecacheManifestFile {
   path: string;
   bytes: number;
-  sha256?: string;
+  sha256: string;
 }
 
 export interface JupyterPrecacheManifest {
@@ -228,18 +228,15 @@ export function parseJupyterPrecacheManifest(raw: unknown): JupyterPrecacheManif
     if (typeof rec.bytes !== "number" || !Number.isInteger(rec.bytes) || rec.bytes < 0) {
       throw new Error(`Invalid byte length in JupyterLite precache manifest for ${rec.path}.`);
     }
-    let sha256: string | undefined;
-    if (rec.sha256 !== undefined) {
-      if (typeof rec.sha256 !== "string" || !/^[0-9a-f]{64}$/i.test(rec.sha256)) {
-        throw new Error(`Invalid sha256 digest in JupyterLite precache manifest for ${rec.path}.`);
-      }
-      sha256 = rec.sha256.toLowerCase();
+    if (typeof rec.sha256 !== "string" || !/^[0-9a-f]{64}$/i.test(rec.sha256)) {
+      throw new Error(`Missing or invalid sha256 digest in JupyterLite precache manifest for ${rec.path}.`);
     }
+    const sha256 = rec.sha256.toLowerCase();
     computedTotal += rec.bytes;
     files.push({
       path: rec.path,
       bytes: rec.bytes,
-      ...(sha256 ? { sha256 } : {}),
+      sha256,
     });
   }
   const missingBoot = REQUIRED_JUPYTER_BOOT_FILES.filter((p) => !seen.has(p));
@@ -386,6 +383,34 @@ function getRunMap(cs: CacheStorage): Map<string, ActivePrecacheRun> {
   return map;
 }
 
+const JUPYTER_PRECACHE_LOCK_NAME = "neurodesk-jupyter-precache-v1";
+
+async function withOptionalPrecacheLock<T>(
+  signal: AbortSignal | undefined,
+  fn: (heldExclusiveLock: boolean) => Promise<T>,
+): Promise<T> {
+  const locks =
+    typeof navigator !== "undefined"
+      ? (navigator as unknown as {
+          locks?: {
+            request?: <R>(
+              name: string,
+              options: { mode: "exclusive"; signal?: AbortSignal },
+              cb: () => Promise<R>,
+            ) => Promise<R>;
+          };
+        }).locks
+      : undefined;
+  if (locks && typeof locks.request === "function") {
+    return await locks.request(
+      JUPYTER_PRECACHE_LOCK_NAME,
+      signal ? { mode: "exclusive", signal } : { mode: "exclusive" },
+      () => fn(true),
+    );
+  }
+  return await fn(false);
+}
+
 async function runStagedJupyterPrecache(
   cs: CacheStorage,
   baseHref: string,
@@ -394,162 +419,186 @@ async function runStagedJupyterPrecache(
   internalAc: AbortController,
   emitProgress: (done: number, total: number) => void,
 ): Promise<CacheJupyterShellResult> {
-  const manifestUrl = new URL(`./${JUPYTER_PRECACHE_MANIFEST_REL}`, baseHref).href;
-  const activePtrUrl = new URL(`./${JUPYTER_PRECACHE_ACTIVE_REL}`, baseHref).href;
-  const jupyterBase = new URL("./jupyter/", baseHref).href;
+  return await withOptionalPrecacheLock(internalAc.signal, async (heldExclusiveLock) => {
+    const manifestUrl = new URL(`./${JUPYTER_PRECACHE_MANIFEST_REL}`, baseHref).href;
+    const activePtrUrl = new URL(`./${JUPYTER_PRECACHE_ACTIVE_REL}`, baseHref).href;
+    const jupyterBase = new URL("./jupyter/", baseHref).href;
+    const previousActiveName = await resolveActiveJupyterShellCacheName(baseHref, cs);
 
-  const manifestResp = await fetchFn(manifestUrl, {
-    cache: "no-store",
-    credentials: "same-origin",
-    signal: internalAc.signal,
-  });
-  if (!manifestResp.ok) {
-    throw new Error(`Failed to fetch JupyterLite precache manifest (HTTP ${manifestResp.status}).`);
-  }
-  const manifestRawText = await manifestResp.text();
-  let manifestJson: unknown;
-  try {
-    manifestJson = JSON.parse(manifestRawText);
-  } catch (err) {
-    throw new Error(`Invalid JupyterLite precache manifest JSON: ${err instanceof Error ? err.message : String(err)}`);
-  }
-  const manifest = parseJupyterPrecacheManifest(manifestJson);
+    const manifestResp = await fetchFn(manifestUrl, {
+      cache: "no-store",
+      credentials: "same-origin",
+      signal: internalAc.signal,
+    });
+    if (!manifestResp.ok) {
+      throw new Error(`Failed to fetch JupyterLite precache manifest (HTTP ${manifestResp.status}).`);
+    }
+    const manifestRawText = await manifestResp.text();
+    let manifestJson: unknown;
+    try {
+      manifestJson = JSON.parse(manifestRawText);
+    } catch (err) {
+      throw new Error(`Invalid JupyterLite precache manifest JSON: ${err instanceof Error ? err.message : String(err)}`);
+    }
+    const manifest = parseJupyterPrecacheManifest(manifestJson);
 
-  const safeVer = manifest.version.replace(/[^a-zA-Z0-9._-]/g, "_").slice(0, 32) || "v1";
-  const nonce = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
-  const genCacheName = `${JUPYTER_SHELL_GEN_PREFIX}${safeVer}-${nonce}`;
-  const genCache = await cs.open(genCacheName);
+    const safeVer = manifest.version.replace(/[^a-zA-Z0-9._-]/g, "_").slice(0, 32) || "v1";
+    const nonce = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+    const genCacheName = `${JUPYTER_SHELL_GEN_PREFIX}${safeVer}-${nonce}`;
+    const genCache = await cs.open(genCacheName);
 
-  const total = manifest.files.length;
-  let done = 0;
-  let cursor = 0;
-  let firstError: unknown;
+    const total = manifest.files.length;
+    let done = 0;
+    let cursor = 0;
+    let firstError: unknown;
 
-  try {
-    const worker = async (): Promise<void> => {
-      for (;;) {
-        if (internalAc.signal.aborted) {
-          throw firstError ?? new DOMException("JupyterLite precache aborted.", "AbortError");
-        }
-        const idx = cursor++;
-        if (idx >= total) return;
-        const entry = manifest.files[idx];
-        const fileUrl = new URL(entry.path, jupyterBase).href;
-        try {
-          const resp = await fetchFn(fileUrl, {
-            cache: "no-cache",
-            credentials: "same-origin",
-            signal: internalAc.signal,
-          });
-          if (!resp.ok || resp.redirected) {
-            throw new Error(
-              `Failed to precache /jupyter/${entry.path} (HTTP ${resp.status}${resp.redirected ? ", redirected" : ""}).`,
-            );
+    try {
+      const worker = async (): Promise<void> => {
+        for (;;) {
+          if (internalAc.signal.aborted) {
+            throw firstError ?? new DOMException("JupyterLite precache aborted.", "AbortError");
           }
-          const ct = (resp.headers.get("content-type") || "").toLowerCase();
-          if (!entry.path.endsWith(".html") && ct.startsWith("text/html")) {
-            throw new Error(`Refusing to cache HTML fallback response for /jupyter/${entry.path}.`);
-          }
-          const buf = await resp.arrayBuffer();
-          if (buf.byteLength !== entry.bytes) {
-            throw new Error(
-              `Precache byte-length mismatch for /jupyter/${entry.path}: expected ${entry.bytes}, got ${buf.byteLength}.`,
-            );
-          }
-          if (entry.sha256) {
+          const idx = cursor++;
+          if (idx >= total) return;
+          const entry = manifest.files[idx];
+          const fileUrl = new URL(entry.path, jupyterBase).href;
+          try {
+            const resp = await fetchFn(fileUrl, {
+              cache: "no-cache",
+              credentials: "same-origin",
+              signal: internalAc.signal,
+            });
+            if (!resp.ok || resp.redirected) {
+              throw new Error(
+                `Failed to precache /jupyter/${entry.path} (HTTP ${resp.status}${resp.redirected ? ", redirected" : ""}).`,
+              );
+            }
+            const ct = (resp.headers.get("content-type") || "").toLowerCase();
+            if (!entry.path.endsWith(".html") && ct.startsWith("text/html")) {
+              throw new Error(`Refusing to cache HTML fallback response for /jupyter/${entry.path}.`);
+            }
+            const buf = await resp.arrayBuffer();
+            if (buf.byteLength !== entry.bytes) {
+              throw new Error(
+                `Precache byte-length mismatch for /jupyter/${entry.path}: expected ${entry.bytes}, got ${buf.byteLength}.`,
+              );
+            }
             const actualSha = await sha256HexBuffer(buf);
             if (actualSha !== entry.sha256) {
               throw new Error(
                 `Precache SHA-256 mismatch for /jupyter/${entry.path}: expected ${entry.sha256.slice(0, 12)}…, got ${actualSha.slice(0, 12)}….`,
               );
             }
+            const headers = new Headers();
+            const respCt = resp.headers.get("content-type");
+            if (respCt) headers.set("Content-Type", respCt);
+            headers.set("Content-Length", String(buf.byteLength));
+            await genCache.put(
+              fileUrl,
+              new Response(buf, {
+                status: 200,
+                statusText: "OK",
+                headers,
+              }),
+            );
+            done += 1;
+            emitProgress(done, total);
+          } catch (err) {
+            if (firstError === undefined) {
+              firstError = err;
+              internalAc.abort();
+            }
+            throw err;
           }
-          const headers = new Headers();
-          const respCt = resp.headers.get("content-type");
-          if (respCt) headers.set("Content-Type", respCt);
-          headers.set("Content-Length", String(buf.byteLength));
-          await genCache.put(
-            fileUrl,
-            new Response(buf, {
-              status: 200,
-              statusText: "OK",
-              headers,
-            }),
-          );
-          done += 1;
-          emitProgress(done, total);
-        } catch (err) {
-          if (firstError === undefined) {
-            firstError = err;
-            internalAc.abort();
-          }
-          throw err;
         }
+      };
+
+      await Promise.all(Array.from({ length: Math.min(concurrency, total) }, () => worker()));
+
+      if (internalAc.signal.aborted) {
+        throw firstError ?? new DOMException("JupyterLite precache aborted.", "AbortError");
       }
-    };
 
-    await Promise.all(Array.from({ length: Math.min(concurrency, total) }, () => worker()));
-
-    if (internalAc.signal.aborted) {
-      throw firstError ?? new DOMException("JupyterLite precache aborted.", "AbortError");
-    }
-
-    await genCache.put(
-      manifestUrl,
-      new Response(manifestRawText, {
-        status: 200,
-        headers: {
-          "Content-Type": "application/json; charset=utf-8",
-          "Content-Length": String(new TextEncoder().encode(manifestRawText).byteLength),
-        },
-      }),
-    );
-
-    // Atomically publish the verified generation only AFTER every asset + digest succeeded.
-    const ptrCache = await cs.open(JUPYTER_SHELL_ACTIVE_CACHE_NAME);
-    const ptrPayload = JSON.stringify({
-      schemaVersion: 1,
-      cacheName: genCacheName,
-      version: manifest.version,
-      manifestUrl,
-      cachedAt: new Date().toISOString(),
-    });
-    await ptrCache.put(
-      activePtrUrl,
-      new Response(ptrPayload, {
-        status: 200,
-        headers: { "Content-Type": "application/json; charset=utf-8" },
-      }),
-    );
-
-    // Best-effort cleanup of obsolete generation buckets + legacy unversioned bucket AFTER publish.
-    try {
-      const names = await cs.keys();
-      await Promise.all(
-        names
-          .filter(
-            (n) =>
-              (n.startsWith(JUPYTER_SHELL_GEN_PREFIX) && n !== genCacheName) ||
-              n === JUPYTER_SHELL_CACHE_NAME,
-          )
-          .map((n) => cs.delete(n).catch(() => false)),
+      await genCache.put(
+        manifestUrl,
+        new Response(manifestRawText, {
+          status: 200,
+          headers: {
+            "Content-Type": "application/json; charset=utf-8",
+            "Content-Length": String(new TextEncoder().encode(manifestRawText).byteLength),
+          },
+        }),
       );
-    } catch {
-      // Never fail after successful atomic publish.
-    }
 
-    return {
-      version: manifest.version,
-      cacheName: genCacheName,
-      cachedFiles: total,
-      totalBytes: manifest.totalBytes,
-    };
-  } catch (err) {
-    internalAc.abort();
-    // Delete ONLY the failed staging generation so any previously verified offline cache stays intact.
-    await cs.delete(genCacheName).catch(() => {});
-    throw firstError ?? err;
-  }
+      // Verify our staged generation bucket still exists before switching the active pointer.
+      if (!(await cs.has(genCacheName)) || !(await genCache.match(manifestUrl))) {
+        throw new Error("Staged JupyterLite precache generation was removed before publication.");
+      }
+
+      // Atomically publish the verified generation only AFTER every asset + SHA-256 succeeded.
+      const ptrCache = await cs.open(JUPYTER_SHELL_ACTIVE_CACHE_NAME);
+      const ptrPayload = JSON.stringify({
+        schemaVersion: 1,
+        cacheName: genCacheName,
+        version: manifest.version,
+        manifestUrl,
+        cachedAt: new Date().toISOString(),
+      });
+      await ptrCache.put(
+        activePtrUrl,
+        new Response(ptrPayload, {
+          status: 200,
+          headers: { "Content-Type": "application/json; charset=utf-8" },
+        }),
+      );
+
+      // Best-effort cleanup AFTER publish: re-read the live pointer so we NEVER delete the active
+      // generation. When holding the cross-tab Web Lock we can safely retire all superseded `gen-*`
+      // buckets; without Web Locks, retire only the prior generation we observed before staging
+      // so concurrent writers never delete each other's active or staging generations.
+      try {
+        const liveActiveName = await resolveActiveJupyterShellCacheName(baseHref, cs);
+        if (heldExclusiveLock) {
+          const names = await cs.keys();
+          await Promise.all(
+            names
+              .filter(
+                (n) =>
+                  (n.startsWith(JUPYTER_SHELL_GEN_PREFIX) && n !== genCacheName && n !== liveActiveName) ||
+                  n === JUPYTER_SHELL_CACHE_NAME,
+              )
+              .map((n) => cs.delete(n).catch(() => false)),
+          );
+        } else {
+          if (
+            previousActiveName &&
+            previousActiveName !== genCacheName &&
+            previousActiveName !== liveActiveName &&
+            previousActiveName.startsWith(JUPYTER_SHELL_GEN_PREFIX)
+          ) {
+            await cs.delete(previousActiveName).catch(() => false);
+          }
+          if (await cs.has(JUPYTER_SHELL_CACHE_NAME)) {
+            await cs.delete(JUPYTER_SHELL_CACHE_NAME).catch(() => false);
+          }
+        }
+      } catch {
+        // Never fail after successful atomic publish.
+      }
+
+      return {
+        version: manifest.version,
+        cacheName: genCacheName,
+        cachedFiles: total,
+        totalBytes: manifest.totalBytes,
+      };
+    } catch (err) {
+      internalAc.abort();
+      // Delete ONLY the failed staging generation so any previously verified offline cache stays intact.
+      await cs.delete(genCacheName).catch(() => {});
+      throw firstError ?? err;
+    }
+  });
 }
 
 /**
@@ -677,22 +726,24 @@ export async function cacheJupyterLiteShell(opts?: {
 export async function clearJupyterLiteShellCache(cacheStorage?: CacheStorage): Promise<boolean> {
   const cs = cacheStorage ?? (typeof caches !== "undefined" ? caches : undefined);
   if (!cs) return false;
-  let deletedAny = false;
-  try {
-    const names = await cs.keys();
-    for (const name of names) {
-      if (
-        name === JUPYTER_SHELL_ACTIVE_CACHE_NAME ||
-        name === JUPYTER_SHELL_CACHE_NAME ||
-        name.startsWith(JUPYTER_SHELL_GEN_PREFIX)
-      ) {
-        if (await cs.delete(name)) deletedAny = true;
+  return await withOptionalPrecacheLock(undefined, async () => {
+    let deletedAny = false;
+    try {
+      const names = await cs.keys();
+      for (const name of names) {
+        if (
+          name === JUPYTER_SHELL_ACTIVE_CACHE_NAME ||
+          name === JUPYTER_SHELL_CACHE_NAME ||
+          name.startsWith(JUPYTER_SHELL_GEN_PREFIX)
+        ) {
+          if (await cs.delete(name)) deletedAny = true;
+        }
       }
+    } catch {
+      // Ignore CacheStorage deletion errors.
     }
-  } catch {
-    // Ignore CacheStorage deletion errors.
-  }
-  return deletedAny;
+    return deletedAny;
+  });
 }
 
 export interface OfflineCacheAudit {

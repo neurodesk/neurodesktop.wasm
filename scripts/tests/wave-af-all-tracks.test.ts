@@ -1120,3 +1120,131 @@ test("Wave AF Round 2: writable-mounted inputs redirect cleanly to memory deriva
   });
   assert.equal(flatSlopeBp.peakAlphaHz, null, "Monotonic 1/f spectrum with no local peak must not report 8 Hz band edge");
 });
+
+test("Wave AF Round 3: concurrent cross-tab precache handles preserve active generation, unsigned manifests rejected, metre-unit 50um sform keeps xformCode, header-only DWI NIfTI rejected, rising Nyquist peakAlpha=null, and blank EEG unit flagged assumed", async () => {
+  // 1. Two independent CacheStorage handles over shared backing map (two tabs without Web Locks)
+  const sharedStore = new Map<string, MemoryCache>();
+  const makeHandle = (): CacheStorage =>
+    ({
+      has: async (n: string) => sharedStore.has(n),
+      open: async (n: string) => {
+        let c = sharedStore.get(n);
+        if (!c) {
+          c = new MemoryCache();
+          sharedStore.set(n, c);
+        }
+        return c;
+      },
+      delete: async (n: string) => sharedStore.delete(n),
+      keys: async () => [...sharedStore.keys()],
+    }) as unknown as CacheStorage;
+
+  const baseHref = "https://neurodesk.github.io/neurodesktop.wasm/jupyter.html";
+  const jupyterBase = "https://neurodesk.github.io/neurodesktop.wasm/jupyter/";
+  const signedA = makeSignedManifest("v-tab-a", BASE_BOOT_FILES);
+  const signedB = makeSignedManifest("v-tab-b", [
+    ...BASE_BOOT_FILES.slice(0, -1),
+    { path: "build/bundle.abc.js", body: "console.log('tab-b');", ct: "application/javascript" },
+  ]);
+  const makeSlowFetch = (signed: ReturnType<typeof makeSignedManifest>, delayMs: number): typeof fetch =>
+    (async (input: RequestInfo | URL) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      await new Promise((r) => setTimeout(r, delayMs));
+      if (url === `${jupyterBase}precache-manifest.json`) {
+        return new Response(JSON.stringify(signed.manifest), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      const rel = url.slice(jupyterBase.length);
+      const hit = signed.serverMap.get(rel)!;
+      return new Response(hit.body, { status: 200, headers: { "Content-Type": hit.ct } });
+    }) as typeof fetch;
+
+  const [resA, resB] = await Promise.all([
+    cacheJupyterLiteShell({ baseHref, cacheStorage: makeHandle(), fetchImpl: makeSlowFetch(signedA, 5) }),
+    cacheJupyterLiteShell({ baseHref, cacheStorage: makeHandle(), fetchImpl: makeSlowFetch(signedB, 8) }),
+  ]);
+  assert.ok(resA.cacheName && resB.cacheName);
+  const auditAfterConcurrent = await auditJupyterShellCache(baseHref, makeHandle());
+  assert.equal(auditAfterConcurrent.complete, true, "Concurrent refreshes must leave a complete active generation");
+  assert.equal(auditAfterConcurrent.manifestCached, true);
+
+  // 2. Unsigned manifest (missing sha256) MUST be rejected before staging
+  const unsigned = {
+    ...signedA.manifest,
+    files: signedA.manifest.files.map(({ path, bytes }) => ({ path, bytes })),
+  };
+  assert.throws(() => parseJupyterPrecacheManifest(unsigned), /Missing or invalid sha256/i);
+
+  // 3. Valid 50 um (0.05 mm) sform encoded in METRES (xyzt_units=1) retains xformCode & 0.000125 mm^3 volume
+  const metreVol = makeNifti1Float32([2, 2, 2], () => 1, { pixDims: [0.00008, 0.00008, 0.00008], sformCode: 4 });
+  const dvM = new DataView(metreVol.buffer);
+  metreVol[123] = 1; // metres (scale * 1000 -> mm)
+  dvM.setFloat32(280, 5e-5, true); // 50 um = 0.05 mm
+  dvM.setFloat32(300, 5e-5, true);
+  dvM.setFloat32(320, 5e-5, true);
+  const decM = decodeNifti1Volume(metreVol);
+  assert.equal(decM.xformCode, 4, "50um metre-encoded sform must not be discarded as singular");
+  assert.ok(
+    Math.abs(decM.voxelVolumeMm3 - 0.000125) < 1e-9,
+    `Expected 0.000125 mm^3 from 50um metre sform, got ${decM.voxelVolumeMm3}`,
+  );
+
+  // 4. Header-only 348-byte uncompressed .nii declaring 2 frames MUST be rejected by neurodesk_dwi_inspect
+  const ws = new Workspace(new LocalMemoryFs());
+  const fullDwi = makeNifti1Float32([2, 2, 2, 2], () => 5);
+  await ws.write("hdr_only_dwi.nii", fullDwi.subarray(0, 348));
+  await ws.write("hdr_only_dwi.bval", new TextEncoder().encode("0 1000\n"));
+  await ws.write("hdr_only_dwi.bvec", new TextEncoder().encode("0 1\n0 0\n0 0\n"));
+
+  // 5. Blank EEG unit string flags unitAssumedUv=true and unitNormalizedToUv=false
+  const edfBlankUnit = makeSyntheticEdfSine("Oz", 10, 20, 256, 4, { unit: "", physMax: 1000 });
+  await ws.write("blank_unit.edf", edfBlankUnit);
+
+  const bridge = {
+    stat: async (p: string) => {
+      const st = ws.memory.stat(`/${p}`);
+      if (!st) throw new Error(`Not found: ${p}`);
+      return { dir: st.type === "dir", size: st.size, mtimeMs: st.mtimeMs };
+    },
+    read: async (p: string) => {
+      const data = await ws.read(p);
+      if (!data) throw new Error(`Not found: ${p}`);
+      return data;
+    },
+    readRange: async (p: string, off: number, len: number) => {
+      const data = await ws.read(p);
+      if (!data) throw new Error(`Not found: ${p}`);
+      return data.subarray(off, Math.min(data.byteLength, off + len));
+    },
+  } as unknown as NeurodeskBridge;
+  const tools = new Map(
+    createNeurodeskAiTools({ getBridge: () => bridge, executeCommand: async () => ({}) }).map((t) => [t.name, t.tool]),
+  );
+
+  const hdrOnlyRes = (await tools.get("neurodesk_dwi_inspect")!.execute({ path: "hdr_only_dwi.nii" })) as Record<string, unknown>;
+  assert.equal(hdrOnlyRes.success, false);
+  assert.match(String(hdrOnlyRes.error), /Truncated DWI NIfTI payload/i);
+
+  const blankRes = (await tools.get("neurodesk_eeg_bandpower")!.execute({ path: "blank_unit.edf", durationSec: 4 })) as Record<string, unknown>;
+  assert.equal(blankRes.success, true);
+  const blankCh0 = (blankRes.channels as Array<Record<string, unknown>>)[0];
+  assert.equal(blankCh0.unitAssumedUv, true);
+  assert.equal(blankCh0.unitNormalizedToUv, false);
+
+  // 6. Monotonically rising spectrum ending at 10 Hz Nyquist returns peakAlphaHz === null
+  const risingFreqs = Float64Array.from([0, 2, 4, 6, 8, 10]);
+  const risingPsd = Float64Array.from([1, 2, 3, 4, 5, 6]);
+  const risingBp = computeEegBandPowerFromPsd({
+    freqs: risingFreqs,
+    psd: risingPsd,
+    db: new Float64Array(6),
+    df: 2,
+    nperseg: 10,
+    segmentCount: 3,
+    fs: 20,
+    insufficientData: false,
+  });
+  assert.equal(risingBp.peakAlphaHz, null, "Last Nyquist bin must not be reported as a local alpha peak");
+});

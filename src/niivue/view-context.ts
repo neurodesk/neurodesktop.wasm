@@ -146,11 +146,11 @@ export function bgSpatialScaleMm(nv: Pick<Niivue, "volumes">): number {
   return bg ? spatialUnitToMm(bg.hdr?.xyzt_units) : 1;
 }
 
-export function backgroundFrame4D(nv: Pick<Niivue, "volumes" | "getFrame4D">): number {
+export function backgroundFrame4D(nv: Pick<Niivue, "volumes"> & Partial<Pick<Niivue, "getFrame4D">>): number {
   const bg = nv.volumes[0];
   if (!bg) return 0;
   const frames = Math.max(1, (bg as unknown as { nFrame4D?: number }).nFrame4D ?? 1);
-  return Math.max(0, Math.min(nv.getFrame4D(bg.id) || 0, frames - 1));
+  return Math.max(0, Math.min(nv.getFrame4D?.(bg.id) || 0, frames - 1));
 }
 
 export function computeHasDrawing(nv: Pick<Niivue, "drawBitmap">): boolean {

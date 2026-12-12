@@ -2033,8 +2033,9 @@ export function createNeurodeskAiTools(
               }
               const { parseNiftiHeader } = await import("./nifti-slices.ts");
               const head = await bridge.readRange(relPath, 0, Math.min(544, st.size));
+              const isGzip = head.byteLength >= 2 && head[0] === 0x1f && head[1] === 0x8b;
               let hdrBytes = head;
-              if (head.byteLength >= 2 && head[0] === 0x1f && head[1] === 0x8b && typeof DecompressionStream === "function") {
+              if (isGzip && typeof DecompressionStream === "function") {
                 const ds = new DecompressionStream("gzip");
                 const writer = ds.writable.getWriter();
                 const reader = ds.readable.getReader();
@@ -2073,7 +2074,7 @@ export function createNeurodeskAiTools(
                   error: `Invalid or truncated NIfTI header in /data/${relPath} (got ${hdrBytes.byteLength} uncompressed bytes, expected >= 348).`,
                 };
               }
-              let parsedHdr: { nt: number };
+              let parsedHdr: ReturnType<typeof parseNiftiHeader>;
               try {
                 parsedHdr = parseNiftiHeader(hdrBytes);
               } catch (err) {
@@ -2081,6 +2082,18 @@ export function createNeurodeskAiTools(
                   success: false,
                   error: `Unreadable NIfTI header in /data/${relPath}: ${errorMessage(err)}`,
                 };
+              }
+              if (!isGzip) {
+                const totalVox =
+                  parsedHdr.totalVoxels ??
+                  BigInt(parsedHdr.nx) * BigInt(parsedHdr.ny) * BigInt(parsedHdr.nz) * BigInt(parsedHdr.nt);
+                const expectedMinBytes = BigInt(parsedHdr.voxOffset) + totalVox * BigInt(parsedHdr.bytesPerVoxel);
+                if (BigInt(st.size) < expectedMinBytes) {
+                  return {
+                    success: false,
+                    error: `Truncated DWI NIfTI payload in /data/${relPath} (file size ${st.size} bytes < expected ${expectedMinBytes.toString()} bytes).`,
+                  };
+                }
               }
               niftiFrames = parsedHdr.nt;
             }
@@ -2216,21 +2229,24 @@ export function createNeurodeskAiTools(
 
             const resolveVoltageScaleToUv = (
               rawUnit: string | undefined,
-            ): { scale: number; isVoltage: boolean; powerUnit: string } => {
+            ): { scale: number; isVoltage: boolean; assumedUv: boolean; powerUnit: string } => {
               const u = (rawUnit ?? "").trim().toLowerCase().replace(/\s+/g, "");
-              if (u === "" || u === "uv" || u === "µv" || u === "μv" || u === "microvolt" || u === "microvolts") {
-                return { scale: 1, isVoltage: true, powerUnit: "uV^2" };
+              if (u === "") {
+                return { scale: 1, isVoltage: true, assumedUv: true, powerUnit: "uV^2" };
+              }
+              if (u === "uv" || u === "µv" || u === "μv" || u === "microvolt" || u === "microvolts") {
+                return { scale: 1, isVoltage: true, assumedUv: false, powerUnit: "uV^2" };
               }
               if (u === "mv" || u === "millivolt" || u === "millivolts") {
-                return { scale: 1e3, isVoltage: true, powerUnit: "uV^2" };
+                return { scale: 1e3, isVoltage: true, assumedUv: false, powerUnit: "uV^2" };
               }
               if (u === "v" || u === "volt" || u === "volts") {
-                return { scale: 1e6, isVoltage: true, powerUnit: "uV^2" };
+                return { scale: 1e6, isVoltage: true, assumedUv: false, powerUnit: "uV^2" };
               }
               if (u === "nv" || u === "nanovolt" || u === "nanovolts") {
-                return { scale: 1e-3, isVoltage: true, powerUnit: "uV^2" };
+                return { scale: 1e-3, isVoltage: true, assumedUv: false, powerUnit: "uV^2" };
               }
-              return { scale: 1, isVoltage: false, powerUnit: `(${rawUnit ?? "native"})^2` };
+              return { scale: 1, isVoltage: false, assumedUv: false, powerUnit: `(${rawUnit ?? "native"})^2` };
             };
 
             const win = await rec.readWindow(
@@ -2240,7 +2256,8 @@ export function createNeurodeskAiTools(
             );
             const channelResults = selectedChannels.map((ch) => {
               const segs = win.segments.get(ch.index) ?? [];
-              const unitInfo = resolveVoltageScaleToUv(ch.unit);
+              const declaredUnit = ch.rawUnit !== undefined ? ch.rawUnit : ch.unit;
+              const unitInfo = resolveVoltageScaleToUv(declaredUnit);
               const scaledSegs =
                 unitInfo.scale === 1
                   ? segs.map((s) => s.values)
@@ -2287,7 +2304,8 @@ export function createNeurodeskAiTools(
                 label: ch.label,
                 sampleRateHz: ch.sampleRate,
                 unit: ch.unit,
-                unitNormalizedToUv: true,
+                unitNormalizedToUv: !unitInfo.assumedUv,
+                ...(unitInfo.assumedUv ? { unitAssumedUv: true } : {}),
                 powerUnit: unitInfo.powerUnit,
                 nperseg: psd.nperseg,
                 dfHz: psd.df,
