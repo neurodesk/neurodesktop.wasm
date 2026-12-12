@@ -230,22 +230,36 @@ async function defaultAnalyzeRecording(
     }
   }
 
+  let hasExplicitChannels = false;
   if (opts.channels && opts.channels.length > 0) {
-    const wanted = new Set(
-      opts.channels
-        .filter((c): c is string => typeof c === "string" && c.trim().length > 0)
-        .map((c) => c.trim().toLowerCase()),
-    );
+    const requestedClean = opts.channels
+      .filter((c): c is string => typeof c === "string" && c.trim().length > 0)
+      .map((c) => c.trim());
+    const wanted = new Set(requestedClean.map((c) => c.toLowerCase()));
     if (wanted.size > 0) {
+      hasExplicitChannels = true;
       selectedChannels = rec.channels.filter((ch) => wanted.has(ch.label.toLowerCase()));
       if (selectedChannels.length === 0) {
         throw new Error(
           `Requested channel(s) not found in ${opts.path}. Available: ${rec.channels.slice(0, 12).map((c) => c.label).join(", ")}`,
         );
       }
+      const matchedLower = new Set(selectedChannels.map((ch) => ch.label.toLowerCase()));
+      const missingRequested = requestedClean.filter((c) => !matchedLower.has(c.toLowerCase()));
+      if (missingRequested.length > 0) {
+        warnings.push(
+          `${opts.path}: requested channel(s) not found and omitted: ${missingRequested.join(", ")}.`,
+        );
+      }
     }
   }
-  selectedChannels = selectedChannels.slice(0, opts.maxChannels);
+  if (selectedChannels.length > opts.maxChannels) {
+    const omitted = selectedChannels.slice(opts.maxChannels).map((ch) => ch.label);
+    warnings.push(
+      `${opts.path}: ${hasExplicitChannels ? "requested" : "eligible"} channel count (${selectedChannels.length}) exceeded maxChannels (${opts.maxChannels}); omitted ${omitted.length} channel(s): ${omitted.slice(0, 8).join(", ")}${omitted.length > 8 ? ", …" : ""}.`,
+    );
+    selectedChannels = selectedChannels.slice(0, opts.maxChannels);
+  }
 
   const winStartSec = opts.startSec;
   const winDurationSec = Math.min(opts.durationSec, rec.durationSec - winStartSec);
@@ -342,7 +356,7 @@ async function defaultAnalyzeRecording(
       );
     }
     if (!(supportedTotalUv2 > 0)) {
-      warnings.push(`${opts.path} [${ch.label}]: flat/zero-power signal excluded from bandpower statistics.`);
+      warnings.push(`${opts.path} [${ch.label}]: flat/constant signal excluded from bandpower statistics.`);
       continue;
     }
 
@@ -433,7 +447,14 @@ export async function runBatchEegBandpower(
   const suffixFilter = (opts.suffixFilter ?? "").trim().toLowerCase();
   const excludeDerivatives = opts.excludeDerivatives !== false;
   const maxScans = Math.max(1, Math.min(MAX_BATCH_EEG_SCANS, Math.trunc(opts.maxScans ?? MAX_BATCH_EEG_SCANS)));
-  const maxChannels = Math.max(1, Math.min(MAX_BATCH_EEG_CHANNELS, Math.trunc(opts.maxChannels ?? 16)));
+  const hasExplicitChannelSelection = Boolean(
+    opts.channels?.some((c) => typeof c === "string" && c.trim().length > 0),
+  );
+  const defaultMaxChannels = hasExplicitChannelSelection ? MAX_BATCH_EEG_CHANNELS : 16;
+  const maxChannels = Math.max(
+    1,
+    Math.min(MAX_BATCH_EEG_CHANNELS, Math.trunc(opts.maxChannels ?? defaultMaxChannels)),
+  );
   const startSec =
     typeof opts.startSec === "number" && Number.isFinite(opts.startSec) && opts.startSec >= 0 ? opts.startSec : 0;
   const durationSec =

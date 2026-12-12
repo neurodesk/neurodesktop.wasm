@@ -290,6 +290,7 @@ def _collect_scoped_metadata(
             return
         if isinstance(node, ast.AnnAssign):
             owner_line = 0 if key[0] == "module" else key[2]
+            walk_node(node.target, key, shadowed)
             walk_ann(node.annotation, owner_line, key)
             if node.value is not None:
                 walk_node(node.value, key, shadowed)
@@ -370,7 +371,7 @@ def _collect_nonlocal_bindings(scope: symtable.SymbolTable) -> set[str]:
                 continue
             if sym.is_free() and (sym.is_assigned() or sym.is_imported()):
                 bound.add(name)
-            elif sym.is_local() or sym.is_parameter():
+            elif child.get_type() != "class" and (sym.is_local() or sym.is_parameter()):
                 next_shadowed.add(name)
         frozen = frozenset(next_shadowed)
         for grandchild in child.get_children():

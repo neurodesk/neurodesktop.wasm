@@ -204,8 +204,21 @@ export function computeWelchPsd(
     if (run.length < nperseg) continue;
     for (let off = 0; off + nperseg <= run.length; off += hop) {
       let mean = 0;
-      for (let k = 0; k < nperseg; k++) mean += run[off + k];
+      let fMin = Number.POSITIVE_INFINITY;
+      let fMax = Number.NEGATIVE_INFINITY;
+      for (let k = 0; k < nperseg; k++) {
+        const v = run[off + k];
+        mean += v;
+        if (v < fMin) fMin = v;
+        if (v > fMax) fMax = v;
+      }
       mean /= nperseg;
+      const frameTol = 1e-12 * Math.max(1, Math.abs(fMin), Math.abs(fMax));
+      if (fMax - fMin <= frameTol) {
+        // Constant frame has exact zero AC energy; skip FFT to avoid ~1e-32 subtraction residue.
+        segmentCount++;
+        continue;
+      }
 
       for (let k = 0; k < nperseg; k++) {
         re[k] = (run[off + k] - mean) * win[k];

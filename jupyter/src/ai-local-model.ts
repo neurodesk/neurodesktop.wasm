@@ -462,6 +462,8 @@ export interface TransformersRunnerDeps {
   loadTransformers: () => Promise<TransformersModuleLike>;
   hasWebGpu?: () => Promise<boolean>;
   onStatus?: LocalLlmStatusListener;
+  /** Checks whether `modelId`'s persistent weights are still present in CacheStorage before reusing an in-memory pipeline during `preload()`. */
+  isModelPersistedInCache?: (modelId: string, device: "webgpu" | "wasm") => Promise<boolean>;
 }
 
 export interface TransformersLocalRunner extends LocalGenerateFn {
@@ -469,6 +471,37 @@ export interface TransformersLocalRunner extends LocalGenerateFn {
     modelId: string,
     signal?: AbortSignal,
   ) => Promise<{ modelId: string; device: "webgpu" | "wasm" }>;
+  resetCache: () => Promise<void>;
+}
+
+async function isModelPersistedInBrowserCache(
+  modelId: string,
+  device: "webgpu" | "wasm",
+): Promise<boolean> {
+  if (typeof caches === "undefined") return true;
+  try {
+    const names = await caches.keys();
+    if (!names.includes("transformers-cache")) return false;
+    const cache = await caches.open("transformers-cache");
+    const reqs = await cache.keys();
+    const urlSet = new Set(reqs.map((r) => r.url));
+    const base = `https://huggingface.co/${modelId}/resolve/main`;
+    if (
+      !urlSet.has(`${base}/config.json`) ||
+      !urlSet.has(`${base}/tokenizer.json`) ||
+      !urlSet.has(`${base}/tokenizer_config.json`) ||
+      !urlSet.has(`${base}/generation_config.json`)
+    ) {
+      return false;
+    }
+    const dtypes = BROWSER_LOCAL_MODEL_DTYPES[modelId] ?? { webgpu: "q4f16", wasm: "q4" };
+    return (
+      urlSet.has(`${base}/onnx/model_${dtypes[device]}.onnx`) ||
+      urlSet.has(`${base}/onnx/model_${dtypes.wasm}.onnx`)
+    );
+  } catch {
+    return false;
+  }
 }
 
 /**
@@ -576,9 +609,19 @@ export function createTransformersLocalRunner(deps: TransformersRunnerDeps): Tra
   const ensureLocalPipeline = async (
     modelId: string,
     signal?: AbortSignal,
+    verifyPersistedCache = false,
   ): Promise<CachedPipelineEntry> => {
     if (signal?.aborted) throw makeAbortError(signal);
-    if (cachedPipeline && cachedPipeline.key === modelId) return cachedPipeline;
+    if (cachedPipeline && cachedPipeline.key === modelId) {
+      if (!verifyPersistedCache) return cachedPipeline;
+      const checkPersisted = deps.isModelPersistedInCache ?? isModelPersistedInBrowserCache;
+      const persisted = await checkPersisted(modelId, cachedPipeline.device);
+      if (signal?.aborted) throw makeAbortError(signal);
+      if (persisted) return cachedPipeline;
+      // Persistent CacheStorage weights were evicted/cleared (e.g. from this tab or host storage UI);
+      // fall through to reload so Transformers.js repopulates persistent CacheStorage and replaces
+      // the stale in-memory pipeline.
+    }
 
     let entry = loadingPipelines.get(modelId);
     if (entry?.cancelled) {
@@ -888,9 +931,22 @@ export function createTransformersLocalRunner(deps: TransformersRunnerDeps): Tra
     {
       preload: (modelId: string, signal?: AbortSignal) =>
         enqueueSerialized(signal, async () => {
-          const entry = await ensureLocalPipeline(modelId, signal);
+          const entry = await ensureLocalPipeline(modelId, signal, true);
           if (signal?.aborted) throw makeAbortError(signal);
           return { modelId, device: entry.device };
+        }),
+      resetCache: () =>
+        enqueueSerialized(undefined, async () => {
+          const prev = cachedPipeline;
+          cachedPipeline = undefined;
+          if (prev) {
+            try {
+              await prev.pipe.dispose?.();
+            } catch {
+              // Best-effort GPU/WASM session cleanup
+            }
+          }
+          reportStatus({ phase: "idle" });
         }),
     },
   );
@@ -965,6 +1021,20 @@ export async function preloadBrowserLocalModel(
   if (options.signal?.aborted) throw makeAbortError(options.signal);
   const runner = options.runner ?? getDefaultTransformersRunner(options.baseHref);
   return runner.preload(effectiveModelId, options.signal);
+}
+
+/**
+ * Releases any in-memory cached Transformers.js pipeline on the shared runner (serialized
+ * behind active inference) after persistent CacheStorage has been cleared.
+ */
+export async function resetBrowserLocalModelCache(
+  options: { baseHref?: string; runner?: TransformersLocalRunner } = {},
+): Promise<void> {
+  const runner =
+    options.runner ??
+    (options.baseHref === undefined || defaultRunnerBaseHref === options.baseHref ? defaultRunner : undefined);
+  if (!runner) return;
+  await runner.resetCache();
 }
 
 /**

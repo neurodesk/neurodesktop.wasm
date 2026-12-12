@@ -11,6 +11,7 @@ import {
   IProviderRegistry,
 } from "@jupyter-ai/jupyternaut-lite";
 import type { JupyterFrontEnd, JupyterFrontEndPlugin } from "@jupyterlab/application";
+import { ICompletionProviderManager } from "@jupyterlab/completer";
 import { Widget } from "@lumino/widgets";
 import {
   isWrappedAgentTool,
@@ -25,6 +26,7 @@ import {
   BROWSER_LOCAL_PROVIDER_NAME,
   formatLocalLlmStatusLabel,
   getActiveBrowserLocalModelId,
+  installZeroEgressCompletionManagerGuard,
   installZeroEgressProviderRegistryGuard,
   isBrowserLocalActiveInSettings,
   isBrowserLocalLanguageModel,
@@ -37,6 +39,7 @@ import {
   syncActiveLocalModelToSettings,
   ZERO_EGRESS_LOCAL_TOOL_NAMES,
   type BrowserLocalModelOptions,
+  type GuardableCompletionManagerLike,
   type GuardableProviderRegistryLike,
   type LocalAiActivationRuntime,
   type LocalChatManagerLike,
@@ -119,6 +122,7 @@ export const neurodeskAiToolsPlugin: JupyterFrontEndPlugin<void> = {
     IAgentManagerFactory,
     IPersonaRegistry,
     IAISettingsModel,
+    ICompletionProviderManager,
   ],
   activate: (
     app: JupyterFrontEnd,
@@ -129,6 +133,7 @@ export const neurodeskAiToolsPlugin: JupyterFrontEndPlugin<void> = {
     agentManagerFactory: IAgentManagerFactory | null,
     personaRegistry: IPersonaRegistry | null,
     aiSettingsModel: IAISettingsModel | null,
+    completionManager: ICompletionProviderManager | null,
   ) => {
     if (toolRegistry) {
       let settingsReady = false;
@@ -365,11 +370,20 @@ export const neurodeskAiToolsPlugin: JupyterFrontEndPlugin<void> = {
           return [...seen];
         };
 
+        const completionGuard = installZeroEgressCompletionManagerGuard(
+          completionManager as unknown as GuardableCompletionManagerLike | null,
+          aiSettingsModel as unknown as LocalModelSettingsModelLike,
+          () => localActivationBarrierDepth > 0,
+        );
+
         const activationRuntime: LocalAiActivationRuntime = {
           getLiveManagers: collectLiveManagers,
           hasUntrackedManagers: () => Boolean(factoryGuard?.hasUnguardedManager()),
           setActivationBarrier: (active) => {
             localActivationBarrierDepth = Math.max(0, localActivationBarrierDepth + (active ? 1 : -1));
+          },
+          invalidateRemoteCompletionModels: () => {
+            completionGuard.invalidateRemoteModels();
           },
         };
 

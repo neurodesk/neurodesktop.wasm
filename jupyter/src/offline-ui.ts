@@ -490,6 +490,12 @@ function renderReportBody(
         const doClear = bridge.clearLocalAiCache ? bridge.clearLocalAiCache() : bridge.clearMlCache();
         void doClear
           .then(async () => {
+            try {
+              const { resetBrowserLocalModelCache } = await import("./ai-local-model.ts");
+              await resetBrowserLocalModelCache();
+            } catch {
+              // Best-effort in-memory pipeline release; preload also verifies CacheStorage.
+            }
             const refreshed = bridge.offlineReadiness ? await bridge.offlineReadiness() : undefined;
             if (refreshed) {
               applyRefreshedReport(refreshed);

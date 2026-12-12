@@ -11,12 +11,15 @@ import {
   BROWSER_LOCAL_PROVIDER_ID,
   BROWSER_LOCAL_PROVIDER_NAME,
   hasLocalAiSettingsActivator,
+  installZeroEgressCompletionManagerGuard,
   installZeroEgressProviderRegistryGuard,
   isBrowserLocalActiveInSettings,
   isLocalAiChatActive,
   markBrowserLocalLanguageModel,
   registerLocalAiSettingsActivator,
   subscribeLocalLlmStatus,
+  type GuardableCompletionManagerLike,
+  type GuardableInlineCompletionProviderLike,
   type GuardableProviderRegistryLike,
   type LocalAiActivationRuntime,
   type LocalChatManagerLike,
@@ -39,6 +42,7 @@ import {
   resolveVoltageScaleToUv,
   runBatchEegBandpower,
 } from "../../jupyter/src/cohort-eeg-spectral.ts";
+import { computeWelchPsd } from "../../jupyter/src/eeg-spectral.ts";
 import { Workspace } from "../../src/app/files.ts";
 import { LocalMemoryFs } from "../../src/storage/memory-fs.ts";
 
@@ -1576,4 +1580,335 @@ print("ALL_OK")
 `;
   const pyCheckOut = execFileSync("python3", ["-c", pyCheckProbe], { cwd: REPO_ROOT, encoding: "utf8" });
   assert.ok(pyCheckOut.includes("ALL_OK"));
+});
+
+test("Wave AH Round 5 regressions: pre-existing completer guard, frozen remote models, concurrent convergence drift, flat Welch frames, explicit >16 channels, clear+recache, Python AnnAssign/nonlocal", async () => {
+  // 1. P0 #1 + P1 #2: Pre-existing remote completion provider (created BEFORE guard install) + Object.freeze remote model
+  let preExistingRemoteCalls = 0;
+  let frozenRemoteCalls = 0;
+  let r5Barrier = false;
+
+  const preExistingFrozenRemoteModel = Object.freeze({
+    specificationVersion: "v2",
+    provider: "openai",
+    modelId: "gpt-5",
+    doGenerate: async () => {
+      preExistingRemoteCalls += 1;
+      return { text: "leaked-preexisting" };
+    },
+    doStream: async () => {
+      preExistingRemoteCalls += 1;
+      return { stream: null };
+    },
+  });
+
+  // Construct completion provider BEFORE guard installation (mirrors Jupyternaut startup order)
+  const preExistingCompleter: GuardableInlineCompletionProviderLike = {
+    identifier: "@jupyter-ai/jupyternaut-lite:completer",
+    _model: preExistingFrozenRemoteModel,
+    fetch: async () => {
+      const m = preExistingCompleter._model as { doGenerate?: () => Promise<{ text: string }> } | null;
+      if (!m?.doGenerate) return { items: [] };
+      const out = await m.doGenerate();
+      return { items: [{ insertText: out.text }] };
+    },
+  };
+  const mockCompletionManager: GuardableCompletionManagerLike = {
+    inlineProviders: [preExistingCompleter],
+  };
+
+  const r5Providers: LocalModelProviderConfigLike[] = [
+    { id: "openai-1", name: "OpenAI", provider: "openai", model: "gpt-5" },
+  ];
+  const r5Settings: LocalModelSettingsModelLike = {
+    config: {
+      defaultProvider: "openai-1",
+      activeCompleterProvider: "openai-1",
+      useSameProviderForChatAndCompleter: false,
+      providers: r5Providers,
+    },
+    _settings: {
+      composite: {
+        defaultProvider: "openai-1",
+        activeCompleterProvider: "openai-1",
+        useSameProviderForChatAndCompleter: false,
+        providers: r5Providers,
+      },
+    },
+    addProvider: async (cfg) => {
+      const id = `local-${r5Providers.length}`;
+      r5Providers.push({ ...cfg, id });
+      return id;
+    },
+    updateProvider: async (id, updates) => {
+      const idx = r5Providers.findIndex((p) => p.id === id);
+      if (idx >= 0) r5Providers[idx] = { ...r5Providers[idx], ...updates, id };
+    },
+    setActiveProvider: async (id) => {
+      r5Settings.config!.defaultProvider = id;
+      r5Settings._settings!.composite!.defaultProvider = id;
+    },
+    setActiveCompleterProvider: async (id) => {
+      r5Settings.config!.activeCompleterProvider = id;
+      r5Settings._settings!.composite!.activeCompleterProvider = id;
+    },
+  };
+
+  const r5Registry: GuardableProviderRegistryLike = {
+    createCompletionModel: (id) =>
+      Object.freeze({
+        provider: id,
+        doGenerate: async () => {
+          frozenRemoteCalls += 1;
+          return { text: "frozen-remote" };
+        },
+        doStream: async () => {
+          frozenRemoteCalls += 1;
+          return { stream: null };
+        },
+      }),
+    createChatModel: (id) =>
+      Object.freeze({
+        provider: id,
+        doGenerate: async () => {
+          frozenRemoteCalls += 1;
+          return { text: "frozen-chat" };
+        },
+        doStream: async () => {
+          frozenRemoteCalls += 1;
+          return { stream: null };
+        },
+      }),
+  };
+
+  const completionGuard = installZeroEgressCompletionManagerGuard(
+    mockCompletionManager,
+    r5Settings,
+    () => r5Barrier,
+  );
+  const r5Runtime: LocalAiActivationRuntime = {
+    setActivationBarrier: (active) => {
+      r5Barrier = active;
+    },
+    invalidateRemoteCompletionModels: () => completionGuard.invalidateRemoteModels(),
+    getLiveManagers: () => [],
+  };
+  installZeroEgressProviderRegistryGuard(r5Registry, r5Settings, () => r5Barrier, r5Runtime);
+
+  // While remote is legitimately active, both pre-existing completer and frozen models work
+  const beforeSwitch = await preExistingCompleter.fetch!({}, {});
+  assert.equal(beforeSwitch.items.length, 1);
+  assert.equal(preExistingRemoteCalls, 1);
+
+  const wrappedFrozenCompleter = r5Registry.createCompletionModel!("openai", { model: "gpt-5" }) as {
+    doGenerate: () => Promise<unknown>;
+    doStream: () => Promise<unknown>;
+  };
+  const wrappedFrozenChat = r5Registry.createChatModel!("openai", { model: "gpt-5" }) as {
+    doGenerate: () => Promise<unknown>;
+    doStream: () => Promise<unknown>;
+  };
+  await wrappedFrozenCompleter.doGenerate();
+  await wrappedFrozenChat.doStream();
+  assert.equal(frozenRemoteCalls, 2);
+
+  // During barrier, BOTH frozen remote models and pre-existing completer are blocked
+  r5Barrier = true;
+  await assert.rejects(() => wrappedFrozenCompleter.doGenerate(), /Blocked remote completion dispatch/);
+  await assert.rejects(() => wrappedFrozenChat.doStream(), /Blocked remote chat dispatch/);
+  const duringBarrier = await preExistingCompleter.fetch!({}, {});
+  assert.deepEqual(duringBarrier.items, []);
+  r5Barrier = false;
+
+  // Activate Neurodesk Local — pre-existing remote model is invalidated and any stale fetch or direct frozen call is blocked
+  const savedPreExistingRef = preExistingCompleter._model as { doGenerate: () => Promise<unknown> };
+  await activateBrowserLocalInSettings(r5Settings, BROWSER_LOCAL_MODELS[0], r5Runtime);
+  assert.equal(preExistingCompleter._model, null, "Activation must invalidate pre-existing remote _model");
+  const afterSwitch = await preExistingCompleter.fetch!({}, {});
+  assert.deepEqual(afterSwitch.items, []);
+  await assert.rejects(() => savedPreExistingRef.doGenerate(), /Blocked remote completion dispatch/);
+  await assert.rejects(() => wrappedFrozenCompleter.doGenerate(), /Blocked remote completion dispatch/);
+  await assert.rejects(() => wrappedFrozenChat.doGenerate(), /Blocked remote chat dispatch/);
+  assert.equal(preExistingRemoteCalls, 1, "Zero remote dispatches on pre-existing completer after activation");
+  assert.equal(frozenRemoteCalls, 2, "Zero remote dispatches on frozen models after activation");
+
+  // 2. P1 #3: Concurrent completer drift back to remote during manager convergence must NOT report zero-egress success
+  const driftProviders: LocalModelProviderConfigLike[] = [
+    { id: "openai-1", name: "OpenAI", provider: "openai", model: "gpt-5" },
+  ];
+  const driftSettings: LocalModelSettingsModelLike = {
+    config: {
+      defaultProvider: "openai-1",
+      activeCompleterProvider: "openai-1",
+      useSameProviderForChatAndCompleter: false,
+      providers: driftProviders,
+    },
+    _settings: {
+      composite: {
+        defaultProvider: "openai-1",
+        activeCompleterProvider: "openai-1",
+        useSameProviderForChatAndCompleter: false,
+        providers: driftProviders,
+      },
+    },
+    addProvider: async (cfg) => {
+      const id = `local-${driftProviders.length}`;
+      driftProviders.push({ ...cfg, id });
+      return id;
+    },
+    setActiveProvider: async (id) => {
+      driftSettings.config!.defaultProvider = id;
+      driftSettings._settings!.composite!.defaultProvider = id;
+    },
+    setActiveCompleterProvider: async (id) => {
+      driftSettings.config!.activeCompleterProvider = id;
+      driftSettings._settings!.composite!.activeCompleterProvider = id;
+    },
+  };
+  const driftMgr: LocalChatManagerLike & { activeProvider: string } = {
+    activeProvider: "openai-1",
+    setActiveProvider: async (id) => {
+      driftMgr.activeProvider = id;
+      // Concurrent mutation flips completer back to remote mid-convergence!
+      driftSettings.config!.activeCompleterProvider = "openai-1";
+      driftSettings._settings!.composite!.activeCompleterProvider = "openai-1";
+    },
+  };
+  await assert.rejects(
+    () =>
+      activateBrowserLocalInSettings(driftSettings, BROWSER_LOCAL_MODELS[0], {
+        getLiveManagers: () => [driftMgr],
+      }),
+    /inline completion provider changed back to a remote provider/,
+  );
+
+  // 3. P1 #4 + Opus P3 #1: Flat Welch frames (300-sample BrainVision with spike only at sample 299 + two-level constant segments)
+  const bvWs = new Workspace(new LocalMemoryFs());
+  const bvSamples = 300;
+  const bvData = new Float32Array(bvSamples);
+  bvData.fill(0.1);
+  bvData[299] = 50.0; // Outside the sole 256-sample Welch frame [0..255]
+  const vhdr = [
+    "Brain Vision Data Exchange Header File Version 1.0",
+    "[Common Infos]",
+    "DataFile=sub-01_task-rest_eeg.eeg",
+    "DataFormat=BINARY",
+    "DataOrientation=MULTIPLEXED",
+    "NumberOfChannels=1",
+    "SamplingInterval=7812.5",
+    "[Binary Infos]",
+    "BinaryFormat=IEEE_FLOAT_32",
+    "[Channel Infos]",
+    "Ch1=Oz,,1,uV",
+  ].join("\n");
+  await bvWs.write("bvflat/sub-01/eeg/sub-01_task-rest_eeg.vhdr", new TextEncoder().encode(vhdr));
+  await bvWs.write("bvflat/sub-01/eeg/sub-01_task-rest_eeg.eeg", new Uint8Array(bvData.buffer));
+  const bvBridge = makeBridgeFromWorkspace(bvWs);
+  const bvRes = await runBatchEegBandpower(
+    { listDir: (dir) => bvBridge.list(dir), fs: bvBridge },
+    { root: "bvflat", durationSec: 10 },
+  );
+  assert.equal(bvRes.rows.filter((r) => r.status === "ok").length, 0, "Flat contributing Welch frame must be excluded");
+  assert.ok(
+    bvRes.warnings.some((w) => w.includes("flat/constant signal")),
+    `Expected flat/constant signal warning, got: ${bvRes.warnings.join("; ")}`,
+  );
+
+  // Two-level constant segments (0.1 uV and 37.3 uV) must produce exact 0 PSD across all bins
+  const segA = new Float64Array(256).fill(0.1);
+  const segB = new Float64Array(256).fill(37.3);
+  const twoLevelPsd = computeWelchPsd([segA, segB], 128);
+  assert.equal(twoLevelPsd.insufficientData, false);
+  let maxBin = 0;
+  for (let i = 0; i < twoLevelPsd.psd.length; i++) maxBin = Math.max(maxBin, twoLevelPsd.psd[i]);
+  assert.equal(maxBin, 0, "Constant segments at different DC levels must produce exact 0 AC PSD");
+
+  // 4. P1 #5: Explicit channel selections >16 honored up to MAX_BATCH_EEG_CHANNELS and omissions warned
+  const chList = Array.from({ length: 18 }, (_, i) => ({
+    label: `Ch${String(i + 1).padStart(2, "0")}`,
+    unit: "uV",
+    freqHz: i === 16 ? 20 : 10, // 17th channel (Ch17) is strong 20 Hz beta
+    ampUv: 20,
+    sampleRateHz: 128,
+  }));
+  const wideEdf = makeSyntheticEdf({ channels: chList, durationSec: 4 });
+  const chWs = new Workspace(new LocalMemoryFs());
+  await chWs.write("ch18/sub-01/eeg/sub-01_task-rest_eeg.edf", wideEdf);
+  const chBridge = makeBridgeFromWorkspace(chWs);
+  const requested17 = chList.slice(0, 17).map((c) => c.label);
+  const explicit17Res = await runBatchEegBandpower(
+    { listDir: (dir) => chBridge.list(dir), fs: chBridge },
+    { root: "ch18", durationSec: 4, channels: requested17 },
+  );
+  assert.equal(explicit17Res.rows.length, 17, "Explicit 17-channel selection must not silently truncate at 16");
+  const ch17Row = explicit17Res.rows.find((r) => r.channel === "Ch17");
+  assert.ok(ch17Row && (ch17Row.betaRelPct ?? 0) > 85, "17th explicit beta channel must be analyzed");
+
+  // Explicit cap below selection length must emit an omission warning
+  const cappedRes = await runBatchEegBandpower(
+    { listDir: (dir) => chBridge.list(dir), fs: chBridge },
+    { root: "ch18", durationSec: 4, channels: [...requested17, "NoSuchCh"], maxChannels: 4 },
+  );
+  assert.equal(cappedRes.rows.length, 4);
+  assert.ok(cappedRes.warnings.some((w) => w.includes("NoSuchCh") && w.includes("not found")));
+  assert.ok(cappedRes.warnings.some((w) => w.includes("exceeded maxChannels (4)") && w.includes("omitted")));
+
+  // 5. P2 #6: Clearing CacheStorage and recaching the same model forces a fresh pipeline load
+  let persistentCachePresent = true;
+  let pipelineLoadCount = 0;
+  let oldPipeDisposed = false;
+  const clearRecacheRunner = createTransformersLocalRunner({
+    hasWebGpu: async () => false,
+    isModelPersistedInCache: async () => persistentCachePresent,
+    loadTransformers: async () => ({
+      env: { allowLocalModels: false, useBrowserCache: true },
+      pipeline: async () => {
+        pipelineLoadCount += 1;
+        const loadIdx = pipelineLoadCount;
+        const fn = async () => [{ generated_text: `ok-${loadIdx}` }];
+        return Object.assign(fn, {
+          dispose: () => {
+            if (loadIdx === 1) oldPipeDisposed = true;
+          },
+        });
+      },
+    }),
+  });
+  await clearRecacheRunner.preload(BROWSER_LOCAL_MODELS[0]);
+  assert.equal(pipelineLoadCount, 1);
+  // Second preload while CacheStorage is intact reuses in-memory pipeline
+  await clearRecacheRunner.preload(BROWSER_LOCAL_MODELS[0]);
+  assert.equal(pipelineLoadCount, 1);
+  // Simulate CacheStorage cleared (e.g. from host storage panel or Clear AI Cache)
+  persistentCachePresent = false;
+  await clearRecacheRunner.preload(BROWSER_LOCAL_MODELS[0]);
+  assert.equal(pipelineLoadCount, 2, "Preload must reload weights when persistent CacheStorage was cleared");
+  assert.equal(oldPipeDisposed, true, "Replaced stale in-memory pipeline must be disposed");
+
+  // Explicit resetCache() also drops in-memory pipeline so next preload reloads even if persistent check is true
+  persistentCachePresent = true;
+  await clearRecacheRunner.resetCache();
+  await clearRecacheRunner.preload(BROWSER_LOCAL_MODELS[0]);
+  assert.equal(pipelineLoadCount, 3);
+
+  // 6. P2 #7 + P2 #8: Python F821 AnnAssign target loads & class attributes not shadowing nonlocal
+  const pyR5Probe = `
+import importlib.util
+spec = importlib.util.spec_from_file_location("chk", "scripts/check-python-scripts.py")
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+cases = [
+    ("ann_attr_val", "missing.attr: int = 1\\n", 1),
+    ("ann_attr_noval", "missing.attr: int\\n", 1),
+    ("ann_sub_val", "values = {}\\nvalues[missing]: int = 1\\n", 1),
+    ("ann_sub_both_missing", "values[missing]: int = 1\\n", 2),
+    ("class_nonlocal_ok", "def outer():\\n    x: int\\n    class A:\\n        x = 0\\n        def m(self):\\n            nonlocal x\\n            x = 1\\n    A().m()\\n    return x\\n", 0),
+]
+for name, src, expected in cases:
+    errs = mod.check_source(src, f"{name}.py")
+    assert len(errs) == expected, f"{name}: expected {expected}, got {errs}"
+print("R5_PY_OK")
+`;
+  const pyR5Out = execFileSync("python3", ["-c", pyR5Probe], { cwd: REPO_ROOT, encoding: "utf8" });
+  assert.ok(pyR5Out.includes("R5_PY_OK"));
 });
