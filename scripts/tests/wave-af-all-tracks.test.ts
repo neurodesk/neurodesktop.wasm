@@ -792,7 +792,7 @@ test("Wave AF Track 4: EEG Welch bandpower recovers exact 10 Hz Alpha peak and >
 });
 
 test("Wave AF Track 4: all 5 new zero-egress AI tools execute end-to-end with strict parity", async () => {
-  assert.equal(NEURODESK_AI_TOOL_SPECS.length, 20);
+  assert.equal(NEURODESK_AI_TOOL_SPECS.length, 22);
   for (const name of [
     "neurodesk_atlas_volumetry",
     "neurodesk_volume_math",

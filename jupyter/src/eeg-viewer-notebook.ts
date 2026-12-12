@@ -1,6 +1,5 @@
 import type { JupyterFrontEnd } from "@jupyterlab/application";
 import { errorMessage, getBridge } from "./bridge.ts";
-import { buildEegAnalysisNotebook } from "./eeg-notebook.ts";
 import {
   isBadEventLabel,
   type ChannelDerivation,
@@ -102,6 +101,9 @@ export async function openEegAnalysisNotebook(params: OpenEegNotebookParams): Pr
     const hasAnyErpEvents = Boolean(
       (params.bidsEventsExistsOnDisk && (params.markerSource === "bids" || params.markerSource === "both")) ||
         (fileMarkersForNb && fileMarkersForNb.length > 0),
+    );
+    const { buildEegAnalysisNotebook } = await import(
+      /* webpackChunkName: "nd-eeg-nb" */ "./eeg-notebook.ts"
     );
     const nb = buildEegAnalysisNotebook({
       recordingPath: params.path,

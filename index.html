@@ -222,6 +222,7 @@
                   <button id="desktop-mount-folder" type="button" disabled title="Mount a remembered local folder into /data (read-only by default; Shift+click for read-write)">Mount folder to <code>/data</code></button>
                   <button id="desktop-export-session" type="button" title="Export notebooks, pipelines, NiiVue bookmarks and QC summaries as a portable .neurodesk-session.zip">Export session (.zip)</button>
                   <button id="desktop-import-session" type="button" title="Import a .neurodesk-session.zip into /data with conflict preview">Import session…</button>
+                  <button id="desktop-share-workshop" type="button" title="Generate a 1-click ?bundle= workshop share link for Zenodo, OSF, OpenNeuro, or GitHub">Share Workshop Link…</button>
                   <input id="desktop-import-session-input" type="file" accept=".zip,.neurodesk-session.zip" hidden aria-label="Import session bundle zip">
                   <button id="desktop-offline-readiness" type="button" title="Inspect offline / air-gapped workshop readiness and install built-in tutorials">Offline readiness</button>
                 </div>
@@ -230,6 +231,9 @@
                   <div id="desktop-offline-list" class="desktop-usage-list"></div>
                   <div class="desktop-data-actions">
                     <button id="desktop-prepare-offline" type="button">Prepare Offline Workshop</button>
+                    <button id="desktop-offline-cache-shells" type="button" title="Precache Desktop, Containers, VS Code, and Jupyter host shells for air-gapped offline boot">Cache App Shells (Offline)</button>
+                    <button id="desktop-offline-clear-shells" type="button" title="Clear opt-in Host App Shell offline precache">Clear Shell Cache</button>
+                    <button id="desktop-offline-cache-jupyter" type="button" title="Precache JupyterLite static assets for offline Jupyter boot">Cache JupyterLite Shell</button>
                   </div>
                 </div>
                 <div id="desktop-usage-list" class="desktop-usage-list"></div>

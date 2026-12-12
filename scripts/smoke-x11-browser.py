@@ -17,7 +17,6 @@ import inspect
 import re
 import sys
 import time
-import urllib.parse
 from collections.abc import Awaitable
 from pathlib import Path
 from typing import TypeVar
@@ -70,11 +69,7 @@ _SCRIPTS_DIR = str(Path(__file__).resolve().parent)
 if _SCRIPTS_DIR not in sys.path:
     sys.path.insert(0, _SCRIPTS_DIR)
 
-from cvmfs_mirrors import (  # noqa: E402
-    CVMFS_MIRROR_HOSTS as _CVMFS_MIRROR_HOSTS,
-    CVMFS_REPO_PATH_PREFIX as _CVMFS_REPO_PATH_PREFIX,
-    is_benign_cvmfs_mirror_5xx,
-)
+from cvmfs_mirrors import is_benign_cvmfs_mirror_5xx  # noqa: E402
 
 
 def is_benign_console_error(text: str, url: str) -> bool:

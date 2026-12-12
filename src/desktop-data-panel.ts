@@ -113,14 +113,21 @@ export function mountDesktopDataPanel(options: DesktopDataPanelOptions): Desktop
   const localFoldersHost = document.querySelector<HTMLElement>("#desktop-local-folders");
   const exportSessionBtn = document.querySelector<HTMLButtonElement>("#desktop-export-session");
   const importSessionBtn = document.querySelector<HTMLButtonElement>("#desktop-import-session");
+  const shareWorkshopBtn = document.querySelector<HTMLButtonElement>("#desktop-share-workshop");
   const importSessionInput = document.querySelector<HTMLInputElement>("#desktop-import-session-input");
   const offlineReadinessBtn = document.querySelector<HTMLButtonElement>("#desktop-offline-readiness");
   const offlinePanelEl = document.querySelector<HTMLElement>("#desktop-offline-panel");
   const offlineListEl = document.querySelector<HTMLElement>("#desktop-offline-list");
   const prepareOfflineBtn = document.querySelector<HTMLButtonElement>("#desktop-prepare-offline");
+  const cacheShellsBtn = document.querySelector<HTMLButtonElement>("#desktop-offline-cache-shells");
+  const clearShellsBtn = document.querySelector<HTMLButtonElement>("#desktop-offline-clear-shells");
+  const cacheJupyterBtn = document.querySelector<HTMLButtonElement>("#desktop-offline-cache-jupyter");
 
   let disposed = false;
   let usageRefreshGen = 0;
+  let offlineRefreshGen = 0;
+  let shellPrecacheAbort: AbortController | null = null;
+  let jupyterPrecacheAbort: AbortController | null = null;
 
   function setUsageNote(text: string): void {
     if (!usageNoteEl) return;
@@ -453,15 +460,37 @@ export function mountDesktopDataPanel(options: DesktopDataPanelOptions): Desktop
       });
   });
 
+  shareWorkshopBtn?.addEventListener("click", () => {
+    void import("./storage/workshop-link-dialog.ts")
+      .then(({ openWorkshopLinkDialog }) =>
+        openWorkshopLinkDialog({
+          defaultView: "desktop",
+          onExportSession: async () => {
+            const [{ exportSessionBundleZip }, { triggerZipDownload }] = await Promise.all([
+              import("./session-bundle.ts"),
+              import("./app/session-dialog.ts"),
+            ]);
+            const { zipBytes, manifest, filename } = await exportSessionBundleZip(workspace, {
+              sourceView: "desktop",
+            });
+            triggerZipDownload(zipBytes, filename);
+            return `Exported ${manifest.files.length} file(s) → ${filename} (${formatSize(zipBytes.byteLength)})`;
+          },
+        }),
+      )
+      .catch((err) => setUsageNote(`Workshop link builder failed: ${errorText(err)}`));
+  });
+
   async function renderDesktopOfflineReadiness(): Promise<void> {
-    if (!offlinePanelEl || !offlineListEl) return;
+    if (disposed || !offlinePanelEl || !offlineListEl) return;
+    const gen = ++offlineRefreshGen;
     const [{ inspectOfflineReadiness }, { repository }, activeCache] = await Promise.all([
       import("./storage/offline-readiness.ts"),
       import("./repository.ts"),
       options.getActiveDiskCache ? options.getActiveDiskCache().catch(() => undefined) : Promise.resolve(undefined),
     ]);
     const report = await inspectOfflineReadiness({ workspace, opfs, repository, activeCache });
-    if (disposed) return;
+    if (disposed || gen !== offlineRefreshGen) return;
     offlinePanelEl.hidden = false;
     offlineListEl.replaceChildren();
     const head = document.createElement("div");
@@ -516,6 +545,106 @@ export function mountDesktopDataPanel(options: DesktopDataPanelOptions): Desktop
       });
   });
 
+  cacheShellsBtn?.addEventListener("click", () => {
+    if (shellPrecacheAbort) {
+      shellPrecacheAbort.abort();
+      return;
+    }
+    const ctrl = new AbortController();
+    shellPrecacheAbort = ctrl;
+    const origText = cacheShellsBtn.textContent || "Cache App Shells (Offline)";
+    cacheShellsBtn.textContent = "Cancel Shell Cache";
+    if (clearShellsBtn) clearShellsBtn.disabled = true;
+    setUsageNote("Precaching host app shells for air-gapped offline boot…");
+    void (async () => {
+      const { cacheHostAppShells } = await import("./storage/offline-readiness.ts");
+      const res = await cacheHostAppShells({
+        signal: ctrl.signal,
+        onProgress: (done, total) => {
+          if (!disposed) setUsageNote(`Precaching host app shells (${done}/${total} files)…`);
+        },
+      });
+      if (disposed) return;
+      const msg = `Cached ${res.cachedFiles} host app shell file(s) (${formatSize(res.totalBytes)}, v${res.version}) for offline boot.`;
+      setUsageNote(msg);
+      appendLog(`\n${msg}\n`);
+      await renderDesktopOfflineReadiness();
+    })()
+      .catch((err) => {
+        if (disposed) return;
+        if (err instanceof DOMException && err.name === "AbortError") {
+          setUsageNote("Host app shell precaching cancelled.");
+        } else {
+          setUsageNote(`Cache App Shells failed: ${errorText(err)}`);
+        }
+      })
+      .finally(() => {
+        if (shellPrecacheAbort === ctrl) shellPrecacheAbort = null;
+        cacheShellsBtn.textContent = origText;
+        if (clearShellsBtn) clearShellsBtn.disabled = false;
+      });
+  });
+
+  clearShellsBtn?.addEventListener("click", () => {
+    if (shellPrecacheAbort) return;
+    clearShellsBtn.disabled = true;
+    if (cacheShellsBtn) cacheShellsBtn.disabled = true;
+    void (async () => {
+      const { clearHostAppShellsCache } = await import("./storage/offline-readiness.ts");
+      await clearHostAppShellsCache();
+      if (disposed) return;
+      const msg = "Cleared opt-in Host App Shell offline cache.";
+      setUsageNote(msg);
+      appendLog(`\n${msg}\n`);
+      await renderDesktopOfflineReadiness();
+    })()
+      .catch((err) => {
+        if (!disposed) setUsageNote(`Clear Shell Cache failed: ${errorText(err)}`);
+      })
+      .finally(() => {
+        clearShellsBtn.disabled = false;
+        if (cacheShellsBtn) cacheShellsBtn.disabled = false;
+      });
+  });
+
+  cacheJupyterBtn?.addEventListener("click", () => {
+    if (jupyterPrecacheAbort) {
+      jupyterPrecacheAbort.abort();
+      return;
+    }
+    const ctrl = new AbortController();
+    jupyterPrecacheAbort = ctrl;
+    const origText = cacheJupyterBtn.textContent || "Cache JupyterLite Shell";
+    cacheJupyterBtn.textContent = "Cancel Jupyter Cache";
+    setUsageNote("Precaching JupyterLite shell for offline notebook boot…");
+    void (async () => {
+      const { cacheJupyterLiteShell } = await import("./storage/offline-readiness.ts");
+      const res = await cacheJupyterLiteShell({
+        signal: ctrl.signal,
+        onProgress: (done, total) => {
+          if (!disposed) setUsageNote(`Precaching JupyterLite shell (${done}/${total} files)…`);
+        },
+      });
+      if (disposed) return;
+      const msg = `Cached ${res.cachedFiles} JupyterLite shell file(s) (${formatSize(res.totalBytes)}, v${res.version}) for offline boot.`;
+      setUsageNote(msg);
+      appendLog(`\n${msg}\n`);
+      await renderDesktopOfflineReadiness();
+    })()
+      .catch((err) => {
+        if (disposed) return;
+        if (err instanceof DOMException && err.name === "AbortError") {
+          setUsageNote("JupyterLite shell precaching cancelled.");
+        } else {
+          setUsageNote(`Cache JupyterLite Shell failed: ${errorText(err)}`);
+        }
+      })
+      .finally(() => {
+        if (jupyterPrecacheAbort === ctrl) jupyterPrecacheAbort = null;
+        cacheJupyterBtn.textContent = origText;
+      });
+  });
+
   syncPersistUi();
 
   return {
@@ -524,6 +653,10 @@ export function mountDesktopDataPanel(options: DesktopDataPanelOptions): Desktop
     enableMountButton,
     dispose: () => {
       disposed = true;
+      shellPrecacheAbort?.abort();
+      shellPrecacheAbort = null;
+      jupyterPrecacheAbort?.abort();
+      jupyterPrecacheAbort = null;
       localPanel?.dispose();
     },
   };

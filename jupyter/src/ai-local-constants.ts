@@ -132,10 +132,12 @@ export const ZERO_EGRESS_LOCAL_TOOL_NAMES: ReadonlySet<string> = new Set([
   "neurodesk_compare_volumes",
   "neurodesk_run_brain_mask",
   "neurodesk_atlas_volumetry",
+  "neurodesk_cohort_volumetry",
   "neurodesk_volume_math",
   "neurodesk_fmri_qc",
   "neurodesk_dwi_inspect",
   "neurodesk_eeg_bandpower",
+  "neurodesk_cohort_eeg_bandpower",
   "neurodesk_offline_status",
   "neurodesk_open_tool",
   "neurodesk_pin_container",
@@ -351,8 +353,24 @@ export interface LocalModelProviderConfigLike {
 
 export interface LocalModelSettingsModelLike {
   readonly providers?: ReadonlyArray<LocalModelProviderConfigLike>;
-  readonly config?: { providers?: ReadonlyArray<LocalModelProviderConfigLike> };
+  readonly config?: {
+    providers?: ReadonlyArray<LocalModelProviderConfigLike>;
+    defaultProvider?: string;
+  };
+  addProvider?: (providerConfig: Omit<LocalModelProviderConfigLike, "id"> & {
+    name: string;
+    provider: string;
+    model: string;
+  }) => Promise<string>;
   updateProvider?: (id: string, updates: LocalModelProviderConfigLike) => Promise<void>;
+  setActiveProvider?: (id: string) => Promise<void>;
+}
+
+export interface ActivateBrowserLocalResult {
+  action: "created-and-activated" | "activated-existing";
+  providerId: string;
+  modelId: string;
+  updatedCount: number;
 }
 
 /**
@@ -379,4 +397,138 @@ export async function syncActiveLocalModelToSettings(
     }
   }
   return updated;
+}
+
+/**
+ * Returns true if Jupyternaut's active `defaultProvider` currently points to a
+ * `neurodesk-browser-local` provider configuration.
+ */
+export function isBrowserLocalActiveInSettings(
+  settingsModel: LocalModelSettingsModelLike | null | undefined,
+): boolean {
+  if (!settingsModel) return false;
+  const activeId = settingsModel.config?.defaultProvider;
+  if (!activeId) return false;
+  const list = Array.isArray(settingsModel.providers)
+    ? settingsModel.providers
+    : Array.isArray(settingsModel.config?.providers)
+      ? settingsModel.config.providers
+      : [];
+  return list.some((p) => p?.id === activeId && p?.provider === BROWSER_LOCAL_PROVIDER_ID);
+}
+
+/**
+ * One-click Zero-Egress Local AI activation in Jupyternaut's `IAISettingsModel`:
+ * - If a `neurodesk-browser-local` provider already exists, updates its model via full
+ *   object spread `{ ...existing, model }` (preserving all fields under Jupyternaut 0.22.0's
+ *   destructive `updateProvider`) and activates it via `setActiveProvider(existing.id)`.
+ * - If none exists, creates one with `addProvider` and activates the returned ID via
+ *   `setActiveProvider`.
+ * - Never mutates or removes any remote provider entries.
+ */
+export async function activateBrowserLocalInSettings(
+  settingsModel: LocalModelSettingsModelLike | null | undefined,
+  modelId: string,
+): Promise<ActivateBrowserLocalResult> {
+  const clean = modelId.trim();
+  if (!(BROWSER_LOCAL_MODELS as readonly string[]).includes(clean)) {
+    throw new Error(`Unsupported local AI model: ${modelId}`);
+  }
+  if (!settingsModel) {
+    throw new Error("Jupyternaut AI settings model is unavailable.");
+  }
+  if (typeof settingsModel.setActiveProvider !== "function") {
+    throw new Error("Jupyternaut AI settings model does not support setActiveProvider.");
+  }
+  const list = Array.isArray(settingsModel.providers)
+    ? settingsModel.providers
+    : Array.isArray(settingsModel.config?.providers)
+      ? settingsModel.config.providers
+      : [];
+  const localProviders = list.filter(
+    (p): p is LocalModelProviderConfigLike & { id: string } =>
+      Boolean(p && p.provider === BROWSER_LOCAL_PROVIDER_ID && typeof p.id === "string" && p.id.length > 0),
+  );
+
+  if (localProviders.length > 0) {
+    const activeDefault = settingsModel.config?.defaultProvider;
+    const chosen = localProviders.find((p) => p.id === activeDefault) ?? localProviders[0];
+    let updatedCount = 0;
+    if (typeof settingsModel.updateProvider === "function") {
+      for (const p of localProviders) {
+        if (p.model !== clean) {
+          await settingsModel.updateProvider(p.id, { ...p, model: clean });
+          updatedCount += 1;
+        }
+      }
+    }
+    await settingsModel.setActiveProvider(chosen.id);
+    return {
+      action: "activated-existing",
+      providerId: chosen.id,
+      modelId: clean,
+      updatedCount,
+    };
+  }
+
+  if (typeof settingsModel.addProvider !== "function") {
+    throw new Error("Jupyternaut AI settings model does not support addProvider.");
+  }
+  const createdId = await settingsModel.addProvider({
+    name: BROWSER_LOCAL_PROVIDER_NAME,
+    provider: BROWSER_LOCAL_PROVIDER_ID,
+    model: clean,
+  });
+  if (!createdId) {
+    throw new Error("Jupyternaut addProvider did not return a provider ID.");
+  }
+  await settingsModel.setActiveProvider(createdId);
+  return {
+    action: "created-and-activated",
+    providerId: createdId,
+    modelId: clean,
+    updatedCount: 0,
+  };
+}
+
+export type LocalAiChatActivator = (modelId: string) => Promise<ActivateBrowserLocalResult>;
+
+let registeredLocalAiActivator: LocalAiChatActivator | null = null;
+let registeredLocalAiActiveChecker: (() => boolean) | null = null;
+
+/** Registers the live Jupyternaut `IAISettingsModel` activator (called from `ai-tools.ts`). */
+export function registerLocalAiSettingsActivator(
+  activator: LocalAiChatActivator | null,
+  isActiveChecker?: (() => boolean) | null,
+): void {
+  registeredLocalAiActivator = activator;
+  registeredLocalAiActiveChecker = isActiveChecker ?? null;
+}
+
+/** Returns true when a live Jupyternaut settings model is registered for 1-click Local AI activation. */
+export function hasLocalAiSettingsActivator(): boolean {
+  return registeredLocalAiActivator !== null;
+}
+
+/** Returns true if Jupyternaut's active chat provider is currently Neurodesk Local. */
+export function isLocalAiChatActive(): boolean {
+  try {
+    return registeredLocalAiActiveChecker ? registeredLocalAiActiveChecker() : false;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Sets the active browser-local model ID and activates Neurodesk Local as the active
+ * Jupyternaut AI chat provider in one click.
+ */
+export async function activateBrowserLocalChatModel(
+  modelId: string = getActiveBrowserLocalModelId(),
+): Promise<ActivateBrowserLocalResult> {
+  const clean = setActiveBrowserLocalModelId(modelId);
+  if (!registeredLocalAiActivator) {
+    throw new Error("Jupyternaut AI chat settings are not loaded in this session.");
+  }
+  return registeredLocalAiActivator(clean);
 }

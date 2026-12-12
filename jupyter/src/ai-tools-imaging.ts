@@ -717,5 +717,242 @@ export function createImagingQuantAiTools(
         },
       },
     },
+    {
+      name: "neurodesk_cohort_volumetry",
+      tool: {
+        metadata: { title: "Zero-VM BIDS Cohort Atlas Volumetry" },
+        description:
+          "Run Zero-VM multi-subject BIDS batch atlas volumetry across NIfTI scans under `/data` using a shared label atlas, returning equal-weight per-subject group ROI statistics (mean ± SD volume mm³, min/max, and leave-one-out |z|>2.5 outlier flags).",
+        inputSchema: makeAiJsonSchema<{
+          root?: string;
+          atlasPath: string;
+          lutPath?: string;
+          suffixFilter?: string;
+          maxScans?: number;
+        }>({
+          type: "object",
+          properties: {
+            root: {
+              type: "string",
+              description: "Cohort directory relative to `/data` (default: workspace root).",
+            },
+            atlasPath: {
+              type: "string",
+              description: "Path to the shared multi-label atlas `.nii` or `.nii.gz` file relative to `/data`.",
+            },
+            lutPath: {
+              type: "string",
+              description: "Optional path to a label LUT `.txt`/`.tsv`/`.json` file relative to `/data`.",
+            },
+            suffixFilter: {
+              type: "string",
+              description: "Optional BIDS suffix filter (e.g. `T1w`).",
+            },
+            maxScans: {
+              type: "number",
+              minimum: 1,
+              maximum: 200,
+              description: "Optional maximum number of scans to analyze (default: 50, max: 200).",
+            },
+          },
+          required: ["atlasPath"],
+        }),
+        execute: async (args, options) => {
+          try {
+            const root = sanitizeWorkspaceRelPath(args?.root, { allowRoot: true });
+            if (root === null) {
+              return { success: false, error: "Invalid cohort root path under /data." };
+            }
+            const atlasPath = sanitizeWorkspaceRelPath(args?.atlasPath);
+            if (!atlasPath || !/\.nii(\.gz)?$/i.test(atlasPath)) {
+              return { success: false, error: "Provide a valid shared atlas .nii or .nii.gz path relative to /data." };
+            }
+            let lutPath: string | undefined;
+            if (args?.lutPath !== undefined && args?.lutPath !== null && String(args.lutPath).trim() !== "") {
+              const cleanLut = sanitizeWorkspaceRelPath(args.lutPath);
+              if (!cleanLut) {
+                return { success: false, error: "Invalid LUT path relative to /data." };
+              }
+              lutPath = cleanLut;
+            }
+            const bridge = resolveBridge();
+            if (!bridge.runAtlasVolumetry) {
+              return { success: false, error: "Host bridge does not expose Zero-VM atlas volumetry." };
+            }
+            const maxScans =
+              typeof args?.maxScans === "number" && Number.isFinite(args.maxScans)
+                ? Math.max(1, Math.min(200, Math.trunc(args.maxScans)))
+                : 50;
+            const { runBatchAtlasVolumetry } = await import("./cohort-volumetry.ts");
+            const res = await runBatchAtlasVolumetry(
+              {
+                listDir: (dir) => bridge.list(dir),
+                runAtlasVolumetry: (opts) => bridge.runAtlasVolumetry!(opts),
+              },
+              {
+                root,
+                atlasPath,
+                lutPath,
+                suffixFilter: typeof args?.suffixFilter === "string" ? args.suffixFilter : undefined,
+                maxScans,
+                signal: options?.abortSignal,
+              },
+            );
+            return {
+              success: true,
+              root: `/data/${res.root}`,
+              atlasPath: `/data/${res.atlasPath}`,
+              ...(res.lutPath ? { lutPath: `/data/${res.lutPath}` } : {}),
+              scannedSubjects: res.scannedSubjects,
+              succeededSubjects: res.succeededSubjects,
+              failedSubjects: res.failedSubjects,
+              truncated: res.truncated,
+              groupSummary: res.groupSummary.slice(0, 64).map((g) => ({
+                labelId: g.labelId,
+                labelName: g.labelName,
+                subjectCount: g.subjectCount,
+                scanCount: g.scanCount,
+                meanVolumeMm3: Number(g.meanVolumeMm3.toFixed(3)),
+                sdVolumeMm3: Number(g.sdVolumeMm3.toFixed(3)),
+                minVolumeMm3: Number(g.minVolumeMm3.toFixed(3)),
+                maxVolumeMm3: Number(g.maxVolumeMm3.toFixed(3)),
+                meanIntensity: Number.isFinite(g.meanIntensity) ? Number(g.meanIntensity.toFixed(4)) : null,
+                outlierSubjects: g.outlierSubjects,
+              })),
+              groupSummaryTruncated: res.groupSummary.length > 64,
+              warnings: res.warnings.slice(0, 20),
+            };
+          } catch (error) {
+            return { success: false, error: errorMessage(error) };
+          }
+        },
+      },
+    },
+    {
+      name: "neurodesk_cohort_eeg_bandpower",
+      tool: {
+        metadata: { title: "Zero-VM BIDS Cohort EEG Bandpower" },
+        description:
+          "Run Zero-VM multi-subject BIDS EEG Welch PSD canonical bandpower (Delta/Theta/Alpha/Beta/Gamma) and Peak Alpha Frequency across `.edf`, `.bdf`, or `.vhdr` recordings under `/data`, returning equal-weight per-subject group statistics and leave-one-out |z|>2.5 outlier flags.",
+        inputSchema: makeAiJsonSchema<{
+          root?: string;
+          suffixFilter?: string;
+          channels?: string[];
+          startSec?: number;
+          durationSec?: number;
+          maxScans?: number;
+        }>({
+          type: "object",
+          properties: {
+            root: {
+              type: "string",
+              description: "Cohort directory relative to `/data` (default: workspace root).",
+            },
+            suffixFilter: {
+              type: "string",
+              description: "Optional filename/BIDS suffix filter (e.g. `eeg` or `rest`).",
+            },
+            channels: {
+              type: "array",
+              items: { type: "string" },
+              description: "Optional list of EEG channel labels to analyze (defaults to first 16 EEG-eligible channels).",
+            },
+            startSec: {
+              type: "number",
+              minimum: 0,
+              description: "Window start offset in seconds (default: 0).",
+            },
+            durationSec: {
+              type: "number",
+              minimum: 1,
+              maximum: 60,
+              description: "Window duration in seconds (default: 10, clamped to [1, 60]).",
+            },
+            maxScans: {
+              type: "number",
+              minimum: 1,
+              maximum: 200,
+              description: "Optional maximum number of EEG recordings to analyze (default: 50, max: 200).",
+            },
+          },
+        }),
+        execute: async (args, options) => {
+          try {
+            const root = sanitizeWorkspaceRelPath(args?.root, { allowRoot: true });
+            if (root === null) {
+              return { success: false, error: "Invalid cohort root path under /data." };
+            }
+            const bridge = resolveBridge();
+            const maxScans =
+              typeof args?.maxScans === "number" && Number.isFinite(args.maxScans)
+                ? Math.max(1, Math.min(200, Math.trunc(args.maxScans)))
+                : 50;
+            const channels = Array.isArray(args?.channels)
+              ? (args.channels as unknown[]).filter((c): c is string => typeof c === "string" && c.trim().length > 0)
+              : undefined;
+            const { runBatchEegBandpower } = await import("./cohort-eeg-spectral.ts");
+            const res = await runBatchEegBandpower(
+              {
+                listDir: (dir) => bridge.list(dir),
+                fs: bridge,
+              },
+              {
+                root,
+                suffixFilter: typeof args?.suffixFilter === "string" ? args.suffixFilter : undefined,
+                channels: channels && channels.length > 0 ? channels : undefined,
+                startSec: typeof args?.startSec === "number" ? args.startSec : undefined,
+                durationSec: typeof args?.durationSec === "number" ? args.durationSec : undefined,
+                maxScans,
+                signal: options?.abortSignal,
+              },
+            );
+            return {
+              success: true,
+              root: `/data/${res.root}`,
+              windowStartSec: res.windowStartSec,
+              windowDurationSec: res.windowDurationSec,
+              scannedRecordings: res.scannedRecordings,
+              succeededRecordings: res.succeededRecordings,
+              failedRecordings: res.failedRecordings,
+              truncated: res.truncated,
+              groupSummary: res.groupSummary.map((g) => ({
+                band: g.band,
+                loHz: g.loHz,
+                hiHz: g.hiHz,
+                subjectCount: g.subjectCount,
+                scanCount: g.scanCount,
+                meanRelPct: Number(g.meanRelPct.toFixed(2)),
+                sdRelPct: Number(g.sdRelPct.toFixed(2)),
+                minRelPct: Number(g.minRelPct.toFixed(2)),
+                maxRelPct: Number(g.maxRelPct.toFixed(2)),
+                meanPowerUv2: Number.isFinite(g.meanPowerUv2) ? Number(g.meanPowerUv2.toFixed(4)) : null,
+                sdPowerUv2: Number.isFinite(g.sdPowerUv2) ? Number(g.sdPowerUv2.toFixed(4)) : null,
+                outlierSubjects: g.outlierSubjects,
+              })),
+              peakAlphaSummary: {
+                subjectCount: res.peakAlphaSummary.subjectCount,
+                scanCount: res.peakAlphaSummary.scanCount,
+                meanHz: Number.isFinite(res.peakAlphaSummary.meanHz)
+                  ? Number(res.peakAlphaSummary.meanHz.toFixed(3))
+                  : null,
+                sdHz: Number.isFinite(res.peakAlphaSummary.sdHz)
+                  ? Number(res.peakAlphaSummary.sdHz.toFixed(3))
+                  : null,
+                minHz: Number.isFinite(res.peakAlphaSummary.minHz)
+                  ? Number(res.peakAlphaSummary.minHz.toFixed(3))
+                  : null,
+                maxHz: Number.isFinite(res.peakAlphaSummary.maxHz)
+                  ? Number(res.peakAlphaSummary.maxHz.toFixed(3))
+                  : null,
+                outlierSubjects: res.peakAlphaSummary.outlierSubjects,
+              },
+              warnings: res.warnings.slice(0, 20),
+            };
+          } catch (error) {
+            return { success: false, error: errorMessage(error) };
+          }
+        },
+      },
+    },
   ];
 }

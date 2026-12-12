@@ -11,9 +11,9 @@
       "description": "Waves D-K, Wave Y, Wave AA, Wave AC, Wave AE & Wave AG (EEG, QC, NiiVue v5, Connectors, lmLite, Webapps, Cohort, ROI, Full Desktop UI & /data parity, Containers shell + Hosted Session Bundles, Browser-Local LLM, VS Code parity, Volume Math UI, Batch Cohort Volumetry, Offline Host Shells)"
     },
     "shard-c": {
-      "k": "test_phase4_waves_l_to_n or test_phase5_waves_o_to_q or test_phase9_wave_w or test_phase10_wave_x or test_phase14_wave_ab or test_phase16_wave_ad or test_phase18_wave_af",
+      "k": "test_phase4_waves_l_to_n or test_phase5_waves_o_to_q or test_phase9_wave_w or test_phase10_wave_x or test_phase14_wave_ab or test_phase16_wave_ad or test_phase18_wave_af or test_phase20_wave_ah",
       "run_isolation": false,
-      "description": "Waves L-Q, Wave W, Wave X, Wave AB, Wave AD & Wave AF (4D QC, DWI, Clusters, Channels, ERSP, Grand-Avg ERP, Pyodide cache, GUI app discovery, VS Code/Containers UI parity, Jupyter AI Lite, Local AI v2, NiiVue Volumetry/Volume Math, Air-Gapped JupyterLite Precache & Workshop Link Builder)"
+      "description": "Waves L-Q, Wave W, Wave X, Wave AB, Wave AD, Wave AF & Wave AH (4D QC, DWI, Clusters, Channels, ERSP, Grand-Avg ERP, Pyodide cache, GUI app discovery, VS Code/Containers UI parity, Jupyter AI Lite, Local AI v2 + 1-click Activation, NiiVue Volumetry/Volume Math, Air-Gapped JupyterLite & Desktop Precache, EEG Cohort Bandpower & Workshop Link Builder)"
     }
   }
 }

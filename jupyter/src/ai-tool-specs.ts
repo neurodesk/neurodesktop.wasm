@@ -161,10 +161,12 @@ export const NEURODESK_AI_SKILL: AiSkillDefinitionInput = {
     "- Use `neurodesk_inspect_eeg_header` to inspect `.edf`/`.bdf`/`.vhdr` EEG channels, sampling rate, duration, and BIDS `*_channels.tsv` / `*_events.tsv` sidecars without booting a VM.",
     "- Use `neurodesk_run_brain_mask` (approval-gated) to compute an instant Zero-VM 3D Otsu + LCC + hole-fill brain mask (`*_brainmask.nii.gz`) and optionally overlay it in NiiVue.",
     "- Use `neurodesk_atlas_volumetry` to compute Zero-VM per-label volumetry (voxel count, mm³, mL, mean, std, median, min, max) from a scalar volume and an atlas or multi-label segmentation mask.",
+    "- Use `neurodesk_cohort_volumetry` to run Zero-VM multi-subject BIDS batch atlas volumetry across `/data` and return group ROI mean ± SD (mm³), min/max, and leave-one-out |z|>2.5 outlier flags.",
     "- Use `neurodesk_volume_math` (approval-gated) to run Zero-VM 3D morphological `erode`/`dilate`, mask `intersect`/`union`/`subtract`/`apply-mask`, or `zscore`/`minmax` normalization saved atomically to non-mounted `/data`.",
     "- Use `neurodesk_fmri_qc` to compute Zero-VM streaming 4D fMRI tSNR, DVARS, and spike-frame QC without booting a VM.",
     "- Use `neurodesk_dwi_inspect` to audit DWI `.bval`/`.bvec` shell structure, b0 counts, frame count alignment, and gradient unit-norm integrity.",
     "- Use `neurodesk_eeg_bandpower` to compute Zero-VM Welch PSD canonical EEG band power (Delta/Theta/Alpha/Beta/Gamma) and Peak Alpha Frequency from `.edf`/`.bdf`/`.vhdr` recordings.",
+    "- Use `neurodesk_cohort_eeg_bandpower` to run Zero-VM multi-subject BIDS EEG Welch bandpower & Peak Alpha Frequency aggregation across `.edf`/`.bdf`/`.vhdr` recordings under `/data` with per-subject group mean ± SD and outlier flags.",
     "- Use `neurodesk_compare_volumes` to open two volumes side-by-side in NiiVue Registration QC (`wipe`, `checkerboard`, `blink`, or `blend`).",
     "- Use `neurodesk_open_in_niivue` to open `.nii`/`.nii.gz` volumes, cortical surfaces (`.gii`, `.mz3`, `.pial`), or tractograms (`.trk`, `.tck`, `.trx`) directly in the embedded NiiVue 3D viewer, or generate `ipyniivue` cells inside notebooks.",
     "- Use `neurodesk_open_in_eeg` to open `.edf`, `.bdf`, `.vhdr`, `.fif`, or `.set` recordings in the embedded Neurodesk EEG Viewer.",
@@ -657,6 +659,81 @@ export const NEURODESK_AI_TOOL_SPECS: readonly AiToolSpec[] = [
         },
       },
       required: ["path"],
+    }),
+  },
+  {
+    name: "neurodesk_cohort_volumetry",
+    metadata: { title: "Zero-VM BIDS Cohort Atlas Volumetry" },
+    description:
+      "Run Zero-VM multi-subject BIDS batch atlas volumetry across NIfTI scans under `/data` using a shared label atlas, returning equal-weight per-subject group ROI statistics (mean ± SD volume mm³, min/max, and leave-one-out |z|>2.5 outlier flags).",
+    inputSchema: makeAiJsonSchema({
+      type: "object",
+      properties: {
+        root: {
+          type: "string",
+          description: "Cohort directory relative to `/data` (default: workspace root).",
+        },
+        atlasPath: {
+          type: "string",
+          description: "Path to the shared multi-label atlas `.nii` or `.nii.gz` file relative to `/data`.",
+        },
+        lutPath: {
+          type: "string",
+          description: "Optional path to a label LUT `.txt`/`.tsv`/`.json` file relative to `/data`.",
+        },
+        suffixFilter: {
+          type: "string",
+          description: "Optional BIDS suffix filter (e.g. `T1w`).",
+        },
+        maxScans: {
+          type: "number",
+          minimum: 1,
+          maximum: 200,
+          description: "Optional maximum number of scans to analyze (default: 50, max: 200).",
+        },
+      },
+      required: ["atlasPath"],
+    }),
+  },
+  {
+    name: "neurodesk_cohort_eeg_bandpower",
+    metadata: { title: "Zero-VM BIDS Cohort EEG Bandpower" },
+    description:
+      "Run Zero-VM multi-subject BIDS EEG Welch PSD canonical bandpower (Delta/Theta/Alpha/Beta/Gamma) and Peak Alpha Frequency across `.edf`, `.bdf`, or `.vhdr` recordings under `/data`, returning equal-weight per-subject group statistics and leave-one-out |z|>2.5 outlier flags.",
+    inputSchema: makeAiJsonSchema({
+      type: "object",
+      properties: {
+        root: {
+          type: "string",
+          description: "Cohort directory relative to `/data` (default: workspace root).",
+        },
+        suffixFilter: {
+          type: "string",
+          description: "Optional filename/BIDS suffix filter (e.g. `eeg` or `rest`).",
+        },
+        channels: {
+          type: "array",
+          items: { type: "string" },
+          description: "Optional list of EEG channel labels to analyze (defaults to first 16 EEG-eligible channels).",
+        },
+        startSec: {
+          type: "number",
+          minimum: 0,
+          description: "Window start offset in seconds (default: 0).",
+        },
+        durationSec: {
+          type: "number",
+          minimum: 1,
+          maximum: 60,
+          description: "Window duration in seconds (default: 10, clamped to [1, 60]).",
+        },
+        maxScans: {
+          type: "number",
+          minimum: 1,
+          maximum: 200,
+          description: "Optional maximum number of EEG recordings to analyze (default: 50, max: 200).",
+        },
+      },
     }),
   },
 ];

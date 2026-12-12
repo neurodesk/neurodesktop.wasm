@@ -1,12 +1,16 @@
 import { Dialog, showDialog, showErrorMessage } from "@jupyterlab/apputils";
 import { Widget } from "@lumino/widgets";
 import {
+  activateBrowserLocalChatModel,
   BROWSER_LOCAL_MODEL_DTYPES,
   BROWSER_LOCAL_MODEL_INFO,
   BROWSER_LOCAL_MODELS,
+  formatLocalLlmStatusLabel,
   getActiveBrowserLocalModelId,
   getLocalLlmStatus,
   getLocalModelMemoryWarning,
+  hasLocalAiSettingsActivator,
+  isLocalAiChatActive,
   setActiveBrowserLocalModelId,
   subscribeLocalLlmStatus,
 } from "./ai-local-constants.ts";
@@ -147,15 +151,59 @@ function renderReportBody(
       hwBadge.dataset.testid = "jupyter-offline-local-ai-hw";
       hwBadge.style.cssText = "margin-top:4px;font-size:11px;color:var(--jp-ui-font-color2);";
       hwBadge.textContent = "Hardware acceleration: probing WebGPU / WASM…";
-      const lastSt = getLocalLlmStatus();
-      const tpsSuffix =
-        typeof lastSt.tokensPerSec === "number" && lastSt.tokensPerSec > 0
-          ? ` · last speed: ${lastSt.tokensPerSec.toFixed(1)} tok/s`
-          : "";
+      let hasWebGpu: boolean | undefined;
+      const renderHwBadge = () => {
+        const lastSt = getLocalLlmStatus();
+        const tpsSuffix =
+          typeof lastSt.tokensPerSec === "number" && Number.isFinite(lastSt.tokensPerSec) && lastSt.tokensPerSec > 0
+            ? ` · speed: ${lastSt.tokensPerSec.toFixed(1)} tok/s`
+            : "";
+        if (hasWebGpu === undefined) {
+          hwBadge.textContent = `Hardware acceleration: probing WebGPU / WASM…${tpsSuffix}`;
+        } else if (hasWebGpu) {
+          hwBadge.textContent = `Hardware acceleration: WebGPU available (q4f16) · WASM fallback (q4)${tpsSuffix}`;
+        } else {
+          hwBadge.textContent = `Hardware acceleration: WASM CPU (q4) · WebGPU unavailable${tpsSuffix}`;
+        }
+      };
+      renderHwBadge();
       void probeWebGpuAvailable().then((hasGpu) => {
-        hwBadge.textContent = hasGpu
-          ? `Hardware acceleration: WebGPU available (q4f16) · WASM fallback (q4)${tpsSuffix}`
-          : `Hardware acceleration: WASM CPU (q4) · WebGPU unavailable${tpsSuffix}`;
+        hasWebGpu = hasGpu;
+        renderHwBadge();
+      });
+
+      const activeChatStatusEl = document.createElement("div");
+      activeChatStatusEl.dataset.testid = "jupyter-offline-local-ai-active-status";
+      activeChatStatusEl.style.cssText = "margin-top:3px;font-size:11px;color:var(--jp-ui-font-color2);";
+      const renderActiveChatStatus = (customNote?: string) => {
+        if (customNote) {
+          activeChatStatusEl.textContent = customNote;
+          return;
+        }
+        const activeModelShort = getActiveBrowserLocalModelId().split("/").pop() ?? getActiveBrowserLocalModelId();
+        if (!hasLocalAiSettingsActivator()) {
+          activeChatStatusEl.textContent = `Jupyternaut AI chat provider: manual setup (selected local model: ${activeModelShort})`;
+        } else if (isLocalAiChatActive()) {
+          activeChatStatusEl.textContent = `✓ Active Jupyternaut AI chat provider: Neurodesk Local (${activeModelShort}, zero egress)`;
+        } else {
+          activeChatStatusEl.textContent = `Jupyternaut AI chat provider: not yet set to Neurodesk Local — click "Activate in AI Chat" for 1-click zero-egress chat.`;
+        }
+      };
+      renderActiveChatStatus();
+
+      const liveStatusEl = document.createElement("div");
+      liveStatusEl.dataset.testid = "jupyter-offline-local-ai-live-status";
+      liveStatusEl.style.cssText = "display:none;margin-top:3px;font-size:11px;color:var(--jp-brand-color1);";
+      const unsubLiveStatus = subscribeLocalLlmStatus((st) => {
+        const label = formatLocalLlmStatusLabel(st);
+        if (label) {
+          liveStatusEl.style.display = "block";
+          liveStatusEl.textContent = st.file ? `${label} (${st.file})` : label;
+        } else {
+          liveStatusEl.style.display = "none";
+          liveStatusEl.textContent = "";
+        }
+        renderHwBadge();
       });
 
       const memWarnEl = document.createElement("div");
@@ -236,6 +284,7 @@ function renderReportBody(
             setActiveBrowserLocalModelId(modelId);
             select.value = modelId;
             updateMemWarning();
+            renderActiveChatStatus();
             renderModelBadges?.(currentReport.localAiModelsCached ?? [], currentReport.localAiRuntimeCached === true);
           });
 
@@ -247,6 +296,25 @@ function renderReportBody(
 
       const actions = document.createElement("div");
       actions.style.cssText = "display:flex;align-items:center;gap:6px;margin-top:6px;flex-wrap:wrap;";
+
+      const activateBtn = document.createElement("button");
+      activateBtn.type = "button";
+      activateBtn.textContent = isLocalAiChatActive() ? "Active in AI Chat ✓" : "Activate in AI Chat";
+      activateBtn.dataset.testid = "jupyter-offline-activate-local-ai";
+      activateBtn.disabled = !hasLocalAiSettingsActivator();
+      activateBtn.title = hasLocalAiSettingsActivator()
+        ? "Configure and switch Jupyternaut AI Chat to Neurodesk Local (zero egress) in one click without modifying remote providers."
+        : "Jupyternaut AI Chat settings are not loaded in this session.";
+      activateBtn.style.cssText =
+        "font-size:11px;padding:2px 8px;border-radius:4px;border:1px solid var(--jp-brand-color1);background:var(--jp-brand-color1);color:#fff;font-weight:600;cursor:pointer;";
+
+      const preloadBtn = document.createElement("button");
+      preloadBtn.type = "button";
+      preloadBtn.textContent = "Preload / Warm Model";
+      preloadBtn.dataset.testid = "jupyter-offline-preload-model";
+      preloadBtn.title = "Warm up the selected local ONNX model on WebGPU/WASM now with live progress.";
+      preloadBtn.style.cssText =
+        "font-size:11px;padding:2px 8px;border-radius:4px;border:1px solid var(--jp-border-color2);background:var(--jp-layout-color1);color:var(--jp-ui-font-color1);cursor:pointer;";
 
       const cacheRuntimeBtn = document.createElement("button");
       cacheRuntimeBtn.type = "button";
@@ -268,11 +336,83 @@ function renderReportBody(
       clearBtn.style.cssText =
         "font-size:11px;padding:2px 8px;border-radius:4px;border:1px solid var(--jp-border-color2);background:var(--jp-layout-color1);color:var(--jp-ui-font-color1);cursor:pointer;";
 
-      const setButtonsDisabled = (disabled: boolean) => {
+      let preloadAbort: AbortController | null = null;
+      const setButtonsDisabled = (disabled: boolean, keepPreloadForCancel = false) => {
+        activateBtn.disabled = disabled || !hasLocalAiSettingsActivator();
+        if (!keepPreloadForCancel) preloadBtn.disabled = disabled;
         cacheRuntimeBtn.disabled = disabled;
         cacheBtn.disabled = disabled;
         clearBtn.disabled = disabled;
       };
+
+      body.disposed.connect(() => {
+        unsubLiveStatus();
+        preloadAbort?.abort();
+        preloadAbort = null;
+      });
+
+      activateBtn.addEventListener("click", () => {
+        const modelId = select.value || getActiveBrowserLocalModelId();
+        const short = modelId.split("/").pop() ?? modelId;
+        setButtonsDisabled(true);
+        renderActiveChatStatus(`Activating Neurodesk Local (${short}) in Jupyternaut AI Chat…`);
+        void activateBrowserLocalChatModel(modelId)
+          .then((res) => {
+            select.value = res.modelId;
+            updateMemWarning();
+            renderModelBadges?.(currentReport.localAiModelsCached ?? [], currentReport.localAiRuntimeCached === true);
+            activateBtn.textContent = "Active in AI Chat ✓";
+            const actionLabel =
+              res.action === "created-and-activated" ? "Created & activated" : "Activated";
+            renderActiveChatStatus(
+              `✓ ${actionLabel} Neurodesk Local (${short}) in Jupyternaut AI Chat (zero egress; remote providers untouched).`,
+            );
+          })
+          .catch((err) => {
+            renderActiveChatStatus(`Activation failed: ${errorMessage(err)}`);
+          })
+          .finally(() => {
+            setButtonsDisabled(false);
+          });
+      });
+
+      preloadBtn.addEventListener("click", () => {
+        if (preloadAbort) {
+          preloadAbort.abort();
+          return;
+        }
+        const modelId = select.value || getActiveBrowserLocalModelId();
+        const short = modelId.split("/").pop() ?? modelId;
+        const ctrl = new AbortController();
+        preloadAbort = ctrl;
+        preloadBtn.textContent = "Cancel Preload";
+        setButtonsDisabled(true, true);
+        detail.textContent = `Preloading & warming ${short}…`;
+        void (async () => {
+          const { preloadBrowserLocalModel } = await import("./ai-local-model.ts");
+          const res = await preloadBrowserLocalModel(modelId, { signal: ctrl.signal });
+          if (body.isDisposed) return;
+          const refreshed = bridge.offlineReadiness ? await bridge.offlineReadiness() : undefined;
+          if (refreshed) {
+            applyRefreshedReport(refreshed);
+            cacheRuntimeBtn.textContent = refreshed.localAiRuntimeCached ? "Re-verify AI Runtime" : "Cache AI Runtime";
+          }
+          detail.textContent = `✓ ${res.modelId.split("/").pop()} warm & ready (${res.device.toUpperCase()})`;
+        })()
+          .catch((err) => {
+            if (body.isDisposed) return;
+            if (err instanceof Error && err.name === "AbortError") {
+              detail.textContent = `Preload of ${short} cancelled.`;
+            } else {
+              detail.textContent = `Preload failed: ${errorMessage(err)}`;
+            }
+          })
+          .finally(() => {
+            if (preloadAbort === ctrl) preloadAbort = null;
+            preloadBtn.textContent = "Preload / Warm Model";
+            setButtonsDisabled(false);
+          });
+      });
 
       cacheRuntimeBtn.addEventListener("click", () => {
         if (!bridge.cacheLocalAiRuntime) return;
@@ -352,10 +492,10 @@ function renderReportBody(
           });
       });
 
-      actions.append(select, cacheBtn);
+      actions.append(select, activateBtn, preloadBtn, cacheBtn);
       if (bridge.cacheLocalAiRuntime) actions.append(cacheRuntimeBtn);
       actions.append(clearBtn);
-      row.append(hwBadge, memWarnEl, modelList, actions);
+      row.append(hwBadge, activeChatStatusEl, liveStatusEl, memWarnEl, modelList, actions);
     }
 
     list.append(row);

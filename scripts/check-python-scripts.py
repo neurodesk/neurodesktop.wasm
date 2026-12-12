@@ -1,0 +1,153 @@
+#!/usr/bin/env python3
+"""Zero-dependency static syntax and undefined-name (F821) checker for `scripts/**/*.py`.
+
+Runs during `npm run check` (pre-build in CI and Pages) so undefined symbols like a stale
+regex reference in live-VM smoke scripts fail immediately instead of 10 minutes into CI.
+"""
+
+from __future__ import annotations
+
+import ast
+import builtins
+import symtable
+import sys
+from pathlib import Path
+
+_BUILTINS_AND_DUNDERS: frozenset[str] = frozenset(dir(builtins)) | frozenset(
+    {
+        "__annotations__",
+        "__builtins__",
+        "__cached__",
+        "__class__",
+        "__doc__",
+        "__file__",
+        "__loader__",
+        "__name__",
+        "__package__",
+        "__path__",
+        "__spec__",
+    }
+)
+
+
+def _has_star_import(tree: ast.AST) -> bool:
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom):
+            if any(alias.name == "*" for alias in node.names):
+                return True
+    return False
+
+
+def _collect_load_lines(tree: ast.AST) -> dict[str, list[int]]:
+    lines: dict[str, list[int]] = {}
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
+            lines.setdefault(node.id, []).append(node.lineno)
+    return lines
+
+
+def _collect_all_global_bindings(table: symtable.SymbolTable, out: set[str]) -> None:
+    """Collect module-level bindings plus any name explicitly declared `global` and assigned."""
+    is_top = table.get_type() == "module"
+    for sym in table.get_symbols():
+        if is_top and (sym.is_assigned() or sym.is_imported() or sym.is_namespace()):
+            out.add(sym.get_name())
+        elif not is_top and sym.is_declared_global() and (sym.is_assigned() or sym.is_imported()):
+            out.add(sym.get_name())
+    for child in table.get_children():
+        _collect_all_global_bindings(child, out)
+
+
+def check_source(src: str, filename: str) -> list[str]:
+    """Return a list of syntax or undefined-name (F821) error strings for Python source `src`."""
+    errors: list[str] = []
+    try:
+        compile(src, filename, "exec")
+        tree = ast.parse(src, filename=filename)
+    except SyntaxError as exc:
+        errors.append(f"{filename}:{exc.lineno or 1}: SyntaxError: {exc.msg}")
+        return errors
+
+    if _has_star_import(tree):
+        return errors
+
+    table = symtable.symtable(src, filename, "exec")
+    module_defined: set[str] = set()
+    _collect_all_global_bindings(table, module_defined)
+    load_lines = _collect_load_lines(tree)
+    reported: set[tuple[str, int]] = set()
+
+    def walk_scope(scope: symtable.SymbolTable) -> None:
+        is_top = scope.get_type() == "module"
+        for sym in scope.get_symbols():
+            name = sym.get_name()
+            if not sym.is_referenced():
+                continue
+            if name in _BUILTINS_AND_DUNDERS or name in module_defined:
+                continue
+            # Module-level unbound reference, or inner-scope global reference missing from module
+            if is_top:
+                is_unbound = not (sym.is_assigned() or sym.is_imported() or sym.is_namespace())
+            else:
+                is_unbound = (
+                    sym.is_global()
+                    and not sym.is_local()
+                    and not sym.is_parameter()
+                    and not sym.is_assigned()
+                    and not sym.is_imported()
+                    and not sym.is_free()
+                )
+            if is_unbound:
+                line = (load_lines.get(name) or [scope.get_lineno() or 1])[0]
+                key = (name, line)
+                if key not in reported:
+                    reported.add(key)
+                    errors.append(f"{filename}:{line}: undefined name '{name}' (F821)")
+        for child in scope.get_children():
+            walk_scope(child)
+
+    walk_scope(table)
+    return errors
+
+
+def check_targets(targets: list[Path]) -> tuple[int, list[str]]:
+    py_files: list[Path] = []
+    all_errors: list[str] = []
+    for target in targets:
+        if not target.exists():
+            all_errors.append(f"{target}: path does not exist")
+            continue
+        if target.is_file():
+            py_files.append(target)
+        else:
+            py_files.extend(
+                sorted(p for p in target.rglob("*.py") if "__pycache__" not in p.parts)
+            )
+    for path in py_files:
+        src = path.read_text(encoding="utf-8")
+        all_errors.extend(check_source(src, str(path)))
+    return len(py_files), all_errors
+
+
+def main() -> int:
+    repo_root = Path(__file__).resolve().parent.parent
+    targets = (
+        [Path(arg).resolve() for arg in sys.argv[1:]]
+        if len(sys.argv) > 1
+        else [repo_root / "scripts"]
+    )
+    count, errors = check_targets(targets)
+    if errors:
+        for err in errors:
+            print(err, file=sys.stderr)
+        print(f"Python script check FAILED ({len(errors)} error(s) across {count} file(s)).", file=sys.stderr)
+        return 1
+    if count == 0:
+        print("Python script check FAILED (no .py files found).", file=sys.stderr)
+        return 1
+    print(f"Python script check: {count} files, 0 syntax errors, 0 undefined names (F821) [OK]")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

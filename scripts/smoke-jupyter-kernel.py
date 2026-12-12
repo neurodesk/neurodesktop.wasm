@@ -17,14 +17,13 @@ import asyncio
 import inspect
 import json
 import os
-import re
 import sys
 import threading
 import time
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import TypeVar
-from urllib.parse import urlencode, urlsplit
+from urllib.parse import urlencode
 
 from playwright.async_api import Frame, Page, TimeoutError as PlaywrightTimeoutError, async_playwright
 
@@ -42,11 +41,7 @@ _SCRIPTS_DIR = str(Path(__file__).resolve().parent)
 if _SCRIPTS_DIR not in sys.path:
     sys.path.insert(0, _SCRIPTS_DIR)
 
-from cvmfs_mirrors import (  # noqa: E402
-    CVMFS_MIRROR_HOSTS as _CVMFS_MIRROR_HOSTS,
-    CVMFS_REPO_PATH_PREFIX as _CVMFS_REPO_PATH_PREFIX,
-    is_benign_cvmfs_mirror_5xx,
-)
+from cvmfs_mirrors import is_benign_cvmfs_mirror_5xx  # noqa: E402
 
 
 def is_benign_console_error(text: str, url: str) -> bool:

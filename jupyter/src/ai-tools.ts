@@ -18,14 +18,17 @@ import {
   wrapExecuteCommandTool,
 } from "./ai-command-policy.ts";
 import {
+  activateBrowserLocalInSettings,
   BROWSER_LOCAL_MODEL_INFO,
   BROWSER_LOCAL_MODELS,
   BROWSER_LOCAL_PROVIDER_ID,
   BROWSER_LOCAL_PROVIDER_NAME,
   formatLocalLlmStatusLabel,
   getActiveBrowserLocalModelId,
+  isBrowserLocalActiveInSettings,
   isBrowserLocalLanguageModel,
   markBrowserLocalLanguageModel,
+  registerLocalAiSettingsActivator,
   subscribeActiveBrowserLocalModel,
   subscribeLocalLlmStatus,
   subscribeLocalPrivacyQuotaCleared,
@@ -335,6 +338,28 @@ export const neurodeskAiToolsPlugin: JupyterFrontEndPlugin<void> = {
           })
           .catch(() => {});
       });
+
+      if (aiSettingsModel) {
+        registerLocalAiSettingsActivator(
+          (targetModelId) => {
+            const seq = ++modelSyncSeq;
+            const task = modelSyncChain
+              .catch(() => {})
+              .then(() => {
+                // Always run explicit activation even if another subscriber tick queued earlier;
+                // supersede stale subscriber syncs by advancing `modelSyncSeq`.
+                void seq;
+                return activateBrowserLocalInSettings(aiSettingsModel, targetModelId);
+              });
+            modelSyncChain = task.then(
+              () => undefined,
+              () => undefined,
+            );
+            return task;
+          },
+          () => isBrowserLocalActiveInSettings(aiSettingsModel),
+        );
+      }
 
       const statusBadge = new Widget();
       statusBadge.id = "neurodesk-local-ai-status";

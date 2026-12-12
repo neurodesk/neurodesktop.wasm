@@ -37,10 +37,22 @@ function isBootWasmOwner(basename) {
 function requiredDynamicPrefixesForChunk(basename, isHtmlEntry) {
   if (isHtmlEntry) return ["*"];
   if (basename.startsWith("desktop-boot-") || basename === "desktop-boot.js") {
-    return ["sql-wasm-browser-", "sql-wasm-"];
+    return [
+      "sql-wasm-browser-",
+      "sql-wasm-",
+      "workspace-usage-",
+      "offline-readiness-",
+      "workshop-link-dialog-",
+    ];
   }
   if (basename.startsWith("containers-boot-") || basename === "containers-boot.js") {
-    return ["runtime-boot-", "form-"];
+    return [
+      "runtime-boot-",
+      "form-",
+      "workspace-usage-",
+      "offline-readiness-",
+      "workshop-link-dialog-",
+    ];
   }
   return [];
 }

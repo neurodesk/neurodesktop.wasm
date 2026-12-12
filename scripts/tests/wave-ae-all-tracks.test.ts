@@ -212,7 +212,7 @@ function makeSyntheticEdf(numRecords = 2, samplesPerRec = 100): Uint8Array {
 // Track 1: Eager-Bundle Spec Parity, :r: Shard Compaction & Quota Warning
 // ============================================================================
 
-test("Wave AE Track 1: ai-tool-specs, ai-tools-core, and ZERO_EGRESS_LOCAL_TOOL_NAMES stay in exact 20-tool parity", () => {
+test("Wave AE Track 1: ai-tool-specs, ai-tools-core, and ZERO_EGRESS_LOCAL_TOOL_NAMES stay in exact 22-tool parity", () => {
   const coreTools = createNeurodeskAiTools({
     getBridge: () => ({}) as never,
     executeCommand: async () => ({}),
@@ -221,7 +221,7 @@ test("Wave AE Track 1: ai-tool-specs, ai-tools-core, and ZERO_EGRESS_LOCAL_TOOL_
   const coreNames = coreTools.map((t) => t.name).sort();
   const allowNames = [...ZERO_EGRESS_LOCAL_TOOL_NAMES].sort();
 
-  assert.equal(specNames.length, 20);
+  assert.equal(specNames.length, 22);
   assert.deepEqual(coreNames, specNames);
   assert.deepEqual(allowNames, ["discover_commands", "execute_command", ...specNames].sort());
 

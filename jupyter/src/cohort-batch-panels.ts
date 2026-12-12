@@ -1,0 +1,582 @@
+/**
+ * Zero-VM Batch Cohort Panels for the BIDS Cohort Workbench:
+ *   1. Batch MRI Atlas Volumetry (mean ± SD mm³, min–max, leave-one-out |z|>2.5 outliers, TSV + Notebook)
+ *   2. Batch EEG Spectral / Bandpower (Delta/Theta/Alpha/Beta/Gamma rel% & µV², Peak Alpha Hz, TSV + Notebook)
+ */
+import type { JupyterFrontEnd } from "@jupyterlab/application";
+import { showErrorMessage } from "@jupyterlab/apputils";
+import { errorMessage, getBridge } from "./bridge.ts";
+import {
+  buildCohortEegNotebook,
+  formatCohortEegLongTsv,
+  formatCohortEegWideTsv,
+  runBatchEegBandpower,
+  type CohortEegBandpowerResult,
+} from "./cohort-eeg-spectral.ts";
+import {
+  buildCohortVolumetryNotebook,
+  discoverAtlasCandidates,
+  formatCohortVolumetryLongTsv,
+  formatCohortVolumetryWideTsv,
+  runBatchAtlasVolumetry,
+  type CohortVolumetryResult,
+} from "./cohort-volumetry.ts";
+
+const BTN_CSS =
+  "padding:4px 9px;border:1px solid var(--jp-border-color1);border-radius:4px;background:var(--jp-layout-color2);color:var(--jp-ui-font-color1);cursor:pointer;font-size:12px;";
+const INPUT_CSS =
+  "padding:4px 6px;border:1px solid var(--jp-border-color1);border-radius:4px;background:var(--jp-layout-color0);color:var(--jp-ui-font-color1);font-size:12px;";
+
+export interface CohortBatchPanelsHost {
+  app: JupyterFrontEnd;
+  getRoot: () => string;
+  getSuffixFilter: () => string;
+  setStatus: (text: string) => void;
+  tableHost: HTMLDivElement;
+  isDisposed: () => boolean;
+}
+
+export interface CohortBatchPanelsController {
+  volumetryBar: HTMLDivElement;
+  eegBar: HTMLDivElement;
+  cancelActive: () => void;
+  dispose: () => void;
+}
+
+async function commitMemoryText(relPath: string, text: string): Promise<string> {
+  const bridge = getBridge();
+  const bytes = new TextEncoder().encode(text);
+  const mapper = bridge.memoryOutputPathFor ?? bridge.outputPathFor;
+  const mapped = mapper ? mapper(relPath) : { path: relPath, redirected: false };
+  const slash = mapped.path.lastIndexOf("/");
+  const dir = slash >= 0 ? mapped.path.slice(0, slash) : "derivatives";
+  const file = slash >= 0 ? mapped.path.slice(slash + 1) : mapped.path;
+  const uniqueTarget = bridge.unique ? await bridge.unique(dir, file) : mapped.path;
+  if (bridge.commitStagedMemoryFiles) {
+    await bridge.commitStagedMemoryFiles(
+      [{ path: uniqueTarget, bytes }],
+      [{ path: uniqueTarget, existed: false }],
+    );
+    return uniqueTarget;
+  }
+  if (uniqueTarget.includes("/")) {
+    const parts = uniqueTarget.split("/").slice(0, -1);
+    let cur = "";
+    for (const p of parts) {
+      cur = cur ? `${cur}/${p}` : p;
+      try {
+        await bridge.mkdir(cur);
+      } catch {}
+    }
+  }
+  await bridge.write(uniqueTarget, bytes);
+  return uniqueTarget;
+}
+
+export function createCohortBatchPanels(host: CohortBatchPanelsHost): CohortBatchPanelsController {
+  let voluGen = 0;
+  let voluAbort: AbortController | undefined;
+  let lastVolumetryResult: CohortVolumetryResult | undefined;
+  let lastVoluLongTsvPath: string | undefined;
+  let lastVoluWideTsvPath: string | undefined;
+
+  let eegGen = 0;
+  let eegAbort: AbortController | undefined;
+  let lastEegResult: CohortEegBandpowerResult | undefined;
+  let lastEegLongTsvPath: string | undefined;
+  let lastEegWideTsvPath: string | undefined;
+
+  // --- Batch MRI Atlas Volumetry Bar ---
+  const volumetryBar = document.createElement("div");
+  volumetryBar.dataset.testid = "nd-cohort-volumetry-bar";
+  volumetryBar.style.cssText =
+    "display:flex;flex-wrap:wrap;align-items:center;gap:6px;padding-top:4px;border-top:1px dashed var(--jp-border-color2);font-size:11px;";
+
+  const atlasLabel = document.createElement("span");
+  atlasLabel.style.fontWeight = "600";
+  atlasLabel.textContent = "Batch Atlas Volumetry:";
+
+  const atlasInput = document.createElement("input");
+  atlasInput.type = "text";
+  atlasInput.placeholder = "Atlas .nii.gz path (e.g. atlas_dseg.nii.gz)";
+  atlasInput.setAttribute("aria-label", "Atlas NIfTI path for batch cohort volumetry");
+  atlasInput.dataset.testid = "nd-cohort-atlas-path";
+  atlasInput.style.cssText = `${INPUT_CSS}min-width:210px;`;
+
+  const runVoluBtn = document.createElement("button");
+  runVoluBtn.type = "button";
+  runVoluBtn.textContent = "Run Batch Volumetry";
+  runVoluBtn.dataset.testid = "cohort-run-volumetry";
+  runVoluBtn.style.cssText = BTN_CSS;
+
+  const exportVoluBtn = document.createElement("button");
+  exportVoluBtn.type = "button";
+  exportVoluBtn.textContent = "Export Volumetry TSV";
+  exportVoluBtn.dataset.testid = "cohort-export-volumetry";
+  exportVoluBtn.style.cssText = BTN_CSS;
+  exportVoluBtn.disabled = true;
+
+  const openVoluNbBtn = document.createElement("button");
+  openVoluNbBtn.type = "button";
+  openVoluNbBtn.textContent = "Volumetry Stats Notebook";
+  openVoluNbBtn.dataset.testid = "cohort-volumetry-notebook";
+  openVoluNbBtn.style.cssText = BTN_CSS;
+  openVoluNbBtn.disabled = true;
+
+  volumetryBar.append(atlasLabel, atlasInput, runVoluBtn, exportVoluBtn, openVoluNbBtn);
+
+  function renderBatchVolumetryTable(res: CohortVolumetryResult): void {
+    host.tableHost.replaceChildren();
+    if (res.groupSummary.length === 0) {
+      const empty = document.createElement("div");
+      empty.textContent =
+        res.failedSubjects > 0
+          ? `All ${res.failedSubjects} scan(s) failed atlas volumetry. Check space/affine alignment or export TSV for per-scan errors.`
+          : "No overlapping ROI labels found across scanned volumes.";
+      host.tableHost.append(empty);
+      return;
+    }
+    const table = document.createElement("table");
+    table.dataset.testid = "cohort-volumetry-table";
+    table.style.cssText = "width:100%;border-collapse:collapse;font-size:11px;";
+    const thead = document.createElement("thead");
+    const hr = document.createElement("tr");
+    for (const col of [
+      "ROI ID",
+      "Label",
+      "N",
+      "Mean Vol (mm³)",
+      "SD (mm³)",
+      "Min–Max (mm³)",
+      "Mean Intensity",
+      "Outliers (|z|>2.5)",
+    ]) {
+      const th = document.createElement("th");
+      th.textContent = col;
+      th.style.cssText = "text-align:left;padding:4px 7px;border-bottom:1px solid var(--jp-border-color1);";
+      hr.append(th);
+    }
+    thead.append(hr);
+    const tbody = document.createElement("tbody");
+    for (const g of res.groupSummary) {
+      const tr = document.createElement("tr");
+      const countCell =
+        g.scanCount !== g.subjectCount ? `${g.subjectCount} (${g.scanCount} scans)` : String(g.subjectCount);
+      const cells = [
+        String(g.labelId),
+        g.labelName,
+        countCell,
+        g.meanVolumeMm3.toFixed(1),
+        g.sdVolumeMm3.toFixed(1),
+        `${g.minVolumeMm3.toFixed(1)} – ${g.maxVolumeMm3.toFixed(1)}`,
+        Number.isFinite(g.meanIntensity) ? g.meanIntensity.toFixed(3) : "n/a",
+        g.outlierSubjects.length > 0 ? g.outlierSubjects.join(", ") : "none",
+      ];
+      for (const c of cells) {
+        const td = document.createElement("td");
+        td.textContent = c;
+        td.style.cssText = "padding:4px 7px;border-bottom:1px solid var(--jp-border-color2);white-space:nowrap;";
+        tr.append(td);
+      }
+      tbody.append(tr);
+    }
+    table.append(thead, tbody);
+    host.tableHost.append(table);
+  }
+
+  async function runBatchVolumetry(): Promise<void> {
+    const bridge = getBridge();
+    if (!bridge.runAtlasVolumetry) {
+      void showErrorMessage("Batch Volumetry Unavailable", "Host bridge does not expose Zero-VM atlas volumetry.");
+      return;
+    }
+    const root = host.getRoot();
+    let atlasPath = atlasInput.value.trim().replace(/^\/+/, "");
+    if (!atlasPath) {
+      const discovered = await discoverAtlasCandidates((dir) => bridge.list(dir), root);
+      if (discovered.length === 1) {
+        atlasPath = discovered[0];
+        atlasInput.value = atlasPath;
+      } else if (discovered.length > 1) {
+        const preview = discovered.slice(0, 5).map((p) => `/data/${p}`).join(", ");
+        host.setStatus(`Multiple shared atlases found (${discovered.length}): enter one explicitly.`);
+        void showErrorMessage(
+          "Multiple Atlases Found",
+          `Found ${discovered.length} candidate shared atlas files (${preview}${discovered.length > 5 ? ", …" : ""}). Enter the intended atlas path explicitly before running batch volumetry.`,
+        );
+        return;
+      }
+    }
+    if (!atlasPath) {
+      void showErrorMessage(
+        "Atlas Required",
+        "Enter or place a shared label atlas (.nii / .nii.gz, e.g. atlases/my_atlas_dseg.nii.gz) under /data first.",
+      );
+      return;
+    }
+
+    voluAbort?.abort();
+    eegGen++;
+    eegAbort?.abort();
+    eegAbort = undefined;
+    runEegBtn.disabled = false;
+    const ac = new AbortController();
+    voluAbort = ac;
+    const gen = ++voluGen;
+    runVoluBtn.disabled = true;
+    exportVoluBtn.disabled = true;
+    openVoluNbBtn.disabled = true;
+    host.setStatus(`Running Zero-VM batch atlas volumetry with /data/${atlasPath}…`);
+
+    try {
+      const res = await runBatchAtlasVolumetry(
+        {
+          listDir: (dir) => bridge.list(dir),
+          runAtlasVolumetry: (opts) => bridge.runAtlasVolumetry!(opts),
+        },
+        {
+          root,
+          atlasPath,
+          suffixFilter: host.getSuffixFilter() || undefined,
+          signal: ac.signal,
+          onProgress: (done, total, cur) => {
+            if (gen === voluGen && !host.isDisposed()) {
+              host.setStatus(`Batch atlas volumetry (${done}/${total}): ${cur}`);
+            }
+          },
+        },
+      );
+      if (gen !== voluGen || host.isDisposed()) return;
+      lastVolumetryResult = res;
+      lastVoluLongTsvPath = undefined;
+      lastVoluWideTsvPath = undefined;
+      exportVoluBtn.disabled = res.rows.length === 0;
+      openVoluNbBtn.disabled = res.rows.length === 0;
+      renderBatchVolumetryTable(res);
+      host.setStatus(
+        `Batch atlas volumetry complete: ${res.succeededSubjects}/${res.scannedSubjects} scan(s) succeeded, ` +
+          `${res.groupSummary.length} ROI(s) summarized` +
+          (res.failedSubjects > 0 ? ` (${res.failedSubjects} failed)` : "") +
+          ".",
+      );
+    } catch (err) {
+      if (gen !== voluGen || host.isDisposed()) return;
+      if (err instanceof DOMException && err.name === "AbortError") {
+        host.setStatus("Batch atlas volumetry cancelled.");
+        return;
+      }
+      host.setStatus(`Batch atlas volumetry failed: ${errorMessage(err)}`);
+      void showErrorMessage("Batch Atlas Volumetry Failed", errorMessage(err));
+    } finally {
+      if (voluAbort === ac) voluAbort = undefined;
+      if (!host.isDisposed() && gen === voluGen) {
+        runVoluBtn.disabled = false;
+      }
+    }
+  }
+
+  async function exportVolumetryTsv(): Promise<{ longPath: string; widePath: string } | undefined> {
+    if (!lastVolumetryResult) return undefined;
+    try {
+      const longTsv = formatCohortVolumetryLongTsv(lastVolumetryResult);
+      const wideTsv = formatCohortVolumetryWideTsv(lastVolumetryResult);
+      const longPath = await commitMemoryText("derivatives/cohort_volumetry.tsv", longTsv);
+      const widePath = await commitMemoryText("derivatives/cohort_volumetry_wide.tsv", wideTsv);
+      lastVoluLongTsvPath = longPath;
+      lastVoluWideTsvPath = widePath;
+      await host.app.commands.execute("filebrowser:refresh").catch(() => {});
+      host.setStatus(`Exported cohort volumetry TSVs to /data/${longPath} & /data/${widePath}.`);
+      return { longPath, widePath };
+    } catch (err) {
+      void showErrorMessage("Export Volumetry TSV Failed", errorMessage(err));
+      return undefined;
+    }
+  }
+
+  async function openVolumetryNotebook(): Promise<void> {
+    if (!lastVolumetryResult) return;
+    let longPath = lastVoluLongTsvPath;
+    let widePath = lastVoluWideTsvPath;
+    if (!longPath || !widePath) {
+      const exported = await exportVolumetryTsv();
+      if (!exported) return;
+      longPath = exported.longPath;
+      widePath = exported.widePath;
+    }
+    try {
+      const nbJson = buildCohortVolumetryNotebook({
+        longTsvPath: longPath,
+        wideTsvPath: widePath,
+        atlasPath: lastVolumetryResult.atlasPath,
+        scannedSubjects: lastVolumetryResult.scannedSubjects,
+        roiCount: lastVolumetryResult.groupSummary.length,
+      });
+      const nbPath = await commitMemoryText("derivatives/cohort_volumetry_stats.ipynb", nbJson);
+      await host.app.commands.execute("filebrowser:refresh").catch(() => {});
+      await host.app.commands.execute("docmanager:open", { path: nbPath });
+      host.setStatus(`Opened Cohort Volumetry stats notebook: /data/${nbPath}`);
+    } catch (err) {
+      void showErrorMessage("Create Volumetry Notebook Failed", errorMessage(err));
+    }
+  }
+
+  runVoluBtn.addEventListener("click", () => void runBatchVolumetry());
+  exportVoluBtn.addEventListener("click", () => void exportVolumetryTsv());
+  openVoluNbBtn.addEventListener("click", () => void openVolumetryNotebook());
+
+  // --- Batch EEG Spectral / Bandpower Bar ---
+  const eegBar = document.createElement("div");
+  eegBar.dataset.testid = "nd-cohort-eeg-bar";
+  eegBar.style.cssText =
+    "display:flex;flex-wrap:wrap;align-items:center;gap:6px;padding-top:4px;border-top:1px dashed var(--jp-border-color2);font-size:11px;";
+
+  const eegLabel = document.createElement("span");
+  eegLabel.style.fontWeight = "600";
+  eegLabel.textContent = "Batch EEG Bandpower:";
+
+  const eegChannelsInput = document.createElement("input");
+  eegChannelsInput.type = "text";
+  eegChannelsInput.placeholder = "Channels (optional, e.g. O1,O2,Cz)";
+  eegChannelsInput.setAttribute("aria-label", "Optional comma-separated EEG channels for batch bandpower");
+  eegChannelsInput.dataset.testid = "nd-cohort-eeg-channels";
+  eegChannelsInput.style.cssText = `${INPUT_CSS}min-width:190px;`;
+
+  const runEegBtn = document.createElement("button");
+  runEegBtn.type = "button";
+  runEegBtn.textContent = "Run Batch EEG Bandpower";
+  runEegBtn.dataset.testid = "cohort-run-eeg";
+  runEegBtn.style.cssText = BTN_CSS;
+
+  const exportEegBtn = document.createElement("button");
+  exportEegBtn.type = "button";
+  exportEegBtn.textContent = "Export EEG Bandpower TSV";
+  exportEegBtn.dataset.testid = "cohort-export-eeg";
+  exportEegBtn.style.cssText = BTN_CSS;
+  exportEegBtn.disabled = true;
+
+  const openEegNbBtn = document.createElement("button");
+  openEegNbBtn.type = "button";
+  openEegNbBtn.textContent = "EEG Stats Notebook";
+  openEegNbBtn.dataset.testid = "cohort-eeg-notebook";
+  openEegNbBtn.style.cssText = BTN_CSS;
+  openEegNbBtn.disabled = true;
+
+  eegBar.append(eegLabel, eegChannelsInput, runEegBtn, exportEegBtn, openEegNbBtn);
+
+  function renderBatchEegTable(res: CohortEegBandpowerResult): void {
+    host.tableHost.replaceChildren();
+    if (res.groupSummary.length === 0) {
+      const empty = document.createElement("div");
+      empty.textContent =
+        res.failedRecordings > 0
+          ? `All ${res.failedRecordings} EEG recording(s) failed spectral analysis. Check channel names or export TSV for per-scan errors.`
+          : "No eligible EEG recordings (.edf/.bdf/.vhdr) found under the selected cohort root.";
+      host.tableHost.append(empty);
+      return;
+    }
+    const table = document.createElement("table");
+    table.dataset.testid = "cohort-eeg-table";
+    table.style.cssText = "width:100%;border-collapse:collapse;font-size:11px;";
+    const thead = document.createElement("thead");
+    const hr = document.createElement("tr");
+    for (const col of [
+      "Band / Metric",
+      "Range",
+      "N",
+      "Mean Rel %",
+      "SD Rel %",
+      "Min–Max",
+      "Mean Power (µV²)",
+      "Outliers (|z|>2.5)",
+    ]) {
+      const th = document.createElement("th");
+      th.textContent = col;
+      th.style.cssText = "text-align:left;padding:4px 7px;border-bottom:1px solid var(--jp-border-color1);";
+      hr.append(th);
+    }
+    thead.append(hr);
+    const tbody = document.createElement("tbody");
+    for (const g of res.groupSummary) {
+      const tr = document.createElement("tr");
+      const countCell =
+        g.scanCount !== g.subjectCount ? `${g.subjectCount} (${g.scanCount} scans)` : String(g.subjectCount);
+      const cells = [
+        g.band[0].toUpperCase() + g.band.slice(1),
+        `${g.loHz}–${g.hiHz} Hz`,
+        countCell,
+        `${g.meanRelPct.toFixed(2)}%`,
+        `${g.sdRelPct.toFixed(2)}%`,
+        `${g.minRelPct.toFixed(1)}% – ${g.maxRelPct.toFixed(1)}%`,
+        Number.isFinite(g.meanPowerUv2) ? `${g.meanPowerUv2.toFixed(2)} ± ${g.sdPowerUv2.toFixed(2)}` : "n/a",
+        g.outlierSubjects.length > 0 ? g.outlierSubjects.join(", ") : "none",
+      ];
+      for (const c of cells) {
+        const td = document.createElement("td");
+        td.textContent = c;
+        td.style.cssText = "padding:4px 7px;border-bottom:1px solid var(--jp-border-color2);white-space:nowrap;";
+        tr.append(td);
+      }
+      tbody.append(tr);
+    }
+    if (res.peakAlphaSummary.subjectCount > 0) {
+      const paf = res.peakAlphaSummary;
+      const tr = document.createElement("tr");
+      const countCell =
+        paf.scanCount !== paf.subjectCount ? `${paf.subjectCount} (${paf.scanCount} scans)` : String(paf.subjectCount);
+      const cells = [
+        "Peak Alpha Freq",
+        "8–13 Hz",
+        countCell,
+        `${paf.meanHz.toFixed(2)} Hz`,
+        `${paf.sdHz.toFixed(2)} Hz`,
+        `${paf.minHz.toFixed(2)} – ${paf.maxHz.toFixed(2)} Hz`,
+        "—",
+        paf.outlierSubjects.length > 0 ? paf.outlierSubjects.join(", ") : "none",
+      ];
+      for (const c of cells) {
+        const td = document.createElement("td");
+        td.textContent = c;
+        td.style.cssText = "padding:4px 7px;border-bottom:1px solid var(--jp-border-color2);white-space:nowrap;";
+        tr.append(td);
+      }
+      tbody.append(tr);
+    }
+    table.append(thead, tbody);
+    host.tableHost.append(table);
+  }
+
+  async function runBatchEeg(): Promise<void> {
+    const bridge = getBridge();
+    const root = host.getRoot();
+    const rawChannels = eegChannelsInput.value
+      .split(",")
+      .map((s) => s.trim())
+      .filter((s) => s.length > 0);
+
+    eegAbort?.abort();
+    voluGen++;
+    voluAbort?.abort();
+    voluAbort = undefined;
+    runVoluBtn.disabled = false;
+    const ac = new AbortController();
+    eegAbort = ac;
+    const gen = ++eegGen;
+    runEegBtn.disabled = true;
+    exportEegBtn.disabled = true;
+    openEegNbBtn.disabled = true;
+    host.setStatus(`Running Zero-VM batch EEG Welch bandpower under /data/${root || ""}…`);
+
+    try {
+      const res = await runBatchEegBandpower(
+        {
+          listDir: (dir) => bridge.list(dir),
+          fs: bridge,
+        },
+        {
+          root,
+          suffixFilter: host.getSuffixFilter() || undefined,
+          channels: rawChannels.length > 0 ? rawChannels : undefined,
+          signal: ac.signal,
+          onProgress: (done, total, cur) => {
+            if (gen === eegGen && !host.isDisposed()) {
+              host.setStatus(`Batch EEG bandpower (${done}/${total}): ${cur}`);
+            }
+          },
+        },
+      );
+      if (gen !== eegGen || host.isDisposed()) return;
+      lastEegResult = res;
+      lastEegLongTsvPath = undefined;
+      lastEegWideTsvPath = undefined;
+      exportEegBtn.disabled = res.rows.length === 0;
+      openEegNbBtn.disabled = res.rows.length === 0;
+      renderBatchEegTable(res);
+      host.setStatus(
+        `Batch EEG bandpower complete: ${res.succeededRecordings}/${res.scannedRecordings} recording(s) succeeded, ` +
+          `${res.groupSummary.length} canonical band(s) summarized` +
+          (res.failedRecordings > 0 ? ` (${res.failedRecordings} failed)` : "") +
+          ".",
+      );
+    } catch (err) {
+      if (gen !== eegGen || host.isDisposed()) return;
+      if (err instanceof DOMException && err.name === "AbortError") {
+        host.setStatus("Batch EEG bandpower cancelled.");
+        return;
+      }
+      host.setStatus(`Batch EEG bandpower failed: ${errorMessage(err)}`);
+      void showErrorMessage("Batch EEG Bandpower Failed", errorMessage(err));
+    } finally {
+      if (eegAbort === ac) eegAbort = undefined;
+      if (!host.isDisposed() && gen === eegGen) {
+        runEegBtn.disabled = false;
+      }
+    }
+  }
+
+  async function exportEegTsv(): Promise<{ longPath: string; widePath: string } | undefined> {
+    if (!lastEegResult) return undefined;
+    try {
+      const longTsv = formatCohortEegLongTsv(lastEegResult);
+      const wideTsv = formatCohortEegWideTsv(lastEegResult);
+      const longPath = await commitMemoryText("derivatives/cohort_eeg_bandpower.tsv", longTsv);
+      const widePath = await commitMemoryText("derivatives/cohort_eeg_bandpower_wide.tsv", wideTsv);
+      lastEegLongTsvPath = longPath;
+      lastEegWideTsvPath = widePath;
+      await host.app.commands.execute("filebrowser:refresh").catch(() => {});
+      host.setStatus(`Exported cohort EEG bandpower TSVs to /data/${longPath} & /data/${widePath}.`);
+      return { longPath, widePath };
+    } catch (err) {
+      void showErrorMessage("Export EEG Bandpower TSV Failed", errorMessage(err));
+      return undefined;
+    }
+  }
+
+  async function openEegNotebook(): Promise<void> {
+    if (!lastEegResult) return;
+    let longPath = lastEegLongTsvPath;
+    let widePath = lastEegWideTsvPath;
+    if (!longPath || !widePath) {
+      const exported = await exportEegTsv();
+      if (!exported) return;
+      longPath = exported.longPath;
+      widePath = exported.widePath;
+    }
+    try {
+      const nbJson = buildCohortEegNotebook({
+        longTsvPath: longPath,
+        wideTsvPath: widePath,
+        root: lastEegResult.root,
+        scannedRecordings: lastEegResult.scannedRecordings,
+        succeededRecordings: lastEegResult.succeededRecordings,
+      });
+      const nbPath = await commitMemoryText("derivatives/cohort_eeg_bandpower_stats.ipynb", nbJson);
+      await host.app.commands.execute("filebrowser:refresh").catch(() => {});
+      await host.app.commands.execute("docmanager:open", { path: nbPath });
+      host.setStatus(`Opened Cohort EEG Bandpower stats notebook: /data/${nbPath}`);
+    } catch (err) {
+      void showErrorMessage("Create EEG Bandpower Notebook Failed", errorMessage(err));
+    }
+  }
+
+  runEegBtn.addEventListener("click", () => void runBatchEeg());
+  exportEegBtn.addEventListener("click", () => void exportEegTsv());
+  openEegNbBtn.addEventListener("click", () => void openEegNotebook());
+
+  const cancelActive = () => {
+    voluGen++;
+    voluAbort?.abort();
+    voluAbort = undefined;
+    eegGen++;
+    eegAbort?.abort();
+    eegAbort = undefined;
+    runVoluBtn.disabled = false;
+    runEegBtn.disabled = false;
+  };
+
+  return {
+    volumetryBar,
+    eegBar,
+    cancelActive,
+    dispose: cancelActive,
+  };
+}

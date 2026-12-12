@@ -27,22 +27,14 @@ REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 DIST_DIR = REPO_ROOT / "dist"
 
 try:
-    from scripts.cvmfs_mirrors import (
-        CVMFS_MIRROR_HOSTS as _CVMFS_MIRROR_HOSTS,
-        CVMFS_REPO_PATH_PREFIX as _CVMFS_REPO_PATH_PREFIX,
-        is_benign_cvmfs_mirror_5xx,
-    )
+    from scripts.cvmfs_mirrors import is_benign_cvmfs_mirror_5xx
 except ImportError:
     import sys as _sys
 
     _scripts_dir = str(Path(__file__).resolve().parent.parent)
     if _scripts_dir not in _sys.path:
         _sys.path.insert(0, _scripts_dir)
-    from cvmfs_mirrors import (
-        CVMFS_MIRROR_HOSTS as _CVMFS_MIRROR_HOSTS,
-        CVMFS_REPO_PATH_PREFIX as _CVMFS_REPO_PATH_PREFIX,
-        is_benign_cvmfs_mirror_5xx,
-    )
+    from cvmfs_mirrors import is_benign_cvmfs_mirror_5xx
 
 
 def should_ignore_console_error(text: str, url_str: str, *, skip_vm: bool) -> bool:
