@@ -17,13 +17,14 @@ import asyncio
 import inspect
 import json
 import os
+import re
 import sys
 import threading
 import time
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import TypeVar
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urlsplit
 
 from playwright.async_api import Frame, Page, TimeoutError as PlaywrightTimeoutError, async_playwright
 
@@ -36,6 +37,33 @@ from scripts.e2e.harness import start_dist_server  # noqa: E402
 OVERALL_BUDGET_S = 480.0
 TEARDOWN_TIMEOUT_S = 15.0
 T = TypeVar("T")
+
+_HTTP_5XX_RE = re.compile(r"\bstatus of 5\d\d\b", re.IGNORECASE)
+# Exact configured Neurodesk CVMFS Stratum-1 mirror hostnames (kept in 1:1 parity with `src/repository.ts`).
+_CVMFS_MIRROR_HOSTS = frozenset({
+    "s1brisbane-cvmfs.openhtc.io",
+    "s1perth-cvmfs.openhtc.io",
+    "s1fnal-cvmfs.openhtc.io",
+    "s1bnl-cvmfs.openhtc.io",
+    "s1nikhef-cvmfs.openhtc.io",
+    "s1ral-cvmfs.openhtc.io",
+})
+_CVMFS_REPO_PATH_PREFIX = "/cvmfs/neurodesk.ardc.edu.au/"
+
+
+def is_benign_console_error(text: str, url: str) -> bool:
+    """Returns True only for transient HTTP 5xx responses (e.g. Cloudflare 521) from one of
+    the configured HTTPS CVMFS Stratum-1 mirror origins under `/cvmfs/neurodesk.ardc.edu.au/`
+    when multi-mirror failover succeeds.
+    Never suppresses loopback, non-mirror, non-repository-path, JS exception, or HTTP 4xx errors.
+    """
+    if not _HTTP_5XX_RE.search(text) or not url:
+        return False
+    parsed = urlsplit(url)
+    if parsed.scheme != "https" or parsed.port is not None:
+        return False
+    host = (parsed.hostname or "").lower()
+    return host in _CVMFS_MIRROR_HOSTS and parsed.path.startswith(_CVMFS_REPO_PATH_PREFIX)
 
 
 def _log(t0: float, msg: str) -> None:
@@ -239,7 +267,21 @@ async def run_smoke_async(
                 setup_dl,
                 "creating browser context",
             )
-            context.on("console", lambda msg: console_errors.append(msg.text) if msg.type == "error" else None)
+            def _on_console(msg) -> None:
+                if msg.type != "error":
+                    return
+                text = msg.text
+                loc_url = ""
+                try:
+                    loc_url = (msg.location or {}).get("url") or ""
+                except Exception:
+                    loc_url = ""
+                if is_benign_console_error(text, loc_url):
+                    log(f"Ignoring transient CVMFS mirror failover console error: {text} ({loc_url})")
+                    return
+                console_errors.append(f"{text} ({loc_url})" if loc_url else text)
+
+            context.on("console", _on_console)
             context.on("weberror", lambda err: page_errors.append(str(err.error)))
             page = await _run_bounded(context.new_page(), setup_dl, "opening page")
 

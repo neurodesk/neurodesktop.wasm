@@ -913,6 +913,7 @@ import importlib.util, json, sys, types
 pw = types.ModuleType("playwright")
 pw.__path__ = []
 pw_async = types.ModuleType("playwright.async_api")
+pw_async.Frame = object
 pw_async.Page = object
 pw_async.TimeoutError = TimeoutError
 pw_async.async_playwright = lambda: None
@@ -954,6 +955,22 @@ print(json.dumps(cases))
   assert.equal(cases.mirror_wrong_path_503, false);
   assert.equal(cases.random_ext_500, false);
   assert.equal(cases.js_typeerror, false);
+
+  // Verify smoke-jupyter-kernel.py enforces the exact same strict CVMFS Stratum-1 5xx mirror filter
+  const kernelSmokePath = resolve(process.cwd(), "scripts", "smoke-jupyter-kernel.py");
+  const rawK = execFileSync("python3", ["-c", pyCode, kernelSmokePath], { encoding: "utf8", timeout: 10_000 });
+  const casesK = JSON.parse(rawK) as Record<string, boolean>;
+  assert.equal(casesK.cvmfs_521_openhtc, true);
+  assert.equal(casesK.cvmfs_503_brisbane, true);
+  assert.equal(casesK.desktop_img_404, false);
+  assert.equal(casesK.local_500, false);
+  assert.equal(casesK.local_404, false);
+  assert.equal(casesK.cvmfs_404, false);
+  assert.equal(casesK.ardc_app_503, false);
+  assert.equal(casesK.other_host_cvmfs_503, false);
+  assert.equal(casesK.mirror_wrong_path_503, false);
+  assert.equal(casesK.random_ext_500, false);
+  assert.equal(casesK.js_typeerror, false);
 });
 
 // ============================================================================
