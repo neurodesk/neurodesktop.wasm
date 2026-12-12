@@ -907,6 +907,7 @@ export function createRegQcSection(deps: RegQcSectionDeps) {
     computeAtlasVolumetry: volumetrySection.computeAtlasVolumetry,
     saveAtlasVolumetryTsv: volumetrySection.saveAtlasVolumetryTsv,
     runVolumeMath: volumeMathSection.runVolumeMath,
+    resetVolumeMath: volumeMathSection.reset,
     syncControls: syncUi,
     resetForSceneChange: (opts?: { skipVolumeMath?: boolean }) => {
       const wasMasked = mode === "wipe" || mode === "checkerboard";

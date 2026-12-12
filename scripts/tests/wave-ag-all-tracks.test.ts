@@ -1213,7 +1213,15 @@ test("Wave AG Round 5: unrelated delayed overlay attachment cancels in-flight Vo
 
     let mathSection: ReturnType<typeof createVolumeMathSection> | undefined;
     const writtenPaths: string[] = [];
-    let releaseUnique: (() => void) | undefined;
+    const uniqueGate = {
+      release: undefined as (() => void) | undefined,
+      reset() {
+        this.release = undefined;
+      },
+      fire() {
+        this.release?.();
+      },
+    };
     let blockUnique = false;
 
     const layerControls = createLayerControls({
@@ -1250,7 +1258,7 @@ test("Wave AG Round 5: unrelated delayed overlay attachment cancels in-flight Vo
         uniquePath: async (dir, name) => {
           if (blockUnique) {
             await new Promise<void>((r) => {
-              releaseUnique = r;
+              uniqueGate.release = r;
             });
           }
           return `${dir}/${name}`;
@@ -1272,24 +1280,48 @@ test("Wave AG Round 5: unrelated delayed overlay attachment cancels in-flight Vo
     // 1) Delayed unrelated overlay (e.g. Quick Op / Cluster Mask) attaches while Volume Math awaits uniquePath
     blockUnique = true;
     const mathPromise = mathSection.runVolumeMath({ op: "binarize", minThreshold: 60, addAsOverlay: true });
-    // Wait until mathPromise reaches uniquePath
-    for (let i = 0; i < 20 && !releaseUnique; i++) {
+    for (let i = 0; i < 20 && !uniqueGate.release; i++) {
       await new Promise((r) => setTimeout(r, 5));
     }
-    assert.ok(releaseUnique, "Expected math run to pause inside uniquePath");
+    assert.ok(uniqueGate.release, "Expected math run to pause inside uniquePath");
     // Unrelated overlay finishes and attaches through layerControls.addOverlay (no skipMathReset)
     await layerControls.addOverlay({ path: "derivatives/quickop_otsu.nii.gz" });
-    releaseUnique!();
+    uniqueGate.fire();
     await assert.rejects(mathPromise, (err: unknown) => err instanceof DOMException && err.name === "AbortError");
     assert.deepEqual(writtenPaths, [], "Cancelled math run must NOT write output after unrelated overlay attaches");
     assert.equal(volumes.length, 2, "Only background + unrelated overlay should be present");
 
-    // 2) Undisturbed Volume Math run attaches its OWN preview overlay (`skipMathReset: true`) without cancelling itself
+    // 2) Same-turn microtask race: NiiVue pushes an unrelated overlay onto nv.volumes BEFORE
+    //    onOverlayAttached fires while uniquePath resolves in the same turn.
+    uniqueGate.reset();
+    blockUnique = true;
+    const racePromise = mathSection.runVolumeMath({ op: "binarize", minThreshold: 60, addAsOverlay: true });
+    for (let i = 0; i < 20 && !uniqueGate.release; i++) {
+      await new Promise((r) => setTimeout(r, 5));
+    }
+    assert.ok(uniqueGate.release, "Expected second math run to pause inside uniquePath");
+    // Simulate nv.addVolumeFromUrl mutating nv.volumes synchronously BEFORE onOverlayAttached runs:
+    volumes.push({ id: "ov-same-turn", name: "cluster_mask.nii.gz" });
+    uniqueGate.fire();
+    await assert.rejects(racePromise, (err: unknown) => err instanceof DOMException && err.name === "AbortError");
+    assert.deepEqual(
+      writtenPaths,
+      [],
+      "Same-turn overlay mutation must abort Volume Math BEFORE calling writer",
+    );
+    assert.equal(volumes.length, 3);
+
+    // 3) Undisturbed Volume Math run attaches its OWN preview overlay (`skipMathReset: true`) without cancelling itself
     blockUnique = false;
     const okRes = await mathSection.runVolumeMath({ op: "binarize", minThreshold: 60, addAsOverlay: true });
     assert.equal(okRes.addedAsOverlay, true);
     assert.equal(writtenPaths.length, 1);
-    assert.equal(volumes.length, 3);
+    assert.equal(volumes.length, 4);
+
+    // 4) Verify view.ts wires onOverlayAttached to resetVolumeMath() (not resetForSceneChange())
+    //    and routes cluster previews through layerControls.addOverlay so active RegQC modes survive.
+    const viewTs = readFileSync(resolve(process.cwd(), "src", "niivue", "view.ts"), "utf8");
+    assert.match(viewTs, /onOverlayAttached:\s*\(opts\)\s*=>\s*\{[\s\S]*?regQcSection\.resetVolumeMath\(\)/);
   } finally {
     miniDom.restore();
   }

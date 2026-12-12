@@ -241,6 +241,10 @@ export function createVolumeMathSection(deps: VolumeMathSectionDeps) {
 
     const bg = nv.volumes[0] as unknown as NiiVueVolumeLike & { id: string; name?: string };
     const sourceBgId = bg.id;
+    const initialVolumeIds = nv.volumes.map((v) => v.id);
+    const hasSceneVolumesChanged = (): boolean =>
+      nv.volumes.length !== initialVolumeIds.length ||
+      initialVolumeIds.some((id, idx) => nv.volumes[idx]?.id !== id);
     const bgFrame = backgroundFrame4D(nv);
     const ovIdx = deps.targetOverlayIndex();
     const ov = isDual && ovIdx >= 1 ? (nv.volumes[ovIdx] as unknown as NiiVueVolumeLike & { id: string; name?: string }) : undefined;
@@ -310,7 +314,8 @@ export function createVolumeMathSection(deps: VolumeMathSectionDeps) {
         controller.signal.aborted ||
         state.disposed ||
         seq !== runSeq ||
-        nv.volumes[0]?.id !== sourceBgId
+        nv.volumes[0]?.id !== sourceBgId ||
+        hasSceneVolumesChanged()
       ) {
         throw new DOMException("Volume math cancelled.", "AbortError");
       }
@@ -323,7 +328,8 @@ export function createVolumeMathSection(deps: VolumeMathSectionDeps) {
         state.ready &&
         seq === runSeq &&
         !controller.signal.aborted &&
-        nv.volumes[0]?.id === sourceBgId
+        nv.volumes[0]?.id === sourceBgId &&
+        !hasSceneVolumesChanged()
       ) {
         addedAsOverlay = await deps.addOverlay(
           {
