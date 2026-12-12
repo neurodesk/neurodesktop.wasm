@@ -217,9 +217,58 @@ def main() -> int:
             )
             assert sw_cache_check["hasKeep"] is True, "Unrelated cache must be preserved"
 
+            # Wave AF: Verify true air-gapped offline JupyterLite reload under GitHub Pages subpath!
+            # 1. Precache all JupyterLite shell assets via the real bridge + precache-manifest.json
+            #    (verifying exact byte lengths + SHA-256 digests into a versioned generation cache).
+            page.wait_for_function(
+                "() => Boolean(window.__neurodesk && typeof window.__neurodesk.cacheJupyterShell === 'function')",
+                timeout=30_000,
+            )
+            precache_res = page.evaluate("async () => await window.__neurodesk.cacheJupyterShell()")
+            cached_files = precache_res["cachedFiles"]
+            assert cached_files >= 600, f"Expected >= 600 precached JupyterLite files, got {precache_res}"
+            app_shell_check = next(
+                (c for c in precache_res["report"]["checks"] if c["id"] == "app-shell"),
+                None,
+            )
+            assert app_shell_check and app_shell_check["status"] == "ready", (
+                f"Expected app-shell READY after precache, got {app_shell_check}"
+            )
+
+            # 2. Clear Chromium's HTTP cache so nothing can survive outside CacheStorage,
+            #    disconnect the browser context offline, and reload `/neurodesktop.wasm/jupyter.html`.
+            offline_page_errors: list[str] = []
+            page.on("pageerror", lambda exc: offline_page_errors.append(str(exc)))
+            cdp = context.new_cdp_session(page)
+            cdp.send("Network.clearBrowserCache")
+            context.set_offline(True)
+
+            page.reload(wait_until="domcontentloaded", timeout=30_000)
+            page.wait_for_function("() => window.crossOriginIsolated === true", timeout=20_000)
+            page.wait_for_function(
+                """() => {
+                    const f = document.querySelector("iframe");
+                    if (!f || !f.contentWindow) return false;
+                    try {
+                        return f.contentWindow.location.pathname.includes("/jupyter/lab/") &&
+                               f.contentWindow.crossOriginIsolated === true;
+                    } catch {
+                        return false;
+                    }
+                }""",
+                timeout=30_000,
+            )
+            offline_lab = page.frame_locator("iframe").first
+            offline_lab.locator("#main.jp-LabShell, .jp-LabShell").first.wait_for(
+                state="visible",
+                timeout=45_000,
+            )
+            assert not offline_page_errors, f"Unexpected pageerror(s) during offline JupyterLite reload: {offline_page_errors}"
+
             print(
-                f"PASS: subpath isolation + hashed-asset SW cache verified ({shell_state['pathname']} navs={len(nav_urls)}, "
-                f"cached_assets={len(keys)}, cached_worker_COI=True, html_fallback_uncached=True)"
+                f"PASS: subpath isolation + hashed-asset SW cache + air-gapped offline JupyterLite reload verified "
+                f"({shell_state['pathname']} navs={len(nav_urls)}, cached_assets={len(keys)}, "
+                f"jupyter_precached={cached_files}, offline_lab_boot=True, offline_COI=True)"
             )
             browser.close()
     finally:

@@ -722,7 +722,9 @@ function writeJupyterPrecacheManifest() {
     "jupyter-mcp-manager",
   ];
   const includedTopFiles = [
+    "index.html",
     "jupyter-lite.json",
+    "jupyter-lite.ipynb",
     "overrides.json",
     "config-utils.js",
     "bootstrap.js",
@@ -730,11 +732,13 @@ function writeJupyterPrecacheManifest() {
     "icon-120x120.png",
     "icon-512x512.png",
   ];
+  const allowedIpynbPaths = new Set(["jupyter-lite.ipynb", "lab/jupyter-lite.ipynb"]);
   const files = [];
   const addFile = (absPath) => {
     const rel = relative(outDir, absPath).split("\\").join("/");
     if (!rel || rel.startsWith(".") || rel.endsWith(".map") || rel === "precache-manifest.json") return;
-    if (rel.endsWith(".ipynb") || rel.endsWith("/package.json") && !rel.startsWith("extensions/")) return;
+    if (rel.endsWith(".ipynb") && !allowedIpynbPaths.has(rel)) return;
+    if (rel.endsWith("/package.json") && !rel.startsWith("extensions/")) return;
     const raw = readFileSync(absPath);
     files.push({
       path: rel,
@@ -761,8 +765,18 @@ function writeJupyterPrecacheManifest() {
     walk(join(outDir, dirName));
   }
   files.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
-  if (!files.some((f) => f.path === "lab/index.html") || !files.some((f) => f.path === "jupyter-lite.json")) {
-    throw new Error("Precache manifest is missing required JupyterLite entrypoints (lab/index.html or jupyter-lite.json).");
+  const requiredBootFiles = [
+    "index.html",
+    "lab/index.html",
+    "jupyter-lite.json",
+    "overrides.json",
+    "config-utils.js",
+    "bootstrap.js",
+  ];
+  const filePathSet = new Set(files.map((f) => f.path));
+  const missingBootFiles = requiredBootFiles.filter((p) => !filePathSet.has(p));
+  if (missingBootFiles.length > 0) {
+    throw new Error(`Precache manifest is missing required JupyterLite boot files: ${missingBootFiles.join(", ")}`);
   }
   const versionHash = createHash("sha256");
   let totalBytes = 0;

@@ -1,6 +1,6 @@
 import type { Workspace } from "../app/files.ts";
 import type { LocalMountsLike } from "../storage/local-mount-types.ts";
-import { outputPathFor } from "../storage/mount-paths.ts";
+import { memoryOutputPathFor, outputPathFor } from "../storage/mount-paths.ts";
 import type {
   BridgeCappedMemoryReadResult,
   BridgeCopyToWorkspacePlan,
@@ -33,6 +33,7 @@ export interface WorkspaceBridgeSlice {
   blob(path: string): Promise<Blob>;
   isReadOnly(path: string): boolean;
   outputPathFor(wantedPath: string): { path: string; redirected: boolean; mountName?: string };
+  memoryOutputPathFor(wantedPath: string): { path: string; redirected: boolean; mountName?: string };
   write(path: string, bytes: Uint8Array): Promise<void>;
   writeIfAbsent(path: string, bytes: Uint8Array): Promise<boolean>;
   mkdir(path: string): Promise<void>;
@@ -170,6 +171,10 @@ export function createWorkspaceBridge(options: {
 
     outputPathFor(wantedPath: string) {
       return outputPathFor(workspace, wantedPath);
+    },
+
+    memoryOutputPathFor(wantedPath: string) {
+      return memoryOutputPathFor(workspace, wantedPath);
     },
 
     async write(path: string, bytes: Uint8Array): Promise<void> {

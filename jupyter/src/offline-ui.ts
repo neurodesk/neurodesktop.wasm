@@ -163,11 +163,11 @@ function renderReportBody(
           const pill = document.createElement("span");
           pill.dataset.testid = `jupyter-offline-model-${short}`;
           pill.dataset.cached = String(isCached);
-          pill.title = `${modelId} (${ctxK}K ctx · WebGPU ${dtypes?.webgpu ?? "q4f16"} / WASM ${dtypes?.wasm ?? "q4"})`;
+          pill.title = `${modelId} (${ctxK}K ctx · WebGPU ${dtypes?.webgpu ?? "q4f16"} / WASM ${dtypes?.wasm ?? "q4"} · ${isCached ? "ONNX weights cached; Transformers.js/ORT runtime loads on demand" : "weights not cached"})`;
           pill.style.cssText = isCached
             ? "font-size:10px;padding:1px 6px;border-radius:999px;border:1px solid #2e7d32;color:#2e7d32;background:rgba(46,125,50,0.08);"
             : "font-size:10px;padding:1px 6px;border-radius:999px;border:1px solid var(--jp-border-color2);color:var(--jp-ui-font-color2);";
-          pill.textContent = `${isCached ? "✓" : "○"} ${short} (${ctxK}K)`;
+          pill.textContent = `${isCached ? "✓" : "○"} ${short} (${ctxK}K${isCached ? " · weights" : ""})`;
           modelList.append(pill);
         }
       };

@@ -21,7 +21,12 @@ import {
   type LoadedLabelAtlas,
   type Mat4,
 } from "./atlas.ts";
-import { decodeNifti1Volume, gunzipNiftiIfNeeded, MAX_NIFTI1_VOXELS } from "./nifti1-io.ts";
+import {
+  computeAffineVoxelVolumeMm3,
+  decodeNifti1Volume,
+  gunzipNiftiIfNeeded,
+  MAX_NIFTI1_VOXELS,
+} from "./nifti1-io.ts";
 
 export const MAX_VOLUMETRY_LABELS = 2048;
 const MAX_EXACT_MEDIAN_VOXELS = 12_000_000;
@@ -183,7 +188,10 @@ export function computeMultiLabelVolumetry(options: {
   const dx = Math.abs(vol.hdr.pixDims?.[1] || 1) * unitScale;
   const dy = Math.abs(vol.hdr.pixDims?.[2] || 1) * unitScale;
   const dz = Math.abs(vol.hdr.pixDims?.[3] || 1) * unitScale;
-  const voxelVolumeMm3 = dx * dy * dz;
+  const voxelVolumeMm3 =
+    bgCode > 0 && bgAffineMm
+      ? computeAffineVoxelVolumeMm3(bgAffineMm, [dx, dy, dz])
+      : dx * dy * dz;
 
   // Compose bg-voxel -> atlas-voxel 3x4 matrix when resampling across world mm space.
   let v2a00 = 0, v2a01 = 0, v2a02 = 0, v2a03 = 0;

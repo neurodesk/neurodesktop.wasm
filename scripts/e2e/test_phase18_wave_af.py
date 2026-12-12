@@ -4,14 +4,19 @@ Share Workshop Link Builder in Containers & JupyterLite, and Multi-Model Local A
 
 from __future__ import annotations
 
+import functools
 import gzip
+import http.server
+import pathlib
+import socketserver
 import struct
+import threading
+import time
 
 from .harness import (
     SmokeSession,
     close_context_safely,
     wait_for_jupyter_frame,
-    wait_for_niivue_frames,
     wire_aux_context,
     write_workspace_bytes,
 )
@@ -106,9 +111,23 @@ def test_43_wave_af_offline_volumetry_math_workshop_links(smoke: SmokeSession) -
     # 3. Open NiiVue on af_t1.nii.gz, add af_atlas_dseg.nii.gz overlay, run Atlas Volumetry UI + Save Volumetry TSV
     lab.locator(".jp-DirListing-item", has_text="af_t1.nii.gz").first.wait_for(state="visible", timeout=15000)
     lab.locator(".jp-DirListing-item", has_text="af_t1.nii.gz").first.dblclick()
-    nv_frames = wait_for_niivue_frames(page, 1, timeout_s=30.0)
-    nv = nv_frames[-1]
-    nv.wait_for_function("() => window.ndViewer && window.ndViewer.state().ready === true", timeout=30000)
+    nv = None
+    nv_deadline = time.monotonic() + 30.0
+    while time.monotonic() < nv_deadline:
+        for frame in page.frames:
+            if "niivue.html" not in (frame.url or ""):
+                continue
+            try:
+                st = frame.evaluate("() => window.ndViewer ? window.ndViewer.state() : null")
+                if st and st.get("ready") and st.get("backgroundPath") == "af_t1.nii.gz":
+                    nv = frame
+                    break
+            except Exception:
+                pass
+        if nv is not None:
+            break
+        page.wait_for_timeout(250)
+    assert nv is not None, "Timed out waiting for NiiVue viewer frame for af_t1.nii.gz"
     nv.evaluate('() => window.ndViewer.addOverlay({ path: "af_atlas_dseg.nii.gz", colormap: "hot", opacity: 0.5 })')
     nv.locator('[data-testid="nv-volumetry"]').wait_for(state="visible", timeout=15000)
     nv.locator('[data-testid="nv-volumetry"]').click()
@@ -117,17 +136,34 @@ def test_43_wave_af_offline_volumetry_math_workshop_links(smoke: SmokeSession) -
     assert "2 label(s)" in panel_text, f"Expected 2 labels in volumetry panel, got: {panel_text!r}"
 
     nv.locator('[data-testid="nv-volumetry-export"]').click()
-    page.wait_for_function(
-        """async () => {
-            try {
-                const st = await window.__neurodesk.stat("af_t1_volumetry.tsv");
-                return Boolean(st && !st.dir && st.size > 40);
-            } catch {
-                return false;
-            }
-        }""",
-        timeout=15000,
-    )
+    # Poll synchronously via Python + page.evaluate (wait_for_function does not await async predicates).
+    tsv_path = "derivatives/af_t1_volumetry.tsv"
+    deadline = time.monotonic() + 15.0
+    tsv_text = ""
+    while time.monotonic() < deadline:
+        probe = page.evaluate(
+            """async (p) => {
+                try {
+                    const st = await window.__neurodesk.stat(p);
+                    if (!st || st.dir || !(st.size > 40)) return null;
+                    const raw = await window.__neurodesk.read(p);
+                    return new TextDecoder().decode(raw);
+                } catch {
+                    return null;
+                }
+            }""",
+            tsv_path,
+        )
+        if probe:
+            tsv_text = probe
+            break
+        time.sleep(0.25)
+    assert tsv_text, f"Expected exported volumetry TSV at /data/{tsv_path}"
+    assert (
+        "label_id\tlabel_name\tvoxel_count\tvolume_mm3" in tsv_text
+        and "\t27\t216\t" in tsv_text
+        and "\t8\t64\t" in tsv_text
+    ), f"Unexpected exported volumetry TSV content: {tsv_text!r}"
 
     # 4. Open Offline Readiness dialog -> verify Multi-Model Local AI Manager + Cache JupyterLite Shell
     lab.locator("#jp-top-panel").first.click()
@@ -142,7 +178,7 @@ def test_43_wave_af_offline_volumetry_math_workshop_links(smoke: SmokeSession) -
     lab.locator('[data-testid="jupyter-offline-model-SmolLM2-360M-Instruct"]').wait_for(state="visible", timeout=10000)
     lab.locator('[data-testid="jupyter-offline-model-SmolLM2-135M-Instruct"]').wait_for(state="visible", timeout=10000)
 
-    # Cache JupyterLite Shell -> verifies real precache-manifest.json download into CacheStorage!
+    # Cache JupyterLite Shell -> verifies real precache-manifest.json download into atomic generation cache!
     lab.locator('[data-testid="jupyter-offline-cache-shell"]').click()
     lab.locator('[data-testid="jupyter-offline-app-shell"]', has_text="JupyterLite shell verified").wait_for(
         state="visible",
@@ -150,16 +186,92 @@ def test_43_wave_af_offline_volumetry_math_workshop_links(smoke: SmokeSession) -
     )
     app_shell_text = lab.locator('[data-testid="jupyter-offline-app-shell"]').text_content() or ""
     assert "JupyterLite shell verified" in app_shell_text, f"Expected verified shell text, got: {app_shell_text!r}"
-    cached_count = page.evaluate(
+    cache_info = page.evaluate(
         """async () => {
-            const c = await caches.open("neurodesk-jupyter-shell-v1");
-            return (await c.keys()).length;
+            const ptrCache = await caches.open("neurodesk-jupyter-shell-active-v1");
+            const ptrUrl = new URL("./jupyter/precache-active.json", location.href).href;
+            const ptrResp = await ptrCache.match(ptrUrl);
+            if (!ptrResp) return { count: 0, hasIndex: false, hasLabIndex: false, cacheName: null };
+            const ptr = await ptrResp.json();
+            const c = await caches.open(ptr.cacheName);
+            const urls = (await c.keys()).map((r) => new URL(r.url).pathname);
+            return {
+                count: urls.length,
+                cacheName: ptr.cacheName,
+                hasIndex: urls.some((u) => u.endsWith("/jupyter/index.html")),
+                hasLabIndex: urls.some((u) => u.endsWith("/jupyter/lab/index.html")),
+            };
         }"""
     )
-    assert cached_count >= 500, f"Expected >=500 precached JupyterLite files in CacheStorage, got {cached_count}"
+    assert cache_info["count"] >= 600, f"Expected >=600 precached JupyterLite files in active gen cache, got {cache_info}"
+    assert cache_info["hasIndex"] and cache_info["hasLabIndex"], (
+        f"Active JupyterLite precache generation must include index.html & lab/index.html: {cache_info}"
+    )
 
     # Close offline dialog cleanly
     lab.locator(".jp-Dialog-button", has_text="Close").first.click()
+
+    # 4b. Verify REAL air-gapped offline reload in an isolated BrowserContext against a
+    #     cacheable static server (no `Cache-Control: no-store`, no COOP/COEP headers — exact
+    #     GitHub Pages model): isolation.js takes control, caches jupyter.html + Vite assets,
+    #     caches all 631 JupyterLite files, clears Chromium HTTP cache, shuts down server +
+    #     severs network (`set_offline(True)`), reloads jupyter.html, and boots `.jp-LabShell`!
+    dist_dir = pathlib.Path(__file__).resolve().parents[2] / "dist"
+
+    class _QuietHandler(http.server.SimpleHTTPRequestHandler):
+        def log_message(self, format: str, *args) -> None:
+            pass
+
+    class _ThreadedServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
+        daemon_threads = True
+        allow_reuse_address = True
+
+    off_server = _ThreadedServer(("127.0.0.1", 0), functools.partial(_QuietHandler, directory=str(dist_dir)))
+    off_port = off_server.server_address[1]
+    threading.Thread(target=off_server.serve_forever, daemon=True).start()
+    ctx_off = wire_aux_context(smoke, viewport={"width": 1280, "height": 800})
+    server_stopped = False
+    try:
+        page_off = ctx_off.new_page()
+        off_errors: list[str] = []
+        page_off.on("pageerror", lambda exc: off_errors.append(str(exc)))
+        page_off.goto(f"http://127.0.0.1:{off_port}/jupyter.html", wait_until="domcontentloaded", timeout=30000)
+        # Wait for isolation.js to register, reload once, and achieve crossOriginIsolated + bridge ready.
+        page_off.wait_for_function(
+            "() => Boolean(window.crossOriginIsolated && navigator.serviceWorker.controller && window.__neurodesk && window.__neurodesk.cacheJupyterShell)",
+            timeout=30000,
+        )
+        wait_for_jupyter_frame(page_off, timeout_s=45.0).locator(".jp-LabShell").first.wait_for(
+            state="visible",
+            timeout=45000,
+        )
+        precache_res = page_off.evaluate("async () => await window.__neurodesk.cacheJupyterShell()")
+        assert precache_res["cachedFiles"] >= 600, f"Expected >=600 precached files, got {precache_res}"
+        app_check = next((c for c in precache_res["report"]["checks"] if c["id"] == "app-shell"), None)
+        assert app_check and app_check["status"] == "ready", f"Expected app-shell READY, got {app_check}"
+
+        # Clear Chromium HTTP cache, shut down the HTTP server, and set the context offline.
+        cdp = ctx_off.new_cdp_session(page_off)
+        cdp.send("Network.clearBrowserCache")
+        off_server.shutdown()
+        off_server.server_close()
+        server_stopped = True
+        ctx_off.set_offline(True)
+        off_errors.clear()
+
+        page_off.reload(wait_until="domcontentloaded", timeout=30000)
+        page_off.wait_for_function("() => window.crossOriginIsolated === true", timeout=20000)
+        off_lab = wait_for_jupyter_frame(page_off, timeout_s=30.0)
+        off_lab.locator("#main.jp-LabShell, .jp-LabShell").first.wait_for(
+            state="visible",
+            timeout=45000,
+        )
+        assert not off_errors, f"Unexpected pageerror(s) during air-gapped offline reload: {off_errors}"
+    finally:
+        close_context_safely(ctx_off)
+        if not server_stopped:
+            off_server.shutdown()
+            off_server.server_close()
 
     # 5. Containers Storage Panel -> Share Workshop Link Builder modal
     base_url = smoke.url.rsplit("/", 1)[0]

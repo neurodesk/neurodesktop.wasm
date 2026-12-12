@@ -67,18 +67,25 @@ SAMPLE_CANVAS_JS = """([rx, ry, rw, rh]) => {
 
 
 _HTTP_5XX_RE = re.compile(r"\bstatus of 5\d\d\b", re.IGNORECASE)
-_CVMFS_MIRROR_HOST_RE = re.compile(
-    r"(?:^|\.)(?:openhtc\.io|cvmfs-s1[^.]*\.[a-z0-9.-]+|cern\.ch|gridpp\.rl\.ac\.uk|ardc\.edu\.au)$",
-    re.IGNORECASE,
-)
+# Exact configured Neurodesk CVMFS Stratum-1 mirror hostnames (kept in 1:1 parity with `src/repository.ts`).
+_CVMFS_MIRROR_HOSTS = frozenset({
+    "s1brisbane-cvmfs.openhtc.io",
+    "s1perth-cvmfs.openhtc.io",
+    "s1fnal-cvmfs.openhtc.io",
+    "s1bnl-cvmfs.openhtc.io",
+    "s1nikhef-cvmfs.openhtc.io",
+    "s1ral-cvmfs.openhtc.io",
+})
+_CVMFS_REPO_PATH_PREFIX = "/cvmfs/neurodesk.ardc.edu.au/"
 
 
 def is_benign_console_error(text: str, url: str) -> bool:
     """Returns True only for known benign console.error noise during live-VM smoke tests:
     1. Optional local desktop boot image 404 probes when running `containers.html`.
-    2. Transient HTTP 5xx responses (e.g. Cloudflare 521) from a single external HTTPS
-       CVMFS Stratum-1 mirror when multi-mirror failover succeeds.
-    Never suppresses same-origin/loopback errors, JS exceptions, or HTTP 4xx errors.
+    2. Transient HTTP 5xx responses (e.g. Cloudflare 521) from one of the configured
+       HTTPS CVMFS Stratum-1 mirror origins under `/cvmfs/neurodesk.ardc.edu.au/` when
+       multi-mirror failover succeeds.
+    Never suppresses loopback, non-mirror, non-repository-path, JS exception, or HTTP 4xx errors.
     """
     if "404" in text and (
         "/images/desktop-boot.json" in url or "/images/neurodesktop.erofs" in url
@@ -87,12 +94,10 @@ def is_benign_console_error(text: str, url: str) -> bool:
     if not _HTTP_5XX_RE.search(text) or not url:
         return False
     parsed = urllib.parse.urlsplit(url)
-    if parsed.scheme != "https":
+    if parsed.scheme != "https" or parsed.port is not None:
         return False
     host = (parsed.hostname or "").lower()
-    if not host or host in ("127.0.0.1", "localhost", "::1"):
-        return False
-    return bool("/cvmfs/" in parsed.path or _CVMFS_MIRROR_HOST_RE.search(host))
+    return host in _CVMFS_MIRROR_HOSTS and parsed.path.startswith(_CVMFS_REPO_PATH_PREFIX)
 
 
 def _compare_canvas_samples(before: list[int], after: list[int]) -> tuple[int, float]:

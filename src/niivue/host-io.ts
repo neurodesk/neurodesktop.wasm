@@ -9,6 +9,8 @@ export interface NiivueHostIO {
   commitMemoryFile?: (path: string, bytes: Uint8Array) => Promise<void>;
   uniquePath?: (dir: string, name: string) => Promise<string>;
   outputPathFor?: (wantedPath: string) => { path: string; redirected: boolean; mountName?: string };
+  /** Maps any mounted path (both read-only and writable mounts) into non-mounted in-memory `derivatives/<mount>/...`. */
+  memoryOutputPathFor?: (wantedPath: string) => { path: string; redirected: boolean; mountName?: string };
   listFiles?: (dir: string) => Promise<{ name: string; path: string; dir: boolean }[]>;
   runNiimathQuickOp?: (
     srcPath: string,

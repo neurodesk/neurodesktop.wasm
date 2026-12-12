@@ -20,6 +20,7 @@ interface BridgeLike extends Partial<CrosshairSyncBus> {
   mkdir?(path: string): Promise<void>;
   unique?(dir: string, name: string): Promise<string>;
   outputPathFor?(wantedPath: string): { path: string; redirected: boolean; mountName?: string };
+  memoryOutputPathFor?(wantedPath: string): { path: string; redirected: boolean; mountName?: string };
   list(path: string): Promise<{ name: string; path: string; dir: boolean }[]>;
   runNiimathQuickOp?(
     srcPath: string,
@@ -81,7 +82,8 @@ function open(spec: NiivueOpenSpec, customIo?: NiivueHostIO): void {
       : undefined,
     commitMemoryFile: bridge?.commitStagedMemoryFiles
       ? async (path: string, bytes: Uint8Array) => {
-          const mapped = bridge.outputPathFor ? bridge.outputPathFor(path) : { path, redirected: false };
+          const mapper = bridge.memoryOutputPathFor ?? bridge.outputPathFor;
+          const mapped = mapper ? mapper(path) : { path, redirected: false };
           if (mapped.redirected) {
             throw new Error(`Refusing to write into mounted host folder "${mapped.mountName ?? path.split("/")[0]}".`);
           }
@@ -92,6 +94,9 @@ function open(spec: NiivueOpenSpec, customIo?: NiivueHostIO): void {
         }
       : undefined,
     outputPathFor: bridge?.outputPathFor ? (wanted: string) => bridge.outputPathFor!(wanted) : undefined,
+    memoryOutputPathFor: bridge?.memoryOutputPathFor
+      ? (wanted: string) => bridge.memoryOutputPathFor!(wanted)
+      : undefined,
     uniquePath: bridge?.unique
       ? (dir: string, name: string) => {
           const mapped = bridge.outputPathFor ? bridge.outputPathFor(dir ? `${dir}/${name}` : name) : { path: dir ? `${dir}/${name}` : name, redirected: false };

@@ -10,6 +10,7 @@
  *   node scripts/check-bundles.mjs --all     # list every static JS asset per entry
  *   node scripts/check-bundles.mjs --json    # emit machine-readable JSON report
  */
+import { createHash } from "node:crypto";
 import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { resolve } from "node:path";
 import { gzipSync } from "node:zlib";
@@ -583,7 +584,8 @@ if (guardedChatChunks.length !== 1) {
 jsonReport.checks.jupyterChatDisposeGuard = { files: guardedChatChunks, ok: true };
 logLine(`${"chat dispose guard".padEnd(16)} ${String(guardedChatChunks.length).padStart(8)} file   [OK] (null-safe dispose + rehashed)`);
 
-// Verify dist/jupyter/precache-manifest.json exists and every listed file resolves inside dist/jupyter/.
+// Verify dist/jupyter/precache-manifest.json exists, includes every required offline boot
+// entrypoint, and matches the exact byte size and SHA-256 digest of every file under dist/jupyter/.
 const jupyterPrecachePath = resolve(distDir, "jupyter", "precache-manifest.json");
 if (!existsSync(jupyterPrecachePath)) {
   console.error(`Missing JupyterLite offline precache manifest: ${jupyterPrecachePath}`);
@@ -599,17 +601,64 @@ if (
   console.error(`Invalid JupyterLite precache manifest structure: ${jupyterPrecachePath}`);
   process.exit(1);
 }
+const requiredJupyterBootFiles = [
+  "index.html",
+  "lab/index.html",
+  "jupyter-lite.json",
+  "overrides.json",
+  "config-utils.js",
+  "bootstrap.js",
+];
+const jupyterManifestPaths = new Set();
+let computedPrecacheBytes = 0;
 for (const entry of jupyterPrecache.files) {
   if (
     !entry ||
     typeof entry.path !== "string" ||
     entry.path.startsWith("/") ||
     entry.path.includes("..") ||
-    !existsSync(resolve(distDir, "jupyter", entry.path))
+    typeof entry.bytes !== "number" ||
+    !Number.isInteger(entry.bytes) ||
+    entry.bytes < 0 ||
+    typeof entry.sha256 !== "string" ||
+    !/^[0-9a-f]{64}$/i.test(entry.sha256)
   ) {
-    console.error(`Invalid or missing precache manifest entry: ${entry?.path}`);
+    console.error(`Invalid precache manifest entry metadata: ${entry?.path}`);
     process.exit(1);
   }
+  const absPath = resolve(distDir, "jupyter", entry.path);
+  if (!existsSync(absPath)) {
+    console.error(`Missing precache manifest file on disk: ${entry.path}`);
+    process.exit(1);
+  }
+  const raw = readFileSync(absPath);
+  if (raw.byteLength !== entry.bytes) {
+    console.error(
+      `Precache byte-length mismatch for ${entry.path}: manifest=${entry.bytes}, disk=${raw.byteLength}`,
+    );
+    process.exit(1);
+  }
+  const actualSha = createHash("sha256").update(raw).digest("hex");
+  if (actualSha !== entry.sha256.toLowerCase()) {
+    console.error(
+      `Precache SHA-256 mismatch for ${entry.path}: manifest=${entry.sha256}, disk=${actualSha}`,
+    );
+    process.exit(1);
+  }
+  jupyterManifestPaths.add(entry.path);
+  computedPrecacheBytes += raw.byteLength;
+}
+for (const reqPath of requiredJupyterBootFiles) {
+  if (!jupyterManifestPaths.has(reqPath)) {
+    console.error(`JupyterLite precache manifest is missing required boot file: ${reqPath}`);
+    process.exit(1);
+  }
+}
+if (computedPrecacheBytes !== jupyterPrecache.totalBytes) {
+  console.error(
+    `JupyterLite precache manifest totalBytes mismatch: manifest=${jupyterPrecache.totalBytes}, sum=${computedPrecacheBytes}`,
+  );
+  process.exit(1);
 }
 jsonReport.checks.jupyterPrecache = {
   version: jupyterPrecache.version,

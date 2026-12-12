@@ -333,8 +333,10 @@ export async function saveBrainMaskArtifact(options: {
   if (!writer) throw new Error("Workspace writeFile bridge is not available.");
 
   // Capture mount redirection BEFORE any await so mid-flight unmounts never lose derivatives/<mount>/ isolation.
+  // When committing atomically to memory (`io.commitMemoryFile`), redirect BOTH read-only and writable mounts.
+  const mapOut = io.commitMemoryFile ? (io.memoryOutputPathFor ?? io.outputPathFor) : io.outputPathFor;
   const baseRaw = srcWsPath ?? vol.name ?? "volume";
-  const redirectedInfo = srcWsPath && io.outputPathFor ? io.outputPathFor(srcWsPath) : undefined;
+  const redirectedInfo = srcWsPath && mapOut ? mapOut(srcWsPath) : undefined;
   const redirected = redirectedInfo ? redirectedInfo.path : baseRaw;
 
   const result = computeBrainMask3D(vol, { frame, scalingOverride, fillHoles: true });
@@ -353,12 +355,14 @@ export async function saveBrainMaskArtifact(options: {
   const ext = canGzip ? ".nii.gz" : ".nii";
 
   const slash = redirected.lastIndexOf("/");
-  const dir = slash >= 0 ? redirected.slice(0, slash) : "derivatives";
+  const rawDir = slash >= 0 ? redirected.slice(0, slash) : "derivatives";
+  const mappedDir = !redirectedInfo?.redirected && mapOut && rawDir ? mapOut(rawDir) : undefined;
+  const dir = mappedDir?.redirected ? mappedDir.path : rawDir;
   const baseName = slash >= 0 ? redirected.slice(slash + 1) : redirected;
   const stem = baseName.replace(/\.(nii(\.gz)?|mgz|mgh|mif(\.gz)?|nrrd|mha)$/i, "") || "volume";
   const desired = `${stem}_brainmask${ext}`;
   const rawDest = io.uniquePath ? await io.uniquePath(dir, desired) : (dir ? `${dir}/${desired}` : desired);
-  const maskPath = !redirectedInfo?.redirected && io.outputPathFor ? io.outputPathFor(rawDest).path : rawDest;
+  const maskPath = !redirectedInfo?.redirected && !mappedDir?.redirected && mapOut ? mapOut(rawDest).path : rawDest;
 
   await writer(maskPath, outBytes);
 

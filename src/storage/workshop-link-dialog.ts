@@ -160,17 +160,23 @@ export function openWorkshopLinkDialog(options: WorkshopLinkDialogOptions = {}):
 
     copyBtn.addEventListener("click", () => {
       if (!outputBox.value) return;
-      void navigator.clipboard
-        ?.writeText(outputBox.value)
-        .then(() => {
-          copyBtn.textContent = "Copied!";
-          setTimeout(() => {
-            copyBtn.textContent = "Copy Share Link";
-          }, 1800);
-        })
-        .catch(() => {
-          outputBox.select();
-        });
+      const fallbackSelect = () => {
+        outputBox.focus();
+        outputBox.select();
+      };
+      if (typeof navigator !== "undefined" && navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+        void navigator.clipboard
+          .writeText(outputBox.value)
+          .then(() => {
+            copyBtn.textContent = "Copied!";
+            setTimeout(() => {
+              copyBtn.textContent = "Copy Share Link";
+            }, 1800);
+          })
+          .catch(fallbackSelect);
+      } else {
+        fallbackSelect();
+      }
     });
 
     const close = () => {

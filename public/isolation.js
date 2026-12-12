@@ -8,11 +8,15 @@ const ASSET_CACHE_NAME = `${ASSET_CACHE_PREFIX}v1`;
 const MAX_ASSET_CACHE_ENTRIES = 800;
 const SHELL_CACHE_PREFIX = "neurodesk-shell-";
 const SHELL_CACHE_NAME = `${SHELL_CACHE_PREFIX}v1`;
-const MAX_SHELL_CACHE_ENTRIES = 16;
-// Explicit opt-in precache bucket for the embedded `/jupyter/` JupyterLite Lab runtime
-// (populated by `cacheJupyterLiteShell()`, never auto-populated on normal online browsing).
+const MAX_SHELL_CACHE_ENTRIES = 24;
+// Explicit opt-in precache buckets for the embedded `/jupyter/` JupyterLite Lab runtime
+// (populated atomically by `cacheJupyterLiteShell()`, never auto-populated on normal online browsing).
+// Active pointer bucket stores `precache-active.json` -> `{ cacheName: "neurodesk-jupyter-shell-gen-..." }`,
+// keeping in-progress or failed refreshes completely isolated from a working offline generation.
 const JUPYTER_SHELL_CACHE_PREFIX = "neurodesk-jupyter-shell-";
-const JUPYTER_SHELL_CACHE_NAME = `${JUPYTER_SHELL_CACHE_PREFIX}v1`;
+const JUPYTER_SHELL_LEGACY_CACHE_NAME = `${JUPYTER_SHELL_CACHE_PREFIX}v1`;
+const JUPYTER_SHELL_ACTIVE_CACHE_NAME = `${JUPYTER_SHELL_CACHE_PREFIX}active-v1`;
+const JUPYTER_SHELL_GEN_PREFIX = `${JUPYTER_SHELL_CACHE_PREFIX}gen-`;
 // Version-pinned, immutable Pyodide runtime & wheels on jsDelivr CDN.
 // Populated strictly on demand (when a user starts Pyodide); never prefetched.
 // Bucketed by Pyodide version (`neurodesk-pyodide-runtime-<version>`) so upgrading
@@ -37,10 +41,36 @@ let pyodideCacheGen = 0;
 let assetWriteChain = Promise.resolve();
 let pyodideWriteChain = Promise.resolve();
 
+async function resolveActiveJupyterShellCacheName() {
+  try {
+    if (await caches.has(JUPYTER_SHELL_ACTIVE_CACHE_NAME)) {
+      const ptrCache = await caches.open(JUPYTER_SHELL_ACTIVE_CACHE_NAME);
+      const ptrUrl = new URL("jupyter/precache-active.json", self.registration.scope).href;
+      const ptrResp = await ptrCache.match(ptrUrl);
+      if (ptrResp) {
+        const data = await ptrResp.clone().json();
+        if (
+          data &&
+          typeof data.cacheName === "string" &&
+          data.cacheName.startsWith(JUPYTER_SHELL_GEN_PREFIX) &&
+          (await caches.has(data.cacheName))
+        ) {
+          return data.cacheName;
+        }
+      }
+    }
+    if (await caches.has(JUPYTER_SHELL_LEGACY_CACHE_NAME)) {
+      return JUPYTER_SHELL_LEGACY_CACHE_NAME;
+    }
+  } catch {}
+  return null;
+}
+
 self.addEventListener("install", event => event.waitUntil(self.skipWaiting()));
 self.addEventListener("activate", event => {
   event.waitUntil((async () => {
     try {
+      const activeJupyterCache = await resolveActiveJupyterShellCacheName();
       const names = await caches.keys();
       await Promise.all(
         names
@@ -48,7 +78,9 @@ self.addEventListener("activate", event => {
             n =>
               (n.startsWith(ASSET_CACHE_PREFIX) && n !== ASSET_CACHE_NAME) ||
               (n.startsWith(SHELL_CACHE_PREFIX) && n !== SHELL_CACHE_NAME) ||
-              (n.startsWith(JUPYTER_SHELL_CACHE_PREFIX) && n !== JUPYTER_SHELL_CACHE_NAME) ||
+              (n.startsWith(JUPYTER_SHELL_CACHE_PREFIX) &&
+                n !== JUPYTER_SHELL_ACTIVE_CACHE_NAME &&
+                n !== activeJupyterCache) ||
               // Retire unversioned legacy v1 bucket name if present.
               n === `${PYODIDE_CACHE_PREFIX}v1`,
           )
@@ -91,6 +123,18 @@ function isCacheableHashedAsset(request, url) {
   if (!url.pathname.startsWith(assetsPrefix)) return false;
   const rel = url.pathname.slice(assetsPrefix.length);
   return Boolean(rel && !rel.includes("/") && !rel.endsWith(".html"));
+}
+
+function isBrandAsset(request, url) {
+  if (request.method !== "GET") return false;
+  if (request.mode === "navigate") return false;
+  if (url.origin !== self.location.origin) return false;
+  if (url.search) return false;
+  if (request.headers.has("range")) return false;
+  const brandPrefix = new URL("brand/", self.registration.scope).pathname;
+  if (!url.pathname.startsWith(brandPrefix)) return false;
+  const rel = url.pathname.slice(brandPrefix.length);
+  return Boolean(rel && !rel.includes("/") && /\.(?:svg|png)$/i.test(rel));
 }
 
 function isJupyterShellRequest(request, url) {
@@ -291,18 +335,21 @@ self.addEventListener("fetch", event => {
     request.destination === "worker" ||
     request.destination === "sharedworker";
   const cacheableAsset = isCacheableHashedAsset(request, url);
+  const brandAsset = isBrandAsset(request, url);
   const jupyterShellAsset = isJupyterShellRequest(request, url);
-  if (!needsIsolation && !cacheableAsset && !jupyterShellAsset) return;
+  if (!needsIsolation && !cacheableAsset && !brandAsset && !jupyterShellAsset) return;
 
   // Same-origin GET HTML navigations: network-first with bounded CacheStorage fallback
   // so reopening any Neurodesk shell (or precached `/jupyter/lab/index.html`) offline
   // succeeds with COOP/COEP intact.
+  // Keep `/jupyter/` iframe navigations strictly isolated from `neurodesk-shell-v1` so
+  // offline reloads always pair `lab/index.html` with the exact same verified precache generation.
   if (request.mode === "navigate" && request.method === "GET") {
     const shellKey = `${url.origin}${url.pathname}`;
     event.respondWith((async () => {
       try {
         const response = await fetch(request);
-        if (response.status === 200 && response.type === "basic" && !response.redirected) {
+        if (!jupyterShellAsset && response.status === 200 && response.type === "basic" && !response.redirected) {
           const ct = (response.headers.get("content-type") || "").toLowerCase();
           const cc = (response.headers.get("cache-control") || "").toLowerCase();
           if (ct.includes("text/html") && !cc.includes("no-store") && !cc.includes("private")) {
@@ -324,18 +371,21 @@ self.addEventListener("fetch", event => {
         return withIsolationHeaders(response);
       } catch (networkErr) {
         try {
-          if (await caches.has(SHELL_CACHE_NAME)) {
+          if (jupyterShellAsset) {
+            const activeName = await resolveActiveJupyterShellCacheName();
+            if (activeName) {
+              const jCache = await caches.open(activeName);
+              const cached =
+                (await jCache.match(shellKey)) ||
+                (url.pathname.endsWith("/") ? await jCache.match(`${shellKey}index.html`) : undefined);
+              if (cached) return withIsolationHeaders(cached);
+            }
+          }
+          if (!jupyterShellAsset && (await caches.has(SHELL_CACHE_NAME))) {
             const cache = await caches.open(SHELL_CACHE_NAME);
             const cached =
               (await cache.match(shellKey)) ||
               (url.pathname.endsWith("/") ? await cache.match(`${shellKey}index.html`) : undefined);
-            if (cached) return withIsolationHeaders(cached);
-          }
-          if (jupyterShellAsset && (await caches.has(JUPYTER_SHELL_CACHE_NAME))) {
-            const jCache = await caches.open(JUPYTER_SHELL_CACHE_NAME);
-            const cached =
-              (await jCache.match(shellKey)) ||
-              (url.pathname.endsWith("/") ? await jCache.match(`${shellKey}index.html`) : undefined);
             if (cached) return withIsolationHeaders(cached);
           }
         } catch {}
@@ -345,8 +395,49 @@ self.addEventListener("fetch", event => {
     return;
   }
 
+  // Static brand icons/logos under `<scope>brand/`: network-first with bounded shell-cache
+  // fallback so offline reloads render the outer Neurodesk header with zero broken images.
+  if (brandAsset) {
+    const brandKey = `${url.origin}${url.pathname}`;
+    event.respondWith((async () => {
+      try {
+        const response = await fetch(request);
+        if (response.status === 200 && response.type === "basic" && !response.redirected) {
+          const ct = (response.headers.get("content-type") || "").toLowerCase();
+          const cc = (response.headers.get("cache-control") || "").toLowerCase();
+          if (!ct.startsWith("text/html") && !cc.includes("no-store") && !cc.includes("private")) {
+            const clone = response.clone();
+            event.waitUntil((async () => {
+              try {
+                const cache = await caches.open(SHELL_CACHE_NAME);
+                await cache.put(brandKey, clone);
+                const keys = await cache.keys();
+                if (keys.length > MAX_SHELL_CACHE_ENTRIES) {
+                  for (let i = 0; i < keys.length - MAX_SHELL_CACHE_ENTRIES; i++) {
+                    await cache.delete(keys[i]);
+                  }
+                }
+              } catch {}
+            })());
+          }
+        }
+        return response;
+      } catch (networkErr) {
+        try {
+          if (await caches.has(SHELL_CACHE_NAME)) {
+            const cache = await caches.open(SHELL_CACHE_NAME);
+            const cached = await cache.match(brandKey);
+            if (cached) return cached;
+          }
+        } catch {}
+        throw networkErr;
+      }
+    })());
+    return;
+  }
+
   // Same-origin GET requests under `<scope>jupyter/`: network-first (zero online staleness)
-  // with offline fallback to the explicit `neurodesk-jupyter-shell-v1` precache bucket,
+  // with offline fallback to the active verified JupyterLite precache generation,
   // preserving COOP/COEP headers on JupyterLite/Pyodide workers.
   if (jupyterShellAsset) {
     const canonicalKey = `${url.origin}${url.pathname}`;
@@ -356,11 +447,13 @@ self.addEventListener("fetch", event => {
         return needsIsolation ? withIsolationHeaders(response) : response;
       } catch (networkErr) {
         try {
-          if (await caches.has(JUPYTER_SHELL_CACHE_NAME)) {
-            const jCache = await caches.open(JUPYTER_SHELL_CACHE_NAME);
+          const activeName = await resolveActiveJupyterShellCacheName();
+          if (activeName) {
+            const jCache = await caches.open(activeName);
             const cached =
               (await jCache.match(request)) ||
-              (url.search ? await jCache.match(canonicalKey) : undefined);
+              (url.search ? await jCache.match(canonicalKey) : undefined) ||
+              (url.pathname.endsWith("/") ? await jCache.match(`${canonicalKey}index.html`) : undefined);
             if (cached) {
               return needsIsolation ? withIsolationHeaders(cached) : cached;
             }

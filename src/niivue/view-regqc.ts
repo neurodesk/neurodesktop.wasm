@@ -866,10 +866,11 @@ export function createRegQcSection(deps: RegQcSectionDeps) {
     const bg = nv.volumes[0] as unknown as NiiVueVolumeLike & { id: string };
     const atlas = state.loadedAtlas ?? buildOverlayAtlasFallback();
     if (!atlas) throw new Error("Load a label atlas or label overlay volume first.");
+    const bgFrame = Math.max(0, nv.getFrame4D?.(bg.id) ?? 0);
     const res = computeMultiLabelVolumetry({
       vol: bg,
       atlas,
-      frame: state.currentFrame4D,
+      frame: bgFrame,
       scalingOverride: state.volumeScaling.get(bg.id),
       bgXformCode: state.volumeXformCode.get(bg.id) ?? 0,
     });
@@ -884,8 +885,9 @@ export function createRegQcSection(deps: RegQcSectionDeps) {
     const bg = nv.volumes[0] as unknown as { id: string; name?: string } | undefined;
     if (!bg) throw new Error("Load a 3D neuroimaging volume first.");
     const srcWsPath = state.volumeWorkspacePaths.get(bg.id);
-    // Capture mount redirection BEFORE any await.
-    const redirectedInfo = srcWsPath && io.outputPathFor ? io.outputPathFor(srcWsPath) : undefined;
+    // Capture mount redirection BEFORE any await; redirect BOTH RO and RW mounts when committing to memory.
+    const mapOut = io.commitMemoryFile ? (io.memoryOutputPathFor ?? io.outputPathFor) : io.outputPathFor;
+    const redirectedInfo = srcWsPath && mapOut ? mapOut(srcWsPath) : undefined;
     const res = computeAtlasVolumetry();
     if (!res) throw new Error("Volumetry could not be computed.");
     const tsv = formatVolumetryTsv(res);
@@ -893,12 +895,14 @@ export function createRegQcSection(deps: RegQcSectionDeps) {
 
     const baseRaw = redirectedInfo ? redirectedInfo.path : (srcWsPath ?? bg.name ?? "volume");
     const slash = baseRaw.lastIndexOf("/");
-    const dir = slash >= 0 ? baseRaw.slice(0, slash) : "derivatives";
+    const rawDir = slash >= 0 ? baseRaw.slice(0, slash) : "derivatives";
+    const mappedDir = !redirectedInfo?.redirected && mapOut && rawDir ? mapOut(rawDir) : undefined;
+    const dir = mappedDir?.redirected ? mappedDir.path : rawDir;
     const baseName = slash >= 0 ? baseRaw.slice(slash + 1) : baseRaw;
     const stem = baseName.replace(/\.(nii(\.gz)?|mgz|mgh|mif(\.gz)?|nrrd|mha)$/i, "") || "volume";
     const desired = `${stem}_volumetry.tsv`;
     const rawDest = io.uniquePath ? await io.uniquePath(dir, desired) : (dir ? `${dir}/${desired}` : desired);
-    const destPath = !redirectedInfo?.redirected && io.outputPathFor ? io.outputPathFor(rawDest).path : rawDest;
+    const destPath = !redirectedInfo?.redirected && !mappedDir?.redirected && mapOut ? mapOut(rawDest).path : rawDest;
     await writer(destPath, bytes);
     if (!state.disposed) {
       showBanner(
@@ -921,13 +925,14 @@ export function createRegQcSection(deps: RegQcSectionDeps) {
       hdr?: NiiVueVolumeLike["hdr"] & { qform_code?: number; sform_code?: number };
     };
     const sourceBgId = vol.id;
+    const bgFrame = Math.max(0, nv.getFrame4D?.(vol.id) ?? 0);
     const saved = await saveBrainMaskArtifact({
       io,
       vol,
       rawSourceHeader: state.volumeRawHeader.get(vol.id),
       srcWsPath: state.volumeWorkspacePaths.get(vol.id),
       scalingOverride: state.volumeScaling.get(vol.id),
-      frame: state.currentFrame4D,
+      frame: bgFrame,
     });
     let addedAsOverlay = false;
     // Pass `expectedBackgroundId` into `addOverlay` so the source scene is rechecked

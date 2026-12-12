@@ -6,7 +6,7 @@
  * NiiVue UI, headless Jupyternaut AI tools, and Node unit tests.
  */
 import { spatialUnitToMm, type NiiVueVolumeLike } from "./analysis.ts";
-import { isNiftiAffineOK, parseRawNiftiEffectiveXformCode, type Mat4 } from "./atlas.ts";
+import { isNiftiAffineOK, type Mat4 } from "./atlas.ts";
 import { normalizeRawNifti1HeaderToLittleEndian } from "./cluster-export.ts";
 
 export const MAX_NIFTI1_VOXELS = 32_000_000;
@@ -78,6 +78,36 @@ export async function gunzipNiftiIfNeeded(
   return out;
 }
 
+function affineDet3x3(m: Mat4): number {
+  return (
+    m[0] * (m[5] * m[10] - m[6] * m[9]) -
+    m[1] * (m[4] * m[10] - m[6] * m[8]) +
+    m[2] * (m[4] * m[9] - m[5] * m[8])
+  );
+}
+
+function isValidSpatialAffine(m: Mat4 | undefined): m is Mat4 {
+  if (!m || !isNiftiAffineOK(m)) return false;
+  const det = affineDet3x3(m);
+  return Number.isFinite(det) && Math.abs(det) > 1e-12;
+}
+
+/**
+ * Computes physical voxel volume (mm³) from the active spatial affine's `|det(A_3x3)|`
+ * when a valid coded spatial affine is selected, falling back to `pixdim[1]*pixdim[2]*pixdim[3]`
+ * for uncoded (`xform_code === 0`) volumes.
+ */
+export function computeAffineVoxelVolumeMm3(
+  affineMm: Mat4 | undefined,
+  pixDimsMm: readonly [number, number, number],
+): number {
+  if (affineMm) {
+    const det = Math.abs(affineDet3x3(affineMm));
+    if (Number.isFinite(det) && det > 1e-12) return det;
+  }
+  return Math.abs(pixDimsMm[0]) * Math.abs(pixDimsMm[1]) * Math.abs(pixDimsMm[2]);
+}
+
 function computeQformMat4(dv: DataView, le: boolean): Mat4 | undefined {
   const pixdim0 = dv.getFloat32(76, le);
   const pixdim1 = dv.getFloat32(80, le);
@@ -115,7 +145,7 @@ function computeQformMat4(dv: DataView, le: boolean): Mat4 | undefined {
     r20 * pixdim1, r21 * pixdim2, r22 * pixdim3 * qfac, qz,
     0, 0, 0, 1,
   ];
-  return isNiftiAffineOK(mat) ? mat : undefined;
+  return isValidSpatialAffine(mat) ? mat : undefined;
 }
 
 function readSformMat4(dv: DataView, le: boolean): Mat4 | undefined {
@@ -125,7 +155,7 @@ function readSformMat4(dv: DataView, le: boolean): Mat4 | undefined {
     dv.getFloat32(312, le), dv.getFloat32(316, le), dv.getFloat32(320, le), dv.getFloat32(324, le),
     0, 0, 0, 1,
   ];
-  return isNiftiAffineOK(mat) ? mat : undefined;
+  return isValidSpatialAffine(mat) ? mat : undefined;
 }
 
 /**
@@ -173,7 +203,15 @@ export function decodeNifti1Volume(
     throw new Error(`Volume has ${nVox.toLocaleString()} voxels, exceeding browser limit (${maxVox.toLocaleString()}).`);
   }
 
-  const frame = Math.max(0, Math.min(nt - 1, Math.trunc(options.frame ?? 0)));
+  let frame = 0;
+  if (options.frame !== undefined) {
+    if (!Number.isInteger(options.frame) || options.frame < 0 || options.frame >= nt) {
+      throw new Error(
+        `Requested 4D frame ${options.frame} is out of range (volume has ${nt} frame(s), valid range 0..${nt - 1}).`,
+      );
+    }
+    frame = options.frame;
+  }
   const datatype = dv.getInt16(70, le);
   const pixDims = [
     dv.getFloat32(76, le),
@@ -232,16 +270,33 @@ export function decodeNifti1Volume(
   const pyMm = Math.abs(pixDims[2] || 1) * unitScale;
   const pzMm = Math.abs(pixDims[3] || 1) * unitScale;
 
-  const sform = sformCode > 0 ? readSformMat4(dv, le) : undefined;
-  const qform = qformCode > 0 ? computeQformMat4(dv, le) : undefined;
-  const rawXformCode = parseRawNiftiEffectiveXformCode(rawHeader) ?? 0;
+  const qCode = qformCode >= 1 && qformCode <= 5 ? qformCode : 0;
+  const sCode = sformCode >= 1 && sformCode <= 5 ? sformCode : 0;
+  const sform = sCode > 0 ? readSformMat4(dv, le) : undefined;
+  const qform = qCode > 0 ? computeQformMat4(dv, le) : undefined;
+  // Select the spatial affine AND effective xform_code from a single unified precedence rule
+  // (matching `selectNiftiAffine`), so an invalid higher-coded qform cleanly falls back to a valid sform + sformCode.
   let chosenAffine: Mat4 | undefined;
-  if (sform && qformCode <= sformCode) {
-    chosenAffine = sform;
+  let chosenXformCode = 0;
+  if (qCode > sCode) {
+    if (qform) {
+      chosenAffine = qform;
+      chosenXformCode = qCode;
+    } else if (sform) {
+      chosenAffine = sform;
+      chosenXformCode = sCode;
+    }
+  } else if (sCode > 0) {
+    if (sform) {
+      chosenAffine = sform;
+      chosenXformCode = sCode;
+    } else if (qform) {
+      chosenAffine = qform;
+      chosenXformCode = qCode;
+    }
   } else if (qform) {
     chosenAffine = qform;
-  } else if (sform) {
-    chosenAffine = sform;
+    chosenXformCode = qCode;
   }
   const affineMm: Mat4 | undefined = chosenAffine
     ? [
@@ -259,6 +314,10 @@ export function decodeNifti1Volume(
         [0, 0, 0, 1],
       ]
     : undefined;
+  const voxelVolumeMm3 =
+    chosenXformCode > 0
+      ? computeAffineVoxelVolumeMm3(affineMm, [pxMm, pyMm, pzMm])
+      : pxMm * pyMm * pzMm;
 
   // Per NIfTI-1 spec, scl_slope === 0 disables BOTH slope and intercept scaling.
   const hasScaling = Number.isFinite(sclSlope) && sclSlope !== 0;
@@ -283,8 +342,8 @@ export function decodeNifti1Volume(
     dims: [nx, ny, nz],
     frames: nt,
     pixDimsMm: [pxMm, pyMm, pzMm],
-    voxelVolumeMm3: pxMm * pyMm * pzMm,
-    xformCode: affineMm ? rawXformCode : 0,
+    voxelVolumeMm3,
+    xformCode: chosenXformCode,
     affineMm,
   };
 }

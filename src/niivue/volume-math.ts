@@ -115,6 +115,14 @@ function affinesClose(a: readonly number[], b: readonly number[], tolMm = 1e-3):
   return true;
 }
 
+export const MAX_MORPHOLOGY_WORK = 120_000_000;
+
+function checkAbort(signal?: AbortSignal): void {
+  if (signal?.aborted) {
+    throw new DOMException("Volume math operation aborted.", "AbortError");
+  }
+}
+
 /**
  * Executes a deterministic Zero-VM 3D volume/mask algebra operation on NIfTI-1 bytes
  * and encodes a geometry-preserving `.nii` or `.nii.gz` output buffer.
@@ -127,8 +135,10 @@ export async function computeVolumeMathNiftiBytes(options: {
   maskNonZero?: boolean;
   frame?: number;
   gzip?: boolean;
+  signal?: AbortSignal;
 }): Promise<VolumeMathResult> {
-  const { op } = options;
+  const { op, signal } = options;
+  checkAbort(signal);
   if (!isVolumeMathOp(op)) {
     throw new Error(`Unsupported volume math operation: ${String(op)}`);
   }
@@ -138,6 +148,7 @@ export async function computeVolumeMathNiftiBytes(options: {
   }
 
   const unpackedA = await gunzipNiftiIfNeeded(options.primaryBytes);
+  checkAbort(signal);
   const decA = decodeNifti1Volume(unpackedA, { frame: options.frame ?? 0 });
   const [nx, ny, nz] = decA.dims;
   const nVox = nx * ny * nz;
@@ -150,20 +161,37 @@ export async function computeVolumeMathNiftiBytes(options: {
 
   let scaledB: Float64Array | undefined;
   if (needsSecond) {
+    checkAbort(signal);
     const unpackedB = await gunzipNiftiIfNeeded(options.secondaryBytes!);
+    checkAbort(signal);
     const decB = decodeNifti1Volume(unpackedB, { frame: 0 });
     if (decB.dims[0] !== nx || decB.dims[1] !== ny || decB.dims[2] !== nz) {
       throw new Error(
         `Volume dimension mismatch for "${op}": primary is ${nx}×${ny}×${nz}, secondary is ${decB.dims.join("×")}.`,
       );
     }
-    if (decA.xformCode > 0 && decB.xformCode > 0) {
+    if (decA.xformCode === 0 && decB.xformCode === 0) {
+      const tol = 1e-3;
+      if (
+        Math.abs(decA.pixDimsMm[0] - decB.pixDimsMm[0]) > tol ||
+        Math.abs(decA.pixDimsMm[1] - decB.pixDimsMm[1]) > tol ||
+        Math.abs(decA.pixDimsMm[2] - decB.pixDimsMm[2]) > tol
+      ) {
+        throw new Error(
+          `Voxel spacing mismatch between unreferenced volumes for "${op}": primary (${decA.pixDimsMm.map((v) => v.toFixed(3)).join("×")} mm) vs secondary (${decB.pixDimsMm.map((v) => v.toFixed(3)).join("×")} mm).`,
+        );
+      }
+    } else if (decA.xformCode === 0 || decB.xformCode === 0) {
+      throw new Error(
+        `Coordinate space mismatch for "${op}": primary xform_code=${decA.xformCode}, secondary xform_code=${decB.xformCode} (cannot combine coded and unreferenced volumes).`,
+      );
+    } else {
       if (decA.xformCode !== decB.xformCode) {
         throw new Error(
           `Coordinate space mismatch for "${op}": primary xform_code=${decA.xformCode}, secondary xform_code=${decB.xformCode}.`,
         );
       }
-      if (decA.affineMm && decB.affineMm && !affinesClose(decA.affineMm, decB.affineMm)) {
+      if (!decA.affineMm || !decB.affineMm || !affinesClose(decA.affineMm, decB.affineMm)) {
         throw new Error(`Affine mismatch between primary and secondary volumes for "${op}".`);
       }
     }
@@ -174,6 +202,7 @@ export async function computeVolumeMathNiftiBytes(options: {
     }
   }
 
+  checkAbort(signal);
   const wantGzip = options.gzip !== false;
   const canGzip = wantGzip && typeof CompressionStream === "function";
 
@@ -181,15 +210,23 @@ export async function computeVolumeMathNiftiBytes(options: {
   if (op === "erode" || op === "dilate" || op === "intersect" || op === "union" || op === "subtract") {
     const outMask = new Int16Array(nVox);
     if (op === "erode" || op === "dilate") {
+      const offsets = buildSphericalKernelOffsets(options.radius ?? 1);
+      const work = nVox * offsets.length;
+      if (work > MAX_MORPHOLOGY_WORK) {
+        const effRadius = Math.max(1, Math.min(5, Math.trunc(options.radius ?? 1)));
+        throw new Error(
+          `Morphological ${op} (radius=${effRadius}, ${offsets.length} kernel offsets × ${nVox.toLocaleString()} voxels = ${work.toLocaleString()} ops) exceeds the main-thread browser work limit (${MAX_MORPHOLOGY_WORK.toLocaleString()}); use a smaller radius or run niimath.`,
+        );
+      }
       const bin = new Uint8Array(nVox);
       for (let i = 0; i < nVox; i++) {
         const v = scaledA[i];
         if (Number.isFinite(v) && v !== 0) bin[i] = 1;
       }
-      const offsets = buildSphericalKernelOffsets(options.radius ?? 1);
       const strideZ = nx * ny;
       if (op === "erode") {
         for (let z = 0; z < nz; z++) {
+          checkAbort(signal);
           for (let y = 0; y < ny; y++) {
             for (let x = 0; x < nx; x++) {
               const idx = x + y * nx + z * strideZ;
@@ -216,6 +253,7 @@ export async function computeVolumeMathNiftiBytes(options: {
         }
       } else {
         for (let z = 0; z < nz; z++) {
+          checkAbort(signal);
           for (let y = 0; y < ny; y++) {
             for (let x = 0; x < nx; x++) {
               const idx = x + y * nx + z * strideZ;
@@ -261,6 +299,7 @@ export async function computeVolumeMathNiftiBytes(options: {
       }
     }
 
+    checkAbort(signal);
     const encoded = encodeNifti1LabelVolume({
       labels: outMask,
       nx,
@@ -272,6 +311,7 @@ export async function computeVolumeMathNiftiBytes(options: {
       descrip: `Neurodesk volume-math: ${op}`,
     });
     const bytes = canGzip ? await gzipNiftiBytes(encoded.bytes) : encoded.bytes;
+    checkAbort(signal);
     const stats = summarizeValues(outMask);
     return {
       bytes,
@@ -347,6 +387,7 @@ export async function computeVolumeMathNiftiBytes(options: {
     }
   }
 
+  checkAbort(signal);
   const encoded = encodeNifti1Float32Volume({
     data: outFloat,
     nx,
@@ -357,6 +398,7 @@ export async function computeVolumeMathNiftiBytes(options: {
     descrip: `Neurodesk volume-math: ${op}`,
   });
   const bytes = canGzip ? await gzipNiftiBytes(encoded.bytes) : encoded.bytes;
+  checkAbort(signal);
   const stats = summarizeValues(outFloat);
   return {
     bytes,

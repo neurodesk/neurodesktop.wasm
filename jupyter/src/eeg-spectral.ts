@@ -525,15 +525,25 @@ export function computeEegBandPowerFromPsd(result: WelchPsdResult): EegBandPower
     totalPowerUv2 += p;
   }
 
+  // Require positive alpha power and a genuine local spectral peak within 8–13 Hz
+  // (strictly greater than at least one adjacent bin and >= both neighbors) so all-zero
+  // signals and pure 1/f monotonic decay spectra return `null` instead of the 8 Hz band edge.
   let peakAlphaHz: number | null = null;
-  let peakAlphaVal = -1;
-  for (let k = 0; k < result.freqs.length; k++) {
-    const f = result.freqs[k];
-    if (f < 8 || f > 13) continue;
-    const p = result.psd[k];
-    if (Number.isFinite(p) && p > peakAlphaVal) {
-      peakAlphaVal = p;
-      peakAlphaHz = f;
+  let peakAlphaVal = 0;
+  if (rawPowers.alpha > 0) {
+    const nBins = result.freqs.length;
+    for (let k = 0; k < nBins; k++) {
+      const f = result.freqs[k];
+      if (f < 8 || f > 13) continue;
+      const p = result.psd[k];
+      if (!Number.isFinite(p) || p <= 0) continue;
+      const prev = k > 0 ? result.psd[k - 1] : Number.NEGATIVE_INFINITY;
+      const next = k + 1 < nBins ? result.psd[k + 1] : Number.NEGATIVE_INFINITY;
+      const isLocalPeak = p >= prev && p >= next && (p > prev || p > next);
+      if (isLocalPeak && p > peakAlphaVal) {
+        peakAlphaVal = p;
+        peakAlphaHz = f;
+      }
     }
   }
 

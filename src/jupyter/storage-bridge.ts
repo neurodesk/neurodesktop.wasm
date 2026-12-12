@@ -525,8 +525,15 @@ export async function runVolumeMath(
     radius?: number;
     maskNonZero?: boolean;
     frame?: number;
+    signal?: AbortSignal;
   },
 ) {
+  const checkCancelled = () => {
+    if (options.signal?.aborted) {
+      throw new DOMException("Volume math operation aborted.", "AbortError");
+    }
+  };
+  checkCancelled();
   if (ctx.opfs.isReadOnly()) {
     throw new Error("Tab is read-only — reload to acquire the /data OPFS write lock before saving volume math output.");
   }
@@ -586,6 +593,7 @@ export async function runVolumeMath(
       ctx.workspace.read(cleanIn),
       cleanSecond ? ctx.workspace.read(cleanSecond) : Promise.resolve(undefined),
     ]);
+    checkCancelled();
     if (!primaryBytes) throw new Error(`Input volume not found in /data: ${cleanIn}`);
     if (cleanSecond && !secondaryBytes) {
       throw new Error(`Secondary volume not found in /data: ${cleanSecond}`);
@@ -600,7 +608,9 @@ export async function runVolumeMath(
       maskNonZero: options.maskNonZero,
       frame: options.frame,
       gzip: wantGzip,
+      signal: options.signal,
     });
+    checkCancelled();
     const ext = computed.gzipped ? ".nii.gz" : ".nii";
 
     let outPath: string;
@@ -650,6 +660,8 @@ export async function runVolumeMath(
         `Refusing to write volume math output into mounted host folder "${liveMountedRoot ?? outPath.split("/")[0]}".`,
       );
     }
+    // Re-check cancellation immediately before atomic commit so a cancelled tool call never writes to /data.
+    checkCancelled();
 
     try {
       ctx.workspace.commitStagedMemoryFiles(

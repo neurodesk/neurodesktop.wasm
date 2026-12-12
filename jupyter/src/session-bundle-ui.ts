@@ -295,15 +295,21 @@ export async function runShareWorkshopLinkDialog(bridge: NeurodeskBridge): Promi
   viewSelect.addEventListener("change", recompute);
   copyBtn.addEventListener("click", () => {
     if (!outBox.value) return;
-    void navigator.clipboard
-      ?.writeText(outBox.value)
-      .then(() => {
-        copyMsg.textContent = "Copied to clipboard!";
-      })
-      .catch(() => {
-        outBox.select();
-        copyMsg.textContent = "Selected link — press Ctrl/Cmd+C to copy.";
-      });
+    const fallbackSelect = () => {
+      outBox.focus();
+      outBox.select();
+      copyMsg.textContent = "Selected link — press Ctrl/Cmd+C to copy.";
+    };
+    if (typeof navigator !== "undefined" && navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+      void navigator.clipboard
+        .writeText(outBox.value)
+        .then(() => {
+          copyMsg.textContent = "Copied to clipboard!";
+        })
+        .catch(fallbackSelect);
+    } else {
+      fallbackSelect();
+    }
   });
 
   body.node.append(intro, exportRow, urlLabel, viewRow, badge, outBox, copyRow);

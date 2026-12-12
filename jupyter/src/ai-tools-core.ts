@@ -1814,8 +1814,11 @@ export function createNeurodeskAiTools(
           },
           required: ["op", "inputPath"],
         }),
-        execute: async (args) => {
+        execute: async (args, options) => {
           try {
+            if (options?.abortSignal?.aborted) {
+              return { success: false, cancelled: true, error: "Volume math operation aborted." };
+            }
             const op = typeof args?.op === "string" ? args.op.trim() : "";
             const inRel = sanitizeWorkspaceRelPath(args?.inputPath);
             if (!inRel || !/\.nii(\.gz)?$/i.test(inRel)) {
@@ -1848,9 +1851,14 @@ export function createNeurodeskAiTools(
               outputPath: outRel,
               radius: typeof args?.radius === "number" ? clampInt(args.radius, 1, 1, 5) : undefined,
               maskNonZero: typeof args?.maskNonZero === "boolean" ? args.maskNonZero : undefined,
+              signal: options?.abortSignal,
             });
             let openedInNiivue = false;
-            if (args?.openInNiivue !== false && (!hasCommand || hasCommand("docmanager:open"))) {
+            if (
+              !options?.abortSignal?.aborted &&
+              args?.openInNiivue !== false &&
+              (!hasCommand || hasCommand("docmanager:open"))
+            ) {
               try {
                 await executeCommand("docmanager:open", { path: res.outputPath, factory: "NiiVue" });
                 openedInNiivue = true;
@@ -2059,10 +2067,22 @@ export function createNeurodeskAiTools(
                 }
                 hdrBytes = merged;
               }
-              if (hdrBytes.byteLength >= 348) {
-                const parsed = parseNiftiHeader(hdrBytes);
-                niftiFrames = parsed.nt;
+              if (hdrBytes.byteLength < 348) {
+                return {
+                  success: false,
+                  error: `Invalid or truncated NIfTI header in /data/${relPath} (got ${hdrBytes.byteLength} uncompressed bytes, expected >= 348).`,
+                };
               }
+              let parsedHdr: { nt: number };
+              try {
+                parsedHdr = parseNiftiHeader(hdrBytes);
+              } catch (err) {
+                return {
+                  success: false,
+                  error: `Unreadable NIfTI header in /data/${relPath}: ${errorMessage(err)}`,
+                };
+              }
+              niftiFrames = parsedHdr.nt;
             }
 
             const bvalStat = await bridge.stat(bvalPath).catch(() => undefined);
@@ -2194,6 +2214,25 @@ export function createNeurodeskAiTools(
                 : 10;
             const durationSec = Math.min(rawDur, Math.max(1, rec.durationSec - startSec));
 
+            const resolveVoltageScaleToUv = (
+              rawUnit: string | undefined,
+            ): { scale: number; isVoltage: boolean; powerUnit: string } => {
+              const u = (rawUnit ?? "").trim().toLowerCase().replace(/\s+/g, "");
+              if (u === "" || u === "uv" || u === "µv" || u === "μv" || u === "microvolt" || u === "microvolts") {
+                return { scale: 1, isVoltage: true, powerUnit: "uV^2" };
+              }
+              if (u === "mv" || u === "millivolt" || u === "millivolts") {
+                return { scale: 1e3, isVoltage: true, powerUnit: "uV^2" };
+              }
+              if (u === "v" || u === "volt" || u === "volts") {
+                return { scale: 1e6, isVoltage: true, powerUnit: "uV^2" };
+              }
+              if (u === "nv" || u === "nanovolt" || u === "nanovolts") {
+                return { scale: 1e-3, isVoltage: true, powerUnit: "uV^2" };
+              }
+              return { scale: 1, isVoltage: false, powerUnit: `(${rawUnit ?? "native"})^2` };
+            };
+
             const win = await rec.readWindow(
               startSec,
               durationSec,
@@ -2201,10 +2240,18 @@ export function createNeurodeskAiTools(
             );
             const channelResults = selectedChannels.map((ch) => {
               const segs = win.segments.get(ch.index) ?? [];
-              const psd = computeWelchPsd(
-                segs.map((s) => s.values),
-                ch.sampleRate,
-              );
+              const unitInfo = resolveVoltageScaleToUv(ch.unit);
+              const scaledSegs =
+                unitInfo.scale === 1
+                  ? segs.map((s) => s.values)
+                  : segs.map((s) => {
+                      const out = new Float64Array(s.values.length);
+                      for (let i = 0; i < s.values.length; i++) {
+                        out[i] = s.values[i] * unitInfo.scale;
+                      }
+                      return out;
+                    });
+              const psd = computeWelchPsd(scaledSegs, ch.sampleRate);
               if (psd.insufficientData) {
                 return {
                   label: ch.label,
@@ -2215,10 +2262,33 @@ export function createNeurodeskAiTools(
                 };
               }
               const bp = computeEegBandPowerFromPsd(psd);
+              if (!unitInfo.isVoltage) {
+                return {
+                  label: ch.label,
+                  sampleRateHz: ch.sampleRate,
+                  unit: ch.unit,
+                  unitNormalizedToUv: false,
+                  powerUnit: unitInfo.powerUnit,
+                  nperseg: psd.nperseg,
+                  dfHz: psd.df,
+                  segmentCount: psd.segmentCount,
+                  totalPowerNative: Number(bp.totalPowerUv2.toFixed(4)),
+                  peakAlphaHz: bp.peakAlphaHz !== null ? Number(bp.peakAlphaHz.toFixed(3)) : null,
+                  bands: {
+                    delta: { powerNative: Number(bp.bands.delta.powerUv2.toFixed(4)), relativePct: Number(bp.bands.delta.relativePct.toFixed(2)) },
+                    theta: { powerNative: Number(bp.bands.theta.powerUv2.toFixed(4)), relativePct: Number(bp.bands.theta.relativePct.toFixed(2)) },
+                    alpha: { powerNative: Number(bp.bands.alpha.powerUv2.toFixed(4)), relativePct: Number(bp.bands.alpha.relativePct.toFixed(2)) },
+                    beta: { powerNative: Number(bp.bands.beta.powerUv2.toFixed(4)), relativePct: Number(bp.bands.beta.relativePct.toFixed(2)) },
+                    gamma: { powerNative: Number(bp.bands.gamma.powerUv2.toFixed(4)), relativePct: Number(bp.bands.gamma.relativePct.toFixed(2)) },
+                  },
+                };
+              }
               return {
                 label: ch.label,
                 sampleRateHz: ch.sampleRate,
                 unit: ch.unit,
+                unitNormalizedToUv: true,
+                powerUnit: unitInfo.powerUnit,
                 nperseg: psd.nperseg,
                 dfHz: psd.df,
                 segmentCount: psd.segmentCount,

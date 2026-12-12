@@ -840,6 +840,7 @@ export interface NeurodeskBridge {
     radius?: number;
     maskNonZero?: boolean;
     frame?: number;
+    signal?: AbortSignal;
   }): Promise<{
     outputPath: string;
     op: string;

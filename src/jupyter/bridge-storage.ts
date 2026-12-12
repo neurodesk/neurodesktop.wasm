@@ -78,6 +78,7 @@ export function createJupyterStorageSlice(deps: JupyterStorageSliceDeps) {
       radius?: number;
       maskNonZero?: boolean;
       frame?: number;
+      signal?: AbortSignal;
     }) {
       const relIn = trackBusyPath(options.inputPath);
       const relSecond = options.secondPath ? trackBusyPath(options.secondPath) : () => {};

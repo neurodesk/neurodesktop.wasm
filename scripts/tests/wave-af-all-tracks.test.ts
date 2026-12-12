@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { resolve } from "node:path";
 import test from "node:test";
 import { createNeurodeskAiTools } from "../../jupyter/src/ai-tools-core.ts";
@@ -15,11 +16,13 @@ import { decodeNifti1Volume, gunzipNiftiIfNeeded } from "../../src/niivue/nifti1
 import { computeVolumeMathNiftiBytes } from "../../src/niivue/volume-math.ts";
 import { computeVolumetryFromNiftiBytes, formatVolumetryTsv } from "../../src/niivue/volumetry.ts";
 import { LocalMemoryFs } from "../../src/storage/memory-fs.ts";
+import { memoryOutputPathFor } from "../../src/storage/mount-paths.ts";
 import {
   auditJupyterShellCache,
   cacheJupyterLiteShell,
   clearJupyterLiteShellCache,
   inspectOfflineReadiness,
+  JUPYTER_SHELL_ACTIVE_CACHE_NAME,
   JUPYTER_SHELL_CACHE_NAME,
   parseJupyterPrecacheManifest,
 } from "../../src/storage/offline-readiness.ts";
@@ -89,7 +92,14 @@ function makeNifti1Float32(
   return buf;
 }
 
-function makeSyntheticEdfSine(channelLabel: string, freqHz: number, ampUv: number, fs = 256, durationSec = 4): Uint8Array {
+function makeSyntheticEdfSine(
+  channelLabel: string,
+  freqHz: number,
+  ampPhys: number,
+  fs = 256,
+  durationSec = 4,
+  opts: { unit?: string; physMax?: number } = {},
+): Uint8Array {
   const nRec = durationSec;
   const nSampPerRec = fs;
   const headerBytes = 256 + 256; // 1 signal
@@ -111,12 +121,14 @@ function makeSyntheticEdfSine(channelLabel: string, freqHz: number, ampUv: numbe
   putAscii(244, 8, "1");
   putAscii(252, 4, "1");
 
+  const unit = opts.unit ?? "uV";
+  const physMax = opts.physMax ?? 1000;
   // Per-signal header (1 channel)
   putAscii(256, 16, channelLabel);
   putAscii(272, 80, "AgAgCl");
-  putAscii(352, 8, "uV");
-  putAscii(360, 8, "-1000");
-  putAscii(368, 8, "1000");
+  putAscii(352, 8, unit);
+  putAscii(360, 8, String(-physMax));
+  putAscii(368, 8, String(physMax));
   putAscii(376, 8, "-32768");
   putAscii(384, 8, "32767");
   putAscii(392, 80, "");
@@ -128,8 +140,8 @@ function makeSyntheticEdfSine(channelLabel: string, freqHz: number, ampUv: numbe
   for (let r = 0; r < nRec; r++) {
     for (let s = 0; s < nSampPerRec; s++) {
       const t = sampleIdx / fs;
-      const uv = ampUv * Math.sin(2 * Math.PI * freqHz * t);
-      const dig = Math.max(-32768, Math.min(32767, Math.round((uv / 1000) * 32767)));
+      const val = ampPhys * Math.sin(2 * Math.PI * freqHz * t);
+      const dig = Math.max(-32768, Math.min(32767, Math.round((val / physMax) * 32767)));
       dv.setInt16(headerBytes + sampleIdx * 2, dig, true);
       sampleIdx++;
     }
@@ -205,145 +217,208 @@ function makeStorageCtx(workspace: Workspace, readOnlyTab = false): StorageBridg
 // Track 1: Air-Gapped JupyterLite Offline Precache Manifest & Verification
 // ============================================================================
 
-test("Wave AF Track 1: parseJupyterPrecacheManifest validates schema and rejects unsafe paths", () => {
-  const valid = parseJupyterPrecacheManifest({
-    schemaVersion: 1,
-    version: "abc123456789",
-    totalBytes: 300,
-    files: [
-      { path: "lab/index.html", bytes: 100 },
-      { path: "jupyter-lite.json", bytes: 200 },
-    ],
+function makeSignedManifest(
+  version: string,
+  entries: Array<{ path: string; body: string; ct: string }>,
+) {
+  const files = entries.map((e) => {
+    const raw = Buffer.from(e.body, "utf8");
+    return {
+      path: e.path,
+      bytes: raw.byteLength,
+      sha256: createHash("sha256").update(raw).digest("hex"),
+    };
   });
-  assert.equal(valid.files.length, 2);
+  const totalBytes = files.reduce((s, f) => s + f.bytes, 0);
+  return {
+    manifest: { schemaVersion: 1 as const, version, totalBytes, files },
+    serverMap: new Map(entries.map((e) => [e.path, { body: e.body, ct: e.ct }])),
+  };
+}
+
+const BASE_BOOT_FILES = [
+  { path: "index.html", body: "<!doctype html><html><body>Root</body></html>", ct: "text/html; charset=utf-8" },
+  { path: "lab/index.html", body: "<!doctype html><html><body>Lab</body></html>", ct: "text/html; charset=utf-8" },
+  { path: "jupyter-lite.json", body: '{"jupyter-config-data":{}}', ct: "application/json" },
+  { path: "overrides.json", body: "{}", ct: "application/json" },
+  { path: "config-utils.js", body: "export const cfg = 1;", ct: "application/javascript" },
+  { path: "bootstrap.js", body: "console.log('boot');", ct: "application/javascript" },
+  { path: "build/bundle.abc.js", body: "console.log('ok');", ct: "application/javascript" },
+];
+
+test("Wave AF Track 1: parseJupyterPrecacheManifest enforces required boot set and rejects unsafe paths", () => {
+  const { manifest } = makeSignedManifest("abc123456789", BASE_BOOT_FILES);
+  const valid = parseJupyterPrecacheManifest(manifest);
+  assert.equal(valid.files.length, BASE_BOOT_FILES.length);
   assert.equal(valid.version, "abc123456789");
 
-  assert.throws(() => parseJupyterPrecacheManifest({ schemaVersion: 2, version: "v", files: [{ path: "lab/index.html", bytes: 1 }] }));
-  assert.throws(() => parseJupyterPrecacheManifest({ schemaVersion: 1, version: "v", files: [{ path: "lab/index.html", bytes: 1 }] }), /missing required entrypoints/i);
-  assert.throws(() => parseJupyterPrecacheManifest({
-    schemaVersion: 1,
-    version: "v",
-    files: [
-      { path: "lab/index.html", bytes: 1 },
-      { path: "jupyter-lite.json", bytes: 1 },
-      { path: "../secret.js", bytes: 1 },
-    ],
-  }), /Unsafe/i);
-  assert.throws(() => parseJupyterPrecacheManifest({
-    schemaVersion: 1,
-    version: "v",
-    files: [
-      { path: "lab/index.html", bytes: 1 },
-      { path: "jupyter-lite.json", bytes: 1 },
-      { path: "https://evil.example/a.js", bytes: 1 },
-    ],
-  }), /Unsafe/i);
+  assert.throws(() => parseJupyterPrecacheManifest({ schemaVersion: 2, version: "v", files: manifest.files }));
+  // Missing index.html MUST be rejected (prevents offline config-utils.js fetch failure)
+  assert.throws(
+    () =>
+      parseJupyterPrecacheManifest({
+        ...manifest,
+        files: manifest.files.filter((f) => f.path !== "index.html"),
+      }),
+    /missing required boot file\(s\): index\.html/i,
+  );
+  assert.throws(
+    () =>
+      parseJupyterPrecacheManifest({
+        ...manifest,
+        files: [...manifest.files, { path: "../secret.js", bytes: 1 }],
+      }),
+    /Unsafe/i,
+  );
+  assert.throws(
+    () =>
+      parseJupyterPrecacheManifest({
+        ...manifest,
+        files: [...manifest.files, { path: "https://evil.example/a.js", bytes: 1 }],
+      }),
+    /Unsafe/i,
+  );
 });
 
-test("Wave AF Track 1: cacheJupyterLiteShell precaches subpath manifest, prunes stale entries, rejects HTML fallback, and reaches 100% READY", async () => {
+test("Wave AF Track 1: atomic generation precache verifies SHA-256 + bytes, preserves prior generation on failure, aborts sibling workers, and detects stale deploys", async () => {
   const cs = new MemoryCacheStorage() as unknown as CacheStorage;
   const baseHref = "https://neurodesk.github.io/neurodesktop.wasm/jupyter.html";
-  const manifestObj = {
-    schemaVersion: 1,
-    version: "v1-deadbeef",
-    totalBytes: 320,
-    files: [
-      { path: "lab/index.html", bytes: 100 },
-      { path: "jupyter-lite.json", bytes: 120 },
-      { path: "build/bundle.abc.js", bytes: 100 },
-    ],
-  };
+  const jupyterBase = "https://neurodesk.github.io/neurodesktop.wasm/jupyter/";
+  const v1 = makeSignedManifest("v1-deadbeef", BASE_BOOT_FILES);
 
-  // Seed a stale asset from an older deploy to confirm pruning
-  const preCache = await cs.open(JUPYTER_SHELL_CACHE_NAME);
-  await preCache.put(
-    "https://neurodesk.github.io/neurodesktop.wasm/jupyter/build/stale-old.js",
-    new Response("old", { status: 200 }),
-  );
+  // Seed legacy v1 bucket to confirm post-publish cleanup retires it
+  const legacyCache = await cs.open(JUPYTER_SHELL_CACHE_NAME);
+  await legacyCache.put(`${jupyterBase}build/stale-old.js`, new Response("old", { status: 200 }));
 
-  const serverFiles: Record<string, { body: string; ct: string }> = {
-    "https://neurodesk.github.io/neurodesktop.wasm/jupyter/precache-manifest.json": {
-      body: JSON.stringify(manifestObj),
-      ct: "application/json",
-    },
-    "https://neurodesk.github.io/neurodesktop.wasm/jupyter/lab/index.html": {
-      body: "<!doctype html><html><body>Lab</body></html>",
-      ct: "text/html; charset=utf-8",
-    },
-    "https://neurodesk.github.io/neurodesktop.wasm/jupyter/jupyter-lite.json": {
-      body: '{"jupyter-config-data":{}}',
-      ct: "application/json",
-    },
-    "https://neurodesk.github.io/neurodesktop.wasm/jupyter/build/bundle.abc.js": {
-      body: "console.log('ok');",
-      ct: "application/javascript",
-    },
-  };
+  const seenCacheModes: Array<string | undefined> = [];
+  const makeFetch = (
+    signed: ReturnType<typeof makeSignedManifest>,
+    override?: (path: string, init?: RequestInit) => Promise<Response> | Response | undefined,
+  ): typeof fetch =>
+    (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      if (url === `${jupyterBase}precache-manifest.json`) {
+        return new Response(JSON.stringify(signed.manifest), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      seenCacheModes.push(init?.cache);
+      const rel = url.startsWith(jupyterBase) ? url.slice(jupyterBase.length) : url;
+      if (override) {
+        const custom = await override(rel, init);
+        if (custom) return custom;
+      }
+      const hit = signed.serverMap.get(rel);
+      if (!hit) return new Response("not found", { status: 404 });
+      return new Response(hit.body, { status: 200, headers: { "Content-Type": hit.ct } });
+    }) as typeof fetch;
 
   const progress: Array<[number, number]> = [];
-  const res = await cacheJupyterLiteShell({
+  const res1 = await cacheJupyterLiteShell({
     baseHref,
     cacheStorage: cs,
     onProgress: (d, t) => progress.push([d, t]),
-    fetchImpl: (async (input: RequestInfo | URL) => {
-      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
-      const hit = serverFiles[url];
-      if (!hit) return new Response("not found", { status: 404 });
-      return new Response(hit.body, { status: 200, headers: { "Content-Type": hit.ct } });
-    }) as typeof fetch,
+    fetchImpl: makeFetch(v1),
   });
 
-  assert.equal(res.version, "v1-deadbeef");
-  assert.equal(res.cachedFiles, 3);
-  assert.equal(progress.length, 3);
+  assert.equal(res1.version, "v1-deadbeef");
+  assert.equal(res1.cachedFiles, BASE_BOOT_FILES.length);
+  assert.equal(progress.length, BASE_BOOT_FILES.length);
+  assert.ok(seenCacheModes.every((m) => m === "no-cache"), `Expected cache:"no-cache" on all asset fetches, got ${JSON.stringify(seenCacheModes)}`);
+  assert.equal(await cs.has(JUPYTER_SHELL_CACHE_NAME), false, "Legacy bucket retired after atomic generation publish");
+  assert.equal(await cs.has(JUPYTER_SHELL_ACTIVE_CACHE_NAME), true);
 
-  const auditFull = await auditJupyterShellCache(baseHref, cs);
-  assert.equal(auditFull.complete, true);
-  assert.equal(auditFull.cachedFiles, 3);
-  assert.equal(auditFull.manifestFiles, 3);
-  assert.deepEqual(auditFull.missingPaths, []);
-  // Stale asset pruned
-  assert.equal(
-    await (await cs.open(JUPYTER_SHELL_CACHE_NAME)).match(
-      "https://neurodesk.github.io/neurodesktop.wasm/jupyter/build/stale-old.js",
-    ),
-    undefined,
-  );
+  const auditV1 = await auditJupyterShellCache(baseHref, cs);
+  assert.equal(auditV1.complete, true);
+  assert.equal(auditV1.version, "v1-deadbeef");
+  assert.equal(auditV1.cachedFiles, BASE_BOOT_FILES.length);
+  assert.deepEqual(auditV1.missingPaths, []);
 
-  // Removing 1 asset immediately marks audit incomplete
-  await (await cs.open(JUPYTER_SHELL_CACHE_NAME)).delete(
-    "https://neurodesk.github.io/neurodesktop.wasm/jupyter/build/bundle.abc.js",
-  );
-  const auditMissing = await auditJupyterShellCache(baseHref, cs);
-  assert.equal(auditMissing.complete, false);
-  assert.equal(auditMissing.cachedFiles, 2);
-  assert.deepEqual(auditMissing.missingPaths, ["build/bundle.abc.js"]);
+  // Stale deploy detection: deployedVersion mismatch marks cache stale (not complete)
+  const auditStale = await auditJupyterShellCache(baseHref, cs, { deployedVersion: "v2-feedface" });
+  assert.equal(auditStale.stale, true);
+  assert.equal(auditStale.complete, false);
 
-  // HTML 200 fallback for non-HTML asset is rejected AND clears manifest commit marker
+  // Round 1 Sol P1 #1 + P2 #1: A failed v2 refresh (corrupt SHA-256 or HTML fallback)
+  // MUST leave the working v1 generation 100% intact and delete its failed staging bucket!
+  const v2 = makeSignedManifest("v2-feedface", [
+    ...BASE_BOOT_FILES.slice(0, -1),
+    { path: "build/bundle.def.js", body: "console.log('v2-good');", ct: "application/javascript" },
+  ]);
   await assert.rejects(
     cacheJupyterLiteShell({
       baseHref,
       cacheStorage: cs,
-      fetchImpl: (async (input: RequestInfo | URL) => {
-        const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
-        if (url.endsWith("bundle.abc.js")) {
-          return new Response("<!doctype html>SPA fallback", { status: 200, headers: { "Content-Type": "text/html" } });
+      fetchImpl: makeFetch(v2, (rel) => {
+        if (rel === "build/bundle.def.js") {
+          // Same byte length as "console.log('v2-good');" (23 bytes) but different bytes -> SHA-256 mismatch!
+          return new Response("console.log('v2-EVIL');", {
+            status: 200,
+            headers: { "Content-Type": "application/javascript" },
+          });
         }
-        const hit = serverFiles[url];
-        return new Response(hit.body, { status: 200, headers: { "Content-Type": hit.ct } });
-      }) as typeof fetch,
+        return undefined;
+      }),
     }),
-    /Refusing to cache HTML fallback/i,
+    /SHA-256 mismatch/i,
   );
-  const auditAfterFail = await auditJupyterShellCache(baseHref, cs);
-  assert.equal(auditAfterFail.complete, false);
-  assert.equal(auditAfterFail.manifestCached, false);
+  // Previous v1 generation is STILL active and 100% verified!
+  const auditStillV1 = await auditJupyterShellCache(baseHref, cs);
+  assert.equal(auditStillV1.complete, true);
+  assert.equal(auditStillV1.version, "v1-deadbeef");
+  const allBucketNames = await cs.keys();
+  assert.equal(
+    allBucketNames.filter((n) => n.startsWith("neurodesk-jupyter-shell-gen-")).length,
+    1,
+    "Failed staging generation bucket must be deleted",
+  );
 
-  // Clearing removes bucket cleanly
+  // Round 1 Opus P2 #4: First worker failure aborts sibling fetches immediately
+  const manyFiles = [
+    ...BASE_BOOT_FILES,
+    ...Array.from({ length: 20 }, (_, i) => ({
+      path: `build/chunk-${i}.js`,
+      body: `export const x${i} = ${i};`,
+      ct: "application/javascript",
+    })),
+  ];
+  const v3 = makeSignedManifest("v3-abort", manyFiles);
+  let abortedSignals = 0;
+  let startedFetches = 0;
+  await assert.rejects(
+    cacheJupyterLiteShell({
+      baseHref,
+      cacheStorage: cs,
+      concurrency: 4,
+      fetchImpl: makeFetch(v3, (rel, init) => {
+        startedFetches++;
+        if (rel === "index.html") {
+          return new Response("bad", { status: 500 });
+        }
+        return new Promise<Response>((resolve, reject) => {
+          init?.signal?.addEventListener("abort", () => {
+            abortedSignals++;
+            reject(new DOMException("Aborted", "AbortError"));
+          });
+          setTimeout(() => {
+            const hit = v3.serverMap.get(rel)!;
+            resolve(new Response(hit.body, { status: 200, headers: { "Content-Type": hit.ct } }));
+          }, 50);
+        });
+      }),
+    }),
+    /HTTP 500/i,
+  );
+  assert.ok(abortedSignals >= 1, `Expected sibling worker fetches to be aborted on first failure, got ${abortedSignals}`);
+  assert.ok(startedFetches < manyFiles.length, `Expected fail-fast stop before fetching all ${manyFiles.length} files, started ${startedFetches}`);
+
+  // Clearing removes active pointer AND generation bucket cleanly
   assert.equal(await clearJupyterLiteShellCache(cs), true);
-  assert.equal(await cs.has(JUPYTER_SHELL_CACHE_NAME), false);
+  assert.equal(await cs.has(JUPYTER_SHELL_ACTIVE_CACHE_NAME), false);
+  assert.equal((await cs.keys()).length, 0);
 
-  // inspectOfflineReadiness reaches READY when jupyterIframeUncached=false and PARTIAL when true
+  // inspectOfflineReadiness reaches READY when jupyterIframeUncached=false and PARTIAL when stale
   const ws = new Workspace(new LocalMemoryFs());
   const readyReport = await inspectOfflineReadiness({
     workspace: ws,
@@ -852,11 +927,14 @@ spec.loader.exec_module(mod)
 fn = mod.is_benign_console_error
 cases = {
     "cvmfs_521_openhtc": fn("Failed to load resource: the server responded with a status of 521 ()", "https://s1bnl-cvmfs.openhtc.io/cvmfs/neurodesk.ardc.edu.au/.cvmfspublished"),
-    "cvmfs_503_cern": fn("Failed to load resource: the server responded with a status of 503 ()", "https://cvmfs-stratum-one.cern.ch/cvmfs/neurodesk.ardc.edu.au/data/ab/cd"),
+    "cvmfs_503_brisbane": fn("Failed to load resource: the server responded with a status of 503 ()", "https://s1brisbane-cvmfs.openhtc.io/cvmfs/neurodesk.ardc.edu.au/data/ab/cd"),
     "desktop_img_404": fn("Failed to load resource: the server responded with a status of 404 (Not Found)", "http://127.0.0.1:4173/images/desktop-boot.json"),
     "local_500": fn("Failed to load resource: the server responded with a status of 500 ()", "http://127.0.0.1:4173/containers.html"),
     "local_404": fn("Failed to load resource: the server responded with a status of 404 ()", "http://127.0.0.1:4173/assets/missing.js"),
     "cvmfs_404": fn("Failed to load resource: the server responded with a status of 404 ()", "https://s1bnl-cvmfs.openhtc.io/cvmfs/neurodesk.ardc.edu.au/missing"),
+    "ardc_app_503": fn("Failed to load resource: the server responded with a status of 503 ()", "https://neurodesk.ardc.edu.au/assets/app.js"),
+    "other_host_cvmfs_503": fn("Failed to load resource: the server responded with a status of 503 ()", "https://evil.example/cvmfs/neurodesk.ardc.edu.au/foo"),
+    "mirror_wrong_path_503": fn("Failed to load resource: the server responded with a status of 503 ()", "https://s1bnl-cvmfs.openhtc.io/other-repo/foo"),
     "random_ext_500": fn("Failed to load resource: the server responded with a status of 500 ()", "https://example.com/api/foo"),
     "js_typeerror": fn("TypeError: Cannot read properties of null", "https://s1bnl-cvmfs.openhtc.io/cvmfs/neurodesk.ardc.edu.au/foo"),
 }
@@ -865,11 +943,180 @@ print(json.dumps(cases))
   const raw = execFileSync("python3", ["-c", pyCode, scriptPath], { encoding: "utf8", timeout: 10_000 });
   const cases = JSON.parse(raw) as Record<string, boolean>;
   assert.equal(cases.cvmfs_521_openhtc, true);
-  assert.equal(cases.cvmfs_503_cern, true);
+  assert.equal(cases.cvmfs_503_brisbane, true);
   assert.equal(cases.desktop_img_404, true);
   assert.equal(cases.local_500, false);
   assert.equal(cases.local_404, false);
   assert.equal(cases.cvmfs_404, false);
+  assert.equal(cases.ardc_app_503, false);
+  assert.equal(cases.other_host_cvmfs_503, false);
+  assert.equal(cases.mirror_wrong_path_503, false);
   assert.equal(cases.random_ext_500, false);
   assert.equal(cases.js_typeerror, false);
+});
+
+// ============================================================================
+// Round 2 Hardening Regressions (NIfTI-1 Geometry, Writable Mounts, Abort, DWI/EEG)
+// ============================================================================
+
+test("Wave AF Round 2: scaled sform |det| voxel volume, unified affine+xformCode selection, out-of-range frame rejection, and dual-volume space guards", async () => {
+  // 1. Scaled sform (2, 3, 4) with pixdim=[1, 1, 1] -> physical voxel volume MUST be 24 mm^3, not 1 mm^3!
+  const scaledVol = makeNifti1Float32([3, 3, 3], () => 10, { pixDims: [1, 1, 1], sformCode: 4 });
+  const dvScaled = new DataView(scaledVol.buffer);
+  dvScaled.setFloat32(280, 2, true);
+  dvScaled.setFloat32(300, 3, true);
+  dvScaled.setFloat32(320, 4, true);
+  const decScaled = decodeNifti1Volume(scaledVol);
+  assert.ok(Math.abs(decScaled.voxelVolumeMm3 - 24) < 1e-6, `Expected 24 mm^3 from |det(sform)|, got ${decScaled.voxelVolumeMm3}`);
+
+  const scaledLbl = new Uint8Array(scaledVol);
+  const dvLbl = new DataView(scaledLbl.buffer);
+  for (let i = 0; i < 27; i++) dvLbl.setFloat32(352 + i * 4, i === 0 ? 1 : 0, true);
+  const voluScaled = await computeVolumetryFromNiftiBytes(scaledVol, scaledLbl);
+  assert.ok(Math.abs(voluScaled.voxelVolumeMm3 - 24) < 1e-6);
+  assert.ok(Math.abs(voluScaled.rows[0].volumeMm3 - 24) < 1e-6);
+
+  // 2. Invalid higher-coded qform (qform_code=4, zero pixdim) + valid MNI sform (sform_code=3) -> unified (sform, xformCode=3)
+  const fallbackVol = makeNifti1Float32([2, 2, 2], () => 5, { pixDims: [1, 1, 1], sformCode: 3 });
+  const dvFb = new DataView(fallbackVol.buffer);
+  dvFb.setInt16(252, 4, true); // higher qform_code=4
+  dvFb.setFloat32(80, 0, true); // invalid pixdim[1]=0 invalidates qform
+  const decFb = decodeNifti1Volume(fallbackVol);
+  assert.equal(decFb.xformCode, 3, "Must select valid sformCode=3 paired with sform when higher-coded qform is invalid");
+  assert.ok(decFb.affineMm);
+
+  // 3. Out-of-range 4D frame throws explicitly instead of silently clamping
+  const vol4d = makeNifti1Float32([2, 2, 2, 3], () => 1);
+  assert.throws(() => decodeNifti1Volume(vol4d, { frame: 3 }), /out of range/i);
+  assert.throws(() => decodeNifti1Volume(vol4d, { frame: -1 }), /out of range/i);
+
+  // 4. Dual-volume math rejects coded + uncoded combination AND uncoded pixdim mismatch
+  const codedMask = makeNifti1Float32([3, 3, 3], () => 1, { pixDims: [2, 2, 2], sformCode: 4, originMm: [10, 0, 0] });
+  const uncodedMask = makeNifti1Float32([3, 3, 3], () => 1, { pixDims: [2, 2, 2], sformCode: 0 });
+  const uncodedDifferentSpacing = makeNifti1Float32([3, 3, 3], () => 1, { pixDims: [3, 3, 3], sformCode: 0 });
+  await assert.rejects(
+    computeVolumeMathNiftiBytes({ op: "intersect", primaryBytes: codedMask, secondaryBytes: uncodedMask }),
+    /Coordinate space mismatch/i,
+  );
+  await assert.rejects(
+    computeVolumeMathNiftiBytes({ op: "intersect", primaryBytes: uncodedMask, secondaryBytes: uncodedDifferentSpacing }),
+    /Voxel spacing mismatch/i,
+  );
+});
+
+test("Wave AF Round 2: writable-mounted inputs redirect cleanly to memory derivatives, volume math respects AbortSignal, DWI rejects corrupt NIfTI, and EEG normalizes V/mV + rejects edge/zero peak alpha", async () => {
+  // 1. Writable mount redirection via memoryOutputPathFor + saveBrainMaskArtifact
+  const ws = new Workspace(new LocalMemoryFs());
+  const rwFs = new LocalMemoryFs();
+  ws.folders.set("rw-bids", Object.assign(rwFs, { isReadOnly: () => false }));
+  const mappedRw = memoryOutputPathFor(ws, "rw-bids/sub-01/T1w.nii.gz");
+  assert.equal(mappedRw.redirected, true);
+  assert.equal(mappedRw.path, "derivatives/rw-bids/sub-01/T1w.nii.gz");
+
+  const committed: string[] = [];
+  const vol = decodeNifti1Volume(
+    makeNifti1Float32([6, 6, 6], (x, y, z) => (x >= 1 && x <= 4 && y >= 1 && y <= 4 && z >= 1 && z <= 4 ? 200 : 10)),
+  ).vol;
+  const saved = await saveBrainMaskArtifact({
+    vol: { ...vol, id: "v-rw", name: "T1w.nii.gz" },
+    srcWsPath: "rw-bids/sub-01/T1w.nii.gz",
+    io: {
+      readFile: async () => new Uint8Array(),
+      // outputPathFor leaves RW mount unredirected; memoryOutputPathFor MUST redirect it!
+      outputPathFor: (wanted) => ({ path: wanted, redirected: false }),
+      memoryOutputPathFor: (wanted) => memoryOutputPathFor(ws, wanted),
+      uniquePath: async (dir, name) => (dir ? `${dir}/${name}` : name),
+      commitMemoryFile: async (path) => {
+        if (ws.mountedRootFor(path)) throw new Error("Mounted write refused");
+        committed.push(path);
+      },
+    },
+  });
+  assert.match(saved.maskPath, /^derivatives\/rw-bids\/sub-01\/T1w_brainmask\.nii(\.gz)?$/);
+  assert.deepEqual(committed, [saved.maskPath]);
+
+  // 2. Volume math AbortSignal cancels before committing output to /data
+  const maskA = makeNifti1Float32([4, 4, 4], () => 1);
+  await ws.write("cancel_in.nii", maskA);
+  const ctx = makeStorageCtx(ws);
+  const ac = new AbortController();
+  const origRead = ws.read.bind(ws);
+  ws.read = async (p: string) => {
+    const data = await origRead(p);
+    if (p === "cancel_in.nii") ac.abort();
+    return data;
+  };
+  await assert.rejects(
+    runVolumeMath(ctx, { op: "dilate", inputPath: "cancel_in.nii", outputPath: "cancel_out.nii", signal: ac.signal }),
+    /aborted/i,
+  );
+  assert.equal(ws.memory.stat("/cancel_out.nii"), undefined, "Aborted volume math must never write output to /data");
+  ws.read = origRead;
+
+  // 3. DWI inspection rejects corrupt 10-byte NIfTI even when .bval/.bvec are valid
+  await ws.write("corrupt_dwi.nii", new Uint8Array(10));
+  await ws.write("corrupt_dwi.bval", new TextEncoder().encode("0 1000\n"));
+  await ws.write("corrupt_dwi.bvec", new TextEncoder().encode("0 1\n0 0\n0 0\n"));
+
+  // 4. EEG bandpower normalizes mV channels to uV^2 (20 uV == 0.02 mV -> ~200 uV^2, NOT 0.0002!)
+  const edfMv = makeSyntheticEdfSine("Oz", 10, 0.02, 256, 4, { unit: "mV", physMax: 1 });
+  await ws.write("rest_mv.edf", edfMv);
+
+  const bridge = {
+    stat: async (p: string) => {
+      const st = ws.memory.stat(`/${p}`);
+      if (!st) throw new Error(`Not found: ${p}`);
+      return { dir: st.type === "dir", size: st.size, mtimeMs: st.mtimeMs };
+    },
+    read: async (p: string) => {
+      const data = await ws.read(p);
+      if (!data) throw new Error(`Not found: ${p}`);
+      return data;
+    },
+    readRange: async (p: string, off: number, len: number) => {
+      const data = await ws.read(p);
+      if (!data) throw new Error(`Not found: ${p}`);
+      return data.subarray(off, Math.min(data.byteLength, off + len));
+    },
+    runVolumeMath: (opts: Parameters<typeof runVolumeMath>[1]) => runVolumeMath(ctx, opts),
+  } as unknown as NeurodeskBridge;
+  const tools = new Map(
+    createNeurodeskAiTools({ getBridge: () => bridge, executeCommand: async () => ({}) }).map((t) => [t.name, t.tool]),
+  );
+
+  const badDwi = (await tools.get("neurodesk_dwi_inspect")!.execute({ path: "corrupt_dwi.nii" })) as Record<string, unknown>;
+  assert.equal(badDwi.success, false);
+  assert.match(String(badDwi.error), /truncated|Invalid/i);
+
+  const mvRes = (await tools.get("neurodesk_eeg_bandpower")!.execute({ path: "rest_mv.edf", durationSec: 4 })) as Record<string, unknown>;
+  assert.equal(mvRes.success, true);
+  const mvCh0 = (mvRes.channels as Array<Record<string, unknown>>)[0];
+  assert.equal(mvCh0.unitNormalizedToUv, true);
+  assert.ok(
+    Math.abs(Number(mvCh0.totalPowerUv2) - 200) < 20,
+    `Expected mV 0.02 sin(10Hz) normalized to ~200 uV^2, got ${mvCh0.totalPowerUv2}`,
+  );
+
+  // 5. All-zero signal AND monotonic 1/f spectrum without alpha bump return peakAlphaHz === null
+  const zeros = new Float64Array(256 * 4);
+  const zeroBp = computeEegBandPowerFromPsd(computeWelchPsd([zeros], 256));
+  assert.equal(zeroBp.peakAlphaHz, null);
+
+  const freqs = new Float64Array(64);
+  const oneOverF = new Float64Array(64);
+  for (let k = 0; k < 64; k++) {
+    freqs[k] = k * 0.5;
+    oneOverF[k] = k === 0 ? 100 : 100 / (freqs[k] * freqs[k]);
+  }
+  const flatSlopeBp = computeEegBandPowerFromPsd({
+    freqs,
+    psd: oneOverF,
+    db: new Float64Array(64),
+    df: 0.5,
+    nperseg: 512,
+    segmentCount: 3,
+    fs: 256,
+    insufficientData: false,
+  });
+  assert.equal(flatSlopeBp.peakAlphaHz, null, "Monotonic 1/f spectrum with no local peak must not report 8 Hz band edge");
 });

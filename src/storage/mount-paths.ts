@@ -67,3 +67,28 @@ export function outputPathFor(
   const redirectedPath = rest ? `${prefix}/${top}/${rest}` : `${prefix}/${top}`;
   return { path: redirectedPath, redirected: true, mountName: top };
 }
+
+/**
+ * Computes a guaranteed non-mounted in-memory `/data` output path for atomic memory-only
+ * artifact commits (`Workspace.commitStagedMemoryFiles`). Redirects BOTH read-only and
+ * writable mounted host folders `<mount>/<rel>` into `derivatives/<mount>/<rel>`
+ * (or `neurodesk_derivatives/...` when `derivatives` itself is mounted).
+ */
+export function memoryOutputPathFor(
+  workspace: Workspace,
+  wantedPath: string,
+): { path: string; redirected: boolean; mountName?: string } {
+  const clean = wantedPath.replace(/^\/+|\/+$/g, "");
+  if (!clean) return { path: clean, redirected: false };
+  const segs = clean.split("/");
+  const top = segs[0];
+  const mountedRoot = workspace.mountedRootFor?.(clean) ?? (workspace.folders.has(top) ? top : undefined);
+  if (!mountedRoot && !workspace.isReadOnly(clean)) {
+    return { path: clean, redirected: false };
+  }
+  const rest = segs.slice(1).join("/");
+  const prefix = resolveMemoryDerivativesRoot(workspace);
+  const mountName = mountedRoot ?? top;
+  const redirectedPath = rest ? `${prefix}/${mountName}/${rest}` : `${prefix}/${mountName}`;
+  return { path: redirectedPath, redirected: true, mountName };
+}
