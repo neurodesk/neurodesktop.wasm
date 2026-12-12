@@ -28,6 +28,7 @@ import type {
   NiivueLayerSpec,
   NiivueOpenSpec,
   NiivueState,
+  RegQcMode,
 } from "./view-types.ts";
 
 export { normalizeWorkspacePath };
@@ -39,6 +40,62 @@ export type {
   NiivueOpenSpec,
   NiivueState,
 };
+
+/**
+ * Production wiring between `createLayerControls` and `createRegQcSection` for overlay
+ * attachments:
+ * - Preserves `state.selectedLayer` whenever a Registration QC comparison mode is active.
+ * - Invalidates in-flight Volume Math on any unrelated overlay attachment without disturbing
+ *   active Registration QC modes, and syncs RegQC controls (e.g. revealing comparison UI when
+ *   a cluster mask becomes the first overlay).
+ * - Preserves an active Registration QC mode when Volume Math's own delayed preview attaches
+ *   (`skipMathReset: true`).
+ */
+export function createOverlaySyncHooks(deps: {
+  getRegQc: () => {
+    getMode: () => RegQcMode;
+    resetForSceneChange: () => void;
+    resetVolumeMath: () => void;
+    syncControls: () => void;
+  };
+  addOverlayRaw: (
+    layer: NiivueLayerSpec,
+    opts?: {
+      preserveSelectedLayer?: boolean;
+      expectedBackgroundId?: string;
+      shouldAbort?: () => boolean;
+      skipMathReset?: boolean;
+    },
+  ) => Promise<boolean>;
+  onAfterSync?: () => void;
+}) {
+  return {
+    shouldPreserveSelectedLayer: () => deps.getRegQc().getMode() !== "blend",
+    onOverlayAttached: (opts?: { skipMathReset?: boolean }) => {
+      if (!opts?.skipMathReset) {
+        deps.getRegQc().resetVolumeMath();
+      }
+      deps.getRegQc().syncControls();
+    },
+    addOverlayAndSync: async (
+      layer: NiivueLayerSpec,
+      opts?: {
+        preserveSelectedLayer?: boolean;
+        expectedBackgroundId?: string;
+        shouldAbort?: () => boolean;
+        skipMathReset?: boolean;
+      },
+    ): Promise<boolean> => {
+      if (!opts?.skipMathReset) {
+        deps.getRegQc().resetForSceneChange();
+      }
+      const added = await deps.addOverlayRaw(layer, opts);
+      deps.getRegQc().syncControls();
+      deps.onAfterSync?.();
+      return added;
+    },
+  };
+}
 
 /**
  * Mounts an interactive NiiVue viewer inside `container` with layer management,
@@ -192,6 +249,14 @@ export function createNiivueViewer(
     emitStateChange,
   });
 
+  const overlaySyncHooks = createOverlaySyncHooks({
+    getRegQc: () => regQcSection,
+    addOverlayRaw: (layer, opts) => layerControls.addOverlay(layer, opts),
+    onAfterSync: () => {
+      if (histogramSection.isVisible()) histogramSection.refresh();
+    },
+  });
+
   const layerControls = createLayerControls({
     nv,
     spec,
@@ -204,35 +269,12 @@ export function createNiivueViewer(
     updateAnalysisVisibility,
     refreshRoiStatsPanel: () => roiSection.refreshRoiStatsPanel(),
     refreshTimeSeriesPanel: () => qcSection.refreshTimeSeriesPanel(),
-    shouldPreserveSelectedLayer: () => regQcSection.getMode() !== "blend",
-    onOverlayAttached: (opts) => {
-      // Invalidate any in-flight Volume Math run whenever an unrelated overlay attaches
-      // (including delayed Quick Ops, Cluster-mask previews, or async regular overlays)
-      // without disturbing active Registration QC comparison modes (e.g. Checkerboard/Wipe/Blink).
-      // Only the math run's own preview attachment passes `skipMathReset: true`.
-      if (!opts?.skipMathReset) {
-        regQcSection.resetVolumeMath();
-      }
-      regQcSection.syncControls();
-    },
+    shouldPreserveSelectedLayer: overlaySyncHooks.shouldPreserveSelectedLayer,
+    onOverlayAttached: overlaySyncHooks.onOverlayAttached,
     emitStateChange,
   });
 
-  const addOverlayAndSync = async (
-    layer: NiivueLayerSpec,
-    opts?: {
-      preserveSelectedLayer?: boolean;
-      expectedBackgroundId?: string;
-      shouldAbort?: () => boolean;
-      skipMathReset?: boolean;
-    },
-  ): Promise<boolean> => {
-    regQcSection.resetForSceneChange({ skipVolumeMath: opts?.skipMathReset });
-    const added = await layerControls.addOverlay(layer, opts);
-    regQcSection.syncControls();
-    if (histogramSection.isVisible()) histogramSection.refresh();
-    return added;
-  };
+  const addOverlayAndSync = overlaySyncHooks.addOverlayAndSync;
 
   const meshSection = createMeshSection({
     nv,

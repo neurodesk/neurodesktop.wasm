@@ -909,14 +909,12 @@ export function createRegQcSection(deps: RegQcSectionDeps) {
     runVolumeMath: volumeMathSection.runVolumeMath,
     resetVolumeMath: volumeMathSection.reset,
     syncControls: syncUi,
-    resetForSceneChange: (opts?: { skipVolumeMath?: boolean }) => {
+    resetForSceneChange: () => {
       const wasMasked = mode === "wipe" || mode === "checkerboard";
       stopBlink(true);
       mode = "blend";
       volumetrySection.reset();
-      if (!opts?.skipVolumeMath) {
-        volumeMathSection.reset();
-      }
+      volumeMathSection.reset();
       if (wasMasked && !state.disposed && state.ready) {
         try {
           nv.updateGLVolume();

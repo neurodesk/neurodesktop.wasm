@@ -21,6 +21,7 @@ import {
 } from "../../src/storage/offline-readiness.ts";
 import type { OpfsSummaryReader, StorageSummary } from "../../src/storage/storage-summary.ts";
 import { decodeNifti1Volume, encodeNifti1Float32Volume } from "../../src/niivue/nifti1-io.ts";
+import { createOverlaySyncHooks } from "../../src/niivue/view.ts";
 import { createNiivueViewState } from "../../src/niivue/view-context.ts";
 import { createLayerControls } from "../../src/niivue/view-layers.ts";
 import { createRegQcSection } from "../../src/niivue/view-regqc.ts";
@@ -1319,18 +1320,18 @@ test("Wave AG Round 5: unrelated delayed overlay attachment cancels in-flight Vo
     assert.equal(writtenPaths.length, 1);
     assert.equal(volumes.length, 4);
 
-    // 4) Behavioral RegQC + LayerControls + VolumeMath check:
-    //    - A cluster-mask preview cancels in-flight Volume Math while preserving active Checkerboard mode.
-    //    - A delayed Quick Op attaching while Blink/Checkerboard is active preserves `state.selectedLayer`.
+    // 4) Production `createOverlaySyncHooks` + `createLayerControls` + `createRegQcSection` wiring check:
+    //    - First cluster-mask preview on a single-volume scene reveals comparison controls (`regQc.syncControls()`).
+    //    - Delayed Volume Math preview attaching after user switches to Checkerboard preserves Checkerboard + selectedLayer.
+    //    - Cluster-mask preview cancels in-flight Volume Math while preserving active Checkerboard mode.
+    //    - Delayed Quick Op attaching while Blink is active preserves Blink + selectedLayer.
     const regState = createNiivueViewState();
     regState.ready = true;
-    regState.selectedLayer = 1;
+    regState.selectedLayer = 0;
     const regVols: Array<Record<string, unknown>> = [
       { id: "r-bg", name: "t1.nii.gz", opacity: 1, hdr: { dims: [3, 4, 4, 4], pixDims: [1, 2, 2, 2], xyzt_units: 2, sform_code: 4 }, img: new Float32Array(64).fill(100) },
-      { id: "r-ov1", name: "reg.nii.gz", opacity: 0.7, hdr: { dims: [3, 4, 4, 4], pixDims: [1, 2, 2, 2], xyzt_units: 2, sform_code: 4 }, img: new Float32Array(64).fill(80) },
     ];
     regState.volumeWorkspacePaths.set("r-bg", "t1.nii.gz");
-    regState.volumeWorkspacePaths.set("r-ov1", "reg.nii.gz");
     const regNv = {
       volumes: regVols,
       scene: {},
@@ -1346,7 +1347,13 @@ test("Wave AG Round 5: unrelated delayed overlay attachment cancels in-flight Vo
       saveScene: () => {},
       refreshLayers: () => {},
       async addVolumeFromUrl(spec: { name: string }) {
-        const added = { id: `r-ov-${regVols.length}`, name: spec.name, opacity: 0.6 };
+        const added = {
+          id: `r-ov-${regVols.length}`,
+          name: spec.name,
+          opacity: 0.6,
+          hdr: { dims: [3, 4, 4, 4], pixDims: [1, 2, 2, 2], xyzt_units: 2, sform_code: 4 },
+          img: new Float32Array(64).fill(80),
+        };
         regVols.push(added);
         return added;
       },
@@ -1361,6 +1368,9 @@ test("Wave AG Round 5: unrelated delayed overlay attachment cancels in-flight Vo
     };
     const regGate = {
       release: undefined as (() => void) | undefined,
+      reset() {
+        this.release = undefined;
+      },
       fire() {
         this.release?.();
       },
@@ -1373,7 +1383,12 @@ test("Wave AG Round 5: unrelated delayed overlay attachment cancels in-flight Vo
       },
     };
     let regQc: ReturnType<typeof createRegQcSection> | undefined;
-    const regLayers = createLayerControls({
+    let regLayers: ReturnType<typeof createLayerControls> | undefined;
+    const prodHooks = createOverlaySyncHooks({
+      getRegQc: () => regQc!,
+      addOverlayRaw: (layer, opts) => regLayers!.addOverlay(layer, opts),
+    });
+    regLayers = createLayerControls({
       nv: regNv as unknown as Parameters<typeof createLayerControls>[0]["nv"],
       spec: { volumes: [{ path: "t1.nii.gz" }] },
       io: {
@@ -1399,11 +1414,8 @@ test("Wave AG Round 5: unrelated delayed overlay attachment cancels in-flight Vo
       updateAnalysisVisibility: () => {},
       refreshRoiStatsPanel: () => {},
       refreshTimeSeriesPanel: () => {},
-      shouldPreserveSelectedLayer: () => regQc?.getMode() !== "blend",
-      onOverlayAttached: (opts) => {
-        if (!opts?.skipMathReset) regQc?.resetVolumeMath();
-        regQc?.syncControls();
-      },
+      shouldPreserveSelectedLayer: prodHooks.shouldPreserveSelectedLayer,
+      onOverlayAttached: prodHooks.onOverlayAttached,
       emitStateChange: () => {},
     });
     regQc = createRegQcSection({
@@ -1422,17 +1434,46 @@ test("Wave AG Round 5: unrelated delayed overlay attachment cancels in-flight Vo
       },
       dom: regDom,
       state: regState,
-      addOverlay: async (layer, opts) => {
-        regQc?.resetForSceneChange({ skipVolumeMath: opts?.skipMathReset });
-        return regLayers.addOverlay(layer, opts);
-      },
+      addOverlay: prodHooks.addOverlayAndSync,
       emitStateChange: () => {},
     });
 
     try {
-      // Enable Checkerboard comparison on layer 1, start Volume Math, then preview a cluster mask
+      // (a) Single-volume scene: comparison controls start hidden; first cluster mask preview reveals them via onOverlayAttached!
+      regQc.syncControls();
+      const compareWrap = (regQc.element as unknown as MiniElement).children.find(
+        (c) => c.dataset?.testid === "nv-regqc-compare",
+      );
+      assert.ok(compareWrap, "Expected nv-regqc-compare element in RegQC bar");
+      assert.equal(compareWrap.hidden, true, "Comparison controls should start hidden with only 1 volume");
+      await regLayers.addOverlay({ path: "derivatives/first_cluster_mask.nii.gz" }, { preserveSelectedLayer: true });
+      assert.equal(
+        compareWrap.hidden,
+        false,
+        "First cluster-mask preview must reveal RegQC comparison controls via production onOverlayAttached",
+      );
+      regState.selectedLayer = 1;
+
+      // (b) Delayed Volume Math preview started in Blend, user switches to Checkerboard while uniquePath is pending:
+      //     preview attaches, but Checkerboard mode and selectedLayer=1 MUST both survive!
+      regQc.setRegQcMode("blend");
+      regGate.reset();
+      const delayedMath = regQc.runVolumeMath({ op: "binarize", minThreshold: 60, addAsOverlay: true });
+      for (let i = 0; i < 20 && !regGate.release; i++) {
+        await new Promise((r) => setTimeout(r, 5));
+      }
+      assert.ok(regGate.release);
       regQc.setRegQcMode("checkerboard");
       assert.equal(regQc.getMode(), "checkerboard");
+      regGate.fire();
+      const delayedRes = await delayedMath;
+      assert.equal(delayedRes.addedAsOverlay, true);
+      assert.equal(regQc.getMode(), "checkerboard", "Delayed Volume Math preview must NOT reset active Checkerboard comparison");
+      assert.equal(regState.selectedLayer, 1, "Delayed Volume Math preview must preserve selected comparison layer during Checkerboard");
+
+      // (c) Cluster-mask preview cancels in-flight Volume Math while preserving active Checkerboard mode
+      regWrites.length = 0;
+      regGate.reset();
       const inFlightMath = regQc.runVolumeMath({ op: "binarize", minThreshold: 60, addAsOverlay: true });
       for (let i = 0; i < 20 && !regGate.release; i++) {
         await new Promise((r) => setTimeout(r, 5));
@@ -1445,7 +1486,7 @@ test("Wave AG Round 5: unrelated delayed overlay attachment cancels in-flight Vo
       assert.equal(regQc.getMode(), "checkerboard", "Cluster preview must preserve active Checkerboard comparison");
       assert.equal(regState.selectedLayer, 1, "Cluster preview must preserve selected comparison layer");
 
-      // Start delayed Quick Op while in blend, switch to Blink during WASM execution, then let Quick Op attach
+      // (d) Delayed Quick Op started in Blend, user switches to Blink during WASM execution, then Quick Op attaches
       regQc.setRegQcMode("blend");
       const quickPromise = regLayers.runQuickOp("otsuMask");
       for (let i = 0; i < 20 && !quickOpGate.release; i++) {
