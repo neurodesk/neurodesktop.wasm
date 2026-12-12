@@ -181,7 +181,26 @@ function isSafeRelativeManifestPath(raw: unknown): raw is string {
   if (s.startsWith("/") || s.includes("\\") || s.includes("\0") || s.includes("?") || s.includes("#")) return false;
   if (/^[a-z][a-z0-9+.-]*:/i.test(s)) return false;
   const parts = s.split("/");
-  return parts.every((p) => p.length > 0 && p !== "." && p !== "..");
+  for (const p of parts) {
+    if (!p || p === "." || p === "..") return false;
+    let decoded = p;
+    try {
+      decoded = decodeURIComponent(p);
+    } catch {
+      return false;
+    }
+    if (
+      !decoded ||
+      decoded === "." ||
+      decoded === ".." ||
+      decoded.includes("/") ||
+      decoded.includes("\\") ||
+      decoded.includes("\0")
+    ) {
+      return false;
+    }
+  }
+  return true;
 }
 
 async function sha256HexBuffer(buf: ArrayBuffer): Promise<string> {
@@ -224,8 +243,9 @@ export function parseJupyterPrecacheManifest(raw: unknown): JupyterPrecacheManif
     if (!isSafeRelativeManifestPath(rec.path)) {
       throw new Error(`Unsafe JupyterLite precache manifest path: ${String(rec.path)}`);
     }
-    const normalizedPathname = new URL(rec.path, "https://precache.local/jupyter/").pathname;
-    if (!normalizedPathname.startsWith("/jupyter/") || normalizedPathname === "/jupyter/") {
+    const sentinelPrefix = "/_s1/_s2/jupyter/";
+    const normalizedPathname = new URL(rec.path, `https://precache.local${sentinelPrefix}`).pathname;
+    if (!normalizedPathname.startsWith(sentinelPrefix) || normalizedPathname === sentinelPrefix) {
       throw new Error(`Unsafe JupyterLite precache manifest path: ${rec.path}`);
     }
     if (seen.has(rec.path) || seenNormalizedUrls.has(normalizedPathname)) {
@@ -334,14 +354,22 @@ export async function resolveActiveJupyterShellCacheName(
   try {
     for (let pass = 0; pass < 2; pass++) {
       const { candidates, sawVanishedPointer } = await listScopedActivePointers(baseHref, cs);
-      let sawMissing = sawVanishedPointer;
+      if (sawVanishedPointer && pass === 0) {
+        // A pointer vanished between keys() and match() (live refresh in progress):
+        // re-scan before returning any surviving older candidate.
+        continue;
+      }
+      let sawMissing = false;
       for (const c of candidates) {
         if (await cs.has(c.cacheName)) {
+          if (sawMissing && pass === 0) {
+            // A higher-precedence generation vanished at has(): re-scan once before accepting an older candidate.
+            break;
+          }
           return c.cacheName;
         }
         sawMissing = true;
       }
-      // If a pointer vanished between keys()/match() OR a generation vanished at has() during a live swap, re-scan once.
       if (!sawMissing) break;
     }
     if (await cs.has(JUPYTER_SHELL_CACHE_NAME)) {
@@ -526,6 +554,9 @@ async function runStagedJupyterPrecache(
           if (idx >= total) return;
           const entry = manifest.files[idx];
           const fileUrl = new URL(entry.path, jupyterBase).href;
+          if (!fileUrl.startsWith(jupyterBase)) {
+            throw new Error(`Refusing to precache path escaping deployment root: ${entry.path}`);
+          }
           try {
             const resp = await fetchFn(fileUrl, {
               cache: "no-cache",

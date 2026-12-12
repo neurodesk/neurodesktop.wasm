@@ -1431,16 +1431,21 @@ test("Wave AF Round 4: multi-deploy same-origin isolation, unlocked clear-vs-pub
     const remainingGcPtrs = await gcStore.get(JUPYTER_SHELL_ACTIVE_CACHE_NAME)!.keys();
     assert.equal(remainingGcPtrs.length, 1, "Expected exactly 1 active pointer after sequential unlocked refresh");
 
-    // (d) Pointer vanishing between keys() and match() during a live refresh MUST trigger re-scan and resolve newGen
+    // (d) Pointer vanishing between keys() and match() WITH a surviving older pointer present
+    //     MUST rescan before accepting the older candidate and resolve newGen!
     const vanishStore = new Map<string, MemoryCache>();
     const ptrBucket = new MemoryCache();
     vanishStore.set(JUPYTER_SHELL_ACTIVE_CACHE_NAME, ptrBucket);
+    const staleOlderGen = "neurodesk-jupyter-shell-gen-older-0";
     const oldGen = "neurodesk-jupyter-shell-gen-old-1";
     const newGen = "neurodesk-jupyter-shell-gen-new-2";
+    vanishStore.set(staleOlderGen, new MemoryCache());
     vanishStore.set(newGen, new MemoryCache());
     const basePtr = new URL("./jupyter/precache-active.json", baseA).href;
+    const olderPtrKey = `${basePtr}?gen=${encodeURIComponent(staleOlderGen)}`;
     const oldPtrKey = `${basePtr}?gen=${encodeURIComponent(oldGen)}`;
     const newPtrKey = `${basePtr}?gen=${encodeURIComponent(newGen)}`;
+    await ptrBucket.put(olderPtrKey, new Response(JSON.stringify({ cacheName: staleOlderGen, publishedAtMs: 50 })));
     await ptrBucket.put(oldPtrKey, new Response(JSON.stringify({ cacheName: oldGen, publishedAtMs: 100 })));
     let simulatedSwap = false;
     const vanishCs = {
@@ -1469,7 +1474,36 @@ test("Wave AF Round 4: multi-deploy same-origin isolation, unlocked clear-vs-pub
       keys: async () => [...vanishStore.keys()],
     } as unknown as CacheStorage;
     const resolvedAfterVanish = await resolveActiveJupyterShellCacheName(baseA, vanishCs);
-    assert.equal(resolvedAfterVanish, newGen, "Resolver must re-scan when an enumerated pointer vanishes before match()");
+    assert.equal(resolvedAfterVanish, newGen, "Resolver must rescan before falling back to an older surviving pointer");
+
+    // (e) Unlocked cleanup MUST preserve a newer peer publisher's pointer & generation
+    const newerStore = new Map<string, MemoryCache>();
+    const newerGen = "neurodesk-jupyter-shell-gen-future-peer";
+    const newerBucket = new MemoryCache();
+    newerStore.set(newerGen, newerBucket);
+    const newerPtrBucket = new MemoryCache();
+    const newerPtrKey = `${basePtr}?gen=${encodeURIComponent(newerGen)}`;
+    await newerPtrBucket.put(
+      newerPtrKey,
+      new Response(JSON.stringify({ cacheName: newerGen, publishedAtMs: Date.now() + 60_000 })),
+    );
+    newerStore.set(JUPYTER_SHELL_ACTIVE_CACHE_NAME, newerPtrBucket);
+    const newerCs = {
+      has: async (n: string) => newerStore.has(n),
+      open: async (n: string) => {
+        let c = newerStore.get(n);
+        if (!c) {
+          c = new MemoryCache();
+          newerStore.set(n, c);
+        }
+        return c;
+      },
+      delete: async (n: string) => newerStore.delete(n),
+      keys: async () => [...newerStore.keys()],
+    } as unknown as CacheStorage;
+    await cacheJupyterLiteShell({ baseHref: baseA, cacheStorage: newerCs, fetchImpl: makeFetchFor(baseA, signedA) });
+    assert.equal(newerStore.has(newerGen), true, "Unlocked cleanup must never delete a newer peer generation");
+    assert.ok(await newerPtrBucket.match(newerPtrKey), "Unlocked cleanup must never delete a newer peer pointer");
   } finally {
     if (origLocksDesc) {
       Object.defineProperty(globalThis.navigator, "locks", origLocksDesc);
@@ -1478,7 +1512,7 @@ test("Wave AF Round 4: multi-deploy same-origin isolation, unlocked clear-vs-pub
     }
   }
 
-  // 3. Duplicate manifest paths (exact & URL-normalized) AND percent-encoded traversal (%2e%2e) MUST be rejected
+  // 3. Duplicate manifest paths (exact & URL-normalized) AND percent-encoded traversal (including subpath escape) MUST be rejected
   const dupManifest = {
     ...signedA.manifest,
     files: [...signedA.manifest.files, { path: "index.html", bytes: 1 }],
@@ -1501,6 +1535,14 @@ test("Wave AF Round 4: multi-deploy same-origin isolation, unlocked clear-vs-pub
     ],
   };
   assert.throws(() => parseJupyterPrecacheManifest(encodedTraversalManifest), /Unsafe/i);
+  const subpathEscapeManifest = {
+    ...signedA.manifest,
+    files: [
+      ...signedA.manifest.files,
+      { path: "%2e%2e/%2e%2e/jupyter/escape.js", bytes: 2, sha256: "a".repeat(64) },
+    ],
+  };
+  assert.throws(() => parseJupyterPrecacheManifest(subpathEscapeManifest), /Unsafe/i);
 
   // 4. Blank BrainVision .vhdr unit MUST report unitAssumedUv=true and unitNormalizedToUv=false
   const ws = new Workspace(new LocalMemoryFs());

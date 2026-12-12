@@ -80,13 +80,19 @@ async function listScopedActiveJupyterPointers() {
 
 async function resolveActiveJupyterShellCacheName() {
   try {
-    // Re-scan once if a pointer vanished between keys()/match() OR a generation vanished
-    // at caches.has() during a live refresh swap.
+    // Re-scan once BEFORE returning any surviving older candidate if a pointer vanished
+    // between keys()/match() OR a higher-precedence generation vanished at caches.has().
     for (let pass = 0; pass < 2; pass++) {
       const { candidates, sawVanishedPointer } = await listScopedActiveJupyterPointers();
-      let sawMissing = sawVanishedPointer;
+      if (sawVanishedPointer && pass === 0) {
+        continue;
+      }
+      let sawMissing = false;
       for (const c of candidates) {
         if (await caches.has(c.cacheName)) {
+          if (sawMissing && pass === 0) {
+            break;
+          }
           return c.cacheName;
         }
         sawMissing = true;
