@@ -4763,3 +4763,488 @@ test("Wave AH Round 15 regressions: delta-rebase prevents post-failure resurrect
   assert.equal(h7Provs.find((p) => p.id === "local-1")?.model, smol360Id);
   assert.equal(h7Provs.find((p) => p.id === "local-2")?.model, smol360Id);
 });
+
+test("Wave AH Round 16 regressions: late convergence save-ok/fetch-fail rejection, immutable plugin.data.user checkpoints against sync & stateChanged mutations, preflight reload failure recording & retry restore, implicit first-provider default guard, direct registry.set isolation, nested field patches, and provider reordering", async () => {
+  const [qwenId, smol360Id] = BROWSER_LOCAL_MODELS;
+  const pluginId = "@jupyter-ai/jupyternaut-lite:settings-model";
+
+  function createFullHarness(opts: {
+    initialProviders: LocalModelProviderConfigLike[];
+    defaultProvider: string;
+    onSave?: (callNum: number, snapshotRaw: string) => Promise<void>;
+    onFetch?: (callNum: number) => Promise<void>;
+  }) {
+    let durableData: Record<string, unknown> = {
+      defaultProvider: opts.defaultProvider,
+      providers: structuredClone(opts.initialProviders),
+      toolsEnabled: true,
+      useSameProviderForChatAndCompleter: true,
+    };
+    let saveCalls = 0;
+    let fetchCalls = 0;
+    const plugin = {
+      id: pluginId,
+      raw: JSON.stringify(durableData, null, 2),
+      data: { composite: structuredClone(durableData), user: structuredClone(durableData) },
+    };
+    const plugins: Record<string, typeof plugin> = { [pluginId]: plugin };
+    const _saveQueue = new Map<string, Promise<unknown>>();
+    const pluginChangedSlots: Array<(sender: unknown, id: string) => void> = [];
+    const stateChangedSlots: Array<() => void> = [];
+    const _config: {
+      defaultProvider: string;
+      providers: LocalModelProviderConfigLike[];
+      toolsEnabled: boolean;
+      useSameProviderForChatAndCompleter: boolean;
+    } = {
+      defaultProvider: opts.defaultProvider,
+      providers: plugin.data.composite.providers as LocalModelProviderConfigLike[],
+      toolsEnabled: true,
+      useSameProviderForChatAndCompleter: true,
+    };
+    const _loadFromSettings = () => {
+      _config.defaultProvider = String(plugin.data.composite.defaultProvider ?? "");
+      _config.providers = plugin.data.composite.providers as LocalModelProviderConfigLike[];
+      _config.toolsEnabled = Boolean(plugin.data.composite.toolsEnabled);
+      _config.useSameProviderForChatAndCompleter =
+        plugin.data.composite.useSameProviderForChatAndCompleter !== false;
+    };
+    const emitPluginChanged = (id: string) => {
+      // Mirror AISettingsModel subscribing before controller installs: _loadFromSettings + stateChanged first!
+      _loadFromSettings();
+      for (const fn of [...stateChangedSlots]) fn();
+      for (const slot of [...pluginChangedSlots]) slot(registry, id);
+    };
+    const registry = {
+      plugins,
+      _saveQueue,
+      pluginChanged: {
+        connect: (slot: (sender: unknown, id: string) => void) => {
+          pluginChangedSlots.push(slot);
+          return true;
+        },
+      },
+      reload: async (id: string) => {
+        fetchCalls += 1;
+        await opts.onFetch?.(fetchCalls);
+        const fresh = structuredClone(durableData);
+        plugins[id].raw = JSON.stringify(fresh, null, 2);
+        plugins[id].data = { composite: fresh, user: structuredClone(fresh) };
+        emitPluginChanged(id);
+        return { dispose: () => {} };
+      },
+      set: (id: string, key: string, value: unknown): Promise<void> => {
+        const parsed = JSON.parse(plugins[id].raw) as Record<string, unknown>;
+        parsed[key] = structuredClone(value);
+        plugins[id].raw = JSON.stringify(parsed, null, 2);
+        const snapshot = plugins[id].raw;
+        const prev = _saveQueue.get(id) ?? Promise.resolve();
+        const queued: Promise<void> = prev
+          .catch(() => {})
+          .then(async () => {
+            saveCalls += 1;
+            await opts.onSave?.(saveCalls, snapshot);
+            durableData = JSON.parse(snapshot) as Record<string, unknown>;
+            fetchCalls += 1;
+            await opts.onFetch?.(fetchCalls);
+            const fresh = structuredClone(durableData);
+            plugins[id].raw = JSON.stringify(fresh, null, 2);
+            plugins[id].data = { composite: fresh, user: structuredClone(fresh) };
+            emitPluginChanged(id);
+          });
+        _saveQueue.set(id, queued);
+        return queued.finally(() => {
+          if (_saveQueue.get(id) === queued) _saveQueue.delete(id);
+        });
+      },
+    };
+    const rawSettings = {
+      id: pluginId,
+      registry,
+      get plugin() {
+        return plugins[pluginId];
+      },
+      get composite() {
+        return plugins[pluginId].data.composite;
+      },
+      set: (key: string, value: unknown) => registry.set(pluginId, key, value),
+    };
+    const _saveSetting = async (key: string, value: unknown) => {
+      try {
+        await rawSettings.set(key, value);
+      } catch {}
+    };
+    const model: LocalModelSettingsModelLike & {
+      _config: typeof _config;
+      _loadFromSettings: () => void;
+      onStateChanged: (fn: () => void) => void;
+      updateToolsEnabled: (val: boolean) => Promise<void>;
+    } = {
+      _config,
+      _loadFromSettings,
+      onStateChanged: (fn) => stateChangedSlots.push(fn),
+      get config() {
+        return { ..._config };
+      },
+      get providers() {
+        return [..._config.providers];
+      },
+      _settings: rawSettings,
+      addProvider: async (cfg) => {
+        const id = `${cfg.provider}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+        _config.providers.push({ id, ...cfg });
+        if (_config.providers.length === 1) {
+          // Mirror real AISettingsModel.addProvider implicit first-provider default selection!
+          await _saveSetting("providers", _config.providers);
+          _config.defaultProvider = id;
+          await _saveSetting("defaultProvider", id);
+        } else {
+          await _saveSetting("providers", _config.providers);
+        }
+        return id;
+      },
+      updateProvider: async (id, updates) => {
+        const target = _config.providers.find((p) => p.id === id);
+        if (!target) return;
+        Object.assign(target, updates);
+        await _saveSetting("providers", _config.providers);
+      },
+      setActiveProvider: async (id) => {
+        _config.defaultProvider = id;
+        await _saveSetting("defaultProvider", id);
+      },
+      updateToolsEnabled: async (val) => {
+        _config.toolsEnabled = val;
+        await _saveSetting("toolsEnabled", val);
+      },
+    };
+    return {
+      model,
+      registry,
+      rawSettings,
+      getDurable: () => structuredClone(durableData),
+    };
+  }
+
+  // 1 (Codex R15 P1): Late remote defaultProvider switch during manager convergence where save succeeds & post-save fetch rejects MUST reject activation!
+  let failNextFetch1 = false;
+  let switchedMgr1 = false;
+  const h1 = createFullHarness({
+    initialProviders: [
+      { id: "openai-1", name: "OpenAI", provider: "openai", model: "gpt-4" },
+      { id: "local-1", name: "Local", provider: BROWSER_LOCAL_PROVIDER_ID, model: qwenId },
+    ],
+    defaultProvider: "openai-1",
+    onSave: async (_n, raw) => {
+      if (switchedMgr1 && (JSON.parse(raw) as Record<string, unknown>).defaultProvider === "openai-1") {
+        failNextFetch1 = true;
+      }
+    },
+    onFetch: async () => {
+      if (failNextFetch1) {
+        failNextFetch1 = false;
+        throw new Error("Post-save fetch failed during convergence");
+      }
+    },
+  });
+  const mgr1 = {
+    activeProvider: "openai-1",
+    setActiveProvider: async (id: string) => {
+      mgr1.activeProvider = id;
+      if (!switchedMgr1) {
+        switchedMgr1 = true;
+        await h1.model.setActiveProvider!("openai-1");
+      }
+    },
+  };
+  await assert.rejects(
+    () => activateBrowserLocalInSettings(h1.model, qwenId, { getLiveManagers: () => [mgr1] }),
+    /late save failure|Failed to verify|changed away/i,
+    "Activation must never report zero-egress success when durable default switched remote and post-save fetch failed",
+  );
+  assert.equal(h1.getDurable().defaultProvider, "openai-1");
+
+  // 2A & 2B (Codex R15 P2 #1): Immutable plugin.data.user checkpoint prevents queued rejected edit from leaking into rename save (both during 2nd sync and via stateChanged microtask).
+  let rejectModel2 = false;
+  const h2 = createFullHarness({
+    initialProviders: [
+      { id: "openai-1", name: "OpenAI", provider: "openai", model: "gpt-4" },
+      { id: "local-1", name: "Local", provider: BROWSER_LOCAL_PROVIDER_ID, model: qwenId },
+    ],
+    defaultProvider: "local-1",
+    onSave: async (_n, raw) => {
+      const p = (JSON.parse(raw).providers as LocalModelProviderConfigLike[]).find((x) => x.id === "openai-1");
+      if (rejectModel2 && p?.model === "gpt-REJECTED") {
+        throw new Error("Rejected model edit");
+      }
+    },
+  });
+  await syncActiveLocalModelToSettings(h2.model, qwenId);
+  rejectModel2 = true;
+  const s2 = syncActiveLocalModelToSettings(h2.model, qwenId);
+  const rename2 = h2.model.updateProvider!("openai-1", { ...h2.model.providers![0], name: "OpenAI Renamed" });
+  const badModel2 = h2.model.updateProvider!("openai-1", { ...h2.model.providers![0], model: "gpt-REJECTED" });
+  await Promise.all([s2, rename2, badModel2]);
+  let h2O = (h2.getDurable().providers as LocalModelProviderConfigLike[]).find((p) => p.id === "openai-1")!;
+  assert.equal(h2O.name, "OpenAI Renamed");
+  assert.equal(h2O.model, "gpt-4", "Queued rejected model edit must not leak into rename save via mutable composite");
+
+  let fired2b = false;
+  const queued2b: Promise<unknown>[] = [];
+  h2.model.onStateChanged(() => {
+    if (fired2b) return;
+    fired2b = true;
+    queueMicrotask(() => {
+      queued2b.push(
+        h2.model.updateProvider!("openai-1", { ...h2.model.providers![0], name: "OpenAI Microtask" }),
+      );
+      queued2b.push(
+        h2.model.updateProvider!("openai-1", { ...h2.model.providers![0], model: "gpt-REJECTED" }),
+      );
+    });
+  });
+  await h2.model.updateToolsEnabled(false);
+  await Promise.all(queued2b);
+  h2O = (h2.getDurable().providers as LocalModelProviderConfigLike[]).find((p) => p.id === "openai-1")!;
+  assert.equal(h2O.name, "OpenAI Microtask");
+  assert.equal(h2O.model, "gpt-4", "stateChanged microtask rejected model must not leak into rename save");
+
+  // 3 (Codex R15 P2 #2): Failed preflight recovery reload restores verified checkpoint so repeating that exact edit persists once storage recovers.
+  let failSave3 = false;
+  let failFetch3 = false;
+  const h3 = createFullHarness({
+    initialProviders: [
+      { id: "openai-1", name: "OpenAI", provider: "openai", model: "gpt-4" },
+      { id: "local-1", name: "Local", provider: BROWSER_LOCAL_PROVIDER_ID, model: qwenId },
+    ],
+    defaultProvider: "local-1",
+    onSave: async () => {
+      if (failSave3) throw new Error("Save 1 failed");
+    },
+    onFetch: async () => {
+      if (failFetch3) throw new Error("Preflight reload failed");
+    },
+  });
+  await activateBrowserLocalInSettings(h3.model, qwenId);
+  failSave3 = true;
+  await h3.model.updateProvider!("openai-1", { ...h3.model.providers![0], model: "gpt-FAIL1" });
+  failSave3 = false;
+  failFetch3 = true;
+  await h3.model.updateProvider!("openai-1", { ...h3.model.providers![0], model: "gpt-RETRY-OK" });
+  failFetch3 = false;
+  await h3.model.updateProvider!("openai-1", { ...h3.model.providers![0], model: "gpt-RETRY-OK" });
+  assert.equal(
+    (h3.getDurable().providers as LocalModelProviderConfigLike[]).find((p) => p.id === "openai-1")?.model,
+    "gpt-RETRY-OK",
+    "Deliberate retry after failed preflight recovery reload must persist",
+  );
+
+  // 4 (Opus R15 P2): Unrelated toolsEnabled failure + one-shot fetch failure during activation records providers failure and aborts BEFORE setActiveProvider, preserving remote default!
+  let failTools4 = false;
+  let failFetchOnce4 = false;
+  const h4 = createFullHarness({
+    initialProviders: [
+      { id: "r1", name: "Remote 1", provider: "openai", model: "gpt-4" },
+      { id: "local-1", name: "Local", provider: BROWSER_LOCAL_PROVIDER_ID, model: qwenId },
+    ],
+    defaultProvider: "r1",
+    onSave: async (_n, raw) => {
+      if (failTools4 && (JSON.parse(raw) as Record<string, unknown>).toolsEnabled === false) {
+        failTools4 = false;
+        failFetchOnce4 = true;
+        throw new Error("Unrelated toolsEnabled failed");
+      }
+    },
+    onFetch: async () => {
+      if (failFetchOnce4) {
+        failFetchOnce4 = false;
+        throw new Error("Transient fetch failed");
+      }
+    },
+  });
+  await syncActiveLocalModelToSettings(h4.model, qwenId);
+  failTools4 = true;
+  let injectedTools4 = false;
+  const origUpd4 = h4.model.updateProvider!;
+  h4.model.updateProvider = async (id, updates) => {
+    if (!injectedTools4) {
+      injectedTools4 = true;
+      void h4.model.updateToolsEnabled(false);
+    }
+    return origUpd4(id, updates);
+  };
+  await assert.rejects(
+    () => activateBrowserLocalInSettings(h4.model, smol360Id),
+    /Failed to persist Jupyternaut setting "providers"/,
+    "Preflight reload failure on providers must record session failure and abort before setActiveProvider",
+  );
+  assert.equal(h4.getDurable().defaultProvider, "r1", "Remote default r1 must remain untouched");
+  assert.equal(
+    (h4.getDurable().providers as LocalModelProviderConfigLike[]).find((p) => p.id === "local-1")?.model,
+    qwenId,
+  );
+
+  // 5 (Codex R15 P2 #3): Starting with 0 providers, converting the newly added local provider to OpenAI while creation save is paused blocks addProvider's implicit defaultProvider selection!
+  let enteredCreate5!: () => void;
+  const create5Entered = new Promise<void>((r) => {
+    enteredCreate5 = r;
+  });
+  let releaseCreate5!: () => void;
+  const create5Gate = new Promise<void>((r) => {
+    releaseCreate5 = r;
+  });
+  const h5 = createFullHarness({
+    initialProviders: [],
+    defaultProvider: "",
+    onSave: async (n) => {
+      if (n === 1) {
+        enteredCreate5();
+        await create5Gate;
+      }
+    },
+  });
+  const act5 = activateBrowserLocalInSettings(h5.model, smol360Id);
+  await create5Entered;
+  const createdId5 = h5.model.providers![0].id!;
+  const conv5 = h5.model.updateProvider!(createdId5, {
+    id: createdId5,
+    name: "Converted Remote",
+    provider: "openai",
+    model: "gpt-5",
+  });
+  releaseCreate5();
+  await conv5;
+  await assert.rejects(() => act5, /no longer a Neurodesk Local provider/i);
+  assert.equal(
+    h5.getDurable().defaultProvider,
+    "",
+    "Implicit first-provider defaultProvider write must not select a provider converted to remote",
+  );
+
+  // 6 (Codex R15 P2 #4): Paused direct registry.set("providers", ...) + concurrent AISettingsModel.addProvider preserves BOTH edits!
+  let holdDirect6 = false;
+  let enteredDirect6!: () => void;
+  const direct6Entered = new Promise<void>((r) => {
+    enteredDirect6 = r;
+  });
+  let releaseDirect6!: () => void;
+  const direct6Gate = new Promise<void>((r) => {
+    releaseDirect6 = r;
+  });
+  const h6 = createFullHarness({
+    initialProviders: [
+      { id: "openai-1", name: "OpenAI", provider: "openai", model: "gpt-4" },
+      { id: "local-1", name: "Local", provider: BROWSER_LOCAL_PROVIDER_ID, model: qwenId },
+    ],
+    defaultProvider: "local-1",
+    onSave: async () => {
+      if (holdDirect6) {
+        holdDirect6 = false;
+        enteredDirect6();
+        await direct6Gate;
+      }
+    },
+  });
+  await activateBrowserLocalInSettings(h6.model, qwenId);
+  holdDirect6 = true;
+  const directSet6 = h6.registry.set(pluginId, "providers", [
+    { id: "openai-1", name: "OpenAI", provider: "openai", model: "gpt-5-DIRECT" },
+    { id: "local-1", name: "Local", provider: BROWSER_LOCAL_PROVIDER_ID, model: qwenId },
+  ]);
+  await direct6Entered;
+  const add6 = h6.model.addProvider!({ name: "Anthropic", provider: "anthropic", model: "claude" });
+  releaseDirect6();
+  await Promise.all([directSet6, add6]);
+  const h6Provs = h6.getDurable().providers as LocalModelProviderConfigLike[];
+  assert.equal(
+    h6Provs.find((p) => p.id === "openai-1")?.model,
+    "gpt-5-DIRECT",
+    "Concurrent addProvider must not overwrite direct registry.set remote model change",
+  );
+  assert.ok(h6Provs.some((p) => p.name === "Anthropic"));
+
+  // 7 (Codex R15 P2 #5): Nested rejected field (headers.a) does not resurrect when concurrent headers.b update commits.
+  let holdNested7 = false;
+  let enteredNested7!: () => void;
+  const nested7Entered = new Promise<void>((r) => {
+    enteredNested7 = r;
+  });
+  let releaseNested7!: () => void;
+  const nested7Gate = new Promise<void>((r) => {
+    releaseNested7 = r;
+  });
+  const h7 = createFullHarness({
+    initialProviders: [
+      { id: "openai-1", name: "OpenAI", provider: "openai", model: "gpt-4", headers: { a: "1", b: "2" } },
+      { id: "local-1", name: "Local", provider: BROWSER_LOCAL_PROVIDER_ID, model: qwenId },
+    ],
+    defaultProvider: "local-1",
+    onSave: async () => {
+      if (holdNested7) {
+        holdNested7 = false;
+        enteredNested7();
+        await nested7Gate;
+        throw new Error("Reject nested headers.a");
+      }
+    },
+  });
+  await activateBrowserLocalInSettings(h7.model, qwenId);
+  holdNested7 = true;
+  const cur7a = h7.model.providers![0];
+  const edit7a = h7.model.updateProvider!("openai-1", {
+    ...cur7a,
+    headers: { ...(cur7a.headers as Record<string, string>), a: "REJECTED_A" },
+  });
+  await nested7Entered;
+  const cur7b = h7.model.providers![0];
+  const edit7b = h7.model.updateProvider!("openai-1", {
+    ...cur7b,
+    headers: { ...(cur7b.headers as Record<string, string>), b: "GOOD_B" },
+  });
+  releaseNested7();
+  await Promise.all([edit7a, edit7b]);
+  const h7Headers = (h7.getDurable().providers as LocalModelProviderConfigLike[]).find(
+    (p) => p.id === "openai-1",
+  )?.headers as Record<string, string>;
+  assert.equal(h7Headers.a, "1", "Rejected nested headers.a must not resurrect");
+  assert.equal(h7Headers.b, "GOOD_B", "Valid nested headers.b must persist");
+
+  // 8 (Codex+Opus R15 P3): Provider reordering via registry.set is preserved (even with concurrent addProvider).
+  let holdReorder8 = false;
+  let enteredReorder8!: () => void;
+  const reorder8Entered = new Promise<void>((r) => {
+    enteredReorder8 = r;
+  });
+  let releaseReorder8!: () => void;
+  const reorder8Gate = new Promise<void>((r) => {
+    releaseReorder8 = r;
+  });
+  const h8 = createFullHarness({
+    initialProviders: [
+      { id: "local-1", name: "Local", provider: BROWSER_LOCAL_PROVIDER_ID, model: qwenId },
+      { id: "openai-1", name: "OpenAI", provider: "openai", model: "gpt-4" },
+    ],
+    defaultProvider: "local-1",
+    onSave: async () => {
+      if (holdReorder8) {
+        holdReorder8 = false;
+        enteredReorder8();
+        await reorder8Gate;
+      }
+    },
+  });
+  await activateBrowserLocalInSettings(h8.model, qwenId);
+  holdReorder8 = true;
+  const reorder8 = h8.registry.set(pluginId, "providers", [
+    { id: "openai-1", name: "OpenAI", provider: "openai", model: "gpt-4" },
+    { id: "local-1", name: "Local", provider: BROWSER_LOCAL_PROVIDER_ID, model: qwenId },
+  ]);
+  await reorder8Entered;
+  const add8 = h8.model.addProvider!({ name: "Gemini", provider: "google", model: "gemini" });
+  releaseReorder8();
+  await Promise.all([reorder8, add8]);
+  const order8 = (h8.getDurable().providers as LocalModelProviderConfigLike[]).map((p) => p.id);
+  assert.equal(order8[0], "openai-1", "Reordered provider must appear first");
+  assert.equal(order8[1], "local-1", "Reordered provider must appear second");
+  assert.equal(order8.length, 3, "Concurrently added provider must be preserved after reorder");
+});

@@ -850,16 +850,21 @@ export function installZeroEgressProviderRegistryGuard(
   return true;
 }
 
+interface PluginDataSnapshot {
+  composite?: Record<string, unknown>;
+  user?: Record<string, unknown>;
+}
+
 interface ObservableRawSettings {
   id?: string;
   composite?: Record<string, unknown>;
-  plugin?: { id?: string; raw?: string } | null;
+  plugin?: { id?: string; raw?: string; data?: PluginDataSnapshot } | null;
   registry?: {
     reload?: (pluginId: string) => Promise<unknown>;
     set?: (pluginId: string, key: string, value: unknown) => Promise<void>;
     remove?: (pluginId: string, key: string) => Promise<void>;
     upload?: (pluginId: string, raw: string) => Promise<void>;
-    plugins?: Record<string, { raw?: string }>;
+    plugins?: Record<string, { raw?: string; data?: PluginDataSnapshot }>;
     _saveQueue?: Map<string, Promise<unknown>>;
     pluginChanged?: { connect?: (slot: (sender: unknown, pluginId: string) => void) => boolean };
   } | null;
@@ -873,6 +878,8 @@ interface ObservedSettingsWrites {
   quiesceAndCheckpoint: () => Promise<void>;
   drainQueuedWrites: () => Promise<void>;
   hasPendingWrites: () => boolean;
+  isSyncedWithDurable: () => boolean;
+  setBlockNonLocalDefaultForPrefix: (prefix: string | undefined) => void;
   rollback: () => Promise<void>;
   finish: () => void;
 }
@@ -880,17 +887,19 @@ interface ObservedSettingsWrites {
 interface ObservedWriteSession {
   readonly dependentKeys: ReadonlySet<string>;
   readonly saveFailures: Array<{ key: string; message: string }>;
+  blockNonLocalDefaultForPrefix?: string;
 }
 
-interface ProviderFieldPatch {
-  readonly present: boolean;
-  readonly value?: unknown;
-}
+type FieldPatch =
+  | { readonly kind: "set"; readonly value: unknown }
+  | { readonly kind: "delete" }
+  | { readonly kind: "merge"; readonly nested: Map<string, FieldPatch> };
 
 interface ProviderDelta {
   readonly added: LocalModelProviderConfigLike[];
   readonly removedIds: Set<string>;
-  readonly modifiedFields: Map<string, Map<string, ProviderFieldPatch>>;
+  readonly modifiedFields: Map<string, Map<string, FieldPatch>>;
+  readonly reorderedIds?: string[];
 }
 
 interface PluginSettingsController {
@@ -905,9 +914,10 @@ interface PluginSettingsController {
   rawContaminated: boolean;
   latestSettingsModel: LocalModelSettingsModelLike;
   latestRawSettings: ObservableRawSettings | null | undefined;
+  lastSeenPluginData: PluginDataSnapshot | undefined;
   lastDurableRaw: string | undefined;
   lastDurableProviders: LocalModelProviderConfigLike[];
-  lastSubmittedMemoryProviders: LocalModelProviderConfigLike[];
+  lastModelMemoryProviders: LocalModelProviderConfigLike[];
   lastDurableDefaultProvider: string | undefined;
   lastDurableCompleterProvider: string | undefined;
   readonly lastDurableModelsById: Map<string, string | undefined>;
@@ -947,17 +957,76 @@ function stableJsonEqual(a: unknown, b: unknown): boolean {
   }
 }
 
+function isPlainRecord(v: unknown): v is Record<string, unknown> {
+  if (typeof v !== "object" || v === null || Array.isArray(v)) return false;
+  const proto = Object.getPrototypeOf(v);
+  return proto === Object.prototype || proto === null;
+}
+
+function computeObjectPatch(
+  prevObj: Record<string, unknown>,
+  nextObj: Record<string, unknown>,
+  skipKeys?: ReadonlySet<string>,
+): Map<string, FieldPatch> {
+  const keys = new Set([...Object.keys(prevObj), ...Object.keys(nextObj)]);
+  const patches = new Map<string, FieldPatch>();
+  for (const k of keys) {
+    if (skipKeys?.has(k)) continue;
+    const prevVal = prevObj[k];
+    const nextVal = nextObj[k];
+    const prevPresent = prevVal !== undefined;
+    const nextPresent = nextVal !== undefined;
+    if (prevPresent && nextPresent && isPlainRecord(prevVal) && isPlainRecord(nextVal)) {
+      const nested = computeObjectPatch(prevVal, nextVal);
+      if (nested.size > 0) {
+        patches.set(k, { kind: "merge", nested });
+      }
+    } else if (prevPresent !== nextPresent || (nextPresent && !stableJsonEqual(prevVal, nextVal))) {
+      patches.set(
+        k,
+        nextPresent ? { kind: "set", value: cloneJsonValue(nextVal) } : { kind: "delete" },
+      );
+    }
+  }
+  return patches;
+}
+
+function applyObjectPatch(
+  target: Record<string, unknown>,
+  patches: ReadonlyMap<string, FieldPatch>,
+): void {
+  for (const [k, patch] of patches.entries()) {
+    if (patch.kind === "delete") {
+      delete target[k];
+    } else if (patch.kind === "set") {
+      target[k] = cloneJsonValue(patch.value);
+    } else {
+      const existing = target[k];
+      const nestedTarget = isPlainRecord(existing) ? existing : {};
+      target[k] = nestedTarget;
+      applyObjectPatch(nestedTarget, patch.nested);
+    }
+  }
+}
+
+const SKIP_PROVIDER_ID_KEY = new Set(["id"]);
+
 function computeProviderDelta(
   prev: ReadonlyArray<LocalModelProviderConfigLike>,
   next: ReadonlyArray<LocalModelProviderConfigLike>,
 ): ProviderDelta {
   const prevById = new Map<string, LocalModelProviderConfigLike>();
+  const prevIds: string[] = [];
   for (const p of prev) {
-    if (p?.id) prevById.set(p.id, p);
+    if (p?.id) {
+      prevById.set(p.id, p);
+      prevIds.push(p.id);
+    }
   }
   const nextById = new Map<string, LocalModelProviderConfigLike>();
+  const nextIds: string[] = [];
   const added: LocalModelProviderConfigLike[] = [];
-  const modifiedFields = new Map<string, Map<string, ProviderFieldPatch>>();
+  const modifiedFields = new Map<string, Map<string, FieldPatch>>();
 
   for (const nextEntry of next) {
     const id = nextEntry?.id;
@@ -966,24 +1035,17 @@ function computeProviderDelta(
       continue;
     }
     nextById.set(id, nextEntry);
+    nextIds.push(id);
     const prevEntry = prevById.get(id);
     if (!prevEntry) {
       added.push(cloneProviderEntry(nextEntry));
       continue;
     }
-    const keys = new Set([...Object.keys(prevEntry), ...Object.keys(nextEntry)]);
-    const patches = new Map<string, ProviderFieldPatch>();
-    for (const k of keys) {
-      if (k === "id") continue;
-      const prevPresent = prevEntry[k] !== undefined;
-      const nextPresent = nextEntry[k] !== undefined;
-      if (prevPresent !== nextPresent || (nextPresent && !stableJsonEqual(prevEntry[k], nextEntry[k]))) {
-        patches.set(k, {
-          present: nextPresent,
-          value: nextPresent ? cloneJsonValue(nextEntry[k]) : undefined,
-        });
-      }
-    }
+    const patches = computeObjectPatch(
+      prevEntry as Record<string, unknown>,
+      nextEntry as Record<string, unknown>,
+      SKIP_PROVIDER_ID_KEY,
+    );
     if (patches.size > 0) {
       modifiedFields.set(id, patches);
     }
@@ -996,7 +1058,18 @@ function computeProviderDelta(
     }
   }
 
-  return { added, removedIds, modifiedFields };
+  const prevCommonIds = prevIds.filter((id) => nextById.has(id));
+  const nextCommonIds = nextIds.filter((id) => prevById.has(id));
+  const orderChanged =
+    prevCommonIds.length === nextCommonIds.length &&
+    prevCommonIds.some((id, idx) => id !== nextCommonIds[idx]);
+
+  return {
+    added,
+    removedIds,
+    modifiedFields,
+    reorderedIds: orderChanged ? nextIds : undefined,
+  };
 }
 
 function applyProviderDelta(
@@ -1010,13 +1083,7 @@ function applyProviderDelta(
   for (const [id, patches] of delta.modifiedFields.entries()) {
     const target = out.find((p) => p?.id === id);
     if (!target) continue;
-    for (const [k, patch] of patches.entries()) {
-      if (patch.present) {
-        target[k] = cloneJsonValue(patch.value);
-      } else {
-        delete target[k];
-      }
-    }
+    applyObjectPatch(target as Record<string, unknown>, patches);
   }
 
   for (const entry of delta.added) {
@@ -1031,6 +1098,33 @@ function applyProviderDelta(
     } else {
       out.push(cloned);
     }
+  }
+
+  if (delta.reorderedIds && delta.reorderedIds.length > 0) {
+    const byId = new Map<string, LocalModelProviderConfigLike>();
+    const extras: LocalModelProviderConfigLike[] = [];
+    for (const p of out) {
+      if (p?.id && !byId.has(p.id)) {
+        byId.set(p.id, p);
+      } else {
+        extras.push(p);
+      }
+    }
+    const reordered: LocalModelProviderConfigLike[] = [];
+    for (const id of delta.reorderedIds) {
+      const match = byId.get(id);
+      if (match) {
+        reordered.push(match);
+        byId.delete(id);
+      }
+    }
+    for (const remaining of byId.values()) {
+      reordered.push(remaining);
+    }
+    for (const extra of extras) {
+      reordered.push(extra);
+    }
+    return reordered;
   }
 
   return out;
@@ -1103,6 +1197,16 @@ function ensurePluginSettingsController(
     }
   }
 
+  const readPluginData = (
+    rs: ObservableRawSettings | null | undefined,
+  ): PluginDataSnapshot | undefined => {
+    if (rs?.plugin?.data && typeof rs.plugin.data === "object") return rs.plugin.data;
+    if (pluginId && registry?.plugins?.[pluginId]?.data && typeof registry.plugins[pluginId].data === "object") {
+      return registry.plugins[pluginId].data;
+    }
+    return undefined;
+  };
+
   const controller: PluginSettingsController = {
     hasObservableSet: wrapRegistry || wrapRaw,
     activeSessions: new Set<ObservedWriteSession>(),
@@ -1115,9 +1219,12 @@ function ensurePluginSettingsController(
     rawContaminated: false,
     latestSettingsModel: settingsModel,
     latestRawSettings: rawSettings,
+    // Record any pre-existing unverified plugin.data object so `syncFromImmutablePluginData`
+    // only triggers on a brand-new `SettingRegistry._load()` result (or explicit `force`).
+    lastSeenPluginData: canReload ? readPluginData(rawSettings) : undefined,
     lastDurableRaw: undefined,
     lastDurableProviders: [],
-    lastSubmittedMemoryProviders: getSettingsProviders(settingsModel).map(cloneProviderEntry),
+    lastModelMemoryProviders: getSettingsProviders(settingsModel).map(cloneProviderEntry),
     lastDurableDefaultProvider: undefined,
     lastDurableCompleterProvider: undefined,
     lastDurableModelsById: new Map<string, string | undefined>(),
@@ -1175,7 +1282,65 @@ function ensurePluginSettingsController(
     }
   };
 
-  const captureDurableSnapshot = (
+  const recordDependentFailure = (key: string, message: string): void => {
+    for (const session of controller.activeSessions) {
+      if (session.dependentKeys.has(key)) {
+        session.saveFailures.push({ key, message });
+      }
+    }
+  };
+
+  /**
+   * Derives durable checkpoints from immutable persisted `plugin.data.user` whenever
+   * `SettingRegistry._load()` replaces `plugins[pluginId].data`. Because `AISettingsModel` only
+   * mutates `composite` / `_config` and never `plugin.data.user`, synchronous or microtask
+   * `stateChanged` edits cannot contaminate the durable snapshot or memory baseline.
+   */
+  const syncFromImmutablePluginData = (
+    model: LocalModelSettingsModelLike,
+    force = false,
+  ): boolean => {
+    const rs = (model._settings as ObservableRawSettings | null | undefined) ?? controller.latestRawSettings;
+    const currentData = readPluginData(rs);
+    if (!currentData) return false;
+    if (!force && currentData === controller.lastSeenPluginData) return false;
+
+    controller.lastSeenPluginData = currentData;
+    controller.hasVerifiedDurableSnapshot = true;
+    const raw = readRawText();
+    if (typeof raw === "string") {
+      controller.lastDurableRaw = raw;
+    }
+    const hasImmutableUser = Boolean(currentData.user && typeof currentData.user === "object");
+    const durableSource = hasImmutableUser ? currentData.user! : currentData.composite;
+    const sourceProviders = Array.isArray(durableSource?.providers)
+      ? (durableSource.providers as ReadonlyArray<LocalModelProviderConfigLike>)
+      : [];
+    controller.lastDurableProviders = sourceProviders.map(cloneProviderEntry);
+    controller.lastModelMemoryProviders = sourceProviders.map(cloneProviderEntry);
+    controller.lastDurableDefaultProvider =
+      typeof durableSource?.defaultProvider === "string" ? durableSource.defaultProvider : "";
+    controller.lastDurableCompleterProvider =
+      typeof durableSource?.activeCompleterProvider === "string"
+        ? durableSource.activeCompleterProvider
+        : undefined;
+
+    controller.lastDurableModelsById.clear();
+    controller.trackedObjectsById.clear();
+    for (const p of controller.lastDurableProviders) {
+      if (p?.id) controller.lastDurableModelsById.set(p.id, p.model);
+    }
+    const compositeProviders = Array.isArray(rs?.composite?.providers)
+      ? (rs.composite.providers as ReadonlyArray<LocalModelProviderConfigLike>)
+      : undefined;
+    trackProviderList(getSettingsProviders(model), false);
+    if (compositeProviders) {
+      trackProviderList(compositeProviders, false);
+    }
+    return true;
+  };
+
+  const captureDurableSnapshotFromMutable = (
     model: LocalModelSettingsModelLike,
     updatedKey?: string,
   ): void => {
@@ -1193,7 +1358,7 @@ function ensurePluginSettingsController(
       const modelProviders = getSettingsProviders(model);
       const sourceProviders = compositeProviders ?? modelProviders;
       controller.lastDurableProviders = sourceProviders.map(cloneProviderEntry);
-      controller.lastSubmittedMemoryProviders = sourceProviders.map(cloneProviderEntry);
+      controller.lastModelMemoryProviders = sourceProviders.map(cloneProviderEntry);
       controller.lastDurableModelsById.clear();
       // Prune historical provider object references on every full/providers durable snapshot
       // so old provider configurations/credentials are never retained indefinitely.
@@ -1215,6 +1380,19 @@ function ensurePluginSettingsController(
           ? rs.composite.activeCompleterProvider
           : model.config?.activeCompleterProvider;
     }
+  };
+
+  const captureDurableSnapshot = (
+    model: LocalModelSettingsModelLike,
+    updatedKey?: string,
+    forceImmutable = false,
+  ): void => {
+    const rs = (model._settings as ObservableRawSettings | null | undefined) ?? controller.latestRawSettings;
+    if (readPluginData(rs)) {
+      syncFromImmutablePluginData(model, forceImmutable);
+      return;
+    }
+    captureDurableSnapshotFromMutable(model, updatedKey);
   };
 
   const restoreMemoryFromDurableCheckpoint = (model: LocalModelSettingsModelLike): void => {
@@ -1276,21 +1454,20 @@ function ensurePluginSettingsController(
       } catch {}
     }
 
-    controller.lastSubmittedMemoryProviders = controller.lastDurableProviders.map(cloneProviderEntry);
+    controller.lastModelMemoryProviders = controller.lastDurableProviders.map(cloneProviderEntry);
   };
 
   if (!canReload) {
-    captureDurableSnapshot(settingsModel);
+    captureDurableSnapshot(settingsModel, undefined, true);
   }
 
-  // Keep memory baseline and durable snapshot synced synchronously whenever SettingRegistry reloads
-  // the plugin (from `_save`, `reload`, or external refreshes), closing any microtask window between
-  // `AISettingsModel._loadFromSettings()` and subsequent concurrent edits.
+  // Keep memory baseline and durable snapshot synced from immutable `plugin.data.user` whenever
+  // SettingRegistry reloads the plugin (from `_save`, `reload`, or external refreshes).
   if (wrapRegistry && pluginId && typeof registry?.pluginChanged?.connect === "function") {
     try {
       registry.pluginChanged.connect((_sender: unknown, changedId: string) => {
         if (changedId !== pluginId) return;
-        captureDurableSnapshot(controller.latestSettingsModel);
+        syncFromImmutablePluginData(controller.latestSettingsModel, false);
       });
     } catch {}
   }
@@ -1306,15 +1483,17 @@ function ensurePluginSettingsController(
       return invoke(value);
     }
 
+    // Sync from any newly loaded immutable `plugin.data.user` BEFORE computing deltas so edits
+    // triggered inside `stateChanged` listeners (which fire before our `pluginChanged` slot) use
+    // the exact post-load durable baseline.
+    syncFromImmutablePluginData(controller.latestSettingsModel, false);
+
     // Capture synchronously at call time:
     // 1. Whether any active session already failed for this dependent key (post-failure follow-ups abort).
-    // 2. For `providers` writes, compute the exact intended delta against the last observed in-memory
-    //    provider array and advance the memory baseline immediately. Applying each write's intended
-    //    delta onto the latest durable providers at execution time guarantees:
-    //    - Rejected edits never resurrect in subsequent queued or post-failure writes,
-    //    - Concurrent successful additions/edits merge without overwriting each other,
-    //    - Recovery reloads never replay pre-existing contaminated provider edits, and
-    //    - Deliberate retries always compute a clean delta after failure rollback.
+    // 2. For `providers` writes, compute the exact intended delta (recursive nested-object patches +
+    //    reordering). Distinguish in-place `AISettingsModel` array writes (diffed against
+    //    `lastModelMemoryProviders`) from independent direct `registry.set("providers", ...)` calls
+    //    (diffed against durable providers without mutating `lastModelMemoryProviders`).
     let failedSessionAtCall: ObservedWriteSession | undefined;
     for (const session of controller.activeSessions) {
       if (session.saveFailures.length > 0 && session.dependentKeys.has(key)) {
@@ -1327,11 +1506,25 @@ function ensurePluginSettingsController(
     let intendedProviderDelta: ProviderDelta | undefined;
     if (isProvidersWrite) {
       const submittedProviders = (value as LocalModelProviderConfigLike[]).map(cloneProviderEntry);
-      intendedProviderDelta = computeProviderDelta(
-        controller.lastSubmittedMemoryProviders,
-        submittedProviders,
-      );
-      controller.lastSubmittedMemoryProviders = submittedProviders;
+      const modelRef = controller.latestSettingsModel as {
+        _config?: { providers?: unknown };
+        _settings?: { composite?: { providers?: unknown } };
+      };
+      const isModelInPlaceWrite =
+        value === modelRef._config?.providers ||
+        value === modelRef._settings?.composite?.providers;
+      if (isModelInPlaceWrite) {
+        intendedProviderDelta = computeProviderDelta(
+          controller.lastModelMemoryProviders,
+          submittedProviders,
+        );
+        controller.lastModelMemoryProviders = submittedProviders;
+      } else {
+        const directBase = controller.hasVerifiedDurableSnapshot
+          ? controller.lastDurableProviders
+          : controller.lastModelMemoryProviders;
+        intendedProviderDelta = computeProviderDelta(directBase, submittedProviders);
+      }
       submittedValue = submittedProviders;
     }
 
@@ -1383,19 +1576,49 @@ function ensurePluginSettingsController(
               controller.rawContaminated = false;
               controller.dirtyAfterFailure = false;
               controller.syncedWithDurable = true;
-              captureDurableSnapshot(controller.latestSettingsModel);
+              captureDurableSnapshot(controller.latestSettingsModel, undefined, true);
             } catch (err) {
               controller.rawContaminated = true;
-              throw new Error(
-                `Aborted Jupyternaut setting write "${key}" because durable settings could not be recovered after an earlier save failure: ${
-                  err instanceof Error ? err.message : String(err)
-                }`,
-              );
+              if (controller.hasVerifiedDurableSnapshot) {
+                restoreMemoryFromDurableCheckpoint(controller.latestSettingsModel);
+              }
+              const errMsg = `Aborted Jupyternaut setting write "${key}" because durable settings could not be recovered after an earlier save failure: ${
+                err instanceof Error ? err.message : String(err)
+              }`;
+              recordDependentFailure(key, errMsg);
+              throw new Error(errMsg);
             }
           } else {
-            throw new Error(
-              `Aborted Jupyternaut setting write "${key}" while raw settings remain contaminated after an earlier save failure.`,
-            );
+            if (controller.hasVerifiedDurableSnapshot) {
+              restoreMemoryFromDurableCheckpoint(controller.latestSettingsModel);
+            }
+            const errMsg = `Aborted Jupyternaut setting write "${key}" while raw settings remain contaminated after an earlier save failure.`;
+            recordDependentFailure(key, errMsg);
+            throw new Error(errMsg);
+          }
+        }
+
+        // Guard against Jupyternaut `addProvider`'s implicit first-provider `defaultProvider` write
+        // selecting a provider that was concurrently converted to a remote provider before return.
+        if (
+          key === "defaultProvider" &&
+          typeof submittedValue === "string" &&
+          submittedValue.length > 0 &&
+          controller.hasVerifiedDurableSnapshot
+        ) {
+          for (const session of controller.activeSessions) {
+            const prefix = session.blockNonLocalDefaultForPrefix;
+            if (prefix && submittedValue.startsWith(prefix)) {
+              const durableTarget = controller.lastDurableProviders.find(
+                (p) => p?.id === submittedValue,
+              );
+              if (!durableTarget || durableTarget.provider !== BROWSER_LOCAL_PROVIDER_ID) {
+                restoreMemoryFromDurableCheckpoint(controller.latestSettingsModel);
+                throw new Error(
+                  `Aborted implicit defaultProvider selection because "${submittedValue}" is no longer a Neurodesk Local provider.`,
+                );
+              }
+            }
           }
         }
 
@@ -1415,7 +1638,7 @@ function ensurePluginSettingsController(
             controller.syncedWithDurable = true;
             controller.rawContaminated = false;
           }
-          captureDurableSnapshot(controller.latestSettingsModel, key);
+          captureDurableSnapshot(controller.latestSettingsModel, key, false);
         } catch (err) {
           controller.syncedWithDurable = false;
           controller.dirtyAfterFailure = true;
@@ -1434,11 +1657,7 @@ function ensurePluginSettingsController(
             restoreMemoryFromDurableCheckpoint(controller.latestSettingsModel);
           }
           const msg = err instanceof Error ? err.message : String(err);
-          for (const session of controller.activeSessions) {
-            if (session.dependentKeys.has(key)) {
-              session.saveFailures.push({ key, message: msg });
-            }
-          }
+          recordDependentFailure(key, msg);
           throw err;
         }
       } finally {
@@ -1530,6 +1749,7 @@ function ensurePluginSettingsController(
               controller.syncedWithDurable = true;
               controller.dirtyAfterFailure = false;
               controller.rawContaminated = false;
+              captureDurableSnapshot(model, undefined, true);
             } catch (err) {
               // Never promote unverified or dirty `raw` into a durable checkpoint when durable
               // reload fails (protects against already-settled pre-existing failures as well).
@@ -1560,8 +1780,13 @@ function ensurePluginSettingsController(
               "Cannot recover durable Jupyternaut settings after an earlier rejected save (SettingRegistry.reload unavailable).",
             );
           }
+        } else if (!controller.hasVerifiedDurableSnapshot) {
+          captureDurableSnapshot(model, undefined, true);
+        } else {
+          // Already synced: only absorb a brand-new immutable `plugin.data`, never re-read
+          // mutable `composite` (which may hold queued, unpersisted in-memory edits).
+          syncFromImmutablePluginData(model, false);
         }
-        captureDurableSnapshot(model);
         epochAtTurnEnd = controller.writeEpoch;
       });
       if (
@@ -1610,7 +1835,7 @@ function ensurePluginSettingsController(
           controller.syncedWithDurable = true;
           controller.dirtyAfterFailure = false;
           controller.rawContaminated = false;
-          captureDurableSnapshot(model);
+          captureDurableSnapshot(model, undefined, true);
           return;
         } catch {
           // Fall through to full durable-checkpoint restoration if reload also fails.
@@ -1646,6 +1871,11 @@ function beginObservedSettingsWrites(
     quiesceAndCheckpoint: () => controller.quiesceAndCheckpoint(settingsModel),
     drainQueuedWrites: () => controller.drainQueuedWrites(),
     hasPendingWrites: () => controller.hasPendingWrites(),
+    isSyncedWithDurable: () =>
+      controller.syncedWithDurable && !controller.dirtyAfterFailure && !controller.rawContaminated,
+    setBlockNonLocalDefaultForPrefix: (prefix: string | undefined) => {
+      session.blockNonLocalDefaultForPrefix = prefix;
+    },
     rollback: () => controller.rollback(settingsModel),
     finish: () => {
       controller.activeSessions.delete(session);
@@ -2048,11 +2278,17 @@ export async function activateBrowserLocalInSettings(
       if (typeof settingsModel.addProvider !== "function") {
         throw new Error("Jupyternaut AI settings model does not support addProvider.");
       }
-      const createdId = await settingsModel.addProvider({
-        name: BROWSER_LOCAL_PROVIDER_NAME,
-        provider: BROWSER_LOCAL_PROVIDER_ID,
-        model: clean,
-      });
+      observed.setBlockNonLocalDefaultForPrefix(`${BROWSER_LOCAL_PROVIDER_ID}-`);
+      let createdId: string;
+      try {
+        createdId = await settingsModel.addProvider({
+          name: BROWSER_LOCAL_PROVIDER_NAME,
+          provider: BROWSER_LOCAL_PROVIDER_ID,
+          model: clean,
+        });
+      } finally {
+        observed.setBlockNonLocalDefaultForPrefix(undefined);
+      }
       if (!createdId) {
         throw new Error("Jupyternaut addProvider did not return a provider ID.");
       }
@@ -2111,10 +2347,19 @@ export async function activateBrowserLocalInSettings(
     }
     while (true) {
       await observed.drainQueuedWrites();
+      if (observed.saveFailures.length > 0) {
+        await observed.rollback();
+        const first = observed.saveFailures[0];
+        throw new Error(
+          `Failed to persist Jupyternaut setting "${first.key}" to durable storage: ${first.message}`,
+        );
+      }
+      if (!observed.isSyncedWithDurable()) {
+        await observed.quiesceAndCheckpoint();
+        continue;
+      }
       if (!observed.hasPendingWrites()) break;
     }
-
-    // Verify effective AND persisted settings (catches swallowed _saveSetting failures and reverts).
     const postList = getSettingsProviders(settingsModel);
     const postLocal = postList.find(
       (p) => p?.id === providerId && p?.provider === BROWSER_LOCAL_PROVIDER_ID && p?.model === clean,
@@ -2225,11 +2470,21 @@ export async function activateBrowserLocalInSettings(
       unswitchedChatCount += 1;
     }
 
-    // Drain any accepted writes queued during manager convergence AND recheck queue quiescence
-    // synchronously in this continuation BEFORE final verification and barrier release (closing
-    // the microtask gap where a direct write enters right after drainQueuedWrites returns).
+    // Drain any accepted writes queued during manager convergence, reject on any late save
+    // failure, reconcile durable state if out-of-sync (e.g. save succeeded but post-save fetch
+    // failed), AND recheck queue quiescence synchronously before final verification.
     while (true) {
       await observed.drainQueuedWrites();
+      if (observed.saveFailures.length > 0) {
+        const first = observed.saveFailures[0];
+        throw new Error(
+          `Failed to verify durable Jupyternaut settings after late save failure on "${first.key}": ${first.message}`,
+        );
+      }
+      if (!observed.isSyncedWithDurable()) {
+        await observed.quiesceAndCheckpoint();
+        continue;
+      }
       if (!observed.hasPendingWrites()) break;
     }
 
