@@ -23,6 +23,7 @@ import type { OpfsSummaryReader, StorageSummary } from "../../src/storage/storag
 import { decodeNifti1Volume, encodeNifti1Float32Volume } from "../../src/niivue/nifti1-io.ts";
 import { createNiivueViewState } from "../../src/niivue/view-context.ts";
 import { createLayerControls } from "../../src/niivue/view-layers.ts";
+import { createRegQcSection } from "../../src/niivue/view-regqc.ts";
 import { createVolumeMathSection } from "../../src/niivue/view-volume-math.ts";
 import { computeVolumeMathNiftiBytes } from "../../src/niivue/volume-math.ts";
 import { installMiniDom, MiniElement } from "./helpers/mini-dom.ts";
@@ -1318,10 +1319,153 @@ test("Wave AG Round 5: unrelated delayed overlay attachment cancels in-flight Vo
     assert.equal(writtenPaths.length, 1);
     assert.equal(volumes.length, 4);
 
-    // 4) Verify view.ts wires onOverlayAttached to resetVolumeMath() (not resetForSceneChange())
-    //    and routes cluster previews through layerControls.addOverlay so active RegQC modes survive.
-    const viewTs = readFileSync(resolve(process.cwd(), "src", "niivue", "view.ts"), "utf8");
-    assert.match(viewTs, /onOverlayAttached:\s*\(opts\)\s*=>\s*\{[\s\S]*?regQcSection\.resetVolumeMath\(\)/);
+    // 4) Behavioral RegQC + LayerControls + VolumeMath check:
+    //    - A cluster-mask preview cancels in-flight Volume Math while preserving active Checkerboard mode.
+    //    - A delayed Quick Op attaching while Blink/Checkerboard is active preserves `state.selectedLayer`.
+    const regState = createNiivueViewState();
+    regState.ready = true;
+    regState.selectedLayer = 1;
+    const regVols: Array<Record<string, unknown>> = [
+      { id: "r-bg", name: "t1.nii.gz", opacity: 1, hdr: { dims: [3, 4, 4, 4], pixDims: [1, 2, 2, 2], xyzt_units: 2, sform_code: 4 }, img: new Float32Array(64).fill(100) },
+      { id: "r-ov1", name: "reg.nii.gz", opacity: 0.7, hdr: { dims: [3, 4, 4, 4], pixDims: [1, 2, 2, 2], xyzt_units: 2, sform_code: 4 }, img: new Float32Array(64).fill(80) },
+    ];
+    regState.volumeWorkspacePaths.set("r-bg", "t1.nii.gz");
+    regState.volumeWorkspacePaths.set("r-ov1", "reg.nii.gz");
+    const regNv = {
+      volumes: regVols,
+      scene: {},
+      gl: null,
+      getFrame4D: () => 0,
+      setSliceType: () => {},
+      setColormap: () => {},
+      setOpacity: (idx: number, op: number) => {
+        if (regVols[idx]) regVols[idx].opacity = op;
+      },
+      updateGLVolume: () => {},
+      drawScene: () => {},
+      saveScene: () => {},
+      refreshLayers: () => {},
+      async addVolumeFromUrl(spec: { name: string }) {
+        const added = { id: `r-ov-${regVols.length}`, name: spec.name, opacity: 0.6 };
+        regVols.push(added);
+        return added;
+      },
+      removeVolume(v: unknown) {
+        const idx = regVols.indexOf(v as Record<string, unknown>);
+        if (idx >= 0) regVols.splice(idx, 1);
+      },
+    };
+    const regDom = {
+      ...dom,
+      canvas: mk("canvas") as unknown as HTMLCanvasElement,
+    };
+    const regGate = {
+      release: undefined as (() => void) | undefined,
+      fire() {
+        this.release?.();
+      },
+    };
+    const regWrites: string[] = [];
+    const quickOpGate = {
+      release: undefined as (() => void) | undefined,
+      fire() {
+        this.release?.();
+      },
+    };
+    let regQc: ReturnType<typeof createRegQcSection> | undefined;
+    const regLayers = createLayerControls({
+      nv: regNv as unknown as Parameters<typeof createLayerControls>[0]["nv"],
+      spec: { volumes: [{ path: "t1.nii.gz" }] },
+      io: {
+        runNiimathQuickOp: async () => {
+          await new Promise<void>((r) => {
+            quickOpGate.release = r;
+          });
+          return { op: "otsuMask", inputPath: "t1.nii.gz", outputPath: "derivatives/q_otsu.nii.gz", bytes: 512, colormap: "green", opacity: 0.5 };
+        },
+      },
+      dom: regDom,
+      state: regState,
+      layerResolver: {
+        resolveLayer: async (layer) => ({
+          url: `blob:${layer.path ?? "ov"}`,
+          name: layer.path ?? "ov.nii.gz",
+          rawBytes: bgBytes,
+        }),
+        revokeUrl: () => {},
+      },
+      getLastClustersVolumeId: () => undefined,
+      resetClustersUi: () => {},
+      updateAnalysisVisibility: () => {},
+      refreshRoiStatsPanel: () => {},
+      refreshTimeSeriesPanel: () => {},
+      shouldPreserveSelectedLayer: () => regQc?.getMode() !== "blend",
+      onOverlayAttached: (opts) => {
+        if (!opts?.skipMathReset) regQc?.resetVolumeMath();
+        regQc?.syncControls();
+      },
+      emitStateChange: () => {},
+    });
+    regQc = createRegQcSection({
+      nv: regNv as unknown as Parameters<typeof createRegQcSection>[0]["nv"],
+      io: {
+        readFile: async () => bgBytes,
+        uniquePath: async (dir, name) => {
+          await new Promise<void>((r) => {
+            regGate.release = r;
+          });
+          return `${dir}/${name}`;
+        },
+        writeFile: async (p) => {
+          regWrites.push(p);
+        },
+      },
+      dom: regDom,
+      state: regState,
+      addOverlay: async (layer, opts) => {
+        regQc?.resetForSceneChange({ skipVolumeMath: opts?.skipMathReset });
+        return regLayers.addOverlay(layer, opts);
+      },
+      emitStateChange: () => {},
+    });
+
+    try {
+      // Enable Checkerboard comparison on layer 1, start Volume Math, then preview a cluster mask
+      regQc.setRegQcMode("checkerboard");
+      assert.equal(regQc.getMode(), "checkerboard");
+      const inFlightMath = regQc.runVolumeMath({ op: "binarize", minThreshold: 60, addAsOverlay: true });
+      for (let i = 0; i < 20 && !regGate.release; i++) {
+        await new Promise((r) => setTimeout(r, 5));
+      }
+      assert.ok(regGate.release);
+      await regLayers.addOverlay({ path: "derivatives/cluster_mask.nii.gz" }, { preserveSelectedLayer: true });
+      regGate.fire();
+      await assert.rejects(inFlightMath, (err: unknown) => err instanceof DOMException && err.name === "AbortError");
+      assert.deepEqual(regWrites, [], "Cluster preview must cancel in-flight Volume Math before write");
+      assert.equal(regQc.getMode(), "checkerboard", "Cluster preview must preserve active Checkerboard comparison");
+      assert.equal(regState.selectedLayer, 1, "Cluster preview must preserve selected comparison layer");
+
+      // Start delayed Quick Op while in blend, switch to Blink during WASM execution, then let Quick Op attach
+      regQc.setRegQcMode("blend");
+      const quickPromise = regLayers.runQuickOp("otsuMask");
+      for (let i = 0; i < 20 && !quickOpGate.release; i++) {
+        await new Promise((r) => setTimeout(r, 5));
+      }
+      assert.ok(quickOpGate.release);
+      regQc.setRegQcMode("blink");
+      assert.equal(regQc.getMode(), "blink");
+      assert.equal(regState.selectedLayer, 1);
+      quickOpGate.fire();
+      await quickPromise;
+      assert.equal(regQc.getMode(), "blink", "Delayed Quick Op must preserve active Blink mode");
+      assert.equal(
+        regState.selectedLayer,
+        1,
+        "Delayed Quick Op attaching during active comparison must preserve selected comparison layer",
+      );
+    } finally {
+      regQc.dispose();
+    }
   } finally {
     miniDom.restore();
   }

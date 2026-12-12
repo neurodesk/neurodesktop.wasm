@@ -61,6 +61,7 @@ export interface LayerControlsDeps {
   updateAnalysisVisibility: () => void;
   refreshRoiStatsPanel: () => void;
   refreshTimeSeriesPanel: () => void;
+  shouldPreserveSelectedLayer?: () => boolean;
   onOverlayAttached?: (opts?: { skipMathReset?: boolean }) => void;
   emitStateChange: () => void;
 }
@@ -253,7 +254,8 @@ export function createLayerControls(deps: LayerControlsDeps) {
         return false;
       }
       const addedIdx = added ? nv.volumes.indexOf(added) : nv.volumes.length - 1;
-      if (!opts?.preserveSelectedLayer && addedIdx >= 0) {
+      const preserveSelected = Boolean(opts?.preserveSelectedLayer || deps.shouldPreserveSelectedLayer?.());
+      if (!preserveSelected && addedIdx >= 0) {
         state.selectedLayer = addedIdx;
       }
       if (added && layer.path && !isRemoteUrl(layer.path)) {

@@ -204,14 +204,16 @@ export function createNiivueViewer(
     updateAnalysisVisibility,
     refreshRoiStatsPanel: () => roiSection.refreshRoiStatsPanel(),
     refreshTimeSeriesPanel: () => qcSection.refreshTimeSeriesPanel(),
+    shouldPreserveSelectedLayer: () => regQcSection.getMode() !== "blend",
     onOverlayAttached: (opts) => {
       // Invalidate any in-flight Volume Math run whenever an unrelated overlay attaches
       // (including delayed Quick Ops, Cluster-mask previews, or async regular overlays)
-      // without disturbing active Registration QC comparison modes (e.g. Checkerboard/Wipe).
+      // without disturbing active Registration QC comparison modes (e.g. Checkerboard/Wipe/Blink).
       // Only the math run's own preview attachment passes `skipMathReset: true`.
       if (!opts?.skipMathReset) {
         regQcSection.resetVolumeMath();
       }
+      regQcSection.syncControls();
     },
     emitStateChange,
   });
