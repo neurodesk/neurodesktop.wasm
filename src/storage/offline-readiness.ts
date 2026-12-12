@@ -214,6 +214,7 @@ export function parseJupyterPrecacheManifest(raw: unknown): JupyterPrecacheManif
   }
   const files: JupyterPrecacheManifestFile[] = [];
   const seen = new Set<string>();
+  const seenNormalizedUrls = new Set<string>();
   let computedTotal = 0;
   for (const item of obj.files) {
     if (!item || typeof item !== "object" || Array.isArray(item)) {
@@ -223,10 +224,12 @@ export function parseJupyterPrecacheManifest(raw: unknown): JupyterPrecacheManif
     if (!isSafeRelativeManifestPath(rec.path)) {
       throw new Error(`Unsafe JupyterLite precache manifest path: ${String(rec.path)}`);
     }
-    if (seen.has(rec.path)) {
+    const normalizedPathname = new URL(rec.path, "https://precache.local/jupyter/").pathname;
+    if (seen.has(rec.path) || seenNormalizedUrls.has(normalizedPathname)) {
       throw new Error(`Duplicate JupyterLite precache manifest path: ${rec.path}`);
     }
     seen.add(rec.path);
+    seenNormalizedUrls.add(normalizedPathname);
     if (typeof rec.bytes !== "number" || !Number.isInteger(rec.bytes) || rec.bytes < 0) {
       throw new Error(`Invalid byte length in JupyterLite precache manifest for ${rec.path}.`);
     }
@@ -259,6 +262,57 @@ export function parseJupyterPrecacheManifest(raw: unknown): JupyterPrecacheManif
   };
 }
 
+interface ActivePointerCandidate {
+  ptrUrl: string;
+  cacheName: string;
+  publishedAtMs: number;
+}
+
+async function listScopedActivePointers(
+  baseHref: string,
+  cs: CacheStorage,
+): Promise<ActivePointerCandidate[]> {
+  if (!(await cs.has(JUPYTER_SHELL_ACTIVE_CACHE_NAME))) return [];
+  const ptrCache = await cs.open(JUPYTER_SHELL_ACTIVE_CACHE_NAME);
+  const exactBasePtrUrl = new URL(`./${JUPYTER_PRECACHE_ACTIVE_REL}`, baseHref).href;
+  const scopedPrefix = `${exactBasePtrUrl}?gen=`;
+  const reqs = await ptrCache.keys();
+  const candidates: ActivePointerCandidate[] = [];
+  for (const req of reqs) {
+    if (req.url !== exactBasePtrUrl && !req.url.startsWith(scopedPrefix)) continue;
+    try {
+      const resp = await ptrCache.match(req);
+      if (!resp) continue;
+      const data = (await resp.clone().json()) as {
+        cacheName?: unknown;
+        publishedAtMs?: unknown;
+      };
+      if (
+        typeof data?.cacheName === "string" &&
+        data.cacheName.startsWith(JUPYTER_SHELL_GEN_PREFIX)
+      ) {
+        const ts =
+          typeof data.publishedAtMs === "number" && Number.isFinite(data.publishedAtMs)
+            ? data.publishedAtMs
+            : 0;
+        candidates.push({ ptrUrl: req.url, cacheName: data.cacheName, publishedAtMs: ts });
+      }
+    } catch {
+      // Ignore malformed pointer entry
+    }
+  }
+  candidates.sort((a, b) =>
+    b.publishedAtMs !== a.publishedAtMs
+      ? b.publishedAtMs - a.publishedAtMs
+      : b.cacheName < a.cacheName
+        ? -1
+        : b.cacheName > a.cacheName
+          ? 1
+          : 0,
+  );
+  return candidates;
+}
+
 /** Resolves the currently active verified JupyterLite precache bucket name. */
 export async function resolveActiveJupyterShellCacheName(
   baseHref: string,
@@ -267,20 +321,17 @@ export async function resolveActiveJupyterShellCacheName(
   const cs = cacheStorage ?? (typeof caches !== "undefined" ? caches : undefined);
   if (!cs) return undefined;
   try {
-    if (await cs.has(JUPYTER_SHELL_ACTIVE_CACHE_NAME)) {
-      const ptrCache = await cs.open(JUPYTER_SHELL_ACTIVE_CACHE_NAME);
-      const ptrUrl = new URL(`./${JUPYTER_PRECACHE_ACTIVE_REL}`, baseHref).href;
-      const ptrResp = await ptrCache.match(ptrUrl);
-      if (ptrResp) {
-        const data = (await ptrResp.clone().json()) as { cacheName?: unknown };
-        if (
-          typeof data?.cacheName === "string" &&
-          data.cacheName.startsWith(JUPYTER_SHELL_GEN_PREFIX) &&
-          (await cs.has(data.cacheName))
-        ) {
-          return data.cacheName;
+    for (let pass = 0; pass < 2; pass++) {
+      const candidates = await listScopedActivePointers(baseHref, cs);
+      let sawMissingCandidate = false;
+      for (const c of candidates) {
+        if (await cs.has(c.cacheName)) {
+          return c.cacheName;
         }
+        sawMissingCandidate = true;
       }
+      // If a candidate vanished mid-check because a refresh swapped generations, re-scan once.
+      if (!sawMissingCandidate) break;
     }
     if (await cs.has(JUPYTER_SHELL_CACHE_NAME)) {
       return JUPYTER_SHELL_CACHE_NAME;
@@ -537,50 +588,65 @@ async function runStagedJupyterPrecache(
         throw new Error("Staged JupyterLite precache generation was removed before publication.");
       }
 
-      // Atomically publish the verified generation only AFTER every asset + SHA-256 succeeded.
+      // Atomically publish this generation under its OWN unique pointer key (`precache-active.json?gen=...`)
+      // so rollback cleanup on concurrent clear can NEVER delete another publisher's pointer entry.
+      const myPtrUrl = `${activePtrUrl}?gen=${encodeURIComponent(genCacheName)}`;
+      const publishedAtMs = Date.now();
       const ptrCache = await cs.open(JUPYTER_SHELL_ACTIVE_CACHE_NAME);
       const ptrPayload = JSON.stringify({
         schemaVersion: 1,
         cacheName: genCacheName,
+        publishedAtMs,
         version: manifest.version,
         manifestUrl,
-        cachedAt: new Date().toISOString(),
+        cachedAt: new Date(publishedAtMs).toISOString(),
       });
       await ptrCache.put(
-        activePtrUrl,
+        myPtrUrl,
         new Response(ptrPayload, {
           status: 200,
           headers: { "Content-Type": "application/json; charset=utf-8" },
         }),
       );
 
-      // Re-verify AFTER pointer write so a concurrent clear without Web Locks cannot leave a
-      // dangling active pointer while reporting success.
+      // Re-verify AFTER pointer write: if cleared concurrently without Web Locks, delete ONLY
+      // `myPtrUrl` (unique to `genCacheName`, never touching any peer publisher's pointer!) and fail.
       if (!(await cs.has(genCacheName))) {
         try {
           if (await cs.has(JUPYTER_SHELL_ACTIVE_CACHE_NAME)) {
             const livePtr = await cs.open(JUPYTER_SHELL_ACTIVE_CACHE_NAME);
-            const checkResp = await livePtr.match(activePtrUrl);
-            if (checkResp) {
-              const checkData = (await checkResp.clone().json()) as { cacheName?: unknown };
-              if (checkData?.cacheName === genCacheName) {
-                await livePtr.delete(activePtrUrl).catch(() => false);
-              }
-            }
+            await livePtr.delete(myPtrUrl).catch(() => false);
           }
         } catch {}
         throw new Error("Staged JupyterLite precache generation was cleared concurrently during publication.");
       }
 
-      // Best-effort cleanup AFTER publish: collect ALL active generation names across every
-      // deployment path on this origin stored in `JUPYTER_SHELL_ACTIVE_CACHE_NAME` so refreshing
-      // `/deploy-b/` NEVER deletes `/deploy-a/`'s active generation.
+      // Best-effort cleanup AFTER publish:
+      // 1. Retire older pointer keys belonging strictly to THIS deployment (`activePtrUrl`),
+      //    never touching pointers belonging to other deployment paths on the same origin.
+      // 2. Collect ALL remaining live generation names referenced across ALL deployments
+      //    into `protectedCaches` before sweeping superseded `gen-*` buckets.
       try {
-        const protectedCaches = new Set<string>([genCacheName]);
         if (await cs.has(JUPYTER_SHELL_ACTIVE_CACHE_NAME)) {
           const livePtrCache = await cs.open(JUPYTER_SHELL_ACTIVE_CACHE_NAME);
-          const ptrKeys = await livePtrCache.keys();
-          for (const req of ptrKeys) {
+          const scopedPrefix = `${activePtrUrl}?gen=`;
+          const allPtrReqs = await livePtrCache.keys();
+          if (heldExclusiveLock) {
+            for (const req of allPtrReqs) {
+              if (req.url === myPtrUrl) continue;
+              if (req.url === activePtrUrl || req.url.startsWith(scopedPrefix)) {
+                await livePtrCache.delete(req).catch(() => false);
+              }
+            }
+          } else if (previousActiveName && previousActiveName !== genCacheName) {
+            const prevPtrUrl = `${activePtrUrl}?gen=${encodeURIComponent(previousActiveName)}`;
+            await livePtrCache.delete(prevPtrUrl).catch(() => false);
+            await livePtrCache.delete(activePtrUrl).catch(() => false);
+          }
+
+          const protectedCaches = new Set<string>([genCacheName]);
+          const remainingReqs = await livePtrCache.keys();
+          for (const req of remainingReqs) {
             try {
               const resp = await livePtrCache.match(req);
               if (!resp) continue;
@@ -590,28 +656,28 @@ async function runStagedJupyterPrecache(
               }
             } catch {}
           }
-        }
-        if (heldExclusiveLock) {
-          const names = await cs.keys();
-          await Promise.all(
-            names
-              .filter(
-                (n) =>
-                  (n.startsWith(JUPYTER_SHELL_GEN_PREFIX) && !protectedCaches.has(n)) ||
-                  n === JUPYTER_SHELL_CACHE_NAME,
-              )
-              .map((n) => cs.delete(n).catch(() => false)),
-          );
-        } else {
-          if (
-            previousActiveName &&
-            !protectedCaches.has(previousActiveName) &&
-            previousActiveName.startsWith(JUPYTER_SHELL_GEN_PREFIX)
-          ) {
-            await cs.delete(previousActiveName).catch(() => false);
-          }
-          if (await cs.has(JUPYTER_SHELL_CACHE_NAME)) {
-            await cs.delete(JUPYTER_SHELL_CACHE_NAME).catch(() => false);
+          if (heldExclusiveLock) {
+            const names = await cs.keys();
+            await Promise.all(
+              names
+                .filter(
+                  (n) =>
+                    (n.startsWith(JUPYTER_SHELL_GEN_PREFIX) && !protectedCaches.has(n)) ||
+                    n === JUPYTER_SHELL_CACHE_NAME,
+                )
+                .map((n) => cs.delete(n).catch(() => false)),
+            );
+          } else {
+            if (
+              previousActiveName &&
+              !protectedCaches.has(previousActiveName) &&
+              previousActiveName.startsWith(JUPYTER_SHELL_GEN_PREFIX)
+            ) {
+              await cs.delete(previousActiveName).catch(() => false);
+            }
+            if (await cs.has(JUPYTER_SHELL_CACHE_NAME)) {
+              await cs.delete(JUPYTER_SHELL_CACHE_NAME).catch(() => false);
+            }
           }
         }
       } catch {

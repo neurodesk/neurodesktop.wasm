@@ -1293,7 +1293,9 @@ test("Wave AF Round 4: multi-deploy same-origin isolation, unlocked clear-vs-pub
   assert.equal(auditA.complete, true, "/deploy-a/ active generation must survive /deploy-b/ locked cleanup");
   assert.equal(auditB.complete, true);
 
-  // 2. Without Web Locks: if Clear deletes staging bucket right before pointer put, precache MUST fail & leave no dangling pointer
+  // 2. Without Web Locks:
+  //    (a) If Clear deletes staging bucket right before pointer put, precache MUST fail AND remove its own dangling pointer.
+  //    (b) If another tab publishes concurrently while Tab A's rollback cleanup runs, Tab A MUST NOT delete Tab B's newer pointer!
   const origLocksDesc = Object.getOwnPropertyDescriptor(globalThis.navigator, "locks");
   Object.defineProperty(globalThis.navigator, "locks", { value: undefined, configurable: true });
   try {
@@ -1321,21 +1323,95 @@ test("Wave AF Round 4: multi-deploy same-origin isolation, unlocked clear-vs-pub
       cacheJupyterLiteShell({ baseHref: baseA, cacheStorage: raceCs, fetchImpl: makeFetchFor(baseA, signedA) }),
       /cleared concurrently/i,
     );
-    const auditAfterRace = await auditJupyterShellCache(baseA, raceCs);
-    assert.equal(auditAfterRace.complete, false);
-    assert.equal(auditAfterRace.manifestCached, false);
+    const activePtrBucket = raceStore.get(JUPYTER_SHELL_ACTIVE_CACHE_NAME);
+    const remainingPtrKeys = activePtrBucket ? await activePtrBucket.keys() : [];
+    assert.equal(remainingPtrKeys.length, 0, "Dangling pointer entry must be absent after concurrent clear");
+
+    // (b) Interleave Tab B publishing while Tab A's rollback cleanup is paused: Tab B's pointer MUST survive!
+    const interleaveStore = new Map<string, MemoryCache>();
+    let pausedResolve!: () => void;
+    let enteredRollback!: () => void;
+    const rollbackEntered = new Promise<void>((r) => { enteredRollback = r; });
+    const resumeRollback = new Promise<void>((r) => { pausedResolve = r; });
+    let activeOpenCount = 0;
+    const tabACs = {
+      has: async (n: string) => interleaveStore.has(n),
+      open: async (n: string) => {
+        if (n === JUPYTER_SHELL_ACTIVE_CACHE_NAME) {
+          activeOpenCount++;
+          if (activeOpenCount === 1) {
+            // Clear Tab A's staging bucket right before Tab A writes its pointer
+            for (const k of [...interleaveStore.keys()]) interleaveStore.delete(k);
+          } else if (activeOpenCount === 2) {
+            // Pause right inside Tab A's rollback cleanup so Tab B publishes first!
+            enteredRollback();
+            await resumeRollback;
+          }
+        }
+        let c = interleaveStore.get(n);
+        if (!c) {
+          c = new MemoryCache();
+          interleaveStore.set(n, c);
+        }
+        return c;
+      },
+      delete: async (n: string) => interleaveStore.delete(n),
+      keys: async () => [...interleaveStore.keys()],
+    } as unknown as CacheStorage;
+    const tabBCs = {
+      has: async (n: string) => interleaveStore.has(n),
+      open: async (n: string) => {
+        let c = interleaveStore.get(n);
+        if (!c) {
+          c = new MemoryCache();
+          interleaveStore.set(n, c);
+        }
+        return c;
+      },
+      delete: async (n: string) => interleaveStore.delete(n),
+      keys: async () => [...interleaveStore.keys()],
+    } as unknown as CacheStorage;
+
+    const tabAPromise = cacheJupyterLiteShell({
+      baseHref: baseA,
+      cacheStorage: tabACs,
+      fetchImpl: makeFetchFor(baseA, signedA),
+    });
+    await rollbackEntered;
+    const tabBRes = await cacheJupyterLiteShell({
+      baseHref: baseA,
+      cacheStorage: tabBCs,
+      fetchImpl: makeFetchFor(baseA, signedB),
+    });
+    assert.equal(tabBRes.version, "v-deploy-b");
+    pausedResolve();
+    await assert.rejects(tabAPromise, /cleared concurrently/i);
+    const auditAfterInterleave = await auditJupyterShellCache(baseA, tabBCs);
+    assert.equal(auditAfterInterleave.complete, true, "Tab A rollback must NEVER delete Tab B's newer pointer");
+    assert.equal(auditAfterInterleave.version, "v-deploy-b");
   } finally {
     if (origLocksDesc) {
       Object.defineProperty(globalThis.navigator, "locks", origLocksDesc);
+    } else {
+      delete (globalThis.navigator as unknown as Record<string, unknown>).locks;
     }
   }
 
-  // 3. Duplicate manifest path MUST be rejected (cannot bypass sha256 validation)
+  // 3. Duplicate manifest paths (both exact and URL-normalized equivalent) MUST be rejected
   const dupManifest = {
     ...signedA.manifest,
     files: [...signedA.manifest.files, { path: "index.html", bytes: 1 }],
   };
   assert.throws(() => parseJupyterPrecacheManifest(dupManifest), /Duplicate/i);
+  const normDupManifest = {
+    ...signedA.manifest,
+    files: [
+      ...signedA.manifest.files,
+      { path: "build/space file.js", bytes: 2, sha256: "a".repeat(64) },
+      { path: "build/space%20file.js", bytes: 2, sha256: "b".repeat(64) },
+    ],
+  };
+  assert.throws(() => parseJupyterPrecacheManifest(normDupManifest), /Duplicate/i);
 
   // 4. Blank BrainVision .vhdr unit MUST report unitAssumedUv=true and unitNormalizedToUv=false
   const ws = new Workspace(new LocalMemoryFs());

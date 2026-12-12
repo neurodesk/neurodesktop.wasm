@@ -190,7 +190,11 @@ def test_43_wave_af_offline_volumetry_math_workshop_links(smoke: SmokeSession) -
         """async () => {
             const ptrCache = await caches.open("neurodesk-jupyter-shell-active-v1");
             const ptrUrl = new URL("./jupyter/precache-active.json", location.href).href;
-            const ptrResp = await ptrCache.match(ptrUrl);
+            const reqs = (await ptrCache.keys()).filter(
+                (r) => r.url === ptrUrl || r.url.startsWith(`${ptrUrl}?gen=`),
+            );
+            if (!reqs.length) return { count: 0, hasIndex: false, hasLabIndex: false, cacheName: null };
+            const ptrResp = await ptrCache.match(reqs[reqs.length - 1]);
             if (!ptrResp) return { count: 0, hasIndex: false, hasLabIndex: false, cacheName: null };
             const ptr = await ptrResp.json();
             const c = await caches.open(ptr.cacheName);
