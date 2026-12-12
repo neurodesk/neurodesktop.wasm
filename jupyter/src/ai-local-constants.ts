@@ -359,6 +359,11 @@ export interface LocalModelSettingsModelLike {
     activeCompleterProvider?: string;
     useSameProviderForChatAndCompleter?: boolean;
   };
+  readonly _settings?: {
+    readonly composite?: Record<string, unknown>;
+  } | null;
+  getProvider?: (id: string) => LocalModelProviderConfigLike | undefined;
+  getCompleterProvider?: () => LocalModelProviderConfigLike | undefined;
   addProvider?: (providerConfig: Omit<LocalModelProviderConfigLike, "id"> & {
     name: string;
     provider: string;
@@ -367,6 +372,23 @@ export interface LocalModelSettingsModelLike {
   updateProvider?: (id: string, updates: LocalModelProviderConfigLike) => Promise<void>;
   setActiveProvider?: (id: string) => Promise<void>;
   setActiveCompleterProvider?: (id: string | undefined) => Promise<void>;
+}
+
+export interface LocalChatManagerLike {
+  readonly activeProvider?: string;
+  setActiveProvider?: (id: string) => Promise<void> | void;
+  stopStreaming?: (reason?: string) => void;
+}
+
+export interface LocalAiActivationRuntime {
+  getLiveManagers?: () => readonly LocalChatManagerLike[];
+  hasUntrackedManagers?: () => boolean;
+  setActivationBarrier?: (active: boolean) => void;
+}
+
+export interface GuardableProviderRegistryLike {
+  createChatModel?: (id: string, options: Record<string, unknown>) => unknown;
+  createCompletionModel?: (id: string, options: Record<string, unknown>) => unknown;
 }
 
 export interface ActivateBrowserLocalResult {
@@ -378,6 +400,100 @@ export interface ActivateBrowserLocalResult {
   completerSwitched: boolean;
   /** True if a separate remote inline-completion provider could not be switched (API unavailable). */
   completerRemainsRemote: boolean;
+  /** Number of existing open chat managers switched to Neurodesk Local. */
+  switchedChatCount: number;
+  /** Number of existing open chat managers that could not be verified as local. */
+  unswitchedChatCount: number;
+}
+
+function getSettingsProviders(
+  settingsModel: LocalModelSettingsModelLike | null | undefined,
+): ReadonlyArray<LocalModelProviderConfigLike> {
+  if (!settingsModel) return [];
+  if (Array.isArray(settingsModel.providers)) return settingsModel.providers;
+  if (Array.isArray(settingsModel.config?.providers)) return settingsModel.config.providers;
+  return [];
+}
+
+function resolveEffectiveCompleterProvider(
+  settingsModel: LocalModelSettingsModelLike | null | undefined,
+): LocalModelProviderConfigLike | undefined {
+  if (!settingsModel) return undefined;
+  if (typeof settingsModel.getCompleterProvider === "function") {
+    return settingsModel.getCompleterProvider();
+  }
+  const list = getSettingsProviders(settingsModel);
+  const cfg = settingsModel.config;
+  const id =
+    cfg?.useSameProviderForChatAndCompleter === false
+      ? cfg.activeCompleterProvider
+      : cfg?.defaultProvider;
+  if (!id) return undefined;
+  return list.find((p) => p?.id === id);
+}
+
+const GUARDED_PROVIDER_REGISTRIES = new WeakSet<object>();
+
+/**
+ * Installs a zero-egress guard on Jupyternaut's `IProviderRegistry`:
+ * - Blocks remote chat/completion model creation while local activation is in progress.
+ * - Guards against stale asynchronous `AICompletionProvider._updateModel()` completions
+ *   (e.g. a delayed remote `secretsManager.get()` resolving after switching to Neurodesk Local):
+ *   when the live configured completer is Neurodesk Local, stale remote requests redirect to the
+ *   current local model instead of overwriting `this._model` with a remote client; when completions
+ *   are disabled, stale remote requests return `null`.
+ */
+export function installZeroEgressProviderRegistryGuard(
+  registry: GuardableProviderRegistryLike | null | undefined,
+  settingsModel: LocalModelSettingsModelLike | null | undefined,
+  isBarrierActive: () => boolean,
+  runtime?: LocalAiActivationRuntime,
+): boolean {
+  if (!registry || typeof registry !== "object") return false;
+  if (GUARDED_PROVIDER_REGISTRIES.has(registry)) return true;
+  GUARDED_PROVIDER_REGISTRIES.add(registry);
+
+  if (typeof registry.createCompletionModel === "function") {
+    const origCreateCompletion = registry.createCompletionModel.bind(registry);
+    registry.createCompletionModel = (id: string, options: Record<string, unknown>) => {
+      if (isBarrierActive() && id !== BROWSER_LOCAL_PROVIDER_ID) {
+        throw new Error("Blocked remote completion model initialization during Neurodesk Local activation.");
+      }
+      if (id !== BROWSER_LOCAL_PROVIDER_ID && settingsModel) {
+        const current = resolveEffectiveCompleterProvider(settingsModel);
+        if (!current) {
+          return null;
+        }
+        if (current.provider === BROWSER_LOCAL_PROVIDER_ID) {
+          return origCreateCompletion(BROWSER_LOCAL_PROVIDER_ID, {
+            ...options,
+            provider: BROWSER_LOCAL_PROVIDER_ID,
+            model: current.model || getActiveBrowserLocalModelId(),
+            apiKey: undefined,
+            baseURL: undefined,
+          });
+        }
+      }
+      return origCreateCompletion(id, options);
+    };
+  }
+
+  if (typeof registry.createChatModel === "function") {
+    const origCreateChat = registry.createChatModel.bind(registry);
+    registry.createChatModel = (id: string, options: Record<string, unknown>) => {
+      if (id !== BROWSER_LOCAL_PROVIDER_ID) {
+        if (isBarrierActive()) {
+          throw new Error("Blocked remote chat model initialization during Neurodesk Local activation.");
+        }
+        if (settingsModel && isBrowserLocalActiveInSettings(settingsModel, runtime)) {
+          throw new Error("Blocked stale remote chat model initialization while Neurodesk Local is active.");
+        }
+      }
+      return origCreateChat(id, options);
+    };
+  }
+
+  return true;
 }
 
 /**
@@ -391,11 +507,7 @@ export async function syncActiveLocalModelToSettings(
   nextModelId: string,
 ): Promise<number> {
   if (!settingsModel || typeof settingsModel.updateProvider !== "function") return 0;
-  const list = Array.isArray(settingsModel.providers)
-    ? settingsModel.providers
-    : Array.isArray(settingsModel.config?.providers)
-      ? settingsModel.config.providers
-      : [];
+  const list = getSettingsProviders(settingsModel);
   let updated = 0;
   for (const p of list) {
     if (p?.provider === BROWSER_LOCAL_PROVIDER_ID && p.id && p.model !== nextModelId) {
@@ -407,47 +519,72 @@ export async function syncActiveLocalModelToSettings(
 }
 
 /**
- * Returns true ONLY when Jupyternaut's active `defaultProvider` points to a
- * `neurodesk-browser-local` provider AND inline completions are NOT routed to a
- * separate remote provider (i.e. true zero egress across chat and completer).
+ * Returns true ONLY when:
+ * 1. In-memory AND persisted (`_settings.composite`, when present) `defaultProvider` point to
+ *    a `neurodesk-browser-local` provider,
+ * 2. Inline completions are NOT routed to a separate remote provider, AND
+ * 3. Every live open chat manager (when `runtime` is provided) also resolves to a
+ *    `neurodesk-browser-local` provider.
  */
 export function isBrowserLocalActiveInSettings(
   settingsModel: LocalModelSettingsModelLike | null | undefined,
+  runtime?: LocalAiActivationRuntime,
 ): boolean {
   if (!settingsModel) return false;
   const activeId = settingsModel.config?.defaultProvider;
   if (!activeId) return false;
-  const list = Array.isArray(settingsModel.providers)
-    ? settingsModel.providers
-    : Array.isArray(settingsModel.config?.providers)
-      ? settingsModel.config.providers
-      : [];
-  const chatIsLocal = list.some((p) => p?.id === activeId && p?.provider === BROWSER_LOCAL_PROVIDER_ID);
-  if (!chatIsLocal) return false;
+  const list = getSettingsProviders(settingsModel);
+  const isLocalId = (id: string | undefined, providers: ReadonlyArray<LocalModelProviderConfigLike>): boolean =>
+    Boolean(id && providers.some((p) => p?.id === id && p?.provider === BROWSER_LOCAL_PROVIDER_ID));
+
+  if (!isLocalId(activeId, list)) return false;
   if (settingsModel.config?.useSameProviderForChatAndCompleter === false) {
     const compId = settingsModel.config.activeCompleterProvider;
-    if (compId && !list.some((p) => p?.id === compId && p?.provider === BROWSER_LOCAL_PROVIDER_ID)) {
+    if (compId && !isLocalId(compId, list)) {
       return false;
     }
+  }
+
+  // Verify persisted JupyterLab settings composite when available (guards against swallowed _saveSetting errors).
+  const composite = settingsModel._settings?.composite;
+  if (composite && typeof composite === "object") {
+    const persistedProviders = Array.isArray(composite.providers)
+      ? (composite.providers as ReadonlyArray<LocalModelProviderConfigLike>)
+      : list;
+    const persistedDefault = typeof composite.defaultProvider === "string" ? composite.defaultProvider : "";
+    if (!isLocalId(persistedDefault, persistedProviders)) return false;
+    const persistedSame = composite.useSameProviderForChatAndCompleter !== false;
+    if (!persistedSame) {
+      const persistedComp =
+        typeof composite.activeCompleterProvider === "string" ? composite.activeCompleterProvider : "";
+      if (persistedComp && !isLocalId(persistedComp, persistedProviders)) return false;
+    }
+  }
+
+  if (runtime?.hasUntrackedManagers?.()) return false;
+  const managers = runtime?.getLiveManagers?.() ?? [];
+  for (const mgr of managers) {
+    const effectiveId = mgr.activeProvider || activeId;
+    if (!isLocalId(effectiveId, list)) return false;
   }
   return true;
 }
 
 /**
  * One-click Zero-Egress Local AI activation in Jupyternaut's `IAISettingsModel`:
- * - If a `neurodesk-browser-local` provider already exists, updates its model via full
- *   object spread `{ ...existing, model }` (preserving all fields under Jupyternaut 0.22.0's
- *   destructive `updateProvider`) and activates it via `setActiveProvider(existing.id)`.
- * - If none exists, creates one with `addProvider` and activates the returned ID via
- *   `setActiveProvider`.
- * - If inline completions are decoupled (`useSameProviderForChatAndCompleter === false`)
- *   and currently point to a remote provider, also switches `activeCompleterProvider`
- *   to Neurodesk Local so notebook code cannot leak to a remote completer.
+ * - Enters an activation barrier so remote chat/completion dispatch cannot slip through mid-switch.
+ * - Creates or updates a `neurodesk-browser-local` provider (passing full `{ ...existing, model }`
+ *   to preserve all keys under Jupyternaut 0.22.0's destructive `updateProvider`) and sets it active.
+ * - Switches decoupled remote inline completions (`activeCompleterProvider`) to Neurodesk Local.
+ * - Verifies BOTH in-memory AND persisted (`_settings.composite`) settings actually took effect
+ *   (catching Jupyternaut's swallowed `_saveSetting` storage exceptions).
+ * - Switches and verifies EVERY existing open chat `AgentManager` to Neurodesk Local.
  * - Never mutates or removes any remote provider entries.
  */
 export async function activateBrowserLocalInSettings(
   settingsModel: LocalModelSettingsModelLike | null | undefined,
   modelId: string,
+  runtime?: LocalAiActivationRuntime,
 ): Promise<ActivateBrowserLocalResult> {
   const clean = modelId.trim();
   if (!(BROWSER_LOCAL_MODELS as readonly string[]).includes(clean)) {
@@ -459,82 +596,146 @@ export async function activateBrowserLocalInSettings(
   if (typeof settingsModel.setActiveProvider !== "function") {
     throw new Error("Jupyternaut AI settings model does not support setActiveProvider.");
   }
-  const list = Array.isArray(settingsModel.providers)
-    ? settingsModel.providers
-    : Array.isArray(settingsModel.config?.providers)
-      ? settingsModel.config.providers
-      : [];
-  const localProviders = list.filter(
-    (p): p is LocalModelProviderConfigLike & { id: string } =>
-      Boolean(p && p.provider === BROWSER_LOCAL_PROVIDER_ID && typeof p.id === "string" && p.id.length > 0),
-  );
 
-  let action: ActivateBrowserLocalResult["action"];
-  let providerId: string;
-  let updatedCount = 0;
+  runtime?.setActivationBarrier?.(true);
+  try {
+    const list = getSettingsProviders(settingsModel);
+    const localProviders = list.filter(
+      (p): p is LocalModelProviderConfigLike & { id: string } =>
+        Boolean(p && p.provider === BROWSER_LOCAL_PROVIDER_ID && typeof p.id === "string" && p.id.length > 0),
+    );
 
-  if (localProviders.length > 0) {
-    const activeDefault = settingsModel.config?.defaultProvider;
-    const chosen = localProviders.find((p) => p.id === activeDefault) ?? localProviders[0];
-    if (typeof settingsModel.updateProvider === "function") {
-      for (const p of localProviders) {
-        if (p.model !== clean) {
-          await settingsModel.updateProvider(p.id, { ...p, model: clean });
-          updatedCount += 1;
+    let action: ActivateBrowserLocalResult["action"];
+    let providerId: string;
+    let updatedCount = 0;
+
+    if (localProviders.length > 0) {
+      const activeDefault = settingsModel.config?.defaultProvider;
+      const chosen = localProviders.find((p) => p.id === activeDefault) ?? localProviders[0];
+      if (typeof settingsModel.updateProvider === "function") {
+        for (const p of localProviders) {
+          if (p.model !== clean) {
+            await settingsModel.updateProvider(p.id, { ...p, model: clean });
+            updatedCount += 1;
+          }
+        }
+      }
+      await settingsModel.setActiveProvider(chosen.id);
+      action = "activated-existing";
+      providerId = chosen.id;
+    } else {
+      if (typeof settingsModel.addProvider !== "function") {
+        throw new Error("Jupyternaut AI settings model does not support addProvider.");
+      }
+      const createdId = await settingsModel.addProvider({
+        name: BROWSER_LOCAL_PROVIDER_NAME,
+        provider: BROWSER_LOCAL_PROVIDER_ID,
+        model: clean,
+      });
+      if (!createdId) {
+        throw new Error("Jupyternaut addProvider did not return a provider ID.");
+      }
+      await settingsModel.setActiveProvider(createdId);
+      action = "created-and-activated";
+      providerId = createdId;
+    }
+
+    let completerSwitched = false;
+    let completerRemainsRemote = false;
+    if (settingsModel.config?.useSameProviderForChatAndCompleter === false) {
+      const compId = settingsModel.config.activeCompleterProvider;
+      const latestList = getSettingsProviders(settingsModel);
+      const compIsLocal =
+        !compId ||
+        compId === providerId ||
+        latestList.some((p) => p?.id === compId && p?.provider === BROWSER_LOCAL_PROVIDER_ID);
+      if (!compIsLocal) {
+        if (typeof settingsModel.setActiveCompleterProvider === "function") {
+          await settingsModel.setActiveCompleterProvider(providerId);
+          completerSwitched = true;
+        } else {
+          completerRemainsRemote = true;
         }
       }
     }
-    await settingsModel.setActiveProvider(chosen.id);
-    action = "activated-existing";
-    providerId = chosen.id;
-  } else {
-    if (typeof settingsModel.addProvider !== "function") {
-      throw new Error("Jupyternaut AI settings model does not support addProvider.");
-    }
-    const createdId = await settingsModel.addProvider({
-      name: BROWSER_LOCAL_PROVIDER_NAME,
-      provider: BROWSER_LOCAL_PROVIDER_ID,
-      model: clean,
-    });
-    if (!createdId) {
-      throw new Error("Jupyternaut addProvider did not return a provider ID.");
-    }
-    await settingsModel.setActiveProvider(createdId);
-    action = "created-and-activated";
-    providerId = createdId;
-  }
 
-  let completerSwitched = false;
-  let completerRemainsRemote = false;
-  if (settingsModel.config?.useSameProviderForChatAndCompleter === false) {
-    const compId = settingsModel.config.activeCompleterProvider;
-    const latestList = Array.isArray(settingsModel.providers)
-      ? settingsModel.providers
-      : Array.isArray(settingsModel.config?.providers)
-        ? settingsModel.config.providers
+    // Verify effective AND persisted settings (catches swallowed _saveSetting failures and reverts).
+    const postList = getSettingsProviders(settingsModel);
+    const postLocal = postList.find(
+      (p) => p?.id === providerId && p?.provider === BROWSER_LOCAL_PROVIDER_ID && p?.model === clean,
+    );
+    if (!postLocal || settingsModel.config?.defaultProvider !== providerId) {
+      throw new Error(
+        "Failed to persist Neurodesk Local as active Jupyternaut default provider (settings reverted or storage failed).",
+      );
+    }
+    if (completerSwitched && settingsModel.config?.activeCompleterProvider !== providerId) {
+      throw new Error(
+        "Failed to persist Neurodesk Local as active Jupyternaut inline completion provider.",
+      );
+    }
+    const composite = settingsModel._settings?.composite;
+    if (composite && typeof composite === "object") {
+      const persistedProviders = Array.isArray(composite.providers)
+        ? (composite.providers as ReadonlyArray<LocalModelProviderConfigLike>)
         : [];
-    const compIsLocal =
-      !compId ||
-      compId === providerId ||
-      latestList.some((p) => p?.id === compId && p?.provider === BROWSER_LOCAL_PROVIDER_ID);
-    if (!compIsLocal) {
-      if (typeof settingsModel.setActiveCompleterProvider === "function") {
-        await settingsModel.setActiveCompleterProvider(providerId);
-        completerSwitched = true;
-      } else {
-        completerRemainsRemote = true;
+      const persistedLocal = persistedProviders.find(
+        (p) => p?.id === providerId && p?.provider === BROWSER_LOCAL_PROVIDER_ID && p?.model === clean,
+      );
+      if (!persistedLocal || composite.defaultProvider !== providerId) {
+        throw new Error(
+          "Jupyternaut settings storage did not persist Neurodesk Local as the active default provider.",
+        );
+      }
+      if (completerSwitched && composite.activeCompleterProvider !== providerId) {
+        throw new Error(
+          "Jupyternaut settings storage did not persist Neurodesk Local as the active completion provider.",
+        );
       }
     }
-  }
 
-  return {
-    action,
-    providerId,
-    modelId: clean,
-    updatedCount,
-    completerSwitched,
-    completerRemainsRemote,
-  };
+    // Switch and verify every existing open chat AgentManager so open chats cannot stay on a remote provider.
+    let switchedChatCount = 0;
+    let unswitchedChatCount = 0;
+    const managers = runtime?.getLiveManagers?.() ?? [];
+    for (const mgr of managers) {
+      try {
+        mgr.stopStreaming?.("Switched to Neurodesk Local (zero egress)");
+      } catch {}
+      if (mgr.activeProvider === providerId) {
+        switchedChatCount += 1;
+        continue;
+      }
+      if (typeof mgr.setActiveProvider === "function") {
+        try {
+          await mgr.setActiveProvider(providerId);
+        } catch {
+          // Verified below via mgr.activeProvider
+        }
+      }
+      if (mgr.activeProvider === providerId) {
+        switchedChatCount += 1;
+      } else {
+        unswitchedChatCount += 1;
+      }
+    }
+    if (runtime?.hasUntrackedManagers?.()) {
+      unswitchedChatCount += 1;
+    }
+
+    return {
+      action,
+      providerId,
+      modelId: clean,
+      updatedCount,
+      completerSwitched,
+      completerRemainsRemote,
+      switchedChatCount,
+      unswitchedChatCount,
+    };
+  } finally {
+    runtime?.setActivationBarrier?.(false);
+  }
 }
 
 export type LocalAiChatActivator = (modelId: string) => Promise<ActivateBrowserLocalResult>;

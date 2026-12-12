@@ -3,11 +3,12 @@
  *
  * Discovers `.edf`, `.bdf`, and BrainVision `.vhdr` recordings under a BIDS cohort root
  * (skipping `derivatives/`, hidden folders, symlinks, `code/`, and `sourcedata/`),
- * runs pure-TS Welch PSD + canonical bandpower (Delta 0.5–4, Theta 4–8, Alpha 8–13,
- * Beta 13–30, Gamma 30–45 Hz) + Peak Alpha Frequency, aggregates equal-weight per-subject
- * group summary stats (mean ± sample SD `ddof=1`, min/max, leave-one-out `|z| > 2.5`
- * outlier flags for `n >= 4`), and exports spreadsheet-safe long & wide TSV tables plus
- * a ready-to-run Python group statistics notebook.
+ * crops windows strictly to `[startSec, startSec + durationSec]`, enforces voltage-unit
+ * provenance, Nyquist band limits, and non-flat signal checks, computes pure-TS Welch PSD +
+ * canonical bandpower (Delta 0.5–4, Theta 4–8, Alpha 8–13, Beta 13–30, Gamma 30–45 Hz) +
+ * Peak Alpha Frequency, aggregates equal-weight per-subject group summary stats (mean ± sample
+ * SD `ddof=1`, min/max, leave-one-out `|z| > 2.5` outlier flags for `n >= 4`), and exports
+ * high-precision spreadsheet-safe long & wide TSV tables plus a ready-to-run Python stats notebook.
  */
 import type { NeurodeskBridge } from "./bridge.ts";
 import {
@@ -29,10 +30,13 @@ export const MAX_BATCH_EEG_SCANS = 200;
 export const MAX_BATCH_EEG_CHANNELS = 64;
 export const EEG_COHORT_OUTLIER_Z_THRESHOLD = 2.5;
 
+export type EegUnitProvenance = "verified_uv" | "assumed_uv" | "non_voltage";
+
 export interface VoltageScaleInfo {
   scale: number;
   isVoltage: boolean;
   assumedUv: boolean;
+  provenance: EegUnitProvenance;
   powerUnit: string;
 }
 
@@ -40,21 +44,27 @@ export interface VoltageScaleInfo {
 export function resolveVoltageScaleToUv(rawUnit: string | undefined): VoltageScaleInfo {
   const u = (rawUnit ?? "").trim().toLowerCase().replace(/\s+/g, "");
   if (u === "") {
-    return { scale: 1, isVoltage: true, assumedUv: true, powerUnit: "uV^2" };
+    return { scale: 1, isVoltage: true, assumedUv: true, provenance: "assumed_uv", powerUnit: "uV^2" };
   }
   if (u === "uv" || u === "µv" || u === "μv" || u === "microvolt" || u === "microvolts") {
-    return { scale: 1, isVoltage: true, assumedUv: false, powerUnit: "uV^2" };
+    return { scale: 1, isVoltage: true, assumedUv: false, provenance: "verified_uv", powerUnit: "uV^2" };
   }
   if (u === "mv" || u === "millivolt" || u === "millivolts") {
-    return { scale: 1e3, isVoltage: true, assumedUv: false, powerUnit: "uV^2" };
+    return { scale: 1e3, isVoltage: true, assumedUv: false, provenance: "verified_uv", powerUnit: "uV^2" };
   }
   if (u === "v" || u === "volt" || u === "volts") {
-    return { scale: 1e6, isVoltage: true, assumedUv: false, powerUnit: "uV^2" };
+    return { scale: 1e6, isVoltage: true, assumedUv: false, provenance: "verified_uv", powerUnit: "uV^2" };
   }
   if (u === "nv" || u === "nanovolt" || u === "nanovolts") {
-    return { scale: 1e-3, isVoltage: true, assumedUv: false, powerUnit: "uV^2" };
+    return { scale: 1e-3, isVoltage: true, assumedUv: false, provenance: "verified_uv", powerUnit: "uV^2" };
   }
-  return { scale: 1, isVoltage: false, assumedUv: false, powerUnit: `(${rawUnit ?? "native"})^2` };
+  return {
+    scale: 1,
+    isVoltage: false,
+    assumedUv: false,
+    provenance: "non_voltage",
+    powerUnit: `(${rawUnit ?? "native"})^2`,
+  };
 }
 
 export function isEegRecordingPath(relPath: string): boolean {
@@ -70,7 +80,9 @@ export interface CohortEegChannelRow {
   channel?: string;
   sampleRateHz?: number;
   unit?: string;
+  /** True ONLY when the channel declared an explicit voltage unit normalized to µV. */
   unitNormalizedToUv?: boolean;
+  unitProvenance?: EegUnitProvenance;
   totalPowerUv2?: number;
   peakAlphaHz?: number | null;
   deltaPowerUv2?: number;
@@ -97,9 +109,9 @@ export interface CohortEegGroupBandSummary {
   sdRelPct: number;
   minRelPct: number;
   maxRelPct: number;
-  /** Mean absolute power (µV²) across voltage-normalized participants (`NaN` if none). */
+  /** Mean absolute power (µV²) across verified voltage-normalized participants (`NaN` if none). */
   meanPowerUv2: number;
-  /** Sample SD (`ddof=1`) of absolute power (µV²) across voltage-normalized participants (`NaN` if none). */
+  /** Sample SD (`ddof=1`) of absolute power (µV²) across verified voltage-normalized participants (`NaN` if none). */
   sdPowerUv2: number;
   outlierSubjects: string[];
 }
@@ -129,6 +141,17 @@ export interface CohortEegBandpowerResult {
   warnings: string[];
 }
 
+export interface AnalyzedCohortEegChannel {
+  channel: string;
+  sampleRateHz: number;
+  unit: string;
+  unitNormalizedToUv: boolean;
+  unitProvenance: EegUnitProvenance;
+  totalPowerUv2: number;
+  peakAlphaHz: number | null;
+  bands: Record<EegBandName, { powerUv2: number; relativePct: number }>;
+}
+
 export interface BatchEegBandpowerDeps {
   listDir: (dir: string) => Promise<CohortFsEntry[]>;
   fs?: NeurodeskBridge;
@@ -140,15 +163,7 @@ export interface BatchEegBandpowerDeps {
     channels?: readonly string[];
     maxChannels: number;
   }) => Promise<{
-    channels: Array<{
-      channel: string;
-      sampleRateHz: number;
-      unit: string;
-      unitNormalizedToUv: boolean;
-      totalPowerUv2: number;
-      peakAlphaHz: number | null;
-      bands: Record<EegBandName, { powerUv2: number; relativePct: number }>;
-    }>;
+    channels: AnalyzedCohortEegChannel[];
     warnings?: string[];
   }>;
 }
@@ -182,15 +197,7 @@ async function defaultAnalyzeRecording(
     maxChannels: number;
   },
 ): Promise<{
-  channels: Array<{
-    channel: string;
-    sampleRateHz: number;
-    unit: string;
-    unitNormalizedToUv: boolean;
-    totalPowerUv2: number;
-    peakAlphaHz: number | null;
-    bands: Record<EegBandName, { powerUv2: number; relativePct: number }>;
-  }>;
+  channels: AnalyzedCohortEegChannel[];
   warnings: string[];
 }> {
   const warnings: string[] = [];
@@ -198,9 +205,31 @@ async function defaultAnalyzeRecording(
   if (rec.channels.length === 0) {
     throw new Error(`No signal channels found in ${opts.path}.`);
   }
+  if (!(rec.durationSec > 0)) {
+    throw new Error(`Recording ${opts.path} has zero duration.`);
+  }
+  if (opts.startSec >= rec.durationSec) {
+    throw new Error(
+      `Requested window start (${opts.startSec}s) is outside recording duration (${rec.durationSec.toFixed(2)}s).`,
+    );
+  }
 
-  let selectedChannels = rec.channels.filter((ch) => ch.isEegEligible);
-  if (selectedChannels.length === 0) selectedChannels = [...rec.channels];
+  const getDeclaredUnit = (ch: (typeof rec.channels)[number]) =>
+    ch.rawUnit !== undefined ? ch.rawUnit : ch.unit;
+
+  let selectedChannels = rec.channels.filter(
+    (ch) => ch.isEegEligible && resolveVoltageScaleToUv(getDeclaredUnit(ch)).isVoltage,
+  );
+  if (selectedChannels.length === 0 && (!opts.channels || opts.channels.length === 0)) {
+    // Fall back ONLY to voltage-compatible channels; never auto-select non-voltage aux channels (e.g. degC, bpm).
+    const verifiedVolt = rec.channels.filter((ch) => resolveVoltageScaleToUv(getDeclaredUnit(ch)).provenance === "verified_uv");
+    const anyVolt = rec.channels.filter((ch) => resolveVoltageScaleToUv(getDeclaredUnit(ch)).isVoltage);
+    selectedChannels = verifiedVolt.length > 0 ? verifiedVolt : anyVolt;
+    if (selectedChannels.length === 0) {
+      throw new Error(`No voltage-calibrated EEG channels found in ${opts.path}.`);
+    }
+  }
+
   if (opts.channels && opts.channels.length > 0) {
     const wanted = new Set(
       opts.channels
@@ -218,59 +247,111 @@ async function defaultAnalyzeRecording(
   }
   selectedChannels = selectedChannels.slice(0, opts.maxChannels);
 
-  const maxStart = rec.durationSec > 1 ? rec.durationSec - 1 : 0;
-  const startSec = Math.min(opts.startSec, maxStart);
-  const durationSec = Math.min(opts.durationSec, Math.max(0, rec.durationSec - startSec));
+  const winStartSec = opts.startSec;
+  const winDurationSec = Math.min(opts.durationSec, rec.durationSec - winStartSec);
+  const winEndSec = winStartSec + winDurationSec;
+  if (winDurationSec < opts.durationSec - 1e-6) {
+    warnings.push(
+      `${opts.path}: requested ${opts.durationSec}s window truncated to ${winDurationSec.toFixed(2)}s (recording duration ${rec.durationSec.toFixed(2)}s).`,
+    );
+  }
+
   const win = await rec.readWindow(
-    startSec,
-    durationSec,
+    winStartSec,
+    winDurationSec,
     selectedChannels.map((c) => c.index),
   );
 
-  const out: Array<{
-    channel: string;
-    sampleRateHz: number;
-    unit: string;
-    unitNormalizedToUv: boolean;
-    totalPowerUv2: number;
-    peakAlphaHz: number | null;
-    bands: Record<EegBandName, { powerUv2: number; relativePct: number }>;
-  }> = [];
+  const out: AnalyzedCohortEegChannel[] = [];
 
   for (const ch of selectedChannels) {
     const segs = win.segments.get(ch.index) ?? [];
-    const declaredUnit = ch.rawUnit !== undefined ? ch.rawUnit : ch.unit;
+    const declaredUnit = getDeclaredUnit(ch);
     const unitInfo = resolveVoltageScaleToUv(declaredUnit);
-    const scaledSegs =
-      unitInfo.scale === 1
-        ? segs.map((s) => s.values)
-        : segs.map((s) => {
-            const arr = new Float64Array(s.values.length);
-            for (let i = 0; i < s.values.length; i++) {
-              arr[i] = s.values[i] * unitInfo.scale;
-            }
-            return arr;
-          });
-    const psd = computeWelchPsd(scaledSegs, ch.sampleRate);
+    if (unitInfo.provenance === "non_voltage") {
+      warnings.push(
+        `${opts.path} [${ch.label}]: non-voltage physical unit "${declaredUnit}" excluded from EEG bandpower statistics.`,
+      );
+      continue;
+    }
+    if (unitInfo.provenance === "assumed_uv") {
+      warnings.push(
+        `${opts.path} [${ch.label}]: blank physical unit assumed µV (unverified; excluded from verified µV² group mean).`,
+      );
+    }
+
+    // Crop every overlapping EDF/BDF/BrainVision segment strictly to [winStartSec, winEndSec].
+    const croppedScaledSegs: Float64Array[] = [];
+    for (const seg of segs) {
+      const lo = Math.max(0, Math.round((winStartSec - seg.startSec) * ch.sampleRate));
+      const hi = Math.min(seg.values.length, Math.round((winEndSec - seg.startSec) * ch.sampleRate));
+      if (hi <= lo) continue;
+      if (unitInfo.scale === 1) {
+        croppedScaledSegs.push(seg.values.subarray(lo, hi));
+      } else {
+        const len = hi - lo;
+        const arr = new Float64Array(len);
+        for (let i = 0; i < len; i++) {
+          arr[i] = seg.values[lo + i] * unitInfo.scale;
+        }
+        croppedScaledSegs.push(arr);
+      }
+    }
+
+    const psd = computeWelchPsd(croppedScaledSegs, ch.sampleRate);
     if (psd.insufficientData) {
       warnings.push(`${opts.path} [${ch.label}]: ${psd.reason ?? "insufficient data for Welch PSD"}`);
       continue;
     }
     const bp = computeEegBandPowerFromPsd(psd);
+    const nyquist = ch.sampleRate / 2;
+
+    // Exclude canonical bands whose upper frequency exceeds Nyquist, and exclude flat/zero-power signals.
+    let supportedTotalUv2 = 0;
+    const unsupportedBands: string[] = [];
+    for (const bandSpec of EEG_CANONICAL_BANDS) {
+      if (nyquist + 1e-9 >= bandSpec.hiHz) {
+        supportedTotalUv2 += bp.bands[bandSpec.name].powerUv2;
+      } else {
+        unsupportedBands.push(`${bandSpec.name} (${bandSpec.loHz}–${bandSpec.hiHz} Hz)`);
+      }
+    }
+    if (unsupportedBands.length > 0) {
+      warnings.push(
+        `${opts.path} [${ch.label}]: Nyquist ${nyquist.toFixed(1)} Hz excludes ${unsupportedBands.join(", ")}.`,
+      );
+    }
+    if (!(supportedTotalUv2 > 0)) {
+      warnings.push(`${opts.path} [${ch.label}]: flat/zero-power signal excluded from bandpower statistics.`);
+      continue;
+    }
+
+    const bands = {} as Record<EegBandName, { powerUv2: number; relativePct: number }>;
+    for (const bandSpec of EEG_CANONICAL_BANDS) {
+      if (nyquist + 1e-9 >= bandSpec.hiHz) {
+        const p = bp.bands[bandSpec.name].powerUv2;
+        bands[bandSpec.name] = {
+          powerUv2: p,
+          relativePct: (p / supportedTotalUv2) * 100,
+        };
+      } else {
+        bands[bandSpec.name] = {
+          powerUv2: Number.NaN,
+          relativePct: Number.NaN,
+        };
+      }
+    }
+
+    const peakAlphaHz = nyquist + 1e-9 >= 13 ? bp.peakAlphaHz : null;
     out.push({
       channel: ch.label,
       sampleRateHz: ch.sampleRate,
-      unit: ch.unit || declaredUnit || "uV",
-      unitNormalizedToUv: unitInfo.isVoltage,
-      totalPowerUv2: bp.totalPowerUv2,
-      peakAlphaHz: bp.peakAlphaHz,
-      bands: {
-        delta: { powerUv2: bp.bands.delta.powerUv2, relativePct: bp.bands.delta.relativePct },
-        theta: { powerUv2: bp.bands.theta.powerUv2, relativePct: bp.bands.theta.relativePct },
-        alpha: { powerUv2: bp.bands.alpha.powerUv2, relativePct: bp.bands.alpha.relativePct },
-        beta: { powerUv2: bp.bands.beta.powerUv2, relativePct: bp.bands.beta.relativePct },
-        gamma: { powerUv2: bp.bands.gamma.powerUv2, relativePct: bp.bands.gamma.relativePct },
-      },
+      unit: declaredUnit || "uV (assumed)",
+      unitNormalizedToUv: unitInfo.provenance === "verified_uv",
+      unitProvenance: unitInfo.provenance,
+      totalPowerUv2: supportedTotalUv2,
+      peakAlphaHz,
+      bands,
     });
   }
 
@@ -296,8 +377,8 @@ function computeLeaveOneOutOutliers(
       otherVarSum += d * d;
     }
     const otherSd = Math.sqrt(otherVarSum / (otherN - 1));
-    const denom = otherSd > 0 ? otherSd : Math.abs(otherMean) * 0.05;
-    if (denom > 0 && Math.abs(it.value - otherMean) / denom > EEG_COHORT_OUTLIER_Z_THRESHOLD) {
+    const denom = otherSd > 0 ? otherSd : Math.max(Math.abs(otherMean) * 0.05, 1e-9);
+    if (Math.abs(it.value - otherMean) / denom > EEG_COHORT_OUTLIER_Z_THRESHOLD) {
       outliers.push(it.subjectKey);
     }
   }
@@ -422,11 +503,12 @@ export async function runBatchEegBandpower(
           session,
           path: scanPath,
           status: "error",
-          error: "No channels produced a valid Welch PSD window.",
+          error: "No valid non-flat voltage EEG channels produced a Welch PSD window.",
         });
       } else {
         succeededRecordings++;
         for (const ch of analyzed.channels) {
+          const isNonVoltage = ch.unitProvenance === "non_voltage";
           rows.push({
             subject,
             session,
@@ -436,18 +518,19 @@ export async function runBatchEegBandpower(
             sampleRateHz: ch.sampleRateHz,
             unit: ch.unit,
             unitNormalizedToUv: ch.unitNormalizedToUv,
-            totalPowerUv2: ch.totalPowerUv2,
-            peakAlphaHz: ch.peakAlphaHz,
-            deltaPowerUv2: ch.bands.delta.powerUv2,
-            deltaRelPct: ch.bands.delta.relativePct,
-            thetaPowerUv2: ch.bands.theta.powerUv2,
-            thetaRelPct: ch.bands.theta.relativePct,
-            alphaPowerUv2: ch.bands.alpha.powerUv2,
-            alphaRelPct: ch.bands.alpha.relativePct,
-            betaPowerUv2: ch.bands.beta.powerUv2,
-            betaRelPct: ch.bands.beta.relativePct,
-            gammaPowerUv2: ch.bands.gamma.powerUv2,
-            gammaRelPct: ch.bands.gamma.relativePct,
+            unitProvenance: ch.unitProvenance,
+            totalPowerUv2: isNonVoltage ? Number.NaN : ch.totalPowerUv2,
+            peakAlphaHz: isNonVoltage ? null : ch.peakAlphaHz,
+            deltaPowerUv2: isNonVoltage ? Number.NaN : ch.bands.delta.powerUv2,
+            deltaRelPct: isNonVoltage ? Number.NaN : ch.bands.delta.relativePct,
+            thetaPowerUv2: isNonVoltage ? Number.NaN : ch.bands.theta.powerUv2,
+            thetaRelPct: isNonVoltage ? Number.NaN : ch.bands.theta.relativePct,
+            alphaPowerUv2: isNonVoltage ? Number.NaN : ch.bands.alpha.powerUv2,
+            alphaRelPct: isNonVoltage ? Number.NaN : ch.bands.alpha.relativePct,
+            betaPowerUv2: isNonVoltage ? Number.NaN : ch.bands.beta.powerUv2,
+            betaRelPct: isNonVoltage ? Number.NaN : ch.bands.beta.relativePct,
+            gammaPowerUv2: isNonVoltage ? Number.NaN : ch.bands.gamma.powerUv2,
+            gammaRelPct: isNonVoltage ? Number.NaN : ch.bands.gamma.relativePct,
           });
         }
       }
@@ -465,7 +548,7 @@ export async function runBatchEegBandpower(
     opts.onProgress?.(i + 1, scanPaths.length, scanPath);
   }
 
-  // Collapse per-scan (mean across analyzed channels within a scan), then per-subject
+  // Collapse per-scan (mean across analyzed voltage channels within a scan), then per-subject
   // (mean across repeated runs/sessions per participant) so every distinct subject gets
   // 1 equal-weight observation in group means, sample SD (ddof=1), and leave-one-out outliers.
   type ScanAgg = {
@@ -479,7 +562,7 @@ export async function runBatchEegBandpower(
   };
   const byScan = new Map<string, ScanAgg>();
   for (const r of rows) {
-    if (r.status !== "ok") continue;
+    if (r.status !== "ok" || r.unitProvenance === "non_voltage") continue;
     let agg = byScan.get(r.path);
     if (!agg) {
       agg = {
@@ -505,7 +588,7 @@ export async function runBatchEegBandpower(
         agg.relSum[b] += rel;
         agg.relCount[b] += 1;
       }
-      if (r.unitNormalizedToUv !== false && typeof uv === "number" && Number.isFinite(uv)) {
+      if (r.unitNormalizedToUv === true && typeof uv === "number" && Number.isFinite(uv)) {
         agg.uvSum[b] += uv;
         agg.uvCount[b] += 1;
       }
@@ -662,7 +745,11 @@ function fmtNum(v: number | null | undefined, digits: number): string {
   return typeof v === "number" && Number.isFinite(v) ? v.toFixed(digits) : "n/a";
 }
 
-/** Formats tidy long-form TSV (one row per scan × channel, spreadsheet-safe escaped text). */
+function fmtExact(v: number | null | undefined): string {
+  return typeof v === "number" && Number.isFinite(v) ? String(v) : "n/a";
+}
+
+/** Formats full-precision tidy long-form TSV (one row per scan × channel, spreadsheet-safe escaped text). */
 export function formatCohortEegLongTsv(res: CohortEegBandpowerResult): string {
   const header = [
     "subject",
@@ -671,6 +758,7 @@ export function formatCohortEegLongTsv(res: CohortEegBandpowerResult): string {
     "channel",
     "sample_rate_hz",
     "unit",
+    "unit_provenance",
     "unit_normalized_uv",
     "total_uv2",
     "peak_alpha_hz",
@@ -689,6 +777,9 @@ export function formatCohortEegLongTsv(res: CohortEegBandpowerResult): string {
   ].join("\t");
   const lines = [header];
   for (const r of res.rows) {
+    const isVerified = r.unitNormalizedToUv === true;
+    const prov = r.unitProvenance ?? (isVerified ? "verified_uv" : "non_voltage");
+    const allowUv = prov !== "non_voltage";
     lines.push(
       [
         escapeSpreadsheetTsvField(r.subject),
@@ -697,19 +788,20 @@ export function formatCohortEegLongTsv(res: CohortEegBandpowerResult): string {
         escapeSpreadsheetTsvField(r.channel ?? ""),
         fmtNum(r.sampleRateHz, 2),
         escapeSpreadsheetTsvField(r.unit ?? ""),
-        r.unitNormalizedToUv === undefined ? "n/a" : r.unitNormalizedToUv ? "true" : "false",
-        fmtNum(r.totalPowerUv2, 4),
-        fmtNum(r.peakAlphaHz, 3),
-        fmtNum(r.deltaPowerUv2, 4),
-        fmtNum(r.deltaRelPct, 2),
-        fmtNum(r.thetaPowerUv2, 4),
-        fmtNum(r.thetaRelPct, 2),
-        fmtNum(r.alphaPowerUv2, 4),
-        fmtNum(r.alphaRelPct, 2),
-        fmtNum(r.betaPowerUv2, 4),
-        fmtNum(r.betaRelPct, 2),
-        fmtNum(r.gammaPowerUv2, 4),
-        fmtNum(r.gammaRelPct, 2),
+        r.status === "ok" ? prov : "n/a",
+        r.unitNormalizedToUv === undefined ? "n/a" : isVerified ? "true" : "false",
+        allowUv ? fmtExact(r.totalPowerUv2) : "n/a",
+        allowUv ? fmtExact(r.peakAlphaHz) : "n/a",
+        allowUv ? fmtExact(r.deltaPowerUv2) : "n/a",
+        allowUv ? fmtExact(r.deltaRelPct) : "n/a",
+        allowUv ? fmtExact(r.thetaPowerUv2) : "n/a",
+        allowUv ? fmtExact(r.thetaRelPct) : "n/a",
+        allowUv ? fmtExact(r.alphaPowerUv2) : "n/a",
+        allowUv ? fmtExact(r.alphaRelPct) : "n/a",
+        allowUv ? fmtExact(r.betaPowerUv2) : "n/a",
+        allowUv ? fmtExact(r.betaRelPct) : "n/a",
+        allowUv ? fmtExact(r.gammaPowerUv2) : "n/a",
+        allowUv ? fmtExact(r.gammaRelPct) : "n/a",
         r.status,
         escapeSpreadsheetTsvField(r.error ?? ""),
       ].join("\t"),
@@ -779,13 +871,13 @@ export function formatCohortEegWideTsv(res: CohortEegBandpowerResult): string {
       };
       byScan.set(r.path, entry);
     }
-    if (r.status === "ok") {
+    if (r.status === "ok" && r.unitProvenance !== "non_voltage") {
       entry.channels += 1;
       if (typeof r.peakAlphaHz === "number" && Number.isFinite(r.peakAlphaHz)) {
         entry.pafSum += r.peakAlphaHz;
         entry.pafN += 1;
       }
-      if (r.unitNormalizedToUv !== false && typeof r.totalPowerUv2 === "number" && Number.isFinite(r.totalPowerUv2)) {
+      if (r.unitNormalizedToUv === true && typeof r.totalPowerUv2 === "number" && Number.isFinite(r.totalPowerUv2)) {
         entry.totalUvSum += r.totalPowerUv2;
         entry.totalUvN += 1;
       }
@@ -801,7 +893,7 @@ export function formatCohortEegWideTsv(res: CohortEegBandpowerResult): string {
           entry.relSum[b] += rel;
           entry.relN[b] += 1;
         }
-        if (r.unitNormalizedToUv !== false && typeof uv === "number" && Number.isFinite(uv)) {
+        if (r.unitNormalizedToUv === true && typeof uv === "number" && Number.isFinite(uv)) {
           entry.uvSum[b] += uv;
           entry.uvN[b] += 1;
         }
@@ -819,18 +911,18 @@ export function formatCohortEegWideTsv(res: CohortEegBandpowerResult): string {
         escapeSpreadsheetTsvField(entry.path),
         entry.status,
         String(entry.channels),
-        fmtNum(avg(entry.pafSum, entry.pafN), 3),
-        fmtNum(avg(entry.totalUvSum, entry.totalUvN), 4),
-        fmtNum(avg(entry.relSum.delta, entry.relN.delta), 2),
-        fmtNum(avg(entry.uvSum.delta, entry.uvN.delta), 4),
-        fmtNum(avg(entry.relSum.theta, entry.relN.theta), 2),
-        fmtNum(avg(entry.uvSum.theta, entry.uvN.theta), 4),
-        fmtNum(avg(entry.relSum.alpha, entry.relN.alpha), 2),
-        fmtNum(avg(entry.uvSum.alpha, entry.uvN.alpha), 4),
-        fmtNum(avg(entry.relSum.beta, entry.relN.beta), 2),
-        fmtNum(avg(entry.uvSum.beta, entry.uvN.beta), 4),
-        fmtNum(avg(entry.relSum.gamma, entry.relN.gamma), 2),
-        fmtNum(avg(entry.uvSum.gamma, entry.uvN.gamma), 4),
+        fmtNum(avg(entry.pafSum, entry.pafN), 6),
+        fmtNum(avg(entry.totalUvSum, entry.totalUvN), 6),
+        fmtNum(avg(entry.relSum.delta, entry.relN.delta), 6),
+        fmtNum(avg(entry.uvSum.delta, entry.uvN.delta), 6),
+        fmtNum(avg(entry.relSum.theta, entry.relN.theta), 6),
+        fmtNum(avg(entry.uvSum.theta, entry.uvN.theta), 6),
+        fmtNum(avg(entry.relSum.alpha, entry.relN.alpha), 6),
+        fmtNum(avg(entry.uvSum.alpha, entry.uvN.alpha), 6),
+        fmtNum(avg(entry.relSum.beta, entry.relN.beta), 6),
+        fmtNum(avg(entry.uvSum.beta, entry.uvN.beta), 6),
+        fmtNum(avg(entry.relSum.gamma, entry.relN.gamma), 6),
+        fmtNum(avg(entry.uvSum.gamma, entry.uvN.gamma), 6),
         escapeSpreadsheetTsvField(entry.error),
       ].join("\t"),
     );
@@ -909,7 +1001,7 @@ export function buildCohortEegNotebook(opts: {
           "scan_band_rel = defaultdict(lambda: defaultdict(list))\n",
           "scan_paf = defaultdict(list)\n",
           "for r in rows:\n",
-          "    if r.get('status') != 'ok':\n",
+          "    if r.get('status') != 'ok' or r.get('unit_provenance') == 'non_voltage':\n",
           "        continue\n",
           "    path = unescape_spreadsheet_tsv(r.get('path', ''))\n",
           "    sub = unescape_spreadsheet_tsv(r.get('subject', ''))\n",
@@ -940,8 +1032,8 @@ export function buildCohortEegNotebook(opts: {
           "            others = [ov for j, (_, ov) in enumerate(items) if j != i]\n",
           "            om = sum(others) / len(others)\n",
           "            osd = math.sqrt(sum((ov - om) ** 2 for ov in others) / (len(others) - 1))\n",
-          "            denom = osd if osd > 0 else abs(om) * 0.05\n",
-          "            if denom > 0 and abs(v - om) / denom > 2.5:\n",
+          "            denom = osd if osd > 0 else max(abs(om) * 0.05, 1e-9)\n",
+          "            if abs(v - om) / denom > 2.5:\n",
           "                outliers.append(s)\n",
           "    return n, mean, sd, outliers\n",
           "\n",

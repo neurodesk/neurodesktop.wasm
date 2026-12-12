@@ -806,6 +806,9 @@ export function createImagingQuantAiTools(
               scannedSubjects: res.scannedSubjects,
               succeededSubjects: res.succeededSubjects,
               failedSubjects: res.failedSubjects,
+              scannedScans: res.scannedScans,
+              succeededScans: res.succeededScans,
+              failedScans: res.failedScans,
               truncated: res.truncated,
               groupSummary: res.groupSummary.slice(0, 64).map((g) => ({
                 labelId: g.labelId,

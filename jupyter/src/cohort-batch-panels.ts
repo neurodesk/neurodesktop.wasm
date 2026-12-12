@@ -34,6 +34,8 @@ export interface CohortBatchPanelsHost {
   setStatus: (text: string) => void;
   tableHost: HTMLDivElement;
   isDisposed: () => boolean;
+  /** Called synchronously when a batch panel claims ownership so Run Summary cancels cleanly. */
+  onBatchStart?: () => void;
 }
 
 export interface CohortBatchPanelsController {
@@ -194,31 +196,10 @@ export function createCohortBatchPanels(host: CohortBatchPanelsHost): CohortBatc
       void showErrorMessage("Batch Volumetry Unavailable", "Host bridge does not expose Zero-VM atlas volumetry.");
       return;
     }
-    const root = host.getRoot();
-    let atlasPath = atlasInput.value.trim().replace(/^\/+/, "");
-    if (!atlasPath) {
-      const discovered = await discoverAtlasCandidates((dir) => bridge.list(dir), root);
-      if (discovered.length === 1) {
-        atlasPath = discovered[0];
-        atlasInput.value = atlasPath;
-      } else if (discovered.length > 1) {
-        const preview = discovered.slice(0, 5).map((p) => `/data/${p}`).join(", ");
-        host.setStatus(`Multiple shared atlases found (${discovered.length}): enter one explicitly.`);
-        void showErrorMessage(
-          "Multiple Atlases Found",
-          `Found ${discovered.length} candidate shared atlas files (${preview}${discovered.length > 5 ? ", …" : ""}). Enter the intended atlas path explicitly before running batch volumetry.`,
-        );
-        return;
-      }
-    }
-    if (!atlasPath) {
-      void showErrorMessage(
-        "Atlas Required",
-        "Enter or place a shared label atlas (.nii / .nii.gz, e.g. atlases/my_atlas_dseg.nii.gz) under /data first.",
-      );
-      return;
-    }
 
+    // Claim shared operation ownership SYNCHRONOUSLY before any await (including atlas discovery)
+    // so a second click cancels cleanly and a delayed discovery can never cancel a newer EEG/Summary run.
+    host.onBatchStart?.();
     eegGen++;
     eegAbort?.abort();
     eegAbort = undefined;
@@ -230,9 +211,41 @@ export function createCohortBatchPanels(host: CohortBatchPanelsHost): CohortBatc
     runVoluBtn.textContent = "Cancel Batch Volumetry";
     exportVoluBtn.disabled = true;
     openVoluNbBtn.disabled = true;
-    host.setStatus(`Running Zero-VM batch atlas volumetry with /data/${atlasPath}…`);
 
+    const root = host.getRoot();
     try {
+      let atlasPath = atlasInput.value.trim().replace(/^\/+/, "");
+      if (!atlasPath) {
+        host.setStatus(`Discovering shared atlas under /data/${root || ""}…`);
+        const discovered = await discoverAtlasCandidates((dir) => bridge.list(dir), root);
+        if (ac.signal.aborted || gen !== voluGen || host.isDisposed()) {
+          if (gen === voluGen && !host.isDisposed()) {
+            host.setStatus("Batch atlas volumetry cancelled.");
+          }
+          return;
+        }
+        if (discovered.length === 1) {
+          atlasPath = discovered[0];
+          atlasInput.value = atlasPath;
+        } else if (discovered.length > 1) {
+          const preview = discovered.slice(0, 5).map((p) => `/data/${p}`).join(", ");
+          host.setStatus(`Multiple shared atlases found (${discovered.length}): enter one explicitly.`);
+          void showErrorMessage(
+            "Multiple Atlases Found",
+            `Found ${discovered.length} candidate shared atlas files (${preview}${discovered.length > 5 ? ", …" : ""}). Enter the intended atlas path explicitly before running batch volumetry.`,
+          );
+          return;
+        }
+      }
+      if (!atlasPath) {
+        void showErrorMessage(
+          "Atlas Required",
+          "Enter or place a shared label atlas (.nii / .nii.gz, e.g. atlases/my_atlas_dseg.nii.gz) under /data first.",
+        );
+        return;
+      }
+
+      host.setStatus(`Running Zero-VM batch atlas volumetry with /data/${atlasPath}…`);
       const res = await runBatchAtlasVolumetry(
         {
           listDir: (dir) => bridge.list(dir),
@@ -257,8 +270,10 @@ export function createCohortBatchPanels(host: CohortBatchPanelsHost): CohortBatc
       exportVoluBtn.disabled = res.rows.length === 0;
       openVoluNbBtn.disabled = res.rows.length === 0;
       renderBatchVolumetryTable(res);
+      const scanNote =
+        res.scannedScans !== res.scannedSubjects ? ` (${res.succeededScans}/${res.scannedScans} scans)` : "";
       host.setStatus(
-        `Batch atlas volumetry complete: ${res.succeededSubjects}/${res.scannedSubjects} scan(s) succeeded, ` +
+        `Batch atlas volumetry complete: ${res.succeededSubjects}/${res.scannedSubjects} subject(s)${scanNote} succeeded, ` +
           `${res.groupSummary.length} ROI(s) summarized` +
           (res.failedSubjects > 0 ? ` (${res.failedSubjects} failed)` : "") +
           ".",
@@ -344,7 +359,14 @@ export function createCohortBatchPanels(host: CohortBatchPanelsHost): CohortBatc
   eegChannelsInput.placeholder = "Channels (optional, e.g. O1,O2,Cz)";
   eegChannelsInput.setAttribute("aria-label", "Optional comma-separated EEG channels for batch bandpower");
   eegChannelsInput.dataset.testid = "nd-cohort-eeg-channels";
-  eegChannelsInput.style.cssText = `${INPUT_CSS}min-width:190px;`;
+  eegChannelsInput.style.cssText = `${INPUT_CSS}min-width:170px;`;
+
+  const eegSuffixInput = document.createElement("input");
+  eegSuffixInput.type = "text";
+  eegSuffixInput.placeholder = "EEG filter (optional, e.g. rest)";
+  eegSuffixInput.setAttribute("aria-label", "Optional EEG filename filter for batch bandpower");
+  eegSuffixInput.dataset.testid = "nd-cohort-eeg-suffix";
+  eegSuffixInput.style.cssText = `${INPUT_CSS}width:145px;`;
 
   const runEegBtn = document.createElement("button");
   runEegBtn.type = "button";
@@ -366,7 +388,7 @@ export function createCohortBatchPanels(host: CohortBatchPanelsHost): CohortBatc
   openEegNbBtn.style.cssText = BTN_CSS;
   openEegNbBtn.disabled = true;
 
-  eegBar.append(eegLabel, eegChannelsInput, runEegBtn, exportEegBtn, openEegNbBtn);
+  eegBar.append(eegLabel, eegChannelsInput, eegSuffixInput, runEegBtn, exportEegBtn, openEegNbBtn);
 
   function renderBatchEegTable(res: CohortEegBandpowerResult): void {
     host.tableHost.replaceChildren();
@@ -462,6 +484,7 @@ export function createCohortBatchPanels(host: CohortBatchPanelsHost): CohortBatc
       .map((s) => s.trim())
       .filter((s) => s.length > 0);
 
+    host.onBatchStart?.();
     voluGen++;
     voluAbort?.abort();
     voluAbort = undefined;
@@ -483,6 +506,7 @@ export function createCohortBatchPanels(host: CohortBatchPanelsHost): CohortBatc
         },
         {
           root,
+          suffixFilter: eegSuffixInput.value.trim() || undefined,
           channels: rawChannels.length > 0 ? rawChannels : undefined,
           signal: ac.signal,
           onProgress: (done, total, cur) => {

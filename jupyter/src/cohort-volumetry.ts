@@ -86,9 +86,18 @@ export interface CohortVolumetryResult {
   atlasPath: string;
   lutPath?: string;
   generatedAt: string;
+  /** Number of distinct participants scanned. */
   scannedSubjects: number;
+  /** Number of distinct participants with at least one successful scan. */
   succeededSubjects: number;
+  /** Number of distinct participants where all scans failed. */
   failedSubjects: number;
+  /** Total number of NIfTI scans processed (including repeated runs/sessions). */
+  scannedScans: number;
+  /** Total number of NIfTI scans that succeeded. */
+  succeededScans: number;
+  /** Total number of NIfTI scans that failed. */
+  failedScans: number;
   truncated: boolean;
   rows: CohortVolumetrySubjectRow[];
   groupSummary: CohortVolumetryGroupRoiSummary[];
@@ -253,8 +262,10 @@ export async function runBatchAtlasVolumetry(
   }
 
   const rows: CohortVolumetrySubjectRow[] = [];
-  let succeededSubjects = 0;
-  let failedSubjects = 0;
+  let succeededScans = 0;
+  let failedScans = 0;
+  const allSubjectSet = new Set<string>();
+  const okSubjectSet = new Set<string>();
   let resolvedLutPath = lutPath;
 
   for (let i = 0; i < scanPaths.length; i++) {
@@ -266,6 +277,7 @@ export async function runBatchAtlasVolumetry(
       relFromRoot.replace(/\.nii(?:\.gz)?$/i, "") ||
       `scan_${i + 1}`;
     const session = extractSession(scanPath) || "";
+    allSubjectSet.add(subject);
     opts.onProgress?.(i, scanPaths.length, scanPath);
 
     try {
@@ -277,7 +289,7 @@ export async function runBatchAtlasVolumetry(
       checkAbort(opts.signal);
       if (!resolvedLutPath && res.lutPath) resolvedLutPath = res.lutPath;
       if (res.result.rows.length === 0) {
-        failedSubjects++;
+        failedScans++;
         rows.push({
           subject,
           session,
@@ -286,7 +298,8 @@ export async function runBatchAtlasVolumetry(
           error: "No overlapping non-zero atlas labels found.",
         });
       } else {
-        succeededSubjects++;
+        succeededScans++;
+        okSubjectSet.add(subject);
         for (const r of res.result.rows) {
           rows.push({
             subject,
@@ -306,7 +319,7 @@ export async function runBatchAtlasVolumetry(
       }
     } catch (err) {
       if (err instanceof DOMException && err.name === "AbortError") throw err;
-      failedSubjects++;
+      failedScans++;
       rows.push({
         subject,
         session,
@@ -417,14 +430,21 @@ export async function runBatchAtlasVolumetry(
     });
   }
 
+  const scannedSubjects = allSubjectSet.size;
+  const succeededSubjects = okSubjectSet.size;
+  const failedSubjects = Math.max(0, scannedSubjects - succeededSubjects);
+
   return {
     root,
     atlasPath,
     lutPath: resolvedLutPath,
     generatedAt: new Date().toISOString(),
-    scannedSubjects: scanPaths.length,
+    scannedSubjects,
     succeededSubjects,
     failedSubjects,
+    scannedScans: scanPaths.length,
+    succeededScans,
+    failedScans,
     truncated,
     rows,
     groupSummary,

@@ -319,6 +319,13 @@ export class CohortWorkbenchWidget extends Widget {
       },
       tableHost: this._tableHost,
       isDisposed: () => this.isDisposed,
+      onBatchStart: () => {
+        this._runGen++;
+        this._cancelRequested = true;
+        this._running = false;
+        this._runBtn.disabled = false;
+        this._cancelBtn.hidden = true;
+      },
     });
 
     top.append(

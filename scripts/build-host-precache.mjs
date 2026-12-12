@@ -72,6 +72,19 @@ function requiredDynamicPrefixesForChunk(basename, isHtmlEntry) {
   if (basename.startsWith("offline-readiness-") || basename === "offline-readiness.js") {
     return ["tutorials-data-", "library-"];
   }
+  if (basename.startsWith("host-main-") || basename === "host-main.js") {
+    return ["storage-bridge-", "hosted-bundle-ui-"];
+  }
+  if (basename.startsWith("storage-bridge-") || basename === "storage-bridge.js") {
+    return [
+      "diagnostics-",
+      "workspace-usage-",
+      "offline-readiness-",
+      "brain-mask-",
+      "volumetry-",
+      "volume-math-",
+    ];
+  }
   return [];
 }
 

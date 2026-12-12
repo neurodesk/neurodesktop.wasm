@@ -464,6 +464,13 @@ export interface TransformersRunnerDeps {
   onStatus?: LocalLlmStatusListener;
 }
 
+export interface TransformersLocalRunner extends LocalGenerateFn {
+  preload: (
+    modelId: string,
+    signal?: AbortSignal,
+  ) => Promise<{ modelId: string; device: "webgpu" | "wasm" }>;
+}
+
 /**
  * Creates a serialized, abort-aware Transformers.js local generator runner:
  * - Serializes ONNX pipeline execution so concurrent prompts never race on the same session.
@@ -471,9 +478,12 @@ export interface TransformersRunnerDeps {
  *   progress via `onStatus` (and the module-level status bus), and disposes evicted pipelines.
  * - Connects `req.abortSignal` to Transformers.js `InterruptableStoppingCriteria` for true mid-stream cancellation.
  */
-export function createTransformersLocalRunner(deps: TransformersRunnerDeps): LocalGenerateFn {
+export function createTransformersLocalRunner(deps: TransformersRunnerDeps): TransformersLocalRunner {
   let cachedPipeline: CachedPipelineEntry | undefined;
-  const loadingPipelines = new Map<string, Promise<CachedPipelineEntry>>();
+  const loadingPipelines = new Map<
+    string,
+    { promise: Promise<CachedPipelineEntry>; activeWaiters: number }
+  >();
   let inferenceQueue: Promise<void> = Promise.resolve();
 
   const reportStatus = (status: LocalLlmStatus) => {
@@ -549,73 +559,166 @@ export function createTransformersLocalRunner(deps: TransformersRunnerDeps): Loc
     };
   };
 
-  const ensureLocalPipeline = async (modelId: string): Promise<CachedPipelineEntry> => {
+  const ensureLocalPipeline = async (
+    modelId: string,
+    signal?: AbortSignal,
+  ): Promise<CachedPipelineEntry> => {
+    if (signal?.aborted) throw makeAbortError(signal);
     if (cachedPipeline && cachedPipeline.key === modelId) return cachedPipeline;
-    const inflight = loadingPipelines.get(modelId);
-    if (inflight) return inflight;
 
-    const loadPromise = (async () => {
-      try {
-        const transformers = await deps.loadTransformers();
-        const dtypes = BROWSER_LOCAL_MODEL_DTYPES[modelId] ?? { webgpu: "q4f16", wasm: "q4" };
-        const tryWebGpu = await (deps.hasWebGpu ?? hasUsableWebGpu)();
-        let next: CachedPipelineEntry | undefined;
-        if (tryWebGpu) {
-          reportStatus({ phase: "loading", modelId, device: "webgpu", progress: 0 });
-          try {
+    let entry = loadingPipelines.get(modelId);
+    if (!entry) {
+      const state = {
+        promise: null as unknown as Promise<CachedPipelineEntry>,
+        activeWaiters: 0,
+      };
+      state.promise = (async () => {
+        try {
+          const transformers = await deps.loadTransformers();
+          if (state.activeWaiters <= 0) throw makeAbortError();
+          const dtypes = BROWSER_LOCAL_MODEL_DTYPES[modelId] ?? { webgpu: "q4f16", wasm: "q4" };
+          const tryWebGpu = await (deps.hasWebGpu ?? hasUsableWebGpu)();
+          if (state.activeWaiters <= 0) throw makeAbortError();
+          let next: CachedPipelineEntry | undefined;
+          if (tryWebGpu) {
+            reportStatus({ phase: "loading", modelId, device: "webgpu", progress: 0 });
+            try {
+              const progressCb = makeProgressCallback(modelId, "webgpu");
+              const pipe = await transformers.pipeline("text-generation", modelId, {
+                device: "webgpu",
+                dtype: dtypes.webgpu,
+                progress_callback: (ev: TransformersProgressEvent) => {
+                  if (state.activeWaiters > 0) progressCb(ev);
+                },
+              });
+              if (state.activeWaiters <= 0) {
+                try {
+                  await pipe.dispose?.();
+                } catch {}
+                throw makeAbortError();
+              }
+              next = { key: modelId, device: "webgpu", pipe, transformers };
+            } catch (err) {
+              if (err instanceof Error && err.name === "AbortError") throw err;
+              // Fall back to WASM below
+            }
+          }
+          if (!next) {
+            if (state.activeWaiters <= 0) throw makeAbortError();
+            reportStatus({ phase: "loading", modelId, device: "wasm", progress: 0 });
+            const progressCb = makeProgressCallback(modelId, "wasm");
             const pipe = await transformers.pipeline("text-generation", modelId, {
-              device: "webgpu",
-              dtype: dtypes.webgpu,
-              progress_callback: makeProgressCallback(modelId, "webgpu"),
+              device: "wasm",
+              dtype: dtypes.wasm,
+              progress_callback: (ev: TransformersProgressEvent) => {
+                if (state.activeWaiters > 0) progressCb(ev);
+              },
             });
-            next = { key: modelId, device: "webgpu", pipe, transformers };
-          } catch {
-            // Fall back to WASM below
+            if (state.activeWaiters <= 0) {
+              try {
+                await pipe.dispose?.();
+              } catch {}
+              throw makeAbortError();
+            }
+            next = { key: modelId, device: "wasm", pipe, transformers };
           }
-        }
-        if (!next) {
-          reportStatus({ phase: "loading", modelId, device: "wasm", progress: 0 });
-          const pipe = await transformers.pipeline("text-generation", modelId, {
-            device: "wasm",
-            dtype: dtypes.wasm,
-            progress_callback: makeProgressCallback(modelId, "wasm"),
+          if (state.activeWaiters <= 0) {
+            try {
+              await next.pipe.dispose?.();
+            } catch {}
+            throw makeAbortError();
+          }
+          const prev = cachedPipeline;
+          cachedPipeline = next;
+          reportStatus({ phase: "ready", modelId, device: next.device, progress: 100 });
+          if (prev && prev !== next) {
+            try {
+              await prev.pipe.dispose?.();
+            } catch {
+              // Best-effort GPU/WASM session cleanup
+            }
+          }
+          return next;
+        } catch (err) {
+          if (err instanceof Error && err.name === "AbortError") {
+            if (!cachedPipeline) {
+              reportStatus({ phase: "idle" });
+            }
+            throw err;
+          }
+          reportStatus({
+            phase: "error",
+            modelId,
+            message: err instanceof Error ? err.message : String(err),
           });
-          next = { key: modelId, device: "wasm", pipe, transformers };
-        }
-        const prev = cachedPipeline;
-        cachedPipeline = next;
-        reportStatus({ phase: "ready", modelId, device: next.device, progress: 100 });
-        if (prev && prev !== next) {
-          try {
-            await prev.pipe.dispose?.();
-          } catch {
-            // Best-effort GPU/WASM session cleanup
+          throw err;
+        } finally {
+          if (loadingPipelines.get(modelId) === state) {
+            loadingPipelines.delete(modelId);
           }
         }
-        return next;
-      } catch (err) {
-        reportStatus({
-          phase: "error",
-          modelId,
-          message: err instanceof Error ? err.message : String(err),
-        });
-        throw err;
-      }
-    })();
+      })();
+      // Prevent unhandled rejection if all waiters abort before the background load settles.
+      state.promise.catch(() => {});
+      entry = state;
+      loadingPipelines.set(modelId, entry);
+    }
 
-    loadingPipelines.set(modelId, loadPromise);
-    try {
-      return await loadPromise;
-    } finally {
-      if (loadingPipelines.get(modelId) === loadPromise) {
-        loadingPipelines.delete(modelId);
+    entry.activeWaiters += 1;
+    let released = false;
+    const releaseWaiter = () => {
+      if (released) return;
+      released = true;
+      entry!.activeWaiters = Math.max(0, entry!.activeWaiters - 1);
+    };
+
+    if (!signal) {
+      try {
+        return await entry.promise;
+      } finally {
+        releaseWaiter();
       }
     }
+
+    return await new Promise<CachedPipelineEntry>((resolve, reject) => {
+      const onAbort = () => {
+        releaseWaiter();
+        if (entry!.activeWaiters === 0 && !cachedPipeline) {
+          reportStatus({ phase: "idle" });
+        }
+        reject(makeAbortError(signal));
+      };
+      if (signal.aborted) {
+        onAbort();
+        return;
+      }
+      signal.addEventListener("abort", onAbort, { once: true });
+      entry!.promise.then(
+        (res) => {
+          signal.removeEventListener("abort", onAbort);
+          releaseWaiter();
+          if (signal.aborted) {
+            reject(makeAbortError(signal));
+            return;
+          }
+          resolve(res);
+        },
+        (err) => {
+          signal.removeEventListener("abort", onAbort);
+          releaseWaiter();
+          if (signal.aborted) {
+            reject(makeAbortError(signal));
+            return;
+          }
+          reject(err);
+        },
+      );
+    });
   };
 
   const executeOnce = async (req: LocalGenerateRequest): Promise<LocalGenerateResult> => {
     if (req.abortSignal?.aborted) throw makeAbortError(req.abortSignal);
-    const { pipe, device, transformers } = await ensureLocalPipeline(req.modelId);
+    const { pipe, device, transformers } = await ensureLocalPipeline(req.modelId, req.abortSignal);
     if (req.abortSignal?.aborted) throw makeAbortError(req.abortSignal);
 
     reportStatus({ phase: "generating", modelId: req.modelId, device, progress: 100 });
@@ -700,60 +803,67 @@ export function createTransformersLocalRunner(deps: TransformersRunnerDeps): Loc
     return { text, device };
   };
 
-  return (req: LocalGenerateRequest): Promise<LocalGenerateResult> => {
-    if (req.abortSignal?.aborted) {
-      return Promise.reject(makeAbortError(req.abortSignal));
-    }
-    let abortedEarly = false;
-    const prevTurn = inferenceQueue;
-    let releaseTurn!: () => void;
-    inferenceQueue = new Promise<void>((resolve) => {
-      releaseTurn = resolve;
-    });
-    const runPromise = (async () => {
-      try {
-        await prevTurn;
-        if (abortedEarly || req.abortSignal?.aborted) {
-          throw makeAbortError(req.abortSignal);
+  const runner: TransformersLocalRunner = Object.assign(
+    (req: LocalGenerateRequest): Promise<LocalGenerateResult> => {
+      if (req.abortSignal?.aborted) {
+        return Promise.reject(makeAbortError(req.abortSignal));
+      }
+      let abortedEarly = false;
+      const prevTurn = inferenceQueue;
+      let releaseTurn!: () => void;
+      inferenceQueue = new Promise<void>((resolve) => {
+        releaseTurn = resolve;
+      });
+      const runPromise = (async () => {
+        try {
+          await prevTurn;
+          if (abortedEarly || req.abortSignal?.aborted) {
+            throw makeAbortError(req.abortSignal);
+          }
+          return await executeOnce(req);
+        } finally {
+          releaseTurn();
         }
-        return await executeOnce(req);
-      } finally {
-        releaseTurn();
-      }
-    })();
-    if (!req.abortSignal) return runPromise;
-    return new Promise<LocalGenerateResult>((resolve, reject) => {
-      const signal = req.abortSignal!;
-      const onAbort = () => {
-        abortedEarly = true;
-        reject(makeAbortError(signal));
-      };
-      if (signal.aborted) {
-        onAbort();
-        return;
-      }
-      signal.addEventListener("abort", onAbort, { once: true });
-      runPromise.then(
-        (res) => {
-          signal.removeEventListener("abort", onAbort);
-          resolve(res);
-        },
-        (err) => {
-          signal.removeEventListener("abort", onAbort);
-          reject(err);
-        },
-      );
-    });
-  };
+      })();
+      if (!req.abortSignal) return runPromise;
+      return new Promise<LocalGenerateResult>((resolve, reject) => {
+        const signal = req.abortSignal!;
+        const onAbort = () => {
+          abortedEarly = true;
+          reject(makeAbortError(signal));
+        };
+        if (signal.aborted) {
+          onAbort();
+          return;
+        }
+        signal.addEventListener("abort", onAbort, { once: true });
+        runPromise.then(
+          (res) => {
+            signal.removeEventListener("abort", onAbort);
+            resolve(res);
+          },
+          (err) => {
+            signal.removeEventListener("abort", onAbort);
+            reject(err);
+          },
+        );
+      });
+    },
+    {
+      preload: async (modelId: string, signal?: AbortSignal) => {
+        const entry = await ensureLocalPipeline(modelId, signal);
+        if (signal?.aborted) throw makeAbortError(signal);
+        return { modelId, device: entry.device };
+      },
+    },
+  );
+  return runner;
 }
 
-let defaultRunner: LocalGenerateFn | undefined;
+let defaultRunner: TransformersLocalRunner | undefined;
 let defaultRunnerBaseHref: string | undefined;
 
-async function runTransformersLocalGenerate(
-  req: LocalGenerateRequest,
-  baseHref?: string,
-): Promise<LocalGenerateResult> {
+function getDefaultTransformersRunner(baseHref?: string): TransformersLocalRunner {
   if (!defaultRunner || defaultRunnerBaseHref !== baseHref) {
     defaultRunnerBaseHref = baseHref;
     defaultRunner = createTransformersLocalRunner({
@@ -761,7 +871,14 @@ async function runTransformersLocalGenerate(
       hasWebGpu: hasUsableWebGpu,
     });
   }
-  return defaultRunner(req);
+  return defaultRunner;
+}
+
+async function runTransformersLocalGenerate(
+  req: LocalGenerateRequest,
+  baseHref?: string,
+): Promise<LocalGenerateResult> {
+  return getDefaultTransformersRunner(baseHref)(req);
 }
 
 function resolveRuntimeGenerator(options: BrowserLocalModelOptions): LocalGenerateFn {
@@ -798,68 +915,19 @@ function resolveRuntimeGenerator(options: BrowserLocalModelOptions): LocalGenera
 
 
 /**
- * Pre-downloads and caches a Neurodesk Local ONNX model into browser CacheStorage
- * without generating chat output (used by the Offline Workshop Readiness panel).
+ * Pre-downloads, caches, and warms a Neurodesk Local ONNX model in the shared inference
+ * pipeline cache so subsequent chat messages start generating immediately.
+ * Honors `AbortSignal` both before and after asynchronous loading (disposing any orphaned
+ * pipeline if cancelled and never emitting `ready`).
  */
 export async function preloadBrowserLocalModel(
   modelId: string = BROWSER_LOCAL_MODELS[0],
-  options: { baseHref?: string; signal?: AbortSignal } = {},
+  options: { baseHref?: string; signal?: AbortSignal; runner?: TransformersLocalRunner } = {},
 ): Promise<{ modelId: string; device: "webgpu" | "wasm" }> {
   const effectiveModelId = modelId.trim() || BROWSER_LOCAL_MODELS[0];
   if (options.signal?.aborted) throw makeAbortError(options.signal);
-  const tf = await loadSelfHostedTransformers(options.baseHref);
-  if (options.signal?.aborted) throw makeAbortError(options.signal);
-  const initialDevice: "webgpu" | "wasm" = (await hasUsableWebGpu()) ? "webgpu" : "wasm";
-  const tryDevices: Array<"webgpu" | "wasm"> =
-    initialDevice === "webgpu" ? ["webgpu", "wasm"] : ["wasm"];
-
-  let lastErr: unknown;
-  for (const device of tryDevices) {
-    if (options.signal?.aborted) throw makeAbortError(options.signal);
-    const dtype =
-      BROWSER_LOCAL_MODEL_DTYPES[effectiveModelId]?.[device] ?? (device === "webgpu" ? "q4f16" : "q4");
-    emitLocalLlmStatus({ phase: "loading", modelId: effectiveModelId, device, progress: 0 });
-    try {
-      const pipe = await tf.pipeline("text-generation", effectiveModelId, {
-        device,
-        dtype,
-        progress_callback: (ev: TransformersProgressEvent) => {
-          if (options.signal?.aborted) return;
-          const pct =
-            typeof ev.progress === "number" && Number.isFinite(ev.progress)
-              ? Math.max(0, Math.min(100, Math.round(ev.progress)))
-              : ev.loaded && ev.total && ev.total > 0
-                ? Math.max(0, Math.min(100, Math.round((ev.loaded / ev.total) * 100)))
-                : undefined;
-          emitLocalLlmStatus({
-            phase: ev.status === "ready" ? "ready" : "loading",
-            modelId: effectiveModelId,
-            device,
-            progress: pct,
-            file: ev.file,
-          });
-        },
-      });
-      try {
-        await pipe.dispose?.();
-      } catch {}
-      emitLocalLlmStatus({ phase: "ready", modelId: effectiveModelId, device, progress: 100 });
-      return { modelId: effectiveModelId, device };
-    } catch (err) {
-      lastErr = err;
-      if (options.signal?.aborted || device === "wasm") {
-        emitLocalLlmStatus({
-          phase: "error",
-          modelId: effectiveModelId,
-          device,
-          message: err instanceof Error ? err.message : String(err),
-        });
-        throw err;
-      }
-      // Fall through from WebGPU failure to WASM fallback (matching inference runner).
-    }
-  }
-  throw lastErr;
+  const runner = options.runner ?? getDefaultTransformersRunner(options.baseHref);
+  return runner.preload(effectiveModelId, options.signal);
 }
 
 /**

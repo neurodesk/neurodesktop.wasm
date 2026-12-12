@@ -25,6 +25,7 @@ import {
   BROWSER_LOCAL_PROVIDER_NAME,
   formatLocalLlmStatusLabel,
   getActiveBrowserLocalModelId,
+  installZeroEgressProviderRegistryGuard,
   isBrowserLocalActiveInSettings,
   isBrowserLocalLanguageModel,
   markBrowserLocalLanguageModel,
@@ -36,6 +37,10 @@ import {
   syncActiveLocalModelToSettings,
   ZERO_EGRESS_LOCAL_TOOL_NAMES,
   type BrowserLocalModelOptions,
+  type GuardableProviderRegistryLike,
+  type LocalAiActivationRuntime,
+  type LocalChatManagerLike,
+  type LocalModelSettingsModelLike,
   type V4CallOptions,
 } from "./ai-local-constants.ts";
 import {
@@ -340,20 +345,65 @@ export const neurodeskAiToolsPlugin: JupyterFrontEndPlugin<void> = {
       });
 
       if (aiSettingsModel) {
+        let localActivationBarrierDepth = 0;
+
+        const collectLiveManagers = (): LocalChatManagerLike[] => {
+          const seen = new Set<LocalChatManagerLike>();
+          const factory = agentManagerFactory as unknown as GuardableAgentManagerFactory | null;
+          if (Array.isArray(factory?._agentManagers)) {
+            for (const m of factory._agentManagers) {
+              if (m && typeof m === "object") seen.add(m as LocalChatManagerLike);
+            }
+          }
+          const personas = (personaRegistry as unknown as GuardablePersonaRegistry | null)?._personas;
+          if (personas && typeof personas.values === "function") {
+            for (const p of personas.values()) {
+              const mgr = p?.agentManager ?? p?._agent;
+              if (mgr && typeof mgr === "object") seen.add(mgr as LocalChatManagerLike);
+            }
+          }
+          return [...seen];
+        };
+
+        const activationRuntime: LocalAiActivationRuntime = {
+          getLiveManagers: collectLiveManagers,
+          hasUntrackedManagers: () => Boolean(factoryGuard?.hasUnguardedManager()),
+          setActivationBarrier: (active) => {
+            localActivationBarrierDepth = Math.max(0, localActivationBarrierDepth + (active ? 1 : -1));
+          },
+        };
+
+        installZeroEgressProviderRegistryGuard(
+          providerRegistry as unknown as GuardableProviderRegistryLike,
+          aiSettingsModel as unknown as LocalModelSettingsModelLike,
+          () => localActivationBarrierDepth > 0,
+          activationRuntime,
+        );
+
         registerLocalAiSettingsActivator(
           (targetModelId) => {
             // Supersede any queued subscriber model syncs before explicit activation.
             ++modelSyncSeq;
             const task = modelSyncChain
               .catch(() => {})
-              .then(() => activateBrowserLocalInSettings(aiSettingsModel, targetModelId));
+              .then(() =>
+                activateBrowserLocalInSettings(
+                  aiSettingsModel as unknown as LocalModelSettingsModelLike,
+                  targetModelId,
+                  activationRuntime,
+                ),
+              );
             modelSyncChain = task.then(
               () => undefined,
               () => undefined,
             );
             return task;
           },
-          () => isBrowserLocalActiveInSettings(aiSettingsModel),
+          () =>
+            isBrowserLocalActiveInSettings(
+              aiSettingsModel as unknown as LocalModelSettingsModelLike,
+              activationRuntime,
+            ),
         );
       }
 

@@ -3,7 +3,7 @@
 
 Runs during `npm run check` (pre-build in CI and Pages) so undefined symbols like a stale
 regex reference in live-VM smoke scripts fail immediately instead of 10 minutes into CI.
-Compatible with Python 3.10 through 3.15+ (including PEP 649 conditional annotations and
+Compatible with Python 3.10 through 3.15+ (including PEP 649 deferred annotations and
 PEP 709 inlined comprehensions).
 """
 
@@ -50,147 +50,312 @@ def _has_star_import(tree: ast.AST) -> bool:
     return False
 
 
-def _collect_module_walrus_bindings(tree: ast.Module) -> set[str]:
-    """Collect module-level walrus (`:=`) targets, including inside PEP 709 comprehensions."""
-    bound: set[str] = set()
+def _extract_target_names(target: ast.AST, out: set[str]) -> None:
+    if isinstance(target, ast.Name):
+        out.add(target.id)
+    elif isinstance(target, (ast.Tuple, ast.List)):
+        for elt in target.elts:
+            _extract_target_names(elt, out)
+    elif isinstance(target, ast.Starred):
+        _extract_target_names(target.value, out)
 
-    def visit(node: ast.AST) -> None:
+
+def _collect_pattern_names(pattern: ast.AST, out: set[str]) -> None:
+    match_as = getattr(ast, "MatchAs", None)
+    match_star = getattr(ast, "MatchStar", None)
+    match_mapping = getattr(ast, "MatchMapping", None)
+    if match_as and isinstance(pattern, match_as):
+        if pattern.name:
+            out.add(pattern.name)
+    elif match_star and isinstance(pattern, match_star):
+        if pattern.name:
+            out.add(pattern.name)
+    elif match_mapping and isinstance(pattern, match_mapping):
+        if pattern.rest:
+            out.add(pattern.rest)
+    for child in ast.iter_child_nodes(pattern):
+        _collect_pattern_names(child, out)
+
+
+def _collect_scope_bindings(
+    stmts: list[ast.stmt],
+    param_names: set[str] | None = None,
+) -> tuple[set[str], set[str]]:
+    """Return `(runtime_bound, annotation_only)` names within a single lexical scope."""
+    runtime_bound: set[str] = set(param_names or ())
+    ann_declared: set[str] = set()
+
+    def visit_expr(node: ast.AST) -> None:
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
-            # Only expressions evaluated in the enclosing module scope can bind module walrus targets.
-            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                for dec in node.decorator_list:
-                    visit(dec)
-                for d in node.args.defaults:
-                    visit(d)
-                for d in node.args.kw_defaults:
-                    if d is not None:
-                        visit(d)
-            elif isinstance(node, ast.ClassDef):
-                for dec in node.decorator_list:
-                    visit(dec)
-                for base in node.bases:
-                    visit(base)
-                for kw in node.keywords:
-                    visit(kw.value)
-            elif isinstance(node, ast.Lambda):
-                for d in node.args.defaults:
-                    visit(d)
-                for d in node.args.kw_defaults:
-                    if d is not None:
-                        visit(d)
             return
         if isinstance(node, ast.NamedExpr) and isinstance(node.target, ast.Name):
-            bound.add(node.target.id)
+            runtime_bound.add(node.target.id)
         for child in ast.iter_child_nodes(node):
-            visit(child)
+            visit_expr(child)
 
-    for stmt in tree.body:
-        visit(stmt)
-    return bound
+    def visit_stmt(stmt: ast.AST) -> None:
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            runtime_bound.add(stmt.name)
+            for dec in stmt.decorator_list:
+                visit_expr(dec)
+            for d in stmt.args.defaults:
+                visit_expr(d)
+            for d in stmt.args.kw_defaults:
+                if d is not None:
+                    visit_expr(d)
+            return
+        if isinstance(stmt, ast.ClassDef):
+            runtime_bound.add(stmt.name)
+            for dec in stmt.decorator_list:
+                visit_expr(dec)
+            for base in stmt.bases:
+                visit_expr(base)
+            for kw in stmt.keywords:
+                visit_expr(kw.value)
+            return
+        if isinstance(stmt, (ast.Import, ast.ImportFrom)):
+            for alias in stmt.names:
+                bound_name = alias.asname or alias.name.split(".", 1)[0]
+                if bound_name != "*":
+                    runtime_bound.add(bound_name)
+            return
+        if isinstance(stmt, ast.Assign):
+            for t in stmt.targets:
+                _extract_target_names(t, runtime_bound)
+            visit_expr(stmt.value)
+            return
+        if isinstance(stmt, ast.AugAssign):
+            _extract_target_names(stmt.target, runtime_bound)
+            visit_expr(stmt.value)
+            return
+        if isinstance(stmt, ast.AnnAssign):
+            if stmt.value is not None:
+                _extract_target_names(stmt.target, runtime_bound)
+                visit_expr(stmt.value)
+            elif isinstance(stmt.target, ast.Name):
+                ann_declared.add(stmt.target.id)
+            visit_expr(stmt.annotation)
+            return
+        if isinstance(stmt, (ast.For, ast.AsyncFor)):
+            _extract_target_names(stmt.target, runtime_bound)
+            visit_expr(stmt.iter)
+            for s in stmt.body:
+                visit_stmt(s)
+            for s in stmt.orelse:
+                visit_stmt(s)
+            return
+        if isinstance(stmt, (ast.With, ast.AsyncWith)):
+            for item in stmt.items:
+                visit_expr(item.context_expr)
+                if item.optional_vars is not None:
+                    _extract_target_names(item.optional_vars, runtime_bound)
+            for s in stmt.body:
+                visit_stmt(s)
+            return
+        if isinstance(stmt, ast.Try) or (hasattr(ast, "TryStar") and isinstance(stmt, ast.TryStar)):
+            for s in stmt.body:
+                visit_stmt(s)
+            for handler in stmt.handlers:
+                if handler.name:
+                    runtime_bound.add(handler.name)
+                if handler.type is not None:
+                    visit_expr(handler.type)
+                for s in handler.body:
+                    visit_stmt(s)
+            for s in stmt.orelse:
+                visit_stmt(s)
+            for s in stmt.finalbody:
+                visit_stmt(s)
+            return
+        if hasattr(ast, "Match") and isinstance(stmt, ast.Match):
+            visit_expr(stmt.subject)
+            for case in stmt.cases:
+                _collect_pattern_names(case.pattern, runtime_bound)
+                if case.guard is not None:
+                    visit_expr(case.guard)
+                for s in case.body:
+                    visit_stmt(s)
+            return
+        if hasattr(ast, "TypeAlias") and isinstance(stmt, ast.TypeAlias):
+            if isinstance(stmt.name, ast.Name):
+                runtime_bound.add(stmt.name.id)
+            return
+        if isinstance(stmt, (ast.If, ast.While)):
+            visit_expr(stmt.test)
+            for s in stmt.body:
+                visit_stmt(s)
+            for s in stmt.orelse:
+                visit_stmt(s)
+            return
+        if isinstance(stmt, ast.Delete):
+            for t in stmt.targets:
+                _extract_target_names(t, runtime_bound)
+            return
+        visit_expr(stmt)
+
+    for s in stmts:
+        visit_stmt(s)
+
+    return runtime_bound, ann_declared - runtime_bound
 
 
-def _collect_scoped_load_lines(tree: ast.Module) -> dict[tuple[str, str, int], dict[str, list[int]]]:
-    """Collect `ast.Name(Load)` line numbers grouped by `(scope_type, scope_name, scope_lineno)`."""
-    scoped: dict[tuple[str, str, int], dict[str, list[int]]] = {}
+def _collect_scoped_metadata(
+    tree: ast.Module,
+) -> tuple[
+    dict[tuple[str, str, int], dict[str, list[int]]],
+    dict[int, dict[str, list[int]]],
+    dict[tuple[str, str, int], set[str]],
+    set[str],
+]:
+    """Collect per-scope load lines, PEP 649 annotation load lines, annotation-only names, and module runtime bindings."""
+    scoped_loads: dict[tuple[str, str, int], dict[str, list[int]]] = {}
+    ann_scope_loads: dict[int, dict[str, list[int]]] = {}
+    scope_ann_only: dict[tuple[str, str, int], set[str]] = {}
+    inlined_comps = sys.version_info >= (3, 12)
 
     def record(key: tuple[str, str, int], name: str, lineno: int) -> None:
-        scoped.setdefault(key, {}).setdefault(name, []).append(lineno)
+        scoped_loads.setdefault(key, {}).setdefault(name, []).append(lineno)
 
-    def walk_expr_or_stmt(node: ast.AST, key: tuple[str, str, int]) -> None:
+    def record_ann(owner_lineno: int, name: str, lineno: int) -> None:
+        ann_scope_loads.setdefault(owner_lineno, {}).setdefault(name, []).append(lineno)
+
+    def walk_ann(node: ast.AST, owner_lineno: int, enclosing_key: tuple[str, str, int]) -> None:
+        for child in ast.walk(node):
+            if isinstance(child, ast.Name) and isinstance(child.ctx, ast.Load):
+                record_ann(owner_lineno, child.id, child.lineno)
+                if sys.version_info < (3, 14):
+                    record(enclosing_key, child.id, child.lineno)
+
+    def walk_node(
+        node: ast.AST,
+        key: tuple[str, str, int],
+        shadowed: frozenset[str] = frozenset(),
+    ) -> None:
         if isinstance(node, ast.Name) and isinstance(node.ctx, ast.Load):
-            record(key, node.id, node.lineno)
+            if node.id not in shadowed:
+                record(key, node.id, node.lineno)
             return
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             for dec in node.decorator_list:
-                walk_expr_or_stmt(dec, key)
+                walk_node(dec, key, shadowed)
             for d in node.args.defaults:
-                walk_expr_or_stmt(d, key)
+                walk_node(d, key, shadowed)
             for d in node.args.kw_defaults:
                 if d is not None:
-                    walk_expr_or_stmt(d, key)
+                    walk_node(d, key, shadowed)
+            param_names: set[str] = set()
             for arg in (*node.args.posonlyargs, *node.args.args, *node.args.kwonlyargs):
+                param_names.add(arg.arg)
                 if arg.annotation is not None:
-                    walk_expr_or_stmt(arg.annotation, key)
-            if node.args.vararg and node.args.vararg.annotation is not None:
-                walk_expr_or_stmt(node.args.vararg.annotation, key)
-            if node.args.kwarg and node.args.kwarg.annotation is not None:
-                walk_expr_or_stmt(node.args.kwarg.annotation, key)
+                    walk_ann(arg.annotation, node.lineno, key)
+            if node.args.vararg:
+                param_names.add(node.args.vararg.arg)
+                if node.args.vararg.annotation is not None:
+                    walk_ann(node.args.vararg.annotation, node.lineno, key)
+            if node.args.kwarg:
+                param_names.add(node.args.kwarg.arg)
+                if node.args.kwarg.annotation is not None:
+                    walk_ann(node.args.kwarg.annotation, node.lineno, key)
             if node.returns is not None:
-                walk_expr_or_stmt(node.returns, key)
+                walk_ann(node.returns, node.lineno, key)
             fn_key = ("function", node.name, node.lineno)
+            _, fn_ann_only = _collect_scope_bindings(node.body, param_names)
+            if fn_ann_only:
+                scope_ann_only[fn_key] = fn_ann_only
             for stmt in node.body:
-                walk_expr_or_stmt(stmt, fn_key)
+                walk_node(stmt, fn_key)
             return
         if isinstance(node, ast.ClassDef):
             for dec in node.decorator_list:
-                walk_expr_or_stmt(dec, key)
+                walk_node(dec, key, shadowed)
             for base in node.bases:
-                walk_expr_or_stmt(base, key)
+                walk_node(base, key, shadowed)
             for kw in node.keywords:
-                walk_expr_or_stmt(kw.value, key)
+                walk_node(kw.value, key, shadowed)
             cls_key = ("class", node.name, node.lineno)
+            _, cls_ann_only = _collect_scope_bindings(node.body)
+            if cls_ann_only:
+                scope_ann_only[cls_key] = cls_ann_only
             for stmt in node.body:
-                walk_expr_or_stmt(stmt, cls_key)
+                walk_node(stmt, cls_key)
             return
         if isinstance(node, ast.Lambda):
             for d in node.args.defaults:
-                walk_expr_or_stmt(d, key)
+                walk_node(d, key, shadowed)
             for d in node.args.kw_defaults:
                 if d is not None:
-                    walk_expr_or_stmt(d, key)
+                    walk_node(d, key, shadowed)
             lam_key = ("function", "lambda", node.lineno)
-            walk_expr_or_stmt(node.body, lam_key)
+            walk_node(node.body, lam_key)
+            return
+        if isinstance(node, ast.AnnAssign):
+            owner_line = 0 if key[0] == "module" else key[2]
+            walk_ann(node.annotation, owner_line, key)
+            if node.value is not None:
+                walk_node(node.value, key, shadowed)
             return
         if isinstance(node, (ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp)):
-            # First generator's iter is evaluated in enclosing scope; inner expressions may live in
-            # a child comprehension scope (Python <3.12 or GeneratorExp) or enclosing scope (PEP 709).
+            is_gen = isinstance(node, ast.GeneratorExp)
             comp_name = (
                 "genexpr"
-                if isinstance(node, ast.GeneratorExp)
+                if is_gen
                 else "listcomp"
                 if isinstance(node, ast.ListComp)
                 else "setcomp"
                 if isinstance(node, ast.SetComp)
                 else "dictcomp"
             )
-            comp_key = ("function", comp_name, node.lineno)
             if node.generators:
-                walk_expr_or_stmt(node.generators[0].iter, key)
-            for idx, gen in enumerate(node.generators):
-                if idx > 0:
-                    walk_expr_or_stmt(gen.iter, comp_key)
-                    walk_expr_or_stmt(gen.iter, key)
-                for cond in gen.ifs:
-                    walk_expr_or_stmt(cond, comp_key)
-                    walk_expr_or_stmt(cond, key)
-            if isinstance(node, ast.DictComp):
-                walk_expr_or_stmt(node.key, comp_key)
-                walk_expr_or_stmt(node.value, comp_key)
-                walk_expr_or_stmt(node.key, key)
-                walk_expr_or_stmt(node.value, key)
+                walk_node(node.generators[0].iter, key, shadowed)
+            if is_gen or not inlined_comps:
+                comp_key = ("function", comp_name, node.lineno)
+                for idx, gen in enumerate(node.generators):
+                    if idx > 0:
+                        walk_node(gen.iter, comp_key)
+                    for cond in gen.ifs:
+                        walk_node(cond, comp_key)
+                if isinstance(node, ast.DictComp):
+                    walk_node(node.key, comp_key)
+                    walk_node(node.value, comp_key)
+                else:
+                    walk_node(node.elt, comp_key)
             else:
-                walk_expr_or_stmt(node.elt, comp_key)
-                walk_expr_or_stmt(node.elt, key)
+                # PEP 709: comprehension runs inside enclosing scope, but loop targets are local to the comprehension.
+                comp_shadow = set(shadowed)
+                for idx, gen in enumerate(node.generators):
+                    if idx > 0:
+                        walk_node(gen.iter, key, frozenset(comp_shadow))
+                    _extract_target_names(gen.target, comp_shadow)
+                    for cond in gen.ifs:
+                        walk_node(cond, key, frozenset(comp_shadow))
+                frozen = frozenset(comp_shadow)
+                if isinstance(node, ast.DictComp):
+                    walk_node(node.key, key, frozen)
+                    walk_node(node.value, key, frozen)
+                else:
+                    walk_node(node.elt, key, frozen)
             return
         for child in ast.iter_child_nodes(node):
-            walk_expr_or_stmt(child, key)
+            walk_node(child, key, shadowed)
 
     mod_key = ("module", "top", 0)
+    mod_runtime, mod_ann_only = _collect_scope_bindings(tree.body)
+    if mod_ann_only:
+        scope_ann_only[mod_key] = mod_ann_only
     for stmt in tree.body:
-        walk_expr_or_stmt(stmt, mod_key)
-    return scoped
+        walk_node(stmt, mod_key)
+    return scoped_loads, ann_scope_loads, scope_ann_only, mod_runtime
 
 
-def _collect_all_global_bindings(table: symtable.SymbolTable, out: set[str]) -> None:
-    """Collect module-level bindings plus any name explicitly declared `global` and assigned."""
+def _collect_explicit_global_bindings(table: symtable.SymbolTable, out: set[str]) -> None:
+    """Collect any name explicitly declared `global` and assigned inside a nested scope."""
     is_top = table.get_type() == "module"
-    for sym in table.get_symbols():
-        if is_top and (sym.is_assigned() or sym.is_imported() or sym.is_namespace()):
-            out.add(sym.get_name())
-        elif not is_top and sym.is_declared_global() and (sym.is_assigned() or sym.is_imported()):
-            out.add(sym.get_name())
+    if not is_top:
+        for sym in table.get_symbols():
+            if sym.is_declared_global() and (sym.is_assigned() or sym.is_imported()):
+                out.add(sym.get_name())
     for child in table.get_children():
-        _collect_all_global_bindings(child, out)
+        _collect_explicit_global_bindings(child, out)
 
 
 def check_source(src: str, filename: str) -> list[str]:
@@ -207,26 +372,36 @@ def check_source(src: str, filename: str) -> list[str]:
         return errors
 
     table = symtable.symtable(src, filename, "exec")
-    module_defined: set[str] = set()
-    _collect_all_global_bindings(table, module_defined)
-    module_defined.update(_collect_module_walrus_bindings(tree))
-    scoped_loads = _collect_scoped_load_lines(tree)
+    scoped_loads, ann_scope_loads, scope_ann_only, mod_runtime = _collect_scoped_metadata(tree)
+    module_defined: set[str] = set(mod_runtime)
+    _collect_explicit_global_bindings(table, module_defined)
     reported: set[tuple[str, int]] = set()
 
-    def walk_scope(scope: symtable.SymbolTable) -> None:
+    def walk_scope(scope: symtable.SymbolTable, parent_lineno: int = 0) -> None:
         scope_type = scope.get_type()
         is_top = scope_type == "module"
-        scope_key = (scope_type, scope.get_name(), 0 if is_top else (scope.get_lineno() or 1))
-        scope_load_map = scoped_loads.get(scope_key, {})
+        is_annotation = scope_type == "annotation"
+        scope_line = 0 if is_top else (scope.get_lineno() or parent_lineno or 1)
+        scope_key = (scope_type, scope.get_name(), scope_line)
+        scope_load_map = (
+            ann_scope_loads.get(scope_line) or ann_scope_loads.get(parent_lineno) or {}
+            if is_annotation
+            else scoped_loads.get(scope_key, {})
+        )
+        ann_only_here = scope_ann_only.get(scope_key, set())
+
         for sym in scope.get_symbols():
             name = sym.get_name()
             if not sym.is_referenced():
                 continue
-            if name in _BUILTINS_AND_DUNDERS or name in module_defined:
+            if name in _BUILTINS_AND_DUNDERS:
                 continue
-            # Module-level unbound reference, or inner-scope global reference missing from module
-            if is_top:
-                is_unbound = not (sym.is_assigned() or sym.is_imported() or sym.is_namespace())
+            if name in module_defined and name not in ann_only_here:
+                continue
+            if name in ann_only_here:
+                is_unbound = True
+            elif is_top:
+                is_unbound = name not in module_defined
             else:
                 is_unbound = (
                     sym.is_global()
@@ -237,14 +412,14 @@ def check_source(src: str, filename: str) -> list[str]:
                     and not sym.is_free()
                 )
             if is_unbound:
-                lines = scope_load_map.get(name) or [scope.get_lineno() or 1]
+                lines = scope_load_map.get(name) or [scope_line or 1]
                 for line in lines:
                     key = (name, line)
                     if key not in reported:
                         reported.add(key)
                         errors.append(f"{filename}:{line}: undefined name '{name}' (F821)")
         for child in scope.get_children():
-            walk_scope(child)
+            walk_scope(child, scope_line)
 
     walk_scope(table)
     return errors

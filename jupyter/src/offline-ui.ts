@@ -361,17 +361,25 @@ function renderReportBody(
             select.value = res.modelId;
             updateMemWarning();
             renderModelBadges?.(currentReport.localAiModelsCached ?? [], currentReport.localAiRuntimeCached === true);
-            activateBtn.textContent = res.completerRemainsRemote ? "Activate in AI Chat" : "Active in AI Chat ✓";
+            const fullyZeroEgress = !res.completerRemainsRemote && res.unswitchedChatCount === 0;
+            activateBtn.textContent = fullyZeroEgress ? "Active in AI Chat ✓" : "Activate in AI Chat";
             const actionLabel =
               res.action === "created-and-activated" ? "Created & activated" : "Activated";
-            if (res.completerRemainsRemote) {
+            if (!fullyZeroEgress) {
+              const caveats: string[] = [];
+              if (res.completerRemainsRemote) caveats.push("inline completions still use a separate remote provider");
+              if (res.unswitchedChatCount > 0) {
+                caveats.push(`${res.unswitchedChatCount} open chat(s) could not be verified as local`);
+              }
               renderActiveChatStatus(
-                `◐ ${actionLabel} Neurodesk Local (${short}) for AI chat, but inline completions still use a separate remote provider in AI Settings.`,
+                `◐ ${actionLabel} Neurodesk Local (${short}) as default, but ${caveats.join(" and ")}.`,
               );
             } else {
               const scope = res.completerSwitched ? "chat & inline completions" : "Jupyternaut AI Chat";
+              const switchedNote =
+                res.switchedChatCount > 0 ? ` · switched ${res.switchedChatCount} open chat(s)` : "";
               renderActiveChatStatus(
-                `✓ ${actionLabel} Neurodesk Local (${short}) in ${scope} (zero egress; remote providers untouched).`,
+                `✓ ${actionLabel} Neurodesk Local (${short}) in ${scope} (zero egress${switchedNote}; remote providers untouched).`,
               );
             }
           })

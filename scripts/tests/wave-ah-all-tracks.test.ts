@@ -11,13 +11,23 @@ import {
   BROWSER_LOCAL_PROVIDER_ID,
   BROWSER_LOCAL_PROVIDER_NAME,
   hasLocalAiSettingsActivator,
+  installZeroEgressProviderRegistryGuard,
   isBrowserLocalActiveInSettings,
   isLocalAiChatActive,
   registerLocalAiSettingsActivator,
+  subscribeLocalLlmStatus,
+  type GuardableProviderRegistryLike,
+  type LocalAiActivationRuntime,
+  type LocalChatManagerLike,
+  type LocalLlmStatus,
   type LocalModelProviderConfigLike,
   type LocalModelSettingsModelLike,
   ZERO_EGRESS_LOCAL_TOOL_NAMES,
 } from "../../jupyter/src/ai-local-constants.ts";
+import {
+  createTransformersLocalRunner,
+  preloadBrowserLocalModel,
+} from "../../jupyter/src/ai-local-model.ts";
 import { NEURODESK_AI_TOOL_SPECS } from "../../jupyter/src/ai-tool-specs.ts";
 import { createNeurodeskAiTools } from "../../jupyter/src/ai-tools-core.ts";
 import type { NeurodeskBridge } from "../../jupyter/src/bridge.ts";
@@ -680,7 +690,438 @@ test("Wave AH Track 5: scripts/check-python-scripts.py passes repo scripts, hand
     );
     const validOut = execFileSync("python3", [checker, validPy], { cwd: REPO_ROOT, encoding: "utf8" });
     assert.match(validOut, /1 files, 0 syntax errors, 0 undefined names \(F821\) \[OK\]/);
+
+    // 3. Comprehension scope leak, annotation-only x: int, and multiline undefined annotation
+    const compLeakPy = path.join(tmpDir, "comp_leak.py");
+    fs.writeFileSync(compLeakPy, "[x for x in range(2)]\nprint(x)\n", "utf8");
+    try {
+      execFileSync("python3", [checker, compLeakPy], { cwd: REPO_ROOT, encoding: "utf8", stdio: "pipe" });
+      assert.fail("Expected comp_leak.py to fail");
+    } catch (err) {
+      const e = err as { stderr?: string; stdout?: string };
+      const out = `${e.stdout ?? ""}${e.stderr ?? ""}`;
+      assert.match(out, /comp_leak\.py:2: undefined name 'x' \(F821\)/);
+      assert.doesNotMatch(out, /comp_leak\.py:1:/);
+    }
+
+    const annOnlyPy = path.join(tmpDir, "ann_only.py");
+    fs.writeFileSync(annOnlyPy, "x: int\nprint(x)\n", "utf8");
+    try {
+      execFileSync("python3", [checker, annOnlyPy], { cwd: REPO_ROOT, encoding: "utf8", stdio: "pipe" });
+      assert.fail("Expected ann_only.py to fail");
+    } catch (err) {
+      const e = err as { stderr?: string; stdout?: string };
+      assert.match(`${e.stdout ?? ""}${e.stderr ?? ""}`, /ann_only\.py:2: undefined name 'x' \(F821\)/);
+    }
+
+    const multiAnnPy = path.join(tmpDir, "multi_ann.py");
+    fs.writeFileSync(
+      multiAnnPy,
+      "def f(\n    a: int,\n    b: MissingType,\n) -> None:\n    pass\n",
+      "utf8",
+    );
+    try {
+      execFileSync("python3", [checker, multiAnnPy], { cwd: REPO_ROOT, encoding: "utf8", stdio: "pipe" });
+      assert.fail("Expected multi_ann.py to fail");
+    } catch (err) {
+      const e = err as { stderr?: string; stdout?: string };
+      assert.match(`${e.stdout ?? ""}${e.stderr ?? ""}`, /multi_ann\.py:3: undefined name 'MissingType' \(F821\)/);
+    }
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("Wave AH Round 3 P0: zero-egress activation switches open chats, guards stale completer/chat lookups, and rejects failed settings persistence", async () => {
+  // 1. Open chat managers + activation barrier + provider registry guard
+  const providers: LocalModelProviderConfigLike[] = [
+    { id: "openai-1", name: "OpenAI", provider: "openai", model: "gpt-4o", apiKey: "sk-test" },
+  ];
+  const persisted: Record<string, unknown> = {
+    providers: structuredClone(providers),
+    defaultProvider: "openai-1",
+    activeCompleterProvider: "openai-1",
+    useSameProviderForChatAndCompleter: false,
+  };
+  let failDefaultSave = false;
+  const config: {
+    providers: LocalModelProviderConfigLike[];
+    defaultProvider: string;
+    activeCompleterProvider?: string;
+    useSameProviderForChatAndCompleter: boolean;
+  } = {
+    providers,
+    defaultProvider: "openai-1",
+    activeCompleterProvider: "openai-1",
+    useSameProviderForChatAndCompleter: false,
+  };
+  const reloadFromPersisted = () => {
+    config.providers = structuredClone(persisted.providers as LocalModelProviderConfigLike[]);
+    config.defaultProvider = persisted.defaultProvider as string;
+    config.activeCompleterProvider = persisted.activeCompleterProvider as string | undefined;
+    config.useSameProviderForChatAndCompleter = persisted.useSameProviderForChatAndCompleter as boolean;
+  };
+  const settingsModel: LocalModelSettingsModelLike = {
+    get providers() {
+      return config.providers;
+    },
+    get config() {
+      return config;
+    },
+    _settings: { composite: persisted },
+    getCompleterProvider() {
+      const id = config.useSameProviderForChatAndCompleter ? config.defaultProvider : config.activeCompleterProvider;
+      return id ? config.providers.find((p) => p.id === id) : undefined;
+    },
+    async addProvider(cfg) {
+      const id = "local-1";
+      config.providers.push({ id, ...cfg });
+      persisted.providers = structuredClone(config.providers);
+      return id;
+    },
+    async updateProvider(id, updates) {
+      const idx = config.providers.findIndex((p) => p.id === id);
+      config.providers[idx] = { id, ...updates };
+      persisted.providers = structuredClone(config.providers);
+    },
+    async setActiveProvider(id) {
+      config.defaultProvider = id;
+      if (!failDefaultSave) {
+        persisted.defaultProvider = id;
+      }
+      // Simulate Jupyternaut swallowing storage exception when failDefaultSave is true!
+    },
+    async setActiveCompleterProvider(id) {
+      config.activeCompleterProvider = id;
+      persisted.activeCompleterProvider = id;
+      // Simulate settings.changed firing _loadFromSettings() from persisted composite
+      reloadFromPersisted();
+    },
+  };
+
+  // P0 #3: Failed defaultProvider save followed by successful completer save reverts defaultProvider -> MUST throw!
+  failDefaultSave = true;
+  await assert.rejects(
+    () => activateBrowserLocalInSettings(settingsModel, BROWSER_LOCAL_MODELS[0]),
+    /Failed to persist Neurodesk Local|did not persist/,
+  );
+  assert.equal(isBrowserLocalActiveInSettings(settingsModel), false);
+
+  // P0 #1: Existing open chat managers stay remote unless switched; activation switches & verifies them
+  failDefaultSave = false;
+  config.activeCompleterProvider = "openai-1";
+  persisted.activeCompleterProvider = "openai-1";
+  let chatActiveProvider = "openai-1";
+  let stopCalled = false;
+  const openChatManager: LocalChatManagerLike = {
+    get activeProvider() {
+      return chatActiveProvider;
+    },
+    stopStreaming() {
+      stopCalled = true;
+    },
+    async setActiveProvider(id: string) {
+      chatActiveProvider = id;
+    },
+  };
+  let barrierDepth = 0;
+  const runtime: LocalAiActivationRuntime = {
+    getLiveManagers: () => [openChatManager],
+    setActivationBarrier: (active) => {
+      barrierDepth += active ? 1 : -1;
+    },
+  };
+
+  // P0 #2: Provider registry guard redirects stale remote completion model creation to local & blocks during barrier
+  const createdModels: Array<{ kind: string; id: string; model?: unknown }> = [];
+  const registry: GuardableProviderRegistryLike = {
+    createChatModel(id, opts) {
+      createdModels.push({ kind: "chat", id, model: opts.model });
+      return { kind: "chat", id, model: opts.model };
+    },
+    createCompletionModel(id, opts) {
+      createdModels.push({ kind: "completion", id, model: opts.model });
+      return { kind: "completion", id, model: opts.model };
+    },
+  };
+  installZeroEgressProviderRegistryGuard(registry, settingsModel, () => barrierDepth > 0, runtime);
+
+  // Activation switches settings, completer, AND open chat manager
+  const actRes = await activateBrowserLocalInSettings(settingsModel, BROWSER_LOCAL_MODELS[0], runtime);
+  assert.equal(actRes.switchedChatCount, 1);
+  assert.equal(actRes.unswitchedChatCount, 0);
+  assert.equal(stopCalled, true);
+  assert.equal(chatActiveProvider, "local-1");
+  assert.equal(isBrowserLocalActiveInSettings(settingsModel, runtime), true);
+
+  // Simulate stale async completer `_updateModel()` finishing with "openai" AFTER local switch
+  const redirected = registry.createCompletionModel!("openai", { provider: "openai", model: "gpt-4o", apiKey: "sk-test" }) as Record<string, unknown>;
+  assert.equal(redirected.id, BROWSER_LOCAL_PROVIDER_ID);
+  assert.equal(redirected.model, BROWSER_LOCAL_MODELS[0]);
+  assert.ok(!createdModels.some((m) => m.id === "openai"), "Remote provider must NEVER be constructed after local switch");
+
+  // Simulate stale remote chat model init after local switch -> blocked!
+  assert.throws(
+    () => registry.createChatModel!("openai", { provider: "openai", model: "gpt-4o" }),
+    /Blocked stale remote chat model/,
+  );
+
+  // When an open chat switches back to remote, isBrowserLocalActiveInSettings MUST immediately return false
+  chatActiveProvider = "openai-1";
+  assert.equal(isBrowserLocalActiveInSettings(settingsModel, runtime), false);
+});
+
+test("Wave AH Round 3 P1 & P2: EEG window cropping, out-of-range rejection, non-voltage/blank unit provenance, 64 Hz Nyquist & flat exclusion, Python parity, preload cache/cancel, and volumetry subject vs scan counts", async () => {
+  // 1. P1 #4: EDF switching from 10 Hz (0–1s) to 20 Hz (1–3s) — requesting 1.0–3.0s must NOT bleed 10 Hz record 0!
+  const makeSegmentedEdf = (recFreqs: number[], unit = "uV", fsHz = 128, ampUv = 20): Uint8Array => {
+    const headerBytes = 512;
+    const numRecords = recFreqs.length;
+    const out = new Uint8Array(headerBytes + numRecords * fsHz * 2);
+    const enc = new TextEncoder();
+    const w = (off: number, s: string, len: number) => out.set(enc.encode(padAscii(s, len)), off);
+    w(0, "0", 8);
+    w(8, "X X X X", 80);
+    w(88, "Startdate 01-JAN-2026 X X X", 80);
+    w(168, "01.01.26", 8);
+    w(176, "00.00.00", 8);
+    w(184, String(headerBytes), 8);
+    w(236, String(numRecords), 8);
+    w(244, "1", 8);
+    w(252, "1", 4);
+    w(256, "O1", 16);
+    w(272, "AgAgCl", 80);
+    w(352, unit, 8);
+    w(360, "-1000", 8);
+    w(368, "1000", 8);
+    w(376, "-32768", 8);
+    w(384, "32767", 8);
+    w(472, String(fsHz), 8);
+    const dv = new DataView(out.buffer);
+    let off = headerBytes;
+    for (let r = 0; r < numRecords; r++) {
+      for (let s = 0; s < fsHz; s++) {
+        const t = r + s / fsHz;
+        const val = ampUv * Math.sin(2 * Math.PI * recFreqs[r] * t);
+        const dig = Math.max(-32768, Math.min(32767, Math.round(-32768 + ((val + 1000) / 2000) * 65535)));
+        dv.setInt16(off, dig, true);
+        off += 2;
+      }
+    }
+    return out;
+  };
+
+  const ws = new Workspace(new LocalMemoryFs());
+  await ws.write("crop/sub-01_eeg.edf", makeSegmentedEdf([10, 20, 20], "uV", 128, 20));
+  const bridge = makeBridgeFromWorkspace(ws);
+
+  // Requesting [0.9, 1.9]s overlaps record 0 (only 0.1s of 10 Hz) and record 1 (0.9s of 20 Hz) -> beta MUST dominate (>70%)
+  const cropRes = await runBatchEegBandpower(
+    { listDir: (d) => bridge.list(d), fs: bridge },
+    { root: "crop", startSec: 0.9, durationSec: 1.0 },
+  );
+  assert.equal(cropRes.succeededRecordings, 1);
+  assert.ok((cropRes.rows[0].betaRelPct ?? 0) > 70, `Expected >70% beta in cropped [0.9,1.9]s window, got ${cropRes.rows[0].betaRelPct}`);
+  assert.ok((cropRes.rows[0].alphaRelPct ?? 100) < 25, `Expected <25% alpha in cropped [0.9,1.9]s window, got ${cropRes.rows[0].alphaRelPct}`);
+
+  // Out-of-range startSec >= durationSec MUST fail explicitly instead of silently reading the final second!
+  const oorRes = await runBatchEegBandpower(
+    { listDir: (d) => bridge.list(d), fs: bridge },
+    { root: "crop", startSec: 5, durationSec: 2 },
+  );
+  assert.equal(oorRes.succeededRecordings, 0);
+  assert.equal(oorRes.failedRecordings, 1);
+  assert.match(oorRes.rows[0].error ?? "", /outside recording duration/);
+
+  // 2. P1 #5 & #7: Non-voltage degC, blank assumed_uv, 64 Hz Nyquist gamma exclusion, and constant flat signal
+  const edgeWs = new Workspace(new LocalMemoryFs());
+  await edgeWs.write("edge/sub-01_degc_eeg.edf", makeSegmentedEdf([10, 10, 10, 10], "degC", 128, 20));
+  await edgeWs.write("edge/sub-02_blank_eeg.edf", makeSegmentedEdf([10, 10, 10, 10], "", 128, 20));
+  await edgeWs.write("edge/sub-03_64hz_eeg.edf", makeSegmentedEdf([10, 10, 10, 10], "uV", 64, 20));
+  await edgeWs.write("edge/sub-04_flat_eeg.edf", makeSegmentedEdf([10, 10, 10, 10], "uV", 128, 0));
+  const edgeBridge = makeBridgeFromWorkspace(edgeWs);
+  const edgeRes = await runBatchEegBandpower(
+    { listDir: (d) => edgeBridge.list(d), fs: edgeBridge },
+    { root: "edge", durationSec: 4 },
+  );
+  // sub-01 (degC) and sub-04 (flat) fail/exclude; sub-02 (blank) and sub-03 (64Hz) succeed
+  assert.equal(edgeRes.succeededRecordings, 2);
+  assert.equal(edgeRes.failedRecordings, 2);
+  const sub2 = edgeRes.rows.find((r) => r.subject === "sub-02")!;
+  assert.equal(sub2.unitProvenance, "assumed_uv");
+  assert.equal(sub2.unitNormalizedToUv, false);
+  const sub3 = edgeRes.rows.find((r) => r.subject === "sub-03")!;
+  assert.equal(Number.isNaN(sub3.gammaRelPct), true, "64 Hz recording (Nyquist 32 Hz) must mark 30–45 Hz gamma unsupported");
+  const gammaGroup = edgeRes.groupSummary.find((g) => g.band === "gamma");
+  assert.equal(gammaGroup?.subjectCount, 1, "Only 128 Hz sub-02 should contribute to gamma group summary");
+  const edgeLongTsv = formatCohortEegLongTsv(edgeRes);
+  assert.ok(edgeLongTsv.includes("assumed_uv"), "Long TSV must record unit_provenance");
+
+  // 3. P1 #6: Exact per-band TypeScript <-> Python notebook parity on zero/near-zero variance beta outlier
+  const parWs = new Workspace(new LocalMemoryFs());
+  const pureAlpha = makeSegmentedEdf([10, 10, 10, 10], "uV", 128, 20);
+  const pureBeta = makeSegmentedEdf([20, 20, 20, 20], "uV", 128, 20);
+  await parWs.write("par/sub-01_eeg.edf", pureAlpha);
+  await parWs.write("par/sub-02_eeg.edf", pureAlpha);
+  await parWs.write("par/sub-03_eeg.edf", pureAlpha);
+  await parWs.write("par/sub-04_eeg.edf", pureBeta);
+  const parBridge = makeBridgeFromWorkspace(parWs);
+  const parRes = await runBatchEegBandpower(
+    { listDir: (d) => parBridge.list(d), fs: parBridge },
+    { root: "par", durationSec: 4 },
+  );
+  const tsBetaOutliers = parRes.groupSummary.find((g) => g.band === "beta")?.outlierSubjects;
+  assert.deepEqual(tsBetaOutliers, ["sub-04"]);
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "wave-ah-parity-"));
+  try {
+    fs.writeFileSync(path.join(tmpDir, "long.tsv"), formatCohortEegLongTsv(parRes), "utf8");
+    const nb = JSON.parse(
+      buildCohortEegNotebook({
+        longTsvPath: "long.tsv",
+        wideTsvPath: "wide.tsv",
+        root: "par",
+        scannedRecordings: 4,
+        succeededRecordings: 4,
+      }),
+    ) as { cells: Array<{ cell_type: string; source: string[] }> };
+    const pyOut = execFileSync("python3", ["-c", nb.cells.find((c) => c.cell_type === "code")!.source.join("")], {
+      cwd: tmpDir,
+      encoding: "utf8",
+    });
+    assert.match(pyOut, /Alpha rel%: n_subjects=4,.*outliers=\['sub-04'\]/);
+    assert.match(pyOut, /Beta rel%: n_subjects=4,.*outliers=\['sub-04'\]/);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+
+  // 4. P2 #9: preloadBrowserLocalModel warms shared inference pipeline cache AND enforces abort cancellation
+  let pipelineCreates = 0;
+  let pipelineDisposes = 0;
+  let releaseSlowPipe!: (pipe: unknown) => void;
+  const runner = createTransformersLocalRunner({
+    hasWebGpu: async () => false,
+    loadTransformers: async () => ({
+      env: { allowLocalModels: false, useBrowserCache: true },
+      pipeline: async (_task: string, modelId: string) => {
+        pipelineCreates++;
+        if (modelId === BROWSER_LOCAL_MODELS[1]) {
+          return (await new Promise<unknown>((resolve) => {
+            releaseSlowPipe = resolve;
+          })) as never;
+        }
+        return Object.assign(
+          async () => [{ generated_text: [{ role: "assistant", content: "warm reply" }] }],
+          {
+            dispose: async () => {
+              pipelineDisposes++;
+            },
+          },
+        ) as never;
+      },
+    }),
+  });
+  const warmRes = await preloadBrowserLocalModel(BROWSER_LOCAL_MODELS[0], { runner });
+  assert.equal(warmRes.device, "wasm");
+  assert.equal(pipelineCreates, 1);
+  assert.equal(pipelineDisposes, 0, "Preload must keep pipeline warm in shared cache, not dispose it");
+  const genRes = await runner({
+    modelId: BROWSER_LOCAL_MODELS[0],
+    messages: [{ role: "user", content: "hi" }],
+  });
+  assert.equal(genRes.text, "warm reply");
+  assert.equal(pipelineCreates, 1, "Subsequent generation must reuse the preloaded cached pipeline");
+
+  // Cancel preload mid-load: must reject immediately with AbortError, never emit ready, and dispose orphaned pipe
+  const seenStatuses: LocalLlmStatus[] = [];
+  const unsub = subscribeLocalLlmStatus((st) => seenStatuses.push(st));
+  try {
+    const ac = new AbortController();
+    const pending = preloadBrowserLocalModel(BROWSER_LOCAL_MODELS[1], { runner, signal: ac.signal });
+    await new Promise((r) => setTimeout(r, 10));
+    seenStatuses.length = 0;
+    ac.abort();
+    await assert.rejects(() => pending, (err: unknown) => err instanceof Error && err.name === "AbortError");
+    let orphanDisposed = false;
+    releaseSlowPipe(
+      Object.assign(async () => [{ generated_text: "late" }], {
+        dispose: async () => {
+          orphanDisposed = true;
+        },
+      }),
+    );
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(orphanDisposed, true, "Orphaned aborted pipeline must be disposed on late resolution");
+    assert.ok(
+      !seenStatuses.some((s) => s.phase === "ready" && s.modelId === BROWSER_LOCAL_MODELS[1]),
+      "Cancelled preload must never emit phase='ready'",
+    );
+  } finally {
+    unsub();
+  }
+
+  // 5. P2 #11: neurodesk_cohort_volumetry distinguishes scannedSubjects vs scannedScans on repeated sessions
+  const volWs = new Workspace(new LocalMemoryFs());
+  await volWs.write("vcoh/atlas_dseg.nii.gz", new Uint8Array([1, 2]));
+  await volWs.write("vcoh/sub-01/ses-01/anat/sub-01_ses-01_T1w.nii.gz", new Uint8Array([1, 2]));
+  await volWs.write("vcoh/sub-01/ses-02/anat/sub-01_ses-02_T1w.nii.gz", new Uint8Array([1, 2]));
+  await volWs.write("vcoh/sub-02/anat/sub-02_T1w.nii.gz", new Uint8Array([1, 2]));
+  const volBridge = makeBridgeFromWorkspace(volWs, {
+    runAtlasVolumetry: async ({ volumePath, labelPath }) => ({
+      volumePath,
+      labelPath,
+      tsv: "",
+      result: {
+        volumeDims: [4, 4, 4] as [number, number, number],
+        labelDims: [4, 4, 4] as [number, number, number],
+        labelCount: 1,
+        totalLabeledVoxels: 10,
+        totalLabeledVolumeMl: 0.01,
+        voxelVolumeMm3: 1,
+        gridMatched: true,
+        usedWorldAffine: false,
+        truncated: false,
+        rows: [
+          {
+            labelId: 1,
+            name: "ROI1",
+            voxelCount: 10,
+            finiteCount: 10,
+            volumeMm3: 10,
+            volumeMl: 0.01,
+            mean: 50,
+            std: 1,
+            median: 50,
+            min: 45,
+            max: 55,
+          },
+        ],
+      },
+    }),
+  });
+  const aiTools = new Map(
+    createNeurodeskAiTools({ getBridge: () => volBridge, executeCommand: async () => undefined }).map((d) => [
+      d.name,
+      d.tool,
+    ]),
+  );
+  const vRes = (await aiTools.get("neurodesk_cohort_volumetry")!.execute({
+    root: "vcoh",
+    atlasPath: "vcoh/atlas_dseg.nii.gz",
+  })) as Record<string, unknown>;
+  assert.equal(vRes.success, true);
+  assert.equal(vRes.scannedSubjects, 2, "Repeated sessions for sub-01 must count as 1 distinct subject");
+  assert.equal(vRes.succeededSubjects, 2);
+  assert.equal(vRes.scannedScans, 3);
+  assert.equal(vRes.succeededScans, 3);
+
+  // 6. P2 #8: index.html tooltip does not over-promise VS Code, and host precache covers storage-bridge
+  const idxHtml = fs.readFileSync(path.join(REPO_ROOT, "index.html"), "utf8");
+  assert.ok(idxHtml.includes("excludes VS Code"), "Desktop cache shells tooltip should accurately note VS Code exclusion");
+  const manifestPath = path.join(REPO_ROOT, "dist/app-precache-manifest.json");
+  if (fs.existsSync(manifestPath)) {
+    const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8")) as { files: Array<{ path: string }> };
+    assert.ok(
+      manifest.files.some((f) => f.path.startsWith("assets/storage-bridge-")),
+      "dist/app-precache-manifest.json must include storage-bridge-* for cold offline Jupyter Offline Readiness",
+    );
   }
 });
