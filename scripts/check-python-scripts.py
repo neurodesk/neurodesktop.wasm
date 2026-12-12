@@ -340,7 +340,8 @@ def _collect_scoped_metadata(
                 lam_params.add(node.args.vararg.arg)
             if node.args.kwarg:
                 lam_params.add(node.args.kwarg.arg)
-            scope_runtime.setdefault(lam_key, set()).update(lam_params)
+            lam_runtime, _, _, _ = _collect_scope_bindings([ast.Expr(value=node.body)], lam_params)
+            scope_runtime.setdefault(lam_key, set()).update(lam_runtime)
             walk_node(node.body, lam_key)
             return
         if isinstance(node, ast.AugAssign):

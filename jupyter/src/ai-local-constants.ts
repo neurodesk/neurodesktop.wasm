@@ -847,6 +847,181 @@ export function installZeroEgressProviderRegistryGuard(
   return true;
 }
 
+interface ObservableRawSettings {
+  id?: string;
+  composite?: Record<string, unknown>;
+  plugin?: { id?: string; raw?: string } | null;
+  registry?: {
+    reload?: (pluginId: string) => Promise<unknown>;
+    plugins?: Record<string, { raw?: string }>;
+  } | null;
+  set?: (key: string, value: unknown) => Promise<void>;
+}
+
+interface ObservedSettingsWrites {
+  readonly hasObservableSet: boolean;
+  readonly saveFailures: ReadonlyArray<{ key: string; message: string }>;
+  restoreSet: () => void;
+  rollback: () => Promise<void>;
+}
+
+/**
+ * Observes `settingsModel._settings.set` across Jupyternaut 0.22.0 writes.
+ * Jupyternaut shallow-copies `_settings.composite` into `_config`, mutates provider objects
+ * in place, and catches/swallows `_settings.set` rejections in `_saveSetting()`. Meanwhile,
+ * JupyterLab's `SettingRegistry.set()` mutates `plugins[id].raw` BEFORE awaiting `connector.save()`,
+ * leaving dirty `raw` state behind on failure that a later unrelated save (e.g. `toolsEnabled`)
+ * would otherwise persist. This observer tracks durable checkpoints after each successful write,
+ * immediately reverts `plugins[id].raw` on rejection, and restores from `registry.reload(id)`
+ * (or the latest durable snapshot by provider ID) on rollback.
+ */
+function beginObservedSettingsWrites(
+  settingsModel: LocalModelSettingsModelLike,
+): ObservedSettingsWrites {
+  const rawSettings = settingsModel._settings as ObservableRawSettings | null | undefined;
+  const hasObservableSet = Boolean(rawSettings && typeof rawSettings.set === "function");
+  const origSet = hasObservableSet ? rawSettings!.set : undefined;
+  const saveFailures: Array<{ key: string; message: string }> = [];
+
+  const readRawText = (): string | undefined => {
+    if (typeof rawSettings?.plugin?.raw === "string") return rawSettings.plugin.raw;
+    const id = rawSettings?.id;
+    if (id && typeof rawSettings?.registry?.plugins?.[id]?.raw === "string") {
+      return rawSettings.registry.plugins[id].raw;
+    }
+    return undefined;
+  };
+
+  const writeRawText = (raw: string): void => {
+    if (rawSettings?.plugin && typeof rawSettings.plugin === "object") {
+      rawSettings.plugin.raw = raw;
+    }
+    const id = rawSettings?.id ?? rawSettings?.plugin?.id;
+    if (id && rawSettings?.registry?.plugins?.[id]) {
+      rawSettings.registry.plugins[id].raw = raw;
+    }
+  };
+
+  let lastDurableRaw: string | undefined;
+  const lastDurableModelsById = new Map<string, string | undefined>();
+  const trackedObjectsById = new Map<string, Set<LocalModelProviderConfigLike>>();
+
+  const trackProviderList = (
+    list: ReadonlyArray<LocalModelProviderConfigLike> | undefined,
+    updateModels: boolean,
+  ): void => {
+    if (!Array.isArray(list)) return;
+    for (const p of list) {
+      if (!p || typeof p.id !== "string" || !p.id) continue;
+      if (updateModels) {
+        lastDurableModelsById.set(p.id, p.model);
+      }
+      let bucket = trackedObjectsById.get(p.id);
+      if (!bucket) {
+        bucket = new Set<LocalModelProviderConfigLike>();
+        trackedObjectsById.set(p.id, bucket);
+      }
+      bucket.add(p);
+    }
+  };
+
+  const captureDurableSnapshot = (): void => {
+    const raw = readRawText();
+    if (typeof raw === "string") {
+      lastDurableRaw = raw;
+    }
+    lastDurableModelsById.clear();
+    trackProviderList(getSettingsProviders(settingsModel), true);
+    if (Array.isArray(rawSettings?.composite?.providers)) {
+      trackProviderList(
+        rawSettings.composite.providers as ReadonlyArray<LocalModelProviderConfigLike>,
+        true,
+      );
+    }
+  };
+
+  captureDurableSnapshot();
+
+  if (hasObservableSet && origSet && rawSettings) {
+    rawSettings.set = async (key: string, value: unknown) => {
+      try {
+        const res = await origSet.call(rawSettings, key, value);
+        captureDurableSnapshot();
+        return res;
+      } catch (err) {
+        if (typeof lastDurableRaw === "string") {
+          try {
+            writeRawText(lastDurableRaw);
+          } catch {}
+        }
+        saveFailures.push({
+          key,
+          message: err instanceof Error ? err.message : String(err),
+        });
+        throw err;
+      }
+    };
+  }
+
+  let restored = false;
+  const restoreSet = (): void => {
+    if (restored) return;
+    restored = true;
+    if (hasObservableSet && origSet && rawSettings) {
+      rawSettings.set = origSet;
+    }
+  };
+
+  const rollback = async (): Promise<void> => {
+    if (typeof lastDurableRaw === "string") {
+      try {
+        writeRawText(lastDurableRaw);
+      } catch {}
+    }
+    const pluginId = rawSettings?.id ?? rawSettings?.plugin?.id;
+    if (pluginId && rawSettings?.registry && typeof rawSettings.registry.reload === "function") {
+      try {
+        const reloaded = await rawSettings.registry.reload(pluginId);
+        if (reloaded && typeof (reloaded as { dispose?: unknown }).dispose === "function") {
+          (reloaded as { dispose: () => void }).dispose();
+        }
+        return;
+      } catch {
+        // Fall through to snapshot-based restoration if durable reload also fails.
+      }
+    }
+    trackProviderList(getSettingsProviders(settingsModel), false);
+    if (Array.isArray(rawSettings?.composite?.providers)) {
+      trackProviderList(
+        rawSettings.composite.providers as ReadonlyArray<LocalModelProviderConfigLike>,
+        false,
+      );
+    }
+    for (const [id, objs] of trackedObjectsById.entries()) {
+      if (!lastDurableModelsById.has(id)) continue;
+      const prevModel = lastDurableModelsById.get(id);
+      for (const obj of objs) {
+        try {
+          obj.model = prevModel;
+        } catch {}
+      }
+    }
+    const loadFromSettings = (settingsModel as { _loadFromSettings?: () => void })._loadFromSettings;
+    if (typeof loadFromSettings === "function") {
+      try {
+        loadFromSettings.call(settingsModel);
+      } catch {}
+    }
+  };
+
+  return {
+    hasObservableSet,
+    saveFailures,
+    restoreSet,
+    rollback,
+  };
+}
+
 /**
  * Syncs an active browser-local model switch into Jupyternaut's `IAISettingsModel`
  * so configured `neurodesk-local` chat providers immediately rebuild with the new model.
@@ -859,62 +1034,132 @@ export async function syncActiveLocalModelToSettings(
 ): Promise<number> {
   if (!settingsModel || typeof settingsModel.updateProvider !== "function") return 0;
   const list = getSettingsProviders(settingsModel);
-  const targets = list.filter(
-    (p): p is LocalModelProviderConfigLike & { id: string } =>
-      Boolean(p?.provider === BROWSER_LOCAL_PROVIDER_ID && p.id && p.model !== nextModelId),
-  );
-  if (targets.length === 0) return 0;
+  const targetIds = list
+    .filter(
+      (p): p is LocalModelProviderConfigLike & { id: string } =>
+        Boolean(p?.provider === BROWSER_LOCAL_PROVIDER_ID && p.id && p.model !== nextModelId),
+    )
+    .map((p) => p.id);
+  if (targetIds.length === 0) return 0;
 
-  const prevModels = new Map<LocalModelProviderConfigLike, string | undefined>();
-  for (const p of targets) {
-    prevModels.set(p, p.model);
-  }
-
-  const rawSettings = settingsModel._settings as
-    | { composite?: Record<string, unknown>; set?: (key: string, value: unknown) => Promise<void> }
-    | null
-    | undefined;
-  const hasObservableSet = Boolean(rawSettings && typeof rawSettings.set === "function");
-  const origSet = hasObservableSet ? rawSettings!.set : undefined;
-  const saveFailures: Array<{ key: string; message: string }> = [];
-  if (hasObservableSet && origSet) {
-    rawSettings!.set = async (key: string, value: unknown) => {
-      try {
-        return await origSet.call(rawSettings, key, value);
-      } catch (err) {
-        saveFailures.push({
-          key,
-          message: err instanceof Error ? err.message : String(err),
-        });
-        throw err;
-      }
-    };
-  }
-
+  const observed = beginObservedSettingsWrites(settingsModel);
   let updated = 0;
   try {
-    for (const p of targets) {
-      await settingsModel.updateProvider(p.id, { ...p, model: nextModelId });
+    for (const id of targetIds) {
+      const current = getSettingsProviders(settingsModel).find((p) => p?.id === id);
+      if (!current || current.provider !== BROWSER_LOCAL_PROVIDER_ID || current.model === nextModelId) {
+        continue;
+      }
+      await settingsModel.updateProvider(id, { ...current, model: nextModelId });
+      if (observed.saveFailures.length > 0) break;
       updated += 1;
     }
   } finally {
-    if (hasObservableSet && origSet && rawSettings) {
-      rawSettings.set = origSet;
-    }
+    observed.restoreSet();
   }
 
-  if (saveFailures.length > 0) {
-    for (const [providerObj, prevModel] of prevModels.entries()) {
-      try {
-        providerObj.model = prevModel;
-      } catch {}
-    }
-    const first = saveFailures[0];
+  if (observed.saveFailures.length > 0) {
+    await observed.rollback();
+    const first = observed.saveFailures[0];
     throw new Error(
       `Failed to persist Jupyternaut setting "${first.key}" to durable storage: ${first.message}`,
     );
   }
   return updated;
+}
+
+export interface BrowserLocalModelSyncCoordinator {
+  /** Queue a model-selection sync (invoked by `subscribeActiveBrowserLocalModel`). */
+  onModelSelected: (nextModelId: string) => void;
+  /** Supersede any queued model syncs (called synchronously when activation takes over). */
+  supersede: () => void;
+  /** Chain an async operation (e.g. one-click activation) behind queued model syncs. */
+  chainTask: <T>(fn: () => Promise<T>) => Promise<T>;
+  /** Wait for all currently queued work to settle. */
+  whenIdle: () => Promise<void>;
+}
+
+/**
+ * Serializes active browser-local model switches into Jupyternaut settings, converges live local
+ * chat managers, and safely rolls back the local preference ONLY when the failed sync is still
+ * the latest request (preventing an older failed sync from clobbering a newer model selection).
+ */
+export function createBrowserLocalModelSyncCoordinator(opts: {
+  settingsModel: LocalModelSettingsModelLike | null | undefined;
+  collectLiveManagers: () => readonly LocalChatManagerLike[];
+  syncSettings?: (
+    settingsModel: LocalModelSettingsModelLike | null | undefined,
+    nextModelId: string,
+  ) => Promise<number>;
+  onSettled?: () => void;
+}): BrowserLocalModelSyncCoordinator {
+  const runSync = opts.syncSettings ?? syncActiveLocalModelToSettings;
+  let modelSyncSeq = 0;
+  let modelSyncChain: Promise<void> = Promise.resolve();
+  let suppressNextModelSync = false;
+
+  const onModelSelected = (nextModelId: string) => {
+    if (!opts.settingsModel) return;
+    if (suppressNextModelSync) {
+      suppressNextModelSync = false;
+      return;
+    }
+    const seq = ++modelSyncSeq;
+    modelSyncChain = modelSyncChain
+      .catch(() => {})
+      .then(async () => {
+        if (seq !== modelSyncSeq) return;
+        try {
+          const updated = await runSync(opts.settingsModel, nextModelId);
+          if (seq !== modelSyncSeq) return;
+          if (updated > 0) {
+            for (const mgr of opts.collectLiveManagers()) {
+              if (seq !== modelSyncSeq) return;
+              const cfgModel = mgr._agentConfig?.model as { modelId?: unknown } | undefined;
+              if (cfgModel && isBrowserLocalLanguageModel(cfgModel) && cfgModel.modelId !== nextModelId) {
+                try {
+                  await mgr.initializeAgent?.();
+                } catch {}
+              }
+            }
+          }
+        } catch {
+          if (seq !== modelSyncSeq) return;
+          const durableModel = getActiveBrowserLocalModelFromSettings(opts.settingsModel);
+          if (
+            durableModel &&
+            durableModel !== nextModelId &&
+            (BROWSER_LOCAL_MODELS as readonly string[]).includes(durableModel)
+          ) {
+            suppressNextModelSync = true;
+            try {
+              setActiveBrowserLocalModelId(durableModel);
+            } finally {
+              suppressNextModelSync = false;
+            }
+          }
+        } finally {
+          opts.onSettled?.();
+        }
+      })
+      .catch(() => {});
+  };
+
+  return {
+    onModelSelected,
+    supersede: () => {
+      ++modelSyncSeq;
+    },
+    chainTask: <T>(fn: () => Promise<T>): Promise<T> => {
+      const task = modelSyncChain.catch(() => {}).then(fn);
+      modelSyncChain = task.then(
+        () => undefined,
+        () => undefined,
+      );
+      return task;
+    },
+    whenIdle: () => modelSyncChain,
+  };
 }
 
 /**
@@ -1095,38 +1340,7 @@ export async function activateBrowserLocalInSettings(
   const barrierHandle = beginZeroEgressActivationBarrier(settingsModel, runtime);
   const assertActivationChatAllowed = barrierHandle.assertChatAllowed;
 
-  // Jupyternaut 0.22.0 shallow-copies `_settings.composite` into `_config` and mutates
-  // provider objects in place while catching/swallowing `_settings.set()` rejections in
-  // `_saveSetting()`. Observe `_settings.set` directly during activation writes so a
-  // rejected durable storage write ALWAYS fails activation instead of silently passing.
-  const rawSettings = settingsModel._settings as
-    | { composite?: Record<string, unknown>; set?: (key: string, value: unknown) => Promise<void> }
-    | null
-    | undefined;
-  const hasObservableSet = Boolean(rawSettings && typeof rawSettings.set === "function");
-  const origSettingsSet = hasObservableSet ? rawSettings!.set : undefined;
-  const saveFailures: Array<{ key: string; message: string }> = [];
-  if (hasObservableSet && origSettingsSet) {
-    rawSettings!.set = async (key: string, value: unknown) => {
-      try {
-        return await origSettingsSet.call(rawSettings, key, value);
-      } catch (err) {
-        saveFailures.push({
-          key,
-          message: err instanceof Error ? err.message : String(err),
-        });
-        throw err;
-      }
-    };
-  }
-  let restoredSettingsSet = false;
-  const restoreSettingsSet = () => {
-    if (restoredSettingsSet) return;
-    restoredSettingsSet = true;
-    if (hasObservableSet && origSettingsSet && rawSettings) {
-      rawSettings.set = origSettingsSet;
-    }
-  };
+  const observed = beginObservedSettingsWrites(settingsModel);
 
   try {
     const list = getSettingsProviders(settingsModel);
@@ -1134,12 +1348,6 @@ export async function activateBrowserLocalInSettings(
       (p): p is LocalModelProviderConfigLike & { id: string } =>
         Boolean(p && p.provider === BROWSER_LOCAL_PROVIDER_ID && typeof p.id === "string" && p.id.length > 0),
     );
-    // Snapshot pre-activation provider models so an in-place shallow-copy mutation by
-    // Jupyternaut 0.22.0 can be rolled back if durable `_settings.set` rejects.
-    const prevLocalModels = new Map<LocalModelProviderConfigLike, string | undefined>();
-    for (const p of localProviders) {
-      prevLocalModels.set(p, p.model);
-    }
 
     let action: ActivateBrowserLocalResult["action"];
     let providerId: string;
@@ -1147,25 +1355,34 @@ export async function activateBrowserLocalInSettings(
 
     if (localProviders.length > 0) {
       const activeDefault = settingsModel.config?.defaultProvider;
-      const chosen = localProviders.find((p) => p.id === activeDefault) ?? localProviders[0];
+      const chosenId = (localProviders.find((p) => p.id === activeDefault) ?? localProviders[0]).id;
+      const localProviderIds = localProviders.map((p) => p.id);
       if (typeof settingsModel.updateProvider === "function") {
         let persistedChosen = false;
-        for (const p of localProviders) {
-          if (p.model !== clean) {
-            await settingsModel.updateProvider(p.id, { ...p, model: clean });
+        for (const id of localProviderIds) {
+          const current = getSettingsProviders(settingsModel).find((p) => p?.id === id);
+          if (!current || current.provider !== BROWSER_LOCAL_PROVIDER_ID) continue;
+          if (current.model !== clean) {
+            await settingsModel.updateProvider(id, { ...current, model: clean });
+            if (observed.saveFailures.length > 0) break;
             updatedCount += 1;
-            if (p.id === chosen.id) persistedChosen = true;
+            if (id === chosenId) persistedChosen = true;
           }
         }
         // When `_settings.set` is observable, re-persist the target local provider even if its
         // in-memory `model` already matches `clean` (e.g. after an earlier failed in-place mutation).
-        if (hasObservableSet && !persistedChosen) {
-          await settingsModel.updateProvider(chosen.id, { ...chosen, model: clean });
+        if (observed.saveFailures.length === 0 && observed.hasObservableSet && !persistedChosen) {
+          const currentChosen = getSettingsProviders(settingsModel).find((p) => p?.id === chosenId);
+          if (currentChosen) {
+            await settingsModel.updateProvider(chosenId, { ...currentChosen, model: clean });
+          }
         }
       }
-      await settingsModel.setActiveProvider(chosen.id);
+      if (observed.saveFailures.length === 0) {
+        await settingsModel.setActiveProvider(chosenId);
+      }
       action = "activated-existing";
-      providerId = chosen.id;
+      providerId = chosenId;
     } else {
       if (typeof settingsModel.addProvider !== "function") {
         throw new Error("Jupyternaut AI settings model does not support addProvider.");
@@ -1178,14 +1395,16 @@ export async function activateBrowserLocalInSettings(
       if (!createdId) {
         throw new Error("Jupyternaut addProvider did not return a provider ID.");
       }
-      await settingsModel.setActiveProvider(createdId);
+      if (observed.saveFailures.length === 0) {
+        await settingsModel.setActiveProvider(createdId);
+      }
       action = "created-and-activated";
       providerId = createdId;
     }
 
     let completerSwitched = false;
     let completerRemainsRemote = false;
-    if (settingsModel.config?.useSameProviderForChatAndCompleter === false) {
+    if (observed.saveFailures.length === 0 && settingsModel.config?.useSameProviderForChatAndCompleter === false) {
       const compId = settingsModel.config.activeCompleterProvider;
       const latestList = getSettingsProviders(settingsModel);
       const compIsLocal =
@@ -1202,16 +1421,10 @@ export async function activateBrowserLocalInSettings(
       }
     }
 
-    restoreSettingsSet();
-    if (saveFailures.length > 0) {
-      // Roll back in-place model mutations on shared provider objects so UI/active checks
-      // continue reflecting the durable model rather than the failed write.
-      for (const [providerObj, prevModel] of prevLocalModels.entries()) {
-        try {
-          providerObj.model = prevModel;
-        } catch {}
-      }
-      const first = saveFailures[0];
+    observed.restoreSet();
+    if (observed.saveFailures.length > 0) {
+      await observed.rollback();
+      const first = observed.saveFailures[0];
       throw new Error(
         `Failed to persist Jupyternaut setting "${first.key}" to durable storage: ${first.message}`,
       );
@@ -1445,7 +1658,7 @@ export async function activateBrowserLocalInSettings(
       unswitchedChatCount,
     };
   } finally {
-    restoreSettingsSet();
+    observed.restoreSet();
     barrierHandle.release();
   }
 }

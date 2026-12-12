@@ -8,6 +8,7 @@ import { showErrorMessage } from "@jupyterlab/apputils";
 import { errorMessage, getBridge } from "./bridge.ts";
 import {
   buildCohortEegNotebook,
+  exportCohortTsvPair,
   formatCohortEegLongTsv,
   formatCohortEegWideTsv,
   runBatchEegBandpower,
@@ -45,7 +46,12 @@ export interface CohortBatchPanelsController {
   dispose: () => void;
 }
 
-async function commitMemoryText(relPath: string, text: string): Promise<string> {
+async function commitMemoryText(
+  relPath: string,
+  text: string,
+  isStale?: () => boolean,
+): Promise<string | undefined> {
+  if (isStale?.()) return undefined;
   const bridge = getBridge();
   const bytes = new TextEncoder().encode(text);
   const mapper = bridge.memoryOutputPathFor ?? bridge.outputPathFor;
@@ -54,6 +60,7 @@ async function commitMemoryText(relPath: string, text: string): Promise<string> 
   const dir = slash >= 0 ? mapped.path.slice(0, slash) : "derivatives";
   const file = slash >= 0 ? mapped.path.slice(slash + 1) : mapped.path;
   const uniqueTarget = bridge.unique ? await bridge.unique(dir, file) : mapped.path;
+  if (isStale?.()) return undefined;
   if (bridge.commitStagedMemoryFiles) {
     await bridge.commitStagedMemoryFiles(
       [{ path: uniqueTarget, bytes }],
@@ -69,6 +76,7 @@ async function commitMemoryText(relPath: string, text: string): Promise<string> 
       try {
         await bridge.mkdir(cur);
       } catch {}
+      if (isStale?.()) return undefined;
     }
   }
   await bridge.write(uniqueTarget, bytes);
@@ -300,14 +308,23 @@ export function createCohortBatchPanels(host: CohortBatchPanelsHost): CohortBatc
     try {
       const longTsv = formatCohortVolumetryLongTsv(targetResult);
       const wideTsv = formatCohortVolumetryWideTsv(targetResult);
-      const longPath = await commitMemoryText("derivatives/cohort_volumetry.tsv", longTsv);
-      const widePath = await commitMemoryText("derivatives/cohort_volumetry_wide.tsv", wideTsv);
-      voluExportPaths.set(targetResult, { longPath, widePath });
-      await host.app.commands.execute("filebrowser:refresh").catch(() => {});
-      if (!isStale()) {
-        host.setStatus(`Exported cohort volumetry TSVs to /data/${longPath} & /data/${widePath}.`);
-      }
-      return { longPath, widePath };
+      return await exportCohortTsvPair({
+        longRelPath: "derivatives/cohort_volumetry.tsv",
+        longTsv,
+        wideRelPath: "derivatives/cohort_volumetry_wide.tsv",
+        wideTsv,
+        commitText: (relPath, text) => commitMemoryText(relPath, text, isStale),
+        refreshFileBrowser: async () => {
+          await host.app.commands.execute("filebrowser:refresh");
+        },
+        isStale,
+        onExported: (paths) => {
+          voluExportPaths.set(targetResult, paths);
+        },
+        onStatus: ({ longPath, widePath }) => {
+          host.setStatus(`Exported cohort volumetry TSVs to /data/${longPath} & /data/${widePath}.`);
+        },
+      });
     } catch (err) {
       if (!isStale()) {
         void showErrorMessage("Export Volumetry TSV Failed", errorMessage(err));
@@ -334,8 +351,8 @@ export function createCohortBatchPanels(host: CohortBatchPanelsHost): CohortBatc
         scannedSubjects: res.scannedSubjects,
         roiCount: res.groupSummary.length,
       });
-      const nbPath = await commitMemoryText("derivatives/cohort_volumetry_stats.ipynb", nbJson);
-      if (isStale()) return;
+      const nbPath = await commitMemoryText("derivatives/cohort_volumetry_stats.ipynb", nbJson, isStale);
+      if (!nbPath || isStale()) return;
       await host.app.commands.execute("filebrowser:refresh").catch(() => {});
       if (isStale()) return;
       await host.app.commands.execute("docmanager:open", { path: nbPath });
@@ -609,14 +626,23 @@ export function createCohortBatchPanels(host: CohortBatchPanelsHost): CohortBatc
     try {
       const longTsv = formatCohortEegLongTsv(targetResult);
       const wideTsv = formatCohortEegWideTsv(targetResult);
-      const longPath = await commitMemoryText("derivatives/cohort_eeg_bandpower.tsv", longTsv);
-      const widePath = await commitMemoryText("derivatives/cohort_eeg_bandpower_wide.tsv", wideTsv);
-      eegExportPaths.set(targetResult, { longPath, widePath });
-      await host.app.commands.execute("filebrowser:refresh").catch(() => {});
-      if (!isStale()) {
-        host.setStatus(`Exported cohort EEG bandpower TSVs to /data/${longPath} & /data/${widePath}.`);
-      }
-      return { longPath, widePath };
+      return await exportCohortTsvPair({
+        longRelPath: "derivatives/cohort_eeg_bandpower.tsv",
+        longTsv,
+        wideRelPath: "derivatives/cohort_eeg_bandpower_wide.tsv",
+        wideTsv,
+        commitText: (relPath, text) => commitMemoryText(relPath, text, isStale),
+        refreshFileBrowser: async () => {
+          await host.app.commands.execute("filebrowser:refresh");
+        },
+        isStale,
+        onExported: (paths) => {
+          eegExportPaths.set(targetResult, paths);
+        },
+        onStatus: ({ longPath, widePath }) => {
+          host.setStatus(`Exported cohort EEG bandpower TSVs to /data/${longPath} & /data/${widePath}.`);
+        },
+      });
     } catch (err) {
       if (!isStale()) {
         void showErrorMessage("Export EEG Bandpower TSV Failed", errorMessage(err));
@@ -643,8 +669,8 @@ export function createCohortBatchPanels(host: CohortBatchPanelsHost): CohortBatc
         scannedRecordings: res.scannedRecordings,
         succeededRecordings: res.succeededRecordings,
       });
-      const nbPath = await commitMemoryText("derivatives/cohort_eeg_bandpower_stats.ipynb", nbJson);
-      if (isStale()) return;
+      const nbPath = await commitMemoryText("derivatives/cohort_eeg_bandpower_stats.ipynb", nbJson, isStale);
+      if (!nbPath || isStale()) return;
       await host.app.commands.execute("filebrowser:refresh").catch(() => {});
       if (isStale()) return;
       await host.app.commands.execute("docmanager:open", { path: nbPath });

@@ -51,8 +51,16 @@ export interface EegRecording {
   ): Promise<EegWindowData>;
 }
 
-const NON_EEG_RE =
-  /(?:^|[^a-z0-9])(?:[hvrl]?eog\d*[hvrl]?|emg\d*[lr]?|e[ck]g(?:a?v[rlf]|i{1,3}|iv|v|[lr])?|resp(?:iration)?|stim(?:ulus)?|sti|trig(?:ger)?|status|annot(?:ation)?s?|misc|aux(?:iliary)?|acc(?:el)?|gyro|temp(?:erature)?|pulse|spo2)\d*(?:$|[^a-z0-9])/i;
+// Unambiguous non-EEG physiological/auxiliary stems that never appear in EEG electrode labels
+// (covers descriptive compounds like EOGLeft, ChinEMG, ECGLeadII, EOGHorizontal, StimulusCode,
+// TriggerCode, EOGhor, E.O.G, ExG1, Photodiode, SpO2, Respiration, etc. while sparing ECoG/Temporal).
+const NON_EEG_SUBSTR_RE =
+  /e\.?o\.?g|e\.?m\.?g|e\.?[ck]\.?g|exg|resp|stim|trig|annot|status|aux|misc|accel|gyro|temperature|skintemp|bodytemp|pulse|spo2|pleth|photic|photodiode|snore|thorax|abdomen|airflow|oxim|chin|heartrate|gsr/i;
+
+// Shorter auxiliary abbreviations requiring non-alphanumeric token boundaries so standard EEG labels
+// (e.g. Temporal1, ECoG1, E1, C3, A1, M1, Pg1, Sp1, PO7) are never falsely rejected.
+const NON_EEG_TOKEN_RE =
+  /(?:^|[^a-z0-9])(?:sti|acc[xyz]?|temp|eda|ppg|bip|erg|loc|roc|marker|event|sync|audio|mic|sound|diode|light|button|battery|calib)\d*(?:$|[^a-z0-9])/i;
 
 /** Returns true if a channel's declared physical unit string is blank or a recognized voltage unit. */
 export function isRecognizedVoltageUnit(unit: string | undefined): boolean {
@@ -77,7 +85,7 @@ export function isRecognizedVoltageUnit(unit: string | undefined): boolean {
 }
 
 function isEegChannel(label: string, unit: string): boolean {
-  if (NON_EEG_RE.test(label)) return false;
+  if (NON_EEG_SUBSTR_RE.test(label) || NON_EEG_TOKEN_RE.test(label)) return false;
   return isRecognizedVoltageUnit(unit);
 }
 

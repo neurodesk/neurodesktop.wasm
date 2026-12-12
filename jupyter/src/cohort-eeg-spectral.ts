@@ -1109,3 +1109,32 @@ export function buildCohortEegNotebook(opts: {
   };
   return `${JSON.stringify(nb, null, 2)}\n`;
 }
+
+/**
+ * Exports a paired long + wide cohort TSV with strict per-await staleness checks so a
+ * superseded or disposed export never writes the second TSV, caches stale paths,
+ * triggers a spurious file-browser refresh, or clobbers the active status line.
+ */
+export async function exportCohortTsvPair(opts: {
+  longRelPath: string;
+  longTsv: string;
+  wideRelPath: string;
+  wideTsv: string;
+  commitText: (relPath: string, text: string) => Promise<string | undefined>;
+  refreshFileBrowser: () => Promise<void>;
+  isStale: () => boolean;
+  onExported?: (paths: { longPath: string; widePath: string }) => void;
+  onStatus?: (paths: { longPath: string; widePath: string }) => void;
+}): Promise<{ longPath: string; widePath: string } | undefined> {
+  if (opts.isStale()) return undefined;
+  const longPath = await opts.commitText(opts.longRelPath, opts.longTsv);
+  if (!longPath || opts.isStale()) return undefined;
+  const widePath = await opts.commitText(opts.wideRelPath, opts.wideTsv);
+  if (!widePath || opts.isStale()) return undefined;
+  const paths = { longPath, widePath };
+  opts.onExported?.(paths);
+  await opts.refreshFileBrowser().catch(() => {});
+  if (opts.isStale()) return undefined;
+  opts.onStatus?.(paths);
+  return paths;
+}

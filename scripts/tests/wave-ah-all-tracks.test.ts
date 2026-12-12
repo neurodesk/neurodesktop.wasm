@@ -11,6 +11,7 @@ import {
   BROWSER_LOCAL_MODELS,
   BROWSER_LOCAL_PROVIDER_ID,
   BROWSER_LOCAL_PROVIDER_NAME,
+  createBrowserLocalModelSyncCoordinator,
   emitLocalAiSettingsChange,
   getActiveBrowserLocalModelFromSettings,
   getActiveBrowserLocalModelId,
@@ -23,6 +24,7 @@ import {
   markBrowserLocalLanguageModel,
   registerLocalAiSettingsActivator,
   setActiveBrowserLocalModelId,
+  subscribeActiveBrowserLocalModel,
   subscribeLocalAiSettingsChange,
   subscribeLocalLlmStatus,
   syncActiveLocalModelToSettings,
@@ -45,6 +47,7 @@ import { createNeurodeskAiTools } from "../../jupyter/src/ai-tools-core.ts";
 import type { NeurodeskBridge } from "../../jupyter/src/bridge.ts";
 import {
   buildCohortEegNotebook,
+  exportCohortTsvPair,
   formatCohortEegLongTsv,
   formatCohortEegWideTsv,
   resolveVoltageScaleToUv,
@@ -2250,11 +2253,11 @@ test("Wave AH Round 7 regressions: queued activation barrier, punctuated aux cha
   }
   assert.equal(queuedBarrierDepth, 0);
 
-  // Confirm ai-tools.ts wires beginZeroEgressActivationBarrier before modelSyncChain.then
+  // Confirm ai-tools.ts wires beginZeroEgressActivationBarrier before modelSyncCoordinator.chainTask
   const aiToolsSrc = fs.readFileSync(path.join(REPO_ROOT, "jupyter/src/ai-tools.ts"), "utf8");
   const barrierIdx = aiToolsSrc.indexOf("beginZeroEgressActivationBarrier(");
-  const chainThenIdx = aiToolsSrc.indexOf("modelSyncChain\n              .catch");
-  assert.ok(barrierIdx > 0 && chainThenIdx > barrierIdx, "ai-tools.ts must acquire barrier synchronously before modelSyncChain wait");
+  const chainThenIdx = aiToolsSrc.indexOf("modelSyncCoordinator.chainTask(");
+  assert.ok(barrierIdx > 0 && chainThenIdx > barrierIdx, "ai-tools.ts must acquire barrier synchronously before modelSyncCoordinator.chainTask wait");
 
   // 2. P1 #2 (+ Opus P2): Punctuated auxiliary channels (ECG+, EOG(L), EOG.R, EMG:1, EMG(chin), AUX.1, Resp(Chest)) rejected
   const puncWs = new Workspace(new LocalMemoryFs());
@@ -2773,4 +2776,444 @@ print("R9_PY_OK")
 `;
   const pyR9Out = execFileSync("python3", ["-c", pyR9Probe], { cwd: REPO_ROOT, encoding: "utf8" });
   assert.ok(pyR9Out.includes("R9_PY_OK"));
+});
+
+test("Wave AH Round 10 regressions: descriptive aux EDF rejection, SettingRegistry raw & 2-provider reload rollback, sync coordinator seq-guarded rollback, delayed-write exportCohortTsvPair, Python lambda walrus PEP 709", async () => {
+  // 1. P1 #1: Descriptive auxiliary channel labels in EDF recordings are rejected while standard EEG labels succeed
+  const auxWs = new Workspace(new LocalMemoryFs());
+  const descriptiveAux = [
+    "EOGLeft",
+    "EOGRight",
+    "ChinEMG",
+    "EMGChin",
+    "ECGLeadII",
+    "EOGHorizontal",
+    "EOGVertical",
+    "StimulusCode",
+    "TriggerCode",
+    "EOGhor",
+    "E.O.G",
+    "Photic",
+    "ExG1",
+    "BIP1",
+    "GSR",
+  ];
+  for (let i = 0; i < descriptiveAux.length; i++) {
+    const sub = `sub-${String(i + 1).padStart(2, "0")}`;
+    const edf = makeSyntheticEdf({
+      durationSec: 4,
+      channels: [{ label: descriptiveAux[i], unit: "uV", freqHz: 10, ampUv: 25, sampleRateHz: 128 }],
+    });
+    await auxWs.write(`aux10/${sub}/eeg/${sub}_task-rest_eeg.edf`, edf);
+  }
+  const auxBridge = makeBridgeFromWorkspace(auxWs);
+  const auxRes = await runBatchEegBandpower(
+    { listDir: (dir) => auxBridge.list(dir), fs: auxBridge },
+    { root: "aux10", durationSec: 4 },
+  );
+  assert.equal(auxRes.succeededRecordings, 0, "Descriptive aux-only EDF recordings must fail automatic EEG selection");
+  assert.equal(auxRes.failedRecordings, descriptiveAux.length);
+
+  // Confirm standard EEG labels (including Temporal1, ECoG1, E1, AFF1h, TP9, EEG Fpz-Cz) are NOT falsely rejected
+  const eegWs = new Workspace(new LocalMemoryFs());
+  const validEegLabels = ["Fp1", "Cz", "A1", "M1", "TP9", "AFF1h", "E1", "ECoG1", "Temporal1", "EEG Fpz-Cz"];
+  for (let i = 0; i < validEegLabels.length; i++) {
+    const sub = `sub-${String(i + 1).padStart(2, "0")}`;
+    const edf = makeSyntheticEdf({
+      durationSec: 4,
+      channels: [{ label: validEegLabels[i], unit: "uV", freqHz: 10, ampUv: 25, sampleRateHz: 128 }],
+    });
+    await eegWs.write(`eeg10/${sub}/eeg/${sub}_task-rest_eeg.edf`, edf);
+  }
+  const eegBridge = makeBridgeFromWorkspace(eegWs);
+  const eegRes = await runBatchEegBandpower(
+    { listDir: (dir) => eegBridge.list(dir), fs: eegBridge },
+    { root: "eeg10", durationSec: 4 },
+  );
+  assert.equal(eegRes.succeededRecordings, validEegLabels.length, "All valid EEG labels must remain eligible");
+  assert.equal(eegRes.failedRecordings, 0);
+
+  // 2. P2 #2: Failed persistence reverts SettingRegistry `plugin.raw` AND reloads durable state across 1- and 2-provider cases
+  const qwenId = BROWSER_LOCAL_MODELS[0];
+  const smol360Id = BROWSER_LOCAL_MODELS[1];
+  const smol135Id = BROWSER_LOCAL_MODELS[2];
+
+  function createRegistryBackedModel(opts: {
+    initialProviders: LocalModelProviderConfigLike[];
+    defaultProvider: string;
+    failOnSaveCall?: number;
+    enableReload?: boolean;
+  }) {
+    const pluginId = "@jupyter-ai/jupyternaut-lite:settings-model";
+    let durableData: Record<string, unknown> = {
+      defaultProvider: opts.defaultProvider,
+      providers: structuredClone(opts.initialProviders),
+      toolsEnabled: true,
+    };
+    let saveCalls = 0;
+    let reloadCalls = 0;
+    let disposedReloads = 0;
+
+    const plugin = {
+      id: pluginId,
+      raw: JSON.stringify(durableData, null, 2),
+      data: {
+        composite: structuredClone(durableData),
+        user: structuredClone(durableData),
+      },
+    };
+    const plugins: Record<string, typeof plugin> = { [pluginId]: plugin };
+    const config: {
+      defaultProvider: string;
+      providers: LocalModelProviderConfigLike[];
+      toolsEnabled?: boolean;
+    } = {
+      defaultProvider: opts.defaultProvider,
+      providers: plugin.data.composite.providers as LocalModelProviderConfigLike[],
+      toolsEnabled: true,
+    };
+
+    const loadFromSettings = () => {
+      config.defaultProvider = String(plugin.data.composite.defaultProvider ?? "");
+      config.providers = plugin.data.composite.providers as LocalModelProviderConfigLike[];
+      config.toolsEnabled = Boolean(plugin.data.composite.toolsEnabled);
+    };
+
+    const reload = async (id: string) => {
+      reloadCalls += 1;
+      const fresh = structuredClone(durableData);
+      plugins[id].raw = JSON.stringify(fresh, null, 2);
+      plugins[id].data = { composite: fresh, user: structuredClone(fresh) };
+      loadFromSettings();
+      return {
+        dispose: () => {
+          disposedReloads += 1;
+        },
+      };
+    };
+
+    const rawSettings = {
+      id: pluginId,
+      get plugin() {
+        return plugins[pluginId];
+      },
+      get composite() {
+        return plugins[pluginId].data.composite;
+      },
+      registry: opts.enableReload !== false ? { plugins, reload } : { plugins },
+      set: async (key: string, value: unknown) => {
+        // Mirror JupyterLab SettingRegistry.set: mutate plugins[pluginId].raw BEFORE saving!
+        const parsed = JSON.parse(plugins[pluginId].raw) as Record<string, unknown>;
+        parsed[key] = structuredClone(value);
+        plugins[pluginId].raw = JSON.stringify(parsed, null, 2);
+        saveCalls += 1;
+        if (opts.failOnSaveCall !== undefined && saveCalls === opts.failOnSaveCall) {
+          throw new Error(`Simulated connector.save failure #${saveCalls}`);
+        }
+        durableData = JSON.parse(plugins[pluginId].raw) as Record<string, unknown>;
+        // Mirror SettingRegistry._save reload on success (fresh provider object references!)
+        const fresh = structuredClone(durableData);
+        plugins[pluginId].raw = JSON.stringify(fresh, null, 2);
+        plugins[pluginId].data = { composite: fresh, user: structuredClone(fresh) };
+        loadFromSettings();
+      },
+    };
+
+    const model: LocalModelSettingsModelLike & { _loadFromSettings: () => void } = {
+      get config() {
+        return { ...config };
+      },
+      get providers() {
+        return [...config.providers];
+      },
+      _settings: rawSettings,
+      _loadFromSettings: loadFromSettings,
+      updateProvider: async (id, updates) => {
+        const idx = config.providers.findIndex((p) => p?.id === id);
+        if (idx >= 0) {
+          Object.assign(config.providers[idx], updates);
+        }
+        try {
+          await rawSettings.set("providers", config.providers);
+        } catch {
+          // Swallowed exactly like Jupyternaut 0.22.0 _saveSetting()
+        }
+      },
+    };
+    return {
+      model,
+      rawSettings,
+      getDurable: () => durableData,
+      getReloadCalls: () => reloadCalls,
+      getDisposedReloads: () => disposedReloads,
+    };
+  }
+
+  // 2A: Single local provider fails save -> raw reverted & reloaded -> unrelated `toolsEnabled` save NEVER resurrects failed model
+  const singleEnv = createRegistryBackedModel({
+    initialProviders: [
+      { id: "local-1", name: BROWSER_LOCAL_PROVIDER_NAME, provider: BROWSER_LOCAL_PROVIDER_ID, model: qwenId },
+    ],
+    defaultProvider: "local-1",
+    failOnSaveCall: 1,
+  });
+  await assert.rejects(() => syncActiveLocalModelToSettings(singleEnv.model, smol135Id), /Failed to persist/);
+  assert.equal(singleEnv.getReloadCalls(), 1, "Failed save must reload durable state from registry");
+  assert.equal(singleEnv.getDisposedReloads(), 1, "Temporary reloaded Settings handle must be disposed");
+  assert.equal((JSON.parse(singleEnv.rawSettings.plugin.raw).providers as Array<{ model: string }>)[0].model, qwenId);
+  // Now save an unrelated setting (`toolsEnabled = false`): the failed SmolLM2-135M model MUST NOT resurface!
+  await singleEnv.rawSettings.set("toolsEnabled", false);
+  assert.equal(singleEnv.getDurable().toolsEnabled, false);
+  assert.equal(
+    (singleEnv.getDurable().providers as Array<{ model: string }>)[0].model,
+    qwenId,
+    "Unrelated toolsEnabled save must not persist previously rejected local model from dirty plugin.raw",
+  );
+
+  // 2B: Two local providers where write #1 succeeds (replacing object references!) and write #2 fails -> rollback restores p2 cleanly
+  for (const enableReload of [true, false]) {
+    const twoEnv = createRegistryBackedModel({
+      initialProviders: [
+        { id: "local-1", name: "Local A", provider: BROWSER_LOCAL_PROVIDER_ID, model: qwenId },
+        { id: "local-2", name: "Local B", provider: BROWSER_LOCAL_PROVIDER_ID, model: qwenId },
+      ],
+      defaultProvider: "local-2",
+      failOnSaveCall: 2,
+      enableReload,
+    });
+    await assert.rejects(() => syncActiveLocalModelToSettings(twoEnv.model, smol135Id), /Failed to persist/);
+    const afterProvs = twoEnv.model.providers!;
+    assert.equal(afterProvs.find((p) => p.id === "local-1")?.model, smol135Id, "Write #1 durably persisted local-1");
+    assert.equal(
+      afterProvs.find((p) => p.id === "local-2")?.model,
+      qwenId,
+      `Write #2 failure must restore local-2 to Qwen even after write #1 replaced object references (enableReload=${enableReload})`,
+    );
+    const rawProvs = JSON.parse(twoEnv.rawSettings.plugin.raw).providers as Array<{ id: string; model: string }>;
+    assert.equal(rawProvs.find((p) => p.id === "local-2")?.model, qwenId, "plugin.raw must not keep rejected local-2 model");
+  }
+
+  // 3. P2 #3 (+ Opus P3 #1 & #2): Delayed failed sync does NOT clobber newer model choice, and unrecognized durableModel never sticks suppress flag
+  let enteredFirstSave!: () => void;
+  const firstSaveEntered = new Promise<void>((resolve) => {
+    enteredFirstSave = resolve;
+  });
+  let releaseFirstSave!: () => void;
+  const firstSaveGate = new Promise<void>((resolve) => {
+    releaseFirstSave = resolve;
+  });
+  let currentModelOnSettings: string = qwenId;
+  const raceSettings: LocalModelSettingsModelLike = {
+    get config() {
+      return {
+        defaultProvider: "local-1",
+        providers: [
+          { id: "local-1", name: BROWSER_LOCAL_PROVIDER_NAME, provider: BROWSER_LOCAL_PROVIDER_ID, model: currentModelOnSettings },
+        ],
+      };
+    },
+    get providers() {
+      return this.config!.providers!;
+    },
+  };
+  let syncAttempts = 0;
+  const coordinator = createBrowserLocalModelSyncCoordinator({
+    settingsModel: raceSettings,
+    collectLiveManagers: () => [],
+    syncSettings: async (_sm, nextModelId) => {
+      syncAttempts += 1;
+      if (syncAttempts === 1) {
+        enteredFirstSave();
+        await firstSaveGate;
+        throw new Error("Delayed first save rejected");
+      }
+      currentModelOnSettings = nextModelId;
+      return 1;
+    },
+  });
+  setActiveBrowserLocalModelId(qwenId);
+  const unsubActive = subscribeActiveBrowserLocalModel((m) => coordinator.onModelSelected(m));
+  try {
+    // User clicks B (smol360Id), whose save pauses; while paused, user clicks C (smol135Id).
+    setActiveBrowserLocalModelId(smol360Id);
+    await firstSaveEntered;
+    setActiveBrowserLocalModelId(smol135Id);
+    releaseFirstSave();
+    await coordinator.whenIdle();
+    assert.equal(syncAttempts, 2, "First sync must have entered and failed, followed by second sync");
+    assert.equal(currentModelOnSettings, smol135Id, "Jupyternaut must end up on the newer selection (SmolLM2-135M)");
+    assert.equal(
+      getActiveBrowserLocalModelId(),
+      smol135Id,
+      "Older failed sync must NOT roll back active preference over newer SmolLM2-135M selection",
+    );
+
+    // Opus P3 #2: Unrecognized durable model in settings on failure must NOT leave suppressNextModelSync stuck
+    currentModelOnSettings = "legacy/unrecognized-model-id";
+    let failOnce = true;
+    const syncedAfter: string[] = [];
+    const stickCoord = createBrowserLocalModelSyncCoordinator({
+      settingsModel: raceSettings,
+      collectLiveManagers: () => [],
+      syncSettings: async (_sm, nextModelId) => {
+        if (failOnce) {
+          failOnce = false;
+          throw new Error("First sync failed");
+        }
+        syncedAfter.push(nextModelId);
+        return 1;
+      },
+    });
+    stickCoord.onModelSelected(smol360Id);
+    await stickCoord.whenIdle();
+    stickCoord.onModelSelected(qwenId);
+    await stickCoord.whenIdle();
+    assert.deepEqual(syncedAfter, [qwenId], "suppressNextModelSync must never stay stuck after unknown durableModel");
+  } finally {
+    unsubActive();
+    setActiveBrowserLocalModelId(qwenId);
+  }
+
+  // 4. P2 #4 (+ Codex Standards + Opus P3 #4): Delayed-write behavioral test on exportCohortTsvPair
+  let gen = 1;
+  let releaseLongWrite!: () => void;
+  const longWriteGate = new Promise<void>((resolve) => {
+    releaseLongWrite = resolve;
+  });
+  const writtenFiles: string[] = [];
+  let cachedPaths: { longPath: string; widePath: string } | undefined;
+  let refreshCount = 0;
+  let statusCalls = 0;
+
+  const expectedGen1 = gen;
+  const staleExportPromise = exportCohortTsvPair({
+    longRelPath: "derivatives/cohort_eeg_bandpower.tsv",
+    longTsv: "a\tb\n1\t2\n",
+    wideRelPath: "derivatives/cohort_eeg_bandpower_wide.tsv",
+    wideTsv: "a\tb\n1\t2\n",
+    commitText: async (relPath) => {
+      writtenFiles.push(relPath);
+      if (relPath.endsWith("bandpower.tsv")) {
+        await longWriteGate;
+      }
+      return relPath;
+    },
+    refreshFileBrowser: async () => {
+      refreshCount += 1;
+    },
+    isStale: () => expectedGen1 !== gen,
+    onExported: (p) => {
+      cachedPaths = p;
+    },
+    onStatus: () => {
+      statusCalls += 1;
+    },
+  });
+  // Advance generation while long TSV write is still paused -> wide TSV, cache, refresh, and status must ALL be skipped!
+  gen += 1;
+  releaseLongWrite();
+  const staleResult = await staleExportPromise;
+  assert.equal(staleResult, undefined);
+  assert.deepEqual(writtenFiles, ["derivatives/cohort_eeg_bandpower.tsv"], "Stale export must not write the second (wide) TSV");
+  assert.equal(cachedPaths, undefined, "Stale export must not cache paths");
+  assert.equal(refreshCount, 0, "Stale export must not trigger filebrowser:refresh");
+  assert.equal(statusCalls, 0, "Stale export must not overwrite status");
+
+  // Also verify pausing during second (wide) write aborts before cache/refresh/status, and happy path succeeds
+  writtenFiles.length = 0;
+  let enteredWideWrite!: () => void;
+  const wideWriteEntered = new Promise<void>((resolve) => {
+    enteredWideWrite = resolve;
+  });
+  let releaseWideWrite!: () => void;
+  const wideWriteGate = new Promise<void>((resolve) => {
+    releaseWideWrite = resolve;
+  });
+  const expectedGen2 = gen;
+  const staleWidePromise = exportCohortTsvPair({
+    longRelPath: "derivatives/cohort_volumetry.tsv",
+    longTsv: "x\n1\n",
+    wideRelPath: "derivatives/cohort_volumetry_wide.tsv",
+    wideTsv: "x\n1\n",
+    commitText: async (relPath) => {
+      writtenFiles.push(relPath);
+      if (relPath.endsWith("_wide.tsv")) {
+        enteredWideWrite();
+        await wideWriteGate;
+      }
+      return relPath;
+    },
+    refreshFileBrowser: async () => {
+      refreshCount += 1;
+    },
+    isStale: () => expectedGen2 !== gen,
+    onExported: (p) => {
+      cachedPaths = p;
+    },
+    onStatus: () => {
+      statusCalls += 1;
+    },
+  });
+  await wideWriteEntered;
+  gen += 1;
+  releaseWideWrite();
+  assert.equal(await staleWidePromise, undefined);
+  assert.deepEqual(writtenFiles, ["derivatives/cohort_volumetry.tsv", "derivatives/cohort_volumetry_wide.tsv"]);
+  assert.equal(cachedPaths, undefined);
+  assert.equal(refreshCount, 0);
+  assert.equal(statusCalls, 0);
+
+  // Happy path
+  const expectedGen3 = gen;
+  const okPaths = await exportCohortTsvPair({
+    longRelPath: "derivatives/cohort_volumetry.tsv",
+    longTsv: "x\n1\n",
+    wideRelPath: "derivatives/cohort_volumetry_wide.tsv",
+    wideTsv: "x\n1\n",
+    commitText: async (relPath) => relPath,
+    refreshFileBrowser: async () => {
+      refreshCount += 1;
+    },
+    isStale: () => expectedGen3 !== gen,
+    onExported: (p) => {
+      cachedPaths = p;
+    },
+    onStatus: () => {
+      statusCalls += 1;
+    },
+  });
+  assert.deepEqual(okPaths, {
+    longPath: "derivatives/cohort_volumetry.tsv",
+    widePath: "derivatives/cohort_volumetry_wide.tsv",
+  });
+  assert.deepEqual(cachedPaths, okPaths);
+  assert.equal(refreshCount, 1);
+  assert.equal(statusCalls, 1);
+
+  const panelSrc = fs.readFileSync(path.join(REPO_ROOT, "jupyter/src/cohort-batch-panels.ts"), "utf8");
+  assert.equal(
+    (panelSrc.match(/exportCohortTsvPair\(/g) ?? []).length,
+    2,
+    "Both volumetry and EEG TSV exporters must delegate to exportCohortTsvPair",
+  );
+
+  // 5. P2 #5: Python checker allows walrus assignment expressions in lambda bodies (PEP 709) while still catching leaks
+  const pyR10Probe = `
+import importlib.util
+spec = importlib.util.spec_from_file_location("chk", "scripts/check-python-scripts.py")
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+cases = [
+    ("lambda_walrus_comp_ok", 'parse = lambda s: [x.strip() for x in x] if (x := s.split(",")) else []\\n', 0),
+    ("lambda_walrus_in_comp_ok", "f = lambda items: ([y := v for v in items], y)\\n", 0),
+    ("lambda_leaked_comp_bad", "bad = lambda s: ([x.strip() for x in s], x)\\n", 1),
+    ("lambda_nested_walrus_not_leaked_outer_bad", "outer = lambda s: ((lambda: (z := s)), z)\\n", 1),
+]
+for name, src, exp in cases:
+    errs = mod.check_source(src, f"{name}.py")
+    assert len(errs) == exp, f"{name}: expected {exp}, got {errs}"
+print("R10_PY_OK")
+`;
+  const pyR10Out = execFileSync("python3", ["-c", pyR10Probe], { cwd: REPO_ROOT, encoding: "utf8" });
+  assert.ok(pyR10Out.includes("R10_PY_OK"));
 });
