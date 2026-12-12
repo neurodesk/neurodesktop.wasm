@@ -239,13 +239,16 @@ def _collect_scoped_metadata(
     dict[int, dict[str, list[int]]],
     dict[tuple[str, str, int], set[str]],
     dict[tuple[str, str, int], set[str]],
+    dict[tuple[str, str, int], set[str]],
     set[str],
 ]:
-    """Collect per-scope load lines, PEP 649 annotation load lines, annotation-only names, aug/del-only names, and module runtime bindings."""
+    """Collect per-scope load lines, PEP 649 annotation load lines, annotation-only names, aug/del-only names, comprehension-only targets, and module runtime bindings."""
     scoped_loads: dict[tuple[str, str, int], dict[str, list[int]]] = {}
     ann_scope_loads: dict[int, dict[str, list[int]]] = {}
     scope_ann_only: dict[tuple[str, str, int], set[str]] = {}
     scope_aug_del_only: dict[tuple[str, str, int], set[str]] = {}
+    scope_runtime: dict[tuple[str, str, int], set[str]] = {}
+    scope_comp_targets: dict[tuple[str, str, int], set[str]] = {}
     explicit_global_bindings: set[str] = set()
     inlined_comps = sys.version_info >= (3, 12)
 
@@ -295,7 +298,8 @@ def _collect_scoped_metadata(
             if node.returns is not None:
                 walk_ann(node.returns, node.lineno, key)
             fn_key = ("function", node.name, node.lineno)
-            _, fn_ann_only, fn_aug_del_only, fn_globals = _collect_scope_bindings(node.body, param_names)
+            fn_runtime, fn_ann_only, fn_aug_del_only, fn_globals = _collect_scope_bindings(node.body, param_names)
+            scope_runtime[fn_key] = fn_runtime
             if fn_ann_only:
                 scope_ann_only[fn_key] = fn_ann_only
             if fn_aug_del_only:
@@ -312,7 +316,8 @@ def _collect_scoped_metadata(
             for kw in node.keywords:
                 walk_node(kw.value, key, shadowed)
             cls_key = ("class", node.name, node.lineno)
-            _, cls_ann_only, cls_aug_del_only, cls_globals = _collect_scope_bindings(node.body)
+            cls_runtime, cls_ann_only, cls_aug_del_only, cls_globals = _collect_scope_bindings(node.body)
+            scope_runtime[cls_key] = cls_runtime
             if cls_ann_only:
                 scope_ann_only[cls_key] = cls_ann_only
             if cls_aug_del_only:
@@ -390,7 +395,10 @@ def _collect_scoped_metadata(
                     if idx > 0:
                         walk_node(gen.iter, key, frozenset(comp_shadow))
                     walk_node(gen.target, key, frozenset(comp_shadow))
-                    _extract_target_names(gen.target, comp_shadow)
+                    gen_targets: set[str] = set()
+                    _extract_target_names(gen.target, gen_targets)
+                    scope_comp_targets.setdefault(key, set()).update(gen_targets)
+                    comp_shadow.update(gen_targets)
                     for cond in gen.ifs:
                         walk_node(cond, key, frozenset(comp_shadow))
                 frozen = frozenset(comp_shadow)
@@ -405,17 +413,23 @@ def _collect_scoped_metadata(
 
     mod_key = ("module", "top", 0)
     mod_runtime, mod_ann_only, mod_aug_del_only, _ = _collect_scope_bindings(tree.body)
+    scope_runtime[mod_key] = mod_runtime
     if mod_ann_only:
         scope_ann_only[mod_key] = mod_ann_only
     if mod_aug_del_only:
         scope_aug_del_only[mod_key] = mod_aug_del_only
     for stmt in tree.body:
         walk_node(stmt, mod_key)
+    scope_comp_only: dict[tuple[str, str, int], set[str]] = {
+        k: targets - scope_runtime.get(k, set())
+        for k, targets in scope_comp_targets.items()
+    }
     return (
         scoped_loads,
         ann_scope_loads,
         scope_ann_only,
         scope_aug_del_only,
+        scope_comp_only,
         mod_runtime | explicit_global_bindings,
     )
 
@@ -457,7 +471,14 @@ def check_source(src: str, filename: str) -> list[str]:
         return errors
 
     table = symtable.symtable(src, filename, "exec")
-    scoped_loads, ann_scope_loads, scope_ann_only, scope_aug_del_only, module_defined = _collect_scoped_metadata(tree)
+    (
+        scoped_loads,
+        ann_scope_loads,
+        scope_ann_only,
+        scope_aug_del_only,
+        scope_comp_only,
+        module_defined,
+    ) = _collect_scoped_metadata(tree)
     reported: set[tuple[str, int]] = set()
 
     def walk_scope(scope: symtable.SymbolTable, parent_lineno: int = 0) -> None:
@@ -474,6 +495,7 @@ def check_source(src: str, filename: str) -> list[str]:
         )
         ann_only_here = scope_ann_only.get(scope_key, set())
         aug_del_only_here = scope_aug_del_only.get(scope_key, set())
+        comp_only_here = scope_comp_only.get(scope_key, set())
         nonlocal_bound = _collect_nonlocal_bindings(scope) if scope_type == "function" else set()
 
         for sym in scope.get_symbols():
@@ -510,6 +532,15 @@ def check_source(src: str, filename: str) -> list[str]:
                 if name not in scope_load_map:
                     continue
                 is_unbound = name not in module_defined
+            elif name in comp_only_here and name in scope_load_map:
+                # Under Python 3.12+ (PEP 709), a comprehension loop target reused outside its
+                # comprehension (including in a separate comprehension) is not bound in the
+                # enclosing function/class scope.
+                is_unbound = (
+                    name not in module_defined
+                    and not sym.is_free()
+                    and name not in nonlocal_bound
+                )
             else:
                 is_unbound = (
                     sym.is_global()

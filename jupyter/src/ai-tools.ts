@@ -27,6 +27,7 @@ import {
   BROWSER_LOCAL_PROVIDER_NAME,
   formatLocalLlmStatusLabel,
   getActiveBrowserLocalModelId,
+  getActiveBrowserLocalModelFromSettings,
   installZeroEgressCompletionManagerGuard,
   installZeroEgressProviderRegistryGuard,
   isBrowserLocalActiveInSettings,
@@ -383,6 +384,7 @@ export const neurodeskAiToolsPlugin: JupyterFrontEndPlugin<void> = {
           setActivationBarrier: (active) => {
             localActivationBarrierDepth = Math.max(0, localActivationBarrierDepth + (active ? 1 : -1));
           },
+          isActivationBarrierActive: () => localActivationBarrierDepth > 0,
           invalidateRemoteCompletionModels: () => {
             completionGuard.invalidateRemoteModels();
           },
@@ -425,6 +427,11 @@ export const neurodeskAiToolsPlugin: JupyterFrontEndPlugin<void> = {
           },
           () =>
             isBrowserLocalActiveInSettings(
+              aiSettingsModel as unknown as LocalModelSettingsModelLike,
+              activationRuntime,
+            ),
+          () =>
+            getActiveBrowserLocalModelFromSettings(
               aiSettingsModel as unknown as LocalModelSettingsModelLike,
               activationRuntime,
             ),

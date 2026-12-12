@@ -333,10 +333,14 @@ export function createCohortBatchPanels(host: CohortBatchPanelsHost): CohortBatc
       const nbPath = await commitMemoryText("derivatives/cohort_volumetry_stats.ipynb", nbJson);
       if (host.isDisposed() || res !== lastVolumetryResult) return;
       await host.app.commands.execute("filebrowser:refresh").catch(() => {});
+      if (host.isDisposed() || res !== lastVolumetryResult) return;
       await host.app.commands.execute("docmanager:open", { path: nbPath });
+      if (host.isDisposed() || res !== lastVolumetryResult) return;
       host.setStatus(`Opened Cohort Volumetry stats notebook: /data/${nbPath}`);
     } catch (err) {
-      void showErrorMessage("Create Volumetry Notebook Failed", errorMessage(err));
+      if (!host.isDisposed() && res === lastVolumetryResult) {
+        void showErrorMessage("Create Volumetry Notebook Failed", errorMessage(err));
+      }
     }
   }
 
@@ -469,6 +473,9 @@ export function createCohortBatchPanels(host: CohortBatchPanelsHost): CohortBatc
       const tr = document.createElement("tr");
       const countCell =
         g.scanCount !== g.subjectCount ? `${g.subjectCount} (${g.scanCount} scans)` : String(g.subjectCount);
+      const powerCell = Number.isFinite(g.meanPowerUv2)
+        ? `${g.meanPowerUv2.toFixed(2)} ± ${g.sdPowerUv2.toFixed(2)}${g.verifiedPowerSubjectCount !== g.subjectCount ? ` (n=${g.verifiedPowerSubjectCount})` : ""}`
+        : "n/a";
       const cells = [
         g.band[0].toUpperCase() + g.band.slice(1),
         `${g.loHz}–${g.hiHz} Hz`,
@@ -476,7 +483,7 @@ export function createCohortBatchPanels(host: CohortBatchPanelsHost): CohortBatc
         `${g.meanRelPct.toFixed(2)}%`,
         `${g.sdRelPct.toFixed(2)}%`,
         `${g.minRelPct.toFixed(1)}% – ${g.maxRelPct.toFixed(1)}%`,
-        Number.isFinite(g.meanPowerUv2) ? `${g.meanPowerUv2.toFixed(2)} ± ${g.sdPowerUv2.toFixed(2)}` : "n/a",
+        powerCell,
         g.outlierSubjects.length > 0 ? g.outlierSubjects.join(", ") : "none",
       ];
       for (const c of cells) {
@@ -630,7 +637,9 @@ export function createCohortBatchPanels(host: CohortBatchPanelsHost): CohortBatc
       const nbPath = await commitMemoryText("derivatives/cohort_eeg_bandpower_stats.ipynb", nbJson);
       if (host.isDisposed() || res !== lastEegResult) return;
       await host.app.commands.execute("filebrowser:refresh").catch(() => {});
+      if (host.isDisposed() || res !== lastEegResult) return;
       await host.app.commands.execute("docmanager:open", { path: nbPath });
+      if (host.isDisposed() || res !== lastEegResult) return;
       host.setStatus(`Opened Cohort EEG Bandpower stats notebook: /data/${nbPath}`);
     } catch (err) {
       if (!host.isDisposed() && res === lastEegResult) {

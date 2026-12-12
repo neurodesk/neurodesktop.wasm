@@ -397,6 +397,7 @@ export interface LocalAiActivationRuntime {
   getLiveManagers?: () => readonly LocalChatManagerLike[];
   hasUntrackedManagers?: () => boolean;
   setActivationBarrier?: (active: boolean) => void;
+  isActivationBarrierActive?: () => boolean;
   invalidateRemoteCompletionModels?: () => void;
 }
 
@@ -919,15 +920,42 @@ export function isBrowserLocalActiveInSettings(
   const managers = runtime?.getLiveManagers?.() ?? [];
   for (const mgr of managers) {
     const effectiveId = mgr.activeProvider || activeId;
-    if (!isLocalId(effectiveId, list)) return false;
-    if (mgr._agentConfig && mgr._agentConfig.model !== undefined && !isBrowserLocalLanguageModel(mgr._agentConfig.model)) {
+    const effectiveProvider = list.find((p) => p?.id === effectiveId && p?.provider === BROWSER_LOCAL_PROVIDER_ID);
+    if (!effectiveProvider) return false;
+    const expectedModel = typeof effectiveProvider.model === "string" && effectiveProvider.model.length > 0
+      ? effectiveProvider.model
+      : undefined;
+    const matchesModel = (m: unknown): boolean => {
+      if (!isBrowserLocalLanguageModel(m)) return false;
+      const mid = (m as { modelId?: unknown }).modelId;
+      if (expectedModel && typeof mid === "string" && mid.length > 0 && mid !== expectedModel) {
+        return false;
+      }
+      return true;
+    };
+    if (mgr._agentConfig && mgr._agentConfig.model !== undefined && !matchesModel(mgr._agentConfig.model)) {
       return false;
     }
-    if (mgr._agent?.settings && mgr._agent.settings.model !== undefined && !isBrowserLocalLanguageModel(mgr._agent.settings.model)) {
+    if (mgr._agent?.settings && mgr._agent.settings.model !== undefined && !matchesModel(mgr._agent.settings.model)) {
       return false;
     }
   }
   return true;
+}
+
+/**
+ * Returns the verified active Neurodesk Local model ID from Jupyternaut's settings when
+ * zero-egress local chat is active, or `null` otherwise.
+ */
+export function getActiveBrowserLocalModelFromSettings(
+  settingsModel: LocalModelSettingsModelLike | null | undefined,
+  runtime?: LocalAiActivationRuntime,
+): string | null {
+  if (!settingsModel || !isBrowserLocalActiveInSettings(settingsModel, runtime)) return null;
+  const activeId = settingsModel.config?.defaultProvider;
+  const list = getSettingsProviders(settingsModel);
+  const entry = list.find((p) => p?.id === activeId && p?.provider === BROWSER_LOCAL_PROVIDER_ID);
+  return typeof entry?.model === "string" && entry.model.length > 0 ? entry.model : null;
 }
 
 /**
@@ -945,7 +973,7 @@ export function beginZeroEgressActivationBarrier(
 ): { release: () => void; assertChatAllowed: () => void } {
   let barrierActive = true;
   const assertChatAllowed = () => {
-    if (barrierActive) {
+    if (barrierActive || runtime?.isActivationBarrierActive?.()) {
       throw new Error("Blocked remote chat dispatch during Neurodesk Local activation.");
     }
     if (
@@ -958,12 +986,18 @@ export function beginZeroEgressActivationBarrier(
   };
 
   runtime?.setActivationBarrier?.(true);
-  runtime?.invalidateRemoteCompletionModels?.();
-  for (const mgr of runtime?.getLiveManagers?.() ?? []) {
-    try {
-      mgr.stopStreaming?.("Switched to Neurodesk Local (zero egress)");
-    } catch {}
-    guardLiveChatManager(mgr, assertChatAllowed);
+  try {
+    runtime?.invalidateRemoteCompletionModels?.();
+    for (const mgr of runtime?.getLiveManagers?.() ?? []) {
+      try {
+        mgr.stopStreaming?.("Switched to Neurodesk Local (zero egress)");
+      } catch {}
+      guardLiveChatManager(mgr, assertChatAllowed);
+    }
+  } catch (err) {
+    barrierActive = false;
+    runtime?.setActivationBarrier?.(false);
+    throw err;
   }
 
   let released = false;
@@ -1052,6 +1086,12 @@ export async function activateBrowserLocalInSettings(
       (p): p is LocalModelProviderConfigLike & { id: string } =>
         Boolean(p && p.provider === BROWSER_LOCAL_PROVIDER_ID && typeof p.id === "string" && p.id.length > 0),
     );
+    // Snapshot pre-activation provider models so an in-place shallow-copy mutation by
+    // Jupyternaut 0.22.0 can be rolled back if durable `_settings.set` rejects.
+    const prevLocalModels = new Map<LocalModelProviderConfigLike, string | undefined>();
+    for (const p of localProviders) {
+      prevLocalModels.set(p, p.model);
+    }
 
     let action: ActivateBrowserLocalResult["action"];
     let providerId: string;
@@ -1116,6 +1156,13 @@ export async function activateBrowserLocalInSettings(
 
     restoreSettingsSet();
     if (saveFailures.length > 0) {
+      // Roll back in-place model mutations on shared provider objects so UI/active checks
+      // continue reflecting the durable model rather than the failed write.
+      for (const [providerObj, prevModel] of prevLocalModels.entries()) {
+        try {
+          providerObj.model = prevModel;
+        } catch {}
+      }
       const first = saveFailures[0];
       throw new Error(
         `Failed to persist Jupyternaut setting "${first.key}" to durable storage: ${first.message}`,
@@ -1359,14 +1406,17 @@ export type LocalAiChatActivator = (modelId: string) => Promise<ActivateBrowserL
 
 let registeredLocalAiActivator: LocalAiChatActivator | null = null;
 let registeredLocalAiActiveChecker: (() => boolean) | null = null;
+let registeredLocalAiActiveModelGetter: (() => string | null) | null = null;
 
 /** Registers the live Jupyternaut `IAISettingsModel` activator (called from `ai-tools.ts`). */
 export function registerLocalAiSettingsActivator(
   activator: LocalAiChatActivator | null,
   isActiveChecker?: (() => boolean) | null,
+  activeModelGetter?: (() => string | null) | null,
 ): void {
   registeredLocalAiActivator = activator;
   registeredLocalAiActiveChecker = isActiveChecker ?? null;
+  registeredLocalAiActiveModelGetter = activeModelGetter ?? null;
 }
 
 /** Returns true when a live Jupyternaut settings model is registered for 1-click Local AI activation. */
@@ -1383,16 +1433,30 @@ export function isLocalAiChatActive(): boolean {
   }
 }
 
+/** Returns the verified active Neurodesk Local model ID in Jupyternaut AI Chat, or `null` if inactive. */
+export function getActiveLocalAiChatModelId(): string | null {
+  try {
+    return registeredLocalAiActiveModelGetter ? registeredLocalAiActiveModelGetter() : null;
+  } catch {
+    return null;
+  }
+}
+
 /**
- * Sets the active browser-local model ID and activates Neurodesk Local as the active
- * Jupyternaut AI chat provider in one click.
+ * Activates Neurodesk Local with `modelId` as the active Jupyternaut AI chat provider in one click,
+ * updating the selected local model preference only after durable settings persistence succeeds.
  */
 export async function activateBrowserLocalChatModel(
   modelId: string = getActiveBrowserLocalModelId(),
 ): Promise<ActivateBrowserLocalResult> {
-  const clean = setActiveBrowserLocalModelId(modelId);
+  const clean = modelId.trim();
+  if (!(BROWSER_LOCAL_MODELS as readonly string[]).includes(clean)) {
+    throw new Error(`Unsupported local AI model: ${modelId}`);
+  }
   if (!registeredLocalAiActivator) {
     throw new Error("Jupyternaut AI chat settings are not loaded in this session.");
   }
-  return registeredLocalAiActivator(clean);
+  const res = await registeredLocalAiActivator(clean);
+  setActiveBrowserLocalModelId(res.modelId);
+  return res;
 }

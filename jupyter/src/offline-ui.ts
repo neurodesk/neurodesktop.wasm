@@ -7,6 +7,7 @@ import {
   BROWSER_LOCAL_MODELS,
   formatLocalLlmStatusLabel,
   getActiveBrowserLocalModelId,
+  getActiveLocalAiChatModelId,
   getLocalLlmStatus,
   getLocalModelMemoryWarning,
   hasLocalAiSettingsActivator,
@@ -180,11 +181,15 @@ function renderReportBody(
           activeChatStatusEl.textContent = customNote;
           return;
         }
-        const activeModelShort = getActiveBrowserLocalModelId().split("/").pop() ?? getActiveBrowserLocalModelId();
+        const selectedModelShort = getActiveBrowserLocalModelId().split("/").pop() ?? getActiveBrowserLocalModelId();
+        const verifiedActiveModel = getActiveLocalAiChatModelId();
+        const verifiedShort = verifiedActiveModel
+          ? verifiedActiveModel.split("/").pop() ?? verifiedActiveModel
+          : selectedModelShort;
         if (!hasLocalAiSettingsActivator()) {
-          activeChatStatusEl.textContent = `Jupyternaut AI chat provider: manual setup (selected local model: ${activeModelShort})`;
+          activeChatStatusEl.textContent = `Jupyternaut AI chat provider: manual setup (selected local model: ${selectedModelShort})`;
         } else if (isLocalAiChatActive()) {
-          activeChatStatusEl.textContent = `✓ Active Jupyternaut AI chat provider: Neurodesk Local (${activeModelShort}, zero egress)`;
+          activeChatStatusEl.textContent = `✓ Active Jupyternaut AI chat provider: Neurodesk Local (${verifiedShort}, zero egress)`;
         } else {
           activeChatStatusEl.textContent = `Jupyternaut AI chat provider: not yet set to Neurodesk Local — click "Activate in AI Chat" for 1-click zero-egress chat.`;
         }
@@ -285,6 +290,7 @@ function renderReportBody(
             select.value = modelId;
             updateMemWarning();
             renderActiveChatStatus();
+            syncActivateBtnLabel?.();
             renderModelBadges?.(currentReport.localAiModelsCached ?? [], currentReport.localAiRuntimeCached === true);
           });
 
@@ -292,6 +298,7 @@ function renderReportBody(
           modelList.append(chip);
         }
       };
+      let syncActivateBtnLabel: (() => void) | undefined;
       renderModelBadges(currentReport.localAiModelsCached ?? [], currentReport.localAiRuntimeCached === true);
 
       const actions = document.createElement("div");
@@ -299,7 +306,13 @@ function renderReportBody(
 
       const activateBtn = document.createElement("button");
       activateBtn.type = "button";
-      activateBtn.textContent = isLocalAiChatActive() ? "Active in AI Chat ✓" : "Activate in AI Chat";
+      syncActivateBtnLabel = () => {
+        const verifiedModel = getActiveLocalAiChatModelId();
+        const isSelectedActive = isLocalAiChatActive() && (!verifiedModel || verifiedModel === select.value);
+        activateBtn.textContent = isSelectedActive ? "Active in AI Chat ✓" : "Activate in AI Chat";
+      };
+      syncActivateBtnLabel();
+      select.addEventListener("change", () => syncActivateBtnLabel?.());
       activateBtn.dataset.testid = "jupyter-offline-activate-local-ai";
       activateBtn.disabled = !hasLocalAiSettingsActivator();
       activateBtn.title = hasLocalAiSettingsActivator()
@@ -384,6 +397,7 @@ function renderReportBody(
             }
           })
           .catch((err) => {
+            syncActivateBtnLabel?.();
             renderActiveChatStatus(`Activation failed: ${errorMessage(err)}`);
           })
           .finally(() => {

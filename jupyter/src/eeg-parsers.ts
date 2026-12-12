@@ -52,12 +52,33 @@ export interface EegRecording {
 }
 
 const NON_EEG_RE =
-  /(?:^|[^a-z0-9])(?:[hv]?eog|emg|ecg|ekg|resp|stim|trig|status|annot|misc|aux|acc|gyro|temp|pulse|spo2)\d*(?:$|[^a-z0-9])/i;
+  /(?:^|[^a-z0-9])(?:[hvrl]?eog[lr]?|emg|ecg(?:ii|iii|iv|v)?|ekg|resp|sti|stim|trig|status|annot|misc|aux|acc|gyro|temp|pulse|spo2)\d*(?:$|[^a-z0-9])/i;
+
+/** Returns true if a channel's declared physical unit string is blank or a recognized voltage unit. */
+export function isRecognizedVoltageUnit(unit: string | undefined): boolean {
+  const u = (unit ?? "").trim().toLowerCase().replace(/\s+/g, "");
+  return (
+    u === "" ||
+    u === "uv" ||
+    u === "µv" ||
+    u === "μv" ||
+    u === "microvolt" ||
+    u === "microvolts" ||
+    u === "mv" ||
+    u === "millivolt" ||
+    u === "millivolts" ||
+    u === "v" ||
+    u === "volt" ||
+    u === "volts" ||
+    u === "nv" ||
+    u === "nanovolt" ||
+    u === "nanovolts"
+  );
+}
 
 function isEegChannel(label: string, unit: string): boolean {
   if (NON_EEG_RE.test(label)) return false;
-  const u = unit.trim().toLowerCase();
-  return u === "" || u === "uv" || u === "µv" || u === "μv" || u === "mv" || u === "v" || u === "nv";
+  return isRecognizedVoltageUnit(unit);
 }
 
 function ascii(bytes: Uint8Array, start: number, len: number): string {

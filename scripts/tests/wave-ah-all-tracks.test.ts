@@ -11,6 +11,9 @@ import {
   BROWSER_LOCAL_MODELS,
   BROWSER_LOCAL_PROVIDER_ID,
   BROWSER_LOCAL_PROVIDER_NAME,
+  getActiveBrowserLocalModelFromSettings,
+  getActiveBrowserLocalModelId,
+  getActiveLocalAiChatModelId,
   hasLocalAiSettingsActivator,
   installZeroEgressCompletionManagerGuard,
   installZeroEgressProviderRegistryGuard,
@@ -18,6 +21,7 @@ import {
   isLocalAiChatActive,
   markBrowserLocalLanguageModel,
   registerLocalAiSettingsActivator,
+  setActiveBrowserLocalModelId,
   subscribeLocalLlmStatus,
   type GuardableCompletionManagerLike,
   type GuardableInlineCompletionProviderLike,
@@ -2363,4 +2367,217 @@ print("R7_PY_OK")
 `;
   const pyR7Out = execFileSync("python3", ["-c", pyR7Probe], { cwd: REPO_ROOT, encoding: "utf8" });
   assert.ok(pyR7Out.includes("R7_PY_OK"));
+});
+
+test("Wave AH Round 8 regressions: LEOG/REOG/EOGL/EOGR rejection, voltage unit aliases, verifiedPowerSubjectCount, failed persistence rollback & active model display, repeated barrier guard, PEP 709 reused comprehension var", async () => {
+  // 1. P1 #1: LEOG, REOG, EOGL, EOGR, ECGII, STI 014 aux-only recordings fail automatic EEG selection
+  const auxWs = new Workspace(new LocalMemoryFs());
+  const samples = new Float32Array(512);
+  for (let i = 0; i < samples.length; i++) samples[i] = 20 * Math.sin(2 * Math.PI * 10 * (i / 128));
+  const rawBytes = new Uint8Array(samples.buffer);
+  const ocularLabels = ["LEOG", "REOG", "EOGL", "EOGR", "ECGII", "STI 014"];
+  for (let i = 0; i < ocularLabels.length; i++) {
+    const sub = `sub-${String(i + 1).padStart(2, "0")}`;
+    const vhdr = [
+      "Brain Vision Data Exchange Header File Version 1.0",
+      "[Common Infos]",
+      `DataFile=${sub}_task-rest_eeg.eeg`,
+      "DataFormat=BINARY",
+      "DataOrientation=MULTIPLEXED",
+      "NumberOfChannels=1",
+      "SamplingInterval=7812.5",
+      "[Binary Infos]",
+      "BinaryFormat=IEEE_FLOAT_32",
+      "[Channel Infos]",
+      `Ch1=${ocularLabels[i]},,1,uV`,
+    ].join("\n");
+    await auxWs.write(`ocaux/${sub}/eeg/${sub}_task-rest_eeg.vhdr`, new TextEncoder().encode(vhdr));
+    await auxWs.write(`ocaux/${sub}/eeg/${sub}_task-rest_eeg.eeg`, rawBytes);
+  }
+  const auxBridge = makeBridgeFromWorkspace(auxWs);
+  const ocRes = await runBatchEegBandpower(
+    { listDir: (dir) => auxBridge.list(dir), fs: auxBridge },
+    { root: "ocaux", durationSec: 4 },
+  );
+  assert.equal(ocRes.succeededRecordings, 0, "LEOG/REOG/EOGL/EOGR/ECGII/STI 014 must not succeed auto EEG selection");
+  assert.equal(ocRes.failedRecordings, ocularLabels.length);
+
+  // 2. P2 #5 + P1 #2: Full voltage unit aliases (`microvolts`, `millivolt`) succeed automatically AND verifiedPowerSubjectCount tracks verified subset separately
+  const unitWs = new Workspace(new LocalMemoryFs());
+  const unitConfigs = [
+    ["sub-01", "Oz", "microvolts"],
+    ["sub-02", "Oz", "millivolt"],
+    ["sub-03", "Oz", ""], // blank/assumed uV — contributes to rel% (subjectCount=3) but NOT verified uV^2 (verifiedPowerSubjectCount=2)
+  ] as const;
+  for (const [sub, label, unit] of unitConfigs) {
+    const vhdr = [
+      "Brain Vision Data Exchange Header File Version 1.0",
+      "[Common Infos]",
+      `DataFile=${sub}_task-rest_eeg.eeg`,
+      "DataFormat=BINARY",
+      "DataOrientation=MULTIPLEXED",
+      "NumberOfChannels=1",
+      "SamplingInterval=7812.5",
+      "[Binary Infos]",
+      "BinaryFormat=IEEE_FLOAT_32",
+      "[Channel Infos]",
+      `Ch1=${label},,1,${unit}`,
+    ].join("\n");
+    await unitWs.write(`ucol/${sub}/eeg/${sub}_task-rest_eeg.vhdr`, new TextEncoder().encode(vhdr));
+    await unitWs.write(`ucol/${sub}/eeg/${sub}_task-rest_eeg.eeg`, rawBytes);
+  }
+  const unitBridge = makeBridgeFromWorkspace(unitWs);
+  const unitRes = await runBatchEegBandpower(
+    { listDir: (dir) => unitBridge.list(dir), fs: unitBridge },
+    { root: "ucol", durationSec: 4 },
+  );
+  assert.equal(unitRes.succeededRecordings, 3, "microvolts, millivolt, and blank uV recordings must all succeed automatically");
+  const alphaBand = unitRes.groupSummary.find((g) => g.band === "alpha")!;
+  assert.equal(alphaBand.subjectCount, 3);
+  assert.equal(alphaBand.verifiedPowerSubjectCount, 2, "Only the 2 verified voltage subjects contribute to meanPowerUv2");
+  assert.equal(alphaBand.verifiedPowerScanCount, 2);
+
+  // Verify AI tool exposes verifiedPowerSubjectCount
+  const aiTools = new Map(
+    createNeurodeskAiTools({ getBridge: () => unitBridge, executeCommand: async () => undefined }).map((d) => [
+      d.name,
+      d.tool,
+    ]),
+  );
+  const aiEegOut = (await aiTools.get("neurodesk_cohort_eeg_bandpower")!.execute({
+    root: "ucol",
+    durationSec: 4,
+  })) as { success: boolean; groupSummary: Array<{ band: string; subjectCount: number; verifiedPowerSubjectCount: number }> };
+  assert.equal(aiEegOut.success, true);
+  const aiAlpha = aiEegOut.groupSummary.find((g) => g.band === "alpha")!;
+  assert.equal(aiAlpha.subjectCount, 3);
+  assert.equal(aiAlpha.verifiedPowerSubjectCount, 2);
+
+  // 3. P2 #4: Failed persistence rolls back shallow-copied provider model & preserves verified active model display
+  const qwenId = BROWSER_LOCAL_MODELS[0];
+  const smolId = BROWSER_LOCAL_MODELS[1];
+  const qwenModelObj = { provider: BROWSER_LOCAL_PROVIDER_ID, modelId: qwenId };
+  markBrowserLocalLanguageModel(qwenModelObj);
+  const sharedProv: LocalModelProviderConfigLike = {
+    id: "local-1",
+    name: BROWSER_LOCAL_PROVIDER_NAME,
+    provider: BROWSER_LOCAL_PROVIDER_ID,
+    model: qwenId,
+  };
+  const sharedArr = [sharedProv];
+  const compObj: Record<string, unknown> = { defaultProvider: "local-1", providers: sharedArr };
+  const liveQwenMgr: LocalChatManagerLike & { activeProvider: string; _agentConfig: { model: unknown } } = {
+    activeProvider: "local-1",
+    _agentConfig: { model: qwenModelObj },
+  };
+  const failSettings: LocalModelSettingsModelLike = {
+    config: { defaultProvider: "local-1", providers: sharedArr },
+    _settings: {
+      composite: compObj,
+      set: async () => {
+        throw new Error("Quota exceeded");
+      },
+    },
+    updateProvider: async (id, updates) => {
+      const target = sharedArr.find((p) => p.id === id);
+      if (target) Object.assign(target, updates);
+      try {
+        await failSettings._settings!.set!("providers", sharedArr);
+      } catch {}
+    },
+    setActiveProvider: async (id) => {
+      failSettings.config!.defaultProvider = id;
+      compObj.defaultProvider = id;
+      try {
+        await failSettings._settings!.set!("defaultProvider", id);
+      } catch {}
+    },
+  };
+  const failRuntime: LocalAiActivationRuntime = { getLiveManagers: () => [liveQwenMgr] };
+  registerLocalAiSettingsActivator(
+    (m) => activateBrowserLocalInSettings(failSettings, m, failRuntime),
+    () => isBrowserLocalActiveInSettings(failSettings, failRuntime),
+    () => getActiveBrowserLocalModelFromSettings(failSettings, failRuntime),
+  );
+  try {
+    setActiveBrowserLocalModelId(qwenId);
+    assert.equal(getActiveLocalAiChatModelId(), qwenId);
+    await assert.rejects(() => activateBrowserLocalChatModel(smolId), /Failed to persist/);
+    // Shared provider object MUST have rolled back to Qwen, NOT remained SmolLM2!
+    assert.equal(sharedProv.model, qwenId, "Failed persistence must roll back shallow-copied provider model");
+    assert.equal(getActiveLocalAiChatModelId(), qwenId, "Active chat model display must still report Qwen after failed SmolLM2 save");
+    assert.equal(getActiveBrowserLocalModelId(), qwenId, "Failed activation must not advance active preference to SmolLM2");
+
+    // If provider model disagrees with live manager modelId, isBrowserLocalActiveInSettings must return false
+    sharedProv.model = smolId;
+    assert.equal(isBrowserLocalActiveInSettings(failSettings, failRuntime), false);
+    assert.equal(getActiveLocalAiChatModelId(), null);
+    sharedProv.model = qwenId;
+  } finally {
+    registerLocalAiSettingsActivator(null, null, null);
+  }
+
+  // 4. Opus P3 #1: A live agent guarded on a first failed barrier STILL blocks on a second barrier via shared runtime depth
+  let sharedDepth = 0;
+  let repeatRemoteCalls = 0;
+  const repeatRemoteModel = {
+    provider: "openai",
+    doStream: async () => {
+      repeatRemoteCalls += 1;
+      return { stream: null };
+    },
+  };
+  const repeatAgent: { settings: { model: unknown }; stream: () => Promise<unknown> } = {
+    settings: { model: repeatRemoteModel },
+    stream: async () => (repeatAgent.settings.model as { doStream: () => Promise<unknown> }).doStream(),
+  };
+  const repeatMgr: LocalChatManagerLike & { activeProvider: string; _agent: typeof repeatAgent; _agentConfig: { model: unknown } } = {
+    activeProvider: "openai-1",
+    _agentConfig: { model: repeatRemoteModel },
+    _agent: repeatAgent,
+  };
+  const repeatSettings: LocalModelSettingsModelLike = {
+    config: {
+      defaultProvider: "openai-1",
+      providers: [{ id: "openai-1", name: "OpenAI", provider: "openai", model: "gpt-5" }],
+    },
+  };
+  const repeatRuntime: LocalAiActivationRuntime = {
+    getLiveManagers: () => [repeatMgr],
+    setActivationBarrier: (active) => {
+      sharedDepth = Math.max(0, sharedDepth + (active ? 1 : -1));
+    },
+    isActivationBarrierActive: () => sharedDepth > 0,
+  };
+  const b1 = beginZeroEgressActivationBarrier(repeatSettings, repeatRuntime);
+  b1.release();
+  const b2 = beginZeroEgressActivationBarrier(repeatSettings, repeatRuntime);
+  try {
+    await assert.rejects(() => repeatMgr._agent.stream(), /Blocked remote chat dispatch/);
+    assert.equal(repeatRemoteCalls, 0);
+  } finally {
+    b2.release();
+  }
+  assert.equal(sharedDepth, 0);
+
+  // 5. P2 #6: Python F821 catches reused comprehension loop variables across separate comprehensions (PEP 709)
+  const pyR8Probe = `
+import importlib.util
+spec = importlib.util.spec_from_file_location("chk", "scripts/check-python-scripts.py")
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+cases = [
+    ("fn_reused_comp_undef", "def f():\\n    xs = [i for i in range(3)]\\n    return [i for j in xs]\\n", 1),
+    ("fn_leaked_comp_undef", "def f():\\n    xs = [i for i in range(3)]\\n    return i\\n", 1),
+    ("cls_reused_comp_undef", "class A:\\n    xs = [i for i in range(3)]\\n    ys = [i for j in xs]\\n", 1),
+    ("fn_reused_comp_glob_ok", "i = 99\\ndef f():\\n    xs = [i for i in range(3)]\\n    return [i for j in xs]\\n", 0),
+    ("fn_separate_comps_ok", "def f():\\n    xs = [i for i in range(3)]\\n    return [j for j in xs]\\n", 0),
+]
+for name, src, exp in cases:
+    errs = mod.check_source(src, f"{name}.py")
+    assert len(errs) == exp, f"{name}: expected {exp}, got {errs}"
+print("R8_PY_OK")
+`;
+  const pyR8Out = execFileSync("python3", ["-c", pyR8Probe], { cwd: REPO_ROOT, encoding: "utf8" });
+  assert.ok(pyR8Out.includes("R8_PY_OK"));
 });

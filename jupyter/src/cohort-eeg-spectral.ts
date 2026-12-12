@@ -109,6 +109,10 @@ export interface CohortEegGroupBandSummary {
   sdRelPct: number;
   minRelPct: number;
   maxRelPct: number;
+  /** Number of distinct participants contributing to verified absolute power (µV²). */
+  verifiedPowerSubjectCount: number;
+  /** Number of distinct scans contributing to verified absolute power (µV²). */
+  verifiedPowerScanCount: number;
   /** Mean absolute power (µV²) across verified voltage-normalized participants (`NaN` if none). */
   meanPowerUv2: number;
   /** Sample SD (`ddof=1`) of absolute power (µV²) across verified voltage-normalized participants (`NaN` if none). */
@@ -652,6 +656,7 @@ export async function runBatchEegBandpower(
   for (const bandSpec of EEG_CANONICAL_BANDS) {
     const b = bandSpec.name;
     let scanCount = 0;
+    let verifiedPowerScanCount = 0;
     const bySub = new Map<string, { relSum: number; relN: number; uvSum: number; uvN: number }>();
     for (const agg of byScan.values()) {
       if (agg.relCount[b] === 0) continue;
@@ -664,6 +669,7 @@ export async function runBatchEegBandpower(
       sub.relSum += agg.relSum[b] / agg.relCount[b];
       sub.relN += 1;
       if (agg.uvCount[b] > 0) {
+        verifiedPowerScanCount += 1;
         sub.uvSum += agg.uvSum[b] / agg.uvCount[b];
         sub.uvN += 1;
       }
@@ -714,6 +720,8 @@ export async function runBatchEegBandpower(
       hiHz: bandSpec.hiHz,
       subjectCount: n,
       scanCount,
+      verifiedPowerSubjectCount: uvVals.length,
+      verifiedPowerScanCount,
       meanRelPct,
       sdRelPct,
       minRelPct: minRel,

@@ -924,6 +924,8 @@ export function createImagingQuantAiTools(
                 hiHz: g.hiHz,
                 subjectCount: g.subjectCount,
                 scanCount: g.scanCount,
+                verifiedPowerSubjectCount: g.verifiedPowerSubjectCount,
+                verifiedPowerScanCount: g.verifiedPowerScanCount,
                 meanRelPct: Number(g.meanRelPct.toFixed(2)),
                 sdRelPct: Number(g.sdRelPct.toFixed(2)),
                 minRelPct: Number(g.minRelPct.toFixed(2)),
