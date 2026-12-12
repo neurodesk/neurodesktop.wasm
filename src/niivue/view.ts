@@ -56,6 +56,7 @@ export function createOverlaySyncHooks(deps: {
     getMode: () => RegQcMode;
     resetForSceneChange: () => void;
     resetVolumeMath: () => void;
+    resetVolumetry: () => void;
     syncControls: () => void;
   };
   addOverlayRaw: (
@@ -71,9 +72,12 @@ export function createOverlaySyncHooks(deps: {
 }) {
   return {
     shouldPreserveSelectedLayer: () => deps.getRegQc().getMode() !== "blend",
-    onOverlayAttached: (opts?: { skipMathReset?: boolean }) => {
+    onOverlayAttached: (opts?: { skipMathReset?: boolean; selectedLayerChanged?: boolean }) => {
       if (!opts?.skipMathReset) {
         deps.getRegQc().resetVolumeMath();
+      }
+      if (opts?.selectedLayerChanged) {
+        deps.getRegQc().resetVolumetry();
       }
       deps.getRegQc().syncControls();
     },

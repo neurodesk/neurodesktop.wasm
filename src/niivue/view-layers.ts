@@ -62,7 +62,7 @@ export interface LayerControlsDeps {
   refreshRoiStatsPanel: () => void;
   refreshTimeSeriesPanel: () => void;
   shouldPreserveSelectedLayer?: () => boolean;
-  onOverlayAttached?: (opts?: { skipMathReset?: boolean }) => void;
+  onOverlayAttached?: (opts?: { skipMathReset?: boolean; selectedLayerChanged?: boolean }) => void;
   emitStateChange: () => void;
 }
 
@@ -255,7 +255,8 @@ export function createLayerControls(deps: LayerControlsDeps) {
       }
       const addedIdx = added ? nv.volumes.indexOf(added) : nv.volumes.length - 1;
       const preserveSelected = Boolean(opts?.preserveSelectedLayer || deps.shouldPreserveSelectedLayer?.());
-      if (!preserveSelected && addedIdx >= 0) {
+      const selectedLayerChanged = !preserveSelected && addedIdx >= 0;
+      if (selectedLayerChanged) {
         state.selectedLayer = addedIdx;
       }
       if (added && layer.path && !isRemoteUrl(layer.path)) {
@@ -266,7 +267,7 @@ export function createLayerControls(deps: LayerControlsDeps) {
         added as unknown as { id: string; name?: string; hdr?: { scl_slope?: number; scl_inter?: number } },
         resolved,
       );
-      deps.onOverlayAttached?.({ skipMathReset: opts?.skipMathReset });
+      deps.onOverlayAttached?.({ skipMathReset: opts?.skipMathReset, selectedLayerChanged });
       syncLayerControls();
       nv.updateGLVolume();
       deps.emitStateChange();

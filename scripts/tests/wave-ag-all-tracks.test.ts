@@ -1454,8 +1454,11 @@ test("Wave AG Round 5: unrelated delayed overlay attachment cancels in-flight Vo
       );
       regState.selectedLayer = 1;
 
-      // (b) Delayed Volume Math preview started in Blend, user switches to Checkerboard while uniquePath is pending:
-      //     preview attaches, but Checkerboard mode and selectedLayer=1 MUST both survive!
+      // (b) Compute Atlas Volumetry on layer 1, start delayed Volume Math in Blend, switch to Checkerboard
+      //     while uniquePath is pending: preview attaches, Checkerboard + selectedLayer=1 + volumetry survive!
+      const initialVolu = await regQc.computeAtlasVolumetry();
+      assert.ok(initialVolu && initialVolu.labelCount > 0, "Expected Atlas Volumetry to populate before Volume Math");
+      assert.ok(regQc.getLastVolumetry(), "Expected getLastVolumetry() to be populated");
       regQc.setRegQcMode("blend");
       regGate.reset();
       const delayedMath = regQc.runVolumeMath({ op: "binarize", minThreshold: 60, addAsOverlay: true });
@@ -1470,8 +1473,33 @@ test("Wave AG Round 5: unrelated delayed overlay attachment cancels in-flight Vo
       assert.equal(delayedRes.addedAsOverlay, true);
       assert.equal(regQc.getMode(), "checkerboard", "Delayed Volume Math preview must NOT reset active Checkerboard comparison");
       assert.equal(regState.selectedLayer, 1, "Delayed Volume Math preview must preserve selected comparison layer during Checkerboard");
+      assert.ok(
+        regQc.getLastVolumetry(),
+        "Preserving selected layer during active comparison must keep existing Atlas Volumetry table",
+      );
+
+      // (b2) In Blend mode, attaching a Volume Math preview changes selectedLayer to the new preview and MUST clear
+      //      the stale Atlas Volumetry table from the previous overlay!
+      regQc.setRegQcMode("blend");
+      regGate.reset();
+      const blendMath = regQc.runVolumeMath({ op: "binarize", minThreshold: 60, addAsOverlay: true });
+      for (let i = 0; i < 20 && !regGate.release; i++) {
+        await new Promise((r) => setTimeout(r, 5));
+      }
+      assert.ok(regGate.release);
+      regGate.fire();
+      const blendRes = await blendMath;
+      assert.equal(blendRes.addedAsOverlay, true);
+      assert.equal(regState.selectedLayer, regVols.length - 1, "Blend mode preview must become selected layer");
+      assert.equal(
+        regQc.getLastVolumetry(),
+        undefined,
+        "Changing selected overlay to Volume Math preview MUST clear stale Atlas Volumetry results",
+      );
+      regState.selectedLayer = 1;
 
       // (c) Cluster-mask preview cancels in-flight Volume Math while preserving active Checkerboard mode
+      regQc.setRegQcMode("checkerboard");
       regWrites.length = 0;
       regGate.reset();
       const inFlightMath = regQc.runVolumeMath({ op: "binarize", minThreshold: 60, addAsOverlay: true });
