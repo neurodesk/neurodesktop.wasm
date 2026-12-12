@@ -80,10 +80,12 @@ def _collect_pattern_names(pattern: ast.AST, out: set[str]) -> None:
 def _collect_scope_bindings(
     stmts: list[ast.stmt],
     param_names: set[str] | None = None,
-) -> tuple[set[str], set[str]]:
-    """Return `(runtime_bound, annotation_only)` names within a single lexical scope."""
+) -> tuple[set[str], set[str], set[str], set[str]]:
+    """Return `(runtime_bound, annotation_only, aug_del_only, explicit_global_bound)` within a single lexical scope."""
     runtime_bound: set[str] = set(param_names or ())
     ann_declared: set[str] = set()
+    aug_del_names: set[str] = set()
+    global_decls: set[str] = set()
 
     def visit_expr(node: ast.AST) -> None:
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
@@ -94,6 +96,9 @@ def _collect_scope_bindings(
             visit_expr(child)
 
     def visit_stmt(stmt: ast.AST) -> None:
+        if isinstance(stmt, ast.Global):
+            global_decls.update(stmt.names)
+            return
         if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
             runtime_bound.add(stmt.name)
             for dec in stmt.decorator_list:
@@ -122,13 +127,17 @@ def _collect_scope_bindings(
         if isinstance(stmt, ast.Assign):
             for t in stmt.targets:
                 _extract_target_names(t, runtime_bound)
+                visit_expr(t)
             visit_expr(stmt.value)
             return
         if isinstance(stmt, ast.AugAssign):
-            _extract_target_names(stmt.target, runtime_bound)
+            if isinstance(stmt.target, ast.Name):
+                aug_del_names.add(stmt.target.id)
+            visit_expr(stmt.target)
             visit_expr(stmt.value)
             return
         if isinstance(stmt, ast.AnnAssign):
+            visit_expr(stmt.target)
             if stmt.value is not None:
                 _extract_target_names(stmt.target, runtime_bound)
                 visit_expr(stmt.value)
@@ -138,6 +147,7 @@ def _collect_scope_bindings(
             return
         if isinstance(stmt, (ast.For, ast.AsyncFor)):
             _extract_target_names(stmt.target, runtime_bound)
+            visit_expr(stmt.target)
             visit_expr(stmt.iter)
             for s in stmt.body:
                 visit_stmt(s)
@@ -149,6 +159,7 @@ def _collect_scope_bindings(
                 visit_expr(item.context_expr)
                 if item.optional_vars is not None:
                     _extract_target_names(item.optional_vars, runtime_bound)
+                    visit_expr(item.optional_vars)
             for s in stmt.body:
                 visit_stmt(s)
             return
@@ -189,14 +200,21 @@ def _collect_scope_bindings(
             return
         if isinstance(stmt, ast.Delete):
             for t in stmt.targets:
-                _extract_target_names(t, runtime_bound)
+                if isinstance(t, ast.Name):
+                    aug_del_names.add(t.id)
+                visit_expr(t)
             return
         visit_expr(stmt)
 
     for s in stmts:
         visit_stmt(s)
 
-    return runtime_bound, ann_declared - runtime_bound
+    return (
+        runtime_bound,
+        ann_declared - runtime_bound,
+        aug_del_names - runtime_bound,
+        global_decls & runtime_bound,
+    )
 
 
 def _collect_scoped_metadata(
@@ -205,12 +223,15 @@ def _collect_scoped_metadata(
     dict[tuple[str, str, int], dict[str, list[int]]],
     dict[int, dict[str, list[int]]],
     dict[tuple[str, str, int], set[str]],
+    dict[tuple[str, str, int], set[str]],
     set[str],
 ]:
-    """Collect per-scope load lines, PEP 649 annotation load lines, annotation-only names, and module runtime bindings."""
+    """Collect per-scope load lines, PEP 649 annotation load lines, annotation-only names, aug/del-only names, and module runtime bindings."""
     scoped_loads: dict[tuple[str, str, int], dict[str, list[int]]] = {}
     ann_scope_loads: dict[int, dict[str, list[int]]] = {}
     scope_ann_only: dict[tuple[str, str, int], set[str]] = {}
+    scope_aug_del_only: dict[tuple[str, str, int], set[str]] = {}
+    explicit_global_bindings: set[str] = set()
     inlined_comps = sys.version_info >= (3, 12)
 
     def record(key: tuple[str, str, int], name: str, lineno: int) -> None:
@@ -259,9 +280,12 @@ def _collect_scoped_metadata(
             if node.returns is not None:
                 walk_ann(node.returns, node.lineno, key)
             fn_key = ("function", node.name, node.lineno)
-            _, fn_ann_only = _collect_scope_bindings(node.body, param_names)
+            _, fn_ann_only, fn_aug_del_only, fn_globals = _collect_scope_bindings(node.body, param_names)
             if fn_ann_only:
                 scope_ann_only[fn_key] = fn_ann_only
+            if fn_aug_del_only:
+                scope_aug_del_only[fn_key] = fn_aug_del_only
+            explicit_global_bindings.update(fn_globals)
             for stmt in node.body:
                 walk_node(stmt, fn_key)
             return
@@ -273,9 +297,12 @@ def _collect_scoped_metadata(
             for kw in node.keywords:
                 walk_node(kw.value, key, shadowed)
             cls_key = ("class", node.name, node.lineno)
-            _, cls_ann_only = _collect_scope_bindings(node.body)
+            _, cls_ann_only, cls_aug_del_only, cls_globals = _collect_scope_bindings(node.body)
             if cls_ann_only:
                 scope_ann_only[cls_key] = cls_ann_only
+            if cls_aug_del_only:
+                scope_aug_del_only[cls_key] = cls_aug_del_only
+            explicit_global_bindings.update(cls_globals)
             for stmt in node.body:
                 walk_node(stmt, cls_key)
             return
@@ -287,6 +314,18 @@ def _collect_scoped_metadata(
                     walk_node(d, key, shadowed)
             lam_key = ("function", "lambda", node.lineno)
             walk_node(node.body, lam_key)
+            return
+        if isinstance(node, ast.AugAssign):
+            if isinstance(node.target, ast.Name) and node.target.id not in shadowed:
+                record(key, node.target.id, node.target.lineno)
+            walk_node(node.target, key, shadowed)
+            walk_node(node.value, key, shadowed)
+            return
+        if isinstance(node, ast.Delete):
+            for t in node.targets:
+                if isinstance(t, ast.Name) and t.id not in shadowed:
+                    record(key, t.id, t.lineno)
+                walk_node(t, key, shadowed)
             return
         if isinstance(node, ast.AnnAssign):
             owner_line = 0 if key[0] == "module" else key[2]
@@ -313,6 +352,7 @@ def _collect_scoped_metadata(
                 for idx, gen in enumerate(node.generators):
                     if idx > 0:
                         walk_node(gen.iter, comp_key)
+                    walk_node(gen.target, comp_key)
                     for cond in gen.ifs:
                         walk_node(cond, comp_key)
                 if isinstance(node, ast.DictComp):
@@ -326,6 +366,7 @@ def _collect_scoped_metadata(
                 for idx, gen in enumerate(node.generators):
                     if idx > 0:
                         walk_node(gen.iter, key, frozenset(comp_shadow))
+                    walk_node(gen.target, key, frozenset(comp_shadow))
                     _extract_target_names(gen.target, comp_shadow)
                     for cond in gen.ifs:
                         walk_node(cond, key, frozenset(comp_shadow))
@@ -340,23 +381,20 @@ def _collect_scoped_metadata(
             walk_node(child, key, shadowed)
 
     mod_key = ("module", "top", 0)
-    mod_runtime, mod_ann_only = _collect_scope_bindings(tree.body)
+    mod_runtime, mod_ann_only, mod_aug_del_only, _ = _collect_scope_bindings(tree.body)
     if mod_ann_only:
         scope_ann_only[mod_key] = mod_ann_only
+    if mod_aug_del_only:
+        scope_aug_del_only[mod_key] = mod_aug_del_only
     for stmt in tree.body:
         walk_node(stmt, mod_key)
-    return scoped_loads, ann_scope_loads, scope_ann_only, mod_runtime
-
-
-def _collect_explicit_global_bindings(table: symtable.SymbolTable, out: set[str]) -> None:
-    """Collect any name explicitly declared `global` and assigned inside a nested scope."""
-    is_top = table.get_type() == "module"
-    if not is_top:
-        for sym in table.get_symbols():
-            if sym.is_declared_global() and (sym.is_assigned() or sym.is_imported()):
-                out.add(sym.get_name())
-    for child in table.get_children():
-        _collect_explicit_global_bindings(child, out)
+    return (
+        scoped_loads,
+        ann_scope_loads,
+        scope_ann_only,
+        scope_aug_del_only,
+        mod_runtime | explicit_global_bindings,
+    )
 
 
 def _collect_nonlocal_bindings(scope: symtable.SymbolTable) -> set[str]:
@@ -396,9 +434,7 @@ def check_source(src: str, filename: str) -> list[str]:
         return errors
 
     table = symtable.symtable(src, filename, "exec")
-    scoped_loads, ann_scope_loads, scope_ann_only, mod_runtime = _collect_scoped_metadata(tree)
-    module_defined: set[str] = set(mod_runtime)
-    _collect_explicit_global_bindings(table, module_defined)
+    scoped_loads, ann_scope_loads, scope_ann_only, scope_aug_del_only, module_defined = _collect_scoped_metadata(tree)
     reported: set[tuple[str, int]] = set()
 
     def walk_scope(scope: symtable.SymbolTable, parent_lineno: int = 0) -> None:
@@ -414,20 +450,31 @@ def check_source(src: str, filename: str) -> list[str]:
             else scoped_loads.get(scope_key, {})
         )
         ann_only_here = scope_ann_only.get(scope_key, set())
+        aug_del_only_here = scope_aug_del_only.get(scope_key, set())
         nonlocal_bound = _collect_nonlocal_bindings(scope) if scope_type == "function" else set()
 
         for sym in scope.get_symbols():
             name = sym.get_name()
-            if not sym.is_referenced():
+            if not sym.is_referenced() and name not in aug_del_only_here:
                 continue
             if name in _BUILTINS_AND_DUNDERS:
                 continue
-            # Module and class bodies fall back to module globals when a name is only annotated
-            # (`x: int`), whereas function bodies treat `x: int` as an unbound local unless bound
-            # via `nonlocal x` in a nested scope.
-            if name in module_defined and (is_top or is_class or name not in ann_only_here):
+            if name in aug_del_only_here:
+                if is_top or is_class:
+                    if name in module_defined:
+                        continue
+                    is_unbound = True
+                else:
+                    if (
+                        sym.is_free()
+                        or name in nonlocal_bound
+                        or (sym.is_declared_global() and name in module_defined)
+                    ):
+                        continue
+                    is_unbound = True
+            elif name in module_defined and (is_top or is_class or name not in ann_only_here):
                 continue
-            if name in ann_only_here:
+            elif name in ann_only_here:
                 if name in nonlocal_bound:
                     continue
                 if name not in scope_load_map:

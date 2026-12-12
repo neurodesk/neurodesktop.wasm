@@ -1912,3 +1912,260 @@ print("R5_PY_OK")
   const pyR5Out = execFileSync("python3", ["-c", pyR5Probe], { cwd: REPO_ROOT, encoding: "utf8" });
   assert.ok(pyR5Out.includes("R5_PY_OK"));
 });
+
+test("Wave AH Round 6 regressions: live ToolLoopAgent during paused activation, aux-only EEG rejection, workbench warnings UI, unrelated completer preservation, model/providers convergence drift, Python aug/del/comp/walrus", async () => {
+  // 1. P0 #1: Pre-existing live AgentManager with ToolLoopAgent.settings.model cannot dispatch during paused activation
+  let rawRemoteStreamCalls = 0;
+  let r6Barrier = false;
+  const rawRemoteModel = {
+    specificationVersion: "v2",
+    provider: "openai",
+    modelId: "gpt-5",
+    doStream: async () => {
+      rawRemoteStreamCalls += 1;
+      return { stream: null };
+    },
+    doGenerate: async () => {
+      rawRemoteStreamCalls += 1;
+      return { text: "leaked" };
+    },
+  };
+  const liveAgent: {
+    settings: { model: unknown };
+    stream: () => Promise<unknown>;
+  } = {
+    settings: { model: rawRemoteModel },
+    stream: async () => {
+      const m = liveAgent.settings.model as { doStream: () => Promise<unknown> };
+      return m.doStream();
+    },
+  };
+
+  let releaseSettingsUpdate!: () => void;
+  const settingsUpdatePaused = new Promise<void>((resolve) => {
+    releaseSettingsUpdate = resolve;
+  });
+  let notifySettingsUpdateEntered!: () => void;
+  const settingsUpdateEntered = new Promise<void>((resolve) => {
+    notifySettingsUpdateEntered = resolve;
+  });
+
+  const r6Providers: LocalModelProviderConfigLike[] = [
+    { id: "openai-1", name: "OpenAI", provider: "openai", model: "gpt-5" },
+  ];
+  const r6Settings: LocalModelSettingsModelLike = {
+    config: {
+      defaultProvider: "openai-1",
+      providers: r6Providers,
+    },
+    _settings: {
+      composite: {
+        defaultProvider: "openai-1",
+        providers: r6Providers,
+      },
+    },
+    addProvider: async (cfg) => {
+      const id = `local-${r6Providers.length}`;
+      r6Providers.push({ ...cfg, id });
+      return id;
+    },
+    setActiveProvider: async (id) => {
+      notifySettingsUpdateEntered();
+      await settingsUpdatePaused;
+      r6Settings.config!.defaultProvider = id;
+      r6Settings._settings!.composite!.defaultProvider = id;
+    },
+  };
+  const r6LocalModel = { provider: BROWSER_LOCAL_PROVIDER_ID, modelId: BROWSER_LOCAL_MODELS[0] };
+  markBrowserLocalLanguageModel(r6LocalModel);
+
+  let stopCount = 0;
+  const existingMgr: LocalChatManagerLike & {
+    activeProvider: string;
+    _agentConfig: { model: unknown };
+    _agent: typeof liveAgent;
+  } = {
+    activeProvider: "openai-1",
+    _agentConfig: { model: rawRemoteModel },
+    _agent: liveAgent,
+    stopStreaming: () => {
+      stopCount += 1;
+    },
+    setActiveProvider: async (id) => {
+      existingMgr.activeProvider = id;
+      existingMgr._agentConfig.model = r6LocalModel;
+      existingMgr._agent.settings.model = r6LocalModel;
+    },
+  };
+  const r6Runtime: LocalAiActivationRuntime = {
+    setActivationBarrier: (active) => {
+      r6Barrier = active;
+    },
+    getLiveManagers: () => [existingMgr],
+  };
+
+  // Start activation WITHOUT even having pre-wrapped rawRemoteModel via createChatModel
+  const actPromise = activateBrowserLocalInSettings(r6Settings, BROWSER_LOCAL_MODELS[0], r6Runtime);
+  await settingsUpdateEntered;
+  assert.equal(r6Barrier, true);
+  assert.ok(stopCount >= 1, "Existing chat manager must be halted synchronously before awaiting settings update");
+
+  // Attempt remote dispatch via BOTH liveAgent.stream() AND liveAgent.settings.model.doStream() mid-barrier
+  await assert.rejects(() => existingMgr._agent.stream(), /Blocked remote chat dispatch/);
+  await assert.rejects(
+    () => (existingMgr._agent.settings.model as { doStream: () => Promise<unknown> }).doStream(),
+    /Blocked remote chat dispatch/,
+  );
+  assert.equal(rawRemoteStreamCalls, 0, "Existing ToolLoopAgent must NEVER dispatch remotely during activation");
+
+  releaseSettingsUpdate();
+  const r6Act = await actPromise;
+  assert.equal(r6Act.switchedChatCount, 1);
+  assert.equal(r6Act.unswitchedChatCount, 0);
+  assert.equal(isBrowserLocalActiveInSettings(r6Settings, r6Runtime), true);
+
+  // 2. P1 #2: Auxiliary-only BrainVision recordings (ECG-only, EOG-only, AUX-only) must NOT contribute to EEG statistics
+  const auxWs = new Workspace(new LocalMemoryFs());
+  const auxSamples = new Float32Array(512);
+  for (let i = 0; i < auxSamples.length; i++) {
+    auxSamples[i] = 20 * Math.sin(2 * Math.PI * 10 * (i / 128));
+  }
+  const auxBytes = new Uint8Array(auxSamples.buffer);
+  for (const [sub, label] of [
+    ["sub-01", "ECG"],
+    ["sub-02", "HEOG"],
+    ["sub-03", "AUX1"],
+  ] as const) {
+    const vhdr = [
+      "Brain Vision Data Exchange Header File Version 1.0",
+      "[Common Infos]",
+      `DataFile=${sub}_task-rest_eeg.eeg`,
+      "DataFormat=BINARY",
+      "DataOrientation=MULTIPLEXED",
+      "NumberOfChannels=1",
+      "SamplingInterval=7812.5",
+      "[Binary Infos]",
+      "BinaryFormat=IEEE_FLOAT_32",
+      "[Channel Infos]",
+      `Ch1=${label},,1,uV`,
+    ].join("\n");
+    await auxWs.write(`auxonly/${sub}/eeg/${sub}_task-rest_eeg.vhdr`, new TextEncoder().encode(vhdr));
+    await auxWs.write(`auxonly/${sub}/eeg/${sub}_task-rest_eeg.eeg`, auxBytes);
+  }
+  const auxBridge = makeBridgeFromWorkspace(auxWs);
+  const auxRes = await runBatchEegBandpower(
+    { listDir: (dir) => auxBridge.list(dir), fs: auxBridge },
+    { root: "auxonly", durationSec: 4 },
+  );
+  assert.equal(auxRes.succeededRecordings, 0, "Auxiliary-only ECG/EOG/AUX recordings must not succeed auto EEG selection");
+  assert.equal(auxRes.failedRecordings, 3);
+  assert.equal(auxRes.groupSummary.length, 0);
+  assert.ok(auxRes.rows.every((r) => r.status === "error" && /No EEG-eligible voltage channels/.test(r.error ?? "")));
+
+  // 3. P2 #3: cohort-batch-panels.ts renders res.warnings in the EEG workbench UI
+  const bpSrc = fs.readFileSync(path.join(REPO_ROOT, "jupyter/src/cohort-batch-panels.ts"), "utf8");
+  assert.ok(bpSrc.includes("cohort-eeg-warnings") && bpSrc.includes("renderBatchEegWarnings(res.warnings)"));
+
+  // 4. P2 #4: Completion guard strictly scopes to Jupyternaut identifier and leaves unrelated providers untouched
+  const unrelatedModel = { words: ["alpha", "beta"] };
+  const unrelatedProvider: GuardableInlineCompletionProviderLike = {
+    identifier: "third-party:dictionary-completer",
+    _model: unrelatedModel,
+    fetch: async () => ({ items: [{ insertText: "alpha" }] }),
+  };
+  let unrelatedBarrier = false;
+  const unrelatedMgr: GuardableCompletionManagerLike = {
+    inlineProviders: [unrelatedProvider],
+  };
+  const unrelatedGuard = installZeroEgressCompletionManagerGuard(
+    unrelatedMgr,
+    r6Settings,
+    () => unrelatedBarrier,
+  );
+  unrelatedBarrier = true;
+  unrelatedGuard.invalidateRemoteModels();
+  assert.equal(unrelatedProvider._model, unrelatedModel, "Unrelated completer _model must not be cleared");
+  const unrelatedOut = await unrelatedProvider.fetch!({}, {});
+  assert.equal(unrelatedOut.items.length, 1, "Unrelated completer fetch must not be disabled during activation");
+
+  // 5. P2 #5: Model drift during convergence AND removed persisted providers must both fail activation
+  const makeDriftSetup = (mutateDuringSwitch: (s: LocalModelSettingsModelLike) => void) => {
+    const provs: LocalModelProviderConfigLike[] = [
+      { id: "openai-1", name: "OpenAI", provider: "openai", model: "gpt-5" },
+    ];
+    const sm: LocalModelSettingsModelLike = {
+      config: { defaultProvider: "openai-1", providers: provs },
+      _settings: { composite: { defaultProvider: "openai-1", providers: provs } },
+      addProvider: async (cfg) => {
+        const id = `local-${provs.length}`;
+        provs.push({ ...cfg, id });
+        return id;
+      },
+      setActiveProvider: async (id) => {
+        sm.config!.defaultProvider = id;
+        sm._settings!.composite!.defaultProvider = id;
+      },
+    };
+    const mgr: LocalChatManagerLike & { activeProvider: string } = {
+      activeProvider: "openai-1",
+      setActiveProvider: async (id) => {
+        mgr.activeProvider = id;
+        mutateDuringSwitch(sm);
+      },
+    };
+    return { sm, mgr };
+  };
+
+  // 5a: Model mutated from Qwen -> SmolLM2 mid-convergence
+  const modelDrift = makeDriftSetup((sm) => {
+    const list = sm.config!.providers as LocalModelProviderConfigLike[];
+    const loc = list.find((p) => p.provider === BROWSER_LOCAL_PROVIDER_ID)!;
+    loc.model = BROWSER_LOCAL_MODELS[1];
+  });
+  await assert.rejects(
+    () =>
+      activateBrowserLocalInSettings(modelDrift.sm, BROWSER_LOCAL_MODELS[0], {
+        getLiveManagers: () => [modelDrift.mgr],
+      }),
+    /changed away from Neurodesk Local/,
+  );
+
+  // 5b: Persisted composite.providers removed mid-convergence
+  const providersRemoved = makeDriftSetup((sm) => {
+    delete sm._settings!.composite!.providers;
+  });
+  await assert.rejects(
+    () =>
+      activateBrowserLocalInSettings(providersRemoved.sm, BROWSER_LOCAL_MODELS[0], {
+        getLiveManagers: () => [providersRemoved.mgr],
+      }),
+    /providers list became unavailable/,
+  );
+  assert.equal(
+    isBrowserLocalActiveInSettings(providersRemoved.sm, { getLiveManagers: () => [providersRemoved.mgr] }),
+    false,
+    "isBrowserLocalActiveInSettings must fail closed when persisted composite.providers is missing",
+  );
+
+  // 6. P2 #6: Python F821 catches undefined AugAssign, Delete, comprehension attr targets, and allows walrus in AnnAssign target
+  const pyR6Probe = `
+import importlib.util
+spec = importlib.util.spec_from_file_location("chk", "scripts/check-python-scripts.py")
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+cases = [
+    ("aug_top", "counter += 1\\n", 1),
+    ("del_top", "del counter\\n", 1),
+    ("aug_fn", "counter = 0\\ndef f():\\n    counter += 1\\n", 1),
+    ("aug_global_undef", "def f():\\n    global counter\\n    counter += 1\\n", 1),
+    ("comp_attr_target", "X = [1 for missing.attr in [1]]\\n", 1),
+    ("ann_walrus_target_ok", "data = {}\\ndata[(k := 1)]: int = 3\\nprint(k)\\n", 0),
+]
+for name, src, exp in cases:
+    errs = mod.check_source(src, f"{name}.py")
+    assert len(errs) == exp, f"{name}: expected {exp}, got {errs}"
+print("R6_PY_OK")
+`;
+  const pyR6Out = execFileSync("python3", ["-c", pyR6Probe], { cwd: REPO_ROOT, encoding: "utf8" });
+  assert.ok(pyR6Out.includes("R6_PY_OK"));
+});

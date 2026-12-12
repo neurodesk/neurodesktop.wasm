@@ -221,13 +221,9 @@ async function defaultAnalyzeRecording(
     (ch) => ch.isEegEligible && resolveVoltageScaleToUv(getDeclaredUnit(ch)).isVoltage,
   );
   if (selectedChannels.length === 0 && (!opts.channels || opts.channels.length === 0)) {
-    // Fall back ONLY to voltage-compatible channels; never auto-select non-voltage aux channels (e.g. degC, bpm).
-    const verifiedVolt = rec.channels.filter((ch) => resolveVoltageScaleToUv(getDeclaredUnit(ch)).provenance === "verified_uv");
-    const anyVolt = rec.channels.filter((ch) => resolveVoltageScaleToUv(getDeclaredUnit(ch)).isVoltage);
-    selectedChannels = verifiedVolt.length > 0 ? verifiedVolt : anyVolt;
-    if (selectedChannels.length === 0) {
-      throw new Error(`No voltage-calibrated EEG channels found in ${opts.path}.`);
-    }
+    throw new Error(
+      `No EEG-eligible voltage channels found in ${opts.path} (auxiliary/non-EEG channels such as ECG, EOG, EMG, AUX, or non-voltage sensors are excluded from automatic EEG bandpower selection).`,
+    );
   }
 
   let hasExplicitChannels = false;

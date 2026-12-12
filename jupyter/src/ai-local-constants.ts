@@ -380,6 +380,12 @@ export interface LocalChatManagerLike {
     model?: unknown;
     providerInfo?: { id?: string } | null;
   } | null;
+  readonly _agent?: {
+    settings?: { model?: unknown } | null;
+    stream?: (...args: unknown[]) => Promise<unknown>;
+    generate?: (...args: unknown[]) => Promise<unknown>;
+  } | null;
+  _rebuildAgent?: () => void;
   setActiveProvider?: (id: string) => Promise<void> | void;
   initializeAgent?: () => Promise<void>;
   stopStreaming?: (reason?: string) => void;
@@ -452,6 +458,7 @@ function resolveEffectiveCompleterProvider(
 
 const GUARDED_PROVIDER_REGISTRIES = new WeakSet<object>();
 const GUARDED_REMOTE_MODELS = new WeakSet<object>();
+const GUARDED_LIVE_AGENTS = new WeakSet<object>();
 const GUARDED_COMPLETION_MANAGERS = new WeakSet<object>();
 const GUARDED_COMPLETION_PROVIDERS = new WeakSet<object>();
 
@@ -550,7 +557,7 @@ export function installZeroEgressCompletionManagerGuard(
     Boolean(
       provider &&
         typeof provider === "object" &&
-        (provider.identifier === "@jupyter-ai/jupyternaut-lite:completer" || "_model" in provider),
+        provider.identifier === "@jupyter-ai/jupyternaut-lite:completer",
     );
 
   const sanitizeModelValue = (next: unknown): unknown => {
@@ -660,6 +667,88 @@ export function installZeroEgressCompletionManagerGuard(
   };
 }
 
+function guardLiveChatManager(
+  mgr: LocalChatManagerLike | null | undefined,
+  assertRemoteChatAllowed: () => void,
+): void {
+  if (!mgr || typeof mgr !== "object") return;
+  const cfg = mgr._agentConfig as { model?: unknown } | null | undefined;
+  let wrappedConfigModel = false;
+  if (cfg?.model && !isBrowserLocalLanguageModel(cfg.model) && !GUARDED_REMOTE_MODELS.has(cfg.model as object)) {
+    try {
+      cfg.model = wrapRemoteModelDispatch(cfg.model, assertRemoteChatAllowed);
+      wrappedConfigModel = true;
+    } catch {}
+  }
+
+  const guardAgentInstance = (agent: NonNullable<LocalChatManagerLike["_agent"]>) => {
+    const settings = agent.settings as { model?: unknown } | null | undefined;
+    if (
+      settings?.model &&
+      !isBrowserLocalLanguageModel(settings.model) &&
+      !GUARDED_REMOTE_MODELS.has(settings.model as object)
+    ) {
+      try {
+        settings.model = wrapRemoteModelDispatch(settings.model, assertRemoteChatAllowed);
+      } catch {}
+    }
+    if (!GUARDED_LIVE_AGENTS.has(agent)) {
+      GUARDED_LIVE_AGENTS.add(agent);
+      const checkAgentModel = () => {
+        const activeModel = agent.settings?.model ?? mgr._agentConfig?.model;
+        if (activeModel && !isBrowserLocalLanguageModel(activeModel)) {
+          assertRemoteChatAllowed();
+        }
+      };
+      if (typeof agent.stream === "function") {
+        const origStream = agent.stream.bind(agent);
+        agent.stream = async (...args: unknown[]) => {
+          checkAgentModel();
+          return origStream(...args);
+        };
+      }
+      if (typeof agent.generate === "function") {
+        const origGenerate = agent.generate.bind(agent);
+        agent.generate = async (...args: unknown[]) => {
+          checkAgentModel();
+          return origGenerate(...args);
+        };
+      }
+    }
+  };
+
+  if (mgr._agent && typeof mgr._agent === "object") {
+    guardAgentInstance(mgr._agent);
+  }
+  if (wrappedConfigModel && typeof mgr._rebuildAgent === "function") {
+    try {
+      mgr._rebuildAgent();
+      if (mgr._agent && typeof mgr._agent === "object") {
+        guardAgentInstance(mgr._agent);
+      }
+    } catch {}
+  }
+}
+
+function isLocalConfiguredForAllChats(
+  settingsModel: LocalModelSettingsModelLike | null | undefined,
+  runtime?: LocalAiActivationRuntime,
+): boolean {
+  if (!settingsModel) return false;
+  const activeId = settingsModel.config?.defaultProvider;
+  if (!activeId) return false;
+  const list = getSettingsProviders(settingsModel);
+  const isLocalId = (id: string | undefined): boolean =>
+    Boolean(id && list.some((p) => p?.id === id && p?.provider === BROWSER_LOCAL_PROVIDER_ID));
+  if (!isLocalId(activeId)) return false;
+  if (runtime?.hasUntrackedManagers?.()) return false;
+  const managers = runtime?.getLiveManagers?.() ?? [];
+  for (const mgr of managers) {
+    if (!isLocalId(mgr.activeProvider || activeId)) return false;
+  }
+  return true;
+}
+
 /**
  * Installs a zero-egress guard on Jupyternaut's `IProviderRegistry`:
  * - Blocks remote chat/completion model creation while local activation is in progress.
@@ -667,6 +756,8 @@ export function installZeroEgressCompletionManagerGuard(
  *   already-cached remote model (e.g. inside `AICompletionProvider` while a local secrets
  *   lookup is still pending) can NEVER dispatch remote network requests once local activation
  *   starts or Neurodesk Local is active.
+ * - Guards any already-constructed live `AgentManager` (`_agentConfig.model`, `_agent.settings.model`,
+ *   `_rebuildAgent()`, and `_agent.stream`/`generate`).
  * - Redirects stale async remote `createCompletionModel` lookups to the active local model
  *   (or `null` if completions are disabled).
  */
@@ -682,27 +773,15 @@ export function installZeroEgressProviderRegistryGuard(
 
   const assertRemoteCompletionAllowed = makeAssertRemoteCompletionAllowed(settingsModel, isBarrierActive);
 
-  const isLocalConfiguredForAllChats = (): boolean => {
-    if (!settingsModel) return false;
-    const activeId = settingsModel.config?.defaultProvider;
-    if (!activeId) return false;
-    const list = getSettingsProviders(settingsModel);
-    const isLocalId = (id: string | undefined): boolean =>
-      Boolean(id && list.some((p) => p?.id === id && p?.provider === BROWSER_LOCAL_PROVIDER_ID));
-    if (!isLocalId(activeId)) return false;
-    if (runtime?.hasUntrackedManagers?.()) return false;
-    const managers = runtime?.getLiveManagers?.() ?? [];
-    for (const mgr of managers) {
-      if (!isLocalId(mgr.activeProvider || activeId)) return false;
-    }
-    return true;
-  };
-
   const assertRemoteChatAllowed = () => {
     if (isBarrierActive()) {
       throw new Error("Blocked remote chat dispatch during Neurodesk Local activation.");
     }
-    if (settingsModel && (isBrowserLocalActiveInSettings(settingsModel, runtime) || isLocalConfiguredForAllChats())) {
+    if (
+      settingsModel &&
+      (isBrowserLocalActiveInSettings(settingsModel, runtime) ||
+        isLocalConfiguredForAllChats(settingsModel, runtime))
+    ) {
       throw new Error("Blocked remote chat dispatch: Neurodesk Local zero-egress mode is active.");
     }
   };
@@ -742,7 +821,11 @@ export function installZeroEgressProviderRegistryGuard(
         if (isBarrierActive()) {
           throw new Error("Blocked remote chat model initialization during Neurodesk Local activation.");
         }
-        if (settingsModel && (isBrowserLocalActiveInSettings(settingsModel, runtime) || isLocalConfiguredForAllChats())) {
+        if (
+          settingsModel &&
+          (isBrowserLocalActiveInSettings(settingsModel, runtime) ||
+            isLocalConfiguredForAllChats(settingsModel, runtime))
+        ) {
           throw new Error("Blocked stale remote chat model initialization: Neurodesk Local zero-egress mode is active.");
         }
       }
@@ -753,14 +836,9 @@ export function installZeroEgressProviderRegistryGuard(
     };
   }
 
-  // Wrap any already-constructed remote chat models on live managers created before guard installation.
+  // Wrap any already-constructed remote chat models AND live ToolLoopAgent instances created before guard installation.
   for (const mgr of runtime?.getLiveManagers?.() ?? []) {
-    const cfg = mgr?._agentConfig as { model?: unknown } | null | undefined;
-    if (cfg?.model && !isBrowserLocalLanguageModel(cfg.model)) {
-      try {
-        cfg.model = wrapRemoteModelDispatch(cfg.model, assertRemoteChatAllowed);
-      } catch {}
-    }
+    guardLiveChatManager(mgr, assertRemoteChatAllowed);
   }
 
   return true;
@@ -823,9 +901,8 @@ export function isBrowserLocalActiveInSettings(
       return false;
     }
     const composite = rawSettings.composite;
-    const persistedProviders = Array.isArray(composite.providers)
-      ? (composite.providers as ReadonlyArray<LocalModelProviderConfigLike>)
-      : list;
+    if (!Array.isArray(composite.providers)) return false;
+    const persistedProviders = composite.providers as ReadonlyArray<LocalModelProviderConfigLike>;
     const persistedDefault = typeof composite.defaultProvider === "string" ? composite.defaultProvider : "";
     if (!isLocalId(persistedDefault, persistedProviders)) return false;
     const persistedSame = composite.useSameProviderForChatAndCompleter !== false;
@@ -842,6 +919,9 @@ export function isBrowserLocalActiveInSettings(
     const effectiveId = mgr.activeProvider || activeId;
     if (!isLocalId(effectiveId, list)) return false;
     if (mgr._agentConfig && mgr._agentConfig.model !== undefined && !isBrowserLocalLanguageModel(mgr._agentConfig.model)) {
+      return false;
+    }
+    if (mgr._agent?.settings && mgr._agent.settings.model !== undefined && !isBrowserLocalLanguageModel(mgr._agent.settings.model)) {
       return false;
     }
   }
@@ -880,8 +960,29 @@ export async function activateBrowserLocalInSettings(
     );
   }
 
+  let activationInProgress = true;
+  const assertActivationChatAllowed = () => {
+    if (activationInProgress) {
+      throw new Error("Blocked remote chat dispatch during Neurodesk Local activation.");
+    }
+    if (
+      isBrowserLocalActiveInSettings(settingsModel, runtime) ||
+      isLocalConfiguredForAllChats(settingsModel, runtime)
+    ) {
+      throw new Error("Blocked remote chat dispatch: Neurodesk Local zero-egress mode is active.");
+    }
+  };
+
   runtime?.setActivationBarrier?.(true);
   runtime?.invalidateRemoteCompletionModels?.();
+  // Synchronously guard and halt any already-live chat managers BEFORE awaiting settings updates,
+  // so an existing ToolLoopAgent holding a remote model cannot dispatch while settings are updating.
+  for (const mgr of runtime?.getLiveManagers?.() ?? []) {
+    try {
+      mgr.stopStreaming?.("Switched to Neurodesk Local (zero egress)");
+    } catch {}
+    guardLiveChatManager(mgr, assertActivationChatAllowed);
+  }
   try {
     const list = getSettingsProviders(settingsModel);
     const localProviders = list.filter(
@@ -983,12 +1084,28 @@ export async function activateBrowserLocalInSettings(
       }
     }
 
+    const isLocalModelMatchingRequested = (model: unknown): boolean => {
+      if (!isBrowserLocalLanguageModel(model)) return false;
+      const modelIdProp = (model as { modelId?: unknown }).modelId;
+      if (typeof modelIdProp === "string" && modelIdProp.length > 0 && modelIdProp !== clean) {
+        return false;
+      }
+      return true;
+    };
+
     const isManagerVerifiedLocal = (mgr: LocalChatManagerLike): boolean => {
       if (mgr.activeProvider !== providerId) return false;
       if (
         mgr._agentConfig &&
         mgr._agentConfig.model !== undefined &&
-        !isBrowserLocalLanguageModel(mgr._agentConfig.model)
+        !isLocalModelMatchingRequested(mgr._agentConfig.model)
+      ) {
+        return false;
+      }
+      if (
+        mgr._agent?.settings &&
+        mgr._agent.settings.model !== undefined &&
+        !isLocalModelMatchingRequested(mgr._agent.settings.model)
       ) {
         return false;
       }
@@ -1004,6 +1121,7 @@ export async function activateBrowserLocalInSettings(
         try {
           mgr.stopStreaming?.("Switched to Neurodesk Local (zero egress)");
         } catch {}
+        guardLiveChatManager(mgr, assertActivationChatAllowed);
         if (isManagerVerifiedLocal(mgr)) continue;
         pending = true;
         if (mgr.activeProvider !== providerId && typeof mgr.setActiveProvider === "function") {
@@ -1038,19 +1156,25 @@ export async function activateBrowserLocalInSettings(
     }
 
     // Re-validate BOTH in-memory AND persisted settings immediately before returning so a
-    // concurrent switch back to a remote chat or completion provider during manager convergence
-    // can never be reported as zero-egress activation success.
+    // concurrent switch back to a remote provider, a different model, or missing persisted
+    // providers during manager convergence can never be reported as successful activation.
     const postProviders = getSettingsProviders(settingsModel);
-    const isLocalProviderId = (
+    const isExactRequestedLocalProvider = (
       id: string | undefined,
       providers: ReadonlyArray<LocalModelProviderConfigLike>,
     ): boolean =>
-      Boolean(id && providers.some((p) => p?.id === id && p?.provider === BROWSER_LOCAL_PROVIDER_ID));
+      Boolean(
+        id &&
+          id === providerId &&
+          providers.some(
+            (p) => p?.id === id && p?.provider === BROWSER_LOCAL_PROVIDER_ID && p?.model === clean,
+          ),
+      );
 
     const postDefaultId = settingsModel.config?.defaultProvider;
-    if (!isLocalProviderId(postDefaultId, postProviders)) {
+    if (!isExactRequestedLocalProvider(postDefaultId, postProviders)) {
       throw new Error(
-        "Jupyternaut default provider changed away from Neurodesk Local during activation.",
+        `Jupyternaut default provider/model changed away from Neurodesk Local (${clean}) during activation.`,
       );
     }
 
@@ -1058,6 +1182,20 @@ export async function activateBrowserLocalInSettings(
     let postCompleterRemainsRemote = Boolean(
       postCompleter && postCompleter.provider !== BROWSER_LOCAL_PROVIDER_ID,
     );
+    if (
+      completerSwitched &&
+      settingsModel.config?.useSameProviderForChatAndCompleter === false &&
+      !isExactRequestedLocalProvider(settingsModel.config.activeCompleterProvider, postProviders)
+    ) {
+      if (postCompleterRemainsRemote) {
+        throw new Error(
+          "Jupyternaut inline completion provider changed back to a remote provider during Neurodesk Local activation.",
+        );
+      }
+      throw new Error(
+        `Jupyternaut inline completion provider/model changed away from Neurodesk Local (${clean}) during activation.`,
+      );
+    }
 
     if ("_settings" in settingsModel) {
       const postComposite = settingsModel._settings?.composite;
@@ -1066,14 +1204,17 @@ export async function activateBrowserLocalInSettings(
           "Jupyternaut settings storage became unavailable during Neurodesk Local activation.",
         );
       }
-      const postPersistedProviders = Array.isArray(postComposite.providers)
-        ? (postComposite.providers as ReadonlyArray<LocalModelProviderConfigLike>)
-        : postProviders;
+      if (!Array.isArray(postComposite.providers)) {
+        throw new Error(
+          "Persisted Jupyternaut providers list became unavailable during Neurodesk Local activation.",
+        );
+      }
+      const postPersistedProviders = postComposite.providers as ReadonlyArray<LocalModelProviderConfigLike>;
       const postPersistedDefault =
         typeof postComposite.defaultProvider === "string" ? postComposite.defaultProvider : "";
-      if (!isLocalProviderId(postPersistedDefault, postPersistedProviders)) {
+      if (!isExactRequestedLocalProvider(postPersistedDefault, postPersistedProviders)) {
         throw new Error(
-          "Persisted Jupyternaut default provider changed away from Neurodesk Local during activation.",
+          `Persisted Jupyternaut default provider/model changed away from Neurodesk Local (${clean}) during activation.`,
         );
       }
       const postPersistedSame = postComposite.useSameProviderForChatAndCompleter !== false;
@@ -1082,8 +1223,19 @@ export async function activateBrowserLocalInSettings(
           typeof postComposite.activeCompleterProvider === "string"
             ? postComposite.activeCompleterProvider
             : "";
-        if (postPersistedComp && !isLocalProviderId(postPersistedComp, postPersistedProviders)) {
-          postCompleterRemainsRemote = true;
+        if (postPersistedComp) {
+          const persistedCompEntry = postPersistedProviders.find((p) => p?.id === postPersistedComp);
+          if (!persistedCompEntry || persistedCompEntry.provider !== BROWSER_LOCAL_PROVIDER_ID) {
+            postCompleterRemainsRemote = true;
+          } else if (completerSwitched && !isExactRequestedLocalProvider(postPersistedComp, postPersistedProviders)) {
+            throw new Error(
+              `Persisted Jupyternaut inline completion provider/model changed away from Neurodesk Local (${clean}) during activation.`,
+            );
+          }
+        } else if (completerSwitched) {
+          throw new Error(
+            "Persisted Jupyternaut inline completion provider was cleared during Neurodesk Local activation.",
+          );
         }
       }
     }
@@ -1120,6 +1272,7 @@ export async function activateBrowserLocalInSettings(
       unswitchedChatCount,
     };
   } finally {
+    activationInProgress = false;
     runtime?.setActivationBarrier?.(false);
   }
 }

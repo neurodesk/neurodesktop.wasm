@@ -390,8 +390,36 @@ export function createCohortBatchPanels(host: CohortBatchPanelsHost): CohortBatc
 
   eegBar.append(eegLabel, eegChannelsInput, eegSuffixInput, runEegBtn, exportEegBtn, openEegNbBtn);
 
+  function renderBatchEegWarnings(warnings: readonly string[]): HTMLElement | null {
+    if (!warnings || warnings.length === 0) return null;
+    const box = document.createElement("div");
+    box.dataset.testid = "cohort-eeg-warnings";
+    box.style.cssText =
+      "margin-top:8px;padding:6px 8px;border-radius:4px;border:1px solid #d97706;background:rgba(217,119,6,0.10);color:var(--jp-ui-font-color1);font-size:11px;line-height:1.4;";
+    const title = document.createElement("div");
+    title.style.cssText = "font-weight:600;margin-bottom:4px;";
+    title.textContent = `Warnings (${warnings.length}):`;
+    box.append(title);
+    const list = document.createElement("ul");
+    list.style.cssText = "margin:0;padding-left:16px;";
+    const shown = warnings.slice(0, 8);
+    for (const w of shown) {
+      const li = document.createElement("li");
+      li.textContent = w;
+      list.append(li);
+    }
+    if (warnings.length > shown.length) {
+      const li = document.createElement("li");
+      li.textContent = `… and ${warnings.length - shown.length} more warning(s) (see TSV export).`;
+      list.append(li);
+    }
+    box.append(list);
+    return box;
+  }
+
   function renderBatchEegTable(res: CohortEegBandpowerResult): void {
     host.tableHost.replaceChildren();
+    const warnBox = renderBatchEegWarnings(res.warnings);
     if (res.groupSummary.length === 0) {
       const empty = document.createElement("div");
       empty.textContent =
@@ -399,6 +427,7 @@ export function createCohortBatchPanels(host: CohortBatchPanelsHost): CohortBatc
           ? `All ${res.failedRecordings} EEG recording(s) failed spectral analysis. Check channel names or export TSV for per-scan errors.`
           : "No eligible EEG recordings (.edf/.bdf/.vhdr) found under the selected cohort root.";
       host.tableHost.append(empty);
+      if (warnBox) host.tableHost.append(warnBox);
       return;
     }
     const table = document.createElement("table");
@@ -470,6 +499,7 @@ export function createCohortBatchPanels(host: CohortBatchPanelsHost): CohortBatc
     }
     table.append(thead, tbody);
     host.tableHost.append(table);
+    if (warnBox) host.tableHost.append(warnBox);
   }
 
   async function runBatchEeg(): Promise<void> {
@@ -527,6 +557,7 @@ export function createCohortBatchPanels(host: CohortBatchPanelsHost): CohortBatc
         `Batch EEG bandpower complete: ${res.succeededRecordings}/${res.scannedRecordings} recording(s) succeeded, ` +
           `${res.groupSummary.length} canonical band(s) summarized` +
           (res.failedRecordings > 0 ? ` (${res.failedRecordings} failed)` : "") +
+          (res.warnings.length > 0 ? ` · ${res.warnings.length} warning(s)` : "") +
           ".",
       );
     } catch (err) {

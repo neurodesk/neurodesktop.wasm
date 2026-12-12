@@ -51,12 +51,13 @@ export interface EegRecording {
   ): Promise<EegWindowData>;
 }
 
-const NON_EEG_RE = /\b(eog|emg|ecg|ekg|resp|stim|trig|status|annot|misc|aux|acc|gyro|temp|pulse|spo2)\b/i;
+const NON_EEG_RE =
+  /(?:^|[\s_\-/])(?:[hv]?eog|emg|ecg|ekg|resp|stim|trig|status|annot|misc|aux|acc|gyro|temp|pulse|spo2)\d*(?:$|[\s_\-/])/i;
 
 function isEegChannel(label: string, unit: string): boolean {
   if (NON_EEG_RE.test(label)) return false;
   const u = unit.trim().toLowerCase();
-  return u === "" || u === "uv" || u === "µv" || u === "μv" || u === "mv" || u === "v";
+  return u === "" || u === "uv" || u === "µv" || u === "μv" || u === "mv" || u === "v" || u === "nv";
 }
 
 function ascii(bytes: Uint8Array, start: number, len: number): string {
