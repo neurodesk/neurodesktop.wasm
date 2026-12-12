@@ -460,6 +460,19 @@ function findUniqueProviderById(
   return match;
 }
 
+function findDuplicateProviderId(
+  providers: ReadonlyArray<LocalModelProviderConfigLike>,
+): string | undefined {
+  const seen = new Set<string>();
+  for (const p of providers) {
+    const id = p?.id;
+    if (!id) continue;
+    if (seen.has(id)) return id;
+    seen.add(id);
+  }
+  return undefined;
+}
+
 function resolveEffectiveCompleterProvider(
   settingsModel: LocalModelSettingsModelLike | null | undefined,
 ): LocalModelProviderConfigLike | undefined {
@@ -759,10 +772,11 @@ function isLocalConfiguredForAllChats(
   const activeId = settingsModel.config?.defaultProvider;
   if (!activeId) return false;
   const list = getSettingsProviders(settingsModel);
-  const isLocalId = (id: string | undefined): boolean => {
-    const match = findUniqueProviderById(list, id);
-    return Boolean(match && match.provider === BROWSER_LOCAL_PROVIDER_ID);
-  };
+  // Fail-safe for remote dispatch blocking: treat an ID as local whenever ANY matching entry is
+  // `neurodesk-browser-local` so ambiguous duplicate IDs (e.g. local first, remote second) never
+  // unblock cached remote chat models.
+  const isLocalId = (id: string | undefined): boolean =>
+    Boolean(id && list.some((p) => p?.id === id && p?.provider === BROWSER_LOCAL_PROVIDER_ID));
   if (!isLocalId(activeId)) return false;
   if (runtime?.hasUntrackedManagers?.()) return false;
   const managers = runtime?.getLiveManagers?.() ?? [];
@@ -925,6 +939,8 @@ interface PluginSettingsController {
   readonly activeSessions: Set<ObservedWriteSession>;
   queue: Promise<void>;
   pendingWrites: number;
+  pendingRoutingWrites: number;
+  pendingModelProvidersWrites: number;
   writeEpoch: number;
   syncedWithDurable: boolean;
   hasVerifiedDurableSnapshot: boolean;
@@ -945,10 +961,19 @@ interface PluginSettingsController {
   readonly trackedObjectsById: Map<string, Set<LocalModelProviderConfigLike>>;
   enqueue: <T>(fn: () => Promise<T>) => Promise<T>;
   hasPendingWrites: () => boolean;
+  hasPendingRegistrySave: () => boolean;
   quiesceAndCheckpoint: (settingsModel: LocalModelSettingsModelLike) => Promise<void>;
   drainQueuedWrites: () => Promise<void>;
   rollback: (settingsModel: LocalModelSettingsModelLike) => Promise<void>;
 }
+
+const ROUTING_SETTINGS_KEYS = new Set([
+  "providers",
+  "defaultProvider",
+  "activeCompleterProvider",
+  "useSameProviderForChatAndCompleter",
+  "__upload__",
+]);
 
 const REGISTRY_CONTROLLERS = new WeakMap<object, Map<string, PluginSettingsController>>();
 const RAW_SETTINGS_CONTROLLERS = new WeakMap<object, PluginSettingsController>();
@@ -1158,16 +1183,10 @@ function applyProviderDelta(
 
   for (const entry of delta.added) {
     const cloned = cloneProviderEntry(entry);
-    if (cloned?.id) {
-      const existingIdx = out.findIndex((p) => p?.id === cloned.id);
-      if (existingIdx >= 0) {
-        out[existingIdx] = cloned;
-      } else {
-        out.push(cloned);
-      }
-    } else {
-      out.push(cloned);
+    if (cloned?.id && out.some((p) => p?.id === cloned.id)) {
+      throw new Error(`Refused to persist duplicate Jupyternaut provider ID "${cloned.id}".`);
     }
+    out.push(cloned);
   }
 
   if (delta.reorderedIds && delta.reorderedIds.length > 0) {
@@ -1312,6 +1331,8 @@ function ensurePluginSettingsController(
     activeSessions: new Set<ObservedWriteSession>(),
     queue: Promise.resolve(),
     pendingWrites: 0,
+    pendingRoutingWrites: 0,
+    pendingModelProvidersWrites: 0,
     writeEpoch: 0,
     syncedWithDurable: !canReload,
     hasVerifiedDurableSnapshot: !canReload,
@@ -1327,7 +1348,7 @@ function ensurePluginSettingsController(
     lastDurableProviders: [],
     lastModelMemoryProviders: initialMemoryProviders,
     lastDirectSubmittedProviders: undefined,
-    unverifiedBaselineProviders: initialMemoryProviders.map(cloneProviderEntry),
+    unverifiedBaselineProviders: canReload ? initialMemoryProviders.map(cloneProviderEntry) : [],
     lastDurableDefaultProvider: undefined,
     lastDurableCompleterProvider: undefined,
     lastDurableModelsById: new Map<string, string | undefined>(),
@@ -1340,11 +1361,29 @@ function ensurePluginSettingsController(
       );
       return next;
     },
+    hasPendingRegistrySave: () => Boolean(pluginId && registry?._saveQueue?.get(pluginId)),
     hasPendingWrites: () =>
       controller.pendingWrites > 0 || Boolean(pluginId && registry?._saveQueue?.get(pluginId)),
     quiesceAndCheckpoint: async () => {},
     drainQueuedWrites: async () => {},
     rollback: async () => {},
+  };
+
+  let lastPublishedUncertain =
+    controller.pendingRoutingWrites > 0 ||
+    !controller.syncedWithDurable ||
+    controller.dirtyAfterFailure ||
+    controller.rawContaminated;
+  const notifyDurabilityStatusIfChanged = (): void => {
+    const nextUncertain =
+      controller.pendingRoutingWrites > 0 ||
+      !controller.syncedWithDurable ||
+      controller.dirtyAfterFailure ||
+      controller.rawContaminated;
+    if (nextUncertain !== lastPublishedUncertain) {
+      lastPublishedUncertain = nextUncertain;
+      emitLocalAiSettingsChange();
+    }
   };
 
   const readRawText = (): string | undefined => {
@@ -1437,6 +1476,9 @@ function ensurePluginSettingsController(
     if (force || dataIsNew) {
       controller.lastSeenPluginData = currentData;
       controller.hasVerifiedDurableSnapshot = true;
+      // Release initial unverified provider copies/credentials once a verified checkpoint exists.
+      controller.unverifiedBaselineProviders = [];
+      controller.lastDirectSubmittedProviders = undefined;
       const raw = readRawText();
       if (typeof raw === "string") {
         controller.lastDurableRaw = raw;
@@ -1488,6 +1530,8 @@ function ensurePluginSettingsController(
   ): void => {
     const rs = (model._settings as ObservableRawSettings | null | undefined) ?? controller.latestRawSettings;
     controller.hasVerifiedDurableSnapshot = true;
+    controller.unverifiedBaselineProviders = [];
+    controller.lastDirectSubmittedProviders = undefined;
     const raw = readRawText();
     if (typeof raw === "string") {
       controller.lastDurableRaw = raw;
@@ -1650,39 +1694,63 @@ function ensurePluginSettingsController(
       }
     }
     const isProvidersWrite = key === "providers" && Array.isArray(value);
+    const isRoutingWrite = ROUTING_SETTINGS_KEYS.has(key);
+    let isModelInPlaceWrite = false;
     let submittedValue = value;
     let intendedProviderDelta: ProviderDelta | undefined;
+    let duplicateIdAtCall: string | undefined;
     if (isProvidersWrite) {
       const submittedProviders = (value as LocalModelProviderConfigLike[]).map(cloneProviderEntry);
       const modelRef = controller.latestSettingsModel as {
         _config?: { providers?: unknown };
         _settings?: { composite?: { providers?: unknown } };
       };
-      const isModelInPlaceWrite =
+      isModelInPlaceWrite =
         value === modelRef._config?.providers ||
         value === modelRef._settings?.composite?.providers;
-      if (isModelInPlaceWrite) {
-        intendedProviderDelta = computeProviderDelta(
-          controller.lastModelMemoryProviders,
-          submittedProviders,
-        );
-        controller.lastModelMemoryProviders = submittedProviders;
-      } else {
-        const directBase =
-          controller.lastDirectSubmittedProviders ??
-          (controller.hasVerifiedDurableSnapshot
-            ? controller.lastDurableProviders
-            : controller.lastModelMemoryProviders);
-        intendedProviderDelta = computeProviderDelta(directBase, submittedProviders);
-        controller.lastDirectSubmittedProviders = submittedProviders;
+      duplicateIdAtCall = findDuplicateProviderId(submittedProviders);
+      if (!duplicateIdAtCall) {
+        if (isModelInPlaceWrite) {
+          controller.lastDirectSubmittedProviders = undefined;
+          if (!findDuplicateProviderId(controller.lastModelMemoryProviders)) {
+            intendedProviderDelta = computeProviderDelta(
+              controller.lastModelMemoryProviders,
+              submittedProviders,
+            );
+          }
+          controller.lastModelMemoryProviders = submittedProviders;
+        } else {
+          const directBase =
+            controller.lastDirectSubmittedProviders ??
+            (controller.hasVerifiedDurableSnapshot
+              ? controller.lastDurableProviders
+              : controller.lastModelMemoryProviders);
+          if (!findDuplicateProviderId(directBase)) {
+            intendedProviderDelta = computeProviderDelta(directBase, submittedProviders);
+          }
+          controller.lastDirectSubmittedProviders = submittedProviders;
+        }
       }
       submittedValue = submittedProviders;
     }
 
     controller.pendingWrites += 1;
+    if (isRoutingWrite) controller.pendingRoutingWrites += 1;
+    if (isProvidersWrite && isModelInPlaceWrite) controller.pendingModelProvidersWrites += 1;
     controller.writeEpoch += 1;
+    notifyDurabilityStatusIfChanged();
     return controller.enqueue(async () => {
       try {
+        if (duplicateIdAtCall) {
+          if (controller.hasVerifiedDurableSnapshot) {
+            restoreMemoryFromDurableCheckpoint(controller.latestSettingsModel);
+          } else if (isModelInPlaceWrite && controller.pendingModelProvidersWrites === 1) {
+            restoreUnverifiedMemoryProviders(controller.latestSettingsModel);
+          }
+          const dupMsg = `Refused to persist duplicate Jupyternaut provider ID "${duplicateIdAtCall}".`;
+          recordDependentFailure(key, dupMsg);
+          throw new Error(dupMsg);
+        }
         if (failedSessionAtCall && controller.activeSessions.has(failedSessionAtCall)) {
           if (
             controller.hasVerifiedDurableSnapshot &&
@@ -1733,29 +1801,32 @@ function ensurePluginSettingsController(
                 undefined,
                 controller.writeEpoch === epochBeforeReload,
               );
+              notifyDurabilityStatusIfChanged();
             } catch (err) {
               controller.rawContaminated = true;
               controller.lastDirectSubmittedProviders = undefined;
               if (controller.hasVerifiedDurableSnapshot) {
                 restoreMemoryFromDurableCheckpoint(controller.latestSettingsModel);
-              } else if (controller.pendingWrites === 1) {
+              } else if (isProvidersWrite && isModelInPlaceWrite && controller.pendingModelProvidersWrites === 1) {
                 restoreUnverifiedMemoryProviders(controller.latestSettingsModel);
               }
               const errMsg = `Aborted Jupyternaut setting write "${key}" because durable settings could not be recovered after an earlier save failure: ${
                 err instanceof Error ? err.message : String(err)
               }`;
               recordDependentFailure(key, errMsg);
+              notifyDurabilityStatusIfChanged();
               throw new Error(errMsg);
             }
           } else {
             controller.lastDirectSubmittedProviders = undefined;
             if (controller.hasVerifiedDurableSnapshot) {
               restoreMemoryFromDurableCheckpoint(controller.latestSettingsModel);
-            } else if (controller.pendingWrites === 1) {
+            } else if (isProvidersWrite && isModelInPlaceWrite && controller.pendingModelProvidersWrites === 1) {
               restoreUnverifiedMemoryProviders(controller.latestSettingsModel);
             }
             const errMsg = `Aborted Jupyternaut setting write "${key}" while raw settings remain contaminated after an earlier save failure.`;
             recordDependentFailure(key, errMsg);
+            notifyDurabilityStatusIfChanged();
             throw new Error(errMsg);
           }
         }
@@ -1786,8 +1857,26 @@ function ensurePluginSettingsController(
         }
 
         let effectiveValue = submittedValue;
-        if (isProvidersWrite && intendedProviderDelta) {
-          effectiveValue = applyProviderDelta(controller.lastDurableProviders, intendedProviderDelta);
+        if (isProvidersWrite) {
+          // If durable storage already has duplicate IDs (e.g. from external upload) and this
+          // write supplies clean unique IDs, pass it directly to allow repairing duplicates.
+          if (intendedProviderDelta && !findDuplicateProviderId(controller.lastDurableProviders)) {
+            try {
+              effectiveValue = applyProviderDelta(
+                controller.lastDurableProviders,
+                intendedProviderDelta,
+              );
+            } catch (err) {
+              if (controller.hasVerifiedDurableSnapshot) {
+                restoreMemoryFromDurableCheckpoint(controller.latestSettingsModel);
+              } else if (isModelInPlaceWrite && controller.pendingModelProvidersWrites === 1) {
+                restoreUnverifiedMemoryProviders(controller.latestSettingsModel);
+              }
+              const msg = err instanceof Error ? err.message : String(err);
+              recordDependentFailure(key, msg);
+              throw err;
+            }
+          }
         }
 
         try {
@@ -1803,6 +1892,7 @@ function ensurePluginSettingsController(
           }
           captureDurableSnapshot(controller.latestSettingsModel, key, false);
         } catch (err) {
+          const wasSynced = controller.syncedWithDurable;
           controller.syncedWithDurable = false;
           controller.dirtyAfterFailure = true;
           controller.lastDirectSubmittedProviders = undefined;
@@ -1819,18 +1909,32 @@ function ensurePluginSettingsController(
             // Immediately restore in-memory composite/_config and memory baseline so subsequent
             // edits or deliberate retries never inherit rejected mutations.
             restoreMemoryFromDurableCheckpoint(controller.latestSettingsModel);
-          } else if (controller.pendingWrites === 1) {
+          } else if (isProvidersWrite && isModelInPlaceWrite && controller.pendingModelProvidersWrites === 1) {
             restoreUnverifiedMemoryProviders(controller.latestSettingsModel);
           }
           const msg = err instanceof Error ? err.message : String(err);
           recordDependentFailure(key, msg);
+          notifyDurabilityStatusIfChanged();
+          if (wasSynced) {
+            emitLocalAiSettingsChange();
+          }
           throw err;
         }
       } finally {
         controller.pendingWrites = Math.max(0, controller.pendingWrites - 1);
+        if (isRoutingWrite) {
+          controller.pendingRoutingWrites = Math.max(0, controller.pendingRoutingWrites - 1);
+        }
+        if (isProvidersWrite && isModelInPlaceWrite) {
+          controller.pendingModelProvidersWrites = Math.max(
+            0,
+            controller.pendingModelProvidersWrites - 1,
+          );
+        }
         if (controller.pendingWrites === 0) {
           controller.lastDirectSubmittedProviders = undefined;
         }
+        notifyDurabilityStatusIfChanged();
       }
     });
   };
@@ -1924,10 +2028,12 @@ function ensurePluginSettingsController(
                 undefined,
                 controller.writeEpoch === epochBeforeReload,
               );
+              notifyDurabilityStatusIfChanged();
             } catch (err) {
               // Never promote unverified or dirty `raw` into a durable checkpoint when durable
               // reload fails (protects against already-settled pre-existing failures as well).
               controller.rawContaminated = true;
+              notifyDurabilityStatusIfChanged();
               throw new Error(
                 `Failed to reload durable Jupyternaut settings after an earlier save failure: ${
                   err instanceof Error ? err.message : String(err)
@@ -2015,6 +2121,7 @@ function ensurePluginSettingsController(
             undefined,
             controller.writeEpoch === epochBeforeReload,
           );
+          notifyDurabilityStatusIfChanged();
           return;
         } catch {
           // Fall through to full durable-checkpoint restoration if reload also fails.
@@ -2027,6 +2134,7 @@ function ensurePluginSettingsController(
           controller.dirtyAfterFailure = false;
           controller.syncedWithDurable = true;
         }
+        notifyDurabilityStatusIfChanged();
       }
     });
   };
@@ -2227,12 +2335,15 @@ export function isBrowserLocalActiveInSettings(
   runtime?: LocalAiActivationRuntime,
 ): boolean {
   if (!settingsModel) return false;
-  // Fail closed whenever an installed write controller reports unverified or dirty durable state
-  // (e.g. a concurrent write succeeded on save but failed post-save fetch).
+  // Fail closed whenever an installed write controller reports pending routing writes or
+  // unverified/dirty durable state (e.g. a concurrent write succeeded on save while fetch is
+  // paused or failed).
   const existingController = getInstalledPluginSettingsController(settingsModel);
   if (
     existingController &&
-    (!existingController.syncedWithDurable ||
+    (existingController.pendingRoutingWrites > 0 ||
+      existingController.hasPendingRegistrySave() ||
+      !existingController.syncedWithDurable ||
       existingController.dirtyAfterFailure ||
       existingController.rawContaminated)
   ) {
@@ -2424,6 +2535,11 @@ export async function activateBrowserLocalInSettings(
     if (localProviders.length > 0) {
       const activeDefault = settingsModel.config?.defaultProvider;
       const chosenId = (localProviders.find((p) => p.id === activeDefault) ?? localProviders[0]).id;
+      if (list.filter((p) => p?.id === chosenId).length > 1) {
+        throw new Error(
+          `Aborted Neurodesk Local activation because provider ID "${chosenId}" is duplicated in Jupyternaut settings.`,
+        );
+      }
       const localProviderIds = localProviders.map((p) => p.id);
       if (typeof settingsModel.updateProvider === "function") {
         let persistedChosen = false;
