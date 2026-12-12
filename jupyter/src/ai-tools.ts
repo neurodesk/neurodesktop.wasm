@@ -4,7 +4,12 @@
 // object identity; build-time `REQUIRED_FEDERATED` verification in
 // `scripts/build-jupyter.mjs` ensures both providers are bundled.
 import { IAgentSettings, ISkillRegistry, IToolRegistry } from "@jupyter-ai/agent-lite";
-import { IAgentManagerFactory, IPersonaRegistry, IProviderRegistry } from "@jupyter-ai/jupyternaut-lite";
+import {
+  IAgentManagerFactory,
+  IAISettingsModel,
+  IPersonaRegistry,
+  IProviderRegistry,
+} from "@jupyter-ai/jupyternaut-lite";
 import type { JupyterFrontEnd, JupyterFrontEndPlugin } from "@jupyterlab/application";
 import { Widget } from "@lumino/widgets";
 import {
@@ -25,6 +30,7 @@ import {
   subscribeLocalLlmStatus,
   subscribeLocalPrivacyQuotaCleared,
   subscribeLocalPrivacyQuotaWarning,
+  syncActiveLocalModelToSettings,
   ZERO_EGRESS_LOCAL_TOOL_NAMES,
   type BrowserLocalModelOptions,
   type V4CallOptions,
@@ -97,7 +103,15 @@ export const neurodeskAiToolsPlugin: JupyterFrontEndPlugin<void> = {
   id: "@neurodesk/jupyterlite-extension:ai-tools",
   description: "Registers Neurodesk neuroimaging tools, command guardrails, zero-egress local LLM provider, and skills with Jupyter AI Lite (Jupyternaut).",
   autoStart: true,
-  optional: [IToolRegistry, ISkillRegistry, IAgentSettings, IProviderRegistry, IAgentManagerFactory, IPersonaRegistry],
+  optional: [
+    IToolRegistry,
+    ISkillRegistry,
+    IAgentSettings,
+    IProviderRegistry,
+    IAgentManagerFactory,
+    IPersonaRegistry,
+    IAISettingsModel,
+  ],
   activate: (
     app: JupyterFrontEnd,
     toolRegistry: IToolRegistry | null,
@@ -106,6 +120,7 @@ export const neurodeskAiToolsPlugin: JupyterFrontEndPlugin<void> = {
     providerRegistry: IProviderRegistry | null,
     agentManagerFactory: IAgentManagerFactory | null,
     personaRegistry: IPersonaRegistry | null,
+    aiSettingsModel: IAISettingsModel | null,
   ) => {
     if (toolRegistry) {
       let settingsReady = false;
@@ -303,26 +318,20 @@ export const neurodeskAiToolsPlugin: JupyterFrontEndPlugin<void> = {
           }) as ReturnType<IProviderRegistry["createChatModel"]> & object,
       });
 
-      // Keep Jupyternaut's configured Neurodesk Local provider synced when the user switches
-      // active local models from the Offline Readiness / Multi-Model Manager dialog.
+      // Keep Jupyternaut's configured Neurodesk Local provider(s) synced via `IAISettingsModel`
+      // whenever the user switches active local models from the Offline Readiness dialog.
+      // `IAISettingsModel.updateProvider` emits `stateChanged`, which causes Jupyternaut's
+      // `AgentManagerFactory` to reinitialize active chats with the newly selected local model.
+      let modelSyncSeq = 0;
+      let modelSyncChain: Promise<void> = Promise.resolve();
       subscribeActiveBrowserLocalModel((nextModelId) => {
-        if (!agentSettings) return;
-        void agentSettings.ready
+        if (!aiSettingsModel) return;
+        const seq = ++modelSyncSeq;
+        modelSyncChain = modelSyncChain
+          .catch(() => {})
           .then(async () => {
-            const cfg = agentSettings.config as unknown as {
-              providers?: Array<{ id?: string; provider?: string; model?: string }>;
-            };
-            const updateProvider = (
-              agentSettings as unknown as {
-                updateProvider?: (id: string, patch: { model: string }) => Promise<void>;
-              }
-            ).updateProvider;
-            if (!Array.isArray(cfg?.providers) || typeof updateProvider !== "function") return;
-            for (const p of cfg.providers) {
-              if (p?.provider === BROWSER_LOCAL_PROVIDER_ID && p.id && p.model !== nextModelId) {
-                await updateProvider.call(agentSettings, p.id, { model: nextModelId }).catch(() => {});
-              }
-            }
+            if (seq !== modelSyncSeq) return;
+            await syncActiveLocalModelToSettings(aiSettingsModel, nextModelId);
           })
           .catch(() => {});
       });

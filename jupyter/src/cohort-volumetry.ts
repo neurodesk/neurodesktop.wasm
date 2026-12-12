@@ -69,7 +69,10 @@ export interface CohortVolumetrySubjectRow {
 export interface CohortVolumetryGroupRoiSummary {
   labelId: number;
   labelName: string;
+  /** Number of distinct participants contributing to this ROI. */
   subjectCount: number;
+  /** Total number of scans (including repeated runs/sessions) contributing to this ROI. */
+  scanCount: number;
   meanVolumeMm3: number;
   sdVolumeMm3: number;
   minVolumeMm3: number;
@@ -118,19 +121,37 @@ function checkAbort(signal?: AbortSignal): void {
   }
 }
 
-function isAtlasCandidatePath(relPath: string): boolean {
-  const lower = relPath.toLowerCase();
-  if (!isNiftiPath(lower)) return false;
-  return /(?:_dseg|_atlas|atlas|parcellation|aseg|aparc)/.test(lower);
+const NON_ATLAS_SCAN_SUFFIX_RE =
+  /_(?:t1w|t2w|flair|pd|pdw|bold|dwi|sbref|epi|mag|magnitude\d*|phase\d*|phasediff|fieldmap|angio|inplanet1|inplanet2|defacemask)\.nii(?:\.gz)?$/i;
+const ATLAS_BASENAME_TOKEN_RE =
+  /(?:^|[_\-.])(?:dseg|atlas|parcellation|parc|aseg|aparc|labels?|seg)(?:[_\-.]|\.nii)/i;
+
+function isSubjectScopedPath(relPath: string): boolean {
+  return /(?:^|\/)sub-[a-z0-9]+(?:\/|_)/i.test(relPath);
 }
 
-/** Discovers candidate atlas/parcellation NIfTI files under `root` (bounded BFS). */
+function isAtlasCandidatePath(relPath: string): boolean {
+  if (!isNiftiPath(relPath)) return false;
+  const base = (relPath.split("/").pop() ?? "").toLowerCase();
+  if (!base || NON_ATLAS_SCAN_SUFFIX_RE.test(base)) return false;
+  return ATLAS_BASENAME_TOKEN_RE.test(base);
+}
+
+/**
+ * Discovers candidate cohort-level atlas/parcellation NIfTI files under `root` (bounded BFS).
+ * Matches atlas tokens ONLY against the filename (never parent directory names) and excludes
+ * standard anatomical/functional scan suffixes and subject-scoped (`sub-*`) files by default
+ * so a cohort directory named `atlas-study/` or one participant's segmentation is never
+ * silently selected as the cohort-wide atlas.
+ */
 export async function discoverAtlasCandidates(
   listDir: (dir: string) => Promise<CohortFsEntry[]>,
   root: string,
   maxDepth = 3,
+  opts?: { includeSubjectScoped?: boolean },
 ): Promise<string[]> {
   const cleanRoot = normalizeRel(root);
+  const includeSubjectScoped = Boolean(opts?.includeSubjectScoped);
   const found: string[] = [];
   const queue: Array<{ dir: string; depth: number }> = [{ dir: cleanRoot, depth: 0 }];
   const visited = new Set<string>();
@@ -151,7 +172,7 @@ export async function discoverAtlasCandidates(
         if (depth < maxDepth && e.name !== "node_modules" && e.name !== ".git") {
           queue.push({ dir: rel, depth: depth + 1 });
         }
-      } else if (isAtlasCandidatePath(rel)) {
+      } else if (isAtlasCandidatePath(rel) && (includeSubjectScoped || !isSubjectScopedPath(rel))) {
         found.push(rel);
       }
     }
@@ -293,36 +314,55 @@ export async function runBatchAtlasVolumetry(
     opts.onProgress?.(i + 1, scanPaths.length, scanPath);
   }
 
-  // Group summary per labelId with population SD (ddof=0) & |z| > 2.5 outlier detection
+  // Group summary per labelId: collapse repeated runs/sessions per participant first so each
+  // distinct subject contributes 1 equal-weight observation to group mean, sample SD (ddof=1),
+  // and leave-one-out |z| > 2.5 outlier flags (which remain sensitive on small cohorts n >= 4).
   const byLabel = new Map<
     number,
-    { labelName: string; items: Array<{ subjectKey: string; volumeMm3: number; mean: number }> }
+    {
+      labelName: string;
+      scanCount: number;
+      bySubject: Map<string, { volSum: number; volCount: number; intSum: number; intCount: number }>;
+    }
   >();
   for (const r of rows) {
     if (r.status !== "ok" || r.labelId === undefined || r.volumeMm3 === undefined) continue;
     let bucket = byLabel.get(r.labelId);
     if (!bucket) {
-      bucket = { labelName: r.labelName || `Label_${r.labelId}`, items: [] };
+      bucket = { labelName: r.labelName || `Label_${r.labelId}`, scanCount: 0, bySubject: new Map() };
       byLabel.set(r.labelId, bucket);
     }
-    const subjectKey = r.session ? `${r.subject}_${r.session}` : r.subject;
-    bucket.items.push({
-      subjectKey,
-      volumeMm3: r.volumeMm3,
-      mean: r.mean ?? Number.NaN,
-    });
+    bucket.scanCount += 1;
+    let subAgg = bucket.bySubject.get(r.subject);
+    if (!subAgg) {
+      subAgg = { volSum: 0, volCount: 0, intSum: 0, intCount: 0 };
+      bucket.bySubject.set(r.subject, subAgg);
+    }
+    subAgg.volSum += r.volumeMm3;
+    subAgg.volCount += 1;
+    if (r.mean !== undefined && Number.isFinite(r.mean)) {
+      subAgg.intSum += r.mean;
+      subAgg.intCount += 1;
+    }
   }
 
   const groupSummary: CohortVolumetryGroupRoiSummary[] = [];
   for (const [labelId, bucket] of [...byLabel.entries()].sort((a, b) => a[0] - b[0])) {
-    const n = bucket.items.length;
+    const subjectItems = [...bucket.bySubject.entries()]
+      .sort((a, b) => a[0].localeCompare(b[0]))
+      .map(([subjectKey, agg]) => ({
+        subjectKey,
+        volumeMm3: agg.volSum / agg.volCount,
+        mean: agg.intCount > 0 ? agg.intSum / agg.intCount : Number.NaN,
+      }));
+    const n = subjectItems.length;
     if (n === 0) continue;
     let sumVol = 0;
     let minVol = Number.POSITIVE_INFINITY;
     let maxVol = Number.NEGATIVE_INFINITY;
     let sumInt = 0;
     let intCount = 0;
-    for (const it of bucket.items) {
+    for (const it of subjectItems) {
       sumVol += it.volumeMm3;
       if (it.volumeMm3 < minVol) minVol = it.volumeMm3;
       if (it.volumeMm3 > maxVol) maxVol = it.volumeMm3;
@@ -333,15 +373,28 @@ export async function runBatchAtlasVolumetry(
     }
     const meanVol = sumVol / n;
     let varSum = 0;
-    for (const it of bucket.items) {
+    for (const it of subjectItems) {
       const d = it.volumeMm3 - meanVol;
       varSum += d * d;
     }
-    const sdVol = Math.sqrt(varSum / n);
+    // Sample standard deviation (ddof=1) across distinct subjects
+    const sdVol = n > 1 ? Math.sqrt(varSum / (n - 1)) : 0;
     const outlierSubjects: string[] = [];
-    if (n >= 3 && sdVol > 0) {
-      for (const it of bucket.items) {
-        if (Math.abs(it.volumeMm3 - meanVol) / sdVol > VOLUMETRY_OUTLIER_Z_THRESHOLD) {
+    // Leave-one-out z-score requires n >= 4 (so the remaining n - 1 >= 3 subjects form a baseline).
+    if (n >= 4) {
+      for (let idx = 0; idx < n; idx++) {
+        const it = subjectItems[idx];
+        const otherN = n - 1;
+        const otherMean = (sumVol - it.volumeMm3) / otherN;
+        let otherVarSum = 0;
+        for (let j = 0; j < n; j++) {
+          if (j === idx) continue;
+          const d = subjectItems[j].volumeMm3 - otherMean;
+          otherVarSum += d * d;
+        }
+        const otherSd = Math.sqrt(otherVarSum / (otherN - 1));
+        const denom = otherSd > 0 ? otherSd : Math.abs(otherMean) * 0.05;
+        if (denom > 0 && Math.abs(it.volumeMm3 - otherMean) / denom > VOLUMETRY_OUTLIER_Z_THRESHOLD) {
           outlierSubjects.push(it.subjectKey);
         }
       }
@@ -350,6 +403,7 @@ export async function runBatchAtlasVolumetry(
       labelId,
       labelName: bucket.labelName,
       subjectCount: n,
+      scanCount: bucket.scanCount,
       meanVolumeMm3: meanVol,
       sdVolumeMm3: sdVol,
       minVolumeMm3: minVol,
@@ -528,7 +582,7 @@ export function buildCohortVolumetryNotebook(opts: {
         execution_count: null,
         outputs: [],
         source: [
-          "import csv, math, os\n",
+          "import csv, math, os, re\n",
           "from collections import defaultdict\n",
           "\n",
           `LONG_TSV = ${safeLong}\n`,
@@ -542,21 +596,43 @@ export function buildCohortVolumetryNotebook(opts: {
           "        if os.path.exists(cand): return cand\n",
           "    return p\n",
           "\n",
-          "with open(resolve_workspace_path(LONG_TSV), encoding='utf-8') as f:\n",
-          "    rows = list(csv.DictReader(f, delimiter='\\t'))\n",
+          "def unescape_spreadsheet_tsv(text):\n",
+          "    if not text: return ''\n",
+          "    if re.match(r\"^'+[=+\\-@]\", text):\n",
+          "        text = text[1:]\n",
+          "    return re.sub(r'\\\\([\\\\trn])', lambda m: {'t': '\\t', 'r': '\\r', 'n': '\\n', '\\\\': '\\\\'}[m.group(1)], text)\n",
           "\n",
-          "by_roi = defaultdict(list)\n",
+          "with open(resolve_workspace_path(LONG_TSV), encoding='utf-8', newline='') as f:\n",
+          "    rows = list(csv.DictReader(f, delimiter='\\t', quoting=csv.QUOTE_NONE))\n",
+          "\n",
+          "# Average repeated runs/sessions per participant before group statistics\n",
+          "by_roi_sub = defaultdict(lambda: defaultdict(list))\n",
+          "roi_names = {}\n",
           "for r in rows:\n",
           "    if r.get('status') == 'ok' and r.get('volume_mm3') not in ('', 'n/a', None):\n",
-          "        by_roi[(int(r['label_id']), r['label_name'])].append((r['subject'], float(r['volume_mm3'])))\n",
+          "        lid = int(r['label_id'])\n",
+          "        roi_names.setdefault(lid, unescape_spreadsheet_tsv(r.get('label_name', '')))\n",
+          "        sub = unescape_spreadsheet_tsv(r.get('subject', ''))\n",
+          "        by_roi_sub[lid][sub].append(float(r['volume_mm3']))\n",
           "\n",
-          "print(f'Loaded {len(rows)} row(s) across {len(by_roi)} ROI(s):')\n",
-          "for (lid, lname), vals in sorted(by_roi.items()):\n",
-          "    vols = [v for _, v in vals]\n",
-          "    mean = sum(vols) / len(vols)\n",
-          "    sd = math.sqrt(sum((v - mean) ** 2 for v in vols) / len(vols))\n",
-          "    outliers = [s for s, v in vals if sd > 0 and abs(v - mean) / sd > 2.5]\n",
-          "    print(f'  ROI {lid:>3d} ({lname}): n={len(vols)}, mean={mean:.1f} ± {sd:.1f} mm³, outliers={outliers}')\n",
+          "print(f'Loaded {len(rows)} row(s) across {len(by_roi_sub)} ROI(s):')\n",
+          "for lid, sub_map in sorted(by_roi_sub.items()):\n",
+          "    lname = roi_names.get(lid, f'Label_{lid}')\n",
+          "    items = [(s, sum(vs) / len(vs)) for s, vs in sorted(sub_map.items())]\n",
+          "    vols = [v for _, v in items]\n",
+          "    n = len(vols)\n",
+          "    mean = sum(vols) / n\n",
+          "    sd = math.sqrt(sum((v - mean) ** 2 for v in vols) / (n - 1)) if n > 1 else 0.0\n",
+          "    outliers = []\n",
+          "    if n >= 4:\n",
+          "        for i, (s, v) in enumerate(items):\n",
+          "            others = [ov for j, (_, ov) in enumerate(items) if j != i]\n",
+          "            om = sum(others) / len(others)\n",
+          "            osd = math.sqrt(sum((ov - om) ** 2 for ov in others) / (len(others) - 1))\n",
+          "            denom = osd if osd > 0 else abs(om) * 0.05\n",
+          "            if denom > 0 and abs(v - om) / denom > 2.5:\n",
+          "                outliers.append(s)\n",
+          "    print(f'  ROI {lid:>3d} ({lname}): n_subjects={n}, mean={mean:.1f} ± {sd:.1f} mm³, outliers={outliers}')\n",
         ],
       },
     ],

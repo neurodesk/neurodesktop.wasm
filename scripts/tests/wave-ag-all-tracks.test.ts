@@ -9,6 +9,7 @@ import { LocalMemoryFs } from "../../src/storage/memory-fs.ts";
 import {
   auditHostShellCache,
   auditLocalAiRuntimeCache,
+  auditStartupAssetGraph,
   cacheHostAppShells,
   cacheLocalAiRuntime,
   clearHostAppShellsCache,
@@ -16,23 +17,27 @@ import {
   inspectOfflineReadiness,
   LOCAL_AI_RUNTIME_FILES,
   parseHostPrecacheManifest,
+  resolveOfflineLaunchMode,
 } from "../../src/storage/offline-readiness.ts";
 import type { OpfsSummaryReader, StorageSummary } from "../../src/storage/storage-summary.ts";
 import { computeVolumeMathNiftiBytes } from "../../src/niivue/volume-math.ts";
 import { manifest as vscodeManifest } from "../../src/vscode/manifest.ts";
 import {
   BROWSER_LOCAL_MODELS,
+  BROWSER_LOCAL_PROVIDER_ID,
   formatLocalLlmStatusLabel,
   getActiveBrowserLocalModelId,
   getLocalModelMemoryWarning,
   setActiveBrowserLocalModelId,
   subscribeActiveBrowserLocalModel,
+  syncActiveLocalModelToSettings,
 } from "../../jupyter/src/ai-local-constants.ts";
 import { createNeurodeskAiTools } from "../../jupyter/src/ai-tools-core.ts";
 import { NEURODESK_AI_TOOL_SPECS } from "../../jupyter/src/ai-tool-specs.ts";
 import type { NeurodeskBridge } from "../../jupyter/src/bridge.ts";
 import {
   buildCohortVolumetryNotebook,
+  discoverAtlasCandidates,
   formatCohortVolumetryLongTsv,
   formatCohortVolumetryWideTsv,
   runBatchAtlasVolumetry,
@@ -607,4 +612,247 @@ print(json.dumps({
   assert.equal(pyOut.desktop_404_skip_true, false, "skip_vm=True must NEVER suppress desktop-boot.json 404");
   assert.equal(pyOut.desktop_404_skip_false, true);
   assert.equal(pyOut.explicit_port_false, false);
+});
+
+// ============================================================================
+// Round 2 Regressions (from Dual Code Review Round 1)
+// ============================================================================
+
+test("Wave AG Round 2: built host precache manifest covers 100% of default-boot startup graphs (Desktop, Containers, NiiVue, Jupyter)", async () => {
+  const distDir = resolve(process.cwd(), "dist");
+  const manifestRaw = JSON.parse(readFileSync(resolve(distDir, "app-precache-manifest.json"), "utf8"));
+  const manifest = parseHostPrecacheManifest(manifestRaw);
+  const byPath = new Map<string, string>();
+  for (const f of manifest.files) {
+    byPath.set(f.path, resolve(distDir, f.path));
+  }
+
+  for (const page of ["index.html", "containers.html", "niivue.html", "jupyter.html"]) {
+    const htmlPath = byPath.get(page);
+    assert.ok(htmlPath, `Manifest missing ${page}`);
+    const html = readFileSync(htmlPath, "utf8");
+    const pageUrl = `https://neurodesk.example/deploy/${page}`;
+    const mode = resolveOfflineLaunchMode(pageUrl);
+    const graph = await auditStartupAssetGraph(
+      html,
+      pageUrl,
+      async (assetUrl) => {
+        const u = new URL(assetUrl);
+        const rel = u.pathname.replace(/^\/deploy\//, "");
+        const disk = byPath.get(rel);
+        if (!disk) return undefined;
+        return /\.(?:mjs|js)$/i.test(rel) ? readFileSync(disk, "utf8") : "";
+      },
+      mode,
+    );
+    assert.ok(graph.required > 0, `Expected non-empty startup graph for ${page}`);
+    assert.deepEqual(
+      graph.missingUrls,
+      [],
+      `Default-boot startup graph for ${page} has assets missing from app-precache-manifest.json: ${graph.missingUrls.join(", ")}`,
+    );
+  }
+});
+
+test("Wave AG Round 2: syncActiveLocalModelToSettings updates IAISettingsModel local providers and ignores remote providers", async () => {
+  const providers = [
+    { id: "prov-local-1", provider: BROWSER_LOCAL_PROVIDER_ID, model: BROWSER_LOCAL_MODELS[0] },
+    { id: "prov-openai", provider: "openai", model: "gpt-4o" },
+  ];
+  const calls: Array<{ id: string; model: string }> = [];
+  const fakeSettingsModel = {
+    get providers() {
+      return providers;
+    },
+    async updateProvider(id: string, updates: { model: string }) {
+      const target = providers.find((p) => p.id === id);
+      if (target) target.model = updates.model;
+      calls.push({ id, model: updates.model });
+    },
+  };
+
+  const updated = await syncActiveLocalModelToSettings(fakeSettingsModel, BROWSER_LOCAL_MODELS[2]);
+  assert.equal(updated, 1);
+  assert.deepEqual(calls, [{ id: "prov-local-1", model: BROWSER_LOCAL_MODELS[2] }]);
+  assert.equal(providers[0].model, BROWSER_LOCAL_MODELS[2]);
+  assert.equal(providers[1].model, "gpt-4o");
+});
+
+test("Wave AG Round 2: atlas discovery ignores parent folder names, anatomical scans, and subject-scoped segmentations", async () => {
+  const tree: Record<string, Array<{ name: string; path: string; dir: boolean }>> = {
+    "atlas-study": [
+      { name: "sub-01", path: "atlas-study/sub-01", dir: true },
+      { name: "atlases", path: "atlas-study/atlases", dir: true },
+    ],
+    "atlas-study/sub-01": [
+      { name: "sub-01_T1w.nii.gz", path: "atlas-study/sub-01/sub-01_T1w.nii.gz", dir: false },
+      { name: "sub-01_atlas_T1w.nii.gz", path: "atlas-study/sub-01/sub-01_atlas_T1w.nii.gz", dir: false },
+      { name: "sub-01_dseg.nii.gz", path: "atlas-study/sub-01/sub-01_dseg.nii.gz", dir: false },
+    ],
+    "atlas-study/atlases": [
+      { name: "template_T1w.nii.gz", path: "atlas-study/atlases/template_T1w.nii.gz", dir: false },
+      { name: "mni_schaefer_dseg.nii.gz", path: "atlas-study/atlases/mni_schaefer_dseg.nii.gz", dir: false },
+    ],
+  };
+
+  const shared = await discoverAtlasCandidates(async (dir) => tree[dir] ?? [], "atlas-study");
+  assert.deepEqual(shared, ["atlas-study/atlases/mni_schaefer_dseg.nii.gz"]);
+
+  const withSubject = await discoverAtlasCandidates(async (dir) => tree[dir] ?? [], "atlas-study", 3, {
+    includeSubjectScoped: true,
+  });
+  assert.deepEqual(withSubject, [
+    "atlas-study/atlases/mni_schaefer_dseg.nii.gz",
+    "atlas-study/sub-01/sub-01_dseg.nii.gz",
+  ]);
+});
+
+test("Wave AG Round 2: cohort volumetry collapses repeated acquisitions per subject, detects n=4 outliers, and parses quoted TSV labels in Python", async () => {
+  const tree: Record<string, Array<{ name: string; path: string; dir: boolean }>> = {
+    cohort: [
+      { name: "sub-01", path: "cohort/sub-01", dir: true },
+      { name: "sub-02", path: "cohort/sub-02", dir: true },
+      { name: "sub-03", path: "cohort/sub-03", dir: true },
+      { name: "sub-04", path: "cohort/sub-04", dir: true },
+    ],
+    "cohort/sub-01": [
+      { name: "sub-01_run-01_T1w.nii.gz", path: "cohort/sub-01/sub-01_run-01_T1w.nii.gz", dir: false },
+      { name: "sub-01_run-02_T1w.nii.gz", path: "cohort/sub-01/sub-01_run-02_T1w.nii.gz", dir: false },
+    ],
+    "cohort/sub-02": [{ name: "sub-02_T1w.nii.gz", path: "cohort/sub-02/sub-02_T1w.nii.gz", dir: false }],
+    "cohort/sub-03": [{ name: "sub-03_T1w.nii.gz", path: "cohort/sub-03/sub-03_T1w.nii.gz", dir: false }],
+    "cohort/sub-04": [{ name: "sub-04_T1w.nii.gz", path: "cohort/sub-04/sub-04_T1w.nii.gz", dir: false }],
+  };
+  const volByScan: Record<string, number> = {
+    "cohort/sub-01/sub-01_run-01_T1w.nii.gz": 990,
+    "cohort/sub-01/sub-01_run-02_T1w.nii.gz": 1010, // sub-01 subject mean = 1000
+    "cohort/sub-02/sub-02_T1w.nii.gz": 1002,
+    "cohort/sub-03/sub-03_T1w.nii.gz": 998,
+    "cohort/sub-04/sub-04_T1w.nii.gz": 2500, // clear outlier even at n = 4!
+  };
+
+  const res = await runBatchAtlasVolumetry(
+    {
+      listDir: async (dir) => tree[dir] ?? [],
+      runAtlasVolumetry: async ({ volumePath, labelPath }) => ({
+        volumePath,
+        labelPath,
+        result: {
+          labelCount: 1,
+          totalLabeledVoxels: 100,
+          totalLabeledVolumeMl: volByScan[volumePath] / 1000,
+          voxelVolumeMm3: 8,
+          gridMatched: true,
+          usedWorldAffine: false,
+          truncated: false,
+          rows: [
+            {
+              labelId: 1,
+              name: '"Quoted"_ROI',
+              voxelCount: 100,
+              volumeMm3: volByScan[volumePath],
+              volumeMl: volByScan[volumePath] / 1000,
+              mean: 100,
+              std: 5,
+              median: 100,
+              min: 80,
+              max: 120,
+            },
+          ],
+        },
+      }),
+    },
+    { root: "cohort", atlasPath: "atlases/shared_dseg.nii.gz" },
+  );
+
+  assert.equal(res.groupSummary.length, 1);
+  assert.equal(res.groupSummary[0].subjectCount, 4, "Repeated runs for sub-01 must count as 1 distinct subject");
+  assert.equal(res.groupSummary[0].scanCount, 5);
+  assert.equal(res.groupSummary[0].meanVolumeMm3, (1000 + 1002 + 998 + 2500) / 4);
+  assert.deepEqual(res.groupSummary[0].outlierSubjects, ["sub-04"]);
+
+  // Execute the generated Python notebook code against the real long TSV with a quote-prefixed ROI label
+  const longTsv = formatCohortVolumetryLongTsv(res);
+  const nb = JSON.parse(
+    buildCohortVolumetryNotebook({
+      longTsvPath: "cohort_volumetry.tsv",
+      wideTsvPath: "cohort_volumetry_wide.tsv",
+      atlasPath: "atlases/shared_dseg.nii.gz",
+      scannedSubjects: res.scannedSubjects,
+      roiCount: 1,
+    }),
+  ) as { cells: Array<{ source: string[] }> };
+  const pyCode = nb.cells[1].source.join("");
+  const pyRunner = `
+import os, tempfile
+tsv = ${JSON.stringify(longTsv)}
+code = ${JSON.stringify(pyCode)}
+with tempfile.TemporaryDirectory() as d:
+    p = os.path.join(d, "cohort_volumetry.tsv")
+    with open(p, "w", encoding="utf-8") as f:
+        f.write(tsv)
+    os.chdir(d)
+    exec(compile(code, "<nb>", "exec"), {})
+`;
+  const stdout = execFileSync("python3", ["-c", pyRunner], { encoding: "utf8", timeout: 10_000 });
+  assert.ok(stdout.includes("Loaded 5 row(s) across 1 ROI(s):"), `Quoted label broke Python TSV parsing: ${stdout}`);
+  assert.ok(stdout.includes('("Quoted"_ROI): n_subjects=4'), `Expected unescaped label and n_subjects=4: ${stdout}`);
+  assert.ok(stdout.includes("outliers=['sub-04']"), `Expected sub-04 outlier in notebook output: ${stdout}`);
+});
+
+test("Wave AG Round 2: cacheLocalAiRuntime does not publish when aborted from the final onProgress callback", async () => {
+  const vendorDir = resolve(process.cwd(), "public", "jupyter", "vendor", "transformers");
+  const baseHref = "https://neurodesk.example/app/jupyter.html";
+  const { cs } = makeMemoryCacheStorage();
+  const realFetch = (async (input: RequestInfo | URL) => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+    const name = url.split("/").pop()!;
+    const raw = readFileSync(resolve(vendorDir, name));
+    return new Response(raw, {
+      status: 200,
+      headers: {
+        "Content-Type": name.endsWith(".wasm") ? "application/wasm" : "application/javascript",
+        "Content-Length": String(raw.byteLength),
+      },
+    });
+  }) as typeof fetch;
+
+  const ac = new AbortController();
+  await assert.rejects(
+    cacheLocalAiRuntime({
+      baseHref,
+      cacheStorage: cs,
+      fetchImpl: realFetch,
+      signal: ac.signal,
+      onProgress: (done, total) => {
+        if (done === total) ac.abort();
+      },
+    }),
+    (err: unknown) => err instanceof DOMException && err.name === "AbortError",
+  );
+  const audit = await auditLocalAiRuntimeCache(baseHref, cs);
+  assert.equal(audit.complete, false, "Aborted runtime cache must NOT publish a verified generation");
+});
+
+test("Wave AG Round 2: neurodesk_volume_math rejects non-numeric string thresholds instead of silently dropping them", async () => {
+  let called = false;
+  const fakeBridge = {
+    runVolumeMath: async () => {
+      called = true;
+      throw new Error("should not be reached");
+    },
+  } as unknown as NeurodeskBridge;
+  const tools = createNeurodeskAiTools({
+    getBridge: () => fakeBridge,
+    executeCommand: async () => ({}),
+  });
+  const mathTool = tools.find((t) => t.name === "neurodesk_volume_math")!;
+  const res = (await mathTool.tool.execute({
+    op: "binarize",
+    inputPath: "t1.nii.gz",
+    minThreshold: "100",
+  })) as { success: boolean; error?: string };
+  assert.equal(res.success, false);
+  assert.match(res.error ?? "", /minThreshold must be a finite number/i);
+  assert.equal(called, false);
 });

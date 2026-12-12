@@ -116,9 +116,21 @@ def test_44_wave_ag_math_ui_cohort_volumetry_local_ai_host_offline(smoke: SmokeS
         nv.locator('[data-testid="nv-math-op"]').select_option("binarize")
         nv.locator('[data-testid="nv-math-min"]').fill("100")
         nv.locator('[data-testid="nv-math-run"]').click()
-        nv.locator('[data-testid="nv-math-result"]', has_text="binarize").wait_for(state="visible", timeout=20000)
+        # Wait for the COMPLETED saved summary ("→ /data/..."), not the in-progress "Running binarize…" text.
+        nv.locator('[data-testid="nv-math-result"]', has_text="→ /data/").wait_for(state="visible", timeout=20000)
         math_summary = nv.locator('[data-testid="nv-math-result"]').text_content() or ""
         assert "35 vox" in math_summary and "int16" in math_summary, f"Unexpected Volume Math summary: {math_summary!r}"
+        # Verify the saved output artifact exists in /data and was attached as a NiiVue preview overlay.
+        saved_rel = math_summary.split("→ /data/", 1)[1].split(" ", 1)[0].strip()
+        saved_len = page.evaluate(
+            "(p) => window.__neurodesk.read(p).then((b) => b ? b.byteLength : 0)",
+            saved_rel,
+        )
+        assert saved_len > 100, f"Expected saved volume math NIfTI at /data/{saved_rel}, got {saved_len} bytes"
+        nv_state = nv.evaluate("() => window.ndViewer.state()")
+        assert (nv_state.get("volumes") or 0) >= 2, (
+            f"Expected saved volume math output {saved_rel} to attach as preview overlay (volumes>=2): {nv_state!r}"
+        )
 
         # Track 1B: Open Cohort Workbench -> select ag_bids -> run Batch Atlas Volumetry -> export TSV + Stats Notebook
         lab.locator("#jp-top-panel").first.click()
@@ -207,12 +219,24 @@ def test_44_wave_ag_math_ui_cohort_volumetry_local_ai_host_offline(smoke: SmokeS
     off_server = _ThreadedServer(("127.0.0.1", 0), functools.partial(_QuietHandler, directory=str(dist_dir)))
     off_port = off_server.server_address[1]
     threading.Thread(target=off_server.serve_forever, daemon=True).start()
-    ctx_off = wire_aux_context(smoke, viewport={"width": 1280, "height": 800})
+    # Use a standalone context (not `wire_aux_context`) because the default non-`noboot`
+    # offline boot of `containers.html` intentionally initializes `ContainerRuntime` from the
+    # verified host precache and attempts CVMFS probes (which are expected to fail offline);
+    # instead we explicitly assert ZERO `pageerror`s and ZERO failed same-origin requests!
+    ctx_off = smoke.browser.new_context(viewport={"width": 1280, "height": 800})
     server_stopped = False
     try:
         page_c = ctx_off.new_page()
         off_errors: list[str] = []
+        off_origin_failures: list[str] = []
+        off_origin = f"http://127.0.0.1:{off_port}/"
         page_c.on("pageerror", lambda exc: off_errors.append(str(exc)))
+        page_c.on(
+            "requestfailed",
+            lambda req: off_origin_failures.append(f"{req.url} ({req.failure})")
+            if req.url.startswith(off_origin)
+            else None,
+        )
         page_c.goto(f"http://127.0.0.1:{off_port}/containers.html?noboot=1", wait_until="domcontentloaded", timeout=30000)
         page_c.wait_for_function(
             "() => Boolean(navigator.serviceWorker && navigator.serviceWorker.controller)",
@@ -240,11 +264,29 @@ def test_44_wave_ag_math_ui_cohort_volumetry_local_ai_host_offline(smoke: SmokeS
         server_stopped = True
         ctx_off.set_offline(True)
         off_errors.clear()
+        off_origin_failures.clear()
 
         page_c.reload(wait_until="domcontentloaded", timeout=30000)
         page_c.wait_for_function("() => window.crossOriginIsolated === true", timeout=20000)
         page_c.locator("#storage-menu > summary").wait_for(state="visible", timeout=20000)
-        assert not off_errors, f"Unexpected pageerror(s) during air-gapped containers.html reload: {off_errors}"
+        assert not off_errors, f"Unexpected pageerror(s) during air-gapped containers.html?noboot=1 reload: {off_errors}"
+        assert not off_origin_failures, (
+            f"Same-origin request(s) failed during air-gapped containers.html?noboot=1 reload: {off_origin_failures}"
+        )
+
+        # Also verify DEFAULT (non-noboot) containers.html loads its dynamic startup modules
+        # (`runtime-boot-*`, `form-*`, `sql-wasm-*`, `unkernel-*.wasm`) strictly from the verified
+        # `neurodesk-host-shell-gen-*` cache while completely offline with zero module-load failures!
+        page_c.goto(f"http://127.0.0.1:{off_port}/containers.html", wait_until="domcontentloaded", timeout=30000)
+        page_c.wait_for_function("() => window.crossOriginIsolated === true", timeout=20000)
+        page_c.locator("#storage-menu > summary").wait_for(state="visible", timeout=20000)
+        # Wait for containers-boot's prewarmRuntime (`import("./runtime-boot.ts"), import("./form.ts")`)
+        # and SQLite WASM initialization to resolve from CacheStorage while offline.
+        page_c.wait_for_timeout(2000)
+        assert not off_errors, f"Unexpected pageerror(s) during air-gapped default containers.html boot: {off_errors}"
+        assert not off_origin_failures, (
+            f"Same-origin startup asset(s) failed during air-gapped default containers.html boot: {off_origin_failures}"
+        )
     finally:
         close_context_safely(ctx_off)
         if not server_stopped:

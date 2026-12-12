@@ -566,8 +566,16 @@ async function runStagedManifestPrecache(
         }),
       );
 
+      if (internalAc.signal.aborted) {
+        throw firstError ?? new DOMException(`${cfg.label} precache aborted.`, "AbortError");
+      }
+
       if (!(await cs.has(genCacheName)) || !(await genCache.match(manifestUrl))) {
         throw new Error(`Staged ${cfg.label} precache generation was removed before publication.`);
+      }
+
+      if (internalAc.signal.aborted) {
+        throw firstError ?? new DOMException(`${cfg.label} precache aborted.`, "AbortError");
       }
 
       await publishGenerationAndCleanup({
@@ -949,8 +957,16 @@ export async function cacheLocalAiRuntime(opts?: {
         opts?.onProgress?.(done, total, file.name);
       }
 
+      if (opts?.signal?.aborted) {
+        throw new DOMException("Local AI runtime precache aborted.", "AbortError");
+      }
+
       if (!(await cs.has(genCacheName))) {
         throw new Error("Staged Local AI runtime generation was removed before publication.");
+      }
+
+      if (opts?.signal?.aborted) {
+        throw new DOMException("Local AI runtime precache aborted.", "AbortError");
       }
 
       await publishGenerationAndCleanup({

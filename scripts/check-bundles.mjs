@@ -728,6 +728,19 @@ for (const reqPath of requiredHostBootFiles) {
     process.exit(1);
   }
 }
+const requiredHostStartupPatterns = [
+  { label: "sql-wasm-*.wasm", re: /^assets\/sql-wasm-[^/]+\.wasm$/ },
+  { label: "unkernel.wasm-*.gz", re: /^assets\/unkernel\.wasm-[^/]+\.gz$/ },
+  { label: "unkernel-*.wasm", re: /^assets\/unkernel-[^/]+\.wasm$/ },
+  { label: "runtime-boot-*.js", re: /^assets\/runtime-boot-[^/]+\.js$/ },
+  { label: "form-*.js", re: /^assets\/form-[^/]+\.js$/ },
+];
+for (const pat of requiredHostStartupPatterns) {
+  if (![...hostManifestPaths].some((p) => pat.re.test(p))) {
+    console.error(`Host precache manifest missing required default-boot startup asset matching ${pat.label}`);
+    process.exit(1);
+  }
+}
 if (computedHostBytes !== hostPrecache.totalBytes) {
   console.error(`Host precache totalBytes mismatch: manifest=${hostPrecache.totalBytes}, sum=${computedHostBytes}`);
   process.exit(1);

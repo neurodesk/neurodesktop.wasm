@@ -340,3 +340,33 @@ export function notifyLocalPrivacyQuotaCleared(): void {
     }
   }
 }
+
+export interface LocalModelSettingsModelLike {
+  readonly providers?: ReadonlyArray<{ id?: string; provider?: string; model?: string }>;
+  readonly config?: { providers?: ReadonlyArray<{ id?: string; provider?: string; model?: string }> };
+  updateProvider?: (id: string, updates: { model: string }) => Promise<void>;
+}
+
+/**
+ * Syncs an active browser-local model switch into Jupyternaut's `IAISettingsModel`
+ * so configured `neurodesk-local` chat providers immediately rebuild with the new model.
+ */
+export async function syncActiveLocalModelToSettings(
+  settingsModel: LocalModelSettingsModelLike | null | undefined,
+  nextModelId: string,
+): Promise<number> {
+  if (!settingsModel || typeof settingsModel.updateProvider !== "function") return 0;
+  const list = Array.isArray(settingsModel.providers)
+    ? settingsModel.providers
+    : Array.isArray(settingsModel.config?.providers)
+      ? settingsModel.config.providers
+      : [];
+  let updated = 0;
+  for (const p of list) {
+    if (p?.provider === BROWSER_LOCAL_PROVIDER_ID && p.id && p.model !== nextModelId) {
+      await settingsModel.updateProvider(p.id, { model: nextModelId });
+      updated += 1;
+    }
+  }
+  return updated;
+}

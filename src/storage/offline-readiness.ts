@@ -646,6 +646,10 @@ async function defaultInspectOfflineCaches(expectedPyodideVersion: string): Prom
   let jupyterShellDeployedVersion: string | undefined;
   let pyodideCoreComplete = false;
 
+  let hostShellComplete = false;
+  let hostShellCachedFiles = 0;
+  let hostShellManifestFiles = 0;
+
   if (typeof caches === "undefined") {
     return {
       shellHtmlPaths,
@@ -660,24 +664,55 @@ async function defaultInspectOfflineCaches(expectedPyodideVersion: string): Prom
   try {
     let cachedHtmlResp: Response | undefined;
     const currentHref = typeof location !== "undefined" ? `${location.origin}${location.pathname}` : undefined;
+    const fullPageUrl = typeof location !== "undefined" ? location.href : currentHref;
+    const shellPathSet = new Set<string>();
+
+    // Prefer an active verified Host App Shell generation (`neurodesk-host-shell-gen-*`),
+    // matching `public/isolation.js` lookup precedence. Pages outside the host precache
+    // manifest (such as `vscode.html` / `niimath.html`) are NOT present in `activeHostCache`
+    // and therefore fall back honestly to `neurodesk-shell-v1` + `neurodesk-vite-assets-v1`.
+    let activeHostCache: Cache | null = null;
+    if (fullPageUrl) {
+      const hostAudit = await auditHostShellCache(fullPageUrl);
+      hostShellComplete = hostAudit.complete;
+      hostShellCachedFiles = hostAudit.cachedFiles;
+      hostShellManifestFiles = hostAudit.manifestFiles;
+      if (hostAudit.complete && hostAudit.activeCacheName && (await caches.has(hostAudit.activeCacheName))) {
+        activeHostCache = await caches.open(hostAudit.activeCacheName);
+        const hostKeys = await activeHostCache.keys();
+        for (const req of hostKeys) {
+          try {
+            const p = new URL(req.url).pathname;
+            if (p.endsWith(".html")) shellPathSet.add(p);
+          } catch {}
+        }
+        if (currentHref) {
+          cachedHtmlResp =
+            (await activeHostCache.match(currentHref)) ||
+            (currentHref.endsWith("/") ? await activeHostCache.match(`${currentHref}index.html`) : undefined);
+          currentShellCached = Boolean(cachedHtmlResp);
+        }
+      }
+    }
+
     if (await caches.has(SHELL_CACHE_NAME)) {
       const shellCache = await caches.open(SHELL_CACHE_NAME);
       const keys = await shellCache.keys();
       for (const req of keys) {
         try {
           const p = new URL(req.url).pathname;
-          if (!/\.(?:svg|png)$/i.test(p)) shellHtmlPaths.push(p);
+          if (!/\.(?:svg|png)$/i.test(p)) shellPathSet.add(p);
         } catch {}
       }
-      if (currentHref) {
+      if (!cachedHtmlResp && currentHref) {
         cachedHtmlResp =
           (await shellCache.match(currentHref)) ||
           (currentHref.endsWith("/") ? await shellCache.match(`${currentHref}index.html`) : undefined);
         currentShellCached = Boolean(cachedHtmlResp);
       }
     }
+    shellHtmlPaths.push(...shellPathSet);
 
-    const fullPageUrl = typeof location !== "undefined" ? location.href : currentHref;
     let containersSkipBoot = false;
     try {
       containersSkipBoot = typeof sessionStorage !== "undefined" && sessionStorage.getItem("neurodesk.noboot") === "1";
@@ -693,8 +728,9 @@ async function defaultInspectOfflineCaches(expectedPyodideVersion: string): Prom
         html,
         fullPageUrl,
         async (assetUrl) => {
-          if (!assetCache) return undefined;
-          const resp = await assetCache.match(assetUrl);
+          const resp =
+            (activeHostCache ? await activeHostCache.match(assetUrl) : undefined) ||
+            (assetCache ? await assetCache.match(assetUrl) : undefined);
           if (!resp) return undefined;
           return /\.(?:mjs|js)$/i.test(new URL(assetUrl).pathname) ? resp.clone().text() : "";
         },
@@ -765,9 +801,6 @@ async function defaultInspectOfflineCaches(expectedPyodideVersion: string): Prom
   let localAiCacheError: string | undefined;
   let localAiRuntimeCached = false;
   let localAiRuntimeBytes = 0;
-  let hostShellComplete = false;
-  let hostShellCachedFiles = 0;
-  let hostShellManifestFiles = 0;
   try {
     const allowed = new Set(LOCAL_AI_CACHE_NAMES);
     const names = await caches.keys();
@@ -797,17 +830,6 @@ async function defaultInspectOfflineCaches(expectedPyodideVersion: string): Prom
       const rtAudit = await auditLocalAiRuntimeCache(fullPageHref);
       localAiRuntimeCached = rtAudit.complete;
       localAiRuntimeBytes = rtAudit.totalBytes;
-      const hostAudit = await auditHostShellCache(fullPageHref);
-      hostShellComplete = hostAudit.complete;
-      hostShellCachedFiles = hostAudit.cachedFiles;
-      hostShellManifestFiles = hostAudit.manifestFiles;
-      if (hostAudit.complete && !currentShellCached) {
-        currentShellCached = true;
-      }
-      if (hostAudit.complete && requiredShellAssets === 0) {
-        requiredShellAssets = hostAudit.manifestFiles;
-        cachedRequiredShellAssets = hostAudit.cachedFiles;
-      }
     }
   } catch (err) {
     localAiCacheError = err instanceof Error ? err.message : String(err);

@@ -207,6 +207,15 @@ export function createImagingQuantAiTools(
               }
               outRel = clean;
             }
+            if (args?.minThreshold !== undefined && (typeof args.minThreshold !== "number" || !Number.isFinite(args.minThreshold))) {
+              return { success: false, error: "minThreshold must be a finite number." };
+            }
+            if (args?.maxThreshold !== undefined && (typeof args.maxThreshold !== "number" || !Number.isFinite(args.maxThreshold))) {
+              return { success: false, error: "maxThreshold must be a finite number." };
+            }
+            if (args?.radius !== undefined && (typeof args.radius !== "number" || !Number.isFinite(args.radius))) {
+              return { success: false, error: "radius must be a finite integer between 1 and 5." };
+            }
             const bridge = resolveBridge();
             if (!bridge.runVolumeMath) {
               return { success: false, error: "Host bridge does not expose Zero-VM volume math." };
@@ -217,8 +226,8 @@ export function createImagingQuantAiTools(
               secondPath: secondRel,
               outputPath: outRel,
               radius: typeof args?.radius === "number" ? clampInt(args.radius, 1, 1, 5) : undefined,
-              minThreshold: typeof args?.minThreshold === "number" && Number.isFinite(args.minThreshold) ? args.minThreshold : undefined,
-              maxThreshold: typeof args?.maxThreshold === "number" && Number.isFinite(args.maxThreshold) ? args.maxThreshold : undefined,
+              minThreshold: typeof args?.minThreshold === "number" ? args.minThreshold : undefined,
+              maxThreshold: typeof args?.maxThreshold === "number" ? args.maxThreshold : undefined,
               maskNonZero: typeof args?.maskNonZero === "boolean" ? args.maskNonZero : undefined,
               signal: options?.abortSignal,
             });

@@ -12,12 +12,56 @@ const REQUIRED_HOST_BOOT_FILES = [
 
 const HTML_ASSET_RE =
   /<(?:script\b[^>]*\bsrc|link\b[^>]*\bhref)\s*=\s*["']([^"']+)["']/gi;
-// Direct boot-chunk dynamic import() inside shell entrypoints
+// Direct boot-chunk dynamic import() inside shell entrypoints and startup boot chunks
 const DYNAMIC_IMPORT_RE =
-  /import\(\s*["'`](\.\.?\/[^"'`]+\.(?:js|mjs|css|wasm))["'`]\s*\)/g;
+  /\bimport\s*\(\s*["'`](\.\.?\/[^"'`]+\.(?:js|mjs|css|wasm))["'`]\s*\)/g;
+// Match both `./foo.wasm` and bare relative `foo.wasm` / `unkernel.wasm-<hash>.gz`
 const NEW_URL_ASSET_RE =
-  /new\s+URL\(\s*["'`](\.\.?\/[^"'`]+\.(?:js|mjs|css|wasm|wasm\.gz|svg|png))["'`]\s*,\s*import\.meta\.url\s*\)/g;
-const MAX_SINGLE_ASSET_BYTES = 2 * 1024 * 1024; // Exclude multi-MB lazy runtime/monaco chunks from lightweight host shell precache
+  /\bnew\s+URL\s*\(\s*["'`]([^"'`]+(?:\.(?:js|mjs|css|wasm|svg|png)|\.wasm-[A-Za-z0-9_-]+\.gz)(?:[?#][^"'`]*)?)["'`]\s*,\s*import\.meta\.url\s*\)/g;
+const MAP_DEPS_RE = /__vite__mapDeps[\s\S]{0,120}?\[([^\]]+)\]/g;
+const MAX_SINGLE_ASSET_BYTES = 20 * 1024 * 1024; // Include unkernel.wasm (~13 MiB) & sql-wasm (~673 KiB) while excluding workbench-main
+
+function isBootWasmOwner(basename) {
+  return (
+    basename.startsWith("sql-wasm-") ||
+    basename === "sql-wasm.js" ||
+    basename.startsWith("boot-") ||
+    basename === "boot.js" ||
+    basename.startsWith("desktop-boot-") ||
+    basename === "desktop-boot.js" ||
+    basename.startsWith("runtime-boot-") ||
+    basename === "runtime-boot.js"
+  );
+}
+
+function requiredDynamicPrefixesForChunk(basename, isHtmlEntry) {
+  if (isHtmlEntry) return ["*"];
+  if (basename.startsWith("desktop-boot-") || basename === "desktop-boot.js") {
+    return ["sql-wasm-browser-", "sql-wasm-"];
+  }
+  if (basename.startsWith("containers-boot-") || basename === "containers-boot.js") {
+    return ["runtime-boot-", "form-"];
+  }
+  return [];
+}
+
+function matchesPrefixList(relPath, prefixes) {
+  if (prefixes.length === 0) return false;
+  const base = pathPosix.basename(relPath);
+  if (prefixes.includes("*")) {
+    // Never pull loopback-only E2E hooks or VS Code workbench chunks into the host shell precache.
+    return (
+      !base.startsWith("e2e-hooks-") &&
+      !base.startsWith("desktop-e2e-hooks-") &&
+      !base.includes("workbench-main")
+    );
+  }
+  return prefixes.some(
+    (prefix) =>
+      base.startsWith(prefix) ||
+      (prefix.endsWith("-") && base === `${prefix.slice(0, -1)}.js`),
+  );
+}
 
 function normalizeRelAsset(fromRel, ref) {
   if (!ref || ref.startsWith("http:") || ref.startsWith("https:") || ref.startsWith("data:") || ref.startsWith("/")) {
@@ -34,13 +78,15 @@ function normalizeRelAsset(fromRel, ref) {
 /**
  * Generates `dist/app-precache-manifest.json` covering the core host app shells
  * (`index.html`, `containers.html`, `niivue.html`, `jupyter.html`), brand icons,
- * and every transitive Vite JS/CSS/WASM asset reachable from those 4 shells.
+ * and every transitive startup JS/CSS/WASM asset required by `auditStartupAssetGraph`
+ * so default Desktop, Containers, NiiVue, and JupyterLite launches boot offline.
  */
 export function buildHostPrecacheManifest(distDir) {
   const included = new Set();
+  const seenHtmlEntry = new Set();
   const queue = [];
 
-  const enqueue = (rel, { allowDynamic = false } = {}) => {
+  const enqueue = (rel, { isHtmlEntry = false } = {}) => {
     if (!rel) return;
     // Never pull `jupyter/` (covered by `/jupyter/precache-manifest.json`) or `images/` (multi-hundred-MB rootfs)
     if (rel.startsWith("jupyter/") || rel.startsWith("images/")) return;
@@ -49,13 +95,20 @@ export function buildHostPrecacheManifest(distDir) {
     if (!existsSync(abs)) return;
     const st = statSync(abs);
     if (!st.isFile() || st.size > MAX_SINGLE_ASSET_BYTES) return;
-    if (included.has(rel)) return;
+    if (included.has(rel)) {
+      if (isHtmlEntry && !seenHtmlEntry.has(rel)) {
+        seenHtmlEntry.add(rel);
+        queue.push({ rel, isHtmlEntry: true });
+      }
+      return;
+    }
     included.add(rel);
-    queue.push({ rel, allowDynamic });
+    if (isHtmlEntry) seenHtmlEntry.add(rel);
+    queue.push({ rel, isHtmlEntry });
   };
 
   for (const html of REQUIRED_HOST_BOOT_FILES) {
-    enqueue(html, { allowDynamic: true });
+    enqueue(html, { isHtmlEntry: true });
   }
   const brandDir = resolve(distDir, "brand");
   if (existsSync(brandDir)) {
@@ -65,33 +118,50 @@ export function buildHostPrecacheManifest(distDir) {
   }
 
   while (queue.length > 0) {
-    const { rel, allowDynamic } = queue.shift();
+    const { rel, isHtmlEntry } = queue.shift();
     const abs = resolve(distDir, rel);
     if (rel.endsWith(".html")) {
       const html = readFileSync(abs, "utf8");
       for (const m of html.matchAll(HTML_ASSET_RE)) {
         const next = normalizeRelAsset(rel, m[1]);
         if (next && (next.startsWith("assets/") || next.startsWith("brand/"))) {
-          enqueue(next, { allowDynamic: true });
+          enqueue(next, { isHtmlEntry: true });
         }
       }
     } else if (rel.endsWith(".js") || rel.endsWith(".mjs")) {
       const code = readFileSync(abs, "utf8");
+      const base = pathPosix.basename(rel);
       for (const spec of extractStaticRelativeImports(code)) {
         const next = normalizeRelAsset(rel, spec);
-        if (next && next.startsWith("assets/")) enqueue(next, { allowDynamic: false });
+        if (next && next.startsWith("assets/")) enqueue(next, { isHtmlEntry: false });
       }
-      if (allowDynamic) {
-        // Follow direct boot-chunk dynamic imports from the 4 shell entry JS files
-        // (`containers-boot`, `desktop-boot`, `host-main`, etc.) without pulling all lazy tools.
+      const dynPrefixes = requiredDynamicPrefixesForChunk(base, isHtmlEntry);
+      if (dynPrefixes.length > 0) {
         for (const m of code.matchAll(DYNAMIC_IMPORT_RE)) {
           const next = normalizeRelAsset(rel, m[1]);
-          if (next && next.startsWith("assets/")) enqueue(next, { allowDynamic: false });
+          if (next && next.startsWith("assets/") && matchesPrefixList(next, dynPrefixes)) {
+            enqueue(next, { isHtmlEntry: false });
+          }
+        }
+        for (const m of code.matchAll(MAP_DEPS_RE)) {
+          for (const sm of m[1].matchAll(/["'`]([^"'`]+)["'`]/g)) {
+            const rawRef = sm[1];
+            const next = rawRef.startsWith("assets/")
+              ? normalizeRelAsset("index.html", rawRef)
+              : normalizeRelAsset(rel, rawRef);
+            if (next && next.startsWith("assets/") && (next.endsWith(".css") || matchesPrefixList(next, dynPrefixes))) {
+              enqueue(next, { isHtmlEntry: false });
+            }
+          }
         }
       }
-      for (const m of code.matchAll(NEW_URL_ASSET_RE)) {
-        const next = normalizeRelAsset(rel, m[1]);
-        if (next && (next.startsWith("assets/") || next.startsWith("brand/"))) enqueue(next, { allowDynamic: false });
+      if (isBootWasmOwner(base)) {
+        for (const m of code.matchAll(NEW_URL_ASSET_RE)) {
+          const next = normalizeRelAsset(rel, m[1]);
+          if (next && (next.startsWith("assets/") || next.startsWith("brand/"))) {
+            enqueue(next, { isHtmlEntry: false });
+          }
+        }
       }
     }
   }

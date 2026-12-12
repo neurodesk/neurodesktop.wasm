@@ -625,9 +625,9 @@ export async function showVsCodeOfflineReadiness(deps: VsCodeStorageCommandDeps)
         action: "prepare",
       },
       {
-        label: "$(archive) Cache Host App Shells for Offline",
-        description: report.hostShellComplete ? "Verified" : "Air-gapped host shells",
-        detail: "Precaches Desktop, Containers, NiiVue, and JupyterLite loader HTML + Vite/brand assets with SHA-256 verification.",
+        label: "$(archive) Cache Core Host Shells for Offline",
+        description: report.hostShellComplete ? "Desktop/Containers/NiiVue/Jupyter verified" : "Core host shells",
+        detail: "Precaches Desktop, Containers, NiiVue, and JupyterLite loader HTML + startup JS/WASM/brand assets with SHA-256 verification (excludes VS Code's ~17 MiB workbench bundle).",
         action: "cache-host",
       },
       {
@@ -781,6 +781,11 @@ export async function runVsCodeAtlasVolumetry(deps: VsCodeStorageCommandDeps): P
     const dir = slash >= 0 ? base.slice(0, slash) : "derivatives";
     const stem = (slash >= 0 ? base.slice(slash + 1) : base).replace(/\.nii(\.gz)?$/i, "") || "volume";
     const destPath = await workspace.unique(dir || "derivatives", `${stem}_volumetry.tsv`);
+    if (opfs.isReadOnly()) {
+      throw new Error(
+        "This tab became read-only while computing volumetry — reload to acquire the /data OPFS write lock before saving.",
+      );
+    }
     if (workspace.mountedRootFor?.(destPath) || workspace.isReadOnly(destPath)) {
       throw new Error(`Refusing to write volumetry TSV into mounted folder: /data/${destPath}`);
     }
@@ -889,6 +894,11 @@ export async function runVsCodeVolumeMath(deps: VsCodeStorageCommandDeps): Promi
     const stem = (slash >= 0 ? base.slice(slash + 1) : base).replace(/\.nii(\.gz)?$/i, "") || "volume";
     const ext = computed.gzipped ? ".nii.gz" : ".nii";
     const destPath = await workspace.unique(dir || "derivatives", `${stem}_${op}${ext}`);
+    if (opfs.isReadOnly()) {
+      throw new Error(
+        "This tab became read-only while computing volume math — reload to acquire the /data OPFS write lock before saving.",
+      );
+    }
     if (workspace.mountedRootFor?.(destPath) || workspace.isReadOnly(destPath)) {
       throw new Error(`Refusing to write volume math output into mounted folder: /data/${destPath}`);
     }

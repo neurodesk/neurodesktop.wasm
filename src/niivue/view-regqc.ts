@@ -293,7 +293,7 @@ export interface RegQcSectionDeps {
   state: NiivueViewState;
   addOverlay: (
     layer: NiivueLayerSpec,
-    opts?: { preserveSelectedLayer?: boolean; expectedBackgroundId?: string },
+    opts?: { preserveSelectedLayer?: boolean; expectedBackgroundId?: string; shouldAbort?: () => boolean },
   ) => Promise<boolean>;
   emitStateChange: () => void;
 }

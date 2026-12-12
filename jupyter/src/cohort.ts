@@ -998,15 +998,23 @@ export class CohortWorkbenchWidget extends Widget {
     let atlasPath = this._atlasInput.value.trim().replace(/^\/+/, "");
     if (!atlasPath) {
       const discovered = await discoverAtlasCandidates((dir) => bridge.list(dir), root);
-      if (discovered.length > 0) {
+      if (discovered.length === 1) {
         atlasPath = discovered[0];
         this._atlasInput.value = atlasPath;
+      } else if (discovered.length > 1) {
+        const preview = discovered.slice(0, 5).map((p) => `/data/${p}`).join(", ");
+        this._statusEl.textContent = `Multiple shared atlases found (${discovered.length}): enter one explicitly.`;
+        void showErrorMessage(
+          "Multiple Atlases Found",
+          `Found ${discovered.length} candidate shared atlas files (${preview}${discovered.length > 5 ? ", …" : ""}). Enter the intended atlas path explicitly before running batch volumetry.`,
+        );
+        return;
       }
     }
     if (!atlasPath) {
       void showErrorMessage(
         "Atlas Required",
-        "Enter or place a label atlas (.nii / .nii.gz, e.g. *_dseg.nii.gz) under /data first.",
+        "Enter or place a shared label atlas (.nii / .nii.gz, e.g. atlases/my_atlas_dseg.nii.gz) under /data first.",
       );
       return;
     }
@@ -1092,10 +1100,12 @@ export class CohortWorkbenchWidget extends Widget {
     const tbody = document.createElement("tbody");
     for (const g of res.groupSummary) {
       const tr = document.createElement("tr");
+      const countCell =
+        g.scanCount !== g.subjectCount ? `${g.subjectCount} (${g.scanCount} scans)` : String(g.subjectCount);
       const cells = [
         String(g.labelId),
         g.labelName,
-        String(g.subjectCount),
+        countCell,
         g.meanVolumeMm3.toFixed(1),
         g.sdVolumeMm3.toFixed(1),
         `${g.minVolumeMm3.toFixed(1)} – ${g.maxVolumeMm3.toFixed(1)}`,

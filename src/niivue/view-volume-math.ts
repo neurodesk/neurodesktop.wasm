@@ -9,7 +9,7 @@
 import type { Niivue } from "@niivue/niivue";
 import { scalingParams, type NiiVueVolumeLike } from "./analysis.ts";
 import type { NiivueHostIO } from "./host-io.ts";
-import { encodeNifti1Float32Volume } from "./nifti1-io.ts";
+import { encodeNifti1Float32Volume, gunzipNiftiIfNeeded } from "./nifti1-io.ts";
 import { backgroundFrame4D, showBanner, type NiivueDomRefs, type NiivueViewState } from "./view-context.ts";
 import type { NiivueLayerSpec, VolumeMathRunResult } from "./view-types.ts";
 export type { VolumeMathRunResult };
@@ -28,7 +28,7 @@ export interface VolumeMathSectionDeps {
   targetOverlayIndex: () => number;
   addOverlay: (
     layer: NiivueLayerSpec,
-    opts?: { preserveSelectedLayer?: boolean; expectedBackgroundId?: string },
+    opts?: { preserveSelectedLayer?: boolean; expectedBackgroundId?: string; shouldAbort?: () => boolean },
   ) => Promise<boolean>;
   emitStateChange: () => void;
 }
@@ -133,7 +133,7 @@ export function createVolumeMathSection(deps: VolumeMathSectionDeps) {
 
   let activeAbort: AbortController | undefined;
   let runSeq = 0;
-  let addingOwnOverlay = false;
+  let addingOwnOverlayDepth = 0;
 
   function updateInputVisibility(): void {
     const op = opSelect.value as VolumeMathOp;
@@ -154,14 +154,43 @@ export function createVolumeMathSection(deps: VolumeMathSectionDeps) {
     cancelBtn.hidden = !running;
   }
 
-  async function readVolumeNiftiBytes(
+  async function isValidRawNifti1(raw: Uint8Array): Promise<boolean> {
+    try {
+      const unpacked = await gunzipNiftiIfNeeded(raw);
+      if (unpacked.byteLength < 348) return false;
+      const view = new DataView(unpacked.buffer, unpacked.byteOffset, unpacked.byteLength);
+      const sizeofLe = view.getInt32(0, true);
+      const sizeofBe = view.getInt32(0, false);
+      if (sizeofLe !== 348 && sizeofBe !== 348) return false;
+      const magic = String.fromCharCode(unpacked[344], unpacked[345], unpacked[346]);
+      return magic === "n+1" || magic === "ni1";
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * Returns NIfTI-1 bytes and the effective frame index for `computeVolumeMathNiftiBytes`.
+   * Raw workspace bytes are used ONLY for genuine NIfTI-1 (`.nii`/`.nii.gz`) files with no
+   * viewer scaling override; non-NIfTI-1 formats (`.mgz`, `.mgh`, `.mif`, `.nrrd`, `.mha`,
+   * NIfTI-2) and scaling-overridden volumes fall back to encoding the selected 3D frame from
+   * `vol.img` (which is always single-frame, so `effectiveFrame` is `0`).
+   */
+  async function readVolumeNiftiInput(
     vol: NiiVueVolumeLike & { id: string; name?: string },
     frame: number,
-  ): Promise<Uint8Array> {
+  ): Promise<{ bytes: Uint8Array; frame: number }> {
     const wsPath = state.volumeWorkspacePaths.get(vol.id);
-    if (wsPath && io.readFile) {
+    if (
+      wsPath &&
+      io.readFile &&
+      /\.nii(?:\.gz)?$/i.test(wsPath) &&
+      !state.volumeScaling.has(vol.id)
+    ) {
       const raw = await io.readFile(wsPath);
-      if (raw && raw.byteLength >= 348) return raw;
+      if (raw && raw.byteLength >= 348 && (await isValidRawNifti1(raw))) {
+        return { bytes: raw, frame };
+      }
     }
     const nx = Math.floor(vol.hdr?.dims?.[1] ?? 0);
     const ny = Math.floor(vol.hdr?.dims?.[2] ?? 0);
@@ -176,7 +205,7 @@ export function createVolumeMathSection(deps: VolumeMathSectionDeps) {
     for (let i = 0; i < nVox; i++) {
       data[i] = vol.img[offset + i] * slope + inter;
     }
-    return encodeNifti1Float32Volume({
+    const encoded = encodeNifti1Float32Volume({
       data,
       nx,
       ny,
@@ -185,6 +214,7 @@ export function createVolumeMathSection(deps: VolumeMathSectionDeps) {
       fallbackHdr: vol.hdr,
       descrip: `Neurodesk volume-math input`,
     }).bytes;
+    return { bytes: encoded, frame: 0 };
   }
 
   async function runVolumeMath(opts?: {
@@ -235,23 +265,23 @@ export function createVolumeMathSection(deps: VolumeMathSectionDeps) {
         ? opts.radius
         : (op === "erode" || op === "dilate" ? Math.max(1, Math.min(5, Math.trunc(Number(radiusCtl.inp.value) || 1))) : undefined);
 
-      const primaryBytes = await readVolumeNiftiBytes(bg, bgFrame);
+      const primary = await readVolumeNiftiInput(bg, bgFrame);
       if (controller.signal.aborted || state.disposed || seq !== runSeq) {
         throw new DOMException("Volume math cancelled.", "AbortError");
       }
-      const secondaryBytes = ov ? await readVolumeNiftiBytes(ov, 0) : undefined;
+      const secondary = ov ? await readVolumeNiftiInput(ov, 0) : undefined;
       if (controller.signal.aborted || state.disposed || seq !== runSeq) {
         throw new DOMException("Volume math cancelled.", "AbortError");
       }
 
       const computed: VolumeMathResult = await computeVolumeMathNiftiBytes({
         op,
-        primaryBytes,
-        secondaryBytes,
+        primaryBytes: primary.bytes,
+        secondaryBytes: secondary?.bytes,
         minThreshold,
         maxThreshold,
         radius,
-        frame: bgFrame,
+        frame: primary.frame,
         gzip: true,
         signal: controller.signal,
       });
@@ -279,7 +309,7 @@ export function createVolumeMathSection(deps: VolumeMathSectionDeps) {
 
       let addedAsOverlay = false;
       if (opts?.addAsOverlay !== false && !state.disposed && state.ready && seq === runSeq && !controller.signal.aborted) {
-        addingOwnOverlay = true;
+        addingOwnOverlayDepth += 1;
         try {
           addedAsOverlay = await deps.addOverlay(
             {
@@ -287,10 +317,13 @@ export function createVolumeMathSection(deps: VolumeMathSectionDeps) {
               colormap: computed.datatype === "int16" ? "green" : "warm",
               opacity: 0.5,
             },
-            { expectedBackgroundId: sourceBgId },
+            {
+              expectedBackgroundId: sourceBgId,
+              shouldAbort: () => state.disposed || seq !== runSeq || controller.signal.aborted,
+            },
           );
         } finally {
-          addingOwnOverlay = false;
+          addingOwnOverlayDepth = Math.max(0, addingOwnOverlayDepth - 1);
         }
       }
 
@@ -366,7 +399,7 @@ export function createVolumeMathSection(deps: VolumeMathSectionDeps) {
   }
 
   function reset(): void {
-    if (addingOwnOverlay) return;
+    if (addingOwnOverlayDepth > 0) return;
     activeAbort?.abort();
     activeAbort = undefined;
     runSeq++;

@@ -203,15 +203,15 @@ export function createLayerControls(deps: LayerControlsDeps) {
 
   async function addOverlay(
     layer: NiivueLayerSpec,
-    opts?: { preserveSelectedLayer?: boolean; expectedBackgroundId?: string },
+    opts?: { preserveSelectedLayer?: boolean; expectedBackgroundId?: string; shouldAbort?: () => boolean },
   ): Promise<boolean> {
-    if (state.disposed || !state.ready) return false;
+    if (state.disposed || !state.ready || opts?.shouldAbort?.()) return false;
     if (opts?.expectedBackgroundId && nv.volumes[0]?.id !== opts.expectedBackgroundId) {
       return false;
     }
     const resolved = await layerResolver.resolveLayer(layer);
     try {
-      if (state.disposed || !state.ready) return false;
+      if (state.disposed || !state.ready || opts?.shouldAbort?.()) return false;
       if (opts?.expectedBackgroundId && nv.volumes[0]?.id !== opts.expectedBackgroundId) {
         return false;
       }
@@ -232,16 +232,13 @@ export function createLayerControls(deps: LayerControlsDeps) {
       const added =
         (returned && typeof returned === "object" ? returned : undefined) ??
         (nv.volumes.length > beforeCount ? nv.volumes[nv.volumes.length - 1] : undefined);
-      if (state.disposed) {
-        if (added && nv.volumes.includes(added)) {
-          try {
-            (nv as unknown as { removeVolume?: (v: unknown) => void }).removeVolume?.(added);
-          } catch {}
-        }
-        return false;
-      }
-      if (opts?.expectedBackgroundId && nv.volumes[0]?.id !== opts.expectedBackgroundId) {
-        // Background scene changed while NiiVue was decoding the overlay — remove the stale overlay immediately.
+      if (
+        state.disposed ||
+        opts?.shouldAbort?.() ||
+        (opts?.expectedBackgroundId && nv.volumes[0]?.id !== opts.expectedBackgroundId)
+      ) {
+        // Scene changed, viewer disposed, or initiating run was cancelled/superseded during decode:
+        // remove the stale overlay immediately before touching layer selection or metadata.
         if (added && nv.volumes.includes(added)) {
           try {
             (nv as unknown as { removeVolume?: (v: unknown) => void }).removeVolume?.(added);
