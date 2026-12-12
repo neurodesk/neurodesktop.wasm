@@ -4,6 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { pathToFileURL } from "node:url";
 import {
   activateBrowserLocalChatModel,
   activateBrowserLocalInSettings,
@@ -6076,6 +6077,10 @@ test("Wave AH Round 18 regressions: duplicate-ID remote dispatch blocking, pendi
 test("Wave AH Round 19 regressions: duplicate-ID rollback isolation, stale duplicate-baseline rejection, fresh-session fail-closed, non-routing toolsEnabled stability, direct reversion across reloads, FIFO subscriber order, and empty duplicate IDs", async () => {
   const qwenId = BROWSER_LOCAL_MODELS[0];
   const pluginId = "@jupyter-ai/jupyternaut-lite:settings-model";
+  const json5Mod = (await import(
+    pathToFileURL(path.join(REPO_ROOT, "jupyter/node_modules/json5/dist/index.mjs")).href
+  )) as { default: { parse: (s: string) => unknown } };
+  const parseJson5 = json5Mod.default.parse;
 
   function createDeferred() {
     let resolve!: () => void;
@@ -6105,6 +6110,7 @@ test("Wave AH Round 19 regressions: duplicate-ID rollback isolation, stale dupli
     const plugin = {
       id: pluginId,
       raw: opts.initialRaw ?? JSON.stringify(durableData, null, 2),
+      schema: { type: "object", properties: {} },
       data: { composite: structuredClone(durableData), user: structuredClone(durableData) },
     };
     const plugins: Record<string, typeof plugin> = { [pluginId]: plugin };
@@ -6141,7 +6147,7 @@ test("Wave AH Round 19 regressions: duplicate-ID rollback isolation, stale dupli
         .then(async () => {
           saveCalls += 1;
           await opts.onSave?.(saveCalls, snapshot);
-          durableData = JSON.parse(snapshot) as Record<string, unknown>;
+          durableData = parseJson5(snapshot) as Record<string, unknown>;
           fetchCalls += 1;
           await opts.onFetch?.(fetchCalls);
           const fresh = structuredClone(durableData);
@@ -6157,6 +6163,25 @@ test("Wave AH Round 19 regressions: duplicate-ID rollback isolation, stale dupli
     const registry = {
       plugins,
       _saveQueue,
+      validator: {
+        validateData: (
+          target: { raw?: string; data?: { composite?: Record<string, unknown>; user?: Record<string, unknown> } },
+          populate = true,
+        ) => {
+          try {
+            const parsed = parseJson5(String(target.raw ?? "")) as Record<string, unknown>;
+            if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+              return [{ message: "root must be object" }];
+            }
+            if (populate) {
+              target.data = { composite: structuredClone(parsed), user: parsed };
+            }
+            return null;
+          } catch (err) {
+            return [{ message: String(err) }];
+          }
+        },
+      },
       pluginChanged: {
         connect: (slot: (sender: unknown, id: string) => void) => {
           pluginChangedSlots.push(slot);
@@ -6173,7 +6198,7 @@ test("Wave AH Round 19 regressions: duplicate-ID rollback isolation, stale dupli
         return { dispose: () => {} };
       },
       set: (id: string, key: string, value: unknown): Promise<void> => {
-        const parsed = JSON.parse(plugins[id].raw) as Record<string, unknown>;
+        const parsed = parseJson5(plugins[id].raw) as Record<string, unknown>;
         parsed[key] = structuredClone(value);
         plugins[id].raw = JSON.stringify(parsed, null, 2);
         return commitRaw(id, plugins[id].raw);
@@ -6528,4 +6553,418 @@ test("Wave AH Round 19 regressions: duplicate-ID rollback isolation, stale dupli
     /duplicate/i,
   );
   assert.equal((h7.getDurable().providers as LocalModelProviderConfigLike[]).length, 1);
+});
+
+test("Wave AH Round 20 regressions: stale duplicate repair rejected after clean upload, unmanaged save drained before managed toolsEnabled, unrelated failure & in-place writes preserve direct reversions, full JSON5 parity via registry validator, and load(id, true) durability guard", async () => {
+  const qwenId = BROWSER_LOCAL_MODELS[0];
+  const pluginId = "@jupyter-ai/jupyternaut-lite:settings-model";
+  const json5Mod = (await import(
+    pathToFileURL(path.join(REPO_ROOT, "jupyter/node_modules/json5/dist/index.mjs")).href
+  )) as { default: { parse: (s: string) => unknown } };
+  const parseJson5 = json5Mod.default.parse;
+
+  function createDeferred() {
+    let resolve!: () => void;
+    let reject!: (err: unknown) => void;
+    const promise = new Promise<void>((res, rej) => {
+      resolve = res;
+      reject = rej;
+    });
+    return { promise, resolve, reject };
+  }
+
+  function createHarness(opts: {
+    initialProviders: LocalModelProviderConfigLike[];
+    defaultProvider: string;
+    initialRaw?: string;
+    onSave?: (callNum: number, snapshotRaw: string) => Promise<void>;
+    onFetch?: (callNum: number) => Promise<void>;
+  }) {
+    let durableData: Record<string, unknown> = opts.initialRaw
+      ? (parseJson5(opts.initialRaw) as Record<string, unknown>)
+      : {
+          defaultProvider: opts.defaultProvider,
+          providers: structuredClone(opts.initialProviders),
+          toolsEnabled: true,
+          useSameProviderForChatAndCompleter: true,
+        };
+    let saveCalls = 0;
+    let fetchCalls = 0;
+    const plugin = {
+      id: pluginId,
+      raw: opts.initialRaw ?? JSON.stringify(durableData, null, 2),
+      schema: { type: "object", properties: {} },
+      data: { composite: structuredClone(durableData), user: structuredClone(durableData) },
+    };
+    const plugins: Record<string, typeof plugin> = { [pluginId]: plugin };
+    const _saveQueue = new Map<string, Promise<unknown>>();
+    const pluginChangedSlots: Array<(sender: unknown, id: string) => void> = [];
+    const stateChangedSlots: Array<() => void> = [];
+    const _config: {
+      defaultProvider: string;
+      providers: LocalModelProviderConfigLike[];
+      toolsEnabled: boolean;
+      useSameProviderForChatAndCompleter: boolean;
+    } = {
+      defaultProvider: String(durableData.defaultProvider ?? opts.defaultProvider),
+      providers: plugin.data.composite.providers as LocalModelProviderConfigLike[],
+      toolsEnabled: durableData.toolsEnabled !== false,
+      useSameProviderForChatAndCompleter: durableData.useSameProviderForChatAndCompleter !== false,
+    };
+    const _loadFromSettings = () => {
+      _config.defaultProvider = String(plugin.data.composite.defaultProvider ?? "");
+      _config.providers = plugin.data.composite.providers as LocalModelProviderConfigLike[];
+      _config.toolsEnabled = plugin.data.composite.toolsEnabled !== false;
+      _config.useSameProviderForChatAndCompleter =
+        plugin.data.composite.useSameProviderForChatAndCompleter !== false;
+    };
+    const emitPluginChanged = (id: string) => {
+      _loadFromSettings();
+      for (const fn of [...stateChangedSlots]) fn();
+      for (const slot of [...pluginChangedSlots]) slot(registry, id);
+    };
+    let validatorCalls = 0;
+    const commitRaw = (id: string, snapshot: string): Promise<void> => {
+      const prev = _saveQueue.get(id) ?? Promise.resolve();
+      const queued: Promise<void> = prev
+        .catch(() => {})
+        .then(async () => {
+          saveCalls += 1;
+          await opts.onSave?.(saveCalls, snapshot);
+          durableData = parseJson5(snapshot) as Record<string, unknown>;
+          fetchCalls += 1;
+          await opts.onFetch?.(fetchCalls);
+          const fresh = structuredClone(durableData);
+          plugins[id].raw = JSON.stringify(fresh, null, 2);
+          plugins[id].data = { composite: fresh, user: structuredClone(fresh) };
+          emitPluginChanged(id);
+        });
+      _saveQueue.set(id, queued);
+      return queued.finally(() => {
+        if (_saveQueue.get(id) === queued) _saveQueue.delete(id);
+      });
+    };
+    const registry = {
+      plugins,
+      _saveQueue,
+      validator: {
+        validateData: (
+          target: { raw?: string; data?: { composite?: Record<string, unknown>; user?: Record<string, unknown> } },
+          populate = true,
+        ) => {
+          validatorCalls += 1;
+          try {
+            const parsed = parseJson5(String(target.raw ?? "")) as Record<string, unknown>;
+            if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+              return [{ message: "root must be object" }];
+            }
+            if (populate) {
+              target.data = { composite: structuredClone(parsed), user: parsed };
+            }
+            return null;
+          } catch (err) {
+            return [{ message: String(err) }];
+          }
+        },
+      },
+      pluginChanged: {
+        connect: (slot: (sender: unknown, id: string) => void) => {
+          pluginChangedSlots.push(slot);
+          return true;
+        },
+      },
+      load: async (id: string, _force?: boolean) => {
+        // Simulates SettingRegistry.load(id, true): re-parses in-memory raw WITHOUT fetching durable storage.
+        const parsed = parseJson5(plugins[id].raw) as Record<string, unknown>;
+        plugins[id].data = { composite: structuredClone(parsed), user: structuredClone(parsed) };
+        emitPluginChanged(id);
+        return { dispose: () => {} };
+      },
+      reload: async (id: string) => {
+        fetchCalls += 1;
+        await opts.onFetch?.(fetchCalls);
+        const fresh = structuredClone(durableData);
+        plugins[id].raw = JSON.stringify(fresh, null, 2);
+        plugins[id].data = { composite: fresh, user: structuredClone(fresh) };
+        emitPluginChanged(id);
+        return { dispose: () => {} };
+      },
+      set: (id: string, key: string, value: unknown): Promise<void> => {
+        const parsed = parseJson5(plugins[id].raw) as Record<string, unknown>;
+        parsed[key] = structuredClone(value);
+        plugins[id].raw = JSON.stringify(parsed, null, 2);
+        return commitRaw(id, plugins[id].raw);
+      },
+      upload: (id: string, raw: string): Promise<void> => {
+        plugins[id].raw = raw;
+        return commitRaw(id, raw);
+      },
+    };
+    const rawSettings = {
+      id: pluginId,
+      registry,
+      get plugin() {
+        return plugins[pluginId];
+      },
+      get composite() {
+        return plugins[pluginId].data.composite;
+      },
+      set: (key: string, value: unknown) => registry.set(pluginId, key, value),
+    };
+    const _saveSetting = async (key: string, value: unknown) => {
+      try {
+        await rawSettings.set(key, value);
+      } catch {}
+    };
+    const model: LocalModelSettingsModelLike & {
+      _config: typeof _config;
+      _loadFromSettings: () => void;
+      removeProvider: (id: string) => Promise<void>;
+    } = {
+      _config,
+      _loadFromSettings,
+      get config() {
+        return { ..._config };
+      },
+      get providers() {
+        return [..._config.providers];
+      },
+      _settings: rawSettings,
+      updateProvider: async (id, updates) => {
+        const target = _config.providers.find((p) => p.id === id);
+        if (!target) return;
+        Object.assign(target, updates);
+        await _saveSetting("providers", _config.providers);
+      },
+      removeProvider: async (id) => {
+        const idx = _config.providers.findIndex((p) => p.id === id);
+        if (idx >= 0) _config.providers.splice(idx, 1);
+        await _saveSetting("providers", _config.providers);
+      },
+      setActiveProvider: async (id) => {
+        _config.defaultProvider = id;
+        await _saveSetting("defaultProvider", id);
+      },
+    };
+    return {
+      model,
+      registry,
+      getDurable: () => structuredClone(durableData),
+      getValidatorCalls: () => validatorCalls,
+    };
+  }
+
+  // 1 (Codex R19 P1 #1 + Opus R19 P1 #1): Stale duplicate repair (both direct set & removeProvider) rejected after an upload resolves duplicates and rotates credentials
+  const h1Gate = createDeferred();
+  const h1 = createHarness({
+    defaultProvider: "local-1",
+    initialProviders: [
+      { id: "remote-1", name: "R1", provider: "openai", model: "gpt-4", apiKey: "OLD-KEY" },
+      { id: "remote-1", name: "R1 dup", provider: "openai", model: "gpt-4", apiKey: "OLD-KEY" },
+      { id: "local-1", name: "Local", provider: BROWSER_LOCAL_PROVIDER_ID, model: qwenId },
+    ],
+    onSave: async (callNum) => {
+      if (callNum === 2) await h1Gate.promise;
+    },
+  });
+  installPluginSettingsDurabilityObserver(h1.model);
+  await h1.registry.set(pluginId, "toolsEnabled", true);
+  const h1UploadP = h1.registry.upload(
+    pluginId,
+    JSON.stringify({
+      defaultProvider: "local-1",
+      providers: [
+        { id: "remote-1", name: "R1", provider: "openai", model: "gpt-4", apiKey: "NEW-ROTATED-KEY" },
+        { id: "local-1", name: "Local", provider: BROWSER_LOCAL_PROVIDER_ID, model: qwenId },
+        { id: "extra-1", name: "Extra", provider: "openai", model: "gpt-4o" },
+      ],
+    }),
+  );
+  const h1StaleDirect = h1.registry.set(pluginId, "providers", [
+    { id: "remote-1", name: "R1", provider: "openai", model: "gpt-4", apiKey: "OLD-KEY" },
+    { id: "local-1", name: "Local", provider: BROWSER_LOCAL_PROVIDER_ID, model: qwenId },
+  ]);
+  const h1StaleRemove = h1.model.removeProvider("remote-1");
+  h1Gate.resolve();
+  await h1UploadP;
+  await assert.rejects(() => h1StaleDirect, /stale|duplicate/i);
+  await h1StaleRemove;
+  const h1Providers = h1.getDurable().providers as LocalModelProviderConfigLike[];
+  assert.equal(h1Providers.length, 3);
+  assert.equal(h1Providers[0].apiKey, "NEW-ROTATED-KEY");
+
+  // 2 (Codex R19 P1 #2 + Opus R19 P3 #6): Managed toolsEnabled drains pre-existing unmanaged remote switch before reloading/writing and never falsely reports local readiness
+  const h2RemoteGate = createDeferred();
+  const h2ToolsGate = createDeferred();
+  const h2 = createHarness({
+    defaultProvider: "local-1",
+    initialProviders: [
+      { id: "local-1", name: "Local", provider: BROWSER_LOCAL_PROVIDER_ID, model: qwenId },
+      { id: "remote-1", name: "Remote", provider: "openai", model: "gpt-4" },
+    ],
+    onSave: async (callNum) => {
+      if (callNum === 1) await h2RemoteGate.promise;
+      if (callNum === 2) await h2ToolsGate.promise;
+    },
+  });
+  const h2UnmanagedRemoteP = h2.registry.set(pluginId, "defaultProvider", "remote-1");
+  installPluginSettingsDurabilityObserver(h2.model);
+  assert.equal(isBrowserLocalActiveInSettings(h2.model), false);
+  const h2ToolsP = h2.registry.set(pluginId, "toolsEnabled", false);
+  assert.equal(isBrowserLocalActiveInSettings(h2.model), false);
+  h2RemoteGate.resolve();
+  await h2UnmanagedRemoteP;
+  assert.equal(h2.getDurable().defaultProvider, "remote-1");
+  assert.equal(isBrowserLocalActiveInSettings(h2.model), false);
+  h2ToolsGate.resolve();
+  await h2ToolsP;
+  assert.equal(h2.getDurable().defaultProvider, "remote-1");
+  assert.equal(h2.getDurable().toolsEnabled, false);
+  assert.equal(isBrowserLocalActiveInSettings(h2.model), false);
+
+  // 3 (Codex R19 P2 #1): Earlier failed toolsEnabled save preserves queued direct reversion (m1 -> m3 -> m1)
+  const h3FailGate = createDeferred();
+  const h3M3Gate = createDeferred();
+  const h3 = createHarness({
+    defaultProvider: "local-1",
+    initialProviders: [
+      { id: "p1", name: "P1", provider: "openai", model: "m1" },
+      { id: "local-1", name: "Local", provider: BROWSER_LOCAL_PROVIDER_ID, model: qwenId },
+    ],
+    onSave: async (callNum) => {
+      if (callNum === 2) {
+        await h3FailGate.promise;
+        throw new Error("toolsEnabled failed");
+      }
+      if (callNum === 3) await h3M3Gate.promise;
+    },
+  });
+  installPluginSettingsDurabilityObserver(h3.model);
+  await h3.registry.set(pluginId, "toolsEnabled", true);
+  const h3Tools = h3.registry.set(pluginId, "toolsEnabled", false);
+  const h3M3 = h3.registry.set(pluginId, "providers", [
+    { id: "p1", name: "P1", provider: "openai", model: "m3" },
+    { id: "local-1", name: "Local", provider: BROWSER_LOCAL_PROVIDER_ID, model: qwenId },
+  ]);
+  h3FailGate.resolve();
+  await assert.rejects(() => h3Tools);
+  const h3M1 = h3.registry.set(pluginId, "providers", [
+    { id: "p1", name: "P1", provider: "openai", model: "m1" },
+    { id: "local-1", name: "Local", provider: BROWSER_LOCAL_PROVIDER_ID, model: qwenId },
+  ]);
+  h3M3Gate.resolve();
+  await Promise.all([h3M3, h3M1]);
+  assert.equal((h3.getDurable().providers as LocalModelProviderConfigLike[])[0].model, "m1");
+
+  // 4 (Opus R19 P2 #2): Direct-write reversion survives an intervening in-place model write
+  const h4Gate = createDeferred();
+  const h4 = createHarness({
+    defaultProvider: "local-1",
+    initialProviders: [
+      { id: "p1", name: "P1", provider: "openai", model: "gpt-4" },
+      { id: "p2", name: "P2", provider: "openai", model: "x" },
+      { id: "local-1", name: "Local", provider: BROWSER_LOCAL_PROVIDER_ID, model: qwenId },
+    ],
+    onSave: async (callNum) => {
+      if (callNum === 2) await h4Gate.promise;
+    },
+  });
+  installPluginSettingsDurabilityObserver(h4.model);
+  await h4.registry.set(pluginId, "toolsEnabled", true);
+  const h4W1 = h4.registry.set(pluginId, "providers", [
+    { id: "p1", name: "P1", provider: "openai", model: "gpt-5" },
+    { id: "p2", name: "P2", provider: "openai", model: "x" },
+    { id: "local-1", name: "Local", provider: BROWSER_LOCAL_PROVIDER_ID, model: qwenId },
+  ]);
+  const h4InPlace = h4.model.updateProvider!("p2", { ...h4.model.providers![1], model: "y" });
+  const h4W3 = h4.registry.set(pluginId, "providers", [
+    { id: "p1", name: "P1", provider: "openai", model: "gpt-4" },
+    { id: "p2", name: "P2", provider: "openai", model: "y" },
+    { id: "local-1", name: "Local", provider: BROWSER_LOCAL_PROVIDER_ID, model: qwenId },
+  ]);
+  h4Gate.resolve();
+  await Promise.all([h4W1, h4InPlace, h4W3]);
+  const h4Providers = h4.getDurable().providers as LocalModelProviderConfigLike[];
+  assert.equal(h4Providers.find((p) => p.id === "p1")?.model, "gpt-4");
+  assert.equal(h4Providers.find((p) => p.id === "p2")?.model, "y");
+
+  // 5 (Codex R19 P2 #2 + Opus R19 P3 #3, #4, #5): Full JSON5 parity (CR-only comments, .5, +0.5, 0x400, \x41, line continuation), cached validation on hot path, and load(id, true) does not clear failure flags
+  const h5a = createHarness({
+    defaultProvider: "local-1",
+    initialProviders: [],
+    initialRaw: `{
+      defaultProvider: 'local-1',
+      providers: [
+        {
+          id: 'local-1',
+          name: 'Local \\x41 \\\nModel',
+          provider: '${BROWSER_LOCAL_PROVIDER_ID}',
+          model: '${qwenId}',
+          parameters: { temperature: .5, maxTokens: 0x400, maxTurns: +5 },
+        },
+      ],
+    }`,
+  });
+  assert.equal(isBrowserLocalActiveInSettings(h5a.model), true);
+  const callsAfterFirst = h5a.getValidatorCalls();
+  assert.equal(isBrowserLocalActiveInSettings(h5a.model), true);
+  assert.equal(isBrowserLocalActiveInSettings(h5a.model), true);
+  assert.equal(
+    h5a.getValidatorCalls(),
+    callsAfterFirst,
+    "Repeated readiness checks on unchanged raw must hit the WeakMap cache without re-parsing",
+  );
+
+  let h5bFailFetch = false;
+  const h5b = createHarness({
+    defaultProvider: "local-1",
+    initialProviders: [
+      { id: "local-1", name: "Local", provider: BROWSER_LOCAL_PROVIDER_ID, model: qwenId },
+      { id: "remote", name: "Remote", provider: "openai", model: "gpt-4" },
+    ],
+    onSave: async () => {
+      h5bFailFetch = true;
+    },
+    onFetch: async () => {
+      if (h5bFailFetch) {
+        h5bFailFetch = false;
+        throw new Error("fetch offline");
+      }
+    },
+  });
+  const crOnlyJson5 =
+    `{\r// cr-only comment\ruseSameProviderForChatAndCompleter: false,\ractiveCompleterProvider: 'remote',\rdefaultProvider: 'local-1',\rproviders: [{ id: 'local-1', name: 'Local', provider: '${BROWSER_LOCAL_PROVIDER_ID}', model: '${qwenId}' }, { id: 'remote', name: 'Remote', provider: 'openai', model: 'gpt-4' }]\r}`;
+  await assert.rejects(() => h5b.registry.upload(pluginId, crOnlyJson5));
+  assert.equal(isBrowserLocalActiveInSettings(h5b.model), false);
+
+  let h5cFailFetch = false;
+  const h5c = createHarness({
+    defaultProvider: "local-1",
+    initialProviders: [
+      { id: "local-1", name: "Local", provider: BROWSER_LOCAL_PROVIDER_ID, model: qwenId },
+      { id: "remote", name: "Remote", provider: "openai", model: "gpt-4" },
+    ],
+    onSave: async (callNum) => {
+      if (callNum === 2) h5cFailFetch = true;
+    },
+    onFetch: async () => {
+      if (h5cFailFetch) {
+        h5cFailFetch = false;
+        throw new Error("fetch offline");
+      }
+    },
+  });
+  installPluginSettingsDurabilityObserver(h5c.model);
+  await h5c.registry.set(pluginId, "toolsEnabled", true);
+  await assert.rejects(() => h5c.registry.set(pluginId, "defaultProvider", "remote"));
+  assert.equal(isBrowserLocalActiveInSettings(h5c.model), false);
+  await h5c.registry.load(pluginId, true);
+  assert.equal(
+    isBrowserLocalActiveInSettings(h5c.model),
+    false,
+    "registry.load(id, true) without fetching must not clear durability uncertainty",
+  );
+  await h5c.registry.reload(pluginId);
+  assert.equal(h5c.model._config.defaultProvider, "remote");
+  assert.equal(isBrowserLocalActiveInSettings(h5c.model), false);
 });
