@@ -314,6 +314,9 @@ export async function runBrainMask(
     throw new Error("Tab is read-only — reload to acquire the /data OPFS write lock before saving a brain mask.");
   }
   const cleanIn = normalizeBrainMaskPath(inputPath, "input");
+  // Capture mount status BEFORE any await so unmounting mid-read cannot bypass derivatives/
+  // redirection and create an in-memory directory colliding with the original mount name.
+  const inputWasMounted = Boolean(ctx.workspace.mountedRootFor?.(cleanIn));
   const explicitOut =
     outputPath && outputPath.trim() ? normalizeBrainMaskPath(outputPath, "destination") : undefined;
 
@@ -367,7 +370,7 @@ export async function runBrainMask(
       // Generated brain masks ALWAYS save into non-mounted in-memory `/data` so commits are
       // synchronously atomic (`commitStagedMemoryFiles(..., { existed: false })`) and never mutate mounted host folders.
       // Preserve the full `<mount>/<subpath>` dataset structure under `derivatives/` to match `outputPathFor` & BIDS layout.
-      const inputMounted = Boolean(ctx.workspace.mountedRootFor?.(cleanIn));
+      const inputMounted = inputWasMounted || Boolean(ctx.workspace.mountedRootFor?.(cleanIn));
       const baseDest = inputMounted
         ? `${resolveMemoryDerivativesRoot(ctx.workspace)}/${cleanIn}`
         : outputPathFor(ctx.workspace, cleanIn).path;

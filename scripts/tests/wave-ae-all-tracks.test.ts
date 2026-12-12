@@ -495,8 +495,16 @@ test("Wave AE Track 2: computeBrainMaskNiftiBytes & runBrainMask preserve UINT32
 
   await assert.rejects(
     () => runBrainMask(realCtx, "dsA/sub-01/anat/sub-01_T1w.nii", "dsA/sub-01/anat/out_mask.nii"),
-    /mounted host folder/i,
+    /\/data\/derivatives\/dsA\/sub-01\/anat\/out_mask\.nii/,
   );
+  // Fallback derivatives root preserves full nested `<mount>/<subpath>` when `derivatives` is also mounted
+  realWs.folders.set("derivatives", mountedFs as never);
+  await assert.rejects(
+    () => runBrainMask(realCtx, "dsA/sub-01/anat/sub-01_T1w.nii", "dsA/sub-01/anat/out_mask.nii"),
+    /\/data\/neurodesk_derivatives\/dsA\/sub-01\/anat\/out_mask\.nii/,
+  );
+  realWs.folders.delete("derivatives");
+
   const autoRedirected = await runBrainMask(realCtx, "dsA/sub-01/anat/sub-01_T1w.nii");
   assert.equal(
     autoRedirected.maskPath,
@@ -504,6 +512,24 @@ test("Wave AE Track 2: computeBrainMaskNiftiBytes & runBrainMask preserve UINT32
     "Mounted default output must preserve mount name and BIDS subfolders under derivatives/",
   );
   assert.equal(mountMem.exists("/sub-01/anat/sub-01_T1w_brainmask.nii.gz"), false, "Mounted host folder must remain untouched");
+
+  // Unmounting `dsA` mid-read must STILL redirect to `derivatives/dsA/...` and NEVER create in-memory `/data/dsA/`
+  const unmountWs = new Workspace(new LocalMemoryFs());
+  const unmountFs = {
+    ...mountedFs,
+    open: (p: string, flags: Parameters<LocalMemoryFs["open"]>[1]) => {
+      unmountWs.folders.delete("dsA");
+      return mountMem.open(p, flags);
+    },
+  };
+  unmountWs.folders.set("dsA", unmountFs as never);
+  const unmountRes = await runBrainMask({ ...bridgeCtx, workspace: unmountWs }, "dsA/sub-01/anat/sub-01_T1w.nii");
+  assert.equal(
+    unmountRes.maskPath,
+    "derivatives/dsA/sub-01/anat/sub-01_T1w_brainmask.nii.gz",
+    "Unmounting input mid-read must keep derivatives/<mount>/<subpath> redirection",
+  );
+  assert.equal(unmountWs.memory.stat("/dsA"), undefined, "Must not create an in-memory directory colliding with detached mount name");
 
   const niiRes = await runBrainMask(bridgeCtx, "scan.nii", "out_mask.nii");
   assert.equal(niiRes.maskPath, "out_mask.nii");
@@ -520,7 +546,7 @@ test("Wave AE Track 2: new AI tools (open_in_eeg, compare_volumes, run_brain_mas
         isReadOnly: (p: string) => p.startsWith("ro_mount/"),
         outputPathFor: (p: string) =>
           p.startsWith("ro_mount/")
-            ? { path: `derivatives/${p.slice("ro_mount/".length)}`, redirected: true, mountName: "ro_mount" }
+            ? { path: `derivatives/${p}`, redirected: true, mountName: "ro_mount" }
             : { path: p, redirected: false },
         runBrainMask: async (_inputPath: string, outputPath?: string) => ({
           maskPath: outputPath ?? "derivatives/t1_brainmask.nii.gz",
@@ -565,13 +591,13 @@ test("Wave AE Track 2: new AI tools (open_in_eeg, compare_volumes, run_brain_mas
   assert.equal(cmpOk.mode, "checkerboard");
   assert.equal(executedCommands.at(-1)?.id, "neurodesk:compare-in-niivue");
 
-  // 3. run_brain_mask (including read-only mount rejection + redirect hint)
+  // 3. run_brain_mask (including read-only mount rejection + nested `<mount>/<subpath>` redirect hint)
   const maskRo = (await byName.get("neurodesk_run_brain_mask")!.execute({
     path: "t1.nii.gz",
-    outputPath: "ro_mount/t1_mask.nii.gz",
+    outputPath: "ro_mount/sub-01/t1_mask.nii.gz",
   })) as { success: boolean; suggestedOutputPath?: string };
   assert.equal(maskRo.success, false);
-  assert.equal(maskRo.suggestedOutputPath, "derivatives/t1_mask.nii.gz");
+  assert.equal(maskRo.suggestedOutputPath, "derivatives/ro_mount/sub-01/t1_mask.nii.gz");
 
   const maskOk = (await byName.get("neurodesk_run_brain_mask")!.execute({
     path: "t1.nii.gz",
@@ -594,144 +620,99 @@ test("Wave AE Track 2: LOCAL_AI_OFFLINE_MODELS matches BROWSER_LOCAL_MODELS, enf
     assert.deepEqual(LOCAL_AI_OFFLINE_MODEL_DTYPES[modelId], BROWSER_LOCAL_MODEL_DTYPES[modelId]);
   }
 
-  // Weight alone, .onnx_data alone, or missing either tokenizer.json / config.json is incomplete
+  // Build from a complete 5-file fixture and vary ONE key per negative case so every check is tested independently.
+  const makeFullModelUrls = (
+    modelId: string,
+    overrides?: {
+      revision?: string;
+      prefix?: string;
+      graph?: string;
+      config?: string;
+      tokenizer?: string;
+      tokenizerConfig?: string;
+      generationConfig?: string;
+    },
+  ): string[] => {
+    const prefix = overrides?.prefix ?? "";
+    const rev = overrides?.revision ?? "main";
+    const base = `https://huggingface.co/${prefix}${modelId}/resolve/${rev}`;
+    return [
+      `${base}/${overrides?.graph ?? "onnx/model_q4.onnx"}`,
+      `${base}/${overrides?.config ?? "config.json"}`,
+      `${base}/${overrides?.tokenizer ?? "tokenizer.json"}`,
+      `${base}/${overrides?.tokenizerConfig ?? "tokenizer_config.json"}`,
+      `${base}/${overrides?.generationConfig ?? "generation_config.json"}`,
+    ];
+  };
+  const qwenId = "onnx-community/Qwen2.5-0.5B-Instruct";
+  const smolId = "HuggingFaceTB/SmolLM2-135M-Instruct";
+  const qwenFull = makeFullModelUrls(qwenId);
+
+  // Removing ANY single required file makes the model not ready
+  for (let dropIdx = 0; dropIdx < qwenFull.length; dropIdx++) {
+    const subset = qwenFull.filter((_, i) => i !== dropIdx);
+    assert.deepEqual(
+      detectCachedLocalAiModels(subset, { hasWebGpu: true }),
+      [],
+      `Dropping required file #${dropIdx} (${qwenFull[dropIdx]}) must not report model ready`,
+    );
+  }
+
+  // Varying ONLY the graph or path shape on an otherwise complete 5-file fixture:
   assert.deepEqual(
-    detectCachedLocalAiModels([
-      "https://huggingface.co/onnx-community/Qwen2.5-0.5B-Instruct/resolve/main/onnx/model_q4.onnx",
-    ]),
+    detectCachedLocalAiModels(makeFullModelUrls(qwenId, { graph: "onnx/model_q4.onnx_data" }), { hasWebGpu: true }),
     [],
+    ".onnx_data sidecar alone must not report model ready",
   );
   assert.deepEqual(
-    detectCachedLocalAiModels([
-      "https://huggingface.co/onnx-community/Qwen2.5-0.5B-Instruct/resolve/main/onnx/model_q4.onnx_data",
-      "https://huggingface.co/onnx-community/Qwen2.5-0.5B-Instruct/resolve/main/config.json",
-      "https://huggingface.co/onnx-community/Qwen2.5-0.5B-Instruct/resolve/main/tokenizer.json",
-    ]),
-    [],
-    ".onnx_data without .onnx graph must not be reported as cached",
-  );
-  assert.deepEqual(
-    detectCachedLocalAiModels([
-      "https://huggingface.co/onnx-community/Qwen2.5-0.5B-Instruct/resolve/main/onnx/model_q4.onnx",
-      "https://huggingface.co/onnx-community/Qwen2.5-0.5B-Instruct/resolve/main/tokenizer.json",
-    ]),
-    [],
-    "Missing config.json must not be reported as cached",
-  );
-  // Prefix-colliding model ID, split revisions, split /models/ prefix, wrong paths/nested JSON, and unusable dtypes must NEVER match
-  assert.deepEqual(
-    detectCachedLocalAiModels([
-      "https://huggingface.co/onnx-community/Qwen2.5-0.5B-Instruct-Extra/resolve/main/onnx/model_q4.onnx",
-      "https://huggingface.co/onnx-community/Qwen2.5-0.5B-Instruct-Extra/resolve/main/tokenizer.json",
-      "https://huggingface.co/onnx-community/Qwen2.5-0.5B-Instruct-Extra/resolve/main/config.json",
-    ]),
+    detectCachedLocalAiModels(makeFullModelUrls(`${qwenId}-Extra`), { hasWebGpu: true }),
     [],
     "Prefix-colliding model ID must not match base model",
   );
   assert.deepEqual(
-    detectCachedLocalAiModels([
-      "https://huggingface.co/onnx-community/Qwen2.5-0.5B-Instruct/resolve/rev-a/onnx/model_q4.onnx",
-      "https://huggingface.co/onnx-community/Qwen2.5-0.5B-Instruct/resolve/rev-b/tokenizer.json",
-      "https://huggingface.co/onnx-community/Qwen2.5-0.5B-Instruct/resolve/rev-b/config.json",
-    ]),
+    detectCachedLocalAiModels(makeFullModelUrls(qwenId, { revision: "v1" }), { hasWebGpu: true }),
     [],
-    "Artifacts from different revisions must not combine to report model cached",
+    "Non-main revision cache keys must not report model ready",
   );
   assert.deepEqual(
-    detectCachedLocalAiModels([
-      "https://huggingface.co/onnx-community/Qwen2.5-0.5B-Instruct/resolve/main/onnx/model_q4.onnx",
-      "https://huggingface.co/models/onnx-community/Qwen2.5-0.5B-Instruct/resolve/main/tokenizer.json",
-      "https://huggingface.co/models/onnx-community/Qwen2.5-0.5B-Instruct/resolve/main/config.json",
-    ]),
+    detectCachedLocalAiModels(makeFullModelUrls(qwenId, { prefix: "models/" }), { hasWebGpu: true }),
     [],
-    "Artifacts split across /<model>/ and /models/<model>/ prefixes must not combine",
+    "/models/<id>/ prefix mismatch must not report model ready",
   );
   assert.deepEqual(
-    detectCachedLocalAiModels([
-      "https://huggingface.co/onnx-community/Qwen2.5-0.5B-Instruct/resolve/main/unrelated/encoder_q4.onnx",
-      "https://huggingface.co/onnx-community/Qwen2.5-0.5B-Instruct/resolve/main/nested/tokenizer.json",
-      "https://huggingface.co/onnx-community/Qwen2.5-0.5B-Instruct/resolve/main/nested/config.json",
-    ]),
+    detectCachedLocalAiModels(makeFullModelUrls(qwenId, { graph: "unrelated/encoder_q4.onnx" }), { hasWebGpu: true }),
     [],
-    "Unrelated graph path or nested tokenizer/config JSON must not report model ready",
+    "Unrelated graph path must not report model ready",
   );
   assert.deepEqual(
-    detectCachedLocalAiModels([
-      "https://huggingface.co/onnx-community/Qwen2.5-0.5B-Instruct/resolve/main/onnx/model_fp16.onnx",
-      "https://huggingface.co/onnx-community/Qwen2.5-0.5B-Instruct/resolve/main/tokenizer.json",
-      "https://huggingface.co/onnx-community/Qwen2.5-0.5B-Instruct/resolve/main/config.json",
-    ], { hasWebGpu: true }),
+    detectCachedLocalAiModels(makeFullModelUrls(qwenId, { config: "nested/config.json" }), { hasWebGpu: true }),
     [],
-    "ONNX graph for a dtype the runner never requests (fp16) must not report model ready",
+    "Nested config.json must not report model ready",
   );
-  // Missing tokenizer_config.json is incomplete (vendored Transformers.js requires it offline)
   assert.deepEqual(
-    detectCachedLocalAiModels([
-      "https://huggingface.co/onnx-community/Qwen2.5-0.5B-Instruct/resolve/main/onnx/model_q4.onnx",
-      "https://huggingface.co/onnx-community/Qwen2.5-0.5B-Instruct/resolve/main/tokenizer.json",
-      "https://huggingface.co/onnx-community/Qwen2.5-0.5B-Instruct/resolve/main/config.json",
-    ]),
+    detectCachedLocalAiModels(makeFullModelUrls(qwenId, { graph: "onnx/model_fp16.onnx" }), { hasWebGpu: true }),
     [],
-    "Missing tokenizer_config.json must not report model ready",
+    "ONNX graph for unrequested dtype (fp16) must not report model ready",
   );
-  // Uppercase path, extra query string, or non-main revision must NOT match runner's exact CacheStorage keys
   assert.deepEqual(
-    detectCachedLocalAiModels([
-      "https://huggingface.co/onnx-community/Qwen2.5-0.5B-Instruct/resolve/main/ONNX/model_q4.onnx",
-      "https://huggingface.co/onnx-community/Qwen2.5-0.5B-Instruct/resolve/main/tokenizer.json",
-      "https://huggingface.co/onnx-community/Qwen2.5-0.5B-Instruct/resolve/main/tokenizer_config.json",
-      "https://huggingface.co/onnx-community/Qwen2.5-0.5B-Instruct/resolve/main/config.json",
-    ]),
+    detectCachedLocalAiModels(makeFullModelUrls(qwenId, { graph: "ONNX/model_q4.onnx" }), { hasWebGpu: true }),
     [],
     "Case-mismatched cache key must not report model ready",
   );
   assert.deepEqual(
-    detectCachedLocalAiModels([
-      "https://huggingface.co/onnx-community/Qwen2.5-0.5B-Instruct/resolve/main/onnx/model_q4.onnx?download=true",
-      "https://huggingface.co/onnx-community/Qwen2.5-0.5B-Instruct/resolve/main/tokenizer.json",
-      "https://huggingface.co/onnx-community/Qwen2.5-0.5B-Instruct/resolve/main/tokenizer_config.json",
-      "https://huggingface.co/onnx-community/Qwen2.5-0.5B-Instruct/resolve/main/config.json",
-    ]),
+    detectCachedLocalAiModels(makeFullModelUrls(qwenId, { graph: "onnx/model_q4.onnx?download=true" }), { hasWebGpu: true }),
     [],
     "Query-string cache key must not report model ready",
   );
-  assert.deepEqual(
-    detectCachedLocalAiModels([
-      "https://huggingface.co/onnx-community/Qwen2.5-0.5B-Instruct/resolve/v1/onnx/model_q4.onnx",
-      "https://huggingface.co/onnx-community/Qwen2.5-0.5B-Instruct/resolve/v1/tokenizer.json",
-      "https://huggingface.co/onnx-community/Qwen2.5-0.5B-Instruct/resolve/v1/tokenizer_config.json",
-      "https://huggingface.co/onnx-community/Qwen2.5-0.5B-Instruct/resolve/v1/config.json",
-    ]),
-    [],
-    "Non-main revision cache key must not report model ready",
-  );
-  // WebGPU-only q4f16 graph is NOT ready in a WASM-only browser, but IS ready when hasWebGpu=true
-  const webGpuOnlyUrls = [
-    "https://huggingface.co/onnx-community/Qwen2.5-0.5B-Instruct/resolve/main/onnx/model_q4f16.onnx",
-    "https://huggingface.co/onnx-community/Qwen2.5-0.5B-Instruct/resolve/main/tokenizer.json",
-    "https://huggingface.co/onnx-community/Qwen2.5-0.5B-Instruct/resolve/main/tokenizer_config.json",
-    "https://huggingface.co/onnx-community/Qwen2.5-0.5B-Instruct/resolve/main/config.json",
-  ];
-  assert.deepEqual(detectCachedLocalAiModels(webGpuOnlyUrls, { hasWebGpu: false }), []);
-  assert.deepEqual(detectCachedLocalAiModels(webGpuOnlyUrls, { hasWebGpu: true }), [
-    "onnx-community/Qwen2.5-0.5B-Instruct",
-  ]);
 
-  // Complete SmolLM2 + Qwen2.5 (exact .onnx graph + tokenizer.json + tokenizer_config.json + config.json)
-  const models = detectCachedLocalAiModels([
-    "https://huggingface.co/onnx-community/Qwen2.5-0.5B-Instruct/resolve/main/onnx/model_q4.onnx",
-    "https://huggingface.co/onnx-community/Qwen2.5-0.5B-Instruct/resolve/main/tokenizer.json",
-    "https://huggingface.co/onnx-community/Qwen2.5-0.5B-Instruct/resolve/main/tokenizer_config.json",
-    "https://huggingface.co/onnx-community/Qwen2.5-0.5B-Instruct/resolve/main/config.json",
-    "https://huggingface.co/HuggingFaceTB/SmolLM2-135M-Instruct/resolve/main/onnx/model_q4.onnx",
-    "https://huggingface.co/HuggingFaceTB/SmolLM2-135M-Instruct/resolve/main/tokenizer.json",
-    "https://huggingface.co/HuggingFaceTB/SmolLM2-135M-Instruct/resolve/main/tokenizer_config.json",
-    "https://huggingface.co/HuggingFaceTB/SmolLM2-135M-Instruct/resolve/main/config.json",
-  ]);
-  assert.deepEqual(models, [
-    "onnx-community/Qwen2.5-0.5B-Instruct",
-    "HuggingFaceTB/SmolLM2-135M-Instruct",
-  ]);
+  // WebGPU-only q4f16 graph is NOT ready in a WASM-only browser, but IS ready when hasWebGpu=true
+  const webGpuOnlyUrls = makeFullModelUrls(qwenId, { graph: "onnx/model_q4f16.onnx" });
+  assert.deepEqual(detectCachedLocalAiModels(webGpuOnlyUrls, { hasWebGpu: false }), []);
+  assert.deepEqual(detectCachedLocalAiModels(webGpuOnlyUrls, { hasWebGpu: true }), [qwenId]);
+
+  // Complete SmolLM2 + Qwen2.5 (all 5 exact CacheStorage keys each)
+  const models = detectCachedLocalAiModels([...qwenFull, ...makeFullModelUrls(smolId)]);
+  assert.deepEqual(models, [qwenId, smolId]);
 
   // lmLite-only ML cache (summary.mlCacheEntries > 0, localAiCacheEntries = 0) must NOT mark Local AI "partial"
   const ws = new Workspace(new LocalMemoryFs());

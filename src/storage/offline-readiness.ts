@@ -65,12 +65,13 @@ async function detectUsableWebGpu(): Promise<boolean> {
 }
 
 /**
- * Detects which built-in Neurodesk Local AI ONNX models have the exact, case-sensitive CacheStorage
- * keys requested by vendored `transformers.min.js` (`remoteHost: "https://huggingface.co/"`,
+ * Detects which built-in Neurodesk Local AI ONNX models have all 5 exact, case-sensitive CacheStorage
+ * keys fetched by vendored `transformers.min.js` (`remoteHost: "https://huggingface.co/"`,
  * `remotePathTemplate: "{model}/resolve/{revision}/"`, default `revision: "main"`):
  * - `https://huggingface.co/<modelId>/resolve/main/config.json`
  * - `https://huggingface.co/<modelId>/resolve/main/tokenizer.json`
  * - `https://huggingface.co/<modelId>/resolve/main/tokenizer_config.json`
+ * - `https://huggingface.co/<modelId>/resolve/main/generation_config.json`
  * - `https://huggingface.co/<modelId>/resolve/main/onnx/model_<dtype>.onnx` usable on the current
  *   device (`wasm` dtype always works; `webgpu` dtype is accepted only when `opts.hasWebGpu === true`).
  */
@@ -88,7 +89,8 @@ export function detectCachedLocalAiModels(
     if (
       !urlSet.has(`${base}/config.json`) ||
       !urlSet.has(`${base}/tokenizer.json`) ||
-      !urlSet.has(`${base}/tokenizer_config.json`)
+      !urlSet.has(`${base}/tokenizer_config.json`) ||
+      !urlSet.has(`${base}/generation_config.json`)
     ) {
       continue;
     }

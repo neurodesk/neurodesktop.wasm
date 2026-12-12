@@ -322,7 +322,7 @@ export const NEURODESK_AI_TOOL_SPECS: readonly AiToolSpec[] = [
     metadata: { title: "Zero-VM 3D Brain Mask" },
     needsApproval: true,
     description:
-      "Compute an instant Zero-VM 3D brain mask (Otsu + 3D largest connected component + interior hole fill) for a `.nii`/`.nii.gz` volume under `/data`, save `*_brainmask.nii.gz` to in-memory `/data` (mounted inputs automatically redirect to `derivatives/<mount>/<subpath>/`; explicit mounted host destinations are refused), and optionally open base + mask in NiiVue. Requires user approval.",
+      "Compute an instant Zero-VM 3D brain mask (Otsu + 3D largest connected component + interior hole fill) for a `.nii`/`.nii.gz` volume under `/data`, save `*_brainmask.nii.gz` to in-memory `/data` (when `outputPath` is omitted, mounted inputs automatically redirect to `derivatives/<mount>/<subpath>/`; explicit mounted host destinations are refused), and optionally open base + mask in NiiVue. Requires user approval.",
     inputSchema: makeAiJsonSchema({
       type: "object",
       properties: {
@@ -332,7 +332,7 @@ export const NEURODESK_AI_TOOL_SPECS: readonly AiToolSpec[] = [
         },
         outputPath: {
           type: "string",
-          description: "Optional non-mounted in-memory `.nii`/`.nii.gz` path relative to `/data` (defaults to `<stem>_brainmask.nii.gz`, automatically redirected to `derivatives/<mount>/<subpath>/` for any mounted input).",
+          description: "Optional non-mounted in-memory `.nii`/`.nii.gz` path relative to `/data` (when omitted, defaults to `<stem>_brainmask.nii.gz`, automatically redirected to `derivatives/<mount>/<subpath>/` if the input is mounted).",
         },
         openInNiivue: {
           type: "boolean",

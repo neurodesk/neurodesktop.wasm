@@ -30,12 +30,6 @@ export function sanitizeMountBaseName(
 }
 
 /**
- * Computes a writable output path for save-beside-input operations (QC ratings,
- * EEG events/channels, NiiVue ROI/cluster/bookmarks). When `wantedPath` falls inside
- * a read-only mounted folder `<mount>/<rel>`, redirects to `derivatives/<mount>/<rel>`
- * inside `/data` (in-memory/OPFS workspace) so read-only host data is never mutated.
- */
-/**
  * Resolves a non-mounted in-memory derivatives root folder (`derivatives`, falling back to
  * `neurodesk_derivatives`, `neurodesk_derivatives_1`, … if a mount was registered there).
  */
@@ -51,6 +45,12 @@ export function resolveMemoryDerivativesRoot(workspace: Pick<Workspace, "folders
   return prefix;
 }
 
+/**
+ * Computes a writable output path for save-beside-input operations (QC ratings,
+ * EEG events/channels, NiiVue ROI/cluster/bookmarks). When `wantedPath` falls inside
+ * a read-only mounted folder `<mount>/<rel>`, redirects to `derivatives/<mount>/<rel>`
+ * inside `/data` (in-memory/OPFS workspace) so read-only host data is never mutated.
+ */
 export function outputPathFor(
   workspace: Workspace,
   wantedPath: string,
