@@ -223,7 +223,9 @@ export function parseJupyterPrecacheManifest(raw: unknown): JupyterPrecacheManif
     if (!isSafeRelativeManifestPath(rec.path)) {
       throw new Error(`Unsafe JupyterLite precache manifest path: ${String(rec.path)}`);
     }
-    if (seen.has(rec.path)) continue;
+    if (seen.has(rec.path)) {
+      throw new Error(`Duplicate JupyterLite precache manifest path: ${rec.path}`);
+    }
     seen.add(rec.path);
     if (typeof rec.bytes !== "number" || !Number.isInteger(rec.bytes) || rec.bytes < 0) {
       throw new Error(`Invalid byte length in JupyterLite precache manifest for ${rec.path}.`);
@@ -552,19 +554,50 @@ async function runStagedJupyterPrecache(
         }),
       );
 
-      // Best-effort cleanup AFTER publish: re-read the live pointer so we NEVER delete the active
-      // generation. When holding the cross-tab Web Lock we can safely retire all superseded `gen-*`
-      // buckets; without Web Locks, retire only the prior generation we observed before staging
-      // so concurrent writers never delete each other's active or staging generations.
+      // Re-verify AFTER pointer write so a concurrent clear without Web Locks cannot leave a
+      // dangling active pointer while reporting success.
+      if (!(await cs.has(genCacheName))) {
+        try {
+          if (await cs.has(JUPYTER_SHELL_ACTIVE_CACHE_NAME)) {
+            const livePtr = await cs.open(JUPYTER_SHELL_ACTIVE_CACHE_NAME);
+            const checkResp = await livePtr.match(activePtrUrl);
+            if (checkResp) {
+              const checkData = (await checkResp.clone().json()) as { cacheName?: unknown };
+              if (checkData?.cacheName === genCacheName) {
+                await livePtr.delete(activePtrUrl).catch(() => false);
+              }
+            }
+          }
+        } catch {}
+        throw new Error("Staged JupyterLite precache generation was cleared concurrently during publication.");
+      }
+
+      // Best-effort cleanup AFTER publish: collect ALL active generation names across every
+      // deployment path on this origin stored in `JUPYTER_SHELL_ACTIVE_CACHE_NAME` so refreshing
+      // `/deploy-b/` NEVER deletes `/deploy-a/`'s active generation.
       try {
-        const liveActiveName = await resolveActiveJupyterShellCacheName(baseHref, cs);
+        const protectedCaches = new Set<string>([genCacheName]);
+        if (await cs.has(JUPYTER_SHELL_ACTIVE_CACHE_NAME)) {
+          const livePtrCache = await cs.open(JUPYTER_SHELL_ACTIVE_CACHE_NAME);
+          const ptrKeys = await livePtrCache.keys();
+          for (const req of ptrKeys) {
+            try {
+              const resp = await livePtrCache.match(req);
+              if (!resp) continue;
+              const data = (await resp.clone().json()) as { cacheName?: unknown };
+              if (typeof data?.cacheName === "string" && data.cacheName.startsWith(JUPYTER_SHELL_GEN_PREFIX)) {
+                protectedCaches.add(data.cacheName);
+              }
+            } catch {}
+          }
+        }
         if (heldExclusiveLock) {
           const names = await cs.keys();
           await Promise.all(
             names
               .filter(
                 (n) =>
-                  (n.startsWith(JUPYTER_SHELL_GEN_PREFIX) && n !== genCacheName && n !== liveActiveName) ||
+                  (n.startsWith(JUPYTER_SHELL_GEN_PREFIX) && !protectedCaches.has(n)) ||
                   n === JUPYTER_SHELL_CACHE_NAME,
               )
               .map((n) => cs.delete(n).catch(() => false)),
@@ -572,8 +605,7 @@ async function runStagedJupyterPrecache(
         } else {
           if (
             previousActiveName &&
-            previousActiveName !== genCacheName &&
-            previousActiveName !== liveActiveName &&
+            !protectedCaches.has(previousActiveName) &&
             previousActiveName.startsWith(JUPYTER_SHELL_GEN_PREFIX)
           ) {
             await cs.delete(previousActiveName).catch(() => false);
@@ -726,6 +758,15 @@ export async function cacheJupyterLiteShell(opts?: {
 export async function clearJupyterLiteShellCache(cacheStorage?: CacheStorage): Promise<boolean> {
   const cs = cacheStorage ?? (typeof caches !== "undefined" ? caches : undefined);
   if (!cs) return false;
+  // Cancel any in-tab precache runs immediately so Clear doesn't stall waiting for a 26 MiB download.
+  const runMap = activePrecacheRuns.get(cs);
+  if (runMap) {
+    for (const run of runMap.values()) {
+      try {
+        run.ac.abort();
+      } catch {}
+    }
+  }
   return await withOptionalPrecacheLock(undefined, async () => {
     let deletedAny = false;
     try {

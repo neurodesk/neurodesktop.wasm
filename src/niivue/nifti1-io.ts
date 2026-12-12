@@ -110,7 +110,7 @@ export function computeAffineVoxelVolumeMm3(
   affineMm: Mat4 | undefined,
   pixDimsMm: readonly [number, number, number],
 ): number {
-  if (affineMm) {
+  if (isValidSpatialAffine(affineMm)) {
     const det = Math.abs(affineDet3x3(affineMm));
     if (Number.isFinite(det) && det > 0) return det;
   }

@@ -679,19 +679,21 @@ export async function openBrainVision(bridge: NeurodeskBridge, vhdrPath: string)
   const resolutions: number[] = [];
   const channels: EegChannelInfo[] = [];
   for (let i = 1; i <= numChannels; i++) {
-    const raw = chSection?.get(`Ch${i}`) ?? `Ch${i},,1,µV`;
+    const raw = chSection?.get(`Ch${i}`) ?? `Ch${i},,1,`;
     const parts = raw.split(",");
     const label = parts[0]?.trim() || `Ch${i}`;
     const resStr = parts[2]?.trim();
     const resNum = resStr ? Number(resStr) : 1;
     const resolution = Number.isFinite(resNum) && resNum !== 0 ? resNum : 1;
-    const unit = parts[3]?.trim() || "µV";
+    const rawUnit = parts[3]?.trim() ?? "";
+    const unit = rawUnit || "µV";
     resolutions.push(resolution);
     channels.push({
       index: i - 1,
       rawIndex: i - 1,
       label,
       unit,
+      rawUnit,
       sampleRate,
       isEegEligible: isEegChannel(label, unit),
     });

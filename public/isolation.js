@@ -44,9 +44,8 @@ let pyodideWriteChain = Promise.resolve();
 async function resolveActiveJupyterShellCacheName() {
   try {
     if (await caches.has(JUPYTER_SHELL_ACTIVE_CACHE_NAME)) {
-      const ptrCache = await caches.open(JUPYTER_SHELL_ACTIVE_CACHE_NAME);
       const ptrUrl = new URL("jupyter/precache-active.json", self.registration.scope).href;
-      const ptrResp = await ptrCache.match(ptrUrl);
+      const ptrResp = await caches.match(ptrUrl, { cacheName: JUPYTER_SHELL_ACTIVE_CACHE_NAME });
       if (ptrResp) {
         const data = await ptrResp.clone().json();
         if (
@@ -64,6 +63,26 @@ async function resolveActiveJupyterShellCacheName() {
     }
   } catch {}
   return null;
+}
+
+/**
+ * Looks up a request against the active verified JupyterLite precache generation using
+ * `caches.match(..., { cacheName })` (so a concurrently retired cache is NEVER recreated empty)
+ * and retries once if a refresh switched the active pointer mid-lookup.
+ */
+async function matchActiveJupyterShell(keys) {
+  let prevActive = null;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const activeName = await resolveActiveJupyterShellCacheName();
+    if (!activeName || activeName === prevActive) return undefined;
+    prevActive = activeName;
+    for (const key of keys) {
+      if (!key) continue;
+      const hit = await caches.match(key, { cacheName: activeName });
+      if (hit) return hit;
+    }
+  }
+  return undefined;
 }
 
 self.addEventListener("install", event => event.waitUntil(self.skipWaiting()));
@@ -372,14 +391,11 @@ self.addEventListener("fetch", event => {
       } catch (networkErr) {
         try {
           if (jupyterShellAsset) {
-            const activeName = await resolveActiveJupyterShellCacheName();
-            if (activeName) {
-              const jCache = await caches.open(activeName);
-              const cached =
-                (await jCache.match(shellKey)) ||
-                (url.pathname.endsWith("/") ? await jCache.match(`${shellKey}index.html`) : undefined);
-              if (cached) return withIsolationHeaders(cached);
-            }
+            const cached = await matchActiveJupyterShell([
+              shellKey,
+              url.pathname.endsWith("/") ? `${shellKey}index.html` : null,
+            ]);
+            if (cached) return withIsolationHeaders(cached);
           }
           if (!jupyterShellAsset && (await caches.has(SHELL_CACHE_NAME))) {
             const cache = await caches.open(SHELL_CACHE_NAME);
@@ -447,16 +463,13 @@ self.addEventListener("fetch", event => {
         return needsIsolation ? withIsolationHeaders(response) : response;
       } catch (networkErr) {
         try {
-          const activeName = await resolveActiveJupyterShellCacheName();
-          if (activeName) {
-            const jCache = await caches.open(activeName);
-            const cached =
-              (await jCache.match(request)) ||
-              (url.search ? await jCache.match(canonicalKey) : undefined) ||
-              (url.pathname.endsWith("/") ? await jCache.match(`${canonicalKey}index.html`) : undefined);
-            if (cached) {
-              return needsIsolation ? withIsolationHeaders(cached) : cached;
-            }
+          const cached = await matchActiveJupyterShell([
+            request,
+            url.search ? canonicalKey : null,
+            url.pathname.endsWith("/") ? `${canonicalKey}index.html` : null,
+          ]);
+          if (cached) {
+            return needsIsolation ? withIsolationHeaders(cached) : cached;
           }
         } catch {}
         throw networkErr;

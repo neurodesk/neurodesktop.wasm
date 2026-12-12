@@ -12,7 +12,7 @@ import { buildWorkshopShareLink } from "../../jupyter/src/workshop-link.ts";
 import { Workspace } from "../../src/app/files.ts";
 import { runAtlasVolumetry, runVolumeMath, type StorageBridgeContext } from "../../src/jupyter/storage-bridge.ts";
 import { saveBrainMaskArtifact } from "../../src/niivue/brain-mask.ts";
-import { decodeNifti1Volume, gunzipNiftiIfNeeded } from "../../src/niivue/nifti1-io.ts";
+import { computeAffineVoxelVolumeMm3, decodeNifti1Volume, gunzipNiftiIfNeeded } from "../../src/niivue/nifti1-io.ts";
 import { computeVolumeMathNiftiBytes } from "../../src/niivue/volume-math.ts";
 import { computeVolumetryFromNiftiBytes, formatVolumetryTsv } from "../../src/niivue/volumetry.ts";
 import { LocalMemoryFs } from "../../src/storage/memory-fs.ts";
@@ -1247,4 +1247,152 @@ test("Wave AF Round 3: concurrent cross-tab precache handles preserve active gen
     insufficientData: false,
   });
   assert.equal(risingBp.peakAlphaHz, null, "Last Nyquist bin must not be reported as a local alpha peak");
+});
+
+test("Wave AF Round 4: multi-deploy same-origin isolation, unlocked clear-vs-publish race, duplicate manifest rejection, blank BrainVision unit, and singular affine fallback", async () => {
+  const sharedStore = new Map<string, MemoryCache>();
+  const makeHandle = (): CacheStorage =>
+    ({
+      has: async (n: string) => sharedStore.has(n),
+      open: async (n: string) => {
+        let c = sharedStore.get(n);
+        if (!c) {
+          c = new MemoryCache();
+          sharedStore.set(n, c);
+        }
+        return c;
+      },
+      delete: async (n: string) => sharedStore.delete(n),
+      keys: async () => [...sharedStore.keys()],
+    }) as unknown as CacheStorage;
+
+  const signedA = makeSignedManifest("v-deploy-a", BASE_BOOT_FILES);
+  const signedB = makeSignedManifest("v-deploy-b", [
+    ...BASE_BOOT_FILES.slice(0, -1),
+    { path: "build/bundle.abc.js", body: "console.log('deploy-b');", ct: "application/javascript" },
+  ]);
+  const makeFetchFor = (base: string, signed: ReturnType<typeof makeSignedManifest>): typeof fetch => {
+    const jBase = new URL("./jupyter/", base).href;
+    return (async (input: RequestInfo | URL) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      if (url === `${jBase}precache-manifest.json`) {
+        return new Response(JSON.stringify(signed.manifest), { status: 200, headers: { "Content-Type": "application/json" } });
+      }
+      const hit = signed.serverMap.get(url.slice(jBase.length))!;
+      return new Response(hit.body, { status: 200, headers: { "Content-Type": hit.ct } });
+    }) as typeof fetch;
+  };
+
+  // 1. Multi-deployment on same origin: caching /deploy-b/ under Web Locks MUST NOT delete /deploy-a/'s active gen
+  const baseA = "https://neurodesk.github.io/deploy-a/jupyter.html";
+  const baseB = "https://neurodesk.github.io/deploy-b/jupyter.html";
+  await cacheJupyterLiteShell({ baseHref: baseA, cacheStorage: makeHandle(), fetchImpl: makeFetchFor(baseA, signedA) });
+  await cacheJupyterLiteShell({ baseHref: baseB, cacheStorage: makeHandle(), fetchImpl: makeFetchFor(baseB, signedB) });
+  const auditA = await auditJupyterShellCache(baseA, makeHandle());
+  const auditB = await auditJupyterShellCache(baseB, makeHandle());
+  assert.equal(auditA.complete, true, "/deploy-a/ active generation must survive /deploy-b/ locked cleanup");
+  assert.equal(auditB.complete, true);
+
+  // 2. Without Web Locks: if Clear deletes staging bucket right before pointer put, precache MUST fail & leave no dangling pointer
+  const origLocksDesc = Object.getOwnPropertyDescriptor(globalThis.navigator, "locks");
+  Object.defineProperty(globalThis.navigator, "locks", { value: undefined, configurable: true });
+  try {
+    const raceStore = new Map<string, MemoryCache>();
+    let clearedOnce = false;
+    const raceCs = {
+      has: async (n: string) => raceStore.has(n),
+      open: async (n: string) => {
+        if (n === JUPYTER_SHELL_ACTIVE_CACHE_NAME && !clearedOnce) {
+          clearedOnce = true;
+          // Simulate another tab clearing all generation buckets right after pre-publish cs.has()
+          for (const k of [...raceStore.keys()]) raceStore.delete(k);
+        }
+        let c = raceStore.get(n);
+        if (!c) {
+          c = new MemoryCache();
+          raceStore.set(n, c);
+        }
+        return c;
+      },
+      delete: async (n: string) => raceStore.delete(n),
+      keys: async () => [...raceStore.keys()],
+    } as unknown as CacheStorage;
+    await assert.rejects(
+      cacheJupyterLiteShell({ baseHref: baseA, cacheStorage: raceCs, fetchImpl: makeFetchFor(baseA, signedA) }),
+      /cleared concurrently/i,
+    );
+    const auditAfterRace = await auditJupyterShellCache(baseA, raceCs);
+    assert.equal(auditAfterRace.complete, false);
+    assert.equal(auditAfterRace.manifestCached, false);
+  } finally {
+    if (origLocksDesc) {
+      Object.defineProperty(globalThis.navigator, "locks", origLocksDesc);
+    }
+  }
+
+  // 3. Duplicate manifest path MUST be rejected (cannot bypass sha256 validation)
+  const dupManifest = {
+    ...signedA.manifest,
+    files: [...signedA.manifest.files, { path: "index.html", bytes: 1 }],
+  };
+  assert.throws(() => parseJupyterPrecacheManifest(dupManifest), /Duplicate/i);
+
+  // 4. Blank BrainVision .vhdr unit MUST report unitAssumedUv=true and unitNormalizedToUv=false
+  const ws = new Workspace(new LocalMemoryFs());
+  const fs = 256;
+  const nSamp = fs * 4;
+  const eegData = new Float32Array(nSamp);
+  for (let i = 0; i < nSamp; i++) eegData[i] = 20 * Math.sin((2 * Math.PI * 10 * i) / fs);
+  const vhdr = [
+    "Brain Vision Data Exchange Header File Version 1.0",
+    "[Common Infos]",
+    "DataFile=bv_blank.eeg",
+    "DataFormat=BINARY",
+    "DataOrientation=MULTIPLEXED",
+    "NumberOfChannels=1",
+    `SamplingInterval=${1_000_000 / fs}`,
+    "[Binary Infos]",
+    "BinaryFormat=IEEE_FLOAT_32",
+    "[Channel Infos]",
+    "Ch1=Oz,,1,",
+    "",
+  ].join("\n");
+  await ws.write("bv_blank.vhdr", new TextEncoder().encode(vhdr));
+  await ws.write("bv_blank.eeg", new Uint8Array(eegData.buffer));
+
+  const bridge = {
+    stat: async (p: string) => {
+      const st = ws.memory.stat(`/${p}`);
+      if (!st) throw new Error(`Not found: ${p}`);
+      return { dir: st.type === "dir", size: st.size, mtimeMs: st.mtimeMs };
+    },
+    read: async (p: string) => {
+      const data = await ws.read(p);
+      if (!data) throw new Error(`Not found: ${p}`);
+      return data;
+    },
+    readRange: async (p: string, off: number, len: number) => {
+      const data = await ws.read(p);
+      if (!data) throw new Error(`Not found: ${p}`);
+      return data.subarray(off, Math.min(data.byteLength, off + len));
+    },
+  } as unknown as NeurodeskBridge;
+  const tools = new Map(
+    createNeurodeskAiTools({ getBridge: () => bridge, executeCommand: async () => ({}) }).map((t) => [t.name, t.tool]),
+  );
+  const bvRes = (await tools.get("neurodesk_eeg_bandpower")!.execute({ path: "bv_blank.vhdr", durationSec: 4 })) as Record<string, unknown>;
+  assert.equal(bvRes.success, true);
+  const bvCh0 = (bvRes.channels as Array<Record<string, unknown>>)[0];
+  assert.equal(bvCh0.unitAssumedUv, true);
+  assert.equal(bvCh0.unitNormalizedToUv, false);
+  assert.equal(bvCh0.peakAlphaHz, 10);
+
+  // 5. Nearly singular (collinear columns) affine passed to computeAffineVoxelVolumeMm3 falls back to pixDimsMm
+  const nearSingular: [number, number, number, number, number, number, number, number, number, number, number, number, number, number, number, number] = [
+    1, 1, 0, 0,
+    1, 1 + 1e-12, 0, 0,
+    0, 0, 1, 0,
+    0, 0, 0, 1,
+  ];
+  assert.equal(computeAffineVoxelVolumeMm3(nearSingular, [2, 3, 4]), 24);
 });
