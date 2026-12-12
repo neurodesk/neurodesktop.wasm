@@ -42,17 +42,23 @@ let assetWriteChain = Promise.resolve();
 let pyodideWriteChain = Promise.resolve();
 
 async function listScopedActiveJupyterPointers() {
-  if (!(await caches.has(JUPYTER_SHELL_ACTIVE_CACHE_NAME))) return [];
+  if (!(await caches.has(JUPYTER_SHELL_ACTIVE_CACHE_NAME))) {
+    return { candidates: [], sawVanishedPointer: false };
+  }
   const ptrCache = await caches.open(JUPYTER_SHELL_ACTIVE_CACHE_NAME);
   const exactPtrUrl = new URL("jupyter/precache-active.json", self.registration.scope).href;
   const scopedPrefix = `${exactPtrUrl}?gen=`;
   const reqs = await ptrCache.keys();
   const candidates = [];
+  let sawVanishedPointer = false;
   for (const req of reqs) {
     if (req.url !== exactPtrUrl && !req.url.startsWith(scopedPrefix)) continue;
     try {
       const resp = await caches.match(req, { cacheName: JUPYTER_SHELL_ACTIVE_CACHE_NAME });
-      if (!resp) continue;
+      if (!resp) {
+        sawVanishedPointer = true;
+        continue;
+      }
       const data = await resp.clone().json();
       if (data && typeof data.cacheName === "string" && data.cacheName.startsWith(JUPYTER_SHELL_GEN_PREFIX)) {
         const ts = typeof data.publishedAtMs === "number" && Number.isFinite(data.publishedAtMs) ? data.publishedAtMs : 0;
@@ -69,22 +75,23 @@ async function listScopedActiveJupyterPointers() {
           ? 1
           : 0,
   );
-  return candidates;
+  return { candidates, sawVanishedPointer };
 }
 
 async function resolveActiveJupyterShellCacheName() {
   try {
-    // Re-scan once if a candidate vanished while we checked `caches.has()` during a live refresh swap.
+    // Re-scan once if a pointer vanished between keys()/match() OR a generation vanished
+    // at caches.has() during a live refresh swap.
     for (let pass = 0; pass < 2; pass++) {
-      const candidates = await listScopedActiveJupyterPointers();
-      let sawMissingCandidate = false;
+      const { candidates, sawVanishedPointer } = await listScopedActiveJupyterPointers();
+      let sawMissing = sawVanishedPointer;
       for (const c of candidates) {
         if (await caches.has(c.cacheName)) {
           return c.cacheName;
         }
-        sawMissingCandidate = true;
+        sawMissing = true;
       }
-      if (!sawMissingCandidate) break;
+      if (!sawMissing) break;
     }
     if (await caches.has(JUPYTER_SHELL_LEGACY_CACHE_NAME)) {
       return JUPYTER_SHELL_LEGACY_CACHE_NAME;

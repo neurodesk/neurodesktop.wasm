@@ -25,6 +25,7 @@ import {
   JUPYTER_SHELL_ACTIVE_CACHE_NAME,
   JUPYTER_SHELL_CACHE_NAME,
   parseJupyterPrecacheManifest,
+  resolveActiveJupyterShellCacheName,
 } from "../../src/storage/offline-readiness.ts";
 
 // ---------------------------------------------------------------------------
@@ -1327,31 +1328,38 @@ test("Wave AF Round 4: multi-deploy same-origin isolation, unlocked clear-vs-pub
     const remainingPtrKeys = activePtrBucket ? await activePtrBucket.keys() : [];
     assert.equal(remainingPtrKeys.length, 0, "Dangling pointer entry must be absent after concurrent clear");
 
-    // (b) Interleave Tab B publishing while Tab A's rollback cleanup is paused: Tab B's pointer MUST survive!
+    // (b) Interleave Tab B publishing right BEFORE Tab A deletes its rollback pointer
+    //     (i.e. inside livePtr.delete(), after any compare-then-delete read would already have succeeded).
+    //     Tab A's rollback MUST delete ONLY its own `?gen=...` key, preserving Tab B's pointer!
     const interleaveStore = new Map<string, MemoryCache>();
     let pausedResolve!: () => void;
-    let enteredRollback!: () => void;
-    const rollbackEntered = new Promise<void>((r) => { enteredRollback = r; });
-    const resumeRollback = new Promise<void>((r) => { pausedResolve = r; });
-    let activeOpenCount = 0;
+    let enteredDelete!: () => void;
+    const deleteEntered = new Promise<void>((r) => { enteredDelete = r; });
+    const resumeDelete = new Promise<void>((r) => { pausedResolve = r; });
+    let clearedForInterleave = false;
     const tabACs = {
       has: async (n: string) => interleaveStore.has(n),
       open: async (n: string) => {
-        if (n === JUPYTER_SHELL_ACTIVE_CACHE_NAME) {
-          activeOpenCount++;
-          if (activeOpenCount === 1) {
-            // Clear Tab A's staging bucket right before Tab A writes its pointer
-            for (const k of [...interleaveStore.keys()]) interleaveStore.delete(k);
-          } else if (activeOpenCount === 2) {
-            // Pause right inside Tab A's rollback cleanup so Tab B publishes first!
-            enteredRollback();
-            await resumeRollback;
-          }
+        if (n === JUPYTER_SHELL_ACTIVE_CACHE_NAME && !clearedForInterleave) {
+          clearedForInterleave = true;
+          for (const k of [...interleaveStore.keys()]) interleaveStore.delete(k);
         }
         let c = interleaveStore.get(n);
         if (!c) {
           c = new MemoryCache();
           interleaveStore.set(n, c);
+        }
+        if (n === JUPYTER_SHELL_ACTIVE_CACHE_NAME) {
+          return {
+            match: (req: RequestInfo | URL) => c!.match(req),
+            put: (req: RequestInfo | URL, resp: Response) => c!.put(req, resp),
+            keys: () => c!.keys(),
+            delete: async (req: RequestInfo | URL) => {
+              enteredDelete();
+              await resumeDelete;
+              return c!.delete(req);
+            },
+          };
         }
         return c;
       },
@@ -1377,7 +1385,7 @@ test("Wave AF Round 4: multi-deploy same-origin isolation, unlocked clear-vs-pub
       cacheStorage: tabACs,
       fetchImpl: makeFetchFor(baseA, signedA),
     });
-    await rollbackEntered;
+    await deleteEntered;
     const tabBRes = await cacheJupyterLiteShell({
       baseHref: baseA,
       cacheStorage: tabBCs,
@@ -1389,6 +1397,79 @@ test("Wave AF Round 4: multi-deploy same-origin isolation, unlocked clear-vs-pub
     const auditAfterInterleave = await auditJupyterShellCache(baseA, tabBCs);
     assert.equal(auditAfterInterleave.complete, true, "Tab A rollback must NEVER delete Tab B's newer pointer");
     assert.equal(auditAfterInterleave.version, "v-deploy-b");
+
+    // (c) Two overlapping unlocked refreshes followed by a sequential unlocked refresh MUST retire
+    //     ALL superseded pointers and obsolete generations for THIS deployment (leaving exactly 1 gen-*).
+    const gcStore = new Map<string, MemoryCache>();
+    const makeGcHandle = (): CacheStorage =>
+      ({
+        has: async (n: string) => gcStore.has(n),
+        open: async (n: string) => {
+          let c = gcStore.get(n);
+          if (!c) {
+            c = new MemoryCache();
+            gcStore.set(n, c);
+          }
+          return c;
+        },
+        delete: async (n: string) => gcStore.delete(n),
+        keys: async () => [...gcStore.keys()],
+      }) as unknown as CacheStorage;
+    const signedC = makeSignedManifest("v-deploy-c", [
+      ...BASE_BOOT_FILES.slice(0, -1),
+      { path: "build/bundle.abc.js", body: "console.log('deploy-c');", ct: "application/javascript" },
+    ]);
+    await Promise.all([
+      cacheJupyterLiteShell({ baseHref: baseA, cacheStorage: makeGcHandle(), fetchImpl: makeFetchFor(baseA, signedA) }),
+      cacheJupyterLiteShell({ baseHref: baseA, cacheStorage: makeGcHandle(), fetchImpl: makeFetchFor(baseA, signedB) }),
+    ]);
+    // Ensure a strictly newer millisecond timestamp for the sequential refresh
+    await new Promise((r) => setTimeout(r, 5));
+    await cacheJupyterLiteShell({ baseHref: baseA, cacheStorage: makeGcHandle(), fetchImpl: makeFetchFor(baseA, signedC) });
+    const remainingGens = [...gcStore.keys()].filter((n) => n.startsWith("neurodesk-jupyter-shell-gen-"));
+    assert.equal(remainingGens.length, 1, `Expected exactly 1 generation after sequential unlocked refresh, got ${JSON.stringify(remainingGens)}`);
+    const remainingGcPtrs = await gcStore.get(JUPYTER_SHELL_ACTIVE_CACHE_NAME)!.keys();
+    assert.equal(remainingGcPtrs.length, 1, "Expected exactly 1 active pointer after sequential unlocked refresh");
+
+    // (d) Pointer vanishing between keys() and match() during a live refresh MUST trigger re-scan and resolve newGen
+    const vanishStore = new Map<string, MemoryCache>();
+    const ptrBucket = new MemoryCache();
+    vanishStore.set(JUPYTER_SHELL_ACTIVE_CACHE_NAME, ptrBucket);
+    const oldGen = "neurodesk-jupyter-shell-gen-old-1";
+    const newGen = "neurodesk-jupyter-shell-gen-new-2";
+    vanishStore.set(newGen, new MemoryCache());
+    const basePtr = new URL("./jupyter/precache-active.json", baseA).href;
+    const oldPtrKey = `${basePtr}?gen=${encodeURIComponent(oldGen)}`;
+    const newPtrKey = `${basePtr}?gen=${encodeURIComponent(newGen)}`;
+    await ptrBucket.put(oldPtrKey, new Response(JSON.stringify({ cacheName: oldGen, publishedAtMs: 100 })));
+    let simulatedSwap = false;
+    const vanishCs = {
+      has: async (n: string) => vanishStore.has(n),
+      open: async (n: string) => {
+        const c = vanishStore.get(n)!;
+        if (n !== JUPYTER_SHELL_ACTIVE_CACHE_NAME) return c;
+        return {
+          keys: () => c.keys(),
+          match: async (req: RequestInfo | URL) => {
+            const url = typeof req === "string" ? req : req instanceof URL ? req.href : req.url;
+            if (!simulatedSwap && url === oldPtrKey) {
+              simulatedSwap = true;
+              // Simulate refresh retiring oldPtrKey and publishing newPtrKey right between keys() and match()!
+              await c.delete(oldPtrKey);
+              await c.put(newPtrKey, new Response(JSON.stringify({ cacheName: newGen, publishedAtMs: 200 })));
+              return undefined;
+            }
+            return c.match(req);
+          },
+          put: (req: RequestInfo | URL, resp: Response) => c.put(req, resp),
+          delete: (req: RequestInfo | URL) => c.delete(req),
+        };
+      },
+      delete: async (n: string) => vanishStore.delete(n),
+      keys: async () => [...vanishStore.keys()],
+    } as unknown as CacheStorage;
+    const resolvedAfterVanish = await resolveActiveJupyterShellCacheName(baseA, vanishCs);
+    assert.equal(resolvedAfterVanish, newGen, "Resolver must re-scan when an enumerated pointer vanishes before match()");
   } finally {
     if (origLocksDesc) {
       Object.defineProperty(globalThis.navigator, "locks", origLocksDesc);
@@ -1397,7 +1478,7 @@ test("Wave AF Round 4: multi-deploy same-origin isolation, unlocked clear-vs-pub
     }
   }
 
-  // 3. Duplicate manifest paths (both exact and URL-normalized equivalent) MUST be rejected
+  // 3. Duplicate manifest paths (exact & URL-normalized) AND percent-encoded traversal (%2e%2e) MUST be rejected
   const dupManifest = {
     ...signedA.manifest,
     files: [...signedA.manifest.files, { path: "index.html", bytes: 1 }],
@@ -1412,6 +1493,14 @@ test("Wave AF Round 4: multi-deploy same-origin isolation, unlocked clear-vs-pub
     ],
   };
   assert.throws(() => parseJupyterPrecacheManifest(normDupManifest), /Duplicate/i);
+  const encodedTraversalManifest = {
+    ...signedA.manifest,
+    files: [
+      ...signedA.manifest.files,
+      { path: "%2e%2e/escape.js", bytes: 2, sha256: "a".repeat(64) },
+    ],
+  };
+  assert.throws(() => parseJupyterPrecacheManifest(encodedTraversalManifest), /Unsafe/i);
 
   // 4. Blank BrainVision .vhdr unit MUST report unitAssumedUv=true and unitNormalizedToUv=false
   const ws = new Workspace(new LocalMemoryFs());
