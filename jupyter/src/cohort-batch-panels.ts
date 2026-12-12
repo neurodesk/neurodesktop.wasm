@@ -79,14 +79,12 @@ export function createCohortBatchPanels(host: CohortBatchPanelsHost): CohortBatc
   let voluGen = 0;
   let voluAbort: AbortController | undefined;
   let lastVolumetryResult: CohortVolumetryResult | undefined;
-  let lastVoluLongTsvPath: string | undefined;
-  let lastVoluWideTsvPath: string | undefined;
+  const voluExportPaths = new WeakMap<CohortVolumetryResult, { longPath: string; widePath: string }>();
 
   let eegGen = 0;
   let eegAbort: AbortController | undefined;
   let lastEegResult: CohortEegBandpowerResult | undefined;
-  let lastEegLongTsvPath: string | undefined;
-  let lastEegWideTsvPath: string | undefined;
+  const eegExportPaths = new WeakMap<CohortEegBandpowerResult, { longPath: string; widePath: string }>();
 
   // --- Batch MRI Atlas Volumetry Bar ---
   const volumetryBar = document.createElement("div");
@@ -265,8 +263,6 @@ export function createCohortBatchPanels(host: CohortBatchPanelsHost): CohortBatc
       );
       if (gen !== voluGen || host.isDisposed()) return;
       lastVolumetryResult = res;
-      lastVoluLongTsvPath = undefined;
-      lastVoluWideTsvPath = undefined;
       exportVoluBtn.disabled = res.rows.length === 0;
       openVoluNbBtn.disabled = res.rows.length === 0;
       renderBatchVolumetryTable(res);
@@ -295,43 +291,47 @@ export function createCohortBatchPanels(host: CohortBatchPanelsHost): CohortBatc
     }
   }
 
-  async function exportVolumetryTsv(): Promise<{ longPath: string; widePath: string } | undefined> {
-    if (!lastVolumetryResult) return undefined;
+  async function exportVolumetryTsv(
+    targetResult: CohortVolumetryResult | undefined = lastVolumetryResult,
+  ): Promise<{ longPath: string; widePath: string } | undefined> {
+    if (!targetResult) return undefined;
     try {
-      const longTsv = formatCohortVolumetryLongTsv(lastVolumetryResult);
-      const wideTsv = formatCohortVolumetryWideTsv(lastVolumetryResult);
+      const longTsv = formatCohortVolumetryLongTsv(targetResult);
+      const wideTsv = formatCohortVolumetryWideTsv(targetResult);
       const longPath = await commitMemoryText("derivatives/cohort_volumetry.tsv", longTsv);
       const widePath = await commitMemoryText("derivatives/cohort_volumetry_wide.tsv", wideTsv);
-      lastVoluLongTsvPath = longPath;
-      lastVoluWideTsvPath = widePath;
+      voluExportPaths.set(targetResult, { longPath, widePath });
       await host.app.commands.execute("filebrowser:refresh").catch(() => {});
-      host.setStatus(`Exported cohort volumetry TSVs to /data/${longPath} & /data/${widePath}.`);
+      if (!host.isDisposed() && targetResult === lastVolumetryResult) {
+        host.setStatus(`Exported cohort volumetry TSVs to /data/${longPath} & /data/${widePath}.`);
+      }
       return { longPath, widePath };
     } catch (err) {
-      void showErrorMessage("Export Volumetry TSV Failed", errorMessage(err));
+      if (!host.isDisposed() && targetResult === lastVolumetryResult) {
+        void showErrorMessage("Export Volumetry TSV Failed", errorMessage(err));
+      }
       return undefined;
     }
   }
 
   async function openVolumetryNotebook(): Promise<void> {
-    if (!lastVolumetryResult) return;
-    let longPath = lastVoluLongTsvPath;
-    let widePath = lastVoluWideTsvPath;
-    if (!longPath || !widePath) {
-      const exported = await exportVolumetryTsv();
-      if (!exported) return;
-      longPath = exported.longPath;
-      widePath = exported.widePath;
+    const res = lastVolumetryResult;
+    if (!res) return;
+    let paths = voluExportPaths.get(res);
+    if (!paths) {
+      paths = await exportVolumetryTsv(res);
+      if (!paths || host.isDisposed() || res !== lastVolumetryResult) return;
     }
     try {
       const nbJson = buildCohortVolumetryNotebook({
-        longTsvPath: longPath,
-        wideTsvPath: widePath,
-        atlasPath: lastVolumetryResult.atlasPath,
-        scannedSubjects: lastVolumetryResult.scannedSubjects,
-        roiCount: lastVolumetryResult.groupSummary.length,
+        longTsvPath: paths.longPath,
+        wideTsvPath: paths.widePath,
+        atlasPath: res.atlasPath,
+        scannedSubjects: res.scannedSubjects,
+        roiCount: res.groupSummary.length,
       });
       const nbPath = await commitMemoryText("derivatives/cohort_volumetry_stats.ipynb", nbJson);
+      if (host.isDisposed() || res !== lastVolumetryResult) return;
       await host.app.commands.execute("filebrowser:refresh").catch(() => {});
       await host.app.commands.execute("docmanager:open", { path: nbPath });
       host.setStatus(`Opened Cohort Volumetry stats notebook: /data/${nbPath}`);
@@ -408,12 +408,25 @@ export function createCohortBatchPanels(host: CohortBatchPanelsHost): CohortBatc
       li.textContent = w;
       list.append(li);
     }
-    if (warnings.length > shown.length) {
-      const li = document.createElement("li");
-      li.textContent = `… and ${warnings.length - shown.length} more warning(s) (see TSV export).`;
-      list.append(li);
-    }
     box.append(list);
+    if (warnings.length > shown.length) {
+      const remaining = warnings.slice(shown.length);
+      const details = document.createElement("details");
+      details.dataset.testid = "cohort-eeg-warnings-more";
+      details.style.cssText = "margin-top:4px;";
+      const summary = document.createElement("summary");
+      summary.style.cssText = "cursor:pointer;font-weight:500;";
+      summary.textContent = `Show all ${warnings.length} warnings (+${remaining.length} more)`;
+      const moreList = document.createElement("ul");
+      moreList.style.cssText = "margin:4px 0 0;padding-left:16px;";
+      for (const w of remaining) {
+        const li = document.createElement("li");
+        li.textContent = w;
+        moreList.append(li);
+      }
+      details.append(summary, moreList);
+      box.append(details);
+    }
     return box;
   }
 
@@ -548,8 +561,6 @@ export function createCohortBatchPanels(host: CohortBatchPanelsHost): CohortBatc
       );
       if (gen !== eegGen || host.isDisposed()) return;
       lastEegResult = res;
-      lastEegLongTsvPath = undefined;
-      lastEegWideTsvPath = undefined;
       exportEegBtn.disabled = res.rows.length === 0;
       openEegNbBtn.disabled = res.rows.length === 0;
       renderBatchEegTable(res);
@@ -577,48 +588,54 @@ export function createCohortBatchPanels(host: CohortBatchPanelsHost): CohortBatc
     }
   }
 
-  async function exportEegTsv(): Promise<{ longPath: string; widePath: string } | undefined> {
-    if (!lastEegResult) return undefined;
+  async function exportEegTsv(
+    targetResult: CohortEegBandpowerResult | undefined = lastEegResult,
+  ): Promise<{ longPath: string; widePath: string } | undefined> {
+    if (!targetResult) return undefined;
     try {
-      const longTsv = formatCohortEegLongTsv(lastEegResult);
-      const wideTsv = formatCohortEegWideTsv(lastEegResult);
+      const longTsv = formatCohortEegLongTsv(targetResult);
+      const wideTsv = formatCohortEegWideTsv(targetResult);
       const longPath = await commitMemoryText("derivatives/cohort_eeg_bandpower.tsv", longTsv);
       const widePath = await commitMemoryText("derivatives/cohort_eeg_bandpower_wide.tsv", wideTsv);
-      lastEegLongTsvPath = longPath;
-      lastEegWideTsvPath = widePath;
+      eegExportPaths.set(targetResult, { longPath, widePath });
       await host.app.commands.execute("filebrowser:refresh").catch(() => {});
-      host.setStatus(`Exported cohort EEG bandpower TSVs to /data/${longPath} & /data/${widePath}.`);
+      if (!host.isDisposed() && targetResult === lastEegResult) {
+        host.setStatus(`Exported cohort EEG bandpower TSVs to /data/${longPath} & /data/${widePath}.`);
+      }
       return { longPath, widePath };
     } catch (err) {
-      void showErrorMessage("Export EEG Bandpower TSV Failed", errorMessage(err));
+      if (!host.isDisposed() && targetResult === lastEegResult) {
+        void showErrorMessage("Export EEG Bandpower TSV Failed", errorMessage(err));
+      }
       return undefined;
     }
   }
 
   async function openEegNotebook(): Promise<void> {
-    if (!lastEegResult) return;
-    let longPath = lastEegLongTsvPath;
-    let widePath = lastEegWideTsvPath;
-    if (!longPath || !widePath) {
-      const exported = await exportEegTsv();
-      if (!exported) return;
-      longPath = exported.longPath;
-      widePath = exported.widePath;
+    const res = lastEegResult;
+    if (!res) return;
+    let paths = eegExportPaths.get(res);
+    if (!paths) {
+      paths = await exportEegTsv(res);
+      if (!paths || host.isDisposed() || res !== lastEegResult) return;
     }
     try {
       const nbJson = buildCohortEegNotebook({
-        longTsvPath: longPath,
-        wideTsvPath: widePath,
-        root: lastEegResult.root,
-        scannedRecordings: lastEegResult.scannedRecordings,
-        succeededRecordings: lastEegResult.succeededRecordings,
+        longTsvPath: paths.longPath,
+        wideTsvPath: paths.widePath,
+        root: res.root,
+        scannedRecordings: res.scannedRecordings,
+        succeededRecordings: res.succeededRecordings,
       });
       const nbPath = await commitMemoryText("derivatives/cohort_eeg_bandpower_stats.ipynb", nbJson);
+      if (host.isDisposed() || res !== lastEegResult) return;
       await host.app.commands.execute("filebrowser:refresh").catch(() => {});
       await host.app.commands.execute("docmanager:open", { path: nbPath });
       host.setStatus(`Opened Cohort EEG Bandpower stats notebook: /data/${nbPath}`);
     } catch (err) {
-      void showErrorMessage("Create EEG Bandpower Notebook Failed", errorMessage(err));
+      if (!host.isDisposed() && res === lastEegResult) {
+        void showErrorMessage("Create EEG Bandpower Notebook Failed", errorMessage(err));
+      }
     }
   }
 

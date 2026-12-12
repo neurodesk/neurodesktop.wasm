@@ -361,6 +361,8 @@ export interface LocalModelSettingsModelLike {
   };
   readonly _settings?: {
     readonly composite?: Record<string, unknown>;
+    set?: (key: string, value: unknown) => Promise<void>;
+    remove?: (key: string) => Promise<void>;
   } | null;
   getProvider?: (id: string) => LocalModelProviderConfigLike | undefined;
   getCompleterProvider?: () => LocalModelProviderConfigLike | undefined;
@@ -929,6 +931,54 @@ export function isBrowserLocalActiveInSettings(
 }
 
 /**
+ * Synchronously acquires the zero-egress activation barrier, clears any remote inline
+ * completion models, halts active streaming on every live chat manager, and guards every
+ * live `ToolLoopAgent` instance (`_agentConfig.model`, `_agent.settings.model`,
+ * `_rebuildAgent()`, and `_agent.stream`/`generate`).
+ *
+ * Call this synchronously when accepting a queued activation request (BEFORE awaiting any
+ * prior `modelSyncChain` work) and invoke the returned release function in `finally`.
+ */
+export function beginZeroEgressActivationBarrier(
+  settingsModel: LocalModelSettingsModelLike | null | undefined,
+  runtime?: LocalAiActivationRuntime,
+): { release: () => void; assertChatAllowed: () => void } {
+  let barrierActive = true;
+  const assertChatAllowed = () => {
+    if (barrierActive) {
+      throw new Error("Blocked remote chat dispatch during Neurodesk Local activation.");
+    }
+    if (
+      settingsModel &&
+      (isBrowserLocalActiveInSettings(settingsModel, runtime) ||
+        isLocalConfiguredForAllChats(settingsModel, runtime))
+    ) {
+      throw new Error("Blocked remote chat dispatch: Neurodesk Local zero-egress mode is active.");
+    }
+  };
+
+  runtime?.setActivationBarrier?.(true);
+  runtime?.invalidateRemoteCompletionModels?.();
+  for (const mgr of runtime?.getLiveManagers?.() ?? []) {
+    try {
+      mgr.stopStreaming?.("Switched to Neurodesk Local (zero egress)");
+    } catch {}
+    guardLiveChatManager(mgr, assertChatAllowed);
+  }
+
+  let released = false;
+  return {
+    assertChatAllowed,
+    release: () => {
+      if (released) return;
+      released = true;
+      barrierActive = false;
+      runtime?.setActivationBarrier?.(false);
+    },
+  };
+}
+
+/**
  * One-click Zero-Egress Local AI activation in Jupyternaut's `IAISettingsModel`:
  * - Enters an activation barrier so remote chat/completion dispatch cannot slip through mid-switch.
  * - Creates or updates a `neurodesk-browser-local` provider (passing full `{ ...existing, model }`
@@ -960,29 +1010,42 @@ export async function activateBrowserLocalInSettings(
     );
   }
 
-  let activationInProgress = true;
-  const assertActivationChatAllowed = () => {
-    if (activationInProgress) {
-      throw new Error("Blocked remote chat dispatch during Neurodesk Local activation.");
-    }
-    if (
-      isBrowserLocalActiveInSettings(settingsModel, runtime) ||
-      isLocalConfiguredForAllChats(settingsModel, runtime)
-    ) {
-      throw new Error("Blocked remote chat dispatch: Neurodesk Local zero-egress mode is active.");
+  const barrierHandle = beginZeroEgressActivationBarrier(settingsModel, runtime);
+  const assertActivationChatAllowed = barrierHandle.assertChatAllowed;
+
+  // Jupyternaut 0.22.0 shallow-copies `_settings.composite` into `_config` and mutates
+  // provider objects in place while catching/swallowing `_settings.set()` rejections in
+  // `_saveSetting()`. Observe `_settings.set` directly during activation writes so a
+  // rejected durable storage write ALWAYS fails activation instead of silently passing.
+  const rawSettings = settingsModel._settings as
+    | { composite?: Record<string, unknown>; set?: (key: string, value: unknown) => Promise<void> }
+    | null
+    | undefined;
+  const hasObservableSet = Boolean(rawSettings && typeof rawSettings.set === "function");
+  const origSettingsSet = hasObservableSet ? rawSettings!.set : undefined;
+  const saveFailures: Array<{ key: string; message: string }> = [];
+  if (hasObservableSet && origSettingsSet) {
+    rawSettings!.set = async (key: string, value: unknown) => {
+      try {
+        return await origSettingsSet.call(rawSettings, key, value);
+      } catch (err) {
+        saveFailures.push({
+          key,
+          message: err instanceof Error ? err.message : String(err),
+        });
+        throw err;
+      }
+    };
+  }
+  let restoredSettingsSet = false;
+  const restoreSettingsSet = () => {
+    if (restoredSettingsSet) return;
+    restoredSettingsSet = true;
+    if (hasObservableSet && origSettingsSet && rawSettings) {
+      rawSettings.set = origSettingsSet;
     }
   };
 
-  runtime?.setActivationBarrier?.(true);
-  runtime?.invalidateRemoteCompletionModels?.();
-  // Synchronously guard and halt any already-live chat managers BEFORE awaiting settings updates,
-  // so an existing ToolLoopAgent holding a remote model cannot dispatch while settings are updating.
-  for (const mgr of runtime?.getLiveManagers?.() ?? []) {
-    try {
-      mgr.stopStreaming?.("Switched to Neurodesk Local (zero egress)");
-    } catch {}
-    guardLiveChatManager(mgr, assertActivationChatAllowed);
-  }
   try {
     const list = getSettingsProviders(settingsModel);
     const localProviders = list.filter(
@@ -998,11 +1061,18 @@ export async function activateBrowserLocalInSettings(
       const activeDefault = settingsModel.config?.defaultProvider;
       const chosen = localProviders.find((p) => p.id === activeDefault) ?? localProviders[0];
       if (typeof settingsModel.updateProvider === "function") {
+        let persistedChosen = false;
         for (const p of localProviders) {
           if (p.model !== clean) {
             await settingsModel.updateProvider(p.id, { ...p, model: clean });
             updatedCount += 1;
+            if (p.id === chosen.id) persistedChosen = true;
           }
+        }
+        // When `_settings.set` is observable, re-persist the target local provider even if its
+        // in-memory `model` already matches `clean` (e.g. after an earlier failed in-place mutation).
+        if (hasObservableSet && !persistedChosen) {
+          await settingsModel.updateProvider(chosen.id, { ...chosen, model: clean });
         }
       }
       await settingsModel.setActiveProvider(chosen.id);
@@ -1042,6 +1112,14 @@ export async function activateBrowserLocalInSettings(
           completerRemainsRemote = true;
         }
       }
+    }
+
+    restoreSettingsSet();
+    if (saveFailures.length > 0) {
+      const first = saveFailures[0];
+      throw new Error(
+        `Failed to persist Jupyternaut setting "${first.key}" to durable storage: ${first.message}`,
+      );
     }
 
     // Verify effective AND persisted settings (catches swallowed _saveSetting failures and reverts).
@@ -1272,8 +1350,8 @@ export async function activateBrowserLocalInSettings(
       unswitchedChatCount,
     };
   } finally {
-    activationInProgress = false;
-    runtime?.setActivationBarrier?.(false);
+    restoreSettingsSet();
+    barrierHandle.release();
   }
 }
 

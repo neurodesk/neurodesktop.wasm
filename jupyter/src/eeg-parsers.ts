@@ -52,7 +52,7 @@ export interface EegRecording {
 }
 
 const NON_EEG_RE =
-  /(?:^|[\s_\-/])(?:[hv]?eog|emg|ecg|ekg|resp|stim|trig|status|annot|misc|aux|acc|gyro|temp|pulse|spo2)\d*(?:$|[\s_\-/])/i;
+  /(?:^|[^a-z0-9])(?:[hv]?eog|emg|ecg|ekg|resp|stim|trig|status|annot|misc|aux|acc|gyro|temp|pulse|spo2)\d*(?:$|[^a-z0-9])/i;
 
 function isEegChannel(label: string, unit: string): boolean {
   if (NON_EEG_RE.test(label)) return false;

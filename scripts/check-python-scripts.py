@@ -88,7 +88,15 @@ def _collect_scope_bindings(
     global_decls: set[str] = set()
 
     def visit_expr(node: ast.AST) -> None:
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            return
+        if isinstance(node, ast.Lambda):
+            # Lambda default expressions evaluate in the enclosing scope; only the body is inner.
+            for d in node.args.defaults:
+                visit_expr(d)
+            for d in node.args.kw_defaults:
+                if d is not None:
+                    visit_expr(d)
             return
         if isinstance(node, ast.NamedExpr) and isinstance(node.target, ast.Name):
             runtime_bound.add(node.target.id)
@@ -199,10 +207,17 @@ def _collect_scope_bindings(
                 visit_stmt(s)
             return
         if isinstance(stmt, ast.Delete):
+            def visit_del_target(target: ast.AST) -> None:
+                if isinstance(target, ast.Name):
+                    aug_del_names.add(target.id)
+                elif isinstance(target, (ast.Tuple, ast.List)):
+                    for elt in target.elts:
+                        visit_del_target(elt)
+                else:
+                    visit_expr(target)
+
             for t in stmt.targets:
-                if isinstance(t, ast.Name):
-                    aug_del_names.add(t.id)
-                visit_expr(t)
+                visit_del_target(t)
             return
         visit_expr(stmt)
 
@@ -322,10 +337,18 @@ def _collect_scoped_metadata(
             walk_node(node.value, key, shadowed)
             return
         if isinstance(node, ast.Delete):
+            def walk_del_target(target: ast.AST) -> None:
+                if isinstance(target, ast.Name):
+                    if target.id not in shadowed:
+                        record(key, target.id, target.lineno)
+                elif isinstance(target, (ast.Tuple, ast.List)):
+                    for elt in target.elts:
+                        walk_del_target(elt)
+                else:
+                    walk_node(target, key, shadowed)
+
             for t in node.targets:
-                if isinstance(t, ast.Name) and t.id not in shadowed:
-                    record(key, t.id, t.lineno)
-                walk_node(t, key, shadowed)
+                walk_del_target(t)
             return
         if isinstance(node, ast.AnnAssign):
             owner_line = 0 if key[0] == "module" else key[2]

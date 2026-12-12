@@ -7,6 +7,7 @@ import test from "node:test";
 import {
   activateBrowserLocalChatModel,
   activateBrowserLocalInSettings,
+  beginZeroEgressActivationBarrier,
   BROWSER_LOCAL_MODELS,
   BROWSER_LOCAL_PROVIDER_ID,
   BROWSER_LOCAL_PROVIDER_NAME,
@@ -2168,4 +2169,198 @@ print("R6_PY_OK")
 `;
   const pyR6Out = execFileSync("python3", ["-c", pyR6Probe], { cwd: REPO_ROOT, encoding: "utf8" });
   assert.ok(pyR6Out.includes("R6_PY_OK"));
+});
+
+test("Wave AH Round 7 regressions: queued activation barrier, punctuated aux channels, shallow-copy rejected _settings.set, overlapping exports, expandable warnings, Python del tuple/list & lambda default walrus", async () => {
+  // 1. P0 #1: beginZeroEgressActivationBarrier synchronously blocks remote ToolLoopAgent & completer during queue wait
+  let queuedBarrierDepth = 0;
+  let queuedRemoteChatCalls = 0;
+  let queuedRemoteCompCalls = 0;
+  let queuedStops = 0;
+  const qRemoteModel = {
+    provider: "openai",
+    doStream: async () => {
+      queuedRemoteChatCalls += 1;
+      return { stream: null };
+    },
+    doGenerate: async () => {
+      queuedRemoteCompCalls += 1;
+      return { text: "leaked" };
+    },
+  };
+  const qAgent: { settings: { model: unknown }; stream: () => Promise<unknown> } = {
+    settings: { model: qRemoteModel },
+    stream: async () => (qAgent.settings.model as { doStream: () => Promise<unknown> }).doStream(),
+  };
+  const qMgr: LocalChatManagerLike & { activeProvider: string; _agent: typeof qAgent; _agentConfig: { model: unknown } } = {
+    activeProvider: "openai-1",
+    _agentConfig: { model: qRemoteModel },
+    _agent: qAgent,
+    stopStreaming: () => {
+      queuedStops += 1;
+    },
+  };
+  const qCompleter: GuardableInlineCompletionProviderLike = {
+    identifier: "@jupyter-ai/jupyternaut-lite:completer",
+    _model: qRemoteModel,
+    fetch: async () => {
+      const m = qCompleter._model as { doGenerate?: () => Promise<{ text: string }> } | null;
+      if (!m?.doGenerate) return { items: [] };
+      const out = await m.doGenerate();
+      return { items: [{ insertText: out.text }] };
+    },
+  };
+  const qSettings: LocalModelSettingsModelLike = {
+    config: {
+      defaultProvider: "openai-1",
+      providers: [{ id: "openai-1", name: "OpenAI", provider: "openai", model: "gpt-5" }],
+    },
+  };
+  const qCompGuard = installZeroEgressCompletionManagerGuard(
+    { inlineProviders: [qCompleter] },
+    qSettings,
+    () => queuedBarrierDepth > 0,
+  );
+  const qRuntime: LocalAiActivationRuntime = {
+    getLiveManagers: () => [qMgr],
+    setActivationBarrier: (active) => {
+      queuedBarrierDepth = Math.max(0, queuedBarrierDepth + (active ? 1 : -1));
+    },
+    invalidateRemoteCompletionModels: () => qCompGuard.invalidateRemoteModels(),
+  };
+
+  const outerBarrier = beginZeroEgressActivationBarrier(qSettings, qRuntime);
+  try {
+    assert.equal(queuedBarrierDepth, 1);
+    assert.equal(queuedStops, 1, "Live chat manager must be halted synchronously on queued activation entry");
+    await assert.rejects(() => qMgr._agent.stream(), /Blocked remote chat dispatch/);
+    const compRes = await qCompleter.fetch!({}, {});
+    assert.deepEqual(compRes.items, []);
+    assert.equal(queuedRemoteChatCalls, 0);
+    assert.equal(queuedRemoteCompCalls, 0);
+  } finally {
+    outerBarrier.release();
+  }
+  assert.equal(queuedBarrierDepth, 0);
+
+  // Confirm ai-tools.ts wires beginZeroEgressActivationBarrier before modelSyncChain.then
+  const aiToolsSrc = fs.readFileSync(path.join(REPO_ROOT, "jupyter/src/ai-tools.ts"), "utf8");
+  const barrierIdx = aiToolsSrc.indexOf("beginZeroEgressActivationBarrier(");
+  const chainThenIdx = aiToolsSrc.indexOf("modelSyncChain\n              .catch");
+  assert.ok(barrierIdx > 0 && chainThenIdx > barrierIdx, "ai-tools.ts must acquire barrier synchronously before modelSyncChain wait");
+
+  // 2. P1 #2 (+ Opus P2): Punctuated auxiliary channels (ECG+, EOG(L), EOG.R, EMG:1, EMG(chin), AUX.1, Resp(Chest)) rejected
+  const puncWs = new Workspace(new LocalMemoryFs());
+  const puncSamples = new Float32Array(512);
+  for (let i = 0; i < puncSamples.length; i++) puncSamples[i] = 20 * Math.sin(2 * Math.PI * 10 * (i / 128));
+  const puncBytes = new Uint8Array(puncSamples.buffer);
+  const puncLabels = ["ECG+", "EKG+", "EOG(L)", "EOG.R", "EMG:1", "EMG(chin)", "AUX.1", "Resp(Chest)"];
+  for (let i = 0; i < puncLabels.length; i++) {
+    const sub = `sub-${String(i + 1).padStart(2, "0")}`;
+    const vhdr = [
+      "Brain Vision Data Exchange Header File Version 1.0",
+      "[Common Infos]",
+      `DataFile=${sub}_task-rest_eeg.eeg`,
+      "DataFormat=BINARY",
+      "DataOrientation=MULTIPLEXED",
+      "NumberOfChannels=1",
+      "SamplingInterval=7812.5",
+      "[Binary Infos]",
+      "BinaryFormat=IEEE_FLOAT_32",
+      "[Channel Infos]",
+      `Ch1=${puncLabels[i]},,1,uV`,
+    ].join("\n");
+    await puncWs.write(`puncaux/${sub}/eeg/${sub}_task-rest_eeg.vhdr`, new TextEncoder().encode(vhdr));
+    await puncWs.write(`puncaux/${sub}/eeg/${sub}_task-rest_eeg.eeg`, puncBytes);
+  }
+  const puncBridge = makeBridgeFromWorkspace(puncWs);
+  const puncRes = await runBatchEegBandpower(
+    { listDir: (dir) => puncBridge.list(dir), fs: puncBridge },
+    { root: "puncaux", durationSec: 4 },
+  );
+  assert.equal(puncRes.succeededRecordings, 0, "Punctuated aux-only recordings must fail auto EEG selection");
+  assert.equal(puncRes.failedRecordings, puncLabels.length);
+
+  // 3. P2 #4: Shallow-copied `_settings.composite` with swallowed rejected `_settings.set` MUST fail activation
+  const sharedProvider = {
+    id: "local-1",
+    name: BROWSER_LOCAL_PROVIDER_NAME,
+    provider: BROWSER_LOCAL_PROVIDER_ID,
+    model: BROWSER_LOCAL_MODELS[0],
+  };
+  const sharedProvidersArr = [sharedProvider];
+  const shallowComposite: Record<string, unknown> = {
+    defaultProvider: "local-1",
+    providers: sharedProvidersArr,
+  };
+  const shallowSettings: LocalModelSettingsModelLike = {
+    config: {
+      defaultProvider: "local-1",
+      providers: sharedProvidersArr,
+    },
+    _settings: {
+      composite: shallowComposite,
+      set: async () => {
+        throw new Error("Simulated IndexedDB quota/write failure");
+      },
+    },
+    // Mirrors Jupyternaut 0.22.0 AISettingsModel.updateProvider + swallowed _saveSetting
+    updateProvider: async (id, updates) => {
+      const target = sharedProvidersArr.find((p) => p.id === id);
+      if (target) Object.assign(target, updates);
+      try {
+        await shallowSettings._settings!.set!("providers", sharedProvidersArr);
+      } catch {
+        // Swallowed exactly like Jupyternaut 0.22.0 _saveSetting()
+      }
+    },
+    setActiveProvider: async (id) => {
+      shallowSettings.config!.defaultProvider = id;
+      shallowComposite.defaultProvider = id;
+      try {
+        await shallowSettings._settings!.set!("defaultProvider", id);
+      } catch {
+        // Swallowed
+      }
+    },
+  };
+  await assert.rejects(
+    () => activateBrowserLocalInSettings(shallowSettings, BROWSER_LOCAL_MODELS[1]),
+    /Failed to persist Jupyternaut setting/,
+  );
+  // Even a second retry (where in-memory sharedProvider.model is already mutated to SmolLM2!) MUST still fail!
+  await assert.rejects(
+    () => activateBrowserLocalInSettings(shallowSettings, BROWSER_LOCAL_MODELS[1]),
+    /Failed to persist Jupyternaut setting/,
+  );
+
+  // 4. P1 #3 & P2 #5: cohort-batch-panels.ts binds exports per result via WeakMap and renders expandable <details> for >8 warnings
+  const panelSrc = fs.readFileSync(path.join(REPO_ROOT, "jupyter/src/cohort-batch-panels.ts"), "utf8");
+  assert.ok(panelSrc.includes("eegExportPaths = new WeakMap"), "EEG export paths must bind to originating result via WeakMap");
+  assert.ok(panelSrc.includes("voluExportPaths = new WeakMap"), "Volumetry export paths must bind to originating result via WeakMap");
+  assert.ok(panelSrc.includes("res !== lastEegResult"), "Stale EEG exports/notebooks must be rejected after cohort changes");
+  assert.ok(panelSrc.includes("cohort-eeg-warnings-more"), "Warnings beyond 8 must be accessible via expandable <details>");
+  assert.ok(!panelSrc.includes("(see TSV export)"), "Must not claim warnings are in TSV exports");
+
+  // 5. P2 #6: Python F821 catches del (a, b), del [aaa, bbb], and allows lambda default walrus f = lambda n=(a := 2): n
+  const pyR7Probe = `
+import importlib.util
+spec = importlib.util.spec_from_file_location("chk", "scripts/check-python-scripts.py")
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+cases = [
+    ("del_tuple", "del (a, b)\\n", 2),
+    ("del_list_fn", "def f():\\n    del [aaa, bbb]\\n", 2),
+    ("del_nested_tuple", "a = 1\\ndel (a, [b, c])\\n", 2),
+    ("del_tuple_all_def_ok", "a = 1\\nb = 2\\ndel (a, b)\\n", 0),
+    ("lambda_default_walrus_ok", "f = lambda n=(a := 2): n\\nprint(a)\\n", 0),
+    ("lambda_kwdefault_walrus_ok", "f = lambda *, n=(a := 2): n\\nprint(a)\\n", 0),
+]
+for name, src, exp in cases:
+    errs = mod.check_source(src, f"{name}.py")
+    assert len(errs) == exp, f"{name}: expected {exp}, got {errs}"
+print("R7_PY_OK")
+`;
+  const pyR7Out = execFileSync("python3", ["-c", pyR7Probe], { cwd: REPO_ROOT, encoding: "utf8" });
+  assert.ok(pyR7Out.includes("R7_PY_OK"));
 });

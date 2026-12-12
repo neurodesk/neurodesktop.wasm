@@ -20,6 +20,7 @@ import {
 } from "./ai-command-policy.ts";
 import {
   activateBrowserLocalInSettings,
+  beginZeroEgressActivationBarrier,
   BROWSER_LOCAL_MODEL_INFO,
   BROWSER_LOCAL_MODELS,
   BROWSER_LOCAL_PROVIDER_ID,
@@ -396,8 +397,14 @@ export const neurodeskAiToolsPlugin: JupyterFrontEndPlugin<void> = {
 
         registerLocalAiSettingsActivator(
           (targetModelId) => {
-            // Supersede any queued subscriber model syncs before explicit activation.
+            // Supersede any queued subscriber model syncs AND synchronously acquire the zero-egress
+            // barrier + halt/guard every live chat agent & completion provider BEFORE waiting on
+            // `modelSyncChain`, so remote dispatch is impossible across the entire queue wait.
             ++modelSyncSeq;
+            const queuedBarrier = beginZeroEgressActivationBarrier(
+              aiSettingsModel as unknown as LocalModelSettingsModelLike,
+              activationRuntime,
+            );
             const task = modelSyncChain
               .catch(() => {})
               .then(() =>
@@ -406,7 +413,10 @@ export const neurodeskAiToolsPlugin: JupyterFrontEndPlugin<void> = {
                   targetModelId,
                   activationRuntime,
                 ),
-              );
+              )
+              .finally(() => {
+                queuedBarrier.release();
+              });
             modelSyncChain = task.then(
               () => undefined,
               () => undefined,
