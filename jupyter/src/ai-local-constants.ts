@@ -2372,9 +2372,9 @@ function ensurePluginSettingsController(
   let syncFeedbackEmits = 0;
   let recoveryBackoffLevel = 0;
   let lastRecoveryEmitAt = 0;
+  let lastExternalSaveStartAt = 0;
   let inRecoveryReloadDepth = 0;
   let inSyncPluginChangedEmitDepth = 0;
-  let recoveryEmittedPluginChanged = false;
   let recoveryAwaitNotification = false;
   let pendingUnwrappedReloadExtEpoch: number | undefined;
   let pendingUnownedSwitchCleanupExtEpoch: number | undefined;
@@ -2455,7 +2455,11 @@ function ensurePluginSettingsController(
         // Fail closed while the retry fetch is in flight so remote dispatch cannot slip through.
         setRoutingLocks(true);
         disposeIfPossible(res);
-        if (inRecoveryReloadDepth > 0 && syncFeedbackEmits >= MAX_RECOVERY_FEEDBACK_CHAIN) {
+        if (
+          inRecoveryReloadDepth > 0 &&
+          (syncFeedbackEmits >= MAX_RECOVERY_FEEDBACK_CHAIN ||
+            RECOVERY_BACKOFF_MS[Math.min(recoveryBackoffLevel, RECOVERY_BACKOFF_MS.length - 1)] > 0)
+        ) {
           break;
         }
       }
@@ -2661,17 +2665,39 @@ function ensurePluginSettingsController(
     }
   };
 
+  const isExclusivelyLocalId = (
+    id: string | undefined,
+    providers: ReadonlyArray<LocalModelProviderConfigLike>,
+  ): boolean => {
+    if (!id) return false;
+    const ms = providers.filter((p) => p?.id === id);
+    return ms.length > 0 && ms.every((p) => p.provider === BROWSER_LOCAL_PROVIDER_ID);
+  };
+
   const reconcileReassignedImplicitLocalManagers = (
     activeProviders: ReadonlyArray<LocalModelProviderConfigLike> | undefined,
+    durableDefault: string | undefined,
   ): void => {
     if (!Array.isArray(activeProviders)) return;
+    const defaultIsExclusivelyLocal = isExclusivelyLocalId(durableDefault, activeProviders);
     for (const rt of registeredRuntimes) {
       for (const mgr of rt.getLiveManagers?.() ?? []) {
         const implicitLocalId = IMPLICIT_LOCAL_MANAGERS.get(mgr);
         if (!implicitLocalId || EXPLICIT_MANAGER_OVERRIDES.get(mgr) === implicitLocalId) continue;
         const matches = activeProviders.filter((p) => p?.id === implicitLocalId);
-        if (matches.length === 0 || !matches.every((p) => p.provider === BROWSER_LOCAL_PROVIDER_ID)) {
-          clearSingleInheritedManager(mgr, implicitLocalId);
+        if (matches.length === 0) {
+          // Local provider deleted: only clear the pin when the durable default is exclusively
+          // Local; if the default is Remote/empty, keep the pin so the chat fails closed instead
+          // of redirecting remotely (Codex R48 P0-1 & Opus R48 P1-1).
+          if (defaultIsExclusivelyLocal) {
+            clearSingleInheritedManager(mgr, implicitLocalId);
+          }
+        } else if (!matches.every((p) => p.provider === BROWSER_LOCAL_PROVIDER_ID)) {
+          if (defaultIsExclusivelyLocal) {
+            clearSingleInheritedManager(mgr, implicitLocalId);
+          } else {
+            controller.revertedInheritedManagerOverrides.set(mgr, implicitLocalId);
+          }
         }
       }
     }
@@ -2840,10 +2866,11 @@ function ensurePluginSettingsController(
     return false;
   };
   const recordRecoveryEmit = (): void => {
-    recoveryEmittedPluginChanged = true;
     if (!recoveryAwaitNotification) {
       recoveryAwaitNotification = true;
       syncFeedbackEmits += 1;
+      recoveryBackoffLevel += 1;
+      lastRecoveryEmitAt = nowMs();
     }
   };
   const scheduleUnownedSwitchCleanup = (extEpoch: number): void => {
@@ -2913,7 +2940,8 @@ function ensurePluginSettingsController(
     pendingExternalSaveRecovery = false;
     pendingRecoveryFromSyncOnly = false;
     externalSaveRecoveryScheduled = true;
-    if (lastRecoveryEmitAt > 0 && nowMs() - lastRecoveryEmitAt >= RECOVERY_BACKOFF_QUIET_MS) {
+    const quietAnchor = lastExternalSaveStartAt > 0 ? lastExternalSaveStartAt : nowMs();
+    if (lastRecoveryEmitAt > 0 && quietAnchor - lastRecoveryEmitAt >= RECOVERY_BACKOFF_QUIET_MS) {
       recoveryBackoffLevel = 0;
     }
     const backoffMs =
@@ -3009,7 +3037,6 @@ function ensurePluginSettingsController(
           return;
         }
         const epochBefore = writeEpoch;
-        recoveryEmittedPluginChanged = false;
         recoveryAwaitNotification = false;
         inRecoveryReloadDepth += 1;
         try {
@@ -3022,10 +3049,6 @@ function ensurePluginSettingsController(
         } finally {
           inRecoveryReloadDepth = Math.max(0, inRecoveryReloadDepth - 1);
           recoveryAwaitNotification = false;
-          if (recoveryEmittedPluginChanged) {
-            recoveryBackoffLevel += 1;
-            lastRecoveryEmitAt = nowMs();
-          }
         }
         notifyDurabilityStatusIfChanged();
       });
@@ -3356,7 +3379,7 @@ function ensurePluginSettingsController(
       lastDurableProviders = nextDurableProviders;
       lastDurableDefaultProvider =
         typeof durableSource?.defaultProvider === "string" ? durableSource.defaultProvider : "";
-      reconcileReassignedImplicitLocalManagers(nextDurableProviders);
+      reconcileReassignedImplicitLocalManagers(nextDurableProviders, lastDurableDefaultProvider);
       lastDurableCompleterProvider =
         typeof durableSource?.activeCompleterProvider === "string"
           ? durableSource.activeCompleterProvider
@@ -3463,7 +3486,6 @@ function ensurePluginSettingsController(
         providersDurableEpoch += 1;
       }
       lastDurableProviders = nextDurableProviders;
-      reconcileReassignedImplicitLocalManagers(nextDurableProviders);
       lastModelMemoryProviders = composeProvidersWithSchemaDefaults(sourceProviders, rs);
       populateUniqueDurableModels(lastDurableProviders);
       // Prune historical provider object references on every full/providers durable snapshot
@@ -3479,6 +3501,9 @@ function ensurePluginSettingsController(
         typeof rs?.composite?.defaultProvider === "string"
           ? rs.composite.defaultProvider
           : model.config?.defaultProvider;
+    }
+    if (captureAll || updatedKey === "providers" || updatedKey === "defaultProvider" || wrapRegistry) {
+      reconcileReassignedImplicitLocalManagers(lastDurableProviders, lastDurableDefaultProvider);
     }
     if (captureAll || updatedKey === "activeCompleterProvider" || wrapRegistry) {
       lastDurableCompleterProvider =
@@ -4806,6 +4831,7 @@ function ensurePluginSettingsController(
         if (isExternalSave) {
           pendingUnwrappedReloadExtEpoch = undefined;
           pendingUnownedSwitchCleanupExtEpoch = undefined;
+          lastExternalSaveStartAt = nowMs();
           startedSyncOnStack = inRecoveryReloadDepth > 0 && inSyncPluginChangedEmitDepth > 0;
           if (!startedSyncOnStack) {
             syncFeedbackEmits = 0;

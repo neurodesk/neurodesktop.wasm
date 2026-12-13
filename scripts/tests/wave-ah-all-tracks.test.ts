@@ -18706,14 +18706,230 @@ test("Wave AH Round 28 regressions (real SettingRegistry 4.6.7 + Jupyternaut 0.2
             systemPrompt: `r48c-echo-${echoMode}`,
           }),
         );
-        await new Promise((r) => setTimeout(r, 80));
+        // Poll until non-emitting verification settles and Remote unlocks (avoids fixed-sleep flake — Opus R48 P3-1).
+        for (let i = 0; i < 150; i++) {
+          await fx.mgr.generateResponse(`r48c-chat-${echoMode}`).catch(() => {});
+          if (fx.counters.chat >= 1) break;
+          await new Promise((r) => setTimeout(r, 10));
+        }
 
         assert.ok(notifyCount <= 4, `R48-C (${echoMode}): bounded notifications (got ${notifyCount})`);
         assert.ok(saveCount <= 5, `R48-C (${echoMode}): bounded saves (got ${saveCount})`);
-        await fx.mgr.generateResponse(`r48c-chat-${echoMode}`);
-        await fx.completer.fetch({ text: "x = ", offset: 4 }, { widget: {} });
         assert.equal(fx.counters.chat, 1, `R48-C (${echoMode}): Remote chat unlocked after final non-emitting verify`);
+        await fx.completer.fetch({ text: "x = ", offset: 4 }, { widget: {} });
         assert.equal(fx.counters.comp, 1, `R48-C (${echoMode}): Remote completion unlocked after final non-emitting verify`);
+        fx.dispose();
+      }
+
+      // R49-A (Codex R48 P0-1 + Opus R48 P1-1): Deleting a Local provider while the durable default is Remote
+      // MUST NOT clear an existing implicit-Local chat's `_activeProvider` to "" (which would redirect to Remote).
+      for (const deletePath of ["removeProvider", "externalSave"] as const) {
+        const fx = await createRealFixture({ initialRaw: localRaw });
+        const mLocal = fx.factory.createAgent({
+          settingsModel: fx.sm,
+          providerRegistry: fx.provReg,
+          toolRegistry: fx.toolReg,
+        }) as unknown as {
+          _activeProvider: string;
+          readonly activeProvider: string;
+          generateResponse: (msg: string) => Promise<void>;
+        };
+        assert.equal(mLocal._activeProvider, "L", `R49-A (${deletePath}): setup implicit Local pin`);
+
+        await fx.sm.setActiveProvider!("R");
+        assert.equal(fx.sm.config?.defaultProvider, "R", `R49-A (${deletePath}): default switched to Remote R`);
+        assert.equal(mLocal._activeProvider, "L", `R49-A (${deletePath}): existing chat stays pinned to L`);
+
+        if (deletePath === "removeProvider") {
+          await (fx.sm as unknown as { removeProvider: (id: string) => Promise<void> }).removeProvider("L");
+        } else {
+          await fx.reg.connector.save(
+            PLUGIN_ID,
+            JSON.stringify({
+              providers: [providers[1]],
+              defaultProvider: "R",
+              useSameProviderForChatAndCompleter: true,
+              toolsEnabled: true,
+            }),
+          );
+          for (let i = 0; i < 200 && fx.sm.config?.providers?.some((p) => p.id === "L"); i++) {
+            await new Promise((r) => setTimeout(r, 5));
+          }
+        }
+
+        assert.equal(
+          mLocal._activeProvider,
+          "L",
+          `R49-A (${deletePath}): pin preserved on deleted Local L instead of redirecting to Remote R`,
+        );
+        await mLocal.generateResponse(`r49a-after-delete-${deletePath}`).catch(() => {});
+        assert.equal(fx.counters.chat, 0, `R49-A (${deletePath}): 0 remote chat calls after deleting Local L`);
+
+        // Restoring Local L preserves the pin and resumes Local operation seamlessly.
+        await fx.sm.addProvider!(providers[0]);
+        assert.equal(mLocal._activeProvider, "L", `R49-A (${deletePath}): pin intact after restoring Local L`);
+        await mLocal.generateResponse(`r49a-after-restore-${deletePath}`).catch(() => {});
+        assert.equal(fx.counters.chat, 0, `R49-A (${deletePath}): 0 remote chat calls after restoring Local L`);
+        fx.dispose();
+      }
+
+      // R49-B (Codex R48 P0-2): Pre-install implicit Local manager whose Local provider is no longer the
+      // current default (default switched from Local R -> Local L BEFORE guard installation) MUST still be
+      // tracked and cleared when R is later reassigned to OpenAI while default stays Local L.
+      {
+        const bothLocalDefaultR = JSON.stringify({
+          providers: [
+            { id: "L", name: "Local", provider: BROWSER_LOCAL_PROVIDER_ID, model: qwenId },
+            { id: "R", name: "LocalR", provider: BROWSER_LOCAL_PROVIDER_ID, model: qwenId },
+          ],
+          defaultProvider: "R",
+          useSameProviderForChatAndCompleter: true,
+          toolsEnabled: true,
+        });
+        const reassignedRDefaultL = JSON.stringify({
+          providers: [
+            { id: "L", name: "Local", provider: BROWSER_LOCAL_PROVIDER_ID, model: qwenId },
+            { id: "R", name: "Remote", provider: "openai", model: "gpt-4", apiKey: "sk-test" },
+          ],
+          defaultProvider: "L",
+          useSameProviderForChatAndCompleter: true,
+          toolsEnabled: true,
+        });
+        const fx = await createRealFixture({ initialRaw: bothLocalDefaultR, installGuards: false });
+        const preMgr = fx.mgr as unknown as {
+          _activeProvider: string;
+          readonly activeProvider: string;
+          generateResponse: (msg: string) => Promise<void>;
+        };
+        assert.equal(preMgr._activeProvider, "R", "R49-B setup: pre-install manager pinned to Local R");
+
+        // Switch default from Local R -> Local L BEFORE installing guards!
+        await fx.sm.setActiveProvider!("L");
+        assert.equal(fx.sm.config?.defaultProvider, "L", "R49-B setup: default switched to L pre-install");
+        assert.equal(preMgr._activeProvider, "R", "R49-B setup: pre-install manager still pinned to Local R");
+
+        await fx.installAllGuards(true);
+
+        // Now externally reassign non-default R to OpenAI while retaining Local default L.
+        await fx.reg.connector.save(PLUGIN_ID, reassignedRDefaultL);
+        const readPin = () => preMgr._activeProvider;
+        for (
+          let i = 0;
+          i < 250 &&
+          (fx.sm.config?.providers?.find((p) => p.id === "R")?.provider !== "openai" || readPin() !== "");
+          i++
+        ) {
+          await new Promise((r) => setTimeout(r, 5));
+        }
+
+        assert.equal(readPin(), "", "R49-B: pre-install Local manager cleared when non-default R became OpenAI");
+        assert.equal(preMgr.activeProvider, "L", "R49-B: pre-install manager now resolves to Local L");
+        await preMgr.generateResponse("r49b-preinstall-nondefault-reassigned").catch(() => {});
+        assert.equal(fx.counters.chat, 0, "R49-B: 0 remote chat calls");
+        fx.dispose();
+      }
+
+      // R49-C (Codex R48 P2-1): Unsettled `mgr.setActiveProvider("R")` before guard installation (where
+      // `_activeProvider` is already "R" while `_agentConfig` still describes Local) MUST NOT misclassify
+      // the explicit Remote override as implicit Local.
+      {
+        const fx = await createRealFixture({ initialRaw: localRaw, installGuards: false });
+        const preMgr = fx.mgr as unknown as {
+          _activeProvider: string;
+          readonly activeProvider: string;
+          setActiveProvider: (id: string) => Promise<void>;
+        };
+        assert.equal(preMgr._activeProvider, "L", "R49-C setup: starts Local");
+
+        await fx.sm.setActiveProvider!("R");
+        // Call setActiveProvider("R") synchronously WITHOUT awaiting before installing guards!
+        const switchP = preMgr.setActiveProvider("R");
+        assert.equal(preMgr._activeProvider, "R", "R49-C setup: _activeProvider updated synchronously to R");
+        await fx.installAllGuards(true);
+        await switchP;
+
+        // Now switch settings default back to Local L; explicit Remote override "R" must be preserved!
+        await fx.sm.setActiveProvider!("L");
+        assert.equal(preMgr._activeProvider, "R", "R49-C: genuine explicit Remote override preserved");
+        assert.equal(preMgr.activeProvider, "R", "R49-C: activeProvider remains R");
+        fx.dispose();
+      }
+
+      // R49-D (Codex R48 P2-2 + Opus R48 P2-1): Unbounded runaway async `pluginChanged` listeners
+      // (1-microtask and `await connector.fetch`) saving distinct `systemPrompt` on EVERY emit MUST
+      // back off monotonically past the 1500 ms delay without resetting to level 0 (bounded count).
+      for (const runawayMode of ["oneMicrotask", "awaitedFetch"] as const) {
+        let notifyCount = 0;
+        let saveCount = 0;
+        let active = true;
+        const fx = await createRealFixture({
+          initialRaw: remoteRaw,
+          onSave: (_n, raw, writeDurable) => {
+            saveCount += 1;
+            writeDurable(raw);
+            return Promise.resolve();
+          },
+        });
+        saveCount = 0;
+
+        fx.reg.pluginChanged.connect((_s: unknown, changedId: string) => {
+          if (!active || changedId !== PLUGIN_ID) return;
+          notifyCount += 1;
+          const n = notifyCount;
+          if (n > 40) return; // safety cap so a regression still terminates quickly
+          void (async () => {
+            if (runawayMode === "oneMicrotask") {
+              await Promise.resolve();
+            } else {
+              await fx.reg.connector.fetch(PLUGIN_ID).catch(() => {});
+            }
+            if (!active) return;
+            await fx.reg.connector
+              .save(
+                PLUGIN_ID,
+                JSON.stringify({
+                  providers,
+                  defaultProvider: "R",
+                  useSameProviderForChatAndCompleter: true,
+                  toolsEnabled: true,
+                  systemPrompt: `r49d-runaway-${runawayMode}-${n}`,
+                }),
+              )
+              .catch(() => {});
+          })();
+        });
+
+        await fx.reg.connector.save(
+          PLUGIN_ID,
+          JSON.stringify({
+            providers,
+            defaultProvider: "R",
+            useSameProviderForChatAndCompleter: true,
+            toolsEnabled: true,
+            systemPrompt: `r49d-seed-${runawayMode}`,
+          }),
+        );
+
+        await new Promise((r) => setTimeout(r, 500));
+        const notifiesAt500 = notifyCount;
+        const savesAt500 = saveCount;
+        assert.ok(
+          notifiesAt500 <= 7,
+          `R49-D (${runawayMode}): <= 7 notifications in first 500 ms (got ${notifiesAt500})`,
+        );
+        assert.ok(
+          savesAt500 <= 8,
+          `R49-D (${runawayMode}): <= 8 saves in first 500 ms (got ${savesAt500})`,
+        );
+
+        // Wait past the 1500 ms level-6 backoff (> 500 ms quiet window) and assert backoff NEVER resets to level 0!
+        await new Promise((r) => setTimeout(r, 1700));
+        const notifiesAt2200 = notifyCount;
+        active = false;
+        assert.ok(
+          notifiesAt2200 <= 9,
+          `R49-D (${runawayMode}): <= 9 notifications over 2.2 s without quiet-window reset (got ${notifiesAt2200})`,
+        );
         fx.dispose();
       }
     },

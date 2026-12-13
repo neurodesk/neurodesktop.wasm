@@ -1556,18 +1556,20 @@ export function installZeroEgressFactoryGuard(
       };
       const existingProviderId = mgrRec._activeProvider;
       const smCfg = mgrRec._settingsModel?.config ?? factorySm?.config;
-      const matchesCurrentDefault =
-        !smCfg?.defaultProvider || smCfg.defaultProvider === existingProviderId;
-      if (
-        typeof existingProviderId === "string" &&
-        existingProviderId.length > 0 &&
-        matchesCurrentDefault &&
-        (manager._agentConfig?.providerInfo?.id === BROWSER_LOCAL_PROVIDER_ID ||
-          smCfg?.providers?.some(
-            (p) => p?.id === existingProviderId && p.provider === BROWSER_LOCAL_PROVIDER_ID,
-          ))
-      ) {
-        markImplicitLocalManagerProvider(manager, existingProviderId);
+      if (typeof existingProviderId === "string" && existingProviderId.length > 0) {
+        const matchingProviders = Array.isArray(smCfg?.providers)
+          ? smCfg.providers.filter((p) => p?.id === existingProviderId)
+          : [];
+        // Prefer the authoritative settingsModel provider mapping when available so a stale
+        // `_agentConfig` (e.g. during an unsettled `setActiveProvider(remote)` call) never
+        // misclassifies an explicit Remote override as Local (Codex R48 P0-2 & P2-1).
+        const isCurrentlyLocal =
+          matchingProviders.length > 0
+            ? matchingProviders.every((p) => p?.provider === BROWSER_LOCAL_PROVIDER_ID)
+            : manager._agentConfig?.providerInfo?.id === BROWSER_LOCAL_PROVIDER_ID;
+        if (isCurrentlyLocal) {
+          markImplicitLocalManagerProvider(manager, existingProviderId);
+        }
       }
       if (manager._agentConfig?.providerInfo?.id === BROWSER_LOCAL_PROVIDER_ID) {
         if (manager._agentConfig.tools) {
