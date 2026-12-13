@@ -15569,8 +15569,8 @@ test("Wave AH Round 28 regressions (real SettingRegistry 4.6.7 + Jupyternaut 0.2
   );
 
   await t.test(
-    "Round 38: immediate lock on superseded managed payload, unmanaged settlement epoch check, matching external Local save, rejected external save, recovery-window managers, and async/non-Promise external save recovery",
-    { timeout: 10_000 },
+    "Round 38–41: immediate lock on superseded managed payload, unmanaged settlement epoch check, matching external Local save, rejected external save, recovery-window managers, async/non-Promise external save recovery, upload switch consumption, non-emitting verification under managed writes, deferred recovery on all failed reload paths, startup probe user-data check, and completer removal clearing",
+    { timeout: 20_000 },
     async () => {
       const providers = [
         { id: "L", name: "Local", provider: BROWSER_LOCAL_PROVIDER_ID, model: qwenId },
@@ -15640,6 +15640,8 @@ test("Wave AH Round 28 regressions (real SettingRegistry 4.6.7 + Jupyternaut 0.2
           _validate: (data: unknown) => Promise<void>;
           reload: (id: string) => Promise<unknown>;
           set: (id: string, key: string, value: unknown) => Promise<void>;
+          remove: (id: string, key: string) => Promise<void>;
+          upload: (id: string, raw: string) => Promise<void>;
         };
         const reg2 = new SettingRegistryCtor({ connector: makeConnector(false) }) as unknown as {
           set: (id: string, key: string, value: unknown) => Promise<void>;
@@ -15650,7 +15652,7 @@ test("Wave AH Round 28 regressions (real SettingRegistry 4.6.7 + Jupyternaut 0.2
           await new Promise((r) => setTimeout(r, 2));
         }
         const preBoundReload = reg.reload.bind(reg);
-        const counters = { chat: 0, comp: 0 };
+        const counters = { chat: 0, comp: 0, localComp: 0 };
         const providersMap = new Map<string, { id: string; name: string; models: string[] }>([
           ["openai", { id: "openai", name: "OpenAI", models: ["gpt-4"] }],
           [BROWSER_LOCAL_PROVIDER_ID, { id: BROWSER_LOCAL_PROVIDER_ID, name: "Neurodesk Local", models: [qwenId] }],
@@ -15661,50 +15663,76 @@ test("Wave AH Round 28 regressions (real SettingRegistry 4.6.7 + Jupyternaut 0.2
         } = {
           providers: providersMap,
           getProviderInfo: (id: string) => providersMap.get(id),
-          createChatModel: (id: string) => ({
-            specificationVersion: "v3",
-            provider: id,
-            modelId: id === BROWSER_LOCAL_PROVIDER_ID ? qwenId : "gpt-4",
-            supportedUrls: {},
-            doGenerate: async () => {
-              if (id !== BROWSER_LOCAL_PROVIDER_ID) counters.chat += 1;
-              return { content: [{ type: "text", text: "ok" }], finishReason: "stop", usage: {} };
-            },
-            doStream: async () => {
-              if (id !== BROWSER_LOCAL_PROVIDER_ID) counters.chat += 1;
-              return {
-                stream: new ReadableStream({
-                  start(c) {
-                    c.enqueue({ type: "text-delta", id: "1", delta: "ok" });
-                    c.enqueue({ type: "finish", finishReason: "stop", usage: {} });
-                    c.close();
-                  },
-                }),
-              };
-            },
-          }),
-          createCompletionModel: (id: string) => ({
-            specificationVersion: "v3",
-            provider: id,
-            modelId: id === BROWSER_LOCAL_PROVIDER_ID ? qwenId : "gpt-4",
-            supportedUrls: {},
-            doGenerate: async () => {
-              if (id !== BROWSER_LOCAL_PROVIDER_ID) counters.comp += 1;
-              return { content: [{ type: "text", text: "ok" }], finishReason: "stop", usage: {} };
-            },
-            doStream: async () => {
-              if (id !== BROWSER_LOCAL_PROVIDER_ID) counters.comp += 1;
-              return {
-                stream: new ReadableStream({
-                  start(c) {
-                    c.enqueue({ type: "text-delta", id: "1", delta: "ok" });
-                    c.enqueue({ type: "finish", finishReason: "stop", usage: {} });
-                    c.close();
-                  },
-                }),
-              };
-            },
-          }),
+          createChatModel: (id: string) => {
+            const m = {
+              specificationVersion: "v3",
+              provider: id,
+              modelId: id === BROWSER_LOCAL_PROVIDER_ID ? qwenId : "gpt-4",
+              supportedUrls: {},
+              doGenerate: async () => {
+                if (id !== BROWSER_LOCAL_PROVIDER_ID) counters.chat += 1;
+                return {
+                  content: [{ type: "text", text: "ok" }],
+                  finishReason: "stop",
+                  usage: { inputTokens: { total: 1 }, outputTokens: { total: 1 } },
+                };
+              },
+              doStream: async () => {
+                if (id !== BROWSER_LOCAL_PROVIDER_ID) counters.chat += 1;
+                return {
+                  stream: new ReadableStream({
+                    start(c) {
+                      c.enqueue({ type: "text-delta", id: "1", delta: "ok" });
+                      c.enqueue({
+                        type: "finish",
+                        finishReason: "stop",
+                        usage: { inputTokens: { total: 1 }, outputTokens: { total: 1 } },
+                      });
+                      c.close();
+                    },
+                  }),
+                };
+              },
+            };
+            if (id === BROWSER_LOCAL_PROVIDER_ID) markBrowserLocalLanguageModel(m);
+            return m;
+          },
+          createCompletionModel: (id: string) => {
+            const m = {
+              specificationVersion: "v3",
+              provider: id,
+              modelId: id === BROWSER_LOCAL_PROVIDER_ID ? qwenId : "gpt-4",
+              supportedUrls: {},
+              doGenerate: async () => {
+                if (id !== BROWSER_LOCAL_PROVIDER_ID) counters.comp += 1;
+                else counters.localComp += 1;
+                return {
+                  content: [{ type: "text", text: "ok" }],
+                  finishReason: "stop",
+                  usage: { inputTokens: { total: 1 }, outputTokens: { total: 1 } },
+                };
+              },
+              doStream: async () => {
+                if (id !== BROWSER_LOCAL_PROVIDER_ID) counters.comp += 1;
+                else counters.localComp += 1;
+                return {
+                  stream: new ReadableStream({
+                    start(c) {
+                      c.enqueue({ type: "text-delta", id: "1", delta: "ok" });
+                      c.enqueue({
+                        type: "finish",
+                        finishReason: "stop",
+                        usage: { inputTokens: { total: 1 }, outputTokens: { total: 1 } },
+                      });
+                      c.close();
+                    },
+                  }),
+                };
+              },
+            };
+            if (id === BROWSER_LOCAL_PROVIDER_ID) markBrowserLocalLanguageModel(m);
+            return m;
+          },
         };
         const toolReg = { tools: {}, namedTools: {}, getTools: () => ({}) };
         const factory = new AgentManagerFactoryCtor({ settingsModel: sm, providerRegistry: provReg, toolRegistry: toolReg });
@@ -16600,6 +16628,324 @@ test("Wave AH Round 28 regressions (real SettingRegistry 4.6.7 + Jupyternaut 0.2
         assert.ok(!rollbackEvents.includes("R"), `R40-E: activeProviderChanged must NOT emit stale "R" (got ${JSON.stringify(rollbackEvents)})`);
         await mInherited.generateResponse("after-r40e").catch(() => {});
         assert.equal(fx.counters.chat, 0, "R40-E: 0 remote chat calls");
+        fx.dispose();
+      }
+
+      // R41-A (Codex R40 P0): Local -> setActiveProvider("R") overlapped by external Local save in pluginChanged:
+      // BOTH an earlier inherited manager AND a post-switch manager created while recovery is fetching MUST reconcile to Local!
+      {
+        const recoveryFetchPaused = createDeferred();
+        const recoveryFetchRelease = createDeferred();
+        let pauseRecoveryFetch = false;
+        const fx = await createRealFixture({
+          initialRaw: localRaw,
+          onFetch: async (_n, curRaw) => {
+            if (pauseRecoveryFetch) {
+              pauseRecoveryFetch = false;
+              recoveryFetchPaused.resolve();
+              await recoveryFetchRelease.promise;
+            }
+            return curRaw;
+          },
+        });
+
+        let extTriggered = false;
+        fx.reg.pluginChanged.connect((_sender: unknown, changedId: string) => {
+          if (changedId !== PLUGIN_ID || extTriggered) return;
+          if (fx.sm.config?.defaultProvider === "R") {
+            extTriggered = true;
+            pauseRecoveryFetch = true;
+            void fx.reg.connector.save(PLUGIN_ID, localRaw);
+          }
+        });
+
+        const swP = (fx.sm as unknown as { setActiveProvider: (id: string) => Promise<void> }).setActiveProvider("R");
+        const mBefore = fx.factory.createAgent({
+          settingsModel: fx.sm,
+          providerRegistry: fx.provReg,
+          toolRegistry: fx.toolReg,
+        }) as unknown as {
+          _activeProvider: string;
+          readonly activeProvider: string;
+          activeProviderChanged?: { connect: (fn: (_s: unknown, v: string) => void) => void };
+          generateResponse: (msg: string) => Promise<void>;
+        };
+        const beforeEvents: string[] = [];
+        mBefore.activeProviderChanged?.connect((_s, v) => {
+          beforeEvents.push(v);
+        });
+        await swP.catch(() => {});
+        await recoveryFetchPaused.promise;
+        // Clear events from the completed Remote switch so we assert recovery ONLY emits "L" (never stale "R")
+        for (let i = 0; i < 6; i++) await Promise.resolve();
+        beforeEvents.length = 0;
+
+        // Create implicit manager AFTER setActiveProvider settled while automatic recovery is still fetching!
+        const mAfter = fx.factory.createAgent({
+          settingsModel: fx.sm,
+          providerRegistry: fx.provReg,
+          toolRegistry: fx.toolReg,
+        }) as unknown as {
+          _activeProvider: string;
+          readonly activeProvider: string;
+          generateResponse: (msg: string) => Promise<void>;
+        };
+        recoveryFetchRelease.resolve();
+
+        for (
+          let i = 0;
+          i < 200 &&
+          (fx.sm.config?.defaultProvider !== "L" ||
+            mAfter._activeProvider !== "" ||
+            mBefore._activeProvider !== "" ||
+            !beforeEvents.includes("L"));
+          i++
+        ) {
+          await new Promise((r) => setTimeout(r, 5));
+        }
+
+        assert.equal(fx.sm.config?.defaultProvider, "L", "R41-A: converged to durable Local");
+        assert.equal(mBefore._activeProvider, "", "R41-A: earlier inherited manager cleared");
+        assert.equal(mBefore.activeProvider, "L", "R41-A: earlier inherited manager resolves to Local");
+        assert.ok(beforeEvents.includes("L"), `R41-A: mBefore emitted "L" (got ${JSON.stringify(beforeEvents)})`);
+        assert.ok(!beforeEvents.includes("R"), `R41-A: mBefore must NOT emit stale "R" (got ${JSON.stringify(beforeEvents)})`);
+        assert.equal(mAfter._activeProvider, "", "R41-A: post-switch manager cleared to inherit Local");
+        assert.equal(mAfter.activeProvider, "L", "R41-A: post-switch manager resolves to Local");
+        await mBefore.generateResponse("r41a-before").catch(() => {});
+        await mAfter.generateResponse("r41a-after").catch(() => {});
+        assert.equal(fx.counters.chat, 0, "R41-A: 0 remote chat calls");
+        fx.dispose();
+      }
+
+      // R41-B (Opus R40 P1): Successful reg.upload(PLUGIN_ID, localRaw) MUST consume its pendingDefaultSwitches
+      // entry so a later Local chat created while Local is default stays on Local after switching default to Remote + reload!
+      {
+        const fx = await createRealFixture({ initialRaw: remoteRaw });
+        await fx.reg.upload(PLUGIN_ID, localRaw);
+        assert.equal(fx.sm.config?.defaultProvider, "L", "R41-B: upload switched default to Local");
+
+        const mLocal = fx.factory.createAgent({
+          settingsModel: fx.sm,
+          providerRegistry: fx.provReg,
+          toolRegistry: fx.toolReg,
+        }) as unknown as {
+          _activeProvider: string;
+          readonly activeProvider: string;
+          generateResponse: (msg: string) => Promise<void>;
+        };
+        assert.equal(mLocal._activeProvider, "L", "R41-B: chat created under Local default pins to Local");
+
+        await (fx.sm as unknown as { setActiveProvider: (id: string) => Promise<void> }).setActiveProvider("R");
+        await fx.reg.reload(PLUGIN_ID);
+        for (let i = 0; i < 10; i++) await Promise.resolve();
+
+        assert.equal(fx.sm.config?.defaultProvider, "R", "R41-B: default switched to Remote");
+        assert.equal(mLocal._activeProvider, "L", "R41-B: existing Local chat MUST remain on Local (not cleared to Remote)");
+        assert.equal(mLocal.activeProvider, "L", "R41-B: existing Local chat resolves to Local");
+        await mLocal.generateResponse("r41b-stay-local").catch(() => {});
+        assert.equal(fx.counters.chat, 0, "R41-B: 0 remote chat calls from existing Local chat");
+        fx.dispose();
+      }
+
+      // R41-C (Codex R40 P1 #1): Synchronous pluginChanged listener saving unchanged plugin.raw during
+      // reg.set(PLUGIN_ID, "toolsEnabled", false) MUST take non-emitting shortcut with bounded work and keep Remote unlocked!
+      {
+        let fetchCount = 0;
+        let saveCount = 0;
+        let notifyCount = 0;
+        const fx = await createRealFixture({
+          onFetch: async (_n, curRaw) => {
+            fetchCount += 1;
+            return curRaw;
+          },
+          onSave: (_n, raw, writeDurable) => {
+            saveCount += 1;
+            writeDurable(raw);
+            return Promise.resolve();
+          },
+        });
+        fetchCount = 0;
+        saveCount = 0;
+
+        fx.reg.pluginChanged.connect((_sender: unknown, changedId: string) => {
+          if (changedId !== PLUGIN_ID) return;
+          notifyCount += 1;
+          if (notifyCount > 24) return;
+          const curRaw = (fx.sm._settings as { plugin?: { raw?: string } })?.plugin?.raw ?? remoteRaw;
+          void fx.reg.connector.save(PLUGIN_ID, curRaw);
+        });
+
+        await fx.reg.set(PLUGIN_ID, "toolsEnabled", false);
+        await new Promise((r) => setTimeout(r, 60));
+
+        assert.ok(notifyCount <= 3, `R41-C: bounded pluginChanged notifications (got ${notifyCount})`);
+        assert.ok(saveCount <= 3, `R41-C: bounded saves (got ${saveCount})`);
+        assert.ok(fetchCount <= 5, `R41-C: bounded fetches (got ${fetchCount})`);
+        await fx.mgr.generateResponse("r41c-remote-chat");
+        await fx.completer.fetch({ text: "x = ", offset: 4 }, { widget: {} });
+        assert.equal(fx.counters.chat, 1, "R41-C: Remote chat unlocked");
+        assert.equal(fx.counters.comp, 1, "R41-C: Remote completion unlocked");
+        fx.dispose();
+      }
+
+      // R41-D (Codex R40 P1 #2): Deferred external Local save recovery MUST drain on ALL failed reload paths
+      // (preBoundReload, quiesceAndCheckpoint during activateBrowserLocalInSettings, and rollback after write failure)!
+      for (const pathKind of ["preBoundReload", "quiesceAndCheckpoint", "rollback"] as const) {
+        const reloadPaused = createDeferred();
+        const reloadRelease = createDeferred();
+        let pauseNextReloadFetch = false;
+        let failNextSave = false;
+        const fx = await createRealFixture({
+          initialRaw: remoteRaw,
+          onSave: async (_n, raw, writeDurable) => {
+            if (failNextSave) {
+              failNextSave = false;
+              if (pathKind === "rollback") {
+                pauseNextReloadFetch = true;
+              }
+              throw new Error("simulated write failure");
+            }
+            writeDurable(raw);
+          },
+          onFetch: async (_n, curRaw) => {
+            if (pauseNextReloadFetch) {
+              pauseNextReloadFetch = false;
+              reloadPaused.resolve();
+              await reloadRelease.promise;
+              throw new Error(`simulated transient fetch failure in ${pathKind}`);
+            }
+            return curRaw;
+          },
+        });
+
+        let opP: Promise<unknown>;
+        if (pathKind === "preBoundReload") {
+          pauseNextReloadFetch = true;
+          opP = fx.preBoundReload(PLUGIN_ID).catch(() => "failed");
+        } else if (pathKind === "quiesceAndCheckpoint") {
+          // Dirty controller first via a rejected write so activateBrowserLocalInSettings enters quiesceAndCheckpoint reload
+          failNextSave = true;
+          await fx.reg.set(PLUGIN_ID, "toolsEnabled", false).catch(() => {});
+          pauseNextReloadFetch = true;
+          opP = activateBrowserLocalInSettings(fx.sm, BROWSER_LOCAL_MODELS[1]).catch(() => "failed");
+        } else {
+          // rollback path: syncActiveLocalModelToSettings attempts model update, fails save -> runs rollback reload
+          failNextSave = true;
+          opP = syncActiveLocalModelToSettings(fx.sm, BROWSER_LOCAL_MODELS[1]).catch(() => "failed");
+        }
+
+        await reloadPaused.promise;
+        await fx.reg.connector.save(PLUGIN_ID, localRaw);
+        reloadRelease.resolve();
+        await opP;
+
+        for (let i = 0; i < 200 && fx.sm.config?.defaultProvider !== "L"; i++) {
+          await new Promise((r) => setTimeout(r, 5));
+        }
+
+        assert.equal(
+          fx.sm.config?.defaultProvider,
+          "L",
+          `R41-D (${pathKind}): deferred recovery converged to Local after failed reload`,
+        );
+        const fresh = fx.factory.createAgent({ settingsModel: fx.sm, providerRegistry: fx.provReg, toolRegistry: fx.toolReg });
+        await fresh.generateResponse(`r41d-${pathKind}`).catch(() => {});
+        await fx.completer.fetch({ text: "x = ", offset: 4 }, { widget: {} });
+        assert.equal(fx.counters.chat, 0, `R41-D (${pathKind}): 0 remote chat calls`);
+        assert.equal(fx.counters.comp, 0, `R41-D (${pathKind}): 0 remote completion calls`);
+        fx.dispose();
+      }
+
+      // R41-E (Codex R40 P2 #1): Startup verification probe MUST NOT promote clean when plugin.raw matches durable
+      // storage (toolsEnabled=false) while plugin.data.user / composite / model still hold stale toolsEnabled=true!
+      {
+        let rejectNextFetch = false;
+        const fx = await createRealFixture({
+          installGuards: false,
+          onFetch: async (_n, curRaw) => {
+            if (rejectNextFetch) {
+              rejectNextFetch = false;
+              throw new Error("simulated pre-install post-save fetch failure");
+            }
+            return curRaw;
+          },
+        });
+        // Persist toolsEnabled=false BEFORE guard install with a rejected post-save fetch:
+        // durable storage + plugin.raw now have toolsEnabled=false, while plugin.data.user/composite/model still have true!
+        rejectNextFetch = true;
+        await fx.reg.set(PLUGIN_ID, "toolsEnabled", false).catch(() => {});
+        const plugBefore = (fx.sm._settings as { plugin?: { raw?: string; data?: { user?: Record<string, unknown> } } })?.plugin;
+        assert.ok(plugBefore?.raw?.includes('"toolsEnabled": false') || plugBefore?.raw?.includes('"toolsEnabled":false'), "R41-E setup: raw has toolsEnabled=false");
+        assert.notEqual(plugBefore?.data?.user?.toolsEnabled, false, "R41-E setup: plugin.data.user still stale");
+
+        // Install guards and let startup verification probe settle
+        await fx.installAllGuards(false);
+        await new Promise((r) => setTimeout(r, 30));
+
+        // Subsequent managed write MUST run preflight durable reload (not trust stale data.user!) and reconcile toolsEnabled=false!
+        await fx.reg.set(PLUGIN_ID, "systemPrompt", "r41e-reconciled");
+        const plugAfter = (fx.sm._settings as { plugin?: { data?: { user?: Record<string, unknown>; composite?: Record<string, unknown> } } })?.plugin;
+        assert.equal((fx.sm.config as Record<string, unknown> | undefined)?.toolsEnabled, false, "R41-E: model config reconciled toolsEnabled=false");
+        assert.equal(plugAfter?.data?.user?.toolsEnabled, false, "R41-E: plugin.data.user reconciled toolsEnabled=false");
+        assert.equal(plugAfter?.data?.composite?.toolsEnabled, false, "R41-E: plugin.data.composite reconciled toolsEnabled=false");
+        assert.equal((fx.sm.config as Record<string, unknown> | undefined)?.systemPrompt, "r41e-reconciled");
+        fx.dispose();
+      }
+
+      // R41-F (Codex R40 P2 #2): Removing activeCompleterProvider (via reg.remove OR external replacement)
+      // when useSameProviderForChatAndCompleter=false MUST clear stale AISettingsModel._config.activeCompleterProvider
+      // and disable completions (0 items returned, 0 completion model calls)!
+      for (const removeKind of ["registryRemove", "externalReplace"] as const) {
+        const compLocalRaw = JSON.stringify({
+          providers: [
+            { id: "R", name: "OpenAI", provider: "openai", model: "gpt-4" },
+            { id: "L", name: "Local", provider: BROWSER_LOCAL_PROVIDER_ID, model: qwenId },
+          ],
+          defaultProvider: "R",
+          activeCompleterProvider: "L",
+          useSameProviderForChatAndCompleter: false,
+          toolsEnabled: true,
+        });
+        const compClearedRaw = JSON.stringify({
+          providers: [
+            { id: "R", name: "OpenAI", provider: "openai", model: "gpt-4" },
+            { id: "L", name: "Local", provider: BROWSER_LOCAL_PROVIDER_ID, model: qwenId },
+          ],
+          defaultProvider: "R",
+          useSameProviderForChatAndCompleter: false,
+          toolsEnabled: true,
+        });
+        const fx = await createRealFixture({ initialRaw: compLocalRaw });
+        // Sanity check: before removal, Local completion is active and returns 1 item
+        const beforeRes = (await fx.completer.fetch({ text: "x = ", offset: 4 }, { widget: {} })) as { items?: unknown[] };
+        assert.equal(beforeRes.items?.length, 1, `R41-F (${removeKind}): setup returns 1 local completion item`);
+        assert.equal(fx.counters.localComp, 1, `R41-F (${removeKind}): setup called local completion model once`);
+        fx.counters.localComp = 0;
+
+        if (removeKind === "registryRemove") {
+          await fx.reg.remove(PLUGIN_ID, "activeCompleterProvider");
+        } else {
+          await fx.reg.connector.save(PLUGIN_ID, compClearedRaw);
+          for (
+            let i = 0;
+            i < 200 &&
+            typeof fx.sm.config?.activeCompleterProvider === "string" &&
+            fx.sm.config.activeCompleterProvider.length > 0;
+            i++
+          ) {
+            await new Promise((r) => setTimeout(r, 5));
+          }
+        }
+        for (let i = 0; i < 6; i++) await Promise.resolve();
+
+        assert.ok(
+          !fx.sm.config?.activeCompleterProvider,
+          `R41-F (${removeKind}): activeCompleterProvider cleared (got ${JSON.stringify(fx.sm.config?.activeCompleterProvider)})`,
+        );
+        const afterRes = (await fx.completer.fetch({ text: "y = ", offset: 4 }, { widget: {} })) as { items?: unknown[] };
+        assert.equal(afterRes.items?.length ?? 0, 0, `R41-F (${removeKind}): completion returns 0 items after removal`);
+        assert.equal(fx.counters.localComp, 0, `R41-F (${removeKind}): 0 local completion model calls after removal`);
+        assert.equal(fx.counters.comp, 0, `R41-F (${removeKind}): 0 remote completion model calls after removal`);
         fx.dispose();
       }
     },
