@@ -2,6 +2,7 @@ export const BROWSER_LOCAL_PROVIDER_ID = "neurodesk-browser-local";
 export const BROWSER_LOCAL_PROVIDER_NAME = "Neurodesk Local (WebGPU/WASM — Zero Egress)";
 const K_COMPLETER = "activeCompleterProvider" as const;
 const K_USE_SAME = "useSameProviderForChatAndCompleter" as const;
+const K_DEFAULT = "defaultProvider" as const;
 
 export const BROWSER_LOCAL_MODELS = [
   "onnx-community/Qwen2.5-0.5B-Instruct",
@@ -613,7 +614,7 @@ function resolveEffectiveCompleterProvider(
   const id =
     cfg?.[K_USE_SAME] === false
       ? cfg[K_COMPLETER]
-      : cfg?.defaultProvider;
+      : cfg?.[K_DEFAULT];
   if (!id) return undefined;
   return list.find((p) => p?.id === id);
 }
@@ -780,7 +781,7 @@ function getRemoteCompletionBlockReason(
   const optimisticId =
     cfg?.[K_USE_SAME] === false
       ? cfg[K_COMPLETER]
-      : cfg?.defaultProvider;
+      : cfg?.[K_DEFAULT];
   if (isLocalIdInProviders(optimisticId, list, knownLocalIds)) {
     return "Blocked remote completion dispatch: Neurodesk Local zero-egress mode is active.";
   }
@@ -808,8 +809,8 @@ function getRemoteCompletionBlockReason(
           ? (immutableUser.providers as ReadonlyArray<LocalModelProviderConfigLike>)
           : [];
         const userDefault =
-          typeof immutableUser.defaultProvider === "string"
-            ? immutableUser.defaultProvider
+          typeof immutableUser[K_DEFAULT] === "string"
+            ? immutableUser[K_DEFAULT]
             : undefined;
         const userCompleter =
           typeof immutableUser[K_COMPLETER] === "string"
@@ -1289,7 +1290,7 @@ function isLocalConfiguredForAllChats(
   }
   const knownLocalIds = existingController?.knownLocalProviderIds;
 
-  const activeId = settingsModel.config?.defaultProvider;
+  const activeId = settingsModel.config?.[K_DEFAULT];
   const list = getSettingsProviders(settingsModel);
   const hasVerified = Boolean(existingController?.hasVerifiedDurableSnapshot);
   const durableProviders = hasVerified ? existingController!.lastDurableProviders : [];
@@ -1306,8 +1307,8 @@ function isLocalConfiguredForAllChats(
       ? (immutableUser!.providers as ReadonlyArray<LocalModelProviderConfigLike>)
       : [];
   const userDefault =
-    hasImmutableUser && typeof immutableUser!.defaultProvider === "string"
-      ? immutableUser!.defaultProvider
+    hasImmutableUser && typeof immutableUser![K_DEFAULT] === "string"
+      ? immutableUser![K_DEFAULT]
       : undefined;
   const hasBaseline = Boolean(existingController && !hasVerified);
   const baselineProviders = hasBaseline ? existingController!.unverifiedBaselineProviders : [];
@@ -1321,8 +1322,8 @@ function isLocalConfiguredForAllChats(
       ? (composite!.providers as ReadonlyArray<LocalModelProviderConfigLike>)
       : [];
   const persistedDefault =
-    hasComposite && typeof composite!.defaultProvider === "string"
-      ? composite!.defaultProvider
+    hasComposite && typeof composite![K_DEFAULT] === "string"
+      ? composite![K_DEFAULT]
       : undefined;
 
   // Fail-safe for remote dispatch blocking:
@@ -2224,13 +2225,13 @@ function guardRemoveProviderOnModel(settingsModel: LocalModelSettingsModelLike):
       !controller || controller.defaultProviderWriteSeq === defaultSeqAtStart;
     if (
       defaultUnchangedSinceStart &&
-      liveAfterProviders.defaultProvider === id &&
+      liveAfterProviders[K_DEFAULT] === id &&
       !liveProviders.some((p) => p?.id === id)
     ) {
-      liveAfterProviders.defaultProvider =
+      liveAfterProviders[K_DEFAULT] =
         liveProviders.length > 0 ? (liveProviders[0].id ?? "") : "";
       try {
-        await rs.set("defaultProvider", liveAfterProviders.defaultProvider);
+        await rs.set("defaultProvider", liveAfterProviders[K_DEFAULT]);
       } catch {}
     }
     const liveAfterDefault = m._config ?? liveAfterProviders;
@@ -2560,9 +2561,9 @@ function ensurePluginSettingsController(
     ? initialMemoryProviders.map(cloneProviderEntry)
     : [];
   let unverifiedBaselineDefaultProvider: string | undefined = canReload
-    ? (typeof initialPluginData?.user?.defaultProvider === "string"
-        ? initialPluginData.user.defaultProvider
-        : settingsModel.config?.defaultProvider)
+    ? (typeof initialPluginData?.user?.[K_DEFAULT] === "string"
+        ? initialPluginData.user[K_DEFAULT]
+        : settingsModel.config?.[K_DEFAULT])
     : undefined;
   let unverifiedBaselineCompleterProvider: string | undefined = canReload
     ? (typeof initialPluginData?.user?.[K_COMPLETER] === "string"
@@ -2804,7 +2805,7 @@ function ensurePluginSettingsController(
   // Capture any pre-install default already sitting in memory whose provenance is unverified
   // (e.g. a pre-install `load(id, true)` after a failed or still-pending save) so managers that
   // inherited an uncommitted Remote default are cleared once durable Local is reloaded.
-  const initialDefault = settingsModel.config?.defaultProvider;
+  const initialDefault = settingsModel.config?.[K_DEFAULT];
   if (
     canReload &&
     typeof initialDefault === "string" &&
@@ -2867,7 +2868,7 @@ function ensurePluginSettingsController(
       return knownLocalIds.has(id);
     };
     const targets: string[] = [];
-    const curDefault = getModel().config?.defaultProvider;
+    const curDefault = getModel().config?.[K_DEFAULT];
     if (typeof curDefault === "string" && curDefault.length > 0 && !isTargetLocal(curDefault)) {
       targets.push(curDefault);
     }
@@ -2977,8 +2978,8 @@ function ensurePluginSettingsController(
       const curUser =
         curData?.user && typeof curData.user === "object" ? curData.user : undefined;
       const fetchedDef =
-        typeof parsedFetched?.defaultProvider === "string" ? parsedFetched.defaultProvider : "";
-      const modelDef = getModel().config?.defaultProvider ?? "";
+        typeof parsedFetched?.[K_DEFAULT] === "string" ? parsedFetched[K_DEFAULT] : "";
+      const modelDef = getModel().config?.[K_DEFAULT] ?? "";
       if (
         parsedFetched !== undefined &&
         parsedCurRaw !== undefined &&
@@ -3359,7 +3360,7 @@ function ensurePluginSettingsController(
         target.providers = snap.providers.map(cloneProviderEntry);
       }
     }
-    if (snap.def !== undefined) target.defaultProvider = snap.def;
+    if (snap.def !== undefined) target[K_DEFAULT] = snap.def;
     if ("activeCompleterProvider" in target || snap.comp !== undefined) {
       target[K_COMPLETER] = snap.comp;
     }
@@ -3477,7 +3478,7 @@ function ensurePluginSettingsController(
       }
       lastDurableProviders = nextDurableProviders;
       lastDurableDefaultProvider =
-        typeof durableSource?.defaultProvider === "string" ? durableSource.defaultProvider : "";
+        typeof durableSource?.[K_DEFAULT] === "string" ? durableSource[K_DEFAULT] : "";
       reconcileReassignedImplicitLocalManagers(nextDurableProviders, lastDurableDefaultProvider);
       lastDurableCompleterProvider =
         typeof durableSource?.[K_COMPLETER] === "string"
@@ -3597,9 +3598,9 @@ function ensurePluginSettingsController(
     }
     if (captureAll || updatedKey === "defaultProvider" || wrapRegistry) {
       lastDurableDefaultProvider =
-        typeof rs?.composite?.defaultProvider === "string"
-          ? rs.composite.defaultProvider
-          : model.config?.defaultProvider;
+        typeof rs?.composite?.[K_DEFAULT] === "string"
+          ? rs.composite[K_DEFAULT]
+          : model.config?.[K_DEFAULT];
     }
     if (captureAll || updatedKey === "providers" || updatedKey === "defaultProvider" || wrapRegistry) {
       reconcileReassignedImplicitLocalManagers(lastDurableProviders, lastDurableDefaultProvider);
@@ -3770,7 +3771,7 @@ function ensurePluginSettingsController(
               knownLocalIds.add(p.id);
             }
           }
-          const durDef = typeof parsed.defaultProvider === "string" ? parsed.defaultProvider : "";
+          const durDef = typeof parsed[K_DEFAULT] === "string" ? parsed[K_DEFAULT] : "";
           const durComp =
             typeof parsed[K_COMPLETER] === "string"
               ? parsed[K_COMPLETER]
@@ -4168,7 +4169,7 @@ function ensurePluginSettingsController(
       key === "defaultProvider" &&
       typeof value === "string" &&
       value.length > 0 &&
-      getModel().config?.defaultProvider === value
+      getModel().config?.[K_DEFAULT] === value
     ) {
       pendingDefaultSwitch = {
         targetId: value,
@@ -4592,7 +4593,7 @@ function ensurePluginSettingsController(
               }
             } else {
               const defaultCandidates: Array<string | undefined> = [
-                getModel().config?.defaultProvider,
+                getModel().config?.[K_DEFAULT],
                 hasVerified()
                   ? lastDurableDefaultProvider
                   : unverifiedBaselineDefaultProvider,
@@ -4610,7 +4611,7 @@ function ensurePluginSettingsController(
             }
             const effList = effectiveValue as ReadonlyArray<LocalModelProviderConfigLike>;
             const candidateDefaults = [
-              getModel().config?.defaultProvider,
+              getModel().config?.[K_DEFAULT],
               lastDurableDefaultProvider,
               unverifiedBaselineDefaultProvider,
             ];
@@ -5115,7 +5116,7 @@ function ensurePluginSettingsController(
                 ? (staleData.user.providers as ReadonlyArray<LocalModelProviderConfigLike>)
                 : undefined;
             trackStaleDefaultDuringRecovery(
-              staleData?.composite?.defaultProvider ?? staleData?.user?.defaultProvider,
+              staleData?.composite?.[K_DEFAULT] ?? staleData?.user?.[K_DEFAULT],
               staleProviders,
             );
             notifyDurabilityStatusIfChanged();
@@ -5134,7 +5135,7 @@ function ensurePluginSettingsController(
           // validation so an implicit manager created in `stateChanged` is tracked if an external
           // save supersedes this load before `pluginChanged` completes (Codex R39 P0-2).
           const loadedDefault =
-            loadedData?.composite?.defaultProvider ?? loadedData?.user?.defaultProvider;
+            loadedData?.composite?.[K_DEFAULT] ?? loadedData?.user?.[K_DEFAULT];
           const loadedProviders = Array.isArray(loadedData?.composite?.providers)
             ? (loadedData.composite.providers as ReadonlyArray<LocalModelProviderConfigLike>)
             : Array.isArray(loadedData?.user?.providers)
@@ -5373,8 +5374,8 @@ function ensurePluginSettingsController(
                 managedLoadSuperseded = true;
                 markFailureDirty(true);
                 trackStaleDefaultDuringRecovery(
-                  data.data?.composite?.defaultProvider ??
-                    registry.plugins?.[pluginId]?.data?.composite?.defaultProvider,
+                  data.data?.composite?.[K_DEFAULT] ??
+                    registry.plugins?.[pluginId]?.data?.composite?.[K_DEFAULT],
                 );
                 notifyDurabilityStatusIfChanged();
               } else {
@@ -5408,7 +5409,7 @@ function ensurePluginSettingsController(
               }
               // Record optimistic `defaultProvider` BEFORE `origLoad` emits `pluginChanged` /
               // `stateChanged` so managers constructed inside `stateChanged` are immediately guarded.
-              const ftDefault = ftData.composite?.defaultProvider;
+              const ftDefault = ftData.composite?.[K_DEFAULT];
               const durableRef = hasVerified()
                 ? lastDurableDefaultProvider
                 : unverifiedBaselineDefaultProvider;
@@ -5875,7 +5876,7 @@ function isSettingsModelConfiguredForBrowserLocal(
   settingsModel: LocalModelSettingsModelLike | null | undefined,
 ): boolean {
   if (!settingsModel) return false;
-  const activeId = settingsModel.config?.defaultProvider;
+  const activeId = settingsModel.config?.[K_DEFAULT];
   if (!activeId) return false;
   const list = getSettingsProviders(settingsModel);
   const isLocalId = (id: string | undefined, providers: ReadonlyArray<LocalModelProviderConfigLike>): boolean => {
@@ -5904,7 +5905,7 @@ function isSettingsModelConfiguredForBrowserLocal(
     const composite = rawSettings.composite;
     if (!Array.isArray(composite.providers)) return false;
     const persistedProviders = composite.providers as ReadonlyArray<LocalModelProviderConfigLike>;
-    const persistedDefault = typeof composite.defaultProvider === "string" ? composite.defaultProvider : "";
+    const persistedDefault = typeof composite[K_DEFAULT] === "string" ? composite[K_DEFAULT] : "";
     if (!isLocalId(persistedDefault, persistedProviders)) return false;
     const persistedSame = composite[K_USE_SAME] !== false;
     if (!persistedSame) {
@@ -5952,7 +5953,7 @@ export function isBrowserLocalActiveInSettings(
   }
 
   if (!isSettingsModelConfiguredForBrowserLocal(settingsModel)) return false;
-  const activeId = settingsModel.config!.defaultProvider!;
+  const activeId = settingsModel.config![K_DEFAULT]!;
   const list = getSettingsProviders(settingsModel);
 
   if (runtime?.hasUntrackedManagers?.()) return false;
@@ -5991,7 +5992,7 @@ export function getActiveBrowserLocalModelFromSettings(
   runtime?: LocalAiActivationRuntime,
 ): string | null {
   if (!settingsModel || !isBrowserLocalActiveInSettings(settingsModel, runtime)) return null;
-  const activeId = settingsModel.config?.defaultProvider;
+  const activeId = settingsModel.config?.[K_DEFAULT];
   const list = getSettingsProviders(settingsModel);
   const entry = findUniqueProviderById(list, activeId);
   if (!entry || entry.provider !== BROWSER_LOCAL_PROVIDER_ID) return null;
@@ -6102,7 +6103,7 @@ export async function activateBrowserLocalInSettings(
     let updatedCount = 0;
 
     if (localProviders.length > 0) {
-      const activeDefault = settingsModel.config?.defaultProvider;
+      const activeDefault = settingsModel.config?.[K_DEFAULT];
       const chosenId = (localProviders.find((p) => p.id === activeDefault) ?? localProviders[0]).id;
       if (list.filter((p) => p?.id === chosenId).length > 1) {
         throw new Error(
@@ -6244,7 +6245,7 @@ export async function activateBrowserLocalInSettings(
       !postLocal ||
       postLocal.provider !== BROWSER_LOCAL_PROVIDER_ID ||
       postLocal.model !== clean ||
-      settingsModel.config?.defaultProvider !== providerId
+      settingsModel.config?.[K_DEFAULT] !== providerId
     ) {
       throw new Error(
         "Failed to persist Neurodesk Local as active Jupyternaut default provider (settings reverted or storage failed).",
@@ -6270,7 +6271,7 @@ export async function activateBrowserLocalInSettings(
         !persistedLocal ||
         persistedLocal.provider !== BROWSER_LOCAL_PROVIDER_ID ||
         persistedLocal.model !== clean ||
-        composite.defaultProvider !== providerId
+        composite[K_DEFAULT] !== providerId
       ) {
         throw new Error(
           "Jupyternaut settings storage did not persist Neurodesk Local as the active default provider.",
@@ -6386,7 +6387,7 @@ export async function activateBrowserLocalInSettings(
       return Boolean(match && match.provider === BROWSER_LOCAL_PROVIDER_ID && match.model === clean);
     };
 
-    const postDefaultId = settingsModel.config?.defaultProvider;
+    const postDefaultId = settingsModel.config?.[K_DEFAULT];
     if (!isExactRequestedLocalProvider(postDefaultId, postProviders)) {
       throw new Error(
         `Jupyternaut default provider/model changed away from Neurodesk Local (${clean}) during activation.`,
@@ -6426,7 +6427,7 @@ export async function activateBrowserLocalInSettings(
       }
       const postPersistedProviders = postComposite.providers as ReadonlyArray<LocalModelProviderConfigLike>;
       const postPersistedDefault =
-        typeof postComposite.defaultProvider === "string" ? postComposite.defaultProvider : "";
+        typeof postComposite[K_DEFAULT] === "string" ? postComposite[K_DEFAULT] : "";
       if (!isExactRequestedLocalProvider(postPersistedDefault, postPersistedProviders)) {
         throw new Error(
           `Persisted Jupyternaut default provider/model changed away from Neurodesk Local (${clean}) during activation.`,

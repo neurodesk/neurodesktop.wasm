@@ -19744,6 +19744,257 @@ test("Wave AH Round 28 regressions (real SettingRegistry 4.6.7 + Jupyternaut 0.2
         assert.equal(fx.counters.chat, 1, "R52-E: explicit UI pick of 'R' unsticks default-following chat cleanly");
         fx.dispose();
       }
+
+      // R53-A (Opus R52 P0 + Codex R52 P0-1): Sticky remembered model pick in Persona metadata (`"L"` -> `"L"`
+      // after `L` reassigned to OpenAI, AND `"R"` -> Local -> `"R"` sticky pick) MUST NOT release Local consent!
+      {
+        const fx = await createRealFixture({ initialRaw: localRaw });
+        const m = fx.factory.createAgent({
+          settingsModel: fx.sm,
+          providerRegistry: fx.provReg,
+          toolRegistry: fx.toolReg,
+        }) as unknown as {
+          _activeProvider: string;
+          readonly activeProvider: string;
+          initializeAgent: () => Promise<void>;
+          setActiveProvider: (id: string) => Promise<void>;
+          generateResponse: (msg: string) => Promise<void>;
+        };
+        await m.initializeAgent();
+        const persona = {
+          _agent: m,
+          _settingsModel: fx.sm,
+          model: { id: "r53a-chat", messages: [] as Array<{ id: string; body?: string; sender?: { bot?: boolean } }> },
+          async _respond(_msgId: string, body: string, _attachments?: unknown[], provider?: string) {
+            if (provider && fx.sm.getProvider?.(provider) && this._agent.activeProvider !== provider) {
+              await this._agent.setActiveProvider(provider);
+            }
+            await this._agent.generateResponse(body);
+          },
+        };
+        installZeroEgressPersonaGuard(
+          persona as unknown as Parameters<typeof installZeroEgressPersonaGuard>[0],
+          new LocalChatPrivacyStore(),
+        );
+
+        await persona._respond("p1", "private local prompt", [], "L");
+        assert.equal(fx.counters.localChat, 1, "R53-A: initial Local turn with sticky pick L succeeded");
+        assert.equal(fx.counters.chat, 0, "R53-A: 0 remote calls during Local turn");
+
+        await fx.reg.connector.save(
+          PLUGIN_ID,
+          JSON.stringify({
+            providers: [
+              { id: "L", name: "ReassignedOpenAI", provider: "openai", model: "gpt-4", apiKey: "sk-test" },
+              { id: "R", name: "Remote", provider: "openai", model: "gpt-4", apiKey: "sk-test" },
+            ],
+            defaultProvider: "R",
+            useSameProviderForChatAndCompleter: true,
+            toolsEnabled: true,
+          }),
+        );
+        for (let i = 0; i < 200 && fx.sm.config?.providers?.find((p) => p.id === "L")?.provider !== "openai"; i++) {
+          await new Promise((r) => setTimeout(r, 5));
+        }
+        await new Promise((r) => setTimeout(r, 20));
+
+        // Message 2 carries the remembered sticky pick "L" without user touching the selector!
+        await persona._respond("p2", "sticky pick after reassignment", [], "L").catch(() => {});
+        assert.equal(fx.counters.chat, 0, "R53-A: sticky remembered pick 'L' stays blocked (0 remote calls)");
+        fx.dispose();
+      }
+
+      // R53-B (Codex R52 P0-2): Automatic global default change `R -> L -> R` MUST NOT suppress Local consent
+      // binding when the cached Local agent executes a turn during the `L -> R` default switch!
+      {
+        const fx = await createRealFixture({ initialRaw: remoteRaw });
+        const mEmpty = fx.factory.createAgent({
+          settingsModel: fx.sm,
+          providerRegistry: fx.provReg,
+          toolRegistry: fx.toolReg,
+          activeProvider: "",
+        } as unknown as Parameters<typeof fx.factory.createAgent>[0]) as unknown as {
+          _activeProvider: string;
+          generateResponse: (msg: string) => Promise<void>;
+        };
+        await mEmpty.generateResponse("r53b-remote-warmup");
+        assert.equal(fx.counters.chat, 1, "R53-B: Remote warmup succeeded");
+
+        await fx.sm.setActiveProvider!("L");
+        // Let Local agent initialize cleanly under default L
+        await new Promise((r) => setTimeout(r, 30));
+
+        // Start automatic global default switch back to R and immediately generate!
+        const defSwitchP = fx.sm.setActiveProvider!("R");
+        await mEmpty.generateResponse("r53b-local-turn-during-default-switch").catch(() => {});
+        await defSwitchP;
+        await new Promise((r) => setTimeout(r, 20));
+        assert.equal(fx.counters.chat, 1, "R53-B: 0 additional remote calls during L -> R default switch");
+
+        // Next unpicked prompt MUST stay blocked because Local consent was bound!
+        await mEmpty.generateResponse("r53b-must-block-unpicked").catch(() => {});
+        assert.equal(fx.counters.chat, 1, "R53-B: 0 additional remote calls after automatic default switch to R");
+        fx.dispose();
+      }
+
+      // R53-C (Codex R52 P0-3): Overlapping Persona selections (`R` then `L` on a Local-bound default-following
+      // manager currently resolving to `R`) MUST NOT replay obsolete `R` after `L`!
+      {
+        const emptyDefaultRaw = JSON.stringify({
+          providers,
+          defaultProvider: "",
+          useSameProviderForChatAndCompleter: true,
+          toolsEnabled: true,
+        });
+        const fx = await createRealFixture({ initialRaw: emptyDefaultRaw });
+        const m = fx.factory.createAgent({
+          settingsModel: fx.sm,
+          providerRegistry: fx.provReg,
+          toolRegistry: fx.toolReg,
+        }) as unknown as {
+          _activeProvider: string;
+          readonly activeProvider: string;
+          initializeAgent: () => Promise<void>;
+          setActiveProvider: (id: string) => Promise<void>;
+          generateResponse: (msg: string) => Promise<void>;
+        };
+        await m.initializeAgent();
+        const persona = {
+          _agent: m,
+          _settingsModel: fx.sm,
+          model: { id: "r53c-chat", messages: [] as Array<{ id: string; body?: string; sender?: { bot?: boolean } }> },
+          async _respond(_msgId: string, body: string, _attachments?: unknown[], provider?: string) {
+            if (provider && fx.sm.getProvider?.(provider) && this._agent.activeProvider !== provider) {
+              await this._agent.setActiveProvider(provider);
+            }
+            await this._agent.generateResponse(body);
+          },
+        };
+        installZeroEgressPersonaGuard(
+          persona as unknown as Parameters<typeof installZeroEgressPersonaGuard>[0],
+          new LocalChatPrivacyStore(),
+        );
+
+        await fx.sm.setActiveProvider!("L");
+        await persona._respond("c1", "local turn");
+        await fx.sm.setActiveProvider!("R");
+
+        const switchLog: string[] = [];
+        const origSet = m.setActiveProvider.bind(m);
+        const origInit = m.initializeAgent.bind(m);
+        const gateR = createDeferred();
+        let gatedFirstR = false;
+        m.initializeAgent = async () => {
+          if (m.activeProvider === "R" && !gatedFirstR) {
+            gatedFirstR = true;
+            await gateR.promise;
+          }
+          return await origInit();
+        };
+        m.setActiveProvider = async (id: string) => {
+          switchLog.push(id);
+          return await origSet(id);
+        };
+
+        const pR = persona._respond("c2", "overlapping R", [], "R");
+        const pL = persona._respond("c3", "overlapping L", [], "L");
+        gateR.resolve();
+        await Promise.all([pR, pL]);
+
+        assert.deepEqual(switchLog, ["R", "L"], "R53-C: never replays obsolete R after L");
+        assert.equal(m.activeProvider, "L", "R53-C: ends on Local L");
+        const chatAfterOverlap = fx.counters.chat;
+        await persona._respond("c4", "unpicked after overlap");
+        assert.equal(fx.counters.chat, chatAfterOverlap, "R53-C: 0 remote calls after overlap settled on Local");
+        fx.dispose();
+      }
+
+      // R53-D (Codex R52 P0-4): Empty-pin transitions (`setActiveProvider("")` under Local default `L` with
+      // another Remote manager alive, AND automatic `R -> L` default switch on empty-pin manager) MUST block
+      // cached Remote dispatch immediately (0 additional remote calls)!
+      {
+        // Part (a): `setActiveProvider("")` under Local default `L`
+        const fx = await createRealFixture({ initialRaw: remoteRaw });
+        const mRemotePinned = fx.factory.createAgent({
+          settingsModel: fx.sm,
+          providerRegistry: fx.provReg,
+          toolRegistry: fx.toolReg,
+          activeProvider: "R",
+        } as unknown as Parameters<typeof fx.factory.createAgent>[0]) as unknown as {
+          setActiveProvider: (id: string) => Promise<void>;
+          generateResponse: (msg: string) => Promise<void>;
+        };
+        const mTarget = fx.factory.createAgent({
+          settingsModel: fx.sm,
+          providerRegistry: fx.provReg,
+          toolRegistry: fx.toolReg,
+          activeProvider: "R",
+        } as unknown as Parameters<typeof fx.factory.createAgent>[0]) as unknown as {
+          setActiveProvider: (id: string) => Promise<void>;
+          generateResponse: (msg: string) => Promise<void>;
+        };
+        await mTarget.generateResponse("r53d-a-warmup");
+        assert.equal(fx.counters.chat, 1, "R53-D (a): warmup remote call");
+        void mRemotePinned;
+
+        await fx.sm.setActiveProvider!("L");
+        const unpinP = mTarget.setActiveProvider("");
+        const immP = mTarget.generateResponse("r53d-a-immediate-after-unpin").catch(() => {});
+        await Promise.all([unpinP, immP]);
+        assert.equal(fx.counters.chat, 1, "R53-D (a): 0 additional remote calls on setActiveProvider('') under Local L");
+        fx.dispose();
+
+        // Part (b): Default-following empty-pin manager during automatic `R -> L` default switch
+        const fx2 = await createRealFixture({ initialRaw: remoteRaw });
+        const mFollow = fx2.factory.createAgent({
+          settingsModel: fx2.sm,
+          providerRegistry: fx2.provReg,
+          toolRegistry: fx2.toolReg,
+          activeProvider: "",
+        } as unknown as Parameters<typeof fx2.factory.createAgent>[0]) as unknown as {
+          generateResponse: (msg: string) => Promise<void>;
+        };
+        await mFollow.generateResponse("r53d-b-warmup");
+        assert.equal(fx2.counters.chat, 1, "R53-D (b): warmup remote call");
+
+        const switchDefP = fx2.sm.setActiveProvider!("L");
+        const immP2 = mFollow.generateResponse("r53d-b-immediate-during-R-to-L").catch(() => {});
+        await Promise.all([switchDefP, immP2]);
+        assert.equal(fx2.counters.chat, 1, "R53-D (b): 0 additional remote calls during automatic R -> L default switch");
+        fx2.dispose();
+      }
+
+      // R53-E (Codex R52 P2): A transient Local model-creation failure during `setActiveProvider("L")` after
+      // Remote warmup (which clears `_agent` while retaining stale Remote `_agentConfig`) MUST allow
+      // subsequent `generateResponse()` calls to reinitialize Local cleanly and succeed!
+      {
+        const fx = await createRealFixture({ initialRaw: remoteRaw });
+        const mgr = fx.mgr as unknown as {
+          setActiveProvider: (id: string) => Promise<void>;
+          generateResponse: (msg: string) => Promise<void>;
+        };
+        await mgr.generateResponse("r53e-remote-warmup");
+        assert.equal(fx.counters.chat, 1, "R53-E: Remote warmup succeeded");
+
+        // Inject ONE transient failure in createChatModel for Local
+        const origCreateChat = fx.provReg.createChatModel!.bind(fx.provReg);
+        let failOnce = true;
+        fx.provReg.createChatModel = (id: string, cfg?: unknown) => {
+          if (id === BROWSER_LOCAL_PROVIDER_ID && failOnce) {
+            failOnce = false;
+            throw new Error("Transient local model init failure");
+          }
+          return origCreateChat(id, cfg as never);
+        };
+
+        await mgr.setActiveProvider("L");
+        // Subsequent generateResponse MUST recover and run locally without manual initializeAgent()!
+        await mgr.generateResponse("r53e-recover-local-1");
+        await mgr.generateResponse("r53e-recover-local-2");
+        assert.equal(fx.counters.chat, 1, "R53-E: 0 additional remote calls during Local recovery");
+        assert.equal(fx.counters.localChat, 2, "R53-E: both subsequent Local turns succeeded cleanly");
+        fx.dispose();
+      }
     },
   );
 });
