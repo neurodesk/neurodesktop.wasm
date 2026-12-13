@@ -9238,3 +9238,653 @@ test("Wave AH Round 24 regressions: real AgentManager getter, force-transform is
     );
   });
 });
+
+test("Wave AH Round 25 regressions: new AgentManager during paused Local->Remote switch, in-flight & pre-install Local/decouple/conversion locks, rejected unmanaged drain epoch, serialized load(id,true), 3-write nested merge-vs-set, 2nd pre-upload rename & add, and unrelated toolsEnabled non-blocking", async (t) => {
+  const qwenId = BROWSER_LOCAL_MODELS[0];
+  const pluginId = "@jupyter-ai/jupyternaut-lite:settings-model";
+
+  function createDeferred() {
+    let resolve!: () => void;
+    let reject!: (err: unknown) => void;
+    const promise = new Promise<void>((res, rej) => {
+      resolve = res;
+      reject = rej;
+    });
+    return { promise, resolve, reject };
+  }
+
+  function createFaithfulHarness(opts: {
+    initialProviders: LocalModelProviderConfigLike[];
+    defaultProvider: string;
+    activeCompleterProvider?: string;
+    useSameProviderForChatAndCompleter?: boolean;
+    onSave?: (callNum: number, raw: string, commit: () => void) => Promise<void>;
+    onFetch?: (callNum: number, currentRaw: string) => Promise<string | void>;
+    onTransform?: (phase: string, plugin: { id: string; raw: string; data?: unknown }) => Promise<void>;
+  }) {
+    let durableData: Record<string, unknown> = {
+      defaultProvider: opts.defaultProvider,
+      providers: structuredClone(opts.initialProviders),
+      toolsEnabled: true,
+      useSameProviderForChatAndCompleter: opts.useSameProviderForChatAndCompleter ?? true,
+      ...(opts.activeCompleterProvider !== undefined
+        ? { activeCompleterProvider: opts.activeCompleterProvider }
+        : {}),
+    };
+    let saveCalls = 0;
+    let fetchCalls = 0;
+    const schema = { type: "object", properties: {} };
+    const plugins: Record<
+      string,
+      {
+        id: string;
+        raw: string;
+        schema: Record<string, unknown>;
+        data: { composite: Record<string, unknown>; user: Record<string, unknown> };
+      }
+    > = {
+      [pluginId]: {
+        id: pluginId,
+        raw: JSON.stringify(durableData, null, 2),
+        schema,
+        data: { composite: structuredClone(durableData), user: structuredClone(durableData) },
+      },
+    };
+    const _saveQueue = new Map<string, Promise<unknown>>();
+    const pluginChangedSlots: Array<(sender: unknown, id: string) => void> = [];
+    const stateChangedSlots: Array<() => void> = [];
+    const _config: {
+      defaultProvider: string;
+      activeCompleterProvider: string | undefined;
+      providers: LocalModelProviderConfigLike[];
+      toolsEnabled: boolean;
+      useSameProviderForChatAndCompleter: boolean;
+    } = {
+      defaultProvider: opts.defaultProvider,
+      activeCompleterProvider: opts.activeCompleterProvider,
+      providers: plugins[pluginId].data.composite.providers as LocalModelProviderConfigLike[],
+      toolsEnabled: true,
+      useSameProviderForChatAndCompleter: opts.useSameProviderForChatAndCompleter ?? true,
+    };
+    const _loadFromSettings = () => {
+      const comp = plugins[pluginId].data.composite;
+      _config.defaultProvider = String(comp.defaultProvider ?? "");
+      _config.activeCompleterProvider =
+        typeof comp.activeCompleterProvider === "string" ? comp.activeCompleterProvider : undefined;
+      _config.providers = (comp.providers ?? []) as LocalModelProviderConfigLike[];
+      _config.toolsEnabled = comp.toolsEnabled !== false;
+      _config.useSameProviderForChatAndCompleter = comp.useSameProviderForChatAndCompleter !== false;
+    };
+    const emitPluginChanged = (id: string) => {
+      _loadFromSettings();
+      for (const fn of [...stateChangedSlots]) fn();
+      for (const slot of [...pluginChangedSlots]) slot(registry, id);
+    };
+
+    const connector = {
+      fetch: async (id: string) => {
+        fetchCalls += 1;
+        const currentRaw = JSON.stringify(durableData, null, 2);
+        const overrideRaw = await opts.onFetch?.(fetchCalls, currentRaw);
+        return { id, raw: overrideRaw ?? currentRaw, schema };
+      },
+    };
+
+    const registry = {
+      plugins,
+      _saveQueue,
+      connector,
+      validator: {
+        validateData: (
+          target: { raw?: string; data?: { composite?: Record<string, unknown>; user?: Record<string, unknown> } },
+          populate = true,
+        ) => {
+          try {
+            const parsed = JSON.parse(String(target.raw ?? "")) as Record<string, unknown>;
+            if (populate) {
+              target.data = { composite: structuredClone(parsed), user: parsed };
+            }
+            return null;
+          } catch (err) {
+            return [{ message: String(err) }];
+          }
+        },
+      },
+      pluginChanged: {
+        connect: (slot: (sender: unknown, id: string) => void) => {
+          pluginChangedSlots.push(slot);
+          return true;
+        },
+      },
+      _transform: async (phase: string, plugin: { id: string; raw: string; data?: unknown }) => {
+        await opts.onTransform?.(phase, plugin);
+        return plugin;
+      },
+      // Upstream-faithful `_load`: replaces `plugins[id]` with the transformed payload object.
+      _load: async (data: { id?: string; raw?: string; data?: unknown }) => {
+        const id = data.id!;
+        const parsed = JSON.parse(String(data.raw ?? "{}")) as Record<string, unknown>;
+        const nextPlugin = data as (typeof plugins)[string];
+        nextPlugin.id = id;
+        nextPlugin.raw = String(data.raw ?? "{}");
+        nextPlugin.schema = schema;
+        nextPlugin.data = { composite: structuredClone(parsed), user: structuredClone(parsed) };
+        plugins[id] = nextPlugin;
+      },
+      load: async (id: string, forceTransform = false) => {
+        if (forceTransform) {
+          plugins[id].data = { composite: {}, user: {} };
+          await registry._load(
+            (await registry._transform("fetch", plugins[id])) as { id?: string; raw?: string },
+          );
+          emitPluginChanged(id);
+        }
+        return rawSettings;
+      },
+      reload: async (id: string) => {
+        const fetched = await connector.fetch(id);
+        await registry._load(
+          (await registry._transform("fetch", fetched)) as { id?: string; raw?: string },
+        );
+        emitPluginChanged(id);
+        return { dispose: () => {} };
+      },
+      set: (id: string, key: string, value: unknown): Promise<void> => {
+        const parsed = JSON.parse(plugins[id].raw) as Record<string, unknown>;
+        parsed[key] = structuredClone(value);
+        plugins[id].raw = JSON.stringify(parsed, null, 2);
+        return commitRaw(id, plugins[id].raw);
+      },
+      remove: (id: string, key: string): Promise<void> => {
+        const parsed = JSON.parse(plugins[id].raw) as Record<string, unknown>;
+        delete parsed[key];
+        plugins[id].raw = JSON.stringify(parsed, null, 2);
+        return commitRaw(id, plugins[id].raw);
+      },
+      upload: (id: string, raw: string): Promise<void> => {
+        plugins[id].raw = raw;
+        return commitRaw(id, raw);
+      },
+    };
+
+    const commitRaw = (id: string, snapshot: string): Promise<void> => {
+      const prev = _saveQueue.get(id) ?? Promise.resolve();
+      const queued: Promise<void> = prev
+        .catch(() => {})
+        .then(async () => {
+          saveCalls += 1;
+          const commit = () => {
+            durableData = JSON.parse(snapshot) as Record<string, unknown>;
+          };
+          if (opts.onSave) {
+            await opts.onSave(saveCalls, snapshot, commit);
+          } else {
+            commit();
+          }
+          const fetched = await connector.fetch(id);
+          await registry._load(
+            (await registry._transform("fetch", fetched)) as { id?: string; raw?: string },
+          );
+          emitPluginChanged(id);
+        });
+      _saveQueue.set(id, queued);
+      return queued.finally(() => {
+        if (_saveQueue.get(id) === queued) _saveQueue.delete(id);
+      });
+    };
+
+    const rawSettings = {
+      id: pluginId,
+      registry,
+      get plugin() {
+        return plugins[pluginId];
+      },
+      get composite() {
+        return plugins[pluginId].data.composite;
+      },
+      set: (key: string, value: unknown) => registry.set(pluginId, key, value),
+      remove: (key: string) => registry.remove(pluginId, key),
+    };
+
+    const model = {
+      _config,
+      _settings: rawSettings,
+      _loadFromSettings,
+      stateChanged: {
+        connect: (fn: () => void) => {
+          stateChangedSlots.push(fn);
+          return true;
+        },
+      },
+      get config() {
+        return { ..._config };
+      },
+      get providers() {
+        return [..._config.providers];
+      },
+      getCompleterProvider: () => {
+        const id =
+          _config.useSameProviderForChatAndCompleter === false
+            ? _config.activeCompleterProvider
+            : _config.defaultProvider;
+        return _config.providers.find((p) => p.id === id);
+      },
+      setActiveProvider: async (id: string) => {
+        _config.defaultProvider = id;
+        try {
+          await rawSettings.set("defaultProvider", id);
+        } catch {}
+      },
+    } as LocalModelSettingsModelLike & {
+      _config: typeof _config;
+      _loadFromSettings: () => void;
+      setActiveProvider: (id: string) => Promise<void>;
+    };
+
+    return { model, registry, getDurable: () => structuredClone(durableData) };
+  }
+
+  await t.test("P0 #1: new AgentManager copying optimistic defaultProvider during paused/failed Local->Remote switch stays blocked", async () => {
+    const saveGate = createDeferred();
+    let failSwitch = false;
+    const h = createFaithfulHarness({
+      defaultProvider: "local-1",
+      initialProviders: [
+        { id: "local-1", name: "Local", provider: BROWSER_LOCAL_PROVIDER_ID, model: qwenId },
+        { id: "remote-1", name: "Remote", provider: "openai", model: "gpt-4" },
+      ],
+      onSave: async (_n, _raw, commit) => {
+        if (failSwitch) {
+          await saveGate.promise;
+          throw new Error("save failed");
+        }
+        commit();
+      },
+    });
+    const liveManagers: Array<{ _activeProvider: string; readonly activeProvider: string }> = [];
+    const provReg: GuardableProviderRegistryLike = {
+      createChatModel: () => ({ doGenerate: async () => ({ text: "remote" }) }),
+    };
+    installZeroEgressProviderRegistryGuard(provReg, h.model, () => false, {
+      getLiveManagers: () => liveManagers,
+    });
+    await h.registry.reload(pluginId);
+
+    failSwitch = true;
+    const switchP = h.model.setActiveProvider("remote-1");
+    // Simulate real Jupyternaut AgentManager constructor copying `settingsModel.config.defaultProvider`
+    const newMgr = {
+      _activeProvider: h.model.config?.defaultProvider ?? "",
+      get activeProvider() {
+        return this._activeProvider || h.model._config.defaultProvider;
+      },
+    };
+    liveManagers.push(newMgr);
+    assert.equal(newMgr._activeProvider, "remote-1");
+    assert.throws(() => provReg.createChatModel!("openai", {}), /Blocked/);
+
+    saveGate.resolve();
+    await switchP;
+    assert.equal(newMgr._activeProvider, "");
+    assert.throws(() => provReg.createChatModel!("openai", {}), /Blocked/);
+
+    // Subsequent explicit per-chat remote override succeeds
+    newMgr._activeProvider = "remote-1";
+    assert.ok(provReg.createChatModel!("openai", {}));
+  });
+
+  await t.test("P0 #2, #3, #7 + Opus P3: in-flight post-save fetch locks Local, decouple-to-local/empty, and providers conversion (even with live remote manager)", async () => {
+    // 2a: Remote -> Local paused in post-save fetch WITH a pre-existing remote AgentManager
+    const fetchGate2 = createDeferred();
+    let pauseFetch2 = false;
+    const h2 = createFaithfulHarness({
+      defaultProvider: "remote-1",
+      initialProviders: [
+        { id: "local-1", name: "Local", provider: BROWSER_LOCAL_PROVIDER_ID, model: qwenId },
+        { id: "remote-1", name: "Remote", provider: "openai", model: "gpt-4" },
+      ],
+      onFetch: async (_n, raw) => {
+        if (pauseFetch2) {
+          await fetchGate2.promise;
+          throw new Error("fetch failed");
+        }
+        return raw;
+      },
+    });
+    const preExistingRemoteMgr = {
+      _activeProvider: "remote-1",
+      get activeProvider() {
+        return this._activeProvider || h2.model._config.defaultProvider;
+      },
+    };
+    const provReg2: GuardableProviderRegistryLike = {
+      createChatModel: () => ({ doGenerate: async () => ({ text: "remote" }) }),
+      createCompletionModel: () => ({ doGenerate: async () => ({ text: "remote" }) }),
+    };
+    installZeroEgressProviderRegistryGuard(provReg2, h2.model, () => false, {
+      getLiveManagers: () => [preExistingRemoteMgr],
+    });
+    await h2.registry.reload(pluginId);
+    const cachedComp2 = provReg2.createCompletionModel!("openai", {}) as { doGenerate: () => Promise<unknown> };
+
+    pauseFetch2 = true;
+    const p2 = h2.registry.set(pluginId, "defaultProvider", "local-1").catch(() => "rejected");
+    for (let i = 0; i < 6; i++) await Promise.resolve();
+    assert.equal(h2.getDurable().defaultProvider, "local-1");
+    assert.throws(() => provReg2.createChatModel!("openai", {}), /uncertain/);
+    await assert.rejects(() => cachedComp2.doGenerate(), /uncertain/);
+    fetchGate2.resolve();
+    await p2;
+    assert.throws(() => provReg2.createChatModel!("openai", {}), /uncertain/);
+    await assert.rejects(() => cachedComp2.doGenerate(), /uncertain/);
+
+    // 3: useSameProviderForChatAndCompleter=false with separate Local OR empty completer
+    for (const compId of ["local-1", undefined]) {
+      const fetchGate3 = createDeferred();
+      let pauseFetch3 = false;
+      const h3 = createFaithfulHarness({
+        defaultProvider: "remote-1",
+        activeCompleterProvider: compId,
+        useSameProviderForChatAndCompleter: true,
+        initialProviders: [
+          { id: "local-1", name: "Local", provider: BROWSER_LOCAL_PROVIDER_ID, model: qwenId },
+          { id: "remote-1", name: "Remote", provider: "openai", model: "gpt-4" },
+        ],
+        onFetch: async (_n, raw) => {
+          if (pauseFetch3) {
+            await fetchGate3.promise;
+            throw new Error("fetch failed");
+          }
+          return raw;
+        },
+      });
+      const provReg3: GuardableProviderRegistryLike = {
+        createCompletionModel: () => ({ doGenerate: async () => ({ text: "remote" }) }),
+      };
+      installZeroEgressProviderRegistryGuard(provReg3, h3.model, () => false);
+      await h3.registry.reload(pluginId);
+      const cachedComp3 = provReg3.createCompletionModel!("openai", {}) as { doGenerate: () => Promise<unknown> };
+      pauseFetch3 = true;
+      const p3 = h3.registry.set(pluginId, "useSameProviderForChatAndCompleter", false).catch(() => "rejected");
+      for (let i = 0; i < 6; i++) await Promise.resolve();
+      await assert.rejects(() => cachedComp3.doGenerate(), /uncertain/);
+      fetchGate3.resolve();
+      await p3;
+      await assert.rejects(() => cachedComp3.doGenerate(), /uncertain/);
+    }
+
+    // 7: providers write converts durable defaultProvider p1 to Local while optimistic defaultProvider is p2
+    const fetchGate7 = createDeferred();
+    let pauseFetch7 = false;
+    const h7 = createFaithfulHarness({
+      defaultProvider: "p1",
+      initialProviders: [
+        { id: "p1", name: "P1", provider: "openai", model: "gpt-4" },
+        { id: "p2", name: "P2", provider: "openai", model: "gpt-4" },
+      ],
+      onFetch: async (_n, raw) => {
+        if (pauseFetch7) {
+          await fetchGate7.promise;
+          throw new Error("fetch failed");
+        }
+        return raw;
+      },
+    });
+    const provReg7: GuardableProviderRegistryLike = {
+      createChatModel: () => ({ doGenerate: async () => ({ text: "remote" }) }),
+    };
+    installZeroEgressProviderRegistryGuard(provReg7, h7.model, () => false);
+    await h7.registry.reload(pluginId);
+    h7.model._config.defaultProvider = "p2";
+    pauseFetch7 = true;
+    const p7 = h7.registry
+      .set(pluginId, "providers", [
+        { id: "p1", name: "P1", provider: BROWSER_LOCAL_PROVIDER_ID, model: qwenId },
+        { id: "p2", name: "P2", provider: "openai", model: "gpt-4" },
+      ])
+      .catch(() => "rejected");
+    for (let i = 0; i < 6; i++) await Promise.resolve();
+    assert.throws(() => provReg7.createChatModel!("openai", {}), /uncertain/);
+    fetchGate7.resolve();
+    await p7;
+    assert.throws(() => provReg7.createChatModel!("openai", {}), /uncertain/);
+  });
+
+  await t.test("P0 #4, #5, #6 + Opus P2: pre-install Local routing save locks, unrelated toolsEnabled failure does not lock, rejected unmanaged drain discards stale replacement fetch, and serialized load(id,true)", async () => {
+    // 4 + Opus P2: pre-install Local routing save locks while unrelated toolsEnabled failure does not
+    const fetchGate4 = createDeferred();
+    const h4 = createFaithfulHarness({
+      defaultProvider: "remote-1",
+      initialProviders: [
+        { id: "local-1", name: "Local", provider: BROWSER_LOCAL_PROVIDER_ID, model: qwenId },
+        { id: "remote-1", name: "Remote", provider: "openai", model: "gpt-4" },
+      ],
+      onFetch: async () => {
+        await fetchGate4.promise;
+        throw new Error("fetch failed");
+      },
+    });
+    const pre4 = h4.registry.set(pluginId, "defaultProvider", "local-1").catch(() => "rejected");
+    for (let i = 0; i < 4; i++) await Promise.resolve();
+    const provReg4: GuardableProviderRegistryLike = {
+      createChatModel: () => ({ doGenerate: async () => ({ text: "remote" }) }),
+    };
+    installZeroEgressProviderRegistryGuard(provReg4, h4.model, () => false);
+    assert.throws(() => provReg4.createChatModel!("openai", {}), /uncertain/);
+    fetchGate4.resolve();
+    await pre4;
+    for (let i = 0; i < 4; i++) await Promise.resolve();
+    assert.throws(() => provReg4.createChatModel!("openai", {}), /uncertain/);
+
+    // Opus P2: pre-install toolsEnabled failure does NOT spuriously lock remote chat
+    const saveGateOpus = createDeferred();
+    const hOpus = createFaithfulHarness({
+      defaultProvider: "remote-1",
+      initialProviders: [
+        { id: "local-1", name: "Local", provider: BROWSER_LOCAL_PROVIDER_ID, model: qwenId },
+        { id: "remote-1", name: "Remote", provider: "openai", model: "gpt-4" },
+      ],
+      onSave: async () => {
+        await saveGateOpus.promise;
+        throw new Error("toolsEnabled failed");
+      },
+    });
+    const preTools = hOpus.registry.set(pluginId, "toolsEnabled", false).catch(() => "rejected");
+    for (let i = 0; i < 4; i++) await Promise.resolve();
+    const provRegOpus: GuardableProviderRegistryLike = {
+      createChatModel: () => ({ doGenerate: async () => ({ text: "remote" }) }),
+      createCompletionModel: () => ({ doGenerate: async () => ({ text: "remote" }) }),
+    };
+    installZeroEgressProviderRegistryGuard(provRegOpus, hOpus.model, () => false);
+    saveGateOpus.resolve();
+    await preTools;
+    for (let i = 0; i < 4; i++) await Promise.resolve();
+    assert.ok(provRegOpus.createChatModel!("openai", {}));
+    assert.ok(provRegOpus.createCompletionModel!("openai", {}));
+
+    // 5: rejected unmanaged save increments committedLoadEpoch and discards stale replacement fetch
+    const preReloadGate = createDeferred();
+    const unmSaveGate = createDeferred();
+    const replFetchGate = createDeferred();
+    const h5 = createFaithfulHarness({
+      defaultProvider: "remote-1",
+      initialProviders: [
+        { id: "local-1", name: "Local", provider: BROWSER_LOCAL_PROVIDER_ID, model: qwenId },
+        { id: "remote-1", name: "Remote", provider: "openai", model: "gpt-4" },
+      ],
+      onFetch: async (n, raw) => {
+        if (n === 1) {
+          await preReloadGate.promise;
+          return JSON.stringify({
+            defaultProvider: "remote-1",
+            providers: [
+              { id: "local-1", name: "Local", provider: BROWSER_LOCAL_PROVIDER_ID, model: qwenId },
+              { id: "remote-1", name: "Remote", provider: "openai", model: "gpt-4" },
+            ],
+          });
+        }
+        if (n === 2) {
+          await replFetchGate.promise;
+          return JSON.stringify({
+            defaultProvider: "remote-1",
+            providers: [
+              { id: "local-1", name: "Local", provider: BROWSER_LOCAL_PROVIDER_ID, model: qwenId },
+              { id: "remote-1", name: "Remote", provider: "openai", model: "gpt-4" },
+            ],
+          });
+        }
+        return raw;
+      },
+      onSave: async (_n, _raw, commit) => {
+        await unmSaveGate.promise;
+        commit();
+        throw new Error("unmanaged save failed after commit");
+      },
+    });
+    const preRel5 = h5.registry.reload(pluginId).catch(() => {});
+    const preSave5 = h5.registry.set(pluginId, "defaultProvider", "local-1").catch(() => {});
+    for (let i = 0; i < 4; i++) await Promise.resolve();
+    installPluginSettingsDurabilityObserver(h5.model);
+    const managedRel5 = h5.registry.reload(pluginId).catch(() => {});
+    for (let i = 0; i < 4; i++) await Promise.resolve();
+    preReloadGate.resolve();
+    for (let i = 0; i < 4; i++) await Promise.resolve();
+    unmSaveGate.resolve();
+    await preSave5;
+    await managedRel5;
+    assert.equal(h5.model._config.defaultProvider, "local-1");
+    replFetchGate.resolve();
+    await preRel5;
+    assert.equal(h5.model._config.defaultProvider, "local-1");
+
+    // 6: registry.load(id, true) serialized behind recovery reload(id) never corrupts verified checkpoint
+    const relGate6 = createDeferred();
+    const h6 = createFaithfulHarness({
+      defaultProvider: "local-1",
+      initialProviders: [
+        { id: "local-1", name: "Local", provider: BROWSER_LOCAL_PROVIDER_ID, model: qwenId },
+        { id: "remote-1", name: "Remote", provider: "openai", model: "gpt-4" },
+      ],
+      onFetch: async (_n, raw) => {
+        await relGate6.promise;
+        return raw;
+      },
+    });
+    const provReg6: GuardableProviderRegistryLike = {
+      createChatModel: () => ({ doGenerate: async () => ({ text: "remote" }) }),
+    };
+    installZeroEgressProviderRegistryGuard(provReg6, h6.model, () => false);
+    h6.registry.plugins[pluginId].raw = JSON.stringify({
+      defaultProvider: "remote-1",
+      providers: [
+        { id: "local-1", name: "Local", provider: BROWSER_LOCAL_PROVIDER_ID, model: qwenId },
+        { id: "remote-1", name: "Remote", provider: "openai", model: "gpt-4" },
+      ],
+    });
+    const relP6 = h6.registry.reload(pluginId);
+    const loadP6 = h6.registry.load(pluginId, true);
+    for (let i = 0; i < 4; i++) await Promise.resolve();
+    assert.throws(() => provReg6.createChatModel!("openai", {}), /Blocked/);
+    relGate6.resolve();
+    await Promise.all([relP6, loadP6]);
+    assert.equal(h6.model._config.defaultProvider, "local-1");
+    assert.throws(() => provReg6.createChatModel!("openai", {}), /Blocked/);
+  });
+
+  await t.test("P1 #8 (Opus P1), P1 #9, P2 #10: 3-write nested merge-vs-set strips rejected credentials, 2nd concurrent rename after pre-upload edit/add preserves rotated key", async () => {
+    // P1 #8 + Opus P1: 3-write nested object merge vs set
+    const g8 = createDeferred();
+    const baseP = { id: "p1", name: "P1", provider: "openai", model: "gpt-4" };
+    const h8 = createFaithfulHarness({
+      defaultProvider: "p1",
+      initialProviders: [baseP],
+      onSave: async (n, _raw, commit) => {
+        if (n === 1) {
+          await g8.promise;
+          throw new Error("w1 rejected");
+        }
+        commit();
+      },
+    });
+    installPluginSettingsDurabilityObserver(h8.model);
+    await h8.registry.reload(pluginId);
+    const w8a = h8.registry
+      .set(pluginId, "providers", [{ ...baseP, options: { apiKey: "leaked", b: 2 } }])
+      .catch(() => "failed");
+    const w8b = h8.registry.set(pluginId, "providers", [
+      { ...baseP, options: { apiKey: "leaked", b: 2, c: 3 } },
+    ]);
+    const w8c = h8.registry.set(pluginId, "providers", [
+      { ...baseP, options: { apiKey: "leaked", b: 2, c: 3, d: 4 } },
+    ]);
+    g8.resolve();
+    assert.equal(await w8a, "failed");
+    await w8b;
+    await w8c;
+    assert.deepEqual(
+      (h8.getDurable().providers as Array<{ options?: Record<string, unknown> }>)[0].options,
+      { c: 3, d: 4 },
+    );
+
+    // P1 #9: 2nd concurrent rename after pre-upload edit + upload preserves rotated key
+    const g9 = createDeferred();
+    const p1Init = { id: "p1", name: "Orig", provider: "openai", model: "gpt-4", apiKey: "init" };
+    const h9 = createFaithfulHarness({
+      defaultProvider: "p1",
+      initialProviders: [p1Init],
+      onSave: async (n, _raw, commit) => {
+        if (n === 1) await g9.promise;
+        commit();
+      },
+    });
+    installPluginSettingsDurabilityObserver(h9.model);
+    await h9.registry.reload(pluginId);
+    const w9a = h9.registry.set(pluginId, "providers", [{ ...p1Init, apiKey: "old-edit" }]);
+    const w9b = h9.registry.upload(
+      pluginId,
+      JSON.stringify({ defaultProvider: "p1", providers: [{ ...p1Init, apiKey: "rotated" }] }),
+    );
+    const w9c = h9.registry.set(pluginId, "providers", [
+      { ...p1Init, apiKey: "old-edit", name: "Rename 1" },
+    ]);
+    const w9d = h9.registry.set(pluginId, "providers", [
+      { ...p1Init, apiKey: "old-edit", name: "Rename 2" },
+    ]);
+    g9.resolve();
+    await Promise.all([w9a, w9b, w9c, w9d]);
+    const p9Saved = (h9.getDurable().providers as LocalModelProviderConfigLike[])[0];
+    assert.equal(p9Saved.name, "Rename 2");
+    assert.equal(p9Saved.apiKey, "rotated");
+
+    // P2 #10: concurrent rename after pre-upload addProvider + upload succeeds and preserves rotated key
+    const g10 = createDeferred();
+    const pRem = { id: "rem", name: "Rem", provider: "openai", model: "gpt-4" };
+    const pNew = { id: "p-new", name: "Init", provider: "openai", model: "gpt-4", apiKey: "old" };
+    const h10 = createFaithfulHarness({
+      defaultProvider: "rem",
+      initialProviders: [pRem],
+      onSave: async (n, _raw, commit) => {
+        if (n === 1) await g10.promise;
+        commit();
+      },
+    });
+    installPluginSettingsDurabilityObserver(h10.model);
+    await h10.registry.reload(pluginId);
+    const w10a = h10.registry.set(pluginId, "providers", [pRem, pNew]);
+    const w10b = h10.registry.upload(
+      pluginId,
+      JSON.stringify({
+        defaultProvider: "rem",
+        providers: [pRem, { ...pNew, apiKey: "rotated" }],
+      }),
+    );
+    const w10c = h10.registry.set(pluginId, "providers", [pRem, { ...pNew, name: "Renamed" }]);
+    g10.resolve();
+    await Promise.all([w10a, w10b, w10c]);
+    const p10Saved = (h10.getDurable().providers as LocalModelProviderConfigLike[]).find(
+      (p) => p.id === "p-new",
+    );
+    assert.equal(p10Saved?.name, "Renamed");
+    assert.equal(p10Saved?.apiKey, "rotated");
+  });
+});
