@@ -96,6 +96,7 @@ export interface GuardableAgentManager {
   ) => Promise<void>;
   setActiveProvider?: (provider: string) => Promise<void> | void;
   setHistory?: (messages: unknown[]) => void;
+  clearHistory?: () => Promise<void>;
   textResponse?: (messages: Array<{ role: string; content: unknown }>) => Promise<string>;
   generateResponse?: (message: unknown) => Promise<unknown>;
   stopStreaming?: (reason?: string) => void;
@@ -342,6 +343,7 @@ const getRemoteEndpointKey = (
   ]);
 };
 
+const BLOCKED_REMOTE_CHAT = "Blocked remote chat dispatch";
 const REMOTE_OPT_IN_MSG = "Neurodesk Local chat requires explicit Remote opt-in.";
 const APPROVAL_CHANGED_MSG = "Tool implementation or provider changed while approval was pending.";
 const LOCAL_SWITCHED_MSG = "Switched provider before a Neurodesk Local zero-egress prompt started.";
@@ -385,6 +387,7 @@ export function installZeroEgressAgentManagerGuard(
   const origStopStreaming = manager.stopStreaming;
   const origSetActiveProvider = manager.setActiveProvider;
   const origSetHistory = manager.setHistory;
+  const origClearHistory = manager.clearHistory;
   const origTextResponse = manager.textResponse;
   const origCreateModel = manager._createModel;
   const origPrepareAgentConfig = manager._prepareAgentConfig;
@@ -413,8 +416,10 @@ export function installZeroEgressAgentManagerGuard(
   }
   let pendingExplicitTurn: LocalTurnGuardContext | undefined;
   let hasWrappedStream = false;
+  let clearHistoryEpoch = 0;
   const streamArgsGenerations = new WeakMap<object, ActiveGeneration>();
   const activeControllers = new Set<AbortController>();
+  const activeGenPromises = new Set<Promise<void>>();
   const implicitTurnCandidatePools: Array<() => readonly LocalTurnGuardContext[]> = [];
   const activeGenerateTurns: LocalTurnGuardContext[] = [];
   const activeGenerations: ActiveGeneration[] = [];
@@ -747,20 +752,9 @@ export function installZeroEgressAgentManagerGuard(
         }
         throw makeAbortError();
       }
-      if (isFirstStep) {
-        const owner = directGen ?? matchedGens.find((g) => !g.s) ?? matchedGens[0];
-        if (owner) {
-          owner.s = true;
-          if (matchedUserMsg !== undefined) {
-            owner.u = matchedUserMsg;
-            if (isObj(matchedUserMsg)) streamedUserMsgs.add(matchedUserMsg);
-          }
-        }
-      } else {
-        for (const g of matchedGens) {
-          g.s = true;
-        }
-      }
+      const owner = isFirstStep
+        ? (directGen ?? matchedGens.find((g) => !g.s) ?? matchedGens[0])
+        : undefined;
 
       let callArgs = args;
       if (args && isArr(args.messages)) {
@@ -852,6 +846,21 @@ export function installZeroEgressAgentManagerGuard(
       }
 
       const streamResult = await origStream.call(this, callArgs);
+      // Mark sent ONLY after `origStream` passes outer/inner pre-dispatch guards (e.g. activation
+      // barrier rejection at `ai-local-constants.ts:1112` — Codex R63 P1 #1).
+      if (isFirstStep) {
+        if (owner) {
+          owner.s = true;
+          if (matchedUserMsg !== undefined) {
+            owner.u = matchedUserMsg;
+            if (isObj(matchedUserMsg)) streamedUserMsgs.add(matchedUserMsg);
+          }
+        }
+      } else {
+        for (const g of matchedGens) {
+          g.s = true;
+        }
+      }
       // Read `streamResult.stream` ONCE so AI SDK's `teeStream()` getter never creates unused branches.
       if (isObj(streamResult) && "stream" in streamResult) {
         const rawStream = (streamResult as { stream?: unknown }).stream;
@@ -865,15 +874,34 @@ export function installZeroEgressAgentManagerGuard(
               if (agentSnapshot.l) {
                 liveLocalStreams += 1;
               }
+              let sawOutput = false;
+              const revertIfBlockedBeforeOutput = (err: unknown): void => {
+                if (
+                  isFirstStep &&
+                  owner &&
+                  !sawOutput &&
+                  String(err).includes(BLOCKED_REMOTE_CHAT)
+                ) {
+                  owner.s = false;
+                  if (isObj(owner.u)) streamedUserMsgs.delete(owner.u);
+                  blockGen(owner);
+                }
+              };
               try {
                 for await (const part of rawIterable) {
                   if (isObj(part)) {
                     const p = part as {
                       type?: string;
+                      error?: unknown;
                       approvalId?: string;
                       toolCallId?: string;
                       toolCall?: { toolCallId?: string; toolName?: string };
                     };
+                    if (p.type === "error") {
+                      revertIfBlockedBeforeOutput(p.error);
+                    } else if (p.type !== "start" && p.type !== "start-step") {
+                      sawOutput = true;
+                    }
                     if (p.type === K_TA) {
                       const toolName = p.toolCall?.toolName;
                       const toolCallId = p.toolCall?.toolCallId;
@@ -908,6 +936,9 @@ export function installZeroEgressAgentManagerGuard(
                   lastYieldedStreamIsLocal = agentSnapshot.l;
                   yield part;
                 }
+              } catch (err) {
+                revertIfBlockedBeforeOutput(err);
+                throw err;
               } finally {
                 if (agentSnapshot.l) {
                   liveLocalStreams = Math.max(0, liveLocalStreams - 1);
@@ -1142,7 +1173,7 @@ export function installZeroEgressAgentManagerGuard(
         emitAgentError(this, msg);
       };
       if (isLocalBoundDispatchedRemotely(this, entrySnap)) {
-        rejectBeforeStart(`Blocked remote chat dispatch: ${REMOTE_OPT_IN_MSG}`, true);
+        rejectBeforeStart(`${BLOCKED_REMOTE_CHAT}: ${REMOTE_OPT_IN_MSG}`, true);
         return;
       }
       if (
@@ -1214,8 +1245,23 @@ export function installZeroEgressAgentManagerGuard(
         for (const m of this._history) gen.sn.add(m);
       }
       // Bind THIS exact `generateResponse` invocation's `streamArgs` directly to `gen` via WeakMap
-      // (surviving async outer wrappers added by activation barriers — Opus R62 P3-1 & Codex R61 P1 #2)
-      // and isolate its `_controller` so concurrent completions never null another turn's signal (Codex R62 P3).
+      // (surviving async outer wrappers added by activation barriers — Opus R62 P3-1 & Codex R61 P1 #2),
+      // isolate its `_controller` so concurrent completions never null another turn's signal (Codex R62 P3),
+      // and intercept `_history.push` so unsent/cleared generations NEVER append into shared history
+      // even for a single microtask (Codex R63 P1 #2 & P2).
+      const myClearEpoch = clearHistoryEpoch;
+      let resolveGenDone!: () => void;
+      const genDone = new Promise<void>((r) => {
+        resolveGenDone = r;
+      });
+      activeGenPromises.add(genDone);
+      const isUnsentRemote = (t: GuardableAgentManager): boolean =>
+        !gen.s &&
+        !gen.loc &&
+        (gen.blk ||
+          hasWrappedStream ||
+          t._agent === null ||
+          Boolean(gen.rk && getRemoteEndpointKey(t) !== gen.rk));
       let genCtrl: AbortController | null = null;
       const releaseGenCtrl = (): void => {
         if (!genCtrl) return;
@@ -1231,6 +1277,21 @@ export function installZeroEgressAgentManagerGuard(
         (target, prop) => {
           if (prop === K_CTRL) {
             return { value: genCtrl ?? (target as { _controller?: AbortController | null })._controller };
+          }
+          if (prop === "_history") {
+            const h = target._history;
+            return {
+              value: isArr(h)
+                ? wrapMethod(h, "push", (...items: unknown[]) => {
+                    if (clearHistoryEpoch !== myClearEpoch) return h.length;
+                    if (isUnsentRemote(target)) {
+                      blockGen(gen);
+                      return h.length;
+                    }
+                    return h.push(...items);
+                  })
+                : h,
+            };
           }
           if (prop !== "_agent") return undefined;
           const ag = target._agent;
@@ -1266,17 +1327,10 @@ export function installZeroEgressAgentManagerGuard(
         releaseGenCtrl();
         const gIdx = activeGenerations.lastIndexOf(gen);
         if (gIdx >= 0) activeGenerations.splice(gIdx, 1);
-        // Any non-Local generation that never entered `guardedStream` on a stream-backed manager
-        // (e.g. init failure, null `_agent`, pre-stream error, or endpoint switch — Codex R62 P1)
-        // MUST NOT gain Remote provenance or leave its unsent prompt + error reply in `_history`.
-        if (
-          !gen.blk &&
-          !gen.s &&
-          !gen.loc &&
-          (hasWrappedStream ||
-            this._agent === null ||
-            (gen.rk && getRemoteEndpointKey(this) !== gen.rk))
-        ) {
+        // Any non-Local generation that never passed pre-dispatch streaming on a stream-backed manager
+        // (e.g. init failure, null `_agent`, activation barrier, pre-stream error, or endpoint switch —
+        // Codex R62 P1 & R63 P1 #1) MUST NOT gain Remote provenance or retain unsent `_history`.
+        if (!gen.blk && isUnsentRemote(this)) {
           blockGen(gen);
         }
         const hist = this._history;
@@ -1339,13 +1393,27 @@ export function installZeroEgressAgentManagerGuard(
         if (turnDepth === 0) {
           clearTurnBindings();
         }
+        activeGenPromises.delete(genDone);
+        resolveGenDone();
       }
+    };
+  }
+
+  if (isFn(origClearHistory)) {
+    manager.clearHistory = async function guardedClearHistory(this: GuardableAgentManager) {
+      clearHistoryEpoch += 1;
+      this.stopStreaming?.("Chat cleared");
+      if (activeGenPromises.size > 0) {
+        await Promise.allSettled([...activeGenPromises]);
+      }
+      return await origClearHistory.call(this);
     };
   }
 
   if (isFn(origStopStreaming)) {
     manager.stopStreaming = function guardedStopStreaming(this: GuardableAgentManager, reason?: string) {
       pendingBindings.clear();
+      // Intentionally abort every active generation's controller (fail-closed across overlapping turns).
       for (const c of activeControllers) c.abort();
       return origStopStreaming.call(this, reason);
     };

@@ -15596,6 +15596,7 @@ test("Wave AH Round 28 regressions (real SettingRegistry 4.6.7 + Jupyternaut 0.2
       const createRealFixture = async (opts: {
         initialRaw?: string;
         installGuards?: boolean;
+        isActivating?: () => boolean;
         onFetch?: (n: number, currentRaw: string) => Promise<string>;
         onSave?: (n: number, raw: string, writeDurable: (r: string) => void) => Promise<void> | void;
       } = {}) => {
@@ -15751,10 +15752,11 @@ test("Wave AH Round 28 regressions (real SettingRegistry 4.6.7 + Jupyternaut 0.2
         for (let i = 0; i < 6 && !completer._model; i++) await Promise.resolve();
         const runtime: LocalAiActivationRuntime = { getLiveManagers: () => factory._agentManagers };
         let compGuard: { dispose: () => void } | undefined;
+        const isActivatingFn = opts.isActivating ?? (() => false);
         const installAllGuards = async (awaitStartup = true) => {
           installZeroEgressFactoryGuard(factory as never, { getLocalTool: () => undefined });
-          compGuard = installZeroEgressCompletionManagerGuard({ inlineProviders: [completer] }, sm, () => false);
-          installZeroEgressProviderRegistryGuard(provReg, sm, () => false, runtime);
+          compGuard = installZeroEgressCompletionManagerGuard({ inlineProviders: [completer] }, sm, isActivatingFn);
+          installZeroEgressProviderRegistryGuard(provReg, sm, isActivatingFn, runtime);
           if (awaitStartup) {
             await startupDone.promise;
             for (let i = 0; i < 6; i++) await Promise.resolve();
@@ -23430,11 +23432,18 @@ test("Wave AH Round 28 regressions (real SettingRegistry 4.6.7 + Jupyternaut 0.2
             store,
           );
           await mgr.initializeAgent();
-          // Trigger activation barrier on already-built agent -> wraps `agent.stream` with async outer wrapper!
-          const barrier = beginZeroEgressActivationBarrier(fx.sm, {
-            getLiveManagers: () => [mgr as never],
-          });
-          barrier.release();
+          // Explicitly wrap `agent.stream` on the OUTSIDE with an async wrapper (exact shape of
+          // `ai-local-constants.ts:1112` when a barrier wraps an agent built before `guardLiveChatManager`
+          // installed its `_agent` setter — Codex R63 P2 #2) so removing `streamArgsGenerations` fails!
+          const savedAgent = mgr._agent as { stream: (...args: unknown[]) => Promise<unknown> };
+          const innerStream = savedAgent.stream;
+          let outerWrapperCalls = 0;
+          savedAgent.stream = async (...args: unknown[]) => {
+            outerWrapperCalls += 1;
+            await Promise.resolve();
+            return innerStream.apply(savedAgent, args);
+          };
+          assert.notEqual(savedAgent.stream, innerStream, "R63-A (b): outer async stream wrapper is installed");
 
           // Now run out-of-order `"same"` turns A (paused in recovery) & B (streams first through wrapped agent)!
           const aInitEntered = createDeferred();
@@ -23449,11 +23458,10 @@ test("Wave AH Round 28 regressions (real SettingRegistry 4.6.7 + Jupyternaut 0.2
             }
             return await origInit();
           };
-          const savedAgent = mgr._agent;
           mgr._agent = null;
           const pA = persona._respond("r63b-a", "same", [], "S");
           await aInitEntered.promise;
-          mgr._agent = savedAgent; // Restore barrier-wrapped agent so B enters stream through outer async wrapper!
+          mgr._agent = savedAgent; // Restore outer-wrapped agent so B enters stream through outer async wrapper!
           const pB = persona._respond("r63b-b", "same", [], "S");
           await bStreamEntered.promise;
           const pSwitchR = mgr.setActiveProvider("R");
@@ -23461,15 +23469,255 @@ test("Wave AH Round 28 regressions (real SettingRegistry 4.6.7 + Jupyternaut 0.2
           aInitRelease.resolve();
           await Promise.all([pA, pB, pSwitchR]);
 
+          assert.ok(outerWrapperCalls >= 1, "R63-A (b): explicit async outer wrapper executed");
           assert.equal(
             store.isMessageLocalOnly("r63b-chat", { id: "r63b-a" }, () => false),
             true,
-            "R63-A (b): unsent A keeps local-only status even behind async barrier stream wrapper",
+            "R63-A (b): unsent A keeps local-only status even behind async outer stream wrapper",
           );
           assert.equal(
             store.isMessageLocalOnly("r63b-chat", { id: "r63b-b" }, () => false),
             false,
-            "R63-A (b): streamed B retains Remote provenance behind async barrier stream wrapper",
+            "R63-A (b): streamed B retains Remote provenance behind async outer stream wrapper",
+          );
+          fx.dispose();
+        }
+      }
+
+      // R64-A (Codex R63 P1 #1, P1 #2, P2 #1):
+      // (a) Activation barrier rejection MUST NOT grant Remote provenance or retain unsent attachment in `_history`;
+      // (b) Concurrent `queueMicrotask` retry from `_agentEvent` error listener MUST NOT transmit failed A's prompt/attachment;
+      // (c) Concurrent `clearHistory()` while A is paused in `doStream` and B completed MUST NOT resurrect A in `_history`!
+      {
+        const twoRemoteRaw = JSON.stringify({
+          providers: [
+            { id: "L", name: "Local", provider: BROWSER_LOCAL_PROVIDER_ID, model: qwenId },
+            { id: "R", name: "RemoteR", provider: "openai", model: "model-r", apiKey: "sk-r" },
+            { id: "S", name: "RemoteS", provider: "openai", model: "model-s", apiKey: "sk-s" },
+          ],
+          defaultProvider: "S",
+          useSameProviderForChatAndCompleter: true,
+          toolsEnabled: true,
+        });
+
+        // Part (a) — Activation barrier rejection (Codex R63 P1 #1)
+        {
+          let barrierActive = false;
+          const fx = await createRealFixture({
+            initialRaw: twoRemoteRaw,
+            installGuards: false,
+            isActivating: () => barrierActive,
+          });
+          const mgr = fx.mgr as unknown as {
+            _history: unknown[];
+            initializeAgent: () => Promise<void>;
+            setActiveProvider: (id: string) => Promise<void>;
+            generateResponse: (msg: unknown) => Promise<void>;
+          };
+          const hits: Array<{ model: string; body: string }> = [];
+          const origCreateChat = fx.provReg.createChatModel!.bind(fx.provReg);
+          fx.provReg.createChatModel = (id: string, cfg?: unknown) => {
+            const modelName = String((cfg as { model?: string } | undefined)?.model ?? id);
+            const mdl = origCreateChat(id, cfg as never) as {
+              doStream?: (opts: { prompt?: unknown }) => Promise<unknown>;
+            };
+            if (id !== BROWSER_LOCAL_PROVIDER_ID && typeof mdl?.doStream === "function") {
+              const origS = mdl.doStream.bind(mdl);
+              mdl.doStream = async (opts) => {
+                hits.push({ model: modelName, body: JSON.stringify(opts?.prompt ?? []) });
+                return await origS(opts);
+              };
+            }
+            return mdl;
+          };
+          // Install production guards AFTER spying underlying provider model (so `guardLiveChatManager`
+          // and `wrapRemoteModelDispatch` sit outside the underlying model just like production).
+          await fx.installAllGuards(true);
+          const store = new LocalChatPrivacyStore();
+          const chatMessages: Array<{ id: string; body?: string; sender?: { bot?: boolean } }> = [];
+          const persona = {
+            _agent: mgr,
+            _settingsModel: fx.sm,
+            model: { id: "r64a-barrier", messages: chatMessages },
+            async _respond(msgId: string, body: string, attachments?: unknown[], provider?: string) {
+              chatMessages.push({ id: msgId, body, sender: { bot: false } });
+              if (provider && fx.sm.getProvider?.(provider) && (this._agent as { activeProvider?: string }).activeProvider !== provider) {
+                await this._agent.setActiveProvider(provider);
+              }
+              const payload = attachments && attachments.length > 0
+                ? [
+                    { type: "text", text: body },
+                    { type: "file", data: "UjY0QV9CQVJSSUVSX0FUVEFDSA==", mediaType: "text/plain" },
+                  ]
+                : body;
+              await this._agent.generateResponse(payload);
+            },
+          };
+          installZeroEgressPersonaGuard(
+            persona as unknown as Parameters<typeof installZeroEgressPersonaGuard>[0],
+            store,
+          );
+          await mgr.initializeAgent();
+
+          // Activate barrier with production-style callback -> dispatch on S MUST be rejected before model.doStream!
+          const barrier = beginZeroEgressActivationBarrier(fx.sm, {
+            getLiveManagers: () => [mgr as never],
+            isActivationBarrierActive: () => barrierActive,
+            setActivationBarrier: (active) => {
+              barrierActive = active;
+            },
+          });
+          await persona._respond("r64a-a", "R64A_BARRIER_PROMPT", [{ type: "file", value: "bar.txt" }], "S");
+          assert.equal(fx.counters.chat, 0, "R64-A (a): zero underlying chat model dispatches during activation barrier");
+          assert.equal(hits.length, 0, "R64-A (a): zero model calls during activation barrier");
+          assert.equal(
+            store.isMessageLocalOnly("r64a-barrier", { id: "r64a-a" }, () => false),
+            true,
+            "R64-A (a): activation-barrier-rejected prompt does NOT gain Remote provenance",
+          );
+          assert.equal(
+            JSON.stringify(mgr._history).includes("R64A_BARRIER_PROMPT") ||
+              JSON.stringify(mgr._history).includes("UjY0QV9CQVJSSUVSX0FUVEFDSA=="),
+            false,
+            "R64-A (a): activation-barrier-rejected prompt and attachment are NOT retained in _history",
+          );
+          barrier.release();
+          await mgr.setActiveProvider("R");
+          await persona._respond("r64a-r", "R64A_AFTER_BARRIER_R", [], "R");
+          const rHits = hits.filter((h) => h.model === "model-r");
+          assert.equal(rHits.length, 1, "R64-A (a): R receives its own prompt after barrier release");
+          assert.equal(
+            rHits.some((h) => h.body.includes("R64A_BARRIER_PROMPT") || h.body.includes("UjY0QV9CQVJSSUVSX0FUVEFDSA==")),
+            false,
+            "R64-A (a): R NEVER receives previously barrier-blocked attachment",
+          );
+          fx.dispose();
+        }
+
+        // Part (b) — Concurrent `queueMicrotask` retry from `_agentEvent` error listener (Codex R63 P1 #2)
+        {
+          const fx = await createRealFixture({ initialRaw: twoRemoteRaw });
+          const mgr = fx.mgr as unknown as {
+            _agent: unknown;
+            _history: unknown[];
+            _agentEvent?: { connect?: (fn: (s: unknown, e: { type: string; data?: { error?: { message?: string } } }) => void) => void };
+            initializeAgent: () => Promise<void>;
+            generateResponse: (msg: unknown) => Promise<void>;
+          };
+          const hits: Array<{ model: string; body: string }> = [];
+          const origCreateChat = fx.provReg.createChatModel!.bind(fx.provReg);
+          fx.provReg.createChatModel = (id: string, cfg?: unknown) => {
+            const modelName = String((cfg as { model?: string } | undefined)?.model ?? id);
+            const mdl = origCreateChat(id, cfg as never) as {
+              doStream?: (opts: { prompt?: unknown }) => Promise<unknown>;
+            };
+            if (id !== BROWSER_LOCAL_PROVIDER_ID && typeof mdl?.doStream === "function") {
+              const origS = mdl.doStream.bind(mdl);
+              mdl.doStream = async (opts) => {
+                hits.push({ model: modelName, body: JSON.stringify(opts?.prompt ?? []) });
+                return await origS(opts);
+              };
+            }
+            return mdl;
+          };
+          await mgr.initializeAgent();
+          mgr._agent = null;
+
+          const aInitEntered = createDeferred();
+          const aInitRelease = createDeferred();
+          const origInit = mgr.initializeAgent.bind(mgr);
+          let initCalls = 0;
+          mgr.initializeAgent = async () => {
+            initCalls += 1;
+            if (initCalls === 2) {
+              aInitEntered.resolve();
+              await aInitRelease.promise;
+              throw new Error("Simulated recovery error before stream");
+            }
+            return await origInit();
+          };
+          let retryPromise: Promise<void> | undefined;
+          mgr._agentEvent?.connect?.((_s, ev) => {
+            if (ev?.type === "error" && !retryPromise) {
+              retryPromise = new Promise<void>((resolve, reject) => {
+                queueMicrotask(() => {
+                  mgr.generateResponse("R64A_MICROTASK_RETRY_C").then(resolve, reject);
+                });
+              });
+            }
+          });
+          const pRec = mgr.initializeAgent(); // call 1 -> builds S
+          const pA = mgr.generateResponse([
+            { type: "text", text: "R64A_UNSENT_A" },
+            { type: "file", data: "UjY0QV9NSUNST1RBU0tfQVRUQUNI", mediaType: "text/plain" },
+          ]);
+          await pRec;
+          await aInitEntered.promise;
+          aInitRelease.resolve();
+          await pA;
+          assert.ok(retryPromise, "R64-A (b): error listener scheduled microtask retry C");
+          await retryPromise;
+
+          assert.equal(hits.length, 1, "R64-A (b): only retry C streamed to S");
+          assert.equal(
+            hits.some((h) => h.body.includes("R64A_UNSENT_A") || h.body.includes("UjY0QV9NSUNST1RBU0tfQVRUQUNI")),
+            false,
+            "R64-A (b): microtask retry C NEVER transmits failed A's prompt or attachment",
+          );
+          assert.ok(
+            hits[0].body.includes("R64A_MICROTASK_RETRY_C"),
+            "R64-A (b): microtask retry C transmits its own prompt cleanly",
+          );
+          fx.dispose();
+        }
+
+        // Part (c) — Concurrent `clearHistory()` while A is paused in `doStream` and B completed (Codex R63 P2 #1)
+        {
+          const fx = await createRealFixture({ initialRaw: twoRemoteRaw });
+          const mgr = fx.mgr as unknown as {
+            _history: unknown[];
+            initializeAgent: () => Promise<void>;
+            clearHistory: () => Promise<void>;
+            generateResponse: (msg: string) => Promise<void>;
+          };
+          const aEntered = createDeferred();
+          let pauseFirst = true;
+          const origCreateChat = fx.provReg.createChatModel!.bind(fx.provReg);
+          fx.provReg.createChatModel = (id: string, cfg?: unknown) => {
+            const mdl = origCreateChat(id, cfg as never) as {
+              doStream?: (opts: { prompt?: unknown; abortSignal?: AbortSignal }) => Promise<unknown>;
+            };
+            if (id !== BROWSER_LOCAL_PROVIDER_ID && typeof mdl?.doStream === "function") {
+              const origS = mdl.doStream.bind(mdl);
+              mdl.doStream = async (opts) => {
+                if (pauseFirst) {
+                  pauseFirst = false;
+                  aEntered.resolve();
+                  await new Promise<void>((resolve) => {
+                    const sig = opts?.abortSignal;
+                    if (sig?.aborted) {
+                      setTimeout(resolve, 10);
+                      return;
+                    }
+                    sig?.addEventListener("abort", () => setTimeout(resolve, 10), { once: true });
+                  });
+                }
+                return await origS(opts);
+              };
+            }
+            return mdl;
+          };
+          await mgr.initializeAgent();
+          const pA = mgr.generateResponse("R64A_CLEARED_A");
+          await aEntered.promise;
+          await mgr.generateResponse("R64A_CLEARED_B");
+          await mgr.clearHistory();
+          assert.equal(mgr._history.length, 0, "R64-A (c): _history is empty immediately after clearHistory()");
+          await pA;
+          assert.equal(
+            mgr._history.length,
+            0,
+            "R64-A (c): paused A settling after clearHistory() NEVER resurrects cleared prompt",
           );
           fx.dispose();
         }

@@ -3,6 +3,8 @@ export const BROWSER_LOCAL_PROVIDER_NAME = "Neurodesk Local (WebGPU/WASM — Zer
 const K_COMPLETER = "activeCompleterProvider" as const;
 const K_USE_SAME = "useSameProviderForChatAndCompleter" as const;
 const K_DEFAULT = "defaultProvider" as const;
+const COMP_DISABLED_MSG = "Blocked remote completion dispatch: inline completions are disabled.";
+const COMP_LOCAL_MSG = "Blocked remote completion dispatch: Neurodesk Local zero-egress mode is active.";
 
 export const BROWSER_LOCAL_MODELS = [
   "onnx-community/Qwen2.5-0.5B-Instruct",
@@ -478,9 +480,9 @@ function findDuplicateProviderId(
 }
 
 const ROUTING_DATA_KEYS = [
-  "defaultProvider",
-  "activeCompleterProvider",
-  "useSameProviderForChatAndCompleter",
+  K_DEFAULT,
+  K_COMPLETER,
+  K_USE_SAME,
   "providers",
 ] as const;
 
@@ -736,13 +738,13 @@ function getCompleterBlockReasonForSnapshot(
 ): string | undefined {
   const effectiveId = useSame === false ? activeCompleterProvider : defaultProvider;
   if (!effectiveId) {
-    return "Blocked remote completion dispatch: inline completions are disabled.";
+    return COMP_DISABLED_MSG;
   }
   if (isLocalIdInProviders(effectiveId, providers, knownLocalIds)) {
-    return "Blocked remote completion dispatch: Neurodesk Local zero-egress mode is active.";
+    return COMP_LOCAL_MSG;
   }
   if (!providers.some((p) => p?.id === effectiveId)) {
-    return "Blocked remote completion dispatch: inline completions are disabled.";
+    return COMP_DISABLED_MSG;
   }
   return undefined;
 }
@@ -773,17 +775,17 @@ function getRemoteCompletionBlockReason(
   const cfg = settingsModel.config;
   const current = resolveEffectiveCompleterProvider(settingsModel);
   if (!current) {
-    return "Blocked remote completion dispatch: inline completions are disabled.";
+    return COMP_DISABLED_MSG;
   }
   if (current.provider === BROWSER_LOCAL_PROVIDER_ID) {
-    return "Blocked remote completion dispatch: Neurodesk Local zero-egress mode is active.";
+    return COMP_LOCAL_MSG;
   }
   const optimisticId =
     cfg?.[K_USE_SAME] === false
       ? cfg[K_COMPLETER]
       : cfg?.[K_DEFAULT];
   if (isLocalIdInProviders(optimisticId, list, knownLocalIds)) {
-    return "Blocked remote completion dispatch: Neurodesk Local zero-egress mode is active.";
+    return COMP_LOCAL_MSG;
   }
 
   // 2. Durable / unverified immutable startup routing check so pending or failed
@@ -1645,9 +1647,9 @@ interface PluginSettingsController {
 
 const ROUTING_SETTINGS_KEYS = new Set([
   "providers",
-  "defaultProvider",
-  "activeCompleterProvider",
-  "useSameProviderForChatAndCompleter",
+  K_DEFAULT,
+  K_COMPLETER,
+  K_USE_SAME,
   "__upload__",
 ]);
 
@@ -2238,7 +2240,7 @@ function guardRemoveProviderOnModel(settingsModel: LocalModelSettingsModelLike):
       liveAfterProviders[K_DEFAULT] =
         liveProviders.length > 0 ? (liveProviders[0].id ?? "") : "";
       try {
-        await rs.set("defaultProvider", liveAfterProviders[K_DEFAULT]);
+        await rs.set(K_DEFAULT, liveAfterProviders[K_DEFAULT]);
       } catch {}
     }
     const liveAfterDefault = m._config ?? liveAfterProviders;
@@ -2255,9 +2257,9 @@ function guardRemoveProviderOnModel(settingsModel: LocalModelSettingsModelLike):
       liveAfterDefault[K_COMPLETER] = undefined;
       try {
         if (typeof rs.remove === "function") {
-          await rs.remove("activeCompleterProvider");
+          await rs.remove(K_COMPLETER);
         } else {
-          await rs.set("activeCompleterProvider", undefined);
+          await rs.set(K_COMPLETER, undefined);
         }
       } catch {}
     }
@@ -3368,7 +3370,7 @@ function ensurePluginSettingsController(
       }
     }
     if (snap.def !== undefined) target[K_DEFAULT] = snap.def;
-    if ("activeCompleterProvider" in target || snap.comp !== undefined) {
+    if (K_COMPLETER in target || snap.comp !== undefined) {
       target[K_COMPLETER] = snap.comp;
     }
     if (snap.useSame !== undefined) target[K_USE_SAME] = snap.useSame;
@@ -4148,10 +4150,10 @@ function ensurePluginSettingsController(
     pendingWrites += 1;
     clearStartupProbe();
     if (isRoutingWrite) pendingRoutingWrites += 1;
-    if (key === "defaultProvider" || key === "__upload__") {
+    if (key === K_DEFAULT || key === "__upload__") {
       controller.defaultProviderWriteSeq += 1;
     }
-    if (key === "activeCompleterProvider" || key === "__upload__") {
+    if (key === K_COMPLETER || key === "__upload__") {
       controller.completerProviderWriteSeq += 1;
     }
     if (isProvidersWrite && isModelInPlaceWrite) pendingModelProvidersWrites += 1;
@@ -4173,7 +4175,7 @@ function ensurePluginSettingsController(
     // `registry.set(id, "defaultProvider", value)` leaves memory untouched, so any new manager
     // constructed with `activeProvider: value` during it is an explicit per-chat override.
     if (
-      key === "defaultProvider" &&
+      key === K_DEFAULT &&
       typeof value === "string" &&
       value.length > 0 &&
       getModel().config?.[K_DEFAULT] === value
@@ -4308,7 +4310,7 @@ function ensurePluginSettingsController(
         // Guard against Jupyternaut `addProvider`'s implicit first-provider `defaultProvider` write
         // selecting a provider that was concurrently converted to a remote provider before return.
         if (
-          key === "defaultProvider" &&
+          key === K_DEFAULT &&
           typeof submittedValue === "string" &&
           submittedValue.length > 0 &&
           hasVerified()
@@ -5731,8 +5733,8 @@ function beginObservedSettingsWrites(
 const SYNC_DEPENDENT_SETTINGS_KEYS = new Set(["providers"]);
 const ACTIVATION_DEPENDENT_SETTINGS_KEYS = new Set([
   "providers",
-  "defaultProvider",
-  "activeCompleterProvider",
+  K_DEFAULT,
+  K_COMPLETER,
 ]);
 
 /**
