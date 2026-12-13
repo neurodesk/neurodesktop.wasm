@@ -855,6 +855,33 @@ function makeAssertRemoteCompletionAllowed(
   };
 }
 
+function registerCompletionRecoveryListener(
+  settingsModelRef: WeakRef<LocalModelSettingsModelLike>,
+  trackedProviderRefs: Set<WeakRef<GuardableInlineCompletionProviderLike>>,
+  isBarrierActive: () => boolean,
+): () => void {
+  let unsubscribe: (() => void) | undefined;
+  unsubscribe = subscribeLocalAiSettingsChange(() => {
+    const model = settingsModelRef.deref();
+    if (!model) {
+      unsubscribe?.();
+      return;
+    }
+    if (isBarrierActive() || getRemoteCompletionBlockReason(model)) return;
+    for (const ref of trackedProviderRefs) {
+      const provider = ref.deref();
+      if (!provider) {
+        trackedProviderRefs.delete(ref);
+      } else if (!provider._model && typeof provider._updateModel === "function") {
+        Promise.resolve(provider._updateModel()).catch(() => {});
+      }
+    }
+  });
+  return () => {
+    unsubscribe?.();
+  };
+}
+
 /**
  * Installs a zero-egress guard on JupyterLab's `ICompletionProviderManager` and any
  * already-registered (or subsequently registered) Jupyternaut `AICompletionProvider`.
@@ -867,7 +894,7 @@ export function installZeroEgressCompletionManagerGuard(
   completionManager: GuardableCompletionManagerLike | null | undefined,
   settingsModel: LocalModelSettingsModelLike | null | undefined,
   isBarrierActive: () => boolean,
-): { invalidateRemoteModels: () => void } {
+): { invalidateRemoteModels: () => void; dispose: () => void } {
   const trackedProviderRefs = new Set<WeakRef<GuardableInlineCompletionProviderLike>>();
   const trackedProviderSeen = new WeakSet<GuardableInlineCompletionProviderLike>();
   const forEachTrackedProvider = (fn: (provider: GuardableInlineCompletionProviderLike) => void) => {
@@ -988,18 +1015,17 @@ export function installZeroEgressCompletionManagerGuard(
     }
   };
 
+  let disposeRecoveryListener: (() => void) | undefined;
   if (settingsModel) {
     installPluginSettingsDurabilityObserver(settingsModel);
     // Recover any `AICompletionProvider` whose `_model` became null during a transient lock
-    // (e.g. `stateChanged` firing during a successful unmanaged save before the lock cleared).
-    subscribeLocalAiSettingsChange(() => {
-      if (isBarrierActive() || getRemoteCompletionBlockReason(settingsModel)) return;
-      forEachTrackedProvider((provider) => {
-        if (!provider._model && typeof provider._updateModel === "function") {
-          Promise.resolve(provider._updateModel()).catch(() => {});
-        }
-      });
-    });
+    // (e.g. `stateChanged` firing during a successful unmanaged save before the lock cleared),
+    // holding only WeakRefs so unreferenced settings models and completers remain GC-eligible.
+    disposeRecoveryListener = registerCompletionRecoveryListener(
+      new WeakRef(settingsModel),
+      trackedProviderRefs,
+      isBarrierActive,
+    );
   }
 
   scanRegistered();
@@ -1029,6 +1055,11 @@ export function installZeroEgressCompletionManagerGuard(
           } catch {}
         }
       });
+    },
+    dispose: () => {
+      disposeRecoveryListener?.();
+      disposeRecoveryListener = undefined;
+      trackedProviderRefs.clear();
     },
   };
 }
@@ -2294,7 +2325,10 @@ function ensurePluginSettingsController(
   let storageSaveCommitEpoch = 0;
   let storageFetchSeq = 0;
   let lastCommittedFetchSeq = 0;
-  let verificationProbeSeq = 0;
+  let lastStorageLoadSeq = 0;
+  let latestProbeFetchSeq = 0;
+  let startupProbeFetchSeq = 0;
+  let managedLoadSuperseded = false;
   let storagePluginReplaceEpoch = 0;
   let unmanagedSettlementEpoch = 0;
   let startedManagedOpEpoch = 0;
@@ -2310,7 +2344,21 @@ function ensurePluginSettingsController(
     if (!origReload) return undefined;
     activeManagedLoadDepth += 1;
     try {
-      return await origReload(targetPluginId);
+      for (let attempt = 0; attempt < 4; attempt++) {
+        managedLoadSuperseded = false;
+        const res = await origReload(targetPluginId);
+        // Retry with a fresh fetch if a newer verification probe started or applied while
+        // this managed reload's fetch was paused so stale Remote can never overwrite durable Local.
+        if (!managedLoadSuperseded && lastStorageLoadSeq >= latestProbeFetchSeq) {
+          return res;
+        }
+        if (res && typeof (res as { dispose?: unknown }).dispose === "function") {
+          (res as { dispose: () => void }).dispose();
+        }
+      }
+      throw new Error(
+        `Durable reload for ${targetPluginId} was repeatedly superseded by newer storage reads.`,
+      );
     } finally {
       activeManagedLoadDepth = Math.max(0, activeManagedLoadDepth - 1);
     }
@@ -2608,8 +2656,17 @@ function ensurePluginSettingsController(
     }
   };
 
-  const clearStartupProbe = (chain?: Promise<unknown>): void => {
-    verificationProbeSeq += 1;
+  const clearStartupProbe = (
+    chain?: Promise<unknown>,
+    onlyIfSupersededBySeq?: number,
+  ): void => {
+    if (
+      onlyIfSupersededBySeq !== undefined &&
+      startupProbeFetchSeq > onlyIfSupersededBySeq
+    ) {
+      return;
+    }
+    startupProbeFetchSeq = 0;
     const prevResolve = controller.startupProbeResolve;
     controller.startupProbePending = false;
     controller.startupProbePromise = undefined;
@@ -2632,7 +2689,7 @@ function ensurePluginSettingsController(
       controller.uncertainLocalChatLock = false;
       controller.uncertainLocalCompletionLock = false;
     }
-    clearStartupProbe();
+    clearStartupProbe(undefined, lastCommittedFetchSeq);
   };
 
   const markFailureDirty = (lockRouting: boolean): void => {
@@ -2760,11 +2817,12 @@ function ensurePluginSettingsController(
       if (
         controller.unmanagedPendingSaves.size === 0 &&
         !controller.hasPendingRegistrySave() &&
-        (rawMatchesVerified || !hasRawRoutingMismatch(rs))
+        (rawMatchesVerified || !hasRawRoutingMismatch(rs)) &&
+        latestProbeFetchSeq <= lastCommittedFetchSeq
       ) {
         controller.uncertainLocalChatLock = false;
         controller.uncertainLocalCompletionLock = false;
-        clearStartupProbe();
+        clearStartupProbe(undefined, lastCommittedFetchSeq);
       }
       // Release initial unverified provider copies/credentials once a verified checkpoint exists.
       controller.unverifiedBaselineProviders = [];
@@ -2799,7 +2857,8 @@ function ensurePluginSettingsController(
       if (
         controller.unmanagedPendingSaves.size === 0 &&
         !controller.hasPendingRegistrySave() &&
-        (rawMatchesVerified || !hasRawRoutingMismatch(rs))
+        (rawMatchesVerified || !hasRawRoutingMismatch(rs)) &&
+        latestProbeFetchSeq <= lastCommittedFetchSeq
       ) {
         reconcileOptimisticDefaultSwitches(controller.lastDurableDefaultProvider, true);
       }
@@ -2981,8 +3040,10 @@ function ensurePluginSettingsController(
       return;
     }
     const probeWriteEpoch = controller.writeEpoch;
+    const probeSaveCommitEpoch = storageSaveCommitEpoch;
     const probeUnmEpoch = unmanagedSettlementEpoch;
-    const myProbeSeq = ++verificationProbeSeq;
+    const myFetchSeq = ++storageFetchSeq;
+    latestProbeFetchSeq = myFetchSeq;
     let resolveWaiter: (() => void) | undefined;
     let waiterPromise: Promise<void> | undefined;
     if (opts.isStartup) {
@@ -2993,6 +3054,7 @@ function ensurePluginSettingsController(
       if (prevResolve) {
         waiterPromise.then(prevResolve, prevResolve);
       }
+      startupProbeFetchSeq = myFetchSeq;
       controller.startupProbePending = !hasRawRoutingMismatch(controller.latestRawSettings);
       controller.startupProbePromise = waiterPromise;
       controller.startupProbeResolve = resolveWaiter;
@@ -3001,8 +3063,10 @@ function ensurePluginSettingsController(
       .then(
         (fetched) => {
           if (
-            myProbeSeq !== verificationProbeSeq ||
+            myFetchSeq !== storageFetchSeq ||
+            myFetchSeq <= lastCommittedFetchSeq ||
             controller.writeEpoch !== probeWriteEpoch ||
+            storageSaveCommitEpoch !== probeSaveCommitEpoch ||
             unmanagedSettlementEpoch !== probeUnmEpoch ||
             controller.pendingWrites > 0 ||
             controller.unmanagedPendingSaves.size > 0 ||
@@ -3018,6 +3082,7 @@ function ensurePluginSettingsController(
             controller.latestRawSettings;
           const parsed = parseRawSettingsObject(curRs, fetchedRaw);
           if (!parsed) return;
+          lastCommittedFetchSeq = Math.max(lastCommittedFetchSeq, myFetchSeq);
           const durProviders = Array.isArray(parsed.providers)
             ? (parsed.providers as ReadonlyArray<LocalModelProviderConfigLike>)
             : [];
@@ -3166,6 +3231,7 @@ function ensurePluginSettingsController(
                 overrideData = pluginDataBeforeSettle;
                 if (currentData) forceTransformResultData.delete(currentData);
               }
+              lastCommittedFetchSeq = Math.max(lastCommittedFetchSeq, storageFetchSeq);
               markSyncedClean({ clearLocks: true });
               syncFromImmutablePluginData(controller.latestSettingsModel, true, overrideData);
               if (overrideData && currentData) {
@@ -4033,6 +4099,7 @@ function ensurePluginSettingsController(
         const res = await origConnectorSave(targetPlugin, raw);
         if (targetPlugin === pluginId) {
           storageSaveCommitEpoch += 1;
+          lastCommittedFetchSeq = Math.max(lastCommittedFetchSeq, storageFetchSeq);
         }
         return res;
       };
@@ -4111,17 +4178,25 @@ function ensurePluginSettingsController(
         },
         shouldCommit?: () => boolean,
         commitFetchSeq?: number,
-      ): Promise<void> =>
+      ): Promise<boolean> =>
         runSerializedInternalLoad(async () => {
           // Re-check epoch/active guards INSIDE the serialized internal-load chain so a stale
-          // replacement or concurrent pre-install reload can never overwrite a newer Local commit.
-          if (shouldCommit && !shouldCommit()) return;
-          await origInternalLoad(payload);
+          // replacement or concurrent pre-install reload can never overwrite a newer Local commit
+          // or a newer durable verification probe.
+          if (shouldCommit && !shouldCommit()) return false;
+          const effectiveSeq = commitFetchSeq ?? ++storageFetchSeq;
+          const prevCommittedSeq = lastCommittedFetchSeq;
+          const prevStorageLoadSeq = lastStorageLoadSeq;
+          lastCommittedFetchSeq = Math.max(lastCommittedFetchSeq, effectiveSeq);
+          lastStorageLoadSeq = Math.max(lastStorageLoadSeq, effectiveSeq);
+          try {
+            await origInternalLoad(payload);
+          } catch (err) {
+            lastCommittedFetchSeq = prevCommittedSeq;
+            lastStorageLoadSeq = prevStorageLoadSeq;
+            throw err;
+          }
           storagePluginReplaceEpoch += 1;
-          lastCommittedFetchSeq = Math.max(
-            lastCommittedFetchSeq,
-            commitFetchSeq ?? ++storageFetchSeq,
-          );
           const currentPlugin = registry.plugins?.[pluginId];
           const loadedData = payload.data ?? currentPlugin?.data;
           if (
@@ -4133,8 +4208,8 @@ function ensurePluginSettingsController(
             verifiedStoragePluginData.add(loadedData);
             lastVerifiedStorageData = loadedData;
             lastVerifiedStorageRaw = currentPlugin?.raw ?? payload.raw;
-            verificationProbeSeq += 1;
           }
+          return true;
         });
       registry._load = async (data: {
         id?: string;
@@ -4181,49 +4256,88 @@ function ensurePluginSettingsController(
               activeManagedLoadDepth += 1;
             }
             try {
-              const fetchFn = unserialized
-                ? (origConnectorFetchBound ?? registry.connector?.fetch?.bind(registry.connector))
-                : registry.connector?.fetch?.bind(registry.connector);
+              const fetchFn =
+                origConnectorFetchBound ?? registry.connector?.fetch?.bind(registry.connector);
               if (typeof fetchFn === "function") {
-                const freshFetchSeq = ++storageFetchSeq;
-                const fresh = await fetchFn(pluginId);
-                if (fresh === undefined) {
-                  throw new Error(`Could not fetch fresh settings for ${pluginId}.`);
-                }
-                const transformed =
-                  typeof registry._transform === "function"
-                    ? await registry._transform("fetch", fresh)
-                    : fresh;
-                if (transformed && typeof transformed === "object") {
-                  trustedLoadMeta.delete(transformed as object);
-                }
-                const stillValid = () =>
-                  freshFetchSeq > lastCommittedFetchSeq &&
-                  storageSaveCommitEpoch === saveCommitEpochStart &&
-                  unmanagedSettlementEpoch === loadEpochStart &&
-                  startedManagedOpEpoch === managedOpEpochStart &&
-                  activeManagedLoadDepth === 0;
-                if (unserialized && !stillValid()) {
+                const maxAttempts = unserialized ? 1 : 4;
+                for (let attempt = 0; attempt < maxAttempts; attempt++) {
+                  const freshFetchSeq = ++storageFetchSeq;
+                  const fresh = await fetchFn(pluginId);
+                  if (fresh === undefined) {
+                    throw new Error(`Could not fetch fresh settings for ${pluginId}.`);
+                  }
+                  const transformed =
+                    typeof registry._transform === "function"
+                      ? await registry._transform("fetch", fresh)
+                      : fresh;
+                  if (transformed && typeof transformed === "object") {
+                    trustedLoadMeta.delete(transformed as object);
+                  }
+                  if (unserialized) {
+                    const stillValid = () =>
+                      freshFetchSeq >= latestProbeFetchSeq &&
+                      freshFetchSeq > lastCommittedFetchSeq &&
+                      storageSaveCommitEpoch === saveCommitEpochStart &&
+                      unmanagedSettlementEpoch === loadEpochStart &&
+                      startedManagedOpEpoch === managedOpEpochStart &&
+                      activeManagedLoadDepth === 0;
+                    if (!stillValid()) {
+                      return;
+                    }
+                    await commitStorageBackedLoad(
+                      transformed as {
+                        id?: string;
+                        raw?: string;
+                        data?: PluginDataSnapshot;
+                        schema?: Record<string, unknown>;
+                      },
+                      stillValid,
+                      freshFetchSeq,
+                    );
+                    return;
+                  }
+                  const stillNewestRead = () =>
+                    freshFetchSeq >= latestProbeFetchSeq && freshFetchSeq > lastCommittedFetchSeq;
+                  if (!stillNewestRead()) {
+                    continue;
+                  }
+                  const committed = await commitStorageBackedLoad(
+                    transformed as {
+                      id?: string;
+                      raw?: string;
+                      data?: PluginDataSnapshot;
+                      schema?: Record<string, unknown>;
+                    },
+                    stillNewestRead,
+                    freshFetchSeq,
+                  );
+                  if (!committed) {
+                    continue;
+                  }
+                  if (
+                    !hasRawRoutingMismatch(controller.latestRawSettings) &&
+                    latestProbeFetchSeq <= lastCommittedFetchSeq
+                  ) {
+                    markSyncedClean({ clearLocks: true });
+                    notifyDurabilityStatusIfChanged();
+                  }
                   return;
                 }
-                await commitStorageBackedLoad(
-                  transformed as {
-                    id?: string;
-                    raw?: string;
-                    data?: PluginDataSnapshot;
-                    schema?: Record<string, unknown>;
-                  },
-                  unserialized ? stillValid : undefined,
-                  freshFetchSeq,
-                );
-                if (!unserialized && !hasRawRoutingMismatch(controller.latestRawSettings)) {
-                  markSyncedClean({ clearLocks: true });
-                }
+                controller.durabilityUncertain = true;
+                controller.uncertainLocalChatLock = true;
+                controller.uncertainLocalCompletionLock = true;
+                notifyDurabilityStatusIfChanged();
               } else if (origReload) {
                 await origReload(pluginId);
               } else {
                 await commitStorageBackedLoad(data);
               }
+            } catch (err) {
+              if (!unserialized) {
+                controller.durabilityUncertain = true;
+                notifyDurabilityStatusIfChanged();
+              }
+              throw err;
             } finally {
               if (!unserialized) {
                 activeManagedLoadDepth = Math.max(0, activeManagedLoadDepth - 1);
@@ -4236,16 +4350,24 @@ function ensurePluginSettingsController(
           return controller.enqueue(() => runFreshLoad(false));
         }
         if (isTargetPlugin && !isForceTransformOfExisting) {
-          const guardUnmanaged =
-            fetchMeta && !fetchMeta.isManaged
+          const guardCommit = fetchMeta
+            ? fetchMeta.isManaged
               ? () =>
+                  fetchMeta.fetchSeq >= latestProbeFetchSeq &&
+                  fetchMeta.fetchSeq > lastCommittedFetchSeq
+              : () =>
+                  fetchMeta.fetchSeq >= latestProbeFetchSeq &&
                   fetchMeta.fetchSeq > lastCommittedFetchSeq &&
                   storageSaveCommitEpoch === fetchMeta.saveCommitEpoch &&
                   unmanagedSettlementEpoch === fetchMeta.settleEpoch &&
                   startedManagedOpEpoch === fetchMeta.managedOpEpoch &&
                   activeManagedLoadDepth === 0
-              : undefined;
-          return commitStorageBackedLoad(data, guardUnmanaged, fetchMeta?.fetchSeq);
+            : undefined;
+          return commitStorageBackedLoad(data, guardCommit, fetchMeta?.fetchSeq).then((committed) => {
+            if (!committed && fetchMeta?.isManaged) {
+              managedLoadSuperseded = true;
+            }
+          });
         }
         if (isForceTransformOfExisting) {
           const ftMeta =
