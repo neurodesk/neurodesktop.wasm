@@ -2410,7 +2410,7 @@ function ensurePluginSettingsController(
   const pendingWriteIds = new Set<number>();
   let lastManagedReloadExtEpoch = 0;
   let lastManagedReloadSaveEpoch = 0;
-  let lastManagedReloadEndExtEpoch = -1;
+  let lastManagedAttemptExtEpoch = -1;
   let activeManagedRunToken = 0;
   let activeManagedCommittedToken = 0;
   let nextManagedRunToken = 0;
@@ -2451,7 +2451,7 @@ function ensurePluginSettingsController(
         recoveryAwaitNotification = false;
         const attemptSaveCommitEpoch = storageSaveCommitEpoch;
         const attemptExtEpoch = externalSaveActivityEpoch;
-        lastManagedReloadEndExtEpoch = attemptExtEpoch;
+        lastManagedAttemptExtEpoch = attemptExtEpoch;
         attemptFetchSeq = ++storageFetchSeq;
         currentManagedAttemptMaxSeq = attemptFetchSeq;
         lastManagedReloadAttemptSeq = attemptFetchSeq;
@@ -3136,14 +3136,14 @@ function ensurePluginSettingsController(
           reloadThrew &&
           !syncedWithDurable &&
           hasNoPendingSaves() &&
-          externalSaveActivityEpoch === lastManagedReloadEndExtEpoch
+          externalSaveActivityEpoch === lastManagedAttemptExtEpoch
         ) {
           if (!(await tryNonEmittingReadOnlyVerify())) {
             await new Promise<void>((r) => setTimeout(r, 0));
             if (
               !syncedWithDurable &&
               hasNoPendingSaves() &&
-              externalSaveActivityEpoch === lastManagedReloadEndExtEpoch
+              externalSaveActivityEpoch === lastManagedAttemptExtEpoch
             ) {
               await tryNonEmittingReadOnlyVerify();
             }

@@ -316,11 +316,28 @@ export function installZeroEgressAgentManagerGuard(
     };
   };
 
+  const liveProviderIsNonLocal = (mgr: GuardableAgentManager): boolean => {
+    const liveId = mgr.activeProvider;
+    if (typeof liveId !== "string" || !liveId) return false;
+    const cfg = mgr._settingsModel?.getProvider?.(liveId);
+    return Boolean(cfg && cfg.provider !== BROWSER_LOCAL_PROVIDER_ID);
+  };
+
   const isLocalBoundDispatchedRemotely = (
     mgr: GuardableAgentManager,
     snap?: AgentBuildSnapshot,
   ): boolean => {
     if (!isManagerLocalConsentBound(mgr)) return false;
+    // Always reject a cached Remote agent snapshot whenever Local consent is bound, even if
+    // the live provider config already flipped to Local while initialization is still pending
+    // (Codex R51 P0-1). `_createModel()` omits `snap` so building the new Local model succeeds.
+    if (
+      snap &&
+      (Boolean(snap.providerId && snap.providerId !== BROWSER_LOCAL_PROVIDER_ID) ||
+        (snap.model !== undefined && !snap.isLocalModel))
+    ) {
+      return true;
+    }
     const effectiveId = mgr.activeProvider;
     if (typeof effectiveId === "string" && effectiveId.length > 0) {
       const cfg = mgr._settingsModel?.getProvider?.(effectiveId);
@@ -328,7 +345,8 @@ export function installZeroEgressAgentManagerGuard(
         return cfg.provider !== BROWSER_LOCAL_PROVIDER_ID;
       }
     }
-    const s = snap ?? captureCurrentSnapshot();
+    if (snap) return false;
+    const s = captureCurrentSnapshot();
     return (
       Boolean(s.providerId && s.providerId !== BROWSER_LOCAL_PROVIDER_ID) ||
       (s.model !== undefined && !s.isLocalModel)
@@ -483,6 +501,9 @@ export function installZeroEgressAgentManagerGuard(
       }
       if (agentSnapshot.isLocalModel) {
         localHistoryTainted = true;
+        if (typeof origSetActiveProvider === "function" && !liveProviderIsNonLocal(manager)) {
+          setManagerLocalConsentBound(manager, true);
+        }
         for (const t of activeGenerateTurns) {
           t.touchedLocal = true;
         }
@@ -728,8 +749,15 @@ export function installZeroEgressAgentManagerGuard(
       } else if (selectedCfg && selectedCfg.provider !== BROWSER_LOCAL_PROVIDER_ID) {
         // Explicit selection of a currently-Remote provider grants Remote consent.
         setManagerLocalConsentBound(this, false);
-      } else if (!selectedCfg && typeof provider === "string" && provider.length > 0) {
-        // Fallback when settingsModel has no getProvider: release consent only if not Local-branded.
+      } else if (
+        !selectedCfg &&
+        typeof this._settingsModel?.getProvider !== "function" &&
+        typeof provider === "string" &&
+        provider.length > 0
+      ) {
+        // Minimal stub manager without `getProvider()`: treat explicit non-empty selection as opt-in.
+        // When real `getProvider()` exists and returns undefined (deleted/unresolved ID), preserve
+        // Local consent so later restoring that ID as Remote cannot bypass consent (Codex R51 P0-2).
         setManagerLocalConsentBound(this, false);
       }
       const res = origSetActiveProvider.call(this, provider);
@@ -868,7 +896,7 @@ export function installZeroEgressAgentManagerGuard(
         activeTurnAbortedForProviderSwitch = false;
         if (startedAsLocal) {
           localHistoryTainted = true;
-          if (typeof origSetActiveProvider === "function") {
+          if (typeof origSetActiveProvider === "function" && !liveProviderIsNonLocal(this)) {
             setManagerLocalConsentBound(this, true);
           }
           tagHistoryEntries(true);
@@ -1379,7 +1407,23 @@ export function installZeroEgressPersonaGuard(
       // called when `provider` resolves AND differs from `this._agent.activeProvider`. If the cached
       // agent is already local and `setActiveProvider` will be skipped, the turn still runs locally!
       const hasValidExplicitProvider = Boolean(provider && this._settingsModel?.getProvider?.(provider));
-      const willSwitchProvider = Boolean(hasValidExplicitProvider && mgr?.activeProvider !== provider);
+      let willSwitchProvider = Boolean(hasValidExplicitProvider && mgr?.activeProvider !== provider);
+      // When the user explicitly picks a currently-Remote provider in the chat UI whose ID already
+      // matches `mgr.activeProvider` (e.g. a default-following chat whose default switched to Remote),
+      // Jupyternaut skips `setActiveProvider(provider)` (persona.js:119-123). Forward the explicit
+      // opt-in so Local consent releases and the Remote agent initializes cleanly (Opus R51 P2).
+      if (
+        hasValidExplicitProvider &&
+        !willSwitchProvider &&
+        provider &&
+        !isLocalProviderConfigId(provider) &&
+        mgr &&
+        isManagerLocalConsentBound(mgr) &&
+        typeof mgr.setActiveProvider === "function"
+      ) {
+        willSwitchProvider = true;
+        await mgr.setActiveProvider(provider);
+      }
       const effectiveProviderId = hasValidExplicitProvider ? provider : mgr?.activeProvider;
       const startAgentLocal = isAgentStrictlyLocal(mgr);
       const isLocal =
@@ -1573,7 +1617,10 @@ export function installZeroEgressFactoryGuard(
     const firstArg = args[0] as {
       activeProvider?: unknown;
       settingsModel?: {
-        config?: { providers?: ReadonlyArray<{ id?: string; provider?: string }> };
+        config?: {
+          defaultProvider?: string;
+          providers?: ReadonlyArray<{ id?: string; provider?: string }>;
+        };
       };
     } | undefined;
     const explicitActiveProvider =
@@ -1596,12 +1643,25 @@ export function installZeroEgressFactoryGuard(
         );
       } else {
         const inheritedId = (manager as { _activeProvider?: unknown })._activeProvider;
+        const hasPin = typeof inheritedId === "string" && inheritedId.length > 0;
+        const effectiveId = hasPin
+          ? (inheritedId as string)
+          : typeof (manager as { activeProvider?: unknown }).activeProvider === "string" &&
+              ((manager as { activeProvider?: string }).activeProvider?.length ?? 0) > 0
+            ? (manager as { activeProvider: string }).activeProvider
+            : firstArg?.settingsModel?.config?.defaultProvider;
         const firstMatch =
-          typeof inheritedId === "string" && inheritedId.length > 0 && Array.isArray(providersList)
-            ? providersList.find((p) => p?.id === inheritedId)
+          typeof effectiveId === "string" && effectiveId.length > 0 && Array.isArray(providersList)
+            ? providersList.find((p) => p?.id === effectiveId)
             : undefined;
         if (firstMatch?.provider === BROWSER_LOCAL_PROVIDER_ID) {
-          markImplicitLocalManagerProvider(manager, inheritedId as string);
+          if (hasPin) {
+            markImplicitLocalManagerProvider(manager, inheritedId as string);
+          } else {
+            // Empty-pin manager (e.g. `activeProvider: ""`) resolving to Local default still
+            // acquires Local consent provenance (Codex R51 P0-3).
+            setManagerLocalConsentBound(manager, true);
+          }
         }
       }
     }
@@ -1630,6 +1690,7 @@ export function installZeroEgressFactoryGuard(
       }
       const mgrRec = manager as {
         _activeProvider?: unknown;
+        activeProvider?: unknown;
         _settingsModel?: {
           config?: {
             defaultProvider?: string;
@@ -1638,10 +1699,16 @@ export function installZeroEgressFactoryGuard(
         };
       };
       const existingProviderId = mgrRec._activeProvider;
+      const hasPin = typeof existingProviderId === "string" && existingProviderId.length > 0;
       const smCfg = mgrRec._settingsModel?.config ?? factorySm?.config;
-      if (typeof existingProviderId === "string" && existingProviderId.length > 0) {
+      const effectiveId = hasPin
+        ? (existingProviderId as string)
+        : typeof mgrRec.activeProvider === "string" && mgrRec.activeProvider.length > 0
+          ? mgrRec.activeProvider
+          : smCfg?.defaultProvider;
+      if (typeof effectiveId === "string" && effectiveId.length > 0) {
         const firstMatch = Array.isArray(smCfg?.providers)
-          ? smCfg.providers.find((p) => p?.id === existingProviderId)
+          ? smCfg.providers.find((p) => p?.id === effectiveId)
           : undefined;
         // Mirror Jupyternaut's `getProvider()` first-match semantics so Local-first duplicates
         // stay protected (R50-B) while Remote-first duplicates and unsettled Remote overrides
@@ -1651,7 +1718,11 @@ export function installZeroEgressFactoryGuard(
             ? firstMatch.provider === BROWSER_LOCAL_PROVIDER_ID
             : manager._agentConfig?.providerInfo?.id === BROWSER_LOCAL_PROVIDER_ID;
         if (isCurrentlyLocal) {
-          markImplicitLocalManagerProvider(manager, existingProviderId);
+          if (hasPin) {
+            markImplicitLocalManagerProvider(manager, existingProviderId as string);
+          } else if (typeof manager.setActiveProvider === "function") {
+            setManagerLocalConsentBound(manager, true);
+          }
         }
       }
       if (manager._agentConfig?.providerInfo?.id === BROWSER_LOCAL_PROVIDER_ID) {

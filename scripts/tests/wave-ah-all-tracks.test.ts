@@ -45,7 +45,11 @@ import {
   createTransformersLocalRunner,
   preloadBrowserLocalModel,
 } from "../../jupyter/src/ai-local-model.ts";
-import { installZeroEgressFactoryGuard } from "../../jupyter/src/ai-local-guards.ts";
+import {
+  installZeroEgressFactoryGuard,
+  installZeroEgressPersonaGuard,
+} from "../../jupyter/src/ai-local-guards.ts";
+import { LocalChatPrivacyStore } from "../../jupyter/src/ai-local-privacy.ts";
 import { NEURODESK_AI_TOOL_SPECS } from "../../jupyter/src/ai-tool-specs.ts";
 import { createNeurodeskAiTools } from "../../jupyter/src/ai-tools-core.ts";
 import type { NeurodeskBridge } from "../../jupyter/src/bridge.ts";
@@ -19544,6 +19548,201 @@ test("Wave AH Round 28 regressions (real SettingRegistry 4.6.7 + Jupyternaut 0.2
         await fx2.completer.fetch({ text: "x = ", offset: 4 }, { widget: {} });
         assert.equal(fx2.counters.comp, 1, "R51-D (b): Remote completion unlocked after 4 concurrent pre-bound reloads");
         fx2.dispose();
+      }
+
+      // R52-A (Codex R51 P0-1): Calling setActiveProvider("L") on an initialized Remote manager and
+      // immediately calling generateResponse() (synchronously AND inside tokenUsageChanged) BEFORE
+      // Local initialization finishes MUST block the cached Remote agent (0 remote calls), then run Local!
+      for (const triggerMode of ["immediate", "tokenUsageChanged"] as const) {
+        const fx = await createRealFixture({ initialRaw: remoteRaw });
+        const mgr = fx.mgr as unknown as {
+          setActiveProvider: (id: string) => Promise<void>;
+          generateResponse: (msg: string) => Promise<void>;
+          tokenUsageChanged?: { connect: (fn: () => void) => void };
+        };
+        // Ensure Remote agent is fully initialized first
+        await mgr.generateResponse(`r52a-warmup-${triggerMode}`);
+        assert.equal(fx.counters.chat, 1, `R52-A (${triggerMode}): Remote warmup initialized agent`);
+
+        let midSwitchP: Promise<void> | undefined;
+        if (triggerMode === "tokenUsageChanged") {
+          let fired = false;
+          mgr.tokenUsageChanged?.connect(() => {
+            if (fired) return;
+            fired = true;
+            midSwitchP = mgr.generateResponse("r52a-inside-tokenUsageChanged").catch(() => {});
+          });
+        }
+        const switchP = mgr.setActiveProvider("L");
+        if (triggerMode === "immediate") {
+          midSwitchP = mgr.generateResponse("r52a-immediate-before-init").catch(() => {});
+        }
+        await Promise.all([switchP, midSwitchP]);
+        assert.equal(
+          fx.counters.chat,
+          1,
+          `R52-A (${triggerMode}): 0 additional remote calls during Local switch before init settles`,
+        );
+
+        await mgr.generateResponse(`r52a-after-init-${triggerMode}`);
+        assert.equal(fx.counters.chat, 1, `R52-A (${triggerMode}): still 0 remote calls after Local init`);
+        assert.equal(fx.counters.localChat, 1, `R52-A (${triggerMode}): Local generation succeeded after init`);
+        fx.dispose();
+      }
+
+      // R52-B (Codex R51 P0-2): Selecting an unresolved/deleted ID ("L") via setActiveProvider("L")
+      // MUST NOT release Local consent when getProvider() exists and returns undefined!
+      {
+        const fx = await createRealFixture({ initialRaw: localRaw });
+        const mLocal = fx.factory.createAgent({
+          settingsModel: fx.sm,
+          providerRegistry: fx.provReg,
+          toolRegistry: fx.toolReg,
+        }) as unknown as {
+          setActiveProvider: (id: string) => Promise<void>;
+          generateResponse: (msg: string) => Promise<void>;
+        };
+        await mLocal.generateResponse("r52b-local-turn");
+        assert.equal(fx.counters.localChat, 1, "R52-B: initial Local turn succeeded");
+
+        await (fx.sm as unknown as { removeProvider: (id: string) => Promise<void> }).removeProvider("L");
+        // Call setActiveProvider("L") while "L" is deleted/unresolved!
+        await mLocal.setActiveProvider("L");
+
+        // Restore "L" as OpenAI via external save.
+        await fx.reg.connector.save(
+          PLUGIN_ID,
+          JSON.stringify({
+            providers: [
+              { id: "L", name: "RestoredOpenAI", provider: "openai", model: "gpt-4", apiKey: "sk-test" },
+              { id: "R", name: "Remote", provider: "openai", model: "gpt-4", apiKey: "sk-test" },
+            ],
+            defaultProvider: "R",
+            useSameProviderForChatAndCompleter: true,
+            toolsEnabled: true,
+          }),
+        );
+        for (let i = 0; i < 200 && fx.sm.config?.providers?.find((p) => p.id === "L")?.provider !== "openai"; i++) {
+          await new Promise((r) => setTimeout(r, 5));
+        }
+        await new Promise((r) => setTimeout(r, 20));
+
+        await mLocal.generateResponse("r52b-must-block-restored-remote").catch(() => {});
+        assert.equal(fx.counters.chat, 0, "R52-B: 0 remote calls after unresolved setActiveProvider('L') + OpenAI restore");
+        fx.dispose();
+      }
+
+      // R52-C (Codex R51 P0-3): Under Local default "L", creating a manager with `activeProvider: ""` and
+      // immediately calling generateResponse() MUST acquire Local consent so changing default to "R" blocks!
+      {
+        const fx = await createRealFixture({ initialRaw: localRaw });
+        const mEmpty = fx.factory.createAgent({
+          settingsModel: fx.sm,
+          providerRegistry: fx.provReg,
+          toolRegistry: fx.toolReg,
+          activeProvider: "",
+        } as unknown as Parameters<typeof fx.factory.createAgent>[0]) as unknown as {
+          _activeProvider: string;
+          generateResponse: (msg: string) => Promise<void>;
+        };
+        assert.equal(mEmpty._activeProvider, "", "R52-C setup: empty pin manager");
+        await mEmpty.generateResponse("r52c-local-turn");
+        assert.equal(fx.counters.localChat, 1, "R52-C: Local turn succeeded on empty-pin manager");
+        assert.equal(fx.counters.chat, 0, "R52-C: 0 remote calls during Local turn");
+
+        await fx.sm.setActiveProvider!("R");
+        await mEmpty.generateResponse("r52c-unpicked-after-default-R").catch(() => {});
+        assert.equal(fx.counters.chat, 0, "R52-C: 0 remote calls after default changed to R without explicit pick");
+        fx.dispose();
+      }
+
+      // R52-D (Codex R51 P2): Calling generateResponse() concurrently while switching from Local "L" to
+      // Remote "R" MUST NOT let the stale cached Local snapshot rebind consent and break the Remote switch!
+      {
+        const fx = await createRealFixture({ initialRaw: localRaw });
+        const mLocal = fx.factory.createAgent({
+          settingsModel: fx.sm,
+          providerRegistry: fx.provReg,
+          toolRegistry: fx.toolReg,
+        }) as unknown as {
+          setActiveProvider: (id: string) => Promise<void>;
+          generateResponse: (msg: string) => Promise<void>;
+        };
+        await mLocal.generateResponse("r52d-local-warmup");
+        assert.equal(fx.counters.localChat, 1, "R52-D: Local warmup succeeded");
+
+        const switchP = mLocal.setActiveProvider("R");
+        const concurrentP = mLocal.generateResponse("r52d-concurrent-during-switch").catch(() => {});
+        await Promise.all([switchP, concurrentP]);
+
+        const beforeChat = fx.counters.chat;
+        await mLocal.generateResponse("r52d-after-switch-settled");
+        assert.ok(
+          fx.counters.chat > beforeChat,
+          "R52-D: Remote generation succeeds after awaiting setActiveProvider('R') without needing a 2nd switch",
+        );
+        fx.dispose();
+      }
+
+      // R52-E (Opus R51 P2): A default-following chat (created with empty default "", then default -> L,
+      // 1 Local turn, then default -> R) blocks unpicked sends (0 remote calls) AND unsticks cleanly when
+      // the user explicitly picks "R" in the chat model selector via Persona._respond(..., "R") even though
+      // `agent.activeProvider` already equals "R"!
+      {
+        const emptyDefaultRaw = JSON.stringify({
+          providers,
+          defaultProvider: "",
+          useSameProviderForChatAndCompleter: true,
+          toolsEnabled: true,
+        });
+        const fx = await createRealFixture({ initialRaw: emptyDefaultRaw });
+        const mUnpinned = fx.factory.createAgent({
+          settingsModel: fx.sm,
+          providerRegistry: fx.provReg,
+          toolRegistry: fx.toolReg,
+        }) as unknown as {
+          _activeProvider: string;
+          readonly activeProvider: string;
+          setActiveProvider: (id: string) => Promise<void>;
+          generateResponse: (msg: string) => Promise<void>;
+        };
+        assert.equal(mUnpinned._activeProvider, "", "R52-E setup: unpinned chat created under empty default");
+
+        // Mirror Jupyternaut's real Persona._respond (persona.js:119-123) wrapped by installZeroEgressPersonaGuard!
+        const persona = {
+          _agent: mUnpinned,
+          _settingsModel: fx.sm,
+          model: { id: "r52e-chat", messages: [] as Array<{ id: string; body?: string; sender?: { bot?: boolean } }> },
+          async _respond(_msgId: string, body: string, _attachments?: unknown[], provider?: string) {
+            if (provider && fx.sm.getProvider?.(provider) && this._agent.activeProvider !== provider) {
+              await this._agent.setActiveProvider(provider);
+            }
+            await this._agent.generateResponse(body);
+          },
+        };
+        installZeroEgressPersonaGuard(
+          persona as unknown as Parameters<typeof installZeroEgressPersonaGuard>[0],
+          new LocalChatPrivacyStore(),
+        );
+
+        // Switch global default -> Local L and run 1 Local turn
+        await fx.sm.setActiveProvider!("L");
+        await persona._respond("m1", "local prompt");
+        assert.equal(fx.counters.localChat, 1, "R52-E: Local turn succeeded");
+        assert.equal(fx.counters.chat, 0, "R52-E: 0 remote calls during Local turn");
+
+        // Switch global default -> Remote R
+        await fx.sm.setActiveProvider!("R");
+        assert.equal(mUnpinned.activeProvider, "R", "R52-E: unpinned chat resolves to default R");
+
+        // Unpicked send MUST stay blocked (Codex R51 P0-3)
+        await persona._respond("m2", "unpicked prompt").catch(() => {});
+        assert.equal(fx.counters.chat, 0, "R52-E: unpicked send stays blocked (0 remote calls)");
+
+        // Explicit UI pick of "R" in the chat model selector MUST unstick cleanly (Opus R51 P2)!
+        await persona._respond("m3", "explicitly picked R prompt", [], "R");
+        assert.equal(fx.counters.chat, 1, "R52-E: explicit UI pick of 'R' unsticks default-following chat cleanly");
+        fx.dispose();
       }
     },
   );
