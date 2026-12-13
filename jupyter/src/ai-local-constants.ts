@@ -868,7 +868,18 @@ export function installZeroEgressCompletionManagerGuard(
   settingsModel: LocalModelSettingsModelLike | null | undefined,
   isBarrierActive: () => boolean,
 ): { invalidateRemoteModels: () => void } {
-  const trackedProviders = new Set<GuardableInlineCompletionProviderLike>();
+  const trackedProviderRefs = new Set<WeakRef<GuardableInlineCompletionProviderLike>>();
+  const trackedProviderSeen = new WeakSet<GuardableInlineCompletionProviderLike>();
+  const forEachTrackedProvider = (fn: (provider: GuardableInlineCompletionProviderLike) => void) => {
+    for (const ref of trackedProviderRefs) {
+      const p = ref.deref();
+      if (!p) {
+        trackedProviderRefs.delete(ref);
+      } else {
+        fn(p);
+      }
+    }
+  };
   const assertRemoteCompletionAllowed = makeAssertRemoteCompletionAllowed(settingsModel, isBarrierActive);
   const compGuardOpts: RemoteDispatchGuardOpts = {
     beforeCheck: () => waitForStartupVerification(settingsModel),
@@ -899,7 +910,10 @@ export function installZeroEgressCompletionManagerGuard(
 
   const guardInlineProvider = (provider: GuardableInlineCompletionProviderLike | null | undefined) => {
     if (!provider || !isTargetAiCompleter(provider)) return;
-    trackedProviders.add(provider);
+    if (!trackedProviderSeen.has(provider)) {
+      trackedProviderSeen.add(provider);
+      trackedProviderRefs.add(new WeakRef(provider));
+    }
     if (GUARDED_COMPLETION_PROVIDERS.has(provider)) return;
     GUARDED_COMPLETION_PROVIDERS.add(provider);
 
@@ -980,11 +994,11 @@ export function installZeroEgressCompletionManagerGuard(
     // (e.g. `stateChanged` firing during a successful unmanaged save before the lock cleared).
     subscribeLocalAiSettingsChange(() => {
       if (isBarrierActive() || getRemoteCompletionBlockReason(settingsModel)) return;
-      for (const provider of trackedProviders) {
+      forEachTrackedProvider((provider) => {
         if (!provider._model && typeof provider._updateModel === "function") {
-          void provider._updateModel();
+          Promise.resolve(provider._updateModel()).catch(() => {});
         }
-      }
+      });
     });
   }
 
@@ -1008,13 +1022,13 @@ export function installZeroEgressCompletionManagerGuard(
   return {
     invalidateRemoteModels: () => {
       scanRegistered();
-      for (const provider of trackedProviders) {
+      forEachTrackedProvider((provider) => {
         if (provider._model && !isBrowserLocalLanguageModel(provider._model)) {
           try {
             provider._model = null;
           } catch {}
         }
-      }
+      });
     },
   };
 }
@@ -1050,27 +1064,27 @@ function guardLiveChatManager(
     }
     if (!GUARDED_LIVE_AGENTS.has(agent)) {
       GUARDED_LIVE_AGENTS.add(agent);
-      const checkAgentModel = (check: () => void) => {
+      const hasRemoteModel = (): boolean => {
         const activeModel = agent.settings?.model ?? mgr._agentConfig?.model;
-        if (activeModel && !isBrowserLocalLanguageModel(activeModel)) {
-          check();
-        }
+        return Boolean(activeModel && !isBrowserLocalLanguageModel(activeModel));
+      };
+      const checkBeforeDispatch = async () => {
+        if (!hasRemoteModel()) return;
+        if (quickCheck) quickCheck();
+        if (beforeCheck) await beforeCheck();
+        if (hasRemoteModel()) assertRemoteChatAllowed();
       };
       if (typeof agent.stream === "function") {
         const origStream = agent.stream.bind(agent);
         agent.stream = async (...args: unknown[]) => {
-          if (quickCheck) checkAgentModel(quickCheck);
-          if (beforeCheck) await beforeCheck();
-          checkAgentModel(assertRemoteChatAllowed);
+          await checkBeforeDispatch();
           return origStream(...args);
         };
       }
       if (typeof agent.generate === "function") {
         const origGenerate = agent.generate.bind(agent);
         agent.generate = async (...args: unknown[]) => {
-          if (quickCheck) checkAgentModel(quickCheck);
-          if (beforeCheck) await beforeCheck();
-          checkAgentModel(assertRemoteChatAllowed);
+          await checkBeforeDispatch();
           return origGenerate(...args);
         };
       }
@@ -2280,6 +2294,7 @@ function ensurePluginSettingsController(
   let storageSaveCommitEpoch = 0;
   let storageFetchSeq = 0;
   let lastCommittedFetchSeq = 0;
+  let verificationProbeSeq = 0;
   let storagePluginReplaceEpoch = 0;
   let unmanagedSettlementEpoch = 0;
   let startedManagedOpEpoch = 0;
@@ -2593,6 +2608,21 @@ function ensurePluginSettingsController(
     }
   };
 
+  const clearStartupProbe = (chain?: Promise<unknown>): void => {
+    verificationProbeSeq += 1;
+    const prevResolve = controller.startupProbeResolve;
+    controller.startupProbePending = false;
+    controller.startupProbePromise = undefined;
+    controller.startupProbeResolve = undefined;
+    if (prevResolve) {
+      if (chain) {
+        chain.then(prevResolve, prevResolve);
+      } else {
+        prevResolve();
+      }
+    }
+  };
+
   const markSyncedClean = (opts?: { clearLocks?: boolean }): void => {
     controller.durabilityUncertain = false;
     controller.dirtyAfterFailure = false;
@@ -2602,6 +2632,7 @@ function ensurePluginSettingsController(
       controller.uncertainLocalChatLock = false;
       controller.uncertainLocalCompletionLock = false;
     }
+    clearStartupProbe();
   };
 
   const markFailureDirty = (lockRouting: boolean): void => {
@@ -2733,6 +2764,7 @@ function ensurePluginSettingsController(
       ) {
         controller.uncertainLocalChatLock = false;
         controller.uncertainLocalCompletionLock = false;
+        clearStartupProbe();
       }
       // Release initial unverified provider copies/credentials once a verified checkpoint exists.
       controller.unverifiedBaselineProviders = [];
@@ -2950,6 +2982,7 @@ function ensurePluginSettingsController(
     }
     const probeWriteEpoch = controller.writeEpoch;
     const probeUnmEpoch = unmanagedSettlementEpoch;
+    const myProbeSeq = ++verificationProbeSeq;
     let resolveWaiter: (() => void) | undefined;
     let waiterPromise: Promise<void> | undefined;
     if (opts.isStartup) {
@@ -2968,6 +3001,7 @@ function ensurePluginSettingsController(
       .then(
         (fetched) => {
           if (
+            myProbeSeq !== verificationProbeSeq ||
             controller.writeEpoch !== probeWriteEpoch ||
             unmanagedSettlementEpoch !== probeUnmEpoch ||
             controller.pendingWrites > 0 ||
@@ -3058,20 +3092,6 @@ function ensurePluginSettingsController(
           resolveWaiter?.();
         }
       });
-  };
-
-  const clearStartupProbe = (chain?: Promise<unknown>): void => {
-    const prevResolve = controller.startupProbeResolve;
-    controller.startupProbePending = false;
-    controller.startupProbePromise = undefined;
-    controller.startupProbeResolve = undefined;
-    if (prevResolve) {
-      if (chain) {
-        chain.then(prevResolve, prevResolve);
-      } else {
-        prevResolve();
-      }
-    }
   };
 
   controller.watchUnmanagedPendingSave = (): void => {
@@ -3333,6 +3353,7 @@ function ensurePluginSettingsController(
       | undefined;
     let defaultSwitchSucceeded = false;
     let revertedInheritedManagers = false;
+    let storageSaveOrReloadFailed = false;
     // Track optimistic `defaultProvider` inheritance ONLY when in-memory `config.defaultProvider`
     // actually holds `value` (e.g. `AISettingsModel.setActiveProvider(value)`). Direct
     // `registry.set(id, "defaultProvider", value)` leaves memory untouched, so any new manager
@@ -3433,6 +3454,7 @@ function ensurePluginSettingsController(
               );
               notifyDurabilityStatusIfChanged();
             } catch (err) {
+              storageSaveOrReloadFailed = true;
               controller.rawContaminated = true;
               controller.durabilityUncertain = true;
               restoreMemoryOnFailure(isProvidersWrite && isModelInPlaceWrite);
@@ -3836,6 +3858,7 @@ function ensurePluginSettingsController(
             controller.uncertainLocalCompletionLock = false;
           }
         } catch (err) {
+          storageSaveOrReloadFailed = true;
           controller.syncedWithDurable = false;
           controller.dirtyAfterFailure = true;
           controller.durabilityUncertain = true;
@@ -3903,7 +3926,7 @@ function ensurePluginSettingsController(
         if (
           canStartupProbe &&
           !controller.hasVerifiedDurableSnapshot &&
-          !controller.dirtyAfterFailure &&
+          !storageSaveOrReloadFailed &&
           controller.pendingWrites === 0 &&
           controller.unmanagedPendingSaves.size === 0 &&
           !controller.hasPendingRegistrySave() &&
@@ -4110,6 +4133,7 @@ function ensurePluginSettingsController(
             verifiedStoragePluginData.add(loadedData);
             lastVerifiedStorageData = loadedData;
             lastVerifiedStorageRaw = currentPlugin?.raw ?? payload.raw;
+            verificationProbeSeq += 1;
           }
         });
       registry._load = async (data: {
@@ -4192,6 +4216,9 @@ function ensurePluginSettingsController(
                   unserialized ? stillValid : undefined,
                   freshFetchSeq,
                 );
+                if (!unserialized && !hasRawRoutingMismatch(controller.latestRawSettings)) {
+                  markSyncedClean({ clearLocks: true });
+                }
               } else if (origReload) {
                 await origReload(pluginId);
               } else {
