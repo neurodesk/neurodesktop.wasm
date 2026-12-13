@@ -16789,11 +16789,11 @@ test("Wave AH Round 28 regressions (real SettingRegistry 4.6.7 + Jupyternaut 0.2
       }
 
       // R41-D (Codex R40 P1 #2): Deferred external Local save recovery MUST drain on ALL failed reload paths
-      // (preBoundReload, quiesceAndCheckpoint during activateBrowserLocalInSettings, and rollback after write failure)!
+      // (preBoundReload's runFreshLoad fetch, quiesceAndCheckpoint during activateBrowserLocalInSettings, and rollback after write failure)!
       for (const pathKind of ["preBoundReload", "quiesceAndCheckpoint", "rollback"] as const) {
         const reloadPaused = createDeferred();
         const reloadRelease = createDeferred();
-        let pauseNextReloadFetch = false;
+        let pauseOnFetchCount = 0;
         let failNextSave = false;
         const fx = await createRealFixture({
           initialRaw: remoteRaw,
@@ -16801,18 +16801,20 @@ test("Wave AH Round 28 regressions (real SettingRegistry 4.6.7 + Jupyternaut 0.2
             if (failNextSave) {
               failNextSave = false;
               if (pathKind === "rollback") {
-                pauseNextReloadFetch = true;
+                pauseOnFetchCount = 1;
               }
               throw new Error("simulated write failure");
             }
             writeDurable(raw);
           },
           onFetch: async (_n, curRaw) => {
-            if (pauseNextReloadFetch) {
-              pauseNextReloadFetch = false;
-              reloadPaused.resolve();
-              await reloadRelease.promise;
-              throw new Error(`simulated transient fetch failure in ${pathKind}`);
+            if (pauseOnFetchCount > 0) {
+              pauseOnFetchCount -= 1;
+              if (pauseOnFetchCount === 0) {
+                reloadPaused.resolve();
+                await reloadRelease.promise;
+                throw new Error(`simulated transient fetch failure in ${pathKind}`);
+              }
             }
             return curRaw;
           },
@@ -16820,13 +16822,14 @@ test("Wave AH Round 28 regressions (real SettingRegistry 4.6.7 + Jupyternaut 0.2
 
         let opP: Promise<unknown>;
         if (pathKind === "preBoundReload") {
-          pauseNextReloadFetch = true;
+          // Pause the 2nd fetch (inside runFreshLoad, after SettingRegistry.reload's initial fetch)
+          pauseOnFetchCount = 2;
           opP = fx.preBoundReload(PLUGIN_ID).catch(() => "failed");
         } else if (pathKind === "quiesceAndCheckpoint") {
           // Dirty controller first via a rejected write so activateBrowserLocalInSettings enters quiesceAndCheckpoint reload
           failNextSave = true;
           await fx.reg.set(PLUGIN_ID, "toolsEnabled", false).catch(() => {});
-          pauseNextReloadFetch = true;
+          pauseOnFetchCount = 1;
           opP = activateBrowserLocalInSettings(fx.sm, BROWSER_LOCAL_MODELS[1]).catch(() => "failed");
         } else {
           // rollback path: syncActiveLocalModelToSettings attempts model update, fails save -> runs rollback reload
@@ -16860,9 +16863,18 @@ test("Wave AH Round 28 regressions (real SettingRegistry 4.6.7 + Jupyternaut 0.2
       // storage (toolsEnabled=false) while plugin.data.user / composite / model still hold stale toolsEnabled=true!
       {
         let rejectNextFetch = false;
+        let recordEvents = false;
+        const postStartupEvents: string[] = [];
         const fx = await createRealFixture({
+          initialRaw: localRaw,
           installGuards: false,
+          onSave: (_n, raw, writeDurable) => {
+            if (recordEvents) postStartupEvents.push("save");
+            writeDurable(raw);
+            return Promise.resolve();
+          },
           onFetch: async (_n, curRaw) => {
+            if (recordEvents) postStartupEvents.push("fetch");
             if (rejectNextFetch) {
               rejectNextFetch = false;
               throw new Error("simulated pre-install post-save fetch failure");
@@ -16882,8 +16894,21 @@ test("Wave AH Round 28 regressions (real SettingRegistry 4.6.7 + Jupyternaut 0.2
         await fx.installAllGuards(false);
         await new Promise((r) => setTimeout(r, 30));
 
-        // Subsequent managed write MUST run preflight durable reload (not trust stale data.user!) and reconcile toolsEnabled=false!
+        // Startup probe MUST leave durability dirty (NOT clean/active) because plugin.data.user is stale!
+        assert.equal(
+          isBrowserLocalActiveInSettings(fx.sm),
+          false,
+          "R41-E: startup probe must NOT promote clean while plugin.data.user has stale toolsEnabled=true",
+        );
+
+        // Subsequent managed write MUST run preflight durable reload fetch BEFORE connector.save!
+        recordEvents = true;
         await fx.reg.set(PLUGIN_ID, "systemPrompt", "r41e-reconciled");
+        assert.equal(
+          postStartupEvents[0],
+          "fetch",
+          `R41-E: preflight reload fetch must run BEFORE connector.save (got ${JSON.stringify(postStartupEvents)})`,
+        );
         const plugAfter = (fx.sm._settings as { plugin?: { data?: { user?: Record<string, unknown>; composite?: Record<string, unknown> } } })?.plugin;
         assert.equal((fx.sm.config as Record<string, unknown> | undefined)?.toolsEnabled, false, "R41-E: model config reconciled toolsEnabled=false");
         assert.equal(plugAfter?.data?.user?.toolsEnabled, false, "R41-E: plugin.data.user reconciled toolsEnabled=false");
@@ -16946,6 +16971,195 @@ test("Wave AH Round 28 regressions (real SettingRegistry 4.6.7 + Jupyternaut 0.2
         assert.equal(afterRes.items?.length ?? 0, 0, `R41-F (${removeKind}): completion returns 0 items after removal`);
         assert.equal(fx.counters.localComp, 0, `R41-F (${removeKind}): 0 local completion model calls after removal`);
         assert.equal(fx.counters.comp, 0, `R41-F (${removeKind}): 0 remote completion model calls after removal`);
+        fx.dispose();
+      }
+
+      // R42-A (Codex R41 P0): Chained recovery reload (Local -> setActiveProvider("R") -> external Remote toolsEnabled=false
+      // -> recovery reload's pluginChanged externally saves Local) MUST preserve inherited-manager snapshots until final clean promotion!
+      {
+        const remoteToolsFalseRaw = JSON.stringify({
+          providers,
+          defaultProvider: "R",
+          useSameProviderForChatAndCompleter: true,
+          toolsEnabled: false,
+        });
+        const fx = await createRealFixture({ initialRaw: localRaw });
+        let stage = 0;
+        fx.reg.pluginChanged.connect((_sender: unknown, changedId: string) => {
+          if (changedId !== PLUGIN_ID) return;
+          const cfg = fx.sm.config as Record<string, unknown> | undefined;
+          if (stage === 0 && cfg?.defaultProvider === "R") {
+            stage = 1;
+            void fx.reg.connector.save(PLUGIN_ID, remoteToolsFalseRaw);
+          } else if (stage === 1 && cfg?.defaultProvider === "R" && cfg?.toolsEnabled === false) {
+            stage = 2;
+            void fx.reg.connector.save(PLUGIN_ID, localRaw);
+          }
+        });
+
+        const swP = (fx.sm as unknown as { setActiveProvider: (id: string) => Promise<void> }).setActiveProvider("R");
+        const m1 = fx.factory.createAgent({
+          settingsModel: fx.sm,
+          providerRegistry: fx.provReg,
+          toolRegistry: fx.toolReg,
+        }) as unknown as {
+          _activeProvider: string;
+          readonly activeProvider: string;
+          generateResponse: (msg: string) => Promise<void>;
+        };
+        await swP.catch(() => {});
+        const m2 = fx.factory.createAgent({
+          settingsModel: fx.sm,
+          providerRegistry: fx.provReg,
+          toolRegistry: fx.toolReg,
+        }) as unknown as {
+          _activeProvider: string;
+          readonly activeProvider: string;
+          generateResponse: (msg: string) => Promise<void>;
+        };
+
+        for (
+          let i = 0;
+          i < 250 &&
+          (fx.sm.config?.defaultProvider !== "L" || m1._activeProvider !== "" || m2._activeProvider !== "");
+          i++
+        ) {
+          await new Promise((r) => setTimeout(r, 5));
+        }
+
+        assert.equal(stage, 2, "R42-A: chained external Local save ran during intermediate recovery reload");
+        assert.equal(fx.sm.config?.defaultProvider, "L", "R42-A: converged to durable Local");
+        assert.equal(m1._activeProvider, "", "R42-A: first inherited manager cleared");
+        assert.equal(m1.activeProvider, "L", "R42-A: first inherited manager resolves to Local");
+        assert.equal(m2._activeProvider, "", "R42-A: second inherited manager cleared");
+        assert.equal(m2.activeProvider, "L", "R42-A: second inherited manager resolves to Local");
+        await m1.generateResponse("r42a-m1").catch(() => {});
+        await m2.generateResponse("r42a-m2").catch(() => {});
+        assert.equal(fx.counters.chat, 0, "R42-A: 0 remote chat calls across both inherited managers");
+        fx.dispose();
+      }
+
+      // R42-B (Codex R41 P1 #1): Clean completion of an earlier queued write (toolsEnabled=false) MUST NOT
+      // consume a subsequent queued provider switch from AISettingsModel.updateConfig({ toolsEnabled: false, defaultProvider: "L" })!
+      {
+        const fx = await createRealFixture({ initialRaw: remoteRaw });
+        const updP = (
+          fx.sm as unknown as { updateConfig: (cfg: Record<string, unknown>) => Promise<void> }
+        ).updateConfig({ toolsEnabled: false, defaultProvider: "L" });
+        const mLocal = fx.factory.createAgent({
+          settingsModel: fx.sm,
+          providerRegistry: fx.provReg,
+          toolRegistry: fx.toolReg,
+        }) as unknown as {
+          _activeProvider: string;
+          readonly activeProvider: string;
+          generateResponse: (msg: string) => Promise<void>;
+        };
+        assert.equal(mLocal._activeProvider, "L", "R42-B: chat created right after updateConfig pins to Local");
+
+        await updP;
+        assert.equal(fx.sm.config?.defaultProvider, "L", "R42-B: durable default is Local");
+        assert.equal(mLocal._activeProvider, "L", "R42-B: completing earlier toolsEnabled write MUST keep Local pin");
+
+        // Later switch default back to Remote -> existing Local chat MUST stay on Local!
+        await (fx.sm as unknown as { setActiveProvider: (id: string) => Promise<void> }).setActiveProvider("R");
+        await fx.reg.reload(PLUGIN_ID);
+        for (let i = 0; i < 6; i++) await Promise.resolve();
+
+        assert.equal(fx.sm.config?.defaultProvider, "R", "R42-B: default switched back to Remote");
+        assert.equal(mLocal._activeProvider, "L", "R42-B: existing Local chat stayed pinned to Local");
+        assert.equal(mLocal.activeProvider, "L", "R42-B: existing Local chat resolves to Local");
+        await mLocal.generateResponse("r42b-local").catch(() => {});
+        assert.equal(fx.counters.chat, 0, "R42-B: 0 remote chat calls from Local chat");
+        fx.dispose();
+      }
+
+      // R42-C (Codex R41 P1 #2): Three independent external saves during transient fetch failures MUST NOT
+      // permanently exhaust recovery for subsequent independent external saves once storage heals!
+      {
+        let failFetches = false;
+        const fx = await createRealFixture({
+          initialRaw: remoteRaw,
+          onFetch: async (_n, curRaw) => {
+            if (failFetches) {
+              throw new Error("simulated transient storage outage");
+            }
+            return curRaw;
+          },
+        });
+
+        // 3 separate independent external saves while fetches are failing
+        failFetches = true;
+        for (let k = 0; k < 3; k++) {
+          await fx.reg.connector.save(PLUGIN_ID, localRaw);
+          await new Promise((r) => setTimeout(r, 15));
+        }
+
+        // Storage recovers; 4th independent external Local save MUST trigger recovery and converge to Local!
+        failFetches = false;
+        await fx.reg.connector.save(PLUGIN_ID, localRaw);
+        for (let i = 0; i < 200 && fx.sm.config?.defaultProvider !== "L"; i++) {
+          await new Promise((r) => setTimeout(r, 5));
+        }
+        assert.equal(fx.sm.config?.defaultProvider, "L", "R42-C: 4th independent external save recovered to Local");
+        const freshLocal = fx.factory.createAgent({
+          settingsModel: fx.sm,
+          providerRegistry: fx.provReg,
+          toolRegistry: fx.toolReg,
+        });
+        await freshLocal.generateResponse("r42c-local").catch(() => {});
+        await fx.completer.fetch({ text: "x = ", offset: 4 }, { widget: {} });
+        assert.equal(fx.counters.chat, 0, "R42-C: 0 remote chat calls while Local");
+        assert.equal(fx.counters.comp, 0, "R42-C: 0 remote completion calls while Local");
+
+        // 5th independent external Remote save MUST recover to Remote and unlock chat + completion!
+        await fx.reg.connector.save(PLUGIN_ID, remoteRaw);
+        const getDef = () => fx.sm.config?.defaultProvider;
+        for (let i = 0; i < 200 && getDef() !== "R"; i++) {
+          await new Promise((r) => setTimeout(r, 5));
+        }
+        for (let i = 0; i < 10; i++) await Promise.resolve();
+        assert.equal(getDef(), "R", "R42-C: 5th independent external save recovered to Remote");
+        await fx.mgr.generateResponse("r42c-remote");
+        await fx.completer.fetch({ text: "x = ", offset: 4 }, { widget: {} });
+        assert.equal(fx.counters.chat, 1, "R42-C: Remote chat unlocked after recovery");
+        assert.equal(fx.counters.comp, 1, "R42-C: Remote completion unlocked after recovery");
+        fx.dispose();
+      }
+
+      // R42-D (Codex R41 P2): Paused managed post-save fetch superseded by preBoundReload (with NO external connector.save)
+      // MUST schedule bounded recovery and unlock verified Remote chat + completion automatically!
+      {
+        const managedFetchPaused = createDeferred();
+        const managedFetchRelease = createDeferred();
+        let pauseNextFetch = false;
+        const fx = await createRealFixture({
+          initialRaw: remoteRaw,
+          onFetch: async (_n, curRaw) => {
+            if (pauseNextFetch) {
+              pauseNextFetch = false;
+              managedFetchPaused.resolve();
+              await managedFetchRelease.promise;
+            }
+            return curRaw;
+          },
+        });
+
+        pauseNextFetch = true;
+        const setP = fx.reg.set(PLUGIN_ID, "toolsEnabled", false);
+        await managedFetchPaused.promise;
+
+        // Supersede the paused managed post-save fetch via preBoundReload (NO external connector.save!)
+        await fx.preBoundReload(PLUGIN_ID);
+        managedFetchRelease.resolve();
+        await setP;
+        await new Promise((r) => setTimeout(r, 40));
+
+        // Remote chat and completion MUST unlock automatically without any manual registry.reload()!
+        await fx.mgr.generateResponse("r42d-unlocked-chat");
+        await fx.completer.fetch({ text: "x = ", offset: 4 }, { widget: {} });
+        assert.equal(fx.counters.chat, 1, "R42-D: Remote chat automatically unlocked after superseded managed read");
+        assert.equal(fx.counters.comp, 1, "R42-D: Remote completion automatically unlocked after superseded managed read");
         fx.dispose();
       }
     },
