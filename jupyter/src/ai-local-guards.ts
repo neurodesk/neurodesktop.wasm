@@ -2033,15 +2033,14 @@ export function installZeroEgressPersonaGuard(
   type CancelSnap = ReturnType<ManagerPrivacyBridge["cs"]>;
   const wasCleared = (a: CancelSnap, b: CancelSnap): boolean =>
     a.pc || b.pc || b.ce !== a.ce || b.cc !== a.cc;
+  // Conservative check: any prior clear or generation on a replacement bridge suppresses chat rebuilds.
   const hasBridgeActivity = (s: CancelSnap): boolean => s.ce > 0 || s.cc > 0 || s.pc || s.gs > 0;
   const getModelKey = (m: GuardableAgentManager | undefined): string | undefined => {
     const cfg = (persona._settingsModel ?? m?._settingsModel)?.getProvider?.(m?.activeProvider) as
       | { provider?: string; model?: string }
       | null
       | undefined;
-    return isNonEmptyStr(cfg?.provider) && isNonEmptyStr(cfg?.model)
-      ? `${cfg.provider}:${cfg.model}`
-      : undefined;
+    return cfg ? `${cfg.provider}:${cfg.model}` : undefined;
   };
   const isTurnDispatched = (t: LocalTurnGuardContext): boolean => t.ds || Boolean(t.chk?.());
   const cancelledPromptIds = new Set<string>();
@@ -2084,27 +2083,45 @@ export function installZeroEgressPersonaGuard(
     | (CancelSnap & { b: ManagerPrivacyBridge; seq: number; r: boolean; inv?: boolean })
     | undefined;
   // Defer `_currentModelKey` recovery/invalidation until the next `_respond` entry (after its
-  // effective provider resolves) so intervening clears, direct generations (`gs`), or model-key
-  // switches on a replacement manager never bypass invalidation (Codex R71/R72/R73 P1, Opus R71 P3-1).
+  // effective provider resolves) and retain invalidation across delayed `_settingsModel`
+  // reconciliation so neither distinct-ID nor same-ID swaps bypass invalidation (Codex R71–R74 P1).
+  const syncInvalidated = (
+    targetMgr: GuardableAgentManager | undefined,
+    targetBridge: ManagerPrivacyBridge | undefined,
+    snap: CancelSnap | undefined,
+    seq: number,
+  ): void => {
+    const mk = getModelKey(targetMgr);
+    if (mk) persona._currentModelKey = mk;
+    const settingsMatch =
+      !persona._settingsModel ||
+      !targetMgr?._settingsModel ||
+      persona._settingsModel === targetMgr._settingsModel;
+    if (mk && settingsMatch) {
+      pendingRebuild = undefined;
+    } else if (targetBridge && snap) {
+      pendingRebuild = { b: targetBridge, ...snap, seq, r: false, inv: true };
+    } else {
+      pendingRebuild = undefined;
+    }
+  };
   const resetSyncKeyIfStopped = (targetMgr: GuardableAgentManager | undefined): void => {
     if (!pendingRebuild) return;
     const targetBridge = targetMgr ? managerPrivacyBridges.get(targetMgr) : undefined;
     if (targetBridge !== pendingRebuild.b) {
-      pendingRebuild = undefined;
+      const prevSeq = pendingRebuild.seq;
       const tbSnap = targetBridge?.cs();
       if (tbSnap && hasBridgeActivity(tbSnap)) {
-        const mk = getModelKey(targetMgr);
-        if (mk) persona._currentModelKey = mk;
-      } else if (targetBridge) {
-        persona._currentModelKey = undefined;
+        syncInvalidated(targetMgr, targetBridge, tbSnap, prevSeq);
+      } else {
+        pendingRebuild = undefined;
+        if (targetBridge) persona._currentModelKey = undefined;
       }
       return;
     }
     const live = pendingRebuild.b.cs();
     if (pendingRebuild.inv || wasCleared(pendingRebuild, live) || live.gs !== pendingRebuild.gs) {
-      pendingRebuild = undefined;
-      const mk = getModelKey(targetMgr);
-      if (mk) persona._currentModelKey = mk;
+      syncInvalidated(targetMgr, targetBridge, live, pendingRebuild.seq);
       return;
     }
     if (pendingRebuild.r || live.ss !== pendingRebuild.ss) {
