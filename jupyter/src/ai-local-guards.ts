@@ -182,7 +182,7 @@ interface ManagerPrivacyBridge {
   gt: (turn: LocalTurnGuardContext, message: unknown) => Promise<unknown>;
   te: () => boolean;
   eo: (eventKey: string) => boolean | undefined;
-  cs: () => { ce: number; ss: number };
+  cs: () => { ce: number; cc: number; ss: number };
 }
 
 const guardedAgentManagers = new WeakSet<object>();
@@ -421,6 +421,7 @@ export function installZeroEgressAgentManagerGuard(
   let pendingExplicitTurn: LocalTurnGuardContext | undefined;
   let hasWrappedStream = false;
   let clearHistoryEpoch = 0;
+  let clearCompleteEpoch = 0;
   let clearInternalStopDepth = 0;
   let externalStopSeq = 0;
   let pendingClearPromise: Promise<void> | undefined;
@@ -674,7 +675,7 @@ export function installZeroEgressAgentManagerGuard(
     },
     te: () => eventOriginTrackingActive,
     eo: (eventKey: string) => eventOrigins.get(eventKey),
-    cs: () => ({ ce: clearHistoryEpoch, ss: externalStopSeq }),
+    cs: () => ({ ce: clearHistoryEpoch, cc: clearCompleteEpoch, ss: externalStopSeq }),
   });
 
   const wrapAgentStreamForApprovalBinding = (): void => {
@@ -1177,11 +1178,11 @@ export function installZeroEgressAgentManagerGuard(
       if (!turn) {
         turn = resolveImplicitTurnFromPools(implicitTurnCandidatePools, message);
       }
-      // Separate an owned Persona turn (`turnProxy` or body match) from a conservative single-candidate
-      // fallback so an unrelated direct `generateResponse()` NEVER inherits a cancelled Persona's
-      // stale cancel counters or corrupts that Persona turn's `blk`/`st` provenance (Codex R67 P2 #1/#2).
-      const ownedTurn =
-        explicitTurn || (turn && messageMatchesTurnBody(message, turn.b)) ? turn : undefined;
+      // Ownership for cancellation (`ce`/`ss`), endpoint (`rk`), and lifecycle/provenance (`blk`/`st`)
+      // requires explicit `turnProxy` invocation (`Persona._respond`), never prompt-text matching,
+      // while conservative implicit fallback `turn` stays strictly for fail-closed Local isolation
+      // (Codex R67 P2, Codex R68 P2 #2 & Opus R68 P3-1).
+      const ownedTurn = explicitTurn ? turn : undefined;
       const rejectBeforeStart = (msg: string, asLocal: boolean): void => {
         if (ownedTurn) {
           ownedTurn.blk = true;
@@ -1524,6 +1525,7 @@ export function installZeroEgressAgentManagerGuard(
         }
         return await runInternalStop(() => origClearHistory.call(this));
       } finally {
+        clearCompleteEpoch += 1;
         if (pendingClearPromise === myClear) pendingClearPromise = undefined;
         doneClear();
       }
@@ -2170,8 +2172,12 @@ export function installZeroEgressPersonaGuard(
             mgr?._agentConfig?.providerInfo?.id !== LOCAL_ID &&
             !startAgentLocal));
 
-      // Check early cancellation BEFORE registering `knownPromptIds` / `inFlightRemotePromptIds`
-      // so cancelled turns never leave stale in-flight IDs (Codex R67 P3 & Opus R67 P3-1).
+      if (messageId) {
+        knownPromptIds.add(messageId);
+      }
+
+      // Check early cancellation BEFORE registering `inFlightRemotePromptIds` so cancelled turns
+      // never leave stale in-flight IDs (Codex R67 P3 & Opus R67 P3-1 / R68 P3-3).
       const liveCancel = mgr ? managerPrivacyBridges.get(mgr)?.cs() : undefined;
       if (
         cancelAtEntry &&
@@ -2180,10 +2186,6 @@ export function installZeroEgressPersonaGuard(
       ) {
         if (isLocal) markLocalTurn(chatKey, mgr, messageId);
         return;
-      }
-
-      if (messageId) {
-        knownPromptIds.add(messageId);
       }
 
       // Register local turns immediately; hold remote prompt IDs in-memory (`inFlightRemotePromptIds`)
@@ -2300,17 +2302,24 @@ export function installZeroEgressPersonaGuard(
       const source = messages ?? getModel()?.messages ?? [];
       const mgr = getAgent();
       const bridge = mgr ? managerPrivacyBridges.get(mgr) : undefined;
-      const clearEpochAtStart = bridge?.cs().ce;
+      const cancelAtStart = bridge?.cs();
       const isLocal = isMgrLocal(mgr) || isAgentStrictlyLocal(mgr);
       // Scope trusted remote history commits strictly to THIS filtered rebuild and reject
-      // superseded rebuilds or post-clear stale commits on BOTH trusted & ordinary paths so
-      // delayed attachment reads never resurrect cleared attachments (Codex R56 P0 & R67 P1).
+      // superseded rebuilds or post-clear / post-stop stale commits on BOTH trusted & ordinary
+      // paths (comparing only against the same manager bridge) so delayed attachment reads never
+      // resurrect cleared history or abort/overwrite a fresh turn (Codex R56 P0, R67 P1, R68 P2 #1
+      // & Opus R68 P2, P3-2).
       const wrapHistoryProxy = (self: GuardablePersona, trustedRemote: boolean): GuardablePersona =>
         wrapPersonaAgentMethod(self, "setHistory", (targetMgr) => (msgs) => {
           const b = managerPrivacyBridges.get(targetMgr);
+          const liveCancel = b && b === bridge ? b.cs() : undefined;
           if (
             myRebuildSeq !== rebuildHistorySeq ||
-            (clearEpochAtStart !== undefined && (b ?? bridge)?.cs().ce !== clearEpochAtStart)
+            (cancelAtStart &&
+              liveCancel &&
+              (liveCancel.ce !== cancelAtStart.ce ||
+                liveCancel.cc !== cancelAtStart.cc ||
+                liveCancel.ss !== cancelAtStart.ss))
           ) {
             return;
           }
