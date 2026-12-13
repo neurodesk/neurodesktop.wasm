@@ -164,6 +164,7 @@ export interface GuardablePersonaRegistry {
 interface LocalTurnGuardContext {
   readonly id?: string;
   readonly b: string;
+  readonly br?: ManagerPrivacyBridge;
   readonly loc: boolean;
   readonly rk?: string;
   readonly ce?: number;
@@ -1968,6 +1969,16 @@ export function installZeroEgressPersonaGuard(
   ): Promise<unknown> => {
     turn.px = true;
     const bridge = managerPrivacyBridges.get(mgr);
+    // Reject dispatch if the persona's manager/bridge was replaced mid-turn so a cancelled turn on
+    // the original manager can never dispatch through a replacement manager whose counters match (Codex R71 P1 #2).
+    if (turn.br && bridge !== turn.br) {
+      turn.blk = true;
+      if (turn.loc) {
+        turn.hit = true;
+        bridge?.t();
+      }
+      return;
+    }
     if (bridge) {
       return await bridge.gt(turn, message);
     }
@@ -2010,22 +2021,29 @@ export function installZeroEgressPersonaGuard(
   const wasCleared = (a: CancelSnap, b: CancelSnap): boolean =>
     a.pc || b.pc || b.ce !== a.ce || b.cc !== a.cc;
   const cancelledPromptIds = new Set<string>();
-  const isCancelledPromptId = (id: unknown, live: CancelSnap | undefined): boolean => {
+  const isCancelledPromptId = (
+    id: unknown,
+    targetBridge: ManagerPrivacyBridge | undefined,
+    live: CancelSnap | undefined,
+  ): boolean => {
     if (!isStr(id)) return false;
     if (cancelledPromptIds.has(id)) return true;
-    if (!live) return false;
     for (const t of activeTurns) {
+      if (t.id !== id || t.st) continue;
+      if (t.br && targetBridge && t.br !== targetBridge) return true;
+      const tLive = t.br ? t.br.cs() : live;
       if (
-        t.id === id &&
-        !t.st &&
-        ((t.ce !== undefined && live.ce !== t.ce) || (t.ss !== undefined && live.ss !== t.ss))
+        tLive &&
+        ((t.ce !== undefined && tLive.ce !== t.ce) || (t.ss !== undefined && tLive.ss !== t.ss))
       ) {
         return true;
       }
     }
     return false;
   };
-  let pendingRebuild: (CancelSnap & { b: ManagerPrivacyBridge; seq: number; stopped: boolean }) | undefined;
+  let pendingRebuild: (CancelSnap & { b: ManagerPrivacyBridge; seq: number; r: boolean }) | undefined;
+  // Defer `_currentModelKey` recovery until the next `_respond` entry; any intervening clear or
+  // direct generation (`gs`) invalidates recovery rather than overwriting newer history (Codex R70/R71, Opus R71 P3-1).
   const resetSyncKeyIfStopped = (targetMgr: GuardableAgentManager | undefined): void => {
     if (!pendingRebuild) return;
     const targetBridge = targetMgr ? managerPrivacyBridges.get(targetMgr) : undefined;
@@ -2038,7 +2056,7 @@ export function installZeroEgressPersonaGuard(
       pendingRebuild = undefined;
       return;
     }
-    if (pendingRebuild.stopped || live.ss !== pendingRebuild.ss) {
+    if (pendingRebuild.r || live.ss !== pendingRebuild.ss) {
       persona._currentModelKey = undefined;
       pendingRebuild = undefined;
     }
@@ -2063,7 +2081,11 @@ export function installZeroEgressPersonaGuard(
       const chatKey = getChatKey();
       const mgr = getAgent();
       attachImplicitResolver(mgr);
-      const cancelAtEntry = mgr ? managerPrivacyBridges.get(mgr)?.cs() : undefined;
+      const entryBridge = mgr ? managerPrivacyBridges.get(mgr) : undefined;
+      const cancelAtEntry = entryBridge?.cs();
+      const markCancelled = (): void => {
+        if (messageId) cancelledPromptIds.add(messageId);
+      };
       const settingsForLookup = mgr?._settingsModel ?? this._settingsModel;
       const hasProviderLookup = isFn(settingsForLookup?.getProvider);
       const hasExplicitProviderArg = isNonEmptyStr(provider);
@@ -2134,12 +2156,14 @@ export function installZeroEgressPersonaGuard(
       // Reject an unresolved non-Local submission immediately so async attachment reads never
       // adopt a different provider switched in mid-flight (Codex R60 P1 #2).
       if (!entryStartedLocal && hasProviderLookup && !intendedRemoteKeyAtEntry) {
+        markCancelled();
         emitAgentError(mgr, isNonEmptyStr(mgr?.activeProvider) ? PROVIDER_SWITCHED_MSG : NO_PROVIDER_MSG);
         return;
       }
 
       const checkSwitchedAway = (): boolean => {
         if (entryStartedLocal && !isMgrLocal(mgr)) {
+          markCancelled();
           markLocalTurn(chatKey, mgr, messageId);
           emitAgentError(mgr, LOCAL_SWITCHED_MSG);
           return true;
@@ -2149,6 +2173,7 @@ export function installZeroEgressPersonaGuard(
           !isMgrLocal(mgr) &&
           endpointKeyFor(mgr?.activeProvider) !== intendedRemoteKeyAtEntry
         ) {
+          markCancelled();
           emitAgentError(mgr, PROVIDER_SWITCHED_MSG);
           return true;
         }
@@ -2224,15 +2249,21 @@ export function installZeroEgressPersonaGuard(
         knownPromptIds.add(messageId);
       }
 
-      // Check early cancellation BEFORE registering `inFlightRemotePromptIds` so cancelled turns
-      // never leave stale in-flight IDs (Codex R67 P3 & Opus R67 P3-1 / R68 P3-3).
-      const liveCancel = mgr ? managerPrivacyBridges.get(mgr)?.cs() : undefined;
+      // Check early cancellation (or mid-switch manager swap) BEFORE registering
+      // `inFlightRemotePromptIds` so cancelled turns never leave stale in-flight IDs (Codex R67 P3 & R71 P1 #2).
+      const liveCancel = entryBridge?.cs();
+      const curMgrBeforeRun = getAgent();
+      const swappedBeforeRun = Boolean(
+        entryBridge &&
+          (!curMgrBeforeRun || managerPrivacyBridges.get(curMgrBeforeRun) !== entryBridge),
+      );
       if (
-        cancelAtEntry &&
-        liveCancel &&
-        (liveCancel.ce !== cancelAtEntry.ce || liveCancel.ss !== cancelAtEntry.ss)
+        swappedBeforeRun ||
+        (cancelAtEntry &&
+          liveCancel &&
+          (liveCancel.ce !== cancelAtEntry.ce || liveCancel.ss !== cancelAtEntry.ss))
       ) {
-        if (messageId) cancelledPromptIds.add(messageId);
+        markCancelled();
         if (isLocal) markLocalTurn(chatKey, mgr, messageId);
         return;
       }
@@ -2265,6 +2296,7 @@ export function installZeroEgressPersonaGuard(
       const turn: LocalTurnGuardContext = {
         id: messageId,
         b: body,
+        br: entryBridge,
         loc: isLocal,
         rk: intendedRemoteKey,
         ce: cancelAtEntry?.ce,
@@ -2295,19 +2327,26 @@ export function installZeroEgressPersonaGuard(
       } finally {
         activeTurns.delete(turn);
         const endMgr = getAgent();
-        const endCancel = endMgr ? managerPrivacyBridges.get(endMgr)?.cs() : undefined;
+        const endCancel = entryBridge?.cs();
+        const swappedBridgeAtEnd = Boolean(
+          entryBridge && (!endMgr || managerPrivacyBridges.get(endMgr) !== entryBridge),
+        );
         if (messageId) {
           inFlightRemotePromptIds.delete(messageId);
+          // Exclude any undispatched turn (including pre-dispatch `beforeCheck()` aborts where
+          // `turn.st` was set but `blockGen` marked `turn.blk = true`, as well as pre-start
+          // Stop/Clear/bridge-swap cancellations — Codex R71 P2 #2 & Opus R71 P3-3).
           if (
-            !turn.st &&
-            (turn.blk ||
-              Boolean(
-                cancelAtEntry &&
-                  endCancel &&
-                  (endCancel.ce !== cancelAtEntry.ce || endCancel.ss !== cancelAtEntry.ss),
-              ))
+            turn.blk ||
+            (!turn.st &&
+              (swappedBridgeAtEnd ||
+                Boolean(
+                  cancelAtEntry &&
+                    endCancel &&
+                    (endCancel.ce !== cancelAtEntry.ce || endCancel.ss !== cancelAtEntry.ss),
+                )))
           ) {
-            cancelledPromptIds.add(messageId);
+            markCancelled();
           }
         }
         // Only sweep trailing bot replies by time window when event-based message attribution
@@ -2368,14 +2407,15 @@ export function installZeroEgressPersonaGuard(
       const cancelAtStart = bridge?.cs();
       pendingRebuild =
         bridge && cancelAtStart
-          ? { b: bridge, ...cancelAtStart, seq: myRebuildSeq, stopped: false }
+          ? { b: bridge, ...cancelAtStart, seq: myRebuildSeq, r: false }
           : undefined;
       const isLocal = isMgrLocal(mgr) || isAgentStrictlyLocal(mgr);
       // Scope trusted remote history commits strictly to THIS filtered rebuild and reject
-      // superseded rebuilds, swapped bridges, or post-clear / pending-clear / post-stop stale
-      // commits on BOTH trusted & ordinary paths. On Stop-only drops, retain the epoch-bound
-      // `pendingRebuild` record so the next `_respond` resyncs ONLY if no clear or direct
-      // generation intervened (Codex R70 P1/P2 & Opus R70 P3).
+      // superseded rebuilds, swapped bridges, intervening direct generations (`gs`), or
+      // post-clear / pending-clear / post-stop stale commits on BOTH trusted & ordinary paths.
+      // On Stop-only or bridge-swap drops, retain an epoch-bound `pendingRebuild` record so
+      // the next `_respond` resyncs ONLY if no clear or direct generation intervened
+      // (Codex R71 P1/P2 & Opus R71 Nit 1/2).
       const wrapHistoryProxy = (self: GuardablePersona, trustedRemote: boolean): GuardablePersona =>
         wrapPersonaAgentMethod(self, "setHistory", (targetMgr) => (msgs) => {
           const b = managerPrivacyBridges.get(targetMgr);
@@ -2385,18 +2425,20 @@ export function installZeroEgressPersonaGuard(
           const cleared = Boolean(
             cancelAtStart?.pc || live?.pc || (cancelAtStart && live && wasCleared(cancelAtStart, live)),
           );
-          if (superseded || cleared) {
-            if (!superseded && pendingRebuild?.seq === myRebuildSeq) pendingRebuild = undefined;
+          const genIntervened = Boolean(cancelAtStart && live && live.gs !== cancelAtStart.gs);
+          if (superseded || cleared || genIntervened) {
+            if (pendingRebuild?.seq === myRebuildSeq) pendingRebuild = undefined;
             return;
           }
           if (swappedBridge) {
-            if (pendingRebuild?.seq === myRebuildSeq) pendingRebuild = undefined;
-            persona._currentModelKey = undefined;
+            if (pendingRebuild?.seq === myRebuildSeq) {
+              pendingRebuild = b ? { b, ...b.cs(), seq: myRebuildSeq, r: true } : undefined;
+            }
             return;
           }
           if (cancelAtStart && live && live.ss !== cancelAtStart.ss) {
             if (pendingRebuild?.seq === myRebuildSeq) {
-              pendingRebuild.stopped = true;
+              pendingRebuild.r = true;
             }
             return;
           }
@@ -2408,7 +2450,7 @@ export function installZeroEgressPersonaGuard(
           return targetMgr.setHistory?.(msgs);
         });
 
-      const liveSource = source.filter((m) => !isCancelledPromptId(m.id, cancelAtStart));
+      const liveSource = source.filter((m) => !isCancelledPromptId(m.id, bridge, cancelAtStart));
       try {
         if (isLocal) {
           markLocalTurn(getChatKey(), mgr);
@@ -2424,10 +2466,14 @@ export function installZeroEgressPersonaGuard(
           : origRebuildHistory.call(proxied, remoteOnly);
         return await rebuildP;
       } finally {
-        if (pendingRebuild?.seq === myRebuildSeq && !pendingRebuild.stopped) {
+        if (pendingRebuild?.seq === myRebuildSeq && !pendingRebuild.r) {
           const live = pendingRebuild.b.cs();
-          if (!wasCleared(pendingRebuild, live) && live.ss !== pendingRebuild.ss) {
-            pendingRebuild.stopped = true;
+          if (
+            !wasCleared(pendingRebuild, live) &&
+            live.gs === pendingRebuild.gs &&
+            live.ss !== pendingRebuild.ss
+          ) {
+            pendingRebuild.r = true;
           } else {
             pendingRebuild = undefined;
           }

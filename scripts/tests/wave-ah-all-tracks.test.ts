@@ -25920,6 +25920,9 @@ test("Wave AH Round 28 regressions (real SettingRegistry 4.6.7 + Jupyternaut 0.2
                 })),
               );
             },
+            async _respond(_msgId: string, body: string) {
+              await (this._agent as unknown as { generateResponse: (m: unknown) => Promise<void> }).generateResponse(body);
+            },
           };
           installZeroEgressPersonaGuard(
             persona as unknown as Parameters<typeof installZeroEgressPersonaGuard>[0],
@@ -25935,11 +25938,608 @@ test("Wave AH Round 28 regressions (real SettingRegistry 4.6.7 + Jupyternaut 0.2
           assert.equal(mgr2._history.length, 0, "R71-A (c): stale commit dropped on replacement mgr2");
           assert.equal(
             persona._currentModelKey,
+            "openai:model-r",
+            "R71-A (c) / R72-A: swap recovery defers _currentModelKey reset until next _respond",
+          );
+          await persona._respond("r71c-next", "R71C_NEXT_ON_MGR2");
+          assert.equal(
+            persona._currentModelKey,
             undefined,
-            "R71-A (c): swapped-bridge drop resets _currentModelKey so next turn resyncs mgr2",
+            "R71-A (c): next _respond on mgr2 (with no intervening clear/gen) triggers deferred _currentModelKey reset",
           );
           fx1.dispose();
           fx2.dispose();
+        }
+      }
+
+      // R72-A (Codex R71 P1 #1, P1 #2, P2 #1, P2 #2):
+      // (a) Mid-rebuild bridge swap followed by `mgr2.clearHistory()` MUST NOT resurrect cleared history
+      //     on either Remote or Local, whereas a swap WITHOUT clear DOES resync prior context on mgr2!
+      // (b) Stopped or cleared Persona turn on `mgr1` swapped to `mgr2` mid-rebuild MUST NOT dispatch
+      //     through `mgr2` (`turn.br` ownership check)!
+      // (c) Direct `mgr.generateResponse()` started during a PAUSED recovery rebuild MUST NOT be
+      //     overwritten (if completed) or aborted (if in-flight) on either Remote or Local (`gs` commit recheck)!
+      // (d) Cancelled prompt filtering covers BOTH:
+      //     (1) Stop during explicit Local switch + overlapping Remote selection (`checkSwitchedAway`), and
+      //     (2) Stop during Remote `beforeCheck()` (`turn.st === true`, `turn.blk === true`, 0 model calls)!
+      {
+        const twoRemoteRaw = JSON.stringify({
+          providers: [
+            { id: "L", name: "Local", provider: BROWSER_LOCAL_PROVIDER_ID, model: qwenId },
+            { id: "R", name: "RemoteR", provider: "openai", model: "model-r", apiKey: "sk-r" },
+          ],
+          defaultProvider: "R",
+          useSameProviderForChatAndCompleter: true,
+          toolsEnabled: true,
+        });
+
+        // Part (a) — Codex R71 P1 #1: mid-rebuild bridge swap + clearHistory (Remote & Local)
+        for (const mode of ["remote", "local"] as const) {
+          for (const clearAfterSwap of [true, false] as const) {
+            const fx1 = await createRealFixture({ initialRaw: twoRemoteRaw });
+            const fx2 = await createRealFixture({ initialRaw: twoRemoteRaw });
+            const mgr1 = fx1.mgr as unknown as {
+              _history: unknown[];
+              initializeAgent: () => Promise<void>;
+              setActiveProvider: (id: string) => Promise<void>;
+            };
+            const mgr2 = fx2.mgr as unknown as {
+              _history: unknown[];
+              initializeAgent: () => Promise<void>;
+              setActiveProvider: (id: string) => Promise<void>;
+              clearHistory: () => Promise<void>;
+            };
+            const hits2: Array<{ model: string; body: string }> = [];
+            const origCreateChat2 = fx2.provReg.createChatModel!.bind(fx2.provReg);
+            fx2.provReg.createChatModel = (id: string, cfg?: unknown) => {
+              const modelName = String((cfg as { model?: string } | undefined)?.model ?? id);
+              const mdl = origCreateChat2(id, cfg as never) as {
+                doStream?: (opts: { prompt?: unknown }) => Promise<unknown>;
+              };
+              if (typeof mdl?.doStream === "function") {
+                const origS = mdl.doStream.bind(mdl);
+                mdl.doStream = async (opts) => {
+                  hits2.push({ model: modelName, body: JSON.stringify(opts?.prompt ?? []) });
+                  return await origS(opts);
+                };
+              }
+              return mdl;
+            };
+            if (mode === "local") {
+              await mgr1.setActiveProvider("L");
+              await mgr2.setActiveProvider("L");
+            } else {
+              await mgr1.initializeAgent();
+              await mgr2.initializeAgent();
+            }
+
+            const attEntered = createDeferred();
+            const attRelease = createDeferred();
+            let calls = 0;
+            const docManager = {
+              findWidget: () => undefined,
+              services: {
+                contents: {
+                  get: async (filePath: string) => {
+                    calls += 1;
+                    if (calls === 1) {
+                      attEntered.resolve();
+                      await attRelease.promise;
+                    }
+                    return {
+                      name: filePath,
+                      path: filePath,
+                      type: "file",
+                      mimetype: "text/plain",
+                      format: "text",
+                      content: "R72A_SWAP_ATTACH_BODY",
+                    };
+                  },
+                },
+              },
+            };
+            const store = new LocalChatPrivacyStore();
+            const h1 = {
+              id: `r72a-h1-${mode}-${clearAfterSwap}`,
+              body: "R72A_SWAP_PRIOR_Q",
+              sender: { bot: false },
+              attachments: [{ type: "file", value: "swap.txt", mimetype: "text/plain" }],
+            };
+            const n1 = { id: `r72a-n1-${mode}-${clearAfterSwap}`, body: "R72A_N1", sender: { bot: false } };
+            const n2 = { id: `r72a-n2-${mode}-${clearAfterSwap}`, body: "R72A_N2", sender: { bot: false } };
+            if (mode === "remote") store.markRemoteMessages([h1.id]);
+            const chatMessages: Array<{ id: string; body: string; sender: { bot: boolean }; attachments?: unknown[] }> = [
+              h1,
+              n1,
+            ];
+            const realPersona = Object.assign(Object.create(PersonaCtor.prototype), {
+              _agent: mgr1,
+              _settingsModel: fx1.sm,
+              _providerRegistry: fx1.provReg,
+              _documentManager: docManager,
+              _model: { id: `r72a-${mode}-${clearAfterSwap}`, messages: chatMessages, updateWriters: () => {} },
+              _persona: { username: "jupyternaut", mention_name: "jupyternaut" },
+              _busy: false,
+              _busyChanged: { emit: () => {} },
+              _currentModelKey: undefined as string | undefined,
+            });
+            installZeroEgressPersonaGuard(
+              realPersona as unknown as Parameters<typeof installZeroEgressPersonaGuard>[0],
+              store,
+            );
+
+            const pN1 = realPersona._respond(n1.id, n1.body);
+            await attEntered.promise;
+            realPersona._agent = mgr2;
+            realPersona._settingsModel = fx2.sm;
+            realPersona._providerRegistry = fx2.provReg;
+            attRelease.resolve();
+            await pN1;
+            assert.equal(hits2.length, 0, `R72-A (a, ${mode}, clear=${clearAfterSwap}): swapped n1 makes 0 calls on mgr2`);
+
+            if (clearAfterSwap) {
+              await mgr2.clearHistory();
+            }
+            chatMessages.push(n2);
+            await realPersona._respond(n2.id, n2.body);
+            assert.equal(hits2.length, 1, `R72-A (a, ${mode}, clear=${clearAfterSwap}): n2 dispatches once on mgr2`);
+            if (clearAfterSwap) {
+              assert.equal(
+                hits2[0].body.includes("R72A_SWAP_PRIOR_Q") || hits2[0].body.includes("R72A_SWAP_ATTACH_BODY"),
+                false,
+                `R72-A (a, ${mode}, clear=true): clearHistory on replacement mgr2 MUST NOT resurrect cleared attachment`,
+              );
+            } else {
+              assert.ok(
+                hits2[0].body.includes("R72A_SWAP_PRIOR_Q") && hits2[0].body.includes("R72A_SWAP_ATTACH_BODY"),
+                `R72-A (a, ${mode}, clear=false): replacement mgr2 without clear resyncs prior context & attachment`,
+              );
+            }
+            fx1.dispose();
+            fx2.dispose();
+          }
+        }
+
+        // Part (b) — Codex R71 P1 #2: stopped/cleared turn on mgr1 swapped to mgr2 MUST NOT dispatch on mgr2
+        for (const cancelKind of ["stop", "clear"] as const) {
+          const fx1 = await createRealFixture({ initialRaw: twoRemoteRaw });
+          const fx2 = await createRealFixture({ initialRaw: twoRemoteRaw });
+          const mgr1 = fx1.mgr as unknown as {
+            initializeAgent: () => Promise<void>;
+            clearHistory: () => Promise<void>;
+            stopStreaming: (reason?: string) => void;
+          };
+          const mgr2 = fx2.mgr as unknown as { initializeAgent: () => Promise<void> };
+          const hits1: string[] = [];
+          const hits2: string[] = [];
+          for (const [fx, bucket] of [
+            [fx1, hits1],
+            [fx2, hits2],
+          ] as const) {
+            const orig = fx.provReg.createChatModel!.bind(fx.provReg);
+            fx.provReg.createChatModel = (id: string, cfg?: unknown) => {
+              const mdl = orig(id, cfg as never) as { doStream?: (opts: { prompt?: unknown }) => Promise<unknown> };
+              if (typeof mdl?.doStream === "function") {
+                const origS = mdl.doStream.bind(mdl);
+                mdl.doStream = async (opts) => {
+                  bucket.push(JSON.stringify(opts?.prompt ?? []));
+                  return await origS(opts);
+                };
+              }
+              return mdl;
+            };
+          }
+          await mgr1.initializeAgent();
+          await mgr2.initializeAgent();
+
+          const attEntered = createDeferred();
+          const attRelease = createDeferred();
+          const docManager = {
+            findWidget: () => undefined,
+            services: {
+              contents: {
+                get: async (filePath: string) => {
+                  attEntered.resolve();
+                  await attRelease.promise;
+                  return {
+                    name: filePath,
+                    path: filePath,
+                    type: "file",
+                    mimetype: "text/plain",
+                    format: "text",
+                    content: "R72B_SECRET_ATT",
+                  };
+                },
+              },
+            },
+          };
+          const store = new LocalChatPrivacyStore();
+          const h1 = {
+            id: `r72b-h1-${cancelKind}`,
+            body: "R72B_PRIOR",
+            sender: { bot: false },
+            attachments: [{ type: "file", value: "p.txt", mimetype: "text/plain" }],
+          };
+          const n1 = {
+            id: `r72b-n1-${cancelKind}`,
+            body: "R72B_CANCELLED_ON_MGR1",
+            sender: { bot: false },
+            attachments: [{ type: "file", value: "n1.txt", mimetype: "text/plain" }],
+          };
+          store.markRemoteMessages([h1.id]);
+          const realPersona = Object.assign(Object.create(PersonaCtor.prototype), {
+            _agent: mgr1,
+            _settingsModel: fx1.sm,
+            _providerRegistry: fx1.provReg,
+            _documentManager: docManager,
+            _model: { id: `r72b-${cancelKind}`, messages: [h1, n1], updateWriters: () => {} },
+            _persona: { username: "jupyternaut", mention_name: "jupyternaut" },
+            _busy: false,
+            _busyChanged: { emit: () => {} },
+            _currentModelKey: undefined as string | undefined,
+          });
+          installZeroEgressPersonaGuard(
+            realPersona as unknown as Parameters<typeof installZeroEgressPersonaGuard>[0],
+            store,
+          );
+
+          const pN1 = realPersona._respond(n1.id, n1.body, n1.attachments);
+          await attEntered.promise;
+          if (cancelKind === "stop") mgr1.stopStreaming("Stopped on mgr1");
+          else await mgr1.clearHistory();
+          // Swap to mgr2 whose counters are still 0 before releasing n1:
+          realPersona._agent = mgr2;
+          realPersona._settingsModel = fx2.sm;
+          realPersona._providerRegistry = fx2.provReg;
+          attRelease.resolve();
+          await pN1;
+
+          assert.equal(hits1.length, 0, `R72-A (b, ${cancelKind}): 0 calls on mgr1`);
+          assert.equal(hits2.length, 0, `R72-A (b, ${cancelKind}): cancelled mgr1 prompt MUST NOT dispatch on replacement mgr2`);
+          fx1.dispose();
+          fx2.dispose();
+        }
+
+        // Part (c) — Codex R71 P2 #1: direct generateResponse during a PAUSED recovery rebuild (Remote & Local)
+        for (const mode of ["remote", "local"] as const) {
+          for (const directKind of ["completed", "in-flight"] as const) {
+            const fx = await createRealFixture({ initialRaw: twoRemoteRaw });
+            const mgr = fx.mgr as unknown as {
+              _history: unknown[];
+              initializeAgent: () => Promise<void>;
+              setActiveProvider: (id: string) => Promise<void>;
+              stopStreaming: (reason?: string) => void;
+              generateResponse: (msg: unknown) => Promise<void>;
+            };
+            const hits: string[] = [];
+            const directEntered = createDeferred();
+            const directRelease = createDeferred();
+            let directAborted = false;
+            let holdDirectStream = false;
+            const origCreateChat = fx.provReg.createChatModel!.bind(fx.provReg);
+            fx.provReg.createChatModel = (id: string, cfg?: unknown) => {
+              const mdl = origCreateChat(id, cfg as never) as {
+                doStream?: (opts: { prompt?: unknown; abortSignal?: AbortSignal }) => Promise<unknown>;
+              };
+              if (typeof mdl?.doStream === "function") {
+                const origS = mdl.doStream.bind(mdl);
+                mdl.doStream = async (opts) => {
+                  if (holdDirectStream) {
+                    holdDirectStream = false;
+                    directEntered.resolve();
+                    await directRelease.promise;
+                    if (opts?.abortSignal?.aborted) {
+                      directAborted = true;
+                      const e = new Error("Aborted");
+                      e.name = "AbortError";
+                      throw e;
+                    }
+                  }
+                  hits.push(JSON.stringify(opts?.prompt ?? []));
+                  return await origS(opts);
+                };
+              }
+              return mdl;
+            };
+            if (mode === "local") await mgr.setActiveProvider("L");
+            else await mgr.initializeAgent();
+
+            const att1Entered = createDeferred();
+            const att1Release = createDeferred();
+            const att2Entered = createDeferred();
+            const att2Release = createDeferred();
+            let calls = 0;
+            const docManager = {
+              findWidget: () => undefined,
+              services: {
+                contents: {
+                  get: async (filePath: string) => {
+                    calls += 1;
+                    if (calls === 1) {
+                      att1Entered.resolve();
+                      await att1Release.promise;
+                    } else if (calls === 2) {
+                      att2Entered.resolve();
+                      await att2Release.promise;
+                    }
+                    return {
+                      name: filePath,
+                      path: filePath,
+                      type: "file",
+                      mimetype: "text/plain",
+                      format: "text",
+                      content: "R72C_OLD_REBUILD_ATTACH",
+                    };
+                  },
+                },
+              },
+            };
+            const store = new LocalChatPrivacyStore();
+            const h1 = {
+              id: `r72c-h1-${mode}-${directKind}`,
+              body: "R72C_OLD_PRIOR",
+              sender: { bot: false },
+              attachments: [{ type: "file", value: "r.txt", mimetype: "text/plain" }],
+            };
+            const n1 = { id: `r72c-n1-${mode}-${directKind}`, body: "R72C_STOPPED_N1", sender: { bot: false } };
+            const n2 = { id: `r72c-n2-${mode}-${directKind}`, body: "R72C_RECOVERY_N2", sender: { bot: false } };
+            if (mode === "remote") store.markRemoteMessages([h1.id]);
+            const chatMessages: Array<{ id: string; body: string; sender: { bot: boolean }; attachments?: unknown[] }> = [
+              h1,
+              n1,
+            ];
+            const realPersona = Object.assign(Object.create(PersonaCtor.prototype), {
+              _agent: mgr,
+              _settingsModel: fx.sm,
+              _providerRegistry: fx.provReg,
+              _documentManager: docManager,
+              _model: { id: `r72c-${mode}-${directKind}`, messages: chatMessages, updateWriters: () => {} },
+              _persona: { username: "jupyternaut", mention_name: "jupyternaut" },
+              _busy: false,
+              _busyChanged: { emit: () => {} },
+              _currentModelKey: undefined as string | undefined,
+            });
+            installZeroEgressPersonaGuard(
+              realPersona as unknown as Parameters<typeof installZeroEgressPersonaGuard>[0],
+              store,
+            );
+
+            // 1. Stop n1 during initial rebuild and let it settle:
+            const pN1 = realPersona._respond(n1.id, n1.body);
+            await att1Entered.promise;
+            mgr.stopStreaming("Stop initial rebuild");
+            att1Release.resolve();
+            await pN1;
+
+            // 2. Start n2 which enters RECOVERY rebuild and pauses at att2Entered:
+            chatMessages.push(n2);
+            const pN2 = realPersona._respond(n2.id, n2.body);
+            await att2Entered.promise;
+
+            // 3. Start a direct generation while recovery rebuild is paused!
+            if (directKind === "completed") {
+              await mgr.generateResponse("R72C_DIRECT_COMPLETED");
+              att2Release.resolve();
+              await pN2;
+              assert.ok(
+                JSON.stringify(mgr._history).includes("R72C_DIRECT_COMPLETED"),
+                `R72-A (c, ${mode}, completed): recovery rebuild commit MUST NOT overwrite completed direct history`,
+              );
+            } else {
+              holdDirectStream = true;
+              const pDirect = mgr.generateResponse("R72C_DIRECT_INFLIGHT");
+              await directEntered.promise;
+              att2Release.resolve();
+              for (let i = 0; i < 6; i++) await Promise.resolve();
+              directRelease.resolve();
+              await Promise.all([pDirect, pN2]);
+              assert.equal(
+                directAborted,
+                false,
+                `R72-A (c, ${mode}, in-flight): recovery rebuild commit MUST NOT abort in-flight direct generation`,
+              );
+              assert.equal(
+                hits.some((h) => h.includes("R72C_DIRECT_INFLIGHT")),
+                true,
+                `R72-A (c, ${mode}, in-flight): in-flight direct generation dispatches cleanly`,
+              );
+            }
+            fx.dispose();
+          }
+        }
+
+        // Part (d) — Codex R71 P2 #2: two undispatched cancelled-prompt paths excluded from subsequent Local rebuild
+        // (d1) Stop during explicit Local provider switch + overlapping Remote selection (`checkSwitchedAway` early return)
+        {
+          const fx = await createRealFixture({ initialRaw: twoRemoteRaw });
+          const mgr = fx.mgr as unknown as {
+            _history: unknown[];
+            initializeAgent: () => Promise<void>;
+            setActiveProvider: (id: string) => Promise<void>;
+            stopStreaming: (reason?: string) => void;
+          };
+          const hits: string[] = [];
+          const origCreateChat = fx.provReg.createChatModel!.bind(fx.provReg);
+          fx.provReg.createChatModel = (id: string, cfg?: unknown) => {
+            const mdl = origCreateChat(id, cfg as never) as { doStream?: (opts: { prompt?: unknown }) => Promise<unknown> };
+            if (typeof mdl?.doStream === "function") {
+              const origS = mdl.doStream.bind(mdl);
+              mdl.doStream = async (opts) => {
+                hits.push(JSON.stringify(opts?.prompt ?? []));
+                return await origS(opts);
+              };
+            }
+            return mdl;
+          };
+          await mgr.initializeAgent();
+
+          const swEntered = createDeferred();
+          const swRelease = createDeferred();
+          const origSetProv = mgr.setActiveProvider.bind(mgr);
+          let holdFirstL = true;
+          mgr.setActiveProvider = async (id: string) => {
+            if (holdFirstL && id === "L") {
+              holdFirstL = false;
+              swEntered.resolve();
+              await swRelease.promise;
+            }
+            return await origSetProv(id);
+          };
+
+          const docManager = {
+            findWidget: () => undefined,
+            services: {
+              contents: {
+                get: async (filePath: string) => ({
+                  name: filePath,
+                  path: filePath,
+                  type: "file",
+                  mimetype: "text/plain",
+                  format: "text",
+                  content: "R72D1_CANCELLED_LOCAL_ATTACH",
+                }),
+              },
+            },
+          };
+          const store = new LocalChatPrivacyStore();
+          const c1 = {
+            id: "r72d1-cancelled-local",
+            body: "R72D1_CANCELLED_LOCAL_PROMPT",
+            sender: { bot: false },
+            attachments: [{ type: "file", value: "d1.txt", mimetype: "text/plain" }],
+          };
+          const n2 = { id: "r72d1-next-local", body: "R72D1_NEXT_LOCAL", sender: { bot: false } };
+          const chatMessages: Array<{ id: string; body: string; sender: { bot: boolean }; attachments?: unknown[] }> = [c1];
+          const realPersona = Object.assign(Object.create(PersonaCtor.prototype), {
+            _agent: mgr,
+            _settingsModel: fx.sm,
+            _providerRegistry: fx.provReg,
+            _documentManager: docManager,
+            _model: { id: "r72d1-local-switch-stop", messages: chatMessages, updateWriters: () => {} },
+            _persona: { username: "jupyternaut", mention_name: "jupyternaut" },
+            _busy: false,
+            _busyChanged: { emit: () => {} },
+            _currentModelKey: undefined as string | undefined,
+          });
+          installZeroEgressPersonaGuard(
+            realPersona as unknown as Parameters<typeof installZeroEgressPersonaGuard>[0],
+            store,
+          );
+
+          const pC1 = realPersona._respond(c1.id, c1.body, c1.attachments, "L");
+          await swEntered.promise;
+          mgr.stopStreaming("Stop during Local switch");
+          await mgr.setActiveProvider("R");
+          swRelease.resolve();
+          await pC1;
+
+          // Now switch to Local and send n2 (triggering Local rebuild): c1 MUST NOT be replayed!
+          chatMessages.push(n2);
+          await realPersona._respond(n2.id, n2.body, undefined, "L");
+          assert.equal(hits.length, 1, "R72-A (d1): only n2 dispatches");
+          assert.equal(
+            hits[0].includes("R72D1_CANCELLED_LOCAL_PROMPT") || hits[0].includes("R72D1_CANCELLED_LOCAL_ATTACH"),
+            false,
+            "R72-A (d1): early checkSwitchedAway cancelled prompt & attachment are excluded from Local rebuild",
+          );
+          fx.dispose();
+        }
+
+        // (d2) Stop during Remote `beforeCheck()` (0 calls, `turn.st === true`, `turn.blk === true`) -> Local rebuild excludes it
+        {
+          const probeEntered = createDeferred();
+          const probeRelease = createDeferred();
+          const fx = await createRealFixture({
+            initialRaw: twoRemoteRaw,
+            installGuards: false,
+            onFetch: async (n, currentRaw) => {
+              if (n === 2) {
+                probeEntered.resolve();
+                await probeRelease.promise;
+              }
+              return currentRaw;
+            },
+          });
+          const mgr = fx.mgr as unknown as {
+            _history: unknown[];
+            initializeAgent: () => Promise<void>;
+            setActiveProvider: (id: string) => Promise<void>;
+            stopStreaming: (reason?: string) => void;
+          };
+          const hits: string[] = [];
+          const origCreateChat = fx.provReg.createChatModel!.bind(fx.provReg);
+          fx.provReg.createChatModel = (id: string, cfg?: unknown) => {
+            const mdl = origCreateChat(id, cfg as never) as { doStream?: (opts: { prompt?: unknown }) => Promise<unknown> };
+            if (typeof mdl?.doStream === "function") {
+              const origS = mdl.doStream.bind(mdl);
+              mdl.doStream = async (opts) => {
+                hits.push(JSON.stringify(opts?.prompt ?? []));
+                return await origS(opts);
+              };
+            }
+            return mdl;
+          };
+          await fx.installAllGuards(false);
+          await probeEntered.promise;
+          await mgr.initializeAgent();
+
+          const docManager = {
+            findWidget: () => undefined,
+            services: {
+              contents: {
+                get: async (filePath: string) => ({
+                  name: filePath,
+                  path: filePath,
+                  type: "file",
+                  mimetype: "text/plain",
+                  format: "text",
+                  content: "R72D2_BEFORECHECK_ATTACH",
+                }),
+              },
+            },
+          };
+          const store = new LocalChatPrivacyStore();
+          const c1 = {
+            id: "r72d2-beforecheck-stopped",
+            body: "R72D2_BEFORECHECK_PROMPT",
+            sender: { bot: false },
+            attachments: [{ type: "file", value: "bc2.txt", mimetype: "text/plain" }],
+          };
+          const n2 = { id: "r72d2-next-local", body: "R72D2_NEXT_LOCAL", sender: { bot: false } };
+          const chatMessages: Array<{ id: string; body: string; sender: { bot: boolean }; attachments?: unknown[] }> = [c1];
+          const realPersona = Object.assign(Object.create(PersonaCtor.prototype), {
+            _agent: mgr,
+            _settingsModel: fx.sm,
+            _providerRegistry: fx.provReg,
+            _documentManager: docManager,
+            _model: { id: "r72d2-beforecheck-local", messages: chatMessages, updateWriters: () => {} },
+            _persona: { username: "jupyternaut", mention_name: "jupyternaut" },
+            _busy: false,
+            _busyChanged: { emit: () => {} },
+            _currentModelKey: undefined as string | undefined,
+          });
+          installZeroEgressPersonaGuard(
+            realPersona as unknown as Parameters<typeof installZeroEgressPersonaGuard>[0],
+            store,
+          );
+
+          const pC1 = realPersona._respond(c1.id, c1.body, c1.attachments);
+          for (let i = 0; i < 8; i++) await Promise.resolve();
+          mgr.stopStreaming("User stopped during beforeCheck()");
+          probeRelease.resolve();
+          await pC1;
+          assert.equal(hits.length, 0, "R72-A (d2): stopped beforeCheck() made 0 model calls");
+
+          // Switch to Local and send n2 (triggering Local rebuild): c1 MUST NOT be replayed!
+          chatMessages.push(n2);
+          await realPersona._respond(n2.id, n2.body, undefined, "L");
+          assert.equal(hits.length, 1, "R72-A (d2): only n2 dispatches on Local");
+          assert.equal(
+            hits[0].includes("R72D2_BEFORECHECK_PROMPT") || hits[0].includes("R72D2_BEFORECHECK_ATTACH"),
+            false,
+            "R72-A (d2): prompt stopped during Remote beforeCheck() is excluded from subsequent Local rebuild",
+          );
+          fx.dispose();
         }
       }
     },

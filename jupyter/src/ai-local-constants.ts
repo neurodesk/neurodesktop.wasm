@@ -1,6 +1,7 @@
 export const BROWSER_LOCAL_PROVIDER_ID = "neurodesk-browser-local";
 export const BROWSER_LOCAL_PROVIDER_NAME = "Neurodesk Local (WebGPU/WASM — Zero Egress)";
 const isArr = Array.isArray;
+const isStr = (v: unknown): v is string => typeof v === "string";
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type AnyFn = (...args: any[]) => any;
 const isFn = <T>(v: T): v is [Extract<T, AnyFn>] extends [never] ? T & AnyFn : Extract<T, AnyFn> =>
@@ -1220,7 +1221,7 @@ export function markExplicitManagerProviderOverride(
 ): void {
   if (!manager || typeof manager !== "object") return;
   IMPLICIT_LOCAL_MANAGERS.delete(manager);
-  if (typeof providerId === "string" && providerId.length > 0) {
+  if (isStr(providerId) && providerId.length > 0) {
     EXPLICIT_MANAGER_OVERRIDES.set(manager, providerId);
   } else {
     EXPLICIT_MANAGER_OVERRIDES.delete(manager);
@@ -1237,7 +1238,7 @@ export function markImplicitLocalManagerProvider(
   providerId: string | undefined,
 ): void {
   if (!manager || typeof manager !== "object") return;
-  if (typeof providerId === "string" && providerId.length > 0) {
+  if (isStr(providerId) && providerId.length > 0) {
     if (EXPLICIT_MANAGER_OVERRIDES.has(manager)) return;
     IMPLICIT_LOCAL_MANAGERS.set(manager, providerId);
     LOCAL_CONSENT_BOUND_MANAGERS.add(manager);
@@ -1823,7 +1824,7 @@ function computeProviderDelta(
   const prevById = new Map<string, LocalModelProviderConfigLike>();
   const prevIds: string[] = [];
   for (const p of prev) {
-    if (p && typeof p.id === "string") {
+    if (p && isStr(p.id)) {
       prevById.set(p.id, p);
       prevIds.push(p.id);
     }
@@ -1835,7 +1836,7 @@ function computeProviderDelta(
   const modifiedFields = new Map<string, Map<string, FieldPatch>>();
 
   for (const nextEntry of next) {
-    const id = nextEntry && typeof nextEntry.id === "string" ? nextEntry.id : undefined;
+    const id = nextEntry && isStr(nextEntry.id) ? nextEntry.id : undefined;
     if (id === undefined) {
       added.push(cloneProviderEntry(nextEntry));
       continue;
@@ -1884,7 +1885,7 @@ function applyProviderDelta(
   delta: ProviderDelta,
 ): LocalModelProviderConfigLike[] {
   const out = base
-    .filter((p) => !(p && typeof p.id === "string" && delta.removedIds.has(p.id)))
+    .filter((p) => !(p && isStr(p.id) && delta.removedIds.has(p.id)))
     .map(cloneProviderEntry);
 
   for (const [id, patches] of delta.modifiedFields.entries()) {
@@ -1895,7 +1896,7 @@ function applyProviderDelta(
 
   for (const entry of delta.added) {
     const cloned = cloneProviderEntry(entry);
-    if (cloned && typeof cloned.id === "string" && out.some((p) => p?.id === cloned.id)) {
+    if (cloned && isStr(cloned.id) && out.some((p) => p?.id === cloned.id)) {
       throw new Error(`Refused to persist duplicate Jupyternaut provider ID "${cloned.id}".`);
     }
     out.push(cloned);
@@ -1905,7 +1906,7 @@ function applyProviderDelta(
     const byId = new Map<string, LocalModelProviderConfigLike>();
     const extras: LocalModelProviderConfigLike[] = [];
     for (const p of out) {
-      if (p && typeof p.id === "string" && !byId.has(p.id)) {
+      if (p && isStr(p.id) && !byId.has(p.id)) {
         byId.set(p.id, p);
       } else {
         extras.push(p);
@@ -2077,7 +2078,7 @@ function stripPredecessorProviderDelta(
 ): ProviderDelta {
   const predAddedById = new Map<string, LocalModelProviderConfigLike>();
   for (const entry of predDelta.added) {
-    if (entry && typeof entry.id === "string") {
+    if (entry && isStr(entry.id)) {
       predAddedById.set(entry.id, entry);
     }
   }
@@ -2095,7 +2096,7 @@ function stripPredecessorProviderDelta(
 
   const added: LocalModelProviderConfigLike[] = [];
   for (const entry of delta.added) {
-    if (entry && typeof entry.id === "string" && predAddedById.has(entry.id)) {
+    if (entry && isStr(entry.id) && predAddedById.has(entry.id)) {
       const predEntry = predAddedById.get(entry.id)!;
       if (mode === "failed") {
         if (stableJsonEqual(entry, predEntry)) {
@@ -2150,20 +2151,20 @@ function restoreProvidersInPlace(
   const existingCounts = new Map<string, number>();
   const existingById = new Map<string, LocalModelProviderConfigLike>();
   for (const item of arr) {
-    if (item && typeof item.id === "string") {
+    if (item && isStr(item.id)) {
       existingCounts.set(item.id, (existingCounts.get(item.id) ?? 0) + 1);
       existingById.set(item.id, item);
     }
   }
   const durableCounts = new Map<string, number>();
   for (const entry of durable) {
-    if (entry && typeof entry.id === "string") {
+    if (entry && isStr(entry.id)) {
       durableCounts.set(entry.id, (durableCounts.get(entry.id) ?? 0) + 1);
     }
   }
   const rebuilt = durable.map((entry) => {
     const cloned = cloneProviderEntry(entry);
-    const id = typeof entry?.id === "string" ? entry.id : undefined;
+    const id = isStr(entry?.id) ? entry.id : undefined;
     // Only reuse an existing object in-place when its ID is strictly unique in both arrays;
     // duplicate IDs must restore as independent clones so they never alias each other.
     const existing =
@@ -2385,7 +2386,7 @@ function ensurePluginSettingsController(
   ): void => {
     if (!isArr(list)) return;
     for (const p of list) {
-      if (p && typeof p.id === "string" && p.provider === BROWSER_LOCAL_PROVIDER_ID) {
+      if (p && isStr(p.id) && p.provider === BROWSER_LOCAL_PROVIDER_ID) {
         initialKnownLocalIds.add(p.id);
       }
     }
@@ -2837,7 +2838,7 @@ function ensurePluginSettingsController(
   const initialDefault = settingsModel.config?.[K_DEFAULT];
   if (
     canReload &&
-    typeof initialDefault === "string" &&
+    isStr(initialDefault) &&
     initialDefault.length > 0 &&
     (canStartupProbe ||
       (unverifiedBaselineDefaultProvider !== undefined &&
@@ -2898,11 +2899,11 @@ function ensurePluginSettingsController(
     };
     const targets: string[] = [];
     const curDefault = getModel().config?.[K_DEFAULT];
-    if (typeof curDefault === "string" && curDefault.length > 0 && !isTargetLocal(curDefault)) {
+    if (isStr(curDefault) && curDefault.length > 0 && !isTargetLocal(curDefault)) {
       targets.push(curDefault);
     }
     if (
-      typeof extraTargetId === "string" &&
+      isStr(extraTargetId) &&
       extraTargetId.length > 0 &&
       !targets.includes(extraTargetId) &&
       !isTargetLocal(extraTargetId)
@@ -3001,9 +3002,9 @@ function ensurePluginSettingsController(
       const curRaw = readRawText();
       const curData = readPluginData(curRs);
       const parsedFetched =
-        typeof fetchedRaw === "string" ? parseRawSettingsObject(curRs, fetchedRaw) : undefined;
+        isStr(fetchedRaw) ? parseRawSettingsObject(curRs, fetchedRaw) : undefined;
       const parsedCurRaw =
-        typeof curRaw === "string" ? parseRawSettingsObject(curRs, curRaw) : undefined;
+        isStr(curRaw) ? parseRawSettingsObject(curRs, curRaw) : undefined;
       const curUser =
         curData?.user && typeof curData.user === "object" ? curData.user : undefined;
       const fetchedDef =
@@ -3013,8 +3014,8 @@ function ensurePluginSettingsController(
         parsedFetched !== undefined &&
         parsedCurRaw !== undefined &&
         curUser !== undefined &&
-        typeof fetchedRaw === "string" &&
-        typeof curRaw === "string" &&
+        isStr(fetchedRaw) &&
+        isStr(curRaw) &&
         (fetchedRaw === curRaw || deepJsonEqual(parsedFetched, parsedCurRaw)) &&
         deepJsonEqual(parsedFetched, curUser) &&
         fetchedDef === modelDef &&
@@ -3263,7 +3264,7 @@ function ensurePluginSettingsController(
 
   const readRawText = (): string | undefined => {
     const rs = latestRawSettings;
-    if (typeof rs?.plugin?.raw === "string") return rs.plugin.raw;
+    if (isStr(rs?.plugin?.raw)) return rs.plugin.raw;
     if (pluginId && typeof registry?.plugins?.[pluginId]?.raw === "string") {
       return registry.plugins[pluginId].raw;
     }
@@ -3286,12 +3287,12 @@ function ensurePluginSettingsController(
     lastDurableModelsById.clear();
     const counts = new Map<string, number>();
     for (const p of list) {
-      if (p && typeof p.id === "string") {
+      if (p && isStr(p.id)) {
         counts.set(p.id, (counts.get(p.id) ?? 0) + 1);
       }
     }
     for (const p of list) {
-      if (p && typeof p.id === "string" && counts.get(p.id) === 1) {
+      if (p && isStr(p.id) && counts.get(p.id) === 1) {
         lastDurableModelsById.set(p.id, p.model);
       }
     }
@@ -3497,7 +3498,7 @@ function ensurePluginSettingsController(
       unverifiedBaselineCompleterProvider = undefined;
       unverifiedBaselineUseSameForCompleter = undefined;
       const raw = readRawText();
-      if (typeof raw === "string") {
+      if (isStr(raw)) {
         lastDurableRaw = raw;
       }
       const nextDurableProviders = sourceProviders.map(cloneProviderEntry);
@@ -3598,7 +3599,7 @@ function ensurePluginSettingsController(
     unverifiedBaselineCompleterProvider = undefined;
     unverifiedBaselineUseSameForCompleter = undefined;
     const raw = readRawText();
-    if (typeof raw === "string") {
+    if (isStr(raw)) {
       lastDurableRaw = raw;
     }
     const captureAll = !updatedKey || updatedKey === K_UPLOAD;
@@ -3796,7 +3797,7 @@ function ensurePluginSettingsController(
             ? (parsed.providers as ReadonlyArray<LocalModelProviderConfigLike>)
             : [];
           for (const p of durProviders) {
-            if (p && typeof p.id === "string" && p.provider === BROWSER_LOCAL_PROVIDER_ID) {
+            if (p && isStr(p.id) && p.provider === BROWSER_LOCAL_PROVIDER_ID) {
               knownLocalIds.add(p.id);
             }
           }
@@ -3821,7 +3822,7 @@ function ensurePluginSettingsController(
             ),
           );
           const curRaw = readRawText();
-          const parsedCurRaw = typeof curRaw === "string" ? parseRawSettingsObject(curRs, curRaw) : undefined;
+          const parsedCurRaw = isStr(curRaw) ? parseRawSettingsObject(curRs, curRaw) : undefined;
           const curData = readPluginData(curRs);
           const curUser =
             curData?.user && typeof curData.user === "object" ? curData.user : undefined;
@@ -3931,7 +3932,7 @@ function ensurePluginSettingsController(
             !hadRawMismatchAtWatch &&
             Boolean(pluginDataBeforeSettle) &&
             !forceTransformResultData.has(pluginDataBeforeSettle!) &&
-            typeof rawBeforeSettle === "string" &&
+            isStr(rawBeforeSettle) &&
             readRawText() === rawBeforeSettle;
           const newDataVerified =
             Boolean(currentData) &&
@@ -4196,7 +4197,7 @@ function ensurePluginSettingsController(
     // constructed with `activeProvider: value` during it is an explicit per-chat override.
     if (
       key === K_DEFAULT &&
-      typeof value === "string" &&
+      isStr(value) &&
       value.length > 0 &&
       getModel().config?.[K_DEFAULT] === value
     ) {
@@ -4264,7 +4265,7 @@ function ensurePluginSettingsController(
         // Guard against persisting a dangling default/completer provider ID whose creation failed.
         if (
           (key === K_DEFAULT || key === K_COMPLETER) &&
-          typeof submittedValue === "string" &&
+          isStr(submittedValue) &&
           submittedValue.length > 0 &&
           hasVerified() &&
           !lastDurableProviders.some((p) => p?.id === submittedValue)
@@ -4331,7 +4332,7 @@ function ensurePluginSettingsController(
         // selecting a provider that was concurrently converted to a remote provider before return.
         if (
           key === K_DEFAULT &&
-          typeof submittedValue === "string" &&
+          isStr(submittedValue) &&
           submittedValue.length > 0 &&
           hasVerified()
         ) {
@@ -4671,11 +4672,11 @@ function ensurePluginSettingsController(
             if (
               (anyUseSameFalse &&
                 candidateCompleters.some(
-                  (id) => typeof id === "string" && id.length > 0 && !effList.some((p) => p?.id === id),
+                  (id) => isStr(id) && id.length > 0 && !effList.some((p) => p?.id === id),
                 )) ||
               (anyUseSameTrue &&
                 candidateDefaults.some(
-                  (id) => typeof id === "string" && id.length > 0 && !effList.some((p) => p?.id === id),
+                  (id) => isStr(id) && id.length > 0 && !effList.some((p) => p?.id === id),
                 ))
             ) {
               uncertainLocalCompletionLock = true;
@@ -4742,7 +4743,7 @@ function ensurePluginSettingsController(
           if (myDirectOp) {
             myDirectOp.status = "failed";
           }
-          if (hasVerified() && typeof lastDurableRaw === "string") {
+          if (hasVerified() && isStr(lastDurableRaw)) {
             try {
               writeRawText(lastDurableRaw);
             } catch {
@@ -5170,7 +5171,7 @@ function ensurePluginSettingsController(
             : isArr(loadedData?.user?.providers)
               ? (loadedData.user.providers as ReadonlyArray<LocalModelProviderConfigLike>)
               : undefined;
-          if (typeof loadedDefault === "string" && loadedDefault.length > 0) {
+          if (isStr(loadedDefault) && loadedDefault.length > 0) {
             trackStaleDefaultDuringRecovery(loadedDefault, loadedProviders);
           }
           if (
@@ -5443,7 +5444,7 @@ function ensurePluginSettingsController(
                 ? lastDurableDefaultProvider
                 : unverifiedBaselineDefaultProvider;
               if (
-                typeof ftDefault === "string" &&
+                isStr(ftDefault) &&
                 ftDefault.length > 0 &&
                 ftDefault !== durableRef
               ) {
@@ -5586,7 +5587,7 @@ function ensurePluginSettingsController(
           ) {
             // Lightweight mock without `registry.reload`: restore composite & config from our last
             // durable checkpoint before taking any new mutations.
-            if (typeof lastDurableRaw === "string") {
+            if (isStr(lastDurableRaw)) {
               try {
                 writeRawText(lastDurableRaw);
               } catch {}
@@ -5644,7 +5645,7 @@ function ensurePluginSettingsController(
     latestSettingsModel = model;
     latestRawSettings = model._settings as ObservableRawSettings | null | undefined;
     await controller.enqueue(async () => {
-      if (hasVerified() && typeof lastDurableRaw === "string") {
+      if (hasVerified() && isStr(lastDurableRaw)) {
         try {
           writeRawText(lastDurableRaw);
         } catch {}
@@ -5991,13 +5992,13 @@ export function isBrowserLocalActiveInSettings(
     const effectiveId = mgr.activeProvider || activeId;
     const effectiveProvider = findUniqueProviderById(list, effectiveId);
     if (!effectiveProvider || effectiveProvider.provider !== BROWSER_LOCAL_PROVIDER_ID) return false;
-    const expectedModel = typeof effectiveProvider.model === "string" && effectiveProvider.model.length > 0
+    const expectedModel = isStr(effectiveProvider.model) && effectiveProvider.model.length > 0
       ? effectiveProvider.model
       : undefined;
     const matchesModel = (m: unknown): boolean => {
       if (!isBrowserLocalLanguageModel(m)) return false;
       const mid = (m as { modelId?: unknown }).modelId;
-      if (expectedModel && typeof mid === "string" && mid.length > 0 && mid !== expectedModel) {
+      if (expectedModel && isStr(mid) && mid.length > 0 && mid !== expectedModel) {
         return false;
       }
       return true;
@@ -6025,7 +6026,7 @@ export function getActiveBrowserLocalModelFromSettings(
   const list = getSettingsProviders(settingsModel);
   const entry = findUniqueProviderById(list, activeId);
   if (!entry || entry.provider !== BROWSER_LOCAL_PROVIDER_ID) return null;
-  return typeof entry.model === "string" && entry.model.length > 0 ? entry.model : null;
+  return isStr(entry.model) && entry.model.length > 0 ? entry.model : null;
 }
 
 /**
@@ -6124,7 +6125,7 @@ export async function activateBrowserLocalInSettings(
     const list = getSettingsProviders(settingsModel);
     const localProviders = list.filter(
       (p): p is LocalModelProviderConfigLike & { id: string } =>
-        Boolean(p && p.provider === BROWSER_LOCAL_PROVIDER_ID && typeof p.id === "string" && p.id.length > 0),
+        Boolean(p && p.provider === BROWSER_LOCAL_PROVIDER_ID && isStr(p.id) && p.id.length > 0),
     );
 
     let action: ActivateBrowserLocalResult["action"];
@@ -6316,7 +6317,7 @@ export async function activateBrowserLocalInSettings(
     const isLocalModelMatchingRequested = (model: unknown): boolean => {
       if (!isBrowserLocalLanguageModel(model)) return false;
       const modelIdProp = (model as { modelId?: unknown }).modelId;
-      if (typeof modelIdProp === "string" && modelIdProp.length > 0 && modelIdProp !== clean) {
+      if (isStr(modelIdProp) && modelIdProp.length > 0 && modelIdProp !== clean) {
         return false;
       }
       return true;
