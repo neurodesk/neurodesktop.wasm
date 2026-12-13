@@ -21,7 +21,7 @@ const isLocalBound = isManagerLocalConsentBound;
 const setLocalBound = setManagerLocalConsentBound;
 const isLocalModelFn = isBrowserLocalLanguageModel;
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
-const isFn = <T>(v: T): v is Extract<T, (...args: any[]) => any> => typeof v === "function";
+const isFn = <T>(v: T): v is Extract<T, (...args: any[]) => any> => Boolean(v && typeof v === "function");
 const isStr = (v: unknown): v is string => typeof v === "string";
 const isNonEmptyStr = (v: unknown): v is string => typeof v === "string" && v.length > 0;
 const isObj = <T>(v: T): v is Extract<NonNullable<T>, object> => Boolean(v && typeof v === "object");
@@ -67,6 +67,7 @@ export interface GuardableAgentManager {
     emit?: (event: { type: string; data?: unknown }) => void;
   } | null;
   _createModel?: () => Promise<unknown>;
+  _prepareAgentConfig?: (...args: unknown[]) => Promise<void>;
   _buildRuntimeTools?: (options: {
     providerInfo?: { id?: string } | null;
     customSettings?: unknown;
@@ -151,24 +152,24 @@ export interface GuardablePersonaRegistry {
 
 interface LocalTurnGuardContext {
   readonly body: string;
-  readonly startedLocal: boolean;
-  readonly intendedRemoteProviderId?: string;
-  touchedLocal: boolean;
-  generationStarted: boolean;
-  generationBlocked: boolean;
-  usedProxy: boolean;
-  readonly onGenerationStart?: () => void;
-  readonly onGenerationEnd?: () => void;
+  readonly local: boolean;
+  readonly remoteKey?: string;
+  touched: boolean;
+  started: boolean;
+  blocked: boolean;
+  proxied: boolean;
+  readonly onStart?: () => void;
+  readonly onEnd?: () => void;
 }
 
 interface ManagerPrivacyBridge {
-  markLocalTainted: () => void;
-  runSyncTrustedRemoteHistory: <T>(fn: () => T) => T;
-  commitTrustedRemoteHistory: (messages: unknown[]) => void;
-  registerImplicitTurnCandidates: (getCandidates: () => readonly LocalTurnGuardContext[]) => void;
-  generateResponseForTurn: (turn: LocalTurnGuardContext, message: unknown) => Promise<unknown>;
-  hasEventOriginTracking: () => boolean;
-  getEventOrigin: (eventKey: string) => boolean | undefined;
+  taint: () => void;
+  runTrusted: <T>(fn: () => T) => T;
+  commitTrusted: (messages: unknown[]) => void;
+  addTurnPool: (getCandidates: () => readonly LocalTurnGuardContext[]) => void;
+  genForTurn: (turn: LocalTurnGuardContext, message: unknown) => Promise<unknown>;
+  tracksEvents: () => boolean;
+  eventOrigin: (eventKey: string) => boolean | undefined;
 }
 
 const guardedAgentManagers = new WeakSet<object>();
@@ -199,25 +200,25 @@ function messageMatchesTurnBody(message: unknown, body: string): boolean {
 function makeAmbiguousImplicitTurnGuard(
   matchingCandidates: readonly LocalTurnGuardContext[],
 ): LocalTurnGuardContext {
-  const anyLocal = matchingCandidates.some((t) => t.startedLocal);
+  const anyLocal = matchingCandidates.some((t) => t.local);
   let touched = false;
   return {
     body: "",
-    startedLocal: anyLocal,
-    get touchedLocal() {
+    local: anyLocal,
+    get touched() {
       return touched;
     },
-    set touchedLocal(value: boolean) {
+    set touched(value: boolean) {
       touched = value;
       if (value) {
         for (const c of matchingCandidates) {
-          c.touchedLocal = true;
+          c.touched = true;
         }
       }
     },
-    generationStarted: false,
-    generationBlocked: false,
-    usedProxy: false,
+    started: false,
+    blocked: false,
+    proxied: false,
   };
 }
 
@@ -228,7 +229,7 @@ function resolveImplicitTurnFromPools(
   const allCandidates: LocalTurnGuardContext[] = [];
   for (const getPool of pools) {
     for (const t of getPool()) {
-      if (!t.usedProxy && !t.generationStarted) {
+      if (!t.proxied && !t.started) {
         allCandidates.push(t);
       }
     }
@@ -262,31 +263,68 @@ const recordManagerLocalProviderId = (mgr: object, id: unknown): void => {
 
 
 interface AgentBuildSnapshot {
-  configId: string | undefined;
-  providerId: string | undefined;
+  key: string | undefined;
+  pid: string | undefined;
   model: unknown;
-  isLocalModel: boolean;
-  modelProviderMismatch: boolean;
+  local: boolean;
+  mismatch: boolean;
   tools: Record<string, unknown>;
 }
 
+interface ActiveGeneration {
+  readonly message: unknown;
+  readonly turn?: LocalTurnGuardContext;
+  readonly local: boolean;
+  readonly remoteKey?: string;
+  readonly histLen: number;
+  streamed: boolean;
+  blocked: boolean;
+}
+
+const agentConfigEndpointKeys = new WeakMap<object, string>();
+
 interface ApprovalBinding {
-  toolCallId?: string;
-  toolName: string;
-  toolImpl: unknown;
-  providerId: string | undefined;
-  isLocalModel: boolean;
+  callId?: string;
+  name: string;
+  impl: unknown;
+  pid: string | undefined;
+  local: boolean;
 }
 
 const isRemoteSnapshot = (s: AgentBuildSnapshot): boolean =>
-  Boolean(s.providerId && s.providerId !== LOCAL_ID) ||
-  (s.model !== undefined && !s.isLocalModel);
+  Boolean(s.pid && s.pid !== LOCAL_ID) ||
+  (s.model !== undefined && !s.local);
 
 const getLiveProviderCfg = (
   mgr: GuardableAgentManager | null | undefined,
   id: unknown = mgr?.activeProvider,
 ): { id?: string; provider?: string } | null | undefined =>
   isNonEmptyStr(id) ? mgr?._settingsModel?.getProvider?.(id) : undefined;
+
+const getRemoteEndpointKey = (
+  mgr: GuardableAgentManager | null | undefined,
+  id: unknown = mgr?.activeProvider,
+): string | undefined => {
+  const cfg = getLiveProviderCfg(mgr, id) as
+    | {
+        id?: string;
+        provider?: string;
+        model?: string;
+        baseURL?: string;
+        baseUrl?: string;
+        customSettings?: unknown;
+      }
+    | null
+    | undefined;
+  if (!cfg || !isNonEmptyStr(id) || cfg.provider === LOCAL_ID) return undefined;
+  return JSON.stringify([
+    id,
+    cfg.provider ?? "",
+    cfg.model ?? "",
+    cfg.baseURL ?? cfg.baseUrl ?? "",
+    cfg.customSettings ?? null,
+  ]);
+};
 
 const REMOTE_OPT_IN_MSG = "Neurodesk Local chat requires explicit Remote opt-in.";
 const APPROVAL_CHANGED_MSG = "Tool implementation or provider changed while approval was pending.";
@@ -332,21 +370,27 @@ export function installZeroEgressAgentManagerGuard(
   const origSetHistory = manager.setHistory;
   const origTextResponse = manager.textResponse;
   const origCreateModel = manager._createModel;
+  const origPrepareAgentConfig = manager._prepareAgentConfig;
 
   let turnDepth = 0;
   let activeTurnStartedLocal = false;
-  let activeTurnIntendedRemoteId: string | undefined;
   let activeTurnAbortedForProviderSwitch = false;
   let localHistoryTainted = false;
   let trustedRemoteHistoryDepth = 0;
-  const trackPreparedConfigId = isFn(origSetActiveProvider) && isFn(origCreateModel);
-  let lastPreparedConfigId: string | undefined =
-    trackPreparedConfigId && manager._agent && isNonEmptyStr(manager.activeProvider)
-      ? manager.activeProvider
-      : undefined;
+  if (
+    isFn(origSetActiveProvider) &&
+    isFn(origPrepareAgentConfig) &&
+    manager._agent &&
+    manager._agentConfig &&
+    manager._agentConfig.providerInfo?.id !== LOCAL_ID
+  ) {
+    const initKey = getRemoteEndpointKey(manager);
+    if (initKey) agentConfigEndpointKeys.set(manager._agentConfig, initKey);
+  }
   let pendingExplicitTurn: LocalTurnGuardContext | undefined;
   const implicitTurnCandidatePools: Array<() => readonly LocalTurnGuardContext[]> = [];
   const activeGenerateTurns: LocalTurnGuardContext[] = [];
+  const activeGenerations: ActiveGeneration[] = [];
   let liveLocalStreams = 0;
   let lastYieldedStreamIsLocal: boolean | undefined = undefined;
   const eventOrigins = new Map<string, boolean>();
@@ -366,20 +410,20 @@ export function installZeroEgressAgentManagerGuard(
   const toolCallBindings = new Map<string, ApprovalBinding>();
 
   const captureCurrentSnapshot = (): AgentBuildSnapshot => {
-    const providerId = manager._agentConfig?.providerInfo?.id;
+    const pid = manager._agentConfig?.providerInfo?.id;
     const model = manager._agentConfig?.model;
-    const providerClaimsLocal = providerId === LOCAL_ID;
+    const providerClaimsLocal = pid === LOCAL_ID;
     const isBrandedLocal = model !== undefined ? isLocalModelFn(model) : false;
     // Reject mismatches in BOTH directions (remote model labeled local OR local model labeled remote).
-    const modelProviderMismatch = model !== undefined && providerClaimsLocal !== isBrandedLocal;
-    const isLocalModel =
+    const mismatch = model !== undefined && providerClaimsLocal !== isBrandedLocal;
+    const local =
       model !== undefined ? isBrandedLocal && providerClaimsLocal : providerClaimsLocal;
     return {
-      configId: lastPreparedConfigId,
-      providerId,
+      key: manager._agentConfig ? agentConfigEndpointKeys.get(manager._agentConfig) : undefined,
+      pid,
       model,
-      isLocalModel,
-      modelProviderMismatch,
+      local,
+      mismatch,
       tools: { ...(manager._agentConfig?.tools ?? {}) },
     };
   };
@@ -437,15 +481,15 @@ export function installZeroEgressAgentManagerGuard(
 
   const isCurrentAgentStrictlyLocal = (): boolean => {
     const snap = captureCurrentSnapshot();
-    return snap.isLocalModel && !snap.modelProviderMismatch;
+    return snap.local && !snap.mismatch;
   };
 
   const matchesSnapshot = (binding: ApprovalBinding, snapshot: AgentBuildSnapshot): boolean => {
-    if (snapshot.modelProviderMismatch) return false;
-    if (snapshot.providerId !== binding.providerId) return false;
-    if (snapshot.isLocalModel !== binding.isLocalModel) return false;
-    const toolImpl = snapshot.tools[binding.toolName];
-    return binding.toolImpl !== undefined && toolImpl === binding.toolImpl;
+    if (snapshot.mismatch) return false;
+    if (snapshot.pid !== binding.pid) return false;
+    if (snapshot.local !== binding.local) return false;
+    const toolImpl = snapshot.tools[binding.name];
+    return binding.impl !== undefined && toolImpl === binding.impl;
   };
 
   const matchesCurrentImplementation = (binding: ApprovalBinding): boolean =>
@@ -456,7 +500,6 @@ export function installZeroEgressAgentManagerGuard(
     approvalIdBindings.clear();
     toolCallBindings.clear();
     activeTurnStartedLocal = false;
-    activeTurnIntendedRemoteId = undefined;
     activeTurnAbortedForProviderSwitch = false;
   };
 
@@ -468,13 +511,14 @@ export function installZeroEgressAgentManagerGuard(
     }
   };
 
+  const isRemoteOnlyEntry = (m: unknown): boolean =>
+    isObj(m) && remoteOriginMessages.has(m) && !localOriginMessages.has(m);
+
   // Directly filters `_history` WITHOUT calling `setHistory()` (which calls `stopStreaming()`
   // and would abort an active remote controller!), keeping post-switch remote messages intact.
   const stripLocalHistoryInPlace = (): void => {
     if (!localHistoryTainted || !isArr(manager._history)) return;
-    manager._history = manager._history.filter(
-      (m) => isObj(m) && remoteOriginMessages.has(m) && !localOriginMessages.has(m),
-    );
+    manager._history = manager._history.filter(isRemoteOnlyEntry);
   };
 
   const tagHistoryEntries = (asLocal: boolean): void => {
@@ -511,15 +555,14 @@ export function installZeroEgressAgentManagerGuard(
         (lastYieldedStreamIsLocal !== undefined
           ? lastYieldedStreamIsLocal
           : activeTurnStartedLocal ||
-            activeGenerateTurns.some((t) => t.startedLocal || t.touchedLocal) ||
+            activeGenerateTurns.some((t) => t.local || t.touched) ||
             isCurrentAgentStrictlyLocal());
       const data = event?.data as { messageId?: unknown; callId?: unknown } | undefined;
-      if (event?.type === "message_start" && isStr(data?.messageId) && data.messageId) {
+      if (event?.type === "message_start" && isNonEmptyStr(data?.messageId)) {
         recordEventOrigin(`msg:${data.messageId}`, originIsLocal);
       } else if (
         (event?.type === "tool_call_start" || event?.type === "tool_call_complete") &&
-        isStr(data?.callId) &&
-        data.callId
+        isNonEmptyStr(data?.callId)
       ) {
         recordEventOrigin(`tool:${data.callId}`, originIsLocal);
       }
@@ -535,11 +578,11 @@ export function installZeroEgressAgentManagerGuard(
   };
 
   managerPrivacyBridges.set(manager, {
-    markLocalTainted: () => {
+    taint: () => {
       localHistoryTainted = true;
       tagHistoryEntries(true);
     },
-    runSyncTrustedRemoteHistory: <T>(fn: () => T): T => {
+    runTrusted: <T>(fn: () => T): T => {
       trustedRemoteHistoryDepth += 1;
       try {
         return fn();
@@ -547,17 +590,17 @@ export function installZeroEgressAgentManagerGuard(
         trustedRemoteHistoryDepth -= 1;
       }
     },
-    commitTrustedRemoteHistory: (messages: unknown[]): void => {
+    commitTrusted: (messages: unknown[]): void => {
       if (!isFn(origSetHistory)) return;
       origSetHistory.call(manager, messages);
       tagRemoteHistory(manager._history);
     },
-    registerImplicitTurnCandidates: (getCandidates) => {
+    addTurnPool: (getCandidates) => {
       if (!implicitTurnCandidatePools.includes(getCandidates)) {
         implicitTurnCandidatePools.push(getCandidates);
       }
     },
-    generateResponseForTurn: async (turn, message) => {
+    genForTurn: async (turn, message) => {
       const prev = pendingExplicitTurn;
       pendingExplicitTurn = turn;
       try {
@@ -568,8 +611,8 @@ export function installZeroEgressAgentManagerGuard(
         }
       }
     },
-    hasEventOriginTracking: () => eventOriginTrackingActive,
-    getEventOrigin: (eventKey: string) => eventOrigins.get(eventKey),
+    tracksEvents: () => eventOriginTrackingActive,
+    eventOrigin: (eventKey: string) => eventOrigins.get(eventKey),
   });
 
   const wrapAgentStreamForApprovalBinding = (): void => {
@@ -586,60 +629,66 @@ export function installZeroEgressAgentManagerGuard(
     ) {
       // Never stream through a mismatched model/provider pairing or a Local-bound chat dispatched remotely.
       if (
-        agentSnapshot.modelProviderMismatch ||
-        (!agentSnapshot.isLocalModel && isLocalBoundDispatchedRemotely(manager, agentSnapshot, true))
+        agentSnapshot.mismatch ||
+        (!agentSnapshot.local && isLocalBoundDispatchedRemotely(manager, agentSnapshot, true))
       ) {
         throw makeAbortError();
       }
-      if (turnDepth > 0 && !activeTurnStartedLocal && agentSnapshot.isLocalModel) {
+      if (turnDepth > 0 && !activeTurnStartedLocal && agentSnapshot.local) {
         activeTurnStartedLocal = true;
       }
-      if (agentSnapshot.isLocalModel) {
+      if (agentSnapshot.local) {
         localHistoryTainted = true;
         bindLocalConsentIfAllowed(manager);
         for (const t of activeGenerateTurns) {
-          t.touchedLocal = true;
+          t.touched = true;
         }
       }
       if (
         activeTurnAbortedForProviderSwitch ||
-        ((activeTurnStartedLocal || activeGenerateTurns.some((t) => t.startedLocal)) && !agentSnapshot.isLocalModel)
+        ((activeTurnStartedLocal || activeGenerateTurns.some((t) => t.local)) && !agentSnapshot.local)
       ) {
         throw makeAbortError();
       }
-      // Revalidate the intended Remote provider against the actual built agent BEFORE streaming so
-      // a Remote-to-Remote switch during `initializeAgent()` (when `_agent === null`) never sends
-      // prompt R to endpoint S (Codex R56 P1 #2).
-      if (!agentSnapshot.isLocalModel) {
-        let matchedTurn: LocalTurnGuardContext | undefined;
-        if (activeGenerateTurns.length > 0 && isArr(args?.messages)) {
-          for (let i = args.messages.length - 1; i >= 0; i--) {
-            const m = args.messages[i] as { role?: unknown; content?: unknown } | undefined;
-            if (isObj(m) && m.role === "user") {
-              matchedTurn = activeGenerateTurns.find((t) => messageMatchesTurnBody(m.content, t.body));
-              break;
-            }
+      // Bind stream dispatch to the individual generation(s) via exact processed message identity
+      // (including attachments), validate intended Remote endpoint key against BOTH the committed
+      // `_agentConfig` snapshot and live settings, fail closed on ambiguous concurrent ownership,
+      // and surface an error event before aborting (Codex R56 P1 #2, R57 P1 #1/#4, P2 #5 & Opus R57 P2-2).
+      let matchedGens: ActiveGeneration[] = [];
+      if (activeGenerations.length > 0 && isArr(args?.messages)) {
+        for (let i = args.messages.length - 1; i >= 0; i--) {
+          const m = args.messages[i] as { role?: unknown; content?: unknown } | undefined;
+          if (isObj(m) && m.role === "user") {
+            matchedGens = activeGenerations.filter(
+              (g) => g.message === m.content || (g.turn && messageMatchesTurnBody(m.content, g.turn.body)),
+            );
+            break;
           }
         }
-        const intendedRemoteId =
-          matchedTurn?.intendedRemoteProviderId ??
-          (activeGenerateTurns.length === 1
-            ? activeGenerateTurns[0].intendedRemoteProviderId
-            : activeGenerateTurns.length === 0
-              ? activeTurnIntendedRemoteId
-              : undefined);
-        if (
-          intendedRemoteId &&
-          ((agentSnapshot.configId && agentSnapshot.configId !== intendedRemoteId) ||
-            (isNonEmptyStr(manager.activeProvider) && manager.activeProvider !== intendedRemoteId))
-        ) {
-          if (matchedTurn) {
-            matchedTurn.generationBlocked = true;
-          } else if (activeGenerateTurns.length === 1) {
-            activeGenerateTurns[0].generationBlocked = true;
+      }
+      if (matchedGens.length === 0 && activeGenerations.length === 1) {
+        matchedGens = [activeGenerations[0]];
+      }
+      if (!agentSnapshot.local && activeGenerations.length > 0) {
+        const liveKey = getRemoteEndpointKey(manager);
+        const candidates = matchedGens.length > 0 ? matchedGens : activeGenerations;
+        const mismatched = candidates.filter(
+          (g) =>
+            Boolean(g.remoteKey) &&
+            ((agentSnapshot.key !== undefined && agentSnapshot.key !== g.remoteKey) ||
+              (liveKey !== undefined && liveKey !== g.remoteKey)),
+        );
+        if (mismatched.length > 0) {
+          for (const g of mismatched) {
+            g.blocked = true;
+            if (g.turn) g.turn.blocked = true;
           }
+          emitAgentError(manager, PROVIDER_SWITCHED_MSG);
           throw makeAbortError();
         }
+      }
+      for (const g of matchedGens) {
+        g.streamed = true;
       }
 
       let callArgs = args;
@@ -647,7 +696,7 @@ export function installZeroEgressAgentManagerGuard(
         let messages = args.messages;
 
         // Strip any local-origin messages from remote streams without calling setHistory/stopStreaming.
-        if (localHistoryTainted && !agentSnapshot.isLocalModel) {
+        if (localHistoryTainted && !agentSnapshot.local) {
           const filtered = messages.filter(
             (m) => !(isObj(m) && localOriginMessages.has(m)),
           );
@@ -710,8 +759,8 @@ export function installZeroEgressAgentManagerGuard(
               // the live stream binding AND an exact snapshot match.
               const toolCallMatches =
                 linkedTcId !== undefined &&
-                binding?.toolCallId !== undefined &&
-                binding.toolCallId === linkedTcId;
+                binding?.callId !== undefined &&
+                binding.callId === linkedTcId;
               if (!binding || !matchesSnapshot(binding, agentSnapshot) || !toolCallMatches) {
                 contentChanged = true;
                 return { ...p, approved: false };
@@ -744,7 +793,7 @@ export function installZeroEgressAgentManagerGuard(
           const rawIterable = rawStream as AsyncIterable<unknown>;
           const interceptedIterable: AsyncIterable<unknown> = {
             async *[Symbol.asyncIterator]() {
-              if (agentSnapshot.isLocalModel) {
+              if (agentSnapshot.local) {
                 liveLocalStreams += 1;
               }
               try {
@@ -762,11 +811,11 @@ export function installZeroEgressAgentManagerGuard(
                       const approvalId = p.approvalId;
                       if (isStr(toolName)) {
                         const binding: ApprovalBinding = {
-                          toolCallId,
-                          toolName,
-                          toolImpl: agentSnapshot.tools[toolName],
-                          providerId: agentSnapshot.providerId,
-                          isLocalModel: agentSnapshot.isLocalModel,
+                          callId: toolCallId,
+                          name: toolName,
+                          impl: agentSnapshot.tools[toolName],
+                          pid: agentSnapshot.pid,
+                          local: agentSnapshot.local,
                         };
                         if (isStr(approvalId)) {
                           approvalIdBindings.set(approvalId, binding);
@@ -781,20 +830,20 @@ export function installZeroEgressAgentManagerGuard(
                     ) {
                       toolCallBindings.delete(p.toolCallId);
                       for (const [aid, b] of approvalIdBindings.entries()) {
-                        if (b.toolCallId === p.toolCallId) {
+                        if (b.callId === p.toolCallId) {
                           approvalIdBindings.delete(aid);
                         }
                       }
                     }
                   }
-                  lastYieldedStreamIsLocal = agentSnapshot.isLocalModel;
+                  lastYieldedStreamIsLocal = agentSnapshot.local;
                   yield part;
                 }
               } finally {
-                if (agentSnapshot.isLocalModel) {
+                if (agentSnapshot.local) {
                   liveLocalStreams = Math.max(0, liveLocalStreams - 1);
                 }
-                if (lastYieldedStreamIsLocal === agentSnapshot.isLocalModel) {
+                if (lastYieldedStreamIsLocal === agentSnapshot.local) {
                   lastYieldedStreamIsLocal = undefined;
                 }
               }
@@ -817,10 +866,7 @@ export function installZeroEgressAgentManagerGuard(
         return res;
       }
       if (localHistoryTainted && !isCurrentAgentStrictlyLocal()) {
-        const remoteOnly = messages.filter(
-          (m) => isObj(m) && remoteOriginMessages.has(m) && !localOriginMessages.has(m),
-        );
-        const res = origSetHistory.call(this, remoteOnly);
+        const res = origSetHistory.call(this, messages.filter(isRemoteOnlyEntry));
         tagRemoteHistory(this._history);
         return res;
       }
@@ -828,13 +874,7 @@ export function installZeroEgressAgentManagerGuard(
       const res = origSetHistory.call(this, messages);
       if (isLocal) {
         localHistoryTainted = true;
-        if (isArr(this._history)) {
-          for (const m of this._history) {
-            if (isObj(m) && !remoteOriginMessages.has(m)) {
-              localOriginMessages.add(m);
-            }
-          }
-        }
+        tagHistoryEntries(true);
       }
       return res;
     };
@@ -852,36 +892,22 @@ export function installZeroEgressAgentManagerGuard(
       }
       const wasBlockedLocal = isLocalBoundDispatchedRemotely(this);
       markExplicitManagerProviderOverride(this, provider);
-      const effectiveTargetId =
-        isNonEmptyStr(provider)
-          ? provider
-          : this._settingsModel?.config?.defaultProvider;
+      const hasProvider = isNonEmptyStr(provider);
+      const effectiveTargetId = hasProvider ? provider : this._settingsModel?.config?.defaultProvider;
       const selectedCfg = getLiveProviderCfg(this, effectiveTargetId);
       let enteredExplicitRemote = false;
-      if (selectedCfg && selectedCfg.provider === LOCAL_ID) {
+      if (selectedCfg?.provider === LOCAL_ID) {
         // Explicit Local selection (or `setActiveProvider("")` resolving to Local default)
         // binds Local-only consent (Codex R50 P0-1, R52 P0-4 & Opus R50 P2).
         setLocalBound(this, true);
         recordManagerLocalProviderId(this, effectiveTargetId);
       } else if (
-        isStr(provider) &&
-        provider.length > 0 &&
-        selectedCfg &&
-        selectedCfg.provider !== LOCAL_ID
+        hasProvider &&
+        ((selectedCfg && selectedCfg.provider !== LOCAL_ID) ||
+          (!selectedCfg && !isFn(this._settingsModel?.getProvider)))
       ) {
-        // Explicit selection of a currently-Remote provider grants Remote consent for this switch.
-        enteredExplicitRemote = true;
-        pendingExplicitRemoteSwitches += 1;
-        setLocalBound(this, false);
-      } else if (
-        !selectedCfg &&
-        !isFn(this._settingsModel?.getProvider) &&
-        isStr(provider) &&
-        provider.length > 0
-      ) {
-        // Minimal stub manager without `getProvider()`: treat explicit non-empty selection as opt-in.
-        // When real `getProvider()` exists and returns undefined (deleted/unresolved ID), preserve
-        // Local consent so later restoring that ID as Remote cannot bypass consent (Codex R51 P0-2).
+        // Explicit selection of a currently-Remote provider (or minimal stub without `getProvider()`)
+        // grants Remote consent for this switch; unresolved real IDs preserve Local consent (Codex R51 P0-2).
         enteredExplicitRemote = true;
         pendingExplicitRemoteSwitches += 1;
         setLocalBound(this, false);
@@ -921,12 +947,25 @@ export function installZeroEgressAgentManagerGuard(
       if (isLocalBoundDispatchedRemotely(this)) {
         throw new Error(`Blocked remote model creation: ${REMOTE_OPT_IN_MSG}`);
       }
-      const createdForId = this.activeProvider;
-      const model = await origCreateModel.call(this);
-      if (trackPreparedConfigId) {
-        lastPreparedConfigId = isNonEmptyStr(createdForId) ? createdForId : undefined;
+      return await origCreateModel.call(this);
+    };
+  }
+
+  if (isFn(origPrepareAgentConfig)) {
+    manager._prepareAgentConfig = async function guardedPrepareAgentConfig(
+      this: GuardableAgentManager,
+      ...args: unknown[]
+    ) {
+      const beforeCfg = this._agentConfig;
+      const prepKey = getRemoteEndpointKey(this);
+      const res = await origPrepareAgentConfig.apply(this, args);
+      // Bind endpoint identity strictly to the NEW `_agentConfig` actually committed so `textResponse()`
+      // and failures between `_createModel()` and `_agentConfig = ...` never corrupt identity
+      // (Codex R57 P1 #3 & Opus R57 P2-1).
+      if (this._agentConfig && this._agentConfig !== beforeCfg && prepKey) {
+        agentConfigEndpointKeys.set(this._agentConfig, prepKey);
       }
-      return model;
+      return res;
     };
   }
 
@@ -937,7 +976,7 @@ export function installZeroEgressAgentManagerGuard(
       messages: Array<{ role: string; content: unknown }>,
     ): Promise<string> {
       const snap = captureCurrentSnapshot();
-      if (snap.modelProviderMismatch) {
+      if (snap.mismatch) {
         throw makeAbortError();
       }
       // Check BOTH cached `_agentConfig` AND live `activeProvider` (which `_createModel()` actually uses).
@@ -945,9 +984,9 @@ export function installZeroEgressAgentManagerGuard(
       const liveIsLocal =
         liveProviderCfg !== undefined
           ? liveProviderCfg?.provider === LOCAL_ID
-          : snap.isLocalModel;
+          : snap.local;
       if (
-        (localHistoryTainted && (!snap.isLocalModel || !liveIsLocal)) ||
+        (localHistoryTainted && (!snap.local || !liveIsLocal)) ||
         isLocalBoundDispatchedRemotely(this, snap)
       ) {
         return "";
@@ -1021,58 +1060,65 @@ export function installZeroEgressAgentManagerGuard(
         this._agent !== null && (Boolean(this._agent) || this._settingsModel?.getProvider === undefined);
       const recoveringLocalWithoutAgent =
         !hasLiveAgent && liveEntryCfg?.provider === LOCAL_ID;
-      const entryStrictlyLocal = hasLiveAgent ? entrySnap.isLocalModel : recoveringLocalWithoutAgent;
+      const entryStrictlyLocal = hasLiveAgent ? entrySnap.local : recoveringLocalWithoutAgent;
       const entryClaimsLocal = hasLiveAgent
-        ? entrySnap.isLocalModel || entrySnap.providerId === LOCAL_ID
+        ? entrySnap.local || entrySnap.pid === LOCAL_ID
         : recoveringLocalWithoutAgent;
-      if (isLocalBoundDispatchedRemotely(this, entrySnap)) {
+      const rejectBeforeStart = (msg: string, asLocal: boolean): void => {
         if (turn) {
-          turn.generationBlocked = true;
-          turn.touchedLocal = true;
+          turn.blocked = true;
+          if (asLocal) turn.touched = true;
         }
-        localHistoryTainted = true;
-        emitAgentError(this, `Blocked remote chat dispatch: ${REMOTE_OPT_IN_MSG}`);
+        if (asLocal) localHistoryTainted = true;
+        emitAgentError(this, msg);
+      };
+      if (isLocalBoundDispatchedRemotely(this, entrySnap)) {
+        rejectBeforeStart(`Blocked remote chat dispatch: ${REMOTE_OPT_IN_MSG}`, true);
         return;
       }
       if (
-        turn?.startedLocal &&
+        turn?.local &&
         !recoveringLocalWithoutAgent &&
-        (!entryStrictlyLocal || entrySnap.modelProviderMismatch)
+        (!entryStrictlyLocal || entrySnap.mismatch)
       ) {
-        turn.generationBlocked = true;
-        turn.touchedLocal = true;
-        localHistoryTainted = true;
-        emitAgentError(this, LOCAL_SWITCHED_MSG);
+        rejectBeforeStart(LOCAL_SWITCHED_MSG, true);
         return;
       }
+      const liveRemoteKey = getRemoteEndpointKey(this, liveEntryId);
       if (
-        turn?.intendedRemoteProviderId &&
-        liveEntryId !== turn.intendedRemoteProviderId &&
-        liveEntryCfg?.provider !== LOCAL_ID
+        turn?.remoteKey &&
+        liveEntryCfg?.provider !== LOCAL_ID &&
+        liveRemoteKey !== turn.remoteKey
       ) {
-        turn.generationBlocked = true;
-        emitAgentError(this, PROVIDER_SWITCHED_MSG);
+        rejectBeforeStart(PROVIDER_SWITCHED_MSG, false);
         return;
       }
 
       if (turn) {
-        turn.generationStarted = true;
+        turn.started = true;
         if (entryClaimsLocal) {
-          turn.touchedLocal = true;
+          turn.touched = true;
         }
-        turn.onGenerationStart?.();
+        turn.onStart?.();
         activeGenerateTurns.push(turn);
       }
+
+      const gen: ActiveGeneration = {
+        message,
+        turn,
+        local: entryClaimsLocal,
+        remoteKey: !entryClaimsLocal ? (turn?.remoteKey ?? liveRemoteKey) : undefined,
+        histLen: isArr(this._history) ? this._history.length : 0,
+        streamed: false,
+        blocked: false,
+      };
+      activeGenerations.push(gen);
 
       turnDepth += 1;
       let startedAsLocal = false;
       if (turnDepth === 1) {
         startedAsLocal = entryClaimsLocal;
         activeTurnStartedLocal = entryStrictlyLocal;
-        activeTurnIntendedRemoteId =
-          !entryClaimsLocal && liveEntryCfg && liveEntryCfg.provider !== LOCAL_ID
-            ? (turn?.intendedRemoteProviderId ?? (isNonEmptyStr(liveEntryId) ? liveEntryId : undefined))
-            : undefined;
         activeTurnAbortedForProviderSwitch = false;
         if (startedAsLocal) {
           localHistoryTainted = true;
@@ -1091,15 +1137,40 @@ export function installZeroEgressAgentManagerGuard(
       try {
         return await origGenerateResponse.call(this, message);
       } finally {
+        const gIdx = activeGenerations.lastIndexOf(gen);
+        if (gIdx >= 0) activeGenerations.splice(gIdx, 1);
+        // If a Remote generation never started streaming and the active Remote endpoint changed
+        // (e.g. stale-agent guard cleared `_agent = null` during recovery — Codex R57 P1 #2),
+        // mark it blocked and remove its unsent prompt + error reply from `_history`.
+        if (
+          !gen.blocked &&
+          !gen.streamed &&
+          gen.remoteKey &&
+          !gen.local &&
+          getRemoteEndpointKey(this) !== gen.remoteKey
+        ) {
+          gen.blocked = true;
+          if (turn) turn.blocked = true;
+        }
+        if (gen.blocked && !gen.streamed && isArr(this._history)) {
+          for (let i = this._history.length - 1; i >= gen.histLen; i--) {
+            const entry = this._history[i] as { role?: unknown; content?: unknown } | undefined;
+            if (isObj(entry) && entry.role === "user" && entry.content === gen.message) {
+              const next = this._history[i + 1] as { role?: unknown } | undefined;
+              this._history.splice(i, isObj(next) && next.role === "assistant" ? 2 : 1);
+              break;
+            }
+          }
+        }
         const endedAsLocal =
           startedAsLocal || activeTurnStartedLocal || activeTurnAbortedForProviderSwitch;
         if (turn) {
           if (endedAsLocal) {
-            turn.touchedLocal = true;
+            turn.touched = true;
           }
           const idx = activeGenerateTurns.lastIndexOf(turn);
           if (idx >= 0) activeGenerateTurns.splice(idx, 1);
-          turn.onGenerationEnd?.();
+          turn.onEnd?.();
         }
         if (turnDepth === 1) {
           lastYieldedStreamIsLocal = undefined;
@@ -1147,15 +1218,16 @@ export function installZeroEgressAgentManagerGuard(
     const snap = captureCurrentSnapshot();
     const liveCfg = getLiveProviderCfg(self);
     const liveIsRemote = Boolean(liveCfg && liveCfg.provider !== LOCAL_ID);
+    const liveRemoteKey = liveIsRemote ? getRemoteEndpointKey(self) : undefined;
     const staleRemoteForLocal =
       isLocalBound(self) && liveCfg?.provider === LOCAL_ID && isRemoteSnapshot(snap);
     const staleLocalForRemote =
-      hadNullAgent && isFn(origSetActiveProvider) && !isLocalBound(self) && liveIsRemote && snap.isLocalModel;
+      hadNullAgent && isFn(origSetActiveProvider) && !isLocalBound(self) && liveIsRemote && snap.local;
     const staleRemoteForOtherRemote =
       hadNullAgent &&
       isFn(origSetActiveProvider) &&
       liveIsRemote &&
-      Boolean(lastPreparedConfigId && isNonEmptyStr(self.activeProvider) && lastPreparedConfigId !== self.activeProvider);
+      Boolean(snap.key && liveRemoteKey && snap.key !== liveRemoteKey);
     if (staleRemoteForLocal || staleLocalForRemote || staleRemoteForOtherRemote) {
       // Stale `_agentConfig` was rebuilt (e.g. by `refreshSkills()`) after a transient init failure:
       // drop the rebuilt stale agent without aborting queued recovery so `!this._agent` re-runs init
@@ -1166,15 +1238,15 @@ export function installZeroEgressAgentManagerGuard(
     wrapAgentStreamForApprovalBinding();
 
     const localTurnSwitchedAway =
-      (activeTurnStartedLocal || activeGenerateTurns.some((t) => t.startedLocal)) &&
-      (!snap.isLocalModel || snap.modelProviderMismatch);
+      (activeTurnStartedLocal || activeGenerateTurns.some((t) => t.local)) &&
+      (!snap.local || snap.mismatch);
 
-    if (localTurnSwitchedAway || (turnDepth > 0 && snap.modelProviderMismatch)) {
+    if (localTurnSwitchedAway || (turnDepth > 0 && snap.mismatch)) {
       abortLocalTurnForProviderChange();
       return;
     }
 
-    if (localHistoryTainted && !snap.isLocalModel && turnDepth === 0) {
+    if (localHistoryTainted && !snap.local && turnDepth === 0) {
       stripLocalHistoryInPlace();
     }
 
@@ -1222,11 +1294,11 @@ export function installZeroEgressAgentManagerGuard(
       if (!binding && isStr(toolName)) {
         const snap = captureCurrentSnapshot();
         binding = {
-          toolCallId,
-          toolName,
-          toolImpl: snap.tools[toolName],
-          providerId: snap.providerId,
-          isLocalModel: snap.isLocalModel,
+          callId: toolCallId,
+          name: toolName,
+          impl: snap.tools[toolName],
+          pid: snap.pid,
+          local: snap.local,
         };
       }
       if (binding && isStr(approvalId) && !approvalIdBindings.has(approvalId)) {
@@ -1236,7 +1308,7 @@ export function installZeroEgressAgentManagerGuard(
       // If a rebuild ALREADY replaced the tool or switched providers before this request
       // was handled (e.g. second approval from an earlier stream), deny immediately without prompting.
       if (binding && !matchesCurrentImplementation(binding)) {
-        if (binding.isLocalModel && !isCurrentAgentStrictlyLocal()) {
+        if (binding.local && !isCurrentAgentStrictlyLocal()) {
           result.aborted = true;
           abortLocalTurnForProviderChange();
           return;
@@ -1333,7 +1405,7 @@ export function installZeroEgressPersonaGuard(
     if (!mgr) return;
     const bridge = managerPrivacyBridges.get(mgr);
     if (bridge) {
-      bridge.registerImplicitTurnCandidates(getActiveTurnCandidates);
+      bridge.addTurnPool(getActiveTurnCandidates);
       return;
     }
     let state = personaUnguardedTurnState.get(mgr);
@@ -1356,36 +1428,36 @@ export function installZeroEgressPersonaGuard(
           const entryLocal = hasAgentConfig
             ? isAgentStrictlyLocal(this) && isLocalProviderConfigId(this.activeProvider)
             : isLocalProviderConfigId(this.activeProvider);
-          if (turn?.startedLocal && !entryLocal) {
-            turn.generationBlocked = true;
-            turn.touchedLocal = true;
+          if (turn?.local && !entryLocal) {
+            turn.blocked = true;
+            turn.touched = true;
             emitAgentError(this, LOCAL_SWITCHED_MSG);
             return;
           }
           if (
-            turn?.intendedRemoteProviderId &&
-            this.activeProvider !== turn.intendedRemoteProviderId &&
-            !isLocalProviderConfigId(this.activeProvider)
+            turn?.remoteKey &&
+            !isLocalProviderConfigId(this.activeProvider) &&
+            getRemoteEndpointKey(this) !== turn.remoteKey
           ) {
-            turn.generationBlocked = true;
+            turn.blocked = true;
             emitAgentError(this, PROVIDER_SWITCHED_MSG);
             return;
           }
           if (turn) {
-            turn.generationStarted = true;
+            turn.started = true;
             if (entryLocal || isAgentStrictlyLocal(this) || isLocalProviderConfigId(this.activeProvider)) {
-              turn.touchedLocal = true;
+              turn.touched = true;
             }
-            turn.onGenerationStart?.();
+            turn.onStart?.();
           }
           try {
             return await origMgrGenerate.call(this, message);
           } finally {
             if (turn) {
               if (isAgentStrictlyLocal(this) || isLocalProviderConfigId(this.activeProvider)) {
-                turn.touchedLocal = true;
+                turn.touched = true;
               }
-              turn.onGenerationEnd?.();
+              turn.onEnd?.();
             }
           }
         };
@@ -1419,7 +1491,7 @@ export function installZeroEgressPersonaGuard(
     }
     if (hasLocalOrUnknownMsg) {
       const mgr = getAgent();
-      if (mgr) managerPrivacyBridges.get(mgr)?.markLocalTainted();
+      if (mgr) managerPrivacyBridges.get(mgr)?.taint();
     }
     return snap;
   };
@@ -1433,13 +1505,13 @@ export function installZeroEgressPersonaGuard(
   const resolveEventOriginIsLocal = (eventKey: string | undefined): boolean => {
     const mgr = getAgent();
     const bridge = mgr ? managerPrivacyBridges.get(mgr) : undefined;
-    if (eventKey && bridge?.hasEventOriginTracking()) {
-      const origin = bridge.getEventOrigin(eventKey);
+    if (eventKey && bridge?.tracksEvents()) {
+      const origin = bridge.eventOrigin(eventKey);
       // Fail closed if the manager tracks events but this event ID was never recorded as remote.
       return origin !== false;
     }
     return (
-      [...activeTurns].some((t) => t.startedLocal || t.touchedLocal) ||
+      [...activeTurns].some((t) => t.local || t.touched) ||
       isLocalProviderConfigId(mgr?.activeProvider) ||
       isAgentStrictlyLocal(mgr)
     );
@@ -1508,40 +1580,30 @@ export function installZeroEgressPersonaGuard(
       return res;
     };
   }
-  if (isFn(persona._handleToolCallStart)) {
-    const origHandleToolCallStart = persona._handleToolCallStart;
-    persona._handleToolCallStart = async function guardedHandleToolCallStart(
+  const wrapToolCallEvent = (key: "_handleToolCallStart" | "_handleToolCallComplete"): void => {
+    const orig = persona[key];
+    if (!isFn(orig)) return;
+    persona[key] = async function guardedHandleToolCallEvent(
       this: GuardablePersona,
       event: { type?: string; data?: { callId?: string } },
     ) {
       const callId = isStr(event?.data?.callId) ? event.data.callId : undefined;
       const originIsLocal = resolveEventOriginIsLocal(callId ? `tool:${callId}` : undefined);
-      const proxied = createSendMessageProxyPersona(this, originIsLocal, false);
-      return await origHandleToolCallStart.call(proxied, event);
+      return await orig.call(createSendMessageProxyPersona(this, originIsLocal, false), event);
     };
-  }
-  if (isFn(persona._handleToolCallComplete)) {
-    const origHandleToolCallComplete = persona._handleToolCallComplete;
-    persona._handleToolCallComplete = async function guardedHandleToolCallComplete(
-      this: GuardablePersona,
-      event: { type?: string; data?: { callId?: string } },
-    ) {
-      const callId = isStr(event?.data?.callId) ? event.data.callId : undefined;
-      const originIsLocal = resolveEventOriginIsLocal(callId ? `tool:${callId}` : undefined);
-      const proxied = createSendMessageProxyPersona(this, originIsLocal, false);
-      return await origHandleToolCallComplete.call(proxied, event);
-    };
-  }
+  };
+  wrapToolCallEvent("_handleToolCallStart");
+  wrapToolCallEvent("_handleToolCallComplete");
 
   const runTurnGenerateResponse = async (
     mgr: GuardableAgentManager,
     turn: LocalTurnGuardContext,
     message: unknown,
   ): Promise<unknown> => {
-    turn.usedProxy = true;
+    turn.proxied = true;
     const bridge = managerPrivacyBridges.get(mgr);
     if (bridge) {
-      return await bridge.generateResponseForTurn(turn, message);
+      return await bridge.genForTurn(turn, message);
     }
     attachImplicitResolver(mgr);
     const state = personaUnguardedTurnState.get(mgr);
@@ -1578,7 +1640,7 @@ export function installZeroEgressPersonaGuard(
 
   const markLocalTurn = (chatKey: string | undefined, mgr: GuardableAgentManager | undefined, msgId?: string): void => {
     store.markLocalChat(chatKey, msgId ? [msgId] : []);
-    if (mgr) managerPrivacyBridges.get(mgr)?.markLocalTainted();
+    if (mgr) managerPrivacyBridges.get(mgr)?.taint();
   };
 
   const origRespond = persona._respond;
@@ -1643,10 +1705,28 @@ export function installZeroEgressPersonaGuard(
         !targetProvider &&
         Boolean(isLocalProviderConfigId(mgr?.activeProvider) || (mgr && isLocalBound(mgr)));
       const entryStartedLocal = pickIsLocal || startedLocalAtEntry;
-      const intendedRemoteAtEntry = !entryStartedLocal
-        ? (targetProvider ??
-          (isKnownRemoteProviderConfigId(mgr?.activeProvider) ? mgr?.activeProvider : undefined))
+      const endpointKeyFor = (id: unknown): string | undefined =>
+        getRemoteEndpointKey(mgr?._settingsModel ? mgr : { _settingsModel: this._settingsModel }, id);
+      const intendedRemoteKeyAtEntry = !entryStartedLocal
+        ? endpointKeyFor(targetProvider ?? mgr?.activeProvider)
         : undefined;
+
+      const checkSwitchedAway = (): boolean => {
+        if (entryStartedLocal && !isLocalProviderConfigId(mgr?.activeProvider)) {
+          markLocalTurn(chatKey, mgr, messageId);
+          emitAgentError(mgr, LOCAL_SWITCHED_MSG);
+          return true;
+        }
+        if (
+          intendedRemoteKeyAtEntry &&
+          !isLocalProviderConfigId(mgr?.activeProvider) &&
+          endpointKeyFor(mgr?.activeProvider) !== intendedRemoteKeyAtEntry
+        ) {
+          emitAgentError(mgr, PROVIDER_SWITCHED_MSG);
+          return true;
+        }
+        return false;
+      };
 
       if (willSwitchProvider && targetProvider && mgr && isFn(mgr.setActiveProvider)) {
         // Coordinate BOTH differing-ID and same-ID switches uniformly:
@@ -1670,18 +1750,9 @@ export function installZeroEgressPersonaGuard(
           }
         }
         // If an explicit Local pick's target became non-Local (either switched away OR reassigned
-        // in-place to Remote — Codex R55 P0-3), block and preserve Local provenance immediately.
-        if (pickIsLocal && !isLocalProviderConfigId(mgr.activeProvider)) {
-          markLocalTurn(chatKey, mgr, messageId);
-          emitAgentError(mgr, LOCAL_SWITCHED_MSG);
-          return;
-        }
-        // If another call switched to a DIFFERENT non-Local endpoint while this switch was awaiting
-        // (e.g. overlapping distinct Remote picks `R` then `S`), refuse to dispatch to the wrong endpoint.
-        if (mgr.activeProvider !== targetProvider && !isLocalProviderConfigId(mgr.activeProvider)) {
-          emitAgentError(mgr, PROVIDER_SWITCHED_MSG);
-          return;
-        }
+        // in-place to Remote — Codex R55 P0-3) or another call switched to a DIFFERENT non-Local
+        // endpoint / edited endpoint settings in place (Codex R57 P1 #4), block immediately.
+        if (checkSwitchedAway()) return;
       } else if (
         pendingSwitch &&
         mgr?.activeProvider === pendingSwitch.provider &&
@@ -1696,19 +1767,7 @@ export function installZeroEgressPersonaGuard(
         if (forwardedProviderArg === inFlight.provider) {
           forwardedProviderArg = undefined;
         }
-        if (entryStartedLocal && !isLocalProviderConfigId(mgr?.activeProvider)) {
-          markLocalTurn(chatKey, mgr, messageId);
-          emitAgentError(mgr, LOCAL_SWITCHED_MSG);
-          return;
-        }
-        if (
-          intendedRemoteAtEntry &&
-          mgr?.activeProvider !== intendedRemoteAtEntry &&
-          !isLocalProviderConfigId(mgr?.activeProvider)
-        ) {
-          emitAgentError(mgr, PROVIDER_SWITCHED_MSG);
-          return;
-        }
+        if (checkSwitchedAway()) return;
       }
 
       const effectiveProviderId =
@@ -1723,9 +1782,8 @@ export function installZeroEgressPersonaGuard(
       if (isLocalProviderConfigId(effectiveProviderId) && isStr(effectiveProviderId)) {
         seenLocalProviderIds.add(effectiveProviderId);
       }
-      const intendedRemoteProviderId = !isLocal
-        ? (intendedRemoteAtEntry ??
-          (isKnownRemoteProviderConfigId(effectiveProviderId) ? effectiveProviderId : undefined))
+      const intendedRemoteKey = !isLocal
+        ? (intendedRemoteKeyAtEntry ?? endpointKeyFor(effectiveProviderId))
         : undefined;
       const isConfirmedRemote =
         !isLocal &&
@@ -1766,20 +1824,20 @@ export function installZeroEgressPersonaGuard(
 
       const turn: LocalTurnGuardContext = {
         body,
-        startedLocal: isLocal,
-        intendedRemoteProviderId,
-        touchedLocal: isLocal,
-        generationStarted: false,
-        generationBlocked: false,
-        usedProxy: false,
-        onGenerationStart: () => {
+        local: isLocal,
+        remoteKey: intendedRemoteKey,
+        touched: isLocal,
+        started: false,
+        blocked: false,
+        proxied: false,
+        onStart: () => {
           preGenBotIds = new Set(
             (getModel()?.messages ?? [])
               .filter((m) => m.sender?.bot === true && isStr(m.id))
               .map((m) => m.id as string),
           );
         },
-        onGenerationEnd: () => {
+        onEnd: () => {
           if (!hasEventMessageAttribution) {
             captureTurnBotReplies(preGenBotIds);
           }
@@ -1797,14 +1855,14 @@ export function installZeroEgressPersonaGuard(
         }
         // Only sweep trailing bot replies by time window when event-based message attribution
         // (`_handleMessageStart`) is unavailable, this turn was NOT blocked, and no other turn is in flight.
-        if (!hasEventMessageAttribution && !turn.generationBlocked && activeTurns.size === 0) {
+        if (!hasEventMessageAttribution && !turn.blocked && activeTurns.size === 0) {
           captureTurnBotReplies(beforeIds);
         }
         const endMgr = getAgent();
         const endLocal =
-          turn.touchedLocal ||
+          turn.touched ||
           isLocal ||
-          (!turn.generationStarted &&
+          (!turn.started &&
             (isLocalProviderConfigId(endMgr?.activeProvider) || isAgentStrictlyLocal(endMgr)));
         if (endLocal) {
           const allLocalIds: string[] = [];
@@ -1813,7 +1871,7 @@ export function installZeroEgressPersonaGuard(
             if (isStr(m.id)) allLocalIds.push(m.id);
           }
           store.markLocalChat(chatKey, allLocalIds);
-        } else if (isConfirmedRemote && !turn.generationBlocked) {
+        } else if (isConfirmedRemote && !turn.blocked) {
           const localNewIds: string[] = [];
           const remoteNewIds: string[] = [];
           if (messageId) remoteNewIds.push(messageId);
@@ -1869,7 +1927,7 @@ export function installZeroEgressPersonaGuard(
                       if (trustedRemote) {
                         const b = managerPrivacyBridges.get(mTarget);
                         if (b) {
-                          b.commitTrustedRemoteHistory(msgs);
+                          b.commitTrusted(msgs);
                           return;
                         }
                       }
@@ -1892,7 +1950,7 @@ export function installZeroEgressPersonaGuard(
       const proxied = wrapHistoryProxy(this, true);
       // Synchronous-only trust window covers closure-based sync mocks without ever spanning an `await`.
       const rebuildP = bridge
-        ? bridge.runSyncTrustedRemoteHistory(() => origRebuildHistory.call(proxied, remoteOnly))
+        ? bridge.runTrusted(() => origRebuildHistory.call(proxied, remoteOnly))
         : origRebuildHistory.call(proxied, remoteOnly);
       return await rebuildP;
     };
@@ -1942,6 +2000,37 @@ export function installZeroEgressFactoryGuard(
   };
   guardedAgentFactories.set(factory, handle);
 
+  const bindImplicitLocalManager = (
+    manager: GuardableAgentManager,
+    providersList: ReadonlyArray<{ id?: string; provider?: string }> | undefined,
+    fallbackAgentConfig: boolean,
+  ): void => {
+    const pin = (manager as { _activeProvider?: unknown })._activeProvider;
+    const hasPin = isNonEmptyStr(pin);
+    const effectiveId = hasPin ? pin : manager.activeProvider;
+    if (!isNonEmptyStr(effectiveId)) return;
+    const firstMatch = isArr(providersList)
+      ? providersList.find((p) => p?.id === effectiveId)
+      : undefined;
+    // Mirror Jupyternaut's `getProvider()` first-match semantics so Local-first duplicates
+    // stay protected (R50-B) while Remote-first duplicates and unsettled Remote overrides
+    // are NOT misclassified as Local (Codex R48 P0-2/P2-1, R49 P0-2 & Opus R50 P3-1).
+    const isCurrentlyLocal =
+      firstMatch !== undefined
+        ? firstMatch.provider === LOCAL_ID
+        : fallbackAgentConfig && manager._agentConfig?.providerInfo?.id === LOCAL_ID;
+    if (isCurrentlyLocal) {
+      if (hasPin) {
+        markImplicitLocalManagerProvider(manager, pin);
+      } else if (isFn(manager.setActiveProvider)) {
+        // Empty-pin manager (e.g. `activeProvider: ""`) resolving to Local default still
+        // acquires Local consent provenance (Codex R51 P0-3 & Opus R52 P3-2).
+        setLocalBound(manager, true);
+      }
+      recordManagerLocalProviderId(manager, effectiveId);
+    }
+  };
+
   const origCreateAgent = factory.createAgent;
   factory.createAgent = function guardedCreateAgent(this: GuardableAgentManagerFactory, ...args: unknown[]) {
     const firstArg = args[0] as {
@@ -1953,10 +2042,9 @@ export function installZeroEgressFactoryGuard(
         };
       };
     } | undefined;
-    const explicitActiveProvider =
-      isStr(firstArg?.activeProvider) && firstArg.activeProvider.length > 0
-        ? firstArg.activeProvider
-        : undefined;
+    const explicitActiveProvider = isNonEmptyStr(firstArg?.activeProvider)
+      ? firstArg.activeProvider
+      : undefined;
     const manager = origCreateAgent.apply(this, args);
     if (isObj(manager)) {
       const providersList = firstArg?.settingsModel?.config?.providers;
@@ -1973,25 +2061,7 @@ export function installZeroEgressFactoryGuard(
           recordManagerLocalProviderId(manager, explicitActiveProvider);
         }
       } else {
-        const inheritedId = (manager as { _activeProvider?: unknown })._activeProvider;
-        const hasPin = isNonEmptyStr(inheritedId);
-        const effectiveId = hasPin
-          ? (inheritedId as string)
-          : (manager as { activeProvider?: unknown }).activeProvider;
-        const firstMatch =
-          isNonEmptyStr(effectiveId) && isArr(providersList)
-            ? providersList.find((p) => p?.id === effectiveId)
-            : undefined;
-        if (firstMatch?.provider === LOCAL_ID) {
-          if (hasPin) {
-            markImplicitLocalManagerProvider(manager, inheritedId as string);
-          } else if (typeof (manager as { setActiveProvider?: unknown }).setActiveProvider === "function") {
-            // Empty-pin manager (e.g. `activeProvider: ""`) resolving to Local default still
-            // acquires Local consent provenance (Codex R51 P0-3 & Opus R52 P3-2).
-            setLocalBound(manager, true);
-          }
-          recordManagerLocalProviderId(manager, effectiveId);
-        }
+        bindImplicitLocalManager(manager, providersList, false);
       }
     }
     if (!installZeroEgressAgentManagerGuard(manager, deps)) {
@@ -2012,45 +2082,16 @@ export function installZeroEgressFactoryGuard(
       }
     )._settingsModel;
     for (const manager of factory._agentManagers) {
-      const ok = installZeroEgressAgentManagerGuard(manager, deps);
-      if (!ok) {
+      if (!installZeroEgressAgentManagerGuard(manager, deps)) {
         unguardedManagerSeen = true;
         continue;
       }
-      const mgrRec = manager as {
-        _activeProvider?: unknown;
-        activeProvider?: unknown;
-        _settingsModel?: {
-          config?: {
-            defaultProvider?: string;
-            providers?: ReadonlyArray<{ id?: string; provider?: string }>;
-          };
-        };
-      };
-      const existingProviderId = mgrRec._activeProvider;
-      const hasPin = isNonEmptyStr(existingProviderId);
-      const smCfg = mgrRec._settingsModel?.config ?? factorySm?.config;
-      const effectiveId = hasPin ? (existingProviderId as string) : mgrRec.activeProvider;
-      if (isNonEmptyStr(effectiveId)) {
-        const firstMatch = isArr(smCfg?.providers)
-          ? smCfg.providers.find((p) => p?.id === effectiveId)
-          : undefined;
-        // Mirror Jupyternaut's `getProvider()` first-match semantics so Local-first duplicates
-        // stay protected (R50-B) while Remote-first duplicates and unsettled Remote overrides
-        // are NOT misclassified as Local (Codex R48 P0-2/P2-1, R49 P0-2 & Opus R50 P3-1).
-        const isCurrentlyLocal =
-          firstMatch !== undefined
-            ? firstMatch.provider === LOCAL_ID
-            : manager._agentConfig?.providerInfo?.id === LOCAL_ID;
-        if (isCurrentlyLocal) {
-          if (hasPin) {
-            markImplicitLocalManagerProvider(manager, existingProviderId as string);
-          } else if (isFn(manager.setActiveProvider)) {
-            setLocalBound(manager, true);
-          }
-          recordManagerLocalProviderId(manager, effectiveId);
-        }
-      }
+      const smCfg = (
+        manager._settingsModel as {
+          config?: { providers?: ReadonlyArray<{ id?: string; provider?: string }> };
+        } | undefined
+      )?.config ?? factorySm?.config;
+      bindImplicitLocalManager(manager, smCfg?.providers, true);
       if (manager._agentConfig?.providerInfo?.id === LOCAL_ID) {
         if (manager._agentConfig.tools) {
           manager._agentConfig.tools = manager._buildRuntimeTools?.({
