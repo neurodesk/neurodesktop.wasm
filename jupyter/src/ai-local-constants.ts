@@ -2340,15 +2340,15 @@ function ensurePluginSettingsController(
   let externalSaveActivityEpoch = 0;
   let activeExternalSaveDepth = 0;
   const activeExternalSaves = new Set<Promise<unknown>>();
-  const RECOVERY_FEEDBACK_WINDOW_MS = 250;
   const MAX_RECOVERY_FEEDBACK_CHAIN = 4;
   let externalSaveRecoveryScheduled = false;
   let pendingExternalSaveRecovery = false;
   let lastAttemptedRecoveryExtEpoch = -1;
   let recoveryFeedbackCount = 0;
-  let lastRecoveryEmitAt = 0;
   let inRecoveryReloadDepth = 0;
   let recoveryEmittedPluginChanged = false;
+  let recoveryFeedbackTurnOpen = false;
+  let recoveryFeedbackTurnTimer: ReturnType<typeof setTimeout> | undefined;
   let pendingUnwrappedReloadEpochs: { readonly ext: number; readonly save: number } | undefined;
   let nextWriteId = 0;
   const pendingWriteIds = new Set<number>();
@@ -2690,11 +2690,26 @@ function ensurePluginSettingsController(
     hasNoPendingSaves() &&
     externalSaveActivityEpoch === lastManagedReloadExtEpoch &&
     storageSaveCommitEpoch === lastManagedReloadSaveEpoch;
-  const trackStaleDefaultDuringRecovery = (extraTargetId?: unknown): void => {
+  const trackStaleDefaultDuringRecovery = (
+    extraTargetId?: unknown,
+    extraProviders?: ReadonlyArray<LocalModelProviderConfigLike>,
+  ): void => {
+    const isTargetLocal = (id: string): boolean =>
+      isLocalIdInProviders(id, getSettingsProviders(getModel()), knownLocalIds) ||
+      isLocalIdInProviders(id, lastDurableProviders, knownLocalIds) ||
+      isLocalIdInProviders(id, unverifiedBaselineProviders, knownLocalIds) ||
+      (Array.isArray(extraProviders) && isLocalIdInProviders(id, extraProviders, knownLocalIds));
     const targets: string[] = [];
     const curDefault = getModel().config?.defaultProvider;
-    if (typeof curDefault === "string" && curDefault.length > 0) targets.push(curDefault);
-    if (typeof extraTargetId === "string" && extraTargetId.length > 0 && !targets.includes(extraTargetId)) {
+    if (typeof curDefault === "string" && curDefault.length > 0 && !isTargetLocal(curDefault)) {
+      targets.push(curDefault);
+    }
+    if (
+      typeof extraTargetId === "string" &&
+      extraTargetId.length > 0 &&
+      !targets.includes(extraTargetId) &&
+      !isTargetLocal(extraTargetId)
+    ) {
       targets.push(extraTargetId);
     }
     for (const targetId of targets) {
@@ -2725,9 +2740,19 @@ function ensurePluginSettingsController(
     markFailureDirty(true);
     return false;
   };
+  const openRecoveryFeedbackTurn = (): void => {
+    recoveryEmittedPluginChanged = true;
+    recoveryFeedbackTurnOpen = true;
+    if (recoveryFeedbackTurnTimer !== undefined) {
+      clearTimeout(recoveryFeedbackTurnTimer);
+    }
+    recoveryFeedbackTurnTimer = setTimeout(() => {
+      recoveryFeedbackTurnTimer = undefined;
+      recoveryFeedbackTurnOpen = false;
+    }, 0);
+  };
   const isRecoveryFeedbackCapped = (): boolean =>
-    recoveryFeedbackCount >= MAX_RECOVERY_FEEDBACK_CHAIN &&
-    Date.now() - lastRecoveryEmitAt < RECOVERY_FEEDBACK_WINDOW_MS;
+    recoveryFeedbackCount >= MAX_RECOVERY_FEEDBACK_CHAIN;
   const flushPendingUnwrappedReloadReconcile = (): void => {
     const epochs = pendingUnwrappedReloadEpochs;
     if (!epochs) return;
@@ -2792,9 +2817,6 @@ function ensurePluginSettingsController(
           return;
         }
         if (isRecoveryFeedbackCapped()) return;
-        if (lastRecoveryEmitAt > 0 && Date.now() - lastRecoveryEmitAt >= RECOVERY_FEEDBACK_WINDOW_MS) {
-          recoveryFeedbackCount = 0;
-        }
         lastAttemptedRecoveryExtEpoch = externalSaveActivityEpoch;
         // Non-emitting read-only verification shortcut for truly unchanged external saves
         // (breaks delayed `pluginChanged -> connector.save(unchangedRaw)` recovery loops — Codex R38 P2).
@@ -2868,7 +2890,6 @@ function ensurePluginSettingsController(
           inRecoveryReloadDepth = Math.max(0, inRecoveryReloadDepth - 1);
           if (recoveryEmittedPluginChanged) {
             recoveryFeedbackCount += 1;
-            lastRecoveryEmitAt = Date.now();
           }
         }
         notifyDurabilityStatusIfChanged();
@@ -3700,14 +3721,16 @@ function ensurePluginSettingsController(
       registry.pluginChanged.connect((_sender: unknown, changedId: string) => {
         if (changedId !== pluginId) return;
         if (inRecoveryReloadDepth > 0) {
-          recoveryEmittedPluginChanged = true;
-          lastRecoveryEmitAt = Date.now();
+          openRecoveryFeedbackTurn();
         }
         if (isDurabilityUncertainNow()) {
           trackStaleDefaultDuringRecovery();
         }
         syncFromImmutablePluginData(getModel(), false);
         if (pendingUnwrappedReloadEpochs && activeManagedLoadDepth === 0) {
+          // Defer matching Remote switch disposal by one macrotask so microtask-async
+          // `pluginChanged`/`stateChanged` listeners (e.g. `await Promise.resolve()`) settle first.
+          // Listeners waiting on timers/network/IDB fall outside this single-macrotask window.
           setTimeout(flushPendingUnwrappedReloadReconcile, 0);
         }
         notifyDurabilityStatusIfChanged();
@@ -3727,9 +3750,6 @@ function ensurePluginSettingsController(
       return invoke(value);
     }
     recoveryFeedbackCount = 0;
-    if (pendingUnwrappedReloadEpochs && pendingWrites === 0 && activeManagedLoadDepth === 0) {
-      flushPendingUnwrappedReloadReconcile();
-    }
 
     // Capture any pre-existing unmanaged `_saveQueue` promise BEFORE incrementing `pendingWrites`
     // so readiness stays fail-closed and this write drains it before preflight reload or save.
@@ -4624,6 +4644,12 @@ function ensurePluginSettingsController(
         let saveSucceeded = false;
         if (isExternalSave) {
           pendingUnwrappedReloadEpochs = undefined;
+          const startedFromRecoveryFeedback =
+            (inRecoveryReloadDepth > 0 && recoveryEmittedPluginChanged) ||
+            recoveryFeedbackTurnOpen;
+          if (!startedFromRecoveryFeedback) {
+            recoveryFeedbackCount = 0;
+          }
           externalSaveActivityEpoch += 1;
           activeExternalSaveDepth += 1;
           if (externalSaveNeedsLock()) {
@@ -4796,9 +4822,15 @@ function ensurePluginSettingsController(
               lastStorageLoadSeq = prevStorageLoadSeq;
             }
             markFailureDirty(true);
+            const staleData = payload.data ?? registry.plugins?.[pluginId]?.data;
+            const staleProviders = Array.isArray(staleData?.composite?.providers)
+              ? (staleData.composite.providers as ReadonlyArray<LocalModelProviderConfigLike>)
+              : Array.isArray(staleData?.user?.providers)
+                ? (staleData.user.providers as ReadonlyArray<LocalModelProviderConfigLike>)
+                : undefined;
             trackStaleDefaultDuringRecovery(
-              payload.data?.composite?.defaultProvider ??
-                registry.plugins?.[pluginId]?.data?.composite?.defaultProvider,
+              staleData?.composite?.defaultProvider ?? staleData?.user?.defaultProvider,
+              staleProviders,
             );
             notifyDurabilityStatusIfChanged();
             return false;
@@ -4809,17 +4841,25 @@ function ensurePluginSettingsController(
           storagePluginReplaceEpoch += 1;
           const currentPlugin = registry.plugins?.[pluginId];
           const loadedData = payload.data ?? currentPlugin?.data;
+          if (inRecoveryReloadDepth > 0) {
+            openRecoveryFeedbackTurn();
+          }
           // Snapshot live managers BEFORE `pluginChanged` / `stateChanged` fires even on successful
           // validation so an implicit manager created in `stateChanged` is tracked if an external
           // save supersedes this load before `pluginChanged` completes (Codex R39 P0-2).
           const loadedDefault =
             loadedData?.composite?.defaultProvider ?? loadedData?.user?.defaultProvider;
+          const loadedProviders = Array.isArray(loadedData?.composite?.providers)
+            ? (loadedData.composite.providers as ReadonlyArray<LocalModelProviderConfigLike>)
+            : Array.isArray(loadedData?.user?.providers)
+              ? (loadedData.user.providers as ReadonlyArray<LocalModelProviderConfigLike>)
+              : undefined;
           if (
             typeof loadedDefault === "string" &&
             loadedDefault.length > 0 &&
             loadedDefault !== getModel().config?.defaultProvider
           ) {
-            trackStaleDefaultDuringRecovery(loadedDefault);
+            trackStaleDefaultDuringRecovery(loadedDefault, loadedProviders);
           }
           if (
             loadedData &&
