@@ -2345,6 +2345,7 @@ function ensurePluginSettingsController(
   let lastAttemptedRecoveryExtEpoch = -1;
   let recoveryChainAttempts = 0;
   let inRecoveryReloadDepth = 0;
+  let pendingUnwrappedReloadEpochs: { readonly ext: number; readonly save: number } | undefined;
   let nextWriteId = 0;
   const pendingWriteIds = new Set<number>();
   let lastManagedReloadExtEpoch = 0;
@@ -2567,11 +2568,24 @@ function ensurePluginSettingsController(
   const clearInheritedManagersForTarget = (
     targetId: string,
     preExistingManagers: WeakSet<object>,
+    ownerWriteId?: number,
   ): void => {
     for (const rt of controller.registeredRuntimes) {
       for (const mgr of rt.getLiveManagers?.() ?? []) {
         if (preExistingManagers.has(mgr)) continue;
         if (EXPLICIT_MANAGER_OVERRIDES.get(mgr) === targetId) continue;
+        if (
+          pendingSwitches.some(
+            (other) =>
+              other.targetId === targetId &&
+              other.ownerWriteId !== undefined &&
+              other.ownerWriteId !== ownerWriteId &&
+              pendingWriteIds.has(other.ownerWriteId) &&
+              !other.preExistingManagers.has(mgr),
+          )
+        ) {
+          continue;
+        }
         const m = mgr as { _activeProvider?: string };
         if ("_activeProvider" in m && m._activeProvider === targetId) {
           let cleared = false;
@@ -2628,7 +2642,7 @@ function ensurePluginSettingsController(
         }
         continue;
       }
-      clearInheritedManagersForTarget(sw.targetId, sw.preExistingManagers);
+      clearInheritedManagersForTarget(sw.targetId, sw.preExistingManagers, sw.ownerWriteId);
       pendingSwitches.splice(i, 1);
     }
   };
@@ -3100,6 +3114,7 @@ function ensurePluginSettingsController(
     model: LocalModelSettingsModelLike,
     force = false,
     overrideData?: PluginDataSnapshot,
+    clearMatchingSwitches = false,
   ): boolean => {
     const rs = (model._settings as ObservableRawSettings | null | undefined) ?? controller.latestRawSettings;
     const currentData = overrideData ?? readPluginData(rs);
@@ -3196,7 +3211,7 @@ function ensurePluginSettingsController(
       ) {
         reconcileOptimisticDefaultSwitches(
           lastDurableDefaultProvider,
-          Boolean(overrideData && lastVerifiedStorageData === overrideData),
+          clearMatchingSwitches || Boolean(overrideData && lastVerifiedStorageData === overrideData),
         );
       }
 
@@ -3610,7 +3625,7 @@ function ensurePluginSettingsController(
               }
               lastCommittedFetchSeq = Math.max(lastCommittedFetchSeq, storageFetchSeq);
               markSyncedClean({ clearLocks: true });
-              syncFromImmutablePluginData(getModel(), true, overrideData);
+              syncFromImmutablePluginData(getModel(), true, overrideData, true);
               if (overrideData && currentData) {
                 lastSeenPluginData = currentData;
               }
@@ -3659,6 +3674,23 @@ function ensurePluginSettingsController(
           trackStaleDefaultDuringRecovery();
         }
         syncFromImmutablePluginData(getModel(), false);
+        const epochs = pendingUnwrappedReloadEpochs;
+        if (epochs && activeManagedLoadDepth === 0) {
+          pendingUnwrappedReloadEpochs = undefined;
+          queueMicrotask(() => {
+            if (
+              syncedWithDurable &&
+              hasNoPendingSaves() &&
+              storageSaveCommitEpoch === epochs.save &&
+              externalSaveActivityEpoch === epochs.ext &&
+              activeManagedLoadDepth === 0 &&
+              !hasRawRoutingMismatch(controller.latestRawSettings) &&
+              latestProbeFetchSeq <= lastCommittedFetchSeq
+            ) {
+              reconcileOptimisticDefaultSwitches(lastDurableDefaultProvider, true);
+            }
+          });
+        }
         notifyDurabilityStatusIfChanged();
       });
       hasConnectedPluginChanged = true;
@@ -3832,6 +3864,7 @@ function ensurePluginSettingsController(
       clearInheritedManagersForTarget(
         pendingDefaultSwitch.targetId,
         pendingDefaultSwitch.preExistingManagers,
+        myWriteId,
       );
     };
     const restoreMemoryOnFailure = (restoreProvidersIfUnverified: boolean): void => {
@@ -4565,6 +4598,7 @@ function ensurePluginSettingsController(
           activeManagedLoadDepth > 0;
         let saveP: Promise<void> | undefined;
         let saveSucceeded = false;
+        const startedInRecoveryReload = inRecoveryReloadDepth > 0;
         if (isExternalSave) {
           externalSaveActivityEpoch += 1;
           activeExternalSaveDepth += 1;
@@ -4602,7 +4636,7 @@ function ensurePluginSettingsController(
               setRoutingLocks(true);
               trackStaleDefaultDuringRecovery();
             }
-            if (inRecoveryReloadDepth === 0) {
+            if (!startedInRecoveryReload && inRecoveryReloadDepth === 0) {
               recoveryChainAttempts = 0;
             }
             notifyDurabilityStatusIfChanged();
@@ -4909,22 +4943,15 @@ function ensurePluginSettingsController(
                   latestProbeFetchSeq <= lastCommittedFetchSeq
                 ) {
                   markSyncedClean({ clearLocks: true });
-                  if (!hasConnectedPluginChanged) {
+                  if (hasConnectedPluginChanged) {
+                    pendingUnwrappedReloadEpochs = {
+                      ext: attemptExtEpoch,
+                      save: attemptSaveCommitEpoch,
+                    };
+                  } else {
+                    reconcileOptimisticDefaultSwitches(lastDurableDefaultProvider, true);
                     notifyDurabilityStatusIfChanged();
                   }
-                  queueMicrotask(() => {
-                    if (
-                      syncedWithDurable &&
-                      hasNoPendingSaves() &&
-                      storageSaveCommitEpoch === attemptSaveCommitEpoch &&
-                      externalSaveActivityEpoch === attemptExtEpoch &&
-                      activeManagedLoadDepth === 0 &&
-                      !hasRawRoutingMismatch(controller.latestRawSettings) &&
-                      latestProbeFetchSeq <= lastCommittedFetchSeq
-                    ) {
-                      reconcileOptimisticDefaultSwitches(lastDurableDefaultProvider, true);
-                    }
-                  });
                 }
                 return;
               }
@@ -4937,6 +4964,7 @@ function ensurePluginSettingsController(
               await commitStorageBackedLoad(data);
             }
           } catch (err) {
+            pendingUnwrappedReloadEpochs = undefined;
             loadFailed = true;
             if (!unserialized) {
               if (lastAttemptFetchSeq > 0) {

@@ -15569,8 +15569,8 @@ test("Wave AH Round 28 regressions (real SettingRegistry 4.6.7 + Jupyternaut 0.2
   );
 
   await t.test(
-    "Round 38–41: immediate lock on superseded managed payload, unmanaged settlement epoch check, matching external Local save, rejected external save, recovery-window managers, async/non-Promise external save recovery, upload switch consumption, non-emitting verification under managed writes, deferred recovery on all failed reload paths, startup probe user-data check, and completer removal clearing",
-    { timeout: 20_000 },
+    "Round 38–43: immediate lock on superseded managed payload, unmanaged settlement epoch check, matching external Local save, rejected external save, recovery-window managers, async/non-Promise external save recovery, upload switch consumption, non-emitting verification under managed writes, deferred recovery on all failed reload paths, startup probe user-data check, completer removal clearing, chained recovery, queued switch ownership/rollback, delayed re-entrant recovery cap, and pre-bound reload notification timing",
+    { timeout: 25_000 },
     async () => {
       const providers = [
         { id: "L", name: "Local", provider: BROWSER_LOCAL_PROVIDER_ID, model: qwenId },
@@ -17160,6 +17160,202 @@ test("Wave AH Round 28 regressions (real SettingRegistry 4.6.7 + Jupyternaut 0.2
         await fx.completer.fetch({ text: "x = ", offset: 4 }, { widget: {} });
         assert.equal(fx.counters.chat, 1, "R42-D: Remote chat automatically unlocked after superseded managed read");
         assert.equal(fx.counters.comp, 1, "R42-D: Remote completion automatically unlocked after superseded managed read");
+        fx.dispose();
+      }
+
+      // R43-A (Codex R42 P0): Pre-bound reload MUST NOT discard switch snapshot before pluginChanged/stateChanged
+      // fires — implicit chat created during either notification while externally saving Local MUST reconcile to Local!
+      for (const listenerKind of ["pluginChanged", "stateChanged"] as const) {
+        const fx = await createRealFixture({ initialRaw: localRaw });
+        // Persist Remote through a second independent registry
+        await fx.reg2.set(PLUGIN_ID, "defaultProvider", "R");
+
+        let mNotified:
+          | {
+              _activeProvider: string;
+              readonly activeProvider: string;
+              generateResponse: (msg: string) => Promise<void>;
+            }
+          | undefined;
+        let triggered = false;
+        const onNotify = () => {
+          if (triggered || fx.sm.config?.defaultProvider !== "R") return;
+          triggered = true;
+          mNotified = fx.factory.createAgent({
+            settingsModel: fx.sm,
+            providerRegistry: fx.provReg,
+            toolRegistry: fx.toolReg,
+          }) as unknown as typeof mNotified;
+          void fx.reg.connector.save(PLUGIN_ID, localRaw);
+        };
+        if (listenerKind === "pluginChanged") {
+          fx.reg.pluginChanged.connect((_s: unknown, changedId: string) => {
+            if (changedId === PLUGIN_ID) onNotify();
+          });
+        } else {
+          (fx.sm as unknown as { stateChanged: { connect: (fn: () => void) => void } }).stateChanged.connect(onNotify);
+        }
+
+        await fx.preBoundReload(PLUGIN_ID);
+        for (
+          let i = 0;
+          i < 250 &&
+          (!mNotified || fx.sm.config?.defaultProvider !== "L" || mNotified._activeProvider !== "");
+          i++
+        ) {
+          await new Promise((r) => setTimeout(r, 5));
+        }
+
+        assert.ok(mNotified, `R43-A (${listenerKind}): listener created implicit manager`);
+        assert.equal(fx.sm.config?.defaultProvider, "L", `R43-A (${listenerKind}): recovered to durable Local`);
+        assert.equal(mNotified._activeProvider, "", `R43-A (${listenerKind}): implicit manager cleared to inherit Local`);
+        assert.equal(mNotified.activeProvider, "L", `R43-A (${listenerKind}): implicit manager resolves to Local`);
+        await mNotified.generateResponse(`r43a-${listenerKind}`).catch(() => {});
+        assert.equal(fx.counters.chat, 0, `R43-A (${listenerKind}): 0 remote chat calls`);
+        fx.dispose();
+      }
+
+      // R43-B (Codex R42 P1 #1): Failed earlier switch (L -> R -> L with 1st L rejected) MUST NOT clear
+      // a chat created right after queuing the final Local switch!
+      {
+        let rejectFirstSave = true;
+        const fx = await createRealFixture({
+          initialRaw: remoteRaw,
+          onSave: async (_n, raw, writeDurable) => {
+            if (rejectFirstSave) {
+              rejectFirstSave = false;
+              throw new Error("simulated rejection of first queued L switch");
+            }
+            writeDurable(raw);
+          },
+        });
+        const setActive = (id: string) =>
+          (fx.sm as unknown as { setActiveProvider: (id: string) => Promise<void> }).setActiveProvider(id);
+
+        const p1 = setActive("L");
+        const p2 = setActive("R");
+        const p3 = setActive("L");
+        const mFinalLocal = fx.factory.createAgent({
+          settingsModel: fx.sm,
+          providerRegistry: fx.provReg,
+          toolRegistry: fx.toolReg,
+        }) as unknown as {
+          _activeProvider: string;
+          readonly activeProvider: string;
+          generateResponse: (msg: string) => Promise<void>;
+        };
+        assert.equal(mFinalLocal._activeProvider, "L", "R43-B: chat created after final L pins to Local");
+
+        await Promise.allSettled([p1, p2, p3]);
+        assert.equal(fx.sm.config?.defaultProvider, "L", "R43-B: final Local switch succeeded");
+        assert.equal(mFinalLocal._activeProvider, "L", "R43-B: rejected earlier switch MUST NOT clear final Local pin");
+
+        // Switch default back to Remote -> existing Local chat MUST remain on Local!
+        await setActive("R");
+        await fx.reg.reload(PLUGIN_ID);
+        for (let i = 0; i < 6; i++) await Promise.resolve();
+
+        assert.equal(fx.sm.config?.defaultProvider, "R", "R43-B: default switched back to Remote");
+        assert.equal(mFinalLocal._activeProvider, "L", "R43-B: Local chat kept its pin across Remote switch");
+        assert.equal(mFinalLocal.activeProvider, "L", "R43-B: Local chat resolves to Local");
+        await mFinalLocal.generateResponse("r43b-local").catch(() => {});
+        assert.equal(fx.counters.chat, 0, "R43-B: 0 remote chat calls from Local chat");
+        fx.dispose();
+      }
+
+      // R43-C (Codex R42 P1 #2): Delayed 2ms async connector save initiated during recovery reload
+      // MUST preserve recovery ownership across settlement so recovery stays bounded!
+      {
+        let saveCount = 0;
+        let fetchCount = 0;
+        let notifyCount = 0;
+        const fx = await createRealFixture({
+          initialRaw: remoteRaw,
+          onFetch: async (_n, curRaw) => {
+            fetchCount += 1;
+            return curRaw;
+          },
+          onSave: async (_n, raw, writeDurable) => {
+            saveCount += 1;
+            await new Promise((r) => setTimeout(r, 2));
+            writeDurable(raw);
+          },
+        });
+        saveCount = 0;
+        fetchCount = 0;
+
+        let seenPrompt = "";
+        let step = 0;
+        fx.reg.pluginChanged.connect((_s: unknown, changedId: string) => {
+          if (changedId !== PLUGIN_ID) return;
+          notifyCount += 1;
+          if (notifyCount > 30) return;
+          const curPrompt = String((fx.sm.config as Record<string, unknown> | undefined)?.systemPrompt ?? "");
+          if (curPrompt === seenPrompt) return;
+          seenPrompt = curPrompt;
+          step += 1;
+          const nextRaw = JSON.stringify({
+            providers,
+            defaultProvider: "R",
+            useSameProviderForChatAndCompleter: true,
+            toolsEnabled: true,
+            systemPrompt: `r43c-step-${step}`,
+          });
+          void fx.reg.connector.save(PLUGIN_ID, nextRaw);
+        });
+
+        // Kick off an initial external save with a distinct systemPrompt
+        await fx.reg.connector.save(
+          PLUGIN_ID,
+          JSON.stringify({
+            providers,
+            defaultProvider: "R",
+            useSameProviderForChatAndCompleter: true,
+            toolsEnabled: true,
+            systemPrompt: "r43c-init",
+          }),
+        );
+        await new Promise((r) => setTimeout(r, 140));
+
+        assert.ok(saveCount <= 6, `R43-C: delayed re-entrant saves bounded (got ${saveCount})`);
+        assert.ok(notifyCount <= 16, `R43-C: delayed re-entrant notifications bounded (got ${notifyCount})`);
+        assert.ok(fetchCount <= 20, `R43-C: delayed re-entrant fetches bounded (got ${fetchCount})`);
+        fx.dispose();
+      }
+
+      // R43-D (Opus R42 P3-1): External Remote -> external Local recovery MUST consume matching Local switch
+      // so a chat created under Local stays on Local after a subsequent switch to Remote!
+      {
+        const fx = await createRealFixture({ initialRaw: localRaw });
+        const getDef = () => fx.sm.config?.defaultProvider;
+        await fx.reg.connector.save(PLUGIN_ID, remoteRaw);
+        for (let i = 0; i < 200 && getDef() !== "R"; i++) await new Promise((r) => setTimeout(r, 5));
+        assert.equal(getDef(), "R", "R43-D: converged to Remote");
+
+        await fx.reg.connector.save(PLUGIN_ID, localRaw);
+        for (let i = 0; i < 200 && getDef() !== "L"; i++) await new Promise((r) => setTimeout(r, 5));
+        for (let i = 0; i < 10; i++) await Promise.resolve();
+        assert.equal(getDef(), "L", "R43-D: converged back to Local");
+
+        const mLocal = fx.factory.createAgent({
+          settingsModel: fx.sm,
+          providerRegistry: fx.provReg,
+          toolRegistry: fx.toolReg,
+        }) as unknown as {
+          _activeProvider: string;
+          readonly activeProvider: string;
+          generateResponse: (msg: string) => Promise<void>;
+        };
+        assert.equal(mLocal._activeProvider, "L", "R43-D: chat pinned to Local");
+
+        await (fx.sm as unknown as { setActiveProvider: (id: string) => Promise<void> }).setActiveProvider("R");
+        for (let i = 0; i < 10; i++) await Promise.resolve();
+
+        assert.equal(getDef(), "R", "R43-D: switched default to Remote");
+        assert.equal(mLocal._activeProvider, "L", "R43-D: Local chat kept its pin (switch was consumed on recovery)");
+        assert.equal(mLocal.activeProvider, "L", "R43-D: Local chat resolves to Local");
+        await mLocal.generateResponse("r43d-stay-local").catch(() => {});
+        assert.equal(fx.counters.chat, 0, "R43-D: 0 remote chat calls");
         fx.dispose();
       }
     },
