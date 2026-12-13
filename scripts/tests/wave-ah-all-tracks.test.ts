@@ -24397,6 +24397,303 @@ test("Wave AH Round 28 regressions (real SettingRegistry 4.6.7 + Jupyternaut 0.2
           fx.dispose();
         }
       }
+
+      // R67-A (Codex R66 P0, P1 #1, P1 #2 & Opus R66 P3-1):
+      // (a) Overlapping Persona turn paused in attachments targeting R MUST NOT redirect an unrelated
+      //     direct `generateResponse(file)` queued under S during `clearHistory()` to R!
+      // (b) Explicit `stopStreaming()` during `wrapRemoteModelDispatch`'s `await beforeCheck()` throws
+      //     `AbortError` BEFORE marking dispatch or calling the underlying model (0 calls, no Remote
+      //     provenance, empty `_history`, zero leak to next turn)!
+      // (c) Explicit `stopStreaming()` AND a second `clearHistory()` while a Persona turn (with real
+      //     `_syncHistory` -> `setHistory`) is paused in attachment processing BOTH cancel the turn,
+      //     while a normal uncancelled Persona turn whose `_syncHistory` calls `setHistory` succeeds!
+      {
+        const twoRemoteRaw = JSON.stringify({
+          providers: [
+            { id: "L", name: "Local", provider: BROWSER_LOCAL_PROVIDER_ID, model: qwenId },
+            { id: "R", name: "RemoteR", provider: "openai", model: "model-r", apiKey: "sk-r" },
+            { id: "S", name: "RemoteS", provider: "openai", model: "model-s", apiKey: "sk-s" },
+          ],
+          defaultProvider: "R",
+          useSameProviderForChatAndCompleter: true,
+          toolsEnabled: true,
+        });
+
+        // Part (a) — Codex R66 P0: overlapping Persona targeting R cannot redirect direct S request to R
+        {
+          const fx = await createRealFixture({ initialRaw: twoRemoteRaw });
+          const mgr = fx.mgr as unknown as {
+            _agent: unknown;
+            _history: unknown[];
+            initializeAgent: () => Promise<void>;
+            setActiveProvider: (id: string) => Promise<void>;
+            clearHistory: () => Promise<void>;
+            generateResponse: (msg: unknown) => Promise<void>;
+          };
+          const hits: Array<{ model: string; body: string }> = [];
+          const origCreateChat = fx.provReg.createChatModel!.bind(fx.provReg);
+          fx.provReg.createChatModel = (id: string, cfg?: unknown) => {
+            const modelName = String((cfg as { model?: string } | undefined)?.model ?? id);
+            const mdl = origCreateChat(id, cfg as never) as {
+              doStream?: (opts: { prompt?: unknown }) => Promise<unknown>;
+            };
+            if (id !== BROWSER_LOCAL_PROVIDER_ID && typeof mdl?.doStream === "function") {
+              const origS = mdl.doStream.bind(mdl);
+              mdl.doStream = async (opts) => {
+                hits.push({ model: modelName, body: JSON.stringify(opts?.prompt ?? []) });
+                return await origS(opts);
+              };
+            }
+            return mdl;
+          };
+          const attEntered = createDeferred();
+          const attRelease = createDeferred();
+          const store = new LocalChatPrivacyStore();
+          const persona = {
+            _agent: mgr,
+            _settingsModel: fx.sm,
+            model: { id: "r67a-overlap", messages: [] as Array<{ id: string; body?: string; sender?: { bot?: boolean } }> },
+            async _respond(_msgId: string, body: string) {
+              attEntered.resolve();
+              await attRelease.promise;
+              await this._agent.generateResponse(body);
+            },
+          };
+          installZeroEgressPersonaGuard(
+            persona as unknown as Parameters<typeof installZeroEgressPersonaGuard>[0],
+            store,
+          );
+          await mgr.initializeAgent();
+          mgr._agent = null;
+          const aInitEntered = createDeferred();
+          const aInitRelease = createDeferred();
+          const origInit = mgr.initializeAgent.bind(mgr);
+          let holdFirst = true;
+          mgr.initializeAgent = async () => {
+            if (holdFirst) {
+              holdFirst = false;
+              aInitEntered.resolve();
+              await aInitRelease.promise;
+            }
+            return await origInit();
+          };
+          const pA = mgr.generateResponse("R67A_PAUSED_A");
+          await aInitEntered.promise;
+          const pClear = mgr.clearHistory();
+          const pPersonaR = persona._respond("r67a-p", "R67A_PERSONA_FOR_R");
+          await attEntered.promise;
+          await mgr.setActiveProvider("S");
+          const pDirectS = mgr.generateResponse([
+            { type: "text", text: "R67A_DIRECT_FOR_S" },
+            { type: "file", data: "UjY3QV9ESVJFQ1RfU19BVFRBQ0g=", mediaType: "text/plain" },
+          ]);
+          await mgr.setActiveProvider("R");
+          aInitRelease.resolve();
+          attRelease.resolve();
+          await Promise.all([pA, pClear, pDirectS, pPersonaR]);
+
+          const rHits = hits.filter((h) => h.model === "model-r");
+          assert.equal(
+            rHits.some((h) => h.body.includes("R67A_DIRECT_FOR_S") || h.body.includes("UjY3QV9ESVJFQ1RfU19BVFRBQ0g=")),
+            false,
+            "R67-A (a): R NEVER receives unrelated direct S prompt or attachment despite overlapping Persona turn",
+          );
+          fx.dispose();
+        }
+
+        // Part (b) — Codex R66 P1 #1 & Opus R66 P3-1: Stop during `wrapRemoteModelDispatch`'s `await beforeCheck()`
+        {
+          const probeEntered = createDeferred();
+          const probeRelease = createDeferred();
+          const fx = await createRealFixture({
+            initialRaw: twoRemoteRaw,
+            installGuards: false,
+            onFetch: async (n, currentRaw) => {
+              if (n === 2) {
+                probeEntered.resolve();
+                await probeRelease.promise;
+              }
+              return currentRaw;
+            },
+          });
+          const mgr = fx.mgr as unknown as {
+            _history: unknown[];
+            initializeAgent: () => Promise<void>;
+            setActiveProvider: (id: string) => Promise<void>;
+            stopStreaming: (reason?: string) => void;
+            generateResponse: (msg: unknown) => Promise<void>;
+          };
+          const hits: Array<{ model: string; body: string }> = [];
+          const origCreateChat = fx.provReg.createChatModel!.bind(fx.provReg);
+          fx.provReg.createChatModel = (id: string, cfg?: unknown) => {
+            const modelName = String((cfg as { model?: string } | undefined)?.model ?? id);
+            const mdl = origCreateChat(id, cfg as never) as {
+              doStream?: (opts: { prompt?: unknown }) => Promise<unknown>;
+            };
+            if (id !== BROWSER_LOCAL_PROVIDER_ID && typeof mdl?.doStream === "function") {
+              const origS = mdl.doStream.bind(mdl);
+              mdl.doStream = async (opts) => {
+                hits.push({ model: modelName, body: JSON.stringify(opts?.prompt ?? []) });
+                return await origS(opts);
+              };
+            }
+            return mdl;
+          };
+          // Install guards WITHOUT awaiting startup probe so `beforeCheck()` waits on `probeRelease`!
+          await fx.installAllGuards(false);
+          await probeEntered.promise;
+          const store = new LocalChatPrivacyStore();
+          const persona = {
+            _agent: mgr,
+            _settingsModel: fx.sm,
+            model: { id: "r67b-beforecheck", messages: [] as Array<{ id: string; body?: string; sender?: { bot?: boolean } }> },
+            async _respond(_msgId: string, body: string, attachments?: unknown[]) {
+              const payload = attachments && attachments.length > 0
+                ? [
+                    { type: "text", text: body },
+                    { type: "file", data: "UjY3Ql9CRUZPUkVDSEVDS19BVFRBQ0g=", mediaType: "text/plain" },
+                  ]
+                : body;
+              await this._agent.generateResponse(payload);
+            },
+          };
+          installZeroEgressPersonaGuard(
+            persona as unknown as Parameters<typeof installZeroEgressPersonaGuard>[0],
+            store,
+          );
+          await mgr.initializeAgent();
+          // Start turn while `beforeCheck()` is awaiting `probeRelease`, then click Stop before releasing!
+          const pStopped = persona._respond("r67b-a", "R67B_STOPPED_IN_BEFORECHECK", [{ type: "file", value: "bc.txt" }]);
+          for (let i = 0; i < 6; i++) await Promise.resolve();
+          mgr.stopStreaming("User stopped during beforeCheck");
+          probeRelease.resolve();
+          await pStopped;
+
+          assert.equal(fx.counters.chat, 0, "R67-A (b): 0 underlying model calls when stopped during beforeCheck()");
+          assert.equal(hits.length, 0, "R67-A (b): underlying model.doStream NEVER invoked on aborted signal");
+          assert.equal(
+            store.isMessageLocalOnly("r67b-beforecheck", { id: "r67b-a" }, () => false),
+            true,
+            "R67-A (b): prompt stopped during beforeCheck() does NOT gain Remote provenance",
+          );
+          assert.equal(mgr._history.length, 0, "R67-A (b): stopped prompt is NOT retained in _history");
+          await mgr.setActiveProvider("S");
+          await persona._respond("r67b-s", "R67B_NEXT_ON_S", []);
+          assert.equal(
+            hits.some((h) => h.body.includes("R67B_STOPPED_IN_BEFORECHECK") || h.body.includes("UjY3Ql9CRUZPUkVDSEVDS19BVFRBQ0g=")),
+            false,
+            "R67-A (b): next turn on S NEVER receives attachment stopped during beforeCheck()",
+          );
+          fx.dispose();
+        }
+
+        // Part (c) — Codex R66 P1 #2: Stop & second clear cancel Persona turns paused in attachment processing
+        // (even after `_syncHistory` -> `setHistory`), while uncancelled Persona turns with `_syncHistory` succeed!
+        for (const cancelKind of ["stop", "clear2", "none"] as const) {
+          const fx = await createRealFixture({ initialRaw: twoRemoteRaw });
+          const mgr = fx.mgr as unknown as {
+            _agent: unknown;
+            _history: unknown[];
+            initializeAgent: () => Promise<void>;
+            clearHistory: () => Promise<void>;
+            setHistory: (msgs: unknown[]) => void;
+            stopStreaming: (reason?: string) => void;
+            generateResponse: (msg: unknown) => Promise<void>;
+          };
+          const hits: Array<{ model: string; body: string }> = [];
+          const origCreateChat = fx.provReg.createChatModel!.bind(fx.provReg);
+          fx.provReg.createChatModel = (id: string, cfg?: unknown) => {
+            const modelName = String((cfg as { model?: string } | undefined)?.model ?? id);
+            const mdl = origCreateChat(id, cfg as never) as {
+              doStream?: (opts: { prompt?: unknown }) => Promise<unknown>;
+            };
+            if (id !== BROWSER_LOCAL_PROVIDER_ID && typeof mdl?.doStream === "function") {
+              const origS = mdl.doStream.bind(mdl);
+              mdl.doStream = async (opts) => {
+                hits.push({ model: modelName, body: JSON.stringify(opts?.prompt ?? []) });
+                return await origS(opts);
+              };
+            }
+            return mdl;
+          };
+          const attEntered = createDeferred();
+          const attRelease = createDeferred();
+          const store = new LocalChatPrivacyStore();
+          const persona = {
+            _agent: mgr,
+            _settingsModel: fx.sm,
+            model: { id: `r67c-${cancelKind}`, messages: [] as Array<{ id: string; body?: string; sender?: { bot?: boolean } }> },
+            async _rebuildHistory(msgs?: readonly unknown[]) {
+              this._agent.setHistory(Array.isArray(msgs) ? [...msgs] : []);
+            },
+            async _respond(_msgId: string, body: string, attachments?: unknown[]) {
+              // Mirror real Jupyternaut Persona._respond: `_syncHistory` -> `_rebuildHistory` -> `setHistory`,
+              // then async `processAttachments`, then `generateResponse`!
+              await this._rebuildHistory([]);
+              if (attachments && attachments.length > 0) {
+                attEntered.resolve();
+                await attRelease.promise;
+              }
+              await this._agent.generateResponse([
+                { type: "text", text: body },
+                { type: "file", data: "UjY3Q19BVFRBQ0hfQ0FOQ0VM", mediaType: "text/plain" },
+              ]);
+            },
+          };
+          installZeroEgressPersonaGuard(
+            persona as unknown as Parameters<typeof installZeroEgressPersonaGuard>[0],
+            store,
+          );
+          await mgr.initializeAgent();
+          mgr._agent = null;
+          const aInitEntered = createDeferred();
+          const aInitRelease = createDeferred();
+          const origInit = mgr.initializeAgent.bind(mgr);
+          let holdFirst = true;
+          mgr.initializeAgent = async () => {
+            if (holdFirst) {
+              holdFirst = false;
+              aInitEntered.resolve();
+              await aInitRelease.promise;
+            }
+            return await origInit();
+          };
+          const pA = mgr.generateResponse("R67C_PAUSED_A");
+          await aInitEntered.promise;
+          const pClear1 = mgr.clearHistory();
+          const pTurn = persona._respond(`r67c-msg-${cancelKind}`, `R67C_BODY_${cancelKind}`, [{ type: "file", value: "c.txt" }]);
+          await attEntered.promise;
+          let pClear2: Promise<void> | undefined;
+          if (cancelKind === "stop") {
+            mgr.stopStreaming("User clicked Stop during attachment processing");
+          } else if (cancelKind === "clear2") {
+            pClear2 = mgr.clearHistory();
+          }
+          aInitRelease.resolve();
+          await pClear1;
+          if (pClear2) await pClear2;
+          attRelease.resolve();
+          await Promise.all([pA, pTurn]);
+
+          if (cancelKind === "none") {
+            assert.equal(hits.length, 1, "R67-A (c, none): uncancelled Persona turn with _syncHistory/setHistory completes cleanly");
+            assert.equal(
+              store.isMessageLocalOnly(`r67c-${cancelKind}`, { id: `r67c-msg-${cancelKind}` }, () => false),
+              false,
+              "R67-A (c, none): completed Remote turn gains Remote provenance",
+            );
+          } else {
+            assert.equal(hits.length, 0, `R67-A (c, ${cancelKind}): cancelled Persona turn paused in attachments makes 0 model calls`);
+            assert.equal(
+              store.isMessageLocalOnly(`r67c-${cancelKind}`, { id: `r67c-msg-${cancelKind}` }, () => false),
+              true,
+              `R67-A (c, ${cancelKind}): cancelled Persona turn does NOT gain Remote provenance`,
+            );
+            assert.equal(mgr._history.length, 0, `R67-A (c, ${cancelKind}): _history stays empty`);
+          }
+          fx.dispose();
+        }
+      }
     },
   );
 });
