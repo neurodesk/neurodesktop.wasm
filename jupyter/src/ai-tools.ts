@@ -57,7 +57,6 @@ import {
 } from "./ai-local-guards.ts";
 import { LocalChatPrivacyStore } from "./ai-local-privacy.ts";
 import {
-  NEURODESK_AI_SKILL,
   NEURODESK_AI_TOOL_SPECS,
   type AiToolDefinition,
   type AiToolExecuteOptions,
@@ -220,7 +219,11 @@ export const neurodeskAiToolsPlugin: JupyterFrontEndPlugin<void> = {
       }
     }
     if (skillRegistry) {
-      skillRegistry.registerSkill(NEURODESK_AI_SKILL);
+      void import("./ai-skill.ts")
+        .then(({ NEURODESK_AI_SKILL }) => {
+          skillRegistry.registerSkill(NEURODESK_AI_SKILL);
+        })
+        .catch(() => {});
     }
     if (providerRegistry && !providerRegistry.getProviderInfo(BROWSER_LOCAL_PROVIDER_ID)) {
       const privacyStore = new LocalChatPrivacyStore();

@@ -24,13 +24,13 @@ export {
   type AgentCommandPolicyResult,
   type GenericAiToolLike,
 } from "./ai-command-policy.ts";
+import { NEURODESK_AI_SKILL } from "./ai-skill.ts";
 import {
   EEG_SUPPORTED_EXTENSIONS,
   isEegSupportedPath,
   isNiiVueSupportedPath,
   isNiiVueVolumePath,
   makeAiJsonSchema,
-  NEURODESK_AI_SKILL,
   NIIVUE_SUPPORTED_EXTENSIONS,
   NIIVUE_VOLUME_EXTENSIONS,
   WORKBENCH_COMMANDS,

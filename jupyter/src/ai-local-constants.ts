@@ -413,6 +413,7 @@ export interface GuardableProviderRegistryLike {
 export interface GuardableInlineCompletionProviderLike {
   readonly identifier?: string;
   _model?: unknown;
+  _updateModel?: () => Promise<void> | void;
   fetch?: (request: unknown, context: unknown) => Promise<{ items: unknown[] }>;
 }
 
@@ -618,17 +619,39 @@ function resolveEffectiveCompleterProvider(
 const GUARDED_PROVIDER_REGISTRIES = new WeakSet<object>();
 const GUARDED_REMOTE_MODELS = new WeakSet<object>();
 const GUARDED_LIVE_AGENTS = new WeakSet<object>();
+const GUARDED_LIVE_MANAGERS = new WeakSet<object>();
 const GUARDED_COMPLETION_MANAGERS = new WeakSet<object>();
 const GUARDED_COMPLETION_PROVIDERS = new WeakSet<object>();
+const UNCERTAIN_DURABILITY_REASON = "durable settings state is uncertain until verified.";
+
+interface RemoteDispatchGuardOpts {
+  readonly beforeCheck?: () => Promise<void>;
+  readonly quickCheck?: () => void;
+}
+
+interface UncertainLockCheckOpts {
+  readonly ignoreStartupProbeLock?: boolean;
+  readonly ignoreUncertainLock?: boolean;
+}
+
+function isUncertainLockEnforced(
+  ctrl: PluginSettingsController | undefined,
+  lock: boolean | undefined,
+  opts?: UncertainLockCheckOpts,
+): boolean {
+  if (!lock || opts?.ignoreUncertainLock) return false;
+  if (opts?.ignoreStartupProbeLock && ctrl?.startupProbePending) return false;
+  return true;
+}
 
 function wrapRemoteModelDispatch(
   model: unknown,
   guardCheck: () => void,
-  beforeCheck?: () => Promise<void>,
-  quickCheck?: () => void,
+  opts?: RemoteDispatchGuardOpts,
 ): unknown {
   if (!model || typeof model !== "object") return model;
   if (isBrowserLocalLanguageModel(model) || GUARDED_REMOTE_MODELS.has(model)) return model;
+  const { beforeCheck, quickCheck } = opts ?? {};
   // Use an extensible shadow target backed by `model`'s prototype so Proxy invariants
   // NEVER force returning an unguarded frozen (`Object.freeze`) `doGenerate`/`doStream`
   // own property, while preserving `instanceof`, `in`, getters, and JS `#private` fields.
@@ -732,16 +755,13 @@ async function waitForStartupVerification(
 
 function getRemoteCompletionBlockReason(
   settingsModel: LocalModelSettingsModelLike | null | undefined,
-  opts?: { ignoreStartupProbeLock?: boolean },
+  opts?: UncertainLockCheckOpts,
 ): string | undefined {
   if (!settingsModel) return undefined;
   const existingController = getInstalledPluginSettingsController(settingsModel);
   existingController?.syncFromImmutablePluginData(settingsModel, false);
-  if (
-    existingController?.uncertainLocalCompletionLock &&
-    !(opts?.ignoreStartupProbeLock && existingController.startupProbePending)
-  ) {
-    return "Blocked remote completion dispatch: durable settings state is uncertain after a pending or failed Local routing save.";
+  if (isUncertainLockEnforced(existingController, existingController?.uncertainLocalCompletionLock, opts)) {
+    return `Blocked remote completion dispatch: ${UNCERTAIN_DURABILITY_REASON}`;
   }
   const knownLocalIds = existingController?.knownLocalProviderIds;
 
@@ -822,7 +842,7 @@ function getRemoteCompletionBlockReason(
 function makeAssertRemoteCompletionAllowed(
   settingsModel: LocalModelSettingsModelLike | null | undefined,
   isBarrierActive: () => boolean,
-  opts?: { ignoreStartupProbeLock?: boolean },
+  opts?: UncertainLockCheckOpts,
 ): () => void {
   return () => {
     if (isBarrierActive()) {
@@ -850,10 +870,12 @@ export function installZeroEgressCompletionManagerGuard(
 ): { invalidateRemoteModels: () => void } {
   const trackedProviders = new Set<GuardableInlineCompletionProviderLike>();
   const assertRemoteCompletionAllowed = makeAssertRemoteCompletionAllowed(settingsModel, isBarrierActive);
-  const assertRemoteCompletionQuick = makeAssertRemoteCompletionAllowed(settingsModel, isBarrierActive, {
-    ignoreStartupProbeLock: true,
-  });
-  const waitReady = () => waitForStartupVerification(settingsModel);
+  const compGuardOpts: RemoteDispatchGuardOpts = {
+    beforeCheck: () => waitForStartupVerification(settingsModel),
+    quickCheck: makeAssertRemoteCompletionAllowed(settingsModel, isBarrierActive, {
+      ignoreStartupProbeLock: true,
+    }),
+  };
 
   const isTargetAiCompleter = (provider: GuardableInlineCompletionProviderLike): boolean =>
     Boolean(
@@ -866,10 +888,13 @@ export function installZeroEgressCompletionManagerGuard(
     if (!next || typeof next !== "object") return next;
     if (isBrowserLocalLanguageModel(next)) return next;
     if (isBarrierActive()) return null;
-    if (getRemoteCompletionBlockReason(settingsModel, { ignoreStartupProbeLock: true })) {
+    // Preserve (and wrap) an existing Remote `_model` across transient uncertain locks (e.g.
+    // an unobserved `toolsEnabled` save) so `AICompletionProvider` recovers once the lock clears,
+    // while still blocking every `doGenerate`/`doStream`/`fetch` call while locked.
+    if (getRemoteCompletionBlockReason(settingsModel, { ignoreUncertainLock: true })) {
       return null;
     }
-    return wrapRemoteModelDispatch(next, assertRemoteCompletionAllowed, waitReady, assertRemoteCompletionQuick);
+    return wrapRemoteModelDispatch(next, assertRemoteCompletionAllowed, compGuardOpts);
   };
 
   const guardInlineProvider = (provider: GuardableInlineCompletionProviderLike | null | undefined) => {
@@ -905,7 +930,11 @@ export function installZeroEgressCompletionManagerGuard(
         if (isBarrierActive()) {
           return { items: [] };
         }
-        await waitReady();
+        // Browser-local models never egress remotely, so do not stall them on a paused startup probe.
+        const isLocalModel = Boolean(provider._model && isBrowserLocalLanguageModel(provider._model));
+        if (!isLocalModel) {
+          await compGuardOpts.beforeCheck?.();
+        }
         if (settingsModel) {
           const current = resolveEffectiveCompleterProvider(settingsModel);
           if (!current) {
@@ -916,6 +945,10 @@ export function installZeroEgressCompletionManagerGuard(
             if (!provider._model || !isBrowserLocalLanguageModel(provider._model)) {
               return { items: [] };
             }
+          } else if (!provider._model && typeof provider._updateModel === "function") {
+            try {
+              await provider._updateModel();
+            } catch {}
           }
         }
         if (provider._model && !isBrowserLocalLanguageModel(provider._model)) {
@@ -923,8 +956,7 @@ export function installZeroEgressCompletionManagerGuard(
             provider._model = wrapRemoteModelDispatch(
               provider._model,
               assertRemoteCompletionAllowed,
-              waitReady,
-              assertRemoteCompletionQuick,
+              compGuardOpts,
             );
           } catch {}
         }
@@ -944,6 +976,16 @@ export function installZeroEgressCompletionManagerGuard(
 
   if (settingsModel) {
     installPluginSettingsDurabilityObserver(settingsModel);
+    // Recover any `AICompletionProvider` whose `_model` became null during a transient lock
+    // (e.g. `stateChanged` firing during a successful unmanaged save before the lock cleared).
+    subscribeLocalAiSettingsChange(() => {
+      if (isBarrierActive() || getRemoteCompletionBlockReason(settingsModel)) return;
+      for (const provider of trackedProviders) {
+        if (!provider._model && typeof provider._updateModel === "function") {
+          void provider._updateModel();
+        }
+      }
+    });
   }
 
   scanRegistered();
@@ -980,18 +1022,20 @@ export function installZeroEgressCompletionManagerGuard(
 function guardLiveChatManager(
   mgr: LocalChatManagerLike | null | undefined,
   assertRemoteChatAllowed: () => void,
-  beforeCheck?: () => Promise<void>,
-  quickCheck?: () => void,
+  opts?: RemoteDispatchGuardOpts,
 ): void {
   if (!mgr || typeof mgr !== "object") return;
-  const cfg = mgr._agentConfig as { model?: unknown } | null | undefined;
-  let wrappedConfigModel = false;
-  if (cfg?.model && !isBrowserLocalLanguageModel(cfg.model) && !GUARDED_REMOTE_MODELS.has(cfg.model as object)) {
-    try {
-      cfg.model = wrapRemoteModelDispatch(cfg.model, assertRemoteChatAllowed, beforeCheck, quickCheck);
-      wrappedConfigModel = true;
-    } catch {}
-  }
+  const { beforeCheck, quickCheck } = opts ?? {};
+
+  const wrapCfgModel = (cfg: { model?: unknown } | null | undefined): boolean => {
+    if (cfg?.model && !isBrowserLocalLanguageModel(cfg.model) && !GUARDED_REMOTE_MODELS.has(cfg.model as object)) {
+      try {
+        cfg.model = wrapRemoteModelDispatch(cfg.model, assertRemoteChatAllowed, opts);
+        return true;
+      } catch {}
+    }
+    return false;
+  };
 
   const guardAgentInstance = (agent: NonNullable<LocalChatManagerLike["_agent"]>) => {
     const settings = agent.settings as { model?: unknown } | null | undefined;
@@ -1001,7 +1045,7 @@ function guardLiveChatManager(
       !GUARDED_REMOTE_MODELS.has(settings.model as object)
     ) {
       try {
-        settings.model = wrapRemoteModelDispatch(settings.model, assertRemoteChatAllowed, beforeCheck, quickCheck);
+        settings.model = wrapRemoteModelDispatch(settings.model, assertRemoteChatAllowed, opts);
       } catch {}
     }
     if (!GUARDED_LIVE_AGENTS.has(agent)) {
@@ -1033,20 +1077,64 @@ function guardLiveChatManager(
     }
   };
 
+  const wrappedExistingCfg = wrapCfgModel(mgr._agentConfig as { model?: unknown } | null | undefined);
   if (mgr._agent && typeof mgr._agent === "object") {
     guardAgentInstance(mgr._agent);
   }
-  if (wrappedConfigModel && typeof mgr._rebuildAgent === "function") {
+
+  // Intercept future `_agentConfig` and `_agent` assignments so an already-initializing
+  // `AgentManager` (whose `_createModel()` returned an unwrapped model before guard install)
+  // is wrapped the instant `_prepareAgentConfig()` or `_rebuildAgent()` assigns it.
+  if (!GUARDED_LIVE_MANAGERS.has(mgr)) {
+    GUARDED_LIVE_MANAGERS.add(mgr);
+    let currentCfg = mgr._agentConfig;
+    try {
+      Object.defineProperty(mgr, "_agentConfig", {
+        configurable: true,
+        enumerable: true,
+        get: () => currentCfg,
+        set: (next: LocalChatManagerLike["_agentConfig"]) => {
+          currentCfg = next;
+          wrapCfgModel(next as { model?: unknown } | null | undefined);
+        },
+      });
+    } catch {}
+    let currentAgent = mgr._agent;
+    try {
+      Object.defineProperty(mgr, "_agent", {
+        configurable: true,
+        enumerable: true,
+        get: () => currentAgent,
+        set: (next: LocalChatManagerLike["_agent"]) => {
+          currentAgent = next;
+          if (next && typeof next === "object") {
+            guardAgentInstance(next);
+          }
+        },
+      });
+    } catch {}
+    if (typeof mgr._rebuildAgent === "function") {
+      const origRebuild = mgr._rebuildAgent.bind(mgr);
+      mgr._rebuildAgent = () => {
+        wrapCfgModel(mgr._agentConfig as { model?: unknown } | null | undefined);
+        const res = origRebuild();
+        if (mgr._agent && typeof mgr._agent === "object") {
+          guardAgentInstance(mgr._agent);
+        }
+        return res;
+      };
+    }
+  }
+
+  if (wrappedExistingCfg && typeof mgr._rebuildAgent === "function") {
     try {
       mgr._rebuildAgent();
-      if (mgr._agent && typeof mgr._agent === "object") {
-        guardAgentInstance(mgr._agent);
-      }
     } catch {}
   }
 }
 
 const MODEL_RUNTIMES = new WeakMap<object, Set<LocalAiActivationRuntime>>();
+const MODEL_CHAT_GUARDS = new WeakMap<object, (mgr: LocalChatManagerLike) => void>();
 const EXPLICIT_MANAGER_OVERRIDES = new WeakMap<object, string>();
 
 /**
@@ -1077,14 +1165,23 @@ function registerModelRuntime(
     set = new Set<LocalAiActivationRuntime>();
     MODEL_RUNTIMES.set(settingsModel, set);
   }
+  const isNew = !set.has(runtime);
   set.add(runtime);
   getInstalledPluginSettingsController(settingsModel)?.registeredRuntimes.add(runtime);
+  if (isNew) {
+    const guardMgr = MODEL_CHAT_GUARDS.get(settingsModel);
+    if (guardMgr) {
+      for (const mgr of runtime.getLiveManagers?.() ?? []) {
+        guardMgr(mgr);
+      }
+    }
+  }
 }
 
 function isLocalConfiguredForAllChats(
   settingsModel: LocalModelSettingsModelLike | null | undefined,
   runtime?: LocalAiActivationRuntime,
-  opts?: { ignoreStartupProbeLock?: boolean },
+  opts?: UncertainLockCheckOpts,
 ): boolean {
   if (!settingsModel) return false;
   registerModelRuntime(settingsModel, runtime);
@@ -1093,9 +1190,10 @@ function isLocalConfiguredForAllChats(
   // synchronous `createChatModel` inside `stateChanged` after a completed local→remote switch
   // sees the fresh durable default immediately (while pending saves still see the prior local default).
   existingController?.syncFromImmutablePluginData(settingsModel, false);
-  const enforceUncertainChatLock = Boolean(
-    existingController?.uncertainLocalChatLock &&
-      !(opts?.ignoreStartupProbeLock && existingController.startupProbePending),
+  const enforceUncertainChatLock = isUncertainLockEnforced(
+    existingController,
+    existingController?.uncertainLocalChatLock,
+    opts,
   );
   if (enforceUncertainChatLock) {
     return true;
@@ -1215,14 +1313,17 @@ export function installZeroEgressProviderRegistryGuard(
   GUARDED_PROVIDER_REGISTRIES.add(registry);
 
   const assertRemoteCompletionAllowed = makeAssertRemoteCompletionAllowed(settingsModel, isBarrierActive);
-  const assertRemoteCompletionQuick = makeAssertRemoteCompletionAllowed(settingsModel, isBarrierActive, {
-    ignoreStartupProbeLock: true,
-  });
   const waitReady = () => waitForStartupVerification(settingsModel);
+  const compGuardOpts: RemoteDispatchGuardOpts = {
+    beforeCheck: waitReady,
+    quickCheck: makeAssertRemoteCompletionAllowed(settingsModel, isBarrierActive, {
+      ignoreStartupProbeLock: true,
+    }),
+  };
 
   const getChatBlockMessage = (
     prefix: string,
-    opts?: { ignoreStartupProbeLock?: boolean },
+    opts?: UncertainLockCheckOpts,
   ): string | undefined => {
     if (!settingsModel) return undefined;
     if (
@@ -1230,32 +1331,27 @@ export function installZeroEgressProviderRegistryGuard(
       isLocalConfiguredForAllChats(settingsModel, runtime, opts)
     ) {
       const ctrl = getInstalledPluginSettingsController(settingsModel);
-      if (ctrl?.uncertainLocalChatLock && !(opts?.ignoreStartupProbeLock && ctrl.startupProbePending)) {
-        return `${prefix}: durable settings state is uncertain after a pending or failed Local routing save.`;
+      if (isUncertainLockEnforced(ctrl, ctrl?.uncertainLocalChatLock, opts)) {
+        return `${prefix}: ${UNCERTAIN_DURABILITY_REASON}`;
       }
       return `${prefix}: Neurodesk Local zero-egress mode is active.`;
     }
     return undefined;
   };
 
-  const assertRemoteChatQuick = () => {
+  const makeAssertRemoteChat = (opts?: UncertainLockCheckOpts) => () => {
     if (isBarrierActive()) {
       throw new Error("Blocked remote chat dispatch during Neurodesk Local activation.");
     }
-    const msg = getChatBlockMessage("Blocked remote chat dispatch", { ignoreStartupProbeLock: true });
+    const msg = getChatBlockMessage("Blocked remote chat dispatch", opts);
     if (msg) {
       throw new Error(msg);
     }
   };
-
-  const assertRemoteChatAllowed = () => {
-    if (isBarrierActive()) {
-      throw new Error("Blocked remote chat dispatch during Neurodesk Local activation.");
-    }
-    const msg = getChatBlockMessage("Blocked remote chat dispatch");
-    if (msg) {
-      throw new Error(msg);
-    }
+  const assertRemoteChatAllowed = makeAssertRemoteChat();
+  const chatGuardOpts: RemoteDispatchGuardOpts = {
+    beforeCheck: waitReady,
+    quickCheck: makeAssertRemoteChat({ ignoreStartupProbeLock: true }),
   };
 
   if (typeof registry.createCompletionModel === "function") {
@@ -1285,7 +1381,7 @@ export function installZeroEgressProviderRegistryGuard(
       const created = origCreateCompletion(id, options);
       return id === BROWSER_LOCAL_PROVIDER_ID
         ? created
-        : wrapRemoteModelDispatch(created, assertRemoteCompletionAllowed, waitReady, assertRemoteCompletionQuick);
+        : wrapRemoteModelDispatch(created, assertRemoteCompletionAllowed, compGuardOpts);
     };
   }
 
@@ -1306,13 +1402,18 @@ export function installZeroEgressProviderRegistryGuard(
       const created = origCreateChat(id, options);
       return id === BROWSER_LOCAL_PROVIDER_ID
         ? created
-        : wrapRemoteModelDispatch(created, assertRemoteChatAllowed, waitReady, assertRemoteChatQuick);
+        : wrapRemoteModelDispatch(created, assertRemoteChatAllowed, chatGuardOpts);
     };
   }
 
-  // Wrap any already-constructed remote chat models AND live ToolLoopAgent instances created before guard installation.
+  const guardMgrFn = (mgr: LocalChatManagerLike) =>
+    guardLiveChatManager(mgr, assertRemoteChatAllowed, chatGuardOpts);
+  if (settingsModel) {
+    MODEL_CHAT_GUARDS.set(settingsModel, guardMgrFn);
+  }
+  // Wrap any already-constructed (or still-initializing) chat managers created before guard install.
   for (const mgr of runtime?.getLiveManagers?.() ?? []) {
-    guardLiveChatManager(mgr, assertRemoteChatAllowed, waitReady, assertRemoteChatQuick);
+    guardMgrFn(mgr);
   }
 
   // Observe settings durability from startup so even fresh sessions that never clicked Activate
@@ -1434,6 +1535,7 @@ interface PluginSettingsController {
   uncertainLocalCompletionLock: boolean;
   startupProbePending: boolean;
   startupProbePromise: Promise<void> | undefined;
+  startupProbeResolve: (() => void) | undefined;
   latestSettingsModel: LocalModelSettingsModelLike;
   latestRawSettings: ObservableRawSettings | null | undefined;
   lastSeenPluginData: PluginDataSnapshot | undefined;
@@ -2175,6 +2277,9 @@ function ensurePluginSettingsController(
       : undefined;
   let activeManagedLoadDepth = 0;
   let drainingUnmanagedSaves = false;
+  let storageSaveCommitEpoch = 0;
+  let storageFetchSeq = 0;
+  let lastCommittedFetchSeq = 0;
   let storagePluginReplaceEpoch = 0;
   let unmanagedSettlementEpoch = 0;
   let startedManagedOpEpoch = 0;
@@ -2230,6 +2335,7 @@ function ensurePluginSettingsController(
     uncertainLocalCompletionLock: initialUncertain,
     startupProbePending: false,
     startupProbePromise: undefined,
+    startupProbeResolve: undefined,
     latestSettingsModel: settingsModel,
     latestRawSettings: rawSettings,
     // Record any pre-existing unverified plugin.data object so `syncFromImmutablePluginData`
@@ -2844,7 +2950,21 @@ function ensurePluginSettingsController(
     }
     const probeWriteEpoch = controller.writeEpoch;
     const probeUnmEpoch = unmanagedSettlementEpoch;
-    const probePromise = origConnectorFetchBound(pluginId)
+    let resolveWaiter: (() => void) | undefined;
+    let waiterPromise: Promise<void> | undefined;
+    if (opts.isStartup) {
+      const prevResolve = controller.startupProbeResolve;
+      waiterPromise = new Promise<void>((res) => {
+        resolveWaiter = res;
+      });
+      if (prevResolve) {
+        waiterPromise.then(prevResolve, prevResolve);
+      }
+      controller.startupProbePending = !hasRawRoutingMismatch(controller.latestRawSettings);
+      controller.startupProbePromise = waiterPromise;
+      controller.startupProbeResolve = resolveWaiter;
+    }
+    origConnectorFetchBound(pluginId)
       .then(
         (fetched) => {
           if (
@@ -2931,20 +3051,27 @@ function ensurePluginSettingsController(
         () => {},
       )
       .finally(() => {
-        if (opts.isStartup && controller.startupProbePromise === probePromise) {
+        if (opts.isStartup && waiterPromise && controller.startupProbePromise === waiterPromise) {
           controller.startupProbePending = false;
           controller.startupProbePromise = undefined;
+          controller.startupProbeResolve = undefined;
+          resolveWaiter?.();
         }
       });
-    if (opts.isStartup) {
-      controller.startupProbePending = !initialRawMismatch;
-      controller.startupProbePromise = probePromise;
-    }
   };
 
-  const clearStartupProbe = (): void => {
+  const clearStartupProbe = (chain?: Promise<unknown>): void => {
+    const prevResolve = controller.startupProbeResolve;
     controller.startupProbePending = false;
     controller.startupProbePromise = undefined;
+    controller.startupProbeResolve = undefined;
+    if (prevResolve) {
+      if (chain) {
+        chain.then(prevResolve, prevResolve);
+      } else {
+        prevResolve();
+      }
+    }
   };
 
   controller.watchUnmanagedPendingSave = (): void => {
@@ -3025,6 +3152,7 @@ function ensurePluginSettingsController(
                 controller.lastSeenPluginData = currentData;
               }
             } else {
+              unmanagedSawRoutingSave = false;
               runReadOnlyDurableVerificationProbe({ allowPromoteClean: true });
             }
           }
@@ -3772,6 +3900,18 @@ function ensurePluginSettingsController(
             controller.modelDuplicateChain = undefined;
           }
         }
+        if (
+          canStartupProbe &&
+          !controller.hasVerifiedDurableSnapshot &&
+          !controller.dirtyAfterFailure &&
+          controller.pendingWrites === 0 &&
+          controller.unmanagedPendingSaves.size === 0 &&
+          !controller.hasPendingRegistrySave() &&
+          !unmanagedSawRoutingSave &&
+          !controller.startupProbePending
+        ) {
+          runReadOnlyDurableVerificationProbe({ allowPromoteClean: true, isStartup: true });
+        }
         notifyDurabilityStatusIfChanged();
       }
     });
@@ -3807,7 +3947,16 @@ function ensurePluginSettingsController(
         );
       };
     }
-    const trustedLoadPayloads = new WeakSet<object>();
+    const trustedLoadMeta = new WeakMap<
+      object,
+      {
+        readonly isManaged: boolean;
+        readonly fetchSeq: number;
+        readonly saveCommitEpoch: number;
+        readonly settleEpoch: number;
+        readonly managedOpEpoch: number;
+      }
+    >();
     const forceTransformPayloads = new WeakSet<object>();
     const forceTransformMeta = new WeakMap<
       object,
@@ -3858,7 +4007,11 @@ function ensurePluginSettingsController(
           controller.uncertainLocalChatLock = true;
           controller.uncertainLocalCompletionLock = true;
         }
-        return origConnectorSave(targetPlugin, raw);
+        const res = await origConnectorSave(targetPlugin, raw);
+        if (targetPlugin === pluginId) {
+          storageSaveCommitEpoch += 1;
+        }
+        return res;
       };
     }
     if (registry.connector && typeof registry.connector.fetch === "function") {
@@ -3869,13 +4022,21 @@ function ensurePluginSettingsController(
         if (targetPlugin !== pluginId) {
           return origConnectorFetch(targetPlugin);
         }
+        const isManaged = activeManagedLoadDepth > 0;
         const initiatedTrusted =
-          activeManagedLoadDepth > 0 ||
+          isManaged ||
           controller.unmanagedPendingSaves.size > 0 ||
           controller.hasPendingRegistrySave();
+        const fetchMeta = {
+          isManaged,
+          fetchSeq: ++storageFetchSeq,
+          saveCommitEpoch: storageSaveCommitEpoch,
+          settleEpoch: unmanagedSettlementEpoch,
+          managedOpEpoch: startedManagedOpEpoch,
+        };
         const fetched = await origConnectorFetch(targetPlugin);
         if (initiatedTrusted && fetched && typeof fetched === "object") {
-          trustedLoadPayloads.add(fetched as object);
+          trustedLoadMeta.set(fetched as object, fetchMeta);
         }
         return fetched;
       };
@@ -3897,21 +4058,20 @@ function ensurePluginSettingsController(
               preExistingManagers: snapshotLiveManagers(),
             })
           : undefined;
-        const wasTrusted =
+        const fetchMeta =
           phase === "fetch" &&
           !isForceInput &&
-          Boolean(
-            plugin &&
-              typeof plugin === "object" &&
-              (plugin as { id?: unknown }).id === pluginId &&
-              trustedLoadPayloads.has(plugin as object),
-          );
+          plugin &&
+          typeof plugin === "object" &&
+          (plugin as { id?: unknown }).id === pluginId
+            ? trustedLoadMeta.get(plugin as object)
+            : undefined;
         const transformed = await origTransform(phase, plugin);
         if (isForceInput && ftMetaAtStart && transformed && typeof transformed === "object") {
           forceTransformPayloads.add(transformed as object);
           forceTransformMeta.set(transformed as object, ftMetaAtStart);
-        } else if (wasTrusted && transformed && typeof transformed === "object") {
-          trustedLoadPayloads.add(transformed as object);
+        } else if (fetchMeta && transformed && typeof transformed === "object") {
+          trustedLoadMeta.set(transformed as object, fetchMeta);
         }
         return transformed;
       };
@@ -3927,14 +4087,18 @@ function ensurePluginSettingsController(
           schema?: Record<string, unknown>;
         },
         shouldCommit?: () => boolean,
+        commitFetchSeq?: number,
       ): Promise<void> =>
         runSerializedInternalLoad(async () => {
           // Re-check epoch/active guards INSIDE the serialized internal-load chain so a stale
-          // replacement fetch queued behind a newer Local commit can never overwrite it.
+          // replacement or concurrent pre-install reload can never overwrite a newer Local commit.
           if (shouldCommit && !shouldCommit()) return;
           await origInternalLoad(payload);
           storagePluginReplaceEpoch += 1;
-          unmanagedSettlementEpoch += 1;
+          lastCommittedFetchSeq = Math.max(
+            lastCommittedFetchSeq,
+            commitFetchSeq ?? ++storageFetchSeq,
+          );
           const currentPlugin = registry.plugins?.[pluginId];
           const loadedData = payload.data ?? currentPlugin?.data;
           if (
@@ -3962,12 +4126,12 @@ function ensurePluginSettingsController(
         if (isForceTransformOfExisting && data && typeof data === "object") {
           forceTransformPayloads.delete(data as object);
         }
-        const isTrustedPayload = Boolean(
-          data && typeof data === "object" && trustedLoadPayloads.has(data as object),
-        );
-        if (isTrustedPayload && data && typeof data === "object") {
-          trustedLoadPayloads.delete(data as object);
+        const fetchMeta =
+          data && typeof data === "object" ? trustedLoadMeta.get(data as object) : undefined;
+        if (fetchMeta && data && typeof data === "object") {
+          trustedLoadMeta.delete(data as object);
         }
+        const isTrustedPayload = Boolean(fetchMeta);
         const pluginAlreadyLoaded = Boolean(registry.plugins?.[pluginId]);
         const shouldIntercept = hasWrappedConnectorFetch
           ? isTargetPlugin &&
@@ -3985,6 +4149,7 @@ function ensurePluginSettingsController(
             drainingUnmanagedSaves ||
             controller.unmanagedPendingSaves.size > 0 ||
             (controller.pendingWrites === 0 && controller.hasPendingRegistrySave());
+          const saveCommitEpochStart = storageSaveCommitEpoch;
           const loadEpochStart = unmanagedSettlementEpoch;
           const managedOpEpochStart = startedManagedOpEpoch;
           const runFreshLoad = async (unserialized: boolean) => {
@@ -3996,6 +4161,7 @@ function ensurePluginSettingsController(
                 ? (origConnectorFetchBound ?? registry.connector?.fetch?.bind(registry.connector))
                 : registry.connector?.fetch?.bind(registry.connector);
               if (typeof fetchFn === "function") {
+                const freshFetchSeq = ++storageFetchSeq;
                 const fresh = await fetchFn(pluginId);
                 if (fresh === undefined) {
                   throw new Error(`Could not fetch fresh settings for ${pluginId}.`);
@@ -4005,9 +4171,11 @@ function ensurePluginSettingsController(
                     ? await registry._transform("fetch", fresh)
                     : fresh;
                 if (transformed && typeof transformed === "object") {
-                  trustedLoadPayloads.delete(transformed as object);
+                  trustedLoadMeta.delete(transformed as object);
                 }
                 const stillValid = () =>
+                  freshFetchSeq > lastCommittedFetchSeq &&
+                  storageSaveCommitEpoch === saveCommitEpochStart &&
                   unmanagedSettlementEpoch === loadEpochStart &&
                   startedManagedOpEpoch === managedOpEpochStart &&
                   activeManagedLoadDepth === 0;
@@ -4022,6 +4190,7 @@ function ensurePluginSettingsController(
                     schema?: Record<string, unknown>;
                   },
                   unserialized ? stillValid : undefined,
+                  freshFetchSeq,
                 );
               } else if (origReload) {
                 await origReload(pluginId);
@@ -4040,7 +4209,16 @@ function ensurePluginSettingsController(
           return controller.enqueue(() => runFreshLoad(false));
         }
         if (isTargetPlugin && !isForceTransformOfExisting) {
-          return commitStorageBackedLoad(data);
+          const guardUnmanaged =
+            fetchMeta && !fetchMeta.isManaged
+              ? () =>
+                  fetchMeta.fetchSeq > lastCommittedFetchSeq &&
+                  storageSaveCommitEpoch === fetchMeta.saveCommitEpoch &&
+                  unmanagedSettlementEpoch === fetchMeta.settleEpoch &&
+                  startedManagedOpEpoch === fetchMeta.managedOpEpoch &&
+                  activeManagedLoadDepth === 0
+              : undefined;
+          return commitStorageBackedLoad(data, guardUnmanaged, fetchMeta?.fetchSeq);
         }
         if (isForceTransformOfExisting) {
           const ftMeta =
@@ -4082,6 +4260,18 @@ function ensurePluginSettingsController(
                 });
               }
             }
+            // Retry startup verification once `load(id, true)` repopulates `data.user` so a clean
+            // force-transform in flight during guard installation never leaves locks stuck.
+            if (
+              canStartupProbe &&
+              !controller.hasVerifiedDurableSnapshot &&
+              controller.pendingWrites === 0 &&
+              controller.unmanagedPendingSaves.size === 0 &&
+              !controller.hasPendingRegistrySave() &&
+              !unmanagedSawRoutingSave
+            ) {
+              runReadOnlyDurableVerificationProbe({ allowPromoteClean: true, isStartup: true });
+            }
           });
         }
         return origInternalLoad(data);
@@ -4095,7 +4285,6 @@ function ensurePluginSettingsController(
           return origReload(targetPlugin);
         }
         controller.watchUnmanagedPendingSave();
-        clearStartupProbe();
         controller.pendingWrites += 1;
         controller.pendingRoutingWrites += 1;
         controller.writeEpoch += 1;
@@ -4131,6 +4320,7 @@ function ensurePluginSettingsController(
             notifyDurabilityStatusIfChanged();
           }
         });
+        clearStartupProbe(queued);
         notifyDurabilityStatusIfChanged();
         return queued;
       };

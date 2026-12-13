@@ -11259,13 +11259,18 @@ test("Wave AH Round 28 regressions (real SettingRegistry 4.6.7 + Jupyternaut 0.2
       readonly activeProvider: string;
       setActiveProvider: (id: string) => void;
       initializeAgent: () => Promise<void>;
+      generateResponse: (msg: string) => Promise<unknown>;
     }>;
     createAgent: (opts: Record<string, unknown>) => {
       _activeProvider: string;
       readonly activeProvider: string;
       setActiveProvider: (id: string) => void;
       initializeAgent: () => Promise<void>;
+      generateResponse: (msg: string) => Promise<unknown>;
     };
+  };
+  let AICompletionProviderCtor: new (opts: Record<string, unknown>) => GuardableInlineCompletionProviderLike & {
+    fetch: (request: { text: string; offset: number }, context: { widget: unknown }) => Promise<{ items: unknown[] }>;
   };
   const schema = JSON.parse(
     fs.readFileSync(
@@ -11285,6 +11290,12 @@ test("Wave AH Round 28 regressions (real SettingRegistry 4.6.7 + Jupyternaut 0.2
               encodeURIComponent(
                 `import j from ${JSON.stringify(json5MjsUrl)}; export default j; export const parse = j.parse; export const stringify = j.stringify;`,
               ),
+            shortCircuit: true,
+          };
+        }
+        if (fromJupPkg && specifier === "@jupyterlab/notebook") {
+          return {
+            url: "data:text/javascript,export class NotebookPanel {}",
             shortCircuit: true,
           };
         }
@@ -11330,10 +11341,14 @@ test("Wave AH Round 28 regressions (real SettingRegistry 4.6.7 + Jupyternaut 0.2
     const jupAiLib = path.join(jupNodeModules, "@jupyter-ai/jupyternaut-lite/lib");
     const smMod = await import(pathToFileURL(path.join(jupAiLib, "models/settings-model.js")).href);
     const agentMod = await import(pathToFileURL(path.join(jupAiLib, "agent.js")).href);
+    const compMod = await import(
+      pathToFileURL(path.join(jupAiLib, "completion/completion-provider.js")).href
+    );
     SettingRegistryCtor = regMod.SettingRegistry;
     json5Parse = json5Mod.default.parse;
     AISettingsModelCtor = smMod.AISettingsModel;
     AgentManagerFactoryCtor = agentMod.AgentManagerFactory;
+    AICompletionProviderCtor = compMod.AICompletionProvider;
   } finally {
     hooksHandle?.deregister?.();
     if (!savedGlobals.hasElement) delete (globalThis as Record<string, unknown>).Element;
@@ -11409,43 +11424,95 @@ test("Wave AH Round 28 regressions (real SettingRegistry 4.6.7 + Jupyternaut 0.2
       createChatModel: (id: string) => {
         if (id === BROWSER_LOCAL_PROVIDER_ID) {
           const localModel = {
+            specificationVersion: "v3",
             provider: BROWSER_LOCAL_PROVIDER_ID,
             modelId: qwenId,
-            doGenerate: async () => ({ text: "local" }),
-            doStream: async () => ({}),
+            supportedUrls: {},
+            doGenerate: async () => ({
+              content: [{ type: "text", text: "local" }],
+              finishReason: "stop",
+              usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 },
+              warnings: [],
+            }),
+            doStream: async () => ({
+              stream: new ReadableStream({
+                start(ctrl) {
+                  ctrl.enqueue({ type: "text-delta", id: "t1", delta: "local" });
+                  ctrl.enqueue({
+                    type: "finish",
+                    finishReason: "stop",
+                    usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 },
+                  });
+                  ctrl.close();
+                },
+              }),
+            }),
           };
           markBrowserLocalLanguageModel(localModel);
           return localModel;
         }
         return {
+          specificationVersion: "v3",
           provider: id,
           modelId: "gpt-4",
+          supportedUrls: {},
           doGenerate: async () => {
             remoteChatCalls += 1;
-            return { text: "remote-chat" };
+            return {
+              content: [{ type: "text", text: "remote-chat" }],
+              finishReason: "stop",
+              usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 },
+              warnings: [],
+            };
           },
           doStream: async () => {
             remoteChatCalls += 1;
-            return { stream: [] };
+            return {
+              stream: new ReadableStream({
+                start(ctrl) {
+                  ctrl.enqueue({ type: "text-delta", id: "t1", delta: "remote-chat" });
+                  ctrl.enqueue({
+                    type: "finish",
+                    finishReason: "stop",
+                    usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 },
+                  });
+                  ctrl.close();
+                },
+              }),
+            };
           },
         };
       },
       createCompletionModel: (id: string) => {
         if (id === BROWSER_LOCAL_PROVIDER_ID) {
           const localComp = {
+            specificationVersion: "v3",
             provider: BROWSER_LOCAL_PROVIDER_ID,
             modelId: qwenId,
-            doGenerate: async () => ({ text: "local-comp" }),
+            supportedUrls: {},
+            doGenerate: async () => ({
+              content: [{ type: "text", text: "local_comp()" }],
+              finishReason: "stop",
+              usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 },
+              warnings: [],
+            }),
           };
           markBrowserLocalLanguageModel(localComp);
           return localComp;
         }
         return {
+          specificationVersion: "v3",
           provider: id,
           modelId: "gpt-4",
+          supportedUrls: {},
           doGenerate: async () => {
             remoteCompCalls += 1;
-            return { text: "remote-comp" };
+            return {
+              content: [{ type: "text", text: "remote_comp()" }],
+              finishReason: "stop",
+              usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 },
+              warnings: [],
+            };
           },
         };
       },
@@ -11821,6 +11888,376 @@ test("Wave AH Round 28 regressions (real SettingRegistry 4.6.7 + Jupyternaut 0.2
       await Promise.all([upP, setP]);
       const dur = env.getDurable() as { providers: Array<{ id: string; headers?: Record<string, string> }> };
       assert.deepEqual(dur.providers[0].headers, { A: "rotated" });
+    }
+  });
+
+  await t.test("Round 29 Codex P0 #1: pre-install reload cannot overwrite a newer Local commit (nor falsely activate Local on reverse)", async () => {
+    // Forward: durable Remote -> reload(id) + set(defaultProvider, "L") + sync guard install -> pause reload fetch -> L commits -> release reload
+    {
+      const reloadPaused = createDeferred();
+      const reloadRelease = createDeferred();
+      let pausedReloadFetch = false;
+      const env = await makeRealEnv(
+        {
+          providers: [
+            { id: "R", name: "Remote", provider: "openai", model: "gpt-4" },
+            { id: "L", name: "Local", provider: BROWSER_LOCAL_PROVIDER_ID, model: qwenId },
+          ],
+          defaultProvider: "R",
+          useSameProviderForChatAndCompleter: true,
+        },
+        {
+          onFetch: async (n, raw) => {
+            if (n === 2 && !pausedReloadFetch) {
+              pausedReloadFetch = true;
+              const staleRemote = raw;
+              reloadPaused.resolve();
+              await reloadRelease.promise;
+              return staleRemote;
+            }
+            return raw;
+          },
+        },
+      );
+      const reloadP = env.registry.reload(PLUGIN_ID);
+      const saveP = env.registry.set(PLUGIN_ID, "defaultProvider", "L");
+      installZeroEgressProviderRegistryGuard(env.providerRegistry, env.settingsModel, () => false);
+      await reloadPaused.promise;
+      await saveP;
+      reloadRelease.resolve();
+      await reloadP;
+      assert.equal(env.getDurable().defaultProvider, "L");
+      assert.equal(env.settingsModel.config?.defaultProvider, "L");
+      assert.throws(() => env.providerRegistry.createChatModel!("openai", {}), /Blocked/i);
+      const comp = env.providerRegistry.createCompletionModel!("openai", {});
+      assert.ok(comp && (comp as { provider?: string }).provider === BROWSER_LOCAL_PROVIDER_ID);
+      assert.equal(env.getRemoteChatCalls(), 0);
+      assert.equal(env.getRemoteCompCalls(), 0);
+    }
+
+    // Reverse: durable Local -> reload(id) + set(defaultProvider, "R") + sync guard install -> pause reload fetch -> R commits -> release reload -> NOT Local active
+    {
+      const reloadPaused = createDeferred();
+      const reloadRelease = createDeferred();
+      let pausedReloadFetch = false;
+      const env = await makeRealEnv(
+        {
+          providers: [
+            { id: "R", name: "Remote", provider: "openai", model: "gpt-4" },
+            { id: "L", name: "Local", provider: BROWSER_LOCAL_PROVIDER_ID, model: qwenId },
+          ],
+          defaultProvider: "L",
+          useSameProviderForChatAndCompleter: true,
+        },
+        {
+          onFetch: async (n, raw) => {
+            if (n === 2 && !pausedReloadFetch) {
+              pausedReloadFetch = true;
+              const staleLocal = raw;
+              reloadPaused.resolve();
+              await reloadRelease.promise;
+              return staleLocal;
+            }
+            return raw;
+          },
+        },
+      );
+      const reloadP = env.registry.reload(PLUGIN_ID);
+      const saveP = env.registry.set(PLUGIN_ID, "defaultProvider", "R");
+      installZeroEgressProviderRegistryGuard(env.providerRegistry, env.settingsModel, () => false);
+      await reloadPaused.promise;
+      await saveP;
+      reloadRelease.resolve();
+      await reloadP;
+      assert.equal(env.getDurable().defaultProvider, "R");
+      assert.equal(env.settingsModel.config?.defaultProvider, "R");
+      assert.equal(isBrowserLocalActiveInSettings(env.settingsModel), false);
+    }
+  });
+
+  await t.test("Round 29 Codex P0 #2: initializing real AgentManager is wrapped across 0..5 microtask offsets before guard install", async () => {
+    for (let ticks = 0; ticks <= 5; ticks++) {
+      const pauseSave = createDeferred();
+      const releaseSave = createDeferred();
+      const probeDone = createDeferred();
+      let probeWatch = false;
+      const env = await makeRealEnv(
+        {
+          providers: [
+            { id: "L", name: "Local", provider: BROWSER_LOCAL_PROVIDER_ID, model: qwenId },
+            { id: "R", name: "Remote", provider: "openai", model: "gpt-4" },
+          ],
+          defaultProvider: "L",
+          useSameProviderForChatAndCompleter: true,
+        },
+        {
+          onSave: async () => {
+            pauseSave.resolve();
+            await releaseSave.promise;
+            throw new Error("save rejected");
+          },
+          onFetch: async (_n, raw) => {
+            if (probeWatch) {
+              queueMicrotask(() => probeDone.resolve());
+            }
+            return raw;
+          },
+        },
+      );
+      const setP = env.registry.set(PLUGIN_ID, "defaultProvider", "R");
+      await pauseSave.promise;
+      await env.registry.load(PLUGIN_ID, true);
+      releaseSave.resolve();
+      await assert.rejects(() => setP, /save rejected/);
+
+      const mgr = env.createAgent({});
+      for (let i = 0; i < ticks; i++) await Promise.resolve();
+
+      probeWatch = true;
+      const runtime: LocalAiActivationRuntime = {
+        getLiveManagers: () => env.agentFactory._agentManagers,
+      };
+      installZeroEgressFactoryGuard(env.agentFactory as never, {
+        getLocalTool: () => undefined,
+      });
+      installZeroEgressProviderRegistryGuard(env.providerRegistry, env.settingsModel, () => false, runtime);
+      await probeDone.promise;
+      await mgr.initializeAgent();
+      await mgr.generateResponse("test").catch(() => {});
+      assert.equal(env.getRemoteChatCalls(), 0, `expected 0 remote doStream calls at ${ticks} microtasks`);
+    }
+  });
+
+  await t.test("Round 29 Codex P2 #3: clean force-transform during startup retries verification for both Remote and Local", async () => {
+    // Clean Remote
+    {
+      let fetchCount = 0;
+      const secondProbeDone = createDeferred();
+      const env = await makeRealEnv(
+        {
+          providers: [
+            { id: "R", name: "Remote", provider: "openai", model: "gpt-4" },
+            { id: "L", name: "Local", provider: BROWSER_LOCAL_PROVIDER_ID, model: qwenId },
+          ],
+          defaultProvider: "R",
+          useSameProviderForChatAndCompleter: true,
+        },
+        {
+          onFetch: async (_n, raw) => {
+            fetchCount += 1;
+            if (fetchCount >= 3) queueMicrotask(() => secondProbeDone.resolve());
+            return raw;
+          },
+        },
+      );
+      const p = env.registry.load(PLUGIN_ID, true);
+      installZeroEgressProviderRegistryGuard(env.providerRegistry, env.settingsModel, () => false);
+      await p;
+      await secondProbeDone.promise;
+      const chat = env.providerRegistry.createChatModel!("openai", {}) as { doGenerate: () => Promise<unknown> };
+      const comp = env.providerRegistry.createCompletionModel!("openai", {}) as { doGenerate: () => Promise<unknown> };
+      await chat.doGenerate();
+      await comp.doGenerate();
+      assert.equal(env.getRemoteChatCalls(), 1);
+      assert.equal(env.getRemoteCompCalls(), 1);
+    }
+
+    // Clean Local
+    {
+      let fetchCount = 0;
+      const secondProbeDone = createDeferred();
+      const env = await makeRealEnv(
+        {
+          providers: [
+            { id: "R", name: "Remote", provider: "openai", model: "gpt-4" },
+            { id: "L", name: "Local", provider: BROWSER_LOCAL_PROVIDER_ID, model: qwenId },
+          ],
+          defaultProvider: "L",
+          useSameProviderForChatAndCompleter: true,
+        },
+        {
+          onFetch: async (_n, raw) => {
+            fetchCount += 1;
+            if (fetchCount >= 3) queueMicrotask(() => secondProbeDone.resolve());
+            return raw;
+          },
+        },
+      );
+      const p = env.registry.load(PLUGIN_ID, true);
+      installZeroEgressProviderRegistryGuard(env.providerRegistry, env.settingsModel, () => false);
+      await p;
+      await secondProbeDone.promise;
+      assert.equal(isBrowserLocalActiveInSettings(env.settingsModel), true);
+    }
+  });
+
+  await t.test("Round 29 Codex P2 #4: real AICompletionProvider retains/recovers _model after both successful and rejected unmanaged toolsEnabled saves", async () => {
+    for (const outcome of ["succeed", "reject"] as const) {
+      const pause = createDeferred();
+      const release = createDeferred();
+      const probeDone = createDeferred();
+      let watchProbe = false;
+      const env = await makeRealEnv(
+        {
+          providers: [{ id: "R", name: "Remote", provider: "openai", model: "gpt-4" }],
+          defaultProvider: "R",
+          useSameProviderForChatAndCompleter: true,
+          toolsEnabled: true,
+        },
+        {
+          onSave: async (_n, _raw, commit) => {
+            pause.resolve();
+            await release.promise;
+            if (outcome === "reject") {
+              watchProbe = true;
+              throw new Error("tools rejected");
+            }
+            commit();
+          },
+          onFetch: async (_n, raw) => {
+            if (watchProbe) queueMicrotask(() => probeDone.resolve());
+            return raw;
+          },
+        },
+      );
+      const realCompleter = new AICompletionProviderCtor({
+        settingsModel: env.settingsModel,
+        providerRegistry: env.providerRegistry,
+      });
+      for (let i = 0; i < 6 && !realCompleter._model; i++) await Promise.resolve();
+      assert.ok(realCompleter._model, "real AICompletionProvider initialized _model");
+
+      const saveP = env.registry.set(PLUGIN_ID, "toolsEnabled", false);
+      await pause.promise;
+      installZeroEgressCompletionManagerGuard(
+        { inlineProviders: [realCompleter] },
+        env.settingsModel,
+        () => false,
+      );
+      installZeroEgressProviderRegistryGuard(env.providerRegistry, env.settingsModel, () => false);
+
+      // While paused: blocked (0 remote calls)
+      const pausedRes = await realCompleter.fetch({ text: "const x = ", offset: 10 }, { widget: {} });
+      assert.deepEqual(pausedRes.items, []);
+      assert.equal(env.getRemoteCompCalls(), 0);
+
+      release.resolve();
+      if (outcome === "reject") {
+        await assert.rejects(() => saveP, /tools rejected/);
+        await probeDone.promise;
+      } else {
+        await saveP;
+      }
+      for (let i = 0; i < 6; i++) await Promise.resolve();
+      assert.ok(realCompleter._model, `real AICompletionProvider._model must recover on ${outcome}`);
+      const res = await realCompleter.fetch({ text: "const x = ", offset: 10 }, { widget: {} });
+      assert.equal(res.items.length, 1);
+      assert.equal(env.getRemoteCompCalls(), 1);
+    }
+  });
+
+  await t.test("Round 29 Codex P2 #5: early duplicate-ID validation rejection re-runs startup verification on clean Remote", async () => {
+    let fetchCount = 0;
+    const retryProbeDone = createDeferred();
+    const env = await makeRealEnv(
+      {
+        providers: [{ id: "R", name: "Remote", provider: "openai", model: "gpt-4" }],
+        defaultProvider: "R",
+        useSameProviderForChatAndCompleter: true,
+      },
+      {
+        onFetch: async (_n, raw) => {
+          fetchCount += 1;
+          if (fetchCount >= 3) queueMicrotask(() => retryProbeDone.resolve());
+          return raw;
+        },
+      },
+    );
+    installZeroEgressProviderRegistryGuard(env.providerRegistry, env.settingsModel, () => false);
+    const dupP = env.registry.set(PLUGIN_ID, "providers", [
+      { id: "R", name: "Remote", provider: "openai", model: "gpt-4" },
+      { id: "R", name: "Remote dup", provider: "openai", model: "gpt-4" },
+    ]);
+    await assert.rejects(() => dupP, /duplicate/i);
+    await retryProbeDone.promise;
+    const chat = env.providerRegistry.createChatModel!("openai", {}) as { doGenerate: () => Promise<unknown> };
+    const comp = env.providerRegistry.createCompletionModel!("openai", {}) as { doGenerate: () => Promise<unknown> };
+    await chat.doGenerate();
+    await comp.doGenerate();
+    assert.equal(env.getRemoteChatCalls(), 1);
+    assert.equal(env.getRemoteCompCalls(), 1);
+  });
+
+  await t.test("Round 29 Codex P2 #6: superseded startup probe unblocks pending remote generation and never stalls browser-local AICompletionProvider.fetch", async () => {
+    // Part A: remote doGenerate started during paused startup fetch finishes once managed reload completes (obsolete fetch still paused!)
+    {
+      const probePaused = createDeferred();
+      const probeNeverReleased = createDeferred();
+      let pausedFirstProbe = false;
+      const env = await makeRealEnv(
+        {
+          providers: [{ id: "R", name: "Remote", provider: "openai", model: "gpt-4" }],
+          defaultProvider: "R",
+          useSameProviderForChatAndCompleter: true,
+        },
+        {
+          onFetch: async (n, raw) => {
+            if (n === 2 && !pausedFirstProbe) {
+              pausedFirstProbe = true;
+              probePaused.resolve();
+              await probeNeverReleased.promise;
+            }
+            return raw;
+          },
+        },
+      );
+      installZeroEgressProviderRegistryGuard(env.providerRegistry, env.settingsModel, () => false);
+      await probePaused.promise;
+      const chat = env.providerRegistry.createChatModel!("openai", {}) as { doGenerate: () => Promise<unknown> };
+      const genP = chat.doGenerate();
+      await env.registry.reload(PLUGIN_ID);
+      await genP;
+      assert.equal(env.getRemoteChatCalls(), 1);
+      probeNeverReleased.resolve();
+    }
+
+    // Part B: browser-local AICompletionProvider.fetch does NOT stall while startup fetch is paused
+    {
+      const probePaused = createDeferred();
+      const probeNeverReleased = createDeferred();
+      let pausedFirstProbe = false;
+      const env = await makeRealEnv(
+        {
+          providers: [{ id: "L", name: "Local", provider: BROWSER_LOCAL_PROVIDER_ID, model: qwenId }],
+          defaultProvider: "L",
+          useSameProviderForChatAndCompleter: true,
+        },
+        {
+          onFetch: async (n, raw) => {
+            if (n === 2 && !pausedFirstProbe) {
+              pausedFirstProbe = true;
+              probePaused.resolve();
+              await probeNeverReleased.promise;
+            }
+            return raw;
+          },
+        },
+      );
+      const localCompleter = new AICompletionProviderCtor({
+        settingsModel: env.settingsModel,
+        providerRegistry: env.providerRegistry,
+      });
+      for (let i = 0; i < 6 && !localCompleter._model; i++) await Promise.resolve();
+      assert.ok(localCompleter._model);
+      installZeroEgressCompletionManagerGuard(
+        { inlineProviders: [localCompleter] },
+        env.settingsModel,
+        () => false,
+      );
+      await probePaused.promise;
+      const res = await localCompleter.fetch({ text: "x = ", offset: 4 }, { widget: {} });
+      assert.equal(res.items.length, 1);
+      probeNeverReleased.resolve();
     }
   });
 });
