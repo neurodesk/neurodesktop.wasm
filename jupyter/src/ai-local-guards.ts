@@ -3,6 +3,7 @@ import {
   isBrowserLocalLanguageModel,
   makeAbortError,
   markExplicitManagerProviderOverride,
+  markImplicitLocalManagerProvider,
   ZERO_EGRESS_LOCAL_TOOL_NAMES,
 } from "./ai-local-constants.ts";
 import {
@@ -1494,14 +1495,32 @@ export function installZeroEgressFactoryGuard(
 
   const origCreateAgent = factory.createAgent;
   factory.createAgent = function guardedCreateAgent(this: GuardableAgentManagerFactory, ...args: unknown[]) {
-    const firstArg = args[0] as { activeProvider?: unknown } | undefined;
+    const firstArg = args[0] as {
+      activeProvider?: unknown;
+      settingsModel?: {
+        config?: { providers?: ReadonlyArray<{ id?: string; provider?: string }> };
+      };
+    } | undefined;
     const explicitActiveProvider =
       typeof firstArg?.activeProvider === "string" && firstArg.activeProvider.length > 0
         ? firstArg.activeProvider
         : undefined;
     const manager = origCreateAgent.apply(this, args);
-    if (manager && typeof manager === "object" && explicitActiveProvider) {
-      markExplicitManagerProviderOverride(manager, explicitActiveProvider);
+    if (manager && typeof manager === "object") {
+      if (explicitActiveProvider) {
+        markExplicitManagerProviderOverride(manager, explicitActiveProvider);
+      } else {
+        const inheritedId = (manager as { _activeProvider?: unknown })._activeProvider;
+        if (
+          typeof inheritedId === "string" &&
+          inheritedId.length > 0 &&
+          firstArg?.settingsModel?.config?.providers?.some(
+            (p) => p?.id === inheritedId && p.provider === BROWSER_LOCAL_PROVIDER_ID,
+          )
+        ) {
+          markImplicitLocalManagerProvider(manager, inheritedId);
+        }
+      }
     }
     if (!installZeroEgressAgentManagerGuard(manager, deps)) {
       unguardedManagerSeen = true;

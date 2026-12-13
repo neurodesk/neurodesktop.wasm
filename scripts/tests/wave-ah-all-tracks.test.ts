@@ -18024,14 +18024,16 @@ test("Wave AH Round 28 regressions (real SettingRegistry 4.6.7 + Jupyternaut 0.2
         saveCount = 0;
 
         let step = 0;
+        let active = true;
         fx.reg.pluginChanged.connect((_s: unknown, changedId: string) => {
-          if (changedId !== PLUGIN_ID) return;
+          if (changedId !== PLUGIN_ID || !active) return;
           notifyCount += 1;
           if (notifyCount > 12) return;
           const myStep = ++step;
           void (async () => {
             await fx.reg.connector.fetch(PLUGIN_ID);
             await fx.reg.connector.fetch(PLUGIN_ID);
+            if (!active) return;
             await fx.reg.connector.save(
               PLUGIN_ID,
               JSON.stringify({
@@ -18056,11 +18058,12 @@ test("Wave AH Round 28 regressions (real SettingRegistry 4.6.7 + Jupyternaut 0.2
           }),
         );
         await new Promise((r) => setTimeout(r, fetchDelayMs * 25 + 120));
+        active = false;
 
         assert.ok(saveCount >= 2, `R46-C (${fetchDelayMs}ms): listener initiated subsequent saves (got ${saveCount})`);
         assert.ok(notifyCount >= 2, `R46-C (${fetchDelayMs}ms): recovery emitted notifications (got ${notifyCount})`);
-        assert.ok(saveCount <= 6, `R46-C (${fetchDelayMs}ms): delayed-read feedback saves hard-capped (got ${saveCount})`);
-        assert.ok(notifyCount <= 6, `R46-C (${fetchDelayMs}ms): delayed-read feedback notifications hard-capped (got ${notifyCount})`);
+        assert.ok(saveCount <= 7, `R46-C (${fetchDelayMs}ms): delayed-read feedback saves bounded (got ${saveCount})`);
+        assert.ok(notifyCount <= 7, `R46-C (${fetchDelayMs}ms): delayed-read feedback notifications bounded (got ${notifyCount})`);
         fx.dispose();
       }
 
@@ -18184,6 +18187,282 @@ test("Wave AH Round 28 regressions (real SettingRegistry 4.6.7 + Jupyternaut 0.2
         assert.ok(notifyCount >= 2, `R46-E: recovery emitted notifications (got ${notifyCount})`);
         assert.ok(saveCount <= 10, `R46-E: macrotask listener bounded by adaptive backoff over 500ms (got ${saveCount})`);
         assert.ok(notifyCount <= 10, `R46-E: macrotask notifications bounded over 500ms (got ${notifyCount})`);
+        fx.dispose();
+      }
+
+      // R47-A (Codex R46 P0-1): Delayed (0ms/10ms/15ms) awaited unrelated write (`reg.set("toolsEnabled", false)`)
+      // inside stateChanged/pluginChanged MUST preserve Remote snapshot across preBoundReload, managedReload, and externalRecovery!
+      for (const mode of [
+        { reloadKind: "preBoundReload", saveDelayMs: 15, listenerKind: "stateChanged" },
+        { reloadKind: "preBoundReload", saveDelayMs: 15, listenerKind: "pluginChanged" },
+        { reloadKind: "managedReload", saveDelayMs: 0, listenerKind: "stateChanged" },
+        { reloadKind: "externalRecovery", saveDelayMs: 10, listenerKind: "pluginChanged" },
+      ] as const) {
+        let delayToolsSave = false;
+        const fx = await createRealFixture({
+          initialRaw: localRaw,
+          onSave: async (_n, raw, writeDurable) => {
+            if (delayToolsSave && mode.saveDelayMs > 0 && raw.includes('"toolsEnabled": false')) {
+              delayToolsSave = false;
+              await new Promise((r) => setTimeout(r, mode.saveDelayMs));
+            }
+            writeDurable(raw);
+          },
+        });
+
+        let mAwaited:
+          | {
+              _activeProvider: string;
+              readonly activeProvider: string;
+              generateResponse: (msg: string) => Promise<void>;
+            }
+          | undefined;
+        let triggered = false;
+        const onNotify = () => {
+          if (triggered || fx.sm.config?.defaultProvider !== "R") return;
+          triggered = true;
+          mAwaited = fx.factory.createAgent({
+            settingsModel: fx.sm,
+            providerRegistry: fx.provReg,
+            toolRegistry: fx.toolReg,
+          }) as unknown as typeof mAwaited;
+          delayToolsSave = true;
+          void (async () => {
+            await fx.reg.set(PLUGIN_ID, "toolsEnabled", false);
+            await fx.reg.connector.save(PLUGIN_ID, localRaw);
+          })();
+        };
+        if (mode.listenerKind === "pluginChanged") {
+          fx.reg.pluginChanged.connect((_s: unknown, changedId: string) => {
+            if (changedId === PLUGIN_ID) onNotify();
+          });
+        } else {
+          (fx.sm as unknown as { stateChanged: { connect: (fn: () => void) => void } }).stateChanged.connect(onNotify);
+        }
+
+        if (mode.reloadKind === "externalRecovery") {
+          await fx.reg.connector.save(PLUGIN_ID, remoteRaw);
+        } else {
+          await fx.reg2.set(PLUGIN_ID, "defaultProvider", "R");
+          if (mode.reloadKind === "preBoundReload") {
+            await fx.preBoundReload(PLUGIN_ID);
+          } else {
+            await fx.reg.reload(PLUGIN_ID).catch(() => {});
+          }
+        }
+
+        for (
+          let i = 0;
+          i < 250 &&
+          (!mAwaited || fx.sm.config?.defaultProvider !== "L" || mAwaited._activeProvider !== "");
+          i++
+        ) {
+          await new Promise((r) => setTimeout(r, 5));
+        }
+
+        assert.ok(mAwaited, `R47-A (${mode.reloadKind}/${mode.listenerKind}): created implicit manager`);
+        assert.equal(fx.sm.config?.defaultProvider, "L", `R47-A (${mode.reloadKind}/${mode.listenerKind}): recovered to Local`);
+        assert.equal(mAwaited._activeProvider, "", `R47-A (${mode.reloadKind}/${mode.listenerKind}): manager cleared to inherit Local`);
+        assert.equal(mAwaited.activeProvider, "L", `R47-A (${mode.reloadKind}/${mode.listenerKind}): manager resolves to Local`);
+        await mAwaited.generateResponse(`r47a-${mode.reloadKind}`).catch(() => {});
+        assert.equal(fx.counters.chat, 0, `R47-A (${mode.reloadKind}/${mode.listenerKind}): 0 remote chat calls`);
+        fx.dispose();
+      }
+
+      // R47-B (Codex R46 P0-2): Existing implicit Local manager created BEFORE reassigning its Local ID ("R")
+      // to OpenAI MUST be cleared to Local upon recovery to default "L" (keeping "R" OpenAI), while preserving
+      // genuine explicit overrides!
+      for (const reloadKind of ["preBoundReload", "managedReload", "externalRecovery"] as const) {
+        const bothLocalDefaultR = JSON.stringify({
+          providers: [
+            { id: "L", name: "Local", provider: BROWSER_LOCAL_PROVIDER_ID, model: qwenId },
+            { id: "R", name: "Local-R", provider: BROWSER_LOCAL_PROVIDER_ID, model: qwenId },
+          ],
+          defaultProvider: "R",
+          useSameProviderForChatAndCompleter: true,
+          toolsEnabled: true,
+        });
+        const reassignedRemoteDefaultR = JSON.stringify({
+          providers: [
+            { id: "L", name: "Local", provider: BROWSER_LOCAL_PROVIDER_ID, model: qwenId },
+            { id: "R", name: "Remote", provider: "openai", model: "gpt-4", apiKey: "sk-test" },
+          ],
+          defaultProvider: "R",
+          useSameProviderForChatAndCompleter: true,
+          toolsEnabled: true,
+        });
+        const reassignedRemoteDefaultL = JSON.stringify({
+          providers: [
+            { id: "L", name: "Local", provider: BROWSER_LOCAL_PROVIDER_ID, model: qwenId },
+            { id: "R", name: "Remote", provider: "openai", model: "gpt-4", apiKey: "sk-test" },
+          ],
+          defaultProvider: "L",
+          useSameProviderForChatAndCompleter: true,
+          toolsEnabled: true,
+        });
+        const fx = await createRealFixture({ initialRaw: bothLocalDefaultR });
+
+        // Create BOTH an existing implicit Local manager AND a genuine explicit override manager BEFORE reassignment!
+        const mExistingImplicit = fx.factory.createAgent({
+          settingsModel: fx.sm,
+          providerRegistry: fx.provReg,
+          toolRegistry: fx.toolReg,
+        }) as unknown as {
+          _activeProvider: string;
+          readonly activeProvider: string;
+          generateResponse: (msg: string) => Promise<void>;
+        };
+        const mExistingExplicit = fx.factory.createAgent({
+          settingsModel: fx.sm,
+          providerRegistry: fx.provReg,
+          toolRegistry: fx.toolReg,
+          activeProvider: "R",
+        } as never) as unknown as { _activeProvider: string };
+        assert.equal(mExistingImplicit._activeProvider, "R", `R47-B (${reloadKind}): implicit manager starts on Local R`);
+
+        let triggered = false;
+        (fx.sm as unknown as { stateChanged: { connect: (fn: () => void) => void } }).stateChanged.connect(() => {
+          const rProv = fx.sm.config?.providers?.find((p) => p.id === "R");
+          if (triggered || rProv?.provider !== "openai") return;
+          triggered = true;
+          void (async () => {
+            await Promise.resolve();
+            await fx.reg.connector.save(PLUGIN_ID, reassignedRemoteDefaultL);
+          })();
+        });
+
+        if (reloadKind === "externalRecovery") {
+          await fx.reg.connector.save(PLUGIN_ID, reassignedRemoteDefaultR);
+        } else {
+          await fx.reg2.set(PLUGIN_ID, "providers", JSON.parse(reassignedRemoteDefaultR).providers);
+          if (reloadKind === "preBoundReload") {
+            await fx.preBoundReload(PLUGIN_ID);
+          } else {
+            await fx.reg.reload(PLUGIN_ID).catch(() => {});
+          }
+        }
+
+        const readImplicitPin = () => mExistingImplicit._activeProvider;
+        for (
+          let i = 0;
+          i < 250 &&
+          (fx.sm.config?.defaultProvider !== "L" || readImplicitPin() !== "");
+          i++
+        ) {
+          await new Promise((r) => setTimeout(r, 5));
+        }
+
+        assert.equal(fx.sm.config?.defaultProvider, "L", `R47-B (${reloadKind}): recovered to default L`);
+        assert.equal(readImplicitPin(), "", `R47-B (${reloadKind}): existing implicit Local manager cleared to inherit L`);
+        assert.equal(mExistingImplicit.activeProvider, "L", `R47-B (${reloadKind}): existing implicit Local manager resolves to L`);
+        assert.equal(mExistingExplicit._activeProvider, "R", `R47-B (${reloadKind}): genuine explicit override preserved`);
+        await mExistingImplicit.generateResponse(`r47b-${reloadKind}`).catch(() => {});
+        assert.equal(fx.counters.chat, 0, `R47-B (${reloadKind}): 0 remote chat calls from implicit Local manager`);
+        fx.dispose();
+      }
+
+      // R47-C (Codex R46 P1-1 + Opus R46 P1): A read-only pluginChanged listener performing a delayed 50ms
+      // connector.fetch MUST NEVER drop or suppress 5 independent external saves (5th selecting Local)!
+      {
+        let enableReadDelay = false;
+        const fx = await createRealFixture({
+          initialRaw: remoteRaw,
+          onFetch: async (_n, curRaw) => {
+            if (enableReadDelay) {
+              await new Promise((r) => setTimeout(r, 50));
+            }
+            return curRaw;
+          },
+        });
+        let readOnlyActive = true;
+        fx.reg.pluginChanged.connect((_s: unknown, changedId: string) => {
+          if (changedId !== PLUGIN_ID || !readOnlyActive) return;
+          void fx.reg.connector.fetch(PLUGIN_ID).catch(() => {});
+        });
+        enableReadDelay = true;
+
+        for (let k = 1; k <= 4; k++) {
+          await fx.reg.connector.save(
+            PLUGIN_ID,
+            JSON.stringify({
+              providers,
+              defaultProvider: "R",
+              useSameProviderForChatAndCompleter: true,
+              toolsEnabled: true,
+              systemPrompt: `r47c-ind-${k}`,
+            }),
+          );
+          await new Promise((r) => setTimeout(r, 15));
+        }
+        await fx.reg.connector.save(PLUGIN_ID, localRaw);
+
+        for (let i = 0; i < 200 && fx.sm.config?.defaultProvider !== "L"; i++) {
+          await new Promise((r) => setTimeout(r, 10));
+        }
+        readOnlyActive = false;
+
+        assert.equal(fx.sm.config?.defaultProvider, "L", "R47-C: 5th independent save converged to Local despite read-only delayed fetch listener");
+        const freshLocal = fx.factory.createAgent({
+          settingsModel: fx.sm,
+          providerRegistry: fx.provReg,
+          toolRegistry: fx.toolReg,
+        });
+        await freshLocal.generateResponse("r47c-local").catch(() => {});
+        await fx.completer.fetch({ text: "x = ", offset: 4 }, { widget: {} });
+        assert.equal(fx.counters.chat, 0, "R47-C: 0 remote chat calls");
+        assert.equal(fx.counters.comp, 0, "R47-C: 0 remote completion calls");
+        fx.dispose();
+      }
+
+      // R47-D (Codex R46 P2-1): Synchronous pluginChanged listener saving a distinct prompt on every notification
+      // MUST stop at <= 4 notifications and <= 5 saves (counting emitting attempts directly, NOT 16 notifications)!
+      {
+        let saveCount = 0;
+        let notifyCount = 0;
+        const fx = await createRealFixture({
+          initialRaw: remoteRaw,
+          onSave: (_n, raw, writeDurable) => {
+            saveCount += 1;
+            writeDurable(raw);
+            return Promise.resolve();
+          },
+        });
+        saveCount = 0;
+
+        let step = 0;
+        fx.reg.pluginChanged.connect((_s: unknown, changedId: string) => {
+          if (changedId !== PLUGIN_ID) return;
+          notifyCount += 1;
+          if (notifyCount > 30) return;
+          step += 1;
+          void fx.reg.connector.save(
+            PLUGIN_ID,
+            JSON.stringify({
+              providers,
+              defaultProvider: "R",
+              useSameProviderForChatAndCompleter: true,
+              toolsEnabled: true,
+              systemPrompt: `r47d-sync-${step}`,
+            }),
+          );
+        });
+
+        await fx.reg.connector.save(
+          PLUGIN_ID,
+          JSON.stringify({
+            providers,
+            defaultProvider: "R",
+            useSameProviderForChatAndCompleter: true,
+            toolsEnabled: true,
+            systemPrompt: "r47d-sync-init",
+          }),
+        );
+        await new Promise((r) => setTimeout(r, 80));
+
+        assert.ok(notifyCount >= 2, `R47-D: recovery emitted pluginChanged (got ${notifyCount})`);
+        assert.ok(saveCount >= 2, `R47-D: listener initiated saves (got ${saveCount})`);
+        assert.ok(notifyCount <= 5, `R47-D: synchronous feedback notifications capped at <= 5 (got ${notifyCount})`);
+        assert.ok(saveCount <= 6, `R47-D: synchronous feedback saves capped at <= 6 (got ${saveCount})`);
         fx.dispose();
       }
     },

@@ -1180,6 +1180,7 @@ function guardLiveChatManager(
 const MODEL_RUNTIMES = new WeakMap<object, Set<LocalAiActivationRuntime>>();
 const MODEL_CHAT_GUARDS = new WeakMap<object, (mgr: LocalChatManagerLike) => void>();
 const EXPLICIT_MANAGER_OVERRIDES = new WeakMap<object, string>();
+const IMPLICIT_LOCAL_MANAGERS = new WeakMap<object, string>();
 
 /**
  * Records that a chat manager received an explicit per-chat `activeProvider` override
@@ -1192,10 +1193,28 @@ export function markExplicitManagerProviderOverride(
   providerId: string | undefined,
 ): void {
   if (!manager || typeof manager !== "object") return;
+  IMPLICIT_LOCAL_MANAGERS.delete(manager);
   if (typeof providerId === "string" && providerId.length > 0) {
     EXPLICIT_MANAGER_OVERRIDES.set(manager, providerId);
   } else {
     EXPLICIT_MANAGER_OVERRIDES.delete(manager);
+  }
+}
+
+/**
+ * Records that a chat manager implicitly inherited a Local provider ID at construction
+ * (without an explicit per-chat override), so if that ID is later reassigned to a Remote
+ * provider, recovery clears the inherited pin instead of redirecting the chat remotely.
+ */
+export function markImplicitLocalManagerProvider(
+  manager: object | null | undefined,
+  providerId: string | undefined,
+): void {
+  if (!manager || typeof manager !== "object") return;
+  if (typeof providerId === "string" && providerId.length > 0) {
+    IMPLICIT_LOCAL_MANAGERS.set(manager, providerId);
+  } else {
+    IMPLICIT_LOCAL_MANAGERS.delete(manager);
   }
 }
 
@@ -2343,21 +2362,22 @@ function ensurePluginSettingsController(
   const MAX_RECOVERY_FEEDBACK_CHAIN = 4;
   const RECOVERY_BACKOFF_MS = [0, 0, 0, 0, 60, 300, 1500, 5000] as const;
   const RECOVERY_BACKOFF_QUIET_MS = 500;
+  const nowMs = (): number =>
+    typeof performance !== "undefined" && typeof performance.now === "function"
+      ? performance.now()
+      : Date.now();
   let externalSaveRecoveryScheduled = false;
   let pendingExternalSaveRecovery = false;
   let lastAttemptedRecoveryExtEpoch = -1;
-  let causalFeedbackCount = 0;
+  let syncFeedbackEmits = 0;
   let recoveryBackoffLevel = 0;
   let lastRecoveryEmitAt = 0;
   let inRecoveryReloadDepth = 0;
   let recoveryEmittedPluginChanged = false;
   let recoveryAwaitNotification = false;
-  let recoveryFeedbackTurnOpen = false;
-  let recoveryFeedbackTurnTimer: ReturnType<typeof setTimeout> | undefined;
-  let feedbackFetchTurnOpen = false;
-  let feedbackFetchTurnTimer: ReturnType<typeof setTimeout> | undefined;
-  const activeFeedbackFetches = new Set<number>();
-  let pendingUnwrappedReloadEpochs: { readonly ext: number; readonly save: number } | undefined;
+  let pendingUnwrappedReloadExtEpoch: number | undefined;
+  let pendingUnownedSwitchCleanupExtEpoch: number | undefined;
+  let unownedSwitchCleanupTimer: ReturnType<typeof setTimeout> | undefined;
   let nextWriteId = 0;
   const pendingWriteIds = new Set<number>();
   let lastManagedReloadExtEpoch = 0;
@@ -2434,6 +2454,9 @@ function ensurePluginSettingsController(
         // Fail closed while the retry fetch is in flight so remote dispatch cannot slip through.
         setRoutingLocks(true);
         disposeIfPossible(res);
+        if (inRecoveryReloadDepth > 0 && syncFeedbackEmits >= MAX_RECOVERY_FEEDBACK_CHAIN) {
+          break;
+        }
       }
       throw new Error(
         `Durable reload for ${targetPluginId} was repeatedly superseded by newer storage reads.`,
@@ -2561,7 +2584,10 @@ function ensurePluginSettingsController(
   const getModel = () => controller.latestSettingsModel;
   const hasVerified = () => controller.hasVerifiedDurableSnapshot;
 
-  const snapshotLiveManagers = (excludeTargetId?: string): WeakSet<object> => {
+  const snapshotLiveManagers = (
+    excludeTargetId?: string,
+    excludeImplicitLocalTargetId?: string,
+  ): WeakSet<object> => {
     const pre = new WeakSet<object>();
     for (const rt of controller.registeredRuntimes) {
       for (const mgr of rt.getLiveManagers?.() ?? []) {
@@ -2569,6 +2595,12 @@ function ensurePluginSettingsController(
           excludeTargetId !== undefined &&
           "_activeProvider" in mgr &&
           (mgr as { _activeProvider?: string })._activeProvider === excludeTargetId
+        ) {
+          continue;
+        }
+        if (
+          excludeImplicitLocalTargetId !== undefined &&
+          IMPLICIT_LOCAL_MANAGERS.get(mgr) === excludeImplicitLocalTargetId
         ) {
           continue;
         }
@@ -2609,6 +2641,7 @@ function ensurePluginSettingsController(
             cleared = false;
           }
           if (cleared) {
+            IMPLICIT_LOCAL_MANAGERS.delete(mgr);
             const emitChanged = () => {
               const apChanged = (m as { _activeProviderChanged?: { emit?: (v: string) => void } })
                 ._activeProviderChanged;
@@ -2650,7 +2683,10 @@ function ensurePluginSettingsController(
         continue;
       }
       if (sw.targetId === restoredDefault) {
-        if (clearAllExceptTarget && (sw.ownerWriteId !== undefined || !pendingUnwrappedReloadEpochs)) {
+        if (
+          clearAllExceptTarget &&
+          (sw.ownerWriteId !== undefined || pendingUnownedSwitchCleanupExtEpoch === undefined)
+        ) {
           pendingSwitches.splice(i, 1);
         }
         continue;
@@ -2742,7 +2778,7 @@ function ensurePluginSettingsController(
       if (pendingSwitches.some((sw) => sw.targetId === targetId)) continue;
       pendingSwitches.push({
         targetId,
-        preExistingManagers: snapshotLiveManagers(),
+        preExistingManagers: snapshotLiveManagers(undefined, targetId),
       });
     }
   };
@@ -2759,90 +2795,84 @@ function ensurePluginSettingsController(
         !hasRawRoutingMismatch(getLatestRawSettings()) &&
         latestProbeFetchSeq <= lastCommittedFetchSeq
       ) {
-        reconcileOptimisticDefaultSwitches(lastDurableDefaultProvider, true);
+        reconcileOptimisticDefaultSwitches(lastDurableDefaultProvider, false);
+        scheduleUnownedSwitchCleanup(externalSaveActivityEpoch);
       }
       return true;
     }
     markFailureDirty(true);
     return false;
   };
-  const openRecoveryFeedbackTurn = (): void => {
+  const recordRecoveryEmit = (): void => {
     recoveryEmittedPluginChanged = true;
-    recoveryAwaitNotification = true;
-    recoveryFeedbackTurnOpen = true;
-    if (recoveryFeedbackTurnTimer !== undefined) {
-      clearTimeout(recoveryFeedbackTurnTimer);
+    if (!recoveryAwaitNotification) {
+      recoveryAwaitNotification = true;
+      syncFeedbackEmits += 1;
     }
-    recoveryFeedbackTurnTimer = setTimeout(() => {
-      recoveryFeedbackTurnTimer = undefined;
-      recoveryFeedbackTurnOpen = false;
+  };
+  const scheduleUnownedSwitchCleanup = (extEpoch: number): void => {
+    pendingUnownedSwitchCleanupExtEpoch = extEpoch;
+    if (unownedSwitchCleanupTimer !== undefined) {
+      clearTimeout(unownedSwitchCleanupTimer);
+    }
+    unownedSwitchCleanupTimer = setTimeout(() => {
+      unownedSwitchCleanupTimer = undefined;
+      const expectedExt = pendingUnownedSwitchCleanupExtEpoch;
+      if (expectedExt === undefined) return;
+      if (pendingWrites > 0 || activeManagedLoadDepth > 0 || !hasNoPendingSaves()) {
+        return;
+      }
+      pendingUnownedSwitchCleanupExtEpoch = undefined;
+      if (
+        syncedWithDurable &&
+        externalSaveActivityEpoch === expectedExt &&
+        !hasRawRoutingMismatch(controller.latestRawSettings) &&
+        latestProbeFetchSeq <= lastCommittedFetchSeq
+      ) {
+        reconcileOptimisticDefaultSwitches(lastDurableDefaultProvider, true);
+      }
     }, 0);
   };
-  const openFeedbackFetchTurn = (): void => {
-    feedbackFetchTurnOpen = true;
-    if (feedbackFetchTurnTimer !== undefined) {
-      clearTimeout(feedbackFetchTurnTimer);
-    }
-    feedbackFetchTurnTimer = setTimeout(() => {
-      feedbackFetchTurnTimer = undefined;
-      feedbackFetchTurnOpen = false;
-    }, 0);
-  };
-  const flushPendingUnwrappedReloadReconcile = (): void => {
-    const epochs = pendingUnwrappedReloadEpochs;
-    if (!epochs) return;
-    pendingUnwrappedReloadEpochs = undefined;
-    if (
-      syncedWithDurable &&
-      hasNoPendingSaves() &&
-      externalSaveActivityEpoch === epochs.ext &&
-      activeManagedLoadDepth === 0 &&
-      !hasRawRoutingMismatch(controller.latestRawSettings) &&
-      latestProbeFetchSeq <= lastCommittedFetchSeq
-    ) {
-      reconcileOptimisticDefaultSwitches(lastDurableDefaultProvider, true);
-    }
-  };
-  let pendingRecoveryFromCausalOnly = false;
+  let pendingRecoveryFromSyncOnly = false;
   const drainPendingExternalRecovery = (deferMacrotask = false): void => {
     if (syncedWithDurable) {
       pendingExternalSaveRecovery = false;
-      pendingRecoveryFromCausalOnly = false;
+      pendingRecoveryFromSyncOnly = false;
       return;
     }
     if (
       !pendingExternalSaveRecovery ||
       pendingWrites > 0 ||
       activeManagedLoadDepth > 0 ||
-      (pendingRecoveryFromCausalOnly && causalFeedbackCount >= MAX_RECOVERY_FEEDBACK_CHAIN) ||
+      (pendingRecoveryFromSyncOnly && syncFeedbackEmits >= MAX_RECOVERY_FEEDBACK_CHAIN) ||
       (deferMacrotask && externalSaveActivityEpoch === lastAttemptedRecoveryExtEpoch)
     ) {
       return;
     }
-    const causalOnly = pendingRecoveryFromCausalOnly;
-    pendingRecoveryFromCausalOnly = false;
-    scheduleExternalSaveRecovery(deferMacrotask, causalOnly);
+    const syncOnly = pendingRecoveryFromSyncOnly;
+    pendingRecoveryFromSyncOnly = false;
+    scheduleExternalSaveRecovery(deferMacrotask, syncOnly);
   };
   const scheduleExternalSaveRecovery = (
     deferMacrotask = false,
-    fromCausalFeedback = false,
+    fromSyncFeedback = false,
   ): void => {
     if (!canReload || !pluginId || !origReload) return;
-    if (fromCausalFeedback && causalFeedbackCount >= MAX_RECOVERY_FEEDBACK_CHAIN) return;
+    if (fromSyncFeedback && syncFeedbackEmits >= MAX_RECOVERY_FEEDBACK_CHAIN) return;
     if (pendingWrites > 0 || activeManagedLoadDepth > 0) {
       if (!pendingExternalSaveRecovery) {
-        pendingRecoveryFromCausalOnly = fromCausalFeedback;
-      } else if (!fromCausalFeedback) {
-        pendingRecoveryFromCausalOnly = false;
+        pendingRecoveryFromSyncOnly = fromSyncFeedback;
+      } else if (!fromSyncFeedback) {
+        pendingRecoveryFromSyncOnly = false;
       }
       pendingExternalSaveRecovery = true;
       return;
     }
     if (externalSaveRecoveryScheduled) return;
     pendingExternalSaveRecovery = false;
-    pendingRecoveryFromCausalOnly = false;
+    pendingRecoveryFromSyncOnly = false;
     externalSaveRecoveryScheduled = true;
-    if (lastRecoveryEmitAt > 0 && Date.now() - lastRecoveryEmitAt >= RECOVERY_BACKOFF_QUIET_MS) {
+    if (lastRecoveryEmitAt > 0 && nowMs() - lastRecoveryEmitAt >= RECOVERY_BACKOFF_QUIET_MS) {
       recoveryBackoffLevel = 0;
     }
     const backoffMs =
@@ -2862,17 +2892,17 @@ function ensurePluginSettingsController(
       if (syncedWithDurable) return;
       if (!hasNoPendingSaves()) {
         pendingExternalSaveRecovery = true;
-        pendingRecoveryFromCausalOnly = false;
+        pendingRecoveryFromSyncOnly = false;
         return;
       }
       await controller.enqueue(async () => {
         if (syncedWithDurable) return;
         if (!hasNoPendingSaves()) {
           pendingExternalSaveRecovery = true;
-          pendingRecoveryFromCausalOnly = false;
+          pendingRecoveryFromSyncOnly = false;
           return;
         }
-        if (fromCausalFeedback && causalFeedbackCount >= MAX_RECOVERY_FEEDBACK_CHAIN) return;
+        if (fromSyncFeedback && syncFeedbackEmits >= MAX_RECOVERY_FEEDBACK_CHAIN) return;
         lastAttemptedRecoveryExtEpoch = externalSaveActivityEpoch;
         // Non-emitting read-only verification shortcut for truly unchanged external saves
         // (breaks delayed `pluginChanged -> connector.save(unchangedRaw)` recovery loops — Codex R38 P2).
@@ -2947,9 +2977,8 @@ function ensurePluginSettingsController(
           inRecoveryReloadDepth = Math.max(0, inRecoveryReloadDepth - 1);
           recoveryAwaitNotification = false;
           if (recoveryEmittedPluginChanged) {
-            causalFeedbackCount += 1;
             recoveryBackoffLevel += 1;
-            lastRecoveryEmitAt = Date.now();
+            lastRecoveryEmitAt = nowMs();
           }
         }
         notifyDurabilityStatusIfChanged();
@@ -3781,17 +3810,18 @@ function ensurePluginSettingsController(
       registry.pluginChanged.connect((_sender: unknown, changedId: string) => {
         if (changedId !== pluginId) return;
         if (inRecoveryReloadDepth > 0) {
-          openRecoveryFeedbackTurn();
+          recordRecoveryEmit();
         }
         if (isDurabilityUncertainNow()) {
           trackStaleDefaultDuringRecovery();
         }
         syncFromImmutablePluginData(getModel(), false);
-        if (pendingUnwrappedReloadEpochs && activeManagedLoadDepth === 0) {
-          // Defer matching Remote switch disposal by one macrotask so microtask-async
-          // `pluginChanged`/`stateChanged` listeners (e.g. `await Promise.resolve()`) settle first.
-          // Listeners waiting on timers/network/IDB fall outside this single-macrotask window.
-          setTimeout(flushPendingUnwrappedReloadReconcile, 0);
+        if (pendingUnwrappedReloadExtEpoch !== undefined && activeManagedLoadDepth === 0) {
+          const ext = pendingUnwrappedReloadExtEpoch;
+          pendingUnwrappedReloadExtEpoch = undefined;
+          // Defer matching Remote switch disposal by one macrotask after writes settle so
+          // microtask/awaited-write listeners in `pluginChanged`/`stateChanged` complete first.
+          scheduleUnownedSwitchCleanup(ext);
         }
         notifyDurabilityStatusIfChanged();
       });
@@ -3809,7 +3839,7 @@ function ensurePluginSettingsController(
     if (wrapRegistry && pluginId && registry?.plugins && !(pluginId in registry.plugins)) {
       return invoke(value);
     }
-    causalFeedbackCount = 0;
+    syncFeedbackEmits = 0;
     recoveryBackoffLevel = 0;
 
     // Capture any pre-existing unmanaged `_saveQueue` promise BEFORE incrementing `pendingWrites`
@@ -4469,7 +4499,7 @@ function ensurePluginSettingsController(
             storageSaveOrReloadFailed = true;
             preservePendingDefaultSwitchForRecovery = true;
             pendingExternalSaveRecovery = true;
-            pendingRecoveryFromCausalOnly = false;
+            pendingRecoveryFromSyncOnly = false;
             markFailureDirty(true);
             recordDependentFailure(
               key,
@@ -4565,6 +4595,13 @@ function ensurePluginSettingsController(
           !controller.startupProbePending
         ) {
           runReadOnlyDurableVerificationProbe({ allowPromoteClean: true, isStartup: true });
+        }
+        if (
+          pendingWrites === 0 &&
+          activeManagedLoadDepth === 0 &&
+          pendingUnownedSwitchCleanupExtEpoch !== undefined
+        ) {
+          scheduleUnownedSwitchCleanup(pendingUnownedSwitchCleanupExtEpoch);
         }
         drainPendingExternalRecovery();
         notifyDurabilityStatusIfChanged();
@@ -4704,15 +4741,13 @@ function ensurePluginSettingsController(
           activeManagedLoadDepth > 0;
         let saveP: Promise<void> | undefined;
         let saveSucceeded = false;
-        let startedFromCausalFeedback = false;
+        let startedSyncOnStack = false;
         if (isExternalSave) {
-          pendingUnwrappedReloadEpochs = undefined;
-          startedFromCausalFeedback =
-            (inRecoveryReloadDepth > 0 && recoveryAwaitNotification) ||
-            feedbackFetchTurnOpen ||
-            activeFeedbackFetches.size > 0;
-          if (!startedFromCausalFeedback) {
-            causalFeedbackCount = 0;
+          pendingUnwrappedReloadExtEpoch = undefined;
+          pendingUnownedSwitchCleanupExtEpoch = undefined;
+          startedSyncOnStack = inRecoveryReloadDepth > 0 && recoveryAwaitNotification;
+          if (!startedSyncOnStack) {
+            syncFeedbackEmits = 0;
           }
           externalSaveActivityEpoch += 1;
           activeExternalSaveDepth += 1;
@@ -4751,7 +4786,7 @@ function ensurePluginSettingsController(
               trackStaleDefaultDuringRecovery();
             }
             notifyDurabilityStatusIfChanged();
-            scheduleExternalSaveRecovery(false, startedFromCausalFeedback);
+            scheduleExternalSaveRecovery(false, startedSyncOnStack);
           }
         }
         if (targetPlugin === pluginId && !isExternalSave) {
@@ -4779,14 +4814,6 @@ function ensurePluginSettingsController(
         if (isManaged) {
           currentManagedAttemptMaxSeq = Math.max(currentManagedAttemptMaxSeq, fetchSeq);
         }
-        const isFeedbackFetch =
-          recoveryAwaitNotification ||
-          (!isManaged &&
-            inRecoveryReloadDepth === 0 &&
-            (recoveryFeedbackTurnOpen || feedbackFetchTurnOpen || activeFeedbackFetches.size > 0));
-        if (isFeedbackFetch) {
-          activeFeedbackFetches.add(fetchSeq);
-        }
         const fetchMeta = {
           isManaged,
           managedRunToken: isManaged ? activeManagedRunToken : 0,
@@ -4796,18 +4823,11 @@ function ensurePluginSettingsController(
           settleEpoch: unmanagedSettlementEpoch,
           managedOpEpoch: startedManagedOpEpoch,
         };
-        try {
-          const fetched = await origConnectorFetch(targetPlugin);
-          if (initiatedTrusted && fetched && typeof fetched === "object") {
-            trustedLoadMeta.set(fetched as object, fetchMeta);
-          }
-          return fetched;
-        } finally {
-          if (isFeedbackFetch) {
-            activeFeedbackFetches.delete(fetchSeq);
-            openFeedbackFetchTurn();
-          }
+        const fetched = await origConnectorFetch(targetPlugin);
+        if (initiatedTrusted && fetched && typeof fetched === "object") {
+          trustedLoadMeta.set(fetched as object, fetchMeta);
         }
+        return fetched;
       };
     }
     if (typeof registry._transform === "function") {
@@ -4921,7 +4941,7 @@ function ensurePluginSettingsController(
           const currentPlugin = registry.plugins?.[pluginId];
           const loadedData = payload.data ?? currentPlugin?.data;
           if (inRecoveryReloadDepth > 0) {
-            openRecoveryFeedbackTurn();
+            recordRecoveryEmit();
           }
           // Snapshot live managers BEFORE `pluginChanged` / `stateChanged` fires even on successful
           // validation so an implicit manager created in `stateChanged` is tracked if an external
@@ -5080,10 +5100,7 @@ function ensurePluginSettingsController(
                 ) {
                   markSyncedClean({ clearLocks: true });
                   if (hasConnectedPluginChanged) {
-                    pendingUnwrappedReloadEpochs = {
-                      ext: attemptExtEpoch,
-                      save: attemptSaveCommitEpoch,
-                    };
+                    pendingUnwrappedReloadExtEpoch = attemptExtEpoch;
                   } else {
                     reconcileOptimisticDefaultSwitches(lastDurableDefaultProvider, true);
                     notifyDurabilityStatusIfChanged();
@@ -5100,7 +5117,7 @@ function ensurePluginSettingsController(
               await commitStorageBackedLoad(data);
             }
           } catch (err) {
-            pendingUnwrappedReloadEpochs = undefined;
+            pendingUnwrappedReloadExtEpoch = undefined;
             loadFailed = true;
             if (!unserialized) {
               if (lastAttemptFetchSeq > 0) {
@@ -5242,7 +5259,7 @@ function ensurePluginSettingsController(
         if (targetPlugin !== pluginId) {
           return origReload(targetPlugin);
         }
-        causalFeedbackCount = 0;
+        syncFeedbackEmits = 0;
         recoveryBackoffLevel = 0;
         controller.watchUnmanagedPendingSave();
         pendingWrites += 1;
