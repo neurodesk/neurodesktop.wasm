@@ -25480,16 +25480,189 @@ test("Wave AH Round 28 regressions (real SettingRegistry 4.6.7 + Jupyternaut 0.2
           fx.dispose();
         }
 
-        // Part (b) — Opus R69 P2 & Codex R69 P2: real `Persona.prototype._respond -> _syncHistory -> _rebuildHistory`
-        // recovers prior restored-chat context + attachment after Stop (settled & overlapping), while Clear does not!
-        for (const variant of ["stop-settled", "stop-overlapping", "clear-no-resync"] as const) {
+        // Part (b) — Opus R69 P2, Codex R69 P2 & Codex R70 P2 #1: real `Persona.prototype._respond -> _syncHistory -> _rebuildHistory`
+        // recovers prior restored-chat context + attachment after Stop (settled & overlapping) on BOTH Remote AND Local,
+        // excludes cancelled undispatched prompt `n1` & its attachment on BOTH Remote AND Local, and Clear does NOT resync!
+        for (const mode of ["remote", "local"] as const) {
+          for (const variant of ["stop-settled", "stop-overlapping", "clear-no-resync"] as const) {
+            const fx = await createRealFixture({ initialRaw: twoRemoteRaw });
+            const mgr = fx.mgr as unknown as {
+              _history: unknown[];
+              initializeAgent: () => Promise<void>;
+              setActiveProvider: (id: string) => Promise<void>;
+              clearHistory: () => Promise<void>;
+              stopStreaming: (reason?: string) => void;
+              generateResponse: (msg: unknown) => Promise<void>;
+            };
+            const hits: Array<{ model: string; body: string }> = [];
+            const origCreateChat = fx.provReg.createChatModel!.bind(fx.provReg);
+            fx.provReg.createChatModel = (id: string, cfg?: unknown) => {
+              const modelName = String((cfg as { model?: string } | undefined)?.model ?? id);
+              const mdl = origCreateChat(id, cfg as never) as {
+                doStream?: (opts: { prompt?: unknown }) => Promise<unknown>;
+              };
+              if (typeof mdl?.doStream === "function") {
+                const origS = mdl.doStream.bind(mdl);
+                mdl.doStream = async (opts) => {
+                  hits.push({ model: modelName, body: JSON.stringify(opts?.prompt ?? []) });
+                  return await origS(opts);
+                };
+              }
+              return mdl;
+            };
+            if (mode === "local") {
+              await mgr.setActiveProvider("L");
+            } else {
+              await mgr.initializeAgent();
+            }
+
+            const attEntered = createDeferred();
+            const attRelease = createDeferred();
+            let contentsCalls = 0;
+            const docManager = {
+              findWidget: () => undefined,
+              services: {
+                contents: {
+                  get: async (filePath: string) => {
+                    contentsCalls += 1;
+                    if (contentsCalls === 1) {
+                      attEntered.resolve();
+                      await attRelease.promise;
+                    }
+                    return {
+                      name: filePath,
+                      path: filePath,
+                      type: "file",
+                      mimetype: "text/plain",
+                      format: "text",
+                      content:
+                        filePath === "n1_secret.txt"
+                          ? "N1_CANCELLED_ATTACHMENT_R70B"
+                          : "H1_ATTACHMENT_BODY_R70B",
+                    };
+                  },
+                },
+              },
+            };
+
+            const store = new LocalChatPrivacyStore();
+            const chatId = `r70b-real-persona-${mode}-${variant}`;
+            const h1 = {
+              id: `r70b-h1-${mode}-${variant}`,
+              body: "PRIOR_CONTEXT_Q_R70B",
+              sender: { bot: false },
+              attachments: [{ type: "file", value: "notes.txt", mimetype: "text/plain" }],
+            };
+            const h2 = { id: `r70b-h2-${mode}-${variant}`, body: "PRIOR_CONTEXT_A_R70B", sender: { bot: true } };
+            const n1 = {
+              id: `r70b-n1-${mode}-${variant}`,
+              body: "R70B_STOPPED_N1",
+              sender: { bot: false },
+              attachments: [{ type: "file", value: "n1_secret.txt", mimetype: "text/plain" }],
+            };
+            const n2 = { id: `r70b-n2-${mode}-${variant}`, body: "R70B_NEXT_N2", sender: { bot: false } };
+            if (mode === "remote") {
+              store.markRemoteMessages([h1.id, h2.id]);
+            }
+
+            const chatMessages: Array<{ id: string; body: string; sender: { bot: boolean }; attachments?: unknown[] }> = [
+              h1,
+              h2,
+              n1,
+            ];
+            const realPersona = Object.assign(Object.create(PersonaCtor.prototype), {
+              _agent: mgr,
+              _settingsModel: fx.sm,
+              _providerRegistry: fx.provReg,
+              _documentManager: docManager,
+              _model: {
+                id: chatId,
+                messages: chatMessages,
+                updateWriters: () => {},
+              },
+              _persona: { username: "jupyternaut", mention_name: "jupyternaut" },
+              _busy: false,
+              _busyChanged: { emit: () => {} },
+              _currentModelKey: undefined as string | undefined,
+            });
+            installZeroEgressPersonaGuard(
+              realPersona as unknown as Parameters<typeof installZeroEgressPersonaGuard>[0],
+              store,
+            );
+
+            const pN1 = realPersona._respond(n1.id, n1.body, n1.attachments);
+            await attEntered.promise;
+            if (variant === "clear-no-resync") {
+              await mgr.clearHistory();
+            } else {
+              mgr.stopStreaming("User clicked Stop during restored chat _syncHistory");
+            }
+
+            if (variant === "stop-overlapping") {
+              // Send `n2` on the SAME model BEFORE `n1`'s delayed attachment read resolves!
+              chatMessages.push(n2);
+              const pN2 = realPersona._respond(n2.id, n2.body);
+              await pN2;
+              attRelease.resolve();
+              await pN1;
+            } else {
+              attRelease.resolve();
+              await pN1;
+              chatMessages.push(n2);
+              await realPersona._respond(n2.id, n2.body);
+            }
+
+            assert.equal(hits.length, 1, `R70-A (b, ${mode}, ${variant}): only n2 dispatches (n1 cancelled cleanly)`);
+            assert.equal(
+              hits[0].body.includes("R70B_STOPPED_N1") ||
+                hits[0].body.includes("N1_CANCELLED_ATTACHMENT_R70B"),
+              false,
+              `R70-A (b, ${mode}, ${variant}): stopped n1 and its attachment are NOT sent or replayed`,
+            );
+            if (variant === "clear-no-resync") {
+              assert.equal(
+                hits[0].body.includes("PRIOR_CONTEXT_Q_R70B") || hits[0].body.includes("H1_ATTACHMENT_BODY_R70B"),
+                false,
+                `R70-A (b, ${mode}, clear-no-resync): intentional clearHistory does NOT resync cleared prior context on next turn`,
+              );
+            } else {
+              assert.ok(
+                hits[0].body.includes("PRIOR_CONTEXT_Q_R70B") && hits[0].body.includes("H1_ATTACHMENT_BODY_R70B"),
+                `R70-A (b, ${mode}, ${variant}): next turn on SAME model resyncs prior context & attachment cleanly`,
+              );
+            }
+            fx.dispose();
+          }
+        }
+      }
+
+      // R71-A (Codex R70 P1, P2 #2 & Opus R70 P3):
+      // (a) Stop -> settle -> `clearHistory()` -> next Persona turn on SAME model (Remote & Local)
+      //     MUST NOT resurrect cleared history or attachments!
+      // (b) Stop -> settle -> intervening direct `mgr.generateResponse()` (both completed AND in-flight)
+      //     -> next Persona turn MUST NOT overwrite fresh direct history or abort an in-flight direct turn!
+      // (c) Swapping `persona._agent` to another guarded manager mid-rebuild drops the stale commit AND
+      //     resets `_currentModelKey` so the next turn on the replacement manager resyncs cleanly!
+      {
+        const twoRemoteRaw = JSON.stringify({
+          providers: [
+            { id: "L", name: "Local", provider: BROWSER_LOCAL_PROVIDER_ID, model: qwenId },
+            { id: "R", name: "RemoteR", provider: "openai", model: "model-r", apiKey: "sk-r" },
+          ],
+          defaultProvider: "R",
+          useSameProviderForChatAndCompleter: true,
+          toolsEnabled: true,
+        });
+
+        // Part (a) — Codex R70 P1: Stop -> settle -> clearHistory() -> next turn on SAME model
+        for (const mode of ["remote", "local"] as const) {
           const fx = await createRealFixture({ initialRaw: twoRemoteRaw });
           const mgr = fx.mgr as unknown as {
             _history: unknown[];
             initializeAgent: () => Promise<void>;
+            setActiveProvider: (id: string) => Promise<void>;
             clearHistory: () => Promise<void>;
             stopStreaming: (reason?: string) => void;
-            generateResponse: (msg: unknown) => Promise<void>;
           };
           const hits: Array<{ model: string; body: string }> = [];
           const origCreateChat = fx.provReg.createChatModel!.bind(fx.provReg);
@@ -25498,7 +25671,7 @@ test("Wave AH Round 28 regressions (real SettingRegistry 4.6.7 + Jupyternaut 0.2
             const mdl = origCreateChat(id, cfg as never) as {
               doStream?: (opts: { prompt?: unknown }) => Promise<unknown>;
             };
-            if (id !== BROWSER_LOCAL_PROVIDER_ID && typeof mdl?.doStream === "function") {
+            if (typeof mdl?.doStream === "function") {
               const origS = mdl.doStream.bind(mdl);
               mdl.doStream = async (opts) => {
                 hits.push({ model: modelName, body: JSON.stringify(opts?.prompt ?? []) });
@@ -25507,18 +25680,19 @@ test("Wave AH Round 28 regressions (real SettingRegistry 4.6.7 + Jupyternaut 0.2
             }
             return mdl;
           };
-          await mgr.initializeAgent();
+          if (mode === "local") await mgr.setActiveProvider("L");
+          else await mgr.initializeAgent();
 
           const attEntered = createDeferred();
           const attRelease = createDeferred();
-          let contentsCalls = 0;
+          let calls = 0;
           const docManager = {
             findWidget: () => undefined,
             services: {
               contents: {
                 get: async (filePath: string) => {
-                  contentsCalls += 1;
-                  if (contentsCalls === 1) {
+                  calls += 1;
+                  if (calls === 1) {
                     attEntered.resolve();
                     await attRelease.promise;
                   }
@@ -25528,29 +25702,24 @@ test("Wave AH Round 28 regressions (real SettingRegistry 4.6.7 + Jupyternaut 0.2
                     type: "file",
                     mimetype: "text/plain",
                     format: "text",
-                    content: "H1_ATTACHMENT_BODY_R70B",
+                    content: "R71A_CLEARED_ATTACH_BODY",
                   };
                 },
               },
             },
           };
-
           const store = new LocalChatPrivacyStore();
-          const chatId = `r70b-real-persona-${variant}`;
           const h1 = {
-            id: `r70b-h1-${variant}`,
-            body: "PRIOR_CONTEXT_Q_R70B",
+            id: `r71a-h1-${mode}`,
+            body: "R71A_CLEARED_PRIOR_Q",
             sender: { bot: false },
-            attachments: [{ type: "file", value: "notes.txt", mimetype: "text/plain" }],
+            attachments: [{ type: "file", value: "cleared.txt", mimetype: "text/plain" }],
           };
-          const h2 = { id: `r70b-h2-${variant}`, body: "PRIOR_CONTEXT_A_R70B", sender: { bot: true } };
-          const n1 = { id: `r70b-n1-${variant}`, body: "R70B_STOPPED_N1", sender: { bot: false } };
-          const n2 = { id: `r70b-n2-${variant}`, body: "R70B_NEXT_N2", sender: { bot: false } };
-          store.markRemoteMessages([h1.id, h2.id]);
-
+          const n1 = { id: `r71a-n1-${mode}`, body: "R71A_STOPPED_N1", sender: { bot: false } };
+          const n2 = { id: `r71a-n2-${mode}`, body: "R71A_AFTER_CLEAR_N2", sender: { bot: false } };
+          if (mode === "remote") store.markRemoteMessages([h1.id]);
           const chatMessages: Array<{ id: string; body: string; sender: { bot: boolean }; attachments?: unknown[] }> = [
             h1,
-            h2,
             n1,
           ];
           const realPersona = Object.assign(Object.create(PersonaCtor.prototype), {
@@ -25558,11 +25727,7 @@ test("Wave AH Round 28 regressions (real SettingRegistry 4.6.7 + Jupyternaut 0.2
             _settingsModel: fx.sm,
             _providerRegistry: fx.provReg,
             _documentManager: docManager,
-            _model: {
-              id: chatId,
-              messages: chatMessages,
-              updateWriters: () => {},
-            },
+            _model: { id: `r71a-${mode}`, messages: chatMessages, updateWriters: () => {} },
             _persona: { username: "jupyternaut", mention_name: "jupyternaut" },
             _busy: false,
             _busyChanged: { emit: () => {} },
@@ -25575,45 +25740,206 @@ test("Wave AH Round 28 regressions (real SettingRegistry 4.6.7 + Jupyternaut 0.2
 
           const pN1 = realPersona._respond(n1.id, n1.body);
           await attEntered.promise;
-          if (variant === "clear-no-resync") {
-            await mgr.clearHistory();
-          } else {
-            mgr.stopStreaming("User clicked Stop during restored chat _syncHistory");
-          }
+          mgr.stopStreaming("User stopped first turn");
+          attRelease.resolve();
+          await pN1;
+          await mgr.clearHistory();
+          chatMessages.push(n2);
+          await realPersona._respond(n2.id, n2.body);
 
-          if (variant === "stop-overlapping") {
-            // Send `n2` on the SAME model BEFORE `n1`'s delayed attachment read resolves!
-            chatMessages.push(n2);
-            const pN2 = realPersona._respond(n2.id, n2.body);
-            await pN2;
-            attRelease.resolve();
-            await pN1;
-          } else {
-            attRelease.resolve();
-            await pN1;
+          assert.equal(hits.length, 1, `R71-A (a, ${mode}): only n2 dispatches`);
+          assert.equal(
+            hits[0].body.includes("R71A_CLEARED_PRIOR_Q") || hits[0].body.includes("R71A_CLEARED_ATTACH_BODY"),
+            false,
+            `R71-A (a, ${mode}): clearHistory after settled Stop MUST NOT resurrect cleared history or attachment`,
+          );
+          fx.dispose();
+        }
+
+        // Part (b) — Codex R70 P2 #2: intervening direct generateResponse (completed & in-flight) after settled Stop
+        for (const directKind of ["completed", "in-flight"] as const) {
+          const fx = await createRealFixture({ initialRaw: twoRemoteRaw });
+          const mgr = fx.mgr as unknown as {
+            _history: unknown[];
+            initializeAgent: () => Promise<void>;
+            stopStreaming: (reason?: string) => void;
+            generateResponse: (msg: unknown) => Promise<void>;
+          };
+          const hits: Array<{ model: string; body: string }> = [];
+          const directEntered = createDeferred();
+          const directRelease = createDeferred();
+          let directAborted = false;
+          let holdNextStream = false;
+          const origCreateChat = fx.provReg.createChatModel!.bind(fx.provReg);
+          fx.provReg.createChatModel = (id: string, cfg?: unknown) => {
+            const modelName = String((cfg as { model?: string } | undefined)?.model ?? id);
+            const mdl = origCreateChat(id, cfg as never) as {
+              doStream?: (opts: { prompt?: unknown; abortSignal?: AbortSignal }) => Promise<unknown>;
+            };
+            if (typeof mdl?.doStream === "function") {
+              const origS = mdl.doStream.bind(mdl);
+              mdl.doStream = async (opts) => {
+                if (holdNextStream) {
+                  holdNextStream = false;
+                  directEntered.resolve();
+                  await directRelease.promise;
+                  if (opts?.abortSignal?.aborted) {
+                    directAborted = true;
+                    const e = new Error("Aborted");
+                    e.name = "AbortError";
+                    throw e;
+                  }
+                }
+                hits.push({ model: modelName, body: JSON.stringify(opts?.prompt ?? []) });
+                return await origS(opts);
+              };
+            }
+            return mdl;
+          };
+          await mgr.initializeAgent();
+
+          const attEntered = createDeferred();
+          const attRelease = createDeferred();
+          let calls = 0;
+          const docManager = {
+            findWidget: () => undefined,
+            services: {
+              contents: {
+                get: async (filePath: string) => {
+                  calls += 1;
+                  if (calls === 1) {
+                    attEntered.resolve();
+                    await attRelease.promise;
+                  }
+                  return {
+                    name: filePath,
+                    path: filePath,
+                    type: "file",
+                    mimetype: "text/plain",
+                    format: "text",
+                    content: "R71B_OLD_ATTACH",
+                  };
+                },
+              },
+            },
+          };
+          const store = new LocalChatPrivacyStore();
+          const h1 = {
+            id: `r71b-h1-${directKind}`,
+            body: "R71B_OLD_PRIOR_Q",
+            sender: { bot: false },
+            attachments: [{ type: "file", value: "old.txt", mimetype: "text/plain" }],
+          };
+          const n1 = { id: `r71b-n1-${directKind}`, body: "R71B_STOPPED_N1", sender: { bot: false } };
+          const n2 = { id: `r71b-n2-${directKind}`, body: "R71B_FOLLOWUP_N2", sender: { bot: false } };
+          store.markRemoteMessages([h1.id]);
+          const chatMessages: Array<{ id: string; body: string; sender: { bot: boolean }; attachments?: unknown[] }> = [
+            h1,
+            n1,
+          ];
+          const realPersona = Object.assign(Object.create(PersonaCtor.prototype), {
+            _agent: mgr,
+            _settingsModel: fx.sm,
+            _providerRegistry: fx.provReg,
+            _documentManager: docManager,
+            _model: { id: `r71b-${directKind}`, messages: chatMessages, updateWriters: () => {} },
+            _persona: { username: "jupyternaut", mention_name: "jupyternaut" },
+            _busy: false,
+            _busyChanged: { emit: () => {} },
+            _currentModelKey: undefined as string | undefined,
+          });
+          installZeroEgressPersonaGuard(
+            realPersona as unknown as Parameters<typeof installZeroEgressPersonaGuard>[0],
+            store,
+          );
+
+          const pN1 = realPersona._respond(n1.id, n1.body);
+          await attEntered.promise;
+          mgr.stopStreaming("User stopped first turn");
+          attRelease.resolve();
+          await pN1;
+
+          if (directKind === "completed") {
+            await mgr.generateResponse("R71B_DIRECT_FRESH_COMPLETED");
             chatMessages.push(n2);
             await realPersona._respond(n2.id, n2.body);
-          }
-
-          assert.equal(hits.length, 1, `R70-A (b, ${variant}): only n2 dispatches (n1 cancelled cleanly)`);
-          assert.equal(
-            hits[0].body.includes("R70B_STOPPED_N1"),
-            false,
-            `R70-A (b, ${variant}): stopped n1 is NOT sent`,
-          );
-          if (variant === "clear-no-resync") {
-            assert.equal(
-              hits[0].body.includes("PRIOR_CONTEXT_Q_R70B") || hits[0].body.includes("H1_ATTACHMENT_BODY_R70B"),
-              false,
-              "R70-A (b, clear-no-resync): intentional clearHistory does NOT resync cleared prior context on next turn",
+            assert.equal(hits.length, 2, "R71-A (b, completed): direct turn + n2 both dispatch");
+            assert.ok(
+              hits[1].body.includes("R71B_DIRECT_FRESH_COMPLETED"),
+              "R71-A (b, completed): recovery MUST NOT overwrite completed intervening direct history",
             );
           } else {
-            assert.ok(
-              hits[0].body.includes("PRIOR_CONTEXT_Q_R70B") && hits[0].body.includes("H1_ATTACHMENT_BODY_R70B"),
-              `R70-A (b, ${variant}): next turn on SAME model resyncs prior context & attachment cleanly`,
+            holdNextStream = true;
+            const pDirect = mgr.generateResponse("R71B_DIRECT_FRESH_INFLIGHT");
+            await directEntered.promise;
+            chatMessages.push(n2);
+            const pN2 = realPersona._respond(n2.id, n2.body);
+            // Yield microtasks so `n2` finishes `_syncHistory` while `pDirect` is still in-flight!
+            for (let i = 0; i < 6; i++) await Promise.resolve();
+            directRelease.resolve();
+            await Promise.all([pDirect, pN2]);
+            assert.equal(
+              directAborted,
+              false,
+              "R71-A (b, in-flight): recovery MUST NOT abort an intervening in-flight direct generation via setHistory()",
+            );
+            assert.equal(
+              hits.some((h) => h.body.includes("R71B_DIRECT_FRESH_INFLIGHT")),
+              true,
+              "R71-A (b, in-flight): intervening in-flight direct generation dispatches cleanly",
             );
           }
           fx.dispose();
+        }
+
+        // Part (c) — Opus R70 P3: manager bridge swapped mid-rebuild drops stale commit AND resets `_currentModelKey`
+        {
+          const fx1 = await createRealFixture({ initialRaw: twoRemoteRaw });
+          const fx2 = await createRealFixture({ initialRaw: twoRemoteRaw });
+          const mgr1 = fx1.mgr as unknown as { _history: unknown[]; initializeAgent: () => Promise<void> };
+          const mgr2 = fx2.mgr as unknown as { _history: unknown[]; initializeAgent: () => Promise<void> };
+          await mgr1.initializeAgent();
+          await mgr2.initializeAgent();
+          const rebuildEntered = createDeferred();
+          const rebuildRelease = createDeferred();
+          const store = new LocalChatPrivacyStore();
+          const h1 = { id: "r71c-h1", body: "R71C_PRIOR", sender: { bot: false } };
+          store.markRemoteMessages([h1.id]);
+          const persona = {
+            _agent: mgr1,
+            _settingsModel: fx1.sm,
+            _currentModelKey: "openai:model-r" as string | undefined,
+            model: { id: "r71c-swap", messages: [h1] as Array<{ id: string; body?: string; sender?: { bot?: boolean } }> },
+            async _rebuildHistory(msgs?: readonly unknown[]) {
+              rebuildEntered.resolve();
+              await rebuildRelease.promise;
+              (this._agent as unknown as { setHistory: (m: unknown[]) => void }).setHistory(
+                (Array.isArray(msgs) ? msgs : []).map((m) => ({
+                  role: "user",
+                  content: (m as { body?: string }).body ?? "",
+                })),
+              );
+            },
+          };
+          installZeroEgressPersonaGuard(
+            persona as unknown as Parameters<typeof installZeroEgressPersonaGuard>[0],
+            store,
+          );
+          const pRebuild = persona._rebuildHistory([h1]);
+          await rebuildEntered.promise;
+          // Swap `_agent` to `mgr2` while rebuild is paused:
+          persona._agent = mgr2;
+          rebuildRelease.resolve();
+          await pRebuild;
+          assert.equal(mgr1._history.length, 0, "R71-A (c): mgr1 untouched");
+          assert.equal(mgr2._history.length, 0, "R71-A (c): stale commit dropped on replacement mgr2");
+          assert.equal(
+            persona._currentModelKey,
+            undefined,
+            "R71-A (c): swapped-bridge drop resets _currentModelKey so next turn resyncs mgr2",
+          );
+          fx1.dispose();
+          fx2.dispose();
         }
       }
     },
