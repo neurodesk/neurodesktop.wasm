@@ -2340,11 +2340,15 @@ function ensurePluginSettingsController(
   let externalSaveActivityEpoch = 0;
   let activeExternalSaveDepth = 0;
   const activeExternalSaves = new Set<Promise<unknown>>();
+  const RECOVERY_FEEDBACK_WINDOW_MS = 250;
+  const MAX_RECOVERY_FEEDBACK_CHAIN = 4;
   let externalSaveRecoveryScheduled = false;
   let pendingExternalSaveRecovery = false;
   let lastAttemptedRecoveryExtEpoch = -1;
-  let recoveryChainAttempts = 0;
+  let recoveryFeedbackCount = 0;
+  let lastRecoveryEmitAt = 0;
   let inRecoveryReloadDepth = 0;
+  let recoveryEmittedPluginChanged = false;
   let pendingUnwrappedReloadEpochs: { readonly ext: number; readonly save: number } | undefined;
   let nextWriteId = 0;
   const pendingWriteIds = new Set<number>();
@@ -2721,17 +2725,35 @@ function ensurePluginSettingsController(
     markFailureDirty(true);
     return false;
   };
+  const isRecoveryFeedbackCapped = (): boolean =>
+    recoveryFeedbackCount >= MAX_RECOVERY_FEEDBACK_CHAIN &&
+    Date.now() - lastRecoveryEmitAt < RECOVERY_FEEDBACK_WINDOW_MS;
+  const flushPendingUnwrappedReloadReconcile = (): void => {
+    const epochs = pendingUnwrappedReloadEpochs;
+    if (!epochs) return;
+    pendingUnwrappedReloadEpochs = undefined;
+    if (
+      syncedWithDurable &&
+      hasNoPendingSaves() &&
+      storageSaveCommitEpoch === epochs.save &&
+      externalSaveActivityEpoch === epochs.ext &&
+      activeManagedLoadDepth === 0 &&
+      !hasRawRoutingMismatch(controller.latestRawSettings) &&
+      latestProbeFetchSeq <= lastCommittedFetchSeq
+    ) {
+      reconcileOptimisticDefaultSwitches(lastDurableDefaultProvider, true);
+    }
+  };
   const drainPendingExternalRecovery = (deferMacrotask = false): void => {
     if (syncedWithDurable) {
       pendingExternalSaveRecovery = false;
-      recoveryChainAttempts = 0;
       return;
     }
     if (
       !pendingExternalSaveRecovery ||
       pendingWrites > 0 ||
       activeManagedLoadDepth > 0 ||
-      recoveryChainAttempts >= 3 ||
+      isRecoveryFeedbackCapped() ||
       (deferMacrotask && externalSaveActivityEpoch === lastAttemptedRecoveryExtEpoch)
     ) {
       return;
@@ -2744,7 +2766,7 @@ function ensurePluginSettingsController(
       pendingExternalSaveRecovery = true;
       return;
     }
-    if (externalSaveRecoveryScheduled || recoveryChainAttempts >= 3) return;
+    if (externalSaveRecoveryScheduled || isRecoveryFeedbackCapped()) return;
     pendingExternalSaveRecovery = false;
     externalSaveRecoveryScheduled = true;
     void (async () => {
@@ -2769,7 +2791,10 @@ function ensurePluginSettingsController(
           pendingExternalSaveRecovery = true;
           return;
         }
-        recoveryChainAttempts += 1;
+        if (isRecoveryFeedbackCapped()) return;
+        if (lastRecoveryEmitAt > 0 && Date.now() - lastRecoveryEmitAt >= RECOVERY_FEEDBACK_WINDOW_MS) {
+          recoveryFeedbackCount = 0;
+        }
         lastAttemptedRecoveryExtEpoch = externalSaveActivityEpoch;
         // Non-emitting read-only verification shortcut for truly unchanged external saves
         // (breaks delayed `pluginChanged -> connector.save(unchangedRaw)` recovery loops — Codex R38 P2).
@@ -2830,6 +2855,7 @@ function ensurePluginSettingsController(
           }
         }
         const epochBefore = writeEpoch;
+        recoveryEmittedPluginChanged = false;
         inRecoveryReloadDepth += 1;
         try {
           const reloaded = await runManagedReload(pluginId);
@@ -2840,6 +2866,10 @@ function ensurePluginSettingsController(
           markFailureDirty(true);
         } finally {
           inRecoveryReloadDepth = Math.max(0, inRecoveryReloadDepth - 1);
+          if (recoveryEmittedPluginChanged) {
+            recoveryFeedbackCount += 1;
+            lastRecoveryEmitAt = Date.now();
+          }
         }
         notifyDurabilityStatusIfChanged();
       });
@@ -3011,7 +3041,6 @@ function ensurePluginSettingsController(
     dirtyAfterFailure = false;
     rawContaminated = false;
     syncedWithDurable = true;
-    recoveryChainAttempts = 0;
     if (hasNoPendingSaves()) {
       unmanagedSawRoutingSave = false;
     }
@@ -3670,26 +3699,16 @@ function ensurePluginSettingsController(
     try {
       registry.pluginChanged.connect((_sender: unknown, changedId: string) => {
         if (changedId !== pluginId) return;
+        if (inRecoveryReloadDepth > 0) {
+          recoveryEmittedPluginChanged = true;
+          lastRecoveryEmitAt = Date.now();
+        }
         if (isDurabilityUncertainNow()) {
           trackStaleDefaultDuringRecovery();
         }
         syncFromImmutablePluginData(getModel(), false);
-        const epochs = pendingUnwrappedReloadEpochs;
-        if (epochs && activeManagedLoadDepth === 0) {
-          pendingUnwrappedReloadEpochs = undefined;
-          queueMicrotask(() => {
-            if (
-              syncedWithDurable &&
-              hasNoPendingSaves() &&
-              storageSaveCommitEpoch === epochs.save &&
-              externalSaveActivityEpoch === epochs.ext &&
-              activeManagedLoadDepth === 0 &&
-              !hasRawRoutingMismatch(controller.latestRawSettings) &&
-              latestProbeFetchSeq <= lastCommittedFetchSeq
-            ) {
-              reconcileOptimisticDefaultSwitches(lastDurableDefaultProvider, true);
-            }
-          });
+        if (pendingUnwrappedReloadEpochs && activeManagedLoadDepth === 0) {
+          setTimeout(flushPendingUnwrappedReloadReconcile, 0);
         }
         notifyDurabilityStatusIfChanged();
       });
@@ -3706,6 +3725,10 @@ function ensurePluginSettingsController(
     // calls `this.load(plugin).then(() => this.set(...))` re-entrantly; pass through until loaded.
     if (wrapRegistry && pluginId && registry?.plugins && !(pluginId in registry.plugins)) {
       return invoke(value);
+    }
+    recoveryFeedbackCount = 0;
+    if (pendingUnwrappedReloadEpochs && pendingWrites === 0 && activeManagedLoadDepth === 0) {
+      flushPendingUnwrappedReloadReconcile();
     }
 
     // Capture any pre-existing unmanaged `_saveQueue` promise BEFORE incrementing `pendingWrites`
@@ -3861,6 +3884,10 @@ function ensurePluginSettingsController(
     const revertInheritedDefaultManagers = () => {
       if (!pendingDefaultSwitch || defaultSwitchSucceeded || revertedInheritedManagers) return;
       revertedInheritedManagers = true;
+      const restoredDefault = hasVerified()
+        ? lastDurableDefaultProvider
+        : unverifiedBaselineDefaultProvider;
+      if (restoredDefault === pendingDefaultSwitch.targetId) return;
       clearInheritedManagersForTarget(
         pendingDefaultSwitch.targetId,
         pendingDefaultSwitch.preExistingManagers,
@@ -4360,9 +4387,6 @@ function ensurePluginSettingsController(
           if (sawExternalOrSuperseded) {
             storageSaveOrReloadFailed = true;
             preservePendingDefaultSwitchForRecovery = true;
-            if (managedLoadSuperseded && inRecoveryReloadDepth === 0) {
-              recoveryChainAttempts = 0;
-            }
             pendingExternalSaveRecovery = true;
             markFailureDirty(true);
             recordDependentFailure(
@@ -4598,8 +4622,8 @@ function ensurePluginSettingsController(
           activeManagedLoadDepth > 0;
         let saveP: Promise<void> | undefined;
         let saveSucceeded = false;
-        const startedInRecoveryReload = inRecoveryReloadDepth > 0;
         if (isExternalSave) {
+          pendingUnwrappedReloadEpochs = undefined;
           externalSaveActivityEpoch += 1;
           activeExternalSaveDepth += 1;
           if (externalSaveNeedsLock()) {
@@ -4635,9 +4659,6 @@ function ensurePluginSettingsController(
             if (!saveSucceeded || externalSaveNeedsLock()) {
               setRoutingLocks(true);
               trackStaleDefaultDuringRecovery();
-            }
-            if (!startedInRecoveryReload && inRecoveryReloadDepth === 0) {
-              recoveryChainAttempts = 0;
             }
             notifyDurabilityStatusIfChanged();
             scheduleExternalSaveRecovery();
@@ -5106,6 +5127,7 @@ function ensurePluginSettingsController(
         if (targetPlugin !== pluginId) {
           return origReload(targetPlugin);
         }
+        recoveryFeedbackCount = 0;
         controller.watchUnmanagedPendingSave();
         pendingWrites += 1;
         controller.pendingRoutingWrites += 1;

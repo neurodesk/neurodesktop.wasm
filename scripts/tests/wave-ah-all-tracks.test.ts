@@ -17317,9 +17317,11 @@ test("Wave AH Round 28 regressions (real SettingRegistry 4.6.7 + Jupyternaut 0.2
         );
         await new Promise((r) => setTimeout(r, 140));
 
-        assert.ok(saveCount <= 6, `R43-C: delayed re-entrant saves bounded (got ${saveCount})`);
-        assert.ok(notifyCount <= 16, `R43-C: delayed re-entrant notifications bounded (got ${notifyCount})`);
-        assert.ok(fetchCount <= 20, `R43-C: delayed re-entrant fetches bounded (got ${fetchCount})`);
+        assert.ok(saveCount >= 2, `R43-C: listener actually initiated subsequent save (got ${saveCount})`);
+        assert.ok(notifyCount >= 1, `R43-C: recovery actually emitted pluginChanged (got ${notifyCount})`);
+        assert.ok(saveCount <= 7, `R43-C: delayed re-entrant saves bounded (got ${saveCount})`);
+        assert.ok(notifyCount <= 20, `R43-C: delayed re-entrant notifications bounded (got ${notifyCount})`);
+        assert.ok(fetchCount <= 25, `R43-C: delayed re-entrant fetches bounded (got ${fetchCount})`);
         fx.dispose();
       }
 
@@ -17356,6 +17358,257 @@ test("Wave AH Round 28 regressions (real SettingRegistry 4.6.7 + Jupyternaut 0.2
         assert.equal(mLocal.activeProvider, "L", "R43-D: Local chat resolves to Local");
         await mLocal.generateResponse("r43d-stay-local").catch(() => {});
         assert.equal(fx.counters.chat, 0, "R43-D: 0 remote chat calls");
+        fx.dispose();
+      }
+
+      // R44-A (Codex R43 P0): Async pluginChanged/stateChanged listener during preBoundReload
+      // (create implicit manager -> await Promise.resolve() -> external save Local) MUST reconcile manager to Local!
+      for (const listenerKind of ["pluginChanged", "stateChanged"] as const) {
+        const fx = await createRealFixture({ initialRaw: localRaw });
+        await fx.reg2.set(PLUGIN_ID, "defaultProvider", "R");
+
+        let mAsync:
+          | {
+              _activeProvider: string;
+              readonly activeProvider: string;
+              generateResponse: (msg: string) => Promise<void>;
+            }
+          | undefined;
+        let triggered = false;
+        const onNotify = () => {
+          if (triggered || fx.sm.config?.defaultProvider !== "R") return;
+          triggered = true;
+          mAsync = fx.factory.createAgent({
+            settingsModel: fx.sm,
+            providerRegistry: fx.provReg,
+            toolRegistry: fx.toolReg,
+          }) as unknown as typeof mAsync;
+          void (async () => {
+            await Promise.resolve();
+            await fx.reg.connector.save(PLUGIN_ID, localRaw);
+          })();
+        };
+        if (listenerKind === "pluginChanged") {
+          fx.reg.pluginChanged.connect((_s: unknown, changedId: string) => {
+            if (changedId === PLUGIN_ID) onNotify();
+          });
+        } else {
+          (fx.sm as unknown as { stateChanged: { connect: (fn: () => void) => void } }).stateChanged.connect(onNotify);
+        }
+
+        await fx.preBoundReload(PLUGIN_ID);
+        for (
+          let i = 0;
+          i < 250 &&
+          (!mAsync || fx.sm.config?.defaultProvider !== "L" || mAsync._activeProvider !== "");
+          i++
+        ) {
+          await new Promise((r) => setTimeout(r, 5));
+        }
+
+        assert.ok(mAsync, `R44-A (${listenerKind}): async listener created implicit manager`);
+        assert.equal(fx.sm.config?.defaultProvider, "L", `R44-A (${listenerKind}): converged to durable Local`);
+        assert.equal(mAsync._activeProvider, "", `R44-A (${listenerKind}): implicit manager cleared to inherit Local`);
+        assert.equal(mAsync.activeProvider, "L", `R44-A (${listenerKind}): implicit manager resolves to Local`);
+        await mAsync.generateResponse(`r44a-${listenerKind}`).catch(() => {});
+        assert.equal(fx.counters.chat, 0, `R44-A (${listenerKind}): 0 remote chat calls`);
+        fx.dispose();
+      }
+
+      // R44-B (Codex R43 P1 #1): Independent external saves initiated during 3 paused & rejected recovery fetches
+      // MUST NOT exhaust automatic recovery when the 4th save persists Local and storage heals!
+      {
+        let pauseNextFetch = false;
+        let fetchPaused = createDeferred();
+        let fetchRelease = createDeferred();
+        let holdNextSave = false;
+        let saveRelease = createDeferred();
+        const fx = await createRealFixture({
+          initialRaw: remoteRaw,
+          onFetch: async (_n, curRaw) => {
+            if (pauseNextFetch) {
+              pauseNextFetch = false;
+              fetchPaused.resolve();
+              await fetchRelease.promise;
+              throw new Error("simulated recovery fetch failure during independent save");
+            }
+            return curRaw;
+          },
+          onSave: async (_n, raw, writeDurable) => {
+            if (holdNextSave) {
+              holdNextSave = false;
+              await saveRelease.promise;
+            }
+            writeDurable(raw);
+          },
+        });
+
+        // First trigger a recovery fetch; for each of 3 rounds, start an independent external save
+        // WHILE the recovery fetch is paused, reject that fetch, then settle the save!
+        let nextSaveP: Promise<void> | undefined;
+        pauseNextFetch = true;
+        await fx.reg.connector.save(
+          PLUGIN_ID,
+          JSON.stringify({ providers, defaultProvider: "R", useSameProviderForChatAndCompleter: true, toolsEnabled: true, systemPrompt: "r44b-0" }),
+        );
+        for (let round = 1; round <= 3; round++) {
+          await fetchPaused.promise;
+          holdNextSave = true;
+          saveRelease = createDeferred();
+          const payload =
+            round < 3
+              ? JSON.stringify({ providers, defaultProvider: "R", useSameProviderForChatAndCompleter: true, toolsEnabled: true, systemPrompt: `r44b-${round}` })
+              : localRaw;
+          nextSaveP = fx.reg.connector.save(PLUGIN_ID, payload);
+          // Reject the paused recovery fetch, then settle the independent save
+          fetchRelease.resolve();
+          await new Promise((r) => setTimeout(r, 10));
+          if (round < 3) {
+            fetchPaused = createDeferred();
+            fetchRelease = createDeferred();
+            pauseNextFetch = true;
+          }
+          saveRelease.resolve();
+          await nextSaveP;
+        }
+
+        for (let i = 0; i < 250 && fx.sm.config?.defaultProvider !== "L"; i++) {
+          await new Promise((r) => setTimeout(r, 5));
+        }
+
+        assert.equal(fx.sm.config?.defaultProvider, "L", "R44-B: 4th independent save automatically recovered to Local without manual reload");
+        const freshLocal = fx.factory.createAgent({
+          settingsModel: fx.sm,
+          providerRegistry: fx.provReg,
+          toolRegistry: fx.toolReg,
+        });
+        await freshLocal.generateResponse("r44b-local").catch(() => {});
+        await fx.completer.fetch({ text: "x = ", offset: 4 }, { widget: {} });
+        assert.equal(fx.counters.chat, 0, "R44-B: 0 remote chat calls");
+        assert.equal(fx.counters.comp, 0, "R44-B: 0 remote completion calls");
+        fx.dispose();
+      }
+
+      // R44-C (Codex R43 P1 #2): Queue two Local switches from Remote -> let 1st commit, pause 2nd, create chat
+      // under confirmed Local, then reject 2nd -> MUST keep legitimate Local pin!
+      {
+        const secondPaused = createDeferred();
+        const secondRelease = createDeferred();
+        let saveNum = 0;
+        const fx = await createRealFixture({
+          initialRaw: remoteRaw,
+          onSave: async (_n, raw, writeDurable) => {
+            saveNum += 1;
+            if (saveNum === 2) {
+              secondPaused.resolve();
+              await secondRelease.promise;
+              throw new Error("simulated rejection of redundant 2nd Local switch");
+            }
+            writeDurable(raw);
+          },
+        });
+        const setActive = (id: string) =>
+          (fx.sm as unknown as { setActiveProvider: (id: string) => Promise<void> }).setActiveProvider(id);
+
+        const p1 = setActive("L");
+        const p2 = setActive("L");
+        await p1;
+        await secondPaused.promise;
+
+        // Create chat under already-confirmed durable Local while redundant 2nd Local switch is paused
+        const mLocal = fx.factory.createAgent({
+          settingsModel: fx.sm,
+          providerRegistry: fx.provReg,
+          toolRegistry: fx.toolReg,
+        }) as unknown as {
+          _activeProvider: string;
+          readonly activeProvider: string;
+          generateResponse: (msg: string) => Promise<void>;
+        };
+        assert.equal(mLocal._activeProvider, "L", "R44-C: chat pinned to confirmed Local");
+
+        secondRelease.resolve();
+        await p2.catch(() => {});
+        assert.equal(fx.sm.config?.defaultProvider, "L", "R44-C: durable default remains Local");
+        assert.equal(mLocal._activeProvider, "L", "R44-C: rejecting duplicate Local switch MUST preserve Local pin");
+
+        // Subsequent Remote switch MUST NOT redirect the existing Local chat to Remote!
+        await setActive("R");
+        await fx.reg.reload(PLUGIN_ID);
+        for (let i = 0; i < 6; i++) await Promise.resolve();
+
+        assert.equal(fx.sm.config?.defaultProvider, "R", "R44-C: default switched to Remote");
+        assert.equal(mLocal._activeProvider, "L", "R44-C: existing Local chat stayed pinned to Local");
+        assert.equal(mLocal.activeProvider, "L", "R44-C: existing Local chat resolves to Local");
+        await mLocal.generateResponse("r44c-stay-local").catch(() => {});
+        assert.equal(fx.counters.chat, 0, "R44-C: 0 remote chat calls from Local chat");
+        fx.dispose();
+      }
+
+      // R44-D (Codex R43 P1 #3): Asynchronous listener feedback awaiting 3 microtasks OR 2 async registry reads
+      // before saving distinct configs MUST remain bounded by the feedback cap!
+      for (const delayKind of ["threeMicrotasks", "twoAsyncReads"] as const) {
+        let saveCount = 0;
+        let fetchCount = 0;
+        let notifyCount = 0;
+        const fx = await createRealFixture({
+          initialRaw: remoteRaw,
+          onFetch: async (_n, curRaw) => {
+            fetchCount += 1;
+            return curRaw;
+          },
+          onSave: (_n, raw, writeDurable) => {
+            saveCount += 1;
+            writeDurable(raw);
+            return Promise.resolve();
+          },
+        });
+        saveCount = 0;
+        fetchCount = 0;
+
+        let step = 0;
+        fx.reg.pluginChanged.connect((_s: unknown, changedId: string) => {
+          if (changedId !== PLUGIN_ID) return;
+          notifyCount += 1;
+          if (notifyCount > 30) return;
+          const myStep = ++step;
+          void (async () => {
+            if (delayKind === "threeMicrotasks") {
+              await Promise.resolve();
+              await Promise.resolve();
+              await Promise.resolve();
+            } else {
+              await fx.reg.connector.fetch(PLUGIN_ID);
+              await fx.reg.connector.fetch(PLUGIN_ID);
+            }
+            const nextRaw = JSON.stringify({
+              providers,
+              defaultProvider: "R",
+              useSameProviderForChatAndCompleter: true,
+              toolsEnabled: true,
+              systemPrompt: `r44d-${delayKind}-${myStep}`,
+            });
+            await fx.reg.connector.save(PLUGIN_ID, nextRaw);
+          })();
+        });
+
+        await fx.reg.connector.save(
+          PLUGIN_ID,
+          JSON.stringify({
+            providers,
+            defaultProvider: "R",
+            useSameProviderForChatAndCompleter: true,
+            toolsEnabled: true,
+            systemPrompt: `r44d-${delayKind}-init`,
+          }),
+        );
+        await new Promise((r) => setTimeout(r, 100));
+
+        assert.ok(saveCount >= 2, `R44-D (${delayKind}): listener initiated subsequent save (got ${saveCount})`);
+        assert.ok(notifyCount >= 2, `R44-D (${delayKind}): recovery emitted pluginChanged (got ${notifyCount})`);
+        assert.ok(saveCount <= 7, `R44-D (${delayKind}): async listener saves bounded (got ${saveCount})`);
+        assert.ok(notifyCount <= 8, `R44-D (${delayKind}): async listener notifications bounded (got ${notifyCount})`);
+        assert.ok(fetchCount <= 30, `R44-D (${delayKind}): async listener fetches bounded (got ${fetchCount})`);
         fx.dispose();
       }
     },
