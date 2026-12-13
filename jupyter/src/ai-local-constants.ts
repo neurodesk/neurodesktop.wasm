@@ -2328,8 +2328,8 @@ function ensurePluginSettingsController(
   let latestProbeFetchSeq = 0;
   let latestManagedLoadFetchSeq = 0;
   let lastFailedReloadSeq = 0;
+  let lastCleanVerificationSeq = 0;
   let lastManagedReloadAttemptSeq = 0;
-  let activeManagedFetchSlot: { consumed: boolean; fetchSeq: number } | undefined;
   let startupProbeFetchSeq = 0;
   let managedLoadSuperseded = false;
   let storagePluginReplaceEpoch = 0;
@@ -2352,20 +2352,10 @@ function ensurePluginSettingsController(
     try {
       for (let attempt = 0; attempt < 4; attempt++) {
         managedLoadSuperseded = false;
-        const fetchSlot = { consumed: false, fetchSeq: 0 };
-        activeManagedFetchSlot = fetchSlot;
-        let res: unknown;
-        try {
-          res = await origReload(targetPluginId);
-        } finally {
-          if (fetchSlot.fetchSeq > 0) {
-            attemptFetchSeq = fetchSlot.fetchSeq;
-            lastManagedReloadAttemptSeq = fetchSlot.fetchSeq;
-          }
-          if (activeManagedFetchSlot === fetchSlot) {
-            activeManagedFetchSlot = undefined;
-          }
-        }
+        attemptFetchSeq = ++storageFetchSeq;
+        lastManagedReloadAttemptSeq = attemptFetchSeq;
+        latestManagedLoadFetchSeq = Math.max(latestManagedLoadFetchSeq, attemptFetchSeq);
+        const res = await origReload(targetPluginId);
         // Retry with a fresh fetch if a newer verification probe started or applied while
         // this managed reload's fetch was paused so stale Remote can never overwrite durable Local.
         if (!managedLoadSuperseded && lastStorageLoadSeq >= latestProbeFetchSeq) {
@@ -2386,7 +2376,7 @@ function ensurePluginSettingsController(
       if (failedSeq > 0) {
         lastFailedReloadSeq = Math.max(lastFailedReloadSeq, failedSeq);
       }
-      if (failedSeq === 0 || lastCommittedFetchSeq <= failedSeq) {
+      if (failedSeq === 0 || lastCleanVerificationSeq <= failedSeq || !controller.syncedWithDurable) {
         markFailureDirty(true);
         notifyDurabilityStatusIfChanged();
       }
@@ -2576,16 +2566,9 @@ function ensurePluginSettingsController(
     controller.rawContaminated ||
     (controller.pendingWrites === 0 && controller.hasPendingRegistrySave());
 
-  const isLocalActiveNow = (): boolean => {
-    if (isDurabilityUncertainNow()) return false;
-    const defId = controller.latestSettingsModel.config?.defaultProvider;
-    if (typeof defId !== "string" || defId.length === 0) return false;
-    return isLocalIdInProviders(
-      defId,
-      getSettingsProviders(controller.latestSettingsModel),
-      controller.knownLocalProviderIds,
-    );
-  };
+  const isLocalActiveNow = (): boolean =>
+    !isDurabilityUncertainNow() &&
+    isSettingsModelConfiguredForBrowserLocal(controller.latestSettingsModel);
 
   let lastPublishedUncertain = isDurabilityUncertainNow();
   let lastPublishedLocalActive = isLocalActiveNow();
@@ -3204,6 +3187,7 @@ function ensurePluginSettingsController(
               lastVerifiedStorageData = curData;
               lastVerifiedStorageRaw = curRaw ?? fetchedRaw;
             }
+            lastCleanVerificationSeq = Math.max(lastCleanVerificationSeq, myFetchSeq);
             markSyncedClean({ clearLocks: true });
             syncFromImmutablePluginData(controller.latestSettingsModel, true, curData);
             notifyDurabilityStatusIfChanged();
@@ -3988,11 +3972,9 @@ function ensurePluginSettingsController(
         try {
           acquireInFlightLocalLocks();
           activeManagedLoadDepth += 1;
-          activeManagedFetchSlot = { consumed: false, fetchSeq: 0 };
           try {
             await invoke(effectiveValue);
           } finally {
-            activeManagedFetchSlot = undefined;
             activeManagedLoadDepth = Math.max(0, activeManagedLoadDepth - 1);
           }
           defaultSwitchSucceeded = true;
@@ -4189,9 +4171,6 @@ function ensurePluginSettingsController(
         if (targetPlugin === pluginId) {
           storageSaveCommitEpoch += 1;
           lastCommittedFetchSeq = Math.max(lastCommittedFetchSeq, storageFetchSeq);
-          if (controller.pendingWrites > 0 && activeManagedLoadDepth > 0) {
-            activeManagedFetchSlot = { consumed: false, fetchSeq: 0 };
-          }
         }
         return res;
       };
@@ -4204,24 +4183,18 @@ function ensurePluginSettingsController(
         if (targetPlugin !== pluginId) {
           return origConnectorFetch(targetPlugin);
         }
-        const isManaged = Boolean(activeManagedFetchSlot && !activeManagedFetchSlot.consumed);
+        const isManaged = activeManagedLoadDepth > 0;
         const initiatedTrusted =
           isManaged ||
           controller.unmanagedPendingSaves.size > 0 ||
           controller.hasPendingRegistrySave();
-        const fetchSeq = ++storageFetchSeq;
         const fetchMeta = {
           isManaged,
-          fetchSeq,
+          fetchSeq: ++storageFetchSeq,
           saveCommitEpoch: storageSaveCommitEpoch,
           settleEpoch: unmanagedSettlementEpoch,
           managedOpEpoch: startedManagedOpEpoch,
         };
-        if (isManaged && activeManagedFetchSlot) {
-          activeManagedFetchSlot.consumed = true;
-          activeManagedFetchSlot.fetchSeq = fetchSeq;
-          latestManagedLoadFetchSeq = Math.max(latestManagedLoadFetchSeq, fetchSeq);
-        }
         const fetched = await origConnectorFetch(targetPlugin);
         if (initiatedTrusted && fetched && typeof fetched === "object") {
           trustedLoadMeta.set(fetched as object, fetchMeta);
@@ -4455,7 +4428,11 @@ function ensurePluginSettingsController(
                 if (lastAttemptFetchSeq > 0) {
                   lastFailedReloadSeq = Math.max(lastFailedReloadSeq, lastAttemptFetchSeq);
                 }
-                if (lastAttemptFetchSeq === 0 || lastCommittedFetchSeq <= lastAttemptFetchSeq) {
+                if (
+                  lastAttemptFetchSeq === 0 ||
+                  lastCleanVerificationSeq <= lastAttemptFetchSeq ||
+                  !controller.syncedWithDurable
+                ) {
                   markFailureDirty(true);
                   notifyDurabilityStatusIfChanged();
                 }
@@ -4586,7 +4563,7 @@ function ensurePluginSettingsController(
             if (
               !controller.syncedWithDurable ||
               lastManagedReloadAttemptSeq === 0 ||
-              lastCommittedFetchSeq <= lastManagedReloadAttemptSeq
+              lastCleanVerificationSeq <= lastManagedReloadAttemptSeq
             ) {
               controller.durabilityUncertain = true;
               notifyDurabilityStatusIfChanged();
@@ -4663,7 +4640,7 @@ function ensurePluginSettingsController(
               if (
                 !controller.syncedWithDurable ||
                 lastManagedReloadAttemptSeq === 0 ||
-                lastCommittedFetchSeq <= lastManagedReloadAttemptSeq
+                lastCleanVerificationSeq <= lastManagedReloadAttemptSeq
               ) {
                 controller.rawContaminated = true;
                 controller.durabilityUncertain = true;
@@ -5004,41 +4981,10 @@ export function createBrowserLocalModelSyncCoordinator(opts: {
   };
 }
 
-/**
- * Returns true ONLY when:
- * 1. In-memory AND persisted (`_settings.composite`, when present) `defaultProvider` point to
- *    a `neurodesk-browser-local` provider,
- * 2. Inline completions are NOT routed to a separate remote provider, AND
- * 3. Every live open chat manager (when `runtime` is provided) also resolves to a
- *    `neurodesk-browser-local` provider.
- */
-export function isBrowserLocalActiveInSettings(
+function isSettingsModelConfiguredForBrowserLocal(
   settingsModel: LocalModelSettingsModelLike | null | undefined,
-  runtime?: LocalAiActivationRuntime,
 ): boolean {
   if (!settingsModel) return false;
-  registerModelRuntime(settingsModel, runtime);
-  // Ensure the durability controller is installed (and watches any pre-existing `_saveQueue`
-  // promise) so fresh sessions fail closed during paused or failed direct routing switches.
-  installPluginSettingsDurabilityObserver(settingsModel);
-
-  // Fail closed whenever the write controller reports pending routing writes, an unmanaged
-  // registry save in flight, or uncertain/dirty durable state (e.g. a concurrent write succeeded
-  // on save while post-save fetch is paused or failed). Managed non-routing writes (such as
-  // `toolsEnabled`) keep `pendingRoutingWrites === 0` so Offline Readiness never flickers false.
-  const existingController = getInstalledPluginSettingsController(settingsModel);
-  if (
-    existingController &&
-    (existingController.pendingRoutingWrites > 0 ||
-      existingController.unmanagedPendingSaves.size > 0 ||
-      (existingController.pendingWrites === 0 && existingController.hasPendingRegistrySave()) ||
-      existingController.durabilityUncertain ||
-      existingController.dirtyAfterFailure ||
-      existingController.rawContaminated)
-  ) {
-    return false;
-  }
-
   const activeId = settingsModel.config?.defaultProvider;
   if (!activeId) return false;
   const list = getSettingsProviders(settingsModel);
@@ -5077,6 +5023,47 @@ export function isBrowserLocalActiveInSettings(
       if (persistedComp && !isLocalId(persistedComp, persistedProviders)) return false;
     }
   }
+  return true;
+}
+
+/**
+ * Returns true ONLY when:
+ * 1. In-memory AND persisted (`_settings.composite`, when present) `defaultProvider` point to
+ *    a `neurodesk-browser-local` provider,
+ * 2. Inline completions are NOT routed to a separate remote provider, AND
+ * 3. Every live open chat manager (when `runtime` is provided) also resolves to a
+ *    `neurodesk-browser-local` provider.
+ */
+export function isBrowserLocalActiveInSettings(
+  settingsModel: LocalModelSettingsModelLike | null | undefined,
+  runtime?: LocalAiActivationRuntime,
+): boolean {
+  if (!settingsModel) return false;
+  registerModelRuntime(settingsModel, runtime);
+  // Ensure the durability controller is installed (and watches any pre-existing `_saveQueue`
+  // promise) so fresh sessions fail closed during paused or failed direct routing switches.
+  installPluginSettingsDurabilityObserver(settingsModel);
+
+  // Fail closed whenever the write controller reports pending routing writes, an unmanaged
+  // registry save in flight, or uncertain/dirty durable state (e.g. a concurrent write succeeded
+  // on save while post-save fetch is paused or failed). Managed non-routing writes (such as
+  // `toolsEnabled`) keep `pendingRoutingWrites === 0` so Offline Readiness never flickers false.
+  const existingController = getInstalledPluginSettingsController(settingsModel);
+  if (
+    existingController &&
+    (existingController.pendingRoutingWrites > 0 ||
+      existingController.unmanagedPendingSaves.size > 0 ||
+      (existingController.pendingWrites === 0 && existingController.hasPendingRegistrySave()) ||
+      existingController.durabilityUncertain ||
+      existingController.dirtyAfterFailure ||
+      existingController.rawContaminated)
+  ) {
+    return false;
+  }
+
+  if (!isSettingsModelConfiguredForBrowserLocal(settingsModel)) return false;
+  const activeId = settingsModel.config!.defaultProvider!;
+  const list = getSettingsProviders(settingsModel);
 
   if (runtime?.hasUntrackedManagers?.()) return false;
   const managers = runtime?.getLiveManagers?.() ?? [];

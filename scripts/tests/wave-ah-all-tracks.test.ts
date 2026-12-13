@@ -13511,15 +13511,17 @@ test("Wave AH Round 28 regressions (real SettingRegistry 4.6.7 + Jupyternaut 0.2
     "Round 33 Codex P2 & P3: standalone connector.fetch during paused managed reload does not suppress newer Local probe, post-startup replacement notifies Remote<->Local, and canReleaseRoutingLocks + monotonic rollback guards are enforced",
     { timeout: 10_000 },
     async () => {
-      // Part A (Codex P2): standalone connector.fetch during paused replacement OR checkpoint reload
+      // Part A (Codex P2 + R33 P3): standalone connector.fetch AFTER a clean Local probe starts during paused replacement OR checkpoint reload
       for (const reloadKind of ["replacement", "checkpoint"] as const) {
         const startupPaused = createDeferred();
         const startupRelease = createDeferred();
         const pausedReloadEntered = createDeferred();
         const pausedReloadRelease = createDeferred();
+        const newerProbePaused = createDeferred();
+        const newerProbeRelease = createDeferred();
         const newerProbeDone = createDeferred();
         const pausedReloadIdx = reloadKind === "replacement" ? 4 : 3;
-        const newerProbeIdx = reloadKind === "replacement" ? 6 : 5;
+        const newerProbeIdx = reloadKind === "replacement" ? 5 : 4;
         const env = await makeRealEnv(
           {
             providers: [{ id: "L", name: "Local", provider: BROWSER_LOCAL_PROVIDER_ID, model: qwenId }],
@@ -13537,6 +13539,8 @@ test("Wave AH Round 28 regressions (real SettingRegistry 4.6.7 + Jupyternaut 0.2
                 await pausedReloadRelease.promise;
               }
               if (n === newerProbeIdx) {
+                newerProbePaused.resolve();
+                await newerProbeRelease.promise;
                 queueMicrotask(() => newerProbeDone.resolve());
               }
               return raw;
@@ -13553,11 +13557,14 @@ test("Wave AH Round 28 regressions (real SettingRegistry 4.6.7 + Jupyternaut 0.2
           opP = syncActiveLocalModelToSettings(env.settingsModel, qwenId);
         }
         await pausedReloadEntered.promise;
-        // Standalone connector.fetch while managed reload is paused must NOT advance latestManagedLoadFetchSeq.
+        // Start clean Local probe BEFORE standalone connector.fetch (so depth-based classification
+        // would advance latestManagedLoadFetchSeq past the probe and FAIL this assertion!).
+        await env.registry.load(PLUGIN_ID, true);
+        await newerProbePaused.promise;
         await (
           env.registry as unknown as { connector: { fetch: (id: string) => Promise<unknown> } }
         ).connector.fetch(PLUGIN_ID);
-        await env.registry.load(PLUGIN_ID, true);
+        newerProbeRelease.resolve();
         await newerProbeDone.promise;
         for (let i = 0; i < 6; i++) await Promise.resolve();
         assert.equal(
@@ -13716,7 +13723,9 @@ test("Wave AH Round 28 regressions (real SettingRegistry 4.6.7 + Jupyternaut 0.2
         assert.equal(env.settingsModel.config?.defaultProvider, "L");
       }
 
-      // Part D (Codex P3 #2 + Opus R31 P3 #1): failed internal _load rollback must NEVER lower lastCommittedFetchSeq below a concurrent connector.save commit
+      // Part D (Codex R33 P0 + P3 + Opus R31 P3 #1): concurrent Local save + failed reload validation
+      // MUST fail closed (0 remote chat & completion calls BEFORE recovery reload) AND preserve monotonic
+      // lastCommittedFetchSeq so an older pre-save managed payload cannot overwrite committed state.
       {
         const loadThrowPaused = createDeferred();
         const loadThrowRelease = createDeferred();
@@ -13756,7 +13765,6 @@ test("Wave AH Round 28 regressions (real SettingRegistry 4.6.7 + Jupyternaut 0.2
               queueMicrotask(() => startupDone.resolve());
             }
             if (fetchSeq === 3) {
-              // Managed reload fetch captures stale Remote BEFORE concurrent Local save, then pauses.
               const stale = durableRaw;
               managedFetchPaused.resolve();
               await managedFetchRelease.promise;
@@ -13788,7 +13796,52 @@ test("Wave AH Round 28 regressions (real SettingRegistry 4.6.7 + Jupyternaut 0.2
         for (let i = 0; i < 200 && !sm._settings; i++) {
           await new Promise((r) => setTimeout(r, 2));
         }
-        installPluginSettingsDurabilityObserver(sm);
+        let remoteChatCalls = 0;
+        let remoteCompCalls = 0;
+        const providersMap = new Map<string, { id: string; name: string; models: string[] }>([
+          ["openai", { id: "openai", name: "OpenAI", models: ["gpt-4"] }],
+          [BROWSER_LOCAL_PROVIDER_ID, { id: BROWSER_LOCAL_PROVIDER_ID, name: "Neurodesk Local", models: [qwenId] }],
+        ]);
+        const provReg: GuardableProviderRegistryLike & {
+          providers: Map<string, { id: string; name: string; models: string[] }>;
+          getProviderInfo: (id: string) => { id: string; name: string; models: string[] } | undefined;
+        } = {
+          providers: providersMap,
+          getProviderInfo: (id: string) => providersMap.get(id),
+          createChatModel: (id: string) => ({
+            specificationVersion: "v3",
+            provider: id,
+            modelId: id === BROWSER_LOCAL_PROVIDER_ID ? qwenId : "gpt-4",
+            supportedUrls: {},
+            doGenerate: async () => {
+              if (id !== BROWSER_LOCAL_PROVIDER_ID) remoteChatCalls += 1;
+              return { content: [{ type: "text", text: "ok" }], finishReason: "stop", usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 }, warnings: [] };
+            },
+            doStream: async () => {
+              if (id !== BROWSER_LOCAL_PROVIDER_ID) remoteChatCalls += 1;
+              return { stream: new ReadableStream({ start(c) { c.close(); } }) };
+            },
+          }),
+          createCompletionModel: (id: string) => ({
+            specificationVersion: "v3",
+            provider: id,
+            modelId: id === BROWSER_LOCAL_PROVIDER_ID ? qwenId : "gpt-4",
+            supportedUrls: {},
+            doGenerate: async () => {
+              if (id !== BROWSER_LOCAL_PROVIDER_ID) remoteCompCalls += 1;
+              return { content: [{ type: "text", text: "ok()" }], finishReason: "stop", usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 }, warnings: [] };
+            },
+          }),
+        };
+        const toolReg = { tools: {}, namedTools: {}, getTools: () => ({}) };
+        const factory = new AgentManagerFactoryCtor({ settingsModel: sm, providerRegistry: provReg, toolRegistry: toolReg });
+        const mgr = factory.createAgent({ settingsModel: sm, providerRegistry: provReg, toolRegistry: toolReg });
+        const completer = new AICompletionProviderCtor({ settingsModel: sm, providerRegistry: provReg });
+        for (let i = 0; i < 6 && !completer._model; i++) await Promise.resolve();
+        const runtime: LocalAiActivationRuntime = { getLiveManagers: () => factory._agentManagers };
+        installZeroEgressFactoryGuard(factory as never, { getLocalTool: () => undefined });
+        const compGuard = installZeroEgressCompletionManagerGuard({ inlineProviders: [completer] }, sm, () => false);
+        installZeroEgressProviderRegistryGuard(provReg, sm, () => false, runtime);
         await startupDone.promise;
         for (let i = 0; i < 6; i++) await Promise.resolve();
 
@@ -13804,25 +13857,345 @@ test("Wave AH Round 28 regressions (real SettingRegistry 4.6.7 + Jupyternaut 0.2
           return origValidate(data);
         };
 
-        // 1. Start managed reload (fetch #3, paused on stale Remote).
         const managedReloadP = reg.reload(PLUGIN_ID);
         await managedFetchPaused.promise;
-        // 2. Start an unserialized-style direct _load via unmanaged path while managed reload is paused;
-        //    actually use a direct `_load` on a fresh payload? Wait: `shouldIntercept` triggers `runFreshLoad`,
-        //    which queues behind `managedReloadP`. Instead, pause `_validate` on the FIRST load inside `managedReloadP`
-        //    Wait: trigger `_validate` failure directly with a second payload after `managedReloadP` pauses?
-        //    Use `connector.fetch` + `connector.save(localRaw)` while `managedReloadP` is inside `_validate`!
+        // Capture a pre-save managed payload (tagged with fetchSeq while activeManagedLoadDepth > 0)
+        // BEFORE connector.save(localRaw) advances lastCommittedFetchSeq.
+        const staleManagedPayload = await reg.connector.fetch(PLUGIN_ID);
         managedFetchRelease.resolve();
         await loadThrowPaused.promise;
-        // While managedReloadP's `_validate` is paused (having set `nextCommittedSeq = 3`),
-        // a standalone fetch advances `storageFetchSeq` to 4 and `connector.save(localRaw)` raises `lastCommittedFetchSeq` to 4!
+        // Advance storageFetchSeq via standalone fetch and commit Local directly through connector.save.
         await reg.connector.fetch(PLUGIN_ID);
         await reg.connector.save(PLUGIN_ID, localRaw);
         loadThrowRelease.resolve();
         await assert.rejects(() => managedReloadP, /simulated validation failure/);
-        // Now verify durable reload converges cleanly to Local (and lastCommittedFetchSeq was NOT rolled back below 4).
+
+        // Codex R33 P0: BEFORE recovery reload, durable is Local while memory is Remote -> MUST fail closed (0 remote calls)!
+        await mgr.generateResponse("test").catch(() => {});
+        await completer.fetch({ text: "x = ", offset: 4 }, { widget: {} });
+        assert.equal(remoteChatCalls, 0, "0 remote chat calls allowed before recovery reload");
+        assert.equal(remoteCompCalls, 0, "0 remote completion calls allowed before recovery reload");
+
+        // Codex R33 P3 + Opus R31 P3 #1: passing pre-save staleManagedPayload to _load MUST be skipped
+        // (would commit stale Remote if monotonic rollback guard were removed!).
+        let validateCalledForStale = false;
+        const origValidate2 = reg._validate.bind(reg);
+        reg._validate = async (data: unknown) => {
+          validateCalledForStale = true;
+          return origValidate2(data);
+        };
+        await reg._load(staleManagedPayload);
+        assert.equal(
+          validateCalledForStale,
+          false,
+          "monotonic rollback guard must prevent pre-save managed payload from committing after concurrent save",
+        );
+        reg._validate = origValidate2;
+
+        // Recovery reload converges cleanly to Local.
         await reg.reload(PLUGIN_ID);
         assert.equal(sm.config?.defaultProvider, "L", "reload after concurrent save + validation rollback must converge to Local");
+        compGuard.dispose();
+      }
+    },
+  );
+
+  await t.test(
+    "Round 34 Codex P1, P2, P3 & Opus P3: standalone fetch during reload _ready never deadlocks queue, completer-only replacement notifies direct subscribers, and failProbeClosed + superseded Local evidence are independently enforced",
+    { timeout: 10_000 },
+    async () => {
+      // Part A (Codex R33 P1): standalone connector.fetch during SettingRegistry.reload's await _ready must NOT steal token or deadlock queue
+      {
+        const startupDone = createDeferred();
+        const env = await makeRealEnv(
+          {
+            providers: [{ id: "R", name: "Remote", provider: "openai", model: "gpt-4" }],
+            defaultProvider: "R",
+            useSameProviderForChatAndCompleter: true,
+            toolsEnabled: true,
+          },
+          {
+            onFetch: async (n, raw) => {
+              if (n === 2) queueMicrotask(() => startupDone.resolve());
+              return raw;
+            },
+          },
+        );
+        installZeroEgressProviderRegistryGuard(env.providerRegistry, env.settingsModel, () => false);
+        await startupDone.promise;
+        for (let i = 0; i < 6; i++) await Promise.resolve();
+
+        const reloadP = env.registry.reload(PLUGIN_ID);
+        await Promise.resolve();
+        await Promise.resolve();
+        await (
+          env.registry as unknown as { connector: { fetch: (id: string) => Promise<unknown> } }
+        ).connector.fetch(PLUGIN_ID);
+        await reloadP;
+        await env.registry.set(PLUGIN_ID, "toolsEnabled", false);
+        assert.equal((env.settingsModel.config as { toolsEnabled?: boolean })?.toolsEnabled, false);
+      }
+
+      // Part B (Codex R33 P2 + Opus R33 P3): completer-only replacement reload (defaultProvider=L unchanged, useSame=false, activeCompleterProvider R<->L) notifies direct subscribers
+      {
+        const startupDone = createDeferred();
+        let nextRaw = JSON.stringify(
+          {
+            providers: [
+              { id: "R", name: "Remote", provider: "openai", model: "gpt-4" },
+              { id: "L", name: "Local", provider: BROWSER_LOCAL_PROVIDER_ID, model: qwenId },
+            ],
+            defaultProvider: "L",
+            useSameProviderForChatAndCompleter: false,
+            activeCompleterProvider: "R",
+          },
+          null,
+          2,
+        );
+        let fetchSeq = 0;
+        const connector = {
+          async fetch(id: string) {
+            if (id !== PLUGIN_ID) return undefined;
+            fetchSeq += 1;
+            if (fetchSeq === 2) queueMicrotask(() => startupDone.resolve());
+            return { id: PLUGIN_ID, raw: nextRaw, schema, version: "0.22.0", data: { composite: {}, user: {} } };
+          },
+          async list() {
+            return {
+              ids: [PLUGIN_ID],
+              values: [{ id: PLUGIN_ID, raw: nextRaw, schema, version: "0.22.0", data: { composite: {}, user: {} } }],
+            };
+          },
+          async save(id: string, raw: string) {
+            if (id === PLUGIN_ID) nextRaw = raw;
+          },
+          async remove() {},
+        };
+        const reg = new SettingRegistryCtor({ connector });
+        const sm = new AISettingsModelCtor({ settingRegistry: reg });
+        for (let i = 0; i < 200 && !sm._settings; i++) {
+          await new Promise((r) => setTimeout(r, 2));
+        }
+        const origReload = reg.reload.bind(reg);
+        installPluginSettingsDurabilityObserver(sm);
+        await startupDone.promise;
+        for (let i = 0; i < 6; i++) await Promise.resolve();
+        assert.equal(isBrowserLocalActiveInSettings(sm), false);
+
+        const observed: boolean[] = [];
+        const unsub = subscribeLocalAiSettingsChange(() => {
+          observed.push(isBrowserLocalActiveInSettings(sm));
+        });
+        try {
+          nextRaw = JSON.stringify(
+            {
+              providers: [
+                { id: "R", name: "Remote", provider: "openai", model: "gpt-4" },
+                { id: "L", name: "Local", provider: BROWSER_LOCAL_PROVIDER_ID, model: qwenId },
+              ],
+              defaultProvider: "L",
+              useSameProviderForChatAndCompleter: false,
+              activeCompleterProvider: "L",
+            },
+            null,
+            2,
+          );
+          await origReload(PLUGIN_ID);
+          assert.deepEqual(observed, [true], "completer R->L replacement must notify direct subscriber with [true]");
+
+          nextRaw = JSON.stringify(
+            {
+              providers: [
+                { id: "R", name: "Remote", provider: "openai", model: "gpt-4" },
+                { id: "L", name: "Local", provider: BROWSER_LOCAL_PROVIDER_ID, model: qwenId },
+              ],
+              defaultProvider: "L",
+              useSameProviderForChatAndCompleter: false,
+              activeCompleterProvider: "R",
+            },
+            null,
+            2,
+          );
+          await origReload(PLUGIN_ID);
+          assert.deepEqual(observed, [true, false], "completer L->R replacement must notify direct subscriber with [true, false]");
+        } finally {
+          unsub();
+        }
+      }
+
+      // Part C (Codex R33 P3 — failProbeClosed() ALONE, NO superseded Local probe):
+      // Start Remote with non-routing toolsEnabled mismatch (locks released), commit Local via reg2,
+      // then run a SINGLE probe that rejects or returns invalid JSON5 -> MUST fail closed (0 remote calls).
+      for (const failureKind of ["reject", "invalid-raw"] as const) {
+        const startupDone = createDeferred();
+        const failProbeDone = createDeferred();
+        let durableRaw = JSON.stringify(
+          {
+            providers: [
+              { id: "R", name: "Remote", provider: "openai", model: "gpt-4" },
+              { id: "L", name: "Local", provider: BROWSER_LOCAL_PROVIDER_ID, model: qwenId },
+            ],
+            defaultProvider: "R",
+            useSameProviderForChatAndCompleter: true,
+            toolsEnabled: true,
+          },
+          null,
+          2,
+        );
+        const env = await makeRealEnv(JSON.parse(durableRaw) as Record<string, unknown>, {
+          onFetch: async (n, raw) => {
+            if (n === 2) {
+              queueMicrotask(() => startupDone.resolve());
+              return durableRaw;
+            }
+            if (n === 3) {
+              queueMicrotask(() => failProbeDone.resolve());
+              if (failureKind === "reject") throw new Error("single probe rejected");
+              return "{broken json5";
+            }
+            return raw;
+          },
+        });
+        // Create non-routing toolsEnabled mismatch before installing guards so startup probe releases locks while unverified.
+        durableRaw = JSON.stringify(
+          {
+            providers: [
+              { id: "R", name: "Remote", provider: "openai", model: "gpt-4" },
+              { id: "L", name: "Local", provider: BROWSER_LOCAL_PROVIDER_ID, model: qwenId },
+            ],
+            defaultProvider: "R",
+            useSameProviderForChatAndCompleter: true,
+            toolsEnabled: false,
+          },
+          null,
+          2,
+        );
+        installZeroEgressProviderRegistryGuard(env.providerRegistry, env.settingsModel, () => false);
+        await startupDone.promise;
+        for (let i = 0; i < 6; i++) await Promise.resolve();
+        // Verify locks were open before single failing probe.
+        assert.ok(env.providerRegistry.createChatModel!("openai", {}));
+        await env.registry.load(PLUGIN_ID, true);
+        await failProbeDone.promise;
+        for (let i = 0; i < 6; i++) await Promise.resolve();
+        assert.throws(
+          () => env.providerRegistry.createChatModel!("openai", {}),
+          /Blocked|uncertain|Zero-egress/i,
+          `${failureKind}: single failing probe must reacquire fail-closed chat lock`,
+        );
+        assert.equal(
+          env.providerRegistry.createCompletionModel!("openai", {}),
+          null,
+          `${failureKind}: single failing probe must reacquire fail-closed completion lock`,
+        );
+      }
+
+      // Part D (Codex R33 P3 — superseded Local probe evidence ALONE, NO failing probe):
+      // Start Remote with non-routing toolsEnabled mismatch (locks open). Probe #3 captures Local (paused),
+      // Probe #4 captures Remote (paused), managed reload #5 starts (paused, preventing Probe #4 from releasing locks).
+      // Release superseded Local Probe #3 FIRST (must acquire both locks!), then release Remote Probe #4 (clears
+      // startupProbePending without clearing locks). Removing superseded-probe handling leaves locks open!
+      {
+        const startupDone = createDeferred();
+        const probe3Paused = createDeferred();
+        const probe3Release = createDeferred();
+        const probe3Done = createDeferred();
+        const probe4Paused = createDeferred();
+        const probe4Release = createDeferred();
+        const probe4Done = createDeferred();
+        const reload5Paused = createDeferred();
+        const reload5Release = createDeferred();
+        const mismatchRemoteRaw = JSON.stringify(
+          {
+            providers: [
+              { id: "R", name: "Remote", provider: "openai", model: "gpt-4" },
+              { id: "L", name: "Local", provider: BROWSER_LOCAL_PROVIDER_ID, model: qwenId },
+            ],
+            defaultProvider: "R",
+            useSameProviderForChatAndCompleter: true,
+            toolsEnabled: false,
+          },
+          null,
+          2,
+        );
+        const localRaw = JSON.stringify(
+          {
+            providers: [
+              { id: "R", name: "Remote", provider: "openai", model: "gpt-4" },
+              { id: "L", name: "Local", provider: BROWSER_LOCAL_PROVIDER_ID, model: qwenId },
+            ],
+            defaultProvider: "L",
+            useSameProviderForChatAndCompleter: true,
+            toolsEnabled: false,
+          },
+          null,
+          2,
+        );
+        const env = await makeRealEnv(
+          {
+            providers: [
+              { id: "R", name: "Remote", provider: "openai", model: "gpt-4" },
+              { id: "L", name: "Local", provider: BROWSER_LOCAL_PROVIDER_ID, model: qwenId },
+            ],
+            defaultProvider: "R",
+            useSameProviderForChatAndCompleter: true,
+            toolsEnabled: true,
+          },
+          {
+            onFetch: async (n, raw) => {
+              if (n === 2) {
+                queueMicrotask(() => startupDone.resolve());
+                return mismatchRemoteRaw;
+              }
+              if (n === 3) {
+                probe3Paused.resolve();
+                await probe3Release.promise;
+                queueMicrotask(() => probe3Done.resolve());
+                return localRaw;
+              }
+              if (n === 4) {
+                probe4Paused.resolve();
+                await probe4Release.promise;
+                queueMicrotask(() => probe4Done.resolve());
+                return mismatchRemoteRaw;
+              }
+              if (n === 5) {
+                reload5Paused.resolve();
+                await reload5Release.promise;
+                return localRaw;
+              }
+              return raw;
+            },
+          },
+        );
+        installZeroEgressProviderRegistryGuard(env.providerRegistry, env.settingsModel, () => false);
+        await startupDone.promise;
+        for (let i = 0; i < 6; i++) await Promise.resolve();
+        // Start Local probe #3 (paused), then Remote probe #4 (paused), then checkpoint reload #5 (paused).
+        await env.registry.load(PLUGIN_ID, true);
+        await probe3Paused.promise;
+        await env.registry.load(PLUGIN_ID, true);
+        await probe4Paused.promise;
+        const checkpointP = syncActiveLocalModelToSettings(env.settingsModel, qwenId);
+        await reload5Paused.promise;
+        // Release superseded Local probe #3 FIRST (acquires locks!), then release Remote probe #4 (clears startupProbePending while #5 blocks lock release).
+        probe3Release.resolve();
+        await probe3Done.promise;
+        probe4Release.resolve();
+        await probe4Done.promise;
+        for (let i = 0; i < 6; i++) await Promise.resolve();
+        assert.throws(
+          () => env.providerRegistry.createChatModel!("openai", {}),
+          /Blocked|uncertain|Zero-egress/i,
+          "superseded Local probe evidence must acquire fail-closed chat lock independently of failProbeClosed",
+        );
+        assert.equal(
+          env.providerRegistry.createCompletionModel!("openai", {}),
+          null,
+          "superseded Local probe evidence must acquire fail-closed completion lock independently of failProbeClosed",
+        );
+        reload5Release.resolve();
+        await checkpointP;
       }
     },
   );
