@@ -2,6 +2,7 @@ import {
   BROWSER_LOCAL_PROVIDER_ID,
   isBrowserLocalLanguageModel,
   makeAbortError,
+  markExplicitManagerProviderOverride,
   ZERO_EGRESS_LOCAL_TOOL_NAMES,
 } from "./ai-local-constants.ts";
 import {
@@ -1492,7 +1493,25 @@ export function installZeroEgressFactoryGuard(
 
   const origCreateAgent = factory.createAgent;
   factory.createAgent = function guardedCreateAgent(this: GuardableAgentManagerFactory, ...args: unknown[]) {
+    const firstArg = args[0] as { activeProvider?: unknown } | undefined;
+    const explicitActiveProvider =
+      typeof firstArg?.activeProvider === "string" && firstArg.activeProvider.length > 0
+        ? firstArg.activeProvider
+        : undefined;
     const manager = origCreateAgent.apply(this, args);
+    if (manager && typeof manager === "object") {
+      if (explicitActiveProvider) {
+        markExplicitManagerProviderOverride(manager, explicitActiveProvider);
+      }
+      const m = manager as { setActiveProvider?: (id: string) => unknown };
+      if (typeof m.setActiveProvider === "function") {
+        const origSetActive = m.setActiveProvider.bind(manager);
+        m.setActiveProvider = (id: string) => {
+          markExplicitManagerProviderOverride(manager, id);
+          return origSetActive(id);
+        };
+      }
+    }
     if (!installZeroEgressAgentManagerGuard(manager, deps)) {
       unguardedManagerSeen = true;
     }
