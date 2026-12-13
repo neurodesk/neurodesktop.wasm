@@ -22013,7 +22013,7 @@ test("Wave AH Round 28 regressions (real SettingRegistry 4.6.7 + Jupyternaut 0.2
                     { type: "text", text: body },
                     {
                       type: "file",
-                      data: `data:image/png;base64,${Buffer.from(String(attachments[0])).toString("base64")}`,
+                      data: Buffer.from(String(attachments[0])).toString("base64"),
                       mediaType: "image/png",
                     },
                   ]
@@ -22874,6 +22874,280 @@ test("Wave AH Round 28 regressions (real SettingRegistry 4.6.7 + Jupyternaut 0.2
           false,
           "R61-C: completed R prompt retained Remote provenance",
         );
+        fx.dispose();
+      }
+
+      // R62-A (Codex R61 P1 #1): Explicit Persona provider selection (`metadata.model.id`) that no
+      // longer resolves (deleted Remote OR deleted Local provider while Remote S remains active)
+      // MUST be rejected immediately without falling back to active provider S!
+      for (const deletedTarget of ["R", "L"] as const) {
+        const twoRemoteRaw = JSON.stringify({
+          providers: [
+            { id: "L", name: "Local", provider: BROWSER_LOCAL_PROVIDER_ID, model: qwenId },
+            { id: "R", name: "RemoteR", provider: "openai", model: "model-r", apiKey: "sk-r" },
+            { id: "S", name: "RemoteS", provider: "openai", model: "model-s", apiKey: "sk-s" },
+          ],
+          defaultProvider: "S",
+          useSameProviderForChatAndCompleter: true,
+          toolsEnabled: true,
+        });
+        const fx = await createRealFixture({ initialRaw: twoRemoteRaw });
+        const mgr = fx.mgr as unknown as {
+          _agentEvent?: { connect?: (fn: (s: unknown, e: { type: string; data?: { error?: { message?: string } } }) => void) => void };
+          initializeAgent: () => Promise<void>;
+          setActiveProvider: (id: string) => Promise<void>;
+          generateResponse: (msg: unknown) => Promise<void>;
+        };
+        const hits: Array<{ model: string; body: string }> = [];
+        const errors: string[] = [];
+        mgr._agentEvent?.connect?.((_s, ev) => {
+          if (ev?.type === "error") errors.push(String(ev.data?.error?.message ?? ""));
+        });
+        const origCreateChat = fx.provReg.createChatModel!.bind(fx.provReg);
+        fx.provReg.createChatModel = (id: string, cfg?: unknown) => {
+          const modelName = String((cfg as { model?: string } | undefined)?.model ?? id);
+          const mdl = origCreateChat(id, cfg as never) as {
+            doStream?: (opts: { prompt?: unknown }) => Promise<unknown>;
+          };
+          if (id !== BROWSER_LOCAL_PROVIDER_ID && typeof mdl?.doStream === "function") {
+            const origS = mdl.doStream.bind(mdl);
+            mdl.doStream = async (opts) => {
+              hits.push({ model: modelName, body: JSON.stringify(opts?.prompt ?? []) });
+              return await origS(opts);
+            };
+          }
+          return mdl;
+        };
+        const store = new LocalChatPrivacyStore();
+        let attachReads = 0;
+        const persona = {
+          _agent: mgr,
+          _settingsModel: fx.sm,
+          model: { id: `r62a-${deletedTarget}`, messages: [] as Array<{ id: string; body?: string; sender?: { bot?: boolean } }> },
+          async _respond(_msgId: string, body: string, attachments?: unknown[], provider?: string) {
+            if (provider && fx.sm.getProvider?.(provider) && (this._agent as { activeProvider?: string }).activeProvider !== provider) {
+              await this._agent.setActiveProvider(provider);
+            }
+            if (attachments && attachments.length > 0) {
+              attachReads += 1;
+            }
+            await this._agent.generateResponse(`${body} [FILE_DATA_${deletedTarget}]`);
+          },
+        };
+        installZeroEgressPersonaGuard(
+          persona as unknown as Parameters<typeof installZeroEgressPersonaGuard>[0],
+          store,
+        );
+        await mgr.initializeAgent();
+        await (fx.sm as unknown as { removeProvider: (id: string) => Promise<void> }).removeProvider(deletedTarget);
+
+        await persona._respond(`r62a-msg-${deletedTarget}`, `R62A_FOR_${deletedTarget}`, [{ type: "file", value: "f.txt" }], deletedTarget);
+        assert.equal(attachReads, 0, `R62-A (${deletedTarget}): zero attachment reads for deleted explicit provider`);
+        assert.equal(
+          hits.some((h) => h.body.includes(`R62A_FOR_${deletedTarget}`) || h.body.includes(`FILE_DATA_${deletedTarget}`)),
+          false,
+          `R62-A (${deletedTarget}): active Remote S NEVER receives prompt addressed to deleted provider`,
+        );
+        assert.ok(
+          errors.some((m) => m.includes("Provider switched before response started.")),
+          `R62-A (${deletedTarget}): emits provider-switch error`,
+        );
+        assert.equal(
+          store.isMessageLocalOnly(`r62a-${deletedTarget}`, { id: `r62a-msg-${deletedTarget}` }, () => false),
+          true,
+          `R62-A (${deletedTarget}): rejected message is NOT granted Remote provenance`,
+        );
+        fx.dispose();
+      }
+
+      // R62-B (Codex R61 P1 #2): Out-of-order recovery with identical `"same"` text: A awaits its
+      // queued init while B starts later, enters stream FIRST, and then provider switches to R
+      // before A's init completes -> B keeps Remote provenance, A does NOT gain Remote provenance,
+      // and A's initialization-error pair is stripped!
+      {
+        const twoRemoteRaw = JSON.stringify({
+          providers: [
+            { id: "L", name: "Local", provider: BROWSER_LOCAL_PROVIDER_ID, model: qwenId },
+            { id: "R", name: "RemoteR", provider: "openai", model: "model-r", apiKey: "sk-r" },
+            { id: "S", name: "RemoteS", provider: "openai", model: "model-s", apiKey: "sk-s" },
+          ],
+          defaultProvider: "S",
+          useSameProviderForChatAndCompleter: true,
+          toolsEnabled: true,
+        });
+        const fx = await createRealFixture({ initialRaw: twoRemoteRaw });
+        const mgr = fx.mgr as unknown as {
+          _agent: unknown;
+          _history: unknown[];
+          initializeAgent: () => Promise<void>;
+          setActiveProvider: (id: string) => Promise<void>;
+          generateResponse: (msg: string) => Promise<void>;
+        };
+        const hits: Array<{ model: string; body: string }> = [];
+        const bStreamEntered = createDeferred();
+        const bStreamRelease = createDeferred();
+        let pauseBStream = true;
+        const origCreateChat = fx.provReg.createChatModel!.bind(fx.provReg);
+        fx.provReg.createChatModel = (id: string, cfg?: unknown) => {
+          const modelName = String((cfg as { model?: string } | undefined)?.model ?? id);
+          const mdl = origCreateChat(id, cfg as never) as {
+            doStream?: (opts: { prompt?: unknown }) => Promise<unknown>;
+          };
+          if (id !== BROWSER_LOCAL_PROVIDER_ID && typeof mdl?.doStream === "function") {
+            const origS = mdl.doStream.bind(mdl);
+            mdl.doStream = async (opts) => {
+              hits.push({ model: modelName, body: JSON.stringify(opts?.prompt ?? []) });
+              if (modelName === "model-s" && pauseBStream) {
+                pauseBStream = false;
+                bStreamEntered.resolve();
+                await bStreamRelease.promise;
+              }
+              return await origS(opts);
+            };
+          }
+          return mdl;
+        };
+        const store = new LocalChatPrivacyStore();
+        const persona = {
+          _agent: mgr,
+          _settingsModel: fx.sm,
+          model: { id: "r62b-chat", messages: [] as Array<{ id: string; body?: string; sender?: { bot?: boolean } }> },
+          async _respond(_msgId: string, body: string, _att?: unknown[], provider?: string) {
+            if (provider && fx.sm.getProvider?.(provider) && (this._agent as { activeProvider?: string }).activeProvider !== provider) {
+              await this._agent.setActiveProvider(provider);
+            }
+            await this._agent.generateResponse(body);
+          },
+        };
+        installZeroEgressPersonaGuard(
+          persona as unknown as Parameters<typeof installZeroEgressPersonaGuard>[0],
+          store,
+        );
+
+        await mgr.initializeAgent();
+        mgr._agent = null;
+        // Start separate recovery S0, pause A's queued init, let S0 finish so `_agent` is ready for B!
+        const aInitEntered = createDeferred();
+        const aInitRelease = createDeferred();
+        const origInit = mgr.initializeAgent.bind(mgr);
+        let initCalls = 0;
+        mgr.initializeAgent = async () => {
+          initCalls += 1;
+          if (initCalls === 2) {
+            aInitEntered.resolve();
+            await aInitRelease.promise;
+          }
+          return await origInit();
+        };
+        const pRecovery = mgr.initializeAgent(); // call 1 -> builds S
+        const pA = persona._respond("r62b-a", "same", [], "S"); // call 2 -> pauses at aInitRelease
+        await pRecovery;
+        await aInitEntered.promise;
+        // Now `_agent` is ready! B skips `initializeAgent()` and enters stream BEFORE A!
+        const pB = persona._respond("r62b-b", "same", [], "S");
+        await bStreamEntered.promise;
+        // Switch to R before A resumes init, then release both!
+        const pSwitchR = mgr.setActiveProvider("R");
+        bStreamRelease.resolve();
+        aInitRelease.resolve();
+        await Promise.all([pA, pB, pSwitchR]);
+
+        assert.equal(
+          store.isMessageLocalOnly("r62b-chat", { id: "r62b-a" }, () => false),
+          true,
+          "R62-B: unsent out-of-order A does NOT gain Remote provenance",
+        );
+        assert.equal(
+          store.isMessageLocalOnly("r62b-chat", { id: "r62b-b" }, () => false),
+          false,
+          "R62-B: streamed out-of-order B RETAINS Remote provenance",
+        );
+        assert.equal(
+          JSON.stringify(mgr._history).includes("Failed to initialize agent"),
+          false,
+          "R62-B: A's initialization-error pair is NOT retained in _history",
+        );
+        fx.dispose();
+      }
+
+      // R62-C (Opus R61 P3-1 & P3-2):
+      // (a) First-run empty `{ providers: [] }` emits a configure-AI-settings message (not Provider switched);
+      // (b) Unsent queued R `"yes"` does NOT abort a valid concurrent S `"yes"`!
+      {
+        const emptyRaw = JSON.stringify({
+          providers: [],
+          useSameProviderForChatAndCompleter: true,
+          toolsEnabled: true,
+        });
+        const fxEmpty = await createRealFixture({ initialRaw: emptyRaw });
+        const mgrEmpty = fxEmpty.mgr as unknown as {
+          _history: unknown[];
+          _agentEvent?: { connect?: (fn: (s: unknown, e: { type: string; data?: { error?: { message?: string } } }) => void) => void };
+          generateResponse: (msg: string) => Promise<void>;
+        };
+        const emptyErrs: string[] = [];
+        mgrEmpty._agentEvent?.connect?.((_s, ev) => {
+          if (ev?.type === "error") emptyErrs.push(String(ev.data?.error?.message ?? ""));
+        });
+        await mgrEmpty.generateResponse("hi-first-run");
+        assert.ok(
+          emptyErrs.some((m) => m.includes("configure your AI settings")),
+          "R62-C (a): empty providers config emits configure-AI-settings message",
+        );
+        assert.equal(mgrEmpty._history.length, 0, "R62-C (a): empty providers prompt leaves _history clean");
+        fxEmpty.dispose();
+
+        const twoRemoteRaw = JSON.stringify({
+          providers: [
+            { id: "L", name: "Local", provider: BROWSER_LOCAL_PROVIDER_ID, model: qwenId },
+            { id: "R", name: "RemoteR", provider: "openai", model: "model-r", apiKey: "sk-r" },
+            { id: "S", name: "RemoteS", provider: "openai", model: "model-s", apiKey: "sk-s" },
+          ],
+          defaultProvider: "R",
+          useSameProviderForChatAndCompleter: true,
+          toolsEnabled: true,
+        });
+        const fx = await createRealFixture({ initialRaw: twoRemoteRaw });
+        const mgr = fx.mgr as unknown as {
+          _agent: unknown;
+          initializeAgent: () => Promise<void>;
+          setActiveProvider: (id: string) => Promise<void>;
+          generateResponse: (msg: string) => Promise<void>;
+        };
+        const hits: string[] = [];
+        const origCreateChat = fx.provReg.createChatModel!.bind(fx.provReg);
+        fx.provReg.createChatModel = (id: string, cfg?: unknown) => {
+          const modelName = String((cfg as { model?: string } | undefined)?.model ?? id);
+          const mdl = origCreateChat(id, cfg as never) as {
+            doStream?: (opts: { prompt?: unknown }) => Promise<unknown>;
+          };
+          if (id !== BROWSER_LOCAL_PROVIDER_ID && typeof mdl?.doStream === "function") {
+            const origS = mdl.doStream.bind(mdl);
+            mdl.doStream = async (opts) => {
+              hits.push(modelName);
+              return await origS(opts);
+            };
+          }
+          return mdl;
+        };
+        await mgr.initializeAgent();
+        mgr._agent = null;
+        const rInitHold = createDeferred();
+        const origInit = mgr.initializeAgent.bind(mgr);
+        let holdFirst = true;
+        mgr.initializeAgent = async () => {
+          if (holdFirst) {
+            holdFirst = false;
+            await rInitHold.promise;
+          }
+          return await origInit();
+        };
+        const pR = mgr.generateResponse("yes");
+        await mgr.setActiveProvider("S");
+        await mgr.generateResponse("yes");
+        rInitHold.resolve();
+        await pR.catch(() => {});
+        assert.ok(hits.includes("model-s"), "R62-C (b): unsent queued R 'yes' does not abort valid S 'yes'");
         fx.dispose();
       }
     },
