@@ -417,6 +417,7 @@ export function installZeroEgressAgentManagerGuard(
   let pendingExplicitTurn: LocalTurnGuardContext | undefined;
   let hasWrappedStream = false;
   let clearHistoryEpoch = 0;
+  let pendingClearPromise: Promise<void> | undefined;
   const streamArgsGenerations = new WeakMap<object, ActiveGeneration>();
   const activeControllers = new Set<AbortController>();
   const activeGenPromises = new Set<Promise<void>>();
@@ -848,6 +849,7 @@ export function installZeroEgressAgentManagerGuard(
       const streamResult = await origStream.call(this, callArgs);
       // Mark sent ONLY after `origStream` passes outer/inner pre-dispatch guards (e.g. activation
       // barrier rejection at `ai-local-constants.ts:1112` — Codex R63 P1 #1).
+      const prevOwnerSent = owner?.s ?? false;
       if (isFirstStep) {
         if (owner) {
           owner.s = true;
@@ -875,14 +877,17 @@ export function installZeroEgressAgentManagerGuard(
                 liveLocalStreams += 1;
               }
               let sawOutput = false;
-              const revertIfBlockedBeforeOutput = (err: unknown): void => {
+              const revertUnsentBeforeOutput = (force: boolean, err?: unknown): void => {
+                if (!isFirstStep || !owner || sawOutput) return;
                 if (
-                  isFirstStep &&
-                  owner &&
-                  !sawOutput &&
-                  String(err).includes(BLOCKED_REMOTE_CHAT)
+                  !force &&
+                  (err as { name?: string } | undefined)?.name !== "AbortError" &&
+                  !String(err).includes(BLOCKED_REMOTE_CHAT)
                 ) {
-                  owner.s = false;
+                  return;
+                }
+                owner.s = prevOwnerSent;
+                if (!prevOwnerSent) {
                   if (isObj(owner.u)) streamedUserMsgs.delete(owner.u);
                   blockGen(owner);
                 }
@@ -897,8 +902,10 @@ export function installZeroEgressAgentManagerGuard(
                       toolCallId?: string;
                       toolCall?: { toolCallId?: string; toolName?: string };
                     };
-                    if (p.type === "error") {
-                      revertIfBlockedBeforeOutput(p.error);
+                    if (p.type === "abort") {
+                      revertUnsentBeforeOutput(true);
+                    } else if (p.type === "error") {
+                      revertUnsentBeforeOutput(false, p.error);
                     } else if (p.type !== "start" && p.type !== "start-step") {
                       sawOutput = true;
                     }
@@ -937,7 +944,7 @@ export function installZeroEgressAgentManagerGuard(
                   yield part;
                 }
               } catch (err) {
-                revertIfBlockedBeforeOutput(err);
+                revertUnsentBeforeOutput(false, err);
                 throw err;
               } finally {
                 if (agentSnapshot.l) {
@@ -1143,6 +1150,11 @@ export function installZeroEgressAgentManagerGuard(
       if (!turn) {
         turn = resolveImplicitTurnFromPools(implicitTurnCandidatePools, message);
       }
+      // Serialize new generation admission behind any in-flight `clearHistory()` so turns started
+      // during a clear never read pre-clear history or race with `origClearHistory` (Codex R64 P2).
+      while (pendingClearPromise) {
+        await pendingClearPromise;
+      }
       // If THIS individual Persona._respond turn started under a local provider/agent and the
       // provider switched away during pre-generateResponse awaits (_syncHistory / processAttachments),
       // refuse to forward this local prompt and its attachments to a remote provider WITHOUT calling
@@ -1324,77 +1336,80 @@ export function installZeroEgressAgentManagerGuard(
       try {
         return await origGenerateResponse.call(genProxy, message);
       } finally {
-        releaseGenCtrl();
-        const gIdx = activeGenerations.lastIndexOf(gen);
-        if (gIdx >= 0) activeGenerations.splice(gIdx, 1);
-        // Any non-Local generation that never passed pre-dispatch streaming on a stream-backed manager
-        // (e.g. init failure, null `_agent`, activation barrier, pre-stream error, or endpoint switch —
-        // Codex R62 P1 & R63 P1 #1) MUST NOT gain Remote provenance or retain unsent `_history`.
-        if (!gen.blk && isUnsentRemote(this)) {
-          blockGen(gen);
-        }
-        const hist = this._history;
-        if (gen.blk && !gen.s && isArr(hist)) {
-          for (let i = hist.length - 1; i >= 0; i--) {
-            const entry = hist[i] as { role?: unknown; content?: unknown } | undefined;
-            if (
-              !gen.sn.has(entry) &&
-              isObj(entry) &&
-              !streamedUserMsgs.has(entry) &&
-              entry.role === "user" &&
-              entry.content === gen.m
-            ) {
-              const next = hist[i + 1] as { role?: unknown } | undefined;
-              const dropNext = isObj(next) && next.role === "assistant" && !gen.sn.has(next);
-              hist.splice(i, dropNext ? 2 : 1);
-              break;
-            }
+        try {
+          releaseGenCtrl();
+          const gIdx = activeGenerations.lastIndexOf(gen);
+          if (gIdx >= 0) activeGenerations.splice(gIdx, 1);
+          // Any non-Local generation that never passed pre-dispatch streaming on a stream-backed manager
+          // (e.g. init failure, null `_agent`, activation barrier, pre-stream error, or endpoint switch —
+          // Codex R62 P1 & R63 P1 #1) MUST NOT gain Remote provenance or retain unsent `_history`.
+          if (!gen.blk && isUnsentRemote(this)) {
+            blockGen(gen);
           }
-        } else if (isArr(hist) && activeGenerations.length > 0) {
-          // Record ONLY this completed generation's own newly pushed entries into still-active
-          // generations so a concurrent generation's pending unsent error history is NEVER marked
-          // known before its own cleanup runs (Codex R59 P1 #1).
-          let startIdx = gen.u ? hist.lastIndexOf(gen.u) : -1;
-          if (startIdx < 0) {
+          const hist = this._history;
+          if (gen.blk && !gen.s && isArr(hist)) {
             for (let i = hist.length - 1; i >= 0; i--) {
-              const e = hist[i] as { role?: unknown; content?: unknown } | undefined;
-              if (!gen.sn.has(e) && isObj(e) && e.role === "user" && e.content === gen.m) {
-                startIdx = i;
+              const entry = hist[i] as { role?: unknown; content?: unknown } | undefined;
+              if (
+                !gen.sn.has(entry) &&
+                isObj(entry) &&
+                !streamedUserMsgs.has(entry) &&
+                entry.role === "user" &&
+                entry.content === gen.m
+              ) {
+                const next = hist[i + 1] as { role?: unknown } | undefined;
+                const dropNext = isObj(next) && next.role === "assistant" && !gen.sn.has(next);
+                hist.splice(i, dropNext ? 2 : 1);
                 break;
               }
             }
-          }
-          if (startIdx >= 0) {
-            for (const g of activeGenerations) {
-              g.sn.add(hist[startIdx]);
-              for (let j = startIdx + 1; j < hist.length; j++) {
-                const m = hist[j] as { role?: unknown } | undefined;
-                if (isObj(m) && m.role === "user") break;
-                g.sn.add(m);
+          } else if (isArr(hist) && activeGenerations.length > 0) {
+            // Record ONLY this completed generation's own newly pushed entries into still-active
+            // generations so a concurrent generation's pending unsent error history is NEVER marked
+            // known before its own cleanup runs (Codex R59 P1 #1).
+            let startIdx = gen.u ? hist.lastIndexOf(gen.u) : -1;
+            if (startIdx < 0) {
+              for (let i = hist.length - 1; i >= 0; i--) {
+                const e = hist[i] as { role?: unknown; content?: unknown } | undefined;
+                if (!gen.sn.has(e) && isObj(e) && e.role === "user" && e.content === gen.m) {
+                  startIdx = i;
+                  break;
+                }
+              }
+            }
+            if (startIdx >= 0) {
+              for (const g of activeGenerations) {
+                g.sn.add(hist[startIdx]);
+                for (let j = startIdx + 1; j < hist.length; j++) {
+                  const m = hist[j] as { role?: unknown } | undefined;
+                  if (isObj(m) && m.role === "user") break;
+                  g.sn.add(m);
+                }
               }
             }
           }
-        }
-        const endedAsLocal =
-          startedAsLocal || activeTurnStartedLocal || activeTurnAbortedForProviderSwitch;
-        if (turn) {
-          if (endedAsLocal) {
-            turn.hit = true;
+          const endedAsLocal =
+            startedAsLocal || activeTurnStartedLocal || activeTurnAbortedForProviderSwitch;
+          if (turn) {
+            if (endedAsLocal) {
+              turn.hit = true;
+            }
+            const idx = activeGenerateTurns.lastIndexOf(turn);
+            if (idx >= 0) activeGenerateTurns.splice(idx, 1);
+            turn.onE?.();
           }
-          const idx = activeGenerateTurns.lastIndexOf(turn);
-          if (idx >= 0) activeGenerateTurns.splice(idx, 1);
-          turn.onE?.();
+          if (turnDepth === 1) {
+            lastYieldedStreamIsLocal = undefined;
+            tagHistoryEntries(endedAsLocal);
+          }
+          turnDepth -= 1;
+          if (turnDepth === 0) {
+            clearTurnBindings();
+          }
+        } finally {
+          activeGenPromises.delete(genDone);
+          resolveGenDone();
         }
-        if (turnDepth === 1) {
-          lastYieldedStreamIsLocal = undefined;
-          tagHistoryEntries(endedAsLocal);
-        }
-        turnDepth -= 1;
-        if (turnDepth === 0) {
-          clearTurnBindings();
-        }
-        activeGenPromises.delete(genDone);
-        resolveGenDone();
       }
     };
   }
@@ -1402,11 +1417,23 @@ export function installZeroEgressAgentManagerGuard(
   if (isFn(origClearHistory)) {
     manager.clearHistory = async function guardedClearHistory(this: GuardableAgentManager) {
       clearHistoryEpoch += 1;
-      this.stopStreaming?.("Chat cleared");
-      if (activeGenPromises.size > 0) {
-        await Promise.allSettled([...activeGenPromises]);
+      const prevClear = pendingClearPromise;
+      let doneClear!: () => void;
+      const myClear = new Promise<void>((r) => {
+        doneClear = r;
+      });
+      pendingClearPromise = myClear;
+      try {
+        if (prevClear) await prevClear;
+        this.stopStreaming?.("Chat cleared");
+        if (activeGenPromises.size > 0) {
+          await Promise.allSettled([...activeGenPromises]);
+        }
+        return await origClearHistory.call(this);
+      } finally {
+        if (pendingClearPromise === myClear) pendingClearPromise = undefined;
+        doneClear();
       }
-      return await origClearHistory.call(this);
     };
   }
 
