@@ -135,6 +135,7 @@ export interface GuardablePersonaRegistry {
 interface LocalTurnGuardContext {
   readonly body: string;
   readonly startedLocal: boolean;
+  readonly intendedRemoteProviderId?: string;
   touchedLocal: boolean;
   generationStarted: boolean;
   generationBlocked: boolean;
@@ -979,6 +980,15 @@ export function installZeroEgressAgentManagerGuard(
         emitAgentError(this, LOCAL_SWITCHED_MSG);
         return;
       }
+      if (
+        turn?.intendedRemoteProviderId &&
+        liveEntryId !== turn.intendedRemoteProviderId &&
+        liveEntryCfg?.provider !== LOCAL_ID
+      ) {
+        turn.generationBlocked = true;
+        emitAgentError(this, PROVIDER_SWITCHED_MSG);
+        return;
+      }
 
       if (turn) {
         turn.generationStarted = true;
@@ -1062,18 +1072,18 @@ export function installZeroEgressAgentManagerGuard(
   };
 
   manager._rebuildAgent = function guardedRebuildAgent(this: GuardableAgentManager) {
-    origRebuildAgent.call(this);
     const self = this ?? manager;
+    const hadNullAgent = self._agent === null;
+    origRebuildAgent.call(this);
     const snap = captureCurrentSnapshot();
     const liveCfg = getLiveProviderCfg(self);
     if (
-      isLocalBound(self) &&
-      liveCfg?.provider === LOCAL_ID &&
-      isRemoteSnapshot(snap)
+      (isLocalBound(self) && liveCfg?.provider === LOCAL_ID && isRemoteSnapshot(snap)) ||
+      (hadNullAgent && isFn(origSetActiveProvider) && !isLocalBound(self) && liveCfg && liveCfg.provider !== LOCAL_ID && snap.isLocalModel)
     ) {
-      // Stale Remote `_agentConfig` was rebuilt (e.g. by `refreshSkills()`) after a transient
-      // Local init failure: drop the rebuilt Remote agent without aborting a queued Local
-      // recovery turn so `!this._agent` re-runs Local init cleanly (Opus R53 P3-1).
+      // Stale opposite-direction `_agentConfig` was rebuilt (e.g. by `refreshSkills()`) after a
+      // transient init failure: drop the rebuilt stale agent without aborting queued recovery so
+      // `!this._agent` re-runs init for the live provider cleanly (Opus R53 P3-1 & Codex R55 P2).
       self._agent = null;
       return;
     }
@@ -1273,8 +1283,16 @@ export function installZeroEgressPersonaGuard(
           if (turn?.startedLocal && !entryLocal) {
             turn.generationBlocked = true;
             turn.touchedLocal = true;
-            const reason = "Switched provider before a Neurodesk Local zero-egress prompt started.";
-            this._agentEvent?.emit?.({ type: "error", data: { error: new Error(reason) } });
+            emitAgentError(this, LOCAL_SWITCHED_MSG);
+            return;
+          }
+          if (
+            turn?.intendedRemoteProviderId &&
+            this.activeProvider !== turn.intendedRemoteProviderId &&
+            !isLocalProviderConfigId(this.activeProvider)
+          ) {
+            turn.generationBlocked = true;
+            emitAgentError(this, PROVIDER_SWITCHED_MSG);
             return;
           }
           if (turn) {
@@ -1562,14 +1580,18 @@ export function installZeroEgressPersonaGuard(
       );
       const needsDifferingSwitch = Boolean(targetProvider && mgr?.activeProvider !== targetProvider);
       let willSwitchProvider = needsDifferingSwitch || needsSameIdRemoteOptIn;
-      // Capture Local origin BEFORE awaiting any in-flight switch so an unpicked Local prompt
-      // can never be re-attributed to a newer Remote switch (Codex R54 P0-1).
+      // Capture Local / Remote origin BEFORE awaiting any switch so:
+      // - an unpicked Local prompt stays Local across delayed attachments & overlapping switches (Codex R54 P0-1 & R55 P0-2),
+      // - an explicit Local pick stays Local even if that ID is reassigned to Remote mid-init (Codex R55 P0-3),
+      // - a Remote turn retains its intended Remote endpoint across async history/attachment work (Codex R54 P1 & R55 P1).
       const startedLocalAtEntry =
         !targetProvider &&
-        Boolean(
-          isLocalProviderConfigId(mgr?.activeProvider) ||
-            (mgr && isLocalBound(mgr)),
-        );
+        Boolean(isLocalProviderConfigId(mgr?.activeProvider) || (mgr && isLocalBound(mgr)));
+      const entryStartedLocal = pickIsLocal || startedLocalAtEntry;
+      const intendedRemoteAtEntry = !entryStartedLocal
+        ? (targetProvider ??
+          (isKnownRemoteProviderConfigId(mgr?.activeProvider) ? mgr?.activeProvider : undefined))
+        : undefined;
 
       if (willSwitchProvider && targetProvider && mgr && isFn(mgr.setActiveProvider)) {
         // Coordinate BOTH differing-ID and same-ID switches uniformly:
@@ -1592,14 +1614,17 @@ export function installZeroEgressPersonaGuard(
             pendingSwitch = undefined;
           }
         }
+        // If an explicit Local pick's target became non-Local (either switched away OR reassigned
+        // in-place to Remote — Codex R55 P0-3), block and preserve Local provenance immediately.
+        if (pickIsLocal && !isLocalProviderConfigId(mgr.activeProvider)) {
+          store.markLocalChat(chatKey, messageId ? [messageId] : []);
+          managerPrivacyBridges.get(mgr)?.markLocalTainted();
+          emitAgentError(mgr, LOCAL_SWITCHED_MSG);
+          return;
+        }
         // If another call switched to a DIFFERENT non-Local endpoint while this switch was awaiting
-        // (e.g. overlapping distinct Remote picks `R` then `S`, or `L` then `R`), refuse to send this
-        // prompt to the wrong Remote endpoint (Codex R54 P1).
+        // (e.g. overlapping distinct Remote picks `R` then `S`), refuse to dispatch to the wrong endpoint.
         if (mgr.activeProvider !== targetProvider && !isLocalProviderConfigId(mgr.activeProvider)) {
-          if (pickIsLocal) {
-            store.markLocalChat(chatKey, messageId ? [messageId] : []);
-            managerPrivacyBridges.get(mgr)?.markLocalTainted();
-          }
           emitAgentError(mgr, PROVIDER_SWITCHED_MSG);
           return;
         }
@@ -1612,16 +1637,22 @@ export function installZeroEgressPersonaGuard(
         // and differing-ID — Codex R53 P2-2 & R54 P2-2) so neither observes a stale `_agent` snapshot.
         const inFlight = pendingSwitch;
         await inFlight.promise;
-        if (forwardedProviderArg === inFlight.provider && mgr?.activeProvider === inFlight.provider) {
+        // Clear unconditionally once coordinated so a superseded waiter never replays a stale
+        // Remote pick after a newer Local switch (Codex R55 P0-1 & Opus R55 P1).
+        if (forwardedProviderArg === inFlight.provider) {
           forwardedProviderArg = undefined;
         }
-        if (startedLocalAtEntry && !isLocalProviderConfigId(mgr?.activeProvider)) {
+        if (entryStartedLocal && !isLocalProviderConfigId(mgr?.activeProvider)) {
           store.markLocalChat(chatKey, messageId ? [messageId] : []);
           if (mgr) managerPrivacyBridges.get(mgr)?.markLocalTainted();
           emitAgentError(mgr, LOCAL_SWITCHED_MSG);
           return;
         }
-        if (targetProvider && mgr?.activeProvider !== targetProvider && !isLocalProviderConfigId(mgr?.activeProvider)) {
+        if (
+          intendedRemoteAtEntry &&
+          mgr?.activeProvider !== intendedRemoteAtEntry &&
+          !isLocalProviderConfigId(mgr?.activeProvider)
+        ) {
           emitAgentError(mgr, PROVIDER_SWITCHED_MSG);
           return;
         }
@@ -1633,10 +1664,16 @@ export function installZeroEgressPersonaGuard(
           : mgr?.activeProvider;
       const startAgentLocal = isAgentStrictlyLocal(mgr);
       const isLocal =
-        isLocalProviderConfigId(effectiveProviderId) || (!willSwitchProvider && startAgentLocal);
+        entryStartedLocal ||
+        isLocalProviderConfigId(effectiveProviderId) ||
+        (!willSwitchProvider && startAgentLocal);
       if (isLocalProviderConfigId(effectiveProviderId) && isStr(effectiveProviderId)) {
         seenLocalProviderIds.add(effectiveProviderId);
       }
+      const intendedRemoteProviderId = !isLocal
+        ? (intendedRemoteAtEntry ??
+          (isKnownRemoteProviderConfigId(effectiveProviderId) ? effectiveProviderId : undefined))
+        : undefined;
       const isConfirmedRemote =
         !isLocal &&
         (isKnownRemoteProviderConfigId(effectiveProviderId) ||
@@ -1678,6 +1715,7 @@ export function installZeroEgressPersonaGuard(
       const turn: LocalTurnGuardContext = {
         body,
         startedLocal: isLocal,
+        intendedRemoteProviderId,
         touchedLocal: isLocal,
         generationStarted: false,
         generationBlocked: false,

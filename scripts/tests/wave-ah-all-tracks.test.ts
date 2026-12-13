@@ -20735,6 +20735,397 @@ test("Wave AH Round 28 regressions (real SettingRegistry 4.6.7 + Jupyternaut 0.2
         await persona._respond("fErr", "after rejected switch", [], "L");
         fx.dispose();
       }
+
+      // R56-A (Codex R55 P0-1 + Opus R55 P1): Overlapping `x1:R -> x2:R -> x3:L` followed by unpicked `x4`
+      // MUST NOT let `x2:R` replay `setActiveProvider("R")` after `x3:L`!
+      {
+        const fx = await createRealFixture({ initialRaw: localRaw });
+        const m = fx.factory.createAgent({
+          settingsModel: fx.sm,
+          providerRegistry: fx.provReg,
+          toolRegistry: fx.toolReg,
+          activeProvider: "L",
+        } as unknown as Parameters<typeof fx.factory.createAgent>[0]) as unknown as {
+          readonly activeProvider: string;
+          initializeAgent: () => Promise<void>;
+          setActiveProvider: (id: string) => Promise<void>;
+          generateResponse: (msg: string) => Promise<void>;
+        };
+        await m.initializeAgent();
+        const persona = {
+          _agent: m,
+          _settingsModel: fx.sm,
+          model: { id: "r56a-chat", messages: [] as Array<{ id: string; body?: string; sender?: { bot?: boolean } }> },
+          async _respond(_msgId: string, body: string, _attachments?: unknown[], provider?: string) {
+            if (provider && fx.sm.getProvider?.(provider) && this._agent.activeProvider !== provider) {
+              await this._agent.setActiveProvider(provider);
+            }
+            await this._agent.generateResponse(body);
+          },
+        };
+        installZeroEgressPersonaGuard(
+          persona as unknown as Parameters<typeof installZeroEgressPersonaGuard>[0],
+          new LocalChatPrivacyStore(),
+        );
+
+        const switchLog: string[] = [];
+        const origSet = m.setActiveProvider.bind(m);
+        const origInit = m.initializeAgent.bind(m);
+        const gate = createDeferred();
+        let pauseOnce = true;
+        m.initializeAgent = async () => {
+          if (pauseOnce) {
+            pauseOnce = false;
+            await gate.promise;
+          }
+          return await origInit();
+        };
+        m.setActiveProvider = async (id: string) => {
+          switchLog.push(id);
+          return await origSet(id);
+        };
+
+        const p1 = persona._respond("x1", "first R", [], "R");
+        const p2 = persona._respond("x2", "second R waiter", [], "R");
+        const p3 = persona._respond("x3", "newest L", [], "L");
+        gate.resolve();
+        await Promise.all([p1, p2, p3]);
+
+        assert.deepEqual(switchLog, ["R", "L"], "R56-A: x2 waiter MUST NOT replay stale R after x3:L");
+        assert.equal(m.activeProvider, "L", "R56-A: chat ends on Local L");
+        const remoteAfter = fx.counters.chat;
+        await persona._respond("x4", "unpicked after R,R,L");
+        assert.equal(fx.counters.chat, remoteAfter, "R56-A: 0 remote calls on unpicked x4");
+        assert.equal(fx.counters.chat, 0, "R56-A: 0 total remote calls");
+        fx.dispose();
+      }
+
+      // R56-B (Codex R55 P0-2): Default-following Local chat -> default changes to Remote (`_agent === null`,
+      // Local consent bound) -> unpicked prompt with delayed attachment -> later prompt opts into Remote ->
+      // release attachment: earlier unpicked prompt & attachment MUST stay blocked and Local!
+      {
+        const fx = await createRealFixture({ initialRaw: localRaw });
+        const mEmpty = fx.factory.createAgent({
+          settingsModel: fx.sm,
+          providerRegistry: fx.provReg,
+          toolRegistry: fx.toolReg,
+          activeProvider: "",
+        } as unknown as Parameters<typeof fx.factory.createAgent>[0]) as unknown as {
+          _agent: unknown;
+          readonly activeProvider: string;
+          initializeAgent: () => Promise<void>;
+          setActiveProvider: (id: string) => Promise<void>;
+          generateResponse: (msg: string) => Promise<void>;
+        };
+        await mEmpty.initializeAgent();
+        const remoteBodies: string[] = [];
+        const origCreateChat = fx.provReg.createChatModel!.bind(fx.provReg);
+        fx.provReg.createChatModel = (id: string, cfg?: unknown) => {
+          const mdl = origCreateChat(id, cfg as never) as {
+            doStream?: (opts: { prompt?: unknown }) => Promise<unknown>;
+          };
+          if (id !== BROWSER_LOCAL_PROVIDER_ID && typeof mdl?.doStream === "function") {
+            const origStream = mdl.doStream.bind(mdl);
+            mdl.doStream = async (opts) => {
+              remoteBodies.push(JSON.stringify(opts?.prompt ?? []));
+              return await origStream(opts);
+            };
+          }
+          return mdl;
+        };
+        const privacyStore = new LocalChatPrivacyStore();
+        const attachGate = createDeferred();
+        const persona = {
+          _agent: mEmpty,
+          _settingsModel: fx.sm,
+          model: { id: "r56b-chat", messages: [] as Array<{ id: string; body?: string; sender?: { bot?: boolean } }> },
+          async _respond(_msgId: string, body: string, attachments?: unknown[], provider?: string) {
+            if (provider && fx.sm.getProvider?.(provider) && this._agent.activeProvider !== provider) {
+              await this._agent.setActiveProvider(provider);
+            }
+            let content = body;
+            if (attachments && attachments.length > 0) {
+              await attachGate.promise;
+              content = `${body} [ATTACHMENT:SECRET_FILE_CONTENTS]`;
+            }
+            await this._agent.generateResponse(content);
+          },
+        };
+        installZeroEgressPersonaGuard(
+          persona as unknown as Parameters<typeof installZeroEgressPersonaGuard>[0],
+          privacyStore,
+        );
+
+        await persona._respond("b0", "local warmup");
+        // Switch default to Remote R (Local consent stays bound; `_agent` becomes null while cached config stays Local)
+        await fx.sm.setActiveProvider!("R");
+        mEmpty._agent = null;
+
+        const pUnpicked = persona._respond("b1", "UNPICKED_LOCAL_PROMPT", [{ type: "file", value: "phi.txt" }]);
+        await Promise.resolve();
+        await persona._respond("b2", "EXPLICIT_REMOTE_OPT_IN", [], "R");
+        attachGate.resolve();
+        await pUnpicked;
+
+        assert.equal(
+          remoteBodies.some((b) => b.includes("UNPICKED_LOCAL_PROMPT") || b.includes("SECRET_FILE_CONTENTS")),
+          false,
+          "R56-B: earlier unpicked Local prompt and attachment NEVER sent to Remote",
+        );
+        assert.equal(
+          privacyStore.isMessageLocalOnly("r56b-chat", { id: "b1" }, () => false),
+          true,
+          "R56-B: earlier unpicked prompt retains Local provenance in privacy store",
+        );
+        fx.dispose();
+      }
+
+      // R56-C (Codex R55 P0-3): Explicit Local `"L"` prompt pauses during init -> `"L"` is reassigned
+      // in-place to OpenAI -> explicit `setActiveProvider("L")` -> original Local prompt resumes:
+      // MUST stay blocked and Local (0 remote calls for original Local prompt)!
+      {
+        const fx = await createRealFixture({ initialRaw: remoteRaw });
+        const m = fx.factory.createAgent({
+          settingsModel: fx.sm,
+          providerRegistry: fx.provReg,
+          toolRegistry: fx.toolReg,
+          activeProvider: "R",
+        } as unknown as Parameters<typeof fx.factory.createAgent>[0]) as unknown as {
+          initializeAgent: () => Promise<void>;
+          setActiveProvider: (id: string) => Promise<void>;
+          generateResponse: (msg: string) => Promise<void>;
+        };
+        await m.initializeAgent();
+        const remoteBodies: string[] = [];
+        const origCreateChat = fx.provReg.createChatModel!.bind(fx.provReg);
+        fx.provReg.createChatModel = (id: string, cfg?: unknown) => {
+          const mdl = origCreateChat(id, cfg as never) as {
+            doStream?: (opts: { prompt?: unknown }) => Promise<unknown>;
+          };
+          if (id !== BROWSER_LOCAL_PROVIDER_ID && typeof mdl?.doStream === "function") {
+            const origStream = mdl.doStream.bind(mdl);
+            mdl.doStream = async (opts) => {
+              remoteBodies.push(JSON.stringify(opts?.prompt ?? []));
+              return await origStream(opts);
+            };
+          }
+          return mdl;
+        };
+        const privacyStore = new LocalChatPrivacyStore();
+        const persona = {
+          _agent: m,
+          _settingsModel: fx.sm,
+          model: { id: "r56c-chat", messages: [] as Array<{ id: string; body?: string; sender?: { bot?: boolean } }> },
+          async _respond(_msgId: string, body: string, _attachments?: unknown[], provider?: string) {
+            if (provider && fx.sm.getProvider?.(provider) && (this._agent as { activeProvider?: string }).activeProvider !== provider) {
+              await this._agent.setActiveProvider(provider);
+            }
+            await this._agent.generateResponse(body);
+          },
+        };
+        installZeroEgressPersonaGuard(
+          persona as unknown as Parameters<typeof installZeroEgressPersonaGuard>[0],
+          privacyStore,
+        );
+
+        const gate = createDeferred();
+        const origInit = m.initializeAgent.bind(m);
+        let pauseOnce = true;
+        m.initializeAgent = async () => {
+          if (pauseOnce) {
+            pauseOnce = false;
+            await gate.promise;
+          }
+          return await origInit();
+        };
+
+        const pLocalOrig = persona._respond("c-orig-local", "ORIGINAL_LOCAL_PHI", [], "L");
+        // Reassign L in-place to OpenAI and explicitly select reassigned L while pLocalOrig is paused
+        await fx.reg.connector.save(
+          PLUGIN_ID,
+          JSON.stringify({
+            providers: [
+              { id: "L", name: "ReassignedOpenAI", provider: "openai", model: "gpt-4", apiKey: "sk-test" },
+              { id: "R", name: "Remote", provider: "openai", model: "gpt-4", apiKey: "sk-test" },
+            ],
+            defaultProvider: "R",
+            useSameProviderForChatAndCompleter: true,
+            toolsEnabled: true,
+          }),
+        );
+        for (let i = 0; i < 200 && fx.sm.config?.providers?.find((p) => p.id === "L")?.provider !== "openai"; i++) {
+          await new Promise((r) => setTimeout(r, 5));
+        }
+        const pExplicit = m.setActiveProvider("L");
+        gate.resolve();
+        await Promise.all([pLocalOrig, pExplicit]);
+
+        assert.equal(
+          remoteBodies.some((b) => b.includes("ORIGINAL_LOCAL_PHI")),
+          false,
+          "R56-C: original Local prompt NEVER dispatched to reassigned Remote L",
+        );
+        assert.equal(
+          privacyStore.isMessageLocalOnly("r56c-chat", { id: "c-orig-local" }, () => false),
+          true,
+          "R56-C: original Local prompt retains Local provenance",
+        );
+        fx.dispose();
+      }
+
+      // R56-D (Codex R55 P1): Remote endpoint selection preserved across async attachments (`R` + delayed
+      // attachment -> `S` completes -> release attachment) AND across unpicked waiter (`R -> undefined -> S`)!
+      {
+        const twoRemoteRaw = JSON.stringify({
+          providers: [
+            { id: "L", name: "Local", provider: BROWSER_LOCAL_PROVIDER_ID, model: qwenId },
+            { id: "R", name: "RemoteR", provider: "openai", model: "model-r", apiKey: "sk-r" },
+            { id: "S", name: "RemoteS", provider: "openai", model: "model-s", apiKey: "sk-s" },
+          ],
+          defaultProvider: "L",
+          useSameProviderForChatAndCompleter: true,
+          toolsEnabled: true,
+        });
+        const fx = await createRealFixture({ initialRaw: twoRemoteRaw });
+        const m = fx.factory.createAgent({
+          settingsModel: fx.sm,
+          providerRegistry: fx.provReg,
+          toolRegistry: fx.toolReg,
+          activeProvider: "L",
+        } as unknown as Parameters<typeof fx.factory.createAgent>[0]) as unknown as {
+          initializeAgent: () => Promise<void>;
+          setActiveProvider: (id: string) => Promise<void>;
+          generateResponse: (msg: string) => Promise<void>;
+        };
+        await m.initializeAgent();
+        const endpointHits: Array<{ model: string; body: string }> = [];
+        const origCreateChat = fx.provReg.createChatModel!.bind(fx.provReg);
+        fx.provReg.createChatModel = (id: string, cfg?: unknown) => {
+          const mdl = origCreateChat(id, cfg as never) as {
+            doStream?: (opts: { prompt?: unknown }) => Promise<unknown>;
+          };
+          const modelName = String((cfg as { model?: string } | undefined)?.model ?? id);
+          if (id !== BROWSER_LOCAL_PROVIDER_ID && typeof mdl?.doStream === "function") {
+            const origStream = mdl.doStream.bind(mdl);
+            mdl.doStream = async (opts) => {
+              endpointHits.push({ model: modelName, body: JSON.stringify(opts?.prompt ?? []) });
+              return await origStream(opts);
+            };
+          }
+          return mdl;
+        };
+        const attachGate = createDeferred();
+        const persona = {
+          _agent: m,
+          _settingsModel: fx.sm,
+          model: { id: "r56d-chat", messages: [] as Array<{ id: string; body?: string; sender?: { bot?: boolean } }> },
+          async _respond(_msgId: string, body: string, attachments?: unknown[], provider?: string) {
+            if (provider && fx.sm.getProvider?.(provider) && (this._agent as { activeProvider?: string }).activeProvider !== provider) {
+              await this._agent.setActiveProvider(provider);
+            }
+            let content = body;
+            if (attachments && attachments.length > 0) {
+              await attachGate.promise;
+              content = `${body} [ATTACH_FOR_R_ONLY]`;
+            }
+            await this._agent.generateResponse(content);
+          },
+        };
+        installZeroEgressPersonaGuard(
+          persona as unknown as Parameters<typeof installZeroEgressPersonaGuard>[0],
+          new LocalChatPrivacyStore(),
+        );
+
+        // Part (a): R prompt with delayed attachment -> S prompt completes -> release attachment
+        const pR = persona._respond("d1", "PROMPT_FOR_R_ATTACH", [{ type: "file", value: "r.txt" }], "R");
+        for (let i = 0; i < 10; i++) await Promise.resolve();
+        await persona._respond("d2", "PROMPT_FOR_S", [], "S");
+        attachGate.resolve();
+        await pR;
+
+        assert.equal(
+          endpointHits.some((h) => h.model === "model-s" && (h.body.includes("PROMPT_FOR_R_ATTACH") || h.body.includes("ATTACH_FOR_R_ONLY"))),
+          false,
+          "R56-D (a): S NEVER receives R's prompt or attachment after async attachment delay",
+        );
+
+        // Part (b): R -> undefined -> S overlapping switch
+        await m.setActiveProvider("L");
+        const initGate = createDeferred();
+        const origInit = m.initializeAgent.bind(m);
+        let pauseOnce = true;
+        m.initializeAgent = async () => {
+          if (pauseOnce) {
+            pauseOnce = false;
+            await initGate.promise;
+          }
+          return await origInit();
+        };
+        const pR2 = persona._respond("d3", "PROMPT_R2", [], "R");
+        const pU = persona._respond("d4", "WAITER_FOR_R_ONLY");
+        const pS2 = persona._respond("d5", "PROMPT_S2", [], "S");
+        initGate.resolve();
+        await Promise.all([pR2, pU, pS2]);
+
+        assert.equal(
+          endpointHits.some((h) => h.model === "model-s" && h.body.includes("WAITER_FOR_R_ONLY")),
+          false,
+          "R56-D (b): S NEVER receives unpicked waiter targeting R",
+        );
+        fx.dispose();
+      }
+
+      // R56-E (Codex R55 P2): Transient Local -> Remote init failure + `refreshSkills()` MUST drop
+      // the rebuilt stale Local agent so the first Remote retry runs on Remote (not Local) and does
+      // NOT rebind Local consent!
+      {
+        const fx = await createRealFixture({ initialRaw: localRaw });
+        const mgr = fx.mgr as unknown as {
+          _agent: unknown;
+          refreshSkills?: () => void;
+          setActiveProvider: (id: string) => Promise<void>;
+          generateResponse: (msg: string) => Promise<void>;
+        };
+        const persona = {
+          _agent: mgr,
+          _settingsModel: fx.sm,
+          model: { id: "r56e-chat", messages: [] as Array<{ id: string; body?: string; sender?: { bot?: boolean } }> },
+          async _respond(_msgId: string, body: string, _attachments?: unknown[], provider?: string) {
+            if (provider && fx.sm.getProvider?.(provider) && (this._agent as { activeProvider?: string }).activeProvider !== provider) {
+              await this._agent.setActiveProvider(provider);
+            }
+            await this._agent.generateResponse(body);
+          },
+        };
+        installZeroEgressPersonaGuard(
+          persona as unknown as Parameters<typeof installZeroEgressPersonaGuard>[0],
+          new LocalChatPrivacyStore(),
+        );
+        await persona._respond("e0", "local warmup");
+        assert.equal(fx.counters.localChat, 1, "R56-E: Local warmup succeeded");
+
+        const origCreateChat = fx.provReg.createChatModel!.bind(fx.provReg);
+        let failOnce = true;
+        fx.provReg.createChatModel = (id: string, cfg?: unknown) => {
+          if (id !== BROWSER_LOCAL_PROVIDER_ID && failOnce) {
+            failOnce = false;
+            throw new Error("Transient remote init failure");
+          }
+          return origCreateChat(id, cfg as never);
+        };
+
+        await mgr.setActiveProvider("R");
+        mgr.refreshSkills?.();
+        await new Promise((r) => setTimeout(r, 15));
+        assert.equal(mgr._agent, null, "R56-E: guardedRebuildAgent dropped stale Local agent after refreshSkills");
+
+        mgr.refreshSkills?.();
+        await persona._respond("e1", "first remote retry", [], "R");
+        await persona._respond("e2", "second remote retry", [], "R");
+        assert.equal(fx.counters.localChat, 1, "R56-E: 0 extra Local calls during Remote recovery");
+        assert.equal(fx.counters.chat, 2, "R56-E: both Remote retries succeeded cleanly");
+        fx.dispose();
+      }
     },
   );
 });
