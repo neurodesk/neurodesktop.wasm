@@ -1,5 +1,7 @@
 export const BROWSER_LOCAL_PROVIDER_ID = "neurodesk-browser-local";
 export const BROWSER_LOCAL_PROVIDER_NAME = "Neurodesk Local (WebGPU/WASM — Zero Egress)";
+const K_COMPLETER = "activeCompleterProvider" as const;
+const K_USE_SAME = "useSameProviderForChatAndCompleter" as const;
 
 export const BROWSER_LOCAL_MODELS = [
   "onnx-community/Qwen2.5-0.5B-Instruct",
@@ -609,8 +611,8 @@ function resolveEffectiveCompleterProvider(
   const list = getSettingsProviders(settingsModel);
   const cfg = settingsModel.config;
   const id =
-    cfg?.useSameProviderForChatAndCompleter === false
-      ? cfg.activeCompleterProvider
+    cfg?.[K_USE_SAME] === false
+      ? cfg[K_COMPLETER]
       : cfg?.defaultProvider;
   if (!id) return undefined;
   return list.find((p) => p?.id === id);
@@ -776,8 +778,8 @@ function getRemoteCompletionBlockReason(
     return "Blocked remote completion dispatch: Neurodesk Local zero-egress mode is active.";
   }
   const optimisticId =
-    cfg?.useSameProviderForChatAndCompleter === false
-      ? cfg.activeCompleterProvider
+    cfg?.[K_USE_SAME] === false
+      ? cfg[K_COMPLETER]
       : cfg?.defaultProvider;
   if (isLocalIdInProviders(optimisticId, list, knownLocalIds)) {
     return "Blocked remote completion dispatch: Neurodesk Local zero-egress mode is active.";
@@ -810,12 +812,12 @@ function getRemoteCompletionBlockReason(
             ? immutableUser.defaultProvider
             : undefined;
         const userCompleter =
-          typeof immutableUser.activeCompleterProvider === "string"
-            ? immutableUser.activeCompleterProvider
+          typeof immutableUser[K_COMPLETER] === "string"
+            ? immutableUser[K_COMPLETER]
             : undefined;
         const userUseSame =
-          typeof immutableUser.useSameProviderForChatAndCompleter === "boolean"
-            ? immutableUser.useSameProviderForChatAndCompleter
+          typeof immutableUser[K_USE_SAME] === "boolean"
+            ? immutableUser[K_USE_SAME]
             : undefined;
         const userBlock = getCompleterBlockReasonForSnapshot(
           userProviders,
@@ -1181,6 +1183,7 @@ const MODEL_RUNTIMES = new WeakMap<object, Set<LocalAiActivationRuntime>>();
 const MODEL_CHAT_GUARDS = new WeakMap<object, (mgr: LocalChatManagerLike) => void>();
 const EXPLICIT_MANAGER_OVERRIDES = new WeakMap<object, string>();
 const IMPLICIT_LOCAL_MANAGERS = new WeakMap<object, string>();
+const LOCAL_CONSENT_BOUND_MANAGERS = new WeakSet<object>();
 
 /**
  * Records that a chat manager received an explicit per-chat `activeProvider` override
@@ -1214,27 +1217,31 @@ export function markImplicitLocalManagerProvider(
   if (typeof providerId === "string" && providerId.length > 0) {
     if (EXPLICIT_MANAGER_OVERRIDES.has(manager)) return;
     IMPLICIT_LOCAL_MANAGERS.set(manager, providerId);
+    LOCAL_CONSENT_BOUND_MANAGERS.add(manager);
   } else {
     IMPLICIT_LOCAL_MANAGERS.delete(manager);
   }
 }
 
 /**
- * Returns true when `manager` was tracked as Local-bound on `providerId` without an explicit
- * per-chat override (`setActiveProvider`), so individual dispatch boundaries can fail closed
- * if `providerId` is later reassigned to a non-Local provider even under an empty/Remote default.
+ * Marks or clears Local-only consent provenance for `manager`. Set whenever a manager starts on,
+ * explicitly selects, generates with, or falls back to a Local provider; cleared ONLY when the user
+ * explicitly selects a provider that already resolves to non-Local (Codex R50 P0-1/P0-2 & Opus R50 P2).
  */
-export function isImplicitLocalManagerProvider(
+export function setManagerLocalConsentBound(
   manager: object | null | undefined,
-  providerId: string | undefined,
-): boolean {
-  if (!manager || typeof manager !== "object" || typeof providerId !== "string" || !providerId) {
-    return false;
+  bound: boolean,
+): void {
+  if (!manager || typeof manager !== "object") return;
+  if (bound) {
+    LOCAL_CONSENT_BOUND_MANAGERS.add(manager);
+  } else {
+    LOCAL_CONSENT_BOUND_MANAGERS.delete(manager);
   }
-  return (
-    IMPLICIT_LOCAL_MANAGERS.get(manager) === providerId &&
-    EXPLICIT_MANAGER_OVERRIDES.get(manager) !== providerId
-  );
+}
+
+export function isManagerLocalConsentBound(manager: object | null | undefined): boolean {
+  return Boolean(manager && typeof manager === "object" && LOCAL_CONSENT_BOUND_MANAGERS.has(manager));
 }
 
 function registerModelRuntime(
@@ -2169,11 +2176,11 @@ function guardRemoveProviderOnModel(settingsModel: LocalModelSettingsModelLike):
       if (
         comp &&
         cfg &&
-        !(typeof comp.activeCompleterProvider === "string" && comp.activeCompleterProvider.length > 0) &&
-        typeof cfg.activeCompleterProvider === "string" &&
-        cfg.activeCompleterProvider.length > 0
+        !(typeof comp[K_COMPLETER] === "string" && comp[K_COMPLETER].length > 0) &&
+        typeof cfg[K_COMPLETER] === "string" &&
+        cfg[K_COMPLETER].length > 0
       ) {
-        cfg.activeCompleterProvider = undefined;
+        cfg[K_COMPLETER] = undefined;
       }
     };
   }
@@ -2234,10 +2241,10 @@ function guardRemoveProviderOnModel(settingsModel: LocalModelSettingsModelLike):
       !controller || controller.completerProviderWriteSeq === completerSeqAtStart;
     if (
       completerUnchangedSinceStart &&
-      liveAfterDefault.activeCompleterProvider === id &&
+      liveAfterDefault[K_COMPLETER] === id &&
       !liveProvidersAfterDefault.some((p) => p?.id === id)
     ) {
-      liveAfterDefault.activeCompleterProvider = undefined;
+      liveAfterDefault[K_COMPLETER] = undefined;
       try {
         if (typeof rs.remove === "function") {
           await rs.remove("activeCompleterProvider");
@@ -2403,6 +2410,7 @@ function ensurePluginSettingsController(
   const pendingWriteIds = new Set<number>();
   let lastManagedReloadExtEpoch = 0;
   let lastManagedReloadSaveEpoch = 0;
+  let lastManagedReloadEndExtEpoch = -1;
   let activeManagedRunToken = 0;
   let activeManagedCommittedToken = 0;
   let nextManagedRunToken = 0;
@@ -2443,6 +2451,7 @@ function ensurePluginSettingsController(
         recoveryAwaitNotification = false;
         const attemptSaveCommitEpoch = storageSaveCommitEpoch;
         const attemptExtEpoch = externalSaveActivityEpoch;
+        lastManagedReloadEndExtEpoch = attemptExtEpoch;
         attemptFetchSeq = ++storageFetchSeq;
         currentManagedAttemptMaxSeq = attemptFetchSeq;
         lastManagedReloadAttemptSeq = attemptFetchSeq;
@@ -2556,14 +2565,14 @@ function ensurePluginSettingsController(
         : settingsModel.config?.defaultProvider)
     : undefined;
   let unverifiedBaselineCompleterProvider: string | undefined = canReload
-    ? (typeof initialPluginData?.user?.activeCompleterProvider === "string"
-        ? initialPluginData.user.activeCompleterProvider
-        : settingsModel.config?.activeCompleterProvider)
+    ? (typeof initialPluginData?.user?.[K_COMPLETER] === "string"
+        ? initialPluginData.user[K_COMPLETER]
+        : settingsModel.config?.[K_COMPLETER])
     : undefined;
   let unverifiedBaselineUseSameForCompleter: boolean | undefined = canReload
-    ? (typeof initialPluginData?.user?.useSameProviderForChatAndCompleter === "boolean"
-        ? initialPluginData.user.useSameProviderForChatAndCompleter
-        : settingsModel.config?.useSameProviderForChatAndCompleter)
+    ? (typeof initialPluginData?.user?.[K_USE_SAME] === "boolean"
+        ? initialPluginData.user[K_USE_SAME]
+        : settingsModel.config?.[K_USE_SAME])
     : undefined;
   let lastDurableDefaultProvider: string | undefined;
   let lastDurableCompleterProvider: string | undefined;
@@ -2949,6 +2958,63 @@ function ensurePluginSettingsController(
     pendingRecoveryFromSyncOnly = false;
     scheduleExternalSaveRecovery(deferMacrotask, syncOnly);
   };
+  const tryNonEmittingReadOnlyVerify = async (): Promise<boolean> => {
+    if (!pluginId || typeof origConnectorFetchBound !== "function") return false;
+    const attemptExt = externalSaveActivityEpoch;
+    const attemptSave = storageSaveCommitEpoch;
+    const attemptUnm = unmanagedSettlementEpoch;
+    const probeSeq = ++storageFetchSeq;
+    try {
+      const fetched = await origConnectorFetchBound(pluginId);
+      const fetchedRaw = (fetched as { raw?: unknown } | null | undefined)?.raw;
+      const curRs = getLatestRawSettings();
+      const curRaw = readRawText();
+      const curData = readPluginData(curRs);
+      const parsedFetched =
+        typeof fetchedRaw === "string" ? parseRawSettingsObject(curRs, fetchedRaw) : undefined;
+      const parsedCurRaw =
+        typeof curRaw === "string" ? parseRawSettingsObject(curRs, curRaw) : undefined;
+      const curUser =
+        curData?.user && typeof curData.user === "object" ? curData.user : undefined;
+      const fetchedDef =
+        typeof parsedFetched?.defaultProvider === "string" ? parsedFetched.defaultProvider : "";
+      const modelDef = getModel().config?.defaultProvider ?? "";
+      if (
+        parsedFetched !== undefined &&
+        parsedCurRaw !== undefined &&
+        curUser !== undefined &&
+        typeof fetchedRaw === "string" &&
+        typeof curRaw === "string" &&
+        (fetchedRaw === curRaw || deepJsonEqual(parsedFetched, parsedCurRaw)) &&
+        deepJsonEqual(parsedFetched, curUser) &&
+        fetchedDef === modelDef &&
+        curData &&
+        !forceTransformResultData.has(curData) &&
+        !rawTextHasRoutingMismatch(curRs, fetchedRaw) &&
+        !hasRawRoutingMismatch(curRs) &&
+        hasNoPendingSaves() &&
+        !unmanagedSawRoutingSave &&
+        unmanagedSettlementEpoch === attemptUnm &&
+        externalSaveActivityEpoch === attemptExt &&
+        storageSaveCommitEpoch === attemptSave &&
+        probeSeq >= latestProbeFetchSeq &&
+        probeSeq > lastCommittedFetchSeq
+      ) {
+        verifiedStoragePluginData.set(curData, externalSaveActivityEpoch);
+        lastVerifiedStorageData = curData;
+        lastVerifiedStorageRaw = curRaw;
+        lastCommittedFetchSeq = Math.max(lastCommittedFetchSeq, probeSeq);
+        lastCleanVerificationSeq = Math.max(lastCleanVerificationSeq, probeSeq);
+        markSyncedClean({ clearLocks: true });
+        syncFromImmutablePluginData(getModel(), true, curData);
+        notifyDurabilityStatusIfChanged();
+        return true;
+      }
+    } catch {
+      // Caller decides whether to fall through to managed reload or remain fail-closed.
+    }
+    return false;
+  };
   const scheduleExternalSaveRecovery = (
     deferMacrotask = false,
     fromSyncFeedback = false,
@@ -3042,61 +3108,7 @@ function ensurePluginSettingsController(
         // Non-emitting read-only verification shortcut for truly unchanged external saves
         // (breaks delayed `pluginChanged -> connector.save(unchangedRaw)` recovery loops — Codex R38 P2).
         // Permitted even after reaching the emitting cap so unchanged echoes still unlock Remote (Codex R47 P1-2).
-        if (typeof origConnectorFetchBound === "function") {
-          const attemptExt = externalSaveActivityEpoch;
-          const attemptSave = storageSaveCommitEpoch;
-          const attemptUnm = unmanagedSettlementEpoch;
-          const probeSeq = ++storageFetchSeq;
-          try {
-            const fetched = await origConnectorFetchBound(pluginId);
-            const fetchedRaw = (fetched as { raw?: unknown } | null | undefined)?.raw;
-            const curRs = getLatestRawSettings();
-            const curRaw = readRawText();
-            const curData = readPluginData(curRs);
-            const parsedFetched =
-              typeof fetchedRaw === "string" ? parseRawSettingsObject(curRs, fetchedRaw) : undefined;
-            const parsedCurRaw =
-              typeof curRaw === "string" ? parseRawSettingsObject(curRs, curRaw) : undefined;
-            const curUser =
-              curData?.user && typeof curData.user === "object" ? curData.user : undefined;
-            const fetchedDef =
-              typeof parsedFetched?.defaultProvider === "string" ? parsedFetched.defaultProvider : "";
-            const modelDef = getModel().config?.defaultProvider ?? "";
-            if (
-              parsedFetched !== undefined &&
-              parsedCurRaw !== undefined &&
-              curUser !== undefined &&
-              typeof fetchedRaw === "string" &&
-              typeof curRaw === "string" &&
-              (fetchedRaw === curRaw || deepJsonEqual(parsedFetched, parsedCurRaw)) &&
-              deepJsonEqual(parsedFetched, curUser) &&
-              fetchedDef === modelDef &&
-              curData &&
-              !forceTransformResultData.has(curData) &&
-              !rawTextHasRoutingMismatch(curRs, fetchedRaw) &&
-              !hasRawRoutingMismatch(curRs) &&
-              hasNoPendingSaves() &&
-              !unmanagedSawRoutingSave &&
-              unmanagedSettlementEpoch === attemptUnm &&
-              externalSaveActivityEpoch === attemptExt &&
-              storageSaveCommitEpoch === attemptSave &&
-              probeSeq >= latestProbeFetchSeq &&
-              probeSeq > lastCommittedFetchSeq
-            ) {
-              verifiedStoragePluginData.set(curData, externalSaveActivityEpoch);
-              lastVerifiedStorageData = curData;
-              lastVerifiedStorageRaw = curRaw;
-              lastCommittedFetchSeq = Math.max(lastCommittedFetchSeq, probeSeq);
-              lastCleanVerificationSeq = Math.max(lastCleanVerificationSeq, probeSeq);
-              markSyncedClean({ clearLocks: true });
-              syncFromImmutablePluginData(getModel(), true, curData);
-              notifyDurabilityStatusIfChanged();
-              return;
-            }
-          } catch {
-            // Fall through to managed reload below.
-          }
-        }
+        if (await tryNonEmittingReadOnlyVerify()) return;
         if (fromSyncFeedback && syncFeedbackEmits >= MAX_RECOVERY_FEEDBACK_CHAIN) {
           notifyDurabilityStatusIfChanged();
           return;
@@ -3104,16 +3116,38 @@ function ensurePluginSettingsController(
         const epochBefore = writeEpoch;
         recoveryAwaitNotification = false;
         inRecoveryReloadDepth += 1;
+        let reloadThrew = false;
         try {
           const reloaded = await runManagedReload(pluginId);
           disposeIfPossible(reloaded);
           promoteReloadIfClean(getModel(), writeEpoch === epochBefore, true);
           await Promise.resolve();
         } catch {
+          reloadThrew = true;
           markFailureDirty(true);
         } finally {
           inRecoveryReloadDepth = Math.max(0, inRecoveryReloadDepth - 1);
           recoveryAwaitNotification = false;
+        }
+        // If recovery exhausted attempts (or stopped at the sync feedback cap) due to read-only
+        // supersession (e.g. a concurrent pre-bound reload) with NO newer external save, run a
+        // bounded non-emitting verification so already-synchronized settings still unlock (Codex R50 P1).
+        if (
+          reloadThrew &&
+          !syncedWithDurable &&
+          hasNoPendingSaves() &&
+          externalSaveActivityEpoch === lastManagedReloadEndExtEpoch
+        ) {
+          if (!(await tryNonEmittingReadOnlyVerify())) {
+            await new Promise<void>((r) => setTimeout(r, 0));
+            if (
+              !syncedWithDurable &&
+              hasNoPendingSaves() &&
+              externalSaveActivityEpoch === lastManagedReloadEndExtEpoch
+            ) {
+              await tryNonEmittingReadOnlyVerify();
+            }
+          }
         }
         notifyDurabilityStatusIfChanged();
       });
@@ -3327,9 +3361,9 @@ function ensurePluginSettingsController(
     }
     if (snap.def !== undefined) target.defaultProvider = snap.def;
     if ("activeCompleterProvider" in target || snap.comp !== undefined) {
-      target.activeCompleterProvider = snap.comp;
+      target[K_COMPLETER] = snap.comp;
     }
-    if (snap.useSame !== undefined) target.useSameProviderForChatAndCompleter = snap.useSame;
+    if (snap.useSame !== undefined) target[K_USE_SAME] = snap.useSame;
   };
 
   const restoreUnverifiedMemoryBaseline = (
@@ -3446,21 +3480,21 @@ function ensurePluginSettingsController(
         typeof durableSource?.defaultProvider === "string" ? durableSource.defaultProvider : "";
       reconcileReassignedImplicitLocalManagers(nextDurableProviders, lastDurableDefaultProvider);
       lastDurableCompleterProvider =
-        typeof durableSource?.activeCompleterProvider === "string"
-          ? durableSource.activeCompleterProvider
+        typeof durableSource?.[K_COMPLETER] === "string"
+          ? durableSource[K_COMPLETER]
           : undefined;
       // Jupyternaut `_loadFromSettings` spreads `composite` onto previous `_config`, so removing
       // `activeCompleterProvider` leaves the stale previous value behind; clear it when absent.
-      const compositeCompleter = currentData.composite?.activeCompleterProvider;
+      const compositeCompleter = currentData.composite?.[K_COMPLETER];
       const modelCfg = (model as { _config?: Record<string, unknown> })._config;
       if (
         lastDurableCompleterProvider === undefined &&
         (typeof compositeCompleter !== "string" || compositeCompleter.length === 0) &&
         modelCfg &&
-        typeof modelCfg.activeCompleterProvider === "string" &&
-        modelCfg.activeCompleterProvider.length > 0
+        typeof modelCfg[K_COMPLETER] === "string" &&
+        modelCfg[K_COMPLETER].length > 0
       ) {
-        modelCfg.activeCompleterProvider = undefined;
+        modelCfg[K_COMPLETER] = undefined;
         const sc = (model as { stateChanged?: { emit?: (v: void) => void } }).stateChanged;
         if (typeof sc?.emit === "function") {
           try {
@@ -3469,10 +3503,10 @@ function ensurePluginSettingsController(
         }
       }
       lastDurableUseSameForCompleter =
-        typeof durableSource?.useSameProviderForChatAndCompleter === "boolean"
-          ? durableSource.useSameProviderForChatAndCompleter
-          : typeof currentData.composite?.useSameProviderForChatAndCompleter === "boolean"
-            ? currentData.composite.useSameProviderForChatAndCompleter
+        typeof durableSource?.[K_USE_SAME] === "boolean"
+          ? durableSource[K_USE_SAME]
+          : typeof currentData.composite?.[K_USE_SAME] === "boolean"
+            ? currentData.composite[K_USE_SAME]
             : undefined;
 
       // Clear any managers that inherited an uncommitted optimistic Remote default once
@@ -3572,15 +3606,15 @@ function ensurePluginSettingsController(
     }
     if (captureAll || updatedKey === "activeCompleterProvider" || wrapRegistry) {
       lastDurableCompleterProvider =
-        typeof rs?.composite?.activeCompleterProvider === "string"
-          ? rs.composite.activeCompleterProvider
-          : model.config?.activeCompleterProvider;
+        typeof rs?.composite?.[K_COMPLETER] === "string"
+          ? rs.composite[K_COMPLETER]
+          : model.config?.[K_COMPLETER];
     }
     if (captureAll || updatedKey === "useSameProviderForChatAndCompleter" || wrapRegistry) {
       lastDurableUseSameForCompleter =
-        typeof rs?.composite?.useSameProviderForChatAndCompleter === "boolean"
-          ? rs.composite.useSameProviderForChatAndCompleter
-          : model.config?.useSameProviderForChatAndCompleter;
+        typeof rs?.composite?.[K_USE_SAME] === "boolean"
+          ? rs.composite[K_USE_SAME]
+          : model.config?.[K_USE_SAME];
     }
   };
 
@@ -3738,10 +3772,10 @@ function ensurePluginSettingsController(
           }
           const durDef = typeof parsed.defaultProvider === "string" ? parsed.defaultProvider : "";
           const durComp =
-            typeof parsed.activeCompleterProvider === "string"
-              ? parsed.activeCompleterProvider
+            typeof parsed[K_COMPLETER] === "string"
+              ? parsed[K_COMPLETER]
               : undefined;
-          const durUseSame = parsed.useSameProviderForChatAndCompleter !== false;
+          const durUseSame = parsed[K_USE_SAME] !== false;
           const durChatIsLocal = isLocalIdInProviders(
             durDef,
             durProviders,
@@ -4522,7 +4556,7 @@ function ensurePluginSettingsController(
             return false;
           };
           const anyUseSameTrue =
-            getModel().config?.useSameProviderForChatAndCompleter !== false ||
+            getModel().config?.[K_USE_SAME] !== false ||
             (hasVerified()
               ? lastDurableUseSameForCompleter !== false
               : unverifiedBaselineUseSameForCompleter !== false);
@@ -4548,7 +4582,7 @@ function ensurePluginSettingsController(
           if (key === "useSameProviderForChatAndCompleter") {
             if (effectiveValue === false) {
               const completerCandidates: Array<string | undefined> = [
-                getModel().config?.activeCompleterProvider,
+                getModel().config?.[K_COMPLETER],
                 hasVerified()
                   ? lastDurableCompleterProvider
                   : unverifiedBaselineCompleterProvider,
@@ -4581,7 +4615,7 @@ function ensurePluginSettingsController(
               unverifiedBaselineDefaultProvider,
             ];
             const candidateCompleters = [
-              getModel().config?.activeCompleterProvider,
+              getModel().config?.[K_COMPLETER],
               lastDurableCompleterProvider,
               unverifiedBaselineCompleterProvider,
             ];
@@ -4601,7 +4635,7 @@ function ensurePluginSettingsController(
               uncertainLocalCompletionLock = true;
             }
             const anyUseSameFalse =
-              getModel().config?.useSameProviderForChatAndCompleter === false ||
+              getModel().config?.[K_USE_SAME] === false ||
               lastDurableUseSameForCompleter === false ||
               unverifiedBaselineUseSameForCompleter === false;
             if (
@@ -5850,8 +5884,8 @@ function isSettingsModelConfiguredForBrowserLocal(
   };
 
   if (!isLocalId(activeId, list)) return false;
-  if (settingsModel.config?.useSameProviderForChatAndCompleter === false) {
-    const compId = settingsModel.config.activeCompleterProvider;
+  if (settingsModel.config?.[K_USE_SAME] === false) {
+    const compId = settingsModel.config[K_COMPLETER];
     if (compId && !isLocalId(compId, list)) {
       return false;
     }
@@ -5872,10 +5906,10 @@ function isSettingsModelConfiguredForBrowserLocal(
     const persistedProviders = composite.providers as ReadonlyArray<LocalModelProviderConfigLike>;
     const persistedDefault = typeof composite.defaultProvider === "string" ? composite.defaultProvider : "";
     if (!isLocalId(persistedDefault, persistedProviders)) return false;
-    const persistedSame = composite.useSameProviderForChatAndCompleter !== false;
+    const persistedSame = composite[K_USE_SAME] !== false;
     if (!persistedSame) {
       const persistedComp =
-        typeof composite.activeCompleterProvider === "string" ? composite.activeCompleterProvider : "";
+        typeof composite[K_COMPLETER] === "string" ? composite[K_COMPLETER] : "";
       if (persistedComp && !isLocalId(persistedComp, persistedProviders)) return false;
     }
   }
@@ -6156,11 +6190,11 @@ export async function activateBrowserLocalInSettings(
 
     let completerSwitched = false;
     let completerRemainsRemote = false;
-    if (observed.saveFailures.length === 0 && settingsModel.config?.useSameProviderForChatAndCompleter === false) {
+    if (observed.saveFailures.length === 0 && settingsModel.config?.[K_USE_SAME] === false) {
       if (observed.hasPendingWrites()) {
         await observed.quiesceAndCheckpoint();
       }
-      const compId = settingsModel.config.activeCompleterProvider;
+      const compId = settingsModel.config[K_COMPLETER];
       const latestList = getSettingsProviders(settingsModel);
       const compEntry = compId ? findUniqueProviderById(latestList, compId) : undefined;
       const compIsLocal =
@@ -6216,7 +6250,7 @@ export async function activateBrowserLocalInSettings(
         "Failed to persist Neurodesk Local as active Jupyternaut default provider (settings reverted or storage failed).",
       );
     }
-    if (completerSwitched && settingsModel.config?.activeCompleterProvider !== providerId) {
+    if (completerSwitched && settingsModel.config?.[K_COMPLETER] !== providerId) {
       throw new Error(
         "Failed to persist Neurodesk Local as active Jupyternaut inline completion provider.",
       );
@@ -6242,7 +6276,7 @@ export async function activateBrowserLocalInSettings(
           "Jupyternaut settings storage did not persist Neurodesk Local as the active default provider.",
         );
       }
-      if (completerSwitched && composite.activeCompleterProvider !== providerId) {
+      if (completerSwitched && composite[K_COMPLETER] !== providerId) {
         throw new Error(
           "Jupyternaut settings storage did not persist Neurodesk Local as the active completion provider.",
         );
@@ -6365,8 +6399,8 @@ export async function activateBrowserLocalInSettings(
     );
     if (
       completerSwitched &&
-      settingsModel.config?.useSameProviderForChatAndCompleter === false &&
-      !isExactRequestedLocalProvider(settingsModel.config.activeCompleterProvider, postProviders)
+      settingsModel.config?.[K_USE_SAME] === false &&
+      !isExactRequestedLocalProvider(settingsModel.config[K_COMPLETER], postProviders)
     ) {
       if (postCompleterRemainsRemote) {
         throw new Error(
@@ -6398,11 +6432,11 @@ export async function activateBrowserLocalInSettings(
           `Persisted Jupyternaut default provider/model changed away from Neurodesk Local (${clean}) during activation.`,
         );
       }
-      const postPersistedSame = postComposite.useSameProviderForChatAndCompleter !== false;
+      const postPersistedSame = postComposite[K_USE_SAME] !== false;
       if (!postPersistedSame) {
         const postPersistedComp =
-          typeof postComposite.activeCompleterProvider === "string"
-            ? postComposite.activeCompleterProvider
+          typeof postComposite[K_COMPLETER] === "string"
+            ? postComposite[K_COMPLETER]
             : "";
         if (postPersistedComp) {
           const persistedCompEntry = findUniqueProviderById(postPersistedProviders, postPersistedComp);

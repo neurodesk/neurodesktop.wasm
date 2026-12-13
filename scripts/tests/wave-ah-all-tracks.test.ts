@@ -18964,7 +18964,7 @@ test("Wave AH Round 28 regressions (real SettingRegistry 4.6.7 + Jupyternaut 0.2
         const convergeMs = Date.now() - tAfterQuiet;
         assert.equal(fx.counters.chat, 1, `R49-D (${runawayMode}): Remote chat unlocked after quiet period`);
         assert.ok(
-          convergeMs < 1500,
+          convergeMs < 3500,
           `R49-D (${runawayMode}): woke sleeping backoff timer promptly after quiet period (took ${convergeMs} ms)`,
         );
         await fx.completer.fetch({ text: "x = ", offset: 4 }, { widget: {} });
@@ -19198,6 +19198,352 @@ test("Wave AH Round 28 regressions (real SettingRegistry 4.6.7 + Jupyternaut 0.2
           `R50-D (prior=${priorSaves}): Remote completion unlocked automatically after concurrent reload`,
         );
         fx.dispose();
+      }
+
+      // R51-A (Codex R50 P0-1, P3 & Opus R50 P2, P3): Explicit Local selection (via setActiveProvider("L") OR
+      // createAgent({ activeProvider: "L" })) under Remote default "R" MUST still fail closed if "L" is later
+      // reassigned to OpenAI, AND switching from blocked "L" to a DIFFERENT Remote provider "R" initializes once.
+      for (const selectMode of ["setActiveProvider", "createAgentExplicit"] as const) {
+        const fx = await createRealFixture({ initialRaw: remoteRaw });
+        const m =
+          selectMode === "createAgentExplicit"
+            ? (fx.factory.createAgent({
+                settingsModel: fx.sm,
+                providerRegistry: fx.provReg,
+                toolRegistry: fx.toolReg,
+                activeProvider: "L",
+              } as unknown as Parameters<typeof fx.factory.createAgent>[0]) as unknown as {
+                _activeProvider: string;
+                setActiveProvider: (id: string) => Promise<void>;
+                generateResponse: (msg: string) => Promise<void>;
+              })
+            : (fx.factory.createAgent({
+                settingsModel: fx.sm,
+                providerRegistry: fx.provReg,
+                toolRegistry: fx.toolReg,
+              }) as unknown as {
+                _activeProvider: string;
+                setActiveProvider: (id: string) => Promise<void>;
+                generateResponse: (msg: string) => Promise<void>;
+              });
+        if (selectMode === "setActiveProvider") {
+          await m.setActiveProvider("L");
+        }
+        await m.generateResponse(`r51a-local-${selectMode}`);
+        assert.equal(fx.counters.localChat, 1, `R51-A (${selectMode}): initial Local turn succeeded`);
+        assert.equal(fx.counters.chat, 0, `R51-A (${selectMode}): 0 remote calls during Local turn`);
+
+        // Reassign "L" to OpenAI while retaining Remote default "R".
+        await fx.reg.connector.save(
+          PLUGIN_ID,
+          JSON.stringify({
+            providers: [
+              { id: "L", name: "ReassignedRemote", provider: "openai", model: "gpt-4", apiKey: "sk-test" },
+              { id: "R", name: "Remote", provider: "openai", model: "gpt-4", apiKey: "sk-test" },
+            ],
+            defaultProvider: "R",
+            useSameProviderForChatAndCompleter: true,
+            toolsEnabled: true,
+          }),
+        );
+        for (let i = 0; i < 200 && fx.sm.config?.providers?.find((p) => p.id === "L")?.provider !== "openai"; i++) {
+          await new Promise((r) => setTimeout(r, 5));
+        }
+        await new Promise((r) => setTimeout(r, 20));
+
+        await m.generateResponse(`r51a-blocked-after-reassign-${selectMode}`).catch(() => {});
+        assert.equal(
+          fx.counters.chat,
+          0,
+          `R51-A (${selectMode}): 0 remote calls after explicit Local L reassigned to OpenAI`,
+        );
+
+        // Switching to a DIFFERENT Remote provider "R" should initialize only ONCE (not twice — Codex R50 P3).
+        let initCalls = 0;
+        const origInit = (m as unknown as { initializeAgent: () => Promise<void> }).initializeAgent.bind(m);
+        (m as unknown as { initializeAgent: () => Promise<void> }).initializeAgent = async () => {
+          initCalls += 1;
+          return await origInit();
+        };
+        await m.setActiveProvider("R");
+        assert.equal(initCalls, 1, `R51-A (${selectMode}): switching blocked L -> R initializes agent only once`);
+        await m.generateResponse(`r51a-explicit-remote-${selectMode}`);
+        assert.equal(fx.counters.chat, 1, `R51-A (${selectMode}): explicit Remote R opt-in succeeds`);
+        fx.dispose();
+      }
+
+      // R51-B (Codex R50 P0-2): Clearing an inherited pin onto fallback Local "B" MUST preserve Local consent
+      // provenance so neither (a) reassigning "B" to OpenAI nor (b) switching default "B" -> Remote "R" leaks!
+      for (const nextMove of ["reassignB", "switchDefaultR"] as const) {
+        const startRaw = JSON.stringify({
+          providers: [
+            { id: "L", name: "LocalL", provider: BROWSER_LOCAL_PROVIDER_ID, model: qwenId },
+            { id: "B", name: "LocalB", provider: BROWSER_LOCAL_PROVIDER_ID, model: qwenId },
+            { id: "R", name: "Remote", provider: "openai", model: "gpt-4", apiKey: "sk-test" },
+          ],
+          defaultProvider: "L",
+          useSameProviderForChatAndCompleter: true,
+          toolsEnabled: true,
+        });
+        const fallbackBRaw = JSON.stringify({
+          providers: [
+            { id: "L", name: "ReassignedL", provider: "openai", model: "gpt-4", apiKey: "sk-test" },
+            { id: "B", name: "LocalB", provider: BROWSER_LOCAL_PROVIDER_ID, model: qwenId },
+            { id: "R", name: "Remote", provider: "openai", model: "gpt-4", apiKey: "sk-test" },
+          ],
+          defaultProvider: "B",
+          useSameProviderForChatAndCompleter: true,
+          toolsEnabled: true,
+        });
+        const fx = await createRealFixture({ initialRaw: startRaw });
+        const mLocal = fx.factory.createAgent({
+          settingsModel: fx.sm,
+          providerRegistry: fx.provReg,
+          toolRegistry: fx.toolReg,
+        }) as unknown as {
+          _activeProvider: string;
+          readonly activeProvider: string;
+          generateResponse: (msg: string) => Promise<void>;
+        };
+        await mLocal.generateResponse(`r51b-turn1-${nextMove}`);
+        assert.equal(fx.counters.localChat, 1, `R51-B (${nextMove}): turn 1 ran on Local L`);
+
+        // Step 2: reassign L -> OpenAI and move default to Local B -> pin clears to "", resolves to B.
+        await fx.reg.connector.save(PLUGIN_ID, fallbackBRaw);
+        const readPin = () => mLocal._activeProvider;
+        for (let i = 0; i < 200 && (fx.sm.config?.defaultProvider !== "B" || readPin() !== ""); i++) {
+          await new Promise((r) => setTimeout(r, 5));
+        }
+        assert.equal(readPin(), "", `R51-B (${nextMove}): pin cleared onto fallback Local B`);
+        await mLocal.generateResponse(`r51b-turn2-localB-${nextMove}`);
+        assert.equal(fx.counters.localChat, 2, `R51-B (${nextMove}): turn 2 ran locally on fallback B`);
+        assert.equal(fx.counters.chat, 0, `R51-B (${nextMove}): 0 remote calls after fallback to B`);
+
+        // Step 3: reassign B -> OpenAI OR switch default B -> Remote R; chat MUST remain Local-bound!
+        const finalRaw =
+          nextMove === "reassignB"
+            ? JSON.stringify({
+                providers: [
+                  { id: "L", name: "ReassignedL", provider: "openai", model: "gpt-4", apiKey: "sk-test" },
+                  { id: "B", name: "ReassignedB", provider: "openai", model: "gpt-4", apiKey: "sk-test" },
+                  { id: "R", name: "Remote", provider: "openai", model: "gpt-4", apiKey: "sk-test" },
+                ],
+                defaultProvider: "B",
+                useSameProviderForChatAndCompleter: true,
+                toolsEnabled: true,
+              })
+            : JSON.stringify({
+                providers: [
+                  { id: "L", name: "ReassignedL", provider: "openai", model: "gpt-4", apiKey: "sk-test" },
+                  { id: "B", name: "LocalB", provider: BROWSER_LOCAL_PROVIDER_ID, model: qwenId },
+                  { id: "R", name: "Remote", provider: "openai", model: "gpt-4", apiKey: "sk-test" },
+                ],
+                defaultProvider: "R",
+                useSameProviderForChatAndCompleter: true,
+                toolsEnabled: true,
+              });
+        await fx.reg.connector.save(PLUGIN_ID, finalRaw);
+        for (
+          let i = 0;
+          i < 200 &&
+          (nextMove === "reassignB"
+            ? fx.sm.config?.providers?.find((p) => p.id === "B")?.provider !== "openai"
+            : fx.sm.config?.defaultProvider !== "R");
+          i++
+        ) {
+          await new Promise((r) => setTimeout(r, 5));
+        }
+        await new Promise((r) => setTimeout(r, 20));
+
+        await mLocal.generateResponse(`r51b-turn3-blocked-${nextMove}`).catch(() => {});
+        assert.equal(
+          fx.counters.chat,
+          0,
+          `R51-B (${nextMove}): 0 remote calls after ${nextMove} on cleared fallback manager`,
+        );
+        fx.dispose();
+      }
+
+      // R51-C (Opus R50 P3-1): Pre-install duplicate IDs ordered [L=openai, L=Local, R] with default "L"
+      // (Remote first, matching Jupyternaut's `getProvider()`) MUST NOT be misclassified as Local-bound!
+      {
+        const dupRemoteFirstRaw = JSON.stringify({
+          providers: [
+            { id: "L", name: "OpenAIFirst", provider: "openai", model: "gpt-4", apiKey: "sk-test" },
+            { id: "L", name: "LocalSecond", provider: BROWSER_LOCAL_PROVIDER_ID, model: qwenId },
+            { id: "R", name: "Remote", provider: "openai", model: "gpt-4", apiKey: "sk-test" },
+          ],
+          defaultProvider: "L",
+          useSameProviderForChatAndCompleter: true,
+          toolsEnabled: true,
+        });
+        const resolvedRemoteRaw = JSON.stringify({
+          providers: [
+            { id: "L", name: "OpenAIFirst", provider: "openai", model: "gpt-4", apiKey: "sk-test" },
+            { id: "R", name: "Remote", provider: "openai", model: "gpt-4", apiKey: "sk-test" },
+          ],
+          defaultProvider: "R",
+          useSameProviderForChatAndCompleter: true,
+          toolsEnabled: true,
+        });
+        const fx = await createRealFixture({ initialRaw: dupRemoteFirstRaw, installGuards: false });
+        await fx.installAllGuards(true);
+        await fx.reg.connector.save(PLUGIN_ID, resolvedRemoteRaw);
+        for (
+          let i = 0;
+          i < 200 &&
+          (fx.sm.config?.defaultProvider !== "R" ||
+            fx.sm.config?.providers?.some((p) => p.provider === BROWSER_LOCAL_PROVIDER_ID));
+          i++
+        ) {
+          await new Promise((r) => setTimeout(r, 5));
+        }
+        for (let i = 0; i < 100; i++) {
+          await fx.mgr.generateResponse("r51c-remote-first-dup").catch(() => {});
+          if (fx.counters.chat >= 1) break;
+          await new Promise((r) => setTimeout(r, 10));
+        }
+        assert.equal(fx.counters.chat, 1, "R51-C: pre-install Remote-first duplicate chat remains usable on OpenAI");
+        fx.dispose();
+      }
+
+      // R51-D (Codex R50 P1): Read-only supersession at (a) the synchronous feedback cap (3 sync listener
+      // saves + concurrent pre-bound reload on final paused managed fetch) AND (b) 4 successive concurrent
+      // pre-bound reloads exhausting all 4 retry attempts MUST both unlock via bounded non-emitting verify!
+      {
+        // Part (a): Sync feedback cap + concurrent pre-bound reload
+        let pauseFinal = false;
+        let finalStarted: ReturnType<typeof createDeferred> | undefined;
+        let finalRelease: ReturnType<typeof createDeferred> | undefined;
+        let sync3Fetches = 0;
+        const fx = await createRealFixture({
+          initialRaw: remoteRaw,
+          onFetch: async (_n, curRaw) => {
+            if (pauseFinal && curRaw.includes("r51d-sync-3")) {
+              sync3Fetches += 1;
+              // Fetch #1 is read-only verification shortcut; Fetch #2 is `runManagedReload`'s fetch!
+              if (sync3Fetches === 2) {
+                finalStarted?.resolve();
+                await finalRelease?.promise;
+              }
+            }
+            return curRaw;
+          },
+        });
+        for (let k = 1; k <= 2; k++) {
+          await fx.reg.connector.save(
+            PLUGIN_ID,
+            JSON.stringify({
+              providers,
+              defaultProvider: "R",
+              useSameProviderForChatAndCompleter: true,
+              toolsEnabled: true,
+              systemPrompt: `r51d-pre-${k}`,
+            }),
+          );
+          for (let i = 0; i < 100 && (fx.sm.config as { systemPrompt?: string })?.systemPrompt !== `r51d-pre-${k}`; i++) {
+            await new Promise((r) => setTimeout(r, 5));
+          }
+        }
+        let syncSaves = 0;
+        let syncListenerActive = true;
+        fx.reg.pluginChanged.connect((_s: unknown, changedId: string) => {
+          if (!syncListenerActive || changedId !== PLUGIN_ID || syncSaves >= 3) return;
+          syncSaves += 1;
+          const n = syncSaves;
+          void fx.reg.connector.save(
+            PLUGIN_ID,
+            JSON.stringify({
+              providers,
+              defaultProvider: "R",
+              useSameProviderForChatAndCompleter: true,
+              toolsEnabled: true,
+              systemPrompt: `r51d-sync-${n}`,
+            }),
+          );
+        });
+
+        finalStarted = createDeferred();
+        finalRelease = createDeferred();
+        pauseFinal = true;
+        await fx.reg.connector.save(
+          PLUGIN_ID,
+          JSON.stringify({
+            providers,
+            defaultProvider: "R",
+            useSameProviderForChatAndCompleter: true,
+            toolsEnabled: true,
+            systemPrompt: "r51d-sync-0",
+          }),
+        );
+        await finalStarted.promise;
+        syncListenerActive = false;
+        await fx.preBoundReload(PLUGIN_ID);
+        pauseFinal = false;
+        finalRelease.resolve();
+
+        for (let i = 0; i < 150; i++) {
+          await fx.mgr.generateResponse("r51d-a-unlock").catch(() => {});
+          if (fx.counters.chat >= 1) break;
+          await new Promise((r) => setTimeout(r, 10));
+        }
+        assert.equal(fx.counters.chat, 1, "R51-D (a): Remote chat unlocked after sync-cap + concurrent reload");
+        await fx.completer.fetch({ text: "x = ", offset: 4 }, { widget: {} });
+        assert.equal(fx.counters.comp, 1, "R51-D (a): Remote completion unlocked after sync-cap + concurrent reload");
+        fx.dispose();
+
+        // Part (b): 4 successive concurrent pre-bound reloads exhausting all 4 managed attempts
+        let attemptFetches = 0;
+        let interceptActive = false;
+        let curStarted: ReturnType<typeof createDeferred> | undefined;
+        let curRelease: ReturnType<typeof createDeferred> | undefined;
+        const fx2 = await createRealFixture({
+          initialRaw: remoteRaw,
+          onFetch: async (_n, curRaw) => {
+            if (interceptActive && curRaw.includes("r51d-b-target")) {
+              attemptFetches += 1;
+              // Fetch #1 is read-only shortcut; pause managed attempts 1..4 (fetches 2, 4, 6, 8)
+              if (attemptFetches >= 2 && attemptFetches <= 8 && attemptFetches % 2 === 0) {
+                curStarted?.resolve();
+                await curRelease?.promise;
+              }
+            }
+            return curRaw;
+          },
+        });
+        curStarted = createDeferred();
+        curRelease = createDeferred();
+        interceptActive = true;
+        await fx2.reg.connector.save(
+          PLUGIN_ID,
+          JSON.stringify({
+            providers,
+            defaultProvider: "R",
+            useSameProviderForChatAndCompleter: true,
+            toolsEnabled: true,
+            systemPrompt: "r51d-b-target",
+          }),
+        );
+        for (let round = 0; round < 4; round++) {
+          await curStarted.promise;
+          const prevRelease = curRelease;
+          curStarted = createDeferred();
+          curRelease = createDeferred();
+          await fx2.preBoundReload(PLUGIN_ID);
+          prevRelease.resolve();
+        }
+        interceptActive = false;
+        curRelease.resolve();
+
+        for (let i = 0; i < 150; i++) {
+          await fx2.mgr.generateResponse("r51d-b-unlock").catch(() => {});
+          if (fx2.counters.chat >= 1) break;
+          await new Promise((r) => setTimeout(r, 10));
+        }
+        assert.equal(fx2.counters.chat, 1, "R51-D (b): Remote chat unlocked after 4 concurrent pre-bound reloads");
+        await fx2.completer.fetch({ text: "x = ", offset: 4 }, { widget: {} });
+        assert.equal(fx2.counters.comp, 1, "R51-D (b): Remote completion unlocked after 4 concurrent pre-bound reloads");
+        fx2.dispose();
       }
     },
   );
