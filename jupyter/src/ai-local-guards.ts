@@ -1170,18 +1170,26 @@ export function installZeroEgressAgentManagerGuard(
       message: unknown,
     ) {
       let turn = pendingExplicitTurn;
+      const explicitTurn = Boolean(turn);
       if (pendingExplicitTurn === turn) {
         pendingExplicitTurn = undefined;
       }
       if (!turn) {
         turn = resolveImplicitTurnFromPools(implicitTurnCandidatePools, message);
       }
+      // Separate an owned Persona turn (`turnProxy` or body match) from a conservative single-candidate
+      // fallback so an unrelated direct `generateResponse()` NEVER inherits a cancelled Persona's
+      // stale cancel counters or corrupts that Persona turn's `blk`/`st` provenance (Codex R67 P2 #1/#2).
+      const ownedTurn =
+        explicitTurn || (turn && messageMatchesTurnBody(message, turn.b)) ? turn : undefined;
       const rejectBeforeStart = (msg: string, asLocal: boolean): void => {
-        if (turn) {
-          turn.blk = true;
-          if (asLocal) turn.hit = true;
+        if (ownedTurn) {
+          ownedTurn.blk = true;
         }
-        if (asLocal) localHistoryTainted = true;
+        if (asLocal) {
+          if (turn) turn.hit = true;
+          localHistoryTainted = true;
+        }
         emitAgentError(this, msg);
       };
       const readLiveEntry = () => {
@@ -1200,15 +1208,16 @@ export function installZeroEgressAgentManagerGuard(
           claimsLocal: hasAgent ? snap.l || snap.p === LOCAL_ID : recLocal,
         };
       };
-      // Cancel Persona turns superseded by Stop or clearHistory() during pre-generateResponse
-      // awaits (such as `_syncHistory` / `processAttachments` — Codex R66 P1 #2).
+      // Cancel owned Persona turns superseded by Stop or clearHistory() during pre-generateResponse
+      // awaits (such as `_syncHistory` / `processAttachments` — Codex R66 P1 #2 & R67 P2 #1).
       if (
-        (turn?.ce !== undefined && clearHistoryEpoch !== turn.ce) ||
-        (turn?.ss !== undefined && externalStopSeq !== turn.ss)
+        ownedTurn &&
+        ((ownedTurn.ce !== undefined && clearHistoryEpoch !== ownedTurn.ce) ||
+          (ownedTurn.ss !== undefined && externalStopSeq !== ownedTurn.ss))
       ) {
-        turn.blk = true;
-        if (turn.loc) {
-          turn.hit = true;
+        ownedTurn.blk = true;
+        if (ownedTurn.loc) {
+          ownedTurn.hit = true;
           localHistoryTainted = true;
         }
         return;
@@ -1216,20 +1225,20 @@ export function installZeroEgressAgentManagerGuard(
       // Serialize new generation admission behind any in-flight `clearHistory()` while capturing
       // invocation intent, clear epoch, and external stop sequence BEFORE waiting, then revalidating
       // after admission so queued turns never cross providers, survive Stop, or survive a later clear
-      // (Codex R64 P2, R65 P0/P1/P2 & R66 P0/P1).
+      // (Codex R64 P2, R65 P0/P1/P2, R66 P0/P1 & R67 P2).
       if (pendingClearPromise) {
-        const queuedClearEpoch = turn?.ce ?? clearHistoryEpoch;
-        const queuedStopSeq = turn?.ss ?? externalStopSeq;
+        const queuedClearEpoch = ownedTurn?.ce ?? clearHistoryEpoch;
+        const queuedStopSeq = ownedTurn?.ss ?? externalStopSeq;
         const pre = readLiveEntry();
         const preLocal = Boolean(
           turn?.loc || isLocalBound(this) || pre.cfg?.provider === LOCAL_ID || pre.claimsLocal,
         );
-        // Capture live endpoint independently of `turn?.rk` so an unrelated pending Persona turn
-        // from the implicit pool can never redirect a queued direct request (Codex R66 P0).
+        // Capture live endpoint independently of `ownedTurn?.rk` so an unrelated pending Persona
+        // turn from the implicit pool can never redirect a queued direct request (Codex R66 P0).
         const preLiveKey = !preLocal ? getRemoteEndpointKey(this, pre.id) : undefined;
         if (
           !preLocal &&
-          ((tracksEndpointKey && !preLiveKey) || (turn?.rk && preLiveKey !== turn.rk))
+          ((tracksEndpointKey && !preLiveKey) || (ownedTurn?.rk && preLiveKey !== ownedTurn.rk))
         ) {
           rejectBeforeStart(isNonEmptyStr(pre.id) ? PROVIDER_SWITCHED_MSG : NO_PROVIDER_MSG, false);
           return;
@@ -1237,11 +1246,11 @@ export function installZeroEgressAgentManagerGuard(
         while (pendingClearPromise) {
           await pendingClearPromise;
           if (clearHistoryEpoch !== queuedClearEpoch || externalStopSeq !== queuedStopSeq) {
-            if (turn) {
-              turn.blk = true;
-              if (preLocal) turn.hit = true;
+            if (ownedTurn) ownedTurn.blk = true;
+            if (preLocal) {
+              if (turn) turn.hit = true;
+              localHistoryTainted = true;
             }
-            if (preLocal) localHistoryTainted = true;
             return;
           }
         }
@@ -1251,7 +1260,7 @@ export function installZeroEgressAgentManagerGuard(
           return;
         }
         const postLiveKey = getRemoteEndpointKey(this, post.id);
-        if (preLiveKey && (postLiveKey !== preLiveKey || (turn?.rk && postLiveKey !== turn.rk))) {
+        if (preLiveKey && (postLiveKey !== preLiveKey || (ownedTurn?.rk && postLiveKey !== ownedTurn.rk))) {
           rejectBeforeStart(PROVIDER_SWITCHED_MSG, false);
           return;
         }
@@ -1282,9 +1291,9 @@ export function installZeroEgressAgentManagerGuard(
       }
       const liveRemoteKey = getRemoteEndpointKey(this, liveEntryId);
       if (
-        turn?.rk &&
+        ownedTurn?.rk &&
         liveEntryCfg?.provider !== LOCAL_ID &&
-        liveRemoteKey !== turn.rk
+        liveRemoteKey !== ownedTurn.rk
       ) {
         rejectBeforeStart(PROVIDER_SWITCHED_MSG, false);
         return;
@@ -1294,20 +1303,20 @@ export function installZeroEgressAgentManagerGuard(
         return;
       }
 
-      if (turn) {
-        turn.st = true;
-        if (entryClaimsLocal) {
-          turn.hit = true;
-        }
-        turn.onS?.();
-        activeGenerateTurns.push(turn);
+      if (entryClaimsLocal && turn) {
+        turn.hit = true;
+      }
+      if (ownedTurn) {
+        ownedTurn.st = true;
+        ownedTurn.onS?.();
+        activeGenerateTurns.push(ownedTurn);
       }
 
       const gen: ActiveGeneration = {
         m: message,
-        t: turn,
+        t: ownedTurn,
         loc: entryClaimsLocal,
-        rk: !entryClaimsLocal ? (turn?.rk ?? liveRemoteKey) : undefined,
+        rk: !entryClaimsLocal ? (ownedTurn?.rk ?? liveRemoteKey) : undefined,
         sn: new Set<unknown>(),
         s: false,
         blk: false,
@@ -1474,13 +1483,13 @@ export function installZeroEgressAgentManagerGuard(
           }
           const endedAsLocal =
             startedAsLocal || activeTurnStartedLocal || activeTurnAbortedForProviderSwitch;
-          if (turn) {
-            if (endedAsLocal) {
-              turn.hit = true;
-            }
-            const idx = activeGenerateTurns.lastIndexOf(turn);
+          if (endedAsLocal && turn) {
+            turn.hit = true;
+          }
+          if (ownedTurn) {
+            const idx = activeGenerateTurns.lastIndexOf(ownedTurn);
             if (idx >= 0) activeGenerateTurns.splice(idx, 1);
-            turn.onE?.();
+            ownedTurn.onE?.();
           }
           if (turnDepth === 1) {
             lastYieldedStreamIsLocal = undefined;
@@ -2161,6 +2170,18 @@ export function installZeroEgressPersonaGuard(
             mgr?._agentConfig?.providerInfo?.id !== LOCAL_ID &&
             !startAgentLocal));
 
+      // Check early cancellation BEFORE registering `knownPromptIds` / `inFlightRemotePromptIds`
+      // so cancelled turns never leave stale in-flight IDs (Codex R67 P3 & Opus R67 P3-1).
+      const liveCancel = mgr ? managerPrivacyBridges.get(mgr)?.cs() : undefined;
+      if (
+        cancelAtEntry &&
+        liveCancel &&
+        (liveCancel.ce !== cancelAtEntry.ce || liveCancel.ss !== cancelAtEntry.ss)
+      ) {
+        if (isLocal) markLocalTurn(chatKey, mgr, messageId);
+        return;
+      }
+
       if (messageId) {
         knownPromptIds.add(messageId);
       }
@@ -2189,16 +2210,6 @@ export function installZeroEgressPersonaGuard(
           turnBotReplies.push(m);
         }
       };
-
-      const liveCancel = mgr ? managerPrivacyBridges.get(mgr)?.cs() : undefined;
-      if (
-        cancelAtEntry &&
-        liveCancel &&
-        (liveCancel.ce !== cancelAtEntry.ce || liveCancel.ss !== cancelAtEntry.ss)
-      ) {
-        if (isLocal) markLocalTurn(chatKey, mgr, messageId);
-        return;
-      }
 
       const turn: LocalTurnGuardContext = {
         b: body,
@@ -2288,19 +2299,24 @@ export function installZeroEgressPersonaGuard(
       const snap = syncReopenedLocalTaint();
       const source = messages ?? getModel()?.messages ?? [];
       const mgr = getAgent();
+      const bridge = mgr ? managerPrivacyBridges.get(mgr) : undefined;
+      const clearEpochAtStart = bridge?.cs().ce;
       const isLocal = isMgrLocal(mgr) || isAgentStrictlyLocal(mgr);
       // Scope trusted remote history commits strictly to THIS filtered rebuild and reject
-      // superseded rebuilds before committing so overlapping Local/Remote rebuilds never tag
-      // Local messages as remote (Codex R56 P0).
+      // superseded rebuilds or post-clear stale commits on BOTH trusted & ordinary paths so
+      // delayed attachment reads never resurrect cleared attachments (Codex R56 P0 & R67 P1).
       const wrapHistoryProxy = (self: GuardablePersona, trustedRemote: boolean): GuardablePersona =>
         wrapPersonaAgentMethod(self, "setHistory", (targetMgr) => (msgs) => {
-          if (myRebuildSeq !== rebuildHistorySeq) return;
-          if (trustedRemote) {
-            const b = managerPrivacyBridges.get(targetMgr);
-            if (b) {
-              b.ct(msgs);
-              return;
-            }
+          const b = managerPrivacyBridges.get(targetMgr);
+          if (
+            myRebuildSeq !== rebuildHistorySeq ||
+            (clearEpochAtStart !== undefined && (b ?? bridge)?.cs().ce !== clearEpochAtStart)
+          ) {
+            return;
+          }
+          if (trustedRemote && b) {
+            b.ct(msgs);
+            return;
           }
           return targetMgr.setHistory?.(msgs);
         });
@@ -2312,7 +2328,6 @@ export function installZeroEgressPersonaGuard(
       const chatKey = getChatKey();
       // Single zero-copy O(1) snapshot for the entire history filter pass (never per-message storage reads).
       const remoteOnly = source.filter((m) => !snap.isMessageLocalOnly(chatKey, m, isLocalProviderConfigId));
-      const bridge = mgr ? managerPrivacyBridges.get(mgr) : undefined;
       const proxied = wrapHistoryProxy(this, true);
       // Synchronous-only trust window covers closure-based sync mocks without ever spanning an `await`.
       const rebuildP = bridge

@@ -24498,6 +24498,16 @@ test("Wave AH Round 28 regressions (real SettingRegistry 4.6.7 + Jupyternaut 0.2
             false,
             "R67-A (a): R NEVER receives unrelated direct S prompt or attachment despite overlapping Persona turn",
           );
+          assert.equal(
+            rHits.some((h) => h.body.includes("R67A_PERSONA_FOR_R")),
+            true,
+            "R67-A (a) / R68-A (c): Persona's own R turn still executes cleanly on R",
+          );
+          assert.equal(
+            store.isMessageLocalOnly("r67a-overlap", { id: "r67a-p" }, () => false),
+            false,
+            "R68-A (c): unrelated rejected direct S call MUST NOT corrupt Persona's Remote provenance (`blk`)",
+          );
           fx.dispose();
         }
 
@@ -24691,6 +24701,261 @@ test("Wave AH Round 28 regressions (real SettingRegistry 4.6.7 + Jupyternaut 0.2
             );
             assert.equal(mgr._history.length, 0, `R67-A (c, ${cancelKind}): _history stays empty`);
           }
+          fx.dispose();
+        }
+      }
+
+      // R68-A (Codex R67 P1, P2 #1, P2 #2, P3 & Opus R67 P3-1, P3-2):
+      // (a) Persona `_rebuildHistory()` paused reading attachments (BOTH Remote trusted path AND Local
+      //     ordinary path) MUST NOT resurrect cleared history after `clearHistory()` completes!
+      // (b) While a Remote Persona turn cancelled by Stop or Clear stays paused in attachments, a fresh
+      //     direct `mgr.generateResponse()` MUST NOT inherit the Persona's stale `ce`/`ss` or get dropped!
+      // (c) Early `liveCancel` return during awaited `setActiveProvider` MUST NOT leak the cancelled
+      //     prompt ID into `inFlightRemotePromptIds`!
+      {
+        const twoRemoteRaw = JSON.stringify({
+          providers: [
+            { id: "L", name: "Local", provider: BROWSER_LOCAL_PROVIDER_ID, model: qwenId },
+            { id: "R", name: "RemoteR", provider: "openai", model: "model-r", apiKey: "sk-r" },
+            { id: "S", name: "RemoteS", provider: "openai", model: "model-s", apiKey: "sk-s" },
+          ],
+          defaultProvider: "R",
+          useSameProviderForChatAndCompleter: true,
+          toolsEnabled: true,
+        });
+
+        // Part (a) — Codex R67 P1: delayed `_rebuildHistory` attachment read cannot resurrect cleared history
+        for (const mode of ["remote", "local"] as const) {
+          const fx = await createRealFixture({ initialRaw: twoRemoteRaw });
+          const mgr = fx.mgr as unknown as {
+            _history: unknown[];
+            initializeAgent: () => Promise<void>;
+            setActiveProvider: (id: string) => Promise<void>;
+            clearHistory: () => Promise<void>;
+            setHistory: (msgs: unknown[]) => void;
+            generateResponse: (msg: unknown) => Promise<void>;
+          };
+          const hits: Array<{ model: string; body: string }> = [];
+          const origCreateChat = fx.provReg.createChatModel!.bind(fx.provReg);
+          fx.provReg.createChatModel = (id: string, cfg?: unknown) => {
+            const modelName = String((cfg as { model?: string } | undefined)?.model ?? id);
+            const mdl = origCreateChat(id, cfg as never) as {
+              doStream?: (opts: { prompt?: unknown }) => Promise<unknown>;
+            };
+            if (typeof mdl?.doStream === "function") {
+              const origS = mdl.doStream.bind(mdl);
+              mdl.doStream = async (opts) => {
+                hits.push({ model: modelName, body: JSON.stringify(opts?.prompt ?? []) });
+                return await origS(opts);
+              };
+            }
+            return mdl;
+          };
+          const rebuildEntered = createDeferred();
+          const rebuildRelease = createDeferred();
+          const store = new LocalChatPrivacyStore();
+          const chatId = `r68a-rebuild-${mode}`;
+          const oldMsg = { id: `r68a-old-${mode}`, body: "R68A_CLEARED_PROMPT", sender: { bot: false } };
+          if (mode === "remote") {
+            store.markRemoteMessages([oldMsg.id]);
+          }
+          const persona = {
+            _agent: mgr,
+            _settingsModel: fx.sm,
+            model: { id: chatId, messages: [oldMsg] as Array<{ id: string; body?: string; sender?: { bot?: boolean } }> },
+            async _rebuildHistory(msgs?: readonly unknown[]) {
+              rebuildEntered.resolve();
+              await rebuildRelease.promise;
+              const rebuilt = (Array.isArray(msgs) ? msgs : []).map(() => ({
+                role: "user",
+                content: [
+                  { type: "text", text: "R68A_CLEARED_PROMPT" },
+                  { type: "file", data: "UjY4QV9DTEVBUkVEX0FUVEFDSA==", mediaType: "text/plain" },
+                ],
+              }));
+              this._agent.setHistory(rebuilt);
+            },
+            async _respond(_msgId: string, body: string) {
+              await this._agent.generateResponse(body);
+            },
+          };
+          installZeroEgressPersonaGuard(
+            persona as unknown as Parameters<typeof installZeroEgressPersonaGuard>[0],
+            store,
+          );
+          if (mode === "local") {
+            await mgr.setActiveProvider("L");
+          } else {
+            await mgr.initializeAgent();
+          }
+
+          const pRebuild = persona._rebuildHistory([oldMsg]);
+          await rebuildEntered.promise;
+          await mgr.clearHistory();
+          assert.equal(mgr._history.length, 0, `R68-A (a, ${mode}): clearHistory leaves _history empty`);
+          rebuildRelease.resolve();
+          await pRebuild;
+          assert.equal(
+            mgr._history.length,
+            0,
+            `R68-A (a, ${mode}): delayed _rebuildHistory commit after clearHistory MUST NOT resurrect cleared history`,
+          );
+          await persona._respond(`r68a-next-${mode}`, `R68A_FRESH_${mode}`);
+          assert.equal(
+            hits.some(
+              (h) =>
+                h.body.includes("R68A_CLEARED_PROMPT") ||
+                h.body.includes("UjY4QV9DTEVBUkVEX0FUVEFDSA=="),
+            ),
+            false,
+            `R68-A (a, ${mode}): next turn NEVER transmits cleared attachment`,
+          );
+          fx.dispose();
+        }
+
+        // Part (b) — Codex R67 P2 #1: fresh direct generateResponse while cancelled Persona is paused in attachments
+        for (const cancelBy of ["stop", "clear"] as const) {
+          const fx = await createRealFixture({ initialRaw: twoRemoteRaw });
+          const mgr = fx.mgr as unknown as {
+            _history: unknown[];
+            initializeAgent: () => Promise<void>;
+            clearHistory: () => Promise<void>;
+            stopStreaming: (reason?: string) => void;
+            generateResponse: (msg: unknown) => Promise<void>;
+          };
+          const hits: Array<{ model: string; body: string }> = [];
+          const origCreateChat = fx.provReg.createChatModel!.bind(fx.provReg);
+          fx.provReg.createChatModel = (id: string, cfg?: unknown) => {
+            const modelName = String((cfg as { model?: string } | undefined)?.model ?? id);
+            const mdl = origCreateChat(id, cfg as never) as {
+              doStream?: (opts: { prompt?: unknown }) => Promise<unknown>;
+            };
+            if (id !== BROWSER_LOCAL_PROVIDER_ID && typeof mdl?.doStream === "function") {
+              const origS = mdl.doStream.bind(mdl);
+              mdl.doStream = async (opts) => {
+                hits.push({ model: modelName, body: JSON.stringify(opts?.prompt ?? []) });
+                return await origS(opts);
+              };
+            }
+            return mdl;
+          };
+          const attEntered = createDeferred();
+          const attRelease = createDeferred();
+          const store = new LocalChatPrivacyStore();
+          const persona = {
+            _agent: mgr,
+            _settingsModel: fx.sm,
+            model: { id: `r68b-${cancelBy}`, messages: [] as Array<{ id: string; body?: string; sender?: { bot?: boolean } }> },
+            async _respond(_msgId: string, body: string) {
+              attEntered.resolve();
+              await attRelease.promise;
+              await this._agent.generateResponse(body);
+            },
+          };
+          installZeroEgressPersonaGuard(
+            persona as unknown as Parameters<typeof installZeroEgressPersonaGuard>[0],
+            store,
+          );
+          await mgr.initializeAgent();
+
+          const pCancelledPersona = persona._respond(`r68b-p-${cancelBy}`, `R68B_CANCELLED_PERSONA_${cancelBy}`);
+          await attEntered.promise;
+          if (cancelBy === "stop") {
+            mgr.stopStreaming("User clicked Stop");
+          } else {
+            await mgr.clearHistory();
+          }
+          // Invoke a brand-new direct request while the cancelled Persona turn is STILL paused in attachments!
+          await mgr.generateResponse(`R68B_FRESH_DIRECT_${cancelBy}`);
+          assert.equal(
+            hits.some((h) => h.body.includes(`R68B_FRESH_DIRECT_${cancelBy}`)),
+            true,
+            `R68-A (b, ${cancelBy}): fresh direct generateResponse dispatches cleanly despite paused cancelled Persona`,
+          );
+          attRelease.resolve();
+          await pCancelledPersona;
+          assert.equal(
+            hits.some((h) => h.body.includes(`R68B_CANCELLED_PERSONA_${cancelBy}`)),
+            false,
+            `R68-A (b, ${cancelBy}): cancelled Persona turn still makes 0 model calls when released`,
+          );
+          fx.dispose();
+        }
+
+        // Part (c) — Codex R67 P3 & Opus R67 P3-1: early `liveCancel` return during awaited `setActiveProvider`
+        // MUST NOT leak the cancelled prompt ID into `inFlightRemotePromptIds`!
+        for (const cancelBy of ["stop", "clear"] as const) {
+          const fx = await createRealFixture({ initialRaw: twoRemoteRaw });
+          const mgr = fx.mgr as unknown as {
+            _history: unknown[];
+            initializeAgent: () => Promise<void>;
+            setActiveProvider: (id: string) => Promise<void>;
+            clearHistory: () => Promise<void>;
+            setHistory: (msgs: unknown[]) => void;
+            stopStreaming: (reason?: string) => void;
+            generateResponse: (msg: unknown) => Promise<void>;
+          };
+          const store = new LocalChatPrivacyStore();
+          const chatId = `r68c-livecancel-${cancelBy}`;
+          const cancelledMsg = { id: `r68c-cancelled-${cancelBy}`, body: "R68C_CANCELLED_SECRET", sender: { bot: false } };
+          let rebuiltSeen: unknown[] = [];
+          const persona = {
+            _agent: mgr,
+            _settingsModel: fx.sm,
+            model: { id: chatId, messages: [cancelledMsg] as Array<{ id: string; body?: string; sender?: { bot?: boolean } }> },
+            async _rebuildHistory(msgs?: readonly unknown[]) {
+              rebuiltSeen = Array.isArray(msgs) ? [...msgs] : [];
+              this._agent.setHistory(
+                rebuiltSeen.map((m) => ({ role: "user", content: (m as { body?: string }).body ?? "" })),
+              );
+            },
+            async _respond(_msgId: string, body: string, _att?: unknown, _provider?: string) {
+              await this._agent.generateResponse(body);
+            },
+          };
+          installZeroEgressPersonaGuard(
+            persona as unknown as Parameters<typeof installZeroEgressPersonaGuard>[0],
+            store,
+          );
+          await mgr.setActiveProvider("S");
+          // Hold `setActiveProvider("R")` so we can trigger Stop/Clear before `liveCancel` check!
+          const switchEntered = createDeferred();
+          const switchRelease = createDeferred();
+          const origSetProv = mgr.setActiveProvider.bind(mgr);
+          let holdOnce = true;
+          mgr.setActiveProvider = async (id: string) => {
+            if (holdOnce && id === "R") {
+              holdOnce = false;
+              switchEntered.resolve();
+              await switchRelease.promise;
+            }
+            return await origSetProv(id);
+          };
+
+          const pEarlyCancelled = persona._respond(cancelledMsg.id, cancelledMsg.body, undefined, "R");
+          await switchEntered.promise;
+          if (cancelBy === "stop") {
+            mgr.stopStreaming("User stopped during provider switch");
+          } else {
+            await mgr.clearHistory();
+          }
+          switchRelease.resolve();
+          await pEarlyCancelled;
+
+          // Now run `_rebuildHistory` on Remote R: because `cancelledMsg.id` was NOT leaked into
+          // `inFlightRemotePromptIds` and has no Remote provenance, it MUST be filtered out!
+          store.markLocalChat(chatId, []);
+          await persona._rebuildHistory([cancelledMsg]);
+          assert.equal(
+            rebuiltSeen.length,
+            0,
+            `R68-A (c, ${cancelBy}): early liveCancel return MUST NOT leak prompt ID into inFlightRemotePromptIds`,
+          );
+          assert.equal(
+            mgr._history.length,
+            0,
+            `R68-A (c, ${cancelBy}): cancelled prompt stays excluded from Remote history`,
+          );
           fx.dispose();
         }
       }
