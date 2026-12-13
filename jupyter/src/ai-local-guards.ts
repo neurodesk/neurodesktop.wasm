@@ -276,7 +276,7 @@ interface ActiveGeneration {
   readonly turn?: LocalTurnGuardContext;
   readonly local: boolean;
   readonly remoteKey?: string;
-  readonly histLen: number;
+  readonly knownHist: Set<unknown>;
   streamed: boolean;
   blocked: boolean;
 }
@@ -377,15 +377,21 @@ export function installZeroEgressAgentManagerGuard(
   let activeTurnAbortedForProviderSwitch = false;
   let localHistoryTainted = false;
   let trustedRemoteHistoryDepth = 0;
-  if (
+  const tracksEndpointKey =
     isFn(origSetActiveProvider) &&
     isFn(origPrepareAgentConfig) &&
+    isFn(manager._settingsModel?.getProvider);
+  // Invalidate any pre-install Remote `_agent` whose `_agentConfig` bypassed `guardedPrepareAgentConfig`
+  // so it cannot dispatch prompts without verified endpoint identity (Codex R58 P1 #1).
+  if (
+    tracksEndpointKey &&
     manager._agent &&
     manager._agentConfig &&
-    manager._agentConfig.providerInfo?.id !== LOCAL_ID
+    manager._agentConfig.providerInfo?.id !== LOCAL_ID &&
+    !isLocalModelFn(manager._agentConfig.model) &&
+    !agentConfigEndpointKeys.has(manager._agentConfig)
   ) {
-    const initKey = getRemoteEndpointKey(manager);
-    if (initKey) agentConfigEndpointKeys.set(manager._agentConfig, initKey);
+    manager._agent = null;
   }
   let pendingExplicitTurn: LocalTurnGuardContext | undefined;
   const implicitTurnCandidatePools: Array<() => readonly LocalTurnGuardContext[]> = [];
@@ -576,6 +582,12 @@ export function installZeroEgressAgentManagerGuard(
       if (isObj(m)) remoteOriginMessages.add(m);
     }
   };
+  const recordKnownHistory = (history: unknown): void => {
+    if (!isArr(history) || activeGenerations.length === 0) return;
+    for (const g of activeGenerations) {
+      for (const m of history) g.knownHist.add(m);
+    }
+  };
 
   managerPrivacyBridges.set(manager, {
     taint: () => {
@@ -594,6 +606,7 @@ export function installZeroEgressAgentManagerGuard(
       if (!isFn(origSetHistory)) return;
       origSetHistory.call(manager, messages);
       tagRemoteHistory(manager._history);
+      recordKnownHistory(manager._history);
     },
     addTurnPool: (getCandidates) => {
       if (!implicitTurnCandidatePools.includes(getCandidates)) {
@@ -650,18 +663,34 @@ export function installZeroEgressAgentManagerGuard(
       ) {
         throw makeAbortError();
       }
-      // Bind stream dispatch to the individual generation(s) via exact processed message identity
-      // (including attachments), validate intended Remote endpoint key against BOTH the committed
-      // `_agentConfig` snapshot and live settings, fail closed on ambiguous concurrent ownership,
-      // and surface an error event before aborting (Codex R56 P1 #2, R57 P1 #1/#4, P2 #5 & Opus R57 P2-2).
+      // Bind stream dispatch to the individual generation(s):
+      // 1. Prefer exact processed `message` identity (including attachment arrays/strings) BEFORE
+      //    falling back to turn-body matching so distinct attachments sharing the same caption
+      //    never collide (Codex R58 P1 #2).
+      // 2. On Step 1 (`lastMsg.role === "user"`), prefer unstreamed (`!g.streamed`) generations so
+      //    an already-streaming R generation with identical text does not falsely block a new S
+      //    generation (Opus R58 P3 & Codex R58 P1 #2).
+      // 3. Require verified endpoint key AND live endpoint match (including when a live provider is
+      //    removed/unresolved — Codex R58 P1 #1 & P2 #4), and deny provenance fail-closed to every
+      //    unstreamed candidate on abort without touching unrelated already-streaming turns.
       let matchedGens: ActiveGeneration[] = [];
+      let isFirstStep = false;
       if (activeGenerations.length > 0 && isArr(args?.messages)) {
+        const lastEntry = args.messages[args.messages.length - 1] as { role?: unknown } | undefined;
+        isFirstStep = isObj(lastEntry) && lastEntry.role === "user";
         for (let i = args.messages.length - 1; i >= 0; i--) {
           const m = args.messages[i] as { role?: unknown; content?: unknown } | undefined;
           if (isObj(m) && m.role === "user") {
-            matchedGens = activeGenerations.filter(
-              (g) => g.message === m.content || (g.turn && messageMatchesTurnBody(m.content, g.turn.body)),
-            );
+            const pick = (pool: ActiveGeneration[]): ActiveGeneration[] => {
+              const exact = pool.filter((g) => g.message === m.content);
+              return exact.length > 0
+                ? exact
+                : pool.filter((g) => Boolean(g.turn && messageMatchesTurnBody(m.content, g.turn.body)));
+            };
+            matchedGens = pick(activeGenerations.filter((g) => (isFirstStep ? !g.streamed : g.streamed)));
+            if (matchedGens.length === 0) {
+              matchedGens = pick(activeGenerations);
+            }
             break;
           }
         }
@@ -675,11 +704,14 @@ export function installZeroEgressAgentManagerGuard(
         const mismatched = candidates.filter(
           (g) =>
             Boolean(g.remoteKey) &&
-            ((agentSnapshot.key !== undefined && agentSnapshot.key !== g.remoteKey) ||
-              (liveKey !== undefined && liveKey !== g.remoteKey)),
+            ((tracksEndpointKey
+              ? agentSnapshot.key !== g.remoteKey
+              : agentSnapshot.key !== undefined && agentSnapshot.key !== g.remoteKey) ||
+              liveKey !== g.remoteKey),
         );
         if (mismatched.length > 0) {
-          for (const g of mismatched) {
+          const toBlock = isFirstStep ? candidates.filter((g) => !g.streamed) : candidates;
+          for (const g of toBlock.length > 0 ? toBlock : mismatched) {
             g.blocked = true;
             if (g.turn) g.turn.blocked = true;
           }
@@ -863,11 +895,13 @@ export function installZeroEgressAgentManagerGuard(
       if (trustedRemoteHistoryDepth > 0) {
         const res = origSetHistory.call(this, messages);
         tagRemoteHistory(this._history);
+        recordKnownHistory(this._history);
         return res;
       }
       if (localHistoryTainted && !isCurrentAgentStrictlyLocal()) {
         const res = origSetHistory.call(this, messages.filter(isRemoteOnlyEntry));
         tagRemoteHistory(this._history);
+        recordKnownHistory(this._history);
         return res;
       }
       const isLocal = isCurrentAgentStrictlyLocal();
@@ -876,6 +910,7 @@ export function installZeroEgressAgentManagerGuard(
         localHistoryTainted = true;
         tagHistoryEntries(true);
       }
+      recordKnownHistory(this._history);
       return res;
     };
   }
@@ -1108,7 +1143,7 @@ export function installZeroEgressAgentManagerGuard(
         turn,
         local: entryClaimsLocal,
         remoteKey: !entryClaimsLocal ? (turn?.remoteKey ?? liveRemoteKey) : undefined,
-        histLen: isArr(this._history) ? this._history.length : 0,
+        knownHist: new Set<unknown>(),
         streamed: false,
         blocked: false,
       };
@@ -1134,6 +1169,12 @@ export function installZeroEgressAgentManagerGuard(
         activeTurnStartedLocal = true;
         localHistoryTainted = true;
       }
+      // Snapshot pre-existing history object identities AFTER `stripLocalHistoryInPlace()` so
+      // unsent-prompt cleanup remains exact even if `_history` shrank or was replaced mid-flight
+      // (Opus R58 P1 & Codex R58 P1 #3).
+      if (isArr(this._history)) {
+        for (const m of this._history) gen.knownHist.add(m);
+      }
       try {
         return await origGenerateResponse.call(this, message);
       } finally {
@@ -1153,14 +1194,19 @@ export function installZeroEgressAgentManagerGuard(
           if (turn) turn.blocked = true;
         }
         if (gen.blocked && !gen.streamed && isArr(this._history)) {
-          for (let i = this._history.length - 1; i >= gen.histLen; i--) {
+          for (let i = this._history.length - 1; i >= 0; i--) {
             const entry = this._history[i] as { role?: unknown; content?: unknown } | undefined;
-            if (isObj(entry) && entry.role === "user" && entry.content === gen.message) {
+            if (!gen.knownHist.has(entry) && isObj(entry) && entry.role === "user" && entry.content === gen.message) {
               const next = this._history[i + 1] as { role?: unknown } | undefined;
-              this._history.splice(i, isObj(next) && next.role === "assistant" ? 2 : 1);
+              const dropNext = isObj(next) && next.role === "assistant" && !gen.knownHist.has(next);
+              this._history.splice(i, dropNext ? 2 : 1);
               break;
             }
           }
+        } else {
+          // Record completed turn's newly pushed history entries as known for any still-active
+          // generations so a concurrent blocked turn with identical text never deletes them.
+          recordKnownHistory(this._history);
         }
         const endedAsLocal =
           startedAsLocal || activeTurnStartedLocal || activeTurnAbortedForProviderSwitch;
@@ -1223,15 +1269,23 @@ export function installZeroEgressAgentManagerGuard(
       isLocalBound(self) && liveCfg?.provider === LOCAL_ID && isRemoteSnapshot(snap);
     const staleLocalForRemote =
       hadNullAgent && isFn(origSetActiveProvider) && !isLocalBound(self) && liveIsRemote && snap.local;
+    const untrackedPreInstallRemote =
+      tracksEndpointKey && Boolean(self._agentConfig) && !snap.local && !snap.key;
     const staleRemoteForOtherRemote =
       hadNullAgent &&
-      isFn(origSetActiveProvider) &&
-      liveIsRemote &&
-      Boolean(snap.key && liveRemoteKey && snap.key !== liveRemoteKey);
-    if (staleRemoteForLocal || staleLocalForRemote || staleRemoteForOtherRemote) {
-      // Stale `_agentConfig` was rebuilt (e.g. by `refreshSkills()`) after a transient init failure:
-      // drop the rebuilt stale agent without aborting queued recovery so `!this._agent` re-runs init
-      // for the live provider cleanly (Opus R53 P3-1, Codex R55 P2 & Codex R56 P1 #3).
+      tracksEndpointKey &&
+      !isLocalBound(self) &&
+      liveCfg?.provider !== LOCAL_ID &&
+      Boolean(snap.key && snap.key !== liveRemoteKey);
+    if (
+      staleRemoteForLocal ||
+      staleLocalForRemote ||
+      untrackedPreInstallRemote ||
+      staleRemoteForOtherRemote
+    ) {
+      // Stale or untracked pre-install `_agentConfig` was rebuilt: drop `_agent` without aborting
+      // queued recovery so `!this._agent` re-runs verified init cleanly (Opus R53 P3-1, Codex R55 P2,
+      // Codex R56 P1 #3, Codex R58 P1 #1 & P2 #4).
       self._agent = null;
       return;
     }
