@@ -13876,19 +13876,18 @@ test("Wave AH Round 28 regressions (real SettingRegistry 4.6.7 + Jupyternaut 0.2
         assert.equal(remoteChatCalls, 0, "0 remote chat calls allowed before recovery reload");
         assert.equal(remoteCompCalls, 0, "0 remote completion calls allowed before recovery reload");
 
-        // Codex R33 P3 + Opus R31 P3 #1: passing pre-save staleManagedPayload to _load MUST be skipped
-        // (would commit stale Remote if monotonic rollback guard were removed!).
-        let validateCalledForStale = false;
+        // Codex R33 P3 + Opus R31 P3 #1: passing pre-save staleManagedPayload to _load MUST NOT
+        // validate/commit stale Remote (managedRunToken + monotonic rollback guard forces fresh Local!).
+        const validatedRaws: string[] = [];
         const origValidate2 = reg._validate.bind(reg);
         reg._validate = async (data: unknown) => {
-          validateCalledForStale = true;
+          validatedRaws.push(String((data as { raw?: string })?.raw ?? ""));
           return origValidate2(data);
         };
         await reg._load(staleManagedPayload);
-        assert.equal(
-          validateCalledForStale,
-          false,
-          "monotonic rollback guard must prevent pre-save managed payload from committing after concurrent save",
+        assert.ok(
+          validatedRaws.every((r) => r === localRaw),
+          "pre-save managed payload must never commit stale Remote after concurrent Local save",
         );
         reg._validate = origValidate2;
 
@@ -14024,8 +14023,9 @@ test("Wave AH Round 28 regressions (real SettingRegistry 4.6.7 + Jupyternaut 0.2
       }
 
       // Part C (Codex R33 P3 — failProbeClosed() ALONE, NO superseded Local probe):
-      // Start Remote with non-routing toolsEnabled mismatch (locks released), commit Local via reg2,
-      // then run a SINGLE probe that rejects or returns invalid JSON5 -> MUST fail closed (0 remote calls).
+      // Start Remote with non-routing toolsEnabled mismatch (so startup probe releases locks while
+      // leaving the snapshot unverified), then run a SINGLE probe that rejects or returns invalid
+      // JSON5 -> MUST reacquire fail-closed chat & completion locks.
       for (const failureKind of ["reject", "invalid-raw"] as const) {
         const startupDone = createDeferred();
         const failProbeDone = createDeferred();
@@ -14196,6 +14196,448 @@ test("Wave AH Round 28 regressions (real SettingRegistry 4.6.7 + Jupyternaut 0.2
         );
         reload5Release.resolve();
         await checkpointP;
+      }
+    },
+  );
+
+  await t.test(
+    "Round 35 Codex P0 #1/#2/#3 & Opus P2: equality-seq save+validation rollback, pre-install bound reload during managed reload, concurrent Local save during successful validation, and pending-_ready gap probe + external Local write",
+    { timeout: 10_000 },
+    async () => {
+      const makeLocalAndRemoteProvReg = (counters: { chat: number; comp: number }) => {
+        const providersMap = new Map<string, { id: string; name: string; models: string[] }>([
+          ["openai", { id: "openai", name: "OpenAI", models: ["gpt-4"] }],
+          [BROWSER_LOCAL_PROVIDER_ID, { id: BROWSER_LOCAL_PROVIDER_ID, name: "Neurodesk Local", models: [qwenId] }],
+        ]);
+        const provReg: GuardableProviderRegistryLike & {
+          providers: Map<string, { id: string; name: string; models: string[] }>;
+          getProviderInfo: (id: string) => { id: string; name: string; models: string[] } | undefined;
+        } = {
+          providers: providersMap,
+          getProviderInfo: (id: string) => providersMap.get(id),
+          createChatModel: (id: string) => ({
+            specificationVersion: "v3",
+            provider: id,
+            modelId: id === BROWSER_LOCAL_PROVIDER_ID ? qwenId : "gpt-4",
+            supportedUrls: {},
+            doGenerate: async () => {
+              if (id !== BROWSER_LOCAL_PROVIDER_ID) counters.chat += 1;
+              return { content: [{ type: "text", text: "ok" }], finishReason: "stop", usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 }, warnings: [] };
+            },
+            doStream: async () => {
+              if (id !== BROWSER_LOCAL_PROVIDER_ID) counters.chat += 1;
+              return { stream: new ReadableStream({ start(c) { c.close(); } }) };
+            },
+          }),
+          createCompletionModel: (id: string) => ({
+            specificationVersion: "v3",
+            provider: id,
+            modelId: id === BROWSER_LOCAL_PROVIDER_ID ? qwenId : "gpt-4",
+            supportedUrls: {},
+            doGenerate: async () => {
+              if (id !== BROWSER_LOCAL_PROVIDER_ID) counters.comp += 1;
+              return { content: [{ type: "text", text: "ok()" }], finishReason: "stop", usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 }, warnings: [] };
+            },
+          }),
+        };
+        return provReg;
+      };
+
+      const remoteRaw = JSON.stringify(
+        {
+          providers: [
+            { id: "R", name: "Remote", provider: "openai", model: "gpt-4" },
+            { id: "L", name: "Local", provider: BROWSER_LOCAL_PROVIDER_ID, model: qwenId },
+          ],
+          defaultProvider: "R",
+          useSameProviderForChatAndCompleter: true,
+        },
+        null,
+        2,
+      );
+      const localRaw = JSON.stringify(
+        {
+          providers: [
+            { id: "R", name: "Remote", provider: "openai", model: "gpt-4" },
+            { id: "L", name: "Local", provider: BROWSER_LOCAL_PROVIDER_ID, model: qwenId },
+          ],
+          defaultProvider: "L",
+          useSameProviderForChatAndCompleter: true,
+        },
+        null,
+        2,
+      );
+
+      // Part A (Codex R34 P0 #1): connector.save(Local) with NO intervening fetch during real invalid JSON5 validation
+      // + delayed pre-install reload -> 0 remote chat & 0 remote completion calls.
+      {
+        const startupDone = createDeferred();
+        const delayedPreFetchPaused = createDeferred();
+        const delayedPreFetchRelease = createDeferred();
+        const validatePaused = createDeferred();
+        const validateRelease = createDeferred();
+        let durableRaw = remoteRaw;
+        let fetchSeq = 0;
+        const connector = {
+          async fetch(id: string) {
+            if (id !== PLUGIN_ID) return undefined;
+            fetchSeq += 1;
+            if (fetchSeq === 2) queueMicrotask(() => startupDone.resolve());
+            if (fetchSeq === 3) {
+              // Managed reload fetches invalid JSON5 so real SettingRegistry._validate fails.
+              return { id: PLUGIN_ID, raw: "{invalid json5", schema, version: "0.22.0", data: { composite: {}, user: {} } };
+            }
+            if (fetchSeq === 4) {
+              // Pre-install bound reload captures stale Remote during managed reload and pauses.
+              delayedPreFetchPaused.resolve();
+              await delayedPreFetchRelease.promise;
+              return { id: PLUGIN_ID, raw: remoteRaw, schema, version: "0.22.0", data: { composite: {}, user: {} } };
+            }
+            return { id: PLUGIN_ID, raw: durableRaw, schema, version: "0.22.0", data: { composite: {}, user: {} } };
+          },
+          async list() {
+            return {
+              ids: [PLUGIN_ID],
+              values: [{ id: PLUGIN_ID, raw: durableRaw, schema, version: "0.22.0", data: { composite: {}, user: {} } }],
+            };
+          },
+          async save(id: string, raw: string) {
+            if (id === PLUGIN_ID) durableRaw = raw;
+          },
+          async remove() {},
+        };
+        const reg = new SettingRegistryCtor({ connector }) as unknown as {
+          _validate: (data: unknown) => Promise<void>;
+          connector: { save: (id: string, raw: string) => Promise<void> };
+          reload: (id: string) => Promise<unknown>;
+        };
+        const sm = new AISettingsModelCtor({ settingRegistry: reg });
+        for (let i = 0; i < 200 && !sm._settings; i++) {
+          await new Promise((r) => setTimeout(r, 2));
+        }
+        const preInstallReload = reg.reload.bind(reg);
+        const counters = { chat: 0, comp: 0 };
+        const provReg = makeLocalAndRemoteProvReg(counters);
+        const toolReg = { tools: {}, namedTools: {}, getTools: () => ({}) };
+        const factory = new AgentManagerFactoryCtor({ settingsModel: sm, providerRegistry: provReg, toolRegistry: toolReg });
+        const mgr = factory.createAgent({ settingsModel: sm, providerRegistry: provReg, toolRegistry: toolReg });
+        const completer = new AICompletionProviderCtor({ settingsModel: sm, providerRegistry: provReg });
+        for (let i = 0; i < 6 && !completer._model; i++) await Promise.resolve();
+        const runtime: LocalAiActivationRuntime = { getLiveManagers: () => factory._agentManagers };
+        installZeroEgressFactoryGuard(factory as never, { getLocalTool: () => undefined });
+        const compGuard = installZeroEgressCompletionManagerGuard({ inlineProviders: [completer] }, sm, () => false);
+        installZeroEgressProviderRegistryGuard(provReg, sm, () => false, runtime);
+        await startupDone.promise;
+        for (let i = 0; i < 6; i++) await Promise.resolve();
+
+        const origValidate = reg._validate.bind(reg);
+        let pauseOnce = true;
+        reg._validate = async (data: unknown) => {
+          if (pauseOnce) {
+            pauseOnce = false;
+            validatePaused.resolve();
+            await validateRelease.promise;
+          }
+          return origValidate(data);
+        };
+        const badReloadP = reg.reload(PLUGIN_ID);
+        await validatePaused.promise;
+        // Start pre-install bound reload (fetch #4, paused on stale Remote) and commit Local directly
+        // with NO intervening fetch after #4!
+        const delayedReloadP = preInstallReload(PLUGIN_ID);
+        await delayedPreFetchPaused.promise;
+        await reg.connector.save(PLUGIN_ID, localRaw);
+        validateRelease.resolve();
+        await assert.rejects(() => badReloadP);
+        // Right after validation rejection: existing Remote manager & completer MUST both be locked!
+        await mgr.generateResponse("after-reject").catch(() => {});
+        await completer.fetch({ text: "x = ", offset: 4 }, { widget: {} });
+        assert.equal(counters.chat, 0, "Part A (after reject): 0 remote chat calls");
+        assert.equal(counters.comp, 0, "Part A (after reject): 0 remote completion calls");
+
+        delayedPreFetchRelease.resolve();
+        await delayedReloadP;
+        for (let i = 0; i < 6; i++) await Promise.resolve();
+
+        assert.equal(sm.config?.defaultProvider, "L", "delayed pre-install reload must converge to durable Local");
+        const freshMgr = factory.createAgent({ settingsModel: sm, providerRegistry: provReg, toolRegistry: toolReg });
+        await freshMgr.generateResponse("test").catch(() => {});
+        await completer.fetch({ text: "x = ", offset: 4 }, { widget: {} });
+        assert.equal(counters.chat, 0, "Part A: 0 remote chat calls");
+        assert.equal(counters.comp, 0, "Part A: 0 remote completion calls");
+        compGuard.dispose();
+      }
+
+      // Part B (Codex R34 P0 #2): pre-install bound reload invoked during a managed reload MUST NOT
+      // overwrite an applied Local reload OR release locks after a failed reload (both variants).
+      for (const variant of ["after-local-reload", "after-failed-reload"] as const) {
+        let sharedDurableRaw = remoteRaw;
+        const startupDone = createDeferred();
+        const managedFetchPaused = createDeferred();
+        const managedFetchRelease = createDeferred();
+        const preBoundPaused = createDeferred();
+        const preBoundRelease = createDeferred();
+        let fetchCount1 = 0;
+        const makeSharedConnector = (isFirst: boolean) => ({
+          async fetch(id: string) {
+            if (id !== PLUGIN_ID) return undefined;
+            if (isFirst) {
+              fetchCount1 += 1;
+              if (fetchCount1 === 2) queueMicrotask(() => startupDone.resolve());
+              if (fetchCount1 === 3) {
+                managedFetchPaused.resolve();
+                await managedFetchRelease.promise;
+                if (variant === "after-failed-reload") {
+                  throw new Error("managed reload failed");
+                }
+                return { id: PLUGIN_ID, raw: sharedDurableRaw, schema, version: "0.22.0", data: { composite: {}, user: {} } };
+              }
+              if (fetchCount1 === 4) {
+                const stale = remoteRaw;
+                preBoundPaused.resolve();
+                await preBoundRelease.promise;
+                return { id: PLUGIN_ID, raw: stale, schema, version: "0.22.0", data: { composite: {}, user: {} } };
+              }
+            }
+            return { id: PLUGIN_ID, raw: sharedDurableRaw, schema, version: "0.22.0", data: { composite: {}, user: {} } };
+          },
+          async list() {
+            return {
+              ids: [PLUGIN_ID],
+              values: [{ id: PLUGIN_ID, raw: sharedDurableRaw, schema, version: "0.22.0", data: { composite: {}, user: {} } }],
+            };
+          },
+          async save(id: string, raw: string) {
+            if (id === PLUGIN_ID) sharedDurableRaw = raw;
+          },
+          async remove() {},
+        });
+        const reg1 = new SettingRegistryCtor({ connector: makeSharedConnector(true) });
+        const reg2 = new SettingRegistryCtor({ connector: makeSharedConnector(false) });
+        const sm1 = new AISettingsModelCtor({ settingRegistry: reg1 });
+        const sm2 = new AISettingsModelCtor({ settingRegistry: reg2 });
+        for (let i = 0; i < 200 && (!sm1._settings || !sm2._settings); i++) {
+          await new Promise((r) => setTimeout(r, 2));
+        }
+        const preBoundReload = reg1.reload.bind(reg1);
+        const counters = { chat: 0, comp: 0 };
+        const provReg = makeLocalAndRemoteProvReg(counters);
+        const toolReg = { tools: {}, namedTools: {}, getTools: () => ({}) };
+        const factory = new AgentManagerFactoryCtor({ settingsModel: sm1, providerRegistry: provReg, toolRegistry: toolReg });
+        const mgr = factory.createAgent({ settingsModel: sm1, providerRegistry: provReg, toolRegistry: toolReg });
+        const completer = new AICompletionProviderCtor({ settingsModel: sm1, providerRegistry: provReg });
+        for (let i = 0; i < 6 && !completer._model; i++) await Promise.resolve();
+        const runtime: LocalAiActivationRuntime = { getLiveManagers: () => factory._agentManagers };
+        installZeroEgressFactoryGuard(factory as never, { getLocalTool: () => undefined });
+        const compGuard = installZeroEgressCompletionManagerGuard({ inlineProviders: [completer] }, sm1, () => false);
+        installZeroEgressProviderRegistryGuard(provReg, sm1, () => false, runtime);
+        await startupDone.promise;
+        for (let i = 0; i < 6; i++) await Promise.resolve();
+
+        const managedP = reg1.reload(PLUGIN_ID);
+        await managedFetchPaused.promise;
+        const preBoundP = preBoundReload(PLUGIN_ID);
+        await preBoundPaused.promise;
+        await reg2.set(PLUGIN_ID, "defaultProvider", "L");
+        managedFetchRelease.resolve();
+        if (variant === "after-failed-reload") {
+          await assert.rejects(() => managedP, /managed reload failed/);
+        } else {
+          await managedP;
+          assert.equal(sm1.config?.defaultProvider, "L");
+        }
+        preBoundRelease.resolve();
+        await preBoundP;
+        for (let i = 0; i < 6; i++) await Promise.resolve();
+
+        assert.equal(sm1.config?.defaultProvider, "L", `${variant}: must converge to Local`);
+        const freshMgr = factory.createAgent({ settingsModel: sm1, providerRegistry: provReg, toolRegistry: toolReg });
+        await freshMgr.generateResponse("test").catch(() => {});
+        await completer.fetch({ text: "x = ", offset: 4 }, { widget: {} });
+        assert.equal(counters.chat, 0, `${variant}: 0 remote chat calls`);
+        assert.equal(counters.comp, 0, `${variant}: 0 remote completion calls`);
+        compGuard.dispose();
+      }
+
+      // Part C (Codex R34 P0 #3): concurrent connector.save(Local) DURING paused _validate that SUCCEEDS
+      // -> 0 remote chat & completion calls BOTH during paused validation AND after successful completion.
+      {
+        const startupDone = createDeferred();
+        const validatePaused = createDeferred();
+        const validateRelease = createDeferred();
+        let durableRaw = remoteRaw;
+        let fetchSeq = 0;
+        const connector = {
+          async fetch(id: string) {
+            if (id !== PLUGIN_ID) return undefined;
+            fetchSeq += 1;
+            if (fetchSeq === 2) queueMicrotask(() => startupDone.resolve());
+            return { id: PLUGIN_ID, raw: durableRaw, schema, version: "0.22.0", data: { composite: {}, user: {} } };
+          },
+          async list() {
+            return {
+              ids: [PLUGIN_ID],
+              values: [{ id: PLUGIN_ID, raw: durableRaw, schema, version: "0.22.0", data: { composite: {}, user: {} } }],
+            };
+          },
+          async save(id: string, raw: string) {
+            if (id === PLUGIN_ID) durableRaw = raw;
+          },
+          async remove() {},
+        };
+        const reg = new SettingRegistryCtor({ connector }) as unknown as {
+          _validate: (data: unknown) => Promise<void>;
+          connector: { save: (id: string, raw: string) => Promise<void> };
+          reload: (id: string) => Promise<unknown>;
+        };
+        const sm = new AISettingsModelCtor({ settingRegistry: reg });
+        for (let i = 0; i < 200 && !sm._settings; i++) {
+          await new Promise((r) => setTimeout(r, 2));
+        }
+        const counters = { chat: 0, comp: 0 };
+        const provReg = makeLocalAndRemoteProvReg(counters);
+        const toolReg = { tools: {}, namedTools: {}, getTools: () => ({}) };
+        const factory = new AgentManagerFactoryCtor({ settingsModel: sm, providerRegistry: provReg, toolRegistry: toolReg });
+        const mgr = factory.createAgent({ settingsModel: sm, providerRegistry: provReg, toolRegistry: toolReg });
+        const completer = new AICompletionProviderCtor({ settingsModel: sm, providerRegistry: provReg });
+        for (let i = 0; i < 6 && !completer._model; i++) await Promise.resolve();
+        const runtime: LocalAiActivationRuntime = { getLiveManagers: () => factory._agentManagers };
+        installZeroEgressFactoryGuard(factory as never, { getLocalTool: () => undefined });
+        const compGuard = installZeroEgressCompletionManagerGuard({ inlineProviders: [completer] }, sm, () => false);
+        installZeroEgressProviderRegistryGuard(provReg, sm, () => false, runtime);
+        await startupDone.promise;
+        for (let i = 0; i < 6; i++) await Promise.resolve();
+
+        const origValidate = reg._validate.bind(reg);
+        let pauseOnce = true;
+        reg._validate = async (data: unknown) => {
+          if (pauseOnce) {
+            pauseOnce = false;
+            validatePaused.resolve();
+            await validateRelease.promise;
+          }
+          return origValidate(data);
+        };
+        const reloadP = reg.reload(PLUGIN_ID);
+        await validatePaused.promise;
+        await reg.connector.save(PLUGIN_ID, localRaw);
+        // Check DURING paused validation: must already block remote dispatch!
+        await mgr.generateResponse("during-validate").catch(() => {});
+        await completer.fetch({ text: "x = ", offset: 4 }, { widget: {} });
+        assert.equal(counters.chat, 0, "Part C (during paused validation): 0 remote chat calls");
+        assert.equal(counters.comp, 0, "Part C (during paused validation): 0 remote completion calls");
+
+        validateRelease.resolve();
+        await reloadP;
+        for (let i = 0; i < 6; i++) await Promise.resolve();
+        // Check AFTER reload completes: must have retried fresh and converged to Local!
+        assert.equal(sm.config?.defaultProvider, "L", "Part C: reload must retry fresh and converge to Local");
+        const freshMgr = factory.createAgent({ settingsModel: sm, providerRegistry: provReg, toolRegistry: toolReg });
+        await freshMgr.generateResponse("after-validate").catch(() => {});
+        await completer.fetch({ text: "x = ", offset: 4 }, { widget: {} });
+        assert.equal(counters.chat, 0, "Part C (after completion): 0 remote chat calls");
+        assert.equal(counters.comp, 0, "Part C (after completion): 0 remote completion calls");
+        compGuard.dispose();
+      }
+
+      // Part D (Opus R34 P2): pending _ready + gap probe promoting Remote + external Local write + reload validation failure -> 0 remote chat & completion calls.
+      {
+        const startupPaused = createDeferred();
+        const startupRelease = createDeferred();
+        const readyGate = createDeferred();
+        const gapProbeDone = createDeferred();
+        let durableRaw = remoteRaw;
+        let fetchSeq = 0;
+        const connector = {
+          async fetch(id: string) {
+            if (id !== PLUGIN_ID) return undefined;
+            fetchSeq += 1;
+            if (fetchSeq === 1) {
+              return { id: PLUGIN_ID, raw: remoteRaw, schema, version: "0.22.0", data: { composite: {}, user: {} } };
+            }
+            if (fetchSeq === 2) {
+              startupPaused.resolve();
+              await startupRelease.promise;
+              return { id: PLUGIN_ID, raw: remoteRaw, schema, version: "0.22.0", data: { composite: {}, user: {} } };
+            }
+            if (fetchSeq === 3) {
+              queueMicrotask(() => gapProbeDone.resolve());
+              return { id: PLUGIN_ID, raw: remoteRaw, schema, version: "0.22.0", data: { composite: {}, user: {} } };
+            }
+            // Fetch #4 (the checkpoint reload's actual read after _ready resolves) returns invalid JSON5 after external Local write!
+            return { id: PLUGIN_ID, raw: "{broken json5", schema, version: "0.22.0", data: { composite: {}, user: {} } };
+          },
+          async list() {
+            return {
+              ids: [PLUGIN_ID],
+              values: [{ id: PLUGIN_ID, raw: durableRaw, schema, version: "0.22.0", data: { composite: {}, user: {} } }],
+            };
+          },
+          async save(id: string, raw: string) {
+            if (id === PLUGIN_ID) durableRaw = raw;
+          },
+          async remove() {},
+        };
+        const reg = new SettingRegistryCtor({ connector }) as unknown as {
+          _ready: Promise<void>;
+          _transform: (phase: string, plugin: unknown) => Promise<unknown>;
+          load: (id: string, force?: boolean) => Promise<unknown>;
+          reload: (id: string) => Promise<unknown>;
+        };
+        const sm = new AISettingsModelCtor({ settingRegistry: reg });
+        for (let i = 0; i < 200 && !sm._settings; i++) {
+          await new Promise((r) => setTimeout(r, 2));
+        }
+        const counters = { chat: 0, comp: 0 };
+        const provReg = makeLocalAndRemoteProvReg(counters);
+        const toolReg = { tools: {}, namedTools: {}, getTools: () => ({}) };
+        const factory = new AgentManagerFactoryCtor({ settingsModel: sm, providerRegistry: provReg, toolRegistry: toolReg });
+        const mgr = factory.createAgent({ settingsModel: sm, providerRegistry: provReg, toolRegistry: toolReg });
+        const completer = new AICompletionProviderCtor({ settingsModel: sm, providerRegistry: provReg });
+        for (let i = 0; i < 6 && !completer._model; i++) await Promise.resolve();
+        const runtime: LocalAiActivationRuntime = { getLiveManagers: () => factory._agentManagers };
+        installZeroEgressFactoryGuard(factory as never, { getLocalTool: () => undefined });
+        const compGuard = installZeroEgressCompletionManagerGuard({ inlineProviders: [completer] }, sm, () => false);
+        installZeroEgressProviderRegistryGuard(provReg, sm, () => false, runtime);
+        await startupPaused.promise;
+
+        // Start a force-transform `load(id, true)` BEFORE holding `_ready` pending, pause it in `_transform`,
+        // start checkpoint reload (waiting on `_ready`), then release `load(id, true)` so its gap probe #3 runs!
+        const ftPaused = createDeferred();
+        const ftRelease = createDeferred();
+        const origTransform = reg._transform.bind(reg);
+        let pauseFtOnce = true;
+        reg._transform = async (phase: string, plugin: unknown) => {
+          if (pauseFtOnce) {
+            pauseFtOnce = false;
+            ftPaused.resolve();
+            await ftRelease.promise;
+          }
+          return origTransform(phase, plugin);
+        };
+        const ftP = reg.load(PLUGIN_ID, true);
+        await ftPaused.promise;
+
+        reg._ready = readyGate.promise;
+        const checkpointP = syncActiveLocalModelToSettings(sm, qwenId);
+        for (let i = 0; i < 4; i++) await Promise.resolve();
+        ftRelease.resolve();
+        await ftP;
+        await gapProbeDone.promise;
+        for (let i = 0; i < 6; i++) await Promise.resolve();
+        // External tab writes Local directly to shared storage (not through this tab's connector.save).
+        durableRaw = localRaw;
+        // Release _ready -> checkpoint reload fetches #4 (higher seq than gap probe #3) and fails validation!
+        readyGate.resolve();
+        await assert.rejects(() => checkpointP, /Failed to reload/);
+        startupRelease.resolve();
+        for (let i = 0; i < 6; i++) await Promise.resolve();
+
+        await mgr.generateResponse("after-gap-failure").catch(() => {});
+        await completer.fetch({ text: "x = ", offset: 4 }, { widget: {} });
+        assert.equal(counters.chat, 0, "Part D: 0 remote chat calls after pending-_ready reload validation failure");
+        assert.equal(counters.comp, 0, "Part D: 0 remote completion calls after pending-_ready reload validation failure");
+        compGuard.dispose();
       }
     },
   );
