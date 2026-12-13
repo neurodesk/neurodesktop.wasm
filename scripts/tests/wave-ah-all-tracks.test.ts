@@ -16037,6 +16037,279 @@ test("Wave AH Round 28 regressions (real SettingRegistry 4.6.7 + Jupyternaut 0.2
         assert.equal(fx.counters.comp, 0, `${label}: 0 remote completion calls`);
         fx.dispose();
       }
+
+      // R39-A (Codex R38 P0-1): identical external connector.save(settings.raw) started before
+      // SettingRegistry._save executes MUST NOT steal managed-save ownership!
+      {
+        const delayedExtStarted = createDeferred();
+        const delayedExtRelease = createDeferred();
+        let interceptFirstSave = true;
+        const fx = await createRealFixture({
+          onSave: async (_n, raw, writeDurable) => {
+            if (interceptFirstSave) {
+              interceptFirstSave = false;
+              delayedExtStarted.resolve();
+              await delayedExtRelease.promise;
+            }
+            writeDurable(raw);
+          },
+        });
+
+        // Start managed Remote -> Local switch; yield until settings.raw contains defaultProvider === "L"
+        // (before _save's queued connector.save executes), then fire an external save with identical raw!
+        const switchToLocalP = fx.reg.set(PLUGIN_ID, "defaultProvider", "L");
+        let rawWithLocal = "";
+        for (let i = 0; i < 10; i++) {
+          await Promise.resolve();
+          const cur = (fx.sm._settings as { plugin?: { raw?: string } })?.plugin?.raw ?? "";
+          if (/"defaultProvider"\s*:\s*"L"/.test(cur)) {
+            rawWithLocal = cur;
+            break;
+          }
+        }
+        assert.ok(rawWithLocal.length > 0, "R39-A setup: settings.raw updated to defaultProvider=L before _save");
+        const extIdenticalP = fx.reg.connector.save(PLUGIN_ID, rawWithLocal);
+        await delayedExtStarted.promise;
+
+        // Managed Remote -> Local completes (or aborts due to overlapping external save);
+        // either way, once we release extIdenticalP after a Remote switch, Local MUST win!
+        await switchToLocalP.catch(() => {});
+        await fx.reg.set(PLUGIN_ID, "defaultProvider", "R").catch(() => {});
+        delayedExtRelease.resolve();
+        await extIdenticalP;
+        for (let i = 0; i < 200 && fx.sm.config?.defaultProvider !== "L"; i++) {
+          await new Promise((r) => setTimeout(r, 5));
+        }
+        for (let i = 0; i < 8; i++) await Promise.resolve();
+
+        assert.equal(fx.sm.config?.defaultProvider, "L", "R39-A: identical external Local save must not be misclassified as managed");
+        const freshMgr = fx.factory.createAgent({ settingsModel: fx.sm, providerRegistry: fx.provReg, toolRegistry: fx.toolReg });
+        await freshMgr.generateResponse("after-r39a").catch(() => {});
+        await fx.completer.fetch({ text: "x = ", offset: 4 }, { widget: {} });
+        assert.equal(fx.counters.chat, 0, "R39-A: 0 remote chat calls");
+        assert.equal(fx.counters.comp, 0, "R39-A: 0 remote completion calls");
+        fx.dispose();
+      }
+
+      // R39-B (Codex R38 P0-2 + Opus R38 cosmetic P3): implicit manager created inside superseded
+      // Remote pluginChanged during automatic recovery MUST reconcile back to Local & emit activeProviderChanged,
+      // while genuine explicit overrides are preserved!
+      {
+        const valPaused = createDeferred();
+        const valRelease = createDeferred();
+        const fx = await createRealFixture({ initialRaw: localRaw });
+        const origValidate = fx.reg._validate.bind(fx.reg);
+        let pauseRemoteVal = true;
+        fx.reg._validate = async (data: unknown) => {
+          const rawStr = (data as { raw?: string })?.raw ?? "";
+          if (pauseRemoteVal && rawStr.includes('"defaultProvider":"R"')) {
+            pauseRemoteVal = false;
+            const res = await origValidate(data);
+            valPaused.resolve();
+            await valRelease.promise;
+            return res;
+          }
+          return origValidate(data);
+        };
+
+        type SupersededMgr = {
+          _activeProvider: string;
+          readonly activeProvider: string;
+          activeProviderChanged?: { connect: (fn: (_s: unknown, v: string) => void) => void };
+          generateResponse: (msg: string) => Promise<void>;
+        };
+        let mSuperseded: SupersededMgr | undefined;
+        let mExplicitSuperseded: { _activeProvider: string } | undefined;
+        const providerChangeEvents: string[] = [];
+        fx.reg.pluginChanged.connect((_sender: unknown, changedId: string) => {
+          if (changedId === PLUGIN_ID && !mSuperseded && fx.sm.config?.defaultProvider === "R") {
+            const created = fx.factory.createAgent({
+              settingsModel: fx.sm,
+              providerRegistry: fx.provReg,
+              toolRegistry: fx.toolReg,
+            }) as unknown as SupersededMgr;
+            mSuperseded = created;
+            created.activeProviderChanged?.connect((_s: unknown, v: string) => {
+              providerChangeEvents.push(v);
+            });
+            mExplicitSuperseded = fx.factory.createAgent({
+              settingsModel: fx.sm,
+              providerRegistry: fx.provReg,
+              toolRegistry: fx.toolReg,
+              activeProvider: "R",
+            } as never) as unknown as { _activeProvider: string };
+          }
+        });
+
+        // External Remote save triggers automatic recovery; while Remote is in _validate,
+        // a second external Local save supersedes it!
+        await fx.reg.connector.save(PLUGIN_ID, remoteRaw);
+        await valPaused.promise;
+        await fx.reg.connector.save(PLUGIN_ID, localRaw);
+        valRelease.resolve();
+
+        for (
+          let i = 0;
+          i < 200 &&
+          (!mSuperseded ||
+            fx.sm.config?.defaultProvider !== "L" ||
+            mSuperseded._activeProvider !== "");
+          i++
+        ) {
+          await new Promise((r) => setTimeout(r, 5));
+        }
+        for (let i = 0; i < 10; i++) await Promise.resolve();
+
+        assert.ok(mSuperseded, "R39-B: superseded pluginChanged must have created implicit manager");
+        assert.equal(fx.sm.config?.defaultProvider, "L", "R39-B: converged to durable Local");
+        assert.equal(mSuperseded._activeProvider, "", "R39-B: superseded implicit manager cleared to inherit Local");
+        assert.equal(mSuperseded.activeProvider, "L", "R39-B: superseded implicit manager resolves to Local");
+        assert.ok(providerChangeEvents.includes("L"), "R39-B: activeProviderChanged emitted with Local");
+        assert.equal(mExplicitSuperseded?._activeProvider, "R", "R39-B: genuine explicit override preserved");
+        await mSuperseded.generateResponse("after-r39b").catch(() => {});
+        await fx.completer.fetch({ text: "x = ", offset: 4 }, { widget: {} });
+        assert.equal(fx.counters.chat, 0, "R39-B: 0 remote chat calls");
+        assert.equal(fx.counters.comp, 0, "R39-B: 0 remote completion calls");
+        fx.dispose();
+      }
+
+      // R39-C (Codex R38 P1-1): external Local save started 2 microtasks AFTER reg.set("toolsEnabled", false)
+      // (before SettingRegistry's queued connector.save executes) MUST abort managed write BEFORE touching storage!
+      {
+        const extSaveStarted = createDeferred();
+        const extSaveRelease = createDeferred();
+        let pauseFirstSave = true;
+        const fx = await createRealFixture({
+          onSave: async (_n, raw, writeDurable) => {
+            writeDurable(raw);
+            if (pauseFirstSave) {
+              pauseFirstSave = false;
+              extSaveStarted.resolve();
+              await extSaveRelease.promise;
+            }
+          },
+        });
+
+        const setP = fx.reg.set(PLUGIN_ID, "toolsEnabled", false);
+        await Promise.resolve();
+        await Promise.resolve();
+        const extLocalP = fx.reg.connector.save(PLUGIN_ID, localRaw);
+        await extSaveStarted.promise;
+
+        await assert.rejects(
+          () => setP,
+          /external storage save overlapped|external storage save is in flight/i,
+          "R39-C: managed write must abort before overwriting persisted Local",
+        );
+        assert.equal(fx.getDurableRaw(), localRaw, "R39-C: persisted Local in storage MUST NOT be overwritten");
+
+        await fx.mgr.generateResponse("during-r39c").catch(() => {});
+        await fx.completer.fetch({ text: "x = ", offset: 4 }, { widget: {} });
+        assert.equal(fx.counters.chat, 0, "R39-C: 0 remote chat calls while external Local pending");
+        assert.equal(fx.counters.comp, 0, "R39-C: 0 remote completion calls while external Local pending");
+
+        extSaveRelease.resolve();
+        await extLocalP;
+        for (let i = 0; i < 200 && fx.sm.config?.defaultProvider !== "L"; i++) {
+          await new Promise((r) => setTimeout(r, 5));
+        }
+        assert.equal(fx.sm.config?.defaultProvider, "L", "R39-C: automatic recovery converges to Local");
+        fx.dispose();
+      }
+
+      // R39-D (Codex R38 P1-2 + Opus R38 P3): external save settling inside managed write's pluginChanged
+      // MUST retain pending recovery and run automatically once managed write drains (both Local and Remote-only)!
+      {
+        // Local variant
+        const fxL = await createRealFixture();
+        let extLocalP: Promise<void> | undefined;
+        let fired = false;
+        fxL.reg.pluginChanged.connect((_sender: unknown, changedId: string) => {
+          if (changedId === PLUGIN_ID && !fired) {
+            fired = true;
+            extLocalP = fxL.reg.connector.save(PLUGIN_ID, localRaw);
+          }
+        });
+        await fxL.reg.set(PLUGIN_ID, "toolsEnabled", false);
+        await extLocalP;
+        for (let i = 0; i < 200 && fxL.sm.config?.defaultProvider !== "L"; i++) {
+          await new Promise((r) => setTimeout(r, 5));
+        }
+        assert.equal(fxL.sm.config?.defaultProvider, "L", "R39-D (Local): deferred recovery converges to Local");
+        const freshL = fxL.factory.createAgent({ settingsModel: fxL.sm, providerRegistry: fxL.provReg, toolRegistry: fxL.toolReg });
+        await freshL.generateResponse("after-r39d-local").catch(() => {});
+        await fxL.completer.fetch({ text: "x = ", offset: 4 }, { widget: {} });
+        assert.equal(fxL.counters.chat, 0, "R39-D (Local): 0 remote chat calls");
+        assert.equal(fxL.counters.comp, 0, "R39-D (Local): 0 remote completion calls");
+        fxL.dispose();
+
+        // Remote-only harmless variant (Opus R38 P3)
+        const remoteRaw2 = JSON.stringify({
+          providers,
+          defaultProvider: "R",
+          useSameProviderForChatAndCompleter: true,
+          toolsEnabled: false,
+          systemPrompt: "harmless-external-update",
+        });
+        const fxR = await createRealFixture();
+        let extRemoteP: Promise<void> | undefined;
+        let firedR = false;
+        fxR.reg.pluginChanged.connect((_sender: unknown, changedId: string) => {
+          if (changedId === PLUGIN_ID && !firedR) {
+            firedR = true;
+            extRemoteP = fxR.reg.connector.save(PLUGIN_ID, remoteRaw2);
+          }
+        });
+        await fxR.reg.set(PLUGIN_ID, "toolsEnabled", false);
+        await extRemoteP;
+        const readSysPrompt = () =>
+          (fxR.sm.config as Record<string, unknown> | undefined)?.systemPrompt;
+        for (let i = 0; i < 200 && readSysPrompt() !== "harmless-external-update"; i++) {
+          await new Promise((r) => setTimeout(r, 5));
+        }
+        for (let i = 0; i < 10; i++) await Promise.resolve();
+        assert.equal(readSysPrompt(), "harmless-external-update", "R39-D (Remote): deferred recovery applies harmless external Remote save");
+        await fxR.mgr.generateResponse("after-r39d-remote");
+        await fxR.completer.fetch({ text: "x = ", offset: 4 }, { widget: {} });
+        assert.equal(fxR.counters.chat, 1, "R39-D (Remote): legitimate Remote chat unlocked after deferred recovery");
+        assert.equal(fxR.counters.comp, 1, "R39-D (Remote): legitimate Remote completion unlocked after deferred recovery");
+        fxR.dispose();
+      }
+
+      // R39-E (Codex R38 P2): delayed pluginChanged listener (3 and 10 microtasks) saving unchanged raw settings
+      // MUST use non-emitting read-only verification and NEVER enter an unbounded recovery loop!
+      for (const delayTicks of [3, 10]) {
+        let saveCount = 0;
+        let notifyCount = 0;
+        const fx = await createRealFixture({
+          onSave: (_n, raw, writeDurable) => {
+            saveCount += 1;
+            writeDurable(raw);
+            return Promise.resolve();
+          },
+        });
+        fx.reg.pluginChanged.connect((_sender: unknown, changedId: string) => {
+          if (changedId !== PLUGIN_ID) return;
+          notifyCount += 1;
+          if (notifyCount > 16) return; // safety cap in test
+          void (async () => {
+            for (let k = 0; k < delayTicks; k++) await Promise.resolve();
+            const curRaw = (fx.sm._settings as { plugin?: { raw?: string } })?.plugin?.raw ?? remoteRaw;
+            await fx.reg.connector.save(PLUGIN_ID, curRaw);
+          })();
+        });
+
+        await fx.reg.reload(PLUGIN_ID);
+        await new Promise((r) => setTimeout(r, 50));
+
+        assert.ok(saveCount <= 2, `R39-E (delay=${delayTicks}): expected <= 2 saves, got ${saveCount}`);
+        assert.ok(notifyCount <= 2, `R39-E (delay=${delayTicks}): expected <= 2 pluginChanged notifications, got ${notifyCount}`);
+        await fx.mgr.generateResponse("after-r39e");
+        await fx.completer.fetch({ text: "x = ", offset: 4 }, { widget: {} });
+        assert.equal(fx.counters.chat, 1, `R39-E (delay=${delayTicks}): Remote chat stays unlocked`);
+        assert.equal(fx.counters.comp, 1, `R39-E (delay=${delayTicks}): Remote completion stays unlocked`);
+        fx.dispose();
+      }
     },
   );
 });

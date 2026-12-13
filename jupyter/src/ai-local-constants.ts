@@ -1485,6 +1485,8 @@ interface ObservableRawSettings {
     remove?: (pluginId: string, key: string) => Promise<void>;
     upload?: (pluginId: string, raw: string) => Promise<void>;
     _load?: (data: { id?: string; raw?: string; data?: PluginDataSnapshot; schema?: Record<string, unknown> }) => Promise<void>;
+    _validate?: (plugin: unknown) => Promise<void>;
+    _validateData?: (plugin: { id?: string; raw?: string }) => void;
     _transform?: (phase: string, plugin: unknown) => Promise<unknown>;
     connector?: {
       fetch?: (pluginId: string) => Promise<unknown>;
@@ -1556,13 +1558,9 @@ interface PluginSettingsController {
   queue: Promise<void>;
   pendingWrites: number;
   pendingRoutingWrites: number;
-  pendingModelProvidersWrites: number;
-  writeEpoch: number;
-  providersDurableEpoch: number;
   defaultProviderWriteSeq: number;
   completerProviderWriteSeq: number;
   readonly unmanagedPendingSaves: Set<Promise<unknown>>;
-  readonly pendingDirectOps: PendingDirectOp[];
   readonly knownLocalProviderIds: Set<string>;
   readonly registeredRuntimes: Set<LocalAiActivationRuntime>;
   readonly pendingDefaultSwitches: Array<{
@@ -1579,15 +1577,9 @@ interface PluginSettingsController {
   uncertainLocalCompletionLock: boolean;
   startupProbePending: boolean;
   startupProbePromise: Promise<void> | undefined;
-  startupProbeResolve: (() => void) | undefined;
   latestSettingsModel: LocalModelSettingsModelLike;
   latestRawSettings: ObservableRawSettings | null | undefined;
-  lastSeenPluginData: PluginDataSnapshot | undefined;
-  lastSeenModelCompositeProviders: unknown;
-  lastDurableRaw: string | undefined;
   lastDurableProviders: LocalModelProviderConfigLike[];
-  lastModelMemoryProviders: LocalModelProviderConfigLike[];
-  modelDuplicateChain: ModelDuplicateRepairChain | undefined;
   unverifiedBaselineProviders: LocalModelProviderConfigLike[];
   unverifiedBaselineDefaultProvider: string | undefined;
   unverifiedBaselineCompleterProvider: string | undefined;
@@ -1595,8 +1587,6 @@ interface PluginSettingsController {
   lastDurableDefaultProvider: string | undefined;
   lastDurableCompleterProvider: string | undefined;
   lastDurableUseSameForCompleter: boolean | undefined;
-  readonly lastDurableModelsById: Map<string, string | undefined>;
-  readonly trackedObjectsById: Map<string, Set<LocalModelProviderConfigLike>>;
   syncFromImmutablePluginData: (model: LocalModelSettingsModelLike, force?: boolean) => boolean;
   enqueue: <T>(fn: () => Promise<T>) => Promise<T>;
   hasPendingWrites: () => boolean;
@@ -2322,10 +2312,14 @@ function ensurePluginSettingsController(
   let activeManagedLoadDepth = 0;
   let activeManagedSaveDepth = 0;
   let managedSaveConsumed = false;
+  let managedWriteStartExtEpoch = 0;
+  let hasWrappedValidateData = false;
+  let nextSaveIsManagedToken = false;
   let externalSaveActivityEpoch = 0;
   let activeExternalSaveDepth = 0;
   const activeExternalSaves = new Set<Promise<unknown>>();
   let externalSaveRecoveryScheduled = false;
+  let pendingExternalSaveRecovery = false;
   let lastManagedReloadExtEpoch = 0;
   let lastManagedReloadSaveEpoch = 0;
   let activeManagedRunToken = 0;
@@ -2426,19 +2420,27 @@ function ensurePluginSettingsController(
       typeof registry.connector.fetch === "function",
   );
   const initialUncertain = initialRawMismatch || canStartupProbe;
+  let writeEpoch = 0;
+  let providersDurableEpoch = 0;
+  let pendingModelProvidersWrites = 0;
+  const pendingDirectOps: PendingDirectOp[] = [];
+  let startupProbeResolve: (() => void) | undefined;
+  let lastSeenPluginData: PluginDataSnapshot | undefined = initialPluginData;
+  let lastSeenModelCompositeProviders: unknown = initialPluginData?.composite?.providers;
+  let lastDurableRaw: string | undefined;
+  let lastModelMemoryProviders: LocalModelProviderConfigLike[] = initialMemoryProviders;
+  let modelDuplicateChain: ModelDuplicateRepairChain | undefined;
+  const lastDurableModelsById = new Map<string, string | undefined>();
+  const trackedObjectsById = new Map<string, Set<LocalModelProviderConfigLike>>();
   const controller: PluginSettingsController = {
     hasObservableSet: wrapRegistry || wrapRaw,
     activeSessions: new Set<ObservedWriteSession>(),
     queue: Promise.resolve(),
     pendingWrites: 0,
     pendingRoutingWrites: 0,
-    pendingModelProvidersWrites: 0,
-    writeEpoch: 0,
-    providersDurableEpoch: 0,
     defaultProviderWriteSeq: 0,
     completerProviderWriteSeq: 0,
     unmanagedPendingSaves: new Set<Promise<unknown>>(),
-    pendingDirectOps: [],
     knownLocalProviderIds: initialKnownLocalIds,
     registeredRuntimes: new Set<LocalAiActivationRuntime>(),
     pendingDefaultSwitches: [],
@@ -2452,17 +2454,9 @@ function ensurePluginSettingsController(
     uncertainLocalCompletionLock: initialUncertain,
     startupProbePending: false,
     startupProbePromise: undefined,
-    startupProbeResolve: undefined,
     latestSettingsModel: settingsModel,
     latestRawSettings: rawSettings,
-    // Record any pre-existing unverified plugin.data object so `syncFromImmutablePluginData`
-    // only triggers on a brand-new `SettingRegistry._load()` result (or explicit `force`).
-    lastSeenPluginData: initialPluginData,
-    lastSeenModelCompositeProviders: initialPluginData?.composite?.providers,
-    lastDurableRaw: undefined,
     lastDurableProviders: [],
-    lastModelMemoryProviders: initialMemoryProviders,
-    modelDuplicateChain: undefined,
     unverifiedBaselineProviders: canReload ? initialMemoryProviders.map(cloneProviderEntry) : [],
     unverifiedBaselineDefaultProvider: canReload
       ? (typeof initialPluginData?.user?.defaultProvider === "string"
@@ -2482,8 +2476,6 @@ function ensurePluginSettingsController(
     lastDurableDefaultProvider: undefined,
     lastDurableCompleterProvider: undefined,
     lastDurableUseSameForCompleter: undefined,
-    lastDurableModelsById: new Map<string, string | undefined>(),
-    trackedObjectsById: new Map<string, Set<LocalModelProviderConfigLike>>(),
     syncFromImmutablePluginData: () => false,
     enqueue<T>(fn: () => Promise<T>): Promise<T> {
       const next = controller.queue.catch(() => {}).then(fn);
@@ -2544,6 +2536,13 @@ function ensurePluginSettingsController(
             if (typeof initFn === "function") {
               try {
                 void initFn.call(m).catch(() => {});
+              } catch {}
+            }
+            const apChanged = (m as { _activeProviderChanged?: { emit?: (v: string) => void } })
+              ._activeProviderChanged;
+            if (typeof apChanged?.emit === "function") {
+              try {
+                apChanged.emit((m as { activeProvider?: string }).activeProvider ?? "");
               } catch {}
             }
           } else {
@@ -2611,14 +2610,20 @@ function ensurePluginSettingsController(
     hasNoPendingSaves() &&
     externalSaveActivityEpoch === lastManagedReloadExtEpoch &&
     storageSaveCommitEpoch === lastManagedReloadSaveEpoch;
-  const trackStaleDefaultDuringRecovery = (): void => {
+  const trackStaleDefaultDuringRecovery = (extraTargetId?: unknown): void => {
+    const targets: string[] = [];
     const curDefault = controller.latestSettingsModel.config?.defaultProvider;
-    if (typeof curDefault !== "string" || curDefault.length === 0) return;
-    if (controller.pendingDefaultSwitches.some((sw) => sw.targetId === curDefault)) return;
-    controller.pendingDefaultSwitches.push({
-      targetId: curDefault,
-      preExistingManagers: snapshotLiveManagers(),
-    });
+    if (typeof curDefault === "string" && curDefault.length > 0) targets.push(curDefault);
+    if (typeof extraTargetId === "string" && extraTargetId.length > 0 && !targets.includes(extraTargetId)) {
+      targets.push(extraTargetId);
+    }
+    for (const targetId of targets) {
+      if (controller.pendingDefaultSwitches.some((sw) => sw.targetId === targetId)) continue;
+      controller.pendingDefaultSwitches.push({
+        targetId,
+        preExistingManagers: snapshotLiveManagers(),
+      });
+    }
   };
   const promoteReloadIfClean = (
     model: LocalModelSettingsModelLike,
@@ -2634,16 +2639,13 @@ function ensurePluginSettingsController(
     return false;
   };
   const scheduleExternalSaveRecovery = (): void => {
-    if (
-      externalSaveRecoveryScheduled ||
-      !canReload ||
-      !pluginId ||
-      !origReload ||
-      controller.pendingWrites > 0 ||
-      activeManagedLoadDepth > 0
-    ) {
+    if (!canReload || !pluginId || !origReload) return;
+    if (controller.pendingWrites > 0 || activeManagedLoadDepth > 0) {
+      pendingExternalSaveRecovery = true;
       return;
     }
+    if (externalSaveRecoveryScheduled) return;
+    pendingExternalSaveRecovery = false;
     externalSaveRecoveryScheduled = true;
     void (async () => {
       try {
@@ -2656,13 +2658,63 @@ function ensurePluginSettingsController(
       if (controller.syncedWithDurable || activeExternalSaveDepth > 0) return;
       await controller.enqueue(async () => {
         if (controller.syncedWithDurable || activeExternalSaveDepth > 0) return;
-        const epochBefore = controller.writeEpoch;
+        // Non-emitting read-only verification shortcut for unchanged external saves (breaks
+        // delayed `pluginChanged -> connector.save(unchangedRaw)` recovery loops — Codex R38 P2).
+        if (typeof origConnectorFetchBound === "function") {
+          const attemptExt = externalSaveActivityEpoch;
+          const attemptSave = storageSaveCommitEpoch;
+          const probeSeq = ++storageFetchSeq;
+          try {
+            const fetched = await origConnectorFetchBound(pluginId);
+            const fetchedRaw = (fetched as { raw?: unknown } | null | undefined)?.raw;
+            const curRs = getLatestRawSettings();
+            const curRaw = readRawText();
+            const curData = readPluginData(curRs);
+            const parsedFetched =
+              typeof fetchedRaw === "string" ? parseRawSettingsObject(curRs, fetchedRaw) : undefined;
+            const parsedCurRaw =
+              typeof curRaw === "string" ? parseRawSettingsObject(curRs, curRaw) : undefined;
+            const fetchedDef =
+              typeof parsedFetched?.defaultProvider === "string" ? parsedFetched.defaultProvider : "";
+            const modelDef = controller.latestSettingsModel.config?.defaultProvider ?? "";
+            if (
+              parsedFetched !== undefined &&
+              parsedCurRaw !== undefined &&
+              typeof fetchedRaw === "string" &&
+              typeof curRaw === "string" &&
+              (fetchedRaw === curRaw || deepJsonEqual(parsedFetched, parsedCurRaw)) &&
+              fetchedDef === modelDef &&
+              curData &&
+              !forceTransformResultData.has(curData) &&
+              !rawTextHasRoutingMismatch(curRs, fetchedRaw) &&
+              !hasRawRoutingMismatch(curRs) &&
+              externalSaveActivityEpoch === attemptExt &&
+              storageSaveCommitEpoch === attemptSave &&
+              activeExternalSaveDepth === 0 &&
+              probeSeq >= latestProbeFetchSeq &&
+              probeSeq > lastCommittedFetchSeq
+            ) {
+              verifiedStoragePluginData.add(curData);
+              lastVerifiedStorageData = curData;
+              lastVerifiedStorageRaw = curRaw;
+              lastCommittedFetchSeq = Math.max(lastCommittedFetchSeq, probeSeq);
+              lastCleanVerificationSeq = Math.max(lastCleanVerificationSeq, probeSeq);
+              markSyncedClean({ clearLocks: true });
+              syncFromImmutablePluginData(controller.latestSettingsModel, true, curData);
+              notifyDurabilityStatusIfChanged();
+              return;
+            }
+          } catch {
+            // Fall through to managed reload below.
+          }
+        }
+        const epochBefore = writeEpoch;
         try {
           const reloaded = await runManagedReload(pluginId);
           disposeIfPossible(reloaded);
           promoteReloadIfClean(
             controller.latestSettingsModel,
-            controller.writeEpoch === epochBefore,
+            writeEpoch === epochBefore,
             true,
           );
         } catch {
@@ -2772,7 +2824,7 @@ function ensurePluginSettingsController(
   const populateUniqueDurableModels = (
     list: ReadonlyArray<LocalModelProviderConfigLike>,
   ): void => {
-    controller.lastDurableModelsById.clear();
+    lastDurableModelsById.clear();
     const counts = new Map<string, number>();
     for (const p of list) {
       if (p && typeof p.id === "string") {
@@ -2781,7 +2833,7 @@ function ensurePluginSettingsController(
     }
     for (const p of list) {
       if (p && typeof p.id === "string" && counts.get(p.id) === 1) {
-        controller.lastDurableModelsById.set(p.id, p.model);
+        lastDurableModelsById.set(p.id, p.model);
       }
     }
   };
@@ -2792,10 +2844,10 @@ function ensurePluginSettingsController(
     if (!Array.isArray(list)) return;
     for (const p of list) {
       if (!p || typeof p.id !== "string") continue;
-      let bucket = controller.trackedObjectsById.get(p.id);
+      let bucket = trackedObjectsById.get(p.id);
       if (!bucket) {
         bucket = new Set<LocalModelProviderConfigLike>();
-        controller.trackedObjectsById.set(p.id, bucket);
+        trackedObjectsById.set(p.id, bucket);
       }
       bucket.add(p);
     }
@@ -2820,10 +2872,10 @@ function ensurePluginSettingsController(
       return;
     }
     startupProbeFetchSeq = 0;
-    const prevResolve = controller.startupProbeResolve;
+    const prevResolve = startupProbeResolve;
     controller.startupProbePending = false;
     controller.startupProbePromise = undefined;
-    controller.startupProbeResolve = undefined;
+    startupProbeResolve = undefined;
     if (prevResolve) {
       if (chain) {
         chain.then(prevResolve, prevResolve);
@@ -2901,8 +2953,8 @@ function ensurePluginSettingsController(
       skipProvidersRef: composite?.providers,
     });
     if (restoreProviders) {
-      controller.lastModelMemoryProviders = baseline.map(cloneProviderEntry);
-      controller.modelDuplicateChain = undefined;
+      lastModelMemoryProviders = baseline.map(cloneProviderEntry);
+      modelDuplicateChain = undefined;
     }
     reconcileOptimisticDefaultSwitches(controller.unverifiedBaselineDefaultProvider, false);
   };
@@ -2942,7 +2994,7 @@ function ensurePluginSettingsController(
     const currentData = overrideData ?? readPluginData(rs);
     if (!currentData) return false;
 
-    const dataIsNew = currentData !== controller.lastSeenPluginData;
+    const dataIsNew = currentData !== lastSeenPluginData;
     const isStorageBacked =
       !forceTransformResultData.has(currentData) &&
       (!hasWrappedInternalLoad || force || verifiedStoragePluginData.has(currentData));
@@ -2955,7 +3007,7 @@ function ensurePluginSettingsController(
     if ((force && isStorageBacked) || (dataIsNew && isStorageBacked)) {
       const hadVerifiedBefore = controller.hasVerifiedDurableSnapshot;
       const prevDurableProviders = controller.lastDurableProviders;
-      controller.lastSeenPluginData = currentData;
+      lastSeenPluginData = currentData;
       controller.hasVerifiedDurableSnapshot = true;
       // Only clear uncertain local locks when NO unmanaged save is still outstanding and
       // `plugin.raw` has no remaining routing mismatch (prevents an older pre-install reload
@@ -2981,12 +3033,12 @@ function ensurePluginSettingsController(
       controller.unverifiedBaselineUseSameForCompleter = undefined;
       const raw = readRawText();
       if (typeof raw === "string") {
-        controller.lastDurableRaw = raw;
+        lastDurableRaw = raw;
       }
       const nextDurableProviders = sourceProviders.map(cloneProviderEntry);
       reconcileKnownLocalIds(nextDurableProviders);
       if (!hadVerifiedBefore || !deepJsonEqual(prevDurableProviders, nextDurableProviders)) {
-        controller.providersDurableEpoch += 1;
+        providersDurableEpoch += 1;
       }
       controller.lastDurableProviders = nextDurableProviders;
       controller.lastDurableDefaultProvider =
@@ -3013,7 +3065,7 @@ function ensurePluginSettingsController(
       }
 
       populateUniqueDurableModels(controller.lastDurableProviders);
-      controller.trackedObjectsById.clear();
+      trackedObjectsById.clear();
       const compositeProviders = Array.isArray(rs?.composite?.providers)
         ? (rs.composite.providers as ReadonlyArray<LocalModelProviderConfigLike>)
         : undefined;
@@ -3031,12 +3083,12 @@ function ensurePluginSettingsController(
       internalCfg.providers === currentCompositeProviders;
     const compositeIsNewForMemory =
       currentCompositeProviders !== undefined &&
-      currentCompositeProviders !== controller.lastSeenModelCompositeProviders;
+      currentCompositeProviders !== lastSeenModelCompositeProviders;
 
     if (force || (isStorageBacked && modelIsOnCurrentComposite && compositeIsNewForMemory)) {
-      controller.lastSeenModelCompositeProviders = currentCompositeProviders;
-      controller.lastModelMemoryProviders = composeProvidersWithSchemaDefaults(sourceProviders, rs);
-      controller.modelDuplicateChain = undefined;
+      lastSeenModelCompositeProviders = currentCompositeProviders;
+      lastModelMemoryProviders = composeProvidersWithSchemaDefaults(sourceProviders, rs);
+      modelDuplicateChain = undefined;
       return true;
     }
 
@@ -3058,7 +3110,7 @@ function ensurePluginSettingsController(
     controller.unverifiedBaselineUseSameForCompleter = undefined;
     const raw = readRawText();
     if (typeof raw === "string") {
-      controller.lastDurableRaw = raw;
+      lastDurableRaw = raw;
     }
     const captureAll = !updatedKey || updatedKey === "__upload__";
     if (captureAll || updatedKey === "providers" || wrapRegistry) {
@@ -3071,14 +3123,14 @@ function ensurePluginSettingsController(
       const nextDurableProviders = sourceProviders.map(cloneProviderEntry);
       reconcileKnownLocalIds(nextDurableProviders);
       if (!hadVerifiedBefore || !deepJsonEqual(prevDurableProviders, nextDurableProviders)) {
-        controller.providersDurableEpoch += 1;
+        providersDurableEpoch += 1;
       }
       controller.lastDurableProviders = nextDurableProviders;
-      controller.lastModelMemoryProviders = composeProvidersWithSchemaDefaults(sourceProviders, rs);
+      lastModelMemoryProviders = composeProvidersWithSchemaDefaults(sourceProviders, rs);
       populateUniqueDurableModels(controller.lastDurableProviders);
       // Prune historical provider object references on every full/providers durable snapshot
       // so old provider configurations/credentials are never retained indefinitely.
-      controller.trackedObjectsById.clear();
+      trackedObjectsById.clear();
       trackProviderList(modelProviders);
       if (compositeProviders) {
         trackProviderList(compositeProviders);
@@ -3144,9 +3196,9 @@ function ensurePluginSettingsController(
       skipProvidersRef: composite?.providers,
     });
 
-    for (const [id, objs] of controller.trackedObjectsById.entries()) {
-      if (!controller.lastDurableModelsById.has(id)) continue;
-      const prevModel = controller.lastDurableModelsById.get(id);
+    for (const [id, objs] of trackedObjectsById.entries()) {
+      if (!lastDurableModelsById.has(id)) continue;
+      const prevModel = lastDurableModelsById.get(id);
       for (const obj of objs) {
         try {
           obj.model = prevModel;
@@ -3163,8 +3215,8 @@ function ensurePluginSettingsController(
       } catch {}
     }
 
-    controller.lastModelMemoryProviders = composedDurableProviders.map(cloneProviderEntry);
-    controller.modelDuplicateChain = undefined;
+    lastModelMemoryProviders = composedDurableProviders.map(cloneProviderEntry);
+    modelDuplicateChain = undefined;
   };
 
   /**
@@ -3186,7 +3238,7 @@ function ensurePluginSettingsController(
     ) {
       return;
     }
-    const probeWriteEpoch = controller.writeEpoch;
+    const probeWriteEpoch = writeEpoch;
     const probeSaveCommitEpoch = storageSaveCommitEpoch;
     const probeExtEpoch = externalSaveActivityEpoch;
     const probeUnmEpoch = unmanagedSettlementEpoch;
@@ -3195,7 +3247,7 @@ function ensurePluginSettingsController(
     let resolveWaiter: (() => void) | undefined;
     let waiterPromise: Promise<void> | undefined;
     if (opts.isStartup) {
-      const prevResolve = controller.startupProbeResolve;
+      const prevResolve = startupProbeResolve;
       waiterPromise = new Promise<void>((res) => {
         resolveWaiter = res;
       });
@@ -3205,11 +3257,11 @@ function ensurePluginSettingsController(
       startupProbeFetchSeq = myFetchSeq;
       controller.startupProbePending = !hasRawRoutingMismatch(controller.latestRawSettings);
       controller.startupProbePromise = waiterPromise;
-      controller.startupProbeResolve = resolveWaiter;
+      startupProbeResolve = resolveWaiter;
     }
     const isProbeContextStillValid = (): boolean =>
       myFetchSeq > lastCommittedFetchSeq &&
-      controller.writeEpoch === probeWriteEpoch &&
+      writeEpoch === probeWriteEpoch &&
       storageSaveCommitEpoch === probeSaveCommitEpoch &&
       externalSaveActivityEpoch === probeExtEpoch &&
       unmanagedSettlementEpoch === probeUnmEpoch &&
@@ -3338,7 +3390,7 @@ function ensurePluginSettingsController(
         if (opts.isStartup && waiterPromise && controller.startupProbePromise === waiterPromise) {
           controller.startupProbePending = false;
           controller.startupProbePromise = undefined;
-          controller.startupProbeResolve = undefined;
+          startupProbeResolve = undefined;
           resolveWaiter?.();
         }
       });
@@ -3419,7 +3471,7 @@ function ensurePluginSettingsController(
               markSyncedClean({ clearLocks: true });
               syncFromImmutablePluginData(controller.latestSettingsModel, true, overrideData);
               if (overrideData && currentData) {
-                controller.lastSeenPluginData = currentData;
+                lastSeenPluginData = currentData;
               }
             } else {
               if (externalSaveActivityEpoch === extEpochAtWatch) {
@@ -3462,6 +3514,9 @@ function ensurePluginSettingsController(
     try {
       registry.pluginChanged.connect((_sender: unknown, changedId: string) => {
         if (changedId !== pluginId) return;
+        if (isDurabilityUncertainNow()) {
+          trackStaleDefaultDuringRecovery();
+        }
         syncFromImmutablePluginData(controller.latestSettingsModel, false);
         notifyDurabilityStatusIfChanged();
       });
@@ -3516,14 +3571,14 @@ function ensurePluginSettingsController(
     let directPendingPredecessors: PendingDirectOp[] = [];
     let directDurableSnapshotAtCall: LocalModelProviderConfigLike[] = [];
     let directHadVerifiedDurableAtCall = controller.hasVerifiedDurableSnapshot;
-    let directDurableEpochAtCall = controller.providersDurableEpoch;
+    let directDurableEpochAtCall = providersDurableEpoch;
 
     if (isDirectReplacement) {
       myDirectOp = {
         kind: key === "__upload__" ? "upload" : "remove-providers",
         status: "pending",
       };
-      controller.pendingDirectOps.push(myDirectOp);
+      pendingDirectOps.push(myDirectOp);
     }
 
     if (isProvidersWrite) {
@@ -3540,49 +3595,49 @@ function ensurePluginSettingsController(
       if (duplicateIdAtCall === undefined) {
         if (isModelInPlaceWrite) {
           const ftBase = forceTransformProvidersBaseline.get(value as object);
-          const baseAtCall = ftBase ?? controller.lastModelMemoryProviders;
+          const baseAtCall = ftBase ?? lastModelMemoryProviders;
           if (findDuplicateProviderId(baseAtCall) === undefined) {
             modelIntendedDelta = computeProviderDelta(baseAtCall, submittedProviders);
             if (
-              controller.modelDuplicateChain &&
-              controller.modelDuplicateChain.sourceArrayRef === value
+              modelDuplicateChain &&
+              modelDuplicateChain.sourceArrayRef === value
             ) {
-              inheritedModelDuplicateChain = controller.modelDuplicateChain;
+              inheritedModelDuplicateChain = modelDuplicateChain;
             }
           } else {
             modelSubmittedAgainstDuplicate = true;
             myModelDuplicateChainRoot = {
               sourceArrayRef: value,
               hadVerifiedDurable: controller.hasVerifiedDurableSnapshot,
-              durableEpoch: controller.providersDurableEpoch,
+              durableEpoch: providersDurableEpoch,
               baseSnapshot: baseAtCall.map(cloneProviderEntry),
               rootSucceeded: false,
             };
-            controller.modelDuplicateChain = myModelDuplicateChainRoot;
+            modelDuplicateChain = myModelDuplicateChainRoot;
           }
           if (ftBase) {
             forceTransformProvidersBaseline.set(value as object, submittedProviders);
           } else {
-            controller.lastModelMemoryProviders = submittedProviders;
+            lastModelMemoryProviders = submittedProviders;
           }
         } else {
-          directPendingPredecessors = controller.pendingDirectOps.filter(
+          directPendingPredecessors = pendingDirectOps.filter(
             (op) => op.status === "pending",
           );
           directDurableSnapshotAtCall = (
             controller.hasVerifiedDurableSnapshot
               ? controller.lastDurableProviders
-              : controller.lastModelMemoryProviders
+              : lastModelMemoryProviders
           ).map(cloneProviderEntry);
           directHadVerifiedDurableAtCall = controller.hasVerifiedDurableSnapshot;
-          directDurableEpochAtCall = controller.providersDurableEpoch;
+          directDurableEpochAtCall = providersDurableEpoch;
           myDirectOp = {
             kind: "direct-providers",
             submittedProviders,
             executedAgainstDuplicate: false,
             status: "pending",
           };
-          controller.pendingDirectOps.push(myDirectOp);
+          pendingDirectOps.push(myDirectOp);
         }
       }
       submittedValue = submittedProviders;
@@ -3597,8 +3652,8 @@ function ensurePluginSettingsController(
     if (key === "activeCompleterProvider" || key === "__upload__") {
       controller.completerProviderWriteSeq += 1;
     }
-    if (isProvidersWrite && isModelInPlaceWrite) controller.pendingModelProvidersWrites += 1;
-    controller.writeEpoch += 1;
+    if (isProvidersWrite && isModelInPlaceWrite) pendingModelProvidersWrites += 1;
+    writeEpoch += 1;
 
     let pendingDefaultSwitch:
       | { readonly targetId: string; readonly preExistingManagers: WeakSet<object> }
@@ -3634,7 +3689,7 @@ function ensurePluginSettingsController(
       } else {
         restoreUnverifiedMemoryBaseline(
           controller.latestSettingsModel,
-          restoreProvidersIfUnverified && controller.pendingModelProvidersWrites === 1,
+          restoreProvidersIfUnverified && pendingModelProvidersWrites === 1,
         );
       }
     };
@@ -3707,11 +3762,11 @@ function ensurePluginSettingsController(
           key !== "__upload__"
         ) {
           if (canReload && pluginId && origReload) {
-            const epochBeforeReload = controller.writeEpoch;
+            const epochBeforeReload = writeEpoch;
             try {
               const reloaded = await runManagedReload(pluginId);
               disposeIfPossible(reloaded);
-              if (!promoteReloadIfClean(controller.latestSettingsModel, controller.writeEpoch === epochBeforeReload)) {
+              if (!promoteReloadIfClean(controller.latestSettingsModel, writeEpoch === epochBeforeReload)) {
                 throw new Error("External save overlapped preflight durable reload.");
               }
               notifyDurabilityStatusIfChanged();
@@ -3776,7 +3831,7 @@ function ensurePluginSettingsController(
                 Boolean(root) &&
                 durableDuplicateId !== undefined &&
                 (root!.hadVerifiedDurable
-                  ? controller.providersDurableEpoch === root!.durableEpoch
+                  ? providersDurableEpoch === root!.durableEpoch
                   : deepJsonEqual(controller.lastDurableProviders, root!.baseSnapshot) ||
                     deepJsonEqual(
                       composeProvidersWithSchemaDefaults(
@@ -3866,7 +3921,7 @@ function ensurePluginSettingsController(
                 durableDuplicateId !== undefined &&
                 !hasFailedDuplicateRepair &&
                 (directHadVerifiedDurableAtCall
-                  ? controller.providersDurableEpoch === directDurableEpochAtCall
+                  ? providersDurableEpoch === directDurableEpochAtCall
                   : deepJsonEqual(controller.lastDurableProviders, directDurableSnapshotAtCall) ||
                     deepJsonEqual(
                       composeProvidersWithSchemaDefaults(
@@ -4093,10 +4148,12 @@ function ensurePluginSettingsController(
           acquireInFlightLocalLocks();
           const extEpochBeforeInvoke = externalSaveActivityEpoch;
           const hadActiveExternalSaveBefore = activeExternalSaveDepth > 0;
+          managedWriteStartExtEpoch = extEpochBeforeInvoke;
           managedLoadSuperseded = false;
           activeManagedLoadDepth += 1;
           activeManagedSaveDepth += 1;
           managedSaveConsumed = false;
+          nextSaveIsManagedToken = false;
           const saveRunToken = ++nextManagedRunToken;
           activeManagedRunToken = saveRunToken;
           try {
@@ -4105,6 +4162,7 @@ function ensurePluginSettingsController(
             if (activeManagedRunToken === saveRunToken) {
               activeManagedRunToken = 0;
             }
+            nextSaveIsManagedToken = false;
             managedSaveConsumed = false;
             activeManagedSaveDepth = Math.max(0, activeManagedSaveDepth - 1);
             activeManagedLoadDepth = Math.max(0, activeManagedLoadDepth - 1);
@@ -4141,9 +4199,9 @@ function ensurePluginSettingsController(
           if (myDirectOp) {
             myDirectOp.status = "failed";
           }
-          if (controller.hasVerifiedDurableSnapshot && typeof controller.lastDurableRaw === "string") {
+          if (controller.hasVerifiedDurableSnapshot && typeof lastDurableRaw === "string") {
             try {
-              writeRawText(controller.lastDurableRaw);
+              writeRawText(lastDurableRaw);
             } catch {
               controller.rawContaminated = true;
             }
@@ -4165,8 +4223,8 @@ function ensurePluginSettingsController(
           }
         }
         if (myModelDuplicateChainRoot && !myModelDuplicateChainRoot.rootSucceeded) {
-          if (controller.modelDuplicateChain === myModelDuplicateChainRoot) {
-            controller.modelDuplicateChain = undefined;
+          if (modelDuplicateChain === myModelDuplicateChainRoot) {
+            modelDuplicateChain = undefined;
           }
         }
         if (myDirectOp && myDirectOp.status === "pending") {
@@ -4181,22 +4239,22 @@ function ensurePluginSettingsController(
           }
         }
         if (
-          controller.pendingDirectOps.length > 0 &&
-          controller.pendingDirectOps.every((op) => op.status !== "pending")
+          pendingDirectOps.length > 0 &&
+          pendingDirectOps.every((op) => op.status !== "pending")
         ) {
-          controller.pendingDirectOps.length = 0;
+          pendingDirectOps.length = 0;
         }
         controller.pendingWrites = Math.max(0, controller.pendingWrites - 1);
         if (isRoutingWrite) {
           controller.pendingRoutingWrites = Math.max(0, controller.pendingRoutingWrites - 1);
         }
         if (isProvidersWrite && isModelInPlaceWrite) {
-          controller.pendingModelProvidersWrites = Math.max(
+          pendingModelProvidersWrites = Math.max(
             0,
-            controller.pendingModelProvidersWrites - 1,
+            pendingModelProvidersWrites - 1,
           );
-          if (controller.pendingModelProvidersWrites === 0) {
-            controller.modelDuplicateChain = undefined;
+          if (pendingModelProvidersWrites === 0) {
+            modelDuplicateChain = undefined;
           }
         }
         if (
@@ -4209,6 +4267,13 @@ function ensurePluginSettingsController(
           !controller.startupProbePending
         ) {
           runReadOnlyDurableVerificationProbe({ allowPromoteClean: true, isStartup: true });
+        }
+        if (
+          pendingExternalSaveRecovery &&
+          controller.pendingWrites === 0 &&
+          activeManagedLoadDepth === 0
+        ) {
+          scheduleExternalSaveRecovery();
         }
         notifyDurabilityStatusIfChanged();
       }
@@ -4295,6 +4360,32 @@ function ensurePluginSettingsController(
         return origLoad(targetPlugin, forceTransform);
       };
     }
+    let inRegistryValidateSync = false;
+    if (typeof registry._validate === "function") {
+      const origValidate = registry._validate.bind(registry);
+      registry._validate = (plugin: unknown) => {
+        inRegistryValidateSync = true;
+        try {
+          return origValidate(plugin);
+        } finally {
+          inRegistryValidateSync = false;
+        }
+      };
+    }
+    if (typeof registry._validateData === "function") {
+      hasWrappedValidateData = true;
+      const origValidateData = registry._validateData.bind(registry);
+      registry._validateData = (plugin: { id?: string; raw?: string }) => {
+        const res = origValidateData(plugin);
+        if (!inRegistryValidateSync && plugin?.id === pluginId && activeManagedSaveDepth > 0) {
+          nextSaveIsManagedToken = true;
+          queueMicrotask(() => {
+            nextSaveIsManagedToken = false;
+          });
+        }
+        return res;
+      };
+    }
     if (registry.connector && typeof registry.connector.save === "function") {
       const origConnectorSave = registry.connector.save.bind(registry.connector);
       registry.connector.save = async (targetPlugin: string, raw: string) => {
@@ -4302,9 +4393,17 @@ function ensurePluginSettingsController(
           targetPlugin === pluginId &&
           activeManagedSaveDepth > 0 &&
           !managedSaveConsumed &&
-          (readRawText() === undefined || raw === readRawText());
+          (hasWrappedValidateData
+            ? nextSaveIsManagedToken
+            : readRawText() === undefined || raw === readRawText());
         if (matchesManagedSave) {
+          nextSaveIsManagedToken = false;
           managedSaveConsumed = true;
+          if (activeExternalSaveDepth > 0 || externalSaveActivityEpoch !== managedWriteStartExtEpoch) {
+            throw new Error(
+              `Aborted Jupyternaut setting write for ${pluginId} because an external storage save overlapped.`,
+            );
+          }
         }
         const isExternalSave = targetPlugin === pluginId && !matchesManagedSave;
         const externalSaveNeedsLock = (): boolean =>
@@ -4484,6 +4583,10 @@ function ensurePluginSettingsController(
               lastStorageLoadSeq = prevStorageLoadSeq;
             }
             markFailureDirty(true);
+            trackStaleDefaultDuringRecovery(
+              payload.data?.composite?.defaultProvider ??
+                registry.plugins?.[pluginId]?.data?.composite?.defaultProvider,
+            );
             notifyDurabilityStatusIfChanged();
             return false;
           }
@@ -4715,6 +4818,10 @@ function ensurePluginSettingsController(
               if (fetchMeta.managedRunToken === activeManagedRunToken) {
                 managedLoadSuperseded = true;
                 markFailureDirty(true);
+                trackStaleDefaultDuringRecovery(
+                  data.data?.composite?.defaultProvider ??
+                    registry.plugins?.[pluginId]?.data?.composite?.defaultProvider,
+                );
                 notifyDurabilityStatusIfChanged();
               } else {
                 return controller.enqueue(() => runFreshLoad(false));
@@ -4788,8 +4895,9 @@ function ensurePluginSettingsController(
         controller.watchUnmanagedPendingSave();
         controller.pendingWrites += 1;
         controller.pendingRoutingWrites += 1;
-        controller.writeEpoch += 1;
+        writeEpoch += 1;
         const queued = controller.enqueue(async () => {
+          let reloadThrew = false;
           try {
             if (controller.unmanagedPendingSaves.size > 0) {
               const { rejected: unmanagedRejected, hadRoutingMismatch } =
@@ -4797,15 +4905,16 @@ function ensurePluginSettingsController(
               if (unmanagedRejected) markFailureDirty(hadRoutingMismatch);
             }
             startedManagedOpEpoch += 1;
-            const epochBeforeReload = controller.writeEpoch;
+            const epochBeforeReload = writeEpoch;
             const res = await runManagedReload(targetPlugin);
             promoteReloadIfClean(
               controller.latestSettingsModel,
-              controller.writeEpoch === epochBeforeReload,
+              writeEpoch === epochBeforeReload,
               true,
             );
             return res;
           } catch (err) {
+            reloadThrew = true;
             if (!controller.syncedWithDurable || shouldMarkReloadFailureDirty(lastManagedReloadAttemptSeq)) {
               controller.durabilityUncertain = true;
               notifyDurabilityStatusIfChanged();
@@ -4814,6 +4923,16 @@ function ensurePluginSettingsController(
           } finally {
             controller.pendingWrites = Math.max(0, controller.pendingWrites - 1);
             controller.pendingRoutingWrites = Math.max(0, controller.pendingRoutingWrites - 1);
+            if (controller.syncedWithDurable) {
+              pendingExternalSaveRecovery = false;
+            } else if (
+              !reloadThrew &&
+              pendingExternalSaveRecovery &&
+              controller.pendingWrites === 0 &&
+              activeManagedLoadDepth === 0
+            ) {
+              scheduleExternalSaveRecovery();
+            }
             notifyDurabilityStatusIfChanged();
           }
         });
@@ -4863,11 +4982,11 @@ function ensurePluginSettingsController(
           (canReload && !controller.syncedWithDurable);
         if (recoveryMandatory) {
           if (canReload && pluginId && origReload) {
-            const epochBeforeReload = controller.writeEpoch;
+            const epochBeforeReload = writeEpoch;
             try {
               const reloaded = await runManagedReload(pluginId);
               disposeIfPossible(reloaded);
-              promoteReloadIfClean(model, controller.writeEpoch === epochBeforeReload);
+              promoteReloadIfClean(model, writeEpoch === epochBeforeReload);
               notifyDurabilityStatusIfChanged();
             } catch (err) {
               // Never promote unverified or dirty `raw` into a durable checkpoint when durable
@@ -4890,9 +5009,9 @@ function ensurePluginSettingsController(
           ) {
             // Lightweight mock without `registry.reload`: restore composite & config from our last
             // durable checkpoint before taking any new mutations.
-            if (typeof controller.lastDurableRaw === "string") {
+            if (typeof lastDurableRaw === "string") {
               try {
-                writeRawText(controller.lastDurableRaw);
+                writeRawText(lastDurableRaw);
               } catch {}
             }
             restoreMemoryFromDurableCheckpoint(model);
@@ -4913,10 +5032,10 @@ function ensurePluginSettingsController(
           // mutable `composite` (which may hold queued, unpersisted in-memory edits).
           syncFromImmutablePluginData(model, false);
         }
-        epochAtTurnEnd = controller.writeEpoch;
+        epochAtTurnEnd = writeEpoch;
       });
       if (
-        controller.writeEpoch === epochAtTurnEnd &&
+        writeEpoch === epochAtTurnEnd &&
         !controller.hasPendingWrites()
       ) {
         break;
@@ -4948,17 +5067,17 @@ function ensurePluginSettingsController(
     controller.latestSettingsModel = model;
     controller.latestRawSettings = model._settings as ObservableRawSettings | null | undefined;
     await controller.enqueue(async () => {
-      if (controller.hasVerifiedDurableSnapshot && typeof controller.lastDurableRaw === "string") {
+      if (controller.hasVerifiedDurableSnapshot && typeof lastDurableRaw === "string") {
         try {
-          writeRawText(controller.lastDurableRaw);
+          writeRawText(lastDurableRaw);
         } catch {}
       }
       if (canReload && pluginId && origReload) {
-        const epochBeforeReload = controller.writeEpoch;
+        const epochBeforeReload = writeEpoch;
         try {
           const reloaded = await runManagedReload(pluginId);
           disposeIfPossible(reloaded);
-          promoteReloadIfClean(model, controller.writeEpoch === epochBeforeReload);
+          promoteReloadIfClean(model, writeEpoch === epochBeforeReload);
           notifyDurabilityStatusIfChanged();
           return;
         } catch {
