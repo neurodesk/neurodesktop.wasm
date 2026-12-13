@@ -3,6 +3,7 @@ import {
   isBrowserLocalLanguageModel,
   isKnownLocalProviderId,
   isManagerLocalConsentBound,
+  isRemoteModelDispatchedForSignal,
   makeAbortError,
   markExplicitManagerProviderOverride,
   markImplicitLocalManagerProvider,
@@ -417,6 +418,8 @@ export function installZeroEgressAgentManagerGuard(
   let pendingExplicitTurn: LocalTurnGuardContext | undefined;
   let hasWrappedStream = false;
   let clearHistoryEpoch = 0;
+  let clearInternalStopDepth = 0;
+  let externalStopSeq = 0;
   let pendingClearPromise: Promise<void> | undefined;
   const streamArgsGenerations = new WeakMap<object, ActiveGeneration>();
   const activeControllers = new Set<AbortController>();
@@ -877,15 +880,21 @@ export function installZeroEgressAgentManagerGuard(
                 liveLocalStreams += 1;
               }
               let sawOutput = false;
-              const revertUnsentBeforeOutput = (force: boolean, err?: unknown): void => {
-                if (!isFirstStep || !owner || sawOutput) return;
-                if (
-                  !force &&
-                  (err as { name?: string } | undefined)?.name !== "AbortError" &&
-                  !String(err).includes(BLOCKED_REMOTE_CHAT)
-                ) {
-                  return;
-                }
+              const revertUnsentBeforeOutput = (isAbort: boolean, err?: unknown): void => {
+                // Only revoke Remote provenance & suppress `_history` when NO underlying model
+                // dispatch occurred (preserving user-stopped prompts on Local or already-dispatched
+                // Remote calls — Codex R64 P1 & Opus R65 P2-1).
+                if (!isFirstStep || !owner || sawOutput || agentSnapshot.l) return;
+                const dispatched = isRemoteModelDispatchedForSignal(
+                  agentSnapshot.m,
+                  args?.abortSignal,
+                );
+                if (dispatched === true) return;
+                const isBlocked = String(err ?? "").includes(BLOCKED_REMOTE_CHAT);
+                const isPreDispatchAbort =
+                  dispatched === false &&
+                  (isAbort || (err as { name?: string } | undefined)?.name === "AbortError");
+                if (!isBlocked && !isPreDispatchAbort) return;
                 owner.s = prevOwnerSent;
                 if (!prevOwnerSent) {
                   if (isObj(owner.u)) streamedUserMsgs.delete(owner.u);
@@ -1150,32 +1159,6 @@ export function installZeroEgressAgentManagerGuard(
       if (!turn) {
         turn = resolveImplicitTurnFromPools(implicitTurnCandidatePools, message);
       }
-      // Serialize new generation admission behind any in-flight `clearHistory()` so turns started
-      // during a clear never read pre-clear history or race with `origClearHistory` (Codex R64 P2).
-      while (pendingClearPromise) {
-        await pendingClearPromise;
-      }
-      // If THIS individual Persona._respond turn started under a local provider/agent and the
-      // provider switched away during pre-generateResponse awaits (_syncHistory / processAttachments),
-      // refuse to forward this local prompt and its attachments to a remote provider WITHOUT calling
-      // manager-wide `stopStreaming()` (which would abort an unrelated active remote stream)!
-      const entrySnap = captureCurrentSnapshot();
-      const liveEntryId = this.activeProvider;
-      const liveEntryCfg = getLiveProviderCfg(this, liveEntryId);
-      // Distinguish a live `_agent` from a stale `_agentConfig` left behind when a transient init
-      // failure set `_agent = null`:
-      // - Live Local + `_agent === null`: allow recovery AND retain Local turn origin across the
-      //   async rebuild so concurrent `setActiveProvider(remote)` aborts (Codex R53 P0-2 & P2-1).
-      // - Live Remote + `_agent === null`: do NOT treat stale Local `_agentConfig` as a Local start
-      //   or rebind Local consent during Remote recovery (Codex R54 P2-1 & Opus R54 P2).
-      const hasLiveAgent =
-        this._agent !== null && (Boolean(this._agent) || this._settingsModel?.getProvider === undefined);
-      const recoveringLocalWithoutAgent =
-        !hasLiveAgent && liveEntryCfg?.provider === LOCAL_ID;
-      const entryStrictlyLocal = hasLiveAgent ? entrySnap.l : recoveringLocalWithoutAgent;
-      const entryClaimsLocal = hasLiveAgent
-        ? entrySnap.l || entrySnap.p === LOCAL_ID
-        : recoveringLocalWithoutAgent;
       const rejectBeforeStart = (msg: string, asLocal: boolean): void => {
         if (turn) {
           turn.blk = true;
@@ -1184,6 +1167,71 @@ export function installZeroEgressAgentManagerGuard(
         if (asLocal) localHistoryTainted = true;
         emitAgentError(this, msg);
       };
+      const readLiveEntry = () => {
+        const snap = captureCurrentSnapshot();
+        const id = this.activeProvider;
+        const cfg = getLiveProviderCfg(this, id);
+        const hasAgent =
+          this._agent !== null && (Boolean(this._agent) || this._settingsModel?.getProvider === undefined);
+        const recLocal = !hasAgent && cfg?.provider === LOCAL_ID;
+        return {
+          snap,
+          id,
+          cfg,
+          recLocal,
+          strictLocal: hasAgent ? snap.l : recLocal,
+          claimsLocal: hasAgent ? snap.l || snap.p === LOCAL_ID : recLocal,
+        };
+      };
+      // Serialize new generation admission behind any in-flight `clearHistory()` while capturing
+      // invocation intent, clear epoch, and external stop sequence BEFORE waiting, then revalidating
+      // after admission so queued turns never cross providers, survive Stop, or survive a later clear
+      // (Codex R64 P2 & R65 P0/P1/P2).
+      if (pendingClearPromise) {
+        const queuedClearEpoch = clearHistoryEpoch;
+        const queuedStopSeq = externalStopSeq;
+        const pre = readLiveEntry();
+        const preLocal = Boolean(
+          turn?.loc || isLocalBound(this) || pre.cfg?.provider === LOCAL_ID || pre.claimsLocal,
+        );
+        const preRemoteKey = !preLocal ? (turn?.rk ?? getRemoteEndpointKey(this, pre.id)) : undefined;
+        if (tracksEndpointKey && !preLocal && !preRemoteKey) {
+          rejectBeforeStart(isNonEmptyStr(pre.id) ? PROVIDER_SWITCHED_MSG : NO_PROVIDER_MSG, false);
+          return;
+        }
+        while (pendingClearPromise) {
+          await pendingClearPromise;
+          if (clearHistoryEpoch !== queuedClearEpoch || externalStopSeq !== queuedStopSeq) {
+            if (turn) {
+              turn.blk = true;
+              if (preLocal) turn.hit = true;
+            }
+            if (preLocal) localHistoryTainted = true;
+            return;
+          }
+        }
+        const post = readLiveEntry();
+        if (preLocal && (!post.strictLocal || post.snap.b)) {
+          rejectBeforeStart(LOCAL_SWITCHED_MSG, true);
+          return;
+        }
+        if (preRemoteKey && getRemoteEndpointKey(this, post.id) !== preRemoteKey) {
+          rejectBeforeStart(PROVIDER_SWITCHED_MSG, false);
+          return;
+        }
+      }
+      // If THIS individual Persona._respond turn started under a local provider/agent and the
+      // provider switched away during pre-generateResponse awaits (_syncHistory / processAttachments),
+      // refuse to forward this local prompt and its attachments to a remote provider WITHOUT calling
+      // manager-wide `stopStreaming()` (which would abort an unrelated active remote stream)!
+      const {
+        snap: entrySnap,
+        id: liveEntryId,
+        cfg: liveEntryCfg,
+        recLocal: recoveringLocalWithoutAgent,
+        strictLocal: entryStrictlyLocal,
+        claimsLocal: entryClaimsLocal,
+      } = readLiveEntry();
       if (isLocalBoundDispatchedRemotely(this, entrySnap)) {
         rejectBeforeStart(`${BLOCKED_REMOTE_CHAT}: ${REMOTE_OPT_IN_MSG}`, true);
         return;
@@ -1415,6 +1463,14 @@ export function installZeroEgressAgentManagerGuard(
   }
 
   if (isFn(origClearHistory)) {
+    const runInternalStop = <T>(fn: () => T): T => {
+      clearInternalStopDepth += 1;
+      try {
+        return fn();
+      } finally {
+        clearInternalStopDepth -= 1;
+      }
+    };
     manager.clearHistory = async function guardedClearHistory(this: GuardableAgentManager) {
       clearHistoryEpoch += 1;
       const prevClear = pendingClearPromise;
@@ -1425,11 +1481,11 @@ export function installZeroEgressAgentManagerGuard(
       pendingClearPromise = myClear;
       try {
         if (prevClear) await prevClear;
-        this.stopStreaming?.("Chat cleared");
+        runInternalStop(() => this.stopStreaming?.("Chat cleared"));
         if (activeGenPromises.size > 0) {
           await Promise.allSettled([...activeGenPromises]);
         }
-        return await origClearHistory.call(this);
+        return await runInternalStop(() => origClearHistory.call(this));
       } finally {
         if (pendingClearPromise === myClear) pendingClearPromise = undefined;
         doneClear();
@@ -1440,6 +1496,9 @@ export function installZeroEgressAgentManagerGuard(
   if (isFn(origStopStreaming)) {
     manager.stopStreaming = function guardedStopStreaming(this: GuardableAgentManager, reason?: string) {
       pendingBindings.clear();
+      if (clearInternalStopDepth === 0) {
+        externalStopSeq += 1;
+      }
       // Intentionally abort every active generation's controller (fail-closed across overlapping turns).
       for (const c of activeControllers) c.abort();
       return origStopStreaming.call(this, reason);

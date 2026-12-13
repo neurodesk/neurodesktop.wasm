@@ -24029,6 +24029,374 @@ test("Wave AH Round 28 regressions (real SettingRegistry 4.6.7 + Jupyternaut 0.2
           fx.dispose();
         }
       }
+
+      // R66-A (Codex R65 P0, P1, P2 & Opus R65 P2-1):
+      // (a) Direct `generateResponse()` queued behind `clearHistory()` under Local (switched to R)
+      //     AND under Remote S (switched to R) MUST reject with 0 calls to R and zero attachment leak!
+      // (b) Explicit `stopStreaming()` while a Persona turn is queued behind `clearHistory()` cancels
+      //     the queued prompt (0 model calls, `isMessageLocalOnly === true`, empty `_history`)!
+      // (c) `clear₁ → generate(C) → clear₂ → generate(D)` invalidates C (0 calls, not in `_history`,
+      //     `isMessageLocalOnly === true`) while allowing D to run cleanly after `clear₂`!
+      // (d) User `stopStreaming()` AFTER Remote `model.doStream()` dispatched (1 hit, before first
+      //     token) AND on a Local model before first token MUST preserve the prompt in `_history`!
+      {
+        const twoRemoteRaw = JSON.stringify({
+          providers: [
+            { id: "L", name: "Local", provider: BROWSER_LOCAL_PROVIDER_ID, model: qwenId },
+            { id: "R", name: "RemoteR", provider: "openai", model: "model-r", apiKey: "sk-r" },
+            { id: "S", name: "RemoteS", provider: "openai", model: "model-s", apiKey: "sk-s" },
+          ],
+          defaultProvider: "S",
+          useSameProviderForChatAndCompleter: true,
+          toolsEnabled: true,
+        });
+
+        // Part (a) — Codex R65 P0: direct `generateResponse()` queued behind `clearHistory()` across Local->R & S->R
+        for (const startProvider of ["L", "S"] as const) {
+          const raw = JSON.stringify({
+            providers: [
+              { id: "L", name: "Local", provider: BROWSER_LOCAL_PROVIDER_ID, model: qwenId },
+              { id: "R", name: "RemoteR", provider: "openai", model: "model-r", apiKey: "sk-r" },
+              { id: "S", name: "RemoteS", provider: "openai", model: "model-s", apiKey: "sk-s" },
+            ],
+            defaultProvider: startProvider,
+            useSameProviderForChatAndCompleter: true,
+            toolsEnabled: true,
+          });
+          const fx = await createRealFixture({ initialRaw: raw });
+          const mgr = fx.mgr as unknown as {
+            _agent: unknown;
+            _history: unknown[];
+            initializeAgent: () => Promise<void>;
+            setActiveProvider: (id: string) => Promise<void>;
+            clearHistory: () => Promise<void>;
+            generateResponse: (msg: unknown) => Promise<void>;
+          };
+          const hits: Array<{ model: string; body: string }> = [];
+          const origCreateChat = fx.provReg.createChatModel!.bind(fx.provReg);
+          fx.provReg.createChatModel = (id: string, cfg?: unknown) => {
+            const modelName = String((cfg as { model?: string } | undefined)?.model ?? id);
+            const mdl = origCreateChat(id, cfg as never) as {
+              doStream?: (opts: { prompt?: unknown }) => Promise<unknown>;
+            };
+            if (id !== BROWSER_LOCAL_PROVIDER_ID && typeof mdl?.doStream === "function") {
+              const origS = mdl.doStream.bind(mdl);
+              mdl.doStream = async (opts) => {
+                hits.push({ model: modelName, body: JSON.stringify(opts?.prompt ?? []) });
+                return await origS(opts);
+              };
+            }
+            return mdl;
+          };
+          await mgr.initializeAgent();
+          mgr._agent = null;
+          const aInitEntered = createDeferred();
+          const aInitRelease = createDeferred();
+          const origInit = mgr.initializeAgent.bind(mgr);
+          let holdFirst = true;
+          mgr.initializeAgent = async () => {
+            if (holdFirst) {
+              holdFirst = false;
+              aInitEntered.resolve();
+              await aInitRelease.promise;
+            }
+            return await origInit();
+          };
+          const pA = mgr.generateResponse("R66A_PAUSED_A");
+          await aInitEntered.promise;
+          const pClear = mgr.clearHistory();
+          const pQueued = mgr.generateResponse([
+            { type: "text", text: `R66A_QUEUED_${startProvider}` },
+            { type: "file", data: "UjY2QV9RVUVVRURfQVRUQUNI", mediaType: "text/plain" },
+          ]);
+          await mgr.setActiveProvider("R");
+          aInitRelease.resolve();
+          await Promise.all([pA, pClear, pQueued]);
+
+          const rHits = hits.filter((h) => h.model === "model-r");
+          assert.equal(
+            rHits.some((h) => h.body.includes(`R66A_QUEUED_${startProvider}`) || h.body.includes("UjY2QV9RVUVVRURfQVRUQUNI")),
+            false,
+            `R66-A (a, ${startProvider}->R): queued direct generateResponse NEVER transmits prompt/attachment to R`,
+          );
+          fx.dispose();
+        }
+
+        // Part (b) — Codex R65 P1: explicit `stopStreaming()` cancels Persona turn queued behind `clearHistory()`
+        {
+          const fx = await createRealFixture({ initialRaw: twoRemoteRaw });
+          const mgr = fx.mgr as unknown as {
+            _agent: unknown;
+            _history: unknown[];
+            initializeAgent: () => Promise<void>;
+            clearHistory: () => Promise<void>;
+            stopStreaming: (reason?: string) => void;
+            generateResponse: (msg: unknown) => Promise<void>;
+          };
+          const hits: Array<{ model: string; body: string }> = [];
+          const origCreateChat = fx.provReg.createChatModel!.bind(fx.provReg);
+          fx.provReg.createChatModel = (id: string, cfg?: unknown) => {
+            const modelName = String((cfg as { model?: string } | undefined)?.model ?? id);
+            const mdl = origCreateChat(id, cfg as never) as {
+              doStream?: (opts: { prompt?: unknown }) => Promise<unknown>;
+            };
+            if (id !== BROWSER_LOCAL_PROVIDER_ID && typeof mdl?.doStream === "function") {
+              const origS = mdl.doStream.bind(mdl);
+              mdl.doStream = async (opts) => {
+                hits.push({ model: modelName, body: JSON.stringify(opts?.prompt ?? []) });
+                return await origS(opts);
+              };
+            }
+            return mdl;
+          };
+          const store = new LocalChatPrivacyStore();
+          const persona = {
+            _agent: mgr,
+            _settingsModel: fx.sm,
+            model: { id: "r66b-stop", messages: [] as Array<{ id: string; body?: string; sender?: { bot?: boolean } }> },
+            async _respond(_msgId: string, body: string) {
+              await this._agent.generateResponse(body);
+            },
+          };
+          installZeroEgressPersonaGuard(
+            persona as unknown as Parameters<typeof installZeroEgressPersonaGuard>[0],
+            store,
+          );
+          await mgr.initializeAgent();
+          mgr._agent = null;
+          const aInitEntered = createDeferred();
+          const aInitRelease = createDeferred();
+          const origInit = mgr.initializeAgent.bind(mgr);
+          let holdFirst = true;
+          mgr.initializeAgent = async () => {
+            if (holdFirst) {
+              holdFirst = false;
+              aInitEntered.resolve();
+              await aInitRelease.promise;
+            }
+            return await origInit();
+          };
+          const pA = mgr.generateResponse("R66B_PAUSED_A");
+          await aInitEntered.promise;
+          const pClear = mgr.clearHistory();
+          const pStopped = persona._respond("r66b-c", "R66B_STOPPED_QUEUED_C");
+          await Promise.resolve();
+          mgr.stopStreaming("User clicked Stop");
+          aInitRelease.resolve();
+          await Promise.all([pA, pClear, pStopped]);
+
+          assert.equal(
+            hits.some((h) => h.body.includes("R66B_STOPPED_QUEUED_C")),
+            false,
+            "R66-A (b): explicitly stopped queued prompt NEVER reaches Remote model",
+          );
+          assert.equal(
+            store.isMessageLocalOnly("r66b-stop", { id: "r66b-c" }, () => false),
+            true,
+            "R66-A (b): explicitly stopped queued prompt does NOT gain Remote provenance",
+          );
+          assert.equal(mgr._history.length, 0, "R66-A (b): _history stays empty");
+          fx.dispose();
+        }
+
+        // Part (c) — Codex R65 P2: `clear₁ → generate(C) → clear₂ → generate(D)` invalidates C and runs D
+        {
+          const fx = await createRealFixture({ initialRaw: twoRemoteRaw });
+          const mgr = fx.mgr as unknown as {
+            _agent: unknown;
+            _history: unknown[];
+            initializeAgent: () => Promise<void>;
+            clearHistory: () => Promise<void>;
+            generateResponse: (msg: string) => Promise<void>;
+          };
+          const hits: Array<{ model: string; body: string }> = [];
+          const origCreateChat = fx.provReg.createChatModel!.bind(fx.provReg);
+          fx.provReg.createChatModel = (id: string, cfg?: unknown) => {
+            const modelName = String((cfg as { model?: string } | undefined)?.model ?? id);
+            const mdl = origCreateChat(id, cfg as never) as {
+              doStream?: (opts: { prompt?: unknown }) => Promise<unknown>;
+            };
+            if (id !== BROWSER_LOCAL_PROVIDER_ID && typeof mdl?.doStream === "function") {
+              const origS = mdl.doStream.bind(mdl);
+              mdl.doStream = async (opts) => {
+                hits.push({ model: modelName, body: JSON.stringify(opts?.prompt ?? []) });
+                return await origS(opts);
+              };
+            }
+            return mdl;
+          };
+          const store = new LocalChatPrivacyStore();
+          const persona = {
+            _agent: mgr,
+            _settingsModel: fx.sm,
+            model: { id: "r66c-clear2", messages: [] as Array<{ id: string; body?: string; sender?: { bot?: boolean } }> },
+            async _respond(_msgId: string, body: string) {
+              await this._agent.generateResponse(body);
+            },
+          };
+          installZeroEgressPersonaGuard(
+            persona as unknown as Parameters<typeof installZeroEgressPersonaGuard>[0],
+            store,
+          );
+          await mgr.initializeAgent();
+          mgr._agent = null;
+          const aInitEntered = createDeferred();
+          const aInitRelease = createDeferred();
+          const origInit = mgr.initializeAgent.bind(mgr);
+          let holdFirst = true;
+          mgr.initializeAgent = async () => {
+            if (holdFirst) {
+              holdFirst = false;
+              aInitEntered.resolve();
+              await aInitRelease.promise;
+            }
+            return await origInit();
+          };
+          const pA = mgr.generateResponse("R66C_PAUSED_A");
+          await aInitEntered.promise;
+          const pClear1 = mgr.clearHistory();
+          const pC = persona._respond("r66c-c", "R66C_SUPERSEDED_C");
+          await Promise.resolve();
+          const pClear2 = mgr.clearHistory();
+          const pD = persona._respond("r66c-d", "R66C_VALID_D");
+          await Promise.resolve();
+          aInitRelease.resolve();
+          await Promise.all([pA, pClear1, pC, pClear2, pD]);
+
+          assert.equal(
+            hits.some((h) => h.body.includes("R66C_SUPERSEDED_C")),
+            false,
+            "R66-A (c): clear₂ invalidates previously queued C (0 model calls)",
+          );
+          assert.equal(
+            store.isMessageLocalOnly("r66c-clear2", { id: "r66c-c" }, () => false),
+            true,
+            "R66-A (c): invalidated C does NOT gain Remote provenance",
+          );
+          assert.equal(
+            hits.some((h) => h.body.includes("R66C_VALID_D")),
+            true,
+            "R66-A (c): D queued after clear₂ completes cleanly",
+          );
+          assert.equal(
+            JSON.stringify(mgr._history).includes("R66C_SUPERSEDED_C"),
+            false,
+            "R66-A (c): invalidated C does NOT appear in _history",
+          );
+          fx.dispose();
+        }
+
+        // Part (d) — Opus R65 P2-1: User `stopStreaming()` AFTER Remote `doStream` dispatched (1 hit,
+        // before first token) AND on a Local turn before first token MUST preserve prompt in `_history`!
+        {
+          const fx = await createRealFixture({ initialRaw: twoRemoteRaw });
+          const mgr = fx.mgr as unknown as {
+            _history: unknown[];
+            initializeAgent: () => Promise<void>;
+            setActiveProvider: (id: string) => Promise<void>;
+            stopStreaming: (reason?: string) => void;
+            generateResponse: (msg: string) => Promise<void>;
+          };
+          const hits: Array<{ model: string; body: string }> = [];
+          const remoteEntered = createDeferred();
+          let pauseRemoteOnce = true;
+          const localEntered = createDeferred();
+          let pauseLocalOnce = true;
+          const origCreateChat = fx.provReg.createChatModel!.bind(fx.provReg);
+          fx.provReg.createChatModel = (id: string, cfg?: unknown) => {
+            const modelName = String((cfg as { model?: string } | undefined)?.model ?? id);
+            const mdl = origCreateChat(id, cfg as never) as {
+              doStream?: (opts: { prompt?: unknown; abortSignal?: AbortSignal }) => Promise<unknown>;
+            };
+            if (typeof mdl?.doStream === "function") {
+              const origS = mdl.doStream.bind(mdl);
+              mdl.doStream = async (opts) => {
+                if (id !== BROWSER_LOCAL_PROVIDER_ID) {
+                  hits.push({ model: modelName, body: JSON.stringify(opts?.prompt ?? []) });
+                  if (pauseRemoteOnce) {
+                    pauseRemoteOnce = false;
+                    remoteEntered.resolve();
+                    return {
+                      stream: new ReadableStream({
+                        start(c) {
+                          opts?.abortSignal?.addEventListener("abort", () => {
+                            try {
+                              c.close();
+                            } catch {}
+                          }, { once: true });
+                        },
+                      }),
+                    };
+                  }
+                } else if (pauseLocalOnce) {
+                  pauseLocalOnce = false;
+                  localEntered.resolve();
+                  return {
+                    stream: new ReadableStream({
+                      start(c) {
+                        opts?.abortSignal?.addEventListener("abort", () => {
+                          try {
+                            c.close();
+                          } catch {}
+                        }, { once: true });
+                      },
+                    }),
+                  };
+                }
+                return await origS(opts);
+              };
+            }
+            return mdl;
+          };
+          const store = new LocalChatPrivacyStore();
+          const persona = {
+            _agent: mgr,
+            _settingsModel: fx.sm,
+            model: { id: "r66d-stop-after-dispatch", messages: [] as Array<{ id: string; body?: string; sender?: { bot?: boolean } }> },
+            async _respond(_msgId: string, body: string) {
+              await this._agent.generateResponse(body);
+            },
+          };
+          installZeroEgressPersonaGuard(
+            persona as unknown as Parameters<typeof installZeroEgressPersonaGuard>[0],
+            store,
+          );
+          await mgr.initializeAgent();
+
+          // 1. Remote stop after doStream dispatched (before first token):
+          const pRem = persona._respond("r66d-r1", "R66D_STOPPED_AFTER_DISPATCH");
+          await remoteEntered.promise;
+          mgr.stopStreaming("User stopped waiting for first token");
+          await pRem;
+          assert.equal(hits.length, 1, "R66-A (d): Remote doStream was dispatched once");
+          assert.ok(
+            JSON.stringify(mgr._history).includes("R66D_STOPPED_AFTER_DISPATCH"),
+            "R66-A (d): user-stopped Remote prompt after dispatch STAYS in _history",
+          );
+          assert.equal(
+            store.isMessageLocalOnly("r66d-stop-after-dispatch", { id: "r66d-r1" }, () => false),
+            false,
+            "R66-A (d): already-dispatched Remote prompt retains Remote provenance",
+          );
+          await persona._respond("r66d-r2", "R66D_FOLLOWUP");
+          assert.ok(
+            hits[1]?.body.includes("R66D_STOPPED_AFTER_DISPATCH"),
+            "R66-A (d): next Remote turn retains stopped prompt context",
+          );
+
+          // 2. Local stop before first token:
+          await mgr.setActiveProvider("L");
+          const pLoc = mgr.generateResponse("R66D_LOCAL_STOPPED");
+          await localEntered.promise;
+          mgr.stopStreaming("User stopped slow Local model");
+          await pLoc;
+          assert.ok(
+            JSON.stringify(mgr._history).includes("R66D_LOCAL_STOPPED"),
+            "R66-A (d): user-stopped Local prompt before first token STAYS in _history",
+          );
+          fx.dispose();
+        }
+      }
     },
   );
 });

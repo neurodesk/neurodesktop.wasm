@@ -3,6 +3,7 @@ export const BROWSER_LOCAL_PROVIDER_NAME = "Neurodesk Local (WebGPU/WASM — Zer
 const K_COMPLETER = "activeCompleterProvider" as const;
 const K_USE_SAME = "useSameProviderForChatAndCompleter" as const;
 const K_DEFAULT = "defaultProvider" as const;
+const OP_DIRECT_PROVIDERS = "direct-providers" as const;
 const COMP_DISABLED_MSG = "Blocked remote completion dispatch: inline completions are disabled.";
 const COMP_LOCAL_MSG = "Blocked remote completion dispatch: Neurodesk Local zero-egress mode is active.";
 
@@ -12,23 +13,26 @@ export const BROWSER_LOCAL_MODELS = [
   "HuggingFaceTB/SmolLM2-135M-Instruct",
 ] as const;
 
+const [M_QWEN, M_SMOL_360, M_SMOL_135] = BROWSER_LOCAL_MODELS;
+const DEFAULT_LOCAL_DTYPE = { webgpu: "q4f16", wasm: "q4" };
+
 export const BROWSER_LOCAL_MODEL_INFO: Record<string, { contextWindow: number }> = {
-  "onnx-community/Qwen2.5-0.5B-Instruct": { contextWindow: 8192 },
-  "HuggingFaceTB/SmolLM2-360M-Instruct": { contextWindow: 4096 },
-  "HuggingFaceTB/SmolLM2-135M-Instruct": { contextWindow: 4096 },
+  [M_QWEN]: { contextWindow: 8192 },
+  [M_SMOL_360]: { contextWindow: 4096 },
+  [M_SMOL_135]: { contextWindow: 4096 },
 };
 
 export const BROWSER_LOCAL_MODEL_DTYPES: Record<string, { webgpu: string; wasm: string }> = {
-  "onnx-community/Qwen2.5-0.5B-Instruct": { webgpu: "q4f16", wasm: "q4" },
-  "HuggingFaceTB/SmolLM2-360M-Instruct": { webgpu: "q4f16", wasm: "q4" },
-  "HuggingFaceTB/SmolLM2-135M-Instruct": { webgpu: "q4f16", wasm: "q4" },
+  [M_QWEN]: { ...DEFAULT_LOCAL_DTYPE },
+  [M_SMOL_360]: { ...DEFAULT_LOCAL_DTYPE },
+  [M_SMOL_135]: { ...DEFAULT_LOCAL_DTYPE },
 };
 
 /** Recommended minimum device RAM (GiB) per built-in local ONNX model. */
 export const BROWSER_LOCAL_MODEL_MEMORY_GB: Record<string, number> = {
-  "onnx-community/Qwen2.5-0.5B-Instruct": 4,
-  "HuggingFaceTB/SmolLM2-360M-Instruct": 3,
-  "HuggingFaceTB/SmolLM2-135M-Instruct": 2,
+  [M_QWEN]: 4,
+  [M_SMOL_360]: 3,
+  [M_SMOL_135]: 2,
 };
 
 /**
@@ -649,6 +653,16 @@ function isUncertainLockEnforced(
   return true;
 }
 
+const DISPATCHED_ABORT_SIGNALS = new WeakSet<object>();
+
+export function isRemoteModelDispatchedForSignal(
+  model: unknown,
+  signal: unknown,
+): boolean | undefined {
+  if (!model || typeof model !== "object" || !GUARDED_REMOTE_MODELS.has(model)) return undefined;
+  return Boolean(signal && typeof signal === "object" && DISPATCHED_ABORT_SIGNALS.has(signal));
+}
+
 function wrapRemoteModelDispatch(
   model: unknown,
   guardCheck: () => void,
@@ -662,16 +676,19 @@ function wrapRemoteModelDispatch(
   // own property, while preserving `instanceof`, `in`, getters, and JS `#private` fields.
   const targetObj = model as Record<PropertyKey, unknown>;
   const shadow = Object.create(Object.getPrototypeOf(targetObj)) as Record<PropertyKey, unknown>;
+  const runGuarded = async (fn: (...a: unknown[]) => unknown, args: unknown[]) => {
+    if (quickCheck) quickCheck();
+    if (beforeCheck) await beforeCheck();
+    guardCheck();
+    const sig = (args[0] as { abortSignal?: unknown } | undefined)?.abortSignal;
+    if (sig && typeof sig === "object") DISPATCHED_ABORT_SIGNALS.add(sig);
+    return fn.apply(targetObj, args);
+  };
   const wrapped = new Proxy(shadow, {
     get(_shadow, prop) {
       const value = Reflect.get(targetObj, prop, targetObj);
       if ((prop === "doGenerate" || prop === "doStream") && typeof value === "function") {
-        return async (...args: unknown[]) => {
-          if (quickCheck) quickCheck();
-          if (beforeCheck) await beforeCheck();
-          guardCheck();
-          return value.apply(targetObj, args);
-        };
+        return (...args: unknown[]) => runGuarded(value as (...a: unknown[]) => unknown, args);
       }
       return typeof value === "function" ? value.bind(targetObj) : value;
     },
@@ -685,16 +702,11 @@ function wrapRemoteModelDispatch(
       const desc = Reflect.getOwnPropertyDescriptor(targetObj, prop);
       if (!desc) return undefined;
       if ((prop === "doGenerate" || prop === "doStream") && typeof desc.value === "function") {
-        const origFn = desc.value as (...args: unknown[]) => unknown;
+        const origFn = desc.value as (...a: unknown[]) => unknown;
         return {
           ...desc,
           configurable: true,
-          value: async (...args: unknown[]) => {
-            if (quickCheck) quickCheck();
-            if (beforeCheck) await beforeCheck();
-            guardCheck();
-            return origFn.apply(targetObj, args);
-          },
+          value: (...args: unknown[]) => runGuarded(origFn, args),
         };
       }
       return { ...desc, configurable: true };
@@ -3605,22 +3617,22 @@ function ensurePluginSettingsController(
         trackProviderList(compositeProviders);
       }
     }
-    if (captureAll || updatedKey === "defaultProvider" || wrapRegistry) {
+    if (captureAll || updatedKey === K_DEFAULT || wrapRegistry) {
       lastDurableDefaultProvider =
         typeof rs?.composite?.[K_DEFAULT] === "string"
           ? rs.composite[K_DEFAULT]
           : model.config?.[K_DEFAULT];
     }
-    if (captureAll || updatedKey === "providers" || updatedKey === "defaultProvider" || wrapRegistry) {
+    if (captureAll || updatedKey === "providers" || updatedKey === K_DEFAULT || wrapRegistry) {
       reconcileReassignedImplicitLocalManagers(lastDurableProviders, lastDurableDefaultProvider);
     }
-    if (captureAll || updatedKey === "activeCompleterProvider" || wrapRegistry) {
+    if (captureAll || updatedKey === K_COMPLETER || wrapRegistry) {
       lastDurableCompleterProvider =
         typeof rs?.composite?.[K_COMPLETER] === "string"
           ? rs.composite[K_COMPLETER]
           : model.config?.[K_COMPLETER];
     }
-    if (captureAll || updatedKey === "useSameProviderForChatAndCompleter" || wrapRegistry) {
+    if (captureAll || updatedKey === K_USE_SAME || wrapRegistry) {
       lastDurableUseSameForCompleter =
         typeof rs?.composite?.[K_USE_SAME] === "boolean"
           ? rs.composite[K_USE_SAME]
@@ -4134,7 +4146,7 @@ function ensurePluginSettingsController(
           directHadVerifiedDurableAtCall = hasVerified();
           directDurableEpochAtCall = providersDurableEpoch;
           myDirectOp = {
-            kind: "direct-providers",
+            kind: OP_DIRECT_PROVIDERS,
             submittedProviders,
             executedAgainstDuplicate: false,
             status: "pending",
@@ -4234,7 +4246,7 @@ function ensurePluginSettingsController(
           throw new Error(dupMsg);
         }
         if (failedSessionAtCall && activeSessions.has(failedSessionAtCall)) {
-          if (key === "providers" || key === "defaultProvider" || key === "activeCompleterProvider") {
+          if (key === "providers" || key === K_DEFAULT || key === K_COMPLETER) {
             restoreMemoryOnFailure(isProvidersWrite && isModelInPlaceWrite);
           }
           throw new Error(
@@ -4243,7 +4255,7 @@ function ensurePluginSettingsController(
         }
         // Guard against persisting a dangling default/completer provider ID whose creation failed.
         if (
-          (key === "defaultProvider" || key === "activeCompleterProvider") &&
+          (key === K_DEFAULT || key === K_COMPLETER) &&
           typeof submittedValue === "string" &&
           submittedValue.length > 0 &&
           hasVerified() &&
@@ -4390,7 +4402,7 @@ function ensurePluginSettingsController(
             // - Any failed `direct-providers` predecessor's attempted patch is stripped from the
             //   computed delta regardless of whether it occurred before or after an `upload`,
             //   preventing both rejected-key resurrection AND obsolete-credential overwrites.
-            if (myDirectOp && myDirectOp.kind === "direct-providers") {
+            if (myDirectOp && myDirectOp.kind === OP_DIRECT_PROVIDERS) {
               myDirectOp.executedAgainstDuplicate = durableDuplicateId !== undefined;
             }
             let lastSucceededIdx = -1;
@@ -4409,11 +4421,11 @@ function ensurePluginSettingsController(
 
             const hasFailedDuplicateRepair = directPendingPredecessors.some(
               (op) =>
-                op.kind === "direct-providers" &&
+                op.kind === OP_DIRECT_PROVIDERS &&
                 op.status === "failed" &&
                 op.executedAgainstDuplicate,
             );
-            if (hasFailedDuplicateRepair && lastSucceededOp?.kind !== "direct-providers") {
+            if (hasFailedDuplicateRepair && lastSucceededOp?.kind !== OP_DIRECT_PROVIDERS) {
               if (hasVerified()) {
                 restoreMemoryFromDurableCheckpoint(getModel());
               }
@@ -4424,7 +4436,7 @@ function ensurePluginSettingsController(
             }
 
             let succeededBase: LocalModelProviderConfigLike[];
-            if (lastSucceededOp?.kind === "direct-providers") {
+            if (lastSucceededOp?.kind === OP_DIRECT_PROVIDERS) {
               succeededBase =
                 lastSucceededOp.effectiveBaselineProviders ?? lastSucceededOp.submittedProviders;
             } else if (lastSucceededOp?.kind === "remove-providers") {
@@ -4466,9 +4478,9 @@ function ensurePluginSettingsController(
                 for (let i = 0; i < directPendingPredecessors.length; i++) {
                   const pred = directPendingPredecessors[i];
                   const isFailedDirect =
-                    pred.kind === "direct-providers" && pred.status === "failed";
+                    pred.kind === OP_DIRECT_PROVIDERS && pred.status === "failed";
                   const isSupersededPreUploadDirect =
-                    pred.kind === "direct-providers" &&
+                    pred.kind === OP_DIRECT_PROVIDERS &&
                     pred.status === "succeeded" &&
                     lastSucceededUploadIdx >= 0 &&
                     i < lastSucceededUploadIdx;
@@ -4477,7 +4489,7 @@ function ensurePluginSettingsController(
                   for (let j = i - 1; j >= 0; j--) {
                     const earlier = directPendingPredecessors[j];
                     if (earlier.status !== "succeeded") continue;
-                    if (earlier.kind === "direct-providers") {
+                    if (earlier.kind === OP_DIRECT_PROVIDERS) {
                       predBase =
                         earlier.effectiveBaselineProviders ?? earlier.submittedProviders;
                       break;
@@ -4504,7 +4516,7 @@ function ensurePluginSettingsController(
                   lastDurableProviders,
                   directDelta,
                 );
-                if (myDirectOp && myDirectOp.kind === "direct-providers") {
+                if (myDirectOp && myDirectOp.kind === OP_DIRECT_PROVIDERS) {
                   try {
                     myDirectOp.effectiveBaselineProviders = applyProviderDelta(
                       succeededBase,
@@ -4574,7 +4586,7 @@ function ensurePluginSettingsController(
             setRoutingLocks(true);
             return;
           }
-          if (key === "defaultProvider") {
+          if (key === K_DEFAULT) {
             if (idMayBeLocal(effectiveValue)) {
               uncertainLocalChatLock = true;
               uncertainLocalCompletionLock = true;
@@ -4583,13 +4595,13 @@ function ensurePluginSettingsController(
             }
             return;
           }
-          if (key === "activeCompleterProvider") {
+          if (key === K_COMPLETER) {
             if (isMissingOrLocalCompleterTarget(effectiveValue)) {
               uncertainLocalCompletionLock = true;
             }
             return;
           }
-          if (key === "useSameProviderForChatAndCompleter") {
+          if (key === K_USE_SAME) {
             if (effectiveValue === false) {
               const completerCandidates: Array<string | undefined> = [
                 getModel().config?.[K_COMPLETER],
@@ -4754,7 +4766,7 @@ function ensurePluginSettingsController(
         if (myDirectOp && myDirectOp.status === "pending") {
           myDirectOp.status = "failed";
           if (
-            myDirectOp.kind === "direct-providers" &&
+            myDirectOp.kind === OP_DIRECT_PROVIDERS &&
             !myDirectOp.executedAgainstDuplicate &&
             (findDuplicateProviderId(lastDurableProviders) !== undefined ||
               findDuplicateProviderId(directDurableSnapshotAtCall) !== undefined)
