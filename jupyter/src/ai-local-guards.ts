@@ -413,6 +413,7 @@ export function installZeroEgressAgentManagerGuard(
   let eventOriginTrackingActive = false;
   const localOriginMessages = new WeakSet<object>();
   const remoteOriginMessages = new WeakSet<object>();
+  const streamedUserMsgs = new WeakSet<object>();
   const pendingBindings = new Map<string, ApprovalBinding>();
   const approvalIdBindings = new Map<string, ApprovalBinding>();
   const toolCallBindings = new Map<string, ApprovalBinding>();
@@ -727,10 +728,20 @@ export function installZeroEgressAgentManagerGuard(
           throw makeAbortError();
         }
       }
-      for (const g of matchedGens) {
-        g.sent = true;
-        if (isFirstStep && matchedGens.length === 1 && matchedUserMsg !== undefined) {
-          g.uMsg = matchedUserMsg;
+      if (isFirstStep) {
+        // Claim ONLY ONE unstreamed generation for this Step-1 stream so concurrent identical-text
+        // generations under recovery do not exhaust unstreamed candidates prematurely (Codex R60 P2 #3).
+        const owner = matchedGens.find((g) => !g.sent) ?? matchedGens[0];
+        if (owner) {
+          owner.sent = true;
+          if (matchedUserMsg !== undefined) {
+            owner.uMsg = matchedUserMsg;
+            if (isObj(matchedUserMsg)) streamedUserMsgs.add(matchedUserMsg);
+          }
+        }
+      } else {
+        for (const g of matchedGens) {
+          g.sent = true;
         }
       }
 
@@ -1130,7 +1141,7 @@ export function installZeroEgressAgentManagerGuard(
         (turn?.rKey &&
           liveEntryCfg?.provider !== LOCAL_ID &&
           liveRemoteKey !== turn.rKey) ||
-        (tracksEndpointKey && !entryClaimsLocal && !liveRemoteKey && this._agent)
+        (tracksEndpointKey && !entryClaimsLocal && !liveRemoteKey)
       ) {
         rejectBeforeStart(PROVIDER_SWITCHED_MSG, false);
         return;
@@ -1204,7 +1215,13 @@ export function installZeroEgressAgentManagerGuard(
         if (gen.blocked && !gen.sent && isArr(hist)) {
           for (let i = hist.length - 1; i >= 0; i--) {
             const entry = hist[i] as { role?: unknown; content?: unknown } | undefined;
-            if (!gen.seen.has(entry) && isObj(entry) && entry.role === "user" && entry.content === gen.msg) {
+            if (
+              !gen.seen.has(entry) &&
+              isObj(entry) &&
+              !streamedUserMsgs.has(entry) &&
+              entry.role === "user" &&
+              entry.content === gen.msg
+            ) {
               const next = hist[i + 1] as { role?: unknown } | undefined;
               const dropNext = isObj(next) && next.role === "assistant" && !gen.seen.has(next);
               hist.splice(i, dropNext ? 2 : 1);
@@ -1786,11 +1803,19 @@ export function installZeroEgressPersonaGuard(
         !targetProvider &&
         Boolean(isLocalProviderConfigId(mgr?.activeProvider) || (mgr && isLocalBound(mgr)));
       const entryStartedLocal = pickIsLocal || startedLocalAtEntry;
+      const settingsForLookup = mgr?._settingsModel ?? this._settingsModel;
+      const hasProviderLookup = isFn(settingsForLookup?.getProvider);
       const endpointKeyFor = (id: unknown): string | undefined =>
-        getRemoteEndpointKey(mgr?._settingsModel ? mgr : { _settingsModel: this._settingsModel }, id);
+        getRemoteEndpointKey({ _settingsModel: settingsForLookup }, id);
       const intendedRemoteKeyAtEntry = !entryStartedLocal
         ? endpointKeyFor(targetProvider ?? mgr?.activeProvider)
         : undefined;
+      // Reject an unresolved non-Local submission immediately so async attachment reads never
+      // adopt a different provider switched in mid-flight (Codex R60 P1 #2).
+      if (!entryStartedLocal && hasProviderLookup && !intendedRemoteKeyAtEntry) {
+        emitAgentError(mgr, PROVIDER_SWITCHED_MSG);
+        return;
+      }
 
       const checkSwitchedAway = (): boolean => {
         if (entryStartedLocal && !isLocalProviderConfigId(mgr?.activeProvider)) {

@@ -22011,7 +22011,11 @@ test("Wave AH Round 28 regressions (real SettingRegistry 4.6.7 + Jupyternaut 0.2
               attachments && attachments.length > 0
                 ? [
                     { type: "text", text: body },
-                    { type: "text", text: `ATTACHMENT:${String(attachments[0])}` },
+                    {
+                      type: "file",
+                      data: `data:image/png;base64,${Buffer.from(String(attachments[0])).toString("base64")}`,
+                      mediaType: "image/png",
+                    },
                   ]
                 : body;
             await (this._agent as unknown as { generateResponse: (m: unknown) => Promise<void> }).generateResponse(
@@ -22039,13 +22043,15 @@ test("Wave AH Round 28 regressions (real SettingRegistry 4.6.7 + Jupyternaut 0.2
         await pR;
 
         assert.equal(r59bErrors.length, 0, "R59-B (a): zero errors emitted during concurrent multimodal attachment turns");
+        const rB64 = Buffer.from("R_IMG_PNG").toString("base64");
+        const sB64 = Buffer.from("S_IMG_PNG").toString("base64");
         assert.ok(
-          hits.some((h) => h.model === "model-r" && h.body.includes("R_IMG_PNG")),
-          "R59-B (a): R streamed its own describe + R_IMG_PNG prompt",
+          hits.some((h) => h.model === "model-r" && h.body.includes(rB64)),
+          "R59-B (a): R streamed its own describe + R_IMG_PNG file part",
         );
         assert.ok(
-          hits.some((h) => h.model === "model-s" && h.body.includes("S_IMG_PNG")),
-          "R59-B (a): S streamed its own describe + S_IMG_PNG prompt without colliding on caption",
+          hits.some((h) => h.model === "model-s" && h.body.includes(sB64)),
+          "R59-B (a): S streamed its own describe + S_IMG_PNG file part without colliding on caption",
         );
         assert.equal(
           store.isMessageLocalOnly("r59b-chat", { id: "r59b-r" }, () => false),
@@ -22292,9 +22298,10 @@ test("Wave AH Round 28 regressions (real SettingRegistry 4.6.7 + Jupyternaut 0.2
         fx.dispose();
       }
 
-      // R60-A (Codex R59 P1 #1): Concurrent completed generation A finishing right after B appends
-      // its unsent initialization-error history MUST NOT mark B's unsent prompt known in B.knownHist!
-      {
+      // R60-A (Codex R59 P1 #1 + Opus R60 P3-2/P3-3): Concurrent completed generation A finishing
+      // alongside B's unsent initialization-error history MUST NOT mark B's unsent prompt known in
+      // B.seen — for BOTH distinct texts AND identical texts (preserving A's reply & stripping B's error)!
+      for (const textMode of ["distinct", "identical"] as const) {
         const twoRemoteRaw = JSON.stringify({
           providers: [
             { id: "L", name: "Local", provider: BROWSER_LOCAL_PROVIDER_ID, model: qwenId },
@@ -22347,10 +22354,12 @@ test("Wave AH Round 28 regressions (real SettingRegistry 4.6.7 + Jupyternaut 0.2
           }
           return out;
         };
-        const pA = mgr.generateResponse("R60A_GEN_A");
+        const promptA = textMode === "identical" ? "R60A_SAME_TEXT" : "R60A_GEN_A";
+        const promptB = textMode === "identical" ? "R60A_SAME_TEXT" : "R60A_UNSENT_B";
+        const pA = mgr.generateResponse(promptA);
         await aPaused.promise;
 
-        // Simulate transient init failure leaving `_agent = null`, then start R generation B (`UNSENT_B`)
+        // Simulate transient init failure leaving `_agent = null`, then start R generation B
         mgr._agent = null;
         const bInitEntered = createDeferred();
         const bInitRelease = createDeferred();
@@ -22365,41 +22374,63 @@ test("Wave AH Round 28 regressions (real SettingRegistry 4.6.7 + Jupyternaut 0.2
           }
           return mRes;
         };
-        const pB = mgr.generateResponse("R60A_UNSENT_B");
+        const pB = mgr.generateResponse(promptB);
         await bInitEntered.promise;
 
         // Switch to S, release B's init so B appends its error entry, and release A concurrently!
         const pSwitchS = mgr.setActiveProvider("S");
         bInitRelease.resolve();
-        queueMicrotask(() => aRelease.resolve());
+        queueMicrotask(() => {
+          if (textMode === "identical") {
+            queueMicrotask(() => aRelease.resolve());
+          } else {
+            aRelease.resolve();
+          }
+        });
         await Promise.all([pA, pB, pSwitchS]);
 
+        const histJson = JSON.stringify(mgr._history);
         assert.equal(
-          JSON.stringify(mgr._history).includes("R60A_UNSENT_B"),
+          histJson.includes("Failed to initialize agent"),
           false,
-          "R60-A: B's unsent prompt stripped even when concurrent A completed alongside B's error push",
+          `R60-A (${textMode}): B's unsent initialization error was stripped from _history`,
         );
-        await mgr.generateResponse("R60A_NEXT_S");
+        if (textMode === "distinct") {
+          assert.equal(
+            histJson.includes("R60A_UNSENT_B"),
+            false,
+            "R60-A (distinct): B's unsent prompt stripped even when concurrent A completed alongside B's error push",
+          );
+        } else {
+          assert.ok(
+            histJson.includes("R60A_SAME_TEXT") && histJson.includes("ok"),
+            "R60-A (identical): A's completed user prompt and reply survived while B's error pair was stripped",
+          );
+        }
+        await mgr.generateResponse(`R60A_NEXT_S_${textMode}`);
         assert.ok(
-          hits.some((h) => h.model === "model-s" && h.body.includes("R60A_NEXT_S")),
-          "R60-A: next S prompt dispatched cleanly to model-s",
+          hits.some((h) => h.model === "model-s" && h.body.includes(`R60A_NEXT_S_${textMode}`)),
+          `R60-A (${textMode}): next S prompt dispatched cleanly to model-s`,
         );
-        assert.equal(
-          hits.some((h) => h.model === "model-s" && h.body.includes("R60A_UNSENT_B")),
-          false,
-          "R60-A: model-s NEVER receives R60A_UNSENT_B",
-        );
+        if (textMode === "distinct") {
+          assert.equal(
+            hits.some((h) => h.model === "model-s" && h.body.includes("R60A_UNSENT_B")),
+            false,
+            "R60-A (distinct): model-s NEVER receives R60A_UNSENT_B",
+          );
+        }
         fx.dispose();
       }
 
-      // R60-B (Codex R59 P1 #2): Newly submitted prompts when the live provider is ALREADY deleted
-      // or unresolved (cached R agent still live) MUST be blocked with 0 dispatch to `model-r`, and
-      // rebuilding the cached agent during removal MUST drop `_agent = null`!
-      for (const removeKind of ["deletedId", "removeProvider"] as const) {
+      // R60-B + R61-A (Codex R59 P1 #2 & R60 P1 #1): Newly submitted prompts when the live provider is
+      // deleted/unresolved (BOTH cached live `_agent` AND awaited cleared `_agent === null`) MUST be
+      // rejected with 0 dispatch, leave `_history` clean, and NEVER leak to a subsequent `S` prompt!
+      for (const removeKind of ["deletedId", "removeProvider", "awaitedDeletedId", "awaitedRemoveProvider"] as const) {
         const twoRemoteRaw = JSON.stringify({
           providers: [
             { id: "L", name: "Local", provider: BROWSER_LOCAL_PROVIDER_ID, model: qwenId },
             { id: "R", name: "RemoteR", provider: "openai", model: "model-r", apiKey: "sk-r" },
+            { id: "S", name: "RemoteS", provider: "openai", model: "model-s", apiKey: "sk-s" },
           ],
           defaultProvider: "R",
           useSameProviderForChatAndCompleter: true,
@@ -22408,26 +22439,28 @@ test("Wave AH Round 28 regressions (real SettingRegistry 4.6.7 + Jupyternaut 0.2
         const fx = await createRealFixture({ initialRaw: twoRemoteRaw });
         const mgr = fx.mgr as unknown as {
           _agent: unknown;
+          _history: unknown[];
           _rebuildAgent: () => void;
           _agentEvent?: { connect?: (fn: (s: unknown, e: { type: string; data?: { error?: { message?: string } } }) => void) => void };
           initializeAgent: () => Promise<void>;
           setActiveProvider: (id: string) => Promise<void>;
           generateResponse: (msg: string) => Promise<void>;
         };
-        const hits: string[] = [];
+        const hits: Array<{ model: string; body: string }> = [];
         const errors: string[] = [];
         mgr._agentEvent?.connect?.((_s, ev) => {
           if (ev?.type === "error") errors.push(String(ev.data?.error?.message ?? ""));
         });
         const origCreateChat = fx.provReg.createChatModel!.bind(fx.provReg);
         fx.provReg.createChatModel = (id: string, cfg?: unknown) => {
+          const modelName = String((cfg as { model?: string } | undefined)?.model ?? id);
           const mdl = origCreateChat(id, cfg as never) as {
             doStream?: (opts: { prompt?: unknown }) => Promise<unknown>;
           };
           if (id !== BROWSER_LOCAL_PROVIDER_ID && typeof mdl?.doStream === "function") {
             const origStream = mdl.doStream.bind(mdl);
             mdl.doStream = async (opts) => {
-              hits.push(JSON.stringify(opts?.prompt ?? []));
+              hits.push({ model: modelName, body: JSON.stringify(opts?.prompt ?? []) });
               return await origStream(opts);
             };
           }
@@ -22438,24 +22471,47 @@ test("Wave AH Round 28 regressions (real SettingRegistry 4.6.7 + Jupyternaut 0.2
 
         if (removeKind === "deletedId") {
           void mgr.setActiveProvider("deleted");
+        } else if (removeKind === "awaitedDeletedId") {
+          await mgr.setActiveProvider("deleted");
+        } else if (removeKind === "removeProvider") {
+          void (fx.sm as unknown as { removeProvider: (id: string) => Promise<void> }).removeProvider("R");
         } else {
           await (fx.sm as unknown as { removeProvider: (id: string) => Promise<void> }).removeProvider("R");
+          await mgr.initializeAgent();
         }
-        await mgr.generateResponse(`R60B_AFTER_REMOVAL_${removeKind}`);
+        const blockedPrompt = `R60B_UNRESOLVED_${removeKind}`;
+        await mgr.generateResponse(blockedPrompt);
         assert.equal(
-          hits.some((h) => h.includes(`R60B_AFTER_REMOVAL_${removeKind}`)),
+          hits.some((h) => h.body.includes(blockedPrompt)),
           false,
-          `R60-B (${removeKind}): cached R agent NEVER dispatches new prompt after provider removal/unresolved switch`,
+          `R60-B (${removeKind}): NEVER dispatches unresolved prompt`,
         );
         assert.ok(
           errors.length >= 1,
           `R60-B (${removeKind}): emits error event when live provider is unresolved`,
+        );
+        assert.equal(
+          JSON.stringify(mgr._history).includes(blockedPrompt),
+          false,
+          `R60-B (${removeKind}): unresolved prompt is NOT retained in _history`,
         );
         mgr._rebuildAgent();
         assert.equal(
           mgr._agent,
           null,
           `R60-B (${removeKind}): rebuilding cached Remote agent while live provider is unresolved drops _agent`,
+        );
+
+        await mgr.setActiveProvider("S");
+        await mgr.generateResponse(`R60B_NEXT_S_${removeKind}`);
+        assert.ok(
+          hits.some((h) => h.model === "model-s" && h.body.includes(`R60B_NEXT_S_${removeKind}`)),
+          `R60-B (${removeKind}): subsequent S prompt succeeds on model-s`,
+        );
+        assert.equal(
+          hits.some((h) => h.model === "model-s" && h.body.includes(blockedPrompt)),
+          false,
+          `R60-B (${removeKind}): model-s NEVER receives earlier unresolved prompt`,
         );
         fx.dispose();
       }
@@ -22506,14 +22562,21 @@ test("Wave AH Round 28 regressions (real SettingRegistry 4.6.7 + Jupyternaut 0.2
           generateResponse: (msg: string) => Promise<void>;
         };
         mgr.setSelectedTools(["execute_command"]);
+        // Wire `_agentSettings.config.commandsRequiringApproval` so Jupyternaut genuinely emits
+        // `tool_approval_request` and exercises the `!isFirstStep` `byUserMsg` continuation (Opus R60 P3-1)!
+        (mgr as unknown as { _agentSettings?: unknown })._agentSettings = {
+          config: { commandsRequiringApproval: ["demo:cmd"] },
+        };
 
         const rStreamEntered = createDeferred();
         const rStreamRelease = createDeferred();
         let pauseROnce = true;
         let sCalls = 0;
+        let approvalRequests = 0;
         const sErrors: string[] = [];
         mgr._agentEvent?.connect?.((_s, ev) => {
           if (ev?.type === "tool_approval_request" && ev.data?.toolCallId) {
+            approvalRequests += 1;
             queueMicrotask(() => mgr.approveToolCall(ev.data!.toolCallId!));
           } else if (ev?.type === "error") {
             sErrors.push(String(ev.data?.error?.message ?? ""));
@@ -22602,6 +22665,7 @@ test("Wave AH Round 28 regressions (real SettingRegistry 4.6.7 + Jupyternaut 0.2
         rStreamRelease.resolve();
         await pR;
 
+        assert.equal(approvalRequests, 1, "R60-C: real tool_approval_request was emitted and approved");
         assert.equal(sCalls, 2, "R60-C: S completed both Step 1 and post-approval Step 2 on model-s");
         assert.equal(toolExecCount, 1, "R60-C: approved execute_command executed once without colliding with R");
         assert.equal(
@@ -22618,6 +22682,197 @@ test("Wave AH Round 28 regressions (real SettingRegistry 4.6.7 + Jupyternaut 0.2
           store.isMessageLocalOnly("r60c-chat", { id: "r60c-s" }, () => false),
           false,
           "R60-C: completed S prompt retained Remote provenance",
+        );
+        fx.dispose();
+      }
+
+      // R61-B (Codex R60 P1 #2): An unresolved Persona submission (after unawaited `setActiveProvider("deleted")`)
+      // with an attachment MUST be rejected immediately and NEVER adopt `S` if switched mid-flight!
+      {
+        const twoRemoteRaw = JSON.stringify({
+          providers: [
+            { id: "L", name: "Local", provider: BROWSER_LOCAL_PROVIDER_ID, model: qwenId },
+            { id: "R", name: "RemoteR", provider: "openai", model: "model-r", apiKey: "sk-r" },
+            { id: "S", name: "RemoteS", provider: "openai", model: "model-s", apiKey: "sk-s" },
+          ],
+          defaultProvider: "R",
+          useSameProviderForChatAndCompleter: true,
+          toolsEnabled: true,
+        });
+        const fx = await createRealFixture({ initialRaw: twoRemoteRaw });
+        const mgr = fx.mgr as unknown as {
+          _agentEvent?: { connect?: (fn: (s: unknown, e: { type: string; data?: { error?: { message?: string } } }) => void) => void };
+          initializeAgent: () => Promise<void>;
+          setActiveProvider: (id: string) => Promise<void>;
+          generateResponse: (msg: unknown) => Promise<void>;
+        };
+        const hits: Array<{ model: string; body: string }> = [];
+        const errors: string[] = [];
+        mgr._agentEvent?.connect?.((_s, ev) => {
+          if (ev?.type === "error") errors.push(String(ev.data?.error?.message ?? ""));
+        });
+        const origCreateChat = fx.provReg.createChatModel!.bind(fx.provReg);
+        fx.provReg.createChatModel = (id: string, cfg?: unknown) => {
+          const modelName = String((cfg as { model?: string } | undefined)?.model ?? id);
+          const mdl = origCreateChat(id, cfg as never) as {
+            doStream?: (opts: { prompt?: unknown }) => Promise<unknown>;
+          };
+          if (id !== BROWSER_LOCAL_PROVIDER_ID && typeof mdl?.doStream === "function") {
+            const origStream = mdl.doStream.bind(mdl);
+            mdl.doStream = async (opts) => {
+              hits.push({ model: modelName, body: JSON.stringify(opts?.prompt ?? []) });
+              return await origStream(opts);
+            };
+          }
+          return mdl;
+        };
+        const store = new LocalChatPrivacyStore();
+        let attachCalls = 0;
+        const persona = {
+          _agent: mgr,
+          _settingsModel: fx.sm,
+          model: { id: "r61b-chat", messages: [] as Array<{ id: string; body?: string; sender?: { bot?: boolean } }> },
+          async _respond(_msgId: string, body: string, attachments?: unknown[], provider?: string) {
+            if (provider && fx.sm.getProvider?.(provider) && (this._agent as { activeProvider?: string }).activeProvider !== provider) {
+              await this._agent.setActiveProvider(provider);
+            }
+            if (attachments && attachments.length > 0) {
+              attachCalls += 1;
+              await Promise.resolve();
+            }
+            await this._agent.generateResponse(`${body} [SECRET_FILE_CONTENTS]`);
+          },
+        };
+        installZeroEgressPersonaGuard(
+          persona as unknown as Parameters<typeof installZeroEgressPersonaGuard>[0],
+          store,
+        );
+
+        await mgr.initializeAgent();
+        void mgr.setActiveProvider("deleted");
+        const pUnresolved = persona._respond("r61b-1", "R61B_UNRESOLVED_ATTACH", [{ type: "file", value: "note.txt" }]);
+        await mgr.setActiveProvider("S");
+        await pUnresolved;
+
+        assert.equal(attachCalls, 0, "R61-B: unresolved Persona submission rejected before processing attachments");
+        assert.equal(
+          hits.some((h) => h.body.includes("R61B_UNRESOLVED_ATTACH") || h.body.includes("SECRET_FILE_CONTENTS")),
+          false,
+          "R61-B: model-s NEVER receives unresolved prompt or attachment contents",
+        );
+        assert.ok(
+          errors.some((m) => m.includes("Provider switched before response started.")),
+          "R61-B: emits provider-switch error for unresolved Persona submission",
+        );
+        assert.equal(
+          store.isMessageLocalOnly("r61b-chat", { id: "r61b-1" }, () => false),
+          true,
+          "R61-B: rejected unresolved prompt does NOT gain Remote provenance",
+        );
+        fx.dispose();
+      }
+
+      // R61-C (Codex R60 P2 #3): Multiple pending identical-text `"yes"` generations submitted to `S`
+      // during recovery while `R` is paused streaming `"yes"` MUST each claim one unstreamed entry so
+      // BOTH `S` prompts dispatch cleanly, 0 errors are emitted, and `R` keeps Remote provenance!
+      {
+        const twoRemoteRaw = JSON.stringify({
+          providers: [
+            { id: "L", name: "Local", provider: BROWSER_LOCAL_PROVIDER_ID, model: qwenId },
+            { id: "R", name: "RemoteR", provider: "openai", model: "model-r", apiKey: "sk-r" },
+            { id: "S", name: "RemoteS", provider: "openai", model: "model-s", apiKey: "sk-s" },
+          ],
+          defaultProvider: "R",
+          useSameProviderForChatAndCompleter: true,
+          toolsEnabled: true,
+        });
+        const fx = await createRealFixture({ initialRaw: twoRemoteRaw });
+        const mgr = fx.mgr as unknown as {
+          _agentEvent?: { connect?: (fn: (s: unknown, e: { type: string; data?: { error?: { message?: string } } }) => void) => void };
+          initializeAgent: () => Promise<void>;
+          setActiveProvider: (id: string) => Promise<void>;
+          generateResponse: (msg: string) => Promise<void>;
+        };
+        const rStreamEntered = createDeferred();
+        const rStreamRelease = createDeferred();
+        const s1Entered = createDeferred();
+        const s1Release = createDeferred();
+        let pauseR = true;
+        let failSOnce = true;
+        let sDispatches = 0;
+        const errors: string[] = [];
+        mgr._agentEvent?.connect?.((_s, ev) => {
+          if (ev?.type === "error") errors.push(String(ev.data?.error?.message ?? ""));
+        });
+        const origCreateChat = fx.provReg.createChatModel!.bind(fx.provReg);
+        fx.provReg.createChatModel = (id: string, cfg?: unknown) => {
+          const modelName = String((cfg as { model?: string } | undefined)?.model ?? id);
+          if (modelName === "model-s" && failSOnce) {
+            failSOnce = false;
+            throw new Error("Transient S recovery failure");
+          }
+          const mdl = origCreateChat(id, cfg as never) as {
+            doStream?: (opts: { prompt?: unknown }) => Promise<unknown>;
+          };
+          if (id !== BROWSER_LOCAL_PROVIDER_ID && typeof mdl?.doStream === "function") {
+            const origS = mdl.doStream.bind(mdl);
+            mdl.doStream = async (opts) => {
+              if (modelName === "model-r" && pauseR) {
+                pauseR = false;
+                rStreamEntered.resolve();
+                await rStreamRelease.promise;
+              } else if (modelName === "model-s") {
+                sDispatches += 1;
+                if (sDispatches === 1) {
+                  s1Entered.resolve();
+                  await s1Release.promise;
+                }
+              }
+              return await origS(opts);
+            };
+          }
+          return mdl;
+        };
+        const store = new LocalChatPrivacyStore();
+        const persona = {
+          _agent: mgr,
+          _settingsModel: fx.sm,
+          model: { id: "r61c-chat", messages: [] as Array<{ id: string; body?: string; sender?: { bot?: boolean } }> },
+          async _respond(_msgId: string, body: string, _att?: unknown[], provider?: string) {
+            if (provider && fx.sm.getProvider?.(provider) && (this._agent as { activeProvider?: string }).activeProvider !== provider) {
+              await this._agent.setActiveProvider(provider);
+            }
+            await this._agent.generateResponse(body);
+          },
+        };
+        installZeroEgressPersonaGuard(
+          persona as unknown as Parameters<typeof installZeroEgressPersonaGuard>[0],
+          store,
+        );
+
+        await mgr.initializeAgent();
+        const pR = persona._respond("r61c-r", "yes", [], "R");
+        await rStreamEntered.promise;
+        await mgr.setActiveProvider("S"); // fails once -> _agent === null
+        const pS1 = persona._respond("r61c-s1", "yes", [], "S");
+        const pS2 = persona._respond("r61c-s2", "yes", [], "S");
+        await s1Entered.promise;
+        // Let S2 attempt dispatch while S1 is still held in stream!
+        for (let i = 0; i < 6; i++) await Promise.resolve();
+        s1Release.resolve();
+        rStreamRelease.resolve();
+        await Promise.all([pR, pS1, pS2]);
+
+        assert.equal(sDispatches, 2, "R61-C: BOTH concurrent identical-text S prompts dispatched to model-s");
+        assert.equal(
+          errors.some((m) => m.includes("Provider switched")),
+          false,
+          "R61-C: zero provider-switch errors when two concurrent S prompts share identical text",
+        );
+        assert.equal(
+          store.isMessageLocalOnly("r61c-chat", { id: "r61c-r" }, () => false),
+          false,
+          "R61-C: completed R prompt retained Remote provenance",
         );
         fx.dispose();
       }
