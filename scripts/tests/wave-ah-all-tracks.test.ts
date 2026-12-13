@@ -15240,15 +15240,13 @@ test("Wave AH Round 28 regressions (real SettingRegistry 4.6.7 + Jupyternaut 0.2
         compGuard.dispose();
       }
 
-      // Part B (Codex R36 P0 #2 + Opus R36 P0-1): external connector.save(Local) started BEFORE reg.set("toolsEnabled", false)
-      // finishes inside invoke() (tested for both fetch and validate phases) -> MUST stay fail-closed!
-      for (const phase of ["fetch", "validate"] as const) {
+      // Part B (Codex R37 P1 + Codex R36 P0 #2 + Opus R36 P0-1): external connector.save(Local) started BEFORE reg.set("toolsEnabled", false)
+      // persists Local immediately while pending -> managed write MUST reject without overwriting Local, stay locked, then recover to Local!
+      {
         let durableRaw = remoteRaw;
         const startupDone = createDeferred();
         const extSaveStarted = createDeferred();
         const extSaveRelease = createDeferred();
-        const phasePaused = createDeferred();
-        const phaseRelease = createDeferred();
         let fetchSeq = 0;
         let saveSeq = 0;
         const connector = {
@@ -15256,10 +15254,6 @@ test("Wave AH Round 28 regressions (real SettingRegistry 4.6.7 + Jupyternaut 0.2
             if (id !== PLUGIN_ID) return undefined;
             fetchSeq += 1;
             if (fetchSeq === 2) queueMicrotask(() => startupDone.resolve());
-            if (phase === "fetch" && fetchSeq === 3) {
-              phasePaused.resolve();
-              await phaseRelease.promise;
-            }
             return { id: PLUGIN_ID, raw: durableRaw, schema, version: "0.22.0", data: { composite: {}, user: {} } };
           },
           async list() {
@@ -15271,17 +15265,16 @@ test("Wave AH Round 28 regressions (real SettingRegistry 4.6.7 + Jupyternaut 0.2
           async save(id: string, raw: string) {
             if (id !== PLUGIN_ID) return;
             saveSeq += 1;
+            durableRaw = raw;
             if (saveSeq === 1) {
               extSaveStarted.resolve();
               await extSaveRelease.promise;
             }
-            durableRaw = raw;
           },
           async remove() {},
         };
         const reg = new SettingRegistryCtor({ connector }) as unknown as {
           connector: { save: (id: string, raw: string) => Promise<void> };
-          _validate: (data: unknown) => Promise<void>;
           set: (id: string, key: string, value: unknown) => Promise<void>;
         };
         const sm = new AISettingsModelCtor({ settingRegistry: reg });
@@ -15302,43 +15295,39 @@ test("Wave AH Round 28 regressions (real SettingRegistry 4.6.7 + Jupyternaut 0.2
         await startupDone.promise;
         for (let i = 0; i < 6; i++) await Promise.resolve();
 
-        if (phase === "validate") {
-          const origValidate = reg._validate.bind(reg);
-          let pauseOnce = true;
-          reg._validate = async (data: unknown) => {
-            if (pauseOnce) {
-              pauseOnce = false;
-              phasePaused.resolve();
-              await phaseRelease.promise;
-            }
-            return origValidate(data);
-          };
-        }
-
         // Start external connector.save(Local) BEFORE reg.set("toolsEnabled", false)!
         const extSaveP = reg.connector.save(PLUGIN_ID, localRaw);
         await extSaveStarted.promise;
 
-        const setP = reg.set(PLUGIN_ID, "toolsEnabled", false);
-        await phasePaused.promise;
+        await assert.rejects(
+          () => reg.set(PLUGIN_ID, "toolsEnabled", false),
+          /external storage save is in flight/,
+          "Part B: managed write must abort instead of overwriting persisted Local",
+        );
+        assert.equal(durableRaw, localRaw, "Part B: persisted Local in storage must NOT be overwritten");
 
-        // Finish external save INSIDE invoke()'s fetch/validate phase!
+        await mgr.generateResponse("while-ext-pending").catch(() => {});
+        await completer.fetch({ text: "x = ", offset: 4 }, { widget: {} });
+        assert.equal(counters.chat, 0, "Part B: 0 remote chat calls while external save pending");
+        assert.equal(counters.comp, 0, "Part B: 0 remote completion calls while external save pending");
+
         extSaveRelease.resolve();
         await extSaveP;
-        phaseRelease.resolve();
-        await setP;
-        for (let i = 0; i < 6; i++) await Promise.resolve();
-
-        await mgr.generateResponse("after-prestarted-ext").catch(() => {});
+        for (let i = 0; i < 200 && sm.config?.defaultProvider !== "L"; i++) {
+          await new Promise((r) => setTimeout(r, 5));
+        }
+        assert.equal(sm.config?.defaultProvider, "L", "Part B: automatic recovery converges to Local after external save settles");
+        const freshMgr = factory.createAgent({ settingsModel: sm, providerRegistry: provReg, toolRegistry: toolReg });
+        await freshMgr.generateResponse("after-recovery").catch(() => {});
         await completer.fetch({ text: "x = ", offset: 4 }, { widget: {} });
-        assert.equal(counters.chat, 0, `Part B (${phase}): 0 remote chat calls`);
-        assert.equal(counters.comp, 0, `Part B (${phase}): 0 remote completion calls`);
+        assert.equal(counters.chat, 0, "Part B: 0 remote chat calls after recovery");
+        assert.equal(counters.comp, 0, "Part B: 0 remote completion calls after recovery");
         compGuard.dispose();
       }
 
-      // Part C (Codex R36 P0 #3): delayed 2-microtask pluginChanged listener starts connector.save(Local)
-      // (writing Local immediately while keeping promise pending) -> reg.reload MUST NOT clear locks!
-      {
+      // Part C (Opus R37 P2-2 + Codex R36 P0 #3): delayed pluginChanged listener (0..4 microtask sweep)
+      // starts connector.save(Local) persisting Local immediately while keeping promise pending -> MUST NOT clear locks!
+      for (const delayTicks of [0, 1, 2, 3, 4]) {
         let durableRaw = remoteRaw;
         const startupDone = createDeferred();
         const delayedSaveStarted = createDeferred();
@@ -15393,23 +15382,22 @@ test("Wave AH Round 28 regressions (real SettingRegistry 4.6.7 + Jupyternaut 0.2
         reg.pluginChanged.connect((_sender: unknown, changedId: string) => {
           if (changedId === PLUGIN_ID && triggerOnce) {
             triggerOnce = false;
-            void Promise.resolve()
-              .then(() => Promise.resolve())
-              .then(() => {
-                delayedSaveP = reg.connector.save(PLUGIN_ID, localRaw);
-              });
+            void (async () => {
+              for (let k = 0; k < delayTicks; k++) await Promise.resolve();
+              delayedSaveP = reg.connector.save(PLUGIN_ID, localRaw);
+            })();
           }
         });
 
-        await reg.reload(PLUGIN_ID);
+        await reg.reload(PLUGIN_ID).catch(() => {});
         await delayedSaveStarted.promise;
         for (let i = 0; i < 6; i++) await Promise.resolve();
 
         // While delayed external save is STILL pending: must block remote chat & completions!
         await mgr.generateResponse("while-delayed-save-pending").catch(() => {});
         await completer.fetch({ text: "x = ", offset: 4 }, { widget: {} });
-        assert.equal(counters.chat, 0, "Part C: 0 remote chat calls while delayed pluginChanged save is pending");
-        assert.equal(counters.comp, 0, "Part C: 0 remote completion calls while delayed pluginChanged save is pending");
+        assert.equal(counters.chat, 0, `Part C (delay=${delayTicks}): 0 remote chat calls while delayed pluginChanged save is pending`);
+        assert.equal(counters.comp, 0, `Part C (delay=${delayTicks}): 0 remote completion calls while delayed pluginChanged save is pending`);
 
         delayedSaveRelease.resolve();
         await delayedSaveP;
@@ -15576,6 +15564,478 @@ test("Wave AH Round 28 regressions (real SettingRegistry 4.6.7 + Jupyternaut 0.2
         assert.equal(counters.chat, 0, "Part E: 0 remote chat calls");
         assert.equal(counters.comp, 0, "Part E: 0 remote completion calls");
         compGuard.dispose();
+      }
+    },
+  );
+
+  await t.test(
+    "Round 38: immediate lock on superseded managed payload, unmanaged settlement epoch check, matching external Local save, rejected external save, recovery-window managers, and async/non-Promise external save recovery",
+    { timeout: 10_000 },
+    async () => {
+      const providers = [
+        { id: "L", name: "Local", provider: BROWSER_LOCAL_PROVIDER_ID, model: qwenId },
+        { id: "R", name: "Remote", provider: "openai", model: "gpt-4", apiKey: "sk-test" },
+      ];
+      const remoteRaw = JSON.stringify({
+        providers,
+        defaultProvider: "R",
+        useSameProviderForChatAndCompleter: true,
+        toolsEnabled: true,
+      });
+      const localRaw = JSON.stringify({
+        providers,
+        defaultProvider: "L",
+        useSameProviderForChatAndCompleter: true,
+        toolsEnabled: true,
+      });
+
+      const createRealFixture = async (opts: {
+        initialRaw?: string;
+        installGuards?: boolean;
+        onFetch?: (n: number, currentRaw: string) => Promise<string>;
+        onSave?: (n: number, raw: string, writeDurable: (r: string) => void) => Promise<void> | void;
+      } = {}) => {
+        let durableRaw = opts.initialRaw ?? remoteRaw;
+        const startupDone = createDeferred();
+        let fetchSeq = 0;
+        let saveSeq = 0;
+        const makeConnector = (isPrimary: boolean) => ({
+          async fetch(id: string) {
+            if (id !== PLUGIN_ID) return undefined;
+            if (isPrimary) {
+              fetchSeq += 1;
+              if (fetchSeq === 2) queueMicrotask(() => startupDone.resolve());
+              const raw = opts.onFetch ? await opts.onFetch(fetchSeq, durableRaw) : durableRaw;
+              return { id: PLUGIN_ID, raw, schema, version: "0.22.0", data: { composite: {}, user: {} } };
+            }
+            return { id: PLUGIN_ID, raw: durableRaw, schema, version: "0.22.0", data: { composite: {}, user: {} } };
+          },
+          async list() {
+            return {
+              ids: [PLUGIN_ID],
+              values: [{ id: PLUGIN_ID, raw: durableRaw, schema, version: "0.22.0", data: { composite: {}, user: {} } }],
+            };
+          },
+          save(id: string, raw: string) {
+            if (id !== PLUGIN_ID) return Promise.resolve();
+            if (!isPrimary) {
+              durableRaw = raw;
+              return Promise.resolve();
+            }
+            saveSeq += 1;
+            if (opts.onSave) {
+              return opts.onSave(saveSeq, raw, (r: string) => {
+                durableRaw = r;
+              });
+            }
+            durableRaw = raw;
+            return Promise.resolve();
+          },
+          async remove() {},
+        });
+
+        const reg = new SettingRegistryCtor({ connector: makeConnector(true) }) as unknown as {
+          connector: { save: (id: string, raw: string) => Promise<void>; fetch: (id: string) => Promise<unknown> };
+          pluginChanged: { connect: (fn: (sender: unknown, id: string) => void) => void };
+          _validate: (data: unknown) => Promise<void>;
+          reload: (id: string) => Promise<unknown>;
+          set: (id: string, key: string, value: unknown) => Promise<void>;
+        };
+        const reg2 = new SettingRegistryCtor({ connector: makeConnector(false) }) as unknown as {
+          set: (id: string, key: string, value: unknown) => Promise<void>;
+        };
+        const sm = new AISettingsModelCtor({ settingRegistry: reg });
+        const sm2 = new AISettingsModelCtor({ settingRegistry: reg2 });
+        for (let i = 0; i < 200 && (!sm._settings || !sm2._settings); i++) {
+          await new Promise((r) => setTimeout(r, 2));
+        }
+        const preBoundReload = reg.reload.bind(reg);
+        const counters = { chat: 0, comp: 0 };
+        const providersMap = new Map<string, { id: string; name: string; models: string[] }>([
+          ["openai", { id: "openai", name: "OpenAI", models: ["gpt-4"] }],
+          [BROWSER_LOCAL_PROVIDER_ID, { id: BROWSER_LOCAL_PROVIDER_ID, name: "Neurodesk Local", models: [qwenId] }],
+        ]);
+        const provReg: GuardableProviderRegistryLike & {
+          providers: Map<string, { id: string; name: string; models: string[] }>;
+          getProviderInfo: (id: string) => { id: string; name: string; models: string[] } | undefined;
+        } = {
+          providers: providersMap,
+          getProviderInfo: (id: string) => providersMap.get(id),
+          createChatModel: (id: string) => ({
+            specificationVersion: "v3",
+            provider: id,
+            modelId: id === BROWSER_LOCAL_PROVIDER_ID ? qwenId : "gpt-4",
+            supportedUrls: {},
+            doGenerate: async () => {
+              if (id !== BROWSER_LOCAL_PROVIDER_ID) counters.chat += 1;
+              return { content: [{ type: "text", text: "ok" }], finishReason: "stop", usage: {} };
+            },
+            doStream: async () => {
+              if (id !== BROWSER_LOCAL_PROVIDER_ID) counters.chat += 1;
+              return {
+                stream: new ReadableStream({
+                  start(c) {
+                    c.enqueue({ type: "text-delta", id: "1", delta: "ok" });
+                    c.enqueue({ type: "finish", finishReason: "stop", usage: {} });
+                    c.close();
+                  },
+                }),
+              };
+            },
+          }),
+          createCompletionModel: (id: string) => ({
+            specificationVersion: "v3",
+            provider: id,
+            modelId: id === BROWSER_LOCAL_PROVIDER_ID ? qwenId : "gpt-4",
+            supportedUrls: {},
+            doGenerate: async () => {
+              if (id !== BROWSER_LOCAL_PROVIDER_ID) counters.comp += 1;
+              return { content: [{ type: "text", text: "ok" }], finishReason: "stop", usage: {} };
+            },
+            doStream: async () => {
+              if (id !== BROWSER_LOCAL_PROVIDER_ID) counters.comp += 1;
+              return {
+                stream: new ReadableStream({
+                  start(c) {
+                    c.enqueue({ type: "text-delta", id: "1", delta: "ok" });
+                    c.enqueue({ type: "finish", finishReason: "stop", usage: {} });
+                    c.close();
+                  },
+                }),
+              };
+            },
+          }),
+        };
+        const toolReg = { tools: {}, namedTools: {}, getTools: () => ({}) };
+        const factory = new AgentManagerFactoryCtor({ settingsModel: sm, providerRegistry: provReg, toolRegistry: toolReg });
+        const mgr = factory.createAgent({ settingsModel: sm, providerRegistry: provReg, toolRegistry: toolReg });
+        const completer = new AICompletionProviderCtor({ settingsModel: sm, providerRegistry: provReg });
+        for (let i = 0; i < 6 && !completer._model; i++) await Promise.resolve();
+        const runtime: LocalAiActivationRuntime = { getLiveManagers: () => factory._agentManagers };
+        let compGuard: { dispose: () => void } | undefined;
+        const installAllGuards = async (awaitStartup = true) => {
+          installZeroEgressFactoryGuard(factory as never, { getLocalTool: () => undefined });
+          compGuard = installZeroEgressCompletionManagerGuard({ inlineProviders: [completer] }, sm, () => false);
+          installZeroEgressProviderRegistryGuard(provReg, sm, () => false, runtime);
+          if (awaitStartup) {
+            await startupDone.promise;
+            for (let i = 0; i < 6; i++) await Promise.resolve();
+          }
+        };
+        if (opts.installGuards !== false) {
+          await installAllGuards(true);
+        }
+        return {
+          reg,
+          reg2,
+          sm,
+          provReg,
+          toolReg,
+          factory,
+          mgr,
+          completer,
+          preBoundReload,
+          counters,
+          getDurableRaw: () => durableRaw,
+          installAllGuards,
+          dispose: () => compGuard?.dispose(),
+        };
+      };
+
+      // R38-A (Codex P0-1): superseded managed payload MUST acquire routing locks BEFORE _load resolves / pluginChanged fires
+      for (const opKind of ["set", "reload"] as const) {
+        const managedFetchPaused = createDeferred();
+        const managedFetchRelease = createDeferred();
+        const fx = await createRealFixture({
+          onFetch: async (n, curRaw) => {
+            if (n === 3) {
+              managedFetchPaused.resolve();
+              await managedFetchRelease.promise;
+            }
+            return curRaw;
+          },
+        });
+        const managedP =
+          opKind === "set"
+            ? fx.reg.set(PLUGIN_ID, "toolsEnabled", false)
+            : fx.reg.reload(PLUGIN_ID);
+        await managedFetchPaused.promise;
+        await fx.preBoundReload(PLUGIN_ID);
+        await fx.reg2.set(PLUGIN_ID, "defaultProvider", "L");
+
+        const signalDispatches: Array<Promise<unknown>> = [];
+        let observeOnce = true;
+        fx.reg.pluginChanged.connect((_sender: unknown, changedId: string) => {
+          if (changedId === PLUGIN_ID && observeOnce) {
+            observeOnce = false;
+            signalDispatches.push(fx.mgr.generateResponse("in-pluginChanged").catch(() => {}));
+            signalDispatches.push(fx.completer.fetch({ text: "x = ", offset: 4 }, { widget: {} }));
+          }
+        });
+
+        managedFetchRelease.resolve();
+        await managedP;
+        await Promise.all(signalDispatches);
+        assert.equal(fx.counters.chat, 0, `R38-A (${opKind}): 0 remote chat calls inside pluginChanged`);
+        assert.equal(fx.counters.comp, 0, `R38-A (${opKind}): 0 remote completion calls inside pluginChanged`);
+        fx.dispose();
+      }
+
+      // R38-B (Codex P0-2): unmanaged Remote toolsEnabled save + sync/1-microtask pluginChanged connector.save(Local)
+      // MUST NOT clear newer external Local locks on unmanaged settlement fast path!
+      for (const delayTicks of [0, 1]) {
+        const unmSavePaused = createDeferred();
+        const unmSaveRelease = createDeferred();
+        const fx = await createRealFixture({
+          installGuards: false,
+          onSave: async (n, raw, writeDurable) => {
+            if (n === 1) {
+              unmSavePaused.resolve();
+              await unmSaveRelease.promise;
+            }
+            writeDurable(raw);
+          },
+        });
+        const unmSaveP = fx.reg.set(PLUGIN_ID, "toolsEnabled", false);
+        await unmSavePaused.promise;
+        await fx.installAllGuards(false);
+
+        let extSaveP: Promise<void> | undefined;
+        let saveTriggered = false;
+        fx.reg.pluginChanged.connect((_sender: unknown, changedId: string) => {
+          if (changedId === PLUGIN_ID && !saveTriggered) {
+            saveTriggered = true;
+            void (async () => {
+              for (let k = 0; k < delayTicks; k++) await Promise.resolve();
+              extSaveP = fx.reg.connector.save(PLUGIN_ID, localRaw);
+            })();
+          }
+        });
+
+        unmSaveRelease.resolve();
+        await unmSaveP;
+        for (let i = 0; i < 10 && !extSaveP; i++) await Promise.resolve();
+        await extSaveP;
+        for (let i = 0; i < 200 && fx.sm.config?.defaultProvider !== "L"; i++) {
+          await new Promise((r) => setTimeout(r, 5));
+        }
+
+        assert.equal(fx.sm.config?.defaultProvider, "L", `R38-B (delay=${delayTicks}): converged to durable Local`);
+        const freshMgr = fx.factory.createAgent({ settingsModel: fx.sm, providerRegistry: fx.provReg, toolRegistry: fx.toolReg });
+        await freshMgr.generateResponse("after-unm-ext").catch(() => {});
+        await fx.completer.fetch({ text: "x = ", offset: 4 }, { widget: {} });
+        assert.equal(fx.counters.chat, 0, `R38-B (delay=${delayTicks}): 0 remote chat calls`);
+        assert.equal(fx.counters.comp, 0, `R38-B (delay=${delayTicks}): 0 remote completion calls`);
+        fx.dispose();
+      }
+
+      // R38-C (Codex P0-3): starting from verified Local, paused managed Local->Remote switch overlapped by
+      // matching external Local save MUST NOT expose Remote in pluginChanged (cached or fresh models)!
+      {
+        const postSaveFetchPaused = createDeferred();
+        const postSaveFetchRelease = createDeferred();
+        const extSaveStarted = createDeferred();
+        const extSaveRelease = createDeferred();
+        let capturedRemote = "";
+        let pauseNextFetch = false;
+        let pauseNextSave = false;
+        const fx = await createRealFixture({
+          initialRaw: remoteRaw,
+          onFetch: async (_n, curRaw) => {
+            if (pauseNextFetch) {
+              pauseNextFetch = false;
+              capturedRemote = curRaw;
+              postSaveFetchPaused.resolve();
+              await postSaveFetchRelease.promise;
+              return capturedRemote;
+            }
+            return curRaw;
+          },
+          onSave: async (_n, raw, writeDurable) => {
+            writeDurable(raw);
+            if (pauseNextSave) {
+              pauseNextSave = false;
+              extSaveStarted.resolve();
+              await extSaveRelease.promise;
+            }
+          },
+        });
+
+        // Pre-warm guarded remote chat & completion model wrappers while Remote is active,
+        // then switch cleanly to verified Local!
+        const cachedChat = fx.provReg.createChatModel!("openai", {});
+        const cachedComp = fx.provReg.createCompletionModel!("openai", {});
+        await fx.reg.set(PLUGIN_ID, "defaultProvider", "L");
+        assert.equal(fx.sm.config?.defaultProvider, "L", "R38-C setup: verified Local");
+
+        pauseNextFetch = true;
+        const switchP = fx.reg.set(PLUGIN_ID, "defaultProvider", "R");
+        await postSaveFetchPaused.promise;
+
+        // Start external Local save (matches existing Local data.user!) while holding promise pending
+        pauseNextSave = true;
+        const extSaveP = fx.reg.connector.save(PLUGIN_ID, localRaw);
+        await extSaveStarted.promise;
+
+        const signalChecks: Array<Promise<unknown>> = [];
+        fx.reg.pluginChanged.connect((_sender: unknown, changedId: string) => {
+          if (changedId !== PLUGIN_ID) return;
+          const freshChat = (() => {
+            try {
+              return fx.provReg.createChatModel!("openai", {});
+            } catch {
+              return null;
+            }
+          })();
+          if (freshChat && typeof (freshChat as { doGenerate?: () => Promise<unknown> }).doGenerate === "function") {
+            signalChecks.push((freshChat as { doGenerate: () => Promise<unknown> }).doGenerate().catch(() => {}));
+          }
+          if (cachedChat && typeof (cachedChat as { doGenerate?: () => Promise<unknown> }).doGenerate === "function") {
+            signalChecks.push((cachedChat as { doGenerate: () => Promise<unknown> }).doGenerate().catch(() => {}));
+          }
+          if (cachedComp && typeof (cachedComp as { doGenerate?: () => Promise<unknown> }).doGenerate === "function") {
+            signalChecks.push((cachedComp as { doGenerate: () => Promise<unknown> }).doGenerate().catch(() => {}));
+          }
+          signalChecks.push(fx.completer.fetch({ text: "x = ", offset: 4 }, { widget: {} }));
+        });
+
+        postSaveFetchRelease.resolve();
+        await switchP;
+        await Promise.all(signalChecks);
+        assert.equal(fx.counters.chat, 0, "R38-C: 0 remote chat calls during matching external Local save");
+        assert.equal(fx.counters.comp, 0, "R38-C: 0 remote completion calls during matching external Local save");
+
+        extSaveRelease.resolve();
+        await extSaveP;
+        fx.dispose();
+      }
+
+      // R38-D (Codex P0-4): external Local save starts before reload, persists Local and REJECTS during reload
+      // -> BOTH managed and bound reloads MUST reject stale Remote and converge to Local!
+      for (const reloadKind of ["managed", "bound"] as const) {
+        const extSaveStarted = createDeferred();
+        const extSaveRelease = createDeferred();
+        const reloadFetchCaptured = createDeferred();
+        const reloadFetchRelease = createDeferred();
+        let capturedStale = "";
+        const fx = await createRealFixture({
+          onFetch: async (n, curRaw) => {
+            if (n === 3) {
+              capturedStale = curRaw;
+              reloadFetchCaptured.resolve();
+              await reloadFetchRelease.promise;
+              return capturedStale;
+            }
+            return curRaw;
+          },
+          onSave: async (n, raw, writeDurable) => {
+            if (n === 1) {
+              extSaveStarted.resolve();
+              await extSaveRelease.promise;
+              writeDurable(raw);
+              throw new Error("simulated post-persist connector rejection");
+            }
+            writeDurable(raw);
+          },
+        });
+
+        const extSaveP = fx.reg.connector.save(PLUGIN_ID, localRaw).catch(() => "rejected");
+        await extSaveStarted.promise;
+
+        const reloadP =
+          reloadKind === "managed"
+            ? fx.reg.reload(PLUGIN_ID)
+            : fx.preBoundReload(PLUGIN_ID);
+        await reloadFetchCaptured.promise;
+
+        // Persist Local then reject external save BEFORE releasing stale Remote fetch!
+        extSaveRelease.resolve();
+        assert.equal(await extSaveP, "rejected");
+
+        reloadFetchRelease.resolve();
+        await reloadP;
+        for (let i = 0; i < 6; i++) await Promise.resolve();
+
+        assert.equal(fx.sm.config?.defaultProvider, "L", `R38-D (${reloadKind}): must reject stale Remote after post-persist save rejection`);
+        const freshMgr = fx.factory.createAgent({ settingsModel: fx.sm, providerRegistry: fx.provReg, toolRegistry: fx.toolReg });
+        await freshMgr.generateResponse("after-rejected-persist").catch(() => {});
+        await fx.completer.fetch({ text: "x = ", offset: 4 }, { widget: {} });
+        assert.equal(fx.counters.chat, 0, `R38-D (${reloadKind}): 0 remote chat calls`);
+        assert.equal(fx.counters.comp, 0, `R38-D (${reloadKind}): 0 remote completion calls`);
+        fx.dispose();
+      }
+
+      // R38-E (Codex P0-5 + Codex P2 + Opus P2-1 + Opus P3-1):
+      // Async pluginChanged listeners (N = 0, 1, 3, 10 microtasks + non-Promise connector save) MUST recover to Local,
+      // reconcile implicit managers created during recovery onto Local, and preserve genuine explicit overrides!
+      for (const mode of [
+        { delayTicks: 0, nonPromiseSave: false },
+        { delayTicks: 1, nonPromiseSave: false },
+        { delayTicks: 3, nonPromiseSave: false },
+        { delayTicks: 10, nonPromiseSave: false },
+        { delayTicks: 1, nonPromiseSave: true },
+      ]) {
+        const fx = await createRealFixture({
+          onSave: (_n, raw, writeDurable) => {
+            writeDurable(raw);
+            if (mode.nonPromiseSave) return undefined;
+            return Promise.resolve();
+          },
+        });
+
+        let saveSettled = createDeferred();
+        let triggered = false;
+        fx.reg.pluginChanged.connect((_sender: unknown, changedId: string) => {
+          if (changedId === PLUGIN_ID && !triggered) {
+            triggered = true;
+            void (async () => {
+              for (let k = 0; k < mode.delayTicks; k++) await Promise.resolve();
+              await fx.reg.connector.save(PLUGIN_ID, localRaw);
+              saveSettled.resolve();
+            })();
+          }
+        });
+
+        await fx.preBoundReload(PLUGIN_ID);
+        await saveSettled.promise;
+
+        // Immediately after external save settles (BEFORE automatic recovery finishes):
+        // create BOTH an implicit-default manager and an explicit-override manager!
+        const mImplicit = fx.factory.createAgent({
+          settingsModel: fx.sm,
+          providerRegistry: fx.provReg,
+          toolRegistry: fx.toolReg,
+        }) as unknown as {
+          _activeProvider: string;
+          readonly activeProvider: string;
+          generateResponse: (msg: string) => Promise<void>;
+        };
+        const mExplicit = fx.factory.createAgent({
+          settingsModel: fx.sm,
+          providerRegistry: fx.provReg,
+          toolRegistry: fx.toolReg,
+          activeProvider: "R",
+        } as never) as unknown as {
+          _activeProvider: string;
+          readonly activeProvider: string;
+        };
+
+        for (let i = 0; i < 200 && fx.sm.config?.defaultProvider !== "L"; i++) {
+          await new Promise((r) => setTimeout(r, 5));
+        }
+        for (let i = 0; i < 10; i++) await Promise.resolve();
+
+        const label = `R38-E (delay=${mode.delayTicks}, nonPromise=${mode.nonPromiseSave})`;
+        assert.equal(fx.sm.config?.defaultProvider, "L", `${label}: automatic recovery converges to Local`);
+        assert.equal(mImplicit._activeProvider, "", `${label}: implicit mid-recovery manager cleared to inherit Local`);
+        assert.equal(mImplicit.activeProvider, "L", `${label}: implicit mid-recovery manager resolves to Local`);
+        assert.equal(mExplicit._activeProvider, "R", `${label}: genuine explicit override preserved`);
+
+        await mImplicit.generateResponse("after-recovery-implicit").catch(() => {});
+        await fx.completer.fetch({ text: "x = ", offset: 4 }, { widget: {} });
+        assert.equal(fx.counters.chat, 0, `${label}: 0 remote chat calls from reconciled mid-recovery manager`);
+        assert.equal(fx.counters.comp, 0, `${label}: 0 remote completion calls`);
+        fx.dispose();
       }
     },
   );

@@ -2325,9 +2325,9 @@ function ensurePluginSettingsController(
   let externalSaveActivityEpoch = 0;
   let activeExternalSaveDepth = 0;
   const activeExternalSaves = new Set<Promise<unknown>>();
+  let externalSaveRecoveryScheduled = false;
   let lastManagedReloadExtEpoch = 0;
   let lastManagedReloadSaveEpoch = 0;
-  let pendingPostFreshLoadExtEpoch: number | undefined;
   let activeManagedRunToken = 0;
   let activeManagedCommittedToken = 0;
   let nextManagedRunToken = 0;
@@ -2408,7 +2408,7 @@ function ensurePluginSettingsController(
       if (failedSeq > 0) {
         lastFailedReloadSeq = Math.max(lastFailedReloadSeq, failedSeq);
       }
-      if (failedSeq === 0 || lastCleanVerificationSeq <= failedSeq) {
+      if (shouldMarkReloadFailureDirty(failedSeq)) {
         markFailureDirty(true);
         notifyDurabilityStatusIfChanged();
       }
@@ -2539,7 +2539,14 @@ function ensurePluginSettingsController(
           } catch {
             cleared = false;
           }
-          if (!cleared) {
+          if (cleared) {
+            const initFn = (m as { initializeAgent?: () => Promise<unknown> }).initializeAgent;
+            if (typeof initFn === "function") {
+              try {
+                void initFn.call(m).catch(() => {});
+              } catch {}
+            }
+          } else {
             controller.revertedInheritedManagerOverrides.set(mgr, targetId);
           }
         }
@@ -2598,10 +2605,73 @@ function ensurePluginSettingsController(
     activeExternalSaveDepth === 0 &&
     controller.unmanagedPendingSaves.size === 0 &&
     !controller.hasPendingRegistrySave();
+  const shouldMarkReloadFailureDirty = (seq: number): boolean =>
+    seq === 0 || lastCleanVerificationSeq <= seq;
   const isReloadCleanForPromotion = (): boolean =>
     hasNoPendingSaves() &&
     externalSaveActivityEpoch === lastManagedReloadExtEpoch &&
     storageSaveCommitEpoch === lastManagedReloadSaveEpoch;
+  const trackStaleDefaultDuringRecovery = (): void => {
+    const curDefault = controller.latestSettingsModel.config?.defaultProvider;
+    if (typeof curDefault !== "string" || curDefault.length === 0) return;
+    if (controller.pendingDefaultSwitches.some((sw) => sw.targetId === curDefault)) return;
+    controller.pendingDefaultSwitches.push({
+      targetId: curDefault,
+      preExistingManagers: snapshotLiveManagers(),
+    });
+  };
+  const promoteReloadIfClean = (
+    model: LocalModelSettingsModelLike,
+    verify: boolean,
+    checkRaw = false,
+  ): boolean => {
+    if ((!checkRaw || !hasRawRoutingMismatch(getLatestRawSettings())) && isReloadCleanForPromotion()) {
+      markSyncedClean();
+      captureDurableSnapshot(model, undefined, verify);
+      return true;
+    }
+    markFailureDirty(true);
+    return false;
+  };
+  const scheduleExternalSaveRecovery = (): void => {
+    if (
+      externalSaveRecoveryScheduled ||
+      !canReload ||
+      !pluginId ||
+      !origReload ||
+      controller.pendingWrites > 0 ||
+      activeManagedLoadDepth > 0
+    ) {
+      return;
+    }
+    externalSaveRecoveryScheduled = true;
+    void (async () => {
+      try {
+        while (activeExternalSaves.size > 0) {
+          await Promise.allSettled([...activeExternalSaves]);
+        }
+      } finally {
+        externalSaveRecoveryScheduled = false;
+      }
+      if (controller.syncedWithDurable || activeExternalSaveDepth > 0) return;
+      await controller.enqueue(async () => {
+        if (controller.syncedWithDurable || activeExternalSaveDepth > 0) return;
+        const epochBefore = controller.writeEpoch;
+        try {
+          const reloaded = await runManagedReload(pluginId);
+          disposeIfPossible(reloaded);
+          promoteReloadIfClean(
+            controller.latestSettingsModel,
+            controller.writeEpoch === epochBefore,
+            true,
+          );
+        } catch {
+          markFailureDirty(true);
+        }
+        notifyDurabilityStatusIfChanged();
+      });
+    })();
+  };
   const getLatestRawSettings = (): ObservableRawSettings | null | undefined =>
     (controller.latestSettingsModel._settings as ObservableRawSettings | null | undefined) ??
     controller.latestRawSettings;
@@ -3285,6 +3355,7 @@ function ensurePluginSettingsController(
     const rawBeforeSettle = readRawText();
     const hadRawMismatchAtWatch = hasRawRoutingMismatch(controller.latestRawSettings);
     const replaceEpochAtWatch = storagePluginReplaceEpoch;
+    const extEpochAtWatch = externalSaveActivityEpoch;
     // Treat EVERY unobserved pending save as potentially routing-sensitive (an earlier upload
     // in the same chain could have introduced and committed Local even when memory currently
     // shows only Remote). Lock fail-closed until settlement or durable verification proves safe.
@@ -3328,9 +3399,10 @@ function ensurePluginSettingsController(
             hasNoPendingSaves()
           ) {
             if (
-              matchesVerifiedStorage ||
-              (!hasRawRoutingMismatch(rs) && (newDataVerified || sameDataAlreadyLoaded)) ||
-              sameRawAlreadyLoaded
+              externalSaveActivityEpoch === extEpochAtWatch &&
+              (matchesVerifiedStorage ||
+                (!hasRawRoutingMismatch(rs) && (newDataVerified || sameDataAlreadyLoaded)) ||
+                sameRawAlreadyLoaded)
             ) {
               unmanagedSawRoutingSave = false;
               let overrideData: PluginDataSnapshot | undefined;
@@ -3350,7 +3422,9 @@ function ensurePluginSettingsController(
                 controller.lastSeenPluginData = currentData;
               }
             } else {
-              unmanagedSawRoutingSave = false;
+              if (externalSaveActivityEpoch === extEpochAtWatch) {
+                unmanagedSawRoutingSave = false;
+              }
               runReadOnlyDurableVerificationProbe({ allowPromoteClean: true });
             }
           }
@@ -3361,9 +3435,7 @@ function ensurePluginSettingsController(
         unmanagedSettlementEpoch += 1;
         controller.unmanagedPendingSaves.delete(pendingReg);
         controller.watchUnmanagedPendingSave();
-        const rs =
-          (controller.latestSettingsModel._settings as ObservableRawSettings | null | undefined) ??
-          controller.latestRawSettings;
+        const rs = getLatestRawSettings();
         const sawRouting = unmanagedSawRoutingSave || hasRawRoutingMismatch(rs);
         markFailureDirty(true);
         // When no visible routing mismatch exists (e.g. rejected `toolsEnabled` vs hidden
@@ -3392,39 +3464,6 @@ function ensurePluginSettingsController(
         if (changedId !== pluginId) return;
         syncFromImmutablePluginData(controller.latestSettingsModel, false);
         notifyDurabilityStatusIfChanged();
-        if (pendingPostFreshLoadExtEpoch !== undefined) {
-          const expectedExt = pendingPostFreshLoadExtEpoch;
-          pendingPostFreshLoadExtEpoch = undefined;
-          queueMicrotask(() => {
-            if (externalSaveActivityEpoch !== expectedExt && canReload && origReload) {
-              void (async () => {
-                while (activeExternalSaves.size > 0) {
-                  await Promise.allSettled([...activeExternalSaves]);
-                }
-                await controller.enqueue(async () => {
-                  const epochBefore = controller.writeEpoch;
-                  try {
-                    const reloaded = await runManagedReload(pluginId);
-                    disposeIfPossible(reloaded);
-                    if (!hasRawRoutingMismatch(getLatestRawSettings()) && isReloadCleanForPromotion()) {
-                      markSyncedClean();
-                      captureDurableSnapshot(
-                        controller.latestSettingsModel,
-                        undefined,
-                        controller.writeEpoch === epochBefore,
-                      );
-                    } else {
-                      markFailureDirty(true);
-                    }
-                  } catch {
-                    markFailureDirty(true);
-                  }
-                  notifyDurabilityStatusIfChanged();
-                });
-              })();
-            }
-          });
-        }
       });
       hasConnectedPluginChanged = true;
     } catch {}
@@ -3646,6 +3685,21 @@ function ensurePluginSettingsController(
           }
         }
 
+        const abortManagedWrite = (msg: string): never => {
+          restoreMemoryOnFailure(isProvidersWrite && isModelInPlaceWrite);
+          recordDependentFailure(key, msg);
+          notifyDurabilityStatusIfChanged();
+          throw new Error(msg);
+        };
+
+        // Refuse to run a managed merge/save against stale in-memory raw settings while an
+        // external storage save is still in flight (prevents overwriting persisted Local — Codex P1).
+        if (activeExternalSaveDepth > 0) {
+          storageSaveOrReloadFailed = true;
+          markFailureDirty(true);
+          abortManagedWrite(`Aborted Jupyternaut setting write "${key}" while an external storage save is in flight.`);
+        }
+
         // If `plugins[id].raw` is contaminated or has not been synced with durable storage yet,
         // refuse to merge/save against it until durable reload succeeds.
         if (
@@ -3657,15 +3711,7 @@ function ensurePluginSettingsController(
             try {
               const reloaded = await runManagedReload(pluginId);
               disposeIfPossible(reloaded);
-              if (isReloadCleanForPromotion()) {
-                markSyncedClean();
-                captureDurableSnapshot(
-                  controller.latestSettingsModel,
-                  undefined,
-                  controller.writeEpoch === epochBeforeReload,
-                );
-              } else {
-                markFailureDirty(true);
+              if (!promoteReloadIfClean(controller.latestSettingsModel, controller.writeEpoch === epochBeforeReload)) {
                 throw new Error("External save overlapped preflight durable reload.");
               }
               notifyDurabilityStatusIfChanged();
@@ -3673,21 +3719,17 @@ function ensurePluginSettingsController(
               storageSaveOrReloadFailed = true;
               controller.rawContaminated = true;
               controller.durabilityUncertain = true;
-              restoreMemoryOnFailure(isProvidersWrite && isModelInPlaceWrite);
-              const errMsg = `Aborted Jupyternaut setting write "${key}" because durable settings could not be recovered after an earlier save failure: ${
-                err instanceof Error ? err.message : String(err)
-              }`;
-              recordDependentFailure(key, errMsg);
-              notifyDurabilityStatusIfChanged();
-              throw new Error(errMsg);
+              abortManagedWrite(
+                `Aborted Jupyternaut setting write "${key}" because durable settings could not be recovered after an earlier save failure: ${
+                  err instanceof Error ? err.message : String(err)
+                }`,
+              );
             }
           } else {
             controller.durabilityUncertain = true;
-            restoreMemoryOnFailure(isProvidersWrite && isModelInPlaceWrite);
-            const errMsg = `Aborted Jupyternaut setting write "${key}" while raw settings remain contaminated after an earlier save failure.`;
-            recordDependentFailure(key, errMsg);
-            notifyDurabilityStatusIfChanged();
-            throw new Error(errMsg);
+            abortManagedWrite(
+              `Aborted Jupyternaut setting write "${key}" while raw settings remain contaminated after an earlier save failure.`,
+            );
           }
         }
 
@@ -4075,6 +4117,10 @@ function ensurePluginSettingsController(
           if (sawExternalOrSuperseded) {
             storageSaveOrReloadFailed = true;
             markFailureDirty(true);
+            recordDependentFailure(
+              key,
+              `Concurrent external save or superseded reload overlapped Jupyternaut setting write "${key}".`,
+            );
             notifyDurabilityStatusIfChanged();
           } else {
             defaultSwitchSucceeded = true;
@@ -4206,6 +4252,7 @@ function ensurePluginSettingsController(
         readonly managedRunToken: number;
         readonly fetchSeq: number;
         readonly saveCommitEpoch: number;
+        readonly extEpoch: number;
         readonly settleEpoch: number;
         readonly managedOpEpoch: number;
       }
@@ -4260,43 +4307,55 @@ function ensurePluginSettingsController(
           managedSaveConsumed = true;
         }
         const isExternalSave = targetPlugin === pluginId && !matchesManagedSave;
+        const externalSaveNeedsLock = (): boolean =>
+          rawTextHasRoutingMismatch(controller.latestRawSettings, raw) ||
+          controller.pendingWrites > 0 ||
+          activeManagedLoadDepth > 0;
         let saveP: Promise<void> | undefined;
+        let saveSucceeded = false;
         if (isExternalSave) {
           externalSaveActivityEpoch += 1;
           activeExternalSaveDepth += 1;
-          if (rawTextHasRoutingMismatch(controller.latestRawSettings, raw)) {
+          if (externalSaveNeedsLock()) {
             unmanagedSawRoutingSave = true;
             setRoutingLocks(true);
             controller.durabilityUncertain = true;
+            trackStaleDefaultDuringRecovery();
             notifyDurabilityStatusIfChanged();
           }
         }
         let res: void;
         try {
-          saveP = origConnectorSave(targetPlugin, raw);
+          saveP = Promise.resolve(origConnectorSave(targetPlugin, raw));
           if (isExternalSave) {
             activeExternalSaves.add(saveP);
           }
           res = await saveP;
+          saveSucceeded = true;
         } finally {
           if (isExternalSave) {
             if (saveP) activeExternalSaves.delete(saveP);
             activeExternalSaveDepth = Math.max(0, activeExternalSaveDepth - 1);
+            // Advance epochs on EVERY settlement (including rejection, since a connector may
+            // persist to durable storage before rejecting — Codex R37 P0-4).
+            externalSaveActivityEpoch += 1;
+            storageSaveCommitEpoch += 1;
+            storageFetchSeq += 1;
+            lastCommittedFetchSeq = Math.max(lastCommittedFetchSeq, storageFetchSeq);
+            controller.syncedWithDurable = false;
+            controller.durabilityUncertain = true;
+            if (!saveSucceeded || externalSaveNeedsLock()) {
+              setRoutingLocks(true);
+              trackStaleDefaultDuringRecovery();
+            }
+            notifyDurabilityStatusIfChanged();
+            scheduleExternalSaveRecovery();
           }
         }
-        if (targetPlugin === pluginId) {
+        if (targetPlugin === pluginId && !isExternalSave) {
           storageSaveCommitEpoch += 1;
           storageFetchSeq += 1;
           lastCommittedFetchSeq = Math.max(lastCommittedFetchSeq, storageFetchSeq);
-          if (isExternalSave) {
-            externalSaveActivityEpoch += 1;
-            controller.syncedWithDurable = false;
-            controller.durabilityUncertain = true;
-            if (rawTextHasRoutingMismatch(controller.latestRawSettings, raw)) {
-              setRoutingLocks(true);
-            }
-            notifyDurabilityStatusIfChanged();
-          }
         }
         return res;
       };
@@ -4323,6 +4382,7 @@ function ensurePluginSettingsController(
           managedRunToken: isManaged ? activeManagedRunToken : 0,
           fetchSeq,
           saveCommitEpoch: storageSaveCommitEpoch,
+          extEpoch: externalSaveActivityEpoch,
           settleEpoch: unmanagedSettlementEpoch,
           managedOpEpoch: startedManagedOpEpoch,
         };
@@ -4575,9 +4635,7 @@ function ensurePluginSettingsController(
                   latestProbeFetchSeq <= lastCommittedFetchSeq
                 ) {
                   markSyncedClean({ clearLocks: true });
-                  if (hasConnectedPluginChanged) {
-                    pendingPostFreshLoadExtEpoch = attemptExtEpoch;
-                  } else {
+                  if (!hasConnectedPluginChanged) {
                     notifyDurabilityStatusIfChanged();
                   }
                 }
@@ -4596,7 +4654,7 @@ function ensurePluginSettingsController(
               if (lastAttemptFetchSeq > 0) {
                 lastFailedReloadSeq = Math.max(lastFailedReloadSeq, lastAttemptFetchSeq);
               }
-              if (lastAttemptFetchSeq === 0 || lastCleanVerificationSeq <= lastAttemptFetchSeq) {
+              if (shouldMarkReloadFailureDirty(lastAttemptFetchSeq)) {
                 markFailureDirty(true);
                 notifyDurabilityStatusIfChanged();
               }
@@ -4623,12 +4681,16 @@ function ensurePluginSettingsController(
                   fetchMeta.managedRunToken === activeManagedRunToken &&
                   activeManagedCommittedToken !== fetchMeta.managedRunToken &&
                   fetchMeta.saveCommitEpoch === storageSaveCommitEpoch &&
+                  fetchMeta.extEpoch === externalSaveActivityEpoch &&
+                  activeExternalSaveDepth === 0 &&
                   fetchMeta.fetchSeq >= latestProbeFetchSeq &&
                   fetchMeta.fetchSeq > lastCommittedFetchSeq
               : () =>
                   fetchMeta.fetchSeq >= latestProbeFetchSeq &&
                   fetchMeta.fetchSeq > lastCommittedFetchSeq &&
                   storageSaveCommitEpoch === fetchMeta.saveCommitEpoch &&
+                  fetchMeta.extEpoch === externalSaveActivityEpoch &&
+                  activeExternalSaveDepth === 0 &&
                   unmanagedSettlementEpoch === fetchMeta.settleEpoch &&
                   startedManagedOpEpoch === fetchMeta.managedOpEpoch &&
                   activeManagedLoadDepth === 0
@@ -4638,7 +4700,9 @@ function ensurePluginSettingsController(
               ? () =>
                   fetchMeta.managedRunToken !== 0 &&
                   fetchMeta.managedRunToken === activeManagedRunToken &&
-                  activeManagedCommittedToken !== fetchMeta.managedRunToken
+                  activeManagedCommittedToken !== fetchMeta.managedRunToken &&
+                  fetchMeta.extEpoch === externalSaveActivityEpoch &&
+                  activeExternalSaveDepth === 0
               : undefined;
           return commitStorageBackedLoad(
             data,
@@ -4650,6 +4714,8 @@ function ensurePluginSettingsController(
             if (!committed && isManagedPayload && fetchMeta) {
               if (fetchMeta.managedRunToken === activeManagedRunToken) {
                 managedLoadSuperseded = true;
+                markFailureDirty(true);
+                notifyDurabilityStatusIfChanged();
               } else {
                 return controller.enqueue(() => runFreshLoad(false));
               }
@@ -4733,24 +4799,14 @@ function ensurePluginSettingsController(
             startedManagedOpEpoch += 1;
             const epochBeforeReload = controller.writeEpoch;
             const res = await runManagedReload(targetPlugin);
-            const rs = getLatestRawSettings();
-            if (!hasRawRoutingMismatch(rs) && isReloadCleanForPromotion()) {
-              markSyncedClean();
-              captureDurableSnapshot(
-                controller.latestSettingsModel,
-                undefined,
-                controller.writeEpoch === epochBeforeReload,
-              );
-            } else {
-              markFailureDirty(true);
-            }
+            promoteReloadIfClean(
+              controller.latestSettingsModel,
+              controller.writeEpoch === epochBeforeReload,
+              true,
+            );
             return res;
           } catch (err) {
-            if (
-              !controller.syncedWithDurable ||
-              lastManagedReloadAttemptSeq === 0 ||
-              lastCleanVerificationSeq <= lastManagedReloadAttemptSeq
-            ) {
+            if (!controller.syncedWithDurable || shouldMarkReloadFailureDirty(lastManagedReloadAttemptSeq)) {
               controller.durabilityUncertain = true;
               notifyDurabilityStatusIfChanged();
             }
@@ -4811,25 +4867,12 @@ function ensurePluginSettingsController(
             try {
               const reloaded = await runManagedReload(pluginId);
               disposeIfPossible(reloaded);
-              if (isReloadCleanForPromotion()) {
-                markSyncedClean();
-                captureDurableSnapshot(
-                  model,
-                  undefined,
-                  controller.writeEpoch === epochBeforeReload,
-                );
-              } else {
-                markFailureDirty(true);
-              }
+              promoteReloadIfClean(model, controller.writeEpoch === epochBeforeReload);
               notifyDurabilityStatusIfChanged();
             } catch (err) {
               // Never promote unverified or dirty `raw` into a durable checkpoint when durable
               // reload fails, unless a newer verification probe already verified clean state.
-              if (
-                !controller.syncedWithDurable ||
-                lastManagedReloadAttemptSeq === 0 ||
-                lastCleanVerificationSeq <= lastManagedReloadAttemptSeq
-              ) {
+              if (!controller.syncedWithDurable || shouldMarkReloadFailureDirty(lastManagedReloadAttemptSeq)) {
                 controller.rawContaminated = true;
                 controller.durabilityUncertain = true;
                 notifyDurabilityStatusIfChanged();
@@ -4915,16 +4958,7 @@ function ensurePluginSettingsController(
         try {
           const reloaded = await runManagedReload(pluginId);
           disposeIfPossible(reloaded);
-          if (isReloadCleanForPromotion()) {
-            markSyncedClean();
-            captureDurableSnapshot(
-              model,
-              undefined,
-              controller.writeEpoch === epochBeforeReload,
-            );
-          } else {
-            markFailureDirty(true);
-          }
+          promoteReloadIfClean(model, controller.writeEpoch === epochBeforeReload);
           notifyDurabilityStatusIfChanged();
           return;
         } catch {
