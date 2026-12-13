@@ -2035,7 +2035,7 @@ export function installZeroEgressPersonaGuard(
     a.pc || b.pc || b.ce !== a.ce || b.cc !== a.cc;
   const hasBridgeActivity = (s: CancelSnap): boolean => s.ce > 0 || s.cc > 0 || s.pc || s.gs > 0;
   const getModelKey = (m: GuardableAgentManager | undefined): string | undefined => {
-    const cfg = (m?._settingsModel ?? persona._settingsModel)?.getProvider?.(m?.activeProvider) as
+    const cfg = (persona._settingsModel ?? m?._settingsModel)?.getProvider?.(m?.activeProvider) as
       | { provider?: string; model?: string }
       | null
       | undefined;
@@ -2080,10 +2080,12 @@ export function installZeroEgressPersonaGuard(
     }
     return false;
   };
-  let pendingRebuild: (CancelSnap & { b: ManagerPrivacyBridge; seq: number; r: boolean }) | undefined;
-  // Defer `_currentModelKey` recovery until the next `_respond` entry; any intervening clear or
-  // direct generation (`gs`) invalidates recovery AND syncs `_currentModelKey` to the live manager
-  // so a different replacement model never bypasses invalidation (Codex R71/R72 P1, Opus R71 P3-1).
+  let pendingRebuild:
+    | (CancelSnap & { b: ManagerPrivacyBridge; seq: number; r: boolean; inv?: boolean })
+    | undefined;
+  // Defer `_currentModelKey` recovery/invalidation until the next `_respond` entry (after its
+  // effective provider resolves) so intervening clears, direct generations (`gs`), or model-key
+  // switches on a replacement manager never bypass invalidation (Codex R71/R72/R73 P1, Opus R71 P3-1).
   const resetSyncKeyIfStopped = (targetMgr: GuardableAgentManager | undefined): void => {
     if (!pendingRebuild) return;
     const targetBridge = targetMgr ? managerPrivacyBridges.get(targetMgr) : undefined;
@@ -2099,7 +2101,7 @@ export function installZeroEgressPersonaGuard(
       return;
     }
     const live = pendingRebuild.b.cs();
-    if (wasCleared(pendingRebuild, live) || live.gs !== pendingRebuild.gs) {
+    if (pendingRebuild.inv || wasCleared(pendingRebuild, live) || live.gs !== pendingRebuild.gs) {
       pendingRebuild = undefined;
       const mk = getModelKey(targetMgr);
       if (mk) persona._currentModelKey = mk;
@@ -2492,12 +2494,11 @@ export function installZeroEgressPersonaGuard(
           if (swappedBridge) {
             if (pendingRebuild?.seq === myRebuildSeq) {
               const bSnap = b?.cs();
-              if (b && bSnap && !hasBridgeActivity(bSnap)) {
-                pendingRebuild = { b, ...bSnap, seq: myRebuildSeq, r: true };
+              if (b && bSnap) {
+                const active = hasBridgeActivity(bSnap);
+                pendingRebuild = { b, ...bSnap, seq: myRebuildSeq, r: !active, inv: active };
               } else {
                 pendingRebuild = undefined;
-                const mk = getModelKey(targetMgr);
-                if (mk) persona._currentModelKey = mk;
               }
             }
             return;
@@ -2532,7 +2533,7 @@ export function installZeroEgressPersonaGuard(
           : origRebuildHistory.call(proxied, remoteOnly);
         return await rebuildP;
       } finally {
-        if (pendingRebuild?.seq === myRebuildSeq && !pendingRebuild.r) {
+        if (pendingRebuild?.seq === myRebuildSeq && !pendingRebuild.r && !pendingRebuild.inv) {
           const live = pendingRebuild.b.cs();
           if (
             !wasCleared(pendingRebuild, live) &&

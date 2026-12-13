@@ -26731,6 +26731,21 @@ test("Wave AH Round 28 regressions (real SettingRegistry 4.6.7 + Jupyternaut 0.2
                 false,
                 `R73-A (a, ${mode}, direct-inflight): in-flight direct turn on mgr2 MUST NOT be aborted`,
               );
+              assert.equal(
+                hits2.some((h) => h.includes("R73A_DIRECT_INFLIGHT")),
+                true,
+                `R73-A (a, ${mode}, direct-inflight): direct prompt dispatched cleanly`,
+              );
+              assert.equal(
+                hits2.some((h) => h.includes("R73A_N2")),
+                true,
+                `R73-A (a, ${mode}, direct-inflight): follow-up Persona prompt n2 dispatched cleanly`,
+              );
+              assert.equal(
+                hits2.some((h) => h.includes("R73A_PRESWAP_PRIOR") || h.includes("R73A_PRESWAP_ATTACH")),
+                false,
+                `R73-A (a, ${mode}, direct-inflight): stale pre-swap history & attachment excluded`,
+              );
             }
             fx1.dispose();
             fx2.dispose();
@@ -27107,6 +27122,268 @@ test("Wave AH Round 28 regressions (real SettingRegistry 4.6.7 + Jupyternaut 0.2
             "R73-A (e): explicit deleted-provider rejection is excluded from subsequent Local rebuild",
           );
           fx.dispose();
+        }
+      }
+
+      // R74-A (Codex R73 P1 #1, P1 #2):
+      // (a) Manager-only swap (`persona._agent = mgr2` while retaining `persona._settingsModel`) where
+      //     `mgr2` uses a different settingsModel/model key: `getModelKey` mirrors `Persona._syncHistory`
+      //     (`persona._settingsModel` first) so `clearHistory()` and direct `generateResponse()` on `mgr2`
+      //     are NOT undone by a model-key mismatch!
+      // (b) Pre-settlement activity on a different provider (swap -> Local + clearHistory -> release
+      //     original Remote rebuild -> switch `mgr2` back to Remote + clearHistory / direct generation ->
+      //     next Persona prompt on Remote) defers invalidation until `_respond` resolves its effective
+      //     provider, so cleared attachments are NEVER resurrected and direct history is preserved!
+      {
+        const twoRemoteRaw = JSON.stringify({
+          providers: [
+            { id: "L", name: "Local", provider: BROWSER_LOCAL_PROVIDER_ID, model: qwenId },
+            { id: "R", name: "RemoteR", provider: "openai", model: "model-r", apiKey: "sk-r" },
+          ],
+          defaultProvider: "R",
+          useSameProviderForChatAndCompleter: true,
+          toolsEnabled: true,
+        });
+        const otherModelRaw = JSON.stringify({
+          providers: [
+            { id: "L", name: "Local", provider: BROWSER_LOCAL_PROVIDER_ID, model: qwenId },
+            { id: "R", name: "RemoteOther", provider: "openai", model: "other-model", apiKey: "sk-other" },
+          ],
+          defaultProvider: "R",
+          useSameProviderForChatAndCompleter: true,
+          toolsEnabled: true,
+        });
+
+        // Part (a) — Codex R73 P1 #1: manager-only swap retaining original `persona._settingsModel`
+        for (const activity of ["clear", "direct"] as const) {
+          const fx1 = await createRealFixture({ initialRaw: twoRemoteRaw });
+          const fx2 = await createRealFixture({ initialRaw: otherModelRaw });
+          const mgr1 = fx1.mgr as unknown as { initializeAgent: () => Promise<void> };
+          const mgr2 = fx2.mgr as unknown as {
+            initializeAgent: () => Promise<void>;
+            clearHistory: () => Promise<void>;
+            generateResponse: (msg: unknown) => Promise<void>;
+          };
+          const hits2: string[] = [];
+          const origCreateChat2 = fx2.provReg.createChatModel!.bind(fx2.provReg);
+          fx2.provReg.createChatModel = (id: string, cfg?: unknown) => {
+            const mdl = origCreateChat2(id, cfg as never) as { doStream?: (opts: { prompt?: unknown }) => Promise<unknown> };
+            if (typeof mdl?.doStream === "function") {
+              const origS = mdl.doStream.bind(mdl);
+              mdl.doStream = async (opts) => {
+                hits2.push(JSON.stringify(opts?.prompt ?? []));
+                return await origS(opts);
+              };
+            }
+            return mdl;
+          };
+          await mgr1.initializeAgent();
+          await mgr2.initializeAgent();
+
+          const attEntered = createDeferred();
+          const attRelease = createDeferred();
+          let calls = 0;
+          const docManager = {
+            findWidget: () => undefined,
+            services: {
+              contents: {
+                get: async (filePath: string) => {
+                  calls += 1;
+                  if (calls === 1) {
+                    attEntered.resolve();
+                    await attRelease.promise;
+                  }
+                  return {
+                    name: filePath,
+                    path: filePath,
+                    type: "file",
+                    mimetype: "text/plain",
+                    format: "text",
+                    content: "R74A_CLEARED_ATTACH",
+                  };
+                },
+              },
+            },
+          };
+          const store = new LocalChatPrivacyStore();
+          const h1 = {
+            id: `r74a-h1-${activity}`,
+            body: "R74A_CLEARED_PRIOR",
+            sender: { bot: false },
+            attachments: [{ type: "file", value: "a74.txt", mimetype: "text/plain" }],
+          };
+          const n1 = { id: `r74a-n1-${activity}`, body: "R74A_N1", sender: { bot: false } };
+          const n2 = { id: `r74a-n2-${activity}`, body: "R74A_N2", sender: { bot: false } };
+          store.markRemoteMessages([h1.id]);
+          const chatMessages: Array<{ id: string; body: string; sender: { bot: boolean }; attachments?: unknown[] }> = [
+            h1,
+            n1,
+          ];
+          const realPersona = Object.assign(Object.create(PersonaCtor.prototype), {
+            _agent: mgr1,
+            _settingsModel: fx1.sm,
+            _providerRegistry: fx1.provReg,
+            _documentManager: docManager,
+            _model: { id: `r74a-${activity}`, messages: chatMessages, updateWriters: () => {} },
+            _persona: { username: "jupyternaut", mention_name: "jupyternaut" },
+            _busy: false,
+            _busyChanged: { emit: () => {} },
+            _currentModelKey: undefined as string | undefined,
+          });
+          installZeroEgressPersonaGuard(
+            realPersona as unknown as Parameters<typeof installZeroEgressPersonaGuard>[0],
+            store,
+          );
+
+          const pN1 = realPersona._respond(n1.id, n1.body);
+          await attEntered.promise;
+          // Swap ONLY `_agent`, intentionally keeping `realPersona._settingsModel === fx1.sm`!
+          realPersona._agent = mgr2;
+          attRelease.resolve();
+          await pN1;
+
+          if (activity === "clear") {
+            await mgr2.clearHistory();
+            chatMessages.push(n2);
+            await realPersona._respond(n2.id, n2.body);
+            assert.equal(hits2.length, 1);
+            assert.equal(
+              hits2[0].includes("R74A_CLEARED_PRIOR") || hits2[0].includes("R74A_CLEARED_ATTACH"),
+              false,
+              "R74-A (a, clear): manager-only swap syncs model key from persona._settingsModel and does not resurrect cleared attachment",
+            );
+          } else {
+            await mgr2.generateResponse("R74A_DIRECT_MGR_ONLY");
+            chatMessages.push(n2);
+            await realPersona._respond(n2.id, n2.body);
+            assert.equal(hits2.length, 2);
+            assert.ok(
+              hits2[1].includes("R74A_DIRECT_MGR_ONLY"),
+              "R74-A (a, direct): manager-only swap preserves completed direct history",
+            );
+          }
+          fx1.dispose();
+          fx2.dispose();
+        }
+
+        // Part (b) — Codex R73 P1 #2: pre-settlement activity on Local, then switch back to Remote + clear/direct
+        for (const activity of ["clear", "direct"] as const) {
+          const fx1 = await createRealFixture({ initialRaw: twoRemoteRaw });
+          const fx2 = await createRealFixture({ initialRaw: twoRemoteRaw });
+          const mgr1 = fx1.mgr as unknown as { initializeAgent: () => Promise<void> };
+          const mgr2 = fx2.mgr as unknown as {
+            initializeAgent: () => Promise<void>;
+            setActiveProvider: (id: string) => Promise<void>;
+            clearHistory: () => Promise<void>;
+            generateResponse: (msg: unknown) => Promise<void>;
+          };
+          const hits2: string[] = [];
+          const origCreateChat2 = fx2.provReg.createChatModel!.bind(fx2.provReg);
+          fx2.provReg.createChatModel = (id: string, cfg?: unknown) => {
+            const mdl = origCreateChat2(id, cfg as never) as { doStream?: (opts: { prompt?: unknown }) => Promise<unknown> };
+            if (typeof mdl?.doStream === "function") {
+              const origS = mdl.doStream.bind(mdl);
+              mdl.doStream = async (opts) => {
+                hits2.push(JSON.stringify(opts?.prompt ?? []));
+                return await origS(opts);
+              };
+            }
+            return mdl;
+          };
+          await mgr1.initializeAgent();
+          await mgr2.initializeAgent();
+
+          const attEntered = createDeferred();
+          const attRelease = createDeferred();
+          let calls = 0;
+          const docManager = {
+            findWidget: () => undefined,
+            services: {
+              contents: {
+                get: async (filePath: string) => {
+                  calls += 1;
+                  if (calls === 1) {
+                    attEntered.resolve();
+                    await attRelease.promise;
+                  }
+                  return {
+                    name: filePath,
+                    path: filePath,
+                    type: "file",
+                    mimetype: "text/plain",
+                    format: "text",
+                    content: "R74B_CLEARED_REMOTE_ATTACH",
+                  };
+                },
+              },
+            },
+          };
+          const store = new LocalChatPrivacyStore();
+          const h1 = {
+            id: `r74b-h1-${activity}`,
+            body: "R74B_CLEARED_REMOTE_PRIOR",
+            sender: { bot: false },
+            attachments: [{ type: "file", value: "b74.txt", mimetype: "text/plain" }],
+          };
+          const n1 = { id: `r74b-n1-${activity}`, body: "R74B_N1", sender: { bot: false } };
+          const n2 = { id: `r74b-n2-${activity}`, body: "R74B_N2", sender: { bot: false } };
+          store.markRemoteMessages([h1.id]);
+          const chatMessages: Array<{ id: string; body: string; sender: { bot: boolean }; attachments?: unknown[] }> = [
+            h1,
+            n1,
+          ];
+          const realPersona = Object.assign(Object.create(PersonaCtor.prototype), {
+            _agent: mgr1,
+            _settingsModel: fx1.sm,
+            _providerRegistry: fx1.provReg,
+            _documentManager: docManager,
+            _model: { id: `r74b-${activity}`, messages: chatMessages, updateWriters: () => {} },
+            _persona: { username: "jupyternaut", mention_name: "jupyternaut" },
+            _busy: false,
+            _busyChanged: { emit: () => {} },
+            _currentModelKey: undefined as string | undefined,
+          });
+          installZeroEgressPersonaGuard(
+            realPersona as unknown as Parameters<typeof installZeroEgressPersonaGuard>[0],
+            store,
+          );
+
+          const pN1 = realPersona._respond(n1.id, n1.body);
+          await attEntered.promise;
+          realPersona._agent = mgr2;
+          realPersona._settingsModel = fx2.sm;
+          realPersona._providerRegistry = fx2.provReg;
+          // 1. Switch mgr2 to Local & clear BEFORE releasing original Remote rebuild:
+          await mgr2.setActiveProvider("L");
+          await mgr2.clearHistory();
+          // 2. Release original Remote rebuild:
+          attRelease.resolve();
+          await pN1;
+          // 3. Switch mgr2 back to Remote & clear (or run direct generation), then submit n2:
+          await mgr2.setActiveProvider("R");
+          if (activity === "clear") {
+            await mgr2.clearHistory();
+            chatMessages.push(n2);
+            await realPersona._respond(n2.id, n2.body);
+            assert.equal(hits2.length, 1);
+            assert.equal(
+              hits2[0].includes("R74B_CLEARED_REMOTE_PRIOR") ||
+                hits2[0].includes("R74B_CLEARED_REMOTE_ATTACH"),
+              false,
+              "R74-A (b, clear): deferred invalidation syncs to Remote and does not resurrect cleared attachments",
+            );
+          } else {
+            await mgr2.generateResponse("R74B_DIRECT_REMOTE_AFTER_LOCAL");
+            chatMessages.push(n2);
+            await realPersona._respond(n2.id, n2.body);
+            assert.equal(hits2.length, 2);
+            assert.ok(
+              hits2[1].includes("R74B_DIRECT_REMOTE_AFTER_LOCAL"),
+              "R74-A (b, direct): deferred invalidation preserves completed Remote direct generation",
+            );
+          }
+          fx1.dispose();
+          fx2.dispose();
         }
       }
     },
