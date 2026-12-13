@@ -16310,6 +16310,298 @@ test("Wave AH Round 28 regressions (real SettingRegistry 4.6.7 + Jupyternaut 0.2
         assert.equal(fx.counters.comp, 1, `R39-E (delay=${delayTicks}): Remote completion stays unlocked`);
         fx.dispose();
       }
+
+      // R40-A (Codex R39 P0-1 + Opus R39 P3 #1): unchanged external Remote save MUST NOT release locks
+      // while a pre-install unmanaged Local save remains pending!
+      {
+        const preLocalPaused = createDeferred();
+        const preLocalAllowPersist = createDeferred();
+        const preLocalFinish = createDeferred();
+        const preRemoteRelease = createDeferred();
+        let saveNum = 0;
+        const fx = await createRealFixture({
+          installGuards: false,
+          onSave: async (_n, raw, writeDurable) => {
+            saveNum += 1;
+            const myNum = saveNum;
+            if (myNum === 1) {
+              // Pre-install Local save: pause before persisting, then persist Local while staying pending!
+              preLocalPaused.resolve();
+              await preLocalAllowPersist.promise;
+              writeDurable(raw);
+              await preLocalFinish.promise;
+              return;
+            }
+            if (myNum === 2) {
+              // Queued pre-install Remote save (stays behind #1) or external unchanged Remote save
+              writeDurable(raw);
+              return;
+            }
+            await preRemoteRelease.promise;
+            writeDurable(raw);
+          },
+        });
+
+        const preLocalP = fx.reg.set(PLUGIN_ID, "defaultProvider", "L");
+        const preRemoteP = fx.reg.set(PLUGIN_ID, "defaultProvider", "R");
+        await preLocalPaused.promise;
+        await fx.installAllGuards(false);
+
+        // Unchanged external Remote save while pre-install Local save is still pending!
+        await fx.reg.connector.save(PLUGIN_ID, remoteRaw);
+        // Allow pre-install Local save to persist Local while remaining pending!
+        preLocalAllowPersist.resolve();
+        for (let i = 0; i < 15; i++) await Promise.resolve();
+        await new Promise((r) => setTimeout(r, 15));
+
+        await fx.mgr.generateResponse("r40a-during-pending-local").catch(() => {});
+        await fx.completer.fetch({ text: "x = ", offset: 4 }, { widget: {} });
+        assert.equal(fx.counters.chat, 0, "R40-A: 0 remote chat calls while pre-install Local save pending");
+        assert.equal(fx.counters.comp, 0, "R40-A: 0 remote completion calls while pre-install Local save pending");
+
+        preLocalFinish.resolve();
+        preRemoteRelease.resolve();
+        await Promise.allSettled([preLocalP, preRemoteP]);
+        fx.dispose();
+      }
+
+      // R40-B (Codex R39 P0-2): external Local save superseding Remote AFTER post-validate succeeds
+      // and BEFORE pluginChanged/stateChanged -> implicit manager created inside stateChanged MUST reconcile to Local!
+      {
+        const fx = await createRealFixture({ initialRaw: localRaw });
+        // Connect stateChanged listener BEFORE external Remote save so it fires synchronously
+        // inside AISettingsModel._onSettingsChanged BEFORE controller's pluginChanged listener!
+        let mFromStateChanged:
+          | {
+              _activeProvider: string;
+              readonly activeProvider: string;
+              generateResponse: (msg: string) => Promise<void>;
+            }
+          | undefined;
+        let mExplicitFromStateChanged: { _activeProvider: string } | undefined;
+        (fx.sm as unknown as { stateChanged: { connect: (fn: () => void) => void } }).stateChanged.connect(() => {
+          if (!mFromStateChanged && fx.sm.config?.defaultProvider === "R") {
+            mFromStateChanged = fx.factory.createAgent({
+              settingsModel: fx.sm,
+              providerRegistry: fx.provReg,
+              toolRegistry: fx.toolReg,
+            }) as unknown as typeof mFromStateChanged;
+            mExplicitFromStateChanged = fx.factory.createAgent({
+              settingsModel: fx.sm,
+              providerRegistry: fx.provReg,
+              toolRegistry: fx.toolReg,
+              activeProvider: "R",
+            } as never) as unknown as { _activeProvider: string };
+          }
+        });
+
+        // Trigger external Remote save, then supersede with external Local right after Remote validates
+        // (intercepting _load's resolved promise right before SettingRegistry.reload emits pluginChanged!).
+        const origLoad = (fx.reg as unknown as { _load: (d: unknown) => Promise<void> })._load.bind(fx.reg);
+        let supersedeOnce = true;
+        (fx.reg as unknown as { _load: (d: unknown) => Promise<void> })._load = async (data: unknown) => {
+          await origLoad(data);
+          const rawStr = (data as { raw?: string })?.raw ?? "";
+          if (supersedeOnce && rawStr.includes('"defaultProvider":"R"')) {
+            supersedeOnce = false;
+            // Persist Local AFTER commitStorageBackedLoad returned true, BEFORE pluginChanged/stateChanged!
+            await fx.reg.connector.save(PLUGIN_ID, localRaw);
+          }
+        };
+
+        await fx.reg.connector.save(PLUGIN_ID, remoteRaw);
+        for (
+          let i = 0;
+          i < 200 &&
+          (!mFromStateChanged ||
+            fx.sm.config?.defaultProvider !== "L" ||
+            mFromStateChanged._activeProvider !== "");
+          i++
+        ) {
+          await new Promise((r) => setTimeout(r, 5));
+        }
+        for (let i = 0; i < 10; i++) await Promise.resolve();
+
+        assert.ok(mFromStateChanged, "R40-B: stateChanged must have created implicit manager");
+        assert.equal(fx.sm.config?.defaultProvider, "L", "R40-B: converged to durable Local");
+        assert.equal(mFromStateChanged._activeProvider, "", "R40-B: stateChanged implicit manager cleared to inherit Local");
+        assert.equal(mFromStateChanged.activeProvider, "L", "R40-B: stateChanged implicit manager resolves to Local");
+        assert.equal(mExplicitFromStateChanged?._activeProvider, "R", "R40-B: genuine explicit override preserved");
+        await mFromStateChanged.generateResponse("after-r40b").catch(() => {});
+        await fx.completer.fetch({ text: "x = ", offset: 4 }, { widget: {} });
+        assert.equal(fx.counters.chat, 0, "R40-B: 0 remote chat calls");
+        assert.equal(fx.counters.comp, 0, "R40-B: 0 remote completion calls");
+        fx.dispose();
+      }
+
+      // R40-C (Codex R39 P1 + Opus R39 P3 #2):
+      // (1) Single transient fetch failure during reg.reload while external Local save succeeds -> deferred recovery converges to Local!
+      // (2) Sync (delay=0) and 1-microtask (delay=1) unchanged-save listener exhausting 4 reload retries -> non-emitting recovery unlocks Remote!
+      {
+        // Case 1: transient fetch failure + external Local save
+        const fetchPaused = createDeferred();
+        const fetchRelease = createDeferred();
+        let failOnce = true;
+        const fx1 = await createRealFixture({
+          onFetch: async (n, curRaw) => {
+            if (n === 3 && failOnce) {
+              failOnce = false;
+              fetchPaused.resolve();
+              await fetchRelease.promise;
+              throw new Error("transient fetch failure");
+            }
+            return curRaw;
+          },
+        });
+        const relP = fx1.reg.reload(PLUGIN_ID).catch(() => "failed");
+        await fetchPaused.promise;
+        await fx1.reg.connector.save(PLUGIN_ID, localRaw);
+        fetchRelease.resolve();
+        assert.equal(await relP, "failed");
+
+        for (let i = 0; i < 200 && fx1.sm.config?.defaultProvider !== "L"; i++) {
+          await new Promise((r) => setTimeout(r, 5));
+        }
+        assert.equal(fx1.sm.config?.defaultProvider, "L", "R40-C1: deferred recovery converges to Local after transient reload failure");
+        const fresh1 = fx1.factory.createAgent({ settingsModel: fx1.sm, providerRegistry: fx1.provReg, toolRegistry: fx1.toolReg });
+        await fresh1.generateResponse("after-r40c1").catch(() => {});
+        await fx1.completer.fetch({ text: "x = ", offset: 4 }, { widget: {} });
+        assert.equal(fx1.counters.chat, 0, "R40-C1: 0 remote chat calls");
+        assert.equal(fx1.counters.comp, 0, "R40-C1: 0 remote completion calls");
+        fx1.dispose();
+
+        // Case 2: sync (delay=0) and 1-microtask (delay=1) unchanged-save listener exhausting 4 retries
+        for (const delayTicks of [0, 1]) {
+          let saveCount = 0;
+          let notifyCount = 0;
+          const fx2 = await createRealFixture({
+            onSave: (_n, raw, writeDurable) => {
+              saveCount += 1;
+              writeDurable(raw);
+              return Promise.resolve();
+            },
+          });
+          fx2.reg.pluginChanged.connect((_sender: unknown, changedId: string) => {
+            if (changedId !== PLUGIN_ID) return;
+            notifyCount += 1;
+            if (notifyCount > 12) return;
+            if (delayTicks === 0) {
+              const curRaw = (fx2.sm._settings as { plugin?: { raw?: string } })?.plugin?.raw ?? remoteRaw;
+              void fx2.reg.connector.save(PLUGIN_ID, curRaw);
+            } else {
+              void (async () => {
+                await Promise.resolve();
+                const curRaw = (fx2.sm._settings as { plugin?: { raw?: string } })?.plugin?.raw ?? remoteRaw;
+                await fx2.reg.connector.save(PLUGIN_ID, curRaw);
+              })();
+            }
+          });
+
+          await fx2.reg.reload(PLUGIN_ID).catch(() => {});
+          await new Promise((r) => setTimeout(r, 50));
+
+          assert.ok(saveCount <= 6, `R40-C2 (delay=${delayTicks}): bounded saves (got ${saveCount})`);
+          assert.ok(notifyCount <= 6, `R40-C2 (delay=${delayTicks}): bounded notifications (got ${notifyCount})`);
+          await fx2.mgr.generateResponse("after-r40c2");
+          await fx2.completer.fetch({ text: "x = ", offset: 4 }, { widget: {} });
+          assert.equal(fx2.counters.chat, 1, `R40-C2 (delay=${delayTicks}): Remote chat unlocked after non-emitting verify`);
+          assert.equal(fx2.counters.comp, 1, `R40-C2 (delay=${delayTicks}): Remote completion unlocked after non-emitting verify`);
+          fx2.dispose();
+        }
+      }
+
+      // R40-D (Codex R39 P2-1): shortcut MUST NOT accept stale non-routing plugin.data.user when
+      // external save matches optimistic raw (toolsEnabled=false) while plugin.data.user still has toolsEnabled=true!
+      {
+        const postSaveFetchPaused = createDeferred();
+        const postSaveFetchRelease = createDeferred();
+        let pauseFetch = false;
+        const fx = await createRealFixture({
+          onFetch: async (_n, curRaw) => {
+            if (pauseFetch) {
+              pauseFetch = false;
+              postSaveFetchPaused.resolve();
+              await postSaveFetchRelease.promise;
+            }
+            return curRaw;
+          },
+        });
+        pauseFetch = true;
+        const setP = fx.reg.set(PLUGIN_ID, "toolsEnabled", false);
+        await postSaveFetchPaused.promise;
+        // Externally save identical optimistic raw (toolsEnabled: false) while post-save fetch is paused!
+        const optimisticRaw = (fx.sm._settings as { plugin?: { raw?: string } })?.plugin?.raw ?? "";
+        await fx.reg.connector.save(PLUGIN_ID, optimisticRaw);
+        postSaveFetchRelease.resolve();
+        await setP;
+
+        const readTools = () => (fx.sm.config as Record<string, unknown> | undefined)?.toolsEnabled;
+        for (let i = 0; i < 200 && readTools() !== false; i++) {
+          await new Promise((r) => setTimeout(r, 5));
+        }
+        const plug = (fx.sm._settings as { plugin?: { data?: { user?: Record<string, unknown>; composite?: Record<string, unknown> } } })?.plugin;
+        assert.equal(readTools(), false, "R40-D: AISettingsModel.config.toolsEnabled updated to false");
+        assert.equal(plug?.data?.user?.toolsEnabled, false, "R40-D: plugin.data.user.toolsEnabled updated to false");
+        assert.equal(plug?.data?.composite?.toolsEnabled, false, "R40-D: plugin.data.composite.toolsEnabled updated to false");
+        fx.dispose();
+      }
+
+      // R40-E (Codex R39 P2-2 + Opus R39 P3 #3): failed optimistic Local -> Remote switch MUST restore
+      // durable default BEFORE initializing/notifying inherited managers so activeProviderChanged emits "L" (never "R")!
+      {
+        const savePaused = createDeferred();
+        const saveRelease = createDeferred();
+        let rejectNextSave = false;
+        const fx = await createRealFixture({
+          initialRaw: localRaw,
+          onSave: async (_n, raw, writeDurable) => {
+            if (rejectNextSave) {
+              rejectNextSave = false;
+              savePaused.resolve();
+              await saveRelease.promise;
+              throw new Error("simulated switch rejection");
+            }
+            writeDurable(raw);
+          },
+        });
+
+        rejectNextSave = true;
+        const swP = (fx.sm as unknown as { setActiveProvider: (id: string) => Promise<void> }).setActiveProvider("R");
+        await savePaused.promise;
+
+        const mInherited = fx.factory.createAgent({
+          settingsModel: fx.sm,
+          providerRegistry: fx.provReg,
+          toolRegistry: fx.toolReg,
+        }) as unknown as {
+          _activeProvider: string;
+          readonly activeProvider: string;
+          activeProviderChanged?: { connect: (fn: (_s: unknown, v: string) => void) => void };
+          generateResponse: (msg: string) => Promise<void>;
+        };
+        const rollbackEvents: string[] = [];
+        mInherited.activeProviderChanged?.connect((_s, v) => {
+          rollbackEvents.push(v);
+        });
+        // Wait for constructor's initial async initializeAgent() to settle before recording rollback events
+        for (let i = 0; i < 10; i++) await Promise.resolve();
+        rollbackEvents.length = 0;
+
+        saveRelease.resolve();
+        await swP.catch(() => {});
+        for (let i = 0; i < 200 && !rollbackEvents.includes("L"); i++) {
+          await new Promise((r) => setTimeout(r, 5));
+        }
+
+        assert.equal(fx.sm.config?.defaultProvider, "L", "R40-E: model default restored to Local");
+        assert.equal(mInherited._activeProvider, "", "R40-E: inherited manager cleared");
+        assert.equal(mInherited.activeProvider, "L", "R40-E: inherited manager resolves to Local");
+        assert.ok(rollbackEvents.includes("L"), `R40-E: activeProviderChanged emitted "L" (got ${JSON.stringify(rollbackEvents)})`);
+        assert.ok(!rollbackEvents.includes("R"), `R40-E: activeProviderChanged must NOT emit stale "R" (got ${JSON.stringify(rollbackEvents)})`);
+        await mInherited.generateResponse("after-r40e").catch(() => {});
+        assert.equal(fx.counters.chat, 0, "R40-E: 0 remote chat calls");
+        fx.dispose();
+      }
     },
   );
 });
